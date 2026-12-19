@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/haldir-core",
     "crates/haldir-ebpf-common",
+    "crates/haldir-llm",
     "crates/haldir-storage",
 ]
 exclude = [
@@ -23,7 +24,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 tokio = "1.54"
 axum = "0.8"
 hyper = "1.13"
-reqwest = "0.13"
+reqwest = { version = "0.13", default-features = false }
 rusqlite = "0.44"
 russh = "0.66"
 tonic = "0.14"
