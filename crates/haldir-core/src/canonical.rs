@@ -1,0 +1,159 @@
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Maximum accepted raw HTTP path length in bytes.
+pub const MAX_PATH_BYTES: usize = 4096;
+
+/// Maximum number of iterative percent-decoding passes to defeat double-encoding evasion.
+pub const MAX_DECODE_PASSES: usize = 3;
+
+/// A canonicalized, rooted HTTP path guaranteed to contain no null bytes,
+/// no duplicate slashes, and no `.` or `..` path segments.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CanonicalPath(String);
+
+impl CanonicalPath {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for CanonicalPath {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for CanonicalPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Errors produced when normalizing untrusted HTTP paths.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CanonicalError {
+    #[error("path contains null byte")]
+    NullByte,
+    #[error("path exceeds maximum length of {max} bytes (got {len})")]
+    TooLong { len: usize, max: usize },
+    #[error("path contains invalid percent-encoding")]
+    InvalidPercentEncoding,
+    #[error("path is not valid UTF-8")]
+    InvalidUtf8,
+}
+
+const fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_once(input: &[u8]) -> Result<(Vec<u8>, bool), CanonicalError> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut changed = false;
+    let mut idx = 0usize;
+
+    while let Some(&byte) = input.get(idx) {
+        if byte == 0 {
+            return Err(CanonicalError::NullByte);
+        }
+        if byte == b'%' {
+            let Some(&hi_byte) = input.get(idx.saturating_add(1)) else {
+                return Err(CanonicalError::InvalidPercentEncoding);
+            };
+            let Some(&lo_byte) = input.get(idx.saturating_add(2)) else {
+                return Err(CanonicalError::InvalidPercentEncoding);
+            };
+            let (Some(hi), Some(lo)) = (hex_val(hi_byte), hex_val(lo_byte)) else {
+                return Err(CanonicalError::InvalidPercentEncoding);
+            };
+            let decoded = (hi << 4) | lo;
+            if decoded == 0 {
+                return Err(CanonicalError::NullByte);
+            }
+            out.push(decoded);
+            changed = true;
+            idx = idx.saturating_add(3);
+        } else {
+            out.push(byte);
+            idx = idx.saturating_add(1);
+        }
+    }
+
+    Ok((out, changed))
+}
+
+/// Deterministically normalizes an untrusted HTTP path:
+/// - rejects paths exceeding [`MAX_PATH_BYTES`]
+/// - performs bounded iterative percent-decoding (up to [`MAX_DECODE_PASSES`] passes)
+/// - rejects literal or encoded null bytes, malformed `%` escapes, and invalid UTF-8
+/// - collapses duplicate slashes and resolves `.` and `..` path segments
+pub fn normalize_path(raw: &str) -> Result<CanonicalPath, CanonicalError> {
+    if raw.len() > MAX_PATH_BYTES {
+        return Err(CanonicalError::TooLong {
+            len: raw.len(),
+            max: MAX_PATH_BYTES,
+        });
+    }
+    if raw.as_bytes().contains(&0) {
+        return Err(CanonicalError::NullByte);
+    }
+
+    let mut current = raw.to_owned();
+    for _ in 0..MAX_DECODE_PASSES {
+        let (decoded, changed) = percent_decode_once(current.as_bytes())?;
+        if !changed {
+            break;
+        }
+        current = String::from_utf8(decoded).map_err(|_| CanonicalError::InvalidUtf8)?;
+    }
+
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in current.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                let _ = segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+
+    if segments.is_empty() {
+        return Ok(CanonicalPath("/".to_owned()));
+    }
+
+    let mut normalized = String::with_capacity(current.len().saturating_add(1));
+    for seg in segments {
+        normalized.push('/');
+        normalized.push_str(seg);
+    }
+
+    Ok(CanonicalPath(normalized))
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(18)]
+fn verify_normalize_path_no_panic_and_clean() {
+    let bytes: [u8; 16] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= bytes.len());
+    if let Some(slice) = bytes.get(..len) {
+        if let Ok(raw) = std::str::from_utf8(slice) {
+            if let Ok(normalized) = normalize_path(raw) {
+                let s = normalized.as_str();
+                assert!(s.starts_with('/'));
+                assert!(!s.contains('\0'));
+                assert!(!s.contains("//"));
+                assert!(!s.split('/').any(|seg| seg == ".." || seg == "."));
+            }
+        }
+    }
+}

@@ -1,0 +1,379 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use ipnet::IpNet;
+use proptest::prelude::*;
+
+use haldir_core::actor::{
+    ActorKey, canonical_ip, compute_http_fingerprint, resolve_client_ip, resolve_ja4,
+};
+use haldir_core::canonical::{CanonicalError, normalize_path};
+use haldir_core::policy::{BlockedAiSink, DeploymentMode, HaldirConfig};
+use haldir_core::proxy_v2::{ProxyV2Error, ProxyV2Parse, parse_proxy_v2_header};
+
+const PROXY_V2_SIG: [u8; 12] = [
+    0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
+];
+
+fn build_proxy_v2_ipv4(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(28);
+    frame.extend_from_slice(&PROXY_V2_SIG);
+    frame.push(0x21); // version 2, command PROXY
+    frame.push(0x11); // AF_INET, STREAM
+    frame.extend_from_slice(&12u16.to_be_bytes());
+    frame.extend_from_slice(&src.octets());
+    frame.extend_from_slice(&dst.octets());
+    frame.extend_from_slice(&src_port.to_be_bytes());
+    frame.extend_from_slice(&dst_port.to_be_bytes());
+    frame
+}
+
+fn build_proxy_v2_ipv6(src: Ipv6Addr, dst: Ipv6Addr, src_port: u16, dst_port: u16) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(52);
+    frame.extend_from_slice(&PROXY_V2_SIG);
+    frame.push(0x21); // version 2, command PROXY
+    frame.push(0x21); // AF_INET6, STREAM
+    frame.extend_from_slice(&36u16.to_be_bytes());
+    frame.extend_from_slice(&src.octets());
+    frame.extend_from_slice(&dst.octets());
+    frame.extend_from_slice(&src_port.to_be_bytes());
+    frame.extend_from_slice(&dst_port.to_be_bytes());
+    frame
+}
+
+#[test]
+fn test_normalize_path_double_encoded_traversal() {
+    assert_eq!(
+        normalize_path("/%252e%252e/_internal/canary")
+            .unwrap()
+            .as_str(),
+        "/_internal/canary"
+    );
+    assert_eq!(
+        normalize_path("/a/b/../c//d/./e").unwrap().as_str(),
+        "/a/c/d/e"
+    );
+    assert_eq!(
+        normalize_path("/files/hello%20world.txt").unwrap().as_str(),
+        "/files/hello world.txt"
+    );
+    assert_eq!(normalize_path("/").unwrap().as_str(), "/");
+    assert_eq!(normalize_path("/../..").unwrap().as_str(), "/");
+    assert_eq!(
+        normalize_path("/%252e%252e/%252f/etc/passwd")
+            .unwrap()
+            .as_str(),
+        "/etc/passwd"
+    );
+}
+
+#[test]
+fn test_normalize_path_rejects_null_byte_and_overlong() {
+    assert_eq!(
+        normalize_path("/api/users%00/admin"),
+        Err(CanonicalError::NullByte)
+    );
+    assert_eq!(
+        normalize_path("/api/users%2500/admin"),
+        Err(CanonicalError::NullByte)
+    );
+    assert_eq!(
+        normalize_path("/api/users\0/admin"),
+        Err(CanonicalError::NullByte)
+    );
+    let overlong = format!("/{}", "a".repeat(5000));
+    assert_eq!(
+        normalize_path(&overlong),
+        Err(CanonicalError::TooLong {
+            len: 5001,
+            max: 4096,
+        })
+    );
+    assert_eq!(
+        normalize_path("/bad%ZZpath"),
+        Err(CanonicalError::InvalidPercentEncoding)
+    );
+    assert_eq!(
+        normalize_path("/%ff%fe"),
+        Err(CanonicalError::InvalidUtf8)
+    );
+}
+
+#[test]
+fn test_canonical_ip_unwraps_ipv4_mapped_v6() {
+    let mapped: IpAddr = "::ffff:203.0.113.7".parse().unwrap();
+    assert_eq!(
+        canonical_ip(mapped),
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))
+    );
+    let native_v6: IpAddr = "2001:db8::1".parse().unwrap();
+    assert_eq!(canonical_ip(native_v6), native_v6);
+    let native_v4: IpAddr = "198.51.100.2".parse().unwrap();
+    assert_eq!(canonical_ip(native_v4), native_v4);
+}
+
+#[test]
+fn test_resolve_client_ip_ignores_spoofed_xff_from_untrusted_peer() {
+    let trusted: Vec<IpNet> = vec!["127.0.0.1/8".parse().unwrap(), "::1/128".parse().unwrap()];
+    let untrusted_peer: IpAddr = "198.51.100.4".parse().unwrap();
+    assert_eq!(
+        resolve_client_ip(untrusted_peer, Some("10.0.0.1"), &trusted),
+        untrusted_peer
+    );
+    assert_eq!(
+        resolve_ja4(untrusted_peer, Some("t13d1516h2_8daaf6152771_e5627efa2ab1"), &trusted),
+        None
+    );
+
+    let trusted_peer: IpAddr = "127.0.0.1".parse().unwrap();
+    assert_eq!(
+        resolve_client_ip(trusted_peer, Some("10.0.0.1"), &trusted),
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))
+    );
+    assert_eq!(
+        resolve_client_ip(trusted_peer, Some("198.51.100.9, 127.0.0.2"), &trusted),
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))
+    );
+    assert_eq!(
+        resolve_client_ip(trusted_peer, Some("::ffff:203.0.113.8"), &trusted),
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 8))
+    );
+    assert_eq!(
+        resolve_ja4(trusted_peer, Some("t13d1516h2_8daaf6152771_e5627efa2ab1"), &trusted),
+        Some("t13d1516h2_8daaf6152771_e5627efa2ab1".to_owned())
+    );
+    assert_eq!(resolve_ja4(trusted_peer, Some("   "), &trusted), None);
+
+    // Fingerprint sensitivity to header order, method, UA, and JA4.
+    let fp_a = compute_http_fingerprint("GET", &["Host", "User-Agent"], Some("bot/1"), Some("ja4a"));
+    let fp_b = compute_http_fingerprint("GET", &["User-Agent", "Host"], Some("bot/1"), Some("ja4a"));
+    let fp_a_repeat =
+        compute_http_fingerprint("get", &["host", "user-agent"], Some("bot/1"), Some("ja4a"));
+    assert_eq!(fp_a, fp_a_repeat);
+    assert_ne!(fp_a, fp_b);
+
+    let key = ActorKey::Workload {
+        cluster: "prod".to_owned(),
+        namespace: "payments".to_owned(),
+        pod: "api-0".to_owned(),
+        pod_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 2, 3, 4))),
+    };
+    assert_eq!(key.ip(), Some(IpAddr::V4(Ipv4Addr::new(10, 2, 3, 4))));
+}
+
+#[test]
+fn test_policy_defaults_inline_shadow_mode_true_and_rejects_invalid_budget() {
+    let default_cfg = HaldirConfig::default();
+    assert_eq!(default_cfg.mode, DeploymentMode::Standalone);
+    assert_eq!(default_cfg.inline_decision_timeout_ms, 10);
+    assert_eq!(
+        default_cfg.trusted_proxies,
+        vec![
+            "127.0.0.1/8".parse::<IpNet>().unwrap(),
+            "::1/128".parse::<IpNet>().unwrap()
+        ]
+    );
+    assert!(!default_cfg.nat_safe_inline_blocking);
+    assert!(!default_cfg.heuristic_blocking);
+    assert!(default_cfg.standalone_scanner_xdp_drop);
+    assert_eq!(default_cfg.blocked_ai_sink, BlockedAiSink::Tarpit);
+    assert!(default_cfg.validate().is_ok());
+
+    let mut inline_cfg = HaldirConfig::from_toml(
+        r#"
+mode = "inline"
+
+[http]
+listen_addr = "127.0.0.1:8080"
+upstream_url = "http://127.0.0.1:3000"
+"#,
+    )
+    .unwrap();
+    assert_eq!(inline_cfg.mode, DeploymentMode::Inline);
+    assert!(inline_cfg.shadow_mode);
+    assert_eq!(inline_cfg.inline_decision_timeout_ms, 10);
+    assert!(inline_cfg.validate().is_ok());
+
+    inline_cfg.inline_decision_timeout_ms = 0;
+    assert!(inline_cfg.validate().is_err());
+
+    let explicit_active = HaldirConfig::from_toml(
+        r#"
+mode = "inline"
+shadow_mode = false
+"#,
+    )
+    .unwrap();
+    assert!(!explicit_active.shadow_mode);
+
+    let full_toml = r#"
+mode = "forward_auth"
+allowlist_cidrs = ["10.0.0.0/8"]
+trusted_proxies = ["127.0.0.1/8", "::1/128"]
+inline_decision_timeout_ms = 10
+nat_safe_inline_blocking = true
+heuristic_blocking = false
+standalone_scanner_xdp_drop = true
+blocked_ai_sink = "drop"
+
+[http]
+enabled = true
+listen_addr = "127.0.0.1:8080"
+admin_listen_addr = "127.0.0.1:9090"
+
+[ssh]
+enabled = true
+listen_addr = "127.0.0.1:2222"
+
+[storage]
+sqlite_path = "data/haldir.db"
+
+[llm]
+enabled = false
+
+[canary]
+active_key_version = 1
+
+[classifier]
+block_ttl_secs = 600
+tarpit_ttl_secs = 300
+max_ttl_secs = 3600
+
+[router]
+max_concurrent_llm_tier1 = 2
+max_concurrent_llm_tier2 = 1
+
+[enforce]
+firewall_dry_run = true
+
+[tetragon]
+enabled = false
+
+[observability]
+log_level = "info"
+"#;
+    let parsed_full = HaldirConfig::from_toml(full_toml).unwrap();
+    assert_eq!(parsed_full.mode, DeploymentMode::ForwardAuth);
+    assert!(parsed_full.shadow_mode);
+    assert!(parsed_full.nat_safe_inline_blocking);
+    assert_eq!(parsed_full.blocked_ai_sink, BlockedAiSink::Drop);
+    assert!(parsed_full.is_allowlisted("::ffff:10.1.2.3".parse().unwrap()));
+    assert!(!parsed_full.is_allowlisted("203.0.113.5".parse().unwrap()));
+
+    assert!(
+        HaldirConfig::from_toml("mode = \"inline\"\ninline_decision_timeout_ms = 0\n").is_err()
+    );
+}
+
+#[test]
+fn test_proxy_v2_parser_valid_truncated_and_malformed() {
+    let mut v4_frame = build_proxy_v2_ipv4(
+        Ipv4Addr::new(203, 0, 113, 42),
+        Ipv4Addr::new(10, 0, 0, 1),
+        51234,
+        8080,
+    );
+    v4_frame.extend_from_slice(b"GET / HTTP/1.1\r\n");
+    assert_eq!(
+        parse_proxy_v2_header(&v4_frame),
+        Ok(ProxyV2Parse::Parsed {
+            src_ip: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))),
+            consumed: 28,
+        })
+    );
+
+    let v6_src: Ipv6Addr = "2001:db8::cafe".parse().unwrap();
+    let v6_dst: Ipv6Addr = "2001:db8::1".parse().unwrap();
+    let v6_frame = build_proxy_v2_ipv6(v6_src, v6_dst, 40000, 2222);
+    assert_eq!(
+        parse_proxy_v2_header(&v6_frame),
+        Ok(ProxyV2Parse::Parsed {
+            src_ip: Some(IpAddr::V6(v6_src)),
+            consumed: 52,
+        })
+    );
+
+    // IPv4-mapped IPv6 inside PROXY v2 unwraps to canonical IPv4.
+    let mapped_v6: Ipv6Addr = "::ffff:198.51.100.55".parse().unwrap();
+    let mapped_frame = build_proxy_v2_ipv6(mapped_v6, v6_dst, 40001, 2222);
+    assert_eq!(
+        parse_proxy_v2_header(&mapped_frame),
+        Ok(ProxyV2Parse::Parsed {
+            src_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 55))),
+            consumed: 52,
+        })
+    );
+
+    // 7-byte truncated signature asks for more bytes.
+    assert_eq!(
+        parse_proxy_v2_header(&PROXY_V2_SIG[..7]),
+        Ok(ProxyV2Parse::NeedMore(9))
+    );
+
+    // Plain HTTP request is immediately recognized as NotProxyV2.
+    assert_eq!(
+        parse_proxy_v2_header(b"GET / HTTP/1.1\r\n"),
+        Ok(ProxyV2Parse::NotProxyV2)
+    );
+
+    // LOCAL command yields src_ip = None and consumes full frame.
+    let mut local_frame = Vec::from(PROXY_V2_SIG);
+    local_frame.push(0x20); // version 2, LOCAL
+    local_frame.push(0x00); // UNSPEC
+    local_frame.extend_from_slice(&0u16.to_be_bytes());
+    assert_eq!(
+        parse_proxy_v2_header(&local_frame),
+        Ok(ProxyV2Parse::Parsed {
+            src_ip: None,
+            consumed: 16,
+        })
+    );
+
+    // Corrupted version returns Malformed.
+    let mut bad_ver = build_proxy_v2_ipv4(
+        Ipv4Addr::new(1, 2, 3, 4),
+        Ipv4Addr::new(5, 6, 7, 8),
+        1,
+        2,
+    );
+    bad_ver[12] = 0x31;
+    assert_eq!(parse_proxy_v2_header(&bad_ver), Err(ProxyV2Error::Malformed));
+
+    // Corrupted family returns Malformed.
+    let mut bad_fam = build_proxy_v2_ipv4(
+        Ipv4Addr::new(1, 2, 3, 4),
+        Ipv4Addr::new(5, 6, 7, 8),
+        1,
+        2,
+    );
+    bad_fam[13] = 0x91;
+    assert_eq!(parse_proxy_v2_header(&bad_fam), Err(ProxyV2Error::Malformed));
+
+    // Declared payload length too short for AF_INET returns Malformed.
+    let mut short_v4 = Vec::from(PROXY_V2_SIG);
+    short_v4.push(0x21);
+    short_v4.push(0x11);
+    short_v4.extend_from_slice(&8u16.to_be_bytes());
+    short_v4.extend_from_slice(&[0u8; 8]);
+    assert_eq!(parse_proxy_v2_header(&short_v4), Err(ProxyV2Error::Malformed));
+}
+
+proptest! {
+    #[test]
+    fn prop_normalize_path_never_panics_and_is_clean(raw in "\\PC{0,256}") {
+        if let Ok(normalized) = normalize_path(&raw) {
+            let s = normalized.as_str();
+            prop_assert!(s.starts_with('/'));
+            prop_assert!(!s.contains("//"));
+            prop_assert!(!s.contains('\0'));
+            prop_assert!(!s.split('/').any(|seg| seg == ".." || seg == "."));
+        }
+    }
+
+    #[test]
+    fn prop_parse_proxy_v2_never_panics_and_respects_bounds(buf in prop::collection::vec(any::<u8>(), 0..128)) {
+        if let Ok(ProxyV2Parse::Parsed { consumed, .. }) = parse_proxy_v2_header(&buf) {
+            prop_assert!(consumed >= 16);
+            prop_assert!(consumed <= buf.len());
+        }
+    }
+}
