@@ -507,6 +507,58 @@ fn test_migrations_idempotent_and_wal_pragmas() {
         .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
         .expect("max version");
     assert_eq!(max_ver, i64::from(haldir_storage::migrations::SCHEMA_VERSION));
+
+    let idx_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_outbox_trip_id' AND tbl_name = 'enforcement_outbox')",
+            [],
+            |r| r.get(0),
+        )
+        .expect("idx_outbox_trip_id check");
+    assert!(idx_exists, "expected idx_outbox_trip_id on enforcement_outbox");
+
+    let mut plan_stmt = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             DELETE FROM canary_trips
+             WHERE timestamp_ms <= ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM enforcement_outbox o
+                   WHERE o.trip_id = canary_trips.id AND o.status = 'pending'
+               )",
+        )
+        .expect("prepare explain query plan");
+    let plan_details: Vec<String> = plan_stmt
+        .query_map([1_000i64], |r| r.get::<_, String>(3))
+        .expect("query explain plan")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect explain plan");
+    assert!(
+        plan_details
+            .iter()
+            .any(|detail| detail.contains("idx_outbox_trip_id")),
+        "expected prune query plan to use idx_outbox_trip_id, got: {plan_details:?}"
+    );
+
+    // Verify PRAGMA foreign_keys = ON rejects orphaned sessions.
+    let store = SqliteStore::open(&db_path).expect("reopen for fk check");
+    let fk_err = store
+        .upsert_session(&SessionRecord {
+            session_id: "orphan-session".to_owned(),
+            actor: ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 200))),
+            surface: "ssh".to_owned(),
+            cwd: "/home/deploy".to_owned(),
+            created_at_ms: 100,
+            last_active_ms: 100,
+            expires_at_ms: 500,
+        })
+        .expect_err("orphaned session must fail foreign key check");
+    assert!(
+        matches!(fk_err, StorageError::Sqlite(_))
+            && fk_err.to_string().contains("FOREIGN KEY"),
+        "expected FOREIGN KEY error, got: {fk_err}"
+    );
+    store.close().expect("close after fk check");
 }
 
 #[test]

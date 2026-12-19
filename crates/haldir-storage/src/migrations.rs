@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS enforcement_outbox (
 
 CREATE INDEX IF NOT EXISTS idx_outbox_pending ON enforcement_outbox (status, next_attempt_ms, id);
 CREATE INDEX IF NOT EXISTS idx_outbox_created ON enforcement_outbox (status, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_outbox_trip_id ON enforcement_outbox (trip_id, status);
 
 CREATE TABLE IF NOT EXISTS audit_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
