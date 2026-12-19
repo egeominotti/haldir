@@ -105,6 +105,7 @@ impl JsonStreamIngestor {
         let path = path.as_ref();
         let mut stats = IngestStats::default();
         let mut offset: u64 = 0;
+        let mut open_id: Option<(u64, u64)> = None;
         let mut pending: Vec<u8> = Vec::new();
         let mut discarding_oversized = false;
         let mut chunk = vec![0u8; READ_CHUNK_BYTES];
@@ -118,6 +119,7 @@ impl JsonStreamIngestor {
             if file_opt.is_none() {
                 match File::open(path).await {
                     Ok(file) => {
+                        open_id = file_identity(&file.metadata().await?);
                         file_opt = Some(file);
                         offset = 0;
                         pending.clear();
@@ -147,6 +149,29 @@ impl JsonStreamIngestor {
 
             let n = file.read(&mut chunk).await?;
             if n == 0 {
+                if let Some(current_id) = open_id {
+                    match tokio::fs::metadata(path).await {
+                        Ok(path_meta) => {
+                            if file_identity(&path_meta) != Some(current_id) {
+                                // File at `path` was replaced by rename-based log rotation.
+                                file_opt = None;
+                                open_id = None;
+                                offset = 0;
+                                pending.clear();
+                                discarding_oversized = false;
+                                continue;
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            file_opt = None;
+                            open_id = None;
+                            offset = 0;
+                            pending.clear();
+                            discarding_oversized = false;
+                        }
+                        Err(err) => return Err(TetragonError::Io(err)),
+                    }
+                }
                 if wait_poll_or_shutdown(poll_interval, &mut shutdown).await {
                     break;
                 }
@@ -197,6 +222,17 @@ impl JsonStreamIngestor {
 
         Ok(stats)
     }
+}
+
+#[cfg(unix)]
+fn file_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(_meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
 }
 
 async fn drain_until_newline<R: AsyncRead + Unpin>(

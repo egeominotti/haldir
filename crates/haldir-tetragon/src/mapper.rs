@@ -46,8 +46,32 @@ struct JsonProcessKprobe {
     function_name: String,
     #[serde(default)]
     args: Vec<JsonKprobeArgument>,
+    #[serde(default, rename = "return")]
+    return_arg: Option<JsonKprobeArgument>,
+    #[serde(default)]
+    action: Option<JsonKprobeAction>,
+    #[serde(default)]
+    return_action: Option<JsonKprobeAction>,
     #[serde(default)]
     policy_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum JsonKprobeAction {
+    Name(String),
+    Code(i32),
+}
+
+impl JsonKprobeAction {
+    fn is_enforcing(&self) -> bool {
+        match self {
+            Self::Name(name) => {
+                name == "KPROBE_ACTION_SIGKILL" || name == "KPROBE_ACTION_OVERRIDE"
+            }
+            Self::Code(code) => is_enforcing_action_code(*code),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -85,8 +109,6 @@ struct JsonKprobeFileLike {
 #[derive(Debug, Deserialize)]
 struct JsonKprobeSock {
     #[serde(default)]
-    saddr: String,
-    #[serde(default)]
     daddr: String,
 }
 
@@ -97,7 +119,7 @@ struct NormalizedPod<'a> {
 
 enum NormalizedArg<'a> {
     Path(&'a str),
-    Sock { saddr: &'a str, daddr: &'a str },
+    Sock { daddr: &'a str },
 }
 
 struct NormalizedKprobe<'a> {
@@ -106,7 +128,37 @@ struct NormalizedKprobe<'a> {
     pod: Option<NormalizedPod<'a>>,
     function_name: &'a str,
     policy_name: &'a str,
+    has_enforcing_action: bool,
     args: Vec<NormalizedArg<'a>>,
+    return_arg: Option<NormalizedArg<'a>>,
+}
+
+fn is_enforcing_action_code(code: i32) -> bool {
+    code == pb::KprobeAction::Sigkill as i32 || code == pb::KprobeAction::Override as i32
+}
+
+fn normalize_json_arg(arg: &JsonKprobeArgument) -> Option<NormalizedArg<'_>> {
+    if let Some(file) = arg.file_arg.as_ref() {
+        Some(NormalizedArg::Path(&file.path))
+    } else if let Some(path) = arg.path_arg.as_ref() {
+        Some(NormalizedArg::Path(&path.path))
+    } else if let Some(sock) = arg.sock_arg.as_ref() {
+        Some(NormalizedArg::Sock { daddr: &sock.daddr })
+    } else {
+        arg.string_arg.as_deref().map(NormalizedArg::Path)
+    }
+}
+
+fn normalize_proto_arg(arg: &pb::KprobeArgument) -> Option<NormalizedArg<'_>> {
+    match arg.arg.as_ref() {
+        Some(pb::kprobe_argument::Arg::FileArg(file)) => Some(NormalizedArg::Path(&file.path)),
+        Some(pb::kprobe_argument::Arg::PathArg(path)) => Some(NormalizedArg::Path(&path.path)),
+        Some(pb::kprobe_argument::Arg::SockArg(sock)) => {
+            Some(NormalizedArg::Sock { daddr: &sock.daddr })
+        }
+        Some(pb::kprobe_argument::Arg::StringArg(raw)) => Some(NormalizedArg::Path(raw)),
+        _ => None,
+    }
 }
 
 /// Maps a single Tetragon JSONL event line into an optional [`Observation`].
@@ -126,19 +178,16 @@ pub fn map_json_event(
 
     let mut args = Vec::with_capacity(kprobe.args.len());
     for arg in &kprobe.args {
-        if let Some(file) = arg.file_arg.as_ref() {
-            args.push(NormalizedArg::Path(&file.path));
-        } else if let Some(path) = arg.path_arg.as_ref() {
-            args.push(NormalizedArg::Path(&path.path));
-        } else if let Some(sock) = arg.sock_arg.as_ref() {
-            args.push(NormalizedArg::Sock {
-                saddr: &sock.saddr,
-                daddr: &sock.daddr,
-            });
-        } else if let Some(raw) = arg.string_arg.as_deref() {
-            args.push(NormalizedArg::Path(raw));
+        if let Some(norm) = normalize_json_arg(arg) {
+            args.push(norm);
         }
     }
+    let return_arg = kprobe.return_arg.as_ref().and_then(normalize_json_arg);
+    let has_enforcing_action = kprobe.action.as_ref().is_some_and(JsonKprobeAction::is_enforcing)
+        || kprobe
+            .return_action
+            .as_ref()
+            .is_some_and(JsonKprobeAction::is_enforcing);
 
     let pod = kprobe
         .process
@@ -156,7 +205,9 @@ pub fn map_json_event(
             pod,
             function_name: &kprobe.function_name,
             policy_name: &kprobe.policy_name,
+            has_enforcing_action,
             args,
+            return_arg,
         },
         cfg,
     ))
@@ -174,25 +225,13 @@ pub fn map_proto_event(
 
     let mut args = Vec::with_capacity(kprobe.args.len());
     for arg in &kprobe.args {
-        match arg.arg.as_ref() {
-            Some(pb::kprobe_argument::Arg::FileArg(file)) => {
-                args.push(NormalizedArg::Path(&file.path));
-            }
-            Some(pb::kprobe_argument::Arg::PathArg(path)) => {
-                args.push(NormalizedArg::Path(&path.path));
-            }
-            Some(pb::kprobe_argument::Arg::SockArg(sock)) => {
-                args.push(NormalizedArg::Sock {
-                    saddr: &sock.saddr,
-                    daddr: &sock.daddr,
-                });
-            }
-            Some(pb::kprobe_argument::Arg::StringArg(raw)) => {
-                args.push(NormalizedArg::Path(raw));
-            }
-            _ => {}
+        if let Some(norm) = normalize_proto_arg(arg) {
+            args.push(norm);
         }
     }
+    let return_arg = kprobe.r#return.as_ref().and_then(normalize_proto_arg);
+    let has_enforcing_action =
+        is_enforcing_action_code(kprobe.action) || is_enforcing_action_code(kprobe.return_action);
 
     let pod = kprobe
         .process
@@ -210,7 +249,9 @@ pub fn map_proto_event(
             pod,
             function_name: &kprobe.function_name,
             policy_name: &kprobe.policy_name,
+            has_enforcing_action,
             args,
+            return_arg,
         },
         cfg,
     ))
@@ -231,16 +272,25 @@ fn evaluate_kprobe(
         NormalizedArg::Sock { .. } => false,
     });
 
-    if !policy_match && !path_match {
+    if !path_match && !(policy_match && kprobe.has_enforcing_action) {
         return None;
     }
 
-    let remote_ip = kprobe.args.iter().find_map(|arg| match arg {
-        NormalizedArg::Sock { saddr, daddr } => {
-            extract_remote_peer_ip(kprobe.function_name, saddr, daddr)
-        }
-        NormalizedArg::Path(_) => None,
-    });
+    // Never turn a canary file-prefix match into DropIp even if the event also carries a sock_arg.
+    let remote_ip = if path_match {
+        None
+    } else {
+        kprobe
+            .args
+            .iter()
+            .chain(kprobe.return_arg.iter())
+            .find_map(|arg| match arg {
+                NormalizedArg::Sock { daddr } => {
+                    extract_remote_peer_ip(kprobe.function_name, daddr)
+                }
+                NormalizedArg::Path(_) => None,
+            })
+    };
 
     let workload = build_workload(kprobe.cluster_name, kprobe.node_name, kprobe.pod);
     let rule = if !kprobe.policy_name.is_empty() {
@@ -297,19 +347,15 @@ fn matches_any_prefix(path: &str, prefixes: &[String]) -> bool {
     })
 }
 
-fn extract_remote_peer_ip(function_name: &str, saddr: &str, daddr: &str) -> Option<IpAddr> {
+fn extract_remote_peer_ip(function_name: &str, daddr: &str) -> Option<IpAddr> {
     let lower = function_name.to_ascii_lowercase();
     // Never treat local bind/listen socket addresses as external peer IPs.
     if lower.contains("bind") || lower.contains("listen") {
         return None;
     }
 
-    if lower.contains("accept") || lower.contains("rcv") || lower.contains("recv") {
-        return parse_non_unspecified_ip(saddr).or_else(|| parse_non_unspecified_ip(daddr));
-    }
-
-    // For outbound/generic socket kprobes, only accept `daddr` as the authentic remote peer
-    // so local pod `saddr` values are never misclassified as attacker IPs.
+    // In Linux `struct sock` / Tetragon `KprobeSock`, `daddr` (`skc_daddr`) is the remote
+    // peer IP and `saddr` (`skc_rcv_saddr`) is the local bound IP. Never fall back to `saddr`.
     parse_non_unspecified_ip(daddr)
 }
 

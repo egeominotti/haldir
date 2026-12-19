@@ -124,7 +124,6 @@ impl GrpcStreamIngestor {
 
             let mut stream = match open_res {
                 Ok(resp) => {
-                    current_backoff = backoff.initial_backoff;
                     debug!(endpoint = %endpoint, "connected to Tetragon GetEvents stream");
                     resp.into_inner()
                 }
@@ -156,6 +155,9 @@ impl GrpcStreamIngestor {
 
                 match next_msg {
                     Ok(Some(event)) => {
+                        // Only reset exponential backoff after receiving an actual event so
+                        // immediate-EOF or fast-failing streams back off cleanly.
+                        current_backoff = backoff.initial_backoff;
                         stats.events_seen = stats.events_seen.saturating_add(1);
                         match map_proto_event(&event, &cfg) {
                             Ok(Some(obs)) => match sink.handle(obs).await {

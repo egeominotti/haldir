@@ -12,12 +12,12 @@ use haldir_tetragon::pb::fine_guidance_sensors_server::{
     FineGuidanceSensors, FineGuidanceSensorsServer,
 };
 use haldir_tetragon::pb::{
-    GetEventsRequest, GetEventsResponse, KprobeAction, KprobeArgument, KprobeFile, Pod, Process,
-    ProcessExec, ProcessKprobe, get_events_response, kprobe_argument,
+    GetEventsRequest, GetEventsResponse, KprobeAction, KprobeArgument, KprobeFile, KprobeSock, Pod,
+    Process, ProcessExec, ProcessKprobe, get_events_response, kprobe_argument,
 };
 use haldir_tetragon::{
     CorePipelineSink, GrpcBackoffConfig, GrpcStreamIngestor, JsonStreamIngestor,
-    TetragonFilterConfig, map_json_event, process_observation,
+    TetragonFilterConfig, map_json_event, map_proto_event, process_observation,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -391,24 +391,102 @@ async fn test_mapper_zero_fp_and_async_reader_edge_cases() {
         }) if rule == "haldir-canary-monitor"
     ));
 
-    // Local bind must never promote saddr to remote_ip; inbound accept reads saddr;
+    // Local bind must never promote saddr to remote_ip; return sock_arg daddr is used for
+    // inet_csk_accept; saddr is NEVER promoted even when daddr is empty/unspecified;
     // IPv4-mapped IPv6 daddr is canonicalized to IPv4.
-    let bind_evt = r#"{"process_kprobe":{"process":{"pod":{"namespace":"prod","name":"app"}},"function_name":"security_socket_bind","args":[{"sock_arg":{"saddr":"10.0.0.5","daddr":"0.0.0.0"}}],"policy_name":"net-watch"}}"#;
+    let bind_evt = r#"{"process_kprobe":{"process":{"pod":{"namespace":"prod","name":"app"}},"function_name":"security_socket_bind","args":[{"sock_arg":{"saddr":"10.0.0.5","daddr":"0.0.0.0"}}],"action":"KPROBE_ACTION_SIGKILL","policy_name":"net-watch"}}"#;
     assert!(matches!(
         map_json_event(bind_evt, &cfg).expect("bind"),
         Some(Observation::KernelCanaryTripped { remote_ip: None, .. })
     ));
 
-    let accept_evt = r#"{"process_kprobe":{"process":{"pod":{"namespace":"prod","name":"app"}},"function_name":"inet_csk_accept","args":[{"sock_arg":{"saddr":"198.51.100.88","daddr":"10.0.0.5"}}],"policy_name":"net-watch"}}"#;
+    let saddr_only_accept = r#"{"process_kprobe":{"process":{"pod":{"namespace":"prod","name":"app"}},"function_name":"inet_csk_accept","return":{"sock_arg":{"saddr":"10.0.0.5","daddr":"0.0.0.0"}},"action":"KPROBE_ACTION_SIGKILL","policy_name":"net-watch"}}"#;
     assert!(matches!(
-        map_json_event(accept_evt, &cfg).expect("accept"),
+        map_json_event(saddr_only_accept, &cfg).expect("saddr only"),
+        Some(Observation::KernelCanaryTripped { remote_ip: None, .. })
+    ));
+
+    let accept_return_evt = r#"{"process_kprobe":{"process":{"pod":{"namespace":"prod","name":"app"}},"function_name":"inet_csk_accept","return":{"sock_arg":{"saddr":"10.0.0.5","daddr":"198.51.100.88"}},"return_action":"KPROBE_ACTION_OVERRIDE","policy_name":"net-watch"}}"#;
+    assert!(matches!(
+        map_json_event(accept_return_evt, &cfg).expect("accept return"),
         Some(Observation::KernelCanaryTripped {
             remote_ip: Some(ip),
             ..
         }) if ip == IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88))
     ));
 
-    let v6_mapped = r#"{"process_kprobe":{"process":{"pod":{"namespace":"prod","name":"app"}},"function_name":"tcp_connect","args":[{"sock_arg":{"saddr":"10.0.0.5","daddr":"::ffff:198.51.100.77"}}],"policy_name":"net-watch"}}"#;
+    // Proto return_action + return sock_arg parity check.
+    let accept_proto = GetEventsResponse {
+        event: Some(get_events_response::Event::ProcessKprobe(ProcessKprobe {
+            process: Some(Process {
+                pod: Some(Pod {
+                    namespace: "prod".to_owned(),
+                    name: "app".to_owned(),
+                    ..Pod::default()
+                }),
+                ..Process::default()
+            }),
+            function_name: "inet_csk_accept".to_owned(),
+            r#return: Some(KprobeArgument {
+                arg: Some(kprobe_argument::Arg::SockArg(KprobeSock {
+                    saddr: "10.0.0.5".to_owned(),
+                    daddr: "198.51.100.88".to_owned(),
+                    ..KprobeSock::default()
+                })),
+            }),
+            return_action: KprobeAction::Override as i32,
+            policy_name: "net-watch".to_owned(),
+            ..ProcessKprobe::default()
+        })),
+        cluster_name: "prod-us".to_owned(),
+        ..GetEventsResponse::default()
+    };
+    assert!(matches!(
+        map_proto_event(&accept_proto, &cfg).expect("accept proto"),
+        Some(Observation::KernelCanaryTripped {
+            remote_ip: Some(ip),
+            ..
+        }) if ip == IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88))
+    ));
+
+    // sigkill_policies match WITHOUT path_match and with non-enforcing action must be ignored.
+    let non_enforcing_policy = r#"{"process_kprobe":{"process":{"pod":{"namespace":"prod","name":"app"}},"function_name":"tcp_connect","args":[{"sock_arg":{"saddr":"10.0.0.5","daddr":"198.51.100.77"}}],"action":"KPROBE_ACTION_POST","policy_name":"net-watch"}}"#;
+    assert_eq!(
+        map_json_event(non_enforcing_policy, &cfg).expect("post policy"),
+        None
+    );
+    let non_enforcing_proto = GetEventsResponse {
+        event: Some(get_events_response::Event::ProcessKprobe(ProcessKprobe {
+            function_name: "tcp_connect".to_owned(),
+            args: vec![KprobeArgument {
+                arg: Some(kprobe_argument::Arg::SockArg(KprobeSock {
+                    saddr: "10.0.0.5".to_owned(),
+                    daddr: "198.51.100.77".to_owned(),
+                    ..KprobeSock::default()
+                })),
+            }],
+            action: KprobeAction::Nopost as i32,
+            policy_name: "net-watch".to_owned(),
+            ..ProcessKprobe::default()
+        })),
+        ..GetEventsResponse::default()
+    };
+    assert_eq!(
+        map_proto_event(&non_enforcing_proto, &cfg).expect("nopost proto"),
+        None
+    );
+
+    // A canary path match carrying a sock_arg MUST stay remote_ip: None (IsolateWorkload).
+    let path_and_sock = r#"{"process_kprobe":{"process":{"pod":{"namespace":"prod","name":"app"}},"function_name":"security_file_open","args":[{"file_arg":{"path":"/etc/haldir-canary/aws_creds"}},{"sock_arg":{"saddr":"10.0.0.5","daddr":"198.51.100.77"}}],"action":"KPROBE_ACTION_SIGKILL","policy_name":"haldir-canary-sigkill"}}"#;
+    assert!(matches!(
+        map_json_event(path_and_sock, &cfg).expect("path and sock"),
+        Some(Observation::KernelCanaryTripped {
+            remote_ip: None,
+            ..
+        })
+    ));
+
+    let v6_mapped = r#"{"process_kprobe":{"process":{"pod":{"namespace":"prod","name":"app"}},"function_name":"tcp_connect","args":[{"sock_arg":{"saddr":"10.0.0.5","daddr":"::ffff:198.51.100.77"}}],"action":"KPROBE_ACTION_SIGKILL","policy_name":"net-watch"}}"#;
     assert!(matches!(
         map_json_event(v6_mapped, &cfg).expect("v6 mapped"),
         Some(Observation::KernelCanaryTripped {
@@ -543,5 +621,193 @@ async fn test_grpc_reconnects_after_initial_stream_close() {
     assert!(stats.reconnects >= 1);
     assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     assert_eq!(stats.observations_emitted, 1);
+    store.close_async().await.expect("close sqlite");
+}
+
+#[tokio::test]
+async fn test_grpc_immediate_eof_grows_exponential_backoff() {
+    struct EofThenCanaryServer {
+        timestamps: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+        canary: GetEventsResponse,
+    }
+
+    #[tonic::async_trait]
+    impl FineGuidanceSensors for EofThenCanaryServer {
+        type GetEventsStream =
+            Pin<Box<dyn Stream<Item = Result<GetEventsResponse, Status>> + Send + 'static>>;
+
+        async fn get_events(
+            &self,
+            _request: Request<GetEventsRequest>,
+        ) -> Result<Response<Self::GetEventsStream>, Status> {
+            let attempt = {
+                let mut guard = self.timestamps.lock().expect("lock timestamps");
+                let idx = guard.len();
+                guard.push(tokio::time::Instant::now());
+                idx
+            };
+            let (tx, rx) = mpsc::channel(4);
+            let canary = self.canary.clone();
+            tokio::spawn(async move {
+                if attempt >= 3 {
+                    let _ = tx.send(Ok(canary)).await;
+                    tx.closed().await;
+                }
+            });
+            Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+    }
+
+    let (_dir, store) = open_temp_store();
+    let ban_table = Arc::new(BanTable::new(Vec::new()));
+    let sink = CorePipelineSink::with_clock(
+        enforcing_policy(),
+        Arc::clone(&ban_table),
+        store.clone(),
+        Arc::new(|| NOW_MS),
+    );
+    let canary = GetEventsResponse {
+        event: Some(get_events_response::Event::ProcessKprobe(ProcessKprobe {
+            process: Some(Process {
+                pod: Some(Pod {
+                    namespace: "prod".to_owned(),
+                    name: "backoff-pod".to_owned(),
+                    ..Pod::default()
+                }),
+                ..Process::default()
+            }),
+            function_name: "security_file_open".to_owned(),
+            args: vec![KprobeArgument {
+                arg: Some(kprobe_argument::Arg::FileArg(KprobeFile {
+                    path: "/etc/haldir-canary/backoff".to_owned(),
+                    ..KprobeFile::default()
+                })),
+            }],
+            action: KprobeAction::Sigkill as i32,
+            policy_name: "haldir-canary-sigkill".to_owned(),
+            ..ProcessKprobe::default()
+        })),
+        cluster_name: "prod-us".to_owned(),
+        ..GetEventsResponse::default()
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let (server_shutdown_tx, mut server_shutdown_rx) = watch::channel(false);
+    let timestamps = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = EofThenCanaryServer {
+        timestamps: Arc::clone(&timestamps),
+        canary,
+    };
+    let server_task = tokio::spawn(async move {
+        Server::builder()
+            .add_service(FineGuidanceSensorsServer::new(server))
+            .serve_with_incoming_shutdown(incoming, async move {
+                let _ = server_shutdown_rx.changed().await;
+            })
+            .await
+    });
+
+    let (client_shutdown_tx, client_shutdown_rx) = watch::channel(false);
+    let client_task = tokio::spawn(async move {
+        GrpcStreamIngestor::connect_and_stream_with_backoff(
+            format!("http://{addr}"),
+            filter_cfg(),
+            sink,
+            GrpcBackoffConfig {
+                initial_backoff: Duration::from_millis(30),
+                max_backoff: Duration::from_millis(120),
+            },
+            client_shutdown_rx,
+        )
+        .await
+    });
+
+    wait_for_outbox_len(&store, 1).await;
+    let _ = client_shutdown_tx.send(true);
+    let _ = server_shutdown_tx.send(true);
+    let stats = client_task.await.expect("join client").expect("grpc ok");
+    let _ = server_task.await.expect("join server");
+
+    let recorded = timestamps.lock().expect("lock timestamps").clone();
+    assert!(recorded.len() >= 4, "expected >= 4 RPC attempts, got {}", recorded.len());
+    let gap_0_1 = recorded[1].duration_since(recorded[0]);
+    let gap_1_2 = recorded[2].duration_since(recorded[1]);
+    let gap_2_3 = recorded[3].duration_since(recorded[2]);
+    // Expected sleeps: 30ms, 60ms, 120ms (must not reset to 30ms on empty Ok(None) streams).
+    assert!(gap_0_1 >= Duration::from_millis(25), "gap_0_1={gap_0_1:?}");
+    assert!(gap_1_2 >= Duration::from_millis(50), "gap_1_2={gap_1_2:?}");
+    assert!(gap_2_3 >= Duration::from_millis(100), "gap_2_3={gap_2_3:?}");
+    assert_eq!(stats.reconnects, 3);
+    assert_eq!(stats.observations_emitted, 1);
+    store.close_async().await.expect("close sqlite");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_tail_file_handles_unix_rename_log_rotation() {
+    let (dir, store) = open_temp_store();
+    let log_path = dir.path().join("tetragon.jsonl");
+    let rotated_path = dir.path().join("tetragon.jsonl.1");
+    let event1 = r#"{"process_kprobe":{"process":{"pod":{"namespace":"prod","name":"pod-before-rotate"}},"function_name":"security_file_open","args":[{"file_arg":{"path":"/etc/haldir-canary/one"}}],"action":"KPROBE_ACTION_SIGKILL","policy_name":"haldir-canary-sigkill"},"cluster_name":"prod-us"}"#;
+    let event2 = r#"{"process_kprobe":{"process":{"pod":{"namespace":"prod","name":"pod-after-rotate"}},"function_name":"security_file_open","args":[{"file_arg":{"path":"/etc/haldir-canary/two"}}],"action":"KPROBE_ACTION_SIGKILL","policy_name":"haldir-canary-sigkill"},"cluster_name":"prod-us"}"#;
+
+    // Include a trailing unterminated fragment on the old file to verify rotation clears pending bytes.
+    tokio::fs::write(&log_path, format!("{event1}\n{{\"partial\":"))
+        .await
+        .expect("write initial log");
+
+    let ban_table = Arc::new(BanTable::new(Vec::new()));
+    let sink = CorePipelineSink::with_clock(
+        enforcing_policy(),
+        Arc::clone(&ban_table),
+        store.clone(),
+        Arc::new(|| NOW_MS),
+    );
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let tail_path = log_path.clone();
+    let cfg = filter_cfg();
+    let handle = tokio::spawn(async move {
+        JsonStreamIngestor::tail_file_with_interval(
+            tail_path,
+            &cfg,
+            &sink,
+            Duration::from_millis(20),
+            shutdown_rx,
+        )
+        .await
+    });
+
+    wait_for_outbox_len(&store, 1).await;
+
+    // Rotate the log file by rename and create a new file at the original path.
+    tokio::fs::rename(&log_path, &rotated_path)
+        .await
+        .expect("rename old log");
+    tokio::fs::write(&log_path, format!("{event2}\n"))
+        .await
+        .expect("write rotated log");
+
+    wait_for_outbox_len(&store, 2).await;
+
+    let _ = shutdown_tx.send(true);
+    let stats = handle.await.expect("join tail task").expect("tail ok");
+    assert_eq!(stats.observations_emitted, 2);
+    assert_eq!(stats.parse_errors, 0);
+
+    let rows = store
+        .claim_pending_outbox_async(NOW_MS, 10)
+        .await
+        .expect("claim outbox");
+    assert_eq!(rows.len(), 2);
+    let pods: Vec<&str> = rows
+        .iter()
+        .filter_map(|row| match &row.action {
+            EnforcementAction::IsolateWorkload { pod, .. } => Some(pod.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pods, vec!["pod-before-rotate", "pod-after-rotate"]);
     store.close_async().await.expect("close sqlite");
 }
