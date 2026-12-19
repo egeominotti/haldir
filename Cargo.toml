@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/haldir-core",
     "crates/haldir-ebpf-common",
+    "crates/haldir-storage",
 ]
 exclude = [
     "crates/haldir-ebpf",
@@ -44,3 +45,4 @@ arc-swap = "1.9"
 ipnet = "2.11"
 base64 = "0.22"
 proptest = "1.12"
+tempfile = "3.27"

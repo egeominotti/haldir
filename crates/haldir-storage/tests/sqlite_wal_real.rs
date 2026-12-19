@@ -1,0 +1,541 @@
+use std::collections::VecDeque;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+
+use haldir_core::{
+    ActorClass, ActorKey, ActorState, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord,
+    ContainmentState, EnforcementAction, EnforcementCommand, KeyRing, RegisteredCanary, VfsDelta,
+    CanaryEngine,
+};
+use haldir_storage::{OutboxStatus, SessionRecord, SqliteStore, StorageError};
+use tempfile::TempDir;
+use tokio::sync::Barrier;
+
+fn sample_trip_and_audit(
+    ip: IpAddr,
+    canary_id: CanaryId,
+    timestamp_ms: u64,
+    epoch_window: u64,
+    ttl_secs: u64,
+) -> (CanaryTripRecord, EnforcementCommand, AuditRecord) {
+    let action = EnforcementAction::DropIp { ip, ttl_secs };
+    let cmd = EnforcementCommand::new(action.clone(), Some(canary_id), epoch_window, timestamp_ms, ttl_secs);
+    let trip = CanaryTripRecord {
+        timestamp_ms,
+        actor: ActorKey::Ip(ip),
+        canary_id,
+        kind: CanaryKind::Route,
+        token_hash: [0xAB; 32],
+        source: "path".to_owned(),
+        action: action.clone(),
+        shadow_mode: false,
+    };
+    let audit = AuditRecord {
+        timestamp_ms,
+        actor: ActorKey::Ip(ip),
+        actor_class: ActorClass::Scanner,
+        containment: ContainmentState::Blocked,
+        offense_count: 1,
+        canary_id: Some(canary_id),
+        canary_kind: Some(CanaryKind::Route),
+        action: Some(action),
+        decision: "deny_blocked".to_owned(),
+        shadow_mode: false,
+        reason: "hard_canary_tripped".to_owned(),
+    };
+    (trip, cmd, audit)
+}
+
+#[test]
+fn test_atomic_trip_outbox_idempotency_and_restart_recovery() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("nested").join("haldir.sqlite");
+    let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+    let mapped_ip = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc633, 0x640a));
+    let canary_id = CanaryId([1, 2, 3, 4, 5, 6, 7, 8]);
+
+    let (trip1, cmd1, audit1) = sample_trip_and_audit(ip, canary_id, 1_000, 1, 300);
+    // Same canonical target + canary + epoch_window => identical idempotency key.
+    let (trip2, cmd2, audit2) = sample_trip_and_audit(mapped_ip, canary_id, 2_000, 1, 300);
+    assert_eq!(cmd1.idempotency_key, cmd2.idempotency_key);
+
+    let first_row = {
+        let store = SqliteStore::open(&db_path).expect("open store");
+        store
+            .record_trip_and_enqueue_atomic(&trip1, std::slice::from_ref(&cmd1), &audit1)
+            .expect("first atomic write");
+        // Duplicate idempotency_key must be deduplicated cleanly via INSERT OR IGNORE.
+        store
+            .record_trip_and_enqueue_atomic(&trip2, &[cmd2], &audit2)
+            .expect("duplicate atomic write");
+
+        let pending = store.claim_pending_outbox(5_000, 10).expect("claim pending");
+        assert_eq!(pending.len(), 1);
+        pending[0].clone()
+        // Drop without acking or explicit close to simulate restart with pending work.
+    };
+
+    let reopened = SqliteStore::open(&db_path).expect("reopen store");
+    let recovered = reopened
+        .claim_pending_outbox(5_000, 10)
+        .expect("claim after reopen");
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0], first_row);
+    assert_eq!(recovered[0].idempotency_key, cmd1.idempotency_key);
+    assert_eq!(recovered[0].action, cmd1.action);
+    assert_eq!(recovered[0].status, OutboxStatus::Pending);
+    assert_eq!(recovered[0].attempts, 0);
+    assert_eq!(recovered[0].created_at_ms, 1_000);
+    assert_eq!(recovered[0].ttl_secs, 300);
+
+    let counts = reopened.count_rows().expect("count rows");
+    assert_eq!(counts.canary_trips, 2);
+    assert_eq!(counts.outbox_pending, 1);
+    assert_eq!(counts.audit_events, 2);
+
+    let audits = reopened.list_audit_events(10).expect("list audits");
+    assert_eq!(audits.len(), 2);
+    assert_eq!(audits[0], audit1);
+    assert_eq!(audits[1], audit2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_64_concurrent_writers_no_sqlite_busy_or_lost_rows() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("concurrent.sqlite");
+    let store = SqliteStore::open(&db_path).expect("open store");
+    let barrier = Arc::new(Barrier::new(64));
+
+    let mut handles = Vec::with_capacity(64);
+    for i in 0u8..64 {
+        let store = store.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, i));
+            let canary_id = CanaryId([0, 0, 0, 0, 0, 0, 0, i]);
+            let (trip, cmd, audit) = sample_trip_and_audit(ip, canary_id, 10_000 + u64::from(i), 1, 600);
+            let mut actor = ActorState::new(ActorKey::Ip(ip));
+            actor.offense_count = 1;
+            actor.containment = ContainmentState::Blocked;
+            actor.expires_at_ms = 610_000;
+            let session_id = format!("sess-{i}");
+            let deltas = vec![
+                VfsDelta::Mkdir {
+                    path: "/tmp/loot".to_owned(),
+                },
+                VfsDelta::WriteFile {
+                    path: format!("/tmp/loot/item-{i}"),
+                    content: format!("payload-{i}\n"),
+                },
+            ];
+
+            barrier.wait().await;
+
+            store.upsert_actor_async(&actor).await.expect("upsert actor");
+            store
+                .record_trip_and_enqueue_atomic_async(&trip, &[cmd], &audit)
+                .await
+                .expect("record trip");
+            store
+                .save_vfs_overlay_async(&session_id, &deltas)
+                .await
+                .expect("save overlay");
+            // Concurrent readers/claimers interleave with writers.
+            let _ = store
+                .claim_pending_outbox_async(20_000, 8)
+                .await
+                .expect("claim pending");
+        }));
+    }
+
+    for handle in handles {
+        handle.await.expect("task join");
+    }
+
+    let pending = store
+        .claim_pending_outbox_async(20_000, 100)
+        .await
+        .expect("claim all");
+    assert_eq!(pending.len(), 64);
+
+    // Concurrently ack all 64 distinct outbox rows.
+    let ack_barrier = Arc::new(Barrier::new(64));
+    let mut ack_handles = Vec::with_capacity(64);
+    for row in pending {
+        let store = store.clone();
+        let ack_barrier = Arc::clone(&ack_barrier);
+        ack_handles.push(tokio::spawn(async move {
+            ack_barrier.wait().await;
+            store.ack_outbox_async(row.id).await.expect("ack row");
+        }));
+    }
+    for handle in ack_handles {
+        handle.await.expect("ack join");
+    }
+
+    let counts = store.count_rows_async().await.expect("count rows");
+    assert_eq!(counts.actors, 64);
+    assert_eq!(counts.canary_trips, 64);
+    assert_eq!(counts.audit_events, 64);
+    assert_eq!(counts.outbox_pending, 0);
+    assert_eq!(counts.outbox_delivered, 64);
+    assert_eq!(counts.outbox_dead_letter, 0);
+    assert_eq!(counts.vfs_overlays, 64);
+
+    for i in 0u8..64 {
+        let loaded = store
+            .load_vfs_overlay_async(&format!("sess-{i}"))
+            .await
+            .expect("load overlay");
+        assert_eq!(loaded.len(), 2);
+    }
+}
+
+#[test]
+fn test_vfs_overlay_roundtrip_and_ttl_pruning() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("prune.sqlite");
+
+    let active_deltas = vec![
+        VfsDelta::Mkdir {
+            path: "/tmp/keep".to_owned(),
+        },
+        VfsDelta::WriteFile {
+            path: "/tmp/keep/flag".to_owned(),
+            content: "pwned\n".to_owned(),
+        },
+        VfsDelta::Remove {
+            path: "/srv/app/old".to_owned(),
+        },
+    ];
+    let expired_deltas = vec![VfsDelta::WriteFile {
+        path: "/tmp/old".to_owned(),
+        content: "stale\n".to_owned(),
+    }];
+
+    {
+        let store = SqliteStore::open(&db_path).expect("open store");
+        let ip1 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let ip2 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let ip3 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3));
+        let ip4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 4));
+
+        // Actors + sessions (one expired, one active).
+        let actor1 = ActorState::new(ActorKey::Ip(ip1));
+        let actor2 = ActorState::new(ActorKey::Ip(ip2));
+        store.upsert_actor(&actor1).expect("upsert actor1");
+        store.upsert_actor(&actor2).expect("upsert actor2");
+        store
+            .upsert_session(&SessionRecord {
+                session_id: "sess-expired".to_owned(),
+                actor: ActorKey::Ip(ip1),
+                surface: "ssh".to_owned(),
+                cwd: "/home/deploy".to_owned(),
+                created_at_ms: 100,
+                last_active_ms: 200,
+                expires_at_ms: 500,
+            })
+            .expect("upsert expired session");
+        store
+            .upsert_session(&SessionRecord {
+                session_id: "sess-active".to_owned(),
+                actor: ActorKey::Ip(ip2),
+                surface: "ssh".to_owned(),
+                cwd: "/home/deploy".to_owned(),
+                created_at_ms: 1_000,
+                last_active_ms: 1_500,
+                expires_at_ms: 5_000,
+            })
+            .expect("upsert active session");
+
+        store
+            .save_vfs_overlay("sess-expired", &expired_deltas)
+            .expect("save expired overlay");
+        store
+            .save_vfs_overlay("sess-active", &active_deltas)
+            .expect("save active overlay");
+        // Overlay saved without an explicit session row must survive pruning.
+        store
+            .save_vfs_overlay("sess-standalone", &active_deltas)
+            .expect("save standalone overlay");
+
+        // Old delivered outbox + audit (should be pruned at cutoff 1000).
+        let (t1, c1, a1) = sample_trip_and_audit(ip1, CanaryId([1; 8]), 100, 1, 60);
+        store
+            .record_trip_and_enqueue_atomic(&t1, &[c1], &a1)
+            .expect("insert delivered old");
+        // Old dead_letter outbox + audit (should be pruned at cutoff 1000).
+        let (t2, c2, a2) = sample_trip_and_audit(ip2, CanaryId([2; 8]), 200, 1, 60);
+        store
+            .record_trip_and_enqueue_atomic(&t2, &[c2], &a2)
+            .expect("insert dead_letter old");
+        // Old PENDING outbox (MUST NEVER be deleted by prune_expired!).
+        let (t3, c3, a3) = sample_trip_and_audit(ip3, CanaryId([3; 8]), 300, 1, 60);
+        store
+            .record_trip_and_enqueue_atomic(&t3, &[c3], &a3)
+            .expect("insert pending old");
+        // Fresh delivered outbox + audit (should be preserved at cutoff 1000).
+        let (t4, c4, a4) = sample_trip_and_audit(ip4, CanaryId([4; 8]), 2_000, 1, 60);
+        store
+            .record_trip_and_enqueue_atomic(&t4, &[c4], &a4)
+            .expect("insert delivered fresh");
+
+        let rows = store.claim_pending_outbox(3_000, 10).expect("claim all");
+        assert_eq!(rows.len(), 4);
+        store.ack_outbox(rows[0].id).expect("ack old delivered");
+        store
+            .nack_outbox(rows[1].id, 5_000, 1, "boom")
+            .expect("nack old to dead_letter");
+        // Leave rows[2] pending!
+        store.ack_outbox(rows[3].id).expect("ack fresh delivered");
+        store.close().expect("clean close");
+    }
+
+    let reopened = SqliteStore::open(&db_path).expect("reopen");
+    // Verify VFS deltas survive reopen before pruning.
+    assert_eq!(
+        reopened.load_vfs_overlay("sess-active").expect("load active"),
+        active_deltas
+    );
+    assert_eq!(
+        reopened
+            .load_vfs_overlay("sess-standalone")
+            .expect("load standalone"),
+        active_deltas
+    );
+    assert!(
+        reopened
+            .load_vfs_overlay("sess-missing")
+            .expect("load missing")
+            .is_empty()
+    );
+
+    let stats = reopened.prune_expired(1_000).expect("prune expired");
+    assert_eq!(stats.outbox_deleted, 2);
+    assert_eq!(stats.audit_events_deleted, 3);
+    assert_eq!(stats.sessions_deleted, 1);
+    assert_eq!(stats.vfs_overlays_deleted, 1);
+    assert_eq!(stats.canary_trips_deleted, 2); // pending row keeps its trip_id
+
+    let pending = reopened
+        .claim_pending_outbox(5_000, 10)
+        .expect("claim pending after prune");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].created_at_ms, 300);
+    assert_eq!(pending[0].status, OutboxStatus::Pending);
+
+    assert!(
+        reopened
+            .load_vfs_overlay("sess-expired")
+            .expect("expired pruned")
+            .is_empty()
+    );
+    assert_eq!(
+        reopened
+            .load_vfs_overlay("sess-active")
+            .expect("active retained"),
+        active_deltas
+    );
+    assert_eq!(
+        reopened
+            .load_vfs_overlay("sess-standalone")
+            .expect("standalone retained"),
+        active_deltas
+    );
+
+    let counts = reopened.count_rows().expect("counts after prune");
+    assert_eq!(counts.outbox_pending, 1);
+    assert_eq!(counts.outbox_delivered, 1);
+    assert_eq!(counts.outbox_dead_letter, 0);
+    assert_eq!(counts.audit_events, 1);
+    assert_eq!(counts.sessions, 1);
+    assert_eq!(counts.vfs_overlays, 2);
+    assert_eq!(counts.canary_trips, 2);
+}
+
+#[test]
+fn test_outbox_nack_retry_and_dead_letter() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("retry.sqlite");
+    let store = SqliteStore::open(&db_path).expect("open");
+
+    let (trip, cmd, audit) = sample_trip_and_audit(
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42)),
+        CanaryId([9; 8]),
+        100,
+        1,
+        120,
+    );
+    store
+        .record_trip_and_enqueue_atomic(&trip, &[cmd], &audit)
+        .expect("insert");
+
+    assert!(
+        store
+            .claim_pending_outbox(99, 10)
+            .expect("claim before ready")
+            .is_empty()
+    );
+
+    let rows = store.claim_pending_outbox(100, 10).expect("claim ready");
+    assert_eq!(rows.len(), 1);
+    let id = rows[0].id;
+
+    store
+        .nack_outbox(id, 500, 2, "timeout 1")
+        .expect("nack 1");
+    assert!(
+        store
+            .claim_pending_outbox(499, 10)
+            .expect("claim before backoff")
+            .is_empty()
+    );
+    let retry_rows = store
+        .claim_pending_outbox(500, 10)
+        .expect("claim after backoff");
+    assert_eq!(retry_rows.len(), 1);
+    assert_eq!(retry_rows[0].attempts, 1);
+    assert_eq!(retry_rows[0].status, OutboxStatus::Pending);
+    assert_eq!(retry_rows[0].last_error.as_deref(), Some("timeout 1"));
+
+    store
+        .nack_outbox(id, 1_000, 2, "timeout 2")
+        .expect("nack 2 -> dead_letter");
+    assert!(
+        store
+            .claim_pending_outbox(10_000, 10)
+            .expect("dead letter never claimed")
+            .is_empty()
+    );
+
+    // Calling ack on a dead-lettered row must not resurrect it to delivered.
+    store.ack_outbox(id).expect("ack dead letter is noop");
+    let counts = store.count_rows().expect("counts");
+    assert_eq!(counts.outbox_dead_letter, 1);
+    assert_eq!(counts.outbox_delivered, 0);
+}
+
+#[test]
+fn test_actor_and_canary_persistence_and_revocation() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("actors_canaries.sqlite");
+
+    let canonical_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
+    let mapped_ip = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc633, 0x644d));
+    let mut actor = ActorState::new(ActorKey::Ip(mapped_ip));
+    actor.class = ActorClass::AiAgent;
+    actor.containment = ContainmentState::Tarpitted;
+    actor.expires_at_ms = 99_999;
+    actor.offense_count = 3;
+    actor.suspicion_score = 7;
+    actor.inter_arrival_ms = VecDeque::from([120, 450, 130]);
+    actor.last_seen_ms = Some(12_345);
+
+    let engine = CanaryEngine::new(KeyRing::new(1, [0x55; 32], Vec::new()), Vec::new());
+    let mut aws_canary = engine.mint_aws_keypair(CanaryId([0x10; 8]));
+    aws_canary.created_at_ms = 1_111;
+    let ssh_canary = RegisteredCanary {
+        id: CanaryId([0x20; 8]),
+        kind: CanaryKind::SshPubKey,
+        token: "SHA256:abcdef1234567890".to_owned(),
+        secret: None,
+        scope: "ssh:pubkey".to_owned(),
+        revoked: false,
+        created_at_ms: 2_222,
+    };
+
+    {
+        let store = SqliteStore::open(&db_path).expect("open");
+        store.upsert_actor(&actor).expect("upsert actor");
+        let fetched = store
+            .get_actor(&ActorKey::Ip(canonical_ip))
+            .expect("get actor by canonical ip")
+            .expect("actor exists");
+        assert_eq!(fetched.key, ActorKey::Ip(canonical_ip));
+        assert_eq!(fetched.class, ActorClass::AiAgent);
+        assert_eq!(fetched.containment, ContainmentState::Tarpitted);
+        assert_eq!(fetched.inter_arrival_ms, VecDeque::from([120, 450, 130]));
+        assert_eq!(fetched.last_seen_ms, Some(12_345));
+
+        store.save_canary(&aws_canary).expect("save aws canary");
+        store.save_canary(&ssh_canary).expect("save ssh canary");
+        assert!(
+            store
+                .revoke_canary(aws_canary.id)
+                .expect("revoke existing")
+        );
+        assert!(
+            !store
+                .revoke_canary(aws_canary.id)
+                .expect("revoke already revoked")
+        );
+    }
+
+    let reopened = SqliteStore::open(&db_path).expect("reopen");
+    let active = reopened
+        .load_active_canaries()
+        .expect("load active canaries");
+    assert_eq!(active, vec![ssh_canary]);
+}
+
+#[test]
+fn test_migrations_idempotent_and_wal_pragmas() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("meta.sqlite");
+
+    {
+        let store = SqliteStore::open(&db_path).expect("open 1");
+        store.close().expect("close 1");
+    }
+    {
+        let store = SqliteStore::open(&db_path).expect("open 2");
+        store.close().expect("close 2");
+    }
+
+    let conn = rusqlite::Connection::open(&db_path).expect("inspect db");
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .expect("journal_mode");
+    assert!(mode.eq_ignore_ascii_case("wal"), "expected wal, got {mode}");
+
+    let mig_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
+        .expect("migration count");
+    assert_eq!(mig_count, 1);
+
+    let max_ver: i64 = conn
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
+        .expect("max version");
+    assert_eq!(max_ver, i64::from(haldir_storage::migrations::SCHEMA_VERSION));
+}
+
+#[test]
+fn test_explicit_close_and_atomic_rollback() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("rollback.sqlite");
+    let store = SqliteStore::open(&db_path).expect("open");
+
+    let (trip, mut bad_cmd, audit) = sample_trip_and_audit(
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)),
+        CanaryId([0xEE; 8]),
+        500,
+        1,
+        60,
+    );
+    bad_cmd.created_at_ms = u64::MAX; // exceeds SQLite signed i64 range
+
+    let err = store
+        .record_trip_and_enqueue_atomic(&trip, &[bad_cmd], &audit)
+        .expect_err("overflow must fail");
+    assert!(matches!(err, StorageError::IntegerOverflow { .. }));
+
+    let counts = store.count_rows().expect("counts");
+    assert_eq!(counts.canary_trips, 0);
+    assert_eq!(counts.outbox_pending, 0);
+    assert_eq!(counts.audit_events, 0);
+
+    let clone = store.clone();
+    store.close().expect("close");
+    let closed_err = clone.count_rows().expect_err("post-close must error");
+    assert!(matches!(closed_err, StorageError::StoreClosed));
+}
