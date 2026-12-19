@@ -118,7 +118,7 @@ mod linux_ebpf {
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
 
-    use aya::maps::{HashMap, MapData};
+    use aya::maps::{HashMap, Map, MapData};
     use haldir_core::EnforcementCommand;
     use haldir_ebpf_common::{BlockEntry, Ipv6Key};
     use ipnet::IpNet;
@@ -132,7 +132,7 @@ mod linux_ebpf {
         blocklist_v4: Mutex<HashMap<MapData, u32, BlockEntry>>,
         blocklist_v6: Mutex<HashMap<MapData, Ipv6Key, BlockEntry>>,
         allowlist: Vec<IpNet>,
-        clock_ns: Arc<dyn Fn() -> u64 + Send + Sync>,
+        clock_ns: Arc<dyn Fn() -> Result<u64, EnforceError> + Send + Sync>,
     }
 
     impl std::fmt::Debug for EbpfXdpEnforcer {
@@ -147,18 +147,18 @@ mod linux_ebpf {
         /// Opens pinned `BLOCKLIST_V4` and `BLOCKLIST_V6` maps under `pin_path` (and seeds
         /// host `/32` and `/128` allowlist entries into `ALLOWLIST_V4`/`ALLOWLIST_V6`).
         ///
-        /// Uses `/proc/uptime` as a safe, zero-`unsafe` monotonic clock matching
-        /// `bpf_ktime_get_ns()` at 10ms resolution. Use [`Self::open_with_clock`] for custom
-        /// nanosecond `CLOCK_MONOTONIC` sources.
+        /// Uses `rustix::time::clock_gettime(ClockId::Monotonic)` for zero-`unsafe`
+        /// nanosecond timestamps matching eBPF `bpf_ktime_get_ns()` (excluding suspend time).
         pub fn open(pin_path: impl AsRef<Path>, allowlist: Vec<IpNet>) -> Result<Self, EnforceError> {
-            Self::open_with_clock(pin_path, allowlist, Arc::new(monotonic_uptime_ns))
+            Self::open_with_clock(pin_path, allowlist, Arc::new(monotonic_clock_ns))
         }
 
-        /// Opens pinned BPF maps using a caller-supplied monotonic clock returning nanoseconds.
+        /// Opens pinned BPF maps using a caller-supplied fallible monotonic clock returning
+        /// nanoseconds.
         pub fn open_with_clock(
             pin_path: impl AsRef<Path>,
             allowlist: Vec<IpNet>,
-            clock_ns: Arc<dyn Fn() -> u64 + Send + Sync>,
+            clock_ns: Arc<dyn Fn() -> Result<u64, EnforceError> + Send + Sync>,
         ) -> Result<Self, EnforceError> {
             let root = pin_path.as_ref();
             let normalized: Vec<IpNet> = allowlist.into_iter().map(canonicalize_net).collect();
@@ -170,6 +170,7 @@ mod linux_ebpf {
             // precedence. Broader CIDRs are enforced before insertion in `plan_xdp_update`.
             let mut allow_v4 = open_hash_map::<u32, u8>(root, "ALLOWLIST_V4")?;
             let mut allow_v6 = open_hash_map::<Ipv6Key, u8>(root, "ALLOWLIST_V6")?;
+            let allow_flag = 1u8;
             for net in &normalized {
                 match net {
                     IpNet::V4(v4) if v4.prefix_len() == 32 => {
@@ -179,10 +180,10 @@ mod linux_ebpf {
                             octets: addr.to_ipv6_mapped().octets(),
                         };
                         allow_v4
-                            .insert(key_v4, 1u8, 0)
+                            .insert(&key_v4, &allow_flag, 0)
                             .map_err(|err| EnforceError::Ebpf(format!("ALLOWLIST_V4 insert: {err}")))?;
                         allow_v6
-                            .insert(key_v6, 1u8, 0)
+                            .insert(&key_v6, &allow_flag, 0)
                             .map_err(|err| EnforceError::Ebpf(format!("ALLOWLIST_V6 insert: {err}")))?;
                     }
                     IpNet::V6(v6) if v6.prefix_len() == 128 => {
@@ -190,7 +191,7 @@ mod linux_ebpf {
                             octets: v6.addr().octets(),
                         };
                         allow_v6
-                            .insert(key_v6, 1u8, 0)
+                            .insert(&key_v6, &allow_flag, 0)
                             .map_err(|err| EnforceError::Ebpf(format!("ALLOWLIST_V6 insert: {err}")))?;
                     }
                     _ => {}
@@ -216,7 +217,7 @@ mod linux_ebpf {
             cmd: &'a EnforcementCommand,
         ) -> Pin<Box<dyn Future<Output = Result<(), EnforceError>> + Send + 'a>> {
             Box::pin(async move {
-                let now_ns = (self.clock_ns)();
+                let now_ns = (self.clock_ns)()?;
                 let Some(update) = plan_xdp_update(cmd, &self.allowlist, now_ns) else {
                     return Ok(());
                 };
@@ -228,7 +229,7 @@ mod linux_ebpf {
                                 .blocklist_v4
                                 .lock()
                                 .map_err(|_| EnforceError::Ebpf("BLOCKLIST_V4 mutex poisoned".to_owned()))?;
-                            map.insert(key, write.entry, 0).map_err(|err| {
+                            map.insert(&key, &write.entry, 0).map_err(|err| {
                                 EnforceError::Ebpf(format!("BLOCKLIST_V4 insert: {err}"))
                             })?;
                         }
@@ -237,7 +238,7 @@ mod linux_ebpf {
                                 .blocklist_v6
                                 .lock()
                                 .map_err(|_| EnforceError::Ebpf("BLOCKLIST_V6 mutex poisoned".to_owned()))?;
-                            map.insert(key, write.entry, 0).map_err(|err| {
+                            map.insert(&key, &write.entry, 0).map_err(|err| {
                                 EnforceError::Ebpf(format!("BLOCKLIST_V6 insert: {err}"))
                             })?;
                         }
@@ -257,33 +258,28 @@ mod linux_ebpf {
         let data = MapData::from_pin(&path).map_err(|err| {
             EnforceError::Ebpf(format!("failed to open pinned map {}: {err}", path.display()))
         })?;
-        HashMap::try_from(data).map_err(|err| {
+        let map = Map::from_map_data(data).map_err(|err| {
+            EnforceError::Ebpf(format!("failed to decode pinned map {}: {err}", path.display()))
+        })?;
+        HashMap::try_from(map).map_err(|err| {
             EnforceError::Ebpf(format!("failed to wrap pinned map {}: {err}", path.display()))
         })
     }
 
-    fn monotonic_uptime_ns() -> u64 {
-        let Ok(contents) = std::fs::read_to_string("/proc/uptime") else {
-            return 0;
-        };
-        let Some(first) = contents.split_whitespace().next() else {
-            return 0;
-        };
-        let mut parts = first.split('.');
-        let secs = parts
-            .next()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        let frac_str = parts.next().unwrap_or("");
-        let mut nanos = 0u64;
-        let mut scale = 100_000_000u64;
-        for byte in frac_str.bytes().take(9) {
-            if byte.is_ascii_digit() {
-                nanos = nanos.saturating_add(u64::from(byte - b'0').saturating_mul(scale));
-                scale /= 10;
-            }
+    fn monotonic_clock_ns() -> Result<u64, EnforceError> {
+        let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        let secs = u64::try_from(ts.tv_sec).map_err(|_| {
+            EnforceError::Ebpf(format!("negative CLOCK_MONOTONIC seconds: {}", ts.tv_sec))
+        })?;
+        let nanos = u64::try_from(ts.tv_nsec).map_err(|_| {
+            EnforceError::Ebpf(format!("negative CLOCK_MONOTONIC nanoseconds: {}", ts.tv_nsec))
+        })?;
+        if nanos >= 1_000_000_000 {
+            return Err(EnforceError::Ebpf(format!(
+                "out-of-range CLOCK_MONOTONIC nanoseconds: {nanos}"
+            )));
         }
-        secs.saturating_mul(1_000_000_000).saturating_add(nanos)
+        Ok(secs.saturating_mul(1_000_000_000).saturating_add(nanos))
     }
 }
 

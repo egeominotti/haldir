@@ -2,6 +2,7 @@ use std::fmt;
 
 use fips204::ml_dsa_65::{self, PK_LEN, PrivateKey, PublicKey, SIG_LEN, SK_LEN};
 use fips204::traits::{SerDes, Signer, Verifier};
+use subtle::ConstantTimeEq;
 
 use crate::EnforceError;
 
@@ -53,9 +54,16 @@ impl PqSigningKeyPair {
             .map_err(|err| EnforceError::PqSignature(err.to_owned()))?;
         let sk = PrivateKey::try_from_bytes(sk_arr)
             .map_err(|err| EnforceError::PqSignature(err.to_owned()))?;
+        let pk_bytes = pk.into_bytes();
+        let derived_pk_bytes = sk.get_public_key().into_bytes();
+        if !bool::from(derived_pk_bytes.ct_eq(&pk_bytes)) {
+            return Err(EnforceError::PqSignature(
+                "ML-DSA-65 public key does not match secret key".to_owned(),
+            ));
+        }
 
         Ok(Self {
-            public_key_bytes: pk.into_bytes(),
+            public_key_bytes: pk_bytes,
             secret_key: sk,
         })
     }

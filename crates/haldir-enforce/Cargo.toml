@@ -10,7 +10,7 @@ workspace = true
 
 [features]
 default = []
-ebpf = ["dep:aya", "haldir-ebpf-common/user"]
+ebpf = ["dep:aya", "dep:rustix", "haldir-ebpf-common/user"]
 
 [dependencies]
 arc-swap = { workspace = true }
@@ -22,7 +22,6 @@ haldir-storage = { path = "../haldir-storage" }
 hmac = { workspace = true }
 ipnet = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = ["rustls", "json"] }
-serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 subtle = { workspace = true }
@@ -32,6 +31,7 @@ tracing = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 aya = { version = "0.16", optional = true }
+rustix = { version = "1.1", features = ["time"], optional = true }
 
 [dev-dependencies]
 axum = { workspace = true }

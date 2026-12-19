@@ -616,7 +616,7 @@ dependencies = [
  "hmac",
  "ipnet",
  "reqwest",
- "serde",
+ "rustix",
  "serde_json",
  "sha2",
  "subtle",

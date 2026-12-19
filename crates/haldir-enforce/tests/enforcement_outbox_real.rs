@@ -834,6 +834,9 @@ async fn test_pq_from_bytes_webhook_redaction_and_worker_shutdown() {
     assert!(verify_ml_dsa_65(&pk_bytes, msg, &sig));
     assert!(PqSigningKeyPair::from_bytes(&[0u8; 10], &sk_bytes).is_err());
     assert!(PqSigningKeyPair::from_bytes(&pk_bytes, &[0u8; 10]).is_err());
+    let (other_pk, _) = ml_dsa_65::try_keygen().expect("second keygen");
+    let mismatched = PqSigningKeyPair::from_bytes(&other_pk.into_bytes(), &sk_bytes);
+    assert!(mismatched.is_err(), "mismatched pk/sk must be rejected");
     assert!(!verify_ml_dsa_65(&[0u8; 10], msg, &sig));
     assert!(!verify_ml_dsa_65(&pk_bytes, msg, &[0u8; 10]));
 
@@ -923,5 +926,146 @@ async fn test_pq_from_bytes_webhook_redaction_and_worker_shutdown() {
         .await
         .expect("worker shutdown timeout")
         .expect("worker join");
+    store.close_async().await.expect("close");
+}
+
+#[tokio::test]
+async fn test_outbox_stale_drop_retry_does_not_overwrite_newer_tarpit() {
+    // Grab a closed port first so initial outbox delivery fails and schedules a retry.
+    let placeholder = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = placeholder.local_addr().expect("addr");
+    drop(placeholder);
+
+    let webhook = Arc::new(
+        WebhookEnforcer::new(WebhookEnforcerConfig::new(
+            format!("http://{addr}/enforce"),
+            b"stale-retry-secret".to_vec(),
+            Duration::from_secs(1),
+        ))
+        .expect("webhook"),
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let store = SqliteStore::open(&tmp.path().join("stale.db")).expect("open sqlite");
+    let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88));
+    let actor = ActorKey::Ip(ip);
+
+    let old_drop = EnforcementCommand::new(
+        EnforcementAction::DropIp { ip, ttl_secs: 600 },
+        None,
+        1,
+        10_000,
+        600,
+    );
+    let (trip, audit) = sample_trip_and_audit(&actor, &old_drop.action, 10_000);
+    store
+        .record_trip_and_enqueue_atomic_async(&trip, std::slice::from_ref(&old_drop), &audit)
+        .await
+        .expect("enqueue old drop");
+
+    let ban_table = Arc::new(BanTable::new(Vec::new()));
+    let enforcers: Vec<Arc<dyn Enforcer>> = vec![
+        Arc::new(LocalBanEnforcer::new(Arc::clone(&ban_table))),
+        webhook,
+    ];
+    let backoff = BackoffConfig {
+        max_attempts: 5,
+        initial_backoff_ms: 500,
+        max_backoff_ms: 2_000,
+        jitter_ms: 0,
+        batch_limit: 16,
+        poll_interval: Duration::from_millis(20),
+    };
+    let worker = OutboxWorker::new(store.clone(), enforcers, backoff);
+
+    // Attempt 1 applies old_drop locally and fails webhook delivery, scheduling retry at 10_500.
+    let s1 = worker.run_once(10_000).await.expect("run_once 1");
+    assert_eq!(s1.failed, 1);
+    assert_eq!(ban_table.check(&actor, None, 10_100), BanVerdict::Drop);
+
+    // Mid-epoch AI reclassification applies a newer TarpitIp with a later expiry (610_200).
+    let newer_tarpit = EnforcementCommand::new(
+        EnforcementAction::TarpitIp {
+            actor: actor.clone(),
+            ttl_secs: 600,
+        },
+        None,
+        1,
+        10_200,
+        600,
+    );
+    ban_table.apply(&newer_tarpit, 10_200);
+    assert_eq!(ban_table.check(&actor, None, 10_300), BanVerdict::Tarpit);
+
+    // Restart receiver on the exact same port so the retried old_drop succeeds and delivers.
+    let server = spawn_receiver(addr).await;
+    let s2 = worker.run_once(11_000).await.expect("run_once 2");
+    assert_eq!(s2.delivered, 1);
+    let captured = server.stop().await;
+    assert_eq!(captured.len(), 1);
+
+    // Stale DropIp retry MUST NOT overwrite newer TarpitIp or shorten its expiry.
+    assert_eq!(ban_table.check(&actor, None, 11_000), BanVerdict::Tarpit);
+    assert_eq!(ban_table.check(&actor, None, 610_199), BanVerdict::Tarpit);
+    assert_eq!(ban_table.check(&actor, None, 610_200), BanVerdict::Allow);
+
+    // Equal-timestamp tie: Tarpit precedence + longest TTL wins regardless of arrival order.
+    let tie_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 89));
+    let tie_actor = ActorKey::Ip(tie_ip);
+    let tie_tarpit = EnforcementCommand::new(
+        EnforcementAction::TarpitIp {
+            actor: tie_actor.clone(),
+            ttl_secs: 100,
+        },
+        None,
+        2,
+        20_000,
+        100,
+    );
+    let tie_drop_longer = EnforcementCommand::new(
+        EnforcementAction::DropIp {
+            ip: tie_ip,
+            ttl_secs: 600,
+        },
+        None,
+        2,
+        20_000,
+        600,
+    );
+    ban_table.apply(&tie_tarpit, 20_000);
+    ban_table.apply(&tie_drop_longer, 20_000);
+    assert_eq!(ban_table.check(&tie_actor, None, 20_500), BanVerdict::Tarpit);
+    assert_eq!(ban_table.check(&tie_actor, None, 619_999), BanVerdict::Tarpit);
+    assert_eq!(ban_table.check(&tie_actor, None, 620_000), BanVerdict::Allow);
+
+    // Newer shorter rule still preserves the longer active TTL from the earlier rule.
+    let ttl_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 90));
+    let ttl_actor = ActorKey::Ip(ttl_ip);
+    let long_drop = EnforcementCommand::new(
+        EnforcementAction::DropIp {
+            ip: ttl_ip,
+            ttl_secs: 600,
+        },
+        None,
+        3,
+        30_000,
+        600,
+    );
+    let short_newer_tarpit = EnforcementCommand::new(
+        EnforcementAction::TarpitIp {
+            actor: ttl_actor.clone(),
+            ttl_secs: 100,
+        },
+        None,
+        3,
+        31_000,
+        100,
+    );
+    ban_table.apply(&long_drop, 30_000);
+    ban_table.apply(&short_newer_tarpit, 31_000);
+    assert_eq!(ban_table.check(&ttl_actor, None, 31_500), BanVerdict::Tarpit);
+    assert_eq!(ban_table.check(&ttl_actor, None, 629_999), BanVerdict::Tarpit);
+    assert_eq!(ban_table.check(&ttl_actor, None, 630_000), BanVerdict::Allow);
+
     store.close_async().await.expect("close");
 }
