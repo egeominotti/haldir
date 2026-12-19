@@ -1,0 +1,34 @@
+[package]
+name = "haldir-tetragon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3 = { workspace = true }
+haldir-core = { path = "../haldir-core" }
+haldir-enforce = { path = "../haldir-enforce" }
+haldir-storage = { path = "../haldir-storage" }
+prost = "0.14"
+prost-types = "0.14"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "sync", "time"] }
+tonic = { workspace = true, features = ["tls-aws-lc", "tls-webpki-roots"] }
+tonic-prost = "0.14"
+tracing = { workspace = true }
+
+[build-dependencies]
+protox = "0.10"
+tonic-prost-build = "0.14"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["net", "sync"] }
