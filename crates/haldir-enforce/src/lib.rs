@@ -1,0 +1,103 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+//! Multi-layer enforcement bus, lock-free `BanTable`, HMAC + post-quantum `ML-DSA-65`
+//! webhook delivery, `nftables`/`pf` driver, Linux Aya XDP driver, and transactional
+//! SQLite outbox worker.
+
+pub mod ban_table;
+pub mod firewall;
+pub mod pq_sign;
+pub mod webhook;
+pub mod worker;
+pub mod xdp;
+
+use std::fmt::Write as _;
+use std::future::Future;
+use std::pin::Pin;
+
+use haldir_core::EnforcementCommand;
+use haldir_storage::StorageError;
+use thiserror::Error;
+use tracing::info;
+
+pub use ban_table::{BanTable, BanVerdict, LocalBanEnforcer};
+pub use firewall::FirewallCommandEnforcer;
+pub use pq_sign::{ML_DSA_65_CONTEXT, PqSigningKeyPair, verify_ml_dsa_65};
+pub use webhook::{
+    HEADER_IDEMPOTENCY_KEY, HEADER_SIGNATURE_256, HEADER_SIGNATURE_ML_DSA_65, WebhookEnforcer,
+    WebhookEnforcerConfig, compute_hmac_sha256_header, verify_hmac_sha256_header,
+};
+pub use worker::{BackoffConfig, OutboxStats, OutboxWorker};
+pub use xdp::{XdpMapKey, XdpMapUpdate, XdpMapWrite, plan_xdp_update};
+
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+pub use xdp::EbpfXdpEnforcer;
+
+/// Errors returned by enforcement drivers and outbox coordination.
+#[derive(Debug, Error)]
+pub enum EnforceError {
+    #[error("invalid enforcement configuration: {0}")]
+    InvalidConfig(String),
+    #[error("post-quantum signature error: {0}")]
+    PqSignature(String),
+    #[error("serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+    #[error("webhook transport error: {0}")]
+    Transport(String),
+    #[error("webhook returned HTTP {status}: {body_preview}")]
+    WebhookStatus { status: u16, body_preview: String },
+    #[error("firewall command `{program}` failed: {reason}")]
+    FirewallCommand { program: &'static str, reason: String },
+    #[error("ebpf map error: {0}")]
+    Ebpf(String),
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
+}
+
+/// Object-safe enforcement driver interface executed by [`OutboxWorker`].
+pub trait Enforcer: Send + Sync {
+    /// Stable driver name emitted in structured logs and error reports.
+    fn name(&self) -> &'static str;
+
+    /// Executes a durable [`EnforcementCommand`] idempotently.
+    fn execute<'a>(
+        &'a self,
+        cmd: &'a EnforcementCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<(), EnforceError>> + Send + 'a>>;
+}
+
+/// Non-mutating enforcement driver that emits structured audit logs only.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AuditOnlyEnforcer;
+
+impl Enforcer for AuditOnlyEnforcer {
+    fn name(&self) -> &'static str {
+        "audit_only"
+    }
+
+    fn execute<'a>(
+        &'a self,
+        cmd: &'a EnforcementCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<(), EnforceError>> + Send + 'a>> {
+        Box::pin(async move {
+            info!(
+                enforcer = self.name(),
+                idempotency_key = %encode_hex_lower(&cmd.idempotency_key),
+                action_tag = cmd.action.discriminant(),
+                created_at_ms = cmd.created_at_ms,
+                ttl_secs = cmd.ttl_secs,
+                action = ?cmd.action,
+                "audit-only enforcement directive recorded"
+            );
+            Ok(())
+        })
+    }
+}
+
+pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}

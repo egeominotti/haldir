@@ -1,0 +1,39 @@
+[package]
+name = "haldir-enforce"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+ebpf = ["dep:aya", "haldir-ebpf-common/user"]
+
+[dependencies]
+arc-swap = { workspace = true }
+base64 = { workspace = true }
+fips204 = { workspace = true }
+haldir-core = { path = "../haldir-core" }
+haldir-ebpf-common = { path = "../haldir-ebpf-common" }
+haldir-storage = { path = "../haldir-storage" }
+hmac = { workspace = true }
+ipnet = { workspace = true }
+reqwest = { workspace = true, default-features = false, features = ["rustls", "json"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["process", "sync", "time"] }
+tracing = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+aya = { version = "0.16", optional = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

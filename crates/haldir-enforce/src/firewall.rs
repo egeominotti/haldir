@@ -1,0 +1,142 @@
+use std::future::Future;
+use std::net::IpAddr;
+use std::pin::Pin;
+
+use haldir_core::{EnforcementAction, EnforcementCommand, FirewallBackend, canonical_ip};
+use ipnet::IpNet;
+use tokio::process::Command;
+use tracing::info;
+
+use crate::ban_table::{canonicalize_net, is_allowlisted};
+use crate::{EnforceError, Enforcer};
+
+const NFT_TABLE: &str = "haldir";
+const NFT_SET_V4: &str = "blocked_v4";
+const NFT_SET_V6: &str = "blocked_v6";
+const PF_TABLE: &str = "haldir_blocked";
+
+/// OS firewall enforcement driver invoking `nft` or `pfctl` via strictly typed `IpAddr` argv.
+///
+/// Never constructs shell command strings, never drops allowlisted IPs, and acts exclusively
+/// on [`EnforcementAction::DropIp`] (skipping `TarpitIp`, `RevokeCredential`,
+/// `IsolateWorkload`, and `AuditOnly`).
+#[derive(Debug, Clone)]
+pub struct FirewallCommandEnforcer {
+    backend: FirewallBackend,
+    allowlist: Vec<IpNet>,
+    dry_run: bool,
+}
+
+impl FirewallCommandEnforcer {
+    /// Creates a new [`FirewallCommandEnforcer`] for `backend`.
+    pub fn new(backend: FirewallBackend, allowlist: Vec<IpNet>, dry_run: bool) -> Self {
+        let allowlist = allowlist.into_iter().map(canonicalize_net).collect();
+        Self {
+            backend,
+            allowlist,
+            dry_run,
+        }
+    }
+
+    /// Builds the exact argv vector for `cmd`, or returns `None` when the command must be
+    /// skipped (backend disabled, non-`DropIp` directive, allowlisted IP, or zero TTL).
+    pub fn build_args(&self, cmd: &EnforcementCommand) -> Option<Vec<String>> {
+        let EnforcementAction::DropIp { ip, ttl_secs } = &cmd.action else {
+            return None;
+        };
+
+        let canon = canonical_ip(*ip);
+        if is_allowlisted(&self.allowlist, canon) {
+            return None;
+        }
+
+        let effective_ttl = if *ttl_secs > 0 { *ttl_secs } else { cmd.ttl_secs };
+        if effective_ttl == 0 {
+            return None;
+        }
+
+        match self.backend {
+            FirewallBackend::None => None,
+            FirewallBackend::Nftables => {
+                let (set_name, element) = match canon {
+                    IpAddr::V4(v4) => (NFT_SET_V4, format!("{{ {v4} timeout {effective_ttl}s }}")),
+                    IpAddr::V6(v6) => (NFT_SET_V6, format!("{{ {v6} timeout {effective_ttl}s }}")),
+                };
+                Some(vec![
+                    "add".to_owned(),
+                    "element".to_owned(),
+                    "inet".to_owned(),
+                    NFT_TABLE.to_owned(),
+                    set_name.to_owned(),
+                    element,
+                ])
+            }
+            FirewallBackend::Pf => Some(vec![
+                "-t".to_owned(),
+                PF_TABLE.to_owned(),
+                "-T".to_owned(),
+                "add".to_owned(),
+                canon.to_string(),
+            ]),
+        }
+    }
+
+    const fn program(&self) -> Option<&'static str> {
+        match self.backend {
+            FirewallBackend::None => None,
+            FirewallBackend::Nftables => Some("nft"),
+            FirewallBackend::Pf => Some("pfctl"),
+        }
+    }
+}
+
+impl Enforcer for FirewallCommandEnforcer {
+    fn name(&self) -> &'static str {
+        match self.backend {
+            FirewallBackend::None => "firewall_none",
+            FirewallBackend::Nftables => "firewall_nftables",
+            FirewallBackend::Pf => "firewall_pf",
+        }
+    }
+
+    fn execute<'a>(
+        &'a self,
+        cmd: &'a EnforcementCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<(), EnforceError>> + Send + 'a>> {
+        Box::pin(async move {
+            let (Some(program), Some(args)) = (self.program(), self.build_args(cmd)) else {
+                return Ok(());
+            };
+
+            if self.dry_run {
+                info!(
+                    enforcer = self.name(),
+                    program,
+                    ?args,
+                    "firewall dry-run skipped external command execution"
+                );
+                return Ok(());
+            }
+
+            let output = Command::new(program).args(&args).output().await.map_err(|err| {
+                EnforceError::FirewallCommand {
+                    program,
+                    reason: format!("failed to spawn process: {err}"),
+                }
+            })?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let trimmed = stderr.trim();
+                let reason = if trimmed.is_empty() {
+                    format!("exit status {}", output.status)
+                } else {
+                    format!("exit status {}: {trimmed}", output.status)
+                };
+                return Err(EnforceError::FirewallCommand { program, reason });
+            }
+
+            Ok(())
+        })
+    }
+}

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/haldir-core",
     "crates/haldir-ebpf-common",
+    "crates/haldir-enforce",
     "crates/haldir-llm",
     "crates/haldir-storage",
 ]
@@ -45,5 +46,6 @@ rustls = "0.23"
 arc-swap = "1.9"
 ipnet = "2.11"
 base64 = "0.22"
+fips204 = "0.5"
 proptest = "1.12"
 tempfile = "3.27"
