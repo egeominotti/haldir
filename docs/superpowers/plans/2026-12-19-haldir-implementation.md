@@ -818,36 +818,47 @@ git commit -m "feat(cli): wire haldir binary, observability, example config, and
 
 ---
 
-### Task 15: CI Pipeline, Verification Suite, Dockerfile & Documentation
+### Task 15: CI Pipeline, Formal Verification & AI-Agent Harness, Dockerfile & Documentation
 
 **Files:**
 - Create: `.github/workflows/ci.yml`
 - Create: `Dockerfile`
+- Create: `scripts/check-agent-invariants.sh`
 - Create: `scripts/verify-all.sh`
+- Create: `AGENTS.md`
+- Create: `CLAUDE.md`
 - Modify: `README.md`
 
 **Interfaces:**
 - Consumes: Entire workspace, `scripts/verify-tla.sh`, `deploy/proxies/*`, `deploy/tetragon/*`
-- Produces: Reproducible local & CI verification gate (macOS + Linux tests, Clippy, DST 500-seed sweep, TLA+ TLC check, Kani proof job, Linux `haldir-ebpf` build check) + minimal container build + production README.
+- Produces: Reproducible local & CI verification gate (macOS + Linux tests, Clippy, DST 500-seed sweep, TLA+ TLC check, Kani proof job, Linux `haldir-ebpf` build check), complete **AI-Agent Engineering Harness** (`AGENTS.md`, `CLAUDE.md`, mechanical guardrail script `scripts/check-agent-invariants.sh`), minimal container build, and production README.
 
-- [ ] **Step 1: Create `.github/workflows/ci.yml`, `Dockerfile`, `scripts/verify-all.sh`, and polished `README.md`**
+- [ ] **Step 1: Create AI-Agent Harness (`AGENTS.md`, `CLAUDE.md`, `scripts/check-agent-invariants.sh`)**
 
+Write `AGENTS.md` (with `CLAUDE.md` referencing `AGENTS.md` as single source of truth) encoding exact operating instructions for autonomous AI developers:
+- Hard invariants & prohibitions (Zero Mocks—forbid `mockall`/`mockito`/`wiremock`; Strictly Passive Legal Boundary—never bypass `PassiveOnlySanitizer`/`SafeDeceptionPayload`; Sans-IO purity in `haldir-core`—zero `tokio`/`net`/`SystemTime::now()`; zero `unsafe` in userspace; zero `unwrap`/`expect`/`panic` in library code; never weaken TLA+/Kani/DST invariants).
+- Exact crate DAG and ownership map, SHA-256 Git repo conventions, and formal-first change playbook (update TLA+ spec first for state/safety changes → add failing Zero-Mock/DST/Kani test → implement → run `./scripts/verify-all.sh`).
+Write executable `scripts/check-agent-invariants.sh` that mechanically fails if: (a) `mockall`/`mockito`/`wiremock` appear in any `Cargo.toml`, (b) `haldir-core` depends on `tokio`/`hyper`/`reqwest`/`rusqlite` or calls `SystemTime::now()`, (c) any userspace library crate drops `deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)`, or (d) `SafeDeceptionPayload(` is constructed outside `crates/haldir-core/src/tarpit.rs`.
+
+- [ ] **Step 2: Create `.github/workflows/ci.yml`, `Dockerfile`, `scripts/verify-all.sh`, and polished `README.md`**
+
+`scripts/verify-all.sh` runs `scripts/check-agent-invariants.sh`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `./scripts/verify-tla.sh`, Kani proofs (when `cargo kani` or Docker Kani is available), `haldir sim --seeds 200 --ticks 1000`, and `haldir eval`.
 `ci.yml` jobs:
-1. `rust-test-clippy` (matrix: `ubuntu-latest`, `macos-latest`): `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo run -p haldir-cli -- sim --seeds 500 --ticks 1000`, `cargo run -p haldir-cli -- eval`.
+1. `agent-invariants-and-rust` (matrix: `ubuntu-latest`, `macos-latest`): `./scripts/check-agent-invariants.sh`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo run -p haldir-cli -- sim --seeds 500 --ticks 1000`, `cargo run -p haldir-cli -- eval`.
 2. `formal-tla` (`ubuntu-latest`): `./scripts/verify-tla.sh`.
 3. `formal-kani` (`ubuntu-latest`): install `kani-verifier` and run `cargo kani -p haldir-core` + `cargo kani -p haldir-ebpf-common`.
 4. `linux-ebpf-check` (`ubuntu-latest`): install nightly + `bpf-linker` and verify `haldir-ebpf` builds for `bpfel-unknown-none` and `haldir-enforce --features ebpf` compiles cleanly.
 
-- [ ] **Step 2: Run full local verification script**
+- [ ] **Step 3: Run full local verification script**
 
 Run: `./scripts/verify-all.sh`
-Expected: Clippy clean, all workspace unit/proptest/DST/Zero-Mock E2E tests PASS, TLA+ TLC models verified with 0 errors, `haldir eval` prints benchmark report with `0.0%` benign FP rate.
+Expected: Agent guardrails pass, Clippy clean, all workspace unit/proptest/DST/Zero-Mock E2E tests PASS, TLA+ TLC models verified with 0 errors, `haldir eval` prints benchmark report with `0.0%` benign FP rate.
 
-- [ ] **Step 3: Commit**
+- [ ] **Step 4: Commit**
 
 ```bash
-git add .github/workflows/ci.yml Dockerfile scripts/verify-all.sh README.md
-git commit -m "chore(ci): add multi-OS CI with TLA+, Kani, DST, eBPF build check, Dockerfile, and docs"
+git add .github/workflows/ci.yml Dockerfile scripts/check-agent-invariants.sh scripts/verify-all.sh AGENTS.md CLAUDE.md README.md
+git commit -m "chore(harness): add AI-agent engineering harness, mechanical invariant guardrails, CI, Dockerfile, and docs"
 ```
 
 ---
