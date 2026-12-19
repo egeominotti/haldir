@@ -3,6 +3,8 @@
 pub mod actor;
 pub mod canary;
 pub mod canonical;
+pub mod classifier;
+pub mod enforcement;
 pub mod policy;
 pub mod proxy_v2;
 
@@ -15,6 +17,12 @@ pub use canary::{
     RegisteredCanary,
 };
 pub use canonical::{CanonicalError, CanonicalPath, MAX_DECODE_PASSES, MAX_PATH_BYTES, normalize_path};
+pub use classifier::{
+    ActorClass, ActorState, ContainmentState, CoreEffect, Observation, VirtualTimestamp, evaluate,
+};
+pub use enforcement::{
+    AuditRecord, CanaryTripRecord, EnforcementAction, EnforcementCommand, compute_idempotency_key,
+};
 pub use policy::{
     BlockedAiSink, CanaryConfig, ClassifierConfig, ConfigError, DeploymentMode, EnforceConfig,
     FirewallBackend, HaldirConfig, HttpConfig, LlmConfig, LogFormat, ObservabilityConfig,
