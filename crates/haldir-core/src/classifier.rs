@@ -373,7 +373,7 @@ fn handle_canary_trip(
             return;
         }
 
-        let (ttl_secs, epoch_window) = activate_epoch(
+        let (tarpit_ttl_secs, epoch_window) = activate_epoch(
             state,
             ContainmentState::Tarpitted,
             policy.classifier.tarpit_ttl_secs,
@@ -381,6 +381,15 @@ fn handle_canary_trip(
             policy,
             was_active_epoch,
         );
+        let ttl_secs = if state.containment == ContainmentState::Blocked
+            && is_ai_tarpit_sink(state, policy)
+        {
+            let remaining_ms = state.expires_at_ms.saturating_sub(now.0);
+            let remaining_secs = remaining_ms.div_ceil(1000);
+            tarpit_ttl_secs.max(remaining_secs)
+        } else {
+            tarpit_ttl_secs
+        };
         let action = EnforcementAction::TarpitIp {
             actor: state.key.clone(),
             ttl_secs,
@@ -1046,7 +1055,6 @@ fn build_audit(
 
 #[cfg(kani)]
 #[kani::proof]
-#[kani::unwind(5)]
 fn verify_allowlist_and_zero_fp_invariants() {
     use std::net::Ipv4Addr;
 

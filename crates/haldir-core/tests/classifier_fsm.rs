@@ -154,6 +154,79 @@ fn test_semantic_canary_classifies_ai_agent_and_emits_tarpit_not_drop() {
 }
 
 #[test]
+fn test_hard_canary_then_semantic_nonce_aligns_tarpit_ttl_to_active_epoch() {
+    let mut policy = inline_config(false);
+    policy.blocked_ai_sink = BlockedAiSink::Tarpit;
+    policy.classifier.block_ttl_secs = 3_600;
+    policy.classifier.tarpit_ttl_secs = 1_800;
+
+    let actor = ActorKey::Ip(test_ip(25));
+    let (blocked, block_effects) = evaluate(
+        ActorState::new(actor.clone()),
+        Observation::CanaryTripped(canary_match(10, CanaryKind::Route, "path")),
+        VirtualTimestamp(10_000),
+        &policy,
+    );
+    assert_eq!(blocked.class, ActorClass::Unknown);
+    assert_eq!(blocked.containment, ContainmentState::Blocked);
+    assert_eq!(blocked.expires_at_ms, 3_610_000);
+    assert!(has_drop_ip(&block_effects));
+
+    // Mid-epoch SemanticNonce reclassifies Unknown -> AiAgent and aligns TarpitIp TTL
+    // to ceil((expires_at_ms - now) / 1000) when remaining epoch exceeds tarpit_ttl_secs.
+    let (reclassified, sem_effects) = evaluate(
+        blocked,
+        Observation::CanaryTripped(canary_match(11, CanaryKind::SemanticNonce, "query")),
+        VirtualTimestamp(20_500),
+        &policy,
+    );
+    assert_eq!(reclassified.class, ActorClass::AiAgent);
+    assert_eq!(reclassified.containment, ContainmentState::Blocked);
+    assert_eq!(reclassified.expires_at_ms, 3_610_000);
+    assert_eq!(reclassified.offense_count, 1);
+    assert!(sem_effects.contains(&CoreEffect::ServeTarpit));
+    assert!(!has_drop_ip(&sem_effects));
+    let tarpit_cmd = sem_effects
+        .iter()
+        .find_map(|effect| match effect {
+            CoreEffect::EnqueueEnforcement(cmd) => Some(cmd),
+            _ => None,
+        })
+        .expect("expected TarpitIp command");
+    assert_eq!(tarpit_cmd.ttl_secs, 3_590);
+    assert_eq!(
+        tarpit_cmd.action,
+        EnforcementAction::TarpitIp {
+            actor: actor.clone(),
+            ttl_secs: 3_590,
+        }
+    );
+
+    // Late in the same active epoch (610s remaining < 1800s tarpit_ttl_secs), keep tarpit_ttl_secs.
+    let (_, late_effects) = evaluate(
+        reclassified,
+        Observation::CanaryTripped(canary_match(12, CanaryKind::SemanticNonce, "cookie")),
+        VirtualTimestamp(3_000_000),
+        &policy,
+    );
+    let late_cmd = late_effects
+        .iter()
+        .find_map(|effect| match effect {
+            CoreEffect::EnqueueEnforcement(cmd) => Some(cmd),
+            _ => None,
+        })
+        .expect("expected TarpitIp command");
+    assert_eq!(late_cmd.ttl_secs, 1_800);
+    assert_eq!(
+        late_cmd.action,
+        EnforcementAction::TarpitIp {
+            actor,
+            ttl_secs: 1_800,
+        }
+    );
+}
+
+#[test]
 fn test_credential_canary_emits_global_revoke_plus_drop_or_tarpit_sink() {
     let cred = canary_match(9, CanaryKind::AwsAccessKey, "authorization_sigv4");
 
