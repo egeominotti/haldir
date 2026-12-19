@@ -82,9 +82,29 @@ pub const fn try_allocate_budget(
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TierBudget {
+    settled_tokens: u64,
+    reserved_tokens: u64,
+}
+
+impl TierBudget {
+    const fn effective_used(self) -> u64 {
+        self.settled_tokens.saturating_add(self.reserved_tokens)
+    }
+
+    fn capped_used(self, cap: u32) -> u32 {
+        let used = self.effective_used().min(u64::from(cap));
+        match u32::try_from(used) {
+            Ok(v) => v,
+            Err(_) => cap,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct SessionBudget {
-    t1_tokens_used: u32,
-    t2_tokens_used: u32,
+    t1: TierBudget,
+    t2: TierBudget,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,18 +157,19 @@ impl RouterState {
     pub fn session_tokens_t1(&self, session_id: &str) -> u32 {
         self.sessions
             .get(session_id)
-            .map_or(0, |b| b.t1_tokens_used)
+            .map_or(0, |b| b.t1.capped_used(self.limits.max_session_tokens_t1))
     }
 
     pub fn session_tokens_t2(&self, session_id: &str) -> u32 {
         self.sessions
             .get(session_id)
-            .map_or(0, |b| b.t2_tokens_used)
+            .map_or(0, |b| b.t2.capped_used(self.limits.max_session_tokens_t2))
     }
 
     pub fn session_tokens_total(&self, session_id: &str) -> u32 {
         self.sessions.get(session_id).map_or(0, |b| {
-            b.t1_tokens_used.saturating_add(b.t2_tokens_used)
+            b.t1.capped_used(self.limits.max_session_tokens_t1)
+                .saturating_add(b.t2.capped_used(self.limits.max_session_tokens_t2))
         })
     }
 
@@ -189,40 +210,45 @@ impl RouterState {
     /// Releases a previously issued reservation and reconciles actual tokens spent.
     ///
     /// Calling `release` with an unknown or already-released [`ReservationId`] is a safe no-op.
-    /// Reconciled token usage is saturated and capped at the tier's per-session maximum so
-    /// misbehaving upstream token reports can never overflow or breach budget invariants.
+    /// Settled and reserved token counters are tracked separately in saturating `u64` math so
+    /// an overrun on one reservation is never masked when a concurrent reservation releases.
+    /// Readouts remain capped at each tier's per-session maximum.
     pub fn release(&mut self, id: ReservationId, actual_tokens: u32) {
         let Some(reservation) = self.reservations.remove(&id) else {
             return;
         };
 
-        let tier_cap = match reservation.tier {
+        match reservation.tier {
             LlmTier::Tier1Local => {
                 self.active_t1 = self.active_t1.saturating_sub(1);
-                self.limits.max_session_tokens_t1
             }
             LlmTier::Tier2Deep => {
                 self.active_t2 = self.active_t2.saturating_sub(1);
-                self.limits.max_session_tokens_t2
             }
             LlmTier::Tier0Deterministic => return,
-        };
+        }
 
         let budget = self.sessions.entry(reservation.session_id).or_default();
         match reservation.tier {
             LlmTier::Tier1Local => {
-                budget.t1_tokens_used = budget
-                    .t1_tokens_used
-                    .saturating_sub(reservation.reserved_tokens)
-                    .saturating_add(actual_tokens)
-                    .min(tier_cap);
+                budget.t1.reserved_tokens = budget
+                    .t1
+                    .reserved_tokens
+                    .saturating_sub(u64::from(reservation.reserved_tokens));
+                budget.t1.settled_tokens = budget
+                    .t1
+                    .settled_tokens
+                    .saturating_add(u64::from(actual_tokens));
             }
             LlmTier::Tier2Deep => {
-                budget.t2_tokens_used = budget
-                    .t2_tokens_used
-                    .saturating_sub(reservation.reserved_tokens)
-                    .saturating_add(actual_tokens)
-                    .min(tier_cap);
+                budget.t2.reserved_tokens = budget
+                    .t2
+                    .reserved_tokens
+                    .saturating_sub(u64::from(reservation.reserved_tokens));
+                budget.t2.settled_tokens = budget
+                    .t2
+                    .settled_tokens
+                    .saturating_add(u64::from(actual_tokens));
             }
             LlmTier::Tier0Deterministic => {}
         }
@@ -237,21 +263,23 @@ impl RouterState {
         let next_id_val = self.next_reservation_id.checked_add(1)?;
         let current = self.sessions.get(session_id).copied().unwrap_or_default();
 
-        let (next_active, next_tokens) = match tier {
+        let next_active = match tier {
             LlmTier::Tier1Local => try_allocate_budget(
                 self.active_t1,
                 self.limits.max_concurrent_t1,
-                current.t1_tokens_used,
+                current.t1.capped_used(self.limits.max_session_tokens_t1),
                 self.limits.max_session_tokens_t1,
                 estimated_tokens,
-            )?,
+            )?
+            .0,
             LlmTier::Tier2Deep => try_allocate_budget(
                 self.active_t2,
                 self.limits.max_concurrent_t2,
-                current.t2_tokens_used,
+                current.t2.capped_used(self.limits.max_session_tokens_t2),
                 self.limits.max_session_tokens_t2,
                 estimated_tokens,
-            )?,
+            )?
+            .0,
             LlmTier::Tier0Deterministic => return None,
         };
 
@@ -262,11 +290,17 @@ impl RouterState {
         match tier {
             LlmTier::Tier1Local => {
                 self.active_t1 = next_active;
-                budget.t1_tokens_used = next_tokens;
+                budget.t1.reserved_tokens = budget
+                    .t1
+                    .reserved_tokens
+                    .saturating_add(u64::from(estimated_tokens));
             }
             LlmTier::Tier2Deep => {
                 self.active_t2 = next_active;
-                budget.t2_tokens_used = next_tokens;
+                budget.t2.reserved_tokens = budget
+                    .t2
+                    .reserved_tokens
+                    .saturating_add(u64::from(estimated_tokens));
             }
             LlmTier::Tier0Deterministic => return None,
         }

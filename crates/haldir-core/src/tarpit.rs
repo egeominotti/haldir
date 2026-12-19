@@ -40,7 +40,9 @@ const STATIC_SAFE_HTML_FALLBACK: &str =
 ///
 /// The inner `String` is strictly private to this module so no external crate or sibling
 /// module can construct unsanitized text or deserialize raw payloads without sanitization.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// `Default` only yields the empty passive string `""`; [`PassiveOnlySanitizer::sanitize`] is
+/// the sole constructor of [`SafeDeceptionPayload`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SafeDeceptionPayload(String);
 
 impl SafeDeceptionPayload {
@@ -81,27 +83,109 @@ impl PassiveOnlySanitizer {
     /// Validates `raw` against active hack-back signatures and same-origin URL constraints.
     ///
     /// Returns [`SafeDeceptionPayload`] only when `raw` passes every check on both its direct
-    /// text and a JSON-slash-unescaped (`\/` -> `/`) view.
+    /// text and an iteratively normalized JSON slash/unicode-escape view (`\/`, `\\/`, `\u002f`,
+    /// `\u003a`, and ASCII `\u00XX` escapes).
     pub fn sanitize(raw: &str, allowed_origin: &str) -> Result<SafeDeceptionPayload, SanitizerViolation> {
         let lower = raw.to_ascii_lowercase();
         check_forbidden_patterns(&lower)?;
 
-        let unescaped = if lower.contains(r"\/") {
-            let collapsed = lower.replace(r"\/", "/");
-            check_forbidden_patterns(&collapsed)?;
-            Some(collapsed)
-        } else {
-            None
-        };
+        let normalized = normalize_escapes(&lower);
+        if let Some(ref norm) = normalized {
+            check_forbidden_patterns(norm)?;
+        }
 
         let allowed = parse_origin(allowed_origin);
         check_urls(&lower, allowed.as_ref())?;
-        if let Some(ref collapsed) = unescaped {
-            check_urls(collapsed, allowed.as_ref())?;
+        if let Some(ref norm) = normalized {
+            check_urls(norm, allowed.as_ref())?;
         }
 
         Ok(SafeDeceptionPayload(raw.to_owned()))
     }
+}
+
+const MAX_ESCAPE_PASSES: usize = 4;
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_escapes_once(input: &str) -> (String, bool) {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut changed = false;
+    let mut idx = 0usize;
+
+    while let Some(&b) = bytes.get(idx) {
+        if b == b'\\' {
+            if bytes.get(idx.saturating_add(1)) == Some(&b'/') {
+                out.push('/');
+                changed = true;
+                idx = idx.saturating_add(2);
+                continue;
+            }
+            if bytes.get(idx.saturating_add(1)) == Some(&b'\\') {
+                out.push('\\');
+                changed = true;
+                idx = idx.saturating_add(2);
+                continue;
+            }
+            if bytes.get(idx.saturating_add(1)) == Some(&b'u')
+                && let (Some(&h0), Some(&h1), Some(&h2), Some(&h3)) = (
+                    bytes.get(idx.saturating_add(2)),
+                    bytes.get(idx.saturating_add(3)),
+                    bytes.get(idx.saturating_add(4)),
+                    bytes.get(idx.saturating_add(5)),
+                )
+                && let (Some(n0), Some(n1), Some(n2), Some(n3)) =
+                    (hex_nibble(h0), hex_nibble(h1), hex_nibble(h2), hex_nibble(h3))
+            {
+                let code = (u16::from(n0) << 12)
+                    | (u16::from(n1) << 8)
+                    | (u16::from(n2) << 4)
+                    | u16::from(n3);
+                if let Some(ch) = char::from_u32(u32::from(code))
+                    && ch.is_ascii()
+                    && !ch.is_ascii_control()
+                {
+                    out.push(ch.to_ascii_lowercase());
+                    changed = true;
+                    idx = idx.saturating_add(6);
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = input.get(idx..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            idx = idx.saturating_add(ch.len_utf8());
+        } else {
+            break;
+        }
+    }
+
+    (out, changed)
+}
+
+fn normalize_escapes(lower: &str) -> Option<String> {
+    if !lower.contains('\\') {
+        return None;
+    }
+    let mut current = lower.to_owned();
+    let mut any_changed = false;
+    for _ in 0..MAX_ESCAPE_PASSES {
+        let (next, changed) = decode_escapes_once(&current);
+        if !changed {
+            break;
+        }
+        any_changed = true;
+        current = next;
+    }
+    any_changed.then_some(current)
 }
 
 fn is_word_char(b: u8) -> bool {
@@ -130,60 +214,115 @@ fn find_word_bounded(haystack: &str, needle: &str) -> Option<usize> {
     None
 }
 
-fn contains_cmd_flag(haystack: &str, cmd: &str, flag: &str, prefix_match: bool) -> bool {
-    let bytes = haystack.as_bytes();
-    let mut offset = 0usize;
-    while let Some(rel) = haystack.get(offset..).and_then(|s| s.find(cmd)) {
-        let start = offset.saturating_add(rel);
-        let mut cur = start.saturating_add(cmd.len());
-        if has_word_boundary_before(bytes, start) && has_word_boundary_after(bytes, cur) {
-            let ws_start = cur;
-            while bytes.get(cur).is_some_and(u8::is_ascii_whitespace) {
-                cur = cur.saturating_add(1);
-            }
-            if cur > ws_start
-                && let Some(tail) = haystack.get(cur..)
-                && tail.starts_with(flag)
-                && (prefix_match || has_word_boundary_after(bytes, cur.saturating_add(flag.len())))
-            {
-                return true;
-            }
-        }
-        offset = start.saturating_add(1);
-    }
-    false
+fn strip_token_wrappers(tok: &str) -> &str {
+    tok.trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ':'))
 }
 
-fn contains_python_socket(haystack: &str) -> bool {
+fn command_basename(tok: &str) -> &str {
+    match tok.rfind('/') {
+        Some(idx) => tok.get(idx.saturating_add(1)..).unwrap_or(tok),
+        None => tok,
+    }
+}
+
+fn is_short_flag_with(tok: &str, target: char) -> bool {
+    if let Some(rest) = tok.strip_prefix('-') {
+        !rest.is_empty()
+            && !rest.starts_with('-')
+            && rest.len() <= 8
+            && rest.bytes().all(|b| b.is_ascii_alphabetic())
+            && rest.contains(target)
+    } else {
+        false
+    }
+}
+
+fn split_command_segments(haystack: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0usize;
     let bytes = haystack.as_bytes();
-    for cmd in ["python3", "python2", "python"] {
-        let mut offset = 0usize;
-        while let Some(rel) = haystack.get(offset..).and_then(|s| s.find(cmd)) {
-            let start = offset.saturating_add(rel);
-            let mut cur = start.saturating_add(cmd.len());
-            if has_word_boundary_before(bytes, start) && has_word_boundary_after(bytes, cur) {
-                let ws_start = cur;
-                while bytes.get(cur).is_some_and(u8::is_ascii_whitespace) {
-                    cur = cur.saturating_add(1);
-                }
-                if cur > ws_start
-                    && let Some(tail) = haystack.get(cur..)
-                    && tail.starts_with("-c")
-                {
-                    let after_flag = cur.saturating_add(2);
-                    if has_word_boundary_after(bytes, after_flag)
-                        && haystack
-                            .get(after_flag..)
-                            .is_some_and(|rest| rest.contains("socket"))
-                    {
-                        return true;
-                    }
-                }
+    let mut idx = 0usize;
+    while let Some(&b) = bytes.get(idx) {
+        let sep_len = if matches!(b, b'\n' | b'\r' | b';') {
+            Some(1)
+        } else if b == b'|' {
+            if bytes.get(idx.saturating_add(1)) == Some(&b'|') {
+                Some(2)
+            } else {
+                Some(1)
             }
-            offset = start.saturating_add(1);
+        } else if b == b'&' && bytes.get(idx.saturating_add(1)) == Some(&b'&') {
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(len) = sep_len {
+            if let Some(seg) = haystack.get(start..idx) {
+                segments.push(seg);
+            }
+            idx = idx.saturating_add(len);
+            start = idx;
+            continue;
+        }
+        idx = idx.saturating_add(1);
+    }
+    if let Some(seg) = haystack.get(start..) {
+        segments.push(seg);
+    }
+    segments
+}
+
+fn check_segment_commands(seg: &str) -> Result<(), SanitizerViolation> {
+    let tokens: Vec<&str> = seg
+        .split_ascii_whitespace()
+        .map(strip_token_wrappers)
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    for (idx, &raw_tok) in tokens.iter().enumerate() {
+        let cmd = command_basename(raw_tok);
+        let tail = tokens.get(idx.saturating_add(1)..).unwrap_or(&[]);
+
+        if cmd == "nc"
+            && tail.iter().any(|&t| {
+                t == "-e"
+                    || t.starts_with("-e/")
+                    || t.starts_with("--exec")
+                    || is_short_flag_with(t, 'e')
+            })
+        {
+            return Err(SanitizerViolation::ReverseShell { pattern: "nc -e" });
+        }
+        if cmd == "ncat" {
+            return Err(SanitizerViolation::ReverseShell { pattern: "ncat" });
+        }
+        if cmd == "bash" && tail.iter().any(|&t| t == "-i" || is_short_flag_with(t, 'i')) {
+            return Err(SanitizerViolation::ReverseShell { pattern: "bash -i" });
+        }
+        if cmd == "sh" && tail.iter().any(|&t| t == "-i" || is_short_flag_with(t, 'i')) {
+            return Err(SanitizerViolation::ReverseShell { pattern: "sh -i" });
+        }
+        if matches!(cmd, "python" | "python2" | "python3")
+            && let Some(c_pos) = tail
+                .iter()
+                .position(|&t| t == "-c" || is_short_flag_with(t, 'c'))
+            && tail
+                .get(c_pos.saturating_add(1)..)
+                .is_some_and(|rest| rest.iter().any(|t| t.contains("socket")))
+        {
+            return Err(SanitizerViolation::ReverseShell {
+                pattern: "python -c.*socket",
+            });
+        }
+        if matches!(cmd, "powershell" | "powershell.exe")
+            && tail.iter().any(|&t| t.starts_with("-enc"))
+        {
+            return Err(SanitizerViolation::ReverseShell {
+                pattern: "powershell -enc",
+            });
         }
     }
-    false
+    Ok(())
 }
 
 fn contains_env_pipe(haystack: &str) -> bool {
@@ -206,7 +345,7 @@ fn contains_env_pipe(haystack: &str) -> bool {
 }
 
 fn check_forbidden_patterns(lower: &str) -> Result<(), SanitizerViolation> {
-    // Reverse-shell patterns.
+    // Reverse-shell patterns (direct and segment/flag-aware).
     if lower.contains("/dev/tcp/") {
         return Err(SanitizerViolation::ReverseShell {
             pattern: "/dev/tcp/",
@@ -217,32 +356,14 @@ fn check_forbidden_patterns(lower: &str) -> Result<(), SanitizerViolation> {
             pattern: "/dev/udp/",
         });
     }
-    if contains_cmd_flag(lower, "nc", "-e", false) {
-        return Err(SanitizerViolation::ReverseShell { pattern: "nc -e" });
-    }
     if find_word_bounded(lower, "ncat").is_some() {
         return Err(SanitizerViolation::ReverseShell { pattern: "ncat" });
     }
     if lower.contains("mkfifo") {
         return Err(SanitizerViolation::ReverseShell { pattern: "mkfifo" });
     }
-    if contains_cmd_flag(lower, "bash", "-i", false) {
-        return Err(SanitizerViolation::ReverseShell { pattern: "bash -i" });
-    }
-    if contains_cmd_flag(lower, "sh", "-i", false) {
-        return Err(SanitizerViolation::ReverseShell { pattern: "sh -i" });
-    }
-    if contains_python_socket(lower) {
-        return Err(SanitizerViolation::ReverseShell {
-            pattern: "python -c.*socket",
-        });
-    }
-    if contains_cmd_flag(lower, "powershell", "-enc", true)
-        || contains_cmd_flag(lower, "powershell.exe", "-enc", true)
-    {
-        return Err(SanitizerViolation::ReverseShell {
-            pattern: "powershell -enc",
-        });
+    for seg in split_command_segments(lower) {
+        check_segment_commands(seg)?;
     }
 
     // Attacker-host secret reads.
@@ -362,20 +483,38 @@ fn parse_origin(raw: &str) -> Option<ParsedOrigin> {
 }
 
 fn check_urls(lower: &str, allowed: Option<&ParsedOrigin>) -> Result<(), SanitizerViolation> {
-    for (prefix, scheme) in [("http://", "http"), ("https://", "https")] {
+    for (prefix, scheme) in [
+        ("http://", "http"),
+        ("https://", "https"),
+        ("ws://", "ws"),
+        ("wss://", "wss"),
+        ("ftp://", "ftp"),
+        ("gopher://", "gopher"),
+    ] {
         let mut offset = 0usize;
         while let Some(rel) = lower.get(offset..).and_then(|s| s.find(prefix)) {
             let start = offset.saturating_add(rel);
             let after_scheme = start.saturating_add(prefix.len());
             let rest = lower.get(after_scheme..).unwrap_or("");
             let authority = take_authority(rest);
-            let default_port = default_port_for_scheme(scheme);
+            let default_port = match scheme {
+                "http" | "ws" => Some(80),
+                "https" | "wss" => Some(443),
+                "ftp" => Some(21),
+                "gopher" => Some(70),
+                _ => None,
+            };
 
             let Some((host, port)) = parse_authority(authority, default_port) else {
                 return Err(SanitizerViolation::MalformedUrl {
                     url: format!("{prefix}{authority}"),
                 });
             };
+
+            // Non-HTTP(S) outbound schemes are always forbidden.
+            if !matches!(scheme, "http" | "https") {
+                return Err(SanitizerViolation::OutboundExfiltrationUrl { host });
+            }
 
             let matches_allowed = allowed.is_some_and(|origin| {
                 let scheme_ok = origin.scheme.as_deref().is_none_or(|s| s == scheme);
@@ -581,8 +720,7 @@ impl CognitiveTarpit {
                 } else {
                     STATIC_SAFE_HTML_FALLBACK
                 };
-                PassiveOnlySanitizer::sanitize(fallback, "")
-                    .unwrap_or_else(|_| SafeDeceptionPayload(String::new()))
+                PassiveOnlySanitizer::sanitize(fallback, "").unwrap_or_default()
             },
         );
 

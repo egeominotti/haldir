@@ -376,11 +376,21 @@ Check service status with `systemctl status app` and inspect logs in `/var/log/a
         for (path, entry) in &self.overlay.entries {
             match entry {
                 OverlayEntry::Tombstone => removes.push(VfsDelta::Remove { path: path.clone() }),
-                OverlayEntry::Dir => mkdirs.push((path_depth(path), path.clone())),
-                OverlayEntry::File(content) => writes.push(VfsDelta::WriteFile {
-                    path: path.clone(),
-                    content: content.clone(),
-                }),
+                OverlayEntry::Dir => {
+                    if matches!(self.base.get(path), Some(BaseEntry::File(_))) {
+                        removes.push(VfsDelta::Remove { path: path.clone() });
+                    }
+                    mkdirs.push((path_depth(path), path.clone()));
+                }
+                OverlayEntry::File(content) => {
+                    if matches!(self.base.get(path), Some(BaseEntry::Dir)) {
+                        removes.push(VfsDelta::Remove { path: path.clone() });
+                    }
+                    writes.push(VfsDelta::WriteFile {
+                        path: path.clone(),
+                        content: content.clone(),
+                    });
+                }
             }
         }
 
@@ -889,6 +899,9 @@ deploy      2241  0.0  0.0  11392  3968 pts/0    R+   09:46   0:00 ps aux\n",
             Ok(p) => p,
             Err(err) => return err_output(&format!("cp: {err}\n")),
         };
+        if src == "/" {
+            return err_output("cp: cannot copy '/'\n");
+        }
         let dst = match normalize_vfs_path(cwd, dst_raw) {
             Ok(p) => p,
             Err(err) => return err_output(&format!("cp: {err}\n")),
@@ -912,6 +925,14 @@ deploy      2241  0.0  0.0  11392  3968 pts/0    R+   09:46   0:00 ps aux\n",
         let mut working = self.overlay.clone();
         match src_kind {
             EffectiveKind::File => {
+                if matches!(
+                    effective_kind(&self.base, &working, &resolved_dst),
+                    Some(EffectiveKind::Dir)
+                ) {
+                    return err_output(&format!(
+                        "cp: cannot overwrite directory '{resolved_dst}' with non-directory\n"
+                    ));
+                }
                 let content = read_file_in(&self.base, &self.overlay, &src)
                     .unwrap_or("")
                     .to_owned();
@@ -976,6 +997,14 @@ deploy      2241  0.0  0.0  11392  3968 pts/0    R+   09:46   0:00 ps aux\n",
         let mut working = self.overlay.clone();
         match src_kind {
             EffectiveKind::File => {
+                if matches!(
+                    effective_kind(&self.base, &working, &resolved_dst),
+                    Some(EffectiveKind::Dir)
+                ) {
+                    return err_output(&format!(
+                        "mv: cannot overwrite directory '{resolved_dst}' with non-directory\n"
+                    ));
+                }
                 let content = read_file_in(&self.base, &self.overlay, &src)
                     .unwrap_or("")
                     .to_owned();
@@ -1342,14 +1371,21 @@ fn copy_tree(
     src_root: &str,
     dst_root: &str,
 ) -> Result<(), VfsQuotaError> {
+    if src_root == "/" {
+        return Err(VfsQuotaError::InvalidOperation {
+            path: "/".to_owned(),
+        });
+    }
     let snapshot = overlay.clone();
     let nodes = collect_all_effective(base, &snapshot, src_root);
     for (src_path, kind) in nodes {
         let rel = src_path.strip_prefix(src_root).unwrap_or("");
         let dst_path = if rel.is_empty() {
             dst_root.to_owned()
-        } else {
+        } else if rel.starts_with('/') {
             format!("{dst_root}{rel}")
+        } else {
+            join_child(dst_root, rel)
         };
         let depth = path_depth(&dst_path);
         if depth > MAX_VFS_PATH_DEPTH {
@@ -1359,8 +1395,22 @@ fn copy_tree(
             });
         }
         match kind {
-            EffectiveKind::Dir => overlay.insert_dir(dst_path, depth)?,
+            EffectiveKind::Dir => {
+                if matches!(
+                    effective_kind(base, overlay, &dst_path),
+                    Some(EffectiveKind::File)
+                ) {
+                    return Err(VfsQuotaError::InvalidOperation { path: dst_path });
+                }
+                overlay.insert_dir(dst_path, depth)?;
+            }
             EffectiveKind::File => {
+                if matches!(
+                    effective_kind(base, overlay, &dst_path),
+                    Some(EffectiveKind::Dir)
+                ) {
+                    return Err(VfsQuotaError::InvalidOperation { path: dst_path });
+                }
                 let content = read_file_in(base, &snapshot, &src_path)
                     .unwrap_or("")
                     .to_owned();
