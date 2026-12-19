@@ -379,10 +379,7 @@ impl OpenAiCompatLlm {
 
             let status = response.status();
             if !status.is_success() {
-                let mut preview = read_error_preview(response).await;
-                if let Some(ref key) = backend.api_key {
-                    preview = preview.replace(key, "[REDACTED]");
-                }
+                let preview = read_error_preview(response, backend.api_key.as_deref()).await;
                 return Err(CallFailure::HttpStatus {
                     status: status.as_u16(),
                     body_preview: preview,
@@ -705,11 +702,13 @@ async fn read_bounded_body(
     Ok(buf)
 }
 
-async fn read_error_preview(mut response: reqwest::Response) -> String {
+async fn read_error_preview(mut response: reqwest::Response, api_key: Option<&str>) -> String {
     let mut buf = Vec::new();
+    let mut truncated = false;
     while let Ok(Some(chunk)) = response.chunk().await {
         let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
         if remaining == 0 {
+            truncated = true;
             break;
         }
         let take = chunk.len().min(remaining);
@@ -717,11 +716,40 @@ async fn read_error_preview(mut response: reqwest::Response) -> String {
             buf.extend_from_slice(slice);
         }
         if take < chunk.len() {
+            truncated = true;
             break;
         }
     }
-    String::from_utf8_lossy(&buf)
-        .chars()
+    redact_and_truncate_preview(&buf, api_key, truncated)
+}
+
+fn redact_and_truncate_preview(raw: &[u8], api_key: Option<&str>, truncated: bool) -> String {
+    let mut text = String::from_utf8_lossy(raw).into_owned();
+    if let Some(key) = api_key
+        && !key.is_empty()
+    {
+        text = text.replace(key, "[REDACTED]");
+        if truncated {
+            let preview_byte_end = text
+                .char_indices()
+                .nth(ERROR_PREVIEW_CHARS)
+                .map_or(text.len(), |(idx, _)| idx);
+            for prefix_len in (1..key.len()).rev() {
+                if key.is_char_boundary(prefix_len)
+                    && let Some(prefix) = key.get(..prefix_len)
+                    && text.ends_with(prefix)
+                {
+                    let start = text.len().saturating_sub(prefix_len);
+                    if start < preview_byte_end {
+                        text.truncate(start);
+                        text.push_str("[REDACTED]");
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    text.chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .take(ERROR_PREVIEW_CHARS)
         .collect()

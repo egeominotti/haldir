@@ -569,3 +569,44 @@ async fn test_http_401_echoing_api_key_is_redacted_and_does_not_trip_breaker() {
         "4xx must not trip closed circuit breaker"
     );
 }
+
+#[tokio::test]
+async fn test_http_error_echoing_api_key_straddling_preview_limit_is_redacted() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let body = format!("{}{}", "a".repeat(245), "super-secret-api-key-12345");
+            (StatusCode::UNAUTHORIZED, body)
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = OpenAiCompatLlm::new(base_config(format!("http://{addr}"))).expect("build client");
+    let err = client
+        .simulate_shell(sample_shell_req(LlmTier::Tier1Local, "whoami"))
+        .await
+        .expect_err("401 must error");
+    match err {
+        LlmError::HttpStatus { body_preview, .. } => {
+            assert!(
+                !body_preview.contains("super-secret-api-key-12345"),
+                "leaked full key in {body_preview}"
+            );
+            assert!(
+                !body_preview.contains("super-secre"),
+                "leaked key prefix straddling char 256 in {body_preview}"
+            );
+            assert!(
+                body_preview.contains("[REDACTED]"),
+                "expected redaction marker in {body_preview}"
+            );
+        }
+        other => panic!("expected HttpStatus, got {other:?}"),
+    }
+}
