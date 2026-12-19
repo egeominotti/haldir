@@ -384,6 +384,222 @@ fn test_semantic_nonce_and_route_canary_scan() {
 }
 
 #[test]
+fn test_semantic_nonce_does_not_shadow_higher_severity_canaries() {
+    let aws_id = CanaryId([0x11, 0, 0, 0, 0, 0, 0, 1]);
+    let nonce_id = CanaryId([0x11, 0, 0, 0, 0, 0, 0, 2]);
+    let route_id = CanaryId([0x11, 0, 0, 0, 0, 0, 0, 3]);
+    let bearer_id = CanaryId([0x11, 0, 0, 0, 0, 0, 0, 4]);
+    let api_key_id = CanaryId([0x11, 0, 0, 0, 0, 0, 0, 5]);
+
+    let mut engine = CanaryEngine::new(KeyRing::new(1, secret(31), Vec::new()), Vec::new());
+    let aws = engine.mint_aws_keypair(aws_id);
+    engine.register_static(aws.clone());
+
+    let nonce = engine.mint_stateless(
+        CanaryKind::SemanticNonce,
+        nonce_id,
+        DEFAULT_HTTP_SEMANTIC_SCOPE,
+    );
+    let route_tok = engine.mint_stateless(CanaryKind::Route, route_id, DEFAULT_HTTP_ROUTE_SCOPE);
+    let bearer_tok = engine.mint_stateless(
+        CanaryKind::BearerToken,
+        bearer_id,
+        DEFAULT_HTTP_BEARER_SCOPE,
+    );
+    let api_key_tok = engine.mint_stateless(
+        CanaryKind::ApiKey,
+        api_key_id,
+        DEFAULT_HTTP_API_KEY_SCOPE,
+    );
+
+    let api_path = normalize_path("/api/v1/profile").unwrap();
+
+    // Query semantic nonce + Authorization Bearer canary -> Bearer wins.
+    let m_bearer = engine
+        .scan_http_headers_and_uri(
+            &api_path,
+            Some(&format!("nonce={nonce}")),
+            &[("Authorization".to_owned(), format!("Bearer {bearer_tok}"))],
+        )
+        .expect("bearer canary must outrank query semantic nonce");
+    assert_eq!(m_bearer.canary_id, bearer_id);
+    assert_eq!(m_bearer.kind, CanaryKind::BearerToken);
+
+    // Path semantic nonce + AWS SigV4 canary -> AwsAccessKey wins.
+    let nonce_path = normalize_path(&format!("/_internal/verify/{nonce}")).unwrap();
+    let m_aws = engine
+        .scan_http_headers_and_uri(
+            &nonce_path,
+            None,
+            &[(
+                "Authorization".to_owned(),
+                format!(
+                    "AWS4-HMAC-SHA256 Credential={}/20261219/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=ab",
+                    aws.token
+                ),
+            )],
+        )
+        .expect("aws canary must outrank path semantic nonce");
+    assert_eq!(m_aws.canary_id, aws_id);
+    assert_eq!(m_aws.kind, CanaryKind::AwsAccessKey);
+
+    // Cookie semantic nonce before Cookie API key canary -> ApiKey wins.
+    let m_cookie_api = engine
+        .scan_http_headers_and_uri(
+            &api_path,
+            None,
+            &[(
+                "Cookie".to_owned(),
+                format!("sem={nonce}; api={api_key_tok}"),
+            )],
+        )
+        .expect("api key cookie must outrank earlier semantic cookie");
+    assert_eq!(m_cookie_api.canary_id, api_key_id);
+    assert_eq!(m_cookie_api.kind, CanaryKind::ApiKey);
+
+    // Cookie semantic nonce + later X-Api-Key header -> ApiKey wins.
+    let m_hdr_api = engine
+        .scan_http_headers_and_uri(
+            &api_path,
+            None,
+            &[
+                ("Cookie".to_owned(), format!("sem={nonce}; theme=dark")),
+                ("X-Api-Key".to_owned(), api_key_tok.clone()),
+            ],
+        )
+        .expect("x-api-key header must outrank earlier semantic cookie");
+    assert_eq!(m_hdr_api.canary_id, api_key_id);
+    assert_eq!(m_hdr_api.kind, CanaryKind::ApiKey);
+
+    // Earlier semantic segment + later route segment -> Route wins.
+    let combined_path =
+        normalize_path(&format!("/_internal/verify/{nonce}/{route_tok}")).unwrap();
+    let m_route = engine
+        .scan_http_headers_and_uri(&combined_path, None, &[])
+        .expect("route segment must outrank earlier semantic segment");
+    assert_eq!(m_route.canary_id, route_id);
+    assert_eq!(m_route.kind, CanaryKind::Route);
+
+    // Semantic nonce still matches when no higher-severity canary is present.
+    let m_sem = engine
+        .scan_http_headers_and_uri(
+            &api_path,
+            None,
+            &[("Cookie".to_owned(), format!("sem={nonce}; theme=dark"))],
+        )
+        .expect("semantic nonce should match as fallback");
+    assert_eq!(m_sem.canary_id, nonce_id);
+    assert_eq!(m_sem.kind, CanaryKind::SemanticNonce);
+}
+
+#[test]
+fn test_duplicate_static_canary_deterministic_latest_wins_and_revoke_fallback() {
+    let id_first = CanaryId([0x22, 0, 0, 0, 0, 0, 0, 9]);
+    let id_second = CanaryId([0x22, 0, 0, 0, 0, 0, 0, 1]);
+    let shared_key = "dup_static_api_key_token";
+    let rotated_key = "rotated_static_api_key_token";
+
+    let mut engine = CanaryEngine::new(KeyRing::new(1, secret(37), Vec::new()), Vec::new());
+    engine.register_static(RegisteredCanary {
+        id: id_first,
+        kind: CanaryKind::ApiKey,
+        token: shared_key.to_owned(),
+        secret: None,
+        scope: "http".to_owned(),
+        revoked: false,
+        created_at_ms: 1,
+    });
+    engine.register_static(RegisteredCanary {
+        id: id_second,
+        kind: CanaryKind::ApiKey,
+        token: shared_key.to_owned(),
+        secret: None,
+        scope: "http".to_owned(),
+        revoked: false,
+        created_at_ms: 2,
+    });
+
+    let api_path = normalize_path("/api/v1/items").unwrap();
+    let shared_headers = vec![("X-Api-Key".to_owned(), shared_key.to_owned())];
+
+    let first_match = engine
+        .scan_http_headers_and_uri(&api_path, None, &shared_headers)
+        .expect("duplicate static canary should match");
+    assert_eq!(first_match.canary_id, id_second);
+
+    // Revoking latest active entry deterministically falls back to the earlier active entry.
+    assert!(engine.revoke(id_second));
+    let fallback_match = engine
+        .scan_http_headers_and_uri(&api_path, None, &shared_headers)
+        .expect("remaining active duplicate should still match");
+    assert_eq!(fallback_match.canary_id, id_first);
+
+    // Replacing id_first with a new token removes the old token from the index.
+    engine.register_static(RegisteredCanary {
+        id: id_first,
+        kind: CanaryKind::ApiKey,
+        token: rotated_key.to_owned(),
+        secret: None,
+        scope: "http".to_owned(),
+        revoked: false,
+        created_at_ms: 3,
+    });
+    assert_eq!(
+        engine.scan_http_headers_and_uri(&api_path, None, &shared_headers),
+        None
+    );
+    let rotated_match = engine
+        .scan_http_headers_and_uri(
+            &api_path,
+            None,
+            &[("X-Api-Key".to_owned(), rotated_key.to_owned())],
+        )
+        .expect("rotated static token should match");
+    assert_eq!(rotated_match.canary_id, id_first);
+
+    // Overwriting an active canary with revoked=true removes it from the index.
+    engine.register_static(RegisteredCanary {
+        id: id_first,
+        kind: CanaryKind::ApiKey,
+        token: rotated_key.to_owned(),
+        secret: None,
+        scope: "http".to_owned(),
+        revoked: true,
+        created_at_ms: 4,
+    });
+    assert_eq!(
+        engine.scan_http_headers_and_uri(
+            &api_path,
+            None,
+            &[("X-Api-Key".to_owned(), rotated_key.to_owned())],
+        ),
+        None
+    );
+}
+
+#[test]
+fn test_sigv4_invalid_first_credential_continues_to_valid() {
+    let aws_id = CanaryId([0x33, 0, 0, 0, 0, 0, 0, 1]);
+    let mut engine = CanaryEngine::new(KeyRing::new(1, secret(43), Vec::new()), Vec::new());
+    let aws = engine.mint_aws_keypair(aws_id);
+    engine.register_static(aws.clone());
+
+    let root = normalize_path("/s3/bucket").unwrap();
+    let headers = vec![(
+        "Authorization".to_owned(),
+        format!(
+            "AWS4-HMAC-SHA256 Credential=invalid/20261219/us-east-1/s3/aws4_request, Credential={}/20261219/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=deadbeef",
+            aws.token
+        ),
+    )];
+    let matched = engine
+        .scan_http_headers_and_uri(&root, None, &headers)
+        .expect("valid second Credential= field should still match");
+    assert_eq!(matched.canary_id, aws_id);
+    assert_eq!(matched.kind, CanaryKind::AwsAccessKey);
+}
+
+#[test]
 fn test_serde_roundtrip_and_keyring_debug_redacted() {
     let raw_secret = secret(42);
     let keyring = KeyRing::new(2, raw_secret, vec![(1, secret(41))]);

@@ -137,19 +137,24 @@ impl KeyRing {
 pub struct CanaryEngine {
     keyring: KeyRing,
     static_by_id: HashMap<CanaryId, RegisteredCanary>,
+    /// Active (non-revoked) `(kind, sha256(token))` index mapped to registration-ordered
+    /// IDs so latest-wins lookup is O(1) and revoking a duplicate falls back cleanly.
+    static_index: HashMap<(CanaryKind, [u8; 32]), Vec<CanaryId>>,
 }
 
 impl CanaryEngine {
     /// Constructs a canary engine from a versioned [`KeyRing`] and pre-loaded static canaries.
     pub fn new(keyring: KeyRing, static_canaries: Vec<RegisteredCanary>) -> Self {
-        let mut static_by_id = HashMap::with_capacity(static_canaries.len());
-        for canary in static_canaries {
-            static_by_id.insert(canary.id, canary);
-        }
-        Self {
+        let capacity = static_canaries.len();
+        let mut engine = Self {
             keyring,
-            static_by_id,
+            static_by_id: HashMap::with_capacity(capacity),
+            static_index: HashMap::with_capacity(capacity),
+        };
+        for canary in static_canaries {
+            engine.register_static(canary);
         }
+        engine
     }
 
     /// Mints a stateless 34-character URL-safe base64 token encoding:
@@ -245,24 +250,61 @@ impl CanaryEngine {
     }
 
     /// Inserts or updates a static canary entry in the in-memory lookup table.
+    ///
+    /// If multiple active entries share the same `(kind, token)`, lookups are
+    /// deterministic and return the most recently registered active entry.
     pub fn register_static(&mut self, canary: RegisteredCanary) {
+        if let Some(prev) = self.static_by_id.remove(&canary.id)
+            && !prev.revoked
+        {
+            self.remove_from_index(prev.kind, hash_token(&prev.token), prev.id);
+        }
+
+        if !canary.revoked {
+            let key = (canary.kind, hash_token(&canary.token));
+            let ids = self.static_index.entry(key).or_default();
+            ids.retain(|existing| *existing != canary.id);
+            ids.push(canary.id);
+        }
+
         self.static_by_id.insert(canary.id, canary);
     }
 
     /// Revokes a registered static canary by ID. Returns `true` if the canary existed and
     /// transitioned from active to revoked, or `false` if absent or already revoked.
     pub fn revoke(&mut self, id: CanaryId) -> bool {
-        match self.static_by_id.get_mut(&id) {
-            Some(canary) if !canary.revoked => {
-                canary.revoked = true;
-                true
-            }
-            _ => false,
+        let Some(canary) = self.static_by_id.get_mut(&id) else {
+            return false;
+        };
+        if canary.revoked {
+            return false;
+        }
+        canary.revoked = true;
+        let kind = canary.kind;
+        let token_hash = hash_token(&canary.token);
+        self.remove_from_index(kind, token_hash, id);
+        true
+    }
+
+    fn remove_from_index(&mut self, kind: CanaryKind, token_hash: [u8; 32], id: CanaryId) {
+        let key = (kind, token_hash);
+        let should_remove_bucket = if let Some(ids) = self.static_index.get_mut(&key) {
+            ids.retain(|existing| *existing != id);
+            ids.is_empty()
+        } else {
+            false
+        };
+        if should_remove_bucket {
+            self.static_index.remove(&key);
         }
     }
 
     /// Scans HTTP canonical path, optional query string, and headers without touching or
     /// buffering any request body.
+    ///
+    /// Lower-severity `SemanticNonce` hits are held as a fallback and returned only if no
+    /// higher-severity canary (`Route`, `AwsAccessKey`, `BearerToken`, `ApiKey`) matches
+    /// anywhere in the path, query string, or headers.
     pub fn scan_http_headers_and_uri(
         &self,
         path: &CanonicalPath,
@@ -274,8 +316,10 @@ impl CanaryEngine {
             return Some(m);
         }
 
+        let mut semantic_match: Option<CanaryMatch> = None;
+
         for segment in path_str.split('/') {
-            if let Some(m) = self.scan_path_segment(segment) {
+            if let Some(m) = self.scan_path_segment(segment, &mut semantic_match) {
                 return Some(m);
             }
         }
@@ -287,17 +331,20 @@ impl CanaryEngine {
                     continue;
                 }
                 if let Some(m) =
-                    self.check_stateless(CanaryKind::SemanticNonce, value, DEFAULT_HTTP_SEMANTIC_SCOPE, "query")
-                {
-                    return Some(m);
-                }
-                if let Some(m) =
                     self.check_stateless(CanaryKind::ApiKey, value, DEFAULT_HTTP_API_KEY_SCOPE, "query")
                 {
                     return Some(m);
                 }
                 if let Some(m) = self.match_static(CanaryKind::ApiKey, value, "query") {
                     return Some(m);
+                }
+                if semantic_match.is_none() {
+                    semantic_match = self.check_stateless(
+                        CanaryKind::SemanticNonce,
+                        value,
+                        DEFAULT_HTTP_SEMANTIC_SCOPE,
+                        "query",
+                    );
                 }
             }
         }
@@ -324,13 +371,13 @@ impl CanaryEngine {
                     return Some(m);
                 }
             } else if name.eq_ignore_ascii_case("cookie")
-                && let Some(m) = self.scan_cookie_header(value)
+                && let Some(m) = self.scan_cookie_header(value, &mut semantic_match)
             {
                 return Some(m);
             }
         }
 
-        None
+        semantic_match
     }
 
     /// Matches an SSH public-key SHA-256 fingerprint (e.g. `SHA256:...`) against active
@@ -343,7 +390,11 @@ impl CanaryEngine {
         self.match_static(CanaryKind::SshPubKey, candidate, "ssh_pubkey")
     }
 
-    fn scan_path_segment(&self, segment: &str) -> Option<CanaryMatch> {
+    fn scan_path_segment(
+        &self,
+        segment: &str,
+        semantic_match: &mut Option<CanaryMatch>,
+    ) -> Option<CanaryMatch> {
         let candidate = if segment.len() == STATELESS_TOKEN_B64_LEN {
             segment
         } else if segment.len() > STATELESS_TOKEN_B64_LEN.saturating_add(1) {
@@ -361,12 +412,15 @@ impl CanaryEngine {
         {
             return Some(m);
         }
-        self.check_stateless(
-            CanaryKind::SemanticNonce,
-            candidate,
-            DEFAULT_HTTP_SEMANTIC_SCOPE,
-            "path",
-        )
+        if semantic_match.is_none() {
+            *semantic_match = self.check_stateless(
+                CanaryKind::SemanticNonce,
+                candidate,
+                DEFAULT_HTTP_SEMANTIC_SCOPE,
+                "path",
+            );
+        }
+        None
     }
 
     fn scan_authorization_header(&self, value: &str) -> Option<CanaryMatch> {
@@ -398,7 +452,11 @@ impl CanaryEngine {
         None
     }
 
-    fn scan_cookie_header(&self, value: &str) -> Option<CanaryMatch> {
+    fn scan_cookie_header(
+        &self,
+        value: &str,
+        semantic_match: &mut Option<CanaryMatch>,
+    ) -> Option<CanaryMatch> {
         for pair in value.split(';') {
             let Some((_, raw_val)) = pair.split_once('=') else {
                 continue;
@@ -427,19 +485,19 @@ impl CanaryEngine {
             ) {
                 return Some(m);
             }
-            if let Some(m) = self.check_stateless(
-                CanaryKind::SemanticNonce,
-                candidate,
-                DEFAULT_HTTP_SEMANTIC_SCOPE,
-                "cookie",
-            ) {
-                return Some(m);
-            }
             if let Some(m) = self.match_static(CanaryKind::BearerToken, candidate, "cookie") {
                 return Some(m);
             }
             if let Some(m) = self.match_static(CanaryKind::ApiKey, candidate, "cookie") {
                 return Some(m);
+            }
+            if semantic_match.is_none() {
+                *semantic_match = self.check_stateless(
+                    CanaryKind::SemanticNonce,
+                    candidate,
+                    DEFAULT_HTTP_SEMANTIC_SCOPE,
+                    "cookie",
+                );
             }
         }
         None
@@ -467,20 +525,19 @@ impl CanaryEngine {
         candidate: &str,
         source: &str,
     ) -> Option<CanaryMatch> {
-        let candidate_bytes = candidate.as_bytes();
-        let mut matched: Option<(CanaryId, CanaryKind)> = None;
-        for canary in self.static_by_id.values() {
-            if canary.revoked || canary.kind != expected_kind {
-                continue;
-            }
-            if ct_eq_bytes(canary.token.as_bytes(), candidate_bytes) {
-                matched = Some((canary.id, canary.kind));
-            }
+        let token_hash = hash_token(candidate);
+        let id = *self.static_index.get(&(expected_kind, token_hash))?.last()?;
+        let canary = self.static_by_id.get(&id)?;
+        if canary.revoked || canary.kind != expected_kind {
+            return None;
         }
-        matched.map(|(canary_id, kind)| CanaryMatch {
-            canary_id,
-            kind,
-            token_hash: hash_token(candidate),
+        if !ct_eq_bytes(canary.token.as_bytes(), candidate.as_bytes()) {
+            return None;
+        }
+        Some(CanaryMatch {
+            canary_id: canary.id,
+            kind: canary.kind,
+            token_hash,
             source: source.to_owned(),
         })
     }
@@ -550,11 +607,12 @@ fn extract_sigv4_access_key(params: &str) -> Option<&str> {
         if !raw_key.trim().eq_ignore_ascii_case("Credential") {
             continue;
         }
-        let access_key = raw_val.trim().split('/').next()?;
+        let Some(access_key) = raw_val.trim().split('/').next() else {
+            continue;
+        };
         if is_valid_aws_akia(access_key) {
             return Some(access_key);
         }
-        return None;
     }
     None
 }
