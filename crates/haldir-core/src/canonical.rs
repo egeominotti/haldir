@@ -12,6 +12,7 @@ pub const MAX_DECODE_PASSES: usize = 3;
 /// A canonicalized, rooted HTTP path guaranteed to contain no null bytes,
 /// no duplicate slashes, and no `.` or `..` path segments.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct CanonicalPath(String);
 
 impl CanonicalPath {
@@ -43,6 +44,32 @@ pub enum CanonicalError {
     InvalidPercentEncoding,
     #[error("path is not valid UTF-8")]
     InvalidUtf8,
+    #[error("path is not in canonical form")]
+    NonCanonical,
+}
+
+impl TryFrom<String> for CanonicalPath {
+    type Error = CanonicalError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.len() > MAX_PATH_BYTES {
+            return Err(CanonicalError::TooLong {
+                len: value.len(),
+                max: MAX_PATH_BYTES,
+            });
+        }
+        if value.as_bytes().contains(&0) {
+            return Err(CanonicalError::NullByte);
+        }
+        if !value.starts_with('/')
+            || (value.len() > 1 && value.ends_with('/'))
+            || value.contains("//")
+            || value.split('/').any(|seg| seg == "." || seg == "..")
+        {
+            return Err(CanonicalError::NonCanonical);
+        }
+        Ok(Self(value))
+    }
 }
 
 const fn hex_val(byte: u8) -> Option<u8> {
@@ -140,7 +167,7 @@ pub fn normalize_path(raw: &str) -> Result<CanonicalPath, CanonicalError> {
 
 #[cfg(kani)]
 #[kani::proof]
-#[kani::unwind(18)]
+#[kani::unwind(20)]
 fn verify_normalize_path_no_panic_and_clean() {
     let bytes: [u8; 16] = kani::any();
     let len: usize = kani::any();

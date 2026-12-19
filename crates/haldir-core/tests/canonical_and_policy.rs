@@ -99,6 +99,35 @@ fn test_normalize_path_rejects_null_byte_and_overlong() {
 }
 
 #[test]
+fn test_canonical_path_deserialize_enforces_invariants() {
+    let valid = normalize_path("/files/hello%20world.txt").unwrap();
+    let json = serde_json::to_string(&valid).unwrap();
+    let roundtrip: haldir_core::canonical::CanonicalPath = serde_json::from_str(&json).unwrap();
+    assert_eq!(roundtrip, valid);
+
+    let root: haldir_core::canonical::CanonicalPath = serde_json::from_str(r#""/""#).unwrap();
+    assert_eq!(root.as_str(), "/");
+
+    for invalid in [
+        r#""""#,
+        r#""relative/path""#,
+        r#""/../etc/passwd""#,
+        r#""/a/./b""#,
+        r#""/a//b""#,
+        r#""/a/b/""#,
+        r#""/a\u0000b""#,
+    ] {
+        assert!(
+            serde_json::from_str::<haldir_core::canonical::CanonicalPath>(invalid).is_err(),
+            "expected deserialization failure for {invalid}"
+        );
+    }
+
+    let overlong_json = format!(r#""/{}""#, "a".repeat(4096));
+    assert!(serde_json::from_str::<haldir_core::canonical::CanonicalPath>(&overlong_json).is_err());
+}
+
+#[test]
 fn test_canonical_ip_unwraps_ipv4_mapped_v6() {
     let mapped: IpAddr = "::ffff:203.0.113.7".parse().unwrap();
     assert_eq!(
