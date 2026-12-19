@@ -7,6 +7,9 @@ pub mod classifier;
 pub mod enforcement;
 pub mod policy;
 pub mod proxy_v2;
+pub mod router;
+pub mod tarpit;
+pub mod vfs;
 
 pub use actor::{
     ActorKey, canonical_ip, compute_http_fingerprint, resolve_client_ip, resolve_ja4,
@@ -29,3 +32,12 @@ pub use policy::{
     RouterConfig, SshConfig, StorageConfig, TetragonConfig,
 };
 pub use proxy_v2::{ProxyV2Error, ProxyV2Parse, parse_proxy_v2_header};
+pub use router::{LlmTier, ReservationId, RouterLimits, RouterState, try_allocate_budget};
+pub use tarpit::{
+    CognitiveTarpit, PassiveDirectiveKind, PassiveOnlySanitizer, SafeDeceptionPayload,
+    SanitizerViolation, TarpitResponse,
+};
+pub use vfs::{
+    BuiltinResult, MAX_VFS_FILE_BYTES, MAX_VFS_INODES, MAX_VFS_OVERLAY_BYTES, MAX_VFS_PATH_DEPTH,
+    ShellOutput, VfsDelta, VfsQuotaError, VirtualFs, validate_overlay_write,
+};

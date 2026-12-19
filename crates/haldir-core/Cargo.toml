@@ -13,6 +13,7 @@ base64 = { workspace = true }
 blake3 = { workspace = true }
 hmac = { workspace = true }
 ipnet = { workspace = true, features = ["serde"] }
+rand_chacha = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
