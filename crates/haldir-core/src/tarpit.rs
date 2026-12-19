@@ -237,12 +237,36 @@ fn is_short_flag_with(tok: &str, target: char) -> bool {
     }
 }
 
-fn split_command_segments(haystack: &str) -> Vec<&str> {
+fn split_command_segments(haystack: &str) -> Vec<(&str, &str)> {
     let mut segments = Vec::new();
     let mut start = 0usize;
     let bytes = haystack.as_bytes();
     let mut idx = 0usize;
+    let mut quote: Option<u8> = None;
+
     while let Some(&b) = bytes.get(idx) {
+        if let Some(q) = quote {
+            if q == b'"' && b == b'\\' && idx.saturating_add(1) < bytes.len() {
+                idx = idx.saturating_add(2);
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            idx = idx.saturating_add(1);
+            continue;
+        }
+
+        if b == b'\\' && idx.saturating_add(1) < bytes.len() {
+            idx = idx.saturating_add(2);
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            idx = idx.saturating_add(1);
+            continue;
+        }
+
         let sep_len = if matches!(b, b'\n' | b'\r' | b';') {
             Some(1)
         } else if b == b'|' {
@@ -257,22 +281,24 @@ fn split_command_segments(haystack: &str) -> Vec<&str> {
             None
         };
         if let Some(len) = sep_len {
-            if let Some(seg) = haystack.get(start..idx) {
-                segments.push(seg);
+            let next_start = idx.saturating_add(len);
+            if let (Some(seg), Some(after)) = (haystack.get(start..idx), haystack.get(next_start..))
+            {
+                segments.push((seg, after));
             }
-            idx = idx.saturating_add(len);
-            start = idx;
+            idx = next_start;
+            start = next_start;
             continue;
         }
         idx = idx.saturating_add(1);
     }
     if let Some(seg) = haystack.get(start..) {
-        segments.push(seg);
+        segments.push((seg, ""));
     }
     segments
 }
 
-fn check_segment_commands(seg: &str) -> Result<(), SanitizerViolation> {
+fn check_segment_commands(seg: &str, after_seg: &str) -> Result<(), SanitizerViolation> {
     let tokens: Vec<&str> = seg
         .split_ascii_whitespace()
         .map(strip_token_wrappers)
@@ -306,9 +332,10 @@ fn check_segment_commands(seg: &str) -> Result<(), SanitizerViolation> {
             && let Some(c_pos) = tail
                 .iter()
                 .position(|&t| t == "-c" || is_short_flag_with(t, 'c'))
-            && tail
+            && (tail
                 .get(c_pos.saturating_add(1)..)
                 .is_some_and(|rest| rest.iter().any(|t| t.contains("socket")))
+                || after_seg.contains("socket"))
         {
             return Err(SanitizerViolation::ReverseShell {
                 pattern: "python -c.*socket",
@@ -362,8 +389,8 @@ fn check_forbidden_patterns(lower: &str) -> Result<(), SanitizerViolation> {
     if lower.contains("mkfifo") {
         return Err(SanitizerViolation::ReverseShell { pattern: "mkfifo" });
     }
-    for seg in split_command_segments(lower) {
-        check_segment_commands(seg)?;
+    for (seg, after_seg) in split_command_segments(lower) {
+        check_segment_commands(seg, after_seg)?;
     }
 
     // Attacker-host secret reads.

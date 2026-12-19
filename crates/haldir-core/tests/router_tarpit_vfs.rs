@@ -494,6 +494,12 @@ fn test_passive_only_sanitizer_blocks_evasion_variants_and_non_http_schemes() {
         "sh -l -i",
         "/bin/sh -l -i",
         "echo ok | nc -lvnp 4444 -e /bin/sh",
+        // Multi-statement and multiline python -c payloads with quoted separators.
+        "python3 -c 'import os; import socket'",
+        "python3 -u -c \"import sys\nimport socket\"",
+        r#"python3 -u -c "import sys\nimport socket""#,
+        "python3 -c 'import pty; import socket; s=socket.socket()'",
+        "python -c 'import os'\n# socket",
     ];
 
     for payload in evasions {
