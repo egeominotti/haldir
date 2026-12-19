@@ -7,10 +7,25 @@ TLA_DIR="${REPO_ROOT}/formal/tla"
 
 # Keep downloaded tooling outside the repository so the working tree stays clean.
 TLA_VERSION="${HALDIR_TLA_VERSION:-v1.8.0}"
-TLA_EXPECTED_SHA256="${HALDIR_TLA_SHA256:-b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7}"
+TLA_PINNED_V1_8_0_SHA256="b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7"
+if [[ -n "${HALDIR_TLA_SHA256:-}" ]]; then
+    TLA_EXPECTED_SHA256="${HALDIR_TLA_SHA256}"
+elif [[ "${TLA_VERSION}" == "v1.8.0" && -z "${HALDIR_TLA_URL:-}" ]]; then
+    TLA_EXPECTED_SHA256="${TLA_PINNED_V1_8_0_SHA256}"
+else
+    TLA_EXPECTED_SHA256=""
+fi
 TLA_URL="${HALDIR_TLA_URL:-https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla2tools.jar}"
-CACHE_DIR="${HALDIR_TLA_CACHE:-/tmp/haldir-tla-cache}"
-CACHED_JAR="${CACHE_DIR}/tla2tools.jar"
+if [[ -n "${XDG_CACHE_HOME:-}" ]]; then
+    DEFAULT_CACHE_DIR="${XDG_CACHE_HOME}/haldir/tla"
+elif [[ -n "${HOME:-}" ]]; then
+    DEFAULT_CACHE_DIR="${HOME}/.cache/haldir/tla"
+else
+    DEFAULT_CACHE_DIR="${TMPDIR:-/tmp}/haldir-tla-cache-$(id -u)"
+fi
+CACHE_DIR="${HALDIR_TLA_CACHE:-${DEFAULT_CACHE_DIR}}"
+SAFE_TLA_VERSION="${TLA_VERSION//[^A-Za-z0-9._-]/_}"
+CACHED_JAR="${CACHE_DIR}/tla2tools-${SAFE_TLA_VERSION}.jar"
 DOCKER_IMAGE="${HALDIR_TLA_DOCKER_IMAGE:-eclipse-temurin:21-jre}"
 TLC_WORKERS="${TLC_WORKERS:-auto}"
 
@@ -29,8 +44,14 @@ fi
 
 verify_jar_checksum() {
     local jar_path="$1"
-    if [[ "${TLA_VERSION}" != "v1.8.0" || -n "${HALDIR_TLA_URL:-}" ]] && [[ -z "${HALDIR_TLA_SHA256:-}" ]]; then
-        return 0
+    if [[ -z "${TLA_EXPECTED_SHA256}" ]]; then
+        if [[ "${HALDIR_TLA_ALLOW_UNVERIFIED:-0}" == "1" ]]; then
+            echo "warning: skipping SHA-256 verification for ${jar_path} (HALDIR_TLA_ALLOW_UNVERIFIED=1)" >&2
+            return 0
+        fi
+        echo "error: refusing unverified tla2tools.jar (${TLA_VERSION} from ${TLA_URL})" >&2
+        echo "  set HALDIR_TLA_SHA256=<sha256> to verify, or HALDIR_TLA_ALLOW_UNVERIFIED=1 to override" >&2
+        return 1
     fi
     local actual=""
     if command -v sha256sum >/dev/null 2>&1; then
@@ -55,7 +76,7 @@ ensure_tla_jar() {
         if [[ -z "${TLA2TOOLS_JAR:-}" ]]; then
             verify_jar_checksum "${jar_path}"
         fi
-        printf '%s\n' "${jar_path}"
+        JAR_PATH="${jar_path}"
         return 0
     fi
 
@@ -64,21 +85,29 @@ ensure_tla_jar() {
         return 1
     fi
 
+    if [[ -z "${TLA_EXPECTED_SHA256}" && "${HALDIR_TLA_ALLOW_UNVERIFIED:-0}" != "1" ]]; then
+        echo "error: refusing unverified download of tla2tools.jar (${TLA_VERSION} from ${TLA_URL})" >&2
+        echo "  set HALDIR_TLA_SHA256=<sha256> to verify, or HALDIR_TLA_ALLOW_UNVERIFIED=1 to override" >&2
+        return 1
+    fi
+
     mkdir -p "${CACHE_DIR}"
-    local tmp_jar
-    tmp_jar="$(mktemp "${CACHE_DIR}/tla2tools.jar.XXXXXX")"
+    TMP_JAR="$(mktemp "${CACHE_DIR}/tla2tools-${SAFE_TLA_VERSION}.jar.XXXXXX")"
     echo "Downloading tla2tools.jar (${TLA_VERSION}) to ${CACHED_JAR}..." >&2
-    if ! curl -fsSL --retry 3 --max-time 120 -o "${tmp_jar}" "${TLA_URL}"; then
-        rm -f "${tmp_jar}"
+    if ! curl -fsSL --retry 3 --max-time 120 -o "${TMP_JAR}" "${TLA_URL}"; then
+        rm -f "${TMP_JAR}"
+        TMP_JAR=""
         echo "error: failed to download tla2tools.jar from ${TLA_URL}" >&2
         return 1
     fi
-    if ! verify_jar_checksum "${tmp_jar}"; then
-        rm -f "${tmp_jar}"
+    if ! verify_jar_checksum "${TMP_JAR}"; then
+        rm -f "${TMP_JAR}"
+        TMP_JAR=""
         return 1
     fi
-    mv "${tmp_jar}" "${CACHED_JAR}"
-    printf '%s\n' "${CACHED_JAR}"
+    mv "${TMP_JAR}" "${CACHED_JAR}"
+    TMP_JAR=""
+    JAR_PATH="${CACHED_JAR}"
 }
 
 normalize_spec_name() {
@@ -91,10 +120,14 @@ normalize_spec_name() {
 RUNNER=""
 JAR_PATH=""
 TMP_META=""
+TMP_JAR=""
 
 cleanup() {
     if [[ -n "${TMP_META}" && -d "${TMP_META}" ]]; then
         rm -rf "${TMP_META}"
+    fi
+    if [[ -n "${TMP_JAR}" && -f "${TMP_JAR}" ]]; then
+        rm -f "${TMP_JAR}"
     fi
 }
 trap cleanup EXIT
@@ -103,10 +136,10 @@ if command -v tlc >/dev/null 2>&1; then
     RUNNER="tlc"
 elif command -v java >/dev/null 2>&1 && java -version >/dev/null 2>&1; then
     RUNNER="java"
-    JAR_PATH="$(ensure_tla_jar)"
+    ensure_tla_jar
 elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     RUNNER="docker"
-    JAR_PATH="$(ensure_tla_jar)"
+    ensure_tla_jar
 else
     echo "error: no TLC runner available (install local 'tlc', OpenJDK + java, or start Docker)" >&2
     exit 1
@@ -150,11 +183,11 @@ for raw_spec in "${SPECS[@]}"; do
             TMP_META=""
             ;;
         docker)
-            jar_dir="$(cd "$(dirname "${JAR_PATH}")" && pwd)"
-            jar_base="$(basename "${JAR_PATH}")"
+            jar_abs="$(cd "$(dirname "${JAR_PATH}")" && pwd)/$(basename "${JAR_PATH}")"
+            jar_base="$(basename "${jar_abs}")"
             docker run --rm \
                 -v "${TLA_DIR}:/specs:ro" \
-                -v "${jar_dir}:/tla:ro" \
+                -v "${jar_abs}:/tla/${jar_base}:ro" \
                 -w /specs \
                 "${DOCKER_IMAGE}" \
                 java -XX:+UseParallelGC -cp "/tla/${jar_base}" tlc2.TLC \

@@ -214,7 +214,7 @@ InvBoundedSessionBudget ==
 InvBulkheadIsolation ==
     /\ inline_used \in 0..MaxInline
     /\ tarpit_used \in 0..MaxTarpit
-    /\ (tarpit_used = MaxTarpit /\ inline_used < MaxInline) => (MaxInline - inline_used > 0)
+    /\ (inline_used < MaxInline) => ENABLED AcquireInline
 
 InvNoScannerLlmSpend ==
     \A s \in Sessions :
