@@ -1,0 +1,25 @@
+[package]
+name = "haldir-ebpf"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace]
+
+[dependencies]
+aya-ebpf = "0.3"
+haldir-ebpf-common = { path = "../haldir-ebpf-common" }
+
+[[bin]]
+name = "haldir-ebpf"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true
+opt-level = 3

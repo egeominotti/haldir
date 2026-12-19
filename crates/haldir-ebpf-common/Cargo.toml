@@ -1,0 +1,19 @@
+[package]
+name = "haldir-ebpf-common"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+user = ["dep:aya"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[dependencies]
+aya = { version = "0.16", optional = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

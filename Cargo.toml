@@ -2,6 +2,10 @@
 resolver = "3"
 members = [
     "crates/haldir-core",
+    "crates/haldir-ebpf-common",
+]
+exclude = [
+    "crates/haldir-ebpf",
 ]
 
 [workspace.package]
