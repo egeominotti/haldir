@@ -65,7 +65,28 @@ printf '%s\n' "${help_out}" | grep -q 'egeominotti/haldir' || fail "--help missi
 dry_out="$("${INSTALL_SH}" --dry-run --version 0.1.0 --bin-dir "${TMP_ROOT}/dry")"
 printf '%s\n' "${dry_out}" | grep -qF "${ARCHIVE_NAME}" || fail "--dry-run missing archive name"
 unit_out="$("${INSTALL_SH}" --dry-run --systemd --version 0.1.0)"
-for key in 'NoNewPrivileges=true' 'ProtectSystem=strict' 'ReadWritePaths=/var/lib/haldir' 'CapabilityBoundingSet=' 'MemoryMax=256M' 'TasksMax=256'; do
+for key in \
+    'UMask=0077' \
+    'NoNewPrivileges=true' \
+    'PrivateDevices=true' \
+    'ProtectSystem=strict' \
+    'ProtectClock=true' \
+    'ProtectKernelLogs=true' \
+    'ProtectHostname=true' \
+    'ProtectProc=invisible' \
+    'ProcSubset=pid' \
+    'PrivateUsers=true' \
+    'RestrictNamespaces=true' \
+    'RestrictRealtime=true' \
+    'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX' \
+    'SystemCallArchitectures=native' \
+    'SystemCallFilter=@system-service' \
+    'MemoryDenyWriteExecute=true' \
+    'ReadWritePaths=/var/lib/haldir' \
+    'CapabilityBoundingSet=' \
+    'MemoryMax=256M' \
+    'TasksMax=256'
+do
     printf '%s\n' "${unit_out}" | grep -qF "${key}" || fail "--dry-run --systemd missing '${key}'"
 done
 pass "--help, --dry-run, and --dry-run --systemd hardening keys"
@@ -246,8 +267,10 @@ for bad_mode in badsum traversal symlink hardlink extra; do
     if HALDIR_DOWNLOAD_BASE="${BASE_URL}" "${INSTALL_SH}" --version 0.1.0 --force --no-modify-path --bin-dir "${TMP_ROOT}/bad-${bad_mode}" >/dev/null 2>"${TMP_ROOT}/${bad_mode}.err"; then
         fail "expected archive mode '${bad_mode}' to be rejected"
     fi
-    err_line="$(head -n 1 "${TMP_ROOT}/${bad_mode}.err")"
-    printf '%s\n' "${err_line}" | grep -qF "${expect_msg}" || fail "mode '${bad_mode}' gave unexpected error: ${err_line}"
+    if ! grep -qF "${expect_msg}" "${TMP_ROOT}/${bad_mode}.err"; then
+        fail "mode '${bad_mode}' gave unexpected error: $(cat "${TMP_ROOT}/${bad_mode}.err")"
+    fi
+    err_line="$(grep -F "${expect_msg}" "${TMP_ROOT}/${bad_mode}.err" | head -n 1)"
     pass "rejected '${bad_mode}' archive (${err_line})"
 done
 

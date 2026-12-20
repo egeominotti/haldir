@@ -385,8 +385,8 @@ verify_tar_entries() {
     archive_path="$1"
     list_file="$TMP_DIR/tar.list"
     verbose_file="$TMP_DIR/tar.verbose"
-    tar -tzf "$archive_path" > "$list_file" || die "failed to list archive '$ARCHIVE_NAME'"
-    tar -tvzf "$archive_path" > "$verbose_file" || die "failed to inspect archive '$ARCHIVE_NAME'"
+    tar -tzf "$archive_path" > "$list_file" 2>/dev/null || die "failed to list archive '$ARCHIVE_NAME'"
+    tar -tvzf "$archive_path" > "$verbose_file" 2>/dev/null || die "failed to inspect archive '$ARCHIVE_NAME'"
 
     # Pure POSIX line-by-line check (zero pipe SIGPIPE): require exactly 1 flat binary entry.
     count=0
@@ -433,16 +433,31 @@ ExecStart=$TARGET_BIN run --config $SYSTEMD_CONFIG
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=65536
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=$SYSTEMD_DATA_DIR
 ProtectKernelTunables=true
 ProtectKernelModules=true
+ProtectKernelLogs=true
 ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+PrivateUsers=true
 RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @raw-io @reboot @swap @clock @module @debug @obsolete
 LockPersonality=true
+MemoryDenyWriteExecute=true
 CapabilityBoundingSet=
 MemoryMax=256M
 TasksMax=256

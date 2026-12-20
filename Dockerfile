@@ -11,13 +11,14 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN cargo build --release --locked -p haldir-cli
+RUN cargo build --release --locked -p haldir-cli \
+    && chmod 0755 /build/target/release/haldir
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 
 USER 65532:65532
 
-COPY --from=builder --chmod=0755 /build/target/release/haldir /usr/local/bin/haldir
+COPY --from=builder /build/target/release/haldir /usr/local/bin/haldir
 
 EXPOSE 8080 2222 9090 9091
 
