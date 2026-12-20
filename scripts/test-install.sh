@@ -319,7 +319,271 @@ if grep -q 'ls /lib64/ld-linux' "${INSTALL_SH}"; then
 fi
 pass "systemd existing-key safety guard and POSIX glibc loader check"
 
-# 10. Real --from-source install into temp --bin-dir (optional skip via HALDIR_TEST_SKIP_SOURCE=1).
+# 10. --profile validation, --help completeness, and updated Next steps.
+for flag in '--profile' '--offline-dir' '--rollback' '--doctor' '--json' 'HALDIR_PROFILE' 'HALDIR_OFFLINE_DIR'; do
+    printf '%s\n' "${help_out}" | grep -qF -- "${flag}" || fail "--help missing '${flag}'"
+done
+for prof in default wordpress api mcp k8s; do
+    prof_out="$("${INSTALL_SH}" --dry-run --profile "${prof}" --version 0.1.0 --bin-dir "${TMP_ROOT}/dry-prof-${prof}")"
+    printf '%s\n' "${prof_out}" | grep -qF "Profile" || fail "--dry-run --profile ${prof} missing Profile line"
+    printf '%s\n' "${prof_out}" | grep -qF "${prof}" || fail "--dry-run --profile ${prof} missing '${prof}'"
+done
+env_prof_out="$(HALDIR_PROFILE="mcp" "${INSTALL_SH}" --dry-run --version 0.1.0 --bin-dir "${TMP_ROOT}/dry-prof-env")"
+printf '%s\n' "${env_prof_out}" | grep -qF "mcp" || fail "HALDIR_PROFILE=mcp missing from --dry-run output"
+if "${INSTALL_SH}" --dry-run --profile bogus --version 0.1.0 >/dev/null 2>&1; then
+    fail "expected invalid --profile bogus to fail"
+fi
+if HALDIR_PROFILE="invalid" "${INSTALL_SH}" --dry-run --version 0.1.0 >/dev/null 2>&1; then
+    fail "expected invalid HALDIR_PROFILE=invalid to fail"
+fi
+make_fake_release "${REL_DIR}" "good"
+NEXT_BIN_DIR="${TMP_ROOT}/next-steps-bin"
+next_out="$(HALDIR_DOWNLOAD_BASE="${BASE_URL}" "${INSTALL_SH}" --version 0.1.0 --profile wordpress --no-modify-path --bin-dir "${NEXT_BIN_DIR}")"
+for expected_step in \
+    'haldir top --demo' \
+    'haldir init --profile wordpress && haldir run --config haldir.toml' \
+    'haldir top' \
+    'haldir report'
+do
+    printf '%s\n' "${next_out}" | grep -qF "${expected_step}" || fail "Next steps missing '${expected_step}'"
+done
+if printf '%s\n' "${next_out}" | grep -qF 'haldir sim --seeds 100'; then
+    fail "Next steps still contains stale 'haldir sim --seeds 100'"
+fi
+pass "--profile validation (default/wordpress/api/mcp/k8s + reject bogus) and updated Next steps"
+
+# 11. --offline-dir air-gapped install (ZERO network calls) + tampered SHA256SUMS rejection.
+OFFLINE_GOOD="${TMP_ROOT}/offline-good"
+make_fake_release "${OFFLINE_GOOD}" "good"
+OFFLINE_BIN_DIR="${TMP_ROOT}/offline-bin"
+HALDIR_DOWNLOAD_BASE="https://invalid.invalid" \
+    "${INSTALL_SH}" --offline-dir "${OFFLINE_GOOD}" --profile k8s --no-modify-path --bin-dir "${OFFLINE_BIN_DIR}" >/dev/null
+[[ "$("${OFFLINE_BIN_DIR}/haldir" --version)" == "haldir 0.1.0" ]] || fail "--offline-dir installed binary did not return haldir 0.1.0"
+
+OFFLINE_ENV_BIN="${TMP_ROOT}/offline-env-bin"
+HALDIR_DOWNLOAD_BASE="https://invalid.invalid" HALDIR_OFFLINE_DIR="${OFFLINE_GOOD}" \
+    "${INSTALL_SH}" --no-modify-path --bin-dir "${OFFLINE_ENV_BIN}" >/dev/null
+[[ "$("${OFFLINE_ENV_BIN}/haldir" --version)" == "haldir 0.1.0" ]] || fail "HALDIR_OFFLINE_DIR env install failed"
+
+OFFLINE_BADSUM="${TMP_ROOT}/offline-badsum"
+make_fake_release "${OFFLINE_BADSUM}" "good"
+printf '%064d  %s\n' 0 "${ARCHIVE_NAME}" > "${OFFLINE_BADSUM}/SHA256SUMS"
+if HALDIR_DOWNLOAD_BASE="https://invalid.invalid" \
+    "${INSTALL_SH}" --offline-dir "${OFFLINE_BADSUM}" --no-modify-path --bin-dir "${TMP_ROOT}/offline-badsum-bin" >/dev/null 2>"${TMP_ROOT}/offline-badsum.err"; then
+    fail "expected tampered SHA256SUMS in --offline-dir to fail"
+fi
+grep -qF "SHA-256 mismatch" "${TMP_ROOT}/offline-badsum.err" || fail "unexpected --offline-dir badsum error: $(cat "${TMP_ROOT}/offline-badsum.err")"
+[[ ! -e "${TMP_ROOT}/offline-badsum-bin/haldir" ]] || fail "tampered --offline-dir installed binary unexpectedly"
+
+OFFLINE_TRAV="${TMP_ROOT}/offline-traversal"
+make_fake_release "${OFFLINE_TRAV}" "traversal"
+if HALDIR_DOWNLOAD_BASE="https://invalid.invalid" \
+    "${INSTALL_SH}" --offline-dir "${OFFLINE_TRAV}" --no-modify-path --bin-dir "${TMP_ROOT}/offline-trav-bin" >/dev/null 2>"${TMP_ROOT}/offline-trav.err"; then
+    fail "expected traversal archive in --offline-dir to fail"
+fi
+grep -qF "parent traversal" "${TMP_ROOT}/offline-trav.err" || fail "unexpected --offline-dir traversal error: $(cat "${TMP_ROOT}/offline-trav.err")"
+
+if "${INSTALL_SH}" --offline-dir "${OFFLINE_GOOD}" --from-source --dry-run >/dev/null 2>&1; then
+    fail "expected --offline-dir + --from-source to be mutually exclusive"
+fi
+pass "--offline-dir zero-network install, tampered SHA256SUMS/traversal rejection, and --from-source exclusion"
+
+# 12. --rollback atomic restore and fail-closed protection for broken/missing .prev.
+ROLLBACK_BIN_DIR="${TMP_ROOT}/rollback-bin"
+mkdir -p "${ROLLBACK_BIN_DIR}"
+printf '#!/bin/sh\necho "haldir 0.0.9"\n' > "${ROLLBACK_BIN_DIR}/haldir"
+chmod 0755 "${ROLLBACK_BIN_DIR}/haldir"
+HALDIR_DOWNLOAD_BASE="${BASE_URL}" \
+    "${INSTALL_SH}" --version 0.1.0 --no-modify-path --bin-dir "${ROLLBACK_BIN_DIR}" >/dev/null
+[[ "$("${ROLLBACK_BIN_DIR}/haldir" --version)" == "haldir 0.1.0" ]] || fail "expected 0.1.0 before rollback"
+[[ "$("${ROLLBACK_BIN_DIR}/haldir.prev" --version)" == "haldir 0.0.9" ]] || fail "expected 0.0.9 in haldir.prev"
+
+"${INSTALL_SH}" --rollback --dry-run --bin-dir "${ROLLBACK_BIN_DIR}" >/dev/null
+[[ "$("${ROLLBACK_BIN_DIR}/haldir" --version)" == "haldir 0.1.0" ]] || fail "--rollback --dry-run modified active binary"
+
+"${INSTALL_SH}" --rollback --bin-dir "${ROLLBACK_BIN_DIR}" >/dev/null
+[[ "$("${ROLLBACK_BIN_DIR}/haldir" --version)" == "haldir 0.0.9" ]] || fail "--rollback did not revert active binary to haldir 0.0.9"
+
+# Upgrade back to 0.1.0, then corrupt .prev and verify fail-closed preservation of active binary.
+HALDIR_DOWNLOAD_BASE="${BASE_URL}" \
+    "${INSTALL_SH}" --version 0.1.0 --no-modify-path --bin-dir "${ROLLBACK_BIN_DIR}" >/dev/null
+printf '#!/bin/sh\nexit 1\n' > "${ROLLBACK_BIN_DIR}/haldir.prev"
+chmod 0755 "${ROLLBACK_BIN_DIR}/haldir.prev"
+if "${INSTALL_SH}" --rollback --bin-dir "${ROLLBACK_BIN_DIR}" >/dev/null 2>"${TMP_ROOT}/rollback-broken.err"; then
+    fail "expected --rollback with broken .prev to fail"
+fi
+[[ "$("${ROLLBACK_BIN_DIR}/haldir" --version)" == "haldir 0.1.0" ]] || fail "broken --rollback corrupted active binary"
+
+rm -f "${ROLLBACK_BIN_DIR}/haldir.prev"
+if "${INSTALL_SH}" --rollback --bin-dir "${ROLLBACK_BIN_DIR}" >/dev/null 2>&1; then
+    fail "expected --rollback with missing .prev to fail"
+fi
+[[ "$("${ROLLBACK_BIN_DIR}/haldir" --version)" == "haldir 0.1.0" ]] || fail "missing-.prev --rollback touched active binary"
+pass "--rollback restored 0.0.9 atomically and failed closed on broken/missing .prev"
+
+# 13. --doctor preflight, config validation, and key permission checks.
+DOC_CWD="${TMP_ROOT}/doctor-cwd"
+DOC_EMPTY="${TMP_ROOT}/doctor-empty"
+DOC_BIN="${TMP_ROOT}/doctor-bin"
+DOC_DATA="${TMP_ROOT}/doctor-data"
+mkdir -p "${DOC_CWD}" "${DOC_EMPTY}" "${DOC_BIN}" "${DOC_DATA}"
+
+(cd "${DOC_CWD}" && "${INSTALL_SH}" --doctor --bin-dir "${OFFLINE_BIN_DIR}" >/dev/null)
+if (cd "${DOC_CWD}" && "${INSTALL_SH}" --doctor --bin-dir "${DOC_EMPTY}" >/dev/null 2>&1); then
+    fail "expected --doctor --bin-dir <empty> to exit 1"
+fi
+
+cat > "${DOC_BIN}/haldir" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then
+    echo "haldir 0.1.0"
+    exit 0
+fi
+if [ "${1:-}" = "validate-config" ] && [ "${2:-}" = "--config" ] && [ -n "${3:-}" ]; then
+    grep -q '^mode = "standalone"$' "$3"
+    exit $?
+fi
+exit 1
+EOF
+chmod 0755 "${DOC_BIN}/haldir"
+
+DOC_GOOD_CFG="${TMP_ROOT}/doctor-good.toml"
+DOC_BAD_CFG="${TMP_ROOT}/doctor-bad.toml"
+cat > "${DOC_GOOD_CFG}" <<EOF
+mode = "standalone"
+
+[storage]
+sqlite_path = "${DOC_DATA}/haldir.db"
+EOF
+cat > "${DOC_BAD_CFG}" <<EOF
+mode = "broken"
+EOF
+touch "${DOC_DATA}/haldir-node.key"
+chmod 0644 "${DOC_DATA}/haldir-node.key"
+(cd "${DOC_CWD}" && "${INSTALL_SH}" --doctor --bin-dir "${DOC_BIN}" --config "${DOC_GOOD_CFG}" >/dev/null 2>"${TMP_ROOT}/doc-warn.err")
+grep -qF "Insecure key permissions" "${TMP_ROOT}/doc-warn.err" || fail "--doctor did not warn on mode 0644 key file"
+
+chmod 0600 "${DOC_DATA}/haldir-node.key"
+doc_ok_out="$(cd "${DOC_CWD}" && "${INSTALL_SH}" --doctor --bin-dir "${DOC_BIN}" --config "${DOC_GOOD_CFG}" 2>"${TMP_ROOT}/doc-clean.err")"
+printf '%s\n' "${doc_ok_out}" | grep -qF "mode-0600 safe" || fail "--doctor did not confirm mode-0600 safe key"
+if grep -qF "Insecure key permissions" "${TMP_ROOT}/doc-clean.err"; then
+    fail "--doctor falsely warned on mode 0600 key"
+fi
+
+if (cd "${DOC_CWD}" && "${INSTALL_SH}" --doctor --bin-dir "${DOC_BIN}" --config "${DOC_BAD_CFG}" >/dev/null 2>&1); then
+    fail "expected --doctor with invalid config to exit 1"
+fi
+if (cd "${DOC_CWD}" && "${INSTALL_SH}" --doctor --bin-dir "${DOC_BIN}" --config "${TMP_ROOT}/does-not-exist.toml" >/dev/null 2>&1); then
+    fail "expected --doctor with missing --config to exit 1"
+fi
+pass "--doctor verified good/empty bin-dir, validate-config pass/fail, and 0600 key audit"
+
+# 14. --json machine-readable output validation across all modes + JSON string escaping.
+assert_json_payload() {
+    local label="$1"
+    local payload="$2"
+    shift 2
+    python3 - "${label}" "${payload}" "$@" <<'PY'
+import json, sys
+
+label = sys.argv[1]
+payload = sys.argv[2]
+checks = sys.argv[3:]
+
+try:
+    obj = json.loads(payload)
+except Exception as exc:
+    sys.stderr.write(f"JSON parse failed for {label}: {exc}\npayload={payload!r}\n")
+    sys.exit(1)
+
+if not isinstance(obj, dict):
+    sys.stderr.write(f"JSON top-level is not an object for {label}\n")
+    sys.exit(1)
+
+required_str = ("status", "action", "target", "version", "binary", "profile", "checksum")
+required_bool = ("dry_run", "attestation", "systemd")
+for k in required_str:
+    if k not in obj or not isinstance(obj[k], str):
+        sys.stderr.write(f"{label}: field {k!r} missing or not str in {obj!r}\n")
+        sys.exit(1)
+for k in required_bool:
+    if k not in obj or not isinstance(obj[k], bool):
+        sys.stderr.write(f"{label}: field {k!r} missing or not bool in {obj!r}\n")
+        sys.exit(1)
+
+for expr in checks:
+    if expr.startswith("prefix:"):
+        _, k, pfx = expr.split(":", 2)
+        if not str(obj.get(k, "")).startswith(pfx):
+            sys.stderr.write(f"{label}: expected {k} to start with {pfx!r}, got {obj.get(k)!r}\n")
+            sys.exit(1)
+    else:
+        k, raw_v = expr.split("=", 1)
+        if raw_v == "true":
+            exp = True
+        elif raw_v == "false":
+            exp = False
+        else:
+            exp = raw_v
+        if obj.get(k) != exp:
+            sys.stderr.write(f"{label}: expected {k}={exp!r}, got {obj.get(k)!r}\n")
+            sys.exit(1)
+PY
+}
+
+JSON_INSTALL_DIR="${TMP_ROOT}/json-install-bin"
+json_inst="$(HALDIR_DOWNLOAD_BASE="${BASE_URL}" "${INSTALL_SH}" --version 0.1.0 --profile api --no-modify-path --bin-dir "${JSON_INSTALL_DIR}" --json)"
+assert_json_payload "install --json" "${json_inst}" \
+    "status=ok" "action=install" "dry_run=false" "target=${BIN_NAME}" "version=haldir 0.1.0" \
+    "binary=${JSON_INSTALL_DIR}/haldir" "profile=api" "prefix:checksum:sha256:" "attestation=false" "systemd=false"
+
+JSON_OFFLINE_DIR="${TMP_ROOT}/json-offline-bin"
+json_off="$(HALDIR_DOWNLOAD_BASE="https://invalid.invalid" "${INSTALL_SH}" --offline-dir "${OFFLINE_GOOD}" --profile k8s --no-modify-path --bin-dir "${JSON_OFFLINE_DIR}" --json)"
+assert_json_payload "offline --json" "${json_off}" \
+    "status=ok" "action=offline_install" "dry_run=false" "target=${BIN_NAME}" "version=haldir 0.1.0" \
+    "binary=${JSON_OFFLINE_DIR}/haldir" "profile=k8s" "prefix:checksum:sha256:" "attestation=false" "systemd=false"
+
+JSON_RB_DIR="${TMP_ROOT}/json-rb-bin"
+mkdir -p "${JSON_RB_DIR}"
+printf '#!/bin/sh\necho "haldir 0.0.9"\n' > "${JSON_RB_DIR}/haldir"
+chmod 0755 "${JSON_RB_DIR}/haldir"
+HALDIR_DOWNLOAD_BASE="${BASE_URL}" "${INSTALL_SH}" --version 0.1.0 --no-modify-path --bin-dir "${JSON_RB_DIR}" >/dev/null
+json_rb="$("${INSTALL_SH}" --rollback --bin-dir "${JSON_RB_DIR}" --json)"
+assert_json_payload "rollback --json" "${json_rb}" \
+    "status=ok" "action=rollback" "dry_run=false" "target=${BIN_NAME}" "version=haldir 0.0.9" \
+    "binary=${JSON_RB_DIR}/haldir" "profile=default" "checksum=none" "attestation=false" "systemd=false"
+
+json_doc_ok="$(cd "${DOC_CWD}" && "${INSTALL_SH}" --doctor --bin-dir "${JSON_INSTALL_DIR}" --json)"
+assert_json_payload "doctor ok --json" "${json_doc_ok}" \
+    "status=ok" "action=doctor" "dry_run=false" "target=${BIN_NAME}" "version=haldir 0.1.0" \
+    "binary=${JSON_INSTALL_DIR}/haldir" "checksum=none" "attestation=false" "systemd=false"
+
+set +e
+json_doc_err="$(cd "${DOC_CWD}" && "${INSTALL_SH}" --doctor --bin-dir "${DOC_EMPTY}" --json 2>/dev/null)"
+doc_err_rc=$?
+set -e
+[[ "${doc_err_rc}" -eq 1 ]] || fail "expected --doctor --json on empty bin-dir to exit 1, got ${doc_err_rc}"
+assert_json_payload "doctor error --json" "${json_doc_err}" \
+    "status=error" "action=doctor" "dry_run=false" "target=${BIN_NAME}" "version=" \
+    "binary=${DOC_EMPTY}/haldir" "checksum=none" "attestation=false" "systemd=false"
+
+json_dry="$("${INSTALL_SH}" --dry-run --systemd --profile wordpress --version 0.1.0 --json)"
+assert_json_payload "dry-run --systemd --json" "${json_dry}" \
+    "status=ok" "action=install" "dry_run=true" "target=${BIN_NAME}" "version=v0.1.0" \
+    "binary=/usr/local/bin/haldir" "profile=wordpress" "checksum=dry_run" "attestation=false" "systemd=true"
+
+json_uninst="$("${INSTALL_SH}" --uninstall --bin-dir "${JSON_INSTALL_DIR}" --json)"
+assert_json_payload "uninstall --json" "${json_uninst}" \
+    "status=ok" "action=uninstall" "dry_run=false" "target=${BIN_NAME}" \
+    "binary=${JSON_INSTALL_DIR}/haldir" "checksum=none" "attestation=false" "systemd=false"
+
+ESCAPED_DIR="${TMP_ROOT}/dir with \"quotes\" and \\slash"
+json_esc="$("${INSTALL_SH}" --dry-run --version 0.1.0 --bin-dir "${ESCAPED_DIR}" --json)"
+assert_json_payload "json_escape --json" "${json_esc}" \
+    "status=ok" "action=install" "dry_run=true" "binary=${ESCAPED_DIR}/haldir"
+pass "--json verified for install, offline-dir, rollback, doctor (ok+err), dry-run, uninstall, and escaping"
+
+# 15. Real --from-source install into temp --bin-dir (optional skip via HALDIR_TEST_SKIP_SOURCE=1).
 if [[ "${HALDIR_TEST_SKIP_SOURCE:-0}" != "1" ]]; then
     SRC_BIN_DIR="${TMP_ROOT}/src-bin"
     (cd "${REPO_ROOT}" && "${INSTALL_SH}" --from-source --no-modify-path --bin-dir "${SRC_BIN_DIR}" >/dev/null)

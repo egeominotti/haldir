@@ -23,21 +23,44 @@ Haldir is a self-hosted Rust active-deception proxy and perimeter honeypot (`HTT
 
 ![Haldir live demo — AI agent trapped in zero-LLM maze](assets/haldir-demo.gif)
 
-## See It in Action
+## Quickstart
 
-Reproduce the live animation above in one second (no config, no LLM key):
+**Fast install (Linux x64 / ARM64 / IoT `musl` — pinned `v0.1.0`, SHA-256 + Sigstore provenance):**
 
 ```bash
-haldir top --demo        # interactive TUI: hidden HTML comment -> AiAgent -> 90-hop maze
-haldir top               # live SOC dashboard (auto-discovers ./haldir.toml or /etc/haldir/haldir.toml)
-haldir report            # per-attacker forensic timeline & ROI report (Markdown/JSON)
+curl -fsSLO https://github.com/egeominotti/haldir/releases/download/v0.1.0/install.sh
+sh install.sh --version v0.1.0 --verify-attestation
+haldir top --demo        # watch an AI agent get trapped in 1 second (zero LLM)
 ```
+
+**Enterprise production deployment (hardened `systemd`, profiles, air-gapped, rollback, Ansible/Terraform JSON):**
+
+```bash
+# Hardened systemd service + vertical decoy pack (default|wordpress|api|mcp|k8s)
+sudo sh install.sh --version v0.1.0 --systemd --profile wordpress
+
+# Air-gapped / offline mirror + machine-readable JSON output
+sudo sh install.sh --offline-dir ./haldir-bundle --systemd --json
+
+# Preflight security check, zero-downtime SIGHUP reload, and atomic rollback
+sh install.sh --doctor
+sudo systemctl reload haldir
+sudo sh install.sh --rollback --systemd
+```
+
+- **Docker Compose** (non-root distroless, `read_only`, `cap_drop: ALL`): `haldir init --output ./haldir.toml --data-dir ./haldir-data && chown -R 65532:65532 ./haldir-data && docker compose up --build`
+- **From source:** `git clone https://github.com/egeominotti/haldir.git && cd haldir && ./scripts/install.sh --from-source`
+
+## See It in Action
 
 1. Haldir appends an invisible `<!-- ... -->` comment, an off-screen `aria-hidden` link, `x-api-schema-ref` header, and `robots.txt` `Disallow:` / `/.well-known/agent.json` / `/llms.txt` discovery bait (`inject_web_canaries = true`).
 2. Humans, browsers, and Googlebot ignore comments, off-screen links, and `Disallow:` paths (`upstream_hits = 1`, `0.00%` FP).
 3. An AI agent follows the bait, is classified `AiAgent`, and enters a vertical zero-LLM maze (`wordpress` / `openapi` / `graphql` / `admin` / `enterprise` — `90` requests in, `271` fake links left, `0` LLM calls).
 
-The interactive SOC TUI includes a live delta `req/s` sparkline, WAF Bridge source breakdown, `/` search, `f` filter, `Enter` inspect, and `e` JSON export; config, allowlists, and canaries hot-reload zero-downtime via `SIGHUP` (`systemctl reload haldir`).
+```bash
+haldir top               # live SOC TUI (auto-discovers config; sparkline, /, f, Enter, e JSON export)
+haldir report            # per-attacker forensic timeline & ROI report (Markdown/JSON)
+```
 
 ## How Detection Works
 
@@ -58,31 +81,6 @@ Client ─► Reverse Proxy (Caddy / Nginx / Traefik / Envoy / HAProxy / K8s)
 - **Googlebot & real users:** HTML comments and unadvertised bait tools are never followed by normal browsers or crawlers (`0.00%` false-positive rate).
 - **Shared NATs (`nat_safe_inline_blocking = true`):** inline containment keys on per-client session fingerprint (stable across `GET`→`POST`), trapping attackers behind a shared NAT IP while legitimate users on the same IP keep getting `200 OK`.
 - **Deceptive WAF Bridge & Opt-In Exploit Traps:** forward HMAC-signed alerts from Coraza/ModSecurity/Cloudflare to `POST /_haldir/ingest/waf-alert` (`127.0.0.1:9090`) to silently redirect attackers into the maze instead of tipping them off with a `403`, or enable `http.exploit_traps = true` to serve canary-seeded decoys for SSRF/IMDS, Log4Shell, Shellshock, PHP wrappers, structural SQLi, and RCE gadgets.
-
-## Quickstart
-
-**1. Linux release binary (x64 / ARM64 / IoT static `musl`, SHA-256 + Sigstore provenance):**
-
-```bash
-TAG=v0.1.0
-curl -fsSLO "https://github.com/egeominotti/haldir/releases/download/${TAG}/install.sh"
-sh install.sh --version "$TAG" --verify-attestation   # add --systemd with sudo for a hardened service
-haldir init --profile default && haldir run --config haldir.toml   # profiles: default|wordpress|api|mcp|k8s
-```
-
-**2. Docker Compose (non-root `USER 65532`, distroless, `read_only`, `cap_drop: ALL`):**
-
-```bash
-haldir init --output ./haldir.toml --data-dir ./haldir-data
-chown -R 65532:65532 ./haldir-data && docker compose up --build
-```
-
-**3. From source:**
-
-```bash
-git clone https://github.com/egeominotti/haldir.git && cd haldir
-./scripts/install.sh --from-source
-```
 
 ## Reverse Proxy Integration
 
