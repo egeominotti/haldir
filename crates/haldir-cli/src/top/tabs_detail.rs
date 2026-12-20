@@ -95,12 +95,14 @@ fn render_waf_bridge_breakdown(frame: &mut Frame<'_>, area: Rect, state: &TuiSta
             Span::styled(format!("SQLi:{} XSS:{} Shell:{} Proto:{} Rate:{}", m.waf_sqli, m.waf_xss, m.waf_shell, m.waf_proto, m.waf_rate), b(zwaf_col)),
         ]),
         Line::from(vec![
-            Span::styled("  Coraza: ", s), Span::styled(format!("{:<6}", m.waf_coraza), b(BRAND)),
-            Span::styled("  ModSecurity: ", s), Span::styled(m.waf_modsecurity.to_string(), b(BRAND)),
+            Span::styled("  Extra WAF: ", s),
+            Span::styled(format!("XXE:{} SSTI:{} NoSQLi:{}", m.waf_xxe, m.waf_ssti, m.waf_nosqli), b(zwaf_col)),
         ]),
         Line::from(vec![
-            Span::styled("  Cloudflare: ", s), Span::styled(format!("{:<4}", m.waf_cloudflare), b(BRAND)),
-            Span::styled("  Other: ", s), Span::styled(m.waf_other.to_string(), b(BRAND)),
+            Span::styled("  Coraza: ", s), Span::styled(format!("{} ", m.waf_coraza), b(BRAND)),
+            Span::styled("ModSecurity: ", s), Span::styled(format!("{} ", m.waf_modsecurity), b(BRAND)),
+            Span::styled("Cloudflare: ", s), Span::styled(format!("{} ", m.waf_cloudflare), b(BRAND)),
+            Span::styled("Other: ", s), Span::styled(m.waf_other.to_string(), b(BRAND)),
         ]),
         Line::from(vec![
             Span::styled("  Actions -> ", Style::default().fg(MUTED)),
@@ -206,11 +208,21 @@ fn render_canary_and_outbox(frame: &mut Frame<'_>, area: Rect, state: &TuiState)
         &format!("{} / {} / {} / {}", m.enforcer_xdp_ok, m.enforcer_cloudflare_ok, m.enforcer_crowdsec_ok, m.enforcer_alert_ok),
         if m.enforcer_xdp_ok > 0 { OK } else { BRAND },
     ));
+    lines.push(stat_line(
+        "XDP drop/pass (v4/v6)",
+        &format!("{}/{} drop · {}/{} pass", m.xdp_drop_v4, m.xdp_drop_v6, m.xdp_pass_v4, m.xdp_pass_v6),
+        if m.xdp_drop_v4 > 0 || m.xdp_drop_v6 > 0 { CRIT } else { SUBTLE },
+    ));
     lines.push(section_title("PARALLEL DECEPTION & SANDBOX"));
     lines.push(stat_line(
-        "Decoy Redis/MySQL/ES",
-        &format!("{} / {} / {}", m.decoy_redis, m.decoy_mysql, m.decoy_elastic),
+        "Decoy Redis/MySQL/ES/PG",
+        &format!("{} / {} / {} / {}", m.decoy_redis, m.decoy_mysql, m.decoy_elastic, m.decoy_postgres),
         if m.decoy_service_events > 0 { WARN } else { SUBTLE },
+    ));
+    lines.push(stat_line(
+        "H3 / WS / LLM (H/S)",
+        &format!("{} / {} / ({}/{})", m.http3_requests, m.websocket_upgrades, m.llm_calls_http, m.llm_calls_ssh),
+        if m.llm_calls_http > 0 || m.llm_calls_ssh > 0 { OK } else { SUBTLE },
     ));
     lines.push(stat_line(
         "SSH Lateral / Campaigns",

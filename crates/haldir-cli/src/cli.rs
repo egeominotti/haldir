@@ -8,6 +8,7 @@ pub use crate::cli_args::{
     BansAction, CanaryAction, CanaryKindArg, ReportFormatArg, SimModeArg,
 };
 use crate::profiles::InitProfile;
+use crate::update_cmd::LibcArg;
 
 /// Haldir — active deception, anti-AI cognitive tarpit, and wire-speed containment daemon.
 #[derive(Debug, Parser)]
@@ -129,10 +130,10 @@ pub enum Commands {
         #[command(subcommand)]
         action: BansAction,
     },
-    /// Remove active bans for an IP from SQLite WAL and the live daemon BanTable.
+    /// Remove active bans for an IP or CIDR prefix from SQLite WAL and the live daemon BanTable.
     Unban {
-        /// IP address (IPv4 or IPv6) to unban.
-        ip: IpAddr,
+        /// IP address (IPv4/IPv6) or CIDR prefix (e.g. `2001:db8::/64`) to unban.
+        target: String,
         /// Path to haldir.toml.
         #[arg(long, default_value = "haldir.toml")]
         config: PathBuf,
@@ -140,20 +141,92 @@ pub enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Offline dry-run tester evaluating allowlist, path canonicalizer, canaries, and exploit traps.
+    /// Offline dry-run tester evaluating allowlist, path canonicalizer, canaries, exploit traps, and Zero-Rule WAF.
     Check {
         /// Path to haldir.toml.
         #[arg(long, default_value = "haldir.toml")]
         config: PathBuf,
+        /// HTTP method (default: GET).
+        #[arg(long, default_value = "GET")]
+        method: String,
         /// HTTP URI or path + query string to evaluate (e.g. `/.env` or `/search?q=...`).
         #[arg(long)]
         uri: String,
         /// Optional request header in `Name: Value` format (repeatable).
         #[arg(long = "header")]
         headers: Vec<String>,
+        /// Optional request body string to inspect with Zero-Rule WAF.
+        #[arg(long)]
+        body: Option<String>,
         /// Optional client IP address to test against `allowlist_cidrs`.
         #[arg(long)]
         ip: Option<IpAddr>,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Self-update Haldir from verified GitHub Releases (SHA-256 + atomic swap + `.prev` rollback).
+    Update {
+        /// Target release version (`latest`, `0.2.6`, or `v0.2.6`).
+        #[arg(long, default_value = "latest")]
+        version: String,
+        /// Check whether a newer release is available without modifying disk.
+        #[arg(long, default_value_t = false)]
+        check: bool,
+        /// Atomically restore the previous binary backup (`haldir.prev`).
+        #[arg(long, default_value_t = false)]
+        rollback: bool,
+        /// Air-gapped update directory containing the release `.tar.gz` and `SHA256SUMS`.
+        #[arg(long)]
+        offline_dir: Option<PathBuf>,
+        /// Linux C library artifact selector (`auto` defaults to static `musl`).
+        #[arg(long, value_enum, default_value_t = LibcArg::Auto)]
+        libc: LibcArg,
+        /// Optional release base URL override (HTTPS required; loopback HTTP allowed for local tests).
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Optional target binary path to replace (defaults to the running executable).
+        #[arg(long)]
+        target_bin: Option<PathBuf>,
+        /// On Linux, restart active `haldir.service` after swapping the binary.
+        #[arg(long, default_value_t = false)]
+        restart_systemd: bool,
+        /// Resolve and validate the update plan without replacing the binary.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Reinstall even when already on the requested version.
+        #[arg(short, long, default_value_t = false)]
+        force: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Run preflight diagnostics (config, TLS PEM, 0600 permissions, kernel Landlock/XDP, live daemon).
+    Doctor {
+        /// Optional path to haldir.toml (auto-discovers `./haldir.toml` or `/etc/haldir/haldir.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Print a concise one-shot status summary of daemon health, bans, outbox, and telemetry.
+    Status {
+        /// Optional path to haldir.toml (auto-discovers `./haldir.toml` or `/etc/haldir/haldir.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Validate `haldir.toml` and send zero-downtime `SIGHUP` to the running Haldir daemon.
+    Reload {
+        /// Optional path to haldir.toml (auto-discovers `./haldir.toml` or `/etc/haldir/haldir.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Explicit daemon PID to signal (auto-detects systemd MainPID or `haldir run` when omitted).
+        #[arg(long)]
+        pid: Option<u32>,
         /// Emit machine-readable JSON output.
         #[arg(long, default_value_t = false)]
         json: bool,

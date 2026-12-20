@@ -77,7 +77,9 @@ pub(super) struct BanSnapshot {
     pub(super) allowlist: Arc<[IpNet]>,
     pub(super) revoked_credentials: Arc<HashMap<[u8; 32], u64>>,
     pub(super) ip_rules: Arc<HashMap<IpAddr, RuleEntry>>,
+    pub(super) cidr_rules: Arc<HashMap<IpNet, RuleEntry>>,
     pub(super) session_rules: Arc<HashMap<(IpAddr, [u8; 16]), RuleEntry>>,
     pub(super) workload_rules: Arc<HashMap<WorkloadKey, RuleEntry>>,
     pub(super) unbanned_ips: Arc<HashMap<IpAddr, u64>>,
+    pub(super) unbanned_cidrs: Arc<HashMap<IpNet, u64>>,
 }

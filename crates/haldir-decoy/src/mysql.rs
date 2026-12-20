@@ -144,7 +144,7 @@ fn classify_mysql_query(query: &str) -> &'static str {
 
 fn build_query_response_packets(state: &DecoyState, query: &str, start_seq: u8) -> Vec<(u8, Vec<u8>)> {
     let upper = query.trim().to_ascii_uppercase();
-    let allowed = &state.policy.http.allowed_origin;
+    let allowed = &state.policy().http.allowed_origin;
     let creds = &state.canaries.mysql;
 
     if upper.contains("SHOW DATABASES") {

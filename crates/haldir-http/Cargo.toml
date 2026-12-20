@@ -13,17 +13,21 @@ workspace = true
 arc-swap = { workspace = true }
 axum = { workspace = true, features = ["json", "query", "tokio"] }
 blake3 = { workspace = true }
+bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+h3 = { version = "0.0.9", default-features = false }
+h3-quinn = { version = "0.0.12", default-features = false }
 haldir-core = { path = "../haldir-core" }
 haldir-enforce = { path = "../haldir-enforce" }
 haldir-llm = { path = "../haldir-llm" }
 haldir-storage = { path = "../haldir-storage" }
 hmac = { workspace = true }
-hyper = { workspace = true, features = ["http1", "server"] }
-hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["http1", "http2", "server-auto", "tokio"] }
 ipnet = { workspace = true }
 metrics = { workspace = true }
-reqwest = { workspace = true, default-features = false, features = ["rustls", "stream"] }
+quinn = { version = "0.11", default-features = false, features = ["bloom", "runtime-tokio", "rustls-aws-lc-rs"] }
+reqwest = { workspace = true, default-features = false, features = ["http2", "rustls", "stream"] }
 rustls = { workspace = true, default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std"] }
 rustls-pki-types = { version = "1.16", default-features = false, features = ["std"] }
 serde = { workspace = true, features = ["derive"] }
@@ -36,11 +40,12 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc
 tokio-stream = { version = "0.1", default-features = false, features = ["sync"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing = { workspace = true }
+webpki-roots = "1.0"
 
 [dev-dependencies]
-axum = { workspace = true, features = ["http1", "tokio"] }
+axum = { workspace = true, features = ["http1", "http2", "tokio"] }
 blake3 = { workspace = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-reqwest = { workspace = true, default-features = false, features = ["rustls", "json", "stream"] }
+reqwest = { workspace = true, default-features = false, features = ["http2", "rustls", "json", "stream"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

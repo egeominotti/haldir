@@ -1,8 +1,8 @@
-use std::net::IpAddr;
 use std::path::PathBuf;
 
 use clap::{Subcommand, ValueEnum};
 use haldir_core::DeploymentMode;
+use ipnet::IpNet;
 
 /// Ban and outbox operator subcommands.
 #[derive(Debug, Subcommand)]
@@ -16,10 +16,24 @@ pub enum BansAction {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Remove active bans for an IP from SQLite WAL and the live daemon BanTable.
+    /// Remove active bans for an IP or CIDR prefix from SQLite WAL and the live daemon BanTable.
     Unban {
-        /// IP address (IPv4 or IPv6) to unban.
-        ip: IpAddr,
+        /// IP address (IPv4/IPv6) or CIDR prefix (e.g. `2001:db8::/64`) to unban.
+        target: String,
+        /// Path to haldir.toml.
+        #[arg(long, default_value = "haldir.toml")]
+        config: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Enqueue a durable CIDR prefix ban (`DropCidr`) into SQLite WAL outbox.
+    BanCidr {
+        /// CIDR prefix to ban (e.g. `2001:db8:abcd::/64` or `198.51.100.0/24`).
+        cidr: IpNet,
+        /// Ban TTL in seconds.
+        #[arg(long, default_value_t = 3600)]
+        ttl_secs: u64,
         /// Path to haldir.toml.
         #[arg(long, default_value = "haldir.toml")]
         config: PathBuf,

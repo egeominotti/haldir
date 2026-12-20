@@ -1,5 +1,4 @@
 use std::future::Future;
-use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,19 +57,27 @@ impl FirewallCommandEnforcer {
     }
 
     /// Builds the exact argv vector for `cmd`, or returns `None` when the command must be
-    /// skipped (backend disabled, non-`DropIp` directive, allowlisted IP, or zero TTL).
+    /// skipped (backend disabled, non-`DropIp`/`DropCidr` directive, allowlisted target, or zero TTL).
     pub fn build_args(&self, cmd: &EnforcementCommand) -> Option<Vec<String>> {
-        let EnforcementAction::DropIp { ip, ttl_secs } = &cmd.action else {
-            return None;
+        let (target_str, is_v4, action_ttl) = match &cmd.action {
+            EnforcementAction::DropIp { ip, ttl_secs } => {
+                let canon = canonical_ip(*ip);
+                if is_allowlisted(&self.allowlist.load(), canon) {
+                    return None;
+                }
+                (canon.to_string(), canon.is_ipv4(), *ttl_secs)
+            }
+            EnforcementAction::DropCidr { cidr, ttl_secs } => {
+                let canon = canonicalize_net(*cidr).trunc();
+                if self.allowlist.load().iter().any(|a| a.contains(&canon)) {
+                    return None;
+                }
+                (canon.to_string(), matches!(canon, IpNet::V4(_)), *ttl_secs)
+            }
+            _ => return None,
         };
 
-        let canon = canonical_ip(*ip);
-        let allowlist = self.allowlist.load();
-        if is_allowlisted(&allowlist, canon) {
-            return None;
-        }
-
-        let effective_ttl = if *ttl_secs > 0 { *ttl_secs } else { cmd.ttl_secs };
+        let effective_ttl = if action_ttl > 0 { action_ttl } else { cmd.ttl_secs };
         if effective_ttl == 0 {
             return None;
         }
@@ -78,10 +85,8 @@ impl FirewallCommandEnforcer {
         match self.backend {
             FirewallBackend::None => None,
             FirewallBackend::Nftables => {
-                let (set_name, element) = match canon {
-                    IpAddr::V4(v4) => (NFT_SET_V4, format!("{{ {v4} timeout {effective_ttl}s }}")),
-                    IpAddr::V6(v6) => (NFT_SET_V6, format!("{{ {v6} timeout {effective_ttl}s }}")),
-                };
+                let set_name = if is_v4 { NFT_SET_V4 } else { NFT_SET_V6 };
+                let element = format!("{{ {target_str} timeout {effective_ttl}s }}");
                 Some(vec![
                     "add".to_owned(),
                     "element".to_owned(),
@@ -96,7 +101,7 @@ impl FirewallCommandEnforcer {
                 PF_TABLE.to_owned(),
                 "-T".to_owned(),
                 "add".to_owned(),
-                canon.to_string(),
+                target_str,
             ]),
         }
     }

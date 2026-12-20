@@ -9,6 +9,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use haldir_core::canonical_ip;
+use ipnet::IpNet;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::warn;
@@ -25,7 +26,10 @@ const MAX_ADMIN_BODY_BYTES: usize = 16 * 1024;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UnbanRequest {
-    ip: IpAddr,
+    #[serde(default)]
+    ip: Option<IpAddr>,
+    #[serde(default)]
+    cidr: Option<IpNet>,
 }
 
 /// Attaches control-plane ingest, admin ops, and `/metrics` routes onto `router`.
@@ -150,32 +154,46 @@ pub(crate) async fn handle_admin_unban(
             return (StatusCode::BAD_REQUEST, "invalid JSON payload").into_response();
         }
     };
-    let ip = canonical_ip(payload.ip);
-
-    // Clear live in-memory state FIRST so live traffic is immediately unblocked and any
-    // BanTable unban tombstone is recorded before async SQLite deletion / detached persist tasks.
-    let mut memory_removed = clear_ip_memory_state(&state, ip);
-
-    let storage_removed = match &state.store {
-        Some(store) => match store.unban_ip_async(ip).await {
-            Ok(removed) => {
-                // Sweep any in-flight actor/ban entries that raced across the SQLite await.
-                memory_removed = memory_removed.saturating_add(clear_ip_memory_state(&state, ip));
-                removed
-            }
-            Err(err) => {
-                warn!(error = %err, %ip, "failed to unban IP in SQLite");
-                return (StatusCode::INTERNAL_SERVER_ERROR, "failed to persist unban")
-                    .into_response();
-            }
-        },
-        None => 0,
+    let (target_label, unbanned_ip, memory_removed, storage_removed) = match (payload.ip, payload.cidr) {
+        (Some(raw_ip), None) => {
+            let ip = canonical_ip(raw_ip);
+            let mut mem = clear_ip_memory_state(&state, ip);
+            let st = match &state.store {
+                Some(store) => match store.unban_ip_async(ip).await {
+                    Ok(removed) => { mem = mem.saturating_add(clear_ip_memory_state(&state, ip)); removed }
+                    Err(err) => {
+                        warn!(error = %err, %ip, "failed to unban IP in SQLite");
+                        return (StatusCode::INTERNAL_SERVER_ERROR, "failed to persist unban").into_response();
+                    }
+                },
+                None => 0,
+            };
+            (ip.to_string(), Some(ip), mem, st)
+        }
+        (None, Some(cidr)) => {
+            let mut mem = state.ban_table.unban_cidr(cidr);
+            let st = match &state.store {
+                Some(store) => match store.unban_cidr_async(cidr).await {
+                    Ok(removed) => { mem = mem.saturating_add(state.ban_table.unban_cidr(cidr)); removed }
+                    Err(err) => {
+                        warn!(error = %err, %cidr, "failed to unban CIDR in SQLite");
+                        return (StatusCode::INTERNAL_SERVER_ERROR, "failed to persist unban").into_response();
+                    }
+                },
+                None => 0,
+            };
+            (cidr.trunc().to_string(), None, mem, st)
+        }
+        _ => {
+            return (StatusCode::BAD_REQUEST, "specify exactly one of `ip` or `cidr`").into_response();
+        }
     };
 
     warn!(
         target: "haldir::audit",
         event_kind = "admin_unban",
-        client_ip = %ip,
+        client_ip = unbanned_ip.map(tracing::field::display),
+        enforcement_target = %target_label,
         memory_removed,
         storage_removed,
         "haldir admin unban applied"
@@ -185,7 +203,7 @@ pub(crate) async fn handle_admin_unban(
         StatusCode::OK,
         Json(json!({
             "status": "unbanned",
-            "ip": ip.to_string(),
+            "ip": target_label,
             "memory_removed": memory_removed,
             "storage_removed": storage_removed,
         })),

@@ -13,6 +13,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 haldir-core = { path = "../crates/haldir-core" }
+haldir-decoy = { path = "../crates/haldir-decoy" }
 haldir-tetragon = { path = "../crates/haldir-tetragon" }
 
 [[bin]]
@@ -67,6 +68,34 @@ bench = false
 [[bin]]
 name = "fuzz_waf"
 path = "fuzz_targets/fuzz_waf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_decoy_redis"
+path = "fuzz_targets/fuzz_decoy_redis.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_decoy_mysql"
+path = "fuzz_targets/fuzz_decoy_mysql.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_decoy_elastic"
+path = "fuzz_targets/fuzz_decoy_elastic.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_decoy_postgres"
+path = "fuzz_targets/fuzz_decoy_postgres.rs"
 test = false
 doc = false
 bench = false

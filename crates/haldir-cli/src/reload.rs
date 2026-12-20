@@ -90,12 +90,22 @@ async fn try_commit_reload(
     let shadow_mode = new_cfg.shadow_mode;
     let allowlist = new_cfg.allowlist_cidrs.clone();
 
-    // Apply HTTP state before BanTable so any error fails closed without partial updates.
+    // Apply HTTP state (including TLS certs) first so any error fails closed without partial updates.
     let http_diff = if let Some(http_reload) = runtime.http_reload.as_ref() {
-        Some(http_reload.apply(new_cfg.clone(), engine, secrets.ingest_secret)?)
+        Some(http_reload.apply(new_cfg.clone(), engine.clone(), secrets.ingest_secret)?)
     } else {
         None
     };
+
+    if let Some(ssh_reload) = runtime.ssh_reload.as_ref() {
+        ssh_reload.apply(new_cfg.clone(), engine.clone());
+    }
+    if let Some(decoy_reload) = runtime.decoy_reload.as_ref() {
+        decoy_reload.apply(new_cfg.clone(), engine);
+    }
+    if let Some(tetragon_reload) = runtime.tetragon_reload.as_ref() {
+        tetragon_reload.apply(new_cfg.clone());
+    }
 
     runtime.ban_table.replace_allowlist(allowlist.clone());
     let enforcers = runtime.final_enforcers.clone();
@@ -126,26 +136,24 @@ fn collect_restart_required(
             f
         }
     };
-    if prev.ssh != next.ssh { fields.push("ssh"); }
+    if ssh_requires_restart(&prev.ssh, &next.ssh) { fields.push("ssh"); }
     if prev.storage != next.storage { fields.push("storage"); }
     if prev.llm != next.llm { fields.push("llm"); }
     if prev.enforce != next.enforce { fields.push("enforce"); }
     if prev.tetragon != next.tetragon { fields.push("tetragon"); }
     if prev.decoy_services != next.decoy_services { fields.push("decoy_services"); }
     if prev.observability != next.observability { fields.push("observability"); }
-    let ssh_active = prev.ssh.enabled || next.ssh.enabled;
-    let tetragon_active = prev.tetragon.enabled || next.tetragon.enabled;
-    let decoy_active = prev.decoy_services.enabled || next.decoy_services.enabled;
-    if (ssh_active || tetragon_active || decoy_active) && prev.allowlist_cidrs != next.allowlist_cidrs {
-        fields.push("allowlist_cidrs (ssh/tetragon/decoy_services)");
-    }
-    if (ssh_active || tetragon_active || decoy_active) && prev.shadow_mode != next.shadow_mode {
-        fields.push("shadow_mode (ssh/tetragon/decoy_services)");
-    }
-    if ssh_active && prev.trusted_proxies != next.trusted_proxies {
-        fields.push("trusted_proxies (ssh)");
-    }
     fields
+}
+
+fn ssh_requires_restart(prev: &haldir_core::SshConfig, next: &haldir_core::SshConfig) -> bool {
+    prev.enabled != next.enabled
+        || prev.listen_addr != next.listen_addr
+        || prev.banner != next.banner
+        || prev.host_key_path != next.host_key_path
+        || prev.proxy_protocol_v2 != next.proxy_protocol_v2
+        || prev.ssh_tarpit_permits != next.ssh_tarpit_permits
+        || prev.max_session_duration_secs != next.max_session_duration_secs
 }
 
 fn record_reload_failure(err: &CliError, path: Option<&Path>) {
@@ -201,44 +209,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn restart_required_reports_subsystem_policy_drift_only_when_enabled() {
+    fn restart_required_allows_live_policy_and_ssh_auth_reload_across_subsystems() {
         let mut prev = HaldirConfig::default();
-        prev.ssh.enabled = false;
-        prev.tetragon.enabled = false;
-        prev.decoy_services.enabled = false;
+        prev.ssh.enabled = true;
+        prev.tetragon.enabled = true;
+        prev.decoy_services.enabled = true;
         let mut next = prev.clone();
         next.allowlist_cidrs = vec!["10.0.0.0/8".parse().expect("cidr")];
         next.shadow_mode = !prev.shadow_mode;
         next.trusted_proxies = vec!["127.0.0.1/32".parse().expect("cidr")];
+        next.ssh.allow_any_publickey = !prev.ssh.allow_any_publickey;
+        next.ssh.reject_first_n_auth_attempts = prev.ssh.reject_first_n_auth_attempts + 1;
 
         let fields = collect_restart_required(&prev, &next, None);
-        assert!(fields.is_empty(), "disabled subsystems should not flag restart: {fields:?}");
+        assert!(
+            fields.is_empty(),
+            "live-reloaded policy/allowlist/shadow/ssh-auth should not require restart: {fields:?}"
+        );
 
-        prev.ssh.enabled = true;
-        next.ssh.enabled = true;
-        let ssh_fields = collect_restart_required(&prev, &next, None);
-        assert!(ssh_fields.contains(&"allowlist_cidrs (ssh/tetragon/decoy_services)"));
-        assert!(ssh_fields.contains(&"shadow_mode (ssh/tetragon/decoy_services)"));
-        assert!(ssh_fields.contains(&"trusted_proxies (ssh)"));
-
-        prev.ssh.enabled = false;
-        next.ssh.enabled = false;
-        prev.tetragon.enabled = true;
-        next.tetragon.enabled = true;
-        let tet_fields = collect_restart_required(&prev, &next, None);
-        assert!(tet_fields.contains(&"allowlist_cidrs (ssh/tetragon/decoy_services)"));
-        assert!(tet_fields.contains(&"shadow_mode (ssh/tetragon/decoy_services)"));
-        assert!(!tet_fields.contains(&"trusted_proxies (ssh)"));
-
-        prev.tetragon.enabled = false;
-        next.tetragon.enabled = false;
-        prev.decoy_services.enabled = true;
-        next.decoy_services.enabled = true;
+        next.ssh.listen_addr = "127.0.0.1:2223".to_owned();
         next.decoy_services.max_connections = prev.decoy_services.max_connections + 1;
-        let decoy_fields = collect_restart_required(&prev, &next, None);
-        assert!(decoy_fields.contains(&"decoy_services"));
-        assert!(decoy_fields.contains(&"allowlist_cidrs (ssh/tetragon/decoy_services)"));
-        assert!(decoy_fields.contains(&"shadow_mode (ssh/tetragon/decoy_services)"));
-        assert!(!decoy_fields.contains(&"trusted_proxies (ssh)"));
+        let structural = collect_restart_required(&prev, &next, None);
+        assert!(structural.contains(&"ssh"));
+        assert!(structural.contains(&"decoy_services"));
     }
 }

@@ -21,4 +21,5 @@ pub use config::{
     SshDeps, SshEnvCanaries, SshError, SshServerConfig, build_ssh_preferred,
     register_ssh_env_canaries,
 };
+pub use persist::SshReloadHandle;
 pub use server::HaldirSshServer;

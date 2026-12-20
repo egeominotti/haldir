@@ -9,26 +9,26 @@ Dependencies flow strictly inward — lower layers never import upper layers, an
 ```text
 Layer 0 — Pure Sans-IO Core & Kernel ABI (zero I/O, zero async, zero clocks/RNG)
   ├── haldir-core          (FSM, canaries, stealth, zero-rule WAF, SIMD traps, correlator, VFS, sanitizer)
-  └── haldir-ebpf-common   (#![no_std] XDP ABI structs + evaluate_xdp_lookup + Kani proof)
+  └── haldir-ebpf-common   (#![no_std] XDP ABI structs + XdpStats + evaluate_xdp_lookup_with_cidr + Kani proofs)
           │
           ▼
 Layer 1 — Persistence, LLM & Enforcement Adapters
-  ├── haldir-storage       (real SQLite WAL single-writer store, canary registry, transactional outbox)
+  ├── haldir-storage       (real SQLite WAL single-writer store, canary registry, llm_call_events, transactional outbox)
   ├── haldir-llm           (OpenAI-compatible Tier-1/Tier-2 client, circuit breakers, sanitizer gate)
-  ├── haldir-enforce       (lock-free ArcSwap BanTable, nftables/pf, aya XDP sync, PQ webhooks, CF/CrowdSec/OCSF sinks)
-  └── haldir-ebpf          (excluded Linux aya-ebpf XDP ELF: LpmTrie allowlist + LruHashMap blocklist)
+  ├── haldir-enforce       (lock-free ArcSwap BanTable + CIDR, nftables/pf, multi-NIC aya XDP + stats, PQ webhooks, sinks)
+  └── haldir-ebpf          (excluded Linux aya-ebpf XDP ELF: LpmTrie allowlist + exact/CIDR blocklists + PerCpuArray stats)
           │
           ▼
 Layer 2 — Protocol & Telemetry Surface Adapters (ZERO sibling coupling)
-  ├── haldir-http          (standalone/inline/forward_auth proxy, PQ-TLS 1.3, stealth bait, WAF, MCP/VLM/API decoys)
-  ├── haldir-ssh           (PQ russh honeypot, strict 2-cred auth, Ubuntu VFS shell, lateral movement, slow tarpit)
-  ├── haldir-tetragon      (Cilium Tetragon JSONL + Unix/TCP gRPC kprobe/LSM ingestion)
-  └── haldir-decoy         (opt-in Redis RESP, MySQL v10, Elasticsearch HTTP network decoy listeners)
+  ├── haldir-http          (HTTP/1.0-1.1/2/3 + WebSocket proxy, PQ-TLS 1.3 + live cert reload, WAF, LLM tarpit, decoys)
+  ├── haldir-ssh           (PQ russh honeypot, strict 2-cred auth, live SIGHUP reload, Ubuntu VFS, lateral, slow tarpit)
+  ├── haldir-tetragon      (Cilium Tetragon JSONL + Unix/TCP gRPC ingestion with live SIGHUP policy reload)
+  └── haldir-decoy         (opt-in Redis RESP, MySQL v10, PostgreSQL v3, Elasticsearch HTTP decoys + live SIGHUP reload)
           │
           ▼
 Layer 3 — Verification, Fuzzing & Sole Composition Root
   ├── haldir-sim           (Zero-Mock deterministic simulation, Honeyval eval, TLA+ trace exporter, profiling harness)
-  ├── fuzz/                (excluded cargo-fuzz crate: 8 libfuzzer-sys parser/deception targets)
+  ├── fuzz/                (excluded cargo-fuzz crate: 12 libfuzzer-sys parser/deception/decoy targets)
   └── haldir-cli           (sole binary composition root: CLI, Landlock sandbox, flat SIEM telemetry, SIGHUP, TUI, reports)
 ```
 
@@ -37,18 +37,18 @@ Layer 3 — Verification, Fuzzing & Sole Composition Root
 | Crate / Workspace | Layer | Responsibility | Allowed Workspace Dependencies |
 | --- | --- | --- | --- |
 | `crates/haldir-core` | 0 | Pure Sans-IO state machine (`classifier`), `CanaryEngine` + polymorphic stealth helpers (`canary/stealth.rs`), `PassiveOnlySanitizer` + `SafeDeceptionPayload`, SIMD exploit traps (`exploit_traps`), opt-in zero-rule syntactic/behavioral WAF (`waf`), multi-layer kill-chain correlator (`correlator.rs`), canonicalizer, PROXY protocol v2, router budget, Ubuntu VFS (`vfs`), and config policies (`policy`) | *(none)* |
-| `crates/haldir-ebpf-common` | 0 | `#![no_std]` XDP map ABI (`BlockEntry`, `Ipv6Key`, `evaluate_xdp_lookup`) shared by kernel eBPF and userspace + `#[kani::proof]` harness | *(none)* |
-| `crates/haldir-ebpf` | 1 | Linux `aya-ebpf` XDP program (`exclude`d from root workspace); BTF `.maps`, `LpmTrie` CIDR allowlists (`ALLOWLIST_V4`/`ALLOWLIST_V6`), `LruHashMap` blocklists, 2-tag QinQ VLAN parser | `haldir-ebpf-common` |
-| `crates/haldir-storage` | 1 | Dedicated writer-thread SQLite WAL store (`PRAGMA journal_mode = WAL`, `temp_store = MEMORY`, `0600` symlink-safe files), canary store, durable transactional outbox with per-row poison-pill dead-lettering | `haldir-core` |
+| `crates/haldir-ebpf-common` | 0 | `#![no_std]` XDP map ABI (`BlockEntry`, `Ipv6Key`, `XdpStats`, `evaluate_xdp_lookup_with_cidr`) shared by kernel eBPF and userspace + 2 `#[kani::proof]` harnesses | *(none)* |
+| `crates/haldir-ebpf` | 1 | Linux `aya-ebpf` XDP program (`exclude`d from root workspace); BTF `.maps`, `LpmTrie` CIDR allowlists (`ALLOWLIST_V4`/`ALLOWLIST_V6`), exact `LruHashMap` + CIDR `LpmTrie` blocklists (`BLOCKLIST_CIDR_V4`/`V6`), `PerCpuArray<XdpStats, 1>`, 2-tag QinQ VLAN parser | `haldir-ebpf-common` |
+| `crates/haldir-storage` | 1 | Dedicated writer-thread SQLite WAL store (`PRAGMA journal_mode = WAL`, `temp_store = MEMORY`, `0600` symlink-safe files), canary store, durable `llm_call_events` accounting, transactional outbox with per-row poison-pill dead-lettering | `haldir-core` |
 | `crates/haldir-llm` | 1 | Bounded OpenAI-compatible multi-tier deception LLM client with circuit breakers, scrubbed API keys, and mandatory `PassiveOnlySanitizer` output gating | `haldir-core` |
-| `crates/haldir-enforce` | 1 | Lock-free `ArcSwap<BanSnapshot>` `BanTable` (`DEFAULT_MAX_BAN_ENTRIES`, per-IP unban tombstones, `O(N)` `apply_batch`), `nftables`/`pf`, Linux `aya` XDP loader & map reconciler, `ML-DSA-65` + HMAC-SHA256 webhooks, `CloudflareListEnforcer`, `CrowdSecLapiEnforcer`, `AlertSinkEnforcer` (Slack/Discord/OCSF v1.1) | `haldir-core`, `haldir-ebpf-common`, `haldir-storage` |
-| `crates/haldir-http` | 2 | Dual-mode HTTP/inline/forward-auth proxy, native PQ-TLS 1.3 (`tokio-rustls` + `aws-lc-rs` `X25519MLKEM768`), separated `:9091` check vs `:9090` admin listeners, `admin_security_guard` (`421`/`403`/`415`/v2 HMAC), zero-fingerprint stealth bait, opt-in zero-rule WAF, fake internal APIs (`/admin/api/users`, `/internal/config`), SourceMap/OpenAPI/GraphQL/MCP/VLM traps, Auto-Camouflage streaming tarpit | `haldir-core`, `haldir-enforce`, `haldir-llm`, `haldir-storage` |
-| `crates/haldir-ssh` | 2 | Post-quantum `russh` honeypot (`mlkem768x25519`/`sntrup761`), strict 2-cred constant-time `SshAuthPolicy` + non-canary pubkey rejection, realistic Ubuntu 24.04 VFS shell with bounded 4-stage pipelines (`MAX_SHELL_OUTPUT_BYTES = 64 KiB`), lateral-movement auditing (`lateral.rs`), pre-auth connection cap, slow tarpit | `haldir-core`, `haldir-enforce`, `haldir-llm`, `haldir-storage` |
-| `crates/haldir-tetragon` | 2 | Cilium Tetragon JSONL log + Unix/TCP gRPC (`protox` pure-Rust) ingestion for `kprobe`/`process_lsm` host canary and credential-harvest telemetry | `haldir-core`, `haldir-enforce`, `haldir-storage` |
-| `crates/haldir-decoy` | 2 | Opt-in `[decoy_services]` network deception listeners (Redis RESP, MySQL v10 handshake/ResultSet, Elasticsearch HTTP) wired behind `DecoyServicesConfig` and `KillChainLayer::DecoyService` | `haldir-core`, `haldir-enforce`, `haldir-storage` |
+| `crates/haldir-enforce` | 1 | Lock-free `ArcSwap<BanSnapshot>` `BanTable` (`DEFAULT_MAX_BAN_ENTRIES`, CIDR prefix bans + tombstones, `O(N)` `apply_batch`), `nftables`/`pf`, multi-NIC Linux `aya` XDP loader/stats reader & map reconciler, `ML-DSA-65` + HMAC-SHA256 webhooks, `CloudflareListEnforcer`, `CrowdSecLapiEnforcer`, `AlertSinkEnforcer` (Slack/Discord/OCSF v1.1) | `haldir-core`, `haldir-ebpf-common`, `haldir-storage` |
+| `crates/haldir-http` | 2 | Dual-mode HTTP/1.0, HTTP/1.1, HTTP/2 (`h2`/`h2c`), HTTP/3 (`h3`/QUIC over `aws-lc-rs`, zero `ring`), and WebSocket (`101`) inline/forward-auth proxy, native PQ-TLS 1.3 with zero-downtime `SIGHUP` cert rotation (`ArcSwap<Option<TlsAcceptor>>` + `quinn::Endpoint::set_server_config`), separated `:9091` check vs `:9090` admin listeners, `admin_security_guard`, stealth bait, opt-in zero-rule WAF (SQLi/XSS/Shell/XXE/SSTI/NoSQLi + multipart), optional `DeceptionLlm::simulate_http` tarpit, fake internal APIs, SourceMap/OpenAPI/GraphQL/MCP/VLM traps, Auto-Camouflage maze | `haldir-core`, `haldir-enforce`, `haldir-llm`, `haldir-storage` |
+| `crates/haldir-ssh` | 2 | Post-quantum `russh` honeypot (`mlkem768x25519`/`sntrup761`), strict 2-cred constant-time `SshAuthPolicy` + live `SshReloadHandle`, realistic Ubuntu 24.04 VFS shell with bounded 4-stage pipelines (`MAX_SHELL_OUTPUT_BYTES = 64 KiB`), lateral-movement auditing (`lateral.rs`), pre-auth connection cap, slow tarpit | `haldir-core`, `haldir-enforce`, `haldir-llm`, `haldir-storage` |
+| `crates/haldir-tetragon` | 2 | Cilium Tetragon JSONL log + Unix/TCP gRPC (`protox` pure-Rust) ingestion for `kprobe`/`process_lsm` host canary and credential-harvest telemetry with live `TetragonReloadHandle` | `haldir-core`, `haldir-enforce`, `haldir-storage` |
+| `crates/haldir-decoy` | 2 | Opt-in `[decoy_services]` network deception listeners (Redis RESP, MySQL v10, PostgreSQL wire v3, Elasticsearch HTTP) wired behind `DecoyServicesConfig`, `DecoyReloadHandle`, and `KillChainLayer::DecoyService` | `haldir-core`, `haldir-enforce`, `haldir-storage` |
 | `crates/haldir-sim` | 3 | Zero-Mock deterministic simulation testing (`haldir sim`), Honeyval adversarial benchmark (`haldir eval`), Rust-to-TLA+ trace exporter (`examples/export_tla_trace.rs`), and Proxmox profiling micro-harness (`examples/profile_harness.rs`) | `haldir-core`, `haldir-enforce`, `haldir-storage` |
-| `fuzz/` | 3 | Excluded `cargo-fuzz` workspace with 8 panic-free `libfuzzer-sys` targets (`fuzz_camouflage`, `fuzz_canonical`, `fuzz_exploit_traps`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_tetragon_json`, `fuzz_vfs_shell`, `fuzz_waf`) | `haldir-core`, `haldir-tetragon` |
-| `crates/haldir-cli` | 3 | Sole composition root (`haldir` binary): `init`, `run`, `validate-config`, `canary` (`generate`/`revoke`/`list`/`plant`), `sim`, `eval`, `top`, `report`, `bans`, `unban`, `check`, `test-alert`, `emit-bait`, `emit-wp-plugin`; pre-Tokio Linux Landlock sandbox (`sandbox.rs`), flat SIEM `RotatingAuditWriter`, `SIGHUP` hot-reload, retention pruner, bounded 5s shutdown | All userspace crates (`haldir-ebpf-common` transitive via `haldir-enforce`; `haldir-ebpf` excluded) |
+| `fuzz/` | 3 | Excluded `cargo-fuzz` workspace with 12 panic-free `libfuzzer-sys` targets (`fuzz_camouflage`, `fuzz_canonical`, `fuzz_decoy_{elastic,mysql,postgres,redis}`, `fuzz_exploit_traps`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_tetragon_json`, `fuzz_vfs_shell`, `fuzz_waf`) | `haldir-core`, `haldir-decoy`, `haldir-tetragon` |
+| `crates/haldir-cli` | 3 | Sole composition root (`haldir` binary): `init`, `run`, `validate-config`, `canary` (`generate`/`revoke`/`list`/`plant`), `sim`, `eval`, `top`, `report`, `bans` (`list`/`unban`/`ban-cidr`/`dead-letters`/`requeue-dead-letters`), `unban`, `check` (with Zero-Rule WAF), `update` (SHA-256 + `.prev` rollback + offline), `doctor`, `status`, `reload`, `test-alert`, `emit-bait`, `emit-wp-plugin`; pre-Tokio Linux Landlock sandbox (`sandbox.rs`), flat SIEM `RotatingAuditWriter`, `SIGHUP` hot-reload, retention pruner, bounded 5s shutdown | All userspace crates (`haldir-ebpf-common` transitive via `haldir-enforce`; `haldir-ebpf` excluded) |
 
 ## 3. Hard Dependency & Structural Rules
 
@@ -73,9 +73,9 @@ Mechanically verified by `./scripts/check-agent-invariants.sh`:
 
 ## 5. Current Hot Spots & Active Work Areas
 
-1. **HTTP Inline Hot Path (`crates/haldir-http/src/inline_proxy.rs`, `crates/haldir-core/src/exploit_traps/`, `crates/haldir-core/src/waf/`)**: Must stay zero-alloc on clean requests and strictly bounded on POST inspection (`waf.inspect_post_body_bytes <= 65536`) and fail-open timeouts.
-2. **Parallel Deception Layer (`v0.2.5`)**: Fake Ubuntu OS VFS + lateral movement (`haldir-core`/`haldir-ssh`), `haldir canary plant` + `deploy/tetragon/haldir-kernel-deception.yaml`, Fake Internal APIs (`/admin/api/users`, `/internal/config`), and `haldir-core::correlator` are implemented; `haldir-decoy` TCP protocol listeners (Redis/MySQL/Elasticsearch) and Proxmox KVM E2E verification remain open in [feature_list.json](feature_list.json).
-3. **Config & Reload Atomicity (`crates/haldir-http/src/reload.rs`, `crates/haldir-cli/src/reload.rs`)**: `SIGHUP` swaps `ArcSwap<HttpConfigSnapshot>`, updates `BanTable` allowlists (`Enforcer::replace_allowlist`), and fails closed on invalid TOML or missing secrets.
+1. **HTTP Inline Hot Path (`crates/haldir-http/src/{inline_proxy,http3,ws_proxy,conn}.rs`, `crates/haldir-core/src/exploit_traps/`, `crates/haldir-core/src/waf/`)**: Serves HTTP/1.0, HTTP/1.1, HTTP/2 (`h2`/`h2c`), HTTP/3 (`h3`/QUIC), and WebSocket (`101`) while staying zero-alloc on clean requests and strictly bounded on POST/multipart inspection (`waf.inspect_post_body_bytes <= 65536`) and fail-open timeouts.
+2. **Parallel Deception Layer**: Fake Ubuntu OS VFS + lateral movement (`haldir-core`/`haldir-ssh`), `haldir canary plant` + `deploy/tetragon/haldir-kernel-deception.yaml`, Fake Internal APIs (`/admin/api/users`, `/internal/config`), `haldir-decoy` TCP listeners (Redis, MySQL, PostgreSQL v3, Elasticsearch) with 4 dedicated fuzz targets, HTTP/SSH `DeceptionLlm` wiring with durable `llm_call_events` accounting, and `haldir-core::correlator`.
+3. **Config & Reload Atomicity (`crates/haldir-http/src/reload.rs`, `crates/haldir-cli/src/reload.rs`)**: `SIGHUP` atomically swaps `ArcSwap<HttpConfigSnapshot>`, TCP `TlsAcceptor` + QUIC `ServerConfig`, `SshReloadHandle`, `DecoyReloadHandle`, `TetragonReloadHandle`, and `BanTable` allowlists (`Enforcer::replace_allowlist`), failing closed on invalid TOML, invalid PEM certs, or missing secrets.
 
 ## 6. Architecture Change Checklist
 

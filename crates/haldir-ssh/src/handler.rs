@@ -112,7 +112,8 @@ impl HaldirSshHandler {
         if payload.as_str().is_empty() {
             return Ok(());
         }
-        let allowed_origin = self.state.policy.http.allowed_origin.as_str();
+        let policy = self.state.policy();
+        let allowed_origin = policy.http.allowed_origin.as_str();
         let safe_crlf = sanitize_ssh_text(&format_pty_crlf(payload.as_str()), allowed_origin, fallback);
         match extended {
             Some(ext) => session.extended_data(channel, ext, safe_crlf.as_str().as_bytes().to_vec())?,
@@ -134,8 +135,8 @@ impl Handler for HaldirSshHandler {
             return Err(russh::Error::Disconnect);
         }
         let attempt = record_auth_attempt(&self.state, &self.actor_key);
-        if attempt <= self.state.policy.ssh.reject_first_n_auth_attempts
-            || !self.state.auth_policy.is_accepted_password(user, password)
+        if attempt <= self.state.policy().ssh.reject_first_n_auth_attempts
+            || !self.state.auth_policy().is_accepted_password(user, password)
         {
             return Ok(self.record_auth_rejection("password", user, attempt));
         }
@@ -150,7 +151,7 @@ impl Handler for HaldirSshHandler {
         key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
         let fingerprint = key.public_key.fingerprint(HashAlg::Sha256).to_string();
-        if let Some(canary_match) = self.state.canary_engine.match_ssh_pubkey(&fingerprint) {
+        if let Some(canary_match) = self.state.canary_engine().match_ssh_pubkey(&fingerprint) {
             let vfs_lock = session_vfs_lock(&self.state, &self.session_id);
             let _guard = vfs_lock.lock().await;
             let _ = evaluate_and_apply(
@@ -172,8 +173,8 @@ impl Handler for HaldirSshHandler {
             return Err(russh::Error::Disconnect);
         }
         let attempt = record_auth_attempt(&self.state, &self.actor_key);
-        if attempt <= self.state.policy.ssh.reject_first_n_auth_attempts
-            || !self.state.auth_policy.is_accepted_non_canary_pubkey(user)
+        if attempt <= self.state.policy().ssh.reject_first_n_auth_attempts
+            || !self.state.auth_policy().is_accepted_non_canary_pubkey(user)
         {
             return Ok(self.record_auth_rejection("publickey", user, attempt));
         }
@@ -233,14 +234,14 @@ impl Handler for HaldirSshHandler {
         self.ensure_vfs_loaded().await;
         self.shell.pty_active = true;
         session.channel_success(channel)?;
-        let prompt = self.shell.prompt(&self.state.policy.http.allowed_origin);
+        let prompt = self.shell.prompt(&self.state.policy().http.allowed_origin);
         session.data(channel, prompt.as_str().as_bytes().to_vec())?;
         Ok(())
     }
 
     async fn exec_request(&mut self, channel: ChannelId, data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
         if data.len() > MAX_LINE_BYTES {
-            let reply = command_too_long_reply(&self.state.policy.http.allowed_origin);
+            let reply = command_too_long_reply(&self.state.policy().http.allowed_origin);
             return self.emit_exec_reply(channel, reply, session);
         }
         self.ensure_vfs_loaded().await;
@@ -263,7 +264,7 @@ impl Handler for HaldirSshHandler {
             let reply = self.shell.execute_line(&self.state, &self.session_id, &self.actor_key, trimmed, had_typos).await;
             self.emit_pty_payload(channel, None, &reply.stdout, "", session)?;
             self.emit_pty_payload(channel, Some(1), &reply.stderr, "command output blocked by policy\r\n", session)?;
-            let prompt = self.shell.prompt(&self.state.policy.http.allowed_origin);
+            let prompt = self.shell.prompt(&self.state.policy().http.allowed_origin);
             session.data(channel, prompt.as_str().as_bytes().to_vec())?;
         }
         if res.exit_requested {

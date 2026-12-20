@@ -181,13 +181,14 @@ pub(super) fn op_list_audit_events(
 pub(super) fn op_count_rows(conn: &Connection) -> Result<StoreCounts, StorageError> {
     let to_u64 = |n: i64| u64::try_from(n).unwrap_or(0);
 
-    let (actors, sessions, vfs_overlays, canary_trips, audit_events) = {
+    let (actors, sessions, vfs_overlays, canary_trips, audit_events, llm_calls) = {
         let mut stmt = conn.prepare_cached(
             "SELECT (SELECT COUNT(*) FROM actors),
                     (SELECT COUNT(*) FROM sessions),
                     (SELECT COUNT(*) FROM vfs_overlays),
                     (SELECT COUNT(*) FROM canary_trips),
-                    (SELECT COUNT(*) FROM audit_events)",
+                    (SELECT COUNT(*) FROM audit_events),
+                    (SELECT COUNT(*) FROM llm_call_events)",
         )?;
         stmt.query_row([], |row| {
             Ok((
@@ -196,6 +197,7 @@ pub(super) fn op_count_rows(conn: &Connection) -> Result<StoreCounts, StorageErr
                 row.get::<_, i64>(2)?,
                 row.get::<_, i64>(3)?,
                 row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
             ))
         })?
     };
@@ -236,5 +238,6 @@ pub(super) fn op_count_rows(conn: &Connection) -> Result<StoreCounts, StorageErr
         outbox_delivered: to_u64(outbox_delivered),
         outbox_dead_letter: to_u64(outbox_dead_letter),
         audit_events: to_u64(audit_events),
+        llm_calls: to_u64(llm_calls),
     })
 }

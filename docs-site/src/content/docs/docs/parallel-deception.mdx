@@ -12,7 +12,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 ## Zero-Fingerprint Stealth Architecture
 
-Automated honeypot detectors (such as HoneypotBuster, Shodan fingerprint probes, and AI agent pre-flight checks) look for static custom headers, fixed trap URLs, repeated tokens, and accept-all SSH logins. Haldir `v0.2.5` eliminates cross-deployment wire tells across every HTTP and SSH surface.
+Automated honeypot detectors (such as HoneypotBuster, Shodan fingerprint probes, and AI agent pre-flight checks) look for static custom headers, fixed trap URLs, repeated tokens, and accept-all SSH logins. Haldir `v0.2.6` eliminates cross-deployment wire tells across every HTTP and SSH surface.
 
 | Surface | Zero-Fingerprint Mechanism | Config / Code Guarantee |
 | --- | --- | --- |
@@ -78,20 +78,21 @@ Ship **`deploy/tetragon/haldir-kernel-deception.yaml`** alongside `haldir-tetrag
 
 ### 5. Opt-In Network Deception Services (`[decoy_services]`)
 
-Strictly opt-in (`enabled = false` by default) TCP deception listeners defined in `crates/haldir-core/src/policy/decoy.rs` for fake **Redis (`:6379`)**, **MySQL (`:3306`)**, and **Elasticsearch (`:9200`)** internal services, bounded by global/per-IP connection caps and idle timeouts and wired to `haldir_decoy_service_events_total{service}` and `KillChainLayer::DecoyService`:
+Strictly opt-in (`enabled = false` by default) TCP deception listeners in `crates/haldir-decoy` for fake **Redis (`:6379`)**, **MySQL (`:3306`)**, **PostgreSQL wire v3 (`:5432`)**, and **Elasticsearch (`:9200`)** internal services, bounded by global/per-IP connection caps and idle timeouts, hot-reloaded on `SIGHUP` (`DecoyReloadHandle`), fuzzed by 4 dedicated `cargo-fuzz` targets, and wired to `haldir_decoy_service_events_total{service}` and `KillChainLayer::DecoyService`:
 
 ```toml title="haldir.toml (opt-in Network Decoy Services)"
 [decoy_services]
 enabled = true
 redis_listen_addr = "0.0.0.0:6379"
 mysql_listen_addr = "0.0.0.0:3306"
+postgres_listen_addr = "0.0.0.0:5432"
 elasticsearch_listen_addr = "0.0.0.0:9200"
 max_connections = 64              # global cap across decoy listeners (default 64)
 max_connections_per_ip = 8        # per-IP concurrent cap (default 8)
 idle_timeout_secs = 15            # idle session timeout in seconds (default 15)
 ```
 
-When `decoy_services.enabled = true`, at least one listener address (`redis_listen_addr`, `mysql_listen_addr`, or `elasticsearch_listen_addr`) must be configured or startup fails closed.
+When `decoy_services.enabled = true`, at least one listener address (`redis_listen_addr`, `mysql_listen_addr`, `postgres_listen_addr`, or `elasticsearch_listen_addr`) must be configured or startup fails closed.
 
 ### 6. Fake Internal APIs (`/admin/api/users` & `/internal/config`)
 
@@ -132,10 +133,10 @@ On Linux (`>= 5.13`), `haldir run` applies pure-Rust **Landlock `ABI::V5`** file
 | **Release Profile & Binary Mitigations** | `[profile.release]` uses `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`. `.github/workflows/release.yml` verifies every Linux binary with `readelf` for `GNU_RELRO` + non-executable `GNU_STACK` (NX), every Linux **glibc** binary for PIE (`Type: DYN`) + `BIND_NOW` (Full RELRO), `x86_64` **musl** as **Static PIE** (`Type: DYN`, zero `INTERP`/`NEEDED`), and `aarch64` **musl** as fully static (`GNU_RELRO`, NX, zero `INTERP`/`NEEDED`; Static PIE automatically on `rustc >= 1.102`). |
 | **Dependency & License Gate (`deny.toml`)** | CI runs `cargo deny --locked --all-features check advisories bans licenses sources` and `cargo audit`. Explicitly bans `ring` (requiring NIST PQ `aws-lc-rs`), bans mocking crates (`mockall`, `mockito`, `wiremock`), rejects wildcards, yanked crates, and non-`crates.io` sources. |
 | **CycloneDX 1.5 SBOM + Sigstore** | Every GitHub Release publishes `haldir-sbom.cdx.json` (CycloneDX 1.5), records its SHA-256 hash in `SHA256SUMS`, and attaches GitHub Sigstore build provenance attestations (`actions/attest-build-provenance`). |
-| **8-Target Coverage-Guided Fuzzing** | Excluded `fuzz/` (`libfuzzer-sys`) workspace continuously fuzzes all untrusted parsers and deception generators: `fuzz_canonical`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_camouflage`, `fuzz_exploit_traps`, `fuzz_vfs_shell`, `fuzz_tetragon_json`, and `fuzz_waf`. |
+| **12-Target Coverage-Guided Fuzzing** | Excluded `fuzz/` (`libfuzzer-sys`) workspace continuously fuzzes all untrusted parsers, network decoys, and deception generators: `fuzz_canonical`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_camouflage`, `fuzz_exploit_traps`, `fuzz_vfs_shell`, `fuzz_tetragon_json`, `fuzz_waf`, `fuzz_decoy_redis`, `fuzz_decoy_mysql`, `fuzz_decoy_elastic`, and `fuzz_decoy_postgres`. |
 
 ### Lock-Free Hot Path, Acyclic Locks & Formal Harness
 
 - **Lock-free reads (`ArcSwap`):** hot-path checks load `ArcSwap<BanSnapshot>` (`BanTable`) and `ArcSwap<HttpConfigSnapshot>` with zero lock contention; `BanTable::apply_batch` publishes startup rehydration in `O(N)` with a single pointer swap (`126.1 µs` for 2,000 bans).
 - **Strict acyclic lock hierarchy:** all state mutations obey **`actors -> BanTable::write_mu`** (never reversed), zero `std::sync::MutexGuard` is ever held across `.await`, and every mutex recovers safely from poison.
-- **Formal + Harness Engineering gates:** TLA+/TLC (`HaldirSafety.tla`, `HaldirRouter.tla`, `HaldirSafetyTrace.tla`), 14 `#[kani::proof]` CBMC harnesses, `loom` deterministic concurrency proofs, Zero-Mock `haldir-sim` DST, and mechanically enforced invariants (`./scripts/check-agent-invariants.sh`, `./scripts/init.sh`, `AGENTS.md`, `ARCHITECTURE.md`, `feature_list.json`). See [Benchmarks & Proofs](../benchmarks/) for the full verification matrix.
+- **Formal + Harness Engineering gates:** TLA+/TLC (`HaldirSafety.tla`, `HaldirRouter.tla`, `HaldirSafetyTrace.tla`), 15 `#[kani::proof]` CBMC harnesses, `loom` deterministic concurrency proofs, Zero-Mock `haldir-sim` DST, and mechanically enforced invariants (`./scripts/check-agent-invariants.sh`, `./scripts/init.sh`, `AGENTS.md`, `ARCHITECTURE.md`, `feature_list.json`). See [Benchmarks & Proofs](../benchmarks/) for the full verification matrix.

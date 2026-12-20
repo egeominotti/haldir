@@ -41,9 +41,11 @@ ContainmentStates ==
 CanaryKinds == {"semantic", "hard", "kernel_workload"}
 
 EnforcementActions ==
-    {"DropIp", "TarpitIp", "RevokeCredential", "IsolateWorkload", "AuditOnly"}
+    {"DropIp", "DropCidr", "TarpitIp", "RevokeCredential", "IsolateWorkload", "AuditOnly"}
 
 XdpMapValues == {"NONE", "XDP_DROP", "PASS_TO_TARPIT"}
+
+XdpCidrMapValues == {"NONE", "XDP_DROP"}
 
 Decisions ==
     {"None", "ForwardUpstream", "Allow200", "Block403", "Tarpit", "Decoy", "AuditOnly"}
@@ -74,13 +76,14 @@ VARIABLES
     tripped_canary,
     outbox,
     xdp_blocklist,
+    xdp_cidr_blocklist,
     last_outcome,
     emitted_payloads,
     l3_dropped
 
 vars ==
     <<mode, shadow, blocked_ai_sink, containment, epoch_ttl, tripped_canary,
-      outbox, xdp_blocklist, last_outcome, emitted_payloads, l3_dropped>>
+      outbox, xdp_blocklist, xdp_cidr_blocklist, last_outcome, emitted_payloads, l3_dropped>>
 
 -----------------------------------------------------------------------------
 (* Helpers *)
@@ -94,12 +97,17 @@ Rank(s) ==
 
 (*
  * Mirrors haldir-ebpf XDP lookup order:
- *   ALLOWLIST_V4 / ALLOWLIST_V6 is evaluated BEFORE BLOCKLIST_V4 / BLOCKLIST_V6.
- * PASS_TO_TARPIT lets packets reach the isolated userspace tarpit pool (XDP_PASS).
+ *   1. ALLOWLIST_V4 / ALLOWLIST_V6 (LpmTrie) is evaluated strictly FIRST.
+ *   2. Exact-IP BLOCKLIST_V4 / BLOCKLIST_V6 (LruHashMap) is evaluated next:
+ *      PASS_TO_TARPIT lets packets reach the userspace tarpit pool (XDP_PASS)
+ *      even if an enclosing CIDR is present in BLOCKLIST_CIDR_V4 / V6.
+ *   3. CIDR BLOCKLIST_CIDR_V4 / BLOCKLIST_CIDR_V6 (LpmTrie) is evaluated last.
  *)
 XdpEval(a) ==
     IF a \in Allowlist THEN "XDP_PASS"
+    ELSE IF xdp_blocklist[a] = "PASS_TO_TARPIT" THEN "XDP_PASS"
     ELSE IF xdp_blocklist[a] = "XDP_DROP" THEN "XDP_DROP"
+    ELSE IF xdp_cidr_blocklist[a] = "XDP_DROP" THEN "XDP_DROP"
     ELSE "XDP_PASS"
 
 IsAiTarpitSink(a) ==
@@ -117,6 +125,7 @@ TypeOK ==
     /\ tripped_canary \subseteq CanaryRecordSet
     /\ outbox \subseteq OutboxCommandSet
     /\ xdp_blocklist \in [Actors -> XdpMapValues]
+    /\ xdp_cidr_blocklist \in [Actors -> XdpCidrMapValues]
     /\ last_outcome \in OutcomeRecordSet
     /\ emitted_payloads \subseteq AllPayloads
     /\ l3_dropped \subseteq Actors
@@ -130,6 +139,7 @@ Init ==
     /\ tripped_canary = {}
     /\ outbox = {}
     /\ xdp_blocklist = [a \in Actors |-> "NONE"]
+    /\ xdp_cidr_blocklist = [a \in Actors |-> "NONE"]
     /\ last_outcome =
         [actor |-> "none",
          decision |-> "None",
@@ -153,7 +163,7 @@ BenignNormalRequest(a) ==
          canary |-> FALSE,
          was_blocked |-> FALSE]
     /\ UNCHANGED <<mode, shadow, blocked_ai_sink, containment, epoch_ttl,
-                   tripped_canary, outbox, xdp_blocklist, emitted_payloads, l3_dropped>>
+                   tripped_canary, outbox, xdp_blocklist, xdp_cidr_blocklist, emitted_payloads, l3_dropped>>
 
 BackendFaultOnNormalRequest(a) ==
     /\ mode \in {"inline", "forward_auth"}
@@ -166,7 +176,7 @@ BackendFaultOnNormalRequest(a) ==
          canary |-> FALSE,
          was_blocked |-> FALSE]
     /\ UNCHANGED <<mode, shadow, blocked_ai_sink, containment, epoch_ttl,
-                   tripped_canary, outbox, xdp_blocklist, emitted_payloads, l3_dropped>>
+                   tripped_canary, outbox, xdp_blocklist, xdp_cidr_blocklist, emitted_payloads, l3_dropped>>
 
 TripSemanticCanary(a) ==
     /\ a \in (AiActors \cup Allowlist)
@@ -203,7 +213,7 @@ TripSemanticCanary(a) ==
                  canary |-> TRUE,
                  was_blocked |-> (containment[a] \in {"Blocked", "Tarpitted"})]
             /\ UNCHANGED l3_dropped
-    /\ UNCHANGED <<mode, shadow, blocked_ai_sink, emitted_payloads>>
+    /\ UNCHANGED <<mode, shadow, blocked_ai_sink, xdp_cidr_blocklist, emitted_payloads>>
 
 TripHardCanary(a) ==
     /\ a \in (Allowlist \cup ScannerActors \cup HumanActors \cup AiActors)
@@ -246,7 +256,7 @@ TripHardCanary(a) ==
                  fault |-> FALSE,
                  canary |-> TRUE,
                  was_blocked |-> (containment[a] \in {"Blocked", "Tarpitted"})]
-    /\ UNCHANGED <<mode, shadow, blocked_ai_sink, emitted_payloads>>
+    /\ UNCHANGED <<mode, shadow, blocked_ai_sink, xdp_cidr_blocklist, emitted_payloads>>
 
 (*
  * Tetragon file/process Sigkill canary events carry workload identity rather
@@ -276,7 +286,7 @@ TripKernelWorkloadCanary(a) ==
                  canary |-> TRUE,
                  was_blocked |-> (containment[a] \in {"Blocked", "Tarpitted"})]
             /\ UNCHANGED <<xdp_blocklist, l3_dropped>>
-    /\ UNCHANGED <<mode, shadow, blocked_ai_sink, emitted_payloads>>
+    /\ UNCHANGED <<mode, shadow, blocked_ai_sink, xdp_cidr_blocklist, emitted_payloads>>
 
 (*
  * Heuristic scanner signals may ONLY monitor/decoy in inline or forward_auth.
@@ -312,7 +322,7 @@ HeuristicScannerProbe(a) ==
          /\ UNCHANGED <<epoch_ttl, outbox, xdp_blocklist, l3_dropped>>
        ELSE
          FALSE
-    /\ UNCHANGED <<mode, shadow, blocked_ai_sink, tripped_canary, emitted_payloads>>
+    /\ UNCHANGED <<mode, shadow, blocked_ai_sink, tripped_canary, xdp_cidr_blocklist, emitted_payloads>>
 
 (*
  * Active TTL epochs count down; upon reaching 0 containment decays to Monitored
@@ -329,9 +339,11 @@ TickTtlExpiry(a) ==
          /\ l3_dropped' = l3_dropped \ {a}
          /\ xdp_blocklist' =
              [xdp_blocklist EXCEPT ![a] = IF a \in Allowlist THEN @ ELSE "NONE"]
+         /\ xdp_cidr_blocklist' =
+             [xdp_cidr_blocklist EXCEPT ![a] = IF a \in Allowlist THEN @ ELSE "NONE"]
        ELSE
          /\ epoch_ttl' = [epoch_ttl EXCEPT ![a] = @ - 1]
-         /\ UNCHANGED <<containment, tripped_canary, l3_dropped, xdp_blocklist>>
+         /\ UNCHANGED <<containment, tripped_canary, l3_dropped, xdp_blocklist, xdp_cidr_blocklist>>
     /\ UNCHANGED <<mode, shadow, blocked_ai_sink, outbox, last_outcome, emitted_payloads>>
 
 (*
@@ -343,14 +355,26 @@ XdpStaleRaceInsert(a) ==
     /\ xdp_blocklist[a] /= "XDP_DROP"
     /\ xdp_blocklist' = [xdp_blocklist EXCEPT ![a] = "XDP_DROP"]
     /\ UNCHANGED <<mode, shadow, blocked_ai_sink, containment, epoch_ttl,
-                   tripped_canary, outbox, last_outcome, emitted_payloads, l3_dropped>>
+                   tripped_canary, outbox, xdp_cidr_blocklist, last_outcome, emitted_payloads, l3_dropped>>
+
+(*
+ * Simulates a broader CIDR blocklist entry covering either an allowlisted actor
+ * or an active tarpitted AI actor (which carries an exact PASS_TO_TARPIT entry).
+ * XdpEval must still return XDP_PASS in both cases.
+ *)
+XdpCidrOverlayInsert(a) ==
+    /\ (a \in Allowlist \/ (a \in AiActors /\ xdp_blocklist[a] = "PASS_TO_TARPIT"))
+    /\ xdp_cidr_blocklist[a] /= "XDP_DROP"
+    /\ xdp_cidr_blocklist' = [xdp_cidr_blocklist EXCEPT ![a] = "XDP_DROP"]
+    /\ UNCHANGED <<mode, shadow, blocked_ai_sink, containment, epoch_ttl,
+                   tripped_canary, outbox, xdp_blocklist, last_outcome, emitted_payloads, l3_dropped>>
 
 EmitTrapPayload(p) ==
     /\ p \in PassivePayloadSet
     /\ p \notin emitted_payloads
     /\ emitted_payloads' = emitted_payloads \cup {p}
     /\ UNCHANGED <<mode, shadow, blocked_ai_sink, containment, epoch_ttl,
-                   tripped_canary, outbox, xdp_blocklist, last_outcome, l3_dropped>>
+                   tripped_canary, outbox, xdp_blocklist, xdp_cidr_blocklist, last_outcome, l3_dropped>>
 
 Next ==
     \/ \E a \in Actors : BenignNormalRequest(a)
@@ -361,6 +385,7 @@ Next ==
     \/ \E a \in Actors : HeuristicScannerProbe(a)
     \/ \E a \in Actors : TickTtlExpiry(a)
     \/ \E a \in Actors : XdpStaleRaceInsert(a)
+    \/ \E a \in Actors : XdpCidrOverlayInsert(a)
     \/ \E p \in PassivePayloadSet : EmitTrapPayload(p)
 
 Spec == Init /\ [][Next]_vars
@@ -386,7 +411,7 @@ InvTarpitReachable ==
     \A a \in Actors :
         (containment[a] = "Tarpitted"
          \/ (containment[a] = "Blocked" /\ IsAiTarpitSink(a)))
-        => (a \notin l3_dropped /\ xdp_blocklist[a] /= "XDP_DROP")
+        => (a \notin l3_dropped /\ xdp_blocklist[a] /= "XDP_DROP" /\ XdpEval(a) /= "XDP_DROP")
 
 InvFailOpenInline ==
     (mode \in {"inline", "forward_auth"}

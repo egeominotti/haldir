@@ -48,7 +48,7 @@ pub(crate) async fn audit_lateral_movement(
         token_hash: *digest.as_bytes(),
         source: reason.clone(),
         action: action.clone(),
-        shadow_mode: state.policy.shadow_mode,
+        shadow_mode: state.policy().shadow_mode,
     };
     let audit = AuditRecord {
         timestamp_ms: now_ms,
@@ -60,7 +60,7 @@ pub(crate) async fn audit_lateral_movement(
         canary_kind: None,
         action: Some(action),
         decision: "lateral_movement".to_owned(),
-        shadow_mode: state.policy.shadow_mode,
+        shadow_mode: state.policy().shadow_mode,
         reason,
     };
     if let Err(err) = store

@@ -1,5 +1,6 @@
 use std::net::IpAddr;
 
+use ipnet::{IpNet, Ipv4Net};
 use serde::{Deserialize, Serialize};
 
 use crate::actor::{ActorKey, canonical_ip};
@@ -14,6 +15,10 @@ const IDEMPOTENCY_DOMAIN: &[u8] = b"haldir-enforcement-idempotency-v1\0";
 pub enum EnforcementAction {
     DropIp {
         ip: IpAddr,
+        ttl_secs: u64,
+    },
+    DropCidr {
+        cidr: IpNet,
         ttl_secs: u64,
     },
     TarpitIp {
@@ -40,6 +45,7 @@ impl EnforcementAction {
     pub const fn action_kind(&self) -> &'static str {
         match self {
             Self::DropIp { .. } => "drop_ip",
+            Self::DropCidr { .. } => "drop_cidr",
             Self::TarpitIp { .. } => "tarpit_ip",
             Self::RevokeCredential { .. } => "revoke_credential",
             Self::IsolateWorkload { .. } => "isolate_workload",
@@ -55,6 +61,7 @@ impl EnforcementAction {
             Self::RevokeCredential { .. } => 3,
             Self::IsolateWorkload { .. } => 4,
             Self::AuditOnly { .. } => 5,
+            Self::DropCidr { .. } => 6,
         }
     }
 }
@@ -148,6 +155,9 @@ fn hash_target(hasher: &mut blake3::Hasher, action: &EnforcementAction) {
         EnforcementAction::DropIp { ip, .. } => {
             hash_ip(hasher, *ip);
         }
+        EnforcementAction::DropCidr { cidr, .. } => {
+            hash_cidr(hasher, *cidr);
+        }
         EnforcementAction::TarpitIp { actor, .. } => {
             hash_actor_key(hasher, actor);
         }
@@ -226,6 +236,31 @@ fn hash_ip(hasher: &mut blake3::Hasher, ip: IpAddr) {
         IpAddr::V6(v6) => {
             hasher.update(&[6]);
             hasher.update(&v6.octets());
+        }
+    }
+}
+
+fn hash_cidr(hasher: &mut blake3::Hasher, cidr: IpNet) {
+    let normalized = match cidr {
+        IpNet::V6(v6) if v6.prefix_len() >= 96 => {
+            if let Some(v4) = v6.network().to_ipv4_mapped()
+                && let Ok(v4_net) = Ipv4Net::new(v4, v6.prefix_len() - 96)
+            {
+                IpNet::V4(v4_net)
+            } else {
+                IpNet::V6(v6.trunc())
+            }
+        }
+        other => other.trunc(),
+    };
+    match normalized {
+        IpNet::V4(v4) => {
+            hasher.update(&[14, v4.prefix_len()]);
+            hasher.update(&v4.network().octets());
+        }
+        IpNet::V6(v6) => {
+            hasher.update(&[16, v6.prefix_len()]);
+            hasher.update(&v6.network().octets());
         }
     }
 }

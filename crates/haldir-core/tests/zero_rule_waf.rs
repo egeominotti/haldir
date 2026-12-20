@@ -675,3 +675,219 @@ proptest! {
         let _ = is_path_excluded(&path, &["/wp-admin/".to_owned()]);
     }
 }
+
+#[test]
+fn detects_xml_xxe_ssti_nosqli_and_avoids_benign_false_positives() {
+    let cfg = enabled_waf();
+
+    // 1. XML / XXE
+    let xxe_body = br#"<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><root>&xxe;</root>"#;
+    let xxe_req = WafRequestView {
+        method: "POST",
+        path: "/api/xml",
+        query: None,
+        headers: &[("Content-Type", "application/xml")],
+        body: Some(xxe_body),
+        is_http10: false,
+    };
+    assert_eq!(inspect_request(&cfg, &xxe_req).map(|f| f.kind), Some(WafFindingKind::SyntacticXxe));
+
+    let benign_xml = WafRequestView {
+        method: "POST",
+        path: "/api/xml",
+        query: None,
+        headers: &[("Content-Type", "application/xml")],
+        body: Some(br#"<?xml version="1.0"?><order><id>42</id><note>Standard shipping</note></order>"#),
+        is_http10: false,
+    };
+    assert_eq!(inspect_request(&cfg, &benign_xml), None);
+
+    // 2. SSTI
+    for payload in [
+        "name={{7*7}}",
+        "q={{config.__class__.__mro__}}",
+        "q=${T(java.lang.Runtime).getRuntime().exec('id')}",
+        "q=#{7*7}",
+    ] {
+        assert_eq!(
+            inspect_request(&cfg, &get_req("/render", Some(payload), &[])).map(|f| f.kind),
+            Some(WafFindingKind::SyntacticSsti),
+            "expected SSTI detection for {payload}"
+        );
+    }
+    for benign in ["name={{username}}", "ref=${order_id}", "price=$10.50", "note=hello_world"] {
+        assert_eq!(
+            inspect_request(&cfg, &get_req("/render", Some(benign), &[])),
+            None,
+            "unexpected SSTI false positive on {benign}"
+        );
+    }
+
+    // 3. NoSQLi (JSON keys, bracket query params, inline JSON values)
+    let nosql_json = WafRequestView {
+        method: "POST",
+        path: "/api/login",
+        query: None,
+        headers: &[("Content-Type", "application/json")],
+        body: Some(br#"{"username":"admin","password":{"$ne":null}}"#),
+        is_http10: false,
+    };
+    assert_eq!(
+        inspect_request(&cfg, &nosql_json).map(|f| f.kind),
+        Some(WafFindingKind::SyntacticNosqli)
+    );
+    assert_eq!(
+        inspect_request(&cfg, &get_req("/users", Some("role[$ne]=guest"), &[])).map(|f| f.kind),
+        Some(WafFindingKind::SyntacticNosqli)
+    );
+    // Benign JSON Schema keywords must NOT false-positive.
+    let benign_schema = WafRequestView {
+        method: "POST",
+        path: "/api/schema",
+        query: None,
+        headers: &[("Content-Type", "application/json")],
+        body: Some(br##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"urn:order","$ref":"#/$defs/item"}"##),
+        is_http10: false,
+    };
+    assert_eq!(inspect_request(&cfg, &benign_schema), None);
+
+    // 4. Individual toggles disable respective classes cleanly.
+    let mut no_new = enabled_waf();
+    no_new.syntactic_xxe = false;
+    no_new.syntactic_ssti = false;
+    no_new.syntactic_nosqli = false;
+    assert_eq!(inspect_request(&no_new, &xxe_req), None);
+    assert_eq!(inspect_request(&no_new, &get_req("/render", Some("name={{7*7}}"), &[])), None);
+    assert_eq!(inspect_request(&no_new, &nosql_json), None);
+}
+
+#[test]
+fn inspects_multipart_form_data_text_and_filenames_and_skips_binary_uploads() {
+    let cfg = enabled_waf();
+    let ct = "multipart/form-data; boundary=----HaldirBound123";
+
+    // Text field carrying SQLi inside multipart upload must be caught.
+    let sqli_mp = concat!(
+        "------HaldirBound123\r\n",
+        "Content-Disposition: form-data; name=\"comment\"\r\n\r\n",
+        "1' OR '1'='1\r\n",
+        "------HaldirBound123--\r\n"
+    );
+    let sqli_req = WafRequestView {
+        method: "POST",
+        path: "/upload",
+        query: None,
+        headers: &[("Content-Type", ct)],
+        body: Some(sqli_mp.as_bytes()),
+        is_http10: false,
+    };
+    assert_eq!(inspect_request(&cfg, &sqli_req).map(|f| f.kind), Some(WafFindingKind::SyntacticSqli));
+
+    // Malicious filename carrying XSS must be caught even on an image part.
+    let xss_fn = concat!(
+        "------HaldirBound123\r\n",
+        "Content-Disposition: form-data; name=\"avatar\"; filename=\"<svg/onload=alert(1)>.png\"\r\n",
+        "Content-Type: image/png\r\n\r\n",
+        "\x00PNGDATA\r\n",
+        "------HaldirBound123--\r\n"
+    );
+    let fn_req = WafRequestView {
+        method: "POST",
+        path: "/upload",
+        query: None,
+        headers: &[("Content-Type", ct)],
+        body: Some(xss_fn.as_bytes()),
+        is_http10: false,
+    };
+    assert_eq!(inspect_request(&cfg, &fn_req).map(|f| f.kind), Some(WafFindingKind::SyntacticXss));
+
+    // Binary image part body containing random/attack-like bytes must be skipped (0% FP).
+    let mut benign_png = Vec::new();
+    benign_png.extend_from_slice(b"------HaldirBound123\r\n");
+    benign_png.extend_from_slice(b"Content-Disposition: form-data; name=\"title\"\r\n\r\n");
+    benign_png.extend_from_slice(b"Summer vacation photo\r\n");
+    benign_png.extend_from_slice(b"------HaldirBound123\r\n");
+    benign_png.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"file\"; filename=\"vacation.png\"\r\nContent-Type: image/png\r\n\r\n",
+    );
+    benign_png.extend_from_slice(b"\x89PNG\r\n\x1a\n{{7*7}}<!ENTITY xxe SYSTEM \"file:///etc/passwd\">\r\n");
+    benign_png.extend_from_slice(b"------HaldirBound123--\r\n");
+    let png_req = WafRequestView {
+        method: "POST",
+        path: "/upload",
+        query: None,
+        headers: &[("Content-Type", ct)],
+        body: Some(&benign_png),
+        is_http10: false,
+    };
+    assert_eq!(inspect_request(&cfg, &png_req), None);
+
+    // Disabling inspect_multipart skips multipart body inspection cleanly.
+    let mut no_mp = enabled_waf();
+    no_mp.inspect_multipart = false;
+    assert_eq!(inspect_request(&no_mp, &sqli_req), None);
+}
+
+#[test]
+fn ipv6_prefix_ban_len_escalates_native_ipv6_drops_to_cidr_without_affecting_ipv4() {
+    use haldir_core::{
+        ActorKey, ActorState, CanaryId, CanaryKind, CanaryMatch, CoreEffect, DeploymentMode,
+        EnforcementAction, Observation, VirtualTimestamp, evaluate,
+    };
+
+    let mut policy = HaldirConfig {
+        mode: DeploymentMode::Standalone,
+        shadow_mode: false,
+        ..HaldirConfig::default()
+    };
+    policy.enforce.ipv6_prefix_ban_len = Some(64);
+
+    let canary = CanaryMatch {
+        canary_id: CanaryId([0xAB; 8]),
+        kind: CanaryKind::Route,
+        token_hash: [0x11; 32],
+        source: "route".to_owned(),
+    };
+
+    // Native IPv6 attacker -> DropCidr /64.
+    let v6_ip: IpAddr = "2001:db8:abcd:1234::99".parse().expect("v6");
+    let v6_state = ActorState::new(ActorKey::Ip(v6_ip));
+    let (_, v6_effects) = evaluate(
+        v6_state,
+        Observation::CanaryTripped(canary.clone()),
+        VirtualTimestamp(1_000),
+        &policy,
+    );
+    let v6_cmd = v6_effects.iter().find_map(|e| match e {
+        CoreEffect::EnqueueEnforcement(c) => Some(&c.action),
+        _ => None,
+    });
+    assert_eq!(
+        v6_cmd,
+        Some(&EnforcementAction::DropCidr {
+            cidr: "2001:db8:abcd:1234::/64".parse().expect("cidr"),
+            ttl_secs: policy.classifier.block_ttl_secs,
+        })
+    );
+
+    // IPv4-mapped IPv6 attacker -> canonicalized IPv4 DropIp (NOT a /64 CIDR).
+    let mapped_ip = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc633, 0x6409));
+    let v4_state = ActorState::new(ActorKey::Ip(mapped_ip));
+    let (_, v4_effects) = evaluate(
+        v4_state,
+        Observation::CanaryTripped(canary),
+        VirtualTimestamp(1_000),
+        &policy,
+    );
+    let v4_cmd = v4_effects.iter().find_map(|e| match e {
+        CoreEffect::EnqueueEnforcement(c) => Some(&c.action),
+        _ => None,
+    });
+    assert_eq!(
+        v4_cmd,
+        Some(&EnforcementAction::DropIp {
+            ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)),
+            ttl_secs: policy.classifier.block_ttl_secs,
+        })
+    );
+}

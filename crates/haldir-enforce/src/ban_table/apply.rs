@@ -3,8 +3,9 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use haldir_core::{ActorKey, EnforcementAction, EnforcementCommand, canonical_ip};
+use ipnet::IpNet;
 
-use super::ops::is_allowlisted;
+use super::ops::{canonicalize_net, is_allowlisted};
 use super::{BanSnapshot, BanVerdict, RuleEntry, WorkloadKey};
 
 const REVOKED_CRED_PRUNE_THRESHOLD: usize = 64;
@@ -14,6 +15,17 @@ fn is_superseded_by_unban(snapshot: &BanSnapshot, canon_ip: IpAddr, created_at_m
         .unbanned_ips
         .get(&canon_ip)
         .is_some_and(|&ts| created_at_ms <= ts)
+}
+
+fn is_cidr_superseded_by_unban(snapshot: &BanSnapshot, canon_cidr: IpNet, created_at_ms: u64) -> bool {
+    snapshot
+        .unbanned_cidrs
+        .get(&canon_cidr)
+        .is_some_and(|&ts| created_at_ms <= ts)
+}
+
+fn is_cidr_fully_allowlisted(allowlist: &[IpNet], canon_cidr: IpNet) -> bool {
+    allowlist.iter().any(|net| net.contains(&canon_cidr))
 }
 
 fn finite_expiry_ms(created_at_ms: u64, ttl_secs: u64) -> u64 {
@@ -49,42 +61,25 @@ fn merge_rule(existing: Option<RuleEntry>, incoming: RuleEntry) -> RuleEntry {
 }
 
 fn make_room_for_new_key<K: Eq + std::hash::Hash + Clone>(
-    map: &mut HashMap<K, RuleEntry>,
-    max_entries: usize,
-    now_ms: u64,
+    map: &mut HashMap<K, RuleEntry>, max_entries: usize, now_ms: u64,
 ) {
-    if map.len() < max_entries {
-        return;
-    }
+    if map.len() < max_entries { return; }
     map.retain(|_, entry| entry.is_active(now_ms));
     while map.len() >= max_entries {
-        let Some(victim) = map
-            .iter()
-            .min_by_key(|(_, entry)| (entry.expires_at_ms, entry.created_at_ms))
-            .map(|(k, _)| k.clone())
-        else {
-            break;
-        };
+        let Some(victim) = map.iter().min_by_key(|(_, e)| (e.expires_at_ms, e.created_at_ms)).map(|(k, _)| k.clone()) else { break };
         map.remove(&victim);
     }
 }
 
 fn upsert_rule<K: Eq + std::hash::Hash + Clone>(
-    map: &mut Arc<HashMap<K, RuleEntry>>,
-    key: K,
-    incoming: RuleEntry,
-    now_ms: u64,
-    max_entries: usize,
+    map: &mut Arc<HashMap<K, RuleEntry>>, key: K, incoming: RuleEntry, now_ms: u64, max_entries: usize,
 ) -> bool {
     let raw_existing = map.get(&key).copied();
     let existing = raw_existing.filter(|entry| entry.is_active(now_ms));
     let merged = merge_rule(existing, incoming);
-    if raw_existing == Some(merged) {
-        return false;
-    }
+    if raw_existing == Some(merged) { return false; }
     let inner = Arc::make_mut(map);
     if existing.is_none() {
-        // Remove stale expired entry for this key if present before enforcing capacity.
         inner.remove(&key);
         make_room_for_new_key(inner, max_entries, now_ms);
     }
@@ -93,14 +88,9 @@ fn upsert_rule<K: Eq + std::hash::Hash + Clone>(
 }
 
 fn remove_if_not_older<K: Eq + std::hash::Hash + Clone>(
-    map: &mut Arc<HashMap<K, RuleEntry>>,
-    key: &K,
-    cmd_created_at_ms: u64,
+    map: &mut Arc<HashMap<K, RuleEntry>>, key: &K, cmd_created_at_ms: u64,
 ) -> bool {
-    if map
-        .get(key)
-        .is_some_and(|existing| cmd_created_at_ms >= existing.created_at_ms)
-    {
+    if map.get(key).is_some_and(|e| cmd_created_at_ms >= e.created_at_ms) {
         Arc::make_mut(map).remove(key);
         return true;
     }
@@ -108,38 +98,24 @@ fn remove_if_not_older<K: Eq + std::hash::Hash + Clone>(
 }
 
 fn upsert_revoked_credential(
-    map: &mut Arc<HashMap<[u8; 32], u64>>,
-    token_hash: [u8; 32],
-    expires_at_ms: u64,
-    now_ms: u64,
-    max_entries: usize,
+    map: &mut Arc<HashMap<[u8; 32], u64>>, token_hash: [u8; 32], expires_at_ms: u64, now_ms: u64, max_entries: usize,
 ) -> bool {
-    if now_ms >= expires_at_ms
-        || map.get(&token_hash).is_some_and(|&existing| existing >= expires_at_ms)
-    {
+    if now_ms >= expires_at_ms || map.get(&token_hash).is_some_and(|&exp| exp >= expires_at_ms) {
         return false;
     }
     let inner = Arc::make_mut(map);
-    if inner.len() >= REVOKED_CRED_PRUNE_THRESHOLD {
-        inner.retain(|_, exp| now_ms < *exp);
-    }
+    if inner.len() >= REVOKED_CRED_PRUNE_THRESHOLD { inner.retain(|_, exp| now_ms < *exp); }
     if !inner.get(&token_hash).is_some_and(|&exp| now_ms < exp) {
         inner.remove(&token_hash);
         if inner.len() >= max_entries {
             inner.retain(|_, exp| now_ms < *exp);
             while inner.len() >= max_entries {
-                let Some(victim) = inner.iter().min_by_key(|(_, exp)| **exp).map(|(k, _)| *k) else {
-                    break;
-                };
+                let Some(victim) = inner.iter().min_by_key(|(_, exp)| **exp).map(|(k, _)| *k) else { break };
                 inner.remove(&victim);
             }
         }
     }
-    let merged = inner
-        .get(&token_hash)
-        .copied()
-        .filter(|&exp| now_ms < exp)
-        .map_or(expires_at_ms, |prev| prev.max(expires_at_ms));
+    let merged = inner.get(&token_hash).copied().filter(|&exp| now_ms < exp).map_or(expires_at_ms, |p| p.max(expires_at_ms));
     inner.insert(token_hash, merged);
     true
 }
@@ -166,6 +142,33 @@ pub(super) fn apply_to_snapshot(
             if now_ms < expires_at_ms {
                 return upsert_rule(
                     &mut snapshot.ip_rules,
+                    canon,
+                    RuleEntry {
+                        verdict: BanVerdict::Drop,
+                        expires_at_ms,
+                        created_at_ms: cmd.created_at_ms,
+                    },
+                    now_ms,
+                    max_entries,
+                );
+            }
+            false
+        }
+        EnforcementAction::DropCidr { cidr, ttl_secs } => {
+            let canon = canonicalize_net(*cidr).trunc();
+            if is_cidr_fully_allowlisted(&snapshot.allowlist, canon)
+                || is_cidr_superseded_by_unban(snapshot, canon, cmd.created_at_ms)
+            {
+                return false;
+            }
+            let effective_ttl = if *ttl_secs > 0 { *ttl_secs } else { cmd.ttl_secs };
+            if effective_ttl == 0 {
+                return remove_if_not_older(&mut snapshot.cidr_rules, &canon, cmd.created_at_ms);
+            }
+            let expires_at_ms = finite_expiry_ms(cmd.created_at_ms, effective_ttl);
+            if now_ms < expires_at_ms {
+                return upsert_rule(
+                    &mut snapshot.cidr_rules,
                     canon,
                     RuleEntry {
                         verdict: BanVerdict::Drop,

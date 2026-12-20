@@ -90,22 +90,31 @@ impl CloudflareListEnforcer {
     }
 
     async fn send_command(&self, cmd: &EnforcementCommand) -> Result<(), EnforceError> {
-        let EnforcementAction::DropIp { ip, ttl_secs } = &cmd.action else {
-            return Ok(());
+        let (target_str, action_ttl) = match &cmd.action {
+            EnforcementAction::DropIp { ip, ttl_secs } => {
+                let canon = canonical_ip(*ip);
+                if is_allowlisted(&self.allowlist.load(), canon) {
+                    return Ok(());
+                }
+                (canon.to_string(), *ttl_secs)
+            }
+            EnforcementAction::DropCidr { cidr, ttl_secs } => {
+                let canon = canonicalize_net(*cidr).trunc();
+                if self.allowlist.load().iter().any(|a| a.contains(&canon)) {
+                    return Ok(());
+                }
+                (canon.to_string(), *ttl_secs)
+            }
+            _ => return Ok(()),
         };
-        let canon = canonical_ip(*ip);
-        let allowlist = self.allowlist.load();
-        if is_allowlisted(&allowlist, canon) {
-            return Ok(());
-        }
 
-        let ttl = effective_ttl_secs(cmd.ttl_secs, Some(*ttl_secs));
+        let ttl = effective_ttl_secs(cmd.ttl_secs, Some(action_ttl));
         if ttl == 0 {
             return Ok(());
         }
         let key_prefix = encode_hex_lower(&cmd.idempotency_key[..8]);
         let payload = serde_json::json!([{
-            "ip": canon.to_string(),
+            "ip": target_str,
             "comment": format!("haldir:{key_prefix} ttl={ttl}s"),
         }]);
         let body = serde_json::to_vec(&payload)?;

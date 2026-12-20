@@ -1,6 +1,6 @@
 ---
 title: Zero-Rule WAF
-description: 'Opt-in pure Sans-IO syntactic and behavioral WAF ([waf]): grammatical SQLi, XSS, and shell lexers with zero regex rulesets, bounded streaming POST inspection, canonicalized exclusions, and tarpit containment.'
+description: 'Opt-in pure Sans-IO syntactic and behavioral WAF ([waf]): grammatical SQLi, XSS, Shell, XML/XXE, SSTI, and NoSQLi lexers with zero regex rulesets, bounded streaming POST & multipart/form-data inspection, canonicalized exclusions, and tarpit containment.'
 head:
   - tag: title
     content: 'Haldir Zero-Rule WAF: syntactic lexers, bounded POST inspection and tarpit mode'
@@ -35,6 +35,9 @@ Every `[waf]` match returns a structured `WafFinding` (`kind`, `fingerprint`, `l
 | **SQLi Tokenizer** (`syntactic_sqli`) | `syntactic_sqli` | Bounded `[SqlTok; 32]` token ring (`MAX_LEXED_TOKENS = 512`) evaluating raw and `'…'` / `"…"` quote-break contexts: `UNION [ALL\|DISTINCT] SELECT`, MySQL conditional comments (`/*!50000...*/`), stacked queries (`; SELECT`/`DROP`/`INSERT`/`UPDATE`/`DELETE`/`EXEC`/`WAITFOR`), time/error functions (`pg_sleep`, `sleep`, `benchmark`, `extractvalue`, `updatexml`, `load_file`, `WAITFOR DELAY`, `INTO OUTFILE`), and boolean tautologies (`' OR 1=1--`, `XOR`). |
 | **XSS Tokenizer** (`syntactic_xss`) | `syntactic_xss` | Structural HTML/JS scanner with `0%` FP on prose/math/JSON: `<script>` and `<iframe>` tags, 60+ DOM `on*=` event handler attributes (`onload`, `onerror`, `onclick`, `onfocus`, `ontoggle`, …), dangerous URI schemes (`javascript:`, `vbscript:`, `data:text/html` even with ASCII control-char smuggling), and JS sink breakouts (`document.cookie`, `window.location`, `fromCharCode(`, `eval(`). |
 | **Shell Lexer** (`syntactic_shell`) | `syntactic_shell` | Structural command-injection detector: `${IFS}` / `$IFS` separator obfuscation, `$(...)` command substitution, backtick `` `...` `` substitution, and chained commands across `;`, `&&`, `||`, `|`, and newlines targeting `/bin/*`, `/usr/bin/*`, `sh`/`bash`, `curl`/`wget`, `nc`/`ncat`/`socat`, `python`/`perl`/`php`, `whoami`/`id`, `cat /etc/...`, `powershell`/`cmd.exe`. |
+| **XML / XXE Detector** (`syntactic_xxe`) | `syntactic_xxe` | Linear-time detection of `<!ENTITY` external/parameter entities (`SYSTEM`/`PUBLIC`), `<!DOCTYPE ... SYSTEM/PUBLIC>` with URI schemes (`file://`, `http://`, `php://`, `expect://`, `gopher://`), and `xi:include href=`, with `0%` FP on normal XML payloads. |
+| **SSTI Detector** (`syntactic_ssti`) | `syntactic_ssti` | Detects Jinja2/Twig/SpEL/Freemarker/ERB execution gadgets (`__class__`, `__mro__`, `T(java.lang.Runtime)`, `freemarker.template.utility.Execute`, `system(`) and tight template arithmetic probes (`{{7*7}}`, `${7*7}`, `#{7*7}`, `<%= 7*7 %>`), while ignoring benign placeholders (`{{username}}`, `${order_id}`). |
+| **NoSQLi Detector** (`syntactic_nosqli`) | `syntactic_nosqli` | Inspects JSON object keys (excluding benign JSON Schema `$schema`/`$id`/`$ref`/`$defs`/`$comment`), URL/form bracket parameters (`user[$ne]`, `filter[$regex]`), and inline JSON values (`{"$gt":""}`) for MongoDB/NoSQL operators (`$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`, `$regex`, `$where`, `$expr`, `$function`, `$accumulator`). |
 | **Protocol Anomalies** (`protocol_anomalies`) | `protocol_anomaly` | High-precision impossible contradictions with `0%` FP on Chrome, Firefox, Safari, Googlebot, `curl`, and APIs: modern `Chrome/1xx` or `Firefox/1xx` claiming `HTTP/1.0` (`proto:modern_browser_http10`), spoofed Chrome HTML requests missing `Accept-Language` with malformed `Host`/control bytes (`proto:spoofed_chrome_headers`), and HTTP Parameter Pollution (`> 64` query params `proto:hpp_param_flood`, or `>= 5` conflicting duplicate non-array params `proto:hpp_duplicate_param`). |
 | **Bounded Rate Guard** (`rate_limit_rpm`) | `adaptive_rate_limit` | Pure Sans-IO 60-second sliding-window per-IP L7 rate guard (`AdaptiveRateGuard`), capped strictly at `MAX_RATE_TRACKED_IPS = 8192` canonical IPs with deterministic stale/oldest eviction (`O(1)` memory bound). Set `rate_limit_rpm = 0` to disable. |
 
@@ -51,6 +54,10 @@ All keys live under `[waf]` in `haldir.toml` (strict `deny_unknown_fields`) and 
 | `syntactic_sqli` | `bool` | `true` | Enable grammatical SQLi tokenizer |
 | `syntactic_xss` | `bool` | `true` | Enable structural HTML/JS XSS tokenizer |
 | `syntactic_shell` | `bool` | `true` | Enable structural shell command-injection lexer |
+| `syntactic_xxe` | `bool` | `true` | Enable XML/XXE external entity and XInclude detector |
+| `syntactic_ssti` | `bool` | `true` | Enable Server-Side Template Injection detector |
+| `syntactic_nosqli` | `bool` | `true` | Enable MongoDB/NoSQL operator injection detector |
+| `inspect_multipart` | `bool` | `true` | Inspect `multipart/form-data` text fields and filenames while skipping binary upload parts |
 | `protocol_anomalies` | `bool` | `true` | Enable HTTP/1.0 browser contradiction, spoofed header, and HPP detector |
 | `inspect_post_body_bytes` | `usize` | `8192` | Bounded prefix (`8 KiB` default, hard cap `65536`; `0` disables write-body inspection) |
 | `rate_limit_rpm` | `u32` | `120` | Sliding-window requests per minute per canonical IP (`0` disables `AdaptiveRateGuard`) |
@@ -63,6 +70,10 @@ mode = "tarpit"                  # "tarpit" | "detect" | "block"
 syntactic_sqli = true
 syntactic_xss = true
 syntactic_shell = true
+syntactic_xxe = true
+syntactic_ssti = true
+syntactic_nosqli = true
+inspect_multipart = true
 protocol_anomalies = true
 inspect_post_body_bytes = 8192   # hard max: 65536 (0 disables body inspection)
 rate_limit_rpm = 120             # 0 disables AdaptiveRateGuard (capped at 8192 tracked IPs)
@@ -79,8 +90,9 @@ In `inline` proxy mode, Haldir inspects query parameters (up to `64`), headers (
 2. **Byte-for-byte preservation on bodies `> 8 KiB`:** When a request is clean (or in `mode = "detect"` / `shadow_mode = true`), Haldir chains the peeked `Bytes` prefix directly in front of the unread `BodyDataStream` so multi-chunk bodies larger than `inspect_post_body_bytes` reach your upstream server byte-for-byte intact.
 3. **Structured decoding & binary MIME bypass:**
    - `application/x-www-form-urlencoded`: splits up to `64` form fields and decodes `+` as space on pass 1.
-   - `application/json` and `*+json`: iteratively walks JSON string leaves (capped at `2048` nodes) so structural JSON punctuation never causes false positives; falls back to raw prefix inspection if JSON is truncated/malformed.
-   - **Binary skips:** bypasses body peeking completely for `image/*` (except SVG), `video/*`, `audio/*`, `font/*`, `application/octet-stream`, `multipart/form-data`, `application/pdf`, `application/zip`, and `application/gzip`.
+   - `application/json` and `*+json`: iteratively walks JSON keys and string leaves (capped at `2048` nodes) for SQLi/XSS/Shell/SSTI/NoSQLi without false-positiving on JSON Schema keywords; falls back to raw prefix inspection if JSON is truncated/malformed.
+   - `multipart/form-data` (`waf.inspect_multipart = true`): parses bounded parts inside the peeked prefix, inspecting form field names, `filename="..."` attributes, and text/JSON/XML part bodies while skipping binary file uploads (`image/*`, `video/*`, `audio/*`, `application/octet-stream`, `application/pdf`, `application/zip`, `application/gzip`).
+   - **Binary skips:** bypasses body peeking completely for pure binary request bodies (`image/*` except SVG, `video/*`, `audio/*`, `font/*`, `application/octet-stream`, `application/pdf`, `application/zip`, and `application/gzip`).
 
 In `forward_auth` (`/_haldir/check`) and `standalone` modes, `[waf]` runs the same syntactic lexers, protocol anomaly checks, and `AdaptiveRateGuard` over URI query parameters, headers, and HTTP version with zero body buffering.
 

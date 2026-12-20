@@ -216,7 +216,7 @@ pub fn build_forensic_report(store: &SqliteStore, sqlite_label: &str, opts: &Rep
         tarpit_requests_absorbed, credentials_revoked: revoked_ids.len().saturating_add(revoked_untagged), waf_bridge_events,
         exploit_trap_events, active_enforcements, canaries_active: counts.canaries_active,
         canaries_revoked: counts.canaries_total.saturating_sub(counts.canaries_active), outbox_pending: counts.outbox_pending,
-        outbox_delivered: counts.outbox_delivered, outbox_dead_letter: counts.outbox_dead_letter, defender_llm_calls: 0,
+        outbox_delivered: counts.outbox_delivered, outbox_dead_letter: counts.outbox_dead_letter, defender_llm_calls: counts.llm_calls,
         estimated_attacker_time_wasted_secs: (tarpit_requests_absorbed as u64).saturating_mul(CONSERVATIVE_TARPIT_SECS_PER_HOP), shadow_events,
         coordinated_campaigns: coordinated_campaigns.len(),
     };
@@ -249,6 +249,7 @@ fn canonical_actor(actor: &ActorKey) -> ActorKey {
 fn enforcement_matches_actor(cmd: &EnforcementCommand, actor: &ActorKey, canaries: &HashSet<CanaryId>) -> bool {
     match &cmd.action {
         EnforcementAction::DropIp { ip, .. } => actor.ip() == Some(canonical_ip(*ip)),
+        EnforcementAction::DropCidr { cidr, .. } => actor.ip().is_some_and(|ip| cidr.contains(&canonical_ip(ip))),
         EnforcementAction::TarpitIp { actor: t, .. } => { let t = canonical_actor(t); t == *actor || matches!(t, ActorKey::Ip(ip) if actor.ip() == Some(ip)) }
         EnforcementAction::RevokeCredential { canary_id, .. } => canaries.contains(canary_id),
         EnforcementAction::IsolateWorkload { namespace, pod, .. } => matches!(actor, ActorKey::Workload { namespace: ns, pod: p, .. } if ns == namespace && p == pod),
@@ -259,6 +260,7 @@ fn enforcement_matches_actor(cmd: &EnforcementCommand, actor: &ActorKey, canarie
 fn enforcement_matches_filter(cmd: &EnforcementCommand, needle: &str, matched: &HashSet<CanaryId>) -> bool {
     match &cmd.action {
         EnforcementAction::DropIp { ip, .. } => canonical_ip(*ip).to_string().to_ascii_lowercase().contains(needle),
+        EnforcementAction::DropCidr { cidr, .. } => cidr.trunc().to_string().to_ascii_lowercase().contains(needle),
         EnforcementAction::TarpitIp { actor, .. } => format_actor(actor).to_ascii_lowercase().contains(needle),
         EnforcementAction::RevokeCredential { canary_id, .. } => matched.contains(canary_id) || encode_hex(&canary_id.0).contains(needle),
         EnforcementAction::IsolateWorkload { namespace, pod, .. } => format!("pod:{namespace}/{pod}").to_ascii_lowercase().contains(needle),

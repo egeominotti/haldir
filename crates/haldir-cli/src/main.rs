@@ -1,24 +1,23 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
-use std::fs;
-use std::net::IpAddr;
-use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
 use haldir_cli::init::run_init_with_profile;
+use haldir_cli::ops_dispatch::{
+    dispatch_bans, dispatch_doctor, dispatch_emit_bait, dispatch_eval, dispatch_reload,
+    dispatch_sim, dispatch_status, dispatch_unban, dispatch_update, load_config_file,
+};
 use haldir_cli::report::{ReportOptions, run_report};
 use haldir_cli::top::{TopOptions, run_top};
 use haldir_cli::{
-    BaitFormat, BansAction, CanaryAction, Cli, CliError, Commands, HaldirRuntime, RuntimeOptions,
-    apply_runtime_sandbox, emit_bait, format_bans_table, format_canaries_table,
-    format_check_output, format_dead_letters_table, generate_canary, init_tracing, list_bans_cmd,
-    list_canaries_at, list_dead_letters_cmd, load_secrets_for_config, plant_canaries,
-    requeue_dead_letters_cmd, resolve_sqlite_path_for_config, revoke_canary, run_check_dry_run,
-    run_until_shutdown_with_reload, test_alert_cmd, unban_ip_cmd,
+    BaitFormat, CanaryAction, Cli, CliError, Commands, HaldirRuntime, RuntimeOptions,
+    UpdateOptions, apply_runtime_sandbox, format_canaries_table, format_check_output,
+    generate_canary, init_tracing, list_canaries_at, load_secrets_for_config, plant_canaries,
+    resolve_sqlite_path_for_config, revoke_canary, run_check_dry_run_with_body,
+    run_until_shutdown_with_reload, test_alert_cmd,
 };
-use haldir_core::{DeploymentMode, HaldirConfig};
-use haldir_sim::{ChaosConfig, SimConfig, run_honeyval_benchmark, run_multi_seed, run_simulation};
+use haldir_core::DeploymentMode;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -43,17 +42,12 @@ fn run_with_runtime<T, F: std::future::Future<Output = Result<T, CliError>>>(
 
 fn dispatch(cli: Cli) -> Result<(), CliError> {
     match cli.command {
-        Commands::Init {
-            output,
-            data_dir,
-            force,
-            profile,
-        } => {
+        Commands::Init { output, data_dir, force, profile } => {
             let _ = run_init_with_profile(&output, &data_dir, force, profile)?;
             Ok(())
         }
         Commands::ValidateConfig { config } => {
-            let cfg = load_config(&config)?;
+            let cfg = load_config_file(&config)?;
             println!(
                 "valid config: mode={:?} shadow_mode={} http={} ssh={} tetragon={}",
                 cfg.mode, cfg.shadow_mode, cfg.http.enabled, cfg.ssh.enabled, cfg.tetragon.enabled
@@ -61,7 +55,7 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             Ok(())
         }
         Commands::Run { config, quiet } => {
-            let cfg = load_config(&config)?;
+            let cfg = load_config_file(&config)?;
             init_tracing(&cfg.observability)?;
             let secrets = load_secrets_for_config(&cfg)?;
             // Enforce Linux Landlock while single-threaded BEFORE spawning Tokio workers so
@@ -71,10 +65,7 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
                 let runtime = HaldirRuntime::start(
                     cfg,
                     secrets,
-                    RuntimeOptions {
-                        quiet,
-                        install_metrics: true,
-                    },
+                    RuntimeOptions { quiet, install_metrics: true },
                 )
                 .await?
                 .with_config_path(&config);
@@ -84,72 +75,40 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
         }
         Commands::Canary { action } => match action {
             CanaryAction::Generate { kind, config, pubkey } => {
-                let out = generate_canary(kind, &load_config(&config)?, pubkey.as_deref())?;
+                let out = generate_canary(kind, &load_config_file(&config)?, pubkey.as_deref())?;
                 println!("{}", serde_json::to_string_pretty(&out)?);
                 Ok(())
             }
             CanaryAction::Revoke { id, config } => {
-                let out = revoke_canary(&id, &load_config(&config)?)?;
+                let out = revoke_canary(&id, &load_config_file(&config)?)?;
                 println!("{}", serde_json::to_string_pretty(&out)?);
                 Ok(())
             }
             CanaryAction::List { config, json } => {
-                let rows = list_canaries_at(&resolve_sqlite_path_for_config(&config, &load_config(&config)?))?;
+                let path = resolve_sqlite_path_for_config(&config, &load_config_file(&config)?);
+                let rows = list_canaries_at(&path)?;
                 if json { println!("{}", serde_json::to_string_pretty(&rows)?); } else { print!("{}", format_canaries_table(&rows)); }
                 Ok(())
             }
             CanaryAction::Plant { config, dir, tetragon_out, force } => {
-                let out = plant_canaries(&config, &load_config(&config)?, &dir, tetragon_out.as_deref(), force)?;
+                let out = plant_canaries(&config, &load_config_file(&config)?, &dir, tetragon_out.as_deref(), force)?;
                 println!("{}", serde_json::to_string_pretty(&out)?);
                 Ok(())
             }
         },
-        Commands::Sim {
-            seeds,
-            ticks,
-            seed,
-            mode,
-        } => run_sim_command(seeds, ticks, seed, mode.map(DeploymentMode::from)),
-        Commands::Eval { seed } => {
-            let report = run_honeyval_benchmark(seed).map_err(|err| CliError::Sim(err.to_string()))?;
-            println!("{report}");
-            Ok(())
+        Commands::Sim { seeds, ticks, seed, mode } => {
+            dispatch_sim(seeds, ticks, seed, mode.map(DeploymentMode::from))
         }
-        Commands::Top {
-            config,
-            metrics_url,
-            sqlite_path,
-            interval_ms,
-            once,
-            demo,
-            demo_steps,
-        } => run_with_runtime(run_top(TopOptions {
-            config_path: config,
-            metrics_url,
-            sqlite_path,
-            interval_ms,
-            once,
-            demo,
-            demo_steps,
-        })),
-        Commands::Report {
-            config,
-            sqlite_path,
-            actor,
-            format,
-            since_hours,
-            limit,
-            output,
-        } => {
+        Commands::Eval { seed } => dispatch_eval(seed),
+        Commands::Top { config, metrics_url, sqlite_path, interval_ms, once, demo, demo_steps } => {
+            run_with_runtime(run_top(TopOptions {
+                config_path: config, metrics_url, sqlite_path, interval_ms, once, demo, demo_steps,
+            }))
+        }
+        Commands::Report { config, sqlite_path, actor, format, since_hours, limit, output } => {
             let output_path = output.clone();
             let rendered = run_report(ReportOptions {
-                config_path: config,
-                sqlite_path,
-                actor_filter: actor,
-                format,
-                since_hours,
-                limit,
-                output,
+                config_path: config, sqlite_path, actor_filter: actor, format, since_hours, limit, output,
             })?;
             match output_path {
                 Some(path) => println!("wrote forensic report to {}", path.display()),
@@ -158,30 +117,32 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             Ok(())
         }
         Commands::Bans { action } => run_with_runtime(dispatch_bans(action)),
-        Commands::Unban { ip, config, json } => run_with_runtime(dispatch_unban(&config, ip, json)),
-        Commands::Check {
-            config,
-            uri,
-            headers,
-            ip,
-            json,
-        } => {
-            let cfg = load_config(&config)?;
-            let out = run_check_dry_run(&config, &cfg, &uri, &headers, ip)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
-            } else {
-                print!("{}", format_check_output(&out));
-            }
+        Commands::Unban { target, config, json } => {
+            run_with_runtime(dispatch_unban(&config, &target, json))
+        }
+        Commands::Check { config, method, uri, headers, body, ip, json } => {
+            let cfg = load_config_file(&config)?;
+            let out = run_check_dry_run_with_body(&config, &cfg, &method, &uri, &headers, body.as_deref().map(str::as_bytes), ip)?;
+            if json { println!("{}", serde_json::to_string_pretty(&out)?); } else { print!("{}", format_check_output(&out)); }
             Ok(())
         }
+        Commands::Update {
+            version, check, rollback, offline_dir, libc, base_url, target_bin, restart_systemd,
+            dry_run, force, json,
+        } => run_with_runtime(dispatch_update(
+            UpdateOptions {
+                version, check_only: check, rollback, offline_dir, libc, base_url, target_bin,
+                restart_systemd, dry_run, force,
+            },
+            json,
+        )),
+        Commands::Doctor { config, json } => run_with_runtime(dispatch_doctor(config.as_deref(), json)),
+        Commands::Status { config, json } => run_with_runtime(dispatch_status(config.as_deref(), json)),
+        Commands::Reload { config, pid, json } => run_with_runtime(dispatch_reload(config.as_deref(), pid, json)),
         Commands::TestAlert { config } => {
-            let cfg = load_config(&config)?;
+            let cfg = load_config_file(&config)?;
             let out = run_with_runtime(test_alert_cmd(&cfg))?;
-            println!(
-                "alert delivered (HTTP {}, format={})",
-                out.http_status, out.format
-            );
+            println!("alert delivered (HTTP {}, format={})", out.http_status, out.format);
             Ok(())
         }
         Commands::EmitWpPlugin { config, output } => {
@@ -191,97 +152,4 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             dispatch_emit_bait(&config, format, output.as_deref())
         }
     }
-}
-
-fn dispatch_emit_bait(config: &Path, format: BaitFormat, output: Option<&Path>) -> Result<(), CliError> {
-    let cfg = load_config(config)?;
-    let snippet = emit_bait(config, &cfg, format, output)?;
-    match output {
-        Some(path) => println!("wrote {format:?} canary bait snippet to {}", path.display()),
-        None => print!("{snippet}"),
-    }
-    Ok(())
-}
-
-async fn dispatch_bans(action: BansAction) -> Result<(), CliError> {
-    match action {
-        BansAction::List { config, json } => {
-            let out = list_bans_cmd(&config, &load_config(&config)?).await?;
-            if json { println!("{}", serde_json::to_string_pretty(&out)?); } else { print!("{}", format_bans_table(&out)); }
-            Ok(())
-        }
-        BansAction::Unban { ip, config, json } => dispatch_unban(&config, ip, json).await,
-        BansAction::DeadLetters { config, limit, json } => {
-            let rows = list_dead_letters_cmd(&config, &load_config(&config)?, limit)?;
-            if json { println!("{}", serde_json::to_string_pretty(&rows)?); } else { print!("{}", format_dead_letters_table(&rows)); }
-            Ok(())
-        }
-        BansAction::RequeueDeadLetters { config } => {
-            let out = requeue_dead_letters_cmd(&config, &load_config(&config)?)?;
-            println!("requeued {} dead-letter outbox row(s)", out.requeued);
-            Ok(())
-        }
-    }
-}
-
-async fn dispatch_unban(config: &Path, ip: IpAddr, json: bool) -> Result<(), CliError> {
-    let cfg = load_config(config)?;
-    let out = unban_ip_cmd(config, &cfg, ip).await?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&out)?);
-    } else {
-        println!(
-            "unbanned {} (memory_removed={}, storage_removed={}, live_daemon_notified={})",
-            out.ip, out.memory_removed, out.storage_removed, out.live_daemon_notified
-        );
-    }
-    Ok(())
-}
-
-fn load_config(path: &Path) -> Result<HaldirConfig, CliError> {
-    let text = fs::read_to_string(path).map_err(|err| CliError::io(path, err))?;
-    HaldirConfig::from_toml(&text).map_err(|err| CliError::Config(err.to_string()))
-}
-
-fn run_sim_command(
-    seeds: u64,
-    ticks: u64,
-    start_seed: u64,
-    mode_override: Option<DeploymentMode>,
-) -> Result<(), CliError> {
-    match mode_override {
-        None => {
-            let summary = run_multi_seed(start_seed, seeds, ticks)
-                .map_err(|err| CliError::Sim(err.to_string()))?;
-            println!("{}", serde_json::to_string_pretty(&summary)?);
-        }
-        Some(mode) => {
-            let mut events = 0u64;
-            let mut delivered = 0u64;
-            let mut restarts = 0u64;
-            for offset in 0..seeds {
-                let report = run_simulation(SimConfig {
-                    seed: start_seed.saturating_add(offset),
-                    ticks,
-                    mode,
-                    chaos: ChaosConfig::default(),
-                })
-                .map_err(|err| CliError::Sim(err.to_string()))?;
-                events = events.saturating_add(report.events_processed);
-                delivered = delivered.saturating_add(report.outbox_delivered);
-                restarts = restarts.saturating_add(report.restarts);
-            }
-            let out = serde_json::json!({
-                "start_seed": start_seed,
-                "seeds_run": seeds,
-                "ticks_per_seed": ticks,
-                "mode": mode,
-                "total_events": events,
-                "total_restarts": restarts,
-                "total_outbox_delivered": delivered,
-            });
-            println!("{}", serde_json::to_string_pretty(&out)?);
-        }
-    }
-    Ok(())
 }

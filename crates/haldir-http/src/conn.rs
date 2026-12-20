@@ -4,12 +4,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use axum::Router;
 use haldir_core::{ActorKey, canonical_ip};
 use haldir_enforce::BanVerdict;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto as hyper_auto;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
@@ -34,13 +36,14 @@ pub(crate) struct AcceptOptions {
     pub(crate) header_read_timeout: Duration,
     pub(crate) max_connections: usize,
     pub(crate) max_connections_per_ip: Option<usize>,
+    pub(crate) enable_http2: bool,
 }
 
 pub(crate) async fn accept_loop(
     listener: TcpListener,
     router: Router,
     state: HttpState,
-    tls_acceptor: Option<TlsAcceptor>,
+    tls_acceptor: Option<Arc<ArcSwap<Option<TlsAcceptor>>>>,
     opts: AcceptOptions,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), HttpError> {
@@ -139,7 +142,7 @@ async fn handle_connection(
     remote_addr: SocketAddr,
     router: Router,
     state: HttpState,
-    tls_acceptor: Option<TlsAcceptor>,
+    tls_acceptor: Option<Arc<ArcSwap<Option<TlsAcceptor>>>>,
     per_ip_limiter: Arc<PerIpConnLimiter>,
     opts: AcceptOptions,
 ) {
@@ -198,7 +201,8 @@ async fn handle_connection(
         proxy_v2_ip,
     };
     let io = PrefixedIo::new(leftover, stream);
-    if let Some(acceptor) = tls_acceptor {
+    let active_tls = tls_acceptor.as_ref().and_then(|slot| (**slot.load()).clone());
+    if let Some(acceptor) = active_tls {
         let tls_stream = match tokio::time::timeout(opts.tls_handshake_timeout, acceptor.accept(io)).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(err)) => {
@@ -212,23 +216,9 @@ async fn handle_connection(
                 return;
             }
         };
-        serve_http1(
-            TokioIo::new(tls_stream),
-            tcp_peer,
-            peer_info,
-            router,
-            opts.header_read_timeout,
-        )
-        .await;
+        serve_http_conn(TokioIo::new(tls_stream), tcp_peer, peer_info, router, opts).await;
     } else {
-        serve_http1(
-            TokioIo::new(io),
-            tcp_peer,
-            peer_info,
-            router,
-            opts.header_read_timeout,
-        )
-        .await;
+        serve_http_conn(TokioIo::new(io), tcp_peer, peer_info, router, opts).await;
     }
 }
 
@@ -254,27 +244,40 @@ impl hyper::service::Service<hyper::Request<Incoming>> for PeerInjectService {
     }
 }
 
-async fn serve_http1<I>(
+async fn serve_http_conn<I>(
     io: I,
     tcp_peer: std::net::IpAddr,
     peer_info: PeerInfo,
     router: Router,
-    header_read_timeout: Duration,
+    opts: AcceptOptions,
 ) where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
     let fallback = router.clone();
-    let svc = PeerInjectService {
-        router: RefCell::new(router),
-        fallback,
-        peer_info,
-    };
+    let svc = PeerInjectService { router: RefCell::new(router), fallback, peer_info };
 
-    if let Err(err) = http1::Builder::new()
+    if opts.enable_http2 {
+        let mut builder = hyper_auto::Builder::new(TokioExecutor::new());
+        builder
+            .http1()
+            .timer(TokioTimer::new())
+            .header_read_timeout(opts.header_read_timeout)
+            .keep_alive(true);
+        builder
+            .http2()
+            .timer(TokioTimer::new())
+            .max_concurrent_streams(128)
+            .keep_alive_interval(Some(Duration::from_secs(20)))
+            .keep_alive_timeout(Duration::from_secs(10));
+        if let Err(err) = builder.serve_connection_with_upgrades(io, svc).await {
+            debug!(peer = %tcp_peer, error = %err, "HTTP/1+2 connection closed with error");
+        }
+    } else if let Err(err) = http1::Builder::new()
         .timer(TokioTimer::new())
-        .header_read_timeout(header_read_timeout)
+        .header_read_timeout(opts.header_read_timeout)
         .keep_alive(true)
         .serve_connection(io, svc)
+        .with_upgrades()
         .await
     {
         debug!(peer = %tcp_peer, error = %err, "HTTP/1 connection closed with error");

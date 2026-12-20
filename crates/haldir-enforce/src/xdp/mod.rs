@@ -17,11 +17,14 @@ mod linux_maps;
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 pub use linux_ebpf::EbpfXdpEnforcer;
 
-/// Typed BPF map key matching `haldir-ebpf` (`u32` network byte order or `Ipv6Key`).
+/// Typed BPF map key matching `haldir-ebpf` exact (`BLOCKLIST_V4/V6`) and CIDR
+/// (`BLOCKLIST_CIDR_V4/V6`) maps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XdpMapKey {
     V4(u32),
     V6(Ipv6Key),
+    CidrV4 { prefix_len: u32, octets: [u8; 4] },
+    CidrV6 { prefix_len: u32, key: Ipv6Key },
 }
 
 /// Single key/value write targeting `BLOCKLIST_V4` or `BLOCKLIST_V6`.
@@ -129,6 +132,10 @@ pub fn plan_xdp_update(
     allowlist: &[IpNet],
     now_ns: u64,
 ) -> Option<XdpMapUpdate> {
+    if let EnforcementAction::DropCidr { cidr, ttl_secs } = &cmd.action {
+        return plan_xdp_cidr_update(*cidr, *ttl_secs, cmd.ttl_secs, allowlist, now_ns);
+    }
+
     let (ip, action_ttl, action_code) = match &cmd.action {
         EnforcementAction::DropIp { ip, ttl_secs } => {
             (canonical_ip(*ip), *ttl_secs, ACTION_DROP)
@@ -137,7 +144,8 @@ pub fn plan_xdp_update(
             let ip = actor.ip()?;
             (canonical_ip(ip), *ttl_secs, ACTION_PASS_TO_TARPIT)
         }
-        EnforcementAction::RevokeCredential { .. }
+        EnforcementAction::DropCidr { .. }
+        | EnforcementAction::RevokeCredential { .. }
         | EnforcementAction::IsolateWorkload { .. }
         | EnforcementAction::AuditOnly { .. } => return None,
     };
@@ -180,6 +188,53 @@ pub fn plan_xdp_update(
                 key: XdpMapKey::V6(Ipv6Key {
                     octets: v6.octets(),
                 }),
+                entry,
+            },
+            mapped_v6: None,
+        }),
+    }
+}
+
+fn plan_xdp_cidr_update(
+    cidr: IpNet,
+    action_ttl: u64,
+    cmd_ttl: u64,
+    allowlist: &[IpNet],
+    now_ns: u64,
+) -> Option<XdpMapUpdate> {
+    let canon = canonicalize_net(cidr).trunc();
+    if allowlist.iter().any(|&net| canonicalize_net(net).contains(&canon)) {
+        return None;
+    }
+    let effective_ttl = if action_ttl > 0 { action_ttl } else { cmd_ttl };
+    if effective_ttl == 0 {
+        return None;
+    }
+    let expires_ns = now_ns.saturating_add(effective_ttl.saturating_mul(1_000_000_000));
+    let entry = BlockEntry::new(ACTION_DROP, expires_ns);
+    match canon {
+        IpNet::V4(v4) => {
+            let prefix_len = u32::from(v4.prefix_len());
+            let net_addr = v4.network();
+            let primary = XdpMapWrite {
+                key: XdpMapKey::CidrV4 { prefix_len, octets: net_addr.octets() },
+                entry,
+            };
+            let mapped_v6 = XdpMapWrite {
+                key: XdpMapKey::CidrV6 {
+                    prefix_len: 96 + prefix_len,
+                    key: Ipv6Key { octets: net_addr.to_ipv6_mapped().octets() },
+                },
+                entry,
+            };
+            Some(XdpMapUpdate { primary, mapped_v6: Some(mapped_v6) })
+        }
+        IpNet::V6(v6) => Some(XdpMapUpdate {
+            primary: XdpMapWrite {
+                key: XdpMapKey::CidrV6 {
+                    prefix_len: u32::from(v6.prefix_len()),
+                    key: Ipv6Key { octets: v6.network().octets() },
+                },
                 entry,
             },
             mapped_v6: None,

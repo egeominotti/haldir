@@ -5,6 +5,7 @@ use haldir_core::{
     ActorKey, ActorState, AuditRecord, CanaryId, CanaryTripRecord, EnforcementCommand,
     RegisteredCanary, VfsDelta,
 };
+use ipnet::IpNet;
 use tokio::sync::oneshot;
 
 use super::{
@@ -65,6 +66,17 @@ pub(super) enum StoreMsg {
     UnbanIp {
         ip: IpAddr,
         reply: Reply<usize>,
+    },
+    UnbanCidr {
+        cidr: IpNet,
+        reply: Reply<usize>,
+    },
+    RecordLlmCall {
+        timestamp_ms: u64,
+        surface: String,
+        tier: String,
+        tokens: u32,
+        reply: Reply<()>,
     },
     ListDeadLetterOutbox {
         limit: usize,

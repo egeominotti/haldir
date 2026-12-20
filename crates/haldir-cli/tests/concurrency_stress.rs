@@ -747,7 +747,7 @@ fn forensic_report_counts_zero_rule_waf_events() {
 }
 
 #[tokio::test]
-async fn reload_config_reports_decoy_services_and_policy_drift_when_enabled() {
+async fn reload_config_live_reloads_policy_across_subsystems_and_flags_structural_changes() {
     use haldir_core::DecoyServicesConfig;
 
     let dir = TempDir::new().expect("tempdir");
@@ -759,6 +759,7 @@ async fn reload_config_reports_decoy_services_and_policy_drift_when_enabled() {
             redis_listen_addr: Some("127.0.0.1:0".to_owned()),
             mysql_listen_addr: None,
             elasticsearch_listen_addr: None,
+            postgres_listen_addr: Some("127.0.0.1:0".to_owned()),
             max_connections: 16,
             max_connections_per_ip: 4,
             idle_timeout_secs: 5,
@@ -787,28 +788,28 @@ async fn reload_config_reports_decoy_services_and_policy_drift_when_enabled() {
     .await
     .expect("start runtime with decoy_services");
 
-    let mut next_cfg = cfg;
-    next_cfg.decoy_services.max_connections = 32;
-    next_cfg.allowlist_cidrs = vec!["10.20.0.0/16".parse().expect("new cidr")];
-    next_cfg.shadow_mode = true;
-
-    let summary = runtime
-        .reload_config(next_cfg, make_secrets())
+    let mut live_cfg = cfg.clone();
+    live_cfg.allowlist_cidrs = vec!["10.20.0.0/16".parse().expect("new cidr")];
+    live_cfg.shadow_mode = true;
+    let live_summary = runtime
+        .reload_config(live_cfg.clone(), make_secrets())
         .await
-        .expect("reload config");
+        .expect("live reload config");
+    assert!(
+        live_summary.restart_required.is_empty(),
+        "allowlist/shadow should hot-reload without restart across decoy_services: {:?}",
+        live_summary.restart_required
+    );
+
+    let mut structural_cfg = live_cfg;
+    structural_cfg.decoy_services.max_connections = 32;
+    let summary = runtime
+        .reload_config(structural_cfg, make_secrets())
+        .await
+        .expect("structural reload config");
     assert!(
         summary.restart_required.contains(&"decoy_services"),
-        "missing decoy_services in {:?}",
-        summary.restart_required
-    );
-    assert!(
-        summary.restart_required.contains(&"allowlist_cidrs (ssh/tetragon/decoy_services)"),
-        "missing allowlist drift warning in {:?}",
-        summary.restart_required
-    );
-    assert!(
-        summary.restart_required.contains(&"shadow_mode (ssh/tetragon/decoy_services)"),
-        "missing shadow_mode drift warning in {:?}",
+        "missing decoy_services structural warning in {:?}",
         summary.restart_required
     );
 

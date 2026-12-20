@@ -262,7 +262,7 @@ fn precreate_private_db_file(path: &Path) -> Result<(), StorageError> {
 #[cfg(unix)]
 fn tighten_sqlite_file_permissions(path: &Path) -> Result<(), StorageError> {
     use std::io::ErrorKind::NotFound;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
 
     if is_memory_sqlite_path(path) {
         return Ok(());
@@ -275,19 +275,20 @@ fn tighten_sqlite_file_permissions(path: &Path) -> Result<(), StorageError> {
             Err(e) if e.kind() == NotFound => continue,
             Err(e) => return Err(StorageError::Io(e)),
         };
-        let mut valid = !path_meta.file_type().is_symlink() && path_meta.is_file();
-        if valid {
-            match std::fs::File::open(candidate) {
-                Ok(f) => {
-                    let fd = f.metadata()?;
-                    valid = fd.is_file() && fd.dev() == path_meta.dev() && fd.ino() == path_meta.ino();
-                    if valid { f.set_permissions(perms.clone())?; }
-                }
+        if path_meta.file_type().is_symlink() || !path_meta.is_file() {
+            if is_primary { return Err(symlink_storage_error()); }
+            continue;
+        }
+        // CRITICAL POSIX INVARIANT: never open()+close() an open SQLite DB/WAL/SHM file here;
+        // POSIX fcntl(F_SETLK) drops ALL locks on that inode on close(), letting CLI readers
+        // unlink -wal/-shm out from under a live daemon. Use chmod(2) only when mode != 0600.
+        if path_meta.permissions().mode() & 0o777 != 0o600 {
+            match std::fs::set_permissions(candidate, perms.clone()) {
+                Ok(()) => {}
                 Err(e) if e.kind() == NotFound => continue,
                 Err(e) => return Err(StorageError::Io(e)),
             }
         }
-        if !valid && is_primary { return Err(symlink_storage_error()); }
     }
     Ok(())
 }

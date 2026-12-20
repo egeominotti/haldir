@@ -5,16 +5,17 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
-use aya::maps::lpm_trie::LpmTrie;
-use aya::maps::{HashMap, MapData};
+use aya::maps::lpm_trie::{Key as LpmKey, LpmTrie};
+use aya::maps::{HashMap, MapData, PerCpuArray};
 use haldir_core::EnforcementCommand;
-use haldir_ebpf_common::{BlockEntry, Ipv6Key};
-use ipnet::IpNet;
+use haldir_ebpf_common::{BlockEntry, Ipv6Key, XdpStats};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use tracing::warn;
 
-use super::linux_loader::load_and_attach_xdp;
+use super::linux_loader::load_and_attach_xdp_many;
 use super::linux_maps::{
-    monotonic_clock_ns, open_hash_map, open_lpm_trie, purge_allowlisted_blocklist_entries,
+    monotonic_clock_ns, open_hash_map, open_lpm_trie, open_per_cpu_array,
+    purge_allowlisted_blocklist_entries, purge_allowlisted_cidr_blocklist, read_xdp_stats_map,
     reconcile_allowlist_maps,
 };
 use super::{XdpMapKey, plan_xdp_update};
@@ -23,13 +24,15 @@ use crate::{EnforceError, Enforcer};
 
 /// Linux XDP enforcement driver syncing pinned BPF maps under `/sys/fs/bpf/haldir`.
 ///
-/// When loaded via [`EbpfXdpEnforcer::open_or_load`] with `program_path` + `interface`,
-/// owns the live `aya::Ebpf` handle so the attached XDP program stays active for the
-/// lifetime of Haldir and detaches cleanly on shutdown.
+/// Supports multi-NIC XDP attachment, exact IP + CIDR `LpmTrie` blocklists, allowlist
+/// precedence reconciliation, and lock-free per-CPU packet telemetry via `XDP_STATS`.
 pub struct EbpfXdpEnforcer {
     _ebpf: Option<Mutex<aya::Ebpf>>,
     blocklist_v4: Arc<Mutex<HashMap<MapData, u32, BlockEntry>>>,
     blocklist_v6: Arc<Mutex<HashMap<MapData, Ipv6Key, BlockEntry>>>,
+    cidr_v4: Arc<Mutex<Option<LpmTrie<MapData, [u8; 4], BlockEntry>>>>,
+    cidr_v6: Arc<Mutex<Option<LpmTrie<MapData, Ipv6Key, BlockEntry>>>>,
+    xdp_stats: Option<Mutex<PerCpuArray<MapData, XdpStats>>>,
     allowlist_v4: Mutex<LpmTrie<MapData, [u8; 4], u8>>,
     allowlist_v6: Mutex<LpmTrie<MapData, Ipv6Key, u8>>,
     allowlist: Arc<ArcSwap<Vec<IpNet>>>,
@@ -60,15 +63,27 @@ impl EbpfXdpEnforcer {
         interface: Option<&str>,
         allowlist: Vec<IpNet>,
     ) -> Result<Self, EnforceError> {
+        let interfaces: Vec<String> = interface.map(|i| vec![i.to_owned()]).unwrap_or_default();
+        Self::open_or_load_many(pin_path, program_path, &interfaces, allowlist)
+    }
+
+    /// Loads and attaches `haldir_xdp` from `program_path` onto all `interfaces` when configured
+    /// (pinning maps under `pin_path`), then opens/reconciles pinned maps, CIDR maps, and stats.
+    pub fn open_or_load_many(
+        pin_path: impl AsRef<Path>,
+        program_path: Option<&Path>,
+        interfaces: &[String],
+        allowlist: Vec<IpNet>,
+    ) -> Result<Self, EnforceError> {
         let root = pin_path.as_ref();
-        let attached = match (program_path, interface) {
-            (Some(prog), Some(iface)) => {
-                let (ebpf, _mode) = load_and_attach_xdp(root, prog, iface)?;
+        let attached = match (program_path, interfaces.is_empty()) {
+            (Some(prog), false) => {
+                let (ebpf, _modes) = load_and_attach_xdp_many(root, prog, interfaces)?;
                 Some(Mutex::new(ebpf))
             }
-            (Some(_), None) => {
+            (Some(_), true) => {
                 return Err(EnforceError::Ebpf(
-                    "enforce.ebpf_interface must be set when enforce.ebpf_program_path is configured"
+                    "at least one interface (ebpf_interface/ebpf_interfaces) is required when enforce.ebpf_program_path is configured"
                         .to_owned(),
                 ));
             }
@@ -92,14 +107,23 @@ impl EbpfXdpEnforcer {
         let mut blocklist_v6 = open_hash_map::<Ipv6Key, BlockEntry>(root, "BLOCKLIST_V6")?;
         let mut allowlist_v4 = open_lpm_trie::<[u8; 4], u8>(root, "ALLOWLIST_V4")?;
         let mut allowlist_v6 = open_lpm_trie::<Ipv6Key, u8>(root, "ALLOWLIST_V6")?;
+        let mut cidr_v4 = open_lpm_trie::<[u8; 4], BlockEntry>(root, "BLOCKLIST_CIDR_V4").ok();
+        let mut cidr_v6 = open_lpm_trie::<Ipv6Key, BlockEntry>(root, "BLOCKLIST_CIDR_V6").ok();
+        let xdp_stats = open_per_cpu_array::<XdpStats>(root, "XDP_STATS").ok().map(Mutex::new);
 
         reconcile_allowlist_maps(&mut allowlist_v4, &mut allowlist_v6, &normalized)?;
         purge_allowlisted_blocklist_entries(&mut blocklist_v4, &mut blocklist_v6, &normalized)?;
+        if let (Some(cv4), Some(cv6)) = (cidr_v4.as_mut(), cidr_v6.as_mut()) {
+            purge_allowlisted_cidr_blocklist(cv4, cv6, &normalized)?;
+        }
 
         Ok(Self {
             _ebpf: None,
             blocklist_v4: Arc::new(Mutex::new(blocklist_v4)),
             blocklist_v6: Arc::new(Mutex::new(blocklist_v6)),
+            cidr_v4: Arc::new(Mutex::new(cidr_v4)),
+            cidr_v6: Arc::new(Mutex::new(cidr_v6)),
+            xdp_stats,
             allowlist_v4: Mutex::new(allowlist_v4),
             allowlist_v6: Mutex::new(allowlist_v6),
             allowlist: Arc::new(ArcSwap::from_pointee(normalized)),
@@ -107,34 +131,33 @@ impl EbpfXdpEnforcer {
         })
     }
 
+    /// Reads and aggregates per-CPU XDP packet counters from `XDP_STATS` when available.
+    pub fn read_stats(&self) -> Option<XdpStats> {
+        let guard = self.xdp_stats.as_ref()?.lock().ok()?;
+        read_xdp_stats_map(&guard).ok()
+    }
+
     /// Atomically updates the userspace allowlist cache, reconciles kernel `ALLOWLIST_V4`/
-    /// `ALLOWLIST_V6` (inserting new CIDRs and removing stale pinned keys), and purges any
-    /// `BLOCKLIST_V4`/`BLOCKLIST_V6` entries now covered by `new_allowlist`.
+    /// `ALLOWLIST_V6`, and purges any exact or CIDR blocklist entries covered by `new_allowlist`.
     pub fn replace_allowlist(&self, new_allowlist: Vec<IpNet>) -> Result<(), EnforceError> {
         let normalized: Vec<IpNet> = new_allowlist.into_iter().map(canonicalize_net).collect();
         self.allowlist.store(Arc::new(normalized.clone()));
 
-        let mut allow_v4 = self
-            .allowlist_v4
-            .lock()
-            .map_err(|_| EnforceError::Ebpf("ALLOWLIST_V4 mutex poisoned".to_owned()))?;
-        let mut allow_v6 = self
-            .allowlist_v6
-            .lock()
-            .map_err(|_| EnforceError::Ebpf("ALLOWLIST_V6 mutex poisoned".to_owned()))?;
+        let mut allow_v4 = self.allowlist_v4.lock().map_err(|_| EnforceError::Ebpf("ALLOWLIST_V4 mutex poisoned".to_owned()))?;
+        let mut allow_v6 = self.allowlist_v6.lock().map_err(|_| EnforceError::Ebpf("ALLOWLIST_V6 mutex poisoned".to_owned()))?;
         reconcile_allowlist_maps(&mut allow_v4, &mut allow_v6, &normalized)?;
-        drop(allow_v6);
-        drop(allow_v4);
+        drop((allow_v6, allow_v4));
 
-        let mut block_v4 = self
-            .blocklist_v4
-            .lock()
-            .map_err(|_| EnforceError::Ebpf("BLOCKLIST_V4 mutex poisoned".to_owned()))?;
-        let mut block_v6 = self
-            .blocklist_v6
-            .lock()
-            .map_err(|_| EnforceError::Ebpf("BLOCKLIST_V6 mutex poisoned".to_owned()))?;
+        let mut block_v4 = self.blocklist_v4.lock().map_err(|_| EnforceError::Ebpf("BLOCKLIST_V4 mutex poisoned".to_owned()))?;
+        let mut block_v6 = self.blocklist_v6.lock().map_err(|_| EnforceError::Ebpf("BLOCKLIST_V6 mutex poisoned".to_owned()))?;
         purge_allowlisted_blocklist_entries(&mut block_v4, &mut block_v6, &normalized)?;
+        drop((block_v6, block_v4));
+
+        let mut cv4 = self.cidr_v4.lock().map_err(|_| EnforceError::Ebpf("BLOCKLIST_CIDR_V4 mutex poisoned".to_owned()))?;
+        let mut cv6 = self.cidr_v6.lock().map_err(|_| EnforceError::Ebpf("BLOCKLIST_CIDR_V6 mutex poisoned".to_owned()))?;
+        if let (Some(m4), Some(m6)) = (cv4.as_mut(), cv6.as_mut()) {
+            purge_allowlisted_cidr_blocklist(m4, m6, &normalized)?;
+        }
         Ok(())
     }
 }
@@ -157,6 +180,8 @@ impl Enforcer for EbpfXdpEnforcer {
 
             let blocklist_v4 = Arc::clone(&self.blocklist_v4);
             let blocklist_v6 = Arc::clone(&self.blocklist_v6);
+            let cidr_v4 = Arc::clone(&self.cidr_v4);
+            let cidr_v6 = Arc::clone(&self.cidr_v6);
             let allowlist = Arc::clone(&self.allowlist);
 
             tokio::task::spawn_blocking(move || {
@@ -164,29 +189,38 @@ impl Enforcer for EbpfXdpEnforcer {
                     match write.key {
                         XdpMapKey::V4(key) => {
                             let ip = IpAddr::V4(Ipv4Addr::from(key.to_ne_bytes()));
-                            let mut map = blocklist_v4.lock().map_err(|_| {
-                                EnforceError::Ebpf("BLOCKLIST_V4 mutex poisoned".to_owned())
-                            })?;
-                            let current_allowlist = allowlist.load();
-                            if is_allowlisted(&current_allowlist, ip) {
-                                continue;
-                            }
-                            map.insert(&key, &write.entry, 0).map_err(|err| {
-                                EnforceError::Ebpf(format!("BLOCKLIST_V4 insert: {err}"))
-                            })?;
+                            let mut map = blocklist_v4.lock().map_err(|_| EnforceError::Ebpf("BLOCKLIST_V4 mutex poisoned".to_owned()))?;
+                            if is_allowlisted(&allowlist.load(), ip) { continue; }
+                            map.insert(&key, &write.entry, 0).map_err(|err| EnforceError::Ebpf(format!("BLOCKLIST_V4 insert: {err}")))?;
                         }
                         XdpMapKey::V6(key) => {
                             let ip = IpAddr::V6(Ipv6Addr::from(key.octets));
-                            let mut map = blocklist_v6.lock().map_err(|_| {
-                                EnforceError::Ebpf("BLOCKLIST_V6 mutex poisoned".to_owned())
-                            })?;
-                            let current_allowlist = allowlist.load();
-                            if is_allowlisted(&current_allowlist, ip) {
+                            let mut map = blocklist_v6.lock().map_err(|_| EnforceError::Ebpf("BLOCKLIST_V6 mutex poisoned".to_owned()))?;
+                            if is_allowlisted(&allowlist.load(), ip) { continue; }
+                            map.insert(&key, &write.entry, 0).map_err(|err| EnforceError::Ebpf(format!("BLOCKLIST_V6 insert: {err}")))?;
+                        }
+                        XdpMapKey::CidrV4 { prefix_len, octets } => {
+                            let mut guard = cidr_v4.lock().map_err(|_| EnforceError::Ebpf("BLOCKLIST_CIDR_V4 mutex poisoned".to_owned()))?;
+                            if let Ok(net) = Ipv4Net::new(Ipv4Addr::from(octets), prefix_len.min(32) as u8)
+                                && allowlist.load().iter().any(|a| a.contains(&IpNet::V4(net)))
+                            {
                                 continue;
                             }
-                            map.insert(&key, &write.entry, 0).map_err(|err| {
-                                EnforceError::Ebpf(format!("BLOCKLIST_V6 insert: {err}"))
-                            })?;
+                            if let Some(map) = guard.as_mut() {
+                                map.insert(&LpmKey::new(prefix_len, octets), &write.entry, 0)
+                                    .map_err(|err| EnforceError::Ebpf(format!("BLOCKLIST_CIDR_V4 insert: {err}")))?;
+                            }
+                        }
+                        XdpMapKey::CidrV6 { prefix_len, key } => {
+                            let mut guard = cidr_v6.lock().map_err(|_| EnforceError::Ebpf("BLOCKLIST_CIDR_V6 mutex poisoned".to_owned()))?;
+                            if let Ok(net) = Ipv6Net::new(Ipv6Addr::from(key.octets), prefix_len.min(128) as u8) {
+                                let canon = canonicalize_net(IpNet::V6(net));
+                                if allowlist.load().iter().any(|a| a.contains(&canon)) { continue; }
+                            }
+                            if let Some(map) = guard.as_mut() {
+                                map.insert(&LpmKey::new(prefix_len, key), &write.entry, 0)
+                                    .map_err(|err| EnforceError::Ebpf(format!("BLOCKLIST_CIDR_V6 insert: {err}")))?;
+                            }
                         }
                     }
                 }
@@ -201,5 +235,9 @@ impl Enforcer for EbpfXdpEnforcer {
         if let Err(err) = EbpfXdpEnforcer::replace_allowlist(self, allowlist.to_vec()) {
             warn!(error = %err, "failed to reconcile XDP kernel allowlist maps on hot-reload");
         }
+    }
+
+    fn xdp_stats(&self) -> Option<XdpStats> {
+        self.read_stats()
     }
 }

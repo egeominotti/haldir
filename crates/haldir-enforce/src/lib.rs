@@ -22,6 +22,7 @@ use ipnet::IpNet;
 use thiserror::Error;
 use tracing::info;
 
+pub use haldir_ebpf_common::XdpStats;
 pub use ban_table::{ActiveBanInfo, BanTable, BanVerdict, LocalBanEnforcer};
 pub use firewall::FirewallCommandEnforcer;
 pub use pq_sign::{ML_DSA_65_CONTEXT, PqSigningKeyPair, verify_ml_dsa_65};
@@ -73,6 +74,11 @@ pub trait Enforcer: Send + Sync {
 
     /// Atomically updates defense-in-depth allowlist CIDRs on hot-reload (`SIGHUP`).
     fn replace_allowlist(&self, _allowlist: &[IpNet]) {}
+
+    /// Reads aggregated kernel XDP packet telemetry when this driver is an active XDP enforcer.
+    fn xdp_stats(&self) -> Option<XdpStats> {
+        None
+    }
 }
 
 /// Non-mutating enforcement driver that emits structured audit logs only.
@@ -93,6 +99,10 @@ impl Enforcer for AuditOnlyEnforcer {
                 EnforcementAction::DropIp { ip, .. } => {
                     let ip = canonical_ip(*ip);
                     (Some(ip), None, ip.to_string())
+                }
+                EnforcementAction::DropCidr { cidr, .. } => {
+                    let canon = ban_table::canonicalize_net(*cidr).trunc();
+                    (None, None, canon.to_string())
                 }
                 EnforcementAction::TarpitIp { actor, .. } => match actor {
                     ActorKey::Ip(ip) => {

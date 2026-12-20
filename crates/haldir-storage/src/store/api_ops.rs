@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 
 use haldir_core::{EnforcementCommand, RegisteredCanary};
+use ipnet::IpNet;
 
 use super::{DeadLetterRow, SqliteStore, StorageError, StoreMsg};
 
@@ -54,6 +55,56 @@ impl SqliteStore {
     pub async fn unban_ip_async(&self, ip: IpAddr) -> Result<usize, StorageError> {
         self.call_async(|reply| StoreMsg::UnbanIp { ip, reply })
             .await
+    }
+
+    /// Removes active (`pending` or `delivered`) CIDR enforcement rows matching canonical `cidr`.
+    pub fn unban_cidr(&self, cidr: IpNet) -> Result<usize, StorageError> {
+        self.call_sync(|reply| StoreMsg::UnbanCidr { cidr, reply })
+    }
+
+    /// Async counterpart to [`SqliteStore::unban_cidr`].
+    pub async fn unban_cidr_async(&self, cidr: IpNet) -> Result<usize, StorageError> {
+        self.call_async(|reply| StoreMsg::UnbanCidr { cidr, reply })
+            .await
+    }
+
+    /// Durably records a real Defender deception LLM invocation for `haldir report` ROI accounting.
+    pub fn record_llm_call(
+        &self,
+        timestamp_ms: u64,
+        surface: &str,
+        tier: &str,
+        tokens: u32,
+    ) -> Result<(), StorageError> {
+        let surface = surface.to_owned();
+        let tier = tier.to_owned();
+        self.call_sync(|reply| StoreMsg::RecordLlmCall {
+            timestamp_ms,
+            surface,
+            tier,
+            tokens,
+            reply,
+        })
+    }
+
+    /// Async counterpart to [`SqliteStore::record_llm_call`].
+    pub async fn record_llm_call_async(
+        &self,
+        timestamp_ms: u64,
+        surface: &str,
+        tier: &str,
+        tokens: u32,
+    ) -> Result<(), StorageError> {
+        let surface = surface.to_owned();
+        let tier = tier.to_owned();
+        self.call_async(|reply| StoreMsg::RecordLlmCall {
+            timestamp_ms,
+            surface,
+            tier,
+            tokens,
+            reply,
+        })
+        .await
     }
 
     /// Lists up to `limit` most recent dead-letter outbox rows in chronological order.

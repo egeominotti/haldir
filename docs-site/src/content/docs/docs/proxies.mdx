@@ -22,9 +22,9 @@ Isolate data-plane forward-auth checks from control-plane admin endpoints and pu
 | --- | --- | --- |
 | `127.0.0.1:9091` | `http.check_listen_addr` | **Data-plane only:** serves `/_haldir/check*` plus `/healthz` and `/readyz` (zero access to `/metrics`, admin, or ingest routes) |
 | `127.0.0.1:9090` | `http.admin_listen_addr` | **Control-plane, loopback by default (`admin_security_guard` blocks DNS rebinding `421` & CSRF `403`, enforces v2 timestamp HMAC on non-loopback reads):** `/healthz`, `/readyz`, `/metrics`, `/_haldir/admin/bans`, `/_haldir/admin/unban`, `/_haldir/admin/bait-snippet`, `/_haldir/ingest/canary-trip`, `/_haldir/ingest/waf-alert` |
-| `127.0.0.1:8080` | `http.listen_addr` | **Tarpit / inline proxy:** standalone/inline HTTP + optional native PQ-TLS 1.3 (`X25519MLKEM768` via `tls_cert_path`/`tls_key_path`), opt-in `[waf]` & fake internal APIs |
-| `127.0.0.1:2222` | `ssh.listen_addr` | **Strict PQ-SSH honeypot:** `russh` Ubuntu 24.04 VFS shell, passive lateral-movement auditing, and pre-banner slow tarpit |
-| *(opt-in)* `:6379`/`:3306`/`:9200` | `[decoy_services]` | **Opt-in Network Decoy Services (`enabled = false` default):** bounded Redis, MySQL, and Elasticsearch deception listeners (see [Parallel Deception](../parallel-deception/#parallel-deception)) |
+| `127.0.0.1:8080` | `http.listen_addr` | **Tarpit / inline proxy:** HTTP/1.0, HTTP/1.1, HTTP/2 (`h2`/`h2c`), optional **HTTP/3 (`h3`/QUIC)** (`enable_http3` + `http3_listen_addr`), **WebSocket (`101`)** pass-through (`enable_websocket`), native PQ-TLS 1.3 (`X25519MLKEM768`, live `SIGHUP` cert rotation), opt-in `[waf]` & fake internal APIs |
+| `127.0.0.1:2222` | `ssh.listen_addr` | **Strict PQ-SSH honeypot:** `russh` Ubuntu 24.04 VFS shell, passive lateral-movement auditing, live `SIGHUP` policy reload, and pre-banner slow tarpit |
+| *(opt-in)* `:6379`/`:3306`/`:5432`/`:9200` | `[decoy_services]` | **Opt-in Network Decoy Services (`enabled = false` default):** bounded Redis, MySQL, PostgreSQL v3, and Elasticsearch deception listeners with live `SIGHUP` reload (see [Parallel Deception](../parallel-deception/#parallel-deception)) |
 
 These are the addresses `haldir init` writes. With a key left out of `haldir.toml`, `http.listen_addr` and `ssh.listen_addr` bind `0.0.0.0`, and without `http.check_listen_addr` the checks are served on the admin listener. Keep the admin listener on loopback or a private management interface.
 
@@ -520,6 +520,12 @@ nat_safe_inline_blocking = true
 
 [http]
 proxy_protocol_v2 = true   # pair with HAProxy `send-proxy-v2`
+enable_http2 = true        # ALPN h2 + cleartext h2c (default true)
+enable_websocket = true    # inline 101 Switching Protocols tunnel (default true)
+# enable_http3 = true      # opt-in QUIC/HTTP/3 (requires tls_cert_path + tls_key_path; zero ring)
+# http3_listen_addr = "0.0.0.0:8443"
+# tls_cert_path = "/etc/letsencrypt/live/example.com/fullchain.pem"  # live-rotated on SIGHUP
+# tls_key_path = "/etc/letsencrypt/live/example.com/privkey.pem"
 # auto_camouflage = true
 # camouflage_probe_url = "https://app.example.com/"
 

@@ -33,8 +33,8 @@ Designed to defeat automated honeypot fingerprinting (e.g., HoneypotBuster, Shod
 Configured in [crates/haldir-core/src/policy/waf.rs](../crates/haldir-core/src/policy/waf.rs) and implemented in pure Sans-IO [crates/haldir-core/src/waf/mod.rs](../crates/haldir-core/src/waf/mod.rs):
 
 - **Strictly Opt-In**: `waf.enabled = false` by default so existing deployments are unaffected until explicitly enabled. Supports `waf.mode = "detect" | "tarpit" | "block"`.
-- **Grammatical Lexers (Zero Regex Rulesets)**: Dedicated SQLi (`sqli_lexer`/`sqli_grammar`), XSS, and Shell (`xss_shell_lexer`) grammatical lexers scanning 3-pass bounded percent-decoded query parameters, headers (`User-Agent`, `Referer`, `Cookie`), and write bodies (`POST`/`PUT`/`PATCH`).
-- **Bounded Body Inspection**: `waf.inspect_post_body_bytes` defaults to `8192` bytes (hard config cap `65536` bytes), supports `application/x-www-form-urlencoded` and recursive JSON string walking (`application/json` / `*+json`), and skips binary MIME types.
+- **Grammatical Lexers (Zero Regex Rulesets)**: Dedicated SQLi (`sqli_lexer`/`sqli_grammar`), XSS, Shell (`xss_shell_lexer`), XML/XXE, SSTI, and NoSQLi (`xxe_ssti_nosqli`) syntactic detectors scanning 3-pass bounded percent-decoded query parameters, headers (`User-Agent`, `Referer`, `Cookie`), and write bodies (`POST`/`PUT`/`PATCH`).
+- **Bounded Body & Multipart Inspection**: `waf.inspect_post_body_bytes` defaults to `8192` bytes (hard config cap `65536` bytes), supports `application/x-www-form-urlencoded`, recursive JSON key+string walking (`application/json` / `*+json`), XML payloads (`application/xml`, `text/xml`), and `multipart/form-data` text fields & filenames (`waf.inspect_multipart = true`, skipping binary upload parts).
 - **Path Exclusion Traversal Defense**: `is_path_excluded` canonicalizes both incoming paths and configured `waf.exclude_paths` via `normalize_path_cow` on clean path-segment boundaries to defeat `..` bypasses.
 - **Behavioral Controls**: Protocol anomaly detection (`waf.protocol_anomalies`) + bounded per-IP `AdaptiveRateGuard` (`waf.rate_limit_rpm`, default `120` RPM, capped tracked IP set `MAX_RATE_TRACKED_IPS`). Fuzzed continuously via `fuzz/fuzz_targets/fuzz_waf.rs`.
 
@@ -48,8 +48,8 @@ Configured in [crates/haldir-core/src/policy/waf.rs](../crates/haldir-core/src/p
   - Bundled `deploy/tetragon/haldir-kernel-deception.yaml` monitors `security_file_open` (planted canaries, `/etc/shadow`, `/root/.ssh/`) and `security_bprm_check` (recon/pivot tooling).
 - **Fake Internal APIs (`crates/haldir-http/src/internal_api_bait.rs`)**:
   - Passive-sanitized `/admin/api/users` and `/internal/config` JSON decoys seeded with live `AKIA`, `ApiKey`, `BearerToken`, and `Route` canaries, emitting `haldir_internal_api_decoys_total` and non-blocking SQLite audit records.
-- **Network Decoy Services (`[decoy_services]`, planned/in-progress for `v0.2.5`)**:
-  - Policy schema ([crates/haldir-core/src/policy/decoy.rs](../crates/haldir-core/src/policy/decoy.rs)) defines bounded opt-in Redis, MySQL, and Elasticsearch decoy listeners (`enabled = false` default, `max_connections = 64`, `max_connections_per_ip = 8`, `idle_timeout_secs = 15`). Listener crate tracked in [feature_list.json](../feature_list.json) (`decoy-tcp-011`).
+- **Network Decoy Services (`[decoy_services]`, `crates/haldir-decoy`)**:
+  - Opt-in bounded Redis RESP, MySQL v10, PostgreSQL wire v3, and Elasticsearch HTTP decoy listeners (`enabled = false` default, `max_connections = 64`, `max_connections_per_ip = 8`, `idle_timeout_secs = 15`) with live `SIGHUP` reload (`DecoyReloadHandle`) and 4 dedicated `cargo-fuzz` targets (`fuzz_decoy_{redis,mysql,postgres,elastic}`).
 - **Multi-Layer Kill-Chain Correlation (`crates/haldir-core/src/correlator.rs`)**:
   - Disjoint-set union links events by canonical IP or shared stolen `canary_id` across 6 layers (`HttpCanary`, `ZeroRuleWaf`, `InternalApiDecoy`, `SshHoneypot`, `DecoyService`, `KernelTetragon`) into deterministic `CoordinatedCampaign` clusters.
 
@@ -66,7 +66,7 @@ Configured in [crates/haldir-core/src/policy/waf.rs](../crates/haldir-core/src/p
 
 ## 6. Post-Quantum Cryptography (Zero `ring`)
 
-- **TLS 1.3**: `tokio-rustls` + `aws-lc-rs` (`X25519MLKEM768` hybrid key exchange; `tonic` `tls-aws-lc`).
+- **TLS 1.3 & QUIC/HTTP/3**: `tokio-rustls` + `quinn` (`rustls-aws-lc-rs`) + `aws-lc-rs` (`X25519MLKEM768` hybrid key exchange; ALPN `h2`/`http/1.1` on TCP and `h3` on QUIC/UDP; live `SIGHUP` cert rotation; `tonic` `tls-aws-lc`).
 - **Signatures**: `fips204` (`ML-DSA-65`) + HMAC-SHA256 for outbound SIEM webhooks.
 - **SSH Honeypot**: `russh` negotiating `mlkem768x25519-sha256` / `sntrup761x25519-sha512`.
 - **Policy Enforcement**: `ring` is explicitly banned in [deny.toml](../deny.toml) and `./scripts/check-agent-invariants.sh` Invariant #7.
@@ -77,7 +77,7 @@ Configured in [crates/haldir-core/src/policy/waf.rs](../crates/haldir-core/src/p
 - **In-Memory SQLite Temp Store (`crates/haldir-storage/src/store/mod.rs`)**: Configures `PRAGMA temp_store = MEMORY` so SQLite never writes temporary files outside the Landlock-permitted DB directory.
 - **Supply Chain (`deny.toml`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`)**: `cargo deny --locked --all-features check advisories bans licenses sources` + `cargo audit`, deterministic CycloneDX 1.5 SBOM (`haldir-sbom.cdx.json`) recorded in `SHA256SUMS` and attested with Sigstore (`actions/attest-build-provenance`).
 - **Binary Hardening**: `[profile.release]` (`lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`); every Linux binary is verified by `readelf` for `GNU_RELRO` and non-executable `GNU_STACK` (NX); Linux glibc builds enforce Full RELRO (`BIND_NOW`) + PIE (`Type: DYN`); Linux `x86_64` musl ships as Static PIE (`Type: DYN`, zero `INTERP`/`NEEDED`), and Linux `aarch64` musl ships fully static (`GNU_RELRO`, NX, zero `INTERP`/`NEEDED`; Static PIE automatically once `rustc >= 1.102` ships `rust-lang/rust@d1b11adef2`).
-- **Coverage-Guided Fuzzing (`fuzz/fuzz_targets/`)**: 8 panic-free `libfuzzer-sys` targets (`fuzz_canonical`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_camouflage`, `fuzz_exploit_traps`, `fuzz_vfs_shell`, `fuzz_tetragon_json`, `fuzz_waf`).
+- **Coverage-Guided Fuzzing (`fuzz/fuzz_targets/`)**: 12 panic-free `libfuzzer-sys` targets (`fuzz_canonical`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_camouflage`, `fuzz_exploit_traps`, `fuzz_vfs_shell`, `fuzz_tetragon_json`, `fuzz_waf`, `fuzz_decoy_redis`, `fuzz_decoy_mysql`, `fuzz_decoy_elastic`, `fuzz_decoy_postgres`).
 
 ## 8. Secret & File-Permission Hygiene
 

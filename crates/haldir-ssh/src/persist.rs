@@ -3,6 +3,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arc_swap::{ArcSwap, Guard};
 use haldir_core::{
     ActorClass, ActorKey, ActorState, AuditRecord, CanaryEngine, CanaryMatch, CanaryTripRecord,
     CoreEffect, EnforcementAction, HaldirConfig, Observation, ReservationId, RouterState,
@@ -20,11 +21,32 @@ use crate::config::{SshEnvCanaries, now_unix_ms};
 const MAX_TRACKED_ACTORS: usize = 4096;
 const MIN_SESSION_RETENTION_MS: u64 = 86_400_000;
 
+/// Lock-free handle for zero-downtime `SIGHUP` hot-reload of SSH policy (`allowlist_cidrs`,
+/// `shadow_mode`, `trusted_proxies`, `ssh.accepted_credentials`, `ssh.allow_any_publickey`)
+/// and live `CanaryEngine`.
+#[derive(Clone)]
+pub struct SshReloadHandle {
+    policy: Arc<ArcSwap<HaldirConfig>>,
+    auth_policy: Arc<ArcSwap<SshAuthPolicy>>,
+    canary_engine: Arc<ArcSwap<CanaryEngine>>,
+    node_secret: [u8; 32],
+}
+
+impl SshReloadHandle {
+    pub fn apply(&self, new_policy: HaldirConfig, new_canaries: CanaryEngine) {
+        let next_auth = SshAuthPolicy::from_config(&new_policy.ssh, &self.node_secret);
+        self.auth_policy.store(Arc::new(next_auth));
+        self.canary_engine.store(Arc::new(new_canaries));
+        self.policy.store(Arc::new(new_policy));
+    }
+}
+
 pub(crate) struct SshState {
-    pub(crate) policy: Arc<HaldirConfig>,
-    pub(crate) auth_policy: SshAuthPolicy,
+    pub(crate) policy: Arc<ArcSwap<HaldirConfig>>,
+    pub(crate) auth_policy: Arc<ArcSwap<SshAuthPolicy>>,
     pub(crate) ban_table: Arc<BanTable>,
-    pub(crate) canary_engine: Arc<CanaryEngine>,
+    pub(crate) canary_engine: Arc<ArcSwap<CanaryEngine>>,
+    pub(crate) node_secret: [u8; 32],
     pub(crate) env_canaries: SshEnvCanaries,
     pub(crate) store: Option<SqliteStore>,
     pub(crate) llm: Option<Arc<dyn DeceptionLlm>>,
@@ -39,6 +61,32 @@ pub(crate) struct SshState {
     pub(crate) estimated_llm_tokens: u32,
 }
 
+impl SshState {
+    #[inline]
+    pub(crate) fn policy(&self) -> Guard<Arc<HaldirConfig>> {
+        self.policy.load()
+    }
+
+    #[inline]
+    pub(crate) fn auth_policy(&self) -> Guard<Arc<SshAuthPolicy>> {
+        self.auth_policy.load()
+    }
+
+    #[inline]
+    pub(crate) fn canary_engine(&self) -> Guard<Arc<CanaryEngine>> {
+        self.canary_engine.load()
+    }
+
+    pub(crate) fn reload_handle(&self) -> SshReloadHandle {
+        SshReloadHandle {
+            policy: Arc::clone(&self.policy),
+            auth_policy: Arc::clone(&self.auth_policy),
+            canary_engine: Arc::clone(&self.canary_engine),
+            node_secret: self.node_secret,
+        }
+    }
+}
+
 /// RAII guard guaranteeing a reserved [`RouterState`] slot and token estimate are released
 /// even if an in-flight LLM request future is cancelled by timeout or shutdown.
 pub(crate) struct RouterReservationGuard<'a> {
@@ -49,17 +97,11 @@ pub(crate) struct RouterReservationGuard<'a> {
 
 impl<'a> RouterReservationGuard<'a> {
     pub(crate) fn new(router: &'a Mutex<RouterState>, id: ReservationId, tokens: u32) -> Self {
-        Self {
-            router,
-            id: Some(id),
-            tokens,
-        }
+        Self { router, id: Some(id), tokens }
     }
-
     pub(crate) fn release_now(mut self, actual_tokens: u32) {
         if let Some(id) = self.id.take() {
-            let mut router = self.router.lock().unwrap_or_else(|e| e.into_inner());
-            router.release(id, actual_tokens);
+            self.router.lock().unwrap_or_else(|e| e.into_inner()).release(id, actual_tokens);
         }
     }
 }
@@ -67,8 +109,7 @@ impl<'a> RouterReservationGuard<'a> {
 impl Drop for RouterReservationGuard<'_> {
     fn drop(&mut self) {
         if let Some(id) = self.id.take() {
-            let mut router = self.router.lock().unwrap_or_else(|e| e.into_inner());
-            router.release(id, self.tokens);
+            self.router.lock().unwrap_or_else(|e| e.into_inner()).release(id, self.tokens);
         }
     }
 }
@@ -89,12 +130,7 @@ pub(crate) fn actor_session_id(actor_key: &ActorKey) -> String {
             }
             format!("ssh:{}:{hex}", canonical_ip(*ip))
         }
-        ActorKey::Workload {
-            cluster,
-            namespace,
-            pod,
-            ..
-        } => format!("ssh:{cluster}/{namespace}/{pod}"),
+        ActorKey::Workload { cluster, namespace, pod, .. } => format!("ssh:{cluster}/{namespace}/{pod}"),
     }
 }
 
@@ -144,13 +180,14 @@ pub(crate) async fn evaluate_and_apply(
     trip_meta: Option<CanaryMatch>,
 ) -> Vec<CoreEffect> {
     let now_ms = now_unix_ms();
+    let policy = state.policy();
     let (next, effects, cmds, audit_opt) = {
         let mut guard = state.actors.lock().unwrap_or_else(|e| e.into_inner());
         let prev = guard
             .get(&actor_key)
             .cloned()
             .unwrap_or_else(|| ActorState::new(actor_key.clone()));
-        let (next, effects) = evaluate(prev, obs, VirtualTimestamp(now_ms), &state.policy);
+        let (next, effects) = evaluate(prev, obs, VirtualTimestamp(now_ms), &policy);
         if guard.len() >= MAX_TRACKED_ACTORS
             && !guard.contains_key(&actor_key)
             && let Some(evict_key) = guard
@@ -197,30 +234,20 @@ pub(crate) async fn evaluate_and_apply(
                 reason: audit.reason.clone(),
             });
         let trip = CanaryTripRecord {
-            timestamp_ms: now_ms,
-            actor: actor_key,
-            canary_id: canary.canary_id,
-            kind: canary.kind,
-            token_hash: canary.token_hash,
-            source: canary.source,
-            action,
-            shadow_mode: state.policy.shadow_mode,
+            timestamp_ms: now_ms, actor: actor_key, canary_id: canary.canary_id,
+            kind: canary.kind, token_hash: canary.token_hash, source: canary.source,
+            action, shadow_mode: policy.shadow_mode,
         };
-        if let Err(err) = store
-            .record_trip_and_enqueue_atomic_async(&trip, &cmds, &audit)
-            .await
-        {
+        if let Err(err) = store.record_trip_and_enqueue_atomic_async(&trip, &cmds, &audit).await {
             warn!(error = %err, "failed to persist SSH canary trip to SQLite");
         }
     }
-
     effects
 }
 
 pub(crate) async fn load_actor_vfs(state: &SshState, session_id: &str) -> VirtualFs {
     let mut vfs = VirtualFs::with_ubuntu_seed(
-        &state.env_canaries.aws_canary.token,
-        &state.env_canaries.semantic_nonce,
+        &state.env_canaries.aws_canary.token, &state.env_canaries.semantic_nonce,
     );
     if let Some(store) = state.store.as_ref() {
         match store.load_vfs_overlay_async(session_id).await {
@@ -237,33 +264,19 @@ pub(crate) async fn load_actor_vfs(state: &SshState, session_id: &str) -> Virtua
 }
 
 pub(crate) async fn persist_actor_vfs(
-    state: &SshState,
-    actor_key: &ActorKey,
-    session_id: &str,
-    cwd: &str,
-    vfs: &VirtualFs,
+    state: &SshState, actor_key: &ActorKey, session_id: &str, cwd: &str, vfs: &VirtualFs,
 ) {
-    let Some(store) = state.store.as_ref() else {
-        return;
-    };
+    let Some(store) = state.store.as_ref() else { return; };
     let actor_state = current_actor_state(state, actor_key);
     if let Err(err) = store.upsert_actor_async(&actor_state).await {
         warn!(%session_id, error = %err, "failed to upsert SSH actor before session save");
         return;
     }
     let now_ms = now_unix_ms();
-    let max_session_ms = state
-        .policy
-        .ssh
-        .max_session_duration_secs
-        .saturating_mul(1000);
+    let max_session_ms = state.policy().ssh.max_session_duration_secs.saturating_mul(1000);
     let session = SessionRecord {
-        session_id: session_id.to_owned(),
-        actor: actor_key.clone(),
-        surface: "ssh".to_owned(),
-        cwd: cwd.to_owned(),
-        created_at_ms: now_ms,
-        last_active_ms: now_ms,
+        session_id: session_id.to_owned(), actor: actor_key.clone(), surface: "ssh".to_owned(),
+        cwd: cwd.to_owned(), created_at_ms: now_ms, last_active_ms: now_ms,
         expires_at_ms: now_ms.saturating_add(max_session_ms.max(MIN_SESSION_RETENTION_MS)),
     };
     if let Err(err) = store.upsert_session_async(&session).await {

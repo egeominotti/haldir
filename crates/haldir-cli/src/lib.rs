@@ -10,9 +10,12 @@ pub mod canary_plant;
 pub mod check_cmd;
 pub mod cli;
 mod cli_args;
+pub mod doctor_cmd;
 pub mod error;
 pub mod init;
+pub mod ops_cidr;
 pub mod ops_cmd;
+pub mod ops_dispatch;
 mod ops_format;
 pub mod profiles;
 pub mod reload;
@@ -21,8 +24,12 @@ pub mod runtime;
 mod runtime_wiring;
 pub mod sandbox;
 pub mod secrets;
+pub mod status_reload_cmd;
 pub mod telemetry;
 pub mod top;
+pub mod update_cmd;
+mod update_http;
+mod update_install;
 pub mod wp_plugin;
 
 pub use audit_writer::RotatingAuditWriter;
@@ -33,12 +40,16 @@ pub use canary_cmd::{
     generate_canary, list_canaries, list_canaries_at, revoke_canary,
 };
 pub use canary_plant::{PlantedCanariesOutput, plant_canaries};
-pub use check_cmd::{CheckDryRunOutput, format_check_output, run_check_dry_run};
+pub use check_cmd::{
+    CheckDryRunOutput, format_check_output, run_check_dry_run, run_check_dry_run_with_body,
+};
 pub use cli::{
     BansAction, CanaryAction, CanaryKindArg, Cli, Commands, ReportFormatArg, SimModeArg,
 };
+pub use doctor_cmd::{DoctorCheck, DoctorReport, format_doctor_report, run_doctor};
 pub use error::CliError;
 pub use init::{InitSummary, run_init};
+pub use ops_cidr::{ban_cidr_cmd, unban_cidr_cmd, unban_target_cmd};
 pub use ops_cmd::{
     BanListEntry, BansListOutput, RequeueOutput, TestAlertOutput, UnbanOutput, format_bans_table,
     format_dead_letters_table, list_bans_cmd, list_dead_letters_cmd, requeue_dead_letters_cmd,
@@ -52,5 +63,10 @@ pub use sandbox::{
     last_sandbox_enforced_gauge,
 };
 pub use secrets::{LoadedSecrets, load_keyring_for_config, load_secrets_for_config};
+pub use status_reload_cmd::{
+    ReloadCmdOutput, StatusOutput, format_reload_output, format_status_output, run_reload_cmd,
+    run_status,
+};
 pub use telemetry::{build_audit_json_layer, build_metrics_renderer, init_tracing};
+pub use update_cmd::{LibcArg, UpdateOptions, UpdateOutput, format_update_output, run_update};
 pub use wp_plugin::{derive_wp_semantic_token, emit_wp_plugin, render_wp_mu_plugin};

@@ -71,10 +71,16 @@ const fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Iteratively visits all string leaves inside a parsed JSON tree (bounded to 2048 nodes).
-pub(super) fn walk_json_strings<T, F>(root: &serde_json::Value, mut visit: F) -> Option<T>
+/// Iteratively visits all object keys and string leaves inside a parsed JSON tree
+/// (bounded to 2048 nodes). `visit_key` runs on every object key before descending.
+pub(super) fn walk_json_keys_and_strings<T, FK, FS>(
+    root: &serde_json::Value,
+    mut visit_key: FK,
+    mut visit_str: FS,
+) -> Option<T>
 where
-    F: FnMut(&str) -> Option<T>,
+    FK: FnMut(&str) -> Option<T>,
+    FS: FnMut(&str) -> Option<T>,
 {
     let mut work = vec![root];
     let mut visited = 0usize;
@@ -85,7 +91,7 @@ where
         visited = visited.saturating_add(1);
         match node {
             serde_json::Value::String(s) => {
-                if let Some(found) = visit(s) {
+                if let Some(found) = visit_str(s) {
                     return Some(found);
                 }
             }
@@ -97,7 +103,10 @@ where
                 }
             }
             serde_json::Value::Object(map) => {
-                for val in map.values() {
+                for (key, val) in map {
+                    if let Some(found) = visit_key(key) {
+                        return Some(found);
+                    }
                     if work.len() < MAX_JSON_NODES {
                         work.push(val);
                     }
@@ -155,6 +164,26 @@ pub(super) fn content_type_mime<'a>(headers: &'a [(&'a str, &'a str)]) -> Option
 pub(super) fn ends_with_ci(s: &str, suffix: &str) -> bool {
     s.len() >= suffix.len()
         && s.get(s.len() - suffix.len()..).is_some_and(|t| t.eq_ignore_ascii_case(suffix))
+}
+
+pub(super) fn has_raw_or_encoded_backslash(raw: &str) -> bool {
+    raw.as_bytes().contains(&b'\\') || contains_encoded_backslash(raw)
+}
+
+fn contains_encoded_backslash(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    for (i, &c) in b.iter().enumerate() {
+        if c != b'%' { continue; }
+        let (mut p, mut n) = (i.saturating_add(1), 0u8);
+        while n < 4 && b.get(p..p.saturating_add(2)) == Some(b"25") { p = p.saturating_add(2); n += 1; }
+        let s1 = if b.get(p) == Some(&b'5') { 1usize }
+            else if n > 0 && b.get(p..p.saturating_add(3)) == Some(b"%35") { 3 } else { continue };
+        let q = p.saturating_add(s1);
+        if b.get(q).is_some_and(|x| x.eq_ignore_ascii_case(&b'c'))
+            || (n > 0 && b.get(q..q.saturating_add(3)).is_some_and(|s| s.eq_ignore_ascii_case(b"%63") || s.eq_ignore_ascii_case(b"%43")))
+        { return true; }
+    }
+    false
 }
 
 pub(super) fn is_binary_mime(mime: &str) -> bool {

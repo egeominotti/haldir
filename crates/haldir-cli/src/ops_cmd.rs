@@ -92,7 +92,7 @@ pub fn resolve_sqlite_path_for_config(config_path: &Path, cfg: &HaldirConfig) ->
     }
 }
 
-async fn open_sqlite_if_exists(db_path: PathBuf) -> Result<Option<SqliteStore>, CliError> {
+pub(crate) async fn open_sqlite_if_exists(db_path: PathBuf) -> Result<Option<SqliteStore>, CliError> {
     tokio::task::spawn_blocking(move || {
         if !db_path.is_file() {
             return Ok(None);

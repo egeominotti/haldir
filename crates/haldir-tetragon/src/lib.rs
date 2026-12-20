@@ -6,6 +6,7 @@
 pub mod grpc_stream;
 pub mod json_stream;
 pub mod mapper;
+mod sink;
 
 /// Generated protobuf/gRPC types for the minimal Cilium Tetragon wire schema.
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::all)]
@@ -16,7 +17,6 @@ pub mod pb {
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use haldir_core::{
     ActorState, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord, CoreEffect,
@@ -33,6 +33,7 @@ pub use mapper::{
     MappedTetragonEvent, ProcessForensics, TetragonFilterConfig, map_json_event,
     map_json_event_with_forensics, map_proto_event, map_proto_event_with_forensics,
 };
+pub use sink::{CorePipelineSink, TetragonReloadHandle};
 
 const KERNEL_RULE_DOMAIN: &[u8] = b"haldir-kernel-rule-v1\0";
 
@@ -204,68 +205,6 @@ pub async fn process_mapped_event(
     Ok(effects)
 }
 
-/// Ready-to-wire [`ObservationSink`] connecting Tetragon ingestors to `haldir-core`,
-/// [`BanTable`], and [`SqliteStore`].
-#[derive(Clone)]
-pub struct CorePipelineSink {
-    policy: HaldirConfig,
-    ban_table: Arc<BanTable>,
-    store: SqliteStore,
-    clock: ClockFn,
-    serialize_mu: Arc<tokio::sync::Mutex<()>>,
-}
-
-impl CorePipelineSink {
-    /// Creates a [`CorePipelineSink`] stamped with wall-clock unix epoch milliseconds.
-    pub fn new(policy: HaldirConfig, ban_table: Arc<BanTable>, store: SqliteStore) -> Self {
-        Self::with_clock(policy, ban_table, store, Arc::new(current_unix_ms))
-    }
-
-    /// Creates a [`CorePipelineSink`] using a caller-supplied clock (useful for deterministic tests).
-    pub fn with_clock(
-        policy: HaldirConfig,
-        ban_table: Arc<BanTable>,
-        store: SqliteStore,
-        clock: ClockFn,
-    ) -> Self {
-        Self {
-            policy,
-            ban_table,
-            store,
-            clock,
-            serialize_mu: Arc::new(tokio::sync::Mutex::new(())),
-        }
-    }
-}
-
-impl ObservationSink for CorePipelineSink {
-    fn handle<'a>(
-        &'a self,
-        obs: Observation,
-    ) -> Pin<Box<dyn Future<Output = Result<(), TetragonError>> + Send + 'a>> {
-        Box::pin(async move {
-            let _guard = self.serialize_mu.lock().await;
-            let now_ms = (self.clock)();
-            let _ = process_observation(obs, &self.policy, &self.ban_table, &self.store, now_ms)
-                .await?;
-            Ok(())
-        })
-    }
-
-    fn handle_mapped<'a>(
-        &'a self,
-        event: MappedTetragonEvent,
-    ) -> Pin<Box<dyn Future<Output = Result<(), TetragonError>> + Send + 'a>> {
-        Box::pin(async move {
-            let _guard = self.serialize_mu.lock().await;
-            let now_ms = (self.clock)();
-            let _ = process_mapped_event(event, &self.policy, &self.ban_table, &self.store, now_ms)
-                .await?;
-            Ok(())
-        })
-    }
-}
-
 fn canary_id_from_rule(rule: &str) -> CanaryId {
     let mut hasher = blake3::Hasher::new();
     hasher.update(KERNEL_RULE_DOMAIN);
@@ -281,11 +220,4 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);
     out
-}
-
-fn current_unix_ms() -> u64 {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    u64::try_from(millis).unwrap_or(u64::MAX)
 }

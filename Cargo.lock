@@ -1098,6 +1098,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
+name = "fastbloom"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef975e30683b2d965054bb0a836f8973857c4ebf6acf274fe46617cd285060d8"
+dependencies = [
+ "foldhash 0.2.0",
+ "libm",
+ "portable-atomic",
+ "siphasher",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1357,8 +1369,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "h3"
+version = "0.0.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f4e2c6a913fc1792a3f22d0e4b6f48378956aec17a6dc5a59b52c2e7138944e"
+dependencies = [
+ "bytes",
+ "fastrand",
+ "futures-util",
+ "http",
+ "pin-project-lite",
+ "tokio",
+]
+
+[[package]]
+name = "h3-quinn"
+version = "0.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41dac2c8d40fbb0c18ba9b0293aad69b61d0de96fbdd0b6b286bd83d9392d0cf"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "h3",
+ "quinn",
+ "tokio-util",
+]
+
+[[package]]
 name = "haldir-cli"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1376,6 +1415,7 @@ dependencies = [
  "haldir-ssh",
  "haldir-storage",
  "haldir-tetragon",
+ "ipnet",
  "landlock",
  "metrics",
  "metrics-exporter-prometheus",
@@ -1394,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-core"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -1413,8 +1453,9 @@ dependencies = [
 
 [[package]]
 name = "haldir-decoy"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
+ "arc-swap",
  "blake3",
  "haldir-core",
  "haldir-enforce",
@@ -1430,7 +1471,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-ebpf-common"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "aya",
  "proptest",
@@ -1438,7 +1479,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-enforce"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "arc-swap",
  "axum",
@@ -1465,12 +1506,15 @@ dependencies = [
 
 [[package]]
 name = "haldir-http"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "arc-swap",
  "axum",
  "blake3",
+ "bytes",
  "futures-util",
+ "h3",
+ "h3-quinn",
  "haldir-core",
  "haldir-enforce",
  "haldir-llm",
@@ -1480,6 +1524,7 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "metrics",
+ "quinn",
  "reqwest",
  "rustls",
  "rustls-pki-types",
@@ -1494,11 +1539,12 @@ dependencies = [
  "tokio-stream",
  "tower",
  "tracing",
+ "webpki-roots",
 ]
 
 [[package]]
 name = "haldir-llm"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "axum",
  "haldir-core",
@@ -1512,7 +1558,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-sim"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "blake3",
  "haldir-core",
@@ -1529,8 +1575,9 @@ dependencies = [
 
 [[package]]
 name = "haldir-ssh"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
+ "arc-swap",
  "axum",
  "blake3",
  "haldir-core",
@@ -1552,9 +1599,10 @@ dependencies = [
 
 [[package]]
 name = "haldir-storage"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "haldir-core",
+ "ipnet",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1565,8 +1613,9 @@ dependencies = [
 
 [[package]]
 name = "haldir-tetragon"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
+ "arc-swap",
  "blake3",
  "haldir-core",
  "haldir-enforce",
@@ -3037,6 +3086,7 @@ checksum = "4051e23e9185c255a7e33ef59cdbca87a22d359052eecd22fc6b901fb37d9d11"
 dependencies = [
  "bytes",
  "cfg_aliases",
+ "futures-io",
  "pin-project-lite",
  "quinn-proto",
  "quinn-udp",
@@ -3057,6 +3107,7 @@ checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
  "aws-lc-rs",
  "bytes",
+ "fastbloom",
  "getrandom 0.4.4",
  "lru-slab",
  "rand",
@@ -3296,6 +3347,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -3916,6 +3968,12 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
+name = "siphasher"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
 
 [[package]]
 name = "sketches-ddsketch"

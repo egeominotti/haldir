@@ -61,9 +61,11 @@ impl BanTable {
             allowlist: Arc::from(normalized),
             revoked_credentials: Arc::new(HashMap::new()),
             ip_rules: Arc::new(HashMap::new()),
+            cidr_rules: Arc::new(HashMap::new()),
             session_rules: Arc::new(HashMap::new()),
             workload_rules: Arc::new(HashMap::new()),
             unbanned_ips: Arc::new(HashMap::new()),
+            unbanned_cidrs: Arc::new(HashMap::new()),
         };
         Self {
             state: ArcSwap::from_pointee(snapshot),
@@ -131,7 +133,9 @@ impl BanTable {
         match actor {
             ActorKey::Ip(ip) => {
                 let canon = canonical_ip(*ip);
-                active_verdict(snapshot.ip_rules.get(&canon), now_ms).unwrap_or(BanVerdict::Allow)
+                active_verdict(snapshot.ip_rules.get(&canon), now_ms)
+                    .or_else(|| active_cidr_verdict(&snapshot.cidr_rules, canon, now_ms))
+                    .unwrap_or(BanVerdict::Allow)
             }
             ActorKey::Session { ip, fingerprint } => {
                 let canon = canonical_ip(*ip);
@@ -140,7 +144,9 @@ impl BanTable {
                 {
                     return verdict;
                 }
-                active_verdict(snapshot.ip_rules.get(&canon), now_ms).unwrap_or(BanVerdict::Allow)
+                active_verdict(snapshot.ip_rules.get(&canon), now_ms)
+                    .or_else(|| active_cidr_verdict(&snapshot.cidr_rules, canon, now_ms))
+                    .unwrap_or(BanVerdict::Allow)
             }
             ActorKey::Workload {
                 cluster,
@@ -160,6 +166,7 @@ impl BanTable {
                 if let Some(ip) = pod_ip {
                     let canon = canonical_ip(*ip);
                     return active_verdict(snapshot.ip_rules.get(&canon), now_ms)
+                        .or_else(|| active_cidr_verdict(&snapshot.cidr_rules, canon, now_ms))
                         .unwrap_or(BanVerdict::Allow);
                 }
                 BanVerdict::Allow
@@ -247,6 +254,22 @@ const fn crossed_prune_interval(prev: u64, count: u64) -> bool {
 
 fn active_verdict(entry: Option<&RuleEntry>, now_ms: u64) -> Option<BanVerdict> {
     entry.and_then(|rule| rule.is_active(now_ms).then_some(rule.verdict))
+}
+
+fn active_cidr_verdict(
+    cidr_rules: &HashMap<IpNet, RuleEntry>,
+    canon_ip: std::net::IpAddr,
+    now_ms: u64,
+) -> Option<BanVerdict> {
+    if cidr_rules.is_empty() {
+        return None;
+    }
+    for (net, entry) in cidr_rules {
+        if entry.is_active(now_ms) && net.contains(&canon_ip) {
+            return Some(entry.verdict);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

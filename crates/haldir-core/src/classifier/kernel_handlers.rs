@@ -7,7 +7,7 @@ use crate::policy::HaldirConfig;
 
 use super::helpers::{
     activate_epoch, active_epoch_response, audit_epoch_window, build_audit, decision_label,
-    default_non_blocked_response, is_actor_allowlisted,
+    default_non_blocked_response, drop_action_for_ip, is_actor_allowlisted,
 };
 use super::{ActorState, ContainmentState, CoreEffect, VirtualTimestamp};
 
@@ -77,7 +77,7 @@ pub(super) fn handle_kernel_canary_trip(
     );
 
     let action = match canonical_remote {
-        Some(ip) => EnforcementAction::DropIp { ip, ttl_secs },
+        Some(ip) => drop_action_for_ip(ip, ttl_secs, policy),
         None => isolate_workload_action_with_fallback(&workload, &state.key, &rule),
     };
 

@@ -78,9 +78,9 @@ impl SessionShell {
         cmdline: &str,
         has_typos: bool,
     ) -> ShellReply {
-        let allowed_origin = state.policy.http.allowed_origin.as_str();
+        let allowed_origin = state.policy().http.allowed_origin.clone();
         if cmdline.len() > MAX_LINE_BYTES {
-            return command_too_long_reply(allowed_origin);
+            return command_too_long_reply(&allowed_origin);
         }
         let trimmed = cmdline.trim();
         if trimmed.is_empty() {
@@ -99,7 +99,8 @@ impl SessionShell {
         if state.store.is_some() {
             self.vfs = load_actor_vfs(state, session_id).await;
         }
-        if let Some(canary_match) = scan_command_for_canary(&state.canary_engine, trimmed) {
+        let canary_match = scan_command_for_canary(&state.canary_engine(), trimmed);
+        if let Some(canary_match) = canary_match {
             let obs = Observation::CanaryTripped(canary_match.clone());
             let _ = evaluate_and_apply(state, actor_key.clone(), obs, Some(canary_match)).await;
         }
@@ -121,7 +122,7 @@ impl SessionShell {
                 continue;
             }
             let capped = if let Some(raw_out) = self.execute_persona_builtin(segment) {
-                let safe_out = sanitize_ssh_text(&raw_out, allowed_origin, "");
+                let safe_out = sanitize_ssh_text(&raw_out, &allowed_origin, "");
                 exit_code = 0;
                 !push_capped(&mut stdout, safe_out.as_str(), MAX_SHELL_OUTPUT_BYTES)
             } else {
@@ -129,9 +130,9 @@ impl SessionShell {
                 match self.vfs.execute_builtin(&mut self.cwd, segment) {
                     BuiltinResult::Handled(out) => {
                         if mutates && out.exit_code == 0 { dirty = true; }
-                        let safe_out = sanitize_ssh_text(&out.stdout, allowed_origin, "");
+                        let safe_out = sanitize_ssh_text(&out.stdout, &allowed_origin, "");
                         let safe_err =
-                            sanitize_ssh_text(&out.stderr, allowed_origin, SAFE_STDERR_FALLBACK);
+                            sanitize_ssh_text(&out.stderr, &allowed_origin, SAFE_STDERR_FALLBACK);
                         exit_code = out.exit_code;
                         !push_capped(&mut stdout, safe_out.as_str(), MAX_SHELL_OUTPUT_BYTES)
                             || !push_capped(&mut stderr, safe_err.as_str(), MAX_SHELL_OUTPUT_BYTES)
@@ -159,8 +160,8 @@ impl SessionShell {
         }
 
         ShellReply {
-            stdout: sanitize_ssh_text(&stdout, allowed_origin, ""),
-            stderr: sanitize_ssh_text(&stderr, allowed_origin, SAFE_STDERR_FALLBACK),
+            stdout: sanitize_ssh_text(&stdout, &allowed_origin, ""),
+            stderr: sanitize_ssh_text(&stderr, &allowed_origin, SAFE_STDERR_FALLBACK),
             exit_code,
         }
     }
@@ -172,9 +173,9 @@ impl SessionShell {
         actor_key: &ActorKey,
         segment: &str,
     ) -> (ShellReply, bool) {
-        let allowed_origin = state.policy.http.allowed_origin.as_str();
+        let allowed_origin = state.policy().http.allowed_origin.clone();
         let Some(llm) = state.llm.as_ref() else {
-            return (deterministic_not_found(segment, allowed_origin), false);
+            return (deterministic_not_found(segment, &allowed_origin), false);
         };
 
         let actor_class = current_actor_class(state, actor_key);
@@ -189,7 +190,7 @@ impl SessionShell {
             )
         };
         let (LlmTier::Tier1Local | LlmTier::Tier2Deep, Some(res_id)) = (tier, reservation) else {
-            return (deterministic_not_found(segment, allowed_origin), false);
+            return (deterministic_not_found(segment, &allowed_origin), false);
         };
 
         let guard = RouterReservationGuard::new(&state.router, res_id, state.estimated_llm_tokens);
@@ -199,34 +200,36 @@ impl SessionShell {
             cwd: self.cwd.clone(),
             command: segment.to_owned(),
             history: self.history.clone(),
-            allowed_origin: allowed_origin.to_owned(),
+            allowed_origin: allowed_origin.clone(),
         };
         let result = llm.simulate_shell(req).await;
         guard.release_now(state.estimated_llm_tokens);
 
         match result {
             Ok(resp) => {
+                let tier_label = match tier {
+                    LlmTier::Tier1Local => "tier1",
+                    LlmTier::Tier2Deep => "tier2",
+                    LlmTier::Tier0Deterministic => "tier0",
+                };
+                metrics::counter!("haldir_llm_calls_total", "surface" => "ssh", "tier" => tier_label).increment(1);
+                if let Some(st) = state.store.as_ref() {
+                    let _ = st.record_llm_call_async(
+                        crate::config::now_unix_ms(), "ssh", tier_label, state.estimated_llm_tokens,
+                    ).await;
+                }
                 let mut applied = false;
                 if !resp.vfs_deltas.is_empty() {
                     match self.vfs.apply_deltas(&resp.vfs_deltas) {
                         Ok(()) => applied = true,
-                        Err(err) => {
-                            debug!(error = %err, "rejected invalid LLM VFS delta");
-                        }
+                        Err(err) => debug!(error = %err, "rejected invalid LLM VFS delta"),
                     }
                 }
-                (
-                    ShellReply {
-                        stdout: resp.stdout,
-                        stderr: resp.stderr,
-                        exit_code: resp.exit_code,
-                    },
-                    applied,
-                )
+                (ShellReply { stdout: resp.stdout, stderr: resp.stderr, exit_code: resp.exit_code }, applied)
             }
             Err(err) => {
                 debug!(error = %err, "SSH LLM simulation failed; degrading to Tier 0");
-                (deterministic_not_found(segment, allowed_origin), false)
+                (deterministic_not_found(segment, &allowed_origin), false)
             }
         }
     }

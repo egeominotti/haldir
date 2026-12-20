@@ -49,6 +49,7 @@ pub fn format_dead_letters_table(rows: &[DeadLetterRow]) -> String {
 pub(crate) fn command_to_ban_entry(cmd: &EnforcementCommand) -> BanListEntry {
     let (kind, target, verdict) = match &cmd.action {
         EnforcementAction::DropIp { ip, .. } => ("ip", ip.to_string(), "drop"),
+        EnforcementAction::DropCidr { cidr, .. } => ("cidr", cidr.trunc().to_string(), "drop"),
         EnforcementAction::TarpitIp { actor, .. } => {
             let k = match actor {
                 ActorKey::Ip(_) => "ip",

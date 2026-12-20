@@ -50,3 +50,63 @@ groups:
         annotations:
           summary: "Haldir WAF bridge or exploit trap burst detected"
           description: "Combined WAF bridge alerts and high-confidence exploit traps exceeded 10 in the last 5m (value: {{ $value }}). Inspect Haldir audit logs and BanTable status."
+
+      - alert: HaldirLandlockDisabled
+        expr: haldir_landlock_enforced == 0
+        for: 5m
+        labels:
+          severity: warning
+          service: haldir
+        annotations:
+          summary: "Haldir Landlock kernel self-sandbox is inactive ({{ $labels.instance }})"
+          description: "haldir_landlock_enforced has been 0 for 5m on {{ $labels.instance }}. Verify Linux kernel >= 5.13 Landlock LSM support."
+
+      - alert: HaldirConfigReloadFailed
+        expr: increase(haldir_config_reload_failed_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+          service: haldir
+        annotations:
+          summary: "Haldir SIGHUP config/TLS reload rejected ({{ $labels.instance }})"
+          description: "A SIGHUP reload failed validation or TLS certificate parsing on {{ $labels.instance }}; the daemon stayed fail-closed on its previous active configuration."
+
+      - alert: HaldirOutboxDeadLetters
+        expr: increase(haldir_outbox_dead_letter_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          service: haldir
+        annotations:
+          summary: "Haldir enforcement outbox rows moved to dead_letter ({{ $labels.instance }})"
+          description: "One or more enforcement commands exhausted retries on {{ $labels.instance }}. Run `haldir bans dead-letters` and `haldir bans requeue-dead-letters`."
+
+      - alert: HaldirZeroRuleWafBurst
+        expr: sum(increase(haldir_waf_detections_total[5m])) > 25
+        for: 1m
+        labels:
+          severity: warning
+          service: haldir
+        annotations:
+          summary: "Haldir Zero-Rule syntactic WAF burst detected"
+          description: "Zero-Rule WAF detections (SQLi/XSS/Shell/XXE/SSTI/NoSQLi) exceeded 25 in 5m (value: {{ $value }})."
+
+      - alert: HaldirLateralOrDecoyActivity
+        expr: (sum(increase(haldir_ssh_lateral_movement_total[5m])) or vector(0)) + (sum(increase(haldir_decoy_service_events_total[5m])) or vector(0)) + (sum(increase(haldir_internal_api_decoys_total[5m])) or vector(0)) > 0
+        for: 0m
+        labels:
+          severity: critical
+          service: haldir
+        annotations:
+          summary: "Haldir lateral movement or decoy service intrusion detected"
+          description: "An attacker interacted with SSH lateral decoys, internal API decoys, or Redis/MySQL/Elasticsearch/PostgreSQL decoys (value: {{ $value }})."
+
+      - alert: HaldirXdpDropSurge
+        expr: sum(increase(haldir_xdp_packets_total{action="drop"}[5m])) > 1000
+        for: 1m
+        labels:
+          severity: warning
+          service: haldir
+        annotations:
+          summary: "Haldir kernel XDP drop surge detected"
+          description: "XDP_DROP packet counter exceeded 1000 packets in 5m (value: {{ $value }})."

@@ -251,6 +251,10 @@ jobs:
           expected = [
               "fuzz_camouflage",
               "fuzz_canonical",
+              "fuzz_decoy_elastic",
+              "fuzz_decoy_mysql",
+              "fuzz_decoy_postgres",
+              "fuzz_decoy_redis",
               "fuzz_exploit_traps",
               "fuzz_proxy_v2",
               "fuzz_sanitizer",
@@ -258,7 +262,7 @@ jobs:
               "fuzz_vfs_shell",
               "fuzz_waf",
           ]
-          assert len(bins) == 8 and bins == expected, f"unexpected fuzz targets: {bins}"
+          assert len(bins) == 12 and bins == expected, f"unexpected fuzz targets: {bins}"
           print(f"Verified {len(bins)} fuzz targets: {bins}")
           '
 

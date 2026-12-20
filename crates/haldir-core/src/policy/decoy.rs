@@ -9,7 +9,7 @@ pub const DEFAULT_DECOY_MAX_CONNECTIONS_PER_IP: usize = 8;
 /// Default idle timeout (in seconds) for decoy protocol sessions.
 pub const DEFAULT_DECOY_IDLE_TIMEOUT_SECS: u64 = 15;
 
-/// Opt-in network deception service listeners (`[decoy_services]`: Redis, MySQL, Elasticsearch).
+/// Opt-in network deception service listeners (`[decoy_services]`: Redis, MySQL, PostgreSQL, Elasticsearch).
 ///
 /// Strictly opt-in (`enabled = false` by default) so existing deployments remain
 /// untouched unless an operator explicitly enables `[decoy_services]`.
@@ -19,6 +19,7 @@ pub struct DecoyServicesConfig {
     pub enabled: bool,
     pub redis_listen_addr: Option<String>,
     pub mysql_listen_addr: Option<String>,
+    pub postgres_listen_addr: Option<String>,
     pub elasticsearch_listen_addr: Option<String>,
     pub max_connections: usize,
     pub max_connections_per_ip: usize,
@@ -31,6 +32,7 @@ impl Default for DecoyServicesConfig {
             enabled: false,
             redis_listen_addr: None,
             mysql_listen_addr: None,
+            postgres_listen_addr: None,
             elasticsearch_listen_addr: None,
             max_connections: DEFAULT_DECOY_MAX_CONNECTIONS,
             max_connections_per_ip: DEFAULT_DECOY_MAX_CONNECTIONS_PER_IP,
@@ -55,6 +57,14 @@ impl DecoyServicesConfig {
         {
             return Err(ConfigError::InvalidValue {
                 field: "decoy_services.mysql_listen_addr",
+                reason: "must not be empty when set",
+            });
+        }
+        if let Some(addr) = &self.postgres_listen_addr
+            && addr.trim().is_empty()
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "decoy_services.postgres_listen_addr",
                 reason: "must not be empty when set",
             });
         }
@@ -87,6 +97,7 @@ impl DecoyServicesConfig {
         if self.enabled
             && self.redis_listen_addr.is_none()
             && self.mysql_listen_addr.is_none()
+            && self.postgres_listen_addr.is_none()
             && self.elasticsearch_listen_addr.is_none()
         {
             return Err(ConfigError::InvalidValue {

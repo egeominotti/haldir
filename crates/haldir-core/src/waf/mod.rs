@@ -2,23 +2,31 @@ mod anomaly;
 mod decode;
 #[cfg(kani)]
 pub mod kani_proofs;
+mod multipart;
 mod sqli_grammar;
 mod sqli_lexer;
 mod xss_shell_lexer;
+mod xxe_ssti_nosqli;
 
 use serde::{Deserialize, Serialize};
 
 use crate::canonical::normalize_path_cow;
-use crate::policy::{MAX_WAF_INSPECT_POST_BODY_BYTES, WafConfig};
+use crate::policy::WafConfig;
 
 pub use anomaly::{AdaptiveRateGuard, MAX_RATE_TRACKED_IPS, detect_protocol_anomaly};
 
+#[cfg(kani)]
+pub(super) use decode::has_raw_or_encoded_backslash;
 use decode::{
-    MAX_FIELD_SCAN_BYTES, STACK_DECODE_BYTES, content_type_mime, decode_percent_3pass,
-    ends_with_ci, is_binary_mime, visit_cookie_values, walk_json_strings,
+    MAX_FIELD_SCAN_BYTES, STACK_DECODE_BYTES, decode_percent_3pass, visit_cookie_values,
+};
+use multipart::inspect_body;
+use xxe_ssti_nosqli::{
+    detect_nosqli_param_key, detect_syntactic_nosqli_value, detect_syntactic_ssti,
+    detect_syntactic_xxe,
 };
 
-const MAX_QUERY_PARAMS_INSPECTED: usize = 64;
+pub(super) const MAX_QUERY_PARAMS_INSPECTED: usize = 64;
 const MAX_DELIMITED_PARAMS_INDIVIDUAL: usize = 256;
 
 /// High-precision finding class emitted by the opt-in zero-rule WAF.
@@ -28,6 +36,9 @@ pub enum WafFindingKind {
     SyntacticSqli,
     SyntacticXss,
     SyntacticShell,
+    SyntacticXxe,
+    SyntacticSsti,
+    SyntacticNosqli,
     ProtocolAnomaly,
     AdaptiveRateLimit,
 }
@@ -39,6 +50,9 @@ impl WafFindingKind {
             Self::SyntacticSqli => "syntactic_sqli",
             Self::SyntacticXss => "syntactic_xss",
             Self::SyntacticShell => "syntactic_shell",
+            Self::SyntacticXxe => "syntactic_xxe",
+            Self::SyntacticSsti => "syntactic_ssti",
+            Self::SyntacticNosqli => "syntactic_nosqli",
             Self::ProtocolAnomaly => "protocol_anomaly",
             Self::AdaptiveRateLimit => "adaptive_rate_limit",
         }
@@ -69,7 +83,7 @@ pub struct WafRequestView<'a> {
 pub fn is_path_excluded(path: &str, exclude_paths: &[String]) -> bool {
     if exclude_paths.is_empty() { return false; }
     let raw_path = path.split(['?', '#']).next().unwrap_or(path);
-    if has_raw_or_encoded_backslash(raw_path) { return false; }
+    if decode::has_raw_or_encoded_backslash(raw_path) { return false; }
     let Ok(norm_path) = normalize_path_cow(raw_path) else { return false; };
     let np = norm_path.as_ref();
     if np.contains('\\') { return false; }
@@ -82,26 +96,6 @@ pub fn is_path_excluded(path: &str, exclude_paths: &[String]) -> bool {
         if np == p || (np.starts_with(p) && np.as_bytes().get(p.len()) == Some(&b'/')) {
             return true;
         }
-    }
-    false
-}
-
-pub(super) fn has_raw_or_encoded_backslash(raw: &str) -> bool {
-    raw.as_bytes().contains(&b'\\') || contains_encoded_backslash(raw)
-}
-
-fn contains_encoded_backslash(raw: &str) -> bool {
-    let b = raw.as_bytes();
-    for (i, &c) in b.iter().enumerate() {
-        if c != b'%' { continue; }
-        let (mut p, mut n) = (i.saturating_add(1), 0u8);
-        while n < 4 && b.get(p..p.saturating_add(2)) == Some(b"25") { p = p.saturating_add(2); n += 1; }
-        let s1 = if b.get(p) == Some(&b'5') { 1usize }
-            else if n > 0 && b.get(p..p.saturating_add(3)) == Some(b"%35") { 3 } else { continue };
-        let q = p.saturating_add(s1);
-        if b.get(q).is_some_and(|x| x.eq_ignore_ascii_case(&b'c'))
-            || (n > 0 && b.get(q..q.saturating_add(3)).is_some_and(|s| s.eq_ignore_ascii_case(b"%63") || s.eq_ignore_ascii_case(b"%43")))
-        { return true; }
     }
     false
 }
@@ -139,49 +133,6 @@ pub fn inspect_request(cfg: &WafConfig, req: &WafRequestView<'_>) -> Option<WafF
     None
 }
 
-fn inspect_body(
-    cfg: &WafConfig,
-    req: &WafRequestView<'_>,
-    stack: &mut [u8; STACK_DECODE_BYTES],
-    scratch: &mut Vec<u8>,
-) -> Option<WafFinding> {
-    let is_write = req.method.eq_ignore_ascii_case("POST")
-        || req.method.eq_ignore_ascii_case("PUT")
-        || req.method.eq_ignore_ascii_case("PATCH");
-    if !is_write || cfg.inspect_post_body_bytes == 0 {
-        return None;
-    }
-    let raw = req.body.filter(|b| !b.is_empty())?;
-    let limit = cfg.inspect_post_body_bytes.min(MAX_WAF_INSPECT_POST_BODY_BYTES);
-    let body = raw.get(..raw.len().min(limit)).unwrap_or(raw);
-    let ct = content_type_mime(req.headers);
-
-    if ct.is_some_and(|m| m.eq_ignore_ascii_case("application/x-www-form-urlencoded")) {
-        let (finding, count) = inspect_delimited_params(cfg, body, limit, "body", stack, scratch);
-        if finding.is_some() {
-            return finding;
-        }
-        if count > MAX_QUERY_PARAMS_INSPECTED && cfg.protocol_anomalies {
-            return Some(WafFinding {
-                kind: WafFindingKind::ProtocolAnomaly,
-                fingerprint: "proto:hpp_form_flood",
-                location: "body",
-            });
-        }
-        return None;
-    }
-    if ct.is_some_and(|m| m.eq_ignore_ascii_case("application/json") || ends_with_ci(m, "+json")) {
-        if let Ok(root) = serde_json::from_slice::<serde_json::Value>(body) {
-            return walk_json_strings(&root, |s| inspect_slice(cfg, s.as_bytes(), false, limit, "body", stack, scratch));
-        }
-        return inspect_slice(cfg, body, false, limit, "body", stack, scratch);
-    }
-    if ct.is_some_and(is_binary_mime) {
-        return None;
-    }
-    inspect_slice(cfg, body, false, limit, "body", stack, scratch)
-}
-
 fn inspect_headers(
     cfg: &WafConfig,
     headers: &[(&str, &str)],
@@ -210,7 +161,7 @@ fn inspect_headers(
 
 fn is_suspicious_key(k: &[u8]) -> bool {
     k.iter().any(|&b| {
-        matches!(b, b'\'' | b'"' | b'<' | b';' | b'$' | b'`' | b'|' | b'(' | b'%')
+        matches!(b, b'\'' | b'"' | b'<' | b';' | b'$' | b'`' | b'|' | b'(' | b'%' | b'[')
     })
 }
 
@@ -225,6 +176,12 @@ fn inspect_kv_segment(
     if let Some(eq) = seg.iter().position(|&b| b == b'=') {
         let k = seg.get(..eq).unwrap_or(&[]);
         let v = seg.get(eq + 1..).unwrap_or(&[]);
+        if cfg.syntactic_nosqli && is_suspicious_key(k) {
+            let dec_k = decode_percent_3pass(k, true, limit, stack, scratch);
+            if let Some(fp) = detect_nosqli_param_key(dec_k) {
+                return Some(WafFinding { kind: WafFindingKind::SyntacticNosqli, fingerprint: fp, location });
+            }
+        }
         if let Some(f) = inspect_slice(cfg, v, true, limit, location, stack, scratch) {
             return Some(f);
         }
@@ -240,7 +197,7 @@ fn inspect_kv_segment(
     }
 }
 
-fn inspect_delimited_params(
+pub(super) fn inspect_delimited_params(
     cfg: &WafConfig,
     raw: &[u8],
     limit: usize,
@@ -273,7 +230,7 @@ fn inspect_delimited_params(
     (None, count)
 }
 
-fn inspect_slice(
+pub(super) fn inspect_slice(
     cfg: &WafConfig,
     raw: &[u8],
     plus_as_space: bool,
@@ -294,6 +251,15 @@ fn inspect_slice(
     }
     if cfg.syntactic_shell && let Some(fp) = xss_shell_lexer::detect_syntactic_shell(decoded) {
         return Some(WafFinding { kind: WafFindingKind::SyntacticShell, fingerprint: fp, location });
+    }
+    if cfg.syntactic_xxe && let Some(fp) = detect_syntactic_xxe(decoded) {
+        return Some(WafFinding { kind: WafFindingKind::SyntacticXxe, fingerprint: fp, location });
+    }
+    if cfg.syntactic_ssti && let Some(fp) = detect_syntactic_ssti(decoded) {
+        return Some(WafFinding { kind: WafFindingKind::SyntacticSsti, fingerprint: fp, location });
+    }
+    if cfg.syntactic_nosqli && let Some(fp) = detect_syntactic_nosqli_value(decoded) {
+        return Some(WafFinding { kind: WafFindingKind::SyntacticNosqli, fingerprint: fp, location });
     }
     None
 }

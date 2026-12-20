@@ -2,6 +2,24 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Verified `v0.2.6` Release Preparation (`protocols-waf-deception-xdp-reload-cli-013`) — 13/13 `feature_list.json` Passing
+
+- **Critical Production Fix (POSIX `fcntl` SQLite WAL Lock Preservation)**:
+  - Fixed `tighten_sqlite_file_permissions` in `crates/haldir-storage/src/store/mod.rs` (discovered on live `dmluxurybrands-com` `v0.2.5`) where `File::open()` + `close()` on already-open SQLite DB/WAL/SHM files released all process-wide POSIX `fcntl(F_SETLK)` `DMS` locks on `-shm`, allowing concurrent CLI invocations (`haldir report`, `haldir top`, `haldir bans`) to unlink `-wal`/`-shm` out from under the running daemon. Replaced with symlink-checked `chmod(2)` (`set_permissions`) only when mode != `0600`, guarded by red-green multi-process regression test `test_multiprocess_cli_reader_never_unlinks_active_daemon_sqlite_wal`.
+- **Modern HTTP Protocols & Extended Zero-Rule WAF (`haldir-http`, `haldir-core::waf`)**:
+  - Full HTTP/1.0, HTTP/1.1, HTTP/2 (`h2` ALPN + `h2c` cleartext via `hyper-util` `auto::Builder`), HTTP/3 (`h3` over `quinn` QUIC/UDP using `rustls-aws-lc-rs`, zero `ring`, with automatic `Alt-Svc` advertisement and `Body::empty()` GET/HEAD smuggling parity), and WebSocket (`101 Switching Protocols` bidirectional tunnel with pre-upgrade WAF/canary inspection).
+  - Zero-Rule WAF extended with linear-time XML/XXE, SSTI, NoSQLi (`crates/haldir-core/src/waf/xxe_ssti_nosqli.rs`), and `multipart/form-data` text/filename inspection skipping binary upload parts (`crates/haldir-core/src/waf/multipart.rs`).
+- **Deception Layer, PostgreSQL Decoy, Fuzzing & HTTP LLM Wiring (`haldir-decoy`, `haldir-http`, `haldir-ssh`, `haldir-storage`, `fuzz/`)**:
+  - Added PostgreSQL wire protocol v3 decoy listener (`crates/haldir-decoy/src/postgres.rs`) aligned with Ubuntu VFS `billing_prod`, plus 4 new panic-free fuzz targets (`fuzz_decoy_{redis,mysql,elastic,postgres}`) bringing `fuzz/` to 12 targets verified in CI.
+  - Wired `DeceptionLlm::simulate_http` into `haldir-http` (`crates/haldir-http/src/llm_tarpit.rs`) behind `RouterState` bulkheads + `PassiveOnlySanitizer` with seamless fallback to the Zero-LLM maze, and added SQLite schema V2 (`llm_call_events`) so `haldir report` (`defender_llm_calls`) and Prometheus (`haldir_llm_calls_total`) reflect real HTTP/SSH LLM usage.
+- **Kernel XDP Telemetry, Multi-NIC & CIDR/Prefix Bans (`formal/tla/`, `haldir-ebpf-common`, `haldir-ebpf`, `haldir-enforce`, `haldir-cli`)**:
+  - Updated `HaldirSafety.tla`, `HaldirSafetyTrace.tla`, and added 15th Kani proof (`verify_xdp_cidr_allowlist_and_tarpit_precedence`) for `DropCidr` & `evaluate_xdp_lookup_with_cidr` (`allowlist > exact PASS_TO_TARPIT > CIDR DROP`).
+  - Added `XdpStats` `PerCpuArray<XdpStats, 1>` telemetry in `haldir-ebpf`, userspace reader + `xdp_stats_poller.rs` exporting `haldir_xdp_packets_total`, multi-NIC attachment (`enforce.ebpf_interfaces`), and end-to-end `EnforcementAction::DropCidr` + automatic `enforce.ipv6_prefix_ban_len` escalation across `BanTable`, XDP `LpmTrie`, `nftables`/`pf`, Cloudflare, CrowdSec (`Range`), OCSF (`subnet_uid`), SQLite, admin unban, and `haldir bans ban-cidr` / `haldir unban <ip|cidr>`.
+- **Zero-Downtime `SIGHUP` Hot-Reload & Day-2 Operator CLI (`haldir-http`, `haldir-ssh`, `haldir-tetragon`, `haldir-decoy`, `haldir-cli`)**:
+  - Lock-free live TLS certificate rotation (`ArcSwap<Option<TlsAcceptor>>` + `quinn::Endpoint::set_server_config`) with fail-closed PEM validation, plus lock-free `SshReloadHandle`, `DecoyReloadHandle`, and `TetragonReloadHandle` eliminating policy drift restarts.
+  - Added `haldir update` (`--check`, `--rollback`, `--offline-dir`, SHA-256 verification, flat tar guard, atomic `.prev` swap), `haldir doctor`, `haldir status`, `haldir reload`, Zero-Rule WAF support in `haldir check`, and expanded `deploy/observability/prometheus-alerts.yml`.
+- **Verified locally (macOS Apple Silicon, Rust `1.98.1`)**: `./scripts/check-agent-invariants.sh` (8/8), `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace --locked` (0 failures), `loom_concurrency` (3/3), `haldir sim --seeds 200 --ticks 1000` (200k events, 0 violations), `haldir eval` (`F1=0.9091`, `0.0000` FP), `./scripts/test-install.sh`, zero `ring`, 12 fuzz targets. CI-only Linux/Java/Kani gates (`formal-tla`, `formal-kani`, `linux-ebpf-check`, `cargo-deny`/`cargo-audit`) remain wired in `.github/workflows/ci.yml`.
+
 ## Verified `v0.2.5` Release — 12/12 `feature_list.json` Passing
 
 - **Supply Chain, Binary Hardening & Linux Landlock**:

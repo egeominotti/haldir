@@ -122,8 +122,8 @@ Drop confirmed scanners in Linux kernel XDP and isolate Kubernetes pods via Cili
 
 | Layer | Mechanism | Safety Guarantee |
 | --- | --- | --- |
-| Linux XDP (`aya-ebpf`) | 1-click integrated XDP loader (`ebpf_program_path` + `ebpf_interface`, `DRV_MODE` with automatic `SKB_MODE` fallback; `haldir-ebpf.o` bundled in GitHub Releases + `SHA256SUMS` + Sigstore) pinning BTF maps at `/sys/fs/bpf/haldir` (`ALLOWLIST_V4`/`ALLOWLIST_V6` `LpmTrie`, `BLOCKLIST_V4`/`BLOCKLIST_V6` `LruHashMap`, 2-tag QinQ VLAN support) | Kernel `LpmTrie` allowlists (including mirrored `::ffff:a.b.c.d/(96+p)`) always beat blocklists and reconcile stale CIDRs on startup and `SIGHUP` |
-| OS Firewall | `enforce.firewall_backend = "nftables" \| "pf"` with `firewall_dry_run` | Allowlist CIDRs never dropped and hot-updated on `SIGHUP` |
+| Linux XDP (`aya-ebpf`) | 1-click integrated multi-NIC XDP loader (`ebpf_program_path` + `ebpf_interfaces` / `ebpf_interface`, `DRV_MODE` with automatic `SKB_MODE` fallback; `haldir-ebpf.o` bundled in GitHub Releases + `SHA256SUMS` + Sigstore) pinning BTF maps at `/sys/fs/bpf/haldir` (`ALLOWLIST_V4`/`ALLOWLIST_V6` `LpmTrie`, exact `BLOCKLIST_V4`/`V6` `LruHashMap`, CIDR `BLOCKLIST_CIDR_V4`/`V6` `LpmTrie`, `PerCpuArray<XdpStats, 1>` packet telemetry exported as `haldir_xdp_packets_total`, 2-tag QinQ VLAN) | Kernel `LpmTrie` allowlists beat exact and CIDR blocklists (`allowlist > exact PASS_TO_TARPIT > CIDR DROP`), proven by 2 Kani harnesses and reconciled on startup & `SIGHUP` |
+| OS Firewall | `enforce.firewall_backend = "nftables" \| "pf"` with `firewall_dry_run` supporting both `DropIp` and `DropCidr` prefix bans | Allowlist CIDRs never dropped and hot-updated on `SIGHUP` |
 | Cilium Tetragon | `haldir-tetragon` streams `unix:///var/run/tetragon/tetragon.sock` (or TCP) gRPC, tails JSONL (`json_log_path`), and ingests `process_lsm` & `kprobe` events; pair with `haldir canary plant` and `deploy/tetragon/haldir-kernel-deception.yaml` | Matches `canary_path_prefixes` / `sigkill_policies` with `(binary, pid, uid)` context, emits `IsolateWorkload` or `DropIp`, and feeds [Multi-Layer Kill-Chain Correlation](../parallel-deception/#parallel-deception) |
 
 ```toml title="haldir.toml"
@@ -132,8 +132,9 @@ firewall_backend = "nftables"   # "none" | "nftables" | "pf"
 firewall_dry_run = true
 ebpf_enabled = false            # Linux + --features ebpf
 ebpf_pin_path = "/sys/fs/bpf/haldir"
-# ebpf_interface = "eth0"
+# ebpf_interfaces = ["eth0", "eth1"]                           # multi-NIC attach (merged with legacy ebpf_interface)
 # ebpf_program_path = "/usr/local/share/haldir/haldir-ebpf.o"  # 1-click DRV_MODE -> SKB_MODE loader; omit to open pre-pinned maps only
+# ipv6_prefix_ban_len = 64                                     # optional: escalate native IPv6 drops to /64 DropCidr bans (16..=128)
 
 [tetragon]
 enabled = false

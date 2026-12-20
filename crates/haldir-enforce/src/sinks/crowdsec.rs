@@ -72,18 +72,46 @@ impl CrowdSecLapiEnforcer {
     }
 
     async fn send_command(&self, cmd: &EnforcementCommand) -> Result<(), EnforceError> {
-        let (ip, ttl_secs) = match &cmd.action {
-            EnforcementAction::DropIp { ip, ttl_secs } => (
-                canonical_ip(*ip),
-                effective_ttl_secs(cmd.ttl_secs, Some(*ttl_secs)),
-            ),
+        let (source_scope, decision_scope, value_str, ttl_secs) = match &cmd.action {
+            EnforcementAction::DropIp { ip, ttl_secs } => {
+                let canon = canonical_ip(*ip);
+                if is_allowlisted(&self.allowlist.load(), canon) {
+                    return Ok(());
+                }
+                (
+                    "ip",
+                    "Ip",
+                    canon.to_string(),
+                    effective_ttl_secs(cmd.ttl_secs, Some(*ttl_secs)),
+                )
+            }
+            EnforcementAction::DropCidr { cidr, ttl_secs } => {
+                let canon = canonicalize_net(*cidr).trunc();
+                if self.allowlist.load().iter().any(|a| a.contains(&canon)) {
+                    return Ok(());
+                }
+                (
+                    "range",
+                    "Range",
+                    canon.to_string(),
+                    effective_ttl_secs(cmd.ttl_secs, Some(*ttl_secs)),
+                )
+            }
             EnforcementAction::TarpitIp {
                 actor: ActorKey::Ip(ip),
                 ttl_secs,
-            } => (
-                canonical_ip(*ip),
-                effective_ttl_secs(cmd.ttl_secs, Some(*ttl_secs)),
-            ),
+            } => {
+                let canon = canonical_ip(*ip);
+                if is_allowlisted(&self.allowlist.load(), canon) {
+                    return Ok(());
+                }
+                (
+                    "ip",
+                    "Ip",
+                    canon.to_string(),
+                    effective_ttl_secs(cmd.ttl_secs, Some(*ttl_secs)),
+                )
+            }
             // NAT-safe: never ban an entire shared NAT IP for a session-scoped tarpit or
             // non-IP workload/credential/audit directive.
             _ => return Ok(()),
@@ -91,19 +119,14 @@ impl CrowdSecLapiEnforcer {
         if ttl_secs == 0 {
             return Ok(());
         }
-        let allowlist = self.allowlist.load();
-        if is_allowlisted(&allowlist, ip) {
-            return Ok(());
-        }
 
-        let ip_str = ip.to_string();
         let duration = format!("{ttl_secs}s");
         let start_at = format_rfc3339_utc(cmd.created_at_ms);
         let stop_at =
             format_rfc3339_utc(cmd.created_at_ms.saturating_add(ttl_secs.saturating_mul(1000)));
         let key_prefix = encode_hex_lower(&cmd.idempotency_key[..8]);
         let message = format!(
-            "haldir:{key_prefix} action={} ip={ip_str}",
+            "haldir:{key_prefix} action={} target={value_str}",
             cmd.action.discriminant()
         );
 
@@ -120,14 +143,14 @@ impl CrowdSecLapiEnforcer {
             "simulated": false,
             "events": [],
             "source": {
-                "scope": "ip",
-                "value": ip_str,
+                "scope": source_scope,
+                "value": value_str,
             },
             "decisions": [{
                 "origin": "haldir",
                 "type": "ban",
-                "scope": "Ip",
-                "value": ip_str,
+                "scope": decision_scope,
+                "value": value_str,
                 "duration": duration,
                 "scenario": CROWDSEC_SCENARIO,
             }],

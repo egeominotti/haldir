@@ -75,7 +75,7 @@ fn build_elastic_response(
     } else {
         path
     };
-    let allowed = &state.policy.http.allowed_origin;
+    let allowed = &state.policy().http.allowed_origin;
 
     if matches!(method, "GET" | "HEAD") && normalized == "/" {
         let (cluster_uuid, node_name) = derive_elastic_identity(&state.node_secret);

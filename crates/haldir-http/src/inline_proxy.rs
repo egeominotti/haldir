@@ -90,6 +90,11 @@ async fn handle_inline_proxy(
                 Ok(req) => req,
                 Err(resp) => return resp,
             };
+            if state.policy().http.enable_websocket
+                && crate::ws_proxy::is_websocket_upgrade(req.method(), req.headers())
+            {
+                return crate::ws_proxy::handle_websocket_upgrade(&state, &ctx, req).await;
+            }
             forward_upstream(&state, &ctx, req).await
         }
     }

@@ -871,3 +871,169 @@ fn test_forensic_report_correlates_multi_layer_and_cross_ip_kill_chain_campaigns
     assert_eq!(parsed["coordinated_campaigns"][0]["severity"], "critical");
     assert_eq!(parsed["coordinated_campaigns"][0]["campaign_id"], camp.campaign_id);
 }
+
+#[tokio::test]
+async fn test_cidr_ban_list_unban_and_prometheus_metrics_parser() {
+    use haldir_cli::top::parse_prometheus_metrics;
+    use haldir_cli::{ban_cidr_cmd, list_bans_cmd, unban_target_cmd};
+    use ipnet::IpNet;
+
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("cidr-ops.db");
+    let cfg_path = dir.path().join("haldir.toml");
+    let mut cfg = haldir_core::HaldirConfig::default();
+    cfg.storage.sqlite_path = db_path.display().to_string();
+    cfg.http.admin_listen_addr = "127.0.0.1:1".to_owned();
+    cfg.allowlist_cidrs = vec!["10.0.0.0/8".parse().expect("allow")];
+    std::fs::write(&cfg_path, "").expect("touch cfg");
+
+    // Initialize DB.
+    let store = SqliteStore::open(&db_path).expect("open db");
+    store.close().expect("close");
+
+    // Reject banning an allowlisted subnet.
+    let allow_cidr: IpNet = "10.1.2.0/24".parse().expect("allow cidr");
+    assert!(ban_cidr_cmd(&cfg_path, &cfg, allow_cidr, 3600).is_err());
+
+    // Enqueue a /64 IPv6 CIDR ban, list it via SQLite fallback, then unban via unban_target_cmd.
+    let cidr: IpNet = "2001:db8:abcd:1234::99/64".parse().expect("v6 cidr");
+    let created = ban_cidr_cmd(&cfg_path, &cfg, cidr, 3600).expect("ban cidr");
+    assert_eq!(created.kind, "cidr");
+    assert_eq!(created.target, "2001:db8:abcd:1234::/64");
+    assert_eq!(created.verdict, "drop");
+
+    let listed = list_bans_cmd(&cfg_path, &cfg).await.expect("list bans");
+    assert_eq!(listed.source, "sqlite");
+    assert!(listed.bans.iter().any(|b| b.kind == "cidr" && b.target == "2001:db8:abcd:1234::/64"));
+
+    let unbanned = unban_target_cmd(&cfg_path, &cfg, "2001:db8:abcd:1234::/64")
+        .await
+        .expect("unban cidr");
+    assert_eq!(unbanned.ip, "2001:db8:abcd:1234::/64");
+    assert_eq!(unbanned.storage_removed, 1);
+
+    let after = list_bans_cmd(&cfg_path, &cfg).await.expect("list after unban");
+    assert!(!after.bans.iter().any(|b| b.target == "2001:db8:abcd:1234::/64"));
+
+    // Verify Prometheus metrics parser covers all newly added telemetry families.
+    let metrics_text = "\
+haldir_xdp_packets_total{action=\"drop\",ip_version=\"v4\"} 142
+haldir_xdp_packets_total{action=\"pass\",ip_version=\"v4\"} 9900
+haldir_xdp_packets_total{action=\"tarpit_pass\",ip_version=\"v6\"} 17
+haldir_xdp_packets_total{action=\"drop\",ip_version=\"v6\"} 64
+haldir_http3_requests_total 33
+haldir_websocket_upgrades_total 9
+haldir_llm_calls_total{surface=\"http\",tier=\"tier1\"} 5
+haldir_llm_calls_total{surface=\"ssh\",tier=\"tier1\"} 2
+haldir_decoy_service_events_total{service=\"postgres\"} 8
+haldir_waf_detections_total{kind=\"syntactic_xxe\"} 3
+haldir_waf_detections_total{kind=\"syntactic_ssti\"} 4
+haldir_waf_detections_total{kind=\"syntactic_nosqli\"} 5
+";
+    let parsed = parse_prometheus_metrics(metrics_text);
+    assert_eq!(parsed.xdp_drop_v4, 142);
+    assert_eq!(parsed.xdp_pass_v4, 9900);
+    assert_eq!(parsed.xdp_tarpit_pass_v6, 17);
+    assert_eq!(parsed.xdp_drop_v6, 64);
+    assert_eq!(parsed.http3_requests, 33);
+    assert_eq!(parsed.websocket_upgrades, 9);
+    assert_eq!(parsed.llm_calls_http, 5);
+    assert_eq!(parsed.llm_calls_ssh, 2);
+    assert_eq!(parsed.decoy_postgres, 8);
+    assert_eq!(parsed.waf_xxe, 3);
+    assert_eq!(parsed.waf_ssti, 4);
+    assert_eq!(parsed.waf_nosqli, 5);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_multiprocess_cli_reader_never_unlinks_active_daemon_sqlite_wal() {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("live-wal.db");
+    let wal_path = dir.path().join("live-wal.db-wal");
+    let shm_path = dir.path().join("live-wal.db-shm");
+
+    let store = SqliteStore::open(&db_path).expect("daemon open sqlite");
+    let now = 1_797_809_500_000u64;
+    let write_event = |idx: u8, ts: u64| {
+        let ip: IpAddr = format!("198.51.100.{idx}").parse().expect("ip");
+        let action = EnforcementAction::DropIp { ip, ttl_secs: 3600 };
+        let cmd = EnforcementCommand::new(action.clone(), None, u64::from(idx), ts, 3600);
+        store
+            .record_trip_and_enqueue_atomic(
+                &CanaryTripRecord {
+                    timestamp_ms: ts,
+                    actor: ActorKey::Ip(ip),
+                    canary_id: CanaryId([idx; 8]),
+                    kind: CanaryKind::Route,
+                    token_hash: [idx; 32],
+                    source: "wal_lock_test".to_owned(),
+                    action: action.clone(),
+                    shadow_mode: false,
+                },
+                &[cmd],
+                &AuditRecord {
+                    timestamp_ms: ts,
+                    actor: ActorKey::Ip(ip),
+                    actor_class: ActorClass::Scanner,
+                    containment: ContainmentState::Blocked,
+                    offense_count: 1,
+                    canary_id: Some(CanaryId([idx; 8])),
+                    canary_kind: Some(CanaryKind::Route),
+                    action: Some(action),
+                    decision: "deny_blocked".to_owned(),
+                    shadow_mode: false,
+                    reason: "hard_canary_tripped".to_owned(),
+                },
+            )
+            .expect("record event");
+    };
+
+    write_event(11, now);
+    let wal_ino_before = std::fs::metadata(&wal_path).expect("wal exists").ino();
+    let shm_ino_before = std::fs::metadata(&shm_path).expect("shm exists").ino();
+
+    // Spawn a separate OS process (`haldir report`) that opens and closes the same WAL DB.
+    let bin = env!("CARGO_BIN_EXE_haldir");
+    let r1 = Command::new(bin)
+        .args(["report", "--sqlite-path"])
+        .arg(&db_path)
+        .args(["--format", "json"])
+        .output()
+        .expect("run haldir report #1");
+    assert!(r1.status.success(), "report #1 failed: {}", String::from_utf8_lossy(&r1.stderr));
+    let j1: Value = serde_json::from_slice(&r1.stdout).expect("json #1");
+    assert_eq!(j1["summary"]["total_events"], 1);
+
+    // CRITICAL: `-wal` and `-shm` MUST still exist with the exact same inodes (never unlinked!).
+    assert_eq!(
+        std::fs::metadata(&wal_path).expect("wal still present").ino(),
+        wal_ino_before,
+        "external CLI process unlinked live daemon -wal inode!"
+    );
+    assert_eq!(
+        std::fs::metadata(&shm_path).expect("shm still present").ino(),
+        shm_ino_before,
+        "external CLI process unlinked live daemon -shm inode!"
+    );
+
+    // Subsequent daemon write MUST be immediately visible to a second external CLI process!
+    write_event(22, now + 1_000);
+    let r2 = Command::new(bin)
+        .args(["report", "--sqlite-path"])
+        .arg(&db_path)
+        .args(["--format", "json"])
+        .output()
+        .expect("run haldir report #2");
+    assert!(r2.status.success(), "report #2 failed: {}", String::from_utf8_lossy(&r2.stderr));
+    let j2: Value = serde_json::from_slice(&r2.stdout).expect("json #2");
+    assert_eq!(
+        j2["summary"]["total_events"], 2,
+        "post-CLI daemon write was lost to an unlinked WAL!"
+    );
+
+    store.close().expect("close store");
+}

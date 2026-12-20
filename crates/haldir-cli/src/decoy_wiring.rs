@@ -2,7 +2,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use haldir_core::{CanaryEngine, HaldirConfig};
-use haldir_decoy::{DecoyDeps, DecoyError, HaldirDecoyServer, register_decoy_canaries};
+use haldir_decoy::{
+    DecoyDeps, DecoyError, DecoyReloadHandle, HaldirDecoyServer, register_decoy_canaries,
+};
 use haldir_enforce::BanTable;
 use haldir_storage::SqliteStore;
 use tokio::sync::watch;
@@ -16,6 +18,7 @@ pub(crate) struct DecoyBoundAddrs {
     pub(crate) redis: Option<SocketAddr>,
     pub(crate) mysql: Option<SocketAddr>,
     pub(crate) elasticsearch: Option<SocketAddr>,
+    pub(crate) postgres: Option<SocketAddr>,
 }
 
 /// Registers deterministic AWS `AKIA` canaries for enabled `[decoy_services]` without
@@ -31,7 +34,12 @@ pub(crate) async fn register_decoy_service_canaries(
         return Ok(());
     }
     let set = register_decoy_canaries(probe, node_secret);
-    for canary in [&set.redis.aws_canary, &set.mysql.aws_canary, &set.elastic.aws_canary] {
+    for canary in [
+        &set.redis.aws_canary,
+        &set.mysql.aws_canary,
+        &set.elastic.aws_canary,
+        &set.postgres.aws_canary,
+    ] {
         if !engine.has_canary(canary.id) {
             engine.register_static(canary.clone());
             store.save_canary_async(canary).await?;
@@ -61,19 +69,22 @@ pub(crate) fn bind_decoy_server(
     Ok(Some(server))
 }
 
-/// Spawns a bound [`HaldirDecoyServer`] into `tasks` and returns its bound listener addresses.
+/// Spawns a bound [`HaldirDecoyServer`] into `tasks` and returns its bound listener addresses
+/// plus its lock-free hot-reload handle.
 pub(crate) fn spawn_decoy_server(
     server: Option<HaldirDecoyServer>,
     shutdown_rx: &watch::Receiver<bool>,
     tasks: &mut Vec<JoinHandle<()>>,
-) -> DecoyBoundAddrs {
+) -> (DecoyBoundAddrs, Option<DecoyReloadHandle>) {
     let Some(server) = server else {
-        return DecoyBoundAddrs::default();
+        return (DecoyBoundAddrs::default(), None);
     };
+    let reload = server.reload_handle();
     let addrs = DecoyBoundAddrs {
         redis: server.redis_addr(),
         mysql: server.mysql_addr(),
         elasticsearch: server.elasticsearch_addr(),
+        postgres: server.postgres_addr(),
     };
     let rx = shutdown_rx.clone();
     tasks.push(tokio::spawn(async move {
@@ -81,7 +92,7 @@ pub(crate) fn spawn_decoy_server(
             warn!(error = %err, "network decoy server exited with error");
         }
     }));
-    addrs
+    (addrs, Some(reload))
 }
 
 fn map_decoy_error(err: DecoyError) -> CliError {
@@ -112,6 +123,7 @@ mod tests {
                 redis_listen_addr: Some("127.0.0.1:0".to_owned()),
                 mysql_listen_addr: Some("127.0.0.1:0".to_owned()),
                 elasticsearch_listen_addr: Some("127.0.0.1:0".to_owned()),
+                postgres_listen_addr: Some("127.0.0.1:0".to_owned()),
                 max_connections: 16,
                 max_connections_per_ip: 4,
                 idle_timeout_secs: 5,
@@ -140,6 +152,13 @@ mod tests {
         let redis_addr = rt.decoy_redis_addr().expect("redis bound");
         assert!(rt.decoy_mysql_addr().is_some());
         let elastic_addr = rt.decoy_elastic_addr().expect("elastic bound");
+        let pg_addr = rt.decoy_postgres_addr().expect("postgres bound");
+
+        let mut pg = TcpStream::connect(pg_addr).await.expect("connect postgres");
+        pg.write_all(&[0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]).await.expect("write pg sslreq");
+        let mut pg_reply = [0u8; 1];
+        pg.read_exact(&mut pg_reply).await.expect("read pg sslresp");
+        assert_eq!(&pg_reply, b"N");
 
         let mut stream = TcpStream::connect(redis_addr).await.expect("connect redis");
         stream.write_all(b"PING\r\nQUIT\r\n").await.expect("write ping");

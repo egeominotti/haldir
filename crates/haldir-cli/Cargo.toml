@@ -37,11 +37,15 @@ haldir-sim = { path = "../haldir-sim" }
 haldir-ssh = { path = "../haldir-ssh" }
 haldir-storage = { path = "../haldir-storage" }
 haldir-tetragon = { path = "../haldir-tetragon" }
+ipnet = { workspace = true }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true, default-features = false }
 ratatui = { workspace = true }
+reqwest = { workspace = true, default-features = false, features = ["rustls", "json"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = { workspace = true }
@@ -52,8 +56,5 @@ landlock = "0.4"
 
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "json", "tokio"] }
-reqwest = { workspace = true, default-features = false, features = ["rustls", "json"] }
 russh = { workspace = true, features = ["kex-sntrup"] }
-sha2 = { workspace = true }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

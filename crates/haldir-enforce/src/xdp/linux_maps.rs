@@ -1,9 +1,9 @@
 use std::path::Path;
 
 use aya::maps::lpm_trie::{Key as LpmKey, LpmTrie};
-use aya::maps::{HashMap, Map, MapData};
-use haldir_ebpf_common::{BlockEntry, Ipv6Key};
-use ipnet::IpNet;
+use aya::maps::{HashMap, Map, MapData, PerCpuArray};
+use haldir_ebpf_common::{BlockEntry, Ipv6Key, XdpStats};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
 use super::{
     build_xdp_allowlist_keys, xdp_v4_key_is_allowlisted_normalized,
@@ -129,6 +129,67 @@ pub(super) fn open_lpm_trie<K: aya::Pod, V: aya::Pod>(
     LpmTrie::try_from(map).map_err(|err| {
         EnforceError::Ebpf(format!("failed to wrap pinned map {}: {err}", path.display()))
     })
+}
+
+pub(super) fn open_per_cpu_array<V: aya::Pod>(
+    root: &Path,
+    name: &str,
+) -> Result<PerCpuArray<MapData, V>, EnforceError> {
+    let path = root.join(name);
+    let map = open_pinned_map(root, name)?;
+    PerCpuArray::try_from(map).map_err(|err| {
+        EnforceError::Ebpf(format!("failed to wrap pinned map {}: {err}", path.display()))
+    })
+}
+
+pub(super) fn read_xdp_stats_map(
+    stats_map: &PerCpuArray<MapData, XdpStats>,
+) -> Result<XdpStats, EnforceError> {
+    let values = stats_map
+        .get(&0, 0)
+        .map_err(|err| EnforceError::Ebpf(format!("XDP_STATS per-cpu read: {err}")))?;
+    let mut total = XdpStats::default();
+    for cpu_val in values.iter() {
+        total = total.saturating_add(*cpu_val);
+    }
+    Ok(total)
+}
+
+pub(super) fn purge_allowlisted_cidr_blocklist(
+    cidr_v4: &mut LpmTrie<MapData, [u8; 4], BlockEntry>,
+    cidr_v6: &mut LpmTrie<MapData, Ipv6Key, BlockEntry>,
+    normalized_allowlist: &[IpNet],
+) -> Result<(), EnforceError> {
+    if normalized_allowlist.is_empty() {
+        return Ok(());
+    }
+    let mut stale_v4 = Vec::new();
+    for entry in cidr_v4.keys() {
+        let key = entry.map_err(|err| EnforceError::Ebpf(format!("BLOCKLIST_CIDR_V4 scan: {err}")))?;
+        if let Ok(net) = Ipv4Net::new(std::net::Ipv4Addr::from(key.data()), key.prefix_len().min(32) as u8)
+            && normalized_allowlist.iter().any(|a| a.contains(&IpNet::V4(net)))
+        {
+            stale_v4.push(key);
+        }
+    }
+    for key in stale_v4 {
+        cidr_v4.remove(&key).map_err(|err| EnforceError::Ebpf(format!("BLOCKLIST_CIDR_V4 purge: {err}")))?;
+    }
+
+    let mut stale_v6 = Vec::new();
+    for entry in cidr_v6.keys() {
+        let key = entry.map_err(|err| EnforceError::Ebpf(format!("BLOCKLIST_CIDR_V6 scan: {err}")))?;
+        if let Ok(net) = Ipv6Net::new(std::net::Ipv6Addr::from(key.data().octets), key.prefix_len().min(128) as u8) {
+            let canon = crate::ban_table::canonicalize_net(IpNet::V6(net));
+            if normalized_allowlist.iter().any(|a| a.contains(&canon)) {
+                stale_v6.push(key);
+            }
+        }
+    }
+    for key in stale_v6 {
+        cidr_v6.remove(&key).map_err(|err| EnforceError::Ebpf(format!("BLOCKLIST_CIDR_V6 purge: {err}")))?;
+    }
+    Ok(())
 }
 
 pub(super) fn monotonic_clock_ns() -> Result<u64, EnforceError> {

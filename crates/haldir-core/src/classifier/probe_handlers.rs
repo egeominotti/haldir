@@ -4,8 +4,8 @@ use crate::policy::{DeploymentMode, HaldirConfig};
 use super::cadence::{record_arrival, update_class_from_cadence};
 use super::helpers::{
     activate_epoch, active_epoch_response, audit_epoch_window, build_audit, decision_label,
-    default_non_blocked_response, escalate_monitoring, non_blocked_probe_response,
-    scanner_drop_allowed as is_scanner_drop_allowed,
+    default_non_blocked_response, drop_action_for_ip, escalate_monitoring,
+    non_blocked_probe_response, scanner_drop_allowed as is_scanner_drop_allowed,
 };
 use super::{ActorClass, ActorState, ContainmentState, CoreEffect, VirtualTimestamp};
 
@@ -87,7 +87,7 @@ pub(super) fn handle_decoy_probe(
                 policy,
                 was_active_epoch,
             );
-            let action = EnforcementAction::DropIp { ip, ttl_secs };
+            let action = drop_action_for_ip(ip, ttl_secs, policy);
             effects.push(CoreEffect::EnqueueEnforcement(EnforcementCommand::new(
                 action.clone(),
                 None,

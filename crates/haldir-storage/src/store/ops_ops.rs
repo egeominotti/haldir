@@ -3,6 +3,7 @@ use std::net::IpAddr;
 use haldir_core::{
     ActorKey, ActorState, ContainmentState, EnforcementAction, EnforcementCommand, canonical_ip,
 };
+use ipnet::{IpNet, Ipv4Net};
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::codec::{i64_to_u64, read_fixed_blob, read_json_col, u64_to_i64};
@@ -180,6 +181,66 @@ pub(super) fn op_requeue_dead_letter_outbox(
     Ok(updated)
 }
 
+pub(super) fn op_unban_cidr(conn: &mut Connection, cidr: IpNet) -> Result<usize, StorageError> {
+    let target = canonicalize_cidr(cidr);
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut ids_to_delete: Vec<i64> = Vec::new();
+    {
+        let mut stmt = tx.prepare_cached(
+            "SELECT id, action_json
+             FROM enforcement_outbox
+             WHERE status IN ('pending', 'delivered')",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let action: EnforcementAction = read_json_col(row, 1)?;
+            if matches!(action, EnforcementAction::DropCidr { cidr: c, .. } if canonicalize_cidr(c) == target) {
+                ids_to_delete.push(id);
+            }
+        }
+    }
+    let mut removed = 0usize;
+    {
+        let mut del_stmt = tx.prepare_cached("DELETE FROM enforcement_outbox WHERE id = ?1")?;
+        for id in ids_to_delete {
+            removed += del_stmt.execute([id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(removed)
+}
+
+pub(super) fn op_record_llm_call(
+    conn: &Connection,
+    timestamp_ms: u64,
+    surface: &str,
+    tier: &str,
+    tokens: u32,
+) -> Result<(), StorageError> {
+    let ts = u64_to_i64("llm_call_events.timestamp_ms", timestamp_ms)?;
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO llm_call_events (timestamp_ms, surface, tier, tokens)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    stmt.execute(params![ts, surface, tier, i64::from(tokens)])?;
+    Ok(())
+}
+
+fn canonicalize_cidr(cidr: IpNet) -> IpNet {
+    match cidr {
+        IpNet::V6(v6) if v6.prefix_len() >= 96 => {
+            if let Some(v4) = v6.network().to_ipv4_mapped()
+                && let Ok(v4_net) = Ipv4Net::new(v4, v6.prefix_len() - 96)
+            {
+                return IpNet::V4(v4_net);
+            }
+            IpNet::V6(v6.trunc())
+        }
+        other => other.trunc(),
+    }
+}
+
 fn actor_key_targets_ip(key: &ActorKey, canon: IpAddr) -> bool {
     match key {
         ActorKey::Ip(ip) | ActorKey::Session { ip, .. } => canonical_ip(*ip) == canon,
@@ -190,6 +251,7 @@ fn actor_key_targets_ip(key: &ActorKey, canon: IpAddr) -> bool {
 fn action_targets_ip(action: &EnforcementAction, canon: IpAddr) -> bool {
     match action {
         EnforcementAction::DropIp { ip, .. } => canonical_ip(*ip) == canon,
+        EnforcementAction::DropCidr { .. } => false,
         EnforcementAction::TarpitIp { actor, .. } => actor_key_targets_ip(actor, canon),
         EnforcementAction::RevokeCredential { .. }
         | EnforcementAction::IsolateWorkload { .. }

@@ -31,13 +31,14 @@ VARIABLES
     tripped_canary,
     outbox,
     xdp_blocklist,
+    xdp_cidr_blocklist,
     last_outcome,
     emitted_payloads,
     l3_dropped
 
 safety_vars ==
     <<mode, shadow, blocked_ai_sink, containment, epoch_ttl, tripped_canary,
-      outbox, xdp_blocklist, last_outcome, emitted_payloads, l3_dropped>>
+      outbox, xdp_blocklist, xdp_cidr_blocklist, last_outcome, emitted_payloads, l3_dropped>>
 
 trace_vars == <<trace_id, idx, safety_vars>>
 
@@ -61,6 +62,7 @@ Safety == INSTANCE HaldirSafety WITH
     tripped_canary <- tripped_canary,
     outbox <- outbox,
     xdp_blocklist <- xdp_blocklist,
+    xdp_cidr_blocklist <- xdp_cidr_blocklist,
     last_outcome <- last_outcome,
     emitted_payloads <- emitted_payloads,
     l3_dropped <- l3_dropped
@@ -77,6 +79,7 @@ BindState(s) ==
     /\ tripped_canary = s.tripped_canary
     /\ outbox = s.outbox
     /\ xdp_blocklist = s.xdp_blocklist
+    /\ xdp_cidr_blocklist = s.xdp_cidr_blocklist
     /\ last_outcome = s.last_outcome
     /\ emitted_payloads = s.emitted_payloads
     /\ l3_dropped = s.l3_dropped
@@ -90,6 +93,7 @@ BindNextState(s) ==
     /\ tripped_canary' = s.tripped_canary
     /\ outbox' = s.outbox
     /\ xdp_blocklist' = s.xdp_blocklist
+    /\ xdp_cidr_blocklist' = s.xdp_cidr_blocklist
     /\ last_outcome' = s.last_outcome
     /\ emitted_payloads' = s.emitted_payloads
     /\ l3_dropped' = s.l3_dropped

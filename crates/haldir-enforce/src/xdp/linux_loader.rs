@@ -10,19 +10,28 @@ use crate::EnforceError;
 
 const XDP_PROGRAM_NAME: &str = "haldir_xdp";
 
-/// Loads a compiled `haldir-ebpf` BTF ELF object, pins all 4 kernel maps under `pin_path`,
-/// and attaches `haldir_xdp` to `interface` (preferring native `XdpMode::Driver` with
-/// automatic fallback to generic `XdpMode::Skb` for virtualized NICs).
-pub(super) fn load_and_attach_xdp(
+/// Loads a compiled `haldir-ebpf` BTF ELF object, pins all kernel maps under `pin_path`,
+/// and attaches `haldir_xdp` to EVERY interface in `interfaces` (preferring native
+/// `XdpMode::Driver` with automatic fallback to generic `XdpMode::Skb` per NIC).
+pub(super) fn load_and_attach_xdp_many(
     pin_path: &Path,
     program_path: &Path,
-    interface: &str,
-) -> Result<(Ebpf, &'static str), EnforceError> {
-    let iface_cstr = CString::new(interface).map_err(|_| {
-        EnforceError::Ebpf(format!(
-            "invalid network interface name containing NUL byte: `{interface}`"
-        ))
-    })?;
+    interfaces: &[String],
+) -> Result<(Ebpf, Vec<(String, &'static str)>), EnforceError> {
+    if interfaces.is_empty() {
+        return Err(EnforceError::Ebpf(
+            "at least one network interface is required to attach haldir_xdp".to_owned(),
+        ));
+    }
+    let mut iface_cstrs = Vec::with_capacity(interfaces.len());
+    for iface in interfaces {
+        let cstr = CString::new(iface.as_str()).map_err(|_| {
+            EnforceError::Ebpf(format!(
+                "invalid network interface name containing NUL byte: `{iface}`"
+            ))
+        })?;
+        iface_cstrs.push((iface.as_str(), cstr));
+    }
     fs::create_dir_all(pin_path).map_err(|err| {
         EnforceError::Ebpf(format!(
             "failed to create BPF pin directory {}: {err}",
@@ -53,25 +62,28 @@ pub(super) fn load_and_attach_xdp(
         EnforceError::Ebpf(format!("kernel rejected XDP program `{XDP_PROGRAM_NAME}`: {err}"))
     })?;
 
-    let mode = match xdp.attach(iface_cstr.as_c_str(), XdpMode::Driver) {
-        Ok(_link_id) => "drv",
-        Err(drv_err) => {
-            xdp.attach(iface_cstr.as_c_str(), XdpMode::Skb)
-                .map_err(|skb_err| {
-                    EnforceError::Ebpf(format!(
-                        "failed to attach XDP on `{interface}` (Driver: {drv_err}; Skb: {skb_err})"
-                    ))
-                })?;
-            "skb"
-        }
-    };
-
-    info!(
-        interface,
-        mode,
-        program = %program_path.display(),
-        pin_path = %pin_path.display(),
-        "loaded and attached haldir_xdp kernel program"
-    );
-    Ok((ebpf, mode))
+    let mut attached = Vec::with_capacity(iface_cstrs.len());
+    for (iface, iface_cstr) in iface_cstrs {
+        let mode = match xdp.attach(iface_cstr.as_c_str(), XdpMode::Driver) {
+            Ok(_link_id) => "drv",
+            Err(drv_err) => {
+                xdp.attach(iface_cstr.as_c_str(), XdpMode::Skb)
+                    .map_err(|skb_err| {
+                        EnforceError::Ebpf(format!(
+                            "failed to attach XDP on `{iface}` (Driver: {drv_err}; Skb: {skb_err})"
+                        ))
+                    })?;
+                "skb"
+            }
+        };
+        info!(
+            interface = iface,
+            mode,
+            program = %program_path.display(),
+            pin_path = %pin_path.display(),
+            "loaded and attached haldir_xdp kernel program"
+        );
+        attached.push((iface.to_owned(), mode));
+    }
+    Ok((ebpf, attached))
 }

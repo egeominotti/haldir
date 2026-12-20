@@ -41,6 +41,7 @@ fn test_decoy_services_config_defaults_validation_and_multi_service_toml() {
             enabled: false,
             redis_listen_addr: None,
             mysql_listen_addr: None,
+            postgres_listen_addr: None,
             elasticsearch_listen_addr: None,
             max_connections: 64,
             max_connections_per_ip: 8,

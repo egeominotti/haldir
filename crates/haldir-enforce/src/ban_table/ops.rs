@@ -53,6 +53,7 @@ pub(super) fn prune_expired(snapshot: &mut BanSnapshot, now_ms: u64) -> bool {
         changed = true;
     }
     changed |= prune_rule_map(&mut snapshot.ip_rules, now_ms);
+    changed |= prune_rule_map(&mut snapshot.cidr_rules, now_ms);
     changed |= prune_rule_map(&mut snapshot.session_rules, now_ms);
     changed |= prune_rule_map(&mut snapshot.workload_rules, now_ms);
     changed
@@ -134,6 +135,40 @@ impl BanTable {
         removed
     }
 
+    /// Atomically removes a CIDR-level ban (canonicalized & truncated) and records a
+    /// wall-clock unban tombstone so stale pre-unban directives cannot resurrect it.
+    pub fn unban_cidr(&self, cidr: IpNet) -> usize {
+        self.unban_cidr_at(cidr, now_unix_ms())
+    }
+
+    /// Atomically removes a CIDR-level ban at `unbanned_at_ms` with monotonic tombstoning.
+    pub fn unban_cidr_at(&self, cidr: IpNet, unbanned_at_ms: u64) -> usize {
+        let _write_guard = self.write_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        let canon = canonicalize_net(cidr).trunc();
+        let current = self.state.load();
+        let has_cidr = current.cidr_rules.contains_key(&canon);
+        let prev_tombstone = current.unbanned_cidrs.get(&canon).copied();
+        let needs_tombstone = prev_tombstone.is_none_or(|prev| unbanned_at_ms > prev);
+        if !has_cidr && !needs_tombstone {
+            return 0;
+        }
+        let mut next = (**current).clone();
+        let removed = usize::from(has_cidr && Arc::make_mut(&mut next.cidr_rules).remove(&canon).is_some());
+        if needs_tombstone {
+            let tombstones = Arc::make_mut(&mut next.unbanned_cidrs);
+            if prev_tombstone.is_none() {
+                while tombstones.len() >= self.max_entries {
+                    let Some(victim) = tombstones.iter().min_by_key(|(_, ts)| **ts).map(|(k, _)| *k) else { break };
+                    tombstones.remove(&victim);
+                }
+            }
+            let merged_ts = prev_tombstone.map_or(unbanned_at_ms, |prev| prev.max(unbanned_at_ms));
+            tombstones.insert(canon, merged_ts);
+        }
+        self.state.store(Arc::new(next));
+        removed
+    }
+
     /// Returns a deterministic snapshot of all non-expired rules currently active at `now_ms`
     /// across `ip_rules`, `session_rules`, `workload_rules`, and `revoked_credentials`.
     pub fn list_active(&self, now_ms: u64) -> Vec<ActiveBanInfo> {
@@ -145,6 +180,17 @@ impl BanTable {
                 out.push(ActiveBanInfo {
                     kind: "ip".to_owned(),
                     target: ip.to_string(),
+                    verdict: verdict_label(entry.verdict).to_owned(),
+                    expires_at_ms: entry.expires_at_ms,
+                });
+            }
+        }
+
+        for (cidr, entry) in snapshot.cidr_rules.iter() {
+            if entry.is_active(now_ms) {
+                out.push(ActiveBanInfo {
+                    kind: "cidr".to_owned(),
+                    target: cidr.to_string(),
                     verdict: verdict_label(entry.verdict).to_owned(),
                     expires_at_ms: entry.expires_at_ms,
                 });

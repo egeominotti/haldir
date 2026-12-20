@@ -10,8 +10,8 @@ use super::ops_canaries::{
     op_prune_expired, op_revoke_canary, op_save_canary,
 };
 use super::ops_ops::{
-    op_list_active_enforcements, op_list_dead_letter_outbox, op_requeue_dead_letter_outbox,
-    op_unban_ip,
+    op_list_active_enforcements, op_list_dead_letter_outbox, op_record_llm_call,
+    op_requeue_dead_letter_outbox, op_unban_cidr, op_unban_ip,
 };
 use super::ops_outbox::{
     op_ack_outbox, op_claim_pending_outbox, op_list_active_delivered_enforcements,
@@ -47,6 +47,14 @@ pub(super) fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<StoreMsg>) {
                 reply,
             } => reply.send(op_list_active_enforcements(&conn, now_ms, limit)),
             StoreMsg::UnbanIp { ip, reply } => reply.send(op_unban_ip(&mut conn, ip)),
+            StoreMsg::UnbanCidr { cidr, reply } => reply.send(op_unban_cidr(&mut conn, cidr)),
+            StoreMsg::RecordLlmCall {
+                timestamp_ms,
+                surface,
+                tier,
+                tokens,
+                reply,
+            } => reply.send(op_record_llm_call(&conn, timestamp_ms, &surface, &tier, tokens)),
             StoreMsg::ListDeadLetterOutbox { limit, reply } => {
                 reply.send(op_list_dead_letter_outbox(&conn, limit))
             }

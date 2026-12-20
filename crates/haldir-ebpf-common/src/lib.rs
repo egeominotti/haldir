@@ -54,6 +54,44 @@ pub struct Ipv6Key {
 const _: () = assert!(core::mem::size_of::<Ipv6Key>() == 16);
 const _: () = assert!(core::mem::align_of::<Ipv6Key>() == 1);
 
+/// Per-CPU packet verdict counters stored in `XDP_STATS` (`BPF_MAP_TYPE_PERCPU_ARRAY`).
+///
+/// All fields are 8-byte aligned `u64` with zero implicit padding, satisfying `aya::Pod`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct XdpStats {
+    pub pass_v4: u64,
+    pub drop_v4: u64,
+    pub tarpit_pass_v4: u64,
+    pub pass_v6: u64,
+    pub drop_v6: u64,
+    pub tarpit_pass_v6: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<XdpStats>() == 48);
+const _: () = assert!(core::mem::align_of::<XdpStats>() == 8);
+const _: () = assert!(core::mem::offset_of!(XdpStats, pass_v4) == 0);
+const _: () = assert!(core::mem::offset_of!(XdpStats, drop_v4) == 8);
+const _: () = assert!(core::mem::offset_of!(XdpStats, tarpit_pass_v4) == 16);
+const _: () = assert!(core::mem::offset_of!(XdpStats, pass_v6) == 24);
+const _: () = assert!(core::mem::offset_of!(XdpStats, drop_v6) == 32);
+const _: () = assert!(core::mem::offset_of!(XdpStats, tarpit_pass_v6) == 40);
+
+impl XdpStats {
+    /// Saturating element-wise sum used when aggregating per-CPU XDP counters in userspace.
+    #[must_use]
+    pub const fn saturating_add(self, other: Self) -> Self {
+        Self {
+            pass_v4: self.pass_v4.saturating_add(other.pass_v4),
+            drop_v4: self.drop_v4.saturating_add(other.drop_v4),
+            tarpit_pass_v4: self.tarpit_pass_v4.saturating_add(other.tarpit_pass_v4),
+            pass_v6: self.pass_v6.saturating_add(other.pass_v6),
+            drop_v6: self.drop_v6.saturating_add(other.drop_v6),
+            tarpit_pass_v6: self.tarpit_pass_v6.saturating_add(other.tarpit_pass_v6),
+        }
+    }
+}
+
 /// High-level XDP decision returned by [`evaluate_xdp_lookup`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XdpVerdict {
@@ -93,6 +131,38 @@ pub const fn evaluate_xdp_lookup(
     }
 }
 
+/// Evaluates an XDP packet lookup against allowlist membership, an exact-IP blocklist
+/// entry, and an enclosing CIDR `LpmTrie` blocklist entry.
+///
+/// Guarantees:
+/// - `InvXdpAllowlistPrecedence`: `in_allowlist == true` ALWAYS returns [`XdpVerdict::Pass`],
+///   superseding both exact-IP and CIDR blocklists.
+/// - `InvTarpitReachable`: an active exact-IP `ACTION_PASS_TO_TARPIT` ALWAYS supersedes a
+///   broader CIDR `ACTION_DROP` so tarpitted AI agents remain reachable.
+/// - Missing or expired exact-IP entries fall through to the CIDR entry; unknown action
+///   codes and expired entries fail open to [`XdpVerdict::Pass`].
+#[must_use]
+pub const fn evaluate_xdp_lookup_with_cidr(
+    in_allowlist: bool,
+    exact_entry: Option<BlockEntry>,
+    cidr_entry: Option<BlockEntry>,
+    now_ns: u64,
+) -> XdpVerdict {
+    if in_allowlist {
+        return XdpVerdict::Pass;
+    }
+    if let Some(entry) = exact_entry
+        && now_ns < entry.expires_ns
+    {
+        return match entry.action {
+            ACTION_DROP => XdpVerdict::Drop,
+            ACTION_PASS_TO_TARPIT => XdpVerdict::PassToTarpit,
+            _ => XdpVerdict::Pass,
+        };
+    }
+    evaluate_xdp_lookup(false, cidr_entry, now_ns)
+}
+
 // SAFETY: `BlockEntry` is `#[repr(C)]` with fields `(u32, u32, u64)` totaling 16 bytes
 // with zero implicit padding bytes, and every initialized byte pattern is valid.
 #[cfg(feature = "user")]
@@ -104,6 +174,12 @@ unsafe impl aya::Pod for BlockEntry {}
 #[cfg(feature = "user")]
 #[allow(unsafe_code)]
 unsafe impl aya::Pod for Ipv6Key {}
+
+// SAFETY: `XdpStats` is `#[repr(C)]` with six `u64` counters (48 bytes, alignment 8,
+// zero implicit padding bytes), and every initialized byte pattern is valid.
+#[cfg(feature = "user")]
+#[allow(unsafe_code)]
+unsafe impl aya::Pod for XdpStats {}
 
 #[cfg(kani)]
 #[kani::proof]
@@ -145,5 +221,37 @@ fn verify_xdp_allowlist_precedence_and_ttl() {
             }
             Some(_) => assert!(verdict == XdpVerdict::Pass),
         }
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn verify_xdp_cidr_allowlist_and_tarpit_precedence() {
+    let in_allowlist: bool = kani::any();
+    let has_exact: bool = kani::any();
+    let has_cidr: bool = kani::any();
+    let exact_action: u32 = kani::any();
+    let exact_exp: u64 = kani::any();
+    let cidr_action: u32 = kani::any();
+    let cidr_exp: u64 = kani::any();
+    let now_ns: u64 = kani::any();
+
+    let exact = has_exact.then_some(BlockEntry::new(exact_action, exact_exp));
+    let cidr = has_cidr.then_some(BlockEntry::new(cidr_action, cidr_exp));
+    let verdict = evaluate_xdp_lookup_with_cidr(in_allowlist, exact, cidr, now_ns);
+
+    if in_allowlist {
+        assert!(verdict == XdpVerdict::Pass);
+    } else if has_exact && now_ns < exact_exp {
+        if exact_action == ACTION_PASS_TO_TARPIT {
+            assert!(verdict == XdpVerdict::PassToTarpit);
+            assert!(verdict != XdpVerdict::Drop);
+        } else if exact_action == ACTION_DROP {
+            assert!(verdict == XdpVerdict::Drop);
+        } else {
+            assert!(verdict == XdpVerdict::Pass);
+        }
+    } else {
+        assert!(verdict == evaluate_xdp_lookup(false, cidr, now_ns));
     }
 }

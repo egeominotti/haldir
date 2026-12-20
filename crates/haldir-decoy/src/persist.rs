@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use arc_swap::{ArcSwap, Guard};
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryEngine, CanaryId, CanaryKind, CanaryTripRecord,
     ContainmentState, DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_BEARER_SCOPE, EnforcementAction,
@@ -15,10 +16,12 @@ use tracing::warn;
 
 pub(crate) const SERVICE_REDIS: &str = "redis";
 pub(crate) const SERVICE_MYSQL: &str = "mysql";
+pub(crate) const SERVICE_POSTGRES: &str = "postgres";
 pub(crate) const SERVICE_ELASTICSEARCH: &str = "elasticsearch";
 
 const REDIS_CANARY_DOMAIN: &str = "decoy-redis";
 const MYSQL_CANARY_DOMAIN: &str = "decoy-mysql";
+const POSTGRES_CANARY_DOMAIN: &str = "decoy-postgres";
 const ELASTIC_CANARY_DOMAIN: &str = "decoy-elastic";
 const FALLBACK_AWS_SECRET: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
 const MAX_SEEN_ACTORS: usize = 4096;
@@ -42,22 +45,39 @@ impl ServiceCanaries {
     }
 }
 
-/// Complete deterministic canary material for Redis, MySQL, and Elasticsearch decoys.
+/// Complete deterministic canary material for Redis, MySQL, PostgreSQL, and Elasticsearch decoys.
 #[derive(Debug, Clone)]
 pub struct DecoyCanarySet {
     pub redis: ServiceCanaries,
     pub mysql: ServiceCanaries,
+    pub postgres: ServiceCanaries,
     pub elastic: ServiceCanaries,
 }
 
+/// Lock-free handle for zero-downtime `SIGHUP` hot-reload of decoy policy (`allowlist_cidrs`,
+/// `shadow_mode`, classifier TTLs) and `CanaryEngine`.
+#[derive(Clone)]
+pub struct DecoyReloadHandle {
+    policy: Arc<ArcSwap<HaldirConfig>>,
+    canary_engine: Arc<ArcSwap<CanaryEngine>>,
+}
+
+impl DecoyReloadHandle {
+    pub fn apply(&self, new_policy: HaldirConfig, new_canaries: CanaryEngine) {
+        self.policy.store(Arc::new(new_policy));
+        self.canary_engine.store(Arc::new(new_canaries));
+    }
+}
+
 pub(crate) struct DecoyState {
-    pub(crate) policy: Arc<HaldirConfig>,
+    pub(crate) policy: Arc<ArcSwap<HaldirConfig>>,
     pub(crate) ban_table: Arc<BanTable>,
-    pub(crate) canary_engine: Arc<CanaryEngine>,
+    pub(crate) canary_engine: Arc<ArcSwap<CanaryEngine>>,
     pub(crate) canaries: DecoyCanarySet,
     pub(crate) store: Option<SqliteStore>,
     pub(crate) node_secret: [u8; 32],
     mysql_conn_seq: AtomicU32,
+    postgres_pid_seq: AtomicU32,
     seen_actors: Mutex<HashSet<IpAddr>>,
 }
 
@@ -74,15 +94,29 @@ impl DecoyState {
         let b = seed_hash.as_bytes();
         let raw_seed = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         let initial_conn_id = 100u32.saturating_add(raw_seed % 65_536);
+        let initial_pg_pid = 1000u32.saturating_add(u32::from_le_bytes([b[4], b[5], b[6], b[7]]) % 30_000);
         Self {
-            policy,
+            policy: Arc::new(ArcSwap::new(policy)),
             ban_table,
-            canary_engine,
+            canary_engine: Arc::new(ArcSwap::new(canary_engine)),
             canaries,
             store,
             node_secret,
             mysql_conn_seq: AtomicU32::new(initial_conn_id),
+            postgres_pid_seq: AtomicU32::new(initial_pg_pid),
             seen_actors: Mutex::new(HashSet::new()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn policy(&self) -> Guard<Arc<HaldirConfig>> {
+        self.policy.load()
+    }
+
+    pub(crate) fn reload_handle(&self) -> DecoyReloadHandle {
+        DecoyReloadHandle {
+            policy: Arc::clone(&self.policy),
+            canary_engine: Arc::clone(&self.canary_engine),
         }
     }
 
@@ -90,56 +124,51 @@ impl DecoyState {
         self.mysql_conn_seq.fetch_add(1, Ordering::Relaxed)
     }
 
+    pub(crate) fn next_postgres_pid(&self) -> u32 {
+        self.postgres_pid_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
     fn mark_or_was_seen(&self, ip: IpAddr) -> bool {
         let mut guard = self.seen_actors.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.contains(&ip) {
-            return true;
-        }
-        if guard.len() >= MAX_SEEN_ACTORS
-            && let Some(&evict) = guard.iter().next()
-        {
-            guard.remove(&evict);
-        }
+        if guard.contains(&ip) { return true; }
+        if guard.len() >= MAX_SEEN_ACTORS && let Some(&evict) = guard.iter().next() { guard.remove(&evict); }
         guard.insert(ip);
         false
     }
 }
 
 /// Derives and registers deterministic AWS `AKIA` keypairs for `"decoy-redis"`, `"decoy-mysql"`,
-/// and `"decoy-elastic"` in `engine` (only when absent, preserving prior revocations), along
-/// with companion stateless `ApiKey` and `BearerToken` canaries.
+/// `"decoy-postgres"`, and `"decoy-elastic"` in `engine`, plus companion `ApiKey`/`BearerToken`.
 pub fn register_decoy_canaries(engine: &mut CanaryEngine, node_secret: &[u8; 32]) -> DecoyCanarySet {
     let set = derive_decoy_canaries(engine, node_secret);
-    for canary in [&set.redis.aws_canary, &set.mysql.aws_canary, &set.elastic.aws_canary] {
-        if !engine.has_canary(canary.id) {
-            engine.register_static(canary.clone());
-        }
+    for canary in [
+        &set.redis.aws_canary, &set.mysql.aws_canary, &set.postgres.aws_canary, &set.elastic.aws_canary,
+    ] {
+        if !engine.has_canary(canary.id) { engine.register_static(canary.clone()); }
     }
     set
 }
 
 pub(crate) fn ensure_decoy_canaries(
-    engine: &Arc<CanaryEngine>,
-    store: Option<&SqliteStore>,
-    node_secret: &[u8; 32],
+    engine: &Arc<CanaryEngine>, store: Option<&SqliteStore>, node_secret: &[u8; 32],
 ) -> (Arc<CanaryEngine>, DecoyCanarySet) {
     let ids = [
         deterministic_canary_id(node_secret, REDIS_CANARY_DOMAIN),
         deterministic_canary_id(node_secret, MYSQL_CANARY_DOMAIN),
+        deterministic_canary_id(node_secret, POSTGRES_CANARY_DOMAIN),
         deterministic_canary_id(node_secret, ELASTIC_CANARY_DOMAIN),
     ];
     if ids.iter().all(|&id| engine.has_canary(id)) {
         return (Arc::clone(engine), derive_decoy_canaries(engine, node_secret));
     }
-
     let mut cloned = (**engine).clone();
     let set = derive_decoy_canaries(&cloned, node_secret);
-    for canary in [&set.redis.aws_canary, &set.mysql.aws_canary, &set.elastic.aws_canary] {
+    for canary in [
+        &set.redis.aws_canary, &set.mysql.aws_canary, &set.postgres.aws_canary, &set.elastic.aws_canary,
+    ] {
         if !cloned.has_canary(canary.id) {
             cloned.register_static(canary.clone());
-            if let Some(st) = store
-                && let Err(err) = st.save_canary(canary)
-            {
+            if let Some(st) = store && let Err(err) = st.save_canary(canary) {
                 warn!(error = %err, "failed to persist newly registered decoy service canary");
             }
         }
@@ -151,6 +180,7 @@ fn derive_decoy_canaries(engine: &CanaryEngine, node_secret: &[u8; 32]) -> Decoy
     DecoyCanarySet {
         redis: derive_service_canaries(engine, node_secret, REDIS_CANARY_DOMAIN),
         mysql: derive_service_canaries(engine, node_secret, MYSQL_CANARY_DOMAIN),
+        postgres: derive_service_canaries(engine, node_secret, POSTGRES_CANARY_DOMAIN),
         elastic: derive_service_canaries(engine, node_secret, ELASTIC_CANARY_DOMAIN),
     }
 }
@@ -196,16 +226,17 @@ pub(crate) async fn record_decoy_event(
         "network decoy service accessed"
     );
 
-    let shadow_mode = state.policy.shadow_mode;
-    let should_enforce = enforce_now && !state.policy.is_allowlisted(canon_ip) && !shadow_mode;
+    let policy = state.policy();
+    let shadow_mode = policy.shadow_mode;
+    let should_enforce = enforce_now && !policy.is_allowlisted(canon_ip) && !shadow_mode;
     let (action, containment, cmds) = if should_enforce {
         let already_seen = state.mark_or_was_seen(canon_ip)
             || !matches!(state.ban_table.check(&actor, None, now_ms), BanVerdict::Allow);
         let (act, cont, ttl_secs) = if already_seen {
-            let ttl = state.policy.classifier.block_ttl_secs;
+            let ttl = policy.classifier.block_ttl_secs;
             (EnforcementAction::DropIp { ip: canon_ip, ttl_secs: ttl }, ContainmentState::Blocked, ttl)
         } else {
-            let ttl = state.policy.classifier.tarpit_ttl_secs;
+            let ttl = policy.classifier.tarpit_ttl_secs;
             (EnforcementAction::TarpitIp { actor: actor.clone(), ttl_secs: ttl }, ContainmentState::Tarpitted, ttl)
         };
         let epoch_window = now_ms / ttl_secs.saturating_mul(1_000).max(60_000);

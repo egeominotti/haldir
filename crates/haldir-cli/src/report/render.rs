@@ -199,6 +199,7 @@ pub(crate) fn format_active_action(cmd: &EnforcementCommand, now_ms: u64) -> Str
     };
     match &cmd.action {
         EnforcementAction::DropIp { ip, .. } => format!("drop_ip:{} ({expiry})", canonical_ip(*ip)),
+        EnforcementAction::DropCidr { cidr, .. } => format!("drop_cidr:{} ({expiry})", cidr.trunc()),
         EnforcementAction::TarpitIp { actor, .. } => format!("tarpit_ip:{} ({expiry})", format_actor(actor)),
         EnforcementAction::RevokeCredential { canary_id, .. } => {
             format!("revoke_credential:canary:{} ({expiry})", encode_hex(canary_id.0.get(..4).unwrap_or(&[])))

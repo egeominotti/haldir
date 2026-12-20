@@ -48,21 +48,34 @@ pub(crate) fn serve_tarpit_node(
     let max_bytes = policy.http.tarpit_max_body_bytes;
     let text = node.body.as_str();
     let capped_len = text.floor_char_boundary(text.len().min(max_bytes));
-    let body_bytes = Bytes::copy_from_slice(text.as_bytes().get(..capped_len).unwrap_or_default());
+    let fallback_bytes = Bytes::copy_from_slice(text.as_bytes().get(..capped_len).unwrap_or_default());
 
-    let chunk_delay = state.tarpit_chunk_delay;
-    let max_chunks = state.tarpit_max_chunks;
+    let (chunk_delay, max_chunks) = (state.tarpit_chunk_delay, state.tarpit_max_chunks);
     let idle_deadline = Duration::from_secs(policy.http.tarpit_idle_timeout_secs);
-    let session_owned = session_id.to_owned();
+    let (session_owned, path_owned) = (session_id.to_owned(), path.as_str().to_owned());
+    let (llm_enabled, llm, llm_router, store, allowed_origin) = (
+        policy.llm.enabled,
+        state.llm.clone(),
+        Arc::clone(&state.llm_router),
+        state.store.clone(),
+        policy.http.allowed_origin.clone(),
+    );
 
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(4);
     tokio::spawn(async move {
         let _permit = permit;
         let _ = tokio::time::timeout(idle_deadline, async move {
+            let body_bytes = if let Some((llm_text, _)) = crate::llm_tarpit::maybe_generate_llm_http_body(
+                llm, llm_enabled, llm_router, store, &session_owned, &path_owned, accept_json, &allowed_origin,
+            ).await {
+                let len = llm_text.floor_char_boundary(llm_text.len().min(max_bytes));
+                Bytes::copy_from_slice(llm_text.as_bytes().get(..len).unwrap_or_default())
+            } else {
+                fallback_bytes
+            };
             let total_len = body_bytes.len();
             let chunk_size = CHUNK_SIZE_BYTES.max(total_len.div_ceil(max_chunks.max(1)));
-            let mut offset = 0usize;
-            let mut idx = 0usize;
+            let (mut offset, mut idx) = (0usize, 0usize);
             while offset < total_len {
                 if idx > 0 && !chunk_delay.is_zero() {
                     let delay = jittered_chunk_delay(chunk_delay, &session_owned, idx);
@@ -72,9 +85,7 @@ pub(crate) fn serve_tarpit_node(
                     }
                 }
                 let end = offset.saturating_add(chunk_size).min(total_len);
-                if tx.send(Ok(body_bytes.slice(offset..end))).await.is_err() {
-                    break;
-                }
+                if tx.send(Ok(body_bytes.slice(offset..end))).await.is_err() { break; }
                 offset = end;
                 idx += 1;
             }
@@ -82,16 +93,9 @@ pub(crate) fn serve_tarpit_node(
         .await;
     });
 
-    let body = Body::from_stream(ReceiverStream::new(rx));
-    let mut resp = Response::new(body);
+    let mut resp = Response::new(Body::from_stream(ReceiverStream::new(rx)));
     *resp.status_mut() = StatusCode::OK;
-    apply_tarpit_headers(
-        resp.headers_mut(),
-        node.content_type,
-        &policy,
-        is_camouflaged,
-        server_header,
-    );
+    apply_tarpit_headers(resp.headers_mut(), node.content_type, &policy, is_camouflaged, server_header);
     resp
 }
 

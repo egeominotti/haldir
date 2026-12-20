@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use haldir_core::{ActorKey, RouterLimits, RouterState, canonical_ip};
 use haldir_enforce::BanVerdict;
 use russh::server::Config as RusshServerConfig;
@@ -21,7 +22,7 @@ use crate::config::{
 };
 use crate::handler::HaldirSshHandler;
 use crate::host_key::load_or_generate_host_key;
-use crate::persist::{SshState, is_trusted_peer};
+use crate::persist::{SshReloadHandle, SshState, is_trusted_peer};
 use crate::proxy_io::{PrefixedIo, read_proxy_v2_preamble};
 use crate::tarpit::serve_slow_banner_tarpit;
 
@@ -111,10 +112,11 @@ impl HaldirSshServer {
         let state = Arc::new(SshState {
             session_permits: Arc::new(Semaphore::new(cfg.max_sessions)),
             tarpit_permits: Arc::new(Semaphore::new(cfg.policy.ssh.ssh_tarpit_permits)),
-            policy: Arc::new(cfg.policy),
-            auth_policy,
+            policy: Arc::new(ArcSwap::from_pointee(cfg.policy)),
+            auth_policy: Arc::new(ArcSwap::from_pointee(auth_policy)),
             ban_table: deps.ban_table,
-            canary_engine,
+            canary_engine: Arc::new(ArcSwap::new(canary_engine)),
+            node_secret: deps.node_secret,
             env_canaries,
             store: deps.store,
             llm: deps.llm,
@@ -140,6 +142,11 @@ impl HaldirSshServer {
     /// Returns the bound local socket address.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Returns a lock-free [`SshReloadHandle`] for zero-downtime `SIGHUP` hot-reload.
+    pub fn reload_handle(&self) -> SshReloadHandle {
+        self.state.reload_handle()
     }
 
     /// Accepts SSH connections until `shutdown_rx` transitions to `true`.
@@ -216,8 +223,10 @@ async fn handle_connection(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let tcp_peer = canonical_ip(remote_addr.ip());
-    let (proxy_v2_ip, leftover) =
-        if state.policy.ssh.proxy_protocol_v2 && is_trusted_peer(tcp_peer, &state.policy) {
+    let (proxy_v2_ip, leftover) = {
+        let policy = state.policy();
+        if policy.ssh.proxy_protocol_v2 && is_trusted_peer(tcp_peer, &policy) {
+            drop(policy);
             match read_proxy_v2_preamble(&mut stream, proxy_v2_timeout).await {
                 Ok(pair) => pair,
                 Err(reason) => {
@@ -228,7 +237,8 @@ async fn handle_connection(
             }
         } else {
             (None, Vec::new())
-        };
+        }
+    };
 
     let client_ip = proxy_v2_ip.map(canonical_ip).unwrap_or(tcp_peer);
     let actor_key = ActorKey::Ip(client_ip);
@@ -247,7 +257,7 @@ async fn handle_connection(
     };
 
     let handler = HaldirSshHandler::new(actor_key, state.clone());
-    let max_duration = Duration::from_secs(state.policy.ssh.max_session_duration_secs);
+    let max_duration = Duration::from_secs(state.policy().ssh.max_session_duration_secs);
     let session_fut = async {
         match russh::server::start_stream(russh_cfg, io, handler).await {
             Ok((_handle, session)) => {

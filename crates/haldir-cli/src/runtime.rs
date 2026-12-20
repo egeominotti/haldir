@@ -5,19 +5,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use haldir_core::{CanaryEngine, DeploymentMode, HaldirConfig, LogFormat};
+use haldir_decoy::DecoyReloadHandle;
 use haldir_enforce::{BackoffConfig, BanTable, Enforcer, OutboxWorker};
 use haldir_http::{
     HaldirHttpServer, HttpDeps, HttpReloadHandle, HttpServerConfig, register_standalone_env_canary,
 };
 use haldir_llm::{DeceptionLlm, LlmBackendConfig, OpenAiCompatLlm};
-use haldir_ssh::{HaldirSshServer, SshDeps, SshServerConfig, register_ssh_env_canaries};
+use haldir_ssh::{
+    HaldirSshServer, SshDeps, SshReloadHandle, SshServerConfig, register_ssh_env_canaries,
+};
 use haldir_storage::SqliteStore;
+use haldir_tetragon::TetragonReloadHandle;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 #[path = "decoy_wiring.rs"]
 mod decoy_wiring;
+#[path = "xdp_stats_poller.rs"]
+mod xdp_stats_poller;
 
 use crate::banner::print_banner;
 use crate::error::CliError;
@@ -30,6 +36,7 @@ use crate::telemetry::build_metrics_renderer;
 use decoy_wiring::{
     DecoyBoundAddrs, bind_decoy_server, register_decoy_service_canaries, spawn_decoy_server,
 };
+use xdp_stats_poller::spawn_xdp_stats_poller;
 
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -47,6 +54,7 @@ impl Default for RuntimeOptions {
 /// Live composition root holding all wired Haldir servers, workers, and persistence handles.
 pub struct HaldirRuntime {
     http_addr: Option<SocketAddr>,
+    http3_addr: Option<SocketAddr>,
     admin_addr: Option<SocketAddr>,
     check_addr: Option<SocketAddr>,
     ssh_addr: Option<SocketAddr>,
@@ -55,6 +63,9 @@ pub struct HaldirRuntime {
     pub(crate) ban_table: Arc<BanTable>,
     canary_engine: Arc<CanaryEngine>,
     pub(crate) http_reload: Option<HttpReloadHandle>,
+    pub(crate) ssh_reload: Option<SshReloadHandle>,
+    pub(crate) tetragon_reload: Option<TetragonReloadHandle>,
+    pub(crate) decoy_reload: Option<DecoyReloadHandle>,
     pub(crate) current_policy: Mutex<HaldirConfig>,
     config_path: Option<PathBuf>,
     pub(crate) final_enforcers: Vec<Arc<dyn Enforcer>>,
@@ -154,10 +165,12 @@ impl HaldirRuntime {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tasks = Vec::new();
         let http_addr = http_server.as_ref().map(HaldirHttpServer::local_addr);
+        let http3_addr = http_server.as_ref().and_then(HaldirHttpServer::http3_addr);
         let admin_addr = http_server.as_ref().map(HaldirHttpServer::admin_addr);
         let check_addr = http_server.as_ref().and_then(HaldirHttpServer::check_addr);
         let http_reload = http_server.as_ref().map(HaldirHttpServer::reload_handle);
         let ssh_addr = ssh_server.as_ref().map(HaldirSshServer::local_addr);
+        let ssh_reload = ssh_server.as_ref().map(HaldirSshServer::reload_handle);
 
         if let Some(server) = http_server {
             let rx = shutdown_rx.clone();
@@ -171,30 +184,34 @@ impl HaldirRuntime {
                 if let Err(err) = server.serve(rx).await { warn!(error = %err, "SSH server exited with error"); }
             }));
         }
-        let decoy_addrs = spawn_decoy_server(decoy_server, &shutdown_rx, &mut tasks);
+        let (decoy_addrs, decoy_reload) = spawn_decoy_server(decoy_server, &shutdown_rx, &mut tasks);
 
         let worker = OutboxWorker::new(store.clone(), enforcers.clone(), backoff_cfg);
         tasks.push(tokio::spawn(worker.run_until_shutdown(shutdown_rx.clone())));
         spawn_retention_pruner(&cfg, &store, &shutdown_rx, &mut tasks);
-        spawn_tetragon_ingestors(&cfg, &ban_table, &store, &shutdown_rx, &mut tasks);
+        let tetragon_reload =
+            spawn_tetragon_ingestors(&cfg, &ban_table, &store, &shutdown_rx, &mut tasks);
+        spawn_xdp_stats_poller(&enforcers, &shutdown_rx, &mut tasks);
 
         info!(
             mode = cfg.mode.as_str(),
             shadow_mode = cfg.shadow_mode,
             rehydrated_enforcements = rehydrated_count,
             http_addr = http_addr.map(tracing::field::display),
+            http3_addr = http3_addr.map(tracing::field::display),
             admin_addr = admin_addr.map(tracing::field::display),
             check_addr = check_addr.map(tracing::field::display),
             ssh_addr = ssh_addr.map(tracing::field::display),
             decoy_redis_addr = decoy_addrs.redis.map(tracing::field::display),
             decoy_mysql_addr = decoy_addrs.mysql.map(tracing::field::display),
             decoy_elastic_addr = decoy_addrs.elasticsearch.map(tracing::field::display),
+            decoy_postgres_addr = decoy_addrs.postgres.map(tracing::field::display),
             "haldir runtime started"
         );
 
         Ok(Self {
-            http_addr, admin_addr, check_addr, ssh_addr, decoy_addrs,
-            store, ban_table, canary_engine, http_reload,
+            http_addr, http3_addr, admin_addr, check_addr, ssh_addr, decoy_addrs,
+            store, ban_table, canary_engine, http_reload, ssh_reload, tetragon_reload, decoy_reload,
             current_policy: Mutex::new(cfg), config_path: None,
             final_enforcers: enforcers, backoff_cfg, shutdown_tx, tasks,
         })
@@ -207,12 +224,14 @@ impl HaldirRuntime {
 
     pub fn config_path(&self) -> Option<&Path> { self.config_path.as_deref() }
     pub fn http_addr(&self) -> Option<SocketAddr> { self.http_addr }
+    pub fn http3_addr(&self) -> Option<SocketAddr> { self.http3_addr }
     pub fn admin_addr(&self) -> Option<SocketAddr> { self.admin_addr }
     pub fn check_addr(&self) -> Option<SocketAddr> { self.check_addr }
     pub fn ssh_addr(&self) -> Option<SocketAddr> { self.ssh_addr }
     pub fn decoy_redis_addr(&self) -> Option<SocketAddr> { self.decoy_addrs.redis }
     pub fn decoy_mysql_addr(&self) -> Option<SocketAddr> { self.decoy_addrs.mysql }
     pub fn decoy_elastic_addr(&self) -> Option<SocketAddr> { self.decoy_addrs.elasticsearch }
+    pub fn decoy_postgres_addr(&self) -> Option<SocketAddr> { self.decoy_addrs.postgres }
     pub fn ban_table(&self) -> &Arc<BanTable> { &self.ban_table }
     pub fn canary_engine(&self) -> &Arc<CanaryEngine> { &self.canary_engine }
     pub fn store(&self) -> &SqliteStore { &self.store }

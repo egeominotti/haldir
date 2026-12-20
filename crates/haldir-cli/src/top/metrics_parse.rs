@@ -54,6 +54,9 @@ pub fn parse_prometheus_metrics(text: &str) -> MetricsSnapshot {
                     Some("syntactic_sqli" | "sqli") => add(&mut s.waf_sqli),
                     Some("syntactic_xss" | "xss") => add(&mut s.waf_xss),
                     Some("syntactic_shell" | "shell") => add(&mut s.waf_shell),
+                    Some("syntactic_xxe" | "xxe") => add(&mut s.waf_xxe),
+                    Some("syntactic_ssti" | "ssti") => add(&mut s.waf_ssti),
+                    Some("syntactic_nosqli" | "nosqli") => add(&mut s.waf_nosqli),
                     Some("protocol_anomaly" | "proto") => add(&mut s.waf_proto),
                     Some("adaptive_rate_limit" | "rate") => add(&mut s.waf_rate),
                     _ => {}
@@ -66,6 +69,25 @@ pub fn parse_prometheus_metrics(text: &str) -> MetricsSnapshot {
                     Some("redis") => add(&mut s.decoy_redis),
                     Some("mysql") => add(&mut s.decoy_mysql),
                     Some("elasticsearch" | "elastic") => add(&mut s.decoy_elastic),
+                    Some("postgres" | "postgresql") => add(&mut s.decoy_postgres),
+                    _ => {}
+                }
+            }
+            "haldir_http3_requests_total" => add(&mut s.http3_requests),
+            "haldir_websocket_upgrades_total" => add(&mut s.websocket_upgrades),
+            "haldir_llm_calls_total" => match extract_label(labels, "surface") {
+                Some("http") => add(&mut s.llm_calls_http),
+                Some("ssh") => add(&mut s.llm_calls_ssh),
+                _ => {}
+            },
+            "haldir_xdp_packets_total" => {
+                match (extract_label(labels, "action"), extract_label(labels, "ip_version")) {
+                    (Some("pass"), Some("v4")) => add(&mut s.xdp_pass_v4),
+                    (Some("drop"), Some("v4")) => add(&mut s.xdp_drop_v4),
+                    (Some("tarpit_pass"), Some("v4")) => add(&mut s.xdp_tarpit_pass_v4),
+                    (Some("pass"), Some("v6")) => add(&mut s.xdp_pass_v6),
+                    (Some("drop"), Some("v6")) => add(&mut s.xdp_drop_v6),
+                    (Some("tarpit_pass"), Some("v6")) => add(&mut s.xdp_tarpit_pass_v6),
                     _ => {}
                 }
             }

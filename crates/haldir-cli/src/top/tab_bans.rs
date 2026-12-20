@@ -24,7 +24,7 @@ pub(crate) fn render_bans(frame: &mut Frame<'_>, area: Rect, state: &mut TuiStat
     let (mut drops, mut tarpits, mut revokes, mut isolates) = (0usize, 0usize, 0usize, 0usize);
     for b in &state.bans {
         match b.action.as_str() {
-            "drop_ip" => drops += 1,
+            "drop_ip" | "drop_cidr" => drops += 1,
             "tarpit_ip" => tarpits += 1,
             "revoke_cred" => revokes += 1,
             "isolate_pod" => isolates += 1,

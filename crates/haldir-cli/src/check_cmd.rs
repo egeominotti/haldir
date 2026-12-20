@@ -4,8 +4,8 @@ use std::path::Path;
 
 use haldir_core::{
     ActorKey, ActorState, CanaryEngine, CanaryId, CanaryKind, CanaryMatch, CoreEffect,
-    HaldirConfig, KeyRing, Observation, VirtualTimestamp, canonical_ip, detect_exploit_with_source,
-    evaluate, normalize_path,
+    HaldirConfig, KeyRing, Observation, VirtualTimestamp, WafMode, WafRequestView, canonical_ip,
+    detect_exploit_with_source, evaluate, inspect_request, normalize_path,
 };
 use haldir_storage::SqliteStore;
 use serde::Serialize;
@@ -37,6 +37,20 @@ pub fn run_check_dry_run(
     cfg: &HaldirConfig,
     uri: &str,
     raw_headers: &[String],
+    ip: Option<IpAddr>,
+) -> Result<CheckDryRunOutput, CliError> {
+    run_check_dry_run_with_body(config_path, cfg, "GET", uri, raw_headers, None, ip)
+}
+
+/// Evaluates an HTTP method, URI, headers, optional body, and client IP offline against
+/// `haldir.toml` (allowlist, canonicalizer, canaries, exploit traps, and Zero-Rule WAF).
+pub fn run_check_dry_run_with_body(
+    config_path: &Path,
+    cfg: &HaldirConfig,
+    method: &str,
+    uri: &str,
+    raw_headers: &[String],
+    body: Option<&[u8]>,
     ip: Option<IpAddr>,
 ) -> Result<CheckDryRunOutput, CliError> {
     let parsed_headers = parse_cli_headers(raw_headers)?;
@@ -155,6 +169,49 @@ pub fn run_check_dry_run(
         }
     }
 
+    if cfg.waf.enabled {
+        let hdr_refs: Vec<(&str, &str)> = parsed_headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let view = WafRequestView {
+            method,
+            path: canonical.as_str(),
+            query,
+            headers: &hdr_refs,
+            body,
+            is_http10: false,
+        };
+        if let Some(finding) = inspect_request(&cfg.waf, &view) {
+            let decision = if cfg.shadow_mode {
+                "allow"
+            } else {
+                match cfg.waf.mode {
+                    WafMode::Detect => "allow",
+                    WafMode::Tarpit => "tarpit",
+                    WafMode::Block => "block",
+                }
+            };
+            let matched = format!("zero_rule_waf:{}:{}", finding.kind.as_str(), finding.fingerprint);
+            return Ok(CheckDryRunOutput {
+                decision,
+                uri: uri.to_owned(),
+                normalized_path: Some(canonical.as_str().to_owned()),
+                client_ip: client_ip.to_string(),
+                allowlisted: false,
+                shadow_mode: cfg.shadow_mode,
+                matched: Some(matched),
+                detail: format!(
+                    "matched Zero-Rule WAF `{}` (`{}` in {}, mode={})",
+                    finding.kind.as_str(),
+                    finding.fingerprint,
+                    finding.location,
+                    cfg.waf.mode.as_str()
+                ),
+            });
+        }
+    }
+
     Ok(CheckDryRunOutput {
         decision: "allow",
         uri: uri.to_owned(),
@@ -163,7 +220,7 @@ pub fn run_check_dry_run(
         allowlisted: false,
         shadow_mode: cfg.shadow_mode,
         matched: None,
-        detail: "no canary or exploit trap matched".to_owned(),
+        detail: "no canary, exploit trap, or WAF finding matched".to_owned(),
     })
 }
 

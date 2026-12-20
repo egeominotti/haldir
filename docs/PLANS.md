@@ -1,6 +1,6 @@
 # Execution Plans & Release Tracker — Haldir
 
-Defines how Haldir manages multi-step plans, enforces formal-first changes, promotes review findings into mechanical checks, and tracks active `v0.2.5` release milestones.
+Defines how Haldir manages multi-step plans, enforces formal-first changes, promotes review findings into mechanical checks, and tracks active `v0.2.6` release milestones.
 
 ## 1. Plan Lifecycle
 
@@ -30,10 +30,14 @@ Whenever code review, red-team audits, or incident triage surfaces a repeatable 
 | State-machine or allowlist bypass | `formal/tla/*.tla` invariant + `#[kani::proof]` + `haldir-sim` DST assertion |
 | Structural repo/doc drift or oversized file | `./scripts/check-agent-invariants.sh` (e.g., 300-line cap, Harness check #8) |
 
-## 4. Active `v0.2.5` Release Tracker
+## 4. Active `v0.2.6` & Historical `v0.2.5` Release Tracker
 
 | Milestone | Scope | Status | Evidence / Tracking |
 | --- | --- | --- | --- |
+| **`v0.2.6` — HTTP/2 + HTTP/3 + WebSocket + Extended WAF** | `hyper-util` auto HTTP/1.0-1.1/2 (`h2`/`h2c`), `quinn`+`h3` QUIC/HTTP/3 (`aws-lc-rs`, zero `ring`) + `Alt-Svc`, WebSocket (`101`) pass-through, Zero-Rule WAF XXE/SSTI/NoSQLi + `multipart/form-data` | Completed (`passes: true`) | `protocols_llm_reload_real.rs`, `zero_rule_waf.rs`, `zero-ring` verified |
+| **`v0.2.6` — PostgreSQL Decoy, 12 Fuzz Targets & HTTP LLM** | PostgreSQL wire v3 decoy (`haldir-decoy`), 4 decoy fuzz targets (12 total in CI), `DeceptionLlm::simulate_http` + SQLite V2 `llm_call_events` + real `defender_llm_calls` in `haldir report` | Completed (`passes: true`) | `decoy_services_real.rs`, `protocols_llm_reload_real.rs`, `report_forensics.rs` |
+| **`v0.2.6` — XDP Telemetry, Multi-NIC & CIDR/Prefix Bans** | TLA+ & 15th Kani proof, `PerCpuArray<XdpStats, 1>` -> `haldir_xdp_packets_total`, `ebpf_interfaces` multi-NIC, `DropCidr` + `ipv6_prefix_ban_len` across `BanTable`/XDP/firewalls/sinks/CLI | Completed (`passes: true`) | `xdp_abi.rs`, `cidr_and_xdp_real.rs`, `day2_ops.rs` |
+| **`v0.2.6` — Zero-Downtime TLS/Subsystem Reload & Day-2 CLI** | Live TCP+QUIC TLS cert rotation + `SshReloadHandle`/`DecoyReloadHandle`/`TetragonReloadHandle`, `haldir update`/`doctor`/`status`/`reload`, WAF in `haldir check`, 6 new Prometheus alerts | Completed (`passes: true`) | `protocols_llm_reload_real.rs`, `update_doctor_status_real.rs`, `concurrency_stress.rs` |
 | **Part A — Rust Supply Chain & Binary Hardening** | `deny.toml`, `cargo-deny`/`cargo-audit` CI, CycloneDX 1.5 SBOM + attestation, Full RELRO/PIE & Static PIE, pre-Tokio Linux Landlock `ABI::V5` (root `/` guard), `PRAGMA temp_store = MEMORY`, 8-target `fuzz/` | Completed | Verified on Linux 6.12 KVM (`haldir_landlock_enforced=1`, `readelf` Full RELRO/PIE) |
 | **Part B — Opt-In Zero-Rule Syntactic & Behavioral WAF** | `haldir-core::waf` SQLi/XSS/Shell lexers, bounded POST inspection, `exclude_paths` traversal (`..` + `%5c`) guard, 7-header allowlist, `&`-padding defense, `AdaptiveRateGuard`, `haldir-http` integration, `fuzz_waf` | Completed | `zero_rule_waf.rs`, `zero_rule_waf_real.rs`, 9/9 live KVM evasion suite + 0.00% FP |
 | **Part C1/C2 — Parallel Deception Layer (VFS, Host Plant, Internal APIs, Correlator)** | Fake Ubuntu 24.04 VFS + SSH lateral movement, `haldir canary plant` + `deploy/tetragon/haldir-kernel-deception.yaml`, `/admin/api/users` & `/internal/config` decoys, `haldir-core::correlator` + `haldir report` & `haldir top` v0.2.5 | Completed | `parallel_deception.rs`, `internal_api_decoys_real.rs`, 2 live KVM cross-IP CRITICAL campaigns |

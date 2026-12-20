@@ -148,6 +148,7 @@ fn prop_decoy_tcp_parsers_survive_arbitrary_malformed_bytes_without_brand_leak()
             enabled: true,
             redis_listen_addr: Some("127.0.0.1:0".to_owned()),
             mysql_listen_addr: Some("127.0.0.1:0".to_owned()),
+            postgres_listen_addr: Some("127.0.0.1:0".to_owned()),
             elasticsearch_listen_addr: Some("127.0.0.1:0".to_owned()),
             max_connections: 128,
             max_connections_per_ip: 64,

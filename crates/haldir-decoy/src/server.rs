@@ -15,9 +15,10 @@ use tracing::{debug, warn};
 use crate::elastic::handle_elastic_connection;
 use crate::mysql::handle_mysql_connection;
 use crate::persist::{
-    DecoyCanarySet, DecoyState, SERVICE_ELASTICSEARCH, SERVICE_MYSQL, SERVICE_REDIS,
-    ensure_decoy_canaries,
+    DecoyCanarySet, DecoyReloadHandle, DecoyState, SERVICE_ELASTICSEARCH, SERVICE_MYSQL,
+    SERVICE_POSTGRES, SERVICE_REDIS, ensure_decoy_canaries,
 };
+use crate::postgres::handle_postgres_connection;
 use crate::redis::handle_redis_connection;
 
 pub(crate) const MAX_LINE_BYTES: usize = 4096;
@@ -45,13 +46,14 @@ pub struct DecoyDeps {
 }
 
 #[derive(Clone, Copy)]
-enum ServiceKind { Redis, Mysql, Elasticsearch }
+enum ServiceKind { Redis, Mysql, Postgres, Elasticsearch }
 
 impl ServiceKind {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Redis => SERVICE_REDIS,
             Self::Mysql => SERVICE_MYSQL,
+            Self::Postgres => SERVICE_POSTGRES,
             Self::Elasticsearch => SERVICE_ELASTICSEARCH,
         }
     }
@@ -95,11 +97,12 @@ impl Drop for PerIpPermit {
     }
 }
 
-/// Multi-protocol opt-in network deception listener server (Redis, MySQL, Elasticsearch).
+/// Multi-protocol opt-in network deception listener server (Redis, MySQL, PostgreSQL, Elasticsearch).
 pub struct HaldirDecoyServer {
     state: Arc<DecoyState>,
     redis_listener: Option<(StdTcpListener, SocketAddr)>,
     mysql_listener: Option<(StdTcpListener, SocketAddr)>,
+    postgres_listener: Option<(StdTcpListener, SocketAddr)>,
     elastic_listener: Option<(StdTcpListener, SocketAddr)>,
 }
 
@@ -111,6 +114,7 @@ impl HaldirDecoyServer {
         let cfg = &policy.decoy_services;
         if cfg.redis_listen_addr.is_none()
             && cfg.mysql_listen_addr.is_none()
+            && cfg.postgres_listen_addr.is_none()
             && cfg.elasticsearch_listen_addr.is_none()
         {
             return Err(DecoyError::InvalidConfig(
@@ -122,6 +126,8 @@ impl HaldirDecoyServer {
             .map(|addr| bind_std_listener(SERVICE_REDIS, addr)).transpose()?;
         let mysql_listener = cfg.mysql_listen_addr.as_deref()
             .map(|addr| bind_std_listener(SERVICE_MYSQL, addr)).transpose()?;
+        let postgres_listener = cfg.postgres_listen_addr.as_deref()
+            .map(|addr| bind_std_listener(SERVICE_POSTGRES, addr)).transpose()?;
         let elastic_listener = cfg.elasticsearch_listen_addr.as_deref()
             .map(|addr| bind_std_listener(SERVICE_ELASTICSEARCH, addr)).transpose()?;
 
@@ -130,30 +136,36 @@ impl HaldirDecoyServer {
         let state = Arc::new(DecoyState::new(
             Arc::new(policy), deps.ban_table, canary_engine, canaries, deps.store, deps.node_secret,
         ));
-        Ok(Self { state, redis_listener, mysql_listener, elastic_listener })
+        Ok(Self { state, redis_listener, mysql_listener, postgres_listener, elastic_listener })
     }
 
     pub fn redis_addr(&self) -> Option<SocketAddr> { self.redis_listener.as_ref().map(|(_, a)| *a) }
     pub fn mysql_addr(&self) -> Option<SocketAddr> { self.mysql_listener.as_ref().map(|(_, a)| *a) }
+    pub fn postgres_addr(&self) -> Option<SocketAddr> { self.postgres_listener.as_ref().map(|(_, a)| *a) }
     pub fn elasticsearch_addr(&self) -> Option<SocketAddr> {
         self.elastic_listener.as_ref().map(|(_, a)| *a)
     }
-    pub fn canary_engine(&self) -> &Arc<CanaryEngine> { &self.state.canary_engine }
+    pub fn canary_engine(&self) -> Arc<CanaryEngine> { self.state.canary_engine.load_full() }
     pub fn canaries(&self) -> &DecoyCanarySet { &self.state.canaries }
+    pub fn reload_handle(&self) -> DecoyReloadHandle { self.state.reload_handle() }
 
     /// Runs all configured decoy TCP listeners concurrently until `shutdown_rx` becomes `true`.
     pub async fn serve(self, shutdown_rx: watch::Receiver<bool>) -> Result<(), DecoyError> {
         if *shutdown_rx.borrow() {
             return Ok(());
         }
-        let cfg = &self.state.policy.decoy_services;
-        let global_permits = Arc::new(Semaphore::new(cfg.max_connections.max(1)));
-        let per_ip = Arc::new(PerIpCounts::new(cfg.max_connections_per_ip.max(1)));
-        let idle_timeout = Duration::from_secs(cfg.idle_timeout_secs.max(1));
+        let (max_conns, max_per_ip, idle_secs) = {
+            let p = self.state.policy();
+            (p.decoy_services.max_connections, p.decoy_services.max_connections_per_ip, p.decoy_services.idle_timeout_secs)
+        };
+        let global_permits = Arc::new(Semaphore::new(max_conns.max(1)));
+        let per_ip = Arc::new(PerIpCounts::new(max_per_ip.max(1)));
+        let idle_timeout = Duration::from_secs(idle_secs.max(1));
 
-        let mut listeners = Vec::with_capacity(3);
+        let mut listeners = Vec::with_capacity(4);
         if let Some((l, _)) = self.redis_listener { listeners.push((ServiceKind::Redis, TcpListener::from_std(l)?)); }
         if let Some((l, _)) = self.mysql_listener { listeners.push((ServiceKind::Mysql, TcpListener::from_std(l)?)); }
+        if let Some((l, _)) = self.postgres_listener { listeners.push((ServiceKind::Postgres, TcpListener::from_std(l)?)); }
         if let Some((l, _)) = self.elastic_listener { listeners.push((ServiceKind::Elasticsearch, TcpListener::from_std(l)?)); }
 
         let mut listener_tasks = JoinSet::new();
@@ -227,6 +239,7 @@ async fn run_listener(
                     match kind {
                         ServiceKind::Redis => handle_redis_connection(stream, client_ip, st, idle_timeout, conn_rx).await,
                         ServiceKind::Mysql => handle_mysql_connection(stream, client_ip, st, idle_timeout, conn_rx).await,
+                        ServiceKind::Postgres => handle_postgres_connection(stream, client_ip, st, idle_timeout, conn_rx).await,
                         ServiceKind::Elasticsearch => handle_elastic_connection(stream, client_ip, st, idle_timeout, conn_rx).await,
                     }
                 });

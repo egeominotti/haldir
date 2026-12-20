@@ -34,6 +34,7 @@ fn base_decoy_config(redis: bool, mysql: bool, elastic: bool) -> HaldirConfig {
             enabled: true,
             redis_listen_addr: redis.then(|| "127.0.0.1:0".to_owned()),
             mysql_listen_addr: mysql.then(|| "127.0.0.1:0".to_owned()),
+            postgres_listen_addr: None,
             elasticsearch_listen_addr: elastic.then(|| "127.0.0.1:0".to_owned()),
             max_connections: 32,
             max_connections_per_ip: 8,
@@ -74,7 +75,7 @@ fn spawn_test_server_with_secret(cfg: HaldirConfig, node_secret: [u8; 32]) -> Te
         },
     )
     .expect("bind decoy server");
-    let engine = Arc::clone(server.canary_engine());
+    let engine = server.canary_engine();
     let redis_addr = server.redis_addr();
     let mysql_addr = server.mysql_addr();
     let elastic_addr = server.elasticsearch_addr();
@@ -660,4 +661,168 @@ async fn test_mysql_per_connection_handshake_and_elastic_per_node_identity() {
     let _ = h_es2.tx.send(true);
     h_es1.handle.await.expect("es1 shutdown");
     h_es2.handle.await.expect("es2 shutdown");
+}
+
+fn build_pg_startup_packet(user: &str, database: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&196_608u32.to_be_bytes());
+    body.extend_from_slice(b"user\0");
+    body.extend_from_slice(user.as_bytes());
+    body.push(0);
+    body.extend_from_slice(b"database\0");
+    body.extend_from_slice(database.as_bytes());
+    body.push(0);
+    body.push(0);
+    let mut pkt = ((body.len() + 4) as u32).to_be_bytes().to_vec();
+    pkt.extend_from_slice(&body);
+    pkt
+}
+
+fn build_pg_msg(tag: u8, payload: &[u8]) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(5 + payload.len());
+    pkt.push(tag);
+    pkt.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+    pkt.extend_from_slice(payload);
+    pkt
+}
+
+async fn read_pg_until_ready(stream: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+    let mut msgs = Vec::new();
+    loop {
+        let mut hdr = [0u8; 5];
+        stream.read_exact(&mut hdr).await.expect("pg backend hdr");
+        let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let mut body = vec![0u8; len - 4];
+        stream.read_exact(&mut body).await.expect("pg backend body");
+        let tag = hdr[0];
+        msgs.push((tag, body));
+        if tag == b'Z' {
+            break;
+        }
+    }
+    msgs
+}
+
+#[tokio::test]
+async fn test_postgres_decoy_real_tcp_wire_v3_canaries_and_live_reload() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = SqliteStore::open(&dir.path().join("pg-decoy.db")).expect("sqlite");
+    let mut cfg = base_decoy_config(false, false, false);
+    cfg.decoy_services.postgres_listen_addr = Some("127.0.0.1:0".to_owned());
+    let ban_table = Arc::new(BanTable::new(Vec::new()));
+    let initial_engine = Arc::new(CanaryEngine::new(test_keyring(), Vec::new()));
+    let server = HaldirDecoyServer::bind(
+        cfg.clone(),
+        DecoyDeps {
+            ban_table: Arc::clone(&ban_table),
+            canary_engine: initial_engine,
+            store: Some(store.clone()),
+            node_secret: [0x5Au8; 32],
+        },
+    )
+    .expect("bind pg decoy");
+    let engine = server.canary_engine();
+    let reload = server.reload_handle();
+    let pg_addr = server.postgres_addr().expect("postgres bound");
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(async move {
+        server.serve(rx).await.expect("serve pg");
+    });
+
+    let mut stream = TcpStream::connect(pg_addr).await.expect("connect pg");
+    // 1. SSLRequest -> 'N'
+    stream.write_all(&[0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]).await.expect("sslreq");
+    let mut ssl_reply = [0u8; 1];
+    stream.read_exact(&mut ssl_reply).await.expect("sslreply");
+    assert_eq!(&ssl_reply, b"N");
+
+    // 2. StartupMessage -> AuthenticationCleartextPassword ('R', auth_type=3)
+    stream
+        .write_all(&build_pg_startup_packet("billing_ro", "billing_prod"))
+        .await
+        .expect("startup");
+    let mut auth_hdr = [0u8; 5];
+    stream.read_exact(&mut auth_hdr).await.expect("auth hdr");
+    assert_eq!(auth_hdr[0], b'R');
+    let mut auth_body = [0u8; 4];
+    stream.read_exact(&mut auth_body).await.expect("auth body");
+    assert_eq!(u32::from_be_bytes(auth_body), 3);
+
+    // 3. PasswordMessage -> AuthOk + ParameterStatus + BackendKeyData + ReadyForQuery
+    stream.write_all(&build_pg_msg(b'p', b"supersecret\0")).await.expect("pw");
+    let startup_msgs = read_pg_until_ready(&mut stream).await;
+    assert!(startup_msgs.iter().any(|(t, b)| *t == b'R' && b == &[0, 0, 0, 0]));
+    assert!(startup_msgs.iter().any(|(t, b)| *t == b'S' && String::from_utf8_lossy(b).contains("16.4")));
+
+    // 4. SimpleQuery SELECT * FROM api_tokens -> extract tracked AKIA canary
+    stream
+        .write_all(&build_pg_msg(b'Q', b"SELECT * FROM api_tokens;\0"))
+        .await
+        .expect("query");
+    let q_msgs = read_pg_until_ready(&mut stream).await;
+    let wire_text: String = q_msgs
+        .iter()
+        .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!wire_text.to_ascii_lowercase().contains("haldir"), "leaked brand name: {wire_text}");
+    let akia_pos = wire_text.find("AKIA").expect("AKIA canary in PG resultset");
+    let akia = &wire_text[akia_pos..akia_pos + 20];
+    let sigv4 = format!("AWS4-HMAC-SHA256 Credential={akia}/20261221/us-east-1/s3/aws4_request");
+    let matched = engine
+        .scan_http_headers_and_uri_iter("/", None, [("authorization", sigv4.as_str())])
+        .expect("PG AKIA must verify in CanaryEngine");
+    assert_eq!(matched.kind, CanaryKind::AwsAccessKey);
+
+    // 5. Terminate ('X')
+    stream.write_all(&build_pg_msg(b'X', &[])).await.expect("terminate");
+    drop(stream);
+
+    let local_actor = ActorKey::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(ban_table.check(&local_actor, None, now_ms()), BanVerdict::Tarpit);
+
+    // 6. Live DecoyReloadHandle: allowlist 127.0.0.0/8 + unban -> subsequent PG session stays Allow!
+    ban_table.unban_ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let mut updated = cfg;
+    updated.allowlist_cidrs = vec!["127.0.0.0/8".parse().expect("cidr")];
+    reload.apply(updated, CanaryEngine::new(test_keyring(), Vec::new()));
+    let mut s2 = TcpStream::connect(pg_addr).await.expect("reconnect pg");
+    s2.write_all(&build_pg_startup_packet("billing_ro", "billing_prod")).await.expect("startup2");
+    let mut hdr2 = [0u8; 9];
+    s2.read_exact(&mut hdr2).await.expect("auth2");
+    s2.write_all(&build_pg_msg(b'p', b"pw\0")).await.expect("pw2");
+    let _ = read_pg_until_ready(&mut s2).await;
+    s2.write_all(&build_pg_msg(b'X', &[])).await.expect("term2");
+    drop(s2);
+    assert_eq!(
+        ban_table.check(&local_actor, None, now_ms()),
+        BanVerdict::Allow,
+        "live-reloaded allowlist must suppress bans on subsequent PG sessions"
+    );
+
+    let _ = tx.send(true);
+    handle.await.expect("pg shutdown");
+}
+
+#[test]
+fn test_decoy_fuzz_entrypoints_are_panic_free() {
+    use haldir_decoy::fuzz_api::{
+        fuzz_parse_elastic_bytes, fuzz_parse_mysql_bytes, fuzz_parse_postgres_bytes,
+        fuzz_parse_redis_bytes,
+    };
+
+    let samples: &[&[u8]] = &[
+        b"",
+        b"\x00\xff\xfe\xfd",
+        b"*2\r\n$3\r\nGET\r\n$15\r\naws:credentials\r\n",
+        b"GET /_search HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"\x00\x00\x00\x08\x04\xd2\x16\x2f",
+        b"\x05\x00\x00\x00\x03SHOW DATABASES",
+    ];
+    for s in samples {
+        fuzz_parse_redis_bytes(s);
+        fuzz_parse_mysql_bytes(s);
+        fuzz_parse_elastic_bytes(s);
+        fuzz_parse_postgres_bytes(s);
+    }
 }

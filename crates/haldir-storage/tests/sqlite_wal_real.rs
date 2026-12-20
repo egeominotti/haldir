@@ -501,7 +501,7 @@ fn test_migrations_idempotent_and_wal_pragmas() {
     let mig_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
         .expect("migration count");
-    assert_eq!(mig_count, 1);
+    assert_eq!(mig_count, i64::from(haldir_storage::migrations::SCHEMA_VERSION));
 
     let max_ver: i64 = conn
         .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))

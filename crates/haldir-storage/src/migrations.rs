@@ -3,7 +3,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use crate::store::StorageError;
 
 /// Latest embedded schema version applied by [`apply_migrations`].
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS actors (
@@ -100,7 +100,19 @@ CREATE INDEX IF NOT EXISTS idx_audit_events_ts ON audit_events (timestamp_ms);
 CREATE INDEX IF NOT EXISTS idx_audit_events_actor ON audit_events (actor_key, timestamp_ms);
 "#;
 
-const MIGRATIONS: &[(u32, &str)] = &[(1, MIGRATION_V1_SQL)];
+const MIGRATION_V2_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS llm_call_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp_ms INTEGER NOT NULL,
+    surface TEXT NOT NULL,
+    tier TEXT NOT NULL,
+    tokens INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_llm_calls_ts ON llm_call_events (timestamp_ms);
+"#;
+
+const MIGRATIONS: &[(u32, &str)] = &[(1, MIGRATION_V1_SQL), (2, MIGRATION_V2_SQL)];
 
 /// Applies all embedded forward-only schema migrations idempotently inside `BEGIN IMMEDIATE`
 /// transactions.

@@ -127,5 +127,20 @@
       "bash scripts/profile-proxmox.sh --label v025-e2e --purge"
     ],
     "passes": true
+  },
+  {
+    "id": "protocols-waf-deception-xdp-reload-cli-013",
+    "category": "protocols-deception-ops",
+    "description": "HTTP/1.0-1.1/2(h2+h2c)/3(h3 QUIC aws-lc-rs, zero ring) + WebSocket(101) inline proxy, WAF XXE/SSTI/NoSQLi + multipart/form-data, PostgreSQL wire v3 decoy + 4 haldir-decoy fuzz targets (12 total), HTTP DeceptionLlm wiring + durable SQLite defender_llm_calls, XDP PerCpuArray telemetry + multi-NIC + DropCidr/IPv6 prefix bans + TLA+/Kani (15 proofs), zero-downtime SIGHUP TLS & SSH/Tetragon/Decoy reload, and haldir update/doctor/status/reload CLI commands.",
+    "verification": [
+      "./scripts/check-agent-invariants.sh",
+      "cargo clippy --workspace --all-targets -- -D warnings",
+      "cargo test --workspace --locked",
+      "cargo test --locked -p haldir-enforce --test loom_concurrency",
+      "cargo run --release --locked -p haldir-cli -- sim --seeds 200 --ticks 1000",
+      "cargo run --release --locked -p haldir-cli -- eval",
+      "./scripts/test-install.sh"
+    ],
+    "passes": true
   }
 ]

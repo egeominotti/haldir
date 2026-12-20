@@ -3,11 +3,13 @@ use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use haldir_core::{CanaryEngine, CognitiveTarpit, DeploymentMode, HaldirConfig};
+use tokio_rustls::TlsAcceptor;
 
 use crate::camouflage_probe::spawn_camouflage_probe;
 use crate::recon_bait::register_recon_and_mcp_canaries;
 use crate::standalone::register_standalone_env_canary;
 use crate::state::{CachedWebBait, HttpConfigSnapshot, HttpError, HttpState};
+use crate::tls::{load_quic_server_config, load_tls_acceptor};
 use crate::waf_bridge::register_exploit_trap_aws_canaries;
 
 /// Summary of non-hot-reloadable HTTP/listener settings that changed during a reload.
@@ -29,6 +31,8 @@ impl ReloadDiff {
 pub struct HttpReloadHandle {
     config: Arc<ArcSwap<HttpConfigSnapshot>>,
     tarpit: Arc<ArcSwap<CognitiveTarpit>>,
+    tls_acceptor: Arc<ArcSwap<Option<TlsAcceptor>>>,
+    http3_endpoint: Arc<ArcSwap<Option<quinn::Endpoint>>>,
     reload_mu: Arc<Mutex<()>>,
     http_client: reqwest::Client,
     node_secret: [u8; 32],
@@ -51,6 +55,8 @@ impl HttpReloadHandle {
         Self {
             config: Arc::clone(&state.config),
             tarpit: Arc::clone(&state.tarpit),
+            tls_acceptor: Arc::clone(&state.tls_acceptor),
+            http3_endpoint: Arc::clone(&state.http3_endpoint),
             reload_mu: Arc::clone(&state.reload_mu),
             http_client: state.http_client.clone(),
             node_secret: state.node_secret,
@@ -76,6 +82,23 @@ impl HttpReloadHandle {
             .validate()
             .map_err(|err| HttpError::InvalidConfig(err.to_string()))?;
 
+        // Fail-closed TLS certificate reload BEFORE swapping live policy or tarpit.
+        let reloaded_tls = match (
+            new_policy.http.tls_cert_path.as_deref(),
+            new_policy.http.tls_key_path.as_deref(),
+        ) {
+            (Some(cert), Some(key)) => {
+                let acc = load_tls_acceptor(cert.trim(), key.trim(), new_policy.http.enable_http2)?;
+                let quic = if self.http3_endpoint.load().is_some() && new_policy.http.enable_http3 {
+                    Some(load_quic_server_config(cert.trim(), key.trim())?)
+                } else {
+                    None
+                };
+                Some((acc, quic))
+            }
+            _ => None,
+        };
+
         register_policy_canaries(&new_policy, &mut canary_engine, &self.node_secret);
 
         let new_web_bait =
@@ -94,11 +117,17 @@ impl HttpReloadHandle {
         });
 
         // Strictly serialize concurrent callers of `apply` so diff computation and atomic
-        // `tarpit` + `config` publication can never interleave.
+        // `tls` + `tarpit` + `config` publication can never interleave.
         let diff = {
             let _reload_guard = self.reload_mu.lock().unwrap_or_else(|e| e.into_inner());
             let prev = self.config.load();
             let diff = compute_reload_diff(&prev.policy, &new_policy_arc);
+            if let Some((new_acc, new_quic)) = reloaded_tls {
+                self.tls_acceptor.store(Arc::new(Some(new_acc)));
+                if let (Some(q_cfg), Some(ep)) = (new_quic, &**self.http3_endpoint.load()) {
+                    ep.set_server_config(Some(q_cfg));
+                }
+            }
             self.tarpit.store(Arc::clone(&new_tarpit));
             self.config.store(new_snapshot);
             diff
@@ -161,10 +190,15 @@ fn compute_reload_diff(prev: &HaldirConfig, next: &HaldirConfig) -> ReloadDiff {
     if prev.http.proxy_protocol_v2 != next.http.proxy_protocol_v2 {
         restart_required.push("http.proxy_protocol_v2");
     }
-    if prev.http.tls_cert_path != next.http.tls_cert_path
-        || prev.http.tls_key_path != next.http.tls_key_path
+    let prev_tls_on = prev.http.tls_cert_path.is_some();
+    let next_tls_on = next.http.tls_cert_path.is_some();
+    if prev_tls_on != next_tls_on {
+        restart_required.push("http.tls_enabled");
+    }
+    if prev.http.enable_http3 != next.http.enable_http3
+        || prev.http.http3_listen_addr != next.http.http3_listen_addr
     {
-        restart_required.push("http.tls");
+        restart_required.push("http.http3");
     }
     if prev.http.inline_proxy_permits != next.http.inline_proxy_permits {
         restart_required.push("http.inline_proxy_permits");

@@ -128,7 +128,9 @@ pub struct EnforceConfig {
     pub ebpf_enabled: bool,
     pub ebpf_pin_path: String,
     pub ebpf_interface: Option<String>,
+    pub ebpf_interfaces: Vec<String>,
     pub ebpf_program_path: Option<String>,
+    pub ipv6_prefix_ban_len: Option<u8>,
     pub outbox_max_attempts: u32,
     pub outbox_initial_backoff_ms: u64,
     pub outbox_max_backoff_ms: u64,
@@ -155,7 +157,9 @@ impl Default for EnforceConfig {
             ebpf_enabled: false,
             ebpf_pin_path: "/sys/fs/bpf/haldir".to_owned(),
             ebpf_interface: None,
+            ebpf_interfaces: Vec::new(),
             ebpf_program_path: None,
+            ipv6_prefix_ban_len: None,
             outbox_max_attempts: 10,
             outbox_initial_backoff_ms: 500,
             outbox_max_backoff_ms: 60_000,
@@ -164,6 +168,19 @@ impl Default for EnforceConfig {
 }
 
 impl EnforceConfig {
+    /// Returns deduplicated, trimmed XDP attachment interfaces merging `ebpf_interface`
+    /// and `ebpf_interfaces` while preserving operator order.
+    pub fn resolved_ebpf_interfaces(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in self.ebpf_interface.iter().chain(self.ebpf_interfaces.iter()) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+        out
+    }
+
     pub(super) fn validate(&self) -> Result<(), ConfigError> {
         if self.webhook_timeout_ms == 0 {
             return Err(ConfigError::InvalidValue {
@@ -226,9 +243,29 @@ impl EnforceConfig {
             });
         }
         reject_if_blank(self.ebpf_interface.as_deref(), "enforce.ebpf_interface")?;
+        if self.ebpf_interfaces.iter().any(|iface| iface.trim().is_empty()) {
+            return Err(ConfigError::InvalidValue {
+                field: "enforce.ebpf_interfaces",
+                reason: "must not contain blank interface names",
+            });
+        }
         reject_if_blank(self.ebpf_program_path.as_deref(), "enforce.ebpf_program_path")?;
-        if self.ebpf_enabled && self.ebpf_program_path.is_some() {
-            require_non_empty(self.ebpf_interface.as_deref(), "enforce.ebpf_interface")?;
+        if self.ebpf_enabled
+            && self.ebpf_program_path.is_some()
+            && self.resolved_ebpf_interfaces().is_empty()
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "enforce.ebpf_interface",
+                reason: "at least one interface (ebpf_interface or ebpf_interfaces) is required when ebpf_program_path is set",
+            });
+        }
+        if let Some(prefix_len) = self.ipv6_prefix_ban_len
+            && !(16..=128).contains(&prefix_len)
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "enforce.ipv6_prefix_ban_len",
+                reason: "must be within 16..=128 when set",
+            });
         }
         Ok(())
     }

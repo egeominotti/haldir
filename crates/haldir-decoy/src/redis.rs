@@ -55,7 +55,7 @@ pub(crate) async fn handle_redis_connection(
 
 fn build_redis_reply(state: &DecoyState, args: &[String]) -> (String, String, CanaryKind, bool) {
     let cmd = args.first().map(|s| s.to_ascii_uppercase()).unwrap_or_default();
-    let allowed = &state.policy.http.allowed_origin;
+    let allowed = &state.policy().http.allowed_origin;
     let creds = &state.canaries.redis;
 
     match cmd.as_str() {
@@ -100,7 +100,7 @@ fn build_redis_reply(state: &DecoyState, args: &[String]) -> (String, String, Ca
 }
 
 fn build_redis_get_reply(state: &DecoyState, key: Option<&str>) -> (String, String, CanaryKind, bool) {
-    let allowed = &state.policy.http.allowed_origin;
+    let allowed = &state.policy().http.allowed_origin;
     let creds = &state.canaries.redis;
     let Some(key_name) = key else {
         return ("$-1\r\n".to_owned(), "get:missing".to_owned(), CanaryKind::AwsAccessKey, false);

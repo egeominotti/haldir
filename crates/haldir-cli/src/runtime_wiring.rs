@@ -10,6 +10,7 @@ use haldir_enforce::{
 use haldir_storage::SqliteStore;
 use haldir_tetragon::{
     CorePipelineSink, GrpcStreamIngestor, JsonStreamIngestor, TetragonFilterConfig,
+    TetragonReloadHandle,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -82,10 +83,11 @@ pub(crate) fn build_enforcers(
     if cfg.enforce.ebpf_enabled {
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
         {
-            let xdp = haldir_enforce::EbpfXdpEnforcer::open_or_load(
+            let ifaces = cfg.enforce.resolved_ebpf_interfaces();
+            let xdp = haldir_enforce::EbpfXdpEnforcer::open_or_load_many(
                 &cfg.enforce.ebpf_pin_path,
                 cfg.enforce.ebpf_program_path.as_deref().map(std::path::Path::new),
-                cfg.enforce.ebpf_interface.as_deref(),
+                &ifaces,
                 cfg.allowlist_cidrs.clone(),
             )?;
             enforcers.push(Arc::new(xdp));
@@ -254,12 +256,13 @@ pub(crate) fn spawn_tetragon_ingestors(
     store: &SqliteStore,
     shutdown_rx: &watch::Receiver<bool>,
     tasks: &mut Vec<JoinHandle<()>>,
-) {
+) -> Option<TetragonReloadHandle> {
     if !cfg.tetragon.enabled {
-        return;
+        return None;
     }
     let filter_cfg = TetragonFilterConfig::from(&cfg.tetragon);
     let sink = CorePipelineSink::new(cfg.clone(), Arc::clone(ban_table), store.clone());
+    let reload = sink.reload_handle();
     if let Some(json_path) = cfg.tetragon.json_log_path.clone() {
         let f_cfg = filter_cfg.clone();
         let s = sink.clone();
@@ -280,6 +283,7 @@ pub(crate) fn spawn_tetragon_ingestors(
             }
         }));
     }
+    Some(reload)
 }
 
 pub(crate) fn now_unix_ms() -> u64 {

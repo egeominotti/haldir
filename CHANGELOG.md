@@ -5,6 +5,38 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.6] - 2026-12-21
+
+### Added
+
+- **Full Modern HTTP Stack — HTTP/1.0, HTTP/1.1, HTTP/2, HTTP/3 (QUIC) & WebSocket (`haldir-http`, `haldir-core`)**:
+  - Upgraded the HTTP listener (`conn.rs`, `tls.rs`) to `hyper_util::server::conn::auto::Builder` with `serve_connection_with_upgrades`, negotiating HTTP/2 (`h2` ALPN over PQ-TLS 1.3 and cleartext `h2c`) alongside HTTP/1.0 and HTTP/1.1 (`http.enable_http2 = true` default).
+  - Added native **HTTP/3 (`h3`) over QUIC/UDP** (`http3.rs`) powered by `quinn` (`rustls-aws-lc-rs`, **zero `ring`**) + `h3`/`h3-quinn` (`http.enable_http3 = false` default, `http.http3_listen_addr`), advertising `Alt-Svc: h3=":<port>"; ma=86400`, enforcing `BanTable` refusal pre-handshake and `Body::empty()` smuggling parity on `GET`/`HEAD` (`haldir_http3_requests_total`).
+  - Added bidirectional **WebSocket (`101 Switching Protocols`)** inline pass-through (`ws_proxy.rs`, `http.enable_websocket = true` default) over plain `ws://` and PQ-TLS `wss://`, enforcing canary and Zero-Rule WAF checks strictly before upgrading (`haldir_websocket_upgrades_total`).
+- **Extended Zero-Rule WAF — XML/XXE, SSTI, NoSQLi & `multipart/form-data` (`haldir-core::waf`, `haldir-http`)**:
+  - Added pure Sans-IO linear-time detectors (`xxe_ssti_nosqli.rs`) for XML/XXE (`<!ENTITY`, `SYSTEM`/`PUBLIC` external entities, `xi:include`), SSTI (template gadgets and tight arithmetic probes `{{7*7}}`/`${7*7}`/`#{7*7}` with zero FP on benign placeholders), and NoSQLi (JSON operator keys excluding `$schema`/`$id`/`$ref`, bracket query/form keys, inline JSON values), controlled via `waf.syntactic_xxe`, `waf.syntactic_ssti`, and `waf.syntactic_nosqli` (`true` default).
+  - Added bounded `multipart/form-data` parser (`multipart.rs`, `waf.inspect_multipart = true` default) inspecting field names, filenames, and text parts while skipping binary upload payloads (`image/*`, `video/*`, `audio/*`, `application/octet-stream`, `pdf`, `zip`).
+- **PostgreSQL Wire v3 Decoy, 4 Decoy Fuzz Targets & Live HTTP Deception LLM (`haldir-decoy`, `haldir-http`, `haldir-ssh`, `haldir-storage`, `fuzz/`)**:
+  - Added **PostgreSQL wire protocol v3** decoy listener (`decoy/src/postgres.rs`, `decoy_services.postgres_listen_addr`) serving `SSLRequest` (`'N'`), `StartupMessage`, `AuthenticationCleartextPassword`, PostgreSQL `16.4` `ParameterStatus`, and `SimpleQuery` seeded with tracked `AKIA` canaries aligned with the Ubuntu VFS `billing_prod` database.
+  - Added 4 panic-free `libfuzzer-sys` fuzz targets for network decoy parsers (`fuzz_decoy_redis`, `fuzz_decoy_mysql`, `fuzz_decoy_elastic`, `fuzz_decoy_postgres`), bringing `fuzz/` to **12 targets** verified in CI.
+  - Wired `DeceptionLlm::simulate_http` into `haldir-http` (`llm_tarpit.rs`) behind `RouterState` bulkheads and `PassiveOnlySanitizer` with automatic fallback to the Zero-LLM maze, and added SQLite schema V2 (`llm_call_events`) + `haldir_llm_calls_total{surface,tier}` so `haldir report` reports real `defender_llm_calls` across HTTP and SSH.
+- **Kernel XDP Telemetry, Multi-NIC Attachment & CIDR / IPv6 Prefix Bans (`formal/tla/`, `haldir-ebpf-common`, `haldir-ebpf`, `haldir-enforce`, `haldir-cli`)**:
+  - Updated `HaldirSafety.tla` / `HaldirSafetyTrace.tla` and added the 15th `#[kani::proof]` harness (`verify_xdp_cidr_allowlist_and_tarpit_precedence`) proving `allowlist > exact PASS_TO_TARPIT > CIDR DROP`.
+  - Added `PerCpuArray<XdpStats, 1>` packet counters (`pass`/`drop`/`tarpit_pass` for IPv4 & IPv6) in `haldir-ebpf`, userspace aggregation in `haldir-enforce`, and `xdp_stats_poller.rs` exporting `haldir_xdp_packets_total{action,ip_version}` on `/metrics` and `haldir top`.
+  - Added multi-NIC XDP attachment (`enforce.ebpf_interfaces: Vec<String>` merged with `enforce.ebpf_interface`).
+  - Added end-to-end **CIDR / prefix bans** (`EnforcementAction::DropCidr`, opt-in automatic IPv6 prefix escalation `enforce.ipv6_prefix_ban_len`, XDP `BLOCKLIST_CIDR_V4`/`V6` `LpmTrie`, `BanTable` CIDR rules + `unban_cidr` tombstones, `nftables`/`pf`, Cloudflare Lists, CrowdSec `Range`, OCSF `subnet_uid`, SQLite, `/_haldir/admin/unban`, and CLI `haldir bans ban-cidr` / `haldir unban <ip|cidr>`).
+- **Zero-Downtime `SIGHUP` Reload Across TLS & All Subsystems (`haldir-http`, `haldir-ssh`, `haldir-tetragon`, `haldir-decoy`, `haldir-cli`)**:
+  - Enabled lock-free live TLS certificate hot-reload (`ArcSwap<Option<TlsAcceptor>>` + `quinn::Endpoint::set_server_config`) on `SIGHUP` with fail-closed PEM validation.
+  - Added lock-free `SshReloadHandle`, `DecoyReloadHandle`, and `TetragonReloadHandle` so `allowlist_cidrs`, `shadow_mode`, `trusted_proxies`, SQLite canaries, and SSH auth policy hot-reload live across every enabled subsystem without restart.
+- **Day-2 Operator CLI & Expanded Prometheus Alerts (`haldir-cli`, `deploy/observability/`)**:
+  - Added `haldir update` (`--check`, `--rollback`, `--offline-dir`, `--libc`, `--restart-systemd`, `--dry-run`, `--json`) with HTTPS-only release downloads, `SHA256SUMS` verification, strict flat 1-entry tar validation, pre/post `--version` smoke checks, and atomic `.prev` rollback.
+  - Added `haldir doctor` (config, TLS PEM, `0600`/symlink file audit, Landlock/BPF kernel status, live `/healthz` + `/metrics`), `haldir status` (one-shot health, bans, outbox, XDP/H3/WS/LLM telemetry), `haldir reload` (pre-validates TOML before sending `SIGHUP`), and Zero-Rule WAF dry-run support (`--method`, `--body`) in `haldir check`.
+  - Added 6 Prometheus alert rules (`HaldirLandlockDisabled`, `HaldirConfigReloadFailed`, `HaldirOutboxDeadLetters`, `HaldirZeroRuleWafBurst`, `HaldirLateralOrDecoyActivity`, `HaldirXdpDropSurge`).
+
+### Fixed
+
+- **Critical POSIX `fcntl` SQLite WAL Lock Preservation (`haldir-storage`)**: Fixed a production bug in `tighten_sqlite_file_permissions` where opening and closing `haldir.db`, `-wal`, and `-shm` via `File::open()` *after* `Connection::open()` caused POSIX `fcntl(F_SETLK)` to release all SQLite locks held by the process on those inodes — allowing external CLI readers (`haldir report`, `haldir top`, `haldir bans`) to unlink `-wal`/`-shm` out from under a running daemon. Permissions are now tightened via `chmod(2)` (`std::fs::set_permissions`, without opening/closing any fd) only when mode differs from `0600`, covered by a real multi-process regression test (`test_multiprocess_cli_reader_never_unlinks_active_daemon_sqlite_wal`).
+
 ## [0.2.5] - 2026-12-20
 
 ### Added

@@ -62,12 +62,16 @@ pub(crate) fn maybe_handle_standalone_waf(
 pub(crate) async fn maybe_inspect_inline_request(
     state: &HttpState, ctx: &RequestContext, req: Request<Body>,
 ) -> Result<Request<Body>, Response> {
-    let (inspect_limit, skip) = {
+    let (inspect_limit, inspect_multipart, skip) = {
         let policy = state.policy();
         let skip = !policy.waf.enabled
             || policy.is_allowlisted(ctx.client_ip)
             || is_path_excluded(req.uri().path(), &policy.waf.exclude_paths);
-        (policy.waf.inspect_post_body_bytes.min(MAX_WAF_INSPECT_POST_BODY_BYTES), skip)
+        (
+            policy.waf.inspect_post_body_bytes.min(MAX_WAF_INSPECT_POST_BODY_BYTES),
+            policy.waf.inspect_multipart,
+            skip,
+        )
     };
     if skip {
         return Ok(req);
@@ -75,7 +79,7 @@ pub(crate) async fn maybe_inspect_inline_request(
 
     let needs_body_peek = matches!(req.method(), &Method::POST | &Method::PUT | &Method::PATCH)
         && inspect_limit > 0
-        && !is_non_inspectable_content_type(req.headers());
+        && !is_non_inspectable_content_type(req.headers(), inspect_multipart);
     if !needs_body_peek {
         let is_http10 = req.version() == Version::HTTP_10;
         if let Some(resp) = enforce_surface_waf(
@@ -276,19 +280,19 @@ fn serve_waf_tarpit(
     serve_tarpit_node(state, &session_id, &path, accept_json)
 }
 
-fn is_non_inspectable_content_type(headers: &HeaderMap) -> bool {
+fn is_non_inspectable_content_type(headers: &HeaderMap, inspect_multipart: bool) -> bool {
     let Some(raw) = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
         return false;
     };
     let mime = raw.split(';').next().unwrap_or(raw).trim();
+    if mime.eq_ignore_ascii_case("multipart/form-data") {
+        return !inspect_multipart;
+    }
     let starts_ci = |p: &str| mime.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
     let is_svg = mime.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"svg"));
     (starts_ci("image/") && !is_svg)
         || starts_ci("video/") || starts_ci("audio/") || starts_ci("font/")
-        || [
-            "application/octet-stream", "multipart/form-data", "application/pdf",
-            "application/zip", "application/gzip",
-        ]
-        .iter()
-        .any(|m| mime.eq_ignore_ascii_case(m))
+        || ["application/octet-stream", "application/pdf", "application/zip", "application/gzip"]
+            .iter()
+            .any(|m| mime.eq_ignore_ascii_case(m))
 }

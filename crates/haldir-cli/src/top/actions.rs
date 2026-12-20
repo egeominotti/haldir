@@ -78,6 +78,7 @@ pub(crate) async fn poll_live_bans(admin_base_url: &str, now_ms: u64) -> Option<
         .map(|(idx, entry)| {
             let action = match (entry.kind.as_str(), entry.verdict.as_str()) {
                 ("credential", _) => "revoke_cred",
+                ("cidr", "drop" | "block") => "drop_cidr",
                 (_, "tarpit") => "tarpit_ip",
                 (_, "drop" | "block") => "drop_ip",
                 (_, other) => other,

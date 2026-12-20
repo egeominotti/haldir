@@ -33,7 +33,7 @@ Concise subsystem product specifications and acceptance criteria. Detailed secur
 - **Goal**: Detect SQLi, XSS, shell injection, HTTP protocol anomalies, and L7 burst abuse without maintaining brittle regex rulesets, while routing attackers straight into Haldir's passive deception maze or block actions.
 - **Core Capabilities**:
   - Strictly opt-in (`waf.enabled = false` by default); configurable `waf.mode = "detect" | "tarpit" | "block"`.
-  - Grammatical lexers in pure Sans-IO `haldir-core::waf` (`sqli_lexer`/`sqli_grammar`, `xss_shell_lexer`) with 3-pass bounded percent-decoding across query params, headers (`User-Agent`, `Referer`, `Cookie`), and bounded `POST`/`PUT`/`PATCH` bodies (`waf.inspect_post_body_bytes`, default 8 KiB, hard cap 64 KiB; form-urlencoded, JSON string walker, skips binary MIME).
+  - Grammatical lexers in pure Sans-IO `haldir-core::waf` (`sqli_lexer`/`sqli_grammar`, `xss_shell_lexer`, `xxe_ssti_nosqli`, `multipart`) with 3-pass bounded percent-decoding across query params, headers (`User-Agent`, `Referer`, `Cookie`), and bounded `POST`/`PUT`/`PATCH` bodies (`waf.inspect_post_body_bytes`, default 8 KiB, hard cap 64 KiB; form-urlencoded, JSON key+string walker, XML/XXE, `multipart/form-data` text fields & filenames while skipping binary upload parts).
   - Canonicalized `waf.exclude_paths` defeating `..` traversal bypasses (`is_path_excluded`), protocol anomaly detector, and bounded per-IP `AdaptiveRateGuard` (`waf.rate_limit_rpm`, default 120 RPM).
   - Panic-free libFuzzer harness in `fuzz/fuzz_targets/fuzz_waf.rs`.
 - **Acceptance Criteria**:
@@ -47,7 +47,7 @@ Concise subsystem product specifications and acceptance criteria. Detailed secur
   - **Fake Ubuntu 24.04 OS VFS & Lateral Movement (`haldir-core::vfs`, `haldir-ssh`)**: Realistic `/etc/hosts`, `/etc/os-release`, `/etc/passwd`, `/var/log/auth.log`, `/home/deploy/.ssh/{config,deploy_prod.key}`, `/srv/app/{.env,config/database.yml,README.md}`, bounded 4-stage pipelines (`head`/`tail`/`grep`/`wc`/`cat`, 64 KiB cap), and passive lateral-movement auditing (`haldir_ssh_lateral_movement_total`).
   - **Host File Canaries & Tetragon eBPF Pack (`haldir canary plant`, `deploy/tetragon/haldir-kernel-deception.yaml`)**: Symlink-safe `0600` decoy planting (`.env.production.bak`, `database.yml`, `id_ed25519_prod.pub`), SQLite registration, and generated Cilium Tetragon `TracingPolicy` (`security_file_open` + `security_bprm_check`).
   - **Fake Internal APIs (`crates/haldir-http/src/internal_api_bait.rs`)**: Passive-sanitized `/admin/api/users` and `/internal/config` JSON decoys seeded with live registered/stateless canaries and async SQLite audit persistence.
-  - **Network Decoy Services (`[decoy_services]`, in-progress for `v0.2.5`)**: Config schema (`crates/haldir-core/src/policy/decoy.rs`) and `KillChainLayer::DecoyService` ready; opt-in Redis, MySQL, and Elasticsearch TCP decoy crate (`haldir-decoy`) tracked as `passes: false` in [feature_list.json](../../feature_list.json).
+  - **Network Decoy Services (`[decoy_services]`, `crates/haldir-decoy`)**: Opt-in Redis RESP, MySQL v10, PostgreSQL wire v3, and Elasticsearch HTTP TCP decoy listeners wired to `DecoyServicesConfig`, `DecoyReloadHandle`, 4 `cargo-fuzz` targets, and `KillChainLayer::DecoyService`.
   - **Multi-Layer Kill-Chain Correlator (`crates/haldir-core/src/correlator.rs`)**: Disjoint-set correlation across 6 layers (`HttpCanary`, `ZeroRuleWaf`, `InternalApiDecoy`, `SshHoneypot`, `DecoyService`, `KernelTetragon`) linking events by canonical IP or shared stolen `canary_id` into deterministic `CoordinatedCampaign` records.
 - **Acceptance Criteria**:
   - Cross-layer and cross-IP campaigns render accurately in `haldir report` (`--format markdown|json`).
@@ -58,7 +58,8 @@ Concise subsystem product specifications and acceptance criteria. Detailed secur
 - **Goal**: Operate cleanly at production perimeters with zero downtime, strict listener separation, durable enforcement delivery, and drop-in SIEM compatibility.
 - **Core Capabilities**:
   - Separated listeners: data-plane `check_listen_addr` (`:9091` `/_haldir/check*`) isolated from control-plane `admin_listen_addr` (`:9090` `/healthz`, `/readyz`, `/metrics`, `/_haldir/ingest/*`, `/_haldir/admin/*`).
-  - Durable SQLite WAL transactional outbox driving `BanTable`, Linux XDP (`aya-ebpf`), `nftables`/`pf`, Cloudflare Lists, CrowdSec LAPI, Slack/Discord/OCSF v1.1 alerts, and `ML-DSA-65` + HMAC-SHA256 webhooks.
+  - Durable SQLite WAL transactional outbox driving `BanTable` (IP + CIDR prefix bans), multi-NIC Linux XDP (`aya-ebpf` + `PerCpuArray<XdpStats, 1>` telemetry), `nftables`/`pf`, Cloudflare Lists, CrowdSec LAPI, Slack/Discord/OCSF v1.1 alerts, and `ML-DSA-65` + HMAC-SHA256 webhooks.
+  - Full HTTP/1.0, HTTP/1.1, HTTP/2 (`h2`/`h2c`), HTTP/3 (`h3`/QUIC over `aws-lc-rs`), and WebSocket (`101`) inline proxying with zero-downtime `SIGHUP` TLS certificate and policy hot-reload across HTTP, SSH, Tetragon, and Decoy listeners.
   - Flat SIEM NDJSON logging (`flatten_event(true)`, zero duplicate `"target"` key, zero Debug enum dumps) with symlink-safe `0600` size rotation (`RotatingAuditWriter`).
   - Day-2 CLI: `haldir top` (mouse + keyboard 4-tab `ratatui` TUI + `--once` + `--demo`), `haldir report`, `haldir bans`, `haldir unban`, `haldir check`, `haldir test-alert`, `haldir emit-bait`, and zero-downtime `SIGHUP` hot-reload.
 - **Acceptance Criteria**:

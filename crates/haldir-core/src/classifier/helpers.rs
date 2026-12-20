@@ -1,4 +1,8 @@
-use crate::actor::ActorKey;
+use std::net::IpAddr;
+
+use ipnet::{IpNet, Ipv6Net};
+
+use crate::actor::{ActorKey, canonical_ip};
 use crate::canary::{CanaryId, CanaryKind};
 use crate::enforcement::{AuditRecord, EnforcementAction};
 use crate::policy::{BlockedAiSink, DeploymentMode, HaldirConfig};
@@ -9,6 +13,29 @@ const AUDIT_EPOCH_WINDOW_MS: u64 = 60_000;
 
 pub(super) fn is_actor_allowlisted(key: &ActorKey, policy: &HaldirConfig) -> bool {
     key.ip().is_some_and(|ip| policy.is_allowlisted(ip))
+}
+
+/// Builds a `DropIp` or IPv6 prefix `DropCidr` action according to `enforce.ipv6_prefix_ban_len`.
+/// IPv4-mapped IPv6 addresses are canonicalized to IPv4 first and remain `/32` `DropIp` bans.
+pub(super) fn drop_action_for_ip(
+    ip: IpAddr,
+    ttl_secs: u64,
+    policy: &HaldirConfig,
+) -> EnforcementAction {
+    let canonical = canonical_ip(ip);
+    if let (IpAddr::V6(v6), Some(prefix_len)) = (canonical, policy.enforce.ipv6_prefix_ban_len)
+        && (16..128).contains(&prefix_len)
+        && let Ok(net) = Ipv6Net::new(v6, prefix_len)
+    {
+        return EnforcementAction::DropCidr {
+            cidr: IpNet::V6(net.trunc()),
+            ttl_secs,
+        };
+    }
+    EnforcementAction::DropIp {
+        ip: canonical,
+        ttl_secs,
+    }
 }
 
 pub(super) const fn scanner_drop_allowed(

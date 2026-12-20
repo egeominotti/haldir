@@ -31,6 +31,10 @@ pub struct HttpConfig {
     pub allowed_origin: String,
     pub tls_cert_path: Option<String>,
     pub tls_key_path: Option<String>,
+    pub enable_http2: bool,
+    pub enable_http3: bool,
+    pub http3_listen_addr: Option<String>,
+    pub enable_websocket: bool,
 }
 
 impl Default for HttpConfig {
@@ -57,6 +61,10 @@ impl Default for HttpConfig {
             allowed_origin: "http://127.0.0.1:8080".to_owned(),
             tls_cert_path: None,
             tls_key_path: None,
+            enable_http2: true,
+            enable_http3: false,
+            http3_listen_addr: None,
+            enable_websocket: true,
         }
     }
 }
@@ -189,6 +197,20 @@ impl HttpConfig {
                 });
             }
             (None, None) => {}
+        }
+        if let Some(h3_addr) = &self.http3_listen_addr
+            && h3_addr.trim().is_empty()
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "http.http3_listen_addr",
+                reason: "must not be empty when set",
+            });
+        }
+        if self.enable_http3 && (self.tls_cert_path.is_none() || self.tls_key_path.is_none()) {
+            return Err(ConfigError::InvalidValue {
+                field: "http.enable_http3",
+                reason: "requires both http.tls_cert_path and http.tls_key_path",
+            });
         }
         Ok(())
     }

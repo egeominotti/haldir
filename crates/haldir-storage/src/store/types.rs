@@ -104,6 +104,7 @@ pub struct StoreCounts {
     pub outbox_delivered: u64,
     pub outbox_dead_letter: u64,
     pub audit_events: u64,
+    pub llm_calls: u64,
 }
 
 /// Row in `enforcement_outbox` that exhausted retries and moved to `dead_letter`.

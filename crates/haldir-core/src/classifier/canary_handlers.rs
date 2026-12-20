@@ -6,7 +6,7 @@ use crate::policy::{DeploymentMode, HaldirConfig};
 use super::cadence::record_arrival;
 use super::helpers::{
     activate_epoch, active_epoch_response, audit_epoch_window, build_audit, decision_label,
-    default_non_blocked_response, is_ai_tarpit_sink, is_credential_canary,
+    default_non_blocked_response, drop_action_for_ip, is_ai_tarpit_sink, is_credential_canary,
 };
 use super::kernel_handlers::isolate_workload_action;
 use super::{ActorClass, ActorState, ContainmentState, CoreEffect, VirtualTimestamp};
@@ -205,7 +205,7 @@ pub(super) fn handle_canary_trip(
         )
     } else if let Some(ip) = state.key.ip() {
         (
-            EnforcementAction::DropIp { ip, ttl_secs },
+            drop_action_for_ip(ip, ttl_secs, policy),
             CoreEffect::DenyBlocked,
         )
     } else {

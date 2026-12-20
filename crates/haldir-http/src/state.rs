@@ -8,7 +8,7 @@ use arc_swap::{ArcSwap, Guard};
 use haldir_core::{
     ActorKey, ActorState, AdaptiveRateGuard, CanaryEngine, CanaryKind, CognitiveTarpit,
     DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_SEMANTIC_SCOPE, DeploymentMode, HaldirConfig,
-    HttpConfig, McpSessionProgress, PassiveOnlySanitizer, derive_stealth_bait_prefix,
+    HttpConfig, McpSessionProgress, PassiveOnlySanitizer, RouterState, derive_stealth_bait_prefix,
     format_stealth_bait_path, format_stealth_html_comment, format_stealth_link_header,
 };
 use haldir_enforce::BanTable;
@@ -16,6 +16,7 @@ use haldir_llm::DeceptionLlm;
 use haldir_storage::SqliteStore;
 use thiserror::Error;
 use tokio::sync::{Semaphore, mpsc};
+use tokio_rustls::TlsAcceptor;
 
 use crate::persist::deterministic_canary_id;
 
@@ -133,7 +134,10 @@ pub(crate) struct HttpState {
     pub(crate) body_read_timeout: Duration,
     pub(crate) ban_table: Arc<BanTable>,
     pub(crate) store: Option<SqliteStore>,
-    pub(crate) _llm: Option<Arc<dyn DeceptionLlm>>,
+    pub(crate) llm: Option<Arc<dyn DeceptionLlm>>,
+    pub(crate) llm_router: Arc<Mutex<RouterState>>,
+    pub(crate) tls_acceptor: Arc<ArcSwap<Option<TlsAcceptor>>>,
+    pub(crate) http3_endpoint: Arc<ArcSwap<Option<quinn::Endpoint>>>,
     pub(crate) node_secret: [u8; 32],
     pub(crate) metrics_renderer: Option<MetricsRenderer>,
     pub(crate) inline_permits: Arc<Semaphore>,

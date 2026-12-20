@@ -64,12 +64,16 @@ pub fn render_dashboard(state: &DashboardState, opts: RenderOptions) -> String {
             m.mcp_bait_trips, m.vlm_trap_trips, m.waf_bridge_alerts, m.exploit_traps, m.ingest_canary_trips, m.ssh_tarpit_sessions
         ),
         format!(
-            "DECEPTION   z_waf={}  api={}  decoy_tcp={} (r={} m={} e={})  ssh_lat={}",
-            m.waf_detections, m.internal_api_decoys, m.decoy_service_events, m.decoy_redis, m.decoy_mysql, m.decoy_elastic, m.ssh_lateral_movement
+            "DECEPTION   z_waf={} api={} decoy_tcp={} (r={} m={} e={} p={}) ssh_lat={}",
+            m.waf_detections, m.internal_api_decoys, m.decoy_service_events, m.decoy_redis, m.decoy_mysql, m.decoy_elastic, m.decoy_postgres, m.ssh_lateral_movement
         ),
         format!(
             "KERNEL/ENF  tetragon_ev={}  tet_trips={}  enforcer_ok={}  err={}",
             m.tetragon_events, m.tetragon_trips, m.enforcer_ok, m.enforcer_err
+        ),
+        format!(
+            "PROTO/XDP   h3={}  ws={}  llm_h={}  llm_s={}  xdp_drop={}",
+            m.http3_requests, m.websocket_upgrades, m.llm_calls_http, m.llm_calls_ssh, m.xdp_drop_v4.saturating_add(m.xdp_drop_v6)
         ),
         format!(
             "SANDBOX/KC  landlock={landlock}  campaigns={campaigns}"

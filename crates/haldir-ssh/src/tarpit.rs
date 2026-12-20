@@ -28,7 +28,7 @@ pub(crate) async fn serve_slow_banner_tarpit<S: AsyncWrite + Unpin>(
     };
 
     metrics::counter!("haldir_ssh_tarpit_sessions_total").increment(1);
-    let allowed_origin = state.policy.http.allowed_origin.as_str();
+    let allowed_origin = state.policy().http.allowed_origin.clone();
     let effective_interval = if state.tarpit_max_lines == 0 && state.tarpit_interval.is_zero() {
         MIN_UNBOUNDED_TARPIT_INTERVAL
     } else {
@@ -46,7 +46,7 @@ pub(crate) async fn serve_slow_banner_tarpit<S: AsyncWrite + Unpin>(
 
         let token = TARPIT_SEQ.fetch_add(1, Ordering::Relaxed);
         let raw = format!("# notice: pre-auth-queue-{token:016x}\r\n");
-        let safe_line = sanitize_ssh_text(&raw, allowed_origin, SAFE_TARPIT_FALLBACK);
+        let safe_line = sanitize_ssh_text(&raw, &allowed_origin, SAFE_TARPIT_FALLBACK);
         if stream.write_all(safe_line.as_str().as_bytes()).await.is_err()
             || stream.flush().await.is_err()
         {

@@ -11,6 +11,7 @@ pub(super) struct CommandSummary {
     pub(super) disposition: &'static str,
     pub(super) target: String,
     pub(super) src_ip: Option<IpAddr>,
+    pub(super) src_cidr: Option<String>,
     pub(super) ttl_secs: u64,
     pub(super) severity_id: u8,
     pub(super) discord_color: u32,
@@ -21,7 +22,7 @@ pub(super) struct CommandSummary {
 pub(super) fn summarize_command(cmd: &EnforcementCommand) -> CommandSummary {
     let idem_hex = encode_hex_lower(&cmd.idempotency_key);
     let idem_prefix = encode_hex_lower(&cmd.idempotency_key[..8]);
-    let (action, disposition, target, src_ip, ttl_secs, severity_id, discord_color) =
+    let (action, disposition, target, src_ip, src_cidr, ttl_secs, severity_id, discord_color) =
         match &cmd.action {
             EnforcementAction::DropIp { ip, ttl_secs } => {
                 let ip = canonical_ip(*ip);
@@ -30,6 +31,21 @@ pub(super) fn summarize_command(cmd: &EnforcementCommand) -> CommandSummary {
                     "Blocked",
                     ip.to_string(),
                     Some(ip),
+                    None,
+                    effective_ttl_secs(cmd.ttl_secs, Some(*ttl_secs)),
+                    4,
+                    0x00E7_4C3C,
+                )
+            }
+            EnforcementAction::DropCidr { cidr, ttl_secs } => {
+                let canon = crate::ban_table::canonicalize_net(*cidr).trunc();
+                let s = canon.to_string();
+                (
+                    "drop_cidr",
+                    "Blocked",
+                    s.clone(),
+                    None,
+                    Some(s),
                     effective_ttl_secs(cmd.ttl_secs, Some(*ttl_secs)),
                     4,
                     0x00E7_4C3C,
@@ -40,6 +56,7 @@ pub(super) fn summarize_command(cmd: &EnforcementCommand) -> CommandSummary {
                 "Tarpitted",
                 describe_actor(actor),
                 actor.ip(),
+                None,
                 effective_ttl_secs(cmd.ttl_secs, Some(*ttl_secs)),
                 3,
                 0x00F3_9C12,
@@ -48,6 +65,7 @@ pub(super) fn summarize_command(cmd: &EnforcementCommand) -> CommandSummary {
                 "revoke_credential",
                 "Revoked",
                 format!("canary:{}", encode_hex_lower(&canary_id.0)),
+                None,
                 None,
                 cmd.ttl_secs,
                 3,
@@ -63,6 +81,7 @@ pub(super) fn summarize_command(cmd: &EnforcementCommand) -> CommandSummary {
                 "Isolated",
                 format!("{cluster}/{namespace}/{pod}"),
                 pod_ip.map(canonical_ip),
+                None,
                 cmd.ttl_secs,
                 4,
                 0x00E7_4C3C,
@@ -71,6 +90,7 @@ pub(super) fn summarize_command(cmd: &EnforcementCommand) -> CommandSummary {
                 "audit_only",
                 "Logged",
                 reason.clone(),
+                None,
                 None,
                 cmd.ttl_secs,
                 1,
@@ -82,6 +102,7 @@ pub(super) fn summarize_command(cmd: &EnforcementCommand) -> CommandSummary {
         disposition,
         target,
         src_ip,
+        src_cidr,
         ttl_secs,
         severity_id,
         discord_color,
@@ -146,9 +167,13 @@ pub(super) fn format_discord(s: &CommandSummary, created_at_ms: u64) -> Value {
 }
 
 pub(super) fn format_ocsf(s: &CommandSummary, created_at_ms: u64) -> Value {
-    let src_endpoint = s
-        .src_ip
-        .map_or_else(|| json!({}), |ip| json!({ "ip": ip.to_string() }));
+    let src_endpoint = if let Some(ip) = s.src_ip {
+        json!({ "ip": ip.to_string() })
+    } else if let Some(cidr) = s.src_cidr.as_deref() {
+        json!({ "subnet_uid": cidr })
+    } else {
+        json!({})
+    };
     json!({
         "class_uid": 2004,
         "category_uid": 2,

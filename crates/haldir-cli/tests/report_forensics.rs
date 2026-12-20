@@ -633,3 +633,25 @@ fn test_forensic_report_deny_blocked_with_tarpit_action_counts_zero_tarpit_steps
 
     let _ = store.close();
 }
+
+#[test]
+fn test_forensic_report_counts_real_defender_llm_calls_from_sqlite() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("haldir-llm-report.db");
+    let store = SqliteStore::open(&db_path).expect("open sqlite");
+    store.record_llm_call(BASE_TS_MS, "ssh", "tier1", 128).expect("record ssh llm");
+    store.record_llm_call(BASE_TS_MS + 1_000, "http", "tier1", 256).expect("record http llm");
+    store.record_llm_call(BASE_TS_MS + 2_000, "http", "tier2", 512).expect("record http t2 llm");
+
+    let report = build_forensic_report(
+        &store,
+        "haldir.db",
+        &default_opts(Some(db_path)),
+        BASE_TS_MS + 10_000,
+    )
+    .expect("build report");
+    assert_eq!(report.summary.defender_llm_calls, 3);
+    let md = render_markdown(&report);
+    assert!(md.contains("| Defender LLM Cost | 3 calls |"), "unexpected markdown:\n{md}");
+    let _ = store.close();
+}
