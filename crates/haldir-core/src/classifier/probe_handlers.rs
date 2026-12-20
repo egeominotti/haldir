@@ -5,6 +5,7 @@ use super::cadence::{record_arrival, update_class_from_cadence};
 use super::helpers::{
     activate_epoch, active_epoch_response, audit_epoch_window, build_audit, decision_label,
     default_non_blocked_response, escalate_monitoring, non_blocked_probe_response,
+    scanner_drop_allowed as is_scanner_drop_allowed,
 };
 use super::{ActorClass, ActorState, ContainmentState, CoreEffect, VirtualTimestamp};
 
@@ -40,13 +41,13 @@ pub(super) fn handle_decoy_probe(
 
     escalate_monitoring(state);
 
-    let scanner_drop_allowed = !allowlisted
-        && state.class == ActorClass::Scanner
-        && ((policy.mode == DeploymentMode::Standalone && policy.standalone_scanner_xdp_drop)
-            || (matches!(
-                policy.mode,
-                DeploymentMode::Inline | DeploymentMode::ForwardAuth
-            ) && policy.heuristic_blocking));
+    let scanner_drop_allowed = is_scanner_drop_allowed(
+        allowlisted,
+        state.class,
+        policy.mode,
+        policy.standalone_scanner_xdp_drop,
+        policy.heuristic_blocking,
+    );
 
     if scanner_drop_allowed {
         if policy.shadow_mode {

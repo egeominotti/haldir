@@ -136,6 +136,7 @@ pub fn parse_proxy_v2_header(buf: &[u8]) -> Result<ProxyV2Parse, ProxyV2Error> {
 
 #[cfg(kani)]
 #[kani::proof]
+#[kani::unwind(20)]
 fn verify_parse_proxy_v2_no_panic_and_bounds() {
     let bytes: [u8; 64] = kani::any();
     let len: usize = kani::any();

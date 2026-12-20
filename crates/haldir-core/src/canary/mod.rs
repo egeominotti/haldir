@@ -52,18 +52,7 @@ impl CanaryEngine {
     /// Mints a stateless 34-character URL-safe base64 token encoding:
     /// `key_version (1B) || canary_id (8B) || truncated HMAC-SHA256 (16B)`.
     pub fn mint_stateless(&self, kind: CanaryKind, canary_id: CanaryId, scope: &str) -> String {
-        let version = self.keyring.active_version;
-        let Some(mac_tag) =
-            compute_stateless_mac(&self.keyring.active_secret, version, kind, canary_id, scope)
-        else {
-            return String::new();
-        };
-
-        let mut raw = [0u8; STATELESS_RAW_LEN];
-        raw[0] = version;
-        raw[STATELESS_ID_OFFSET..STATELESS_MAC_OFFSET].copy_from_slice(&canary_id.0);
-        raw[STATELESS_MAC_OFFSET..STATELESS_RAW_LEN].copy_from_slice(&mac_tag);
-        URL_SAFE_NO_PAD.encode(raw)
+        mint_stateless_with_keyring(&self.keyring, kind, canary_id, scope)
     }
 
     /// Verifies a stateless canary token in constant time using `subtle::ConstantTimeEq`.
@@ -73,34 +62,11 @@ impl CanaryEngine {
         token: &str,
         scope: &str,
     ) -> Option<CanaryId> {
-        if token.len() != STATELESS_TOKEN_B64_LEN {
+        let canary_id = verify_stateless_with_keyring(&self.keyring, expected_kind, token, scope)?;
+        if self.static_by_id.get(&canary_id).is_some_and(|c| c.revoked) {
             return None;
         }
-
-        let mut buf = [0u8; STATELESS_DECODE_BUF_LEN];
-        let written = URL_SAFE_NO_PAD.decode_slice(token.as_bytes(), &mut buf).ok()?;
-        if written != STATELESS_RAW_LEN {
-            return None;
-        }
-
-        let raw = buf.get(..STATELESS_RAW_LEN)?;
-        let &version = raw.first()?;
-        let id_slice = raw.get(STATELESS_ID_OFFSET..STATELESS_MAC_OFFSET)?;
-        let provided_mac = raw.get(STATELESS_MAC_OFFSET..STATELESS_RAW_LEN)?;
-        let id_bytes: [u8; 8] = id_slice.try_into().ok()?;
-        let canary_id = CanaryId(id_bytes);
-
-        let secret = self.keyring.secret_for_version(version)?;
-        let expected_mac = compute_stateless_mac(secret, version, expected_kind, canary_id, scope)?;
-
-        if bool::from(provided_mac.ct_eq(&expected_mac)) {
-            if self.static_by_id.get(&canary_id).is_some_and(|c| c.revoked) {
-                return None;
-            }
-            Some(canary_id)
-        } else {
-            None
-        }
+        Some(canary_id)
     }
 
     /// Deterministically derives a realistic 20-char AWS access key (`AKIA` + 16 Base32 chars)
@@ -197,5 +163,90 @@ impl CanaryEngine {
         if should_remove_bucket {
             self.static_index.remove(&key);
         }
+    }
+}
+
+pub(super) fn encode_stateless_frame_bytes(
+    version: u8,
+    canary_id: CanaryId,
+    mac_tag: [u8; crypto::STATELESS_MAC_LEN],
+) -> Option<[u8; STATELESS_TOKEN_B64_LEN]> {
+    let mut raw = [0u8; STATELESS_RAW_LEN];
+    raw[0] = version;
+    raw[STATELESS_ID_OFFSET..STATELESS_MAC_OFFSET].copy_from_slice(&canary_id.0);
+    raw[STATELESS_MAC_OFFSET..STATELESS_RAW_LEN].copy_from_slice(&mac_tag);
+    let mut out = [0u8; STATELESS_TOKEN_B64_LEN];
+    let written = URL_SAFE_NO_PAD.encode_slice(raw, &mut out).ok()?;
+    (written == STATELESS_TOKEN_B64_LEN).then_some(out)
+}
+
+pub(super) fn encode_stateless_frame(
+    version: u8,
+    canary_id: CanaryId,
+    mac_tag: [u8; crypto::STATELESS_MAC_LEN],
+) -> String {
+    let Some(bytes) = encode_stateless_frame_bytes(version, canary_id, mac_tag) else {
+        return String::new();
+    };
+    String::from_utf8(bytes.to_vec()).unwrap_or_default()
+}
+
+pub(super) fn parse_stateless_frame_bytes(
+    bytes: &[u8],
+) -> Option<(u8, CanaryId, [u8; crypto::STATELESS_MAC_LEN])> {
+    if bytes.len() != STATELESS_TOKEN_B64_LEN {
+        return None;
+    }
+
+    let mut buf = [0u8; STATELESS_DECODE_BUF_LEN];
+    let written = URL_SAFE_NO_PAD.decode_slice(bytes, &mut buf).ok()?;
+    if written != STATELESS_RAW_LEN {
+        return None;
+    }
+
+    let raw = buf.get(..STATELESS_RAW_LEN)?;
+    let &version = raw.first()?;
+    let id_slice = raw.get(STATELESS_ID_OFFSET..STATELESS_MAC_OFFSET)?;
+    let mac_slice = raw.get(STATELESS_MAC_OFFSET..STATELESS_RAW_LEN)?;
+    let id_bytes: [u8; 8] = id_slice.try_into().ok()?;
+    let mac_bytes: [u8; crypto::STATELESS_MAC_LEN] = mac_slice.try_into().ok()?;
+    Some((version, CanaryId(id_bytes), mac_bytes))
+}
+
+pub(super) fn parse_stateless_frame(
+    token: &str,
+) -> Option<(u8, CanaryId, [u8; crypto::STATELESS_MAC_LEN])> {
+    parse_stateless_frame_bytes(token.as_bytes())
+}
+
+pub(super) fn mint_stateless_with_keyring(
+    keyring: &KeyRing,
+    kind: CanaryKind,
+    canary_id: CanaryId,
+    scope: &str,
+) -> String {
+    let version = keyring.active_version;
+    let Some(mac_tag) =
+        compute_stateless_mac(&keyring.active_secret, version, kind, canary_id, scope)
+    else {
+        return String::new();
+    };
+    encode_stateless_frame(version, canary_id, mac_tag)
+}
+
+pub(super) fn verify_stateless_with_keyring(
+    keyring: &KeyRing,
+    expected_kind: CanaryKind,
+    token: &str,
+    scope: &str,
+) -> Option<CanaryId> {
+    let (version, canary_id, provided_mac) = parse_stateless_frame(token)?;
+    let secret = keyring.secret_for_version(version)?;
+    let expected_mac = compute_stateless_mac(secret, version, expected_kind, canary_id, scope)?;
+
+    if bool::from(provided_mac.ct_eq(&expected_mac)) {
+        Some(canary_id)
+    } else {
+        None
     }
 }

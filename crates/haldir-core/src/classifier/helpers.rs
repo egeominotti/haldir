@@ -11,6 +11,20 @@ pub(super) fn is_actor_allowlisted(key: &ActorKey, policy: &HaldirConfig) -> boo
     key.ip().is_some_and(|ip| policy.is_allowlisted(ip))
 }
 
+pub(super) const fn scanner_drop_allowed(
+    allowlisted: bool,
+    class: ActorClass,
+    mode: DeploymentMode,
+    standalone_scanner_xdp_drop: bool,
+    heuristic_blocking: bool,
+) -> bool {
+    !allowlisted
+        && matches!(class, ActorClass::Scanner)
+        && ((matches!(mode, DeploymentMode::Standalone) && standalone_scanner_xdp_drop)
+            || (matches!(mode, DeploymentMode::Inline | DeploymentMode::ForwardAuth)
+                && heuristic_blocking))
+}
+
 pub(super) const fn is_credential_canary(kind: CanaryKind) -> bool {
     matches!(
         kind,

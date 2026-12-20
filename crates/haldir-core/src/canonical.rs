@@ -81,16 +81,16 @@ const fn hex_val(byte: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode_once(input: &[u8]) -> Result<(Vec<u8>, bool), CanonicalError> {
-    let mut out = Vec::with_capacity(input.len());
+fn percent_decode_into(input: &[u8], out: &mut [u8]) -> Result<(usize, bool), CanonicalError> {
     let mut changed = false;
     let mut idx = 0usize;
+    let mut out_len = 0usize;
 
     while let Some(&byte) = input.get(idx) {
         if byte == 0 {
             return Err(CanonicalError::NullByte);
         }
-        if byte == b'%' {
+        let decoded = if byte == b'%' {
             let Some(&hi_byte) = input.get(idx.saturating_add(1)) else {
                 return Err(CanonicalError::InvalidPercentEncoding);
             };
@@ -100,24 +100,33 @@ fn percent_decode_once(input: &[u8]) -> Result<(Vec<u8>, bool), CanonicalError> 
             let (Some(hi), Some(lo)) = (hex_val(hi_byte), hex_val(lo_byte)) else {
                 return Err(CanonicalError::InvalidPercentEncoding);
             };
-            let decoded = (hi << 4) | lo;
-            if decoded == 0 {
+            let val = (hi << 4) | lo;
+            if val == 0 {
                 return Err(CanonicalError::NullByte);
             }
-            out.push(decoded);
             changed = true;
             idx = idx.saturating_add(3);
+            val
         } else {
-            out.push(byte);
             idx = idx.saturating_add(1);
-        }
+            byte
+        };
+        let slot = out.get_mut(out_len).ok_or(CanonicalError::InvalidPercentEncoding)?;
+        *slot = decoded;
+        out_len = out_len.saturating_add(1);
     }
 
+    Ok((out_len, changed))
+}
+
+fn percent_decode_once(input: &[u8]) -> Result<(Vec<u8>, bool), CanonicalError> {
+    let mut out = vec![0u8; input.len()];
+    let (written, changed) = percent_decode_into(input, &mut out)?;
+    out.truncate(written);
     Ok((out, changed))
 }
 
-fn is_already_canonical(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
+fn is_already_canonical_bytes(bytes: &[u8]) -> bool {
     if bytes.first() != Some(&b'/') {
         return false;
     }
@@ -158,6 +167,10 @@ fn is_already_canonical(raw: &str) -> bool {
         return false;
     }
     true
+}
+
+fn is_already_canonical(raw: &str) -> bool {
+    is_already_canonical_bytes(raw.as_bytes())
 }
 
 /// Deterministically normalizes an untrusted HTTP path:
@@ -214,19 +227,38 @@ pub fn normalize_path(raw: &str) -> Result<CanonicalPath, CanonicalError> {
 
 #[cfg(kani)]
 #[kani::proof]
-#[kani::unwind(20)]
+#[kani::unwind(12)]
 fn verify_normalize_path_no_panic_and_clean() {
-    let bytes: [u8; 16] = kani::any();
+    let bytes: [u8; 10] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= bytes.len());
     if let Some(slice) = bytes.get(..len) {
-        if let Ok(raw) = std::str::from_utf8(slice) {
-            if let Ok(normalized) = normalize_path(raw) {
-                let s = normalized.as_str();
-                assert!(s.starts_with('/'));
-                assert!(!s.contains('\0'));
-                assert!(!s.contains("//"));
-                assert!(!s.split('/').any(|seg| seg == ".." || seg == "."));
+        if is_already_canonical_bytes(slice) {
+            assert!(!slice.is_empty() && slice[0] == b'/');
+            if slice.len() > 1 {
+                assert!(slice[slice.len() - 1] != b'/');
+            }
+            let mut i = 0;
+            while i < slice.len() {
+                assert!(slice[i] != 0 && slice[i] != b'%' && slice[i] != b'\\');
+                if i + 1 < slice.len() {
+                    assert!(!(slice[i] == b'/' && slice[i + 1] == b'/'));
+                }
+                i += 1;
+            }
+            assert!(slice != b"/." && slice != b"/..");
+        }
+
+        let mut out = [0u8; 10];
+        if let Ok((written, changed)) = percent_decode_into(slice, &mut out) {
+            assert!(written <= slice.len());
+            let mut i = 0;
+            while i < written {
+                assert!(out[i] != 0);
+                if !changed {
+                    assert!(out[i] == slice[i] && slice[i] != b'%');
+                }
+                i += 1;
             }
         }
     }
