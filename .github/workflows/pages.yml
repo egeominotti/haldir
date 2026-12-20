@@ -56,7 +56,11 @@ jobs:
           test -f docs-site/dist/docs/cli/index.html
           test -f docs-site/dist/docs/benchmarks/index.html
           test -f docs-site/dist/assets/haldir-demo.gif
+          test -f docs-site/dist/docs/faq/index.html
           test -f docs-site/dist/llms.txt
+          test -f docs-site/dist/llms-full.txt
+          test -f docs-site/dist/docs/index.html.md
+          test -f docs-site/dist/og.png
           test -f docs-site/dist/favicon.svg
           test -f docs-site/dist/pagefind/pagefind.js
           ls -lh docs-site/dist docs-site/dist/assets docs-site/dist/docs

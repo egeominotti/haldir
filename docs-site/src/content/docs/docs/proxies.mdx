@@ -1,6 +1,9 @@
 ---
 title: Reverse Proxies
-description: Listener separation, anti-spoofing headers, streaming tarpit configs for Nginx, Caddy, Traefik, Envoy, HAProxy, and Kubernetes.
+description: 'Put Haldir behind Nginx, Caddy, Traefik, Envoy, HAProxy or Kubernetes Ingress: listener layout, trusted headers, and configs that stream the tarpit.'
+head:
+  - tag: title
+    content: 'Haldir with Nginx, Caddy, Traefik, Envoy, HAProxy, K8s'
 ---
 
 import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
@@ -428,7 +431,7 @@ spec:
 
 Scope forwarding headers to `trusted_proxies`, isolate shared NAT via `ActorKey::Session`, and enable HAProxy `send-proxy-v2`.
 
-`nat_safe_inline_blocking` applies in `mode = "inline"` or `"forward_auth"`; in the default `standalone` mode bans stay keyed by IP. Both modes start with `shadow_mode = true`, so set it to `false` before expecting a block.
+`nat_safe_inline_blocking` applies in `mode = "inline"` or `"forward_auth"`; in the default `standalone` mode bans stay keyed by IP. Both modes default to `shadow_mode = true` when the key is not set, so check that it is `false` before expecting a block (`haldir init` writes `shadow_mode = false`).
 
 ```toml title="haldir.toml"
 trusted_proxies = ["127.0.0.1/8", "::1/128", "10.0.0.0/8"]

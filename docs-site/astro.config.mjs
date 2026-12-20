@@ -10,7 +10,8 @@ export default defineConfig({
     tableCodeBreaks(),
     starlight({
       title: 'HALDIR',
-      description: 'Self-hosted Rust active-deception proxy that traps AI agents in an endless zero-LLM maze with 0.00% false positives.',
+      description:
+        'Self-hosted Rust proxy that spots AI agents with a hidden instruction and traps them in an endless maze of fake pages. No LLM calls. Nothing changes for people.',
       favicon: '/favicon.svg',
       logo: {
         src: './public/favicon.svg',
@@ -27,6 +28,7 @@ export default defineConfig({
         baseUrl: 'https://github.com/egeominotti/haldir/edit/main/docs-site/',
       },
       components: {
+        Head: './src/components/Head.astro',
         PageTitle: './src/components/PageTitle.astro',
         Search: './src/components/Search.astro',
         ThemeProvider: './src/components/ThemeProvider.astro',
@@ -82,15 +84,6 @@ export default defineConfig({
             content: '#060807',
           },
         },
-        {
-          tag: 'link',
-          attrs: {
-            rel: 'describedby',
-            type: 'text/markdown',
-            title: 'Haldir llms.txt',
-            href: '/haldir/llms.txt',
-          },
-        },
       ],
       sidebar: [
         {
@@ -98,6 +91,7 @@ export default defineConfig({
           items: [
             { label: 'Quickstart & Install', slug: 'docs' },
             { label: 'Detection & Mazes', slug: 'docs/detection' },
+            { label: 'FAQ', slug: 'docs/faq' },
           ],
         },
         {

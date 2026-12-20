@@ -1,0 +1,125 @@
+---
+// Overrides Starlight's Head: keeps its tags and adds what search engines,
+// link previews and LLM crawlers look for (share image, structured data,
+// crawl hints and a link to the page's Markdown copy).
+import { mdxToMarkdown } from '../lib/mdx-to-markdown';
+import { LICENSE_URL, OG_IMAGE, RELEASES_URL, REPO_URL, SITE_NAME, TAGLINE, absolute, markdownPath, pagePath } from '../lib/site';
+
+const { head, entry } = Astro.locals.starlightRoute;
+const id = entry.id.replace(/\/index$/, '') || 'index';
+const isHome = id === 'index';
+const isMissing = id === '404';
+const isDoc = id.startsWith('docs');
+
+const url = (path = '') => absolute(Astro.site, import.meta.env.BASE_URL, path);
+const siteUrl = url();
+const pageUrl = url(pagePath(id));
+const image = url(OG_IMAGE.path);
+const title = entry.data.title;
+// What a link preview shows: the page's <title>, which may be longer than its heading.
+const shareTitle = head.find((tag) => tag.tag === 'title')?.content || title;
+const description = entry.data.description ?? TAGLINE;
+
+// Starlight marks every page as an article in en; the home page is a website.
+const tags = head.map((tag) => {
+  const property = tag.attrs?.property;
+  if (property === 'og:type' && isHome) return { ...tag, attrs: { ...tag.attrs, content: 'website' } };
+  if (property === 'og:locale') return { ...tag, attrs: { ...tag.attrs, content: 'en_US' } };
+  if (property === 'og:title') return { ...tag, attrs: { ...tag.attrs, content: shareTitle } };
+  return tag;
+});
+
+const website = { '@type': 'WebSite', '@id': `${siteUrl}#website`, url: siteUrl, name: SITE_NAME, description: TAGLINE, inLanguage: 'en' };
+const software = {
+  '@type': 'SoftwareApplication',
+  '@id': `${siteUrl}#software`,
+  name: SITE_NAME,
+  description: TAGLINE,
+  url: siteUrl,
+  image,
+  applicationCategory: 'SecurityApplication',
+  applicationSubCategory: 'AI agent tarpit, honeypot, deception proxy',
+  operatingSystem: 'Linux',
+  downloadUrl: RELEASES_URL,
+  license: LICENSE_URL,
+  isAccessibleForFree: true,
+  offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
+  sameAs: [REPO_URL],
+};
+const sourceCode = {
+  '@type': 'SoftwareSourceCode',
+  '@id': `${siteUrl}#source`,
+  name: SITE_NAME,
+  codeRepository: REPO_URL,
+  programmingLanguage: 'Rust',
+  license: LICENSE_URL,
+  targetProduct: { '@id': `${siteUrl}#software` },
+};
+
+/** "## Question" headings and the prose under them, as plain text. */
+function faqItems(body: string) {
+  const plain = (text: string) =>
+    text
+      .replace(/^> Diagram:.*$/gm, '')
+      .replace(/```[\s\S]*?```/g, (block) => block.replace(/```\w*[^\n]*\n|```/g, '').trim())
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+      .replace(/[`*]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  return mdxToMarkdown(body)
+    .split(/^## /m)
+    .slice(1)
+    .map((section) => {
+      const [question, ...rest] = section.split('\n');
+      return { '@type': 'Question', name: plain(question), acceptedAnswer: { '@type': 'Answer', text: plain(rest.join('\n')) } };
+    });
+}
+
+const graph: Record<string, unknown>[] = [];
+if (isHome) graph.push(website, software, sourceCode);
+if (isDoc) {
+  const crumbs = [
+    { name: SITE_NAME, item: siteUrl },
+    { name: 'Docs', item: url('docs/') },
+    ...(id === 'docs' ? [] : [{ name: title, item: pageUrl }]),
+  ];
+  graph.push(
+    {
+      '@type': id === 'docs/faq' ? 'FAQPage' : 'TechArticle',
+      '@id': `${pageUrl}#page`,
+      url: pageUrl,
+      headline: title,
+      name: title,
+      description,
+      inLanguage: 'en',
+      image,
+      isPartOf: { '@id': `${siteUrl}#website`, '@type': 'WebSite', url: siteUrl, name: SITE_NAME },
+      about: { '@id': `${siteUrl}#software`, '@type': 'SoftwareApplication', name: SITE_NAME, url: siteUrl },
+      ...(id === 'docs/faq' ? { mainEntity: faqItems(entry.body ?? '') } : {}),
+    },
+    {
+      '@type': 'BreadcrumbList',
+      itemListElement: crumbs.map((crumb, i) => ({ '@type': 'ListItem', position: i + 1, name: crumb.name, item: crumb.item })),
+    }
+  );
+}
+// "<" is escaped so no text in the data can close the script element.
+const jsonLd = graph.length ? JSON.stringify({ '@context': 'https://schema.org', '@graph': graph }).replace(/</g, '\\u003c') : '';
+---
+
+{tags.map(({ tag: Tag, attrs, content }) => <Tag {...attrs} set:html={content} />)}
+
+<meta name="robots" content={isMissing ? 'noindex' : 'index, follow, max-image-preview:large, max-snippet:-1'} />
+<meta property="og:image" content={image} />
+<meta property="og:image:type" content="image/png" />
+<meta property="og:image:width" content={String(OG_IMAGE.width)} />
+<meta property="og:image:height" content={String(OG_IMAGE.height)} />
+<meta property="og:image:alt" content={OG_IMAGE.alt} />
+<meta name="twitter:title" content={shareTitle} />
+<meta name="twitter:description" content={description} />
+<meta name="twitter:image" content={image} />
+<meta name="twitter:image:alt" content={OG_IMAGE.alt} />
+<link rel="alternate" type="text/plain" title="Haldir for LLMs (llms.txt)" href={url('llms.txt')} />
+<link rel="alternate" type="text/plain" title="Haldir docs in one file (llms-full.txt)" href={url('llms-full.txt')} />
+{isDoc && <link rel="alternate" type="text/markdown" title={`${title} (Markdown)`} href={url(markdownPath(id))} />}
+{jsonLd && <script type="application/ld+json" set:html={jsonLd} />}
