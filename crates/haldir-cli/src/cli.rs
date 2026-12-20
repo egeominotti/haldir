@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand, ValueEnum};
 use haldir_core::DeploymentMode;
 
+use crate::profiles::InitProfile;
+
 /// Haldir — active deception, anti-AI cognitive tarpit, and wire-speed containment daemon.
 #[derive(Debug, Parser)]
 #[command(name = "haldir", version, about)]
@@ -25,6 +27,9 @@ pub enum Commands {
         /// Overwrite existing config and key files if present.
         #[arg(long, default_value_t = false)]
         force: bool,
+        /// Starter decoy pack profile to seed into SQLite.
+        #[arg(long, value_enum, default_value_t = InitProfile::Default)]
+        profile: InitProfile,
     },
     /// Run the Haldir daemon using the specified TOML configuration.
     Run {
@@ -66,6 +71,27 @@ pub enum Commands {
         /// Benchmark seed.
         #[arg(long, default_value_t = 1)]
         seed: u64,
+    },
+    /// Live terminal telemetry dashboard and zero-LLM maze demo.
+    Top {
+        /// Admin metrics URL to poll (default: http://127.0.0.1:9090/metrics)
+        #[arg(long, default_value = "http://127.0.0.1:9090/metrics")]
+        metrics_url: String,
+        /// Optional SQLite database path for live trip/outbox counts
+        #[arg(long)]
+        sqlite_path: Option<PathBuf>,
+        /// Refresh interval in milliseconds
+        #[arg(long, default_value_t = 1000)]
+        interval_ms: u64,
+        /// Render a single snapshot and exit (script/CI friendly)
+        #[arg(long)]
+        once: bool,
+        /// Launch self-contained live demo (real Haldir + simulated AI agent hitting hidden comment -> 90-hop zero-LLM maze)
+        #[arg(long)]
+        demo: bool,
+        /// Max steps in --demo mode (0 = default 90)
+        #[arg(long, default_value_t = 90)]
+        demo_steps: usize,
     },
 }
 

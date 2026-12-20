@@ -5,20 +5,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use fips204::ml_dsa_65;
 use fips204::traits::SerDes;
-use haldir_core::{
-    CanaryEngine, CanaryId, CanaryKind, DEFAULT_HTTP_BEARER_SCOPE, DEFAULT_HTTP_ROUTE_SCOPE,
-    HaldirConfig, KeyRing, RegisteredCanary,
-};
+use haldir_core::HaldirConfig;
 use haldir_enforce::PqSigningKeyPair;
 use haldir_storage::SqliteStore;
 
 use crate::banner::print_banner;
 use crate::error::CliError;
+use crate::profiles::{InitProfile, build_profile_canaries};
 use crate::secrets::{
     ML_DSA_PK_FILENAME, ML_DSA_SK_FILENAME, NODE_KEY_FILENAME, encode_hex_lower,
 };
 
-/// Result returned by [`run_init`] summarizing created paths and starter canary IDs.
+/// Result returned by [`run_init`] and [`run_init_with_profile`].
 #[derive(Debug, Clone)]
 pub struct InitSummary {
     pub config_path: PathBuf,
@@ -27,11 +25,23 @@ pub struct InitSummary {
     pub ml_dsa_pk_path: PathBuf,
     pub ml_dsa_sk_path: PathBuf,
     pub sqlite_path: PathBuf,
+    pub profile: InitProfile,
     pub starter_canaries: usize,
+    pub seeded_decoys: Vec<String>,
 }
 
-/// Generates keys, ready-to-run `haldir.toml`, and SQLite WAL DB seeded with starter canaries.
+/// Generates keys, starter `haldir.toml`, and SQLite WAL DB seeded with default starter canaries.
 pub fn run_init(output: &Path, data_dir: &Path, force: bool) -> Result<InitSummary, CliError> {
+    run_init_with_profile(output, data_dir, force, InitProfile::Default)
+}
+
+/// Generates keys, ready-to-run `haldir.toml`, and SQLite WAL DB seeded with the chosen profile pack.
+pub fn run_init_with_profile(
+    output: &Path,
+    data_dir: &Path,
+    force: bool,
+    profile: InitProfile,
+) -> Result<InitSummary, CliError> {
     let node_key_path = data_dir.join(NODE_KEY_FILENAME);
     let ml_dsa_pk_path = data_dir.join(ML_DSA_PK_FILENAME);
     let ml_dsa_sk_path = data_dir.join(ML_DSA_SK_FILENAME);
@@ -67,16 +77,33 @@ pub fn run_init(output: &Path, data_dir: &Path, force: bool) -> Result<InitSumma
     write_atomic(&ml_dsa_pk_path, &pk_bytes, false)?;
     write_atomic(&ml_dsa_sk_path, &sk_bytes, true)?;
 
-    let toml_text = render_starter_config(&sqlite_path, &host_key_path, &audit_jsonl_path)?;
+    let toml_text =
+        render_starter_config(&sqlite_path, &host_key_path, &audit_jsonl_path, profile)?;
     let _ = HaldirConfig::from_toml(&toml_text)
         .map_err(|err| CliError::Config(err.to_string()))?;
     write_atomic(output, toml_text.as_bytes(), false)?;
 
-    let starter_canaries = seed_starter_canaries(&sqlite_path, node_secret)?;
+    let seeded = build_profile_canaries(profile, node_secret, now_unix_ms())?;
+    let store = SqliteStore::open(&sqlite_path)?;
+    for canary in &seeded.canaries {
+        store.save_canary(canary)?;
+    }
+    store.close()?;
+    let starter_canaries = seeded.canaries.len();
 
     print_banner(false);
-    println!("  1. Config & PQ keys written: {}", output.display());
-    println!("  2. Starter canaries seeded ({starter_canaries}): {}", sqlite_path.display());
+    println!(
+        "  1. Config & PQ keys written (profile={}): {}",
+        profile.as_str(),
+        output.display()
+    );
+    println!(
+        "  2. Decoys seeded ({starter_canaries}): {}",
+        sqlite_path.display()
+    );
+    for label in &seeded.labels {
+        println!("     - {label}");
+    }
     println!("  3. Start daemon: haldir run --config {}", output.display());
 
     Ok(InitSummary {
@@ -86,63 +113,26 @@ pub fn run_init(output: &Path, data_dir: &Path, force: bool) -> Result<InitSumma
         ml_dsa_pk_path,
         ml_dsa_sk_path,
         sqlite_path,
+        profile,
         starter_canaries,
+        seeded_decoys: seeded.labels,
     })
-}
-
-fn seed_starter_canaries(sqlite_path: &Path, node_secret: [u8; 32]) -> Result<usize, CliError> {
-    let store = SqliteStore::open(sqlite_path)?;
-    let engine = CanaryEngine::new(KeyRing::new(1, node_secret, Vec::new()), Vec::new());
-    let now_ms = now_unix_ms();
-
-    let route_id = derived_id(&node_secret, b"haldir-init-route-v1");
-    let route_tok = engine.mint_stateless(CanaryKind::Route, route_id, DEFAULT_HTTP_ROUTE_SCOPE);
-    let route = RegisteredCanary {
-        id: route_id,
-        kind: CanaryKind::Route,
-        token: format!("/_internal/canary/{route_tok}"),
-        secret: None,
-        scope: DEFAULT_HTTP_ROUTE_SCOPE.to_owned(),
-        revoked: false,
-        created_at_ms: now_ms,
-    };
-
-    let aws_id = derived_id(&node_secret, b"haldir-init-aws-v1");
-    let mut aws = engine.mint_aws_keypair(aws_id);
-    aws.created_at_ms = now_ms;
-
-    let bearer_id = derived_id(&node_secret, b"haldir-init-bearer-v1");
-    let bearer_tok =
-        engine.mint_stateless(CanaryKind::BearerToken, bearer_id, DEFAULT_HTTP_BEARER_SCOPE);
-    let bearer = RegisteredCanary {
-        id: bearer_id,
-        kind: CanaryKind::BearerToken,
-        token: bearer_tok,
-        secret: None,
-        scope: DEFAULT_HTTP_BEARER_SCOPE.to_owned(),
-        revoked: false,
-        created_at_ms: now_ms,
-    };
-
-    let starters = [route, aws, bearer];
-    for canary in &starters {
-        store.save_canary(canary)?;
-    }
-    store.close()?;
-    Ok(starters.len())
 }
 
 fn render_starter_config(
     sqlite_path: &Path,
     host_key_path: &Path,
     audit_jsonl_path: &Path,
+    profile: InitProfile,
 ) -> Result<String, CliError> {
     let db = toml_string(sqlite_path)?;
     let host_key = toml_string(host_key_path)?;
     let audit = toml_string(audit_jsonl_path)?;
+    let profile_comment = profile.config_comment();
 
     Ok(format!(
         r#"# Generated by `haldir init`
+{profile_comment}
 # Secrets are loaded from *_env, {{VAR}}_FILE (e.g., HALDIR_CANARY_SECRET_FILE),
 # or mode-0600 files alongside haldir.db (llm.tier{{1,2}}_api_key_env read from env vars directly).
 mode = "standalone"
@@ -215,13 +205,6 @@ audit_jsonl_path = {audit}
 fn toml_string(path: &Path) -> Result<String, CliError> {
     let raw = path.to_string_lossy();
     Ok(serde_json::to_string(&raw)?)
-}
-
-fn derived_id(secret: &[u8; 32], domain: &[u8]) -> CanaryId {
-    let digest = blake3::keyed_hash(secret, domain);
-    let mut id = [0u8; 8];
-    id.copy_from_slice(&digest.as_bytes()[..8]);
-    CanaryId(id)
 }
 
 fn write_atomic(target: &Path, bytes: &[u8], secret_mode: bool) -> Result<(), CliError> {

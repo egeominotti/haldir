@@ -7,10 +7,12 @@ pub mod canary_cmd;
 pub mod cli;
 pub mod error;
 pub mod init;
+pub mod profiles;
 pub mod runtime;
 mod runtime_wiring;
 pub mod secrets;
 pub mod telemetry;
+pub mod top;
 
 pub use banner::{HALDIR_BANNER, print_banner};
 pub use canary_cmd::{GeneratedCanaryOutput, RevokedCanaryOutput, generate_canary, revoke_canary};

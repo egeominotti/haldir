@@ -5,9 +5,11 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
+use haldir_cli::init::run_init_with_profile;
+use haldir_cli::top::{TopOptions, run_top};
 use haldir_cli::{
     CanaryAction, Cli, CliError, Commands, HaldirRuntime, RuntimeOptions, generate_canary,
-    init_tracing, load_secrets_for_config, revoke_canary, run_init, wait_for_shutdown_signal,
+    init_tracing, load_secrets_for_config, revoke_canary, wait_for_shutdown_signal,
 };
 use haldir_core::{DeploymentMode, HaldirConfig};
 use haldir_sim::{ChaosConfig, SimConfig, run_honeyval_benchmark, run_multi_seed, run_simulation};
@@ -30,8 +32,9 @@ async fn dispatch(cli: Cli) -> Result<(), CliError> {
             output,
             data_dir,
             force,
+            profile,
         } => {
-            let _ = run_init(&output, &data_dir, force)?;
+            let _ = run_init_with_profile(&output, &data_dir, force, profile)?;
             Ok(())
         }
         Commands::ValidateConfig { config } => {
@@ -86,6 +89,24 @@ async fn dispatch(cli: Cli) -> Result<(), CliError> {
             let report = run_honeyval_benchmark(seed).map_err(|err| CliError::Sim(err.to_string()))?;
             println!("{report}");
             Ok(())
+        }
+        Commands::Top {
+            metrics_url,
+            sqlite_path,
+            interval_ms,
+            once,
+            demo,
+            demo_steps,
+        } => {
+            run_top(TopOptions {
+                metrics_url,
+                sqlite_path,
+                interval_ms,
+                once,
+                demo,
+                demo_steps,
+            })
+            .await
         }
     }
 }
