@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -43,19 +43,22 @@ pub(crate) fn serve_tarpit_node(
     let max_bytes = policy.http.tarpit_max_body_bytes;
     let text = node.body.as_str();
     let capped_len = text.floor_char_boundary(text.len().min(max_bytes));
-    let bytes = text.as_bytes()[..capped_len].to_vec();
+    let body_bytes = Bytes::copy_from_slice(text.as_bytes().get(..capped_len).unwrap_or_default());
 
     let chunk_delay = state.tarpit_chunk_delay;
     let max_chunks = state.tarpit_max_chunks;
     let idle_deadline = Duration::from_secs(policy.http.tarpit_idle_timeout_secs);
     let session_owned = session_id.to_owned();
 
-    let (tx, rx) = mpsc::channel::<Result<Vec<u8>, Infallible>>(4);
+    let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(4);
     tokio::spawn(async move {
         let _permit = permit;
         let _ = tokio::time::timeout(idle_deadline, async move {
-            let chunk_size = CHUNK_SIZE_BYTES.max(bytes.len().div_ceil(max_chunks.max(1)));
-            for (idx, chunk) in bytes.chunks(chunk_size).enumerate() {
+            let total_len = body_bytes.len();
+            let chunk_size = CHUNK_SIZE_BYTES.max(total_len.div_ceil(max_chunks.max(1)));
+            let mut offset = 0usize;
+            let mut idx = 0usize;
+            while offset < total_len {
                 if idx > 0 && !chunk_delay.is_zero() {
                     let delay = jittered_chunk_delay(chunk_delay, &session_owned, idx);
                     tokio::select! {
@@ -63,9 +66,12 @@ pub(crate) fn serve_tarpit_node(
                         () = tx.closed() => break,
                     }
                 }
-                if tx.send(Ok(chunk.to_vec())).await.is_err() {
+                let end = offset.saturating_add(chunk_size).min(total_len);
+                if tx.send(Ok(body_bytes.slice(offset..end))).await.is_err() {
                     break;
                 }
+                offset = end;
+                idx += 1;
             }
         })
         .await;

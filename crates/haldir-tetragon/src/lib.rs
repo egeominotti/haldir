@@ -198,9 +198,7 @@ pub async fn process_mapped_event(
     }
 
     // Apply in-memory fast-path rules only after durable SQLite persistence succeeds.
-    for cmd in &cmds {
-        ban_table.apply(cmd, now_ms);
-    }
+    ban_table.apply_batch(&cmds, now_ms);
 
     metrics::counter!("haldir_tetragon_trips_total").increment(1);
     Ok(effects)

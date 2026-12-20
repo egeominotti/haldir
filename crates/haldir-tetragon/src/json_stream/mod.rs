@@ -143,16 +143,16 @@ impl JsonStreamIngestor {
                 continue;
             };
 
-            let meta_len = file.metadata().await?.len();
-            if meta_len < offset {
-                file.seek(SeekFrom::Start(0)).await?;
-                offset = 0;
-                pending.clear();
-                discarding_oversized = false;
-            }
-
             let n = file.read(&mut chunk).await?;
             if n == 0 {
+                let meta_len = file.metadata().await?.len();
+                if meta_len < offset {
+                    file.seek(SeekFrom::Start(0)).await?;
+                    offset = 0;
+                    pending.clear();
+                    discarding_oversized = false;
+                    continue;
+                }
                 if let Some(current_id) = open_id {
                     match tokio::fs::metadata(path).await {
                         Ok(path_meta) => {
@@ -204,9 +204,13 @@ impl JsonStreamIngestor {
                     continue;
                 }
 
-                pending.extend_from_slice(segment);
-                process_raw_line(&pending, cfg, sink, &mut stats).await;
-                pending.clear();
+                if pending.is_empty() {
+                    process_raw_line(segment, cfg, sink, &mut stats).await;
+                } else {
+                    pending.extend_from_slice(segment);
+                    process_raw_line(&pending, cfg, sink, &mut stats).await;
+                    pending.clear();
+                }
             }
 
             if !slice.is_empty() && !discarding_oversized {

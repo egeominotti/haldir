@@ -1490,3 +1490,118 @@ fn test_ban_table_list_active_and_unban_ip() {
     assert!(active_after.iter().any(|e| e.kind == "ip" && e.target == "198.51.100.51"));
     assert!(active_after.iter().any(|e| e.kind == "credential" && e.verdict == "drop"));
 }
+
+#[test]
+fn test_ban_table_lazy_credential_fn_batch_apply_and_workload_lookup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let allowlist: Vec<IpNet> = vec!["10.0.0.0/8".parse().expect("v4 cidr")];
+    let table = BanTable::new(allowlist);
+    let allowlisted = ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)));
+    let attacker = ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 12)));
+    let token_hash = [0x77u8; 32];
+    let calls = AtomicUsize::new(0);
+
+    // No revoked credentials yet => cred_fn MUST NOT run.
+    let v = table.check_with_credential_fn(
+        &attacker,
+        || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(token_hash)
+        },
+        1_000,
+    );
+    assert_eq!(v, BanVerdict::Allow);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // Apply a mixed batch atomically: RevokeCredential + DropIp + IsolateWorkload + TarpitIp.
+    let pod_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 60));
+    let other_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 61));
+    let batch = vec![
+        EnforcementCommand::new(
+            EnforcementAction::RevokeCredential {
+                canary_id: CanaryId([0x11; 8]),
+                token_hash,
+            },
+            Some(CanaryId([0x11; 8])),
+            1,
+            1_000,
+            300,
+        ),
+        EnforcementCommand::new(
+            EnforcementAction::IsolateWorkload {
+                cluster: "prod".to_owned(),
+                namespace: "billing".to_owned(),
+                pod: "worker-1".to_owned(),
+                pod_ip: Some(pod_ip),
+            },
+            None,
+            1,
+            1_000,
+            300,
+        ),
+        EnforcementCommand::new(
+            EnforcementAction::TarpitIp {
+                actor: ActorKey::Ip(other_ip),
+                ttl_secs: 300,
+            },
+            None,
+            1,
+            1_000,
+            300,
+        ),
+    ];
+    table.apply_batch(&batch, 1_000);
+
+    // Allowlisted actor STILL skips cred_fn even when revoked_credentials is non-empty!
+    let v_allow = table.check_with_credential_fn(
+        &allowlisted,
+        || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(token_hash)
+        },
+        2_000,
+    );
+    assert_eq!(v_allow, BanVerdict::Allow);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // Non-allowlisted actor invokes cred_fn once and drops on matching revoked credential.
+    let v_drop = table.check_with_credential_fn(
+        &attacker,
+        || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some(token_hash)
+        },
+        2_000,
+    );
+    assert_eq!(v_drop, BanVerdict::Drop);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Non-matching credential falls through cleanly to IP/workload rules.
+    let v_tarpit = table.check_with_credential_fn(
+        &ActorKey::Ip(other_ip),
+        || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Some([0x99u8; 32])
+        },
+        2_000,
+    );
+    assert_eq!(v_tarpit, BanVerdict::Tarpit);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Borrowed WorkloadLookup matches isolated workload and misses sibling without cloning.
+    let isolated_w = ActorKey::Workload {
+        cluster: "prod".to_owned(),
+        namespace: "billing".to_owned(),
+        pod: "worker-1".to_owned(),
+        pod_ip: Some(pod_ip),
+    };
+    let sibling_w = ActorKey::Workload {
+        cluster: "prod".to_owned(),
+        namespace: "billing".to_owned(),
+        pod: "worker-2".to_owned(),
+        pod_ip: Some(other_ip),
+    };
+    assert_eq!(table.check(&isolated_w, None, 2_000), BanVerdict::Drop);
+    assert_eq!(table.check(&sibling_w, None, 2_000), BanVerdict::Tarpit);
+}

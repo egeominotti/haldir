@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::IpNet;
@@ -5,8 +6,9 @@ use proptest::prelude::*;
 
 use haldir_core::actor::{
     ActorKey, canonical_ip, compute_http_fingerprint, resolve_client_ip, resolve_ja4,
+    validate_ja4_trusted,
 };
-use haldir_core::canonical::{CanonicalError, normalize_path};
+use haldir_core::canonical::{CanonicalError, normalize_path, normalize_path_cow};
 use haldir_core::policy::{BlockedAiSink, DeploymentMode, HaldirConfig};
 use haldir_core::proxy_v2::{ProxyV2Error, ProxyV2Parse, parse_proxy_v2_header};
 
@@ -132,6 +134,32 @@ fn test_normalize_path_rejects_null_byte_and_overlong() {
         );
     }
     assert_eq!(normalize_path("/a/../b\0"), Err(CanonicalError::NullByte));
+
+    // Zero-alloc Cow borrowing for canonical paths and single trailing slashes.
+    assert!(matches!(
+        normalize_path_cow("/shop/bags"),
+        Ok(Cow::Borrowed("/shop/bags"))
+    ));
+    assert!(matches!(normalize_path_cow("/"), Ok(Cow::Borrowed("/"))));
+    assert!(matches!(
+        normalize_path_cow("/shop/"),
+        Ok(Cow::Borrowed("/shop"))
+    ));
+    assert!(matches!(
+        normalize_path_cow("/wp-admin/"),
+        Ok(Cow::Borrowed("/wp-admin"))
+    ));
+    assert!(matches!(normalize_path_cow("//"), Ok(Cow::Borrowed("/"))));
+    assert!(matches!(
+        normalize_path_cow("/a/b/../c"),
+        Ok(Cow::Owned(s)) if s == "/a/c"
+    ));
+    assert!(matches!(
+        normalize_path_cow("/%252e%252e/x"),
+        Ok(Cow::Owned(s)) if s == "/x"
+    ));
+    assert_eq!(normalize_path_cow("/a\0/"), Err(CanonicalError::NullByte));
+    assert_eq!(normalize_path_cow("/a/%00"), Err(CanonicalError::NullByte));
 }
 
 #[test]
@@ -207,6 +235,23 @@ fn test_resolve_client_ip_ignores_spoofed_xff_from_untrusted_peer() {
         Some("t13d1516h2_8daaf6152771_e5627efa2ab1".to_owned())
     );
     assert_eq!(resolve_ja4(trusted_peer, Some("   "), &trusted), None);
+    assert_eq!(
+        validate_ja4_trusted("  t13d1516h2_8daaf6152771_e5627efa2ab1  "),
+        Some("t13d1516h2_8daaf6152771_e5627efa2ab1")
+    );
+    assert_eq!(validate_ja4_trusted("   "), None);
+    assert_eq!(validate_ja4_trusted("bad space"), None);
+    assert_eq!(validate_ja4_trusted(&"a".repeat(129)), None);
+
+    // >64 non-ignored headers exercise the heap overflow path deterministically.
+    let many_lower: Vec<String> = (0..72).map(|i| format!("x-custom-{i}")).collect();
+    let many_upper: Vec<String> = (0..72).map(|i| format!("X-Custom-{i}")).collect();
+    let many_lower_refs: Vec<&str> = many_lower.iter().map(String::as_str).collect();
+    let many_upper_refs: Vec<&str> = many_upper.iter().map(String::as_str).collect();
+    assert_eq!(
+        compute_http_fingerprint("GET", &many_lower_refs, Some("ua"), Some("ja4")),
+        compute_http_fingerprint("POST", &many_upper_refs, Some("ua"), Some("ja4")),
+    );
 
     // Fingerprint is stable across HTTP methods (GET -> POST) to prevent NAT-safe session bypass,
     // while remaining sensitive to header order (case-insensitive), User-Agent, and JA4.

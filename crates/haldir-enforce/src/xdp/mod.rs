@@ -45,10 +45,16 @@ impl XdpMapUpdate {
     }
 }
 
+fn is_allowlisted_unnormalized(allowlist: &[IpNet], canonical: IpAddr) -> bool {
+    allowlist
+        .iter()
+        .any(|&net| canonicalize_net(net).contains(&canonical))
+}
+
 /// Returns `true` if a `BLOCKLIST_V4` network-byte-order key matches any CIDR in `allowlist`.
 pub fn xdp_v4_key_is_allowlisted(key_ne: u32, allowlist: &[IpNet]) -> bool {
-    let normalized: Vec<IpNet> = allowlist.iter().copied().map(canonicalize_net).collect();
-    xdp_v4_key_is_allowlisted_normalized(key_ne, &normalized)
+    let ip = IpAddr::V4(Ipv4Addr::from(key_ne.to_ne_bytes()));
+    is_allowlisted_unnormalized(allowlist, ip)
 }
 
 /// Returns `true` if a `BLOCKLIST_V4` network-byte-order key matches any CIDR in a
@@ -64,8 +70,8 @@ pub(crate) fn xdp_v4_key_is_allowlisted_normalized(
 
 /// Returns `true` if a `BLOCKLIST_V6` key (including `::ffff:a.b.c.d`) matches any CIDR in `allowlist`.
 pub fn xdp_v6_key_is_allowlisted(key: Ipv6Key, allowlist: &[IpNet]) -> bool {
-    let normalized: Vec<IpNet> = allowlist.iter().copied().map(canonicalize_net).collect();
-    xdp_v6_key_is_allowlisted_normalized(key, &normalized)
+    let ip = canonical_ip(IpAddr::V6(Ipv6Addr::from(key.octets)));
+    is_allowlisted_unnormalized(allowlist, ip)
 }
 
 /// Returns `true` if a `BLOCKLIST_V6` key (including `::ffff:a.b.c.d`) matches any CIDR in a
@@ -93,8 +99,6 @@ pub fn plan_xdp_update(
     allowlist: &[IpNet],
     now_ns: u64,
 ) -> Option<XdpMapUpdate> {
-    let normalized_allowlist: Vec<IpNet> = allowlist.iter().copied().map(canonicalize_net).collect();
-
     let (ip, action_ttl, action_code) = match &cmd.action {
         EnforcementAction::DropIp { ip, ttl_secs } => {
             (canonical_ip(*ip), *ttl_secs, ACTION_DROP)
@@ -108,7 +112,7 @@ pub fn plan_xdp_update(
         | EnforcementAction::AuditOnly { .. } => return None,
     };
 
-    if is_allowlisted(&normalized_allowlist, ip) {
+    if is_allowlisted_unnormalized(allowlist, ip) {
         return None;
     }
 

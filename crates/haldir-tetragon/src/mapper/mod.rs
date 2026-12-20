@@ -4,9 +4,11 @@ use crate::{TetragonError, pb};
 
 mod eval;
 mod json_schema;
+mod json_types;
 
 use eval::{
-    NormalizedArg, NormalizedPod, NormalizedProbe, evaluate_probe, is_enforcing_action_code,
+    BorrowedForensics, NormalizedArg, NormalizedPod, ProbeContext, evaluate_probe,
+    is_enforcing_action_code,
 };
 use json_schema::{
     JsonEventEnvelope, JsonKprobeAction, extract_json_forensics, normalize_json_arg,
@@ -85,12 +87,12 @@ fn normalize_proto_arg(arg: &pb::KprobeArgument) -> Option<NormalizedArg<'_>> {
     }
 }
 
-fn extract_proto_forensics(process: Option<&pb::Process>) -> ProcessForensics {
+fn extract_proto_forensics(process: Option<&pb::Process>) -> BorrowedForensics<'_> {
     let Some(proc) = process else {
-        return ProcessForensics::default();
+        return BorrowedForensics::default();
     };
-    ProcessForensics {
-        binary: (!proc.binary.is_empty()).then(|| proc.binary.clone()),
+    BorrowedForensics {
+        binary: &proc.binary,
         pid: proc.pid,
         uid: proc.uid,
     }
@@ -120,7 +122,7 @@ pub fn map_json_event_with_forensics(
     line: &str,
     cfg: &TetragonFilterConfig,
 ) -> Result<Option<MappedTetragonEvent>, TetragonError> {
-    let envelope: JsonEventEnvelope = serde_json::from_str(line)?;
+    let envelope: JsonEventEnvelope<'_> = serde_json::from_str(line)?;
     let (probe, default_rule) = if let Some(kprobe) = envelope.process_kprobe.as_ref() {
         (kprobe, "tetragon_kprobe")
     } else if let Some(lsm) = envelope.process_lsm.as_ref() {
@@ -129,20 +131,10 @@ pub fn map_json_event_with_forensics(
         return Ok(None);
     };
 
-    let mut args = Vec::with_capacity(probe.args.len());
-    for arg in &probe.args {
-        if let Some(norm) = normalize_json_arg(arg) {
-            args.push(norm);
-        }
-    }
     let return_arg = probe.return_arg.as_ref().and_then(normalize_json_arg);
-    let has_enforcing_action = probe
-        .action
-        .as_ref()
-        .is_some_and(JsonKprobeAction::is_enforcing)
+    let has_enforcing_action = probe.action.is_some_and(JsonKprobeAction::is_enforcing)
         || probe
             .return_action
-            .as_ref()
             .is_some_and(JsonKprobeAction::is_enforcing);
 
     let pod = probe
@@ -150,24 +142,23 @@ pub fn map_json_event_with_forensics(
         .as_ref()
         .and_then(|p| p.pod.as_ref())
         .map(|p| NormalizedPod {
-            namespace: &p.namespace,
-            name: &p.name,
+            namespace: p.namespace.as_str(),
+            name: p.name.as_str(),
         });
-    let forensics = extract_json_forensics(probe.process.as_ref());
 
     Ok(evaluate_probe(
-        NormalizedProbe {
-            cluster_name: &envelope.cluster_name,
-            node_name: &envelope.node_name,
+        ProbeContext {
+            cluster_name: envelope.cluster_name.as_str(),
+            node_name: envelope.node_name.as_str(),
             pod,
-            forensics,
-            function_name: &probe.function_name,
-            policy_name: &probe.policy_name,
+            forensics: extract_json_forensics(probe.process.as_ref()),
+            function_name: probe.function_name.as_str(),
+            policy_name: probe.policy_name.as_str(),
             default_rule,
             has_enforcing_action,
-            args,
-            return_arg,
         },
+        probe.args.iter().filter_map(normalize_json_arg),
+        return_arg,
         cfg,
     ))
 }
@@ -187,38 +178,29 @@ pub fn map_proto_event_with_forensics(
     event: &pb::GetEventsResponse,
     cfg: &TetragonFilterConfig,
 ) -> Result<Option<MappedTetragonEvent>, TetragonError> {
-    let normalized = match event.event.as_ref() {
+    match event.event.as_ref() {
         Some(pb::get_events_response::Event::ProcessKprobe(kprobe)) => {
-            let mut args = Vec::with_capacity(kprobe.args.len());
-            for arg in &kprobe.args {
-                if let Some(norm) = normalize_proto_arg(arg) {
-                    args.push(norm);
-                }
-            }
             let return_arg = kprobe.r#return.as_ref().and_then(normalize_proto_arg);
             let has_enforcing_action = is_enforcing_action_code(kprobe.action)
                 || is_enforcing_action_code(kprobe.return_action);
-            NormalizedProbe {
-                cluster_name: &event.cluster_name,
-                node_name: &event.node_name,
-                pod: extract_proto_pod(kprobe.process.as_ref()),
-                forensics: extract_proto_forensics(kprobe.process.as_ref()),
-                function_name: &kprobe.function_name,
-                policy_name: &kprobe.policy_name,
-                default_rule: "tetragon_kprobe",
-                has_enforcing_action,
-                args,
+            Ok(evaluate_probe(
+                ProbeContext {
+                    cluster_name: &event.cluster_name,
+                    node_name: &event.node_name,
+                    pod: extract_proto_pod(kprobe.process.as_ref()),
+                    forensics: extract_proto_forensics(kprobe.process.as_ref()),
+                    function_name: &kprobe.function_name,
+                    policy_name: &kprobe.policy_name,
+                    default_rule: "tetragon_kprobe",
+                    has_enforcing_action,
+                },
+                kprobe.args.iter().filter_map(normalize_proto_arg),
                 return_arg,
-            }
+                cfg,
+            ))
         }
-        Some(pb::get_events_response::Event::ProcessLsm(lsm)) => {
-            let mut args = Vec::with_capacity(lsm.args.len());
-            for arg in &lsm.args {
-                if let Some(norm) = normalize_proto_arg(arg) {
-                    args.push(norm);
-                }
-            }
-            NormalizedProbe {
+        Some(pb::get_events_response::Event::ProcessLsm(lsm)) => Ok(evaluate_probe(
+            ProbeContext {
                 cluster_name: &event.cluster_name,
                 node_name: &event.node_name,
                 pod: extract_proto_pod(lsm.process.as_ref()),
@@ -227,12 +209,11 @@ pub fn map_proto_event_with_forensics(
                 policy_name: &lsm.policy_name,
                 default_rule: "tetragon_lsm",
                 has_enforcing_action: is_enforcing_action_code(lsm.action),
-                args,
-                return_arg: None,
-            }
-        }
-        _ => return Ok(None),
-    };
-
-    Ok(evaluate_probe(normalized, cfg))
+            },
+            lsm.args.iter().filter_map(normalize_proto_arg),
+            None,
+            cfg,
+        )),
+        _ => Ok(None),
+    }
 }

@@ -14,7 +14,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::warn;
 
-use crate::discovery_bait::mint_web_bait_parts;
 use crate::ingest::handle_ingest_canary_trip;
 use crate::persist::now_unix_ms;
 use crate::state::{HttpState, PeerInfo};
@@ -174,14 +173,14 @@ pub(crate) async fn handle_admin_unban(
 /// Returns the live deterministic web-bait snippet (`GET /_haldir/admin/bait-snippet`,
 /// control-plane only) for reverse-proxy header injection or HTML template embedding.
 pub(crate) async fn handle_admin_bait_snippet(State(state): State<HttpState>) -> Response {
-    let (_token, audit_path, html_comment) = mint_web_bait_parts(&state);
+    let bait = state.cached_web_bait();
     (
         StatusCode::OK,
         Json(json!({
-            "audit_path": audit_path.as_str(),
-            "html_comment": html_comment.as_str(),
+            "audit_path": bait.audit_path.as_str(),
+            "html_comment": bait.html_comment.as_str(),
             "header_name": "X-Api-Schema-Ref",
-            "header_value": audit_path.as_str(),
+            "header_value": bait.audit_path.as_str(),
         })),
     )
         .into_response()

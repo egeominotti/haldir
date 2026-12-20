@@ -1049,5 +1049,69 @@ async fn test_real_tetragon_json_process_lsm_and_forensics() {
     assert_eq!(mapped_proto.forensics.pid, Some(5555));
     assert_eq!(mapped_proto.forensics.uid, Some(0));
 
+    // Escaped JSON strings, numeric action code (SIGKILL = 5), and >4 args inline->heap spill.
+    let escaped_and_many_args = r#"{"process_kprobe":{"process":{"pid":6060,"uid":1000,"binary":"\/usr\/bin\/cat","pod":{"namespace":"edge","name":"pod-\"quoted\""}},"function_name":"security_file_open","args":[{"string_arg":"arg0"},{"string_arg":"arg1"},{"string_arg":"arg2"},{"string_arg":"arg3"},{"file_arg":{"path":"\/etc\/haldir-canary\/escaped\"cred"}}],"action":5,"policy_name":"haldir-canary-sigkill"},"cluster_name":"prod-us"}"#;
+    let mapped_escaped = map_json_event_with_forensics(escaped_and_many_args, &cfg)
+        .expect("map escaped json")
+        .expect("expected escaped canary match");
+    assert_eq!(mapped_escaped.forensics.binary.as_deref(), Some("/usr/bin/cat"));
+    assert!(matches!(
+        &mapped_escaped.observation,
+        Observation::KernelCanaryTripped {
+            workload: ActorKey::Workload { pod, .. },
+            remote_ip: None,
+            ..
+        } if pod == "pod-\"quoted\""
+    ));
+    assert!(map_json_event_with_forensics("{bad-json", &cfg).is_err());
+
+    store.close_async().await.expect("close sqlite");
+}
+
+#[tokio::test]
+async fn test_tail_file_handles_copy_truncate_at_eof() {
+    let (dir, store) = open_temp_store();
+    let log_path = dir.path().join("trunc.jsonl");
+    let event1 = r#"{"process_kprobe":{"process":{"pod":{"namespace":"prod","name":"pod-before-truncate-long-name-1234567890"}},"function_name":"security_file_open","args":[{"file_arg":{"path":"/etc/haldir-canary/before-truncate"}}],"action":"KPROBE_ACTION_SIGKILL","policy_name":"haldir-canary-sigkill"},"cluster_name":"prod-us"}"#;
+    let event2 = r#"{"process_kprobe":{"process":{"pod":{"namespace":"prod","name":"pod-after-trunc"}},"function_name":"security_file_open","args":[{"file_arg":{"path":"/etc/haldir-canary/after"}}],"action":"KPROBE_ACTION_SIGKILL","policy_name":"haldir-canary-sigkill"},"cluster_name":"prod-us"}"#;
+
+    tokio::fs::write(&log_path, format!("{event1}\n"))
+        .await
+        .expect("write initial");
+
+    let ban_table = Arc::new(BanTable::new(Vec::new()));
+    let sink = CorePipelineSink::with_clock(
+        enforcing_policy(),
+        Arc::clone(&ban_table),
+        store.clone(),
+        Arc::new(|| NOW_MS),
+    );
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let tail_path = log_path.clone();
+    let cfg = filter_cfg();
+    let handle = tokio::spawn(async move {
+        JsonStreamIngestor::tail_file_with_interval(
+            tail_path,
+            &cfg,
+            &sink,
+            Duration::from_millis(20),
+            shutdown_rx,
+        )
+        .await
+    });
+
+    wait_for_outbox_len(&store, 1).await;
+
+    // Copy-truncate in place to a smaller file size.
+    tokio::fs::write(&log_path, format!("{event2}\n"))
+        .await
+        .expect("truncate and rewrite");
+
+    wait_for_outbox_len(&store, 2).await;
+
+    let _ = shutdown_tx.send(true);
+    let stats = handle.await.expect("join tail").expect("tail ok");
+    assert_eq!(stats.observations_emitted, 2);
+    assert_eq!(stats.parse_errors, 0);
     store.close_async().await.expect("close sqlite");
 }

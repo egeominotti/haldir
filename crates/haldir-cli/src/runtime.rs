@@ -101,9 +101,7 @@ impl HaldirRuntime {
         let now_ms = now_unix_ms();
         let active_cmds = store.list_active_delivered_enforcements_async(now_ms).await?;
         let rehydrated_count = active_cmds.len();
-        for cmd in &active_cmds {
-            ban_table.apply(cmd, now_ms);
-        }
+        ban_table.apply_batch(&active_cmds, now_ms);
 
         let metrics_renderer = build_metrics_renderer(cfg.observability.metrics_enabled && opts.install_metrics);
         if metrics_renderer.is_some() {

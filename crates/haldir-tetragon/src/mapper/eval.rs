@@ -16,39 +16,61 @@ pub(super) enum NormalizedArg<'a> {
     Sock { daddr: &'a str },
 }
 
-pub(super) struct NormalizedProbe<'a> {
+#[derive(Default)]
+pub(super) struct BorrowedForensics<'a> {
+    pub(super) binary: &'a str,
+    pub(super) pid: Option<u32>,
+    pub(super) uid: Option<u32>,
+}
+
+impl BorrowedForensics<'_> {
+    fn into_owned(self) -> ProcessForensics {
+        ProcessForensics {
+            binary: (!self.binary.is_empty()).then(|| self.binary.to_owned()),
+            pid: self.pid,
+            uid: self.uid,
+        }
+    }
+}
+
+pub(super) struct ProbeContext<'a> {
     pub(super) cluster_name: &'a str,
     pub(super) node_name: &'a str,
     pub(super) pod: Option<NormalizedPod<'a>>,
-    pub(super) forensics: ProcessForensics,
+    pub(super) forensics: BorrowedForensics<'a>,
     pub(super) function_name: &'a str,
     pub(super) policy_name: &'a str,
     pub(super) default_rule: &'static str,
     pub(super) has_enforcing_action: bool,
-    pub(super) args: Vec<NormalizedArg<'a>>,
-    pub(super) return_arg: Option<NormalizedArg<'a>>,
 }
 
 pub(super) fn is_enforcing_action_code(code: i32) -> bool {
     code == pb::KprobeAction::Sigkill as i32 || code == pb::KprobeAction::Override as i32
 }
 
-pub(super) fn evaluate_probe(
-    probe: NormalizedProbe<'_>,
+pub(super) fn evaluate_probe<'a, I>(
+    ctx: ProbeContext<'a>,
+    args: I,
+    return_arg: Option<NormalizedArg<'a>>,
     cfg: &TetragonFilterConfig,
-) -> Option<MappedTetragonEvent> {
-    let policy_match = !probe.policy_name.is_empty()
+) -> Option<MappedTetragonEvent>
+where
+    I: Iterator<Item = NormalizedArg<'a>> + Clone,
+{
+    let policy_match = ctx.has_enforcing_action
+        && !ctx.policy_name.is_empty()
         && cfg
             .sigkill_policies
             .iter()
-            .any(|policy| policy == probe.policy_name);
+            .any(|policy| policy == ctx.policy_name);
 
-    let path_match = probe.args.iter().any(|arg| match arg {
-        NormalizedArg::Path(path) => matches_any_prefix(path, &cfg.canary_path_prefixes),
-        NormalizedArg::Sock { .. } => false,
-    });
+    let path_match = !cfg.canary_path_prefixes.is_empty()
+        && args.clone().any(|arg| match arg {
+            NormalizedArg::Path(path) => matches_any_prefix(path, &cfg.canary_path_prefixes),
+            NormalizedArg::Sock { .. } => false,
+        });
 
-    if !path_match && !(policy_match && probe.has_enforcing_action) {
+    if !path_match && !policy_match {
         return None;
     }
 
@@ -56,25 +78,19 @@ pub(super) fn evaluate_probe(
     let remote_ip = if path_match {
         None
     } else {
-        probe
-            .args
-            .iter()
-            .chain(probe.return_arg.iter())
-            .find_map(|arg| match arg {
-                NormalizedArg::Sock { daddr } => {
-                    extract_remote_peer_ip(probe.function_name, daddr)
-                }
-                NormalizedArg::Path(_) => None,
-            })
+        args.chain(return_arg).find_map(|arg| match arg {
+            NormalizedArg::Sock { daddr } => extract_remote_peer_ip(ctx.function_name, daddr),
+            NormalizedArg::Path(_) => None,
+        })
     };
 
-    let workload = build_workload(probe.cluster_name, probe.node_name, probe.pod);
-    let rule = if !probe.policy_name.is_empty() {
-        probe.policy_name.to_owned()
-    } else if !probe.function_name.is_empty() {
-        probe.function_name.to_owned()
+    let workload = build_workload(ctx.cluster_name, ctx.node_name, ctx.pod);
+    let rule = if !ctx.policy_name.is_empty() {
+        ctx.policy_name.to_owned()
+    } else if !ctx.function_name.is_empty() {
+        ctx.function_name.to_owned()
     } else {
-        probe.default_rule.to_owned()
+        ctx.default_rule.to_owned()
     };
 
     Some(MappedTetragonEvent {
@@ -83,7 +99,7 @@ pub(super) fn evaluate_probe(
             remote_ip,
             rule,
         },
-        forensics: probe.forensics,
+        forensics: ctx.forensics.into_owned(),
     })
 }
 
@@ -126,10 +142,18 @@ fn matches_any_prefix(path: &str, prefixes: &[String]) -> bool {
     })
 }
 
+fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 fn extract_remote_peer_ip(function_name: &str, daddr: &str) -> Option<IpAddr> {
-    let lower = function_name.to_ascii_lowercase();
     // Never treat local bind/listen socket addresses as external peer IPs.
-    if lower.contains("bind") || lower.contains("listen") {
+    if contains_ascii_ignore_case(function_name, b"bind")
+        || contains_ascii_ignore_case(function_name, b"listen")
+    {
         return None;
     }
 

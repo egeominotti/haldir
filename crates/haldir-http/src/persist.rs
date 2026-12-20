@@ -45,7 +45,6 @@ pub(crate) fn evaluate_and_apply(
     for effect in &effects {
         match effect {
             CoreEffect::EnqueueEnforcement(cmd) => {
-                state.ban_table.apply(cmd, now_ms);
                 cmds.push(cmd.clone());
             }
             CoreEffect::EmitAudit(audit) => {
@@ -54,6 +53,9 @@ pub(crate) fn evaluate_and_apply(
             }
             _ => {}
         }
+    }
+    if !cmds.is_empty() {
+        state.ban_table.apply_batch(&cmds, now_ms);
     }
 
     if let (Some(store), Some(canary), Some(audit)) =
@@ -102,8 +104,11 @@ pub(crate) fn evaluate_and_apply(
 }
 
 pub(crate) fn deterministic_canary_id(node_secret: &[u8; 32], domain: &str, name: &str) -> CanaryId {
-    let input = format!("{domain}:{name}");
-    let digest = blake3::keyed_hash(node_secret, input.as_bytes());
+    let mut hasher = blake3::Hasher::new_keyed(node_secret);
+    hasher.update(domain.as_bytes());
+    hasher.update(b":");
+    hasher.update(name.as_bytes());
+    let digest = hasher.finalize();
     let mut id = [0u8; 8];
     id.copy_from_slice(&digest.as_bytes()[..8]);
     CanaryId(id)
@@ -138,9 +143,7 @@ pub(crate) async fn record_direct_enforcement_durable(
             .record_trip_and_enqueue_atomic_async(&trip, &cmds, &audit)
             .await?;
     }
-    for cmd in &cmds {
-        state.ban_table.apply(cmd, now_ms);
-    }
+    state.ban_table.apply_batch(&cmds, now_ms);
     emit_audit_log(&audit);
     Ok(())
 }

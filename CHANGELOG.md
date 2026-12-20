@@ -5,6 +5,30 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-20
+
+### Performance
+
+Verified BEFORE vs AFTER inside an isolated Proxmox KVM Linux VM (AMD Ryzen 9 9950X `--cpu host --balloon 0`, ASLR disabled, core-pinned) across all 5 profiling pillars (`-71.7%` `callgrind` CPU instructions, `-87.8%` `heaptrack` heap allocations, `-55.1%` vPMU hardware cycles, `-20.6%` live HTTP daemon CPU cycles, `-11.4%` RSS, `-16.6%` stripped release binary size):
+
+- **Zero-Alloc Hot Path & SIMD Teddy Prefilter (`haldir-core`)**:
+  - Added `FAST_PREFILTER_AC` (`LeftmostFirst`, `prefilter(true)`, 51 patterns `<= 64` activating AVX2/NEON `Teddy` SIMD), stack `[u8; 512]` ASCII normalization (`normalize_bounded_ascii_buf`), and single-pass URI normalization — cutting clean `detect_exploit_with_source` latency by **73.1%** (`1,552.9 -> 417.8 ns/op`, `3.72x` faster) and eliminating **100%** of its `200,000` heap allocations.
+  - Short-circuited empty static canary kinds (`static_kind_counts`), deduplicated cookie hashing and stateless token base64 decoding, and added zero-alloc iterator scanning (`scan_http_headers_and_uri_iter`) — cutting clean `CanaryEngine` scan latency by **80.7%** (`721.7 -> 139.3 ns/op`, `5.18x` faster).
+  - Added zero-alloc `normalize_path_cow` (`8.5 ns/op` on trailing-slash paths, `6.09x` faster than allocating `normalize_path`), single-pass stack `[&str; 64]` `compute_http_fingerprint` (**-42.3%**, `641.9 -> 370.2 ns/op`), zero-alloc `validate_ja4_trusted`, and reduced `PassiveOnlySanitizer` intermediate allocations (**-12.8%**).
+- **O(N) BanTable Batch Rehydration & Zero-Alloc XDP Planning (`haldir-enforce`, `haldir-cli`)**:
+  - Added `BanTable::apply_batch` (single `ArcSwap` publish instead of `O(N²)` per-entry `Arc::make_mut` cloning) — cutting 2,000-entry startup rehydration by **92.6%** (`1,708.5 -> 126.1 µs`, `13.55x` faster).
+  - Added lazy credential hashing (`BanTable::check_with_credential_fn`), zero-alloc workload lookups, and zero-alloc `plan_xdp_update`.
+- **SQLite WAL Cached Statements & Pre-Filtered Active Reads (`haldir-storage`)**:
+  - Switched hot queries to `prepare_cached`, zero-copy `ValueRef` readers, SQL+Rust expiry pre-filtering before JSON deserialization, and aggregated `op_count_rows` — cutting `count_rows + list_active_enforcements` latency by **59.6%** (`148.2 -> 59.8 µs`, `2.48x` faster) and heap allocations by **90.0%** (`42,000 -> 4,200`).
+- **Cached Web Bait, Zero-Clone Inline Proxy & Streaming Tarpit (`haldir-http`, `haldir-tetragon`)**:
+  - Cached deterministic web canary bait in `ArcSwap<CachedWebBait>` (refreshed atomically on `SIGHUP`), moved `HeaderMap` in-place into upstream `reqwest::Request` without cloning, used zero-copy `Bytes::slice` in tarpit chunk streaming, and eliminated allocations on ignored Cilium Tetragon gRPC/JSON events (`tetragon_proto_ignored_kprobe` **-61.3%**, `18.5 -> 7.1 ns/op`).
+- **Release Binary Shrink (`Cargo.toml`, workspace manifests)**:
+  - Enabled `lto = "fat"` + `panic = "abort"` in `[profile.release]` and pruned unused crate features (`axum` default features, `reqwest/json`, `haldir-http` `rand_chacha` & `tls12`) — shrinking stripped release binary size by **16.6%** (`20.43 -> 17.03 MiB`) and live HTTP RSS by **11.4%** (`17.05 -> 15.11 MiB`).
+
+### Added
+
+- **Proxmox KVM Function-Level Profiling Sandbox & Skill (`scripts/profile-proxmox.sh`, `crates/haldir-sim/examples/profile_harness.rs`, `crates/haldir-tetragon/examples/profile_tetragon.rs`, `.agents/skills/haldir-proxmox-profiling/SKILL.md`, `AGENTS.md`, `CLAUDE.md`)**: Automated ephemeral KVM profiling harness (`--cpu host --balloon 0`, vPMU `perf`, `valgrind --tool=callgrind`, `heaptrack`, live HTTP load + PID `perf`, `--compare` diffing, automatic `--purge` cleanup) plus `[profile.profiling]` in `Cargo.toml`.
+
 ## [0.2.1] - 2026-12-20
 
 ### Added

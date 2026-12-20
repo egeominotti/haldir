@@ -36,11 +36,19 @@ pub(super) async fn execute_chat_request(
         },
     };
 
+    let body_bytes = match serde_json::to_vec(&payload) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            guard.record_failure();
+            return Err(LlmError::Transport(err.to_string()));
+        }
+    };
+
     let mut req_builder = client
         .post(&backend.endpoint_url)
         .header(CONTENT_TYPE, "application/json")
         .timeout(backend.timeout)
-        .json(&payload);
+        .body(body_bytes);
 
     if let Some(ref key) = backend.api_key {
         req_builder = req_builder.header(AUTHORIZATION, format!("Bearer {key}"));

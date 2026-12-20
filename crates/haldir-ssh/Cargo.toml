@@ -26,6 +26,6 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", 
 tracing = { workspace = true }
 
 [dev-dependencies]
-axum = { workspace = true }
+axum = { workspace = true, features = ["http1", "json", "tokio"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

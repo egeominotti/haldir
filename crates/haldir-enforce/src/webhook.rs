@@ -114,7 +114,7 @@ impl WebhookEnforcer {
             ));
         }
 
-        // `reqwest` is compiled with `default-features = false, features = ["rustls", "json"]`,
+        // `reqwest` is compiled with `default-features = false, features = ["rustls"]`,
         // negotiating `aws-lc-rs` (with hybrid PQ `X25519MLKEM768`) by default.
         let client = reqwest::Client::builder()
             .redirect(Policy::none())

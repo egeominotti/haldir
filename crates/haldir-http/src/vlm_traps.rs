@@ -109,9 +109,12 @@ pub(crate) async fn handle_verify_post(
     });
     let policy = state.policy();
     let ctx = resolve_request_context(peer, "POST", &headers, &state);
-    let cred_hash = extract_credential_hash(&headers);
     if matches!(
-        state.ban_table.check(&ctx.actor_key, cred_hash, now_unix_ms()),
+        state.ban_table.check_with_credential_fn(
+            &ctx.actor_key,
+            || extract_credential_hash(&headers),
+            now_unix_ms(),
+        ),
         BanVerdict::Drop
     ) && policy.blocked_ai_sink == BlockedAiSink::Drop
     {

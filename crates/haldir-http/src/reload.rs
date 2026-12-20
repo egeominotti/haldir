@@ -5,7 +5,7 @@ use arc_swap::ArcSwap;
 use haldir_core::{CanaryEngine, CognitiveTarpit, DeploymentMode, HaldirConfig};
 
 use crate::standalone::register_standalone_env_canary;
-use crate::state::{HttpError, HttpState};
+use crate::state::{CachedWebBait, HttpError, HttpState};
 use crate::waf_bridge::register_exploit_trap_aws_canaries;
 
 /// Summary of non-hot-reloadable HTTP/listener settings that changed during a reload.
@@ -27,6 +27,7 @@ impl ReloadDiff {
 pub struct HttpReloadHandle {
     policy: Arc<ArcSwap<HaldirConfig>>,
     canary_engine: Arc<ArcSwap<CanaryEngine>>,
+    cached_web_bait: Arc<ArcSwap<CachedWebBait>>,
     tarpit: Arc<ArcSwap<CognitiveTarpit>>,
     ingest_secret: Arc<ArcSwap<Option<Vec<u8>>>>,
     node_secret: [u8; 32],
@@ -48,6 +49,7 @@ impl HttpReloadHandle {
         Self {
             policy: Arc::clone(&state.policy),
             canary_engine: Arc::clone(&state.canary_engine),
+            cached_web_bait: Arc::clone(&state.cached_web_bait),
             tarpit: Arc::clone(&state.tarpit),
             ingest_secret: Arc::clone(&state.ingest_secret),
             node_secret: state.node_secret,
@@ -83,6 +85,7 @@ impl HttpReloadHandle {
             register_exploit_trap_aws_canaries(&mut canary_engine, &self.node_secret);
         }
 
+        let new_web_bait = CachedWebBait::new(&self.node_secret, &canary_engine);
         let new_tarpit = CognitiveTarpit::with_template(
             self.node_secret,
             new_policy.http.allowed_origin.clone(),
@@ -91,8 +94,9 @@ impl HttpReloadHandle {
         let prev = self.policy.load_full();
         let diff = compute_reload_diff(&prev, &new_policy);
 
-        // Publish updated canary/tarpit/secret snapshots before exposing the new policy.
+        // Publish updated canary/bait/tarpit/secret snapshots before exposing the new policy.
         self.canary_engine.store(Arc::new(canary_engine));
+        self.cached_web_bait.store(Arc::new(new_web_bait));
         self.tarpit.store(Arc::new(new_tarpit));
         self.ingest_secret.store(Arc::new(ingest_secret));
         self.policy.store(Arc::new(new_policy));

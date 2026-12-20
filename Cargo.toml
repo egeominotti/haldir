@@ -17,7 +17,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.98"
 license = "Apache-2.0"
@@ -28,7 +28,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.dependencies]
 tokio = "1.54"
-axum = "0.8"
+axum = { version = "0.8", default-features = false }
 hyper = "1.13"
 reqwest = { version = "0.13", default-features = false }
 rusqlite = "0.44"
@@ -59,6 +59,12 @@ tempfile = "3.27"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
+panic = "abort"
 strip = "symbols"
+
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = "none"

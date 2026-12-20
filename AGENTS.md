@@ -67,8 +67,17 @@ Read the relevant skill before non-trivial work:
 - `.agents/skills/haldir-formal-change/SKILL.md` — TLA+, Kani, and DST change workflow.
 - `.agents/skills/haldir-zero-mock-testing/SKILL.md` — Zero-mock real-I/O testing patterns.
 - `.agents/skills/haldir-security-audit/SKILL.md` — Passive-boundary, PQ-crypto, proxy spoofing, and allowlist audit checklist.
+- `.agents/skills/haldir-proxmox-profiling/SKILL.md` — Ephemeral Proxmox KVM profiling sandbox (`perf` vPMU, `callgrind`, `heaptrack`, micro-harness, live HTTP load) for verified BEFORE/AFTER function-level optimization.
 
-## 7. Mandatory Gate
+## 7. Profile-First Optimization Rule
+
+Never optimize blind, never estimate speedups from reading code, and never run Rust CPU/allocation profiling on macOS or live production servers:
+
+1. Measure a **BEFORE** baseline inside an ephemeral Proxmox KVM VM (`--cpu host --balloon 0`, ASLR off, core-pinned) via `bash scripts/profile-proxmox.sh --label before --keep-vm`.
+2. Optimize strictly proven hotspots without altering business logic, security invariants, or formal guarantees.
+3. Re-measure **AFTER** identically (`bash scripts/profile-proxmox.sh --label after --reuse-vm`), diff with `--compare`, and verify the ephemeral Proxmox VM is destroyed (`--purge`).
+
+## 8. Mandatory Gate
 
 Before claiming completion on any change, run:
 

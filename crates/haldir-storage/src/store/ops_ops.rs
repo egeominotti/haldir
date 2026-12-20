@@ -5,7 +5,7 @@ use haldir_core::{
 };
 use rusqlite::{Connection, TransactionBehavior, params};
 
-use super::codec::{i64_to_u64, u64_to_i64};
+use super::codec::{i64_to_u64, read_fixed_blob, read_json_col, u64_to_i64};
 use super::{DeadLetterRow, StorageError};
 
 pub(super) fn op_list_active_enforcements(
@@ -17,46 +17,44 @@ pub(super) fn op_list_active_enforcements(
         return Ok(Vec::new());
     }
 
+    let now_sql = i64::try_from(now_ms).unwrap_or(i64::MAX);
     let mut stmt = conn.prepare_cached(
         "SELECT idempotency_key, action_json, created_at_ms, ttl_secs
          FROM enforcement_outbox
          WHERE status IN ('pending', 'delivered')
+           AND (ttl_secs <= 0 OR created_at_ms < 0 OR created_at_ms + ttl_secs * 1000 > ?1)
          ORDER BY id DESC",
     )?;
-    let mut rows = stmt.query([])?;
+    let mut rows = stmt.query([now_sql])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         if out.len() >= limit {
             break;
         }
-        let key_bytes: Vec<u8> = row.get(0)?;
-        let idempotency_key = <[u8; 32]>::try_from(key_bytes.as_slice()).map_err(|_| {
-            StorageError::CorruptData {
-                table: "enforcement_outbox",
-                column: "idempotency_key",
-                reason: format!("expected 32 bytes, got {}", key_bytes.len()),
-            }
-        })?;
-        let action_json: String = row.get(1)?;
-        let action: EnforcementAction = serde_json::from_str(&action_json)?;
         let created_at_ms = i64_to_u64("enforcement_outbox", "created_at_ms", row.get(2)?)?;
         let ttl_secs = i64_to_u64("enforcement_outbox", "ttl_secs", row.get(3)?)?;
-        let non_expiring = ttl_secs == 0
-            && matches!(
+        let time_active = now_ms < created_at_ms.saturating_add(ttl_secs.saturating_mul(1_000));
+        if ttl_secs > 0 && !time_active {
+            continue;
+        }
+        let action: EnforcementAction = read_json_col(row, 1)?;
+        let active = time_active
+            || matches!(
                 action,
                 EnforcementAction::RevokeCredential { .. }
                     | EnforcementAction::IsolateWorkload { .. }
             );
-        let active = non_expiring
-            || now_ms < created_at_ms.saturating_add(ttl_secs.saturating_mul(1_000));
-        if active {
-            out.push(EnforcementCommand {
-                idempotency_key,
-                action,
-                created_at_ms,
-                ttl_secs,
-            });
+        if !active {
+            continue;
         }
+        let idempotency_key =
+            read_fixed_blob::<32>(row, 0, "enforcement_outbox", "idempotency_key")?;
+        out.push(EnforcementCommand {
+            idempotency_key,
+            action,
+            created_at_ms,
+            ttl_secs,
+        });
     }
     out.reverse();
     Ok(out)
@@ -76,8 +74,7 @@ pub(super) fn op_unban_ip(conn: &mut Connection, ip: IpAddr) -> Result<usize, St
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
-            let action_json: String = row.get(1)?;
-            let action: EnforcementAction = serde_json::from_str(&action_json)?;
+            let action: EnforcementAction = read_json_col(row, 1)?;
             if action_targets_ip(&action, canon) {
                 ids_to_delete.push(id);
             }
@@ -102,8 +99,7 @@ pub(super) fn op_unban_ip(conn: &mut Connection, ip: IpAddr) -> Result<usize, St
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let actor_key: String = row.get(0)?;
-            let state_json: String = row.get(1)?;
-            let mut actor: ActorState = serde_json::from_str(&state_json)?;
+            let mut actor: ActorState = read_json_col(row, 1)?;
             if actor_key_targets_ip(&actor.key, canon) {
                 actor.containment = ContainmentState::PassThrough;
                 actor.expires_at_ms = 0;
@@ -172,15 +168,15 @@ pub(super) fn op_requeue_dead_letter_outbox(
     now_ms: u64,
 ) -> Result<usize, StorageError> {
     let now_i64 = u64_to_i64("enforcement_outbox.next_attempt_ms", now_ms)?;
-    let updated = conn.execute(
+    let mut stmt = conn.prepare_cached(
         "UPDATE enforcement_outbox
          SET status = 'pending',
              attempts = 0,
              next_attempt_ms = ?1,
              last_error = NULL
          WHERE status = 'dead_letter'",
-        [now_i64],
     )?;
+    let updated = stmt.execute([now_i64])?;
     Ok(updated)
 }
 

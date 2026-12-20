@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr};
 
 use axum::Router;
@@ -6,16 +7,16 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use haldir_core::{
-    ActorKey, CanaryMatch, CanonicalError, CoreEffect, Observation, normalize_path,
+    ActorKey, CanaryMatch, CanonicalError, CoreEffect, Observation, normalize_path_cow,
 };
 use haldir_enforce::BanVerdict;
 use tracing::warn;
 
 use crate::admin_ops::{handle_healthz, handle_readyz, mount_control_admin_routes};
 use crate::context::{
-    extract_credential_hash, extract_scan_headers, resolve_request_context, split_uri_path_query,
+    extract_credential_hash, resolve_request_context, scan_headers_iter, split_uri_path_query,
 };
-use crate::discovery_bait::{HEADER_API_SCHEMA_REF, mint_web_bait_parts};
+use crate::discovery_bait::HEADER_API_SCHEMA_REF;
 use crate::persist::{evaluate_and_apply, now_unix_ms};
 use crate::state::{HttpState, PeerInfo};
 use crate::waf_bridge::{detect_exploit_in_headers, exploit_trap_canary_match};
@@ -82,12 +83,15 @@ fn evaluate_check(
     headers: &HeaderMap,
 ) -> Result<Response, &'static str> {
     let ctx = resolve_request_context(peer, method.as_str(), headers, state);
-    let cred_hash = extract_credential_hash(headers);
     let now_ms = now_unix_ms();
     let tarpit_status = parse_tarpit_status(uri.query());
 
     // Hot path: lock-free BanTable check first (zero SQLite writes, zero LLM calls).
-    match state.ban_table.check(&ctx.actor_key, cred_hash, now_ms) {
+    match state.ban_table.check_with_credential_fn(
+        &ctx.actor_key,
+        || extract_credential_hash(headers),
+        now_ms,
+    ) {
         BanVerdict::Drop => {
             metrics::counter!("haldir_check_decisions_total", "decision" => "block").increment(1);
             return Ok(block_response());
@@ -115,19 +119,19 @@ fn evaluate_check(
         suffix_uri.unwrap_or_else(|| uri.path_and_query().map_or("/", |pq| pq.as_str()))
     };
     let (raw_path, query) = split_uri_path_query(raw_uri);
-    let scan_headers = extract_scan_headers(headers);
-    let (canonical, path_invalid) = match normalize_path(raw_path) {
+    let (canonical, path_invalid) = match normalize_path_cow(raw_path) {
         Ok(canonical) => (canonical, false),
         Err(CanonicalError::NullByte) => {
             return Ok((StatusCode::BAD_REQUEST, "invalid path").into_response());
         }
-        Err(_) => (normalize_path("/").map_err(|_| "invalid_path")?, true),
+        Err(_) => (Cow::Borrowed("/"), true),
     };
 
-    if let Some(canary_match) = state
-        .canary_engine()
-        .scan_http_headers_and_uri(&canonical, query, &scan_headers)
-    {
+    if let Some(canary_match) = state.canary_engine().scan_http_headers_and_uri_iter(
+        &canonical,
+        query,
+        scan_headers_iter(headers),
+    ) {
         return Ok(decision_from_canary(
             state,
             ctx.actor_key,
@@ -222,11 +226,10 @@ fn parse_tarpit_status(query: Option<&str>) -> StatusCode {
 
 fn allow_response_with_bait(state: &HttpState, attach_bait: bool) -> Response {
     let mut resp = allow_response();
-    if attach_bait {
-        let (_token, audit_path, _comment) = mint_web_bait_parts(state);
-        if let Ok(hv) = HeaderValue::from_str(&audit_path) {
-            resp.headers_mut().insert(HEADER_API_SCHEMA_REF, hv);
-        }
+    if attach_bait
+        && let Some(hv) = &state.cached_web_bait().schema_ref_header
+    {
+        resp.headers_mut().insert(HEADER_API_SCHEMA_REF, hv.clone());
     }
     resp
 }

@@ -13,7 +13,7 @@ use haldir_core::{
 use haldir_enforce::BanVerdict;
 
 use crate::context::{
-    extract_credential_hash, extract_scan_headers, resolve_fingerprint_hex, resolve_request_context,
+    extract_credential_hash, resolve_fingerprint_hex, resolve_request_context, scan_headers_iter,
 };
 use crate::discovery_bait::{DiscoverySurface, build_synthetic_discovery_response};
 use crate::mcp::{
@@ -196,11 +196,11 @@ async fn handle_standalone_fallback(
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid path").into_response(),
     };
 
-    let scan_headers = extract_scan_headers(&headers);
-    if let Some(canary_match) = state
-        .canary_engine()
-        .scan_http_headers_and_uri(&canonical, uri.query(), &scan_headers)
-    {
+    if let Some(canary_match) = state.canary_engine().scan_http_headers_and_uri_iter(
+        canonical.as_str(),
+        uri.query(),
+        scan_headers_iter(&headers),
+    ) {
         evaluate_and_apply(
             &state,
             ctx.actor_key.clone(),
@@ -211,7 +211,7 @@ async fn handle_standalone_fallback(
         return resp;
     }
 
-    let session_id = resolve_fingerprint_hex(&ctx, method.as_str(), &headers, &state);
+    let session_id = resolve_fingerprint_hex(&ctx, method.as_str(), &headers);
     serve_tarpit_node(&state, &session_id, &canonical, accepts_json(&headers))
 }
 
@@ -223,8 +223,11 @@ fn guard_or_ctx(
     headers: &HeaderMap,
 ) -> Result<RequestContext, Response> {
     let ctx = resolve_request_context(resolve_peer(peer_ext), method.as_str(), headers, state);
-    let cred_hash = extract_credential_hash(headers);
-    match state.ban_table.check(&ctx.actor_key, cred_hash, now_unix_ms()) {
+    match state.ban_table.check_with_credential_fn(
+        &ctx.actor_key,
+        || extract_credential_hash(headers),
+        now_unix_ms(),
+    ) {
         BanVerdict::Drop => Err((StatusCode::FORBIDDEN, "forbidden").into_response()),
         BanVerdict::Tarpit => {
             if let Some(resp) = maybe_render_tarpitted_exploit_decoy(state, &ctx, uri, headers) {
@@ -233,7 +236,7 @@ fn guard_or_ctx(
             let Ok(canonical) = normalize_path(uri.path()).or_else(|_| normalize_path("/")) else {
                 return Err((StatusCode::FORBIDDEN, "forbidden").into_response());
             };
-            let session_id = resolve_fingerprint_hex(&ctx, method.as_str(), headers, state);
+            let session_id = resolve_fingerprint_hex(&ctx, method.as_str(), headers);
             Err(serve_tarpit_node(state, &session_id, &canonical, accepts_json(headers)))
         }
         BanVerdict::Allow => Ok(ctx),

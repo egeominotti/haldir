@@ -640,6 +640,90 @@ fn test_serde_roundtrip_and_keyring_debug_redacted() {
     assert_eq!(serde_json::from_str::<CanaryMatch>(&cm_json).unwrap(), cm);
 }
 
+#[test]
+fn test_scan_http_headers_and_uri_iter_and_static_kind_counts() {
+    let bearer_id = CanaryId([0x44, 0, 0, 0, 0, 0, 0, 1]);
+    let api_id = CanaryId([0x44, 0, 0, 0, 0, 0, 0, 2]);
+    let sem_id = CanaryId([0x44, 0, 0, 0, 0, 0, 0, 3]);
+    let mut engine = CanaryEngine::new(KeyRing::new(1, secret(61), Vec::new()), Vec::new());
+
+    // No static canaries registered yet -> clean cookie scan returns None.
+    assert_eq!(
+        engine.scan_http_headers_and_uri_iter(
+            "/api/v1/items",
+            Some("k=normal"),
+            [("cookie", "a=static_bearer_val; b=static_api_val")],
+        ),
+        None
+    );
+
+    engine.register_static(RegisteredCanary {
+        id: bearer_id,
+        kind: CanaryKind::BearerToken,
+        token: "static_bearer_val".to_owned(),
+        secret: None,
+        scope: "http".to_owned(),
+        revoked: false,
+        created_at_ms: 1,
+    });
+    engine.register_static(RegisteredCanary {
+        id: api_id,
+        kind: CanaryKind::ApiKey,
+        token: "static_api_val".to_owned(),
+        secret: None,
+        scope: "http".to_owned(),
+        revoked: false,
+        created_at_ms: 2,
+    });
+
+    // Both static BearerToken and ApiKey active in cookies (single-hash lookup path).
+    let m_bearer = engine
+        .scan_http_headers_and_uri_iter(
+            "/api/v1/items",
+            None,
+            [("Cookie", "k=static_bearer_val")],
+        )
+        .expect("static bearer cookie matches");
+    assert_eq!(m_bearer.canary_id, bearer_id);
+    assert_eq!(m_bearer.kind, CanaryKind::BearerToken);
+
+    let m_api = engine
+        .scan_http_headers_and_uri_iter("/api/v1/items", None, [("Cookie", "k=static_api_val")])
+        .expect("static api_key cookie matches");
+    assert_eq!(m_api.canary_id, api_id);
+    assert_eq!(m_api.kind, CanaryKind::ApiKey);
+
+    // Revoking drops static count to 0; stateless semantic nonce fallback still fires.
+    let nonce = engine.mint_stateless(
+        CanaryKind::SemanticNonce,
+        sem_id,
+        DEFAULT_HTTP_SEMANTIC_SCOPE,
+    );
+    assert!(engine.revoke(bearer_id));
+    assert!(engine.revoke(api_id));
+    let cookie_val = format!("b=static_api_val; s={nonce}");
+    let m_sem = engine
+        .scan_http_headers_and_uri_iter("/api/v1/items", None, [("cookie", cookie_val.as_str())])
+        .expect("semantic fallback still works after static revocation");
+    assert_eq!(m_sem.canary_id, sem_id);
+    assert_eq!(m_sem.kind, CanaryKind::SemanticNonce);
+
+    // Re-registering reactivates static kind count.
+    engine.register_static(RegisteredCanary {
+        id: api_id,
+        kind: CanaryKind::ApiKey,
+        token: "static_api_val".to_owned(),
+        secret: None,
+        scope: "http".to_owned(),
+        revoked: false,
+        created_at_ms: 3,
+    });
+    let m_api_again = engine
+        .scan_http_headers_and_uri_iter("/api/v1/items", None, [("x-api-key", "static_api_val")])
+        .expect("re-registered static api_key matches");
+    assert_eq!(m_api_again.canary_id, api_id);
+}
+
 proptest! {
     #[test]
     fn prop_forged_strings_never_verify_without_keyring(

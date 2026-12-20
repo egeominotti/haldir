@@ -888,3 +888,97 @@ fn test_list_and_requeue_dead_letter_outbox() {
     }
     store.close().expect("close store");
 }
+
+#[test]
+fn test_count_rows_empty_db_and_active_enforcement_expiry_filtering() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("expiry_and_counts.sqlite");
+    let store = SqliteStore::open(&db_path).expect("open store");
+
+    // Brand-new empty store must return zero counts (no NULL SUM errors).
+    let empty_counts = store.count_rows().expect("empty counts");
+    assert_eq!(empty_counts.actors, 0);
+    assert_eq!(empty_counts.canaries_total, 0);
+    assert_eq!(empty_counts.canaries_active, 0);
+    assert_eq!(empty_counts.outbox_pending, 0);
+    assert_eq!(empty_counts.outbox_delivered, 0);
+    assert_eq!(empty_counts.outbox_dead_letter, 0);
+
+    let ip_expired = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+    let ip_active = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
+    let now_ms = 100_000u64;
+
+    let (t_exp, c_exp, a_exp) = sample_trip_and_audit(ip_expired, CanaryId([1; 8]), 10_000, 1, 60);
+    let (t_act, c_act, a_act) = sample_trip_and_audit(ip_active, CanaryId([2; 8]), 80_000, 2, 60);
+    let revoke_action = EnforcementAction::RevokeCredential {
+        canary_id: CanaryId([3; 8]),
+        token_hash: [0x55; 32],
+    };
+    let c_rev = EnforcementCommand::new(revoke_action.clone(), Some(CanaryId([3; 8])), 3, 10_000, 0);
+    let t_rev = CanaryTripRecord {
+        timestamp_ms: 10_000,
+        actor: ActorKey::Ip(ip_active),
+        canary_id: CanaryId([3; 8]),
+        kind: CanaryKind::BearerToken,
+        token_hash: [0x55; 32],
+        source: "authorization".to_owned(),
+        action: revoke_action.clone(),
+        shadow_mode: false,
+    };
+    let a_rev = AuditRecord {
+        timestamp_ms: 10_000,
+        actor: ActorKey::Ip(ip_active),
+        actor_class: ActorClass::Scanner,
+        containment: ContainmentState::Blocked,
+        offense_count: 1,
+        canary_id: Some(CanaryId([3; 8])),
+        canary_kind: Some(CanaryKind::BearerToken),
+        action: Some(revoke_action),
+        decision: "deny_blocked".to_owned(),
+        shadow_mode: false,
+        reason: "revoked_cred".to_owned(),
+    };
+
+    store
+        .record_trip_and_enqueue_atomic(&t_exp, &[c_exp], &a_exp)
+        .expect("enqueue expired");
+    store
+        .record_trip_and_enqueue_atomic(&t_act, &[c_act], &a_act)
+        .expect("enqueue active");
+    store
+        .record_trip_and_enqueue_atomic(&t_rev, &[c_rev], &a_rev)
+        .expect("enqueue non-expiring revoke");
+
+    let claimed = store.claim_pending_outbox(now_ms, 10).expect("claim");
+    assert_eq!(claimed.len(), 3);
+    for row in &claimed {
+        store.ack_outbox(row.id).expect("ack");
+    }
+
+    let delivered = store
+        .list_active_delivered_enforcements(now_ms)
+        .expect("list active delivered");
+    assert_eq!(delivered.len(), 2);
+    assert!(matches!(delivered[0].action, EnforcementAction::DropIp { ip, .. } if ip == ip_active));
+    assert!(matches!(
+        delivered[1].action,
+        EnforcementAction::RevokeCredential { .. }
+    ));
+
+    let active = store
+        .list_active_enforcements(now_ms, 10)
+        .expect("list active");
+    assert_eq!(active, delivered);
+
+    // Extreme u64::MAX timestamp (> i64::MAX) must still return non-expiring RevokeCredential.
+    let extreme = store
+        .list_active_enforcements(u64::MAX, 10)
+        .expect("extreme now_ms");
+    assert_eq!(extreme.len(), 1);
+    assert!(matches!(
+        extreme[0].action,
+        EnforcementAction::RevokeCredential { .. }
+    ));
+
+    store.close().expect("close store");
+}

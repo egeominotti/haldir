@@ -4,14 +4,14 @@ use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::{HeaderMap, HeaderName};
 use haldir_core::{
     ActorKey, DeploymentMode, canonical_ip, compute_http_fingerprint, resolve_client_ip,
-    resolve_ja4,
+    validate_ja4_trusted,
 };
 
 use crate::persist::sha256_bytes;
 use crate::state::{HttpState, PeerInfo, RequestContext};
 
 const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
-const SCAN_HEADERS: [HeaderName; 3] = [AUTHORIZATION, X_API_KEY, COOKIE];
+static SCAN_HEADERS: [HeaderName; 3] = [AUTHORIZATION, X_API_KEY, COOKIE];
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 pub(crate) fn is_trusted_peer(peer_ip: IpAddr, state: &HttpState) -> bool {
@@ -68,13 +68,7 @@ pub(crate) fn resolve_request_context(
             DeploymentMode::Inline | DeploymentMode::ForwardAuth
         )
     {
-        let fp = compute_http_fingerprint_lazy(
-            effective_peer,
-            effective_peer_trusted,
-            method,
-            headers,
-            &policy.trusted_proxies,
-        );
+        let fp = compute_http_fingerprint_lazy(effective_peer_trusted, method, headers);
         (
             ActorKey::Session {
                 ip: client_ip,
@@ -88,7 +82,6 @@ pub(crate) fn resolve_request_context(
 
     RequestContext {
         client_ip,
-        effective_peer,
         effective_peer_trusted,
         trusted_peer,
         actor_key,
@@ -97,40 +90,49 @@ pub(crate) fn resolve_request_context(
 }
 
 fn compute_http_fingerprint_lazy(
-    effective_peer: IpAddr,
     effective_peer_trusted: bool,
     method: &str,
     headers: &HeaderMap,
-    trusted_proxies: &[ipnet::IpNet],
 ) -> [u8; 16] {
     let ua = headers.get("user-agent").and_then(|v| v.to_str().ok());
     let ja4 = if effective_peer_trusted {
         headers
             .get("x-ja4")
             .and_then(|v| v.to_str().ok())
-            .and_then(|raw| resolve_ja4(effective_peer, Some(raw), trusted_proxies))
+            .and_then(validate_ja4_trusted)
     } else {
         None
     };
-    let header_names: Vec<&str> = headers.keys().map(|k| k.as_str()).collect();
-    compute_http_fingerprint(method, &header_names, ua, ja4.as_deref())
+    let mut stack_names = [""; 64];
+    let mut stack_len = 0usize;
+    let mut overflow: Option<Vec<&str>> = None;
+    for key in headers.keys() {
+        let name = key.as_str();
+        if let Some(vec) = overflow.as_mut() {
+            vec.push(name);
+        } else if let Some(slot) = stack_names.get_mut(stack_len) {
+            *slot = name;
+            stack_len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(headers.keys_len());
+            vec.extend_from_slice(&stack_names);
+            vec.push(name);
+            overflow = Some(vec);
+        }
+    }
+    let header_names: &[&str] = overflow
+        .as_deref()
+        .unwrap_or_else(|| stack_names.get(..stack_len).unwrap_or(&[]));
+    compute_http_fingerprint(method, header_names, ua, ja4)
 }
 
 pub(crate) fn resolve_fingerprint_hex(
     ctx: &RequestContext,
     method: &str,
     headers: &HeaderMap,
-    state: &HttpState,
 ) -> String {
     let fp = ctx.fingerprint.unwrap_or_else(|| {
-        let policy = state.policy();
-        compute_http_fingerprint_lazy(
-            ctx.effective_peer,
-            ctx.effective_peer_trusted,
-            method,
-            headers,
-            &policy.trusted_proxies,
-        )
+        compute_http_fingerprint_lazy(ctx.effective_peer_trusted, method, headers)
     });
     let mut out = [0u8; 32];
     for (idx, byte) in fp.iter().enumerate() {
@@ -140,16 +142,13 @@ pub(crate) fn resolve_fingerprint_hex(
     String::from_utf8(out.to_vec()).unwrap_or_default()
 }
 
-pub(crate) fn extract_scan_headers(headers: &HeaderMap) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for name in &SCAN_HEADERS {
-        for value in headers.get_all(name) {
-            if let Ok(val) = value.to_str() {
-                out.push((name.as_str().to_owned(), val.to_owned()));
-            }
-        }
-    }
-    out
+pub(crate) fn scan_headers_iter(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
+    SCAN_HEADERS.iter().flat_map(move |name| {
+        headers
+            .get_all(name)
+            .into_iter()
+            .filter_map(move |value| value.to_str().ok().map(|val| (name.as_str(), val)))
+    })
 }
 
 pub(crate) fn extract_credential_hash(headers: &HeaderMap) -> Option<[u8; 32]> {

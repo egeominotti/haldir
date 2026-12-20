@@ -8,6 +8,7 @@ mod crypto;
 #[cfg(kani)]
 mod kani_proofs;
 mod scan;
+mod scan_match;
 mod types;
 
 pub use types::{
@@ -23,6 +24,18 @@ use crypto::{
     compute_stateless_mac, hash_token,
 };
 
+const fn kind_index(kind: CanaryKind) -> usize {
+    match kind {
+        CanaryKind::Route => 0,
+        CanaryKind::BearerToken => 1,
+        CanaryKind::ApiKey => 2,
+        CanaryKind::AwsAccessKey => 3,
+        CanaryKind::SshPubKey => 4,
+        CanaryKind::SemanticNonce => 5,
+        CanaryKind::McpBaitTool => 6,
+    }
+}
+
 /// Pure Sans-IO hybrid cryptographic canary engine combining stateless HMAC tokens
 /// with a revocable in-memory registry for fixed-format artifacts (AWS `AKIA`, SSH fingerprints).
 #[derive(Debug, Clone)]
@@ -32,6 +45,9 @@ pub struct CanaryEngine {
     /// Active (non-revoked) `(kind, sha256(token))` index mapped to registration-ordered
     /// IDs so latest-wins lookup is O(1) and revoking a duplicate falls back cleanly.
     static_index: HashMap<(CanaryKind, [u8; 32]), Vec<CanaryId>>,
+    /// Active (non-revoked) static canary counts indexed by [`kind_index`] so hot-path
+    /// lookups skip SHA-256 hashing whenever no static canary of that kind is registered.
+    static_kind_counts: [usize; 8],
 }
 
 impl CanaryEngine {
@@ -42,6 +58,7 @@ impl CanaryEngine {
             keyring,
             static_by_id: HashMap::with_capacity(capacity),
             static_index: HashMap::with_capacity(capacity),
+            static_kind_counts: [0; 8],
         };
         for canary in static_canaries {
             engine.register_static(canary);
@@ -124,11 +141,20 @@ impl CanaryEngine {
         if !canary.revoked {
             let key = (canary.kind, hash_token(&canary.token));
             let ids = self.static_index.entry(key).or_default();
+            let was_present = ids.contains(&canary.id);
             ids.retain(|existing| *existing != canary.id);
             ids.push(canary.id);
+            if !was_present {
+                let slot = &mut self.static_kind_counts[kind_index(canary.kind)];
+                *slot = slot.saturating_add(1);
+            }
         }
 
         self.static_by_id.insert(canary.id, canary);
+    }
+
+    pub(super) fn has_active_static(&self, kind: CanaryKind) -> bool {
+        self.static_kind_counts[kind_index(kind)] > 0
     }
 
     /// Returns `true` if a static canary with `id` is registered (whether active or revoked).
@@ -154,12 +180,17 @@ impl CanaryEngine {
 
     fn remove_from_index(&mut self, kind: CanaryKind, token_hash: [u8; 32], id: CanaryId) {
         let key = (kind, token_hash);
-        let should_remove_bucket = if let Some(ids) = self.static_index.get_mut(&key) {
+        let (removed, should_remove_bucket) = if let Some(ids) = self.static_index.get_mut(&key) {
+            let before = ids.len();
             ids.retain(|existing| *existing != id);
-            ids.is_empty()
+            (before.saturating_sub(ids.len()), ids.is_empty())
         } else {
-            false
+            (0, false)
         };
+        if removed > 0 {
+            let slot = &mut self.static_kind_counts[kind_index(kind)];
+            *slot = slot.saturating_sub(removed);
+        }
         if should_remove_bucket {
             self.static_index.remove(&key);
         }

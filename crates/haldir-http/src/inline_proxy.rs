@@ -1,22 +1,23 @@
+use std::borrow::Cow;
+use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
-use std::pin::Pin;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Extension, State};
-use axum::http::{HeaderMap, HeaderName, Method, Request, StatusCode, Uri};
+use axum::http::header::{ACCEPT_ENCODING, HOST};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use futures_util::Stream;
-use haldir_core::{CanonicalError, CanonicalPath, CoreEffect, Observation, normalize_path};
+use haldir_core::{
+    CanonicalError, CanonicalPath, CoreEffect, Observation, normalize_path, normalize_path_cow,
+};
 use haldir_enforce::BanVerdict;
-use tokio::sync::OwnedSemaphorePermit;
 use tracing::warn;
 
 use crate::context::{
-    extract_credential_hash, extract_scan_headers, resolve_fingerprint_hex, resolve_request_context,
+    extract_credential_hash, resolve_fingerprint_hex, resolve_request_context, scan_headers_iter,
 };
 use crate::discovery_bait::finalize_inline_response;
 use crate::persist::{evaluate_and_apply, now_unix_ms};
@@ -25,6 +26,7 @@ use crate::tarpit_stream::serve_tarpit_node;
 use crate::vlm_traps::{handle_verify_get, handle_verify_post};
 
 const UPSTREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 const HOP_BY_HOP_HEADERS: [HeaderName; 8] = [
     HeaderName::from_static("connection"),
     HeaderName::from_static("keep-alive"),
@@ -45,28 +47,6 @@ enum InlineDecision {
         path: CanonicalPath,
         accept_json: bool,
     },
-}
-
-pub(crate) struct PermitBoundStream<S> {
-    inner: S,
-    _permit: OwnedSemaphorePermit,
-}
-
-impl<S> PermitBoundStream<S> {
-    pub(crate) fn new(inner: S, permit: OwnedSemaphorePermit) -> Self {
-        Self {
-            inner,
-            _permit: permit,
-        }
-    }
-}
-
-impl<S: Stream + Unpin> Stream for PermitBoundStream<S> {
-    type Item = S::Item;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.inner).poll_next(cx)
-    }
 }
 
 /// Builds the fail-open streaming inline reverse-proxy router with bulkhead isolation.
@@ -126,17 +106,20 @@ fn decide_inline(
     uri: &Uri,
     headers: &HeaderMap,
 ) -> Result<InlineDecision, &'static str> {
-    let cred_hash = extract_credential_hash(headers);
     let now_ms = now_unix_ms();
 
-    match state.ban_table.check(&ctx.actor_key, cred_hash, now_ms) {
+    match state.ban_table.check_with_credential_fn(
+        &ctx.actor_key,
+        || extract_credential_hash(headers),
+        now_ms,
+    ) {
         BanVerdict::Drop => return Ok(InlineDecision::Block),
         BanVerdict::Tarpit => {
             let Ok(path) = normalize_path(uri.path()).or_else(|_| normalize_path("/")) else {
                 return Ok(InlineDecision::Block);
             };
             return Ok(InlineDecision::Tarpit {
-                session_id: resolve_fingerprint_hex(ctx, method.as_str(), headers, state),
+                session_id: resolve_fingerprint_hex(ctx, method.as_str(), headers),
                 path,
                 accept_json: accepts_json(headers),
             });
@@ -144,16 +127,16 @@ fn decide_inline(
         BanVerdict::Allow => {}
     }
 
-    let (canonical, path_invalid) = match normalize_path(uri.path()) {
+    let (canonical, path_invalid) = match normalize_path_cow(uri.path()) {
         Ok(p) => (p, false),
         Err(CanonicalError::NullByte) => return Ok(InlineDecision::BadRequest),
-        Err(_) => (normalize_path("/").map_err(|_| "invalid_path")?, true),
+        Err(_) => (Cow::Borrowed("/"), true),
     };
-    let scan_headers = extract_scan_headers(headers);
-    let Some(canary_match) = state
-        .canary_engine()
-        .scan_http_headers_and_uri(&canonical, uri.query(), &scan_headers)
-    else {
+    let Some(canary_match) = state.canary_engine().scan_http_headers_and_uri_iter(
+        &canonical,
+        uri.query(),
+        scan_headers_iter(headers),
+    ) else {
         if path_invalid {
             return Err("invalid_path");
         }
@@ -169,9 +152,12 @@ fn decide_inline(
     for effect in effects {
         match effect {
             CoreEffect::ServeTarpit => {
+                let path = CanonicalPath::try_from(canonical.into_owned())
+                    .or_else(|_| normalize_path("/"))
+                    .map_err(|_| "invalid_path")?;
                 return Ok(InlineDecision::Tarpit {
-                    session_id: resolve_fingerprint_hex(ctx, method.as_str(), headers, state),
-                    path: canonical,
+                    session_id: resolve_fingerprint_hex(ctx, method.as_str(), headers),
+                    path,
                     accept_json: accepts_json(headers),
                 });
             }
@@ -198,53 +184,58 @@ async fn forward_upstream(state: &HttpState, client_ip: IpAddr, req: Request<Bod
         return (StatusCode::BAD_GATEWAY, "upstream_url not configured").into_response();
     };
 
-    let (parts, req_body) = req.into_parts();
+    let (mut parts, req_body) = req.into_parts();
     let path_and_query = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
     let target = format!("{base}{path_and_query}");
-    let Ok(req_method) = reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) else {
-        return (StatusCode::BAD_REQUEST, "invalid HTTP method").into_response();
+    let Ok(url) = reqwest::Url::parse(&target) else {
+        warn!(target, "upstream request failed");
+        return (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response();
     };
 
     let request_identity_html = {
         let policy = state.policy();
         policy.http.inject_web_canaries
             && !policy.is_allowlisted(client_ip)
-            && req_method == reqwest::Method::GET
+            && parts.method == Method::GET
             && !is_static_asset_path(parts.uri.path())
     };
-    let mut builder = state.http_client.request(req_method.clone(), &target);
-    for (name, value) in &parts.headers {
-        let lower = name.as_str();
-        if is_hop_by_hop(lower)
-            || lower.eq_ignore_ascii_case("host")
-            || lower.eq_ignore_ascii_case("x-forwarded-for")
-            || (request_identity_html && lower.eq_ignore_ascii_case("accept-encoding"))
-        {
-            continue;
-        }
-        builder = builder.header(name, value);
+    for name in &HOP_BY_HOP_HEADERS {
+        parts.headers.remove(name);
     }
+    parts.headers.remove(HOST);
     if request_identity_html {
-        builder = builder.header("accept-encoding", "identity");
+        parts
+            .headers
+            .insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     }
-    builder = builder.header("x-forwarded-for", client_ip.to_string());
-
-    if !matches!(req_method, reqwest::Method::GET | reqwest::Method::HEAD) {
-        builder = builder.body(reqwest::Body::wrap_stream(req_body.into_data_stream()));
+    if let Some(xff) = ip_header_value(client_ip) {
+        parts.headers.insert(X_FORWARDED_FOR, xff);
+    } else {
+        parts.headers.remove(X_FORWARDED_FOR);
     }
 
-    let mut upstream_resp =
-        match tokio::time::timeout(UPSTREAM_HEADER_TIMEOUT, builder.send()).await {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(err)) => {
-                warn!(error = %err, target, "upstream request failed");
-                return (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response();
-            }
-            Err(_) => {
-                warn!(target, "upstream response headers timed out");
-                return (StatusCode::GATEWAY_TIMEOUT, "upstream timeout").into_response();
-            }
-        };
+    let mut upstream_req = reqwest::Request::new(parts.method.clone(), url);
+    *upstream_req.headers_mut() = parts.headers;
+    if !matches!(parts.method, Method::GET | Method::HEAD) {
+        *upstream_req.body_mut() = Some(reqwest::Body::wrap_stream(req_body.into_data_stream()));
+    }
+
+    let mut upstream_resp = match tokio::time::timeout(
+        UPSTREAM_HEADER_TIMEOUT,
+        state.http_client.execute(upstream_req),
+    )
+    .await
+    {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => {
+            warn!(error = %err, target, "upstream request failed");
+            return (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response();
+        }
+        Err(_) => {
+            warn!(target, "upstream response headers timed out");
+            return (StatusCode::GATEWAY_TIMEOUT, "upstream timeout").into_response();
+        }
+    };
 
     let mut out_headers = std::mem::take(upstream_resp.headers_mut());
     for name in &HOP_BY_HOP_HEADERS {
@@ -263,18 +254,26 @@ async fn forward_upstream(state: &HttpState, client_ip: IpAddr, req: Request<Bod
     .await
 }
 
-fn is_hop_by_hop(name: &str) -> bool {
-    HOP_BY_HOP_HEADERS
-        .iter()
-        .any(|h| name.eq_ignore_ascii_case(h.as_str()))
+fn ip_header_value(ip: IpAddr) -> Option<HeaderValue> {
+    let mut buf = [0u8; 45];
+    let remaining = {
+        let mut dst: &mut [u8] = &mut buf;
+        write!(dst, "{ip}").ok()?;
+        dst.len()
+    };
+    let written = buf.len().saturating_sub(remaining);
+    HeaderValue::from_bytes(buf.get(..written)?).ok()
 }
 
 fn is_static_asset_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    [
-        ".css", ".js", ".mjs", ".map", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
-        ".woff", ".woff2", ".ttf", ".eot", ".avif", ".mp4", ".webm", ".pdf", ".zip", ".gz",
-    ]
-    .iter()
-    .any(|ext| lower.ends_with(ext))
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return false;
+    };
+    const STATIC_EXTS: [&str; 21] = [
+        "css", "js", "mjs", "map", "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "woff",
+        "woff2", "ttf", "eot", "avif", "mp4", "webm", "pdf", "zip", "gz",
+    ];
+    STATIC_EXTS
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
 }

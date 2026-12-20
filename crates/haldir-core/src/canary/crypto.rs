@@ -21,6 +21,28 @@ pub(super) const AWS_AKIA_TOTAL_LEN: usize = 20;
 pub(super) const AWS_AKIA_SUFFIX_LEN: usize = 16;
 pub(super) const AWS_SECRET_RAW_LEN: usize = 30; // 30 bytes -> exact 40 chars standard base64 without padding
 
+pub(super) struct ParsedStateless<'a> {
+    pub(super) version: u8,
+    pub(super) canary_id: CanaryId,
+    pub(super) provided_mac: [u8; STATELESS_MAC_LEN],
+    pub(super) secret: &'a [u8; 32],
+}
+
+impl ParsedStateless<'_> {
+    pub(super) fn verify_mac(&self, expected_kind: CanaryKind, scope: &str) -> bool {
+        let Some(expected_mac) = compute_stateless_mac(
+            self.secret,
+            self.version,
+            expected_kind,
+            self.canary_id,
+            scope,
+        ) else {
+            return false;
+        };
+        bool::from(self.provided_mac.ct_eq(&expected_mac))
+    }
+}
+
 pub(super) fn compute_stateless_mac(
     secret: &[u8; 32],
     version: u8,

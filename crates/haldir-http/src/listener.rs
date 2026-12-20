@@ -15,7 +15,9 @@ use crate::conn::{AcceptOptions, accept_loop};
 use crate::inline_proxy::build_inline_router;
 use crate::reload::HttpReloadHandle;
 use crate::standalone::{build_standalone_router, register_standalone_env_canary};
-use crate::state::{HttpDeps, HttpError, HttpServerConfig, HttpState, parse_inline_upstream_url};
+use crate::state::{
+    CachedWebBait, HttpDeps, HttpError, HttpServerConfig, HttpState, parse_inline_upstream_url,
+};
 use crate::tls::load_tls_acceptor;
 use crate::waf_bridge::register_exploit_trap_aws_canaries;
 
@@ -126,6 +128,7 @@ impl HaldirHttpServer {
             cfg.policy.http.allowed_origin.clone(),
             cfg.policy.http.maze_template,
         );
+        let cached_web_bait = CachedWebBait::new(&deps.node_secret, &canary_engine);
         let state = HttpState {
             inline_permits: Arc::new(Semaphore::new(cfg.policy.http.inline_proxy_permits)),
             tarpit_permits: Arc::new(Semaphore::new(cfg.policy.http.tarpit_permits)),
@@ -134,6 +137,7 @@ impl HaldirHttpServer {
             upstream_url,
             ban_table: deps.ban_table,
             canary_engine: Arc::new(ArcSwap::new(canary_engine)),
+            cached_web_bait: Arc::new(ArcSwap::from_pointee(cached_web_bait)),
             store: deps.store,
             _llm: deps.llm,
             ingest_secret: Arc::new(ArcSwap::from_pointee(deps.ingest_secret)),

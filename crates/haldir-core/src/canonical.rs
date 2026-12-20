@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -173,36 +174,48 @@ fn is_already_canonical(raw: &str) -> bool {
     is_already_canonical_bytes(raw.as_bytes())
 }
 
-/// Deterministically normalizes an untrusted HTTP path:
+/// Deterministically normalizes an untrusted HTTP path, borrowing `raw` (or its
+/// trailing-slash-trimmed prefix) with zero heap allocation whenever possible:
 /// - rejects paths exceeding [`MAX_PATH_BYTES`]
 /// - performs bounded iterative percent-decoding (up to [`MAX_DECODE_PASSES`] passes)
 /// - rejects literal or encoded null bytes, malformed `%` escapes, and invalid UTF-8
 /// - collapses duplicate slashes and resolves `.` and `..` path segments
-pub fn normalize_path(raw: &str) -> Result<CanonicalPath, CanonicalError> {
+pub fn normalize_path_cow(raw: &str) -> Result<Cow<'_, str>, CanonicalError> {
     if raw.len() > MAX_PATH_BYTES {
         return Err(CanonicalError::TooLong {
             len: raw.len(),
             max: MAX_PATH_BYTES,
         });
     }
+    if is_already_canonical(raw) {
+        return Ok(Cow::Borrowed(raw));
+    }
+    if let Some(trimmed) = raw.strip_suffix('/')
+        && !trimmed.is_empty()
+        && is_already_canonical(trimmed)
+    {
+        return Ok(Cow::Borrowed(trimmed));
+    }
     if raw.as_bytes().contains(&0) {
         return Err(CanonicalError::NullByte);
     }
-    if is_already_canonical(raw) {
-        return Ok(CanonicalPath(raw.to_owned()));
-    }
 
-    let mut current = raw.to_owned();
-    for _ in 0..MAX_DECODE_PASSES {
-        let (decoded, changed) = percent_decode_once(current.as_bytes())?;
-        if !changed {
-            break;
+    let decoded_cow = if raw.as_bytes().contains(&b'%') {
+        let mut current = raw.to_owned();
+        for _ in 0..MAX_DECODE_PASSES {
+            let (decoded, changed) = percent_decode_once(current.as_bytes())?;
+            if !changed {
+                break;
+            }
+            current = String::from_utf8(decoded).map_err(|_| CanonicalError::InvalidUtf8)?;
         }
-        current = String::from_utf8(decoded).map_err(|_| CanonicalError::InvalidUtf8)?;
-    }
+        Cow::Owned(current)
+    } else {
+        Cow::Borrowed(raw)
+    };
 
     let mut segments: Vec<&str> = Vec::new();
-    for seg in current.split('/') {
+    for seg in decoded_cow.split('/') {
         match seg {
             "" | "." => continue,
             ".." => {
@@ -213,16 +226,21 @@ pub fn normalize_path(raw: &str) -> Result<CanonicalPath, CanonicalError> {
     }
 
     if segments.is_empty() {
-        return Ok(CanonicalPath("/".to_owned()));
+        return Ok(Cow::Borrowed("/"));
     }
 
-    let mut normalized = String::with_capacity(current.len().saturating_add(1));
+    let mut normalized = String::with_capacity(decoded_cow.len().saturating_add(1));
     for seg in segments {
         normalized.push('/');
         normalized.push_str(seg);
     }
 
-    Ok(CanonicalPath(normalized))
+    Ok(Cow::Owned(normalized))
+}
+
+/// Deterministically normalizes an untrusted HTTP path into an owned [`CanonicalPath`].
+pub fn normalize_path(raw: &str) -> Result<CanonicalPath, CanonicalError> {
+    normalize_path_cow(raw).map(|c| CanonicalPath(c.into_owned()))
 }
 
 #[cfg(kani)]

@@ -10,7 +10,7 @@ workspace = true
 
 [dependencies]
 haldir-core = { path = "../haldir-core" }
-reqwest = { workspace = true, default-features = false, features = ["rustls", "json"] }
+reqwest = { workspace = true, default-features = false, features = ["rustls"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -18,5 +18,5 @@ tokio = { workspace = true, features = ["time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
-axum = { workspace = true }
+axum = { workspace = true, features = ["http1", "json", "tokio"] }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

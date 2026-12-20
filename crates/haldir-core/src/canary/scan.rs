@@ -1,8 +1,6 @@
 use crate::canonical::CanonicalPath;
 
-use super::crypto::{
-    STATELESS_TOKEN_B64_LEN, ct_eq_bytes, extract_sigv4_access_key, hash_token,
-};
+use super::crypto::{STATELESS_TOKEN_B64_LEN, extract_sigv4_access_key, hash_token};
 use super::{
     CanaryEngine, CanaryKind, CanaryMatch, DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_BEARER_SCOPE,
     DEFAULT_HTTP_ROUTE_SCOPE, DEFAULT_HTTP_SEMANTIC_SCOPE,
@@ -21,42 +19,54 @@ impl CanaryEngine {
         query: Option<&str>,
         headers: &[(String, String)],
     ) -> Option<CanaryMatch> {
-        let path_str = path.as_str();
-        if let Some(m) = self.match_static(CanaryKind::Route, path_str, "path") {
+        self.scan_http_headers_and_uri_iter(
+            path.as_str(),
+            query,
+            headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        )
+    }
+
+    /// Zero-allocation iterator variant of [`Self::scan_http_headers_and_uri`].
+    pub fn scan_http_headers_and_uri_iter<'a>(
+        &self,
+        canonical_path: &str,
+        raw_query: Option<&str>,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Option<CanaryMatch> {
+        if let Some(m) = self.match_static(CanaryKind::Route, canonical_path, "path") {
             return Some(m);
         }
 
         let mut semantic_match: Option<CanaryMatch> = None;
 
-        for segment in path_str.split('/') {
+        for segment in canonical_path.split('/') {
             if let Some(m) = self.scan_path_segment(segment, &mut semantic_match) {
                 return Some(m);
             }
         }
 
-        if let Some(q) = query {
+        if let Some(q) = raw_query {
             for pair in q.split('&') {
                 let value = pair.split_once('=').map_or(pair, |(_, v)| v).trim();
                 if value.is_empty() {
                     continue;
                 }
-                if let Some(m) = self.check_stateless(
-                    CanaryKind::ApiKey,
-                    value,
-                    DEFAULT_HTTP_API_KEY_SCOPE,
-                    "query",
-                ) {
+                let parsed = self.parse_stateless(value);
+                if let Some(p) = parsed.as_ref()
+                    && let Some(m) = self.check_parsed_stateless(
+                        p, CanaryKind::ApiKey, value, DEFAULT_HTTP_API_KEY_SCOPE, "query",
+                    )
+                {
                     return Some(m);
                 }
                 if let Some(m) = self.match_static(CanaryKind::ApiKey, value, "query") {
                     return Some(m);
                 }
-                if semantic_match.is_none() {
-                    semantic_match = self.check_stateless(
-                        CanaryKind::SemanticNonce,
-                        value,
-                        DEFAULT_HTTP_SEMANTIC_SCOPE,
-                        "query",
+                if semantic_match.is_none()
+                    && let Some(p) = parsed.as_ref()
+                {
+                    semantic_match = self.check_parsed_stateless(
+                        p, CanaryKind::SemanticNonce, value, DEFAULT_HTTP_SEMANTIC_SCOPE, "query",
                     );
                 }
             }
@@ -73,10 +83,7 @@ impl CanaryEngine {
                     continue;
                 }
                 if let Some(m) = self.check_stateless(
-                    CanaryKind::ApiKey,
-                    candidate,
-                    DEFAULT_HTTP_API_KEY_SCOPE,
-                    "x_api_key",
+                    CanaryKind::ApiKey, candidate, DEFAULT_HTTP_API_KEY_SCOPE, "x_api_key",
                 ) {
                     return Some(m);
                 }
@@ -91,25 +98,6 @@ impl CanaryEngine {
         }
 
         semantic_match
-    }
-
-    /// Matches an SSH public-key SHA-256 fingerprint (e.g. `SHA256:...`) against active
-    /// static `SshPubKey` canaries in constant time.
-    pub fn match_ssh_pubkey(&self, fingerprint_sha256: &str) -> Option<CanaryMatch> {
-        let candidate = fingerprint_sha256.trim();
-        if candidate.is_empty() {
-            return None;
-        }
-        self.match_static(CanaryKind::SshPubKey, candidate, "ssh_pubkey")
-    }
-
-    /// Matches an MCP tool name against active static `McpBaitTool` canaries in constant time.
-    pub fn match_mcp_bait_tool(&self, tool_name: &str) -> Option<CanaryMatch> {
-        let candidate = tool_name.trim();
-        if candidate.is_empty() {
-            return None;
-        }
-        self.match_static(CanaryKind::McpBaitTool, candidate, "mcp_bait_tool")
     }
 
     fn scan_path_segment(
@@ -129,17 +117,15 @@ impl CanaryEngine {
             return None;
         };
 
-        if let Some(m) =
-            self.check_stateless(CanaryKind::Route, candidate, DEFAULT_HTTP_ROUTE_SCOPE, "path")
-        {
+        let parsed = self.parse_stateless(candidate)?;
+        if let Some(m) = self.check_parsed_stateless(
+            &parsed, CanaryKind::Route, candidate, DEFAULT_HTTP_ROUTE_SCOPE, "path",
+        ) {
             return Some(m);
         }
         if semantic_match.is_none() {
-            *semantic_match = self.check_stateless(
-                CanaryKind::SemanticNonce,
-                candidate,
-                DEFAULT_HTTP_SEMANTIC_SCOPE,
-                "path",
+            *semantic_match = self.check_parsed_stateless(
+                &parsed, CanaryKind::SemanticNonce, candidate, DEFAULT_HTTP_SEMANTIC_SCOPE, "path",
             );
         }
         None
@@ -156,10 +142,7 @@ impl CanaryEngine {
                 return None;
             }
             if let Some(m) = self.check_stateless(
-                CanaryKind::BearerToken,
-                rest,
-                DEFAULT_HTTP_BEARER_SCOPE,
-                "authorization_bearer",
+                CanaryKind::BearerToken, rest, DEFAULT_HTTP_BEARER_SCOPE, "authorization_bearer",
             ) {
                 return Some(m);
             }
@@ -179,6 +162,8 @@ impl CanaryEngine {
         value: &str,
         semantic_match: &mut Option<CanaryMatch>,
     ) -> Option<CanaryMatch> {
+        let has_static_bearer = self.has_active_static(CanaryKind::BearerToken);
+        let has_static_api_key = self.has_active_static(CanaryKind::ApiKey);
         for pair in value.split(';') {
             let Some((_, raw_val)) = pair.split_once('=') else {
                 continue;
@@ -191,76 +176,44 @@ impl CanaryEngine {
             if candidate.is_empty() {
                 continue;
             }
-            if let Some(m) = self.check_stateless(
-                CanaryKind::BearerToken,
-                candidate,
-                DEFAULT_HTTP_BEARER_SCOPE,
-                "cookie",
-            ) {
-                return Some(m);
+            let parsed = self.parse_stateless(candidate);
+            if let Some(p) = parsed.as_ref() {
+                if let Some(m) = self.check_parsed_stateless(
+                    p, CanaryKind::BearerToken, candidate, DEFAULT_HTTP_BEARER_SCOPE, "cookie",
+                ) {
+                    return Some(m);
+                }
+                if let Some(m) = self.check_parsed_stateless(
+                    p, CanaryKind::ApiKey, candidate, DEFAULT_HTTP_API_KEY_SCOPE, "cookie",
+                ) {
+                    return Some(m);
+                }
             }
-            if let Some(m) = self.check_stateless(
-                CanaryKind::ApiKey,
-                candidate,
-                DEFAULT_HTTP_API_KEY_SCOPE,
-                "cookie",
-            ) {
-                return Some(m);
+            if has_static_bearer || has_static_api_key {
+                let digest = hash_token(candidate);
+                if has_static_bearer
+                    && let Some(m) = self.match_static_with_hash(
+                        CanaryKind::BearerToken, candidate, digest, "cookie",
+                    )
+                {
+                    return Some(m);
+                }
+                if has_static_api_key
+                    && let Some(m) = self.match_static_with_hash(
+                        CanaryKind::ApiKey, candidate, digest, "cookie",
+                    )
+                {
+                    return Some(m);
+                }
             }
-            if let Some(m) = self.match_static(CanaryKind::BearerToken, candidate, "cookie") {
-                return Some(m);
-            }
-            if let Some(m) = self.match_static(CanaryKind::ApiKey, candidate, "cookie") {
-                return Some(m);
-            }
-            if semantic_match.is_none() {
-                *semantic_match = self.check_stateless(
-                    CanaryKind::SemanticNonce,
-                    candidate,
-                    DEFAULT_HTTP_SEMANTIC_SCOPE,
-                    "cookie",
+            if semantic_match.is_none()
+                && let Some(p) = parsed.as_ref()
+            {
+                *semantic_match = self.check_parsed_stateless(
+                    p, CanaryKind::SemanticNonce, candidate, DEFAULT_HTTP_SEMANTIC_SCOPE, "cookie",
                 );
             }
         }
         None
-    }
-
-    fn check_stateless(
-        &self,
-        expected_kind: CanaryKind,
-        candidate: &str,
-        scope: &str,
-        source: &str,
-    ) -> Option<CanaryMatch> {
-        let canary_id = self.verify_stateless(expected_kind, candidate, scope)?;
-        Some(CanaryMatch {
-            canary_id,
-            kind: expected_kind,
-            token_hash: hash_token(candidate),
-            source: source.to_owned(),
-        })
-    }
-
-    fn match_static(
-        &self,
-        expected_kind: CanaryKind,
-        candidate: &str,
-        source: &str,
-    ) -> Option<CanaryMatch> {
-        let token_hash = hash_token(candidate);
-        let id = *self.static_index.get(&(expected_kind, token_hash))?.last()?;
-        let canary = self.static_by_id.get(&id)?;
-        if canary.revoked || canary.kind != expected_kind {
-            return None;
-        }
-        if !ct_eq_bytes(canary.token.as_bytes(), candidate.as_bytes()) {
-            return None;
-        }
-        Some(CanaryMatch {
-            canary_id: canary.id,
-            kind: canary.kind,
-            token_hash,
-            source: source.to_owned(),
-        })
     }
 }

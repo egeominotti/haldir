@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -12,10 +11,12 @@ use crate::{EnforceError, Enforcer};
 
 mod apply;
 mod ops;
+mod types;
 
 pub use ops::ActiveBanInfo;
 pub(crate) use apply::{canonicalize_net, is_allowlisted};
 use apply::{apply_to_snapshot, prune_expired};
+use types::{BanSnapshot, RuleEntry, WorkloadKey, WorkloadKeyRef, WorkloadLookup};
 
 /// Default hard cap on tracked rules per table (`ip_rules`, `session_rules`, `workload_rules`).
 pub const DEFAULT_MAX_BAN_ENTRIES: usize = 65_536;
@@ -27,35 +28,6 @@ pub enum BanVerdict {
     Allow,
     Drop,
     Tarpit,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct RuleEntry {
-    pub(super) verdict: BanVerdict,
-    pub(super) expires_at_ms: u64,
-    pub(super) created_at_ms: u64,
-}
-
-impl RuleEntry {
-    pub(super) const fn is_active(self, now_ms: u64) -> bool {
-        now_ms < self.expires_at_ms
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct WorkloadKey {
-    pub(super) cluster: String,
-    pub(super) namespace: String,
-    pub(super) pod: String,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct BanSnapshot {
-    pub(super) allowlist: Arc<[IpNet]>,
-    pub(super) revoked_credentials: Arc<HashMap<[u8; 32], u64>>,
-    pub(super) ip_rules: Arc<HashMap<IpAddr, RuleEntry>>,
-    pub(super) session_rules: Arc<HashMap<(IpAddr, [u8; 16]), RuleEntry>>,
-    pub(super) workload_rules: Arc<HashMap<WorkloadKey, RuleEntry>>,
 }
 
 /// Lock-free enforcement state table backed by [`ArcSwap`] for O(1) hot-path reads.
@@ -108,6 +80,18 @@ impl BanTable {
         credential_hash: Option<[u8; 32]>,
         now_ms: u64,
     ) -> BanVerdict {
+        self.check_with_credential_fn(actor, || credential_hash, now_ms)
+    }
+
+    /// Evaluates the active enforcement verdict for `actor`, lazily invoking `cred_fn` ONLY when
+    /// `actor` is not allowlisted AND the same lock-free snapshot contains at least one revoked
+    /// credential (zero TOCTOU).
+    pub fn check_with_credential_fn(
+        &self,
+        actor: &ActorKey,
+        cred_fn: impl FnOnce() -> Option<[u8; 32]>,
+        now_ms: u64,
+    ) -> BanVerdict {
         let snapshot = self.state.load();
 
         if let Some(ip) = actor.ip()
@@ -116,7 +100,8 @@ impl BanTable {
             return BanVerdict::Allow;
         }
 
-        if let Some(hash) = credential_hash
+        if !snapshot.revoked_credentials.is_empty()
+            && let Some(hash) = cred_fn()
             && let Some(&expires_at_ms) = snapshot.revoked_credentials.get(&hash)
             && now_ms < expires_at_ms
         {
@@ -143,13 +128,14 @@ impl BanTable {
                 pod,
                 pod_ip,
             } => {
-                let key = WorkloadKey {
-                    cluster: cluster.clone(),
-                    namespace: namespace.clone(),
-                    pod: pod.clone(),
-                };
-                if let Some(verdict) = active_verdict(snapshot.workload_rules.get(&key), now_ms) {
-                    return verdict;
+                if !snapshot.workload_rules.is_empty() {
+                    let lookup = WorkloadLookup(cluster, namespace, pod);
+                    let lookup_ref: &dyn WorkloadKeyRef = &lookup;
+                    if let Some(verdict) =
+                        active_verdict(snapshot.workload_rules.get(lookup_ref), now_ms)
+                    {
+                        return verdict;
+                    }
                 }
                 if let Some(ip) = pod_ip {
                     let canon = canonical_ip(*ip);
@@ -164,16 +150,29 @@ impl BanTable {
     /// Atomically applies `cmd` under a single-writer lock while keeping [`BanTable::check`]
     /// 100% lock-free via `ArcSwap::load()`, pruning periodically or on table capacity pressure.
     pub fn apply(&self, cmd: &EnforcementCommand, now_ms: u64) {
+        self.apply_batch(std::slice::from_ref(cmd), now_ms);
+    }
+
+    /// Atomically applies every command in `cmds` under a single write lock, cloning each mutated
+    /// inner map at most once across the entire batch and publishing a single `ArcSwap` snapshot.
+    pub fn apply_batch(&self, cmds: &[EnforcementCommand], now_ms: u64) {
+        if cmds.is_empty() {
+            return;
+        }
         let mut applies = self.write_mu.lock().unwrap_or_else(PoisonError::into_inner);
-        *applies = applies.wrapping_add(1);
+        let prev = *applies;
+        let count = u64::try_from(cmds.len()).unwrap_or(u64::MAX);
+        *applies = prev.wrapping_add(count);
 
         let current = self.state.load();
         let mut next = (**current).clone();
         let mut changed = false;
-        if (*applies).is_multiple_of(PRUNE_INTERVAL) {
+        if crossed_prune_interval(prev, count) {
             changed |= prune_expired(&mut next, now_ms);
         }
-        changed |= apply_to_snapshot(&mut next, cmd, now_ms, self.max_entries);
+        for cmd in cmds {
+            changed |= apply_to_snapshot(&mut next, cmd, now_ms, self.max_entries);
+        }
         if changed {
             self.state.store(Arc::new(next));
         }
@@ -222,59 +221,13 @@ impl Enforcer for LocalBanEnforcer {
     }
 }
 
+const fn crossed_prune_interval(prev: u64, count: u64) -> bool {
+    count >= PRUNE_INTERVAL - (prev % PRUNE_INTERVAL)
+}
+
 fn active_verdict(entry: Option<&RuleEntry>, now_ms: u64) -> Option<BanVerdict> {
     entry.and_then(|rule| rule.is_active(now_ms).then_some(rule.verdict))
 }
 
 #[cfg(test)]
-mod cow_tests {
-    use super::*;
-    use haldir_core::{CanaryId, EnforcementAction};
-    use std::net::Ipv4Addr;
-
-    #[test]
-    fn test_cow_clones_only_mutated_map_and_skips_noop_prune() {
-        let table = BanTable::new(Vec::new());
-        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
-        let sess = ActorKey::Session { ip, fingerprint: [1u8; 16] };
-        let cred = EnforcementCommand::new(
-            EnforcementAction::RevokeCredential { canary_id: CanaryId([2u8; 8]), token_hash: [3u8; 32] },
-            None, 1, 1_000, 60,
-        );
-        table.apply(&cred, 1_000);
-        let sess_cmd = EnforcementCommand::new(
-            EnforcementAction::TarpitIp { actor: sess, ttl_secs: 60 }, None, 1, 1_000, 60,
-        );
-        table.apply(&sess_cmd, 1_000);
-        let before = table.state.load_full();
-        let drop_ip = EnforcementCommand::new(
-            EnforcementAction::DropIp { ip, ttl_secs: 10 }, None, 1, 1_000, 10,
-        );
-        table.apply(&drop_ip, 1_000);
-        let after = table.state.load_full();
-        assert!(!Arc::ptr_eq(&before.ip_rules, &after.ip_rules));
-        assert!(Arc::ptr_eq(&before.session_rules, &after.session_rules));
-        assert!(Arc::ptr_eq(&before.workload_rules, &after.workload_rules));
-        assert!(Arc::ptr_eq(&before.revoked_credentials, &after.revoked_credentials));
-        assert!(Arc::ptr_eq(&before.allowlist, &after.allowlist));
-
-        let mut no_exp = (*after).clone();
-        assert!(!prune_expired(&mut no_exp, 5_000));
-        assert!(Arc::ptr_eq(&after.ip_rules, &no_exp.ip_rules));
-        let mut with_exp = (*after).clone();
-        assert!(prune_expired(&mut with_exp, 11_000));
-        assert!(!Arc::ptr_eq(&after.ip_rules, &with_exp.ip_rules));
-        assert!(Arc::ptr_eq(&after.session_rules, &with_exp.session_rules));
-        assert!(Arc::ptr_eq(&after.revoked_credentials, &with_exp.revoked_credentials));
-
-        // Hot-reloading allowlist replaces only `allowlist` and keeps all rule maps O(1) shared.
-        let cidr: IpNet = "198.51.100.10/32".parse().expect("valid cidr");
-        table.replace_allowlist(vec![cidr]);
-        let reloaded = table.state.load_full();
-        assert!(!Arc::ptr_eq(&after.allowlist, &reloaded.allowlist));
-        assert!(Arc::ptr_eq(&after.ip_rules, &reloaded.ip_rules));
-        assert!(Arc::ptr_eq(&after.session_rules, &reloaded.session_rules));
-        assert!(Arc::ptr_eq(&after.workload_rules, &reloaded.workload_rules));
-        assert!(Arc::ptr_eq(&after.revoked_credentials, &reloaded.revoked_credentials));
-    }
-}
+mod cow_tests;
