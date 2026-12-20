@@ -73,7 +73,8 @@ for key in \
     'RestrictRealtime=true' \
     'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX' \
     'SystemCallArchitectures=native' \
-    'SystemCallFilter=@system-service' \
+    'SystemCallErrorNumber=EPERM' \
+    'SystemCallFilter=@system-service landlock_create_ruleset landlock_add_rule landlock_restrict_self' \
     'MemoryDenyWriteExecute=true' \
     'RemoveIPC=true' \
     'ReadWritePaths=/var/lib/haldir' \
