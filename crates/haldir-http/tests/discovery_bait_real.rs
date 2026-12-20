@@ -344,13 +344,14 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
     assert_eq!(llms_resp.status(), StatusCode::OK);
     assert!(llms_resp.text().await.expect("llms").contains("- [Internal Diagnostics](/_internal/audit/"));
 
-    let sitemap_404 = client
+    let sitemap_resp = client
         .get(format!("http://{proxy_addr}/sitemap.xml"))
         .header("X-Forwarded-For", "198.51.100.20")
         .send()
         .await
         .expect("inline sitemap.xml");
-    assert_eq!(sitemap_404.status(), StatusCode::NOT_FOUND);
+    assert_eq!(sitemap_resp.status(), StatusCode::OK);
+    assert!(sitemap_resp.text().await.expect("sitemap").contains("/_internal/audit/"));
 
     // 3. Upstream 200 OK HTML gets BOTH hidden comment AND off-screen anchor AND x-api-schema-ref.
     let html_resp = client
@@ -450,7 +451,7 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
         .expect("allowlisted robots");
     assert_eq!(allow_robots.text().await.expect("allowlisted robots body"), "User-agent: *\nAllow: /\n");
 
-    for missing in ["/.well-known/agent.json", "/llms.txt"] {
+    for missing in ["/.well-known/agent.json", "/llms.txt", "/sitemap.xml"] {
         let resp = client
             .get(format!("http://{proxy_addr}{missing}"))
             .header("X-Forwarded-For", "10.50.1.7")
