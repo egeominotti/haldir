@@ -1,0 +1,74 @@
+use std::sync::mpsc;
+
+use rusqlite::Connection;
+
+use super::ops_actors::{
+    op_get_actor, op_load_vfs_overlay, op_save_vfs_overlay, op_upsert_actor, op_upsert_session,
+};
+use super::ops_canaries::{
+    op_count_rows, op_list_audit_events, op_load_active_canaries, op_prune_expired,
+    op_revoke_canary, op_save_canary,
+};
+use super::ops_outbox::{
+    op_ack_outbox, op_claim_pending_outbox, op_nack_outbox, op_record_trip_atomic,
+};
+use super::{StorageError, StoreMsg};
+
+pub(super) fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<StoreMsg>) {
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            StoreMsg::UpsertActor { actor, reply } => reply.send(op_upsert_actor(&conn, &actor)),
+            StoreMsg::GetActor { key, reply } => reply.send(op_get_actor(&conn, &key)),
+            StoreMsg::UpsertSession { session, reply } => {
+                reply.send(op_upsert_session(&conn, &session))
+            }
+            StoreMsg::RecordTripAtomic {
+                trip,
+                cmds,
+                audit,
+                reply,
+            } => reply.send(op_record_trip_atomic(&mut conn, &trip, &cmds, &audit)),
+            StoreMsg::ClaimPendingOutbox {
+                now_ms,
+                limit,
+                reply,
+            } => reply.send(op_claim_pending_outbox(&conn, now_ms, limit)),
+            StoreMsg::AckOutbox { id, reply } => reply.send(op_ack_outbox(&conn, id)),
+            StoreMsg::NackOutbox {
+                id,
+                next_attempt_ms,
+                max_attempts,
+                err,
+                reply,
+            } => reply.send(op_nack_outbox(&conn, id, next_attempt_ms, max_attempts, &err)),
+            StoreMsg::SaveVfsOverlay {
+                session_id,
+                deltas,
+                reply,
+            } => reply.send(op_save_vfs_overlay(&conn, &session_id, &deltas)),
+            StoreMsg::LoadVfsOverlay { session_id, reply } => {
+                reply.send(op_load_vfs_overlay(&conn, &session_id))
+            }
+            StoreMsg::SaveCanary { canary, reply } => reply.send(op_save_canary(&conn, &canary)),
+            StoreMsg::LoadActiveCanaries { reply } => reply.send(op_load_active_canaries(&conn)),
+            StoreMsg::RevokeCanary { id, reply } => reply.send(op_revoke_canary(&conn, id)),
+            StoreMsg::PruneExpired { cutoff_ms, reply } => {
+                reply.send(op_prune_expired(&mut conn, cutoff_ms))
+            }
+            StoreMsg::ListAuditEvents { limit, reply } => {
+                reply.send(op_list_audit_events(&conn, limit))
+            }
+            StoreMsg::CountRows { reply } => reply.send(op_count_rows(&conn)),
+            StoreMsg::Shutdown { reply } => {
+                let checkpoint = conn
+                    .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+                    .map_err(StorageError::from);
+                drop(conn);
+                reply.send(checkpoint);
+                return;
+            }
+        }
+    }
+
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+}

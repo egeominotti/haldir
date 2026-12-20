@@ -1,0 +1,143 @@
+use crate::actor::ActorKey;
+use crate::canary::{CanaryId, CanaryKind};
+use crate::enforcement::{AuditRecord, EnforcementAction};
+use crate::policy::{BlockedAiSink, DeploymentMode, HaldirConfig};
+
+use super::{ActorClass, ActorState, ContainmentState, CoreEffect, VirtualTimestamp};
+
+const AUDIT_EPOCH_WINDOW_MS: u64 = 60_000;
+
+pub(super) fn is_actor_allowlisted(key: &ActorKey, policy: &HaldirConfig) -> bool {
+    key.ip().is_some_and(|ip| policy.is_allowlisted(ip))
+}
+
+pub(super) const fn is_credential_canary(kind: CanaryKind) -> bool {
+    matches!(
+        kind,
+        CanaryKind::BearerToken
+            | CanaryKind::ApiKey
+            | CanaryKind::AwsAccessKey
+            | CanaryKind::SshPubKey
+    )
+}
+
+pub(super) fn is_ai_tarpit_sink(state: &ActorState, policy: &HaldirConfig) -> bool {
+    state.class == ActorClass::AiAgent && policy.blocked_ai_sink == BlockedAiSink::Tarpit
+}
+
+pub(super) fn active_epoch_response(state: &ActorState, policy: &HaldirConfig) -> CoreEffect {
+    if state.containment == ContainmentState::Tarpitted || is_ai_tarpit_sink(state, policy) {
+        CoreEffect::ServeTarpit
+    } else {
+        CoreEffect::DenyBlocked
+    }
+}
+
+pub(super) const fn default_non_blocked_response(policy: &HaldirConfig) -> CoreEffect {
+    match policy.mode {
+        DeploymentMode::Standalone => CoreEffect::ServeDecoy { tier_hint: 0 },
+        DeploymentMode::Inline | DeploymentMode::ForwardAuth => CoreEffect::ForwardUpstream,
+    }
+}
+
+pub(super) fn non_blocked_probe_response(state: &ActorState, policy: &HaldirConfig) -> CoreEffect {
+    match policy.mode {
+        DeploymentMode::Standalone => {
+            let tier_hint = if matches!(state.class, ActorClass::HumanAttacker | ActorClass::AiAgent)
+                && state.containment == ContainmentState::DecoyStateful
+            {
+                1
+            } else {
+                0
+            };
+            CoreEffect::ServeDecoy { tier_hint }
+        }
+        DeploymentMode::Inline | DeploymentMode::ForwardAuth => CoreEffect::ForwardUpstream,
+    }
+}
+
+pub(super) fn escalate_monitoring(state: &mut ActorState) {
+    match state.containment {
+        ContainmentState::PassThrough => state.containment = ContainmentState::Monitored,
+        ContainmentState::Monitored => state.containment = ContainmentState::DecoyStateful,
+        ContainmentState::DecoyStateful
+        | ContainmentState::Tarpitted
+        | ContainmentState::Blocked => {}
+    }
+}
+
+pub(super) fn activate_epoch(
+    state: &mut ActorState,
+    target: ContainmentState,
+    base_ttl_secs: u64,
+    now: VirtualTimestamp,
+    policy: &HaldirConfig,
+    was_active_epoch: bool,
+) -> (u64, u64) {
+    if !was_active_epoch {
+        state.offense_count = state.offense_count.saturating_add(1);
+    }
+    let ttl_secs = escalated_ttl_secs(
+        base_ttl_secs,
+        state.offense_count,
+        policy.classifier.max_ttl_secs,
+    );
+    let escalated = target.rank() > state.containment.rank();
+    let candidate_expiry = now.0.saturating_add(ttl_secs.saturating_mul(1000));
+    if !was_active_epoch {
+        state.expires_at_ms = candidate_expiry;
+    } else if escalated {
+        state.expires_at_ms = state.expires_at_ms.max(candidate_expiry);
+    }
+    if escalated {
+        state.containment = target;
+    }
+    (ttl_secs, u64::from(state.offense_count))
+}
+
+fn escalated_ttl_secs(base_ttl_secs: u64, offense_count: u32, max_ttl_secs: u64) -> u64 {
+    let shift = offense_count.saturating_sub(1).min(63);
+    let multiplier = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
+    base_ttl_secs.saturating_mul(multiplier).min(max_ttl_secs)
+}
+
+pub(super) const fn audit_epoch_window(now: VirtualTimestamp) -> u64 {
+    now.0 / AUDIT_EPOCH_WINDOW_MS
+}
+
+pub(super) const fn decision_label(effect: &CoreEffect) -> &'static str {
+    match effect {
+        CoreEffect::ForwardUpstream => "forward_upstream",
+        CoreEffect::ServeDecoy { .. } => "serve_decoy",
+        CoreEffect::ServeTarpit => "serve_tarpit",
+        CoreEffect::DenyBlocked => "deny_blocked",
+        CoreEffect::EnqueueEnforcement(_) => "enqueue_enforcement",
+        CoreEffect::EmitAudit(_) => "emit_audit",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_audit(
+    now: VirtualTimestamp,
+    state: &ActorState,
+    canary_id: Option<CanaryId>,
+    canary_kind: Option<CanaryKind>,
+    action: Option<EnforcementAction>,
+    decision: &str,
+    shadow_mode: bool,
+    reason: &str,
+) -> AuditRecord {
+    AuditRecord {
+        timestamp_ms: now.0,
+        actor: state.key.clone(),
+        actor_class: state.class,
+        containment: state.containment,
+        offense_count: state.offense_count,
+        canary_id,
+        canary_kind,
+        action,
+        decision: decision.to_owned(),
+        shadow_mode,
+        reason: reason.to_owned(),
+    }
+}

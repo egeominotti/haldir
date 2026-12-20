@@ -1,9 +1,12 @@
 use std::net::IpAddr;
 
 use haldir_core::{ActorKey, Observation, TetragonConfig, canonical_ip};
-use serde::Deserialize;
 
 use crate::{TetragonError, pb};
+
+mod json_schema;
+
+use json_schema::{JsonEventEnvelope, JsonKprobeAction, normalize_json_arg};
 
 /// Filter matching rules for correlating Tetragon `process_kprobe` events into
 /// [`Observation::KernelCanaryTripped`].
@@ -28,96 +31,12 @@ impl From<&TetragonConfig> for TetragonFilterConfig {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct JsonEventEnvelope {
-    #[serde(default)]
-    process_kprobe: Option<JsonProcessKprobe>,
-    #[serde(default)]
-    node_name: String,
-    #[serde(default)]
-    cluster_name: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct JsonProcessKprobe {
-    #[serde(default)]
-    process: Option<JsonProcess>,
-    #[serde(default)]
-    function_name: String,
-    #[serde(default)]
-    args: Vec<JsonKprobeArgument>,
-    #[serde(default, rename = "return")]
-    return_arg: Option<JsonKprobeArgument>,
-    #[serde(default)]
-    action: Option<JsonKprobeAction>,
-    #[serde(default)]
-    return_action: Option<JsonKprobeAction>,
-    #[serde(default)]
-    policy_name: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum JsonKprobeAction {
-    Name(String),
-    Code(i32),
-}
-
-impl JsonKprobeAction {
-    fn is_enforcing(&self) -> bool {
-        match self {
-            Self::Name(name) => {
-                name == "KPROBE_ACTION_SIGKILL" || name == "KPROBE_ACTION_OVERRIDE"
-            }
-            Self::Code(code) => is_enforcing_action_code(*code),
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct JsonProcess {
-    #[serde(default)]
-    pod: Option<JsonPod>,
-}
-
-#[derive(Debug, Deserialize)]
-struct JsonPod {
-    #[serde(default)]
-    namespace: String,
-    #[serde(default)]
-    name: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct JsonKprobeArgument {
-    #[serde(default)]
-    string_arg: Option<String>,
-    #[serde(default)]
-    file_arg: Option<JsonKprobeFileLike>,
-    #[serde(default)]
-    path_arg: Option<JsonKprobeFileLike>,
-    #[serde(default)]
-    sock_arg: Option<JsonKprobeSock>,
-}
-
-#[derive(Debug, Deserialize)]
-struct JsonKprobeFileLike {
-    #[serde(default)]
-    path: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct JsonKprobeSock {
-    #[serde(default)]
-    daddr: String,
-}
-
 struct NormalizedPod<'a> {
     namespace: &'a str,
     name: &'a str,
 }
 
-enum NormalizedArg<'a> {
+pub(super) enum NormalizedArg<'a> {
     Path(&'a str),
     Sock { daddr: &'a str },
 }
@@ -133,20 +52,8 @@ struct NormalizedKprobe<'a> {
     return_arg: Option<NormalizedArg<'a>>,
 }
 
-fn is_enforcing_action_code(code: i32) -> bool {
+pub(super) fn is_enforcing_action_code(code: i32) -> bool {
     code == pb::KprobeAction::Sigkill as i32 || code == pb::KprobeAction::Override as i32
-}
-
-fn normalize_json_arg(arg: &JsonKprobeArgument) -> Option<NormalizedArg<'_>> {
-    if let Some(file) = arg.file_arg.as_ref() {
-        Some(NormalizedArg::Path(&file.path))
-    } else if let Some(path) = arg.path_arg.as_ref() {
-        Some(NormalizedArg::Path(&path.path))
-    } else if let Some(sock) = arg.sock_arg.as_ref() {
-        Some(NormalizedArg::Sock { daddr: &sock.daddr })
-    } else {
-        arg.string_arg.as_deref().map(NormalizedArg::Path)
-    }
 }
 
 fn normalize_proto_arg(arg: &pb::KprobeArgument) -> Option<NormalizedArg<'_>> {

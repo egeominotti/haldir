@@ -5,6 +5,15 @@ use serde::{Deserialize, Serialize};
 use crate::classifier::ActorClass;
 use crate::policy::RouterConfig;
 
+mod budget;
+
+#[cfg(kani)]
+pub mod kani_proofs;
+
+pub use budget::try_allocate_budget;
+
+use budget::{ActiveReservation, SessionBudget};
+
 /// Execution tier selected by [`RouterState::route_and_reserve`].
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
@@ -53,65 +62,6 @@ impl From<&RouterConfig> for RouterLimits {
             tier2_min_turn_depth: cfg.tier2_min_turn_depth,
         }
     }
-}
-
-/// Checked concurrency and session-budget allocation step.
-///
-/// Returns `Some((next_active, next_tokens))` only when incrementing `active` and adding
-/// `estimated_tokens` to `current_tokens` stay within bounds without integer overflow.
-pub const fn try_allocate_budget(
-    active: usize,
-    max_concurrent: usize,
-    current_tokens: u32,
-    max_session_tokens: u32,
-    estimated_tokens: u32,
-) -> Option<(usize, u32)> {
-    if active >= max_concurrent || current_tokens >= max_session_tokens {
-        return None;
-    }
-    let Some(next_active) = active.checked_add(1) else {
-        return None;
-    };
-    let Some(next_tokens) = current_tokens.checked_add(estimated_tokens) else {
-        return None;
-    };
-    if next_tokens > max_session_tokens {
-        return None;
-    }
-    Some((next_active, next_tokens))
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct TierBudget {
-    settled_tokens: u64,
-    reserved_tokens: u64,
-}
-
-impl TierBudget {
-    const fn effective_used(self) -> u64 {
-        self.settled_tokens.saturating_add(self.reserved_tokens)
-    }
-
-    fn capped_used(self, cap: u32) -> u32 {
-        let used = self.effective_used().min(u64::from(cap));
-        match u32::try_from(used) {
-            Ok(v) => v,
-            Err(_) => cap,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct SessionBudget {
-    t1: TierBudget,
-    t2: TierBudget,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ActiveReservation {
-    session_id: String,
-    tier: LlmTier,
-    reserved_tokens: u32,
 }
 
 /// Pure Sans-IO phase-adaptive LLM cost router implementing `HaldirRouter.tla`.
@@ -314,41 +264,5 @@ impl RouterState {
             },
         );
         Some(id)
-    }
-}
-
-#[cfg(kani)]
-pub mod kani_proofs {
-    use super::*;
-
-    #[kani::proof]
-    pub fn verify_router_budget_never_overflows_or_exceeds() {
-        let active: usize = kani::any();
-        let max_concurrent: usize = kani::any();
-        let current_tokens: u32 = kani::any();
-        let max_session_tokens: u32 = kani::any();
-        let estimated_tokens: u32 = kani::any();
-
-        if let Some((next_active, next_tokens)) = try_allocate_budget(
-            active,
-            max_concurrent,
-            current_tokens,
-            max_session_tokens,
-            estimated_tokens,
-        ) {
-            assert!(next_active <= max_concurrent);
-            assert!(next_active == active + 1);
-            assert!(next_tokens <= max_session_tokens);
-            assert!(next_tokens >= current_tokens);
-            assert!(next_tokens - current_tokens == estimated_tokens);
-        } else {
-            assert!(
-                active >= max_concurrent
-                    || current_tokens >= max_session_tokens
-                    || current_tokens
-                        .checked_add(estimated_tokens)
-                        .is_none_or(|n| n > max_session_tokens)
-            );
-        }
     }
 }

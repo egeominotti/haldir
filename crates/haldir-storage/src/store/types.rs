@@ -1,0 +1,104 @@
+use haldir_core::{ActorKey, EnforcementAction};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Errors returned by [`SqliteStore`](super::SqliteStore) operations.
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+    #[error("integer overflow converting {field}: {value}")]
+    IntegerOverflow { field: &'static str, value: u64 },
+    #[error("corrupt row in {table}.{column}: {reason}")]
+    CorruptData {
+        table: &'static str,
+        column: &'static str,
+        reason: String,
+    },
+    #[error("unexpected journal mode '{actual}' (expected 'wal')")]
+    UnexpectedJournalMode { actual: String },
+    #[error("storage writer thread is closed")]
+    StoreClosed,
+    #[error("internal lock poisoned")]
+    LockPoisoned,
+}
+
+/// Lifecycle state of a durable row in `enforcement_outbox`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxStatus {
+    Pending,
+    Delivered,
+    DeadLetter,
+}
+
+impl OutboxStatus {
+    pub(super) fn parse(raw: &str) -> Result<Self, StorageError> {
+        match raw {
+            "pending" => Ok(Self::Pending),
+            "delivered" => Ok(Self::Delivered),
+            "dead_letter" => Ok(Self::DeadLetter),
+            other => Err(StorageError::CorruptData {
+                table: "enforcement_outbox",
+                column: "status",
+                reason: format!("unknown status '{other}'"),
+            }),
+        }
+    }
+}
+
+/// Claimed row returned from `enforcement_outbox`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxRow {
+    pub id: i64,
+    pub trip_id: Option<i64>,
+    pub idempotency_key: [u8; 32],
+    pub action: EnforcementAction,
+    pub status: OutboxStatus,
+    pub attempts: u32,
+    pub next_attempt_ms: u64,
+    pub last_error: Option<String>,
+    pub created_at_ms: u64,
+    pub ttl_secs: u64,
+}
+
+/// Persisted session metadata used for TTL retention of session-linked VFS overlays.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRecord {
+    pub session_id: String,
+    pub actor: ActorKey,
+    pub surface: String,
+    pub cwd: String,
+    pub created_at_ms: u64,
+    pub last_active_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+/// Row counts removed by [`SqliteStore::prune_expired`](super::SqliteStore::prune_expired).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PruneStats {
+    pub outbox_deleted: u64,
+    pub audit_events_deleted: u64,
+    pub sessions_deleted: u64,
+    pub vfs_overlays_deleted: u64,
+    pub canary_trips_deleted: u64,
+}
+
+/// Snapshot of row counts across persisted tables for diagnostics and verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StoreCounts {
+    pub actors: u64,
+    pub sessions: u64,
+    pub vfs_overlays: u64,
+    pub canaries_total: u64,
+    pub canaries_active: u64,
+    pub canary_trips: u64,
+    pub outbox_pending: u64,
+    pub outbox_delivered: u64,
+    pub outbox_dead_letter: u64,
+    pub audit_events: u64,
+}

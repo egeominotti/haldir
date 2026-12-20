@@ -7,11 +7,15 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncSeekExt, BufReade
 use tokio::sync::watch;
 use tracing::warn;
 
-use crate::{IngestStats, ObservationSink, TetragonError, TetragonFilterConfig, map_json_event};
+use crate::{IngestStats, ObservationSink, TetragonError, TetragonFilterConfig};
+
+mod io;
+
+use io::{drain_until_newline, file_identity, process_raw_line, wait_poll_or_shutdown};
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const READ_CHUNK_BYTES: usize = 8 * 1024;
-const MAX_EVENT_LINE_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_EVENT_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Streaming JSONL ingestor for Tetragon event logs (`tetra getevents -o json` or log files).
 pub struct JsonStreamIngestor;
@@ -221,82 +225,5 @@ impl JsonStreamIngestor {
         }
 
         Ok(stats)
-    }
-}
-
-#[cfg(unix)]
-fn file_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    Some((meta.dev(), meta.ino()))
-}
-
-#[cfg(not(unix))]
-fn file_identity(_meta: &std::fs::Metadata) -> Option<(u64, u64)> {
-    None
-}
-
-async fn drain_until_newline<R: AsyncRead + Unpin>(
-    reader: &mut BufReader<R>,
-) -> Result<(), std::io::Error> {
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok(());
-        }
-        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-            reader.consume(pos.saturating_add(1));
-            return Ok(());
-        }
-        let len = available.len();
-        reader.consume(len);
-    }
-}
-
-async fn process_raw_line<S>(
-    raw: &[u8],
-    cfg: &TetragonFilterConfig,
-    sink: &S,
-    stats: &mut IngestStats,
-) where
-    S: ObservationSink + ?Sized,
-{
-    let text = match std::str::from_utf8(raw) {
-        Ok(s) => s.trim(),
-        Err(err) => {
-            stats.parse_errors = stats.parse_errors.saturating_add(1);
-            warn!(error = %err, "invalid UTF-8 in Tetragon JSONL line");
-            return;
-        }
-    };
-    if text.is_empty() {
-        return;
-    }
-
-    stats.events_seen = stats.events_seen.saturating_add(1);
-    match map_json_event(text, cfg) {
-        Ok(Some(obs)) => match sink.handle(obs).await {
-            Ok(()) => {
-                stats.observations_emitted = stats.observations_emitted.saturating_add(1);
-            }
-            Err(err) => {
-                stats.sink_errors = stats.sink_errors.saturating_add(1);
-                warn!(error = %err, "Tetragon observation sink failed");
-            }
-        },
-        Ok(None) => {}
-        Err(err) => {
-            stats.parse_errors = stats.parse_errors.saturating_add(1);
-            warn!(error = %err, "failed to parse Tetragon JSONL event");
-        }
-    }
-}
-
-async fn wait_poll_or_shutdown(
-    poll_interval: Duration,
-    shutdown: &mut watch::Receiver<bool>,
-) -> bool {
-    tokio::select! {
-        () = tokio::time::sleep(poll_interval) => *shutdown.borrow(),
-        changed = shutdown.changed() => changed.is_err() || *shutdown.borrow(),
     }
 }

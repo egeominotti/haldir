@@ -1,0 +1,117 @@
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Maximum mutable overlay entries (files, directories, and base tombstones) per session.
+pub const MAX_VFS_INODES: usize = 256;
+/// Maximum byte length of a single file stored in the mutable overlay (64 KiB).
+pub const MAX_VFS_FILE_BYTES: usize = 65_536;
+/// Maximum aggregate byte length across all mutable overlay files (1 MiB).
+pub const MAX_VFS_OVERLAY_BYTES: usize = 1_048_576;
+/// Maximum directory depth allowed for any normalized VFS path.
+pub const MAX_VFS_PATH_DEPTH: usize = 16;
+
+/// Serializable mutation record persisted by `haldir-storage` and returned by `haldir-llm`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum VfsDelta {
+    WriteFile { path: String, content: String },
+    Mkdir { path: String },
+    Remove { path: String },
+}
+
+/// Quota or path validation error returned when mutating [`VirtualFs`](super::VirtualFs).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum VfsQuotaError {
+    #[error("inode quota exceeded (max {max})")]
+    InodeLimitExceeded { max: usize },
+    #[error("file size quota exceeded: {len} bytes (max {max})")]
+    FileTooLarge { len: usize, max: usize },
+    #[error("total overlay byte quota exceeded: {total} bytes (max {max})")]
+    OverlayTooLarge { total: usize, max: usize },
+    #[error("path depth quota exceeded: {depth} (max {max})")]
+    PathDepthExceeded { depth: usize, max: usize },
+    #[error("invalid path: {path}")]
+    InvalidPath { path: String },
+    #[error("invalid operation on path: {path}")]
+    InvalidOperation { path: String },
+}
+
+/// Output produced by a Tier 0 deterministic shell builtin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+}
+
+/// Result of routing a shell command through [`VirtualFs::execute_builtin`](super::VirtualFs::execute_builtin).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuiltinResult {
+    Handled(ShellOutput),
+    NeedsLlm,
+}
+
+/// Pure checked quota validator for overlay file writes.
+///
+/// Returns `Ok((next_inodes, next_overlay_bytes))` only when every VFS cap is satisfied
+/// without integer overflow or underflow.
+pub const fn validate_overlay_write(
+    inodes: usize,
+    old_file_bytes: usize,
+    new_file_bytes: usize,
+    current_overlay_bytes: usize,
+    depth: usize,
+    is_new_inode: bool,
+) -> Result<(usize, usize), VfsQuotaError> {
+    if depth > MAX_VFS_PATH_DEPTH {
+        return Err(VfsQuotaError::PathDepthExceeded {
+            depth,
+            max: MAX_VFS_PATH_DEPTH,
+        });
+    }
+    if new_file_bytes > MAX_VFS_FILE_BYTES {
+        return Err(VfsQuotaError::FileTooLarge {
+            len: new_file_bytes,
+            max: MAX_VFS_FILE_BYTES,
+        });
+    }
+    let next_inodes = if is_new_inode {
+        let Some(next) = inodes.checked_add(1) else {
+            return Err(VfsQuotaError::InodeLimitExceeded {
+                max: MAX_VFS_INODES,
+            });
+        };
+        if next > MAX_VFS_INODES {
+            return Err(VfsQuotaError::InodeLimitExceeded {
+                max: MAX_VFS_INODES,
+            });
+        }
+        next
+    } else {
+        if inodes > MAX_VFS_INODES {
+            return Err(VfsQuotaError::InodeLimitExceeded {
+                max: MAX_VFS_INODES,
+            });
+        }
+        inodes
+    };
+    let Some(base_bytes) = current_overlay_bytes.checked_sub(old_file_bytes) else {
+        return Err(VfsQuotaError::OverlayTooLarge {
+            total: current_overlay_bytes,
+            max: MAX_VFS_OVERLAY_BYTES,
+        });
+    };
+    let Some(next_bytes) = base_bytes.checked_add(new_file_bytes) else {
+        return Err(VfsQuotaError::OverlayTooLarge {
+            total: usize::MAX,
+            max: MAX_VFS_OVERLAY_BYTES,
+        });
+    };
+    if next_bytes > MAX_VFS_OVERLAY_BYTES {
+        return Err(VfsQuotaError::OverlayTooLarge {
+            total: next_bytes,
+            max: MAX_VFS_OVERLAY_BYTES,
+        });
+    }
+    Ok((next_inodes, next_bytes))
+}
