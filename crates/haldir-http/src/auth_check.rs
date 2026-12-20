@@ -16,6 +16,7 @@ use crate::context::{
 use crate::ingest::handle_ingest_canary_trip;
 use crate::persist::{evaluate_and_apply, now_unix_ms};
 use crate::state::{HttpState, PeerInfo};
+use crate::waf_bridge::handle_waf_alert;
 
 pub(crate) const HEADER_DECISION: &str = "x-haldir-decision";
 pub(crate) const HEADER_ACTION: &str = "x-haldir-action";
@@ -34,6 +35,7 @@ pub(crate) fn build_check_router(state: HttpState) -> Router {
 pub(crate) fn build_control_admin_router(state: HttpState) -> Router {
     Router::new()
         .route("/_haldir/ingest/canary-trip", post(handle_ingest_canary_trip))
+        .route("/_haldir/ingest/waf-alert", post(handle_waf_alert))
         .route("/metrics", get(handle_metrics))
         .with_state(state)
 }
@@ -45,6 +47,7 @@ pub(crate) fn build_admin_router(state: HttpState) -> Router {
         .route("/_haldir/check/", any(handle_forward_auth_check))
         .route("/_haldir/check/{*suffix}", any(handle_forward_auth_check))
         .route("/_haldir/ingest/canary-trip", post(handle_ingest_canary_trip))
+        .route("/_haldir/ingest/waf-alert", post(handle_waf_alert))
         .route("/metrics", get(handle_metrics))
         .with_state(state)
 }

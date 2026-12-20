@@ -20,6 +20,7 @@ pub mod tarpit_stream;
 mod tls;
 mod vlm_svg;
 pub mod vlm_traps;
+pub mod waf_bridge;
 
 pub use listener::HaldirHttpServer;
 pub use mcp::MCP_BAIT_TOOLS;

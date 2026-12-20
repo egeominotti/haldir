@@ -96,7 +96,14 @@ async fn handle_inline_proxy(
             path,
             accept_json,
         } => serve_tarpit_node(&state, &session_id, &path, accept_json),
-        InlineDecision::Forward => forward_upstream(&state, client_ip, req).await,
+        InlineDecision::Forward => {
+            if let Some(trap_resp) =
+                crate::waf_bridge::maybe_handle_exploit_trap(&state, &ctx, req.uri(), req.headers())
+            {
+                return trap_resp;
+            }
+            forward_upstream(&state, client_ip, req).await
+        }
     }
 }
 

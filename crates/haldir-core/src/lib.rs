@@ -5,6 +5,7 @@ pub mod canary;
 pub mod canonical;
 pub mod classifier;
 pub mod enforcement;
+pub mod exploit_traps;
 pub mod policy;
 pub mod proxy_v2;
 pub mod router;
@@ -25,6 +26,9 @@ pub use classifier::{
 };
 pub use enforcement::{
     AuditRecord, CanaryTripRecord, EnforcementAction, EnforcementCommand, compute_idempotency_key,
+};
+pub use exploit_traps::{
+    ExploitDecoyResponse, ExploitTrapKind, detect_high_confidence_exploit, render_exploit_decoy,
 };
 pub use policy::{
     BlockedAiSink, CanaryConfig, ClassifierConfig, ConfigError, DeploymentMode, EnforceConfig,
