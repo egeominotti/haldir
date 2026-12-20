@@ -1092,24 +1092,40 @@ async fn test_read_store_view_orders_audit_events_newest_first() {
     let store = SqliteStore::open(&dir.path().join("haldir.db")).expect("open sqlite");
     let ip1: std::net::IpAddr = "198.51.100.1".parse().expect("ip1");
     let ip2: std::net::IpAddr = "198.51.100.2".parse().expect("ip2");
-    for (ts, ip, reason) in [
+    for (idx, (ts, ip, reason)) in [
         (1_700_000_010_000u64, ip1, "older_event"),
         (1_700_000_020_000u64, ip2, "newest_event"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cid = CanaryId([idx as u8; 8]);
+        let trip = CanaryTripRecord {
+            timestamp_ms: ts,
+            actor: ActorKey::Ip(ip),
+            canary_id: cid,
+            kind: CanaryKind::SemanticNonce,
+            token_hash: [idx as u8; 32],
+            source: "http".to_owned(),
+            action: EnforcementAction::AuditOnly { reason: reason.to_owned() },
+            shadow_mode: false,
+        };
         let audit = AuditRecord {
             timestamp_ms: ts,
             actor: ActorKey::Ip(ip),
             actor_class: ActorClass::AiAgent,
             containment: ContainmentState::Tarpitted,
             offense_count: 1,
-            canary_id: None,
-            canary_kind: None,
+            canary_id: Some(cid),
+            canary_kind: Some(CanaryKind::SemanticNonce),
             action: None,
             decision: "serve_tarpit".to_owned(),
             shadow_mode: false,
             reason: reason.to_owned(),
         };
-        store.record_audit(&audit).expect("record audit");
+        store
+            .record_trip_and_enqueue_atomic(&trip, &[], &audit)
+            .expect("record audit");
     }
     let view = read_store_view(&store).await.expect("store view");
     let _ = store.close_async().await;
