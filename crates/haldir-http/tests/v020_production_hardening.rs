@@ -321,7 +321,8 @@ async fn test_new_v020_exploit_classes_expanded_headers_guarded_routes_and_steal
     let serve_task = tokio::spawn(server.serve(shutdown_rx));
     let client = reqwest::Client::new();
 
-    let cases: [(&str, &str, &str, Option<(&str, &str)>); 8] = [
+    type ExploitCase<'a> = (&'a str, &'a str, &'a str, Option<(&'a str, &'a str)>);
+    let cases: [ExploitCase<'_>; 8] = [
         ("lfi", "/../../etc/passwd", "/files?path=../../etc/passwd", None),
         ("sqli_sleep", "/?id=1+AND+SLEEP(5)", "/?id=1+AND+SLEEP(5)", None),
         ("ssti", "/?q={{7*7}}", "/?q={{7*7}}", None),
