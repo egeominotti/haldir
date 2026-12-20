@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 INSTALL_DIR="${HALDIR_INSTALL_DIR:-${HOME}/.local/bin}"
 INSTALL_PATH="${INSTALL_DIR}/haldir"
-RELEASE_REPO="${HALDIR_REPO:-haldir-dev/haldir}"
+RELEASE_REPO="${HALDIR_REPO:-egeominotti/haldir}"
 MODE=""
 RELEASE_TAG=""
 
@@ -15,7 +15,7 @@ Usage: install.sh [--from-source | --release <tag>]
 
 Environment variables:
   HALDIR_INSTALL_DIR       Target directory for binary (default: ~/.local/bin)
-  HALDIR_REPO              GitHub owner/repo for --release (default: haldir-dev/haldir)
+  HALDIR_REPO              GitHub owner/repo for --release (default: egeominotti/haldir)
   HALDIR_RELEASE_BASE_URL  Override release download base URL
   CARGO_TARGET_DIR         Optional Cargo target directory for --from-source
 EOF
@@ -165,9 +165,16 @@ case "${MODE}" in
             exit 1
         fi
 
-        # Reject absolute paths or parent traversal entries before extracting.
-        if tar -tzf "${archive_path}" | grep -qE '^/|\.\.(/|$)'; then
+        # Consume full archive listings via awk (avoiding grep -q SIGPIPE under pipefail)
+        # and reject absolute paths, parent traversal, symlinks, and hardlinks before extracting.
+        tar_list="$(tar -tzf "${archive_path}")"
+        if printf '%s\n' "${tar_list}" | awk '/^\// || /(^|\/)\.\.(\/|$)/ { found=1 } END { exit !found }'; then
             echo "error: refusing archive containing unsafe paths" >&2
+            exit 1
+        fi
+        tar_verbose="$(tar -tvzf "${archive_path}")"
+        if printf '%s\n' "${tar_verbose}" | awk '/^[lh]/ { found=1 } END { exit !found }'; then
+            echo "error: refusing archive containing symlink or hardlink entries" >&2
             exit 1
         fi
         extract_dir="${TMP_DIR}/extract"

@@ -134,9 +134,10 @@ else
 fi
 
 # 7. NIST PQ-Crypto policy: forbid enabling ring dependencies/features in Cargo.toml.
+RING_RE='^[0-9]+:[[:space:]]*ring[[:space:]]*=|^[0-9]+:[[:space:]]*\[([^]]*\.)?ring(\.[^]]*)?\]|['"'"'"]([^'"'"'"]*[-_])?ring([-_][^'"'"'"]*)?['"'"'"]'
 ring_hits=""
 for manifest in "${CARGO_TOMLS[@]}"; do
-    hits="$(strip_toml_comments "${manifest}" | grep -E '^[[:space:]]*ring[[:space:]]*=|"([^"]*-)?ring(-[^"]*)?"' || true)"
+    hits="$(strip_toml_comments "${manifest}" | grep -E "${RING_RE}" || true)"
     if [[ -n "${hits}" ]]; then
         ring_hits+="${manifest}:"$'\n'"${hits}"$'\n'
     fi

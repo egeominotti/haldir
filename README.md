@@ -26,6 +26,10 @@ haldir run --config haldir.toml
 Or run hardened in Docker (non-root distroless, read-only FS, `cap_drop: ALL`, loopback admin port):
 
 ```bash
+haldir init --output ./haldir.toml --data-dir ./haldir-data
+# In ./haldir.toml: set paths to /var/lib/haldir/... and bind 0.0.0.0:{8080,9090,2222}
+# inside the container ("127.0.0.1:9090:9090" keeps admin loopback-only on the host).
+chown -R 65532:65532 ./haldir-data
 docker compose up --build
 ```
 
