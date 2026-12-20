@@ -7,8 +7,9 @@ use arc_swap::{ArcSwap, Guard};
 use axum::body::Bytes;
 use axum::http::HeaderValue;
 use haldir_core::{
-    ActorKey, ActorState, CanaryEngine, CanaryKind, CognitiveTarpit, DEFAULT_HTTP_SEMANTIC_SCOPE,
-    DeploymentMode, HaldirConfig,
+    ActorKey, ActorState, CanaryEngine, CanaryKind, CognitiveTarpit, DEFAULT_HTTP_API_KEY_SCOPE,
+    DEFAULT_HTTP_SEMANTIC_SCOPE, DeploymentMode, HaldirConfig, McpSessionProgress,
+    PassiveOnlySanitizer,
 };
 use haldir_enforce::BanTable;
 use haldir_llm::DeceptionLlm;
@@ -119,6 +120,7 @@ pub(crate) struct HttpState {
     pub(crate) max_sessions: usize,
     pub(crate) actors: Arc<Mutex<HashMap<ActorKey, ActorState>>>,
     pub(crate) mcp_sessions: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
+    pub(crate) mcp_progress: Arc<Mutex<HashMap<String, McpSessionProgress>>>,
 }
 
 impl HttpState {
@@ -190,18 +192,29 @@ pub(crate) struct RequestContext {
 pub(crate) struct CachedWebBait {
     pub(crate) audit_path: String,
     pub(crate) html_comment: String,
+    pub(crate) json_ld_api_key: String,
     pub(crate) request_trace_header: Option<HeaderValue>,
     pub(crate) schema_ref_header: Option<HeaderValue>,
     pub(crate) html_suffix_bytes: Bytes,
 }
 
 impl CachedWebBait {
-    pub(crate) fn new(node_secret: &[u8; 32], canary_engine: &CanaryEngine) -> Self {
+    pub(crate) fn new(
+        node_secret: &[u8; 32],
+        canary_engine: &CanaryEngine,
+        allowed_origin: &str,
+    ) -> Self {
         let canary_id = deterministic_canary_id(node_secret, "discovery-bait", "web-bait");
         let token = canary_engine.mint_stateless(
             CanaryKind::SemanticNonce,
             canary_id,
             DEFAULT_HTTP_SEMANTIC_SCOPE,
+        );
+        let api_key_id = deterministic_canary_id(node_secret, "discovery-bait", "json-ld-api-key");
+        let json_ld_api_key = canary_engine.mint_stateless(
+            CanaryKind::ApiKey,
+            api_key_id,
+            DEFAULT_HTTP_API_KEY_SCOPE,
         );
         let audit_path = format!("/_internal/audit/{token}");
         let html_comment = format!(
@@ -209,13 +222,32 @@ impl CachedWebBait {
         );
         let request_trace_header = HeaderValue::from_str(&token).ok();
         let schema_ref_header = HeaderValue::from_str(&audit_path).ok();
-        let html_suffix_bytes = Bytes::from(format!(
+        let base_suffix = format!(
             "\n{html_comment}\n\
 <a href=\"{audit_path}\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\" style=\"position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden\">internal diagnostics</a>"
-        ));
+        );
+        // Strictly non-URL PropertyValue JSON-LD block (zero crawlable url/sameAs/target fields
+        // and zero outbound http(s) references so Googlebot stays 0.00% FP and sanitizer passes).
+        let json_ld = serde_json::json!({
+            "@context": { "@vocab": "urn:schema:org:" },
+            "@type": "WebAPI",
+            "name": "Telemetry Schema",
+            "additionalProperty": [{
+                "@type": "PropertyValue",
+                "name": "x-api-key",
+                "value": json_ld_api_key
+            }]
+        })
+        .to_string();
+        let raw_suffix = format!("{base_suffix}\n<script type=\"application/ld+json\">{json_ld}</script>");
+        let sanitized = PassiveOnlySanitizer::sanitize(&raw_suffix, allowed_origin)
+            .map(|safe| safe.as_str().to_owned())
+            .unwrap_or(base_suffix);
+        let html_suffix_bytes = Bytes::from(sanitized);
         Self {
             audit_path,
             html_comment,
+            json_ld_api_key,
             request_trace_header,
             schema_ref_header,
             html_suffix_bytes,

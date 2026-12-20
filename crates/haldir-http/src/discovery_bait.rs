@@ -12,6 +12,9 @@ use haldir_core::{CanaryKind, DEFAULT_HTTP_SEMANTIC_SCOPE, PassiveOnlySanitizer}
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::persist::deterministic_canary_id;
+use crate::recon_bait::{
+    is_graphql_introspection_path, is_recon_bait_path, render_recon_bait_response,
+};
 use crate::state::HttpState;
 
 pub(crate) const MAX_INLINE_ROBOTS_BYTES: usize = 64 * 1024;
@@ -176,6 +179,18 @@ pub(crate) async fn finalize_inline_response(
         let policy = state.policy();
         policy.http.inject_web_canaries && !policy.is_allowlisted(client_ip)
     };
+    if bait_enabled
+        && ((*method == Method::GET && is_recon_bait_path(path))
+            || (*method == Method::POST && is_graphql_introspection_path(path)))
+    {
+        return if status == StatusCode::NOT_FOUND
+            && let Some(resp) = render_recon_bait_response(state, path)
+        {
+            resp
+        } else {
+            stream_upstream(status, out_headers, None, upstream.bytes_stream(), permit)
+        };
+    }
     if bait_enabled && *method == Method::GET {
         match path {
             "/.well-known/agent.json" | "/llms.txt" | "/sitemap.xml" => {

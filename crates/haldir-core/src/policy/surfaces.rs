@@ -23,6 +23,8 @@ pub struct HttpConfig {
     pub inject_web_canaries: bool,
     pub exploit_traps: bool,
     pub maze_template: MazeTemplate,
+    pub auto_camouflage: bool,
+    pub camouflage_probe_url: Option<String>,
     pub allowed_origin: String,
     pub tls_cert_path: Option<String>,
     pub tls_key_path: Option<String>,
@@ -44,6 +46,8 @@ impl Default for HttpConfig {
             inject_web_canaries: false,
             exploit_traps: false,
             maze_template: MazeTemplate::Enterprise,
+            auto_camouflage: false,
+            camouflage_probe_url: None,
             allowed_origin: "http://127.0.0.1:8080".to_owned(),
             tls_cert_path: None,
             tls_key_path: None,
@@ -91,6 +95,14 @@ impl HttpConfig {
         {
             return Err(ConfigError::InvalidValue {
                 field: "http.upstream_url",
+                reason: "must not be empty when set",
+            });
+        }
+        if let Some(url) = &self.camouflage_probe_url
+            && url.trim().is_empty()
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "http.camouflage_probe_url",
                 reason: "must not be empty when set",
             });
         }

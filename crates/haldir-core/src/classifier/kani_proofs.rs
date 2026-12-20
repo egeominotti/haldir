@@ -70,6 +70,8 @@ fn symbolic_inline_policy(allow_net: Ipv4Net) -> HaldirConfig {
             inject_web_canaries: false,
             exploit_traps: false,
             maze_template: crate::tarpit::MazeTemplate::Enterprise,
+            auto_camouflage: false,
+            camouflage_probe_url: None,
             allowed_origin: String::new(),
             tls_cert_path: None,
             tls_key_path: None,

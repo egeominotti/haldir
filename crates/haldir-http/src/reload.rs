@@ -4,6 +4,8 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use haldir_core::{CanaryEngine, CognitiveTarpit, DeploymentMode, HaldirConfig};
 
+use crate::camouflage_probe::spawn_camouflage_probe;
+use crate::recon_bait::register_recon_and_mcp_canaries;
 use crate::standalone::register_standalone_env_canary;
 use crate::state::{CachedWebBait, HttpError, HttpState};
 use crate::waf_bridge::register_exploit_trap_aws_canaries;
@@ -30,6 +32,7 @@ pub struct HttpReloadHandle {
     cached_web_bait: Arc<ArcSwap<CachedWebBait>>,
     tarpit: Arc<ArcSwap<CognitiveTarpit>>,
     ingest_secret: Arc<ArcSwap<Option<Vec<u8>>>>,
+    http_client: reqwest::Client,
     node_secret: [u8; 32],
 }
 
@@ -52,6 +55,7 @@ impl HttpReloadHandle {
             cached_web_bait: Arc::clone(&state.cached_web_bait),
             tarpit: Arc::clone(&state.tarpit),
             ingest_secret: Arc::clone(&state.ingest_secret),
+            http_client: state.http_client.clone(),
             node_secret: state.node_secret,
         }
     }
@@ -75,33 +79,60 @@ impl HttpReloadHandle {
             .validate()
             .map_err(|err| HttpError::InvalidConfig(err.to_string()))?;
 
-        if matches!(
-            new_policy.mode,
-            DeploymentMode::Standalone | DeploymentMode::ForwardAuth
-        ) {
-            let _ = register_standalone_env_canary(&mut canary_engine, &self.node_secret);
-        }
-        if new_policy.http.exploit_traps {
-            register_exploit_trap_aws_canaries(&mut canary_engine, &self.node_secret);
-        }
+        register_policy_canaries(&new_policy, &mut canary_engine, &self.node_secret);
 
-        let new_web_bait = CachedWebBait::new(&self.node_secret, &canary_engine);
-        let new_tarpit = CognitiveTarpit::with_template(
+        let new_web_bait = CachedWebBait::new(
+            &self.node_secret,
+            &canary_engine,
+            &new_policy.http.allowed_origin,
+        );
+        let new_tarpit = Arc::new(CognitiveTarpit::with_template(
             self.node_secret,
             new_policy.http.allowed_origin.clone(),
             new_policy.http.maze_template,
-        );
+        ));
         let prev = self.policy.load_full();
         let diff = compute_reload_diff(&prev, &new_policy);
+        let new_policy_arc = Arc::new(new_policy);
 
         // Publish updated canary/bait/tarpit/secret snapshots before exposing the new policy.
         self.canary_engine.store(Arc::new(canary_engine));
         self.cached_web_bait.store(Arc::new(new_web_bait));
-        self.tarpit.store(Arc::new(new_tarpit));
+        self.tarpit.store(Arc::clone(&new_tarpit));
         self.ingest_secret.store(Arc::new(ingest_secret));
-        self.policy.store(Arc::new(new_policy));
+        self.policy.store(Arc::clone(&new_policy_arc));
+
+        spawn_camouflage_probe(
+            self.http_client.clone(),
+            new_policy_arc,
+            self.node_secret,
+            Arc::clone(&self.tarpit),
+            new_tarpit,
+        );
 
         Ok(diff)
+    }
+}
+
+/// Registers all deterministic static canaries implied by `policy` (standalone `/.env`,
+/// SourceMap/MCP `AKIA` keys, and exploit-trap `AKIA` keys) while preserving prior revocations.
+pub(crate) fn register_policy_canaries(
+    policy: &HaldirConfig,
+    engine: &mut CanaryEngine,
+    node_secret: &[u8; 32],
+) {
+    let standalone_like = matches!(
+        policy.mode,
+        DeploymentMode::Standalone | DeploymentMode::ForwardAuth
+    );
+    if standalone_like {
+        let _ = register_standalone_env_canary(engine, node_secret);
+    }
+    if standalone_like || policy.http.inject_web_canaries {
+        register_recon_and_mcp_canaries(engine, node_secret);
+    }
+    if policy.http.exploit_traps {
+        register_exploit_trap_aws_canaries(engine, node_secret);
     }
 }
 

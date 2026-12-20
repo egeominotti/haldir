@@ -1,3 +1,5 @@
+mod camouflage;
+mod camouflage_scan;
 mod commands;
 mod escape;
 #[cfg(kani)]
@@ -8,6 +10,7 @@ mod templates;
 mod urls;
 mod wordpress;
 
+pub use camouflage::CamouflageProfile;
 pub use maze::{CognitiveTarpit, PassiveDirectiveKind, TarpitResponse};
 pub use sanitizer::{PassiveOnlySanitizer, SafeDeceptionPayload, SanitizerViolation};
 pub use templates::MazeTemplate;

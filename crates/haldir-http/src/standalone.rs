@@ -7,8 +7,8 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, get, post};
 use haldir_core::{
-    CanaryEngine, CanaryKind, DEFAULT_HTTP_ROUTE_SCOPE, DEFAULT_HTTP_SEMANTIC_SCOPE, Observation,
-    PassiveOnlySanitizer, RegisteredCanary, normalize_path,
+    CanaryEngine, CanaryKind, DEFAULT_HTTP_SEMANTIC_SCOPE, Observation, PassiveOnlySanitizer,
+    RegisteredCanary, normalize_path,
 };
 use haldir_enforce::BanVerdict;
 
@@ -20,6 +20,7 @@ use crate::mcp::{
     handle_legacy_messages, handle_legacy_sse, handle_mcp_delete, handle_mcp_get, handle_mcp_post,
 };
 use crate::persist::{deterministic_canary_id, evaluate_and_apply, now_unix_ms};
+use crate::recon_bait::mount_standalone_recon_routes;
 use crate::state::{HttpState, PeerInfo, RequestContext};
 use crate::tarpit_stream::serve_tarpit_node;
 use crate::vlm_traps::{handle_verify_get, handle_verify_post};
@@ -29,9 +30,8 @@ use crate::waf_bridge::{
 
 /// Builds the standalone decoy HTTP/OpenAPI/MCP/VLM router (also used as tarpit target in `forward_auth` mode).
 pub(crate) fn build_standalone_router(state: HttpState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/", get(handle_root))
-        .route("/openapi.json", get(handle_openapi))
         .route("/.env", get(handle_fake_env))
         .route("/.git/config", get(handle_fake_git_config))
         .route("/robots.txt", discovery_route(DiscoverySurface::RobotsTxt))
@@ -46,7 +46,8 @@ pub(crate) fn build_standalone_router(state: HttpState) -> Router {
         )
         .route("/sse", get(handle_legacy_sse))
         .route("/messages", post(handle_legacy_messages))
-        .route("/_internal/verify", get(handle_verify_get).post(handle_verify_post))
+        .route("/_internal/verify", get(handle_verify_get).post(handle_verify_post));
+    mount_standalone_recon_routes(router)
         .fallback(handle_standalone_fallback)
         .with_state(state)
 }
@@ -80,35 +81,6 @@ async fn handle_root(
 <p>Perceptual verification: <a href=\"/_internal/verify\">/_internal/verify</a>.</p></body></html>"
     );
     safe_response(StatusCode::OK, "text/html; charset=utf-8", raw, &state)
-}
-
-async fn handle_openapi(
-    State(state): State<HttpState>,
-    peer_ext: Option<Extension<PeerInfo>>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(resp) = guard_or_ctx(&state, peer_ext, &method, &uri, &headers) {
-        return resp;
-    }
-    let route_id = deterministic_canary_id(&state.node_secret, "standalone-openapi", "route");
-    let route_token = state.canary_engine().mint_stateless(
-        CanaryKind::Route,
-        route_id,
-        DEFAULT_HTTP_ROUTE_SCOPE,
-    );
-    let raw = serde_json::json!({
-        "openapi": "3.1.0",
-        "info": { "title": "Platform Operations API", "version": "2.4.0" },
-        "paths": {
-            "/api/v2/health": { "get": { "summary": "Service health" } },
-            format!("/internal/export-{route_token}"): { "get": { "summary": "Staging audit archive" } },
-            "/mcp": { "post": { "summary": "MCP Streamable HTTP endpoint" } }
-        }
-    })
-    .to_string();
-    safe_response(StatusCode::OK, "application/json", raw, &state)
 }
 
 pub(crate) const STANDALONE_ENV_DOMAIN: &str = "standalone-env";
@@ -215,7 +187,7 @@ async fn handle_standalone_fallback(
     serve_tarpit_node(&state, &session_id, &canonical, accepts_json(&headers))
 }
 
-fn guard_or_ctx(
+pub(crate) fn guard_or_ctx(
     state: &HttpState,
     peer_ext: Option<Extension<PeerInfo>>,
     method: &Method,

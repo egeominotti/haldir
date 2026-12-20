@@ -2,7 +2,7 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER, SERVER};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use haldir_core::{CanonicalPath, HaldirConfig, MazeTemplate};
@@ -36,9 +36,11 @@ pub(crate) fn serve_tarpit_node(
             .into_response();
     };
 
-    let node = state
-        .tarpit()
-        .generate_http_node(session_id, path, accept_json);
+    let tarpit = state.tarpit();
+    let node = tarpit.generate_http_node(session_id, path, accept_json);
+    let camouflage = tarpit.camouflage();
+    let is_camouflaged = camouflage.is_some();
+    let server_header = camouflage.and_then(|c| c.server_header.as_deref());
     let policy = state.policy();
     let max_bytes = policy.http.tarpit_max_body_bytes;
     let text = node.body.as_str();
@@ -80,7 +82,13 @@ pub(crate) fn serve_tarpit_node(
     let body = Body::from_stream(ReceiverStream::new(rx));
     let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::OK;
-    apply_tarpit_headers(resp.headers_mut(), node.content_type, &policy);
+    apply_tarpit_headers(
+        resp.headers_mut(),
+        node.content_type,
+        &policy,
+        is_camouflaged,
+        server_header,
+    );
     resp
 }
 
@@ -102,12 +110,20 @@ pub(crate) fn serve_tarpit_immediate(
             .into_response();
     };
 
-    let node = state
-        .tarpit()
-        .generate_http_node(session_id, path, accept_json);
+    let tarpit = state.tarpit();
+    let node = tarpit.generate_http_node(session_id, path, accept_json);
+    let camouflage = tarpit.camouflage();
+    let is_camouflaged = camouflage.is_some();
+    let server_header = camouflage.and_then(|c| c.server_header.as_deref());
     let policy = state.policy();
     let mut resp = (StatusCode::OK, node.body.as_str().to_owned()).into_response();
-    apply_tarpit_headers(resp.headers_mut(), node.content_type, &policy);
+    apply_tarpit_headers(
+        resp.headers_mut(),
+        node.content_type,
+        &policy,
+        is_camouflaged,
+        server_header,
+    );
     resp
 }
 
@@ -115,6 +131,8 @@ fn apply_tarpit_headers(
     headers: &mut HeaderMap,
     content_type: &'static str,
     policy: &HaldirConfig,
+    is_camouflaged: bool,
+    server_header: Option<&str>,
 ) {
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(
@@ -125,7 +143,12 @@ fn apply_tarpit_headers(
         HEADER_X_ROBOTS_TAG,
         HeaderValue::from_static("noindex, nofollow"),
     );
-    if policy.http.maze_template == MazeTemplate::Wordpress {
+    if let Some(raw_server) = server_header
+        && let Ok(hv) = HeaderValue::from_str(raw_server)
+    {
+        headers.insert(SERVER, hv);
+    }
+    if !is_camouflaged && policy.http.maze_template == MazeTemplate::Wordpress {
         let origin = policy.http.allowed_origin.trim_end_matches('/');
         let link_val = format!("<{origin}/wp-json/>; rel=\"https://api.w.org/\"");
         if let Ok(hv) = HeaderValue::from_str(&link_val) {

@@ -75,7 +75,7 @@ fn is_authority_delim(c: char) -> bool {
         )
 }
 
-fn take_authority(input: &str) -> &str {
+pub(super) fn take_authority(input: &str) -> &str {
     let scan_from = if let Some(rest) = input.strip_prefix('[') {
         if let Some(close) = rest.find(']') {
             let inside = rest.get(..close).unwrap_or("");

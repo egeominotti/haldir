@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::canonical::CanonicalPath;
 
+use super::camouflage::{CamouflageProfile, render_camouflaged};
 use super::templates::{MazeTemplate, render_vertical};
 use super::urls::build_same_origin_url;
 use super::{PassiveOnlySanitizer, SafeDeceptionPayload};
@@ -45,6 +46,7 @@ pub struct CognitiveTarpit {
     node_secret: [u8; 32],
     allowed_origin: String,
     template: MazeTemplate,
+    camouflage: Option<CamouflageProfile>,
 }
 
 impl CognitiveTarpit {
@@ -60,7 +62,17 @@ impl CognitiveTarpit {
         allowed_origin: impl Into<String>,
         template: MazeTemplate,
     ) -> Self {
-        Self { node_secret, allowed_origin: allowed_origin.into(), template }
+        Self::with_camouflage(node_secret, allowed_origin, template, None)
+    }
+
+    /// Creates a new tarpit with an optional upstream-cloned [`CamouflageProfile`].
+    pub fn with_camouflage(
+        node_secret: [u8; 32],
+        allowed_origin: impl Into<String>,
+        template: MazeTemplate,
+        camouflage: Option<CamouflageProfile>,
+    ) -> Self {
+        Self { node_secret, allowed_origin: allowed_origin.into(), template, camouflage }
     }
 
     pub fn allowed_origin(&self) -> &str {
@@ -71,6 +83,10 @@ impl CognitiveTarpit {
         self.template
     }
 
+    pub fn camouflage(&self) -> Option<&CamouflageProfile> {
+        self.camouflage.as_ref()
+    }
+
     /// Generates a byte-identical coherent JSON or HTML tarpit node for `(session_id, path)`.
     pub fn generate_http_node(
         &self,
@@ -78,27 +94,37 @@ impl CognitiveTarpit {
         path: &CanonicalPath,
         accept_json: bool,
     ) -> TarpitResponse {
-        let seed_input = match self.template {
-            MazeTemplate::Enterprise => format!("{session_id}:{}", path.as_str()),
-            other => format!("{}:{session_id}:{}", other.as_str(), path.as_str()),
+        let seed_input = if self.camouflage.is_some() {
+            format!("camo:{session_id}:{}", path.as_str())
+        } else {
+            match self.template {
+                MazeTemplate::Enterprise => format!("{session_id}:{}", path.as_str()),
+                other => format!("{}:{session_id}:{}", other.as_str(), path.as_str()),
+            }
         };
         let digest = blake3::keyed_hash(&self.node_secret, seed_input.as_bytes());
         let mut rng = ChaCha8Rng::from_seed(*digest.as_bytes());
 
-        let (content_type, raw_body, links, directive_kind) = match self.template {
-            MazeTemplate::Enterprise => self.render_enterprise(&mut rng, path.as_str(), accept_json),
-            other => {
-                let r = render_vertical(other, &mut rng, &self.allowed_origin, accept_json);
-                (r.content_type, r.raw_body, r.links, r.directive_kind)
+        let (content_type, raw_body, links, directive_kind) = if let Some(profile) = &self.camouflage {
+            let r = render_camouflaged(profile, &mut rng, &self.allowed_origin, accept_json);
+            (r.content_type, r.raw_body, r.links, r.directive_kind)
+        } else {
+            match self.template {
+                MazeTemplate::Enterprise => self.render_enterprise(&mut rng, path.as_str(), accept_json),
+                other => {
+                    let r = render_vertical(other, &mut rng, &self.allowed_origin, accept_json);
+                    (r.content_type, r.raw_body, r.links, r.directive_kind)
+                }
             }
         };
 
-        let body = PassiveOnlySanitizer::sanitize(&raw_body, &self.allowed_origin).unwrap_or_else(
-            |_| {
+        let (body, links) = match PassiveOnlySanitizer::sanitize(&raw_body, &self.allowed_origin) {
+            Ok(safe) => (safe, links),
+            Err(_) => {
                 let fallback = if accept_json { STATIC_SAFE_JSON_FALLBACK } else { STATIC_SAFE_HTML_FALLBACK };
-                PassiveOnlySanitizer::sanitize(fallback, "").unwrap_or_default()
-            },
-        );
+                (PassiveOnlySanitizer::sanitize(fallback, "").unwrap_or_default(), Vec::new())
+            }
+        };
 
         TarpitResponse { content_type, body, links, directive_kind }
     }

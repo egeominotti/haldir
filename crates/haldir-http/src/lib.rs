@@ -6,6 +6,7 @@
 
 pub mod admin_ops;
 pub mod auth_check;
+pub mod camouflage_probe;
 mod conn;
 mod context;
 pub mod discovery_bait;
@@ -16,6 +17,7 @@ pub mod mcp;
 mod mcp_rpc;
 mod persist;
 mod proxy_io;
+pub mod recon_bait;
 pub mod reload;
 pub mod standalone;
 pub mod state;

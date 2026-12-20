@@ -4,22 +4,22 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use haldir_core::{CognitiveTarpit, DeploymentMode};
+use haldir_core::{CognitiveTarpit, DeploymentMode, HaldirConfig};
 use reqwest::redirect::Policy;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 use tokio_rustls::TlsAcceptor;
 
 use crate::auth_check::{build_admin_router, build_check_router, build_control_admin_router};
+use crate::camouflage_probe::spawn_camouflage_probe;
 use crate::conn::{AcceptOptions, accept_loop};
 use crate::inline_proxy::build_inline_router;
-use crate::reload::HttpReloadHandle;
-use crate::standalone::{build_standalone_router, register_standalone_env_canary};
+use crate::reload::{HttpReloadHandle, register_policy_canaries};
+use crate::standalone::build_standalone_router;
 use crate::state::{
     CachedWebBait, HttpDeps, HttpError, HttpServerConfig, HttpState, parse_inline_upstream_url,
 };
 use crate::tls::load_tls_acceptor;
-use crate::waf_bridge::register_exploit_trap_aws_canaries;
 
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -29,6 +29,8 @@ const CONN_CAP_HEADROOM: usize = 64;
 /// the control-plane admin listener, and an optional isolated data-plane `/_haldir/check` listener.
 pub struct HaldirHttpServer {
     state: HttpState,
+    startup_policy: Arc<HaldirConfig>,
+    startup_tarpit: Arc<CognitiveTarpit>,
     main_listener: StdTcpListener,
     admin_listener: StdTcpListener,
     check_listener: Option<StdTcpListener>,
@@ -96,21 +98,10 @@ impl HaldirHttpServer {
             None => (None, None),
         };
 
-        let register_env = matches!(
-            cfg.policy.mode,
-            DeploymentMode::Standalone | DeploymentMode::ForwardAuth
-        );
-        let canary_engine = if register_env || cfg.policy.http.exploit_traps {
+        let canary_engine = {
             let mut cloned = (*deps.canary_engine).clone();
-            if register_env {
-                let _ = register_standalone_env_canary(&mut cloned, &deps.node_secret);
-            }
-            if cfg.policy.http.exploit_traps {
-                register_exploit_trap_aws_canaries(&mut cloned, &deps.node_secret);
-            }
+            register_policy_canaries(&cfg.policy, &mut cloned, &deps.node_secret);
             Arc::new(cloned)
-        } else {
-            deps.canary_engine
         };
 
         let max_connections = cfg
@@ -123,17 +114,19 @@ impl HaldirHttpServer {
                     .saturating_add(CONN_CAP_HEADROOM)
             })
             .max(1);
-        let tarpit = CognitiveTarpit::with_template(
+        let startup_tarpit = Arc::new(CognitiveTarpit::with_template(
             deps.node_secret,
             cfg.policy.http.allowed_origin.clone(),
             cfg.policy.http.maze_template,
-        );
-        let cached_web_bait = CachedWebBait::new(&deps.node_secret, &canary_engine);
+        ));
+        let cached_web_bait =
+            CachedWebBait::new(&deps.node_secret, &canary_engine, &cfg.policy.http.allowed_origin);
+        let startup_policy = Arc::new(cfg.policy);
         let state = HttpState {
-            inline_permits: Arc::new(Semaphore::new(cfg.policy.http.inline_proxy_permits)),
-            tarpit_permits: Arc::new(Semaphore::new(cfg.policy.http.tarpit_permits)),
+            inline_permits: Arc::new(Semaphore::new(startup_policy.http.inline_proxy_permits)),
+            tarpit_permits: Arc::new(Semaphore::new(startup_policy.http.tarpit_permits)),
             persist_permits: Arc::new(Semaphore::new(cfg.persist_permits.max(1))),
-            policy: Arc::new(ArcSwap::from_pointee(cfg.policy)),
+            policy: Arc::new(ArcSwap::new(Arc::clone(&startup_policy))),
             upstream_url,
             ban_table: deps.ban_table,
             canary_engine: Arc::new(ArcSwap::new(canary_engine)),
@@ -144,16 +137,19 @@ impl HaldirHttpServer {
             node_secret: deps.node_secret,
             metrics_renderer: deps.metrics_renderer,
             http_client,
-            tarpit: Arc::new(ArcSwap::from_pointee(tarpit)),
+            tarpit: Arc::new(ArcSwap::new(Arc::clone(&startup_tarpit))),
             tarpit_chunk_delay: cfg.tarpit_chunk_delay,
             tarpit_max_chunks: cfg.tarpit_max_chunks.max(1),
             max_sessions: cfg.tarpit_max_sessions.max(1),
             actors: Arc::new(Mutex::new(HashMap::new())),
             mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            mcp_progress: Arc::new(Mutex::new(HashMap::new())),
         };
 
         Ok(Self {
             state,
+            startup_policy,
+            startup_tarpit,
             main_listener,
             admin_listener,
             check_listener,
@@ -192,6 +188,13 @@ impl HaldirHttpServer {
 
     /// Serves all configured listeners concurrently until `shutdown_rx` transitions to `true`.
     pub async fn serve(self, shutdown_rx: watch::Receiver<bool>) -> Result<(), HttpError> {
+        spawn_camouflage_probe(
+            self.state.http_client.clone(),
+            self.startup_policy,
+            self.state.node_secret,
+            Arc::clone(&self.state.tarpit),
+            self.startup_tarpit,
+        );
         let main_listener = TcpListener::from_std(self.main_listener)?;
         let admin_listener = TcpListener::from_std(self.admin_listener)?;
 
@@ -213,70 +216,27 @@ impl HaldirHttpServer {
             header_read_timeout: self.header_read_timeout,
             max_connections: self.max_connections,
         };
-        let internal_opts = AcceptOptions {
-            proxy_v2_enabled: false,
-            ..main_opts
-        };
+        let internal_opts = AcceptOptions { proxy_v2_enabled: false, ..main_opts };
 
         if let Some(std_check_listener) = self.check_listener {
             let check_listener = TcpListener::from_std(std_check_listener)?;
             let admin_router = build_control_admin_router(self.state.clone());
             let check_router = build_check_router(self.state.clone());
-            let state_main = self.state.clone();
-            let state_admin = self.state.clone();
-            let state_check = self.state;
-            let main_shutdown = shutdown_rx.clone();
-            let admin_shutdown = shutdown_rx.clone();
-
+            let (state_main, state_admin, state_check) =
+                (self.state.clone(), self.state.clone(), self.state);
+            let (main_shutdown, admin_shutdown) = (shutdown_rx.clone(), shutdown_rx.clone());
             tokio::try_join!(
-                accept_loop(
-                    main_listener,
-                    main_router,
-                    state_main,
-                    self.tls_acceptor,
-                    main_opts,
-                    main_shutdown,
-                ),
-                accept_loop(
-                    admin_listener,
-                    admin_router,
-                    state_admin,
-                    None,
-                    internal_opts,
-                    admin_shutdown,
-                ),
-                accept_loop(
-                    check_listener,
-                    check_router,
-                    state_check,
-                    None,
-                    internal_opts,
-                    shutdown_rx,
-                ),
+                accept_loop(main_listener, main_router, state_main, self.tls_acceptor, main_opts, main_shutdown),
+                accept_loop(admin_listener, admin_router, state_admin, None, internal_opts, admin_shutdown),
+                accept_loop(check_listener, check_router, state_check, None, internal_opts, shutdown_rx),
             )?;
         } else {
             let admin_router = build_admin_router(self.state.clone());
-            let state_main = self.state.clone();
-            let state_admin = self.state;
+            let (state_main, state_admin) = (self.state.clone(), self.state);
             let main_shutdown = shutdown_rx.clone();
-
             tokio::try_join!(
-                accept_loop(
-                    main_listener,
-                    main_router,
-                    state_main,
-                    self.tls_acceptor,
-                    main_opts,
-                    main_shutdown,
-                ),
-                accept_loop(
-                    admin_listener,
-                    admin_router,
-                    state_admin,
-                    None,
-                    internal_opts,
-                    shutdown_rx,
-                ),
+                accept_loop(main_listener, main_router, state_main, self.tls_acceptor, main_opts, main_shutdown),
+                accept_loop(admin_listener, admin_router, state_admin, None, internal_opts, shutdown_rx),
             )?;
         }
 

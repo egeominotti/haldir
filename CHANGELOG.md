@@ -5,6 +5,19 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-20
+
+### Added
+
+- **SourceMap, JS Bundle & JSON-LD Canaries (`haldir-http`)**:
+  - Added non-destructive synthetic SourceMap v3 decoys (`/_next/static/chunks/app.js.map`, `/static/js/main.chunk.js.map`, `/assets/app.js.map`) served on standalone/`:8080` and inline upstream `404` fallback (strictly preserving real upstream `200 OK` files and never injecting `//# sourceMappingURL=` into real JS bundles). Each SourceMap embeds live registered `AKIA` + stateless `BearerToken` + stateless route canaries.
+  - Embedded a precomputed, strictly non-URL JSON-LD `<script type="application/ld+json">` (`PropertyValue` `x-api-key` canary under `urn:schema:org:`, zero clickable links for `0.00%` Googlebot FP) inside `ArcSwap<CachedWebBait>` (zero per-request allocations).
+- **Computer-Use / OpenAPI / GraphQL Introspection & Stateful Multi-Step MCP Traps (`haldir-core`, `haldir-http`)**:
+  - Added synthetic `/openapi.json`, `/swagger.json`, and `/graphql` (`GET` and `POST` `__schema` introspection) decoys on standalone/`:8080` and inline `404` fallback seeded with live stateless route and `ApiKey`/`BearerToken` canaries.
+  - Added pure Sans-IO stateful multi-step MCP honeypot engine (`haldir_core::mcp_trap`) wired into `/mcp` and `/sse`: advertises `tools`, `resources`, and `prompts` capabilities; adds 3 chained operational tools (`query_internal_db`, `describe_cloud_iam`, `read_secret_vault`) alongside existing `MCP_BAIT_TOOLS`, 3 decoy resources (`config://prod/database.env`, `k8s://default/secrets/edge-tls`, `audit://internal/tokens.json`), and 2 decoy prompts (`incident_triage_audit`, `secret_rotation_checklist`) issuing live registered `AKIA`/`BearerToken`/`ApiKey` canaries with bounded `max_sessions` eviction, validated `1..=128`-byte session IDs, and static JSON-RPC errors.
+- **Auto-Camouflage Maze (`haldir-core`, `haldir-http`)**:
+  - Added opt-in `[http] auto_camouflage = true` and optional `camouflage_probe_url` (`HttpConfig`), plus pure Sans-IO `CamouflageProfile` extraction/rendering (`tarpit/camouflage.rs`, `CognitiveTarpit::with_camouflage`) and bounded non-blocking startup/`SIGHUP` async upstream probing (`camouflage_probe.rs`: `3s` timeout, `128 KiB` streaming cap, `Policy::none()` no-redirect SSRF guard, HTML-only root validation, strictly same-origin stylesheets, race-safe `ArcSwap::compare_and_swap`, fail-open to configured `maze_template`).
+
 ## [0.2.2] - 2026-12-20
 
 ### Performance

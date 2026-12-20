@@ -179,6 +179,7 @@ pub(crate) async fn handle_admin_bait_snippet(State(state): State<HttpState>) ->
         Json(json!({
             "audit_path": bait.audit_path.as_str(),
             "html_comment": bait.html_comment.as_str(),
+            "json_ld_api_key": bait.json_ld_api_key.as_str(),
             "header_name": "X-Api-Schema-Ref",
             "header_value": bait.audit_path.as_str(),
         })),

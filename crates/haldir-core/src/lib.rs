@@ -6,6 +6,7 @@ pub mod canonical;
 pub mod classifier;
 pub mod enforcement;
 pub mod exploit_traps;
+pub mod mcp_trap;
 pub mod policy;
 pub mod proxy_v2;
 pub mod router;
@@ -35,6 +36,12 @@ pub use exploit_traps::{
     ALL_EXPLOIT_TRAP_KINDS, ExploitDecoyResponse, ExploitTrapKind, detect_exploit_with_source,
     detect_high_confidence_exploit, render_exploit_decoy,
 };
+pub use mcp_trap::{
+    MCP_BAIT_TOOL_NAMES, MCP_DECOY_PROMPTS, MCP_DECOY_RESOURCES, McpCanaryMaterial,
+    McpSessionProgress, McpTrapOutput, advance_mcp_tool_call, mcp_prompt_definitions_json,
+    mcp_resource_definitions_json, mcp_tool_definitions_json, render_mcp_prompt_get,
+    render_mcp_resource_read,
+};
 pub use policy::{
     BlockedAiSink, CanaryConfig, ClassifierConfig, ConfigError, DeploymentMode, EnforceConfig,
     FirewallBackend, HaldirConfig, HttpConfig, LlmConfig, LogFormat, ObservabilityConfig,
@@ -43,7 +50,7 @@ pub use policy::{
 pub use proxy_v2::{ProxyV2Error, ProxyV2Parse, parse_proxy_v2_header};
 pub use router::{LlmTier, ReservationId, RouterLimits, RouterState, try_allocate_budget};
 pub use tarpit::{
-    CognitiveTarpit, MazeTemplate, PassiveDirectiveKind, PassiveOnlySanitizer,
+    CamouflageProfile, CognitiveTarpit, MazeTemplate, PassiveDirectiveKind, PassiveOnlySanitizer,
     SafeDeceptionPayload, SanitizerViolation, TarpitResponse,
 };
 pub use vfs::{
