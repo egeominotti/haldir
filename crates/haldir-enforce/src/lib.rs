@@ -7,6 +7,7 @@
 pub mod ban_table;
 pub mod firewall;
 pub mod pq_sign;
+pub mod sinks;
 pub mod webhook;
 pub mod worker;
 pub mod xdp;
@@ -23,6 +24,10 @@ use tracing::info;
 pub use ban_table::{BanTable, BanVerdict, LocalBanEnforcer};
 pub use firewall::FirewallCommandEnforcer;
 pub use pq_sign::{ML_DSA_65_CONTEXT, PqSigningKeyPair, verify_ml_dsa_65};
+pub use sinks::{
+    AlertFormat, AlertSinkEnforcer, CloudflareListEnforcer, CrowdSecLapiEnforcer,
+    DEFAULT_CLOUDFLARE_API_BASE_URL,
+};
 pub use webhook::{
     HEADER_IDEMPOTENCY_KEY, HEADER_SIGNATURE_256, HEADER_SIGNATURE_ML_DSA_65, WebhookEnforcer,
     WebhookEnforcerConfig, compute_hmac_sha256_header, verify_hmac_sha256_header,

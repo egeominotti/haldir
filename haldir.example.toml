@@ -109,6 +109,17 @@ tier2_min_turn_depth = 6
 # webhook_url = "https://siem.example.com/haldir/webhook"
 # webhook_secret_env = "HALDIR_WEBHOOK_SECRET"
 webhook_timeout_ms = 3000
+# Optional Cloudflare WAF IP List connector (token read via *_env or {VAR}_FILE):
+# cloudflare_account_id = "0123456789abcdef0123456789abcdef"
+# cloudflare_list_id = "fedcba9876543210fedcba9876543210"
+# cloudflare_api_token_env = "HALDIR_CLOUDFLARE_API_TOKEN"
+# cloudflare_api_base_url = "https://api.cloudflare.com/client/v4"
+# Optional CrowdSec LAPI connector (API key read via *_env or {VAR}_FILE):
+# crowdsec_lapi_url = "http://127.0.0.1:8080"
+# crowdsec_api_key_env = "HALDIR_CROWDSEC_API_KEY"
+# Optional Slack / Discord / OCSF v1.1 alert sink ("slack" | "discord" | "ocsf"):
+# alert_webhook_url = "https://hooks.example.com/services/CHANGE_ME"
+# alert_format = "ocsf"
 # OS firewall backend: "none" | "nftables" | "pf"
 firewall_backend = "none"
 firewall_dry_run = true

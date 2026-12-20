@@ -113,6 +113,14 @@ pub struct EnforceConfig {
     pub webhook_url: Option<String>,
     pub webhook_secret_env: Option<String>,
     pub webhook_timeout_ms: u64,
+    pub cloudflare_account_id: Option<String>,
+    pub cloudflare_list_id: Option<String>,
+    pub cloudflare_api_token_env: Option<String>,
+    pub cloudflare_api_base_url: Option<String>,
+    pub crowdsec_lapi_url: Option<String>,
+    pub crowdsec_api_key_env: Option<String>,
+    pub alert_webhook_url: Option<String>,
+    pub alert_format: Option<String>,
     pub firewall_backend: FirewallBackend,
     pub firewall_dry_run: bool,
     pub ebpf_enabled: bool,
@@ -129,6 +137,14 @@ impl Default for EnforceConfig {
             webhook_url: None,
             webhook_secret_env: None,
             webhook_timeout_ms: 3000,
+            cloudflare_account_id: None,
+            cloudflare_list_id: None,
+            cloudflare_api_token_env: None,
+            cloudflare_api_base_url: None,
+            crowdsec_lapi_url: None,
+            crowdsec_api_key_env: None,
+            alert_webhook_url: None,
+            alert_format: None,
             firewall_backend: FirewallBackend::None,
             firewall_dry_run: true,
             ebpf_enabled: false,
@@ -167,8 +183,66 @@ impl EnforceConfig {
                 reason: "must be >= outbox_initial_backoff_ms",
             });
         }
+        self.validate_sinks()
+    }
+
+    fn validate_sinks(&self) -> Result<(), ConfigError> {
+        let any_cf = self.cloudflare_account_id.is_some()
+            || self.cloudflare_list_id.is_some()
+            || self.cloudflare_api_token_env.is_some()
+            || self.cloudflare_api_base_url.is_some();
+        if any_cf {
+            require_non_empty(self.cloudflare_account_id.as_deref(), "enforce.cloudflare_account_id")?;
+            require_non_empty(self.cloudflare_list_id.as_deref(), "enforce.cloudflare_list_id")?;
+            require_non_empty(self.cloudflare_api_token_env.as_deref(), "enforce.cloudflare_api_token_env")?;
+            reject_if_blank(self.cloudflare_api_base_url.as_deref(), "enforce.cloudflare_api_base_url")?;
+        }
+        if self.crowdsec_lapi_url.is_some() || self.crowdsec_api_key_env.is_some() {
+            require_non_empty(self.crowdsec_lapi_url.as_deref(), "enforce.crowdsec_lapi_url")?;
+            require_non_empty(self.crowdsec_api_key_env.as_deref(), "enforce.crowdsec_api_key_env")?;
+        }
+        if self.alert_webhook_url.is_some() {
+            reject_if_blank(self.alert_webhook_url.as_deref(), "enforce.alert_webhook_url")?;
+            if !is_valid_alert_format(self.alert_format.as_deref()) {
+                return Err(ConfigError::InvalidValue {
+                    field: "enforce.alert_format",
+                    reason: "must be \"slack\", \"discord\", or \"ocsf\" when alert_webhook_url is set",
+                });
+            }
+        } else if self.alert_format.is_some() && !is_valid_alert_format(self.alert_format.as_deref()) {
+            return Err(ConfigError::InvalidValue {
+                field: "enforce.alert_format",
+                reason: "must be \"slack\", \"discord\", or \"ocsf\"",
+            });
+        }
         Ok(())
     }
+}
+
+fn require_non_empty(val: Option<&str>, field: &'static str) -> Result<(), ConfigError> {
+    match val {
+        Some(s) if !s.trim().is_empty() => Ok(()),
+        _ => Err(ConfigError::InvalidValue {
+            field,
+            reason: "must be set and non-empty when connector is configured",
+        }),
+    }
+}
+
+fn reject_if_blank(val: Option<&str>, field: &'static str) -> Result<(), ConfigError> {
+    if let Some(s) = val
+        && s.trim().is_empty()
+    {
+        return Err(ConfigError::InvalidValue {
+            field,
+            reason: "must not be empty when set",
+        });
+    }
+    Ok(())
+}
+
+fn is_valid_alert_format(val: Option<&str>) -> bool {
+    matches!(val.map(str::trim), Some("slack" | "discord" | "ocsf"))
 }
 
 /// Logging, audit JSONL, and Prometheus metrics configuration (`[observability]`).

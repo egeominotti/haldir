@@ -1,10 +1,14 @@
+use std::env;
+use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use haldir_core::{FirewallBackend, HaldirConfig};
 use haldir_enforce::{
-    AuditOnlyEnforcer, BanTable, Enforcer, FirewallCommandEnforcer, LocalBanEnforcer,
-    WebhookEnforcer, WebhookEnforcerConfig,
+    AlertFormat, AlertSinkEnforcer, AuditOnlyEnforcer, BanTable, CloudflareListEnforcer,
+    CrowdSecLapiEnforcer, Enforcer, FirewallCommandEnforcer, LocalBanEnforcer, WebhookEnforcer,
+    WebhookEnforcerConfig,
 };
 use haldir_storage::SqliteStore;
 use haldir_tetragon::{
@@ -67,6 +71,8 @@ pub(crate) fn build_enforcers(
         has_external = true;
     }
 
+    push_optional_sinks(cfg, &mut enforcers, &mut has_external)?;
+
     if cfg.enforce.firewall_backend != FirewallBackend::None {
         enforcers.push(Arc::new(FirewallCommandEnforcer::new(
             cfg.enforce.firewall_backend,
@@ -99,6 +105,99 @@ pub(crate) fn build_enforcers(
     }
 
     Ok(enforcers)
+}
+
+fn push_optional_sinks(
+    cfg: &HaldirConfig,
+    enforcers: &mut Vec<Arc<dyn Enforcer>>,
+    has_external: &mut bool,
+) -> Result<(), CliError> {
+    let e = &cfg.enforce;
+    let any_cf = e.cloudflare_account_id.is_some()
+        || e.cloudflare_list_id.is_some()
+        || e.cloudflare_api_token_env.is_some()
+        || e.cloudflare_api_base_url.is_some();
+    if any_cf {
+        let (Some(acct), Some(list), Some(token_env)) = (
+            e.cloudflare_account_id.as_deref(),
+            e.cloudflare_list_id.as_deref(),
+            e.cloudflare_api_token_env.as_deref(),
+        ) else {
+            return Err(CliError::Config(
+                "incomplete Cloudflare connector config: account_id, list_id, and api_token_env are all required".to_owned(),
+            ));
+        };
+        let token = require_env_or_file(token_env, "enforce.cloudflare_api_token_env")?;
+        let cf = CloudflareListEnforcer::new(acct, list, token, e.cloudflare_api_base_url.as_deref())?
+            .with_allowlist(cfg.allowlist_cidrs.clone());
+        enforcers.push(Arc::new(cf));
+        *has_external = true;
+    }
+
+    if e.crowdsec_lapi_url.is_some() || e.crowdsec_api_key_env.is_some() {
+        let (Some(lapi_url), Some(key_env)) = (
+            e.crowdsec_lapi_url.as_deref(),
+            e.crowdsec_api_key_env.as_deref(),
+        ) else {
+            return Err(CliError::Config(
+                "incomplete CrowdSec connector config: crowdsec_lapi_url and crowdsec_api_key_env are both required".to_owned(),
+            ));
+        };
+        let api_key = require_env_or_file(key_env, "enforce.crowdsec_api_key_env")?;
+        let cs = CrowdSecLapiEnforcer::new(lapi_url, api_key)?
+            .with_allowlist(cfg.allowlist_cidrs.clone());
+        enforcers.push(Arc::new(cs));
+        *has_external = true;
+    }
+
+    if let Some(url) = e.alert_webhook_url.as_deref() {
+        let raw_fmt = e.alert_format.as_deref().ok_or_else(|| {
+            CliError::Config("enforce.alert_format is required when alert_webhook_url is set".to_owned())
+        })?;
+        let format = AlertFormat::parse(raw_fmt)?;
+        enforcers.push(Arc::new(AlertSinkEnforcer::new(url, format)?));
+        *has_external = true;
+    }
+
+    Ok(())
+}
+
+fn require_env_or_file(var_name: &str, field: &str) -> Result<String, CliError> {
+    let name = var_name.trim();
+    if name.is_empty() {
+        return Err(CliError::Secret(format!("{field} must not be empty")));
+    }
+    if let Ok(val) = env::var(name) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+        return Err(CliError::Secret(format!(
+            "environment variable `{name}` is set but empty"
+        )));
+    }
+    let file_var = format!("{name}_FILE");
+    if let Ok(path_str) = env::var(&file_var) {
+        let trimmed_path = path_str.trim();
+        if trimmed_path.is_empty() {
+            return Err(CliError::Secret(format!(
+                "environment variable `{file_var}` is empty"
+            )));
+        }
+        let path = Path::new(trimmed_path);
+        let content = fs::read_to_string(path).map_err(|err| CliError::io(path, err))?;
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::Secret(format!(
+                "secret file `{}` is empty",
+                path.display()
+            )));
+        }
+        return Ok(trimmed.to_owned());
+    }
+    Err(CliError::Secret(format!(
+        "{field} is configured but neither `{name}` nor `{file_var}` is set"
+    )))
 }
 
 pub(crate) fn spawn_retention_pruner(
