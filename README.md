@@ -18,9 +18,21 @@ Zero-`unsafe` Rust active-deception perimeter that traps AI agents in a strictly
 ## 60-Second Quickstart
 
 ```bash
-./scripts/install.sh
+curl -fsSL https://raw.githubusercontent.com/egeominotti/haldir/main/scripts/install.sh | sh
 haldir init
 haldir run --config haldir.toml
+```
+
+Linux hardened systemd service (non-root `haldir` user, `ProtectSystem=strict`, `/var/lib/haldir` `0750`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/egeominotti/haldir/main/scripts/install.sh | sudo sh -s -- --systemd
+```
+
+Or build from a local checkout:
+
+```bash
+./scripts/install.sh --from-source
 ```
 
 Or run hardened in Docker (non-root distroless, read-only FS, `cap_drop: ALL`, loopback admin port):

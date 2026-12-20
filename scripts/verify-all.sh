@@ -5,23 +5,27 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
-echo "==> [1/8] Agent invariants"
+echo "==> [1/9] Agent invariants"
 ./scripts/check-agent-invariants.sh
 
-echo "==> [2/8] Shell syntax check"
-bash -n scripts/*.sh
-echo "PASS: bash -n scripts/*.sh"
+echo "==> [2/9] Shell syntax check"
+sh -n scripts/install.sh
+bash -n scripts/check-agent-invariants.sh scripts/test-install.sh scripts/verify-all.sh scripts/verify-tla.sh
+echo "PASS: sh -n scripts/install.sh && bash -n bash scripts"
 
-echo "==> [3/8] Clippy (all targets, -D warnings)"
+echo "==> [3/9] Installer Zero-Mock loopback tests"
+./scripts/test-install.sh
+
+echo "==> [4/9] Clippy (all targets, -D warnings)"
 cargo clippy --workspace --all-targets -- -D warnings
 
-echo "==> [4/8] Workspace tests (unit, proptest, DST, Zero-Mock E2E)"
+echo "==> [5/9] Workspace tests (unit, proptest, DST, Zero-Mock E2E)"
 cargo test --workspace
 
-echo "==> [5/8] TLA+ model checking (TLC)"
+echo "==> [6/9] TLA+ model checking (TLC)"
 ./scripts/verify-tla.sh
 
-echo "==> [6/8] Kani formal proofs"
+echo "==> [7/9] Kani formal proofs"
 DEFAULT_KANI_IMAGE="ghcr.io/model-checking/kani:latest"
 KANI_DOCKER_IMAGE="${HALDIR_KANI_DOCKER_IMAGE:-}"
 if command -v cargo-kani >/dev/null 2>&1 || cargo kani --version >/dev/null 2>&1; then
@@ -40,10 +44,10 @@ else
     echo "      Or run via Docker: HALDIR_KANI_DOCKER_IMAGE=<image> ./scripts/verify-all.sh"
 fi
 
-echo "==> [7/8] Deterministic Simulation Testing (200 seeds x 1000 ticks)"
+echo "==> [8/9] Deterministic Simulation Testing (200 seeds x 1000 ticks)"
 cargo run --release --locked -p haldir-cli -- sim --seeds 200 --ticks 1000
 
-echo "==> [8/8] Honeyval adversarial benchmark"
+echo "==> [9/9] Honeyval adversarial benchmark"
 cargo run --release --locked -p haldir-cli -- eval
 
 echo "All Haldir verification gates completed successfully."
