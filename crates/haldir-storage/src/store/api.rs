@@ -107,6 +107,22 @@ impl SqliteStore {
         .await
     }
 
+    /// Returns delivered enforcement commands that remain active at `now_ms`, ordered by `id ASC`.
+    pub fn list_active_delivered_enforcements(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<EnforcementCommand>, StorageError> {
+        self.call_sync(|reply| StoreMsg::ListActiveDeliveredEnforcements { now_ms, reply })
+    }
+
+    pub async fn list_active_delivered_enforcements_async(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<EnforcementCommand>, StorageError> {
+        self.call_async(|reply| StoreMsg::ListActiveDeliveredEnforcements { now_ms, reply })
+            .await
+    }
+
     /// Marks a pending outbox row as `delivered`. Calling on an already delivered or dead-letter
     /// row is a safe no-op.
     pub fn ack_outbox(&self, id: i64) -> Result<(), StorageError> {

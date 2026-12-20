@@ -67,11 +67,18 @@ pub fn run_multi_seed(
         total_enforcer_outages: 0,
         total_packet_drops: 0,
         total_reordered_events: 0,
+        total_delivered_revocations_rehydrated: 0,
+        total_tarpit_shed: 0,
+        total_inline_during_tarpit_saturation: 0,
+        max_tarpit_in_use_observed: 0,
+        max_inline_in_use_observed: 0,
         benign_false_positives: 0,
         allowlist_violations: 0,
         budget_violations: 0,
         bulkhead_violations: 0,
         passive_violations: 0,
+        tarpit_coherence_violations: 0,
+        fail_open_violations: 0,
         undelivered_outbox_after_recovery: 0,
         aggregate_digest: [0u8; 32],
     };
@@ -120,6 +127,21 @@ pub fn run_multi_seed(
         summary.total_reordered_events = summary
             .total_reordered_events
             .saturating_add(report.reordered_events);
+        summary.total_delivered_revocations_rehydrated = summary
+            .total_delivered_revocations_rehydrated
+            .saturating_add(report.delivered_revocations_rehydrated);
+        summary.total_tarpit_shed = summary
+            .total_tarpit_shed
+            .saturating_add(report.tarpit_shed_count);
+        summary.total_inline_during_tarpit_saturation = summary
+            .total_inline_during_tarpit_saturation
+            .saturating_add(report.inline_during_tarpit_saturation);
+        summary.max_tarpit_in_use_observed = summary
+            .max_tarpit_in_use_observed
+            .max(report.max_tarpit_in_use_observed);
+        summary.max_inline_in_use_observed = summary
+            .max_inline_in_use_observed
+            .max(report.max_inline_in_use_observed);
         summary.benign_false_positives = summary
             .benign_false_positives
             .saturating_add(report.benign_false_positives);
@@ -135,6 +157,12 @@ pub fn run_multi_seed(
         summary.passive_violations = summary
             .passive_violations
             .saturating_add(report.passive_violations);
+        summary.tarpit_coherence_violations = summary
+            .tarpit_coherence_violations
+            .saturating_add(report.tarpit_coherence_violations);
+        summary.fail_open_violations = summary
+            .fail_open_violations
+            .saturating_add(report.fail_open_violations);
         summary.undelivered_outbox_after_recovery = summary
             .undelivered_outbox_after_recovery
             .saturating_add(report.undelivered_outbox_after_recovery);

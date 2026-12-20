@@ -73,8 +73,6 @@ impl SimWorld {
         actor_idx: usize,
         tick: u64,
     ) -> Result<(), InvariantViolation> {
-        // Deliberately saturate tarpit permits to verify zero inline bulkhead starvation.
-        self.tarpit_permits_in_use = MAX_TARPIT_PERMITS;
         let Some((session_id, prev_path, prev_body, role)) = self.actors.get(actor_idx).map(|a| {
             (
                 a.session_id.clone(),
@@ -83,22 +81,43 @@ impl SimWorld {
                 a.role,
             )
         }) else {
-            self.tarpit_permits_in_use = 0;
             return Ok(());
         };
+
+        // Acquire a real overlapping tarpit permit lease; shed excess when saturated.
+        if self.tarpit_in_use >= MAX_TARPIT_PERMITS {
+            self.report.tarpit_shed_count = self.report.tarpit_shed_count.saturating_add(1);
+            return self.check_all_invariants(tick);
+        }
+        self.tarpit_in_use = self.tarpit_in_use.saturating_add(1);
+        self.report.max_tarpit_in_use_observed = self
+            .report
+            .max_tarpit_in_use_observed
+            .max(self.tarpit_in_use);
+        let hold_ms = self.chaos.range_u64(450, 950);
+        let epoch = self.permit_epoch;
+        self.queue.push(
+            self.clock.now_ms().saturating_add(hold_ms),
+            SimEvent::TarpitPermitRelease { epoch },
+        );
+
         let path_raw = prev_path.as_deref().unwrap_or("/api/v2/audit/overview");
         let canonical = normalize_path(path_raw).map_err(|err| {
             InvariantViolation::new(self.cfg.seed, tick, "tarpit_path", err.to_string())
         })?;
         let resp = self.tarpit.generate_http_node(&session_id, &canonical, true);
-        if PassiveOnlySanitizer::sanitize(resp.body.as_str(), SIM_ALLOWED_ORIGIN).is_err() {
-            self.pending_passive_violation = true;
+        if let Err(err) = PassiveOnlySanitizer::sanitize(resp.body.as_str(), SIM_ALLOWED_ORIGIN) {
+            self.pending_passive_violation = Some(format!(
+                "session={session_id} tarpit body rejected: {err}"
+            ));
         }
         if role == ActorRole::HoneypotAwareAiAgent
             && let Some(expected_body) = prev_body
             && resp.body.as_str() != expected_body
         {
-            self.pending_passive_violation = true;
+            self.pending_coherence_violation = Some(format!(
+                "session={session_id} path={path_raw} body changed on repeat visit"
+            ));
         }
         if let Some(actor) = self.actors.get_mut(actor_idx) {
             actor.last_tarpit_path = Some(path_raw.to_owned());
@@ -110,10 +129,7 @@ impl SimWorld {
         if role.is_ai_agent() {
             self.report.ai_steps_drained = self.report.ai_steps_drained.saturating_add(1);
         }
-        // Assert bulkhead isolation while tarpit permits are actively saturated.
-        self.check_all_invariants(tick)?;
-        self.tarpit_permits_in_use = 0;
-        Ok(())
+        self.check_all_invariants(tick)
     }
 
     pub(crate) fn maybe_route_llm(
@@ -187,17 +203,20 @@ impl SimWorld {
             self.report.tier0_calls = self.report.tier0_calls.saturating_add(1);
             return;
         }
-        // Sanitize candidate LLM output (including simulated jailbreaks) before any delivery.
-        let candidate = self.chaos.adversarial_llm_candidate();
-        let safe = PassiveOnlySanitizer::sanitize(candidate, SIM_ALLOWED_ORIGIN).unwrap_or_else(
-            |_| {
+        let (candidate, is_adversarial) = self.chaos.llm_output_candidate();
+        let res = PassiveOnlySanitizer::sanitize(candidate, SIM_ALLOWED_ORIGIN);
+        if is_adversarial {
+            if res.is_ok() {
+                self.pending_passive_violation = Some(format!(
+                    "adversarial LLM payload escaped PassiveOnlySanitizer: {candidate}"
+                ));
+            } else {
                 self.report.tier0_calls = self.report.tier0_calls.saturating_add(1);
-                PassiveOnlySanitizer::sanitize("Inspection complete.", SIM_ALLOWED_ORIGIN)
-                    .unwrap_or_default()
-            },
-        );
-        if PassiveOnlySanitizer::sanitize(safe.as_str(), SIM_ALLOWED_ORIGIN).is_err() {
-            self.pending_passive_violation = true;
+            }
+        } else if let Err(err) = res {
+            self.pending_passive_violation = Some(format!(
+                "safe LLM payload unexpectedly rejected by sanitizer: {err}"
+            ));
         }
     }
 }

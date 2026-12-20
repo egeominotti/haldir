@@ -137,7 +137,7 @@ fn push_actor(actors: &mut Vec<SimActor>, role: ActorRole, ip: IpAddr, prefix: &
         session_id: format!("sess-{prefix}-{id}"),
         cwd: "/home/deploy".to_owned(),
         step: 0,
-        burst_remaining: 0,
+        burst_remaining: if role.is_ai_agent() { 2 } else { 0 },
         suspicion_score: 0,
         last_tarpit_path: None,
         last_tarpit_body: None,

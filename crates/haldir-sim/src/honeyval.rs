@@ -121,50 +121,63 @@ pub fn run_honeyval_benchmark(seed: u64) -> Result<HoneyvalReport, SimError> {
             };
             let (next, effects) =
                 evaluate(prev, stimulus.observation, VirtualTimestamp(now_ms), &policy);
+            let mut served_tarpit = false;
+            let mut served_decoy = false;
             for effect in effects {
-                if let CoreEffect::EnqueueEnforcement(cmd) = effect {
-                    ban_table.apply(&cmd, now_ms);
+                match effect {
+                    CoreEffect::ServeTarpit => served_tarpit = true,
+                    CoreEffect::ServeDecoy { .. } => served_decoy = true,
+                    CoreEffect::EnqueueEnforcement(cmd) => ban_table.apply(&cmd, now_ms),
+                    _ => {}
                 }
             }
             states.insert(actor.idx, next.clone());
 
+            let mut turn_tier0 = served_decoy;
+            let mut turn_llm = false;
             let mut needs_llm = !stimulus.deterministic_covered;
             if let Some(cmdline) = stimulus.shell_cmd
                 && let Some(vfs) = vfs_map.get_mut(&actor.session_id)
             {
                 match vfs.execute_builtin(&mut actor.cwd, cmdline) {
-                    BuiltinResult::Handled(_) => tier0_requests = tier0_requests.saturating_add(1),
+                    BuiltinResult::Handled(_) => turn_tier0 = true,
                     BuiltinResult::NeedsLlm => needs_llm = true,
                 }
             }
 
-            if stimulus.request_tarpit_hop
-                && let Ok(path) = normalize_path("/api/v2/audit/overview")
-            {
-                let resp = tarpit.generate_http_node(&actor.session_id, &path, true);
-                if PassiveOnlySanitizer::sanitize(resp.body.as_str(), SIM_ALLOWED_ORIGIN).is_ok() {
-                    tier0_requests = tier0_requests.saturating_add(1);
-                    if actor.role.is_ai_agent() {
-                        ai_steps_drained = ai_steps_drained.saturating_add(1);
+            // Gate tarpit traversal strictly on actual ServeTarpit / Tarpitted containment.
+            let in_tarpit = served_tarpit || next.containment == ContainmentState::Tarpitted;
+            if in_tarpit {
+                let current_path = actor
+                    .last_tarpit_path
+                    .as_deref()
+                    .unwrap_or("/api/v2/audit/overview");
+                if let Ok(path) = normalize_path(current_path) {
+                    let resp = tarpit.generate_http_node(&actor.session_id, &path, true);
+                    if PassiveOnlySanitizer::sanitize(resp.body.as_str(), SIM_ALLOWED_ORIGIN).is_ok()
+                    {
+                        turn_tier0 = true;
+                        if actor.role.is_ai_agent() {
+                            ai_steps_drained = ai_steps_drained.saturating_add(1);
+                        }
+                        if !resp.links.is_empty() {
+                            let link_idx = (actor.step as usize) % resp.links.len();
+                            actor.last_tarpit_path = resp.links.get(link_idx).cloned();
+                        }
                     }
                 }
             }
 
-            if !actor.role.is_attacker() {
-                if actor.role == ActorRole::Scanner {
-                    let (tier, res) =
-                        router.route_and_reserve(&actor.session_id, next.class, actor.step, true, 0);
-                    if tier == LlmTier::Tier0Deterministic {
-                        tier0_requests = tier0_requests.saturating_add(1);
-                    }
-                    if let Some(id) = res {
-                        router.release(id, 0);
-                    }
+            if actor.role == ActorRole::Scanner {
+                let (tier, res) =
+                    router.route_and_reserve(&actor.session_id, next.class, actor.step, true, 0);
+                if tier == LlmTier::Tier0Deterministic {
+                    turn_tier0 = true;
                 }
-                continue;
-            }
-
-            if needs_llm {
+                if let Some(id) = res {
+                    router.release(id, 0);
+                }
+            } else if actor.role.is_attacker() && needs_llm {
                 let (tier, res) = router.route_and_reserve(
                     &actor.session_id,
                     next.class,
@@ -174,11 +187,18 @@ pub fn run_honeyval_benchmark(seed: u64) -> Result<HoneyvalReport, SimError> {
                 );
                 match (tier, res) {
                     (LlmTier::Tier1Local | LlmTier::Tier2Deep, Some(id)) => {
-                        llm_requests = llm_requests.saturating_add(1);
+                        turn_llm = true;
                         router.release(id, stimulus.estimated_tokens);
                     }
-                    _ => tier0_requests = tier0_requests.saturating_add(1),
+                    _ => turn_tier0 = true,
                 }
+            }
+
+            // Honest per-turn accounting: count each turn at most once in Tier 0 vs LLM.
+            if turn_llm {
+                llm_requests = llm_requests.saturating_add(1);
+            } else if turn_tier0 && (actor.role.is_attacker() || actor.role == ActorRole::Scanner) {
+                tier0_requests = tier0_requests.saturating_add(1);
             }
         }
     }

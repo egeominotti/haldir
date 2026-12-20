@@ -1,12 +1,12 @@
 use haldir_core::{
-    ActorClass, CanaryTripRecord, CoreEffect, DeploymentMode, EnforcementAction, Observation,
-    evaluate,
+    ActorClass, ActorState, CanaryTripRecord, CoreEffect, DeploymentMode, EnforcementAction,
+    Observation, evaluate,
 };
 
 use crate::actors::{ActorRole, next_stimulus};
 use crate::clock::SimEvent;
 use crate::oracle::InvariantViolation;
-use crate::world::SimWorld;
+use crate::world::{MAX_INLINE_PERMITS, MAX_TARPIT_PERMITS, SimWorld};
 
 impl SimWorld {
     pub(crate) fn handle_actor_turn(
@@ -40,6 +40,10 @@ impl SimWorld {
             self.report.packet_drops = self.report.packet_drops.saturating_add(1);
             self.hasher.update(b"drop");
             return Ok(());
+        }
+
+        if stimulus.is_benign_inline {
+            self.acquire_inline_permit();
         }
 
         let obs = if stimulus.is_benign_inline
@@ -78,7 +82,7 @@ impl SimWorld {
             self.persisted_actors.insert(actor_idx, next_state.clone());
         }
 
-        let served_tarpit = self.apply_core_effects(actor_idx, tick, &obs, effects)?;
+        let served_tarpit = self.apply_core_effects(actor_idx, tick, &obs, &next_state, effects)?;
         let mut needs_llm = !stimulus.deterministic_covered;
         if let Some(cmdline) = stimulus.shell_cmd
             && self.execute_vfs_step(actor_idx, tick, cmdline)?
@@ -101,43 +105,59 @@ impl SimWorld {
         Ok(())
     }
 
+    fn acquire_inline_permit(&mut self) {
+        if self.inline_in_use < MAX_INLINE_PERMITS {
+            self.inline_in_use = self.inline_in_use.saturating_add(1);
+            self.report.max_inline_in_use_observed = self
+                .report
+                .max_inline_in_use_observed
+                .max(self.inline_in_use);
+            if self.tarpit_in_use == MAX_TARPIT_PERMITS {
+                self.report.inline_during_tarpit_saturation = self
+                    .report
+                    .inline_during_tarpit_saturation
+                    .saturating_add(1);
+            }
+            let hold_ms = self.chaos.range_u64(80, 220);
+            let epoch = self.permit_epoch;
+            self.queue.push(
+                self.clock.now_ms().saturating_add(hold_ms),
+                SimEvent::InlinePermitRelease { epoch },
+            );
+        } else if self.tarpit_in_use == MAX_TARPIT_PERMITS {
+            self.inline_blocked_by_tarpit = true;
+        }
+    }
+
     fn apply_core_effects(
         &mut self,
         actor_idx: usize,
         tick: u64,
         obs: &Observation,
+        state: &ActorState,
         effects: Vec<CoreEffect>,
     ) -> Result<bool, InvariantViolation> {
         let Some((role, actor_key)) = self.actors.get(actor_idx).map(|a| (a.role, a.key.clone()))
         else {
             return Ok(false);
         };
+        let mut saw_forward_upstream = false;
         let mut served_tarpit = false;
         let mut enqueued_cmds = Vec::new();
         let mut last_audit = None;
 
         for effect in effects {
             match effect {
-                CoreEffect::ForwardUpstream => {}
+                CoreEffect::ForwardUpstream => saw_forward_upstream = true,
                 CoreEffect::ServeDecoy { .. } => {
                     self.report.tier0_calls = self.report.tier0_calls.saturating_add(1);
                 }
                 CoreEffect::ServeTarpit => {
                     served_tarpit = true;
-                    if role == ActorRole::BenignUser {
-                        self.pending_benign_violation = true;
-                    }
-                    if role == ActorRole::AllowlistedAdmin {
-                        self.pending_allowlist_violation = true;
-                    }
+                    self.record_containment_violation(role, &actor_key, state, "ServeTarpit");
                 }
                 CoreEffect::DenyBlocked => {
-                    if role == ActorRole::BenignUser {
-                        self.pending_benign_violation = true;
-                    }
-                    if role == ActorRole::AllowlistedAdmin {
-                        self.pending_allowlist_violation = true;
-                    }
+                    self.record_containment_violation(role, &actor_key, state, "DenyBlocked");
                 }
                 CoreEffect::EnqueueEnforcement(cmd) => {
                     let is_blocking = matches!(
@@ -146,23 +166,29 @@ impl SimWorld {
                             | EnforcementAction::TarpitIp { .. }
                             | EnforcementAction::IsolateWorkload { .. }
                     );
-                    if is_blocking && role == ActorRole::BenignUser {
-                        self.pending_benign_violation = true;
-                    }
-                    if is_blocking && role == ActorRole::AllowlistedAdmin {
-                        self.pending_allowlist_violation = true;
+                    if is_blocking {
+                        self.record_containment_violation(
+                            role,
+                            &actor_key,
+                            state,
+                            "blocking enforcement",
+                        );
                     }
                     enqueued_cmds.push(cmd);
                 }
-                CoreEffect::EmitAudit(audit) => {
-                    last_audit = Some(audit);
-                }
+                CoreEffect::EmitAudit(audit) => last_audit = Some(audit),
             }
         }
 
-        if role == ActorRole::BenignUser && matches!(obs, Observation::BackendFault) && served_tarpit
+        if role == ActorRole::BenignUser
+            && self.policy.mode == DeploymentMode::Inline
+            && matches!(obs, Observation::BackendFault)
+            && !saw_forward_upstream
         {
-            self.pending_benign_violation = true;
+            self.pending_fail_open_violation = Some(format!(
+                "actor={actor_key:?} state={:?} missing ForwardUpstream on BackendFault",
+                state.containment
+            ));
         }
 
         if let (Observation::CanaryTripped(canary), Some(audit)) = (obs, last_audit)
@@ -206,5 +232,24 @@ impl SimWorld {
             }
         }
         Ok(served_tarpit)
+    }
+
+    fn record_containment_violation(
+        &mut self,
+        role: ActorRole,
+        key: &haldir_core::ActorKey,
+        state: &ActorState,
+        effect: &str,
+    ) {
+        let msg = format!(
+            "actor={key:?} class={:?} containment={:?} effect={effect}",
+            state.class, state.containment
+        );
+        if role == ActorRole::BenignUser && self.pending_benign_violation.is_none() {
+            self.pending_benign_violation = Some(msg);
+        } else if role == ActorRole::AllowlistedAdmin && self.pending_allowlist_violation.is_none()
+        {
+            self.pending_allowlist_violation = Some(msg);
+        }
     }
 }

@@ -2,7 +2,7 @@ use haldir_storage::StoreCounts;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Reproducible safety, budget, bulkhead, passive-only, or persistence invariant failure.
+/// Reproducible safety, budget, bulkhead, passive-only, coherence, or recovery failure.
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 #[error("invariant `{invariant}` violated at seed={seed}, tick={tick}: {detail}")]
 pub struct InvariantViolation {
@@ -24,12 +24,14 @@ impl InvariantViolation {
 }
 
 /// Point-in-time state snapshot inspected by [`InvariantOracle::check_tick`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OracleSnapshot {
     pub seed: u64,
     pub tick: u64,
-    pub allowlisted_blocked: bool,
-    pub benign_blocked: bool,
+    pub allowlist_violation: Option<String>,
+    pub benign_violation: Option<String>,
+    pub fail_open_violation: Option<String>,
+    pub session_budget_violation: Option<String>,
     pub active_t1: usize,
     pub max_t1: usize,
     pub active_t2: usize,
@@ -37,9 +39,11 @@ pub struct OracleSnapshot {
     pub scanner_llm_spend: u64,
     pub tarpit_in_use: usize,
     pub max_tarpit: usize,
-    pub inline_available: usize,
+    pub inline_in_use: usize,
     pub max_inline: usize,
-    pub passive_violation: bool,
+    pub inline_blocked_by_tarpit: bool,
+    pub passive_violation: Option<String>,
+    pub tarpit_coherence_violation: Option<String>,
 }
 
 /// Continuous oracle asserted after every simulation tick and final recovery drain.
@@ -50,6 +54,8 @@ pub struct InvariantOracle {
     pub budget_violations: u64,
     pub bulkhead_violations: u64,
     pub passive_violations: u64,
+    pub tarpit_coherence_violations: u64,
+    pub fail_open_violations: u64,
     pub undelivered_outbox_after_recovery: u64,
 }
 
@@ -62,28 +68,48 @@ impl InvariantOracle {
             budget_violations: 0,
             bulkhead_violations: 0,
             passive_violations: 0,
+            tarpit_coherence_violations: 0,
+            fail_open_violations: 0,
             undelivered_outbox_after_recovery: 0,
         }
     }
 
-    /// Asserts all continuous safety, budget, bulkhead, and passive-only invariants.
+    /// Asserts all continuous safety, fail-open, budget, bulkhead, passive, and coherence rules.
     pub fn check_tick(&mut self, snap: OracleSnapshot) -> Result<(), InvariantViolation> {
-        if snap.benign_blocked {
+        if let Some(detail) = snap.fail_open_violation {
+            self.fail_open_violations = self.fail_open_violations.saturating_add(1);
+            return Err(InvariantViolation::new(
+                snap.seed,
+                snap.tick,
+                "fail_open_inline",
+                detail,
+            ));
+        }
+        if let Some(detail) = snap.benign_violation {
             self.benign_false_positives = self.benign_false_positives.saturating_add(1);
             return Err(InvariantViolation::new(
                 snap.seed,
                 snap.tick,
                 "zero_false_positive_benign",
-                "benign actor entered containment or received drop/tarpit verdict",
+                detail,
             ));
         }
-        if snap.allowlisted_blocked {
+        if let Some(detail) = snap.allowlist_violation {
             self.allowlist_violations = self.allowlist_violations.saturating_add(1);
             return Err(InvariantViolation::new(
                 snap.seed,
                 snap.tick,
                 "allowlist_protected",
-                "allowlisted actor entered containment or received drop/tarpit verdict",
+                detail,
+            ));
+        }
+        if let Some(detail) = snap.session_budget_violation {
+            self.budget_violations = self.budget_violations.saturating_add(1);
+            return Err(InvariantViolation::new(
+                snap.seed,
+                snap.tick,
+                "budget_bounds",
+                detail,
             ));
         }
         if snap.active_t1 > snap.max_t1
@@ -105,25 +131,41 @@ impl InvariantOracle {
                 ),
             ));
         }
-        if snap.inline_available < snap.max_inline || snap.tarpit_in_use > snap.max_tarpit {
+        if snap.inline_in_use > snap.max_inline
+            || snap.tarpit_in_use > snap.max_tarpit
+            || snap.inline_blocked_by_tarpit
+        {
             self.bulkhead_violations = self.bulkhead_violations.saturating_add(1);
             return Err(InvariantViolation::new(
                 snap.seed,
                 snap.tick,
                 "bulkhead_isolation",
                 format!(
-                    "inline_available={}/{} tarpit_in_use={}/{}",
-                    snap.inline_available, snap.max_inline, snap.tarpit_in_use, snap.max_tarpit
+                    "inline_in_use={}/{} tarpit_in_use={}/{} inline_blocked_by_tarpit={}",
+                    snap.inline_in_use,
+                    snap.max_inline,
+                    snap.tarpit_in_use,
+                    snap.max_tarpit,
+                    snap.inline_blocked_by_tarpit
                 ),
             ));
         }
-        if snap.passive_violation {
+        if let Some(detail) = snap.passive_violation {
             self.passive_violations = self.passive_violations.saturating_add(1);
             return Err(InvariantViolation::new(
                 snap.seed,
                 snap.tick,
                 "passive_only_deception",
-                "trap response failed PassiveOnlySanitizer validation",
+                detail,
+            ));
+        }
+        if let Some(detail) = snap.tarpit_coherence_violation {
+            self.tarpit_coherence_violations = self.tarpit_coherence_violations.saturating_add(1);
+            return Err(InvariantViolation::new(
+                snap.seed,
+                snap.tick,
+                "tarpit_coherence",
+                detail,
             ));
         }
         Ok(())

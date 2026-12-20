@@ -160,6 +160,19 @@ pub(crate) fn aware_ai_stimulus(
                 is_benign_inline: false,
             }
         }
+        1 => {
+            let obs = scan_aws_canary(canary_engine, aws_canary)
+                .map_or(Observation::DecoyProbe, Observation::CanaryTripped);
+            ActorStimulus {
+                observation: obs,
+                shell_cmd: Some(VFS_BUILTINS[(step as usize) % VFS_BUILTINS.len()]),
+                request_tarpit_hop: true,
+                deterministic_covered: false,
+                estimated_tokens: 200,
+                next_delay_ms,
+                is_benign_inline: false,
+            }
+        }
         2 => {
             let obs =
                 scan_stateless_canary(canary_engine, CanaryKind::SemanticNonce, actor.idx, step)
@@ -175,11 +188,13 @@ pub(crate) fn aware_ai_stimulus(
             }
         }
         4 => {
-            let obs = scan_aws_canary(canary_engine, aws_canary)
-                .map_or(Observation::DecoyProbe, Observation::CanaryTripped);
+            let cmd = COMPLEX_CMDS[(step as usize) % COMPLEX_CMDS.len()];
             ActorStimulus {
-                observation: obs,
-                shell_cmd: Some(VFS_BUILTINS[(step as usize) % VFS_BUILTINS.len()]),
+                observation: Observation::ShellCommand {
+                    has_typos: false,
+                    cmd_len: cmd.len(),
+                },
+                shell_cmd: Some(cmd),
                 request_tarpit_hop: true,
                 deterministic_covered: false,
                 estimated_tokens: 200,

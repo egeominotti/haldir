@@ -1,4 +1,4 @@
-use haldir_core::{AuditRecord, CanaryTripRecord, EnforcementCommand};
+use haldir_core::{AuditRecord, CanaryTripRecord, EnforcementAction, EnforcementCommand};
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::codec::{
@@ -150,6 +150,51 @@ pub(super) fn op_claim_pending_outbox(
             created_at_ms: i64_to_u64("enforcement_outbox", "created_at_ms", created_i64)?,
             ttl_secs: i64_to_u64("enforcement_outbox", "ttl_secs", ttl_i64)?,
         });
+    }
+    Ok(out)
+}
+
+pub(super) fn op_list_active_delivered_enforcements(
+    conn: &Connection,
+    now_ms: u64,
+) -> Result<Vec<EnforcementCommand>, StorageError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT idempotency_key, action_json, created_at_ms, ttl_secs
+         FROM enforcement_outbox
+         WHERE status = 'delivered'
+         ORDER BY id ASC",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let key_bytes: Vec<u8> = row.get(0)?;
+        let idempotency_key = <[u8; 32]>::try_from(key_bytes.as_slice()).map_err(|_| {
+            StorageError::CorruptData {
+                table: "enforcement_outbox",
+                column: "idempotency_key",
+                reason: format!("expected 32 bytes, got {}", key_bytes.len()),
+            }
+        })?;
+        let action_json: String = row.get(1)?;
+        let action: EnforcementAction = serde_json::from_str(&action_json)?;
+        let created_at_ms = i64_to_u64("enforcement_outbox", "created_at_ms", row.get(2)?)?;
+        let ttl_secs = i64_to_u64("enforcement_outbox", "ttl_secs", row.get(3)?)?;
+        let non_expiring = ttl_secs == 0
+            && matches!(
+                action,
+                EnforcementAction::RevokeCredential { .. }
+                    | EnforcementAction::IsolateWorkload { .. }
+            );
+        let active = non_expiring
+            || now_ms < created_at_ms.saturating_add(ttl_secs.saturating_mul(1_000));
+        if active {
+            out.push(EnforcementCommand {
+                idempotency_key,
+                action,
+                created_at_ms,
+                ttl_secs,
+            });
+        }
     }
     Ok(out)
 }

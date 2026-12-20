@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use haldir_core::{
@@ -18,7 +18,7 @@ use crate::oracle::{InvariantOracle, InvariantViolation};
 
 pub(crate) const SIM_ALLOWED_ORIGIN: &str = "https://decoy.haldir.local";
 pub(crate) const MAX_INLINE_PERMITS: usize = 32;
-pub(crate) const MAX_TARPIT_PERMITS: usize = 8;
+pub(crate) const MAX_TARPIT_PERMITS: usize = 4;
 const OUTBOX_DRAIN_INTERVAL_MS: u64 = 100;
 
 /// Single-threaded Deterministic Simulation Testing world wrapping real Haldir production crates.
@@ -44,14 +44,20 @@ pub struct SimWorld {
     pub(crate) vfs_sessions: BTreeMap<String, VirtualFs>,
     pub(crate) persisted_actors: BTreeMap<usize, ActorState>,
     pub(crate) persisted_vfs: BTreeMap<String, Vec<VfsDelta>>,
+    pub(crate) delivered_revocations: BTreeSet<[u8; 32]>,
     pub(crate) inflight_llm: BTreeMap<u64, ReservationId>,
     pub(crate) next_llm_key: u64,
-    pub(crate) tarpit_permits_in_use: usize,
-    pub(crate) inline_permits_available: usize,
+    pub(crate) permit_epoch: u64,
+    pub(crate) tarpit_in_use: usize,
+    pub(crate) inline_in_use: usize,
+    pub(crate) inline_blocked_by_tarpit: bool,
+    pub(crate) outbox_drain_scheduled: bool,
     pub(crate) scanner_llm_spend: u64,
-    pub(crate) pending_benign_violation: bool,
-    pub(crate) pending_allowlist_violation: bool,
-    pub(crate) pending_passive_violation: bool,
+    pub(crate) pending_benign_violation: Option<String>,
+    pub(crate) pending_allowlist_violation: Option<String>,
+    pub(crate) pending_fail_open_violation: Option<String>,
+    pub(crate) pending_passive_violation: Option<String>,
+    pub(crate) pending_coherence_violation: Option<String>,
     pub(crate) report: SimReport,
     pub(crate) hasher: blake3::Hasher,
 }
@@ -81,14 +87,13 @@ impl SimWorld {
         let actors = build_dst_population();
         let mut actor_states = BTreeMap::new();
         let mut vfs_sessions = BTreeMap::new();
-        let env_secret = aws_canary.token.clone();
         let readme_nonce = format!("sim-readme-{}", cfg.seed);
         for actor in &actors {
             actor_states.insert(actor.idx, ActorState::new(actor.key.clone()));
             if actor.role.is_attacker() {
                 vfs_sessions.insert(
                     actor.session_id.clone(),
-                    VirtualFs::with_ubuntu_seed(&env_secret, &readme_nonce),
+                    VirtualFs::with_ubuntu_seed(&aws_canary.token, &readme_nonce),
                 );
             }
         }
@@ -122,14 +127,20 @@ impl SimWorld {
             vfs_sessions,
             persisted_actors: BTreeMap::new(),
             persisted_vfs: BTreeMap::new(),
+            delivered_revocations: BTreeSet::new(),
             inflight_llm: BTreeMap::new(),
             next_llm_key: 1,
-            tarpit_permits_in_use: 0,
-            inline_permits_available: MAX_INLINE_PERMITS,
+            permit_epoch: 1,
+            tarpit_in_use: 0,
+            inline_in_use: 0,
+            inline_blocked_by_tarpit: false,
+            outbox_drain_scheduled: false,
             scanner_llm_spend: 0,
-            pending_benign_violation: false,
-            pending_allowlist_violation: false,
-            pending_passive_violation: false,
+            pending_benign_violation: None,
+            pending_allowlist_violation: None,
+            pending_fail_open_violation: None,
+            pending_passive_violation: None,
+            pending_coherence_violation: None,
             report: SimReport::new(cfg),
             hasher,
         })
@@ -138,7 +149,6 @@ impl SimWorld {
     /// Runs the full simulation, crash/restart recovery, outbox drain, and invariant checks.
     pub fn run(mut self) -> Result<SimReport, InvariantViolation> {
         self.schedule_initial_events();
-
         let restart_tick = self
             .cfg
             .chaos
@@ -171,13 +181,19 @@ impl SimWorld {
         let base_ms = self.clock.now_ms();
         for idx in 0..self.actors.len() {
             let offset = self.chaos.range_u64(1, 50);
-            self.queue
-                .push(base_ms.saturating_add(offset), SimEvent::ActorTurn { actor_idx: idx });
+            self.queue.push(
+                base_ms.saturating_add(offset),
+                SimEvent::ActorTurn { actor_idx: idx },
+            );
         }
-        self.queue.push(
-            base_ms.saturating_add(OUTBOX_DRAIN_INTERVAL_MS),
-            SimEvent::OutboxDrain,
-        );
+        self.schedule_outbox_drain(base_ms.saturating_add(OUTBOX_DRAIN_INTERVAL_MS));
+    }
+
+    pub(crate) fn schedule_outbox_drain(&mut self, at_ms: u64) {
+        if !self.outbox_drain_scheduled {
+            self.outbox_drain_scheduled = true;
+            self.queue.push(at_ms, SimEvent::OutboxDrain);
+        }
     }
 
     fn dispatch_event(&mut self, event: SimEvent, tick: u64) -> Result<(), InvariantViolation> {
@@ -192,14 +208,27 @@ impl SimWorld {
                 self.handle_llm_complete(reservation_key, actor_idx, actual_tokens, failed, tick);
                 Ok(())
             }
+            SimEvent::InlinePermitRelease { epoch } => {
+                if epoch == self.permit_epoch {
+                    self.inline_in_use = self.inline_in_use.saturating_sub(1);
+                }
+                Ok(())
+            }
+            SimEvent::TarpitPermitRelease { epoch } => {
+                if epoch == self.permit_epoch {
+                    self.tarpit_in_use = self.tarpit_in_use.saturating_sub(1);
+                }
+                Ok(())
+            }
             SimEvent::EnforcerRecover => {
-                self.queue.push(self.clock.now_ms(), SimEvent::OutboxDrain);
+                self.schedule_outbox_drain(self.clock.now_ms());
                 Ok(())
             }
             SimEvent::OutboxDrain => {
+                self.outbox_drain_scheduled = false;
                 self.handle_outbox_drain(tick)?;
                 let next_drain = self.clock.now_ms().saturating_add(OUTBOX_DRAIN_INTERVAL_MS);
-                self.queue.push(next_drain, SimEvent::OutboxDrain);
+                self.schedule_outbox_drain(next_drain);
                 Ok(())
             }
             SimEvent::Restart => self.handle_restart(tick),
@@ -224,11 +253,18 @@ impl SimWorld {
         self.report.budget_violations = self.oracle.budget_violations;
         self.report.bulkhead_violations = self.oracle.bulkhead_violations;
         self.report.passive_violations = self.oracle.passive_violations;
+        self.report.tarpit_coherence_violations = self.oracle.tarpit_coherence_violations;
+        self.report.fail_open_violations = self.oracle.fail_open_violations;
         self.report.undelivered_outbox_after_recovery = self.oracle.undelivered_outbox_after_recovery;
 
         self.hasher.update(&self.report.events_processed.to_le_bytes());
         self.hasher.update(&self.report.restarts.to_le_bytes());
         self.hasher.update(&self.report.outbox_delivered.to_le_bytes());
+        self.hasher.update(&self.report.tarpit_shed_count.to_le_bytes());
+        self.hasher
+            .update(&self.report.inline_during_tarpit_saturation.to_le_bytes());
+        self.hasher
+            .update(&self.report.delivered_revocations_rehydrated.to_le_bytes());
         self.hasher.update(&self.report.canary_trips.to_le_bytes());
         self.hasher.update(&self.report.ai_steps_drained.to_le_bytes());
         self.report.state_digest = *self.hasher.finalize().as_bytes();

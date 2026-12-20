@@ -17,24 +17,37 @@ fn test_dst_200_seeds_inline_and_standalone_zero_invariant_violations() {
     assert_eq!(summary.budget_violations, 0);
     assert_eq!(summary.bulkhead_violations, 0);
     assert_eq!(summary.passive_violations, 0);
+    assert_eq!(summary.tarpit_coherence_violations, 0);
+    assert_eq!(summary.fail_open_violations, 0);
     assert_eq!(summary.undelivered_outbox_after_recovery, 0);
     assert!(summary.total_restarts >= 200);
     assert!(summary.total_outbox_delivered > 0);
+    assert!(summary.total_delivered_revocations_rehydrated > 0);
     assert!(summary.total_llm_faults_injected > 0);
     assert!(summary.total_backend_faults_injected > 0);
     assert!(summary.total_enforcer_outages > 0);
     assert!(summary.total_packet_drops > 0);
     assert!(summary.total_reordered_events > 0);
+    assert_eq!(summary.max_tarpit_in_use_observed, 4);
+    assert!(summary.total_tarpit_shed > 0);
+    assert!(summary.total_inline_during_tarpit_saturation > 0);
     assert_ne!(summary.aggregate_digest, [0u8; 32]);
     println!(
-        "DST summary: seeds={} (inline={} standalone={}) events={} restarts={} outbox_delivered={} \
-backend_faults={} llm_faults={} outages={} drops={} reordered={} digest={:02x?}",
+        "DST summary: seeds={} (inline={} standalone={}) events={} restarts={} \
+outbox_delivered={} revocations_rehydrated={} tarpit_shed={} inline_during_sat={} \
+max_tarpit={} max_inline={} backend_faults={} llm_faults={} outages={} drops={} \
+reordered={} digest={:02x?}",
         summary.seeds_run,
         summary.inline_seeds,
         summary.standalone_seeds,
         summary.total_events,
         summary.total_restarts,
         summary.total_outbox_delivered,
+        summary.total_delivered_revocations_rehydrated,
+        summary.total_tarpit_shed,
+        summary.total_inline_during_tarpit_saturation,
+        summary.max_tarpit_in_use_observed,
+        summary.max_inline_in_use_observed,
         summary.total_backend_faults_injected,
         summary.total_llm_faults_injected,
         summary.total_enforcer_outages,
@@ -94,50 +107,70 @@ fn test_honeyval_benchmark_metrics() {
 }
 
 #[test]
-fn test_oracle_detects_allowlist_and_budget_violations() {
+fn test_oracle_detects_distinct_invariants() {
     let mut oracle = InvariantOracle::new();
 
-    let err = oracle
-        .check_tick(OracleSnapshot {
-            seed: 99,
-            tick: 17,
-            allowlisted_blocked: true,
-            benign_blocked: false,
-            active_t1: 0,
-            max_t1: 4,
-            active_t2: 0,
-            max_t2: 1,
-            scanner_llm_spend: 0,
-            tarpit_in_use: 0,
-            max_tarpit: 16,
-            inline_available: 16,
-            max_inline: 16,
-            passive_violation: false,
-        })
+    let allow_err = oracle
+        .check_tick(base_snapshot(99, 17))
         .expect_err("allowlist violation must be rejected");
-    assert_eq!(err.seed, 99);
-    assert_eq!(err.tick, 17);
-    assert_eq!(err.invariant, "allowlist_protected");
+    assert_eq!(allow_err.seed, 99);
+    assert_eq!(allow_err.tick, 17);
+    assert_eq!(allow_err.invariant, "allowlist_protected");
 
+    let mut budget_snap = clean_snapshot(101, 23);
+    budget_snap.session_budget_violation = Some("session=s1 t1=5000/4096".to_owned());
     let budget_err = oracle
-        .check_tick(OracleSnapshot {
-            seed: 101,
-            tick: 23,
-            allowlisted_blocked: false,
-            benign_blocked: false,
-            active_t1: 5,
-            max_t1: 4,
-            active_t2: 0,
-            max_t2: 1,
-            scanner_llm_spend: 0,
-            tarpit_in_use: 16,
-            max_tarpit: 16,
-            inline_available: 16,
-            max_inline: 16,
-            passive_violation: false,
-        })
-        .expect_err("budget violation must be rejected");
-    assert_eq!(budget_err.seed, 101);
-    assert_eq!(budget_err.tick, 23);
+        .check_tick(budget_snap)
+        .expect_err("session budget violation must be rejected");
     assert_eq!(budget_err.invariant, "budget_bounds");
+
+    let mut fail_open_snap = clean_snapshot(102, 24);
+    fail_open_snap.fail_open_violation = Some("missing ForwardUpstream".to_owned());
+    assert_eq!(
+        oracle.check_tick(fail_open_snap).unwrap_err().invariant,
+        "fail_open_inline"
+    );
+
+    let mut coherence_snap = clean_snapshot(103, 25);
+    coherence_snap.tarpit_coherence_violation = Some("body drifted on repeat visit".to_owned());
+    assert_eq!(
+        oracle.check_tick(coherence_snap).unwrap_err().invariant,
+        "tarpit_coherence"
+    );
+
+    let mut bulkhead_snap = clean_snapshot(104, 26);
+    bulkhead_snap.inline_blocked_by_tarpit = true;
+    assert_eq!(
+        oracle.check_tick(bulkhead_snap).unwrap_err().invariant,
+        "bulkhead_isolation"
+    );
+}
+
+fn clean_snapshot(seed: u64, tick: u64) -> OracleSnapshot {
+    OracleSnapshot {
+        seed,
+        tick,
+        allowlist_violation: None,
+        benign_violation: None,
+        fail_open_violation: None,
+        session_budget_violation: None,
+        active_t1: 0,
+        max_t1: 4,
+        active_t2: 0,
+        max_t2: 1,
+        scanner_llm_spend: 0,
+        tarpit_in_use: 4,
+        max_tarpit: 4,
+        inline_in_use: 2,
+        max_inline: 32,
+        inline_blocked_by_tarpit: false,
+        passive_violation: None,
+        tarpit_coherence_violation: None,
+    }
+}
+
+fn base_snapshot(seed: u64, tick: u64) -> OracleSnapshot {
+    let mut snap = clean_snapshot(seed, tick);
+    snap.allowlist_violation = Some("actor=10.0.0.7 verdict=Drop".to_owned());
+    snap
 }

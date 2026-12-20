@@ -46,6 +46,12 @@ pub enum SimEvent {
         actual_tokens: u32,
         failed: bool,
     },
+    InlinePermitRelease {
+        epoch: u64,
+    },
+    TarpitPermitRelease {
+        epoch: u64,
+    },
     EnforcerRecover,
     OutboxDrain,
     Restart,

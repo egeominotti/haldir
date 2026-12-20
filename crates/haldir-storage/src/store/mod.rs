@@ -66,6 +66,10 @@ pub(super) enum StoreMsg {
         limit: usize,
         reply: Reply<Vec<OutboxRow>>,
     },
+    ListActiveDeliveredEnforcements {
+        now_ms: u64,
+        reply: Reply<Vec<EnforcementCommand>>,
+    },
     AckOutbox {
         id: i64,
         reply: Reply<()>,

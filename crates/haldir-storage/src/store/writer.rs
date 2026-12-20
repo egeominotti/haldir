@@ -10,7 +10,8 @@ use super::ops_canaries::{
     op_revoke_canary, op_save_canary,
 };
 use super::ops_outbox::{
-    op_ack_outbox, op_claim_pending_outbox, op_nack_outbox, op_record_trip_atomic,
+    op_ack_outbox, op_claim_pending_outbox, op_list_active_delivered_enforcements,
+    op_nack_outbox, op_record_trip_atomic,
 };
 use super::{StorageError, StoreMsg};
 
@@ -33,6 +34,9 @@ pub(super) fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<StoreMsg>) {
                 limit,
                 reply,
             } => reply.send(op_claim_pending_outbox(&conn, now_ms, limit)),
+            StoreMsg::ListActiveDeliveredEnforcements { now_ms, reply } => {
+                reply.send(op_list_active_delivered_enforcements(&conn, now_ms))
+            }
             StoreMsg::AckOutbox { id, reply } => reply.send(op_ack_outbox(&conn, id)),
             StoreMsg::NackOutbox {
                 id,
