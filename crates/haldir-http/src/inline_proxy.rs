@@ -23,6 +23,8 @@ use crate::persist::{deterministic_canary_id, evaluate_and_apply, now_unix_ms};
 use crate::state::{HttpState, PeerInfo, RequestContext};
 use crate::tarpit_stream::serve_tarpit_node;
 
+const UPSTREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+
 enum InlineDecision {
     Forward,
     Block,
@@ -197,11 +199,15 @@ async fn forward_upstream(
         builder = builder.body(reqwest::Body::wrap_stream(req.into_body().into_data_stream()));
     }
 
-    let upstream_resp = match builder.send().await {
-        Ok(resp) => resp,
-        Err(err) => {
+    let upstream_resp = match tokio::time::timeout(UPSTREAM_HEADER_TIMEOUT, builder.send()).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => {
             warn!(error = %err, target, "upstream request failed");
             return (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response();
+        }
+        Err(_) => {
+            warn!(target, "upstream response headers timed out");
+            return (StatusCode::GATEWAY_TIMEOUT, "upstream timeout").into_response();
         }
     };
 

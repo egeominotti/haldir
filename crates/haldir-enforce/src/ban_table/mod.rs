@@ -166,10 +166,7 @@ impl BanTable {
 
         let current = self.state.load();
         let mut next = (**current).clone();
-        let near_cap = next.ip_rules.len() >= self.max_entries
-            || next.session_rules.len() >= self.max_entries
-            || next.workload_rules.len() >= self.max_entries;
-        if (*applies).is_multiple_of(PRUNE_INTERVAL) || near_cap {
+        if (*applies).is_multiple_of(PRUNE_INTERVAL) {
             prune_expired(&mut next, now_ms);
         }
         apply_to_snapshot(&mut next, cmd, now_ms, self.max_entries);

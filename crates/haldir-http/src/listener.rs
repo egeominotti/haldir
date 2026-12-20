@@ -16,7 +16,6 @@ use crate::state::{HttpDeps, HttpError, HttpServerConfig, HttpState};
 
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const CONN_CAP_HEADROOM: usize = 64;
 
 /// Dual-listener HTTP/API/MCP server exposing both the traffic surface and internal admin/sidecar endpoints.
@@ -67,12 +66,13 @@ impl HaldirHttpServer {
         };
 
         // `reqwest` uses `rustls` (`aws-lc-rs` with hybrid PQ X25519MLKEM768) and streaming bodies.
+        // Do NOT set `read_timeout` here: it wraps streaming response bodies and would sever
+        // legitimately quiet MCP/SSE streams; header latency is bounded in `inline_proxy.rs`.
         let http_client = reqwest::Client::builder()
             .redirect(Policy::none())
             .tcp_nodelay(true)
             .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
             .pool_idle_timeout(UPSTREAM_POOL_IDLE_TIMEOUT)
-            .read_timeout(UPSTREAM_READ_TIMEOUT)
             .pool_max_idle_per_host(64)
             .build()
             .map_err(|err| HttpError::ClientBuild(err.to_string()))?;
