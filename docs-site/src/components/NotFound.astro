@@ -1,0 +1,47 @@
+---
+// 404 page body: a request that runs into a wall, then the ways back.
+import IsoScene from './IsoScene.astro';
+import { visibleStop } from '../scripts/iso.js';
+
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
+
+const LINKS = [
+  { href: base, label: 'Home', note: 'what Haldir does, with a honeypot you can play' },
+  { href: `${base}docs/`, label: 'Quickstart & Install', note: 'install the binary and run the demo' },
+  { href: `${base}docs/detection/`, label: 'Detection & Mazes', note: 'how the bait and the maze work' },
+  { href: `${base}docs/proxies/`, label: 'Reverse Proxies', note: 'configs for six proxies' },
+  { href: `${base}docs/cli/`, label: 'CLI, TUI & SIGHUP', note: 'every command and key' },
+];
+
+const WALL = { at: [4.6, -1.5], size: [0.4, 3], h: 1.5 };
+---
+
+<p>Nothing lives at this address. Unlike the paths Haldir plants for crawlers, this dead end is real.</p>
+
+<figure class="iso-figure">
+  <IsoScene
+    id="notfound"
+    label="Isometric diagram. A request follows a path that stops at a wall. The page that should be behind the wall is missing."
+    blocks={[
+      { at: [0, -0.7], size: [1.4, 1.4], h: 0.7, tone: 'ink' },
+      { ...WALL, tone: 'warn' },
+      { at: [6.4, -0.8], size: [1.6, 1.6], h: 0.6, tone: 'muted' },
+    ]}
+    routes={[{ points: [[1.4, 0], [visibleStop(WALL.at[0], WALL.h), 0]], tone: 'ink' }]}
+    captions={[
+      { at: [0, -0.7, 0.7], dx: -10, dy: -12, lines: [{ text: 'YOUR REQUEST' }] },
+      { at: [4.6, -1.5, 1.5], dx: -10, dy: -12, lines: [{ text: '404', tone: 'warn' }] },
+      { at: [8.2, 0], dx: 6, dy: 18, lines: [{ text: 'no page here', tone: 'muted' }] },
+    ]}
+  />
+  <figcaption>The address is wrong or the page moved. Search with <kbd>/</kbd>, or pick a way back below.</figcaption>
+</figure>
+
+<ul>
+  {LINKS.map((link) => (
+    <li>
+      <a href={link.href}>{link.label}</a>: {link.note}
+    </li>
+  ))}
+</ul>

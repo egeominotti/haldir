@@ -14,7 +14,7 @@ const stopLeaf = visibleStop(6, 0.3);
 <figure class="iso-figure">
   <IsoScene
     id="mazegraph"
-    label="Isometric tree. The trap path leads to three fake pages, and each of them links to three more, without end."
+    label="Isometric tree. The trap path leads to fake pages, and each of them links to more fake pages, without end. A real page carries three to five links; the drawing shows three."
     blocks={[{ at: [0, -0.6], size: [1.2, 1.2], h: 0.7, tone: 'warn' }, ...pages, ...leaves]}
     routes={[
       { points: [[1.2, -0.3], [2, -0.3], [2, PARENTS[0]], [stopPage, PARENTS[0]]], tone: 'warn' },
@@ -25,7 +25,7 @@ const stopLeaf = visibleStop(6, 0.3);
     captions={[
       { at: [0, 0, 0.7], dx: -10, dy: -6, anchor: 'end', lines: [{ text: 'TRAP PATH', tone: 'warn' }] },
       { at: [3, -3.2, 0.6], dx: -10, dy: -12, lines: [{ text: 'FAKE PAGES', tone: 'warn' }] },
-      { at: [6.85, 3.5], dx: 6, dy: 18, lines: [{ text: 'MORE LINKS' }, { text: 'on every page', tone: 'muted', sub: true }] },
+      { at: [6.85, 3.5], dx: 6, dy: 18, lines: [{ text: 'MORE LINKS' }, { text: '3 to 5 on every page', tone: 'muted', sub: true }] },
     ]}
   />
   <figcaption>

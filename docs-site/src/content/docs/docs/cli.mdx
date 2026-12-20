@@ -1,6 +1,6 @@
 ---
 title: CLI, TUI & SIGHUP
-description: Complete Haldir CLI subcommands, interactive monochrome SOC TUI keybindings, forensic reports, zero-downtime SIGHUP reload, and secret hygiene.
+description: Complete Haldir CLI subcommands, interactive SOC TUI keybindings, forensic reports, zero-downtime SIGHUP reload, and secret hygiene.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -19,7 +19,7 @@ The single `haldir` binary handles initialization, daemon execution, validation,
 | `haldir init` | `--output haldir.toml`, `--data-dir ./haldir-data`, `--profile default\|wordpress\|api\|mcp\|k8s`, `--force` | Generate mode-`0600` keys, starter TOML, and SQLite WAL DB |
 | `haldir run` | `--config <path>`, `--quiet` | Start the Haldir HTTP/SSH/enforcement daemon |
 | `haldir validate-config` | `--config <path>` | Parse and validate TOML without binding sockets |
-| `haldir canary generate` | `--kind route\|aws-key\|bearer\|api-key\|mcp-tool\|semantic\|ssh-pubkey`, `--config <path>`, `--pubkey <sha256>` | Mint and persist a canary artifact in SQLite |
+| `haldir canary generate` | `--kind route\|aws-key\|bearer\|api-key\|mcp-tool\|semantic\|ssh-pubkey`, `--config <path>`, `--pubkey SHA256:<fingerprint>` (required with `--kind ssh-pubkey`, rejected otherwise) | Mint and persist a canary artifact in SQLite |
 | `haldir canary revoke` | `--id <16-hex-id>`, `--config <path>` | Revoke an active canary by its 16-char hex ID |
 | `haldir canary list` | `--config <path>`, `--json` | List all registered canaries (active and revoked) without leaking secrets |
 | `haldir bans list` | `--config <path>`, `--json` | List active bans from the live daemon (falling back to SQLite WAL) |
@@ -77,23 +77,24 @@ The control-plane admin listener (`http.admin_listen_addr`, default `127.0.0.1:9
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /healthz` | Process liveness probe (`200 OK`) for systemd, load balancers, and Kubernetes `livenessProbe` |
-| `GET /readyz` | Readiness probe verifying active listeners and SQLite WAL availability for `readinessProbe` |
+| `GET /readyz` | Readiness probe for `readinessProbe`: answers `200` with `{"status":"ready"}` once the listener is serving; it runs no dependency checks |
 | `GET /_haldir/admin/bans` | JSON list of currently active in-memory bans |
 | `POST /_haldir/admin/unban` | Immediate live unban (`{"ip":"..."}`, signed with `X-Haldir-Signature-256` when `HALDIR_INGEST_SECRET` is set) |
+| `GET /_haldir/admin/bait-snippet` | The live web-bait snippet, for proxy header injection or HTML templates |
 
 For Kubernetes DaemonSets running Cilium Tetragon on a local Unix domain socket, point `tetragon.grpc_endpoint` at a `unix://` URI:
 
 ```toml title="haldir.toml (Tetragon local Unix socket)"
 [tetragon]
 enabled = true
-grpc_endpoint = "unix:///var/run/cilium/tetragon/tetragon.sock"
+grpc_endpoint = "unix:///var/run/tetragon/tetragon.sock"
 ```
 
 <span id="top" />
 
 ## Interactive SOC TUI (`haldir top`)
 
-Monitor live decisions, active bans, trap counters, and maze hops in a monochrome `ratatui` terminal UI.
+Monitor live decisions, active bans, trap counters, and maze hops in a `ratatui` terminal UI: white and gray, with green, yellow and red for status.
 
 Four tabs: **`1 Overview`**, **`2 Active Bans`**, **`3 Traps & Canaries`**, and **`4 Live Maze`**.
 
@@ -107,7 +108,7 @@ Four tabs: **`1 Overview`**, **`2 Active Bans`**, **`3 Traps & Canaries`**, and 
 | `Enter` | Open Incident Inspector modal for the selected event or ban |
 | `e` | Export read-only mode-`0600` JSON snapshot (`haldir-snapshot-<unix_ms>.json`) |
 | `Space` | Pause or resume live polling |
-| `r` | Trigger immediate refresh (live) or replay demo sequence (`--demo`) |
+| `r` | Trigger immediate refresh (live), or replay the demo once it has finished (`--demo`) |
 | `?` | Toggle full help modal overlay |
 | `q` / `Esc` / `Ctrl-C` | Exit cleanly (or close active modal) |
 
@@ -145,8 +146,10 @@ kill -HUP "$(pidof haldir)"
 
 | Scope | Configuration Keys |
 | --- | --- |
-| Hot-reloaded (`ArcSwap`) | `allowlist_cidrs`, `shadow_mode`, `nat_safe_inline_blocking`, `heuristic_blocking`, `blocked_ai_sink`, `http.maze_template`, `http.exploit_traps`, `http.inject_web_canaries`, `http.allowed_origin`, SQLite canaries, `[canary]` keyring & `HALDIR_INGEST_SECRET`, `[classifier]`, `[router]` |
-| Restart required | `mode`, `http.enabled`, `http.listen_addr`, `http.admin_listen_addr`, `http.check_listen_addr`, `http.upstream_url`, `http.proxy_protocol_v2`, `http.tls_cert_path`/`tls_key_path`, `http.inline_proxy_permits`, `http.tarpit_permits`, `[ssh]`, `[storage]`, `[llm]`, `[enforce]`, `[tetragon]`, `[observability]` |
+| Hot-reloaded (`ArcSwap`) | `allowlist_cidrs`, `shadow_mode`, `nat_safe_inline_blocking`, `heuristic_blocking`, `blocked_ai_sink`, `http.maze_template`, `http.exploit_traps`, `http.inject_web_canaries`, `http.allowed_origin`, SQLite canaries, `[canary]` keyring & `HALDIR_INGEST_SECRET`, `[classifier]` |
+| Restart required | `mode`, `http.enabled`, `http.listen_addr`, `http.admin_listen_addr`, `http.check_listen_addr`, `http.upstream_url`, `http.proxy_protocol_v2`, `http.tls_cert_path`/`tls_key_path`, `http.inline_proxy_permits`, `http.tarpit_permits`, `[ssh]`, `[router]`, `[storage]`, `[llm]`, `[enforce]`, `[tetragon]`, `[observability]` |
+
+A reload reaches the HTTP and forward-auth surfaces and the in-memory ban table. The SSH honeypot, Tetragon, and the firewall, XDP, Cloudflare and CrowdSec enforcers keep the values they started with, `allowlist_cidrs` included, until a restart.
 
 <Aside type="note" title="Fail-Closed Reload Validation">
   Invalid TOML or unreadable secrets abort the reload, keep the running config active, and increment `haldir_config_reload_failed_total`. Successful reloads increment `haldir_config_reloads_total`.
@@ -160,19 +163,19 @@ Ship `deploy/observability/prometheus-alerts.yml` to monitor runtime health and 
 | `HaldirInlineFailOpenSpike` | `increase(haldir_inline_fail_open_total[5m]) > 0` | `0m` | `warning` |
 | `HaldirTarpitBulkheadShedding` | `increase(haldir_tarpit_shed_total[5m]) > 50` | `2m` | `warning` |
 | `HaldirPersistBackpressure` | `increase(haldir_persist_dropped_total[5m]) > 0` | `1m` | `warning` |
-| `HaldirWafOrExploitTrapBurst` | `increase(haldir_waf_bridge_alerts_total[5m]) + increase(haldir_exploit_traps_total[5m]) > 10` | `1m` | `warning` |
+| `HaldirWafOrExploitTrapBurst` | `(sum(increase(haldir_waf_bridge_alerts_total[5m])) or vector(0)) + (sum(increase(haldir_exploit_traps_total[5m])) or vector(0)) > 10` | `1m` | `warning` |
 
 <span id="secrets" />
 
 ## Secret Hygiene
 
-Haldir forbids secret literals in TOML; load secrets via `*_env`, `{VAR}_FILE`, or mode-`0600` key files.
+Haldir takes no key or token as a TOML literal; load secrets via `*_env`, `{VAR}_FILE`, or mode-`0600` key files. `enforce.alert_webhook_url` does accept a literal webhook URL: prefer `alert_webhook_url_env`.
 
 | Secret | Resolution Order |
 | --- | --- |
 | Canary node key | `canary.secret_env` (`HALDIR_CANARY_SECRET`) → `{VAR}_FILE` → `<data_dir>/haldir-node.key` (mode `0600`) |
 | Ingest & webhook HMAC | `*_env` (`HALDIR_INGEST_SECRET`, `HALDIR_WEBHOOK_SECRET`, sink tokens) → `{VAR}_FILE` |
-| `ML-DSA-65` webhook keypair | `HALDIR_ML_DSA_PK_FILE` + `HALDIR_ML_DSA_SK_FILE` → `<data_dir>/haldir-mldsa65.{pk,sk}` (mode `0600`) |
+| `ML-DSA-65` webhook keypair | `HALDIR_ML_DSA_PK_FILE` + `HALDIR_ML_DSA_SK_FILE` → `<data_dir>/haldir-mldsa65.pk` (mode `0644`) and `haldir-mldsa65.sk` (mode `0600`) |
 | LLM API keys | Direct environment variables named by `llm.tier1_api_key_env` / `llm.tier2_api_key_env` |
 
 ```toml title="Zero-downtime canary key ring rotation (haldir.toml)"
@@ -182,4 +185,4 @@ secret_env = "HALDIR_CANARY_SECRET"
 previous_secrets_env = "HALDIR_CANARY_PREVIOUS_SECRETS"  # format: "1:<old-secret-hex-or-b64>"
 ```
 
-After updating `active_key_version` and exporting `HALDIR_CANARY_PREVIOUS_SECRETS` (or its `_FILE`), run `sudo systemctl reload haldir` so tokens minted under version `1` keep verifying seamlessly.
+The daemon reads these from its own environment, so a variable exported in your shell never reaches a running service. Set `HALDIR_CANARY_PREVIOUS_SECRETS_FILE` in the unit once (that takes a restart). After that, edit the file and `active_key_version`, then run `sudo systemctl reload haldir`: tokens minted under version `1` keep verifying.

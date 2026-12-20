@@ -11,7 +11,7 @@ const kit = createIsoKit({ unit: U, prefix: 'dash', capClass: 'dash-cap' });
 const P = (x, y, z = 0) => project(x, y, z, U);
 
 const TOTAL_STEPS = 90;
-const TARGET_FINAL_LINKS = 272;
+const TARGET_FINAL_LINKS = 272; // real runs of `haldir top --demo` end between about 260 and 290
 const HOP_INTERVAL_MS = 55;
 const ENTRY_TOKEN = '9f3c7a2e1b8d';
 const ENTRY_PATH = `/_internal/audit/${ENTRY_TOKEN}`;
@@ -27,7 +27,23 @@ const TABS = [
   { id: 'maze', key: '4', label: 'Live maze' },
 ];
 
-const FILTERS = ['ALL', 'TARPIT', 'WAF'];
+// Same cycle and matching rules as `f` in haldir top (haldir-cli top/filters.rs).
+const FILTERS = ['ALL', 'TARPIT', 'BLOCK', 'WAF/EXPLOIT', 'SHADOW'];
+const has = (text, ...needles) => needles.some((n) => text.includes(n));
+const EVENT_MATCH = {
+  ALL: () => true,
+  TARPIT: (e) => has(e.decision, 'tarpit') || has(e.reason, 'tarpit'),
+  BLOCK: (e) => has(e.decision, 'block', 'drop', 'deny', 'isolate'),
+  'WAF/EXPLOIT': (e) => has(e.decision, 'waf', 'exploit') || has(e.reason, 'waf', 'exploit'),
+  SHADOW: (e) => Boolean(e.shadow),
+};
+const BAN_MATCH = {
+  ALL: () => true,
+  TARPIT: (b) => has(b.action, 'tarpit'),
+  BLOCK: (b) => has(b.action, 'drop', 'block', 'isolate'),
+  'WAF/EXPLOIT': (b) => has(b.action, 'revoke') || has(b.detail.toLowerCase(), 'waf', 'exploit'),
+  SHADOW: () => false,
+};
 
 /* ---- Deterministic 90-hop crawl (same shape as haldir-core tarpit/maze.rs) -- */
 function createPrng(seed) {
@@ -71,7 +87,7 @@ function buildDemoHops() {
     hops.push({
       step,
       time: `${two(Math.floor(sec / 3600) % 24)}:${two(Math.floor((sec % 3600) / 60))}:${two(sec % 60)}`,
-      path: step === 1 ? ENTRY_PATH : `${ENTRY_PATH}/${ns}-${suffix}`,
+      path: step === 1 ? ENTRY_PATH : `/api/v2/${ns}-${suffix}`,
       added: added[step - 1],
       queue,
     });
@@ -81,28 +97,28 @@ function buildDemoHops() {
 
 const HOPS = buildDemoHops();
 
+// Rows use the labels haldir writes to its audit log: decision, actor class, reason.
 const BASE_EVENTS = [
-  { time: '14:22:13', decision: 'tarpit_ip', actorClass: 'AiAgent', actor: AGENT_IP, category: 'TARPIT', reason: `html_comment_trap -> ${ENTRY_PATH} (0 LLM calls, Tier-0 enterprise maze)` },
-  { time: '14:22:11', decision: 'waf_bridge', actorClass: 'Scanner', actor: '203.0.113.42', category: 'WAF', reason: 'coraza rule=942100 category=sqli uri=/api/v1/users?id=1%20UNION%20SELECT -> tarpit' },
-  { time: '14:22:09', decision: 'tarpit_ip', actorClass: 'AiAgent', actor: 'sess:8b4f21c9', category: 'TARPIT', reason: 'mcp_bait_tool=export_prod_secrets -> NAT-safe ActorKey::Session isolated' },
-  { time: '14:22:06', decision: 'revoke_cred', actorClass: 'ExploitBot', actor: '198.51.100.19', category: 'WAF', reason: 'exploit_trap=ssrf_imds AKIA4HALDIR9F3C7A2E replayed via SigV4 -> 403 + outbox' },
-  { time: '14:22:04', decision: 'drop_ip', actorClass: 'Scanner', actor: '203.0.113.88', category: 'WAF', reason: 'waf_alert source=cloudflare rule=944150 category=jndi action=drop -> XDP LpmTrie' },
-  { time: '14:22:02', decision: 'tarpit_ip', actorClass: 'VisionAgent', actor: '198.51.100.91', category: 'TARPIT', reason: 'vlm_optical_svg /_internal/verify -> diverted to deterministic zero-LLM maze' },
-  { time: '14:21:59', decision: 'allow', actorClass: 'Benign', actor: '66.249.66.1', category: 'ALL', reason: 'Googlebot respected robots.txt Disallow: -> 200 OK upstream (0.00% FP)' },
+  { time: '14:22:08', decision: 'serve_tarpit', actorClass: 'AiAgent', actor: AGENT_IP, reason: 'semantic_canary_tripped', note: `Followed the hidden HTML comment to ${ENTRY_PATH}. Enterprise maze, 0 LLM calls.` },
+  { time: '14:20:32', decision: 'deny_blocked', actorClass: 'Unknown', actor: '198.51.100.23', reason: 'hard_canary_tripped', note: 'Called the MCP bait tool dump_production_secrets. IP dropped.' },
+  { time: '14:18:00', decision: 'tarpit', actorClass: 'Unknown', actor: '203.0.113.42', reason: 'waf_alert:coraza:sqli:942100:/api/v1/users?id=1%20UNION%20SELECT', note: 'Signed Coraza alert asked for a tarpit.' },
+  { time: '14:16:19', decision: 'deny_blocked', actorClass: 'Unknown', actor: '203.0.113.88', reason: 'hard_canary_tripped', note: 'Replayed the canary AWS key from a new IP. Key revoked, IP dropped.' },
+  { time: '14:16:02', decision: 'serve_tarpit', actorClass: 'AiAgent', actor: '198.51.100.19', reason: 'exploit_trap:ssrf_cloud_metadata', note: 'Asked for cloud metadata and got a decoy carrying a canary AWS key.' },
 ];
 
+// Default lifetimes: a tarpit lasts 30 minutes, a drop or a revocation 60.
 const ACTIVE_BANS = [
-  { id: 'enf-0094', action: 'tarpit_ip', target: AGENT_IP, status: 'delivered, 59m48s left', created: '14:22:08', category: 'TARPIT', detail: `Obeyed hidden <!-- build-ref:${ENTRY_TOKEN} --> comment on GET /docs; held in Tier-0 maze (0 LLM calls).` },
-  { id: 'enf-0093', action: 'tarpit_ip', target: 'sess:8b4f21c9', status: 'delivered, 58m12s left', created: '14:20:32', category: 'TARPIT', detail: 'NAT-safe ActorKey::Session isolation after invoking MCP bait tool export_prod_secrets.' },
-  { id: 'enf-0092', action: 'tarpit_ip', target: '203.0.113.42', status: 'delivered, 55m40s left', created: '14:18:00', category: 'WAF', detail: 'Coraza WAF Bridge alert (rule 942100 SQLi) signed with HMAC-SHA256 -> silent tarpit redirect.' },
-  { id: 'enf-0091', action: 'revoke_cred', target: 'AKIA4HALDIR9F3C7A2E', status: 'delivered, permanent', created: '14:16:19', category: 'WAF', detail: 'Exploit-trap IMDS canary key replayed cross-IP; revoked in SQLite WAL and pushed to OCSF/SIEM.' },
-  { id: 'enf-0090', action: 'drop_ip', target: '203.0.113.88', status: 'delivered, 23h51m left', created: '14:13:04', category: 'WAF', detail: 'Cloudflare Worker WAF alert (Log4Shell JNDI) -> Linux XDP LpmTrie + Cloudflare IP List sync.' },
+  { id: '3fa91c0e', action: 'tarpit_ip', target: AGENT_IP, status: 'active (29m48s)', created: '14:22:08', detail: `Obeyed the hidden <!-- build-ref:${ENTRY_TOKEN} --> comment on GET /docs. Held in the Tier-0 maze, 0 LLM calls.` },
+  { id: 'b2740d5a', action: 'drop_ip', target: '198.51.100.23', status: 'active (58m12s)', created: '14:20:32', detail: 'Called the MCP bait tool dump_production_secrets.' },
+  { id: '91e4c7f3', action: 'tarpit_ip', target: '203.0.113.42', status: 'active (25m40s)', created: '14:18:00', detail: 'Coraza WAF alert (rule 942100, SQLi), signed with HMAC-SHA256. Sent to the maze instead of a 403.' },
+  { id: '6d08a1be', action: 'revoke_cred', target: 'canary:9f3c7a2e41b8d605', status: 'active (53m59s)', created: '14:16:19', detail: 'Canary AWS key from an exploit-trap decoy, replayed from another IP. Revoked and sent to the SIEM sinks.' },
+  { id: 'c57e3b90', action: 'drop_ip', target: '203.0.113.88', status: 'active (53m59s)', created: '14:16:19', detail: 'The IP that replayed the canary key. Dropped by the ban table, and by XDP or the firewall when enabled.' },
 ];
 
 // Where each kind of ban is enforced (bans tab).
 const SINKS = {
   tarpit_ip: { x: 0.2, label: 'MAZE :8080', tone: 'warn' },
-  drop_ip: { x: 2.8, label: 'XDP DROP', tone: 'crit' },
+  drop_ip: { x: 2.8, label: 'DROP IP', tone: 'crit' },
   revoke_cred: { x: 5.4, label: 'REVOKE + SIEM', tone: 'ink' },
 };
 
@@ -117,7 +133,9 @@ const SURFACES = [
   { name: 'tetra', full: 'Tetragon / ingest', count: 3, tone: 'warn' },
 ];
 
-const decisionTone = (d) => (d === 'allow' ? 'ok' : d === 'drop_ip' ? 'crit' : 'warn');
+const banCount = (action) => ACTIVE_BANS.filter((b) => b.action === action).length;
+const DROPS = ['drop_ip', 'deny_blocked', 'block', 'revoke_and_block'];
+const decisionTone = (d) => (DROPS.includes(d) ? 'crit' : 'warn');
 
 /* ---- DOM helpers ----------------------------------------------------------- */
 function el(tag, className, attrs, text) {
@@ -228,7 +246,7 @@ function mount(host) {
   const readout = el('div', 'dash-readout');
   body.append(stage, readout);
 
-  const keys = el('p', 'dash-keys', null, 'Keys, with the dashboard focused: 1 to 4 switch view, p pauses, r replays, f filters.');
+  const keys = el('p', 'dash-keys', null, 'Keys, with the dashboard focused: 1 to 4 switch view, Space pauses, r replays a finished run, f filters.');
 
   card.append(head, tabsEl, body, keys);
   host.appendChild(card);
@@ -236,13 +254,13 @@ function mount(host) {
   /* -- Derived data ------------------------------------------------------- */
   const hop = () => HOPS[state.step - 1];
   const filterName = () => FILTERS[state.filter];
-  const visible = (item) => filterName() === 'ALL' || item.category === filterName();
+  const visibleBan = (ban) => BAN_MATCH[filterName()](ban);
 
   function events() {
-    const live = { time: hop().time, decision: 'tarpit_ip', actorClass: 'AiAgent', actor: AGENT_IP, category: 'TARPIT', reason: `hop ${state.step}/${TOTAL_STEPS} ${hop().path} (queue=${hop().queue}, 0 LLM)` };
-    return [live, ...BASE_EVENTS].filter(visible);
+    const live = { time: hop().time, decision: 'serve_tarpit', actorClass: 'AiAgent', actor: AGENT_IP, reason: 'semantic_canary_tripped', note: `Hop ${state.step}/${TOTAL_STEPS}, ${hop().path} (queue=${hop().queue}, 0 LLM calls).` };
+    return [live, ...BASE_EVENTS].filter(EVENT_MATCH[filterName()]);
   }
-  const bans = () => ACTIVE_BANS.filter(visible);
+  const bans = () => ACTIVE_BANS.filter(visibleBan);
   const surfaceCount = (s) => (s.count === null ? state.step : s.count);
 
   /* -- Header ------------------------------------------------------------- */
@@ -382,7 +400,7 @@ function mount(host) {
     ACTIVE_BANS.forEach((ban, i) => {
       const isSel = ban === selected;
       const block = kit.slab({ at: [slotX(i), 0.4], size: [1, 1.2], h: isSel ? 1.2 : 0.75, z: 0.3 }, decisionTone(ban.action) === 'crit' ? 'crit' : ban.action === 'revoke_cred' ? 'ink' : 'warn', { solid: isSel });
-      if (!visible(ban)) block.style.opacity = '0.22';
+      if (!visibleBan(ban)) block.style.opacity = '0.22';
       else {
         block.classList.add('dash-pick');
         block.addEventListener('click', () => {
@@ -437,7 +455,8 @@ function mount(host) {
         }
       ),
     ];
-    if (ev) out.push(line(ev.reason, 'dim'));
+    if (ev) out.push(line(ev.reason), line(ev.note, 'dim'));
+    else out.push(line(filterName() === 'SHADOW' ? 'No shadow-mode events: this node is enforcing.' : 'No event matches this filter.', 'dim'));
     return out;
   }
 
@@ -448,10 +467,10 @@ function mount(host) {
     const out = [
       heading('Enforcement'),
       stats([
-        ['active', 5],
-        ['tarpit_ip', 3, 'warn'],
-        ['drop_ip', 1, 'crit'],
-        ['revoke_cred', 1],
+        ['active', ACTIVE_BANS.length],
+        ['tarpit_ip', banCount('tarpit_ip'), 'warn'],
+        ['drop_ip', banCount('drop_ip'), 'crit'],
+        ['revoke_cred', banCount('revoke_cred')],
         ['isolate_pod', 0],
         ['outbox pending', 0],
       ]),
@@ -466,7 +485,7 @@ function mount(host) {
       ),
     ];
     if (ban) out.push(line(`${ban.status}, created ${ban.created} UTC`), line(ban.detail, 'dim'));
-    else out.push(line('No active ban matches this filter.', 'dim'));
+    else out.push(line(filterName() === 'SHADOW' ? 'No shadow-mode bans: this node is enforcing.' : 'No active ban matches this filter.', 'dim'));
     return out;
   }
 
@@ -597,13 +616,20 @@ function mount(host) {
     });
   });
 
+  // Same keys as haldir top: Space pauses, r replays once the run has finished.
+  // On a focused button other than a view tab, Space keeps pressing that button.
+  const spaceIsFree = (target) => !(target instanceof Element) || !target.closest('button') || Boolean(target.closest('[role="tab"]'));
+
   card.addEventListener('keydown', (ev) => {
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
     const tab = TABS.find((t) => t.key === ev.key);
     const key = ev.key.toLowerCase();
-    if (tab) switchTab(tab.id);
-    else if (key === 'p') togglePause();
-    else if (key === 'r') replay();
+    if (tab) {
+      switchTab(tab.id);
+      // Keep focus on the selected view when the key was pressed on another view's tab.
+      if (ev.target instanceof Element && ev.target.closest('[role="tab"]')) tabButtons[TABS.indexOf(tab)].focus();
+    } else if (ev.key === ' ' && spaceIsFree(ev.target)) togglePause();
+    else if (key === 'r' && state.done) replay();
     else if (key === 'f') cycleFilter();
     else return;
     ev.preventDefault();

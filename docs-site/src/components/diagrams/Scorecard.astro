@@ -16,9 +16,9 @@ const tone = (p: (typeof PILLARS)[number]) => (p.score === p.max ? 'ok' : 'warn'
 <figure class="iso-figure">
   <IsoScene
     id="scorecard"
-    label="Isometric bar chart of the six Haldir-Bench pillars. Five score full marks: 25, 20, 15, 15 and 10 points. Operational resilience scores 12.5 of 15."
+    label="Isometric bar chart of the six Haldir-Bench pillars in the recorded Debian 13 full run. Five score full marks: 25, 20, 15, 15 and 10 points. Operational resilience scores 12.5 of 15."
     blocks={PILLARS.map((p, i) => ({ at: [i * 1.6, 0], size: [0.8, 0.8], h: (p.score / 25) * 3.4, tone: tone(p) }))}
     captions={PILLARS.map((p, i) => ({ at: [i * 1.6, 0.8], dx: -14, dy: 12, anchor: 'end', lines: [{ text: `${p.name} ${p.score}/${p.max}`, tone: tone(p) }] }))}
   />
-  <figcaption>97.50 of 100. The only points lost are in operational resilience, to overhead in the Python harness.</figcaption>
+  <figcaption>Points per pillar in the recorded Debian 13 full run: 97.50 of 100.</figcaption>
 </figure>

@@ -11,7 +11,7 @@ const stop = visibleStop(7.4, SINK.h);
 <figure class="iso-figure">
   <IsoScene
     id="outbox"
-    label="Isometric diagram. Haldir writes each enforcement command to an outbox in SQLite. The outbox delivers it to Cloudflare lists, CrowdSec, and alert or SIEM webhooks, retrying until it lands."
+    label="Isometric diagram. Haldir writes each enforcement command to an outbox in SQLite. The outbox delivers it to Cloudflare lists, CrowdSec, and alert or SIEM webhooks, and retries a failed delivery with backoff."
     blocks={[
       { at: [0, -0.9], size: [1.8, 1.8], h: 0.9, tone: 'ok' },
       { ...OUTBOX, tone: 'ink' },
@@ -34,7 +34,7 @@ const stop = visibleStop(7.4, SINK.h);
     ]}
   />
   <figcaption>
-    The ban is durable before anything is sent. A sink that is down gets retried with backoff; one that never
-    recovers ends in the dead-letter list.
+    The ban is durable before anything is sent. A delivery that fails is retried with backoff; after 10 attempts
+    the command moves to the dead-letter list.
   </figcaption>
 </figure>

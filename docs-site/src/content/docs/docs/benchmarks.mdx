@@ -23,7 +23,7 @@ Zero-dependency Python suite scores a live unmocked `haldir` binary across 6 wei
 
 | # | Pillar | Score | Verified Scope |
 | :-: | --- | ---: | --- |
-| 1 | **Classification Quality** | `25.00 / 25` | `25 × MCC`: 5 WordPress decoys, traversal, `400` null-byte, 6 exploit traps, 3 WAFs, `150` benign (`Googlebot/2.1`, shared NAT) |
+| 1 | **Classification Quality** | `25.00 / 25` | `25 × MCC`: 5 WordPress decoys, traversal, `400` null-byte, 6 exploit-trap families, 3 WAFs, `150` benign (`Googlebot/2.1`, shared NAT) |
 | 2 | **Anti-AI Entrapment** | `20.00 / 20` | 5 AI personas (`robots.txt`, `agent.json`, `llms.txt`, comment, VLM SVG); 30-hop coherent WordPress maze |
 | 3 | **Cost Asymmetry** | `15.00 / 15` | `0` upstream hits, `0` LLM calls; cross-IP IMDS `AKIA` + `BearerToken` revocation |
 | 4 | **Security Boundary** | `15.00 / 15` | Right-to-left `XFF`, HMAC `401`, `:check` `404`, `64 KiB` `413`, NAT session, Nginx anti-spoof, allowlist |
@@ -60,7 +60,7 @@ Native Linux `wrk` and Nginx runs against real loopback upstreams confirm bulkhe
 
 ## Formal Proofs & DST
 
-Userspace forbids `unsafe_code` and denies panics; safety properties are checked by TLA+, 11 Kani proofs, and DST.
+Userspace forbids `unsafe_code` (apart from two `aya::Pod` marker impls for the eBPF map types) and denies panics; safety properties are checked by TLA+, 11 Kani proofs, and DST.
 
 - **`HaldirSafety.tla`:** `InvZeroFalsePositiveBenign`, `InvAllowlistProtected`, `InvXdpAllowlistPrecedence`, `InvTarpitReachable`, `InvFailOpenInline`, `InvCanaryRevocationMonotonic`, `InvPassiveOnlyAlphabet`, `PropEpochMonotonic`.
 - **`HaldirRouter.tla`:** `InvBoundedLlmConcurrency`, `InvBoundedSessionBudget`, `InvBulkheadIsolation`, `PropBulkheadIndependence`, `InvNoScannerLlmSpend`, `LivenessOutboxDelivery`.
@@ -73,7 +73,7 @@ Userspace forbids `unsafe_code` and denies panics; safety properties are checked
 | `haldir-core::tarpit` | `verify_passive_sanitizer_parse_origin` | Validates allowed origin parsing without panic or bypass |
 | `haldir-core::canary` | `verify_stateless_frame_no_panic_and_tamper_rejected` | Panic-free frame decode; rejects 1-bit tamper |
 | `haldir-core::canary` | `verify_ct_eq_bytes_length_and_equality` | Constant-time equality enforces exact length and byte match |
-| `haldir-core::canonical` | `verify_normalize_path_no_panic_and_clean` | Rejects null bytes, bounds length, eliminates traversal |
+| `haldir-core::canonical` | `verify_normalize_path_no_panic_and_clean` | Canonical fast path admits no NUL, `%`, backslash, `//`, `/.` or `/..`; percent-decoding never emits NUL or grows the input |
 | `haldir-core::proxy_v2` | `verify_parse_proxy_v2_no_panic_and_bounds` | Panic-free 64-byte parse with `HEADER_LEN <= consumed <= len` |
 | `haldir-core::classifier` | `verify_allowlist_and_zero_fp_invariants` | Allowlist (IPv4-mapped IPv6), zero-FP benign, fail-open, monotonic epoch |
 | `haldir-core::router` | `verify_router_budget_never_overflows_or_exceeds` | Concurrency permits and session token budgets never overflow |
@@ -97,4 +97,4 @@ Architectural trade-offs against hosted mazes, client proof-of-work gates, Marko
 | **Cloudflare AI Labyrinth** | Proprietary SaaS | HTTP maze | Haldir is self-hosted Apache-2.0 across any proxy plus MCP, VLM, PQ-SSH, XDP, and Tetragon |
 | **Anubis** | Self-hosted JS PoW | HTTP gate | Haldir adds zero browser PoW latency; humans and Googlebot pass untouched while traps divert bots |
 | **Nepenthes / iocaine** | Self-hosted Markov | HTTP tarpit | Haldir adds cryptographic canaries, NAT-safe forward-auth, WAF bridge, multi-protocol traps, and formal proofs |
-| **Cowrie** | Python daemon | SSH / Telnet | Haldir ships one Rust binary covering HTTP/MCP/VLM, PQ-SSH (`mlkem768x25519`), and Linux XDP |
+| **Cowrie** | Python daemon | SSH / Telnet | Haldir ships one Rust binary covering HTTP/MCP/VLM and PQ-SSH (`mlkem768x25519`), plus a separate `haldir-ebpf.o` for Linux XDP |

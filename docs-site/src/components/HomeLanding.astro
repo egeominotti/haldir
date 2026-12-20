@@ -12,7 +12,7 @@ const INSTALL_MODES = [
   {
     id: 'quickstart',
     label: 'Quickstart',
-    cmd: 'curl -fsSLO https://github.com/egeominotti/haldir/releases/latest/download/install.sh\nsh install.sh && haldir top --demo',
+    cmd: 'curl -fsSLO https://github.com/egeominotti/haldir/releases/latest/download/install.sh\nsh install.sh && PATH="$HOME/.haldir/bin:$PATH" haldir top --demo',
   },
   {
     id: 'systemd',
@@ -22,7 +22,7 @@ const INSTALL_MODES = [
   {
     id: 'docker',
     label: 'Docker',
-    cmd: 'docker compose up -d --build',
+    cmd: 'haldir init --output ./haldir.toml --data-dir ./haldir-data\nchown -R 65532:65532 ./haldir-data\n# bind the listeners to 0.0.0.0 in haldir.toml (docs: Docker), then:\ndocker compose up -d --build',
   },
   {
     id: 'airgapped',
@@ -34,23 +34,23 @@ const INSTALL_MODES = [
 const MAZE_TEMPLATES = [
   {
     id: 'wordpress',
-    line: '> GET /wp-json/wp/v2/users/export -> fake WP ledger · +3 links · 0 LLM',
+    line: '> GET /wp-json/wp/v2/posts/4127 -> fake WP post · +3 to 5 links · 0 LLM',
   },
   {
     id: 'openapi',
-    line: '> GET /api/v2/openapi/spec-9a2f.json -> fake endpoints · +3 links · 0 LLM',
+    line: '> GET /api/v3/schemas-9a2f41c7 -> fake endpoints · +3 to 5 links · 0 LLM',
   },
   {
     id: 'graphql',
-    line: '> POST /graphql/introspect -> fake schema · +3 links · 0 LLM',
+    line: '> GET /graphql/introspection-5b1e90aa -> fake schema · +3 to 5 links · 0 LLM',
   },
   {
     id: 'admin',
-    line: '> GET /_admin/audit/session-7c4e -> fake admin log · +3 links · 0 LLM',
+    line: '> GET /admin/audit-log-7c4e12d0 -> fake admin log · +3 to 5 links · 0 LLM',
   },
   {
     id: 'enterprise',
-    line: '> GET /_internal/audit/node-23228408 -> fake ledger · +3 links · 0 LLM',
+    line: '> GET /api/v2/ledgers-23228408 -> fake ledger · +3 to 5 links · 0 LLM',
   },
 ];
 
@@ -89,7 +89,7 @@ location / {
     code: `example.internal {
     forward_auth 127.0.0.1:9091 {
         uri /_haldir/check
-        copy_headers X-Haldir-Decision X-Haldir-Action
+        copy_headers X-Haldir-Decision X-Haldir-Action X-Api-Schema-Ref
         @tarpit header X-Haldir-Action tarpit
         handle_response @tarpit {
             reverse_proxy 127.0.0.1:8080 { flush_interval -1 }
@@ -114,7 +114,7 @@ location / {
       forwardAuth:
         address: "http://127.0.0.1:9091/_haldir/check?tarpit_status=418"
         trustForwardHeader: true
-        authResponseHeaders: ["X-Haldir-Decision", "X-Haldir-Action"]
+        authResponseHeaders: ["X-Haldir-Decision", "X-Haldir-Action", "X-Api-Schema-Ref"]
     haldir-tarpit-errors:
       errors:
         status: ["418"]
@@ -127,7 +127,7 @@ location / {
     file: 'envoy.yaml',
     cmd: 'sh install.sh --print-proxy envoy',
     anchor: 'envoy',
-    note: 'Fail-open with 50ms check timeout.',
+    note: 'Fail-open, 50ms check timeout. Routing to the maze needs a Lua or Wasm filter.',
     linkLabel: 'Envoy docs',
     code: `http_filters:
   - name: envoy.filters.http.ext_authz
@@ -145,7 +145,7 @@ location / {
     file: 'haproxy.cfg',
     cmd: 'sh install.sh --print-proxy haproxy',
     anchor: 'haproxy',
-    note: 'Preserves client IPs via PROXY v2.',
+    note: 'Needs your own lua.haldir_check script and http.proxy_protocol_v2 = true.',
     linkLabel: 'HAProxy docs',
     code: `frontend http_ingress
     bind *:443 ssl crt /etc/ssl/certs/site.pem
@@ -163,12 +163,14 @@ backend haldir_tarpit
     file: 'ingress.yaml',
     cmd: 'sh install.sh --print-proxy k8s',
     anchor: 'kubernetes',
-    note: 'Drop-in NGINX Ingress annotations.',
+    note: 'NGINX Ingress annotations. Snippet annotations must be allowed.',
     linkLabel: 'K8s manifest',
     code: `metadata:
   annotations:
     nginx.ingress.kubernetes.io/auth-url: "http://haldir-check.haldir.svc.cluster.local:9091/_haldir/check"
-    nginx.ingress.kubernetes.io/auth-response-headers: "X-Haldir-Decision,X-Haldir-Action"
+    nginx.ingress.kubernetes.io/auth-response-headers: "X-Haldir-Decision,X-Haldir-Action,X-Api-Schema-Ref"
+    nginx.ingress.kubernetes.io/auth-snippet: |
+      proxy_set_header X-Forwarded-Uri $request_uri;
     nginx.ingress.kubernetes.io/configuration-snippet: |
       auth_request_set $haldir_action $upstream_http_x_haldir_action;
       proxy_buffering off; error_page 403 = @haldir_denied;
@@ -203,7 +205,7 @@ backend haldir_tarpit
           </h1>
 
           <p class="hm-hero-hook">How do you tell an AI agent from a scanner? Hide an instruction in a comment and see who obeys.</p>
-          <p class="hm-hero-sub">Haldir then sends it into a maze of fake pages that never ends. No LLM behind it. 90 requests in, 260 links left to explore. None are real.</p>
+          <p class="hm-hero-sub">Haldir then sends it into a maze of fake pages that never ends. No LLM behind it. 90 requests in, about 270 links left to explore. None are real.</p>
 
           <div id="installer" class="hm-install-deck" data-hm-tabs>
             <span id="install" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;">Install Haldir</span>
@@ -315,7 +317,7 @@ backend haldir_tarpit
               <div>
                 <strong>AI agent obeys the hidden trap</strong>
                 <span>Infinite fake maze (:8080)</span>
-                <small>Zero LLM cost, zero hits on your app</small>
+                <small>Zero LLM cost, no further hits on your app</small>
               </div>
             </li>
             <li data-flow-key="waf">
@@ -378,7 +380,7 @@ backend haldir_tarpit
             <CardGlyph kind="defaults" />
             <h3>Production Defaults</h3>
           </div>
-          <p>Fail-open on overload, zero-downtime SIGHUP reload, single static binary.</p>
+          <p>Fail-open on check errors, bounded load shedding, zero-downtime SIGHUP reload, single static binary.</p>
         </article>
       </div>
     </div>
@@ -438,7 +440,7 @@ backend haldir_tarpit
         >
           <div class="hm-code-card">
             <div class="hm-code-head">
-              <span>{px.file}</span>
+              <span>{px.file} (excerpt)</span>
               <button class="hm-copy-btn" type="button" data-copy>Copy</button>
             </div>
             <pre class="hm-code-pre"><code>{px.code}</code></pre>
@@ -576,15 +578,15 @@ backend haldir_tarpit
       },
       human: {
         badge: '200 OK',
-        text: 'GET /pricing \u2192 :9091/_haldir/check (0.98ms) \u2192 200 OK from your app (:3000) \u00b7 Zero friction, 0.00% false positives.',
+        text: 'GET /pricing \u2192 :9091/_haldir/check (<1ms) \u2192 200 OK from your app (:3000) \u00b7 Zero friction, 0.00% false positives.',
       },
       ai: {
         badge: 'TARPIT',
-        text: 'AI obeys hidden HTML comment \u2192 x-haldir-action: tarpit \u2192 endless fake maze (:8080) \u00b7 0 LLM calls, 0 app hits.',
+        text: 'AI obeys hidden HTML comment \u2192 x-haldir-action: tarpit \u2192 endless fake maze (:8080) \u00b7 0 LLM calls, 0 extra app hits.',
       },
       waf: {
         badge: 'BLOCK / DROP',
-        text: 'Scanner or WAF alert \u2192 :9090/_haldir/ingest/waf-alert \u2192 tarpitted or dropped at proxy, firewall, or Cloudflare.',
+        text: 'Scanner hits a decoy \u2192 blocked at the check \u00b7 Signed WAF alert \u2192 :9090/_haldir/ingest/waf-alert \u2192 tarpit or drop at proxy, firewall, or Cloudflare.',
       },
     };
 

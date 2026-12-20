@@ -1,0 +1,21 @@
+---
+// Wraps Starlight's Search: the "/" drawn in the search box is a real shortcut.
+import Default from '@astrojs/starlight/components/Search.astro';
+---
+
+<Default {...Astro.props}><slot /></Default>
+
+<script>
+  const typingInto = (target: EventTarget | null) =>
+    target instanceof HTMLElement &&
+    (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName));
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey || typingInto(e.target)) return;
+    const open = document.querySelector<HTMLButtonElement>('site-search button[data-open-modal]');
+    const dialog = document.querySelector<HTMLDialogElement>('site-search dialog');
+    if (!open || open.disabled || dialog?.open) return;
+    e.preventDefault();
+    open.click();
+  });
+</script>

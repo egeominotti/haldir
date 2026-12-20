@@ -18,7 +18,7 @@ Forward high-confidence WAF alerts to Haldir's control-plane listener to trap at
 
 | Setting | Value |
 | --- | --- |
-| Endpoint | `POST http://127.0.0.1:9090/_haldir/ingest/waf-alert` (`admin_listen_addr` only; `:9091` returns `404`) |
+| Endpoint | `POST http://127.0.0.1:9090/_haldir/ingest/waf-alert` (`admin_listen_addr` only; the check listener on `:9091` returns `404`) |
 | Auth Header | `X-Haldir-Signature-256: sha256=<lowercase-hex>` (HMAC-SHA256 over raw body via `HALDIR_INGEST_SECRET`) |
 | Body Cap & Ack | `64 KiB` max (`413` above limit); returns `202 Accepted` JSON (`status`, `action`, `client_ip`) |
 | Metric | `haldir_waf_bridge_alerts_total{source,action}` (`action`: `tarpit`, `drop`, `audit_only`) |
@@ -42,12 +42,14 @@ Forward high-confidence WAF alerts to Haldir's control-plane listener to trap at
 
 <Tabs>
   <TabItem label="Coraza / ModSecurity">
-```apache title="deploy/proxies/coraza-waf-bridge.conf"
+```apache title="Example rules (shipped commented out in deploy/proxies/coraza-waf-bridge.conf)"
 SecRule REQUEST_URI|REQUEST_HEADERS "@rx (?i)\$\{jndi:(?:ldap|ldaps|rmi|dns|iiop)://" \
     "id:944150,phase:1,log,pass,tag:'haldir:tarpit',tag:'category:jndi',msg:'Log4Shell JNDI probe'"
 SecRule REQUEST_URI|ARGS "@detectSQLi" \
     "id:942100,phase:2,log,pass,tag:'haldir:tarpit',tag:'category:sqli',msg:'SQLi detected'"
 ```
+
+SecLang cannot sign a request. Relay the hits tagged `haldir:tarpit` to the endpoint with a Coraza Go hook, an OpenResty or njs worker, or a Fluent Bit or Vector HTTP sink.
 
 ```bash title="Signed WAF bridge smoke test"
 BODY='{"source":"coraza","rule_id":"942100","category":"sqli","client_ip":"198.51.100.42","action":"tarpit","uri":"/api/users"}'
@@ -90,16 +92,20 @@ Enable `http.exploit_traps` to serve canary-seeded passive decoys to unambiguous
 exploit_traps = true
 ```
 
-Scans request URI plus `User-Agent`, `Referer`, `Authorization`, `Cookie`, `X-Api-Version`, and `X-Forwarded-For` with bounded 4,096-byte single-pass decoding (`haldir_exploit_traps_total{kind}`).
+Scans the request URI plus `User-Agent`, `Referer`, `Authorization`, `Cookie`, `Origin`, `Accept-Language`, `X-Api-Version`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Original-URL`, and `X-Requested-With`, over at most 8,192 bytes and 3 percent-decoding passes (`haldir_exploit_traps_total{kind}`).
 
 | Metric `kind` | Probe Family | Passive `200 OK` Decoy |
 | --- | --- | --- |
-| `ssrf_cloud_metadata` | AWS (`169.254.169.254`), GCP (`metadata.google.internal`), Alibaba IMDS | JSON `AWS-HMAC` metadata credentials |
-| `log4shell_jndi` | `${jndi:ldap\|ldaps\|rmi\|dns\|iiop://` | `text/plain` staging environment variables |
+| `ssrf_cloud_metadata` | Metadata paths on `169.254.169.254` (AWS, Azure, Oracle), GCP (`metadata.google.internal`), Alibaba (`100.100.100.200`), ECS (`169.254.170.2`), `fd00:ec2::254` | JSON `AWS-HMAC` metadata credentials |
+| `log4shell_jndi` | `${jndi:ldap\|ldaps\|rmi\|dns\|iiop\|http\|https\|corba\|nis://`, nested-lookup obfuscations such as `${${lower:j}ndi:` | `text/plain` staging environment variables |
 | `shellshock` | `() { :;};`, `() { :; };` | `text/plain` staging environment variables |
 | `php_wrapper` | `php://filter`, `php://input`, `expect://`, `data://text/plain;base64,` | `text/plain` staging environment variables |
-| `structural_sqli` | `pg_sleep(`, `waitfor delay`, `extractvalue(`, `updatexml(`, or `UNION SELECT` + catalog markers | JSON service-account query rows |
-| `command_injection_gadget` | `Runtime.getRuntime().exec`, `__import__('os').system` | `text/plain` staging environment variables |
+| `structural_sqli` | `pg_sleep(`, `waitfor delay`, `extractvalue(`, `updatexml(`, `benchmark(`, `load_file(`, `into outfile`, `and\|or\|select sleep(`, or `UNION SELECT` + catalog markers | JSON service-account query rows |
+| `command_injection_gadget` | `Runtime.getRuntime().exec`, `__import__('os').system`, `eval($_POST`, `shell_exec(`, `passthru(`, `subprocess.Popen(`, `T(java.lang.Runtime)` | `text/plain` staging environment variables |
+| `path_traversal_lfi` | `../etc/passwd`, `/etc/passwd`, `/etc/shadow`, `/proc/self/environ`, `..\windows\win.ini`, `../wp-config.php` | `text/plain` staging configuration file |
+| `ssti_template` | `{{7*7}}`, `${7*7}`, `#{7*7}`, `{{''.__class__`, `{{config.items()}}`, `freemarker.template.utility.Execute` | `text/plain` staging environment variables |
+| `xxe_entity` | `<!ENTITY`, `SYSTEM "file://` | `text/plain` staging environment variables |
+| `webshell_probe` | Known webshell and secret-file paths, for example `/alfa.php`, `/.git/config`, `/.aws/credentials`, `/actuator/env`, `/_ignition/execute-solution` | `text/plain` staging configuration file |
 
 Every decoy passes `PassiveOnlySanitizer::sanitize` and embeds a registered `AKIA` keypair plus a stateless `BearerToken`. Cross-IP AWS SigV4 replays of harvested `AKIA` keys return `403` and emit `RevokeCredential`.
 
@@ -115,7 +121,7 @@ Drop confirmed scanners in Linux kernel XDP and isolate Kubernetes pods via Cili
 | --- | --- | --- |
 | Linux XDP (`aya-ebpf`) | Pinned BTF maps at `/sys/fs/bpf/haldir` (`ALLOWLIST_V4`/`ALLOWLIST_V6` `LpmTrie`, `BLOCKLIST_V4`/`BLOCKLIST_V6` `HashMap`) | Kernel `LpmTrie` allowlists (including mirrored `::ffff:a.b.c.d/(96+p)`) always beat blocklists |
 | OS Firewall | `enforce.firewall_backend = "nftables" \| "pf"` with `firewall_dry_run` | Allowlist CIDRs never dropped |
-| Cilium Tetragon | `haldir-tetragon` tails JSONL (`json_log_path`) or streams gRPC (`grpc_endpoint`) | Matches `canary_path_prefixes` / `sigkill_policies` and emits `IsolateWorkload` |
+| Cilium Tetragon | `haldir-tetragon` tails JSONL (`json_log_path`) or streams gRPC (`grpc_endpoint`) | Matches `canary_path_prefixes` / `sigkill_policies` and emits `IsolateWorkload`, or `DropIp` when a `sigkill_policies` socket event carries a remote peer IP |
 
 ```toml title="haldir.toml"
 [enforce]
@@ -124,6 +130,7 @@ firewall_dry_run = true
 ebpf_enabled = false            # Linux + --features ebpf
 ebpf_pin_path = "/sys/fs/bpf/haldir"
 # ebpf_interface = "eth0"
+# ebpf_program_path = "/path/to/haldir-ebpf.o"   # set with ebpf_interface to load and attach; without it Haldir only opens maps already pinned
 
 [tetragon]
 enabled = false
@@ -154,7 +161,7 @@ cloudflare_api_token_env = "HALDIR_CLOUDFLARE_API_TOKEN"
 ```
   </TabItem>
   <TabItem label="CrowdSec LAPI">
-Publishes confirmed `DropIp` and IP-backed `TarpitIp` bans to `POST /v1/alerts` (`X-Api-Key`, scenario `haldir/active-deception`).
+Publishes confirmed `DropIp` and IP-backed `TarpitIp` bans to `POST /v1/alerts` (`X-Api-Key`, or a Watcher JWT when the secret is `machine_id:password`; scenario `haldir/active-deception`).
 
 ```toml title="haldir.toml"
 [enforce]

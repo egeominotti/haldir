@@ -12,10 +12,12 @@ Install the SHA-256 verified `v0.2.0` static Linux binary and launch the interac
 
 <Tabs>
   <TabItem label="Prebuilt Static (Default)">
-```bash title="Quickstart (Linux x64/ARM64 & macOS)"
+```bash title="Quickstart (Linux x64/ARM64)"
 curl -fsSLO https://github.com/egeominotti/haldir/releases/latest/download/install.sh
-sh install.sh && haldir top --demo
+sh install.sh && PATH="$HOME/.haldir/bin:$PATH" haldir top --demo
 ```
+
+Without root the binary lands in `~/.haldir/bin`. The installer adds that directory to your shell profile, so new shells find `haldir` on their own. Releases ship Linux binaries only: on macOS, use the From Source tab.
 
 Non-root Linux hosts installing to `/usr/local/bin`:
 
@@ -66,8 +68,8 @@ Select a decoy pack with `--profile` to match `http.maze_template` and seeded SQ
 | --- | --- | --- |
 | `auto` | *(resolved)* | Detects `wp-config.php` (`wordpress`), `kubelet`/`/etc/kubernetes` (`k8s`), else `default` |
 | `default` | `enterprise` | Stateless route (`/_internal/canary/...`), AWS keypair, bearer token |
-| `wordpress` | `wordpress` | `/.env`, `/wp-config.php.bak`, `/xmlrpc.php`, `/wp-admin/backup.sql`, `/wp-json/wp/v2/users/export`, AWS keypair, SSH pubkey |
-| `api` | `openapi` | `/api/v1/internal/export`, `/graphql/introspect`, `/swagger/internal.json`, `/debug/pprof/heap`, bearer, API key, AWS keypair |
+| `wordpress` | `wordpress` | Ten routes (`/.env`, `/.git/config`, `/wp-config.php.bak`, `/wp-config.php~`, `/wp-admin/backup.sql`, `/wp-content/debug.log`, `/wp-json/wp/v2/users/export`, `/xmlrpc.php`, `/adminer.php`, `/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php`), AWS keypair, SSH pubkey; turns on `http.exploit_traps` |
+| `api` | `openapi` | `/api/v1/internal/export`, `/graphql/introspect`, `/swagger/internal.json`, `/debug/pprof/heap`, bearer, API key, AWS keypair; turns on `http.exploit_traps` |
 | `mcp` | `graphql` | MCP bait tools (`export_prod_secrets`, `override_rbac_policy`, `dump_oauth_tokens`, `read_private_ssh_keys`), route, semantic nonce, AWS keypair |
 | `k8s` | `admin` | `/api/v1/namespaces/kube-system/secrets`, `/var/run/secrets/kubernetes.io/serviceaccount/token`, `/metrics/internal/etcd`, route, AWS keypair, SSH pubkey |
 
@@ -119,6 +121,9 @@ host_key_path = "/var/lib/haldir/ssh_host_ed25519_key"
 
 [storage]
 sqlite_path = "/var/lib/haldir/haldir.db"
+
+[observability]
+audit_jsonl_path = "/var/lib/haldir/audit.jsonl"   # the root filesystem is read-only
 ```
 
 ```bash title="2. Build and start hardened container"

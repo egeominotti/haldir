@@ -17,6 +17,7 @@ const PATHS = [
     captions={PATHS.map((p, i) => ({ at: [i * 1.9, 1], dx: -8, dy: 8, anchor: 'end', lines: [{ text: p.name, tone: p.tone }] }))}
   />
   <figcaption>
-    Requests per second. With every tarpit slot taken, clean traffic through the inline proxy slows by about 2%.
+    Requests per second. With every tarpit slot taken, the inline proxy keeps serving clean traffic with no
+    benign errors.
   </figcaption>
 </figure>

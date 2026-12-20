@@ -6,7 +6,7 @@
 >
 > **Haldir then sends it into a maze of fake pages that never ends. No LLM behind it.**
 >
-> **90 requests in, 260 links left to explore. None are real.**
+> **90 requests in, about 270 links left to explore. None are real.**
 
 Self-hosted Rust active-deception proxy and perimeter honeypot (`HTTP`, `MCP`, `VLM`, `SSH`, Linux `XDP`, `Tetragon`). Traps autonomous AI agents and automated scanners with `0.00%` false positives on real users and Googlebot.
 
@@ -20,7 +20,7 @@ Self-hosted Rust active-deception proxy and perimeter honeypot (`HTTP`, `MCP`, `
 
 ```bash
 curl -fsSLO https://github.com/egeominotti/haldir/releases/latest/download/install.sh
-sh install.sh && haldir top --demo       # non-root? use: sudo sh install.sh && haldir top --demo
+sh install.sh && PATH="$HOME/.haldir/bin:$PATH" haldir top --demo   # without root the binary lands in ~/.haldir/bin
 ```
 
 **Production in 10 seconds** (hardened `systemd` + auto-detects WordPress/K8s & Nginx/Caddy/Traefik):

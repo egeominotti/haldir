@@ -15,12 +15,14 @@ Isolate data-plane forward-auth checks from control-plane admin endpoints and pu
 
 <ListenerMap />
 
-| Port (Default) | Config Key | Exposure & Routes |
+| Address (`haldir init`) | Config Key | Exposure & Routes |
 | --- | --- | --- |
-| `127.0.0.1:9091` | `http.check_listen_addr` | **Data-plane only:** serves `/_haldir/check*` exclusively (zero access to `/metrics` or ingest) |
-| `127.0.0.1:9090` | `http.admin_listen_addr` | **Control-plane loopback-only:** `/healthz`, `/readyz`, `/metrics`, `/_haldir/admin/bans`, `/_haldir/admin/unban`, `/_haldir/ingest/canary-trip`, `/_haldir/ingest/waf-alert` |
+| `127.0.0.1:9091` | `http.check_listen_addr` | **Data-plane only:** serves `/_haldir/check*` plus `/healthz` and `/readyz` (zero access to `/metrics`, admin, or ingest routes) |
+| `127.0.0.1:9090` | `http.admin_listen_addr` | **Control-plane, loopback by default:** `/healthz`, `/readyz`, `/metrics`, `/_haldir/admin/bans`, `/_haldir/admin/unban`, `/_haldir/admin/bait-snippet`, `/_haldir/ingest/canary-trip`, `/_haldir/ingest/waf-alert` |
 | `127.0.0.1:8080` | `http.listen_addr` | **Tarpit / inline proxy:** standalone/inline HTTP + optional native PQ-TLS 1.3 (`X25519MLKEM768` via `tls_cert_path`/`tls_key_path`) |
 | `127.0.0.1:2222` | `ssh.listen_addr` | **PQ-SSH honeypot:** `russh` VFS shell and pre-banner slow tarpit |
+
+These are the addresses `haldir init` writes. With a key left out of `haldir.toml`, `http.listen_addr` and `ssh.listen_addr` bind `0.0.0.0`, and without `http.check_listen_addr` the checks are served on the admin listener. Keep the admin listener on loopback or a private management interface.
 
 <span id="anti-spoofing" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
@@ -31,7 +33,7 @@ Forward-auth routing must trust only Haldir's upstream response headers and disa
 <ForwardAuth />
 
 <Aside type="caution" title="Never Read Client Request Headers">
-Always capture `$upstream_http_x_haldir_action` (from Haldir's `/_haldir/check` response)—never `$http_x_haldir_action`, which any client can spoof. Keep `proxy_intercept_errors off` so real upstream `403`s pass through untouched, disable buffering (`proxy_buffering off` / `flush_interval -1`) for streaming tarpits, and bound checks with fail-open `inline_decision_timeout_ms` (`10` ms default).
+Always capture `$upstream_http_x_haldir_action` (from Haldir's `/_haldir/check` response)—never `$http_x_haldir_action`, which any client can spoof. Keep `proxy_intercept_errors off` so real upstream `403`s pass through untouched, disable buffering (`proxy_buffering off` / `flush_interval -1`) for streaming tarpits, and bound each check with the proxy's own timeout (`50ms` in these snippets). Haldir answers allow when a check fails internally and counts it in `haldir_inline_fail_open_total`.
 </Aside>
 
 <span id="snippets" style={{ display: 'block', scrollMarginTop: '5rem' }} />
@@ -42,7 +44,7 @@ Print any single config or export all six directly from the installer without ro
 
 ```bash title="Generate hardened reverse-proxy configs"
 sh install.sh --print-proxy nginx              # nginx|caddy|traefik|envoy|haproxy|k8s
-sh install.sh --proxy all --proxy-out ./proxies
+sh install.sh --dry-run --proxy all --proxy-out ./proxies   # writes the six snippets, installs nothing
 ```
 
 <Tabs>
@@ -357,6 +359,8 @@ backend haldir_tarpit
     # Forward true client IP via binary PROXY protocol v2
     server tarpit1 127.0.0.1:8080 send-proxy-v2 check
 ```
+
+`lua.haldir_check` is a Lua action you supply; Haldir does not ship one. Load it with `lua-load` in `global`. It must call `http://127.0.0.1:9091/_haldir/check`, fail open, and set `txn.haldir_action` and `txn.haldir_decision` from the response headers.
   </TabItem>
   <TabItem label="Kubernetes">
 ```yaml title="ingress.yaml"
@@ -423,6 +427,8 @@ spec:
 ## NAT-Safe Sessions & PROXY v2
 
 Scope forwarding headers to `trusted_proxies`, isolate shared NAT via `ActorKey::Session`, and enable HAProxy `send-proxy-v2`.
+
+`nat_safe_inline_blocking` applies in `mode = "inline"` or `"forward_auth"`; in the default `standalone` mode bans stay keyed by IP. Both modes start with `shadow_mode = true`, so set it to `false` before expecting a block.
 
 ```toml title="haldir.toml"
 trusted_proxies = ["127.0.0.1/8", "::1/128", "10.0.0.0/8"]

@@ -14,7 +14,7 @@ const edge = BASE.at[0] + BASE.size[0] + 0.25;
 <figure class="iso-figure">
   <IsoScene
     id="listeners"
-    label="Isometric diagram of Haldir's four listeners. The reverse proxy calls port 9091 for checks and port 8080 for the tarpit. The WAF bridge and Prometheus call port 9090, which stays on loopback. SSH clients connect to the honeypot on port 2222."
+    label="Isometric diagram of Haldir's four listeners. The reverse proxy calls port 9091 for checks and port 8080 for the tarpit. The WAF bridge and Prometheus call port 9090, on loopback by default. SSH clients connect to the honeypot on port 2222."
     blocks={[
       { at: [0, -3.3], size: [1.6, 2.2], h: SOURCE_H, tone: 'ink' },
       { at: [0, 0.5], size: [1.6, 1.1], h: SOURCE_H, tone: 'ink' },
@@ -42,7 +42,7 @@ const edge = BASE.at[0] + BASE.size[0] + 0.25;
     ]}
   />
   <figcaption>
-    One binary, four listeners. Only the proxy reaches the data plane on :9091 and the tarpit on :8080. The admin
-    listener on :9090 stays on loopback.
+    One binary, four listeners. Only the proxy reaches the data plane on :9091 and the tarpit on :8080. Keep the
+    admin listener on :9090 on loopback or a private management network.
   </figcaption>
 </figure>
