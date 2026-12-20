@@ -15,8 +15,8 @@ use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
 use crate::config::{
-    SshDeps, SshError, SshServerConfig, build_ssh_preferred, now_unix_ms,
-    register_ssh_env_canaries,
+    SshDeps, SshError, SshServerConfig, build_ssh_preferred, derive_ssh_env_canaries,
+    now_unix_ms, register_ssh_env_canaries, ssh_env_aws_id,
 };
 use crate::handler::HaldirSshHandler;
 use crate::host_key::load_or_generate_host_key;
@@ -48,8 +48,20 @@ impl HaldirSshServer {
 
         let host_key = load_or_generate_host_key(Path::new(&cfg.policy.ssh.host_key_path))?;
 
-        let mut canary_engine = (*deps.canary_engine).clone();
-        let env_canaries = register_ssh_env_canaries(&mut canary_engine, &deps.node_secret);
+        let aws_id = ssh_env_aws_id(&deps.node_secret);
+        let (canary_engine, env_canaries) = if deps.canary_engine.has_canary(aws_id) {
+            let env_canaries = derive_ssh_env_canaries(&deps.canary_engine, &deps.node_secret);
+            (Arc::clone(&deps.canary_engine), env_canaries)
+        } else {
+            let mut cloned = (*deps.canary_engine).clone();
+            let env_canaries = register_ssh_env_canaries(&mut cloned, &deps.node_secret);
+            if let Some(store) = deps.store.as_ref()
+                && let Err(err) = store.save_canary(&env_canaries.aws_canary)
+            {
+                warn!(error = %err, "failed to persist newly registered SSH .env canary");
+            }
+            (Arc::new(cloned), env_canaries)
+        };
 
         let methods = MethodSet::from(&[MethodKind::Password, MethodKind::PublicKey][..]);
         let russh_config = RusshServerConfig {
@@ -79,7 +91,7 @@ impl HaldirSshServer {
             tarpit_permits: Arc::new(Semaphore::new(cfg.policy.ssh.ssh_tarpit_permits)),
             policy: Arc::new(cfg.policy),
             ban_table: deps.ban_table,
-            canary_engine: Arc::new(canary_engine),
+            canary_engine,
             env_canaries,
             store: deps.store,
             llm: deps.llm,

@@ -1,18 +1,19 @@
-use haldir_core::{ActorKey, BuiltinResult, LlmTier, Observation, ShellOutput, VirtualFs};
+use haldir_core::{ActorKey, BuiltinResult, LlmTier, Observation, SafeDeceptionPayload, VirtualFs};
 use haldir_llm::ShellSimRequest;
 use tracing::debug;
 
+use crate::canary_scan::scan_command_for_canary;
 use crate::persist::{
-    SshState, current_actor_class, evaluate_and_apply, persist_actor_vfs, scan_command_for_canary,
+    RouterReservationGuard, SshState, current_actor_class, evaluate_and_apply, persist_actor_vfs,
 };
 use crate::shell_parse::{
-    ChainSep, PtyInputResult, PtyLineBuffer, deterministic_not_found, is_mutating_command,
-    split_command_chain,
+    ChainSep, MAX_LINE_BYTES, PtyInputResult, PtyLineBuffer, ShellReply, command_too_long_reply,
+    deterministic_not_found, is_mutating_command, sanitize_ssh_text, split_command_chain,
 };
 
-pub(crate) use crate::shell_parse::format_pty_crlf;
-
 const MAX_HISTORY_ITEMS: usize = 16;
+const SAFE_PROMPT_FALLBACK: &str = "deploy@prod-app-01:~$ ";
+const SAFE_STDERR_FALLBACK: &str = "command output blocked by policy\n";
 
 pub(crate) struct SessionShell {
     pub(crate) vfs: VirtualFs,
@@ -35,13 +36,14 @@ impl SessionShell {
         }
     }
 
-    pub(crate) fn prompt(&self) -> String {
+    pub(crate) fn prompt(&self, allowed_origin: &str) -> SafeDeceptionPayload {
         let display_cwd = if self.cwd == "/home/deploy" {
             "~".to_owned()
         } else {
             self.cwd.clone()
         };
-        format!("deploy@prod-app-01:{display_cwd}$ ")
+        let raw = format!("deploy@prod-app-01:{display_cwd}$ ");
+        sanitize_ssh_text(&raw, allowed_origin, SAFE_PROMPT_FALLBACK)
     }
 
     pub(crate) fn feed_pty_bytes(&mut self, bytes: &[u8]) -> PtyInputResult {
@@ -55,12 +57,16 @@ impl SessionShell {
         actor_key: &ActorKey,
         cmdline: &str,
         has_typos: bool,
-    ) -> ShellOutput {
+    ) -> ShellReply {
+        let allowed_origin = state.policy.http.allowed_origin.as_str();
+        if cmdline.len() > MAX_LINE_BYTES {
+            return command_too_long_reply(allowed_origin);
+        }
         let trimmed = cmdline.trim();
         if trimmed.is_empty() {
-            return ShellOutput {
-                stdout: String::new(),
-                stderr: String::new(),
+            return ShellReply {
+                stdout: SafeDeceptionPayload::default(),
+                stderr: SafeDeceptionPayload::default(),
                 exit_code: 0,
             };
         }
@@ -111,20 +117,23 @@ impl SessionShell {
                     if mutates && out.exit_code == 0 {
                         dirty = true;
                     }
-                    stdout.push_str(&out.stdout);
-                    stderr.push_str(&out.stderr);
+                    let safe_out = sanitize_ssh_text(&out.stdout, allowed_origin, "");
+                    let safe_err =
+                        sanitize_ssh_text(&out.stderr, allowed_origin, SAFE_STDERR_FALLBACK);
+                    stdout.push_str(safe_out.as_str());
+                    stderr.push_str(safe_err.as_str());
                     exit_code = out.exit_code;
                 }
                 BuiltinResult::NeedsLlm => {
-                    let (out, llm_dirty) = self
+                    let (reply, llm_dirty) = self
                         .run_llm_or_fallback(state, session_id, actor_key, segment)
                         .await;
                     if llm_dirty {
                         dirty = true;
                     }
-                    stdout.push_str(&out.stdout);
-                    stderr.push_str(&out.stderr);
-                    exit_code = out.exit_code;
+                    stdout.push_str(reply.stdout.as_str());
+                    stderr.push_str(reply.stderr.as_str());
+                    exit_code = reply.exit_code;
                 }
             }
         }
@@ -133,9 +142,9 @@ impl SessionShell {
             persist_actor_vfs(state, actor_key, session_id, &self.cwd, &self.vfs).await;
         }
 
-        ShellOutput {
-            stdout,
-            stderr,
+        ShellReply {
+            stdout: sanitize_ssh_text(&stdout, allowed_origin, ""),
+            stderr: sanitize_ssh_text(&stderr, allowed_origin, SAFE_STDERR_FALLBACK),
             exit_code,
         }
     }
@@ -146,9 +155,10 @@ impl SessionShell {
         session_id: &str,
         actor_key: &ActorKey,
         segment: &str,
-    ) -> (ShellOutput, bool) {
+    ) -> (ShellReply, bool) {
+        let allowed_origin = state.policy.http.allowed_origin.as_str();
         let Some(llm) = state.llm.as_ref() else {
-            return (deterministic_not_found(segment), false);
+            return (deterministic_not_found(segment, allowed_origin), false);
         };
 
         let actor_class = current_actor_class(state, actor_key);
@@ -163,22 +173,20 @@ impl SessionShell {
             )
         };
         let (LlmTier::Tier1Local | LlmTier::Tier2Deep, Some(res_id)) = (tier, reservation) else {
-            return (deterministic_not_found(segment), false);
+            return (deterministic_not_found(segment, allowed_origin), false);
         };
 
+        let guard = RouterReservationGuard::new(&state.router, res_id, state.estimated_llm_tokens);
         let req = ShellSimRequest {
             tier,
             session_id: session_id.to_owned(),
             cwd: self.cwd.clone(),
             command: segment.to_owned(),
             history: self.history.clone(),
-            allowed_origin: state.policy.http.allowed_origin.clone(),
+            allowed_origin: allowed_origin.to_owned(),
         };
         let result = llm.simulate_shell(req).await;
-        {
-            let mut router = state.router.lock().unwrap_or_else(|e| e.into_inner());
-            router.release(res_id, state.estimated_llm_tokens);
-        }
+        guard.release_now(state.estimated_llm_tokens);
 
         match result {
             Ok(resp) => {
@@ -192,9 +200,9 @@ impl SessionShell {
                     }
                 }
                 (
-                    ShellOutput {
-                        stdout: resp.stdout.as_str().to_owned(),
-                        stderr: resp.stderr.as_str().to_owned(),
+                    ShellReply {
+                        stdout: resp.stdout,
+                        stderr: resp.stderr,
                         exit_code: resp.exit_code,
                     },
                     applied,
@@ -202,7 +210,7 @@ impl SessionShell {
             }
             Err(err) => {
                 debug!(error = %err, "SSH LLM simulation failed; degrading to Tier 0");
-                (deterministic_not_found(segment), false)
+                (deterministic_not_found(segment, allowed_origin), false)
             }
         }
     }

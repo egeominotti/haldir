@@ -6,8 +6,10 @@ use tokio::sync::watch;
 use tracing::debug;
 
 use crate::persist::SshState;
+use crate::shell_parse::sanitize_ssh_text;
 
 static TARPIT_SEQ: AtomicU64 = AtomicU64::new(1);
+const SAFE_TARPIT_FALLBACK: &str = "X-Haldir-Pad: 0000000000000000\r\n";
 
 /// Serves slow RFC 4253 §4.2 pre-banner padding lines (`X-Haldir-Pad: ...\r\n`, never
 /// prefixed with `SSH-`) bounded strictly by the isolated `ssh_tarpit_permits` bulkhead.
@@ -24,6 +26,7 @@ pub(crate) async fn serve_slow_banner_tarpit<S: AsyncWrite + Unpin>(
     };
 
     metrics::counter!("haldir_ssh_tarpit_sessions_total").increment(1);
+    let allowed_origin = state.policy.http.allowed_origin.as_str();
     let mut lines_sent: usize = 0;
 
     loop {
@@ -35,8 +38,11 @@ pub(crate) async fn serve_slow_banner_tarpit<S: AsyncWrite + Unpin>(
         }
 
         let token = TARPIT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let line = format!("X-Haldir-Pad: {token:016x}\r\n");
-        if stream.write_all(line.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+        let raw = format!("X-Haldir-Pad: {token:016x}\r\n");
+        let safe_line = sanitize_ssh_text(&raw, allowed_origin, SAFE_TARPIT_FALLBACK);
+        if stream.write_all(safe_line.as_str().as_bytes()).await.is_err()
+            || stream.flush().await.is_err()
+        {
             break;
         }
         lines_sent = lines_sent.saturating_add(1);

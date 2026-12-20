@@ -4,6 +4,7 @@
 //! canary-driven enforcement, optional `PROXY protocol v2` preamble decoding, and
 //! bulkhead-isolated RFC 4253 slow-banner tarpit.
 
+mod canary_scan;
 pub mod config;
 mod handler;
 mod host_key;

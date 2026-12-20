@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use haldir_core::{ActorKey, Observation, VirtualFs};
+use haldir_core::{ActorKey, Observation, SafeDeceptionPayload, VirtualFs};
 use russh::keys::HashAlg;
 use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty};
@@ -8,7 +8,10 @@ use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty};
 use crate::persist::{
     SshState, actor_session_id, evaluate_and_apply, load_actor_vfs, record_auth_attempt,
 };
-use crate::shell::{SessionShell, format_pty_crlf};
+use crate::shell::SessionShell;
+use crate::shell_parse::{
+    MAX_LINE_BYTES, ShellReply, command_too_long_reply, format_pty_crlf, sanitize_ssh_text,
+};
 
 pub(crate) struct HaldirSshHandler {
     actor_key: ActorKey,
@@ -40,27 +43,67 @@ impl HaldirSshHandler {
             self.vfs_loaded = true;
         }
     }
+
+    fn reject_with_methods(&self) -> Auth {
+        let methods = MethodSet::from(&[MethodKind::Password, MethodKind::PublicKey][..]);
+        Auth::Reject {
+            proceed_with_methods: Some(methods),
+            partial_success: false,
+        }
+    }
+
+    fn emit_exec_reply(
+        &self,
+        channel: ChannelId,
+        reply: ShellReply,
+        session: &mut Session,
+    ) -> Result<(), russh::Error> {
+        session.channel_success(channel)?;
+        if !reply.stdout.as_str().is_empty() {
+            session.data(channel, reply.stdout.as_str().as_bytes().to_vec())?;
+        }
+        if !reply.stderr.as_str().is_empty() {
+            session.extended_data(channel, 1, reply.stderr.as_str().as_bytes().to_vec())?;
+        }
+        let code = u32::try_from(reply.exit_code.max(0)).unwrap_or(1);
+        session.exit_status_request(channel, code)?;
+        session.eof(channel)?;
+        session.close(channel)?;
+        Ok(())
+    }
+
+    fn emit_pty_payload(
+        &self,
+        channel: ChannelId,
+        extended: Option<u32>,
+        payload: &SafeDeceptionPayload,
+        fallback: &str,
+        session: &mut Session,
+    ) -> Result<(), russh::Error> {
+        if payload.as_str().is_empty() {
+            return Ok(());
+        }
+        let allowed_origin = self.state.policy.http.allowed_origin.as_str();
+        let safe_crlf = sanitize_ssh_text(&format_pty_crlf(payload.as_str()), allowed_origin, fallback);
+        match extended {
+            Some(ext) => session.extended_data(channel, ext, safe_crlf.as_str().as_bytes().to_vec())?,
+            None => session.data(channel, safe_crlf.as_str().as_bytes().to_vec())?,
+        }
+        Ok(())
+    }
 }
 
 impl Handler for HaldirSshHandler {
     type Error = russh::Error;
 
     async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
-        let methods = MethodSet::from(&[MethodKind::Password, MethodKind::PublicKey][..]);
-        Ok(Auth::Reject {
-            proceed_with_methods: Some(methods),
-            partial_success: false,
-        })
+        Ok(self.reject_with_methods())
     }
 
     async fn auth_password(&mut self, _user: &str, _password: &str) -> Result<Auth, Self::Error> {
         let attempt = record_auth_attempt(&self.state, &self.actor_key);
         if attempt <= self.state.policy.ssh.reject_first_n_auth_attempts {
-            let methods = MethodSet::from(&[MethodKind::Password, MethodKind::PublicKey][..]);
-            return Ok(Auth::Reject {
-                proceed_with_methods: Some(methods),
-                partial_success: false,
-            });
+            return Ok(self.reject_with_methods());
         }
         self.ensure_vfs_loaded().await;
         Ok(Auth::Accept)
@@ -80,6 +123,13 @@ impl Handler for HaldirSshHandler {
                 Some(canary_match),
             )
             .await;
+            self.ensure_vfs_loaded().await;
+            return Ok(Auth::Accept);
+        }
+
+        let attempt = record_auth_attempt(&self.state, &self.actor_key);
+        if attempt <= self.state.policy.ssh.reject_first_n_auth_attempts {
+            return Ok(self.reject_with_methods());
         }
         self.ensure_vfs_loaded().await;
         Ok(Auth::Accept)
@@ -143,8 +193,8 @@ impl Handler for HaldirSshHandler {
         self.ensure_vfs_loaded().await;
         self.shell.pty_active = true;
         session.channel_success(channel)?;
-        let prompt = self.shell.prompt();
-        session.data(channel, prompt.into_bytes())?;
+        let prompt = self.shell.prompt(&self.state.policy.http.allowed_origin);
+        session.data(channel, prompt.as_str().as_bytes().to_vec())?;
         Ok(())
     }
 
@@ -154,24 +204,17 @@ impl Handler for HaldirSshHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if data.len() > MAX_LINE_BYTES {
+            let reply = command_too_long_reply(&self.state.policy.http.allowed_origin);
+            return self.emit_exec_reply(channel, reply, session);
+        }
         self.ensure_vfs_loaded().await;
         let cmdline = String::from_utf8_lossy(data);
-        let out = self
+        let reply = self
             .shell
             .execute_line(&self.state, &self.session_id, &self.actor_key, &cmdline, false)
             .await;
-        session.channel_success(channel)?;
-        if !out.stdout.is_empty() {
-            session.data(channel, out.stdout.into_bytes())?;
-        }
-        if !out.stderr.is_empty() {
-            session.extended_data(channel, 1, out.stderr.into_bytes())?;
-        }
-        let code = u32::try_from(out.exit_code.max(0)).unwrap_or(1);
-        session.exit_status_request(channel, code)?;
-        session.eof(channel)?;
-        session.close(channel)?;
-        Ok(())
+        self.emit_exec_reply(channel, reply, session)
     }
 
     async fn data(
@@ -196,7 +239,7 @@ impl Handler for HaldirSshHandler {
                 session.close(channel)?;
                 return Ok(());
             }
-            let out = self
+            let reply = self
                 .shell
                 .execute_line(
                     &self.state,
@@ -206,16 +249,16 @@ impl Handler for HaldirSshHandler {
                     had_typos,
                 )
                 .await;
-            if !out.stdout.is_empty() {
-                let crlf = format_pty_crlf(&out.stdout);
-                session.data(channel, crlf.into_bytes())?;
-            }
-            if !out.stderr.is_empty() {
-                let crlf = format_pty_crlf(&out.stderr);
-                session.extended_data(channel, 1, crlf.into_bytes())?;
-            }
-            let prompt = self.shell.prompt();
-            session.data(channel, prompt.into_bytes())?;
+            self.emit_pty_payload(channel, None, &reply.stdout, "", session)?;
+            self.emit_pty_payload(
+                channel,
+                Some(1),
+                &reply.stderr,
+                "command output blocked by policy\r\n",
+                session,
+            )?;
+            let prompt = self.shell.prompt(&self.state.policy.http.allowed_origin);
+            session.data(channel, prompt.as_str().as_bytes().to_vec())?;
         }
         if res.exit_requested {
             session.exit_status_request(channel, 0)?;

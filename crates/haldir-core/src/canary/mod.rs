@@ -162,6 +162,11 @@ impl CanaryEngine {
         self.static_by_id.insert(canary.id, canary);
     }
 
+    /// Returns `true` if a static canary with `id` is registered (whether active or revoked).
+    pub fn has_canary(&self, id: CanaryId) -> bool {
+        self.static_by_id.contains_key(&id)
+    }
+
     /// Revokes a registered static canary by ID. Returns `true` if the canary existed and
     /// transitioned from active to revoked, or `false` if absent or already revoked.
     pub fn revoke(&mut self, id: CanaryId) -> bool {

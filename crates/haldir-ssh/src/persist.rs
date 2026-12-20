@@ -4,23 +4,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use haldir_core::{
-    ActorClass, ActorKey, ActorState, AuditRecord, CanaryEngine, CanaryKind, CanaryMatch,
-    CanaryTripRecord, CoreEffect, DEFAULT_HTTP_SEMANTIC_SCOPE, EnforcementAction, HaldirConfig,
-    Observation, RouterState, VirtualFs, VirtualTimestamp, canonical_ip, evaluate, normalize_path,
+    ActorClass, ActorKey, ActorState, AuditRecord, CanaryEngine, CanaryMatch, CanaryTripRecord,
+    CoreEffect, EnforcementAction, HaldirConfig, Observation, ReservationId, RouterState,
+    VirtualFs, VirtualTimestamp, canonical_ip, evaluate,
 };
 use haldir_enforce::BanTable;
 use haldir_llm::DeceptionLlm;
 use haldir_storage::{SessionRecord, SqliteStore};
-use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use tracing::warn;
 
 use crate::config::{SshEnvCanaries, now_unix_ms};
 
 const MAX_TRACKED_ACTORS: usize = 4096;
-const MAX_COMMAND_SCAN_TOKENS: usize = 128;
-const MIN_CANARY_TOKEN_LEN: usize = 12;
-const MAX_CANARY_TOKEN_LEN: usize = 256;
 const MIN_SESSION_RETENTION_MS: u64 = 86_400_000;
 
 pub(crate) struct SshState {
@@ -38,6 +34,40 @@ pub(crate) struct SshState {
     pub(crate) tarpit_interval: Duration,
     pub(crate) tarpit_max_lines: usize,
     pub(crate) estimated_llm_tokens: u32,
+}
+
+/// RAII guard guaranteeing a reserved [`RouterState`] slot and token estimate are released
+/// even if an in-flight LLM request future is cancelled by timeout or shutdown.
+pub(crate) struct RouterReservationGuard<'a> {
+    router: &'a Mutex<RouterState>,
+    id: Option<ReservationId>,
+    tokens: u32,
+}
+
+impl<'a> RouterReservationGuard<'a> {
+    pub(crate) fn new(router: &'a Mutex<RouterState>, id: ReservationId, tokens: u32) -> Self {
+        Self {
+            router,
+            id: Some(id),
+            tokens,
+        }
+    }
+
+    pub(crate) fn release_now(mut self, actual_tokens: u32) {
+        if let Some(id) = self.id.take() {
+            let mut router = self.router.lock().unwrap_or_else(|e| e.into_inner());
+            router.release(id, actual_tokens);
+        }
+    }
+}
+
+impl Drop for RouterReservationGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            let mut router = self.router.lock().unwrap_or_else(|e| e.into_inner());
+            router.release(id, self.tokens);
+        }
+    }
 }
 
 pub(crate) fn is_trusted_peer(peer_ip: IpAddr, policy: &HaldirConfig) -> bool {
@@ -83,6 +113,14 @@ pub(crate) fn current_actor_class(state: &SshState, actor_key: &ActorKey) -> Act
     guard.get(actor_key).map_or(ActorClass::Unknown, |a| a.class)
 }
 
+fn current_actor_state(state: &SshState, actor_key: &ActorKey) -> ActorState {
+    let guard = state.actors.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get(actor_key)
+        .cloned()
+        .unwrap_or_else(|| ActorState::new(actor_key.clone()))
+}
+
 pub(crate) async fn evaluate_and_apply(
     state: &SshState,
     actor_key: ActorKey,
@@ -90,13 +128,7 @@ pub(crate) async fn evaluate_and_apply(
     trip_meta: Option<CanaryMatch>,
 ) -> Vec<CoreEffect> {
     let now_ms = now_unix_ms();
-    let prev = {
-        let guard = state.actors.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .get(&actor_key)
-            .cloned()
-            .unwrap_or_else(|| ActorState::new(actor_key.clone()))
-    };
+    let prev = current_actor_state(state, &actor_key);
     let (next, effects) = evaluate(prev, obs, VirtualTimestamp(now_ms), &state.policy);
     {
         let mut guard = state.actors.lock().unwrap_or_else(|e| e.into_inner());
@@ -110,7 +142,13 @@ pub(crate) async fn evaluate_and_apply(
         {
             guard.remove(&evict_key);
         }
-        guard.insert(actor_key.clone(), next);
+        guard.insert(actor_key.clone(), next.clone());
+    }
+
+    if let Some(store) = state.store.as_ref()
+        && let Err(err) = store.upsert_actor_async(&next).await
+    {
+        warn!(error = %err, "failed to persist SSH actor state to SQLite");
     }
 
     let mut cmds = Vec::new();
@@ -189,6 +227,11 @@ pub(crate) async fn persist_actor_vfs(
     let Some(store) = state.store.as_ref() else {
         return;
     };
+    let actor_state = current_actor_state(state, actor_key);
+    if let Err(err) = store.upsert_actor_async(&actor_state).await {
+        warn!(%session_id, error = %err, "failed to upsert SSH actor before session save");
+        return;
+    }
     let now_ms = now_unix_ms();
     let max_session_ms = state
         .policy
@@ -206,83 +249,10 @@ pub(crate) async fn persist_actor_vfs(
     };
     if let Err(err) = store.upsert_session_async(&session).await {
         warn!(%session_id, error = %err, "failed to upsert SSH session record");
+        return;
     }
     let deltas = vfs.export_overlay();
     if let Err(err) = store.save_vfs_overlay_async(session_id, &deltas).await {
         warn!(%session_id, error = %err, "failed to save SSH VFS overlay");
     }
-}
-
-/// Scans bounded command-line tokens for replayed credential or semantic canaries.
-/// Credential canaries take precedence over semantic nonces, matching HTTP scan rules.
-pub(crate) fn scan_command_for_canary(engine: &CanaryEngine, cmdline: &str) -> Option<CanaryMatch> {
-    let root_path = normalize_path("/").ok()?;
-    let mut semantic_match: Option<CanaryMatch> = None;
-
-    let tokens = cmdline
-        .split(|c: char| {
-            c.is_ascii_whitespace()
-                || matches!(
-                    c,
-                    '=' | ':'
-                        | ';'
-                        | ','
-                        | '\''
-                        | '"'
-                        | '('
-                        | ')'
-                        | '/'
-                        | '\\'
-                        | '|'
-                        | '&'
-                        | '<'
-                        | '>'
-                        | '`'
-                )
-        })
-        .filter(|tok| tok.len() >= MIN_CANARY_TOKEN_LEN && tok.len() <= MAX_CANARY_TOKEN_LEN)
-        .take(MAX_COMMAND_SCAN_TOKENS);
-
-    for tok in tokens {
-        if tok.starts_with("AKIA") {
-            let headers = [(
-                "authorization".to_owned(),
-                format!("AWS4-HMAC-SHA256 Credential={tok}/20261220/us-east-1/s3/aws4_request"),
-            )];
-            if let Some(mut m) = engine.scan_http_headers_and_uri(&root_path, None, &headers) {
-                m.source = "ssh_command".to_owned();
-                return Some(m);
-            }
-        }
-
-        let headers = [
-            ("authorization".to_owned(), format!("Bearer {tok}")),
-            ("x-api-key".to_owned(), tok.to_owned()),
-        ];
-        if let Some(mut m) = engine.scan_http_headers_and_uri(&root_path, None, &headers) {
-            m.source = "ssh_command".to_owned();
-            return Some(m);
-        }
-
-        if semantic_match.is_none()
-            && let Some(canary_id) =
-                engine.verify_stateless(CanaryKind::SemanticNonce, tok, DEFAULT_HTTP_SEMANTIC_SCOPE)
-        {
-            semantic_match = Some(CanaryMatch {
-                canary_id,
-                kind: CanaryKind::SemanticNonce,
-                token_hash: sha256_bytes(tok.as_bytes()),
-                source: "ssh_command".to_owned(),
-            });
-        }
-    }
-
-    semantic_match
-}
-
-fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
-    let digest = Sha256::digest(bytes);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
 }

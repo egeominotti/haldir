@@ -313,6 +313,21 @@ async fn test_real_ssh_auth_realism_and_vfs_persistence() {
         .await
         .expect("load overlay");
     assert!(!overlay.is_empty(), "expected persisted SQLite vfs_overlays");
+    let counts_before = harness.store.count_rows_async().await.expect("counts before prune");
+    assert!(counts_before.actors >= 1, "expected persisted actor row");
+    assert!(counts_before.sessions >= 1, "expected persisted session row");
+    assert!(counts_before.vfs_overlays >= 1, "expected persisted overlay row");
+
+    let prune_stats = harness
+        .store
+        .prune_expired_async(now_unix_ms() + 2 * 86_400_000)
+        .await
+        .expect("prune expired");
+    assert!(prune_stats.sessions_deleted >= 1);
+    assert!(prune_stats.vfs_overlays_deleted >= 1);
+    let counts_after = harness.store.count_rows_async().await.expect("counts after prune");
+    assert_eq!(counts_after.sessions, 0);
+    assert_eq!(counts_after.vfs_overlays, 0);
 
     harness.stop().await;
 }
@@ -443,6 +458,44 @@ async fn test_real_ssh_pubkey_canary_and_env_read_triggers_enforcement() {
     assert!(counts_c.outbox_pending >= 1);
     let _ = session_c.disconnect(Disconnect::ByApplication, "", "").await;
     harness_c.stop().await;
+
+    // Part D: Unknown non-canary pubkey respects reject_first_n = 1.
+    let unknown_key =
+        PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519).expect("keygen");
+    let unknown_key = Arc::new(unknown_key);
+    let mut cfg_d = SshServerConfig::new(test_policy(PathBuf::from("unused")));
+    cfg_d.policy.ssh.reject_first_n_auth_attempts = 1;
+    cfg_d.auth_rejection_delay = Duration::from_millis(10);
+    let harness_d = TestHarness::start(cfg_d, vec![]);
+    let (handler_d, _) = TestClient::new();
+    let mut session_d = client::connect(
+        client_config_with_kex(&[kex::MLKEM768X25519_SHA256]),
+        harness_d.addr,
+        handler_d,
+    )
+    .await
+    .expect("connect unknown pubkey");
+    let first_pk = session_d
+        .authenticate_publickey(
+            "deploy",
+            PrivateKeyWithHashAlg::new(Arc::clone(&unknown_key), None),
+        )
+        .await
+        .expect("first unknown pk");
+    assert!(!first_pk.success(), "first unknown pubkey must be rejected");
+    let second_pk = session_d
+        .authenticate_publickey("deploy", PrivateKeyWithHashAlg::new(unknown_key, None))
+        .await
+        .expect("second unknown pk");
+    assert!(second_pk.success(), "second unknown pubkey must succeed");
+    assert_eq!(
+        harness_d
+            .ban_table
+            .check(&ActorKey::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)), None, now_unix_ms()),
+        BanVerdict::Allow
+    );
+    let _ = session_d.disconnect(Disconnect::ByApplication, "", "").await;
+    harness_d.stop().await;
 }
 
 #[tokio::test]

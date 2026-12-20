@@ -1,6 +1,13 @@
-use haldir_core::ShellOutput;
+use haldir_core::{PassiveOnlySanitizer, SafeDeceptionPayload};
+use tracing::warn;
 
-const MAX_LINE_BYTES: usize = 4096;
+pub(crate) const MAX_LINE_BYTES: usize = 4096;
+
+pub(crate) struct ShellReply {
+    pub(crate) stdout: SafeDeceptionPayload,
+    pub(crate) stderr: SafeDeceptionPayload,
+    pub(crate) exit_code: i32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChainSep {
@@ -81,6 +88,23 @@ impl PtyLineBuffer {
     }
 }
 
+/// Sanitizes generated SSH output through `PassiveOnlySanitizer`, substituting a safe
+/// passive fallback if any reverse-shell or disallowed outbound URL pattern is detected.
+pub(crate) fn sanitize_ssh_text(
+    raw: &str,
+    allowed_origin: &str,
+    fallback: &str,
+) -> SafeDeceptionPayload {
+    match PassiveOnlySanitizer::sanitize(raw, allowed_origin) {
+        Ok(payload) => payload,
+        Err(violation) => {
+            metrics::counter!("haldir_ssh_sanitizer_blocked_total").increment(1);
+            warn!(%violation, "blocked unsafe SSH output via PassiveOnlySanitizer");
+            PassiveOnlySanitizer::sanitize(fallback, allowed_origin).unwrap_or_default()
+        }
+    }
+}
+
 pub(crate) fn format_pty_crlf(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
     let mut prev_cr = false;
@@ -94,12 +118,29 @@ pub(crate) fn format_pty_crlf(text: &str) -> String {
     out
 }
 
-pub(crate) fn deterministic_not_found(segment: &str) -> ShellOutput {
+pub(crate) fn deterministic_not_found(segment: &str, allowed_origin: &str) -> ShellReply {
     let cmd = segment.split_whitespace().next().unwrap_or(segment);
-    ShellOutput {
-        stdout: String::new(),
-        stderr: format!("bash: {cmd}: command not found\n"),
+    let stderr = sanitize_ssh_text(
+        &format!("bash: {cmd}: command not found\n"),
+        allowed_origin,
+        "bash: command not found\n",
+    );
+    ShellReply {
+        stdout: SafeDeceptionPayload::default(),
+        stderr,
         exit_code: 127,
+    }
+}
+
+pub(crate) fn command_too_long_reply(allowed_origin: &str) -> ShellReply {
+    ShellReply {
+        stdout: SafeDeceptionPayload::default(),
+        stderr: sanitize_ssh_text(
+            "bash: command line too long\n",
+            allowed_origin,
+            "bash: command line too long\n",
+        ),
+        exit_code: 126,
     }
 }
 

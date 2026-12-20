@@ -87,15 +87,26 @@ pub struct SshEnvCanaries {
     pub semantic_nonce: String,
 }
 
-/// Derives and registers the deterministic SSH `.env` AWS canary and `README.md` semantic nonce.
+/// Derives and registers the deterministic SSH `.env` AWS canary (only if not already
+/// present in `engine`, preserving prior revocations) and `README.md` semantic nonce.
 pub fn register_ssh_env_canaries(
     engine: &mut CanaryEngine,
     node_secret: &[u8; 32],
 ) -> SshEnvCanaries {
-    let aws_id = deterministic_canary_id(node_secret, SSH_ENV_AWS_DOMAIN);
+    let env_canaries = derive_ssh_env_canaries(engine, node_secret);
+    if !engine.has_canary(env_canaries.aws_canary.id) {
+        engine.register_static(env_canaries.aws_canary.clone());
+    }
+    env_canaries
+}
+
+pub(crate) fn derive_ssh_env_canaries(
+    engine: &CanaryEngine,
+    node_secret: &[u8; 32],
+) -> SshEnvCanaries {
+    let aws_id = ssh_env_aws_id(node_secret);
     let mut aws_canary = engine.mint_aws_keypair(aws_id);
     aws_canary.created_at_ms = now_unix_ms();
-    engine.register_static(aws_canary.clone());
 
     let sem_id = deterministic_canary_id(node_secret, SSH_README_SEMANTIC_DOMAIN);
     let semantic_nonce = engine.mint_stateless(
@@ -108,6 +119,10 @@ pub fn register_ssh_env_canaries(
         aws_canary,
         semantic_nonce,
     }
+}
+
+pub(crate) fn ssh_env_aws_id(node_secret: &[u8; 32]) -> CanaryId {
+    deterministic_canary_id(node_secret, SSH_ENV_AWS_DOMAIN)
 }
 
 /// Builds a `russh::Preferred` profile prioritizing hybrid post-quantum KEX algorithms
