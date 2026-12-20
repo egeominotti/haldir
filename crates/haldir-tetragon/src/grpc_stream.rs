@@ -1,12 +1,17 @@
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::time::Duration;
 
 use tokio::sync::watch;
-use tonic::transport::{ClientTlsConfig, Endpoint};
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tracing::{debug, warn};
 
 use crate::pb::GetEventsRequest;
 use crate::pb::fine_guidance_sensors_client::FineGuidanceSensorsClient;
-use crate::{IngestStats, ObservationSink, TetragonError, TetragonFilterConfig, map_proto_event};
+use crate::{
+    IngestStats, ObservationSink, TetragonError, TetragonFilterConfig,
+    map_proto_event_with_forensics,
+};
 
 /// Exponential backoff settings for reconnecting to Tetragon's gRPC event stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,10 +29,16 @@ impl Default for GrpcBackoffConfig {
     }
 }
 
+enum GrpcTarget {
+    Network(Endpoint),
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
 /// Reconnecting `tonic` gRPC client streaming `tetragon.FineGuidanceSensors/GetEvents`.
 ///
-/// Remote `https://` endpoints use `rustls` backed by `aws-lc-rs` (`tls-aws-lc` feature),
-/// enabling post-quantum `X25519MLKEM768` hybrid key exchange by default.
+/// Supports TCP (`http://`), post-quantum TLS (`https://` via `rustls` + `aws-lc-rs`
+/// `X25519MLKEM768`), and Unix Domain Sockets (`unix:///var/run/tetragon/tetragon.sock`).
 pub struct GrpcStreamIngestor;
 
 impl GrpcStreamIngestor {
@@ -64,20 +75,7 @@ impl GrpcStreamIngestor {
     where
         S: ObservationSink,
     {
-        let mut ep = Endpoint::from_shared(endpoint.clone()).map_err(|err| {
-            TetragonError::InvalidEndpoint {
-                endpoint: endpoint.clone(),
-                reason: err.to_string(),
-            }
-        })?;
-        if endpoint
-            .get(..8)
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
-        {
-            let tls = ClientTlsConfig::new().with_webpki_roots();
-            ep = ep.tls_config(tls)?;
-        }
-
+        let target = parse_endpoint(&endpoint)?;
         let mut stats = IngestStats::default();
         let mut current_backoff = backoff.initial_backoff;
 
@@ -87,7 +85,7 @@ impl GrpcStreamIngestor {
             }
 
             let connect_res = tokio::select! {
-                res = ep.connect() => res,
+                res = connect_target(&target) => res,
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
                         break;
@@ -100,13 +98,11 @@ impl GrpcStreamIngestor {
                 Ok(ch) => ch,
                 Err(err) => {
                     warn!(endpoint = %endpoint, error = %err, "failed to connect to Tetragon gRPC");
-                    stats.reconnects = stats.reconnects.saturating_add(1);
+                    record_reconnect(&mut stats);
                     if sleep_or_shutdown(current_backoff, &mut shutdown).await {
                         break;
                     }
-                    current_backoff = current_backoff
-                        .saturating_mul(2)
-                        .min(backoff.max_backoff);
+                    current_backoff = current_backoff.saturating_mul(2).min(backoff.max_backoff);
                     continue;
                 }
             };
@@ -129,13 +125,11 @@ impl GrpcStreamIngestor {
                 }
                 Err(status) => {
                     warn!(endpoint = %endpoint, error = %status, "Tetragon GetEvents RPC failed");
-                    stats.reconnects = stats.reconnects.saturating_add(1);
+                    record_reconnect(&mut stats);
                     if sleep_or_shutdown(current_backoff, &mut shutdown).await {
                         break;
                     }
-                    current_backoff = current_backoff
-                        .saturating_mul(2)
-                        .min(backoff.max_backoff);
+                    current_backoff = current_backoff.saturating_mul(2).min(backoff.max_backoff);
                     continue;
                 }
             };
@@ -159,8 +153,10 @@ impl GrpcStreamIngestor {
                         // immediate-EOF or fast-failing streams back off cleanly.
                         current_backoff = backoff.initial_backoff;
                         stats.events_seen = stats.events_seen.saturating_add(1);
-                        match map_proto_event(&event, &cfg) {
-                            Ok(Some(obs)) => match sink.handle(obs).await {
+                        metrics::counter!("haldir_tetragon_events_total", "transport" => "grpc")
+                            .increment(1);
+                        match map_proto_event_with_forensics(&event, &cfg) {
+                            Ok(Some(mapped)) => match sink.handle_mapped(mapped).await {
                                 Ok(()) => {
                                     stats.observations_emitted =
                                         stats.observations_emitted.saturating_add(1);
@@ -192,17 +188,87 @@ impl GrpcStreamIngestor {
                 break;
             }
 
-            stats.reconnects = stats.reconnects.saturating_add(1);
+            record_reconnect(&mut stats);
             if sleep_or_shutdown(current_backoff, &mut shutdown).await {
                 break;
             }
-            current_backoff = current_backoff
-                .saturating_mul(2)
-                .min(backoff.max_backoff);
+            current_backoff = current_backoff.saturating_mul(2).min(backoff.max_backoff);
         }
 
         Ok(stats)
     }
+}
+
+fn parse_endpoint(endpoint: &str) -> Result<GrpcTarget, TetragonError> {
+    if endpoint
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("unix://"))
+    {
+        #[cfg(unix)]
+        {
+            let raw_path = &endpoint[7..];
+            if raw_path.trim().is_empty() {
+                return Err(TetragonError::InvalidEndpoint {
+                    endpoint: endpoint.to_owned(),
+                    reason: "unix socket path must not be empty".to_owned(),
+                });
+            }
+            return Ok(GrpcTarget::Unix(PathBuf::from(raw_path)));
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(TetragonError::InvalidEndpoint {
+                endpoint: endpoint.to_owned(),
+                reason: "unix:// endpoints are only supported on Unix platforms".to_owned(),
+            });
+        }
+    }
+
+    let mut ep = Endpoint::from_shared(endpoint.to_owned()).map_err(|err| {
+        TetragonError::InvalidEndpoint {
+            endpoint: endpoint.to_owned(),
+            reason: err.to_string(),
+        }
+    })?;
+    if endpoint
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    {
+        let tls = ClientTlsConfig::new().with_webpki_roots();
+        ep = ep.tls_config(tls)?;
+    }
+    Ok(GrpcTarget::Network(ep))
+}
+
+async fn connect_target(target: &GrpcTarget) -> Result<Channel, tonic::transport::Error> {
+    match target {
+        GrpcTarget::Network(ep) => ep.connect().await,
+        #[cfg(unix)]
+        GrpcTarget::Unix(sock_path) => connect_unix(sock_path.clone()).await,
+    }
+}
+
+#[cfg(unix)]
+async fn connect_unix(sock_path: PathBuf) -> Result<Channel, tonic::transport::Error> {
+    use hyper_util::rt::TokioIo;
+    use tokio::net::UnixStream;
+    use tonic::transport::Uri;
+    use tower::service_fn;
+
+    Endpoint::from_static("http://[::]:50051")
+        .connect_with_connector(service_fn(move |_: Uri| {
+            let path = sock_path.clone();
+            async move {
+                let stream = UnixStream::connect(path).await?;
+                Ok::<_, std::io::Error>(TokioIo::new(stream))
+            }
+        }))
+        .await
+}
+
+fn record_reconnect(stats: &mut IngestStats) {
+    stats.reconnects = stats.reconnects.saturating_add(1);
+    metrics::counter!("haldir_tetragon_reconnects_total").increment(1);
 }
 
 async fn sleep_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {

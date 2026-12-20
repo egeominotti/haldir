@@ -2,25 +2,27 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
-use haldir_core::{EnforcementAction, EnforcementCommand, canonical_ip};
+use haldir_core::{ActorKey, EnforcementAction, EnforcementCommand, canonical_ip};
 use ipnet::IpNet;
-use reqwest::header::{CONTENT_TYPE, HeaderValue};
 
 use crate::ban_table::{canonicalize_net, is_allowlisted};
+use crate::sinks::crowdsec_auth::CrowdSecAuth;
 use crate::sinks::{
-    build_sink_http_client, effective_ttl_secs, format_rfc3339_utc, read_redacted_error_preview,
-    sanitize_secret, validate_http_url,
+    build_sink_http_client, effective_ttl_secs, format_rfc3339_utc, validate_http_url,
 };
 use crate::{EnforceError, Enforcer, encode_hex_lower};
 
 const CROWDSEC_SCENARIO: &str = "haldir/active-deception";
 
-/// Publishes confirmed `DropIp` and IP-backed `TarpitIp` directives to a CrowdSec LAPI `/v1/alerts` endpoint.
+/// Publishes confirmed `DropIp` and IP-scoped `TarpitIp` directives to a CrowdSec LAPI
+/// `/v1/alerts` endpoint using either Watcher JWT (`machine_id:password`) or `X-Api-Key` auth.
+///
+/// NAT-safe: `TarpitIp` directives scoped to `ActorKey::Session` are intentionally skipped so a
+/// single session trap never bans an entire shared NAT IP in CrowdSec.
 pub struct CrowdSecLapiEnforcer {
     client: reqwest::Client,
     alerts_url: String,
-    api_key: String,
-    api_key_header: HeaderValue,
+    auth: CrowdSecAuth,
     allowlist: Vec<IpNet>,
 }
 
@@ -28,6 +30,7 @@ impl fmt::Debug for CrowdSecLapiEnforcer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CrowdSecLapiEnforcer")
             .field("alerts_url", &self.alerts_url)
+            .field("auth_mode", &self.auth.mode_label())
             .field("api_key", &"<redacted>")
             .field("allowlist_len", &self.allowlist.len())
             .finish()
@@ -36,6 +39,10 @@ impl fmt::Debug for CrowdSecLapiEnforcer {
 
 impl CrowdSecLapiEnforcer {
     /// Validates `lapi_url` and `api_key` and constructs a new [`CrowdSecLapiEnforcer`].
+    ///
+    /// If `api_key` contains `:` (`machine_id:password`), the enforcer authenticates against
+    /// `POST {lapi_url}/v1/watchers/login` and sends `Authorization: Bearer <jwt>` on alerts
+    /// (refreshing automatically on HTTP 401). Otherwise it sends `X-Api-Key`.
     pub fn new(
         lapi_url: impl Into<String>,
         api_key: impl Into<String>,
@@ -45,26 +52,12 @@ impl CrowdSecLapiEnforcer {
         let base = parsed.as_str().trim_end_matches('/');
         let alerts_url = format!("{base}/v1/alerts");
 
-        let api_key = api_key.into().trim().to_owned();
-        if api_key.is_empty() {
-            return Err(EnforceError::InvalidConfig(
-                "crowdsec api key must not be empty".to_owned(),
-            ));
-        }
-
-        let mut api_key_header = HeaderValue::from_str(&api_key).map_err(|_| {
-            EnforceError::InvalidConfig(
-                "crowdsec api key contains invalid HTTP header bytes".to_owned(),
-            )
-        })?;
-        api_key_header.set_sensitive(true);
-
+        let auth = CrowdSecAuth::parse(base, &api_key.into())?;
         let client = build_sink_http_client("crowdsec")?;
         Ok(Self {
             client,
             alerts_url,
-            api_key,
-            api_key_header,
+            auth,
             allowlist: Vec::new(),
         })
     }
@@ -81,12 +74,15 @@ impl CrowdSecLapiEnforcer {
                 canonical_ip(*ip),
                 effective_ttl_secs(cmd.ttl_secs, Some(*ttl_secs)),
             ),
-            EnforcementAction::TarpitIp { actor, ttl_secs } => {
-                let Some(ip) = actor.ip() else {
-                    return Ok(());
-                };
-                (ip, effective_ttl_secs(cmd.ttl_secs, Some(*ttl_secs)))
-            }
+            EnforcementAction::TarpitIp {
+                actor: ActorKey::Ip(ip),
+                ttl_secs,
+            } => (
+                canonical_ip(*ip),
+                effective_ttl_secs(cmd.ttl_secs, Some(*ttl_secs)),
+            ),
+            // NAT-safe: never ban an entire shared NAT IP for a session-scoped tarpit or
+            // non-IP workload/credential/audit directive.
             _ => return Ok(()),
         };
         if is_allowlisted(&self.allowlist, ip) {
@@ -131,28 +127,9 @@ impl CrowdSecLapiEnforcer {
         }]);
         let body = serde_json::to_vec(&payload)?;
 
-        let resp = self
-            .client
-            .post(&self.alerts_url)
-            .header("X-Api-Key", self.api_key_header.clone())
-            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .body(body)
-            .send()
+        self.auth
+            .post_alerts(&self.client, &self.alerts_url, body)
             .await
-            .map_err(|err| {
-                EnforceError::Transport(sanitize_secret(&err.to_string(), &self.api_key))
-            })?;
-
-        let status = resp.status();
-        if status.is_success() {
-            return Ok(());
-        }
-
-        let preview = read_redacted_error_preview(resp, &self.api_key).await;
-        Err(EnforceError::WebhookStatus {
-            status: status.as_u16(),
-            body_preview: preview,
-        })
     }
 }
 

@@ -1,17 +1,17 @@
 use std::fmt;
 use std::future::Future;
-use std::net::IpAddr;
 use std::pin::Pin;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use haldir_core::{ActorKey, EnforcementAction, EnforcementCommand, canonical_ip};
-use reqwest::header::{CONTENT_TYPE, HeaderValue};
-use serde_json::{Value, json};
+use haldir_core::{EnforcementAction, EnforcementCommand};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use serde_json::Value;
 
+use crate::sinks::alerts_format::{format_discord, format_ocsf, format_slack, summarize_command};
 use crate::sinks::{
-    build_sink_http_client, effective_ttl_secs, format_rfc3339_utc, read_redacted_error_preview,
-    sanitize_secret, validate_http_url,
+    build_sink_http_client, read_redacted_error_preview_multi, sanitize_secrets, validate_http_url,
 };
-use crate::{EnforceError, Enforcer, encode_hex_lower};
+use crate::{EnforceError, Enforcer};
 
 /// Wire payload format emitted by [`AlertSinkEnforcer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +49,9 @@ pub struct AlertSinkEnforcer {
     client: reqwest::Client,
     webhook_url: String,
     redacted_url: String,
+    auth_header: Option<HeaderValue>,
+    auth_secret: Option<String>,
+    auth_header_invalid: bool,
     format: AlertFormat,
 }
 
@@ -56,6 +59,10 @@ impl fmt::Debug for AlertSinkEnforcer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AlertSinkEnforcer")
             .field("webhook_url", &self.redacted_url)
+            .field(
+                "auth_header",
+                &self.auth_secret.as_ref().map(|_| "<redacted>"),
+            )
             .field("format", &self.format)
             .finish()
     }
@@ -73,8 +80,37 @@ impl AlertSinkEnforcer {
             client,
             webhook_url: parsed.to_string(),
             redacted_url,
+            auth_header: None,
+            auth_secret: None,
+            auth_header_invalid: false,
             format,
         })
+    }
+
+    /// Configures an outbound `Authorization` header (e.g. `Splunk <token>`, `Bearer <token>`,
+    /// or `ApiKey <key>`) for SIEM/OCSF endpoints. Invalid header bytes fail closed on send.
+    pub fn with_auth_header(mut self, header_value: String) -> Self {
+        let trimmed = header_value.trim().to_owned();
+        if trimmed.is_empty() {
+            self.auth_header = None;
+            self.auth_secret = None;
+            self.auth_header_invalid = false;
+            return self;
+        }
+        match HeaderValue::from_str(&trimmed) {
+            Ok(mut val) => {
+                val.set_sensitive(true);
+                self.auth_header = Some(val);
+                self.auth_secret = Some(trimmed);
+                self.auth_header_invalid = false;
+            }
+            Err(_) => {
+                self.auth_header = None;
+                self.auth_secret = Some(trimmed);
+                self.auth_header_invalid = true;
+            }
+        }
+        self
     }
 
     /// Formats `cmd` into the configured Slack, Discord, or OCSF v1.1 JSON payload.
@@ -87,31 +123,64 @@ impl AlertSinkEnforcer {
         }
     }
 
-    async fn send_command(&self, cmd: &EnforcementCommand) -> Result<(), EnforceError> {
+    /// Dispatches a synthetic connectivity-check alert and returns the HTTP status code on 2xx.
+    pub async fn send_test_alert(&self) -> Result<u16, EnforceError> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let cmd = EnforcementCommand::new(
+            EnforcementAction::AuditOnly {
+                reason: "haldir test-alert verification".to_owned(),
+            },
+            None,
+            0,
+            now_ms,
+            0,
+        );
+        self.send_command_status(&cmd).await
+    }
+
+    async fn send_command_status(&self, cmd: &EnforcementCommand) -> Result<u16, EnforceError> {
+        if self.auth_header_invalid {
+            return Err(EnforceError::InvalidConfig(
+                "alert auth header contains invalid HTTP header bytes".to_owned(),
+            ));
+        }
+
         let payload = self.build_payload(cmd);
         let body = serde_json::to_vec(&payload)?;
+        let secrets = self.redaction_secrets();
 
-        let resp = self
+        let mut req = self
             .client
             .post(&self.webhook_url)
-            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .body(body)
-            .send()
-            .await
-            .map_err(|err| {
-                EnforceError::Transport(sanitize_secret(&err.to_string(), &self.webhook_url))
-            })?;
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if let Some(auth) = &self.auth_header {
+            req = req.header(AUTHORIZATION, auth.clone());
+        }
+
+        let resp = req.body(body).send().await.map_err(|err| {
+            EnforceError::Transport(sanitize_secrets(&err.to_string(), &secrets))
+        })?;
 
         let status = resp.status();
         if status.is_success() {
-            return Ok(());
+            return Ok(status.as_u16());
         }
 
-        let preview = read_redacted_error_preview(resp, &self.webhook_url).await;
+        let preview = read_redacted_error_preview_multi(resp, &secrets).await;
         Err(EnforceError::WebhookStatus {
             status: status.as_u16(),
             body_preview: preview,
         })
+    }
+
+    fn redaction_secrets(&self) -> Vec<&str> {
+        let mut secrets = vec![self.webhook_url.as_str()];
+        if let Some(auth) = self.auth_secret.as_deref() {
+            secrets.push(auth);
+        }
+        secrets
     }
 }
 
@@ -124,116 +193,11 @@ impl Enforcer for AlertSinkEnforcer {
         &'a self,
         cmd: &'a EnforcementCommand,
     ) -> Pin<Box<dyn Future<Output = Result<(), EnforceError>> + Send + 'a>> {
-        Box::pin(self.send_command(cmd))
+        Box::pin(async move {
+            let _ = self.send_command_status(cmd).await?;
+            Ok(())
+        })
     }
-}
-
-struct CommandSummary {
-    action: &'static str,
-    disposition: &'static str,
-    target: String,
-    src_ip: Option<IpAddr>,
-    ttl_secs: u64,
-    severity_id: u8,
-    discord_color: u32,
-    idem_hex: String,
-    idem_prefix: String,
-}
-
-fn summarize_command(cmd: &EnforcementCommand) -> CommandSummary {
-    let idem_hex = encode_hex_lower(&cmd.idempotency_key);
-    let idem_prefix = encode_hex_lower(&cmd.idempotency_key[..8]);
-    let (action, disposition, target, src_ip, ttl_secs, severity_id, discord_color) =
-        match &cmd.action {
-            EnforcementAction::DropIp { ip, ttl_secs } => {
-                let ip = canonical_ip(*ip);
-                ("drop_ip", "Blocked", ip.to_string(), Some(ip), effective_ttl_secs(cmd.ttl_secs, Some(*ttl_secs)), 4, 0x00E7_4C3C)
-            }
-            EnforcementAction::TarpitIp { actor, ttl_secs } => (
-                "tarpit_ip", "Tarpitted", describe_actor(actor), actor.ip(),
-                effective_ttl_secs(cmd.ttl_secs, Some(*ttl_secs)), 3, 0x00F3_9C12,
-            ),
-            EnforcementAction::RevokeCredential { canary_id, .. } => (
-                "revoke_credential", "Revoked", format!("canary:{}", encode_hex_lower(&canary_id.0)),
-                None, cmd.ttl_secs, 3, 0x00F3_9C12,
-            ),
-            EnforcementAction::IsolateWorkload { cluster, namespace, pod, pod_ip } => (
-                "isolate_workload", "Isolated", format!("{cluster}/{namespace}/{pod}"),
-                pod_ip.map(canonical_ip), cmd.ttl_secs, 4, 0x00E7_4C3C,
-            ),
-            EnforcementAction::AuditOnly { reason } => (
-                "audit_only", "Logged", reason.clone(), None, cmd.ttl_secs, 1, 0x0034_98DB,
-            ),
-        };
-    CommandSummary { action, disposition, target, src_ip, ttl_secs, severity_id, discord_color, idem_hex, idem_prefix }
-}
-
-fn describe_actor(actor: &ActorKey) -> String {
-    match actor {
-        ActorKey::Ip(ip) => canonical_ip(*ip).to_string(),
-        ActorKey::Session { ip, fingerprint } => {
-            format!("{} (session:{})", canonical_ip(*ip), encode_hex_lower(&fingerprint[..4]))
-        }
-        ActorKey::Workload { cluster, namespace, pod, .. } => format!("{cluster}/{namespace}/{pod}"),
-    }
-}
-
-fn format_slack(s: &CommandSummary) -> Value {
-    let text = format!(
-        "Haldir enforcement: {} on {} (ttl={}s, key={})",
-        s.action, s.target, s.ttl_secs, s.idem_prefix
-    );
-    json!({
-        "text": text,
-        "blocks": [
-            { "type": "section", "text": { "type": "mrkdwn", "text": format!("*Haldir Enforcement: `{}`*", s.action) } },
-            { "type": "section", "fields": [
-                { "type": "mrkdwn", "text": format!("*Action:*\n`{}`", s.action) },
-                { "type": "mrkdwn", "text": format!("*Target:*\n`{}`", s.target) },
-                { "type": "mrkdwn", "text": format!("*TTL:*\n`{}s`", s.ttl_secs) },
-                { "type": "mrkdwn", "text": format!("*Idempotency Key:*\n`{}`", s.idem_prefix) }
-            ]}
-        ]
-    })
-}
-
-fn format_discord(s: &CommandSummary, created_at_ms: u64) -> Value {
-    json!({
-        "content": format!("Haldir enforcement: {} on {} (ttl={}s)", s.action, s.target, s.ttl_secs),
-        "embeds": [{
-            "title": "Haldir Enforcement",
-            "color": s.discord_color,
-            "fields": [
-                { "name": "Action", "value": s.action, "inline": true },
-                { "name": "Target", "value": s.target, "inline": true },
-                { "name": "TTL", "value": format!("{}s", s.ttl_secs), "inline": true },
-                { "name": "Idempotency Key", "value": s.idem_prefix, "inline": false }
-            ],
-            "timestamp": format_rfc3339_utc(created_at_ms),
-        }]
-    })
-}
-
-fn format_ocsf(s: &CommandSummary, created_at_ms: u64) -> Value {
-    let src_endpoint = s.src_ip.map_or_else(|| json!({}), |ip| json!({ "ip": ip.to_string() }));
-    json!({
-        "class_uid": 2004,
-        "category_uid": 2,
-        "activity_id": 1,
-        "severity_id": s.severity_id,
-        "time": created_at_ms,
-        "metadata": {
-            "product": { "name": "Haldir", "vendor_name": "Haldir" },
-            "version": "1.1.0"
-        },
-        "finding_info": {
-            "uid": s.idem_hex,
-            "title": format!("Haldir Enforcement: {}", s.action),
-        },
-        "src_endpoint": src_endpoint,
-        "action": s.action,
-        "disposition": s.disposition,
-    })
 }
 
 fn redact_url_path(url: &reqwest::Url) -> String {

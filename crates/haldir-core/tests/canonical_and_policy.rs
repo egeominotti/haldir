@@ -280,6 +280,41 @@ fn test_resolve_client_ip_ignores_spoofed_xff_from_untrusted_peer() {
         Some("bot/1"),
         Some("ja4a"),
     );
+    let fp_volatile_auth_nav = compute_http_fingerprint(
+        "GET",
+        &["Host", "Referer", "Authorization", "Cookie", "User-Agent"],
+        Some("bot/1"),
+        Some("ja4a"),
+    );
+    let fp_volatile_all = compute_http_fingerprint(
+        "GET",
+        &[
+            "Host",
+            "Referer",
+            "Authorization",
+            "X-Api-Key",
+            "Cookie",
+            "Origin",
+            "X-Requested-With",
+            "X-Api-Version",
+            "Cache-Control",
+            "Pragma",
+            "If-None-Match",
+            "If-Modified-Since",
+            "Range",
+            "DNT",
+            "Upgrade-Insecure-Requests",
+            "Priority",
+            "Purpose",
+            "Sec-Fetch-Site",
+            "Sec-Fetch-Mode",
+            "Sec-Fetch-Dest",
+            "Sec-Fetch-User",
+            "User-Agent",
+        ],
+        Some("bot/1"),
+        Some("ja4a"),
+    );
     let fp_extra_client_hdr = compute_http_fingerprint(
         "GET",
         &["Host", "Accept-Language", "User-Agent"],
@@ -291,6 +326,8 @@ fn test_resolve_client_ip_ignores_spoofed_xff_from_untrusted_peer() {
     assert_eq!(fp_a, fp_post_json);
     assert_eq!(fp_a, fp_proxy_auth_request);
     assert_eq!(fp_a, fp_proxy_lower);
+    assert_eq!(fp_a, fp_volatile_auth_nav);
+    assert_eq!(fp_a, fp_volatile_all);
     assert_eq!(fp_long_header, fp_long_header_lower);
     assert_ne!(fp_a, fp_b);
     assert_ne!(fp_a, fp_extra_client_hdr);
@@ -466,6 +503,32 @@ fn test_policy_validates_native_http_tls_and_check_listen_addr() {
         eph_ok.http.check_listen_addr.as_deref(),
         Some("127.0.0.1:0")
     );
+}
+
+#[test]
+fn test_policy_validates_alert_webhook_env_and_auth_header_env() {
+    for valid in [
+        "[enforce]\nalert_webhook_url_env = \"HALDIR_ALERT_URL\"\nalert_format = \"slack\"\n",
+        "[enforce]\nalert_webhook_url_env = \"HALDIR_ALERT_URL\"\nalert_auth_header_env = \"HALDIR_ALERT_AUTH\"\nalert_format = \"ocsf\"\n",
+        "[enforce]\nalert_webhook_url = \"https://hooks.example.com/a\"\nalert_webhook_url_env = \"HALDIR_ALERT_URL\"\nalert_format = \"discord\"\n",
+    ] {
+        let cfg = HaldirConfig::from_toml(valid).expect("valid alert env config");
+        assert_eq!(cfg.enforce.alert_webhook_url_env.as_deref(), Some("HALDIR_ALERT_URL"));
+    }
+
+    for invalid in [
+        "[enforce]\nalert_webhook_url_env = \"HALDIR_ALERT_URL\"\n",
+        "[enforce]\nalert_webhook_url_env = \"HALDIR_ALERT_URL\"\nalert_format = \"pagerduty\"\n",
+        "[enforce]\nalert_webhook_url_env = \"   \"\nalert_format = \"slack\"\n",
+        "[enforce]\nalert_webhook_url = \"\"\nalert_webhook_url_env = \"\"\nalert_format = \"slack\"\n",
+        "[enforce]\nalert_webhook_url_env = \"HALDIR_ALERT_URL\"\nalert_auth_header_env = \"  \"\nalert_format = \"ocsf\"\n",
+        "[enforce]\nalert_auth_header_env = \"\"\n",
+    ] {
+        assert!(
+            HaldirConfig::from_toml(invalid).is_err(),
+            "expected invalid alert env config to fail closed: {invalid:?}"
+        );
+    }
 }
 
 #[test]

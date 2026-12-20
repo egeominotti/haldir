@@ -144,16 +144,19 @@ fn decide_inline(
         BanVerdict::Allow => {}
     }
 
-    let canonical = match normalize_path(uri.path()) {
-        Ok(p) => p,
+    let (canonical, path_invalid) = match normalize_path(uri.path()) {
+        Ok(p) => (p, false),
         Err(CanonicalError::NullByte) => return Ok(InlineDecision::BadRequest),
-        Err(_) => return Err("invalid_path"),
+        Err(_) => (normalize_path("/").map_err(|_| "invalid_path")?, true),
     };
     let scan_headers = extract_scan_headers(headers);
     let Some(canary_match) = state
         .canary_engine()
         .scan_http_headers_and_uri(&canonical, uri.query(), &scan_headers)
     else {
+        if path_invalid {
+            return Err("invalid_path");
+        }
         return Ok(InlineDecision::Forward);
     };
 
@@ -202,16 +205,27 @@ async fn forward_upstream(state: &HttpState, client_ip: IpAddr, req: Request<Bod
         return (StatusCode::BAD_REQUEST, "invalid HTTP method").into_response();
     };
 
+    let request_identity_html = {
+        let policy = state.policy();
+        policy.http.inject_web_canaries
+            && !policy.is_allowlisted(client_ip)
+            && req_method == reqwest::Method::GET
+            && !is_static_asset_path(parts.uri.path())
+    };
     let mut builder = state.http_client.request(req_method.clone(), &target);
     for (name, value) in &parts.headers {
         let lower = name.as_str();
         if is_hop_by_hop(lower)
             || lower.eq_ignore_ascii_case("host")
             || lower.eq_ignore_ascii_case("x-forwarded-for")
+            || (request_identity_html && lower.eq_ignore_ascii_case("accept-encoding"))
         {
             continue;
         }
         builder = builder.header(name, value);
+    }
+    if request_identity_html {
+        builder = builder.header("accept-encoding", "identity");
     }
     builder = builder.header("x-forwarded-for", client_ip.to_string());
 
@@ -253,4 +267,14 @@ fn is_hop_by_hop(name: &str) -> bool {
     HOP_BY_HOP_HEADERS
         .iter()
         .any(|h| name.eq_ignore_ascii_case(h.as_str()))
+}
+
+fn is_static_asset_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [
+        ".css", ".js", ".mjs", ".map", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
+        ".woff", ".woff2", ".ttf", ".eot", ".avif", ".mp4", ".webm", ".pdf", ".zip", ".gz",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
 }

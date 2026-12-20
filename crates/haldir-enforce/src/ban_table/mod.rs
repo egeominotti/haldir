@@ -11,7 +11,9 @@ use ipnet::IpNet;
 use crate::{EnforceError, Enforcer};
 
 mod apply;
+mod ops;
 
+pub use ops::ActiveBanInfo;
 pub(crate) use apply::{canonicalize_net, is_allowlisted};
 use apply::{apply_to_snapshot, prune_expired};
 

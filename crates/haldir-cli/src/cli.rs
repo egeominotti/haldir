@@ -1,8 +1,12 @@
+use std::net::IpAddr;
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
-use haldir_core::DeploymentMode;
+use clap::{Parser, Subcommand};
 
+use crate::bait_emit::BaitFormat;
+pub use crate::cli_args::{
+    BansAction, CanaryAction, CanaryKindArg, ReportFormatArg, SimModeArg,
+};
 use crate::profiles::InitProfile;
 
 /// Haldir — active deception, anti-AI cognitive tarpit, and wire-speed containment daemon.
@@ -120,69 +124,65 @@ pub enum Commands {
         #[arg(long)]
         output: Option<PathBuf>,
     },
-}
-
-/// Canary management subcommands.
-#[derive(Debug, Subcommand)]
-pub enum CanaryAction {
-    /// Mint and persist a new canary token or keypair in SQLite.
-    Generate {
-        /// Category of canary artifact to generate.
-        #[arg(long, value_enum)]
-        kind: CanaryKindArg,
-        /// Path to haldir.toml.
-        #[arg(long)]
-        config: PathBuf,
-        /// SSH public-key SHA-256 fingerprint (required for `--kind ssh-pubkey`).
-        #[arg(long)]
-        pubkey: Option<String>,
+    /// Inspect active bans, unban an IP, or manage dead-letter outbox rows.
+    Bans {
+        #[command(subcommand)]
+        action: BansAction,
     },
-    /// Revoke an active canary by its 16-character hexadecimal ID.
-    Revoke {
-        /// 16-character lowercase/uppercase hex CanaryId.
-        #[arg(long)]
-        id: String,
+    /// Remove active bans for an IP from SQLite WAL and the live daemon BanTable.
+    Unban {
+        /// IP address (IPv4 or IPv6) to unban.
+        ip: IpAddr,
         /// Path to haldir.toml.
+        #[arg(long, default_value = "haldir.toml")]
+        config: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Offline dry-run tester evaluating allowlist, path canonicalizer, canaries, and exploit traps.
+    Check {
+        /// Path to haldir.toml.
+        #[arg(long, default_value = "haldir.toml")]
+        config: PathBuf,
+        /// HTTP URI or path + query string to evaluate (e.g. `/.env` or `/search?q=...`).
         #[arg(long)]
+        uri: String,
+        /// Optional request header in `Name: Value` format (repeatable).
+        #[arg(long = "header")]
+        headers: Vec<String>,
+        /// Optional client IP address to test against `allowlist_cidrs`.
+        #[arg(long)]
+        ip: Option<IpAddr>,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Send a synthetic connectivity test to the configured Slack, Discord, or OCSF alert sink.
+    TestAlert {
+        /// Path to haldir.toml.
+        #[arg(long, default_value = "haldir.toml")]
         config: PathBuf,
     },
-}
-
-/// Supported CLI canary kinds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum CanaryKindArg {
-    Route,
-    #[value(name = "aws-key")]
-    AwsKey,
-    Bearer,
-    #[value(name = "api-key")]
-    ApiKey,
-    #[value(name = "mcp-tool")]
-    McpTool,
-    Semantic,
-    #[value(name = "ssh-pubkey")]
-    SshPubkey,
-}
-
-/// Output format selector for `haldir report`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum ReportFormatArg {
-    Markdown,
-    Json,
-}
-
-/// Deployment mode selector for `haldir sim`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum SimModeArg {
-    Standalone,
-    Inline,
-}
-
-impl From<SimModeArg> for DeploymentMode {
-    fn from(arg: SimModeArg) -> Self {
-        match arg {
-            SimModeArg::Standalone => Self::Standalone,
-            SimModeArg::Inline => Self::Inline,
-        }
-    }
+    /// Emit a zero-dependency WordPress mu-plugin (`haldir-canary-comment.php`) for HTML canary bait.
+    EmitWpPlugin {
+        /// Path to haldir.toml.
+        #[arg(long, default_value = "haldir.toml")]
+        config: PathBuf,
+        /// Optional output path (prints PHP source to stdout when omitted).
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Emit a passive AI-agent canary bait snippet for ANY backend stack or reverse proxy.
+    EmitBait {
+        /// Target backend stack or proxy format.
+        #[arg(long, value_enum, default_value_t = BaitFormat::Html)]
+        format: BaitFormat,
+        /// Path to haldir.toml.
+        #[arg(long, default_value = "haldir.toml")]
+        config: PathBuf,
+        /// Optional output path (prints snippet to stdout when omitted).
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
 }

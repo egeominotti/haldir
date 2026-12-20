@@ -21,7 +21,7 @@ use haldir_storage::StorageError;
 use thiserror::Error;
 use tracing::info;
 
-pub use ban_table::{BanTable, BanVerdict, LocalBanEnforcer};
+pub use ban_table::{ActiveBanInfo, BanTable, BanVerdict, LocalBanEnforcer};
 pub use firewall::FirewallCommandEnforcer;
 pub use pq_sign::{ML_DSA_65_CONTEXT, PqSigningKeyPair, verify_ml_dsa_65};
 pub use sinks::{

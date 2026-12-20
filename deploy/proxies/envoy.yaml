@@ -52,6 +52,7 @@ static_resources:
                             patterns:
                               - exact: x-haldir-decision
                               - exact: x-haldir-action
+                              - exact: x-api-schema-ref
                   - name: envoy.filters.http.router
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router

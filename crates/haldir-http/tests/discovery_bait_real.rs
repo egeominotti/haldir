@@ -368,7 +368,8 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
         .to_owned();
     assert!(html_schema_ref.starts_with("/_internal/audit/"));
     let html_body = html_resp.text().await.expect("html body");
-    assert!(html_body.contains("<!-- haldir-ref:"));
+    assert!(html_body.contains("<!-- build-ref:"));
+    assert!(!html_body.contains("haldir-ref"));
     assert!(html_body.contains(&format!(
         "<a href=\"{html_schema_ref}\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\" style=\"position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden\">internal diagnostics</a>"
     )));
@@ -429,7 +430,7 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
     assert!(!allow_html.headers().contains_key("x-api-schema-ref"));
     assert!(!allow_html.headers().contains_key("x-request-trace"));
     let allow_html_body = allow_html.text().await.expect("allowlisted html body");
-    assert!(!allow_html_body.contains("haldir-ref"));
+    assert!(!allow_html_body.contains("build-ref"));
     assert!(!allow_html_body.contains("internal diagnostics"));
 
     let allow_json = client

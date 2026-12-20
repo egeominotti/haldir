@@ -4,7 +4,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::watch;
 use tracing::warn;
 
-use crate::{IngestStats, ObservationSink, TetragonFilterConfig, map_json_event};
+use crate::{IngestStats, ObservationSink, TetragonFilterConfig, map_json_event_with_forensics};
 
 #[cfg(unix)]
 pub(super) fn file_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
@@ -55,8 +55,9 @@ pub(super) async fn process_raw_line<S>(
     }
 
     stats.events_seen = stats.events_seen.saturating_add(1);
-    match map_json_event(text, cfg) {
-        Ok(Some(obs)) => match sink.handle(obs).await {
+    metrics::counter!("haldir_tetragon_events_total", "transport" => "json").increment(1);
+    match map_json_event_with_forensics(text, cfg) {
+        Ok(Some(mapped)) => match sink.handle_mapped(mapped).await {
             Ok(()) => {
                 stats.observations_emitted = stats.observations_emitted.saturating_add(1);
             }

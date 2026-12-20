@@ -2,129 +2,32 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
-use haldir_core::{
-    ActorKey, ActorState, AuditRecord, CanaryId, CanaryTripRecord, EnforcementCommand,
-    RegisteredCanary, VfsDelta,
-};
 use rusqlite::Connection;
 use tokio::sync::oneshot;
 
 use crate::migrations::apply_migrations;
 
 mod api;
+mod api_ops;
 mod codec;
+mod msg;
 mod ops_actors;
 mod ops_canaries;
+mod ops_ops;
 mod ops_outbox;
 mod types;
 mod writer;
 
-pub use types::{OutboxRow, OutboxStatus, PruneStats, SessionRecord, StorageError, StoreCounts};
+pub use types::{
+    DeadLetterRow, OutboxRow, OutboxStatus, PruneStats, SessionRecord, StorageError, StoreCounts,
+};
 
 use codec::unix_now_ms_i64;
+use msg::{Reply, StoreMsg};
 use writer::writer_loop;
 
 pub const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5000;
 pub const DEFAULT_STORE_QUEUE_CAPACITY: usize = 4096;
-
-pub(super) enum Reply<T> {
-    Sync(mpsc::Sender<Result<T, StorageError>>),
-    Async(oneshot::Sender<Result<T, StorageError>>),
-}
-
-impl<T> Reply<T> {
-    pub(super) fn send(self, value: Result<T, StorageError>) {
-        match self {
-            Self::Sync(tx) => {
-                let _ = tx.send(value);
-            }
-            Self::Async(tx) => {
-                let _ = tx.send(value);
-            }
-        }
-    }
-}
-
-pub(super) enum StoreMsg {
-    UpsertActor {
-        actor: ActorState,
-        reply: Reply<()>,
-    },
-    GetActor {
-        key: ActorKey,
-        reply: Reply<Option<ActorState>>,
-    },
-    UpsertSession {
-        session: SessionRecord,
-        reply: Reply<()>,
-    },
-    RecordTripAtomic {
-        trip: Box<CanaryTripRecord>,
-        cmds: Vec<EnforcementCommand>,
-        audit: Box<AuditRecord>,
-        reply: Reply<()>,
-    },
-    ClaimPendingOutbox {
-        now_ms: u64,
-        limit: usize,
-        reply: Reply<Vec<OutboxRow>>,
-    },
-    ListActiveDeliveredEnforcements {
-        now_ms: u64,
-        reply: Reply<Vec<EnforcementCommand>>,
-    },
-    AckOutbox {
-        id: i64,
-        reply: Reply<()>,
-    },
-    NackOutbox {
-        id: i64,
-        next_attempt_ms: u64,
-        max_attempts: u32,
-        err: String,
-        reply: Reply<()>,
-    },
-    SaveVfsOverlay {
-        session_id: String,
-        deltas: Vec<VfsDelta>,
-        reply: Reply<()>,
-    },
-    LoadVfsOverlay {
-        session_id: String,
-        reply: Reply<Vec<VfsDelta>>,
-    },
-    SaveCanary {
-        canary: RegisteredCanary,
-        reply: Reply<()>,
-    },
-    LoadActiveCanaries {
-        reply: Reply<Vec<RegisteredCanary>>,
-    },
-    LoadAllCanaries {
-        reply: Reply<Vec<RegisteredCanary>>,
-    },
-    RevokeCanary {
-        id: CanaryId,
-        reply: Reply<bool>,
-    },
-    PruneExpired {
-        cutoff_ms: u64,
-        reply: Reply<PruneStats>,
-    },
-    ListAuditEvents {
-        limit: usize,
-        reply: Reply<Vec<AuditRecord>>,
-    },
-    CountRows {
-        reply: Reply<StoreCounts>,
-    },
-    BusyTimeoutMs {
-        reply: Reply<u64>,
-    },
-    Shutdown {
-        reply: Reply<()>,
-    },
-}
 
 struct StoreInner {
     tx: Mutex<Option<mpsc::SyncSender<StoreMsg>>>,

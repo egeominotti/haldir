@@ -5,5 +5,6 @@ pub mod store;
 
 pub use migrations::{SCHEMA_VERSION, apply_migrations};
 pub use store::{
-    OutboxRow, OutboxStatus, PruneStats, SessionRecord, SqliteStore, StorageError, StoreCounts,
+    DeadLetterRow, OutboxRow, OutboxStatus, PruneStats, SessionRecord, SqliteStore, StorageError,
+    StoreCounts,
 };

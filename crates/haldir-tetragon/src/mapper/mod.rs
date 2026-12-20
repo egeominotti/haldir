@@ -1,15 +1,19 @@
-use std::net::IpAddr;
-
-use haldir_core::{ActorKey, Observation, TetragonConfig, canonical_ip};
+use haldir_core::{Observation, TetragonConfig};
 
 use crate::{TetragonError, pb};
 
+mod eval;
 mod json_schema;
 
-use json_schema::{JsonEventEnvelope, JsonKprobeAction, normalize_json_arg};
+use eval::{
+    NormalizedArg, NormalizedPod, NormalizedProbe, evaluate_probe, is_enforcing_action_code,
+};
+use json_schema::{
+    JsonEventEnvelope, JsonKprobeAction, extract_json_forensics, normalize_json_arg,
+};
 
-/// Filter matching rules for correlating Tetragon `process_kprobe` events into
-/// [`Observation::KernelCanaryTripped`].
+/// Filter matching rules for correlating Tetragon `process_kprobe` and `process_lsm` events
+/// into [`Observation::KernelCanaryTripped`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TetragonFilterConfig {
     pub canary_path_prefixes: Vec<String>,
@@ -31,29 +35,42 @@ impl From<&TetragonConfig> for TetragonFilterConfig {
     }
 }
 
-struct NormalizedPod<'a> {
-    namespace: &'a str,
-    name: &'a str,
+/// Forensic process metadata captured from a Tetragon `process_kprobe` or `process_lsm` event.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProcessForensics {
+    pub binary: Option<String>,
+    pub pid: Option<u32>,
+    pub uid: Option<u32>,
 }
 
-pub(super) enum NormalizedArg<'a> {
-    Path(&'a str),
-    Sock { daddr: &'a str },
+impl ProcessForensics {
+    /// Formats populated forensic fields as a concise space-separated tag for audit records.
+    pub fn format_summary(&self) -> Option<String> {
+        let mut parts = Vec::with_capacity(3);
+        if let Some(binary) = &self.binary
+            && !binary.is_empty()
+        {
+            parts.push(format!("binary={binary}"));
+        }
+        if let Some(pid) = self.pid {
+            parts.push(format!("pid={pid}"));
+        }
+        if let Some(uid) = self.uid {
+            parts.push(format!("uid={uid}"));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" "))
+        }
+    }
 }
 
-struct NormalizedKprobe<'a> {
-    cluster_name: &'a str,
-    node_name: &'a str,
-    pod: Option<NormalizedPod<'a>>,
-    function_name: &'a str,
-    policy_name: &'a str,
-    has_enforcing_action: bool,
-    args: Vec<NormalizedArg<'a>>,
-    return_arg: Option<NormalizedArg<'a>>,
-}
-
-pub(super) fn is_enforcing_action_code(code: i32) -> bool {
-    code == pb::KprobeAction::Sigkill as i32 || code == pb::KprobeAction::Override as i32
+/// Mapped Tetragon [`Observation`] paired with captured [`ProcessForensics`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappedTetragonEvent {
+    pub observation: Observation,
+    pub forensics: ProcessForensics,
 }
 
 fn normalize_proto_arg(arg: &pb::KprobeArgument) -> Option<NormalizedArg<'_>> {
@@ -68,35 +85,67 @@ fn normalize_proto_arg(arg: &pb::KprobeArgument) -> Option<NormalizedArg<'_>> {
     }
 }
 
-/// Maps a single Tetragon JSONL event line into an optional [`Observation`].
-///
-/// Non-matching or benign events (such as normal `process_exec` or unrelated file opens)
-/// return `Ok(None)`. File/path/`Sigkill` events emit `remote_ip: None` so `haldir-core`
-/// targets `IsolateWorkload` instead of guessing an external HTTP IP. Only socket kprobe
-/// events carrying an authentic remote peer IP in `sock_arg` emit `remote_ip: Some(peer_ip)`.
+fn extract_proto_forensics(process: Option<&pb::Process>) -> ProcessForensics {
+    let Some(proc) = process else {
+        return ProcessForensics::default();
+    };
+    ProcessForensics {
+        binary: (!proc.binary.is_empty()).then(|| proc.binary.clone()),
+        pid: proc.pid,
+        uid: proc.uid,
+    }
+}
+
+fn extract_proto_pod(process: Option<&pb::Process>) -> Option<NormalizedPod<'_>> {
+    process
+        .and_then(|p| p.pod.as_ref())
+        .map(|p| NormalizedPod {
+            namespace: &p.namespace,
+            name: &p.name,
+        })
+}
+
+/// Maps a single Tetragon JSONL event line (`process_kprobe` or `process_lsm`) into an
+/// optional [`Observation`].
 pub fn map_json_event(
     line: &str,
     cfg: &TetragonFilterConfig,
 ) -> Result<Option<Observation>, TetragonError> {
+    Ok(map_json_event_with_forensics(line, cfg)?.map(|mapped| mapped.observation))
+}
+
+/// Maps a single Tetragon JSONL event line (`process_kprobe` or `process_lsm`) into an
+/// optional [`MappedTetragonEvent`] preserving process forensic metadata (`binary`, `pid`, `uid`).
+pub fn map_json_event_with_forensics(
+    line: &str,
+    cfg: &TetragonFilterConfig,
+) -> Result<Option<MappedTetragonEvent>, TetragonError> {
     let envelope: JsonEventEnvelope = serde_json::from_str(line)?;
-    let Some(kprobe) = envelope.process_kprobe.as_ref() else {
+    let (probe, default_rule) = if let Some(kprobe) = envelope.process_kprobe.as_ref() {
+        (kprobe, "tetragon_kprobe")
+    } else if let Some(lsm) = envelope.process_lsm.as_ref() {
+        (lsm, "tetragon_lsm")
+    } else {
         return Ok(None);
     };
 
-    let mut args = Vec::with_capacity(kprobe.args.len());
-    for arg in &kprobe.args {
+    let mut args = Vec::with_capacity(probe.args.len());
+    for arg in &probe.args {
         if let Some(norm) = normalize_json_arg(arg) {
             args.push(norm);
         }
     }
-    let return_arg = kprobe.return_arg.as_ref().and_then(normalize_json_arg);
-    let has_enforcing_action = kprobe.action.as_ref().is_some_and(JsonKprobeAction::is_enforcing)
-        || kprobe
+    let return_arg = probe.return_arg.as_ref().and_then(normalize_json_arg);
+    let has_enforcing_action = probe
+        .action
+        .as_ref()
+        .is_some_and(JsonKprobeAction::is_enforcing)
+        || probe
             .return_action
             .as_ref()
             .is_some_and(JsonKprobeAction::is_enforcing);
 
-    let pod = kprobe
+    let pod = probe
         .process
         .as_ref()
         .and_then(|p| p.pod.as_ref())
@@ -104,14 +153,17 @@ pub fn map_json_event(
             namespace: &p.namespace,
             name: &p.name,
         });
+    let forensics = extract_json_forensics(probe.process.as_ref());
 
-    Ok(evaluate_kprobe(
-        NormalizedKprobe {
+    Ok(evaluate_probe(
+        NormalizedProbe {
             cluster_name: &envelope.cluster_name,
             node_name: &envelope.node_name,
             pod,
-            function_name: &kprobe.function_name,
-            policy_name: &kprobe.policy_name,
+            forensics,
+            function_name: &probe.function_name,
+            policy_name: &probe.policy_name,
+            default_rule,
             has_enforcing_action,
             args,
             return_arg,
@@ -120,162 +172,67 @@ pub fn map_json_event(
     ))
 }
 
-/// Maps a protobuf [`pb::GetEventsResponse`] from Tetragon's gRPC `GetEvents` stream
-/// into an optional [`Observation`], sharing exact matching semantics with [`map_json_event`].
+/// Maps a protobuf [`pb::GetEventsResponse`] (`ProcessKprobe` or `ProcessLsm`) from Tetragon's
+/// gRPC `GetEvents` stream into an optional [`Observation`].
 pub fn map_proto_event(
     event: &pb::GetEventsResponse,
     cfg: &TetragonFilterConfig,
 ) -> Result<Option<Observation>, TetragonError> {
-    let Some(pb::get_events_response::Event::ProcessKprobe(kprobe)) = event.event.as_ref() else {
-        return Ok(None);
-    };
-
-    let mut args = Vec::with_capacity(kprobe.args.len());
-    for arg in &kprobe.args {
-        if let Some(norm) = normalize_proto_arg(arg) {
-            args.push(norm);
-        }
-    }
-    let return_arg = kprobe.r#return.as_ref().and_then(normalize_proto_arg);
-    let has_enforcing_action =
-        is_enforcing_action_code(kprobe.action) || is_enforcing_action_code(kprobe.return_action);
-
-    let pod = kprobe
-        .process
-        .as_ref()
-        .and_then(|p| p.pod.as_ref())
-        .map(|p| NormalizedPod {
-            namespace: &p.namespace,
-            name: &p.name,
-        });
-
-    Ok(evaluate_kprobe(
-        NormalizedKprobe {
-            cluster_name: &event.cluster_name,
-            node_name: &event.node_name,
-            pod,
-            function_name: &kprobe.function_name,
-            policy_name: &kprobe.policy_name,
-            has_enforcing_action,
-            args,
-            return_arg,
-        },
-        cfg,
-    ))
+    Ok(map_proto_event_with_forensics(event, cfg)?.map(|mapped| mapped.observation))
 }
 
-fn evaluate_kprobe(
-    kprobe: NormalizedKprobe<'_>,
+/// Maps a protobuf [`pb::GetEventsResponse`] (`ProcessKprobe` or `ProcessLsm`) into an optional
+/// [`MappedTetragonEvent`] preserving process forensic metadata (`binary`, `pid`, `uid`).
+pub fn map_proto_event_with_forensics(
+    event: &pb::GetEventsResponse,
     cfg: &TetragonFilterConfig,
-) -> Option<Observation> {
-    let policy_match = !kprobe.policy_name.is_empty()
-        && cfg
-            .sigkill_policies
-            .iter()
-            .any(|policy| policy == kprobe.policy_name);
-
-    let path_match = kprobe.args.iter().any(|arg| match arg {
-        NormalizedArg::Path(path) => matches_any_prefix(path, &cfg.canary_path_prefixes),
-        NormalizedArg::Sock { .. } => false,
-    });
-
-    if !path_match && !(policy_match && kprobe.has_enforcing_action) {
-        return None;
-    }
-
-    // Never turn a canary file-prefix match into DropIp even if the event also carries a sock_arg.
-    let remote_ip = if path_match {
-        None
-    } else {
-        kprobe
-            .args
-            .iter()
-            .chain(kprobe.return_arg.iter())
-            .find_map(|arg| match arg {
-                NormalizedArg::Sock { daddr } => {
-                    extract_remote_peer_ip(kprobe.function_name, daddr)
+) -> Result<Option<MappedTetragonEvent>, TetragonError> {
+    let normalized = match event.event.as_ref() {
+        Some(pb::get_events_response::Event::ProcessKprobe(kprobe)) => {
+            let mut args = Vec::with_capacity(kprobe.args.len());
+            for arg in &kprobe.args {
+                if let Some(norm) = normalize_proto_arg(arg) {
+                    args.push(norm);
                 }
-                NormalizedArg::Path(_) => None,
-            })
-    };
-
-    let workload = build_workload(kprobe.cluster_name, kprobe.node_name, kprobe.pod);
-    let rule = if !kprobe.policy_name.is_empty() {
-        kprobe.policy_name.to_owned()
-    } else if !kprobe.function_name.is_empty() {
-        kprobe.function_name.to_owned()
-    } else {
-        "tetragon_kprobe".to_owned()
-    };
-
-    Some(Observation::KernelCanaryTripped {
-        workload,
-        remote_ip,
-        rule,
-    })
-}
-
-fn build_workload(cluster_name: &str, node_name: &str, pod: Option<NormalizedPod<'_>>) -> ActorKey {
-    let cluster = non_empty_or(cluster_name, "unknown");
-    let (namespace, pod_name) = match pod {
-        Some(p) if !p.namespace.is_empty() || !p.name.is_empty() => (
-            non_empty_or(p.namespace, "unknown"),
-            non_empty_or(p.name, "unknown"),
-        ),
-        _ => ("host".to_owned(), non_empty_or(node_name, "unknown")),
-    };
-
-    ActorKey::Workload {
-        cluster,
-        namespace,
-        pod: pod_name,
-        pod_ip: None,
-    }
-}
-
-fn non_empty_or(value: &str, fallback: &str) -> String {
-    if value.is_empty() {
-        fallback.to_owned()
-    } else {
-        value.to_owned()
-    }
-}
-
-fn matches_any_prefix(path: &str, prefixes: &[String]) -> bool {
-    prefixes.iter().any(|prefix| {
-        if prefix.is_empty() {
-            return false;
+            }
+            let return_arg = kprobe.r#return.as_ref().and_then(normalize_proto_arg);
+            let has_enforcing_action = is_enforcing_action_code(kprobe.action)
+                || is_enforcing_action_code(kprobe.return_action);
+            NormalizedProbe {
+                cluster_name: &event.cluster_name,
+                node_name: &event.node_name,
+                pod: extract_proto_pod(kprobe.process.as_ref()),
+                forensics: extract_proto_forensics(kprobe.process.as_ref()),
+                function_name: &kprobe.function_name,
+                policy_name: &kprobe.policy_name,
+                default_rule: "tetragon_kprobe",
+                has_enforcing_action,
+                args,
+                return_arg,
+            }
         }
-        if prefix.ends_with('/') {
-            return path.starts_with(prefix);
+        Some(pb::get_events_response::Event::ProcessLsm(lsm)) => {
+            let mut args = Vec::with_capacity(lsm.args.len());
+            for arg in &lsm.args {
+                if let Some(norm) = normalize_proto_arg(arg) {
+                    args.push(norm);
+                }
+            }
+            NormalizedProbe {
+                cluster_name: &event.cluster_name,
+                node_name: &event.node_name,
+                pod: extract_proto_pod(lsm.process.as_ref()),
+                forensics: extract_proto_forensics(lsm.process.as_ref()),
+                function_name: &lsm.function_name,
+                policy_name: &lsm.policy_name,
+                default_rule: "tetragon_lsm",
+                has_enforcing_action: is_enforcing_action_code(lsm.action),
+                args,
+                return_arg: None,
+            }
         }
-        path == prefix
-            || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
-    })
-}
+        _ => return Ok(None),
+    };
 
-fn extract_remote_peer_ip(function_name: &str, daddr: &str) -> Option<IpAddr> {
-    let lower = function_name.to_ascii_lowercase();
-    // Never treat local bind/listen socket addresses as external peer IPs.
-    if lower.contains("bind") || lower.contains("listen") {
-        return None;
-    }
-
-    // In Linux `struct sock` / Tetragon `KprobeSock`, `daddr` (`skc_daddr`) is the remote
-    // peer IP and `saddr` (`skc_rcv_saddr`) is the local bound IP. Never fall back to `saddr`.
-    parse_non_unspecified_ip(daddr)
-}
-
-fn parse_non_unspecified_ip(raw: &str) -> Option<IpAddr> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let parsed: IpAddr = trimmed.parse().ok()?;
-    let canonical = canonical_ip(parsed);
-    if canonical.is_unspecified() {
-        None
-    } else {
-        Some(canonical)
-    }
+    Ok(evaluate_probe(normalized, cfg))
 }

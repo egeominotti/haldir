@@ -1,11 +1,14 @@
 use serde::Deserialize;
 
-use super::{NormalizedArg, is_enforcing_action_code};
+use super::ProcessForensics;
+use super::eval::{NormalizedArg, is_enforcing_action_code};
 
 #[derive(Debug, Deserialize)]
 pub(super) struct JsonEventEnvelope {
     #[serde(default)]
     pub(super) process_kprobe: Option<JsonProcessKprobe>,
+    #[serde(default)]
+    pub(super) process_lsm: Option<JsonProcessKprobe>,
     #[serde(default)]
     pub(super) node_name: String,
     #[serde(default)]
@@ -52,6 +55,12 @@ impl JsonKprobeAction {
 pub(super) struct JsonProcess {
     #[serde(default)]
     pub(super) pod: Option<JsonPod>,
+    #[serde(default)]
+    pub(super) binary: String,
+    #[serde(default)]
+    pub(super) pid: Option<u32>,
+    #[serde(default)]
+    pub(super) uid: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,5 +104,16 @@ pub(super) fn normalize_json_arg(arg: &JsonKprobeArgument) -> Option<NormalizedA
         Some(NormalizedArg::Sock { daddr: &sock.daddr })
     } else {
         arg.string_arg.as_deref().map(NormalizedArg::Path)
+    }
+}
+
+pub(super) fn extract_json_forensics(process: Option<&JsonProcess>) -> ProcessForensics {
+    let Some(proc) = process else {
+        return ProcessForensics::default();
+    };
+    ProcessForensics {
+        binary: (!proc.binary.is_empty()).then(|| proc.binary.clone()),
+        pid: proc.pid,
+        uid: proc.uid,
     }
 }

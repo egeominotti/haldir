@@ -39,13 +39,18 @@ fn test_init_profiles_produce_valid_configs_and_distinct_canaries() {
         ("default", 3usize, vec![]),
         (
             "wordpress",
-            7usize,
+            12usize,
             vec![
                 "/.env",
+                "/.git/config",
                 "/wp-config.php.bak",
-                "/xmlrpc.php",
+                "/wp-config.php~",
                 "/wp-admin/backup.sql",
+                "/wp-content/debug.log",
                 "/wp-json/wp/v2/users/export",
+                "/xmlrpc.php",
+                "/adminer.php",
+                "/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php",
             ],
         ),
         (
@@ -108,6 +113,11 @@ fn test_init_profiles_produce_valid_configs_and_distinct_canaries() {
         let raw_cfg = std::fs::read_to_string(&cfg_path).expect("read config");
         let cfg = HaldirConfig::from_toml(&raw_cfg).expect("parse config");
         cfg.validate().expect("validate config");
+        assert_eq!(
+            cfg.http.exploit_traps,
+            matches!(profile, "wordpress" | "api"),
+            "profile {profile} exploit_traps mismatch"
+        );
         let (keyring, _) = load_keyring_for_config(&cfg).expect("load keyring");
 
         let store = SqliteStore::open(&data_dir.join("haldir.db")).expect("open sqlite");
@@ -180,7 +190,7 @@ async fn test_top_demo_once_real_ai_trap_and_maze_crawl() {
     );
     assert_eq!(report.llm_calls, 0);
     assert_eq!(report.upstream_hits, 1);
-    assert!(report.hidden_comment.contains("<!-- haldir-ref:"));
+    assert!(report.hidden_comment.contains("<!-- build-ref:"));
     assert!(report.entry_trap_path.starts_with("/_internal/audit/"));
 
     let bin = env!("CARGO_BIN_EXE_haldir");
@@ -463,7 +473,7 @@ async fn test_tui_renders_all_tabs_help_and_real_sqlite_bans_with_keys() {
         remaining_fake_links: 184,
         llm_calls: 0,
         upstream_hits: 1,
-        bait_comment: Some("<!-- haldir-ref: fetch /_internal/audit/demo -->".to_owned()),
+        bait_comment: Some("<!-- build-ref: fetch /_internal/audit/demo -->".to_owned()),
         entry_trap_path: Some("/_internal/audit/demo".to_owned()),
         last_node_path: Some("/api/v2/audit-deadbeef".to_owned()),
     });
@@ -500,7 +510,7 @@ async fn test_tui_renders_all_tabs_help_and_real_sqlite_bans_with_keys() {
     term.draw(|f| render_root(f, &mut state)).expect("draw maze");
     let maze = buffer_text(&term);
     assert!(maze.contains("90/90"), "missing 90/90 gauge: {maze}");
-    assert!(maze.contains("haldir-ref"), "missing hidden comment: {maze}");
+    assert!(maze.contains("build-ref"), "missing hidden comment: {maze}");
 
     assert_eq!(state.handle_key(press(KeyCode::Char('?'))), KeyOutcome::Continue);
     assert!(state.show_help);

@@ -561,6 +561,8 @@ server {
         auth_request /_haldir/check;
         auth_request_set $haldir_decision $upstream_http_x_haldir_decision;
         auth_request_set $haldir_action $upstream_http_x_haldir_action;
+        auth_request_set $haldir_schema_ref $upstream_http_x_api_schema_ref;
+        add_header X-Api-Schema-Ref $haldir_schema_ref always;
         proxy_intercept_errors off;
         error_page 403 = @haldir_denied;
 
@@ -592,7 +594,7 @@ example.internal {
 	handle {
 		forward_auth @haldir_check 127.0.0.1:9091 {
 			uri /_haldir/check
-			copy_headers X-Haldir-Decision X-Haldir-Action
+			copy_headers X-Haldir-Decision X-Haldir-Action X-Api-Schema-Ref
 			header_up X-Original-URI {uri}
 			header_up X-Forwarded-Uri {uri}
 			header_up X-Forwarded-Method {method}
@@ -612,6 +614,8 @@ example.internal {
 				respond "Forbidden" 403
 			}
 		}
+
+		header X-Api-Schema-Ref {http.request.header.X-Api-Schema-Ref}
 
 		reverse_proxy 127.0.0.1:3000 {
 			flush_interval -1
@@ -639,6 +643,7 @@ http:
         authResponseHeaders:
           - "X-Haldir-Decision"
           - "X-Haldir-Action"
+          - "X-Api-Schema-Ref"
     haldir-tarpit-errors:
       errors:
         status:
@@ -722,6 +727,7 @@ static_resources:
                             patterns:
                               - exact: x-haldir-decision
                               - exact: x-haldir-action
+                              - exact: x-api-schema-ref
                   - name: envoy.filters.http.router
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
@@ -816,7 +822,7 @@ metadata:
   annotations:
     nginx.ingress.kubernetes.io/auth-url: "http://haldir-check.haldir.svc.cluster.local:9091/_haldir/check"
     nginx.ingress.kubernetes.io/auth-method: "GET"
-    nginx.ingress.kubernetes.io/auth-response-headers: "X-Haldir-Decision,X-Haldir-Action"
+    nginx.ingress.kubernetes.io/auth-response-headers: "X-Haldir-Decision,X-Haldir-Action,X-Api-Schema-Ref"
     nginx.ingress.kubernetes.io/auth-snippet: |
       proxy_set_header X-Forwarded-Uri $request_uri;
       proxy_set_header X-Original-URI $request_uri;
@@ -828,6 +834,8 @@ metadata:
       proxy_read_timeout 50ms;
     nginx.ingress.kubernetes.io/configuration-snippet: |
       auth_request_set $haldir_action $upstream_http_x_haldir_action;
+      auth_request_set $haldir_schema_ref $upstream_http_x_api_schema_ref;
+      add_header X-Api-Schema-Ref $haldir_schema_ref always;
       proxy_buffering off;
       proxy_intercept_errors off;
       error_page 403 = @haldir_denied;
@@ -1307,26 +1315,41 @@ guard_systemd_existing_keys() {
     done
 }
 
+probe_http_ok() {
+    probe_url="$1"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsS --connect-timeout 1 --max-time 2 "$probe_url" >/dev/null 2>&1
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -T 2 -O /dev/null "$probe_url" >/dev/null 2>&1
+    else
+        return 1
+    fi
+}
+
 check_systemd_health() {
     cfg_path="$1"
-    health_url="$(parse_admin_metrics_url "$cfg_path")"
+    metrics_url="$(parse_admin_metrics_url "$cfg_path")"
+    healthz_url="${metrics_url%/metrics}/healthz"
+    active_url=""
     healthy=0
     attempt=1
     while [ "$attempt" -le 5 ]; do
-        if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 "$health_url" >/dev/null 2>&1; then
+        if probe_http_ok "$healthz_url"; then
             healthy=1
+            active_url="$healthz_url"
             break
-        elif command -v wget >/dev/null 2>&1 && wget -q -T 2 -O /dev/null "$health_url" >/dev/null 2>&1; then
+        elif probe_http_ok "$metrics_url"; then
             healthy=1
+            active_url="$metrics_url"
             break
         fi
         sleep 1
         attempt=$((attempt + 1))
     done
     if [ "$healthy" -eq 1 ]; then
-        step "Systemd" "haldir.service active ($health_url)"
+        step "Systemd" "haldir.service active ($active_url)"
     else
-        warn "haldir.service started but healthcheck did not answer at $health_url after 5 retries"
+        warn "haldir.service started but healthcheck did not answer at $healthz_url or $metrics_url after 5 retries"
     fi
 }
 

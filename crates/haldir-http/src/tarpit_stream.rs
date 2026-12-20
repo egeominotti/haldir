@@ -2,16 +2,19 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use haldir_core::CanonicalPath;
+use haldir_core::{CanonicalPath, HaldirConfig, MazeTemplate};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::state::HttpState;
 
 const CHUNK_SIZE_BYTES: usize = 64;
+const HEADER_X_ROBOTS_TAG: HeaderName = HeaderName::from_static("x-robots-tag");
+const HEADER_LINK: HeaderName = HeaderName::from_static("link");
+const HEADER_X_WP_TOTAL: HeaderName = HeaderName::from_static("x-wp-total");
 
 /// Streams a deterministic passive-only cognitive tarpit response bounded by `tarpit_permits`.
 ///
@@ -45,6 +48,7 @@ pub(crate) fn serve_tarpit_node(
     let chunk_delay = state.tarpit_chunk_delay;
     let max_chunks = state.tarpit_max_chunks;
     let idle_deadline = Duration::from_secs(policy.http.tarpit_idle_timeout_secs);
+    let session_owned = session_id.to_owned();
 
     let (tx, rx) = mpsc::channel::<Result<Vec<u8>, Infallible>>(4);
     tokio::spawn(async move {
@@ -53,8 +57,9 @@ pub(crate) fn serve_tarpit_node(
             let chunk_size = CHUNK_SIZE_BYTES.max(bytes.len().div_ceil(max_chunks.max(1)));
             for (idx, chunk) in bytes.chunks(chunk_size).enumerate() {
                 if idx > 0 && !chunk_delay.is_zero() {
+                    let delay = jittered_chunk_delay(chunk_delay, &session_owned, idx);
                     tokio::select! {
-                        () = tokio::time::sleep(chunk_delay) => {}
+                        () = tokio::time::sleep(delay) => {}
                         () = tx.closed() => break,
                     }
                 }
@@ -69,8 +74,7 @@ pub(crate) fn serve_tarpit_node(
     let body = Body::from_stream(ReceiverStream::new(rx));
     let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::OK;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static(node.content_type));
+    apply_tarpit_headers(resp.headers_mut(), node.content_type, &policy);
     resp
 }
 
@@ -95,10 +99,73 @@ pub(crate) fn serve_tarpit_immediate(
     let node = state
         .tarpit()
         .generate_http_node(session_id, path, accept_json);
-    (
-        StatusCode::OK,
-        [(CONTENT_TYPE, HeaderValue::from_static(node.content_type))],
-        node.body.as_str().to_owned(),
-    )
-        .into_response()
+    let policy = state.policy();
+    let mut resp = (StatusCode::OK, node.body.as_str().to_owned()).into_response();
+    apply_tarpit_headers(resp.headers_mut(), node.content_type, &policy);
+    resp
+}
+
+fn apply_tarpit_headers(
+    headers: &mut HeaderMap,
+    content_type: &'static str,
+    policy: &HaldirConfig,
+) {
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, must-revalidate"),
+    );
+    headers.insert(
+        HEADER_X_ROBOTS_TAG,
+        HeaderValue::from_static("noindex, nofollow"),
+    );
+    if policy.http.maze_template == MazeTemplate::Wordpress {
+        let origin = policy.http.allowed_origin.trim_end_matches('/');
+        let link_val = format!("<{origin}/wp-json/>; rel=\"https://api.w.org/\"");
+        if let Ok(hv) = HeaderValue::from_str(&link_val) {
+            headers.insert(HEADER_LINK, hv);
+        }
+        headers.insert(HEADER_X_WP_TOTAL, HeaderValue::from_static("42"));
+    }
+}
+
+fn jittered_chunk_delay(base: Duration, session_id: &str, chunk_idx: usize) -> Duration {
+    if base.is_zero() {
+        return Duration::ZERO;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"haldir-tarpit-jitter-v1\0");
+    hasher.update(session_id.as_bytes());
+    hasher.update(&(chunk_idx as u64).to_le_bytes());
+    let digest = hasher.finalize();
+    let bytes = digest.as_bytes();
+    let sample = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let factor_milli = 750u128 + (u128::from(sample) * 500) / u128::from(u16::MAX);
+    let scaled_nanos = base.as_nanos().saturating_mul(factor_milli) / 1000;
+    Duration::from_nanos(u64::try_from(scaled_nanos).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jittered_delay_is_deterministic_bounded_and_preserves_zero() {
+        assert_eq!(
+            jittered_chunk_delay(Duration::ZERO, "sess-1", 1),
+            Duration::ZERO
+        );
+        let base = Duration::from_millis(200);
+        let min = Duration::from_millis(150);
+        let max = Duration::from_millis(250);
+        let first = jittered_chunk_delay(base, "sess-abc", 1);
+        assert_eq!(first, jittered_chunk_delay(base, "sess-abc", 1));
+        for idx in 1..32 {
+            let d = jittered_chunk_delay(base, "sess-abc", idx);
+            assert!(
+                (min..=max).contains(&d),
+                "delay {d:?} outside [{min:?}, {max:?}]"
+            );
+        }
+    }
 }

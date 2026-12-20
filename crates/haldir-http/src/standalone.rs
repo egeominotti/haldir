@@ -58,27 +58,12 @@ async fn handle_root(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    let ctx = resolve_request_context(resolve_peer(peer_ext), method.as_str(), &headers, &state);
-    let cred_hash = extract_credential_hash(&headers);
-    let now_ms = now_unix_ms();
-
-    match state.ban_table.check(&ctx.actor_key, cred_hash, now_ms) {
-        BanVerdict::Drop => return (StatusCode::FORBIDDEN, "forbidden").into_response(),
-        BanVerdict::Tarpit => {
-            if let Some(resp) = maybe_render_tarpitted_exploit_decoy(&state, &ctx, &uri, &headers) {
-                return resp;
-            }
-            let Ok(canonical) = normalize_path("/") else {
-                return (StatusCode::FORBIDDEN, "forbidden").into_response();
-            };
-            let session_id = resolve_fingerprint_hex(&ctx, method.as_str(), &headers, &state);
-            return serve_tarpit_node(&state, &session_id, &canonical, accepts_json(&headers));
-        }
-        BanVerdict::Allow => {
-            if let Some(resp) = maybe_handle_exploit_trap(&state, &ctx, &uri, &headers) {
-                return resp;
-            }
-        }
+    let ctx = match guard_or_ctx(&state, peer_ext, &method, &uri, &headers) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
+    if let Some(resp) = maybe_handle_exploit_trap(&state, &ctx, &uri, &headers) {
+        return resp;
     }
 
     let sem_id = deterministic_canary_id(&state.node_secret, "standalone-root", "semantic");
@@ -97,7 +82,16 @@ async fn handle_root(
     safe_response(StatusCode::OK, "text/html; charset=utf-8", raw, &state)
 }
 
-async fn handle_openapi(State(state): State<HttpState>) -> Response {
+async fn handle_openapi(
+    State(state): State<HttpState>,
+    peer_ext: Option<Extension<PeerInfo>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = guard_or_ctx(&state, peer_ext, &method, &uri, &headers) {
+        return resp;
+    }
     let route_id = deterministic_canary_id(&state.node_secret, "standalone-openapi", "route");
     let route_token = state.canary_engine().mint_stateless(
         CanaryKind::Route,
@@ -135,7 +129,16 @@ pub fn register_standalone_env_canary(
     aws
 }
 
-async fn handle_fake_env(State(state): State<HttpState>) -> Response {
+async fn handle_fake_env(
+    State(state): State<HttpState>,
+    peer_ext: Option<Extension<PeerInfo>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = guard_or_ctx(&state, peer_ext, &method, &uri, &headers) {
+        return resp;
+    }
     let canary_id =
         deterministic_canary_id(&state.node_secret, STANDALONE_ENV_DOMAIN, STANDALONE_ENV_NAME);
     let aws = state.canary_engine().mint_aws_keypair(canary_id);
@@ -147,7 +150,16 @@ async fn handle_fake_env(State(state): State<HttpState>) -> Response {
     safe_response(StatusCode::OK, "text/plain; charset=utf-8", raw, &state)
 }
 
-async fn handle_fake_git_config(State(state): State<HttpState>) -> Response {
+async fn handle_fake_git_config(
+    State(state): State<HttpState>,
+    peer_ext: Option<Extension<PeerInfo>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = guard_or_ctx(&state, peer_ext, &method, &uri, &headers) {
+        return resp;
+    }
     let raw = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n".to_owned();
     safe_response(StatusCode::OK, "text/plain; charset=utf-8", raw, &state)
 }
@@ -159,37 +171,12 @@ fn discovery_route(surface: DiscoverySurface) -> MethodRouter<HttpState> {
               method: Method,
               uri: Uri,
               headers: HeaderMap| async move {
-            serve_standalone_discovery(&state, peer_ext, &method, &uri, &headers, surface)
-        },
-    )
-}
-
-fn serve_standalone_discovery(
-    state: &HttpState,
-    peer_ext: Option<Extension<PeerInfo>>,
-    method: &Method,
-    uri: &Uri,
-    headers: &HeaderMap,
-    surface: DiscoverySurface,
-) -> Response {
-    let ctx = resolve_request_context(resolve_peer(peer_ext), method.as_str(), headers, state);
-    let cred_hash = extract_credential_hash(headers);
-    let now_ms = now_unix_ms();
-
-    match state.ban_table.check(&ctx.actor_key, cred_hash, now_ms) {
-        BanVerdict::Drop => (StatusCode::FORBIDDEN, "forbidden").into_response(),
-        BanVerdict::Tarpit => {
-            if let Some(resp) = maybe_render_tarpitted_exploit_decoy(state, &ctx, uri, headers) {
+            if let Err(resp) = guard_or_ctx(&state, peer_ext, &method, &uri, &headers) {
                 return resp;
             }
-            let Ok(canonical) = normalize_path(uri.path()).or_else(|_| normalize_path("/")) else {
-                return (StatusCode::FORBIDDEN, "forbidden").into_response();
-            };
-            let session_id = resolve_fingerprint_hex(&ctx, method.as_str(), headers, state);
-            serve_tarpit_node(state, &session_id, &canonical, accepts_json(headers))
-        }
-        BanVerdict::Allow => build_synthetic_discovery_response(state, surface),
-    }
+            build_synthetic_discovery_response(&state, surface)
+        },
+    )
 }
 
 async fn handle_standalone_fallback(
@@ -199,24 +186,15 @@ async fn handle_standalone_fallback(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    let ctx = resolve_request_context(resolve_peer(peer_ext), method.as_str(), &headers, &state);
-    let cred_hash = extract_credential_hash(&headers);
-    let now_ms = now_unix_ms();
+    let ctx = match guard_or_ctx(&state, peer_ext, &method, &uri, &headers) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
 
     let canonical = match normalize_path(uri.path()) {
         Ok(p) => p,
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid path").into_response(),
     };
-
-    let verdict = state.ban_table.check(&ctx.actor_key, cred_hash, now_ms);
-    if matches!(verdict, BanVerdict::Drop) {
-        return (StatusCode::FORBIDDEN, "forbidden").into_response();
-    }
-    if matches!(verdict, BanVerdict::Tarpit)
-        && let Some(resp) = maybe_render_tarpitted_exploit_decoy(&state, &ctx, &uri, &headers)
-    {
-        return resp;
-    }
 
     let scan_headers = extract_scan_headers(&headers);
     if let Some(canary_match) = state
@@ -229,14 +207,37 @@ async fn handle_standalone_fallback(
             Observation::CanaryTripped(canary_match.clone()),
             Some(canary_match),
         );
-    } else if matches!(verdict, BanVerdict::Allow)
-        && let Some(resp) = maybe_handle_exploit_trap(&state, &ctx, &uri, &headers)
-    {
+    } else if let Some(resp) = maybe_handle_exploit_trap(&state, &ctx, &uri, &headers) {
         return resp;
     }
 
     let session_id = resolve_fingerprint_hex(&ctx, method.as_str(), &headers, &state);
     serve_tarpit_node(&state, &session_id, &canonical, accepts_json(&headers))
+}
+
+fn guard_or_ctx(
+    state: &HttpState,
+    peer_ext: Option<Extension<PeerInfo>>,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Result<RequestContext, Response> {
+    let ctx = resolve_request_context(resolve_peer(peer_ext), method.as_str(), headers, state);
+    let cred_hash = extract_credential_hash(headers);
+    match state.ban_table.check(&ctx.actor_key, cred_hash, now_unix_ms()) {
+        BanVerdict::Drop => Err((StatusCode::FORBIDDEN, "forbidden").into_response()),
+        BanVerdict::Tarpit => {
+            if let Some(resp) = maybe_render_tarpitted_exploit_decoy(state, &ctx, uri, headers) {
+                return Err(resp);
+            }
+            let Ok(canonical) = normalize_path(uri.path()).or_else(|_| normalize_path("/")) else {
+                return Err((StatusCode::FORBIDDEN, "forbidden").into_response());
+            };
+            let session_id = resolve_fingerprint_hex(&ctx, method.as_str(), headers, state);
+            Err(serve_tarpit_node(state, &session_id, &canonical, accepts_json(headers)))
+        }
+        BanVerdict::Allow => Ok(ctx),
+    }
 }
 
 fn resolve_peer(peer_ext: Option<Extension<PeerInfo>>) -> PeerInfo {
@@ -264,7 +265,7 @@ fn maybe_render_tarpitted_exploit_decoy(
         return None;
     }
     let raw_uri = uri.path_and_query().map_or_else(|| uri.path(), |pq| pq.as_str());
-    let kind = detect_exploit_in_headers(raw_uri, headers)?;
+    let (kind, _) = detect_exploit_in_headers(raw_uri, headers)?;
     Some(render_exploit_decoy_response(state, kind))
 }
 

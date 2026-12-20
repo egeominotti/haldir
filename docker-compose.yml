@@ -12,7 +12,7 @@ services:
     tmpfs:
       - "/tmp:rw,noexec,nosuid,size=16m"
     ports:
-      # Control-plane admin (/metrics, /_haldir/ingest/canary-trip) stays strictly loopback-only.
+      # Control-plane admin (/healthz, /readyz, /metrics, /_haldir/admin/*, /_haldir/ingest/*) stays strictly loopback-only.
       - "127.0.0.1:9090:9090"
       # Isolated data-plane forward-auth (/_haldir/check ONLY) stays strictly loopback-only on the host.
       - "127.0.0.1:9091:9091"
@@ -20,6 +20,12 @@ services:
       - "8080:8080"
       # Stateful SSH deception & slow-tarpit listener.
       - "2222:2222"
+    # Health / readiness probes:
+    #   This image uses gcr.io/distroless/cc-debian12:nonroot (no shell/curl inside the container),
+    #   so Docker Compose `healthcheck:` is intentionally omitted to preserve distroless startup.
+    #   Probe from the host, reverse proxy, or Kubernetes livenessProbe/readinessProbe:
+    #     - Liveness:  GET http://127.0.0.1:9090/healthz
+    #     - Readiness: GET http://127.0.0.1:9090/readyz
     # Bootstrap before `docker compose up --build`:
     #   1. Generate ./haldir.toml and ./haldir-data (`haldir init --output ./haldir.toml --data-dir ./haldir-data`).
     #   2. Ensure ./haldir-data is owned by 65532:65532 (e.g. `chown -R 65532:65532 ./haldir-data`).

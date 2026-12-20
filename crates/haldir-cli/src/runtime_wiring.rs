@@ -1,6 +1,3 @@
-use std::env;
-use std::fs;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,7 +16,7 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::error::CliError;
-use crate::secrets::LoadedSecrets;
+use crate::secrets::{LoadedSecrets, read_env_or_file};
 
 /// Awaits `SIGINT` (and `SIGTERM` on Unix) for graceful daemon shutdown.
 pub async fn wait_for_shutdown_signal() {
@@ -150,16 +147,51 @@ fn push_optional_sinks(
         *has_external = true;
     }
 
-    if let Some(url) = e.alert_webhook_url.as_deref() {
-        let raw_fmt = e.alert_format.as_deref().ok_or_else(|| {
-            CliError::Config("enforce.alert_format is required when alert_webhook_url is set".to_owned())
-        })?;
-        let format = AlertFormat::parse(raw_fmt)?;
-        enforcers.push(Arc::new(AlertSinkEnforcer::new(url, format)?));
+    if let Some(sink) = build_alert_sink_enforcer(cfg)? {
+        enforcers.push(Arc::new(sink));
         *has_external = true;
     }
 
     Ok(())
+}
+
+/// Resolves the configured alert sink (`alert_webhook_url_env` with fallback to
+/// `alert_webhook_url`, optional `alert_auth_header_env`, and `alert_format`).
+pub(crate) fn build_alert_sink_enforcer(
+    cfg: &HaldirConfig,
+) -> Result<Option<AlertSinkEnforcer>, CliError> {
+    let e = &cfg.enforce;
+    let url = match e.alert_webhook_url_env.as_deref() {
+        Some(url_env) => match read_env_or_file(url_env)? {
+            Some(val) => Some(val),
+            None => match e.alert_webhook_url.clone() {
+                Some(fallback) => Some(fallback),
+                None => {
+                    let trimmed = url_env.trim();
+                    return Err(CliError::Secret(format!(
+                        "enforce.alert_webhook_url_env is configured but neither `{trimmed}` nor `{trimmed}_FILE` is set"
+                    )));
+                }
+            },
+        },
+        None => e.alert_webhook_url.clone(),
+    };
+    let Some(url) = url else {
+        return Ok(None);
+    };
+    let raw_fmt = e.alert_format.as_deref().ok_or_else(|| {
+        CliError::Config(
+            "enforce.alert_format is required when alert_webhook_url or alert_webhook_url_env is set"
+                .to_owned(),
+        )
+    })?;
+    let format = AlertFormat::parse(raw_fmt)?;
+    let mut sink = AlertSinkEnforcer::new(url, format)?;
+    if let Some(auth_env) = e.alert_auth_header_env.as_deref() {
+        let auth_val = require_env_or_file(auth_env, "enforce.alert_auth_header_env")?;
+        sink = sink.with_auth_header(auth_val);
+    }
+    Ok(Some(sink))
 }
 
 fn require_env_or_file(var_name: &str, field: &str) -> Result<String, CliError> {
@@ -167,37 +199,11 @@ fn require_env_or_file(var_name: &str, field: &str) -> Result<String, CliError> 
     if name.is_empty() {
         return Err(CliError::Secret(format!("{field} must not be empty")));
     }
-    if let Ok(val) = env::var(name) {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_owned());
-        }
-        return Err(CliError::Secret(format!(
-            "environment variable `{name}` is set but empty"
-        )));
-    }
-    let file_var = format!("{name}_FILE");
-    if let Ok(path_str) = env::var(&file_var) {
-        let trimmed_path = path_str.trim();
-        if trimmed_path.is_empty() {
-            return Err(CliError::Secret(format!(
-                "environment variable `{file_var}` is empty"
-            )));
-        }
-        let path = Path::new(trimmed_path);
-        let content = fs::read_to_string(path).map_err(|err| CliError::io(path, err))?;
-        let trimmed = content.trim();
-        if trimmed.is_empty() {
-            return Err(CliError::Secret(format!(
-                "secret file `{}` is empty",
-                path.display()
-            )));
-        }
-        return Ok(trimmed.to_owned());
-    }
-    Err(CliError::Secret(format!(
-        "{field} is configured but neither `{name}` nor `{file_var}` is set"
-    )))
+    read_env_or_file(name)?.ok_or_else(|| {
+        CliError::Secret(format!(
+            "{field} is configured but neither `{name}` nor `{name}_FILE` is set"
+        ))
+    })
 }
 
 pub(crate) fn spawn_retention_pruner(

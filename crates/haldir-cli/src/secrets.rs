@@ -217,7 +217,7 @@ fn parse_previous_secrets(raw: &str) -> Result<Vec<(u8, [u8; 32])>, CliError> {
     Ok(out)
 }
 
-fn read_env_or_file(var_name: &str) -> Result<Option<String>, CliError> {
+pub(crate) fn read_env_or_file(var_name: &str) -> Result<Option<String>, CliError> {
     let name = var_name.trim();
     if name.is_empty() {
         return Err(CliError::Secret("secret environment variable name must not be empty".to_owned()));

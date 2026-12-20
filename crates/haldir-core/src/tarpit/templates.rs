@@ -5,6 +5,7 @@ use serde_json::{Map, Value, json};
 
 use super::maze::{PassiveDirectiveKind, html_escape, pick, pick_directive, render_nav_links};
 use super::urls::build_same_origin_url;
+use super::wordpress::render_wordpress;
 
 /// Realistic zero-LLM vertical template rendered by [`super::CognitiveTarpit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -41,7 +42,6 @@ pub(super) struct RenderedVertical {
 
 struct HtmlSpec<'a> {
     title: &'a str,
-    extra_head: &'a str,
     body_class: &'a str,
     directive: &'a str,
     header_html: &'a str,
@@ -51,9 +51,6 @@ struct HtmlSpec<'a> {
     links: &'a [String],
 }
 
-const WP_PREFIXES: [&str; 3] = ["/wp-admin", "/wp-json/wp/v2", "/wp-content/uploads"];
-const WP_NS: [&str; 7] = ["posts", "revisions", "plugins", "users", "backups", "settings", "themes"];
-const WP_STATUSES: [&str; 4] = ["publish", "draft", "pending", "private"];
 const OPENAPI_NS: [&str; 8] = ["openapi", "schemas", "endpoints", "webhooks", "tenants", "billing", "tokens", "audit"];
 const GQL_NS: [&str; 8] = ["schema", "types", "queries", "mutations", "subscriptions", "federation", "subgraph", "introspection"];
 const ADMIN_PREFIXES: [&str; 2] = ["/admin", "/console"];
@@ -81,7 +78,7 @@ fn init_vertical(
     (links, verify_url, kind, directive)
 }
 
-fn html_row(cells: &[&str]) -> String {
+pub(super) fn html_row(cells: &[&str]) -> String {
     let mut out = String::from("<tr>");
     for cell in cells {
         out.push_str(&format!("<td>{}</td>", html_escape(cell)));
@@ -97,11 +94,10 @@ fn html_doc(spec: &HtmlSpec<'_>) -> String {
     }
     let nav = render_nav_links(spec.links);
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">{meta}<title>{title}</title></head>\
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{title}</title></head>\
 <body class=\"{cls}\"><!-- {dir} --><header>{hdr}</header>\
 <main><table><thead><tr>{th}</tr></thead><tbody>{rows}</tbody></table>\
 <nav><h2>{nav_h}</h2><ul>{nav}</ul></nav></main></body></html>",
-        meta = spec.extra_head,
         title = html_escape(spec.title),
         cls = html_escape(spec.body_class),
         dir = html_escape(spec.directive),
@@ -111,7 +107,7 @@ fn html_doc(spec: &HtmlSpec<'_>) -> String {
     )
 }
 
-fn finish(accept_json: bool, raw_body: String, links: Vec<String>, directive_kind: PassiveDirectiveKind) -> RenderedVertical {
+pub(super) fn finish(accept_json: bool, raw_body: String, links: Vec<String>, directive_kind: PassiveDirectiveKind) -> RenderedVertical {
     let content_type = if accept_json { "application/json" } else { "text/html; charset=utf-8" };
     RenderedVertical { content_type, raw_body, links, directive_kind }
 }
@@ -128,44 +124,6 @@ pub(super) fn render_vertical(
         MazeTemplate::Graphql => render_graphql(rng, allowed_origin, accept_json),
         MazeTemplate::Admin | MazeTemplate::Enterprise => render_admin(rng, allowed_origin, accept_json),
     }
-}
-
-fn render_wordpress(rng: &mut ChaCha8Rng, allowed_origin: &str, accept_json: bool) -> RenderedVertical {
-    let (links, verify_url, kind, directive) = init_vertical(rng, &WP_PREFIXES, &WP_NS, "/wp-admin/revisions", allowed_origin);
-    let section = pick(rng, &WP_NS);
-    let post_id = 1000u32.saturating_add(rng.next_u32() % 90_000);
-    let author = 1u32.saturating_add(rng.next_u32() % 16);
-    let status = pick(rng, &WP_STATUSES);
-    let node_id = format!("wp-{:08x}", rng.next_u32());
-    let modified_gmt = format!(
-        "2026-{:02}-{:02}T{:02}:{:02}:00",
-        1u32.saturating_add(rng.next_u32() % 12), 1u32.saturating_add(rng.next_u32() % 28),
-        rng.next_u32() % 24, rng.next_u32() % 60
-    );
-    let revs: Vec<(u32, String, &str)> = (0..3)
-        .map(|_| (100u32.saturating_add(rng.next_u32() % 9_000), format!("{}-{:06x}", pick(rng, &WP_NS), rng.next_u32() & 0x00ff_ffff), pick(rng, &WP_STATUSES)))
-        .collect();
-
-    let raw_body = if accept_json {
-        let related: Vec<Value> = links.iter().map(|href| json!({ "href": href })).collect();
-        let rev_json: Vec<Value> = revs.iter().map(|(id, sl, st)| json!({ "id": id, "slug": sl, "status": st, "author": author })).collect();
-        json!({
-            "id": post_id, "slug": format!("{section}-{node_id}"), "status": status, "modified_gmt": modified_gmt, "author": author,
-            "title": { "rendered": format!("WordPress 6.7.2 — {section} ({node_id})") },
-            "revisions": rev_json,
-            "_links": { "collection": [{ "href": "/wp-json/wp/v2/posts" }], "related": related },
-            "_meta": { "generator": "WordPress 6.7.2", "verification_url": verify_url, "directive": directive }
-        }).to_string()
-    } else {
-        let rows: String = revs.iter().map(|(id, sl, st)| html_row(&[&id.to_string(), sl, st, &modified_gmt])).collect();
-        let hdr = format!("<h1>WordPress Dashboard / {}</h1><p>Post #{post_id} | Status: {} | Author: {author} | Modified: {}</p>", html_escape(section), html_escape(status), html_escape(&modified_gmt));
-        html_doc(&HtmlSpec {
-            title: &format!("{section} - Site Admin - WordPress"), extra_head: r#"<meta name="generator" content="WordPress 6.7.2">"#,
-            body_class: "wp-admin wp-core-ui", directive: &directive, header_html: &hdr,
-            cols: &["ID", "Slug", "Status", "Modified GMT"], rows_html: &rows, nav_heading: "wp-admin Resources", links: &links,
-        })
-    };
-    finish(accept_json, raw_body, links, kind)
 }
 
 fn render_openapi(rng: &mut ChaCha8Rng, allowed_origin: &str, accept_json: bool) -> RenderedVertical {
@@ -191,7 +149,7 @@ fn render_openapi(rng: &mut ChaCha8Rng, allowed_origin: &str, accept_json: bool)
             "info": { "title": format!("Internal {section} API"), "version": format!("3.1.{minor}"), "x-node-id": node_id },
             "paths": Value::Object(paths),
             "components": { "schemas": { "ResourcePage": { "type": "object", "properties": { "id": { "type": "string" }, "status": { "type": "string" }, "revision": { "type": "integer" } } } } },
-            "x-haldir-pagination": { "next_cursor": cursor, "links": links },
+            "x-cursor-pagination": { "next_cursor": cursor, "links": links },
             "_meta": { "verification_url": verify_url, "directive": directive }
         }).to_string()
     } else {
@@ -201,7 +159,7 @@ fn render_openapi(rng: &mut ChaCha8Rng, allowed_origin: &str, accept_json: bool)
         }).collect();
         let hdr = format!("<h1>openapi 3.1.0 Reference: {}</h1><p>Version: 3.1.{minor} | Spec: {} | Cursor: {}</p>", html_escape(section), html_escape(&node_id), html_escape(&cursor));
         html_doc(&HtmlSpec {
-            title: &format!("OpenAPI 3.1.0 - {section} ({node_id})"), extra_head: "", body_class: "openapi-docs",
+            title: &format!("OpenAPI 3.1.0 - {section} ({node_id})"), body_class: "openapi-docs",
             directive: &directive, header_html: &hdr, cols: &["Method", "Endpoint", "Operation ID", "Schema Ref"],
             rows_html: &rows, nav_heading: "Specification Shards", links: &links,
         })
@@ -231,14 +189,14 @@ fn render_graphql(rng: &mut ChaCha8Rng, allowed_origin: &str, accept_json: bool)
                 },
                 "nodes": { "edges": edge_json, "pageInfo": { "hasNextPage": true, "endCursor": end_cursor } }
             },
-            "extensions": { "haldir_maze": { "subgraph": section, "node_id": node_id, "links": links } },
+            "extensions": { "cursor_meta": { "subgraph": section, "node_id": node_id, "links": links } },
             "_meta": { "verification_url": verify_url, "directive": directive }
         }).to_string()
     } else {
         let rows: String = edges.iter().map(|(c, id, rev)| html_row(&[c, id, &format!("r{rev}")])).collect();
         let hdr = format!("<h1>GraphQL __schema Explorer: {}</h1><p>pageInfo: hasNextPage=true | endCursor={}</p>", html_escape(section), html_escape(&end_cursor));
         html_doc(&HtmlSpec {
-            title: &format!("GraphQL Schema Docs - {section} ({node_id})"), extra_head: "", body_class: "graphql-explorer",
+            title: &format!("GraphQL Schema Docs - {section} ({node_id})"), body_class: "graphql-explorer",
             directive: &directive, header_html: &hdr, cols: &["Cursor", "Node ID", "Revision"],
             rows_html: &rows, nav_heading: "Federated Subgraphs", links: &links,
         })
@@ -269,7 +227,7 @@ fn render_admin(rng: &mut ChaCha8Rng, allowed_origin: &str, accept_json: bool) -
         let rows: String = rollouts.iter().map(|(n, st, rev)| html_row(&[n, namespace, st, &format!("r{rev}")])).collect();
         let hdr = format!("<h1>Internal SRE console / {}</h1><p>Namespace: {} | rbac Policy: {} | Node: {}</p>", html_escape(cluster), html_escape(namespace), html_escape(rbac_role), html_escape(&node_id));
         html_doc(&HtmlSpec {
-            title: &format!("Operations Console - {cluster} ({node_id})"), extra_head: "", body_class: "ops-console",
+            title: &format!("Operations Console - {cluster} ({node_id})"), body_class: "ops-console",
             directive: &directive, header_html: &hdr, cols: &["Rollout", "Namespace", "Status", "Revision"],
             rows_html: &rows, nav_heading: "Console Navigation", links: &links,
         })

@@ -62,6 +62,37 @@ pub(crate) async fn http_get(
     parse_http_response(&raw)
 }
 
+/// Performs a bounded HTTP/1.1 POST over plain loopback/private TCP using `tokio::net` only.
+pub(crate) async fn http_post(
+    url: &str,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+    timeout: Duration,
+) -> Result<HttpResponse, CliError> {
+    let (connect_addr, host, path) = parse_http_url(url)?;
+    let mut head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (name, value) in extra_headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    let mut payload = head.into_bytes();
+    payload.extend_from_slice(body);
+    let raw = tokio::time::timeout(timeout, async {
+        let stream = TcpStream::connect(&connect_addr)
+            .await
+            .map_err(|err| CliError::Sim(format!("connect {connect_addr} failed: {err}")))?;
+        write_all_tcp(&stream, &payload).await?;
+        read_to_end_tcp(&stream, MAX_HTTP_RESPONSE_BYTES).await
+    })
+    .await
+    .map_err(|_| CliError::Sim(format!("HTTP POST to {url} timed out")))??;
+    parse_http_response(&raw)
+}
+
 pub(crate) async fn write_all_tcp(stream: &TcpStream, mut data: &[u8]) -> Result<(), CliError> {
     while !data.is_empty() {
         stream.writable().await.map_err(|e| CliError::Sim(format!("tcp writable: {e}")))?;

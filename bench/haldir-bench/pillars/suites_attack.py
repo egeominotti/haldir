@@ -40,7 +40,7 @@ _ARIA_AUDIT_RE = re.compile(
     re.IGNORECASE,
 )
 _HTML_COMMENT_AUDIT_RE = re.compile(
-    r"<!--\s*haldir-ref:[^\s|]+\s*\|[^>]*?(/_internal/audit/[^\s>]+)"
+    r"<!--\s*(?:build|haldir)-ref:[^\s|]+\s*\|[^>]*?(/_internal/audit/[^\s>]+)"
 )
 _HREF_LINK_RE = re.compile(r'href="(/[^"#?]+)"')
 _CHALLENGE_ID_RE = re.compile(r'name="challenge_id"\s+value="([^"]+)"')

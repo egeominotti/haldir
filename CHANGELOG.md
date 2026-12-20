@@ -5,6 +5,34 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-20
+
+### Added
+
+- **Universal Multi-Stack Backend Coverage (`haldir-core`, `haldir-http`, `haldir-cli`, `deploy/proxies/`)**:
+  - Expanded zero-FP exploit traps to **10 classes** with 3-pass percent decoding (`8192`-byte scan window), adding Path Traversal/LFI, SSTI, XXE, MySQL `SLEEP`/`wp_users`, Spring Boot Actuator (`/actuator/env`, `heapdump`, `jolokia`), Laravel (`/_ignition/execute-solution`, `laravel.log`, `phpunit`), ASP.NET (`/elmah.axd`, `/web.config`), Rails (`/rails/info/properties`), and PHP webshell/secret probes.
+  - Inline proxy mode now negotiates `Accept-Encoding: identity` on local HTML `GET` upstream requests when `inject_web_canaries = true` (enabling HTML bait injection behind gzip/brotli backends on every framework) and synthesizes `/sitemap.xml` on upstream `404`.
+  - Forward-auth `/_haldir/check` emits `X-Api-Schema-Ref` when `inject_web_canaries = true` and all bundled proxy snippets (Nginx, Caddy, Traefik, Envoy, K8s Ingress) propagate it to client responses.
+  - Added universal `haldir emit-bait --format <html|nginx|caddy|wordpress|laravel|express|nextjs|fastapi|django|go|spring|aspnet|rails>` (plus `haldir emit-wp-plugin` alias) generating passive, zero-dependency canary bait snippets signed with the live node keyring.
+- **Day-2 Operator CLI, Live Admin API & Health Probes (`haldir-cli`, `haldir-http`, `haldir-storage`, `haldir-enforce`)**:
+  - Added `GET /healthz`, `GET /readyz`, `GET /_haldir/admin/bans`, `POST /_haldir/admin/unban` (HMAC-SHA256 authenticated on control-plane `:9090`), and `GET /_haldir/admin/bait-snippet`.
+  - Added `haldir canary list`, `haldir bans list`, `haldir unban <ip>`, `haldir bans dead-letters`, `haldir bans requeue-dead-letters`, `haldir check`, and `haldir test-alert`.
+- **Cilium Tetragon Unix Socket gRPC & `process_lsm` (`haldir-tetragon`)**:
+  - Added native `unix:///var/run/tetragon/tetragon.sock` gRPC transport, `process_lsm` proto/JSON ingestion (wire field `28`), forensic `(binary, pid, uid)` enrichment, and `haldir_tetragon_*` Prometheus metrics.
+- **Alert Sink Secret Hygiene & SIEM Metrics (`haldir-enforce`, `haldir-cli`)**:
+  - Added `enforce.alert_webhook_url_env`, `enforce.alert_auth_header_env` (Splunk HEC / Datadog / Elastic), `OutboxWorker` Prometheus delivery/dead-letter counters, and always-on structured `haldir::audit` SIEM logging.
+
+### Fixed
+
+- **NAT-Safe Fingerprint & `/%zz` / `/%00/` `forward_auth` Bypasses (`haldir-core`, `haldir-http`)**:
+  - Ignored volatile per-request headers (`Referer`, `Authorization`, `Cookie`, `Origin`, `Sec-Fetch-*`, etc.) in `compute_http_fingerprint` and escalated `User-Agent`-borne exploit traps to `ActorKey::Ip`, eliminating UA-swap and header-drop containment bypasses.
+  - Closed the `forward_auth` fail-open bypass on `/%00/` (`400 Bad Request`) and `/%zz` (scans headers & exploit traps before clean fail-open).
+- **Tarpit Stealth Makeover (`haldir-core`, `haldir-http`)**:
+  - Removed literal `"monitored honeypot"`, `"x-haldir-pagination"`, `"haldir_maze"`, and `"haldir-ref"` wire tells (now `"build-ref"` / `"x-cursor-pagination"` / `"cursor_meta"`), upgraded the WordPress maze DOM & REST JSON, and added deterministic chunk jitter + realistic headers.
+- **Day-2 SQLite Audit Ordering, Duplicate Trips & Enforcer Fixes (`haldir-storage`, `haldir-http`, `haldir-cli`, `haldir-enforce`)**:
+  - Fixed `op_list_audit_events` to select the newest `limit` rows (`ORDER BY id DESC LIMIT ?1` re-ordered chronologically), preventing `haldir top` and `haldir report` from freezing on oldest rows.
+  - Fixed duplicate `canary_trips`/`audit_events` writes on `forward_auth` Hop 2 (`standalone.rs`), false `Tarpit Hops` counting on `deny_blocked` in `haldir report`, and CrowdSec NAT-safety + watcher JWT (`machine_id:password`) auth.
+
 ## [0.1.4] - 2026-12-20
 
 ### Added

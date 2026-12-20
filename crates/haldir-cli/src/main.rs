@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use std::fs;
+use std::net::IpAddr;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -9,8 +10,12 @@ use haldir_cli::init::run_init_with_profile;
 use haldir_cli::report::{ReportOptions, run_report};
 use haldir_cli::top::{TopOptions, run_top};
 use haldir_cli::{
-    CanaryAction, Cli, CliError, Commands, HaldirRuntime, RuntimeOptions, generate_canary,
-    init_tracing, load_secrets_for_config, revoke_canary, run_until_shutdown_with_reload,
+    BaitFormat, BansAction, CanaryAction, Cli, CliError, Commands, HaldirRuntime, RuntimeOptions,
+    emit_bait, format_bans_table, format_canaries_table, format_check_output,
+    format_dead_letters_table, generate_canary, init_tracing, list_bans_cmd, list_canaries_at,
+    list_dead_letters_cmd, load_secrets_for_config, requeue_dead_letters_cmd,
+    resolve_sqlite_path_for_config, revoke_canary, run_check_dry_run,
+    run_until_shutdown_with_reload, test_alert_cmd, unban_ip_cmd,
 };
 use haldir_core::{DeploymentMode, HaldirConfig};
 use haldir_sim::{ChaosConfig, SimConfig, run_honeyval_benchmark, run_multi_seed, run_simulation};
@@ -80,6 +85,17 @@ async fn dispatch(cli: Cli) -> Result<(), CliError> {
                 println!("{}", serde_json::to_string_pretty(&out)?);
                 Ok(())
             }
+            CanaryAction::List { config, json } => {
+                let cfg = load_config(&config)?;
+                let db_path = resolve_sqlite_path_for_config(&config, &cfg);
+                let rows = list_canaries_at(&db_path)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rows)?);
+                } else {
+                    print!("{}", format_canaries_table(&rows));
+                }
+                Ok(())
+            }
         },
         Commands::Sim {
             seeds,
@@ -137,7 +153,85 @@ async fn dispatch(cli: Cli) -> Result<(), CliError> {
             }
             Ok(())
         }
+        Commands::Bans { action } => dispatch_bans(action).await,
+        Commands::Unban { ip, config, json } => dispatch_unban(&config, ip, json).await,
+        Commands::Check {
+            config,
+            uri,
+            headers,
+            ip,
+            json,
+        } => {
+            let cfg = load_config(&config)?;
+            let out = run_check_dry_run(&config, &cfg, &uri, &headers, ip)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                print!("{}", format_check_output(&out));
+            }
+            Ok(())
+        }
+        Commands::TestAlert { config } => {
+            let cfg = load_config(&config)?;
+            let out = test_alert_cmd(&cfg).await?;
+            println!(
+                "alert delivered (HTTP {}, format={})",
+                out.http_status, out.format
+            );
+            Ok(())
+        }
+        Commands::EmitWpPlugin { config, output } => {
+            dispatch_emit_bait(&config, BaitFormat::Wordpress, output.as_deref())
+        }
+        Commands::EmitBait { format, config, output } => {
+            dispatch_emit_bait(&config, format, output.as_deref())
+        }
     }
+}
+
+fn dispatch_emit_bait(config: &Path, format: BaitFormat, output: Option<&Path>) -> Result<(), CliError> {
+    let cfg = load_config(config)?;
+    let snippet = emit_bait(config, &cfg, format, output)?;
+    match output {
+        Some(path) => println!("wrote {format:?} canary bait snippet to {}", path.display()),
+        None => print!("{snippet}"),
+    }
+    Ok(())
+}
+
+async fn dispatch_bans(action: BansAction) -> Result<(), CliError> {
+    match action {
+        BansAction::List { config, json } => {
+            let out = list_bans_cmd(&config, &load_config(&config)?).await?;
+            if json { println!("{}", serde_json::to_string_pretty(&out)?); } else { print!("{}", format_bans_table(&out)); }
+            Ok(())
+        }
+        BansAction::Unban { ip, config, json } => dispatch_unban(&config, ip, json).await,
+        BansAction::DeadLetters { config, limit, json } => {
+            let rows = list_dead_letters_cmd(&config, &load_config(&config)?, limit)?;
+            if json { println!("{}", serde_json::to_string_pretty(&rows)?); } else { print!("{}", format_dead_letters_table(&rows)); }
+            Ok(())
+        }
+        BansAction::RequeueDeadLetters { config } => {
+            let out = requeue_dead_letters_cmd(&config, &load_config(&config)?)?;
+            println!("requeued {} dead-letter outbox row(s)", out.requeued);
+            Ok(())
+        }
+    }
+}
+
+async fn dispatch_unban(config: &Path, ip: IpAddr, json: bool) -> Result<(), CliError> {
+    let cfg = load_config(config)?;
+    let out = unban_ip_cmd(config, &cfg, ip).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!(
+            "unbanned {} (memory_removed={}, storage_removed={}, live_daemon_notified={})",
+            out.ip, out.memory_removed, out.storage_removed, out.live_daemon_notified
+        );
+    }
+    Ok(())
 }
 
 fn load_config(path: &Path) -> Result<HaldirConfig, CliError> {

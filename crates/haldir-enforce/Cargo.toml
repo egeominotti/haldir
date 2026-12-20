@@ -21,6 +21,7 @@ haldir-ebpf-common = { path = "../haldir-ebpf-common" }
 haldir-storage = { path = "../haldir-storage" }
 hmac = { workspace = true }
 ipnet = { workspace = true }
+metrics = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = ["rustls", "json"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

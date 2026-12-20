@@ -49,6 +49,7 @@ pub(crate) fn evaluate_and_apply(
                 cmds.push(cmd.clone());
             }
             CoreEffect::EmitAudit(audit) => {
+                emit_audit_log(audit);
                 audit_opt = Some(audit.clone());
             }
             _ => {}
@@ -140,7 +141,20 @@ pub(crate) async fn record_direct_enforcement_durable(
     for cmd in &cmds {
         state.ban_table.apply(cmd, now_ms);
     }
+    emit_audit_log(&audit);
     Ok(())
+}
+
+fn emit_audit_log(audit: &AuditRecord) {
+    tracing::warn!(
+        target: "haldir::audit",
+        actor = ?audit.actor,
+        actor_class = ?audit.actor_class,
+        decision = %audit.decision,
+        reason = %audit.reason,
+        shadow_mode = audit.shadow_mode,
+        "haldir security audit event"
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

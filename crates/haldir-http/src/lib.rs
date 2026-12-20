@@ -4,6 +4,7 @@
 //! `PROXY protocol v2` listener support, VLM visual-perceptual SVG cognitive traps,
 //! and bulkhead-isolated cognitive tarpit streaming.
 
+pub mod admin_ops;
 pub mod auth_check;
 mod conn;
 mod context;

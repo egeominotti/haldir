@@ -1,0 +1,128 @@
+use std::net::IpAddr;
+use std::sync::mpsc;
+
+use haldir_core::{
+    ActorKey, ActorState, AuditRecord, CanaryId, CanaryTripRecord, EnforcementCommand,
+    RegisteredCanary, VfsDelta,
+};
+use tokio::sync::oneshot;
+
+use super::{
+    DeadLetterRow, OutboxRow, PruneStats, SessionRecord, StorageError, StoreCounts,
+};
+
+pub(super) enum Reply<T> {
+    Sync(mpsc::Sender<Result<T, StorageError>>),
+    Async(oneshot::Sender<Result<T, StorageError>>),
+}
+
+impl<T> Reply<T> {
+    pub(super) fn send(self, value: Result<T, StorageError>) {
+        match self {
+            Self::Sync(tx) => {
+                let _ = tx.send(value);
+            }
+            Self::Async(tx) => {
+                let _ = tx.send(value);
+            }
+        }
+    }
+}
+
+pub(super) enum StoreMsg {
+    UpsertActor {
+        actor: ActorState,
+        reply: Reply<()>,
+    },
+    GetActor {
+        key: ActorKey,
+        reply: Reply<Option<ActorState>>,
+    },
+    UpsertSession {
+        session: SessionRecord,
+        reply: Reply<()>,
+    },
+    RecordTripAtomic {
+        trip: Box<CanaryTripRecord>,
+        cmds: Vec<EnforcementCommand>,
+        audit: Box<AuditRecord>,
+        reply: Reply<()>,
+    },
+    ClaimPendingOutbox {
+        now_ms: u64,
+        limit: usize,
+        reply: Reply<Vec<OutboxRow>>,
+    },
+    ListActiveDeliveredEnforcements {
+        now_ms: u64,
+        reply: Reply<Vec<EnforcementCommand>>,
+    },
+    ListActiveEnforcements {
+        now_ms: u64,
+        limit: usize,
+        reply: Reply<Vec<EnforcementCommand>>,
+    },
+    UnbanIp {
+        ip: IpAddr,
+        reply: Reply<usize>,
+    },
+    ListDeadLetterOutbox {
+        limit: usize,
+        reply: Reply<Vec<DeadLetterRow>>,
+    },
+    RequeueDeadLetterOutbox {
+        now_ms: u64,
+        reply: Reply<usize>,
+    },
+    AckOutbox {
+        id: i64,
+        reply: Reply<()>,
+    },
+    NackOutbox {
+        id: i64,
+        next_attempt_ms: u64,
+        max_attempts: u32,
+        err: String,
+        reply: Reply<()>,
+    },
+    SaveVfsOverlay {
+        session_id: String,
+        deltas: Vec<VfsDelta>,
+        reply: Reply<()>,
+    },
+    LoadVfsOverlay {
+        session_id: String,
+        reply: Reply<Vec<VfsDelta>>,
+    },
+    SaveCanary {
+        canary: RegisteredCanary,
+        reply: Reply<()>,
+    },
+    LoadActiveCanaries {
+        reply: Reply<Vec<RegisteredCanary>>,
+    },
+    LoadAllCanaries {
+        reply: Reply<Vec<RegisteredCanary>>,
+    },
+    RevokeCanary {
+        id: CanaryId,
+        reply: Reply<bool>,
+    },
+    PruneExpired {
+        cutoff_ms: u64,
+        reply: Reply<PruneStats>,
+    },
+    ListAuditEvents {
+        limit: usize,
+        reply: Reply<Vec<AuditRecord>>,
+    },
+    CountRows {
+        reply: Reply<StoreCounts>,
+    },
+    BusyTimeoutMs {
+        reply: Reply<u64>,
+    },
+    Shutdown {
+        reply: Reply<()>,
+    },
+}

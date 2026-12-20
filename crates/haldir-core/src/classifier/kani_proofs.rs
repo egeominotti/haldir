@@ -111,6 +111,8 @@ fn symbolic_inline_policy(allow_net: Ipv4Net) -> HaldirConfig {
             crowdsec_lapi_url: None,
             crowdsec_api_key_env: None,
             alert_webhook_url: None,
+            alert_webhook_url_env: None,
+            alert_auth_header_env: None,
             alert_format: None,
             firewall_backend: crate::policy::FirewallBackend::None,
             firewall_dry_run: true,

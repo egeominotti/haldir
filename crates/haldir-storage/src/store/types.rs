@@ -104,3 +104,13 @@ pub struct StoreCounts {
     pub outbox_dead_letter: u64,
     pub audit_events: u64,
 }
+
+/// Row in `enforcement_outbox` that exhausted retries and moved to `dead_letter`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeadLetterRow {
+    pub id: i64,
+    pub action_json: String,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+    pub updated_at_ms: i64,
+}

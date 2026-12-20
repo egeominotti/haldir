@@ -59,6 +59,11 @@ impl InitProfile {
             Self::K8s => MazeTemplate::Admin,
         }
     }
+
+    /// Returns whether opt-in high-confidence exploit traps are enabled by default.
+    pub const fn default_exploit_traps(self) -> bool {
+        matches!(self, Self::Wordpress | Self::Api)
+    }
 }
 
 /// Profile-specific canary records plus secret-free display labels for CLI output.
@@ -68,12 +73,20 @@ pub struct SeededProfile {
     pub labels: Vec<String>,
 }
 
-const WORDPRESS_ROUTES: [(&str, &[u8]); 5] = [
+const WORDPRESS_ROUTES: [(&str, &[u8]); 10] = [
     ("/.env", b"haldir-profile-wp-route-env-v1"),
+    ("/.git/config", b"haldir-profile-wp-route-git-config-v1"),
     ("/wp-config.php.bak", b"haldir-profile-wp-route-config-v1"),
-    ("/xmlrpc.php", b"haldir-profile-wp-route-xmlrpc-v1"),
+    ("/wp-config.php~", b"haldir-profile-wp-route-config-tilde-v1"),
     ("/wp-admin/backup.sql", b"haldir-profile-wp-route-backup-v1"),
+    ("/wp-content/debug.log", b"haldir-profile-wp-route-debug-log-v1"),
     ("/wp-json/wp/v2/users/export", b"haldir-profile-wp-route-users-v1"),
+    ("/xmlrpc.php", b"haldir-profile-wp-route-xmlrpc-v1"),
+    ("/adminer.php", b"haldir-profile-wp-route-adminer-v1"),
+    (
+        "/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php",
+        b"haldir-profile-wp-route-phpunit-v1",
+    ),
 ];
 
 const API_ROUTES: [(&str, &[u8]); 4] = [

@@ -123,7 +123,7 @@ fn update_len_prefixed_ascii_lower(hasher: &mut blake3::Hasher, s: &str) {
     }
 }
 
-const IGNORED_FINGERPRINT_HEADERS: [&str; 16] = [
+const IGNORED_FINGERPRINT_HEADERS: &[&str] = &[
     "content-length",
     "content-type",
     "transfer-encoding",
@@ -140,6 +140,26 @@ const IGNORED_FINGERPRINT_HEADERS: [&str; 16] = [
     "x-original-method",
     "x-real-ip",
     "forwarded",
+    "referer",
+    "authorization",
+    "x-api-key",
+    "cookie",
+    "origin",
+    "x-requested-with",
+    "x-api-version",
+    "cache-control",
+    "pragma",
+    "if-none-match",
+    "if-modified-since",
+    "range",
+    "dnt",
+    "upgrade-insecure-requests",
+    "priority",
+    "purpose",
+    "sec-fetch-site",
+    "sec-fetch-mode",
+    "sec-fetch-dest",
+    "sec-fetch-user",
 ];
 
 fn is_ignored_fingerprint_header(name: &str) -> bool {
@@ -152,11 +172,13 @@ fn is_ignored_fingerprint_header(name: &str) -> bool {
 /// header name ordering (case-insensitive), User-Agent, and optional JA4 value.
 ///
 /// The HTTP `method` parameter, per-request body-framing headers (`Content-Length`,
-/// `Content-Type`, `Transfer-Encoding`, `Expect`, `Content-Encoding`), and reverse-proxy
-/// forwarding metadata (`X-Forwarded-*`, `X-Original-*`, `X-Real-IP`, `Forwarded`) are
-/// intentionally ignored so clients cannot evade NAT-safe session tracking by switching
-/// from `GET` to a body-bearing `POST` and hybrid `auth_request` + inline deployments
-/// compute identical session fingerprints across hops.
+/// `Content-Type`, `Transfer-Encoding`, `Expect`, `Content-Encoding`), reverse-proxy
+/// forwarding metadata (`X-Forwarded-*`, `X-Original-*`, `X-Real-IP`, `Forwarded`), and
+/// volatile per-request navigation/auth/cache headers (`Referer`, `Authorization`,
+/// `X-Api-Key`, `Cookie`, `Origin`, `Cache-Control`, `Sec-Fetch-*`, etc.) are
+/// intentionally ignored so clients cannot evade NAT-safe session tracking across
+/// requests and hybrid `auth_request` + inline deployments compute identical session
+/// fingerprints across hops.
 pub fn compute_http_fingerprint(
     _method: &str,
     header_names: &[&str],

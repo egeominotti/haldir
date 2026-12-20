@@ -30,6 +30,7 @@ message GetEventsResponse {
     ProcessExit process_exit = 5;
     ProcessKprobe process_kprobe = 9;
     ProcessTracepoint process_tracepoint = 10;
+    ProcessLsm process_lsm = 28;
   }
 
   string node_name = 1000;
@@ -66,6 +67,16 @@ message ProcessKprobe {
   KprobeAction action = 6;
   string policy_name = 8;
   KprobeAction return_action = 9;
+}
+
+message ProcessLsm {
+  Process process = 1;
+  Process parent = 2;
+  string function_name = 3;
+  string policy_name = 5;
+  string message = 6;
+  repeated KprobeArgument args = 7;
+  KprobeAction action = 8;
 }
 
 enum KprobeAction {

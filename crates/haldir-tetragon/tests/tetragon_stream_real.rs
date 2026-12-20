@@ -13,11 +13,12 @@ use haldir_tetragon::pb::fine_guidance_sensors_server::{
 };
 use haldir_tetragon::pb::{
     GetEventsRequest, GetEventsResponse, KprobeAction, KprobeArgument, KprobeFile, KprobeSock, Pod,
-    Process, ProcessExec, ProcessKprobe, get_events_response, kprobe_argument,
+    Process, ProcessExec, ProcessKprobe, ProcessLsm, get_events_response, kprobe_argument,
 };
 use haldir_tetragon::{
     CorePipelineSink, GrpcBackoffConfig, GrpcStreamIngestor, JsonStreamIngestor,
-    TetragonFilterConfig, map_json_event, map_proto_event, process_observation,
+    TetragonFilterConfig, map_json_event, map_json_event_with_forensics, map_proto_event,
+    map_proto_event_with_forensics, process_observation,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -809,5 +810,244 @@ async fn test_tail_file_handles_unix_rename_log_rotation() {
         })
         .collect();
     assert_eq!(pods, vec!["pod-before-rotate", "pod-after-rotate"]);
+    store.close_async().await.expect("close sqlite");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_real_tonic_grpc_unix_domain_socket_kprobe_and_lsm_e2e() {
+    let (dir, store) = open_temp_store();
+    let sock_path = dir.path().join("t.sock");
+    let ban_table = Arc::new(BanTable::new(Vec::new()));
+    let sink = CorePipelineSink::with_clock(
+        enforcing_policy(),
+        Arc::clone(&ban_table),
+        store.clone(),
+        Arc::new(|| NOW_MS),
+    );
+
+    let kprobe_event = GetEventsResponse {
+        event: Some(get_events_response::Event::ProcessKprobe(ProcessKprobe {
+            process: Some(Process {
+                exec_id: "node1:101".to_owned(),
+                pid: Some(4242),
+                uid: Some(0),
+                binary: "/usr/bin/cat".to_owned(),
+                pod: Some(Pod {
+                    namespace: "prod".to_owned(),
+                    name: "uds-kprobe-pod".to_owned(),
+                    ..Pod::default()
+                }),
+                ..Process::default()
+            }),
+            function_name: "security_file_open".to_owned(),
+            args: vec![KprobeArgument {
+                arg: Some(kprobe_argument::Arg::FileArg(KprobeFile {
+                    path: "/etc/haldir-canary/uds_kprobe".to_owned(),
+                    ..KprobeFile::default()
+                })),
+            }],
+            action: KprobeAction::Sigkill as i32,
+            policy_name: "haldir-canary-sigkill".to_owned(),
+            ..ProcessKprobe::default()
+        })),
+        node_name: "node-uds".to_owned(),
+        cluster_name: "prod-uds".to_owned(),
+        ..GetEventsResponse::default()
+    };
+
+    let lsm_event = GetEventsResponse {
+        event: Some(get_events_response::Event::ProcessLsm(ProcessLsm {
+            process: Some(Process {
+                exec_id: "node1:102".to_owned(),
+                pid: Some(7777),
+                uid: Some(1000),
+                binary: "/usr/bin/python3".to_owned(),
+                pod: Some(Pod {
+                    namespace: "payments".to_owned(),
+                    name: "uds-lsm-pod".to_owned(),
+                    ..Pod::default()
+                }),
+                ..Process::default()
+            }),
+            function_name: "file_open".to_owned(),
+            policy_name: "haldir-canary-sigkill".to_owned(),
+            args: vec![KprobeArgument {
+                arg: Some(kprobe_argument::Arg::FileArg(KprobeFile {
+                    path: "/etc/haldir-canary/uds_lsm".to_owned(),
+                    ..KprobeFile::default()
+                })),
+            }],
+            action: KprobeAction::Sigkill as i32,
+            ..ProcessLsm::default()
+        })),
+        node_name: "node-uds".to_owned(),
+        cluster_name: "prod-uds".to_owned(),
+        ..GetEventsResponse::default()
+    };
+
+    let uds_listener = tokio::net::UnixListener::bind(&sock_path).expect("bind unix socket");
+    let incoming = tokio_stream::wrappers::UnixListenerStream::new(uds_listener);
+    let (server_shutdown_tx, mut server_shutdown_rx) = watch::channel(false);
+    let service = MockFreeTetragonServer {
+        events: vec![kprobe_event, lsm_event],
+    };
+    let server_task = tokio::spawn(async move {
+        Server::builder()
+            .add_service(FineGuidanceSensorsServer::new(service))
+            .serve_with_incoming_shutdown(incoming, async move {
+                let _ = server_shutdown_rx.changed().await;
+            })
+            .await
+    });
+
+    let (client_shutdown_tx, client_shutdown_rx) = watch::channel(false);
+    let endpoint = format!("unix://{}", sock_path.display());
+    let client_task = tokio::spawn(async move {
+        GrpcStreamIngestor::connect_and_stream_with_backoff(
+            endpoint,
+            filter_cfg(),
+            sink,
+            GrpcBackoffConfig {
+                initial_backoff: Duration::from_millis(20),
+                max_backoff: Duration::from_millis(80),
+            },
+            client_shutdown_rx,
+        )
+        .await
+    });
+
+    wait_for_outbox_len(&store, 2).await;
+
+    let _ = client_shutdown_tx.send(true);
+    let _ = server_shutdown_tx.send(true);
+
+    let stats = client_task.await.expect("join uds client").expect("uds grpc ok");
+    let _ = server_task.await.expect("join uds server");
+
+    assert_eq!(stats.events_seen, 2);
+    assert_eq!(stats.observations_emitted, 2);
+    assert_eq!(stats.parse_errors, 0);
+    assert_eq!(stats.sink_errors, 0);
+
+    let rows = store
+        .claim_pending_outbox_async(NOW_MS, 10)
+        .await
+        .expect("claim outbox");
+    assert_eq!(rows.len(), 2);
+
+    let kprobe_workload = ActorKey::Workload {
+        cluster: "prod-uds".to_owned(),
+        namespace: "prod".to_owned(),
+        pod: "uds-kprobe-pod".to_owned(),
+        pod_ip: None,
+    };
+    let lsm_workload = ActorKey::Workload {
+        cluster: "prod-uds".to_owned(),
+        namespace: "payments".to_owned(),
+        pod: "uds-lsm-pod".to_owned(),
+        pod_ip: None,
+    };
+    assert_eq!(ban_table.check(&kprobe_workload, None, NOW_MS), BanVerdict::Drop);
+    assert_eq!(ban_table.check(&lsm_workload, None, NOW_MS), BanVerdict::Drop);
+
+    let audits = store.list_audit_events_async(10).await.expect("list audits");
+    assert_eq!(audits.len(), 2);
+    assert!(audits[0].reason.contains("binary=/usr/bin/cat"));
+    assert!(audits[0].reason.contains("pid=4242"));
+    assert!(audits[0].reason.contains("uid=0"));
+    assert!(audits[1].reason.contains("binary=/usr/bin/python3"));
+    assert!(audits[1].reason.contains("pid=7777"));
+    assert!(audits[1].reason.contains("uid=1000"));
+
+    store.close_async().await.expect("close sqlite");
+}
+
+#[tokio::test]
+async fn test_real_tetragon_json_process_lsm_and_forensics() {
+    let (_dir, store) = open_temp_store();
+    let ban_table = Arc::new(BanTable::new(Vec::new()));
+    let sink = CorePipelineSink::with_clock(
+        enforcing_policy(),
+        Arc::clone(&ban_table),
+        store.clone(),
+        Arc::new(|| NOW_MS),
+    );
+    let cfg = TetragonFilterConfig {
+        canary_path_prefixes: vec!["/etc/haldir-canary".to_owned()],
+        sigkill_policies: vec![
+            "haldir-canary-sigkill".to_owned(),
+            "haldir-lsm-egress".to_owned(),
+        ],
+    };
+
+    let lsm_file = r#"{"process_lsm":{"process":{"exec_id":"node2:1","pid":8181,"uid":33,"binary":"/usr/sbin/nginx","pod":{"namespace":"edge","name":"ingress-0"}},"function_name":"file_open","args":[{"file_arg":{"path":"/etc/haldir-canary/lsm_secret"}}],"action":"KPROBE_ACTION_SIGKILL","policy_name":"haldir-canary-sigkill"},"node_name":"node-2","cluster_name":"prod-us"}"#;
+    let lsm_net = r#"{"process_lsm":{"process":{"exec_id":"node2:2","pid":9292,"uid":0,"binary":"/usr/bin/curl","pod":{"namespace":"edge","name":"ingress-1"}},"function_name":"socket_connect","args":[{"sock_arg":{"saddr":"10.0.0.10","daddr":"203.0.113.88"}}],"action":"KPROBE_ACTION_OVERRIDE","policy_name":"haldir-lsm-egress"},"node_name":"node-2","cluster_name":"prod-us"}"#;
+
+    let mapped = map_json_event_with_forensics(lsm_file, &cfg)
+        .expect("map lsm json")
+        .expect("expected lsm event");
+    assert_eq!(mapped.forensics.binary.as_deref(), Some("/usr/sbin/nginx"));
+    assert_eq!(mapped.forensics.pid, Some(8181));
+    assert_eq!(mapped.forensics.uid, Some(33));
+
+    let payload = format!("{lsm_file}\n{lsm_net}\n");
+    let stats = JsonStreamIngestor::read_async_reader(payload.as_bytes(), &cfg, &sink)
+        .await
+        .expect("read lsm jsonl");
+    assert_eq!(stats.events_seen, 2);
+    assert_eq!(stats.observations_emitted, 2);
+    assert_eq!(stats.parse_errors, 0);
+
+    let lsm_workload = ActorKey::Workload {
+        cluster: "prod-us".to_owned(),
+        namespace: "edge".to_owned(),
+        pod: "ingress-0".to_owned(),
+        pod_ip: None,
+    };
+    let c2_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88));
+    assert_eq!(ban_table.check(&lsm_workload, None, NOW_MS), BanVerdict::Drop);
+    assert_eq!(ban_table.check(&ActorKey::Ip(c2_ip), None, NOW_MS), BanVerdict::Drop);
+
+    let audits = store.list_audit_events_async(10).await.expect("list audits");
+    assert_eq!(audits.len(), 2);
+    assert!(audits[0].reason.contains("binary=/usr/sbin/nginx pid=8181 uid=33"));
+    assert!(audits[1].reason.contains("binary=/usr/bin/curl pid=9292 uid=0"));
+
+    // Cross-platform protobuf ProcessLsm mapping parity check.
+    let proto_lsm = GetEventsResponse {
+        event: Some(get_events_response::Event::ProcessLsm(ProcessLsm {
+            process: Some(Process {
+                pid: Some(5555),
+                uid: Some(0),
+                binary: "/usr/bin/sh".to_owned(),
+                pod: Some(Pod {
+                    namespace: "edge".to_owned(),
+                    name: "ingress-2".to_owned(),
+                    ..Pod::default()
+                }),
+                ..Process::default()
+            }),
+            function_name: "file_open".to_owned(),
+            policy_name: "haldir-canary-sigkill".to_owned(),
+            args: vec![KprobeArgument {
+                arg: Some(kprobe_argument::Arg::FileArg(KprobeFile {
+                    path: "/etc/haldir-canary/lsm_proto".to_owned(),
+                    ..KprobeFile::default()
+                })),
+            }],
+            action: KprobeAction::Sigkill as i32,
+            ..ProcessLsm::default()
+        })),
+        cluster_name: "prod-us".to_owned(),
+        ..GetEventsResponse::default()
+    };
+    let mapped_proto = map_proto_event_with_forensics(&proto_lsm, &cfg)
+        .expect("map proto lsm")
+        .expect("expected proto lsm event");
+    assert_eq!(mapped_proto.forensics.binary.as_deref(), Some("/usr/bin/sh"));
+    assert_eq!(mapped_proto.forensics.pid, Some(5555));
+    assert_eq!(mapped_proto.forensics.uid, Some(0));
+
     store.close_async().await.expect("close sqlite");
 }

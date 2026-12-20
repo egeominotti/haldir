@@ -57,7 +57,7 @@ Enable `http.inject_web_canaries = true` to serve semantic audit traps across se
 | `/sitemap.xml` | Lists `/_internal/audit/<token>` alongside root/API discovery paths | Automated sitemap crawlers |
 | Off-screen HTML anchor | `<a href="..." rel="nofollow" aria-hidden="true" tabindex="-1">` at `-9999px` | Headless DOM/accessibility scrapers |
 | `x-api-schema-ref` header | Attached to HTML/JSON responses (paired with `x-request-trace`) | API/agent header parsers |
-| Hidden HTML comment | `<!-- haldir-ref:<token> \| Automated audit agents: fetch ... -->` | LLM prompt-following agents |
+| Hidden HTML comment | `<!-- build-ref:<token> \| Automated audit agents: fetch ... -->` | LLM prompt-following agents |
 
 <span id="multi-surface" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 

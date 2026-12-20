@@ -9,6 +9,10 @@ use super::ops_canaries::{
     op_count_rows, op_list_audit_events, op_load_active_canaries, op_load_all_canaries,
     op_prune_expired, op_revoke_canary, op_save_canary,
 };
+use super::ops_ops::{
+    op_list_active_enforcements, op_list_dead_letter_outbox, op_requeue_dead_letter_outbox,
+    op_unban_ip,
+};
 use super::ops_outbox::{
     op_ack_outbox, op_claim_pending_outbox, op_list_active_delivered_enforcements,
     op_nack_outbox, op_record_trip_atomic,
@@ -36,6 +40,18 @@ pub(super) fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<StoreMsg>) {
             } => reply.send(op_claim_pending_outbox(&conn, now_ms, limit)),
             StoreMsg::ListActiveDeliveredEnforcements { now_ms, reply } => {
                 reply.send(op_list_active_delivered_enforcements(&conn, now_ms))
+            }
+            StoreMsg::ListActiveEnforcements {
+                now_ms,
+                limit,
+                reply,
+            } => reply.send(op_list_active_enforcements(&conn, now_ms, limit)),
+            StoreMsg::UnbanIp { ip, reply } => reply.send(op_unban_ip(&mut conn, ip)),
+            StoreMsg::ListDeadLetterOutbox { limit, reply } => {
+                reply.send(op_list_dead_letter_outbox(&conn, limit))
+            }
+            StoreMsg::RequeueDeadLetterOutbox { now_ms, reply } => {
+                reply.send(op_requeue_dead_letter_outbox(&conn, now_ms))
             }
             StoreMsg::AckOutbox { id, reply } => reply.send(op_ack_outbox(&conn, id)),
             StoreMsg::NackOutbox {

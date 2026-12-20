@@ -16,6 +16,7 @@ http:
         authResponseHeaders:
           - "X-Haldir-Decision"
           - "X-Haldir-Action"
+          - "X-Api-Schema-Ref"
     haldir-tarpit-errors:
       errors:
         status:

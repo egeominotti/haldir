@@ -189,9 +189,11 @@ async fn serve_upstream_conn(stream: TcpStream, hits: Arc<AtomicU64>) -> Result<
     write_all_tcp(&stream, resp.as_bytes()).await
 }
 
-/// Extracts the hidden `<!-- haldir-ref:... -->` comment and its `/_internal/audit/...` path.
+/// Extracts the hidden `<!-- build-ref:... -->` (or legacy `<!-- haldir-ref:... -->`)
+/// comment and its `/_internal/audit/...` path.
 pub(crate) fn extract_hidden_audit_trap(html: &str) -> Option<(String, String)> {
-    let tail = html.get(html.find("<!-- haldir-ref:")?..)?;
+    let pos = html.find("<!-- build-ref:").or_else(|| html.find("<!-- haldir-ref:"))?;
+    let tail = html.get(pos..)?;
     let comment = tail.get(..tail.find("-->")?.saturating_add(3))?.to_owned();
     let path_tail = comment.get(comment.find("fetch ")?.saturating_add(6)..)?;
     let path =

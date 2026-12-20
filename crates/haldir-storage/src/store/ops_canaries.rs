@@ -149,8 +149,16 @@ pub(super) fn op_list_audit_events(
     limit: usize,
 ) -> Result<Vec<AuditRecord>, StorageError> {
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut stmt =
-        conn.prepare_cached("SELECT record_json FROM audit_events ORDER BY id ASC LIMIT ?1")?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT record_json
+         FROM (
+             SELECT id, record_json
+             FROM audit_events
+             ORDER BY id DESC
+             LIMIT ?1
+         )
+         ORDER BY id ASC",
+    )?;
     let mut rows = stmt.query([limit_i64])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {

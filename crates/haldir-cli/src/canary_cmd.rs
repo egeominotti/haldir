@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,6 +30,16 @@ pub struct GeneratedCanaryOutput {
 pub struct RevokedCanaryOutput {
     pub id_hex: String,
     pub status: &'static str,
+}
+
+/// Secret-free summary row emitted by `haldir canary list`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ListedCanaryOutput {
+    pub id_hex: String,
+    pub kind: CanaryKind,
+    pub source: String,
+    pub status: &'static str,
+    pub created_at_ms: u64,
 }
 
 /// Mints a cryptographic canary artifact and persists it in the configured SQLite WAL store.
@@ -170,6 +181,80 @@ pub fn revoke_canary(id_hex: &str, cfg: &HaldirConfig) -> Result<RevokedCanaryOu
         id_hex: encode_hex_lower(&bytes),
         status: "revoked",
     })
+}
+
+/// Lists all registered canaries (active and revoked) stored in the configured SQLite DB
+/// without exposing raw credential secrets.
+pub fn list_canaries(cfg: &HaldirConfig) -> Result<Vec<ListedCanaryOutput>, CliError> {
+    list_canaries_at(Path::new(&cfg.storage.sqlite_path))
+}
+
+/// Lists all registered canaries (active and revoked) from an explicit SQLite path.
+pub fn list_canaries_at(sqlite_path: &Path) -> Result<Vec<ListedCanaryOutput>, CliError> {
+    if !sqlite_path.is_file() {
+        return Err(CliError::Config(format!(
+            "SQLite database not found at `{}`",
+            sqlite_path.display()
+        )));
+    }
+    let store = SqliteStore::open(sqlite_path)?;
+    let rows = store.list_all_canaries()?;
+    store.close()?;
+    Ok(rows
+        .into_iter()
+        .map(|c| ListedCanaryOutput {
+            id_hex: encode_hex_lower(&c.id.0),
+            kind: c.kind,
+            source: format_canary_source(&c),
+            status: if c.revoked { "revoked" } else { "active" },
+            created_at_ms: c.created_at_ms,
+        })
+        .collect())
+}
+
+/// Renders a human-readable table for `haldir canary list`.
+pub fn format_canaries_table(canaries: &[ListedCanaryOutput]) -> String {
+    if canaries.is_empty() {
+        return "No canaries registered.\n".to_owned();
+    }
+    let mut out = format!(
+        "{:<18} {:<16} {:<9} {:<15} {}\n",
+        "ID", "KIND", "STATUS", "CREATED_MS", "SOURCE"
+    );
+    for c in canaries {
+        let _ = writeln!(
+            out,
+            "{:<18} {:<16} {:<9} {:<15} {}",
+            c.id_hex,
+            canary_kind_str(c.kind),
+            c.status,
+            c.created_at_ms,
+            c.source
+        );
+    }
+    out
+}
+
+fn format_canary_source(c: &RegisteredCanary) -> String {
+    match c.kind {
+        CanaryKind::Route if c.token.starts_with('/') && !c.token.starts_with("/_internal/canary/") => {
+            format!("{} ({})", c.scope, c.token)
+        }
+        CanaryKind::McpBaitTool | CanaryKind::SshPubKey => format!("{} ({})", c.scope, c.token),
+        _ => c.scope.clone(),
+    }
+}
+
+const fn canary_kind_str(kind: CanaryKind) -> &'static str {
+    match kind {
+        CanaryKind::Route => "route",
+        CanaryKind::BearerToken => "bearer_token",
+        CanaryKind::ApiKey => "api_key",
+        CanaryKind::AwsAccessKey => "aws_access_key",
+        CanaryKind::SshPubKey => "ssh_pub_key",
+        CanaryKind::SemanticNonce => "semantic_nonce",
+        CanaryKind::McpBaitTool => "mcp_bait_tool",
+    }
 }
 
 fn now_unix_ms() -> u64 {

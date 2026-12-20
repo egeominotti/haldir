@@ -3,13 +3,16 @@ use std::net::IpAddr;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, REFERER, USER_AGENT};
+use axum::http::header::{
+    ACCEPT_LANGUAGE, AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, USER_AGENT,
+};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use haldir_core::{
-    ActorClass, ActorKey, AuditRecord, CanaryEngine, CanaryKind, CanaryMatch, ContainmentState,
-    DEFAULT_HTTP_BEARER_SCOPE, EnforcementAction, EnforcementCommand, ExploitTrapKind, Observation,
-    canonical_ip, detect_high_confidence_exploit, render_exploit_decoy,
+    ALL_EXPLOIT_TRAP_KINDS, ActorClass, ActorKey, AuditRecord, CanaryEngine, CanaryKind,
+    CanaryMatch, ContainmentState, DEFAULT_HTTP_BEARER_SCOPE, EnforcementAction,
+    EnforcementCommand, ExploitTrapKind, Observation, canonical_ip, detect_exploit_with_source,
+    render_exploit_decoy,
 };
 use haldir_enforce::{HEADER_SIGNATURE_256, verify_hmac_sha256_header};
 use serde::{Deserialize, Serialize};
@@ -23,21 +26,11 @@ use crate::state::{HttpState, RequestContext};
 
 const MAX_WAF_ALERT_BODY_BYTES: usize = 64 * 1024;
 const MAX_AUDIT_URI_BYTES: usize = 128;
-const EXPLOIT_TRAP_KINDS: [ExploitTrapKind; 6] = [
-    ExploitTrapKind::SsrfCloudMetadata,
-    ExploitTrapKind::Log4ShellJndi,
-    ExploitTrapKind::Shellshock,
-    ExploitTrapKind::PhpWrapper,
-    ExploitTrapKind::StructuralSqli,
-    ExploitTrapKind::CommandInjectionGadget,
-];
-static TRAP_HEADERS: [HeaderName; 6] = [
-    USER_AGENT,
-    REFERER,
-    AUTHORIZATION,
-    COOKIE,
-    HeaderName::from_static("x-api-version"),
-    HeaderName::from_static("x-forwarded-for"),
+static TRAP_HEADERS: [HeaderName; 11] = [
+    USER_AGENT, REFERER, AUTHORIZATION, COOKIE, ORIGIN, ACCEPT_LANGUAGE,
+    HeaderName::from_static("x-api-version"), HeaderName::from_static("x-forwarded-for"),
+    HeaderName::from_static("x-forwarded-host"), HeaderName::from_static("x-original-url"),
+    HeaderName::from_static("x-requested-with"),
 ];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -151,7 +144,7 @@ pub(crate) fn register_exploit_trap_aws_canaries(
     engine: &mut CanaryEngine,
     node_secret: &[u8; 32],
 ) {
-    for kind in EXPLOIT_TRAP_KINDS {
+    for kind in ALL_EXPLOIT_TRAP_KINDS {
         let aws_id = deterministic_canary_id(node_secret, "exploit-trap-aws", kind.as_str());
         if !engine.has_canary(aws_id) {
             let mut aws = engine.mint_aws_keypair(aws_id);
@@ -162,11 +155,12 @@ pub(crate) fn register_exploit_trap_aws_canaries(
 }
 
 /// Scans `raw_uri` and allowlisted exploit-vector request headers for high-confidence exploit probes.
+/// Returns `Some((kind, from_user_agent))`.
 pub(crate) fn detect_exploit_in_headers(
     raw_uri: &str,
     headers: &HeaderMap,
-) -> Option<ExploitTrapKind> {
-    let mut hdrs: [(&str, &str); 12] = [("", ""); 12];
+) -> Option<(ExploitTrapKind, bool)> {
+    let mut hdrs: [(&str, &str); 24] = [("", ""); 24];
     let mut count = 0usize;
     for name in &TRAP_HEADERS {
         for value in headers.get_all(name) {
@@ -178,7 +172,7 @@ pub(crate) fn detect_exploit_in_headers(
             }
         }
     }
-    detect_high_confidence_exploit(raw_uri, hdrs.get(..count)?)
+    detect_exploit_with_source(raw_uri, hdrs.get(..count)?)
 }
 
 /// Records the exploit-trap metric and builds the deterministic `SemanticNonce` canary match.
@@ -226,11 +220,16 @@ pub(crate) fn maybe_handle_exploit_trap(
         return None;
     }
     let raw_uri = uri.path_and_query().map_or_else(|| uri.path(), |pq| pq.as_str());
-    let kind = detect_exploit_in_headers(raw_uri, headers)?;
+    let (kind, from_user_agent) = detect_exploit_in_headers(raw_uri, headers)?;
+    let enforce_actor = if from_user_agent {
+        ActorKey::Ip(ctx.client_ip)
+    } else {
+        ctx.actor_key.clone()
+    };
     let canary_match = exploit_trap_canary_match(state, kind);
     let _ = evaluate_and_apply(
         state,
-        ctx.actor_key.clone(),
+        enforce_actor,
         Observation::CanaryTripped(canary_match.clone()),
         Some(canary_match),
     );

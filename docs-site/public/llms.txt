@@ -5,7 +5,7 @@
 - Website: https://egeominotti.github.io/haldir/
 - Repository: https://github.com/egeominotti/haldir
 - License: Apache-2.0
-- Latest Release: v0.1.4 (static Linux x64 / ARM64 musl default & glibc)
+- Latest Release: v0.2.0 (static Linux x64 / ARM64 musl default & glibc)
 
 ## Key Verified Metrics
 
@@ -26,7 +26,7 @@
   - Fast Linux install, Enterprise systemd, Air-gapped `--offline-dir`, Docker Compose, From Source
   - 5 starter profiles: `default`, `wordpress`, `api`, `mcp`, `k8s`
 - Detection & Trap Surfaces: https://egeominotti.github.io/haldir/docs/detection/
-  - Hidden HTML comment (`<!-- haldir-ref:... -->`), anti-filter discovery bait (`/robots.txt`, `/.well-known/agent.json`, `/llms.txt`, `x-api-schema-ref`, off-screen `aria-hidden`)
+  - Hidden HTML comment (`<!-- build-ref:... -->`), anti-filter discovery bait (`/robots.txt`, `/.well-known/agent.json`, `/llms.txt`, `x-api-schema-ref`, off-screen `aria-hidden`)
   - 5 vertical zero-LLM mazes (`enterprise`, `wordpress`, `openapi`, `graphql`, `admin`)
   - MCP bait tools (`/mcp`), VLM optical SVG (`/_internal/verify`), PQ-SSH decoy shell (`mlkem768x25519`), opt-in exploit traps (`http.exploit_traps = true`)
   - NAT-safe containment via method-invariant `ActorKey::Session` (`nat_safe_inline_blocking = true`)
@@ -69,6 +69,12 @@ sudo sh install.sh --rollback --systemd
 - `haldir validate-config --config haldir.toml`
 - `haldir canary generate --kind route|aws-key|bearer|api-key|mcp-tool|semantic|ssh-pubkey --config haldir.toml`
 - `haldir canary revoke --id <16-hex-id> --config haldir.toml`
+- `haldir canary list --config haldir.toml [--json]`
+- `haldir bans list|dead-letters|requeue-dead-letters --config haldir.toml [--json]`
+- `haldir unban <ip> --config haldir.toml [--json]`
+- `haldir check --config haldir.toml --uri <uri> [--header "K: V"] [--ip <ip>] [--json]`
+- `haldir test-alert --config haldir.toml`
+- `haldir emit-wp-plugin --config haldir.toml [--output haldir-canary-comment.php]`
 - `haldir top [--config haldir.toml] [--demo] [--once] [--interval-ms 1000]`
 - `haldir report [--format markdown|json] [--actor <substr>] [--since-hours 24] [--output file]`
 - `haldir sim --seeds 200 --ticks 1000 [--mode standalone|inline]`

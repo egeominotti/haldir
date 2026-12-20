@@ -130,11 +130,30 @@ impl OutboxWorker {
             let mut errors = Vec::new();
             for enforcer in &self.enforcers {
                 match tokio::time::timeout(self.enforcer_timeout, enforcer.execute(&cmd)).await {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(())) => {
+                        metrics::counter!(
+                            "haldir_enforcer_deliveries_total",
+                            "enforcer" => enforcer.name(),
+                            "status" => "ok"
+                        )
+                        .increment(1);
+                    }
                     Ok(Err(err)) => {
+                        metrics::counter!(
+                            "haldir_enforcer_deliveries_total",
+                            "enforcer" => enforcer.name(),
+                            "status" => "error"
+                        )
+                        .increment(1);
                         errors.push(format!("{}: {err}", enforcer.name()));
                     }
                     Err(_) => {
+                        metrics::counter!(
+                            "haldir_enforcer_deliveries_total",
+                            "enforcer" => enforcer.name(),
+                            "status" => "error"
+                        )
+                        .increment(1);
                         errors.push(format!(
                             "{}: timed out after {}ms",
                             enforcer.name(),
@@ -165,6 +184,9 @@ impl OutboxWorker {
                         &summary,
                     )
                     .await?;
+                if row.attempts.saturating_add(1) >= self.backoff_cfg.max_attempts {
+                    metrics::counter!("haldir_outbox_dead_letter_total").increment(1);
+                }
                 stats.failed += 1;
                 warn!(
                     row_id = row.id,

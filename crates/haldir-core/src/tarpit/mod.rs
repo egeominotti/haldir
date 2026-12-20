@@ -6,6 +6,7 @@ mod maze;
 mod sanitizer;
 mod templates;
 mod urls;
+mod wordpress;
 
 pub use maze::{CognitiveTarpit, PassiveDirectiveKind, TarpitResponse};
 pub use sanitizer::{PassiveOnlySanitizer, SafeDeceptionPayload, SanitizerViolation};

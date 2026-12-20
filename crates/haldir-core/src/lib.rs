@@ -28,7 +28,8 @@ pub use enforcement::{
     AuditRecord, CanaryTripRecord, EnforcementAction, EnforcementCommand, compute_idempotency_key,
 };
 pub use exploit_traps::{
-    ExploitDecoyResponse, ExploitTrapKind, detect_high_confidence_exploit, render_exploit_decoy,
+    ALL_EXPLOIT_TRAP_KINDS, ExploitDecoyResponse, ExploitTrapKind, detect_exploit_with_source,
+    detect_high_confidence_exploit, render_exploit_decoy,
 };
 pub use policy::{
     BlockedAiSink, CanaryConfig, ClassifierConfig, ConfigError, DeploymentMode, EnforceConfig,

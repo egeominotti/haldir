@@ -14,7 +14,7 @@ use haldir_core::{
     EnforcementAction, EnforcementCommand, FirewallBackend,
 };
 use haldir_ebpf_common::{ACTION_DROP, ACTION_PASS_TO_TARPIT, Ipv6Key, XdpVerdict, evaluate_xdp_lookup};
-use haldir_enforce::ban_table::{BanTable, BanVerdict, LocalBanEnforcer};
+use haldir_enforce::ban_table::{ActiveBanInfo, BanTable, BanVerdict, LocalBanEnforcer};
 use haldir_enforce::firewall::FirewallCommandEnforcer;
 use haldir_enforce::pq_sign::{PqSigningKeyPair, verify_ml_dsa_65};
 use haldir_enforce::webhook::{
@@ -1358,4 +1358,135 @@ fn test_ban_table_replace_allowlist_hot_reload_toggles_verdict_and_preserves_rul
     assert_eq!(table.check(&ActorKey::Ip(dropped_ip), None, 21_000), BanVerdict::Drop);
     assert_eq!(table.check(&ActorKey::Ip(tarpit_ip), None, 21_000), BanVerdict::Tarpit);
     assert_eq!(table.check(&ActorKey::Ip(dropped_ip), None, 610_000), BanVerdict::Allow);
+}
+
+#[test]
+fn test_ban_table_list_active_and_unban_ip() {
+    let table = BanTable::new(Vec::new());
+    let target_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 50));
+    let target_mapped = IpAddr::V6(Ipv4Addr::new(198, 51, 100, 50).to_ipv6_mapped());
+    let other_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 51));
+    let expired_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 52));
+    let token_hash = [0xEEu8; 32];
+
+    table.apply(
+        &EnforcementCommand::new(
+            EnforcementAction::DropIp {
+                ip: target_ip,
+                ttl_secs: 600,
+            },
+            None,
+            1,
+            10_000,
+            600,
+        ),
+        10_000,
+    );
+    let sess_a = ActorKey::Session {
+        ip: target_ip,
+        fingerprint: [0x11; 16],
+    };
+    let sess_b = ActorKey::Session {
+        ip: target_ip,
+        fingerprint: [0x22; 16],
+    };
+    table.apply(
+        &EnforcementCommand::new(
+            EnforcementAction::TarpitIp {
+                actor: sess_a.clone(),
+                ttl_secs: 600,
+            },
+            None,
+            2,
+            10_000,
+            600,
+        ),
+        10_000,
+    );
+    table.apply(
+        &EnforcementCommand::new(
+            EnforcementAction::TarpitIp {
+                actor: sess_b.clone(),
+                ttl_secs: 600,
+            },
+            None,
+            3,
+            10_000,
+            600,
+        ),
+        10_000,
+    );
+    table.apply(
+        &EnforcementCommand::new(
+            EnforcementAction::DropIp {
+                ip: other_ip,
+                ttl_secs: 600,
+            },
+            None,
+            4,
+            10_000,
+            600,
+        ),
+        10_000,
+    );
+    table.apply(
+        &EnforcementCommand::new(
+            EnforcementAction::DropIp {
+                ip: expired_ip,
+                ttl_secs: 5,
+            },
+            None,
+            5,
+            10_000,
+            5,
+        ),
+        10_000,
+    );
+    table.apply(
+        &EnforcementCommand::new(
+            EnforcementAction::RevokeCredential {
+                canary_id: CanaryId([0xCC; 8]),
+                token_hash,
+            },
+            Some(CanaryId([0xCC; 8])),
+            6,
+            10_000,
+            600,
+        ),
+        10_000,
+    );
+
+    let active_before: Vec<ActiveBanInfo> = table.list_active(20_000);
+    assert_eq!(active_before.len(), 5);
+    assert!(
+        active_before
+            .iter()
+            .all(|entry| !entry.target.contains("198.51.100.52")),
+        "expired IP must not appear in list_active"
+    );
+
+    // Unbanning via IPv4-mapped IPv6 removes the IP rule + both session rules for target_ip.
+    let removed = table.unban_ip(target_mapped);
+    assert_eq!(removed, 3);
+    assert_eq!(table.unban_ip(target_ip), 0);
+
+    assert_eq!(
+        table.check(&ActorKey::Ip(target_ip), None, 20_000),
+        BanVerdict::Allow
+    );
+    assert_eq!(table.check(&sess_a, None, 20_000), BanVerdict::Allow);
+    assert_eq!(table.check(&sess_b, None, 20_000), BanVerdict::Allow);
+    assert_eq!(
+        table.check(&ActorKey::Ip(other_ip), None, 20_000),
+        BanVerdict::Drop
+    );
+    assert_eq!(
+        table.check(&ActorKey::Ip(target_ip), Some(token_hash), 20_000),
+        BanVerdict::Drop
+    );
+
+    let active_after = table.list_active(20_000);
+    assert_eq!(active_after.len(), 2);
+    assert!(active_after.iter().any(|e| e.kind == "ip" && e.target == "198.51.100.51"));
+    assert!(active_after.iter().any(|e| e.kind == "credential" && e.verdict == "drop"));
 }

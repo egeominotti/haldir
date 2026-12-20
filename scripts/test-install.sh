@@ -685,7 +685,7 @@ if printf '%s\n' "${nginx_snip}" | grep -qF '$http_x_haldir_action'; then
 fi
 
 caddy_snip="$("${INSTALL_SH}" --print-proxy caddy)"
-for token in '@haldir_check' 'forward_auth @haldir_check 127.0.0.1:9091' 'uri /_haldir/check' 'X-Original-URI {uri}' '{client_ip}' '@tarpit' 'flush_interval -1' '127.0.0.1:8080' '@blocked' '403'; do
+for token in '@haldir_check' 'forward_auth @haldir_check 127.0.0.1:9091' 'uri /_haldir/check' 'copy_headers X-Haldir-Decision X-Haldir-Action X-Api-Schema-Ref' 'X-Original-URI {uri}' '{client_ip}' '@tarpit' 'flush_interval -1' '127.0.0.1:8080' '@blocked' '403'; do
     printf '%s\n' "${caddy_snip}" | grep -qF -- "${token}" || fail "--print-proxy caddy missing '${token}'"
 done
 
@@ -804,6 +804,62 @@ do
     printf '%s\n' "${systemd_next}" | grep -qF -- "${token}" || fail "--systemd Next steps missing '${token}'"
 done
 pass "Zero-friction PATH hint (immediate haldir top --demo) and --systemd proxy Next steps UX"
+
+# 14f. check_systemd_health probes /healthz first and falls back to /metrics.
+HEALTH_PORT_FILE="${TMP_ROOT}/health.port"
+HEALTH_MODE_FILE="${TMP_ROOT}/health.mode"
+printf 'healthz' > "${HEALTH_MODE_FILE}"
+python3 - "${HEALTH_PORT_FILE}" "${HEALTH_MODE_FILE}" <<'PY' &
+import http.server, sys
+
+port_file, mode_file = sys.argv[1], sys.argv[2]
+
+class HealthHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        mode = open(mode_file).read().strip()
+        if self.path == "/healthz" and mode == "healthz":
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"status":"ok"}')
+            return
+        if self.path == "/metrics":
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"haldir_runtime_up 1\n")
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def log_message(self, fmt, *args):
+        pass
+
+httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HealthHandler)
+with open(port_file, "w") as fh:
+    fh.write(str(httpd.server_address[1]))
+httpd.serve_forever()
+PY
+HEALTH_PID=$!
+for _ in $(seq 1 50); do
+    [[ -s "${HEALTH_PORT_FILE}" ]] && break
+    sleep 0.05
+done
+[[ -s "${HEALTH_PORT_FILE}" ]] || fail "loopback health server failed to start"
+HEALTH_PORT="$(cat "${HEALTH_PORT_FILE}")"
+HEALTH_CFG="${TMP_ROOT}/health.toml"
+cat > "${HEALTH_CFG}" <<EOF
+[http]
+admin_listen_addr = "127.0.0.1:${HEALTH_PORT}"
+EOF
+
+healthz_out="$(sh -eu -c ". \"${INSTALL_LIB}\"; QUIET=0; check_systemd_health \"${HEALTH_CFG}\"")"
+printf '%s\n' "${healthz_out}" | grep -qF "/healthz)" || fail "check_systemd_health did not prefer /healthz: ${healthz_out}"
+
+printf 'metrics_only' > "${HEALTH_MODE_FILE}"
+metrics_fb_out="$(sh -eu -c ". \"${INSTALL_LIB}\"; QUIET=0; check_systemd_health \"${HEALTH_CFG}\"")"
+printf '%s\n' "${metrics_fb_out}" | grep -qF "/metrics)" || fail "check_systemd_health did not fall back to /metrics: ${metrics_fb_out}"
+kill "${HEALTH_PID}" 2>/dev/null || true
+wait "${HEALTH_PID}" 2>/dev/null || true
+pass "check_systemd_health probes /healthz first with /metrics fallback"
 
 # 15. Real --from-source install into temp --bin-dir (optional skip via HALDIR_TEST_SKIP_SOURCE=1).
 if [[ "${HALDIR_TEST_SKIP_SOURCE:-0}" != "1" ]]; then

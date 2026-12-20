@@ -14,7 +14,7 @@ example.internal {
 	handle {
 		forward_auth @haldir_check 127.0.0.1:9091 {
 			uri /_haldir/check
-			copy_headers X-Haldir-Decision X-Haldir-Action
+			copy_headers X-Haldir-Decision X-Haldir-Action X-Api-Schema-Ref
 			header_up X-Original-URI {uri}
 			header_up X-Forwarded-Uri {uri}
 			header_up X-Forwarded-Method {method}
@@ -34,6 +34,8 @@ example.internal {
 				respond "Forbidden" 403
 			}
 		}
+
+		header X-Api-Schema-Ref {http.request.header.X-Api-Schema-Ref}
 
 		reverse_proxy 127.0.0.1:3000 {
 			flush_interval -1

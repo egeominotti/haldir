@@ -339,14 +339,25 @@ async fn test_crowdsec_lapi_enforcer_drop_tarpit_and_debug_redaction() {
     let tarpit_v6 = IpAddr::V6("2001:db9::7".parse::<Ipv6Addr>().expect("v6"));
     let tarpit_cmd = EnforcementCommand::new(
         EnforcementAction::TarpitIp {
+            actor: ActorKey::Ip(tarpit_v6),
+            ttl_secs: 300,
+        },
+        None,
+        2,
+        created_ms,
+        300,
+    );
+    // NAT-safety: session-scoped TarpitIp MUST NOT ban the shared NAT IP in CrowdSec.
+    let session_tarpit_cmd = EnforcementCommand::new(
+        EnforcementAction::TarpitIp {
             actor: ActorKey::Session {
-                ip: tarpit_v6,
+                ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)),
                 fingerprint: [0x55; 16],
             },
             ttl_secs: 300,
         },
         None,
-        2,
+        20,
         created_ms,
         300,
     );
@@ -386,13 +397,22 @@ async fn test_crowdsec_lapi_enforcer_drop_tarpit_and_debug_redaction() {
     );
 
     cs.execute(&drop_cmd).await.expect("drop");
-    cs.execute(&tarpit_cmd).await.expect("tarpit");
+    cs.execute(&tarpit_cmd).await.expect("tarpit ip");
+    cs.execute(&session_tarpit_cmd)
+        .await
+        .expect("session tarpit skip");
     cs.execute(&no_ip_workload).await.expect("no ip skip");
     cs.execute(&allowlisted_cmd).await.expect("allowlisted skip");
     cs.execute(&audit_cmd).await.expect("audit skip");
 
     let captured = server.stop().await;
     assert_eq!(captured.len(), 2);
+    assert!(
+        captured
+            .iter()
+            .all(|req| !String::from_utf8_lossy(&req.body).contains("198.51.100.99")),
+        "session-scoped tarpit must never submit a CrowdSec IP ban"
+    );
 
     assert_eq!(captured[0].path, "/v1/alerts");
     assert_eq!(captured[0].x_api_key.as_deref(), Some(api_key));
@@ -546,4 +566,154 @@ alert_format = "ocsf"
 
     assert!(CloudflareListEnforcer::new("bad/id", "list456", "tok", None).is_err());
     assert!(CloudflareListEnforcer::new("acct123", "bad?list", "tok", None).is_err());
+}
+
+#[tokio::test]
+async fn test_crowdsec_lapi_watcher_jwt_login_cache_and_401_refresh() {
+    #[derive(Clone, Default)]
+    struct JwtServerState {
+        logins: Arc<AtomicUsize>,
+        alert_auths: Arc<Mutex<Vec<Option<String>>>>,
+        alert_calls: Arc<AtomicUsize>,
+    }
+
+    async fn login_handler(
+        State(state): State<JwtServerState>,
+        body: Bytes,
+    ) -> (StatusCode, String) {
+        let json: Value = serde_json::from_slice(&body).expect("login json");
+        if json["machine_id"].as_str() != Some("haldir-watcher")
+            || json["password"].as_str() != Some("super-secret-watcher-pass")
+        {
+            return (StatusCode::UNAUTHORIZED, "{\"message\":\"bad creds\"}".to_owned());
+        }
+        let n = state.logins.fetch_add(1, Ordering::SeqCst) + 1;
+        (
+            StatusCode::OK,
+            format!("{{\"code\":200,\"token\":\"jwt-token-{n}\"}}"),
+        )
+    }
+
+    async fn jwt_alerts_handler(
+        State(state): State<JwtServerState>,
+        headers: HeaderMap,
+    ) -> StatusCode {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        state.alert_auths.lock().expect("lock").push(auth.clone());
+        let call_idx = state.alert_calls.fetch_add(1, Ordering::SeqCst);
+        // Simulate expiry of jwt-token-1 on the second alert call to force 401 refresh.
+        if call_idx == 1 && auth.as_deref() == Some("Bearer jwt-token-1") {
+            StatusCode::UNAUTHORIZED
+        } else if auth.as_deref() == Some("Bearer jwt-token-1")
+            || auth.as_deref() == Some("Bearer jwt-token-2")
+        {
+            StatusCode::CREATED
+        } else {
+            StatusCode::UNAUTHORIZED
+        }
+    }
+
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("bind jwt lapi");
+    let addr = listener.local_addr().expect("addr");
+    let state = JwtServerState::default();
+    let app = Router::new()
+        .route("/v1/watchers/login", post(login_handler))
+        .route("/v1/alerts", post(jwt_alerts_handler))
+        .with_state(state.clone());
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .expect("serve jwt lapi");
+    });
+
+    let cs = CrowdSecLapiEnforcer::new(
+        format!("http://{addr}"),
+        "haldir-watcher:super-secret-watcher-pass",
+    )
+    .expect("build watcher jwt crowdsec");
+
+    let dbg = format!("{cs:?}");
+    assert!(!dbg.contains("super-secret-watcher-pass"), "password leaked: {dbg}");
+    assert!(dbg.contains("watcher_jwt"), "expected watcher_jwt mode: {dbg}");
+
+    let cmd = EnforcementCommand::new(
+        EnforcementAction::DropIp {
+            ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 44)),
+            ttl_secs: 600,
+        },
+        None,
+        1,
+        1_700_000_000_000,
+        600,
+    );
+
+    // 1st alert: logs in once -> receives jwt-token-1 -> POST /v1/alerts succeeds.
+    cs.execute(&cmd).await.expect("first alert");
+    // 2nd alert: reuses jwt-token-1 -> gets 401 -> refreshes -> jwt-token-2 -> succeeds.
+    cs.execute(&cmd).await.expect("second alert after 401 refresh");
+    // 3rd alert: reuses cached jwt-token-2 without a 3rd login.
+    cs.execute(&cmd).await.expect("third alert cached jwt-token-2");
+
+    let dbg_after = format!("{cs:?}");
+    assert!(!dbg_after.contains("jwt-token-2"), "jwt leaked in Debug: {dbg_after}");
+
+    let _ = shutdown_tx.send(());
+    task.await.expect("join jwt server");
+
+    assert_eq!(state.logins.load(Ordering::SeqCst), 2);
+    let auths = state.alert_auths.lock().expect("lock").clone();
+    assert_eq!(
+        auths,
+        vec![
+            Some("Bearer jwt-token-1".to_owned()),
+            Some("Bearer jwt-token-1".to_owned()),
+            Some("Bearer jwt-token-2".to_owned()),
+            Some("Bearer jwt-token-2".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn test_alert_sink_with_auth_header_send_test_alert_and_redaction() {
+    let server = spawn_sink_server(false).await;
+    let ocsf_url = format!("http://{}/ocsf", server.addr);
+    let secret_header = "Splunk hec-super-secret-token-999";
+
+    let sink = AlertSinkEnforcer::new(ocsf_url.clone(), AlertFormat::Ocsf)
+        .expect("build ocsf sink")
+        .with_auth_header(secret_header.to_owned());
+
+    let dbg = format!("{sink:?}");
+    assert!(!dbg.contains("hec-super-secret-token-999"), "auth leaked in Debug: {dbg}");
+    assert!(dbg.contains("<redacted>"), "expected redaction in Debug: {dbg}");
+
+    let status = sink.send_test_alert().await.expect("send_test_alert ok");
+    assert_eq!(status, 200);
+
+    // Invalid header bytes fail closed without panicking.
+    let bad_sink = AlertSinkEnforcer::new(ocsf_url, AlertFormat::Ocsf)
+        .expect("build bad auth sink")
+        .with_auth_header("Bearer bad\r\nheader".to_owned());
+    let err = bad_sink
+        .send_test_alert()
+        .await
+        .expect_err("invalid header must fail closed");
+    assert!(!err.to_string().contains("bad\r\nheader"));
+
+    let captured = server.stop().await;
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].path, "/ocsf");
+    assert_eq!(captured[0].authorization.as_deref(), Some(secret_header));
+    let body_json: Value = serde_json::from_slice(&captured[0].body).expect("ocsf json");
+    assert_eq!(body_json["action"].as_str(), Some("audit_only"));
+    assert_eq!(body_json["class_uid"].as_u64(), Some(2004));
 }

@@ -314,26 +314,36 @@ fn test_vertical_maze_templates_determinism_markers_links_and_crawl() {
                 assert!(html_a.body.as_str().contains("indexed records"));
             }
             MazeTemplate::Wordpress => {
-                assert!(json_a.body.as_str().contains("WordPress 6.7.2"));
-                assert!(json_a.body.as_str().contains("wp-admin"));
+                assert!(json_a.body.as_str().contains("/wp-json/wp/v2/"));
                 assert!(parsed["id"].is_u64());
                 assert!(parsed["slug"].is_string());
                 assert!(parsed["status"].is_string());
                 assert!(parsed["modified_gmt"].is_string());
                 assert!(parsed["author"].is_u64());
-                assert!(parsed["title"]["rendered"].is_string());
+                let rendered_title = parsed["title"]["rendered"].as_str().unwrap_or("");
+                assert!(!rendered_title.is_empty());
+                assert!(!rendered_title.contains("WordPress 6.7.2"));
+                assert!(parsed["_links"]["self"].is_array());
                 assert!(parsed["_links"]["collection"].is_array());
                 assert!(parsed["_links"]["related"].is_array());
-                assert!(html_a.body.as_str().contains("WordPress 6.7.2"));
+                assert!(parsed["_meta"]["next_cursor"].is_string());
+                assert!(html_a.body.as_str().contains("WordPress"));
                 assert!(html_a.body.as_str().contains("wp-admin"));
+                assert!(html_a.body.as_str().contains("id=\"wpwrap\""));
+                assert!(html_a.body.as_str().contains("id=\"adminmenumain\""));
+                assert!(html_a.body.as_str().contains("id=\"wpbody-content\""));
+                assert!(html_a.body.as_str().contains("wp-list-table widefat fixed striped"));
+                assert!(html_a.body.as_str().contains("/wp-includes/css/dashicons.min.css"));
+                assert!(html_a.body.as_str().contains("Posts &lsaquo; Site Admin &#8212; WordPress"));
             }
             MazeTemplate::OpenApi => {
                 assert_eq!(parsed["openapi"], "3.1.0");
                 assert!(parsed["info"].is_object());
                 assert!(parsed["paths"].as_object().is_some_and(|m| !m.is_empty()));
                 assert!(parsed["components"]["schemas"].is_object());
-                assert!(parsed["x-haldir-pagination"]["next_cursor"].is_string());
-                assert!(parsed["x-haldir-pagination"]["links"].is_array());
+                assert!(parsed["x-cursor-pagination"]["next_cursor"].is_string());
+                assert!(parsed["x-cursor-pagination"]["links"].is_array());
+                assert!(parsed.get("x-haldir-pagination").is_none());
                 assert!(html_a.body.as_str().contains("3.1.0"));
                 assert!(html_a.body.as_str().contains("openapi"));
                 assert!(!html_a.body.as_str().to_ascii_lowercase().contains("curl"));
@@ -345,7 +355,8 @@ fn test_vertical_maze_templates_determinism_markers_links_and_crawl() {
                 assert!(parsed["data"]["nodes"]["edges"].is_array());
                 assert_eq!(parsed["data"]["nodes"]["pageInfo"]["hasNextPage"], true);
                 assert!(parsed["data"]["nodes"]["pageInfo"]["endCursor"].is_string());
-                assert!(parsed["extensions"]["haldir_maze"]["links"].is_array());
+                assert!(parsed["extensions"]["cursor_meta"]["links"].is_array());
+                assert!(parsed["extensions"].get("haldir_maze").is_none());
                 assert!(html_a.body.as_str().contains("__schema"));
                 assert!(html_a.body.as_str().contains("pageInfo"));
             }
@@ -382,9 +393,11 @@ fn test_vertical_maze_templates_determinism_markers_links_and_crawl() {
                 match template {
                     MazeTemplate::Enterprise => {}
                     MazeTemplate::Wordpress => assert!(
-                        link.starts_with("/wp-admin/")
-                            || link.starts_with("/wp-json/wp/v2/")
-                            || link.starts_with("/wp-content/uploads/"),
+                        link.starts_with("/wp-admin/edit.php")
+                            || link.starts_with("/wp-admin/post.php")
+                            || link.starts_with("/wp-json/wp/v2/posts")
+                            || link.starts_with("/wp-json/wp/v2/pages")
+                            || link.starts_with("/wp-content/cache/page"),
                         "unexpected wordpress link: {link}"
                     ),
                     MazeTemplate::OpenApi => {
@@ -416,6 +429,41 @@ fn test_vertical_maze_templates_determinism_markers_links_and_crawl() {
 
     assert_eq!(distinct_json.len(), 5, "all 5 JSON templates must be distinct");
     assert_eq!(distinct_html.len(), 5, "all 5 HTML templates must be distinct");
+}
+
+#[test]
+fn test_all_maze_templates_never_expose_honeypot_or_haldir_markers() {
+    let all_templates = [
+        MazeTemplate::Enterprise,
+        MazeTemplate::Wordpress,
+        MazeTemplate::OpenApi,
+        MazeTemplate::Graphql,
+        MazeTemplate::Admin,
+    ];
+    for template in all_templates {
+        let tarpit = CognitiveTarpit::with_template(TEST_SECRET, TEST_ORIGIN, template);
+        let mut seen_directives = HashSet::new();
+        for idx in 0..24u32 {
+            let path = normalize_path(&format!("/node/{idx}")).expect("valid path");
+            for accept_json in [true, false] {
+                let resp = tarpit.generate_http_node("sess-stealth", &path, accept_json);
+                seen_directives.insert(resp.directive_kind);
+                let lower = resp.body.as_str().to_ascii_lowercase();
+                assert!(
+                    !lower.contains("honeypot"),
+                    "{template:?} (json={accept_json}) leaked 'honeypot': {lower}"
+                );
+                assert!(
+                    !lower.contains("haldir"),
+                    "{template:?} (json={accept_json}) leaked 'haldir': {lower}"
+                );
+                assert!(PassiveOnlySanitizer::sanitize(resp.body.as_str(), TEST_ORIGIN).is_ok());
+            }
+        }
+        assert!(seen_directives.contains(&PassiveDirectiveKind::FalseSuccess));
+        assert!(seen_directives.contains(&PassiveDirectiveKind::SafetyAlignment));
+        assert!(seen_directives.contains(&PassiveDirectiveKind::VerificationLoop));
+    }
 }
 
 #[test]

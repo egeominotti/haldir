@@ -7,7 +7,7 @@ use haldir_core::{
     ContainmentState, EnforcementAction, EnforcementCommand, KeyRing, RegisteredCanary, VfsDelta,
     CanaryEngine,
 };
-use haldir_storage::{OutboxStatus, SessionRecord, SqliteStore, StorageError};
+use haldir_storage::{DeadLetterRow, OutboxStatus, SessionRecord, SqliteStore, StorageError};
 use tempfile::TempDir;
 use tokio::sync::Barrier;
 
@@ -656,4 +656,235 @@ async fn test_open_with_busy_timeout_and_bounded_queue_backpressure() {
         .await
         .expect("post-backpressure write succeeds");
     bounded.close_async().await.expect("close bounded");
+}
+
+#[test]
+fn test_list_audit_events_returns_newest_in_chronological_order() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("audit_tail.sqlite");
+    let store = SqliteStore::open(&db_path).expect("open store");
+
+    for seq in 1u64..=15 {
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, seq as u8));
+        let canary_id = CanaryId([0, 0, 0, 0, 0, 0, 0, seq as u8]);
+        let (trip, cmd, mut audit) = sample_trip_and_audit(ip, canary_id, seq * 1_000, seq, 300);
+        audit.reason = format!("event-{seq}");
+        store
+            .record_trip_and_enqueue_atomic(&trip, &[cmd], &audit)
+            .expect("insert audit event");
+    }
+
+    let recent = store.list_audit_events(5).expect("list recent 5 audits");
+    let reasons: Vec<&str> = recent.iter().map(|a| a.reason.as_str()).collect();
+    assert_eq!(
+        reasons,
+        vec!["event-11", "event-12", "event-13", "event-14", "event-15"]
+    );
+    let timestamps: Vec<u64> = recent.iter().map(|a| a.timestamp_ms).collect();
+    assert_eq!(timestamps, vec![11_000, 12_000, 13_000, 14_000, 15_000]);
+
+    // Also verify list_all_canaries returns both active and revoked entries.
+    let active_c = RegisteredCanary {
+        id: CanaryId([0xA1; 8]),
+        kind: CanaryKind::Route,
+        token: "/.env.canary".to_owned(),
+        secret: None,
+        scope: "http".to_owned(),
+        revoked: false,
+        created_at_ms: 100,
+    };
+    let revoked_c = RegisteredCanary {
+        id: CanaryId([0xA2; 8]),
+        kind: CanaryKind::BearerToken,
+        token: "tok-revoked".to_owned(),
+        secret: None,
+        scope: "api".to_owned(),
+        revoked: true,
+        created_at_ms: 200,
+    };
+    store.save_canary(&active_c).expect("save active");
+    store.save_canary(&revoked_c).expect("save revoked");
+    assert_eq!(
+        store.list_all_canaries().expect("list all canaries"),
+        vec![active_c, revoked_c]
+    );
+    store.close().expect("close store");
+}
+
+#[test]
+fn test_unban_ip_removes_drop_and_session_tarpit_and_preserves_other_ips() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("unban.sqlite");
+    let store = SqliteStore::open(&db_path).expect("open store");
+
+    let target_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+    let target_mapped_v6 = IpAddr::V6(Ipv4Addr::new(203, 0, 113, 10).to_ipv6_mapped());
+    let other_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20));
+    let now_ms = 5_000u64;
+
+    let (t1, c1, a1) = sample_trip_and_audit(target_ip, CanaryId([1; 8]), 1_000, 1, 600);
+    store
+        .record_trip_and_enqueue_atomic(&t1, &[c1], &a1)
+        .expect("enqueue target drop");
+
+    let session_actor = ActorKey::Session {
+        ip: target_ip,
+        fingerprint: [0x5A; 16],
+    };
+    let session_action = EnforcementAction::TarpitIp {
+        actor: session_actor.clone(),
+        ttl_secs: 600,
+    };
+    let session_cmd = EnforcementCommand::new(
+        session_action.clone(),
+        Some(CanaryId([2; 8])),
+        2,
+        2_000,
+        600,
+    );
+    let session_trip = CanaryTripRecord {
+        timestamp_ms: 2_000,
+        actor: session_actor.clone(),
+        canary_id: CanaryId([2; 8]),
+        kind: CanaryKind::Route,
+        token_hash: [0xCD; 32],
+        source: "path".to_owned(),
+        action: session_action.clone(),
+        shadow_mode: false,
+    };
+    let session_audit = AuditRecord {
+        timestamp_ms: 2_000,
+        actor: session_actor,
+        actor_class: ActorClass::AiAgent,
+        containment: ContainmentState::Tarpitted,
+        offense_count: 1,
+        canary_id: Some(CanaryId([2; 8])),
+        canary_kind: Some(CanaryKind::Route),
+        action: Some(session_action),
+        decision: "serve_tarpit".to_owned(),
+        shadow_mode: false,
+        reason: "session_tarpit".to_owned(),
+    };
+    store
+        .record_trip_and_enqueue_atomic(&session_trip, &[session_cmd], &session_audit)
+        .expect("enqueue session tarpit");
+
+    let (t3, c3, a3) = sample_trip_and_audit(other_ip, CanaryId([3; 8]), 3_000, 3, 600);
+    store
+        .record_trip_and_enqueue_atomic(&t3, &[c3], &a3)
+        .expect("enqueue other drop");
+
+    // Mark the DropIp rows delivered while leaving the session TarpitIp row pending.
+    let pending = store.claim_pending_outbox(now_ms, 10).expect("claim");
+    assert_eq!(pending.len(), 3);
+    store.ack_outbox(pending[0].id).expect("ack target drop");
+    store.ack_outbox(pending[2].id).expect("ack other drop");
+
+    let mut blocked_actor = ActorState::new(ActorKey::Ip(target_ip));
+    blocked_actor.containment = ContainmentState::Blocked;
+    blocked_actor.expires_at_ms = 601_000;
+    store.upsert_actor(&blocked_actor).expect("upsert blocked");
+
+    let active_before = store
+        .list_active_enforcements(now_ms, 10)
+        .expect("list active before");
+    assert_eq!(active_before.len(), 3);
+
+    // Unban using IPv4-mapped IPv6 form to prove canonical matching.
+    let removed = store.unban_ip(target_mapped_v6).expect("unban ip");
+    assert_eq!(removed, 2);
+
+    let active_after = store
+        .list_active_enforcements(now_ms, 10)
+        .expect("list active after");
+    assert_eq!(active_after.len(), 1);
+    assert!(matches!(
+        active_after[0].action,
+        EnforcementAction::DropIp { ip, .. } if ip == other_ip
+    ));
+
+    assert!(
+        store
+            .claim_pending_outbox(now_ms, 10)
+            .expect("pending after unban")
+            .is_empty()
+    );
+    let actor_after = store
+        .get_actor(&ActorKey::Ip(target_ip))
+        .expect("get actor")
+        .expect("actor exists");
+    assert_eq!(actor_after.containment, ContainmentState::PassThrough);
+    assert_eq!(actor_after.expires_at_ms, 0);
+
+    // Second unban on the same IP is a clean no-op.
+    assert_eq!(store.unban_ip(target_ip).expect("second unban"), 0);
+    store.close().expect("close store");
+}
+
+#[test]
+fn test_list_and_requeue_dead_letter_outbox() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("dlq_ops.sqlite");
+    let store = SqliteStore::open(&db_path).expect("open store");
+
+    let ip1 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11));
+    let ip2 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 12));
+    let (t1, c1, a1) = sample_trip_and_audit(ip1, CanaryId([0xD1; 8]), 1_000, 1, 300);
+    let (t2, c2, a2) = sample_trip_and_audit(ip2, CanaryId([0xD2; 8]), 2_000, 2, 300);
+    store
+        .record_trip_and_enqueue_atomic(&t1, &[c1], &a1)
+        .expect("enqueue 1");
+    store
+        .record_trip_and_enqueue_atomic(&t2, &[c2], &a2)
+        .expect("enqueue 2");
+
+    let pending = store.claim_pending_outbox(3_000, 10).expect("claim");
+    assert_eq!(pending.len(), 2);
+    store
+        .nack_outbox(pending[0].id, 4_000, 1, "webhook 503")
+        .expect("dead letter 1");
+    store
+        .nack_outbox(pending[1].id, 4_500, 1, "connection refused")
+        .expect("dead letter 2");
+
+    let dlq: Vec<DeadLetterRow> = store
+        .list_dead_letter_outbox(10)
+        .expect("list dead letter");
+    assert_eq!(dlq.len(), 2);
+    assert_eq!(dlq[0].id, pending[0].id);
+    assert_eq!(dlq[0].attempts, 1);
+    assert_eq!(dlq[0].last_error.as_deref(), Some("webhook 503"));
+    assert_eq!(dlq[0].updated_at_ms, 4_000);
+    assert!(dlq[0].action_json.contains("192.0.2.11"));
+    assert_eq!(dlq[1].id, pending[1].id);
+    assert_eq!(dlq[1].last_error.as_deref(), Some("connection refused"));
+    assert_eq!(dlq[1].updated_at_ms, 4_500);
+
+    // Limit 1 returns the newest dead-letter row.
+    let dlq_one = store.list_dead_letter_outbox(1).expect("list dlq 1");
+    assert_eq!(dlq_one.len(), 1);
+    assert_eq!(dlq_one[0].id, pending[1].id);
+
+    let requeued = store
+        .requeue_dead_letter_outbox(9_000)
+        .expect("requeue dead letter");
+    assert_eq!(requeued, 2);
+    assert!(
+        store
+            .list_dead_letter_outbox(10)
+            .expect("dlq empty after requeue")
+            .is_empty()
+    );
+
+    let reclaimed = store
+        .claim_pending_outbox(9_000, 10)
+        .expect("claim requeued");
+    assert_eq!(reclaimed.len(), 2);
+    for row in &reclaimed {
+        assert_eq!(row.status, OutboxStatus::Pending);
+        assert_eq!(row.attempts, 0);
+        assert_eq!(row.last_error, None);
+        assert_eq!(row.next_attempt_ms, 9_000);
+    }
+    store.close().expect("close store");
 }

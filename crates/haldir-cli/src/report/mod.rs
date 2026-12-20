@@ -159,7 +159,7 @@ pub fn build_forensic_report(store: &SqliteStore, sqlite_label: &str, opts: &Rep
         if actor_class_rank(ev.actor_class) > actor_class_rank(b.class) { b.class = ev.actor_class; }
         if ev.containment.rank() > b.highest_containment.rank() { b.highest_containment = ev.containment; }
         b.max_offense_count = b.max_offense_count.max(ev.offense_count);
-        b.tarpit_steps += usize::from(!ev.shadow_mode && (d_low.contains("tarpit") || matches!(ev.action, Some(EnforcementAction::TarpitIp { .. }))));
+        b.tarpit_steps += usize::from(!ev.shadow_mode && d_low.contains("tarpit"));
         if let Some(id) = canary_id { b.canary_ids.insert(id); }
         if let Some(tag) = format_canary_ref(ev.canary_kind, ev.canary_id) { b.canaries_tripped.insert(tag); }
         b.raw_steps.push((ev.timestamp_ms, seq, ev));

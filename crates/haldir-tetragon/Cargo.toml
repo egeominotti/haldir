@@ -13,15 +13,18 @@ blake3 = { workspace = true }
 haldir-core = { path = "../haldir-core" }
 haldir-enforce = { path = "../haldir-enforce" }
 haldir-storage = { path = "../haldir-storage" }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+metrics = { workspace = true }
 prost = "0.14"
 prost-types = "0.14"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["fs", "io-util", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "sync", "time"] }
 tonic = { workspace = true, features = ["tls-aws-lc", "tls-webpki-roots"] }
 tonic-prost = "0.14"
+tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing = { workspace = true }
 
 [build-dependencies]

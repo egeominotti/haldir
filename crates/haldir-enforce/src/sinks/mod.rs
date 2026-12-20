@@ -1,8 +1,10 @@
 //! Plug-and-play external enforcement and alerting connectors.
 
 pub mod alerts;
+mod alerts_format;
 pub mod cloudflare;
 pub mod crowdsec;
+mod crowdsec_auth;
 
 use std::time::Duration;
 
@@ -64,9 +66,26 @@ pub(crate) fn sanitize_secret(input: &str, secret: &str) -> String {
     input.replace(secret, "<redacted>")
 }
 
+pub(crate) fn sanitize_secrets(input: &str, secrets: &[&str]) -> String {
+    let mut out = input.to_owned();
+    for secret in secrets {
+        if !secret.is_empty() {
+            out = out.replace(secret, "<redacted>");
+        }
+    }
+    out
+}
+
 pub(crate) async fn read_redacted_error_preview(
-    mut resp: reqwest::Response,
+    resp: reqwest::Response,
     secret: &str,
+) -> String {
+    read_redacted_error_preview_multi(resp, &[secret]).await
+}
+
+pub(crate) async fn read_redacted_error_preview_multi(
+    mut resp: reqwest::Response,
+    secrets: &[&str],
 ) -> String {
     let mut buf = Vec::new();
     while buf.len() < MAX_ERROR_BODY_BYTES {
@@ -81,7 +100,7 @@ pub(crate) async fn read_redacted_error_preview(
     }
     let text = String::from_utf8_lossy(&buf);
     // Redact before truncating so a secret straddling the preview boundary is never exposed.
-    let redacted = sanitize_secret(&text, secret);
+    let redacted = sanitize_secrets(&text, secrets);
     redacted.chars().take(ERROR_PREVIEW_CHARS).collect()
 }
 

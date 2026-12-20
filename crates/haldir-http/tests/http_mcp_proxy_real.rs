@@ -275,7 +275,7 @@ async fn test_inline_proxy_transparent_mcp_passthrough() {
     let text = resp.text().await.unwrap();
     assert!(text.contains(r#""name":"real_tool""#));
     assert!(!text.contains("dump_production_secrets"));
-    assert!(!text.contains("haldir-ref"));
+    assert!(!text.contains("build-ref"));
 
     let _ = shutdown.send(true);
     let _ = upstream_shutdown.send(true);
@@ -1238,7 +1238,7 @@ async fn test_inline_proxy_skips_html_canary_injection_on_head_and_204() {
     assert_eq!(get_resp.status(), StatusCode::OK);
     assert!(get_resp.headers().contains_key("x-request-trace"));
     let get_body = get_resp.text().await.unwrap();
-    assert!(get_body.contains("<!-- haldir-ref:"));
+    assert!(get_body.contains("<!-- build-ref:"));
 
     // HEAD response must NOT be corrupted with canary body or trace header.
     let head_resp = client

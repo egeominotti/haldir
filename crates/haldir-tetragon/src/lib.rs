@@ -29,7 +29,10 @@ use thiserror::Error;
 
 pub use grpc_stream::{GrpcBackoffConfig, GrpcStreamIngestor};
 pub use json_stream::JsonStreamIngestor;
-pub use mapper::{TetragonFilterConfig, map_json_event, map_proto_event};
+pub use mapper::{
+    MappedTetragonEvent, ProcessForensics, TetragonFilterConfig, map_json_event,
+    map_json_event_with_forensics, map_proto_event, map_proto_event_with_forensics,
+};
 
 const KERNEL_RULE_DOMAIN: &[u8] = b"haldir-kernel-rule-v1\0";
 
@@ -70,6 +73,14 @@ pub trait ObservationSink: Send + Sync {
         &'a self,
         obs: Observation,
     ) -> Pin<Box<dyn Future<Output = Result<(), TetragonError>> + Send + 'a>>;
+
+    /// Handles a mapped event alongside process forensic metadata (`binary`, `pid`, `uid`).
+    fn handle_mapped<'a>(
+        &'a self,
+        event: MappedTetragonEvent,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TetragonError>> + Send + 'a>> {
+        self.handle(event.observation)
+    }
 }
 
 impl<T: ObservationSink + ?Sized> ObservationSink for Arc<T> {
@@ -78,6 +89,13 @@ impl<T: ObservationSink + ?Sized> ObservationSink for Arc<T> {
         obs: Observation,
     ) -> Pin<Box<dyn Future<Output = Result<(), TetragonError>> + Send + 'a>> {
         (**self).handle(obs)
+    }
+
+    fn handle_mapped<'a>(
+        &'a self,
+        event: MappedTetragonEvent,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TetragonError>> + Send + 'a>> {
+        (**self).handle_mapped(event)
     }
 }
 
@@ -94,6 +112,34 @@ pub async fn process_observation(
     store: &SqliteStore,
     now_ms: u64,
 ) -> Result<Vec<CoreEffect>, TetragonError> {
+    process_mapped_event(
+        MappedTetragonEvent {
+            observation: obs,
+            forensics: ProcessForensics::default(),
+        },
+        policy,
+        ban_table,
+        store,
+        now_ms,
+    )
+    .await
+}
+
+/// Evaluates a [`MappedTetragonEvent`], enriches emitted audit reasons with forensic process
+/// metadata (`binary`, `pid`, `uid`), persists atomically to [`SqliteStore`], and updates
+/// [`BanTable`].
+pub async fn process_mapped_event(
+    event: MappedTetragonEvent,
+    policy: &HaldirConfig,
+    ban_table: &BanTable,
+    store: &SqliteStore,
+    now_ms: u64,
+) -> Result<Vec<CoreEffect>, TetragonError> {
+    let MappedTetragonEvent {
+        observation: obs,
+        forensics,
+    } = event;
+
     let (actor_key, rule) = match &obs {
         Observation::KernelCanaryTripped { workload, rule, .. } => {
             (workload.clone(), rule.clone())
@@ -106,14 +152,20 @@ pub async fn process_observation(
         .await?
         .unwrap_or_else(|| ActorState::new(actor_key.clone()));
 
-    let (next_state, effects) = evaluate(state, obs, VirtualTimestamp(now_ms), policy);
+    let (next_state, mut effects) = evaluate(state, obs, VirtualTimestamp(now_ms), policy);
+    let forensic_tag = forensics.format_summary();
 
     let mut cmds: Vec<EnforcementCommand> = Vec::new();
     let mut audit: Option<AuditRecord> = None;
-    for effect in &effects {
+    for effect in &mut effects {
         match effect {
             CoreEffect::EnqueueEnforcement(cmd) => cmds.push(cmd.clone()),
-            CoreEffect::EmitAudit(record) => audit = Some(record.clone()),
+            CoreEffect::EmitAudit(record) => {
+                if let Some(tag) = &forensic_tag {
+                    record.reason = format!("{} ({tag})", record.reason);
+                }
+                audit = Some(record.clone());
+            }
             CoreEffect::ForwardUpstream
             | CoreEffect::ServeDecoy { .. }
             | CoreEffect::ServeTarpit
@@ -150,6 +202,7 @@ pub async fn process_observation(
         ban_table.apply(cmd, now_ms);
     }
 
+    metrics::counter!("haldir_tetragon_trips_total").increment(1);
     Ok(effects)
 }
 
@@ -193,6 +246,18 @@ impl ObservationSink for CorePipelineSink {
         Box::pin(async move {
             let now_ms = (self.clock)();
             let _ = process_observation(obs, &self.policy, &self.ban_table, &self.store, now_ms)
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn handle_mapped<'a>(
+        &'a self,
+        event: MappedTetragonEvent,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TetragonError>> + Send + 'a>> {
+        Box::pin(async move {
+            let now_ms = (self.clock)();
+            let _ = process_mapped_event(event, &self.policy, &self.ban_table, &self.store, now_ms)
                 .await?;
             Ok(())
         })

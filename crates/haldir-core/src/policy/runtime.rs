@@ -120,6 +120,8 @@ pub struct EnforceConfig {
     pub crowdsec_lapi_url: Option<String>,
     pub crowdsec_api_key_env: Option<String>,
     pub alert_webhook_url: Option<String>,
+    pub alert_webhook_url_env: Option<String>,
+    pub alert_auth_header_env: Option<String>,
     pub alert_format: Option<String>,
     pub firewall_backend: FirewallBackend,
     pub firewall_dry_run: bool,
@@ -144,6 +146,8 @@ impl Default for EnforceConfig {
             crowdsec_lapi_url: None,
             crowdsec_api_key_env: None,
             alert_webhook_url: None,
+            alert_webhook_url_env: None,
+            alert_auth_header_env: None,
             alert_format: None,
             firewall_backend: FirewallBackend::None,
             firewall_dry_run: true,
@@ -201,12 +205,16 @@ impl EnforceConfig {
             require_non_empty(self.crowdsec_lapi_url.as_deref(), "enforce.crowdsec_lapi_url")?;
             require_non_empty(self.crowdsec_api_key_env.as_deref(), "enforce.crowdsec_api_key_env")?;
         }
-        if self.alert_webhook_url.is_some() {
-            reject_if_blank(self.alert_webhook_url.as_deref(), "enforce.alert_webhook_url")?;
+        reject_if_blank(self.alert_webhook_url.as_deref(), "enforce.alert_webhook_url")?;
+        reject_if_blank(self.alert_webhook_url_env.as_deref(), "enforce.alert_webhook_url_env")?;
+        reject_if_blank(self.alert_auth_header_env.as_deref(), "enforce.alert_auth_header_env")?;
+        let has_alert_url =
+            self.alert_webhook_url.is_some() || self.alert_webhook_url_env.is_some();
+        if has_alert_url {
             if !is_valid_alert_format(self.alert_format.as_deref()) {
                 return Err(ConfigError::InvalidValue {
                     field: "enforce.alert_format",
-                    reason: "must be \"slack\", \"discord\", or \"ocsf\" when alert_webhook_url is set",
+                    reason: "must be \"slack\", \"discord\", or \"ocsf\" when alert_webhook_url or alert_webhook_url_env is set",
                 });
             }
         } else if self.alert_format.is_some() && !is_valid_alert_format(self.alert_format.as_deref()) {

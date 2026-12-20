@@ -576,3 +576,60 @@ fn test_empty_db_config_discovery_exploit_shadow_workload_and_cli_parse() {
         other => panic!("expected Commands::Report, got {other:?}"),
     }
 }
+
+#[test]
+fn test_forensic_report_deny_blocked_with_tarpit_action_counts_zero_tarpit_steps() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("haldir.db");
+    let store = SqliteStore::open(&db_path).expect("open sqlite");
+
+    let blocked_ip: IpAddr = "198.51.100.144".parse().expect("ip");
+    let cid = CanaryId([0xaa; 8]);
+    let tarpit_action = EnforcementAction::TarpitIp {
+        actor: ActorKey::Ip(blocked_ip),
+        ttl_secs: 900,
+    };
+    let cmd = EnforcementCommand::new(tarpit_action.clone(), Some(cid), 1, BASE_TS_MS, 900);
+    store
+        .record_trip_and_enqueue_atomic(
+            &CanaryTripRecord {
+                timestamp_ms: BASE_TS_MS,
+                actor: ActorKey::Ip(blocked_ip),
+                canary_id: cid,
+                kind: CanaryKind::Route,
+                token_hash: [0x77; 32],
+                source: "path".to_owned(),
+                action: tarpit_action.clone(),
+                shadow_mode: false,
+            },
+            &[cmd],
+            &AuditRecord {
+                timestamp_ms: BASE_TS_MS,
+                actor: ActorKey::Ip(blocked_ip),
+                actor_class: ActorClass::Scanner,
+                containment: ContainmentState::Blocked,
+                offense_count: 1,
+                canary_id: Some(cid),
+                canary_kind: Some(CanaryKind::Route),
+                action: Some(tarpit_action),
+                decision: "deny_blocked".to_owned(),
+                shadow_mode: false,
+                reason: "blocked_actor_with_tarpit_action".to_owned(),
+            },
+        )
+        .expect("record deny_blocked with TarpitIp action");
+
+    let report = build_forensic_report(
+        &store,
+        "haldir.db",
+        &default_opts(Some(db_path)),
+        BASE_TS_MS + 10_000,
+    )
+    .expect("build report");
+    assert_eq!(report.timelines.len(), 1);
+    assert_eq!(report.timelines[0].tarpit_steps, 0);
+    assert_eq!(report.summary.tarpit_requests_absorbed, 0);
+    assert_eq!(report.summary.estimated_attacker_time_wasted_secs, 0);
+
+    let _ = store.close();
+}
