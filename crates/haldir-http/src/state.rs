@@ -114,7 +114,9 @@ pub(crate) struct HttpState {
 
 pub(crate) struct RequestContext {
     pub(crate) client_ip: IpAddr,
+    pub(crate) effective_peer: IpAddr,
+    pub(crate) effective_peer_trusted: bool,
     pub(crate) trusted_peer: bool,
     pub(crate) actor_key: ActorKey,
-    pub(crate) fingerprint: [u8; 16],
+    pub(crate) fingerprint: Option<[u8; 16]>,
 }

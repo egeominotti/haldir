@@ -1,5 +1,4 @@
 use std::net::{IpAddr, Ipv4Addr};
-use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Extension, State};
@@ -79,37 +78,25 @@ async fn handle_forward_auth_check(
             tcp_peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             proxy_v2_ip: None,
         });
-    let timeout = Duration::from_millis(state.policy.inline_decision_timeout_ms);
-
-    match tokio::time::timeout(
-        timeout,
-        evaluate_check(state, peer, method, uri, headers),
-    )
-    .await
-    {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(reason)) => {
+    match evaluate_check(&state, peer, &method, &uri, &headers) {
+        Ok(resp) => resp,
+        Err(reason) => {
             metrics::counter!("haldir_inline_fail_open_total").increment(1);
             warn!(reason, "forward_auth check failed open");
-            allow_response()
-        }
-        Err(_) => {
-            metrics::counter!("haldir_inline_fail_open_total").increment(1);
-            warn!("forward_auth check timed out and failed open");
             allow_response()
         }
     }
 }
 
-async fn evaluate_check(
-    state: HttpState,
+fn evaluate_check(
+    state: &HttpState,
     peer: PeerInfo,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
 ) -> Result<Response, &'static str> {
-    let ctx = resolve_request_context(peer, method.as_str(), &headers, &state);
-    let cred_hash = extract_credential_hash(&headers);
+    let ctx = resolve_request_context(peer, method.as_str(), headers, state);
+    let cred_hash = extract_credential_hash(headers);
     let now_ms = now_unix_ms();
     let tarpit_status = parse_tarpit_status(uri.query());
 
@@ -143,14 +130,14 @@ async fn evaluate_check(
     };
     let (raw_path, query) = split_uri_path_query(raw_uri);
     let canonical = normalize_path(raw_path).map_err(|_| "invalid_path")?;
-    let scan_headers = extract_scan_headers(&headers);
+    let scan_headers = extract_scan_headers(headers);
 
     if let Some(canary_match) = state
         .canary_engine
         .scan_http_headers_and_uri(&canonical, query, &scan_headers)
     {
         return Ok(decision_from_canary(
-            &state,
+            state,
             ctx.actor_key,
             canary_match,
             tarpit_status,

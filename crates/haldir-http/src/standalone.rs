@@ -12,7 +12,9 @@ use haldir_core::{
 };
 use haldir_enforce::BanVerdict;
 
-use crate::context::{extract_credential_hash, extract_scan_headers, resolve_request_context};
+use crate::context::{
+    extract_credential_hash, extract_scan_headers, resolve_fingerprint_hex, resolve_request_context,
+};
 use crate::mcp::{
     handle_legacy_messages, handle_legacy_sse, handle_mcp_delete, handle_mcp_get, handle_mcp_post,
 };
@@ -132,11 +134,6 @@ async fn handle_standalone_fallback(
         Ok(p) => p,
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid path").into_response(),
     };
-    let accept_json = headers
-        .get("accept")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.contains("application/json"));
-    let session_id = format!("{:02x?}", ctx.fingerprint);
 
     if matches!(
         state.ban_table.check(&ctx.actor_key, cred_hash, now_ms),
@@ -152,11 +149,17 @@ async fn handle_standalone_fallback(
     {
         evaluate_and_apply(
             &state,
-            ctx.actor_key,
+            ctx.actor_key.clone(),
             Observation::CanaryTripped(canary_match.clone()),
             Some(canary_match),
         );
     }
+
+    let accept_json = headers
+        .get("accept")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.contains("application/json"));
+    let session_id = resolve_fingerprint_hex(&ctx, method.as_str(), &headers, &state);
 
     serve_tarpit_node(&state, &session_id, &canonical, accept_json)
 }

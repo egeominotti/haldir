@@ -1,19 +1,19 @@
+use std::cell::RefCell;
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Body;
 use haldir_core::canonical_ip;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
-use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
-use tower::ServiceExt;
+use tower::Service as _;
 use tracing::{debug, warn};
 
 use crate::context::is_trusted_peer;
@@ -157,6 +157,28 @@ async fn handle_connection(
     }
 }
 
+struct PeerInjectService {
+    router: RefCell<Router>,
+    fallback: Router,
+    peer_info: PeerInfo,
+}
+
+impl hyper::service::Service<hyper::Request<Incoming>> for PeerInjectService {
+    type Response = axum::response::Response;
+    type Error = Infallible;
+    type Future = axum::routing::future::RouteFuture<Infallible>;
+
+    #[inline]
+    fn call(&self, mut req: hyper::Request<Incoming>) -> Self::Future {
+        req.extensions_mut().insert(self.peer_info);
+        if let Ok(mut app) = self.router.try_borrow_mut() {
+            app.call(req)
+        } else {
+            self.fallback.clone().call(req)
+        }
+    }
+}
+
 async fn serve_http1<I>(
     io: I,
     tcp_peer: std::net::IpAddr,
@@ -166,12 +188,12 @@ async fn serve_http1<I>(
 ) where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
-    let svc = service_fn(move |mut req: hyper::Request<Incoming>| {
-        let app = router.clone();
-        req.extensions_mut().insert(peer_info);
-        let mapped = req.map(Body::new);
-        async move { app.oneshot(mapped).await }
-    });
+    let fallback = router.clone();
+    let svc = PeerInjectService {
+        router: RefCell::new(router),
+        fallback,
+        peer_info,
+    };
 
     if let Err(err) = http1::Builder::new()
         .timer(TokioTimer::new())

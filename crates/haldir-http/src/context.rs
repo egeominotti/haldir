@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 
-use axum::http::HeaderMap;
+use axum::http::header::{AUTHORIZATION, COOKIE};
+use axum::http::{HeaderMap, HeaderName};
 use haldir_core::{
     ActorKey, DeploymentMode, canonical_ip, compute_http_fingerprint, resolve_client_ip,
     resolve_ja4,
@@ -8,6 +9,10 @@ use haldir_core::{
 
 use crate::persist::sha256_bytes;
 use crate::state::{HttpState, PeerInfo, RequestContext};
+
+const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
+const SCAN_HEADERS: [HeaderName; 3] = [AUTHORIZATION, X_API_KEY, COOKIE];
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 pub(crate) fn is_trusted_peer(peer_ip: IpAddr, state: &HttpState) -> bool {
     let canon = canonical_ip(peer_ip);
@@ -24,15 +29,18 @@ pub(crate) fn resolve_request_context(
     headers: &HeaderMap,
     state: &HttpState,
 ) -> RequestContext {
-    let trusted_peer = is_trusted_peer(peer.tcp_peer, state);
-    let effective_peer = if trusted_peer {
-        peer.proxy_v2_ip
-            .map(canonical_ip)
-            .unwrap_or_else(|| canonical_ip(peer.tcp_peer))
+    let tcp_peer = canonical_ip(peer.tcp_peer);
+    let trusted_peer = is_trusted_peer(tcp_peer, state);
+    let (effective_peer, effective_peer_trusted) = if trusted_peer {
+        if let Some(pv2_ip) = peer.proxy_v2_ip {
+            let eff = canonical_ip(pv2_ip);
+            (eff, is_trusted_peer(eff, state))
+        } else {
+            (tcp_peer, true)
+        }
     } else {
-        canonical_ip(peer.tcp_peer)
+        (tcp_peer, false)
     };
-    let effective_peer_trusted = is_trusted_peer(effective_peer, state);
 
     let xff = effective_peer_trusted
         .then(|| headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()))
@@ -50,46 +58,90 @@ pub(crate) fn resolve_request_context(
         effective_peer
     };
 
-    let ua = headers.get("user-agent").and_then(|v| v.to_str().ok());
-    let ja4_raw = headers.get("x-ja4").and_then(|v| v.to_str().ok());
-    let ja4 = resolve_ja4(effective_peer, ja4_raw, &state.policy.trusted_proxies);
-    let header_names: Vec<&str> = headers.keys().map(|k| k.as_str()).collect();
-    let fingerprint = compute_http_fingerprint(method, &header_names, ua, ja4.as_deref());
-
-    let actor_key = if state.policy.nat_safe_inline_blocking
+    let (actor_key, fingerprint) = if state.policy.nat_safe_inline_blocking
         && matches!(
             state.policy.mode,
             DeploymentMode::Inline | DeploymentMode::ForwardAuth
         )
     {
-        ActorKey::Session {
-            ip: client_ip,
-            fingerprint,
-        }
+        let fp = compute_http_fingerprint_lazy(
+            effective_peer,
+            effective_peer_trusted,
+            method,
+            headers,
+            state,
+        );
+        (
+            ActorKey::Session {
+                ip: client_ip,
+                fingerprint: fp,
+            },
+            Some(fp),
+        )
     } else {
-        ActorKey::Ip(client_ip)
+        (ActorKey::Ip(client_ip), None)
     };
 
     RequestContext {
         client_ip,
+        effective_peer,
+        effective_peer_trusted,
         trusted_peer,
         actor_key,
         fingerprint,
     }
 }
 
+fn compute_http_fingerprint_lazy(
+    effective_peer: IpAddr,
+    effective_peer_trusted: bool,
+    method: &str,
+    headers: &HeaderMap,
+    state: &HttpState,
+) -> [u8; 16] {
+    let ua = headers.get("user-agent").and_then(|v| v.to_str().ok());
+    let ja4 = if effective_peer_trusted {
+        headers
+            .get("x-ja4")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| resolve_ja4(effective_peer, Some(raw), &state.policy.trusted_proxies))
+    } else {
+        None
+    };
+    let header_names: Vec<&str> = headers.keys().map(|k| k.as_str()).collect();
+    compute_http_fingerprint(method, &header_names, ua, ja4.as_deref())
+}
+
+pub(crate) fn resolve_fingerprint_hex(
+    ctx: &RequestContext,
+    method: &str,
+    headers: &HeaderMap,
+    state: &HttpState,
+) -> String {
+    let fp = ctx.fingerprint.unwrap_or_else(|| {
+        compute_http_fingerprint_lazy(
+            ctx.effective_peer,
+            ctx.effective_peer_trusted,
+            method,
+            headers,
+            state,
+        )
+    });
+    let mut out = [0u8; 32];
+    for (idx, byte) in fp.iter().enumerate() {
+        out[idx * 2] = HEX_LOWER[usize::from(byte >> 4)];
+        out[idx * 2 + 1] = HEX_LOWER[usize::from(byte & 0x0f)];
+    }
+    String::from_utf8(out.to_vec()).unwrap_or_default()
+}
+
 pub(crate) fn extract_scan_headers(headers: &HeaderMap) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for (name, value) in headers {
-        let key = name.as_str();
-        if (key.eq_ignore_ascii_case("authorization")
-            || key.eq_ignore_ascii_case("x-api-key")
-            || key.eq_ignore_ascii_case("cookie")
-            || key.eq_ignore_ascii_case("x-haldir-canary")
-            || key.eq_ignore_ascii_case("referer"))
-            && let Ok(val) = value.to_str()
-        {
-            out.push((key.to_owned(), val.to_owned()));
+    for name in &SCAN_HEADERS {
+        for value in headers.get_all(name) {
+            if let Ok(val) = value.to_str() {
+                out.push((name.as_str().to_owned(), val.to_owned()));
+            }
         }
     }
     out

@@ -1376,3 +1376,65 @@ async fn test_tarpit_stream_releases_permit_immediately_on_client_disconnect() {
 
     let _ = shutdown.send(true);
 }
+
+#[tokio::test]
+async fn test_inline_proxy_rejects_null_byte_path_with_400_without_forwarding() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&upstream_hits);
+    let upstream_app = Router::new().fallback(move || {
+        let hits = Arc::clone(&hits_clone);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            (StatusCode::OK, "upstream-reached")
+        }
+    });
+    let (upstream_addr, upstream_shutdown) = spawn_upstream(upstream_app).await;
+
+    let engine = CanaryEngine::new(test_keyring(), Vec::new());
+    let route_tok = engine.mint_stateless(
+        CanaryKind::Route,
+        CanaryId([0xD4; 8]),
+        DEFAULT_HTTP_ROUTE_SCOPE,
+    );
+
+    let mut policy = base_policy(DeploymentMode::Inline);
+    policy.http.upstream_url = Some(format!("http://{upstream_addr}"));
+    let (deps, _) = test_deps(Vec::new(), engine, None, None);
+    let (proxy_addr, _admin_addr, shutdown) =
+        spawn_haldir(HttpServerConfig::new(policy), deps).await;
+
+    // Raw TCP avoids client-side URI normalization of %00.
+    let mut raw = TcpStream::connect(proxy_addr).await.unwrap();
+    let req = format!(
+        "GET /%00/_internal/canary/{route_tok} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    );
+    raw.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = String::new();
+    raw.read_to_string(&mut resp).await.unwrap();
+    assert!(
+        resp.starts_with("HTTP/1.1 400 Bad Request"),
+        "expected 400 Bad Request for null-byte path, got: {resp}"
+    );
+    assert_eq!(
+        upstream_hits.load(Ordering::SeqCst),
+        0,
+        "null-byte path must never be forwarded to upstream"
+    );
+
+    // Benign request still passes through cleanly over inline proxy.
+    let mut ok_raw = TcpStream::connect(proxy_addr).await.unwrap();
+    ok_raw
+        .write_all(b"GET /api/ok HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut ok_resp = String::new();
+    ok_raw.read_to_string(&mut ok_resp).await.unwrap();
+    assert!(ok_resp.starts_with("HTTP/1.1 200 OK"), "got: {ok_resp}");
+    assert!(ok_resp.ends_with("upstream-reached"), "got: {ok_resp}");
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+    let _ = shutdown.send(true);
+    let _ = upstream_shutdown.send(true);
+}

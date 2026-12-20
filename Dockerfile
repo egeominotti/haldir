@@ -19,7 +19,7 @@ USER 65532:65532
 
 COPY --from=builder --chmod=0755 /build/target/release/haldir /usr/local/bin/haldir
 
-EXPOSE 8080 2222 9090
+EXPOSE 8080 2222 9090 9091
 
 ENTRYPOINT ["/usr/local/bin/haldir"]
 CMD ["run", "--config", "/etc/haldir/haldir.toml"]
