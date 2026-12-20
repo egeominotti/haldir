@@ -22,6 +22,7 @@ SYSTEMD_CONFIG="/etc/haldir/haldir.toml"
 SYSTEMD_DATA_DIR="/var/lib/haldir"
 SYSTEMD_UNIT="/etc/systemd/system/haldir.service"
 TMP_DIR=""
+TMP_DEST=""
 SCRIPT_PATH="$0"
 
 # --- Colors (TTY, NO_COLOR, TERM=dumb aware) ---
@@ -33,6 +34,7 @@ C_TITLE=""
 C_OK=""
 C_WARN=""
 C_ERR=""
+C_ERR_RESET=""
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
     ESC="$(printf '\033')"
     case "${COLORTERM:-}" in
@@ -58,21 +60,29 @@ if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
             ;;
     esac
 fi
-if [ -z "$C_ERR" ] && [ -t 2 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
+if [ -t 2 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
     ESC="$(printf '\033')"
     C_ERR="${ESC}[31m"
-    C_RESET="${ESC}[0m"
+    C_ERR_RESET="${ESC}[0m"
+else
+    C_ERR=""
+    C_ERR_RESET=""
 fi
 
 cleanup() {
+    if [ -n "$TMP_DEST" ] && [ -f "$TMP_DEST" ]; then
+        rm -f "$TMP_DEST"
+    fi
     if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
         rm -rf "$TMP_DIR"
     fi
 }
-trap cleanup EXIT INT TERM
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap cleanup EXIT
 
 die() {
-    printf '%sError:%s %s\n' "$C_ERR" "$C_RESET" "$1" >&2
+    printf '%sError:%s %s\n' "$C_ERR" "$C_ERR_RESET" "$1" >&2
     exit 1
 }
 
@@ -195,8 +205,15 @@ validate_base_url() {
         https://*)
             ALLOW_HTTP=0
             ;;
-        http://127.0.0.1|http://127.0.0.1/*|http://127.0.0.1:*|http://localhost|http://localhost/*|http://localhost:*)
-            ALLOW_HTTP=1
+        http://*@*)
+            die "insecure or unsupported HALDIR_DOWNLOAD_BASE '$DOWNLOAD_BASE' (userinfo in http:// URL is forbidden)"
+            ;;
+        http://*)
+            if printf '%s\n' "$DOWNLOAD_BASE" | grep -Eq '^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/.*)?$'; then
+                ALLOW_HTTP=1
+            else
+                die "insecure or unsupported HALDIR_DOWNLOAD_BASE '$DOWNLOAD_BASE' (use https://, or http://127.0.0.1/localhost for local tests)"
+            fi
             ;;
         *)
             die "insecure or unsupported HALDIR_DOWNLOAD_BASE '$DOWNLOAD_BASE' (use https://, or http://127.0.0.1/localhost for local tests)"
@@ -248,11 +265,14 @@ detect_platform() {
                 *) die "unsupported Linux architecture '$arch'" ;;
             esac
             is_musl=0
+            ldd_out="$(ldd --version 2>&1 || true)"
             if [ -f /etc/alpine-release ]; then
                 is_musl=1
-            elif (ldd --version 2>&1 || true) | grep -qi musl; then
+            elif printf '%s\n' "$ldd_out" | grep -qi musl; then
                 is_musl=1
-            else
+            elif printf '%s\n' "$ldd_out" | grep -Eqi 'glibc|gnu libc'; then
+                is_musl=0
+            elif ! ls /lib64/ld-linux-*.so.* /lib/ld-linux-*.so.* /lib/*/ld-linux-*.so.* >/dev/null 2>&1; then
                 for musl_ld in /lib/ld-musl-*.so.1; do
                     if [ -e "$musl_ld" ]; then
                         is_musl=1
@@ -381,7 +401,8 @@ verify_tar_entries() {
 
     while IFS= read -r line; do
         case "$line" in
-            l*|h*) die "refusing archive containing symlink or hardlink entry" ;;
+            -*) ;;
+            *) die "refusing archive containing non-regular entry" ;;
         esac
     done < "$verbose_file"
 
@@ -602,19 +623,21 @@ atomic_install_with_rollback() {
         die "pre-install smoke check failed: staged binary returned non-zero for --version"
     fi
     mkdir -p "$BIN_DIR"
-    tmp_dest="$(mktemp "${BIN_DIR%/}/.haldir.tmp.XXXXXX")"
-    cp "$staged_bin" "$tmp_dest"
-    chmod 0755 "$tmp_dest"
+    TMP_DEST="$(mktemp "${BIN_DIR%/}/.haldir.tmp.XXXXXX")"
+    cp "$staged_bin" "$TMP_DEST"
+    chmod 0755 "$TMP_DEST"
 
     had_prev=0
     if [ -f "$TARGET_BIN" ]; then
         cp -p "$TARGET_BIN" "$PREV_BIN"
         had_prev=1
     fi
-    if ! mv "$tmp_dest" "$TARGET_BIN"; then
-        rm -f "$tmp_dest"
+    if ! mv "$TMP_DEST" "$TARGET_BIN"; then
+        rm -f "$TMP_DEST"
+        TMP_DEST=""
         die "failed to move binary into '$TARGET_BIN'"
     fi
+    TMP_DEST=""
     if ! post_ver="$("$TARGET_BIN" --version 2>/dev/null)"; then
         if [ "$had_prev" -eq 1 ] && [ -f "$PREV_BIN" ]; then
             mv -f "$PREV_BIN" "$TARGET_BIN"
@@ -724,12 +747,10 @@ main() {
         need_binary=1
         if [ "$FORCE" -eq 0 ] && [ -x "$TARGET_BIN" ]; then
             current_ver="$("$TARGET_BIN" --version 2>/dev/null || true)"
-            case "$current_ver" in
-                *"$VER_NO_V"*)
-                    need_binary=0
-                    step "Installed" "Already up to date ($current_ver)"
-                    ;;
-            esac
+            if [ "$current_ver" = "haldir ${VER_NO_V}" ]; then
+                need_binary=0
+                step "Installed" "Already up to date ($current_ver)"
+            fi
         fi
 
         if [ "$need_binary" -eq 1 ]; then

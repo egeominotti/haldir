@@ -70,14 +70,21 @@ for key in 'NoNewPrivileges=true' 'ProtectSystem=strict' 'ReadWritePaths=/var/li
 done
 pass "--help, --dry-run, and --dry-run --systemd hardening keys"
 
-# 4. Reject invalid --version and insecure non-loopback HTTP base URL.
+# 4. Reject invalid --version and insecure/spoofed HTTP base URLs.
 if "${INSTALL_SH}" --dry-run --version '../evil' >/dev/null 2>&1; then
     fail "expected invalid --version '../evil' to fail"
 fi
-if HALDIR_DOWNLOAD_BASE="http://example.com" "${INSTALL_SH}" --dry-run >/dev/null 2>&1; then
-    fail "expected insecure HALDIR_DOWNLOAD_BASE=http://example.com to fail"
-fi
-pass "rejected invalid --version and insecure non-loopback HTTP URL"
+for bad_url in \
+    'http://example.com' \
+    'http://127.0.0.1:80@evil.com' \
+    'http://localhost:80@evil.com' \
+    'http://127.0.0.1.evil.com'
+do
+    if HALDIR_DOWNLOAD_BASE="${bad_url}" "${INSTALL_SH}" --dry-run >/dev/null 2>&1; then
+        fail "expected insecure HALDIR_DOWNLOAD_BASE='${bad_url}' to fail"
+    fi
+done
+pass "rejected invalid --version and insecure/userinfo HTTP URLs"
 
 # 5. Build real loopback HTTP server serving release archives, SHA256SUMS, and /releases/latest 302.
 WWW="${TMP_ROOT}/www"
@@ -122,13 +129,9 @@ with tarfile.open(archive_path, "w:gz") as tf:
         sym.linkname = "/etc/passwd"
         tf.addfile(sym)
     elif mode == "hardlink":
-        real = tarfile.TarInfo(name=bin_name)
-        real.mode = 0o755
-        real.size = 4
-        tf.addfile(real, io.BytesIO(b"test"))
-        lnk = tarfile.TarInfo(name="extra")
+        lnk = tarfile.TarInfo(name=bin_name)
         lnk.type = tarfile.LNKTYPE
-        lnk.linkname = bin_name
+        lnk.linkname = "haldir"
         tf.addfile(lnk)
     elif mode == "extra":
         for name in (bin_name, "README.txt"):
@@ -226,17 +229,40 @@ pass "loopback latest 302 redirect and --no-modify-path"
 
 # 7. Reject bad archives: tampered SHA256SUMS, traversal (260+ entries), symlink, hardlink, extra file.
 for bad_mode in badsum traversal symlink hardlink extra; do
-    make_fake_release "${REL_DIR}" "${bad_mode}"
     if [[ "${bad_mode}" == "badsum" ]]; then
-        # Reuse valid archive with wrong digest.
         make_fake_release "${REL_DIR}" "good"
         printf '%064d  %s\n' 0 "${ARCHIVE_NAME}" > "${REL_DIR}/SHA256SUMS"
+        expect_msg="SHA-256 mismatch"
+    elif [[ "${bad_mode}" == "traversal" ]]; then
+        make_fake_release "${REL_DIR}" "traversal"
+        expect_msg="parent traversal"
+    elif [[ "${bad_mode}" == "symlink" || "${bad_mode}" == "hardlink" ]]; then
+        make_fake_release "${REL_DIR}" "${bad_mode}"
+        expect_msg="non-regular entry"
+    else
+        make_fake_release "${REL_DIR}" "extra"
+        expect_msg="unexpected entry"
     fi
     if HALDIR_DOWNLOAD_BASE="${BASE_URL}" "${INSTALL_SH}" --version 0.1.0 --force --no-modify-path --bin-dir "${TMP_ROOT}/bad-${bad_mode}" >/dev/null 2>"${TMP_ROOT}/${bad_mode}.err"; then
         fail "expected archive mode '${bad_mode}' to be rejected"
     fi
-    pass "rejected '${bad_mode}' archive ($(head -n 1 "${TMP_ROOT}/${bad_mode}.err"))"
+    err_line="$(head -n 1 "${TMP_ROOT}/${bad_mode}.err")"
+    printf '%s\n' "${err_line}" | grep -qF "${expect_msg}" || fail "mode '${bad_mode}' gave unexpected error: ${err_line}"
+    pass "rejected '${bad_mode}' archive (${err_line})"
 done
+
+# 7b. Exact version check: 'haldir 0.1.0-beta.1' must NOT match requested '0.1.0'.
+make_fake_release "${REL_DIR}" "good"
+EXACT_BIN_DIR="${TMP_ROOT}/exact-bin"
+mkdir -p "${EXACT_BIN_DIR}"
+printf '#!/bin/sh\necho "haldir 0.1.0-beta.1"\n' > "${EXACT_BIN_DIR}/haldir"
+chmod 0755 "${EXACT_BIN_DIR}/haldir"
+out_exact="$(HALDIR_DOWNLOAD_BASE="${BASE_URL}" "${INSTALL_SH}" --version 0.1.0 --no-modify-path --bin-dir "${EXACT_BIN_DIR}")"
+if printf '%s\n' "${out_exact}" | grep -q "Already up to date"; then
+    fail "substring match falsely treated 'haldir 0.1.0-beta.1' as up to date for 0.1.0"
+fi
+[[ "$("${EXACT_BIN_DIR}/haldir" --version)" == "haldir 0.1.0" ]] || fail "expected upgrade from 0.1.0-beta.1 to 0.1.0"
+pass "exact version check upgraded 0.1.0-beta.1 -> 0.1.0"
 
 # 8. Atomic rollback / protection: broken upgrade leaves original working binary untouched.
 make_fake_release "${REL_DIR}" "broken"

@@ -33,6 +33,9 @@ jobs:
           - artifact: haldir-linux-x64-musl
             os: ubuntu-latest
             target: x86_64-unknown-linux-musl
+          - artifact: haldir-linux-arm64-musl
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v4
 
