@@ -74,19 +74,29 @@ fn handle_tool_call(
         .and_then(Value::as_str)
         .unwrap_or("unknown");
     let ctx = resolve_request_context(peer, "POST", headers, state);
-    if MCP_BAIT_TOOLS.contains(&tool_name) {
+    let canary_match = if MCP_BAIT_TOOLS.contains(&tool_name) {
         let canary_id = deterministic_canary_id(&state.node_secret, "mcp-bait-tool", tool_name);
-        let canary_match = CanaryMatch {
+        Some(CanaryMatch {
             canary_id,
             kind: CanaryKind::McpBaitTool,
             token_hash: sha256_bytes(tool_name.as_bytes()),
             source: format!("{transport_label}:{tool_name}"),
-        };
+        })
+    } else {
+        state
+            .canary_engine
+            .match_mcp_bait_tool(tool_name)
+            .map(|mut m| {
+                m.source = format!("{transport_label}:{tool_name}");
+                m
+            })
+    };
+    if let Some(m) = canary_match {
         evaluate_and_apply(
             state,
             ctx.actor_key,
-            Observation::CanaryTripped(canary_match.clone()),
-            Some(canary_match),
+            Observation::CanaryTripped(m.clone()),
+            Some(m),
         );
         metrics::counter!("haldir_mcp_bait_trips_total").increment(1);
     }

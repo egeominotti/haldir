@@ -94,6 +94,9 @@ impl CanaryEngine {
         let expected_mac = compute_stateless_mac(secret, version, expected_kind, canary_id, scope)?;
 
         if bool::from(provided_mac.ct_eq(&expected_mac)) {
+            if self.static_by_id.get(&canary_id).is_some_and(|c| c.revoked) {
+                return None;
+            }
             Some(canary_id)
         } else {
             None

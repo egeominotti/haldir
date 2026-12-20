@@ -12,10 +12,11 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use haldir_cli::{HaldirRuntime, LoadedSecrets, RuntimeOptions};
+use haldir_cli::{CliError, HaldirRuntime, LoadedSecrets, RuntimeOptions, load_secrets_for_config};
 use haldir_core::{
-    ActorKey, CanaryEngine, CanaryId, CanaryKind, DEFAULT_HTTP_SEMANTIC_SCOPE, DeploymentMode,
-    EnforcementAction, EnforcementCommand, HaldirConfig, KeyRing,
+    ActorClass, ActorKey, CanaryEngine, CanaryId, CanaryKind, DEFAULT_HTTP_SEMANTIC_SCOPE,
+    DeploymentMode, EnforcementAction, EnforcementCommand, HaldirConfig, KeyRing, RegisteredCanary,
+    normalize_path,
 };
 use haldir_enforce::{
     BanVerdict, HEADER_IDEMPOTENCY_KEY, HEADER_SIGNATURE_256, HEADER_SIGNATURE_ML_DSA_65,
@@ -394,6 +395,69 @@ fn test_e2e_cli_init_validate_config_and_canary_lifecycle() {
     );
     let _ = store2.close();
 
+    // Stateless bearer and route canaries must stop verifying once revoked via CLI.
+    let gen_bearer = Command::new(bin)
+        .args(["canary", "generate", "--kind", "bearer", "--config"])
+        .arg(&cfg_path)
+        .output()
+        .expect("generate bearer canary");
+    assert!(gen_bearer.status.success());
+    let bearer_json: Value = serde_json::from_slice(&gen_bearer.stdout).expect("bearer json");
+    let bearer_id = bearer_json["id_hex"].as_str().expect("bearer id_hex");
+    let bearer_tok = bearer_json["token"].as_str().expect("bearer token");
+
+    let gen_route = Command::new(bin)
+        .args(["canary", "generate", "--kind", "route", "--config"])
+        .arg(&cfg_path)
+        .output()
+        .expect("generate route canary");
+    assert!(gen_route.status.success());
+    let route_json: Value = serde_json::from_slice(&gen_route.stdout).expect("route json");
+    let route_id = route_json["id_hex"].as_str().expect("route id_hex");
+    let route_tok = route_json["token"].as_str().expect("route token");
+
+    let cfg_loaded = HaldirConfig::from_toml(
+        &std::fs::read_to_string(&cfg_path).expect("read generated config"),
+    )
+    .expect("parse generated config");
+    let (keyring, _) =
+        haldir_cli::load_keyring_for_config(&cfg_loaded).expect("load generated keyring");
+    let db_check = SqliteStore::open(&data_dir.join("haldir.db")).expect("open sqlite check");
+    let before_eng = CanaryEngine::new(
+        keyring.clone(),
+        db_check.load_all_canaries().expect("load all before revoke"),
+    );
+    let root = normalize_path("/").expect("root path");
+    let bearer_hdr = vec![("authorization".to_owned(), format!("Bearer {bearer_tok}"))];
+    assert!(before_eng.scan_http_headers_and_uri(&root, None, &bearer_hdr).is_some());
+    let route_path = normalize_path(route_tok).expect("route path");
+    assert!(before_eng.scan_http_headers_and_uri(&route_path, None, &[]).is_some());
+    let _ = db_check.close();
+
+    for id in [bearer_id, route_id] {
+        let rev = Command::new(bin)
+            .args(["canary", "revoke", "--id", id, "--config"])
+            .arg(&cfg_path)
+            .output()
+            .expect("revoke stateless canary");
+        assert!(rev.status.success(), "revoke {id} failed");
+    }
+
+    let db_after = SqliteStore::open(&data_dir.join("haldir.db")).expect("reopen sqlite after");
+    let after_eng = CanaryEngine::new(
+        keyring,
+        db_after.load_all_canaries().expect("load all after revoke"),
+    );
+    assert!(
+        after_eng.scan_http_headers_and_uri(&root, None, &bearer_hdr).is_none(),
+        "revoked stateless bearer canary must no longer verify"
+    );
+    assert!(
+        after_eng.scan_http_headers_and_uri(&route_path, None, &[]).is_none(),
+        "revoked stateless route canary must no longer verify"
+    );
+    let _ = db_after.close();
+
     let sim_out = Command::new(bin)
         .args(["sim", "--seeds", "5", "--ticks", "200"])
         .output()
@@ -490,7 +554,23 @@ async fn test_e2e_full_attack_chain_ai_human_tetragon_and_restart() {
     standalone_cfg.http.admin_listen_addr = "127.0.0.1:0".to_owned();
     standalone_cfg.http.allowed_origin = "http://127.0.0.1".to_owned();
     standalone_cfg.ssh.enabled = false;
-    standalone_cfg.storage.sqlite_path = dir.path().join("standalone.db").to_string_lossy().into_owned();
+    let standalone_db_path = dir.path().join("standalone.db");
+    let custom_mcp_tool = "haldir_tool_custom01".to_owned();
+    let seed_store = SqliteStore::open(&standalone_db_path).expect("open standalone seed db");
+    seed_store
+        .save_canary(&RegisteredCanary {
+            id: CanaryId([0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x01]),
+            kind: CanaryKind::McpBaitTool,
+            token: custom_mcp_tool.clone(),
+            secret: None,
+            scope: "mcp:tool".to_owned(),
+            revoked: false,
+            created_at_ms: now_ms(),
+        })
+        .expect("seed custom mcp bait tool");
+    let _ = seed_store.close();
+
+    standalone_cfg.storage.sqlite_path = standalone_db_path.to_string_lossy().into_owned();
     standalone_cfg.enforce.webhook_url = Some(format!("http://{webhook_addr}/webhook"));
     standalone_cfg.enforce.outbox_initial_backoff_ms = 50;
     standalone_cfg.enforce.outbox_max_backoff_ms = 200;
@@ -521,7 +601,7 @@ async fn test_e2e_full_attack_chain_ai_human_tetragon_and_restart() {
     assert_eq!(benign.status(), StatusCode::OK);
     assert_eq!(benign.text().await.expect("benign body"), "real-upstream-ok");
 
-    // 2a. AI agent trips semantic canary on inline proxy.
+    // 2a. AI agent trips semantic canary on inline proxy -> AiAgent + follow-up tarpit.
     let temp_engine = CanaryEngine::new(KeyRing::new(1, CANARY_SECRET, Vec::new()), Vec::new());
     let sem_token = temp_engine.mint_stateless(
         CanaryKind::SemanticNonce,
@@ -534,8 +614,43 @@ async fn test_e2e_full_attack_chain_ai_human_tetragon_and_restart() {
         .send()
         .await
         .expect("semantic canary hit");
+    let ai_inline_actor = ActorKey::Ip(Ipv4Addr::new(198, 51, 100, 44).into());
+    let mut ai_followup = client
+        .get(format!("http://{http_addr}/api/health"))
+        .header("X-Forwarded-For", "198.51.100.44")
+        .send()
+        .await
+        .expect("ai follow-up tarpit request");
+    let first_chunk = ai_followup
+        .chunk()
+        .await
+        .expect("ai follow-up tarpit chunk")
+        .expect("non-empty tarpit chunk");
+    let ai_followup_body = String::from_utf8_lossy(&first_chunk);
+    assert!(!ai_followup_body.is_empty(), "expected streamed tarpit content");
+    assert_ne!(
+        ai_followup_body.as_ref(),
+        "real-upstream-ok",
+        "AI agent follow-up request must be diverted to tarpit, not upstream"
+    );
+    drop(ai_followup);
+    assert_eq!(
+        rt1.ban_table().check(&ai_inline_actor, None, now_ms()),
+        BanVerdict::Tarpit
+    );
+    wait_until("inline AI audit recorded", Duration::from_secs(3), || {
+        rt1.store()
+            .list_audit_events(50)
+            .map(|events| {
+                events.iter().any(|ev| {
+                    ev.actor == ai_inline_actor && ev.actor_class == ActorClass::AiAgent
+                })
+            })
+            .unwrap_or(false)
+    })
+    .await;
 
-    // 2b. Standalone MCP bait tool + VLM SVG trap.
+    // 2b. Standalone default + generated MCP bait tool + VLM SVG trap.
     let mcp_resp = client
         .post(format!("http://{standalone_addr}/mcp"))
         .header("X-Forwarded-For", "198.51.100.45")
@@ -549,6 +664,26 @@ async fn test_e2e_full_attack_chain_ai_human_tetragon_and_restart() {
         .await
         .expect("mcp bait call");
     assert_eq!(mcp_resp.status(), StatusCode::OK);
+
+    let custom_mcp_resp = client
+        .post(format!("http://{standalone_addr}/mcp"))
+        .header("X-Forwarded-For", "198.51.100.47")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": custom_mcp_tool, "arguments": {} }
+        }))
+        .send()
+        .await
+        .expect("custom mcp bait call");
+    assert_eq!(custom_mcp_resp.status(), StatusCode::OK);
+    let custom_mcp_actor = ActorKey::Ip(Ipv4Addr::new(198, 51, 100, 47).into());
+    assert_eq!(
+        rt_standalone.ban_table().check(&custom_mcp_actor, None, now_ms()),
+        BanVerdict::Drop,
+        "generated --kind mcp-tool canary must trigger live on MCP tools/call"
+    );
 
     let vlm_html = client
         .get(format!("http://{standalone_addr}/_internal/verify"))
@@ -567,6 +702,23 @@ async fn test_e2e_full_attack_chain_ai_human_tetragon_and_restart() {
         .send()
         .await
         .expect("vlm post");
+    let vlm_actor = ActorKey::Ip(Ipv4Addr::new(198, 51, 100, 46).into());
+    assert_eq!(
+        rt_standalone.ban_table().check(&vlm_actor, None, now_ms()),
+        BanVerdict::Tarpit
+    );
+    wait_until("VLM AI audit recorded", Duration::from_secs(3), || {
+        rt_standalone
+            .store()
+            .list_audit_events(50)
+            .map(|events| {
+                events.iter().any(|ev| {
+                    ev.actor == vlm_actor && ev.actor_class == ActorClass::AiAgent
+                })
+            })
+            .unwrap_or(false)
+    })
+    .await;
 
     // 3. SSH attacker mutates VFS, reads .env, exercises LLM shell sim, and another IP trips AKIA canary.
     let mut ssh1 = connect_ssh_with_proxy_v2(ssh_addr, Ipv4Addr::new(198, 51, 100, 55)).await;
@@ -823,4 +975,66 @@ async fn test_revoked_env_canaries_stay_revoked_across_restart() {
         "revoked standalone/SSH .env canaries must stay revoked across restart"
     );
     rt2.shutdown().await.expect("shutdown rt2");
+}
+
+#[test]
+fn test_incomplete_ml_dsa_keypair_fails_closed() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("haldir.db");
+    let node_key = dir.path().join("haldir-node.key");
+    std::fs::write(&node_key, "01".repeat(32)).expect("write node key");
+
+    let mut cfg = HaldirConfig::default();
+    cfg.storage.sqlite_path = db_path.to_string_lossy().into_owned();
+    cfg.canary.secret_env = "HALDIR_TEST_UNSET_SECRET_XYZ".to_owned();
+    cfg.canary.ingest_secret_env = "HALDIR_TEST_UNSET_INGEST_XYZ".to_owned();
+
+    let pk_path = dir.path().join("haldir-mldsa65.pk");
+    let sk_path = dir.path().join("haldir-mldsa65.sk");
+
+    std::fs::write(&pk_path, vec![0u8; 1952]).expect("write pk only");
+    assert!(matches!(
+        load_secrets_for_config(&cfg),
+        Err(CliError::Secret(_))
+    ));
+
+    std::fs::remove_file(&pk_path).expect("remove pk");
+    std::fs::write(&sk_path, vec![0u8; 4032]).expect("write sk only");
+    assert!(matches!(
+        load_secrets_for_config(&cfg),
+        Err(CliError::Secret(_))
+    ));
+}
+
+#[tokio::test]
+async fn test_partial_bind_failure_releases_http_listener_cleanly() {
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("occupy port");
+    let occupied_addr = occupied.local_addr().expect("occupied addr");
+
+    let dir = TempDir::new().expect("tempdir");
+    let mut cfg = HaldirConfig {
+        mode: DeploymentMode::Standalone,
+        shadow_mode: false,
+        ..HaldirConfig::default()
+    };
+    cfg.http.enabled = true;
+    cfg.http.listen_addr = "127.0.0.1:0".to_owned();
+    cfg.http.admin_listen_addr = "127.0.0.1:0".to_owned();
+    cfg.ssh.enabled = true;
+    cfg.ssh.listen_addr = occupied_addr.to_string();
+    cfg.ssh.host_key_path = dir.path().join("host_key").to_string_lossy().into_owned();
+    cfg.storage.sqlite_path = dir.path().join("bind_fail.db").to_string_lossy().into_owned();
+
+    let pq_kp = Arc::new(PqSigningKeyPair::generate().expect("keygen"));
+    let res = HaldirRuntime::start(
+        cfg,
+        make_secrets(pq_kp),
+        RuntimeOptions {
+            quiet: true,
+            install_metrics: false,
+        },
+    )
+    .await;
+    assert!(matches!(res, Err(CliError::Ssh(_))));
+    drop(occupied);
 }

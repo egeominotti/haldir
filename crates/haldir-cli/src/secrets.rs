@@ -256,10 +256,24 @@ fn load_ml_dsa_keypair(data_dir: &Path) -> Result<Option<Arc<PqSigningKeyPair>>,
         (None, None) => {
             let pk = data_dir.join(ML_DSA_PK_FILENAME);
             let sk = data_dir.join(ML_DSA_SK_FILENAME);
-            if !pk.exists() || !sk.exists() {
-                return Ok(None);
+            match (pk.exists(), sk.exists()) {
+                (true, true) => (pk, sk),
+                (false, false) => return Ok(None),
+                (true, false) => {
+                    return Err(CliError::Secret(format!(
+                        "incomplete ML-DSA-65 keypair: found `{}` but missing `{}`",
+                        pk.display(),
+                        sk.display()
+                    )));
+                }
+                (false, true) => {
+                    return Err(CliError::Secret(format!(
+                        "incomplete ML-DSA-65 keypair: found `{}` but missing `{}`",
+                        sk.display(),
+                        pk.display()
+                    )));
+                }
             }
-            (pk, sk)
         }
         _ => {
             return Err(CliError::Secret(format!(

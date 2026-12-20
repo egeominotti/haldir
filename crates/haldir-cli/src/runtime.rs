@@ -113,13 +113,7 @@ impl HaldirRuntime {
             cfg.enforce.outbox_initial_backoff_ms.clamp(25, 250),
         );
 
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let mut tasks = Vec::new();
-        let mut http_addr = None;
-        let mut admin_addr = None;
-        let mut ssh_addr = None;
-
-        if cfg.http.enabled {
+        let http_server = if cfg.http.enabled {
             let deps = HttpDeps {
                 ban_table: Arc::clone(&ban_table),
                 canary_engine: Arc::clone(&canary_engine),
@@ -129,9 +123,31 @@ impl HaldirRuntime {
                 node_secret: secrets.node_secret,
                 metrics_renderer,
             };
-            let server = HaldirHttpServer::bind(HttpServerConfig::new(cfg.clone()), deps)?;
-            http_addr = Some(server.local_addr());
-            admin_addr = Some(server.admin_addr());
+            Some(HaldirHttpServer::bind(HttpServerConfig::new(cfg.clone()), deps)?)
+        } else {
+            None
+        };
+
+        let ssh_server = if cfg.ssh.enabled {
+            let deps = SshDeps {
+                ban_table: Arc::clone(&ban_table),
+                canary_engine: Arc::clone(&canary_engine),
+                store: Some(store.clone()),
+                llm,
+                node_secret: secrets.node_secret,
+            };
+            Some(HaldirSshServer::bind(SshServerConfig::new(cfg.clone()), deps)?)
+        } else {
+            None
+        };
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut tasks = Vec::new();
+        let http_addr = http_server.as_ref().map(HaldirHttpServer::local_addr);
+        let admin_addr = http_server.as_ref().map(HaldirHttpServer::admin_addr);
+        let ssh_addr = ssh_server.as_ref().map(HaldirSshServer::local_addr);
+
+        if let Some(server) = http_server {
             let rx = shutdown_rx.clone();
             tasks.push(tokio::spawn(async move {
                 if let Err(err) = server.serve(rx).await {
@@ -140,16 +156,7 @@ impl HaldirRuntime {
             }));
         }
 
-        if cfg.ssh.enabled {
-            let deps = SshDeps {
-                ban_table: Arc::clone(&ban_table),
-                canary_engine: Arc::clone(&canary_engine),
-                store: Some(store.clone()),
-                llm,
-                node_secret: secrets.node_secret,
-            };
-            let server = HaldirSshServer::bind(SshServerConfig::new(cfg.clone()), deps)?;
-            ssh_addr = Some(server.local_addr());
+        if let Some(server) = ssh_server {
             let rx = shutdown_rx.clone();
             tasks.push(tokio::spawn(async move {
                 if let Err(err) = server.serve(rx).await {

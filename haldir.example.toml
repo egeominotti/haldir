@@ -1,7 +1,8 @@
 # Haldir example configuration
 # Validate with: haldir validate-config --config haldir.example.toml
-# Secrets are NEVER stored in TOML; configure *_env (or companion *_ENV_FILE) variables
-# or run `haldir init` to generate mode-0600 key files inside your data directory.
+# Secrets are NEVER stored in TOML; configure *_env or {VAR}_FILE (e.g., HALDIR_CANARY_SECRET_FILE)
+# variables, or run `haldir init` to generate mode-0600 key files inside your data directory.
+# Note: llm.tier{1,2}_api_key_env are read directly from the named environment variables.
 
 # Deployment mode: "standalone" | "inline" | "forward_auth"
 mode = "standalone"

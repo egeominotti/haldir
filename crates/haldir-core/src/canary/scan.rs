@@ -103,6 +103,15 @@ impl CanaryEngine {
         self.match_static(CanaryKind::SshPubKey, candidate, "ssh_pubkey")
     }
 
+    /// Matches an MCP tool name against active static `McpBaitTool` canaries in constant time.
+    pub fn match_mcp_bait_tool(&self, tool_name: &str) -> Option<CanaryMatch> {
+        let candidate = tool_name.trim();
+        if candidate.is_empty() {
+            return None;
+        }
+        self.match_static(CanaryKind::McpBaitTool, candidate, "mcp_bait_tool")
+    }
+
     fn scan_path_segment(
         &self,
         segment: &str,
