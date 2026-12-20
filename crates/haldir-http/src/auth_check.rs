@@ -22,10 +22,11 @@ pub(crate) const HEADER_DECISION: &str = "x-haldir-decision";
 pub(crate) const HEADER_ACTION: &str = "x-haldir-action";
 const CHECK_PREFIX: &str = "/_haldir/check";
 
-/// Builds the internal admin/sidecar router (`/_haldir/check`, `/_haldir/check/{*suffix}`, `/_haldir/ingest/canary-trip`, `/metrics`).
+/// Builds the internal admin/sidecar router (`/_haldir/check`, `/_haldir/check/`, `/_haldir/check/{*suffix}`, `/_haldir/ingest/canary-trip`, `/metrics`).
 pub(crate) fn build_admin_router(state: HttpState) -> Router {
     Router::new()
         .route(CHECK_PREFIX, any(handle_forward_auth_check))
+        .route("/_haldir/check/", any(handle_forward_auth_check))
         .route("/_haldir/check/{*suffix}", any(handle_forward_auth_check))
         .route("/_haldir/ingest/canary-trip", post(handle_ingest_canary_trip))
         .route("/metrics", get(handle_metrics))

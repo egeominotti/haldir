@@ -380,6 +380,37 @@ async fn test_forward_auth_check_allow_block_tarpit_and_spoof_rejection() {
         BanVerdict::Drop
     );
 
+    // 3d. Envoy ext_authz root path (/_haldir/check/ with trailing slash, empty matchit wildcard).
+    let envoy_root_allow = client
+        .get(format!("http://{admin_addr}/_haldir/check/"))
+        .header("X-Forwarded-For", "203.0.113.6")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(envoy_root_allow.status(), StatusCode::OK);
+    assert_eq!(
+        envoy_root_allow.headers().get("x-haldir-decision").unwrap(),
+        "allow"
+    );
+
+    let bearer_canary = CanaryEngine::new(test_keyring(), Vec::new()).mint_stateless(
+        CanaryKind::BearerToken,
+        CanaryId([0xCC; 8]),
+        haldir_core::DEFAULT_HTTP_BEARER_SCOPE,
+    );
+    let envoy_root_block = client
+        .get(format!("http://{admin_addr}/_haldir/check/"))
+        .header("X-Forwarded-For", "198.51.100.34")
+        .header("Authorization", format!("Bearer {bearer_canary}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(envoy_root_block.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        envoy_root_block.headers().get("x-haldir-decision").unwrap(),
+        "block"
+    );
+
     // 4. Spoofed X-Forwarded-For from untrusted peer is ignored!
     let mut untrusted_policy = base_policy(DeploymentMode::ForwardAuth);
     untrusted_policy.trusted_proxies = vec!["10.99.0.1/32".parse::<IpNet>().unwrap()];
