@@ -3,7 +3,7 @@ use base64::engine::general_purpose::STANDARD_NO_PAD;
 use clap::ValueEnum;
 use haldir_core::{
     CanaryEngine, CanaryId, CanaryKind, DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_BEARER_SCOPE,
-    DEFAULT_HTTP_ROUTE_SCOPE, DEFAULT_HTTP_SEMANTIC_SCOPE, KeyRing, RegisteredCanary,
+    DEFAULT_HTTP_ROUTE_SCOPE, DEFAULT_HTTP_SEMANTIC_SCOPE, KeyRing, MazeTemplate, RegisteredCanary,
     normalize_path,
 };
 
@@ -46,6 +46,17 @@ impl InitProfile {
             Self::Api => "# Profile: api (API/GraphQL/Swagger/pprof routes, bearer/API-key, AWS)",
             Self::Mcp => "# Profile: mcp (AI/MCP bait tools in SQLite + route/semantic/AWS canaries)",
             Self::K8s => "# Profile: k8s (Kubernetes secret/token/etcd routes, AWS, SSH canary)",
+        }
+    }
+
+    /// Returns the default vertical zero-LLM maze template matched to this profile.
+    pub const fn default_maze_template(self) -> MazeTemplate {
+        match self {
+            Self::Default => MazeTemplate::Enterprise,
+            Self::Wordpress => MazeTemplate::Wordpress,
+            Self::Api => MazeTemplate::OpenApi,
+            Self::Mcp => MazeTemplate::Graphql,
+            Self::K8s => MazeTemplate::Admin,
         }
     }
 }

@@ -41,6 +41,8 @@ tarpit_max_body_bytes = 32768
 tarpit_idle_timeout_secs = 30
 inject_web_canaries = false
 # exploit_traps = false  # Opt-in high-confidence SSRF/JNDI/Shellshock/SQLi canary traps
+# Zero-LLM vertical maze template: "enterprise" | "wordpress" | "openapi" | "graphql" | "admin"
+maze_template = "enterprise"
 allowed_origin = "http://127.0.0.1:8080"
 # Optional native PQ-TLS 1.3 (tokio-rustls + aws-lc-rs, X25519MLKEM768 preferred by default)
 # on http.listen_addr. Set BOTH PEM paths together; setting only one or an invalid PEM fails closed.

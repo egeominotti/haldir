@@ -2,6 +2,8 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::tarpit::MazeTemplate;
+
 use super::ConfigError;
 
 /// HTTP/API/MCP and universal proxy check configuration (`[http]`).
@@ -20,6 +22,7 @@ pub struct HttpConfig {
     pub tarpit_idle_timeout_secs: u64,
     pub inject_web_canaries: bool,
     pub exploit_traps: bool,
+    pub maze_template: MazeTemplate,
     pub allowed_origin: String,
     pub tls_cert_path: Option<String>,
     pub tls_key_path: Option<String>,
@@ -40,6 +43,7 @@ impl Default for HttpConfig {
             tarpit_idle_timeout_secs: 30,
             inject_web_canaries: false,
             exploit_traps: false,
+            maze_template: MazeTemplate::Enterprise,
             allowed_origin: "http://127.0.0.1:8080".to_owned(),
             tls_cert_path: None,
             tls_key_path: None,

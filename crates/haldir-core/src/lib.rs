@@ -38,8 +38,8 @@ pub use policy::{
 pub use proxy_v2::{ProxyV2Error, ProxyV2Parse, parse_proxy_v2_header};
 pub use router::{LlmTier, ReservationId, RouterLimits, RouterState, try_allocate_budget};
 pub use tarpit::{
-    CognitiveTarpit, PassiveDirectiveKind, PassiveOnlySanitizer, SafeDeceptionPayload,
-    SanitizerViolation, TarpitResponse,
+    CognitiveTarpit, MazeTemplate, PassiveDirectiveKind, PassiveOnlySanitizer,
+    SafeDeceptionPayload, SanitizerViolation, TarpitResponse,
 };
 pub use vfs::{
     BuiltinResult, MAX_VFS_FILE_BYTES, MAX_VFS_INODES, MAX_VFS_OVERLAY_BYTES, MAX_VFS_PATH_DEPTH,
