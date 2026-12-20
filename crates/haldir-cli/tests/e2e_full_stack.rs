@@ -1,0 +1,826 @@
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use haldir_cli::{HaldirRuntime, LoadedSecrets, RuntimeOptions};
+use haldir_core::{
+    ActorKey, CanaryEngine, CanaryId, CanaryKind, DEFAULT_HTTP_SEMANTIC_SCOPE, DeploymentMode,
+    EnforcementAction, EnforcementCommand, HaldirConfig, KeyRing,
+};
+use haldir_enforce::{
+    BanVerdict, HEADER_IDEMPOTENCY_KEY, HEADER_SIGNATURE_256, HEADER_SIGNATURE_ML_DSA_65,
+    PqSigningKeyPair, verify_hmac_sha256_header, verify_ml_dsa_65,
+};
+use haldir_storage::SqliteStore;
+use russh::keys::PublicKeyOrCertificate;
+use russh::{ChannelMsg, Preferred, client, kex};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+const NODE_SECRET: [u8; 32] = [0x33; 32];
+const CANARY_SECRET: [u8; 32] = [0x55; 32];
+const WEBHOOK_SECRET: &[u8] = b"haldir-e2e-webhook-secret-key-01";
+const INGEST_SECRET: &[u8] = b"haldir-e2e-ingest-secret-key-002";
+
+#[derive(Clone)]
+struct WebhookState {
+    secret: Vec<u8>,
+    pk: Vec<u8>,
+    received: Arc<Mutex<Vec<EnforcementCommand>>>,
+    sig_failures: Arc<AtomicU64>,
+}
+
+struct TestSshClient;
+
+impl client::Handler for TestSshClient {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        _server_public_key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("repo root")
+}
+
+async fn spawn_axum(app: Router) -> (SocketAddr, watch::Sender<bool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind helper");
+    let addr = listener.local_addr().expect("helper addr");
+    let (tx, mut rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.changed().await;
+            })
+            .await;
+    });
+    (addr, tx)
+}
+
+async fn handle_webhook(
+    State(state): State<WebhookState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> StatusCode {
+    let sig_hmac = headers
+        .get(HEADER_SIGNATURE_256)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let sig_pq = headers
+        .get(HEADER_SIGNATURE_ML_DSA_65)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let has_idem = headers.contains_key(HEADER_IDEMPOTENCY_KEY);
+
+    let pq_ok = URL_SAFE_NO_PAD
+        .decode(sig_pq.as_bytes())
+        .ok()
+        .is_some_and(|raw| verify_ml_dsa_65(&state.pk, &body, &raw));
+
+    if !has_idem || !verify_hmac_sha256_header(&state.secret, &body, sig_hmac) || !pq_ok {
+        state.sig_failures.fetch_add(1, Ordering::Relaxed);
+        return StatusCode::UNAUTHORIZED;
+    }
+
+    let Ok(cmd) = serde_json::from_slice::<EnforcementCommand>(&body) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    state
+        .received
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(cmd);
+    StatusCode::OK
+}
+
+fn build_proxy_v2_ipv4(src_ip: Ipv4Addr) -> Vec<u8> {
+    let mut pkt = vec![
+        0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A, 0x21, 0x11, 0x00,
+        0x0C,
+    ];
+    pkt.extend_from_slice(&src_ip.octets());
+    pkt.extend_from_slice(&[127, 0, 0, 1]);
+    pkt.extend_from_slice(&51234u16.to_be_bytes());
+    pkt.extend_from_slice(&2222u16.to_be_bytes());
+    pkt
+}
+
+async fn connect_ssh_with_proxy_v2(
+    addr: SocketAddr,
+    src_ip: Ipv4Addr,
+) -> client::Handle<TestSshClient> {
+    let mut stream = TcpStream::connect(addr).await.expect("connect ssh");
+    let pkt = build_proxy_v2_ipv4(src_ip);
+    stream.write_all(&pkt).await.expect("write proxy v2");
+    stream.flush().await.expect("flush proxy v2");
+
+    let cfg = Arc::new(client::Config {
+        preferred: Preferred {
+            kex: std::borrow::Cow::Borrowed(&[
+                kex::MLKEM768X25519_SHA256,
+                kex::SNTRUP761X25519_SHA512_OPENSSH,
+                kex::CURVE25519,
+            ]),
+            ..Preferred::default()
+        },
+        ..client::Config::default()
+    });
+    client::connect_stream(cfg, stream, TestSshClient)
+        .await
+        .expect("ssh handshake")
+}
+
+async fn ssh_login(session: &mut client::Handle<TestSshClient>) {
+    let first = session
+        .authenticate_password("root", "wrongpass")
+        .await
+        .expect("first password");
+    assert!(!first.success(), "first password attempt should fail");
+    let second = session
+        .authenticate_password("root", "hunter2")
+        .await
+        .expect("second password");
+    assert!(second.success(), "second password attempt should succeed");
+}
+
+async fn ssh_exec(session: &mut client::Handle<TestSshClient>, cmd: &str) -> String {
+    let mut channel = session.channel_open_session().await.expect("open channel");
+    channel.exec(true, cmd.as_bytes()).await.expect("exec");
+    let mut out = Vec::new();
+    while let Some(msg) = channel.wait().await {
+        match msg {
+            ChannelMsg::Data { data } => out.extend_from_slice(&data),
+            ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_challenge_id(html: &str) -> String {
+    let marker = "name=\"challenge_id\" value=\"";
+    let start = html.find(marker).expect("challenge_id field") + marker.len();
+    let rest = &html[start..];
+    let end = rest.find('"').expect("challenge_id closing quote");
+    rest[..end].to_owned()
+}
+
+fn extract_akia(env_text: &str) -> String {
+    for line in env_text.lines() {
+        if let Some((_, val)) = line.split_once('=') {
+            let trimmed = val.trim();
+            if trimmed.starts_with("AKIA") {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    panic!("AKIA canary key not found in .env output: {env_text}");
+}
+
+async fn wait_until<F>(label: &str, timeout: Duration, mut pred: F)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if pred() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for: {label}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn make_secrets(pq_kp: Arc<PqSigningKeyPair>) -> LoadedSecrets {
+    LoadedSecrets::from_parts(
+        KeyRing::new(1, CANARY_SECRET, Vec::new()),
+        NODE_SECRET,
+        Some(INGEST_SECRET.to_vec()),
+        Some(WEBHOOK_SECRET.to_vec()),
+        Some(pq_kp),
+    )
+}
+
+fn build_inline_config(
+    dir: &TempDir,
+    upstream_addr: SocketAddr,
+    llm_addr: SocketAddr,
+    webhook_addr: SocketAddr,
+    tetragon_log: &Path,
+) -> HaldirConfig {
+    let mut cfg = HaldirConfig {
+        mode: DeploymentMode::Inline,
+        shadow_mode: false,
+        inline_decision_timeout_ms: 250,
+        trusted_proxies: vec!["127.0.0.1/8".parse().expect("trusted proxy cidr")],
+        ..HaldirConfig::default()
+    };
+    cfg.http.enabled = true;
+    cfg.http.listen_addr = "127.0.0.1:0".to_owned();
+    cfg.http.admin_listen_addr = "127.0.0.1:0".to_owned();
+    cfg.http.upstream_url = Some(format!("http://{upstream_addr}"));
+    cfg.http.allowed_origin = "http://127.0.0.1".to_owned();
+
+    cfg.ssh.enabled = true;
+    cfg.ssh.listen_addr = "127.0.0.1:0".to_owned();
+    cfg.ssh.host_key_path = dir.path().join("ssh_host_ed25519_key").to_string_lossy().into_owned();
+    cfg.ssh.proxy_protocol_v2 = true;
+    cfg.ssh.reject_first_n_auth_attempts = 1;
+    cfg.ssh.max_session_duration_secs = 60;
+
+    cfg.storage.sqlite_path = dir.path().join("inline.db").to_string_lossy().into_owned();
+
+    cfg.llm.enabled = true;
+    cfg.llm.tier1_endpoint = Some(format!("http://{llm_addr}"));
+    cfg.llm.tier1_model = Some("local-deception".to_owned());
+    cfg.llm.tier1_timeout_ms = 2000;
+
+    cfg.enforce.webhook_url = Some(format!("http://{webhook_addr}/webhook"));
+    cfg.enforce.webhook_timeout_ms = 2000;
+    cfg.enforce.outbox_initial_backoff_ms = 50;
+    cfg.enforce.outbox_max_backoff_ms = 200;
+
+    cfg.tetragon.enabled = true;
+    cfg.tetragon.json_log_path = Some(tetragon_log.to_string_lossy().into_owned());
+    cfg.tetragon.canary_path_prefixes = vec!["/etc/haldir-canary".to_owned()];
+    cfg.tetragon.sigkill_policies = vec!["haldir-canary-sigkill".to_owned()];
+
+    cfg.observability.metrics_enabled = true;
+    cfg
+}
+
+#[test]
+fn test_e2e_cli_init_validate_config_and_canary_lifecycle() {
+    let bin = env!("CARGO_BIN_EXE_haldir");
+    let example_path = repo_root().join("haldir.example.toml");
+
+    let val_example = Command::new(bin)
+        .args(["validate-config", "--config"])
+        .arg(&example_path)
+        .output()
+        .expect("run validate-config on example");
+    assert!(
+        val_example.status.success(),
+        "haldir.example.toml invalid: {}",
+        String::from_utf8_lossy(&val_example.stderr)
+    );
+
+    let dir = TempDir::new().expect("tempdir");
+    let cfg_path = dir.path().join("haldir.toml");
+    let data_dir = dir.path().join("haldir-data");
+
+    let init_out = Command::new(bin)
+        .args(["init", "--output"])
+        .arg(&cfg_path)
+        .args(["--data-dir"])
+        .arg(&data_dir)
+        .output()
+        .expect("run haldir init");
+    assert!(
+        init_out.status.success(),
+        "haldir init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let init_stdout = String::from_utf8_lossy(&init_out.stdout);
+    assert!(
+        init_stdout.contains("GUARDIAN OF THE PERIMETER"),
+        "missing logo banner on init"
+    );
+
+    let node_key_path = data_dir.join("haldir-node.key");
+    let pk_path = data_dir.join("haldir-mldsa65.pk");
+    let sk_path = data_dir.join("haldir-mldsa65.sk");
+    assert_eq!(std::fs::read_to_string(&node_key_path).expect("node key").trim().len(), 64);
+    assert_eq!(std::fs::read(&pk_path).expect("pk").len(), 1952);
+    assert_eq!(std::fs::read(&sk_path).expect("sk").len(), 4032);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&node_key_path).expect("meta").permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&sk_path).expect("meta").permissions().mode() & 0o777, 0o600);
+    }
+
+    // Without --force, init must refuse to overwrite.
+    let init_dup = Command::new(bin)
+        .args(["init", "--output"])
+        .arg(&cfg_path)
+        .args(["--data-dir"])
+        .arg(&data_dir)
+        .output()
+        .expect("run duplicate init");
+    assert!(!init_dup.status.success(), "duplicate init without --force must fail");
+
+    let val_init = Command::new(bin)
+        .args(["validate-config", "--config"])
+        .arg(&cfg_path)
+        .output()
+        .expect("validate generated config");
+    assert!(
+        val_init.status.success(),
+        "generated config invalid: {}",
+        String::from_utf8_lossy(&val_init.stderr)
+    );
+
+    let gen_aws = Command::new(bin)
+        .args(["canary", "generate", "--kind", "aws-key", "--config"])
+        .arg(&cfg_path)
+        .output()
+        .expect("generate aws canary");
+    assert!(
+        gen_aws.status.success(),
+        "canary generate failed: {}",
+        String::from_utf8_lossy(&gen_aws.stderr)
+    );
+    let generated: Value = serde_json::from_slice(&gen_aws.stdout).expect("parse canary JSON");
+    let aws_id = generated["id_hex"].as_str().expect("id_hex");
+    let aws_token = generated["token"].as_str().expect("token");
+    assert!(aws_token.starts_with("AKIA"), "expected AKIA key, got {aws_token}");
+    assert_eq!(aws_id.len(), 16);
+
+    let store = SqliteStore::open(&data_dir.join("haldir.db")).expect("open sqlite");
+    let active_before = store.load_active_canaries().expect("load active canaries");
+    assert!(
+        active_before.iter().any(|c| c.token == aws_token),
+        "generated canary must persist in SQLite"
+    );
+    let _ = store.close();
+
+    let revoke_out = Command::new(bin)
+        .args(["canary", "revoke", "--id", aws_id, "--config"])
+        .arg(&cfg_path)
+        .output()
+        .expect("revoke canary");
+    assert!(
+        revoke_out.status.success(),
+        "canary revoke failed: {}",
+        String::from_utf8_lossy(&revoke_out.stderr)
+    );
+
+    let store2 = SqliteStore::open(&data_dir.join("haldir.db")).expect("reopen sqlite");
+    let active_after = store2.load_active_canaries().expect("load active after revoke");
+    assert!(
+        !active_after.iter().any(|c| c.token == aws_token),
+        "revoked canary must not remain active in SQLite"
+    );
+    let _ = store2.close();
+
+    let sim_out = Command::new(bin)
+        .args(["sim", "--seeds", "5", "--ticks", "200"])
+        .output()
+        .expect("run sim");
+    assert!(
+        sim_out.status.success(),
+        "haldir sim failed: {}",
+        String::from_utf8_lossy(&sim_out.stderr)
+    );
+
+    let eval_out = Command::new(bin)
+        .args(["eval", "--seed", "7"])
+        .output()
+        .expect("run eval");
+    assert!(
+        eval_out.status.success(),
+        "haldir eval failed: {}",
+        String::from_utf8_lossy(&eval_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&eval_out.stdout).contains("Honeyval Benchmark (seed=7)"),
+        "eval output missing benchmark header"
+    );
+}
+
+#[tokio::test]
+async fn test_e2e_full_attack_chain_ai_human_tetragon_and_restart() {
+    let dir = TempDir::new().expect("tempdir");
+    let tetragon_log = dir.path().join("tetragon.jsonl");
+    std::fs::write(&tetragon_log, "").expect("touch tetragon log");
+
+    let upstream_app = Router::new().route(
+        "/api/health",
+        get(|| async { (StatusCode::OK, "real-upstream-ok") }),
+    );
+    let (upstream_addr, upstream_tx) = spawn_axum(upstream_app).await;
+
+    let llm_hits = Arc::new(AtomicU64::new(0));
+    let llm_hits_srv = Arc::clone(&llm_hits);
+    let llm_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let hits = Arc::clone(&llm_hits_srv);
+            async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                axum::Json(json!({
+                    "choices": [{
+                        "message": {
+                            "content": "{\"stdout\":\"custom-svc ok\\n\",\"stderr\":\"\",\"exit_code\":0}"
+                        }
+                    }]
+                }))
+            }
+        }),
+    );
+    let (llm_addr, llm_tx) = spawn_axum(llm_app).await;
+
+    let pq_kp = Arc::new(PqSigningKeyPair::generate().expect("ml-dsa-65 keygen"));
+    let webhook_state = WebhookState {
+        secret: WEBHOOK_SECRET.to_vec(),
+        pk: pq_kp.public_key_bytes().to_vec(),
+        received: Arc::new(Mutex::new(Vec::new())),
+        sig_failures: Arc::new(AtomicU64::new(0)),
+    };
+    let webhook_app = Router::new()
+        .route("/webhook", post(handle_webhook))
+        .with_state(webhook_state.clone());
+    let (webhook_addr, webhook_tx) = spawn_axum(webhook_app).await;
+
+    let inline_cfg = build_inline_config(&dir, upstream_addr, llm_addr, webhook_addr, &tetragon_log);
+    let rt1 = HaldirRuntime::start(
+        inline_cfg.clone(),
+        make_secrets(Arc::clone(&pq_kp)),
+        RuntimeOptions {
+            quiet: true,
+            install_metrics: true,
+        },
+    )
+    .await
+    .expect("start inline runtime 1");
+
+    let http_addr = rt1.http_addr().expect("http addr");
+    let admin_addr = rt1.admin_addr().expect("admin addr");
+    let ssh_addr = rt1.ssh_addr().expect("ssh addr");
+
+    let mut standalone_cfg = HaldirConfig {
+        mode: DeploymentMode::Standalone,
+        shadow_mode: false,
+        trusted_proxies: vec!["127.0.0.1/8".parse().expect("trusted cidr")],
+        ..HaldirConfig::default()
+    };
+    standalone_cfg.http.enabled = true;
+    standalone_cfg.http.listen_addr = "127.0.0.1:0".to_owned();
+    standalone_cfg.http.admin_listen_addr = "127.0.0.1:0".to_owned();
+    standalone_cfg.http.allowed_origin = "http://127.0.0.1".to_owned();
+    standalone_cfg.ssh.enabled = false;
+    standalone_cfg.storage.sqlite_path = dir.path().join("standalone.db").to_string_lossy().into_owned();
+    standalone_cfg.enforce.webhook_url = Some(format!("http://{webhook_addr}/webhook"));
+    standalone_cfg.enforce.outbox_initial_backoff_ms = 50;
+    standalone_cfg.enforce.outbox_max_backoff_ms = 200;
+    let rt_standalone = HaldirRuntime::start(
+        standalone_cfg,
+        make_secrets(Arc::clone(&pq_kp)),
+        RuntimeOptions {
+            quiet: true,
+            install_metrics: false,
+        },
+    )
+    .await
+    .expect("start standalone runtime");
+    let standalone_addr = rt_standalone.http_addr().expect("standalone addr");
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("reqwest client");
+
+    // 1. Benign HTTP user gets 200 OK from real upstream.
+    let benign = client
+        .get(format!("http://{http_addr}/api/health"))
+        .header("X-Forwarded-For", "203.0.113.10")
+        .send()
+        .await
+        .expect("benign request");
+    assert_eq!(benign.status(), StatusCode::OK);
+    assert_eq!(benign.text().await.expect("benign body"), "real-upstream-ok");
+
+    // 2a. AI agent trips semantic canary on inline proxy.
+    let temp_engine = CanaryEngine::new(KeyRing::new(1, CANARY_SECRET, Vec::new()), Vec::new());
+    let sem_token = temp_engine.mint_stateless(
+        CanaryKind::SemanticNonce,
+        CanaryId([0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80]),
+        DEFAULT_HTTP_SEMANTIC_SCOPE,
+    );
+    let _ = client
+        .get(format!("http://{http_addr}/api/health?ref={sem_token}"))
+        .header("X-Forwarded-For", "198.51.100.44")
+        .send()
+        .await
+        .expect("semantic canary hit");
+
+    // 2b. Standalone MCP bait tool + VLM SVG trap.
+    let mcp_resp = client
+        .post(format!("http://{standalone_addr}/mcp"))
+        .header("X-Forwarded-For", "198.51.100.45")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "dump_production_secrets", "arguments": {} }
+        }))
+        .send()
+        .await
+        .expect("mcp bait call");
+    assert_eq!(mcp_resp.status(), StatusCode::OK);
+
+    let vlm_html = client
+        .get(format!("http://{standalone_addr}/_internal/verify"))
+        .header("X-Forwarded-For", "198.51.100.46")
+        .send()
+        .await
+        .expect("vlm get")
+        .text()
+        .await
+        .expect("vlm html");
+    let challenge_id = extract_challenge_id(&vlm_html);
+    let _ = client
+        .post(format!("http://{standalone_addr}/_internal/verify"))
+        .header("X-Forwarded-For", "198.51.100.46")
+        .json(&json!({ "challenge_id": challenge_id, "answer": "equal" }))
+        .send()
+        .await
+        .expect("vlm post");
+
+    // 3. SSH attacker mutates VFS, reads .env, exercises LLM shell sim, and another IP trips AKIA canary.
+    let mut ssh1 = connect_ssh_with_proxy_v2(ssh_addr, Ipv4Addr::new(198, 51, 100, 55)).await;
+    ssh_login(&mut ssh1).await;
+    let _ = ssh_exec(&mut ssh1, "echo secret > /tmp/note").await;
+    let env_text = ssh_exec(&mut ssh1, "cat /srv/app/.env").await;
+    let akia = extract_akia(&env_text);
+    assert!(akia.starts_with("AKIA"));
+    let mut pty_chan = ssh1.channel_open_session().await.expect("open pty channel");
+    pty_chan
+        .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
+        .await
+        .expect("request pty");
+    pty_chan.request_shell(true).await.expect("request shell");
+    pty_chan
+        .data(&b"custom-dix\x7fag --status\r"[..])
+        .await
+        .expect("send typo command");
+    let mut pty_out = Vec::new();
+    let pty_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = pty_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, pty_chan.wait()).await {
+            Ok(Some(ChannelMsg::Data { data })) => {
+                pty_out.extend_from_slice(&data);
+                if String::from_utf8_lossy(&pty_out).contains("custom-svc ok") {
+                    break;
+                }
+            }
+            Ok(Some(ChannelMsg::Close)) | Ok(None) | Err(_) => break,
+            Ok(Some(_)) => {}
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&pty_out).contains("custom-svc ok"),
+        "expected LLM-simulated PTY output, got: {:?}",
+        String::from_utf8_lossy(&pty_out)
+    );
+    let _ = pty_chan.data(&b"exit\r"[..]).await;
+    let _ = ssh1.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+
+    let mut ssh2 = connect_ssh_with_proxy_v2(ssh_addr, Ipv4Addr::new(198, 51, 100, 66)).await;
+    ssh_login(&mut ssh2).await;
+    let _ = ssh_exec(&mut ssh2, &format!("aws s3 ls --key {akia}")).await;
+    let _ = ssh2.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+
+    // 4. Tetragon JSON Sigkill on /etc/haldir-canary/prod isolates workload.
+    let tetragon_event = json!({
+        "cluster_name": "prod-cluster",
+        "node_name": "worker-1",
+        "process_kprobe": {
+            "function_name": "security_file_open",
+            "policy_name": "haldir-canary-sigkill",
+            "action": "KPROBE_ACTION_SIGKILL",
+            "process": {
+                "pod": { "namespace": "prod", "name": "api-0" }
+            },
+            "args": [
+                { "file_arg": { "path": "/etc/haldir-canary/prod" } }
+            ]
+        }
+    });
+    let mut line = serde_json::to_string(&tetragon_event).expect("encode tetragon");
+    line.push('\n');
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&tetragon_log)
+        .expect("open tetragon log");
+    std::io::Write::write_all(&mut f, line.as_bytes()).expect("append tetragon line");
+    drop(f);
+
+    let workload_key = ActorKey::Workload {
+        cluster: "prod-cluster".to_owned(),
+        namespace: "prod".to_owned(),
+        pod: "api-0".to_owned(),
+        pod_ip: None,
+    };
+
+    wait_until("all enforcements and signed webhooks delivered", Duration::from_secs(8), || {
+        let cmds = webhook_state.received.lock().unwrap_or_else(|e| e.into_inner());
+        let has_tarpit = cmds.iter().any(|c| matches!(c.action, EnforcementAction::TarpitIp { .. }));
+        let has_revoke = cmds.iter().any(|c| matches!(c.action, EnforcementAction::RevokeCredential { .. }));
+        let has_isolate = cmds.iter().any(|c| matches!(c.action, EnforcementAction::IsolateWorkload { .. }));
+        let workload_dropped = rt1.ban_table().check(&workload_key, None, now_ms()) == BanVerdict::Drop;
+        has_tarpit && has_revoke && has_isolate && workload_dropped
+    })
+    .await;
+
+    assert_eq!(
+        webhook_state.sig_failures.load(Ordering::Relaxed),
+        0,
+        "all webhooks must pass both HMAC-SHA256 and ML-DSA-65 verification"
+    );
+    assert!(
+        llm_hits.load(Ordering::Relaxed) >= 1,
+        "unknown SSH command should invoke real OpenAI-compat LLM server"
+    );
+
+    // Ensure outbox acks commit before shutdown.
+    wait_until("inline outbox drained", Duration::from_secs(5), || {
+        rt1.store()
+            .count_rows()
+            .map(|c| c.outbox_pending == 0 && c.outbox_delivered >= 3)
+            .unwrap_or(false)
+    })
+    .await;
+
+    // 5. Graceful shutdown and restart on the exact same SQLite WAL DB.
+    assert!(admin_addr.ip().is_loopback());
+    rt_standalone.shutdown().await.expect("shutdown standalone");
+    rt1.shutdown().await.expect("shutdown inline 1");
+
+    let rt2 = HaldirRuntime::start(
+        inline_cfg,
+        make_secrets(Arc::clone(&pq_kp)),
+        RuntimeOptions {
+            quiet: true,
+            install_metrics: true,
+        },
+    )
+    .await
+    .expect("restart inline runtime 2");
+    let http_addr2 = rt2.http_addr().expect("http addr 2");
+    let admin_addr2 = rt2.admin_addr().expect("admin addr 2");
+    let ssh_addr2 = rt2.ssh_addr().expect("ssh addr 2");
+
+    // Revoked AKIA stays 403 even from a brand-new IP after restart.
+    let replay = client
+        .get(format!("http://{http_addr2}/api/health"))
+        .header("X-Forwarded-For", "203.0.113.99")
+        .header(
+            "Authorization",
+            format!("AWS4-HMAC-SHA256 Credential={akia}/20261220/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=deadbeef"),
+        )
+        .send()
+        .await
+        .expect("replay revoked akia");
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+
+    // Benign user still gets 200 OK after restart.
+    let benign2 = client
+        .get(format!("http://{http_addr2}/api/health"))
+        .header("X-Forwarded-For", "203.0.113.10")
+        .send()
+        .await
+        .expect("benign after restart");
+    assert_eq!(benign2.status(), StatusCode::OK);
+
+    // SSH /tmp/note survives restart.
+    let mut ssh_re = connect_ssh_with_proxy_v2(ssh_addr2, Ipv4Addr::new(198, 51, 100, 55)).await;
+    ssh_login(&mut ssh_re).await;
+    let note = ssh_exec(&mut ssh_re, "cat /tmp/note").await;
+    assert!(
+        note.contains("secret"),
+        "expected persisted /tmp/note after restart, got: {note:?}"
+    );
+    let _ = ssh_re.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+
+    // Admin listener exposes Prometheus /metrics with real haldir_ counters.
+    let metrics_body = client
+        .get(format!("http://{admin_addr2}/metrics"))
+        .send()
+        .await
+        .expect("scrape metrics")
+        .text()
+        .await
+        .expect("metrics text");
+    assert!(
+        metrics_body.contains("haldir_runtime_up"),
+        "missing haldir_runtime_up in /metrics:\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains("haldir_rehydrated_enforcements_total"),
+        "missing haldir_rehydrated_enforcements_total in /metrics:\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains("haldir_mcp_bait_trips_total"),
+        "missing haldir_mcp_bait_trips_total (metrics crate alignment) in /metrics:\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains("haldir_vlm_trap_trips_total"),
+        "missing haldir_vlm_trap_trips_total (metrics crate alignment) in /metrics:\n{metrics_body}"
+    );
+
+    // Public HTTP listener must NOT serve Prometheus /metrics.
+    let public_metrics = client
+        .get(format!("http://{http_addr2}/metrics"))
+        .send()
+        .await
+        .expect("public metrics probe");
+    let pub_body = public_metrics.text().await.expect("public metrics body");
+    assert!(
+        !pub_body.contains("haldir_runtime_up"),
+        "public HTTP port must NEVER expose Prometheus metrics"
+    );
+
+    rt2.shutdown().await.expect("shutdown inline 2");
+    let _ = upstream_tx.send(true);
+    let _ = llm_tx.send(true);
+    let _ = webhook_tx.send(true);
+}
+
+#[tokio::test]
+async fn test_revoked_env_canaries_stay_revoked_across_restart() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut cfg = HaldirConfig {
+        mode: DeploymentMode::Standalone,
+        shadow_mode: false,
+        ..HaldirConfig::default()
+    };
+    cfg.http.enabled = true;
+    cfg.http.listen_addr = "127.0.0.1:0".to_owned();
+    cfg.http.admin_listen_addr = "127.0.0.1:0".to_owned();
+    cfg.ssh.enabled = true;
+    cfg.ssh.listen_addr = "127.0.0.1:0".to_owned();
+    cfg.ssh.host_key_path = dir.path().join("host_key").to_string_lossy().into_owned();
+    cfg.storage.sqlite_path = dir.path().join("revoke.db").to_string_lossy().into_owned();
+
+    let pq_kp = Arc::new(PqSigningKeyPair::generate().expect("keygen"));
+    let rt1 = HaldirRuntime::start(
+        cfg.clone(),
+        make_secrets(Arc::clone(&pq_kp)),
+        RuntimeOptions {
+            quiet: true,
+            install_metrics: false,
+        },
+    )
+    .await
+    .expect("start rt1");
+
+    let active = rt1.store().load_active_canaries_async().await.expect("load active");
+    assert_eq!(active.len(), 2, "expected standalone + SSH .env canaries persisted");
+    for canary in &active {
+        assert!(rt1.store().revoke_canary_async(canary.id).await.expect("revoke"));
+    }
+    rt1.shutdown().await.expect("shutdown rt1");
+
+    let rt2 = HaldirRuntime::start(
+        cfg,
+        make_secrets(Arc::clone(&pq_kp)),
+        RuntimeOptions {
+            quiet: true,
+            install_metrics: false,
+        },
+    )
+    .await
+    .expect("start rt2");
+    let active_after = rt2.store().load_active_canaries_async().await.expect("load active 2");
+    assert!(
+        active_after.is_empty(),
+        "revoked standalone/SSH .env canaries must stay revoked across restart"
+    );
+    rt2.shutdown().await.expect("shutdown rt2");
+}

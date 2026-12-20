@@ -1,0 +1,130 @@
+# Haldir example configuration
+# Validate with: haldir validate-config --config haldir.example.toml
+# Secrets are NEVER stored in TOML; configure *_env (or companion *_ENV_FILE) variables
+# or run `haldir init` to generate mode-0600 key files inside your data directory.
+
+# Deployment mode: "standalone" | "inline" | "forward_auth"
+mode = "standalone"
+# Defaults to true for "inline" and "forward_auth" if omitted.
+shadow_mode = false
+# Never block, tarpit, or drop traffic matching these CIDRs (IPv4-mapped IPv6 normalized).
+allowlist_cidrs = ["127.0.0.1/8", "::1/128", "10.0.0.0/8"]
+# Peers permitted to supply X-Forwarded-For / X-Real-IP / X-JA4 / PROXY protocol v2 headers.
+trusted_proxies = ["127.0.0.1/8", "::1/128"]
+# Fail-open budget for inline and forward-auth checks (milliseconds).
+inline_decision_timeout_ms = 10
+# In inline/forward_auth modes, route confirmed hard-canary hits to tarpit without L3 IP drop.
+nat_safe_inline_blocking = false
+# Keep false by default to avoid false positives from behavioral heuristics alone.
+heuristic_blocking = false
+# Drop confirmed scanner IPs via XDP/firewall in standalone mode.
+standalone_scanner_xdp_drop = true
+# Sink for actors already classified as AI agents: "tarpit" | "drop"
+blocked_ai_sink = "tarpit"
+
+[http]
+enabled = true
+listen_addr = "127.0.0.1:8080"
+# Internal admin/sidecar listener serving /_haldir/check, /_haldir/ingest/canary-trip, and /metrics.
+# Keep bound to loopback or a private management interface.
+admin_listen_addr = "127.0.0.1:9090"
+# Required when mode = "inline":
+# upstream_url = "http://127.0.0.1:3000"
+proxy_protocol_v2 = false
+inline_proxy_permits = 1024
+tarpit_permits = 256
+tarpit_max_body_bytes = 32768
+tarpit_idle_timeout_secs = 30
+inject_web_canaries = false
+allowed_origin = "http://127.0.0.1:8080"
+# Optional TLS pair (both must be set or both omitted):
+# tls_cert_path = "/etc/haldir/tls.crt"
+# tls_key_path = "/etc/haldir/tls.key"
+
+[ssh]
+enabled = true
+listen_addr = "127.0.0.1:2222"
+banner = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13"
+host_key_path = "haldir-data/ssh_host_ed25519_key"
+proxy_protocol_v2 = false
+reject_first_n_auth_attempts = 1
+ssh_tarpit_permits = 128
+max_session_duration_secs = 600
+
+[storage]
+sqlite_path = "haldir-data/haldir.db"
+busy_timeout_ms = 5000
+retention_days = 30
+prune_interval_secs = 3600
+
+[llm]
+enabled = false
+# Optional OpenAI-compatible local/remote deception tiers:
+# tier1_endpoint = "http://127.0.0.1:11434"
+# tier1_model = "qwen2.5:3b"
+# tier1_api_key_env = "HALDIR_LLM_TIER1_API_KEY"
+tier1_timeout_ms = 1500
+# tier2_endpoint = "https://api.example.com"
+# tier2_model = "deception-deep"
+# tier2_api_key_env = "HALDIR_LLM_TIER2_API_KEY"
+tier2_timeout_ms = 4000
+max_input_bytes = 8192
+max_output_tokens = 512
+circuit_breaker_threshold = 3
+circuit_breaker_cooldown_secs = 30
+
+[canary]
+active_key_version = 1
+# Read from env HALDIR_CANARY_SECRET, HALDIR_CANARY_SECRET_FILE, or <data-dir>/haldir-node.key.
+secret_env = "HALDIR_CANARY_SECRET"
+# Optional rotation ring (comma-separated "version:secret" entries):
+# previous_secrets_env = "HALDIR_CANARY_PREVIOUS_SECRETS"
+ingest_secret_env = "HALDIR_INGEST_SECRET"
+route_prefix = "/_internal/canary"
+
+[classifier]
+block_ttl_secs = 3600
+tarpit_ttl_secs = 1800
+max_ttl_secs = 86400
+scanner_median_interval_ms = 150
+scanner_min_events = 5
+ai_pause_min_ms = 1500
+ai_burst_max_ms = 200
+inter_arrival_window = 16
+
+[router]
+max_concurrent_llm_tier1 = 4
+max_concurrent_llm_tier2 = 1
+max_session_tokens_tier1 = 8192
+max_session_tokens_tier2 = 16384
+tier2_min_turn_depth = 6
+
+[enforce]
+# Optional signed outbound webhook (HMAC-SHA256 + ML-DSA-65 when keypair files exist):
+# webhook_url = "https://siem.example.com/haldir/webhook"
+# webhook_secret_env = "HALDIR_WEBHOOK_SECRET"
+webhook_timeout_ms = 3000
+# OS firewall backend: "none" | "nftables" | "pf"
+firewall_backend = "none"
+firewall_dry_run = true
+# Linux Aya XDP map sync (requires Linux + `--features ebpf`):
+ebpf_enabled = false
+ebpf_pin_path = "/sys/fs/bpf/haldir"
+# ebpf_interface = "eth0"
+outbox_max_attempts = 10
+outbox_initial_backoff_ms = 500
+outbox_max_backoff_ms = 60000
+
+[tetragon]
+enabled = false
+# json_log_path = "/var/run/cilium/tetragon/tetragon.log"
+# grpc_endpoint = "http://127.0.0.1:54321"
+canary_path_prefixes = ["/etc/haldir-canary"]
+sigkill_policies = ["haldir-canary-sigkill"]
+
+[observability]
+# "json" | "pretty"
+log_format = "json"
+log_level = "info"
+metrics_enabled = true
+# audit_jsonl_path = "haldir-data/audit.jsonl"

@@ -1,0 +1,231 @@
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use haldir_core::{CanaryEngine, DeploymentMode, HaldirConfig};
+use haldir_enforce::{BackoffConfig, BanTable, Enforcer, OutboxWorker};
+use haldir_http::{HaldirHttpServer, HttpDeps, HttpServerConfig, register_standalone_env_canary};
+use haldir_llm::{DeceptionLlm, LlmBackendConfig, OpenAiCompatLlm};
+use haldir_ssh::{HaldirSshServer, SshDeps, SshServerConfig, register_ssh_env_canaries};
+use haldir_storage::SqliteStore;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
+
+use crate::banner::print_banner;
+use crate::error::CliError;
+use crate::runtime_wiring::{build_enforcers, now_unix_ms, spawn_tetragon_ingestors};
+use crate::secrets::LoadedSecrets;
+use crate::telemetry::build_metrics_renderer;
+
+/// Runtime startup flags controlling banner output and Prometheus recorder installation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeOptions {
+    pub quiet: bool,
+    pub install_metrics: bool,
+}
+
+impl Default for RuntimeOptions {
+    fn default() -> Self {
+        Self {
+            quiet: false,
+            install_metrics: true,
+        }
+    }
+}
+
+/// Live composition root holding all wired Haldir servers, workers, and persistence handles.
+pub struct HaldirRuntime {
+    http_addr: Option<SocketAddr>,
+    admin_addr: Option<SocketAddr>,
+    ssh_addr: Option<SocketAddr>,
+    store: SqliteStore,
+    ban_table: Arc<BanTable>,
+    canary_engine: Arc<CanaryEngine>,
+    final_enforcers: Vec<Arc<dyn Enforcer>>,
+    backoff_cfg: BackoffConfig,
+    shutdown_tx: watch::Sender<bool>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl HaldirRuntime {
+    /// Validates configuration, rehydrates SQLite state, and starts all enabled subsystems.
+    pub async fn start(
+        cfg: HaldirConfig,
+        secrets: LoadedSecrets,
+        opts: RuntimeOptions,
+    ) -> Result<Self, CliError> {
+        cfg.validate()
+            .map_err(|err| CliError::Config(err.to_string()))?;
+        print_banner(opts.quiet);
+
+        let store = SqliteStore::open(Path::new(&cfg.storage.sqlite_path))?;
+        let existing_canaries = store.load_all_canaries_async().await?;
+        let mut engine = CanaryEngine::new(secrets.keyring.clone(), existing_canaries);
+
+        if cfg.http.enabled
+            && matches!(cfg.mode, DeploymentMode::Standalone | DeploymentMode::ForwardAuth)
+        {
+            let mut probe = CanaryEngine::new(secrets.keyring.clone(), Vec::new());
+            let standalone = register_standalone_env_canary(&mut probe, &secrets.node_secret);
+            if !engine.has_canary(standalone.id) {
+                engine.register_static(standalone.clone());
+                store.save_canary_async(&standalone).await?;
+            }
+        }
+
+        if cfg.ssh.enabled {
+            let mut probe = CanaryEngine::new(secrets.keyring.clone(), Vec::new());
+            let ssh_env = register_ssh_env_canaries(&mut probe, &secrets.node_secret);
+            if !engine.has_canary(ssh_env.aws_canary.id) {
+                engine.register_static(ssh_env.aws_canary.clone());
+                store.save_canary_async(&ssh_env.aws_canary).await?;
+            }
+        }
+        let canary_engine = Arc::new(engine);
+
+        let ban_table = Arc::new(BanTable::new(cfg.allowlist_cidrs.clone()));
+        let now_ms = now_unix_ms();
+        let active_cmds = store.list_active_delivered_enforcements_async(now_ms).await?;
+        let rehydrated_count = active_cmds.len();
+        for cmd in &active_cmds {
+            ban_table.apply(cmd, now_ms);
+        }
+
+        let metrics_renderer = build_metrics_renderer(cfg.observability.metrics_enabled && opts.install_metrics);
+        if metrics_renderer.is_some() {
+            metrics::gauge!("haldir_runtime_up").set(1.0);
+            metrics::counter!("haldir_rehydrated_enforcements_total")
+                .increment(rehydrated_count as u64);
+        }
+
+        let llm: Option<Arc<dyn DeceptionLlm>> = if cfg.llm.enabled {
+            let backend_cfg = LlmBackendConfig::from_haldir_config(&cfg.llm)?;
+            Some(Arc::new(OpenAiCompatLlm::new(backend_cfg)?))
+        } else {
+            None
+        };
+
+        let enforcers = build_enforcers(&cfg, &secrets, &ban_table)?;
+        let mut backoff_cfg = BackoffConfig::from_enforce_config(&cfg.enforce);
+        backoff_cfg.poll_interval = Duration::from_millis(
+            cfg.enforce.outbox_initial_backoff_ms.clamp(25, 250),
+        );
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut tasks = Vec::new();
+        let mut http_addr = None;
+        let mut admin_addr = None;
+        let mut ssh_addr = None;
+
+        if cfg.http.enabled {
+            let deps = HttpDeps {
+                ban_table: Arc::clone(&ban_table),
+                canary_engine: Arc::clone(&canary_engine),
+                store: Some(store.clone()),
+                llm: llm.clone(),
+                ingest_secret: secrets.ingest_secret.clone(),
+                node_secret: secrets.node_secret,
+                metrics_renderer,
+            };
+            let server = HaldirHttpServer::bind(HttpServerConfig::new(cfg.clone()), deps)?;
+            http_addr = Some(server.local_addr());
+            admin_addr = Some(server.admin_addr());
+            let rx = shutdown_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                if let Err(err) = server.serve(rx).await {
+                    warn!(error = %err, "HTTP server exited with error");
+                }
+            }));
+        }
+
+        if cfg.ssh.enabled {
+            let deps = SshDeps {
+                ban_table: Arc::clone(&ban_table),
+                canary_engine: Arc::clone(&canary_engine),
+                store: Some(store.clone()),
+                llm,
+                node_secret: secrets.node_secret,
+            };
+            let server = HaldirSshServer::bind(SshServerConfig::new(cfg.clone()), deps)?;
+            ssh_addr = Some(server.local_addr());
+            let rx = shutdown_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                if let Err(err) = server.serve(rx).await {
+                    warn!(error = %err, "SSH server exited with error");
+                }
+            }));
+        }
+
+        let worker = OutboxWorker::new(store.clone(), enforcers.clone(), backoff_cfg);
+        let worker_rx = shutdown_rx.clone();
+        tasks.push(tokio::spawn(worker.run_until_shutdown(worker_rx)));
+
+        spawn_tetragon_ingestors(&cfg, &ban_table, &store, &shutdown_rx, &mut tasks);
+
+        info!(
+            mode = ?cfg.mode,
+            shadow_mode = cfg.shadow_mode,
+            rehydrated_enforcements = rehydrated_count,
+            ?http_addr,
+            ?admin_addr,
+            ?ssh_addr,
+            "haldir runtime started"
+        );
+
+        Ok(Self {
+            http_addr,
+            admin_addr,
+            ssh_addr,
+            store,
+            ban_table,
+            canary_engine,
+            final_enforcers: enforcers,
+            backoff_cfg,
+            shutdown_tx,
+            tasks,
+        })
+    }
+
+    pub fn http_addr(&self) -> Option<SocketAddr> {
+        self.http_addr
+    }
+
+    pub fn admin_addr(&self) -> Option<SocketAddr> {
+        self.admin_addr
+    }
+
+    pub fn ssh_addr(&self) -> Option<SocketAddr> {
+        self.ssh_addr
+    }
+
+    pub fn ban_table(&self) -> &Arc<BanTable> {
+        &self.ban_table
+    }
+
+    pub fn canary_engine(&self) -> &Arc<CanaryEngine> {
+        &self.canary_engine
+    }
+
+    pub fn store(&self) -> &SqliteStore {
+        &self.store
+    }
+
+    /// Signals shutdown, awaits all listeners/workers, drains pending outbox rows once,
+    /// and closes SQLite WAL with a passive checkpoint.
+    pub async fn shutdown(self) -> Result<(), CliError> {
+        metrics::gauge!("haldir_runtime_up").set(0.0);
+        let _ = self.shutdown_tx.send(true);
+        for task in self.tasks {
+            task.await.map_err(|err| CliError::TaskJoin(err.to_string()))?;
+        }
+        let drain_worker = OutboxWorker::new(self.store.clone(), self.final_enforcers, self.backoff_cfg);
+        if let Err(err) = drain_worker.run_once(now_unix_ms()).await {
+            warn!(error = %err, "final outbox drain encountered errors");
+        }
+        self.store.close_async().await?;
+        info!("haldir runtime stopped cleanly");
+        Ok(())
+    }
+}

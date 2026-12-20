@@ -1,0 +1,52 @@
+[package]
+name = "haldir-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "haldir"
+path = "src/main.rs"
+
+[lib]
+name = "haldir_cli"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+ebpf = ["haldir-enforce/ebpf"]
+
+[dependencies]
+base64 = { workspace = true }
+blake3 = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+fips204 = { workspace = true }
+getrandom = "0.4"
+haldir-core = { path = "../haldir-core" }
+haldir-enforce = { path = "../haldir-enforce" }
+haldir-http = { path = "../haldir-http" }
+haldir-llm = { path = "../haldir-llm" }
+haldir-sim = { path = "../haldir-sim" }
+haldir-ssh = { path = "../haldir-ssh" }
+haldir-storage = { path = "../haldir-storage" }
+haldir-tetragon = { path = "../haldir-tetragon" }
+metrics = { workspace = true }
+metrics-exporter-prometheus = { workspace = true, default-features = false }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+
+[dev-dependencies]
+axum = { workspace = true }
+reqwest = { workspace = true, default-features = false, features = ["rustls", "json"] }
+russh = { workspace = true, features = ["kex-sntrup"] }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

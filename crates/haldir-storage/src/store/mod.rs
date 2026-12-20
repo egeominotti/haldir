@@ -97,6 +97,9 @@ pub(super) enum StoreMsg {
     LoadActiveCanaries {
         reply: Reply<Vec<RegisteredCanary>>,
     },
+    LoadAllCanaries {
+        reply: Reply<Vec<RegisteredCanary>>,
+    },
     RevokeCanary {
         id: CanaryId,
         reply: Reply<bool>,

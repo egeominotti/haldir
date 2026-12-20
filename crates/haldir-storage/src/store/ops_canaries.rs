@@ -35,12 +35,30 @@ pub(super) fn op_save_canary(
 pub(super) fn op_load_active_canaries(
     conn: &Connection,
 ) -> Result<Vec<RegisteredCanary>, StorageError> {
-    let mut stmt = conn.prepare_cached(
+    op_load_canaries(conn, false)
+}
+
+pub(super) fn op_load_all_canaries(
+    conn: &Connection,
+) -> Result<Vec<RegisteredCanary>, StorageError> {
+    op_load_canaries(conn, true)
+}
+
+fn op_load_canaries(
+    conn: &Connection,
+    include_revoked: bool,
+) -> Result<Vec<RegisteredCanary>, StorageError> {
+    let sql = if include_revoked {
+        "SELECT id, kind, token, secret, scope, revoked, created_at_ms
+         FROM canaries
+         ORDER BY created_at_ms ASC, id ASC"
+    } else {
         "SELECT id, kind, token, secret, scope, revoked, created_at_ms
          FROM canaries
          WHERE revoked = 0
-         ORDER BY created_at_ms ASC, id ASC",
-    )?;
+         ORDER BY created_at_ms ASC, id ASC"
+    };
+    let mut stmt = conn.prepare_cached(sql)?;
     let mut rows = stmt.query([])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {

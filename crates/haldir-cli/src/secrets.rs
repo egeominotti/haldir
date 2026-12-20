@@ -1,0 +1,275 @@
+use std::env;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+use haldir_core::{HaldirConfig, KeyRing};
+use haldir_enforce::PqSigningKeyPair;
+
+use crate::error::CliError;
+
+pub const NODE_KEY_FILENAME: &str = "haldir-node.key";
+pub const ML_DSA_PK_FILENAME: &str = "haldir-mldsa65.pk";
+pub const ML_DSA_SK_FILENAME: &str = "haldir-mldsa65.sk";
+pub const ENV_ML_DSA_PK_FILE: &str = "HALDIR_ML_DSA_PK_FILE";
+pub const ENV_ML_DSA_SK_FILE: &str = "HALDIR_ML_DSA_SK_FILE";
+
+/// Loaded cryptographic material held in memory with redacted `Debug` output.
+#[derive(Clone)]
+pub struct LoadedSecrets {
+    pub(crate) keyring: KeyRing,
+    pub(crate) node_secret: [u8; 32],
+    pub(crate) ingest_secret: Option<Vec<u8>>,
+    pub(crate) webhook_secret: Option<Vec<u8>>,
+    pub(crate) ml_dsa_keypair: Option<Arc<PqSigningKeyPair>>,
+}
+
+impl fmt::Debug for LoadedSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoadedSecrets")
+            .field("keyring", &self.keyring)
+            .field("node_secret", &"<redacted>")
+            .field(
+                "ingest_secret",
+                &self.ingest_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "webhook_secret",
+                &self.webhook_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("ml_dsa_keypair", &self.ml_dsa_keypair)
+            .finish()
+    }
+}
+
+impl LoadedSecrets {
+    /// Constructs a [`LoadedSecrets`] bundle directly from caller-supplied key material.
+    pub fn from_parts(
+        keyring: KeyRing,
+        node_secret: [u8; 32],
+        ingest_secret: Option<Vec<u8>>,
+        webhook_secret: Option<Vec<u8>>,
+        ml_dsa_keypair: Option<Arc<PqSigningKeyPair>>,
+    ) -> Self {
+        Self {
+            keyring,
+            node_secret,
+            ingest_secret,
+            webhook_secret,
+            ml_dsa_keypair,
+        }
+    }
+}
+
+/// Resolves the active canary keyring and node secret from `*_env`, `*_FILE`, or `<data_dir>/haldir-node.key`.
+pub fn load_keyring_for_config(cfg: &HaldirConfig) -> Result<(KeyRing, [u8; 32]), CliError> {
+    let data_dir = sqlite_data_dir(&cfg.storage.sqlite_path);
+    let raw_secret = read_env_or_file(&cfg.canary.secret_env)?;
+    let node_secret = match raw_secret {
+        Some(raw) => decode_32_byte_secret(&raw),
+        None => {
+            let key_path = data_dir.join(NODE_KEY_FILENAME);
+            if key_path.exists() {
+                let raw = fs::read_to_string(&key_path).map_err(|err| CliError::io(&key_path, err))?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(CliError::Secret(format!(
+                        "key file `{}` is empty",
+                        key_path.display()
+                    )));
+                }
+                decode_32_byte_secret(trimmed)
+            } else {
+                return Err(CliError::Secret(format!(
+                    "missing canary secret: set `{}` (or `{}_FILE`), or run `haldir init` to generate `{}`",
+                    cfg.canary.secret_env,
+                    cfg.canary.secret_env,
+                    key_path.display()
+                )));
+            }
+        }
+    };
+
+    let previous = match cfg.canary.previous_secrets_env.as_deref() {
+        Some(env_name) => match read_env_or_file(env_name)? {
+            Some(raw) => parse_previous_secrets(&raw)?,
+            None => Vec::new(),
+        },
+        None => Vec::new(),
+    };
+
+    let keyring = KeyRing::new(cfg.canary.active_key_version, node_secret, previous);
+    Ok((keyring, node_secret))
+}
+
+/// Resolves all runtime secrets without ever logging or exposing raw secret values.
+pub fn load_secrets_for_config(cfg: &HaldirConfig) -> Result<LoadedSecrets, CliError> {
+    let (keyring, node_secret) = load_keyring_for_config(cfg)?;
+    let data_dir = sqlite_data_dir(&cfg.storage.sqlite_path);
+
+    let ingest_secret = read_env_or_file(&cfg.canary.ingest_secret_env)?
+        .map(|s| s.into_bytes());
+
+    let webhook_secret = match cfg.enforce.webhook_secret_env.as_deref() {
+        Some(var_name) => read_env_or_file(var_name)?.map(|s| s.into_bytes()),
+        None => None,
+    };
+
+    if cfg.enforce.webhook_url.is_some() && webhook_secret.is_none() {
+        return Err(CliError::Secret(
+            "enforce.webhook_url is configured without a readable enforce.webhook_secret_env (or *_FILE)"
+                .to_owned(),
+        ));
+    }
+
+    let ml_dsa_keypair = load_ml_dsa_keypair(&data_dir)?;
+
+    Ok(LoadedSecrets::from_parts(
+        keyring,
+        node_secret,
+        ingest_secret,
+        webhook_secret,
+        ml_dsa_keypair,
+    ))
+}
+
+pub(crate) fn sqlite_data_dir(sqlite_path: &str) -> PathBuf {
+    let path = Path::new(sqlite_path);
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+pub(crate) fn decode_hex_exact<const N: usize>(input: &str) -> Option<[u8; N]> {
+    let trimmed = input.trim();
+    if trimmed.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    let bytes = trimmed.as_bytes();
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(*bytes.get(idx * 2)?)?;
+        let lo = hex_nibble(*bytes.get(idx * 2 + 1)?)?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_32_byte_secret(raw: &str) -> [u8; 32] {
+    let trimmed = raw.trim();
+    if let Some(hex_bytes) = decode_hex_exact::<32>(trimmed) {
+        return hex_bytes;
+    }
+    for engine in [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
+        if let Ok(decoded) = engine.decode(trimmed.as_bytes())
+            && let Ok(exact) = <[u8; 32]>::try_from(decoded.as_slice())
+        {
+            return exact;
+        }
+    }
+    blake3::derive_key("haldir-secret-32-v1", trimmed.as_bytes())
+}
+
+fn parse_previous_secrets(raw: &str) -> Result<Vec<(u8, [u8; 32])>, CliError> {
+    let mut out = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((ver_str, secret_str)) = trimmed.split_once(':') else {
+            return Err(CliError::Secret(
+                "previous_secrets_env entries must use `version:secret` format".to_owned(),
+            ));
+        };
+        let version: u8 = ver_str.trim().parse().map_err(|_| {
+            CliError::Secret("invalid key version in previous_secrets_env".to_owned())
+        })?;
+        if secret_str.trim().is_empty() {
+            return Err(CliError::Secret(
+                "empty secret value in previous_secrets_env".to_owned(),
+            ));
+        }
+        out.push((version, decode_32_byte_secret(secret_str)));
+    }
+    Ok(out)
+}
+
+fn read_env_or_file(var_name: &str) -> Result<Option<String>, CliError> {
+    let name = var_name.trim();
+    if name.is_empty() {
+        return Err(CliError::Secret("secret environment variable name must not be empty".to_owned()));
+    }
+    if let Ok(val) = env::var(name) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_owned()));
+        }
+        return Err(CliError::Secret(format!("environment variable `{name}` is set but empty")));
+    }
+
+    let file_var = format!("{name}_FILE");
+    if let Ok(path_str) = env::var(&file_var) {
+        let trimmed_path = path_str.trim();
+        if trimmed_path.is_empty() {
+            return Err(CliError::Secret(format!("environment variable `{file_var}` is empty")));
+        }
+        let path = Path::new(trimmed_path);
+        let content = fs::read_to_string(path).map_err(|err| CliError::io(path, err))?;
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::Secret(format!("secret file `{}` is empty", path.display())));
+        }
+        return Ok(Some(trimmed.to_owned()));
+    }
+
+    Ok(None)
+}
+
+fn load_ml_dsa_keypair(data_dir: &Path) -> Result<Option<Arc<PqSigningKeyPair>>, CliError> {
+    let pk_env = env::var(ENV_ML_DSA_PK_FILE).ok();
+    let sk_env = env::var(ENV_ML_DSA_SK_FILE).ok();
+    let (pk_path, sk_path) = match (pk_env, sk_env) {
+        (Some(pk), Some(sk)) => (PathBuf::from(pk.trim()), PathBuf::from(sk.trim())),
+        (None, None) => {
+            let pk = data_dir.join(ML_DSA_PK_FILENAME);
+            let sk = data_dir.join(ML_DSA_SK_FILENAME);
+            if !pk.exists() || !sk.exists() {
+                return Ok(None);
+            }
+            (pk, sk)
+        }
+        _ => {
+            return Err(CliError::Secret(format!(
+                "both `{ENV_ML_DSA_PK_FILE}` and `{ENV_ML_DSA_SK_FILE}` must be set together"
+            )));
+        }
+    };
+
+    let pk_bytes = fs::read(&pk_path).map_err(|err| CliError::io(&pk_path, err))?;
+    let sk_bytes = fs::read(&sk_path).map_err(|err| CliError::io(&sk_path, err))?;
+    let kp = PqSigningKeyPair::from_bytes(&pk_bytes, &sk_bytes)?;
+    Ok(Some(Arc::new(kp)))
+}

@@ -81,7 +81,8 @@ async fn handle_openapi(State(state): State<HttpState>) -> Response {
 pub(crate) const STANDALONE_ENV_DOMAIN: &str = "standalone-env";
 pub(crate) const STANDALONE_ENV_NAME: &str = "aws";
 
-/// Derives and registers the deterministic standalone `/.env` AWS decoy keypair in `engine`.
+/// Derives and registers the deterministic standalone `/.env` AWS decoy keypair in `engine`
+/// only when not already registered (preserving prior revocations loaded from SQLite).
 pub fn register_standalone_env_canary(
     engine: &mut CanaryEngine,
     node_secret: &[u8; 32],
@@ -89,7 +90,9 @@ pub fn register_standalone_env_canary(
     let canary_id = deterministic_canary_id(node_secret, STANDALONE_ENV_DOMAIN, STANDALONE_ENV_NAME);
     let mut aws = engine.mint_aws_keypair(canary_id);
     aws.created_at_ms = now_unix_ms();
-    engine.register_static(aws.clone());
+    if !engine.has_canary(canary_id) {
+        engine.register_static(aws.clone());
+    }
     aws
 }
 

@@ -6,8 +6,8 @@ use super::ops_actors::{
     op_get_actor, op_load_vfs_overlay, op_save_vfs_overlay, op_upsert_actor, op_upsert_session,
 };
 use super::ops_canaries::{
-    op_count_rows, op_list_audit_events, op_load_active_canaries, op_prune_expired,
-    op_revoke_canary, op_save_canary,
+    op_count_rows, op_list_audit_events, op_load_active_canaries, op_load_all_canaries,
+    op_prune_expired, op_revoke_canary, op_save_canary,
 };
 use super::ops_outbox::{
     op_ack_outbox, op_claim_pending_outbox, op_list_active_delivered_enforcements,
@@ -55,6 +55,7 @@ pub(super) fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<StoreMsg>) {
             }
             StoreMsg::SaveCanary { canary, reply } => reply.send(op_save_canary(&conn, &canary)),
             StoreMsg::LoadActiveCanaries { reply } => reply.send(op_load_active_canaries(&conn)),
+            StoreMsg::LoadAllCanaries { reply } => reply.send(op_load_all_canaries(&conn)),
             StoreMsg::RevokeCanary { id, reply } => reply.send(op_revoke_canary(&conn, id)),
             StoreMsg::PruneExpired { cutoff_ms, reply } => {
                 reply.send(op_prune_expired(&mut conn, cutoff_ms))

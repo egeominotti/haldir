@@ -234,6 +234,15 @@ impl SqliteStore {
             .await
     }
 
+    pub fn load_all_canaries(&self) -> Result<Vec<RegisteredCanary>, StorageError> {
+        self.call_sync(|reply| StoreMsg::LoadAllCanaries { reply })
+    }
+
+    pub async fn load_all_canaries_async(&self) -> Result<Vec<RegisteredCanary>, StorageError> {
+        self.call_async(|reply| StoreMsg::LoadAllCanaries { reply })
+            .await
+    }
+
     /// Marks a canary revoked. Returns `true` if the row existed and transitioned from active
     /// to revoked.
     pub fn revoke_canary(&self, id: CanaryId) -> Result<bool, StorageError> {
