@@ -1,0 +1,34 @@
+---
+---
+<div id="haldir-attack-sim" class="atk-mount" data-attack-sim>
+  <noscript>
+    <div class="atk-card">
+      <div class="atk-head">
+        <span class="atk-title">
+          <span class="atk-dot" aria-hidden="true"></span>INTERACTIVE HONEYPOT
+        </span>
+      </div>
+      <div class="atk-log">
+        <div class="atk-step">
+          <span class="atk-ts">00.0ms</span>
+          <span class="atk-tag atk-tag-ok">ALLOW</span>
+          <span class="atk-msg">Human / Googlebot &rarr; 200 OK upstream</span>
+        </div>
+        <div class="atk-step">
+          <span class="atk-ts">00.4ms</span>
+          <span class="atk-tag atk-tag-trap">TRAP</span>
+          <span class="atk-msg">AI agent obeys hidden comment &rarr; endless fake maze (0 LLM)</span>
+        </div>
+        <div class="atk-step">
+          <span class="atk-ts">00.9ms</span>
+          <span class="atk-tag atk-tag-drop">DROP</span>
+          <span class="atk-msg">Scanner / WAF alert &rarr; tarpit or drop at wire speed</span>
+        </div>
+      </div>
+    </div>
+  </noscript>
+</div>
+
+<script>
+  import '../scripts/attack-sim.js';
+</script>

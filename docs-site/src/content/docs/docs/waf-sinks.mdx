@@ -1,0 +1,172 @@
+---
+title: WAF Bridge & Sinks
+description: Turn Coraza, ModSecurity, and Cloudflare WAF alerts into tarpit containment, plus exploit traps, Linux XDP, Tetragon, and outbox sinks.
+---
+
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+<span id="waf-bridge" />
+
+## Deceptive WAF Bridge
+
+Forward high-confidence WAF alerts to Haldir's control-plane listener to trap attackers silently instead of returning 403.
+
+| Setting | Value |
+| --- | --- |
+| Endpoint | `POST http://127.0.0.1:9090/_haldir/ingest/waf-alert` (`admin_listen_addr` only; `:9091` returns `404`) |
+| Auth Header | `X-Haldir-Signature-256: sha256=<lowercase-hex>` (HMAC-SHA256 over raw body via `HALDIR_INGEST_SECRET`) |
+| Body Cap & Ack | `64 KiB` max (`413` above limit); returns `202 Accepted` JSON (`status`, `action`, `client_ip`) |
+| Metric | `haldir_waf_bridge_alerts_total{source,action}` (`action`: `tarpit`, `drop`, `audit_only`) |
+
+<Aside type="caution" title="Keep Control-Plane Admin Isolated">
+  Bind `admin_listen_addr` to loopback or a private management interface. Never expose `:9090` directly to clients.
+</Aside>
+
+```json title="POST /_haldir/ingest/waf-alert (deny_unknown_fields)"
+{
+  "source": "coraza",
+  "rule_id": "942100",
+  "category": "sqli",
+  "client_ip": "198.51.100.42",
+  "action": "tarpit",
+  "uri": "/api/users?id=1"
+}
+```
+
+`action` defaults to `"tarpit"` and also accepts `"drop"`; `uri` is optional. Allowlisted IPs and `shadow_mode = true` return `202` with `action: "audit_only"`.
+
+<Tabs>
+  <TabItem label="Coraza / ModSecurity">
+```apache title="deploy/proxies/coraza-waf-bridge.conf"
+SecRule REQUEST_URI|REQUEST_HEADERS "@rx (?i)\$\{jndi:(?:ldap|ldaps|rmi|dns|iiop)://" \
+    "id:944150,phase:1,log,pass,tag:'haldir:tarpit',tag:'category:jndi',msg:'Log4Shell JNDI probe'"
+SecRule REQUEST_URI|ARGS "@detectSQLi" \
+    "id:942100,phase:2,log,pass,tag:'haldir:tarpit',tag:'category:sqli',msg:'SQLi detected'"
+```
+
+```bash title="Signed WAF bridge smoke test"
+BODY='{"source":"coraza","rule_id":"942100","category":"sqli","client_ip":"198.51.100.42","action":"tarpit","uri":"/api/users"}'
+SIG="sha256=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$HALDIR_INGEST_SECRET" | awk '{print $NF}')"
+curl -fsS -X POST http://127.0.0.1:9090/_haldir/ingest/waf-alert \
+  -H 'Content-Type: application/json' \
+  -H "X-Haldir-Signature-256: $SIG" \
+  -d "$BODY"
+```
+  </TabItem>
+  <TabItem label="Cloudflare Worker">
+```bash title="Provision Worker secrets (never commit literals)"
+wrangler secret put HALDIR_INGEST_SECRET
+wrangler secret put CLOUDFLARE_BRIDGE_TOKEN
+```
+
+```toml title="wrangler.toml"
+name = "haldir-cloudflare-waf-bridge"
+main = "deploy/proxies/cloudflare-waf-bridge.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+HALDIR_ADMIN_URL = "https://haldir-admin.internal.example.com"
+# Optional: "tarpit" (default) or "drop"
+# HALDIR_DEFAULT_ACTION = "tarpit"
+```
+
+Authenticate inbound webhook calls with `cf-webhook-auth: <CLOUDFLARE_BRIDGE_TOKEN>` or `Authorization: Bearer <CLOUDFLARE_BRIDGE_TOKEN>`. The Worker rejects plain `http://` for non-loopback `HALDIR_ADMIN_URL` hosts.
+  </TabItem>
+</Tabs>
+
+<span id="exploit-traps" />
+
+## Opt-In Exploit Traps
+
+Enable `http.exploit_traps` to serve canary-seeded passive decoys to unambiguous exploit probes with zero false positives.
+
+```toml title="haldir.toml"
+[http]
+exploit_traps = true
+```
+
+Scans request URI plus `User-Agent`, `Referer`, `Authorization`, `Cookie`, `X-Api-Version`, and `X-Forwarded-For` with bounded 4,096-byte single-pass decoding (`haldir_exploit_traps_total{kind}`).
+
+| Metric `kind` | Probe Family | Passive `200 OK` Decoy |
+| --- | --- | --- |
+| `ssrf_cloud_metadata` | AWS (`169.254.169.254`), GCP (`metadata.google.internal`), Alibaba IMDS | JSON `AWS-HMAC` metadata credentials |
+| `log4shell_jndi` | `${jndi:ldap\|ldaps\|rmi\|dns\|iiop://` | `text/plain` staging environment variables |
+| `shellshock` | `() { :;};`, `() { :; };` | `text/plain` staging environment variables |
+| `php_wrapper` | `php://filter`, `php://input`, `expect://`, `data://text/plain;base64,` | `text/plain` staging environment variables |
+| `structural_sqli` | `pg_sleep(`, `waitfor delay`, `extractvalue(`, `updatexml(`, or `UNION SELECT` + catalog markers | JSON service-account query rows |
+| `command_injection_gadget` | `Runtime.getRuntime().exec`, `__import__('os').system` | `text/plain` staging environment variables |
+
+Every decoy passes `PassiveOnlySanitizer::sanitize` and embeds a registered `AKIA` keypair plus a stateless `BearerToken`. Cross-IP AWS SigV4 replays of harvested `AKIA` keys return `403` and emit `RevokeCredential`.
+
+<span id="xdp-tetragon" />
+
+## Linux XDP & Cilium Tetragon
+
+Drop confirmed scanners in Linux kernel XDP and isolate Kubernetes pods via Cilium Tetragon canary events.
+
+| Layer | Mechanism | Safety Guarantee |
+| --- | --- | --- |
+| Linux XDP (`aya-ebpf`) | Pinned BTF maps at `/sys/fs/bpf/haldir` (`ALLOWLIST_V4`/`ALLOWLIST_V6` `LpmTrie`, `BLOCKLIST_V4`/`BLOCKLIST_V6` `HashMap`) | Kernel `LpmTrie` allowlists (including mirrored `::ffff:a.b.c.d/(96+p)`) always beat blocklists |
+| OS Firewall | `enforce.firewall_backend = "nftables" \| "pf"` with `firewall_dry_run` | Allowlist CIDRs never dropped |
+| Cilium Tetragon | `haldir-tetragon` tails JSONL (`json_log_path`) or streams gRPC (`grpc_endpoint`) | Matches `canary_path_prefixes` / `sigkill_policies` and emits `IsolateWorkload` |
+
+```toml title="haldir.toml"
+[enforce]
+firewall_backend = "nftables"   # "none" | "nftables" | "pf"
+firewall_dry_run = true
+ebpf_enabled = false            # Linux + --features ebpf
+ebpf_pin_path = "/sys/fs/bpf/haldir"
+# ebpf_interface = "eth0"
+
+[tetragon]
+enabled = false
+# json_log_path = "/var/run/cilium/tetragon/tetragon.log"
+# grpc_endpoint = "http://127.0.0.1:54321"
+canary_path_prefixes = ["/etc/haldir-canary"]
+sigkill_policies = ["haldir-canary-sigkill"]
+```
+
+<span id="outbox-sinks" />
+
+## Outbox Enforcement Sinks
+
+All enforcement commands persist atomically to SQLite WAL and deliver asynchronously with exponential backoff retries.
+
+<Tabs>
+  <TabItem label="Cloudflare Lists">
+Pushes confirmed `DropIp` addresses to `POST /accounts/{id}/rules/lists/{list_id}/items` after checking allowlists.
+
+```toml title="haldir.toml"
+[enforce]
+cloudflare_account_id = "0123456789abcdef0123456789abcdef"
+cloudflare_list_id = "fedcba9876543210fedcba9876543210"
+cloudflare_api_token_env = "HALDIR_CLOUDFLARE_API_TOKEN"
+# cloudflare_api_base_url = "https://api.cloudflare.com/client/v4"
+```
+  </TabItem>
+  <TabItem label="CrowdSec LAPI">
+Publishes confirmed `DropIp` and IP-backed `TarpitIp` bans to `POST /v1/alerts` (`X-Api-Key`, scenario `haldir/active-deception`).
+
+```toml title="haldir.toml"
+[enforce]
+crowdsec_lapi_url = "http://127.0.0.1:8080"
+crowdsec_api_key_env = "HALDIR_CROWDSEC_API_KEY"
+```
+  </TabItem>
+  <TabItem label="Alerts & SIEM">
+Formats alerts for Slack, Discord, or OCSF v1.1 Detection Finding (`class_uid: 2004`), plus dual-signed SIEM webhooks (`X-Haldir-Signature-256`, `Idempotency-Key`, and NIST FIPS 204 `X-Haldir-Signature-ML-DSA-65`).
+
+```toml title="haldir.toml"
+[enforce]
+alert_webhook_url = "https://hooks.example.com/services/CHANGE_ME"
+alert_format = "ocsf"           # "slack" | "discord" | "ocsf"
+
+webhook_url = "https://siem.example.com/haldir/webhook"
+webhook_secret_env = "HALDIR_WEBHOOK_SECRET"
+webhook_timeout_ms = 3000
+outbox_max_attempts = 10
+outbox_initial_backoff_ms = 500
+outbox_max_backoff_ms = 60000
+```
+  </TabItem>
+</Tabs>

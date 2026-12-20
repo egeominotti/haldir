@@ -1,0 +1,94 @@
+---
+title: Benchmarks & Proofs
+description: Verified Haldir-Bench HQI scorecard, wrk throughput under tarpit saturation, TLA+ models, 11 Kani CBMC proofs, DST, and comparison.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+<span id="hqi" />
+
+## Haldir-Bench Scorecard
+
+Zero-dependency Python suite scores a live unmocked `haldir` binary across 6 weighted pillars and 5 safety gates.
+
+<Aside type="tip" title="Debian 13 Full Run — 97.50 / 100.00 · Grade A+ · PASS">
+  - **Confusion matrix:** `TP=25`, `FN=0`, `TN=150`, `FP=0` → `FPR 0.00%`, `F1 1.0000`, `MCC +1.0000`.
+  - **A/B effectiveness:** `0/20` unprotected baseline vs `25/25` with Haldir (`+100.0 pp`); honest `0/4` out-of-scope app-logic probes (IDOR, generic search, weak login, `/admin/dashboard`).
+  - **Hard disqualifiers:** `0/5` (`BENIGN_FPR_EXCEEDED`, `PASSIVE_BOUNDARY_VIOLATION`, `ALLOWLIST_VIOLATION`, `SECRET_LEAK`, `TARPIT_STARVED_BENIGN`).
+</Aside>
+
+| # | Pillar | Score | Verified Scope |
+| :-: | --- | ---: | --- |
+| 1 | **Classification Quality** | `25.00 / 25` | `25 × MCC`: 5 WordPress decoys, traversal, `400` null-byte, 6 exploit traps, 3 WAFs, `150` benign (`Googlebot/2.1`, shared NAT) |
+| 2 | **Anti-AI Entrapment** | `20.00 / 20` | 5 AI personas (`robots.txt`, `agent.json`, `llms.txt`, comment, VLM SVG); 30-hop coherent WordPress maze |
+| 3 | **Cost Asymmetry** | `15.00 / 15` | `0` upstream hits, `0` LLM calls; cross-IP IMDS `AKIA` + `BearerToken` revocation |
+| 4 | **Security Boundary** | `15.00 / 15` | Right-to-left `XFF`, HMAC `401`, `:check` `404`, `64 KiB` `413`, NAT session, Nginx anti-spoof, allowlist |
+| 5 | **Operational Resilience** | `12.50 / 15` | `64` tarpit floods vs `48` permits (`0` benign errors), `SIGHUP` swaps, RSS `< 128 MiB` *(−2.5: Python harness overhead)* |
+| 6 | **Multi-Protocol & PQ** | `10.00 / 10` | PQ-SSH (`mlkem768x25519` / `sntrup761`); 100% HMAC-SHA256 + FIPS 204 `ML-DSA-65` webhooks |
+
+```bash title="Reproduce Haldir-Bench locally"
+# Official full profile (150 benign reqs, 30 maze hops, 400 latency reqs)
+python3 bench/haldir-bench/haldir_bench.py --binary /usr/local/bin/haldir --full
+
+# Quick CI/CD gate (skip optional Nginx, fail if HQI < 90.0 or any disqualifier triggers)
+python3 bench/haldir-bench/haldir_bench.py --quick --no-nginx --min-hqi 90.0 \
+  --out ./haldir-bench-report.json \
+  --md ./haldir-bench-report.md
+```
+
+<span id="throughput" />
+
+## Throughput & Footprint
+
+Native Linux `wrk` and Nginx runs against real loopback upstreams confirm bulkhead isolation under full tarpit saturation.
+
+| Workload | Throughput / Latency | Footprint / Errors |
+| --- | --- | --- |
+| `/_haldir/check` (`ArcSwap` `BanTable`) | `288k req/s` | Lock-free reads, `0` errors |
+| Inline proxy (clean traffic) | `102,181 req/s` · `0.98 ms p99` | `0` errors |
+| Inline proxy (100% tarpit saturation) | `99,821 req/s` · `1.15 ms p99` | `0` benign errors |
+| Daemon footprint | `~20–22 MiB` RSS | `33` open FDs |
+| Linux XDP `LpmTrie` | `1.1 µs` pass · `1.6–2.3 µs` drop | Kernel allowlist beats blocklist |
+
+<span id="formal-proofs" />
+
+## Formal Proofs & DST
+
+Userspace forbids `unsafe_code` and denies panics; safety properties are checked by TLA+, 11 Kani proofs, and DST.
+
+- **`HaldirSafety.tla`:** `InvZeroFalsePositiveBenign`, `InvAllowlistProtected`, `InvXdpAllowlistPrecedence`, `InvTarpitReachable`, `InvFailOpenInline`, `InvCanaryRevocationMonotonic`, `InvPassiveOnlyAlphabet`, `PropEpochMonotonic`.
+- **`HaldirRouter.tla`:** `InvBoundedLlmConcurrency`, `InvBoundedSessionBudget`, `InvBulkheadIsolation`, `PropBulkheadIndependence`, `InvNoScannerLlmSpend`, `LivenessOutboxDelivery`.
+- **`HaldirSafetyTrace.tla`:** Code-to-model refinement of real Rust execution traces (`export_tla_trace`): `InvInitRefines`, `PropRefines`, `PropTraceCompletes`.
+
+| Crate / Module | `#[kani::proof]` Harness | Proven Property |
+| --- | --- | --- |
+| `haldir-core::tarpit` | `verify_passive_sanitizer_blocks_active_offense` | Rejects active reverse-shell/hack-back payloads (`/dev/tcp`, `ncat`, `mkfifo`) |
+| `haldir-core::tarpit` | `verify_passive_sanitizer_escape_normalization` | Normalizes escape sequences before passive-boundary checks |
+| `haldir-core::tarpit` | `verify_passive_sanitizer_parse_origin` | Validates allowed origin parsing without panic or bypass |
+| `haldir-core::canary` | `verify_stateless_frame_no_panic_and_tamper_rejected` | Panic-free frame decode; rejects 1-bit tamper |
+| `haldir-core::canary` | `verify_ct_eq_bytes_length_and_equality` | Constant-time equality enforces exact length and byte match |
+| `haldir-core::canonical` | `verify_normalize_path_no_panic_and_clean` | Rejects null bytes, bounds length, eliminates traversal |
+| `haldir-core::proxy_v2` | `verify_parse_proxy_v2_no_panic_and_bounds` | Panic-free 64-byte parse with `HEADER_LEN <= consumed <= len` |
+| `haldir-core::classifier` | `verify_allowlist_and_zero_fp_invariants` | Allowlist (IPv4-mapped IPv6), zero-FP benign, fail-open, monotonic epoch |
+| `haldir-core::router` | `verify_router_budget_never_overflows_or_exceeds` | Concurrency permits and session token budgets never overflow |
+| `haldir-core::vfs` | `verify_vfs_quotas_never_exceeded` | SSH decoy VFS writes stay within inode, byte, and depth quotas |
+| `haldir-ebpf-common` | `verify_xdp_allowlist_precedence_and_ttl` | `evaluate_xdp_lookup` passes allowlists, expired TTLs, and tarpits |
+
+```bash title="Run TLA+, Chaos DST, and Honeyval"
+./scripts/verify-tla.sh
+haldir sim --seeds 500 --ticks 1000
+haldir eval --seed 1
+```
+
+<span id="comparison" />
+
+## Comparison Matrix
+
+Architectural trade-offs against hosted mazes, client proof-of-work gates, Markov tarpits, and Python SSH honeypots.
+
+| Project | Deployment Model | Primary Surface | Key Difference vs. Haldir |
+| --- | --- | --- | --- |
+| **Cloudflare AI Labyrinth** | Proprietary SaaS | HTTP maze | Haldir is self-hosted Apache-2.0 across any proxy plus MCP, VLM, PQ-SSH, XDP, and Tetragon |
+| **Anubis** | Self-hosted JS PoW | HTTP gate | Haldir adds zero browser PoW latency; humans and Googlebot pass untouched while traps divert bots |
+| **Nepenthes / iocaine** | Self-hosted Markov | HTTP tarpit | Haldir adds cryptographic canaries, NAT-safe forward-auth, WAF bridge, multi-protocol traps, and formal proofs |
+| **Cowrie** | Python daemon | SSH / Telnet | Haldir ships one Rust binary covering HTTP/MCP/VLM, PQ-SSH (`mlkem768x25519`), and Linux XDP |

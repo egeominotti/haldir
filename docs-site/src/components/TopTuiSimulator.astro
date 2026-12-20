@@ -1,0 +1,72 @@
+---
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
+---
+<div id="operate" class="hm-container-wide" data-hm-tabs>
+  <div class="hm-section-head">
+    <div>
+      <span class="hm-kicker">01 &middot; Terminal UI</span>
+      <h2 id="heading-live-top">Live dashboard.</h2>
+    </div>
+    <div class="hm-op-switch" style="margin-bottom: 0;">
+      <div class="hm-cmd-pill">
+        <code>$ haldir top --demo</code>
+        <button class="hm-copy-btn" type="button" data-copy-text="haldir top --demo">Copy</button>
+      </div>
+      <div style="display: inline-flex; align-items: center; gap: 0.35rem;" role="tablist" aria-label="Terminal view mode">
+        <button
+          id="tab-tui-interactive"
+          class="hm-op-tab is-active"
+          type="button"
+          role="tab"
+          data-tab-target="panel-tui-interactive"
+          aria-controls="panel-tui-interactive"
+          aria-selected="true"
+        >Interactive TUI</button>
+        <button
+          id="tab-tui-gif"
+          class="hm-op-tab"
+          type="button"
+          role="tab"
+          data-tab-target="panel-tui-gif"
+          aria-controls="panel-tui-gif"
+          aria-selected="false"
+        >Recorded GIF</button>
+      </div>
+    </div>
+  </div>
+
+  <div
+    id="panel-tui-interactive"
+    role="tabpanel"
+    data-tab-panel
+    aria-labelledby="tab-tui-interactive"
+  >
+    <div id="haldir-tui-sim" data-tui-sim></div>
+    <noscript>
+      <p>Run <code>haldir top --demo</code> or switch to Recorded GIF.</p>
+    </noscript>
+  </div>
+
+  <div
+    id="panel-tui-gif"
+    role="tabpanel"
+    data-tab-panel
+    aria-labelledby="tab-tui-gif"
+    hidden
+  >
+    <figure class="hm-gif-frame">
+      <img
+        src={`${base}assets/haldir-demo.gif`}
+        alt="Haldir live demo — AI agent trapped in zero-LLM maze"
+        width="940"
+        height="540"
+        loading="lazy"
+      />
+    </figure>
+  </div>
+</div>
+
+<script>
+  import '../scripts/tui-sim.js';
+</script>

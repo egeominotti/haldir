@@ -1,0 +1,434 @@
+/* ============================================================================
+   HALDIR — Production Starlight Theme (Linear × Vercel × bunqueue.dev)
+   Deep Obsidian Slate + Surgical Perimeter Emerald + Crisp Light Mode
+   ============================================================================ */
+
+:root,
+:root[data-theme='dark'],
+::backdrop {
+  /* Typography */
+  --sl-font: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --sl-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Haldir Core Palette — Deep Obsidian Slate */
+  --haldir-bg: #08090c;
+  --haldir-panel: #0e1016;
+  --haldir-panel-2: #151923;
+  --haldir-line: rgba(255, 255, 255, 0.08);
+  --haldir-line-strong: rgba(255, 255, 255, 0.16);
+  --haldir-ink: #f8fafc;
+  --haldir-body: #cbd5e1;
+  --haldir-muted: #94a3b8;
+  --haldir-dim: #7f8ca0;
+
+  /* Surgical Perimeter Emerald Accent */
+  --haldir-brand: #34d399;
+  --haldir-brand-solid: #10b981;
+  --haldir-brand-soft: rgba(16, 185, 129, 0.12);
+  --haldir-brand-border: rgba(16, 185, 129, 0.30);
+
+  /* Semantic Telemetry */
+  --haldir-ok: #34d399;
+  --haldir-ok-soft: rgba(52, 211, 153, 0.13);
+  --haldir-warn: #f59e0b;
+  --haldir-warn-soft: rgba(245, 158, 11, 0.14);
+  --haldir-crit: #f87171;
+  --haldir-crit-soft: rgba(248, 113, 113, 0.14);
+
+  /* Always-Dark Obsidian Terminal Tokens (Theme-Invariant) */
+  --term-bg: #0a0c10;
+  --term-surface: #10131b;
+  --term-elev: #171b26;
+  --term-ink: #f1f5f9;
+  --term-muted: #94a3b8;
+  --term-dim: #788497;
+  --term-line: rgba(255, 255, 255, 0.09);
+  --term-line-strong: rgba(255, 255, 255, 0.18);
+  --term-double: #64748b;
+  --term-brand: #34d399;
+  --term-brand-solid: #10b981;
+  --term-brand-soft: rgba(16, 185, 129, 0.15);
+  --term-brand-border: rgba(52, 211, 153, 0.34);
+  --term-ok: #34d399;
+  --term-ok-soft: rgba(52, 211, 153, 0.14);
+  --term-warn: #fbbf24;
+  --term-warn-soft: rgba(245, 158, 11, 0.16);
+  --term-crit: #f87171;
+  --term-crit-soft: rgba(248, 113, 113, 0.16);
+
+  /* Layered Elevation Shadows + Top-Edge Specular Sheen */
+  --shadow-sm:
+    0 1px 0 rgba(255, 255, 255, 0.05) inset,
+    0 1px 2px rgba(0, 0, 0, 0.45),
+    0 4px 12px rgba(0, 0, 0, 0.28);
+  --shadow-md:
+    0 1px 0 rgba(255, 255, 255, 0.06) inset,
+    0 6px 20px rgba(0, 0, 0, 0.45),
+    0 2px 6px rgba(0, 0, 0, 0.35);
+  --shadow-lg:
+    0 1px 0 rgba(255, 255, 255, 0.08) inset,
+    0 24px 64px -12px rgba(0, 0, 0, 0.72),
+    0 10px 24px -8px rgba(0, 0, 0, 0.55);
+
+  /* Starlight Dark Mode Mapping */
+  --sl-color-bg: #08090c;
+  --sl-color-bg-nav: rgba(8, 9, 12, 0.82);
+  --sl-color-bg-sidebar: #08090c;
+  --sl-color-bg-inline-code: #151923;
+  --sl-color-hairline: rgba(255, 255, 255, 0.08);
+  --sl-color-hairline-light: rgba(255, 255, 255, 0.07);
+  --sl-color-hairline-shade: rgba(255, 255, 255, 0.08);
+
+  --sl-color-white: #f8fafc;
+  --sl-color-gray-1: #e2e8f0;
+  --sl-color-gray-2: #cbd5e1;
+  --sl-color-gray-3: #94a3b8;
+  --sl-color-gray-4: #64748b;
+  --sl-color-gray-5: #1e2432;
+  --sl-color-gray-6: #0e1016;
+  --sl-color-black: #08090c;
+
+  --sl-color-accent-low: rgba(16, 185, 129, 0.14);
+  --sl-color-accent: #10b981;
+  --sl-color-accent-high: #34d399;
+
+  --sl-color-text: var(--haldir-body);
+  --sl-color-text-accent: var(--haldir-brand);
+  --sl-color-text-invert: #052e20;
+  --sl-color-bg-accent: #10b981;
+
+  --sl-nav-height: 3.75rem;
+}
+
+/* ============================================================================
+   Light Mode — Stripe / Linear Precision
+   ============================================================================ */
+:root[data-theme='light'],
+[data-theme='light'] ::backdrop {
+  --haldir-bg: #ffffff;
+  --haldir-panel: #f8fafc;
+  --haldir-panel-2: #f1f5f9;
+  --haldir-line: #e2e8f0;
+  --haldir-line-strong: #cbd5e1;
+  --haldir-ink: #0f172a;
+  --haldir-body: #334155;
+  --haldir-muted: #475569;
+  --haldir-dim: #64748b;
+
+  --haldir-brand: #046c4e;
+  --haldir-brand-solid: #046c4e;
+  --haldir-brand-soft: rgba(4, 108, 78, 0.09);
+  --haldir-brand-border: rgba(4, 108, 78, 0.28);
+
+  --haldir-ok: #046c4e;
+  --haldir-ok-soft: rgba(4, 108, 78, 0.10);
+  --haldir-warn: #b45309;
+  --haldir-warn-soft: rgba(180, 83, 9, 0.10);
+  --haldir-crit: #dc2626;
+  --haldir-crit-soft: rgba(220, 38, 38, 0.10);
+
+  --shadow-sm:
+    0 1px 0 rgba(255, 255, 255, 0.9) inset,
+    0 1px 2px rgba(15, 23, 42, 0.05),
+    0 3px 10px rgba(15, 23, 42, 0.04);
+  --shadow-md:
+    0 1px 0 rgba(255, 255, 255, 0.9) inset,
+    0 8px 24px -6px rgba(15, 23, 42, 0.09),
+    0 2px 6px rgba(15, 23, 42, 0.05);
+  --shadow-lg:
+    0 1px 0 rgba(255, 255, 255, 0.06) inset,
+    0 24px 56px -14px rgba(15, 23, 42, 0.22),
+    0 8px 20px -6px rgba(15, 23, 42, 0.12);
+
+  /* Starlight Light Mode Mapping */
+  --sl-color-bg: #ffffff;
+  --sl-color-bg-nav: rgba(255, 255, 255, 0.88);
+  --sl-color-bg-sidebar: #f8fafc;
+  --sl-color-bg-inline-code: #f1f5f9;
+  --sl-color-hairline: #e2e8f0;
+  --sl-color-hairline-light: #e2e8f0;
+  --sl-color-hairline-shade: #e2e8f0;
+
+  --sl-color-white: #0f172a;
+  --sl-color-gray-1: #1e293b;
+  --sl-color-gray-2: #334155;
+  --sl-color-gray-3: #475569;
+  --sl-color-gray-4: #64748b;
+  --sl-color-gray-5: #cbd5e1;
+  --sl-color-gray-6: #f1f5f9;
+  --sl-color-gray-7: #f8fafc;
+  --sl-color-black: #ffffff;
+
+  --sl-color-accent-low: rgba(4, 108, 78, 0.10);
+  --sl-color-accent: #046c4e;
+  --sl-color-accent-high: #03543f;
+
+  --sl-color-text: var(--haldir-body);
+  --sl-color-text-accent: #046c4e;
+  --sl-color-text-invert: #ffffff;
+  --sl-color-bg-accent: #046c4e;
+}
+
+/* ============================================================================
+   Base Typography & Document Polish
+   ============================================================================ */
+html {
+  background-color: var(--haldir-bg);
+  scroll-behavior: smooth;
+}
+
+body {
+  background-color: var(--haldir-bg);
+  color: var(--haldir-body);
+  font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+h1,
+h2,
+h3 {
+  letter-spacing: -0.025em;
+}
+
+h1 {
+  letter-spacing: -0.03em;
+}
+
+h2,
+h3 {
+  letter-spacing: -0.02em;
+}
+
+::selection {
+  background-color: var(--haldir-brand-soft);
+  color: var(--haldir-ink);
+}
+
+:focus-visible {
+  outline: 2px solid var(--haldir-brand-solid);
+  outline-offset: 2px;
+}
+
+/* ============================================================================
+   Starlight Header, Site Title, Sidebar & Navigation
+   ============================================================================ */
+header.header {
+  background-color: var(--sl-color-bg-nav);
+  backdrop-filter: blur(16px) saturate(140%);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
+  border-bottom: 1px solid var(--sl-color-hairline);
+}
+
+.site-title {
+  font-family: var(--sl-font-mono);
+  letter-spacing: 0.06em;
+  font-weight: 700;
+  font-size: 0.96rem;
+  color: var(--haldir-ink);
+  gap: 0.6rem;
+}
+
+.site-title img {
+  height: 1.55rem;
+  width: 1.55rem;
+}
+
+nav.sidebar .sidebar-pane {
+  background-color: var(--sl-color-bg-sidebar);
+  border-inline-end: 1px solid var(--sl-color-hairline);
+}
+
+nav.sidebar a {
+  border-radius: 6px;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+nav.sidebar a:hover:not([aria-current='page']) {
+  background-color: var(--haldir-panel-2);
+  color: var(--haldir-ink);
+}
+
+nav.sidebar a[aria-current='page'],
+nav.sidebar a[aria-current='page']:hover,
+nav.sidebar a[aria-current='page']:focus {
+  background-color: var(--haldir-brand-soft);
+  color: var(--haldir-brand);
+  box-shadow: inset 0 0 0 1px var(--haldir-brand-border);
+  font-weight: 600;
+}
+
+nav.sidebar .top-level > li + li {
+  margin-top: 0.85rem;
+}
+
+starlight-toc a[aria-current='true'] {
+  color: var(--haldir-brand);
+  font-weight: 600;
+}
+
+site-search button[data-open-modal] {
+  border-radius: 8px;
+  border: 1px solid var(--haldir-line);
+  background-color: var(--haldir-panel);
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+site-search button[data-open-modal]:hover {
+  border-color: var(--haldir-line-strong);
+  background-color: var(--haldir-panel-2);
+}
+
+/* ============================================================================
+   Docs Prose, Inline Code, Tables & Expressive Code Refinement
+   ============================================================================ */
+.sl-markdown-content code:not(pre code):not(:where(.hm-landing *)) {
+  border: 1px solid var(--haldir-line);
+  border-radius: 5px;
+  font-family: var(--sl-font-mono);
+  font-size: 0.84em;
+}
+
+.sl-markdown-content .expressive-code {
+  margin-block: 1.25rem;
+}
+
+.sl-markdown-content .expressive-code .frame {
+  border-radius: 10px;
+  border: 1px solid var(--haldir-line);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+.sl-markdown-content .expressive-code pre {
+  border: none !important;
+}
+
+.sl-markdown-content table:not(:where(.hm-landing *)) {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 0.92rem;
+}
+
+.sl-markdown-content th:not(:where(.hm-landing *)) {
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--haldir-muted);
+  border-bottom: 1px solid var(--haldir-line-strong);
+}
+
+.sl-markdown-content td:not(:where(.hm-landing *)) {
+  border-bottom: 1px solid var(--haldir-line);
+}
+
+.starlight-aside {
+  border-radius: 10px;
+}
+
+.pagination-links a {
+  border-radius: 10px;
+  border: 1px solid var(--haldir-line);
+  background-color: var(--haldir-panel);
+  box-shadow: var(--shadow-sm);
+  transition: border-color 150ms ease, transform 150ms ease;
+}
+
+.pagination-links a:hover {
+  border-color: var(--haldir-brand-border);
+  transform: translateY(-1px);
+}
+
+/* ============================================================================
+   CRITICAL: Full-Width Splash Homepage Overrides (bunqueue.dev pattern)
+   Scoped strictly to pages rendering .hm-landing so docs pages stay untouched
+   ============================================================================ */
+.main-pane:has(.hm-landing) {
+  width: 100%;
+}
+
+.main-pane:has(.hm-landing) main {
+  padding: 0;
+}
+
+.main-pane:has(.hm-landing) .sl-container {
+  max-width: 100%;
+  margin: 0;
+}
+
+.main-pane:has(.hm-landing) .content-panel {
+  padding: 0;
+  border-top: none;
+}
+
+/* Hide Starlight's default page title panel & empty docs footer on splash home */
+.main-pane:has(.hm-landing) .content-panel:has(#_top):not(:has(.hm-landing)),
+.main-pane:has(.hm-landing) .sl-container > footer {
+  display: none;
+}
+
+.main-pane:has(.hm-landing) .sl-markdown-content {
+  margin-top: 0;
+}
+
+/* Zero-specificity unlayered resets beat @layer starlight.content prose rules
+   while letting every class in home.css apply cleanly without specificity wars */
+:where(.sl-markdown-content .hm-landing),
+:where(.sl-markdown-content .hm-landing) :where(:not(a, strong, em, del, span, input, code, br) + :not(a, strong, em, del, span, input, code, br)),
+:where(.sl-markdown-content .hm-landing) :where(:not(h1, h2, h3, h4, h5, h6) + :is(h1, h2, h3, h4, h5, h6)),
+:where(.sl-markdown-content .hm-landing) :where(li + li, dt + dd, dd + dd) {
+  margin-top: 0;
+}
+
+:where(.sl-markdown-content .hm-landing) :where(h1, h2, h3, h4, h5, h6) {
+  margin: 0;
+  color: inherit;
+}
+
+:where(.sl-markdown-content .hm-landing) :where(p, ul, ol, pre, blockquote) {
+  margin: 0;
+}
+
+:where(.sl-markdown-content .hm-landing) :where(a) {
+  color: inherit;
+  text-decoration: none;
+}
+
+:where(.sl-markdown-content .hm-landing) :where(code) {
+  background-color: transparent;
+  margin-block: 0;
+  padding: 0;
+  border: none;
+  font-size: inherit;
+}
+
+:where(.sl-markdown-content .hm-landing) :where(pre) {
+  border: none;
+  padding: 0;
+  background-color: transparent;
+}
+
+:where(.sl-markdown-content .hm-landing) :where(table) {
+  display: table;
+  overflow: visible;
+  width: 100%;
+  border-collapse: collapse;
+}
+
+:where(.sl-markdown-content .hm-landing) :where(th, td) {
+  padding: 0;
+  border-bottom: none;
+  vertical-align: middle;
+}
+
+:where(.sl-markdown-content .hm-landing) :where(svg) {
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}

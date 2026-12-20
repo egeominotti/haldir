@@ -1,0 +1,415 @@
+---
+title: Reverse Proxies
+description: Listener separation, anti-spoofing headers, streaming tarpit configs for Nginx, Caddy, Traefik, Envoy, HAProxy, and Kubernetes.
+---
+
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+<span id="listeners" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Listener Separation
+
+Isolate data-plane forward-auth checks from control-plane admin endpoints and public deception listeners.
+
+| Port (Default) | Config Key | Exposure & Routes |
+| --- | --- | --- |
+| `127.0.0.1:9091` | `http.check_listen_addr` | **Data-plane only:** serves `/_haldir/check*` exclusively (zero access to `/metrics` or ingest) |
+| `127.0.0.1:9090` | `http.admin_listen_addr` | **Control-plane loopback-only:** `/metrics`, `/_haldir/ingest/canary-trip`, `/_haldir/ingest/waf-alert` |
+| `127.0.0.1:8080` | `http.listen_addr` | **Tarpit / inline proxy:** standalone/inline HTTP + optional native PQ-TLS 1.3 (`X25519MLKEM768` via `tls_cert_path`/`tls_key_path`) |
+| `127.0.0.1:2222` | `ssh.listen_addr` | **PQ-SSH honeypot:** `russh` VFS shell and pre-banner slow tarpit |
+
+<span id="anti-spoofing" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Anti-Spoofing & Fail-Open
+
+Forward-auth routing must trust only Haldir's upstream response headers and disable proxy response buffering.
+
+<Aside type="caution" title="Never Read Client Request Headers">
+Always capture `$upstream_http_x_haldir_action` (from Haldir's `/_haldir/check` response)—never `$http_x_haldir_action`, which any client can spoof. Keep `proxy_intercept_errors off` so real upstream `403`s pass through untouched, disable buffering (`proxy_buffering off` / `flush_interval -1`) for streaming tarpits, and bound checks with fail-open `inline_decision_timeout_ms` (`10` ms default).
+</Aside>
+
+<span id="snippets" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Hardened Proxy Snippets
+
+Print any single config or export all six directly from the installer without root privileges.
+
+```bash title="Generate hardened reverse-proxy configs"
+sh install.sh --print-proxy nginx              # nginx|caddy|traefik|envoy|haproxy|k8s
+sh install.sh --proxy all --proxy-out ./proxies
+```
+
+<Tabs>
+  <TabItem label="Nginx">
+```nginx title="nginx.conf"
+# Haldir universal auth_request integration for Nginx
+# Keeps proxy_intercept_errors off so real upstream 403s pass through untouched,
+# and captures Haldir's response header via $upstream_http_x_haldir_action
+# (never client-supplied request headers).
+# Assumes:
+#   - Real upstream app listens on 127.0.0.1:3000
+#   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
+#   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
+
+upstream real_app {
+    server 127.0.0.1:3000;
+    keepalive 64;
+}
+
+upstream haldir_check {
+    server 127.0.0.1:9091;
+    keepalive 32;
+}
+
+upstream haldir_tarpit {
+    server 127.0.0.1:8080;
+    keepalive 32;
+}
+
+server {
+    listen 80;
+    server_name example.internal;
+
+    location = /_haldir/check {
+        internal;
+        proxy_pass http://haldir_check/_haldir/check;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header X-Original-URI $request_uri;
+        proxy_set_header X-Forwarded-Uri $request_uri;
+        proxy_set_header X-Forwarded-Method $request_method;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_connect_timeout 50ms;
+        proxy_read_timeout 50ms;
+    }
+
+    location @haldir_denied {
+        if ($haldir_action != "tarpit") {
+            return 403 "Forbidden\n";
+        }
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_buffering off;
+        proxy_pass http://haldir_tarpit;
+    }
+
+    location / {
+        auth_request /_haldir/check;
+        auth_request_set $haldir_decision $upstream_http_x_haldir_decision;
+        auth_request_set $haldir_action $upstream_http_x_haldir_action;
+        proxy_intercept_errors off;
+        error_page 403 = @haldir_denied;
+
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_buffering off;
+        proxy_pass http://real_app;
+    }
+}
+```
+  </TabItem>
+  <TabItem label="Caddy">
+```text title="Caddyfile"
+# Haldir universal forward_auth integration for Caddy 2.x
+# Assumes:
+#   - Real upstream app listens on 127.0.0.1:3000
+#   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
+#   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
+
+example.internal {
+	handle {
+		forward_auth 127.0.0.1:9091 {
+			uri /_haldir/check
+			copy_headers X-Haldir-Decision X-Haldir-Action
+			header_up X-Forwarded-Uri {uri}
+			header_up X-Forwarded-Method {method}
+			header_up X-Forwarded-Host {host}
+			header_up X-Real-IP {remote_host}
+			@tarpit header X-Haldir-Action tarpit
+			handle_response @tarpit {
+				reverse_proxy 127.0.0.1:8080 {
+					flush_interval -1
+					header_up X-Real-IP {remote_host}
+					header_up X-Forwarded-For {remote_host}
+				}
+			}
+			@blocked header X-Haldir-Decision block
+			handle_response @blocked {
+				respond "Forbidden" 403
+			}
+		}
+
+		reverse_proxy 127.0.0.1:3000 {
+			flush_interval -1
+		}
+	}
+}
+```
+  </TabItem>
+  <TabItem label="Traefik">
+```yaml title="traefik.yml"
+# Haldir universal forwardAuth integration for Traefik v3
+# Uses ?tarpit_status=418 so the errors middleware catches ONLY Haldir tarpit decisions
+# without hijacking legitimate upstream 403 or Haldir hard-block 403 responses.
+# Assumes:
+#   - Real upstream app listens on 127.0.0.1:3000
+#   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
+#   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
+
+http:
+  middlewares:
+    haldir-check:
+      forwardAuth:
+        address: "http://127.0.0.1:9091/_haldir/check?tarpit_status=418"
+        trustForwardHeader: true
+        authResponseHeaders:
+          - "X-Haldir-Decision"
+          - "X-Haldir-Action"
+    haldir-tarpit-errors:
+      errors:
+        status:
+          - "418"
+        service: haldir-tarpit-svc
+        query: "/{url}"
+
+  routers:
+    app-router:
+      rule: "Host(`example.internal`)"
+      entryPoints:
+        - websecure
+      middlewares:
+        - haldir-tarpit-errors
+        - haldir-check
+      service: real-app-svc
+
+  services:
+    real-app-svc:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:3000"
+    haldir-tarpit-svc:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:8080"
+```
+  </TabItem>
+  <TabItem label="Envoy">
+```yaml title="envoy.yaml"
+# Haldir ext_authz HTTP integration for Envoy Proxy (v3)
+# Assumes:
+#   - Real upstream app listens on 127.0.0.1:3000
+#   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
+#   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
+# Note: ext_authz returns 403 with X-Haldir-Decision / X-Haldir-Action directly;
+# add a Lua/Wasm filter targeting the haldir_tarpit cluster to stream tarpit responses.
+
+static_resources:
+  listeners:
+    - name: ingress_http
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 8000 }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: ingress_http
+                route_config:
+                  name: local_route
+                  virtual_hosts:
+                    - name: backend
+                      domains: ["*"]
+                      routes:
+                        - match: { prefix: "/" }
+                          route: { cluster: real_app }
+                http_filters:
+                  - name: envoy.filters.http.ext_authz
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+                      transport_api_version: V3
+                      failure_mode_allow: true
+                      http_service:
+                        server_uri:
+                          uri: http://127.0.0.1:9091
+                          cluster: haldir_check
+                          timeout: 0.05s
+                        path_prefix: /_haldir/check
+                        authorization_request:
+                          allowed_headers:
+                            patterns:
+                              - exact: authorization
+                              - exact: x-api-key
+                              - exact: cookie
+                              - exact: x-forwarded-for
+                              - exact: x-forwarded-uri
+                              - exact: user-agent
+                        authorization_response:
+                          allowed_client_headers:
+                            patterns:
+                              - exact: x-haldir-decision
+                              - exact: x-haldir-action
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+  clusters:
+    - name: real_app
+      type: STATIC
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: real_app
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: 3000 }
+    - name: haldir_check
+      type: STATIC
+      connect_timeout: 0.05s
+      load_assignment:
+        cluster_name: haldir_check
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: 9091 }
+    - name: haldir_tarpit
+      type: STATIC
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: haldir_tarpit
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: 8080 }
+```
+  </TabItem>
+  <TabItem label="HAProxy">
+```text title="haproxy.cfg"
+# Haldir integration for HAProxy (PROXY protocol v2 + /_haldir/check routing)
+# Assumes:
+#   - Real upstream app listens on 127.0.0.1:3000
+#   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
+#   - Haldir inline/tarpit listener (with proxy_protocol_v2 = true) listens on 127.0.0.1:8080
+
+global
+    log stdout format raw local0
+    maxconn 4096
+
+defaults
+    mode http
+    timeout connect 500ms
+    timeout client  30s
+    timeout server  30s
+
+frontend http_ingress
+    bind *:443 ssl crt /etc/ssl/certs/site.pem
+    option forwardfor
+
+    # lua.haldir_check queries http://127.0.0.1:9091/_haldir/check (fail-open)
+    # and sets txn.haldir_action / txn.haldir_decision from Haldir's response headers.
+    http-request lua.haldir_check if { path_beg / }
+    use_backend haldir_tarpit if { var(txn.haldir_action) -m str tarpit }
+    http-request deny deny_status 403 if { var(txn.haldir_decision) -m str block }
+
+    default_backend real_app
+
+backend real_app
+    option http-keep-alive
+    server app1 127.0.0.1:3000 check
+
+backend haldir_check
+    timeout connect 50ms
+    timeout server 50ms
+    server haldir_check1 127.0.0.1:9091 check
+
+backend haldir_tarpit
+    # Forward true client IP via binary PROXY protocol v2
+    server tarpit1 127.0.0.1:8080 send-proxy-v2 check
+```
+  </TabItem>
+  <TabItem label="Kubernetes">
+```yaml title="ingress.yaml"
+# Haldir external auth integration for Kubernetes NGINX Ingress Controller
+# Captures Haldir's response header via $upstream_http_x_haldir_action
+# (never client-supplied request headers) with proxy_intercept_errors off.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: protected-app
+  namespace: production
+  annotations:
+    nginx.ingress.kubernetes.io/auth-url: "http://haldir-check.haldir.svc.cluster.local:9091/_haldir/check"
+    nginx.ingress.kubernetes.io/auth-method: "GET"
+    nginx.ingress.kubernetes.io/auth-response-headers: "X-Haldir-Decision,X-Haldir-Action"
+    nginx.ingress.kubernetes.io/auth-snippet: |
+      proxy_set_header X-Forwarded-Uri $request_uri;
+      proxy_set_header X-Original-URI $request_uri;
+      proxy_set_header X-Forwarded-Method $request_method;
+      proxy_set_header X-Forwarded-Host $host;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_connect_timeout 50ms;
+      proxy_read_timeout 50ms;
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      auth_request_set $haldir_action $upstream_http_x_haldir_action;
+      proxy_buffering off;
+      proxy_intercept_errors off;
+      error_page 403 = @haldir_denied;
+    nginx.ingress.kubernetes.io/server-snippet: |
+      location @haldir_denied {
+        if ($haldir_action != "tarpit") {
+          return 403 "Forbidden\n";
+        }
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_buffering off;
+        proxy_pass http://haldir-tarpit.haldir.svc.cluster.local:8080;
+      }
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: app.example.internal
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: real-app
+                port:
+                  number: 3000
+```
+  </TabItem>
+</Tabs>
+
+<span id="nat-proxy-v2" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## NAT-Safe Sessions & PROXY v2
+
+Scope forwarding headers to `trusted_proxies`, isolate shared NAT via `ActorKey::Session`, and enable HAProxy `send-proxy-v2`.
+
+```toml title="haldir.toml"
+trusted_proxies = ["127.0.0.1/8", "::1/128", "10.0.0.0/8"]
+nat_safe_inline_blocking = true
+
+[http]
+proxy_protocol_v2 = true   # pair with HAProxy `send-proxy-v2`
+
+[ssh]
+proxy_protocol_v2 = true   # optional TCP PROXY v2 for L4 load balancers
+```

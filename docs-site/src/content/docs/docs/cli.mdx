@@ -1,0 +1,126 @@
+---
+title: CLI, TUI & SIGHUP
+description: Complete Haldir CLI subcommands, interactive monochrome SOC TUI keybindings, forensic reports, zero-downtime SIGHUP reload, and secret hygiene.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+<span id="commands" />
+
+## CLI Commands
+
+The single `haldir` binary handles initialization, daemon execution, validation, canaries, telemetry, reports, and simulation.
+
+| Command | Flags & Defaults | Purpose |
+| --- | --- | --- |
+| `haldir init` | `--output haldir.toml`, `--data-dir ./haldir-data`, `--profile default\|wordpress\|api\|mcp\|k8s`, `--force` | Generate mode-`0600` keys, starter TOML, and SQLite WAL DB |
+| `haldir run` | `--config <path>`, `--quiet` | Start the Haldir HTTP/SSH/enforcement daemon |
+| `haldir validate-config` | `--config <path>` | Parse and validate TOML without binding sockets |
+| `haldir canary generate` | `--kind route\|aws-key\|bearer\|api-key\|mcp-tool\|semantic\|ssh-pubkey`, `--config <path>`, `--pubkey <sha256>` | Mint and persist a canary artifact in SQLite |
+| `haldir canary revoke` | `--id <16-hex-id>`, `--config <path>` | Revoke an active canary by its 16-char hex ID |
+| `haldir top` | `--config`, `--metrics-url`, `--sqlite-path`, `--interval-ms 1000`, `--once`, `--demo`, `--demo-steps 90` | Live 4-tab SOC TUI, snapshot mode, or zero-LLM demo |
+| `haldir report` | `--config`, `--sqlite-path`, `--actor`, `--format markdown\|json`, `--since-hours 0`, `--limit 5000`, `--output` | Generate per-attacker kill-chain and SOC ROI report |
+| `haldir sim` | `--seeds <n>`, `--ticks <n>`, `--seed 1`, `--mode standalone\|inline` | Run deterministic fault-injected simulation testing (DST) |
+| `haldir eval` | `--seed 1` | Run deterministic Honeyval adversarial deception benchmark |
+
+```bash title="Common workflows"
+haldir init --profile wordpress --output /etc/haldir/haldir.toml --data-dir /var/lib/haldir
+haldir validate-config --config /etc/haldir/haldir.toml
+haldir canary generate --kind aws-key --config /etc/haldir/haldir.toml
+haldir canary revoke --id 0123456789abcdef --config /etc/haldir/haldir.toml
+```
+
+<span id="top" />
+
+## Interactive SOC TUI (`haldir top`)
+
+Monitor live decisions, active bans, trap counters, and maze hops in a monochrome `ratatui` terminal UI.
+
+Four tabs: **`1 Overview`**, **`2 Active Bans`**, **`3 Traps & Canaries`**, and **`4 Live Maze`**.
+
+| Key | Action |
+| --- | --- |
+| `1`–`4` / `Tab` / `Shift-Tab` | Jump directly to a tab or cycle forward/backward (also `←`/`→`, `h`/`l`) |
+| `↑`/`↓` or `j`/`k` | Move cursor row (`PgUp`/`PgDn` jumps 10; `g`/`G` jumps to top/end) |
+| `/` | Open case-insensitive live search across audit events and active bans |
+| `f` | Cycle quick filter (`All`, `Tarpit`, `Block`, `WAF`, `Shadow`) |
+| `c` | Clear active search query and quick filter |
+| `Enter` | Open Incident Inspector modal for the selected event or ban |
+| `e` | Export read-only mode-`0600` JSON snapshot (`haldir-snapshot-<unix_ms>.json`) |
+| `Space` | Pause or resume live polling |
+| `r` | Trigger immediate refresh (live) or replay demo sequence (`--demo`) |
+| `?` | Toggle full help modal overlay |
+| `q` / `Esc` / `Ctrl-C` | Exit cleanly (or close active modal) |
+
+```bash title="Interactive, scriptable, and self-contained demo modes"
+haldir top --config /etc/haldir/haldir.toml
+haldir top --once --metrics-url http://127.0.0.1:9090/metrics
+haldir top --demo --demo-steps 90
+```
+
+<span id="report" />
+
+## Forensic Reports (`haldir report`)
+
+Aggregate SQLite WAL audit events into chronological per-attacker kill chains and executive ROI metrics.
+
+When `--config` and `--sqlite-path` are omitted, `haldir report` auto-discovers `./haldir.toml` then `/etc/haldir/haldir.toml`. `--limit` defaults to `5000` (capped at `50000`).
+
+```bash title="Markdown and JSON forensic reports"
+haldir report --since-hours 24
+haldir report --actor 198.51.100.42 --format json --output ./incident-report.json
+haldir report --sqlite-path /var/lib/haldir/haldir.db --limit 10000 --output ./weekly-roi.md
+```
+
+<span id="sighup" />
+
+## Zero-Downtime SIGHUP Reload
+
+Send `SIGHUP` to reload policies, allowlists, SQLite canaries, and maze templates atomically without dropping connections.
+
+```bash title="Trigger zero-downtime reload"
+sudo systemctl reload haldir
+# or directly:
+kill -HUP "$(pidof haldir)"
+```
+
+| Scope | Configuration Keys |
+| --- | --- |
+| Hot-reloaded (`ArcSwap`) | `allowlist_cidrs`, `shadow_mode`, `nat_safe_inline_blocking`, `heuristic_blocking`, `blocked_ai_sink`, `http.maze_template`, `http.exploit_traps`, `http.inject_web_canaries`, `http.allowed_origin`, SQLite canaries, `[canary]` keyring & `HALDIR_INGEST_SECRET`, `[classifier]`, `[router]` |
+| Restart required | `mode`, `http.enabled`, `http.listen_addr`, `http.admin_listen_addr`, `http.check_listen_addr`, `http.upstream_url`, `http.proxy_protocol_v2`, `http.tls_cert_path`/`tls_key_path`, `http.inline_proxy_permits`, `http.tarpit_permits`, `[ssh]`, `[storage]`, `[llm]`, `[enforce]`, `[tetragon]`, `[observability]` |
+
+<Aside type="note" title="Fail-Closed Reload Validation">
+  Invalid TOML or unreadable secrets abort the reload, keep the running config active, and increment `haldir_config_reload_failed_total`. Successful reloads increment `haldir_config_reloads_total`.
+</Aside>
+
+Ship `deploy/observability/prometheus-alerts.yml` to monitor runtime health and burst traps:
+
+| Alert Name | Trigger Expression | For | Severity |
+| --- | --- | --- | --- |
+| `HaldirRuntimeDown` | `haldir_runtime_up == 0` | `1m` | `critical` |
+| `HaldirInlineFailOpenSpike` | `increase(haldir_inline_fail_open_total[5m]) > 0` | `0m` | `warning` |
+| `HaldirTarpitBulkheadShedding` | `increase(haldir_tarpit_shed_total[5m]) > 50` | `2m` | `warning` |
+| `HaldirPersistBackpressure` | `increase(haldir_persist_dropped_total[5m]) > 0` | `1m` | `warning` |
+| `HaldirWafOrExploitTrapBurst` | `increase(haldir_waf_bridge_alerts_total[5m]) + increase(haldir_exploit_traps_total[5m]) > 10` | `1m` | `warning` |
+
+<span id="secrets" />
+
+## Secret Hygiene
+
+Haldir forbids secret literals in TOML; load secrets via `*_env`, `{VAR}_FILE`, or mode-`0600` key files.
+
+| Secret | Resolution Order |
+| --- | --- |
+| Canary node key | `canary.secret_env` (`HALDIR_CANARY_SECRET`) → `{VAR}_FILE` → `<data_dir>/haldir-node.key` (mode `0600`) |
+| Ingest & webhook HMAC | `*_env` (`HALDIR_INGEST_SECRET`, `HALDIR_WEBHOOK_SECRET`, sink tokens) → `{VAR}_FILE` |
+| `ML-DSA-65` webhook keypair | `HALDIR_ML_DSA_PK_FILE` + `HALDIR_ML_DSA_SK_FILE` → `<data_dir>/haldir-mldsa65.{pk,sk}` (mode `0600`) |
+| LLM API keys | Direct environment variables named by `llm.tier1_api_key_env` / `llm.tier2_api_key_env` |
+
+```toml title="Zero-downtime canary key ring rotation (haldir.toml)"
+[canary]
+active_key_version = 2
+secret_env = "HALDIR_CANARY_SECRET"
+previous_secrets_env = "HALDIR_CANARY_PREVIOUS_SECRETS"  # format: "1:<old-secret-hex-or-b64>"
+```
+
+After updating `active_key_version` and exporting `HALDIR_CANARY_PREVIOUS_SECRETS` (or its `_FILE`), run `sudo systemctl reload haldir` so tokens minted under version `1` keep verifying seamlessly.

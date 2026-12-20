@@ -6,3 +6,7 @@
 .superpowers/
 __pycache__/
 *.pyc
+docs-site/node_modules/
+docs-site/dist/
+docs-site/.astro/
+docs-site/public/assets/

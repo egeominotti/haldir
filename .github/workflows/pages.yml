@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build Static Docs Site
+    name: Build Astro + Starlight Docs
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository (SHA-256 compatible)
@@ -29,35 +29,42 @@ jobs:
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
 
-      - name: Assemble _site artifact
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: "docs-site/package-lock.json"
+
+      - name: Install dependencies
+        working-directory: docs-site
+        run: npm ci
+
+      - name: Build static site
+        working-directory: docs-site
+        run: npm run build
+
+      - name: Verify generated dist artifact
         run: |
           set -euo pipefail
-          rm -rf _site
-          mkdir -p _site/assets
-          cp -R docs-site/. _site/
-          cp assets/haldir-demo.gif _site/assets/haldir-demo.gif
-          touch _site/.nojekyll
-          test -f _site/index.html
-          test -f _site/styles.css
-          test -f _site/app.js
-          test -f _site/attack-sim.js
-          test -f _site/tui-sim.js
-          test -f _site/search-index.js
-          test -f _site/favicon.svg
-          test -f _site/llms.txt
-          test -f _site/assets/haldir-demo.gif
-          test -f _site/docs/index.html
-          test -f _site/docs/detection/index.html
-          test -f _site/docs/proxies/index.html
-          test -f _site/docs/waf-sinks/index.html
-          test -f _site/docs/cli/index.html
-          test -f _site/docs/benchmarks/index.html
-          ls -lh _site _site/assets _site/docs
+          touch docs-site/dist/.nojekyll
+          test -f docs-site/dist/index.html
+          test -f docs-site/dist/docs/index.html
+          test -f docs-site/dist/docs/detection/index.html
+          test -f docs-site/dist/docs/proxies/index.html
+          test -f docs-site/dist/docs/waf-sinks/index.html
+          test -f docs-site/dist/docs/cli/index.html
+          test -f docs-site/dist/docs/benchmarks/index.html
+          test -f docs-site/dist/assets/haldir-demo.gif
+          test -f docs-site/dist/llms.txt
+          test -f docs-site/dist/favicon.svg
+          test -f docs-site/dist/pagefind/pagefind.js
+          ls -lh docs-site/dist docs-site/dist/assets docs-site/dist/docs
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: _site
+          path: docs-site/dist
 
   deploy:
     name: Deploy to GitHub Pages
