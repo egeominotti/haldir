@@ -7,8 +7,8 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use haldir_core::{
-    CanaryKind, DEFAULT_HTTP_ROUTE_SCOPE, DEFAULT_HTTP_SEMANTIC_SCOPE, Observation,
-    PassiveOnlySanitizer, normalize_path,
+    CanaryEngine, CanaryKind, DEFAULT_HTTP_ROUTE_SCOPE, DEFAULT_HTTP_SEMANTIC_SCOPE, Observation,
+    PassiveOnlySanitizer, RegisteredCanary, normalize_path,
 };
 use haldir_enforce::BanVerdict;
 
@@ -78,8 +78,24 @@ async fn handle_openapi(State(state): State<HttpState>) -> Response {
     safe_response(StatusCode::OK, "application/json", raw, &state)
 }
 
+pub(crate) const STANDALONE_ENV_DOMAIN: &str = "standalone-env";
+pub(crate) const STANDALONE_ENV_NAME: &str = "aws";
+
+/// Derives and registers the deterministic standalone `/.env` AWS decoy keypair in `engine`.
+pub fn register_standalone_env_canary(
+    engine: &mut CanaryEngine,
+    node_secret: &[u8; 32],
+) -> RegisteredCanary {
+    let canary_id = deterministic_canary_id(node_secret, STANDALONE_ENV_DOMAIN, STANDALONE_ENV_NAME);
+    let mut aws = engine.mint_aws_keypair(canary_id);
+    aws.created_at_ms = now_unix_ms();
+    engine.register_static(aws.clone());
+    aws
+}
+
 async fn handle_fake_env(State(state): State<HttpState>) -> Response {
-    let canary_id = deterministic_canary_id(&state.node_secret, "standalone-env", "aws");
+    let canary_id =
+        deterministic_canary_id(&state.node_secret, STANDALONE_ENV_DOMAIN, STANDALONE_ENV_NAME);
     let aws = state.canary_engine.mint_aws_keypair(canary_id);
     let secret = aws.secret.as_deref().unwrap_or("synthetic-placeholder-secret");
     let raw = format!(

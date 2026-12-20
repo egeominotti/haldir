@@ -1,5 +1,6 @@
 # Haldir universal forwardAuth integration for Traefik v3
-# Static/dynamic file provider snippet.
+# Uses ?tarpit_status=418 so the errors middleware catches ONLY Haldir tarpit decisions
+# without ever hijacking legitimate upstream 403 or Haldir hard-block 403 responses.
 # Assumes:
 #   - Real upstream app listens on 127.0.0.1:3000
 #   - Haldir admin/sidecar listener (/_haldir/check) listens on 127.0.0.1:9090
@@ -9,7 +10,7 @@ http:
   middlewares:
     haldir-check:
       forwardAuth:
-        address: "http://127.0.0.1:9090/_haldir/check"
+        address: "http://127.0.0.1:9090/_haldir/check?tarpit_status=418"
         trustForwardHeader: true
         authResponseHeaders:
           - "X-Haldir-Decision"
@@ -17,7 +18,7 @@ http:
     haldir-tarpit-errors:
       errors:
         status:
-          - "403"
+          - "418"
         service: haldir-tarpit-svc
         query: "/{url}"
 

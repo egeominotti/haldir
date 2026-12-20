@@ -29,13 +29,14 @@ pub(crate) fn resolve_request_context(
     } else {
         canonical_ip(peer.tcp_peer)
     };
+    let effective_peer_trusted = is_trusted_peer(effective_peer, state);
 
-    let xff = trusted_peer
+    let xff = effective_peer_trusted
         .then(|| headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()))
         .flatten();
     let client_ip = if xff.is_some() {
         resolve_client_ip(effective_peer, xff, &state.policy.trusted_proxies)
-    } else if trusted_peer {
+    } else if effective_peer_trusted {
         headers
             .get("x-real-ip")
             .and_then(|v| v.to_str().ok())
@@ -48,7 +49,7 @@ pub(crate) fn resolve_request_context(
 
     let ua = headers.get("user-agent").and_then(|v| v.to_str().ok());
     let ja4_raw = headers.get("x-ja4").and_then(|v| v.to_str().ok());
-    let ja4 = resolve_ja4(peer.tcp_peer, ja4_raw, &state.policy.trusted_proxies);
+    let ja4 = resolve_ja4(effective_peer, ja4_raw, &state.policy.trusted_proxies);
     let header_names: Vec<&str> = headers.keys().map(|k| k.as_str()).collect();
     let fingerprint = compute_http_fingerprint(method, &header_names, ua, ja4.as_deref());
 

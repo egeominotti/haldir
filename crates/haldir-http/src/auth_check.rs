@@ -20,11 +20,13 @@ use crate::state::{HttpState, PeerInfo};
 
 pub(crate) const HEADER_DECISION: &str = "x-haldir-decision";
 pub(crate) const HEADER_ACTION: &str = "x-haldir-action";
+const CHECK_PREFIX: &str = "/_haldir/check";
 
-/// Builds the internal admin/sidecar router (`/_haldir/check`, `/_haldir/ingest/canary-trip`, `/metrics`).
+/// Builds the internal admin/sidecar router (`/_haldir/check`, `/_haldir/check/{*suffix}`, `/_haldir/ingest/canary-trip`, `/metrics`).
 pub(crate) fn build_admin_router(state: HttpState) -> Router {
     Router::new()
-        .route("/_haldir/check", any(handle_forward_auth_check))
+        .route(CHECK_PREFIX, any(handle_forward_auth_check))
+        .route("/_haldir/check/{*suffix}", any(handle_forward_auth_check))
         .route("/_haldir/ingest/canary-trip", post(handle_ingest_canary_trip))
         .route("/metrics", get(handle_metrics))
         .with_state(state)
@@ -91,6 +93,7 @@ async fn evaluate_check(
     let ctx = resolve_request_context(peer, method.as_str(), &headers, &state);
     let cred_hash = extract_credential_hash(&headers);
     let now_ms = now_unix_ms();
+    let tarpit_status = parse_tarpit_status(uri.query());
 
     // Hot path: lock-free BanTable check first (zero SQLite writes, zero LLM calls).
     match state.ban_table.check(&ctx.actor_key, cred_hash, now_ms) {
@@ -100,19 +103,25 @@ async fn evaluate_check(
         }
         BanVerdict::Tarpit => {
             metrics::counter!("haldir_check_decisions_total", "decision" => "tarpit").increment(1);
-            return Ok(tarpit_response());
+            return Ok(tarpit_response(tarpit_status));
         }
         BanVerdict::Allow => {}
     }
 
+    let suffix_uri = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .and_then(|s| s.strip_prefix(CHECK_PREFIX))
+        .filter(|rest| rest.starts_with('/'));
     let raw_uri = if ctx.trusted_peer {
         headers
             .get("x-forwarded-uri")
             .or_else(|| headers.get("x-original-uri"))
             .and_then(|v| v.to_str().ok())
+            .or(suffix_uri)
             .unwrap_or_else(|| uri.path_and_query().map_or("/", |pq| pq.as_str()))
     } else {
-        uri.path_and_query().map_or("/", |pq| pq.as_str())
+        suffix_uri.unwrap_or_else(|| uri.path_and_query().map_or("/", |pq| pq.as_str()))
     };
     let (raw_path, query) = split_uri_path_query(raw_uri);
     let canonical = normalize_path(raw_path).map_err(|_| "invalid_path")?;
@@ -122,7 +131,12 @@ async fn evaluate_check(
         .canary_engine
         .scan_http_headers_and_uri(&canonical, query, &scan_headers)
     {
-        return Ok(decision_from_canary(&state, ctx.actor_key, canary_match));
+        return Ok(decision_from_canary(
+            &state,
+            ctx.actor_key,
+            canary_match,
+            tarpit_status,
+        ));
     }
 
     metrics::counter!("haldir_check_decisions_total", "decision" => "allow").increment(1);
@@ -133,6 +147,7 @@ fn decision_from_canary(
     state: &HttpState,
     actor_key: haldir_core::ActorKey,
     canary_match: CanaryMatch,
+    tarpit_status: StatusCode,
 ) -> Response {
     let effects = evaluate_and_apply(
         state,
@@ -145,7 +160,7 @@ fn decision_from_canary(
             CoreEffect::ServeTarpit => {
                 metrics::counter!("haldir_check_decisions_total", "decision" => "tarpit")
                     .increment(1);
-                return tarpit_response();
+                return tarpit_response(tarpit_status);
             }
             CoreEffect::DenyBlocked => {
                 metrics::counter!("haldir_check_decisions_total", "decision" => "block")
@@ -157,6 +172,21 @@ fn decision_from_canary(
     }
     metrics::counter!("haldir_check_decisions_total", "decision" => "allow").increment(1);
     allow_response()
+}
+
+fn parse_tarpit_status(query: Option<&str>) -> StatusCode {
+    let Some(q) = query else {
+        return StatusCode::FORBIDDEN;
+    };
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "tarpit_status"
+            && v == "418"
+        {
+            return StatusCode::IM_A_TEAPOT;
+        }
+    }
+    StatusCode::FORBIDDEN
 }
 
 pub(crate) fn allow_response() -> Response {
@@ -177,9 +207,9 @@ pub(crate) fn block_response() -> Response {
         .into_response()
 }
 
-pub(crate) fn tarpit_response() -> Response {
+pub(crate) fn tarpit_response(status: StatusCode) -> Response {
     (
-        StatusCode::FORBIDDEN,
+        status,
         [
             (HEADER_DECISION, HeaderValue::from_static("tarpit")),
             (HEADER_ACTION, HeaderValue::from_static("tarpit")),

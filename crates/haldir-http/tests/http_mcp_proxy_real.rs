@@ -8,7 +8,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
 use futures_util::StreamExt;
 use haldir_core::{
-    ActorKey, CanaryEngine, CanaryId, CanaryKind, DEFAULT_HTTP_ROUTE_SCOPE,
+    ActorKey, BlockedAiSink, CanaryEngine, CanaryId, CanaryKind, DEFAULT_HTTP_ROUTE_SCOPE,
     DEFAULT_HTTP_SEMANTIC_SCOPE, DeploymentMode, EnforcementAction, EnforcementCommand,
     HaldirConfig, KeyRing, PassiveOnlySanitizer,
 };
@@ -341,6 +341,45 @@ async fn test_forward_auth_check_allow_block_tarpit_and_spoof_rejection() {
     assert_eq!(tarpit.headers().get("x-haldir-decision").unwrap(), "tarpit");
     assert_eq!(tarpit.headers().get("x-haldir-action").unwrap(), "tarpit");
 
+    // 3b. Optional ?tarpit_status=418 (for Traefik errors middleware); disallowed values fall back to 403.
+    let tarpit_418 = client
+        .get(format!("http://{admin_addr}/_haldir/check?tarpit_status=418"))
+        .header("X-Forwarded-For", "198.51.100.22")
+        .header("X-Forwarded-Uri", "/api/v1/items")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tarpit_418.status(), StatusCode::IM_A_TEAPOT);
+    assert_eq!(tarpit_418.headers().get("x-haldir-decision").unwrap(), "tarpit");
+    assert_eq!(tarpit_418.headers().get("x-haldir-action").unwrap(), "tarpit");
+
+    let tarpit_200_ignored = client
+        .get(format!("http://{admin_addr}/_haldir/check?tarpit_status=200"))
+        .header("X-Forwarded-For", "198.51.100.22")
+        .header("X-Forwarded-Uri", "/api/v1/items")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tarpit_200_ignored.status(), StatusCode::FORBIDDEN);
+
+    // 3c. Envoy ext_authz path_prefix style (/_haldir/check/{*suffix}) without X-Forwarded-Uri.
+    let envoy_block = client
+        .get(format!("http://{admin_addr}/_haldir/check/admin/{route_canary}"))
+        .header("X-Forwarded-For", "198.51.100.33")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(envoy_block.status(), StatusCode::FORBIDDEN);
+    assert_eq!(envoy_block.headers().get("x-haldir-decision").unwrap(), "block");
+    assert_eq!(
+        ban_table.check(
+            &ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 33))),
+            None,
+            now_ms()
+        ),
+        BanVerdict::Drop
+    );
+
     // 4. Spoofed X-Forwarded-For from untrusted peer is ignored!
     let mut untrusted_policy = base_policy(DeploymentMode::ForwardAuth);
     untrusted_policy.trusted_proxies = vec!["10.99.0.1/32".parse::<IpNet>().unwrap()];
@@ -432,7 +471,7 @@ async fn test_proxy_v2_real_tcp_framing_and_truncated_rejection() {
     );
     let (proxy_addr, _admin_addr, shutdown) = spawn_haldir(cfg, deps).await;
 
-    // 1. Valid PROXY v2 framing claims 203.0.113.42 -> upstream receives X-Forwarded-For: 203.0.113.42.
+    // 1. Valid PROXY v2 framing claims 203.0.113.42; spoofed X-Real-IP is ignored behind PROXY v2.
     let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
     let header = build_proxy_v2_ipv4_header(
         Ipv4Addr::new(203, 0, 113, 42),
@@ -442,15 +481,16 @@ async fn test_proxy_v2_real_tcp_framing_and_truncated_rejection() {
     );
     stream.write_all(&header).await.unwrap();
     stream
-        .write_all(b"GET /echo-ip HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .write_all(b"GET /echo-ip HTTP/1.1\r\nHost: localhost\r\nX-Real-IP: 198.51.100.77\r\nConnection: close\r\n\r\n")
         .await
         .unwrap();
     let mut resp = String::new();
     stream.read_to_string(&mut resp).await.unwrap();
     assert!(resp.contains("200 OK"), "got: {resp}");
     assert!(resp.contains("203.0.113.42"), "got: {resp}");
+    assert!(!resp.contains("198.51.100.77"), "X-Real-IP spoof leaked: {resp}");
 
-    // 2. If 203.0.113.42 is banned, PROXY v2 decoded IP triggers 403 block.
+    // 2. If 203.0.113.42 is banned, PROXY v2 decoded IP triggers 403 even with spoofed X-Real-IP.
     ban_table.apply(
         &EnforcementCommand::new(
             EnforcementAction::DropIp {
@@ -467,7 +507,7 @@ async fn test_proxy_v2_real_tcp_framing_and_truncated_rejection() {
     let mut banned_stream = TcpStream::connect(proxy_addr).await.unwrap();
     banned_stream.write_all(&header).await.unwrap();
     banned_stream
-        .write_all(b"GET /echo-ip HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .write_all(b"GET /echo-ip HTTP/1.1\r\nHost: localhost\r\nX-Real-IP: 198.51.100.77\r\nConnection: close\r\n\r\n")
         .await
         .unwrap();
     let mut banned_resp = String::new();
@@ -806,4 +846,121 @@ async fn test_external_canary_ingest_endpoint() {
 
     let _ = shutdown.send(true);
     store.close_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_vlm_trap_does_not_downgrade_blocked_actor_to_tarpit() {
+    let mut policy = base_policy(DeploymentMode::Standalone);
+    policy.blocked_ai_sink = BlockedAiSink::Drop;
+
+    let (deps, ban_table) = test_deps(
+        Vec::new(),
+        CanaryEngine::new(test_keyring(), Vec::new()),
+        None,
+        None,
+    );
+    let (addr, _admin_addr, shutdown) = spawn_haldir(HttpServerConfig::new(policy), deps).await;
+
+    let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 89));
+    ban_table.apply(
+        &EnforcementCommand::new(
+            EnforcementAction::DropIp { ip, ttl_secs: 600 },
+            None,
+            1,
+            now_ms(),
+            600,
+        ),
+        now_ms(),
+    );
+
+    let client = reqwest::Client::new();
+    let html = client
+        .get(format!("http://{addr}/_internal/verify?kind=muller_lyer"))
+        .header("X-Forwarded-For", "198.51.100.89")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let marker = r#"name="challenge_id" value=""#;
+    let start = html.find(marker).expect("challenge_id input") + marker.len();
+    let end = html[start..].find('"').unwrap() + start;
+    let challenge_id = &html[start..end];
+
+    let submit = client
+        .post(format!("http://{addr}/_internal/verify"))
+        .header("X-Forwarded-For", "198.51.100.89")
+        .json(&json!({ "challenge_id": challenge_id, "answer": "equal" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(submit.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        ban_table.check(&ActorKey::Ip(ip), None, now_ms()),
+        BanVerdict::Drop
+    );
+
+    let _ = shutdown.send(true);
+}
+
+#[tokio::test]
+async fn test_standalone_env_aws_canary_triggers_sigv4_block() {
+    let policy = base_policy(DeploymentMode::Standalone);
+    let (deps, ban_table) = test_deps(
+        Vec::new(),
+        CanaryEngine::new(test_keyring(), Vec::new()),
+        None,
+        None,
+    );
+    let (addr, admin_addr, shutdown) = spawn_haldir(HttpServerConfig::new(policy), deps).await;
+
+    let client = reqwest::Client::new();
+    let env_body = client
+        .get(format!("http://{addr}/.env"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let akia = env_body
+        .lines()
+        .find_map(|line| line.strip_prefix("AWS_ACCESS_KEY_ID="))
+        .map(str::trim)
+        .expect("AWS_ACCESS_KEY_ID in /.env");
+    assert!(akia.starts_with("AKIA"));
+    let token_hash: [u8; 32] = Sha256::digest(akia.as_bytes()).into();
+
+    let sigv4 = format!(
+        "AWS4-HMAC-SHA256 Credential={akia}/20261220/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=deadbeef"
+    );
+    let replay = client
+        .get(format!("http://{admin_addr}/_haldir/check"))
+        .header("X-Forwarded-For", "198.51.100.66")
+        .header("X-Forwarded-Uri", "/api/v2/items")
+        .header("Authorization", sigv4)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    assert_eq!(replay.headers().get("x-haldir-decision").unwrap(), "block");
+    assert_eq!(
+        ban_table.check(
+            &ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 251))),
+            Some(token_hash),
+            now_ms()
+        ),
+        BanVerdict::Drop
+    );
+    assert_eq!(
+        ban_table.check(
+            &ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 66))),
+            None,
+            now_ms()
+        ),
+        BanVerdict::Drop
+    );
+
+    let _ = shutdown.send(true);
 }

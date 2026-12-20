@@ -21,4 +21,5 @@ pub mod vlm_traps;
 
 pub use listener::HaldirHttpServer;
 pub use mcp::MCP_BAIT_TOOLS;
+pub use standalone::register_standalone_env_canary;
 pub use state::{HttpDeps, HttpError, HttpServerConfig, MetricsRenderer, PeerInfo};

@@ -8,18 +8,17 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use haldir_core::{
-    ActorClass, AuditRecord, CanaryKind, CanonicalPath, ContainmentState, EnforcementAction,
-    EnforcementCommand, PassiveOnlySanitizer,
+    BlockedAiSink, CanaryKind, CanaryMatch, CanonicalPath, CoreEffect, Observation,
+    PassiveOnlySanitizer,
 };
+use haldir_enforce::BanVerdict;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::Deserialize;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
-use crate::context::resolve_request_context;
-use crate::persist::{
-    deterministic_canary_id, now_unix_ms, record_direct_enforcement, sha256_bytes,
-};
+use crate::context::{extract_credential_hash, resolve_request_context};
+use crate::persist::{deterministic_canary_id, evaluate_and_apply, now_unix_ms, sha256_bytes};
 use crate::tarpit_stream::serve_tarpit_immediate;
 use crate::state::{HttpState, PeerInfo};
 use crate::vlm_svg::{TrapKind, expected_answers, render_trap_content};
@@ -104,6 +103,20 @@ pub(crate) async fn handle_verify_post(
         return (StatusCode::BAD_REQUEST, "invalid challenge token").into_response();
     };
 
+    let peer = peer_ext.map(|e| e.0).unwrap_or(PeerInfo {
+        tcp_peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        proxy_v2_ip: None,
+    });
+    let ctx = resolve_request_context(peer, "POST", &headers, &state);
+    let cred_hash = extract_credential_hash(&headers);
+    if matches!(
+        state.ban_table.check(&ctx.actor_key, cred_hash, now_unix_ms()),
+        BanVerdict::Drop
+    ) && state.policy.blocked_ai_sink == BlockedAiSink::Drop
+    {
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
+
     let (truth, bias_answers) = expected_answers(kind, &nonce);
     let answer = submission.answer.trim().to_ascii_lowercase();
     if answer == truth {
@@ -120,63 +133,39 @@ pub(crate) async fn handle_verify_post(
     }
 
     if bias_answers.contains(&answer) {
-        let peer = peer_ext.map(|e| e.0).unwrap_or(PeerInfo {
-            tcp_peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            proxy_v2_ip: None,
-        });
-        let ctx = resolve_request_context(peer, "POST", &headers, &state);
-        if !ctx.client_ip.is_unspecified()
-            && !state.policy.is_allowlisted(ctx.client_ip)
-            && !state.policy.shadow_mode
-        {
-            let now_ms = now_unix_ms();
-            let ttl_secs = state.policy.classifier.tarpit_ttl_secs;
-            let epoch_window = now_ms / (ttl_secs.saturating_mul(1_000).max(1));
-            let canary_id = deterministic_canary_id(
-                &state.node_secret,
-                "vlm-svg-trap",
-                &format!("{}:{nonce}", kind.as_str()),
-            );
-            let action = EnforcementAction::TarpitIp {
-                actor: ctx.actor_key.clone(),
-                ttl_secs,
-            };
-            let cmd = EnforcementCommand::new(
-                action.clone(),
-                Some(canary_id),
-                epoch_window,
-                now_ms,
-                ttl_secs,
-            );
-            let audit = AuditRecord {
-                timestamp_ms: now_ms,
-                actor: ctx.actor_key.clone(),
-                actor_class: ActorClass::AiAgent,
-                containment: ContainmentState::Tarpitted,
-                offense_count: 1,
-                canary_id: Some(canary_id),
-                canary_kind: Some(CanaryKind::SemanticNonce),
-                action: Some(action),
-                decision: "serve_tarpit".to_owned(),
-                shadow_mode: state.policy.shadow_mode,
-                reason: format!("vlm_illusion_bias:{}", kind.as_str()),
-            };
-            record_direct_enforcement(
-                &state,
-                ctx.actor_key,
-                canary_id,
-                CanaryKind::SemanticNonce,
-                sha256_bytes(submission.challenge_id.as_bytes()),
-                &format!("vlm_svg:{}", kind.as_str()),
-                vec![cmd],
-                audit,
-            );
-        }
-        metrics::counter!("haldir_vlm_trap_trips_total").increment(1);
-        let Ok(root) = CanonicalPath::try_from("/_internal/verify".to_owned()) else {
-            return (StatusCode::OK, "verification recorded").into_response();
+        let canary_id = deterministic_canary_id(
+            &state.node_secret,
+            "vlm-svg-trap",
+            &format!("{}:{nonce}", kind.as_str()),
+        );
+        let canary_match = CanaryMatch {
+            canary_id,
+            kind: CanaryKind::SemanticNonce,
+            token_hash: sha256_bytes(submission.challenge_id.as_bytes()),
+            source: format!("vlm_svg:{}", kind.as_str()),
         };
-        return serve_tarpit_immediate(&state, &nonce, &root, false);
+        let effects = evaluate_and_apply(
+            &state,
+            ctx.actor_key,
+            Observation::CanaryTripped(canary_match.clone()),
+            Some(canary_match),
+        );
+        metrics::counter!("haldir_vlm_trap_trips_total").increment(1);
+        for effect in effects {
+            match effect {
+                CoreEffect::DenyBlocked => {
+                    return (StatusCode::FORBIDDEN, "forbidden").into_response();
+                }
+                CoreEffect::ServeTarpit => {
+                    let Ok(root) = CanonicalPath::try_from("/_internal/verify".to_owned()) else {
+                        return (StatusCode::OK, "verification recorded").into_response();
+                    };
+                    return serve_tarpit_immediate(&state, &nonce, &root, false);
+                }
+                _ => {}
+            }
+        }
+        return (StatusCode::OK, "verification recorded").into_response();
     }
 
     (StatusCode::BAD_REQUEST, "verification mismatch").into_response()

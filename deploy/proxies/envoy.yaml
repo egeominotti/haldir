@@ -1,8 +1,10 @@
 # Haldir ext_authz HTTP integration for Envoy Proxy
 # Assumes:
 #   - Real upstream app listens on 127.0.0.1:3000
-#   - Haldir admin/sidecar listener (/_haldir/check) listens on 127.0.0.1:9090
-#   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
+#   - Haldir admin/sidecar listener (/_haldir/check and /_haldir/check/{*suffix}) listens on 127.0.0.1:9090
+# Note: Envoy ext_authz v3 returns denied responses (403 with X-Haldir-Decision / X-Haldir-Action)
+# directly to the client. To transparently reroute X-Haldir-Action: tarpit requests to Haldir's
+# tarpit listener (127.0.0.1:8080), use Caddy/Nginx/Traefik or add an Envoy Lua/Wasm filter.
 
 static_resources:
   listeners:
@@ -31,7 +33,7 @@ static_resources:
                       failure_mode_allow: true
                       http_service:
                         server_uri:
-                          uri: http://127.0.0.1:9090/_haldir/check
+                          uri: http://127.0.0.1:9090
                           cluster: haldir_admin
                           timeout: 0.05s
                         path_prefix: /_haldir/check
@@ -74,13 +76,3 @@ static_resources:
               - endpoint:
                   address:
                     socket_address: { address: 127.0.0.1, port_value: 9090 }
-    - name: haldir_tarpit
-      type: STATIC
-      connect_timeout: 0.5s
-      load_assignment:
-        cluster_name: haldir_tarpit
-        endpoints:
-          - lb_endpoints:
-              - endpoint:
-                  address:
-                    socket_address: { address: 127.0.0.1, port_value: 8080 }

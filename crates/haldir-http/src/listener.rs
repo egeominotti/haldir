@@ -21,7 +21,7 @@ use crate::auth_check::build_admin_router;
 use crate::context::is_trusted_peer;
 use crate::inline_proxy::build_inline_router;
 use crate::proxy_io::{PrefixedIo, read_proxy_v2_preamble};
-use crate::standalone::build_standalone_router;
+use crate::standalone::{build_standalone_router, register_standalone_env_canary};
 use crate::state::{HttpDeps, HttpError, HttpServerConfig, HttpState, PeerInfo};
 
 const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -84,6 +84,17 @@ impl HaldirHttpServer {
         let local_addr = main_listener.local_addr()?;
         let admin_addr = admin_listener.local_addr()?;
 
+        let canary_engine = if matches!(
+            cfg.policy.mode,
+            DeploymentMode::Standalone | DeploymentMode::ForwardAuth
+        ) {
+            let mut cloned = (*deps.canary_engine).clone();
+            let _ = register_standalone_env_canary(&mut cloned, &deps.node_secret);
+            Arc::new(cloned)
+        } else {
+            deps.canary_engine
+        };
+
         let tarpit = CognitiveTarpit::new(deps.node_secret, cfg.policy.http.allowed_origin.clone());
         let state = HttpState {
             inline_permits: Arc::new(Semaphore::new(cfg.policy.http.inline_proxy_permits)),
@@ -91,7 +102,7 @@ impl HaldirHttpServer {
             policy: Arc::new(cfg.policy),
             upstream_url,
             ban_table: deps.ban_table,
-            canary_engine: deps.canary_engine,
+            canary_engine,
             store: deps.store,
             _llm: deps.llm,
             ingest_secret: deps.ingest_secret,

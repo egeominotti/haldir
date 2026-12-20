@@ -99,44 +99,6 @@ pub(crate) fn deterministic_canary_id(node_secret: &[u8; 32], domain: &str, name
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn record_direct_enforcement(
-    state: &HttpState,
-    actor_key: ActorKey,
-    canary_id: CanaryId,
-    kind: CanaryKind,
-    token_hash: [u8; 32],
-    source: &str,
-    cmds: Vec<EnforcementCommand>,
-    audit: AuditRecord,
-) {
-    let now_ms = now_unix_ms();
-    for cmd in &cmds {
-        state.ban_table.apply(cmd, now_ms);
-    }
-    if let Some(store) = state.store.clone() {
-        let trip = build_trip_record(
-            now_ms,
-            actor_key,
-            canary_id,
-            kind,
-            token_hash,
-            source,
-            &cmds,
-            &audit,
-            state.policy.shadow_mode,
-        );
-        tokio::spawn(async move {
-            if let Err(err) = store
-                .record_trip_and_enqueue_atomic_async(&trip, &cmds, &audit)
-                .await
-            {
-                tracing::warn!(error = %err, "failed to persist direct enforcement event");
-            }
-        });
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_direct_enforcement_durable(
     state: &HttpState,
     actor_key: ActorKey,
