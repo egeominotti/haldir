@@ -272,13 +272,22 @@ detect_platform() {
                 is_musl=1
             elif printf '%s\n' "$ldd_out" | grep -Eqi 'glibc|gnu libc'; then
                 is_musl=0
-            elif ! ls /lib64/ld-linux-*.so.* /lib/ld-linux-*.so.* /lib/*/ld-linux-*.so.* >/dev/null 2>&1; then
-                for musl_ld in /lib/ld-musl-*.so.1; do
-                    if [ -e "$musl_ld" ]; then
-                        is_musl=1
+            else
+                has_glibc_ld=0
+                for glibc_ld in /lib64/ld-linux-*.so.* /lib/ld-linux-*.so.* /lib/*/ld-linux-*.so.*; do
+                    if [ -e "$glibc_ld" ]; then
+                        has_glibc_ld=1
                         break
                     fi
                 done
+                if [ "$has_glibc_ld" -eq 0 ]; then
+                    for musl_ld in /lib/ld-musl-*.so.1; do
+                        if [ -e "$musl_ld" ]; then
+                            is_musl=1
+                            break
+                        fi
+                    done
+                fi
             fi
             if [ "$is_musl" -eq 1 ]; then
                 LIBC_SUFFIX="-musl"
@@ -505,6 +514,15 @@ ensure_systemd_user() {
     fi
 }
 
+guard_systemd_existing_keys() {
+    data_dir="$1"
+    for secret_file in haldir-node.key haldir-mldsa65.sk ssh_host_ed25519_key; do
+        if [ -e "${data_dir}/${secret_file}" ] && [ "$FORCE" -eq 0 ]; then
+            die "refusing to overwrite existing key '${data_dir}/${secret_file}' while initializing missing ${SYSTEMD_CONFIG}; restore ${SYSTEMD_CONFIG} or re-run with --force"
+        fi
+    done
+}
+
 provision_systemd() {
     [ "$TARGET_OS" = "linux" ] || die "--systemd is supported only on Linux"
     [ "$(id -u)" -eq 0 ] || die "--systemd requires root privileges (re-run with sudo)"
@@ -515,8 +533,13 @@ provision_systemd() {
     install -d -m 0750 -o root -g "$SYSTEMD_GROUP" "$SYSTEMD_CONFIG_DIR"
 
     if [ ! -f "$SYSTEMD_CONFIG" ]; then
+        guard_systemd_existing_keys "$SYSTEMD_DATA_DIR"
         # Pass --data-dir so haldir init writes /var/lib/haldir/{haldir.db,ssh_host_ed25519_key,haldir-node.key,haldir-mldsa65.{pk,sk},audit.jsonl}
-        "$TARGET_BIN" init --output "$SYSTEMD_CONFIG" --data-dir "$SYSTEMD_DATA_DIR" --force >/dev/null
+        if [ "$FORCE" -eq 1 ]; then
+            "$TARGET_BIN" init --output "$SYSTEMD_CONFIG" --data-dir "$SYSTEMD_DATA_DIR" --force >/dev/null
+        else
+            "$TARGET_BIN" init --output "$SYSTEMD_CONFIG" --data-dir "$SYSTEMD_DATA_DIR" >/dev/null
+        fi
         chown "root:${SYSTEMD_GROUP}" "$SYSTEMD_CONFIG"
         chmod 0640 "$SYSTEMD_CONFIG"
         chown -R "${SYSTEMD_USER}:${SYSTEMD_GROUP}" "$SYSTEMD_DATA_DIR"

@@ -40,7 +40,9 @@ jobs:
         run: ./scripts/check-agent-invariants.sh
 
       - name: Check shell script syntax
-        run: bash -n scripts/*.sh
+        run: |
+          sh -n scripts/install.sh
+          bash -n scripts/check-agent-invariants.sh scripts/test-install.sh scripts/verify-all.sh scripts/verify-tla.sh
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -53,6 +55,9 @@ jobs:
 
       - name: Honeyval adversarial benchmark
         run: cargo run --release --locked -p haldir-cli -- eval
+
+      - name: Installer Zero-Mock loopback tests
+        run: ./scripts/test-install.sh
 
   formal-tla:
     name: Formal Verification (TLA+ / TLC)
@@ -129,5 +134,5 @@ jobs:
             -Z build-std=core \
             --release
 
-      - name: Check haldir-enforce with ebpf feature
-        run: cargo check --locked -p haldir-enforce --features ebpf
+      - name: Check haldir-enforce with ebpf feature (MSRV 1.98)
+        run: cargo +1.98 check --locked -p haldir-enforce --features ebpf

@@ -278,6 +278,23 @@ cp "${TEST_BIN_DIR}/haldir" "${TEST_BIN_DIR}/haldir.prev"
 [[ ! -e "${TEST_BIN_DIR}/haldir" && ! -e "${TEST_BIN_DIR}/haldir.prev" ]] || fail "--uninstall left haldir or .prev behind"
 pass "--uninstall removed haldir and haldir.prev"
 
+# 9b. Verify --systemd existing-key safety guard and POSIX glibc loader check.
+KEY_TEST_DIR="${TMP_ROOT}/systemd-data"
+mkdir -p "${KEY_TEST_DIR}"
+touch "${KEY_TEST_DIR}/haldir-node.key"
+INSTALL_LIB="${TMP_ROOT}/install-lib.sh"
+sed '$d' "${INSTALL_SH}" > "${INSTALL_LIB}"
+if sh -eu -c ". \"${INSTALL_LIB}\"; FORCE=0; guard_systemd_existing_keys \"${KEY_TEST_DIR}\"" >/dev/null 2>&1; then
+    fail "guard_systemd_existing_keys must refuse existing haldir-node.key when FORCE=0"
+fi
+sh -eu -c ". \"${INSTALL_LIB}\"; FORCE=1; guard_systemd_existing_keys \"${KEY_TEST_DIR}\""
+rm -f "${KEY_TEST_DIR}/haldir-node.key"
+sh -eu -c ". \"${INSTALL_LIB}\"; FORCE=0; guard_systemd_existing_keys \"${KEY_TEST_DIR}\""
+if grep -q 'ls /lib64/ld-linux' "${INSTALL_SH}"; then
+    fail "install.sh must not use multi-glob 'ls /lib64/ld-linux' for glibc detection"
+fi
+pass "systemd existing-key safety guard and POSIX glibc loader check"
+
 # 10. Real --from-source install into temp --bin-dir (optional skip via HALDIR_TEST_SKIP_SOURCE=1).
 if [[ "${HALDIR_TEST_SKIP_SOURCE:-0}" != "1" ]]; then
     SRC_BIN_DIR="${TMP_ROOT}/src-bin"
