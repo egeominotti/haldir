@@ -169,7 +169,7 @@ impl SqliteStore {
         })
     }
 
-    pub(super) fn call_sync<T>(
+    fn call_sync<T>(
         &self,
         build: impl FnOnce(Reply<T>) -> StoreMsg,
     ) -> Result<T, StorageError> {
@@ -178,7 +178,7 @@ impl SqliteStore {
         reply_rx.recv().map_err(|_| StorageError::StoreClosed)?
     }
 
-    pub(super) async fn call_async<T>(
+    async fn call_async<T>(
         &self,
         build: impl FnOnce(Reply<T>) -> StoreMsg,
     ) -> Result<T, StorageError> {
