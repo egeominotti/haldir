@@ -1125,3 +1125,405 @@ async fn test_runtime_honors_busy_timeout_and_periodic_pruner() {
 
     rt.shutdown().await.expect("clean runtime shutdown");
 }
+
+fn parse_prom_counter(metrics_body: &str, name: &str) -> u64 {
+    for line in metrics_body.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(name)
+            && let Some(val_str) = rest.strip_prefix(' ')
+            && let Ok(val) = val_str.trim().parse::<f64>()
+        {
+            return val as u64;
+        }
+    }
+    0
+}
+
+async fn read_http_response_on_keepalive(stream: &mut TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::with_capacity(512);
+    let mut tmp = [0u8; 512];
+    let header_end = loop {
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut tmp))
+            .await
+            .expect("keepalive header read timeout")
+            .expect("keepalive read");
+        assert!(n > 0, "keepalive socket closed unexpectedly");
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let headers_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let content_len = headers_str
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + content_len {
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut tmp))
+            .await
+            .expect("keepalive body read timeout")
+            .expect("keepalive body read");
+        assert!(n > 0, "keepalive socket closed before body completed");
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[tokio::test]
+async fn test_e2e_hot_reload_from_path_updates_allowlist_canaries_toggles_and_fails_closed() {
+    let dir = TempDir::new().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("mkdir data");
+    std::fs::write(data_dir.join("haldir-node.key"), "42".repeat(32)).expect("write node key");
+    let db_path = data_dir.join("reload.db");
+    let cfg_path = dir.path().join("haldir.toml");
+
+    let upstream_app = Router::new().route(
+        "/api/health",
+        get(|| async { (StatusCode::OK, "real-upstream-ok") }),
+    );
+    let (upstream_addr, upstream_tx) = spawn_axum(upstream_app).await;
+
+    let render_toml = |allowlist: &str, exploit_traps: bool, timeout_ms: u64| {
+        format!(
+            r#"
+mode = "inline"
+shadow_mode = false
+allowlist_cidrs = [{allowlist}]
+trusted_proxies = ["127.0.0.1/8"]
+inline_decision_timeout_ms = {timeout_ms}
+
+[http]
+enabled = true
+listen_addr = "127.0.0.1:0"
+admin_listen_addr = "127.0.0.1:0"
+upstream_url = "http://{upstream_addr}"
+allowed_origin = "http://127.0.0.1"
+exploit_traps = {exploit_traps}
+
+[ssh]
+enabled = false
+
+[storage]
+sqlite_path = "{}"
+
+[canary]
+secret_env = "HALDIR_TEST_UNSET_RELOAD_SECRET_ENV"
+ingest_secret_env = "HALDIR_TEST_UNSET_RELOAD_INGEST_ENV"
+
+[observability]
+metrics_enabled = true
+"#,
+            db_path.to_string_lossy()
+        )
+    };
+
+    std::fs::write(&cfg_path, render_toml("", false, 250)).expect("write initial toml");
+    let initial_cfg = HaldirConfig::from_toml(
+        &std::fs::read_to_string(&cfg_path).expect("read initial toml"),
+    )
+    .expect("parse initial toml");
+    let initial_secrets = load_secrets_for_config(&initial_cfg).expect("load initial secrets");
+
+    let rt = HaldirRuntime::start(
+        initial_cfg,
+        initial_secrets,
+        RuntimeOptions {
+            quiet: true,
+            install_metrics: true,
+        },
+    )
+    .await
+    .expect("start runtime")
+    .with_config_path(&cfg_path);
+    assert_eq!(rt.config_path(), Some(cfg_path.as_path()));
+
+    let http_addr = rt.http_addr().expect("http addr");
+    let admin_addr = rt.admin_addr().expect("admin addr");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("reqwest client");
+
+    // 1. Block 198.51.100.88 via a real stateless route canary hit on /_haldir/check.
+    let initial_route_tok = rt.canary_engine().mint_stateless(
+        CanaryKind::Route,
+        CanaryId([0x91; 8]),
+        haldir_core::DEFAULT_HTTP_ROUTE_SCOPE,
+    );
+    let trip_resp = client
+        .get(format!("http://{admin_addr}/_haldir/check"))
+        .header("X-Forwarded-For", "198.51.100.88")
+        .header("X-Forwarded-Uri", format!("/_internal/canary/{initial_route_tok}"))
+        .send()
+        .await
+        .expect("trip route canary");
+    assert_eq!(trip_resp.status(), StatusCode::FORBIDDEN);
+
+    // Open a persistent HTTP/1.1 keep-alive TCP connection to admin_addr BEFORE reload.
+    let mut keepalive = TcpStream::connect(admin_addr).await.expect("connect keepalive");
+    let check_req = b"GET /_haldir/check HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-For: 198.51.100.88\r\nX-Forwarded-Uri: /api/health\r\nConnection: keep-alive\r\n\r\n";
+    keepalive.write_all(check_req).await.expect("write pre-reload check");
+    let pre_reload_resp = read_http_response_on_keepalive(&mut keepalive).await;
+    assert!(
+        pre_reload_resp.starts_with("HTTP/1.1 403 Forbidden"),
+        "expected 403 before reload, got:\n{pre_reload_resp}"
+    );
+    assert!(pre_reload_resp.to_ascii_lowercase().contains("x-haldir-decision: block"));
+
+    // Confirm SSRF probe passes through to upstream while exploit_traps = false.
+    let pre_trap = client
+        .get(format!(
+            "http://{http_addr}/api/health?u=http://169.254.169.254/latest/meta-data/iam"
+        ))
+        .header("X-Forwarded-For", "198.51.100.60")
+        .send()
+        .await
+        .expect("pre-reload exploit probe");
+    assert_eq!(pre_trap.text().await.expect("pre-reload body"), "real-upstream-ok");
+
+    let metrics_before = client
+        .get(format!("http://{admin_addr}/metrics"))
+        .send()
+        .await
+        .expect("metrics before")
+        .text()
+        .await
+        .expect("metrics text before");
+    let reloads_before = parse_prom_counter(&metrics_before, "haldir_config_reloads_total");
+    let failed_before = parse_prom_counter(&metrics_before, "haldir_config_reload_failed_total");
+
+    // 2. Edit haldir.toml on disk (add 198.51.100.88/32 allowlist + exploit_traps = true) AND
+    // insert a new static route canary into SQLite, then hot-reload without restarting listeners.
+    std::fs::write(&cfg_path, render_toml("\"198.51.100.88/32\"", true, 250))
+        .expect("write updated toml");
+    rt.store()
+        .save_canary_async(&RegisteredCanary {
+            id: CanaryId([0xD5; 8]),
+            kind: CanaryKind::Route,
+            token: "/_internal/live-reloaded-route".to_owned(),
+            secret: None,
+            scope: haldir_core::DEFAULT_HTTP_ROUTE_SCOPE.to_owned(),
+            revoked: false,
+            created_at_ms: now_ms(),
+        })
+        .await
+        .expect("insert new route canary into SQLite");
+
+    let summary = rt.reload_from_path(&cfg_path).await.expect("hot-reload must succeed");
+    assert_eq!(summary.allowlist_count, 1);
+    assert!(summary.canary_count >= 1);
+    assert!(!summary.shadow_mode);
+    assert!(
+        summary.restart_required.is_empty(),
+        "expected no restart-required fields, got {:?}",
+        summary.restart_required
+    );
+
+    // 2a. Reuse the EXACT SAME open keep-alive TCP socket -> 198.51.100.88 IMMEDIATELY gets 200 OK!
+    keepalive.write_all(check_req).await.expect("write post-reload check on same socket");
+    let post_reload_resp = read_http_response_on_keepalive(&mut keepalive).await;
+    assert!(
+        post_reload_resp.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK on same keep-alive socket after allowlist reload, got:\n{post_reload_resp}"
+    );
+    assert!(post_reload_resp.to_ascii_lowercase().contains("x-haldir-decision: allow"));
+
+    // 2b. Newly inserted SQLite route canary immediately triggers from another IP.
+    let new_canary_hit = client
+        .get(format!("http://{admin_addr}/_haldir/check"))
+        .header("X-Forwarded-For", "198.51.100.77")
+        .header("X-Forwarded-Uri", "/_internal/live-reloaded-route")
+        .send()
+        .await
+        .expect("hit reloaded route canary");
+    assert_eq!(new_canary_hit.status(), StatusCode::FORBIDDEN);
+    assert_eq!(new_canary_hit.headers().get("x-haldir-decision").unwrap(), "block");
+
+    // 2c. exploit_traps = true takes effect immediately on the inline listener.
+    let post_trap = client
+        .get(format!(
+            "http://{http_addr}/api/health?u=http://169.254.169.254/latest/meta-data/iam"
+        ))
+        .header("X-Forwarded-For", "198.51.100.61")
+        .send()
+        .await
+        .expect("post-reload exploit probe");
+    assert_eq!(post_trap.status(), StatusCode::OK);
+    let decoy = post_trap.text().await.expect("post-reload decoy body");
+    assert!(decoy.contains("AKIA"), "expected exploit trap decoy after reload, got: {decoy}");
+
+    let metrics_after = client
+        .get(format!("http://{admin_addr}/metrics"))
+        .send()
+        .await
+        .expect("metrics after")
+        .text()
+        .await
+        .expect("metrics text after");
+    assert_eq!(
+        parse_prom_counter(&metrics_after, "haldir_config_reloads_total"),
+        reloads_before + 1
+    );
+
+    // 3. Write invalid config (validation error + syntax error) -> fail closed, keep live config!
+    std::fs::write(&cfg_path, render_toml("", false, 0)).expect("write invalid timeout toml");
+    assert!(rt.reload_from_path(&cfg_path).await.is_err());
+
+    std::fs::write(&cfg_path, "mode = [invalid toml").expect("write broken syntax toml");
+    assert!(rt.reload_from_path(&cfg_path).await.is_err());
+
+    let metrics_failed = client
+        .get(format!("http://{admin_addr}/metrics"))
+        .send()
+        .await
+        .expect("metrics after failed reload")
+        .text()
+        .await
+        .expect("metrics text after failed reload");
+    assert_eq!(
+        parse_prom_counter(&metrics_failed, "haldir_config_reload_failed_total"),
+        failed_before + 2
+    );
+
+    // Previous live config is 100% preserved on the same keep-alive socket and listener.
+    keepalive.write_all(check_req).await.expect("write post-fail check on same socket");
+    let preserved_resp = read_http_response_on_keepalive(&mut keepalive).await;
+    assert!(
+        preserved_resp.starts_with("HTTP/1.1 200 OK"),
+        "expected preserved allowlist 200 OK after failed reload, got:\n{preserved_resp}"
+    );
+    let still_blocks_new_canary = client
+        .get(format!("http://{admin_addr}/_haldir/check"))
+        .header("X-Forwarded-For", "198.51.100.79")
+        .header("X-Forwarded-Uri", "/_internal/live-reloaded-route")
+        .send()
+        .await
+        .expect("check preserved reloaded canary");
+    assert_eq!(still_blocks_new_canary.status(), StatusCode::FORBIDDEN);
+
+    drop(keepalive);
+    rt.shutdown().await.expect("shutdown runtime");
+    let _ = upstream_tx.send(true);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_e2e_real_sighup_reloads_running_haldir_daemon_and_sigterm_stops_cleanly() {
+    let dir = TempDir::new().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("mkdir data");
+    std::fs::write(data_dir.join("haldir-node.key"), "77".repeat(32)).expect("write node key");
+    let db_path = data_dir.join("sighup.db");
+    let cfg_path = dir.path().join("haldir.toml");
+
+    // Reserve two unused ephemeral loopback ports for the child process.
+    let main_sock = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve main port");
+    let admin_sock = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve admin port");
+    let main_addr = main_sock.local_addr().expect("main addr");
+    let admin_addr = admin_sock.local_addr().expect("admin addr");
+    drop(main_sock);
+    drop(admin_sock);
+
+    let render_cfg = |allowlist: &str| {
+        format!(
+            r#"
+mode = "standalone"
+shadow_mode = false
+allowlist_cidrs = [{allowlist}]
+trusted_proxies = ["127.0.0.1/8"]
+
+[http]
+enabled = true
+listen_addr = "{main_addr}"
+admin_listen_addr = "{admin_addr}"
+allowed_origin = "http://{main_addr}"
+
+[ssh]
+enabled = false
+
+[storage]
+sqlite_path = "{}"
+
+[canary]
+secret_env = "HALDIR_TEST_UNSET_SIGHUP_SECRET"
+ingest_secret_env = "HALDIR_TEST_UNSET_SIGHUP_INGEST"
+
+[observability]
+metrics_enabled = true
+"#,
+            db_path.to_string_lossy()
+        )
+    };
+    std::fs::write(&cfg_path, render_cfg("")).expect("write initial sighup toml");
+
+    let bin = env!("CARGO_BIN_EXE_haldir");
+    let mut child = Command::new(bin)
+        .args(["run", "--quiet", "--config"])
+        .arg(&cfg_path)
+        .spawn()
+        .expect("spawn haldir run");
+    let pid = child.id().to_string();
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .expect("reqwest client");
+
+    // Wait until admin /metrics is ready.
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(resp) = client.get(format!("http://{admin_addr}/metrics")).send().await
+            && resp.status() == StatusCode::OK
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < ready_deadline,
+            "haldir child did not become ready on {admin_addr}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Edit haldir.toml on disk and deliver a real OS SIGHUP to the running daemon.
+    std::fs::write(&cfg_path, render_cfg("\"198.51.100.88/32\"")).expect("update sighup toml");
+    let hup = Command::new("kill")
+        .args(["-HUP", &pid])
+        .status()
+        .expect("send SIGHUP");
+    assert!(hup.success(), "kill -HUP failed");
+
+    // Verify haldir_config_reloads_total increments on the live process without restarting.
+    let hup_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(resp) = client.get(format!("http://{admin_addr}/metrics")).send().await
+            && let Ok(text) = resp.text().await
+            && parse_prom_counter(&text, "haldir_config_reloads_total") >= 1
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < hup_deadline,
+            "haldir_config_reloads_total did not increment after SIGHUP"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Deliver SIGTERM and verify clean exit code 0.
+    let term = Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("send SIGTERM");
+    assert!(term.success(), "kill -TERM failed");
+    let status = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .expect("join wait")
+        .expect("wait child");
+    assert!(status.success(), "expected clean SIGTERM exit, got {status:?}");
+}

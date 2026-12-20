@@ -2,12 +2,15 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Tabs, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, ListItem, Paragraph, Tabs};
 
 use super::discovery::{format_clock_hms, format_elapsed};
-use super::state::{ActiveTab, TuiState};
-use super::tabs_detail::{render_maze, render_traps};
-use super::tabs_primary::{render_bans, render_overview};
+use super::modals::{render_detail_modal, render_help_modal};
+use super::state::{ActiveTab, EventRow, TuiState};
+use super::tab_bans::render_bans;
+use super::tab_maze::render_maze;
+use super::tabs_detail::render_traps;
+use super::tabs_primary::render_overview;
 
 pub(crate) const BRAND: Color = Color::Cyan;
 pub(crate) const OK: Color = Color::Green;
@@ -54,6 +57,8 @@ pub fn render_root(frame: &mut Frame<'_>, state: &mut TuiState) {
     render_footer(frame, footer_area, state);
     if state.show_help {
         render_help_modal(frame, area);
+    } else if state.show_detail {
+        render_detail_modal(frame, area, state);
     }
 }
 
@@ -136,81 +141,111 @@ fn render_tab_bar(frame: &mut Frame<'_>, area: Rect, active: ActiveTab) {
 }
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let refresh_hint = if state.is_demo { "Replay" } else { "Refresh" };
-    let spans = vec![
-        key_span("[1-4/Tab]"),
-        Span::styled(" Tabs  ", Style::default().fg(Color::Gray)),
-        key_span("[↑↓/jk]"),
-        Span::styled(" Scroll  ", Style::default().fg(Color::Gray)),
-        key_span("[Space]"),
-        Span::styled(
-            if state.paused { " Resume  " } else { " Pause  " },
-            Style::default().fg(Color::Gray),
-        ),
-        key_span("[r]"),
-        Span::styled(format!(" {refresh_hint}  "), Style::default().fg(Color::Gray)),
-        key_span("[?]"),
-        Span::styled(" Help  ", Style::default().fg(Color::Gray)),
-        key_span("[q/Esc]"),
-        Span::styled(" Quit", Style::default().fg(Color::Gray)),
-    ];
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    let spans = if state.search_editing {
+        vec![
+            key_span("[Type]"),
+            Span::styled(" Search query  ", Style::default().fg(Color::Gray)),
+            key_span("[Backspace]"),
+            Span::styled(" Delete  ", Style::default().fg(Color::Gray)),
+            key_span("[Enter]"),
+            Span::styled(" Apply  ", Style::default().fg(Color::Gray)),
+            key_span("[Esc]"),
+            Span::styled(" Clear & Cancel", Style::default().fg(Color::Gray)),
+        ]
+    } else {
+        vec![
+            key_span("[1-4/Tab]"),
+            Span::styled(" Tabs  ", Style::default().fg(Color::Gray)),
+            key_span("[/]"),
+            Span::styled(" Search  ", Style::default().fg(Color::Gray)),
+            key_span("[f]"),
+            Span::styled(" Filter  ", Style::default().fg(Color::Gray)),
+            key_span("[Enter]"),
+            Span::styled(" Inspect  ", Style::default().fg(Color::Gray)),
+            key_span("[e]"),
+            Span::styled(" Export  ", Style::default().fg(Color::Gray)),
+            key_span("[?]"),
+            Span::styled(" Help  ", Style::default().fg(Color::Gray)),
+            key_span("[q]"),
+            Span::styled(" Quit", Style::default().fg(Color::Gray)),
+        ]
+    };
+
+    if let Some(toast) = state.active_toast(state.last_updated_ms) {
+        let toast_w = u16::try_from(toast.chars().count().saturating_add(2))
+            .unwrap_or(28)
+            .min(area.width / 2)
+            .max(8);
+        let cols = Layout::horizontal([Constraint::Min(10), Constraint::Length(toast_w)]).split(area);
+        frame.render_widget(Paragraph::new(Line::from(spans)), cols[0]);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" {toast} "),
+                Style::default().fg(Color::Black).bg(OK).add_modifier(Modifier::BOLD),
+            )))
+            .alignment(Alignment::Right),
+            cols[1],
+        );
+    } else {
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
 }
 
 fn key_span(label: &str) -> Span<'_> {
     Span::styled(label, Style::default().fg(BRAND).add_modifier(Modifier::BOLD))
 }
 
-fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
-    let popup = centered_rect(area, 72, 18);
-    frame.render_widget(Clear, popup);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Double)
-        .border_style(Style::default().fg(BRAND))
-        .style(Style::default().bg(Color::Black))
-        .title(Span::styled(
-            " HELP — Haldir Live Dashboard ",
-            Style::default().fg(BRAND).add_modifier(Modifier::BOLD),
-        ));
-    let lines = vec![
-        Line::from(Span::styled("NAVIGATION", Style::default().fg(WARN).add_modifier(Modifier::BOLD))),
-        help_line("1 / 2 / 3 / 4", "Jump directly to Overview, Active Bans, Traps, or Live Maze"),
-        help_line("Tab / Shift-Tab", "Cycle tabs forward or backward (also ← / → or h / l)"),
-        help_line("↑ / ↓ or j / k", "Scroll events/hops or select active ban row"),
-        help_line("PgUp / PgDn", "Jump 10 rows; Home/g and End/G jump to top/bottom"),
-        help_line("Space", "Pause or resume live polling / maze crawl animation"),
-        help_line("r", "Force immediate refresh (live) or replay crawl (demo)"),
-        help_line("? / Esc / q", "Toggle this help modal; Esc/q/Ctrl-C exits cleanly"),
-        Line::from(""),
-        Line::from(Span::styled("METRICS GUIDE", Style::default().fg(WARN).add_modifier(Modifier::BOLD))),
-        help_line("DECISIONS", "Allow, Tarpit, Block, and startup-rehydrated enforcements"),
-        help_line("TRAPS HIT", "Hidden HTML, MCP bait, VLM SVG, WAF bridge, exploit, SSH"),
-        help_line("ZERO-LLM MAZE", "Deterministic fake graph trapping AI bots at 0 LLM cost"),
-        help_line("OUTBOX", "Atomic SQLite WAL queue: pending, delivered, dead-letter"),
-        Line::from(""),
-        Line::from(Span::styled(
-            "Press ?, Esc, Enter, Space, or q to close",
-            Style::default().fg(MUTED),
-        )),
-    ];
-    let paragraph = Paragraph::new(lines).block(block).wrap(Wrap { trim: false });
-    frame.render_widget(paragraph, popup);
-}
-
-fn help_line<'a>(key: &'a str, desc: &'a str) -> Line<'a> {
+pub(crate) fn hero_line(value: &str, unit: &str, color: Color) -> Line<'static> {
     Line::from(vec![
-        Span::styled(format!("  {key:<16}"), Style::default().fg(OK).add_modifier(Modifier::BOLD)),
-        Span::styled(desc, Style::default().fg(FG)),
+        Span::styled(value.to_owned(), Style::default().fg(color).add_modifier(Modifier::BOLD)),
+        Span::styled(format!(" {unit}"), Style::default().fg(MUTED)),
     ])
 }
 
-fn centered_rect(area: Rect, max_width: u16, max_height: u16) -> Rect {
-    let w = max_width.min(area.width.saturating_sub(2)).max(16);
-    let h = max_height.min(area.height.saturating_sub(2)).max(8);
-    let x = area.x.saturating_add(area.width.saturating_sub(w) / 2);
-    let y = area.y.saturating_add(area.height.saturating_sub(h) / 2);
-    Rect::new(x, y, w, h)
+pub(crate) fn kv_line(k1: &str, v1: u64, c1: Color, k2: &str, v2: u64, c2: Color) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{k1}:"), Style::default().fg(Color::Gray)),
+        Span::styled(format!("{v1:<4} "), Style::default().fg(c1).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("{k2}:"), Style::default().fg(Color::Gray)),
+        Span::styled(v2.to_string(), Style::default().fg(c2).add_modifier(Modifier::BOLD)),
+    ])
+}
+
+pub(crate) fn stat_line(label: &str, value: &str, color: Color) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("  {label:<24} "), Style::default().fg(Color::Gray)),
+        Span::styled(value.to_owned(), Style::default().fg(color).add_modifier(Modifier::BOLD)),
+    ])
+}
+
+pub(crate) fn viewport_window(total: usize, cursor: usize, height: usize) -> (usize, usize, usize) {
+    let inner_h = height.max(1);
+    let selected = cursor.min(total.saturating_sub(1));
+    let start = if selected >= inner_h {
+        selected.saturating_add(1).saturating_sub(inner_h)
+    } else {
+        0
+    };
+    let end = start.saturating_add(inner_h).min(total);
+    (selected, start, end)
+}
+
+pub(crate) fn event_list_item(ev: &EventRow, selected: bool) -> ListItem<'_> {
+    let prefix = if selected { "▸ " } else { "  " };
+    let color = decision_color(&ev.decision);
+    let shadow = if ev.shadow_mode { " [shadow]" } else { "" };
+    let item = ListItem::new(Line::from(vec![
+        Span::styled(prefix, Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("{} ", ev.time), Style::default().fg(MUTED)),
+        Span::styled(
+            format!("[{}]{shadow} ", ev.decision),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("{} ", ev.actor_class), Style::default().fg(BRAND)),
+        Span::styled(format!("{} ", ev.actor), Style::default().fg(FG)),
+        Span::styled(ev.reason.as_str(), Style::default().fg(Color::Gray)),
+    ]));
+    if selected { item.style(Style::default().bg(Color::DarkGray)) } else { item }
 }
 
 pub(crate) fn decision_color(decision: &str) -> Color {

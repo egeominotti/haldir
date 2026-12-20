@@ -34,16 +34,17 @@ pub(crate) fn serve_tarpit_node(
     };
 
     let node = state
-        .tarpit
+        .tarpit()
         .generate_http_node(session_id, path, accept_json);
-    let max_bytes = state.policy.http.tarpit_max_body_bytes;
+    let policy = state.policy();
+    let max_bytes = policy.http.tarpit_max_body_bytes;
     let text = node.body.as_str();
     let capped_len = text.floor_char_boundary(text.len().min(max_bytes));
     let bytes = text.as_bytes()[..capped_len].to_vec();
 
     let chunk_delay = state.tarpit_chunk_delay;
     let max_chunks = state.tarpit_max_chunks;
-    let idle_deadline = Duration::from_secs(state.policy.http.tarpit_idle_timeout_secs);
+    let idle_deadline = Duration::from_secs(policy.http.tarpit_idle_timeout_secs);
 
     let (tx, rx) = mpsc::channel::<Result<Vec<u8>, Infallible>>(4);
     tokio::spawn(async move {
@@ -92,7 +93,7 @@ pub(crate) fn serve_tarpit_immediate(
     };
 
     let node = state
-        .tarpit
+        .tarpit()
         .generate_http_node(session_id, path, accept_json);
     (
         StatusCode::OK,

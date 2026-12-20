@@ -96,6 +96,30 @@ pub enum Commands {
         #[arg(long, default_value_t = 90)]
         demo_steps: usize,
     },
+    /// Generate a forensic per-attacker timeline and SOC/CISO ROI report from SQLite WAL.
+    Report {
+        /// Optional path to haldir.toml (auto-discovers ./haldir.toml or /etc/haldir/haldir.toml).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Direct path to Haldir's SQLite WAL database (overrides config).
+        #[arg(long)]
+        sqlite_path: Option<PathBuf>,
+        /// Filter timelines to actors matching this substring (e.g. an IP, session, or pod).
+        #[arg(long)]
+        actor: Option<String>,
+        /// Output report format.
+        #[arg(long, value_enum, default_value_t = ReportFormatArg::Markdown)]
+        format: ReportFormatArg,
+        /// Only include events from the last N hours (0 = all retained events).
+        #[arg(long, default_value_t = 0)]
+        since_hours: u64,
+        /// Maximum audit events to inspect from SQLite (bounded for safety).
+        #[arg(long, default_value_t = 5_000)]
+        limit: usize,
+        /// Optional file path to write the report (prints to stdout when omitted).
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
 }
 
 /// Canary management subcommands.
@@ -138,6 +162,13 @@ pub enum CanaryKindArg {
     Semantic,
     #[value(name = "ssh-pubkey")]
     SshPubkey,
+}
+
+/// Output format selector for `haldir report`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ReportFormatArg {
+    Markdown,
+    Json,
 }
 
 /// Deployment mode selector for `haldir sim`.

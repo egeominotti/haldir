@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+arc-swap = { workspace = true }
 axum = { workspace = true }
 blake3 = { workspace = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

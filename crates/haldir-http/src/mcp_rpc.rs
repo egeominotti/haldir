@@ -84,7 +84,7 @@ fn handle_tool_call(
         })
     } else {
         state
-            .canary_engine
+            .canary_engine()
             .match_mcp_bait_tool(tool_name)
             .map(|mut m| {
                 m.source = format!("{transport_label}:{tool_name}");
@@ -109,7 +109,7 @@ fn handle_tool_call(
             "isError": false
         });
     };
-    let node = state.tarpit.generate_http_node(session_id, &path, true);
+    let node = state.tarpit().generate_http_node(session_id, &path, true);
     json!({
         "content": [
             {

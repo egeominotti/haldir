@@ -1,0 +1,101 @@
+use haldir_storage::StoreCounts;
+use serde::Serialize;
+
+/// Parsed Prometheus counters and gauges exposed by Haldir's `/metrics` endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct MetricsSnapshot {
+    pub runtime_up: Option<f64>,
+    pub rehydrated_enforcements: u64,
+    pub check_allow: u64,
+    pub check_tarpit: u64,
+    pub check_block: u64,
+    pub inline_fail_open: u64,
+    pub inline_shed: u64,
+    pub tarpit_shed: u64,
+    pub vlm_trap_trips: u64,
+    pub mcp_bait_trips: u64,
+    pub waf_bridge_alerts: u64,
+    pub waf_coraza: u64,
+    pub waf_modsecurity: u64,
+    pub waf_cloudflare: u64,
+    pub waf_other: u64,
+    pub waf_action_tarpit: u64,
+    pub waf_action_drop: u64,
+    pub exploit_traps: u64,
+    pub ingest_canary_trips: u64,
+    pub ingest_auth_failed: u64,
+    pub persist_dropped: u64,
+    pub ssh_tarpit_sessions: u64,
+    pub ssh_tarpit_shed: u64,
+    pub ssh_connections_shed: u64,
+    pub ssh_sessions_shed: u64,
+    pub ssh_proxy_v2_rejected: u64,
+    pub ssh_sanitizer_blocked: u64,
+    pub http_connections_shed: u64,
+    pub proxy_v2_rejected: u64,
+    pub tls_handshake_errors: u64,
+}
+
+/// One active delivered enforcement row formatted for the Active Bans table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BanRow {
+    pub id: String,
+    pub action: String,
+    pub target: String,
+    pub status: String,
+    pub created: String,
+}
+
+/// One structured audit event formatted for the scrollable Live Event Stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EventRow {
+    pub time: String,
+    pub decision: String,
+    pub actor_class: String,
+    pub actor: String,
+    pub reason: String,
+    pub shadow_mode: bool,
+}
+
+/// Optional snapshot queried from Haldir's SQLite WAL database.
+#[derive(Debug, Clone, Default)]
+pub struct StoreSnapshot {
+    pub counts: StoreCounts,
+    pub active_enforcements: usize,
+    pub recent_events: Vec<String>,
+}
+
+/// Extended store payload used by the interactive `ratatui` dashboard.
+#[derive(Debug, Clone, Default)]
+pub struct StoreView {
+    pub summary: StoreSnapshot,
+    pub ban_rows: Vec<BanRow>,
+    pub event_rows: Vec<EventRow>,
+}
+
+/// Progress telemetry for the self-contained deterministic zero-LLM maze demo.
+#[derive(Debug, Clone, Default)]
+pub struct MazeProgress {
+    pub step: usize,
+    pub total_steps: usize,
+    pub remaining_fake_links: usize,
+    pub llm_calls: u64,
+    pub upstream_hits: u64,
+    pub bait_comment: Option<String>,
+    pub entry_trap_path: Option<String>,
+    pub last_node_path: Option<String>,
+}
+
+/// Complete view model rendered by [`crate::top::plain::render_dashboard`].
+#[derive(Debug, Clone)]
+pub struct DashboardState {
+    pub title: String,
+    pub online: bool,
+    pub mode_label: String,
+    pub source_label: String,
+    pub error_note: Option<String>,
+    pub metrics: MetricsSnapshot,
+    pub store: Option<StoreSnapshot>,
+    pub maze: Option<MazeProgress>,
+    pub events: Vec<String>,
+}

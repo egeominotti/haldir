@@ -1427,6 +1427,7 @@ dependencies = [
 name = "haldir-http"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "axum",
  "blake3",
  "futures-util",

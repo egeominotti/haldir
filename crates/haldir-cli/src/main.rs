@@ -6,10 +6,11 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use haldir_cli::init::run_init_with_profile;
+use haldir_cli::report::{ReportOptions, run_report};
 use haldir_cli::top::{TopOptions, run_top};
 use haldir_cli::{
     CanaryAction, Cli, CliError, Commands, HaldirRuntime, RuntimeOptions, generate_canary,
-    init_tracing, load_secrets_for_config, revoke_canary, wait_for_shutdown_signal,
+    init_tracing, load_secrets_for_config, revoke_canary, run_until_shutdown_with_reload,
 };
 use haldir_core::{DeploymentMode, HaldirConfig};
 use haldir_sim::{ChaosConfig, SimConfig, run_honeyval_benchmark, run_multi_seed, run_simulation};
@@ -57,8 +58,9 @@ async fn dispatch(cli: Cli) -> Result<(), CliError> {
                     install_metrics: true,
                 },
             )
-            .await?;
-            wait_for_shutdown_signal().await;
+            .await?
+            .with_config_path(&config);
+            run_until_shutdown_with_reload(&runtime, &config).await;
             runtime.shutdown().await
         }
         Commands::Canary { action } => match action {
@@ -109,6 +111,31 @@ async fn dispatch(cli: Cli) -> Result<(), CliError> {
                 demo_steps,
             })
             .await
+        }
+        Commands::Report {
+            config,
+            sqlite_path,
+            actor,
+            format,
+            since_hours,
+            limit,
+            output,
+        } => {
+            let output_path = output.clone();
+            let rendered = run_report(ReportOptions {
+                config_path: config,
+                sqlite_path,
+                actor_filter: actor,
+                format,
+                since_hours,
+                limit,
+                output,
+            })?;
+            match output_path {
+                Some(path) => println!("wrote forensic report to {}", path.display()),
+                None => print!("{rendered}"),
+            }
+            Ok(())
         }
     }
 }

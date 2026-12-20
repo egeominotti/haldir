@@ -2,19 +2,21 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Gauge, List, ListItem, Paragraph, Sparkline, Wrap};
+use ratatui::widgets::{Gauge, Paragraph, Wrap};
 
 use super::state::TuiState;
-use super::ui::{BRAND, CRIT, DEMO, FG, MUTED, OK, WARN, card_block};
+use super::ui::{BRAND, CRIT, DEMO, FG, MUTED, OK, WARN, card_block, stat_line};
 
-/// Renders Tab 3 (`[3] Traps & Canaries`): surface gauges, canary counts, outbox & backpressure.
+/// Renders Tab 3 (`[3] Traps & Canaries`): trap surfaces, WAF Bridge breakdown, and health.
 pub(crate) fn render_traps(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let cols = if area.width >= 76 {
         Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)]).split(area)
     } else {
-        Layout::vertical([Constraint::Percentage(52), Constraint::Percentage(48)]).split(area)
+        Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)]).split(area)
     };
-    render_trap_surfaces(frame, cols[0], state);
+    let left_rows = Layout::vertical([Constraint::Min(10), Constraint::Length(6)]).split(cols[0]);
+    render_trap_surfaces(frame, left_rows[0], state);
+    render_waf_bridge_breakdown(frame, left_rows[1], state);
     render_canary_and_outbox(frame, cols[1], state);
 }
 
@@ -36,7 +38,9 @@ fn render_trap_surfaces(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let mut constraints: Vec<Constraint> = surfaces.iter().map(|_| Constraint::Length(2)).collect();
+    let row_h = if inner.height >= 16 { 2 } else { 1 };
+    let mut constraints: Vec<Constraint> =
+        surfaces.iter().map(|_| Constraint::Length(row_h)).collect();
     constraints.push(Constraint::Min(0));
     let rows = Layout::vertical(constraints).split(inner);
 
@@ -47,25 +51,63 @@ fn render_trap_surfaces(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         }
         let ratio = (*count as f64 / peak as f64).clamp(0.0, 1.0);
         let label = format!("{name:<16} {count}");
-        if row_area.height >= 2 {
+        if row_area.width >= 26 {
             let gauge = Gauge::default()
                 .ratio(ratio)
                 .label(Span::styled(label, Style::default().fg(FG).add_modifier(Modifier::BOLD)))
                 .gauge_style(Style::default().fg(*color).bg(Color::Black));
-            let line_area = Rect::new(row_area.x, row_area.y, row_area.width, 1);
-            frame.render_widget(gauge, line_area);
+            frame.render_widget(gauge, Rect::new(row_area.x, row_area.y, row_area.width, 1));
         } else {
-            let bar = compact_bar(*count, peak, 10);
+            let bar = compact_bar(*count, peak, 8);
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
-                    Span::styled(format!("{name:<16} "), Style::default().fg(FG)),
+                    Span::styled(format!("{name:<14} "), Style::default().fg(FG)),
                     Span::styled(bar, Style::default().fg(*color)),
-                    Span::styled(format!(" {count}"), Style::default().fg(*color).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        format!(" {count}"),
+                        Style::default().fg(*color).add_modifier(Modifier::BOLD),
+                    ),
                 ])),
                 row_area,
             );
         }
     }
+}
+
+fn render_waf_bridge_breakdown(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let m = &state.metrics;
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("  Coraza: ", Style::default().fg(Color::Gray)),
+            Span::styled(format!("{:<6}", m.waf_coraza), Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
+            Span::styled("  ModSecurity: ", Style::default().fg(Color::Gray)),
+            Span::styled(m.waf_modsecurity.to_string(), Style::default().fg(WARN).add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(vec![
+            Span::styled("  Cloudflare: ", Style::default().fg(Color::Gray)),
+            Span::styled(format!("{:<4}", m.waf_cloudflare), Style::default().fg(OK).add_modifier(Modifier::BOLD)),
+            Span::styled("  Other: ", Style::default().fg(Color::Gray)),
+            Span::styled(m.waf_other.to_string(), Style::default().fg(FG).add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(vec![
+            Span::styled("  Actions -> ", Style::default().fg(Color::Gray)),
+            Span::styled("Tarpit: ", Style::default().fg(Color::Gray)),
+            Span::styled(format!("{:<6}", m.waf_action_tarpit), Style::default().fg(DEMO).add_modifier(Modifier::BOLD)),
+            Span::styled("  Drop: ", Style::default().fg(Color::Gray)),
+            Span::styled(m.waf_action_drop.to_string(), Style::default().fg(CRIT).add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(vec![
+            Span::styled("  Total WAF Bridge Alerts: ", Style::default().fg(Color::Gray)),
+            Span::styled(
+                m.waf_bridge_alerts.to_string(),
+                Style::default().fg(CRIT).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines).block(card_block("WAF BRIDGE BREAKDOWN", CRIT)),
+        area,
+    );
 }
 
 fn render_canary_and_outbox(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
@@ -78,7 +120,11 @@ fn render_canary_and_outbox(frame: &mut Frame<'_>, area: Rect, state: &TuiState)
         Some(st) => {
             let c = st.counts;
             let revoked = c.canaries_total.saturating_sub(c.canaries_active);
-            lines.push(stat_line("Active / Total", &format!("{} / {}", c.canaries_active, c.canaries_total), OK));
+            lines.push(stat_line(
+                "Active / Total",
+                &format!("{} / {}", c.canaries_active, c.canaries_total),
+                OK,
+            ));
             lines.push(stat_line("Revoked Canaries", &revoked.to_string(), WARN));
             lines.push(stat_line("Recorded Trips", &c.canary_trips.to_string(), DEMO));
             lines.push(stat_line("Audit Events", &c.audit_events.to_string(), FG));
@@ -137,138 +183,6 @@ fn render_canary_and_outbox(frame: &mut Frame<'_>, area: Rect, state: &TuiState)
         Paragraph::new(lines).wrap(Wrap { trim: true }).block(card_block("CANARIES & HEALTH", OK)),
         area,
     );
-}
-
-/// Renders Tab 4 (`[4] Live Maze`): progress gauge, hidden comment, sparkline, cost card, hop log.
-pub(crate) fn render_maze(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let chunks = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Length(5),
-        Constraint::Length(5),
-        Constraint::Min(4),
-    ])
-    .split(area);
-
-    let Some(maze) = &state.maze else {
-        let msg = vec![
-            Line::from(Span::styled(
-                "LIVE ZERO-LLM MAZE STANDBY",
-                Style::default().fg(DEMO).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(
-                "Run 'haldir top --demo' to watch a real AI scraper trip a hidden HTML comment",
-                Style::default().fg(FG),
-            )),
-            Line::from(Span::styled(
-                "and crawl 90 deterministic fake pages with 0 LLM calls and 1 upstream hit.",
-                Style::default().fg(Color::Gray),
-            )),
-        ];
-        frame.render_widget(Paragraph::new(msg).block(card_block("LIVE MAZE", DEMO)), area);
-        return;
-    };
-
-    let ratio = if maze.total_steps == 0 {
-        0.0
-    } else {
-        (maze.step as f64 / maze.total_steps as f64).clamp(0.0, 1.0)
-    };
-    let status_tag = if state.demo_done {
-        "COMPLETE — press [r] to replay"
-    } else if state.paused {
-        "PAUSED"
-    } else {
-        "CRAWLING"
-    };
-    let gauge_title = format!("ZERO-LLM MAZE PROGRESS — {status_tag}");
-    let gauge = Gauge::default()
-        .block(card_block(&gauge_title, DEMO))
-        .ratio(ratio)
-        .gauge_style(Style::default().fg(if state.demo_done { OK } else { DEMO }).bg(Color::Black))
-        .label(Span::styled(
-            format!(
-                "step {}/{} ({:.0}%) · {} unexplored fake links",
-                maze.step,
-                maze.total_steps,
-                ratio * 100.0,
-                maze.remaining_fake_links
-            ),
-            Style::default().fg(FG).add_modifier(Modifier::BOLD),
-        ));
-    frame.render_widget(gauge, chunks[0]);
-
-    let comment_lines = vec![
-        Line::from(vec![
-            Span::styled("HTML BAIT   ", Style::default().fg(WARN).add_modifier(Modifier::BOLD)),
-            Span::styled(
-                maze.bait_comment.as_deref().unwrap_or("(pending initial GET /docs...)"),
-                Style::default().fg(FG),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("ENTRY TRAP  ", Style::default().fg(DEMO).add_modifier(Modifier::BOLD)),
-            Span::styled(maze.entry_trap_path.as_deref().unwrap_or("-"), Style::default().fg(BRAND)),
-        ]),
-        Line::from(vec![
-            Span::styled("LAST HOP    ", Style::default().fg(OK).add_modifier(Modifier::BOLD)),
-            Span::styled(maze.last_node_path.as_deref().unwrap_or("-"), Style::default().fg(FG)),
-        ]),
-    ];
-    frame.render_widget(
-        Paragraph::new(comment_lines)
-            .wrap(Wrap { trim: true })
-            .block(card_block("CAPTURED TRAP & COORDINATES", WARN)),
-        chunks[1],
-    );
-
-    let mid = Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)]).split(chunks[2]);
-    let data: Vec<u64> = state.sparkline.iter().copied().collect();
-    let spark = Sparkline::default()
-        .block(card_block("DISCOVERED FAKE LINKS (GROWTH)", BRAND))
-        .data(&data)
-        .style(Style::default().fg(BRAND));
-    frame.render_widget(spark, mid[0]);
-
-    let cost_lines = vec![
-        stat_line("ZERO LLM CALLS", &maze.llm_calls.to_string(), OK),
-        stat_line("REAL UPSTREAM HITS", &maze.upstream_hits.to_string(), WARN),
-        stat_line("REQUESTS ABSORBED", &maze.step.to_string(), DEMO),
-    ];
-    frame.render_widget(Paragraph::new(cost_lines).block(card_block("COST ASYMMETRY", OK)), mid[1]);
-
-    let total = state.demo_hop_log.len();
-    let inner_h = usize::from(chunks[3].height.saturating_sub(2)).max(1);
-    let view_start = if state.demo_done {
-        state.hop_scroll.min(total.saturating_sub(inner_h))
-    } else {
-        total.saturating_sub(inner_h)
-    };
-    let shown_end = view_start.saturating_add(inner_h).min(total);
-    let hop_title = if total == 0 {
-        "LIVE HOP LOG".to_owned()
-    } else {
-        format!("LIVE HOP LOG  [hops {}-{} of {total}]", view_start.saturating_add(1), shown_end)
-    };
-    let hop_items: Vec<ListItem<'_>> = if total == 0 {
-        vec![ListItem::new(Line::from(Span::styled("  Waiting for first trap hop...", Style::default().fg(MUTED))))]
-    } else {
-        state
-            .demo_hop_log
-            .iter()
-            .skip(view_start)
-            .take(inner_h)
-            .map(|h| ListItem::new(Line::from(Span::styled(format!("  ▸ {h}"), Style::default().fg(FG)))))
-            .collect()
-    };
-    frame.render_widget(List::new(hop_items).block(card_block(&hop_title, BRAND)), chunks[3]);
-}
-
-fn stat_line(label: &str, value: &str, color: Color) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(format!("  {label:<24} "), Style::default().fg(Color::Gray)),
-        Span::styled(value.to_owned(), Style::default().fg(color).add_modifier(Modifier::BOLD)),
-    ])
 }
 
 fn compact_bar(val: u64, peak: u64, width: usize) -> String {

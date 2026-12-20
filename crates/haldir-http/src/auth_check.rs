@@ -136,7 +136,7 @@ fn evaluate_check(
     let scan_headers = extract_scan_headers(headers);
 
     if let Some(canary_match) = state
-        .canary_engine
+        .canary_engine()
         .scan_http_headers_and_uri(&canonical, query, &scan_headers)
     {
         return Ok(decision_from_canary(

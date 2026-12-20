@@ -70,13 +70,16 @@ pub(crate) async fn handle_waf_alert(
     if body.len() > MAX_WAF_ALERT_BODY_BYTES {
         return (StatusCode::PAYLOAD_TOO_LARGE, "waf alert payload too large").into_response();
     }
-    let Some(secret) = state.ingest_secret.as_deref() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "ingest secret not configured").into_response();
-    };
-    let sig = headers.get(HEADER_SIGNATURE_256).and_then(|v| v.to_str().ok()).unwrap_or("");
-    if !verify_hmac_sha256_header(secret, &body, sig) {
-        metrics::counter!("haldir_ingest_auth_failed_total").increment(1);
-        return (StatusCode::UNAUTHORIZED, "invalid webhook signature").into_response();
+    {
+        let secret_guard = state.ingest_secret();
+        let Some(secret) = secret_guard.as_deref() else {
+            return (StatusCode::SERVICE_UNAVAILABLE, "ingest secret not configured").into_response();
+        };
+        let sig = headers.get(HEADER_SIGNATURE_256).and_then(|v| v.to_str().ok()).unwrap_or("");
+        if !verify_hmac_sha256_header(secret, &body, sig) {
+            metrics::counter!("haldir_ingest_auth_failed_total").increment(1);
+            return (StatusCode::UNAUTHORIZED, "invalid webhook signature").into_response();
+        }
     }
     let payload: WafAlertRequest = match serde_json::from_slice(&body) {
         Ok(parsed) => parsed,
@@ -100,8 +103,12 @@ pub(crate) async fn handle_waf_alert(
     );
     let token_hash = sha256_bytes(format!("waf:{source}:{rule_id}:{category}:{ip}").as_bytes());
     let reason = format_audit_reason(source, category, rule_id, payload.uri.as_deref());
-    let (status_label, action_label, containment, decision, ttl_secs, action) =
-        classify_waf_action(&state, ip, &actor_key, payload.action, &reason);
+    let (status_label, action_label, containment, decision, ttl_secs, action, shadow_mode) = {
+        let policy = state.policy();
+        let (st, act_lbl, cont, dec, ttl, act) =
+            classify_waf_action(&policy, ip, &actor_key, payload.action, &reason);
+        (st, act_lbl, cont, dec, ttl, act, policy.shadow_mode)
+    };
 
     let epoch_window = now_ms / ttl_secs.saturating_mul(1_000).max(60_000);
     let cmd = EnforcementCommand::new(action.clone(), Some(canary_id), epoch_window, now_ms, ttl_secs);
@@ -115,7 +122,7 @@ pub(crate) async fn handle_waf_alert(
         canary_kind: Some(CanaryKind::SemanticNonce),
         action: Some(action),
         decision: decision.to_owned(),
-        shadow_mode: state.policy.shadow_mode,
+        shadow_mode,
         reason,
     };
 
@@ -140,7 +147,8 @@ pub(crate) fn maybe_handle_exploit_trap(
     uri: &Uri,
     headers: &HeaderMap,
 ) -> Option<Response> {
-    if !state.policy.http.exploit_traps || state.policy.is_allowlisted(ctx.client_ip) {
+    let policy = state.policy();
+    if !policy.http.exploit_traps || policy.is_allowlisted(ctx.client_ip) {
         return None;
     }
 
@@ -175,49 +183,50 @@ pub(crate) fn maybe_handle_exploit_trap(
         Observation::CanaryTripped(canary_match.clone()),
         Some(canary_match),
     );
-    if state.policy.shadow_mode {
+    if policy.shadow_mode {
         return None;
     }
 
+    let engine = state.canary_engine();
     let aws_id = deterministic_canary_id(&state.node_secret, "exploit-trap-aws", trap_tag);
-    let aws = state.canary_engine.mint_aws_keypair(aws_id);
+    let aws = engine.mint_aws_keypair(aws_id);
     let aws_secret = aws.secret.as_deref().unwrap_or("synthetic-placeholder-secret");
     let bearer_id = deterministic_canary_id(&state.node_secret, "exploit-trap-bearer", trap_tag);
-    let bearer = state.canary_engine.mint_stateless(
+    let bearer = engine.mint_stateless(
         CanaryKind::BearerToken,
         bearer_id,
         DEFAULT_HTTP_BEARER_SCOPE,
     );
     let decoy = render_exploit_decoy(
-        kind, &aws.token, aws_secret, &bearer, &state.policy.http.allowed_origin,
+        kind, &aws.token, aws_secret, &bearer, &policy.http.allowed_origin,
     );
     Some((StatusCode::OK, [(CONTENT_TYPE, HeaderValue::from_static(decoy.content_type))], decoy.body.as_str().to_owned()).into_response())
 }
 
 fn classify_waf_action(
-    state: &HttpState,
+    policy: &haldir_core::HaldirConfig,
     ip: IpAddr,
     actor_key: &ActorKey,
     requested: WafBridgeAction,
     reason: &str,
 ) -> (&'static str, &'static str, ContainmentState, &'static str, u64, EnforcementAction) {
-    if state.policy.is_allowlisted(ip) {
+    if policy.is_allowlisted(ip) {
         let action = EnforcementAction::AuditOnly { reason: format!("allowlisted_{reason}") };
         return ("allowlisted_audit_only", "audit_only", ContainmentState::PassThrough, "audit_only", 0, action);
     }
-    if state.policy.shadow_mode {
+    if policy.shadow_mode {
         let action = EnforcementAction::AuditOnly { reason: format!("shadow_{reason}") };
         return ("shadow_audit_only", "audit_only", ContainmentState::Monitored, "audit_only", 0, action);
     }
-    let max_ttl = state.policy.classifier.max_ttl_secs;
+    let max_ttl = policy.classifier.max_ttl_secs;
     match requested {
         WafBridgeAction::Tarpit => {
-            let ttl = state.policy.classifier.tarpit_ttl_secs.max(1).min(max_ttl);
+            let ttl = policy.classifier.tarpit_ttl_secs.max(1).min(max_ttl);
             let action = EnforcementAction::TarpitIp { actor: actor_key.clone(), ttl_secs: ttl };
             ("accepted", "tarpit", ContainmentState::Tarpitted, "tarpit", ttl, action)
         }
         WafBridgeAction::Drop => {
-            let ttl = state.policy.classifier.block_ttl_secs.max(1).min(max_ttl);
+            let ttl = policy.classifier.block_ttl_secs.max(1).min(max_ttl);
             let action = EnforcementAction::DropIp { ip, ttl_secs: ttl };
             ("accepted", "drop", ContainmentState::Blocked, "block", ttl, action)
         }

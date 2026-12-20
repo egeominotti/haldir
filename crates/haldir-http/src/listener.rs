@@ -3,6 +3,7 @@ use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use haldir_core::{CognitiveTarpit, DeploymentMode};
 use reqwest::redirect::Policy;
 use tokio::net::TcpListener;
@@ -12,8 +13,9 @@ use tokio_rustls::TlsAcceptor;
 use crate::auth_check::{build_admin_router, build_check_router, build_control_admin_router};
 use crate::conn::{AcceptOptions, accept_loop};
 use crate::inline_proxy::build_inline_router;
+use crate::reload::HttpReloadHandle;
 use crate::standalone::{build_standalone_router, register_standalone_env_canary};
-use crate::state::{HttpDeps, HttpError, HttpServerConfig, HttpState};
+use crate::state::{HttpDeps, HttpError, HttpServerConfig, HttpState, parse_inline_upstream_url};
 use crate::tls::load_tls_acceptor;
 
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -58,33 +60,7 @@ impl HaldirHttpServer {
             }
         };
 
-        let upstream_url = match cfg.policy.mode {
-            DeploymentMode::Inline => {
-                let raw = cfg
-                    .policy
-                    .http
-                    .upstream_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        HttpError::InvalidConfig(
-                            "http.upstream_url is required when mode = 'inline'".to_owned(),
-                        )
-                    })?;
-                let parsed = reqwest::Url::parse(raw).map_err(|err| {
-                    HttpError::InvalidConfig(format!("invalid http.upstream_url: {err}"))
-                })?;
-                if !matches!(parsed.scheme(), "http" | "https") {
-                    return Err(HttpError::InvalidConfig(format!(
-                        "unsupported upstream scheme '{}'",
-                        parsed.scheme()
-                    )));
-                }
-                Some(parsed.to_string().trim_end_matches('/').to_owned())
-            }
-            DeploymentMode::Standalone | DeploymentMode::ForwardAuth => None,
-        };
+        let upstream_url = parse_inline_upstream_url(&cfg.policy)?;
 
         // `reqwest` uses `rustls` (`aws-lc-rs` with hybrid PQ X25519MLKEM768) and streaming bodies.
         // Do NOT set `read_timeout` here: it wraps streaming response bodies and would sever
@@ -138,22 +114,26 @@ impl HaldirHttpServer {
                     .saturating_add(CONN_CAP_HEADROOM)
             })
             .max(1);
-        let tarpit = CognitiveTarpit::new(deps.node_secret, cfg.policy.http.allowed_origin.clone());
+        let tarpit = CognitiveTarpit::with_template(
+            deps.node_secret,
+            cfg.policy.http.allowed_origin.clone(),
+            cfg.policy.http.maze_template,
+        );
         let state = HttpState {
             inline_permits: Arc::new(Semaphore::new(cfg.policy.http.inline_proxy_permits)),
             tarpit_permits: Arc::new(Semaphore::new(cfg.policy.http.tarpit_permits)),
             persist_permits: Arc::new(Semaphore::new(cfg.persist_permits.max(1))),
-            policy: Arc::new(cfg.policy),
+            policy: Arc::new(ArcSwap::from_pointee(cfg.policy)),
             upstream_url,
             ban_table: deps.ban_table,
-            canary_engine,
+            canary_engine: Arc::new(ArcSwap::new(canary_engine)),
             store: deps.store,
             _llm: deps.llm,
-            ingest_secret: deps.ingest_secret,
+            ingest_secret: Arc::new(ArcSwap::from_pointee(deps.ingest_secret)),
             node_secret: deps.node_secret,
             metrics_renderer: deps.metrics_renderer,
             http_client,
-            tarpit,
+            tarpit: Arc::new(ArcSwap::from_pointee(tarpit)),
             tarpit_chunk_delay: cfg.tarpit_chunk_delay,
             tarpit_max_chunks: cfg.tarpit_max_chunks.max(1),
             max_sessions: cfg.tarpit_max_sessions.max(1),
@@ -194,19 +174,27 @@ impl HaldirHttpServer {
         self.check_addr
     }
 
+    /// Returns a lock-free [`HttpReloadHandle`] for zero-downtime hot-reload of live HTTP state.
+    pub fn reload_handle(&self) -> HttpReloadHandle {
+        HttpReloadHandle::from_state(&self.state)
+    }
+
     /// Serves all configured listeners concurrently until `shutdown_rx` transitions to `true`.
     pub async fn serve(self, shutdown_rx: watch::Receiver<bool>) -> Result<(), HttpError> {
         let main_listener = TcpListener::from_std(self.main_listener)?;
         let admin_listener = TcpListener::from_std(self.admin_listener)?;
 
-        let main_router = match self.state.policy.mode {
+        let (mode, proxy_v2_enabled) = {
+            let policy = self.state.policy();
+            (policy.mode, policy.http.proxy_protocol_v2)
+        };
+        let main_router = match mode {
             DeploymentMode::Inline => build_inline_router(self.state.clone()),
             DeploymentMode::Standalone | DeploymentMode::ForwardAuth => {
                 build_standalone_router(self.state.clone())
             }
         };
 
-        let proxy_v2_enabled = self.state.policy.http.proxy_protocol_v2;
         let main_opts = AcceptOptions {
             proxy_v2_enabled,
             proxy_v2_timeout: self.proxy_v2_read_timeout,

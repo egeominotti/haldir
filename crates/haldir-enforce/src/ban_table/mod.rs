@@ -6,12 +6,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use arc_swap::ArcSwap;
 use haldir_core::{ActorKey, EnforcementCommand, canonical_ip};
-use ipnet::{IpNet, Ipv4Net};
+use ipnet::IpNet;
 
 use crate::{EnforceError, Enforcer};
 
 mod apply;
 
+pub(crate) use apply::{canonicalize_net, is_allowlisted};
 use apply::{apply_to_snapshot, prune_expired};
 
 /// Default hard cap on tracked rules per table (`ip_rules`, `session_rules`, `workload_rules`).
@@ -175,6 +176,17 @@ impl BanTable {
             self.state.store(Arc::new(next));
         }
     }
+
+    /// Atomically replaces `allowlist_cidrs` (canonicalizing IPv4-mapped IPv6 CIDRs) while
+    /// preserving all existing IP, session, workload, and credential rules in O(1).
+    pub fn replace_allowlist(&self, allowlist: Vec<IpNet>) {
+        let _write_guard = self.write_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        let normalized: Vec<IpNet> = allowlist.into_iter().map(canonicalize_net).collect();
+        let current = self.state.load();
+        let mut next = (**current).clone();
+        next.allowlist = Arc::from(normalized);
+        self.state.store(Arc::new(next));
+    }
 }
 
 /// [`Enforcer`] adapter that applies durable commands into a shared [`BanTable`].
@@ -208,26 +220,6 @@ impl Enforcer for LocalBanEnforcer {
     }
 }
 
-/// Returns `true` if `ip` (after canonicalizing `::ffff:a.b.c.d` to IPv4) matches `allowlist`.
-pub(crate) fn is_allowlisted(allowlist: &[IpNet], ip: IpAddr) -> bool {
-    let canonical = canonical_ip(ip);
-    allowlist.iter().any(|net| net.contains(&canonical))
-}
-
-pub(crate) fn canonicalize_net(net: IpNet) -> IpNet {
-    match net {
-        IpNet::V6(v6) if v6.prefix_len() >= 96 => {
-            if let Some(v4) = v6.network().to_ipv4_mapped()
-                && let Ok(v4_net) = Ipv4Net::new(v4, v6.prefix_len() - 96)
-            {
-                return IpNet::V4(v4_net);
-            }
-            IpNet::V6(v6)
-        }
-        other => other,
-    }
-}
-
 fn active_verdict(entry: Option<&RuleEntry>, now_ms: u64) -> Option<BanVerdict> {
     entry.and_then(|rule| rule.is_active(now_ms).then_some(rule.verdict))
 }
@@ -242,39 +234,19 @@ mod cow_tests {
     fn test_cow_clones_only_mutated_map_and_skips_noop_prune() {
         let table = BanTable::new(Vec::new());
         let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
-        let sess = ActorKey::Session {
-            ip,
-            fingerprint: [1u8; 16],
-        };
+        let sess = ActorKey::Session { ip, fingerprint: [1u8; 16] };
         let cred = EnforcementCommand::new(
-            EnforcementAction::RevokeCredential {
-                canary_id: CanaryId([2u8; 8]),
-                token_hash: [3u8; 32],
-            },
-            None,
-            1,
-            1_000,
-            60,
+            EnforcementAction::RevokeCredential { canary_id: CanaryId([2u8; 8]), token_hash: [3u8; 32] },
+            None, 1, 1_000, 60,
         );
         table.apply(&cred, 1_000);
         let sess_cmd = EnforcementCommand::new(
-            EnforcementAction::TarpitIp {
-                actor: sess,
-                ttl_secs: 60,
-            },
-            None,
-            1,
-            1_000,
-            60,
+            EnforcementAction::TarpitIp { actor: sess, ttl_secs: 60 }, None, 1, 1_000, 60,
         );
         table.apply(&sess_cmd, 1_000);
         let before = table.state.load_full();
         let drop_ip = EnforcementCommand::new(
-            EnforcementAction::DropIp { ip, ttl_secs: 10 },
-            None,
-            1,
-            1_000,
-            10,
+            EnforcementAction::DropIp { ip, ttl_secs: 10 }, None, 1, 1_000, 10,
         );
         table.apply(&drop_ip, 1_000);
         let after = table.state.load_full();
@@ -292,5 +264,15 @@ mod cow_tests {
         assert!(!Arc::ptr_eq(&after.ip_rules, &with_exp.ip_rules));
         assert!(Arc::ptr_eq(&after.session_rules, &with_exp.session_rules));
         assert!(Arc::ptr_eq(&after.revoked_credentials, &with_exp.revoked_credentials));
+
+        // Hot-reloading allowlist replaces only `allowlist` and keeps all rule maps O(1) shared.
+        let cidr: IpNet = "198.51.100.10/32".parse().expect("valid cidr");
+        table.replace_allowlist(vec![cidr]);
+        let reloaded = table.state.load_full();
+        assert!(!Arc::ptr_eq(&after.allowlist, &reloaded.allowlist));
+        assert!(Arc::ptr_eq(&after.ip_rules, &reloaded.ip_rules));
+        assert!(Arc::ptr_eq(&after.session_rules, &reloaded.session_rules));
+        assert!(Arc::ptr_eq(&after.workload_rules, &reloaded.workload_rules));
+        assert!(Arc::ptr_eq(&after.revoked_credentials, &reloaded.revoked_credentials));
     }
 }

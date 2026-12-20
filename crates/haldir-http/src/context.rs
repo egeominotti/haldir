@@ -17,7 +17,7 @@ const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 pub(crate) fn is_trusted_peer(peer_ip: IpAddr, state: &HttpState) -> bool {
     let canon = canonical_ip(peer_ip);
     state
-        .policy
+        .policy()
         .trusted_proxies
         .iter()
         .any(|net| net.contains(&canon))
@@ -29,12 +29,16 @@ pub(crate) fn resolve_request_context(
     headers: &HeaderMap,
     state: &HttpState,
 ) -> RequestContext {
+    let policy = state.policy();
     let tcp_peer = canonical_ip(peer.tcp_peer);
-    let trusted_peer = is_trusted_peer(tcp_peer, state);
+    let trusted_peer = policy.trusted_proxies.iter().any(|net| net.contains(&tcp_peer));
     let (effective_peer, effective_peer_trusted) = if trusted_peer {
         if let Some(pv2_ip) = peer.proxy_v2_ip {
             let eff = canonical_ip(pv2_ip);
-            (eff, is_trusted_peer(eff, state))
+            (
+                eff,
+                policy.trusted_proxies.iter().any(|net| net.contains(&eff)),
+            )
         } else {
             (tcp_peer, true)
         }
@@ -46,7 +50,7 @@ pub(crate) fn resolve_request_context(
         .then(|| headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()))
         .flatten();
     let client_ip = if xff.is_some() {
-        resolve_client_ip(effective_peer, xff, &state.policy.trusted_proxies)
+        resolve_client_ip(effective_peer, xff, &policy.trusted_proxies)
     } else if effective_peer_trusted {
         headers
             .get("x-real-ip")
@@ -58,9 +62,9 @@ pub(crate) fn resolve_request_context(
         effective_peer
     };
 
-    let (actor_key, fingerprint) = if state.policy.nat_safe_inline_blocking
+    let (actor_key, fingerprint) = if policy.nat_safe_inline_blocking
         && matches!(
-            state.policy.mode,
+            policy.mode,
             DeploymentMode::Inline | DeploymentMode::ForwardAuth
         )
     {
@@ -69,7 +73,7 @@ pub(crate) fn resolve_request_context(
             effective_peer_trusted,
             method,
             headers,
-            state,
+            &policy.trusted_proxies,
         );
         (
             ActorKey::Session {
@@ -97,14 +101,14 @@ fn compute_http_fingerprint_lazy(
     effective_peer_trusted: bool,
     method: &str,
     headers: &HeaderMap,
-    state: &HttpState,
+    trusted_proxies: &[ipnet::IpNet],
 ) -> [u8; 16] {
     let ua = headers.get("user-agent").and_then(|v| v.to_str().ok());
     let ja4 = if effective_peer_trusted {
         headers
             .get("x-ja4")
             .and_then(|v| v.to_str().ok())
-            .and_then(|raw| resolve_ja4(effective_peer, Some(raw), &state.policy.trusted_proxies))
+            .and_then(|raw| resolve_ja4(effective_peer, Some(raw), trusted_proxies))
     } else {
         None
     };
@@ -119,12 +123,13 @@ pub(crate) fn resolve_fingerprint_hex(
     state: &HttpState,
 ) -> String {
     let fp = ctx.fingerprint.unwrap_or_else(|| {
+        let policy = state.policy();
         compute_http_fingerprint_lazy(
             ctx.effective_peer,
             ctx.effective_peer_trusted,
             method,
             headers,
-            state,
+            &policy.trusted_proxies,
         )
     });
     let mut out = [0u8; 32];

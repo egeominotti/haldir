@@ -5,7 +5,7 @@ use axum::extract::{Extension, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{MethodRouter, get, post};
 use haldir_core::{
     CanaryEngine, CanaryKind, DEFAULT_HTTP_ROUTE_SCOPE, DEFAULT_HTTP_SEMANTIC_SCOPE, Observation,
     PassiveOnlySanitizer, RegisteredCanary, normalize_path,
@@ -15,6 +15,7 @@ use haldir_enforce::BanVerdict;
 use crate::context::{
     extract_credential_hash, extract_scan_headers, resolve_fingerprint_hex, resolve_request_context,
 };
+use crate::discovery_bait::{DiscoverySurface, build_synthetic_discovery_response};
 use crate::mcp::{
     handle_legacy_messages, handle_legacy_sse, handle_mcp_delete, handle_mcp_get, handle_mcp_post,
 };
@@ -30,6 +31,10 @@ pub(crate) fn build_standalone_router(state: HttpState) -> Router {
         .route("/openapi.json", get(handle_openapi))
         .route("/.env", get(handle_fake_env))
         .route("/.git/config", get(handle_fake_git_config))
+        .route("/robots.txt", discovery_route(DiscoverySurface::RobotsTxt))
+        .route("/sitemap.xml", discovery_route(DiscoverySurface::SitemapXml))
+        .route("/.well-known/agent.json", discovery_route(DiscoverySurface::AgentCard))
+        .route("/llms.txt", discovery_route(DiscoverySurface::LlmsTxt))
         .route(
             "/mcp",
             post(handle_mcp_post)
@@ -45,7 +50,7 @@ pub(crate) fn build_standalone_router(state: HttpState) -> Router {
 
 async fn handle_root(State(state): State<HttpState>) -> Response {
     let sem_id = deterministic_canary_id(&state.node_secret, "standalone-root", "semantic");
-    let sem_token = state.canary_engine.mint_stateless(
+    let sem_token = state.canary_engine().mint_stateless(
         CanaryKind::SemanticNonce,
         sem_id,
         DEFAULT_HTTP_SEMANTIC_SCOPE,
@@ -62,7 +67,7 @@ async fn handle_root(State(state): State<HttpState>) -> Response {
 
 async fn handle_openapi(State(state): State<HttpState>) -> Response {
     let route_id = deterministic_canary_id(&state.node_secret, "standalone-openapi", "route");
-    let route_token = state.canary_engine.mint_stateless(
+    let route_token = state.canary_engine().mint_stateless(
         CanaryKind::Route,
         route_id,
         DEFAULT_HTTP_ROUTE_SCOPE,
@@ -101,7 +106,7 @@ pub fn register_standalone_env_canary(
 async fn handle_fake_env(State(state): State<HttpState>) -> Response {
     let canary_id =
         deterministic_canary_id(&state.node_secret, STANDALONE_ENV_DOMAIN, STANDALONE_ENV_NAME);
-    let aws = state.canary_engine.mint_aws_keypair(canary_id);
+    let aws = state.canary_engine().mint_aws_keypair(canary_id);
     let secret = aws.secret.as_deref().unwrap_or("synthetic-placeholder-secret");
     let raw = format!(
         "APP_ENV=staging\nAPP_REGION=us-east-1\nAWS_ACCESS_KEY_ID={}\nAWS_SECRET_ACCESS_KEY={secret}\n",
@@ -113,6 +118,51 @@ async fn handle_fake_env(State(state): State<HttpState>) -> Response {
 async fn handle_fake_git_config(State(state): State<HttpState>) -> Response {
     let raw = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n".to_owned();
     safe_response(StatusCode::OK, "text/plain; charset=utf-8", raw, &state)
+}
+
+fn discovery_route(surface: DiscoverySurface) -> MethodRouter<HttpState> {
+    get(
+        move |State(state): State<HttpState>,
+              peer_ext: Option<Extension<PeerInfo>>,
+              method: Method,
+              uri: Uri,
+              headers: HeaderMap| async move {
+            serve_standalone_discovery(&state, peer_ext, &method, &uri, &headers, surface)
+        },
+    )
+}
+
+fn serve_standalone_discovery(
+    state: &HttpState,
+    peer_ext: Option<Extension<PeerInfo>>,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    surface: DiscoverySurface,
+) -> Response {
+    let peer = peer_ext.map(|e| e.0).unwrap_or(PeerInfo {
+        tcp_peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        proxy_v2_ip: None,
+    });
+    let ctx = resolve_request_context(peer, method.as_str(), headers, state);
+    let cred_hash = extract_credential_hash(headers);
+    let now_ms = now_unix_ms();
+
+    match state.ban_table.check(&ctx.actor_key, cred_hash, now_ms) {
+        BanVerdict::Drop => (StatusCode::FORBIDDEN, "forbidden").into_response(),
+        BanVerdict::Tarpit => {
+            let Ok(canonical) = normalize_path(uri.path()).or_else(|_| normalize_path("/")) else {
+                return (StatusCode::FORBIDDEN, "forbidden").into_response();
+            };
+            let accept_json = headers
+                .get("accept")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.contains("application/json"));
+            let session_id = resolve_fingerprint_hex(&ctx, method.as_str(), headers, state);
+            serve_tarpit_node(state, &session_id, &canonical, accept_json)
+        }
+        BanVerdict::Allow => build_synthetic_discovery_response(state, surface),
+    }
 }
 
 async fn handle_standalone_fallback(
@@ -144,7 +194,7 @@ async fn handle_standalone_fallback(
 
     let scan_headers = extract_scan_headers(&headers);
     if let Some(canary_match) = state
-        .canary_engine
+        .canary_engine()
         .scan_http_headers_and_uri(&canonical, uri.query(), &scan_headers)
     {
         evaluate_and_apply(
@@ -165,7 +215,8 @@ async fn handle_standalone_fallback(
 }
 
 fn safe_response(status: StatusCode, content_type: &'static str, raw: String, state: &HttpState) -> Response {
-    let body = PassiveOnlySanitizer::sanitize(&raw, &state.policy.http.allowed_origin)
+    let policy = state.policy();
+    let body = PassiveOnlySanitizer::sanitize(&raw, &policy.http.allowed_origin)
         .map(|safe| safe.as_str().to_owned())
         .unwrap_or_else(|_| "ok".to_owned());
     (

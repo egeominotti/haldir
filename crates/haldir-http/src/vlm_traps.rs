@@ -70,7 +70,7 @@ pub(crate) async fn handle_verify_get(
 <button type=\"submit\">Verify</button></form></main></body></html>"
     );
 
-    let body = PassiveOnlySanitizer::sanitize(&raw_html, &state.policy.http.allowed_origin)
+    let body = PassiveOnlySanitizer::sanitize(&raw_html, &state.policy().http.allowed_origin)
         .map(|safe| safe.as_str().to_owned())
         .unwrap_or_else(|_| {
             "<!doctype html><html><body><p>Verification unavailable.</p></body></html>".to_owned()
@@ -107,12 +107,13 @@ pub(crate) async fn handle_verify_post(
         tcp_peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         proxy_v2_ip: None,
     });
+    let policy = state.policy();
     let ctx = resolve_request_context(peer, "POST", &headers, &state);
     let cred_hash = extract_credential_hash(&headers);
     if matches!(
         state.ban_table.check(&ctx.actor_key, cred_hash, now_unix_ms()),
         BanVerdict::Drop
-    ) && state.policy.blocked_ai_sink == BlockedAiSink::Drop
+    ) && policy.blocked_ai_sink == BlockedAiSink::Drop
     {
         return (StatusCode::FORBIDDEN, "forbidden").into_response();
     }
@@ -121,7 +122,7 @@ pub(crate) async fn handle_verify_post(
     let answer = submission.answer.trim().to_ascii_lowercase();
     if answer == truth {
         let html = "<!doctype html><html><body><p>Verification accepted.</p></body></html>";
-        let safe = PassiveOnlySanitizer::sanitize(html, &state.policy.http.allowed_origin)
+        let safe = PassiveOnlySanitizer::sanitize(html, &policy.http.allowed_origin)
             .map(|s| s.as_str().to_owned())
             .unwrap_or_default();
         return (

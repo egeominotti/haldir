@@ -50,20 +50,23 @@ pub(crate) async fn handle_ingest_canary_trip(
         return (StatusCode::PAYLOAD_TOO_LARGE, "ingest payload too large").into_response();
     }
 
-    let Some(secret) = state.ingest_secret.as_deref() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "external canary ingest secret not configured",
-        )
-            .into_response();
-    };
-    let sig_header = headers
-        .get(HEADER_SIGNATURE_256)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !verify_hmac_sha256_header(secret, &body, sig_header) {
-        metrics::counter!("haldir_ingest_auth_failed_total").increment(1);
-        return (StatusCode::UNAUTHORIZED, "invalid webhook signature").into_response();
+    {
+        let secret_guard = state.ingest_secret();
+        let Some(secret) = secret_guard.as_deref() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "external canary ingest secret not configured",
+            )
+                .into_response();
+        };
+        let sig_header = headers
+            .get(HEADER_SIGNATURE_256)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !verify_hmac_sha256_header(secret, &body, sig_header) {
+            metrics::counter!("haldir_ingest_auth_failed_total").increment(1);
+            return (StatusCode::UNAUTHORIZED, "invalid webhook signature").into_response();
+        }
     }
 
     let payload: IngestCanaryTripRequest = match serde_json::from_slice(&body) {
@@ -90,12 +93,20 @@ pub(crate) async fn handle_ingest_canary_trip(
         }
     };
 
+    let (max_ttl_secs, shadow_mode, ip_allowlisted) = {
+        let policy = state.policy();
+        let allowlisted = payload
+            .actor_ip
+            .map(canonical_ip)
+            .is_some_and(|ip| policy.is_allowlisted(ip));
+        (policy.classifier.max_ttl_secs, policy.shadow_mode, allowlisted)
+    };
     let now_ms = now_unix_ms();
     let ttl_secs = payload
         .ttl_secs
         .unwrap_or(DEFAULT_INGEST_TTL_SECS)
         .max(1)
-        .min(state.policy.classifier.max_ttl_secs);
+        .min(max_ttl_secs);
     let epoch_window = now_ms / (ttl_secs.saturating_mul(1_000).max(1));
     let source = payload
         .source
@@ -115,7 +126,7 @@ pub(crate) async fn handle_ingest_canary_trip(
 
     let actor_key = match payload.actor_ip.map(canonical_ip) {
         Some(ip) => {
-            if !state.policy.is_allowlisted(ip) {
+            if !ip_allowlisted {
                 cmds.push(EnforcementCommand::new(
                     EnforcementAction::DropIp { ip, ttl_secs },
                     Some(canary_id),
@@ -144,7 +155,7 @@ pub(crate) async fn handle_ingest_canary_trip(
         canary_kind: Some(payload.kind),
         action: cmds.first().map(|c| c.action.clone()),
         decision: "revoke_and_block".to_owned(),
-        shadow_mode: state.policy.shadow_mode,
+        shadow_mode,
         reason: format!("external_canary_ingest:{source}"),
     };
 

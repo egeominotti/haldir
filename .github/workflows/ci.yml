@@ -67,6 +67,9 @@ jobs:
         run: ./target/release/haldir eval
 
       - name: Installer Zero-Mock loopback tests
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: ./scripts/test-install.sh
 
   formal-tla:

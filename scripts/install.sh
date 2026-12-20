@@ -430,6 +430,7 @@ Type=simple
 User=$SYSTEMD_USER
 Group=$SYSTEMD_GROUP
 ExecStart=$TARGET_BIN run --config $SYSTEMD_CONFIG
+ExecReload=/bin/kill -HUP \$MAINPID
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=65536

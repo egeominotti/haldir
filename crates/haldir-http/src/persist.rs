@@ -18,13 +18,14 @@ pub(crate) fn evaluate_and_apply(
     trip_meta: Option<CanaryMatch>,
 ) -> Vec<CoreEffect> {
     let now_ms = now_unix_ms();
+    let policy = state.policy();
     let effects = {
         let mut guard = state.actors.lock().unwrap_or_else(|e| e.into_inner());
         let prev = guard
             .get(&actor_key)
             .cloned()
             .unwrap_or_else(|| ActorState::new(actor_key.clone()));
-        let (next, effects) = evaluate(prev, obs, VirtualTimestamp(now_ms), &state.policy);
+        let (next, effects) = evaluate(prev, obs, VirtualTimestamp(now_ms), &policy);
         if guard.len() >= MAX_TRACKED_ACTORS
             && !guard.contains_key(&actor_key)
             && let Some(evict_key) = guard
@@ -73,7 +74,7 @@ pub(crate) fn evaluate_and_apply(
             token_hash: canary.token_hash,
             source: canary.source,
             action,
-            shadow_mode: state.policy.shadow_mode,
+            shadow_mode: policy.shadow_mode,
         };
         match state.persist_permits.clone().try_acquire_owned() {
             Ok(permit) => {
@@ -119,6 +120,7 @@ pub(crate) async fn record_direct_enforcement_durable(
     audit: AuditRecord,
 ) -> Result<(), StorageError> {
     let now_ms = now_unix_ms();
+    let shadow_mode = state.policy().shadow_mode;
     if let Some(store) = state.store.clone() {
         let trip = build_trip_record(
             now_ms,
@@ -129,7 +131,7 @@ pub(crate) async fn record_direct_enforcement_durable(
             source,
             &cmds,
             &audit,
-            state.policy.shadow_mode,
+            shadow_mode,
         );
         store
             .record_trip_and_enqueue_atomic_async(&trip, &cmds, &audit)

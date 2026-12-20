@@ -50,7 +50,20 @@ pub fn parse_prometheus_metrics(text: &str) -> MetricsSnapshot {
             "haldir_tarpit_shed_total" => add(&mut s.tarpit_shed),
             "haldir_vlm_trap_trips_total" => add(&mut s.vlm_trap_trips),
             "haldir_mcp_bait_trips_total" => add(&mut s.mcp_bait_trips),
-            "haldir_waf_bridge_alerts_total" => add(&mut s.waf_bridge_alerts),
+            "haldir_waf_bridge_alerts_total" => {
+                add(&mut s.waf_bridge_alerts);
+                match extract_label(labels, "source") {
+                    Some("coraza") => add(&mut s.waf_coraza),
+                    Some("modsecurity") => add(&mut s.waf_modsecurity),
+                    Some("cloudflare") => add(&mut s.waf_cloudflare),
+                    _ => add(&mut s.waf_other),
+                }
+                match extract_label(labels, "action") {
+                    Some("tarpit") => add(&mut s.waf_action_tarpit),
+                    Some("drop") => add(&mut s.waf_action_drop),
+                    _ => {}
+                }
+            }
             "haldir_exploit_traps_total" => add(&mut s.exploit_traps),
             "haldir_ingest_canary_trips_total" => add(&mut s.ingest_canary_trips),
             "haldir_ingest_auth_failed_total" => add(&mut s.ingest_auth_failed),

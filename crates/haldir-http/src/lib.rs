@@ -7,6 +7,7 @@
 pub mod auth_check;
 mod conn;
 mod context;
+pub mod discovery_bait;
 pub mod ingest;
 pub mod inline_proxy;
 pub mod listener;
@@ -14,6 +15,7 @@ pub mod mcp;
 mod mcp_rpc;
 mod persist;
 mod proxy_io;
+pub mod reload;
 pub mod standalone;
 pub mod state;
 pub mod tarpit_stream;
@@ -24,5 +26,6 @@ pub mod waf_bridge;
 
 pub use listener::HaldirHttpServer;
 pub use mcp::MCP_BAIT_TOOLS;
+pub use reload::{HttpReloadHandle, ReloadDiff};
 pub use standalone::register_standalone_env_canary;
 pub use state::{HttpDeps, HttpError, HttpServerConfig, MetricsRenderer, PeerInfo};

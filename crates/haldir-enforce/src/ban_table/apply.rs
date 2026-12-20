@@ -1,9 +1,31 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use haldir_core::{ActorKey, EnforcementAction, EnforcementCommand, canonical_ip};
+use ipnet::{IpNet, Ipv4Net};
 
-use super::{BanSnapshot, BanVerdict, RuleEntry, WorkloadKey, is_allowlisted};
+use super::{BanSnapshot, BanVerdict, RuleEntry, WorkloadKey};
+
+/// Returns `true` if `ip` (after canonicalizing `::ffff:a.b.c.d` to IPv4) matches `allowlist`.
+pub(crate) fn is_allowlisted(allowlist: &[IpNet], ip: IpAddr) -> bool {
+    let canonical = canonical_ip(ip);
+    allowlist.iter().any(|net| net.contains(&canonical))
+}
+
+pub(crate) fn canonicalize_net(net: IpNet) -> IpNet {
+    match net {
+        IpNet::V6(v6) if v6.prefix_len() >= 96 => {
+            if let Some(v4) = v6.network().to_ipv4_mapped()
+                && let Ok(v4_net) = Ipv4Net::new(v4, v6.prefix_len() - 96)
+            {
+                return IpNet::V4(v4_net);
+            }
+            IpNet::V6(v6)
+        }
+        other => other,
+    }
+}
 
 fn prune_rule_map<K: Eq + std::hash::Hash + Clone>(
     map: &mut Arc<HashMap<K, RuleEntry>>,

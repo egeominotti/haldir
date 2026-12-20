@@ -1,5 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use super::filters::{EventFilter, MAX_SEARCH_QUERY_CHARS};
 use super::state::{ActiveTab, TuiState};
 
 /// Result of handling one terminal keyboard event.
@@ -9,13 +10,17 @@ pub enum KeyOutcome {
     Quit,
     Refresh,
     ReplayDemo,
+    ExportSnapshot,
 }
 
 impl TuiState {
-    /// Applies a single keyboard event to dashboard navigation, pause, help, or exit state.
+    /// Applies a single keyboard event to navigation, SOC search/filter, modals, or exit state.
     pub fn handle_key(&mut self, key: KeyEvent) -> KeyOutcome {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return KeyOutcome::Quit;
+        }
+        if self.search_editing {
+            return self.handle_search_key(key);
         }
         if self.show_help {
             if matches!(
@@ -26,12 +31,79 @@ impl TuiState {
             }
             return KeyOutcome::Continue;
         }
+        if self.show_detail {
+            if matches!(
+                key.code,
+                KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q' | ' ')
+            ) {
+                self.show_detail = false;
+            }
+            return KeyOutcome::Continue;
+        }
+        self.handle_normal_key(key)
+    }
+
+    fn handle_search_key(&mut self, key: KeyEvent) -> KeyOutcome {
+        match key.code {
+            KeyCode::Esc => {
+                self.search_editing = false;
+                self.search_query.clear();
+                self.reset_selections();
+            }
+            KeyCode::Enter => {
+                self.search_editing = false;
+                self.clamp_selections();
+            }
+            KeyCode::Backspace => {
+                let _ = self.search_query.pop();
+                self.reset_selections();
+            }
+            KeyCode::Char(ch)
+                if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !ch.is_control()
+                    && self.search_query.chars().count() < MAX_SEARCH_QUERY_CHARS =>
+            {
+                self.search_query.push(ch);
+                self.reset_selections();
+            }
+            _ => {}
+        }
+        KeyOutcome::Continue
+    }
+
+    fn handle_normal_key(&mut self, key: KeyEvent) -> KeyOutcome {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => KeyOutcome::Quit,
             KeyCode::Char('?') => {
                 self.show_help = true;
                 KeyOutcome::Continue
             }
+            KeyCode::Char('/') => {
+                if matches!(self.tab, ActiveTab::Overview | ActiveTab::Bans | ActiveTab::Maze) {
+                    self.search_editing = true;
+                }
+                KeyOutcome::Continue
+            }
+            KeyCode::Char('f') => {
+                self.filter = self.filter.next();
+                self.reset_selections();
+                KeyOutcome::Continue
+            }
+            KeyCode::Char('c') => {
+                self.search_query.clear();
+                self.search_editing = false;
+                self.filter = EventFilter::All;
+                self.reset_selections();
+                self.set_toast("Filters cleared".to_owned(), self.last_updated_ms);
+                KeyOutcome::Continue
+            }
+            KeyCode::Enter => {
+                if self.selected_inspect_target().is_some() {
+                    self.show_detail = true;
+                }
+                KeyOutcome::Continue
+            }
+            KeyCode::Char('e') => KeyOutcome::ExportSnapshot,
             KeyCode::Char(' ') => {
                 self.paused = !self.paused;
                 KeyOutcome::Continue
@@ -107,9 +179,22 @@ impl TuiState {
 
     fn active_cursor_mut(&mut self) -> (&mut usize, usize) {
         match self.tab {
-            ActiveTab::Bans => (&mut self.ban_selected, self.bans.len()),
-            ActiveTab::Maze => (&mut self.hop_scroll, self.demo_hop_log.len()),
-            ActiveTab::Overview | ActiveTab::Traps => (&mut self.event_scroll, self.events.len()),
+            ActiveTab::Bans => {
+                let len = self.filtered_bans().len();
+                (&mut self.ban_selected, len)
+            }
+            ActiveTab::Maze => {
+                let len = if self.maze.is_some() {
+                    self.demo_hop_log.len()
+                } else {
+                    self.live_maze_events().len()
+                };
+                (&mut self.hop_scroll, len)
+            }
+            ActiveTab::Overview | ActiveTab::Traps => {
+                let len = self.filtered_events().len();
+                (&mut self.event_scroll, len)
+            }
         }
     }
 }

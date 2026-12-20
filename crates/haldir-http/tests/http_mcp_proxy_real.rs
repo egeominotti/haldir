@@ -1543,3 +1543,158 @@ async fn test_hidden_comment_instruction_traps_ai_agent_in_90_step_zero_llm_maze
     let _ = shutdown.send(true);
     let _ = upstream_shutdown.send(true);
 }
+
+#[tokio::test]
+async fn test_http_reload_handle_swaps_policy_canaries_secrets_and_reports_restart_diff() {
+    let upstream = Router::new().route(
+        "/probe",
+        get(|| async { (StatusCode::OK, "real-upstream-probe") }),
+    );
+    let (upstream_addr, upstream_shutdown) = spawn_upstream(upstream).await;
+
+    let mut policy = base_policy(DeploymentMode::Inline);
+    policy.http.upstream_url = Some(format!("http://{upstream_addr}"));
+    policy.http.exploit_traps = false;
+    policy.http.allowed_origin = "http://127.0.0.1".to_owned();
+
+    let old_secret = b"haldir-old-ingest-secret-v1".to_vec();
+    let new_secret = b"haldir-new-ingest-secret-v2".to_vec();
+    let (deps, _) = test_deps(
+        Vec::new(),
+        CanaryEngine::new(test_keyring(), Vec::new()),
+        None,
+        Some(old_secret.clone()),
+    );
+    let server = HaldirHttpServer::bind(HttpServerConfig::new(policy.clone()), deps)
+        .expect("bind server");
+    let proxy_addr = server.local_addr();
+    let admin_addr = server.admin_addr();
+    let reload = server.reload_handle();
+    assert!(
+        format!("{reload:?}").contains("<redacted>"),
+        "HttpReloadHandle Debug must redact secrets"
+    );
+
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = server.serve(rx).await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // Before reload: exploit_traps = false passes SSRF probe to upstream; old ingest secret works.
+    let before = client
+        .get(format!(
+            "http://{proxy_addr}/probe?u=http://169.254.169.254/latest/meta-data/iam"
+        ))
+        .header("X-Forwarded-For", "198.51.100.70")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(before.text().await.unwrap(), "real-upstream-probe");
+
+    let ingest_body = serde_json::to_vec(&json!({
+        "kind": "aws_access_key",
+        "token": "AKIARELOADTESTKEY0001",
+        "actor_ip": "198.51.100.71",
+        "ttl_secs": 300
+    }))
+    .unwrap();
+    let old_sig = compute_hmac_sha256_header(&old_secret, &ingest_body).unwrap();
+    let ingest_old = client
+        .post(format!("http://{admin_addr}/_haldir/ingest/canary-trip"))
+        .header("content-type", "application/json")
+        .header("x-haldir-signature-256", &old_sig)
+        .body(ingest_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ingest_old.status(), StatusCode::ACCEPTED);
+
+    // Apply hot-reload: toggle exploit_traps = true, add static route canary, rotate ingest secret,
+    // and change listen_addr to verify ReloadDiff reports non-hot-reloadable listener diffs.
+    let mut updated = policy.clone();
+    updated.http.exploit_traps = true;
+    updated.http.listen_addr = "127.0.0.1:9999".to_owned();
+    let mut next_engine = CanaryEngine::new(test_keyring(), Vec::new());
+    next_engine.register_static(haldir_core::RegisteredCanary {
+        id: CanaryId([0x77; 8]),
+        kind: CanaryKind::Route,
+        token: "/_internal/hot-reloaded-route".to_owned(),
+        secret: None,
+        scope: DEFAULT_HTTP_ROUTE_SCOPE.to_owned(),
+        revoked: false,
+        created_at_ms: now_ms(),
+    });
+    let diff = reload
+        .apply(updated.clone(), next_engine, Some(new_secret.clone()))
+        .expect("hot-reload should succeed");
+    assert!(diff.requires_restart());
+    assert!(diff.restart_required.contains(&"http.listen_addr"));
+
+    // Exploit trap immediately intercepts on the same listener.
+    let after_trap = client
+        .get(format!(
+            "http://{proxy_addr}/probe?u=http://169.254.169.254/latest/meta-data/iam"
+        ))
+        .header("X-Forwarded-For", "198.51.100.72")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_trap.status(), StatusCode::OK);
+    let decoy_body = after_trap.text().await.unwrap();
+    assert!(decoy_body.contains("AKIA"), "expected exploit trap decoy, got: {decoy_body}");
+
+    // New route canary triggers immediately on /_haldir/check.
+    let route_hit = client
+        .get(format!("http://{admin_addr}/_haldir/check"))
+        .header("X-Forwarded-For", "198.51.100.73")
+        .header("X-Forwarded-Uri", "/_internal/hot-reloaded-route")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(route_hit.status(), StatusCode::FORBIDDEN);
+    assert_eq!(route_hit.headers().get("x-haldir-decision").unwrap(), "block");
+
+    // Rotated ingest secret rejects old HMAC and accepts new HMAC.
+    let reject_old = client
+        .post(format!("http://{admin_addr}/_haldir/ingest/canary-trip"))
+        .header("content-type", "application/json")
+        .header("x-haldir-signature-256", &old_sig)
+        .body(ingest_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reject_old.status(), StatusCode::UNAUTHORIZED);
+
+    let new_sig = compute_hmac_sha256_header(&new_secret, &ingest_body).unwrap();
+    let accept_new = client
+        .post(format!("http://{admin_addr}/_haldir/ingest/canary-trip"))
+        .header("content-type", "application/json")
+        .header("x-haldir-signature-256", &new_sig)
+        .body(ingest_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accept_new.status(), StatusCode::ACCEPTED);
+
+    // Invalid config fails closed and preserves active reloaded state.
+    let mut broken = updated;
+    broken.inline_decision_timeout_ms = 0;
+    let err = reload
+        .apply(broken, CanaryEngine::new(test_keyring(), Vec::new()), None)
+        .expect_err("invalid config must fail closed");
+    assert!(err.to_string().contains("inline_decision_timeout_ms"));
+
+    let still_triggers = client
+        .get(format!("http://{admin_addr}/_haldir/check"))
+        .header("X-Forwarded-For", "198.51.100.74")
+        .header("X-Forwarded-Uri", "/_internal/hot-reloaded-route")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(still_triggers.status(), StatusCode::FORBIDDEN);
+
+    let _ = tx.send(true);
+    let _ = upstream_shutdown.send(true);
+}

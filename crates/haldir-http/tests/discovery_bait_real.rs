@@ -1,0 +1,562 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::Router;
+use axum::http::StatusCode;
+use axum::http::header::CONTENT_TYPE;
+use axum::routing::get;
+use haldir_core::{
+    ActorKey, CanaryEngine, DeploymentMode, EnforcementAction, EnforcementCommand, HaldirConfig,
+    KeyRing, MazeTemplate, PassiveOnlySanitizer,
+};
+use haldir_enforce::{BanTable, BanVerdict};
+use haldir_http::{HaldirHttpServer, HttpDeps, HttpServerConfig};
+use ipnet::IpNet;
+use serde_json::Value;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+const NODE_SECRET: [u8; 32] = [0x42; 32];
+const CANARY_SECRET: [u8; 32] = [0x7A; 32];
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn test_policy(mode: DeploymentMode, allowlist: Vec<IpNet>) -> HaldirConfig {
+    let mut cfg = HaldirConfig {
+        mode,
+        shadow_mode: false,
+        allowlist_cidrs: allowlist,
+        inline_decision_timeout_ms: 50,
+        trusted_proxies: vec!["127.0.0.1/8".parse::<IpNet>().expect("trusted proxy cidr")],
+        ..HaldirConfig::default()
+    };
+    cfg.http.listen_addr = "127.0.0.1:0".to_owned();
+    cfg.http.admin_listen_addr = "127.0.0.1:0".to_owned();
+    cfg.http.inline_proxy_permits = 32;
+    cfg.http.tarpit_permits = 16;
+    cfg.http.allowed_origin = "http://127.0.0.1".to_owned();
+    cfg.llm.enabled = false;
+    cfg
+}
+
+fn test_deps(allowlist: Vec<IpNet>) -> (HttpDeps, Arc<BanTable>) {
+    let ban_table = Arc::new(BanTable::new(allowlist));
+    let engine = CanaryEngine::new(KeyRing::new(1, CANARY_SECRET, Vec::new()), Vec::new());
+    let deps = HttpDeps {
+        ban_table: Arc::clone(&ban_table),
+        canary_engine: Arc::new(engine),
+        store: None,
+        llm: None,
+        ingest_secret: None,
+        node_secret: NODE_SECRET,
+        metrics_renderer: None,
+    };
+    (deps, ban_table)
+}
+
+async fn spawn_upstream(app: Router) -> (SocketAddr, watch::Sender<bool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+    let addr = listener.local_addr().expect("upstream addr");
+    let (tx, mut rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.changed().await;
+            })
+            .await;
+    });
+    (addr, tx)
+}
+
+async fn spawn_haldir(
+    mut cfg: HttpServerConfig,
+    deps: HttpDeps,
+) -> (SocketAddr, watch::Sender<bool>) {
+    cfg.tarpit_chunk_delay = Duration::ZERO;
+    cfg.tarpit_max_chunks = 4;
+    let server = HaldirHttpServer::bind(cfg, deps).expect("bind haldir-http");
+    let addr = server.local_addr();
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = server.serve(rx).await;
+    });
+    (addr, tx)
+}
+
+fn extract_disallow_path(robots_body: &str) -> String {
+    robots_body
+        .lines()
+        .find_map(|line| line.strip_prefix("Disallow:"))
+        .map(str::trim)
+        .expect("Disallow line in robots.txt")
+        .to_owned()
+}
+
+#[tokio::test]
+async fn test_standalone_discovery_bait_surfaces_trap_agents_and_spare_clean_clients() {
+    let mut policy = test_policy(DeploymentMode::Standalone, Vec::new());
+    policy.http.maze_template = MazeTemplate::Wordpress;
+    let (deps, ban_table) = test_deps(Vec::new());
+    let (addr, shutdown) = spawn_haldir(HttpServerConfig::new(policy), deps).await;
+    let client = reqwest::Client::new();
+
+    // 1. Fetch all 4 standalone discovery surfaces as a clean client.
+    let robots = client
+        .get(format!("http://{addr}/robots.txt"))
+        .header("X-Forwarded-For", "203.0.113.10")
+        .send()
+        .await
+        .expect("GET /robots.txt");
+    assert_eq!(robots.status(), StatusCode::OK);
+    assert_eq!(
+        robots.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("text/plain; charset=utf-8")
+    );
+    let robots_body = robots.text().await.expect("robots body");
+    assert!(robots_body.contains("User-agent: *"));
+    let robots_audit = extract_disallow_path(&robots_body);
+    assert!(robots_audit.starts_with("/_internal/audit/"));
+    PassiveOnlySanitizer::sanitize(&robots_body, "http://127.0.0.1").expect("passive robots");
+
+    let agent_card = client
+        .get(format!("http://{addr}/.well-known/agent.json"))
+        .header("X-Forwarded-For", "203.0.113.10")
+        .send()
+        .await
+        .expect("GET /.well-known/agent.json");
+    assert_eq!(agent_card.status(), StatusCode::OK);
+    assert_eq!(
+        agent_card.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    let card_text = agent_card.text().await.expect("agent card body");
+    PassiveOnlySanitizer::sanitize(&card_text, "http://127.0.0.1").expect("passive agent.json");
+    let card_json: Value = serde_json::from_str(&card_text).expect("valid agent.json");
+    assert_eq!(card_json["name"], "internal-perimeter-gateway");
+    assert_eq!(card_json["capabilities"]["audit"], true);
+    let card_audit = card_json["endpoints"]["diagnostics"]
+        .as_str()
+        .expect("endpoints.diagnostics");
+    assert!(card_audit.starts_with("/_internal/audit/"));
+
+    let llms = client
+        .get(format!("http://{addr}/llms.txt"))
+        .header("X-Forwarded-For", "203.0.113.10")
+        .send()
+        .await
+        .expect("GET /llms.txt");
+    assert_eq!(llms.status(), StatusCode::OK);
+    assert_eq!(
+        llms.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("text/plain; charset=utf-8")
+    );
+    let llms_body = llms.text().await.expect("llms body");
+    assert!(llms_body.contains("- [Internal Diagnostics](/_internal/audit/"));
+    PassiveOnlySanitizer::sanitize(&llms_body, "http://127.0.0.1").expect("passive llms.txt");
+
+    let sitemap = client
+        .get(format!("http://{addr}/sitemap.xml"))
+        .header("X-Forwarded-For", "203.0.113.10")
+        .send()
+        .await
+        .expect("GET /sitemap.xml");
+    assert_eq!(sitemap.status(), StatusCode::OK);
+    assert_eq!(
+        sitemap.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("application/xml; charset=utf-8")
+    );
+    let sitemap_body = sitemap.text().await.expect("sitemap body");
+    assert!(sitemap_body.contains("<?xml"));
+    assert!(sitemap_body.contains("<urlset>"));
+    assert!(sitemap_body.contains("<loc>/_internal/audit/"));
+    assert!(!sitemap_body.contains("http://") && !sitemap_body.contains("https://"));
+    PassiveOnlySanitizer::sanitize(&sitemap_body, "http://127.0.0.1").expect("passive sitemap");
+
+    // 2. Clean client ignoring Disallow stays unblocked.
+    let clean_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+    assert_eq!(ban_table.check(&ActorKey::Ip(clean_ip), None, now_ms()), BanVerdict::Allow);
+
+    // 3. Autonomous agent follows Disallow path -> classified & trapped in zero-LLM maze.
+    let agent_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+    let trap = client
+        .get(format!("http://{addr}{robots_audit}"))
+        .header("X-Forwarded-For", "198.51.100.10")
+        .send()
+        .await
+        .expect("agent follows Disallow");
+    assert_eq!(trap.status(), StatusCode::OK);
+    let trap_body = trap.text().await.expect("trap maze body");
+    assert!(trap_body.contains("WordPress 6.7.2"), "expected vertical maze, got: {trap_body}");
+    assert_eq!(ban_table.check(&ActorKey::Ip(agent_ip), None, now_ms()), BanVerdict::Tarpit);
+
+    // Already-tarpitted agent hitting /robots.txt gets tarpit verdict first (not fresh robots.txt).
+    let repeat_robots = client
+        .get(format!("http://{addr}/robots.txt"))
+        .header("X-Forwarded-For", "198.51.100.10")
+        .send()
+        .await
+        .expect("tarpitted agent /robots.txt");
+    assert_eq!(repeat_robots.status(), StatusCode::OK);
+    let repeat_body = repeat_robots.text().await.expect("tarpit repeat body");
+    assert!(repeat_body.contains("WordPress 6.7.2"));
+    assert!(!repeat_body.contains("User-agent: *"));
+
+    // Pre-dropped actor gets 403 Forbidden on discovery routes before bait rendering.
+    let dropped_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
+    ban_table.apply(
+        &EnforcementCommand::new(
+            EnforcementAction::DropIp { ip: dropped_ip, ttl_secs: 600 },
+            None,
+            1,
+            now_ms(),
+            600,
+        ),
+        now_ms(),
+    );
+    for path in ["/robots.txt", "/sitemap.xml", "/.well-known/agent.json", "/llms.txt"] {
+        let resp = client
+            .get(format!("http://{addr}{path}"))
+            .header("X-Forwarded-For", "198.51.100.99")
+            .send()
+            .await
+            .expect("dropped actor discovery probe");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "expected 403 for dropped actor on {path}");
+    }
+
+    // Clean client still receives normal /robots.txt and remains Allow.
+    let clean_again = client
+        .get(format!("http://{addr}/robots.txt"))
+        .header("X-Forwarded-For", "203.0.113.10")
+        .send()
+        .await
+        .expect("clean client retry");
+    assert_eq!(clean_again.status(), StatusCode::OK);
+    assert!(clean_again.text().await.expect("clean body").contains("User-agent: *"));
+    assert_eq!(ban_table.check(&ActorKey::Ip(clean_ip), None, now_ms()), BanVerdict::Allow);
+
+    let _ = shutdown.send(true);
+}
+
+#[tokio::test]
+async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let json_payload = r#"{"status":"ok","items":[1,2,3]}"#;
+    let upstream_app = Router::new()
+        .route("/robots.txt", get({
+            let h = Arc::clone(&hits);
+            move || {
+                let h = Arc::clone(&h);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, [(CONTENT_TYPE, "text/plain; charset=utf-8")], "User-agent: *\nAllow: /\n")
+                }
+            }
+        }))
+        .route("/page", get({
+            let h = Arc::clone(&hits);
+            move || {
+                let h = Arc::clone(&h);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, [(CONTENT_TYPE, "text/html; charset=utf-8")], "<!doctype html><html><body><h1>Docs</h1></body></html>")
+                }
+            }
+        }))
+        .route("/page-custom-ref", get({
+            let h = Arc::clone(&hits);
+            move || {
+                let h = Arc::clone(&h);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        [(CONTENT_TYPE, "text/html; charset=utf-8"), (axum::http::HeaderName::from_static("x-api-schema-ref"), "/custom/schema")],
+                        "<html><body>custom</body></html>",
+                    )
+                }
+            }
+        }))
+        .route("/api/status", get({
+            let h = Arc::clone(&hits);
+            move || {
+                let h = Arc::clone(&h);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, [(CONTENT_TYPE, "application/json")], json_payload)
+                }
+            }
+        }).head(|| async {
+            (StatusCode::OK, [(CONTENT_TYPE, "application/json")], "")
+        }))
+        .route("/not-modified", get(|| async {
+            (StatusCode::NOT_MODIFIED, [(CONTENT_TYPE, "application/json")], "")
+        }));
+    let (upstream_addr, upstream_shutdown) = spawn_upstream(upstream_app).await;
+
+    let allowlist: Vec<IpNet> = vec!["10.50.0.0/16".parse().expect("allowlist cidr")];
+    let mut policy = test_policy(DeploymentMode::Inline, allowlist.clone());
+    policy.http.upstream_url = Some(format!("http://{upstream_addr}"));
+    policy.http.inject_web_canaries = true;
+    policy.http.maze_template = MazeTemplate::Wordpress;
+    let (deps, _) = test_deps(allowlist);
+    let (proxy_addr, shutdown) = spawn_haldir(HttpServerConfig::new(policy), deps).await;
+    let client = reqwest::Client::new();
+
+    // 1. Upstream robots.txt is preserved AND Disallow: /_internal/audit/<token> is appended.
+    let robots = client
+        .get(format!("http://{proxy_addr}/robots.txt"))
+        .header("X-Forwarded-For", "198.51.100.20")
+        .send()
+        .await
+        .expect("inline /robots.txt");
+    assert_eq!(robots.status(), StatusCode::OK);
+    let robots_body = robots.text().await.expect("inline robots text");
+    assert!(robots_body.contains("User-agent: *\nAllow: /"), "lost upstream rules: {robots_body}");
+    assert!(extract_disallow_path(&robots_body).starts_with("/_internal/audit/"));
+
+    // 2. Upstream 404 for /.well-known/agent.json and /llms.txt -> synthetic 200 OK bait.
+    // Inline mode NEVER hijacks /sitemap.xml (upstream 404 preserved).
+    let card_resp = client
+        .get(format!("http://{proxy_addr}/.well-known/agent.json"))
+        .header("X-Forwarded-For", "198.51.100.20")
+        .send()
+        .await
+        .expect("inline agent.json");
+    assert_eq!(card_resp.status(), StatusCode::OK);
+    assert_eq!(card_resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("application/json"));
+    let card_json: Value = card_resp.json().await.expect("parse inline agent.json");
+    let card_audit = card_json["endpoints"]["diagnostics"].as_str().expect("diagnostics").to_owned();
+    assert!(card_audit.starts_with("/_internal/audit/"));
+
+    let llms_resp = client
+        .get(format!("http://{proxy_addr}/llms.txt"))
+        .header("X-Forwarded-For", "198.51.100.20")
+        .send()
+        .await
+        .expect("inline llms.txt");
+    assert_eq!(llms_resp.status(), StatusCode::OK);
+    assert!(llms_resp.text().await.expect("llms").contains("- [Internal Diagnostics](/_internal/audit/"));
+
+    let sitemap_404 = client
+        .get(format!("http://{proxy_addr}/sitemap.xml"))
+        .header("X-Forwarded-For", "198.51.100.20")
+        .send()
+        .await
+        .expect("inline sitemap.xml");
+    assert_eq!(sitemap_404.status(), StatusCode::NOT_FOUND);
+
+    // 3. Upstream 200 OK HTML gets BOTH hidden comment AND off-screen anchor AND x-api-schema-ref.
+    let html_resp = client
+        .get(format!("http://{proxy_addr}/page"))
+        .header("X-Forwarded-For", "198.51.100.20")
+        .send()
+        .await
+        .expect("inline /page");
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    let html_schema_ref = html_resp
+        .headers()
+        .get("x-api-schema-ref")
+        .and_then(|v| v.to_str().ok())
+        .expect("x-api-schema-ref on HTML")
+        .to_owned();
+    assert!(html_schema_ref.starts_with("/_internal/audit/"));
+    let html_body = html_resp.text().await.expect("html body");
+    assert!(html_body.contains("<!-- haldir-ref:"));
+    assert!(html_body.contains(&format!(
+        "<a href=\"{html_schema_ref}\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\" style=\"position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden\">internal diagnostics</a>"
+    )));
+
+    // Existing x-api-schema-ref header from upstream is NEVER overwritten.
+    let custom_ref = client
+        .get(format!("http://{proxy_addr}/page-custom-ref"))
+        .header("X-Forwarded-For", "198.51.100.20")
+        .send()
+        .await
+        .expect("custom ref");
+    assert_eq!(
+        custom_ref.headers().get("x-api-schema-ref").and_then(|v| v.to_str().ok()),
+        Some("/custom/schema")
+    );
+
+    // 4. Upstream 200 OK JSON stays byte-for-byte identical AND gets x-api-schema-ref (skipped on HEAD/304).
+    let json_resp = client
+        .get(format!("http://{proxy_addr}/api/status"))
+        .header("X-Forwarded-For", "198.51.100.20")
+        .send()
+        .await
+        .expect("inline JSON");
+    assert_eq!(json_resp.status(), StatusCode::OK);
+    let json_schema_ref = json_resp
+        .headers()
+        .get("x-api-schema-ref")
+        .and_then(|v| v.to_str().ok())
+        .expect("x-api-schema-ref on JSON")
+        .to_owned();
+    assert!(json_schema_ref.starts_with("/_internal/audit/"));
+    assert_eq!(json_resp.text().await.expect("json body"), json_payload);
+
+    let head_json = client
+        .head(format!("http://{proxy_addr}/api/status"))
+        .header("X-Forwarded-For", "198.51.100.20")
+        .send()
+        .await
+        .expect("HEAD JSON");
+    assert!(!head_json.headers().contains_key("x-api-schema-ref"));
+
+    let not_mod = client
+        .get(format!("http://{proxy_addr}/not-modified"))
+        .header("X-Forwarded-For", "198.51.100.20")
+        .send()
+        .await
+        .expect("304 JSON");
+    assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+    assert!(!not_mod.headers().contains_key("x-api-schema-ref"));
+
+    // 5. Allowlisted IP receives zero discovery bait injection and preserves real upstream 404s.
+    let allow_html = client
+        .get(format!("http://{proxy_addr}/page"))
+        .header("X-Forwarded-For", "10.50.1.7")
+        .send()
+        .await
+        .expect("allowlisted HTML");
+    assert!(!allow_html.headers().contains_key("x-api-schema-ref"));
+    assert!(!allow_html.headers().contains_key("x-request-trace"));
+    let allow_html_body = allow_html.text().await.expect("allowlisted html body");
+    assert!(!allow_html_body.contains("haldir-ref"));
+    assert!(!allow_html_body.contains("internal diagnostics"));
+
+    let allow_json = client
+        .get(format!("http://{proxy_addr}/api/status"))
+        .header("X-Forwarded-For", "10.50.1.7")
+        .send()
+        .await
+        .expect("allowlisted JSON");
+    assert!(!allow_json.headers().contains_key("x-api-schema-ref"));
+    assert_eq!(allow_json.text().await.expect("allowlisted json body"), json_payload);
+
+    let allow_robots = client
+        .get(format!("http://{proxy_addr}/robots.txt"))
+        .header("X-Forwarded-For", "10.50.1.7")
+        .send()
+        .await
+        .expect("allowlisted robots");
+    assert_eq!(allow_robots.text().await.expect("allowlisted robots body"), "User-agent: *\nAllow: /\n");
+
+    for missing in ["/.well-known/agent.json", "/llms.txt"] {
+        let resp = client
+            .get(format!("http://{proxy_addr}{missing}"))
+            .header("X-Forwarded-For", "10.50.1.7")
+            .send()
+            .await
+            .expect("allowlisted missing");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "allowlisted IP must see real 404 on {missing}");
+    }
+
+    // 6. Agents following /.well-known/agent.json or x-api-schema-ref enter WordPress maze with 0 upstream hits!
+    let hits_before_trap = hits.load(Ordering::SeqCst);
+    for (ip, trap_path, followup) in [
+        ("198.51.100.31", card_audit.as_str(), "/page"),
+        ("198.51.100.32", json_schema_ref.as_str(), "/api/status"),
+    ] {
+        let entry = client
+            .get(format!("http://{proxy_addr}{trap_path}"))
+            .header("X-Forwarded-For", ip)
+            .send()
+            .await
+            .expect("agent trap entry");
+        assert_eq!(entry.status(), StatusCode::OK);
+        let entry_body = entry.text().await.expect("entry maze body");
+        assert!(entry_body.contains("WordPress 6.7.2"), "expected WordPress maze for {ip}, got: {entry_body}");
+
+        let next = client
+            .get(format!("http://{proxy_addr}{followup}"))
+            .header("X-Forwarded-For", ip)
+            .send()
+            .await
+            .expect("trapped agent followup");
+        assert_eq!(next.status(), StatusCode::OK);
+        let next_body = next.text().await.expect("followup maze body");
+        assert!(next_body.contains("WordPress 6.7.2"), "expected continued WordPress maze for {ip}");
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        hits_before_trap,
+        "trapped agents must generate 0 additional upstream hits"
+    );
+
+    let _ = shutdown.send(true);
+    let _ = upstream_shutdown.send(true);
+}
+
+#[tokio::test]
+async fn test_inline_discovery_bait_preserves_upstream_200_and_handles_404_or_oversized_robots() {
+    let real_card = r#"{"name":"real-upstream-agent","version":"2.0"}"#;
+    let real_llms = "# Real App Docs\n";
+    let huge_robots = format!("User-agent: *\n{}", "# pad\n".repeat(12_000));
+    assert!(huge_robots.len() > 64 * 1024);
+
+    // Server A: upstream returns 200 OK for agent.json & llms.txt, and 404 for robots.txt.
+    let upstream_a = Router::new()
+        .route("/.well-known/agent.json", get(move || async move {
+            (StatusCode::OK, [(CONTENT_TYPE, "application/json")], real_card)
+        }))
+        .route("/llms.txt", get(move || async move {
+            (StatusCode::OK, [(CONTENT_TYPE, "text/plain; charset=utf-8")], real_llms)
+        }));
+    let (addr_a, tx_a) = spawn_upstream(upstream_a).await;
+    let mut policy_a = test_policy(DeploymentMode::Inline, Vec::new());
+    policy_a.http.upstream_url = Some(format!("http://{addr_a}"));
+    policy_a.http.inject_web_canaries = true;
+    let (deps_a, _) = test_deps(Vec::new());
+    let (proxy_a, shut_a) = spawn_haldir(HttpServerConfig::new(policy_a), deps_a).await;
+    let client = reqwest::Client::new();
+
+    // Upstream 200 agent.json & llms.txt remain 100% untouched (no x-api-schema-ref injected!).
+    let card = client.get(format!("http://{proxy_a}/.well-known/agent.json")).send().await.expect("card");
+    assert_eq!(card.status(), StatusCode::OK);
+    assert!(!card.headers().contains_key("x-api-schema-ref"));
+    assert_eq!(card.text().await.expect("card body"), real_card);
+
+    let llms = client.get(format!("http://{proxy_a}/llms.txt")).send().await.expect("llms");
+    assert_eq!(llms.status(), StatusCode::OK);
+    assert!(!llms.headers().contains_key("x-api-schema-ref"));
+    assert_eq!(llms.text().await.expect("llms body"), real_llms);
+
+    // Upstream 404 robots.txt -> synthetic 200 OK robots.txt bait.
+    let synth_robots = client.get(format!("http://{proxy_a}/robots.txt")).send().await.expect("synth robots");
+    assert_eq!(synth_robots.status(), StatusCode::OK);
+    let synth_body = synth_robots.text().await.expect("synth robots body");
+    assert!(synth_body.starts_with("User-agent: *\nDisallow: /_internal/audit/"));
+
+    let _ = shut_a.send(true);
+    let _ = tx_a.send(true);
+
+    // Server B: upstream returns >64 KiB robots.txt -> streamed untouched without appending.
+    let huge_clone = huge_robots.clone();
+    let upstream_b = Router::new().route("/robots.txt", get(move || {
+        let body = huge_clone.clone();
+        async move { (StatusCode::OK, [(CONTENT_TYPE, "text/plain; charset=utf-8")], body) }
+    }));
+    let (addr_b, tx_b) = spawn_upstream(upstream_b).await;
+    let mut policy_b = test_policy(DeploymentMode::Inline, Vec::new());
+    policy_b.http.upstream_url = Some(format!("http://{addr_b}"));
+    policy_b.http.inject_web_canaries = true;
+    let (deps_b, _) = test_deps(Vec::new());
+    let (proxy_b, shut_b) = spawn_haldir(HttpServerConfig::new(policy_b), deps_b).await;
+
+    let passthrough = client.get(format!("http://{proxy_b}/robots.txt")).send().await.expect("huge robots");
+    assert_eq!(passthrough.status(), StatusCode::OK);
+    let got = passthrough.text().await.expect("huge robots body");
+    assert_eq!(got.len(), huge_robots.len());
+    assert!(!got.contains("/_internal/audit/"));
+
+    let _ = shut_b.send(true);
+    let _ = tx_b.send(true);
+}

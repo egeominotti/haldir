@@ -1279,3 +1279,83 @@ fn test_xdp_allowlist_key_matching_for_startup_purge() {
     assert!(xdp_v6_key_is_allowlisted(stale_v6, &allowlist));
     assert!(!xdp_v6_key_is_allowlisted(outside_v6, &allowlist));
 }
+
+#[test]
+fn test_ban_table_replace_allowlist_hot_reload_toggles_verdict_and_preserves_rules() {
+    let table = BanTable::new(Vec::new());
+    let dropped_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88));
+    let mapped_dropped = IpAddr::V6(Ipv4Addr::new(198, 51, 100, 88).to_ipv6_mapped());
+    let tarpit_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 89));
+    let other_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 40));
+    let token_hash = [0x5Au8; 32];
+
+    table.apply(
+        &EnforcementCommand::new(
+            EnforcementAction::DropIp {
+                ip: dropped_ip,
+                ttl_secs: 600,
+            },
+            None,
+            1,
+            10_000,
+            600,
+        ),
+        10_000,
+    );
+    table.apply(
+        &EnforcementCommand::new(
+            EnforcementAction::TarpitIp {
+                actor: ActorKey::Ip(tarpit_ip),
+                ttl_secs: 600,
+            },
+            None,
+            1,
+            10_000,
+            600,
+        ),
+        10_000,
+    );
+    table.apply(
+        &EnforcementCommand::new(
+            EnforcementAction::RevokeCredential {
+                canary_id: CanaryId([0xAB; 8]),
+                token_hash,
+            },
+            Some(CanaryId([0xAB; 8])),
+            1,
+            10_000,
+            600,
+        ),
+        10_000,
+    );
+
+    assert_eq!(table.check(&ActorKey::Ip(dropped_ip), None, 20_000), BanVerdict::Drop);
+    assert_eq!(table.check(&ActorKey::Ip(tarpit_ip), None, 20_000), BanVerdict::Tarpit);
+    assert_eq!(
+        table.check(&ActorKey::Ip(other_ip), Some(token_hash), 20_000),
+        BanVerdict::Drop
+    );
+
+    // Hot-reload allowlist with both plain IPv4 and IPv4-mapped IPv6 CIDRs.
+    table.replace_allowlist(vec![
+        "198.51.100.88/32".parse().expect("v4 cidr"),
+        "::ffff:198.51.100.89/128".parse().expect("mapped v6 cidr"),
+    ]);
+    assert_eq!(table.check(&ActorKey::Ip(dropped_ip), Some(token_hash), 20_500), BanVerdict::Allow);
+    assert_eq!(
+        table.check(&ActorKey::Ip(mapped_dropped), Some(token_hash), 20_500),
+        BanVerdict::Allow
+    );
+    assert_eq!(table.check(&ActorKey::Ip(tarpit_ip), None, 20_500), BanVerdict::Allow);
+    // Unrelated credential revocation remains active untouched.
+    assert_eq!(
+        table.check(&ActorKey::Ip(other_ip), Some(token_hash), 20_500),
+        BanVerdict::Drop
+    );
+
+    // Removing the IPs from the allowlist while still inside their TTL immediately restores verdicts.
+    table.replace_allowlist(Vec::new());
+    assert_eq!(table.check(&ActorKey::Ip(dropped_ip), None, 21_000), BanVerdict::Drop);
+    assert_eq!(table.check(&ActorKey::Ip(tarpit_ip), None, 21_000), BanVerdict::Tarpit);
+    assert_eq!(table.check(&ActorKey::Ip(dropped_ip), None, 610_000), BanVerdict::Allow);
+}

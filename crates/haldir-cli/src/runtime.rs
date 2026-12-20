@@ -1,20 +1,23 @@
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use haldir_core::{CanaryEngine, DeploymentMode, HaldirConfig};
 use haldir_enforce::{BackoffConfig, BanTable, Enforcer, OutboxWorker};
-use haldir_http::{HaldirHttpServer, HttpDeps, HttpServerConfig, register_standalone_env_canary};
+use haldir_http::{
+    HaldirHttpServer, HttpDeps, HttpReloadHandle, HttpServerConfig, register_standalone_env_canary,
+};
 use haldir_llm::{DeceptionLlm, LlmBackendConfig, OpenAiCompatLlm};
 use haldir_ssh::{HaldirSshServer, SshDeps, SshServerConfig, register_ssh_env_canaries};
 use haldir_storage::SqliteStore;
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::banner::print_banner;
 use crate::error::CliError;
+use crate::reload::{ReloadSummary, reload_config_impl, reload_from_path_impl};
 use crate::runtime_wiring::{
     build_enforcers, now_unix_ms, spawn_retention_pruner, spawn_tetragon_ingestors,
 };
@@ -45,9 +48,12 @@ pub struct HaldirRuntime {
     admin_addr: Option<SocketAddr>,
     check_addr: Option<SocketAddr>,
     ssh_addr: Option<SocketAddr>,
-    store: SqliteStore,
-    ban_table: Arc<BanTable>,
+    pub(crate) store: SqliteStore,
+    pub(crate) ban_table: Arc<BanTable>,
     canary_engine: Arc<CanaryEngine>,
+    pub(crate) http_reload: Option<HttpReloadHandle>,
+    pub(crate) current_policy: Mutex<HaldirConfig>,
+    config_path: Option<PathBuf>,
     final_enforcers: Vec<Arc<dyn Enforcer>>,
     backoff_cfg: BackoffConfig,
     shutdown_tx: watch::Sender<bool>,
@@ -71,20 +77,18 @@ impl HaldirRuntime {
         )?;
         let existing_canaries = store.load_all_canaries_async().await?;
         let mut engine = CanaryEngine::new(secrets.keyring.clone(), existing_canaries);
+        let mut probe = CanaryEngine::new(secrets.keyring.clone(), Vec::new());
 
         if cfg.http.enabled
             && matches!(cfg.mode, DeploymentMode::Standalone | DeploymentMode::ForwardAuth)
         {
-            let mut probe = CanaryEngine::new(secrets.keyring.clone(), Vec::new());
             let standalone = register_standalone_env_canary(&mut probe, &secrets.node_secret);
             if !engine.has_canary(standalone.id) {
                 engine.register_static(standalone.clone());
                 store.save_canary_async(&standalone).await?;
             }
         }
-
         if cfg.ssh.enabled {
-            let mut probe = CanaryEngine::new(secrets.keyring.clone(), Vec::new());
             let ssh_env = register_ssh_env_canaries(&mut probe, &secrets.node_secret);
             if !engine.has_canary(ssh_env.aws_canary.id) {
                 engine.register_static(ssh_env.aws_canary.clone());
@@ -154,6 +158,7 @@ impl HaldirRuntime {
         let http_addr = http_server.as_ref().map(HaldirHttpServer::local_addr);
         let admin_addr = http_server.as_ref().map(HaldirHttpServer::admin_addr);
         let check_addr = http_server.as_ref().and_then(HaldirHttpServer::check_addr);
+        let http_reload = http_server.as_ref().map(HaldirHttpServer::reload_handle);
         let ssh_addr = ssh_server.as_ref().map(HaldirSshServer::local_addr);
 
         if let Some(server) = http_server {
@@ -182,13 +187,9 @@ impl HaldirRuntime {
         spawn_tetragon_ingestors(&cfg, &ban_table, &store, &shutdown_rx, &mut tasks);
 
         info!(
-            mode = ?cfg.mode,
-            shadow_mode = cfg.shadow_mode,
+            mode = ?cfg.mode, shadow_mode = cfg.shadow_mode,
             rehydrated_enforcements = rehydrated_count,
-            ?http_addr,
-            ?admin_addr,
-            ?check_addr,
-            ?ssh_addr,
+            ?http_addr, ?admin_addr, ?check_addr, ?ssh_addr,
             "haldir runtime started"
         );
 
@@ -200,6 +201,9 @@ impl HaldirRuntime {
             store,
             ban_table,
             canary_engine,
+            http_reload,
+            current_policy: Mutex::new(cfg),
+            config_path: None,
             final_enforcers: enforcers,
             backoff_cfg,
             shutdown_tx,
@@ -207,32 +211,34 @@ impl HaldirRuntime {
         })
     }
 
-    pub fn http_addr(&self) -> Option<SocketAddr> {
-        self.http_addr
+    pub fn with_config_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config_path = Some(path.into());
+        self
     }
 
-    pub fn admin_addr(&self) -> Option<SocketAddr> {
-        self.admin_addr
+    pub fn config_path(&self) -> Option<&Path> { self.config_path.as_deref() }
+    pub fn http_addr(&self) -> Option<SocketAddr> { self.http_addr }
+    pub fn admin_addr(&self) -> Option<SocketAddr> { self.admin_addr }
+    pub fn check_addr(&self) -> Option<SocketAddr> { self.check_addr }
+    pub fn ssh_addr(&self) -> Option<SocketAddr> { self.ssh_addr }
+    pub fn ban_table(&self) -> &Arc<BanTable> { &self.ban_table }
+    pub fn canary_engine(&self) -> &Arc<CanaryEngine> { &self.canary_engine }
+    pub fn store(&self) -> &SqliteStore { &self.store }
+
+    /// Atomically reloads runtime policy, allowlist CIDRs, SQLite canaries, and HTTP secrets
+    /// without restarting listeners or dropping active connections. Fails closed on error.
+    pub async fn reload_config(
+        &self,
+        new_cfg: HaldirConfig,
+        secrets: LoadedSecrets,
+    ) -> Result<ReloadSummary, CliError> {
+        reload_config_impl(self, new_cfg, secrets).await
     }
 
-    pub fn check_addr(&self) -> Option<SocketAddr> {
-        self.check_addr
-    }
-
-    pub fn ssh_addr(&self) -> Option<SocketAddr> {
-        self.ssh_addr
-    }
-
-    pub fn ban_table(&self) -> &Arc<BanTable> {
-        &self.ban_table
-    }
-
-    pub fn canary_engine(&self) -> &Arc<CanaryEngine> {
-        &self.canary_engine
-    }
-
-    pub fn store(&self) -> &SqliteStore {
-        &self.store
+    /// Reads, parses, validates, and hot-reloads configuration and secrets from `config_path`.
+    /// Fails closed on any I/O, TOML, validation, secret, or SQLite error.
+    pub async fn reload_from_path(&self, config_path: &Path) -> Result<ReloadSummary, CliError> {
+        reload_from_path_impl(self, config_path).await
     }
 
     /// Signals shutdown, awaits all listeners/workers, drains pending outbox rows once,

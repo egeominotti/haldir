@@ -17,6 +17,7 @@ use crate::runtime_wiring::wait_for_shutdown_signal;
 use super::client::{now_unix_ms, poll_metrics};
 use super::discovery::{DiscoveredConfig, read_store_view};
 use super::input::KeyOutcome;
+use super::modals::export_snapshot_json;
 use super::state::TuiState;
 use super::ui::render_root;
 
@@ -80,6 +81,7 @@ pub(crate) fn drain_key_events(state: &mut TuiState) -> KeyOutcome {
                 match next {
                     KeyOutcome::Quit => return KeyOutcome::Quit,
                     KeyOutcome::ReplayDemo => outcome = KeyOutcome::ReplayDemo,
+                    KeyOutcome::ExportSnapshot => outcome = KeyOutcome::ExportSnapshot,
                     KeyOutcome::Refresh if outcome == KeyOutcome::Continue => {
                         outcome = KeyOutcome::Refresh;
                     }
@@ -124,6 +126,10 @@ pub(crate) async fn run_live_tui(
         if action == KeyOutcome::Quit {
             break;
         }
+        if action == KeyOutcome::ExportSnapshot {
+            handle_export_snapshot(&mut state);
+        }
+        state.prune_toast(now_unix_ms());
         let due = !state.paused && last_poll.elapsed() >= interval;
         if action == KeyOutcome::Refresh || due {
             refresh_live_state(&mut state, &cfg.metrics_url, store.as_ref()).await;
@@ -139,17 +145,39 @@ pub(crate) async fn run_live_tui(
     Ok(())
 }
 
+pub(crate) fn handle_export_snapshot(state: &mut TuiState) {
+    let dir = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+    let now_ms = now_unix_ms();
+    state.last_updated_ms = now_ms;
+    match export_snapshot_json(state, &dir) {
+        Ok(path) => {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("snapshot.json");
+            state.set_toast(format!("Saved {name}"), now_ms);
+        }
+        Err(err) => {
+            state.set_toast(format!("Export failed: {err}"), now_ms);
+        }
+    }
+}
+
 async fn refresh_live_state(state: &mut TuiState, metrics_url: &str, store: Option<&SqliteStore>) {
     let (online, metrics, error_note) = poll_metrics(metrics_url).await;
     state.online = online;
     state.metrics = metrics;
     state.error_note = error_note;
-    state.last_updated_ms = now_unix_ms();
+    let now_ms = now_unix_ms();
+    state.last_updated_ms = now_ms;
     let view = match store {
         Some(handle) => read_store_view(handle).await,
         None => None,
     };
     state.apply_store_view(view);
-    let activity = state.total_decisions().saturating_add(state.total_traps());
-    state.push_sparkline(activity);
+    if online {
+        state.record_live_sample(now_ms);
+    } else {
+        state.current_rps = 0.0;
+        state.prev_activity = None;
+        state.prev_sample_ms = None;
+        state.push_sparkline(0);
+    }
 }

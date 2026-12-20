@@ -7,9 +7,9 @@ use axum::routing::get;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use haldir_cli::load_keyring_for_config;
 use haldir_cli::top::{
-    ActiveTab, DashboardState, DemoOptions, KeyOutcome, MazeProgress, RenderOptions, TuiState,
-    discover_config, parse_prometheus_metrics, read_store_view, render_dashboard, render_root,
-    run_demo,
+    ActiveTab, BanRow, DashboardState, DemoOptions, EventFilter, EventRow, KeyOutcome,
+    MazeProgress, RenderOptions, StoreSnapshot, TuiState, discover_config, export_snapshot_json,
+    parse_prometheus_metrics, read_store_view, render_dashboard, render_root, run_demo,
 };
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryEngine, CanaryId, CanaryKind, CanaryTripRecord,
@@ -517,4 +517,358 @@ async fn test_tui_renders_all_tabs_help_and_real_sqlite_bans_with_keys() {
     // Ensure tiny terminals never panic or underflow.
     let mut tiny = Terminal::new(TestBackend::new(18, 6)).expect("tiny backend");
     tiny.draw(|f| render_root(f, &mut state)).expect("draw tiny");
+}
+
+#[test]
+fn test_record_live_sample_delta_rps_restart_and_effective_canary_trips() {
+    let mut state = TuiState::new_live(
+        "http://127.0.0.1:9090/metrics".to_owned(),
+        "inline".to_owned(),
+        1000,
+        1_000_000,
+    );
+    state.metrics.check_allow = 10_000;
+    let mut snap = StoreSnapshot::default();
+    snap.counts.canary_trips = 7;
+    state.store = Some(snap);
+    assert_eq!(state.effective_canary_trips(), 7);
+
+    // Initial live sample seeds baseline without spiking the sparkline.
+    state.record_live_sample(1_000_000);
+    assert_eq!(state.sparkline.back().copied(), Some(0));
+    assert_eq!(state.current_rps, 0.0);
+    assert_eq!(state.peak_rps, 0.0);
+
+    // +25 requests over 1.0s => delta=25, rate=25.0 req/s, peak=25.0.
+    state.metrics.check_allow = 10_025;
+    state.record_live_sample(1_001_000);
+    assert_eq!(state.sparkline.back().copied(), Some(25));
+    assert!((state.current_rps - 25.0).abs() < 1e-6);
+    assert!((state.peak_rps - 25.0).abs() < 1e-6);
+
+    // Zero delta over 1.0s => rate drops to 0.0 while peak remains 25.0.
+    state.record_live_sample(1_002_000);
+    assert_eq!(state.sparkline.back().copied(), Some(0));
+    assert_eq!(state.current_rps, 0.0);
+    assert!((state.peak_rps - 25.0).abs() < 1e-6);
+
+    // Daemon restart resets cumulative counters from 10_025 down to 3 without panic/underflow.
+    state.metrics.check_allow = 3;
+    state.record_live_sample(1_003_000);
+    assert_eq!(state.sparkline.back().copied(), Some(0));
+    assert_eq!(state.current_rps, 0.0);
+    assert!((state.peak_rps - 25.0).abs() < 1e-6);
+
+    // Post-restart delta: +10 over 2.0s => 5.0 req/s, peak still 25.0.
+    state.metrics.check_allow = 13;
+    state.record_live_sample(1_005_000);
+    assert_eq!(state.sparkline.back().copied(), Some(10));
+    assert!((state.current_rps - 5.0).abs() < 1e-6);
+    assert!((state.peak_rps - 25.0).abs() < 1e-6);
+
+    // Non-advancing timestamp guards against division by zero / fake spikes.
+    state.metrics.check_allow = 20;
+    state.record_live_sample(1_005_000);
+    assert_eq!(state.current_rps, 0.0);
+    assert!((state.peak_rps - 25.0).abs() < 1e-6);
+
+    // Demo mode uses demo_html_trap_hits for effective_canary_trips.
+    let mut demo = TuiState::new_demo("http://127.0.0.1:9090/metrics".to_owned(), 35, 1_000_000);
+    demo.demo_html_trap_hits = 3;
+    assert_eq!(demo.effective_canary_trips(), 3);
+}
+
+#[test]
+fn test_parse_prometheus_waf_bridge_per_source_and_action_labels() {
+    let sample = "\
+haldir_runtime_up 1
+haldir_waf_bridge_alerts_total{source=\"coraza\",action=\"tarpit\"} 4
+haldir_waf_bridge_alerts_total{source=\"modsecurity\",action=\"tarpit\"} 3
+haldir_waf_bridge_alerts_total{source=\"cloudflare\",action=\"drop\"} 5
+haldir_waf_bridge_alerts_total{source=\"nginx\",action=\"drop\"} 2
+haldir_waf_bridge_alerts_total{source=\"custom_waf\",action=\"audit_only\"} 1
+";
+    let parsed = parse_prometheus_metrics(sample);
+    assert_eq!(parsed.waf_bridge_alerts, 15);
+    assert_eq!(parsed.waf_coraza, 4);
+    assert_eq!(parsed.waf_modsecurity, 3);
+    assert_eq!(parsed.waf_cloudflare, 5);
+    assert_eq!(parsed.waf_other, 3);
+    assert_eq!(parsed.waf_action_tarpit, 7);
+    assert_eq!(parsed.waf_action_drop, 7);
+}
+
+#[test]
+fn test_soc_search_filter_modal_keys_and_json_snapshot_export() {
+    let mut state = TuiState::new_live(
+        "http://127.0.0.1:9090/metrics".to_owned(),
+        "inline".to_owned(),
+        1000,
+        1_700_000_123_456,
+    );
+    state.online = true;
+    state.metrics.check_allow = 42;
+    state.metrics.check_tarpit = 9;
+    state.metrics.waf_bridge_alerts = 4;
+    state.metrics.waf_coraza = 4;
+    state.metrics.waf_action_tarpit = 4;
+    state.events = vec![
+        EventRow {
+            time: "12:00:01".to_owned(),
+            decision: "serve_tarpit".to_owned(),
+            actor_class: "AiAgent".to_owned(),
+            actor: "198.51.100.10".to_owned(),
+            reason: "waf_alert:coraza:sqli:942100:/login".to_owned(),
+            shadow_mode: false,
+        },
+        EventRow {
+            time: "12:00:02".to_owned(),
+            decision: "drop_ip".to_owned(),
+            actor_class: "Scanner".to_owned(),
+            actor: "203.0.113.9".to_owned(),
+            reason: "exploit_trap:log4shell".to_owned(),
+            shadow_mode: false,
+        },
+        EventRow {
+            time: "12:00:03".to_owned(),
+            decision: "audit_only".to_owned(),
+            actor_class: "Unknown".to_owned(),
+            actor: "192.0.2.55".to_owned(),
+            reason: "shadow_probe:/admin".to_owned(),
+            shadow_mode: true,
+        },
+    ];
+    state.bans = vec![
+        BanRow {
+            id: "aaaa1111".to_owned(),
+            action: "tarpit_ip".to_owned(),
+            target: "198.51.100.10".to_owned(),
+            status: "active (9m59s)".to_owned(),
+            created: "12:00:01".to_owned(),
+        },
+        BanRow {
+            id: "bbbb2222".to_owned(),
+            action: "drop_ip".to_owned(),
+            target: "203.0.113.9".to_owned(),
+            status: "active (4m00s)".to_owned(),
+            created: "12:00:02".to_owned(),
+        },
+    ];
+
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    // Quick filter cycling: All -> Tarpit -> Block -> WafExploit -> Shadow -> All.
+    assert_eq!(state.filter, EventFilter::All);
+    assert_eq!(state.filtered_events().len(), 3);
+    assert_eq!(state.handle_key(press(KeyCode::Char('f'))), KeyOutcome::Continue);
+    assert_eq!(state.filter, EventFilter::Tarpit);
+    assert_eq!(state.filtered_events().len(), 1);
+    assert_eq!(state.filtered_bans().len(), 1);
+    assert_eq!(state.handle_key(press(KeyCode::Char('f'))), KeyOutcome::Continue);
+    assert_eq!(state.filter, EventFilter::Block);
+    assert_eq!(state.filtered_events().len(), 1);
+    assert_eq!(state.handle_key(press(KeyCode::Char('f'))), KeyOutcome::Continue);
+    assert_eq!(state.filter, EventFilter::WafExploit);
+    assert_eq!(state.filtered_events().len(), 2);
+    assert_eq!(state.handle_key(press(KeyCode::Char('f'))), KeyOutcome::Continue);
+    assert_eq!(state.filter, EventFilter::Shadow);
+    assert_eq!(state.filtered_events().len(), 1);
+    assert_eq!(state.handle_key(press(KeyCode::Char('f'))), KeyOutcome::Continue);
+    assert_eq!(state.filter, EventFilter::All);
+
+    // Search editing: `/`, type "CORAZX", Backspace, 'a', Enter keeps filter active.
+    assert_eq!(state.handle_key(press(KeyCode::Char('/'))), KeyOutcome::Continue);
+    assert!(state.search_editing);
+    for ch in "CORAZX".chars() {
+        assert_eq!(state.handle_key(press(KeyCode::Char(ch))), KeyOutcome::Continue);
+    }
+    assert_eq!(state.handle_key(press(KeyCode::Backspace)), KeyOutcome::Continue);
+    assert_eq!(state.handle_key(press(KeyCode::Char('a'))), KeyOutcome::Continue);
+    assert_eq!(state.search_query, "CORAZa");
+    assert_eq!(state.handle_key(press(KeyCode::Enter)), KeyOutcome::Continue);
+    assert!(!state.search_editing);
+    assert_eq!(state.filtered_events().len(), 1);
+
+    // Export JSON snapshot to a real temporary directory and verify structure.
+    assert_eq!(state.handle_key(press(KeyCode::Char('e'))), KeyOutcome::ExportSnapshot);
+    let tmp = TempDir::new().expect("tempdir");
+    let snap_path = export_snapshot_json(&state, tmp.path()).expect("export snapshot");
+    assert_eq!(
+        snap_path.file_name().and_then(|n| n.to_str()),
+        Some("haldir-snapshot-1700000123456.json")
+    );
+    let raw = std::fs::read_to_string(&snap_path).expect("read snapshot");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+    assert_eq!(parsed["mode"], "inline");
+    assert_eq!(parsed["filter"], "ALL");
+    assert_eq!(parsed["search_query"], "CORAZa");
+    assert_eq!(parsed["metrics"]["check_allow"], 42);
+    assert_eq!(parsed["metrics"]["waf_coraza"], 4);
+    assert_eq!(parsed["filtered_events"].as_array().map(Vec::len), Some(1));
+    assert!(parsed["active_bans"].is_array());
+
+    // Enter opens Incident Inspector modal; Esc closes it.
+    assert_eq!(state.handle_key(press(KeyCode::Enter)), KeyOutcome::Continue);
+    assert!(state.show_detail);
+    assert_eq!(state.handle_key(press(KeyCode::Esc)), KeyOutcome::Continue);
+    assert!(!state.show_detail);
+
+    // `c` clears search and filter and emits a 5-second toast.
+    assert_eq!(state.handle_key(press(KeyCode::Char('c'))), KeyOutcome::Continue);
+    assert!(state.search_query.is_empty());
+    assert_eq!(state.filter, EventFilter::All);
+    assert!(state.active_toast(1_700_000_123_456).is_some());
+    assert!(state.active_toast(1_700_000_128_456).is_none());
+
+    // Search cancel via Esc clears query; Ctrl-C quits even during search editing.
+    assert_eq!(state.handle_key(press(KeyCode::Char('/'))), KeyOutcome::Continue);
+    assert_eq!(state.handle_key(press(KeyCode::Char('x'))), KeyOutcome::Continue);
+    assert_eq!(state.handle_key(press(KeyCode::Esc)), KeyOutcome::Continue);
+    assert!(!state.search_editing);
+    assert!(state.search_query.is_empty());
+    assert_eq!(state.handle_key(press(KeyCode::Char('/'))), KeyOutcome::Continue);
+    assert_eq!(
+        state.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        KeyOutcome::Quit
+    );
+}
+
+#[test]
+fn test_live_production_mode_renders_all_four_tabs_waf_breakdown_and_modals() {
+    let mut state = TuiState::new_live(
+        "http://127.0.0.1:9090/metrics".to_owned(),
+        "inline".to_owned(),
+        1000,
+        1_700_000_000_000,
+    );
+    state.online = true;
+    state.metrics = parse_prometheus_metrics(
+        "\
+haldir_runtime_up 1
+haldir_check_decisions_total{decision=\"allow\"} 100
+haldir_check_decisions_total{decision=\"tarpit\"} 37
+haldir_check_decisions_total{decision=\"block\"} 6
+haldir_tarpit_shed_total 2
+haldir_ssh_tarpit_shed_total 1
+haldir_waf_bridge_alerts_total{source=\"coraza\",action=\"tarpit\"} 8
+haldir_waf_bridge_alerts_total{source=\"modsecurity\",action=\"tarpit\"} 3
+haldir_waf_bridge_alerts_total{source=\"cloudflare\",action=\"drop\"} 4
+haldir_waf_bridge_alerts_total{source=\"envoy\",action=\"drop\"} 1
+",
+    );
+    let mut store_snap = StoreSnapshot::default();
+    store_snap.counts.canaries_total = 12;
+    store_snap.counts.canaries_active = 10;
+    store_snap.counts.canary_trips = 19;
+    store_snap.active_enforcements = 2;
+    state.store = Some(store_snap);
+    state.record_live_sample(1_700_000_000_000);
+    state.metrics.check_allow = 112;
+    state.record_live_sample(1_700_000_001_000);
+    state.last_updated_ms = 1_700_000_001_000;
+
+    state.bans = vec![
+        BanRow {
+            id: "11aa22bb".to_owned(),
+            action: "tarpit_ip".to_owned(),
+            target: "198.51.100.88".to_owned(),
+            status: "active (14m20s)".to_owned(),
+            created: "09:15:00".to_owned(),
+        },
+        BanRow {
+            id: "33cc44dd".to_owned(),
+            action: "drop_ip".to_owned(),
+            target: "203.0.113.77".to_owned(),
+            status: "active (59m10s)".to_owned(),
+            created: "09:16:00".to_owned(),
+        },
+    ];
+    state.events = vec![
+        EventRow {
+            time: "09:15:01".to_owned(),
+            decision: "serve_tarpit".to_owned(),
+            actor_class: "AiAgent".to_owned(),
+            actor: "198.51.100.88".to_owned(),
+            reason: "waf_alert:coraza:sqli:942100:/api/v1/export".to_owned(),
+            shadow_mode: false,
+        },
+        EventRow {
+            time: "09:16:02".to_owned(),
+            decision: "drop_ip".to_owned(),
+            actor_class: "Scanner".to_owned(),
+            actor: "203.0.113.77".to_owned(),
+            reason: "route_canary:/.env".to_owned(),
+            shadow_mode: false,
+        },
+    ];
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let mut term = Terminal::new(TestBackend::new(110, 30)).expect("backend");
+
+    // Tab 1: Overview — live req/s, rate/peak sparkline, SQLite canary trips, filter bar, cursor, modal.
+    state.search_query = "coraza".to_owned();
+    term.draw(|f| render_root(f, &mut state)).expect("draw live overview");
+    let ov = buffer_text(&term);
+    assert!(ov.contains("12.0 req/s"), "missing live req/s in DECISIONS: {ov}");
+    assert!(ov.contains("[rate:12.0/s peak:12.0/s]"), "missing sparkline rate/peak: {ov}");
+    assert!(ov.contains("cnry:19"), "missing real SQLite canary trips in TRAPS HIT: {ov}");
+    assert!(ov.contains("FILTER"), "missing inline filter bar: {ov}");
+    assert!(ov.contains("▸ "), "missing cursor highlight marker: {ov}");
+
+    assert_eq!(state.handle_key(press(KeyCode::Enter)), KeyOutcome::Continue);
+    term.draw(|f| render_root(f, &mut state)).expect("draw overview detail modal");
+    let modal = buffer_text(&term);
+    assert!(modal.contains("INCIDENT INSPECTOR"), "missing detail modal: {modal}");
+    assert!(modal.contains("waf_alert:coraza:sqli:942100:/api/v1/export"), "missing full reason: {modal}");
+    assert_eq!(state.handle_key(press(KeyCode::Esc)), KeyOutcome::Continue);
+    assert_eq!(state.handle_key(press(KeyCode::Char('c'))), KeyOutcome::Continue);
+
+    // Tab 2: Active Bans — filter narrows table and shows [filtered/total].
+    assert_eq!(state.handle_key(press(KeyCode::Char('2'))), KeyOutcome::Continue);
+    assert_eq!(state.handle_key(press(KeyCode::Char('f'))), KeyOutcome::Continue); // Tarpit
+    term.draw(|f| render_root(f, &mut state)).expect("draw filtered bans");
+    let bans = buffer_text(&term);
+    assert!(bans.contains("[1/2]"), "missing [filtered/total] count in bans title: {bans}");
+    assert!(bans.contains("198.51.100.88"), "missing matching tarpit_ip ban: {bans}");
+    assert!(!bans.contains("203.0.113.77"), "filtered-out drop_ip should be hidden: {bans}");
+    assert_eq!(state.handle_key(press(KeyCode::Enter)), KeyOutcome::Continue);
+    term.draw(|f| render_root(f, &mut state)).expect("draw ban inspector modal");
+    assert!(buffer_text(&term).contains("ACTIVE ENFORCEMENT"));
+    assert_eq!(state.handle_key(press(KeyCode::Enter)), KeyOutcome::Continue);
+    assert_eq!(state.handle_key(press(KeyCode::Char('c'))), KeyOutcome::Continue);
+
+    // Tab 3: Traps & Canaries — WAF Bridge per-source and action breakdown.
+    assert_eq!(state.handle_key(press(KeyCode::Char('3'))), KeyOutcome::Continue);
+    term.draw(|f| render_root(f, &mut state)).expect("draw traps waf breakdown");
+    let traps = buffer_text(&term);
+    assert!(traps.contains("WAF BRIDGE BREAKDOWN"), "missing WAF breakdown card: {traps}");
+    assert!(traps.contains("Coraza: 8"), "missing Coraza count: {traps}");
+    assert!(traps.contains("ModSecurity: 3"), "missing ModSecurity count: {traps}");
+    assert!(traps.contains("Cloudflare: 4"), "missing Cloudflare count: {traps}");
+    assert!(traps.contains("Other: 1"), "missing Other count: {traps}");
+    assert!(traps.contains("Tarpit: 11"), "missing WAF Tarpit count: {traps}");
+    assert!(traps.contains("Drop: 5"), "missing WAF Drop count: {traps}");
+
+    // Tab 4: Live Maze in PRODUCTION mode (maze == None) renders full tarpit dashboard.
+    assert!(state.maze.is_none());
+    assert_eq!(state.handle_key(press(KeyCode::Char('4'))), KeyOutcome::Continue);
+    term.draw(|f| render_root(f, &mut state)).expect("draw live production maze");
+    let maze = buffer_text(&term);
+    assert!(maze.contains("TARPIT REQUESTS ABSORBED"), "missing absorbed KPI: {maze}");
+    assert!(maze.contains("ACTIVE TRAPPED ACTORS"), "missing trapped actors KPI: {maze}");
+    assert!(maze.contains("ZERO-LLM / BACKPRESSURE"), "missing zero-LLM KPI: {maze}");
+    assert!(maze.contains("ACTIVE TARPITTED ACTORS"), "missing active tarpit table: {maze}");
+    assert!(maze.contains("198.51.100.88"), "missing live tarpitted IP: {maze}");
+    assert!(maze.contains("LIVE TARPIT & AI AGENT STREAM"), "missing live tarpit stream: {maze}");
+    assert!(maze.contains("haldir top --demo"), "missing demo tip: {maze}");
+    assert_eq!(state.handle_key(press(KeyCode::Enter)), KeyOutcome::Continue);
+    assert!(state.show_detail);
+    term.draw(|f| render_root(f, &mut state)).expect("draw maze event modal");
+    assert!(buffer_text(&term).contains("INCIDENT INSPECTOR"));
+    assert_eq!(state.handle_key(press(KeyCode::Char('q'))), KeyOutcome::Continue);
+    assert!(!state.show_detail);
+
+    // Ensure tiny terminal stays panic-free even with modals and filter active.
+    state.show_detail = true;
+    let mut tiny = Terminal::new(TestBackend::new(18, 6)).expect("tiny backend");
+    tiny.draw(|f| render_root(f, &mut state)).expect("draw tiny live modal");
 }

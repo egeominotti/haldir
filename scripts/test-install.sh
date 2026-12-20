@@ -66,6 +66,7 @@ dry_out="$("${INSTALL_SH}" --dry-run --version 0.1.0 --bin-dir "${TMP_ROOT}/dry"
 printf '%s\n' "${dry_out}" | grep -qF "${ARCHIVE_NAME}" || fail "--dry-run missing archive name"
 unit_out="$("${INSTALL_SH}" --dry-run --systemd --version 0.1.0)"
 for key in \
+    'ExecReload=/bin/kill -HUP $MAINPID' \
     'UMask=0077' \
     'NoNewPrivileges=true' \
     'PrivateDevices=true' \

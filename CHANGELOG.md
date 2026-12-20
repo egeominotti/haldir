@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Zero-LLM Cognitive Tarpit & Hidden-Comment Web Maze**: Deterministic `blake3` + `ChaCha8Rng` deception graph (`inject_web_canaries = true`) appending hidden `<!-- haldir-ref:... -->` HTML instructions that leave humans, browsers, and standard crawlers untouched while trapping obeying AI agents in an endless zero-LLM maze (`haldir top --demo`).
+- **Zero-LLM Cognitive Tarpit, Vertical Mazes & Anti-Filter Discovery Bait**: Deterministic `blake3` + `ChaCha8Rng` deception graph with 5 realistic vertical templates (`enterprise`, `wordpress`, `openapi`, `graphql`, `admin` via `http.maze_template`) plus natural discovery bait (`<!-- haldir-ref:... -->`, off-screen `aria-hidden` `rel="nofollow"` anchor, `x-api-schema-ref` header, `/robots.txt` `Disallow:`, `/.well-known/agent.json`, `/llms.txt`, `/sitemap.xml`) that keep humans and Googlebot at `0.00%` FP while trapping autonomous AI agents at `0` LLM cost.
+- **Zero-Downtime `SIGHUP` Hot-Reload**: Lock-free `ArcSwap` config reload (`systemctl reload haldir` / `kill -HUP`) updating `allowlist_cidrs`, runtime toggles, SQLite canaries, rotated secrets, and maze templates without dropping open connections (fail-closed on invalid TOML with `haldir_config_reloads_total` / `haldir_config_reload_failed_total`).
 - **Dual-Mode HTTP, Inline Proxy & Native PQ-TLS 1.3**: Supports `standalone`, `inline`, and `forward_auth` deployment modes (`haldir-http`), optional native TLS 1.3 (`X25519MLKEM768` via `tokio-rustls` + `aws-lc-rs`), NAT-safe `ActorKey::Session` containment (`nat_safe_inline_blocking = true`), and fail-open bounded inline permits.
 - **Separated Data-Plane & Control-Plane Listeners**: Dedicated data-plane forward-auth listener (`http.check_listen_addr`, default `127.0.0.1:9091` for `/_haldir/check`) isolated from the control-plane admin listener (`http.admin_listen_addr`, default `127.0.0.1:9090` for `/metrics`, `/_haldir/ingest/canary-trip`, and `/_haldir/ingest/waf-alert`), with ready-to-use templates in `deploy/proxies/` for Caddy, Nginx, Traefik, Envoy, HAProxy, and Kubernetes Ingress.
 - **Multi-Surface AI & Protocol Deception**:
@@ -17,20 +18,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **VLM Optical-Illusion SVG Traps**: Visual prompt-injection decoys on `/_internal/verify` (`haldir_vlm_trap_trips_total`).
   - **Post-Quantum SSH Honeypot**: `russh` server (`haldir-ssh`) negotiating `mlkem768x25519-sha256`, stateful decoy VFS shell with bounded Tier-0 Unix pipelines (`head`/`tail`/`grep`/`wc`/`cat`), pre-auth connection caps, and slow tarpit streaming.
 - **Deceptive WAF Bridge & High-Confidence Exploit Traps**:
-  - HMAC-SHA256 authenticated `POST /_haldir/ingest/waf-alert` endpoint on the admin listener (`haldir_waf_bridge_alerts_total`) routing confirmed WAF alerts into tarpit or drop enforcement.
+  - HMAC-SHA256 authenticated `POST /_haldir/ingest/waf-alert` endpoint on the admin listener (`haldir_waf_bridge_alerts_total`) routing confirmed WAF alerts into tarpit or drop enforcement, with ready-to-use Coraza/ModSecurity (`deploy/proxies/coraza-waf-bridge.conf`) and Cloudflare Worker (`deploy/proxies/cloudflare-waf-bridge.js`) templates.
   - Opt-in `http.exploit_traps` (`haldir_exploit_traps_total`) detecting high-confidence SSRF/JNDI/Shellshock/SQLi probes and serving passive-sanitized decoys seeded with live `AKIA` and `BearerToken` canaries.
 - **Kernel XDP, Tetragon & OS Firewall Enforcement**:
   - Linux `aya-ebpf` BTF `LpmTrie` XDP program (`haldir-ebpf` / `haldir-ebpf-common`) with strict kernel-level allowlist precedence over blocklist drops.
   - Cilium Tetragon (`haldir-tetragon`) JSON log and gRPC ingestion for container/host canary paths (`deploy/tetragon/`).
   - `nftables` and `pf` firewall backends with dry-run support and lock-free `ArcSwap` `BanTable` hot-path lookups.
 - **Outbound Enforcement Sinks & Durable Outbox**: SQLite WAL transactional outbox (`haldir-storage`) driving `CloudflareListEnforcer`, `CrowdSecLapiEnforcer`, `AlertSinkEnforcer` (Slack, Discord, OCSF v1.1 Detection Finding), and `ML-DSA-65` + HMAC-SHA256 signed SIEM webhooks.
-- **Interactive Operator CLI & Telemetry (`haldir`)**:
-  - `haldir top` live terminal dashboard (`--demo`, `--once`, `--config`) displaying real-time Prometheus metrics and SQLite state.
-  - `haldir init --profile` (`default`, `wordpress`, `api`, `mcp`, `k8s`) generating mode-0600 keys, starter config, and seeded canaries.
+- **Interactive Enterprise SOC CLI & Telemetry (`haldir`)**:
+  - `haldir top` interactive 4-tab `ratatui` dashboard (`Overview`, `Active Bans`, `Traps & Canaries`, `Live Maze` in both demo and live production) with delta `req/s` sparklines, `/` search, `f` quick filter, `Enter` incident inspector modal, `e` JSON snapshot export, and WAF Bridge per-source breakdown.
+  - `haldir report` reconstructing per-attacker chronological kill-chain timelines and SOC/CISO ROI reports (`--format markdown|json`, `--actor`, `--since-hours`, `--output`) directly from SQLite WAL.
+  - `haldir init --profile` (`default`, `wordpress`, `api`, `mcp`, `k8s`) generating mode-0600 keys, starter config (with matching `maze_template`), and seeded canaries.
   - `haldir validate-config`, `haldir canary`, `haldir sim`, and `haldir eval`.
 - **Hardened Packaging & Deployment**: Distroless non-root `Dockerfile` (`USER 65532:65532`), hardened `docker-compose.yml` (`read_only: true`, `cap_drop: [ALL]`), and POSIX `scripts/install.sh` supporting `--from-source`, `--systemd` (`1.1 OK` exposure score), `SHA256SUMS`, and `--verify-attestation` Sigstore provenance.
 
 ### Security & Verification
 
 - **Strictly Passive Boundary**: `PassiveOnlySanitizer::sanitize` is the sole constructor for `SafeDeceptionPayload`, enforcing passive-only responses with zero outbound exfiltration URLs or hack-back commands across raw and escaped views.
-- **Formal & Simulation Assurance**: Verified with TLA+ safety/router models (`HaldirSafety.tla`, `HaldirRouter.tla`), Rust-to-TLA+ code trace refinement (`HaldirSafetyTrace.tla`), 8 Kani CBMC proofs (`haldir-core` and `haldir-ebpf-common`), 200-seed Zero-Mock deterministic simulation (`haldir sim`), and the Honeyval adversarial benchmark (`haldir eval`).
+- **Formal & Simulation Assurance**: Verified with TLA+ safety/router models (`HaldirSafety.tla`, `HaldirRouter.tla`), Rust-to-TLA+ code trace refinement (`HaldirSafetyTrace.tla`), 11 Kani CBMC proofs (`haldir-core` and `haldir-ebpf-common`), 200-seed Zero-Mock deterministic simulation (`haldir sim`), and the Honeyval adversarial benchmark (`haldir eval`).

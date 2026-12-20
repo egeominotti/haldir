@@ -3,9 +3,14 @@ pub mod demo;
 mod demo_rig;
 mod demo_tui;
 pub mod discovery;
+pub mod filters;
 pub mod input;
+pub mod modals;
+pub mod model;
 pub mod plain;
 pub mod state;
+mod tab_bans;
+mod tab_maze;
 mod tabs_detail;
 mod tabs_primary;
 mod tui;
@@ -22,7 +27,9 @@ use crate::runtime_wiring::wait_for_shutdown_signal;
 
 pub use demo::{DemoOptions, DemoReport, run_demo};
 pub use discovery::{DiscoveredConfig, discover_config, read_store_view};
+pub use filters::EventFilter;
 pub use input::KeyOutcome;
+pub use modals::export_snapshot_json;
 pub use plain::{RenderOptions, parse_prometheus_metrics, render_dashboard, should_use_color};
 pub use state::{
     ActiveTab, BanRow, DashboardState, EventRow, MazeProgress, MetricsSnapshot, StoreSnapshot,

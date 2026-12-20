@@ -3,7 +3,8 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use haldir_core::{ActorKey, ActorState, CanaryEngine, CognitiveTarpit, HaldirConfig};
+use arc_swap::{ArcSwap, Guard};
+use haldir_core::{ActorKey, ActorState, CanaryEngine, CognitiveTarpit, DeploymentMode, HaldirConfig};
 use haldir_enforce::BanTable;
 use haldir_llm::DeceptionLlm;
 use haldir_storage::SqliteStore;
@@ -91,25 +92,75 @@ pub struct HttpDeps {
 
 #[derive(Clone)]
 pub(crate) struct HttpState {
-    pub(crate) policy: Arc<HaldirConfig>,
+    pub(crate) policy: Arc<ArcSwap<HaldirConfig>>,
     pub(crate) upstream_url: Option<String>,
     pub(crate) ban_table: Arc<BanTable>,
-    pub(crate) canary_engine: Arc<CanaryEngine>,
+    pub(crate) canary_engine: Arc<ArcSwap<CanaryEngine>>,
     pub(crate) store: Option<SqliteStore>,
     pub(crate) _llm: Option<Arc<dyn DeceptionLlm>>,
-    pub(crate) ingest_secret: Option<Vec<u8>>,
+    pub(crate) ingest_secret: Arc<ArcSwap<Option<Vec<u8>>>>,
     pub(crate) node_secret: [u8; 32],
     pub(crate) metrics_renderer: Option<MetricsRenderer>,
     pub(crate) inline_permits: Arc<Semaphore>,
     pub(crate) tarpit_permits: Arc<Semaphore>,
     pub(crate) persist_permits: Arc<Semaphore>,
     pub(crate) http_client: reqwest::Client,
-    pub(crate) tarpit: CognitiveTarpit,
+    pub(crate) tarpit: Arc<ArcSwap<CognitiveTarpit>>,
     pub(crate) tarpit_chunk_delay: Duration,
     pub(crate) tarpit_max_chunks: usize,
     pub(crate) max_sessions: usize,
     pub(crate) actors: Arc<Mutex<HashMap<ActorKey, ActorState>>>,
     pub(crate) mcp_sessions: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
+}
+
+impl HttpState {
+    #[inline]
+    pub(crate) fn policy(&self) -> Guard<Arc<HaldirConfig>> {
+        self.policy.load()
+    }
+
+    #[inline]
+    pub(crate) fn canary_engine(&self) -> Guard<Arc<CanaryEngine>> {
+        self.canary_engine.load()
+    }
+
+    #[inline]
+    pub(crate) fn tarpit(&self) -> Guard<Arc<CognitiveTarpit>> {
+        self.tarpit.load()
+    }
+
+    #[inline]
+    pub(crate) fn ingest_secret(&self) -> Guard<Arc<Option<Vec<u8>>>> {
+        self.ingest_secret.load()
+    }
+}
+
+pub(crate) fn parse_inline_upstream_url(policy: &HaldirConfig) -> Result<Option<String>, HttpError> {
+    match policy.mode {
+        DeploymentMode::Inline => {
+            let raw = policy
+                .http
+                .upstream_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    HttpError::InvalidConfig(
+                        "http.upstream_url is required when mode = 'inline'".to_owned(),
+                    )
+                })?;
+            let parsed = reqwest::Url::parse(raw)
+                .map_err(|err| HttpError::InvalidConfig(format!("invalid http.upstream_url: {err}")))?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err(HttpError::InvalidConfig(format!(
+                    "unsupported upstream scheme '{}'",
+                    parsed.scheme()
+                )));
+            }
+            Ok(Some(parsed.to_string().trim_end_matches('/').to_owned()))
+        }
+        DeploymentMode::Standalone | DeploymentMode::ForwardAuth => Ok(None),
+    }
 }
 
 pub(crate) struct RequestContext {
