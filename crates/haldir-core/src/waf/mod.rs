@@ -69,7 +69,7 @@ pub struct WafRequestView<'a> {
 pub fn is_path_excluded(path: &str, exclude_paths: &[String]) -> bool {
     if exclude_paths.is_empty() { return false; }
     let raw_path = path.split(['?', '#']).next().unwrap_or(path);
-    if raw_path.contains('\\') || contains_encoded_backslash(raw_path) { return false; }
+    if has_raw_or_encoded_backslash(raw_path) { return false; }
     let Ok(norm_path) = normalize_path_cow(raw_path) else { return false; };
     let np = norm_path.as_ref();
     if np.contains('\\') { return false; }
@@ -84,6 +84,10 @@ pub fn is_path_excluded(path: &str, exclude_paths: &[String]) -> bool {
         }
     }
     false
+}
+
+pub(super) fn has_raw_or_encoded_backslash(raw: &str) -> bool {
+    raw.as_bytes().contains(&b'\\') || contains_encoded_backslash(raw)
 }
 
 fn contains_encoded_backslash(raw: &str) -> bool {

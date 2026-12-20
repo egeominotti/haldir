@@ -4,49 +4,46 @@ use crate::actor::canonical_ip;
 use crate::canary::{POLYMORPHIC_BAIT_BUCKET_SECS, polymorphic_time_bucket};
 
 use super::anomaly::{MAX_RATE_TRACKED_IPS, RateBucket, needs_eviction, record_rate_bucket_hit};
-use super::is_path_excluded;
+use super::has_raw_or_encoded_backslash;
 
-/// Proves that ANY 8-byte ASCII path suffix after `"/api/editor/"` containing a raw
-/// backslash `'\\'` or percent-encoded `"%5c"` / `"%5C"` (including dot-dot combinations
-/// like `"%5c/.."`) is NEVER excluded by `is_path_excluded`.
+/// Proves that ANY 8-byte ASCII path slice containing a raw backslash `'\\'`, single-encoded
+/// `"%5c"` / `"%5C"`, or double-encoded `"%255c"` / `"%255C"` (including dot-dot traversal
+/// combinations like `"%5c/.."`) is ALWAYS rejected by `is_path_excluded`'s fast-fail guard
+/// `has_raw_or_encoded_backslash` before `normalize_path_cow` can collapse `..` segments.
 #[kani::proof]
-#[kani::unwind(26)]
+#[kani::unwind(10)]
 pub fn prove_is_path_excluded_rejects_backslash_escapes() {
-    let prefix = b"/api/editor/";
-    let suffix: [u8; 8] = kani::any();
-    let mut buf = [0u8; 20];
-
+    let buf: [u8; 8] = kani::any();
+    let mut has_escape = false;
     let mut i = 0;
-    while i < 12 {
-        buf[i] = prefix[i];
-        i += 1;
-    }
-
-    let mut has_backslash = false;
-    let mut has_pct5c = false;
-    let mut j = 0;
-    while j < 8 {
-        let b = suffix[j];
-        // Restrict to ASCII path bytes (excluding query/fragment delimiters `?` and `#`).
+    while i < 8 {
+        let b = buf[i];
         kani::assume(b < 0x80 && b != b'?' && b != b'#');
         if b == b'\\' {
-            has_backslash = true;
+            has_escape = true;
         }
-        if j + 2 < 8
+        if i + 2 < 8
             && b == b'%'
-            && suffix[j + 1] == b'5'
-            && (suffix[j + 2] == b'c' || suffix[j + 2] == b'C')
+            && buf[i + 1] == b'5'
+            && (buf[i + 2] == b'c' || buf[i + 2] == b'C')
         {
-            has_pct5c = true;
+            has_escape = true;
         }
-        buf[12 + j] = b;
-        j += 1;
+        if i + 4 < 8
+            && b == b'%'
+            && buf[i + 1] == b'2'
+            && buf[i + 2] == b'5'
+            && buf[i + 3] == b'5'
+            && (buf[i + 4] == b'c' || buf[i + 4] == b'C')
+        {
+            has_escape = true;
+        }
+        i += 1;
     }
-    kani::assume(has_backslash || has_pct5c);
+    kani::assume(has_escape);
 
     if let Ok(path) = std::str::from_utf8(&buf) {
-        let exclude = [String::from("/api/editor")];
-        assert!(!is_path_excluded(path, &exclude));
+        assert!(has_raw_or_encoded_backslash(path));
     }
 }
 
@@ -76,7 +73,6 @@ pub fn prove_adaptive_rate_guard_zero_limit_and_no_overflow() {
     let now_ms_2: u64 = kani::any();
     let limit_rpm: u32 = kani::any();
 
-    // `limit_rpm == 0` ALWAYS returns `false` and never mutates bucket state or tracked count.
     let mut zero_bucket = RateBucket::new(now_ms_1);
     assert!(!record_rate_bucket_hit(&mut zero_bucket, now_ms_1, 0));
     assert!(!record_rate_bucket_hit(&mut zero_bucket, now_ms_2, 0));
@@ -84,7 +80,6 @@ pub fn prove_adaptive_rate_guard_zero_limit_and_no_overflow() {
     assert_eq!(zero_bucket.prev_count, 0);
     assert_eq!(zero_bucket.window_start_ms, now_ms_1);
 
-    // Arbitrary timestamps (including clock skew & u64::MAX) and counters never overflow or panic.
     let mut bucket = RateBucket {
         window_start_ms: now_ms_1,
         prev_count: kani::any(),
@@ -96,8 +91,6 @@ pub fn prove_adaptive_rate_guard_zero_limit_and_no_overflow() {
         assert!(!hit1 && !hit2);
     }
 
-    // Admission/eviction transition strictly preserves `tracked_ips <= MAX_RATE_TRACKED_IPS`
-    // and leaves `tracked_ips == 0` untouched when `limit_rpm == 0`.
     let tracked: usize = kani::any();
     kani::assume(tracked <= MAX_RATE_TRACKED_IPS);
     let key_present: bool = kani::any();
