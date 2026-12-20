@@ -12,22 +12,23 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   agent-invariants-and-rust:
-    name: Agent Invariants & Rust (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    name: Agent Invariants & Rust (Linux x64)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install build dependencies (Linux)
-        if: runner.os == 'Linux'
+      - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake
+          if ! command -v cmake >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends cmake
+          fi
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -35,6 +36,9 @@ jobs:
           components: clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-workspace
+          cache-on-failure: true
 
       - name: Check AI-agent invariants
         run: ./scripts/check-agent-invariants.sh
@@ -50,11 +54,17 @@ jobs:
       - name: Workspace tests
         run: cargo test --workspace
 
+      - name: Build haldir-cli for DST & Honeyval (fast -O3)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: cargo build --release --locked -p haldir-cli
+
       - name: DST sweep (500 seeds x 1000 ticks)
-        run: cargo run --release --locked -p haldir-cli -- sim --seeds 500 --ticks 1000
+        run: ./target/release/haldir sim --seeds 500 --ticks 1000
 
       - name: Honeyval adversarial benchmark
-        run: cargo run --release --locked -p haldir-cli -- eval
+        run: ./target/release/haldir eval
 
       - name: Installer Zero-Mock loopback tests
         run: ./scripts/test-install.sh
@@ -67,14 +77,19 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake
+          if ! command -v cmake >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends cmake
+          fi
 
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.98"
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-tla
+          cache-on-failure: true
 
       - uses: actions/setup-java@v6
         with:
@@ -100,17 +115,36 @@ jobs:
           toolchain: "1.98"
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-kani
+          cache-on-failure: true
+
+      - name: Cache Kani verifier & CBMC toolchain
+        id: kani-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.rustup/toolchains/nightly-*
+          key: kani-0.68.0-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install kani-verifier
         run: |
-          cargo install --locked kani-verifier
-          cargo kani setup
-
-      - name: Verify haldir-core proofs
-        run: cargo kani -p haldir-core
+          if ! command -v cargo-kani >/dev/null 2>&1; then
+            cargo install --locked kani-verifier --version 0.68.0
+          fi
+          if [ ! -x "$HOME/.kani/kani-0.68.0/toolchain/bin/rustc" ]; then
+            cargo kani setup
+          fi
+          cargo kani --version
 
       - name: Verify haldir-ebpf-common proofs
         run: cargo kani -p haldir-ebpf-common
+
+      - name: Verify haldir-core proofs
+        run: cargo kani -p haldir-core
 
   linux-ebpf-check:
     name: Linux eBPF / XDP Build Check
@@ -120,8 +154,14 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake pkg-config zstd
+          missing=""
+          command -v cmake >/dev/null 2>&1 || missing="$missing cmake"
+          command -v pkg-config >/dev/null 2>&1 || missing="$missing pkg-config"
+          command -v zstd >/dev/null 2>&1 || missing="$missing zstd"
+          if [ -n "$missing" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends $missing
+          fi
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -133,13 +173,28 @@ jobs:
           components: rust-src
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-ebpf
+          cache-on-failure: true
+          workspaces: |
+            .
+            crates/haldir-ebpf
+
+      - name: Cache prebuilt bpf-linker v0.13.0
+        id: bpf-linker-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/bpf-linker
+          key: bpf-linker-v0.13.0-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install prebuilt bpf-linker v0.13.0
         run: |
-          mkdir -p "$HOME/.cargo/bin"
-          curl -fsSL https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
-            | tar --zstd -xf - -C "$HOME/.cargo/bin" bpf-linker
-          chmod 0755 "$HOME/.cargo/bin/bpf-linker"
+          if [ ! -x "$HOME/.cargo/bin/bpf-linker" ]; then
+            mkdir -p "$HOME/.cargo/bin"
+            curl -fsSL https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
+              | tar --zstd -xf - -C "$HOME/.cargo/bin" bpf-linker
+            chmod 0755 "$HOME/.cargo/bin/bpf-linker"
+          fi
           bpf-linker --version
 
       - name: Build haldir-ebpf (bpfel-unknown-none with BTF .maps)

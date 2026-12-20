@@ -10,6 +10,10 @@ permissions:
   id-token: write
   attestations: write
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   build:
     name: Build (${{ matrix.artifact }})
@@ -36,8 +40,17 @@ jobs:
       - name: Install build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake musl-tools
+          missing=""
+          command -v cmake >/dev/null 2>&1 || missing="$missing cmake"
+          case "${{ matrix.target }}" in
+            *-musl)
+              command -v musl-gcc >/dev/null 2>&1 || missing="$missing musl-tools"
+              ;;
+          esac
+          if [ -n "$missing" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends $missing
+          fi
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -46,15 +59,19 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.artifact }}
+          shared-key: release-${{ matrix.artifact }}
+          cache-on-failure: true
 
-      - name: Build release binary
-        run: cargo build --release --locked -p haldir-cli --target ${{ matrix.target }}
+      - name: Build release binary (with Linux XDP support)
+        run: cargo build --release --locked -p haldir-cli --features ebpf --target ${{ matrix.target }}
 
-      - name: Package flat release tarball
+      - name: Smoke-check and package flat release tarball
         run: |
+          BIN="target/${{ matrix.target }}/release/haldir"
+          ls -lh "$BIN"
+          "$BIN" --version
           mkdir -p dist/stage
-          cp "target/${{ matrix.target }}/release/haldir" "dist/stage/${{ matrix.artifact }}"
+          cp "$BIN" "dist/stage/${{ matrix.artifact }}"
           chmod 0755 "dist/stage/${{ matrix.artifact }}"
           tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C dist/stage "${{ matrix.artifact }}"
 
