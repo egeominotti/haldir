@@ -76,14 +76,25 @@ jobs:
           BIN="target/${{ matrix.target }}/release/haldir"
           ls -lh "$BIN"
           "$BIN" --version
-          readelf -h "$BIN" | grep -q 'Type:[[:space:]]*DYN'
+          readelf -h "$BIN" | grep -E 'Type:|Machine:'
+          readelf -Wl "$BIN" | grep -E 'GNU_RELRO|GNU_STACK|INTERP' || true
+          readelf -Wl "$BIN" | grep -q 'GNU_RELRO'
+          ! readelf -Wl "$BIN" | grep -qE 'GNU_STACK.*RWE'
           case "${{ matrix.target }}" in
             *-gnu)
-              readelf -l "$BIN" | grep -q 'GNU_RELRO'
+              readelf -h "$BIN" | grep -q 'Type:[[:space:]]*DYN'
               readelf -d "$BIN" | grep -qE 'BIND_NOW|\(FLAGS_1\).*NOW|\(FLAGS\).*BIND_NOW'
               ;;
-            *-musl)
-              ! readelf -l "$BIN" | grep -q 'INTERP'
+            x86_64-unknown-linux-musl)
+              readelf -h "$BIN" | grep -q 'Type:[[:space:]]*DYN'
+              ! readelf -Wl "$BIN" | grep -q 'INTERP'
+              ! readelf -d "$BIN" | grep -q 'NEEDED'
+              ;;
+            aarch64-unknown-linux-musl)
+              # rustc 1.98 links aarch64-unknown-linux-musl with crt1.o (ET_EXEC);
+              # upstream rust-lang/rust@d1b11adef2 enables static-pie (rcrt1.o / ET_DYN) in newer rustc.
+              readelf -h "$BIN" | grep -qE 'Type:[[:space:]]*(DYN|EXEC)'
+              ! readelf -Wl "$BIN" | grep -q 'INTERP'
               ! readelf -d "$BIN" | grep -q 'NEEDED'
               ;;
           esac
