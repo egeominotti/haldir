@@ -5,7 +5,12 @@ use super::tree::{collect_all_effective, collect_descendant_files};
 use super::{ShellOutput, VirtualFs};
 
 impl VirtualFs {
-    pub(super) fn cmd_grep(&self, cwd: &str, args: &[String]) -> ShellOutput {
+    pub(super) fn cmd_grep(
+        &self,
+        cwd: &str,
+        args: &[String],
+        stdin: Option<&str>,
+    ) -> ShellOutput {
         let mut ignore_case = false;
         let mut line_numbers = false;
         let mut recursive = false;
@@ -30,7 +35,7 @@ impl VirtualFs {
             return err_output("grep: missing pattern\n");
         };
         let targets = positional.get(1..).unwrap_or(&[]);
-        if targets.is_empty() {
+        if targets.is_empty() && stdin.is_none() {
             return err_output("grep: missing file operand\n");
         }
         let needle = if ignore_case {
@@ -39,38 +44,52 @@ impl VirtualFs {
             pattern.to_owned()
         };
 
-        let mut files = Vec::new();
+        let mut sources: Vec<(String, Option<String>)> = Vec::new();
         let mut stderr = String::new();
         let mut had_error = false;
-        for &raw in targets {
-            let Ok(norm) = normalize_vfs_path(cwd, raw) else {
-                stderr.push_str(&format!("grep: {raw}: No such file or directory\n"));
-                had_error = true;
-                continue;
-            };
-            match effective_kind(&self.base, &self.overlay, &norm) {
-                Some(EffectiveKind::File) => files.push((raw.to_owned(), norm)),
-                Some(EffectiveKind::Dir) if recursive => {
-                    for p in collect_descendant_files(&self.base, &self.overlay, &norm) {
-                        files.push((p.clone(), p));
-                    }
+        if targets.is_empty() {
+            sources.push(("(standard input)".to_owned(), None));
+        } else {
+            for &raw in targets {
+                if raw == "-" && stdin.is_some() {
+                    sources.push(("(standard input)".to_owned(), None));
+                    continue;
                 }
-                Some(EffectiveKind::Dir) => {
-                    stderr.push_str(&format!("grep: {raw}: Is a directory\n"));
-                    had_error = true;
-                }
-                None => {
+                let Ok(norm) = normalize_vfs_path(cwd, raw) else {
                     stderr.push_str(&format!("grep: {raw}: No such file or directory\n"));
                     had_error = true;
+                    continue;
+                };
+                match effective_kind(&self.base, &self.overlay, &norm) {
+                    Some(EffectiveKind::File) => sources.push((raw.to_owned(), Some(norm))),
+                    Some(EffectiveKind::Dir) if recursive => {
+                        for p in collect_descendant_files(&self.base, &self.overlay, &norm) {
+                            sources.push((p.clone(), Some(p)));
+                        }
+                    }
+                    Some(EffectiveKind::Dir) => {
+                        stderr.push_str(&format!("grep: {raw}: Is a directory\n"));
+                        had_error = true;
+                    }
+                    None => {
+                        stderr.push_str(&format!("grep: {raw}: No such file or directory\n"));
+                        had_error = true;
+                    }
                 }
             }
         }
 
-        let show_prefix = recursive || files.len() > 1;
+        let show_prefix = recursive || sources.len() > 1;
         let mut stdout = String::new();
-        for (label, path) in files {
-            let Some(content) = read_file_in(&self.base, &self.overlay, &path) else {
-                continue;
+        for (label, maybe_path) in sources {
+            let content = match maybe_path {
+                Some(ref path) => {
+                    let Some(c) = read_file_in(&self.base, &self.overlay, path) else {
+                        continue;
+                    };
+                    c
+                }
+                None => stdin.unwrap_or(""),
             };
             for (idx, line) in content.lines().enumerate() {
                 let matched = if ignore_case {

@@ -449,3 +449,61 @@ async fn test_real_ssh_rejects_zero_interval_unbounded_tarpit_and_enforces_pre_a
     let _ = tx.send(true);
     task.await.expect("join").expect("ok");
 }
+
+#[tokio::test]
+async fn test_real_ssh_tier0_pipeline_and_unknown_pipe_command_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut policy = HaldirConfig::default();
+    policy.ssh.listen_addr = "127.0.0.1:0".to_owned();
+    policy.ssh.host_key_path = dir.path().join("host_key").to_string_lossy().into_owned();
+    policy.ssh.reject_first_n_auth_attempts = 0;
+
+    let mut cfg = SshServerConfig::new(policy);
+    cfg.auth_rejection_delay = Duration::from_millis(10);
+    let server = HaldirSshServer::bind(
+        cfg,
+        SshDeps {
+            ban_table: Arc::new(BanTable::new(vec![])),
+            canary_engine: Arc::new(CanaryEngine::new(
+                KeyRing::new(1, [0x42u8; 32], vec![]),
+                vec![],
+            )),
+            store: None,
+            llm: None,
+            node_secret: [0x61u8; 32],
+        },
+    )
+    .expect("bind ssh");
+    let addr = server.local_addr();
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn(server.serve(rx));
+
+    let mut session = client::connect(client_cfg(), addr, NoopClient)
+        .await
+        .expect("connect");
+    assert!(
+        session
+            .authenticate_password("deploy", "pw")
+            .await
+            .expect("auth")
+            .success()
+    );
+
+    let (out, err, code) = exec_cmd(&mut session, "cat /srv/app/.env | head -n 5").await;
+    assert_eq!(code, Some(0), "stderr={err}");
+    assert!(out.contains("APP_ENV=production"));
+    assert!(out.contains("SERVICE_API_SECRET="));
+
+    let (wc_out, _, wc_code) = exec_cmd(&mut session, "cat /srv/app/.env | wc -l").await;
+    assert_eq!(wc_code, Some(0));
+    assert_eq!(wc_out, "4\n");
+
+    let (_, unknown_err, unknown_code) =
+        exec_cmd(&mut session, "cat /srv/app/.env | boguscmd").await;
+    assert_eq!(unknown_code, Some(127));
+    assert_eq!(unknown_err, "bash: boguscmd: command not found\n");
+
+    let _ = session.disconnect(Disconnect::ByApplication, "", "").await;
+    let _ = tx.send(true);
+    task.await.expect("join ssh").expect("ssh ok");
+}

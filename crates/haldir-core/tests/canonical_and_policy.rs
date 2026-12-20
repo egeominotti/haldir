@@ -96,6 +96,30 @@ fn test_normalize_path_rejects_null_byte_and_overlong() {
         normalize_path("/%ff%fe"),
         Err(CanonicalError::InvalidUtf8)
     );
+    // Clean fast-path edge cases match full normalization semantics bit-for-bit.
+    for (raw, expected) in [
+        ("", "/"),
+        ("/", "/"),
+        ("/.", "/"),
+        ("/..", "/"),
+        ("/...", "/..."),
+        ("/a/.", "/a"),
+        ("/a/..", "/"),
+        ("/a/./b", "/a/b"),
+        ("/a/../b", "/b"),
+        ("/a/", "/a"),
+        ("/a//b", "/a/b"),
+        ("relative", "/relative"),
+        ("/api/v1/users?foo=bar", "/api/v1/users?foo=bar"),
+        (r"/a\b", r"/a\b"),
+    ] {
+        assert_eq!(
+            normalize_path(raw).unwrap().as_str(),
+            expected,
+            "mismatch for {raw:?}"
+        );
+    }
+    assert_eq!(normalize_path("/a/../b\0"), Err(CanonicalError::NullByte));
 }
 
 #[test]
@@ -172,13 +196,35 @@ fn test_resolve_client_ip_ignores_spoofed_xff_from_untrusted_peer() {
     );
     assert_eq!(resolve_ja4(trusted_peer, Some("   "), &trusted), None);
 
-    // Fingerprint sensitivity to header order, method, UA, and JA4.
+    // Fingerprint is stable across HTTP methods (GET -> POST) to prevent NAT-safe session bypass,
+    // while remaining sensitive to header order (case-insensitive), User-Agent, and JA4.
     let fp_a = compute_http_fingerprint("GET", &["Host", "User-Agent"], Some("bot/1"), Some("ja4a"));
+    let fp_post = compute_http_fingerprint("POST", &["Host", "User-Agent"], Some("bot/1"), Some("ja4a"));
     let fp_b = compute_http_fingerprint("GET", &["User-Agent", "Host"], Some("bot/1"), Some("ja4a"));
     let fp_a_repeat =
         compute_http_fingerprint("get", &["host", "user-agent"], Some("bot/1"), Some("ja4a"));
+    let fp_diff_ua =
+        compute_http_fingerprint("GET", &["Host", "User-Agent"], Some("bot/2"), Some("ja4a"));
+    let fp_diff_ja4 =
+        compute_http_fingerprint("GET", &["Host", "User-Agent"], Some("bot/1"), Some("ja4b"));
+    let fp_long_header = compute_http_fingerprint(
+        "GET",
+        &["X-Very-Long-Custom-Header-Name-Exceeding-Sixty-Four-Bytes-Buffer-Size-Check"],
+        Some("bot/1"),
+        Some("ja4a"),
+    );
+    let fp_long_header_lower = compute_http_fingerprint(
+        "POST",
+        &["x-very-long-custom-header-name-exceeding-sixty-four-bytes-buffer-size-check"],
+        Some("bot/1"),
+        Some("ja4a"),
+    );
     assert_eq!(fp_a, fp_a_repeat);
+    assert_eq!(fp_a, fp_post);
+    assert_eq!(fp_long_header, fp_long_header_lower);
     assert_ne!(fp_a, fp_b);
+    assert_ne!(fp_a, fp_diff_ua);
+    assert_ne!(fp_a, fp_diff_ja4);
 
     let key = ActorKey::Workload {
         cluster: "prod".to_owned(),
@@ -453,6 +499,10 @@ proptest! {
             prop_assert!(!s.contains("//"));
             prop_assert!(!s.contains('\0'));
             prop_assert!(!s.split('/').any(|seg| seg == ".." || seg == "."));
+            if !s.contains('%') {
+                let again = normalize_path(s).unwrap();
+                prop_assert_eq!(again.as_str(), s);
+            }
         }
     }
 

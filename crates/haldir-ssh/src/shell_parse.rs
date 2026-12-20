@@ -118,8 +118,75 @@ pub(crate) fn format_pty_crlf(text: &str) -> String {
     out
 }
 
+const TIER0_BUILTINS: &[&str] = &[
+    "pwd", "whoami", "id", "uname", "env", "ps", "cd", "ls", "cat", "echo", "mkdir", "touch",
+    "rm", "cp", "mv", "grep", "find", "head", "tail", "wc",
+];
+
+fn split_unquoted_pipes(segment: &str) -> Vec<&str> {
+    let mut stages = Vec::new();
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for (idx, ch) in segment.char_indices() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = true;
+            continue;
+        }
+        if ch == '"' {
+            in_double = !in_double;
+            continue;
+        }
+        if !in_double && ch == '|' {
+            if let Some(stage) = segment.get(start..idx) {
+                stages.push(stage);
+            }
+            start = idx.saturating_add(1);
+        }
+    }
+    if let Some(tail) = segment.get(start..) {
+        stages.push(tail);
+    }
+    stages
+}
+
+fn unknown_command_name(segment: &str) -> &str {
+    let stages = split_unquoted_pipes(segment);
+    if stages.len() > 1 {
+        for stage in &stages {
+            if let Some(cmd) = stage.split_whitespace().next()
+                && !TIER0_BUILTINS.contains(&cmd)
+            {
+                return cmd;
+            }
+        }
+        if let Some(last) = stages.last()
+            && let Some(cmd) = last.split_whitespace().next()
+        {
+            return cmd;
+        }
+    }
+    segment.split_whitespace().next().unwrap_or(segment)
+}
+
 pub(crate) fn deterministic_not_found(segment: &str, allowed_origin: &str) -> ShellReply {
-    let cmd = segment.split_whitespace().next().unwrap_or(segment);
+    let cmd = unknown_command_name(segment);
     let stderr = sanitize_ssh_text(
         &format!("bash: {cmd}: command not found\n"),
         allowed_origin,

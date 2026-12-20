@@ -4,7 +4,7 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
 const MAX_JA4_LEN: usize = 128;
-const FINGERPRINT_DOMAIN: &[u8] = b"haldir-http-fp-v1\0";
+const FINGERPRINT_DOMAIN: &[u8] = b"haldir-http-fp-v2\0";
 
 /// Stable identity key for actors across HTTP, SSH, and runtime (Tetragon) surfaces.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -112,31 +112,31 @@ fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
 
 fn update_len_prefixed_ascii_lower(hasher: &mut blake3::Hasher, s: &str) {
     hasher.update(&(s.len() as u64).to_le_bytes());
-    for byte in s.bytes() {
-        let lower = [byte.to_ascii_lowercase()];
-        hasher.update(&lower);
+    let mut buf = [0u8; 64];
+    for chunk in s.as_bytes().chunks(buf.len()) {
+        for (dst, &src) in buf.iter_mut().zip(chunk) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Some(filled) = buf.get(..chunk.len()) {
+            hasher.update(filled);
+        }
     }
 }
 
-fn update_len_prefixed_ascii_upper(hasher: &mut blake3::Hasher, s: &str) {
-    hasher.update(&(s.len() as u64).to_le_bytes());
-    for byte in s.bytes() {
-        let upper = [byte.to_ascii_uppercase()];
-        hasher.update(&upper);
-    }
-}
-
-/// Computes a deterministic 128-bit HTTP client fingerprint sensitive to method,
+/// Computes a deterministic 128-bit HTTP client fingerprint sensitive to
 /// header name ordering (case-insensitive), User-Agent, and optional JA4 value.
+///
+/// The HTTP `method` parameter is intentionally ignored (retained in the signature
+/// for API compatibility) so clients cannot evade session tracking by switching
+/// request methods (e.g. `GET` -> `POST`).
 pub fn compute_http_fingerprint(
-    method: &str,
+    _method: &str,
     header_names: &[&str],
     ua: Option<&str>,
     ja4: Option<&str>,
 ) -> [u8; 16] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(FINGERPRINT_DOMAIN);
-    update_len_prefixed_ascii_upper(&mut hasher, method);
 
     hasher.update(&(header_names.len() as u64).to_le_bytes());
     for name in header_names {

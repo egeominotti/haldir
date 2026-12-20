@@ -1,22 +1,36 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use haldir_core::{ActorKey, EnforcementAction, EnforcementCommand, canonical_ip};
 
 use super::{BanSnapshot, BanVerdict, RuleEntry, WorkloadKey, is_allowlisted};
 
-pub(super) fn prune_expired(snapshot: &mut BanSnapshot, now_ms: u64) {
-    snapshot
+fn prune_rule_map<K: Eq + std::hash::Hash + Clone>(
+    map: &mut Arc<HashMap<K, RuleEntry>>,
+    now_ms: u64,
+) -> bool {
+    if !map.values().any(|entry| !entry.is_active(now_ms)) {
+        return false;
+    }
+    Arc::make_mut(map).retain(|_, entry| entry.is_active(now_ms));
+    true
+}
+
+pub(super) fn prune_expired(snapshot: &mut BanSnapshot, now_ms: u64) -> bool {
+    let mut changed = false;
+    if snapshot
         .revoked_credentials
-        .retain(|_, expires_at_ms| now_ms < *expires_at_ms);
-    snapshot
-        .ip_rules
-        .retain(|_, entry| entry.is_active(now_ms));
-    snapshot
-        .session_rules
-        .retain(|_, entry| entry.is_active(now_ms));
-    snapshot
-        .workload_rules
-        .retain(|_, entry| entry.is_active(now_ms));
+        .values()
+        .any(|&expires_at_ms| now_ms >= expires_at_ms)
+    {
+        Arc::make_mut(&mut snapshot.revoked_credentials)
+            .retain(|_, expires_at_ms| now_ms < *expires_at_ms);
+        changed = true;
+    }
+    changed |= prune_rule_map(&mut snapshot.ip_rules, now_ms);
+    changed |= prune_rule_map(&mut snapshot.session_rules, now_ms);
+    changed |= prune_rule_map(&mut snapshot.workload_rules, now_ms);
+    changed
 }
 
 fn finite_expiry_ms(created_at_ms: u64, ttl_secs: u64) -> u64 {
@@ -73,33 +87,41 @@ fn make_room_for_new_key<K: Eq + std::hash::Hash + Clone>(
 }
 
 fn upsert_rule<K: Eq + std::hash::Hash + Clone>(
-    map: &mut HashMap<K, RuleEntry>,
+    map: &mut Arc<HashMap<K, RuleEntry>>,
     key: K,
     incoming: RuleEntry,
     now_ms: u64,
     max_entries: usize,
-) {
-    let existing = map.get(&key).copied().filter(|entry| entry.is_active(now_ms));
+) -> bool {
+    let raw_existing = map.get(&key).copied();
+    let existing = raw_existing.filter(|entry| entry.is_active(now_ms));
+    let merged = merge_rule(existing, incoming);
+    if raw_existing == Some(merged) {
+        return false;
+    }
+    let inner = Arc::make_mut(map);
     if existing.is_none() {
         // Remove stale expired entry for this key if present before enforcing capacity.
-        map.remove(&key);
-        make_room_for_new_key(map, max_entries, now_ms);
+        inner.remove(&key);
+        make_room_for_new_key(inner, max_entries, now_ms);
     }
-    let merged = merge_rule(existing, incoming);
-    map.insert(key, merged);
+    inner.insert(key, merged);
+    true
 }
 
-fn remove_if_not_older<K: Eq + std::hash::Hash>(
-    map: &mut HashMap<K, RuleEntry>,
+fn remove_if_not_older<K: Eq + std::hash::Hash + Clone>(
+    map: &mut Arc<HashMap<K, RuleEntry>>,
     key: &K,
     cmd_created_at_ms: u64,
-) {
+) -> bool {
     if map
         .get(key)
         .is_some_and(|existing| cmd_created_at_ms >= existing.created_at_ms)
     {
-        map.remove(key);
+        Arc::make_mut(map).remove(key);
+        return true;
     }
+    false
 }
 
 pub(super) fn apply_to_snapshot(
@@ -107,21 +129,20 @@ pub(super) fn apply_to_snapshot(
     cmd: &EnforcementCommand,
     now_ms: u64,
     max_entries: usize,
-) {
+) -> bool {
     match &cmd.action {
         EnforcementAction::DropIp { ip, ttl_secs } => {
             let canon = canonical_ip(*ip);
             if is_allowlisted(&snapshot.allowlist, canon) {
-                return;
+                return false;
             }
             let effective_ttl = if *ttl_secs > 0 { *ttl_secs } else { cmd.ttl_secs };
             if effective_ttl == 0 {
-                remove_if_not_older(&mut snapshot.ip_rules, &canon, cmd.created_at_ms);
-                return;
+                return remove_if_not_older(&mut snapshot.ip_rules, &canon, cmd.created_at_ms);
             }
             let expires_at_ms = finite_expiry_ms(cmd.created_at_ms, effective_ttl);
             if now_ms < expires_at_ms {
-                upsert_rule(
+                return upsert_rule(
                     &mut snapshot.ip_rules,
                     canon,
                     RuleEntry {
@@ -133,12 +154,13 @@ pub(super) fn apply_to_snapshot(
                     max_entries,
                 );
             }
+            false
         }
         EnforcementAction::TarpitIp { actor, ttl_secs } => {
             if let Some(ip) = actor.ip()
                 && is_allowlisted(&snapshot.allowlist, ip)
             {
-                return;
+                return false;
             }
             let effective_ttl = if *ttl_secs > 0 { *ttl_secs } else { cmd.ttl_secs };
             let expires_at_ms = finite_expiry_ms(cmd.created_at_ms, effective_ttl);
@@ -151,18 +173,18 @@ pub(super) fn apply_to_snapshot(
                 ActorKey::Ip(ip) => {
                     let canon = canonical_ip(*ip);
                     if effective_ttl == 0 || now_ms >= expires_at_ms {
-                        remove_if_not_older(&mut snapshot.ip_rules, &canon, cmd.created_at_ms);
+                        remove_if_not_older(&mut snapshot.ip_rules, &canon, cmd.created_at_ms)
                     } else {
                         // Mid-epoch AI reclassification: TarpitIp overrides an earlier DropIp.
-                        upsert_rule(&mut snapshot.ip_rules, canon, rule, now_ms, max_entries);
+                        upsert_rule(&mut snapshot.ip_rules, canon, rule, now_ms, max_entries)
                     }
                 }
                 ActorKey::Session { ip, fingerprint } => {
                     let key = (canonical_ip(*ip), *fingerprint);
                     if effective_ttl == 0 || now_ms >= expires_at_ms {
-                        remove_if_not_older(&mut snapshot.session_rules, &key, cmd.created_at_ms);
+                        remove_if_not_older(&mut snapshot.session_rules, &key, cmd.created_at_ms)
                     } else {
-                        upsert_rule(&mut snapshot.session_rules, key, rule, now_ms, max_entries);
+                        upsert_rule(&mut snapshot.session_rules, key, rule, now_ms, max_entries)
                     }
                 }
                 ActorKey::Workload {
@@ -177,7 +199,7 @@ pub(super) fn apply_to_snapshot(
                         pod: pod.clone(),
                     };
                     if effective_ttl == 0 || now_ms >= expires_at_ms {
-                        remove_if_not_older(&mut snapshot.workload_rules, &key, cmd.created_at_ms);
+                        remove_if_not_older(&mut snapshot.workload_rules, &key, cmd.created_at_ms)
                     } else {
                         upsert_rule(
                             &mut snapshot.workload_rules,
@@ -185,7 +207,7 @@ pub(super) fn apply_to_snapshot(
                             rule,
                             now_ms,
                             max_entries,
-                        );
+                        )
                     }
                 }
             }
@@ -197,12 +219,20 @@ pub(super) fn apply_to_snapshot(
                 finite_expiry_ms(cmd.created_at_ms, cmd.ttl_secs)
             };
             if now_ms < expires_at_ms {
-                snapshot
+                if snapshot
                     .revoked_credentials
+                    .get(token_hash)
+                    .is_some_and(|&existing| existing >= expires_at_ms)
+                {
+                    return false;
+                }
+                Arc::make_mut(&mut snapshot.revoked_credentials)
                     .entry(*token_hash)
                     .and_modify(|existing| *existing = (*existing).max(expires_at_ms))
                     .or_insert(expires_at_ms);
+                return true;
             }
+            false
         }
         EnforcementAction::IsolateWorkload {
             cluster,
@@ -213,7 +243,7 @@ pub(super) fn apply_to_snapshot(
             if let Some(ip) = pod_ip
                 && is_allowlisted(&snapshot.allowlist, *ip)
             {
-                return;
+                return false;
             }
             let expires_at_ms = if cmd.ttl_secs == 0 {
                 u64::MAX
@@ -221,7 +251,7 @@ pub(super) fn apply_to_snapshot(
                 finite_expiry_ms(cmd.created_at_ms, cmd.ttl_secs)
             };
             if now_ms < expires_at_ms {
-                upsert_rule(
+                return upsert_rule(
                     &mut snapshot.workload_rules,
                     WorkloadKey {
                         cluster: cluster.clone(),
@@ -237,7 +267,8 @@ pub(super) fn apply_to_snapshot(
                     max_entries,
                 );
             }
+            false
         }
-        EnforcementAction::AuditOnly { .. } => {}
+        EnforcementAction::AuditOnly { .. } => false,
     }
 }

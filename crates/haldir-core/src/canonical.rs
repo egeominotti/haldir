@@ -116,6 +116,50 @@ fn percent_decode_once(input: &[u8]) -> Result<(Vec<u8>, bool), CanonicalError> 
     Ok((out, changed))
 }
 
+fn is_already_canonical(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.first() != Some(&b'/') {
+        return false;
+    }
+    if bytes.len() == 1 {
+        return true;
+    }
+    if bytes.last() == Some(&b'/') {
+        return false;
+    }
+
+    let mut seg_start = 1usize;
+    let mut idx = 1usize;
+    while let Some(&byte) = bytes.get(idx) {
+        if byte == 0 || byte == b'%' || byte == b'\\' {
+            return false;
+        }
+        if byte == b'/' {
+            let seg_len = idx - seg_start;
+            if seg_len == 0
+                || (seg_len == 1 && bytes.get(seg_start) == Some(&b'.'))
+                || (seg_len == 2
+                    && bytes.get(seg_start) == Some(&b'.')
+                    && bytes.get(seg_start + 1) == Some(&b'.'))
+            {
+                return false;
+            }
+            seg_start = idx + 1;
+        }
+        idx += 1;
+    }
+
+    let seg_len = bytes.len() - seg_start;
+    if (seg_len == 1 && bytes.get(seg_start) == Some(&b'.'))
+        || (seg_len == 2
+            && bytes.get(seg_start) == Some(&b'.')
+            && bytes.get(seg_start + 1) == Some(&b'.'))
+    {
+        return false;
+    }
+    true
+}
+
 /// Deterministically normalizes an untrusted HTTP path:
 /// - rejects paths exceeding [`MAX_PATH_BYTES`]
 /// - performs bounded iterative percent-decoding (up to [`MAX_DECODE_PASSES`] passes)
@@ -130,6 +174,9 @@ pub fn normalize_path(raw: &str) -> Result<CanonicalPath, CanonicalError> {
     }
     if raw.as_bytes().contains(&0) {
         return Err(CanonicalError::NullByte);
+    }
+    if is_already_canonical(raw) {
+        return Ok(CanonicalPath(raw.to_owned()));
     }
 
     let mut current = raw.to_owned();

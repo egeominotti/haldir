@@ -48,11 +48,11 @@ pub(super) struct WorkloadKey {
 
 #[derive(Debug, Clone)]
 pub(super) struct BanSnapshot {
-    pub(super) allowlist: Vec<IpNet>,
-    pub(super) revoked_credentials: HashMap<[u8; 32], u64>,
-    pub(super) ip_rules: HashMap<IpAddr, RuleEntry>,
-    pub(super) session_rules: HashMap<(IpAddr, [u8; 16]), RuleEntry>,
-    pub(super) workload_rules: HashMap<WorkloadKey, RuleEntry>,
+    pub(super) allowlist: Arc<[IpNet]>,
+    pub(super) revoked_credentials: Arc<HashMap<[u8; 32], u64>>,
+    pub(super) ip_rules: Arc<HashMap<IpAddr, RuleEntry>>,
+    pub(super) session_rules: Arc<HashMap<(IpAddr, [u8; 16]), RuleEntry>>,
+    pub(super) workload_rules: Arc<HashMap<WorkloadKey, RuleEntry>>,
 }
 
 /// Lock-free enforcement state table backed by [`ArcSwap`] for O(1) hot-path reads.
@@ -80,13 +80,13 @@ impl BanTable {
     /// `ip_rules`, `session_rules`, and `workload_rules`. Active `revoked_credentials` are never
     /// evicted by this cap.
     pub fn with_max_entries(allowlist: Vec<IpNet>, max_entries: usize) -> Self {
-        let normalized = allowlist.into_iter().map(canonicalize_net).collect();
+        let normalized: Vec<IpNet> = allowlist.into_iter().map(canonicalize_net).collect();
         let snapshot = BanSnapshot {
-            allowlist: normalized,
-            revoked_credentials: HashMap::new(),
-            ip_rules: HashMap::new(),
-            session_rules: HashMap::new(),
-            workload_rules: HashMap::new(),
+            allowlist: Arc::from(normalized),
+            revoked_credentials: Arc::new(HashMap::new()),
+            ip_rules: Arc::new(HashMap::new()),
+            session_rules: Arc::new(HashMap::new()),
+            workload_rules: Arc::new(HashMap::new()),
         };
         Self {
             state: ArcSwap::from_pointee(snapshot),
@@ -166,11 +166,14 @@ impl BanTable {
 
         let current = self.state.load();
         let mut next = (**current).clone();
+        let mut changed = false;
         if (*applies).is_multiple_of(PRUNE_INTERVAL) {
-            prune_expired(&mut next, now_ms);
+            changed |= prune_expired(&mut next, now_ms);
         }
-        apply_to_snapshot(&mut next, cmd, now_ms, self.max_entries);
-        self.state.store(Arc::new(next));
+        changed |= apply_to_snapshot(&mut next, cmd, now_ms, self.max_entries);
+        if changed {
+            self.state.store(Arc::new(next));
+        }
     }
 }
 
@@ -227,4 +230,67 @@ pub(crate) fn canonicalize_net(net: IpNet) -> IpNet {
 
 fn active_verdict(entry: Option<&RuleEntry>, now_ms: u64) -> Option<BanVerdict> {
     entry.and_then(|rule| rule.is_active(now_ms).then_some(rule.verdict))
+}
+
+#[cfg(test)]
+mod cow_tests {
+    use super::*;
+    use haldir_core::{CanaryId, EnforcementAction};
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn test_cow_clones_only_mutated_map_and_skips_noop_prune() {
+        let table = BanTable::new(Vec::new());
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let sess = ActorKey::Session {
+            ip,
+            fingerprint: [1u8; 16],
+        };
+        let cred = EnforcementCommand::new(
+            EnforcementAction::RevokeCredential {
+                canary_id: CanaryId([2u8; 8]),
+                token_hash: [3u8; 32],
+            },
+            None,
+            1,
+            1_000,
+            60,
+        );
+        table.apply(&cred, 1_000);
+        let sess_cmd = EnforcementCommand::new(
+            EnforcementAction::TarpitIp {
+                actor: sess,
+                ttl_secs: 60,
+            },
+            None,
+            1,
+            1_000,
+            60,
+        );
+        table.apply(&sess_cmd, 1_000);
+        let before = table.state.load_full();
+        let drop_ip = EnforcementCommand::new(
+            EnforcementAction::DropIp { ip, ttl_secs: 10 },
+            None,
+            1,
+            1_000,
+            10,
+        );
+        table.apply(&drop_ip, 1_000);
+        let after = table.state.load_full();
+        assert!(!Arc::ptr_eq(&before.ip_rules, &after.ip_rules));
+        assert!(Arc::ptr_eq(&before.session_rules, &after.session_rules));
+        assert!(Arc::ptr_eq(&before.workload_rules, &after.workload_rules));
+        assert!(Arc::ptr_eq(&before.revoked_credentials, &after.revoked_credentials));
+        assert!(Arc::ptr_eq(&before.allowlist, &after.allowlist));
+
+        let mut no_exp = (*after).clone();
+        assert!(!prune_expired(&mut no_exp, 5_000));
+        assert!(Arc::ptr_eq(&after.ip_rules, &no_exp.ip_rules));
+        let mut with_exp = (*after).clone();
+        assert!(prune_expired(&mut with_exp, 11_000));
+        assert!(!Arc::ptr_eq(&after.ip_rules, &with_exp.ip_rules));
+        assert!(Arc::ptr_eq(&after.session_rules, &with_exp.session_rules));
+        assert!(Arc::ptr_eq(&after.revoked_credentials, &with_exp.revoked_credentials));
+    }
 }

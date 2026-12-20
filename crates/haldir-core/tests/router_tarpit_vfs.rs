@@ -375,13 +375,96 @@ fn test_vfs_builtin_persistence_and_quotas() {
     assert_eq!(restored.read_file("/tmp/work/d.txt"), Some("hello\nworld\n"));
     assert_eq!(restored.read_file("/tmp/work/b.txt"), None);
 
-    // Unknown and complex commands escalate to LLM.
+    // Simple bounded Tier-0 Unix pipelines execute deterministically.
+    let BuiltinResult::Handled(pipe_grep) =
+        vfs.execute_builtin(&mut cwd, "cat /etc/passwd | grep root")
+    else {
+        panic!("simple pipeline should be handled in Tier 0");
+    };
+    assert_eq!(pipe_grep.exit_code, 0);
+    assert!(pipe_grep.stdout.contains("root:x:0:0:root:/root:/bin/bash"));
+
+    let BuiltinResult::Handled(head5) =
+        vfs.execute_builtin(&mut cwd, "cat /srv/app/.env | head -n 5")
+    else {
+        panic!("head pipeline should be handled");
+    };
+    assert_eq!(head5.exit_code, 0);
+    assert!(head5.stdout.contains("CANARY_ENV_SECRET_XYZ"));
+
+    let BuiltinResult::Handled(head2) =
+        vfs.execute_builtin(&mut cwd, "cat /srv/app/.env | head -n 2")
+    else {
+        panic!("head -n 2 pipeline should be handled");
+    };
+    assert_eq!(head2.stdout, "APP_ENV=production\nAPP_PORT=8080\n");
+
+    let BuiltinResult::Handled(tail2) =
+        vfs.execute_builtin(&mut cwd, "cat /srv/app/.env | tail -n 2")
+    else {
+        panic!("tail -n 2 pipeline should be handled");
+    };
+    assert_eq!(tail2.stdout.lines().count(), 2);
+    assert!(tail2.stdout.contains("CANARY_ENV_SECRET_XYZ"));
+
+    let BuiltinResult::Handled(grep_env) =
+        vfs.execute_builtin(&mut cwd, "cat /srv/app/.env | grep SERVICE_API_SECRET")
+    else {
+        panic!("grep pipeline should be handled");
+    };
+    assert_eq!(grep_env.exit_code, 0);
+    assert!(grep_env.stdout.contains("CANARY_ENV_SECRET_XYZ"));
+
+    let BuiltinResult::Handled(wc_env) =
+        vfs.execute_builtin(&mut cwd, "cat /srv/app/.env | wc -l")
+    else {
+        panic!("wc -l pipeline should be handled");
+    };
+    assert_eq!(wc_env.stdout, "4\n");
+
+    let BuiltinResult::Handled(cat_pipe) =
+        vfs.execute_builtin(&mut cwd, "cat /srv/app/.env | cat")
+    else {
+        panic!("cat | cat pipeline should be handled");
+    };
+    assert_eq!(cat_pipe.stdout, head5.stdout);
+
+    let BuiltinResult::Handled(quoted_pipe) =
+        vfs.execute_builtin(&mut cwd, "echo \"a | b\" | grep b")
+    else {
+        panic!("quoted pipe literal should be handled");
+    };
+    assert_eq!(quoted_pipe.stdout, "a | b\n");
+
+    let BuiltinResult::Handled(four_stage) =
+        vfs.execute_builtin(&mut cwd, "cat /srv/app/.env | head -n 4 | tail -n 2 | wc -l")
+    else {
+        panic!("4-stage pipeline should be handled");
+    };
+    assert_eq!(four_stage.stdout, "2\n");
+
+    let BuiltinResult::Handled(standalone_head) =
+        vfs.execute_builtin(&mut cwd, "head -n 1 /srv/app/.env")
+    else {
+        panic!("standalone head should be handled");
+    };
+    assert_eq!(standalone_head.stdout, "APP_ENV=production\n");
+
+    // Unknown and complex commands (>4 stages, ||, unknown stage) escalate to LLM.
     assert_eq!(
         vfs.execute_builtin(&mut cwd, "python3 -c 'print(1)'"),
         BuiltinResult::NeedsLlm
     );
     assert_eq!(
-        vfs.execute_builtin(&mut cwd, "cat /etc/passwd | grep root"),
+        vfs.execute_builtin(&mut cwd, "cat /etc/passwd | jq ."),
+        BuiltinResult::NeedsLlm
+    );
+    assert_eq!(
+        vfs.execute_builtin(&mut cwd, "cat /srv/app/.env | cat | cat | cat | cat"),
+        BuiltinResult::NeedsLlm
+    );
+    assert_eq!(
+        vfs.execute_builtin(&mut cwd, "cat /missing || echo ok"),
         BuiltinResult::NeedsLlm
     );
 

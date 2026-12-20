@@ -148,14 +148,23 @@ impl VirtualFs {
         }
     }
 
-    pub(super) fn cmd_cat(&self, cwd: &str, args: &[String]) -> ShellOutput {
+    pub(super) fn cmd_cat(
+        &self,
+        cwd: &str,
+        args: &[String],
+        stdin: Option<&str>,
+    ) -> ShellOutput {
         if args.is_empty() {
-            return ok_output("");
+            return ok_output(stdin.unwrap_or(""));
         }
         let mut stdout = String::new();
         let mut stderr = String::new();
         let mut exit_code = 0;
         for raw in args {
+            if raw == "-" {
+                stdout.push_str(stdin.unwrap_or(""));
+                continue;
+            }
             let Ok(norm) = normalize_vfs_path(cwd, raw) else {
                 stderr.push_str(&format!("cat: {raw}: No such file or directory\n"));
                 exit_code = 1;

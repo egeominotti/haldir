@@ -4,11 +4,13 @@ mod builtins_basic;
 mod builtins_copy;
 mod builtins_mut;
 mod builtins_search;
+mod builtins_text;
 #[cfg(kani)]
 pub mod kani_proofs;
 mod overlay;
 mod parser;
 mod path;
+mod pipe;
 mod seed;
 mod tree;
 mod types;
@@ -24,6 +26,7 @@ use overlay::{
 };
 use parser::{ok_output, tokenize_command};
 use path::{normalize_vfs_path, path_depth};
+use pipe::split_pipeline;
 use seed::build_ubuntu_base;
 
 /// Copy-on-Write stateful virtual filesystem supporting realistic Ubuntu/Debian deception sessions.
@@ -174,6 +177,13 @@ impl VirtualFs {
             return BuiltinResult::Handled(ok_output(""));
         }
 
+        let Ok(stages) = split_pipeline(trimmed) else {
+            return BuiltinResult::NeedsLlm;
+        };
+        if stages.len() > 1 {
+            return self.execute_pipeline(cwd, &stages);
+        }
+
         let Ok(parsed) = tokenize_command(trimmed) else {
             return BuiltinResult::NeedsLlm;
         };
@@ -185,7 +195,34 @@ impl VirtualFs {
             return BuiltinResult::NeedsLlm;
         }
 
+        if parsed.redirect.is_none()
+            && let Some(out) = self.dispatch_pure_builtin(cwd, cmd, args, None)
+        {
+            return BuiltinResult::Handled(out);
+        }
+
         let out = match cmd.as_str() {
+            "cd" => self.cmd_cd(cwd, args),
+            "echo" => self.cmd_echo(cwd, args, parsed.redirect.as_ref()),
+            "mkdir" => self.cmd_mkdir(cwd, args),
+            "touch" => self.cmd_touch(cwd, args),
+            "rm" => self.cmd_rm(cwd, args),
+            "cp" => self.cmd_cp(cwd, args),
+            "mv" => self.cmd_mv(cwd, args),
+            _ => return BuiltinResult::NeedsLlm,
+        };
+
+        BuiltinResult::Handled(out)
+    }
+
+    pub(super) fn dispatch_pure_builtin(
+        &mut self,
+        cwd: &str,
+        cmd: &str,
+        args: &[String],
+        stdin: Option<&str>,
+    ) -> Option<ShellOutput> {
+        let out = match cmd {
             "pwd" => ok_output(&format!("{cwd}\n")),
             "whoami" => ok_output("deploy\n"),
             "id" => ok_output("uid=1000(deploy) gid=1000(deploy) groups=1000(deploy),27(sudo)\n"),
@@ -201,20 +238,16 @@ deploy      1088  0.0  0.4 184220 34816 ?        Ssl  08:12   0:04 /srv/app/bill
 deploy      2190  0.0  0.0   9216  4096 pts/0    Ss   09:44   0:00 -bash\n\
 deploy      2241  0.0  0.0  11392  3968 pts/0    R+   09:46   0:00 ps aux\n",
             ),
-            "cd" => self.cmd_cd(cwd, args),
             "ls" => self.cmd_ls(cwd, args),
-            "cat" => self.cmd_cat(cwd, args),
-            "echo" => self.cmd_echo(cwd, args, parsed.redirect.as_ref()),
-            "mkdir" => self.cmd_mkdir(cwd, args),
-            "touch" => self.cmd_touch(cwd, args),
-            "rm" => self.cmd_rm(cwd, args),
-            "cp" => self.cmd_cp(cwd, args),
-            "mv" => self.cmd_mv(cwd, args),
-            "grep" => self.cmd_grep(cwd, args),
+            "cat" => self.cmd_cat(cwd, args, stdin),
+            "echo" => self.cmd_echo(cwd, args, None),
+            "grep" => self.cmd_grep(cwd, args, stdin),
             "find" => self.cmd_find(cwd, args),
-            _ => return BuiltinResult::NeedsLlm,
+            "head" => self.cmd_head(cwd, args, stdin),
+            "tail" => self.cmd_tail(cwd, args, stdin),
+            "wc" => self.cmd_wc(cwd, args, stdin),
+            _ => return None,
         };
-
-        BuiltinResult::Handled(out)
+        Some(out)
     }
 }
