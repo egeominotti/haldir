@@ -11,6 +11,8 @@ Follow this order whenever a change alters safety or liveness behavior.
 
 - **Safety, containment, allowlist, XDP, fail-open, canary revocation, passive alphabet**: edit `formal/tla/HaldirSafety.tla` (and `HaldirSafety.cfg` if adding constants/properties).
 - **Bulkheads, LLM concurrency/token budgets, scanner zero-spend, outbox liveness**: edit `formal/tla/HaldirRouter.tla` (and `HaldirRouter.cfg`).
+- **Code-to-model trace refinement**: `formal/tla/HaldirSafetyTrace.{tla,cfg}` refines real Rust execution traces exported by `crates/haldir-sim/examples/export_tla_trace.rs`. Whenever modifying `haldir-core::classifier::evaluate`, `HaldirSafety.tla`, or XDP precedence, run `./scripts/verify-tla.sh` to verify BOTH model state space AND real Rust execution trace refinement (update `export_tla_trace.rs` if new states/transitions are added).
+- **Kernel BTF `LpmTrie` allowlist precedence**: keep `ALLOWLIST_V4`/`ALLOWLIST_V6` checked strictly before `BLOCKLIST_V4`/`BLOCKLIST_V6` in `crates/haldir-ebpf/src/main.rs` (built with automatic BTF via `crates/haldir-ebpf/.cargo/config.toml`).
 - Run TLC before writing Rust code:
   ```bash
   ./scripts/verify-tla.sh
