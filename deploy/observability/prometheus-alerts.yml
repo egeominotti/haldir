@@ -1,0 +1,52 @@
+groups:
+  - name: haldir.rules
+    rules:
+      - alert: HaldirRuntimeDown
+        expr: haldir_runtime_up == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: haldir
+        annotations:
+          summary: "Haldir runtime is down ({{ $labels.instance }})"
+          description: "haldir_runtime_up has been 0 for at least 1 minute on {{ $labels.instance }}. Inline/forward-auth checks may fail open or time out."
+
+      - alert: HaldirInlineFailOpenSpike
+        expr: increase(haldir_inline_fail_open_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+          service: haldir
+        annotations:
+          summary: "Haldir inline/forward-auth fail-open triggered ({{ $labels.instance }})"
+          description: "haldir_inline_fail_open_total increased by {{ $value }} in the last 5m on {{ $labels.instance }}. Check Haldir logs for decision errors or resource pressure."
+
+      - alert: HaldirTarpitBulkheadShedding
+        expr: increase(haldir_tarpit_shed_total[5m]) > 50
+        for: 2m
+        labels:
+          severity: warning
+          service: haldir
+        annotations:
+          summary: "Haldir tarpit bulkhead shedding requests ({{ $labels.instance }})"
+          description: "haldir_tarpit_shed_total increased by {{ $value }} in the last 5m on {{ $labels.instance }}. Tarpit permits are saturated and returning HTTP 429."
+
+      - alert: HaldirPersistBackpressure
+        expr: increase(haldir_persist_dropped_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+          service: haldir
+        annotations:
+          summary: "Haldir async SQLite persistence backpressure ({{ $labels.instance }})"
+          description: "haldir_persist_dropped_total increased by {{ $value }} in the last 5m on {{ $labels.instance }}. In-memory BanTable enforcement remains active, but audit/outbox persistence is saturated."
+
+      - alert: HaldirWafOrExploitTrapBurst
+        expr: (sum(increase(haldir_waf_bridge_alerts_total[5m])) or vector(0)) + (sum(increase(haldir_exploit_traps_total[5m])) or vector(0)) > 10
+        for: 1m
+        labels:
+          severity: warning
+          service: haldir
+        annotations:
+          summary: "Haldir WAF bridge or exploit trap burst detected"
+          description: "Combined WAF bridge alerts and high-confidence exploit traps exceeded 10 in the last 5m (value: {{ $value }}). Inspect Haldir audit logs and BanTable status."
