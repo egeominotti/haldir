@@ -46,6 +46,7 @@ exceptions = []
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 deny = [
     { crate = "ring", use-instead = "aws-lc-rs", reason = "Haldir requires NIST post-quantum aws-lc-rs (X25519MLKEM768); ring is forbidden" },
