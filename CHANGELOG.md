@@ -5,6 +5,17 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-20
+
+### Changed
+
+- **Unified Monochrome Logo-Style Identity (`haldir top`, `scripts/install.sh`, `docs-site/`, `README.md`, `assets/haldir-demo.gif`)**: Aligned the interactive 4-tab `ratatui` SOC TUI, plain-text `--once` dashboard, POSIX installer, GitHub Pages developer docs, concise 69-line README, and demo GIF to Haldir's monochrome `#0d1117` double-box (`╔═══╗` / `┌───┐`) visual identity with semantic status colors reserved for operational states.
+
+### Fixed
+
+- **Real-OS `SIGHUP` E2E Test Stability (`haldir-cli`)**: Allocated child-daemon test ports outside Linux/macOS ephemeral ranges (`24100..31900`) with bounded early-exit retry to eliminate parallel `EADDRINUSE` races.
+- **`Haldir-Bench` Loopback Latency Accuracy (`bench/haldir-bench`)**: Enabled `TCP_NODELAY` (`disable_nagle_algorithm = True`) on the loopback upstream and webhook harnesses to remove Python HTTP/1.1 Delayed-ACK artifacts during benign latency measurement.
+
 ## [0.1.1] - 2026-12-20
 
 ### Added
