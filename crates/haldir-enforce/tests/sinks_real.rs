@@ -230,7 +230,7 @@ async fn test_cloudflare_list_enforcer_auth_body_skip_and_outbox_503_retry() {
         .await
         .expect("enqueue");
 
-    let enforcers: Vec<Arc<dyn Enforcer>> = vec![Arc::clone(&cf)];
+    let enforcers: Vec<Arc<dyn Enforcer>> = vec![Arc::clone(&cf) as Arc<dyn Enforcer>];
     let backoff = BackoffConfig {
         max_attempts: 3,
         initial_backoff_ms: 500,

@@ -18,12 +18,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - artifact: haldir-darwin-arm64
-            os: macos-latest
-            target: aarch64-apple-darwin
-          - artifact: haldir-darwin-x64
-            os: macos-latest
-            target: x86_64-apple-darwin
           - artifact: haldir-linux-x64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
