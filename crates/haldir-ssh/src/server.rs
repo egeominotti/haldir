@@ -1,0 +1,222 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::net::{SocketAddr, TcpListener as StdTcpListener};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use haldir_core::{ActorKey, RouterLimits, RouterState, canonical_ip};
+use haldir_enforce::BanVerdict;
+use russh::server::Config as RusshServerConfig;
+use russh::{MethodKind, MethodSet, SshId};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
+use tracing::{debug, warn};
+
+use crate::config::{
+    SshDeps, SshError, SshServerConfig, build_ssh_preferred, now_unix_ms,
+    register_ssh_env_canaries,
+};
+use crate::handler::HaldirSshHandler;
+use crate::host_key::load_or_generate_host_key;
+use crate::persist::{SshState, is_trusted_peer};
+use crate::proxy_io::{PrefixedIo, read_proxy_v2_preamble};
+use crate::tarpit::serve_slow_banner_tarpit;
+
+const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Stateful post-quantum SSH honeypot and slow-banner tarpit listener.
+pub struct HaldirSshServer {
+    state: Arc<SshState>,
+    russh_config: Arc<RusshServerConfig>,
+    listener: StdTcpListener,
+    local_addr: SocketAddr,
+    proxy_v2_read_timeout: Duration,
+}
+
+impl HaldirSshServer {
+    /// Validates configuration, loads or generates the persistent Ed25519 host key,
+    /// registers SSH `.env`/`README.md` canaries, and binds the TCP listener.
+    pub fn bind(cfg: SshServerConfig, deps: SshDeps) -> Result<Self, SshError> {
+        cfg.policy
+            .validate()
+            .map_err(|err| SshError::InvalidConfig(err.to_string()))?;
+        if cfg.max_sessions == 0 {
+            return Err(SshError::InvalidConfig("max_sessions must be > 0".to_owned()));
+        }
+
+        let host_key = load_or_generate_host_key(Path::new(&cfg.policy.ssh.host_key_path))?;
+
+        let mut canary_engine = (*deps.canary_engine).clone();
+        let env_canaries = register_ssh_env_canaries(&mut canary_engine, &deps.node_secret);
+
+        let methods = MethodSet::from(&[MethodKind::Password, MethodKind::PublicKey][..]);
+        let russh_config = RusshServerConfig {
+            server_id: SshId::Standard(Cow::Owned(cfg.policy.ssh.banner.clone())),
+            methods,
+            auth_rejection_time: cfg.auth_rejection_delay,
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            keys: vec![host_key],
+            preferred: build_ssh_preferred(),
+            inactivity_timeout: Some(Duration::from_secs(cfg.policy.ssh.max_session_duration_secs)),
+            nodelay: true,
+            ..RusshServerConfig::default()
+        };
+
+        let listener = StdTcpListener::bind(&cfg.policy.ssh.listen_addr).map_err(|source| {
+            SshError::Bind {
+                addr: cfg.policy.ssh.listen_addr.clone(),
+                source,
+            }
+        })?;
+        listener.set_nonblocking(true)?;
+        let local_addr = listener.local_addr()?;
+
+        let router_limits = RouterLimits::from(&cfg.policy.router);
+        let state = Arc::new(SshState {
+            session_permits: Arc::new(Semaphore::new(cfg.max_sessions)),
+            tarpit_permits: Arc::new(Semaphore::new(cfg.policy.ssh.ssh_tarpit_permits)),
+            policy: Arc::new(cfg.policy),
+            ban_table: deps.ban_table,
+            canary_engine: Arc::new(canary_engine),
+            env_canaries,
+            store: deps.store,
+            llm: deps.llm,
+            router: Arc::new(Mutex::new(RouterState::new(router_limits))),
+            actors: Arc::new(Mutex::new(HashMap::new())),
+            auth_attempts: Arc::new(Mutex::new(HashMap::new())),
+            tarpit_interval: cfg.tarpit_interval,
+            tarpit_max_lines: cfg.tarpit_max_lines,
+            estimated_llm_tokens: cfg.estimated_llm_tokens,
+        });
+
+        Ok(Self {
+            state,
+            russh_config: Arc::new(russh_config),
+            listener,
+            local_addr,
+            proxy_v2_read_timeout: cfg.proxy_v2_read_timeout,
+        })
+    }
+
+    /// Returns the bound local socket address.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Accepts SSH connections until `shutdown_rx` transitions to `true`.
+    pub async fn serve(self, mut shutdown_rx: watch::Receiver<bool>) -> Result<(), SshError> {
+        let listener = TcpListener::from_std(self.listener)?;
+        let mut conns = JoinSet::new();
+
+        if *shutdown_rx.borrow() {
+            return Ok(());
+        }
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    let (stream, remote_addr) = match accepted {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            warn!(error = %err, "SSH TCP accept error");
+                            continue;
+                        }
+                    };
+                    if let Err(err) = stream.set_nodelay(true) {
+                        debug!(error = %err, "failed to set TCP_NODELAY on SSH socket");
+                    }
+                    let state = Arc::clone(&self.state);
+                    let russh_cfg = Arc::clone(&self.russh_config);
+                    let conn_shutdown = shutdown_rx.clone();
+                    let proxy_timeout = self.proxy_v2_read_timeout;
+                    conns.spawn(async move {
+                        handle_connection(
+                            stream,
+                            remote_addr,
+                            state,
+                            russh_cfg,
+                            proxy_timeout,
+                            conn_shutdown,
+                        )
+                        .await;
+                    });
+                    while conns.try_join_next().is_some() {}
+                }
+            }
+        }
+
+        let _ = tokio::time::timeout(GRACEFUL_DRAIN_TIMEOUT, async {
+            while conns.join_next().await.is_some() {}
+        })
+        .await;
+        conns.abort_all();
+        Ok(())
+    }
+}
+
+async fn handle_connection(
+    mut stream: TcpStream,
+    remote_addr: SocketAddr,
+    state: Arc<SshState>,
+    russh_cfg: Arc<RusshServerConfig>,
+    proxy_v2_timeout: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let tcp_peer = canonical_ip(remote_addr.ip());
+    let (proxy_v2_ip, leftover) =
+        if state.policy.ssh.proxy_protocol_v2 && is_trusted_peer(tcp_peer, &state.policy) {
+            match read_proxy_v2_preamble(&mut stream, proxy_v2_timeout).await {
+                Ok(pair) => pair,
+                Err(reason) => {
+                    metrics::counter!("haldir_ssh_proxy_v2_rejected_total").increment(1);
+                    debug!(peer = %tcp_peer, %reason, "rejected SSH PROXY protocol v2 preamble");
+                    return;
+                }
+            }
+        } else {
+            (None, Vec::new())
+        };
+
+    let client_ip = proxy_v2_ip.map(canonical_ip).unwrap_or(tcp_peer);
+    let actor_key = ActorKey::Ip(client_ip);
+    let io = PrefixedIo::new(leftover, stream);
+
+    let verdict = state.ban_table.check(&actor_key, None, now_unix_ms());
+    if matches!(verdict, BanVerdict::Drop | BanVerdict::Tarpit) {
+        serve_slow_banner_tarpit(io, state, shutdown_rx).await;
+        return;
+    }
+
+    let Ok(_permit) = state.session_permits.clone().try_acquire_owned() else {
+        metrics::counter!("haldir_ssh_sessions_shed_total").increment(1);
+        debug!(peer = %client_ip, "SSH session bulkhead full; shedding connection");
+        return;
+    };
+
+    let handler = HaldirSshHandler::new(actor_key, state.clone());
+    let max_duration = Duration::from_secs(state.policy.ssh.max_session_duration_secs);
+    let session_fut = async {
+        match russh::server::run_stream(russh_cfg, io, handler).await {
+            Ok(session) => {
+                if let Err(err) = session.await {
+                    debug!(peer = %client_ip, error = %err, "SSH session closed with error");
+                }
+            }
+            Err(err) => {
+                debug!(peer = %client_ip, error = %err, "SSH handshake failed");
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = tokio::time::timeout(max_duration, session_fut) => {}
+        _ = shutdown_rx.changed() => {}
+    }
+}

@@ -1,0 +1,30 @@
+[package]
+name = "haldir-ssh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3 = { workspace = true }
+haldir-core = { path = "../haldir-core" }
+haldir-enforce = { path = "../haldir-enforce" }
+haldir-llm = { path = "../haldir-llm" }
+haldir-storage = { path = "../haldir-storage" }
+ipnet = { workspace = true }
+metrics = { workspace = true }
+rand_chacha = { workspace = true }
+russh = { workspace = true, features = ["kex-sntrup"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

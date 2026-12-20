@@ -1,0 +1,21 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+//! Stateful post-quantum `russh 0.66` SSH honeypot, copy-on-write VFS persistence,
+//! canary-driven enforcement, optional `PROXY protocol v2` preamble decoding, and
+//! bulkhead-isolated RFC 4253 slow-banner tarpit.
+
+pub mod config;
+mod handler;
+mod host_key;
+mod persist;
+mod proxy_io;
+mod server;
+mod shell;
+mod shell_parse;
+pub mod tarpit;
+
+pub use config::{
+    SshDeps, SshEnvCanaries, SshError, SshServerConfig, build_ssh_preferred,
+    register_ssh_env_canaries,
+};
+pub use server::HaldirSshServer;
