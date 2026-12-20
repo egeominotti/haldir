@@ -1,3 +1,5 @@
+use std::net::SocketAddr;
+
 use serde::{Deserialize, Serialize};
 
 use super::ConfigError;
@@ -9,6 +11,7 @@ pub struct HttpConfig {
     pub enabled: bool,
     pub listen_addr: String,
     pub admin_listen_addr: String,
+    pub check_listen_addr: Option<String>,
     pub upstream_url: Option<String>,
     pub proxy_protocol_v2: bool,
     pub inline_proxy_permits: usize,
@@ -27,6 +30,7 @@ impl Default for HttpConfig {
             enabled: true,
             listen_addr: "0.0.0.0:8080".to_owned(),
             admin_listen_addr: "127.0.0.1:9090".to_owned(),
+            check_listen_addr: None,
             upstream_url: None,
             proxy_protocol_v2: false,
             inline_proxy_permits: 1024,
@@ -54,6 +58,27 @@ impl HttpConfig {
                 field: "http.admin_listen_addr",
                 reason: "must not be empty",
             });
+        }
+        if let Some(check_addr) = &self.check_listen_addr {
+            let trimmed = check_addr.trim();
+            if trimmed.is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: "http.check_listen_addr",
+                    reason: "must not be empty when set",
+                });
+            }
+            if addrs_conflict(trimmed, &self.admin_listen_addr) {
+                return Err(ConfigError::InvalidValue {
+                    field: "http.check_listen_addr",
+                    reason: "must differ from http.admin_listen_addr",
+                });
+            }
+            if addrs_conflict(trimmed, &self.listen_addr) {
+                return Err(ConfigError::InvalidValue {
+                    field: "http.check_listen_addr",
+                    reason: "must differ from http.listen_addr",
+                });
+            }
         }
         if let Some(url) = &self.upstream_url
             && url.trim().is_empty()
@@ -87,13 +112,45 @@ impl HttpConfig {
                 reason: "must be > 0",
             });
         }
-        if self.tls_cert_path.is_some() || self.tls_key_path.is_some() {
-            return Err(ConfigError::InvalidValue {
-                field: "http.tls_cert_path",
-                reason: "native HTTP TLS is not implemented in v1; terminate TLS 1.3 (X25519MLKEM768) at the upstream reverse proxy (see deploy/proxies/) and omit tls_cert_path/tls_key_path",
-            });
+        match (&self.tls_cert_path, &self.tls_key_path) {
+            (Some(cert), Some(key)) => {
+                if cert.trim().is_empty() {
+                    return Err(ConfigError::InvalidValue {
+                        field: "http.tls_cert_path",
+                        reason: "must not be empty when set",
+                    });
+                }
+                if key.trim().is_empty() {
+                    return Err(ConfigError::InvalidValue {
+                        field: "http.tls_key_path",
+                        reason: "must not be empty when set",
+                    });
+                }
+            }
+            (Some(_), None) => {
+                return Err(ConfigError::InvalidValue {
+                    field: "http.tls_key_path",
+                    reason: "must be set when http.tls_cert_path is configured",
+                });
+            }
+            (None, Some(_)) => {
+                return Err(ConfigError::InvalidValue {
+                    field: "http.tls_cert_path",
+                    reason: "must be set when http.tls_key_path is configured",
+                });
+            }
+            (None, None) => {}
         }
         Ok(())
+    }
+}
+
+fn addrs_conflict(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    match (a.parse::<SocketAddr>(), b.parse::<SocketAddr>()) {
+        (Ok(sa), Ok(sb)) => sa.port() != 0 && sb.port() != 0 && sa == sb,
+        _ => a == b,
     }
 }
 

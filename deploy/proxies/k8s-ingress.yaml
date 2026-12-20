@@ -9,7 +9,7 @@ metadata:
   name: protected-app
   namespace: production
   annotations:
-    nginx.ingress.kubernetes.io/auth-url: "http://haldir-admin.haldir.svc.cluster.local:9090/_haldir/check"
+    nginx.ingress.kubernetes.io/auth-url: "http://haldir-check.haldir.svc.cluster.local:9091/_haldir/check"
     nginx.ingress.kubernetes.io/auth-method: "GET"
     nginx.ingress.kubernetes.io/auth-response-headers: "X-Haldir-Decision,X-Haldir-Action"
     nginx.ingress.kubernetes.io/auth-snippet: |
@@ -25,14 +25,19 @@ metadata:
       auth_request_set $haldir_action $upstream_http_x_haldir_action;
       proxy_buffering off;
       proxy_intercept_errors off;
-      error_page 403 = @haldir_tarpit_or_block;
+      error_page 403 = @haldir_denied;
     nginx.ingress.kubernetes.io/server-snippet: |
-      location @haldir_tarpit_or_block {
-        if ($haldir_action = "tarpit") {
-          proxy_pass http://haldir-tarpit.haldir.svc.cluster.local:8080;
-          break;
+      location @haldir_denied {
+        if ($haldir_action != "tarpit") {
+          return 403 "Forbidden\n";
         }
-        return 403 "Forbidden\n";
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_buffering off;
+        proxy_pass http://haldir-tarpit.haldir.svc.cluster.local:8080;
       }
 spec:
   ingressClassName: nginx

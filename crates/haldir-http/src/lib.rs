@@ -17,6 +17,7 @@ mod proxy_io;
 pub mod standalone;
 pub mod state;
 pub mod tarpit_stream;
+mod tls;
 mod vlm_svg;
 pub mod vlm_traps;
 

@@ -47,7 +47,7 @@ clap = "4.6"
 tracing = "0.1"
 metrics = "0.25"
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
-rustls = "0.23"
+rustls = { version = "0.23", default-features = false }
 arc-swap = "1.9"
 ipnet = "2.11"
 base64 = "0.22"

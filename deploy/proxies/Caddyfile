@@ -1,12 +1,13 @@
 # Haldir universal forward_auth integration for Caddy 2.x
 # Assumes:
 #   - Real upstream app listens on 127.0.0.1:3000
-#   - Haldir admin/sidecar listener (/_haldir/check) listens on 127.0.0.1:9090
+#   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
+#   - Haldir control-plane admin listener (/metrics, /_haldir/ingest/canary-trip) stays on 127.0.0.1:9090
 #   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
 
 example.internal {
 	handle {
-		forward_auth 127.0.0.1:9090 {
+		forward_auth 127.0.0.1:9091 {
 			uri /_haldir/check
 			copy_headers X-Haldir-Decision X-Haldir-Action
 			header_up X-Forwarded-Uri {uri}

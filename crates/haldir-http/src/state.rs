@@ -11,6 +11,7 @@ use thiserror::Error;
 use tokio::sync::{Semaphore, mpsc};
 
 const DEFAULT_PROXY_V2_TIMEOUT_MS: u64 = 250;
+const DEFAULT_TLS_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_HEADER_READ_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_PERSIST_PERMITS: usize = 256;
 const DEFAULT_TARPIT_CHUNK_DELAY_MS: u64 = 250;
@@ -42,6 +43,8 @@ pub enum HttpError {
     Io(#[from] std::io::Error),
     #[error("failed to build upstream HTTP client: {0}")]
     ClientBuild(String),
+    #[error("invalid TLS server configuration: {0}")]
+    TlsConfig(String),
 }
 
 /// Runtime tuning and policy configuration for [`HaldirHttpServer`](crate::HaldirHttpServer).
@@ -49,6 +52,7 @@ pub enum HttpError {
 pub struct HttpServerConfig {
     pub policy: HaldirConfig,
     pub proxy_v2_read_timeout: Duration,
+    pub tls_handshake_timeout: Duration,
     pub header_read_timeout: Duration,
     pub max_connections: Option<usize>,
     pub persist_permits: usize,
@@ -63,6 +67,7 @@ impl HttpServerConfig {
         Self {
             policy,
             proxy_v2_read_timeout: Duration::from_millis(DEFAULT_PROXY_V2_TIMEOUT_MS),
+            tls_handshake_timeout: Duration::from_secs(DEFAULT_TLS_HANDSHAKE_TIMEOUT_SECS),
             header_read_timeout: Duration::from_secs(DEFAULT_HEADER_READ_TIMEOUT_SECS),
             max_connections: None,
             persist_permits: DEFAULT_PERSIST_PERMITS,

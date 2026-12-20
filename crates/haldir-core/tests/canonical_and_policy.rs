@@ -294,19 +294,61 @@ log_level = "info"
 }
 
 #[test]
-fn test_policy_rejects_unimplemented_native_http_tls_paths() {
-    for toml in [
+fn test_policy_validates_native_http_tls_and_check_listen_addr() {
+    for invalid in [
         "[http]\ntls_cert_path = \"/etc/haldir/tls.crt\"\n",
         "[http]\ntls_key_path = \"/etc/haldir/tls.key\"\n",
-        "[http]\ntls_cert_path = \"/etc/haldir/tls.crt\"\ntls_key_path = \"/etc/haldir/tls.key\"\n",
+        "[http]\ntls_cert_path = \"\"\ntls_key_path = \"/etc/haldir/tls.key\"\n",
+        "[http]\ntls_cert_path = \"/etc/haldir/tls.crt\"\ntls_key_path = \"   \"\n",
     ] {
-        let err = HaldirConfig::from_toml(toml)
-            .expect_err("native HTTP TLS paths must fail closed in v1");
         assert!(
-            err.to_string().contains("reverse proxy"),
-            "unexpected error for {toml:?}: {err}"
+            HaldirConfig::from_toml(invalid).is_err(),
+            "incomplete or empty native HTTP TLS paths must fail closed: {invalid:?}"
         );
     }
+
+    let tls_ok = HaldirConfig::from_toml(
+        "[http]\ntls_cert_path = \"/etc/haldir/tls.crt\"\ntls_key_path = \"/etc/haldir/tls.key\"\n",
+    )
+    .expect("both non-empty TLS paths must validate");
+    assert_eq!(
+        tls_ok.http.tls_cert_path.as_deref(),
+        Some("/etc/haldir/tls.crt")
+    );
+    assert_eq!(
+        tls_ok.http.tls_key_path.as_deref(),
+        Some("/etc/haldir/tls.key")
+    );
+
+    for bad_check in [
+        "[http]\ncheck_listen_addr = \"\"\n",
+        "[http]\ncheck_listen_addr = \"   \"\n",
+        "[http]\nadmin_listen_addr = \"127.0.0.1:9090\"\ncheck_listen_addr = \"127.0.0.1:9090\"\n",
+        "[http]\nlisten_addr = \"127.0.0.1:8080\"\ncheck_listen_addr = \"127.0.0.1:8080\"\n",
+    ] {
+        assert!(
+            HaldirConfig::from_toml(bad_check).is_err(),
+            "invalid check_listen_addr must fail closed: {bad_check:?}"
+        );
+    }
+
+    let split_ok = HaldirConfig::from_toml(
+        "[http]\nadmin_listen_addr = \"127.0.0.1:9090\"\ncheck_listen_addr = \"127.0.0.1:9091\"\n",
+    )
+    .expect("distinct check_listen_addr must validate");
+    assert_eq!(
+        split_ok.http.check_listen_addr.as_deref(),
+        Some("127.0.0.1:9091")
+    );
+
+    let eph_ok = HaldirConfig::from_toml(
+        "[http]\nlisten_addr = \"127.0.0.1:0\"\nadmin_listen_addr = \"127.0.0.1:0\"\ncheck_listen_addr = \"127.0.0.1:0\"\n",
+    )
+    .expect("ephemeral port 0 addresses must not conflict");
+    assert_eq!(
+        eph_ok.http.check_listen_addr.as_deref(),
+        Some("127.0.0.1:0")
+    );
 }
 
 #[test]

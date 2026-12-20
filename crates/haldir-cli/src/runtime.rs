@@ -43,6 +43,7 @@ impl Default for RuntimeOptions {
 pub struct HaldirRuntime {
     http_addr: Option<SocketAddr>,
     admin_addr: Option<SocketAddr>,
+    check_addr: Option<SocketAddr>,
     ssh_addr: Option<SocketAddr>,
     store: SqliteStore,
     ban_table: Arc<BanTable>,
@@ -152,6 +153,7 @@ impl HaldirRuntime {
         let mut tasks = Vec::new();
         let http_addr = http_server.as_ref().map(HaldirHttpServer::local_addr);
         let admin_addr = http_server.as_ref().map(HaldirHttpServer::admin_addr);
+        let check_addr = http_server.as_ref().and_then(HaldirHttpServer::check_addr);
         let ssh_addr = ssh_server.as_ref().map(HaldirSshServer::local_addr);
 
         if let Some(server) = http_server {
@@ -185,6 +187,7 @@ impl HaldirRuntime {
             rehydrated_enforcements = rehydrated_count,
             ?http_addr,
             ?admin_addr,
+            ?check_addr,
             ?ssh_addr,
             "haldir runtime started"
         );
@@ -192,6 +195,7 @@ impl HaldirRuntime {
         Ok(Self {
             http_addr,
             admin_addr,
+            check_addr,
             ssh_addr,
             store,
             ban_table,
@@ -209,6 +213,10 @@ impl HaldirRuntime {
 
     pub fn admin_addr(&self) -> Option<SocketAddr> {
         self.admin_addr
+    }
+
+    pub fn check_addr(&self) -> Option<SocketAddr> {
+        self.check_addr
     }
 
     pub fn ssh_addr(&self) -> Option<SocketAddr> {

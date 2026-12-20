@@ -158,7 +158,10 @@ blocked_ai_sink = "tarpit"
 [http]
 enabled = true
 listen_addr = "127.0.0.1:8080"
+# Control-plane admin listener (/metrics, /_haldir/ingest/canary-trip).
 admin_listen_addr = "127.0.0.1:9090"
+# Isolated data-plane forward-auth listener (/_haldir/check only).
+check_listen_addr = "127.0.0.1:9091"
 proxy_protocol_v2 = false
 inline_proxy_permits = 1024
 tarpit_permits = 256

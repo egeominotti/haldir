@@ -12,8 +12,10 @@ services:
     tmpfs:
       - "/tmp:rw,noexec,nosuid,size=16m"
     ports:
-      # Admin / forward-auth (/_haldir/check) / metrics stay strictly loopback-only on the host.
+      # Control-plane admin (/metrics, /_haldir/ingest/canary-trip) stays strictly loopback-only.
       - "127.0.0.1:9090:9090"
+      # Isolated data-plane forward-auth (/_haldir/check ONLY) stays strictly loopback-only on the host.
+      - "127.0.0.1:9091:9091"
       # Public HTTP/API/MCP deception & tarpit listener.
       - "8080:8080"
       # Stateful SSH deception & slow-tarpit listener.
@@ -23,8 +25,9 @@ services:
     #   2. Ensure ./haldir-data is owned by 65532:65532 (e.g. `chown -R 65532:65532 ./haldir-data`).
     #   3. In ./haldir.toml, point storage/ssh/audit paths to /var/lib/haldir/... and bind
     #      http.listen_addr = "0.0.0.0:8080", http.admin_listen_addr = "0.0.0.0:9090",
-    #      ssh.listen_addr = "0.0.0.0:2222" so Docker bridge publishing works.
-    #      The host mapping "127.0.0.1:9090:9090" keeps admin loopback-only on the host.
+    #      http.check_listen_addr = "0.0.0.0:9091", ssh.listen_addr = "0.0.0.0:2222"
+    #      so Docker bridge publishing works. The host mappings "127.0.0.1:9090:9090" and
+    #      "127.0.0.1:9091:9091" keep both admin and check loopback-only on the host.
     volumes:
       - "./haldir.toml:/etc/haldir/haldir.toml:ro"
       - "./haldir-data:/var/lib/haldir"

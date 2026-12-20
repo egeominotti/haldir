@@ -12,6 +12,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
+use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 use tracing::{debug, warn};
 
@@ -25,6 +26,7 @@ const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) struct AcceptOptions {
     pub(crate) proxy_v2_enabled: bool,
     pub(crate) proxy_v2_timeout: Duration,
+    pub(crate) tls_handshake_timeout: Duration,
     pub(crate) header_read_timeout: Duration,
     pub(crate) max_connections: usize,
 }
@@ -33,6 +35,7 @@ pub(crate) async fn accept_loop(
     listener: TcpListener,
     router: Router,
     state: HttpState,
+    tls_acceptor: Option<TlsAcceptor>,
     opts: AcceptOptions,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), HttpError> {
@@ -68,6 +71,7 @@ pub(crate) async fn accept_loop(
                 }
                 let router_clone = router.clone();
                 let state_clone = state.clone();
+                let tls_clone = tls_acceptor.clone();
                 conns.spawn(async move {
                     let _conn_permit = conn_permit;
                     handle_connection(
@@ -75,6 +79,7 @@ pub(crate) async fn accept_loop(
                         remote_addr,
                         router_clone,
                         state_clone,
+                        tls_clone,
                         opts,
                     )
                     .await;
@@ -96,6 +101,7 @@ async fn handle_connection(
     remote_addr: SocketAddr,
     router: Router,
     state: HttpState,
+    tls_acceptor: Option<TlsAcceptor>,
     opts: AcceptOptions,
 ) {
     let tcp_peer = canonical_ip(remote_addr.ip());
@@ -116,7 +122,50 @@ async fn handle_connection(
         tcp_peer,
         proxy_v2_ip,
     };
-    let io = TokioIo::new(PrefixedIo::new(leftover, stream));
+    let io = PrefixedIo::new(leftover, stream);
+    if let Some(acceptor) = tls_acceptor {
+        let tls_stream = match tokio::time::timeout(opts.tls_handshake_timeout, acceptor.accept(io)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => {
+                metrics::counter!("haldir_http_tls_handshake_errors_total").increment(1);
+                debug!(peer = %tcp_peer, error = %err, "TLS 1.3 handshake failed");
+                return;
+            }
+            Err(_) => {
+                metrics::counter!("haldir_http_tls_handshake_errors_total").increment(1);
+                debug!(peer = %tcp_peer, "TLS 1.3 handshake timed out");
+                return;
+            }
+        };
+        serve_http1(
+            TokioIo::new(tls_stream),
+            tcp_peer,
+            peer_info,
+            router,
+            opts.header_read_timeout,
+        )
+        .await;
+    } else {
+        serve_http1(
+            TokioIo::new(io),
+            tcp_peer,
+            peer_info,
+            router,
+            opts.header_read_timeout,
+        )
+        .await;
+    }
+}
+
+async fn serve_http1<I>(
+    io: I,
+    tcp_peer: std::net::IpAddr,
+    peer_info: PeerInfo,
+    router: Router,
+    header_read_timeout: Duration,
+) where
+    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
     let svc = service_fn(move |mut req: hyper::Request<Incoming>| {
         let app = router.clone();
         req.extensions_mut().insert(peer_info);
@@ -126,7 +175,7 @@ async fn handle_connection(
 
     if let Err(err) = http1::Builder::new()
         .timer(TokioTimer::new())
-        .header_read_timeout(opts.header_read_timeout)
+        .header_read_timeout(header_read_timeout)
         .keep_alive(true)
         .serve_connection(io, svc)
         .await
