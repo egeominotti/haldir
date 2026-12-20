@@ -6,8 +6,8 @@ use thiserror::Error;
 /// Maximum accepted raw HTTP path length in bytes.
 pub const MAX_PATH_BYTES: usize = 4096;
 
-/// Maximum number of iterative percent-decoding passes to defeat double-encoding evasion.
-pub const MAX_DECODE_PASSES: usize = 3;
+/// Maximum number of iterative percent-decoding passes to defeat nested encoding evasion.
+pub const MAX_DECODE_PASSES: usize = 5;
 
 /// A canonicalized, rooted HTTP path guaranteed to contain no null bytes,
 /// no duplicate slashes, and no `.` or `..` path segments.

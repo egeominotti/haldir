@@ -64,6 +64,18 @@ fn test_normalize_path_double_encoded_traversal() {
             .as_str(),
         "/etc/passwd"
     );
+    assert_eq!(
+        normalize_path("/%2525252e%2525252e/.env")
+            .unwrap()
+            .as_str(),
+        "/.env"
+    );
+    assert_eq!(
+        normalize_path("/%2525252e%2525252e/%2525252f/etc/passwd")
+            .unwrap()
+            .as_str(),
+        "/etc/passwd"
+    );
 }
 
 #[test]
@@ -200,6 +212,20 @@ fn test_resolve_client_ip_ignores_spoofed_xff_from_untrusted_peer() {
     // while remaining sensitive to header order (case-insensitive), User-Agent, and JA4.
     let fp_a = compute_http_fingerprint("GET", &["Host", "User-Agent"], Some("bot/1"), Some("ja4a"));
     let fp_post = compute_http_fingerprint("POST", &["Host", "User-Agent"], Some("bot/1"), Some("ja4a"));
+    let fp_post_json = compute_http_fingerprint(
+        "POST",
+        &[
+            "Host",
+            "Content-Type",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Expect",
+            "Content-Encoding",
+            "User-Agent",
+        ],
+        Some("bot/1"),
+        Some("ja4a"),
+    );
     let fp_b = compute_http_fingerprint("GET", &["User-Agent", "Host"], Some("bot/1"), Some("ja4a"));
     let fp_a_repeat =
         compute_http_fingerprint("get", &["host", "user-agent"], Some("bot/1"), Some("ja4a"));
@@ -221,6 +247,7 @@ fn test_resolve_client_ip_ignores_spoofed_xff_from_untrusted_peer() {
     );
     assert_eq!(fp_a, fp_a_repeat);
     assert_eq!(fp_a, fp_post);
+    assert_eq!(fp_a, fp_post_json);
     assert_eq!(fp_long_header, fp_long_header_lower);
     assert_ne!(fp_a, fp_b);
     assert_ne!(fp_a, fp_diff_ua);
