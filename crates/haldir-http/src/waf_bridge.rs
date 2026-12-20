@@ -161,22 +161,11 @@ pub(crate) fn register_exploit_trap_aws_canaries(
     }
 }
 
-/// Evaluates opt-in high-confidence exploit traps for non-allowlisted inline proxy traffic.
-///
-/// On hit, trips a `SemanticNonce` observation (routing follow-up requests into the tarpit
-/// maze in non-shadow mode) and returns a passive-sanitized `200 OK` decoy containing a live
-/// stateless `CanaryKind::BearerToken` plus a realistic AWS `AKIA` keypair.
-pub(crate) fn maybe_handle_exploit_trap(
-    state: &HttpState,
-    ctx: &RequestContext,
-    uri: &Uri,
+/// Scans `raw_uri` and allowlisted exploit-vector request headers for high-confidence exploit probes.
+pub(crate) fn detect_exploit_in_headers(
+    raw_uri: &str,
     headers: &HeaderMap,
-) -> Option<Response> {
-    let policy = state.policy();
-    if !policy.http.exploit_traps || policy.is_allowlisted(ctx.client_ip) {
-        return None;
-    }
-
+) -> Option<ExploitTrapKind> {
     let mut hdrs: [(&str, &str); 12] = [("", ""); 12];
     let mut count = 0usize;
     for name in &TRAP_HEADERS {
@@ -189,29 +178,26 @@ pub(crate) fn maybe_handle_exploit_trap(
             }
         }
     }
+    detect_high_confidence_exploit(raw_uri, hdrs.get(..count)?)
+}
 
-    let raw_uri = uri.path_and_query().map_or_else(|| uri.path(), |pq| pq.as_str());
-    let kind = detect_high_confidence_exploit(raw_uri, hdrs.get(..count)?)?;
+/// Records the exploit-trap metric and builds the deterministic `SemanticNonce` canary match.
+pub(crate) fn exploit_trap_canary_match(state: &HttpState, kind: ExploitTrapKind) -> CanaryMatch {
     let trap_tag = kind.as_str();
     metrics::counter!("haldir_exploit_traps_total", "kind" => trap_tag).increment(1);
-
     let sem_id = deterministic_canary_id(&state.node_secret, "exploit-trap-sem", trap_tag);
-    let canary_match = CanaryMatch {
+    CanaryMatch {
         canary_id: sem_id,
         kind: CanaryKind::SemanticNonce,
         token_hash: sha256_bytes(format!("exploit:{trap_tag}").as_bytes()),
         source: format!("exploit_trap:{trap_tag}"),
-    };
-    let _ = evaluate_and_apply(
-        state,
-        ctx.actor_key.clone(),
-        Observation::CanaryTripped(canary_match.clone()),
-        Some(canary_match),
-    );
-    if policy.shadow_mode {
-        return None;
     }
+}
 
+/// Renders a passive-sanitized `200 OK` exploit decoy seeded with live `AKIA` and `BearerToken` canaries.
+pub(crate) fn render_exploit_decoy_response(state: &HttpState, kind: ExploitTrapKind) -> Response {
+    let policy = state.policy();
+    let trap_tag = kind.as_str();
     let engine = state.canary_engine();
     let aws_id = deterministic_canary_id(&state.node_secret, "exploit-trap-aws", trap_tag);
     let aws = engine.mint_aws_keypair(aws_id);
@@ -225,7 +211,33 @@ pub(crate) fn maybe_handle_exploit_trap(
     let decoy = render_exploit_decoy(
         kind, &aws.token, aws_secret, &bearer, &policy.http.allowed_origin,
     );
-    Some((StatusCode::OK, [(CONTENT_TYPE, HeaderValue::from_static(decoy.content_type))], decoy.body.as_str().to_owned()).into_response())
+    (StatusCode::OK, [(CONTENT_TYPE, HeaderValue::from_static(decoy.content_type))], decoy.body.as_str().to_owned()).into_response()
+}
+
+/// Evaluates opt-in high-confidence exploit traps for non-allowlisted inline or standalone traffic.
+pub(crate) fn maybe_handle_exploit_trap(
+    state: &HttpState,
+    ctx: &RequestContext,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    let policy = state.policy();
+    if !policy.http.exploit_traps || policy.is_allowlisted(ctx.client_ip) {
+        return None;
+    }
+    let raw_uri = uri.path_and_query().map_or_else(|| uri.path(), |pq| pq.as_str());
+    let kind = detect_exploit_in_headers(raw_uri, headers)?;
+    let canary_match = exploit_trap_canary_match(state, kind);
+    let _ = evaluate_and_apply(
+        state,
+        ctx.actor_key.clone(),
+        Observation::CanaryTripped(canary_match.clone()),
+        Some(canary_match),
+    );
+    if policy.shadow_mode {
+        return None;
+    }
+    Some(render_exploit_decoy_response(state, kind))
 }
 
 fn classify_waf_action(

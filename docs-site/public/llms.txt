@@ -5,7 +5,7 @@
 - Website: https://egeominotti.github.io/haldir/
 - Repository: https://github.com/egeominotti/haldir
 - License: Apache-2.0
-- Latest Release: v0.1.3 (static Linux x64 / ARM64 musl default & glibc)
+- Latest Release: v0.1.4 (static Linux x64 / ARM64 musl default & glibc)
 
 ## Key Verified Metrics
 

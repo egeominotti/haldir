@@ -632,6 +632,12 @@ touch "${DETECT_WP_HTML}/var/www/html/wp-config.php"
 wp_html_json="$(HALDIR_DETECT_ROOT="${DETECT_WP_HTML}" "${INSTALL_SH}" --dry-run --profile auto --version 0.1.0 --json)"
 assert_json_payload "profile auto wp html" "${wp_html_json}" "profile=wordpress"
 
+DETECT_WP_HTML_NESTED="${TMP_ROOT}/detect-wp-html-nested"
+mkdir -p "${DETECT_WP_HTML_NESTED}/var/www/html/wordpress"
+touch "${DETECT_WP_HTML_NESTED}/var/www/html/wordpress/wp-config.php"
+wp_html_nested_json="$(HALDIR_DETECT_ROOT="${DETECT_WP_HTML_NESTED}" "${INSTALL_SH}" --dry-run --profile auto --version 0.1.0 --json)"
+assert_json_payload "profile auto wp /var/www/html/*" "${wp_html_nested_json}" "profile=wordpress"
+
 DETECT_WP_SITE="${TMP_ROOT}/detect-wp-site"
 mkdir -p "${DETECT_WP_SITE}/var/www/blog"
 touch "${DETECT_WP_SITE}/var/www/blog/wp-config.php"
@@ -679,7 +685,7 @@ if printf '%s\n' "${nginx_snip}" | grep -qF '$http_x_haldir_action'; then
 fi
 
 caddy_snip="$("${INSTALL_SH}" --print-proxy caddy)"
-for token in 'forward_auth 127.0.0.1:9091' 'uri /_haldir/check' '@tarpit' 'flush_interval -1' '127.0.0.1:8080' '@blocked' '403'; do
+for token in '@haldir_check' 'forward_auth @haldir_check 127.0.0.1:9091' 'uri /_haldir/check' 'X-Original-URI {uri}' '{client_ip}' '@tarpit' 'flush_interval -1' '127.0.0.1:8080' '@blocked' '403'; do
     printf '%s\n' "${caddy_snip}" | grep -qF -- "${token}" || fail "--print-proxy caddy missing '${token}'"
 done
 

@@ -398,6 +398,7 @@ resolve_profile() {
     detect_root="${HALDIR_DETECT_ROOT:-}"
     for wp_cfg in \
         "${detect_root}/var/www/html/wp-config.php" \
+        "${detect_root}/var/www/html"/*/wp-config.php \
         "${detect_root}/var/www"/*/wp-config.php \
         "${detect_root}/srv"/*/wp-config.php
     do
@@ -577,26 +578,33 @@ EOF
         caddy)
             cat <<'EOF'
 # Haldir universal forward_auth integration for Caddy 2.x
+# Uses {client_ip} so Caddy honors trusted_proxies (e.g. Cloudflare / LB headers)
+# and skips static assets to keep check overhead near zero.
 # Assumes:
 #   - Real upstream app listens on 127.0.0.1:3000
 #   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
 #   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
 
 example.internal {
+	@haldir_check {
+		not path *.css *.js *.mjs *.map *.png *.jpg *.jpeg *.gif *.webp *.svg *.ico *.woff *.woff2 *.ttf *.eot *.avif
+	}
 	handle {
-		forward_auth 127.0.0.1:9091 {
+		forward_auth @haldir_check 127.0.0.1:9091 {
 			uri /_haldir/check
 			copy_headers X-Haldir-Decision X-Haldir-Action
+			header_up X-Original-URI {uri}
 			header_up X-Forwarded-Uri {uri}
 			header_up X-Forwarded-Method {method}
 			header_up X-Forwarded-Host {host}
-			header_up X-Real-IP {remote_host}
+			header_up X-Real-IP {client_ip}
+			header_up X-Forwarded-For {client_ip}
 			@tarpit header X-Haldir-Action tarpit
 			handle_response @tarpit {
 				reverse_proxy 127.0.0.1:8080 {
 					flush_interval -1
-					header_up X-Real-IP {remote_host}
-					header_up X-Forwarded-For {remote_host}
+					header_up X-Real-IP {client_ip}
+					header_up X-Forwarded-For {client_ip}
 				}
 			}
 			@blocked header X-Haldir-Decision block

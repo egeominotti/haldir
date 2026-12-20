@@ -20,9 +20,12 @@ use crate::mcp::{
     handle_legacy_messages, handle_legacy_sse, handle_mcp_delete, handle_mcp_get, handle_mcp_post,
 };
 use crate::persist::{deterministic_canary_id, evaluate_and_apply, now_unix_ms};
-use crate::state::{HttpState, PeerInfo};
+use crate::state::{HttpState, PeerInfo, RequestContext};
 use crate::tarpit_stream::serve_tarpit_node;
 use crate::vlm_traps::{handle_verify_get, handle_verify_post};
+use crate::waf_bridge::{
+    detect_exploit_in_headers, maybe_handle_exploit_trap, render_exploit_decoy_response,
+};
 
 /// Builds the standalone decoy HTTP/OpenAPI/MCP/VLM router (also used as tarpit target in `forward_auth` mode).
 pub(crate) fn build_standalone_router(state: HttpState) -> Router {
@@ -48,7 +51,36 @@ pub(crate) fn build_standalone_router(state: HttpState) -> Router {
         .with_state(state)
 }
 
-async fn handle_root(State(state): State<HttpState>) -> Response {
+async fn handle_root(
+    State(state): State<HttpState>,
+    peer_ext: Option<Extension<PeerInfo>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let ctx = resolve_request_context(resolve_peer(peer_ext), method.as_str(), &headers, &state);
+    let cred_hash = extract_credential_hash(&headers);
+    let now_ms = now_unix_ms();
+
+    match state.ban_table.check(&ctx.actor_key, cred_hash, now_ms) {
+        BanVerdict::Drop => return (StatusCode::FORBIDDEN, "forbidden").into_response(),
+        BanVerdict::Tarpit => {
+            if let Some(resp) = maybe_render_tarpitted_exploit_decoy(&state, &ctx, &uri, &headers) {
+                return resp;
+            }
+            let Ok(canonical) = normalize_path("/") else {
+                return (StatusCode::FORBIDDEN, "forbidden").into_response();
+            };
+            let session_id = resolve_fingerprint_hex(&ctx, method.as_str(), &headers, &state);
+            return serve_tarpit_node(&state, &session_id, &canonical, accepts_json(&headers));
+        }
+        BanVerdict::Allow => {
+            if let Some(resp) = maybe_handle_exploit_trap(&state, &ctx, &uri, &headers) {
+                return resp;
+            }
+        }
+    }
+
     let sem_id = deterministic_canary_id(&state.node_secret, "standalone-root", "semantic");
     let sem_token = state.canary_engine().mint_stateless(
         CanaryKind::SemanticNonce,
@@ -140,26 +172,21 @@ fn serve_standalone_discovery(
     headers: &HeaderMap,
     surface: DiscoverySurface,
 ) -> Response {
-    let peer = peer_ext.map(|e| e.0).unwrap_or(PeerInfo {
-        tcp_peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        proxy_v2_ip: None,
-    });
-    let ctx = resolve_request_context(peer, method.as_str(), headers, state);
+    let ctx = resolve_request_context(resolve_peer(peer_ext), method.as_str(), headers, state);
     let cred_hash = extract_credential_hash(headers);
     let now_ms = now_unix_ms();
 
     match state.ban_table.check(&ctx.actor_key, cred_hash, now_ms) {
         BanVerdict::Drop => (StatusCode::FORBIDDEN, "forbidden").into_response(),
         BanVerdict::Tarpit => {
+            if let Some(resp) = maybe_render_tarpitted_exploit_decoy(state, &ctx, uri, headers) {
+                return resp;
+            }
             let Ok(canonical) = normalize_path(uri.path()).or_else(|_| normalize_path("/")) else {
                 return (StatusCode::FORBIDDEN, "forbidden").into_response();
             };
-            let accept_json = headers
-                .get("accept")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|s| s.contains("application/json"));
             let session_id = resolve_fingerprint_hex(&ctx, method.as_str(), headers, state);
-            serve_tarpit_node(state, &session_id, &canonical, accept_json)
+            serve_tarpit_node(state, &session_id, &canonical, accepts_json(headers))
         }
         BanVerdict::Allow => build_synthetic_discovery_response(state, surface),
     }
@@ -172,11 +199,7 @@ async fn handle_standalone_fallback(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    let peer = peer_ext.map(|e| e.0).unwrap_or(PeerInfo {
-        tcp_peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        proxy_v2_ip: None,
-    });
-    let ctx = resolve_request_context(peer, method.as_str(), &headers, &state);
+    let ctx = resolve_request_context(resolve_peer(peer_ext), method.as_str(), &headers, &state);
     let cred_hash = extract_credential_hash(&headers);
     let now_ms = now_unix_ms();
 
@@ -185,11 +208,14 @@ async fn handle_standalone_fallback(
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid path").into_response(),
     };
 
-    if matches!(
-        state.ban_table.check(&ctx.actor_key, cred_hash, now_ms),
-        BanVerdict::Drop
-    ) {
+    let verdict = state.ban_table.check(&ctx.actor_key, cred_hash, now_ms);
+    if matches!(verdict, BanVerdict::Drop) {
         return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
+    if matches!(verdict, BanVerdict::Tarpit)
+        && let Some(resp) = maybe_render_tarpitted_exploit_decoy(&state, &ctx, &uri, &headers)
+    {
+        return resp;
     }
 
     let scan_headers = extract_scan_headers(&headers);
@@ -203,15 +229,43 @@ async fn handle_standalone_fallback(
             Observation::CanaryTripped(canary_match.clone()),
             Some(canary_match),
         );
+    } else if matches!(verdict, BanVerdict::Allow)
+        && let Some(resp) = maybe_handle_exploit_trap(&state, &ctx, &uri, &headers)
+    {
+        return resp;
     }
 
-    let accept_json = headers
+    let session_id = resolve_fingerprint_hex(&ctx, method.as_str(), &headers, &state);
+    serve_tarpit_node(&state, &session_id, &canonical, accepts_json(&headers))
+}
+
+fn resolve_peer(peer_ext: Option<Extension<PeerInfo>>) -> PeerInfo {
+    peer_ext.map(|e| e.0).unwrap_or(PeerInfo {
+        tcp_peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        proxy_v2_ip: None,
+    })
+}
+
+fn accepts_json(headers: &HeaderMap) -> bool {
+    headers
         .get("accept")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.contains("application/json"));
-    let session_id = resolve_fingerprint_hex(&ctx, method.as_str(), &headers, &state);
+        .is_some_and(|s| s.contains("application/json"))
+}
 
-    serve_tarpit_node(&state, &session_id, &canonical, accept_json)
+fn maybe_render_tarpitted_exploit_decoy(
+    state: &HttpState,
+    ctx: &RequestContext,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    let policy = state.policy();
+    if !policy.http.exploit_traps || policy.is_allowlisted(ctx.client_ip) {
+        return None;
+    }
+    let raw_uri = uri.path_and_query().map_or_else(|| uri.path(), |pq| pq.as_str());
+    let kind = detect_exploit_in_headers(raw_uri, headers)?;
+    Some(render_exploit_decoy_response(state, kind))
 }
 
 fn safe_response(status: StatusCode, content_type: &'static str, raw: String, state: &HttpState) -> Response {

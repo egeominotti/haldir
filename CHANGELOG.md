@@ -5,6 +5,17 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-20
+
+### Added
+
+- **Exploit Traps in `forward_auth` & Standalone Modes (`haldir-http`)**: Opt-in `http.exploit_traps = true` now evaluates high-confidence SSRF, Log4Shell JNDI, Shellshock, PHP wrapper, SQLi, and RCE probes on `/_haldir/check` (`:9091`) as well as `:8080`, serving passive-sanitized `AKIA` + `BearerToken` decoys on `:8080` with cross-IP SigV4/Bearer revocation and full allowlist + `shadow_mode` parity.
+
+### Fixed
+
+- **Vertical Maze Consistency on `GET /` for Tarpitted Actors (`haldir-http`)**: Already-tarpitted actors routed by reverse-proxy `forward_auth` to `GET /` on `:8080` now immediately enter the configured vertical Zero-LLM Maze (`maze_template = "wordpress"`, `openapi`, `graphql`, `admin`, `enterprise`) instead of the standalone `Internal Platform Portal` landing page, while hard-blocked actors receive `403 Forbidden`.
+- **Nested WordPress Auto-Detection & Production Caddy Template (`scripts/install.sh`, `deploy/proxies/Caddyfile`, `docs-site/`)**: `--profile auto` now detects Debian/Ubuntu nested installs at `/var/www/html/*/wp-config.php`, and the Caddy `forward_auth` snippet uses `{client_ip}`, `X-Original-URI {uri}`, and `@haldir_check` static-asset skipping.
+
 ## [0.1.3] - 2026-12-20
 
 ### Changed

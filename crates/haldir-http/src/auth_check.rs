@@ -16,7 +16,9 @@ use crate::context::{
 use crate::ingest::handle_ingest_canary_trip;
 use crate::persist::{evaluate_and_apply, now_unix_ms};
 use crate::state::{HttpState, PeerInfo};
-use crate::waf_bridge::handle_waf_alert;
+use crate::waf_bridge::{
+    detect_exploit_in_headers, exploit_trap_canary_match, handle_waf_alert,
+};
 
 pub(crate) const HEADER_DECISION: &str = "x-haldir-decision";
 pub(crate) const HEADER_ACTION: &str = "x-haldir-action";
@@ -139,6 +141,23 @@ fn evaluate_check(
         .canary_engine()
         .scan_http_headers_and_uri(&canonical, query, &scan_headers)
     {
+        return Ok(decision_from_canary(
+            state,
+            ctx.actor_key,
+            canary_match,
+            tarpit_status,
+        ));
+    }
+
+    let (exploit_traps_enabled, allowlisted) = {
+        let policy = state.policy();
+        (policy.http.exploit_traps, policy.is_allowlisted(ctx.client_ip))
+    };
+    if exploit_traps_enabled
+        && !allowlisted
+        && let Some(kind) = detect_exploit_in_headers(raw_uri, headers)
+    {
+        let canary_match = exploit_trap_canary_match(state, kind);
         return Ok(decision_from_canary(
             state,
             ctx.actor_key,
