@@ -94,7 +94,8 @@ impl CrowdSecAuth {
                 password,
                 token,
             } => {
-                let mut jwt = match token.read().await.clone() {
+                let cached_jwt = { token.read().await.clone() };
+                let mut jwt = match cached_jwt {
                     Some(cached) => cached,
                     None => {
                         fetch_watcher_token(client, login_url, machine_id, password, token).await?
