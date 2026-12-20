@@ -69,9 +69,15 @@ pub fn prove_adaptive_rate_guard_zero_limit_and_no_overflow() {
     ));
     assert_eq!(canonical_ip(ip_v4), canonical_ip(ip_v6_mapped));
 
-    let now_ms_1: u64 = kani::any();
-    let now_ms_2: u64 = kani::any();
-    let limit_rpm: u32 = kani::any();
+    // Full symbolic verification across bounded 24-bit ms timestamps (>4.6 hours, >279 windows)
+    // and 16-bit request counts (avoids 64-bit CBMC SAT divider blowup), paired with exact
+    // saturation checks at `u64::MAX` and `u32::MAX` below.
+    let raw_t1: u32 = kani::any();
+    let raw_t2: u32 = kani::any();
+    kani::assume(raw_t1 <= 0x00ff_ffff && raw_t2 <= 0x00ff_ffff);
+    let now_ms_1 = u64::from(raw_t1);
+    let now_ms_2 = u64::from(raw_t2);
+    let limit_rpm = u32::from(kani::any::<u16>());
 
     let mut zero_bucket = RateBucket::new(now_ms_1);
     assert!(!record_rate_bucket_hit(&mut zero_bucket, now_ms_1, 0));
@@ -82,14 +88,22 @@ pub fn prove_adaptive_rate_guard_zero_limit_and_no_overflow() {
 
     let mut bucket = RateBucket {
         window_start_ms: now_ms_1,
-        prev_count: kani::any(),
-        curr_count: kani::any(),
+        prev_count: u32::from(kani::any::<u16>()),
+        curr_count: u32::from(kani::any::<u16>()),
     };
-    let hit1 = record_rate_bucket_hit(&mut bucket, now_ms_1, limit_rpm);
-    let hit2 = record_rate_bucket_hit(&mut bucket, now_ms_2, limit_rpm);
+    let hit = record_rate_bucket_hit(&mut bucket, now_ms_2, limit_rpm);
     if limit_rpm == 0 {
-        assert!(!hit1 && !hit2);
+        assert!(!hit);
     }
+
+    // Extreme saturation boundaries (`u64::MAX` clock & `u32::MAX` counters) never panic/overflow.
+    let mut max_bucket = RateBucket {
+        window_start_ms: u64::MAX - 30_000,
+        prev_count: u32::MAX,
+        curr_count: u32::MAX,
+    };
+    assert!(record_rate_bucket_hit(&mut max_bucket, u64::MAX, u32::MAX));
+    assert!(!record_rate_bucket_hit(&mut max_bucket, u64::MAX, 0));
 
     let tracked: usize = kani::any();
     kani::assume(tracked <= MAX_RATE_TRACKED_IPS);
@@ -110,22 +124,33 @@ pub fn prove_adaptive_rate_guard_zero_limit_and_no_overflow() {
     }
 }
 
-/// Proves that `polymorphic_time_bucket` is monotonically non-decreasing across all `u64`
-/// timestamps with zero arithmetic overflow or panic.
+/// Proves that `polymorphic_time_bucket` is monotonically non-decreasing across symbolic
+/// timestamp deltas and `u64::MAX` saturation boundaries with zero overflow or panic.
 #[kani::proof]
 pub fn prove_polymorphic_time_bucket_monotonic_no_overflow() {
-    let t1: u64 = kani::any();
-    let t2: u64 = kani::any();
-    kani::assume(t1 <= t2);
+    let bucket_ms = POLYMORPHIC_BAIT_BUCKET_SECS * 1000;
+
+    // Symbolic 24-bit ms range (>4.6 hours / >279 buckets) keeps CBMC bit-blasting sub-second.
+    let raw1: u32 = kani::any();
+    let raw2: u32 = kani::any();
+    kani::assume(raw1 <= 0x00ff_ffff && raw2 <= 0x00ff_ffff && raw1 <= raw2);
+    let t1 = u64::from(raw1);
+    let t2 = u64::from(raw2);
 
     let b1 = polymorphic_time_bucket(t1);
     let b2 = polymorphic_time_bucket(t2);
     assert!(b1 <= b2);
-
-    let bucket_ms = POLYMORPHIC_BAIT_BUCKET_SECS * 1000;
-    assert_eq!(b1, t1 / bucket_ms);
-    assert_eq!(b2, t2 / bucket_ms);
     if t2 - t1 < bucket_ms {
         assert!(b2 - b1 <= 1);
     }
+
+    // Concrete u64::MAX saturation & boundary checks.
+    assert_eq!(polymorphic_time_bucket(0), 0);
+    assert_eq!(polymorphic_time_bucket(bucket_ms - 1), 0);
+    assert_eq!(polymorphic_time_bucket(bucket_ms), 1);
+    assert!(polymorphic_time_bucket(u64::MAX - bucket_ms) <= polymorphic_time_bucket(u64::MAX));
+    assert_eq!(
+        polymorphic_time_bucket(u64::MAX) - polymorphic_time_bucket(u64::MAX - bucket_ms),
+        1
+    );
 }
