@@ -12,7 +12,7 @@ pub mod kani_proofs;
 
 pub use budget::try_allocate_budget;
 
-use budget::{ActiveReservation, SessionBudget};
+use budget::{ActiveReservation, SessionBudget, evict_one_idle_session};
 
 /// Execution tier selected by [`RouterState::route_and_reserve`].
 #[derive(
@@ -68,6 +68,7 @@ impl From<&RouterConfig> for RouterLimits {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouterState {
     limits: RouterLimits,
+    max_tracked_sessions: usize,
     active_t1: usize,
     active_t2: usize,
     next_reservation_id: u64,
@@ -76,10 +77,19 @@ pub struct RouterState {
 }
 
 impl RouterState {
+    /// Default hard upper bound on tracked per-session token budgets.
+    pub const DEFAULT_MAX_TRACKED_SESSIONS: usize = 16_384;
+
     /// Creates a new router initialized with zero active slots and zero spent tokens.
     pub fn new(limits: RouterLimits) -> Self {
+        Self::with_max_tracked_sessions(limits, Self::DEFAULT_MAX_TRACKED_SESSIONS)
+    }
+
+    /// Creates a router with a custom hard cap on tracked sessions (clamped to >= 1).
+    pub fn with_max_tracked_sessions(limits: RouterLimits, max_tracked_sessions: usize) -> Self {
         Self {
             limits,
+            max_tracked_sessions: max_tracked_sessions.max(1),
             active_t1: 0,
             active_t2: 0,
             next_reservation_id: 1,
@@ -102,6 +112,10 @@ impl RouterState {
 
     pub fn active_reservations(&self) -> usize {
         self.reservations.len()
+    }
+
+    pub fn tracked_sessions(&self) -> usize {
+        self.sessions.len()
     }
 
     pub fn session_tokens_t1(&self, session_id: &str) -> u32 {
@@ -179,6 +193,7 @@ impl RouterState {
         }
 
         let budget = self.sessions.entry(reservation.session_id).or_default();
+        budget.active_reservations = budget.active_reservations.saturating_sub(1);
         match reservation.tier {
             LlmTier::Tier1Local => {
                 budget.t1.reserved_tokens = budget
@@ -233,10 +248,18 @@ impl RouterState {
             LlmTier::Tier0Deterministic => return None,
         };
 
+        if !self.sessions.contains_key(session_id)
+            && self.sessions.len() >= self.max_tracked_sessions
+            && !evict_one_idle_session(&mut self.sessions)
+        {
+            return None;
+        }
+
         let id = ReservationId(self.next_reservation_id);
         self.next_reservation_id = next_id_val;
 
         let budget = self.sessions.entry(session_id.to_owned()).or_default();
+        budget.active_reservations = budget.active_reservations.saturating_add(1);
         match tier {
             LlmTier::Tier1Local => {
                 self.active_t1 = next_active;

@@ -18,16 +18,13 @@ pub(crate) fn evaluate_and_apply(
     trip_meta: Option<CanaryMatch>,
 ) -> Vec<CoreEffect> {
     let now_ms = now_unix_ms();
-    let prev = {
-        let guard = state.actors.lock().unwrap_or_else(|e| e.into_inner());
-        guard
+    let effects = {
+        let mut guard = state.actors.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = guard
             .get(&actor_key)
             .cloned()
-            .unwrap_or_else(|| ActorState::new(actor_key.clone()))
-    };
-    let (next, effects) = evaluate(prev, obs, VirtualTimestamp(now_ms), &state.policy);
-    {
-        let mut guard = state.actors.lock().unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(|| ActorState::new(actor_key.clone()));
+        let (next, effects) = evaluate(prev, obs, VirtualTimestamp(now_ms), &state.policy);
         if guard.len() >= MAX_TRACKED_ACTORS
             && !guard.contains_key(&actor_key)
             && let Some(evict_key) = guard
@@ -39,7 +36,8 @@ pub(crate) fn evaluate_and_apply(
             guard.remove(&evict_key);
         }
         guard.insert(actor_key.clone(), next);
-    }
+        effects
+    };
 
     let mut cmds = Vec::new();
     let mut audit_opt: Option<AuditRecord> = None;
@@ -77,14 +75,25 @@ pub(crate) fn evaluate_and_apply(
             action,
             shadow_mode: state.policy.shadow_mode,
         };
-        tokio::spawn(async move {
-            if let Err(err) = store
-                .record_trip_and_enqueue_atomic_async(&trip, &cmds, &audit)
-                .await
-            {
-                tracing::warn!(error = %err, "failed to persist canary trip to SQLite");
+        match state.persist_permits.clone().try_acquire_owned() {
+            Ok(permit) => {
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Err(err) = store
+                        .record_trip_and_enqueue_atomic_async(&trip, &cmds, &audit)
+                        .await
+                    {
+                        tracing::warn!(error = %err, "failed to persist canary trip to SQLite");
+                    }
+                });
             }
-        });
+            Err(_) => {
+                metrics::counter!("haldir_persist_dropped_total").increment(1);
+                tracing::warn!(
+                    "async persistence bulkhead saturated; retaining immediate BanTable enforcement"
+                );
+            }
+        }
     }
 
     effects
@@ -110,9 +119,6 @@ pub(crate) async fn record_direct_enforcement_durable(
     audit: AuditRecord,
 ) -> Result<(), StorageError> {
     let now_ms = now_unix_ms();
-    for cmd in &cmds {
-        state.ban_table.apply(cmd, now_ms);
-    }
     if let Some(store) = state.store.clone() {
         let trip = build_trip_record(
             now_ms,
@@ -128,6 +134,9 @@ pub(crate) async fn record_direct_enforcement_durable(
         store
             .record_trip_and_enqueue_atomic_async(&trip, &cmds, &audit)
             .await?;
+    }
+    for cmd in &cmds {
+        state.ban_table.apply(cmd, now_ms);
     }
     Ok(())
 }

@@ -51,12 +51,41 @@ fn merge_rule(existing: Option<RuleEntry>, incoming: RuleEntry) -> RuleEntry {
     }
 }
 
-fn upsert_rule<K: Eq + std::hash::Hash>(
+fn make_room_for_new_key<K: Eq + std::hash::Hash + Clone>(
+    map: &mut HashMap<K, RuleEntry>,
+    max_entries: usize,
+    now_ms: u64,
+) {
+    if map.len() < max_entries {
+        return;
+    }
+    map.retain(|_, entry| entry.is_active(now_ms));
+    while map.len() >= max_entries {
+        let Some(victim) = map
+            .iter()
+            .min_by_key(|(_, entry)| (entry.expires_at_ms, entry.created_at_ms))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        map.remove(&victim);
+    }
+}
+
+fn upsert_rule<K: Eq + std::hash::Hash + Clone>(
     map: &mut HashMap<K, RuleEntry>,
     key: K,
     incoming: RuleEntry,
+    now_ms: u64,
+    max_entries: usize,
 ) {
-    let merged = merge_rule(map.get(&key).copied(), incoming);
+    let existing = map.get(&key).copied().filter(|entry| entry.is_active(now_ms));
+    if existing.is_none() {
+        // Remove stale expired entry for this key if present before enforcing capacity.
+        map.remove(&key);
+        make_room_for_new_key(map, max_entries, now_ms);
+    }
+    let merged = merge_rule(existing, incoming);
     map.insert(key, merged);
 }
 
@@ -77,6 +106,7 @@ pub(super) fn apply_to_snapshot(
     snapshot: &mut BanSnapshot,
     cmd: &EnforcementCommand,
     now_ms: u64,
+    max_entries: usize,
 ) {
     match &cmd.action {
         EnforcementAction::DropIp { ip, ttl_secs } => {
@@ -99,6 +129,8 @@ pub(super) fn apply_to_snapshot(
                         expires_at_ms,
                         created_at_ms: cmd.created_at_ms,
                     },
+                    now_ms,
+                    max_entries,
                 );
             }
         }
@@ -122,7 +154,7 @@ pub(super) fn apply_to_snapshot(
                         remove_if_not_older(&mut snapshot.ip_rules, &canon, cmd.created_at_ms);
                     } else {
                         // Mid-epoch AI reclassification: TarpitIp overrides an earlier DropIp.
-                        upsert_rule(&mut snapshot.ip_rules, canon, rule);
+                        upsert_rule(&mut snapshot.ip_rules, canon, rule, now_ms, max_entries);
                     }
                 }
                 ActorKey::Session { ip, fingerprint } => {
@@ -130,7 +162,7 @@ pub(super) fn apply_to_snapshot(
                     if effective_ttl == 0 || now_ms >= expires_at_ms {
                         remove_if_not_older(&mut snapshot.session_rules, &key, cmd.created_at_ms);
                     } else {
-                        upsert_rule(&mut snapshot.session_rules, key, rule);
+                        upsert_rule(&mut snapshot.session_rules, key, rule, now_ms, max_entries);
                     }
                 }
                 ActorKey::Workload {
@@ -147,7 +179,13 @@ pub(super) fn apply_to_snapshot(
                     if effective_ttl == 0 || now_ms >= expires_at_ms {
                         remove_if_not_older(&mut snapshot.workload_rules, &key, cmd.created_at_ms);
                     } else {
-                        upsert_rule(&mut snapshot.workload_rules, key, rule);
+                        upsert_rule(
+                            &mut snapshot.workload_rules,
+                            key,
+                            rule,
+                            now_ms,
+                            max_entries,
+                        );
                     }
                 }
             }
@@ -195,6 +233,8 @@ pub(super) fn apply_to_snapshot(
                         expires_at_ms,
                         created_at_ms: cmd.created_at_ms,
                     },
+                    now_ms,
+                    max_entries,
                 );
             }
         }

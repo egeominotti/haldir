@@ -25,6 +25,7 @@ use crate::proxy_io::{PrefixedIo, read_proxy_v2_preamble};
 use crate::tarpit::serve_slow_banner_tarpit;
 
 const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const PRE_AUTH_CONN_HEADROOM: usize = 64;
 
 /// Stateful post-quantum SSH honeypot and slow-banner tarpit listener.
 pub struct HaldirSshServer {
@@ -33,6 +34,7 @@ pub struct HaldirSshServer {
     listener: StdTcpListener,
     local_addr: SocketAddr,
     proxy_v2_read_timeout: Duration,
+    max_connections: usize,
 }
 
 impl HaldirSshServer {
@@ -44,6 +46,11 @@ impl HaldirSshServer {
             .map_err(|err| SshError::InvalidConfig(err.to_string()))?;
         if cfg.max_sessions == 0 {
             return Err(SshError::InvalidConfig("max_sessions must be > 0".to_owned()));
+        }
+        if cfg.tarpit_interval.is_zero() && cfg.tarpit_max_lines == 0 {
+            return Err(SshError::InvalidConfig(
+                "tarpit_interval must be > 0 when tarpit_max_lines == 0".to_owned(),
+            ));
         }
 
         let host_key = load_or_generate_host_key(Path::new(&cfg.policy.ssh.host_key_path))?;
@@ -85,6 +92,14 @@ impl HaldirSshServer {
         listener.set_nonblocking(true)?;
         let local_addr = listener.local_addr()?;
 
+        let max_connections = cfg
+            .max_connections
+            .unwrap_or_else(|| {
+                cfg.max_sessions
+                    .saturating_add(cfg.policy.ssh.ssh_tarpit_permits)
+                    .saturating_add(PRE_AUTH_CONN_HEADROOM)
+            })
+            .max(1);
         let router_limits = RouterLimits::from(&cfg.policy.router);
         let state = Arc::new(SshState {
             session_permits: Arc::new(Semaphore::new(cfg.max_sessions)),
@@ -109,6 +124,7 @@ impl HaldirSshServer {
             listener,
             local_addr,
             proxy_v2_read_timeout: cfg.proxy_v2_read_timeout,
+            max_connections,
         })
     }
 
@@ -120,6 +136,7 @@ impl HaldirSshServer {
     /// Accepts SSH connections until `shutdown_rx` transitions to `true`.
     pub async fn serve(self, mut shutdown_rx: watch::Receiver<bool>) -> Result<(), SshError> {
         let listener = TcpListener::from_std(self.listener)?;
+        let conn_permits = Arc::new(Semaphore::new(self.max_connections));
         let mut conns = JoinSet::new();
 
         if *shutdown_rx.borrow() {
@@ -141,6 +158,13 @@ impl HaldirSshServer {
                             continue;
                         }
                     };
+                    while conns.try_join_next().is_some() {}
+                    let Ok(conn_permit) = Arc::clone(&conn_permits).try_acquire_owned() else {
+                        metrics::counter!("haldir_ssh_connections_shed_total").increment(1);
+                        debug!(peer = %remote_addr, "SSH pre-auth connection cap reached; shedding connection");
+                        drop(stream);
+                        continue;
+                    };
                     if let Err(err) = stream.set_nodelay(true) {
                         debug!(error = %err, "failed to set TCP_NODELAY on SSH socket");
                     }
@@ -149,6 +173,7 @@ impl HaldirSshServer {
                     let conn_shutdown = shutdown_rx.clone();
                     let proxy_timeout = self.proxy_v2_read_timeout;
                     conns.spawn(async move {
+                        let _conn_permit = conn_permit;
                         handle_connection(
                             stream,
                             remote_addr,
@@ -159,7 +184,6 @@ impl HaldirSshServer {
                         )
                         .await;
                     });
-                    while conns.try_join_next().is_some() {}
                 }
             }
         }
@@ -226,6 +250,10 @@ async fn handle_connection(
             }
         }
     };
+
+    if *shutdown_rx.borrow() {
+        return;
+    }
 
     tokio::select! {
         _ = tokio::time::timeout(max_duration, session_fut) => {}

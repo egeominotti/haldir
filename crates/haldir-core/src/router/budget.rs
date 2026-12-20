@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::LlmTier;
 
 /// Checked concurrency and session-budget allocation step.
@@ -50,6 +52,34 @@ impl TierBudget {
 pub(super) struct SessionBudget {
     pub(super) t1: TierBudget,
     pub(super) t2: TierBudget,
+    pub(super) active_reservations: u32,
+}
+
+impl SessionBudget {
+    pub(super) const fn is_idle(self) -> bool {
+        self.active_reservations == 0
+            && self.t1.reserved_tokens == 0
+            && self.t2.reserved_tokens == 0
+    }
+
+    pub(super) const fn total_settled(self) -> u64 {
+        self.t1.settled_tokens.saturating_add(self.t2.settled_tokens)
+    }
+}
+
+pub(super) fn evict_one_idle_session(sessions: &mut BTreeMap<String, SessionBudget>) -> bool {
+    let victim = sessions
+        .iter()
+        .filter(|(_, budget)| budget.is_idle())
+        .min_by_key(|(key, budget)| (budget.total_settled(), key.as_str()))
+        .map(|(key, _)| key.clone());
+    match victim {
+        Some(key) => {
+            sessions.remove(&key);
+            true
+        }
+        None => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -128,10 +128,13 @@ pub(crate) async fn evaluate_and_apply(
     trip_meta: Option<CanaryMatch>,
 ) -> Vec<CoreEffect> {
     let now_ms = now_unix_ms();
-    let prev = current_actor_state(state, &actor_key);
-    let (next, effects) = evaluate(prev, obs, VirtualTimestamp(now_ms), &state.policy);
-    {
+    let (next, effects) = {
         let mut guard = state.actors.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = guard
+            .get(&actor_key)
+            .cloned()
+            .unwrap_or_else(|| ActorState::new(actor_key.clone()));
+        let (next, effects) = evaluate(prev, obs, VirtualTimestamp(now_ms), &state.policy);
         if guard.len() >= MAX_TRACKED_ACTORS
             && !guard.contains_key(&actor_key)
             && let Some(evict_key) = guard
@@ -143,7 +146,8 @@ pub(crate) async fn evaluate_and_apply(
             guard.remove(&evict_key);
         }
         guard.insert(actor_key.clone(), next.clone());
-    }
+        (next, effects)
+    };
 
     if let Some(store) = state.store.as_ref()
         && let Err(err) = store.upsert_actor_async(&next).await

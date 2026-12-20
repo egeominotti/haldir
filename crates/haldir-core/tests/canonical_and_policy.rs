@@ -294,6 +294,22 @@ log_level = "info"
 }
 
 #[test]
+fn test_policy_rejects_unimplemented_native_http_tls_paths() {
+    for toml in [
+        "[http]\ntls_cert_path = \"/etc/haldir/tls.crt\"\n",
+        "[http]\ntls_key_path = \"/etc/haldir/tls.key\"\n",
+        "[http]\ntls_cert_path = \"/etc/haldir/tls.crt\"\ntls_key_path = \"/etc/haldir/tls.key\"\n",
+    ] {
+        let err = HaldirConfig::from_toml(toml)
+            .expect_err("native HTTP TLS paths must fail closed in v1");
+        assert!(
+            err.to_string().contains("reverse proxy"),
+            "unexpected error for {toml:?}: {err}"
+        );
+    }
+}
+
+#[test]
 fn test_proxy_v2_parser_valid_truncated_and_malformed() {
     let mut v4_frame = build_proxy_v2_ipv4(
         Ipv4Addr::new(203, 0, 113, 42),

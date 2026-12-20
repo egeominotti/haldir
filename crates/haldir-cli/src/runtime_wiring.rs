@@ -101,6 +101,46 @@ pub(crate) fn build_enforcers(
     Ok(enforcers)
 }
 
+pub(crate) fn spawn_retention_pruner(
+    cfg: &HaldirConfig,
+    store: &SqliteStore,
+    shutdown_rx: &watch::Receiver<bool>,
+    tasks: &mut Vec<JoinHandle<()>>,
+) {
+    let interval = Duration::from_secs(cfg.storage.prune_interval_secs.max(1));
+    let retention_ms = u64::from(cfg.storage.retention_days).saturating_mul(86_400_000);
+    let store = store.clone();
+    let mut rx = shutdown_rx.clone();
+    tasks.push(tokio::spawn(async move {
+        loop {
+            if *rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(interval) => {
+                    if *rx.borrow() {
+                        break;
+                    }
+                    let cutoff_ms = now_unix_ms().saturating_sub(retention_ms);
+                    match store.prune_expired_async(cutoff_ms).await {
+                        Ok(stats) => {
+                            tracing::debug!(?stats, cutoff_ms, "periodic SQLite retention prune completed");
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "periodic SQLite retention prune failed");
+                        }
+                    }
+                }
+                changed = rx.changed() => {
+                    if changed.is_err() || *rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    }));
+}
+
 pub(crate) fn spawn_tetragon_ingestors(
     cfg: &HaldirConfig,
     ban_table: &Arc<BanTable>,

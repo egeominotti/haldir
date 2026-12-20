@@ -24,6 +24,9 @@ pub use types::{OutboxRow, OutboxStatus, PruneStats, SessionRecord, StorageError
 use codec::unix_now_ms_i64;
 use writer::writer_loop;
 
+pub const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5000;
+pub const DEFAULT_STORE_QUEUE_CAPACITY: usize = 4096;
+
 pub(super) enum Reply<T> {
     Sync(mpsc::Sender<Result<T, StorageError>>),
     Async(oneshot::Sender<Result<T, StorageError>>),
@@ -115,13 +118,16 @@ pub(super) enum StoreMsg {
     CountRows {
         reply: Reply<StoreCounts>,
     },
+    BusyTimeoutMs {
+        reply: Reply<u64>,
+    },
     Shutdown {
         reply: Reply<()>,
     },
 }
 
 struct StoreInner {
-    tx: Mutex<Option<mpsc::Sender<StoreMsg>>>,
+    tx: Mutex<Option<mpsc::SyncSender<StoreMsg>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -148,10 +154,22 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
-    /// Opens (creating parent directories if needed) a SQLite database at `path`, enables WAL
-    /// mode (`synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 5000`), applies
-    /// embedded idempotent migrations, and spawns the dedicated writer thread.
+    /// Opens a SQLite WAL store at `path` with default `busy_timeout = 5000ms` and bounded queue.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
+        Self::open_with_options(path, DEFAULT_BUSY_TIMEOUT_MS, DEFAULT_STORE_QUEUE_CAPACITY)
+    }
+
+    /// Opens a SQLite WAL store at `path` with a custom `PRAGMA busy_timeout` in milliseconds.
+    pub fn open_with_busy_timeout(path: &Path, busy_timeout_ms: u64) -> Result<Self, StorageError> {
+        Self::open_with_options(path, busy_timeout_ms, DEFAULT_STORE_QUEUE_CAPACITY)
+    }
+
+    /// Opens a SQLite WAL store with explicit `PRAGMA busy_timeout` and bounded writer queue size.
+    pub fn open_with_options(
+        path: &Path,
+        busy_timeout_ms: u64,
+        queue_capacity: usize,
+    ) -> Result<Self, StorageError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -159,10 +177,10 @@ impl SqliteStore {
         }
 
         let mut conn = Connection::open(path)?;
-        configure_connection(&conn)?;
+        configure_connection(&conn, busy_timeout_ms)?;
         apply_migrations(&mut conn, unix_now_ms_i64())?;
 
-        let (tx, rx) = mpsc::channel::<StoreMsg>();
+        let (tx, rx) = mpsc::sync_channel::<StoreMsg>(queue_capacity.max(1));
         let worker = thread::Builder::new()
             .name("haldir-sqlite-writer".to_owned())
             .spawn(move || writer_loop(conn, rx))?;
@@ -204,16 +222,19 @@ impl SqliteStore {
     pub async fn close_async(&self) -> Result<(), StorageError> {
         let sender = self.take_sender()?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        sender
-            .send(StoreMsg::Shutdown {
-                reply: Reply::Async(reply_tx),
-            })
-            .map_err(|_| StorageError::StoreClosed)?;
-        drop(sender);
+        tokio::task::spawn_blocking(move || {
+            sender
+                .send(StoreMsg::Shutdown {
+                    reply: Reply::Async(reply_tx),
+                })
+                .map_err(|_| StorageError::StoreClosed)
+        })
+        .await
+        .map_err(|_| StorageError::StoreClosed)??;
         reply_rx.await.map_err(|_| StorageError::StoreClosed)?
     }
 
-    fn take_sender(&self) -> Result<mpsc::Sender<StoreMsg>, StorageError> {
+    fn take_sender(&self) -> Result<mpsc::SyncSender<StoreMsg>, StorageError> {
         self.inner
             .tx
             .lock()
@@ -222,10 +243,27 @@ impl SqliteStore {
             .ok_or(StorageError::StoreClosed)
     }
 
-    fn send_msg(&self, msg: StoreMsg) -> Result<(), StorageError> {
-        let guard = self.inner.tx.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let tx = guard.as_ref().ok_or(StorageError::StoreClosed)?;
+    fn clone_sender(&self) -> Result<mpsc::SyncSender<StoreMsg>, StorageError> {
+        self.inner
+            .tx
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?
+            .as_ref()
+            .cloned()
+            .ok_or(StorageError::StoreClosed)
+    }
+
+    fn send_sync(&self, msg: StoreMsg) -> Result<(), StorageError> {
+        let tx = self.clone_sender()?;
         tx.send(msg).map_err(|_| StorageError::StoreClosed)
+    }
+
+    fn try_send_async(&self, msg: StoreMsg) -> Result<(), StorageError> {
+        let tx = self.clone_sender()?;
+        tx.try_send(msg).map_err(|err| match err {
+            mpsc::TrySendError::Full(_) => StorageError::QueueFull,
+            mpsc::TrySendError::Disconnected(_) => StorageError::StoreClosed,
+        })
     }
 
     pub(super) fn call_sync<T>(
@@ -233,7 +271,7 @@ impl SqliteStore {
         build: impl FnOnce(Reply<T>) -> StoreMsg,
     ) -> Result<T, StorageError> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.send_msg(build(Reply::Sync(reply_tx)))?;
+        self.send_sync(build(Reply::Sync(reply_tx)))?;
         reply_rx.recv().map_err(|_| StorageError::StoreClosed)?
     }
 
@@ -242,20 +280,21 @@ impl SqliteStore {
         build: impl FnOnce(Reply<T>) -> StoreMsg,
     ) -> Result<T, StorageError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.send_msg(build(Reply::Async(reply_tx)))?;
+        self.try_send_async(build(Reply::Async(reply_tx)))?;
         reply_rx.await.map_err(|_| StorageError::StoreClosed)?
     }
 }
 
-fn configure_connection(conn: &Connection) -> Result<(), StorageError> {
+fn configure_connection(conn: &Connection, busy_timeout_ms: u64) -> Result<(), StorageError> {
     let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
     if !mode.eq_ignore_ascii_case("wal") && !mode.eq_ignore_ascii_case("memory") {
         return Err(StorageError::UnexpectedJournalMode { actual: mode });
     }
-    conn.execute_batch(
+    let timeout_ms = busy_timeout_ms.clamp(1, i32::MAX as u64);
+    conn.execute_batch(&format!(
         "PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;",
-    )?;
+         PRAGMA busy_timeout = {timeout_ms};"
+    ))?;
     Ok(())
 }

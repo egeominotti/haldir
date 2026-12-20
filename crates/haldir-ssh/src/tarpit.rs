@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
@@ -10,6 +11,7 @@ use crate::shell_parse::sanitize_ssh_text;
 
 static TARPIT_SEQ: AtomicU64 = AtomicU64::new(1);
 const SAFE_TARPIT_FALLBACK: &str = "X-Haldir-Pad: 0000000000000000\r\n";
+const MIN_UNBOUNDED_TARPIT_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Serves slow RFC 4253 §4.2 pre-banner padding lines (`X-Haldir-Pad: ...\r\n`, never
 /// prefixed with `SSH-`) bounded strictly by the isolated `ssh_tarpit_permits` bulkhead.
@@ -27,6 +29,11 @@ pub(crate) async fn serve_slow_banner_tarpit<S: AsyncWrite + Unpin>(
 
     metrics::counter!("haldir_ssh_tarpit_sessions_total").increment(1);
     let allowed_origin = state.policy.http.allowed_origin.as_str();
+    let effective_interval = if state.tarpit_max_lines == 0 && state.tarpit_interval.is_zero() {
+        MIN_UNBOUNDED_TARPIT_INTERVAL
+    } else {
+        state.tarpit_interval
+    };
     let mut lines_sent: usize = 0;
 
     loop {
@@ -52,7 +59,7 @@ pub(crate) async fn serve_slow_banner_tarpit<S: AsyncWrite + Unpin>(
         }
 
         tokio::select! {
-            _ = tokio::time::sleep(state.tarpit_interval) => {}
+            _ = tokio::time::sleep(effective_interval) => {}
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     break;

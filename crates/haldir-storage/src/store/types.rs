@@ -23,6 +23,8 @@ pub enum StorageError {
     UnexpectedJournalMode { actual: String },
     #[error("storage writer thread is closed")]
     StoreClosed,
+    #[error("storage writer queue is full")]
+    QueueFull,
     #[error("internal lock poisoned")]
     LockPoisoned,
 }

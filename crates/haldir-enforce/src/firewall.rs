@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
+use std::time::Duration;
 
 use haldir_core::{EnforcementAction, EnforcementCommand, FirewallBackend, canonical_ip};
 use ipnet::IpNet;
@@ -14,6 +15,8 @@ const NFT_TABLE: &str = "haldir";
 const NFT_SET_V4: &str = "blocked_v4";
 const NFT_SET_V6: &str = "blocked_v6";
 const PF_TABLE: &str = "haldir_blocked";
+/// Default timeout applied to external `nft`/`pfctl` child process execution.
+pub const DEFAULT_FIREWALL_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// OS firewall enforcement driver invoking `nft` or `pfctl` via strictly typed `IpAddr` argv.
 ///
@@ -25,6 +28,7 @@ pub struct FirewallCommandEnforcer {
     backend: FirewallBackend,
     allowlist: Vec<IpNet>,
     dry_run: bool,
+    command_timeout: Duration,
 }
 
 impl FirewallCommandEnforcer {
@@ -35,7 +39,14 @@ impl FirewallCommandEnforcer {
             backend,
             allowlist,
             dry_run,
+            command_timeout: DEFAULT_FIREWALL_COMMAND_TIMEOUT,
         }
+    }
+
+    /// Overrides the per-command execution timeout (clamped to >= 1ms).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.command_timeout = timeout.max(Duration::from_millis(1));
+        self
     }
 
     /// Builds the exact argv vector for `cmd`, or returns `None` when the command must be
@@ -118,12 +129,26 @@ impl Enforcer for FirewallCommandEnforcer {
                 return Ok(());
             }
 
-            let output = Command::new(program).args(&args).output().await.map_err(|err| {
-                EnforceError::FirewallCommand {
-                    program,
-                    reason: format!("failed to spawn process: {err}"),
+            let mut command = Command::new(program);
+            command.args(&args).kill_on_drop(true);
+            let output = match tokio::time::timeout(self.command_timeout, command.output()).await {
+                Ok(Ok(output)) => output,
+                Ok(Err(err)) => {
+                    return Err(EnforceError::FirewallCommand {
+                        program,
+                        reason: format!("failed to spawn process: {err}"),
+                    });
                 }
-            })?;
+                Err(_) => {
+                    return Err(EnforceError::FirewallCommand {
+                        program,
+                        reason: format!(
+                            "command timed out after {}ms",
+                            self.command_timeout.as_millis()
+                        ),
+                    });
+                }
+            };
 
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);

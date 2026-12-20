@@ -87,10 +87,10 @@ impl HttpConfig {
                 reason: "must be > 0",
             });
         }
-        if self.tls_cert_path.is_some() != self.tls_key_path.is_some() {
+        if self.tls_cert_path.is_some() || self.tls_key_path.is_some() {
             return Err(ConfigError::InvalidValue {
                 field: "http.tls_cert_path",
-                reason: "tls_cert_path and tls_key_path must both be set or both omitted",
+                reason: "native HTTP TLS is not implemented in v1; terminate TLS 1.3 (X25519MLKEM768) at the upstream reverse proxy (see deploy/proxies/) and omit tls_cert_path/tls_key_path",
             });
         }
         Ok(())

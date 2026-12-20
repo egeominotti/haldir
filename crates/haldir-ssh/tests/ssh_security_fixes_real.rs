@@ -352,3 +352,100 @@ async fn test_real_ssh_rejects_untrusted_proxy_v2_and_oversized_exec() {
     let _ = tx_b.send(true);
     task_b.await.expect("join B").expect("ok B");
 }
+
+#[tokio::test]
+async fn test_real_ssh_rejects_zero_interval_unbounded_tarpit_and_enforces_pre_auth_cap() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. tarpit_interval == 0 && tarpit_max_lines == 0 must fail closed on bind.
+    let mut bad_policy = HaldirConfig::default();
+    bad_policy.ssh.listen_addr = "127.0.0.1:0".to_owned();
+    bad_policy.ssh.host_key_path = dir.path().join("hk_bad").to_string_lossy().into_owned();
+    let mut bad_cfg = SshServerConfig::new(bad_policy);
+    bad_cfg.tarpit_interval = Duration::ZERO;
+    bad_cfg.tarpit_max_lines = 0;
+    let bind_res = HaldirSshServer::bind(
+        bad_cfg,
+        SshDeps {
+            ban_table: Arc::new(BanTable::new(vec![])),
+            canary_engine: Arc::new(CanaryEngine::new(
+                KeyRing::new(1, [0x42u8; 32], vec![]),
+                vec![],
+            )),
+            store: None,
+            llm: None,
+            node_secret: [0x55u8; 32],
+        },
+    );
+    assert!(
+        matches!(bind_res, Err(haldir_ssh::SshError::InvalidConfig(_))),
+        "expected InvalidConfig for zero-interval unbounded tarpit"
+    );
+
+    // 2. Pre-auth connection cap drops excess TCP sockets cleanly before spawning tasks.
+    let mut policy = HaldirConfig::default();
+    policy.ssh.listen_addr = "127.0.0.1:0".to_owned();
+    policy.ssh.host_key_path = dir.path().join("hk_cap").to_string_lossy().into_owned();
+    let mut cfg = SshServerConfig::new(policy);
+    cfg.max_connections = Some(2);
+    let server = HaldirSshServer::bind(
+        cfg,
+        SshDeps {
+            ban_table: Arc::new(BanTable::new(vec![])),
+            canary_engine: Arc::new(CanaryEngine::new(
+                KeyRing::new(1, [0x42u8; 32], vec![]),
+                vec![],
+            )),
+            store: None,
+            llm: None,
+            node_secret: [0x56u8; 32],
+        },
+    )
+    .expect("bind capped ssh");
+    let addr = server.local_addr();
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn(server.serve(rx));
+
+    // Hold 2 active pre-auth TCP connections open (read their SSH banners so server accepted both).
+    let mut c1 = TcpStream::connect(addr).await.expect("c1");
+    let mut c2 = TcpStream::connect(addr).await.expect("c2");
+    let mut b1 = [0u8; 64];
+    let mut b2 = [0u8; 64];
+    let n1 = tokio::time::timeout(Duration::from_secs(2), c1.read(&mut b1))
+        .await
+        .expect("c1 banner timeout")
+        .expect("c1 read");
+    let n2 = tokio::time::timeout(Duration::from_secs(2), c2.read(&mut b2))
+        .await
+        .expect("c2 banner timeout")
+        .expect("c2 read");
+    assert!(std::str::from_utf8(&b1[..n1]).unwrap_or("").starts_with("SSH-2.0-"));
+    assert!(std::str::from_utf8(&b2[..n2]).unwrap_or("").starts_with("SSH-2.0-"));
+
+    // 3rd connection must be shed immediately without sending a banner.
+    let mut c3 = TcpStream::connect(addr).await.expect("c3");
+    let mut b3 = [0u8; 64];
+    let n3 = tokio::time::timeout(Duration::from_secs(2), c3.read(&mut b3))
+        .await
+        .expect("c3 shed timeout");
+    assert!(
+        matches!(n3, Ok(0) | Err(_)),
+        "3rd connection above cap must be closed immediately, got {n3:?}"
+    );
+
+    // Closing c1 releases a slot so a 4th connection receives the SSH banner cleanly.
+    drop(c1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut c4 = TcpStream::connect(addr).await.expect("c4");
+    let mut b4 = [0u8; 64];
+    let n4 = tokio::time::timeout(Duration::from_secs(2), c4.read(&mut b4))
+        .await
+        .expect("c4 banner timeout")
+        .expect("c4 read");
+    assert!(std::str::from_utf8(&b4[..n4]).unwrap_or("").starts_with("SSH-2.0-"));
+
+    drop(c2);
+    drop(c4);
+    let _ = tx.send(true);
+    task.await.expect("join").expect("ok");
+}

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use arc_swap::ArcSwap;
 use haldir_core::{ActorKey, EnforcementCommand, canonical_ip};
@@ -13,6 +13,10 @@ use crate::{EnforceError, Enforcer};
 mod apply;
 
 use apply::{apply_to_snapshot, prune_expired};
+
+/// Default hard cap on tracked rules per table (`ip_rules`, `session_rules`, `workload_rules`).
+pub const DEFAULT_MAX_BAN_ENTRIES: usize = 65_536;
+const PRUNE_INTERVAL: u64 = 256;
 
 /// Fast-path enforcement verdict returned by [`BanTable::check`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,11 +66,20 @@ pub(super) struct BanSnapshot {
 #[derive(Debug)]
 pub struct BanTable {
     state: ArcSwap<BanSnapshot>,
+    write_mu: Mutex<u64>,
+    max_entries: usize,
 }
 
 impl BanTable {
-    /// Creates an empty [`BanTable`] enforcing `allowlist` precedence on every lookup and write.
+    /// Creates an empty [`BanTable`] enforcing `allowlist` precedence and the default entry cap.
     pub fn new(allowlist: Vec<IpNet>) -> Self {
+        Self::with_max_entries(allowlist, DEFAULT_MAX_BAN_ENTRIES)
+    }
+
+    /// Creates an empty [`BanTable`] with an explicit hard entry cap (clamped to >= 1) on
+    /// `ip_rules`, `session_rules`, and `workload_rules`. Active `revoked_credentials` are never
+    /// evicted by this cap.
+    pub fn with_max_entries(allowlist: Vec<IpNet>, max_entries: usize) -> Self {
         let normalized = allowlist.into_iter().map(canonicalize_net).collect();
         let snapshot = BanSnapshot {
             allowlist: normalized,
@@ -77,6 +90,8 @@ impl BanTable {
         };
         Self {
             state: ArcSwap::from_pointee(snapshot),
+            write_mu: Mutex::new(0),
+            max_entries: max_entries.max(1),
         }
     }
 
@@ -143,15 +158,22 @@ impl BanTable {
         }
     }
 
-    /// Atomically applies `cmd` using lock-free read-copy-update (`ArcSwap::rcu`) and prunes
-    /// entries expired at or before `now_ms`.
+    /// Atomically applies `cmd` under a single-writer lock while keeping [`BanTable::check`]
+    /// 100% lock-free via `ArcSwap::load()`, pruning periodically or on table capacity pressure.
     pub fn apply(&self, cmd: &EnforcementCommand, now_ms: u64) {
-        self.state.rcu(|current| {
-            let mut next = (**current).clone();
+        let mut applies = self.write_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        *applies = applies.wrapping_add(1);
+
+        let current = self.state.load();
+        let mut next = (**current).clone();
+        let near_cap = next.ip_rules.len() >= self.max_entries
+            || next.session_rules.len() >= self.max_entries
+            || next.workload_rules.len() >= self.max_entries;
+        if (*applies).is_multiple_of(PRUNE_INTERVAL) || near_cap {
             prune_expired(&mut next, now_ms);
-            apply_to_snapshot(&mut next, cmd, now_ms);
-            next
-        });
+        }
+        apply_to_snapshot(&mut next, cmd, now_ms, self.max_entries);
+        self.state.store(Arc::new(next));
     }
 }
 

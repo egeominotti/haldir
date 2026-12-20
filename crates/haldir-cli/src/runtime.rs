@@ -15,9 +15,13 @@ use tracing::{info, warn};
 
 use crate::banner::print_banner;
 use crate::error::CliError;
-use crate::runtime_wiring::{build_enforcers, now_unix_ms, spawn_tetragon_ingestors};
+use crate::runtime_wiring::{
+    build_enforcers, now_unix_ms, spawn_retention_pruner, spawn_tetragon_ingestors,
+};
 use crate::secrets::LoadedSecrets;
 use crate::telemetry::build_metrics_renderer;
+
+const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Runtime startup flags controlling banner output and Prometheus recorder installation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +64,10 @@ impl HaldirRuntime {
             .map_err(|err| CliError::Config(err.to_string()))?;
         print_banner(opts.quiet);
 
-        let store = SqliteStore::open(Path::new(&cfg.storage.sqlite_path))?;
+        let store = SqliteStore::open_with_busy_timeout(
+            Path::new(&cfg.storage.sqlite_path),
+            cfg.storage.busy_timeout_ms,
+        )?;
         let existing_canaries = store.load_all_canaries_async().await?;
         let mut engine = CanaryEngine::new(secrets.keyring.clone(), existing_canaries);
 
@@ -169,6 +176,7 @@ impl HaldirRuntime {
         let worker_rx = shutdown_rx.clone();
         tasks.push(tokio::spawn(worker.run_until_shutdown(worker_rx)));
 
+        spawn_retention_pruner(&cfg, &store, &shutdown_rx, &mut tasks);
         spawn_tetragon_ingestors(&cfg, &ban_table, &store, &shutdown_rx, &mut tasks);
 
         info!(
@@ -224,12 +232,31 @@ impl HaldirRuntime {
     pub async fn shutdown(self) -> Result<(), CliError> {
         metrics::gauge!("haldir_runtime_up").set(0.0);
         let _ = self.shutdown_tx.send(true);
-        for task in self.tasks {
-            task.await.map_err(|err| CliError::TaskJoin(err.to_string()))?;
+        let mut tasks = self.tasks;
+        let joined = tokio::time::timeout(SHUTDOWN_DEADLINE, async {
+            for task in &mut tasks {
+                if let Err(err) = task.await {
+                    warn!(error = %err, "background runtime task failed during shutdown");
+                }
+            }
+        })
+        .await;
+        if joined.is_err() {
+            warn!("shutdown task join deadline exceeded; aborting remaining tasks");
+            for task in &tasks {
+                task.abort();
+            }
         }
-        let drain_worker = OutboxWorker::new(self.store.clone(), self.final_enforcers, self.backoff_cfg);
-        if let Err(err) = drain_worker.run_once(now_unix_ms()).await {
-            warn!(error = %err, "final outbox drain encountered errors");
+        let drain_worker = OutboxWorker::new(
+            self.store.clone(),
+            self.final_enforcers,
+            self.backoff_cfg,
+        )
+        .with_enforcer_timeout(SHUTDOWN_DEADLINE);
+        match tokio::time::timeout(SHUTDOWN_DEADLINE, drain_worker.run_once(now_unix_ms())).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => warn!(error = %err, "final outbox drain encountered errors"),
+            Err(_) => warn!("final outbox drain timed out during shutdown"),
         }
         self.store.close_async().await?;
         info!("haldir runtime stopped cleanly");

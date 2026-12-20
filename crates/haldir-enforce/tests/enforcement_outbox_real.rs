@@ -22,7 +22,9 @@ use haldir_enforce::webhook::{
     WebhookEnforcerConfig, verify_hmac_sha256_header,
 };
 use haldir_enforce::worker::{BackoffConfig, OutboxWorker};
-use haldir_enforce::xdp::{XdpMapKey, plan_xdp_update};
+use haldir_enforce::xdp::{
+    XdpMapKey, plan_xdp_update, xdp_v4_key_is_allowlisted, xdp_v6_key_is_allowlisted,
+};
 use haldir_enforce::{AuditOnlyEnforcer, Enforcer};
 use haldir_storage::SqliteStore;
 use hmac::{Hmac, KeyInit, Mac};
@@ -1068,4 +1070,212 @@ async fn test_outbox_stale_drop_retry_does_not_overwrite_newer_tarpit() {
     assert_eq!(ban_table.check(&ttl_actor, None, 630_000), BanVerdict::Allow);
 
     store.close_async().await.expect("close");
+}
+
+#[tokio::test]
+async fn test_ban_table_entry_cap_evicts_expired_then_soonest_and_preserves_revoked_creds() {
+    let table = Arc::new(BanTable::with_max_entries(Vec::new(), 3));
+
+    // Active revoked credentials are NEVER silently evicted by the rule entry cap.
+    let mut cred_hashes = Vec::new();
+    for idx in 1u8..=5 {
+        let hash = [idx; 32];
+        cred_hashes.push(hash);
+        let cmd = EnforcementCommand::new(
+            EnforcementAction::RevokeCredential {
+                canary_id: CanaryId([idx; 8]),
+                token_hash: hash,
+            },
+            Some(CanaryId([idx; 8])),
+            1,
+            1_000,
+            0,
+        );
+        table.apply(&cmd, 1_000);
+    }
+
+    // Fill ip_rules to cap=3: ip1 expires soonest (t=11_000), ip2 at t=101_000, ip3 at t=201_000.
+    let ip1 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+    let ip2 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
+    let ip3 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3));
+    let ip4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 4));
+    let ip5 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5));
+
+    for (ip, ttl) in [(ip1, 10), (ip2, 100), (ip3, 200)] {
+        let cmd = EnforcementCommand::new(
+            EnforcementAction::DropIp { ip, ttl_secs: ttl },
+            None,
+            1,
+            1_000,
+            ttl,
+        );
+        table.apply(&cmd, 1_000);
+    }
+
+    // At t=15_000, ip1 is expired; inserting ip4 evicts expired ip1 while keeping active ip2 & ip3.
+    let cmd4 = EnforcementCommand::new(
+        EnforcementAction::DropIp {
+            ip: ip4,
+            ttl_secs: 300,
+        },
+        None,
+        1,
+        15_000,
+        300,
+    );
+    table.apply(&cmd4, 15_000);
+    assert_eq!(table.check(&ActorKey::Ip(ip1), None, 15_000), BanVerdict::Allow);
+    assert_eq!(table.check(&ActorKey::Ip(ip2), None, 15_000), BanVerdict::Drop);
+    assert_eq!(table.check(&ActorKey::Ip(ip3), None, 15_000), BanVerdict::Drop);
+    assert_eq!(table.check(&ActorKey::Ip(ip4), None, 15_000), BanVerdict::Drop);
+
+    // At t=15_000, all 3 entries (ip2=101s, ip3=201s, ip4=315s) are active; inserting ip5 (415s)
+    // evicts soonest-expiring ip2 while preserving ip3, ip4, ip5.
+    let cmd5 = EnforcementCommand::new(
+        EnforcementAction::DropIp {
+            ip: ip5,
+            ttl_secs: 400,
+        },
+        None,
+        1,
+        15_000,
+        400,
+    );
+    table.apply(&cmd5, 15_000);
+    assert_eq!(table.check(&ActorKey::Ip(ip2), None, 15_000), BanVerdict::Allow);
+    assert_eq!(table.check(&ActorKey::Ip(ip3), None, 15_000), BanVerdict::Drop);
+    assert_eq!(table.check(&ActorKey::Ip(ip4), None, 15_000), BanVerdict::Drop);
+    assert_eq!(table.check(&ActorKey::Ip(ip5), None, 15_000), BanVerdict::Drop);
+
+    // All 5 active revoked credentials remain enforced despite ip_rules eviction pressure.
+    let probe = ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)));
+    for hash in cred_hashes {
+        assert_eq!(table.check(&probe, Some(hash), 15_000), BanVerdict::Drop);
+    }
+
+    // Concurrent single-writer applies + lock-free reads never panic or corrupt state.
+    let mut joins = Vec::new();
+    for worker in 0u8..8 {
+        let t = Arc::clone(&table);
+        joins.push(tokio::spawn(async move {
+            for seq in 0u8..40 {
+                let ip = IpAddr::V4(Ipv4Addr::new(203, 0, worker, seq));
+                let cmd = EnforcementCommand::new(
+                    EnforcementAction::DropIp { ip, ttl_secs: 60 },
+                    None,
+                    1,
+                    20_000 + u64::from(seq),
+                    60,
+                );
+                t.apply(&cmd, 20_000 + u64::from(seq));
+                let _ = t.check(&ActorKey::Ip(ip), None, 20_000 + u64::from(seq));
+            }
+        }));
+    }
+    for j in joins {
+        j.await.expect("concurrent join");
+    }
+}
+
+struct HangingEnforcer;
+
+impl Enforcer for HangingEnforcer {
+    fn name(&self) -> &'static str {
+        "hanging_enforcer"
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _cmd: &'a EnforcementCommand,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), haldir_enforce::EnforceError>> + Send + 'a>,
+    > {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_outbox_worker_enforcer_timeout_schedules_retry() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = SqliteStore::open(&dir.path().join("timeout.sqlite")).expect("open sqlite");
+
+    let actor = ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77)));
+    let action = EnforcementAction::DropIp {
+        ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77)),
+        ttl_secs: 120,
+    };
+    let cmd = EnforcementCommand::new(action.clone(), None, 1, 1_000, 120);
+    let (trip, audit) = sample_trip_and_audit(&actor, &action, 1_000);
+    store
+        .record_trip_and_enqueue_atomic_async(&trip, &[cmd], &audit)
+        .await
+        .expect("enqueue");
+
+    let backoff = BackoffConfig {
+        max_attempts: 3,
+        initial_backoff_ms: 500,
+        max_backoff_ms: 5_000,
+        jitter_ms: 0,
+        batch_limit: 16,
+        poll_interval: Duration::from_millis(25),
+    };
+    let worker = OutboxWorker::new(store.clone(), vec![Arc::new(HangingEnforcer)], backoff)
+        .with_enforcer_timeout(Duration::from_millis(80));
+
+    let started = std::time::Instant::now();
+    let stats = worker.run_once(1_000).await.expect("run_once");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "run_once should bound hanging enforcer via timeout, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(stats.claimed, 1);
+    assert_eq!(stats.delivered, 0);
+    assert_eq!(stats.failed, 1);
+
+    let retry = store
+        .claim_pending_outbox_async(2_000, 10)
+        .await
+        .expect("claim retry");
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].attempts, 1);
+    assert!(
+        retry[0]
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("timed out"),
+        "expected timeout error recorded, got {:?}",
+        retry[0].last_error
+    );
+    store.close_async().await.expect("close");
+}
+
+#[test]
+fn test_xdp_allowlist_key_matching_for_startup_purge() {
+    let allowlist: Vec<IpNet> = vec![
+        "192.0.2.0/24".parse().expect("v4 cidr"),
+        "2001:db8::/32".parse().expect("v6 cidr"),
+    ];
+
+    let stale_v4 = u32::from_ne_bytes(Ipv4Addr::new(192, 0, 2, 55).octets());
+    let outside_v4 = u32::from_ne_bytes(Ipv4Addr::new(198, 51, 100, 55).octets());
+    assert!(xdp_v4_key_is_allowlisted(stale_v4, &allowlist));
+    assert!(!xdp_v4_key_is_allowlisted(outside_v4, &allowlist));
+
+    let mapped_v6 = Ipv6Key {
+        octets: Ipv4Addr::new(192, 0, 2, 55).to_ipv6_mapped().octets(),
+    };
+    let stale_v6 = Ipv6Key {
+        octets: "2001:db8::abcd".parse::<Ipv6Addr>().expect("v6").octets(),
+    };
+    let outside_v6 = Ipv6Key {
+        octets: "2001:db9::1".parse::<Ipv6Addr>().expect("v6").octets(),
+    };
+    assert!(xdp_v6_key_is_allowlisted(mapped_v6, &allowlist));
+    assert!(xdp_v6_key_is_allowlisted(stale_v6, &allowlist));
+    assert!(!xdp_v6_key_is_allowlisted(outside_v6, &allowlist));
 }

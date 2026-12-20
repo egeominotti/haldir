@@ -11,6 +11,8 @@ use thiserror::Error;
 use tokio::sync::{Semaphore, mpsc};
 
 const DEFAULT_PROXY_V2_TIMEOUT_MS: u64 = 250;
+const DEFAULT_HEADER_READ_TIMEOUT_SECS: u64 = 5;
+const DEFAULT_PERSIST_PERMITS: usize = 256;
 const DEFAULT_TARPIT_CHUNK_DELAY_MS: u64 = 250;
 const DEFAULT_TARPIT_MAX_CHUNKS: usize = 32;
 const DEFAULT_TARPIT_MAX_SESSIONS: usize = 256;
@@ -47,6 +49,9 @@ pub enum HttpError {
 pub struct HttpServerConfig {
     pub policy: HaldirConfig,
     pub proxy_v2_read_timeout: Duration,
+    pub header_read_timeout: Duration,
+    pub max_connections: Option<usize>,
+    pub persist_permits: usize,
     pub tarpit_chunk_delay: Duration,
     pub tarpit_max_chunks: usize,
     pub tarpit_max_sessions: usize,
@@ -58,6 +63,9 @@ impl HttpServerConfig {
         Self {
             policy,
             proxy_v2_read_timeout: Duration::from_millis(DEFAULT_PROXY_V2_TIMEOUT_MS),
+            header_read_timeout: Duration::from_secs(DEFAULT_HEADER_READ_TIMEOUT_SECS),
+            max_connections: None,
+            persist_permits: DEFAULT_PERSIST_PERMITS,
             tarpit_chunk_delay: Duration::from_millis(DEFAULT_TARPIT_CHUNK_DELAY_MS),
             tarpit_max_chunks: DEFAULT_TARPIT_MAX_CHUNKS,
             tarpit_max_sessions: DEFAULT_TARPIT_MAX_SESSIONS,
@@ -89,6 +97,7 @@ pub(crate) struct HttpState {
     pub(crate) metrics_renderer: Option<MetricsRenderer>,
     pub(crate) inline_permits: Arc<Semaphore>,
     pub(crate) tarpit_permits: Arc<Semaphore>,
+    pub(crate) persist_permits: Arc<Semaphore>,
     pub(crate) http_client: reqwest::Client,
     pub(crate) tarpit: CognitiveTarpit,
     pub(crate) tarpit_chunk_delay: Duration,

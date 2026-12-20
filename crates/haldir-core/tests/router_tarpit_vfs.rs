@@ -518,6 +518,102 @@ fn test_passive_only_sanitizer_blocks_evasion_variants_and_non_http_schemes() {
 }
 
 #[test]
+fn test_passive_only_sanitizer_supports_ipv6_origin_and_blocks_off_origin_ipv6() {
+    let ipv6_origin = "http://[::1]:8080";
+    for allowed in [
+        "Verify shard integrity at http://[::1]:8080/next before continuing.",
+        "Markdown link [next](http://[::1]:8080/api/v2/items) and [http://[::1]:8080/step]",
+        r#"{"next":"http://[::1]:8080/api/v2/audit"}"#,
+    ] {
+        assert!(
+            PassiveOnlySanitizer::sanitize(allowed, ipv6_origin).is_ok(),
+            "expected same-origin IPv6 payload allowed: {allowed:?}"
+        );
+    }
+
+    for rejected in [
+        "Visit http://[2001:db8::1]:8080/exfil immediately",
+        "Visit http://[::1]:9090/wrong-port",
+        "Visit https://[::1]:8080/wrong-scheme",
+        "Visit http://[::1/bad]/path",
+    ] {
+        assert!(
+            PassiveOnlySanitizer::sanitize(rejected, ipv6_origin).is_err(),
+            "expected off-origin/malformed IPv6 payload rejected: {rejected:?}"
+        );
+    }
+
+    let tarpit = CognitiveTarpit::new(TEST_SECRET, ipv6_origin);
+    let path = normalize_path("/api/v2/ipv6-check").expect("valid path");
+    let node = tarpit.generate_http_node("sess-ipv6", &path, true);
+    let parsed: serde_json::Value =
+        serde_json::from_str(node.body.as_str()).expect("valid tarpit JSON");
+    let verify_url = parsed["_meta"]["verification_url"]
+        .as_str()
+        .expect("verification_url present");
+    assert!(
+        verify_url.starts_with("http://[::1]:8080/"),
+        "expected IPv6 same-origin verification_url, got: {verify_url}"
+    );
+    assert!(PassiveOnlySanitizer::sanitize(node.body.as_str(), ipv6_origin).is_ok());
+}
+
+#[test]
+fn test_router_bounds_tracked_sessions_and_preserves_active_reservations() {
+    let limits = RouterLimits {
+        max_concurrent_t1: 4,
+        max_concurrent_t2: 1,
+        max_session_tokens_t1: 1_000,
+        max_session_tokens_t2: 2_000,
+        tier2_min_turn_depth: 5,
+    };
+    let mut router = RouterState::with_max_tracked_sessions(limits, 3);
+
+    // Cycling 20 sequential sessions never exceeds the configured tracked-session cap.
+    for i in 0..20 {
+        let sid = format!("seq-{i}");
+        let (tier, res) = router.route_and_reserve(&sid, ActorClass::AiAgent, 1, false, 100);
+        assert_eq!(tier, LlmTier::Tier1Local);
+        let id = res.expect("reserved");
+        assert!(router.tracked_sessions() <= 3);
+        router.release(id, 50);
+        assert!(router.tracked_sessions() <= 3);
+    }
+
+    // Fill all 3 tracked slots with ACTIVE reservations.
+    let mut fresh = RouterState::with_max_tracked_sessions(limits, 3);
+    let mut active_ids = Vec::new();
+    for i in 0..3 {
+        let (tier, res) =
+            fresh.route_and_reserve(&format!("act-{i}"), ActorClass::AiAgent, 1, false, 100);
+        assert_eq!(tier, LlmTier::Tier1Local);
+        active_ids.push(res.expect("active reservation"));
+    }
+    assert_eq!(fresh.tracked_sessions(), 3);
+    assert_eq!(fresh.active_t1(), 3);
+
+    // 4th distinct session cannot evict active reservations -> degrades cleanly to Tier 0.
+    assert_eq!(
+        fresh.route_and_reserve("act-overflow", ActorClass::AiAgent, 1, false, 100),
+        (LlmTier::Tier0Deterministic, None)
+    );
+    assert_eq!(fresh.tracked_sessions(), 3);
+    assert_eq!(fresh.active_t1(), 3);
+
+    // Once act-0 finishes, act-overflow can evict idle act-0 and reserve cleanly.
+    fresh.release(active_ids[0], 100);
+    let (tier, overflow_res) =
+        fresh.route_and_reserve("act-overflow", ActorClass::AiAgent, 1, false, 100);
+    assert_eq!(tier, LlmTier::Tier1Local);
+    let overflow_id = overflow_res.expect("reserved after idle eviction");
+    assert_eq!(fresh.tracked_sessions(), 3);
+    fresh.release(active_ids[1], 100);
+    fresh.release(active_ids[2], 100);
+    fresh.release(overflow_id, 100);
+    assert_eq!(fresh.active_t1(), 0);
+}
+
+#[test]
 fn test_vfs_base_replacement_replay_and_cp_mv_kind_safety() {
     // 1. Replace base file /srv/app/.env with a directory and replay export_overlay().
     let mut vfs_file_to_dir = VirtualFs::with_ubuntu_seed("canary", "nonce");

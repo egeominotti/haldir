@@ -995,3 +995,384 @@ async fn test_standalone_env_aws_canary_triggers_sigv4_block() {
 
     let _ = shutdown.send(true);
 }
+
+#[tokio::test]
+async fn test_http_header_read_timeout_and_pre_http_connection_cap() {
+    // Part A: slowloris incomplete HTTP/1 headers are closed by header_read_timeout.
+    let policy_a = base_policy(DeploymentMode::Standalone);
+    let mut cfg_a = HttpServerConfig::new(policy_a);
+    cfg_a.header_read_timeout = Duration::from_millis(150);
+    let (deps_a, _) = test_deps(
+        Vec::new(),
+        CanaryEngine::new(test_keyring(), Vec::new()),
+        None,
+        None,
+    );
+    let (addr_a, _admin_a, shutdown_a) = spawn_haldir(cfg_a, deps_a).await;
+
+    let mut slow = TcpStream::connect(addr_a).await.unwrap();
+    slow.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        .await
+        .unwrap();
+    let mut buf = [0u8; 64];
+    let read_res = tokio::time::timeout(Duration::from_secs(2), slow.read(&mut buf))
+        .await
+        .expect("header_read_timeout should close slowloris peer promptly");
+    assert!(
+        matches!(read_res, Ok(0) | Err(_)),
+        "expected EOF/reset on slow headers, got {read_res:?}"
+    );
+    let _ = shutdown_a.send(true);
+
+    // Part B: pre-HTTP connection cap sheds excess TCP sockets before spawning tasks.
+    let policy_b = base_policy(DeploymentMode::Standalone);
+    let mut cfg_b = HttpServerConfig::new(policy_b);
+    cfg_b.max_connections = Some(2);
+    cfg_b.header_read_timeout = Duration::from_secs(10);
+    let (deps_b, _) = test_deps(
+        Vec::new(),
+        CanaryEngine::new(test_keyring(), Vec::new()),
+        None,
+        None,
+    );
+    let (addr_b, _admin_b, shutdown_b) = spawn_haldir(cfg_b, deps_b).await;
+
+    // Hold 2 connections open by sending partial request lines (still inside 10s header timeout).
+    let mut hold1 = TcpStream::connect(addr_b).await.unwrap();
+    hold1.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+    let mut hold2 = TcpStream::connect(addr_b).await.unwrap();
+    hold2.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 3rd connection exceeds max_connections=2 and must be shed immediately without HTTP response.
+    let mut shed = TcpStream::connect(addr_b).await.unwrap();
+    let _ = shed
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await;
+    let mut shed_buf = [0u8; 64];
+    let shed_res = tokio::time::timeout(Duration::from_secs(2), shed.read(&mut shed_buf))
+        .await
+        .expect("shed connection should close immediately");
+    assert!(
+        matches!(shed_res, Ok(0) | Err(_)),
+        "3rd connection above cap must be shed without HTTP reply, got {shed_res:?}"
+    );
+
+    // Dropping one held connection frees a slot for a normal HTTP request.
+    drop(hold1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let resp = reqwest::Client::new()
+        .get(format!("http://{addr_b}/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    drop(hold2);
+    let _ = shutdown_b.send(true);
+}
+
+#[tokio::test]
+async fn test_nat_safe_inline_and_forward_auth_isolate_sessions_on_shared_ip() {
+    // Part A: Inline mode with nat_safe_inline_blocking = true isolates sessions from 127.0.0.1.
+    let upstream_app = Router::new().route(
+        "/api/data",
+        get(|| async { (StatusCode::OK, "real-upstream-ok") }),
+    );
+    let (upstream_addr, upstream_shutdown) = spawn_upstream(upstream_app).await;
+
+    let engine_a = CanaryEngine::new(test_keyring(), Vec::new());
+    let route_tok = engine_a.mint_stateless(
+        CanaryKind::Route,
+        CanaryId([0xA1; 8]),
+        DEFAULT_HTTP_ROUTE_SCOPE,
+    );
+
+    let mut inline_policy = base_policy(DeploymentMode::Inline);
+    inline_policy.nat_safe_inline_blocking = true;
+    inline_policy.trusted_proxies = Vec::new();
+    inline_policy.http.upstream_url = Some(format!("http://{upstream_addr}"));
+    inline_policy.http.allowed_origin = "http://127.0.0.1".to_owned();
+
+    let mut cfg_a = HttpServerConfig::new(inline_policy);
+    cfg_a.tarpit_chunk_delay = Duration::from_millis(1);
+    cfg_a.tarpit_max_chunks = 2;
+    let (deps_a, _) = test_deps(Vec::new(), engine_a, None, None);
+    let (proxy_addr, _admin_a, shutdown_a) = spawn_haldir(cfg_a, deps_a).await;
+
+    let client = reqwest::Client::new();
+    // Client A (BadAgent/1.0) from 127.0.0.1 trips the route canary.
+    let trip_a = client
+        .get(format!("http://{proxy_addr}/_internal/canary/{route_tok}"))
+        .header("user-agent", "BadAgent/1.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trip_a.status(), StatusCode::FORBIDDEN);
+
+    // Client A follow-up on /api/data is diverted to tarpit (never reaches upstream).
+    let followup_a = client
+        .get(format!("http://{proxy_addr}/api/data"))
+        .header("user-agent", "BadAgent/1.0")
+        .send()
+        .await
+        .unwrap();
+    let body_a = followup_a.text().await.unwrap();
+    assert_ne!(body_a, "real-upstream-ok");
+
+    // Client B (GoodBrowser/2.0) from the SAME IP 127.0.0.1 passes cleanly to upstream.
+    let benign_b = client
+        .get(format!("http://{proxy_addr}/api/data"))
+        .header("user-agent", "GoodBrowser/2.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(benign_b.status(), StatusCode::OK);
+    assert_eq!(benign_b.text().await.unwrap(), "real-upstream-ok");
+
+    let _ = shutdown_a.send(true);
+    let _ = upstream_shutdown.send(true);
+
+    // Part B: ForwardAuth mode with nat_safe_inline_blocking = true isolates shared NAT IP.
+    let engine_b = CanaryEngine::new(test_keyring(), Vec::new());
+    let route_tok_b = engine_b.mint_stateless(
+        CanaryKind::Route,
+        CanaryId([0xB2; 8]),
+        DEFAULT_HTTP_ROUTE_SCOPE,
+    );
+    let mut fa_policy = base_policy(DeploymentMode::ForwardAuth);
+    fa_policy.nat_safe_inline_blocking = true;
+    let (deps_b, _) = test_deps(Vec::new(), engine_b, None, None);
+    let (_fa_addr, fa_admin_addr, shutdown_b) =
+        spawn_haldir(HttpServerConfig::new(fa_policy), deps_b).await;
+
+    let fa_trip = client
+        .get(format!("http://{fa_admin_addr}/_haldir/check"))
+        .header("x-forwarded-for", "198.51.100.77")
+        .header("x-forwarded-uri", format!("/_internal/canary/{route_tok_b}"))
+        .header("user-agent", "BadAgent/1.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fa_trip.status(), StatusCode::FORBIDDEN);
+
+    let fa_a_next = client
+        .get(format!("http://{fa_admin_addr}/_haldir/check"))
+        .header("x-forwarded-for", "198.51.100.77")
+        .header("x-forwarded-uri", "/api/data")
+        .header("user-agent", "BadAgent/1.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fa_a_next.headers().get("x-haldir-decision").unwrap(), "tarpit");
+    assert_eq!(fa_a_next.headers().get("x-haldir-action").unwrap(), "tarpit");
+
+    let fa_b_next = client
+        .get(format!("http://{fa_admin_addr}/_haldir/check"))
+        .header("x-forwarded-for", "198.51.100.77")
+        .header("x-forwarded-uri", "/api/data")
+        .header("user-agent", "GoodBrowser/2.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fa_b_next.status(), StatusCode::OK);
+    assert_eq!(fa_b_next.headers().get("x-haldir-decision").unwrap(), "allow");
+
+    let _ = shutdown_b.send(true);
+}
+
+#[tokio::test]
+async fn test_inline_proxy_skips_html_canary_injection_on_head_and_204() {
+    let upstream_app = Router::new()
+        .route(
+            "/page",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [("content-type", "text/html; charset=utf-8")],
+                    "<html>hi</html>",
+                )
+            })
+            .head(|| async {
+                (
+                    StatusCode::OK,
+                    [
+                        ("content-type", "text/html; charset=utf-8"),
+                        ("content-length", "15"),
+                    ],
+                    "",
+                )
+            }),
+        )
+        .route(
+            "/empty",
+            get(|| async {
+                (
+                    StatusCode::NO_CONTENT,
+                    [("content-type", "text/html; charset=utf-8")],
+                    "",
+                )
+            }),
+        );
+    let (upstream_addr, upstream_shutdown) = spawn_upstream(upstream_app).await;
+
+    let mut policy = base_policy(DeploymentMode::Inline);
+    policy.http.upstream_url = Some(format!("http://{upstream_addr}"));
+    policy.http.inject_web_canaries = true;
+    let (deps, _) = test_deps(
+        Vec::new(),
+        CanaryEngine::new(test_keyring(), Vec::new()),
+        None,
+        None,
+    );
+    let (proxy_addr, _admin_addr, shutdown) =
+        spawn_haldir(HttpServerConfig::new(policy), deps).await;
+
+    let client = reqwest::Client::new();
+    // Normal GET text/html still receives HTML canary comment.
+    let get_resp = client
+        .get(format!("http://{proxy_addr}/page"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    assert!(get_resp.headers().contains_key("x-request-trace"));
+    let get_body = get_resp.text().await.unwrap();
+    assert!(get_body.contains("<!-- haldir-ref:"));
+
+    // HEAD response must NOT be corrupted with canary body or trace header.
+    let head_resp = client
+        .head(format!("http://{proxy_addr}/page"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head_resp.status(), StatusCode::OK);
+    assert!(!head_resp.headers().contains_key("x-request-trace"));
+    assert_eq!(
+        head_resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some("15")
+    );
+    assert!(head_resp.bytes().await.unwrap().is_empty());
+
+    // 204 No Content must NOT be corrupted even with text/html Content-Type.
+    let no_content = client
+        .get(format!("http://{proxy_addr}/empty"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_content.status(), StatusCode::NO_CONTENT);
+    assert!(!no_content.headers().contains_key("x-request-trace"));
+    assert!(no_content.bytes().await.unwrap().is_empty());
+
+    let _ = shutdown.send(true);
+    let _ = upstream_shutdown.send(true);
+}
+
+#[tokio::test]
+async fn test_ingest_canary_trip_does_not_mutate_ban_table_when_store_fails() {
+    let dir = TempDir::new().unwrap();
+    let store = SqliteStore::open(&dir.path().join("closed.db")).unwrap();
+    store.close().unwrap();
+
+    let policy = base_policy(DeploymentMode::Standalone);
+    let (deps, ban_table) = test_deps(
+        Vec::new(),
+        CanaryEngine::new(test_keyring(), Vec::new()),
+        Some(store),
+        Some(INGEST_SECRET.to_vec()),
+    );
+    let (_addr, admin_addr, shutdown) = spawn_haldir(HttpServerConfig::new(policy), deps).await;
+
+    let payload = json!({
+        "kind": "aws_access_key",
+        "token": "AKIATESTCLOSEDSTORE01",
+        "actor_ip": "203.0.113.199",
+        "ttl_secs": 600
+    });
+    let body = serde_json::to_vec(&payload).unwrap();
+    let sig = compute_hmac_sha256_header(INGEST_SECRET, &body).unwrap();
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{admin_addr}/_haldir/ingest/canary-trip"))
+        .header("content-type", "application/json")
+        .header("x-haldir-signature-256", sig)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let token_hash: [u8; 32] = Sha256::digest(b"AKIATESTCLOSEDSTORE01").into();
+    assert_eq!(
+        ban_table.check(
+            &ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 199))),
+            Some(token_hash),
+            now_ms()
+        ),
+        BanVerdict::Allow,
+        "BanTable must not mutate when durable SQLite persistence fails"
+    );
+
+    let _ = shutdown.send(true);
+}
+
+#[tokio::test]
+async fn test_tarpit_stream_releases_permit_immediately_on_client_disconnect() {
+    let mut policy = base_policy(DeploymentMode::Standalone);
+    policy.http.tarpit_permits = 1;
+    policy.http.tarpit_idle_timeout_secs = 30;
+    let mut cfg = HttpServerConfig::new(policy);
+    cfg.tarpit_chunk_delay = Duration::from_secs(30);
+    cfg.tarpit_max_chunks = 10;
+
+    let (deps, _) = test_deps(
+        Vec::new(),
+        CanaryEngine::new(test_keyring(), Vec::new()),
+        None,
+        None,
+    );
+    let (addr, _admin_addr, shutdown) = spawn_haldir(cfg, deps).await;
+
+    // Client 1 opens the single tarpit permit, reads the first chunk, and immediately disconnects.
+    let mut raw1 = TcpStream::connect(addr).await.unwrap();
+    raw1.write_all(b"GET /tarpit/node-a HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head_buf = [0u8; 256];
+    let n = tokio::time::timeout(Duration::from_secs(2), raw1.read(&mut head_buf))
+        .await
+        .expect("first tarpit chunk")
+        .unwrap();
+    assert!(n > 0);
+    drop(raw1);
+
+    // Client 2 must acquire the tarpit permit well before the 30s chunk_delay expires.
+    let started = Instant::now();
+    let mut succeeded = false;
+    while started.elapsed() < Duration::from_secs(3) {
+        let mut raw2 = TcpStream::connect(addr).await.unwrap();
+        raw2.write_all(b"GET /tarpit/node-b HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf2 = [0u8; 256];
+        let n2 = tokio::time::timeout(Duration::from_secs(1), raw2.read(&mut buf2))
+            .await
+            .expect("second tarpit response")
+            .unwrap();
+        let text = String::from_utf8_lossy(&buf2[..n2]);
+        if text.starts_with("HTTP/1.1 200") {
+            succeeded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        succeeded,
+        "tarpit permit should release immediately on client disconnect instead of waiting 30s"
+    );
+
+    let _ = shutdown.send(true);
+}

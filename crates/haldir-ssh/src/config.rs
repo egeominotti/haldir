@@ -52,6 +52,7 @@ pub struct SshServerConfig {
     /// Maximum pre-banner lines dripped per blocked connection (`0` = unlimited until disconnect/shutdown).
     pub tarpit_max_lines: usize,
     pub max_sessions: usize,
+    pub max_connections: Option<usize>,
     pub auth_rejection_delay: Duration,
     pub estimated_llm_tokens: u32,
 }
@@ -65,6 +66,7 @@ impl SshServerConfig {
             tarpit_interval: Duration::from_millis(DEFAULT_TARPIT_INTERVAL_MS),
             tarpit_max_lines: DEFAULT_TARPIT_MAX_LINES,
             max_sessions: DEFAULT_MAX_SESSIONS,
+            max_connections: None,
             auth_rejection_delay: Duration::from_millis(DEFAULT_AUTH_REJECTION_DELAY_MS),
             estimated_llm_tokens: DEFAULT_ESTIMATED_LLM_TOKENS,
         }

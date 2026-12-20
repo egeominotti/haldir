@@ -3,28 +3,21 @@ use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::Router;
-use axum::body::Body;
-use haldir_core::{CognitiveTarpit, DeploymentMode, canonical_ip};
-use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use haldir_core::{CognitiveTarpit, DeploymentMode};
 use reqwest::redirect::Policy;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
-use tokio::task::JoinSet;
-use tower::ServiceExt;
-use tracing::{debug, warn};
 
 use crate::auth_check::build_admin_router;
-use crate::context::is_trusted_peer;
+use crate::conn::{AcceptOptions, accept_loop};
 use crate::inline_proxy::build_inline_router;
-use crate::proxy_io::{PrefixedIo, read_proxy_v2_preamble};
 use crate::standalone::{build_standalone_router, register_standalone_env_canary};
-use crate::state::{HttpDeps, HttpError, HttpServerConfig, HttpState, PeerInfo};
+use crate::state::{HttpDeps, HttpError, HttpServerConfig, HttpState};
 
-const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const UPSTREAM_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const CONN_CAP_HEADROOM: usize = 64;
 
 /// Dual-listener HTTP/API/MCP server exposing both the traffic surface and internal admin/sidecar endpoints.
 pub struct HaldirHttpServer {
@@ -34,6 +27,8 @@ pub struct HaldirHttpServer {
     local_addr: SocketAddr,
     admin_addr: SocketAddr,
     proxy_v2_read_timeout: Duration,
+    header_read_timeout: Duration,
+    max_connections: usize,
 }
 
 impl HaldirHttpServer {
@@ -75,6 +70,9 @@ impl HaldirHttpServer {
         let http_client = reqwest::Client::builder()
             .redirect(Policy::none())
             .tcp_nodelay(true)
+            .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
+            .pool_idle_timeout(UPSTREAM_POOL_IDLE_TIMEOUT)
+            .read_timeout(UPSTREAM_READ_TIMEOUT)
             .pool_max_idle_per_host(64)
             .build()
             .map_err(|err| HttpError::ClientBuild(err.to_string()))?;
@@ -95,10 +93,21 @@ impl HaldirHttpServer {
             deps.canary_engine
         };
 
+        let max_connections = cfg
+            .max_connections
+            .unwrap_or_else(|| {
+                cfg.policy
+                    .http
+                    .inline_proxy_permits
+                    .saturating_add(cfg.policy.http.tarpit_permits)
+                    .saturating_add(CONN_CAP_HEADROOM)
+            })
+            .max(1);
         let tarpit = CognitiveTarpit::new(deps.node_secret, cfg.policy.http.allowed_origin.clone());
         let state = HttpState {
             inline_permits: Arc::new(Semaphore::new(cfg.policy.http.inline_proxy_permits)),
             tarpit_permits: Arc::new(Semaphore::new(cfg.policy.http.tarpit_permits)),
+            persist_permits: Arc::new(Semaphore::new(cfg.persist_permits.max(1))),
             policy: Arc::new(cfg.policy),
             upstream_url,
             ban_table: deps.ban_table,
@@ -124,6 +133,8 @@ impl HaldirHttpServer {
             local_addr,
             admin_addr,
             proxy_v2_read_timeout: cfg.proxy_v2_read_timeout,
+            header_read_timeout: cfg.header_read_timeout.max(Duration::from_millis(1)),
+            max_connections,
         })
     }
 
@@ -155,23 +166,20 @@ impl HaldirHttpServer {
         let state_admin = self.state;
         let main_shutdown = shutdown_rx.clone();
 
+        let main_opts = AcceptOptions {
+            proxy_v2_enabled,
+            proxy_v2_timeout: self.proxy_v2_read_timeout,
+            header_read_timeout: self.header_read_timeout,
+            max_connections: self.max_connections,
+        };
+        let admin_opts = AcceptOptions {
+            proxy_v2_enabled: false,
+            ..main_opts
+        };
+
         tokio::try_join!(
-            accept_loop(
-                main_listener,
-                main_router,
-                state_main,
-                proxy_v2_enabled,
-                self.proxy_v2_read_timeout,
-                main_shutdown,
-            ),
-            accept_loop(
-                admin_listener,
-                admin_router,
-                state_admin,
-                false,
-                self.proxy_v2_read_timeout,
-                shutdown_rx,
-            ),
+            accept_loop(main_listener, main_router, state_main, main_opts, main_shutdown),
+            accept_loop(admin_listener, admin_router, state_admin, admin_opts, shutdown_rx),
         )?;
 
         Ok(())
@@ -185,103 +193,4 @@ fn bind_std_listener(addr: &str) -> Result<StdTcpListener, HttpError> {
     })?;
     listener.set_nonblocking(true)?;
     Ok(listener)
-}
-
-async fn accept_loop(
-    listener: TcpListener,
-    router: Router,
-    state: HttpState,
-    proxy_v2_enabled: bool,
-    proxy_v2_timeout: Duration,
-    mut shutdown_rx: watch::Receiver<bool>,
-) -> Result<(), HttpError> {
-    let mut conns = JoinSet::new();
-    if *shutdown_rx.borrow() {
-        return Ok(());
-    }
-    loop {
-        tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    break;
-                }
-            }
-            accepted = listener.accept() => {
-                let (stream, remote_addr) = match accepted {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        warn!(error = %err, "TCP accept error");
-                        continue;
-                    }
-                };
-                if let Err(err) = stream.set_nodelay(true) {
-                    debug!(error = %err, "failed to set TCP_NODELAY");
-                }
-                let router_clone = router.clone();
-                let state_clone = state.clone();
-                conns.spawn(async move {
-                    handle_connection(
-                        stream,
-                        remote_addr,
-                        router_clone,
-                        state_clone,
-                        proxy_v2_enabled,
-                        proxy_v2_timeout,
-                    )
-                    .await;
-                });
-                while conns.try_join_next().is_some() {}
-            }
-        }
-    }
-
-    let _ = tokio::time::timeout(GRACEFUL_DRAIN_TIMEOUT, async {
-        while conns.join_next().await.is_some() {}
-    })
-    .await;
-    conns.abort_all();
-    Ok(())
-}
-
-async fn handle_connection(
-    mut stream: TcpStream,
-    remote_addr: SocketAddr,
-    router: Router,
-    state: HttpState,
-    proxy_v2_enabled: bool,
-    proxy_v2_timeout: Duration,
-) {
-    let tcp_peer = canonical_ip(remote_addr.ip());
-    let (proxy_v2_ip, leftover) = if proxy_v2_enabled && is_trusted_peer(tcp_peer, &state) {
-        match read_proxy_v2_preamble(&mut stream, proxy_v2_timeout).await {
-            Ok(pair) => pair,
-            Err(reason) => {
-                metrics::counter!("haldir_proxy_v2_rejected_total").increment(1);
-                debug!(peer = %tcp_peer, %reason, "rejected PROXY protocol v2 preamble");
-                return;
-            }
-        }
-    } else {
-        (None, Vec::new())
-    };
-
-    let peer_info = PeerInfo {
-        tcp_peer,
-        proxy_v2_ip,
-    };
-    let io = TokioIo::new(PrefixedIo::new(leftover, stream));
-    let svc = service_fn(move |mut req: hyper::Request<Incoming>| {
-        let app = router.clone();
-        req.extensions_mut().insert(peer_info);
-        let mapped = req.map(Body::new);
-        async move { app.oneshot(mapped).await }
-    });
-
-    if let Err(err) = http1::Builder::new()
-        .keep_alive(true)
-        .serve_connection(io, svc)
-        .await
-    {
-        debug!(peer = %tcp_peer, error = %err, "HTTP/1 connection closed with error");
-    }
 }

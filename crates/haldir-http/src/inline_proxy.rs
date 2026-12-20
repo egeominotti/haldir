@@ -215,10 +215,14 @@ async fn forward_upstream(
         .to_owned();
     let has_encoding = upstream_resp.headers().contains_key(CONTENT_ENCODING);
 
-    // Option A: NEVER inspect, buffer, or rewrite MCP or SSE streams.
+    // Option A: NEVER inspect, buffer, or rewrite MCP/SSE streams or bodyless HTTP responses.
     let is_mcp_or_sse = is_mcp_route(uri.path()) || content_type.contains("text/event-stream");
+    let is_bodyless = method == Method::HEAD
+        || status.is_informational()
+        || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED);
     let inject_html_canary = state.policy.http.inject_web_canaries
         && !is_mcp_or_sse
+        && !is_bodyless
         && !has_encoding
         && content_type.contains("text/html");
 

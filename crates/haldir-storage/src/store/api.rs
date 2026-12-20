@@ -285,4 +285,9 @@ impl SqliteStore {
     pub async fn count_rows_async(&self) -> Result<StoreCounts, StorageError> {
         self.call_async(|reply| StoreMsg::CountRows { reply }).await
     }
+
+    /// Queries the active `PRAGMA busy_timeout` (ms) configured on the dedicated writer connection.
+    pub fn busy_timeout_ms(&self) -> Result<u64, StorageError> {
+        self.call_sync(|reply| StoreMsg::BusyTimeoutMs { reply })
+    }
 }

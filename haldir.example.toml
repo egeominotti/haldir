@@ -38,9 +38,11 @@ tarpit_max_body_bytes = 32768
 tarpit_idle_timeout_secs = 30
 inject_web_canaries = false
 allowed_origin = "http://127.0.0.1:8080"
-# Optional TLS pair (both must be set or both omitted):
-# tls_cert_path = "/etc/haldir/tls.crt"
-# tls_key_path = "/etc/haldir/tls.key"
+# Native HTTP TLS termination is not implemented in v1; terminate TLS 1.3 (X25519MLKEM768)
+# at an upstream reverse proxy (see deploy/proxies/). Setting tls_cert_path or tls_key_path
+# fails closed during config validation.
+# tls_cert_path = ""
+# tls_key_path = ""
 
 [ssh]
 enabled = true

@@ -64,6 +64,19 @@ pub(super) fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<StoreMsg>) {
                 reply.send(op_list_audit_events(&conn, limit))
             }
             StoreMsg::CountRows { reply } => reply.send(op_count_rows(&conn)),
+            StoreMsg::BusyTimeoutMs { reply } => {
+                let res = conn
+                    .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
+                    .map_err(StorageError::from)
+                    .and_then(|v| {
+                        u64::try_from(v).map_err(|_| StorageError::CorruptData {
+                            table: "pragma",
+                            column: "busy_timeout",
+                            reason: format!("negative value {v}"),
+                        })
+                    });
+                reply.send(res);
+            }
             StoreMsg::Shutdown { reply } => {
                 let checkpoint = conn
                     .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")

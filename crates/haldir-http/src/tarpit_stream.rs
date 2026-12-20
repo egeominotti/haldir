@@ -37,9 +37,9 @@ pub(crate) fn serve_tarpit_node(
         .tarpit
         .generate_http_node(session_id, path, accept_json);
     let max_bytes = state.policy.http.tarpit_max_body_bytes;
-    let payload = node.body.as_str().as_bytes();
-    let capped_len = payload.len().min(max_bytes);
-    let bytes = payload[..capped_len].to_vec();
+    let text = node.body.as_str();
+    let capped_len = text.floor_char_boundary(text.len().min(max_bytes));
+    let bytes = text.as_bytes()[..capped_len].to_vec();
 
     let chunk_delay = state.tarpit_chunk_delay;
     let max_chunks = state.tarpit_max_chunks;
@@ -52,7 +52,10 @@ pub(crate) fn serve_tarpit_node(
             let chunk_size = CHUNK_SIZE_BYTES.max(bytes.len().div_ceil(max_chunks.max(1)));
             for (idx, chunk) in bytes.chunks(chunk_size).enumerate() {
                 if idx > 0 && !chunk_delay.is_zero() {
-                    tokio::time::sleep(chunk_delay).await;
+                    tokio::select! {
+                        () = tokio::time::sleep(chunk_delay) => {}
+                        () = tx.closed() => break,
+                    }
                 }
                 if tx.send(Ok(chunk.to_vec())).await.is_err() {
                     break;

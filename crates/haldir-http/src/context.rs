@@ -1,7 +1,10 @@
 use std::net::IpAddr;
 
 use axum::http::HeaderMap;
-use haldir_core::{ActorKey, canonical_ip, compute_http_fingerprint, resolve_client_ip, resolve_ja4};
+use haldir_core::{
+    ActorKey, DeploymentMode, canonical_ip, compute_http_fingerprint, resolve_client_ip,
+    resolve_ja4,
+};
 
 use crate::persist::sha256_bytes;
 use crate::state::{HttpState, PeerInfo, RequestContext};
@@ -53,10 +56,24 @@ pub(crate) fn resolve_request_context(
     let header_names: Vec<&str> = headers.keys().map(|k| k.as_str()).collect();
     let fingerprint = compute_http_fingerprint(method, &header_names, ua, ja4.as_deref());
 
+    let actor_key = if state.policy.nat_safe_inline_blocking
+        && matches!(
+            state.policy.mode,
+            DeploymentMode::Inline | DeploymentMode::ForwardAuth
+        )
+    {
+        ActorKey::Session {
+            ip: client_ip,
+            fingerprint,
+        }
+    } else {
+        ActorKey::Ip(client_ip)
+    };
+
     RequestContext {
         client_ip,
         trusted_peer,
-        actor_key: ActorKey::Ip(client_ip),
+        actor_key,
         fingerprint,
     }
 }

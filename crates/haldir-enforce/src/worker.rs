@@ -9,6 +9,8 @@ use tracing::{debug, warn};
 use crate::{EnforceError, Enforcer};
 
 const MAX_ERROR_LEN: usize = 512;
+/// Default per-enforcer execution timeout inside [`OutboxWorker::run_once`].
+pub const DEFAULT_ENFORCER_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Retry and polling configuration for [`OutboxWorker`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +81,7 @@ pub struct OutboxWorker {
     store: SqliteStore,
     enforcers: Vec<Arc<dyn Enforcer>>,
     backoff_cfg: BackoffConfig,
+    enforcer_timeout: Duration,
 }
 
 impl OutboxWorker {
@@ -92,7 +95,14 @@ impl OutboxWorker {
             store,
             enforcers,
             backoff_cfg,
+            enforcer_timeout: DEFAULT_ENFORCER_TIMEOUT,
         }
+    }
+
+    /// Overrides the per-enforcer delivery timeout (clamped to >= 1ms).
+    pub fn with_enforcer_timeout(mut self, timeout: Duration) -> Self {
+        self.enforcer_timeout = timeout.max(Duration::from_millis(1));
+        self
     }
 
     /// Claims up to `batch_limit` pending rows due at or before `now_ms`, dispatches each
@@ -119,8 +129,18 @@ impl OutboxWorker {
 
             let mut errors = Vec::new();
             for enforcer in &self.enforcers {
-                if let Err(err) = enforcer.execute(&cmd).await {
-                    errors.push(format!("{}: {err}", enforcer.name()));
+                match tokio::time::timeout(self.enforcer_timeout, enforcer.execute(&cmd)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        errors.push(format!("{}: {err}", enforcer.name()));
+                    }
+                    Err(_) => {
+                        errors.push(format!(
+                            "{}: timed out after {}ms",
+                            enforcer.name(),
+                            self.enforcer_timeout.as_millis()
+                        ));
+                    }
                 }
             }
 

@@ -591,3 +591,69 @@ fn test_explicit_close_and_atomic_rollback() {
     let closed_err = clone.count_rows().expect_err("post-close must error");
     assert!(matches!(closed_err, StorageError::StoreClosed));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_open_with_busy_timeout_and_bounded_queue_backpressure() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("busy_and_bounded.sqlite");
+
+    // 1. Verify open_with_busy_timeout configures PRAGMA busy_timeout on the writer connection.
+    let store = SqliteStore::open_with_busy_timeout(&db_path, 1_234).expect("open with timeout");
+    assert_eq!(store.busy_timeout_ms().expect("query busy_timeout"), 1_234);
+    store.close_async().await.expect("close");
+
+    // 2. Verify bounded queue returns StorageError::QueueFull when writer is blocked on a real
+    //    SQLite write lock and queue_capacity = 1 is saturated.
+    let bounded_path = dir.path().join("bounded.sqlite");
+    let bounded =
+        SqliteStore::open_with_options(&bounded_path, 1_500, 1).expect("open bounded store");
+    assert_eq!(bounded.busy_timeout_ms().expect("busy_timeout"), 1_500);
+
+    let locker_path = bounded_path.clone();
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let lock_thread = std::thread::spawn(move || {
+        let conn = rusqlite::Connection::open(&locker_path).expect("open locker conn");
+        conn.execute_batch("BEGIN EXCLUSIVE;").expect("acquire exclusive lock");
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+        let _ = conn.execute_batch("ROLLBACK;");
+    });
+    locked_rx.await.expect("exclusive lock held");
+
+    // First async write gets dequeued by the writer thread and blocks inside SQLite busy wait.
+    let mut handles = Vec::new();
+    for i in 0u8..16 {
+        let s = bounded.clone();
+        handles.push(tokio::spawn(async move {
+            let actor = ActorState::new(ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, i))));
+            s.upsert_actor_async(&actor).await
+        }));
+    }
+
+    // Give spawned tasks a brief moment to fill the 1-slot sync_channel while writer is locked.
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let _ = release_tx.send(());
+    let _ = lock_thread.join();
+
+    let mut queue_full_seen = false;
+    for h in handles {
+        match h.await.expect("join") {
+            Ok(()) => {}
+            Err(StorageError::QueueFull) => queue_full_seen = true,
+            Err(other) => panic!("unexpected storage error under bounded backpressure: {other}"),
+        }
+    }
+    assert!(
+        queue_full_seen,
+        "expected StorageError::QueueFull when 1-slot writer queue saturated"
+    );
+
+    // After lock release, the store remains completely healthy and accepts new writes.
+    let recovery = ActorState::new(ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 250))));
+    bounded
+        .upsert_actor_async(&recovery)
+        .await
+        .expect("post-backpressure write succeeds");
+    bounded.close_async().await.expect("close bounded");
+}

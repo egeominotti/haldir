@@ -1038,3 +1038,90 @@ async fn test_partial_bind_failure_releases_http_listener_cleanly() {
     assert!(matches!(res, Err(CliError::Ssh(_))));
     drop(occupied);
 }
+
+#[tokio::test]
+async fn test_runtime_honors_busy_timeout_and_periodic_pruner() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("prune_rt.db");
+
+    // Seed an old delivered outbox + audit event (timestamp_ms = 1_000, older than 1 day).
+    {
+        let seed_store = SqliteStore::open(&db_path).expect("open seed db");
+        let ip = std::net::IpAddr::V4(Ipv4Addr::new(198, 51, 100, 123));
+        let actor = ActorKey::Ip(ip);
+        let action = EnforcementAction::DropIp { ip, ttl_secs: 60 };
+        let cmd = EnforcementCommand::new(action.clone(), None, 1, 1_000, 60);
+        let trip = haldir_core::CanaryTripRecord {
+            timestamp_ms: 1_000,
+            actor: actor.clone(),
+            canary_id: CanaryId([0xEE; 8]),
+            kind: CanaryKind::Route,
+            token_hash: [0x11; 32],
+            source: "path".to_owned(),
+            action: action.clone(),
+            shadow_mode: false,
+        };
+        let audit = haldir_core::AuditRecord {
+            timestamp_ms: 1_000,
+            actor,
+            actor_class: ActorClass::Scanner,
+            containment: haldir_core::ContainmentState::Blocked,
+            offense_count: 1,
+            canary_id: Some(CanaryId([0xEE; 8])),
+            canary_kind: Some(CanaryKind::Route),
+            action: Some(action),
+            decision: "deny_blocked".to_owned(),
+            shadow_mode: false,
+            reason: "old_test_trip".to_owned(),
+        };
+        seed_store
+            .record_trip_and_enqueue_atomic(&trip, &[cmd], &audit)
+            .expect("seed old trip");
+        let pending = seed_store
+            .claim_pending_outbox(2_000, 10)
+            .expect("claim seeded row");
+        assert_eq!(pending.len(), 1);
+        seed_store.ack_outbox(pending[0].id).expect("ack seeded row");
+        seed_store.close().expect("close seed store");
+    }
+
+    let mut cfg = HaldirConfig {
+        mode: DeploymentMode::Standalone,
+        shadow_mode: false,
+        ..HaldirConfig::default()
+    };
+    cfg.http.enabled = false;
+    cfg.ssh.enabled = false;
+    cfg.storage.sqlite_path = db_path.to_string_lossy().into_owned();
+    cfg.storage.busy_timeout_ms = 2_345;
+    cfg.storage.retention_days = 1;
+    cfg.storage.prune_interval_secs = 1;
+
+    let pq_kp = Arc::new(PqSigningKeyPair::generate().expect("keygen"));
+    let rt = HaldirRuntime::start(
+        cfg,
+        make_secrets(pq_kp),
+        RuntimeOptions {
+            quiet: true,
+            install_metrics: false,
+        },
+    )
+    .await
+    .expect("start runtime");
+
+    assert_eq!(
+        rt.store().busy_timeout_ms().expect("busy_timeout_ms"),
+        2_345,
+        "HaldirRuntime must configure SQLite busy_timeout_ms from cfg.storage.busy_timeout_ms"
+    );
+
+    wait_until("periodic retention pruner removes expired rows", Duration::from_secs(4), || {
+        rt.store()
+            .count_rows()
+            .map(|c| c.audit_events == 0 && c.outbox_delivered == 0)
+            .unwrap_or(false)
+    })
+    .await;
+
+    rt.shutdown().await.expect("clean runtime shutdown");
+}

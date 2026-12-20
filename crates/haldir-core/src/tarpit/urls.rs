@@ -55,28 +55,44 @@ fn parse_authority(authority: &str, default_port: Option<u16>) -> Option<(String
     }
 }
 
+fn is_authority_delim(c: char) -> bool {
+    c.is_ascii_whitespace()
+        || matches!(
+            c,
+            '/' | '?'
+                | '#'
+                | '"'
+                | '\''
+                | '>'
+                | '<'
+                | ')'
+                | ']'
+                | '}'
+                | ','
+                | ';'
+                | '\\'
+                | '`'
+        )
+}
+
 fn take_authority(input: &str) -> &str {
-    let end = input
-        .find(|c: char| {
-            c.is_ascii_whitespace()
-                || matches!(
-                    c,
-                    '/' | '?'
-                        | '#'
-                        | '"'
-                        | '\''
-                        | '>'
-                        | '<'
-                        | ')'
-                        | ']'
-                        | '}'
-                        | ','
-                        | ';'
-                        | '\\'
-                        | '`'
-                )
-        })
-        .unwrap_or(input.len());
+    let scan_from = if let Some(rest) = input.strip_prefix('[') {
+        if let Some(close) = rest.find(']') {
+            let inside = rest.get(..close).unwrap_or("");
+            if inside.chars().any(is_authority_delim) {
+                0
+            } else {
+                1usize.saturating_add(close).saturating_add(1)
+            }
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let tail = input.get(scan_from..).unwrap_or("");
+    let rel_end = tail.find(is_authority_delim).unwrap_or(tail.len());
+    let end = scan_from.saturating_add(rel_end);
     input.get(..end).unwrap_or("")
 }
 

@@ -5,6 +5,7 @@
 //! and bulkhead-isolated cognitive tarpit streaming.
 
 pub mod auth_check;
+mod conn;
 mod context;
 pub mod ingest;
 pub mod inline_proxy;
