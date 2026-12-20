@@ -1,0 +1,133 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  agent-invariants-and-rust:
+    name: Agent Invariants & Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98"
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check AI-agent invariants
+        run: ./scripts/check-agent-invariants.sh
+
+      - name: Check shell script syntax
+        run: bash -n scripts/*.sh
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Workspace tests
+        run: cargo test --workspace
+
+      - name: DST sweep (500 seeds x 1000 ticks)
+        run: cargo run --release --locked -p haldir-cli -- sim --seeds 500 --ticks 1000
+
+      - name: Honeyval adversarial benchmark
+        run: cargo run --release --locked -p haldir-cli -- eval
+
+  formal-tla:
+    name: Formal Verification (TLA+ / TLC)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/haldir/tla
+          key: tla2tools-v1.8.0
+
+      - name: Run TLC model checks
+        run: ./scripts/verify-tla.sh
+
+  formal-kani:
+    name: Formal Verification (Kani)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install kani-verifier
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
+
+      - name: Verify haldir-core proofs
+        run: cargo kani -p haldir-core
+
+      - name: Verify haldir-ebpf-common proofs
+        run: cargo kani -p haldir-ebpf-common
+
+  linux-ebpf-check:
+    name: Linux eBPF / XDP Build Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM & build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake llvm-dev libclang-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+          components: rust-src
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install bpf-linker
+        run: cargo +nightly install --locked bpf-linker
+
+      - name: Build haldir-ebpf (bpfel-unknown-none)
+        run: |
+          cargo +nightly build \
+            --manifest-path crates/haldir-ebpf/Cargo.toml \
+            --target bpfel-unknown-none \
+            -Z build-std=core \
+            --release
+
+      - name: Check haldir-enforce with ebpf feature
+        run: cargo check --locked -p haldir-enforce --features ebpf
