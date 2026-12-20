@@ -99,14 +99,14 @@ async fn probe_and_apply(
         Ok(sample) if !sample.body.trim().is_empty() => sample,
         Ok(_) => {
             warn!(
-                target = %base_url,
+                probe_url = %base_url,
                 "auto-camouflage home sample was empty; retaining configured maze_template"
             );
             return;
         }
         Err(reason) => {
             warn!(
-                target = %base_url,
+                probe_url = %base_url,
                 reason,
                 "auto-camouflage upstream probe failed; retaining configured maze_template"
             );
@@ -145,7 +145,7 @@ async fn probe_and_apply(
     let prev = tarpit_slot.compare_and_swap(&expected_tarpit, Arc::new(camouflaged));
     if Arc::ptr_eq(&*prev, &expected_tarpit) {
         info!(
-            target = %base_url,
+            probe_url = %base_url,
             title = %title,
             stylesheets = stylesheet_count,
             prefixes = prefix_count,

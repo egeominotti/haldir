@@ -79,9 +79,11 @@ impl SqliteStore {
             std::fs::create_dir_all(parent)?;
         }
 
+        precreate_private_db_file(path)?;
         let mut conn = Connection::open(path)?;
         configure_connection(&conn, busy_timeout_ms)?;
         apply_migrations(&mut conn, unix_now_ms_i64())?;
+        tighten_sqlite_file_permissions(path)?;
 
         let (tx, rx) = mpsc::sync_channel::<StoreMsg>(queue_capacity.max(1));
         let worker = thread::Builder::new()
@@ -120,8 +122,8 @@ impl SqliteStore {
         result
     }
 
-    /// Async shutdown that stops accepting new commands, drains queued work, and awaits the
-    /// passive WAL checkpoint on the writer thread without blocking a Tokio worker thread.
+    /// Async shutdown that stops accepting new commands, drains queued work, awaits the
+    /// passive WAL checkpoint, and joins the writer thread off the Tokio worker pool.
     pub async fn close_async(&self) -> Result<(), StorageError> {
         let sender = self.take_sender()?;
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -134,7 +136,12 @@ impl SqliteStore {
         })
         .await
         .map_err(|_| StorageError::StoreClosed)??;
-        reply_rx.await.map_err(|_| StorageError::StoreClosed)?
+        let reply = reply_rx.await;
+        let handle = self.inner.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = handle {
+            let _ = tokio::task::spawn_blocking(move || { let _ = h.join(); }).await;
+        }
+        reply.map_err(|_| StorageError::StoreClosed)?
     }
 
     fn take_sender(&self) -> Result<mpsc::SyncSender<StoreMsg>, StorageError> {
@@ -199,5 +206,92 @@ fn configure_connection(conn: &Connection, busy_timeout_ms: u64) -> Result<(), S
          PRAGMA foreign_keys = ON;
          PRAGMA busy_timeout = {timeout_ms};"
     ))?;
+    Ok(())
+}
+
+fn is_memory_sqlite_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    raw.is_empty() || raw == ":memory:" || raw.starts_with("file::memory:")
+}
+
+fn symlink_storage_error() -> StorageError {
+    StorageError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "refusing to open symlink or non-regular sqlite path",
+    ))
+}
+
+fn sqlite_sidecar_paths(path: &Path) -> [std::ffi::OsString; 2] {
+    ["-wal", "-shm"].map(|s| { let mut p = path.as_os_str().to_os_string(); p.push(s); p })
+}
+
+fn check_regular_sqlite_path(path: &Path) -> Result<bool, StorageError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => Err(symlink_storage_error()),
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(StorageError::Io(e)),
+    }
+}
+
+fn precreate_private_db_file(path: &Path) -> Result<(), StorageError> {
+    if is_memory_sqlite_path(path) {
+        return Ok(());
+    }
+    let exists = check_regular_sqlite_path(path)?;
+    for sidecar in sqlite_sidecar_paths(path) {
+        check_regular_sqlite_path(Path::new(&sidecar))?;
+    }
+    if exists {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => check_regular_sqlite_path(path).map(|_| ()),
+            Err(e) => Err(StorageError::Io(e)),
+        }
+    }
+    #[cfg(not(unix))]
+    Ok(())
+}
+
+#[cfg(unix)]
+fn tighten_sqlite_file_permissions(path: &Path) -> Result<(), StorageError> {
+    use std::io::ErrorKind::NotFound;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if is_memory_sqlite_path(path) {
+        return Ok(());
+    }
+    let perms = std::fs::Permissions::from_mode(0o600);
+    let [wal, shm] = sqlite_sidecar_paths(path);
+    for (is_primary, candidate) in [(true, path), (false, Path::new(&wal)), (false, Path::new(&shm))] {
+        let path_meta = match std::fs::symlink_metadata(candidate) {
+            Ok(m) => m,
+            Err(e) if e.kind() == NotFound => continue,
+            Err(e) => return Err(StorageError::Io(e)),
+        };
+        let mut valid = !path_meta.file_type().is_symlink() && path_meta.is_file();
+        if valid {
+            match std::fs::File::open(candidate) {
+                Ok(f) => {
+                    let fd = f.metadata()?;
+                    valid = fd.is_file() && fd.dev() == path_meta.dev() && fd.ino() == path_meta.ino();
+                    if valid { f.set_permissions(perms.clone())?; }
+                }
+                Err(e) if e.kind() == NotFound => continue,
+                Err(e) => return Err(StorageError::Io(e)),
+            }
+        }
+        if !valid && is_primary { return Err(symlink_storage_error()); }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn tighten_sqlite_file_permissions(_path: &Path) -> Result<(), StorageError> {
     Ok(())
 }

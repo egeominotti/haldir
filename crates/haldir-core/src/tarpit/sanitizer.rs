@@ -4,7 +4,7 @@ use serde::Serialize;
 use thiserror::Error;
 
 use super::commands::check_forbidden_patterns;
-use super::escape::normalize_escapes;
+use super::escape::check_normalized_views;
 use super::urls::{check_urls, parse_origin};
 
 /// Validated deception payload guaranteed to have passed [`PassiveOnlySanitizer::sanitize`].
@@ -63,16 +63,12 @@ impl PassiveOnlySanitizer {
         let lower = raw.to_ascii_lowercase();
         check_forbidden_patterns(&lower)?;
 
-        let normalized = normalize_escapes(&lower);
-        if let Some(ref norm) = normalized {
-            check_forbidden_patterns(norm)?;
-        }
-
         let allowed = parse_origin(allowed_origin);
         check_urls(&lower, allowed.as_ref())?;
-        if let Some(ref norm) = normalized {
-            check_urls(norm, allowed.as_ref())?;
-        }
+        check_normalized_views(&lower, |view| {
+            check_forbidden_patterns(view)?;
+            check_urls(view, allowed.as_ref())
+        })?;
 
         Ok(SafeDeceptionPayload(raw.to_owned()))
     }

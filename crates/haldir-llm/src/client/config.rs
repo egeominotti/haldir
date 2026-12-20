@@ -3,6 +3,7 @@ use std::fmt;
 use std::time::Duration;
 
 use haldir_core::LlmConfig;
+use reqwest::header::HeaderValue;
 
 use crate::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
 
@@ -147,18 +148,30 @@ pub(super) fn build_tier_backend(
             "tier timeout must be > 0".to_owned(),
         ));
     }
-    if let Some(ref key) = cfg.api_key
-        && key.trim().is_empty()
-    {
-        return Err(LlmError::InvalidConfig(
-            "api_key must not be empty when set".to_owned(),
-        ));
-    }
+    let (api_key, auth_header) = match cfg.api_key {
+        Some(raw_key) => {
+            let trimmed = raw_key.trim().to_owned();
+            if trimmed.is_empty() {
+                return Err(LlmError::InvalidConfig(
+                    "api_key must not be empty when set".to_owned(),
+                ));
+            }
+            let mut header = HeaderValue::from_str(&format!("Bearer {trimmed}")).map_err(|_| {
+                LlmError::InvalidConfig(
+                    "api_key contains invalid HTTP header bytes".to_owned(),
+                )
+            })?;
+            header.set_sensitive(true);
+            (Some(trimmed), Some(header))
+        }
+        None => (None, None),
+    };
 
     Ok(TierBackend {
         endpoint_url,
         model: cfg.model,
-        api_key: cfg.api_key,
+        api_key,
+        auth_header,
         timeout: cfg.timeout,
         breaker: CircuitBreaker::new(breaker_cfg),
     })
@@ -201,11 +214,24 @@ fn read_optional_env(var_name: Option<&str>) -> Result<Option<String>, LlmError>
             "api key env variable name must not be empty".to_owned(),
         ));
     }
-    match env::var(name) {
-        Ok(val) if !val.trim().is_empty() => Ok(Some(val)),
-        Ok(_) => Err(LlmError::InvalidConfig(format!(
-            "environment variable `{name}` is empty"
-        ))),
+    parse_trimmed_env_value(name, env::var(name))
+}
+
+fn parse_trimmed_env_value(
+    name: &str,
+    raw: Result<String, env::VarError>,
+) -> Result<Option<String>, LlmError> {
+    match raw {
+        Ok(val) => {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                Ok(Some(trimmed.to_owned()))
+            } else {
+                Err(LlmError::InvalidConfig(format!(
+                    "environment variable `{name}` is empty"
+                )))
+            }
+        }
         Err(_) => Err(LlmError::InvalidConfig(format!(
             "environment variable `{name}` is not set"
         ))),
@@ -232,5 +258,15 @@ mod tests {
         );
         assert!(normalize_chat_completions_url("ftp://example.com").is_err());
         assert!(normalize_chat_completions_url("http://").is_err());
+    }
+
+    #[test]
+    fn trims_env_api_keys_and_rejects_whitespace_only() {
+        assert_eq!(
+            parse_trimmed_env_value("HALDIR_LLM_KEY", Ok("  sk-test-123 \n ".to_owned())).ok(),
+            Some(Some("sk-test-123".to_owned()))
+        );
+        assert!(parse_trimmed_env_value("HALDIR_LLM_KEY", Ok("  \n\t ".to_owned())).is_err());
+        assert!(parse_trimmed_env_value("HALDIR_LLM_KEY", Err(env::VarError::NotPresent)).is_err());
     }
 }

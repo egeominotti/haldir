@@ -1,8 +1,10 @@
+use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use haldir_core::{
     ActorKey, ActorState, AuditRecord, CanaryId, CanaryKind, CanaryMatch, CanaryTripRecord,
-    CoreEffect, EnforcementAction, EnforcementCommand, Observation, VirtualTimestamp, evaluate,
+    CoreEffect, EnforcementAction, EnforcementCommand, Observation, VirtualTimestamp, canonical_ip,
+    evaluate,
 };
 use haldir_storage::StorageError;
 use sha2::{Digest, Sha256};
@@ -19,7 +21,7 @@ pub(crate) fn evaluate_and_apply(
 ) -> Vec<CoreEffect> {
     let now_ms = now_unix_ms();
     let policy = state.policy();
-    let effects = {
+    let (effects, cmds, audit_opt) = {
         let mut guard = state.actors.lock().unwrap_or_else(|e| e.into_inner());
         let prev = guard
             .get(&actor_key)
@@ -37,25 +39,27 @@ pub(crate) fn evaluate_and_apply(
             guard.remove(&evict_key);
         }
         guard.insert(actor_key.clone(), next);
-        effects
+
+        let mut cmds = Vec::new();
+        let mut audit_opt: Option<AuditRecord> = None;
+        for effect in &effects {
+            match effect {
+                CoreEffect::EnqueueEnforcement(cmd) => cmds.push(cmd.clone()),
+                CoreEffect::EmitAudit(audit) => audit_opt = Some(audit.clone()),
+                _ => {}
+            }
+        }
+        if !cmds.is_empty() {
+            // Strictly acyclic lock order: `actors -> BanTable::write_mu`.
+            state.ban_table.apply_batch(&cmds, now_ms);
+        }
+        (effects, cmds, audit_opt)
     };
 
-    let mut cmds = Vec::new();
-    let mut audit_opt: Option<AuditRecord> = None;
     for effect in &effects {
-        match effect {
-            CoreEffect::EnqueueEnforcement(cmd) => {
-                cmds.push(cmd.clone());
-            }
-            CoreEffect::EmitAudit(audit) => {
-                emit_audit_log(audit);
-                audit_opt = Some(audit.clone());
-            }
-            _ => {}
+        if let CoreEffect::EmitAudit(audit) = effect {
+            emit_audit_log(audit);
         }
-    }
-    if !cmds.is_empty() {
-        state.ban_table.apply_batch(&cmds, now_ms);
     }
 
     if let (Some(store), Some(canary), Some(audit)) =
@@ -149,15 +153,63 @@ pub(crate) async fn record_direct_enforcement_durable(
 }
 
 fn emit_audit_log(audit: &AuditRecord) {
+    let (actor_type, client_ip, session_fp, workload) = match &audit.actor {
+        ActorKey::Ip(ip) => ("ip", Some(canonical_ip(*ip)), None, None),
+        ActorKey::Session { ip, fingerprint } => (
+            "session",
+            Some(canonical_ip(*ip)),
+            Some(encode_hex_lower(fingerprint)),
+            None,
+        ),
+        ActorKey::Workload {
+            cluster,
+            namespace,
+            pod,
+            pod_ip,
+        } => (
+            "workload",
+            pod_ip.map(canonical_ip),
+            None,
+            Some(format!("{cluster}/{namespace}/{pod}")),
+        ),
+    };
+    let cred_prefix = match audit.action.as_ref() {
+        Some(EnforcementAction::RevokeCredential { token_hash, .. }) => {
+            Some(encode_hex_lower(&token_hash[..8]))
+        }
+        _ => None,
+    };
+    let canary_id_hex = audit.canary_id.map(|id| encode_hex_lower(&id.0));
+    let canary_kind = audit.canary_kind.map(CanaryKind::as_str);
+    let action_kind = audit.action.as_ref().map(EnforcementAction::action_kind);
+
     tracing::warn!(
         target: "haldir::audit",
-        actor = ?audit.actor,
-        actor_class = ?audit.actor_class,
+        event_kind = "security_audit",
+        actor_type,
+        client_ip = client_ip.map(tracing::field::display),
+        session_fp = session_fp.as_deref(),
+        credential_hash_prefix = cred_prefix.as_deref(),
+        workload = workload.as_deref(),
+        actor_class = audit.actor_class.as_str(),
+        containment = audit.containment.as_str(),
+        offense_count = audit.offense_count,
+        canary_kind,
+        canary_id = canary_id_hex.as_deref(),
+        action_kind,
         decision = %audit.decision,
         reason = %audit.reason,
         shadow_mode = audit.shadow_mode,
         "haldir security audit event"
     );
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]

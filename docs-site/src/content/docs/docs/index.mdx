@@ -11,7 +11,7 @@ import InstallPath from '../../../components/diagrams/InstallPath.astro';
 
 ## Quickstart
 
-Install the SHA-256 verified `v0.2.0` static Linux binary and launch the interactive TUI demo.
+Install the SHA-256 verified `v0.2.4` static Linux binary (`17–18 MiB` stripped `musl`/`glibc`; `haldir-ebpf.o` XDP ELF bundled in GitHub Releases with `SHA256SUMS` and Sigstore provenance) and launch the interactive TUI demo.
 
 <Tabs>
   <TabItem label="Prebuilt Static (Default)">
@@ -87,7 +87,7 @@ Run deterministic offline installs, Sigstore provenance verification, health dia
 sudo sh install.sh --offline-dir ./bundle --systemd --json
 
 # Pin exact version and verify GitHub Sigstore build provenance via `gh`
-sh install.sh --version v0.1.3 --verify-attestation
+sh install.sh --version v0.2.4 --verify-attestation
 
 # Non-destructive preflight: binary, config, 0600 keys, /sys/fs/bpf XDP, metrics
 sh install.sh --doctor
@@ -126,7 +126,7 @@ host_key_path = "/var/lib/haldir/ssh_host_ed25519_key"
 sqlite_path = "/var/lib/haldir/haldir.db"
 
 [observability]
-audit_jsonl_path = "/var/lib/haldir/audit.jsonl"   # the root filesystem is read-only
+audit_jsonl_path = "/var/lib/haldir/audit.jsonl"   # read-only rootfs; auto-rotates at 50 MiB (5 backups, mode 0600)
 ```
 
 ```bash title="2. Build and start hardened container"

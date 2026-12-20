@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use haldir_core::canonical_ip;
+use haldir_core::{ActorKey, canonical_ip};
+use haldir_enforce::BanVerdict;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -17,10 +18,13 @@ use tower::Service as _;
 use tracing::{debug, warn};
 
 use crate::context::is_trusted_peer;
+use crate::http_guards::PerIpConnLimiter;
+use crate::persist::now_unix_ms;
 use crate::proxy_io::{PrefixedIo, read_proxy_v2_preamble};
 use crate::state::{HttpError, HttpState, PeerInfo};
 
 const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AcceptOptions {
@@ -29,6 +33,7 @@ pub(crate) struct AcceptOptions {
     pub(crate) tls_handshake_timeout: Duration,
     pub(crate) header_read_timeout: Duration,
     pub(crate) max_connections: usize,
+    pub(crate) max_connections_per_ip: Option<usize>,
 }
 
 pub(crate) async fn accept_loop(
@@ -40,6 +45,7 @@ pub(crate) async fn accept_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), HttpError> {
     let conn_permits = Arc::new(Semaphore::new(opts.max_connections.max(1)));
+    let per_ip_limiter = Arc::new(PerIpConnLimiter::new());
     let mut conns = JoinSet::new();
     if *shutdown_rx.borrow() {
         return Ok(());
@@ -56,13 +62,42 @@ pub(crate) async fn accept_loop(
                     Ok(pair) => pair,
                     Err(err) => {
                         warn!(error = %err, "TCP accept error");
+                        tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                         continue;
                     }
                 };
                 while conns.try_join_next().is_some() {}
+                let tcp_peer = canonical_ip(remote_addr.ip());
+                let bypass_peer_guards =
+                    is_trusted_peer(tcp_peer, &state) || state.policy().is_allowlisted(tcp_peer);
+                if !bypass_peer_guards
+                    && state
+                        .ban_table
+                        .check(&ActorKey::Ip(tcp_peer), None, now_unix_ms())
+                        == BanVerdict::Drop
+                {
+                    metrics::counter!("haldir_http_connections_dropped_banned_total").increment(1);
+                    debug!(peer = %tcp_peer, "shedding TCP connection from dropped IP before permit");
+                    drop(stream);
+                    continue;
+                }
+                let per_ip_guard = if !bypass_peer_guards
+                    && let Some(limit) = opts.max_connections_per_ip
+                {
+                    let Some(guard) = per_ip_limiter.try_acquire(tcp_peer, limit) else {
+                        metrics::counter!("haldir_http_connections_shed_per_ip_total").increment(1);
+                        debug!(peer = %tcp_peer, limit, "per-IP TCP connection cap reached; shedding connection");
+                        drop(stream);
+                        continue;
+                    };
+                    Some(guard)
+                } else {
+                    None
+                };
                 let Ok(conn_permit) = Arc::clone(&conn_permits).try_acquire_owned() else {
                     metrics::counter!("haldir_http_connections_shed_total").increment(1);
                     debug!(peer = %remote_addr, "HTTP TCP connection cap reached; shedding connection");
+                    drop(per_ip_guard);
                     drop(stream);
                     continue;
                 };
@@ -72,14 +107,17 @@ pub(crate) async fn accept_loop(
                 let router_clone = router.clone();
                 let state_clone = state.clone();
                 let tls_clone = tls_acceptor.clone();
+                let per_ip_clone = Arc::clone(&per_ip_limiter);
                 conns.spawn(async move {
                     let _conn_permit = conn_permit;
+                    let _per_ip_guard = per_ip_guard;
                     handle_connection(
                         stream,
                         remote_addr,
                         router_clone,
                         state_clone,
                         tls_clone,
+                        per_ip_clone,
                         opts,
                     )
                     .await;
@@ -102,6 +140,7 @@ async fn handle_connection(
     router: Router,
     state: HttpState,
     tls_acceptor: Option<TlsAcceptor>,
+    per_ip_limiter: Arc<PerIpConnLimiter>,
     opts: AcceptOptions,
 ) {
     let tcp_peer = canonical_ip(remote_addr.ip());
@@ -116,6 +155,42 @@ async fn handle_connection(
         }
     } else {
         (None, Vec::new())
+    };
+
+    let _pv2_ip_guard = if let Some(ip) = proxy_v2_ip {
+        let eff_ip = canonical_ip(ip);
+        if !is_trusted_peer(eff_ip, &state) && !state.policy().is_allowlisted(eff_ip) {
+            if state
+                .ban_table
+                .check(&ActorKey::Ip(eff_ip), None, now_unix_ms())
+                == BanVerdict::Drop
+            {
+                metrics::counter!("haldir_http_connections_dropped_banned_total").increment(1);
+                debug!(
+                    peer = %eff_ip,
+                    "shedding PROXY v2 connection from dropped IP before TLS/HTTP"
+                );
+                return;
+            }
+            if let Some(limit) = opts.max_connections_per_ip {
+                let Some(guard) = per_ip_limiter.try_acquire(eff_ip, limit) else {
+                    metrics::counter!("haldir_http_connections_shed_per_ip_total").increment(1);
+                    debug!(
+                        peer = %eff_ip,
+                        limit,
+                        "per-IP PROXY v2 connection cap reached; shedding connection"
+                    );
+                    return;
+                };
+                Some(guard)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
     };
 
     let peer_info = PeerInfo {

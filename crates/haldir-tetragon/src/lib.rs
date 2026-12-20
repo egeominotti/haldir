@@ -212,6 +212,7 @@ pub struct CorePipelineSink {
     ban_table: Arc<BanTable>,
     store: SqliteStore,
     clock: ClockFn,
+    serialize_mu: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CorePipelineSink {
@@ -232,6 +233,7 @@ impl CorePipelineSink {
             ban_table,
             store,
             clock,
+            serialize_mu: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
@@ -242,6 +244,7 @@ impl ObservationSink for CorePipelineSink {
         obs: Observation,
     ) -> Pin<Box<dyn Future<Output = Result<(), TetragonError>> + Send + 'a>> {
         Box::pin(async move {
+            let _guard = self.serialize_mu.lock().await;
             let now_ms = (self.clock)();
             let _ = process_observation(obs, &self.policy, &self.ban_table, &self.store, now_ms)
                 .await?;
@@ -254,6 +257,7 @@ impl ObservationSink for CorePipelineSink {
         event: MappedTetragonEvent,
     ) -> Pin<Box<dyn Future<Output = Result<(), TetragonError>> + Send + 'a>> {
         Box::pin(async move {
+            let _guard = self.serialize_mu.lock().await;
             let now_ms = (self.clock)();
             let _ = process_mapped_event(event, &self.policy, &self.ban_table, &self.store, now_ms)
                 .await?;

@@ -1,10 +1,12 @@
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::fs::File;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::sync::watch;
 use tracing::warn;
 
-use crate::{IngestStats, ObservationSink, TetragonFilterConfig, map_json_event_with_forensics};
+use super::MAX_EVENT_LINE_BYTES;
+use crate::{IngestStats, ObservationSink, TetragonError, TetragonFilterConfig, map_json_event_with_forensics};
 
 #[cfg(unix)]
 pub(super) fn file_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
@@ -81,5 +83,83 @@ pub(super) async fn wait_poll_or_shutdown(
     tokio::select! {
         () = tokio::time::sleep(poll_interval) => *shutdown.borrow(),
         changed = shutdown.changed() => changed.is_err() || *shutdown.borrow(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn drain_open_file<S>(
+    file: &mut File,
+    chunk: &mut [u8],
+    offset: &mut u64,
+    pending: &mut Vec<u8>,
+    discarding_oversized: &mut bool,
+    cfg: &TetragonFilterConfig,
+    sink: &S,
+    stats: &mut IngestStats,
+) -> Result<(), TetragonError>
+where
+    S: ObservationSink + ?Sized,
+{
+    loop {
+        let drained = file.read(chunk).await?;
+        if drained == 0 {
+            return Ok(());
+        }
+        *offset = offset.saturating_add(drained as u64);
+        feed_chunk_bytes(&chunk[..drained], pending, discarding_oversized, cfg, sink, stats).await;
+    }
+}
+
+pub(super) async fn feed_chunk_bytes<S>(
+    mut slice: &[u8],
+    pending: &mut Vec<u8>,
+    discarding_oversized: &mut bool,
+    cfg: &TetragonFilterConfig,
+    sink: &S,
+    stats: &mut IngestStats,
+) where
+    S: ObservationSink + ?Sized,
+{
+    while let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+        let segment = &slice[..pos];
+        slice = &slice[pos.saturating_add(1)..];
+
+        if *discarding_oversized {
+            *discarding_oversized = false;
+            pending.clear();
+            continue;
+        }
+
+        if pending.len().saturating_add(segment.len()) > MAX_EVENT_LINE_BYTES {
+            stats.parse_errors = stats.parse_errors.saturating_add(1);
+            warn!(
+                max_bytes = MAX_EVENT_LINE_BYTES,
+                "discarded oversized Tetragon JSONL event line"
+            );
+            pending.clear();
+            continue;
+        }
+
+        if pending.is_empty() {
+            process_raw_line(segment, cfg, sink, stats).await;
+        } else {
+            pending.extend_from_slice(segment);
+            process_raw_line(pending, cfg, sink, stats).await;
+            pending.clear();
+        }
+    }
+
+    if !slice.is_empty() && !*discarding_oversized {
+        if pending.len().saturating_add(slice.len()) > MAX_EVENT_LINE_BYTES {
+            stats.parse_errors = stats.parse_errors.saturating_add(1);
+            warn!(
+                max_bytes = MAX_EVENT_LINE_BYTES,
+                "discarded oversized unterminated Tetragon JSONL line"
+            );
+            pending.clear();
+            *discarding_oversized = true;
+        } else {
+            pending.extend_from_slice(slice);
+        }
     }
 }

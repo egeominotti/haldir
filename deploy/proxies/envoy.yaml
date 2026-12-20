@@ -1,11 +1,12 @@
-# Haldir ext_authz HTTP integration for Envoy Proxy
+# Haldir ext_authz HTTP integration for Envoy Proxy (v3)
 # Assumes:
 #   - Real upstream app listens on 127.0.0.1:3000
 #   - Haldir data-plane check listener (/_haldir/check and /_haldir/check/{*suffix} ONLY) listens on 127.0.0.1:9091
 #   - Haldir control-plane admin listener (/metrics, /_haldir/ingest/canary-trip) stays on 127.0.0.1:9090
+#   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
 # Note: Envoy ext_authz v3 returns denied responses (403 with X-Haldir-Decision / X-Haldir-Action)
 # directly to the client. To transparently reroute X-Haldir-Action: tarpit requests to Haldir's
-# tarpit listener (127.0.0.1:8080), use Caddy/Nginx/Traefik or add an Envoy Lua/Wasm filter.
+# tarpit listener (haldir_tarpit / 127.0.0.1:8080), use Caddy/Nginx/Traefik or add an Envoy Lua/Wasm filter.
 
 static_resources:
   listeners:
@@ -18,8 +19,19 @@ static_resources:
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                 stat_prefix: ingress_http
+                # Append the real downstream TCP address to X-Forwarded-For so clients cannot
+                # spoof XFF. When behind N trusted upstream LBs/CDNs, set xff_num_trusted_hops: N.
+                use_remote_address: true
                 route_config:
                   name: local_route
+                  # Strip hop-by-hop Connection and client-spoofable JA4 / Haldir headers.
+                  request_headers_to_remove:
+                    - connection
+                    - x-ja4
+                    - x-haldir-client-ip
+                    - x-haldir-decision
+                    - x-haldir-action
+                    - x-api-schema-ref
                   virtual_hosts:
                     - name: backend
                       domains: ["*"]
@@ -39,13 +51,15 @@ static_resources:
                           timeout: 0.05s
                         path_prefix: /_haldir/check
                         authorization_request:
+                          # Explicit allowlist: intentionally omits x-forwarded-uri, x-original-uri,
+                          # connection, and x-ja4 so Haldir inspects Envoy's authoritative path_prefix
+                          # suffix_uri and cannot be bypassed via spoofed URI, JA4, or hop-by-hop headers.
                           allowed_headers:
                             patterns:
                               - exact: authorization
                               - exact: x-api-key
                               - exact: cookie
                               - exact: x-forwarded-for
-                              - exact: x-forwarded-uri
                               - exact: user-agent
                         authorization_response:
                           allowed_client_headers:
@@ -78,3 +92,13 @@ static_resources:
               - endpoint:
                   address:
                     socket_address: { address: 127.0.0.1, port_value: 9091 }
+    - name: haldir_tarpit
+      type: STATIC
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: haldir_tarpit
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: 8080 }

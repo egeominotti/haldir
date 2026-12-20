@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 
 use axum::Json;
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -9,10 +9,11 @@ use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, ContainmentState, EnforcementAction,
     EnforcementCommand, canonical_ip,
 };
-use haldir_enforce::{HEADER_SIGNATURE_256, verify_hmac_sha256_header};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::admin_guard::verify_required_ingest_hmac;
+use crate::http_guards::{body_read_error_response, read_bounded_body};
 use crate::persist::{now_unix_ms, record_direct_enforcement_durable, sha256_bytes};
 use crate::state::HttpState;
 
@@ -44,29 +45,21 @@ struct IngestAcceptedResponse {
 pub(crate) async fn handle_ingest_canary_trip(
     State(state): State<HttpState>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
-    if body.len() > MAX_INGEST_BODY_BYTES {
-        return (StatusCode::PAYLOAD_TOO_LARGE, "ingest payload too large").into_response();
-    }
-
-    {
-        let secret_guard = state.ingest_secret();
-        let Some(secret) = secret_guard.as_deref() else {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "external canary ingest secret not configured",
-            )
-                .into_response();
-        };
-        let sig_header = headers
-            .get(HEADER_SIGNATURE_256)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if !verify_hmac_sha256_header(secret, &body, sig_header) {
-            metrics::counter!("haldir_ingest_auth_failed_total").increment(1);
-            return (StatusCode::UNAUTHORIZED, "invalid webhook signature").into_response();
-        }
+    let body = match read_bounded_body(body, MAX_INGEST_BODY_BYTES, state.body_read_timeout).await {
+        Ok(bytes) => bytes,
+        Err(status) => return body_read_error_response(status),
+    };
+    if let Err(resp) = verify_required_ingest_hmac(
+        &state,
+        &headers,
+        "POST",
+        "/_haldir/ingest/canary-trip",
+        &body,
+        "external canary ingest secret not configured",
+    ) {
+        return resp;
     }
 
     let payload: IngestCanaryTripRequest = match serde_json::from_slice(&body) {

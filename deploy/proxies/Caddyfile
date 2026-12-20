@@ -1,6 +1,9 @@
 # Haldir universal forward_auth integration for Caddy 2.x
-# Uses {client_ip} so Caddy honors trusted_proxies (e.g. Cloudflare / LB headers)
-# and skips static assets to keep check overhead near zero.
+# Uses {client_ip} so Caddy honors trusted_proxies (e.g. Cloudflare / LB headers),
+# strips untrusted client headers (including hop-by-hop Connection) inside a literal-order
+# `route` block BEFORE forward_auth, and inspects ALL proxied requests.
+# Note: Static assets should only skip forward_auth if served by a dedicated local
+# `file_server` prefix without PHP/app fallback.
 # Assumes:
 #   - Real upstream app listens on 127.0.0.1:3000
 #   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
@@ -8,23 +11,38 @@
 #   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
 
 example.internal {
-	@haldir_check {
-		not path *.css *.js *.mjs *.map *.png *.jpg *.jpeg *.gif *.webp *.svg *.ico *.woff *.woff2 *.ttf *.eot *.avif
-	}
-	handle {
+	# Check ALL proxied requests so blocked actors cannot bypass Haldir via path-info
+	# suffixes like /wp-login.php/x.css or skip .map/.svg decoys.
+	@haldir_check path *
+	@has_schema_ref header X-Api-Schema-Ref *
+
+	# `route` preserves literal top-to-bottom order so untrusted client headers
+	# are stripped BEFORE forward_auth executes (default order runs forward_auth first).
+	route {
+		request_header -Connection
+		request_header -X-Haldir-Client-IP
+		request_header -X-Haldir-Decision
+		request_header -X-Haldir-Action
+		request_header -X-Api-Schema-Ref
+		request_header -X-JA4
+
 		forward_auth @haldir_check 127.0.0.1:9091 {
 			uri /_haldir/check
 			copy_headers X-Haldir-Decision X-Haldir-Action X-Api-Schema-Ref
+			header_up -Connection
 			header_up X-Original-URI {uri}
 			header_up X-Forwarded-Uri {uri}
 			header_up X-Forwarded-Method {method}
 			header_up X-Forwarded-Host {host}
+			header_up X-Haldir-Client-IP {client_ip}
 			header_up X-Real-IP {client_ip}
 			header_up X-Forwarded-For {client_ip}
 			@tarpit header X-Haldir-Action tarpit
 			handle_response @tarpit {
 				reverse_proxy 127.0.0.1:8080 {
 					flush_interval -1
+					header_up -Connection
+					header_up X-Haldir-Client-IP {client_ip}
 					header_up X-Real-IP {client_ip}
 					header_up X-Forwarded-For {client_ip}
 				}
@@ -35,10 +53,12 @@ example.internal {
 			}
 		}
 
-		header X-Api-Schema-Ref {http.request.header.X-Api-Schema-Ref}
+		# Deferred `>` emits X-Api-Schema-Ref only when Haldir populated it above.
+		header @has_schema_ref >X-Api-Schema-Ref {http.request.header.X-Api-Schema-Ref}
 
 		reverse_proxy 127.0.0.1:3000 {
 			flush_interval -1
+			header_up -Connection
 		}
 	}
 }

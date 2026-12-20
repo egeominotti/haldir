@@ -603,10 +603,22 @@ async fn test_real_ssh_slow_banner_tarpit_bulkhead() {
 
 #[tokio::test]
 async fn test_real_ssh_username_persona_root_and_custom_user() {
+    let canary_key =
+        PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519).expect("keygen");
+    let canary_fp = canary_key.public_key().fingerprint(HashAlg::Sha256).to_string();
+    let pubkey_canary = RegisteredCanary {
+        id: CanaryId([0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44]),
+        kind: CanaryKind::SshPubKey,
+        token: canary_fp,
+        secret: None,
+        scope: "ssh:pubkey".to_owned(),
+        revoked: false,
+        created_at_ms: now_unix_ms(),
+    };
     let mut cfg = SshServerConfig::new(test_policy(PathBuf::from("unused")));
     cfg.policy.ssh.reject_first_n_auth_attempts = 0;
     cfg.auth_rejection_delay = Duration::from_millis(10);
-    let harness = TestHarness::start(cfg, vec![]);
+    let harness = TestHarness::start(cfg, vec![pubkey_canary]);
     let kex_cfg = client_config_with_kex(&[kex::MLKEM768X25519_SHA256]);
 
     // 1. Logging in as root yields uid=0(root), /root home, and `# ` prompt.
@@ -705,17 +717,30 @@ async fn test_real_ssh_username_persona_root_and_custom_user() {
         .disconnect(Disconnect::ByApplication, "", "")
         .await;
 
-    // 3. Invalid characters in SSH username safely fall back to "deploy".
+    // 3. Invalid characters in SSH username are rejected for password auth (HoneypotBuster
+    //    defense), and when accepted via a canary pubkey still safely fall back to "deploy".
     let (h_bad, _) = TestClient::new();
     let mut bad_sess = client::connect(kex_cfg, harness.addr, h_bad)
         .await
         .expect("connect bad user");
     assert!(
-        bad_sess
+        !bad_sess
             .authenticate_password("root; id", "pw")
             .await
-            .expect("auth bad user")
-            .success()
+            .expect("auth bad user password")
+            .success(),
+        "invalid username with semicolon must be rejected for password auth"
+    );
+    assert!(
+        bad_sess
+            .authenticate_publickey(
+                "root; id",
+                PrivateKeyWithHashAlg::new(Arc::new(canary_key), None),
+            )
+            .await
+            .expect("auth bad user canary pubkey")
+            .success(),
+        "canary pubkey auth accepts for observation"
     );
     let (who_bad, _, _) = exec_command(&mut bad_sess, "whoami").await;
     assert_eq!(who_bad, "deploy\n");

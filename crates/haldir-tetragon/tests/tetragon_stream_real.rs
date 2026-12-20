@@ -1115,3 +1115,155 @@ async fn test_tail_file_handles_copy_truncate_at_eof() {
     assert_eq!(stats.parse_errors, 0);
     store.close_async().await.expect("close sqlite");
 }
+
+#[test]
+fn test_mapper_normalizes_dot_segments_and_double_slashes_in_canary_paths() {
+    let cfg = filter_cfg();
+    let cases_match = [
+        "/etc/haldir-canary/../haldir-canary/secret.env",
+        "/etc//haldir-canary/./key",
+        "/etc/haldir-canary/sub/../../haldir-canary/./creds",
+        "/../../etc//haldir-canary/aws_creds",
+    ];
+    for path in cases_match {
+        let evt = format!(
+            r#"{{"process_kprobe":{{"process":{{"pod":{{"namespace":"prod","name":"app"}}}},"function_name":"security_file_open","args":[{{"file_arg":{{"path":"{path}"}}}}],"action":"KPROBE_ACTION_POST","policy_name":"baseline"}},"cluster_name":"prod-us"}}"#
+        );
+        let mapped = map_json_event(&evt, &cfg).expect("parse json");
+        assert!(
+            matches!(
+                mapped,
+                Some(Observation::KernelCanaryTripped { remote_ip: None, .. })
+            ),
+            "expected lexical normalization to match canary path `{path}`, got {mapped:?}"
+        );
+    }
+
+    let cases_no_match = [
+        "/etc/haldir-canary/../passwd",
+        "/etc//haldir-canary-other/./secret",
+        "/etc/haldir-canary/../../var/log/syslog",
+    ];
+    for path in cases_no_match {
+        let evt = format!(
+            r#"{{"process_kprobe":{{"process":{{"pod":{{"namespace":"prod","name":"app"}}}},"function_name":"security_file_open","args":[{{"file_arg":{{"path":"{path}"}}}}],"action":"KPROBE_ACTION_POST","policy_name":"baseline"}},"cluster_name":"prod-us"}}"#
+        );
+        assert_eq!(
+            map_json_event(&evt, &cfg).expect("parse json"),
+            None,
+            "path escaping or sibling to canary dir must not match: `{path}`"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_tail_file_drains_old_fd_on_rename_rotation_and_sink_serializes_clones() {
+    use haldir_tetragon::ObservationSink;
+
+    let (dir, store) = open_temp_store();
+    let log_path = dir.path().join("tetragon.jsonl");
+    let rotated_path = dir.path().join("tetragon.jsonl.1");
+    let event1 = r#"{"process_kprobe":{"process":{"pod":{"namespace":"prod","name":"pod-1"}},"function_name":"security_file_open","args":[{"file_arg":{"path":"/etc/haldir-canary/one"}}],"action":"KPROBE_ACTION_SIGKILL","policy_name":"haldir-canary-sigkill"},"cluster_name":"prod-us"}"#;
+    let event_late = r#"{"process_kprobe":{"process":{"pod":{"namespace":"prod","name":"pod-late-flush"}},"function_name":"security_file_open","args":[{"file_arg":{"path":"/etc/haldir-canary/late"}}],"action":"KPROBE_ACTION_SIGKILL","policy_name":"haldir-canary-sigkill"},"cluster_name":"prod-us"}"#;
+    let event2 = r#"{"process_kprobe":{"process":{"pod":{"namespace":"prod","name":"pod-2"}},"function_name":"security_file_open","args":[{"file_arg":{"path":"/etc/haldir-canary/two"}}],"action":"KPROBE_ACTION_SIGKILL","policy_name":"haldir-canary-sigkill"},"cluster_name":"prod-us"}"#;
+
+    let mut old_writer = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .await
+        .expect("open log");
+    old_writer
+        .write_all(format!("{event1}\n").as_bytes())
+        .await
+        .expect("write event1");
+    old_writer.flush().await.expect("flush event1");
+
+    let ban_table = Arc::new(BanTable::new(Vec::new()));
+    let sink = CorePipelineSink::with_clock(
+        enforcing_policy(),
+        Arc::clone(&ban_table),
+        store.clone(),
+        Arc::new(|| NOW_MS),
+    );
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let tail_path = log_path.clone();
+    let cfg = filter_cfg();
+    let tail_sink = sink.clone();
+    let handle = tokio::spawn(async move {
+        JsonStreamIngestor::tail_file_with_interval(
+            tail_path,
+            &cfg,
+            &tail_sink,
+            Duration::from_millis(80),
+            shutdown_rx,
+        )
+        .await
+    });
+
+    wait_for_outbox_len(&store, 1).await;
+
+    // Rename old file, create new file immediately, THEN flush a final line to the already-renamed fd
+    // before the next poll interval wakes up: tailer must drain old fd before switching.
+    tokio::fs::rename(&log_path, &rotated_path)
+        .await
+        .expect("rename");
+    tokio::fs::write(&log_path, format!("{event2}\n"))
+        .await
+        .expect("write new file");
+    old_writer
+        .write_all(format!("{event_late}\n").as_bytes())
+        .await
+        .expect("flush late line to rotated fd");
+    old_writer.flush().await.expect("flush late");
+
+    wait_for_outbox_len(&store, 3).await;
+
+    let _ = shutdown_tx.send(true);
+    let stats = handle.await.expect("join tail").expect("tail ok");
+    assert_eq!(stats.observations_emitted, 3);
+    assert_eq!(stats.parse_errors, 0);
+
+    // Concurrent cloned CorePipelineSinks targeting the same workload serialize ActorState RMW.
+    let mut serial_policy = enforcing_policy();
+    serial_policy.classifier.block_ttl_secs = 1;
+    serial_policy.classifier.max_ttl_secs = 1;
+    let tick = Arc::new(std::sync::atomic::AtomicU64::new(NOW_MS));
+    let clock_tick = Arc::clone(&tick);
+    let serial_sink = CorePipelineSink::with_clock(
+        serial_policy,
+        Arc::clone(&ban_table),
+        store.clone(),
+        Arc::new(move || clock_tick.fetch_add(10_000, std::sync::atomic::Ordering::SeqCst)),
+    );
+    let workload = ActorKey::Workload {
+        cluster: "prod-us".to_owned(),
+        namespace: "prod".to_owned(),
+        pod: "serialized-pod".to_owned(),
+        pod_ip: None,
+    };
+    let mut tasks = Vec::new();
+    for idx in 0..8 {
+        let s = serial_sink.clone();
+        let w = workload.clone();
+        tasks.push(tokio::spawn(async move {
+            s.handle(Observation::KernelCanaryTripped {
+                workload: w,
+                remote_ip: None,
+                rule: format!("rule-{idx}"),
+            })
+            .await
+        }));
+    }
+    for t in tasks {
+        t.await.expect("join sink task").expect("sink ok");
+    }
+    let actor = store
+        .get_actor_async(&workload)
+        .await
+        .expect("get actor")
+        .expect("actor stored");
+    assert_eq!(actor.offense_count, 8);
+    store.close_async().await.expect("close sqlite");
+}

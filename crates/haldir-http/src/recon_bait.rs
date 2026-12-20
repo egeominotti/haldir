@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::persist::{deterministic_canary_id, now_unix_ms};
 use crate::standalone::guard_or_ctx;
-use crate::state::{HttpState, PeerInfo};
+use crate::state::{HttpConfigSnapshot, HttpState, PeerInfo};
 
 /// Common frontend SourceMap recon paths served as passive credentialed decoys on standalone
 /// listeners or inline upstream `404` fallback (never overriding real upstream `200 OK` files).
@@ -59,17 +59,27 @@ pub(crate) fn register_recon_and_mcp_canaries(engine: &mut CanaryEngine, node_se
 /// Renders a strictly passive-sanitized synthetic SourceMap v3, OpenAPI 3.1, or GraphQL
 /// introspection JSON decoy seeded with live verifiable canaries.
 pub(crate) fn render_recon_bait_response(state: &HttpState, path: &str) -> Option<Response> {
+    let snap = state.snapshot();
+    render_recon_bait_response_with(&state.node_secret, &snap, path)
+}
+
+pub(crate) fn render_recon_bait_response_with(
+    node_secret: &[u8; 32],
+    snap: &HttpConfigSnapshot,
+    path: &str,
+) -> Option<Response> {
+    let engine = &snap.canary_engine;
     let (surface, raw) = if is_sourcemap_path(path) {
-        ("sourcemap", render_sourcemap_json(state))
+        ("sourcemap", render_sourcemap_json(node_secret, engine))
     } else if matches!(path, "/openapi.json" | "/swagger.json") {
-        ("openapi", render_openapi_json(state))
+        ("openapi", render_openapi_json(node_secret, engine))
     } else if is_graphql_introspection_path(path) {
-        ("graphql", render_graphql_introspection_json(state))
+        ("graphql", render_graphql_introspection_json(node_secret, engine))
     } else {
         return None;
     };
 
-    let body = PassiveOnlySanitizer::sanitize(&raw, &state.policy().http.allowed_origin)
+    let body = PassiveOnlySanitizer::sanitize(&raw, &snap.policy.http.allowed_origin)
         .map(|safe| safe.as_str().to_owned())
         .unwrap_or_else(|_| STATIC_SAFE_JSON_FALLBACK.to_owned());
     metrics::counter!("haldir_discovery_bait_served_total", "surface" => surface).increment(1);
@@ -114,14 +124,13 @@ pub(crate) fn mount_standalone_recon_routes(mut router: Router<HttpState>) -> Ro
         .route("/graphql", handle_recon_bait_route("/graphql"))
 }
 
-fn render_sourcemap_json(state: &HttpState) -> String {
-    let engine = state.canary_engine();
-    let aws_id = deterministic_canary_id(&state.node_secret, RECON_SOURCEMAP_DOMAIN, AWS_CANARY_NAME);
+fn render_sourcemap_json(node_secret: &[u8; 32], engine: &CanaryEngine) -> String {
+    let aws_id = deterministic_canary_id(node_secret, RECON_SOURCEMAP_DOMAIN, AWS_CANARY_NAME);
     let aws = engine.mint_aws_keypair(aws_id);
     let aws_secret = aws.secret.as_deref().unwrap_or("synthetic-placeholder-secret");
-    let bearer_id = deterministic_canary_id(&state.node_secret, RECON_SOURCEMAP_DOMAIN, "bearer");
+    let bearer_id = deterministic_canary_id(node_secret, RECON_SOURCEMAP_DOMAIN, "bearer");
     let bearer = engine.mint_stateless(CanaryKind::BearerToken, bearer_id, DEFAULT_HTTP_BEARER_SCOPE);
-    let route_id = deterministic_canary_id(&state.node_secret, RECON_SOURCEMAP_DOMAIN, "route");
+    let route_id = deterministic_canary_id(node_secret, RECON_SOURCEMAP_DOMAIN, "route");
     let route_token = engine.mint_stateless(CanaryKind::Route, route_id, DEFAULT_HTTP_ROUTE_SCOPE);
     let export_path = format!("/api/v2/internal/export-{route_token}");
 
@@ -151,13 +160,12 @@ export async function fetchAuditExport() {\n\
     .to_string()
 }
 
-fn render_openapi_json(state: &HttpState) -> String {
-    let engine = state.canary_engine();
-    let route_id = deterministic_canary_id(&state.node_secret, "standalone-openapi", "route");
+fn render_openapi_json(node_secret: &[u8; 32], engine: &CanaryEngine) -> String {
+    let route_id = deterministic_canary_id(node_secret, "standalone-openapi", "route");
     let route_token = engine.mint_stateless(CanaryKind::Route, route_id, DEFAULT_HTTP_ROUTE_SCOPE);
-    let api_key_id = deterministic_canary_id(&state.node_secret, "recon-openapi", "api-key");
+    let api_key_id = deterministic_canary_id(node_secret, "recon-openapi", "api-key");
     let api_key = engine.mint_stateless(CanaryKind::ApiKey, api_key_id, DEFAULT_HTTP_API_KEY_SCOPE);
-    let bearer_id = deterministic_canary_id(&state.node_secret, "recon-openapi", "bearer");
+    let bearer_id = deterministic_canary_id(node_secret, "recon-openapi", "bearer");
     let bearer = engine.mint_stateless(CanaryKind::BearerToken, bearer_id, DEFAULT_HTTP_BEARER_SCOPE);
     let export_path = format!("/internal/export-{route_token}");
 
@@ -207,11 +215,10 @@ fn render_openapi_json(state: &HttpState) -> String {
     .to_string()
 }
 
-fn render_graphql_introspection_json(state: &HttpState) -> String {
-    let engine = state.canary_engine();
-    let route_id = deterministic_canary_id(&state.node_secret, "recon-graphql", "route");
+fn render_graphql_introspection_json(node_secret: &[u8; 32], engine: &CanaryEngine) -> String {
+    let route_id = deterministic_canary_id(node_secret, "recon-graphql", "route");
     let route_token = engine.mint_stateless(CanaryKind::Route, route_id, DEFAULT_HTTP_ROUTE_SCOPE);
-    let api_key_id = deterministic_canary_id(&state.node_secret, "recon-graphql", "api-key");
+    let api_key_id = deterministic_canary_id(node_secret, "recon-graphql", "api-key");
     let api_key = engine.mint_stateless(CanaryKind::ApiKey, api_key_id, DEFAULT_HTTP_API_KEY_SCOPE);
     let export_path = format!("/api/v2/internal/export-{route_token}");
 

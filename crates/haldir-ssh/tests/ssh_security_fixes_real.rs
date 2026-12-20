@@ -507,3 +507,245 @@ async fn test_real_ssh_tier0_pipeline_and_unknown_pipe_command_name() {
     let _ = tx.send(true);
     task.await.expect("join ssh").expect("ssh ok");
 }
+
+#[tokio::test]
+async fn test_real_ssh_rejects_honeypotbuster_caps_channels_chains_output_and_session_timeout() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut policy = HaldirConfig::default();
+    policy.ssh.listen_addr = "127.0.0.1:0".to_owned();
+    policy.ssh.host_key_path = dir.path().join("host_key").to_string_lossy().into_owned();
+    policy.ssh.reject_first_n_auth_attempts = 0;
+    policy.ssh.max_session_duration_secs = 15;
+
+    let mut cfg = SshServerConfig::new(policy);
+    cfg.auth_rejection_delay = Duration::from_millis(5);
+    let server = HaldirSshServer::bind(
+        cfg,
+        SshDeps {
+            ban_table: Arc::new(BanTable::new(vec![])),
+            canary_engine: Arc::new(CanaryEngine::new(
+                KeyRing::new(1, [0x42u8; 32], vec![]),
+                vec![],
+            )),
+            store: None,
+            llm: None,
+            node_secret: [0x62u8; 32],
+        },
+    )
+    .expect("bind ssh");
+    let addr = server.local_addr();
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn(server.serve(rx));
+
+    // 1. HoneypotBuster garbage passwords + invalid usernames rejected, MAX_AUTH_TRIES = 6 enforced.
+    let mut probe_sess = client::connect(client_cfg(), addr, NoopClient)
+        .await
+        .expect("connect probe");
+    let garbage_probes = [
+        "asdfjkl;randomgarbage",
+        "qxjvkwmbpf",
+        "7391846205",
+        "asdfjkl;randomgarbage",
+        "qxjvkwmbpf",
+        "7391846205",
+    ];
+    for (idx, pw) in garbage_probes.iter().enumerate() {
+        let res = probe_sess
+            .authenticate_password("root", *pw)
+            .await
+            .expect("garbage auth attempt");
+        assert!(
+            !res.success(),
+            "attempt {idx} ({pw}): HoneypotBuster garbage password must be rejected"
+        );
+    }
+    let seventh = probe_sess.authenticate_password("root", "hunter2").await;
+    assert!(
+        seventh.is_err() || matches!(seventh, Ok(ref res) if !res.success()),
+        "7th attempt past MAX_AUTH_TRIES=6 must be disconnected/rejected, got {seventh:?}"
+    );
+
+    // 2. Plausible login succeeds; per-session channel cap enforces max 4 concurrent channels.
+    let mut session = client::connect(client_cfg(), addr, NoopClient)
+        .await
+        .expect("connect valid");
+    assert!(
+        session
+            .authenticate_password("root", "hunter2")
+            .await
+            .expect("valid auth")
+            .success()
+    );
+
+    let ch1 = session.channel_open_session().await.expect("open ch1");
+    let ch2 = session.channel_open_session().await.expect("open ch2");
+    let ch3 = session.channel_open_session().await.expect("open ch3");
+    let ch4 = session.channel_open_session().await.expect("open ch4");
+    assert!(
+        session.channel_open_session().await.is_err(),
+        "5th concurrent channel must be rejected with ResourceShortage"
+    );
+    ch1.close().await.expect("close ch1");
+    drop(ch1);
+    // Allow server to observe CHANNEL_CLOSE before opening a replacement channel.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let ch_replacement = session
+        .channel_open_session()
+        .await
+        .expect("slot released after channel_close");
+    let _ = ch2.close().await;
+    let _ = ch3.close().await;
+    let _ = ch4.close().await;
+    let _ = ch_replacement.close().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 3. `;`-chained commands capped at MAX_CHAIN_SEGMENTS (16) and output at 64 KiB.
+    let chain_25: String = (1..=25)
+        .map(|i| format!("echo seg{i}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let (chain_out, _, chain_code) = exec_cmd(&mut session, &chain_25).await;
+    assert_eq!(chain_code, Some(0));
+    let lines: Vec<&str> = chain_out.lines().collect();
+    assert_eq!(lines.len(), haldir_core::MAX_CHAIN_SEGMENTS);
+    assert_eq!(lines.first().copied(), Some("seg1"));
+    assert_eq!(lines.last().copied(), Some("seg16"));
+    assert!(!chain_out.contains("seg17"));
+
+    let chunk_cmd = format!("echo {} > /tmp/chunk", "A".repeat(3800));
+    let (_, _, chunk_code) = exec_cmd(&mut session, &chunk_cmd).await;
+    assert_eq!(chunk_code, Some(0));
+    let big_chain = ["cat /tmp/chunk /tmp/chunk /tmp/chunk"; 8].join("; ");
+    let (big_out, _, _) = exec_cmd(&mut session, &big_chain).await;
+    assert_eq!(
+        big_out.len(),
+        haldir_core::MAX_SHELL_OUTPUT_BYTES,
+        "chained shell output must cap cleanly at 64 KiB"
+    );
+
+    let _ = session.disconnect(Disconnect::ByApplication, "", "").await;
+    let _ = tx.send(true);
+    task.await.expect("join ssh").expect("ssh ok");
+
+    // 4. Session timeout drops TCP stream immediately via start_stream (no leaked task/FD).
+    let mut short_policy = HaldirConfig::default();
+    short_policy.ssh.listen_addr = "127.0.0.1:0".to_owned();
+    short_policy.ssh.host_key_path = dir.path().join("host_key_short").to_string_lossy().into_owned();
+    short_policy.ssh.reject_first_n_auth_attempts = 0;
+    short_policy.ssh.max_session_duration_secs = 1;
+    let mut short_cfg = SshServerConfig::new(short_policy);
+    short_cfg.auth_rejection_delay = Duration::from_millis(5);
+    let short_server = HaldirSshServer::bind(
+        short_cfg,
+        SshDeps {
+            ban_table: Arc::new(BanTable::new(vec![])),
+            canary_engine: Arc::new(CanaryEngine::new(
+                KeyRing::new(1, [0x42u8; 32], vec![]),
+                vec![],
+            )),
+            store: None,
+            llm: None,
+            node_secret: [0x63u8; 32],
+        },
+    )
+    .expect("bind short ssh");
+    let short_addr = short_server.local_addr();
+    let (tx_short, rx_short) = watch::channel(false);
+    let task_short = tokio::spawn(short_server.serve(rx_short));
+
+    let mut short_sess = client::connect(client_cfg(), short_addr, NoopClient)
+        .await
+        .expect("connect short");
+    assert!(
+        short_sess
+            .authenticate_password("deploy", "pw")
+            .await
+            .expect("auth short")
+            .success()
+    );
+    let mut pty = short_sess.channel_open_session().await.expect("open pty");
+    pty.request_pty(true, "xterm", 80, 24, 0, 0, &[])
+        .await
+        .expect("pty req");
+    pty.request_shell(true).await.expect("shell req");
+
+    // Wait for server max_session_duration_secs = 1 to close the underlying socket cleanly.
+    let closed_on_time = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(msg) = pty.wait().await {
+            if matches!(msg, ChannelMsg::Close) {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        closed_on_time.is_ok(),
+        "SSH session socket must close promptly when max_session_duration_secs expires"
+    );
+
+    let _ = tx_short.send(true);
+    tokio::time::timeout(Duration::from_secs(2), task_short)
+        .await
+        .expect("short server shutdown timeout")
+        .expect("join short")
+        .expect("short ok");
+}
+
+#[tokio::test]
+async fn test_real_ssh_concurrent_same_ip_sessions_serialize_vfs_without_clobber() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = SqliteStore::open(&dir.path().join("haldir.db")).expect("open sqlite");
+    let mut policy = HaldirConfig::default();
+    policy.ssh.listen_addr = "127.0.0.1:0".to_owned();
+    policy.ssh.host_key_path = dir.path().join("host_key").to_string_lossy().into_owned();
+    policy.ssh.reject_first_n_auth_attempts = 0;
+
+    let mut cfg = SshServerConfig::new(policy);
+    cfg.auth_rejection_delay = Duration::from_millis(5);
+    let server = HaldirSshServer::bind(
+        cfg,
+        SshDeps {
+            ban_table: Arc::new(BanTable::new(vec![])),
+            canary_engine: Arc::new(CanaryEngine::new(
+                KeyRing::new(1, [0x42u8; 32], vec![]),
+                vec![],
+            )),
+            store: Some(store.clone()),
+            llm: None,
+            node_secret: [0x71u8; 32],
+        },
+    )
+    .expect("bind ssh");
+    let addr = server.local_addr();
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn(server.serve(rx));
+
+    let mut s1 = client::connect(client_cfg(), addr, NoopClient)
+        .await
+        .expect("connect s1");
+    let mut s2 = client::connect(client_cfg(), addr, NoopClient)
+        .await
+        .expect("connect s2");
+    assert!(s1.authenticate_password("deploy", "pw").await.expect("a1").success());
+    assert!(s2.authenticate_password("deploy", "pw").await.expect("a2").success());
+
+    let (r1, r2) = tokio::join!(
+        exec_cmd(&mut s1, "echo alpha > /tmp/concurrent_a"),
+        exec_cmd(&mut s2, "echo beta > /tmp/concurrent_b"),
+    );
+    assert_eq!(r1.2, Some(0), "s1 stderr={}", r1.1);
+    assert_eq!(r2.2, Some(0), "s2 stderr={}", r2.1);
+
+    let (out_a, _, code_a) = exec_cmd(&mut s1, "cat /tmp/concurrent_a").await;
+    let (out_b, _, code_b) = exec_cmd(&mut s1, "cat /tmp/concurrent_b").await;
+    assert_eq!(code_a, Some(0));
+    assert_eq!(code_b, Some(0));
+    assert_eq!(out_a, "alpha\n");
+    assert_eq!(out_b, "beta\n");
+
+    let _ = s1.disconnect(Disconnect::ByApplication, "", "").await;
+    let _ = s2.disconnect(Disconnect::ByApplication, "", "").await;
+    let _ = tx.send(true);
+    task.await.expect("join ssh").expect("ssh ok");
+    store.close_async().await.expect("close sqlite");
+}

@@ -500,12 +500,14 @@ render_proxy_snippet() {
         nginx)
             cat <<'EOF'
 # Haldir universal auth_request integration for Nginx
-# Keeps proxy_intercept_errors off so real upstream 403s pass through untouched,
-# and captures Haldir's response header via $upstream_http_x_haldir_action
-# (never client-supplied request headers).
+# Note: ngx_http_auth_request_module accepts only 2xx/401/403 (mapping 418 to HTTP 500),
+# so we keep default status 403 from /_haldir/check, keep proxy_intercept_errors off so
+# real upstream 403s pass through untouched, and capture Haldir's response header via
+# auth_request_set ($upstream_http_x_haldir_action, NEVER client-spoofable request headers).
 # Assumes:
 #   - Real upstream app listens on 127.0.0.1:3000
 #   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
+#   - Haldir control-plane admin listener (/metrics, /_haldir/ingest/canary-trip) stays on 127.0.0.1:9090
 #   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
 
 upstream real_app {
@@ -538,8 +540,11 @@ server {
         proxy_set_header X-Forwarded-Uri $request_uri;
         proxy_set_header X-Forwarded-Method $request_method;
         proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Haldir-Client-IP $remote_addr;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        # Strip client-supplied X-JA4 unless overwritten by a trusted proxy JA4 module.
+        proxy_set_header X-JA4 "";
         proxy_connect_timeout 50ms;
         proxy_read_timeout 50ms;
     }
@@ -551,8 +556,10 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $host;
+        proxy_set_header X-Haldir-Client-IP $remote_addr;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-JA4 "";
         proxy_buffering off;
         proxy_pass http://haldir_tarpit;
     }
@@ -571,6 +578,7 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-JA4 "";
         proxy_buffering off;
         proxy_pass http://real_app;
     }
@@ -580,31 +588,50 @@ EOF
         caddy)
             cat <<'EOF'
 # Haldir universal forward_auth integration for Caddy 2.x
-# Uses {client_ip} so Caddy honors trusted_proxies (e.g. Cloudflare / LB headers)
-# and skips static assets to keep check overhead near zero.
+# Uses {client_ip} so Caddy honors trusted_proxies (e.g. Cloudflare / LB headers),
+# strips untrusted client headers (including hop-by-hop Connection) inside a literal-order
+# `route` block BEFORE forward_auth, and inspects ALL proxied requests.
+# Note: Static assets should only skip forward_auth if served by a dedicated local
+# `file_server` prefix without PHP/app fallback.
 # Assumes:
 #   - Real upstream app listens on 127.0.0.1:3000
 #   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
+#   - Haldir control-plane admin listener (/metrics, /_haldir/ingest/canary-trip) stays on 127.0.0.1:9090
 #   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
 
 example.internal {
-	@haldir_check {
-		not path *.css *.js *.mjs *.map *.png *.jpg *.jpeg *.gif *.webp *.svg *.ico *.woff *.woff2 *.ttf *.eot *.avif
-	}
-	handle {
+	# Check ALL proxied requests so blocked actors cannot bypass Haldir via path-info
+	# suffixes like /wp-login.php/x.css or skip .map/.svg decoys.
+	@haldir_check path *
+	@has_schema_ref header X-Api-Schema-Ref *
+
+	# `route` preserves literal top-to-bottom order so untrusted client headers
+	# are stripped BEFORE forward_auth executes (default order runs forward_auth first).
+	route {
+		request_header -Connection
+		request_header -X-Haldir-Client-IP
+		request_header -X-Haldir-Decision
+		request_header -X-Haldir-Action
+		request_header -X-Api-Schema-Ref
+		request_header -X-JA4
+
 		forward_auth @haldir_check 127.0.0.1:9091 {
 			uri /_haldir/check
 			copy_headers X-Haldir-Decision X-Haldir-Action X-Api-Schema-Ref
+			header_up -Connection
 			header_up X-Original-URI {uri}
 			header_up X-Forwarded-Uri {uri}
 			header_up X-Forwarded-Method {method}
 			header_up X-Forwarded-Host {host}
+			header_up X-Haldir-Client-IP {client_ip}
 			header_up X-Real-IP {client_ip}
 			header_up X-Forwarded-For {client_ip}
 			@tarpit header X-Haldir-Action tarpit
 			handle_response @tarpit {
 				reverse_proxy 127.0.0.1:8080 {
 					flush_interval -1
+					header_up -Connection
+					header_up X-Haldir-Client-IP {client_ip}
 					header_up X-Real-IP {client_ip}
 					header_up X-Forwarded-For {client_ip}
 				}
@@ -615,10 +642,12 @@ example.internal {
 			}
 		}
 
-		header X-Api-Schema-Ref {http.request.header.X-Api-Schema-Ref}
+		# Deferred `>` emits X-Api-Schema-Ref only when Haldir populated it above.
+		header @has_schema_ref >X-Api-Schema-Ref {http.request.header.X-Api-Schema-Ref}
 
 		reverse_proxy 127.0.0.1:3000 {
 			flush_interval -1
+			header_up -Connection
 		}
 	}
 }
@@ -628,18 +657,32 @@ EOF
             cat <<'EOF'
 # Haldir universal forwardAuth integration for Traefik v3
 # Uses ?tarpit_status=418 so the errors middleware catches ONLY Haldir tarpit decisions
-# without hijacking legitimate upstream 403 or Haldir hard-block 403 responses.
+# without ever hijacking legitimate upstream 403 or Haldir hard-block 403 responses.
 # Assumes:
 #   - Real upstream app listens on 127.0.0.1:3000
 #   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
+#   - Haldir control-plane admin listener (/metrics, /_haldir/ingest/canary-trip) stays on 127.0.0.1:9090
 #   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
 
 http:
   middlewares:
+    # Strip client-supplied hop-by-hop Connection, JA4, and internal Haldir headers
+    # BEFORE forwardAuth runs.
+    haldir-strip-untrusted:
+      headers:
+        customRequestHeaders:
+          Connection: ""
+          X-JA4: ""
+          X-Haldir-Client-IP: ""
+          X-Haldir-Decision: ""
+          X-Haldir-Action: ""
+          X-Api-Schema-Ref: ""
     haldir-check:
       forwardAuth:
         address: "http://127.0.0.1:9091/_haldir/check?tarpit_status=418"
-        trustForwardHeader: true
+        # Keep false unless EntryPoint forwardedHeaders.trustedIPs is explicitly locked
+        # to a trusted upstream LB/CDN; otherwise clients can spoof X-Forwarded-* headers.
+        trustForwardHeader: false
         authResponseHeaders:
           - "X-Haldir-Decision"
           - "X-Haldir-Action"
@@ -657,6 +700,7 @@ http:
       entryPoints:
         - websecure
       middlewares:
+        - haldir-strip-untrusted
         - haldir-tarpit-errors
         - haldir-check
       service: real-app-svc
@@ -677,10 +721,12 @@ EOF
 # Haldir ext_authz HTTP integration for Envoy Proxy (v3)
 # Assumes:
 #   - Real upstream app listens on 127.0.0.1:3000
-#   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
+#   - Haldir data-plane check listener (/_haldir/check and /_haldir/check/{*suffix} ONLY) listens on 127.0.0.1:9091
+#   - Haldir control-plane admin listener (/metrics, /_haldir/ingest/canary-trip) stays on 127.0.0.1:9090
 #   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
-# Note: ext_authz returns 403 with X-Haldir-Decision / X-Haldir-Action directly;
-# add a Lua/Wasm filter targeting the haldir_tarpit cluster to stream tarpit responses.
+# Note: Envoy ext_authz v3 returns denied responses (403 with X-Haldir-Decision / X-Haldir-Action)
+# directly to the client. To transparently reroute X-Haldir-Action: tarpit requests to Haldir's
+# tarpit listener (haldir_tarpit / 127.0.0.1:8080), use Caddy/Nginx/Traefik or add an Envoy Lua/Wasm filter.
 
 static_resources:
   listeners:
@@ -693,8 +739,19 @@ static_resources:
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                 stat_prefix: ingress_http
+                # Append the real downstream TCP address to X-Forwarded-For so clients cannot
+                # spoof XFF. When behind N trusted upstream LBs/CDNs, set xff_num_trusted_hops: N.
+                use_remote_address: true
                 route_config:
                   name: local_route
+                  # Strip hop-by-hop Connection and client-spoofable JA4 / Haldir headers.
+                  request_headers_to_remove:
+                    - connection
+                    - x-ja4
+                    - x-haldir-client-ip
+                    - x-haldir-decision
+                    - x-haldir-action
+                    - x-api-schema-ref
                   virtual_hosts:
                     - name: backend
                       domains: ["*"]
@@ -714,13 +771,15 @@ static_resources:
                           timeout: 0.05s
                         path_prefix: /_haldir/check
                         authorization_request:
+                          # Explicit allowlist: intentionally omits x-forwarded-uri, x-original-uri,
+                          # connection, and x-ja4 so Haldir inspects Envoy's authoritative path_prefix
+                          # suffix_uri and cannot be bypassed via spoofed URI, JA4, or hop-by-hop headers.
                           allowed_headers:
                             patterns:
                               - exact: authorization
                               - exact: x-api-key
                               - exact: cookie
                               - exact: x-forwarded-for
-                              - exact: x-forwarded-uri
                               - exact: user-agent
                         authorization_response:
                           allowed_client_headers:
@@ -770,8 +829,9 @@ EOF
 # Haldir integration for HAProxy (PROXY protocol v2 + /_haldir/check routing)
 # Assumes:
 #   - Real upstream app listens on 127.0.0.1:3000
-#   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
 #   - Haldir inline/tarpit listener (with proxy_protocol_v2 = true) listens on 127.0.0.1:8080
+#   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
+#   - Haldir control-plane admin listener (/metrics, /_haldir/ingest/canary-trip) stays on 127.0.0.1:9090
 
 global
     log stdout format raw local0
@@ -787,8 +847,20 @@ frontend http_ingress
     bind *:443 ssl crt /etc/ssl/certs/site.pem
     option forwardfor
 
-    # lua.haldir_check queries http://127.0.0.1:9091/_haldir/check (fail-open)
-    # and sets txn.haldir_action / txn.haldir_decision from Haldir's response headers.
+    # Strip hop-by-hop Connection, client-supplied X-JA4 (unless overwritten by a
+    # trusted JA4 module), and internal Haldir headers before consulting Haldir,
+    # and stamp the authoritative client IP.
+    http-request del-header Connection
+    http-request del-header X-JA4
+    http-request del-header X-Haldir-Action
+    http-request del-header X-Haldir-Decision
+    http-request del-header X-Api-Schema-Ref
+    http-request set-header X-Haldir-Client-IP %[src]
+
+    # Query Haldir sidecar synchronously (fail-open if sidecar is unreachable).
+    # Note: `lua.haldir_check` is a user-supplied HAProxy Lua script (not bundled in deploy/)
+    # that calls `http://127.0.0.1:9091/_haldir/check` and sets `txn.haldir_action` /
+    # `txn.haldir_decision` from the response headers.
     http-request lua.haldir_check if { path_beg / }
     use_backend haldir_tarpit if { var(txn.haldir_action) -m str tarpit }
     http-request deny deny_status 403 if { var(txn.haldir_decision) -m str block }
@@ -812,8 +884,10 @@ EOF
         k8s)
             cat <<'EOF'
 # Haldir external auth integration for Kubernetes NGINX Ingress Controller
-# Captures Haldir's response header via $upstream_http_x_haldir_action
-# (never client-supplied request headers) with proxy_intercept_errors off.
+# Uses auth_request_set $haldir_action $upstream_http_x_haldir_action (from Haldir's auth
+# subrequest response, NEVER client-spoofable request headers) with
+# proxy_intercept_errors off so legitimate upstream 403 responses pass straight through.
+# (ngx_http_auth_request_module accepts only 2xx/401/403 and converts 418 to HTTP 500.)
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -824,18 +898,23 @@ metadata:
     nginx.ingress.kubernetes.io/auth-method: "GET"
     nginx.ingress.kubernetes.io/auth-response-headers: "X-Haldir-Decision,X-Haldir-Action,X-Api-Schema-Ref"
     nginx.ingress.kubernetes.io/auth-snippet: |
+      proxy_set_header Connection "";
       proxy_set_header X-Forwarded-Uri $request_uri;
       proxy_set_header X-Original-URI $request_uri;
       proxy_set_header X-Forwarded-Method $request_method;
       proxy_set_header X-Forwarded-Host $host;
+      proxy_set_header X-Haldir-Client-IP $remote_addr;
       proxy_set_header X-Real-IP $remote_addr;
       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      # Strip client-supplied X-JA4 unless overwritten by a trusted proxy JA4 module.
+      proxy_set_header X-JA4 "";
       proxy_connect_timeout 50ms;
       proxy_read_timeout 50ms;
     nginx.ingress.kubernetes.io/configuration-snippet: |
       auth_request_set $haldir_action $upstream_http_x_haldir_action;
       auth_request_set $haldir_schema_ref $upstream_http_x_api_schema_ref;
       add_header X-Api-Schema-Ref $haldir_schema_ref always;
+      proxy_set_header X-JA4 "";
       proxy_buffering off;
       proxy_intercept_errors off;
       error_page 403 = @haldir_denied;
@@ -847,8 +926,10 @@ metadata:
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $host;
+        proxy_set_header X-Haldir-Client-IP $remote_addr;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-JA4 "";
         proxy_buffering off;
         proxy_pass http://haldir-tarpit.haldir.svc.cluster.local:8080;
       }
@@ -1253,7 +1334,7 @@ parse_admin_metrics_url() {
     esac
 }
 
-parse_storage_data_dir() {
+parse_storage_sqlite_path() {
     cfg_path="$1"
     sqlite_val=""
     if [ -n "$cfg_path" ] && [ -f "$cfg_path" ]; then
@@ -1271,18 +1352,25 @@ parse_storage_data_dir() {
         ' "$cfg_path")"
     fi
     if [ -n "$sqlite_val" ]; then
-        sqlite_dir="$(dirname "$sqlite_val")"
-        case "$sqlite_dir" in
-            /*) printf '%s\n' "$sqlite_dir" ;;
+        case "$sqlite_val" in
+            /*) printf '%s\n' "$sqlite_val" ;;
             *)
                 cfg_dir="$(dirname "$cfg_path")"
-                if [ -d "${cfg_dir}/${sqlite_dir}" ]; then
-                    printf '%s\n' "${cfg_dir}/${sqlite_dir}"
+                if [ -e "${cfg_dir}/${sqlite_val}" ] || [ -d "${cfg_dir}/$(dirname "$sqlite_val")" ]; then
+                    printf '%s\n' "${cfg_dir}/${sqlite_val}"
                 else
-                    printf '%s\n' "$sqlite_dir"
+                    printf '%s\n' "$sqlite_val"
                 fi
                 ;;
         esac
+    fi
+}
+
+parse_storage_data_dir() {
+    cfg_path="$1"
+    sqlite_path="$(parse_storage_sqlite_path "$cfg_path")"
+    if [ -n "$sqlite_path" ]; then
+        dirname "$sqlite_path"
     fi
 }
 
@@ -1353,13 +1441,33 @@ check_systemd_health() {
     fi
 }
 
+harden_systemd_data_dir() {
+    data_dir="$1"
+    chown "${SYSTEMD_USER}:${SYSTEMD_GROUP}" "$data_dir"
+    chmod 0700 "$data_dir"
+    for sensitive_file in \
+        "${data_dir%/}/haldir-node.key" \
+        "${data_dir%/}/haldir-mldsa65.sk" \
+        "${data_dir%/}/ssh_host_ed25519_key" \
+        "${data_dir%/}/haldir.db" \
+        "${data_dir%/}/haldir.db-wal" \
+        "${data_dir%/}/haldir.db-shm" \
+        "${data_dir%/}"/audit.jsonl*
+    do
+        if [ -f "$sensitive_file" ] && [ ! -L "$sensitive_file" ]; then
+            chown "${SYSTEMD_USER}:${SYSTEMD_GROUP}" "$sensitive_file"
+            chmod 0600 "$sensitive_file"
+        fi
+    done
+}
+
 provision_systemd() {
     [ "$TARGET_OS" = "linux" ] || die "--systemd is supported only on Linux"
     [ "$(id -u)" -eq 0 ] || die "--systemd requires root privileges (re-run with sudo)"
     command -v systemctl >/dev/null 2>&1 || die "systemctl not found"
 
     ensure_systemd_user
-    install -d -m 0750 -o "$SYSTEMD_USER" -g "$SYSTEMD_GROUP" "$SYSTEMD_DATA_DIR"
+    install -d -m 0700 -o "$SYSTEMD_USER" -g "$SYSTEMD_GROUP" "$SYSTEMD_DATA_DIR"
     install -d -m 0750 -o root -g "$SYSTEMD_GROUP" "$SYSTEMD_CONFIG_DIR"
 
     if [ ! -f "$SYSTEMD_CONFIG" ]; then
@@ -1373,15 +1481,12 @@ provision_systemd() {
         chown "root:${SYSTEMD_GROUP}" "$SYSTEMD_CONFIG"
         chmod 0640 "$SYSTEMD_CONFIG"
         chown -R "${SYSTEMD_USER}:${SYSTEMD_GROUP}" "$SYSTEMD_DATA_DIR"
-        for secret_file in haldir-node.key haldir-mldsa65.sk ssh_host_ed25519_key; do
-            if [ -f "${SYSTEMD_DATA_DIR}/${secret_file}" ]; then
-                chmod 0600 "${SYSTEMD_DATA_DIR}/${secret_file}"
-            fi
-        done
         step "Profile" "$(profile_display) ($SYSTEMD_CONFIG)"
     else
         warn "Preserving existing $SYSTEMD_CONFIG"
     fi
+
+    harden_systemd_data_dir "$SYSTEMD_DATA_DIR"
 
     if [ -n "$PROXY_OUT_DIR" ]; then
         write_proxy_snippets "$PROXY_OUT_DIR" 0
@@ -1773,6 +1878,31 @@ do_doctor() {
             step "Keys" "no private key files found in $doctor_data_dir"
         elif [ "$keys_insecure" -eq 0 ]; then
             step "Keys" "$keys_checked private key(s) mode-0600 safe in $doctor_data_dir"
+        fi
+
+        doctor_db_base="${doctor_data_dir%/}/haldir.db"
+        if [ -n "$found_cfg" ]; then
+            cfg_sqlite_path="$(parse_storage_sqlite_path "$found_cfg")"
+            if [ -n "$cfg_sqlite_path" ]; then
+                doctor_db_base="$cfg_sqlite_path"
+            fi
+        fi
+        db_checked=0
+        db_insecure=0
+        for db_path in "$doctor_db_base" "${doctor_db_base}-wal" "${doctor_db_base}-shm"; do
+            if [ -e "$db_path" ]; then
+                db_checked=$((db_checked + 1))
+                mode_str="$(ls -ld "$db_path" 2>/dev/null | awk '{ print $1 }')"
+                owner_exec="$(printf '%s\n' "$mode_str" | awk '{ print substr($1, 4, 1) }')"
+                group_other="$(printf '%s\n' "$mode_str" | awk '{ print substr($1, 5, 6) }')"
+                if [ "$group_other" != "------" ] || [ "$owner_exec" != "-" ]; then
+                    db_insecure=$((db_insecure + 1))
+                    warn "Insecure SQLite permissions on $db_path ($mode_str); run: chmod 0600 $db_path"
+                fi
+            fi
+        done
+        if [ "$db_checked" -gt 0 ] && [ "$db_insecure" -eq 0 ]; then
+            step "Database" "$db_checked SQLite file(s) mode-0600 safe in $doctor_data_dir"
         fi
     else
         step "Keys" "data directory not present (skipped)"

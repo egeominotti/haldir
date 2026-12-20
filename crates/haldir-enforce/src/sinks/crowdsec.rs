@@ -1,7 +1,9 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use haldir_core::{ActorKey, EnforcementAction, EnforcementCommand, canonical_ip};
 use ipnet::IpNet;
 
@@ -23,7 +25,7 @@ pub struct CrowdSecLapiEnforcer {
     client: reqwest::Client,
     alerts_url: String,
     auth: CrowdSecAuth,
-    allowlist: Vec<IpNet>,
+    allowlist: Arc<ArcSwap<Vec<IpNet>>>,
 }
 
 impl fmt::Debug for CrowdSecLapiEnforcer {
@@ -32,7 +34,7 @@ impl fmt::Debug for CrowdSecLapiEnforcer {
             .field("alerts_url", &self.alerts_url)
             .field("auth_mode", &self.auth.mode_label())
             .field("api_key", &"<redacted>")
-            .field("allowlist_len", &self.allowlist.len())
+            .field("allowlist_len", &self.allowlist.load().len())
             .finish()
     }
 }
@@ -58,13 +60,14 @@ impl CrowdSecLapiEnforcer {
             client,
             alerts_url,
             auth,
-            allowlist: Vec::new(),
+            allowlist: Arc::new(ArcSwap::from_pointee(Vec::new())),
         })
     }
 
     /// Configures defense-in-depth allowlist CIDRs skipped before issuing LAPI requests.
-    pub fn with_allowlist(mut self, allowlist: Vec<IpNet>) -> Self {
-        self.allowlist = allowlist.into_iter().map(canonicalize_net).collect();
+    pub fn with_allowlist(self, allowlist: Vec<IpNet>) -> Self {
+        let normalized: Vec<IpNet> = allowlist.into_iter().map(canonicalize_net).collect();
+        self.allowlist.store(Arc::new(normalized));
         self
     }
 
@@ -85,7 +88,11 @@ impl CrowdSecLapiEnforcer {
             // non-IP workload/credential/audit directive.
             _ => return Ok(()),
         };
-        if is_allowlisted(&self.allowlist, ip) {
+        if ttl_secs == 0 {
+            return Ok(());
+        }
+        let allowlist = self.allowlist.load();
+        if is_allowlisted(&allowlist, ip) {
             return Ok(());
         }
 
@@ -143,5 +150,10 @@ impl Enforcer for CrowdSecLapiEnforcer {
         cmd: &'a EnforcementCommand,
     ) -> Pin<Box<dyn Future<Output = Result<(), EnforceError>> + Send + 'a>> {
         Box::pin(self.send_command(cmd))
+    }
+
+    fn replace_allowlist(&self, allowlist: &[IpNet]) {
+        let normalized: Vec<IpNet> = allowlist.iter().copied().map(canonicalize_net).collect();
+        self.allowlist.store(Arc::new(normalized));
     }
 }

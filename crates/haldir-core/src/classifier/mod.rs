@@ -41,6 +41,19 @@ pub enum ActorClass {
     AiAgent,
 }
 
+impl ActorClass {
+    /// Returns the canonical snake_case label for this actor classification.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Benign => "benign",
+            Self::Scanner => "scanner",
+            Self::HumanAttacker => "human_attacker",
+            Self::AiAgent => "ai_agent",
+        }
+    }
+}
+
 /// Containment lifecycle state, strictly monotonic within an active TTL epoch.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
@@ -64,6 +77,17 @@ impl ContainmentState {
             Self::DecoyStateful => 2,
             Self::Tarpitted => 3,
             Self::Blocked => 4,
+        }
+    }
+
+    /// Returns the canonical snake_case label for this containment state.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PassThrough => "pass_through",
+            Self::Monitored => "monitored",
+            Self::DecoyStateful => "decoy_stateful",
+            Self::Tarpitted => "tarpitted",
+            Self::Blocked => "blocked",
         }
     }
 

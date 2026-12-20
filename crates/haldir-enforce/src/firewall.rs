@@ -1,8 +1,10 @@
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use haldir_core::{EnforcementAction, EnforcementCommand, FirewallBackend, canonical_ip};
 use ipnet::IpNet;
 use tokio::process::Command;
@@ -26,7 +28,7 @@ pub const DEFAULT_FIREWALL_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone)]
 pub struct FirewallCommandEnforcer {
     backend: FirewallBackend,
-    allowlist: Vec<IpNet>,
+    allowlist: Arc<ArcSwap<Vec<IpNet>>>,
     dry_run: bool,
     command_timeout: Duration,
 }
@@ -34,13 +36,19 @@ pub struct FirewallCommandEnforcer {
 impl FirewallCommandEnforcer {
     /// Creates a new [`FirewallCommandEnforcer`] for `backend`.
     pub fn new(backend: FirewallBackend, allowlist: Vec<IpNet>, dry_run: bool) -> Self {
-        let allowlist = allowlist.into_iter().map(canonicalize_net).collect();
+        let normalized: Vec<IpNet> = allowlist.into_iter().map(canonicalize_net).collect();
         Self {
             backend,
-            allowlist,
+            allowlist: Arc::new(ArcSwap::from_pointee(normalized)),
             dry_run,
             command_timeout: DEFAULT_FIREWALL_COMMAND_TIMEOUT,
         }
+    }
+
+    /// Atomically replaces the active allowlist CIDRs checked before firewall execution.
+    pub fn replace_allowlist(&self, allowlist: Vec<IpNet>) {
+        let normalized: Vec<IpNet> = allowlist.into_iter().map(canonicalize_net).collect();
+        self.allowlist.store(Arc::new(normalized));
     }
 
     /// Overrides the per-command execution timeout (clamped to >= 1ms).
@@ -57,7 +65,8 @@ impl FirewallCommandEnforcer {
         };
 
         let canon = canonical_ip(*ip);
-        if is_allowlisted(&self.allowlist, canon) {
+        let allowlist = self.allowlist.load();
+        if is_allowlisted(&allowlist, canon) {
             return None;
         }
 
@@ -163,5 +172,9 @@ impl Enforcer for FirewallCommandEnforcer {
 
             Ok(())
         })
+    }
+
+    fn replace_allowlist(&self, allowlist: &[IpNet]) {
+        FirewallCommandEnforcer::replace_allowlist(self, allowlist.to_vec());
     }
 }

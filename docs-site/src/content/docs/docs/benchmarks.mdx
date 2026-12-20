@@ -1,6 +1,6 @@
 ---
 title: Benchmarks & Proofs
-description: Haldir-Bench scorecard, throughput under full tarpit load, memory footprint, TLA+ models, Kani proofs, simulation testing, and a comparison with other tools.
+description: Haldir-Bench scorecard, throughput under full tarpit load, Proxmox KVM function-level profiling (callgrind, heaptrack, vPMU), TLA+ models, Kani proofs, and tool comparison.
 head:
   - tag: title
     content: 'Haldir benchmarks, throughput and formal proofs'
@@ -56,8 +56,39 @@ Native Linux `wrk` and Nginx runs against real loopback upstreams confirm bulkhe
 | `/_haldir/check` (`ArcSwap` `BanTable`) | `288k req/s` | Lock-free reads, `0` errors |
 | Inline proxy (clean traffic) | `102,181 req/s` · `0.98 ms p99` | `0` errors |
 | Inline proxy (100% tarpit saturation) | `99,821 req/s` · `1.15 ms p99` | `0` benign errors |
-| Daemon footprint | `~20–22 MiB` RSS | `33` open FDs |
+| Live production RSS (`dmluxurybrands.com`) | `~13.3 MiB` RSS | `33` open FDs |
+| Release binary (`v0.2.3`–`v0.2.4`) | `17–18 MiB` static musl (`17.03 MiB` stripped glibc, `-16.6%`) | Fat-LTO + `panic = "abort"` |
 | Linux XDP `LpmTrie` | `1.1 µs` pass · `1.6–2.3 µs` drop | Kernel allowlist beats blocklist |
+
+<span id="proxmox-profiling" />
+
+## Proxmox KVM Function-Level Profiling
+
+BEFORE vs AFTER measurements (`v0.2.2`) inside an isolated ephemeral Proxmox KVM VM (AMD Ryzen 9 9950X, `--cpu host --balloon 0`, ASLR off, pinned core 0).
+
+| Pillar | Before | After | Delta |
+| --- | ---: | ---: | ---: |
+| `callgrind` CPU instructions | `1,318,104,175 Ir` | `373,478,254 Ir` | **-71.7%** (`3.53x` fewer) |
+| `heaptrack` allocations (20k iter) | `534,284` | `65,069` | **-87.8%** (`8.21x` fewer; `exploit_traps` `200k -> 0`, SQLite active reads `-90%`) |
+| Hardware vPMU `perf stat` | baseline | `4.02` IPC | **-55.1%** CPU cycles · **-60.2%** cache misses |
+| Stripped release binary | `20.43 MiB` | `17.03 MiB` | **-16.6%** (`17–18 MiB` static musl) |
+
+| Hot-Path Function | Before | After | Speedup |
+| --- | ---: | ---: | ---: |
+| `ban_table_rehydrate_2k` | `1,708.5 µs` | `126.1 µs` | `13.55x` |
+| `canary_scan_clean` | `721.7 ns` | `139.3 ns` | `5.18x` |
+| `canonical_cow_trailing` | allocating | `8.5 ns` | `6.09x` |
+| `exploit_traps_clean` (AVX2 `FatAVX2<4>`) | `1,552.9 ns` | `417.8 ns` | `3.72x` (`0` heap allocs) |
+| `tetragon_proto_ignored_kprobe` | `18.5 ns` | `7.1 ns` | `2.59x` |
+| `sqlite_count_and_active` | `148.2 µs` | `59.8 µs` | `2.48x` |
+| `actor_fingerprint` | `641.9 ns` | `370.2 ns` | `1.73x` |
+
+```bash title="Reproduce BEFORE/AFTER profiling in an ephemeral Proxmox KVM VM"
+bash scripts/profile-proxmox.sh --label before --keep-vm
+bash scripts/profile-proxmox.sh --label after --reuse-vm
+bash scripts/profile-proxmox.sh --compare tmp/profiles/before tmp/profiles/after
+bash scripts/profile-proxmox.sh --destroy-only   # ensure ephemeral VM is purged if kept
+```
 
 <span id="formal-proofs" />
 

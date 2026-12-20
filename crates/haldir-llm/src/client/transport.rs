@@ -40,7 +40,10 @@ pub(super) async fn execute_chat_request(
         Ok(bytes) => bytes,
         Err(err) => {
             guard.record_failure();
-            return Err(LlmError::Transport(err.to_string()));
+            return Err(LlmError::Transport(scrub_api_key(
+                &err.to_string(),
+                backend.api_key.as_deref(),
+            )));
         }
     };
 
@@ -50,8 +53,8 @@ pub(super) async fn execute_chat_request(
         .timeout(backend.timeout)
         .body(body_bytes);
 
-    if let Some(ref key) = backend.api_key {
-        req_builder = req_builder.header(AUTHORIZATION, format!("Bearer {key}"));
+    if let Some(ref header) = backend.auth_header {
+        req_builder = req_builder.header(AUTHORIZATION, header.clone());
     }
 
     let timeout_ms = u64::try_from(backend.timeout.as_millis()).unwrap_or(u64::MAX);
@@ -60,7 +63,7 @@ pub(super) async fn execute_chat_request(
             if err.is_timeout() {
                 CallFailure::Timeout
             } else {
-                CallFailure::Transport(err.to_string())
+                CallFailure::Transport(scrub_api_key(&err.to_string(), backend.api_key.as_deref()))
             }
         })?;
 
@@ -73,7 +76,8 @@ pub(super) async fn execute_chat_request(
             });
         }
 
-        let body = read_bounded_body(response, max_response_bytes).await?;
+        let body =
+            read_bounded_body(response, max_response_bytes, backend.api_key.as_deref()).await?;
         Ok(body)
     })
     .await;
@@ -203,6 +207,7 @@ pub(super) fn parse_and_sanitize_http_response(
 async fn read_bounded_body(
     mut response: reqwest::Response,
     max_bytes: usize,
+    api_key: Option<&str>,
 ) -> Result<Vec<u8>, CallFailure> {
     if let Some(content_len) = response.content_length()
         && u64::try_from(max_bytes).is_ok_and(|max_u64| content_len > max_u64)
@@ -218,7 +223,7 @@ async fn read_bounded_body(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|err| CallFailure::Transport(err.to_string()))?
+        .map_err(|err| CallFailure::Transport(scrub_api_key(&err.to_string(), api_key)))?
     {
         let next_len = buf.len().saturating_add(chunk.len());
         if next_len > max_bytes {
@@ -253,29 +258,34 @@ async fn read_error_preview(mut response: reqwest::Response, api_key: Option<&st
     redact_and_truncate_preview(&buf, api_key, truncated)
 }
 
+pub(super) fn scrub_api_key(text: &str, api_key: Option<&str>) -> String {
+    match api_key {
+        Some(key) if !key.is_empty() => text.replace(key, "[REDACTED]"),
+        _ => text.to_owned(),
+    }
+}
+
 fn redact_and_truncate_preview(raw: &[u8], api_key: Option<&str>, truncated: bool) -> String {
-    let mut text = String::from_utf8_lossy(raw).into_owned();
+    let mut text = scrub_api_key(&String::from_utf8_lossy(raw), api_key);
     if let Some(key) = api_key
         && !key.is_empty()
+        && truncated
     {
-        text = text.replace(key, "[REDACTED]");
-        if truncated {
-            let preview_byte_end = text
-                .char_indices()
-                .nth(ERROR_PREVIEW_CHARS)
-                .map_or(text.len(), |(idx, _)| idx);
-            for prefix_len in (1..key.len()).rev() {
-                if key.is_char_boundary(prefix_len)
-                    && let Some(prefix) = key.get(..prefix_len)
-                    && text.ends_with(prefix)
-                {
-                    let start = text.len().saturating_sub(prefix_len);
-                    if start < preview_byte_end {
-                        text.truncate(start);
-                        text.push_str("[REDACTED]");
-                    }
-                    break;
+        let preview_byte_end = text
+            .char_indices()
+            .nth(ERROR_PREVIEW_CHARS)
+            .map_or(text.len(), |(idx, _)| idx);
+        for prefix_len in (1..key.len()).rev() {
+            if key.is_char_boundary(prefix_len)
+                && let Some(prefix) = key.get(..prefix_len)
+                && text.ends_with(prefix)
+            {
+                let start = text.len().saturating_sub(prefix_len);
+                if start < preview_byte_end {
+                    text.truncate(start);
+                    text.push_str("[REDACTED]");
                 }
+                break;
             }
         }
     }

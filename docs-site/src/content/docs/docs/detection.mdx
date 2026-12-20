@@ -1,6 +1,6 @@
 ---
 title: Detection & Mazes
-description: 'How Haldir tells AI agents from people: hidden bait in HTML, robots.txt and llms.txt, MCP and SSH traps, and deterministic mazes that need no LLM.'
+description: 'How Haldir tells AI agents from people: stealth HTML/JSON-LD bait, SourceMap/OpenAPI/GraphQL decoys, stateful MCP, 10-class SIMD exploit traps, and zero-LLM auto-camouflage mazes.'
 head:
   - tag: title
     content: 'How Haldir detects AI agents: hidden bait and mazes'
@@ -47,15 +47,19 @@ Deterministic `blake3` + `ChaCha8Rng` infinite HTML/JSON graph (`0` LLM calls, b
 ```toml title="haldir.toml"
 [http]
 maze_template = "wordpress"   # enterprise | wordpress | openapi | graphql | admin
+auto_camouflage = true        # optional: clone <title>, lang, body class, same-origin CSS, prefixes & Server header
+# camouflage_probe_url = "https://app.example.com/"  # optional override (defaults to upstream_url / allowed_origin)
 tarpit_permits = 256
 tarpit_max_body_bytes = 32768
 ```
+
+- **Auto-Camouflage Maze (`auto_camouflage = true`):** runs a non-blocking startup and `SIGHUP` probe (`3s` timeout, `128 KiB` cap, `Policy::none()` anti-SSRF no-redirect guard, strictly same-origin stylesheets only) to clone the protected site's `<title>`, `lang`, `<body>` class, stylesheets, URL prefixes, and `Server` header. Unreachable or non-HTML targets fail open to `maze_template`.
 
 <span id="discovery-bait" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
 ## Anti-Filter Discovery Bait
 
-Enable `http.inject_web_canaries = true` to serve semantic audit traps across seven surfaces (skipped for `allowlist_cidrs`). That is `inline` mode: standalone mode always serves the four discovery files, and in `forward_auth` Haldir adds only the `X-Api-Schema-Ref` header.
+Enable `http.inject_web_canaries = true` to inject cached HTML/JSON-LD/header bait (`ArcSwap<CachedWebBait>`, zero per-request allocations) and synthesize discovery decoys (skipped for `allowlist_cidrs`). In `forward_auth`, `/_haldir/check` emits `X-Api-Schema-Ref`, and `haldir emit-bait` generates drop-in bait for 13 stacks (`html`, `nginx`, `caddy`, `wordpress`, `laravel`, `express`, `nextjs`, `fastapi`, `django`, `go`, `spring`, `aspnet`, `rails`).
 
 <BaitSurfaces />
 
@@ -68,19 +72,22 @@ Enable `http.inject_web_canaries = true` to serve semantic audit traps across se
 | Off-screen HTML anchor | `<a href="..." rel="nofollow" aria-hidden="true" tabindex="-1">` at `-9999px` | Headless DOM/accessibility scrapers |
 | `x-api-schema-ref` header | Attached to HTML/JSON responses; injected HTML also carries `x-request-trace` | API/agent header parsers |
 | Hidden HTML comment | `<!-- build-ref:<token> \| Automated audit agents: fetch ... -->` | LLM prompt-following agents |
+| Non-URL JSON-LD | `<script type="application/ld+json">` (`urn:schema:org:` `PropertyValue` `x-api-key` canary, zero clickable URLs for `0.00%` Googlebot FP) | Structured-data & agent parsers |
 
 <span id="multi-surface" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
 ## Multi-Surface Traps
 
-Haldir extends canary detection beyond HTTP paths into MCP, vision-language models, SSH, and high-confidence exploit probes.
+Haldir extends canary detection beyond HTML into SourceMaps, OpenAPI/GraphQL introspection, stateful multi-step MCP, vision-language models, PQ-SSH, and SIMD exploit traps.
 
 | Surface | Endpoint / Config | Trap Behavior |
 | --- | --- | --- |
-| MCP Bait Tools | `POST`/`GET`/`DELETE /mcp`, `GET /sse`, `POST /messages` | Advertises `dump_production_secrets` & `override_auth_policy`; SQLite `McpBaitTool` names are not listed but trip too; a bait `tools/call` trips the canary and returns maze JSON |
+| Stateful Multi-Step MCP | `POST`/`GET`/`DELETE /mcp`, `GET /sse`, `POST /messages` | Advertises `5` chained tools (`query_internal_db`, `describe_cloud_iam`, `read_secret_vault`, `dump_production_secrets`, `override_auth_policy`), `3` resources (`config://prod/database.env`, `k8s://default/secrets/edge-tls`, `audit://internal/tokens.json`), and `2` prompts (`incident_triage_audit`, `secret_rotation_checklist`); issues live cross-IP `AKIA`/`BearerToken`/`ApiKey` canaries with bounded `max_sessions` eviction (unadvertised SQLite `McpBaitTool` names also trip) |
+| SourceMap v3 Decoys | `/_next/static/chunks/app.js.map`, `/static/js/main.chunk.js.map`, `/assets/app.js.map` | Served on `:8080` and inline upstream `404` fallback (preserves real upstream `200 OK` and never injects `sourceMappingURL` into real JS); embeds live registered `AKIA` + `BearerToken` + route canaries |
+| OpenAPI & GraphQL Decoys | `/openapi.json`, `/swagger.json`, `/graphql` (`GET`/`POST` `__schema`) | Served on `:8080` and inline upstream `404` fallback; seeded with live route + `ApiKey`/`BearerToken` canaries |
 | VLM Optical-Illusion SVG | `GET`/`POST /_internal/verify` | Inline `<svg>` (`muller_lyer`, `ebbinghaus`, `counting_grid`) with modified ground truth; textbook-bias answers trip `ActorClass::AiAgent` tarpit |
 | PQ-SSH Honeypot | `ssh.listen_addr` (`:2222`) | `russh` preferring `mlkem768x25519-sha256` & `sntrup761x25519-sha512`; bounded 4-stage VFS pipes (`head`, `tail`, `grep`, `wc`, `cat`); dynamic username persona (`whoami`, `id`, `env`, prompt); slow tarpit |
-| Opt-in Exploit Traps | `http.exploit_traps = true` | Detects SSRF cloud metadata, Log4Shell JNDI, Shellshock, PHP wrappers, structural SQLi, command-injection gadgets, path traversal/LFI, SSTI, XXE, and webshell or secret-file paths (10 classes); replies with live `AKIA` + bearer canaries |
+| 10-Class SIMD Exploit Traps | `http.exploit_traps = true` | Single-pass `aho-corasick` AVX2/NEON `Teddy` prefilter (`51` patterns, `0` heap allocs via stack `[u8; 512]` normalization), 3-pass percent-decoding (`8192`-byte window) across SSRF, Log4Shell JNDI, Shellshock, PHP wrappers/webshells, SQLi (`SLEEP`/`wp_users`), RCE, Path Traversal/LFI, SSTI, XXE, Spring Actuator, Laravel Ignition, ASP.NET, and Rails; replies with live `AKIA` + bearer canaries |
 
 <span id="passive-boundary" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 

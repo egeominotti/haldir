@@ -7,11 +7,13 @@ use thiserror::Error;
 use crate::actor::canonical_ip;
 
 mod detection;
+mod observability;
 mod runtime;
 mod surfaces;
 
 pub use detection::{CanaryConfig, ClassifierConfig, TetragonConfig};
-pub use runtime::{EnforceConfig, LlmConfig, ObservabilityConfig, RouterConfig};
+pub use observability::ObservabilityConfig;
+pub use runtime::{EnforceConfig, LlmConfig, RouterConfig};
 pub use surfaces::{HttpConfig, SshConfig, StorageConfig};
 
 /// Deployment operating mode for Haldir.
@@ -22,6 +24,17 @@ pub enum DeploymentMode {
     Standalone,
     Inline,
     ForwardAuth,
+}
+
+impl DeploymentMode {
+    /// Returns the canonical snake_case identifier for this deployment mode.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standalone => "standalone",
+            Self::Inline => "inline",
+            Self::ForwardAuth => "forward_auth",
+        }
+    }
 }
 
 /// Sink behavior when an actor already classified as `AiAgent` trips a hard canary.
@@ -257,6 +270,7 @@ impl HaldirConfig {
         self.canary.validate()?;
         self.classifier.validate()?;
         self.enforce.validate()?;
+        self.observability.validate()?;
         Ok(())
     }
 }

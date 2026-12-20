@@ -5,6 +5,36 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.4] - 2026-12-20
+
+### Security
+
+Full multi-wave Red-Team Security & Concurrency Hardening across all 10 workspace crates, Linux eBPF/XDP, reverse-proxy templates, and installer:
+
+- **HTTP Smuggling, Hop-by-Hop Abuse & Forwarded-Header Hardening (`haldir-http`, `haldir-core`, `deploy/proxies/`, `scripts/install.sh`)**:
+  - Blocked `GET`/`HEAD` request smuggling and keep-alive desync by rejecting non-zero `Content-Length`, `Transfer-Encoding`, or non-empty bodies on bodyless methods (`400` + `Connection: close`) and dynamically stripping `Connection`-nominated headers + `Proxy-Connection` before setting authoritative `X-Forwarded-For`/`X-Real-IP`.
+  - Closed **Hop-by-Hop Header Abuse** (`Connection: X-Forwarded-For`, etc.): rejected requests nominating security-critical headers in `Connection` (`400`), added `X-Haldir-Client-IP` priority support, failed closed (`400`) when a trusted proxy omits/sends an empty or unparseable client IP on proxied `/_haldir/check*` requests, walked multi-header `X-Forwarded-For` right-to-left without non-UTF-8 `X-Real-IP` fallback, gave Envoy `suffix_uri` precedence over `X-Forwarded-Uri`, and hardened all 6 proxy templates (`Caddyfile`, `envoy.yaml`, `traefik.yml`, `nginx.conf`, `k8s-ingress.yaml`, `haproxy.cfg`) + embedded `scripts/install.sh` copies (`use_remote_address: true`, `trustForwardHeader: false`, stripping `Connection`/`X-JA4`/`X-Haldir-*`).
+  - Closed Keep-Alive persistence bypass (`is_ignored_fingerprint_header` ignores `connection`/`keep-alive`/`proxy-connection`/`te`/`trailer`/`upgrade`/`x-haldir-client-ip`; `Connection: close` on `BanVerdict::Drop`) and pre-scanned raw paths for literal/encoded `%00` strictly before `MAX_PATH_BYTES`/`InvalidPercentEncoding` plus raw-segment canary fallback.
+  - Closed inline untrusted forwarding header passthrough (`Forwarded`/`X-Forwarded-Host`/`X-Forwarded-Proto`), upstream base-path prefix escapes (`..`, `%5c`), and 24-slot header blinding via streaming `detect_exploit_with_source_iter`.
+- **Connection Exhaustion, Slow-POST & Control-Plane Admin Defense (`haldir-http`, `haldir-core`)**:
+  - Added RAII per-IP connection cap (`http.max_connections_per_ip`, default `64`, enforced at `accept()` and behind `PROXY protocol v2`, bypassed for `trusted_proxies`/`allowlist_cidrs`), early `BanVerdict::Drop` TCP close before TLS/HTTP, `50ms` `accept()` error backoff, and `5s` streaming body timeouts (`read_bounded_body`) on `/_internal/verify`, `/mcp`, `/messages`, `/_haldir/ingest/*`, and `/_haldir/admin/unban`.
+  - Added control-plane `admin_security_guard` blocking DNS rebinding (`421` on non-`localhost`/non-IP `Host` or missing HTTP/1.1 `Host`), cross-origin CSRF (`403` on `Origin` / cross-site `Sec-Fetch-Site`, `415` on non-JSON unban), and static-MAC replay (timestamp-bound `v2` HMAC on `X-Haldir-Timestamp` and required on non-loopback admin reads).
+  - Enforced `BanVerdict::Drop` across all 5 MCP routes + `GET /_internal/verify`, bounded MCP SSE streams with `tarpit_permits`/`tarpit_idle_timeout_secs`, and checked all `Authorization`/`X-Api-Key`/`Cookie` headers against `BanTable::revoked_credentials`.
+- **SSH Honeypot, VFS OOM, Kernel XDP, Storage & Sanitizer Hardening (`haldir-core`, `haldir-ssh`, `haldir-ebpf`, `haldir-enforce`, `haldir-storage`, `haldir-tetragon`, `haldir-llm`)**:
+  - Eliminated single-command SSH VFS pipeline/chain OOM DoS (`MAX_SHELL_OUTPUT_BYTES = 64 KiB`, `MAX_CHAIN_SEGMENTS = 16`), switched `russh` to inline `start_stream` (zero detached task/FD leaks on timeout/shutdown), capped channels (`4`/session) and lines/packet (`16`), and added realistic `auth_policy` defeating HoneypotBuster garbage probes (`MaxAuthTries = 6`).
+  - Upgraded `haldir-ebpf` `BLOCKLIST_V4`/`BLOCKLIST_V6` to `LruHashMap` (`BPF_MAP_TYPE_LRU_HASH`), added 2-tag `0x8100`/`0x88A8` QinQ VLAN parsing, and reconciled pinned `ALLOWLIST_V4`/`ALLOWLIST_V6` on startup & `SIGHUP` (removing stale CIDRs) + `Enforcer::replace_allowlist` across firewall/XDP/Cloudflare/CrowdSec.
+  - Hardened `PassiveOnlySanitizer` against WHATWG tab/CR/LF scheme smuggling, `///`/`/\`/`\\` protocol-relative variants, decimal/octal/hex IPv4, semicolon-less/zero-padded HTML5 numeric entities, `\xXX`, quoted command splitting, attached flags, `socat`/`pwsh`/`python3.x`/`zsh`, and quadratic scanning.
+  - Enforced symlink-safe `0600` permissions on SQLite DB/WAL/SHM and `audit.jsonl*`, added expired unreferenced `actors` pruning, per-row poison-pill dead-lettering in `enforcement_outbox`, zero-TTL guards on Cloudflare/CrowdSec sinks, 16 KiB CrowdSec login body cap, `haldir-llm` sensitive/scrubbed API keys, and Tetragon lexical path normalization.
+
+### Added & Fixed
+
+- **Enterprise 10/10 SIEM Flat NDJSON Logging & Built-in `0600` Audit Rotation (`haldir-cli`, `haldir-http`, `haldir-enforce`, `haldir-core`)**:
+  - Flattened JSON log output (`flatten_event(true)`, zero nested `fields` / duplicate keys), replaced all Rust `Debug` fields (`actor`, `action`, `mode`, `Some(...)`) with queryable SIEM fields (`event_kind`, `client_ip`, `session_fp`, `actor_class`, `containment`, `action_kind`, `decision`, `reason`), suppressed ASCII banner in `json`/non-TTY mode, and added symlink-safe built-in size rotation (`observability.audit_max_bytes` default 50 MiB, `audit_max_backups` default 5).
+  - Decoded HTML numeric & named entities (`&#8230;`, `&#x2013;`, etc.) cleanly in Auto-Camouflage `<title>` extraction.
+- **Concurrency & Zero-Deadlock Hardening**:
+  - Added `BanTable` per-IP unban tombstones (preventing stale detached persist/outbox resurrection) + independent `revoked_credentials` cap, bundled atomic `ArcSwap<HttpConfigSnapshot>` + serialized `HttpReloadHandle::apply`, RAII `McpSessionCleanup` (`WeakSender`) on SSE disconnect, futex-serialized `PROM_HANDLE` init, non-blocking `SqliteStore::close_async` & `ops_cmd` async SQLite, `spawn_blocking` BPF reload, per-session SSH VFS locks, Tetragon `CorePipelineSink` serialization + rename-rotation EOF drain, double-checked CrowdSec JWT refresh, and clean shutdown task abort before final outbox drain.
+- **Documentation (`docs-site/`, `README.md`)**: Updated all 10 developer docs pages, `llms.txt`, and `README.md` with `v0.2.0`–`v0.2.4` features, verified Proxmox KVM profiling metrics, and SIEM logging reference.
+
 ## [0.2.3] - 2026-12-20
 
 ### Added

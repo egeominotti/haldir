@@ -36,6 +36,17 @@ pub enum EnforcementAction {
 }
 
 impl EnforcementAction {
+    /// Returns the canonical snake_case action identifier for structured SIEM logs.
+    pub const fn action_kind(&self) -> &'static str {
+        match self {
+            Self::DropIp { .. } => "drop_ip",
+            Self::TarpitIp { .. } => "tarpit_ip",
+            Self::RevokeCredential { .. } => "revoke_credential",
+            Self::IsolateWorkload { .. } => "isolate_workload",
+            Self::AuditOnly { .. } => "audit_only",
+        }
+    }
+
     /// Returns a stable numeric discriminant tag used in idempotency hashing.
     pub const fn discriminant(&self) -> u8 {
         match self {

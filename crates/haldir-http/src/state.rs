@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ use crate::persist::deterministic_canary_id;
 const DEFAULT_PROXY_V2_TIMEOUT_MS: u64 = 250;
 const DEFAULT_TLS_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_HEADER_READ_TIMEOUT_SECS: u64 = 5;
+const DEFAULT_BODY_READ_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_PERSIST_PERMITS: usize = 256;
 const DEFAULT_TARPIT_CHUNK_DELAY_MS: u64 = 250;
 const DEFAULT_TARPIT_MAX_CHUNKS: usize = 32;
@@ -63,6 +65,7 @@ pub struct HttpServerConfig {
     pub proxy_v2_read_timeout: Duration,
     pub tls_handshake_timeout: Duration,
     pub header_read_timeout: Duration,
+    pub body_read_timeout: Duration,
     pub max_connections: Option<usize>,
     pub persist_permits: usize,
     pub tarpit_chunk_delay: Duration,
@@ -78,6 +81,7 @@ impl HttpServerConfig {
             proxy_v2_read_timeout: Duration::from_millis(DEFAULT_PROXY_V2_TIMEOUT_MS),
             tls_handshake_timeout: Duration::from_secs(DEFAULT_TLS_HANDSHAKE_TIMEOUT_SECS),
             header_read_timeout: Duration::from_secs(DEFAULT_HEADER_READ_TIMEOUT_SECS),
+            body_read_timeout: Duration::from_secs(DEFAULT_BODY_READ_TIMEOUT_SECS),
             max_connections: None,
             persist_permits: DEFAULT_PERSIST_PERMITS,
             tarpit_chunk_delay: Duration::from_millis(DEFAULT_TARPIT_CHUNK_DELAY_MS),
@@ -98,16 +102,39 @@ pub struct HttpDeps {
     pub metrics_renderer: Option<MetricsRenderer>,
 }
 
+/// Atomically swapped HTTP configuration bundle preventing torn reads across
+/// policy, canary engine, deterministic web bait, and webhook ingest secret.
+pub(crate) struct HttpConfigSnapshot {
+    pub(crate) policy: Arc<HaldirConfig>,
+    pub(crate) canary_engine: Arc<CanaryEngine>,
+    pub(crate) cached_web_bait: Arc<CachedWebBait>,
+    pub(crate) ingest_secret: Arc<Option<Vec<u8>>>,
+}
+
+/// Zero-refcount-bounce projection over an [`arc_swap::Guard`] of [`HttpConfigSnapshot`].
+pub(crate) struct SnapshotRef<T> {
+    guard: Guard<Arc<HttpConfigSnapshot>>,
+    project: fn(&HttpConfigSnapshot) -> &T,
+}
+
+impl<T> Deref for SnapshotRef<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        (self.project)(&self.guard)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct HttpState {
-    pub(crate) policy: Arc<ArcSwap<HaldirConfig>>,
+    pub(crate) config: Arc<ArcSwap<HttpConfigSnapshot>>,
+    pub(crate) reload_mu: Arc<Mutex<()>>,
     pub(crate) upstream_url: Option<String>,
+    pub(crate) upstream_base_path: String,
+    pub(crate) body_read_timeout: Duration,
     pub(crate) ban_table: Arc<BanTable>,
-    pub(crate) canary_engine: Arc<ArcSwap<CanaryEngine>>,
-    pub(crate) cached_web_bait: Arc<ArcSwap<CachedWebBait>>,
     pub(crate) store: Option<SqliteStore>,
     pub(crate) _llm: Option<Arc<dyn DeceptionLlm>>,
-    pub(crate) ingest_secret: Arc<ArcSwap<Option<Vec<u8>>>>,
     pub(crate) node_secret: [u8; 32],
     pub(crate) metrics_renderer: Option<MetricsRenderer>,
     pub(crate) inline_permits: Arc<Semaphore>,
@@ -125,18 +152,23 @@ pub(crate) struct HttpState {
 
 impl HttpState {
     #[inline]
-    pub(crate) fn policy(&self) -> Guard<Arc<HaldirConfig>> {
-        self.policy.load()
+    pub(crate) fn snapshot(&self) -> Guard<Arc<HttpConfigSnapshot>> {
+        self.config.load()
     }
 
     #[inline]
-    pub(crate) fn canary_engine(&self) -> Guard<Arc<CanaryEngine>> {
-        self.canary_engine.load()
+    pub(crate) fn policy(&self) -> SnapshotRef<HaldirConfig> {
+        SnapshotRef { guard: self.config.load(), project: |s| &s.policy }
     }
 
     #[inline]
-    pub(crate) fn cached_web_bait(&self) -> Guard<Arc<CachedWebBait>> {
-        self.cached_web_bait.load()
+    pub(crate) fn canary_engine(&self) -> SnapshotRef<CanaryEngine> {
+        SnapshotRef { guard: self.config.load(), project: |s| &s.canary_engine }
+    }
+
+    #[inline]
+    pub(crate) fn cached_web_bait(&self) -> SnapshotRef<CachedWebBait> {
+        SnapshotRef { guard: self.config.load(), project: |s| &s.cached_web_bait }
     }
 
     #[inline]
@@ -145,34 +177,37 @@ impl HttpState {
     }
 
     #[inline]
-    pub(crate) fn ingest_secret(&self) -> Guard<Arc<Option<Vec<u8>>>> {
-        self.ingest_secret.load()
+    pub(crate) fn ingest_secret(&self) -> SnapshotRef<Option<Vec<u8>>> {
+        SnapshotRef { guard: self.config.load(), project: |s| &s.ingest_secret }
     }
 }
 
-pub(crate) fn parse_inline_upstream_url(policy: &HaldirConfig) -> Result<Option<String>, HttpError> {
+pub(crate) fn parse_inline_upstream_url(
+    policy: &HaldirConfig,
+) -> Result<Option<(String, String)>, HttpError> {
     match policy.mode {
         DeploymentMode::Inline => {
-            let raw = policy
-                .http
-                .upstream_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    HttpError::InvalidConfig(
-                        "http.upstream_url is required when mode = 'inline'".to_owned(),
-                    )
-                })?;
+            let raw = policy.http.upstream_url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                .ok_or_else(|| HttpError::InvalidConfig(
+                    "http.upstream_url is required when mode = 'inline'".to_owned(),
+                ))?;
             let parsed = reqwest::Url::parse(raw)
                 .map_err(|err| HttpError::InvalidConfig(format!("invalid http.upstream_url: {err}")))?;
             if !matches!(parsed.scheme(), "http" | "https") {
-                return Err(HttpError::InvalidConfig(format!(
-                    "unsupported upstream scheme '{}'",
-                    parsed.scheme()
-                )));
+                return Err(HttpError::InvalidConfig(format!("unsupported upstream scheme '{}'", parsed.scheme())));
             }
-            Ok(Some(parsed.to_string().trim_end_matches('/').to_owned()))
+            if parsed.query().is_some()
+                || parsed.fragment().is_some()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+            {
+                return Err(HttpError::InvalidConfig(
+                    "http.upstream_url must not contain query, fragment, or userinfo".to_owned(),
+                ));
+            }
+            let base_url = parsed.to_string().trim_end_matches('/').to_owned();
+            let base_path = parsed.path().trim_end_matches('/').to_owned();
+            Ok(Some((base_url, base_path)))
         }
         DeploymentMode::Standalone | DeploymentMode::ForwardAuth => Ok(None),
     }
@@ -180,6 +215,7 @@ pub(crate) fn parse_inline_upstream_url(policy: &HaldirConfig) -> Result<Option<
 
 pub(crate) struct RequestContext {
     pub(crate) client_ip: IpAddr,
+    pub(crate) client_ip_resolved_from_header: bool,
     pub(crate) effective_peer_trusted: bool,
     pub(crate) trusted_peer: bool,
     pub(crate) actor_key: ActorKey,

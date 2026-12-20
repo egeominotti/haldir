@@ -12,13 +12,17 @@ use haldir_core::{
 use haldir_enforce::BanVerdict;
 use tracing::warn;
 
+use crate::admin_guard::admin_security_guard;
 use crate::admin_ops::{handle_healthz, handle_readyz, mount_control_admin_routes};
 use crate::context::{
-    extract_credential_hash, resolve_request_context, scan_headers_iter, split_uri_path_query,
+    extract_all_credential_hashes, resolve_request_context, scan_headers_iter,
+    split_uri_path_query,
 };
 use crate::discovery_bait::HEADER_API_SCHEMA_REF;
+use crate::http_guards::{bad_request_close_response, has_malicious_hop_by_hop_connection};
 use crate::persist::{evaluate_and_apply, now_unix_ms};
-use crate::state::{HttpState, PeerInfo};
+use crate::proxy_headers::{has_proxied_check_marker, select_check_raw_uri};
+use crate::state::{CachedWebBait, HttpState, PeerInfo};
 use crate::waf_bridge::{detect_exploit_in_headers, exploit_trap_canary_match};
 
 pub(crate) const HEADER_DECISION: &str = "x-haldir-decision";
@@ -35,12 +39,16 @@ pub(crate) fn build_control_admin_router(state: HttpState) -> Router {
     let base = Router::new()
         .route("/healthz", get(handle_healthz))
         .route("/readyz", get(handle_readyz));
-    mount_control_admin_routes(base).with_state(state)
+    mount_control_admin_routes(base)
+        .layer(axum::middleware::from_fn(admin_security_guard))
+        .with_state(state)
 }
 
 /// Builds the combined backward-compat admin/sidecar router used when `http.check_listen_addr` is unset.
 pub(crate) fn build_admin_router(state: HttpState) -> Router {
-    mount_control_admin_routes(check_routes()).with_state(state)
+    let control = mount_control_admin_routes(Router::new())
+        .route_layer(axum::middleware::from_fn(admin_security_guard));
+    check_routes().merge(control).with_state(state)
 }
 
 fn check_routes() -> Router<HttpState> {
@@ -82,14 +90,37 @@ fn evaluate_check(
     uri: &Uri,
     headers: &HeaderMap,
 ) -> Result<Response, &'static str> {
+    if has_malicious_hop_by_hop_connection(headers) {
+        return Ok(bad_request_close_response("invalid connection header"));
+    }
+    let suffix_uri = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .and_then(|s| s.strip_prefix(CHECK_PREFIX))
+        .filter(|rest| rest.starts_with('/'));
     let ctx = resolve_request_context(peer, method.as_str(), headers, state);
+    if ctx.trusted_peer
+        && peer.proxy_v2_ip.is_none()
+        && has_proxied_check_marker(suffix_uri, headers)
+        && !ctx.client_ip_resolved_from_header
+    {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            "missing or invalid client ip from trusted proxy",
+        )
+            .into_response());
+    }
     let now_ms = now_unix_ms();
-    let tarpit_status = parse_tarpit_status(uri.query());
+    let tarpit_status = if suffix_uri.is_none() {
+        parse_tarpit_status(uri.query())
+    } else {
+        StatusCode::FORBIDDEN
+    };
 
     // Hot path: lock-free BanTable check first (zero SQLite writes, zero LLM calls).
-    match state.ban_table.check_with_credential_fn(
+    match state.ban_table.check_with_credentials_fn(
         &ctx.actor_key,
-        || extract_credential_hash(headers),
+        || extract_all_credential_hashes(headers),
         now_ms,
     ) {
         BanVerdict::Drop => {
@@ -103,21 +134,7 @@ fn evaluate_check(
         BanVerdict::Allow => {}
     }
 
-    let suffix_uri = uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .and_then(|s| s.strip_prefix(CHECK_PREFIX))
-        .filter(|rest| rest.starts_with('/'));
-    let raw_uri = if ctx.trusted_peer {
-        headers
-            .get("x-forwarded-uri")
-            .or_else(|| headers.get("x-original-uri"))
-            .and_then(|v| v.to_str().ok())
-            .or(suffix_uri)
-            .unwrap_or_else(|| uri.path_and_query().map_or("/", |pq| pq.as_str()))
-    } else {
-        suffix_uri.unwrap_or_else(|| uri.path_and_query().map_or("/", |pq| pq.as_str()))
-    };
+    let raw_uri = select_check_raw_uri(suffix_uri, ctx.trusted_peer, uri, headers);
     let (raw_path, query) = split_uri_path_query(raw_uri);
     let (canonical, path_invalid) = match normalize_path_cow(raw_path) {
         Ok(canonical) => (canonical, false),
@@ -127,27 +144,23 @@ fn evaluate_check(
         Err(_) => (Cow::Borrowed("/"), true),
     };
 
-    if let Some(canary_match) = state.canary_engine().scan_http_headers_and_uri_iter(
-        &canonical,
-        query,
-        scan_headers_iter(headers),
-    ) {
-        return Ok(decision_from_canary(
-            state,
-            ctx.actor_key,
-            canary_match,
-            tarpit_status,
-        ));
+    let snap = state.snapshot();
+    let engine = &snap.canary_engine;
+    let canary_match = engine
+        .scan_http_headers_and_uri_iter(&canonical, query, scan_headers_iter(headers))
+        .or_else(|| {
+            path_invalid
+                .then(|| engine.scan_raw_uri_segments(raw_path, query))
+                .flatten()
+        });
+    if let Some(canary_match) = canary_match {
+        return Ok(decision_from_canary(state, ctx.actor_key, canary_match, tarpit_status));
     }
 
-    let (exploit_traps_enabled, inject_web_canaries, allowlisted) = {
-        let policy = state.policy();
-        (
-            policy.http.exploit_traps,
-            policy.http.inject_web_canaries,
-            policy.is_allowlisted(ctx.client_ip),
-        )
-    };
+    let policy = &snap.policy;
+    let exploit_traps_enabled = policy.http.exploit_traps;
+    let inject_web_canaries = policy.http.inject_web_canaries;
+    let allowlisted = policy.is_allowlisted(ctx.client_ip);
     if exploit_traps_enabled
         && !allowlisted
         && let Some((kind, from_user_agent)) = detect_exploit_in_headers(raw_uri, headers)
@@ -173,7 +186,7 @@ fn evaluate_check(
 
     metrics::counter!("haldir_check_decisions_total", "decision" => "allow").increment(1);
     Ok(allow_response_with_bait(
-        state,
+        &snap.cached_web_bait,
         inject_web_canaries && !allowlisted,
     ))
 }
@@ -224,10 +237,10 @@ fn parse_tarpit_status(query: Option<&str>) -> StatusCode {
     StatusCode::FORBIDDEN
 }
 
-fn allow_response_with_bait(state: &HttpState, attach_bait: bool) -> Response {
+fn allow_response_with_bait(bait: &CachedWebBait, attach_bait: bool) -> Response {
     let mut resp = allow_response();
     if attach_bait
-        && let Some(hv) = &state.cached_web_bait().schema_ref_header
+        && let Some(hv) = &bait.schema_ref_header
     {
         resp.headers_mut().insert(HEADER_API_SCHEMA_REF, hv.clone());
     }

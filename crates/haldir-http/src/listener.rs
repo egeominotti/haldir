@@ -17,7 +17,8 @@ use crate::inline_proxy::build_inline_router;
 use crate::reload::{HttpReloadHandle, register_policy_canaries};
 use crate::standalone::build_standalone_router;
 use crate::state::{
-    CachedWebBait, HttpDeps, HttpError, HttpServerConfig, HttpState, parse_inline_upstream_url,
+    CachedWebBait, HttpConfigSnapshot, HttpDeps, HttpError, HttpServerConfig, HttpState,
+    parse_inline_upstream_url,
 };
 use crate::tls::load_tls_acceptor;
 
@@ -65,7 +66,10 @@ impl HaldirHttpServer {
             }
         };
 
-        let upstream_url = parse_inline_upstream_url(&cfg.policy)?;
+        let (upstream_url, upstream_base_path) = match parse_inline_upstream_url(&cfg.policy)? {
+            Some((url, base_path)) => (Some(url), base_path),
+            None => (None, String::new()),
+        };
 
         // `reqwest` uses `rustls` (`aws-lc-rs` with hybrid PQ X25519MLKEM768) and streaming bodies.
         // Do NOT set `read_timeout` here: it wraps streaming response bodies and would sever
@@ -122,18 +126,24 @@ impl HaldirHttpServer {
         let cached_web_bait =
             CachedWebBait::new(&deps.node_secret, &canary_engine, &cfg.policy.http.allowed_origin);
         let startup_policy = Arc::new(cfg.policy);
+        let config_snapshot = HttpConfigSnapshot {
+            policy: Arc::clone(&startup_policy),
+            canary_engine,
+            cached_web_bait: Arc::new(cached_web_bait),
+            ingest_secret: Arc::new(deps.ingest_secret),
+        };
         let state = HttpState {
             inline_permits: Arc::new(Semaphore::new(startup_policy.http.inline_proxy_permits)),
             tarpit_permits: Arc::new(Semaphore::new(startup_policy.http.tarpit_permits)),
             persist_permits: Arc::new(Semaphore::new(cfg.persist_permits.max(1))),
-            policy: Arc::new(ArcSwap::new(Arc::clone(&startup_policy))),
+            config: Arc::new(ArcSwap::from_pointee(config_snapshot)),
+            reload_mu: Arc::new(Mutex::new(())),
             upstream_url,
+            upstream_base_path,
+            body_read_timeout: cfg.body_read_timeout.max(Duration::from_millis(1)),
             ban_table: deps.ban_table,
-            canary_engine: Arc::new(ArcSwap::new(canary_engine)),
-            cached_web_bait: Arc::new(ArcSwap::from_pointee(cached_web_bait)),
             store: deps.store,
             _llm: deps.llm,
-            ingest_secret: Arc::new(ArcSwap::from_pointee(deps.ingest_secret)),
             node_secret: deps.node_secret,
             metrics_renderer: deps.metrics_renderer,
             http_client,
@@ -186,6 +196,11 @@ impl HaldirHttpServer {
         HttpReloadHandle::from_state(&self.state)
     }
 
+    #[doc(hidden)]
+    pub fn control_admin_router(&self) -> axum::Router {
+        build_control_admin_router(self.state.clone())
+    }
+
     /// Serves all configured listeners concurrently until `shutdown_rx` transitions to `true`.
     pub async fn serve(self, shutdown_rx: watch::Receiver<bool>) -> Result<(), HttpError> {
         spawn_camouflage_probe(
@@ -198,9 +213,13 @@ impl HaldirHttpServer {
         let main_listener = TcpListener::from_std(self.main_listener)?;
         let admin_listener = TcpListener::from_std(self.admin_listener)?;
 
-        let (mode, proxy_v2_enabled) = {
+        let (mode, proxy_v2_enabled, max_connections_per_ip) = {
             let policy = self.state.policy();
-            (policy.mode, policy.http.proxy_protocol_v2)
+            (
+                policy.mode,
+                policy.http.proxy_protocol_v2,
+                policy.http.max_connections_per_ip,
+            )
         };
         let main_router = match mode {
             DeploymentMode::Inline => build_inline_router(self.state.clone()),
@@ -215,8 +234,13 @@ impl HaldirHttpServer {
             tls_handshake_timeout: self.tls_handshake_timeout,
             header_read_timeout: self.header_read_timeout,
             max_connections: self.max_connections,
+            max_connections_per_ip: Some(max_connections_per_ip),
         };
-        let internal_opts = AcceptOptions { proxy_v2_enabled: false, ..main_opts };
+        let internal_opts = AcceptOptions {
+            proxy_v2_enabled: false,
+            max_connections_per_ip: None,
+            ..main_opts
+        };
 
         if let Some(std_check_listener) = self.check_listener {
             let check_listener = TcpListener::from_std(std_check_listener)?;

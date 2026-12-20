@@ -1,8 +1,8 @@
 use super::overlay::{EffectiveKind, effective_kind, read_file_in};
-use super::parser::{err_output, ok_output};
+use super::parser::{err_output, ok_output, push_bounded};
 use super::path::{basename, glob_match, normalize_vfs_path};
 use super::tree::{collect_all_effective, collect_descendant_files};
-use super::{ShellOutput, VirtualFs};
+use super::{MAX_SHELL_OUTPUT_BYTES, ShellOutput, VirtualFs};
 
 impl VirtualFs {
     pub(super) fn cmd_grep(
@@ -56,7 +56,11 @@ impl VirtualFs {
                     continue;
                 }
                 let Ok(norm) = normalize_vfs_path(cwd, raw) else {
-                    stderr.push_str(&format!("grep: {raw}: No such file or directory\n"));
+                    let _ = push_bounded(
+                        &mut stderr,
+                        &format!("grep: {raw}: No such file or directory\n"),
+                        MAX_SHELL_OUTPUT_BYTES,
+                    );
                     had_error = true;
                     continue;
                 };
@@ -68,11 +72,19 @@ impl VirtualFs {
                         }
                     }
                     Some(EffectiveKind::Dir) => {
-                        stderr.push_str(&format!("grep: {raw}: Is a directory\n"));
+                        let _ = push_bounded(
+                            &mut stderr,
+                            &format!("grep: {raw}: Is a directory\n"),
+                            MAX_SHELL_OUTPUT_BYTES,
+                        );
                         had_error = true;
                     }
                     None => {
-                        stderr.push_str(&format!("grep: {raw}: No such file or directory\n"));
+                        let _ = push_bounded(
+                            &mut stderr,
+                            &format!("grep: {raw}: No such file or directory\n"),
+                            MAX_SHELL_OUTPUT_BYTES,
+                        );
                         had_error = true;
                     }
                 }
@@ -81,7 +93,7 @@ impl VirtualFs {
 
         let show_prefix = recursive || sources.len() > 1;
         let mut stdout = String::new();
-        for (label, maybe_path) in sources {
+        'outer: for (label, maybe_path) in sources {
             let content = match maybe_path {
                 Some(ref path) => {
                     let Some(c) = read_file_in(&self.base, &self.overlay, path) else {
@@ -98,14 +110,26 @@ impl VirtualFs {
                     line.contains(&needle)
                 };
                 if matched {
-                    if show_prefix {
-                        stdout.push_str(&format!("{label}:"));
+                    if show_prefix
+                        && (!push_bounded(&mut stdout, &label, MAX_SHELL_OUTPUT_BYTES)
+                            || !push_bounded(&mut stdout, ":", MAX_SHELL_OUTPUT_BYTES))
+                    {
+                        break 'outer;
                     }
-                    if line_numbers {
-                        stdout.push_str(&format!("{}:", idx.saturating_add(1)));
+                    if line_numbers
+                        && !push_bounded(
+                            &mut stdout,
+                            &format!("{}:", idx.saturating_add(1)),
+                            MAX_SHELL_OUTPUT_BYTES,
+                        )
+                    {
+                        break 'outer;
                     }
-                    stdout.push_str(line);
-                    stdout.push('\n');
+                    if !push_bounded(&mut stdout, line, MAX_SHELL_OUTPUT_BYTES)
+                        || !push_bounded(&mut stdout, "\n", MAX_SHELL_OUTPUT_BYTES)
+                    {
+                        break 'outer;
+                    }
                 }
             }
         }
@@ -174,8 +198,11 @@ impl VirtualFs {
             {
                 continue;
             }
-            stdout.push_str(&path);
-            stdout.push('\n');
+            if !push_bounded(&mut stdout, &path, MAX_SHELL_OUTPUT_BYTES)
+                || !push_bounded(&mut stdout, "\n", MAX_SHELL_OUTPUT_BYTES)
+            {
+                break;
+            }
         }
         ok_output(&stdout)
     }

@@ -86,6 +86,7 @@ pub struct PruneStats {
     pub outbox_deleted: u64,
     pub audit_events_deleted: u64,
     pub sessions_deleted: u64,
+    pub actors_deleted: u64,
     pub vfs_overlays_deleted: u64,
     pub canary_trips_deleted: u64,
 }

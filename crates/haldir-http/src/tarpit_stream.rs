@@ -1,12 +1,15 @@
+use std::collections::HashMap;
 use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER, SERVER};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
 use haldir_core::{CanonicalPath, HaldirConfig, MazeTemplate};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::state::HttpState;
@@ -116,7 +119,11 @@ pub(crate) fn serve_tarpit_immediate(
     let is_camouflaged = camouflage.is_some();
     let server_header = camouflage.and_then(|c| c.server_header.as_deref());
     let policy = state.policy();
-    let mut resp = (StatusCode::OK, node.body.as_str().to_owned()).into_response();
+    let max_bytes = policy.http.tarpit_max_body_bytes;
+    let text = node.body.as_str();
+    let capped_len = text.floor_char_boundary(text.len().min(max_bytes));
+    let body = text.get(..capped_len).unwrap_or_default().to_owned();
+    let mut resp = (StatusCode::OK, body).into_response();
     apply_tarpit_headers(
         resp.headers_mut(),
         node.content_type,
@@ -125,6 +132,88 @@ pub(crate) fn serve_tarpit_immediate(
         server_header,
     );
     resp
+}
+
+/// Returns a `429 Too Many Requests` response when the shared tarpit/SSE bulkhead is full.
+pub(crate) fn tarpit_shed_response() -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(RETRY_AFTER, HeaderValue::from_static("5"))],
+        "rate limit exceeded",
+    )
+        .into_response()
+}
+
+/// RAII drop guard that removes an MCP SSE session sender from `mcp_sessions` immediately
+/// when its stream task finishes or drops, without deleting a newer session sharing the same ID.
+pub(crate) struct McpSessionCleanup {
+    sessions: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
+    session_id: String,
+    sender: mpsc::WeakSender<String>,
+}
+
+impl McpSessionCleanup {
+    pub(crate) fn new(
+        sessions: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
+        session_id: String,
+        sender: mpsc::WeakSender<String>,
+    ) -> Self {
+        Self { sessions, session_id, sender }
+    }
+}
+
+impl Drop for McpSessionCleanup {
+    fn drop(&mut self) {
+        let Some(my_tx) = self.sender.upgrade() else {
+            return;
+        };
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .get(&self.session_id)
+            .is_some_and(|stored| stored.same_channel(&my_tx))
+        {
+            guard.remove(&self.session_id);
+        }
+    }
+}
+
+/// Bridges an MCP SSE receiver with an owned tarpit permit and idle timeout so stalled or
+/// abandoned SSE streams release permits and session slots promptly without hanging.
+pub(crate) fn bounded_sse_stream(
+    rx: mpsc::Receiver<String>,
+    permit: OwnedSemaphorePermit,
+    idle_timeout: Duration,
+    first_event_kind: Option<&'static str>,
+    cleanup: McpSessionCleanup,
+) -> ReceiverStream<Result<Event, Infallible>> {
+    let (out_tx, out_rx) = mpsc::channel::<Result<Event, Infallible>>(16);
+    tokio::spawn(async move {
+        // Strict LIFO drop order on exit or cancel: `rx` (marks closed) -> `_cleanup` -> `_permit`.
+        let _permit = permit;
+        let _cleanup = cleanup;
+        let mut rx = rx;
+        let mut first_kind = first_event_kind;
+        loop {
+            let recv = tokio::select! {
+                () = out_tx.closed() => break,
+                res = tokio::time::timeout(idle_timeout, rx.recv()) => res,
+            };
+            match recv {
+                Ok(Some(data)) => {
+                    let ev_name = first_kind.take().unwrap_or("message");
+                    if out_tx
+                        .send(Ok(Event::default().event(ev_name).data(data)))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+    });
+    ReceiverStream::new(out_rx)
 }
 
 fn apply_tarpit_headers(

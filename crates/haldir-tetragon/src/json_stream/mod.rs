@@ -11,7 +11,10 @@ use crate::{IngestStats, ObservationSink, TetragonError, TetragonFilterConfig};
 
 mod io;
 
-use io::{drain_until_newline, file_identity, process_raw_line, wait_poll_or_shutdown};
+use io::{
+    drain_open_file, drain_until_newline, feed_chunk_bytes, file_identity, process_raw_line,
+    wait_poll_or_shutdown,
+};
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const READ_CHUNK_BYTES: usize = 8 * 1024;
@@ -157,7 +160,18 @@ impl JsonStreamIngestor {
                     match tokio::fs::metadata(path).await {
                         Ok(path_meta) => {
                             if file_identity(&path_meta) != Some(current_id) {
-                                // File at `path` was replaced by rename-based log rotation.
+                                // Drain any final bytes written to the rotated fd before switching.
+                                drain_open_file(
+                                    file,
+                                    &mut chunk,
+                                    &mut offset,
+                                    &mut pending,
+                                    &mut discarding_oversized,
+                                    cfg,
+                                    sink,
+                                    &mut stats,
+                                )
+                                .await?;
                                 file_opt = None;
                                 open_id = None;
                                 offset = 0;
@@ -167,6 +181,17 @@ impl JsonStreamIngestor {
                             }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            drain_open_file(
+                                file,
+                                &mut chunk,
+                                &mut offset,
+                                &mut pending,
+                                &mut discarding_oversized,
+                                cfg,
+                                sink,
+                                &mut stats,
+                            )
+                            .await?;
                             file_opt = None;
                             open_id = None;
                             offset = 0;
@@ -183,49 +208,15 @@ impl JsonStreamIngestor {
             }
 
             offset = offset.saturating_add(n as u64);
-            let mut slice = &chunk[..n];
-            while let Some(pos) = slice.iter().position(|&b| b == b'\n') {
-                let segment = &slice[..pos];
-                slice = &slice[pos.saturating_add(1)..];
-
-                if discarding_oversized {
-                    discarding_oversized = false;
-                    pending.clear();
-                    continue;
-                }
-
-                if pending.len().saturating_add(segment.len()) > MAX_EVENT_LINE_BYTES {
-                    stats.parse_errors = stats.parse_errors.saturating_add(1);
-                    warn!(
-                        max_bytes = MAX_EVENT_LINE_BYTES,
-                        "discarded oversized Tetragon JSONL event line"
-                    );
-                    pending.clear();
-                    continue;
-                }
-
-                if pending.is_empty() {
-                    process_raw_line(segment, cfg, sink, &mut stats).await;
-                } else {
-                    pending.extend_from_slice(segment);
-                    process_raw_line(&pending, cfg, sink, &mut stats).await;
-                    pending.clear();
-                }
-            }
-
-            if !slice.is_empty() && !discarding_oversized {
-                if pending.len().saturating_add(slice.len()) > MAX_EVENT_LINE_BYTES {
-                    stats.parse_errors = stats.parse_errors.saturating_add(1);
-                    warn!(
-                        max_bytes = MAX_EVENT_LINE_BYTES,
-                        "discarding oversized unterminated Tetragon JSONL line"
-                    );
-                    pending.clear();
-                    discarding_oversized = true;
-                } else {
-                    pending.extend_from_slice(slice);
-                }
-            }
+            feed_chunk_bytes(
+                &chunk[..n],
+                &mut pending,
+                &mut discarding_oversized,
+                cfg,
+                sink,
+                &mut stats,
+            )
+            .await;
         }
 
         Ok(stats)

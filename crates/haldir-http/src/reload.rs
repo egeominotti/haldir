@@ -1,5 +1,5 @@
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use haldir_core::{CanaryEngine, CognitiveTarpit, DeploymentMode, HaldirConfig};
@@ -7,7 +7,7 @@ use haldir_core::{CanaryEngine, CognitiveTarpit, DeploymentMode, HaldirConfig};
 use crate::camouflage_probe::spawn_camouflage_probe;
 use crate::recon_bait::register_recon_and_mcp_canaries;
 use crate::standalone::register_standalone_env_canary;
-use crate::state::{CachedWebBait, HttpError, HttpState};
+use crate::state::{CachedWebBait, HttpConfigSnapshot, HttpError, HttpState};
 use crate::waf_bridge::register_exploit_trap_aws_canaries;
 
 /// Summary of non-hot-reloadable HTTP/listener settings that changed during a reload.
@@ -27,20 +27,19 @@ impl ReloadDiff {
 /// policy, canary engine, deterministic tarpit configuration, and webhook ingest secret.
 #[derive(Clone)]
 pub struct HttpReloadHandle {
-    policy: Arc<ArcSwap<HaldirConfig>>,
-    canary_engine: Arc<ArcSwap<CanaryEngine>>,
-    cached_web_bait: Arc<ArcSwap<CachedWebBait>>,
+    config: Arc<ArcSwap<HttpConfigSnapshot>>,
     tarpit: Arc<ArcSwap<CognitiveTarpit>>,
-    ingest_secret: Arc<ArcSwap<Option<Vec<u8>>>>,
+    reload_mu: Arc<Mutex<()>>,
     http_client: reqwest::Client,
     node_secret: [u8; 32],
 }
 
 impl fmt::Debug for HttpReloadHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let has_ingest = self.ingest_secret.load().is_some();
+        let snap = self.config.load();
+        let has_ingest = snap.ingest_secret.is_some();
         f.debug_struct("HttpReloadHandle")
-            .field("mode", &self.policy.load().mode)
+            .field("mode", &snap.policy.mode)
             .field("has_ingest_secret", &has_ingest)
             .field("node_secret", &"<redacted>")
             .finish()
@@ -50,11 +49,9 @@ impl fmt::Debug for HttpReloadHandle {
 impl HttpReloadHandle {
     pub(crate) fn from_state(state: &HttpState) -> Self {
         Self {
-            policy: Arc::clone(&state.policy),
-            canary_engine: Arc::clone(&state.canary_engine),
-            cached_web_bait: Arc::clone(&state.cached_web_bait),
+            config: Arc::clone(&state.config),
             tarpit: Arc::clone(&state.tarpit),
-            ingest_secret: Arc::clone(&state.ingest_secret),
+            reload_mu: Arc::clone(&state.reload_mu),
             http_client: state.http_client.clone(),
             node_secret: state.node_secret,
         }
@@ -62,7 +59,7 @@ impl HttpReloadHandle {
 
     /// Returns a snapshot of the currently active [`HaldirConfig`].
     pub fn current_policy(&self) -> Arc<HaldirConfig> {
-        self.policy.load_full()
+        Arc::clone(&self.config.load().policy)
     }
 
     /// Validates `new_policy` and atomically swaps live policy, canary engine, cognitive tarpit,
@@ -91,16 +88,24 @@ impl HttpReloadHandle {
             new_policy.http.allowed_origin.clone(),
             new_policy.http.maze_template,
         ));
-        let prev = self.policy.load_full();
-        let diff = compute_reload_diff(&prev, &new_policy);
         let new_policy_arc = Arc::new(new_policy);
+        let new_snapshot = Arc::new(HttpConfigSnapshot {
+            policy: Arc::clone(&new_policy_arc),
+            canary_engine: Arc::new(canary_engine),
+            cached_web_bait: Arc::new(new_web_bait),
+            ingest_secret: Arc::new(ingest_secret),
+        });
 
-        // Publish updated canary/bait/tarpit/secret snapshots before exposing the new policy.
-        self.canary_engine.store(Arc::new(canary_engine));
-        self.cached_web_bait.store(Arc::new(new_web_bait));
-        self.tarpit.store(Arc::clone(&new_tarpit));
-        self.ingest_secret.store(Arc::new(ingest_secret));
-        self.policy.store(Arc::clone(&new_policy_arc));
+        // Strictly serialize concurrent callers of `apply` so diff computation and atomic
+        // `tarpit` + `config` publication can never interleave.
+        let diff = {
+            let _reload_guard = self.reload_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = self.config.load();
+            let diff = compute_reload_diff(&prev.policy, &new_policy_arc);
+            self.tarpit.store(Arc::clone(&new_tarpit));
+            self.config.store(new_snapshot);
+            diff
+        };
 
         spawn_camouflage_probe(
             self.http_client.clone(),

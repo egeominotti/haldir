@@ -30,59 +30,61 @@ fn strip_token_wrappers(tok: &str) -> &str {
     tok.trim_matches(|c: char| {
         matches!(
             c,
-            '\'' | '"' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ':'
+            '\'' | '"' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ':' | '$'
         )
     })
 }
 
 fn command_basename(tok: &str) -> &str {
-    match tok.rfind('/') {
+    match tok.rfind(['/', '\\']) {
         Some(idx) => tok.get(idx.saturating_add(1)..).unwrap_or(tok),
         None => tok,
     }
 }
 
-fn is_short_flag_with(tok: &str, target: char) -> bool {
-    if let Some(rest) = tok.strip_prefix('-') {
-        !rest.is_empty()
-            && !rest.starts_with('-')
-            && rest.len() <= 8
-            && rest.bytes().all(|b| b.is_ascii_alphabetic())
-            && rest.contains(target)
-    } else {
-        false
+fn is_python_command(cmd: &str) -> bool {
+    if cmd == "python" {
+        return true;
     }
+    let suffix = cmd
+        .strip_prefix("python2")
+        .or_else(|| cmd.strip_prefix("python3"));
+    suffix.is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+}
+
+fn is_powershell_encoded_flag(tok: &str) -> bool {
+    let flag = tok.split_once(':').map_or(tok, |(f, _)| f);
+    matches!(flag, "-e" | "-ec" | "-en") || flag.starts_with("-enc")
+}
+
+fn is_attached_short_flag_with(tok: &str, target: char) -> bool {
+    let Some(rest) = tok.strip_prefix('-') else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with('-') {
+        return false;
+    }
+    let alpha_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphabetic())
+        .count();
+    if alpha_len == 0 || alpha_len > 8 {
+        return false;
+    }
+    let prefix = rest.get(..alpha_len).unwrap_or("");
+    if !prefix.contains(target) {
+        return false;
+    }
+    alpha_len == rest.len() || matches!(rest.as_bytes().get(alpha_len), Some(b'\'' | b'"' | b'/'))
 }
 
 fn check_all_command_segments(haystack: &str) -> Result<(), SanitizerViolation> {
-    let mut start = 0usize;
+    let last_socket_pos = haystack.rfind("socket");
     let bytes = haystack.as_bytes();
+    let mut start = 0usize;
     let mut idx = 0usize;
-    let mut quote: Option<u8> = None;
 
     while let Some(&b) = bytes.get(idx) {
-        if let Some(q) = quote {
-            if q == b'"' && b == b'\\' && idx.saturating_add(1) < bytes.len() {
-                idx = idx.saturating_add(2);
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            idx = idx.saturating_add(1);
-            continue;
-        }
-
-        if b == b'\\' && idx.saturating_add(1) < bytes.len() {
-            idx = idx.saturating_add(2);
-            continue;
-        }
-        if b == b'\'' || b == b'"' {
-            quote = Some(b);
-            idx = idx.saturating_add(1);
-            continue;
-        }
-
         let sep_len = if matches!(b, b'\n' | b'\r' | b';') {
             Some(1)
         } else if b == b'|' {
@@ -91,16 +93,20 @@ fn check_all_command_segments(haystack: &str) -> Result<(), SanitizerViolation> 
             } else {
                 Some(1)
             }
-        } else if b == b'&' && bytes.get(idx.saturating_add(1)) == Some(&b'&') {
-            Some(2)
+        } else if b == b'&' {
+            if bytes.get(idx.saturating_add(1)) == Some(&b'&') {
+                Some(2)
+            } else {
+                Some(1)
+            }
         } else {
             None
         };
         if let Some(len) = sep_len {
             let next_start = idx.saturating_add(len);
-            if let (Some(seg), Some(after)) = (haystack.get(start..idx), haystack.get(next_start..))
-            {
-                check_segment_commands(seg, after)?;
+            if let Some(seg) = haystack.get(start..idx) {
+                let has_socket_after = last_socket_pos.is_some_and(|pos| pos >= next_start);
+                check_segment_commands(seg, has_socket_after)?;
             }
             idx = next_start;
             start = next_start;
@@ -109,54 +115,77 @@ fn check_all_command_segments(haystack: &str) -> Result<(), SanitizerViolation> 
         idx = idx.saturating_add(1);
     }
     if let Some(seg) = haystack.get(start..) {
-        check_segment_commands(seg, "")?;
+        check_segment_commands(seg, false)?;
     }
     Ok(())
 }
 
-fn check_segment_commands(seg: &str, after_seg: &str) -> Result<(), SanitizerViolation> {
-    let mut tokens = seg
+fn check_segment_commands(seg: &str, has_socket_after: bool) -> Result<(), SanitizerViolation> {
+    let mut saw_nc = false;
+    let mut saw_shell: Option<&'static str> = None;
+    let mut saw_python = false;
+    let mut saw_python_c = false;
+    let mut saw_powershell = false;
+
+    for raw_tok in seg
         .split_ascii_whitespace()
         .map(strip_token_wrappers)
-        .filter(|t| !t.is_empty());
-
-    while let Some(raw_tok) = tokens.next() {
-        match command_basename(raw_tok) {
-            "nc" if tokens.clone().any(|t| {
-                t == "-e"
-                    || t.starts_with("-e/")
-                    || t.starts_with("--exec")
-                    || is_short_flag_with(t, 'e')
-            }) =>
+        .filter(|t| !t.is_empty())
+    {
+        if saw_nc
+            && (raw_tok.starts_with("-e")
+                || raw_tok.starts_with("-c")
+                || raw_tok.starts_with("--exec")
+                || raw_tok.starts_with("--sh-exec")
+                || is_attached_short_flag_with(raw_tok, 'e')
+                || is_attached_short_flag_with(raw_tok, 'c'))
+        {
+            return Err(SanitizerViolation::ReverseShell { pattern: "nc -e" });
+        }
+        if let Some(shell_pat) = saw_shell
+            && (raw_tok == "-i"
+                || is_attached_short_flag_with(raw_tok, 'i')
+                || raw_tok.contains("/dev/tcp"))
+        {
+            return Err(SanitizerViolation::ReverseShell { pattern: shell_pat });
+        }
+        if saw_python {
+            if !saw_python_c
+                && (raw_tok.starts_with("-c") || is_attached_short_flag_with(raw_tok, 'c'))
             {
-                return Err(SanitizerViolation::ReverseShell { pattern: "nc -e" });
-            }
-            "ncat" => {
-                return Err(SanitizerViolation::ReverseShell { pattern: "ncat" });
-            }
-            "bash" if tokens.clone().any(|t| t == "-i" || is_short_flag_with(t, 'i')) => {
-                return Err(SanitizerViolation::ReverseShell { pattern: "bash -i" });
-            }
-            "sh" if tokens.clone().any(|t| t == "-i" || is_short_flag_with(t, 'i')) => {
-                return Err(SanitizerViolation::ReverseShell { pattern: "sh -i" });
-            }
-            "python" | "python2" | "python3" => {
-                let mut tail = tokens.clone();
-                if tail.any(|t| t == "-c" || is_short_flag_with(t, 'c'))
-                    && (tail.any(|t| t.contains("socket")) || after_seg.contains("socket"))
-                {
+                saw_python_c = true;
+                if has_socket_after || raw_tok.contains("socket") {
                     return Err(SanitizerViolation::ReverseShell {
                         pattern: "python -c.*socket",
                     });
                 }
-            }
-            "powershell" | "powershell.exe"
-                if tokens.clone().any(|t| t.starts_with("-enc")) =>
-            {
+            } else if saw_python_c && raw_tok.contains("socket") {
                 return Err(SanitizerViolation::ReverseShell {
-                    pattern: "powershell -enc",
+                    pattern: "python -c.*socket",
                 });
             }
+        }
+        if saw_powershell && is_powershell_encoded_flag(raw_tok) {
+            return Err(SanitizerViolation::ReverseShell {
+                pattern: "powershell -enc",
+            });
+        }
+
+        match command_basename(raw_tok) {
+            "nc" | "netcat" => saw_nc = true,
+            "ncat" => return Err(SanitizerViolation::ReverseShell { pattern: "ncat" }),
+            "bash" => saw_shell = Some("bash -i"),
+            "sh" => saw_shell = Some("sh -i"),
+            "zsh" => saw_shell = Some("zsh -i"),
+            "dash" => saw_shell = Some("dash -i"),
+            "ksh" => saw_shell = Some("ksh -i"),
+            "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => saw_powershell = true,
+            "socat" if seg.contains("exec:") || seg.contains("system:") => {
+                return Err(SanitizerViolation::ReverseShell {
+                    pattern: "socat exec",
+                });
+            }
+            cmd if is_python_command(cmd) => saw_python = true,
             _ => {}
         }
     }

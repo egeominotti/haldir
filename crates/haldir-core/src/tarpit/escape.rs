@@ -1,3 +1,5 @@
+use super::html_entities::decode_html_entities_lenient;
+
 const MAX_ESCAPE_PASSES: usize = 4;
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -7,6 +9,10 @@ fn hex_nibble(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+fn is_safe_decoded_ascii(ch: char) -> bool {
+    ch.is_ascii() && (!ch.is_ascii_control() || matches!(ch, '\n' | '\r' | '\t'))
 }
 
 fn decode_escapes_once(input: &str) -> (String, bool) {
@@ -29,6 +35,21 @@ fn decode_escapes_once(input: &str) -> (String, bool) {
                 idx = idx.saturating_add(2);
                 continue;
             }
+            if bytes.get(idx.saturating_add(1)) == Some(&b'x')
+                && let (Some(&h0), Some(&h1)) = (
+                    bytes.get(idx.saturating_add(2)),
+                    bytes.get(idx.saturating_add(3)),
+                )
+                && let (Some(n0), Some(n1)) = (hex_nibble(h0), hex_nibble(h1))
+            {
+                let ch = char::from((n0 << 4) | n1);
+                if is_safe_decoded_ascii(ch) {
+                    out.push(ch.to_ascii_lowercase());
+                    changed = true;
+                    idx = idx.saturating_add(4);
+                    continue;
+                }
+            }
             if bytes.get(idx.saturating_add(1)) == Some(&b'u')
                 && let (Some(&h0), Some(&h1), Some(&h2), Some(&h3)) = (
                     bytes.get(idx.saturating_add(2)),
@@ -44,8 +65,7 @@ fn decode_escapes_once(input: &str) -> (String, bool) {
                     | (u16::from(n2) << 4)
                     | u16::from(n3);
                 if let Some(ch) = char::from_u32(u32::from(code))
-                    && ch.is_ascii()
-                    && !ch.is_ascii_control()
+                    && is_safe_decoded_ascii(ch)
                 {
                     out.push(ch.to_ascii_lowercase());
                     changed = true;
@@ -65,19 +85,45 @@ fn decode_escapes_once(input: &str) -> (String, bool) {
     (out, changed)
 }
 
-pub(super) fn normalize_escapes(lower: &str) -> Option<String> {
-    if !lower.contains('\\') {
-        return None;
+pub(super) fn check_normalized_views<E>(
+    lower: &str,
+    mut check: impl FnMut(&str) -> Result<(), E>,
+) -> Result<(), E> {
+    if !lower.contains('\\') && !lower.contains('&') {
+        return Ok(());
     }
     let mut current = lower.to_owned();
-    let mut any_changed = false;
     for _ in 0..MAX_ESCAPE_PASSES {
-        let (next, changed) = decode_escapes_once(&current);
-        if !changed {
+        let mut pass_changed = false;
+        if current.contains('&') {
+            let decoded = decode_html_entities_lenient(&current).to_ascii_lowercase();
+            if decoded != current {
+                check(&decoded)?;
+                pass_changed = true;
+                current = decoded;
+            }
+        }
+        if current.contains('\\') {
+            let (next, changed) = decode_escapes_once(&current);
+            if changed {
+                check(&next)?;
+                pass_changed = true;
+                current = next;
+            }
+        }
+        if !pass_changed {
             break;
         }
-        any_changed = true;
-        current = next;
     }
-    any_changed.then_some(current)
+    Ok(())
+}
+
+#[cfg(kani)]
+pub(super) fn normalize_escapes(lower: &str) -> Option<String> {
+    let mut last: Option<String> = None;
+    let _ = check_normalized_views::<std::convert::Infallible>(lower, |view| {
+        last = Some(view.to_owned());
+        Ok(())
+    });
+    last
 }

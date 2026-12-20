@@ -521,7 +521,8 @@ async fn test_proxy_v2_real_tcp_framing_and_truncated_rejection() {
     assert!(resp.contains("203.0.113.42"), "got: {resp}");
     assert!(!resp.contains("198.51.100.77"), "X-Real-IP spoof leaked: {resp}");
 
-    // 2. If 203.0.113.42 is banned, PROXY v2 decoded IP triggers 403 even with spoofed X-Real-IP.
+    // 2. If 203.0.113.42 is banned (DropIp), PROXY v2 decoded IP sheds the TCP connection
+    // immediately after the preamble (before TLS/HTTP), even with spoofed X-Real-IP.
     ban_table.apply(
         &EnforcementCommand::new(
             EnforcementAction::DropIp {
@@ -537,13 +538,17 @@ async fn test_proxy_v2_real_tcp_framing_and_truncated_rejection() {
     );
     let mut banned_stream = TcpStream::connect(proxy_addr).await.unwrap();
     banned_stream.write_all(&header).await.unwrap();
-    banned_stream
+    let _ = banned_stream
         .write_all(b"GET /echo-ip HTTP/1.1\r\nHost: localhost\r\nX-Real-IP: 198.51.100.77\r\nConnection: close\r\n\r\n")
+        .await;
+    let mut drop_buf = [0u8; 64];
+    let drop_res = tokio::time::timeout(Duration::from_secs(2), banned_stream.read(&mut drop_buf))
         .await
-        .unwrap();
-    let mut banned_resp = String::new();
-    banned_stream.read_to_string(&mut banned_resp).await.unwrap();
-    assert!(banned_resp.contains("403 Forbidden"), "got: {banned_resp}");
+        .expect("dropped PROXY v2 socket must close immediately");
+    assert!(
+        matches!(drop_res, Ok(0) | Err(_)),
+        "DropIp behind PROXY v2 must close before HTTP response: {drop_res:?}"
+    );
 
     // 3. Truncated 7-byte PROXY v2 preamble is rejected cleanly within timeout without hanging.
     let mut trunc = TcpStream::connect(proxy_addr).await.unwrap();
@@ -893,18 +898,8 @@ async fn test_vlm_trap_does_not_downgrade_blocked_actor_to_tarpit() {
     let (addr, _admin_addr, shutdown) = spawn_haldir(HttpServerConfig::new(policy), deps).await;
 
     let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 89));
-    ban_table.apply(
-        &EnforcementCommand::new(
-            EnforcementAction::DropIp { ip, ttl_secs: 600 },
-            None,
-            1,
-            now_ms(),
-            600,
-        ),
-        now_ms(),
-    );
-
     let client = reqwest::Client::new();
+    // Actor obtains a valid challenge_id before being dropped.
     let html = client
         .get(format!("http://{addr}/_internal/verify?kind=muller_lyer"))
         .header("X-Forwarded-For", "198.51.100.89")
@@ -918,6 +913,26 @@ async fn test_vlm_trap_does_not_downgrade_blocked_actor_to_tarpit() {
     let start = html.find(marker).expect("challenge_id input") + marker.len();
     let end = html[start..].find('"').unwrap() + start;
     let challenge_id = &html[start..end];
+
+    ban_table.apply(
+        &EnforcementCommand::new(
+            EnforcementAction::DropIp { ip, ttl_secs: 600 },
+            None,
+            1,
+            now_ms(),
+            600,
+        ),
+        now_ms(),
+    );
+
+    // Once dropped, both GET and POST /_internal/verify return 403 and never downgrade Drop.
+    let get_after_drop = client
+        .get(format!("http://{addr}/_internal/verify?kind=muller_lyer"))
+        .header("X-Forwarded-For", "198.51.100.89")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_after_drop.status(), StatusCode::FORBIDDEN);
 
     let submit = client
         .post(format!("http://{addr}/_internal/verify"))

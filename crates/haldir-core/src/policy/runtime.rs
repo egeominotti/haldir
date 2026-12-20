@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::{ConfigError, FirewallBackend, LogFormat};
+use super::{ConfigError, FirewallBackend};
 
 /// Optional OpenAI-compatible deception LLM configuration (`[llm]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,25 +258,4 @@ fn reject_if_blank(val: Option<&str>, field: &'static str) -> Result<(), ConfigE
 
 fn is_valid_alert_format(val: Option<&str>) -> bool {
     matches!(val.map(str::trim), Some("slack" | "discord" | "ocsf"))
-}
-
-/// Logging, audit JSONL, and Prometheus metrics configuration (`[observability]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ObservabilityConfig {
-    pub log_format: LogFormat,
-    pub log_level: String,
-    pub metrics_enabled: bool,
-    pub audit_jsonl_path: Option<String>,
-}
-
-impl Default for ObservabilityConfig {
-    fn default() -> Self {
-        Self {
-            log_format: LogFormat::Json,
-            log_level: "info".to_owned(),
-            metrics_enabled: true,
-            audit_jsonl_path: None,
-        }
-    }
 }

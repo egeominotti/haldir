@@ -1,3 +1,6 @@
+#[cfg(kani)]
+mod kani_proofs;
+
 use std::borrow::Cow;
 use std::fmt;
 
@@ -174,30 +177,78 @@ fn is_already_canonical(raw: &str) -> bool {
     is_already_canonical_bytes(raw.as_bytes())
 }
 
+fn encoded_zero_len(bytes: &[u8], pos: usize, allow_pct30: bool) -> Option<usize> {
+    if bytes.get(pos) == Some(&b'0') {
+        Some(1)
+    } else if allow_pct30 && bytes.get(pos..pos.saturating_add(3)) == Some(b"%30") {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+fn has_encoded_zero_pair(bytes: &[u8], pos: usize, allow_pct30: bool) -> bool {
+    let Some(step1) = encoded_zero_len(bytes, pos, allow_pct30) else {
+        return false;
+    };
+    encoded_zero_len(bytes, pos.saturating_add(step1), allow_pct30).is_some()
+}
+
+/// Linearly scans `raw` for a literal NUL byte or percent-encoded NUL up to
+/// [`MAX_DECODE_PASSES`] encoding layers (`%00`, `%2500`, `%252500`, `%25252500`,
+/// `%2525252500`, and `%25` + `%30`/`0` variants) without heap allocation.
+pub fn contains_encoded_or_raw_null(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut idx = 0usize;
+    while let Some(&b) = bytes.get(idx) {
+        if b == 0 {
+            return true;
+        }
+        if b == b'%' {
+            let mut cur = idx.saturating_add(1);
+            let mut layers = 0usize;
+            while layers.saturating_add(1) < MAX_DECODE_PASSES
+                && bytes.get(cur..cur.saturating_add(2)) == Some(b"25")
+            {
+                cur = cur.saturating_add(2);
+                layers = layers.saturating_add(1);
+            }
+            if has_encoded_zero_pair(bytes, cur, layers > 0) {
+                return true;
+            }
+        }
+        idx = idx.saturating_add(1);
+    }
+    false
+}
+
 /// Deterministically normalizes an untrusted HTTP path, borrowing `raw` (or its
 /// trailing-slash-trimmed prefix) with zero heap allocation whenever possible:
+/// - rejects literal or encoded null bytes before length or percent-decoding checks
 /// - rejects paths exceeding [`MAX_PATH_BYTES`]
 /// - performs bounded iterative percent-decoding (up to [`MAX_DECODE_PASSES`] passes)
-/// - rejects literal or encoded null bytes, malformed `%` escapes, and invalid UTF-8
+/// - rejects malformed `%` escapes and invalid UTF-8
 /// - collapses duplicate slashes and resolves `.` and `..` path segments
 pub fn normalize_path_cow(raw: &str) -> Result<Cow<'_, str>, CanonicalError> {
+    if raw.len() <= MAX_PATH_BYTES {
+        if is_already_canonical(raw) {
+            return Ok(Cow::Borrowed(raw));
+        }
+        if let Some(trimmed) = raw.strip_suffix('/')
+            && !trimmed.is_empty()
+            && is_already_canonical(trimmed)
+        {
+            return Ok(Cow::Borrowed(trimmed));
+        }
+    }
+    if contains_encoded_or_raw_null(raw) {
+        return Err(CanonicalError::NullByte);
+    }
     if raw.len() > MAX_PATH_BYTES {
         return Err(CanonicalError::TooLong {
             len: raw.len(),
             max: MAX_PATH_BYTES,
         });
-    }
-    if is_already_canonical(raw) {
-        return Ok(Cow::Borrowed(raw));
-    }
-    if let Some(trimmed) = raw.strip_suffix('/')
-        && !trimmed.is_empty()
-        && is_already_canonical(trimmed)
-    {
-        return Ok(Cow::Borrowed(trimmed));
-    }
-    if raw.as_bytes().contains(&0) {
-        return Err(CanonicalError::NullByte);
     }
 
     let decoded_cow = if raw.as_bytes().contains(&b'%') {
@@ -241,43 +292,4 @@ pub fn normalize_path_cow(raw: &str) -> Result<Cow<'_, str>, CanonicalError> {
 /// Deterministically normalizes an untrusted HTTP path into an owned [`CanonicalPath`].
 pub fn normalize_path(raw: &str) -> Result<CanonicalPath, CanonicalError> {
     normalize_path_cow(raw).map(|c| CanonicalPath(c.into_owned()))
-}
-
-#[cfg(kani)]
-#[kani::proof]
-#[kani::unwind(12)]
-fn verify_normalize_path_no_panic_and_clean() {
-    let bytes: [u8; 10] = kani::any();
-    let len: usize = kani::any();
-    kani::assume(len <= bytes.len());
-    if let Some(slice) = bytes.get(..len) {
-        if is_already_canonical_bytes(slice) {
-            assert!(!slice.is_empty() && slice[0] == b'/');
-            if slice.len() > 1 {
-                assert!(slice[slice.len() - 1] != b'/');
-            }
-            let mut i = 0;
-            while i < slice.len() {
-                assert!(slice[i] != 0 && slice[i] != b'%' && slice[i] != b'\\');
-                if i + 1 < slice.len() {
-                    assert!(!(slice[i] == b'/' && slice[i + 1] == b'/'));
-                }
-                i += 1;
-            }
-            assert!(slice != b"/." && slice != b"/..");
-        }
-
-        let mut out = [0u8; 10];
-        if let Ok((written, changed)) = percent_decode_into(slice, &mut out) {
-            assert!(written <= slice.len());
-            let mut i = 0;
-            while i < written {
-                assert!(out[i] != 0);
-                if !changed {
-                    assert!(out[i] == slice[i] && slice[i] != b'%');
-                }
-                i += 1;
-            }
-        }
-    }
 }

@@ -134,6 +134,7 @@ fn update_len_prefixed_ascii_lower(hasher: &mut blake3::Hasher, s: &str) {
 
 fn is_ignored_fingerprint_header(name: &str) -> bool {
     match name.len() {
+        2 => name.eq_ignore_ascii_case("te"),
         3 => name.eq_ignore_ascii_case("dnt"),
         5 => name.eq_ignore_ascii_case("range"),
         6 => {
@@ -142,13 +143,19 @@ fn is_ignored_fingerprint_header(name: &str) -> bool {
                 || name.eq_ignore_ascii_case("pragma")
                 || name.eq_ignore_ascii_case("expect")
         }
-        7 => name.eq_ignore_ascii_case("referer") || name.eq_ignore_ascii_case("purpose"),
+        7 => {
+            name.eq_ignore_ascii_case("referer")
+                || name.eq_ignore_ascii_case("purpose")
+                || name.eq_ignore_ascii_case("trailer")
+                || name.eq_ignore_ascii_case("upgrade")
+        }
         8 => name.eq_ignore_ascii_case("priority"),
         9 => {
             name.eq_ignore_ascii_case("x-real-ip")
                 || name.eq_ignore_ascii_case("forwarded")
                 || name.eq_ignore_ascii_case("x-api-key")
         }
+        10 => name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("keep-alive"),
         12 => name.eq_ignore_ascii_case("content-type"),
         13 => {
             name.eq_ignore_ascii_case("authorization")
@@ -173,6 +180,7 @@ fn is_ignored_fingerprint_header(name: &str) -> bool {
             name.eq_ignore_ascii_case("content-encoding")
                 || name.eq_ignore_ascii_case("x-forwarded-host")
                 || name.eq_ignore_ascii_case("x-requested-with")
+                || name.eq_ignore_ascii_case("proxy-connection")
         }
         17 => {
             name.eq_ignore_ascii_case("transfer-encoding")
@@ -183,6 +191,7 @@ fn is_ignored_fingerprint_header(name: &str) -> bool {
         18 => {
             name.eq_ignore_ascii_case("x-forwarded-method")
                 || name.eq_ignore_ascii_case("x-forwarded-prefix")
+                || name.eq_ignore_ascii_case("x-haldir-client-ip")
         }
         25 => name.eq_ignore_ascii_case("upgrade-insecure-requests"),
         _ => false,

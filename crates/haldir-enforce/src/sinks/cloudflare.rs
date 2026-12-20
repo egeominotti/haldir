@@ -1,7 +1,9 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use haldir_core::{EnforcementAction, EnforcementCommand, canonical_ip};
 use ipnet::IpNet;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
@@ -24,7 +26,7 @@ pub struct CloudflareListEnforcer {
     list_id: String,
     api_token: String,
     auth_header: HeaderValue,
-    allowlist: Vec<IpNet>,
+    allowlist: Arc<ArcSwap<Vec<IpNet>>>,
 }
 
 impl fmt::Debug for CloudflareListEnforcer {
@@ -34,7 +36,7 @@ impl fmt::Debug for CloudflareListEnforcer {
             .field("account_id", &self.account_id)
             .field("list_id", &self.list_id)
             .field("api_token", &"<redacted>")
-            .field("allowlist_len", &self.allowlist.len())
+            .field("allowlist_len", &self.allowlist.load().len())
             .finish()
     }
 }
@@ -76,13 +78,14 @@ impl CloudflareListEnforcer {
             list_id,
             api_token,
             auth_header,
-            allowlist: Vec::new(),
+            allowlist: Arc::new(ArcSwap::from_pointee(Vec::new())),
         })
     }
 
     /// Configures defense-in-depth allowlist CIDRs skipped before issuing API calls.
-    pub fn with_allowlist(mut self, allowlist: Vec<IpNet>) -> Self {
-        self.allowlist = allowlist.into_iter().map(canonicalize_net).collect();
+    pub fn with_allowlist(self, allowlist: Vec<IpNet>) -> Self {
+        let normalized: Vec<IpNet> = allowlist.into_iter().map(canonicalize_net).collect();
+        self.allowlist.store(Arc::new(normalized));
         self
     }
 
@@ -91,11 +94,15 @@ impl CloudflareListEnforcer {
             return Ok(());
         };
         let canon = canonical_ip(*ip);
-        if is_allowlisted(&self.allowlist, canon) {
+        let allowlist = self.allowlist.load();
+        if is_allowlisted(&allowlist, canon) {
             return Ok(());
         }
 
         let ttl = effective_ttl_secs(cmd.ttl_secs, Some(*ttl_secs));
+        if ttl == 0 {
+            return Ok(());
+        }
         let key_prefix = encode_hex_lower(&cmd.idempotency_key[..8]);
         let payload = serde_json::json!([{
             "ip": canon.to_string(),
@@ -138,6 +145,11 @@ impl Enforcer for CloudflareListEnforcer {
         cmd: &'a EnforcementCommand,
     ) -> Pin<Box<dyn Future<Output = Result<(), EnforceError>> + Send + 'a>> {
         Box::pin(self.send_command(cmd))
+    }
+
+    fn replace_allowlist(&self, allowlist: &[IpNet]) {
+        let normalized: Vec<IpNet> = allowlist.iter().copied().map(canonicalize_net).collect();
+        self.allowlist.store(Arc::new(normalized));
     }
 }
 

@@ -1076,9 +1076,9 @@ async fn test_outbox_stale_drop_retry_does_not_overwrite_newer_tarpit() {
 async fn test_ban_table_entry_cap_evicts_expired_then_soonest_and_preserves_revoked_creds() {
     let table = Arc::new(BanTable::with_max_entries(Vec::new(), 3));
 
-    // Active revoked credentials are NEVER silently evicted by the rule entry cap.
+    // Active revoked credentials up to the dedicated credential cap are NEVER evicted by IP floods.
     let mut cred_hashes = Vec::new();
-    for idx in 1u8..=5 {
+    for idx in 1u8..=3 {
         let hash = [idx; 32];
         cred_hashes.push(hash);
         let cmd = EnforcementCommand::new(
@@ -1147,7 +1147,7 @@ async fn test_ban_table_entry_cap_evicts_expired_then_soonest_and_preserves_revo
     assert_eq!(table.check(&ActorKey::Ip(ip4), None, 15_000), BanVerdict::Drop);
     assert_eq!(table.check(&ActorKey::Ip(ip5), None, 15_000), BanVerdict::Drop);
 
-    // All 5 active revoked credentials remain enforced despite ip_rules eviction pressure.
+    // All 3 active revoked credentials remain enforced despite ip_rules eviction pressure.
     let probe = ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)));
     for hash in cred_hashes {
         assert_eq!(table.check(&probe, Some(hash), 15_000), BanVerdict::Drop);

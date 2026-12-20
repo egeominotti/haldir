@@ -3,6 +3,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use haldir_core::{LlmTier, SafeDeceptionPayload};
+use reqwest::header::HeaderValue;
 use reqwest::redirect::Policy;
 
 use crate::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState};
@@ -43,6 +44,7 @@ pub(super) struct TierBackend {
     pub(super) endpoint_url: String,
     pub(super) model: String,
     pub(super) api_key: Option<String>,
+    pub(super) auth_header: Option<HeaderValue>,
     pub(super) timeout: Duration,
     pub(super) breaker: CircuitBreaker,
 }

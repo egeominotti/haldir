@@ -4,7 +4,7 @@ use std::sync::Arc;
 use haldir_core::{ActorKey, CanaryId, EnforcementAction, EnforcementCommand};
 use ipnet::IpNet;
 
-use super::{BanTable, prune_expired};
+use super::{BanTable, BanVerdict, prune_expired};
 
 #[test]
 fn test_cow_clones_only_mutated_map_and_skips_noop_prune() {
@@ -106,5 +106,134 @@ fn test_cow_clones_only_mutated_map_and_skips_noop_prune() {
         &reloaded.revoked_credentials,
         &batched.revoked_credentials
     ));
+    assert!(Arc::ptr_eq(&reloaded.unbanned_ips, &batched.unbanned_ips));
     assert!(Arc::ptr_eq(&reloaded.allowlist, &batched.allowlist));
+}
+
+fn revoke_cmd(hash: [u8; 32], ts: u64, ttl: u64) -> EnforcementCommand {
+    EnforcementCommand::new(
+        EnforcementAction::RevokeCredential {
+            canary_id: CanaryId([hash[0]; 8]),
+            token_hash: hash,
+        },
+        None,
+        1,
+        ts,
+        ttl,
+    )
+}
+
+#[test]
+fn test_unban_tombstone_blocks_stale_resurrection_and_allows_newer_ban() {
+    let table = BanTable::with_max_entries(Vec::new(), 2);
+    let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 70));
+    let mapped = IpAddr::V6(Ipv4Addr::new(198, 51, 100, 70).to_ipv6_mapped());
+    let sess = ActorKey::Session { ip, fingerprint: [0xAB; 16] };
+
+    let initial = [
+        EnforcementCommand::new(EnforcementAction::DropIp { ip, ttl_secs: 60 }, None, 1, 1_000, 60),
+        EnforcementCommand::new(
+            EnforcementAction::TarpitIp { actor: sess.clone(), ttl_secs: 60 },
+            None,
+            1,
+            1_000,
+            60,
+        ),
+    ];
+    table.apply_batch(&initial, 1_000);
+    assert_eq!(table.unban_ip_at(ip, 2_000), 2);
+    assert_eq!(table.check(&ActorKey::Ip(ip), None, 2_000), BanVerdict::Allow);
+    assert_eq!(table.check(&sess, None, 2_000), BanVerdict::Allow);
+
+    // Stale pre-unban and equal-timestamp directives (including IPv4-mapped IPv6) cannot resurrect.
+    for (ts, action) in [
+        (1_500, EnforcementAction::DropIp { ip, ttl_secs: 60 }),
+        (2_000, EnforcementAction::DropIp { ip: mapped, ttl_secs: 60 }),
+        (2_000, EnforcementAction::TarpitIp { actor: ActorKey::Ip(ip), ttl_secs: 60 }),
+        (1_999, EnforcementAction::TarpitIp { actor: sess.clone(), ttl_secs: 60 }),
+    ] {
+        table.apply(&EnforcementCommand::new(action, None, 2, ts, 60), 2_500);
+        assert_eq!(table.check(&ActorKey::Ip(ip), None, 2_500), BanVerdict::Allow);
+        assert_eq!(table.check(&sess, None, 2_500), BanVerdict::Allow);
+    }
+
+    // Newer post-unban trip (created_at_ms > unbanned_at_ms) DOES enforce cleanly.
+    let fresh_drop = EnforcementCommand::new(
+        EnforcementAction::DropIp { ip, ttl_secs: 60 },
+        None,
+        3,
+        2_001,
+        60,
+    );
+    table.apply(&fresh_drop, 2_500);
+    assert_eq!(table.check(&ActorKey::Ip(ip), None, 2_500), BanVerdict::Drop);
+
+    let fresh_sess = EnforcementCommand::new(
+        EnforcementAction::TarpitIp { actor: sess.clone(), ttl_secs: 60 },
+        None,
+        4,
+        2_002,
+        60,
+    );
+    table.apply(&fresh_sess, 2_500);
+    assert_eq!(table.check(&sess, None, 2_500), BanVerdict::Tarpit);
+
+    // Tombstone table is bounded at max_entries=2, evicting oldest timestamp first.
+    let ip2 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 71));
+    let ip3 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 72));
+    table.unban_ip_at(ip2, 3_000);
+    table.unban_ip_at(ip3, 4_000);
+    let snap = table.state.load();
+    assert_eq!(snap.unbanned_ips.len(), 2);
+    assert!(!snap.unbanned_ips.contains_key(&ip));
+    assert_eq!(snap.unbanned_ips.get(&ip2), Some(&3_000));
+    assert_eq!(snap.unbanned_ips.get(&ip3), Some(&4_000));
+}
+
+#[test]
+fn test_revoked_credentials_dedicated_cap_isolated_from_ip_flood_and_lazy_prunes() {
+    let table = BanTable::with_max_entries(Vec::new(), 3);
+    let probe = ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)));
+    let [c1, c2, c3, c4, c5] = [[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32], [5u8; 32]];
+
+    for (hash, ttl) in [(c1, 10), (c2, 100), (c3, 200)] {
+        table.apply(&revoke_cmd(hash, 1_000, ttl), 1_000);
+    }
+
+    // Flooding ip_rules past max_entries must never evict revoked_credentials.
+    for octet in 1u8..=20 {
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, octet));
+        let cmd = EnforcementCommand::new(EnforcementAction::DropIp { ip, ttl_secs: 600 }, None, 1, 1_000, 600);
+        table.apply(&cmd, 1_000);
+    }
+    for hash in [c1, c2, c3] {
+        assert_eq!(table.check(&probe, Some(hash), 5_000), BanVerdict::Drop);
+    }
+
+    // At t=15_000, c1 is expired; inserting c4 prunes c1 and keeps c2, c3, c4.
+    table.apply(&revoke_cmd(c4, 15_000, 300), 15_000);
+    assert_eq!(table.state.load().revoked_credentials.len(), 3);
+    assert_eq!(table.check(&probe, Some(c1), 15_000), BanVerdict::Allow);
+    for hash in [c2, c3, c4] {
+        assert_eq!(table.check(&probe, Some(hash), 15_000), BanVerdict::Drop);
+    }
+
+    // When all 3 entries are active, inserting c5 evicts earliest-expiring c2.
+    table.apply(&revoke_cmd(c5, 15_000, 400), 15_000);
+    assert_eq!(table.state.load().revoked_credentials.len(), 3);
+    assert_eq!(table.check(&probe, Some(c2), 15_000), BanVerdict::Allow);
+    for hash in [c3, c4, c5] {
+        assert_eq!(table.check(&probe, Some(hash), 15_000), BanVerdict::Drop);
+    }
+
+    // At len >= 64, inserting a new credential eagerly prunes expired credentials.
+    let large = BanTable::new(Vec::new());
+    for idx in 0u8..64 {
+        let mut h = [0u8; 32];
+        h[0] = idx;
+        large.apply(&revoke_cmd(h, 1_000, 5), 1_000);
+    }
+    assert_eq!(large.state.load().revoked_credentials.len(), 64);
+    large.apply(&revoke_cmd([0xFF; 32], 10_000, 60), 10_000);
+    assert_eq!(large.state.load().revoked_credentials.len(), 1);
 }

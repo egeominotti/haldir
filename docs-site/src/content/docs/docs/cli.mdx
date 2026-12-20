@@ -1,6 +1,6 @@
 ---
 title: CLI, TUI & SIGHUP
-description: 'Every Haldir command: init, run, canaries, bans, the haldir top dashboard and its keys, reports, zero-downtime SIGHUP reload, and secret handling.'
+description: 'Every Haldir command: init, run, canaries, bans, mouse + keyboard haldir top with live unban, reports, flat NDJSON SIEM logging, SIGHUP reload, and secret handling.'
 head:
   - tag: title
     content: 'Haldir CLI, the haldir top dashboard and SIGHUP reload'
@@ -97,9 +97,11 @@ grpc_endpoint = "unix:///var/run/tetragon/tetragon.sock"
 
 ## Interactive SOC TUI (`haldir top`)
 
-Monitor live decisions, active bans, trap counters, and maze hops in a `ratatui` terminal UI: white and gray, with green, yellow and red for status.
+Monitor live decisions, active bans, trap counters, and maze hops in a **mouse + keyboard** `ratatui` terminal UI: white and gray, with green, yellow, and red reserved for operational status.
 
-Four tabs: **`1 Overview`**, **`2 Active Bans`**, **`3 Traps & Canaries`**, and **`4 Live Maze`**.
+Four tabs: **`1 Overview`** (newest-first live event stream), **`2 Active Bans`** (live in-memory RAM sync via `GET /_haldir/admin/bans` with `[LIVE RAM]` badge and SQLite WAL fallback), **`3 Traps & Canaries`** (live Cilium Tetragon counters, per-signature SIMD exploit traps, Enforcer OK/Err sink breakdown, `HTML Comment` counts), and **`4 Live Maze`**.
+
+- **Mouse support:** click tabs, single-click rows, double-click or right-click any row to open the Forensic Kill-Chain Inspector, mouse-wheel scroll, click modal buttons or outside modals to dismiss, and click footer shortcuts directly.
 
 | Key | Action |
 | --- | --- |
@@ -108,7 +110,9 @@ Four tabs: **`1 Overview`**, **`2 Active Bans`**, **`3 Traps & Canaries`**, and 
 | `/` | Open case-insensitive live search across audit events and active bans |
 | `f` | Cycle quick filter (`All`, `Tarpit`, `Block`, `WAF`, `Shadow`) |
 | `c` | Clear active search query and quick filter |
-| `Enter` | Open Incident Inspector modal for the selected event or ban |
+| `Enter` | Open Forensic Kill-Chain Inspector modal for the selected event or ban |
+| `u` | Unban selected IP/session live via `POST /_haldir/admin/unban` + SQLite WAL (`[y/N]` modal; also `[u: Unban]` in Inspector) |
+| `x` | Requeue dead-letter outbox rows live (in Traps tab, with confirmation modal) |
 | `e` | Export read-only mode-`0600` JSON snapshot (`haldir-snapshot-<unix_ms>.json`) |
 | `Space` | Pause or resume live polling |
 | `r` | Trigger immediate refresh (live), or replay the demo once it has finished (`--demo`) |
@@ -149,7 +153,7 @@ kill -HUP "$(pidof haldir)"
 
 | Scope | Configuration Keys |
 | --- | --- |
-| Hot-reloaded (`ArcSwap`) | `allowlist_cidrs`, `shadow_mode`, `nat_safe_inline_blocking`, `heuristic_blocking`, `blocked_ai_sink`, `http.maze_template`, `http.exploit_traps`, `http.inject_web_canaries`, `http.allowed_origin`, SQLite canaries, `[canary]` keyring & `HALDIR_INGEST_SECRET`, `[classifier]` |
+| Hot-reloaded (`ArcSwap`) | `allowlist_cidrs`, `shadow_mode`, `nat_safe_inline_blocking`, `heuristic_blocking`, `blocked_ai_sink`, `http.maze_template`, `http.auto_camouflage`, `http.camouflage_probe_url`, `http.exploit_traps`, `http.inject_web_canaries`, `http.allowed_origin`, cached HTML/JSON-LD/SourceMap/MCP web bait, SQLite canaries, `[canary]` keyring & `HALDIR_INGEST_SECRET`, `[classifier]` |
 | Restart required | `mode`, `http.enabled`, `http.listen_addr`, `http.admin_listen_addr`, `http.check_listen_addr`, `http.upstream_url`, `http.proxy_protocol_v2`, `http.tls_cert_path`/`tls_key_path`, `http.inline_proxy_permits`, `http.tarpit_permits`, `[ssh]`, `[router]`, `[storage]`, `[llm]`, `[enforce]`, `[tetragon]`, `[observability]` |
 
 A reload reaches the HTTP and forward-auth surfaces and the in-memory ban table. The SSH honeypot, Tetragon, and the firewall, XDP, Cloudflare and CrowdSec enforcers keep the values they started with, `allowlist_cidrs` included, until a restart.
@@ -170,9 +174,9 @@ Ship `deploy/observability/prometheus-alerts.yml` to monitor runtime health and 
 
 <span id="secrets" />
 
-## Secret Hygiene
+## Secret Hygiene & SIEM Logging
 
-Haldir takes no key or token as a TOML literal; load secrets via `*_env`, `{VAR}_FILE`, or mode-`0600` key files. `enforce.alert_webhook_url` does accept a literal webhook URL: prefer `alert_webhook_url_env`.
+Haldir takes no key or token as a TOML literal; load secrets via `*_env`, `{VAR}_FILE`, or mode-`0600` key files. Prefer `enforce.alert_webhook_url_env` and `enforce.alert_auth_header_env` (Splunk HEC / Datadog / Elastic) over literal webhook URLs. In `log_format = "json"` or non-TTY output, Haldir omits the ASCII startup banner and emits flat top-level NDJSON (`flatten_event`, zero Rust `Debug` dumps); `observability.audit_jsonl_path` auto-rotates at `audit_max_bytes` (default `50 MiB`) keeping `audit_max_backups` (default `5`) mode-`0600` files.
 
 | Secret | Resolution Order |
 | --- | --- |

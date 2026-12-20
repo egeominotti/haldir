@@ -31,6 +31,19 @@ pub enum CanaryKind {
 }
 
 impl CanaryKind {
+    /// Returns the canonical snake_case label for this canary category.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Route => "route",
+            Self::BearerToken => "bearer_token",
+            Self::ApiKey => "api_key",
+            Self::AwsAccessKey => "aws_access_key",
+            Self::SshPubKey => "ssh_pub_key",
+            Self::SemanticNonce => "semantic_nonce",
+            Self::McpBaitTool => "mcp_bait_tool",
+        }
+    }
+
     pub(super) const fn tag(self) -> u8 {
         match self {
             Self::Route => 1,

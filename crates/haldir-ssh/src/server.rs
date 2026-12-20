@@ -14,6 +14,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
+use crate::auth_policy::MAX_AUTH_TRIES;
 use crate::config::{
     SshDeps, SshError, SshServerConfig, build_ssh_preferred, derive_ssh_env_canaries,
     now_unix_ms, register_ssh_env_canaries, ssh_env_aws_id,
@@ -25,6 +26,7 @@ use crate::proxy_io::{PrefixedIo, read_proxy_v2_preamble};
 use crate::tarpit::serve_slow_banner_tarpit;
 
 const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const PRE_AUTH_CONN_HEADROOM: usize = 64;
 
 /// Stateful post-quantum SSH honeypot and slow-banner tarpit listener.
@@ -79,6 +81,10 @@ impl HaldirSshServer {
             keys: vec![host_key],
             preferred: build_ssh_preferred(),
             inactivity_timeout: Some(Duration::from_secs(cfg.policy.ssh.max_session_duration_secs)),
+            window_size: 256 * 1024,
+            maximum_packet_size: 32 * 1024,
+            channel_buffer_size: 16,
+            max_auth_attempts: MAX_AUTH_TRIES as usize,
             nodelay: true,
             ..RusshServerConfig::default()
         };
@@ -113,6 +119,7 @@ impl HaldirSshServer {
             router: Arc::new(Mutex::new(RouterState::new(router_limits))),
             actors: Arc::new(Mutex::new(HashMap::new())),
             auth_attempts: Arc::new(Mutex::new(HashMap::new())),
+            vfs_locks: Mutex::new(HashMap::new()),
             tarpit_interval: cfg.tarpit_interval,
             tarpit_max_lines: cfg.tarpit_max_lines,
             estimated_llm_tokens: cfg.estimated_llm_tokens,
@@ -155,6 +162,7 @@ impl HaldirSshServer {
                         Ok(pair) => pair,
                         Err(err) => {
                             warn!(error = %err, "SSH TCP accept error");
+                            tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                             continue;
                         }
                     };
@@ -239,8 +247,8 @@ async fn handle_connection(
     let handler = HaldirSshHandler::new(actor_key, state.clone());
     let max_duration = Duration::from_secs(state.policy.ssh.max_session_duration_secs);
     let session_fut = async {
-        match russh::server::run_stream(russh_cfg, io, handler).await {
-            Ok(session) => {
+        match russh::server::start_stream(russh_cfg, io, handler).await {
+            Ok((_handle, session)) => {
                 if let Err(err) = session.await {
                     debug!(peer = %client_ip, error = %err, "SSH session closed with error");
                 }

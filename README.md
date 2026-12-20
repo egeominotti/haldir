@@ -43,16 +43,18 @@ Docker Compose (`read_only`, non-root `USER 65532`) and `--from-source` instruct
 ## Daily Commands
 
 ```bash
-haldir top                       # interactive SOC TUI (/, f, Enter inspect, e export)
+haldir top                       # mouse + keyboard SOC TUI (/, f, Enter inspect, u unban, e export)
+haldir bans list                 # live RAM bans (`haldir unban <ip>`, `haldir check`, `haldir test-alert`)
+haldir emit-bait --format nginx  # drop-in bait for 13 stacks (html|nginx|caddy|wordpress|express|...)
 haldir report                    # per-attacker forensic timeline & ROI (Markdown/JSON)
-sudo systemctl reload haldir     # zero-downtime SIGHUP reload (allowlist, canaries, maze template)
+sudo systemctl reload haldir     # zero-downtime SIGHUP reload (allowlist, canaries, maze, camouflage)
 ```
 
 ## At a Glance
 
-- **Zero-LLM traps:** hidden HTML comment, `/robots.txt` `Disallow:`, `/.well-known/agent.json`, `/llms.txt`, `aria-hidden` link, `x-api-schema-ref`, MCP bait tools, VLM SVG, PQ-SSH, opt-in exploit traps, and Deceptive WAF Bridge (`Coraza` / `ModSecurity` / `Cloudflare`).
-- **5 vertical mazes:** `wordpress`, `openapi`, `graphql`, `admin`, `enterprise` — `0` LLM calls, `0` extra upstream hits.
-- **Built for production:** `288k req/s` check · `100k req/s` inline under tarpit saturation (`0` errors) · `~20 MiB` RAM · `forbid(unsafe_code)` in userspace · TLA+ & 11 Kani CBMC proofs.
+- **Zero-LLM traps:** stealth HTML comment, non-URL JSON-LD (`0.00%` Googlebot FP), `/robots.txt`, `/sitemap.xml`, `/.well-known/agent.json`, `/llms.txt`, `aria-hidden` link, `x-api-schema-ref`, SourceMap v3, OpenAPI/GraphQL introspection, stateful 5-tool MCP, VLM SVG, PQ-SSH, 10-class SIMD exploit traps (`0` heap allocs), and Deceptive WAF Bridge (`Coraza` / `ModSecurity` / `Cloudflare`).
+- **5 vertical mazes + Auto-Camouflage:** `wordpress`, `openapi`, `graphql`, `admin`, `enterprise`, plus opt-in `auto_camouflage = true` cloning the protected site's `<title>`, CSS, prefixes, and `Server` header — `0` LLM calls, `0` extra upstream hits.
+- **Built for production (`v0.2.4`):** `288k req/s` check · `100k req/s` inline under tarpit saturation (`0` errors) · `~13.3 MiB` live RSS · `17–18 MiB` static musl binary · 1-click Linux XDP (`haldir-ebpf.o`) & Tetragon UDS · flat NDJSON SIEM logs with `0600` `audit.jsonl` rotation · `forbid(unsafe_code)` · TLA+ & 11 Kani proofs.
 
 ---
 

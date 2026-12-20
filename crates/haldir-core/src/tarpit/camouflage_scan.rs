@@ -1,4 +1,5 @@
 use super::PassiveOnlySanitizer;
+use super::html_entities::decode_html_entities;
 use super::urls::{parse_origin, take_authority};
 
 pub(super) const MAX_SCAN_BYTES: usize = 131_072;
@@ -146,14 +147,7 @@ fn strip_html_tags(raw: &str) -> String {
 }
 
 pub(super) fn clean_text(raw: &str, max_chars: usize, allowed_origin: &str) -> Option<String> {
-    let mut stripped = strip_html_tags(raw);
-    for (ent, rep) in [
-        ("&nbsp;", " "), ("&#8211;", "\u{2013}"), ("&ndash;", "\u{2013}"),
-        ("&#8212;", "\u{2014}"), ("&mdash;", "\u{2014}"), ("&#8217;", "'"), ("&rsquo;", "'"),
-        ("&#39;", "'"), ("&#x27;", "'"), ("&quot;", "\""), ("&amp;", "&"),
-    ] {
-        stripped = stripped.replace(ent, rep);
-    }
+    let stripped = decode_html_entities(&strip_html_tags(raw));
     let (mut out, mut last_space, mut count) = (String::new(), true, 0usize);
     for ch in stripped.chars() {
         if ch == '<' || ch == '>' {

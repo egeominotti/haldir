@@ -6,6 +6,9 @@ use super::{
     DEFAULT_HTTP_ROUTE_SCOPE, DEFAULT_HTTP_SEMANTIC_SCOPE,
 };
 
+const MAX_RAW_URI_SEGMENTS: usize = 128;
+const MAX_RAW_URI_SCAN_BYTES: usize = 8 * 1024;
+
 impl CanaryEngine {
     /// Scans HTTP canonical path, optional query string, and headers without touching or
     /// buffering any request body.
@@ -45,31 +48,10 @@ impl CanaryEngine {
             }
         }
 
-        if let Some(q) = raw_query {
-            for pair in q.split('&') {
-                let value = pair.split_once('=').map_or(pair, |(_, v)| v).trim();
-                if value.is_empty() {
-                    continue;
-                }
-                let parsed = self.parse_stateless(value);
-                if let Some(p) = parsed.as_ref()
-                    && let Some(m) = self.check_parsed_stateless(
-                        p, CanaryKind::ApiKey, value, DEFAULT_HTTP_API_KEY_SCOPE, "query",
-                    )
-                {
-                    return Some(m);
-                }
-                if let Some(m) = self.match_static(CanaryKind::ApiKey, value, "query") {
-                    return Some(m);
-                }
-                if semantic_match.is_none()
-                    && let Some(p) = parsed.as_ref()
-                {
-                    semantic_match = self.check_parsed_stateless(
-                        p, CanaryKind::SemanticNonce, value, DEFAULT_HTTP_SEMANTIC_SCOPE, "query",
-                    );
-                }
-            }
+        if let Some(q) = raw_query
+            && let Some(m) = self.scan_query_pairs(q.split('&'), &mut semantic_match)
+        {
+            return Some(m);
         }
 
         for (name, value) in headers {
@@ -98,6 +80,79 @@ impl CanaryEngine {
         }
 
         semantic_match
+    }
+
+    /// Bounded fallback scanner for raw URIs whose canonicalization failed with a non-null error
+    /// (such as `InvalidPercentEncoding` or `TooLong`).
+    ///
+    /// Scans up to 128 non-empty `/`-delimited segments within an 8 KiB prefix (plus up to 128
+    /// query parameters within an 8 KiB prefix) so malformed/overlong paths cannot hide canaries.
+    pub fn scan_raw_uri_segments(
+        &self,
+        raw_path: &str,
+        query: Option<&str>,
+    ) -> Option<CanaryMatch> {
+        let path_end = raw_path.floor_char_boundary(raw_path.len().min(MAX_RAW_URI_SCAN_BYTES));
+        let bounded_path = raw_path.get(..path_end).unwrap_or("");
+        if let Some(m) = self.match_static(CanaryKind::Route, bounded_path, "path") {
+            return Some(m);
+        }
+
+        let mut semantic_match: Option<CanaryMatch> = None;
+        for segment in bounded_path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .take(MAX_RAW_URI_SEGMENTS)
+        {
+            if let Some(m) = self.scan_path_segment(segment, &mut semantic_match) {
+                return Some(m);
+            }
+        }
+
+        if let Some(q) = query {
+            let q_end = q.floor_char_boundary(q.len().min(MAX_RAW_URI_SCAN_BYTES));
+            let bounded_q = q.get(..q_end).unwrap_or("");
+            if let Some(m) = self.scan_query_pairs(
+                bounded_q.split('&').take(MAX_RAW_URI_SEGMENTS),
+                &mut semantic_match,
+            ) {
+                return Some(m);
+            }
+        }
+
+        semantic_match
+    }
+
+    fn scan_query_pairs<'a>(
+        &self,
+        pairs: impl Iterator<Item = &'a str>,
+        semantic_match: &mut Option<CanaryMatch>,
+    ) -> Option<CanaryMatch> {
+        for pair in pairs {
+            let value = pair.split_once('=').map_or(pair, |(_, v)| v).trim();
+            if value.is_empty() {
+                continue;
+            }
+            let parsed = self.parse_stateless(value);
+            if let Some(p) = parsed.as_ref()
+                && let Some(m) = self.check_parsed_stateless(
+                    p, CanaryKind::ApiKey, value, DEFAULT_HTTP_API_KEY_SCOPE, "query",
+                )
+            {
+                return Some(m);
+            }
+            if let Some(m) = self.match_static(CanaryKind::ApiKey, value, "query") {
+                return Some(m);
+            }
+            if semantic_match.is_none()
+                && let Some(p) = parsed.as_ref()
+            {
+                *semantic_match = self.check_parsed_stateless(
+                    p, CanaryKind::SemanticNonce, value, DEFAULT_HTTP_SEMANTIC_SCOPE, "query",
+                );
+            }
+        }
+        None
     }
 
     fn scan_path_segment(

@@ -14,11 +14,11 @@ Haldir is an open-source (Apache-2.0) deception proxy and honeypot, shipped as o
 
 ## How does Haldir tell an AI agent from a person?
 
-It plants bait that a person never sees: a hidden HTML comment, a `Disallow:` line in `/robots.txt`, entries in `/llms.txt`, `/sitemap.xml` and `/.well-known/agent.json`, an off-screen link, and a response header. Each points to a trap path under `/_internal/audit/`. A browser renders none of it and a well-behaved crawler does not follow it. A client that requests the trap path has identified itself. See [Detection & Mazes](../detection/).
+It plants stealth bait that a person never sees: a hidden HTML comment (`<!-- build-ref:... -->`), non-URL JSON-LD (`urn:schema:org:` `PropertyValue` with `0.00%` Googlebot FP), a `Disallow:` line in `/robots.txt`, entries in `/llms.txt`, `/sitemap.xml` and `/.well-known/agent.json`, an off-screen link, `x-api-schema-ref`, plus synthetic SourceMap v3 and OpenAPI/GraphQL introspection decoys. A browser renders none of it and a well-behaved crawler does not follow it. A client that requests a trap path or replays a decoy key has identified itself. See [Detection & Mazes](../detection/).
 
 ## Does Haldir call an LLM?
 
-No. Maze pages are computed from the request path with `blake3` and `ChaCha8Rng`, so the same path always gives the same page and the defender makes zero LLM calls. The crawler pays for every request it sends.
+No. Maze pages are computed from the request path with `blake3` and `ChaCha8Rng`, so the same path always gives the same page and the defender makes zero LLM calls. Opt-in `auto_camouflage = true` even clones your site's `<title>`, CSS, prefixes, and `Server` header with `0` LLM calls. The crawler pays for every request it sends.
 
 ## Will Haldir block Googlebot or real users?
 
@@ -53,12 +53,12 @@ The demo starts a real Haldir with a simulated AI agent, which follows the hidde
 
 ## What does it cost to run?
 
-The software is free. In the published measurements the daemon uses about 20 to 22 MiB of memory and answers 288k checks per second on loopback. The maze needs no LLM, no GPU and no external service.
+The software is free. Live production RSS is `~13.3 MiB` (`17–18 MiB` static Linux binary), answering `288k` checks/s on loopback with `139.3 ns` clean canary scans and `0` heap allocations in SIMD exploit traps. The maze needs no LLM, no GPU, and no external service.
 
 ## Does it work with my WAF?
 
-Yes. Coraza, ModSecurity and Cloudflare can post signed alerts (HMAC-SHA256) to `/_haldir/ingest/waf-alert`, and Haldir turns each alert into a tarpit or a drop. Bans can be pushed to Cloudflare IP Lists, CrowdSec, nftables or Linux XDP. See [WAF Bridge & Sinks](../waf-sinks/).
+Yes. Coraza, ModSecurity, and Cloudflare can post signed alerts (HMAC-SHA256) to `/_haldir/ingest/waf-alert`, and Haldir turns each alert into a tarpit or a drop. Bans push to Cloudflare IP Lists, CrowdSec, `nftables`, 1-click Linux XDP (`haldir-ebpf.o`), or Cilium Tetragon (`unix:///var/run/tetragon/tetragon.sock`), and logs stream as flat top-level NDJSON with built-in `0600` `audit.jsonl` rotation. See [WAF Bridge & Sinks](../waf-sinks/).
 
 ## What happens to scanners that are not AI agents?
 
-Requests for planted decoy routes, calls to MCP bait tools, replays of canary credentials and canary trips inside the decoy SSH shell lead to a block. Opt-in exploit traps answer probes such as cloud-metadata SSRF or Log4Shell with a decoy that carries canary credentials, then tarpit the sender.
+Requests for planted decoy routes, SourceMap v3 or OpenAPI/GraphQL decoys, calls to the stateful 5-tool / 3-resource / 2-prompt MCP honeypot, replays of canary credentials, and canary trips inside the decoy SSH shell trigger enforcement. Opt-in 10-class SIMD exploit traps (`417.8 ns/op`, `0` heap allocs) answer probes such as cloud-metadata SSRF, Log4Shell, SQLi, Spring Actuator, or Laravel Ignition with a canary-seeded decoy, then tarpit the sender.

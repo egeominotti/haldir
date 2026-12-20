@@ -982,3 +982,228 @@ fn test_count_rows_empty_db_and_active_enforcement_expiry_filtering() {
 
     store.close().expect("close store");
 }
+
+#[cfg(unix)]
+#[test]
+fn test_sqlite_enforces_0600_permissions_on_unix() {
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("perms.sqlite");
+    let store = SqliteStore::open(&db_path).expect("open store");
+    let actor = ActorState::new(ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5))));
+    store.upsert_actor(&actor).expect("write actor");
+
+    let db_mode = std::fs::metadata(&db_path)
+        .expect("db metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(db_mode, 0o600, "SQLite DB file must be mode 0600");
+
+    let mut wal = OsString::from(db_path.as_os_str());
+    wal.push("-wal");
+    let mut shm = OsString::from(db_path.as_os_str());
+    shm.push("-shm");
+    for sidecar in [std::path::Path::new(&wal), std::path::Path::new(&shm)] {
+        if sidecar.exists() {
+            let mode = std::fs::metadata(sidecar)
+                .expect("sidecar metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode,
+                0o600,
+                "SQLite sidecar {} must be mode 0600",
+                sidecar.display()
+            );
+        }
+    }
+    store.close().expect("close store");
+}
+
+#[test]
+fn test_prune_expired_removes_unreferenced_expired_actors_and_keeps_active() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("prune_actors.sqlite");
+    let store = SqliteStore::open(&db_path).expect("open store");
+
+    let ip_stale = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 101));
+    let ip_with_session = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 102));
+    let ip_active_ban = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 103));
+
+    let mut stale = ActorState::new(ActorKey::Ip(ip_stale));
+    stale.last_seen_ms = Some(100);
+    stale.expires_at_ms = 500;
+    store.upsert_actor(&stale).expect("upsert stale");
+
+    let mut with_session = ActorState::new(ActorKey::Ip(ip_with_session));
+    with_session.last_seen_ms = Some(100);
+    with_session.expires_at_ms = 0;
+    store
+        .upsert_actor(&with_session)
+        .expect("upsert with_session");
+    store
+        .upsert_session(&SessionRecord {
+            session_id: "sess-live".to_owned(),
+            actor: ActorKey::Ip(ip_with_session),
+            surface: "ssh".to_owned(),
+            cwd: "/home/deploy".to_owned(),
+            created_at_ms: 100,
+            last_active_ms: 200,
+            expires_at_ms: 5_000,
+        })
+        .expect("upsert live session");
+
+    let mut active_ban = ActorState::new(ActorKey::Ip(ip_active_ban));
+    active_ban.last_seen_ms = Some(100);
+    active_ban.expires_at_ms = 5_000;
+    active_ban.containment = ContainmentState::Blocked;
+    store.upsert_actor(&active_ban).expect("upsert active_ban");
+
+    let stats = store.prune_expired(1_000).expect("prune expired");
+    assert_eq!(stats.actors_deleted, 1);
+    assert!(
+        store
+            .get_actor(&ActorKey::Ip(ip_stale))
+            .expect("get stale")
+            .is_none()
+    );
+    assert!(
+        store
+            .get_actor(&ActorKey::Ip(ip_with_session))
+            .expect("get live")
+            .is_some()
+    );
+    assert!(
+        store
+            .get_actor(&ActorKey::Ip(ip_active_ban))
+            .expect("get ban")
+            .is_some()
+    );
+    store.close().expect("close store");
+}
+
+#[test]
+fn test_claim_pending_outbox_dead_letters_poison_pill_without_blocking_valid_rows() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("poison_pill.sqlite");
+
+    {
+        let store = SqliteStore::open(&db_path).expect("open store");
+        store.close().expect("close initial");
+    }
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("raw sqlite");
+        let bad_key = [0xEEu8; 32];
+        conn.execute(
+            "INSERT INTO enforcement_outbox (
+                trip_id, idempotency_key, action_json, status, attempts,
+                next_attempt_ms, last_error, created_at_ms, ttl_secs
+             ) VALUES (NULL, ?1, '{corrupt-json', 'pending', 0, 50, NULL, 50, 300)",
+            [&bad_key[..]],
+        )
+        .expect("insert poison pill");
+    }
+
+    let store = SqliteStore::open(&db_path).expect("reopen store");
+    let valid_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
+    let (trip, cmd, audit) = sample_trip_and_audit(valid_ip, CanaryId([7; 8]), 100, 1, 300);
+    store
+        .record_trip_and_enqueue_atomic(&trip, std::slice::from_ref(&cmd), &audit)
+        .expect("enqueue valid row");
+
+    // Even with limit=1 (hitting the poison pill first), claiming dead-letters the corrupt
+    // row and returns the valid pending row without aborting.
+    let claimed = store
+        .claim_pending_outbox(1_000, 1)
+        .expect("claim past poison pill");
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].idempotency_key, cmd.idempotency_key);
+    assert_eq!(claimed[0].action, cmd.action);
+
+    let dlq = store.list_dead_letter_outbox(10).expect("list dlq");
+    assert_eq!(dlq.len(), 1);
+    assert_eq!(dlq[0].action_json, "{corrupt-json");
+    assert!(
+        dlq[0]
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("corrupt outbox row")),
+        "expected corrupt error note, got {:?}",
+        dlq[0].last_error
+    );
+
+    let counts = store.count_rows().expect("counts");
+    assert_eq!(counts.outbox_dead_letter, 1);
+    assert_eq!(counts.outbox_pending, 1);
+    store.close().expect("close store");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sqlite_refuses_symlink_path_without_modifying_target_permissions() {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = TempDir::new().expect("tempdir");
+    let target = dir.path().join("victim.dat");
+    std::fs::write(&target, b"do-not-chmod-or-overwrite").expect("write target");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+
+    // 1. Primary DB path pointing to a symlink must fail safely without touching target.
+    let db_link = dir.path().join("haldir.sqlite");
+    symlink(&target, &db_link).expect("create db symlink");
+    let err = SqliteStore::open(&db_link)
+        .err()
+        .expect("symlink sqlite path must fail");
+    assert!(
+        matches!(err, StorageError::Io(ref io_err) if io_err.kind() == ErrorKind::InvalidInput),
+        "expected InvalidInput I/O error for symlink DB path, got {err:?}"
+    );
+    let mode_after = std::fs::metadata(&target)
+        .expect("target meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode_after, 0o644, "symlink target permissions must remain untouched");
+    assert_eq!(
+        std::fs::read(&target).expect("read target"),
+        b"do-not-chmod-or-overwrite"
+    );
+
+    // 2. Dangling symlink at primary DB path must fail without creating the target.
+    let dangling_target = dir.path().join("never_created.sqlite");
+    let dangling_link = dir.path().join("dangling.sqlite");
+    symlink(&dangling_target, &dangling_link).expect("create dangling symlink");
+    let dangling_err = SqliteStore::open(&dangling_link)
+        .err()
+        .expect("dangling symlink sqlite path must fail");
+    assert!(
+        matches!(dangling_err, StorageError::Io(ref io_err) if io_err.kind() == ErrorKind::InvalidInput),
+        "expected InvalidInput for dangling symlink, got {dangling_err:?}"
+    );
+    assert!(!dangling_target.exists(), "dangling symlink target must not be created");
+
+    // 3. Planted `-wal` sidecar symlink must also be refused before opening SQLite.
+    let real_db = dir.path().join("real.sqlite");
+    let wal_link = dir.path().join("real.sqlite-wal");
+    symlink(&target, &wal_link).expect("create wal symlink");
+    let wal_err = SqliteStore::open(&real_db)
+        .err()
+        .expect("symlinked -wal sidecar must fail");
+    assert!(
+        matches!(wal_err, StorageError::Io(ref io_err) if io_err.kind() == ErrorKind::InvalidInput),
+        "expected InvalidInput for symlinked -wal sidecar, got {wal_err:?}"
+    );
+    assert_eq!(
+        std::fs::metadata(&target).expect("meta").permissions().mode() & 0o777,
+        0o644
+    );
+    assert_eq!(
+        std::fs::read(&target).expect("read target"),
+        b"do-not-chmod-or-overwrite"
+    );
+}

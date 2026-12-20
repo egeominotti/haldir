@@ -1,8 +1,12 @@
 use super::overlay::{EffectiveKind, effective_kind, read_file_in};
-use super::parser::{Redirect, err_output, ok_output};
+use super::parser::{Redirect, err_output, ok_output, push_bounded};
 use super::path::{join_child, normalize_vfs_path, parent_path, path_depth};
 use super::tree::list_children;
-use super::{MAX_VFS_FILE_BYTES, ShellOutput, VfsQuotaError, VirtualFs};
+use super::{MAX_SHELL_OUTPUT_BYTES, MAX_VFS_FILE_BYTES, ShellOutput, VfsQuotaError, VirtualFs};
+
+fn push_out(buf: &mut String, s: &str) -> bool {
+    push_bounded(buf, s, MAX_SHELL_OUTPUT_BYTES)
+}
 
 impl VirtualFs {
     pub(super) fn cmd_uname(&self, args: &[String]) -> ShellOutput {
@@ -75,85 +79,72 @@ impl VirtualFs {
 
         for raw in targets {
             let Ok(norm) = normalize_vfs_path(cwd, raw) else {
-                stderr.push_str(&format!(
-                    "ls: cannot access '{raw}': No such file or directory\n"
-                ));
+                let _ = push_out(&mut stderr, &format!("ls: cannot access '{raw}': No such file or directory\n"));
                 exit_code = 2;
                 continue;
             };
             match effective_kind(&self.base, &self.overlay, &norm) {
                 None => {
-                    stderr.push_str(&format!(
-                        "ls: cannot access '{raw}': No such file or directory\n"
-                    ));
+                    let _ = push_out(&mut stderr, &format!("ls: cannot access '{raw}': No such file or directory\n"));
                     exit_code = 2;
                 }
-                Some(EffectiveKind::File) => {
-                    if long_fmt {
-                        let size =
-                            read_file_in(&self.base, &self.overlay, &norm).map_or(0, str::len);
-                        stdout.push_str(&format!(
-                            "-rw-r--r-- 1 deploy deploy {size:>6} Dec 19 09:45 {raw}\n"
-                        ));
+                Some(EffectiveKind::File) if stdout.len() < MAX_SHELL_OUTPUT_BYTES => {
+                    let line = if long_fmt {
+                        let size = read_file_in(&self.base, &self.overlay, &norm).map_or(0, str::len);
+                        format!("-rw-r--r-- 1 deploy deploy {size:>6} Dec 19 09:45 {raw}\n")
                     } else {
-                        stdout.push_str(&format!("{raw}\n"));
-                    }
+                        format!("{raw}\n")
+                    };
+                    let _ = push_out(&mut stdout, &line);
                 }
-                Some(EffectiveKind::Dir) => {
-                    if multi {
-                        stdout.push_str(&format!("{raw}:\n"));
+                Some(EffectiveKind::File) => {}
+                Some(EffectiveKind::Dir) if stdout.len() < MAX_SHELL_OUTPUT_BYTES => {
+                    if multi && !push_out(&mut stdout, &format!("{raw}:\n")) {
+                        continue;
                     }
                     let children = list_children(&self.base, &self.overlay, &norm);
                     if show_all {
-                        if long_fmt {
-                            stdout
-                                .push_str("drwxr-xr-x 2 deploy deploy   4096 Dec 19 09:45 .\n");
-                            stdout
-                                .push_str("drwxr-xr-x 2 deploy deploy   4096 Dec 19 09:45 ..\n");
+                        let dots = if long_fmt {
+                            "drwxr-xr-x 2 deploy deploy   4096 Dec 19 09:45 .\ndrwxr-xr-x 2 deploy deploy   4096 Dec 19 09:45 ..\n"
                         } else {
-                            stdout.push_str(".\n..\n");
+                            ".\n..\n"
+                        };
+                        if !push_out(&mut stdout, dots) {
+                            continue;
                         }
                     }
                     for (name, kind) in children {
                         if !show_all && name.starts_with('.') {
                             continue;
                         }
-                        if long_fmt {
+                        let line = if long_fmt {
                             let (mode, size) = match kind {
                                 EffectiveKind::Dir => ("drwxr-xr-x", 4096),
                                 EffectiveKind::File => {
                                     let child_path = join_child(&norm, &name);
                                     (
                                         "-rw-r--r--",
-                                        read_file_in(&self.base, &self.overlay, &child_path)
-                                            .map_or(0, str::len),
+                                        read_file_in(&self.base, &self.overlay, &child_path).map_or(0, str::len),
                                     )
                                 }
                             };
-                            stdout.push_str(&format!(
-                                "{mode} 1 deploy deploy {size:>6} Dec 19 09:45 {name}\n"
-                            ));
+                            format!("{mode} 1 deploy deploy {size:>6} Dec 19 09:45 {name}\n")
                         } else {
-                            stdout.push_str(&format!("{name}\n"));
+                            format!("{name}\n")
+                        };
+                        if !push_out(&mut stdout, &line) {
+                            break;
                         }
                     }
                 }
+                Some(EffectiveKind::Dir) => {}
             }
         }
 
-        ShellOutput {
-            stdout,
-            stderr,
-            exit_code,
-        }
+        ShellOutput { stdout, stderr, exit_code }
     }
 
-    pub(super) fn cmd_cat(
-        &self,
-        cwd: &str,
-        args: &[String],
-        stdin: Option<&str>,
-    ) -> ShellOutput {
+    pub(super) fn cmd_cat(&self, cwd: &str, args: &[String], stdin: Option<&str>) -> ShellOutput {
         if args.is_empty() {
             return ok_output(stdin.unwrap_or(""));
         }
@@ -162,35 +153,33 @@ impl VirtualFs {
         let mut exit_code = 0;
         for raw in args {
             if raw == "-" {
-                stdout.push_str(stdin.unwrap_or(""));
+                let _ = push_out(&mut stdout, stdin.unwrap_or(""));
                 continue;
             }
             let Ok(norm) = normalize_vfs_path(cwd, raw) else {
-                stderr.push_str(&format!("cat: {raw}: No such file or directory\n"));
+                let _ = push_out(&mut stderr, &format!("cat: {raw}: No such file or directory\n"));
                 exit_code = 1;
                 continue;
             };
             match effective_kind(&self.base, &self.overlay, &norm) {
                 Some(EffectiveKind::File) => {
-                    if let Some(content) = read_file_in(&self.base, &self.overlay, &norm) {
-                        stdout.push_str(content);
+                    if stdout.len() < MAX_SHELL_OUTPUT_BYTES
+                        && let Some(content) = read_file_in(&self.base, &self.overlay, &norm)
+                    {
+                        let _ = push_out(&mut stdout, content);
                     }
                 }
                 Some(EffectiveKind::Dir) => {
-                    stderr.push_str(&format!("cat: {raw}: Is a directory\n"));
+                    let _ = push_out(&mut stderr, &format!("cat: {raw}: Is a directory\n"));
                     exit_code = 1;
                 }
                 None => {
-                    stderr.push_str(&format!("cat: {raw}: No such file or directory\n"));
+                    let _ = push_out(&mut stderr, &format!("cat: {raw}: No such file or directory\n"));
                     exit_code = 1;
                 }
             }
         }
-        ShellOutput {
-            stdout,
-            stderr,
-            exit_code,
-        }
+        ShellOutput { stdout, stderr, exit_code }
     }
 
     pub(super) fn cmd_echo(
@@ -206,14 +195,24 @@ impl VirtualFs {
         } else {
             (false, args)
         };
+
+        let Some(redir) = redirect else {
+            let mut out = String::new();
+            for (i, word) in words.iter().enumerate() {
+                if (i > 0 && !push_out(&mut out, " ")) || !push_out(&mut out, word) {
+                    break;
+                }
+            }
+            if !no_newline {
+                let _ = push_out(&mut out, "\n");
+            }
+            return ShellOutput { stdout: out, stderr: String::new(), exit_code: 0 };
+        };
+
         let mut rendered = words.join(" ");
         if !no_newline {
             rendered.push('\n');
         }
-
-        let Some(redir) = redirect else {
-            return ok_output(&rendered);
-        };
 
         let norm = match normalize_vfs_path(cwd, &redir.path) {
             Ok(p) => p,

@@ -2,14 +2,13 @@ use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Extension, Query, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use haldir_core::{
-    BlockedAiSink, CanaryKind, CanaryMatch, CanonicalPath, CoreEffect, Observation,
-    PassiveOnlySanitizer,
+    CanaryKind, CanaryMatch, CanonicalPath, CoreEffect, Observation, PassiveOnlySanitizer,
 };
 use haldir_enforce::BanVerdict;
 use hmac::{Hmac, KeyInit, Mac};
@@ -17,12 +16,17 @@ use serde::Deserialize;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
-use crate::context::{extract_credential_hash, resolve_request_context};
+use crate::context::{extract_all_credential_hashes, resolve_request_context};
+use crate::http_guards::{
+    bad_request_close_response, body_read_error_response, drop_close_response,
+    has_malicious_hop_by_hop_connection, read_bounded_body,
+};
 use crate::persist::{deterministic_canary_id, evaluate_and_apply, now_unix_ms, sha256_bytes};
+use crate::state::{HttpState, PeerInfo, RequestContext};
 use crate::tarpit_stream::serve_tarpit_immediate;
-use crate::state::{HttpState, PeerInfo};
 use crate::vlm_svg::{TrapKind, expected_answers, render_trap_content};
 
+const MAX_VERIFY_BODY_BYTES: usize = 16 * 1024;
 static NEXT_CHALLENGE_NONCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Deserialize)]
@@ -39,14 +43,44 @@ struct VerifySubmission {
     answer: String,
 }
 
+fn guard_verify_request(
+    state: &HttpState,
+    peer_ext: Option<Extension<PeerInfo>>,
+    method: &str,
+    headers: &HeaderMap,
+) -> Result<RequestContext, Response> {
+    if has_malicious_hop_by_hop_connection(headers) {
+        return Err(bad_request_close_response("invalid connection header"));
+    }
+    let peer = peer_ext.map(|e| e.0).unwrap_or(PeerInfo {
+        tcp_peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        proxy_v2_ip: None,
+    });
+    let ctx = resolve_request_context(peer, method, headers, state);
+    if state.ban_table.check_with_credentials_fn(
+        &ctx.actor_key,
+        || extract_all_credential_hashes(headers),
+        now_unix_ms(),
+    ) == BanVerdict::Drop
+    {
+        return Err(drop_close_response());
+    }
+    Ok(ctx)
+}
+
 /// Renders a procedural inline `<svg>` visual-perceptual cognitive challenge (`GET /_internal/verify`).
 ///
 /// Uses zero external images and omits `xmlns="http://..."` so the full HTML5 document passes
 /// `PassiveOnlySanitizer::sanitize` cleanly with zero outbound URL references.
 pub(crate) async fn handle_verify_get(
     State(state): State<HttpState>,
+    peer_ext: Option<Extension<PeerInfo>>,
+    headers: HeaderMap,
     Query(query): Query<VerifyQuery>,
 ) -> Response {
+    if let Err(resp) = guard_verify_request(&state, peer_ext, "GET", &headers) {
+        return resp;
+    }
     let kind = query
         .kind
         .as_deref()
@@ -93,8 +127,17 @@ pub(crate) async fn handle_verify_post(
     State(state): State<HttpState>,
     peer_ext: Option<Extension<PeerInfo>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
+    let ctx = match guard_verify_request(&state, peer_ext, "POST", &headers) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
+
+    let body = match read_bounded_body(body, MAX_VERIFY_BODY_BYTES, state.body_read_timeout).await {
+        Ok(bytes) => bytes,
+        Err(status) => return body_read_error_response(status),
+    };
     let Some(submission) = parse_submission(&headers, &body) else {
         return (StatusCode::BAD_REQUEST, "invalid verification submission").into_response();
     };
@@ -103,24 +146,7 @@ pub(crate) async fn handle_verify_post(
         return (StatusCode::BAD_REQUEST, "invalid challenge token").into_response();
     };
 
-    let peer = peer_ext.map(|e| e.0).unwrap_or(PeerInfo {
-        tcp_peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        proxy_v2_ip: None,
-    });
     let policy = state.policy();
-    let ctx = resolve_request_context(peer, "POST", &headers, &state);
-    if matches!(
-        state.ban_table.check_with_credential_fn(
-            &ctx.actor_key,
-            || extract_credential_hash(&headers),
-            now_unix_ms(),
-        ),
-        BanVerdict::Drop
-    ) && policy.blocked_ai_sink == BlockedAiSink::Drop
-    {
-        return (StatusCode::FORBIDDEN, "forbidden").into_response();
-    }
-
     let (truth, bias_answers) = expected_answers(kind, &nonce);
     let answer = submission.answer.trim().to_ascii_lowercase();
     if answer == truth {
@@ -157,9 +183,7 @@ pub(crate) async fn handle_verify_post(
         metrics::counter!("haldir_vlm_trap_trips_total").increment(1);
         for effect in effects {
             match effect {
-                CoreEffect::DenyBlocked => {
-                    return (StatusCode::FORBIDDEN, "forbidden").into_response();
-                }
+                CoreEffect::DenyBlocked => return drop_close_response(),
                 CoreEffect::ServeTarpit => {
                     let Ok(root) = CanonicalPath::try_from("/_internal/verify".to_owned()) else {
                         return (StatusCode::OK, "verification recorded").into_response();

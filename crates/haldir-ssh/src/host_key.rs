@@ -17,6 +17,7 @@ pub(crate) fn load_or_generate_host_key(path: &Path) -> Result<PrivateKey, SshEr
         return Err(SshError::HostKey("host_key_path must not be empty".to_owned()));
     }
     if path.exists() {
+        warn_if_permissive_key_file(path);
         return load_secret_key(path, None)
             .map_err(|err| SshError::HostKey(format!("failed to load '{}': {err}", path.display())));
     }
@@ -45,6 +46,7 @@ pub(crate) fn load_or_generate_host_key(path: &Path) -> Result<PrivateKey, SshEr
         let _ = fs::remove_file(&tmp_path);
         // Handle concurrent first-boot race by reading the winner's persisted key.
         if path.exists() {
+            warn_if_permissive_key_file(path);
             return load_secret_key(path, None).map_err(|load_err| {
                 SshError::HostKey(format!("failed to load '{}': {load_err}", path.display()))
             });
@@ -103,3 +105,21 @@ fn write_private_key_file(path: &Path, bytes: &[u8]) -> Result<(), SshError> {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+fn warn_if_permissive_key_file(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(path) {
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            tracing::warn!(
+                path = %path.display(),
+                mode = format_args!("{mode:04o}"),
+                "SSH host private key file has permissive group/world permissions; recommend chmod 0600"
+            );
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn warn_if_permissive_key_file(_path: &Path) {}

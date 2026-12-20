@@ -32,14 +32,8 @@ impl fmt::Debug for LoadedSecrets {
         f.debug_struct("LoadedSecrets")
             .field("keyring", &self.keyring)
             .field("node_secret", &"<redacted>")
-            .field(
-                "ingest_secret",
-                &self.ingest_secret.as_ref().map(|_| "<redacted>"),
-            )
-            .field(
-                "webhook_secret",
-                &self.webhook_secret.as_ref().map(|_| "<redacted>"),
-            )
+            .field("ingest_secret", &self.ingest_secret.as_ref().map(|_| "<redacted>"))
+            .field("webhook_secret", &self.webhook_secret.as_ref().map(|_| "<redacted>"))
             .field("ml_dsa_keypair", &self.ml_dsa_keypair)
             .finish()
     }
@@ -73,19 +67,16 @@ pub fn load_keyring_for_config(cfg: &HaldirConfig) -> Result<(KeyRing, [u8; 32])
         None => {
             let key_path = data_dir.join(NODE_KEY_FILENAME);
             if key_path.exists() {
+                warn_if_permissive_key_file(&key_path);
                 let raw = fs::read_to_string(&key_path).map_err(|err| CliError::io(&key_path, err))?;
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
-                    return Err(CliError::Secret(format!(
-                        "key file `{}` is empty",
-                        key_path.display()
-                    )));
+                    return Err(CliError::Secret(format!("key file `{}` is empty", key_path.display())));
                 }
                 decode_32_byte_secret(trimmed)
             } else {
                 return Err(CliError::Secret(format!(
-                    "missing canary secret: set `{}` (or `{}_FILE`), or run `haldir init` to generate `{}`",
-                    cfg.canary.secret_env,
+                    "missing canary secret: set `{0}` (or `{0}_FILE`), or run `haldir init` to generate `{1}`",
                     cfg.canary.secret_env,
                     key_path.display()
                 )));
@@ -237,6 +228,7 @@ pub(crate) fn read_env_or_file(var_name: &str) -> Result<Option<String>, CliErro
             return Err(CliError::Secret(format!("environment variable `{file_var}` is empty")));
         }
         let path = Path::new(trimmed_path);
+        warn_if_permissive_key_file(path);
         let content = fs::read_to_string(path).map_err(|err| CliError::io(path, err))?;
         let trimmed = content.trim();
         if trimmed.is_empty() {
@@ -261,16 +253,12 @@ fn load_ml_dsa_keypair(data_dir: &Path) -> Result<Option<Arc<PqSigningKeyPair>>,
                 (false, false) => return Ok(None),
                 (true, false) => {
                     return Err(CliError::Secret(format!(
-                        "incomplete ML-DSA-65 keypair: found `{}` but missing `{}`",
-                        pk.display(),
-                        sk.display()
+                        "incomplete ML-DSA-65 keypair: found `{}` but missing `{}`", pk.display(), sk.display()
                     )));
                 }
                 (false, true) => {
                     return Err(CliError::Secret(format!(
-                        "incomplete ML-DSA-65 keypair: found `{}` but missing `{}`",
-                        sk.display(),
-                        pk.display()
+                        "incomplete ML-DSA-65 keypair: found `{}` but missing `{}`", sk.display(), pk.display()
                     )));
                 }
             }
@@ -282,8 +270,27 @@ fn load_ml_dsa_keypair(data_dir: &Path) -> Result<Option<Arc<PqSigningKeyPair>>,
         }
     };
 
+    warn_if_permissive_key_file(&sk_path);
     let pk_bytes = fs::read(&pk_path).map_err(|err| CliError::io(&pk_path, err))?;
     let sk_bytes = fs::read(&sk_path).map_err(|err| CliError::io(&sk_path, err))?;
     let kp = PqSigningKeyPair::from_bytes(&pk_bytes, &sk_bytes)?;
     Ok(Some(Arc::new(kp)))
 }
+
+#[cfg(unix)]
+fn warn_if_permissive_key_file(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(path) {
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            tracing::warn!(
+                path = %path.display(),
+                mode = format_args!("{mode:04o}"),
+                "private key or secret file has permissive group/world permissions; recommend chmod 0600"
+            );
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn warn_if_permissive_key_file(_path: &Path) {}

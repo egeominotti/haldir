@@ -1,4 +1,4 @@
-use super::SanitizerViolation;
+pub(super) use super::url_scan::check_urls;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ParsedOrigin {
@@ -15,7 +15,10 @@ fn default_port_for_scheme(scheme: &str) -> Option<u16> {
     }
 }
 
-fn parse_authority(authority: &str, default_port: Option<u16>) -> Option<(String, Option<u16>)> {
+pub(super) fn parse_authority(
+    authority: &str,
+    default_port: Option<u16>,
+) -> Option<(String, Option<u16>)> {
     if authority.is_empty() || authority.contains('@') || authority.contains('%') {
         return None;
     }
@@ -118,58 +121,30 @@ pub(super) fn parse_origin(raw: &str) -> Option<ParsedOrigin> {
     Some(ParsedOrigin { scheme, host, port })
 }
 
-pub(super) fn check_urls(
-    lower: &str,
+pub(super) fn is_allowed_http_origin(
+    scheme: Option<&str>,
+    host: &str,
+    port: Option<u16>,
     allowed: Option<&ParsedOrigin>,
-) -> Result<(), SanitizerViolation> {
-    for (prefix, scheme) in [
-        ("http://", "http"),
-        ("https://", "https"),
-        ("ws://", "ws"),
-        ("wss://", "wss"),
-        ("ftp://", "ftp"),
-        ("gopher://", "gopher"),
-    ] {
-        let mut offset = 0usize;
-        while let Some(rel) = lower.get(offset..).and_then(|s| s.find(prefix)) {
-            let start = offset.saturating_add(rel);
-            let after_scheme = start.saturating_add(prefix.len());
-            let rest = lower.get(after_scheme..).unwrap_or("");
-            let authority = take_authority(rest);
-            let default_port = match scheme {
-                "http" | "ws" => Some(80),
-                "https" | "wss" => Some(443),
-                "ftp" => Some(21),
-                "gopher" => Some(70),
-                _ => None,
-            };
-
-            let Some((host, port)) = parse_authority(authority, default_port) else {
-                return Err(SanitizerViolation::MalformedUrl {
-                    url: format!("{prefix}{authority}"),
-                });
-            };
-
-            // Non-HTTP(S) outbound schemes are always forbidden.
-            if !matches!(scheme, "http" | "https") {
-                return Err(SanitizerViolation::OutboundExfiltrationUrl { host });
-            }
-
-            let matches_allowed = allowed.is_some_and(|origin| {
-                let scheme_ok = origin.scheme.as_deref().is_none_or(|s| s == scheme);
-                let host_ok = origin.host == host;
-                let port_ok = origin.port.is_none_or(|p| Some(p) == port);
-                scheme_ok && host_ok && port_ok
-            });
-
-            if !matches_allowed {
-                return Err(SanitizerViolation::OutboundExfiltrationUrl { host });
-            }
-
-            offset = after_scheme.saturating_add(authority.len());
+) -> bool {
+    allowed.is_some_and(|origin| {
+        if origin.host != host {
+            return false;
         }
-    }
-    Ok(())
+        match scheme {
+            Some(s) => {
+                let scheme_ok = origin.scheme.as_deref().is_none_or(|os| os == s);
+                let port_ok = origin.port.is_none_or(|p| Some(p) == port);
+                scheme_ok && port_ok
+            }
+            None => match port {
+                Some(p) => origin.port.is_none_or(|op| op == p),
+                None => origin.port.is_none_or(|op| {
+                    origin.scheme.as_deref().and_then(default_port_for_scheme) == Some(op)
+                }),
+            },
+        }
+    })
 }
 
 pub(super) fn build_same_origin_url(allowed_origin: &str, path: &str) -> String {

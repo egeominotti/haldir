@@ -9,10 +9,23 @@
 
 http:
   middlewares:
+    # Strip client-supplied hop-by-hop Connection, JA4, and internal Haldir headers
+    # BEFORE forwardAuth runs.
+    haldir-strip-untrusted:
+      headers:
+        customRequestHeaders:
+          Connection: ""
+          X-JA4: ""
+          X-Haldir-Client-IP: ""
+          X-Haldir-Decision: ""
+          X-Haldir-Action: ""
+          X-Api-Schema-Ref: ""
     haldir-check:
       forwardAuth:
         address: "http://127.0.0.1:9091/_haldir/check?tarpit_status=418"
-        trustForwardHeader: true
+        # Keep false unless EntryPoint forwardedHeaders.trustedIPs is explicitly locked
+        # to a trusted upstream LB/CDN; otherwise clients can spoof X-Forwarded-* headers.
+        trustForwardHeader: false
         authResponseHeaders:
           - "X-Haldir-Decision"
           - "X-Haldir-Action"
@@ -30,6 +43,7 @@ http:
       entryPoints:
         - websecure
       middlewares:
+        - haldir-strip-untrusted
         - haldir-tarpit-errors
         - haldir-check
       service: real-app-svc

@@ -129,16 +129,51 @@ fn non_empty_or(value: &str, fallback: &str) -> String {
     }
 }
 
+fn normalize_lexical_path(raw: &str) -> String {
+    let is_abs = raw.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if is_abs || stack.last().is_some_and(|&top| top != "..") {
+                    stack.pop();
+                } else {
+                    stack.push("..");
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    if is_abs {
+        if stack.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", stack.join("/"))
+        }
+    } else {
+        stack.join("/")
+    }
+}
+
 fn matches_any_prefix(path: &str, prefixes: &[String]) -> bool {
+    let norm_path = normalize_lexical_path(path);
     prefixes.iter().any(|prefix| {
         if prefix.is_empty() {
             return false;
         }
-        if prefix.ends_with('/') {
-            return path.starts_with(prefix);
+        let mut norm_prefix = normalize_lexical_path(prefix);
+        let require_dir_child = prefix.ends_with('/') && norm_prefix != "/";
+        if require_dir_child {
+            norm_prefix.push('/');
+            return norm_path.starts_with(&norm_prefix);
         }
-        path == prefix
-            || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
+        if norm_prefix == "/" {
+            return norm_path.starts_with('/');
+        }
+        norm_path == norm_prefix
+            || (norm_path.starts_with(&norm_prefix)
+                && norm_path.as_bytes().get(norm_prefix.len()) == Some(&b'/'))
     })
 }
 

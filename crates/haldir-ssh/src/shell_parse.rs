@@ -273,3 +273,22 @@ pub(crate) fn split_command_chain(cmdline: &str) -> Vec<(ChainSep, String)> {
     }
     out
 }
+
+pub(crate) fn push_capped(dst: &mut String, src: &str, max_bytes: usize) -> bool {
+    let remaining = max_bytes.saturating_sub(dst.len());
+    if remaining == 0 {
+        return false;
+    }
+    if src.len() <= remaining {
+        dst.push_str(src);
+        return true;
+    }
+    let mut end = remaining;
+    while end > 0 && !src.is_char_boundary(end) {
+        end -= 1;
+    }
+    if let Some(slice) = src.get(..end) {
+        dst.push_str(slice);
+    }
+    false
+}

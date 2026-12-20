@@ -661,6 +661,53 @@ fn test_review_regressions_camouflage_and_mcp() {
     assert!(unclosed_profile.url_prefixes.is_empty());
 }
 
+#[test]
+fn test_camouflage_decodes_numeric_html_entities_safely() {
+    // Decimal ellipsis entity in a real site title with literal `&`.
+    let title_html = "<title>D&M luxury brands – Sognate in grande&#8230;al resto ci pensiamo noi</title>";
+    let profile = CamouflageProfile::extract_from_samples(title_html, None, &[], SHOP_ORIGIN);
+    assert_eq!(
+        profile.site_title,
+        "D&M luxury brands – Sognate in grande\u{2026}al resto ci pensiamo noi"
+    );
+
+    // Double-encoded `&amp;#8230;` must stay literal `&#8230;` (no double decode).
+    let no_double = CamouflageProfile::extract_from_samples(
+        "<title>Literal &amp;#8230; &amp;#x2026; &amp;mdash;</title>",
+        None,
+        &[],
+        SHOP_ORIGIN,
+    );
+    assert_eq!(no_double.site_title, "Literal &#8230; &#x2026; &mdash;");
+
+    // Hex and decimal printable references decode cleanly.
+    let hex_dec = CamouflageProfile::extract_from_samples(
+        "<title>Lux&#x2026;Art&#x2013;Edition&#8212;O&#39;Neill&#x27;s</title>",
+        None,
+        &[],
+        SHOP_ORIGIN,
+    );
+    assert_eq!(
+        hex_dec.site_title,
+        "Lux\u{2026}Art\u{2013}Edition\u{2014}O'Neill's"
+    );
+
+    // Control characters, invalid surrogates, and oversized codepoints are stripped.
+    let hostile_entities = CamouflageProfile::extract_from_samples(
+        "<title>Safe&#0;Title&#x0a;No&#x7f;Ctrl&#x85;Surr&#xD800;Big&#x110000;Huge&#9999999999;Ok</title>",
+        None,
+        &[],
+        SHOP_ORIGIN,
+    );
+    assert_eq!(hostile_entities.site_title, "SafeTitleNoCtrlSurrBigHugeOk");
+    assert!(
+        !hostile_entities
+            .site_title
+            .chars()
+            .any(|ch| ch.is_control() || ch == '\x7f')
+    );
+}
+
 proptest! {
     #[test]
     fn prop_camouflage_never_panics_and_always_passes_sanitizer(raw_html in "\\PC{0,512}") {

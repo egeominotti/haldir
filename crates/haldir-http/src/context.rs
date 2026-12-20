@@ -3,16 +3,22 @@ use std::net::IpAddr;
 use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::{HeaderMap, HeaderName};
 use haldir_core::{
-    ActorKey, DeploymentMode, canonical_ip, compute_http_fingerprint, resolve_client_ip,
-    validate_ja4_trusted,
+    ActorKey, DeploymentMode, canonical_ip, compute_http_fingerprint, validate_ja4_trusted,
 };
+use ipnet::IpNet;
 
 use crate::persist::sha256_bytes;
 use crate::state::{HttpState, PeerInfo, RequestContext};
 
 const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
+const X_HALDIR_CLIENT_IP: HeaderName = HeaderName::from_static("x-haldir-client-ip");
+const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
 static SCAN_HEADERS: [HeaderName; 3] = [AUTHORIZATION, X_API_KEY, COOKIE];
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+const MAX_CREDS_PER_AUTH_HEADER: usize = 16;
+const MAX_CREDS_PER_API_KEY_HEADER: usize = 16;
+const MAX_CREDS_PER_COOKIE: usize = 32;
 
 pub(crate) fn is_trusted_peer(peer_ip: IpAddr, state: &HttpState) -> bool {
     let canon = canonical_ip(peer_ip);
@@ -46,21 +52,13 @@ pub(crate) fn resolve_request_context(
         (tcp_peer, false)
     };
 
-    let xff = effective_peer_trusted
-        .then(|| headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()))
-        .flatten();
-    let client_ip = if xff.is_some() {
-        resolve_client_ip(effective_peer, xff, &policy.trusted_proxies)
-    } else if effective_peer_trusted {
-        headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<IpAddr>().ok())
-            .map(canonical_ip)
-            .unwrap_or(effective_peer)
+    let resolved = if effective_peer_trusted {
+        resolve_trusted_client_ip(headers, &policy.trusted_proxies)
     } else {
-        effective_peer
+        None
     };
+    let client_ip_resolved_from_header = resolved.is_some();
+    let client_ip = resolved.unwrap_or(effective_peer);
 
     let (actor_key, fingerprint) = if policy.nat_safe_inline_blocking
         && matches!(
@@ -82,6 +80,7 @@ pub(crate) fn resolve_request_context(
 
     RequestContext {
         client_ip,
+        client_ip_resolved_from_header,
         effective_peer_trusted,
         trusted_peer,
         actor_key,
@@ -97,7 +96,9 @@ fn compute_http_fingerprint_lazy(
     let ua = headers.get("user-agent").and_then(|v| v.to_str().ok());
     let ja4 = if effective_peer_trusted {
         headers
-            .get("x-ja4")
+            .get_all("x-ja4")
+            .iter()
+            .next_back()
             .and_then(|v| v.to_str().ok())
             .and_then(validate_ja4_trusted)
     } else {
@@ -151,34 +152,116 @@ pub(crate) fn scan_headers_iter(headers: &HeaderMap) -> impl Iterator<Item = (&s
     })
 }
 
-pub(crate) fn extract_credential_hash(headers: &HeaderMap) -> Option<[u8; 32]> {
-    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+fn resolve_trusted_client_ip(
+    headers: &HeaderMap,
+    trusted_proxies: &[IpNet],
+) -> Option<IpAddr> {
+    if headers.contains_key(&X_HALDIR_CLIENT_IP) {
+        return headers
+            .get_all(&X_HALDIR_CLIENT_IP)
+            .iter()
+            .next_back()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            .map(canonical_ip);
+    }
+
+    if headers.contains_key(&X_FORWARDED_FOR) {
+        let mut last_valid: Option<IpAddr> = None;
+        'outer: for value in headers.get_all(&X_FORWARDED_FOR).iter().rev() {
+            let Ok(raw) = value.to_str() else {
+                break 'outer;
+            };
+            for part in raw.rsplit(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(parsed) = trimmed.parse::<IpAddr>() else {
+                    break 'outer;
+                };
+                let ip = canonical_ip(parsed);
+                last_valid = Some(ip);
+                if !trusted_proxies.iter().any(|net| net.contains(&ip)) {
+                    return Some(ip);
+                }
+            }
+        }
+        return last_valid;
+    }
+
+    if headers.contains_key(&X_REAL_IP) {
+        return headers
+            .get_all(&X_REAL_IP)
+            .iter()
+            .next_back()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            .map(canonical_ip);
+    }
+
+    None
+}
+
+pub(crate) fn extract_all_credential_hashes(headers: &HeaderMap) -> Vec<[u8; 32]> {
+    let mut hashes = Vec::new();
+    for auth in headers
+        .get_all(AUTHORIZATION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .take(MAX_CREDS_PER_AUTH_HEADER)
+    {
         let trimmed = auth.trim();
         if let Some((scheme, rest)) = trimmed.split_once(char::is_whitespace) {
             let rest = rest.trim();
             if scheme.eq_ignore_ascii_case("bearer") && !rest.is_empty() {
-                return Some(sha256_bytes(rest.as_bytes()));
-            }
-            if scheme.eq_ignore_ascii_case("aws4-hmac-sha256") {
+                hashes.push(sha256_bytes(rest.as_bytes()));
+            } else if scheme.eq_ignore_ascii_case("aws4-hmac-sha256") {
                 for part in rest.split(',') {
                     if let Some((k, v)) = part.split_once('=')
                         && k.trim().eq_ignore_ascii_case("Credential")
                         && let Some(akia) = v.trim().split('/').next()
                         && !akia.is_empty()
                     {
-                        return Some(sha256_bytes(akia.as_bytes()));
+                        hashes.push(sha256_bytes(akia.as_bytes()));
+                        break;
                     }
                 }
             }
         }
     }
-    if let Some(api_key) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+    for api_key in headers
+        .get_all(&X_API_KEY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .take(MAX_CREDS_PER_API_KEY_HEADER)
+    {
         let trimmed = api_key.trim();
         if !trimmed.is_empty() {
-            return Some(sha256_bytes(trimmed.as_bytes()));
+            hashes.push(sha256_bytes(trimmed.as_bytes()));
         }
     }
-    None
+    let mut cookie_count = 0usize;
+    'cookies: for cookie_hdr in headers.get_all(COOKIE).iter().filter_map(|v| v.to_str().ok()) {
+        for pair in cookie_hdr.split(';') {
+            if cookie_count >= MAX_CREDS_PER_COOKIE {
+                break 'cookies;
+            }
+            let Some((_, raw_val)) = pair.split_once('=') else {
+                continue;
+            };
+            let trimmed = raw_val.trim();
+            let candidate = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(trimmed);
+            if !candidate.is_empty() {
+                hashes.push(sha256_bytes(candidate.as_bytes()));
+                cookie_count += 1;
+            }
+        }
+    }
+    hashes
 }
 
 pub(crate) fn split_uri_path_query(raw: &str) -> (&str, Option<&str>) {

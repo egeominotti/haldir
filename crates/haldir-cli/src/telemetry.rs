@@ -1,93 +1,91 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use haldir_core::{LogFormat, ObservabilityConfig};
 use haldir_http::MetricsRenderer;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::{EnvFilter, fmt};
+use tracing_subscriber::{EnvFilter, Layer, fmt};
 
+use crate::audit_writer::RotatingAuditWriter;
 use crate::error::CliError;
 
-static PROM_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
+static PROM_HANDLE: OnceLock<Option<PrometheusHandle>> = OnceLock::new();
 
-#[derive(Clone)]
-struct SharedFileWriter(Arc<Mutex<File>>);
-
-impl Write for SharedFileWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        guard.write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        guard.flush()
-    }
+/// Builds the flat SIEM NDJSON layer used for `observability.audit_jsonl_path`.
+pub fn build_audit_json_layer<S>(
+    writer: RotatingAuditWriter,
+) -> impl Layer<S> + Send + Sync + 'static
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+{
+    fmt::layer()
+        .json()
+        .flatten_event(true)
+        .with_current_span(false)
+        .with_span_list(false)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
 }
 
-/// Initializes structured JSONL (or pretty) logging and optional append-only audit JSONL file.
+/// Initializes structured flat SIEM JSONL (or pretty) logging and optional rotating
+/// `0600` audit JSONL file output.
 pub fn init_tracing(cfg: &ObservabilityConfig) -> Result<(), CliError> {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(cfg.log_level.as_str()));
 
     let file_writer = if let Some(path_str) = cfg.audit_jsonl_path.as_deref() {
         let path = Path::new(path_str);
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|err| CliError::io(parent, err))?;
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
+        let writer = RotatingAuditWriter::open(path, cfg.audit_max_bytes, cfg.audit_max_backups)
             .map_err(|err| CliError::io(path, err))?;
-        Some(SharedFileWriter(Arc::new(Mutex::new(file))))
+        Some(writer)
     } else {
         None
     };
 
     match (cfg.log_format, file_writer) {
         (LogFormat::Json, Some(writer)) => {
-            let stdout_layer = fmt::layer().json().with_writer(std::io::stderr);
-            let file_layer = fmt::layer()
+            let stderr_layer = fmt::layer()
                 .json()
-                .with_ansi(false)
-                .with_writer(move || writer.clone());
+                .flatten_event(true)
+                .with_current_span(false)
+                .with_span_list(false)
+                .with_writer(std::io::stderr);
+            let file_layer = build_audit_json_layer(writer);
             let _ = tracing_subscriber::registry()
                 .with(filter)
-                .with(stdout_layer)
+                .with(stderr_layer)
                 .with(file_layer)
                 .try_init();
         }
         (LogFormat::Json, None) => {
-            let stdout_layer = fmt::layer().json().with_writer(std::io::stderr);
+            let stderr_layer = fmt::layer()
+                .json()
+                .flatten_event(true)
+                .with_current_span(false)
+                .with_span_list(false)
+                .with_writer(std::io::stderr);
             let _ = tracing_subscriber::registry()
                 .with(filter)
-                .with(stdout_layer)
+                .with(stderr_layer)
                 .try_init();
         }
         (LogFormat::Pretty, Some(writer)) => {
-            let stdout_layer = fmt::layer().with_writer(std::io::stderr);
-            let file_layer = fmt::layer()
-                .json()
-                .with_ansi(false)
-                .with_writer(move || writer.clone());
+            let stderr_layer = fmt::layer().with_writer(std::io::stderr);
+            let file_layer = build_audit_json_layer(writer);
             let _ = tracing_subscriber::registry()
                 .with(filter)
-                .with(stdout_layer)
+                .with(stderr_layer)
                 .with(file_layer)
                 .try_init();
         }
         (LogFormat::Pretty, None) => {
-            let stdout_layer = fmt::layer().with_writer(std::io::stderr);
+            let stderr_layer = fmt::layer().with_writer(std::io::stderr);
             let _ = tracing_subscriber::registry()
                 .with(filter)
-                .with(stdout_layer)
+                .with(stderr_layer)
                 .try_init();
         }
     }
@@ -102,20 +100,15 @@ pub fn build_metrics_renderer(enabled: bool) -> Option<MetricsRenderer> {
         return None;
     }
 
-    if let Some(existing) = PROM_HANDLE.get() {
-        let handle = existing.clone();
-        return Some(Arc::new(move || handle.render()));
-    }
-
-    let recorder = PrometheusBuilder::new().build_recorder();
-    let handle = recorder.handle();
-    if metrics::set_global_recorder(recorder).is_ok() {
-        let _ = PROM_HANDLE.set(handle.clone());
-        return Some(Arc::new(move || handle.render()));
-    }
-
-    PROM_HANDLE.get().map(|existing| {
-        let handle = existing.clone();
-        Arc::new(move || handle.render()) as MetricsRenderer
-    })
+    PROM_HANDLE
+        .get_or_init(|| {
+            let recorder = PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            metrics::set_global_recorder(recorder).ok().map(|()| handle)
+        })
+        .as_ref()
+        .map(|existing| {
+            let handle = existing.clone();
+            Arc::new(move || handle.render()) as MetricsRenderer
+        })
 }

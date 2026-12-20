@@ -16,8 +16,9 @@ use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
 
-use haldir_core::EnforcementCommand;
+use haldir_core::{ActorKey, EnforcementAction, EnforcementCommand, canonical_ip};
 use haldir_storage::StorageError;
+use ipnet::IpNet;
 use thiserror::Error;
 use tracing::info;
 
@@ -69,6 +70,9 @@ pub trait Enforcer: Send + Sync {
         &'a self,
         cmd: &'a EnforcementCommand,
     ) -> Pin<Box<dyn Future<Output = Result<(), EnforceError>> + Send + 'a>>;
+
+    /// Atomically updates defense-in-depth allowlist CIDRs on hot-reload (`SIGHUP`).
+    fn replace_allowlist(&self, _allowlist: &[IpNet]) {}
 }
 
 /// Non-mutating enforcement driver that emits structured audit logs only.
@@ -85,13 +89,69 @@ impl Enforcer for AuditOnlyEnforcer {
         cmd: &'a EnforcementCommand,
     ) -> Pin<Box<dyn Future<Output = Result<(), EnforceError>> + Send + 'a>> {
         Box::pin(async move {
+            let (client_ip, session_fp, target_summary) = match &cmd.action {
+                EnforcementAction::DropIp { ip, .. } => {
+                    let ip = canonical_ip(*ip);
+                    (Some(ip), None, ip.to_string())
+                }
+                EnforcementAction::TarpitIp { actor, .. } => match actor {
+                    ActorKey::Ip(ip) => {
+                        let ip = canonical_ip(*ip);
+                        (Some(ip), None, ip.to_string())
+                    }
+                    ActorKey::Session { ip, fingerprint } => {
+                        let ip = canonical_ip(*ip);
+                        let fp = encode_hex_lower(fingerprint);
+                        let summary = format!("session:{ip}:{}", encode_hex_lower(&fingerprint[..4]));
+                        (Some(ip), Some(fp), summary)
+                    }
+                    ActorKey::Workload {
+                        cluster,
+                        namespace,
+                        pod,
+                        pod_ip,
+                    } => (
+                        pod_ip.map(canonical_ip),
+                        None,
+                        format!("{cluster}/{namespace}/{pod}"),
+                    ),
+                },
+                EnforcementAction::RevokeCredential {
+                    canary_id,
+                    token_hash,
+                } => (
+                    None,
+                    None,
+                    format!(
+                        "canary:{}:{}",
+                        encode_hex_lower(&canary_id.0),
+                        encode_hex_lower(&token_hash[..8])
+                    ),
+                ),
+                EnforcementAction::IsolateWorkload {
+                    cluster,
+                    namespace,
+                    pod,
+                    pod_ip,
+                } => (
+                    pod_ip.map(canonical_ip),
+                    None,
+                    format!("{cluster}/{namespace}/{pod}"),
+                ),
+                EnforcementAction::AuditOnly { reason } => (None, None, reason.clone()),
+            };
+
             info!(
+                event_kind = "enforcement_audit_only",
                 enforcer = self.name(),
                 idempotency_key = %encode_hex_lower(&cmd.idempotency_key),
+                action_kind = cmd.action.action_kind(),
                 action_tag = cmd.action.discriminant(),
+                client_ip = client_ip.map(tracing::field::display),
+                session_fp = session_fp.as_deref(),
+                enforcement_target = %target_summary,
                 created_at_ms = cmd.created_at_ms,
                 ttl_secs = cmd.ttl_secs,
-                action = ?cmd.action,
                 "audit-only enforcement directive recorded"
             );
             Ok(())

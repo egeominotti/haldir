@@ -1,13 +1,11 @@
 use std::borrow::Cow;
-use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, HttpBody as _};
 use axum::extract::{Extension, State};
-use axum::http::header::{ACCEPT_ENCODING, HOST};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri};
+use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use haldir_core::{
@@ -17,30 +15,25 @@ use haldir_enforce::BanVerdict;
 use tracing::warn;
 
 use crate::context::{
-    extract_credential_hash, resolve_fingerprint_hex, resolve_request_context, scan_headers_iter,
+    extract_all_credential_hashes, resolve_fingerprint_hex, resolve_request_context,
+    scan_headers_iter,
 };
 use crate::discovery_bait::finalize_inline_response;
+use crate::http_guards::{
+    bad_request_close_response, drop_close_response, has_malicious_hop_by_hop_connection,
+    sanitize_bodyless_content_length, strip_hop_by_hop_headers, validate_upstream_base_path,
+};
 use crate::persist::{evaluate_and_apply, now_unix_ms};
+use crate::proxy_headers::prepare_upstream_headers;
 use crate::state::{HttpState, PeerInfo, RequestContext};
 use crate::tarpit_stream::serve_tarpit_node;
 use crate::vlm_traps::{handle_verify_get, handle_verify_post};
 
 const UPSTREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
-const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
-const HOP_BY_HOP_HEADERS: [HeaderName; 8] = [
-    HeaderName::from_static("connection"),
-    HeaderName::from_static("keep-alive"),
-    HeaderName::from_static("proxy-authenticate"),
-    HeaderName::from_static("proxy-authorization"),
-    HeaderName::from_static("te"),
-    HeaderName::from_static("trailer"),
-    HeaderName::from_static("transfer-encoding"),
-    HeaderName::from_static("upgrade"),
-];
 
 enum InlineDecision {
     Forward,
-    BadRequest,
+    BadRequest(&'static str),
     Block,
     Tarpit {
         session_id: String,
@@ -70,7 +63,6 @@ async fn handle_inline_proxy(
         proxy_v2_ip: None,
     });
     let ctx = resolve_request_context(peer, req.method().as_str(), req.headers(), &state);
-    let client_ip = ctx.client_ip;
     let decision = match decide_inline(&state, &ctx, req.method(), req.uri(), req.headers()) {
         Ok(d) => d,
         Err(reason) => {
@@ -81,8 +73,8 @@ async fn handle_inline_proxy(
     };
 
     match decision {
-        InlineDecision::BadRequest => (StatusCode::BAD_REQUEST, "invalid path").into_response(),
-        InlineDecision::Block => (StatusCode::FORBIDDEN, "forbidden").into_response(),
+        InlineDecision::BadRequest(msg) => bad_request_close_response(msg),
+        InlineDecision::Block => drop_close_response(),
         InlineDecision::Tarpit {
             session_id,
             path,
@@ -94,7 +86,7 @@ async fn handle_inline_proxy(
             {
                 return trap_resp;
             }
-            forward_upstream(&state, client_ip, req).await
+            forward_upstream(&state, &ctx, req).await
         }
     }
 }
@@ -106,11 +98,14 @@ fn decide_inline(
     uri: &Uri,
     headers: &HeaderMap,
 ) -> Result<InlineDecision, &'static str> {
+    if has_malicious_hop_by_hop_connection(headers) {
+        return Ok(InlineDecision::BadRequest("invalid connection header"));
+    }
     let now_ms = now_unix_ms();
 
-    match state.ban_table.check_with_credential_fn(
+    match state.ban_table.check_with_credentials_fn(
         &ctx.actor_key,
-        || extract_credential_hash(headers),
+        || extract_all_credential_hashes(headers),
         now_ms,
     ) {
         BanVerdict::Drop => return Ok(InlineDecision::Block),
@@ -129,14 +124,18 @@ fn decide_inline(
 
     let (canonical, path_invalid) = match normalize_path_cow(uri.path()) {
         Ok(p) => (p, false),
-        Err(CanonicalError::NullByte) => return Ok(InlineDecision::BadRequest),
+        Err(CanonicalError::NullByte) => return Ok(InlineDecision::BadRequest("invalid path")),
         Err(_) => (Cow::Borrowed("/"), true),
     };
-    let Some(canary_match) = state.canary_engine().scan_http_headers_and_uri_iter(
-        &canonical,
-        uri.query(),
-        scan_headers_iter(headers),
-    ) else {
+    let engine = state.canary_engine();
+    let canary_match = engine
+        .scan_http_headers_and_uri_iter(&canonical, uri.query(), scan_headers_iter(headers))
+        .or_else(|| {
+            path_invalid
+                .then(|| engine.scan_raw_uri_segments(uri.path(), uri.query()))
+                .flatten()
+        });
+    let Some(canary_match) = canary_match else {
         if path_invalid {
             return Err("invalid_path");
         }
@@ -175,44 +174,74 @@ fn accepts_json(headers: &HeaderMap) -> bool {
         .is_some_and(|s| s.contains("application/json"))
 }
 
-async fn forward_upstream(state: &HttpState, client_ip: IpAddr, req: Request<Body>) -> Response {
+async fn forward_upstream(
+    state: &HttpState,
+    ctx: &RequestContext,
+    req: Request<Body>,
+) -> Response {
     let Ok(permit) = state.inline_permits.clone().try_acquire_owned() else {
         metrics::counter!("haldir_inline_shed_total").increment(1);
         return (StatusCode::SERVICE_UNAVAILABLE, "inline proxy busy").into_response();
     };
+    match state.ban_table.check_with_credentials_fn(
+        &ctx.actor_key,
+        || extract_all_credential_hashes(req.headers()),
+        now_unix_ms(),
+    ) {
+        BanVerdict::Drop => {
+            drop(permit);
+            return drop_close_response();
+        }
+        BanVerdict::Tarpit => {
+            drop(permit);
+            let Ok(path) = normalize_path(req.uri().path()).or_else(|_| normalize_path("/")) else {
+                return drop_close_response();
+            };
+            let session_id = resolve_fingerprint_hex(ctx, req.method().as_str(), req.headers());
+            return serve_tarpit_node(state, &session_id, &path, accepts_json(req.headers()));
+        }
+        BanVerdict::Allow => {}
+    }
     let Some(base) = state.upstream_url.as_deref() else {
         return (StatusCode::BAD_GATEWAY, "upstream_url not configured").into_response();
     };
 
     let (mut parts, req_body) = req.into_parts();
+    if let Err(resp) = sanitize_bodyless_content_length(&parts.method, &mut parts.headers) {
+        return resp;
+    }
+    if matches!(parts.method, Method::GET | Method::HEAD) && !req_body.is_end_stream() {
+        return bad_request_close_response("body not allowed on bodyless request");
+    }
     let path_and_query = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
     let target = format!("{base}{path_and_query}");
     let Ok(url) = reqwest::Url::parse(&target) else {
         warn!(target, "upstream request failed");
         return (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response();
     };
+    if let Err(resp) = validate_upstream_base_path(
+        &state.upstream_base_path,
+        path_and_query,
+        parts.uri.path(),
+        url.path(),
+    ) {
+        return resp;
+    }
 
-    let request_identity_html = {
+    let client_ip = ctx.client_ip;
+    let (inject_web_canaries, allowlisted) = {
         let policy = state.policy();
-        policy.http.inject_web_canaries
-            && !policy.is_allowlisted(client_ip)
-            && parts.method == Method::GET
-            && !is_static_asset_path(parts.uri.path())
+        (policy.http.inject_web_canaries, policy.is_allowlisted(client_ip))
     };
-    for name in &HOP_BY_HOP_HEADERS {
-        parts.headers.remove(name);
-    }
-    parts.headers.remove(HOST);
-    if request_identity_html {
-        parts
-            .headers
-            .insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-    }
-    if let Some(xff) = ip_header_value(client_ip) {
-        parts.headers.insert(X_FORWARDED_FOR, xff);
-    } else {
-        parts.headers.remove(X_FORWARDED_FOR);
-    }
+    prepare_upstream_headers(
+        &mut parts.headers,
+        &parts.method,
+        parts.uri.path(),
+        client_ip,
+        ctx.effective_peer_trusted,
+        inject_web_canaries,
+        allowlisted,
+    );
 
     let mut upstream_req = reqwest::Request::new(parts.method.clone(), url);
     *upstream_req.headers_mut() = parts.headers;
@@ -238,9 +267,7 @@ async fn forward_upstream(state: &HttpState, client_ip: IpAddr, req: Request<Bod
     };
 
     let mut out_headers = std::mem::take(upstream_resp.headers_mut());
-    for name in &HOP_BY_HOP_HEADERS {
-        out_headers.remove(name);
-    }
+    strip_hop_by_hop_headers(&mut out_headers);
 
     finalize_inline_response(
         state,
@@ -252,28 +279,4 @@ async fn forward_upstream(state: &HttpState, client_ip: IpAddr, req: Request<Bod
         permit,
     )
     .await
-}
-
-fn ip_header_value(ip: IpAddr) -> Option<HeaderValue> {
-    let mut buf = [0u8; 45];
-    let remaining = {
-        let mut dst: &mut [u8] = &mut buf;
-        write!(dst, "{ip}").ok()?;
-        dst.len()
-    };
-    let written = buf.len().saturating_sub(remaining);
-    HeaderValue::from_bytes(buf.get(..written)?).ok()
-}
-
-fn is_static_asset_path(path: &str) -> bool {
-    let Some((_, ext)) = path.rsplit_once('.') else {
-        return false;
-    };
-    const STATIC_EXTS: [&str; 21] = [
-        "css", "js", "mjs", "map", "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "woff",
-        "woff2", "ttf", "eot", "avif", "mp4", "webm", "pdf", "zip", "gz",
-    ];
-    STATIC_EXTS
-        .iter()
-        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
 }

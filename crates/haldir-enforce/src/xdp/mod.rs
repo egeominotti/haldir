@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use haldir_core::{EnforcementAction, EnforcementCommand, canonical_ip};
@@ -10,6 +11,8 @@ use crate::ban_table::{canonicalize_net, is_allowlisted};
 mod linux_ebpf;
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 mod linux_loader;
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+mod linux_maps;
 
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 pub use linux_ebpf::EbpfXdpEnforcer;
@@ -83,6 +86,33 @@ pub(crate) fn xdp_v6_key_is_allowlisted_normalized(
 ) -> bool {
     let ip = canonical_ip(IpAddr::V6(Ipv6Addr::from(key.octets)));
     is_allowlisted(normalized_allowlist, ip)
+}
+
+/// Desired `(prefix_len, network_octets)` key sets for kernel `ALLOWLIST_V4`/`ALLOWLIST_V6`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct XdpAllowlistKeys {
+    pub v4: HashSet<(u32, [u8; 4])>,
+    pub v6: HashSet<(u32, [u8; 16])>,
+}
+
+/// Derives exact `(prefix_len, network_octets)` key sets for kernel `ALLOWLIST_V4` and
+/// `ALLOWLIST_V6` `LpmTrie` maps (mirroring IPv4 CIDRs into `::ffff:a.b.c.d/(96 + p)`).
+pub fn build_xdp_allowlist_keys(normalized_allowlist: &[IpNet]) -> XdpAllowlistKeys {
+    let mut keys = XdpAllowlistKeys::default();
+    for net in normalized_allowlist {
+        match net {
+            IpNet::V4(v4) => {
+                let net_addr = v4.network();
+                let prefix_len = u32::from(v4.prefix_len());
+                keys.v4.insert((prefix_len, net_addr.octets()));
+                keys.v6.insert((96 + prefix_len, net_addr.to_ipv6_mapped().octets()));
+            }
+            IpNet::V6(v6) => {
+                keys.v6.insert((u32::from(v6.prefix_len()), v6.network().octets()));
+            }
+        }
+    }
+    keys
 }
 
 /// Pure, cross-platform planner mapping an [`EnforcementCommand`] to XDP BPF map writes.

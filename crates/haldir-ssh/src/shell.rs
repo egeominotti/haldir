@@ -1,14 +1,19 @@
-use haldir_core::{ActorKey, BuiltinResult, LlmTier, Observation, SafeDeceptionPayload, VirtualFs};
+use haldir_core::{
+    ActorKey, BuiltinResult, LlmTier, MAX_CHAIN_SEGMENTS, MAX_SHELL_OUTPUT_BYTES, Observation,
+    SafeDeceptionPayload, VirtualFs,
+};
 use haldir_llm::ShellSimRequest;
 use tracing::debug;
 
 use crate::canary_scan::scan_command_for_canary;
 use crate::persist::{
-    RouterReservationGuard, SshState, current_actor_class, evaluate_and_apply, persist_actor_vfs,
+    RouterReservationGuard, SshState, current_actor_class, evaluate_and_apply, load_actor_vfs,
+    persist_actor_vfs, session_vfs_lock,
 };
 use crate::shell_parse::{
     ChainSep, MAX_LINE_BYTES, PtyInputResult, PtyLineBuffer, ShellReply, command_too_long_reply,
-    deterministic_not_found, is_mutating_command, sanitize_ssh_text, split_command_chain,
+    deterministic_not_found, is_mutating_command, push_capped, sanitize_ssh_text,
+    split_command_chain,
 };
 
 const DEFAULT_USERNAME: &str = "deploy";
@@ -84,40 +89,28 @@ impl SessionShell {
                 exit_code: 0,
             };
         }
-
         self.turn_depth = self.turn_depth.saturating_add(1);
-        if self.history.len() >= MAX_HISTORY_ITEMS {
-            self.history.remove(0);
-        }
+        if self.history.len() >= MAX_HISTORY_ITEMS { self.history.remove(0); }
         self.history.push(trimmed.to_owned());
 
-        if let Some(canary_match) = scan_command_for_canary(&state.canary_engine, trimmed) {
-            let _ = evaluate_and_apply(
-                state,
-                actor_key.clone(),
-                Observation::CanaryTripped(canary_match.clone()),
-                Some(canary_match),
-            )
-            .await;
+        let vfs_lock = session_vfs_lock(state, session_id);
+        let _vfs_guard = vfs_lock.lock().await;
+        if state.store.is_some() {
+            self.vfs = load_actor_vfs(state, session_id).await;
         }
-
-        let _ = evaluate_and_apply(
-            state,
-            actor_key.clone(),
-            Observation::ShellCommand {
-                has_typos,
-                cmd_len: trimmed.len(),
-            },
-            None,
-        )
-        .await;
+        if let Some(canary_match) = scan_command_for_canary(&state.canary_engine, trimmed) {
+            let obs = Observation::CanaryTripped(canary_match.clone());
+            let _ = evaluate_and_apply(state, actor_key.clone(), obs, Some(canary_match)).await;
+        }
+        let obs = Observation::ShellCommand { has_typos, cmd_len: trimmed.len() };
+        let _ = evaluate_and_apply(state, actor_key.clone(), obs, None).await;
 
         let mut stdout = String::new();
         let mut stderr = String::new();
         let mut exit_code = 0;
         let mut dirty = false;
 
-        for (sep, seg) in split_command_chain(trimmed) {
+        for (sep, seg) in split_command_chain(trimmed).into_iter().take(MAX_CHAIN_SEGMENTS) {
             if sep == ChainSep::And && exit_code != 0 {
                 break;
             }
@@ -125,36 +118,37 @@ impl SessionShell {
             if segment.is_empty() {
                 continue;
             }
-            if let Some(raw_out) = self.execute_persona_builtin(segment) {
+            let capped = if let Some(raw_out) = self.execute_persona_builtin(segment) {
                 let safe_out = sanitize_ssh_text(&raw_out, allowed_origin, "");
-                stdout.push_str(safe_out.as_str());
                 exit_code = 0;
-                continue;
-            }
-            let mutates = is_mutating_command(segment);
-            match self.vfs.execute_builtin(&mut self.cwd, segment) {
-                BuiltinResult::Handled(out) => {
-                    if mutates && out.exit_code == 0 {
-                        dirty = true;
+                !push_capped(&mut stdout, safe_out.as_str(), MAX_SHELL_OUTPUT_BYTES)
+            } else {
+                let mutates = is_mutating_command(segment);
+                match self.vfs.execute_builtin(&mut self.cwd, segment) {
+                    BuiltinResult::Handled(out) => {
+                        if mutates && out.exit_code == 0 { dirty = true; }
+                        let safe_out = sanitize_ssh_text(&out.stdout, allowed_origin, "");
+                        let safe_err =
+                            sanitize_ssh_text(&out.stderr, allowed_origin, SAFE_STDERR_FALLBACK);
+                        exit_code = out.exit_code;
+                        !push_capped(&mut stdout, safe_out.as_str(), MAX_SHELL_OUTPUT_BYTES)
+                            || !push_capped(&mut stderr, safe_err.as_str(), MAX_SHELL_OUTPUT_BYTES)
                     }
-                    let safe_out = sanitize_ssh_text(&out.stdout, allowed_origin, "");
-                    let safe_err =
-                        sanitize_ssh_text(&out.stderr, allowed_origin, SAFE_STDERR_FALLBACK);
-                    stdout.push_str(safe_out.as_str());
-                    stderr.push_str(safe_err.as_str());
-                    exit_code = out.exit_code;
-                }
-                BuiltinResult::NeedsLlm => {
-                    let (reply, llm_dirty) = self
-                        .run_llm_or_fallback(state, session_id, actor_key, segment)
-                        .await;
-                    if llm_dirty {
-                        dirty = true;
+                    BuiltinResult::NeedsLlm => {
+                        let (reply, llm_dirty) =
+                            self.run_llm_or_fallback(state, session_id, actor_key, segment).await;
+                        if llm_dirty { dirty = true; }
+                        exit_code = reply.exit_code;
+                        !push_capped(&mut stdout, reply.stdout.as_str(), MAX_SHELL_OUTPUT_BYTES)
+                            || !push_capped(&mut stderr, reply.stderr.as_str(), MAX_SHELL_OUTPUT_BYTES)
                     }
-                    stdout.push_str(reply.stdout.as_str());
-                    stderr.push_str(reply.stderr.as_str());
-                    exit_code = reply.exit_code;
                 }
+            };
+            if capped
+                || stdout.len() >= MAX_SHELL_OUTPUT_BYTES
+                || stderr.len() >= MAX_SHELL_OUTPUT_BYTES
+            {
+                break;
             }
         }
 

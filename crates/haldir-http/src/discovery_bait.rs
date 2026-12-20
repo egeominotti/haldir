@@ -8,14 +8,14 @@ use axum::http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{Stream, StreamExt};
-use haldir_core::{CanaryKind, DEFAULT_HTTP_SEMANTIC_SCOPE, PassiveOnlySanitizer};
+use haldir_core::{CanaryEngine, CanaryKind, DEFAULT_HTTP_SEMANTIC_SCOPE, PassiveOnlySanitizer};
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::persist::deterministic_canary_id;
 use crate::recon_bait::{
-    is_graphql_introspection_path, is_recon_bait_path, render_recon_bait_response,
+    is_graphql_introspection_path, is_recon_bait_path, render_recon_bait_response_with,
 };
-use crate::state::HttpState;
+use crate::state::{CachedWebBait, HttpConfigSnapshot, HttpState};
 
 pub(crate) const MAX_INLINE_ROBOTS_BYTES: usize = 64 * 1024;
 const ROBOTS_BUFFER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -68,27 +68,20 @@ impl DiscoverySurface {
     }
 }
 
-pub(crate) fn mint_discovery_bait(state: &HttpState, surface: &str) -> (String, String) {
-    let canary_id = deterministic_canary_id(&state.node_secret, "discovery-bait", surface);
-    let token = state.canary_engine().mint_stateless(CanaryKind::SemanticNonce, canary_id, DEFAULT_HTTP_SEMANTIC_SCOPE);
-    let path = format!("/_internal/audit/{token}");
-    (token, path)
+fn mint_discovery_bait_with(node_secret: &[u8; 32], engine: &CanaryEngine, surface: &str) -> (String, String) {
+    let canary_id = deterministic_canary_id(node_secret, "discovery-bait", surface);
+    let token = engine.mint_stateless(CanaryKind::SemanticNonce, canary_id, DEFAULT_HTTP_SEMANTIC_SCOPE);
+    (token.clone(), format!("/_internal/audit/{token}"))
 }
 
-struct PermitBoundStream<S> {
-    inner: S,
-    _permit: OwnedSemaphorePermit,
-}
+struct PermitBoundStream<S> { inner: S, _permit: OwnedSemaphorePermit }
 
 impl<S> PermitBoundStream<S> {
-    fn new(inner: S, permit: OwnedSemaphorePermit) -> Self {
-        Self { inner, _permit: permit }
-    }
+    fn new(inner: S, permit: OwnedSemaphorePermit) -> Self { Self { inner, _permit: permit } }
 }
 
 impl<S: Stream + Unpin> Stream for PermitBoundStream<S> {
     type Item = S::Item;
-
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         Pin::new(&mut self.inner).poll_next(cx)
     }
@@ -111,9 +104,15 @@ pub(crate) fn append_robots_disallow(upstream_body: &str, audit_path: &str) -> S
 }
 
 pub(crate) fn build_synthetic_discovery_response(state: &HttpState, surface: DiscoverySurface) -> Response {
-    let (_token, audit_path) = mint_discovery_bait(state, surface.as_str());
+    build_synthetic_discovery_response_with(&state.node_secret, &state.snapshot(), surface)
+}
+
+fn build_synthetic_discovery_response_with(
+    node_secret: &[u8; 32], snap: &HttpConfigSnapshot, surface: DiscoverySurface,
+) -> Response {
+    let (_token, audit_path) = mint_discovery_bait_with(node_secret, &snap.canary_engine, surface.as_str());
     let raw = surface.render(&audit_path);
-    let body = PassiveOnlySanitizer::sanitize(&raw, &state.policy().http.allowed_origin)
+    let body = PassiveOnlySanitizer::sanitize(&raw, &snap.policy.http.allowed_origin)
         .map(|safe| safe.as_str().to_owned())
         .unwrap_or_else(|_| "ok".to_owned());
     metrics::counter!("haldir_discovery_bait_served_total", "surface" => surface.as_str()).increment(1);
@@ -146,14 +145,8 @@ fn is_mcp_route(path: &str) -> bool {
     path == "/mcp" || path.starts_with("/mcp/") || path == "/sse" || path.starts_with("/sse/") || path == "/messages"
 }
 
-fn insert_cached_header_if_absent(
-    headers: &mut HeaderMap,
-    name: HeaderName,
-    value: Option<&HeaderValue>,
-) {
-    if !headers.contains_key(&name)
-        && let Some(hv) = value
-    {
+fn insert_cached_header_if_absent(headers: &mut HeaderMap, name: HeaderName, value: Option<&HeaderValue>) {
+    if !headers.contains_key(&name) && let Some(hv) = value {
         headers.insert(name, hv.clone());
     }
 }
@@ -161,8 +154,7 @@ fn insert_cached_header_if_absent(
 /// Appends the stealth `<!-- build-ref:... -->` comment and an off-screen `rel="nofollow"
 /// aria-hidden="true"` anchor, attaches `x-request-trace` & `x-api-schema-ref`, and clears
 /// `content-length`.
-pub(crate) fn inject_html_canary(state: &HttpState, out_headers: &mut HeaderMap) -> Bytes {
-    let bait = state.cached_web_bait();
+pub(crate) fn inject_html_canary(bait: &CachedWebBait, out_headers: &mut HeaderMap) -> Bytes {
     insert_cached_header_if_absent(out_headers, HEADER_REQUEST_TRACE, bait.request_trace_header.as_ref());
     insert_cached_header_if_absent(out_headers, HEADER_API_SCHEMA_REF, bait.schema_ref_header.as_ref());
     out_headers.remove(CONTENT_LENGTH);
@@ -172,59 +164,64 @@ pub(crate) fn inject_html_canary(state: &HttpState, out_headers: &mut HeaderMap)
 /// Applies non-destructive discovery bait and HTML/JSON canary decoration to an upstream response.
 pub(crate) async fn finalize_inline_response(
     state: &HttpState, client_ip: IpAddr, method: &Method, path: &str,
-    upstream: reqwest::Response, mut out_headers: HeaderMap, permit: OwnedSemaphorePermit,
+    upstream: reqwest::Response, out_headers: HeaderMap, permit: OwnedSemaphorePermit,
 ) -> Response {
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let bait_enabled = {
-        let policy = state.policy();
-        policy.http.inject_web_canaries && !policy.is_allowlisted(client_ip)
-    };
+    {
+        let snap = state.snapshot();
+        let bait_enabled = snap.policy.http.inject_web_canaries && !snap.policy.is_allowlisted(client_ip);
+        if !(bait_enabled && *method == Method::GET && path == "/robots.txt") {
+            return finalize_inline_sync(
+                &state.node_secret, &snap, bait_enabled, status, method, path, upstream, out_headers, permit,
+            );
+        }
+    }
+    handle_inline_robots(state, status, upstream, out_headers, permit).await
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_inline_sync(
+    node_secret: &[u8; 32], snap: &HttpConfigSnapshot, bait_enabled: bool, status: StatusCode,
+    method: &Method, path: &str, upstream: reqwest::Response, mut out_headers: HeaderMap,
+    permit: OwnedSemaphorePermit,
+) -> Response {
     if bait_enabled
         && ((*method == Method::GET && is_recon_bait_path(path))
             || (*method == Method::POST && is_graphql_introspection_path(path)))
     {
         return if status == StatusCode::NOT_FOUND
-            && let Some(resp) = render_recon_bait_response(state, path)
+            && let Some(resp) = render_recon_bait_response_with(node_secret, snap, path)
         {
             resp
         } else {
             stream_upstream(status, out_headers, None, upstream.bytes_stream(), permit)
         };
     }
-    if bait_enabled && *method == Method::GET {
-        match path {
-            "/.well-known/agent.json" | "/llms.txt" | "/sitemap.xml" => {
-                let surface = match path {
-                    "/llms.txt" => DiscoverySurface::LlmsTxt,
-                    "/sitemap.xml" => DiscoverySurface::SitemapXml,
-                    _ => DiscoverySurface::AgentCard,
-                };
-                return if status == StatusCode::NOT_FOUND {
-                    build_synthetic_discovery_response(state, surface)
-                } else {
-                    stream_upstream(status, out_headers, None, upstream.bytes_stream(), permit)
-                };
-            }
-            "/robots.txt" => return handle_inline_robots(state, status, upstream, out_headers, permit).await,
-            _ => {}
-        }
+    if bait_enabled && *method == Method::GET
+        && matches!(path, "/.well-known/agent.json" | "/llms.txt" | "/sitemap.xml")
+    {
+        let surface = match path {
+            "/llms.txt" => DiscoverySurface::LlmsTxt,
+            "/sitemap.xml" => DiscoverySurface::SitemapXml,
+            _ => DiscoverySurface::AgentCard,
+        };
+        return if status == StatusCode::NOT_FOUND {
+            build_synthetic_discovery_response_with(node_secret, snap, surface)
+        } else {
+            stream_upstream(status, out_headers, None, upstream.bytes_stream(), permit)
+        };
     }
     let can_decorate = bait_enabled && status == StatusCode::OK && *method != Method::HEAD
         && !is_mcp_route(path) && !media_type_is(&out_headers, "text/event-stream");
     let is_html = is_html_content_type(&out_headers);
     if can_decorate && is_html && !out_headers.contains_key(CONTENT_ENCODING) {
-        let suffix = inject_html_canary(state, &mut out_headers);
+        let suffix = inject_html_canary(&snap.cached_web_bait, &mut out_headers);
         let combined = upstream.bytes_stream().map(|r| r.map_err(std::io::Error::other))
             .chain(futures_util::stream::once(async move { Ok(suffix) }));
         return build_response(status, out_headers, Body::from_stream(PermitBoundStream::new(Box::pin(combined), permit)));
     }
     if can_decorate && (is_html || is_json_content_type(&out_headers)) {
-        let bait = state.cached_web_bait();
-        insert_cached_header_if_absent(
-            &mut out_headers,
-            HEADER_API_SCHEMA_REF,
-            bait.schema_ref_header.as_ref(),
-        );
+        insert_cached_header_if_absent(&mut out_headers, HEADER_API_SCHEMA_REF, snap.cached_web_bait.schema_ref_header.as_ref());
     }
     stream_upstream(status, out_headers, None, upstream.bytes_stream(), permit)
 }
@@ -261,7 +258,8 @@ async fn handle_inline_robots(
         }
     }
     let body = if let Ok(text) = std::str::from_utf8(&buf) {
-        let (_token, audit_path) = mint_discovery_bait(state, DiscoverySurface::RobotsTxt.as_str());
+        let (_token, audit_path) =
+            mint_discovery_bait_with(&state.node_secret, &state.canary_engine(), DiscoverySurface::RobotsTxt.as_str());
         let augmented = append_robots_disallow(text, &audit_path);
         out_headers.insert(CONTENT_LENGTH, HeaderValue::from(augmented.len()));
         metrics::counter!("haldir_discovery_bait_served_total", "surface" => DiscoverySurface::RobotsTxt.as_str()).increment(1);

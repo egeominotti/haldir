@@ -610,3 +610,72 @@ async fn test_http_error_echoing_api_key_straddling_preview_limit_is_redacted() 
         other => panic!("expected HttpStatus, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn test_api_key_trimmed_header_validated_and_scrubbed_from_transport_errors() {
+    let state = MockServerState::default();
+    *state.response_content.lock().await = json!({
+        "stdout": "trimmed-ok\n",
+        "stderr": "",
+        "exit_code": 0,
+        "vfs_deltas": []
+    })
+    .to_string();
+    let endpoint = spawn_server(state.clone()).await;
+
+    // 1. Leading/trailing whitespace & newline on api_key is trimmed before building Authorization header.
+    let mut cfg = base_config(endpoint.clone());
+    cfg.tier1 = Some(
+        TierEndpointConfig::new(endpoint.clone(), "qwen2.5-coder:7b")
+            .with_api_key("  trimmed-llm-secret-777 \n ")
+            .with_timeout(Duration::from_millis(1500)),
+    );
+    let client = OpenAiCompatLlm::new(cfg).expect("build trimmed client");
+    let resp = client
+        .simulate_shell(sample_shell_req(LlmTier::Tier1Local, "id"))
+        .await
+        .expect("trimmed key request succeeds");
+    assert_eq!(resp.stdout.as_str(), "trimmed-ok\n");
+    let auths = state.captured_auth.lock().await;
+    assert_eq!(auths[0].as_deref(), Some("Bearer trimmed-llm-secret-777"));
+
+    // 2. Invalid HTTP header bytes in api_key fail closed at client construction time.
+    let mut bad_cfg = base_config(endpoint);
+    bad_cfg.tier1 = Some(
+        TierEndpointConfig::new("http://127.0.0.1:11434", "qwen2.5-coder:7b")
+            .with_api_key("bad\r\nheader-key"),
+    );
+    assert!(
+        matches!(OpenAiCompatLlm::new(bad_cfg), Err(LlmError::InvalidConfig(_))),
+        "invalid header bytes in api_key must fail closed at build time"
+    );
+
+    // 3. Real transport errors scrub api_key from the returned error string.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ephemeral");
+    let closed_port = closed_listener.local_addr().expect("addr").port();
+    drop(closed_listener);
+
+    let secret = "secret-transport-scrub-token-999";
+    let closed_url = format!("http://127.0.0.1:{closed_port}/{secret}/chat/completions");
+    let scrub_client = OpenAiCompatLlm::new(LlmBackendConfig {
+        tier1: Some(
+            TierEndpointConfig::new(closed_url, "qwen2.5-coder:7b")
+                .with_api_key(secret)
+                .with_timeout(Duration::from_millis(1500)),
+        ),
+        ..LlmBackendConfig::default()
+    })
+    .expect("build scrub client");
+
+    let err = scrub_client
+        .simulate_shell(sample_shell_req(LlmTier::Tier1Local, "whoami"))
+        .await
+        .expect_err("closed loopback port must return transport error");
+    match err {
+        LlmError::Transport(msg) => {
+            assert!(!msg.contains(secret), "transport error leaked api_key: {msg}");
+            assert!(msg.contains("[REDACTED]"), "expected redaction marker in transport error: {msg}");
+        }
+        other => panic!("expected LlmError::Transport, got {other:?}"),
+    }
+}

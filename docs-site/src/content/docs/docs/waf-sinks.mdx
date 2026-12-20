@@ -1,6 +1,6 @@
 ---
 title: WAF Bridge & Sinks
-description: Turn Coraza, ModSecurity and Cloudflare WAF alerts into tarpits or drops, add exploit traps, and enforce with XDP, nftables, Tetragon and outbox sinks.
+description: Turn Coraza, ModSecurity and Cloudflare WAF alerts into tarpits or drops, enable 10-class SIMD exploit traps, enforce with 1-click XDP/Tetragon/sinks, and stream flat NDJSON SIEM logs.
 head:
   - tag: title
     content: 'Haldir WAF bridge, exploit traps, XDP and ban sinks'
@@ -95,7 +95,7 @@ Enable `http.exploit_traps` to serve canary-seeded passive decoys to unambiguous
 exploit_traps = true
 ```
 
-Scans the request URI plus `User-Agent`, `Referer`, `Authorization`, `Cookie`, `Origin`, `Accept-Language`, `X-Api-Version`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Original-URL`, and `X-Requested-With`, over at most 8,192 bytes and 3 percent-decoding passes (`haldir_exploit_traps_total{kind}`).
+Runs a single-pass `aho-corasick` AVX2/NEON `Teddy` SIMD prefilter (`51` patterns `<= 64`, `0` heap allocations via stack `[u8; 512]` normalization, `417.8 ns/op` clean latency) across the request URI plus `User-Agent`, `Referer`, `Authorization`, `Cookie`, `Origin`, `Accept-Language`, `X-Api-Version`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Original-URL`, and `X-Requested-With`, over an `8,192`-byte window and 3 percent-decoding passes (`haldir_exploit_traps_total{kind}`).
 
 | Metric `kind` | Probe Family | Passive `200 OK` Decoy |
 | --- | --- | --- |
@@ -103,12 +103,12 @@ Scans the request URI plus `User-Agent`, `Referer`, `Authorization`, `Cookie`, `
 | `log4shell_jndi` | `${jndi:ldap\|ldaps\|rmi\|dns\|iiop\|http\|https\|corba\|nis://`, nested-lookup obfuscations such as `${${lower:j}ndi:` | `text/plain` staging environment variables |
 | `shellshock` | `() { :;};`, `() { :; };` | `text/plain` staging environment variables |
 | `php_wrapper` | `php://filter`, `php://input`, `expect://`, `data://text/plain;base64,` | `text/plain` staging environment variables |
-| `structural_sqli` | `pg_sleep(`, `waitfor delay`, `extractvalue(`, `updatexml(`, `benchmark(`, `load_file(`, `into outfile`, `and\|or\|select sleep(`, or `UNION SELECT` + catalog markers | JSON service-account query rows |
+| `structural_sqli` | `pg_sleep(`, `waitfor delay`, `extractvalue(`, `updatexml(`, `benchmark(`, `load_file(`, `into outfile`, `and\|or\|select sleep(`, `wp_users`, or `UNION SELECT` + catalog markers | JSON service-account query rows |
 | `command_injection_gadget` | `Runtime.getRuntime().exec`, `__import__('os').system`, `eval($_POST`, `shell_exec(`, `passthru(`, `subprocess.Popen(`, `T(java.lang.Runtime)` | `text/plain` staging environment variables |
 | `path_traversal_lfi` | `../etc/passwd`, `/etc/passwd`, `/etc/shadow`, `/proc/self/environ`, `..\windows\win.ini`, `../wp-config.php` | `text/plain` staging configuration file |
 | `ssti_template` | `{{7*7}}`, `${7*7}`, `#{7*7}`, `{{''.__class__`, `{{config.items()}}`, `freemarker.template.utility.Execute` | `text/plain` staging environment variables |
 | `xxe_entity` | `<!ENTITY`, `SYSTEM "file://` | `text/plain` staging environment variables |
-| `webshell_probe` | Known webshell and secret-file paths, for example `/alfa.php`, `/.git/config`, `/.aws/credentials`, `/actuator/env`, `/_ignition/execute-solution` | `text/plain` staging configuration file |
+| `webshell_probe` | Known webshell and secret/framework paths: `/alfa.php`, `/.git/config`, `/.aws/credentials`, Spring Actuator (`/actuator/env`, `heapdump`, `jolokia`), Laravel Ignition (`/_ignition/execute-solution`, `laravel.log`, `phpunit`), ASP.NET (`/elmah.axd`, `/web.config`), Rails (`/rails/info/properties`) | `text/plain` staging configuration file |
 
 Every decoy passes `PassiveOnlySanitizer::sanitize` and embeds a registered `AKIA` keypair plus a stateless `BearerToken`. Cross-IP AWS SigV4 replays of harvested `AKIA` keys return `403` and emit `RevokeCredential`.
 
@@ -122,9 +122,9 @@ Drop confirmed scanners in Linux kernel XDP and isolate Kubernetes pods via Cili
 
 | Layer | Mechanism | Safety Guarantee |
 | --- | --- | --- |
-| Linux XDP (`aya-ebpf`) | Pinned BTF maps at `/sys/fs/bpf/haldir` (`ALLOWLIST_V4`/`ALLOWLIST_V6` `LpmTrie`, `BLOCKLIST_V4`/`BLOCKLIST_V6` `HashMap`) | Kernel `LpmTrie` allowlists (including mirrored `::ffff:a.b.c.d/(96+p)`) always beat blocklists |
+| Linux XDP (`aya-ebpf`) | 1-click integrated XDP loader (`ebpf_program_path` + `ebpf_interface`, `DRV_MODE` with automatic `SKB_MODE` fallback; `haldir-ebpf.o` bundled in GitHub Releases + `SHA256SUMS` + Sigstore) pinning BTF maps at `/sys/fs/bpf/haldir` (`ALLOWLIST_V4`/`ALLOWLIST_V6` `LpmTrie`, `BLOCKLIST_V4`/`BLOCKLIST_V6` `HashMap`) | Kernel `LpmTrie` allowlists (including mirrored `::ffff:a.b.c.d/(96+p)`) always beat blocklists |
 | OS Firewall | `enforce.firewall_backend = "nftables" \| "pf"` with `firewall_dry_run` | Allowlist CIDRs never dropped |
-| Cilium Tetragon | `haldir-tetragon` tails JSONL (`json_log_path`) or streams gRPC (`grpc_endpoint`) | Matches `canary_path_prefixes` / `sigkill_policies` and emits `IsolateWorkload`, or `DropIp` when a `sigkill_policies` socket event carries a remote peer IP |
+| Cilium Tetragon | `haldir-tetragon` streams `unix:///var/run/tetragon/tetragon.sock` (or TCP) gRPC, tails JSONL (`json_log_path`), and ingests `process_lsm` kernel enforcement events | Matches `canary_path_prefixes` / `sigkill_policies` with `(binary, pid, uid)` context and emits `IsolateWorkload` or `DropIp` |
 
 ```toml title="haldir.toml"
 [enforce]
@@ -133,12 +133,12 @@ firewall_dry_run = true
 ebpf_enabled = false            # Linux + --features ebpf
 ebpf_pin_path = "/sys/fs/bpf/haldir"
 # ebpf_interface = "eth0"
-# ebpf_program_path = "/path/to/haldir-ebpf.o"   # set with ebpf_interface to load and attach; without it Haldir only opens maps already pinned
+# ebpf_program_path = "/usr/local/share/haldir/haldir-ebpf.o"  # 1-click DRV_MODE -> SKB_MODE loader; omit to open pre-pinned maps only
 
 [tetragon]
 enabled = false
+# grpc_endpoint = "unix:///var/run/tetragon/tetragon.sock"     # or "http://127.0.0.1:54321"
 # json_log_path = "/var/run/cilium/tetragon/tetragon.log"
-# grpc_endpoint = "http://127.0.0.1:54321"
 canary_path_prefixes = ["/etc/haldir-canary"]
 sigkill_policies = ["haldir-canary-sigkill"]
 ```
@@ -173,12 +173,13 @@ crowdsec_api_key_env = "HALDIR_CROWDSEC_API_KEY"
 ```
   </TabItem>
   <TabItem label="Alerts & SIEM">
-Formats alerts for Slack, Discord, or OCSF v1.1 Detection Finding (`class_uid: 2004`), plus dual-signed SIEM webhooks (`X-Haldir-Signature-256`, `Idempotency-Key`, and NIST FIPS 204 `X-Haldir-Signature-ML-DSA-65`).
+Formats alerts for Slack, Discord, or OCSF v1.1 Detection Finding (`class_uid: 2004`), plus dual-signed SIEM webhooks (`X-Haldir-Signature-256`, `Idempotency-Key`, and NIST FIPS 204 `X-Haldir-Signature-ML-DSA-65`). Use `alert_webhook_url_env` and `alert_auth_header_env` (Splunk HEC, Datadog, Elastic) to keep secrets out of TOML.
 
 ```toml title="haldir.toml"
 [enforce]
-alert_webhook_url = "https://hooks.example.com/services/CHANGE_ME"
-alert_format = "ocsf"           # "slack" | "discord" | "ocsf"
+alert_webhook_url_env = "HALDIR_ALERT_WEBHOOK_URL"
+# alert_auth_header_env = "HALDIR_ALERT_AUTH_HEADER"   # optional Authorization header (Splunk HEC / Datadog / Elastic)
+alert_format = "ocsf"                                  # "slack" | "discord" | "ocsf"
 
 webhook_url = "https://siem.example.com/haldir/webhook"
 webhook_secret_env = "HALDIR_WEBHOOK_SECRET"
@@ -189,3 +190,20 @@ outbox_max_backoff_ms = 60000
 ```
   </TabItem>
 </Tabs>
+
+<span id="siem-logging" />
+
+## Enterprise SIEM Logging & Rotation
+
+`haldir` emits flat top-level NDJSON (`flatten_event`, zero Rust `Debug` dumps) directly to stdout and `audit.jsonl`, with zero ASCII banner corruption in `json` or non-TTY mode so Vector, Fluent Bit, Filebeat, Promtail, and `journald` parse every line cleanly.
+
+- **Queryable top-level fields:** `event_kind`, `client_ip`, `session_fp`, `actor_class`, `containment`, `action_kind`, `decision`, `reason`.
+- **Built-in `0600` rotation:** `audit.jsonl` rotates automatically by size under `[observability]` without external `logrotate`.
+
+```toml title="haldir.toml"
+[observability]
+log_format = "json"                              # "json" (flat NDJSON, no banner) | "pretty"
+audit_jsonl_path = "/var/lib/haldir/audit.jsonl" # mode 0600
+audit_max_bytes = 52428800                       # default 50 MiB
+audit_max_backups = 5                            # default 5 rotated files
+```

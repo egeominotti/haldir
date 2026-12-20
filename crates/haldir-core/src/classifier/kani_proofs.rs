@@ -64,6 +64,7 @@ fn symbolic_inline_policy(allow_net: Ipv4Net) -> HaldirConfig {
             upstream_url: None,
             proxy_protocol_v2: false,
             inline_proxy_permits: 1,
+            max_connections_per_ip: 64,
             tarpit_permits: 1,
             tarpit_max_body_bytes: 1,
             tarpit_idle_timeout_secs: 1,
@@ -138,6 +139,8 @@ fn symbolic_inline_policy(allow_net: Ipv4Net) -> HaldirConfig {
             log_level: String::new(),
             metrics_enabled: false,
             audit_jsonl_path: None,
+            audit_max_bytes: 50 * 1024 * 1024,
+            audit_max_backups: 5,
         },
     }
 }

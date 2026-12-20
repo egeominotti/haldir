@@ -109,6 +109,16 @@ pub(super) fn op_prune_expired(
         stmt.execute([cutoff])? as u64
     };
 
+    let actors_deleted = {
+        let mut stmt = tx.prepare_cached(
+            "DELETE FROM actors
+             WHERE updated_at_ms <= ?1
+               AND (expires_at_ms = 0 OR expires_at_ms <= ?1)
+               AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.actor_key = actors.actor_key)",
+        )?;
+        stmt.execute([cutoff])? as u64
+    };
+
     let outbox_deleted = {
         let mut stmt = tx.prepare_cached(
             "DELETE FROM enforcement_outbox
@@ -139,6 +149,7 @@ pub(super) fn op_prune_expired(
         outbox_deleted,
         audit_events_deleted,
         sessions_deleted,
+        actors_deleted,
         vfs_overlays_deleted,
         canary_trips_deleted,
     })

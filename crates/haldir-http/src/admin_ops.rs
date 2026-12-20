@@ -2,18 +2,19 @@ use std::net::IpAddr;
 
 use axum::Json;
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::{Extension, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use haldir_core::canonical_ip;
-use haldir_enforce::{HEADER_SIGNATURE_256, verify_hmac_sha256_header};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::warn;
 
+use crate::admin_guard::{has_json_content_type, verify_admin_read_auth, verify_signed_post_hmac};
+use crate::http_guards::{body_read_error_response, read_bounded_body};
 use crate::ingest::handle_ingest_canary_trip;
 use crate::persist::now_unix_ms;
 use crate::state::{HttpState, PeerInfo};
@@ -65,7 +66,16 @@ pub(crate) async fn handle_readyz() -> Response {
 }
 
 /// Lists all currently active in-memory bans (`GET /_haldir/admin/bans`, control-plane only).
-pub(crate) async fn handle_admin_bans(State(state): State<HttpState>) -> Response {
+pub(crate) async fn handle_admin_bans(
+    State(state): State<HttpState>,
+    peer_ext: Option<Extension<PeerInfo>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) =
+        verify_admin_read_auth(&state, peer_ext.as_ref(), &headers, "/_haldir/admin/bans")
+    {
+        return resp;
+    }
     let active = state.ban_table.list_active(now_unix_ms());
     let bans: Vec<Value> = active
         .into_iter()
@@ -94,25 +104,35 @@ pub(crate) async fn handle_admin_unban(
     State(state): State<HttpState>,
     peer_ext: Option<Extension<PeerInfo>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
-    if body.len() > MAX_ADMIN_BODY_BYTES {
-        return (StatusCode::PAYLOAD_TOO_LARGE, "admin request body too large").into_response();
+    if !has_json_content_type(&headers) {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "content-type must be application/json",
+        )
+            .into_response();
     }
+    let body = match read_bounded_body(body, MAX_ADMIN_BODY_BYTES, state.body_read_timeout).await {
+        Ok(bytes) => bytes,
+        Err(status) => return body_read_error_response(status),
+    };
 
     {
         let secret_guard = state.ingest_secret();
         if let Some(secret) = secret_guard.as_deref() {
-            let sig = headers
-                .get(HEADER_SIGNATURE_256)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            if !verify_hmac_sha256_header(secret, &body, sig) {
-                metrics::counter!("haldir_ingest_auth_failed_total").increment(1);
-                return (StatusCode::UNAUTHORIZED, "invalid webhook signature").into_response();
+            if let Err(resp) = verify_signed_post_hmac(
+                secret,
+                &headers,
+                "POST",
+                "/_haldir/admin/unban",
+                &body,
+            ) {
+                return resp;
             }
         } else {
-            let is_loopback = peer_ext.is_some_and(|ext| ext.0.tcp_peer.is_loopback());
+            let is_loopback =
+                peer_ext.is_some_and(|ext| canonical_ip(ext.0.tcp_peer).is_loopback());
             if !is_loopback {
                 return (
                     StatusCode::UNAUTHORIZED,
@@ -132,9 +152,17 @@ pub(crate) async fn handle_admin_unban(
     };
     let ip = canonical_ip(payload.ip);
 
+    // Clear live in-memory state FIRST so live traffic is immediately unblocked and any
+    // BanTable unban tombstone is recorded before async SQLite deletion / detached persist tasks.
+    let mut memory_removed = clear_ip_memory_state(&state, ip);
+
     let storage_removed = match &state.store {
         Some(store) => match store.unban_ip_async(ip).await {
-            Ok(removed) => removed,
+            Ok(removed) => {
+                // Sweep any in-flight actor/ban entries that raced across the SQLite await.
+                memory_removed = memory_removed.saturating_add(clear_ip_memory_state(&state, ip));
+                removed
+            }
             Err(err) => {
                 warn!(error = %err, %ip, "failed to unban IP in SQLite");
                 return (StatusCode::INTERNAL_SERVER_ERROR, "failed to persist unban")
@@ -144,15 +172,10 @@ pub(crate) async fn handle_admin_unban(
         None => 0,
     };
 
-    let memory_removed = state.ban_table.unban_ip(ip);
-    {
-        let mut guard = state.actors.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|key, _| key.ip() != Some(ip));
-    }
-
     warn!(
         target: "haldir::audit",
-        %ip,
+        event_kind = "admin_unban",
+        client_ip = %ip,
         memory_removed,
         storage_removed,
         "haldir admin unban applied"
@@ -172,7 +195,19 @@ pub(crate) async fn handle_admin_unban(
 
 /// Returns the live deterministic web-bait snippet (`GET /_haldir/admin/bait-snippet`,
 /// control-plane only) for reverse-proxy header injection or HTML template embedding.
-pub(crate) async fn handle_admin_bait_snippet(State(state): State<HttpState>) -> Response {
+pub(crate) async fn handle_admin_bait_snippet(
+    State(state): State<HttpState>,
+    peer_ext: Option<Extension<PeerInfo>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = verify_admin_read_auth(
+        &state,
+        peer_ext.as_ref(),
+        &headers,
+        "/_haldir/admin/bait-snippet",
+    ) {
+        return resp;
+    }
     let bait = state.cached_web_bait();
     (
         StatusCode::OK,
@@ -185,4 +220,11 @@ pub(crate) async fn handle_admin_bait_snippet(State(state): State<HttpState>) ->
         })),
     )
         .into_response()
+}
+
+fn clear_ip_memory_state(state: &HttpState, ip: IpAddr) -> usize {
+    // Strictly acyclic lock order matching `persist.rs`: `actors -> BanTable::write_mu`.
+    let mut guard = state.actors.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|key, _| key.ip() != Some(ip));
+    state.ban_table.unban_ip(ip)
 }

@@ -1,9 +1,10 @@
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use haldir_core::{CanaryEngine, DeploymentMode, HaldirConfig};
+use haldir_core::{CanaryEngine, DeploymentMode, HaldirConfig, LogFormat};
 use haldir_enforce::{BackoffConfig, BanTable, Enforcer, OutboxWorker};
 use haldir_http::{
     HaldirHttpServer, HttpDeps, HttpReloadHandle, HttpServerConfig, register_standalone_env_canary,
@@ -54,7 +55,7 @@ pub struct HaldirRuntime {
     pub(crate) http_reload: Option<HttpReloadHandle>,
     pub(crate) current_policy: Mutex<HaldirConfig>,
     config_path: Option<PathBuf>,
-    final_enforcers: Vec<Arc<dyn Enforcer>>,
+    pub(crate) final_enforcers: Vec<Arc<dyn Enforcer>>,
     backoff_cfg: BackoffConfig,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
@@ -69,7 +70,10 @@ impl HaldirRuntime {
     ) -> Result<Self, CliError> {
         cfg.validate()
             .map_err(|err| CliError::Config(err.to_string()))?;
-        print_banner(opts.quiet);
+        let suppress_banner = opts.quiet
+            || cfg.observability.log_format == LogFormat::Json
+            || !std::io::stdout().is_terminal();
+        print_banner(suppress_banner);
 
         let store = SqliteStore::open_with_busy_timeout(
             Path::new(&cfg.storage.sqlite_path),
@@ -185,9 +189,13 @@ impl HaldirRuntime {
         spawn_tetragon_ingestors(&cfg, &ban_table, &store, &shutdown_rx, &mut tasks);
 
         info!(
-            mode = ?cfg.mode, shadow_mode = cfg.shadow_mode,
+            mode = cfg.mode.as_str(),
+            shadow_mode = cfg.shadow_mode,
             rehydrated_enforcements = rehydrated_count,
-            ?http_addr, ?admin_addr, ?check_addr, ?ssh_addr,
+            http_addr = http_addr.map(tracing::field::display),
+            admin_addr = admin_addr.map(tracing::field::display),
+            check_addr = check_addr.map(tracing::field::display),
+            ssh_addr = ssh_addr.map(tracing::field::display),
             "haldir runtime started"
         );
 
@@ -246,10 +254,11 @@ impl HaldirRuntime {
         let _ = self.shutdown_tx.send(true);
         let mut tasks = self.tasks;
         let joined = tokio::time::timeout(SHUTDOWN_DEADLINE, async {
-            for task in &mut tasks {
+            while let Some(task) = tasks.last_mut() {
                 if let Err(err) = task.await {
                     warn!(error = %err, "background runtime task failed during shutdown");
                 }
+                tasks.pop();
             }
         })
         .await;
@@ -258,6 +267,12 @@ impl HaldirRuntime {
             for task in &tasks {
                 task.abort();
             }
+            let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                for task in tasks {
+                    let _ = task.await;
+                }
+            })
+            .await;
         }
         let drain_worker = OutboxWorker::new(
             self.store.clone(),

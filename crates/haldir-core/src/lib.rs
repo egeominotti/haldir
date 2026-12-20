@@ -23,8 +23,8 @@ pub use canary::{
     RegisteredCanary,
 };
 pub use canonical::{
-    CanonicalError, CanonicalPath, MAX_DECODE_PASSES, MAX_PATH_BYTES, normalize_path,
-    normalize_path_cow,
+    CanonicalError, CanonicalPath, MAX_DECODE_PASSES, MAX_PATH_BYTES, contains_encoded_or_raw_null,
+    normalize_path, normalize_path_cow,
 };
 pub use classifier::{
     ActorClass, ActorState, ContainmentState, CoreEffect, Observation, VirtualTimestamp, evaluate,
@@ -34,7 +34,7 @@ pub use enforcement::{
 };
 pub use exploit_traps::{
     ALL_EXPLOIT_TRAP_KINDS, ExploitDecoyResponse, ExploitTrapKind, detect_exploit_with_source,
-    detect_high_confidence_exploit, render_exploit_decoy,
+    detect_exploit_with_source_iter, detect_high_confidence_exploit, render_exploit_decoy,
 };
 pub use mcp_trap::{
     MCP_BAIT_TOOL_NAMES, MCP_DECOY_PROMPTS, MCP_DECOY_RESOURCES, McpCanaryMaterial,
@@ -54,6 +54,7 @@ pub use tarpit::{
     SafeDeceptionPayload, SanitizerViolation, TarpitResponse,
 };
 pub use vfs::{
-    BuiltinResult, MAX_VFS_FILE_BYTES, MAX_VFS_INODES, MAX_VFS_OVERLAY_BYTES, MAX_VFS_PATH_DEPTH,
-    ShellOutput, VfsDelta, VfsQuotaError, VirtualFs, validate_overlay_write,
+    BuiltinResult, MAX_CHAIN_SEGMENTS, MAX_SHELL_OUTPUT_BYTES, MAX_VFS_FILE_BYTES, MAX_VFS_INODES,
+    MAX_VFS_OVERLAY_BYTES, MAX_VFS_PATH_DEPTH, ShellOutput, VfsDelta, VfsQuotaError, VirtualFs,
+    validate_overlay_write,
 };

@@ -1,10 +1,12 @@
 use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use serde_json::Value;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::EnforceError;
 use crate::sinks::{read_redacted_error_preview_multi, sanitize_secrets};
+
+const MAX_LOGIN_RESPONSE_BYTES: usize = 16 * 1024;
 
 pub(super) enum CrowdSecAuth {
     ApiKey {
@@ -16,6 +18,7 @@ pub(super) enum CrowdSecAuth {
         machine_id: String,
         password: String,
         token: RwLock<Option<String>>,
+        refresh_mu: Mutex<()>,
     },
 }
 
@@ -40,6 +43,7 @@ impl CrowdSecAuth {
                 machine_id: machine_id.to_owned(),
                 password: password.to_owned(),
                 token: RwLock::new(None),
+                refresh_mu: Mutex::new(()),
             })
         } else {
             let mut header = HeaderValue::from_str(&api_key).map_err(|_| {
@@ -93,20 +97,32 @@ impl CrowdSecAuth {
                 machine_id,
                 password,
                 token,
+                refresh_mu,
             } => {
                 let cached_jwt = { token.read().await.clone() };
                 let mut jwt = match cached_jwt {
                     Some(cached) => cached,
                     None => {
-                        fetch_watcher_token(client, login_url, machine_id, password, token).await?
+                        refresh_watcher_token(
+                            client, login_url, machine_id, password, token, refresh_mu, None,
+                        )
+                        .await?
                     }
                 };
 
                 let mut resp =
                     post_alert_bearer(client, alerts_url, body.clone(), &jwt, password).await?;
                 if resp.status() == StatusCode::UNAUTHORIZED {
-                    jwt =
-                        fetch_watcher_token(client, login_url, machine_id, password, token).await?;
+                    jwt = refresh_watcher_token(
+                        client,
+                        login_url,
+                        machine_id,
+                        password,
+                        token,
+                        refresh_mu,
+                        Some(&jwt),
+                    )
+                    .await?;
                     resp = post_alert_bearer(client, alerts_url, body, &jwt, password).await?;
                 }
 
@@ -122,6 +138,24 @@ impl CrowdSecAuth {
             }
         }
     }
+}
+
+async fn refresh_watcher_token(
+    client: &reqwest::Client,
+    login_url: &str,
+    machine_id: &str,
+    password: &str,
+    token_cache: &RwLock<Option<String>>,
+    refresh_mu: &Mutex<()>,
+    stale_token: Option<&str>,
+) -> Result<String, EnforceError> {
+    let _refresh_guard = refresh_mu.lock().await;
+    if let Some(current) = token_cache.read().await.clone()
+        && stale_token != Some(current.as_str())
+    {
+        return Ok(current);
+    }
+    fetch_watcher_token(client, login_url, machine_id, password, token_cache).await
 }
 
 async fn fetch_watcher_token(
@@ -152,10 +186,7 @@ async fn fetch_watcher_token(
         });
     }
 
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|err| EnforceError::Transport(sanitize_secrets(&err.to_string(), &[password])))?;
+    let bytes = read_bounded_login_body(resp, password).await?;
     let parsed: Value = serde_json::from_slice(&bytes)?;
     let jwt = parsed
         .get("token")
@@ -173,6 +204,33 @@ async fn fetch_watcher_token(
 
     *token_cache.write().await = Some(jwt.clone());
     Ok(jwt)
+}
+
+async fn read_bounded_login_body(
+    mut resp: reqwest::Response,
+    password: &str,
+) -> Result<Vec<u8>, EnforceError> {
+    if let Some(content_len) = resp.content_length()
+        && content_len > MAX_LOGIN_RESPONSE_BYTES as u64
+    {
+        return Err(EnforceError::Transport(format!(
+            "crowdsec watcher login response exceeded {MAX_LOGIN_RESPONSE_BYTES} bytes"
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| EnforceError::Transport(sanitize_secrets(&err.to_string(), &[password])))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_LOGIN_RESPONSE_BYTES {
+            return Err(EnforceError::Transport(format!(
+                "crowdsec watcher login response exceeded {MAX_LOGIN_RESPONSE_BYTES} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 async fn post_alert_bearer(

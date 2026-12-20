@@ -20,11 +20,16 @@ pub use types::{
     ShellOutput, VfsDelta, VfsQuotaError, validate_overlay_write,
 };
 
+/// Maximum stdout/stderr bytes produced by any Tier 0 VFS builtin or pipeline stage (64 KiB).
+pub const MAX_SHELL_OUTPUT_BYTES: usize = 64 * 1024;
+/// Maximum chained shell command segments permitted per input line across VFS/SSH shells.
+pub const MAX_CHAIN_SEGMENTS: usize = 16;
+
 use overlay::{
     BaseEntry, EffectiveKind, OverlayEntry, OverlayState, effective_kind, ensure_parent_dirs,
     read_file_in, remove_recursive,
 };
-use parser::{ok_output, tokenize_command};
+use parser::{ok_output, tokenize_command, truncate_utf8_in_place};
 use path::{normalize_vfs_path, path_depth};
 use pipe::split_pipeline;
 use seed::build_ubuntu_base;
@@ -196,12 +201,14 @@ impl VirtualFs {
         }
 
         if parsed.redirect.is_none()
-            && let Some(out) = self.dispatch_pure_builtin(cwd, cmd, args, None)
+            && let Some(mut out) = self.dispatch_pure_builtin(cwd, cmd, args, None)
         {
+            truncate_utf8_in_place(&mut out.stdout, MAX_SHELL_OUTPUT_BYTES);
+            truncate_utf8_in_place(&mut out.stderr, MAX_SHELL_OUTPUT_BYTES);
             return BuiltinResult::Handled(out);
         }
 
-        let out = match cmd.as_str() {
+        let mut out = match cmd.as_str() {
             "cd" => self.cmd_cd(cwd, args),
             "echo" => self.cmd_echo(cwd, args, parsed.redirect.as_ref()),
             "mkdir" => self.cmd_mkdir(cwd, args),
@@ -211,6 +218,8 @@ impl VirtualFs {
             "mv" => self.cmd_mv(cwd, args),
             _ => return BuiltinResult::NeedsLlm,
         };
+        truncate_utf8_in_place(&mut out.stdout, MAX_SHELL_OUTPUT_BYTES);
+        truncate_utf8_in_place(&mut out.stderr, MAX_SHELL_OUTPUT_BYTES);
 
         BuiltinResult::Handled(out)
     }

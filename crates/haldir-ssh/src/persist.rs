@@ -29,6 +29,7 @@ pub(crate) struct SshState {
     pub(crate) router: Arc<Mutex<RouterState>>,
     pub(crate) actors: Arc<Mutex<HashMap<ActorKey, ActorState>>>,
     pub(crate) auth_attempts: Arc<Mutex<HashMap<ActorKey, u32>>>,
+    pub(crate) vfs_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) session_permits: Arc<Semaphore>,
     pub(crate) tarpit_permits: Arc<Semaphore>,
     pub(crate) tarpit_interval: Duration,
@@ -95,6 +96,19 @@ pub(crate) fn actor_session_id(actor_key: &ActorKey) -> String {
     }
 }
 
+pub(crate) fn session_vfs_lock(state: &SshState, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut guard = state.vfs_locks.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(lock) = guard.get(session_id) {
+        return Arc::clone(lock);
+    }
+    if guard.len() >= MAX_TRACKED_ACTORS {
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(session_id.to_owned(), Arc::clone(&lock));
+    lock
+}
+
 pub(crate) fn record_auth_attempt(state: &SshState, actor_key: &ActorKey) -> u32 {
     let mut guard = state.auth_attempts.lock().unwrap_or_else(|e| e.into_inner());
     if guard.len() >= MAX_TRACKED_ACTORS
@@ -128,7 +142,7 @@ pub(crate) async fn evaluate_and_apply(
     trip_meta: Option<CanaryMatch>,
 ) -> Vec<CoreEffect> {
     let now_ms = now_unix_ms();
-    let (next, effects) = {
+    let (next, effects, cmds, audit_opt) = {
         let mut guard = state.actors.lock().unwrap_or_else(|e| e.into_inner());
         let prev = guard
             .get(&actor_key)
@@ -146,28 +160,27 @@ pub(crate) async fn evaluate_and_apply(
             guard.remove(&evict_key);
         }
         guard.insert(actor_key.clone(), next.clone());
-        (next, effects)
+
+        let mut cmds = Vec::new();
+        let mut audit_opt: Option<AuditRecord> = None;
+        for effect in &effects {
+            match effect {
+                CoreEffect::EnqueueEnforcement(cmd) => cmds.push(cmd.clone()),
+                CoreEffect::EmitAudit(audit) => audit_opt = Some(audit.clone()),
+                _ => {}
+            }
+        }
+        if !cmds.is_empty() {
+            // Strictly acyclic lock order: `actors -> BanTable::write_mu`.
+            state.ban_table.apply_batch(&cmds, now_ms);
+        }
+        (next, effects, cmds, audit_opt)
     };
 
     if let Some(store) = state.store.as_ref()
         && let Err(err) = store.upsert_actor_async(&next).await
     {
         warn!(error = %err, "failed to persist SSH actor state to SQLite");
-    }
-
-    let mut cmds = Vec::new();
-    let mut audit_opt: Option<AuditRecord> = None;
-    for effect in &effects {
-        match effect {
-            CoreEffect::EnqueueEnforcement(cmd) => {
-                state.ban_table.apply(cmd, now_ms);
-                cmds.push(cmd.clone());
-            }
-            CoreEffect::EmitAudit(audit) => {
-                audit_opt = Some(audit.clone());
-            }
-            _ => {}
-        }
     }
 
     if let (Some(store), Some(canary), Some(audit)) =

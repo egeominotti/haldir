@@ -1,5 +1,5 @@
-use super::parser::tokenize_command;
-use super::{BuiltinResult, ShellOutput, VirtualFs};
+use super::parser::{push_bounded, tokenize_command, truncate_utf8_in_place};
+use super::{BuiltinResult, MAX_SHELL_OUTPUT_BYTES, ShellOutput, VirtualFs};
 
 pub(super) const MAX_PIPE_STAGES: usize = 4;
 
@@ -102,17 +102,23 @@ impl VirtualFs {
         let mut exit_code = 0;
 
         for (cmd, args) in parsed_stages {
-            let Some(out) = self.dispatch_pure_builtin(cwd, &cmd, &args, prev_stdout.as_deref())
+            let Some(mut out) =
+                self.dispatch_pure_builtin(cwd, &cmd, &args, prev_stdout.as_deref())
             else {
                 return BuiltinResult::NeedsLlm;
             };
-            stderr.push_str(&out.stderr);
+            let _ = push_bounded(&mut stderr, &out.stderr, MAX_SHELL_OUTPUT_BYTES);
+            truncate_utf8_in_place(&mut out.stdout, MAX_SHELL_OUTPUT_BYTES);
             exit_code = out.exit_code;
             prev_stdout = Some(out.stdout);
         }
 
+        let mut stdout = prev_stdout.unwrap_or_default();
+        truncate_utf8_in_place(&mut stdout, MAX_SHELL_OUTPUT_BYTES);
+        truncate_utf8_in_place(&mut stderr, MAX_SHELL_OUTPUT_BYTES);
+
         BuiltinResult::Handled(ShellOutput {
-            stdout: prev_stdout.unwrap_or_default(),
+            stdout,
             stderr,
             exit_code,
         })

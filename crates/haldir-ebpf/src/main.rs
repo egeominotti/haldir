@@ -3,7 +3,7 @@
 
 use aya_ebpf::{
     bindings::xdp_action,
-    btf_maps::{HashMap, LpmTrie, lpm_trie::Key as LpmKey},
+    btf_maps::{LpmTrie, LruHashMap, lpm_trie::Key as LpmKey},
     helpers::bpf_ktime_get_ns,
     macros::{btf_map, xdp},
     programs::XdpContext,
@@ -16,11 +16,11 @@ const MAX_BLOCKLIST_ENTRIES: usize = 262_144;
 const ETH_HLEN: usize = 14;
 const ETH_TYPE_OFFSET: usize = 12;
 const VLAN_HLEN: usize = 4;
-const VLAN_TYPE_OFFSET: usize = ETH_HLEN + 2;
 
 const ETH_P_IP: u16 = 0x0800;
 const ETH_P_IPV6: u16 = 0x86DD;
 const ETH_P_8021Q: u16 = 0x8100;
+const ETH_P_8021AD: u16 = 0x88A8;
 
 const IPV4_MIN_HLEN: usize = 20;
 const IPV4_SRC_OFFSET: usize = 12;
@@ -39,12 +39,13 @@ static ALLOWLIST_V4: LpmTrie<[u8; 4], u8, MAX_ALLOWLIST_ENTRIES> = LpmTrie::new(
 static ALLOWLIST_V6: LpmTrie<Ipv6Key, u8, MAX_ALLOWLIST_ENTRIES> = LpmTrie::new();
 
 /// Blocklisted IPv4 addresses keyed in network byte order (`u32::from_ne_bytes(addr.octets())`).
+/// Uses `BPF_MAP_TYPE_LRU_HASH` so volumetric floods auto-evict stale entries instead of `ENOSPC`.
 #[btf_map(pin_by_name)]
-static BLOCKLIST_V4: HashMap<u32, BlockEntry, MAX_BLOCKLIST_ENTRIES> = HashMap::new();
+static BLOCKLIST_V4: LruHashMap<u32, BlockEntry, MAX_BLOCKLIST_ENTRIES> = LruHashMap::new();
 
-/// Blocklisted IPv6 addresses.
+/// Blocklisted IPv6 addresses (`BPF_MAP_TYPE_LRU_HASH` for `/64` rotation flood resilience).
 #[btf_map(pin_by_name)]
-static BLOCKLIST_V6: HashMap<Ipv6Key, BlockEntry, MAX_BLOCKLIST_ENTRIES> = HashMap::new();
+static BLOCKLIST_V6: LruHashMap<Ipv6Key, BlockEntry, MAX_BLOCKLIST_ENTRIES> = LruHashMap::new();
 
 #[xdp]
 pub fn haldir_xdp(ctx: XdpContext) -> u32 {
@@ -95,7 +96,7 @@ fn handle_ipv4(l3_start: usize, end: usize) -> Result<u32, ()> {
         evaluate_xdp_lookup(true, None, 0)
     } else {
         let block_key = u32::from_ne_bytes(src_bytes);
-        // SAFETY: `BLOCKLIST_V4` is a pinned BTF HashMap; the returned reference is
+        // SAFETY: `BLOCKLIST_V4` is a pinned BTF LruHashMap; the returned reference is
         // immediately copied by value before any map mutation can occur.
         let entry = unsafe { BLOCKLIST_V4.get(&block_key) }.copied();
         let now_ns = if entry.is_some() {
@@ -129,7 +130,7 @@ fn handle_ipv6(l3_start: usize, end: usize) -> Result<u32, ()> {
     let verdict = if in_allowlist {
         evaluate_xdp_lookup(true, None, 0)
     } else {
-        // SAFETY: `BLOCKLIST_V6` is a pinned BTF HashMap; the returned reference is
+        // SAFETY: `BLOCKLIST_V6` is a pinned BTF LruHashMap; the returned reference is
         // immediately copied by value before any map mutation can occur.
         let entry = unsafe { BLOCKLIST_V6.get(&key) }.copied();
         let now_ns = if entry.is_some() {
@@ -145,6 +146,11 @@ fn handle_ipv6(l3_start: usize, end: usize) -> Result<u32, ()> {
 }
 
 #[inline(always)]
+const fn is_vlan_ethertype(eth_type: u16) -> bool {
+    eth_type == ETH_P_8021Q || eth_type == ETH_P_8021AD
+}
+
+#[inline(always)]
 fn try_haldir_xdp(ctx: &XdpContext) -> Result<u32, ()> {
     let start = ctx.data();
     let end = ctx.data_end();
@@ -152,18 +158,27 @@ fn try_haldir_xdp(ctx: &XdpContext) -> Result<u32, ()> {
     if start + ETH_HLEN > end {
         return Ok(xdp_action::XDP_PASS);
     }
-    let eth_type = u16::from_be_bytes(read_bytes::<2>(start, end, ETH_TYPE_OFFSET)?);
+    let mut l3_offset = ETH_HLEN;
+    let mut l3_eth_type = u16::from_be_bytes(read_bytes::<2>(start, end, ETH_TYPE_OFFSET)?);
 
-    let (l3_start, l3_eth_type) = if eth_type == ETH_P_8021Q {
-        if start + ETH_HLEN + VLAN_HLEN > end {
+    // Unroll up to 2 stacked VLAN tags (802.1Q / 802.1ad QinQ) with static bounds for the verifier.
+    if is_vlan_ethertype(l3_eth_type) {
+        if start + l3_offset + VLAN_HLEN > end {
             return Ok(xdp_action::XDP_PASS);
         }
-        let inner = u16::from_be_bytes(read_bytes::<2>(start, end, VLAN_TYPE_OFFSET)?);
-        (start + ETH_HLEN + VLAN_HLEN, inner)
-    } else {
-        (start + ETH_HLEN, eth_type)
-    };
+        l3_eth_type = u16::from_be_bytes(read_bytes::<2>(start, end, l3_offset + 2)?);
+        l3_offset += VLAN_HLEN;
 
+        if is_vlan_ethertype(l3_eth_type) {
+            if start + l3_offset + VLAN_HLEN > end {
+                return Ok(xdp_action::XDP_PASS);
+            }
+            l3_eth_type = u16::from_be_bytes(read_bytes::<2>(start, end, l3_offset + 2)?);
+            l3_offset += VLAN_HLEN;
+        }
+    }
+
+    let l3_start = start + l3_offset;
     match l3_eth_type {
         ETH_P_IP => handle_ipv4(l3_start, end),
         ETH_P_IPV6 => handle_ipv6(l3_start, end),

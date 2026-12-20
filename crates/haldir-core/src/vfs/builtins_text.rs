@@ -1,7 +1,7 @@
 use super::overlay::{EffectiveKind, effective_kind, read_file_in};
-use super::parser::{err_output, ok_output};
+use super::parser::{err_output, ok_output, push_bounded};
 use super::path::normalize_vfs_path;
-use super::{ShellOutput, VirtualFs};
+use super::{MAX_SHELL_OUTPUT_BYTES, ShellOutput, VirtualFs};
 
 impl VirtualFs {
     pub(super) fn cmd_head(
@@ -41,7 +41,7 @@ impl VirtualFs {
 
         if targets.is_empty() {
             if let Some(input) = stdin {
-                push_sliced_lines(&mut stdout, input, count, is_head);
+                push_sliced_lines(&mut stdout, input, count, is_head, MAX_SHELL_OUTPUT_BYTES);
             }
             return ok_output(&stdout);
         }
@@ -54,19 +54,24 @@ impl VirtualFs {
                 match read_vfs_file(self, cwd, prog, raw) {
                     Ok(c) => c,
                     Err(msg) => {
-                        stderr.push_str(&msg);
+                        let _ = push_bounded(&mut stderr, &msg, MAX_SHELL_OUTPUT_BYTES);
                         exit_code = 1;
                         continue;
                     }
                 }
             };
-            if multi {
-                if i > 0 {
-                    stdout.push('\n');
-                }
-                stdout.push_str(&format!("==> {raw} <==\n"));
+            if stdout.len() >= MAX_SHELL_OUTPUT_BYTES {
+                continue;
             }
-            push_sliced_lines(&mut stdout, content, count, is_head);
+            if multi {
+                if i > 0 && !push_bounded(&mut stdout, "\n", MAX_SHELL_OUTPUT_BYTES) {
+                    continue;
+                }
+                if !push_bounded(&mut stdout, &format!("==> {raw} <==\n"), MAX_SHELL_OUTPUT_BYTES) {
+                    continue;
+                }
+            }
+            push_sliced_lines(&mut stdout, content, count, is_head, MAX_SHELL_OUTPUT_BYTES);
         }
 
         ShellOutput {
@@ -115,7 +120,7 @@ impl VirtualFs {
                 match read_vfs_file(self, cwd, "wc", raw) {
                     Ok(c) => c,
                     Err(msg) => {
-                        stderr.push_str(&msg);
+                        let _ = push_bounded(&mut stderr, &msg, MAX_SHELL_OUTPUT_BYTES);
                         exit_code = 1;
                         continue;
                     }
@@ -126,16 +131,24 @@ impl VirtualFs {
             tot_w = tot_w.saturating_add(w);
             tot_c = tot_c.saturating_add(c);
             let label = (*raw != "-").then_some(*raw);
-            stdout.push_str(&format_wc(l, w, c, (show_l, show_w, show_c), label));
+            let _ = push_bounded(
+                &mut stdout,
+                &format_wc(l, w, c, (show_l, show_w, show_c), label),
+                MAX_SHELL_OUTPUT_BYTES,
+            );
         }
         if targets.len() > 1 {
-            stdout.push_str(&format_wc(
-                tot_l,
-                tot_w,
-                tot_c,
-                (show_l, show_w, show_c),
-                Some("total"),
-            ));
+            let _ = push_bounded(
+                &mut stdout,
+                &format_wc(
+                    tot_l,
+                    tot_w,
+                    tot_c,
+                    (show_l, show_w, show_c),
+                    Some("total"),
+                ),
+                MAX_SHELL_OUTPUT_BYTES,
+            );
         }
         ShellOutput {
             stdout,
@@ -204,18 +217,28 @@ fn read_vfs_file<'a>(
     }
 }
 
-fn push_sliced_lines(out: &mut String, input: &str, count: usize, is_head: bool) {
-    if count == 0 {
+fn push_sliced_lines(
+    out: &mut String,
+    input: &str,
+    count: usize,
+    is_head: bool,
+    max_bytes: usize,
+) {
+    if count == 0 || out.len() >= max_bytes {
         return;
     }
     if is_head {
         for line in input.split_inclusive('\n').take(count) {
-            out.push_str(line);
+            if !push_bounded(out, line, max_bytes) {
+                break;
+            }
         }
     } else {
         let lines: Vec<&str> = input.split_inclusive('\n').collect();
         for line in lines.iter().skip(lines.len().saturating_sub(count)) {
-            out.push_str(line);
+            if !push_bounded(out, line, max_bytes) {
+                break;
+            }
         }
     }
 }

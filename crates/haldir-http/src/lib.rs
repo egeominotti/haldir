@@ -4,18 +4,21 @@
 //! `PROXY protocol v2` listener support, VLM visual-perceptual SVG cognitive traps,
 //! and bulkhead-isolated cognitive tarpit streaming.
 
+mod admin_guard;
 pub mod admin_ops;
 pub mod auth_check;
 pub mod camouflage_probe;
 mod conn;
 mod context;
 pub mod discovery_bait;
+mod http_guards;
 pub mod ingest;
 pub mod inline_proxy;
 pub mod listener;
 pub mod mcp;
 mod mcp_rpc;
 mod persist;
+mod proxy_headers;
 mod proxy_io;
 pub mod recon_bait;
 pub mod reload;

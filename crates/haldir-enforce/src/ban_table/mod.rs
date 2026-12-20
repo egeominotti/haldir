@@ -14,8 +14,9 @@ mod ops;
 mod types;
 
 pub use ops::ActiveBanInfo;
-pub(crate) use apply::{canonicalize_net, is_allowlisted};
-use apply::{apply_to_snapshot, prune_expired};
+pub(crate) use ops::{canonicalize_net, is_allowlisted};
+use apply::apply_to_snapshot;
+use ops::prune_expired;
 use types::{BanSnapshot, RuleEntry, WorkloadKey, WorkloadKeyRef, WorkloadLookup};
 
 /// Default hard cap on tracked rules per table (`ip_rules`, `session_rules`, `workload_rules`).
@@ -51,9 +52,9 @@ impl BanTable {
         Self::with_max_entries(allowlist, DEFAULT_MAX_BAN_ENTRIES)
     }
 
-    /// Creates an empty [`BanTable`] with an explicit hard entry cap (clamped to >= 1) on
-    /// `ip_rules`, `session_rules`, and `workload_rules`. Active `revoked_credentials` are never
-    /// evicted by this cap.
+    /// Creates an empty [`BanTable`] with an explicit hard entry cap (clamped to >= 1) applied
+    /// independently to `ip_rules`, `session_rules`, `workload_rules`, `revoked_credentials`,
+    /// and `unbanned_ips` so IP floods never evict credential revocations.
     pub fn with_max_entries(allowlist: Vec<IpNet>, max_entries: usize) -> Self {
         let normalized: Vec<IpNet> = allowlist.into_iter().map(canonicalize_net).collect();
         let snapshot = BanSnapshot {
@@ -62,6 +63,7 @@ impl BanTable {
             ip_rules: Arc::new(HashMap::new()),
             session_rules: Arc::new(HashMap::new()),
             workload_rules: Arc::new(HashMap::new()),
+            unbanned_ips: Arc::new(HashMap::new()),
         };
         Self {
             state: ArcSwap::from_pointee(snapshot),
@@ -92,6 +94,22 @@ impl BanTable {
         cred_fn: impl FnOnce() -> Option<[u8; 32]>,
         now_ms: u64,
     ) -> BanVerdict {
+        self.check_with_credentials_fn(actor, || cred_fn().into_iter(), now_ms)
+    }
+
+    /// Evaluates the active enforcement verdict for `actor`, lazily inspecting every candidate
+    /// credential hash returned by `creds_fn` ONLY when `actor` is not allowlisted AND the same
+    /// lock-free snapshot contains at least one revoked credential (zero TOCTOU).
+    pub fn check_with_credentials_fn<F, I>(
+        &self,
+        actor: &ActorKey,
+        creds_fn: F,
+        now_ms: u64,
+    ) -> BanVerdict
+    where
+        F: FnOnce() -> I,
+        I: IntoIterator<Item = [u8; 32]>,
+    {
         let snapshot = self.state.load();
 
         if let Some(ip) = actor.ip()
@@ -100,12 +118,14 @@ impl BanTable {
             return BanVerdict::Allow;
         }
 
-        if !snapshot.revoked_credentials.is_empty()
-            && let Some(hash) = cred_fn()
-            && let Some(&expires_at_ms) = snapshot.revoked_credentials.get(&hash)
-            && now_ms < expires_at_ms
-        {
-            return BanVerdict::Drop;
+        if !snapshot.revoked_credentials.is_empty() {
+            for hash in creds_fn() {
+                if let Some(&expires_at_ms) = snapshot.revoked_credentials.get(&hash)
+                    && now_ms < expires_at_ms
+                {
+                    return BanVerdict::Drop;
+                }
+            }
         }
 
         match actor {

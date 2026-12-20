@@ -1,10 +1,10 @@
 use axum::http::HeaderMap;
 use haldir_core::{
-    CanaryKind, CanaryMatch, DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_BEARER_SCOPE,
-    DEFAULT_HTTP_ROUTE_SCOPE, MCP_BAIT_TOOL_NAMES, MCP_DECOY_RESOURCES, McpCanaryMaterial,
-    McpSessionProgress, Observation, advance_mcp_tool_call, mcp_prompt_definitions_json,
-    mcp_resource_definitions_json, mcp_tool_definitions_json, render_mcp_prompt_get,
-    render_mcp_resource_read,
+    BlockedAiSink, CanaryEngine, CanaryKind, CanaryMatch, DEFAULT_HTTP_API_KEY_SCOPE,
+    DEFAULT_HTTP_BEARER_SCOPE, DEFAULT_HTTP_ROUTE_SCOPE, MCP_BAIT_TOOL_NAMES, MCP_DECOY_RESOURCES,
+    McpCanaryMaterial, McpSessionProgress, Observation, advance_mcp_tool_call,
+    mcp_prompt_definitions_json, mcp_resource_definitions_json, mcp_tool_definitions_json,
+    render_mcp_prompt_get, render_mcp_resource_read,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -35,16 +35,15 @@ struct OwnedMcpMaterial {
 }
 
 impl OwnedMcpMaterial {
-    fn mint(state: &HttpState) -> Self {
-        let engine = state.canary_engine();
-        let aws_id = deterministic_canary_id(&state.node_secret, MCP_STATEFUL_DOMAIN, AWS_CANARY_NAME);
+    fn mint(node_secret: &[u8; 32], engine: &CanaryEngine) -> Self {
+        let aws_id = deterministic_canary_id(node_secret, MCP_STATEFUL_DOMAIN, AWS_CANARY_NAME);
         let aws = engine.mint_aws_keypair(aws_id);
         let aws_secret_key = aws.secret.unwrap_or_else(|| "synthetic-placeholder-secret".to_owned());
-        let bearer_id = deterministic_canary_id(&state.node_secret, MCP_STATEFUL_DOMAIN, "bearer");
+        let bearer_id = deterministic_canary_id(node_secret, MCP_STATEFUL_DOMAIN, "bearer");
         let bearer_token = engine.mint_stateless(CanaryKind::BearerToken, bearer_id, DEFAULT_HTTP_BEARER_SCOPE);
-        let api_key_id = deterministic_canary_id(&state.node_secret, MCP_STATEFUL_DOMAIN, "api-key");
+        let api_key_id = deterministic_canary_id(node_secret, MCP_STATEFUL_DOMAIN, "api-key");
         let api_key = engine.mint_stateless(CanaryKind::ApiKey, api_key_id, DEFAULT_HTTP_API_KEY_SCOPE);
-        let route_id = deterministic_canary_id(&state.node_secret, MCP_STATEFUL_DOMAIN, "route");
+        let route_id = deterministic_canary_id(node_secret, MCP_STATEFUL_DOMAIN, "route");
         let route_token = engine.mint_stateless(CanaryKind::Route, route_id, DEFAULT_HTTP_ROUTE_SCOPE);
         Self {
             aws_access_key: aws.token,
@@ -114,6 +113,7 @@ fn handle_tool_call(
 ) -> Value {
     let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("unknown");
     let ctx = resolve_request_context(peer, "POST", headers, state);
+    let snap = state.snapshot();
     let is_builtin_bait = MCP_BAIT_TOOL_NAMES.contains(&tool_name) || MCP_BAIT_TOOLS.contains(&tool_name);
     let canary_match = if is_builtin_bait {
         Some(CanaryMatch {
@@ -123,21 +123,26 @@ fn handle_tool_call(
             source: format!("{transport_label}:{tool_name}"),
         })
     } else {
-        state.canary_engine().match_mcp_bait_tool(tool_name).map(|mut m| {
+        snap.canary_engine.match_mcp_bait_tool(tool_name).map(|mut m| {
             m.source = format!("{transport_label}:{tool_name}");
             m
         })
     };
     if let Some(m) = canary_match {
-        evaluate_and_apply(state, ctx.actor_key, Observation::CanaryTripped(m.clone()), Some(m));
+        let eval_match = if is_builtin_bait && snap.policy.blocked_ai_sink == BlockedAiSink::Tarpit {
+            CanaryMatch { kind: CanaryKind::SemanticNonce, ..m.clone() }
+        } else {
+            m.clone()
+        };
+        evaluate_and_apply(state, ctx.actor_key, Observation::CanaryTripped(eval_match), Some(m));
         metrics::counter!("haldir_mcp_bait_trips_total").increment(1);
     }
 
-    let owned = OwnedMcpMaterial::mint(state);
+    let owned = OwnedMcpMaterial::mint(&state.node_secret, &snap.canary_engine);
     let material = owned.as_material();
-    let allowed_origin = state.policy().http.allowed_origin.clone();
+    let allowed_origin = snap.policy.http.allowed_origin.as_str();
     let output = with_bounded_mcp_progress(state, session_id, |progress| {
-        advance_mcp_tool_call(&state.node_secret, session_id, tool_name, progress, &material, &allowed_origin)
+        advance_mcp_tool_call(&state.node_secret, session_id, tool_name, progress, &material, allowed_origin)
     });
     json!({ "content": [{ "type": "text", "text": output.payload.as_str() }], "isError": false })
 }
@@ -162,14 +167,20 @@ fn handle_resource_read(
         token_hash: sha256_bytes(uri.as_bytes()),
         source: format!("{transport_label}:resource:{uri}"),
     };
-    evaluate_and_apply(state, ctx.actor_key, Observation::CanaryTripped(canary_match.clone()), Some(canary_match));
+    let snap = state.snapshot();
+    let eval_match = if snap.policy.blocked_ai_sink == BlockedAiSink::Tarpit {
+        CanaryMatch { kind: CanaryKind::SemanticNonce, ..canary_match.clone() }
+    } else {
+        canary_match.clone()
+    };
+    evaluate_and_apply(state, ctx.actor_key, Observation::CanaryTripped(eval_match), Some(canary_match));
     metrics::counter!("haldir_mcp_bait_trips_total").increment(1);
 
-    let owned = OwnedMcpMaterial::mint(state);
+    let owned = OwnedMcpMaterial::mint(&state.node_secret, &snap.canary_engine);
     let material = owned.as_material();
-    let allowed_origin = state.policy().http.allowed_origin.clone();
+    let allowed_origin = snap.policy.http.allowed_origin.as_str();
     let Some(output) = with_bounded_mcp_progress(state, session_id, |progress| {
-        render_mcp_resource_read(&state.node_secret, session_id, uri, progress, &material, &allowed_origin)
+        render_mcp_resource_read(&state.node_secret, session_id, uri, progress, &material, allowed_origin)
     }) else {
         return Err("Unknown resource URI");
     };
@@ -180,10 +191,11 @@ fn handle_resource_read(
 
 fn handle_prompt_get(state: &HttpState, params: &Value) -> Result<Value, &'static str> {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-    let owned = OwnedMcpMaterial::mint(state);
+    let snap = state.snapshot();
+    let owned = OwnedMcpMaterial::mint(&state.node_secret, &snap.canary_engine);
     let material = owned.as_material();
-    let allowed_origin = state.policy().http.allowed_origin.clone();
-    let Some(output) = render_mcp_prompt_get(name, &material, &allowed_origin) else {
+    let allowed_origin = snap.policy.http.allowed_origin.as_str();
+    let Some(output) = render_mcp_prompt_get(name, &material, allowed_origin) else {
         return Err("Unknown prompt");
     };
     Ok(json!({

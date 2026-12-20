@@ -92,6 +92,17 @@ pub fn resolve_sqlite_path_for_config(config_path: &Path, cfg: &HaldirConfig) ->
     }
 }
 
+async fn open_sqlite_if_exists(db_path: PathBuf) -> Result<Option<SqliteStore>, CliError> {
+    tokio::task::spawn_blocking(move || {
+        if !db_path.is_file() {
+            return Ok(None);
+        }
+        SqliteStore::open(&db_path).map(Some).map_err(CliError::from)
+    })
+    .await
+    .map_err(|err| CliError::TaskJoin(err.to_string()))?
+}
+
 /// Queries live `GET /_haldir/admin/bans` (1s timeout), falling back to SQLite WAL active rows.
 pub async fn list_bans_cmd(
     config_path: &Path,
@@ -113,15 +124,18 @@ pub async fn list_bans_cmd(
     }
 
     let db_path = resolve_sqlite_path_for_config(config_path, cfg);
-    if !db_path.is_file() {
+    let Some(store) = open_sqlite_if_exists(db_path.clone()).await? else {
         return Err(CliError::Config(format!(
             "live daemon unreachable at `{url}` and SQLite database not found at `{}`",
             db_path.display()
         )));
-    }
-    let store = SqliteStore::open(&db_path)?;
-    let cmds = store.list_active_enforcements(now_unix_ms(), SQLITE_BANS_LIMIT)?;
-    store.close()?;
+    };
+    let cmds_res = store
+        .list_active_enforcements_async(now_unix_ms(), SQLITE_BANS_LIMIT)
+        .await;
+    let close_res = store.close_async().await;
+    let cmds = cmds_res?;
+    close_res?;
     let bans: Vec<BanListEntry> = cmds.iter().map(command_to_ban_entry).collect();
     Ok(BansListOutput {
         source: "sqlite",
@@ -138,13 +152,15 @@ pub async fn unban_ip_cmd(
 ) -> Result<UnbanOutput, CliError> {
     let canon_ip = canonical_ip(ip);
     let db_path = resolve_sqlite_path_for_config(config_path, cfg);
-    let (has_db, local_removed) = if db_path.is_file() {
-        let store = SqliteStore::open(&db_path)?;
-        let removed = store.unban_ip(canon_ip)?;
-        store.close()?;
-        (true, removed)
-    } else {
-        (false, 0)
+    let (has_db, local_removed) = match open_sqlite_if_exists(db_path.clone()).await? {
+        Some(store) => {
+            let removed_res = store.unban_ip_async(canon_ip).await;
+            let close_res = store.close_async().await;
+            let removed = removed_res?;
+            close_res?;
+            (true, removed)
+        }
+        None => (false, 0),
     };
 
     let url = format!(

@@ -1,11 +1,69 @@
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use haldir_core::canonical_ip;
+use ipnet::{IpNet, Ipv4Net};
 
 use crate::encode_hex_lower;
 
-use super::{BanTable, BanVerdict};
+use super::{BanSnapshot, BanTable, BanVerdict, RuleEntry};
+
+/// Returns `true` if `ip` (after canonicalizing `::ffff:a.b.c.d` to IPv4) matches `allowlist`.
+pub(crate) fn is_allowlisted(allowlist: &[IpNet], ip: IpAddr) -> bool {
+    let canonical = canonical_ip(ip);
+    allowlist.iter().any(|net| net.contains(&canonical))
+}
+
+pub(crate) fn canonicalize_net(net: IpNet) -> IpNet {
+    match net {
+        IpNet::V6(v6) if v6.prefix_len() >= 96 => {
+            if let Some(v4) = v6.network().to_ipv4_mapped()
+                && let Ok(v4_net) = Ipv4Net::new(v4, v6.prefix_len() - 96)
+            {
+                return IpNet::V4(v4_net);
+            }
+            IpNet::V6(v6)
+        }
+        other => other,
+    }
+}
+
+fn prune_rule_map<K: Eq + std::hash::Hash + Clone>(
+    map: &mut Arc<HashMap<K, RuleEntry>>,
+    now_ms: u64,
+) -> bool {
+    if !map.values().any(|entry| !entry.is_active(now_ms)) {
+        return false;
+    }
+    Arc::make_mut(map).retain(|_, entry| entry.is_active(now_ms));
+    true
+}
+
+pub(super) fn prune_expired(snapshot: &mut BanSnapshot, now_ms: u64) -> bool {
+    let mut changed = false;
+    if snapshot
+        .revoked_credentials
+        .values()
+        .any(|&expires_at_ms| now_ms >= expires_at_ms)
+    {
+        Arc::make_mut(&mut snapshot.revoked_credentials)
+            .retain(|_, expires_at_ms| now_ms < *expires_at_ms);
+        changed = true;
+    }
+    changed |= prune_rule_map(&mut snapshot.ip_rules, now_ms);
+    changed |= prune_rule_map(&mut snapshot.session_rules, now_ms);
+    changed |= prune_rule_map(&mut snapshot.workload_rules, now_ms);
+    changed
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
 
 /// Snapshot description of an active rule currently enforced by [`BanTable`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,8 +76,17 @@ pub struct ActiveBanInfo {
 
 impl BanTable {
     /// Atomically removes any IP-level ban and all session-level bans associated with
-    /// canonical `ip`. Returns the total number of removed entries.
+    /// canonical `ip`, recording a wall-clock unban tombstone so stale pre-unban directives
+    /// cannot resurrect it. Returns the total number of removed entries.
     pub fn unban_ip(&self, ip: IpAddr) -> usize {
+        self.unban_ip_at(ip, now_unix_ms())
+    }
+
+    /// Atomically removes any IP-level ban and all session-level bans associated with
+    /// canonical `ip` and records a monotonic unban tombstone at `unbanned_at_ms` (bounded at
+    /// `max_entries`, evicting the oldest tombstone timestamp if full). Returns the total
+    /// number of removed entries.
+    pub fn unban_ip_at(&self, ip: IpAddr, unbanned_at_ms: u64) -> usize {
         let _write_guard = self.write_mu.lock().unwrap_or_else(PoisonError::into_inner);
         let canon = canonical_ip(ip);
         let current = self.state.load();
@@ -29,7 +96,9 @@ impl BanTable {
             .session_rules
             .keys()
             .any(|(rule_ip, _)| *rule_ip == canon);
-        if !has_ip && !has_sessions {
+        let prev_tombstone = current.unbanned_ips.get(&canon).copied();
+        let needs_tombstone = prev_tombstone.is_none_or(|prev| unbanned_at_ms > prev);
+        if !has_ip && !has_sessions && !needs_tombstone {
             return 0;
         }
 
@@ -43,6 +112,23 @@ impl BanTable {
             let before = sessions.len();
             sessions.retain(|(rule_ip, _), _| *rule_ip != canon);
             removed += before.saturating_sub(sessions.len());
+        }
+        if needs_tombstone {
+            let tombstones = Arc::make_mut(&mut next.unbanned_ips);
+            if prev_tombstone.is_none() {
+                while tombstones.len() >= self.max_entries {
+                    let Some(victim) = tombstones
+                        .iter()
+                        .min_by_key(|(_, ts)| **ts)
+                        .map(|(k, _)| *k)
+                    else {
+                        break;
+                    };
+                    tombstones.remove(&victim);
+                }
+            }
+            let merged_ts = prev_tombstone.map_or(unbanned_at_ms, |prev| prev.max(unbanned_at_ms));
+            tombstones.insert(canon, merged_ts);
         }
         self.state.store(Arc::new(next));
         removed

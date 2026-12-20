@@ -1,17 +1,48 @@
-use super::ShellOutput;
+use super::{MAX_SHELL_OUTPUT_BYTES, ShellOutput};
+
+/// Appends up to `max_bytes - buf.len()` bytes of `s` onto `buf`, truncating at a valid UTF-8
+/// character boundary. Returns `true` if all of `s` fit, or `false` once the cap is reached.
+pub(super) fn push_bounded(buf: &mut String, s: &str, max_bytes: usize) -> bool {
+    let remaining = max_bytes.saturating_sub(buf.len());
+    if remaining == 0 {
+        return false;
+    }
+    if s.len() <= remaining {
+        buf.push_str(s);
+        true
+    } else {
+        let end = s.floor_char_boundary(remaining);
+        if let Some(prefix) = s.get(..end) {
+            buf.push_str(prefix);
+        }
+        false
+    }
+}
+
+/// Truncates `buf` in place to at most `max_bytes` on a valid UTF-8 character boundary.
+pub(super) fn truncate_utf8_in_place(buf: &mut String, max_bytes: usize) {
+    if buf.len() > max_bytes {
+        let end = buf.floor_char_boundary(max_bytes);
+        buf.truncate(end);
+    }
+}
 
 pub(super) fn ok_output(stdout: &str) -> ShellOutput {
+    let mut out = String::new();
+    let _ = push_bounded(&mut out, stdout, MAX_SHELL_OUTPUT_BYTES);
     ShellOutput {
-        stdout: stdout.to_owned(),
+        stdout: out,
         stderr: String::new(),
         exit_code: 0,
     }
 }
 
 pub(super) fn err_output(stderr: &str) -> ShellOutput {
+    let mut out = String::new();
+    let _ = push_bounded(&mut out, stderr, MAX_SHELL_OUTPUT_BYTES);
     ShellOutput {
         stdout: String::new(),
-        stderr: stderr.to_owned(),
+        stderr: out,
         exit_code: 1,
     }
 }

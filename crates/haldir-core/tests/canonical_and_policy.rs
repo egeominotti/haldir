@@ -669,6 +669,81 @@ fn test_proxy_v2_parser_valid_truncated_and_malformed() {
     assert_eq!(parse_proxy_v2_header(&short_v4), Err(ProxyV2Error::Malformed));
 }
 
+#[test]
+fn test_observability_rotation_validation_and_label_helpers() {
+    use haldir_core::{ActorClass, CanaryKind, ConfigError, ContainmentState, EnforcementAction};
+
+    // Backward-compatible defaults when omitted from TOML.
+    let default_cfg = HaldirConfig::from_toml("[observability]\nlog_level = \"debug\"\n")
+        .expect("default observability config");
+    assert_eq!(default_cfg.observability.audit_max_bytes, 50 * 1024 * 1024);
+    assert_eq!(default_cfg.observability.audit_max_backups, 5);
+
+    // Explicit bounds at valid extremes.
+    let custom = HaldirConfig::from_toml(
+        "[observability]\naudit_jsonl_path = \"/var/log/haldir/audit.jsonl\"\naudit_max_bytes = 1048576\naudit_max_backups = 100\n",
+    )
+    .expect("valid custom rotation settings");
+    assert_eq!(custom.observability.audit_max_bytes, 1_048_576);
+    assert_eq!(custom.observability.audit_max_backups, 100);
+
+    let zero_backups = HaldirConfig::from_toml("[observability]\naudit_max_backups = 0\n")
+        .expect("zero backups allowed (truncate in place)");
+    assert_eq!(zero_backups.observability.audit_max_backups, 0);
+
+    // Invalid rotation & empty path values fail closed.
+    assert_eq!(
+        HaldirConfig::from_toml("[observability]\naudit_max_bytes = 0\n"),
+        Err(ConfigError::InvalidValue {
+            field: "observability.audit_max_bytes",
+            reason: "must be > 0",
+        })
+    );
+    assert_eq!(
+        HaldirConfig::from_toml("[observability]\naudit_max_backups = 101\n"),
+        Err(ConfigError::InvalidValue {
+            field: "observability.audit_max_backups",
+            reason: "must be <= 100",
+        })
+    );
+    for blank in [
+        "[observability]\naudit_jsonl_path = \"\"\n",
+        "[observability]\naudit_jsonl_path = \"   \"\n",
+    ] {
+        assert_eq!(
+            HaldirConfig::from_toml(blank),
+            Err(ConfigError::InvalidValue {
+                field: "observability.audit_jsonl_path",
+                reason: "must not be empty when set",
+            })
+        );
+    }
+
+    // Canonical flat SIEM label helpers.
+    assert_eq!(DeploymentMode::Standalone.as_str(), "standalone");
+    assert_eq!(DeploymentMode::Inline.as_str(), "inline");
+    assert_eq!(DeploymentMode::ForwardAuth.as_str(), "forward_auth");
+    assert_eq!(ActorClass::Unknown.as_str(), "unknown");
+    assert_eq!(ActorClass::Benign.as_str(), "benign");
+    assert_eq!(ActorClass::Scanner.as_str(), "scanner");
+    assert_eq!(ActorClass::HumanAttacker.as_str(), "human_attacker");
+    assert_eq!(ActorClass::AiAgent.as_str(), "ai_agent");
+    assert_eq!(ContainmentState::PassThrough.as_str(), "pass_through");
+    assert_eq!(ContainmentState::Monitored.as_str(), "monitored");
+    assert_eq!(ContainmentState::DecoyStateful.as_str(), "decoy_stateful");
+    assert_eq!(ContainmentState::Tarpitted.as_str(), "tarpitted");
+    assert_eq!(ContainmentState::Blocked.as_str(), "blocked");
+    assert_eq!(CanaryKind::Route.as_str(), "route");
+    assert_eq!(CanaryKind::McpBaitTool.as_str(), "mcp_bait_tool");
+    assert_eq!(
+        EnforcementAction::AuditOnly {
+            reason: "test".to_owned()
+        }
+        .action_kind(),
+        "audit_only"
+    );
+}
+
 proptest! {
     #[test]
     fn prop_normalize_path_never_panics_and_is_clean(raw in "\\PC{0,256}") {

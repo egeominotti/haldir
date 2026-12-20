@@ -97,7 +97,15 @@ async fn try_commit_reload(
         None
     };
 
-    runtime.ban_table.replace_allowlist(allowlist);
+    runtime.ban_table.replace_allowlist(allowlist.clone());
+    let enforcers = runtime.final_enforcers.clone();
+    tokio::task::spawn_blocking(move || {
+        for enforcer in &enforcers {
+            enforcer.replace_allowlist(&allowlist);
+        }
+    })
+    .await
+    .map_err(|err| CliError::TaskJoin(err.to_string()))?;
     let restart_required = collect_restart_required(current_policy, &new_cfg, http_diff.as_ref());
     *current_policy = new_cfg;
 
@@ -124,6 +132,17 @@ fn collect_restart_required(
     if prev.enforce != next.enforce { fields.push("enforce"); }
     if prev.tetragon != next.tetragon { fields.push("tetragon"); }
     if prev.observability != next.observability { fields.push("observability"); }
+    let ssh_active = prev.ssh.enabled || next.ssh.enabled;
+    let tetragon_active = prev.tetragon.enabled || next.tetragon.enabled;
+    if (ssh_active || tetragon_active) && prev.allowlist_cidrs != next.allowlist_cidrs {
+        fields.push("allowlist_cidrs (ssh/tetragon)");
+    }
+    if (ssh_active || tetragon_active) && prev.shadow_mode != next.shadow_mode {
+        fields.push("shadow_mode (ssh/tetragon)");
+    }
+    if ssh_active && prev.trusted_proxies != next.trusted_proxies {
+        fields.push("trusted_proxies (ssh)");
+    }
     fields
 }
 
@@ -172,5 +191,40 @@ async fn recv_sighup(sig: &mut Option<tokio::signal::unix::Signal>) -> bool {
     match sig.as_mut() {
         Some(stream) => stream.recv().await.is_some(),
         None => std::future::pending::<bool>().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_required_reports_ssh_and_tetragon_policy_drift_only_when_enabled() {
+        let mut prev = HaldirConfig::default();
+        prev.ssh.enabled = false;
+        prev.tetragon.enabled = false;
+        let mut next = prev.clone();
+        next.allowlist_cidrs = vec!["10.0.0.0/8".parse().expect("cidr")];
+        next.shadow_mode = !prev.shadow_mode;
+        next.trusted_proxies = vec!["127.0.0.1/32".parse().expect("cidr")];
+
+        let fields = collect_restart_required(&prev, &next, None);
+        assert!(fields.is_empty(), "disabled ssh/tetragon should not flag restart: {fields:?}");
+
+        prev.ssh.enabled = true;
+        next.ssh.enabled = true;
+        let ssh_fields = collect_restart_required(&prev, &next, None);
+        assert!(ssh_fields.contains(&"allowlist_cidrs (ssh/tetragon)"));
+        assert!(ssh_fields.contains(&"shadow_mode (ssh/tetragon)"));
+        assert!(ssh_fields.contains(&"trusted_proxies (ssh)"));
+
+        prev.ssh.enabled = false;
+        next.ssh.enabled = false;
+        prev.tetragon.enabled = true;
+        next.tetragon.enabled = true;
+        let tet_fields = collect_restart_required(&prev, &next, None);
+        assert!(tet_fields.contains(&"allowlist_cidrs (ssh/tetragon)"));
+        assert!(tet_fields.contains(&"shadow_mode (ssh/tetragon)"));
+        assert!(!tet_fields.contains(&"trusted_proxies (ssh)"));
     }
 }

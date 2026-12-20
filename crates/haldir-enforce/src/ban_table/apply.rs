@@ -3,56 +3,17 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use haldir_core::{ActorKey, EnforcementAction, EnforcementCommand, canonical_ip};
-use ipnet::{IpNet, Ipv4Net};
 
+use super::ops::is_allowlisted;
 use super::{BanSnapshot, BanVerdict, RuleEntry, WorkloadKey};
 
-/// Returns `true` if `ip` (after canonicalizing `::ffff:a.b.c.d` to IPv4) matches `allowlist`.
-pub(crate) fn is_allowlisted(allowlist: &[IpNet], ip: IpAddr) -> bool {
-    let canonical = canonical_ip(ip);
-    allowlist.iter().any(|net| net.contains(&canonical))
-}
+const REVOKED_CRED_PRUNE_THRESHOLD: usize = 64;
 
-pub(crate) fn canonicalize_net(net: IpNet) -> IpNet {
-    match net {
-        IpNet::V6(v6) if v6.prefix_len() >= 96 => {
-            if let Some(v4) = v6.network().to_ipv4_mapped()
-                && let Ok(v4_net) = Ipv4Net::new(v4, v6.prefix_len() - 96)
-            {
-                return IpNet::V4(v4_net);
-            }
-            IpNet::V6(v6)
-        }
-        other => other,
-    }
-}
-
-fn prune_rule_map<K: Eq + std::hash::Hash + Clone>(
-    map: &mut Arc<HashMap<K, RuleEntry>>,
-    now_ms: u64,
-) -> bool {
-    if !map.values().any(|entry| !entry.is_active(now_ms)) {
-        return false;
-    }
-    Arc::make_mut(map).retain(|_, entry| entry.is_active(now_ms));
-    true
-}
-
-pub(super) fn prune_expired(snapshot: &mut BanSnapshot, now_ms: u64) -> bool {
-    let mut changed = false;
-    if snapshot
-        .revoked_credentials
-        .values()
-        .any(|&expires_at_ms| now_ms >= expires_at_ms)
-    {
-        Arc::make_mut(&mut snapshot.revoked_credentials)
-            .retain(|_, expires_at_ms| now_ms < *expires_at_ms);
-        changed = true;
-    }
-    changed |= prune_rule_map(&mut snapshot.ip_rules, now_ms);
-    changed |= prune_rule_map(&mut snapshot.session_rules, now_ms);
-    changed |= prune_rule_map(&mut snapshot.workload_rules, now_ms);
-    changed
+fn is_superseded_by_unban(snapshot: &BanSnapshot, canon_ip: IpAddr, created_at_ms: u64) -> bool {
+    snapshot
+        .unbanned_ips
+        .get(&canon_ip)
+        .is_some_and(|&ts| created_at_ms <= ts)
 }
 
 fn finite_expiry_ms(created_at_ms: u64, ttl_secs: u64) -> u64 {
@@ -146,6 +107,43 @@ fn remove_if_not_older<K: Eq + std::hash::Hash + Clone>(
     false
 }
 
+fn upsert_revoked_credential(
+    map: &mut Arc<HashMap<[u8; 32], u64>>,
+    token_hash: [u8; 32],
+    expires_at_ms: u64,
+    now_ms: u64,
+    max_entries: usize,
+) -> bool {
+    if now_ms >= expires_at_ms
+        || map.get(&token_hash).is_some_and(|&existing| existing >= expires_at_ms)
+    {
+        return false;
+    }
+    let inner = Arc::make_mut(map);
+    if inner.len() >= REVOKED_CRED_PRUNE_THRESHOLD {
+        inner.retain(|_, exp| now_ms < *exp);
+    }
+    if !inner.get(&token_hash).is_some_and(|&exp| now_ms < exp) {
+        inner.remove(&token_hash);
+        if inner.len() >= max_entries {
+            inner.retain(|_, exp| now_ms < *exp);
+            while inner.len() >= max_entries {
+                let Some(victim) = inner.iter().min_by_key(|(_, exp)| **exp).map(|(k, _)| *k) else {
+                    break;
+                };
+                inner.remove(&victim);
+            }
+        }
+    }
+    let merged = inner
+        .get(&token_hash)
+        .copied()
+        .filter(|&exp| now_ms < exp)
+        .map_or(expires_at_ms, |prev| prev.max(expires_at_ms));
+    inner.insert(token_hash, merged);
+    true
+}
+
 pub(super) fn apply_to_snapshot(
     snapshot: &mut BanSnapshot,
     cmd: &EnforcementCommand,
@@ -155,7 +153,9 @@ pub(super) fn apply_to_snapshot(
     match &cmd.action {
         EnforcementAction::DropIp { ip, ttl_secs } => {
             let canon = canonical_ip(*ip);
-            if is_allowlisted(&snapshot.allowlist, canon) {
+            if is_allowlisted(&snapshot.allowlist, canon)
+                || is_superseded_by_unban(snapshot, canon, cmd.created_at_ms)
+            {
                 return false;
             }
             let effective_ttl = if *ttl_secs > 0 { *ttl_secs } else { cmd.ttl_secs };
@@ -179,10 +179,13 @@ pub(super) fn apply_to_snapshot(
             false
         }
         EnforcementAction::TarpitIp { actor, ttl_secs } => {
-            if let Some(ip) = actor.ip()
-                && is_allowlisted(&snapshot.allowlist, ip)
-            {
-                return false;
+            if let Some(ip) = actor.ip() {
+                let canon = canonical_ip(ip);
+                if is_allowlisted(&snapshot.allowlist, canon)
+                    || is_superseded_by_unban(snapshot, canon, cmd.created_at_ms)
+                {
+                    return false;
+                }
             }
             let effective_ttl = if *ttl_secs > 0 { *ttl_secs } else { cmd.ttl_secs };
             let expires_at_ms = finite_expiry_ms(cmd.created_at_ms, effective_ttl);
@@ -240,21 +243,13 @@ pub(super) fn apply_to_snapshot(
             } else {
                 finite_expiry_ms(cmd.created_at_ms, cmd.ttl_secs)
             };
-            if now_ms < expires_at_ms {
-                if snapshot
-                    .revoked_credentials
-                    .get(token_hash)
-                    .is_some_and(|&existing| existing >= expires_at_ms)
-                {
-                    return false;
-                }
-                Arc::make_mut(&mut snapshot.revoked_credentials)
-                    .entry(*token_hash)
-                    .and_modify(|existing| *existing = (*existing).max(expires_at_ms))
-                    .or_insert(expires_at_ms);
-                return true;
-            }
-            false
+            upsert_revoked_credential(
+                &mut snapshot.revoked_credentials,
+                *token_hash,
+                expires_at_ms,
+                now_ms,
+                max_entries,
+            )
         }
         EnforcementAction::IsolateWorkload {
             cluster,

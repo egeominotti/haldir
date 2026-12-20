@@ -717,3 +717,215 @@ async fn test_alert_sink_with_auth_header_send_test_alert_and_redaction() {
     assert_eq!(body_json["action"].as_str(), Some("audit_only"));
     assert_eq!(body_json["class_uid"].as_u64(), Some(2004));
 }
+
+#[tokio::test]
+async fn test_zero_ttl_skipped_and_enforcer_replace_allowlist_updates_live() {
+    use haldir_core::FirewallBackend;
+    use haldir_enforce::{FirewallCommandEnforcer, xdp::build_xdp_allowlist_keys};
+
+    let server = spawn_sink_server(false).await;
+    let cf_base = format!("http://{}/client/v4", server.addr);
+    let cs_base = format!("http://{}", server.addr);
+
+    let cf = CloudflareListEnforcer::new("acct1", "list1", "cf-tok", Some(&cf_base))
+        .expect("build cf");
+    let cs = CrowdSecLapiEnforcer::new(&cs_base, "cs-key").expect("build cs");
+    let fw = FirewallCommandEnforcer::new(FirewallBackend::Nftables, Vec::new(), true);
+
+    let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55));
+    let zero_ttl_cmd = EnforcementCommand::new(
+        EnforcementAction::DropIp { ip, ttl_secs: 0 },
+        None,
+        1,
+        1_700_000_000_000,
+        0,
+    );
+    cf.execute(&zero_ttl_cmd).await.expect("cf zero ttl skip");
+    cs.execute(&zero_ttl_cmd).await.expect("cs zero ttl skip");
+    assert!(fw.build_args(&zero_ttl_cmd).is_none());
+
+    let active_cmd = EnforcementCommand::new(
+        EnforcementAction::DropIp { ip, ttl_secs: 600 },
+        None,
+        2,
+        1_700_000_000_000,
+        600,
+    );
+
+    // Hot-reload allowlist via the trait object interface; 203.0.113.0/24 must now be skipped.
+    let allow_cidr: IpNet = "203.0.113.0/24".parse().expect("cidr");
+    let enforcers: [&dyn Enforcer; 3] = [&cf, &cs, &fw];
+    for enforcer in enforcers {
+        enforcer.replace_allowlist(&[allow_cidr]);
+    }
+    cf.execute(&active_cmd).await.expect("cf allowlisted skip");
+    cs.execute(&active_cmd).await.expect("cs allowlisted skip");
+    assert!(fw.build_args(&active_cmd).is_none());
+
+    // Remove CIDR via hot-reload; all three enforcers immediately resume enforcing.
+    for enforcer in enforcers {
+        enforcer.replace_allowlist(&[]);
+    }
+    assert!(fw.build_args(&active_cmd).is_some());
+    cf.execute(&active_cmd).await.expect("cf active enforce");
+    cs.execute(&active_cmd).await.expect("cs active enforce");
+
+    let captured = server.stop().await;
+    assert_eq!(captured.len(), 2, "expected exactly 1 CF + 1 CS request after allowlist removal");
+
+    // Verify XDP LpmTrie reconciliation key derivation mirrors IPv4 -> ::ffff:a.b.c.d/(96+p).
+    let keys_before = build_xdp_allowlist_keys(&[allow_cidr]);
+    assert!(keys_before.v4.contains(&(24, [203, 0, 113, 0])));
+    assert!(keys_before.v6.contains(&(120, Ipv4Addr::new(203, 0, 113, 0).to_ipv6_mapped().octets())));
+    let keys_after = build_xdp_allowlist_keys(&[]);
+    assert!(keys_after.v4.is_empty() && keys_after.v6.is_empty());
+}
+
+#[tokio::test]
+async fn test_crowdsec_watcher_login_rejects_oversized_200_body() {
+    let app = Router::new().route(
+        "/v1/watchers/login",
+        post(|| async {
+            let padded = format!("{{\"token\":\"{}\"}}", "x".repeat(20 * 1024));
+            (StatusCode::OK, padded)
+        }),
+    );
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (tx, rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await
+            .expect("serve");
+    });
+
+    let cs = CrowdSecLapiEnforcer::new(format!("http://{addr}"), "watcher:super-secret-pass")
+        .expect("build cs");
+    let cmd = EnforcementCommand::new(
+        EnforcementAction::DropIp {
+            ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)),
+            ttl_secs: 600,
+        },
+        None,
+        1,
+        1_700_000_000_000,
+        600,
+    );
+    let err = cs
+        .execute(&cmd)
+        .await
+        .expect_err("oversized >16 KiB watcher login response must be rejected");
+    let msg = err.to_string();
+    assert!(msg.contains("exceeded 16384 bytes"), "unexpected error: {msg}");
+    assert!(!msg.contains("super-secret-pass"), "password leaked in error: {msg}");
+
+    let _ = tx.send(());
+    task.await.expect("join");
+}
+
+#[tokio::test]
+async fn test_crowdsec_watcher_jwt_double_checked_refresh_avoids_login_stampede() {
+    #[derive(Clone, Default)]
+    struct StampedeState {
+        logins: Arc<AtomicUsize>,
+        expire_first_token: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    async fn login_handler(State(state): State<StampedeState>) -> (StatusCode, String) {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let n = state.logins.fetch_add(1, Ordering::SeqCst) + 1;
+        (StatusCode::OK, format!("{{\"code\":200,\"token\":\"jwt-concurrent-{n}\"}}"))
+    }
+
+    async fn alerts_handler(
+        State(state): State<StampedeState>,
+        headers: HeaderMap,
+    ) -> StatusCode {
+        let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+        if state.expire_first_token.load(Ordering::SeqCst) {
+            if auth == Some("Bearer jwt-concurrent-2") {
+                StatusCode::CREATED
+            } else {
+                StatusCode::UNAUTHORIZED
+            }
+        } else if auth == Some("Bearer jwt-concurrent-1") {
+            StatusCode::CREATED
+        } else {
+            StatusCode::UNAUTHORIZED
+        }
+    }
+
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let state = StampedeState::default();
+    let app = Router::new()
+        .route("/v1/watchers/login", post(login_handler))
+        .route("/v1/alerts", post(alerts_handler))
+        .with_state(state.clone());
+    let (tx, rx) = oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await
+            .expect("serve");
+    });
+
+    let cs = Arc::new(
+        CrowdSecLapiEnforcer::new(format!("http://{addr}"), "watcher:pass").expect("build cs"),
+    );
+
+    // Phase 1: 8 concurrent cold-start alerts must perform exactly 1 login.
+    let mut wave1 = Vec::new();
+    for i in 1u8..=8 {
+        let enforcer = Arc::clone(&cs);
+        let cmd = EnforcementCommand::new(
+            EnforcementAction::DropIp {
+                ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, i)),
+                ttl_secs: 600,
+            },
+            None,
+            u64::from(i),
+            1_700_000_000_000,
+            600,
+        );
+        wave1.push(tokio::spawn(async move { enforcer.execute(&cmd).await }));
+    }
+    for h in wave1 {
+        h.await.expect("join wave1").expect("wave1 alert ok");
+    }
+    assert_eq!(state.logins.load(Ordering::SeqCst), 1);
+
+    // Phase 2: expire jwt-concurrent-1; 8 concurrent 401 refreshes must perform exactly 1 more login.
+    state.expire_first_token.store(true, Ordering::SeqCst);
+    let mut wave2 = Vec::new();
+    for i in 11u8..=18 {
+        let enforcer = Arc::clone(&cs);
+        let cmd = EnforcementCommand::new(
+            EnforcementAction::DropIp {
+                ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, i)),
+                ttl_secs: 600,
+            },
+            None,
+            u64::from(i),
+            1_700_000_000_000,
+            600,
+        );
+        wave2.push(tokio::spawn(async move { enforcer.execute(&cmd).await }));
+    }
+    for h in wave2 {
+        h.await.expect("join wave2").expect("wave2 alert ok");
+    }
+    assert_eq!(state.logins.load(Ordering::SeqCst), 2);
+
+    let _ = tx.send(());
+    srv.await.expect("join");
+}

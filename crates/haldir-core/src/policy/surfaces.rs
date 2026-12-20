@@ -17,6 +17,7 @@ pub struct HttpConfig {
     pub upstream_url: Option<String>,
     pub proxy_protocol_v2: bool,
     pub inline_proxy_permits: usize,
+    pub max_connections_per_ip: usize,
     pub tarpit_permits: usize,
     pub tarpit_max_body_bytes: usize,
     pub tarpit_idle_timeout_secs: u64,
@@ -40,6 +41,7 @@ impl Default for HttpConfig {
             upstream_url: None,
             proxy_protocol_v2: false,
             inline_proxy_permits: 1024,
+            max_connections_per_ip: 64,
             tarpit_permits: 256,
             tarpit_max_body_bytes: 32_768,
             tarpit_idle_timeout_secs: 30,
@@ -109,6 +111,12 @@ impl HttpConfig {
         if self.inline_proxy_permits == 0 {
             return Err(ConfigError::InvalidValue {
                 field: "http.inline_proxy_permits",
+                reason: "must be > 0",
+            });
+        }
+        if self.max_connections_per_ip == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "http.max_connections_per_ip",
                 reason: "must be > 0",
             });
         }

@@ -425,13 +425,25 @@ spec:
   </TabItem>
 </Tabs>
 
+<span id="universal-bait" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Universal 13-Stack Bait Injection
+
+In `inline` mode with `http.inject_web_canaries = true`, Haldir negotiates `Accept-Encoding: identity` on local HTML `GET` upstream requests and injects stealth HTML comment, off-screen anchor, and non-URL JSON-LD bait automatically. In `forward_auth` mode, `/_haldir/check` emits `X-Api-Schema-Ref` and you can emit signed HTML/header bait for any backend or proxy:
+
+```bash title="Emit passive bait for 13 stacks"
+# Formats: html|nginx|caddy|wordpress|laravel|express|nextjs|fastapi|django|go|spring|aspnet|rails
+haldir emit-bait --format nginx --config /etc/haldir/haldir.toml --output /etc/nginx/snippets/haldir-bait.conf
+haldir emit-bait --format wordpress --config /etc/haldir/haldir.toml --output /var/www/html/wp-content/mu-plugins/haldir-canary-comment.php
+```
+
 <span id="nat-proxy-v2" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
 ## NAT-Safe Sessions & PROXY v2
 
 Scope forwarding headers to `trusted_proxies`, isolate shared NAT via `ActorKey::Session`, and enable HAProxy `send-proxy-v2`.
 
-`nat_safe_inline_blocking` applies in `mode = "inline"` or `"forward_auth"`; in the default `standalone` mode bans stay keyed by IP. Both modes default to `shadow_mode = true` when the key is not set, so check that it is `false` before expecting a block (`haldir init` writes `shadow_mode = false`).
+`nat_safe_inline_blocking` applies in `mode = "inline"` or `"forward_auth"`; in the default `standalone` mode bans stay keyed by IP. Both modes default to `shadow_mode = true` when the key is not set, so check that it is `false` before expecting a block (`haldir init` writes `shadow_mode = false`). In `forward_auth`, set `http.auto_camouflage = true` with `http.camouflage_probe_url` so the `:8080` maze mirrors your live site's styling.
 
 ```toml title="haldir.toml"
 trusted_proxies = ["127.0.0.1/8", "::1/128", "10.0.0.0/8"]
@@ -439,6 +451,8 @@ nat_safe_inline_blocking = true
 
 [http]
 proxy_protocol_v2 = true   # pair with HAProxy `send-proxy-v2`
+# auto_camouflage = true
+# camouflage_probe_url = "https://app.example.com/"
 
 [ssh]
 proxy_protocol_v2 = true   # optional TCP PROXY v2 for L4 load balancers

@@ -2,6 +2,7 @@
 
 //! Haldir Clean Architecture composition root wiring all workspace crates into one binary.
 
+pub mod audit_writer;
 pub mod bait_emit;
 pub mod banner;
 pub mod canary_cmd;
@@ -22,6 +23,7 @@ pub mod telemetry;
 pub mod top;
 pub mod wp_plugin;
 
+pub use audit_writer::RotatingAuditWriter;
 pub use bait_emit::{BaitFormat, emit_bait, render_bait_snippet};
 pub use banner::{HALDIR_BANNER, print_banner};
 pub use canary_cmd::{
@@ -43,5 +45,5 @@ pub use reload::{ReloadSummary, run_until_shutdown_with_reload};
 pub use runtime::{HaldirRuntime, RuntimeOptions};
 pub use runtime_wiring::wait_for_shutdown_signal;
 pub use secrets::{LoadedSecrets, load_keyring_for_config, load_secrets_for_config};
-pub use telemetry::{build_metrics_renderer, init_tracing};
+pub use telemetry::{build_audit_json_layer, build_metrics_renderer, init_tracing};
 pub use wp_plugin::{derive_wp_semantic_token, emit_wp_plugin, render_wp_mu_plugin};

@@ -13,9 +13,13 @@ use haldir_core::{
 use haldir_enforce::BanVerdict;
 
 use crate::context::{
-    extract_credential_hash, resolve_fingerprint_hex, resolve_request_context, scan_headers_iter,
+    extract_all_credential_hashes, resolve_fingerprint_hex, resolve_request_context,
+    scan_headers_iter,
 };
 use crate::discovery_bait::{DiscoverySurface, build_synthetic_discovery_response};
+use crate::http_guards::{
+    bad_request_close_response, drop_close_response, has_malicious_hop_by_hop_connection,
+};
 use crate::mcp::{
     handle_legacy_messages, handle_legacy_sse, handle_mcp_delete, handle_mcp_get, handle_mcp_post,
 };
@@ -67,8 +71,9 @@ async fn handle_root(
         return resp;
     }
 
+    let snap = state.snapshot();
     let sem_id = deterministic_canary_id(&state.node_secret, "standalone-root", "semantic");
-    let sem_token = state.canary_engine().mint_stateless(
+    let sem_token = snap.canary_engine.mint_stateless(
         CanaryKind::SemanticNonce,
         sem_id,
         DEFAULT_HTTP_SEMANTIC_SCOPE,
@@ -80,7 +85,12 @@ async fn handle_root(
 <p>Service status: operational. API schema available at <a href=\"/openapi.json\">/openapi.json</a>.</p>\
 <p>Perceptual verification: <a href=\"/_internal/verify\">/_internal/verify</a>.</p></body></html>"
     );
-    safe_response(StatusCode::OK, "text/html; charset=utf-8", raw, &state)
+    safe_response_with_origin(
+        StatusCode::OK,
+        "text/html; charset=utf-8",
+        raw,
+        &snap.policy.http.allowed_origin,
+    )
 }
 
 pub(crate) const STANDALONE_ENV_DOMAIN: &str = "standalone-env";
@@ -111,15 +121,21 @@ async fn handle_fake_env(
     if let Err(resp) = guard_or_ctx(&state, peer_ext, &method, &uri, &headers) {
         return resp;
     }
+    let snap = state.snapshot();
     let canary_id =
         deterministic_canary_id(&state.node_secret, STANDALONE_ENV_DOMAIN, STANDALONE_ENV_NAME);
-    let aws = state.canary_engine().mint_aws_keypair(canary_id);
+    let aws = snap.canary_engine.mint_aws_keypair(canary_id);
     let secret = aws.secret.as_deref().unwrap_or("synthetic-placeholder-secret");
     let raw = format!(
         "APP_ENV=staging\nAPP_REGION=us-east-1\nAWS_ACCESS_KEY_ID={}\nAWS_SECRET_ACCESS_KEY={secret}\n",
         aws.token
     );
-    safe_response(StatusCode::OK, "text/plain; charset=utf-8", raw, &state)
+    safe_response_with_origin(
+        StatusCode::OK,
+        "text/plain; charset=utf-8",
+        raw,
+        &snap.policy.http.allowed_origin,
+    )
 }
 
 async fn handle_fake_git_config(
@@ -194,19 +210,22 @@ pub(crate) fn guard_or_ctx(
     uri: &Uri,
     headers: &HeaderMap,
 ) -> Result<RequestContext, Response> {
+    if has_malicious_hop_by_hop_connection(headers) {
+        return Err(bad_request_close_response("invalid connection header"));
+    }
     let ctx = resolve_request_context(resolve_peer(peer_ext), method.as_str(), headers, state);
-    match state.ban_table.check_with_credential_fn(
+    match state.ban_table.check_with_credentials_fn(
         &ctx.actor_key,
-        || extract_credential_hash(headers),
+        || extract_all_credential_hashes(headers),
         now_unix_ms(),
     ) {
-        BanVerdict::Drop => Err((StatusCode::FORBIDDEN, "forbidden").into_response()),
+        BanVerdict::Drop => Err(drop_close_response()),
         BanVerdict::Tarpit => {
             if let Some(resp) = maybe_render_tarpitted_exploit_decoy(state, &ctx, uri, headers) {
                 return Err(resp);
             }
             let Ok(canonical) = normalize_path(uri.path()).or_else(|_| normalize_path("/")) else {
-                return Err((StatusCode::FORBIDDEN, "forbidden").into_response());
+                return Err(drop_close_response());
             };
             let session_id = resolve_fingerprint_hex(&ctx, method.as_str(), headers);
             Err(serve_tarpit_node(state, &session_id, &canonical, accepts_json(headers)))
@@ -245,8 +264,16 @@ fn maybe_render_tarpitted_exploit_decoy(
 }
 
 fn safe_response(status: StatusCode, content_type: &'static str, raw: String, state: &HttpState) -> Response {
-    let policy = state.policy();
-    let body = PassiveOnlySanitizer::sanitize(&raw, &policy.http.allowed_origin)
+    safe_response_with_origin(status, content_type, raw, &state.policy().http.allowed_origin)
+}
+
+fn safe_response_with_origin(
+    status: StatusCode,
+    content_type: &'static str,
+    raw: String,
+    allowed_origin: &str,
+) -> Response {
+    let body = PassiveOnlySanitizer::sanitize(&raw, allowed_origin)
         .map(|safe| safe.as_str().to_owned())
         .unwrap_or_else(|_| "ok".to_owned());
     (
