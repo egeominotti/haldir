@@ -221,3 +221,20 @@ fn test_evaluate_xdp_lookup_with_cidr_concrete_precedence() {
     // Expired CIDR passes.
     assert_eq!(evaluate_xdp_lookup_with_cidr(false, None, drop_cidr, 2_000), XdpVerdict::Pass);
 }
+
+#[test]
+fn test_cidr_block_entry_lpm_alignment_and_roundtrip() {
+    use haldir_ebpf_common::CidrBlockEntry;
+    assert_eq!(size_of::<CidrBlockEntry>(), 12);
+    assert_eq!(align_of::<CidrBlockEntry>(), 4);
+    assert!(size_of::<[u8; 4]>().is_multiple_of(align_of::<CidrBlockEntry>()));
+    assert!(size_of::<Ipv6Key>().is_multiple_of(align_of::<CidrBlockEntry>()));
+    for (action, exp) in [
+        (ACTION_DROP, 0u64),
+        (ACTION_DROP, 0x0123_4567_89ab_cdef),
+        (ACTION_PASS_TO_TARPIT, u64::MAX),
+    ] {
+        let orig = BlockEntry::new(action, exp);
+        assert_eq!(CidrBlockEntry::from_block_entry(orig).to_block_entry(), orig);
+    }
+}

@@ -8,7 +8,7 @@ use arc_swap::ArcSwap;
 use aya::maps::lpm_trie::{Key as LpmKey, LpmTrie};
 use aya::maps::{HashMap, MapData, PerCpuArray};
 use haldir_core::EnforcementCommand;
-use haldir_ebpf_common::{BlockEntry, Ipv6Key, XdpStats};
+use haldir_ebpf_common::{BlockEntry, CidrBlockEntry, Ipv6Key, XdpStats};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use tracing::warn;
 
@@ -30,8 +30,8 @@ pub struct EbpfXdpEnforcer {
     _ebpf: Option<Mutex<aya::Ebpf>>,
     blocklist_v4: Arc<Mutex<HashMap<MapData, u32, BlockEntry>>>,
     blocklist_v6: Arc<Mutex<HashMap<MapData, Ipv6Key, BlockEntry>>>,
-    cidr_v4: Arc<Mutex<Option<LpmTrie<MapData, [u8; 4], BlockEntry>>>>,
-    cidr_v6: Arc<Mutex<Option<LpmTrie<MapData, Ipv6Key, BlockEntry>>>>,
+    cidr_v4: Arc<Mutex<Option<LpmTrie<MapData, [u8; 4], CidrBlockEntry>>>>,
+    cidr_v6: Arc<Mutex<Option<LpmTrie<MapData, Ipv6Key, CidrBlockEntry>>>>,
     xdp_stats: Option<Mutex<PerCpuArray<MapData, XdpStats>>>,
     allowlist_v4: Mutex<LpmTrie<MapData, [u8; 4], u8>>,
     allowlist_v6: Mutex<LpmTrie<MapData, Ipv6Key, u8>>,
@@ -107,8 +107,8 @@ impl EbpfXdpEnforcer {
         let mut blocklist_v6 = open_hash_map::<Ipv6Key, BlockEntry>(root, "BLOCKLIST_V6")?;
         let mut allowlist_v4 = open_lpm_trie::<[u8; 4], u8>(root, "ALLOWLIST_V4")?;
         let mut allowlist_v6 = open_lpm_trie::<Ipv6Key, u8>(root, "ALLOWLIST_V6")?;
-        let mut cidr_v4 = open_lpm_trie::<[u8; 4], BlockEntry>(root, "BLOCKLIST_CIDR_V4").ok();
-        let mut cidr_v6 = open_lpm_trie::<Ipv6Key, BlockEntry>(root, "BLOCKLIST_CIDR_V6").ok();
+        let mut cidr_v4 = open_lpm_trie::<[u8; 4], CidrBlockEntry>(root, "BLOCKLIST_CIDR_V4").ok();
+        let mut cidr_v6 = open_lpm_trie::<Ipv6Key, CidrBlockEntry>(root, "BLOCKLIST_CIDR_V6").ok();
         let xdp_stats = open_per_cpu_array::<XdpStats>(root, "XDP_STATS").ok().map(Mutex::new);
 
         reconcile_allowlist_maps(&mut allowlist_v4, &mut allowlist_v6, &normalized)?;
@@ -207,7 +207,8 @@ impl Enforcer for EbpfXdpEnforcer {
                                 continue;
                             }
                             if let Some(map) = guard.as_mut() {
-                                map.insert(&LpmKey::new(prefix_len, octets), &write.entry, 0)
+                                let entry = CidrBlockEntry::from_block_entry(write.entry);
+                                map.insert(&LpmKey::new(prefix_len, octets), &entry, 0)
                                     .map_err(|err| EnforceError::Ebpf(format!("BLOCKLIST_CIDR_V4 insert: {err}")))?;
                             }
                         }
@@ -218,7 +219,8 @@ impl Enforcer for EbpfXdpEnforcer {
                                 if allowlist.load().iter().any(|a| a.contains(&canon)) { continue; }
                             }
                             if let Some(map) = guard.as_mut() {
-                                map.insert(&LpmKey::new(prefix_len, key), &write.entry, 0)
+                                let entry = CidrBlockEntry::from_block_entry(write.entry);
+                                map.insert(&LpmKey::new(prefix_len, key), &entry, 0)
                                     .map_err(|err| EnforceError::Ebpf(format!("BLOCKLIST_CIDR_V6 insert: {err}")))?;
                             }
                         }

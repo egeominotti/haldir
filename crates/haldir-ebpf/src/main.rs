@@ -9,7 +9,7 @@ use aya_ebpf::{
     programs::XdpContext,
 };
 use haldir_ebpf_common::{
-    BlockEntry, Ipv6Key, XdpStats, XdpVerdict, evaluate_xdp_lookup_with_cidr,
+    BlockEntry, CidrBlockEntry, Ipv6Key, XdpStats, XdpVerdict, evaluate_xdp_lookup_with_cidr,
 };
 
 const MAX_ALLOWLIST_ENTRIES: usize = 65_536;
@@ -53,12 +53,14 @@ static BLOCKLIST_V6: LruHashMap<Ipv6Key, BlockEntry, MAX_BLOCKLIST_ENTRIES> = Lr
 /// Blocklisted IPv4 CIDR prefixes (`BPF_MAP_TYPE_LPM_TRIE`), checked strictly AFTER `ALLOWLIST_V4`
 /// and exact `BLOCKLIST_V4` (`PASS_TO_TARPIT` supersedes CIDR `DROP`).
 #[btf_map(pin_by_name)]
-static BLOCKLIST_CIDR_V4: LpmTrie<[u8; 4], BlockEntry, MAX_BLOCKLIST_CIDR_ENTRIES> = LpmTrie::new();
+static BLOCKLIST_CIDR_V4: LpmTrie<[u8; 4], CidrBlockEntry, MAX_BLOCKLIST_CIDR_ENTRIES> =
+    LpmTrie::new();
 
 /// Blocklisted IPv6 CIDR prefixes (e.g. `/64` rotation bans & mirrored `::ffff:a.b.c.d/(96+p)`),
 /// checked strictly AFTER `ALLOWLIST_V6` and exact `BLOCKLIST_V6`.
 #[btf_map(pin_by_name)]
-static BLOCKLIST_CIDR_V6: LpmTrie<Ipv6Key, BlockEntry, MAX_BLOCKLIST_CIDR_ENTRIES> = LpmTrie::new();
+static BLOCKLIST_CIDR_V6: LpmTrie<Ipv6Key, CidrBlockEntry, MAX_BLOCKLIST_CIDR_ENTRIES> =
+    LpmTrie::new();
 
 /// Per-CPU packet verdict telemetry counters read by userspace for `/metrics` and `haldir top`.
 #[btf_map(pin_by_name)]
@@ -146,7 +148,7 @@ fn handle_ipv4(l3_start: usize, end: usize) -> Result<u32, ()> {
         // SAFETY: `BLOCKLIST_V4` is a pinned BTF LruHashMap; the returned reference is
         // immediately copied by value before any map mutation can occur.
         let exact_entry = unsafe { BLOCKLIST_V4.get(&block_key) }.copied();
-        let cidr_entry = BLOCKLIST_CIDR_V4.get(&lpm_key).copied();
+        let cidr_entry = BLOCKLIST_CIDR_V4.get(&lpm_key).copied().map(CidrBlockEntry::to_block_entry);
         let now_ns = if exact_entry.is_some() || cidr_entry.is_some() {
             // SAFETY: `bpf_ktime_get_ns` takes no arguments and is safe in XDP context.
             unsafe { bpf_ktime_get_ns() }
@@ -182,7 +184,7 @@ fn handle_ipv6(l3_start: usize, end: usize) -> Result<u32, ()> {
         // SAFETY: `BLOCKLIST_V6` is a pinned BTF LruHashMap; the returned reference is
         // immediately copied by value before any map mutation can occur.
         let exact_entry = unsafe { BLOCKLIST_V6.get(&key) }.copied();
-        let cidr_entry = BLOCKLIST_CIDR_V6.get(&lpm_key).copied();
+        let cidr_entry = BLOCKLIST_CIDR_V6.get(&lpm_key).copied().map(CidrBlockEntry::to_block_entry);
         let now_ns = if exact_entry.is_some() || cidr_entry.is_some() {
             // SAFETY: `bpf_ktime_get_ns` takes no arguments and is safe in XDP context.
             unsafe { bpf_ktime_get_ns() }

@@ -44,6 +44,34 @@ impl BlockEntry {
     }
 }
 
+/// 4-byte-aligned BPF map value for `BLOCKLIST_CIDR_V4` / `BLOCKLIST_CIDR_V6` (`LpmTrie`).
+/// Splitting `expires_ns` keeps `align_of == 4` (zero padding) so `[u8; 4]` & `Ipv6Key` align.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CidrBlockEntry {
+    pub action: u32,
+    pub expires_ns_lo: u32,
+    pub expires_ns_hi: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<CidrBlockEntry>() == 12);
+const _: () = assert!(core::mem::align_of::<CidrBlockEntry>() == 4);
+const _: () = assert!(core::mem::offset_of!(CidrBlockEntry, action) == 0);
+const _: () = assert!(core::mem::offset_of!(CidrBlockEntry, expires_ns_lo) == 4);
+const _: () = assert!(core::mem::offset_of!(CidrBlockEntry, expires_ns_hi) == 8);
+
+impl CidrBlockEntry {
+    #[must_use]
+    pub const fn from_block_entry(entry: BlockEntry) -> Self {
+        Self { action: entry.action, expires_ns_lo: entry.expires_ns as u32, expires_ns_hi: (entry.expires_ns >> 32) as u32 }
+    }
+
+    #[must_use]
+    pub const fn to_block_entry(self) -> BlockEntry {
+        BlockEntry::new(self.action, (self.expires_ns_lo as u64) | ((self.expires_ns_hi as u64) << 32))
+    }
+}
+
 /// BPF map key for IPv6 addresses in `ALLOWLIST_V6` and `BLOCKLIST_V6`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +196,12 @@ pub const fn evaluate_xdp_lookup_with_cidr(
 #[cfg(feature = "user")]
 #[allow(unsafe_code)]
 unsafe impl aya::Pod for BlockEntry {}
+
+// SAFETY: `CidrBlockEntry` is `#[repr(C)]` with three `u32` fields (12 bytes, alignment 4,
+// zero implicit padding bytes), and every initialized byte pattern is valid.
+#[cfg(feature = "user")]
+#[allow(unsafe_code)]
+unsafe impl aya::Pod for CidrBlockEntry {}
 
 // SAFETY: `Ipv6Key` is `#[repr(C)]` wrapping `[u8; 16]` (16 bytes, alignment 1,
 // zero padding bytes), and every initialized byte pattern is valid.

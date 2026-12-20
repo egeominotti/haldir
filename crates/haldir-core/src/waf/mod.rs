@@ -16,7 +16,7 @@ use crate::policy::WafConfig;
 pub use anomaly::{AdaptiveRateGuard, MAX_RATE_TRACKED_IPS, detect_protocol_anomaly};
 
 #[cfg(kani)]
-pub(super) use decode::has_raw_or_encoded_backslash;
+use decode::has_raw_or_encoded_backslash;
 use decode::{
     MAX_FIELD_SCAN_BYTES, STACK_DECODE_BYTES, decode_percent_3pass, visit_cookie_values,
 };

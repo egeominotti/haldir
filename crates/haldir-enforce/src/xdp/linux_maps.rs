@@ -2,7 +2,7 @@ use std::path::Path;
 
 use aya::maps::lpm_trie::{Key as LpmKey, LpmTrie};
 use aya::maps::{HashMap, Map, MapData, PerCpuArray};
-use haldir_ebpf_common::{BlockEntry, Ipv6Key, XdpStats};
+use haldir_ebpf_common::{BlockEntry, CidrBlockEntry, Ipv6Key, XdpStats};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
 use super::{
@@ -156,8 +156,8 @@ pub(super) fn read_xdp_stats_map(
 }
 
 pub(super) fn purge_allowlisted_cidr_blocklist(
-    cidr_v4: &mut LpmTrie<MapData, [u8; 4], BlockEntry>,
-    cidr_v6: &mut LpmTrie<MapData, Ipv6Key, BlockEntry>,
+    cidr_v4: &mut LpmTrie<MapData, [u8; 4], CidrBlockEntry>,
+    cidr_v6: &mut LpmTrie<MapData, Ipv6Key, CidrBlockEntry>,
     normalized_allowlist: &[IpNet],
 ) -> Result<(), EnforceError> {
     if normalized_allowlist.is_empty() {
