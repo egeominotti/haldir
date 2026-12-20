@@ -1,9 +1,11 @@
+use std::net::IpAddr;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::filters::{EventFilter, MAX_SEARCH_QUERY_CHARS};
 use super::state::{ActiveTab, TuiState};
 
-/// Result of handling one terminal keyboard event.
+/// Result of handling one terminal keyboard or mouse event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyOutcome {
     Continue,
@@ -11,6 +13,8 @@ pub enum KeyOutcome {
     Refresh,
     ReplayDemo,
     ExportSnapshot,
+    ConfirmUnban(IpAddr),
+    ConfirmRequeue,
 }
 
 impl TuiState {
@@ -22,6 +26,32 @@ impl TuiState {
         if self.search_editing {
             return self.handle_search_key(key);
         }
+        if let Some(ip) = self.confirm_unban {
+            match key.code {
+                KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                    self.confirm_unban = None;
+                    return KeyOutcome::ConfirmUnban(ip);
+                }
+                KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc => {
+                    self.confirm_unban = None;
+                }
+                _ => {}
+            }
+            return KeyOutcome::Continue;
+        }
+        if self.confirm_requeue {
+            match key.code {
+                KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                    self.confirm_requeue = false;
+                    return KeyOutcome::ConfirmRequeue;
+                }
+                KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc => {
+                    self.confirm_requeue = false;
+                }
+                _ => {}
+            }
+            return KeyOutcome::Continue;
+        }
         if self.show_help {
             if matches!(
                 key.code,
@@ -32,7 +62,10 @@ impl TuiState {
             return KeyOutcome::Continue;
         }
         if self.show_detail {
-            if matches!(
+            if key.code == KeyCode::Char('u') {
+                self.show_detail = false;
+                self.request_unban_selected();
+            } else if matches!(
                 key.code,
                 KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q' | ' ')
             ) {
@@ -104,6 +137,14 @@ impl TuiState {
                 KeyOutcome::Continue
             }
             KeyCode::Char('e') => KeyOutcome::ExportSnapshot,
+            KeyCode::Char('u') => {
+                self.request_unban_selected();
+                KeyOutcome::Continue
+            }
+            KeyCode::Char('x') => {
+                self.request_requeue_dead_letters();
+                KeyOutcome::Continue
+            }
             KeyCode::Char(' ') => {
                 self.paused = !self.paused;
                 KeyOutcome::Continue
@@ -161,7 +202,7 @@ impl TuiState {
         }
     }
 
-    fn scroll_active(&mut self, delta: isize) {
+    pub(crate) fn scroll_active(&mut self, delta: isize) {
         let step = delta.unsigned_abs();
         let (slot, len) = self.active_cursor_mut();
         let max_idx = len.saturating_sub(1);

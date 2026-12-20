@@ -34,6 +34,17 @@ pub struct MetricsSnapshot {
     pub http_connections_shed: u64,
     pub proxy_v2_rejected: u64,
     pub tls_handshake_errors: u64,
+    pub tetragon_events: u64,
+    pub tetragon_trips: u64,
+    pub tetragon_reconnects: u64,
+    pub enforcer_ok: u64,
+    pub enforcer_err: u64,
+    pub enforcer_xdp_ok: u64,
+    pub enforcer_cloudflare_ok: u64,
+    pub enforcer_crowdsec_ok: u64,
+    pub enforcer_alert_ok: u64,
+    pub outbox_dead_letter_metric: u64,
+    pub exploit_by_kind: Vec<(String, u64)>,
 }
 
 /// One active delivered enforcement row formatted for the Active Bans table.

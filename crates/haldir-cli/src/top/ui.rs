@@ -5,7 +5,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, ListItem, Paragraph};
 
 use super::discovery::{format_clock_hms, format_elapsed};
-use super::modals::{render_detail_modal, render_help_modal};
+use super::modals::{render_confirm_modal, render_detail_modal, render_help_modal};
+use super::mouse::FooterAction;
 use super::state::{ActiveTab, EventRow, TuiState};
 use super::tab_bans::render_bans;
 use super::tab_maze::render_maze;
@@ -26,6 +27,7 @@ pub(crate) const OFFLINE_BANNER: &str =
 
 /// Renders the full interactive `haldir top` layout onto a `ratatui` frame.
 pub fn render_root(frame: &mut Frame<'_>, state: &mut TuiState) {
+    state.hitboxes.reset_frame();
     let area = frame.area();
     if area.width < 20 || area.height < 8 {
         let msg = Paragraph::new("Terminal too small (min 20x8). Resize or press q.")
@@ -46,7 +48,7 @@ pub fn render_root(frame: &mut Frame<'_>, state: &mut TuiState) {
         [chunks[0], chunks[1], chunks[2], chunks[3]];
 
     render_header(frame, header_area, state);
-    render_tab_bar(frame, tab_area, state.tab);
+    render_tab_bar(frame, tab_area, state);
 
     match state.tab {
         ActiveTab::Overview => render_overview(frame, body_area, state),
@@ -56,8 +58,10 @@ pub fn render_root(frame: &mut Frame<'_>, state: &mut TuiState) {
     }
 
     render_footer(frame, footer_area, state);
-    if state.show_help {
-        render_help_modal(frame, area);
+    if state.confirm_unban.is_some() || state.confirm_requeue {
+        render_confirm_modal(frame, area, state);
+    } else if state.show_help {
+        render_help_modal(frame, area, state);
     } else if state.show_detail {
         render_detail_modal(frame, area, state);
     }
@@ -74,19 +78,13 @@ fn title_line(title: &str, border_color: Color) -> Line<'_> {
 }
 
 pub(crate) fn card_block(title: &str, border_color: Color) -> Block<'_> {
-    Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Plain)
-        .border_style(Style::default().fg(border_color))
-        .title(title_line(title, border_color))
+    Block::default().borders(Borders::ALL).border_type(BorderType::Plain)
+        .border_style(Style::default().fg(border_color)).title(title_line(title, border_color))
 }
 
 pub(crate) fn double_block(title: &str, border_color: Color) -> Block<'_> {
-    Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Double)
-        .border_style(Style::default().fg(border_color))
-        .title(title_line(title, border_color))
+    Block::default().borders(Borders::ALL).border_type(BorderType::Double)
+        .border_style(Style::default().fg(border_color)).title(title_line(title, border_color))
 }
 
 fn render_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
@@ -135,14 +133,22 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     );
 }
 
-fn render_tab_bar(frame: &mut Frame<'_>, area: Rect, active: ActiveTab) {
+fn render_tab_bar(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
     let mut spans = Vec::with_capacity(ActiveTab::ALL.len().saturating_mul(2));
+    let mut x = area.x;
     for (i, tab) in ActiveTab::ALL.iter().enumerate() {
         if i > 0 {
             spans.push(Span::styled(" :: ", Style::default().fg(MUTED)));
+            x = x.saturating_add(4);
         }
         let text = format!(" [{}] ", tab.label());
-        let style = if *tab == active {
+        let w = u16::try_from(text.chars().count()).unwrap_or(14);
+        if x < area.x.saturating_add(area.width) {
+            let clamped = w.min(area.x.saturating_add(area.width).saturating_sub(x));
+            state.hitboxes.tab_rects.push((*tab, Rect::new(x, area.y, clamped, 1)));
+        }
+        x = x.saturating_add(w);
+        let style = if *tab == state.tab {
             Style::default().fg(Color::Black).bg(BRAND).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(SUBTLE)
@@ -152,52 +158,55 @@ fn render_tab_bar(frame: &mut Frame<'_>, area: Rect, active: ActiveTab) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
     let spans = if state.search_editing {
         vec![
             key_span("[Type]"),
-            Span::styled(" Search query  ", Style::default().fg(SUBTLE)),
-            key_span("[Backspace]"),
-            Span::styled(" Delete  ", Style::default().fg(SUBTLE)),
+            Span::styled(" Query ", Style::default().fg(SUBTLE)),
             key_span("[Enter]"),
-            Span::styled(" Apply  ", Style::default().fg(SUBTLE)),
+            Span::styled(" Apply ", Style::default().fg(SUBTLE)),
             key_span("[Esc]"),
-            Span::styled(" Clear & Cancel", Style::default().fg(SUBTLE)),
+            Span::styled(" Cancel", Style::default().fg(SUBTLE)),
         ]
     } else {
-        vec![
-            key_span("[1-4/Tab]"),
-            Span::styled(" Tabs  ", Style::default().fg(SUBTLE)),
-            key_span("[/]"),
-            Span::styled(" Search  ", Style::default().fg(SUBTLE)),
-            key_span("[f]"),
-            Span::styled(" Filter  ", Style::default().fg(SUBTLE)),
-            key_span("[Enter]"),
-            Span::styled(" Inspect  ", Style::default().fg(SUBTLE)),
-            key_span("[e]"),
-            Span::styled(" Export  ", Style::default().fg(SUBTLE)),
-            key_span("[?]"),
-            Span::styled(" Help  ", Style::default().fg(SUBTLE)),
-            key_span("[q]"),
-            Span::styled(" Quit", Style::default().fg(SUBTLE)),
-        ]
+        let op_btn = if state.tab == ActiveTab::Traps {
+            ("[x]", " Requeue ", FooterAction::Requeue)
+        } else {
+            ("[u]", " Unban ", FooterAction::Unban)
+        };
+        let items: [(&str, &str, FooterAction); 8] = [
+            ("[/]", " Search ", FooterAction::Search),
+            ("[f]", " Filter ", FooterAction::Filter),
+            ("[Enter]", " Inspect ", FooterAction::Inspect),
+            op_btn,
+            ("[e]", " Export ", FooterAction::Export),
+            ("[Spc]", " Pause ", FooterAction::Pause),
+            ("[?]", " Help ", FooterAction::Help),
+            ("[q]", " Quit", FooterAction::Quit),
+        ];
+        let mut out = Vec::with_capacity(items.len().saturating_mul(2));
+        let mut x = area.x;
+        let max_x = area.x.saturating_add(area.width);
+        for (k, lbl, act) in items {
+            let w = u16::try_from(k.chars().count().saturating_add(lbl.chars().count())).unwrap_or(10);
+            if x < max_x {
+                let cw = w.min(max_x.saturating_sub(x));
+                state.hitboxes.footer_buttons.push((Rect::new(x, area.y, cw, 1), act));
+            }
+            x = x.saturating_add(w);
+            out.push(key_span(k));
+            out.push(Span::styled(lbl, Style::default().fg(SUBTLE)));
+        }
+        out
     };
 
     if let Some(toast) = state.active_toast(state.last_updated_ms) {
         let toast_w = u16::try_from(toast.chars().count().saturating_add(2))
-            .unwrap_or(28)
-            .min(area.width / 2)
-            .max(8);
+            .unwrap_or(28).min(area.width / 2).max(8);
         let cols = Layout::horizontal([Constraint::Min(10), Constraint::Length(toast_w)]).split(area);
         frame.render_widget(Paragraph::new(Line::from(spans)), cols[0]);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                format!(" {toast} "),
-                Style::default().fg(Color::Black).bg(OK).add_modifier(Modifier::BOLD),
-            )))
-            .alignment(Alignment::Right),
-            cols[1],
-        );
+        let badge = Span::styled(format!(" {toast} "), Style::default().fg(Color::Black).bg(OK).add_modifier(Modifier::BOLD));
+        frame.render_widget(Paragraph::new(Line::from(badge)).alignment(Alignment::Right), cols[1]);
     } else {
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
@@ -233,11 +242,7 @@ pub(crate) fn stat_line(label: &str, value: &str, color: Color) -> Line<'static>
 pub(crate) fn viewport_window(total: usize, cursor: usize, height: usize) -> (usize, usize, usize) {
     let inner_h = height.max(1);
     let selected = cursor.min(total.saturating_sub(1));
-    let start = if selected >= inner_h {
-        selected.saturating_add(1).saturating_sub(inner_h)
-    } else {
-        0
-    };
+    let start = if selected >= inner_h { selected.saturating_add(1).saturating_sub(inner_h) } else { 0 };
     let end = start.saturating_add(inner_h).min(total);
     (selected, start, end)
 }

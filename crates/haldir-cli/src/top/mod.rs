@@ -1,3 +1,4 @@
+pub mod actions;
 pub mod client;
 pub mod demo;
 mod demo_rig;
@@ -5,8 +6,11 @@ mod demo_tui;
 pub mod discovery;
 pub mod filters;
 pub mod input;
+mod metrics_parse;
 pub mod modals;
+mod modals_confirm;
 pub mod model;
+pub mod mouse;
 pub mod plain;
 pub mod state;
 mod tab_bans;
@@ -25,11 +29,13 @@ use haldir_storage::SqliteStore;
 use crate::error::CliError;
 use crate::runtime_wiring::wait_for_shutdown_signal;
 
+pub use actions::extract_ip_from_target;
 pub use demo::{DemoOptions, DemoReport, run_demo};
 pub use discovery::{DiscoveredConfig, discover_config, read_store_view};
 pub use filters::EventFilter;
 pub use input::KeyOutcome;
 pub use modals::export_snapshot_json;
+pub use mouse::{FooterAction, UiHitboxes};
 pub use plain::{RenderOptions, parse_prometheus_metrics, render_dashboard, should_use_color};
 pub use state::{
     ActiveTab, BanRow, DashboardState, EventRow, MazeProgress, MetricsSnapshot, StoreSnapshot,

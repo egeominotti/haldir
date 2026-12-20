@@ -4,12 +4,15 @@ use std::process::Command;
 use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::get;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use haldir_cli::load_keyring_for_config;
 use haldir_cli::top::{
     ActiveTab, BanRow, DashboardState, DemoOptions, EventFilter, EventRow, KeyOutcome,
     MazeProgress, RenderOptions, StoreSnapshot, TuiState, discover_config, export_snapshot_json,
-    parse_prometheus_metrics, read_store_view, render_dashboard, render_root, run_demo,
+    extract_ip_from_target, parse_prometheus_metrics, read_store_view, render_dashboard,
+    render_root, run_demo,
 };
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryEngine, CanaryId, CanaryKind, CanaryTripRecord,
@@ -881,4 +884,237 @@ haldir_waf_bridge_alerts_total{source=\"envoy\",action=\"drop\"} 1
     state.show_detail = true;
     let mut tiny = Terminal::new(TestBackend::new(18, 6)).expect("tiny backend");
     tiny.draw(|f| render_root(f, &mut state)).expect("draw tiny live modal");
+}
+
+#[test]
+fn test_tui_mouse_navigation_scroll_double_click_unban_and_v021_metrics() {
+    let parsed = parse_prometheus_metrics(
+        "\
+haldir_runtime_up 1
+haldir_tetragon_events_total{transport=\"grpc\"} 3216
+haldir_tetragon_trips_total 2
+haldir_tetragon_reconnects_total 1
+haldir_exploit_traps_total{kind=\"webshell_probe\"} 16
+haldir_exploit_traps_total{kind=\"log4shell_jndi\"} 7
+haldir_exploit_traps_total{kind=\"structural_sqli\"} 2
+haldir_enforcer_deliveries_total{enforcer=\"ebpf_xdp\",status=\"ok\"} 5
+haldir_enforcer_deliveries_total{enforcer=\"cloudflare\",status=\"ok\"} 3
+haldir_enforcer_deliveries_total{enforcer=\"crowdsec\",status=\"ok\"} 2
+haldir_enforcer_deliveries_total{enforcer=\"alert_sink\",status=\"ok\"} 4
+haldir_enforcer_deliveries_total{enforcer=\"webhook\",status=\"err\"} 1
+",
+    );
+    assert_eq!(parsed.tetragon_events, 3216);
+    assert_eq!(parsed.tetragon_trips, 2);
+    assert_eq!(parsed.tetragon_reconnects, 1);
+    assert_eq!(parsed.exploit_traps, 25);
+    assert_eq!(parsed.exploit_by_kind[0], ("webshell_probe".to_owned(), 16));
+    assert_eq!(parsed.exploit_by_kind[1], ("log4shell_jndi".to_owned(), 7));
+    assert_eq!(parsed.enforcer_ok, 14);
+    assert_eq!(parsed.enforcer_err, 1);
+    assert_eq!(parsed.enforcer_xdp_ok, 5);
+    assert_eq!(parsed.enforcer_cloudflare_ok, 3);
+    assert_eq!(parsed.enforcer_crowdsec_ok, 2);
+    assert_eq!(parsed.enforcer_alert_ok, 4);
+
+    // IP extraction covers bare IPv4/IPv6, session format, and live BanTable format.
+    assert_eq!(
+        extract_ip_from_target("203.0.113.42"),
+        Some("203.0.113.42".parse().expect("ip"))
+    );
+    assert_eq!(
+        extract_ip_from_target("sess:203.0.113.42:85142c"),
+        Some("203.0.113.42".parse().expect("ip"))
+    );
+    assert_eq!(
+        extract_ip_from_target("203.0.113.42 (session:ffd241eb)"),
+        Some("203.0.113.42".parse().expect("ip"))
+    );
+    assert_eq!(
+        extract_ip_from_target("sess:2001:db8::1:abcd12"),
+        Some("2001:db8::1".parse().expect("ip6"))
+    );
+    assert_eq!(extract_ip_from_target("canary:abcdef01"), None);
+
+    let mut state = TuiState::new_live(
+        "http://127.0.0.1:9090/metrics".to_owned(),
+        "forward_auth".to_owned(),
+        1000,
+        1_700_000_000_000,
+    );
+    state.online = true;
+    state.bans_live_ram = true;
+    state.metrics = parsed;
+    let mut snap = StoreSnapshot::default();
+    snap.counts.outbox_dead_letter = 2;
+    state.store = Some(snap);
+    state.bans = vec![
+        BanRow {
+            id: "ram-001".to_owned(),
+            action: "tarpit_ip".to_owned(),
+            target: "198.51.100.44 (session:a1b2c3d4)".to_owned(),
+            status: "active (29m50s)".to_owned(),
+            created: "LIVE RAM".to_owned(),
+        },
+        BanRow {
+            id: "ram-002".to_owned(),
+            action: "drop_ip".to_owned(),
+            target: "203.0.113.99".to_owned(),
+            status: "active (59m00s)".to_owned(),
+            created: "LIVE RAM".to_owned(),
+        },
+    ];
+    state.events = vec![
+        EventRow {
+            time: "15:45:02".to_owned(),
+            decision: "serve_tarpit".to_owned(),
+            actor_class: "AiAgent".to_owned(),
+            actor: "sess:198.51.100.44:a1b2c3".to_owned(),
+            reason: "canary:semantic_nonce:/_internal/audit/abc".to_owned(),
+            shadow_mode: false,
+        },
+        EventRow {
+            time: "15:44:01".to_owned(),
+            decision: "serve_tarpit".to_owned(),
+            actor_class: "AiAgent".to_owned(),
+            actor: "sess:198.51.100.44:a1b2c3".to_owned(),
+            reason: "exploit_trap:log4shell_jndi".to_owned(),
+            shadow_mode: false,
+        },
+        EventRow {
+            time: "15:43:00".to_owned(),
+            decision: "drop_ip".to_owned(),
+            actor_class: "Scanner".to_owned(),
+            actor: "203.0.113.99".to_owned(),
+            reason: "exploit_trap:webshell_probe".to_owned(),
+            shadow_mode: false,
+        },
+    ];
+    assert_eq!(state.html_comment_trips(), 1);
+
+    let mut term = Terminal::new(TestBackend::new(112, 30)).expect("backend");
+    let mouse = |kind, col, row| MouseEvent {
+        kind,
+        column: col,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    // Draw Tab 1 (Overview) to populate hitboxes.
+    term.draw(|f| render_root(f, &mut state)).expect("draw overview");
+    assert_eq!(state.hitboxes.tab_rects.len(), 4);
+    let list_rect = state.hitboxes.list_rect.expect("overview list rect");
+
+    // Single left-click selects row 1, then double-click opens Forensic Kill-Chain Inspector.
+    assert_eq!(
+        state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), list_rect.x + 2, list_rect.y + 1), 1000),
+        KeyOutcome::Continue
+    );
+    assert_eq!(state.event_scroll, 1);
+    assert!(!state.show_detail);
+    assert_eq!(
+        state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), list_rect.x + 2, list_rect.y + 1), 1200),
+        KeyOutcome::Continue
+    );
+    assert!(state.show_detail);
+
+    // Render Inspector modal: verify Actor Kill-Chain + clickable [u: Unban] button!
+    term.draw(|f| render_root(f, &mut state)).expect("draw kill-chain modal");
+    let modal_txt = buffer_text(&term);
+    assert!(modal_txt.contains("ACTOR KILL-CHAIN SUMMARY"), "missing kill-chain: {modal_txt}");
+    assert!(modal_txt.contains("2 event(s)"), "missing actor event count: {modal_txt}");
+    assert!(modal_txt.contains("Unban 198.51.100.44"), "missing unban button: {modal_txt}");
+
+    // Click primary button in Inspector -> opens Confirm Live Unban modal!
+    let unban_btn = state.hitboxes.modal_primary_btn.expect("inspector unban btn");
+    assert_eq!(
+        state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), unban_btn.x + 1, unban_btn.y), 1400),
+        KeyOutcome::Continue
+    );
+    assert_eq!(state.confirm_unban, Some("198.51.100.44".parse().expect("ip")));
+
+    // Render Confirm Unban modal and click YES button -> emits ConfirmUnban(ip)!
+    term.draw(|f| render_root(f, &mut state)).expect("draw confirm unban");
+    let confirm_txt = buffer_text(&term);
+    assert!(confirm_txt.contains("CONFIRM LIVE UNBAN"), "missing confirm modal: {confirm_txt}");
+    let yes_btn = state.hitboxes.modal_primary_btn.expect("confirm yes btn");
+    assert_eq!(
+        state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), yes_btn.x + 1, yes_btn.y), 1600),
+        KeyOutcome::ConfirmUnban("198.51.100.44".parse().expect("ip"))
+    );
+    assert!(state.confirm_unban.is_none());
+
+    // Click Tab 2 (`Active Bans`) via mouse -> switches tab and renders LIVE RAM badge!
+    term.draw(|f| render_root(f, &mut state)).expect("redraw overview");
+    let (_, tab2_rect) = state.hitboxes.tab_rects[1];
+    assert_eq!(
+        state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), tab2_rect.x + 2, tab2_rect.y), 1800),
+        KeyOutcome::Continue
+    );
+    assert_eq!(state.tab, ActiveTab::Bans);
+    term.draw(|f| render_root(f, &mut state)).expect("draw bans live ram");
+    let bans_txt = buffer_text(&term);
+    assert!(bans_txt.contains("LIVE RAM"), "missing LIVE RAM badge: {bans_txt}");
+
+    // Mouse scroll wheel down advances selection in Bans table.
+    assert_eq!(
+        state.handle_mouse(mouse(MouseEventKind::ScrollDown, 10, 10), 1900),
+        KeyOutcome::Continue
+    );
+    assert_eq!(state.ban_selected, 1);
+
+    // Click Tab 3 (`Traps & Canaries`) via mouse -> renders Tetragon, SIMD breakdown & Requeue!
+    let (_, tab3_rect) = state.hitboxes.tab_rects[2];
+    assert_eq!(
+        state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), tab3_rect.x + 2, tab3_rect.y), 2000),
+        KeyOutcome::Continue
+    );
+    assert_eq!(state.tab, ActiveTab::Traps);
+    term.draw(|f| render_root(f, &mut state)).expect("draw traps v021");
+    let traps_txt = buffer_text(&term);
+    assert!(traps_txt.contains("SIMD EXPLOIT SIGNATURES"), "missing SIMD card: {traps_txt}");
+    assert!(traps_txt.contains("webshell_probe: 16"), "missing webshell_probe breakdown: {traps_txt}");
+    assert!(traps_txt.contains("CILIUM TETRAGON & ENFORCERS"), "missing Tetragon section: {traps_txt}");
+    assert!(traps_txt.contains("3216 / 2"), "missing Tetragon events/trips: {traps_txt}");
+    assert!(traps_txt.contains("5 / 3 / 2 / 4"), "missing XDP/CF/CS/Alerts counts: {traps_txt}");
+
+    // Press `x` then `y` -> confirms dead-letter outbox requeue!
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    assert_eq!(state.handle_key(press(KeyCode::Char('x'))), KeyOutcome::Continue);
+    assert!(state.confirm_requeue);
+    assert_eq!(state.handle_key(press(KeyCode::Char('y'))), KeyOutcome::ConfirmRequeue);
+    assert!(!state.confirm_requeue);
+}
+
+#[tokio::test]
+async fn test_read_store_view_orders_audit_events_newest_first() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = SqliteStore::open(&dir.path().join("haldir.db")).expect("open sqlite");
+    let ip1: std::net::IpAddr = "198.51.100.1".parse().expect("ip1");
+    let ip2: std::net::IpAddr = "198.51.100.2".parse().expect("ip2");
+    for (ts, ip, reason) in [
+        (1_700_000_010_000u64, ip1, "older_event"),
+        (1_700_000_020_000u64, ip2, "newest_event"),
+    ] {
+        let audit = AuditRecord {
+            timestamp_ms: ts,
+            actor: ActorKey::Ip(ip),
+            actor_class: ActorClass::AiAgent,
+            containment: ContainmentState::Tarpitted,
+            offense_count: 1,
+            canary_id: None,
+            canary_kind: None,
+            action: None,
+            decision: "serve_tarpit".to_owned(),
+            shadow_mode: false,
+            reason: reason.to_owned(),
+        };
+        store.record_audit(&audit).expect("record audit");
+    }
+    let view = read_store_view(&store).await.expect("store view");
+    let _ = store.close_async().await;
+    assert_eq!(view.event_rows.len(), 2);
+    assert_eq!(view.event_rows[0].reason, "newest_event");
+    assert_eq!(view.event_rows[1].reason, "older_event");
+    assert!(view.summary.recent_events[0].contains("newest_event"));
 }

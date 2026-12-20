@@ -55,8 +55,12 @@ pub(crate) fn render_bans(frame: &mut Frame<'_>, area: Rect, state: &mut TuiStat
     }
 
     let filtered = state.filtered_bans();
-    let table_title =
-        format!("ACTIVE BANS  [{}/{}]  (↑↓/jk · Enter inspect)", filtered.len(), state.bans.len());
+    let src_tag = if state.bans_live_ram { "LIVE RAM" } else { "SQLite" };
+    let table_title = format!(
+        "ACTIVE BANS [{src_tag}]  [{}/{}]  (Click/↑↓ · Enter inspect · u unban)",
+        filtered.len(),
+        state.bans.len()
+    );
     if filtered.is_empty() {
         let msg = if state.store.is_none() && state.bans.is_empty() {
             "No SQLite database connected. Start with --config haldir.toml or --sqlite-path <db>."
@@ -108,6 +112,14 @@ pub(crate) fn render_bans(frame: &mut Frame<'_>, area: Rect, state: &mut TuiStat
             ])
         })
         .collect();
+    let block = double_block(&table_title, SUBTLE);
+    let inner_tbl = block.inner(chunks[idx]);
+    let body_rect = Rect::new(
+        inner_tbl.x,
+        inner_tbl.y.saturating_add(1),
+        inner_tbl.width,
+        inner_tbl.height.saturating_sub(1),
+    );
     let table = Table::new(
         rows,
         [
@@ -119,16 +131,18 @@ pub(crate) fn render_bans(frame: &mut Frame<'_>, area: Rect, state: &mut TuiStat
         ],
     )
     .header(header)
-    .block(double_block(&table_title, SUBTLE))
+    .block(block)
     .row_highlight_style(Style::default().bg(BRAND).fg(Color::Black).add_modifier(Modifier::BOLD))
     .highlight_symbol("▸ ");
     let mut table_state = TableState::default().with_selected(Some(selected));
     frame.render_stateful_widget(table, chunks[idx], &mut table_state);
+    state.hitboxes.list_rect = Some(body_rect);
+    state.hitboxes.list_start_idx = table_state.offset();
     let detail = filtered.get(selected).map_or_else(
         || "(no row selected)".to_owned(),
         |b| {
             format!(
-                "id={}  |  action={}  |  status={}  |  created={} UTC\ntarget: {}",
+                "id={}  |  action={}  |  status={}  |  source={}  |  press [u] to unban\ntarget: {}",
                 b.id, b.action, b.status, b.created, b.target
             )
         },

@@ -5,6 +5,20 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-20
+
+### Added
+
+- **Enterprise Mouse + Keyboard SOC TUI (`haldir top`)**:
+  - Added full terminal mouse support (`EnableMouseCapture` with guaranteed `DisableMouseCapture` RAII cleanup): click tabs, single-click rows, double-click or right-click any row to open the Forensic Kill-Chain Inspector, mouse-wheel scroll smoothly, click modal buttons or click outside modals to dismiss, and click footer action shortcuts directly.
+  - Added live operational SOC actions directly inside `haldir top`: press `u` (or click `[u: Unban]` in the Inspector) to unban the selected IP/session live via `POST /_haldir/admin/unban` + SQLite WAL with a `[y/N]` confirmation modal, and press `x` (in Traps tab) to requeue dead-letter outbox rows live.
+  - Synchronized Tab 2 (`Active Bans`) with live in-memory `GET /_haldir/admin/bans` (`[LIVE RAM]` badge) with automatic SQLite WAL fallback.
+  - Added `v0.2.0` telemetry panels to Tab 3 (`Traps & Canaries`) and `haldir top --once`: live Cilium Tetragon kernel event/trip/reconnect counters, per-signature SIMD exploit trap breakdown (`haldir_exploit_traps_total{kind}`), Enforcer delivery OK/Err + XDP/Cloudflare/CrowdSec/Alert breakdown, real production `HTML Comment` trap counts, and per-actor Forensic Kill-Chain summaries inside the Incident Inspector modal.
+
+### Fixed
+
+- **Newest-First Event Stream Ordering (`haldir top` & `haldir top --once`)**: Reversed the 60-event audit window in `read_store_view` so the latest attack always appears at the top of `LIVE EVENT STREAM` and `RECENT EVENTS`.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added

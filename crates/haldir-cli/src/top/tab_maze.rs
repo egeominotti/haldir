@@ -12,14 +12,14 @@ use super::ui::{
 };
 
 /// Renders Tab 4 (`[4] Live Maze`): deterministic demo maze OR production tarpit dashboard.
-pub(crate) fn render_maze(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    match &state.maze {
-        Some(maze) => render_demo_maze(frame, area, state, maze),
+pub(crate) fn render_maze(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
+    match state.maze.clone() {
+        Some(maze) => render_demo_maze(frame, area, state, &maze),
         None => render_live_tarpit_dashboard(frame, area, state),
     }
 }
 
-fn render_live_tarpit_dashboard(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+fn render_live_tarpit_dashboard(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
     let show_filter = state.has_active_filter();
     let mut constraints = Vec::with_capacity(5);
     if show_filter {
@@ -134,7 +134,7 @@ fn render_active_tarpit_actors(frame: &mut Frame<'_>, area: Rect, state: &TuiSta
     frame.render_widget(table, area);
 }
 
-fn render_live_tarpit_stream(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+fn render_live_tarpit_stream(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
     let events = state.live_maze_events();
     let total = events.len();
     let inner_h = usize::from(area.height.saturating_sub(2)).max(1);
@@ -143,7 +143,7 @@ fn render_live_tarpit_stream(frame: &mut Frame<'_>, area: Rect, state: &TuiState
         "LIVE TARPIT & AI AGENT STREAM".to_owned()
     } else {
         format!(
-            "LIVE TARPIT & AI AGENT STREAM  [{}-{} of {total} · Enter inspect]",
+            "LIVE TARPIT & AI AGENT STREAM  [{}-{} of {total} · Click/Enter inspect · u unban]",
             start.saturating_add(1),
             end
         )
@@ -165,10 +165,14 @@ fn render_live_tarpit_stream(frame: &mut Frame<'_>, area: Rect, state: &TuiState
             .map(|(idx, ev)| event_list_item(ev, idx == selected))
             .collect()
     };
-    frame.render_widget(List::new(items).block(double_block(&title, SUBTLE)), area);
+    let block = double_block(&title, SUBTLE);
+    let list_inner = block.inner(area);
+    frame.render_widget(List::new(items).block(block), area);
+    state.hitboxes.list_rect = Some(list_inner);
+    state.hitboxes.list_start_idx = start;
 }
 
-fn render_demo_maze(frame: &mut Frame<'_>, area: Rect, state: &TuiState, maze: &MazeProgress) {
+fn render_demo_maze(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState, maze: &MazeProgress) {
     let chunks = Layout::vertical([
         Constraint::Length(3),
         Constraint::Length(5),
@@ -276,5 +280,9 @@ fn render_demo_maze(frame: &mut Frame<'_>, area: Rect, state: &TuiState, maze: &
             }
         }).collect()
     };
-    frame.render_widget(List::new(hop_items).block(double_block(&hop_title, SUBTLE)), chunks[3]);
+    let block = double_block(&hop_title, SUBTLE);
+    let hop_inner = block.inner(chunks[3]);
+    frame.render_widget(List::new(hop_items).block(block), chunks[3]);
+    state.hitboxes.list_rect = Some(hop_inner);
+    state.hitboxes.list_start_idx = view_start;
 }

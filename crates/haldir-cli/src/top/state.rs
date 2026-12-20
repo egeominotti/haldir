@@ -1,9 +1,11 @@
 use std::collections::VecDeque;
+use std::net::IpAddr;
 
 use super::filters::EventFilter;
 pub use super::model::{
     BanRow, DashboardState, EventRow, MazeProgress, MetricsSnapshot, StoreSnapshot, StoreView,
 };
+use super::mouse::UiHitboxes;
 
 pub const SPARKLINE_CAPACITY: usize = 60;
 pub const HOP_LOG_CAPACITY: usize = 96;
@@ -68,6 +70,9 @@ pub struct TuiState {
     pub paused: bool,
     pub show_help: bool,
     pub show_detail: bool,
+    pub confirm_unban: Option<IpAddr>,
+    pub confirm_requeue: bool,
+    pub bans_live_ram: bool,
     pub mode_label: String,
     pub source_label: String,
     pub check_addr: Option<String>,
@@ -98,6 +103,7 @@ pub struct TuiState {
     pub event_scroll: usize,
     pub ban_selected: usize,
     pub hop_scroll: usize,
+    pub hitboxes: UiHitboxes,
 }
 
 impl TuiState {
@@ -115,6 +121,9 @@ impl TuiState {
             paused: false,
             show_help: false,
             show_detail: false,
+            confirm_unban: None,
+            confirm_requeue: false,
+            bans_live_ram: false,
             mode_label,
             source_label,
             check_addr: None,
@@ -145,6 +154,7 @@ impl TuiState {
             event_scroll: 0,
             ban_selected: 0,
             hop_scroll: 0,
+            hitboxes: UiHitboxes::default(),
         }
     }
 
@@ -242,15 +252,30 @@ impl TuiState {
         match view {
             Some(v) => {
                 self.store = Some(v.summary);
-                self.bans = v.ban_rows;
+                if !self.bans_live_ram {
+                    self.bans = v.ban_rows;
+                }
                 self.events = v.event_rows;
             }
             None => {
                 self.store = None;
-                self.bans.clear();
+                if !self.bans_live_ram {
+                    self.bans.clear();
+                }
                 self.events.clear();
             }
         }
         self.clamp_selections();
+    }
+
+    pub fn any_modal_open(&self) -> bool {
+        self.show_help || self.show_detail || self.confirm_unban.is_some() || self.confirm_requeue
+    }
+
+    pub fn close_all_modals(&mut self) {
+        self.show_help = false;
+        self.show_detail = false;
+        self.confirm_unban = None;
+        self.confirm_requeue = false;
     }
 }

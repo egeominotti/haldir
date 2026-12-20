@@ -18,6 +18,18 @@ pub struct DiscoveredConfig {
     pub check_listen_addr: Option<String>,
     pub mode_label: String,
     pub config_source: Option<PathBuf>,
+    pub ingest_secret_env: Option<String>,
+}
+
+impl DiscoveredConfig {
+    /// Returns the `http://host:port` base URL derived from `metrics_url` for admin API calls.
+    pub fn admin_base_url(&self) -> String {
+        let trimmed = self.metrics_url.trim();
+        trimmed
+            .strip_suffix("/metrics")
+            .unwrap_or(trimmed.trim_end_matches('/'))
+            .to_owned()
+    }
 }
 
 /// Resolves metrics URL, SQLite path, mode, and listener metadata from CLI flags or
@@ -62,6 +74,7 @@ pub fn discover_config(
             check_listen_addr: cfg.http.check_listen_addr,
             mode_label,
             config_source: Some(path),
+            ingest_secret_env: Some(cfg.canary.ingest_secret_env),
         };
     }
 
@@ -71,6 +84,7 @@ pub fn discover_config(
         check_listen_addr: None,
         mode_label: "live poll".to_owned(),
         config_source: None,
+        ingest_secret_env: None,
     }
 }
 
@@ -98,7 +112,8 @@ pub async fn read_store_view(store: &SqliteStore) -> Option<StoreView> {
     let active_enforcements = enforcements.len();
     let ban_rows: Vec<BanRow> =
         enforcements.iter().rev().map(|cmd| format_ban_row(cmd, now_ms)).collect();
-    let audits = store.list_audit_events_async(MAX_AUDIT_EVENTS).await.unwrap_or_default();
+    let mut audits = store.list_audit_events_async(MAX_AUDIT_EVENTS).await.unwrap_or_default();
+    audits.reverse();
     let recent_events: Vec<String> = audits
         .iter()
         .take(6)

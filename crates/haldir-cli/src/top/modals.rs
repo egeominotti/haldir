@@ -1,105 +1,32 @@
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
 
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
-use serde::Serialize;
 
-use crate::error::CliError;
-
+use super::actions::extract_ip_from_target;
 use super::filters::InspectTarget;
-use super::state::{BanRow, EventRow, MetricsSnapshot, TuiState};
+pub use super::modals_confirm::export_snapshot_json;
+pub(crate) use super::modals_confirm::{render_confirm_modal, render_help_modal};
+use super::state::TuiState;
 use super::ui::{BRAND, CRIT, FG, MUTED, OK, SUBTLE, WARN, decision_color, double_block};
 
-#[derive(Serialize)]
-struct SnapshotExport<'a> {
-    exported_at_ms: u64,
-    mode: &'a str,
-    online: bool,
-    is_demo: bool,
-    source: &'a str,
-    filter: &'static str,
-    search_query: &'a str,
-    current_rps: f64,
-    peak_rps: f64,
-    metrics: &'a MetricsSnapshot,
-    active_bans: Vec<&'a BanRow>,
-    filtered_events: Vec<&'a EventRow>,
-}
-
-/// Writes a passive read-only JSON telemetry snapshot (`haldir-snapshot-<unix_ms>.json`).
-pub fn export_snapshot_json(state: &TuiState, dir: &Path) -> Result<PathBuf, CliError> {
-    let ts = state.last_updated_ms;
-    let path = dir.join(format!("haldir-snapshot-{ts}.json"));
-    let payload = SnapshotExport {
-        exported_at_ms: ts,
-        mode: state.mode_label.as_str(),
-        online: state.online,
-        is_demo: state.is_demo,
-        source: state.source_label.as_str(),
-        filter: state.filter.label(),
-        search_query: state.search_query.as_str(),
-        current_rps: state.current_rps,
-        peak_rps: state.peak_rps,
-        metrics: &state.metrics,
-        active_bans: state.filtered_bans(),
-        filtered_events: state.filtered_events(),
-    };
-    let json = serde_json::to_string_pretty(&payload)?;
-    fs::write(&path, json.as_bytes()).map_err(|err| CliError::io(&path, err))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(path)
-}
-
-/// Renders the centered double-bordered Help modal overlay (`?`).
-pub(crate) fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
-    let popup = centered_rect(area, 76, 22);
+/// Renders the centered Forensic Kill-Chain Inspector modal (`Enter` / double-click / right-click).
+pub(crate) fn render_detail_modal(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
+    let popup = centered_rect(area, 82, 22);
+    state.hitboxes.modal_rect = Some(popup);
     frame.render_widget(Clear, popup);
-    let block = modal_block("HELP — Haldir SOC Dashboard", BRAND);
-    let lines = vec![
-        section_header("NAVIGATION & SOC CONTROLS"),
-        help_line("1 / 2 / 3 / 4", "Jump to Overview, Active Bans, Traps, or Live Maze"),
-        help_line("Tab / Shift-Tab", "Cycle tabs forward or backward (also ←/→ or h/l)"),
-        help_line("↑ / ↓ or j / k", "Move cursor row (PgUp/PgDn jump 10, g/G top/end)"),
-        help_line("/", "Live case-insensitive search across events & bans"),
-        help_line("f / c", "Cycle quick filter (All/Tarpit/Block/WAF/Shadow); c clears"),
-        help_line("Enter", "Open Incident Inspector modal for selected event or ban"),
-        help_line("e", "Export read-only JSON telemetry snapshot to current dir"),
-        help_line("Space / r", "Pause/resume polling; r refreshes (live) or replays (demo)"),
-        help_line("? / Esc / q", "Toggle help; Esc/q/Ctrl-C exits cleanly"),
-        Line::from(""),
-        section_header("METRICS GUIDE"),
-        help_line("DECISIONS", "Allow, Tarpit, Block, rehydrated, and live delta req/s"),
-        help_line("TRAPS HIT", "SQLite/HTML canaries, MCP, VLM SVG, WAF bridge, exploit, SSH"),
-        help_line("ZERO-LLM MAZE", "Deterministic fake graph trapping AI bots at 0 LLM cost"),
-        help_line("OUTBOX", "Atomic SQLite WAL queue: pending, delivered, dead-letter"),
-        Line::from(""),
-        Line::from(Span::styled(
-            "Press ?, Esc, Enter, Space, or q to close",
-            Style::default().fg(MUTED),
-        )),
-    ];
-    frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), popup);
-}
-
-/// Renders the centered double-bordered Incident Inspector modal (`Enter`).
-pub(crate) fn render_detail_modal(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let popup = centered_rect(area, 78, 18);
-    frame.render_widget(Clear, popup);
-    let (title, border, lines) = match state.selected_inspect_target() {
+    let actor_ip = state.selected_actor_ip();
+    let (title, border, mut lines) = match state.selected_inspect_target() {
         Some(InspectTarget::Event(ev)) => {
             let dec_color = decision_color(&ev.decision);
-            let shadow_text = if ev.shadow_mode { "YES (shadow / observe-only)" } else { "NO (enforced)" };
+            let shadow_text =
+                if ev.shadow_mode { "YES (shadow / observe-only)" } else { "NO (enforced)" };
             let shadow_color = if ev.shadow_mode { WARN } else { OK };
             (
-                "INCIDENT INSPECTOR — AUDIT EVENT",
+                "INCIDENT INSPECTOR — AUDIT EVENT & KILL-CHAIN",
                 BRAND,
                 vec![
                     detail_line("Timestamp (UTC)", &ev.time, BRAND),
@@ -109,9 +36,7 @@ pub(crate) fn render_detail_modal(frame: &mut Frame<'_>, area: Rect, state: &Tui
                     detail_line("Shadow Mode", shadow_text, shadow_color),
                     Line::from(""),
                     section_header("REASON / URI / WAF RULE"),
-                    Line::from(Span::styled(ev.reason.as_str(), Style::default().fg(FG))),
-                    Line::from(""),
-                    close_hint_line(),
+                    Line::from(Span::styled(ev.reason.clone(), Style::default().fg(FG))),
                 ],
             )
         }
@@ -125,62 +50,111 @@ pub(crate) fn render_detail_modal(frame: &mut Frame<'_>, area: Rect, state: &Tui
                     detail_line("Action", &ban.action, act_color),
                     detail_line("Target", &ban.target, FG),
                     detail_line("Status / TTL", &ban.status, SUBTLE),
-                    detail_line("Created (UTC)", &ban.created, MUTED),
-                    Line::from(""),
-                    close_hint_line(),
+                    detail_line("Origin / Time", &ban.created, MUTED),
                 ],
             )
         }
         None => (
             "INCIDENT INSPECTOR",
             CRIT,
-            vec![
-                Line::from(Span::styled(
-                    "No record is currently selected in the active view.",
-                    Style::default().fg(MUTED),
-                )),
-                Line::from(""),
-                close_hint_line(),
-            ],
+            vec![Line::from(Span::styled(
+                "No record is currently selected in the active view.",
+                Style::default().fg(MUTED),
+            ))],
         ),
     };
+
+    if let Some(ip) = actor_ip {
+        lines.push(Line::from(""));
+        lines.push(section_header("ACTOR KILL-CHAIN SUMMARY"));
+        let ip_str = ip.to_string();
+        let mut count = 0usize;
+        let mut reasons: BTreeSet<&str> = BTreeSet::new();
+        let (mut newest, mut oldest) = (None::<&str>, None::<&str>);
+        for ev in &state.events {
+            if extract_ip_from_target(&ev.actor) == Some(ip) {
+                count = count.saturating_add(1);
+                if newest.is_none() {
+                    newest = Some(ev.time.as_str());
+                }
+                oldest = Some(ev.time.as_str());
+                let _ = reasons.insert(ev.reason.as_str());
+            }
+        }
+        let active_bans = state
+            .bans
+            .iter()
+            .filter(|b| extract_ip_from_target(&b.target) == Some(ip))
+            .count();
+        let span_txt = match (oldest, newest) {
+            (Some(a), Some(b)) if a != b => format!("{a} -> {b} UTC"),
+            (Some(a), _) => format!("{a} UTC"),
+            _ => "no retained audit rows".to_owned(),
+        };
+        let surfaces: String = reasons.into_iter().take(4).collect::<Vec<_>>().join(" · ");
+        lines.push(detail_line("Actor IP", &ip_str, BRAND));
+        lines.push(detail_line(
+            "Events / Active Bans",
+            &format!("{count} event(s) · {active_bans} active ban(s) · {span_txt}"),
+            if active_bans > 0 { WARN } else { SUBTLE },
+        ));
+        if !surfaces.is_empty() {
+            lines.push(detail_line("Surfaces Hit", &surfaces, FG));
+        }
+    }
+
     let block = modal_block(title, border);
-    frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), popup);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    let parts = Layout::vertical([Constraint::Min(4), Constraint::Length(1)]).split(inner);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), parts[0]);
+
+    let mut btn_spans: Vec<Span<'static>> = Vec::new();
+    let mut cursor_x = parts[1].x;
+    if let Some(ip) = actor_ip
+        && !state.is_demo
+    {
+        let lbl = format!(" [ u: Unban {ip} ] ");
+        let w = u16::try_from(lbl.chars().count()).unwrap_or(24).min(parts[1].width);
+        state.hitboxes.modal_primary_btn = Some(Rect::new(cursor_x, parts[1].y, w, 1));
+        cursor_x = cursor_x.saturating_add(w).saturating_add(2);
+        btn_spans.push(Span::styled(
+            lbl,
+            Style::default().fg(Color::Black).bg(WARN).add_modifier(Modifier::BOLD),
+        ));
+        btn_spans.push(Span::raw("  "));
+    }
+    let close_lbl = " [ Esc / Click: Close ] ";
+    let cw = u16::try_from(close_lbl.chars().count())
+        .unwrap_or(24)
+        .min(parts[1].x.saturating_add(parts[1].width).saturating_sub(cursor_x));
+    state.hitboxes.modal_secondary_btn = Some(Rect::new(cursor_x, parts[1].y, cw, 1));
+    btn_spans.push(Span::styled(
+        close_lbl.to_owned(),
+        Style::default().fg(Color::Black).bg(SUBTLE).add_modifier(Modifier::BOLD),
+    ));
+    frame.render_widget(Paragraph::new(Line::from(btn_spans)), parts[1]);
 }
 
-fn modal_block(title: &str, border_color: Color) -> Block<'_> {
+pub(crate) fn modal_block(title: &str, border_color: Color) -> Block<'_> {
     double_block(title, border_color).style(Style::default().bg(Color::Black))
 }
 
-fn section_header(title: &str) -> Line<'_> {
+pub(crate) fn section_header(title: &str) -> Line<'_> {
     Line::from(vec![
         Span::styled("// ", Style::default().fg(SUBTLE)),
         Span::styled(title, Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
     ])
 }
 
-fn help_line<'a>(key: &'a str, desc: &'a str) -> Line<'a> {
-    Line::from(vec![
-        Span::styled(format!("  {key:<16}"), Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
-        Span::styled(desc, Style::default().fg(SUBTLE)),
-    ])
-}
-
-fn detail_line<'a>(label: &'a str, value: &'a str, color: Color) -> Line<'a> {
+fn detail_line(label: &str, value: &str, color: Color) -> Line<'static> {
     Line::from(vec![
         Span::styled(format!("{label:<18} "), Style::default().fg(SUBTLE)),
-        Span::styled(value, Style::default().fg(color).add_modifier(Modifier::BOLD)),
+        Span::styled(value.to_owned(), Style::default().fg(color).add_modifier(Modifier::BOLD)),
     ])
 }
 
-fn close_hint_line() -> Line<'static> {
-    Line::from(Span::styled(
-        "Press Enter, Esc, Space, or q to close",
-        Style::default().fg(MUTED),
-    ))
-}
-
-fn centered_rect(area: Rect, max_width: u16, max_height: u16) -> Rect {
+pub(crate) fn centered_rect(area: Rect, max_width: u16, max_height: u16) -> Rect {
     let w = max_width.min(area.width.saturating_sub(2)).max(16);
     let h = max_height.min(area.height.saturating_sub(2)).max(8);
     let x = area.x.saturating_add(area.width.saturating_sub(w) / 2);

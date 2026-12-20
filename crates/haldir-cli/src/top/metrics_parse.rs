@@ -1,0 +1,161 @@
+use std::collections::BTreeMap;
+
+use super::state::MetricsSnapshot;
+
+/// Parses Prometheus exposition text into a [`MetricsSnapshot`], including `v0.2.0`
+/// Cilium Tetragon, per-kind exploit trap, and enforcer delivery counters.
+pub fn parse_prometheus_metrics(text: &str) -> MetricsSnapshot {
+    let mut s = MetricsSnapshot::default();
+    let mut exploit_kinds: BTreeMap<String, u64> = BTreeMap::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, labels, value)) = parse_sample_line(line) else {
+            continue;
+        };
+        if !value.is_finite() || value < 0.0 {
+            continue;
+        }
+        let n = f64_to_u64_sat(value);
+        let add = |slot: &mut u64| *slot = slot.saturating_add(n);
+        match name {
+            "haldir_runtime_up" => s.runtime_up = Some(value),
+            "haldir_rehydrated_enforcements_total" => add(&mut s.rehydrated_enforcements),
+            "haldir_check_decisions_total" => match extract_label(labels, "decision") {
+                Some("allow") => add(&mut s.check_allow),
+                Some("tarpit") => add(&mut s.check_tarpit),
+                Some("block") => add(&mut s.check_block),
+                _ => {}
+            },
+            "haldir_inline_fail_open_total" => add(&mut s.inline_fail_open),
+            "haldir_inline_shed_total" => add(&mut s.inline_shed),
+            "haldir_tarpit_shed_total" => add(&mut s.tarpit_shed),
+            "haldir_vlm_trap_trips_total" => add(&mut s.vlm_trap_trips),
+            "haldir_mcp_bait_trips_total" => add(&mut s.mcp_bait_trips),
+            "haldir_waf_bridge_alerts_total" => {
+                add(&mut s.waf_bridge_alerts);
+                match extract_label(labels, "source") {
+                    Some("coraza") => add(&mut s.waf_coraza),
+                    Some("modsecurity") => add(&mut s.waf_modsecurity),
+                    Some("cloudflare") => add(&mut s.waf_cloudflare),
+                    _ => add(&mut s.waf_other),
+                }
+                match extract_label(labels, "action") {
+                    Some("tarpit") => add(&mut s.waf_action_tarpit),
+                    Some("drop") => add(&mut s.waf_action_drop),
+                    _ => {}
+                }
+            }
+            "haldir_exploit_traps_total" => {
+                add(&mut s.exploit_traps);
+                if let Some(kind) = extract_label(labels, "kind")
+                    && !kind.is_empty()
+                {
+                    let slot = exploit_kinds.entry(kind.to_owned()).or_insert(0);
+                    *slot = slot.saturating_add(n);
+                }
+            }
+            "haldir_ingest_canary_trips_total" => add(&mut s.ingest_canary_trips),
+            "haldir_ingest_auth_failed_total" => add(&mut s.ingest_auth_failed),
+            "haldir_persist_dropped_total" => add(&mut s.persist_dropped),
+            "haldir_ssh_tarpit_sessions_total" => add(&mut s.ssh_tarpit_sessions),
+            "haldir_ssh_tarpit_shed_total" => add(&mut s.ssh_tarpit_shed),
+            "haldir_ssh_connections_shed_total" => add(&mut s.ssh_connections_shed),
+            "haldir_ssh_sessions_shed_total" => add(&mut s.ssh_sessions_shed),
+            "haldir_ssh_proxy_v2_rejected_total" => add(&mut s.ssh_proxy_v2_rejected),
+            "haldir_ssh_sanitizer_blocked_total" => add(&mut s.ssh_sanitizer_blocked),
+            "haldir_http_connections_shed_total" => add(&mut s.http_connections_shed),
+            "haldir_proxy_v2_rejected_total" => add(&mut s.proxy_v2_rejected),
+            "haldir_http_tls_handshake_errors_total" => add(&mut s.tls_handshake_errors),
+            "haldir_tetragon_events_total" => add(&mut s.tetragon_events),
+            "haldir_tetragon_trips_total" => add(&mut s.tetragon_trips),
+            "haldir_tetragon_reconnects_total" => add(&mut s.tetragon_reconnects),
+            "haldir_enforcer_deliveries_total" => {
+                let status = extract_label(labels, "status").unwrap_or("");
+                let enforcer = extract_label(labels, "enforcer").unwrap_or("");
+                if status == "ok" {
+                    add(&mut s.enforcer_ok);
+                    if enforcer.contains("xdp") || enforcer.contains("ebpf") {
+                        add(&mut s.enforcer_xdp_ok);
+                    } else if enforcer.contains("cloudflare") {
+                        add(&mut s.enforcer_cloudflare_ok);
+                    } else if enforcer.contains("crowdsec") {
+                        add(&mut s.enforcer_crowdsec_ok);
+                    } else if enforcer.contains("alert") || enforcer.contains("webhook") {
+                        add(&mut s.enforcer_alert_ok);
+                    }
+                } else {
+                    add(&mut s.enforcer_err);
+                }
+            }
+            "haldir_outbox_dead_letter_total" => add(&mut s.outbox_dead_letter_metric),
+            _ => {}
+        }
+    }
+    let mut kinds: Vec<(String, u64)> = exploit_kinds.into_iter().collect();
+    kinds.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    s.exploit_by_kind = kinds;
+    s
+}
+
+fn parse_sample_line(line: &str) -> Option<(&str, &str, f64)> {
+    let (name, labels, rest) = if let Some(open) = line.find('{') {
+        let after = line.get(open.saturating_add(1)..)?;
+        let close = find_closing_brace(after)?;
+        let end = open.saturating_add(1).saturating_add(close);
+        (
+            line.get(..open)?.trim(),
+            line.get(open.saturating_add(1)..end)?,
+            line.get(end.saturating_add(1)..)?.trim_start(),
+        )
+    } else {
+        let split = line.find(char::is_whitespace)?;
+        (line.get(..split)?, "", line.get(split..)?.trim_start())
+    };
+    let value = rest.split_whitespace().next()?.parse::<f64>().ok()?;
+    Some((name, labels, value))
+}
+
+fn find_closing_brace(input: &str) -> Option<usize> {
+    let (mut in_quotes, mut escaped) = (false, false);
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if in_quotes && ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && ch == '}' {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn extract_label<'a>(labels: &'a str, key: &str) -> Option<&'a str> {
+    let prefix = format!("{key}=\"");
+    let mut offset = 0usize;
+    while let Some(rel) = labels.get(offset..)?.find(&prefix) {
+        let idx = offset.saturating_add(rel);
+        let boundary = idx == 0
+            || labels.as_bytes().get(idx - 1).is_some_and(|b| matches!(b, b',' | b' ' | b'\t'));
+        if boundary {
+            let rest = labels.get(idx.saturating_add(prefix.len())..)?;
+            return rest.get(..rest.find('"')?);
+        }
+        offset = idx.saturating_add(prefix.len());
+    }
+    None
+}
+
+fn f64_to_u64_sat(val: f64) -> u64 {
+    if !val.is_finite() || val <= 0.0 {
+        0
+    } else if val >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        val.round() as u64
+    }
+}

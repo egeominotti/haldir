@@ -173,19 +173,19 @@ fn render_activity_sparkline(frame: &mut Frame<'_>, area: Rect, state: &TuiState
     frame.render_widget(spark, area);
 }
 
-fn render_event_stream(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+fn render_event_stream(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
     let filtered = state.filtered_events();
     let total = state.events.len();
     let shown = filtered.len();
     let inner_h = usize::from(area.height.saturating_sub(2)).max(1);
     let (selected, start, end) = viewport_window(shown, state.event_scroll, inner_h);
     let title = if shown == 0 && total == 0 {
-        "LIVE EVENT STREAM".to_owned()
+        "LIVE EVENT STREAM (newest first)".to_owned()
     } else if state.has_active_filter() {
-        format!("LIVE EVENT STREAM  [{shown}/{total} filtered · Enter inspect]")
+        format!("LIVE EVENT STREAM  [{shown}/{total} filtered · Click/Enter inspect · u unban]")
     } else {
         format!(
-            "LIVE EVENT STREAM  [{}-{} of {shown} · Enter inspect]",
+            "LIVE EVENT STREAM  [{}-{} of {shown} · newest first · Click/Enter inspect · u unban]",
             start.saturating_add(1),
             end
         )
@@ -209,5 +209,9 @@ fn render_event_stream(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             .map(|(idx, ev)| event_list_item(ev, idx == selected))
             .collect()
     };
-    frame.render_widget(List::new(items).block(double_block(&title, SUBTLE)), area);
+    let block = double_block(&title, SUBTLE);
+    let list_inner = block.inner(area);
+    frame.render_widget(List::new(items).block(block), area);
+    state.hitboxes.list_rect = Some(list_inner);
+    state.hitboxes.list_start_idx = start;
 }
