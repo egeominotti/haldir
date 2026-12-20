@@ -1,0 +1,13 @@
+---
+// Overrides Starlight's PageTitle: the title is printed as the output of a
+// shell command whose argument is the page's real source path.
+const { entry } = Astro.locals.starlightRoute;
+const id = entry.id.replace(/\/index$/, '');
+const sourcePath = id === 'docs' ? 'docs/index.mdx' : `${id}.mdx`;
+---
+
+<p class="hx-prompt" aria-hidden="true">
+  <span class="hx-prompt-sigil">haldir@docs:~$</span>
+  <span class="hx-prompt-cmd">cat {sourcePath}</span>
+</p>
+<h1 id="_top" class="hx-title">{entry.data.title}<span class="hx-cursor" aria-hidden="true"></span></h1>

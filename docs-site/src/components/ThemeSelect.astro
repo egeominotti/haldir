@@ -1,0 +1,38 @@
+---
+// Overrides Starlight's ThemeSelect: a plain text toggle instead of an icon
+// dropdown. Uses the same `starlight-theme` storage key as Starlight's
+// ThemeProvider, so the choice still applies before first paint.
+---
+
+<button class="hx-chrome-btn" type="button" data-hx-theme>[theme: <span data-hx-theme-label>dark</span>]</button>
+
+<script>
+  const STORAGE_KEY = 'starlight-theme';
+  const root = document.documentElement;
+  const current = (): 'dark' | 'light' => (root.dataset.theme === 'light' ? 'light' : 'dark');
+
+  function paint(): void {
+    const theme = current();
+    const next = theme === 'dark' ? 'light' : 'dark';
+    document.querySelectorAll<HTMLElement>('[data-hx-theme]').forEach((btn) => {
+      btn.setAttribute('aria-label', `Color theme: ${theme}. Switch to ${next}.`);
+      const label = btn.querySelector('[data-hx-theme-label]');
+      if (label) label.textContent = theme;
+    });
+  }
+
+  document.querySelectorAll<HTMLElement>('[data-hx-theme]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = current() === 'dark' ? 'light' : 'dark';
+      root.dataset.theme = next;
+      try {
+        localStorage.setItem(STORAGE_KEY, next);
+      } catch {
+        // Storage can be unavailable (private mode); the switch still applies for this page.
+      }
+      paint();
+    });
+  });
+
+  paint();
+</script>

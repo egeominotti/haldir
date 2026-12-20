@@ -1,0 +1,14 @@
+---
+// Overrides Starlight's SocialIcons: links are bracketed words, not icons.
+import config from 'virtual:starlight/user-config';
+
+const links = config.social || [];
+---
+
+{
+  links.map(({ label, href }) => (
+    <a class="hx-chrome-btn" href={href} rel="me">
+      [{label.toLowerCase()}]
+    </a>
+  ))
+}

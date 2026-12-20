@@ -1,5 +1,5 @@
 /* ============================================================================
-   HALDIR — Full-Width bunqueue.dev-Style Homepage + Interactive Simulators
+   HALDIR — Full-width phosphor-terminal homepage + interactive simulators
    Covers: HomeLanding, AttackSimulator (.atk-*), TopTuiSimulator (.tui-*),
            Animated Flow SVG, 5-Template Maze, 6-Proxy Switcher, Comparison,
            and Streamlined Footer. Zero horizontal overflow on 390px mobile.
@@ -58,11 +58,8 @@
   position: relative;
   isolation: isolate;
   padding-block: clamp(2.5rem, 4.8vw, 4.5rem) clamp(2.5rem, 4.5vw, 4rem);
-  border-bottom: 1px solid var(--haldir-line);
-  background:
-    radial-gradient(62% 54% at 18% 0%, rgba(16, 185, 129, 0.13) 0%, rgba(16, 185, 129, 0) 70%),
-    radial-gradient(50% 48% at 88% 12%, rgba(99, 102, 241, 0.09) 0%, rgba(99, 102, 241, 0) 72%),
-    var(--haldir-bg);
+  border-bottom: 3px double var(--haldir-line-strong);
+  background-color: var(--haldir-bg);
 }
 
 .hm-hero::before {
@@ -71,21 +68,13 @@
   inset: 0;
   z-index: -1;
   pointer-events: none;
-  background-image: radial-gradient(rgba(255, 255, 255, 0.085) 1px, transparent 1px);
-  background-size: 24px 24px;
-  -webkit-mask-image: radial-gradient(75% 65% at 50% 25%, #000 0%, rgba(0, 0, 0, 0.45) 55%, transparent 100%);
-  mask-image: radial-gradient(75% 65% at 50% 25%, #000 0%, rgba(0, 0, 0, 0.45) 55%, transparent 100%);
-}
-
-:root[data-theme='light'] .hm-hero {
-  background:
-    radial-gradient(60% 52% at 16% 0%, rgba(5, 150, 105, 0.09) 0%, rgba(5, 150, 105, 0) 68%),
-    radial-gradient(52% 46% at 86% 10%, rgba(15, 23, 42, 0.045) 0%, rgba(15, 23, 42, 0) 70%),
-    var(--haldir-bg);
-}
-
-:root[data-theme='light'] .hm-hero::before {
-  background-image: radial-gradient(rgba(15, 23, 42, 0.10) 1px, transparent 1px);
+  background-image:
+  linear-gradient(to right, var(--haldir-line) 1px, transparent 1px),
+  linear-gradient(to bottom, var(--haldir-line) 1px, transparent 1px);
+  background-size: 44px 44px;
+  opacity: 0.5;
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, transparent 82%);
+  mask-image: linear-gradient(to bottom, #000 0%, transparent 82%);
 }
 
 .hm-hero-grid {
@@ -109,60 +98,44 @@
 .hm-release-pill {
   display: inline-flex;
   align-items: center;
-  gap: 0.55rem;
-  padding: 0.25rem 0.72rem 0.25rem 0.32rem;
-  border-radius: 999px;
-  border: 1px solid var(--haldir-line);
-  background-color: var(--haldir-panel);
+  gap: 1ch;
   color: var(--haldir-muted) !important;
   font-family: var(--sl-font-mono);
-  font-size: 0.74rem;
+  font-size: 0.78rem;
   line-height: 1.25;
-  box-shadow: var(--shadow-sm);
-  transition: border-color 150ms ease, color 150ms ease;
 }
 
 .hm-release-pill:hover {
-  border-color: var(--haldir-brand-border);
-  color: var(--haldir-ink) !important;
+  color: var(--haldir-brand) !important;
 }
 
 .hm-pill-badge {
   display: inline-flex;
   align-items: center;
-  padding: 0.16rem 0.5rem;
-  border-radius: 999px;
-  background-color: var(--haldir-brand-soft);
-  border: 1px solid var(--haldir-brand-border);
-  color: var(--haldir-brand);
-  font-weight: 600;
-  font-size: 0.69rem;
-  letter-spacing: 0.04em;
+  padding: 0.14rem 0.8ch;
+  background-color: var(--haldir-brand);
+  color: var(--haldir-on-brand);
+  font-weight: 700;
 }
 
 /* Display Headline */
 .hm-hero-title {
-  font-size: clamp(2.7rem, 5vw, 4.35rem);
-  font-weight: 800;
-  line-height: 1.04;
-  letter-spacing: -0.042em;
+  margin: 1.1rem 0 1.25rem;
+  font-family: var(--hx-font-display);
+  font-size: 2.75rem;
+  font-weight: 400;
+  line-height: 1.25;
+  letter-spacing: 0;
   color: var(--haldir-ink);
-  margin: 0;
 }
 
-.hm-hero-title-accent {
+.hm-hero-line {
   display: block;
-  background: linear-gradient(110deg, #f8fafc 0%, #cbd5e1 44%, #34d399 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
+  white-space: nowrap;
 }
 
-:root[data-theme='light'] .hm-hero-title-accent {
-  background: linear-gradient(110deg, #0f172a 0%, #334155 42%, #046c4e 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
+.hm-hero-sigil {
+  color: var(--haldir-brand);
 }
 
 .hm-hero-editorial {
@@ -181,6 +154,7 @@
 }
 
 .hm-hero-sub {
+  margin-top: 0.7rem;
   font-size: 0.95rem;
   line-height: 1.62;
   color: var(--haldir-muted);
@@ -190,8 +164,8 @@
 /* 1-Piece Install Deck */
 .hm-install-deck {
   margin-top: 1.4rem;
-  border-radius: 12px;
-  border: 1px solid var(--haldir-line);
+  border-radius: 0;
+  border: 1px solid var(--haldir-line-strong);
   background-color: var(--haldir-panel);
   box-shadow: var(--shadow-md);
   overflow: hidden;
@@ -225,26 +199,22 @@
   font-size: 0.73rem;
   font-weight: 500;
   padding: 0.3rem 0.6rem;
-  border-radius: 7px;
+  border-radius: 0;
   cursor: pointer;
   transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease;
 }
 
 .hm-install-mode:hover {
-  color: var(--haldir-ink);
-  background-color: rgba(255, 255, 255, 0.04);
-}
-
-:root[data-theme='light'] .hm-install-mode:hover {
-  background-color: rgba(15, 23, 42, 0.05);
+  color: var(--haldir-brand);
+  background-color: transparent;
 }
 
 .hm-install-mode.is-active,
 .hm-install-mode[aria-selected='true'] {
-  color: var(--haldir-brand);
-  background-color: var(--haldir-brand-soft);
-  border-color: var(--haldir-brand-border);
-  font-weight: 600;
+  color: var(--haldir-on-brand);
+  background-color: var(--haldir-brand);
+  border-color: var(--haldir-brand);
+  font-weight: 700;
 }
 
 .hm-install-cmdbox {
@@ -274,9 +244,9 @@
   align-items: center;
   gap: 0.35rem;
   padding: 0.3rem 0.64rem;
-  border-radius: 7px;
+  border-radius: 0;
   border: 1px solid var(--haldir-line-strong);
-  background-color: var(--haldir-panel);
+  background-color: transparent;
   color: var(--haldir-ink);
   font-family: var(--sl-font-mono);
   font-size: 0.71rem;
@@ -340,112 +310,59 @@
   justify-content: center;
   gap: 0.45rem;
   padding: 0.66rem 1.2rem;
-  border-radius: 9px;
-  font-size: 0.9rem;
-  font-weight: 600;
+  font-size: 0.875rem;
+  font-weight: 700;
   line-height: 1.2;
   text-decoration: none;
   cursor: pointer;
-  transition:
-    transform 150ms ease,
-    box-shadow 150ms ease,
-    background-color 150ms ease,
-    border-color 150ms ease,
-    color 150ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
 .hm-btn-primary {
-  background-color: var(--haldir-brand-solid);
-  border: 1px solid rgba(52, 211, 153, 0.45);
-  color: #031912 !important;
-  box-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.25) inset,
-    0 8px 22px -6px rgba(16, 185, 129, 0.45);
-}
-
-:root[data-theme='light'] .hm-btn-primary {
-  color: #ffffff !important;
-  box-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.2) inset,
-    0 8px 20px -6px rgba(5, 150, 105, 0.38);
+  background-color: var(--haldir-brand);
+  border: 1px solid var(--haldir-brand);
+  color: var(--haldir-on-brand) !important;
 }
 
 .hm-btn-primary:hover {
-  transform: translateY(-1.5px);
-  background-color: #16c78c;
-  box-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.28) inset,
-    0 12px 26px -6px rgba(16, 185, 129, 0.55);
-}
-
-:root[data-theme='light'] .hm-btn-primary:hover {
-  background-color: #03543f;
-}
-
-.hm-btn-secondary {
-  background-color: var(--haldir-panel);
-  border: 1px solid var(--haldir-line-strong);
-  color: var(--haldir-ink) !important;
-  box-shadow: var(--shadow-sm);
-}
-
-.hm-btn-secondary:hover {
-  transform: translateY(-1px);
-  border-color: var(--haldir-brand-border);
-  background-color: var(--haldir-panel-2);
+  background-color: transparent;
   color: var(--haldir-brand) !important;
 }
 
-/* 4-Column Proof Strip with Mouse Spotlight (--mx / --my) */
+.hm-btn-secondary {
+  background-color: transparent;
+  border: 1px solid var(--haldir-line-strong);
+  color: var(--haldir-ink) !important;
+}
+
+.hm-btn-secondary:hover {
+  border-color: var(--haldir-brand);
+  color: var(--haldir-brand) !important;
+}
+
+/* 4-column stat row inside one double rule */
 .hm-proof-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 0.85rem;
+  gap: 0;
   margin-top: clamp(2rem, 3.8vw, 3rem);
+  border: 3px double var(--haldir-line-strong);
+  overflow: hidden;
 }
 
 .hm-proof-item {
-  position: relative;
-  overflow: hidden;
-  padding: 1.05rem 1.15rem;
-  border-radius: 12px;
-  border: 1px solid var(--haldir-line);
-  background-color: var(--haldir-panel);
-  box-shadow: var(--shadow-sm);
-  transition: border-color 180ms ease, transform 180ms ease;
-}
-
-.hm-proof-item::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  opacity: 0;
-  background: radial-gradient(
-    260px circle at var(--mx, 50%) var(--my, 50%),
-    rgba(16, 185, 129, 0.14),
-    transparent 68%
-  );
-  transition: opacity 220ms ease;
-}
-
-.hm-proof-item:hover {
-  border-color: var(--haldir-brand-border);
-  transform: translateY(-1px);
-}
-
-.hm-proof-item:hover::before {
-  opacity: 1;
+  margin: -1px 0 0 -1px;
+  padding: 1rem 1.15rem;
+  border-top: 1px solid var(--haldir-line);
+  border-inline-start: 1px solid var(--haldir-line);
 }
 
 .hm-proof-val {
   display: block;
-  font-family: var(--sl-font-mono);
-  font-size: clamp(1.22rem, 2vw, 1.5rem);
-  font-weight: 700;
-  letter-spacing: -0.02em;
+  font-family: var(--hx-font-display);
+  font-size: 2.0625rem;
+  font-weight: 400;
   line-height: 1.15;
-  font-variant-numeric: tabular-nums;
   color: var(--haldir-ink);
 }
 
@@ -475,7 +392,7 @@
   flex-direction: column;
   width: 100%;
   min-height: 448px;
-  border-radius: 14px;
+  border-radius: 0;
   border: 1px solid var(--term-line-strong);
   background-color: var(--term-bg);
   color: var(--term-ink);
@@ -515,9 +432,9 @@
 .atk-dot {
   width: 8px;
   height: 8px;
-  border-radius: 999px;
+  border-radius: 0;
   background-color: var(--term-brand);
-  box-shadow: 0 0 10px rgba(52, 211, 153, 0.75);
+  box-shadow: 0 0 10px rgb(var(--term-brand-rgb) / 0.75);
   flex-shrink: 0;
 }
 
@@ -532,7 +449,7 @@
   display: inline-flex;
   align-items: center;
   padding: 0.16rem 0.5rem;
-  border-radius: 999px;
+  border-radius: 0;
   font-size: 0.66rem;
   font-weight: 700;
   letter-spacing: 0.05em;
@@ -543,7 +460,7 @@
 }
 
 .atk-status.is-ok {
-  border-color: rgba(52, 211, 153, 0.36);
+  border-color: rgb(var(--term-brand-rgb) / 0.36);
   background-color: var(--term-ok-soft);
   color: var(--term-ok);
 }
@@ -563,7 +480,7 @@
 .atk-replay {
   appearance: none;
   padding: 0.22rem 0.52rem;
-  border-radius: 6px;
+  border-radius: 0;
   border: 1px solid var(--term-line);
   background-color: var(--term-elev);
   color: var(--term-muted);
@@ -578,7 +495,7 @@
 .atk-replay:hover {
   color: var(--term-ink);
   border-color: var(--term-line-strong);
-  background-color: #1e2433;
+  background-color: var(--term-elev);
 }
 
 /* Scenario Tabs */
@@ -594,7 +511,7 @@
 .atk-pill {
   appearance: none;
   padding: 0.38rem 0.45rem;
-  border-radius: 7px;
+  border-radius: 0;
   border: 1px solid var(--term-line);
   background-color: var(--term-surface);
   color: var(--term-muted);
@@ -638,7 +555,7 @@
   align-items: center;
   gap: 0.36rem;
   padding: 0.32rem 0.55rem;
-  border-radius: 7px;
+  border-radius: 0;
   border: 1px solid var(--term-line-strong);
   background-color: var(--term-elev);
   color: var(--term-ink);
@@ -660,7 +577,7 @@
 }
 
 .atk-node-dest.is-ok {
-  border-color: rgba(52, 211, 153, 0.42);
+  border-color: rgb(var(--term-brand-rgb) / 0.42);
   background-color: var(--term-ok-soft);
   color: var(--term-ok);
 }
@@ -678,7 +595,7 @@
 }
 
 .atk-route.is-pulsing .atk-node-haldir {
-  box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.18);
+  box-shadow: 0 0 0 3px rgb(var(--term-brand-rgb) / 0.18);
 }
 
 .atk-ico-slot {
@@ -781,7 +698,7 @@
 .atk-untouched-dot {
   width: 6px;
   height: 6px;
-  border-radius: 999px;
+  border-radius: 0;
   background-color: currentColor;
   flex-shrink: 0;
 }
@@ -832,7 +749,7 @@
 
 .atk-pane-tag {
   padding: 0.1rem 0.4rem;
-  border-radius: 4px;
+  border-radius: 0;
   font-size: 0.62rem;
   font-weight: 600;
   letter-spacing: 0.04em;
@@ -845,7 +762,7 @@
 .atk-pane-tag.is-ok {
   color: var(--term-ok);
   background-color: var(--term-ok-soft);
-  border-color: rgba(52, 211, 153, 0.32);
+  border-color: rgb(var(--term-brand-rgb) / 0.32);
 }
 
 .atk-pane-tag.is-warn {
@@ -877,7 +794,7 @@
   gap: 0.45rem;
   flex-wrap: wrap;
   padding: 0.32rem 0.52rem;
-  border-radius: 6px;
+  border-radius: 0;
   background-color: var(--term-surface);
   border: 1px solid var(--term-line);
   font-size: 0.68rem;
@@ -907,9 +824,9 @@
 
 .atk-code-box {
   padding: 0.6rem 0.68rem;
-  border-radius: 7px;
+  border-radius: 0;
   border: 1px solid var(--term-line);
-  background-color: #06080b;
+  background-color: var(--term-bg);
   display: flex;
   flex-direction: column;
   gap: 0.22rem;
@@ -927,7 +844,7 @@
   color: var(--term-warn);
   background-color: rgba(245, 158, 11, 0.08);
   padding: 0.06rem 0.28rem;
-  border-radius: 4px;
+  border-radius: 0;
 }
 
 .atk-note {
@@ -942,7 +859,7 @@
   align-self: flex-start;
   margin-top: auto;
   padding: 0.42rem 0.72rem;
-  border-radius: 7px;
+  border-radius: 0;
   border: 1px solid var(--term-brand-border);
   background-color: var(--term-brand-soft);
   color: var(--term-brand);
@@ -954,7 +871,7 @@
 }
 
 .atk-action-btn:hover {
-  background-color: rgba(16, 185, 129, 0.24);
+  background-color: rgb(var(--term-brand-rgb) / 0.24);
   transform: translateY(-1px);
 }
 
@@ -1009,7 +926,7 @@
   gap: 0.45rem;
   width: 100%;
   padding: 0.38rem 0.56rem;
-  border-radius: 7px;
+  border-radius: 0;
   border: 1px solid var(--term-line);
   background-color: var(--term-surface);
   color: var(--term-ink);
@@ -1061,7 +978,7 @@
 /* Human Browser Card */
 .atk-browser-card {
   padding: 0.62rem 0.7rem;
-  border-radius: 8px;
+  border-radius: 0;
   border: 1px solid var(--term-line);
   background-color: var(--term-surface);
   display: flex;
@@ -1093,9 +1010,9 @@
 /* Scanner & Terminal Blocks */
 .atk-term-block {
   padding: 0.48rem 0.6rem;
-  border-radius: 7px;
+  border-radius: 0;
   border: 1px solid var(--term-line);
-  background-color: #06080b;
+  background-color: var(--term-bg);
   display: flex;
   flex-direction: column;
   gap: 0.22rem;
@@ -1125,7 +1042,7 @@
 .atk-drop-box {
   margin-top: 0.16rem;
   padding: 0.36rem 0.5rem;
-  border-radius: 6px;
+  border-radius: 0;
   border: 1px solid rgba(248, 113, 113, 0.45);
   background-color: var(--term-crit-soft);
   color: var(--term-crit);
@@ -1139,7 +1056,7 @@
   font-size: 0.66rem;
   color: var(--term-brand);
   padding: 0.28rem 0.5rem;
-  border-radius: 6px;
+  border-radius: 0;
   background-color: var(--term-surface);
   border: 1px solid var(--term-line);
   overflow: hidden;
@@ -1150,9 +1067,9 @@
 .atk-ssh-screen {
   flex: 1 1 auto;
   padding: 0.52rem 0.6rem;
-  border-radius: 7px;
+  border-radius: 0;
   border: 1px solid var(--term-line);
-  background-color: #06080b;
+  background-color: var(--term-bg);
   display: flex;
   flex-direction: column;
   gap: 0.42rem;
@@ -1204,7 +1121,7 @@
 .atk-cmd-chip {
   appearance: none;
   padding: 0.26rem 0.52rem;
-  border-radius: 6px;
+  border-radius: 0;
   border: 1px solid var(--term-line-strong);
   background-color: var(--term-surface);
   color: var(--term-muted);
@@ -1247,7 +1164,7 @@
 
 .atk-tag {
   padding: 0.08rem 0.38rem;
-  border-radius: 4px;
+  border-radius: 0;
   font-size: 0.64rem;
   font-weight: 700;
   flex-shrink: 0;
@@ -1326,9 +1243,9 @@
   align-items: center;
   align-self: flex-start;
   padding: 0.14rem 0.44rem;
-  border-radius: 5px;
+  border-radius: 0;
   background-color: var(--term-ok-soft);
-  border: 1px solid rgba(52, 211, 153, 0.32);
+  border: 1px solid rgb(var(--term-brand-rgb) / 0.32);
   font-size: 0.7rem;
 }
 
@@ -1378,7 +1295,7 @@
 
 .atk-foot-link:hover {
   text-decoration: underline;
-  color: #6ee7b7 !important;
+  color: var(--term-ink) !important;
 }
 
 /* ============================================================================
@@ -1386,7 +1303,7 @@
    ============================================================================ */
 .hm-section {
   padding-block: clamp(3.25rem, 6vw, 5.25rem);
-  border-bottom: 1px solid var(--haldir-line);
+  border-bottom: 1px dashed var(--haldir-line-strong);
 }
 
 .hm-section-head {
@@ -1413,11 +1330,17 @@
 }
 
 .hm-section-head h2 {
-  font-size: clamp(1.65rem, 3vw, 2.35rem);
-  font-weight: 700;
-  line-height: 1.15;
-  letter-spacing: -0.03em;
+  font-family: var(--hx-font-display);
+  font-size: 2.0625rem;
+  font-weight: 400;
+  line-height: 1.2;
+  letter-spacing: 0;
   color: var(--haldir-ink);
+}
+
+.hm-section-head h2::before {
+  content: '## ';
+  color: var(--haldir-brand);
 }
 
 .hm-section-head p {
@@ -1426,18 +1349,6 @@
   line-height: 1.6;
   color: var(--haldir-muted);
   max-width: 60ch;
-}
-
-.hm-kicker {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.45rem;
-  font-family: var(--sl-font-mono);
-  font-size: 0.73rem;
-  font-weight: 600;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  color: var(--haldir-brand);
 }
 
 .hm-section-link {
@@ -1450,15 +1361,12 @@
   color: var(--haldir-brand) !important;
   white-space: nowrap;
   padding: 0.42rem 0.76rem;
-  border-radius: 8px;
   border: 1px solid var(--haldir-brand-border);
-  background-color: var(--haldir-brand-soft);
-  transition: background-color 140ms ease, transform 140ms ease;
 }
 
 .hm-section-link:hover {
-  transform: translateY(-1px);
-  background-color: rgba(16, 185, 129, 0.20);
+  background-color: var(--haldir-brand);
+  color: var(--haldir-on-brand) !important;
 }
 
 /* Shared Tab Bar & Panels (TUI Switcher + 6-Proxy Switcher) */
@@ -1476,9 +1384,9 @@
   gap: 0.3rem;
   flex-wrap: wrap;
   padding: 0.24rem;
-  border-radius: 10px;
+  border-radius: 0;
   border: 1px solid var(--haldir-line);
-  background-color: var(--haldir-panel);
+  background-color: transparent;
 }
 
 .hm-tabs-container > .hm-tab-list {
@@ -1493,7 +1401,7 @@
   align-items: center;
   gap: 0.4rem;
   padding: 0.4rem 0.82rem;
-  border-radius: 7px;
+  border-radius: 0;
   border: 1px solid transparent;
   background: transparent;
   color: var(--haldir-muted);
@@ -1517,9 +1425,9 @@
 .hm-op-tab[aria-selected='true'],
 .hm-proxy-tab.is-active,
 .hm-proxy-tab[aria-selected='true'] {
-  color: var(--haldir-brand);
-  border-color: var(--haldir-brand-border);
-  background-color: var(--haldir-brand-soft);
+  color: var(--haldir-on-brand);
+  border-color: var(--haldir-brand);
+  background-color: var(--haldir-brand);
 }
 
 .hm-tab-panel[hidden] {
@@ -1532,9 +1440,9 @@
   align-items: center;
   gap: 0.55rem;
   padding: 0.32rem 0.38rem 0.32rem 0.72rem;
-  border-radius: 9px;
+  border-radius: 0;
   border: 1px solid var(--haldir-line);
-  background-color: var(--haldir-panel);
+  background-color: transparent;
   color: var(--haldir-muted);
   font-family: var(--sl-font-mono);
   font-size: 0.75rem;
@@ -1568,9 +1476,7 @@
    4. Interactive Monochrome haldir top TUI Simulator (.tui-*) + GIF Frame
    ============================================================================ */
 .hm-top-section {
-  background:
-    radial-gradient(60% 50% at 50% 0%, rgba(16, 185, 129, 0.06) 0%, transparent 72%),
-    var(--haldir-bg);
+  background: var(--haldir-bg);
 }
 
 .hm-noscript-note {
@@ -1581,7 +1487,7 @@
 
 .hm-gif-frame {
   margin: 0;
-  border-radius: 14px;
+  border-radius: 0;
   border: 1px solid var(--term-line-strong);
   background-color: var(--term-bg);
   color: var(--term-ink);
@@ -1612,7 +1518,7 @@
 
 .hm-gif-badge {
   padding: 0.14rem 0.5rem;
-  border-radius: 999px;
+  border-radius: 0;
   border: 1px solid var(--term-brand-border);
   background-color: var(--term-brand-soft);
   color: var(--term-brand);
@@ -1631,7 +1537,7 @@
   display: block;
   width: 100%;
   height: auto;
-  border-radius: 8px;
+  border-radius: 0;
 }
 
 .hm-gif-caption {
@@ -1657,7 +1563,7 @@
 .tui-sim-frame {
   position: relative;
   width: 100%;
-  border-radius: 14px;
+  border-radius: 0;
   border: 1px solid var(--term-line-strong);
   background-color: var(--term-bg);
   color: var(--term-ink);
@@ -1695,7 +1601,7 @@
 .tui-sim-btn {
   appearance: none;
   padding: 0.34rem 0.62rem;
-  border-radius: 6px;
+  border-radius: 0;
   border: 1px solid var(--term-line);
   background-color: var(--term-elev);
   color: var(--term-muted);
@@ -2055,7 +1961,7 @@
   position: relative;
   height: 1.65rem;
   border: 1px solid var(--term-line-strong);
-  background-color: #06080b;
+  background-color: var(--term-bg);
   overflow: hidden;
   display: flex;
   align-items: center;
@@ -2073,11 +1979,11 @@
 }
 
 .tui-gauge-fill.is-brand {
-  background-color: rgba(52, 211, 153, 0.22);
+  background-color: rgb(var(--term-brand-rgb) / 0.22);
 }
 
 .tui-gauge-fill.is-ok {
-  background-color: rgba(52, 211, 153, 0.30);
+  background-color: rgb(var(--term-brand-rgb) / 0.30);
 }
 
 .tui-gauge-fill.is-warn {
@@ -2266,9 +2172,9 @@
    5. Interactive Animated Flow SVG + 3 Practical Cards + 5-Template Maze
    ============================================================================ */
 .hm-flow-card {
-  border-radius: 14px;
-  border: 1px solid var(--haldir-line);
-  background-color: var(--haldir-panel);
+  border-radius: 0;
+  border: 1px solid var(--haldir-line-strong);
+  background-color: transparent;
   box-shadow: var(--shadow-md);
   overflow: hidden;
   margin-bottom: 1.5rem;
@@ -2287,11 +2193,9 @@
 
 .hm-flow-head-title {
   font-family: var(--sl-font-mono);
-  font-size: 0.76rem;
+  font-size: 0.78rem;
   font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--haldir-ink);
+  color: var(--haldir-muted);
 }
 
 .hm-flow-controls,
@@ -2305,7 +2209,7 @@
 .hm-flow-btn {
   appearance: none;
   padding: 0.36rem 0.72rem;
-  border-radius: 7px;
+  border-radius: 0;
   border: 1px solid var(--haldir-line);
   background-color: var(--haldir-panel);
   color: var(--haldir-muted);
@@ -2324,9 +2228,9 @@
 .hm-flow-btn.is-active,
 .hm-flow-btn[aria-selected='true'],
 .hm-flow-btn[aria-pressed='true'] {
-  color: var(--haldir-brand);
-  background-color: var(--haldir-brand-soft);
-  border-color: var(--haldir-brand-border);
+  color: var(--haldir-on-brand);
+  border-color: var(--haldir-brand);
+  background-color: var(--haldir-brand);
 }
 
 .hm-flow-stage {
@@ -2399,7 +2303,7 @@
   display: inline-flex;
   align-items: center;
   padding: 0.16rem 0.5rem;
-  border-radius: 6px;
+  border-radius: 0;
   font-size: 0.68rem;
   font-weight: 700;
   letter-spacing: 0.05em;
@@ -2446,36 +2350,16 @@
   flex-direction: column;
   gap: 0.72rem;
   padding: 1.3rem;
-  border-radius: 14px;
+  border-radius: 0;
   border: 1px solid var(--haldir-line);
-  background-color: var(--haldir-panel);
+  background-color: transparent;
   box-shadow: var(--shadow-sm);
   min-width: 0;
-  transition: border-color 180ms ease, transform 180ms ease, box-shadow 180ms ease;
-}
-
-.hm-card::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  opacity: 0;
-  background: radial-gradient(
-    280px circle at var(--mx, 50%) var(--my, 50%),
-    rgba(16, 185, 129, 0.11),
-    transparent 68%
-  );
-  transition: opacity 220ms ease;
+  transition: border-color 120ms ease;
 }
 
 .hm-card:hover {
-  border-color: var(--haldir-brand-border);
-  transform: translateY(-2px);
-  box-shadow: var(--shadow-md);
-}
-
-.hm-card:hover::before {
-  opacity: 1;
+  border-color: var(--haldir-brand);
 }
 
 .hm-card-head {
@@ -2490,7 +2374,7 @@
   justify-content: center;
   width: 2.15rem;
   height: 2.15rem;
-  border-radius: 9px;
+  border-radius: 0;
   border: 1px solid var(--haldir-brand-border);
   background-color: var(--haldir-brand-soft);
   color: var(--haldir-brand);
@@ -2498,9 +2382,10 @@
 }
 
 .hm-card h3 {
-  font-size: 1.04rem;
-  font-weight: 700;
-  line-height: 1.25;
+  font-family: var(--hx-font-display);
+  font-size: 1.03125rem;
+  font-weight: 400;
+  line-height: 1.3;
   color: var(--haldir-ink);
 }
 
@@ -2543,7 +2428,7 @@
 .hm-maze-pill {
   appearance: none;
   padding: 0.28rem 0.58rem;
-  border-radius: 6px;
+  border-radius: 0;
   border: 1px solid var(--haldir-line);
   background-color: var(--haldir-panel-2);
   color: var(--haldir-muted);
@@ -2561,9 +2446,9 @@
 
 .hm-maze-pill.is-active,
 .hm-maze-pill[aria-selected='true'] {
-  color: var(--haldir-brand);
-  background-color: var(--haldir-brand-soft);
-  border-color: var(--haldir-brand-border);
+  color: var(--haldir-on-brand);
+  border-color: var(--haldir-brand);
+  background-color: var(--haldir-brand);
 }
 
 .hm-maze-term {
@@ -2571,7 +2456,7 @@
   width: 100%;
   min-width: 0;
   padding: 0.68rem 0.82rem;
-  border-radius: 9px;
+  border-radius: 0;
   border: 1px solid var(--term-line-strong);
   background-color: var(--term-bg);
   color: var(--term-ink);
@@ -2606,7 +2491,7 @@
    6. 6-Proxy Switcher Code Card
    ============================================================================ */
 .hm-code-card {
-  border-radius: 14px;
+  border-radius: 0;
   border: 1px solid var(--term-line-strong);
   background-color: var(--term-bg);
   color: var(--term-ink);
@@ -2679,7 +2564,7 @@
 .hm-proxy-foot a:hover,
 .hm-proxy-foot .hm-card-link:hover {
   text-decoration: underline;
-  color: #6ee7b7 !important;
+  color: var(--term-ink) !important;
 }
 
 /* ============================================================================
@@ -2689,9 +2574,9 @@
   width: 100%;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
-  border-radius: 14px;
-  border: 1px solid var(--haldir-line);
-  background-color: var(--haldir-panel);
+  border-radius: 0;
+  border: 1px solid var(--haldir-line-strong);
+  background-color: transparent;
   box-shadow: var(--shadow-md);
 }
 
@@ -2707,10 +2592,8 @@
   padding: 0.95rem 1.05rem;
   text-align: left;
   font-family: var(--sl-font-mono);
-  font-size: 0.75rem;
+  font-size: 0.78rem;
   font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
   color: var(--haldir-muted);
   background-color: var(--haldir-panel-2);
   border-bottom: 1px solid var(--haldir-line-strong);
@@ -2741,19 +2624,18 @@
 }
 
 .hm-compare-table th.is-haldir-col {
-  border-top: 2px solid var(--haldir-brand-solid);
-  background-color: var(--haldir-brand-soft);
-  color: var(--haldir-brand);
+  background-color: var(--haldir-brand);
+  color: var(--haldir-on-brand);
 }
 
 .hm-compare-table td.is-haldir-col {
-  background-color: rgba(16, 185, 129, 0.055);
+  background-color: rgb(var(--haldir-brand-rgb) / 0.055);
   color: var(--haldir-ink);
   font-weight: 600;
 }
 
 :root[data-theme='light'] .hm-compare-table td.is-haldir-col {
-  background-color: rgba(5, 150, 105, 0.05);
+  background-color: rgb(var(--haldir-brand-rgb) / 0.05);
 }
 
 .hm-cmp-check {
@@ -2772,8 +2654,8 @@
    ============================================================================ */
 .hm-footer {
   padding-block: 3rem 2.25rem;
-  background-color: var(--haldir-panel);
-  border-top: 1px solid var(--haldir-line);
+  background-color: var(--haldir-bg);
+  border-top: none;
 }
 
 .hm-footer-grid {
@@ -2791,12 +2673,10 @@
 
 .hm-footer-col h3,
 .hm-footer-col h4 {
-  font-family: var(--sl-font-mono);
-  font-size: 0.74rem;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--haldir-ink);
+  font-family: var(--hx-font-display);
+  font-size: 1.03125rem;
+  font-weight: 400;
+  color: var(--haldir-brand);
 }
 
 .hm-footer-col ul {
@@ -2880,6 +2760,15 @@
 }
 
 @media (max-width: 600px) {
+  .hm-hero-title {
+    font-size: 1.71875rem;
+  }
+
+  .hm-section-head h2,
+  .hm-proof-val {
+    font-size: 1.375rem;
+  }
+
   .hm-container,
   .hm-container-wide {
     padding-inline: 1rem;
@@ -2989,9 +2878,7 @@
   .hm-btn,
   .hm-btn-primary,
   .hm-btn-secondary,
-  .hm-card,
-  .hm-proof-item,
-  .hm-section-link {
+  .hm-card {
     transition: none;
   }
 }

@@ -194,9 +194,9 @@ backend haldir_tarpit
             <span>Static Linux &middot; Apache-2.0 &rarr;</span>
           </a>
 
-          <h1 id="hero-heading" class="hm-hero-title">
-            Trap AI agents.<br />
-            <span class="hm-hero-title-accent">Drop wire-speed.</span>
+          <h1 id="hero-heading" class="hm-hero-title" aria-label="Trap AI agents. Drop wire-speed.">
+            <span class="hm-hero-line" aria-hidden="true"><span class="hm-hero-sigil">&gt;</span> Trap AI agents.</span>
+            <span class="hm-hero-line" aria-hidden="true"><span class="hm-hero-sigil">&gt;</span> Drop wire-speed.<span class="hx-cursor"></span></span>
           </h1>
 
           <p class="hm-hero-hook">How do you tell an AI agent from a scanner? Hide an instruction in a comment and see who obeys.</p>
@@ -260,17 +260,16 @@ backend haldir_tarpit
     </div>
   </section>
 
-  <!-- 01 · TERMINAL UI -->
+  <!-- TERMINAL UI -->
   <section id="live-top" class="hm-section hm-top-section" aria-labelledby="heading-live-top">
     <TopTuiSimulator />
   </section>
 
-  <!-- 02 · ARCHITECTURE -->
+  <!-- ARCHITECTURE -->
   <section id="architecture" class="hm-section" aria-labelledby="heading-architecture">
     <div class="hm-container">
       <div class="hm-section-head">
         <div>
-          <span class="hm-kicker">02 &middot; Architecture</span>
           <h2 id="heading-architecture">How traffic flows.</h2>
         </div>
         <a class="hm-section-link" href={`${base}docs/detection/`}>Architecture docs &rarr;</a>
@@ -278,7 +277,7 @@ backend haldir_tarpit
 
       <div class="hm-flow-card" data-flow-diagram data-flow-active="all">
         <div class="hm-flow-head">
-          <span style="font-family: var(--sl-font-mono); font-size: 0.76rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--haldir-muted);">Request Routing</span>
+          <span class="hm-flow-head-title">Request routing</span>
           <div class="hm-flow-modes" role="tablist" aria-label="Filter traffic path">
             <button class="hm-flow-btn is-active" type="button" role="tab" aria-selected="true" aria-pressed="true" tabindex={0} data-flow-mode="all">All Paths</button>
             <button class="hm-flow-btn" type="button" role="tab" aria-selected="false" aria-pressed="false" tabindex={-1} data-flow-mode="human">Human / Googlebot</button>
@@ -305,17 +304,20 @@ backend haldir_tarpit
             <marker id="hm-arr-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
               <path d="M0 1L10 5L0 9Z" fill="var(--haldir-warn)" />
             </marker>
+            <marker id="hm-arr-crit" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M0 1L10 5L0 9Z" fill="var(--haldir-crit)" />
+            </marker>
           </defs>
 
-          <rect x="16" y="70" width="120" height="70" rx="6" fill="var(--haldir-panel)" stroke="var(--haldir-line-strong)" stroke-width="1.5" />
+          <rect x="16" y="70" width="120" height="70" fill="var(--haldir-panel)" stroke="var(--haldir-line-strong)" stroke-width="1.5" />
           <text x="76" y="100" text-anchor="middle" fill="var(--haldir-ink)" font-size="13" font-weight="700" font-family="var(--sl-font-mono)">REQUEST</text>
           <text x="76" y="120" text-anchor="middle" fill="var(--haldir-muted)" font-size="11" font-family="var(--sl-font-mono)">HTTP · MCP · SSH</text>
 
           <path d="M136 105 H174" stroke="var(--haldir-ink)" stroke-width="1.6" marker-end="url(#hm-arr-ink)" />
           <path class="hm-flow-pulse" d="M136 105 H174" stroke="var(--haldir-ink)" stroke-width="2" fill="none" />
 
-          <rect x="178" y="60" width="196" height="90" rx="6" fill="var(--haldir-panel)" stroke="var(--haldir-ink)" stroke-width="1.5" />
-          <rect x="182" y="64" width="188" height="82" rx="4" fill="none" stroke="var(--haldir-line-strong)" stroke-width="1" />
+          <rect x="178" y="60" width="196" height="90" fill="var(--haldir-panel)" stroke="var(--haldir-ink)" stroke-width="1.5" />
+          <rect x="182" y="64" width="188" height="82" fill="none" stroke="var(--haldir-line-strong)" stroke-width="1" />
           <text x="276" y="92" text-anchor="middle" fill="var(--haldir-ink)" font-size="12.5" font-weight="700" font-family="var(--sl-font-mono)">YOUR REVERSE PROXY</text>
           <text x="276" y="113" text-anchor="middle" fill="var(--haldir-muted)" font-size="11" font-family="var(--sl-font-mono)">Asks Haldir on :9091</text>
           <text x="276" y="131" text-anchor="middle" fill="var(--haldir-muted)" font-size="11" font-family="var(--sl-font-mono)">&lt;1ms check · fail-open</text>
@@ -324,26 +326,26 @@ backend haldir_tarpit
             <path d="M374 82 H410 V38 H544" stroke="var(--haldir-ok)" stroke-width="1.6" marker-end="url(#hm-arr-ok)" />
             <path class="hm-flow-pulse" d="M374 82 H410 V38 H544" stroke="var(--haldir-ok)" stroke-width="2.2" fill="none" />
             <text x="476" y="28" text-anchor="middle" fill="var(--haldir-ok)" font-size="11.5" font-weight="700" font-family="var(--sl-font-mono)">Human / Googlebot</text>
-            <rect x="548" y="10" width="356" height="56" rx="6" fill="var(--haldir-ok-soft)" stroke="var(--haldir-ok)" stroke-width="1.5" />
+            <rect x="548" y="10" width="356" height="56" fill="var(--haldir-ok-soft)" stroke="var(--haldir-ok)" stroke-width="1.5" />
             <text x="726" y="34" text-anchor="middle" fill="var(--haldir-ok)" font-size="12.5" font-weight="700" font-family="var(--sl-font-mono)">200 OK — YOUR APP (:3000)</text>
             <text x="726" y="52" text-anchor="middle" fill="var(--haldir-muted)" font-size="11" font-family="var(--sl-font-mono)">Zero friction · 0.00% false positives</text>
           </g>
 
           <g class="hm-flow-branch is-active" data-flow-branch="ai" style="cursor: pointer;">
-            <path d="M374 105 H544" stroke="var(--haldir-ink)" stroke-width="1.6" marker-end="url(#hm-arr-ink)" />
-            <path class="hm-flow-pulse" d="M374 105 H544" stroke="var(--haldir-ink)" stroke-width="2.2" fill="none" />
-            <text x="459" y="95" text-anchor="middle" fill="var(--haldir-ink)" font-size="11" font-weight="700" font-family="var(--sl-font-mono)">AI obeys hidden trap</text>
-            <rect x="548" y="77" width="356" height="56" rx="6" fill="var(--haldir-panel)" stroke="var(--haldir-ink)" stroke-width="1.5" />
-            <text x="726" y="101" text-anchor="middle" fill="var(--haldir-ink)" font-size="12.5" font-weight="700" font-family="var(--sl-font-mono)">INFINITE FAKE MAZE (:8080)</text>
+            <path d="M374 105 H544" stroke="var(--haldir-warn)" stroke-width="1.6" marker-end="url(#hm-arr-warn)" />
+            <path class="hm-flow-pulse" d="M374 105 H544" stroke="var(--haldir-warn)" stroke-width="2.2" fill="none" />
+            <text x="459" y="95" text-anchor="middle" fill="var(--haldir-warn)" font-size="11" font-weight="700" font-family="var(--sl-font-mono)">AI obeys hidden trap</text>
+            <rect x="548" y="77" width="356" height="56" fill="var(--haldir-warn-soft)" stroke="var(--haldir-warn)" stroke-width="1.5" />
+            <text x="726" y="101" text-anchor="middle" fill="var(--haldir-warn)" font-size="12.5" font-weight="700" font-family="var(--sl-font-mono)">INFINITE FAKE MAZE (:8080)</text>
             <text x="726" y="119" text-anchor="middle" fill="var(--haldir-muted)" font-size="11" font-family="var(--sl-font-mono)">Zero LLM cost · zero hits on your app</text>
           </g>
 
           <g class="hm-flow-branch is-active" data-flow-branch="waf" style="cursor: pointer;">
-            <path d="M374 128 H410 V172 H544" stroke="var(--haldir-warn)" stroke-width="1.6" marker-end="url(#hm-arr-warn)" />
-            <path class="hm-flow-pulse" d="M374 128 H410 V172 H544" stroke="var(--haldir-warn)" stroke-width="2.2" fill="none" />
-            <text x="476" y="162" text-anchor="middle" fill="var(--haldir-warn)" font-size="11.5" font-weight="700" font-family="var(--sl-font-mono)">Scanner / WAF Alert</text>
-            <rect x="548" y="144" width="356" height="56" rx="6" fill="var(--haldir-warn-soft)" stroke="var(--haldir-warn)" stroke-width="1.5" />
-            <text x="726" y="168" text-anchor="middle" fill="var(--haldir-warn)" font-size="12.5" font-weight="700" font-family="var(--sl-font-mono)">TARPIT OR WIRE-SPEED DROP</text>
+            <path d="M374 128 H410 V172 H544" stroke="var(--haldir-crit)" stroke-width="1.6" marker-end="url(#hm-arr-crit)" />
+            <path class="hm-flow-pulse" d="M374 128 H410 V172 H544" stroke="var(--haldir-crit)" stroke-width="2.2" fill="none" />
+            <text x="476" y="162" text-anchor="middle" fill="var(--haldir-crit)" font-size="11.5" font-weight="700" font-family="var(--sl-font-mono)">Scanner / WAF Alert</text>
+            <rect x="548" y="144" width="356" height="56" fill="var(--haldir-crit-soft)" stroke="var(--haldir-crit)" stroke-width="1.5" />
+            <text x="726" y="168" text-anchor="middle" fill="var(--haldir-crit)" font-size="12.5" font-weight="700" font-family="var(--sl-font-mono)">TARPIT OR WIRE-SPEED DROP</text>
             <text x="726" y="186" text-anchor="middle" fill="var(--haldir-muted)" font-size="11" font-family="var(--sl-font-mono)">Blocks at proxy, Linux firewall, or Cloudflare</text>
           </g>
         </svg>
@@ -416,12 +418,11 @@ backend haldir_tarpit
     </div>
   </section>
 
-  <!-- 03 · REVERSE PROXY -->
+  <!-- REVERSE PROXY -->
   <section id="proxies" class="hm-section" aria-labelledby="heading-proxies">
     <div class="hm-container" data-hm-tabs>
       <div class="hm-section-head">
         <div>
-          <span class="hm-kicker">03 &middot; Reverse Proxy</span>
           <h2 id="heading-proxies">Add to your proxy.</h2>
         </div>
         <div class="hm-op-switch" style="margin-bottom: 0;">
@@ -480,12 +481,11 @@ backend haldir_tarpit
     </div>
   </section>
 
-  <!-- 04 · COMPARE -->
+  <!-- COMPARE -->
   <section id="benchmarks" class="hm-section" aria-labelledby="heading-benchmarks">
     <div class="hm-container">
       <div class="hm-section-head">
         <div>
-          <span class="hm-kicker">04 &middot; Compare</span>
           <h2 id="heading-benchmarks">How Haldir compares.</h2>
         </div>
         <a class="hm-section-link" href={`${base}docs/benchmarks/`}>Benchmarks &amp; proofs &rarr;</a>
@@ -860,23 +860,11 @@ backend haldir_tarpit
       });
     }
 
-    function initSpotlights(): void {
-      if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) return;
-      document.querySelectorAll<HTMLElement>('.hm-card, .hm-proof-item').forEach((el) => {
-        el.addEventListener('pointermove', (ev: PointerEvent) => {
-          const rect = el.getBoundingClientRect();
-          el.style.setProperty('--mx', (ev.clientX - rect.left).toFixed(1) + 'px');
-          el.style.setProperty('--my', (ev.clientY - rect.top).toFixed(1) + 'px');
-        });
-      });
-    }
-
     function boot(): void {
       initTabs();
       initCopyButtons();
       initFlowDiagram();
       initMazePreview();
-      initSpotlights();
     }
 
     if (document.readyState === 'loading') {

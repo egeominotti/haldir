@@ -1,15 +1,6 @@
-```text
- ╔═══════════════════════════════════════════════════════════════════════════╗
- ║  ██╗  ██╗  █████╗  ██╗      ██████╗  ██╗ ██████╗    // ACTIVE DECEPTION   ║
- ║  ██║  ██║ ██╔══██╗ ██║      ██╔══██╗ ██║ ██╔══██╗   // ANTI-AI HONEYPOT   ║
- ║  ███████║ ███████║ ██║      ██║  ██║ ██║ ██████╔╝   // COGNITIVE TARPIT   ║
- ║  ██╔══██║ ██╔══██║ ██║      ██║  ██║ ██║ ██╔══██╗   // PQ-CRYPTO · eBPF   ║
- ║  ██║  ██║ ██║  ██║ ███████╗ ██████╔╝ ██║ ██║  ██║   // TETRAGON · PROXY   ║
- ║  ╚═╝  ╚═╝ ╚═╝  ╚═╝ ╚══════╝ ╚═════╝  ╚═╝ ╚═╝  ╚═╝   // TLA+ · KANI · DST  ║
- ╠═══════════════════════════════════════════════════════════════════════════╣
- ║  [>] GUARDIAN OF THE PERIMETER  ::  TRAP AI AGENTS  ::  DROP WIRE-SPEED   ║
- ╚═══════════════════════════════════════════════════════════════════════════╝
-```
+<p align="center">
+  <img src="assets/haldir-logo.svg" alt="Haldir. Trap AI agents. Drop wire-speed." width="720">
+</p>
 
 > **How do you tell an AI agent from a scanner? Hide an instruction in a comment and see who obeys.**
 >
