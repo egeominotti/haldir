@@ -28,9 +28,12 @@ Haldir is a self-hosted Rust active-deception proxy and perimeter honeypot (`HTT
 Reproduce the real in-process animation above in one second (no config, no LLM key, real loopback upstream + `HaldirHttpServer`):
 
 ```bash
-haldir top --demo                 # live TUI: hidden HTML comment -> AiAgent -> 90-hop zero-LLM maze
+haldir top --demo                 # interactive 4-tab ratatui TUI: hidden HTML comment -> AiAgent -> 90-hop maze
+haldir top                        # live dashboard (auto-discovers ./haldir.toml or /etc/haldir/haldir.toml)
 haldir top --demo --demo-steps 90 --once   # single-shot CI/script output
 ```
+
+Interactive `haldir top` (`ratatui 0.30` + `crossterm 0.29`) includes **`[1] Overview`**, **`[2] Active Bans`**, **`[3] Traps & Canaries`**, and **`[4] Live Maze`**.
 
 1. Haldir appends an invisible `<!-- haldir-ref:... -->` comment to HTML responses (`inject_web_canaries = true`).
 2. Humans, browsers, Googlebot, and normal crawlers ignore HTML comments and keep reaching your real upstream (`upstream_hits = 1`).
@@ -57,7 +60,12 @@ Client ─► Reverse Proxy (Caddy / Nginx / Traefik / Envoy / HAProxy / K8s)
 
 - **Googlebot & normal crawlers:** plain-text HTML comments and unadvertised MCP bait tools are never followed or invoked, so clean crawlers stay untouched (`0.0000` benign false-positive rate across 200,000 simulated events and Honeyval).
 - **Shared NATs (`nat_safe_inline_blocking = true`):** inline containment keys on `ActorKey::Session { ip, fingerprint }` instead of blanket IP drops. Verified live on VM 900 with an attacker and legitimate user behind the same NAT IP: the attacker stays trapped across `GET`→`POST` while the legitimate user keeps receiving `200 OK`.
-- **Honest boundary:** Haldir is **not** a signature WAF. Raw SQLi/XSS sent to real non-canary routes passes through; pair Haldir with parameterized queries and a WAF if you need payload filtering.
+- **Honest boundary:** Haldir is **not** a full signature WAF. Raw payloads on real non-canary routes pass through by default; pair Haldir with parameterized queries and a WAF (optionally bridged via the **Deceptive WAF Bridge** below).
+
+### Deceptive WAF Bridge & Opt-In Exploit Traps
+
+- **Deceptive WAF Bridge (`POST /_haldir/ingest/waf-alert`):** Instead of returning a noisy `403` that teaches scanners to rotate payloads, forward HMAC-SHA256-signed alerts (`X-Haldir-Signature-256`) from Coraza, ModSecurity, or Cloudflare to control-plane `127.0.0.1:9090` to silently route offending IPs into the tarpit maze or drop list (see [`deploy/proxies/coraza-waf-bridge.conf`](deploy/proxies/coraza-waf-bridge.conf)).
+- **High-Confidence Exploit Traps (`http.exploit_traps = true`, opt-in):** Detects SSRF cloud metadata (IMDS), Log4Shell JNDI, Shellshock, PHP wrappers, structural SQLi, and command-injection/RCE gadgets on non-allowlisted inline traffic (`haldir_exploit_traps_total`), serving passive-sanitized decoys seeded with live `AKIA` keypairs and `BearerToken` canaries for cross-IP revocation with zero false positives on benign inputs.
 
 ## Measured Performance & Stability
 
@@ -83,7 +91,7 @@ Live post-quantum handshakes verified end-to-end on Debian 13: **`OpenSSL 3.5.10
 git clone https://github.com/egeominotti/haldir.git && cd haldir
 ./scripts/install.sh --from-source
 haldir init --profile default && haldir run --config haldir.toml   # profiles: default|wordpress|api|mcp|k8s
-haldir top                                                          # live telemetry dashboard (or --demo)
+haldir top                                                          # 4-tab interactive TUI (auto-discovers config)
 ```
 
 **Option 2 — Pinned release tag with SHA-256 + Sigstore provenance (never pipe `main` into `sudo sh`):**
@@ -111,7 +119,7 @@ Host port bindings in [`docker-compose.yml`](docker-compose.yml) keep `9090` and
 
 ### Reverse Proxy Integration
 
-Control-plane admin (`127.0.0.1:9090` for `/metrics` and `/_haldir/ingest/canary-trip`) is strictly separated from data-plane checks (`127.0.0.1:9091` for `/_haldir/check`). Native TLS 1.3 (`X25519MLKEM768` via `tokio-rustls` + `aws-lc-rs`) is also supported on `http.listen_addr` by setting both `http.tls_cert_path` and `http.tls_key_path`.
+Control-plane admin (`127.0.0.1:9090` for `/metrics`, `/_haldir/ingest/canary-trip`, and `/_haldir/ingest/waf-alert`) is strictly separated from data-plane checks (`127.0.0.1:9091` for `/_haldir/check`). Native TLS 1.3 (`X25519MLKEM768` via `tokio-rustls` + `aws-lc-rs`) is also supported on `http.listen_addr` by setting both `http.tls_cert_path` and `http.tls_key_path`.
 
 **Caddy** ([full template](deploy/proxies/Caddyfile)):
 
@@ -176,4 +184,4 @@ All 6 proxy templates in [`deploy/proxies/`](deploy/proxies/): [Caddy](deploy/pr
 ./scripts/verify-all.sh   # 9 gates: invariants, shell syntax, installer tests, clippy, cargo test, TLC, Kani, DST, Honeyval
 ```
 
-[`docs/superpowers/specs/2026-12-19-haldir-design.md`](docs/superpowers/specs/2026-12-19-haldir-design.md) · [`haldir.example.toml`](haldir.example.toml) · [`deploy/proxies/`](deploy/proxies/) · [`deploy/tetragon/`](deploy/tetragon/) · [`AGENTS.md`](AGENTS.md) · Licensed under **Apache-2.0** (see [`Cargo.toml`](Cargo.toml))
+[`SECURITY.md`](SECURITY.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`LICENSE`](LICENSE) · [`deploy/observability/prometheus-alerts.yml`](deploy/observability/prometheus-alerts.yml) · [`deploy/proxies/coraza-waf-bridge.conf`](deploy/proxies/coraza-waf-bridge.conf) · [`docs/superpowers/specs/2026-12-19-haldir-design.md`](docs/superpowers/specs/2026-12-19-haldir-design.md) · [`haldir.example.toml`](haldir.example.toml) · [`deploy/proxies/`](deploy/proxies/) · [`deploy/tetragon/`](deploy/tetragon/) · [`AGENTS.md`](AGENTS.md)
