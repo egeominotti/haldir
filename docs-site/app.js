@@ -2,23 +2,14 @@
   "use strict";
 
   const THEME_KEY = "haldir-docs-theme";
-  const COPY_ICON =
-    '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
-    '<rect x="5" y="5" width="9" height="9" rx="1.8" stroke="currentColor" stroke-width="1.5"/>' +
-    '<path d="M11 3.5V3a1.5 1.5 0 0 0-1.5-1.5H3A1.5 1.5 0 0 0 1.5 3v6.5A1.5 1.5 0 0 0 3 11h.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>' +
-    "</svg>";
-  const CHECK_ICON =
-    '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
-    '<path d="M3 8.5L6.5 12L13 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
-    "</svg>";
   const SUN_ICON =
-    '<svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">' +
-    '<circle cx="10" cy="10" r="3.6" stroke="currentColor" stroke-width="1.6"/>' +
-    '<path d="M10 2v2M10 16v2M2 10h2M16 10h2M4.3 4.3l1.4 1.4M14.3 14.3l1.4 1.4M15.7 4.3l-1.4 1.4M5.7 14.3l-1.4 1.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>' +
+    '<svg width="14" height="14" viewBox="0 0 20 20" fill="none" aria-hidden="true">' +
+    '<rect x="6.5" y="6.5" width="7" height="7" stroke="currentColor" stroke-width="1.6"/>' +
+    '<path d="M10 2v2.5M10 15.5V18M2 10h2.5M15.5 10H18M4.2 4.2l1.6 1.6M14.2 14.2l1.6 1.6M15.8 4.2l-1.6 1.6M5.8 14.2l-1.6 1.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/>' +
     "</svg>";
   const MOON_ICON =
-    '<svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">' +
-    '<path d="M16.2 12.6A6.8 6.8 0 0 1 7.4 3.8a6.8 6.8 0 1 0 8.8 8.8Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>' +
+    '<svg width="14" height="14" viewBox="0 0 20 20" fill="none" aria-hidden="true">' +
+    '<path d="M16 12.5A6.5 6.5 0 0 1 7.5 4a6.5 6.5 0 1 0 8.5 8.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="miter"/>' +
     "</svg>";
 
   /* ------------------------------------------------------------------------
@@ -46,6 +37,8 @@
       }
     }
     const isLight = theme === "light";
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeMeta) themeMeta.setAttribute("content", isLight ? "#f6f8fa" : "#0d1117");
     document.querySelectorAll("[data-theme-toggle]").forEach((btn) => {
       btn.setAttribute("aria-pressed", String(isLight));
       btn.setAttribute("aria-label", isLight ? "Switch to dark theme" : "Switch to light theme");
@@ -53,7 +46,7 @@
       const iconSlot = btn.querySelector("[data-theme-icon]");
       if (iconSlot) iconSlot.innerHTML = isLight ? MOON_ICON : SUN_ICON;
       const labelSlot = btn.querySelector("[data-theme-label]");
-      if (labelSlot) labelSlot.textContent = isLight ? "Dark" : "Light";
+      if (labelSlot) labelSlot.textContent = isLight ? "DARK" : "LIGHT";
     });
   }
 
@@ -104,11 +97,11 @@
       const copied = await writeClipboard(text);
       if (!copied) return;
       btn.classList.add("is-copied");
-      btn.innerHTML = `${CHECK_ICON}<span>Copied!</span>`;
+      btn.textContent = "[ COPIED ]";
       if (resetTimer) clearTimeout(resetTimer);
       resetTimer = setTimeout(() => {
         btn.classList.remove("is-copied");
-        btn.innerHTML = `${COPY_ICON}<span>Copy</span>`;
+        btn.textContent = "[ COPY ]";
       }, 1600);
     });
   }
@@ -124,7 +117,7 @@
         card.className = "code-card";
         const header = document.createElement("div");
         header.className = "code-header";
-        header.innerHTML = '<span class="code-label"><span class="lang-dot"></span>code</span>';
+        header.innerHTML = '<span class="code-label">$ code</span>';
         pre.parentNode.insertBefore(card, pre);
         card.appendChild(header);
         card.appendChild(pre);
@@ -135,10 +128,10 @@
         btn.type = "button";
         btn.className = "copy-btn";
         btn.setAttribute("aria-label", "Copy code to clipboard");
-        btn.innerHTML = `${COPY_ICON}<span>Copy</span>`;
+        btn.textContent = "[ COPY ]";
         if (header) header.appendChild(btn);
       } else {
-        btn.innerHTML = `${COPY_ICON}<span>Copy</span>`;
+        btn.textContent = "[ COPY ]";
       }
       bindCopyButton(btn, codeEl);
     });
@@ -405,11 +398,11 @@
 
       selectedIdx = 0;
       if (countEl) {
-        countEl.textContent = matches.length === 1 ? "1 match" : `${matches.length} matches`;
+        countEl.textContent = matches.length === 1 ? "1 MATCH" : `${matches.length} MATCHES`;
       }
 
       if (!matches.length) {
-        resultsEl.innerHTML = '<li class="search-empty">No matching sections, flags, or commands.</li>';
+        resultsEl.innerHTML = '<li class="search-empty">[!] NO MATCHING SECTIONS, FLAGS, OR COMMANDS.</li>';
         return;
       }
 

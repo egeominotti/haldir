@@ -84,19 +84,19 @@ if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
         truecolor|24bit)
             C_RESET="${ESC}[0m"
             C_BOLD="${ESC}[1m"
-            C_DIM="${ESC}[38;2;120;132;156m"
-            C_ACCENT="${ESC}[38;2;0;229;255m"
-            C_TITLE="${ESC}[38;2;183;132;255m"
-            C_OK="${ESC}[38;2;80;250;123m"
-            C_WARN="${ESC}[38;2;255;196;61m"
-            C_ERR="${ESC}[38;2;255;85;85m"
+            C_DIM="${ESC}[38;2;139;148;158m"
+            C_ACCENT="${ESC}[38;2;230;237;243m"
+            C_TITLE="${ESC}[38;2;230;237;243m"
+            C_OK="${ESC}[38;2;63;185;80m"
+            C_WARN="${ESC}[38;2;240;180;41m"
+            C_ERR="${ESC}[38;2;248;81;73m"
             ;;
         *)
             C_RESET="${ESC}[0m"
             C_BOLD="${ESC}[1m"
             C_DIM="${ESC}[2m"
-            C_ACCENT="${ESC}[36m"
-            C_TITLE="${ESC}[35m"
+            C_ACCENT="${ESC}[1;37m"
+            C_TITLE="${ESC}[1;37m"
             C_OK="${ESC}[32m"
             C_WARN="${ESC}[33m"
             C_ERR="${ESC}[31m"
@@ -212,10 +212,10 @@ step() {
 print_banner() {
     subtitle="$1"
     if [ "$QUIET" -eq 0 ]; then
-        printf '\n%s[>]%s %sHALDIR installer%s  %s%s%s\n' \
-            "$C_ACCENT" "$C_RESET" "$C_BOLD$C_TITLE" "$C_RESET" "$C_DIM" "$subtitle" "$C_RESET"
-        printf '    %sGuardian of the Perimeter · Trap AI Agents · Drop Wire-Speed%s\n\n' \
-            "$C_DIM" "$C_RESET"
+        printf '\n%s╔═══════════════════════════════════════════════════════════════════════════╗%s\n' "$C_ACCENT" "$C_RESET"
+        printf '%s║%s  %s[>] HALDIR%s  %s// %s%s\n' "$C_ACCENT" "$C_RESET" "$C_BOLD$C_TITLE" "$C_RESET" "$C_DIM" "$subtitle" "$C_RESET"
+        printf '%s║%s  %sGUARDIAN OF THE PERIMETER  ::  TRAP AI AGENTS  ::  DROP WIRE-SPEED%s       %s║%s\n' "$C_ACCENT" "$C_RESET" "$C_DIM" "$C_RESET" "$C_ACCENT" "$C_RESET"
+        printf '%s╚═══════════════════════════════════════════════════════════════════════════╝%s\n\n' "$C_ACCENT" "$C_RESET"
     fi
 }
 

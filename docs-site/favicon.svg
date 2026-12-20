@@ -1,17 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <defs>
-    <linearGradient id="haldir-grad" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#00e5ff"/>
-      <stop offset="100%" stop-color="#b784ff"/>
-    </linearGradient>
-    <linearGradient id="haldir-bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#0f172a"/>
-      <stop offset="100%" stop-color="#080c14"/>
-    </linearGradient>
-  </defs>
-  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#haldir-bg)" stroke="#1b263b" stroke-width="2"/>
-  <path d="M32 10L50 18.5V33.5C50 44.8 42.3 52.8 32 56C21.7 52.8 14 44.8 14 33.5V18.5L32 10Z" stroke="url(#haldir-grad)" stroke-width="2.75" stroke-linejoin="round" fill="rgba(0,229,255,0.06)"/>
-  <path d="M32 17.5L43 22.8V32.5C43 39.8 38.2 45.2 32 47.6C25.8 45.2 21 39.8 21 32.5V22.8L32 17.5Z" stroke="#00e5ff" stroke-opacity="0.45" stroke-width="1.5" stroke-linejoin="round"/>
-  <path d="M27.5 26.5L34.5 32L27.5 37.5" stroke="#00e5ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="38.5" cy="32" r="2.25" fill="#b784ff"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" shape-rendering="crispEdges">
+  <rect x="0" y="0" width="64" height="64" fill="#0d1117"/>
+  <rect x="3" y="3" width="58" height="58" stroke="#6e7681" stroke-width="2"/>
+  <rect x="7" y="7" width="50" height="50" stroke="#e6edf3" stroke-width="1.5"/>
+  <!-- Double-line shadow edges matching ASCII box-drawing glyph (╗ ║ ╝) -->
+  <path d="M25 17V25" stroke="#8b949e" stroke-width="2"/>
+  <path d="M25 36.5H39" stroke="#8b949e" stroke-width="2"/>
+  <path d="M25 36.5V48H16" stroke="#8b949e" stroke-width="2"/>
+  <path d="M50 17V48H41" stroke="#8b949e" stroke-width="2"/>
+  <!-- Solid blocky H glyph -->
+  <rect x="14" y="15" width="9" height="31" fill="#e6edf3"/>
+  <rect x="39" y="15" width="9" height="31" fill="#e6edf3"/>
+  <rect x="23" y="26.5" width="16" height="8" fill="#e6edf3"/>
 </svg>

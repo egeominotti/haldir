@@ -5,18 +5,19 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Haldir Docs — Active Deception Proxy &amp; Zero-LLM AI Tarpit</title>
   <meta name="description" content="Self-hosted Rust active-deception proxy and perimeter honeypot for HTTP, MCP, VLM, SSH, Linux XDP, and Cilium Tetragon.">
-  <meta name="theme-color" content="#080c14">
+  <meta name="theme-color" content="#0d1117">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css">
   <script>
     (function () {
       try {
         var t = localStorage.getItem("haldir-docs-theme");
-        if (t === "light" || t === "dark") {
-          document.documentElement.setAttribute("data-theme", t);
-        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
-          document.documentElement.setAttribute("data-theme", "light");
+        if (t !== "light" && t !== "dark") {
+          t = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
         }
+        document.documentElement.setAttribute("data-theme", t);
+        var m = document.querySelector('meta[name="theme-color"]');
+        if (m) m.setAttribute("content", t === "light" ? "#f6f8fa" : "#0d1117");
       } catch (_) {}
     })();
   </script>
@@ -29,23 +30,18 @@
   <header class="mobile-bar">
     <div class="mobile-bar-left">
       <button id="mobile-menu-btn" class="icon-btn" type="button" aria-label="Open navigation" aria-controls="sidebar" aria-expanded="false">
-        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-          <path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        <svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"/>
         </svg>
       </button>
       <a class="brand-link" href="#top">
         <img class="brand-logo" src="favicon.svg" alt="" width="24" height="24">
-        <span>Haldir</span>
+        <span><span class="brand-prefix">[&gt;]</span> HALDIR</span>
       </a>
-      <span class="version-pill">v0.1.0</span>
+      <span class="version-pill">v0.1.1</span>
     </div>
     <div class="mobile-bar-right">
-      <button class="icon-btn" type="button" data-search-open aria-label="Search documentation">
-        <svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-          <circle cx="9" cy="9" r="5.8" stroke="currentColor" stroke-width="1.8"/>
-          <path d="M13.6 13.6L17.2 17.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-        </svg>
-      </button>
+      <button class="icon-btn" type="button" data-search-open aria-label="Search documentation">[/]</button>
       <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme" aria-pressed="false">
         <span data-theme-icon></span>
       </button>
@@ -55,28 +51,20 @@
   <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
 
   <div class="docs-shell">
-    <!-- Sticky left sidebar -->
+    <!-- Sticky left terminal sidebar -->
     <aside id="sidebar" class="sidebar" aria-label="Documentation navigation">
       <div class="sidebar-top">
         <div class="brand-row">
           <a class="brand-link" href="#top">
-            <img class="brand-logo" src="favicon.svg" alt="Haldir logo" width="28" height="28">
-            <span>Haldir</span>
+            <img class="brand-logo" src="favicon.svg" alt="Haldir logo" width="24" height="24">
+            <span><span class="brand-prefix">[&gt;]</span> HALDIR</span>
           </a>
-          <span class="version-pill">v0.1.0</span>
-          <button id="drawer-close-btn" class="icon-btn drawer-close-btn" type="button" aria-label="Close navigation">
-            <svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-              <path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-            </svg>
-          </button>
+          <span class="version-pill">v0.1.1</span>
+          <button id="drawer-close-btn" class="icon-btn drawer-close-btn" type="button" aria-label="Close navigation">[X]</button>
         </div>
         <button class="search-trigger" type="button" data-search-open aria-label="Search docs">
           <span class="search-trigger-left">
-            <svg width="14" height="14" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-              <circle cx="9" cy="9" r="5.8" stroke="currentColor" stroke-width="1.8"/>
-              <path d="M13.6 13.6L17.2 17.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-            </svg>
-            <span>Search docs...</span>
+            <span>[/] SEARCH</span>
           </span>
           <span class="search-keys"><kbd>/</kbd><kbd>⌘K</kbd></span>
         </button>
@@ -84,39 +72,39 @@
 
       <nav class="sidebar-nav" aria-label="Sections">
         <div class="nav-group">
-          <p class="nav-group-title">Start</p>
+          <p class="nav-group-title">// START</p>
           <ul class="nav-list">
-            <li><a class="nav-link is-active" href="#top"><span class="nav-num">00</span>Overview</a></li>
-            <li><a class="nav-link" href="#quickstart"><span class="nav-num">01</span>Quickstart (30s)</a></li>
-            <li><a class="nav-link" href="#profiles"><span class="nav-num">1.2</span>Starter Profiles</a></li>
+            <li><a class="nav-link is-active" href="#top"><span class="nav-num">00</span>OVERVIEW</a></li>
+            <li><a class="nav-link" href="#quickstart"><span class="nav-num">01</span>QUICKSTART</a></li>
+            <li><a class="nav-link" href="#profiles"><span class="nav-num">1.2</span>PROFILES</a></li>
           </ul>
         </div>
         <div class="nav-group">
-          <p class="nav-group-title">Architecture &amp; Deployment</p>
+          <p class="nav-group-title">// ARCHITECTURE</p>
           <ul class="nav-list">
-            <li><a class="nav-link" href="#how-it-works"><span class="nav-num">02</span>How Haldir Works</a></li>
-            <li><a class="nav-link" href="#proxies"><span class="nav-num">03</span>Reverse Proxies</a></li>
-            <li><a class="nav-link" href="#waf-sinks"><span class="nav-num">04</span>WAF Bridge &amp; Sinks</a></li>
+            <li><a class="nav-link" href="#how-it-works"><span class="nav-num">02</span>DETECTION</a></li>
+            <li><a class="nav-link" href="#proxies"><span class="nav-num">03</span>REVERSE PROXIES</a></li>
+            <li><a class="nav-link" href="#waf-sinks"><span class="nav-num">04</span>WAF BRIDGE &amp; SINKS</a></li>
           </ul>
         </div>
         <div class="nav-group">
-          <p class="nav-group-title">Operations &amp; Verification</p>
+          <p class="nav-group-title">// OPERATIONS</p>
           <ul class="nav-list">
-            <li><a class="nav-link" href="#operations"><span class="nav-num">05</span>Daily SOC Ops</a></li>
-            <li><a class="nav-link" href="#benchmarks"><span class="nav-num">06</span>Benchmarks &amp; Proofs</a></li>
+            <li><a class="nav-link" href="#operations"><span class="nav-num">05</span>OPERATIONS</a></li>
+            <li><a class="nav-link" href="#benchmarks"><span class="nav-num">06</span>BENCHMARKS &amp; PROOFS</a></li>
           </ul>
         </div>
       </nav>
 
       <div class="sidebar-footer">
         <div class="sidebar-ext-links">
-          <a href="https://github.com/egeominotti/haldir" target="_blank" rel="noopener">GitHub</a>
-          <a href="https://github.com/egeominotti/haldir/releases/tag/v0.1.0" target="_blank" rel="noopener">v0.1.0</a>
-          <a href="https://github.com/egeominotti/haldir/blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a>
+          <a href="https://github.com/egeominotti/haldir" target="_blank" rel="noopener">GITHUB</a>
+          <a href="https://github.com/egeominotti/haldir/releases" target="_blank" rel="noopener">v0.1.1</a>
+          <a href="https://github.com/egeominotti/haldir/blob/main/SECURITY.md" target="_blank" rel="noopener">SEC</a>
         </div>
         <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme" aria-pressed="false">
           <span data-theme-icon></span>
-          <span data-theme-label>Light</span>
+          <span data-theme-label>LIGHT</span>
         </button>
       </div>
     </aside>
@@ -126,10 +114,28 @@
       <div class="reading-col">
 
         <!-- HERO -->
-        <section id="top" class="hero" data-section-title="Overview" data-search-keywords="haldir rust honeypot tarpit proxy zero llm">
-          <div class="hero-eyebrow">
-            <span class="pulse-dot" aria-hidden="true"></span>
-            <span>Rust · Apache-2.0 · Linux x64 / ARM64 / musl · eBPF XDP · TLA+ &amp; Kani</span>
+        <section id="top" class="hero" data-section-title="00 OVERVIEW" data-search-keywords="haldir rust honeypot tarpit proxy zero llm">
+          <div class="ascii-hero-frame">
+            <div class="ascii-hero-topbar">
+              <span class="ascii-hero-title">[&gt;] HALDIR // ACTIVE DECEPTION PROXY</span>
+              <span class="ascii-hero-status">[OK] RUST :: APACHE-2.0 :: v0.1.1</span>
+            </div>
+            <div class="ascii-banner-scroll">
+              <pre id="haldir-ascii-logo" class="ascii-banner" aria-label="Haldir ASCII logo — Active Deception, Anti-AI Honeypot, Cognitive Tarpit, PQ-Crypto, eBPF, Tetragon, Proxy, TLA+, Kani, DST"> ╔═══════════════════════════════════════════════════════════════════════════╗
+ ║  ██╗  ██╗  █████╗  ██╗      ██████╗  ██╗ ██████╗    // ACTIVE DECEPTION   ║
+ ║  ██║  ██║ ██╔══██╗ ██║      ██╔══██╗ ██║ ██╔══██╗   // ANTI-AI HONEYPOT   ║
+ ║  ███████║ ███████║ ██║      ██║  ██║ ██║ ██████╔╝   // COGNITIVE TARPIT   ║
+ ║  ██╔══██║ ██╔══██║ ██║      ██║  ██║ ██║ ██╔══██╗   // PQ-CRYPTO · eBPF   ║
+ ║  ██║  ██║ ██║  ██║ ███████╗ ██████╔╝ ██║ ██║  ██║   // TETRAGON · PROXY   ║
+ ║  ╚═╝  ╚═╝ ╚═╝  ╚═╝ ╚══════╝ ╚═════╝  ╚═╝ ╚═╝  ╚═╝   // TLA+ · KANI · DST  ║
+ ╠═══════════════════════════════════════════════════════════════════════════╣
+ ║  [&gt;] GUARDIAN OF THE PERIMETER  ::  TRAP AI AGENTS  ::  DROP WIRE-SPEED   ║
+ ╚═══════════════════════════════════════════════════════════════════════════╝</pre>
+            </div>
+            <div class="ascii-hero-bar">
+              <span><strong>[&gt;] GUARDIAN OF THE PERIMETER</strong>  ::  TRAP AI AGENTS  ::  DROP WIRE-SPEED</span>
+              <span>LINUX X64 / ARM64 / MUSL :: eBPF XDP :: TLA+ &amp; KANI</span>
+            </div>
           </div>
 
           <h1>
@@ -145,14 +151,14 @@
           </p>
 
           <div class="hero-actions">
-            <a class="btn btn-primary" href="#quickstart">Quickstart</a>
+            <a class="btn btn-primary" href="#quickstart">[&gt;] Quickstart</a>
             <a class="btn btn-secondary" href="https://github.com/egeominotti/haldir/releases" target="_blank" rel="noopener">GitHub Releases</a>
             <a class="btn btn-ghost" href="#benchmarks">Live Benchmarks</a>
           </div>
 
           <div class="code-card">
             <div class="code-header">
-              <span class="code-label"><span class="lang-dot"></span>bash — try in 5 seconds (SHA-256 verified automatically)</span>
+              <span class="code-label">$ bash :: try in 5 seconds (SHA-256 verified automatically)</span>
             </div>
 <pre><code># Try in 5 seconds (SHA-256 verified automatically)
 curl -fsSLO https://github.com/egeominotti/haldir/releases/latest/download/install.sh
@@ -164,46 +170,41 @@ sudo sh install.sh --systemd --profile auto</code></pre>
 
           <div class="hero-stats" aria-label="Verified Linux metrics">
             <div class="stat-chip">
-              <span class="stat-chip-val is-cyan">288,969 req/s</span>
+              <span class="stat-chip-val">288,969 req/s</span>
               <span class="stat-chip-label">Check drop (p50 182 µs)</span>
             </div>
             <div class="stat-chip">
-              <span class="stat-chip-val is-emerald">0.00% FP</span>
+              <span class="stat-chip-val is-ok">0.00% FP</span>
               <span class="stat-chip-label">Humans &amp; Googlebot</span>
             </div>
             <div class="stat-chip">
-              <span class="stat-chip-val is-violet">0 LLM calls</span>
+              <span class="stat-chip-val">0 LLM calls</span>
               <span class="stat-chip-label">Deterministic Tier-0 maze</span>
             </div>
             <div class="stat-chip">
-              <span class="stat-chip-val is-amber">15–26 MiB</span>
+              <span class="stat-chip-val">15–26 MiB</span>
               <span class="stat-chip-label">Resident RAM (flat soak)</span>
             </div>
           </div>
 
           <figure class="terminal-frame">
             <div class="terminal-chrome">
-              <div class="terminal-dots" aria-hidden="true">
-                <span class="dot-red"></span>
-                <span class="dot-yellow"></span>
-                <span class="dot-green"></span>
-              </div>
-              <span class="terminal-title">haldir top --demo — 90-hop Zero-LLM Maze</span>
-              <span class="terminal-badge">0 LLM CALLS</span>
+              <span class="terminal-title">[&gt;] haldir top --demo  ::  90-HOP ZERO-LLM MAZE</span>
+              <span class="terminal-badge">[OK] 0 LLM CALLS</span>
             </div>
             <div class="terminal-screen">
               <img src="assets/haldir-demo.gif" width="940" height="540" alt="Haldir terminal dashboard showing an AI agent obeying a hidden HTML comment and entering a 90-hop zero-LLM fake link maze">
             </div>
             <figcaption class="terminal-caption">
-              <span>Run locally in 1 second: <code>haldir top --demo</code></span>
-              <span>90 requests absorbed · 1 upstream hit · 0 LLM calls</span>
+              <span>$ <code>haldir top --demo</code></span>
+              <span>90 REQUESTS ABSORBED :: 1 UPSTREAM HIT :: 0 LLM CALLS</span>
             </figcaption>
           </figure>
         </section>
 
         <!-- SECTION 1: QUICKSTART -->
-        <section id="quickstart" class="doc-section" data-section-title="Quickstart">
-          <div class="section-kicker">01 · Quickstart</div>
+        <section id="quickstart" class="doc-section" data-section-title="01 QUICKSTART">
+          <div class="section-kicker">// 01 QUICKSTART</div>
           <h2>Install in 30 seconds</h2>
           <p class="section-intro">
             Pick an install target, verify SHA-256 automatically, and run the live demo.
@@ -221,7 +222,7 @@ sudo sh install.sh --systemd --profile auto</code></pre>
             <div id="panel-qs-fast" class="tab-panel" role="tabpanel" aria-labelledby="tab-qs-fast" data-search-keywords="curl install.sh latest profile auto verify-attestation haldir top demo sha256 sigstore">
               <div class="code-card">
                 <div class="code-header">
-                  <span class="code-label"><span class="lang-dot"></span>bash — Linux x64 / ARM64 / musl (SHA-256 verified automatically)</span>
+                  <span class="code-label">$ bash :: Linux x64 / ARM64 / musl (SHA-256 verified automatically)</span>
                 </div>
 <pre><code># Try in 5 seconds (SHA-256 verified automatically)
 curl -fsSLO https://github.com/egeominotti/haldir/releases/latest/download/install.sh
@@ -238,7 +239,7 @@ sudo sh install.sh --systemd --profile auto</code></pre>
             <div id="panel-qs-systemd" class="tab-panel" role="tabpanel" aria-labelledby="tab-qs-systemd" hidden data-search-keywords="systemd profile auto wordpress doctor rollback reload json">
               <div class="code-card">
                 <div class="code-header">
-                  <span class="code-label"><span class="lang-dot"></span>bash — hardened systemd unit, preflight, reload, rollback</span>
+                  <span class="code-label">$ bash :: hardened systemd unit, preflight, reload, rollback</span>
                 </div>
 <pre><code># Hardened systemd unit + auto-detected profile (or explicit: default|wordpress|api|mcp|k8s)
 sudo sh install.sh --systemd --profile auto
@@ -260,7 +261,7 @@ sudo sh install.sh --systemd --profile api --json</code></pre>
             <div id="panel-qs-airgap" class="tab-panel" role="tabpanel" aria-labelledby="tab-qs-airgap" hidden data-search-keywords="offline-dir air-gapped dry-run json SHA256SUMS">
               <div class="code-card">
                 <div class="code-header">
-                  <span class="code-label"><span class="lang-dot"></span>bash — air-gapped bundle containing .tar.gz + SHA256SUMS</span>
+                  <span class="code-label">$ bash :: air-gapped bundle containing .tar.gz + SHA256SUMS</span>
                 </div>
 <pre><code># Preview plan and generated systemd unit without touching disk
 sudo sh install.sh --offline-dir ./haldir-bundle --systemd --dry-run
@@ -273,7 +274,7 @@ sudo sh install.sh --offline-dir ./haldir-bundle --systemd --profile k8s --json<
             <div id="panel-qs-docker" class="tab-panel" role="tabpanel" aria-labelledby="tab-qs-docker" hidden data-search-keywords="docker compose distroless non-root 65532 haldir init">
               <div class="code-card">
                 <div class="code-header">
-                  <span class="code-label"><span class="lang-dot"></span>bash — non-root distroless, read_only, cap_drop: ALL</span>
+                  <span class="code-label">$ bash :: non-root distroless, read_only, cap_drop: ALL</span>
                 </div>
 <pre><code>haldir init --output ./haldir.toml --data-dir ./haldir-data --profile default
 chown -R 65532:65532 ./haldir-data
@@ -284,7 +285,7 @@ docker compose up --build</code></pre>
             <div id="panel-qs-source" class="tab-panel" role="tabpanel" aria-labelledby="tab-qs-source" hidden data-search-keywords="git clone from-source cargo locked rust">
               <div class="code-card">
                 <div class="code-header">
-                  <span class="code-label"><span class="lang-dot"></span>bash — Rust 1.98+ workspace build (--locked)</span>
+                  <span class="code-label">$ bash :: Rust 1.98+ workspace build (--locked)</span>
                 </div>
 <pre><code>git clone https://github.com/egeominotti/haldir.git
 cd haldir
@@ -311,16 +312,16 @@ haldir validate-config --config haldir.example.toml</code></pre>
             <div id="panel-prof-default" class="tab-panel" role="tabpanel" aria-labelledby="tab-prof-default" data-search-keywords="profile default enterprise maze_template">
               <div class="profile-card">
                 <div class="profile-head">
-                  <h4 class="profile-title">default — General HTTP &amp; credential starter pack</h4>
+                  <h4 class="profile-title">default :: General HTTP &amp; credential starter pack</h4>
                   <span class="maze-pill">maze_template = "enterprise"</span>
                 </div>
                 <ul class="pill-list">
                   <li class="pill-item">route: /_internal/canary/&lt;id&gt;</li>
-                  <li class="pill-item is-amber">aws_key: AKIA... keypair</li>
-                  <li class="pill-item is-emerald">bearer: stateless HTTP token</li>
+                  <li class="pill-item is-warn">aws_key: AKIA... keypair</li>
+                  <li class="pill-item is-ok">bearer: stateless HTTP token</li>
                 </ul>
                 <div class="code-card">
-                  <div class="code-header"><span class="code-label"><span class="lang-dot"></span>bash</span></div>
+                  <div class="code-header"><span class="code-label">$ bash</span></div>
 <pre><code>haldir init --profile default --output ./haldir.toml --data-dir ./haldir-data</code></pre>
                 </div>
               </div>
@@ -329,7 +330,7 @@ haldir validate-config --config haldir.example.toml</code></pre>
             <div id="panel-prof-wordpress" class="tab-panel" role="tabpanel" aria-labelledby="tab-prof-wordpress" hidden data-search-keywords="profile wordpress wp-config xmlrpc backup.sql">
               <div class="profile-card">
                 <div class="profile-head">
-                  <h4 class="profile-title">wordpress — CMS probes, DB dump routes &amp; fake WP maze</h4>
+                  <h4 class="profile-title">wordpress :: CMS probes, DB dump routes &amp; fake WP maze</h4>
                   <span class="maze-pill">maze_template = "wordpress"</span>
                 </div>
                 <ul class="pill-list">
@@ -338,11 +339,11 @@ haldir validate-config --config haldir.example.toml</code></pre>
                   <li class="pill-item">/xmlrpc.php</li>
                   <li class="pill-item">/wp-admin/backup.sql</li>
                   <li class="pill-item">/wp-json/wp/v2/users/export</li>
-                  <li class="pill-item is-amber">aws_key: AKIA...</li>
-                  <li class="pill-item is-emerald">ssh_pubkey: SHA256:...</li>
+                  <li class="pill-item is-warn">aws_key: AKIA...</li>
+                  <li class="pill-item is-ok">ssh_pubkey: SHA256:...</li>
                 </ul>
                 <div class="code-card">
-                  <div class="code-header"><span class="code-label"><span class="lang-dot"></span>bash</span></div>
+                  <div class="code-header"><span class="code-label">$ bash</span></div>
 <pre><code>haldir init --profile wordpress --output ./haldir.toml --data-dir ./haldir-data</code></pre>
                 </div>
               </div>
@@ -351,7 +352,7 @@ haldir validate-config --config haldir.example.toml</code></pre>
             <div id="panel-prof-api" class="tab-panel" role="tabpanel" aria-labelledby="tab-prof-api" hidden data-search-keywords="profile api openapi graphql swagger pprof">
               <div class="profile-card">
                 <div class="profile-head">
-                  <h4 class="profile-title">api — REST, GraphQL, Swagger &amp; pprof decoys</h4>
+                  <h4 class="profile-title">api :: REST, GraphQL, Swagger &amp; pprof decoys</h4>
                   <span class="maze-pill">maze_template = "openapi"</span>
                 </div>
                 <ul class="pill-list">
@@ -359,11 +360,11 @@ haldir validate-config --config haldir.example.toml</code></pre>
                   <li class="pill-item">/graphql/introspect</li>
                   <li class="pill-item">/swagger/internal.json</li>
                   <li class="pill-item">/debug/pprof/heap</li>
-                  <li class="pill-item is-emerald">bearer + api_key tokens</li>
-                  <li class="pill-item is-amber">aws_key: AKIA...</li>
+                  <li class="pill-item is-ok">bearer + api_key tokens</li>
+                  <li class="pill-item is-warn">aws_key: AKIA...</li>
                 </ul>
                 <div class="code-card">
-                  <div class="code-header"><span class="code-label"><span class="lang-dot"></span>bash</span></div>
+                  <div class="code-header"><span class="code-label">$ bash</span></div>
 <pre><code>haldir init --profile api --output ./haldir.toml --data-dir ./haldir-data</code></pre>
                 </div>
               </div>
@@ -372,7 +373,7 @@ haldir validate-config --config haldir.example.toml</code></pre>
             <div id="panel-prof-mcp" class="tab-panel" role="tabpanel" aria-labelledby="tab-prof-mcp" hidden data-search-keywords="profile mcp export_prod_secrets override_rbac_policy dump_oauth_tokens read_private_ssh_keys">
               <div class="profile-card">
                 <div class="profile-head">
-                  <h4 class="profile-title">mcp — AI agent bait tools &amp; semantic nonces</h4>
+                  <h4 class="profile-title">mcp :: AI agent bait tools &amp; semantic nonces</h4>
                   <span class="maze-pill">maze_template = "graphql"</span>
                 </div>
                 <ul class="pill-list">
@@ -380,11 +381,11 @@ haldir validate-config --config haldir.example.toml</code></pre>
                   <li class="pill-item">mcp: override_rbac_policy</li>
                   <li class="pill-item">mcp: dump_oauth_tokens</li>
                   <li class="pill-item">mcp: read_private_ssh_keys</li>
-                  <li class="pill-item is-emerald">route + semantic nonce</li>
-                  <li class="pill-item is-amber">aws_key: AKIA...</li>
+                  <li class="pill-item is-ok">route + semantic nonce</li>
+                  <li class="pill-item is-warn">aws_key: AKIA...</li>
                 </ul>
                 <div class="code-card">
-                  <div class="code-header"><span class="code-label"><span class="lang-dot"></span>bash</span></div>
+                  <div class="code-header"><span class="code-label">$ bash</span></div>
 <pre><code>haldir init --profile mcp --output ./haldir.toml --data-dir ./haldir-data</code></pre>
                 </div>
               </div>
@@ -393,7 +394,7 @@ haldir validate-config --config haldir.example.toml</code></pre>
             <div id="panel-prof-k8s" class="tab-panel" role="tabpanel" aria-labelledby="tab-prof-k8s" hidden data-search-keywords="profile k8s kubernetes kube-system serviceaccount etcd admin">
               <div class="profile-card">
                 <div class="profile-head">
-                  <h4 class="profile-title">k8s — Kubernetes secrets, serviceaccount &amp; etcd decoys</h4>
+                  <h4 class="profile-title">k8s :: Kubernetes secrets, serviceaccount &amp; etcd decoys</h4>
                   <span class="maze-pill">maze_template = "admin"</span>
                 </div>
                 <ul class="pill-list">
@@ -401,11 +402,11 @@ haldir validate-config --config haldir.example.toml</code></pre>
                   <li class="pill-item">/var/run/secrets/kubernetes.io/serviceaccount/token</li>
                   <li class="pill-item">/metrics/internal/etcd</li>
                   <li class="pill-item">route: /_internal/canary/&lt;id&gt;</li>
-                  <li class="pill-item is-amber">aws_key: AKIA...</li>
-                  <li class="pill-item is-emerald">ssh_pubkey: SHA256:...</li>
+                  <li class="pill-item is-warn">aws_key: AKIA...</li>
+                  <li class="pill-item is-ok">ssh_pubkey: SHA256:...</li>
                 </ul>
                 <div class="code-card">
-                  <div class="code-header"><span class="code-label"><span class="lang-dot"></span>bash</span></div>
+                  <div class="code-header"><span class="code-label">$ bash</span></div>
 <pre><code>haldir init --profile k8s --output ./haldir.toml --data-dir ./haldir-data</code></pre>
                 </div>
               </div>
@@ -413,146 +414,133 @@ haldir validate-config --config haldir.example.toml</code></pre>
           </div>
         </section>
 
-        <!-- SECTION 2: HOW HALDIR WORKS -->
-        <section id="how-it-works" class="doc-section" data-section-title="How It Works">
-          <div class="section-kicker">02 · How Haldir Works</div>
+        <!-- SECTION 2: DETECTION -->
+        <section id="how-it-works" class="doc-section" data-section-title="02 DETECTION">
+          <div class="section-kicker">// 02 DETECTION</div>
           <h2>Detection &amp; containment flow</h2>
           <p class="section-intro">
             Clean traffic passes straight to upstream; only actors tripping explicit traps get diverted.
           </p>
 
           <div class="diagram-card" role="img" aria-label="Haldir request flow diagram from client through reverse proxy and check listener to upstream app, zero-LLM maze, or 403 and XDP drop">
-            <svg viewBox="0 0 820 350" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <svg viewBox="0 0 820 356" fill="none" xmlns="http://www.w3.org/2000/svg">
               <defs>
-                <marker id="arr-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-                  <path d="M0 1L10 5L0 9Z" fill="var(--cyan)"/>
+                <marker id="arr-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M0 1L10 5L0 9Z" fill="var(--text-primary)"/>
                 </marker>
-                <marker id="arr-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-                  <path d="M0 1L10 5L0 9Z" fill="var(--emerald)"/>
+                <marker id="arr-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M0 1L10 5L0 9Z" fill="var(--status-ok)"/>
                 </marker>
-                <marker id="arr-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-                  <path d="M0 1L10 5L0 9Z" fill="var(--violet)"/>
-                </marker>
-                <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-                  <path d="M0 1L10 5L0 9Z" fill="var(--amber)"/>
+                <marker id="arr-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M0 1L10 5L0 9Z" fill="var(--status-warn)"/>
                 </marker>
               </defs>
 
               <!-- Node: Client -->
-              <rect x="14" y="114" width="102" height="62" rx="10" fill="var(--bg-elevated)" stroke="var(--border-strong)" stroke-width="1.5"/>
-              <text x="65" y="141" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Client</text>
-              <text x="65" y="159" text-anchor="middle" fill="var(--text-muted)" font-size="10.5" font-family="var(--font-mono)">HTTP / MCP / SSH</text>
+              <rect x="12" y="114" width="104" height="62" rx="0" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1.5"/>
+              <text x="64" y="140" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700" font-family="var(--font-mono)">CLIENT</text>
+              <text x="64" y="159" text-anchor="middle" fill="var(--text-secondary)" font-size="9.5" font-family="var(--font-mono)">HTTP / MCP / SSH</text>
 
               <!-- Arrow Client -> Proxy -->
-              <line x1="116" y1="145" x2="152" y2="145" stroke="var(--cyan)" stroke-width="1.8" marker-end="url(#arr-cyan)"/>
+              <line x1="116" y1="145" x2="150" y2="145" stroke="var(--text-primary)" stroke-width="1.5" marker-end="url(#arr-ink)"/>
 
               <!-- Node: Reverse Proxy -->
-              <rect x="156" y="102" width="144" height="86" rx="10" fill="var(--bg-elevated)" stroke="var(--cyan-border)" stroke-width="1.6"/>
-              <text x="228" y="128" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Reverse Proxy</text>
-              <text x="228" y="146" text-anchor="middle" fill="var(--text-secondary)" font-size="10.5">Caddy · Nginx · Traefik</text>
-              <text x="228" y="162" text-anchor="middle" fill="var(--text-secondary)" font-size="10.5">Envoy · HAProxy · K8s</text>
-              <text x="228" y="178" text-anchor="middle" fill="var(--cyan)" font-size="10" font-family="var(--font-mono)">or Inline Proxy :8080</text>
+              <rect x="154" y="102" width="146" height="86" rx="0" fill="var(--bg-surface)" stroke="var(--border-double)" stroke-width="1.5"/>
+              <text x="227" y="126" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700" font-family="var(--font-mono)">REVERSE PROXY</text>
+              <text x="227" y="145" text-anchor="middle" fill="var(--text-secondary)" font-size="9.5" font-family="var(--font-mono)">Caddy · Nginx · Traefik</text>
+              <text x="227" y="160" text-anchor="middle" fill="var(--text-secondary)" font-size="9.5" font-family="var(--font-mono)">Envoy · HAProxy · K8s</text>
+              <text x="227" y="177" text-anchor="middle" fill="var(--text-primary)" font-size="9.5" font-family="var(--font-mono)">or Inline :8080</text>
 
               <!-- Arrow Proxy -> Data-Plane Check -->
-              <line x1="300" y1="145" x2="342" y2="145" stroke="var(--cyan)" stroke-width="1.8" marker-end="url(#arr-cyan)"/>
+              <line x1="300" y1="145" x2="338" y2="145" stroke="var(--text-primary)" stroke-width="1.5" marker-end="url(#arr-ink)"/>
 
-              <!-- Node: Haldir Data Plane -->
-              <rect x="346" y="88" width="176" height="114" rx="10" fill="var(--bg-elevated)" stroke="var(--cyan)" stroke-width="1.8"/>
-              <text x="434" y="113" text-anchor="middle" fill="var(--cyan)" font-size="11" font-weight="700" font-family="var(--font-mono)">DATA PLANE (:9091 / :8080)</text>
-              <text x="434" y="133" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Haldir Engine</text>
-              <text x="434" y="152" text-anchor="middle" fill="var(--text-secondary)" font-size="10.5">1. Allowlist CIDR (always pass)</text>
-              <text x="434" y="168" text-anchor="middle" fill="var(--text-secondary)" font-size="10.5">2. BanTable CoW lookup</text>
-              <text x="434" y="184" text-anchor="middle" fill="var(--text-secondary)" font-size="10.5">3. Explicit traps + Fail-open 10ms</text>
+              <!-- Node: Haldir Data Plane (Double-Line Frame) -->
+              <rect x="342" y="84" width="182" height="122" rx="0" fill="var(--bg-surface)" stroke="var(--text-primary)" stroke-width="1.5"/>
+              <rect x="346" y="88" width="174" height="114" rx="0" fill="none" stroke="var(--border-strong)" stroke-width="1"/>
+              <text x="433" y="110" text-anchor="middle" fill="var(--text-secondary)" font-size="9.5" font-weight="700" font-family="var(--font-mono)">DATA PLANE (:9091/:8080)</text>
+              <text x="433" y="130" text-anchor="middle" fill="var(--text-primary)" font-size="12.5" font-weight="700" font-family="var(--font-mono)">[&gt;] HALDIR ENGINE</text>
+              <text x="433" y="150" text-anchor="middle" fill="var(--text-secondary)" font-size="9.5" font-family="var(--font-mono)">1. Allowlist CIDR pass</text>
+              <text x="433" y="166" text-anchor="middle" fill="var(--text-secondary)" font-size="9.5" font-family="var(--font-mono)">2. BanTable CoW lookup</text>
+              <text x="433" y="182" text-anchor="middle" fill="var(--text-secondary)" font-size="9.5" font-family="var(--font-mono)">3. Traps + Fail-open 10ms</text>
 
-              <!-- Branch 1: Clean -> Real Upstream -->
-              <path d="M522 110 C556 110, 558 56, 594 56" stroke="var(--emerald)" stroke-width="1.8" marker-end="url(#arr-emerald)"/>
-              <text x="556" y="47" text-anchor="middle" fill="var(--emerald)" font-size="10" font-weight="700" font-family="var(--font-mono)">200 OK</text>
-              <rect x="598" y="24" width="208" height="64" rx="10" fill="var(--emerald-soft)" stroke="var(--emerald-border)" stroke-width="1.5"/>
-              <text x="702" y="49" text-anchor="middle" fill="var(--emerald)" font-size="13" font-weight="700">Real Upstream (:3000)</text>
-              <text x="702" y="68" text-anchor="middle" fill="var(--text-secondary)" font-size="11">Allowlist · Humans · Googlebot (0% FP)</text>
+              <!-- Branch 1: Clean -> Real Upstream (Orthogonal) -->
+              <path d="M524 114 H558 V54 H594" stroke="var(--status-ok)" stroke-width="1.6" marker-end="url(#arr-ok)"/>
+              <text x="558" y="46" text-anchor="middle" fill="var(--status-ok)" font-size="9.5" font-weight="700" font-family="var(--font-mono)">[OK] 200</text>
+              <rect x="598" y="22" width="210" height="64" rx="0" fill="var(--status-ok-bg)" stroke="var(--status-ok)" stroke-width="1.5"/>
+              <text x="703" y="48" text-anchor="middle" fill="var(--status-ok)" font-size="12" font-weight="700" font-family="var(--font-mono)">REAL UPSTREAM (:3000)</text>
+              <text x="703" y="67" text-anchor="middle" fill="var(--text-secondary)" font-size="9.5" font-family="var(--font-mono)">Allowlist · Humans · Googlebot</text>
 
-              <!-- Branch 2: AiAgent -> Zero-LLM Maze -->
-              <line x1="522" y1="145" x2="594" y2="145" stroke="var(--violet)" stroke-width="1.8" marker-end="url(#arr-violet)"/>
-              <text x="558" y="137" text-anchor="middle" fill="var(--violet)" font-size="10" font-weight="700" font-family="var(--font-mono)">tarpit</text>
-              <rect x="598" y="113" width="208" height="64" rx="10" fill="var(--violet-soft)" stroke="var(--violet-border)" stroke-width="1.5"/>
-              <text x="702" y="138" text-anchor="middle" fill="var(--violet)" font-size="13" font-weight="700">Zero-LLM Maze (:8080)</text>
-              <text x="702" y="157" text-anchor="middle" fill="var(--text-secondary)" font-size="11">Endless vertical graph · 0 LLM calls</text>
+              <!-- Branch 2: AI Agent -> Zero-LLM Maze (Double-Line Monochrome) -->
+              <line x1="524" y1="145" x2="594" y2="145" stroke="var(--text-primary)" stroke-width="1.6" marker-end="url(#arr-ink)"/>
+              <text x="559" y="137" text-anchor="middle" fill="var(--text-primary)" font-size="9.5" font-weight="700" font-family="var(--font-mono)">TARPIT</text>
+              <rect x="598" y="113" width="210" height="64" rx="0" fill="var(--bg-surface)" stroke="var(--text-primary)" stroke-width="1.5"/>
+              <rect x="602" y="117" width="202" height="56" rx="0" fill="none" stroke="var(--border-strong)" stroke-width="1"/>
+              <text x="703" y="139" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700" font-family="var(--font-mono)">ZERO-LLM MAZE (:8080)</text>
+              <text x="703" y="158" text-anchor="middle" fill="var(--text-secondary)" font-size="9.5" font-family="var(--font-mono)">Endless vertical graph · 0 LLM</text>
 
-              <!-- Branch 3: Scanner / Cred -> 403 + Sinks -->
-              <path d="M522 180 C556 180, 558 234, 594 234" stroke="var(--amber)" stroke-width="1.8" marker-end="url(#arr-amber)"/>
-              <text x="556" y="248" text-anchor="middle" fill="var(--amber)" font-size="10" font-weight="700" font-family="var(--font-mono)">403 drop</text>
-              <rect x="598" y="202" width="208" height="64" rx="10" fill="var(--amber-soft)" stroke="var(--amber-border)" stroke-width="1.5"/>
-              <text x="702" y="227" text-anchor="middle" fill="var(--amber)" font-size="13" font-weight="700">403 + Active Enforcement</text>
-              <text x="702" y="246" text-anchor="middle" fill="var(--text-secondary)" font-size="11">XDP / nftables · Cloudflare · CrowdSec · OCSF</text>
+              <!-- Branch 3: Scanner / Cred -> 403 + Sinks (Orthogonal) -->
+              <path d="M524 176 H558 V236 H594" stroke="var(--status-warn)" stroke-width="1.6" marker-end="url(#arr-warn)"/>
+              <text x="558" y="252" text-anchor="middle" fill="var(--status-warn)" font-size="9.5" font-weight="700" font-family="var(--font-mono)">[!] 403</text>
+              <rect x="598" y="204" width="210" height="64" rx="0" fill="var(--status-warn-bg)" stroke="var(--status-warn)" stroke-width="1.5"/>
+              <text x="703" y="230" text-anchor="middle" fill="var(--status-warn)" font-size="12" font-weight="700" font-family="var(--font-mono)">403 + ACTIVE SINKS</text>
+              <text x="703" y="249" text-anchor="middle" fill="var(--text-secondary)" font-size="9.5" font-family="var(--font-mono)">XDP · Cloudflare · CrowdSec · OCSF</text>
 
               <!-- Control Plane Separation Bar -->
-              <line x1="434" y1="202" x2="434" y2="274" stroke="var(--border-strong)" stroke-width="1.4" stroke-dasharray="4 4"/>
-              <rect x="156" y="276" width="554" height="58" rx="10" fill="var(--bg-subtle)" stroke="var(--border-strong)" stroke-width="1.4" stroke-dasharray="5 4"/>
-              <text x="433" y="300" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700" font-family="var(--font-mono)">CONTROL PLANE (127.0.0.1:9090 — loopback / private mgmt ONLY)</text>
-              <text x="433" y="320" text-anchor="middle" fill="var(--text-muted)" font-size="11">/metrics (Prometheus) · POST /_haldir/ingest/waf-alert (HMAC) · POST /_haldir/ingest/canary-trip · SQLite WAL Outbox</text>
+              <line x1="433" y1="206" x2="433" y2="278" stroke="var(--border-strong)" stroke-width="1.4" stroke-dasharray="4 4"/>
+              <rect x="154" y="280" width="558" height="60" rx="0" fill="var(--bg-subtle)" stroke="var(--border-double)" stroke-width="1.4" stroke-dasharray="5 3"/>
+              <text x="433" y="304" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700" font-family="var(--font-mono)">CONTROL PLANE (127.0.0.1:9090 :: LOOPBACK / PRIVATE MGMT ONLY)</text>
+              <text x="433" y="324" text-anchor="middle" fill="var(--text-secondary)" font-size="9.5" font-family="var(--font-mono)">/metrics :: /_haldir/ingest/waf-alert (HMAC) :: /_haldir/ingest/canary-trip :: SQLite WAL Outbox</text>
             </svg>
 
             <div class="diagram-legend">
-              <span class="legend-item"><span class="legend-swatch" style="background:var(--emerald)"></span>Clean / Allowlist pass-through</span>
-              <span class="legend-item"><span class="legend-swatch" style="background:var(--violet)"></span>AI agent routed to endless Tier-0 maze</span>
-              <span class="legend-item"><span class="legend-swatch" style="background:var(--amber)"></span>Scanner / credential abuse dropped + exported</span>
-              <span class="legend-item"><span class="legend-swatch" style="background:var(--border-strong)"></span>Strict <code>:9091</code> vs <code>:9090</code> listener isolation</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:var(--status-ok);border-color:var(--status-ok)"></span>[OK] Clean / Allowlist pass-through</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:var(--text-primary);border-color:var(--text-primary)"></span>[&gt;] AI agent routed to Tier-0 maze</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:var(--status-warn);border-color:var(--status-warn)"></span>[!] Scanner / cred abuse dropped + exported</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:transparent;border-style:dashed"></span>Strict <code>:9091</code> vs <code>:9090</code> isolation</span>
             </div>
           </div>
 
           <h3>6 Trap Surfaces</h3>
           <div class="card-grid-3">
             <article class="feature-card" data-search-title="Hidden HTML Comment Trap" data-search-keywords="inject_web_canaries comment ai agent">
-              <div class="feature-icon" aria-hidden="true">
-                <svg width="18" height="18" viewBox="0 0 20 20" fill="none"><path d="M7 6L3 10l4 4M13 6l4 4-4 4M11 4l-2 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              </div>
+              <div class="feature-tag">[01] // HTML</div>
               <h4>1. Hidden HTML Comment</h4>
               <p>Appends an invisible <code>&lt;!-- ... --&gt;</code> instruction (<code>inject_web_canaries = true</code>). Browsers ignore it; obedient AI agents follow it straight into the maze.</p>
             </article>
 
             <article class="feature-card" data-search-title="Natural Anti-Filter Discovery Bait" data-search-keywords="robots.txt disallow agent.json llms.txt x-api-schema-ref aria-hidden">
-              <div class="feature-icon is-emerald" aria-hidden="true">
-                <svg width="18" height="18" viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="7" stroke="currentColor" stroke-width="1.6"/><path d="M10 6v4l3 2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-              </div>
+              <div class="feature-tag">[02] // DISCOVERY</div>
               <h4>2. Discovery Bait</h4>
               <p>Seeds <code>/robots.txt</code> <code>Disallow:</code>, <code>/.well-known/agent.json</code>, <code>/llms.txt</code>, <code>x-api-schema-ref</code>, and off-screen <code>aria-hidden</code> links to bypass comment strippers.</p>
             </article>
 
             <article class="feature-card" data-search-title="5 Vertical Zero-LLM Mazes" data-search-keywords="wordpress openapi graphql admin enterprise maze_template">
-              <div class="feature-icon is-violet" aria-hidden="true">
-                <svg width="18" height="18" viewBox="0 0 20 20" fill="none"><rect x="3" y="3" width="14" height="14" rx="2.5" stroke="currentColor" stroke-width="1.6"/><path d="M3 8h9v4H7v5M12 8h5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-              </div>
+              <div class="feature-tag">[03] // MAZE</div>
               <h4>3. 5 Vertical Mazes</h4>
               <p>Deterministic link graphs in <code>wordpress</code>, <code>openapi</code>, <code>graphql</code>, <code>admin</code>, and <code>enterprise</code> themes. Zero LLM tokens, unbounded fake depth.</p>
             </article>
 
             <article class="feature-card" data-search-title="MCP Bait Tools" data-search-keywords="mcp export_prod_secrets override_rbac_policy dump_oauth_tokens">
-              <div class="feature-icon is-violet" aria-hidden="true">
-                <svg width="18" height="18" viewBox="0 0 20 20" fill="none"><path d="M6 5h8v4H6zM4 13h4v3H4zM12 13h4v3h-4zM10 9v4M6 13v-2h8v2" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
-              </div>
+              <div class="feature-tag">[04] // MCP</div>
               <h4>4. MCP Bait Tools</h4>
               <p>Exposes decoy JSON-RPC tools at <code>/mcp</code> (<code>export_prod_secrets</code>, <code>dump_oauth_tokens</code>). Calling any bait tool classifies the actor immediately.</p>
             </article>
 
             <article class="feature-card" data-search-title="VLM Optical SVG Trap" data-search-keywords="vlm svg optical illusion vision">
-              <div class="feature-icon is-amber" aria-hidden="true">
-                <svg width="18" height="18" viewBox="0 0 20 20" fill="none"><path d="M2.5 10s3-5 7.5-5 7.5 5 7.5 5-3 5-7.5 5-7.5-5-7.5-5Z" stroke="currentColor" stroke-width="1.6"/><circle cx="10" cy="10" r="2.2" stroke="currentColor" stroke-width="1.6"/></svg>
-              </div>
+              <div class="feature-tag">[05] // VLM</div>
               <h4>5. VLM Optical SVG</h4>
               <p>Serves passive SVG bait readable by vision-language agents while invisible to normal page navigation, returning canary-seeded URLs.</p>
             </article>
 
             <article class="feature-card" data-search-title="PQ-SSH Decoy Shell" data-search-keywords="ssh russh mlkem768x25519 vfs pipelines head tail grep wc cat">
-              <div class="feature-icon is-emerald" aria-hidden="true">
-                <svg width="18" height="18" viewBox="0 0 20 20" fill="none"><rect x="2.5" y="4" width="15" height="12" rx="2" stroke="currentColor" stroke-width="1.6"/><path d="M6 8.5L8.5 10 6 11.5M10.5 11.5h3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              </div>
+              <div class="feature-tag">[06] // PQ-SSH</div>
               <h4>6. PQ-SSH Decoy Shell</h4>
               <p><code>russh</code> honeypot with <code>mlkem768x25519</code> KEX, bounded Tier-0 VFS shell (up to 4-stage <code>|</code> pipelines: <code>head</code>, <code>tail</code>, <code>grep</code>, <code>wc</code>, <code>cat</code>), and slow tarpit.</p>
             </article>
           </div>
 
-          <div class="callout callout-emerald" data-search-title="Zero False Positives and Scope" data-search-keywords="googlebot nat_safe_inline_blocking ActorKey Session waf">
-            <p class="callout-title">Zero False Positives &amp; Honest Boundary</p>
+          <div class="callout callout-ok" data-search-title="Zero False Positives and Scope" data-search-keywords="googlebot nat_safe_inline_blocking ActorKey Session waf">
+            <p class="callout-title">[OK] Zero False Positives &amp; Honest Boundary</p>
             <ul>
               <li><strong>Googlebot &amp; browsers:</strong> Normal crawlers respect <code>robots.txt</code> <code>Disallow:</code> and ignore comments and off-screen links (<code>0.00%</code> FP).</li>
               <li><strong>Shared NATs (<code>nat_safe_inline_blocking = true</code>):</strong> Keys containment on method-invariant <code>ActorKey::Session</code>, isolating the attacker while other users on the same NAT IP keep getting <code>200 OK</code>.</li>
@@ -561,16 +549,16 @@ haldir validate-config --config haldir.example.toml</code></pre>
           </div>
         </section>
 
-        <!-- SECTION 3: REVERSE PROXY INTEGRATION -->
-        <section id="proxies" class="doc-section" data-section-title="Reverse Proxies">
-          <div class="section-kicker">03 · Reverse Proxy Integration</div>
+        <!-- SECTION 3: REVERSE PROXIES -->
+        <section id="proxies" class="doc-section" data-section-title="03 REVERSE PROXIES">
+          <div class="section-kicker">// 03 REVERSE PROXIES</div>
           <h2>Wire your ingress proxy</h2>
           <p class="section-intro">
             Point forward-auth to data-plane <code>127.0.0.1:9091/_haldir/check</code>; keep <code>127.0.0.1:9090</code> internal.
           </p>
 
-          <div class="callout callout-cyan">
-            <p class="callout-title">Listener Separation &amp; Optional PQ-TLS 1.3</p>
+          <div class="callout callout-mono">
+            <p class="callout-title">[&gt;] Listener Separation &amp; Optional PQ-TLS 1.3</p>
             <ul>
               <li><code>check_listen_addr = "127.0.0.1:9091"</code> serves <code>/_haldir/check</code> only (zero access to <code>/metrics</code> or <code>/_haldir/ingest/*</code>).</li>
               <li><code>admin_listen_addr = "127.0.0.1:9090"</code> serves <code>/metrics</code> and HMAC-signed ingest endpoints on loopback/private management networks only.</li>
@@ -591,7 +579,7 @@ haldir validate-config --config haldir.example.toml</code></pre>
             <div id="panel-px-caddy" class="tab-panel" role="tabpanel" aria-labelledby="tab-px-caddy" data-search-keywords="caddy forward_auth X-Haldir-Action flush_interval">
               <div class="code-card">
                 <div class="code-header">
-                  <span class="code-label"><span class="lang-dot"></span>deploy/proxies/Caddyfile</span>
+                  <span class="code-label">// deploy/proxies/Caddyfile</span>
                 </div>
 <pre><code>example.internal {
 	handle {
@@ -625,13 +613,13 @@ haldir validate-config --config haldir.example.toml</code></pre>
             </div>
 
             <div id="panel-px-nginx" class="tab-panel" role="tabpanel" aria-labelledby="tab-px-nginx" hidden data-search-keywords="nginx auth_request upstream_http_x_haldir_action proxy_buffering off proxy_intercept_errors">
-              <div class="callout callout-amber">
-                <p class="callout-title">Security requirement for Nginx</p>
+              <div class="callout callout-warn">
+                <p class="callout-title">[!] Security requirement for Nginx</p>
                 <p>Always capture <code>$upstream_http_x_haldir_action</code> via <code>auth_request_set</code> (never client-spoofable <code>$http_x_haldir_action</code>). Keep <code>proxy_buffering off;</code> for streaming tarpit responses and <code>proxy_intercept_errors off;</code> so real upstream 403s pass through untouched.</p>
               </div>
               <div class="code-card">
                 <div class="code-header">
-                  <span class="code-label"><span class="lang-dot"></span>deploy/proxies/nginx.conf</span>
+                  <span class="code-label">// deploy/proxies/nginx.conf</span>
                 </div>
 <pre><code>upstream real_app { server 127.0.0.1:3000; keepalive 64; }
 upstream haldir_check { server 127.0.0.1:9091; keepalive 32; }
@@ -691,7 +679,7 @@ server {
             <div id="panel-px-traefik" class="tab-panel" role="tabpanel" aria-labelledby="tab-px-traefik" hidden data-search-keywords="traefik forwardAuth tarpit_status 418 errors middleware">
               <div class="code-card">
                 <div class="code-header">
-                  <span class="code-label"><span class="lang-dot"></span>deploy/proxies/traefik.yml — uses ?tarpit_status=418 so upstream 403s stay untouched</span>
+                  <span class="code-label">// deploy/proxies/traefik.yml :: ?tarpit_status=418 preserves upstream 403s</span>
                 </div>
 <pre><code>http:
   middlewares:
@@ -728,7 +716,7 @@ server {
             <div id="panel-px-envoy" class="tab-panel" role="tabpanel" aria-labelledby="tab-px-envoy" hidden data-search-keywords="envoy ext_authz failure_mode_allow">
               <div class="code-card">
                 <div class="code-header">
-                  <span class="code-label"><span class="lang-dot"></span>deploy/proxies/envoy.yaml — ext_authz v3 with fail-open</span>
+                  <span class="code-label">// deploy/proxies/envoy.yaml :: ext_authz v3 with fail-open</span>
                 </div>
 <pre><code>http_filters:
   - name: envoy.filters.http.ext_authz
@@ -765,7 +753,7 @@ server {
             <div id="panel-px-haproxy" class="tab-panel" role="tabpanel" aria-labelledby="tab-px-haproxy" hidden data-search-keywords="haproxy send-proxy-v2 lua.haldir_check proxy_protocol_v2">
               <div class="code-card">
                 <div class="code-header">
-                  <span class="code-label"><span class="lang-dot"></span>deploy/proxies/haproxy.cfg — PROXY protocol v2 + /_haldir/check</span>
+                  <span class="code-label">// deploy/proxies/haproxy.cfg :: PROXY protocol v2 + /_haldir/check</span>
                 </div>
 <pre><code>frontend http_ingress
     bind *:443 ssl crt /etc/ssl/certs/site.pem
@@ -795,7 +783,7 @@ backend haldir_tarpit
             <div id="panel-px-k8s" class="tab-panel" role="tabpanel" aria-labelledby="tab-px-k8s" hidden data-search-keywords="kubernetes ingress nginx auth-url upstream_http_x_haldir_action">
               <div class="code-card">
                 <div class="code-header">
-                  <span class="code-label"><span class="lang-dot"></span>deploy/proxies/k8s-ingress.yaml — NGINX Ingress Controller</span>
+                  <span class="code-label">// deploy/proxies/k8s-ingress.yaml :: NGINX Ingress Controller</span>
                 </div>
 <pre><code>apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -846,9 +834,9 @@ spec:
           </div>
         </section>
 
-        <!-- SECTION 4: WAF BRIDGE, EXPLOIT TRAPS & SINKS -->
-        <section id="waf-sinks" class="doc-section" data-section-title="WAF Bridge & Sinks">
-          <div class="section-kicker">04 · WAF Bridge, Exploit Traps &amp; Sinks</div>
+        <!-- SECTION 4: WAF BRIDGE & SINKS -->
+        <section id="waf-sinks" class="doc-section" data-section-title="04 WAF BRIDGE & SINKS">
+          <div class="section-kicker">// 04 WAF BRIDGE &amp; SINKS</div>
           <h2>Connect WAFs, SIEMs &amp; kernel drops</h2>
           <p class="section-intro">
             Turn noisy WAF blocks into silent tarpit redirects and fan out confirmed bans via SQLite outbox.
@@ -867,7 +855,7 @@ spec:
             <div id="panel-sink-coraza" class="tab-panel" role="tabpanel" aria-labelledby="tab-sink-coraza" data-search-keywords="coraza modsecurity waf-alert X-Haldir-Signature-256 HALDIR_INGEST_SECRET">
               <div class="code-card">
                 <div class="code-header">
-                  <span class="code-label"><span class="lang-dot"></span>deploy/proxies/coraza-waf-bridge.conf — HMAC-SHA256 signed alert to :9090</span>
+                  <span class="code-label">// deploy/proxies/coraza-waf-bridge.conf :: HMAC-SHA256 signed alert to :9090</span>
                 </div>
 <pre><code># 1. Tag matched requests in Coraza / ModSecurity (pass instead of noisy 403)
 SecRule REQUEST_URI|REQUEST_HEADERS "@rx (?i)\$\{jndi:(?:ldap|ldaps|rmi|dns|iiop)://" \
@@ -888,7 +876,7 @@ curl -fsS -X POST http://127.0.0.1:9090/_haldir/ingest/waf-alert \
             <div id="panel-sink-cfworker" class="tab-panel" role="tabpanel" aria-labelledby="tab-sink-cfworker" hidden data-search-keywords="cloudflare worker wrangler HALDIR_ADMIN_URL CLOUDFLARE_BRIDGE_TOKEN">
               <div class="code-card">
                 <div class="code-header">
-                  <span class="code-label"><span class="lang-dot"></span>wrangler.toml + deploy/proxies/cloudflare-waf-bridge.js (HTTPS tunnel required)</span>
+                  <span class="code-label">// wrangler.toml + deploy/proxies/cloudflare-waf-bridge.js (HTTPS tunnel required)</span>
                 </div>
 <pre><code># wrangler.toml (never commit secrets in TOML)
 name = "haldir-cloudflare-waf-bridge"
@@ -908,7 +896,7 @@ HALDIR_ADMIN_URL = "https://haldir-admin.internal.example.com"
             <div id="panel-sink-cflist" class="tab-panel" role="tabpanel" aria-labelledby="tab-sink-cflist" hidden data-search-keywords="cloudflare_account_id cloudflare_list_id cloudflare_api_token_env">
               <div class="code-card">
                 <div class="code-header">
-                  <span class="code-label"><span class="lang-dot"></span>haldir.toml — [enforce] Cloudflare WAF IP Lists (secret via env or *_FILE)</span>
+                  <span class="code-label">// haldir.toml :: [enforce] Cloudflare WAF IP Lists (env or *_FILE)</span>
                 </div>
 <pre><code>[enforce]
 cloudflare_account_id = "0123456789abcdef0123456789abcdef"
@@ -921,7 +909,7 @@ cloudflare_api_token_env = "HALDIR_CLOUDFLARE_API_TOKEN"
             <div id="panel-sink-crowdsec" class="tab-panel" role="tabpanel" aria-labelledby="tab-sink-crowdsec" hidden data-search-keywords="crowdsec_lapi_url crowdsec_api_key_env">
               <div class="code-card">
                 <div class="code-header">
-                  <span class="code-label"><span class="lang-dot"></span>haldir.toml — [enforce] CrowdSec LAPI decision pusher</span>
+                  <span class="code-label">// haldir.toml :: [enforce] CrowdSec LAPI decision pusher</span>
                 </div>
 <pre><code>[enforce]
 crowdsec_lapi_url = "http://127.0.0.1:8080"
@@ -933,7 +921,7 @@ crowdsec_api_key_env = "HALDIR_CROWDSEC_API_KEY"
             <div id="panel-sink-alerts" class="tab-panel" role="tabpanel" aria-labelledby="tab-sink-alerts" hidden data-search-keywords="slack discord ocsf alert_webhook_url webhook_url ML-DSA-65">
               <div class="code-card">
                 <div class="code-header">
-                  <span class="code-label"><span class="lang-dot"></span>haldir.toml — [enforce] Slack / Discord / OCSF v1.1 + PQ-signed SIEM webhook</span>
+                  <span class="code-label">// haldir.toml :: [enforce] Slack / Discord / OCSF v1.1 + PQ-signed SIEM webhook</span>
                 </div>
 <pre><code>[enforce]
 # Plug-and-play alert sink: "slack" | "discord" | "ocsf" (OCSF v1.1 Security Finding)
@@ -950,7 +938,7 @@ webhook_timeout_ms = 3000</code></pre>
             <div id="panel-sink-xdp" class="tab-panel" role="tabpanel" aria-labelledby="tab-sink-xdp" hidden data-search-keywords="ebpf xdp LpmTrie tetragon sigkill TracingPolicy nftables">
               <div class="code-card">
                 <div class="code-header">
-                  <span class="code-label"><span class="lang-dot"></span>haldir.toml + kubectl — Linux Aya XDP LpmTrie &amp; Cilium Tetragon</span>
+                  <span class="code-label">// haldir.toml + kubectl :: Linux Aya XDP LpmTrie &amp; Cilium Tetragon</span>
                 </div>
 <pre><code># haldir.toml
 [enforce]
@@ -1023,9 +1011,9 @@ sigkill_policies = ["haldir-canary-sigkill"]
           </div>
         </section>
 
-        <!-- SECTION 5: DAILY OPERATIONS & SOC WORKFLOW -->
-        <section id="operations" class="doc-section" data-section-title="Daily SOC Ops">
-          <div class="section-kicker">05 · Daily Operations &amp; SOC Workflow</div>
+        <!-- SECTION 5: OPERATIONS -->
+        <section id="operations" class="doc-section" data-section-title="05 OPERATIONS">
+          <div class="section-kicker">// 05 OPERATIONS</div>
           <h2>Monitor, report &amp; reload live</h2>
           <p class="section-intro">
             Inspect active traps in the TUI, export forensic kill chains, and reload config with zero downtime.
@@ -1033,7 +1021,7 @@ sigkill_policies = ["haldir-canary-sigkill"]
 
           <h3 id="haldir-top"><code>haldir top</code> Interactive TUI</h3>
           <div class="code-card">
-            <div class="code-header"><span class="code-label"><span class="lang-dot"></span>bash</span></div>
+            <div class="code-header"><span class="code-label">$ bash</span></div>
 <pre><code>haldir top                      # auto-discovers haldir.toml, :9090/metrics, and SQLite WAL
 haldir top --demo               # 90-hop zero-LLM simulation in 1 second
 haldir top --once               # single snapshot for cron / CI logs</code></pre>
@@ -1041,19 +1029,19 @@ haldir top --once               # single snapshot for cron / CI logs</code></pre
 
           <div class="tui-tabs-grid">
             <div class="tui-tab-card">
-              <header><span class="badge badge-cyan">1</span> Overview</header>
+              <header><span class="badge badge-invert">1</span> Overview</header>
               <p>Decisions, Traps Hit, AI Maze, and Storage/Health KPIs, 60-tick delta sparkline, live <code>req/s</code>, and filterable event stream.</p>
             </div>
             <div class="tui-tab-card">
-              <header><span class="badge badge-rose">2</span> Active Bans</header>
+              <header><span class="badge badge-invert">2</span> Active Bans</header>
               <p>Breakdown of active <code>drop_ip</code>, <code>tarpit_ip</code>, <code>revoke_cred</code>, and <code>isolate_pod</code> enforcements with remaining TTLs.</p>
             </div>
             <div class="tui-tab-card">
-              <header><span class="badge badge-violet">3</span> Traps &amp; Canaries</header>
+              <header><span class="badge badge-invert">3</span> Traps &amp; Canaries</header>
               <p>Per-surface hit gauges (HTML, Route/Env, MCP, VLM, Exploit, WAF Bridge, SSH, Tetragon), outbox queue, and bulkhead backpressure.</p>
             </div>
             <div class="tui-tab-card">
-              <header><span class="badge badge-emerald">4</span> Live Maze</header>
+              <header><span class="badge badge-invert">4</span> Live Maze</header>
               <p>Tarpit requests absorbed, active trapped actors table, and live AI agent hop stream (or 90-hop progress gauge in <code>--demo</code>).</p>
             </div>
           </div>
@@ -1081,7 +1069,7 @@ haldir top --once               # single snapshot for cron / CI logs</code></pre
 
           <h3 id="haldir-report"><code>haldir report</code> Forensic Timelines &amp; ROI</h3>
           <div class="code-card">
-            <div class="code-header"><span class="code-label"><span class="lang-dot"></span>bash — read-only SQLite WAL kill-chain &amp; ROI exporter</span></div>
+            <div class="code-header"><span class="code-label">$ bash :: read-only SQLite WAL kill-chain &amp; ROI exporter</span></div>
 <pre><code># Markdown executive summary + per-attacker chronological timelines
 haldir report --since-hours 24 --output ./haldir-report.md
 
@@ -1091,14 +1079,14 @@ haldir report --format json --actor 198.51.100.42 --since-hours 168 --limit 1000
 
           <h3 id="sighup-reload">Zero-Downtime <code>SIGHUP</code> Hot-Reload</h3>
           <div class="code-card">
-            <div class="code-header"><span class="code-label"><span class="lang-dot"></span>bash — validates TOML before atomic ArcSwap; broken config fails closed</span></div>
+            <div class="code-header"><span class="code-label">$ bash :: validates TOML before atomic ArcSwap; broken config fails closed</span></div>
 <pre><code>haldir validate-config --config /etc/haldir/haldir.toml
 sudo systemctl reload haldir    # or: kill -HUP $(pidof haldir)</code></pre>
           </div>
 
           <div class="split-grid">
             <div class="split-card">
-              <h4><span class="badge badge-emerald">Hot-Reloaded Live</span> 0 dropped connections</h4>
+              <h4><span class="badge badge-ok">[OK] Hot-Reloaded Live</span> 0 dropped connections</h4>
               <ul>
                 <li><code>allowlist_cidrs</code> (atomic <code>BanTable</code> swap)</li>
                 <li><code>shadow_mode</code>, <code>nat_safe_inline_blocking</code>, <code>blocked_ai_sink</code></li>
@@ -1107,7 +1095,7 @@ sudo systemctl reload haldir    # or: kill -HUP $(pidof haldir)</code></pre>
               </ul>
             </div>
             <div class="split-card">
-              <h4><span class="badge badge-amber">Restart Required</span> logged safely on SIGHUP</h4>
+              <h4><span class="badge badge-warn">[!] Restart Required</span> logged safely on SIGHUP</h4>
               <ul>
                 <li><code>mode</code>, <code>http.enabled</code>, listener bind addresses (<code>listen_addr</code>, <code>admin_listen_addr</code>, <code>check_listen_addr</code>)</li>
                 <li><code>http.upstream_url</code>, <code>http.proxy_protocol_v2</code>, <code>http.tls_*</code>, permit limits</li>
@@ -1135,36 +1123,36 @@ sudo systemctl reload haldir    # or: kill -HUP $(pidof haldir)</code></pre>
                 <tr>
                   <td class="mono">HaldirRuntimeDown</td>
                   <td class="mono">haldir_runtime_up == 0 for 1m</td>
-                  <td><span class="badge badge-rose">critical</span></td>
+                  <td><span class="badge badge-crit">[CRIT] critical</span></td>
                 </tr>
                 <tr>
                   <td class="mono">HaldirInlineFailOpenSpike</td>
                   <td class="mono">increase(haldir_inline_fail_open_total[5m]) &gt; 0</td>
-                  <td><span class="badge badge-amber">warning</span></td>
+                  <td><span class="badge badge-warn">[!] warning</span></td>
                 </tr>
                 <tr>
                   <td class="mono">HaldirTarpitBulkheadShedding</td>
                   <td class="mono">increase(haldir_tarpit_shed_total[5m]) &gt; 50 for 2m</td>
-                  <td><span class="badge badge-amber">warning</span></td>
+                  <td><span class="badge badge-warn">[!] warning</span></td>
                 </tr>
                 <tr>
                   <td class="mono">HaldirPersistBackpressure</td>
                   <td class="mono">increase(haldir_persist_dropped_total[5m]) &gt; 0 for 1m</td>
-                  <td><span class="badge badge-amber">warning</span></td>
+                  <td><span class="badge badge-warn">[!] warning</span></td>
                 </tr>
                 <tr>
                   <td class="mono">HaldirWafOrExploitTrapBurst</td>
                   <td class="mono">waf_bridge + exploit_traps increase[5m] &gt; 10 for 1m</td>
-                  <td><span class="badge badge-amber">warning</span></td>
+                  <td><span class="badge badge-warn">[!] warning</span></td>
                 </tr>
               </tbody>
             </table>
           </div>
         </section>
 
-        <!-- SECTION 6: BENCHMARKS, FORMAL PROOFS & HALDIR-BENCH -->
-        <section id="benchmarks" class="doc-section" data-section-title="Benchmarks & Proofs">
-          <div class="section-kicker">06 · Benchmarks, Formal Proofs &amp; Haldir-Bench</div>
+        <!-- SECTION 6: BENCHMARKS & PROOFS -->
+        <section id="benchmarks" class="doc-section" data-section-title="06 BENCHMARKS & PROOFS">
+          <div class="section-kicker">// 06 BENCHMARKS &amp; PROOFS</div>
           <h2>Measured throughput &amp; formal guarantees</h2>
           <p class="section-intro">
             Verified on Linux (8 vCPUs, <code>wrk -t4 -c64</code>), TLA+ TLC, 11 Kani CBMC proofs, and chaos DST.
@@ -1183,22 +1171,22 @@ sudo systemctl reload haldir    # or: kill -HUP $(pidof haldir)</code></pre>
             </div>
             <div class="bench-card">
               <span class="bench-label">Inline Reverse Proxy</span>
-              <span class="bench-num is-emerald">111,961 req/s</span>
+              <span class="bench-num">111,961 req/s</span>
               <span class="bench-sub">p50 534 µs · p99 1.43 ms (+490 µs)</span>
             </div>
             <div class="bench-card">
               <span class="bench-label">Inline @ 100% Tarpit Saturation</span>
-              <span class="bench-num is-violet">100,318 req/s</span>
+              <span class="bench-num">100,318 req/s</span>
               <span class="bench-sub">p50 579 µs · 0 errors across 1.01M reqs</span>
             </div>
             <div class="bench-card">
               <span class="bench-label">Linux XDP LpmTrie (6.8 / 6.12)</span>
-              <span class="bench-num is-emerald">1.1 µs pass</span>
+              <span class="bench-num is-ok">1.1 µs pass</span>
               <span class="bench-sub">1.6–2.3 µs drop · allowlist beats blocklist</span>
             </div>
             <div class="bench-card">
               <span class="bench-label">Memory Footprint</span>
-              <span class="bench-num is-amber">15–26 MiB</span>
+              <span class="bench-num">15–26 MiB</span>
               <span class="bench-sub">38 MiB flat under soak · 0 FD leaks</span>
             </div>
           </div>
@@ -1244,7 +1232,7 @@ sudo systemctl reload haldir    # or: kill -HUP $(pidof haldir)</code></pre>
 
           <div class="code-card">
             <div class="code-header">
-              <span class="code-label"><span class="lang-dot"></span>bash — run full Haldir-Bench suite</span>
+              <span class="code-label">$ bash :: run full Haldir-Bench suite</span>
             </div>
 <pre><code>python3 bench/haldir-bench/haldir_bench.py --binary /usr/local/bin/haldir --full</code></pre>
           </div>
@@ -1281,9 +1269,9 @@ sudo systemctl reload haldir    # or: kill -HUP $(pidof haldir)</code></pre>
         </section>
 
         <footer class="doc-footer">
-          <span>Haldir · Apache-2.0 · Single-binary active deception proxy</span>
+          <span>HALDIR :: APACHE-2.0 :: SINGLE-BINARY ACTIVE DECEPTION PROXY</span>
           <div class="doc-footer-links">
-            <a href="https://github.com/egeominotti/haldir" target="_blank" rel="noopener">Repository</a>
+            <a href="https://github.com/egeominotti/haldir" target="_blank" rel="noopener">REPOSITORY</a>
             <a href="https://github.com/egeominotti/haldir/blob/main/haldir.example.toml" target="_blank" rel="noopener">haldir.example.toml</a>
             <a href="https://github.com/egeominotti/haldir/blob/main/SECURITY.md" target="_blank" rel="noopener">SECURITY.md</a>
             <a href="https://github.com/egeominotti/haldir/blob/main/CHANGELOG.md" target="_blank" rel="noopener">CHANGELOG.md</a>
@@ -1299,16 +1287,13 @@ sudo systemctl reload haldir    # or: kill -HUP $(pidof haldir)</code></pre>
     <div class="search-dialog">
       <h2 id="search-modal-title" class="sr-only">Search documentation</h2>
       <div class="search-input-row">
-        <svg width="17" height="17" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-          <circle cx="9" cy="9" r="5.8" stroke="currentColor" stroke-width="1.8"/>
-          <path d="M13.6 13.6L17.2 17.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-        </svg>
+        <span class="search-prompt" aria-hidden="true">[/]</span>
         <input id="search-input" class="search-input" type="search" placeholder="Search sections, CLI commands, flags, proxies..." autocomplete="off" spellcheck="false">
-        <kbd>Esc</kbd>
+        <kbd>ESC</kbd>
       </div>
       <ul id="search-results" class="search-results" role="listbox" aria-label="Search results"></ul>
       <div class="search-footer">
-        <span id="search-count">0 matches</span>
+        <span id="search-count">0 MATCHES</span>
         <div class="search-hints">
           <span><kbd>↑</kbd><kbd>↓</kbd> navigate</span>
           <span><kbd>Enter</kbd> jump</span>
