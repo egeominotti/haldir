@@ -1414,6 +1414,30 @@ metrics_enabled = true
 }
 
 #[cfg(unix)]
+fn pick_non_ephemeral_port_pair(attempt: u16) -> (SocketAddr, SocketAddr) {
+    // Stay outside Linux's default ephemeral range (32768..60999) and macOS's
+    // (49152..65535) so sibling tests binding 127.0.0.1:0 cannot race on these ports.
+    let pid_offset = u16::try_from(std::process::id() % 4_000).unwrap_or(0);
+    let base = 24_100u16
+        .saturating_add(pid_offset)
+        .saturating_add(attempt.saturating_mul(64));
+    let mut first: Option<(SocketAddr, std::net::TcpListener)> = None;
+    for port in base..31_900 {
+        let candidate = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        if let Ok(listener) = std::net::TcpListener::bind(candidate) {
+            let addr = listener.local_addr().expect("bound addr");
+            if let Some((first_addr, first_listener)) = first.take() {
+                drop(first_listener);
+                drop(listener);
+                return (first_addr, addr);
+            }
+            first = Some((addr, listener));
+        }
+    }
+    panic!("could not find two free loopback ports in 24100..31900");
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn test_e2e_real_sighup_reloads_running_haldir_daemon_and_sigterm_stops_cleanly() {
     let dir = TempDir::new().expect("tempdir");
@@ -1423,15 +1447,7 @@ async fn test_e2e_real_sighup_reloads_running_haldir_daemon_and_sigterm_stops_cl
     let db_path = data_dir.join("sighup.db");
     let cfg_path = dir.path().join("haldir.toml");
 
-    // Reserve two unused ephemeral loopback ports for the child process.
-    let main_sock = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve main port");
-    let admin_sock = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve admin port");
-    let main_addr = main_sock.local_addr().expect("main addr");
-    let admin_addr = admin_sock.local_addr().expect("admin addr");
-    drop(main_sock);
-    drop(admin_sock);
-
-    let render_cfg = |allowlist: &str| {
+    let render_cfg = |main_addr: SocketAddr, admin_addr: SocketAddr, allowlist: &str| {
         format!(
             r#"
 mode = "standalone"
@@ -1461,38 +1477,58 @@ metrics_enabled = true
             db_path.to_string_lossy()
         )
     };
-    std::fs::write(&cfg_path, render_cfg("")).expect("write initial sighup toml");
 
     let bin = env!("CARGO_BIN_EXE_haldir");
-    let mut child = Command::new(bin)
-        .args(["run", "--quiet", "--config"])
-        .arg(&cfg_path)
-        .spawn()
-        .expect("spawn haldir run");
-    let pid = child.id().to_string();
-
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .build()
         .expect("reqwest client");
 
-    // Wait until admin /metrics is ready.
-    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Ok(resp) = client.get(format!("http://{admin_addr}/metrics")).send().await
-            && resp.status() == StatusCode::OK
-        {
+    let mut launched = None;
+    for attempt in 0u16..5 {
+        let (main_addr, admin_addr) = pick_non_ephemeral_port_pair(attempt);
+        std::fs::write(&cfg_path, render_cfg(main_addr, admin_addr, ""))
+            .expect("write initial sighup toml");
+
+        let mut child = Command::new(bin)
+            .args(["run", "--quiet", "--config"])
+            .arg(&cfg_path)
+            .spawn()
+            .expect("spawn haldir run");
+
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut ready = false;
+        while tokio::time::Instant::now() < ready_deadline {
+            if let Ok(resp) = client.get(format!("http://{admin_addr}/metrics")).send().await
+                && resp.status() == StatusCode::OK
+            {
+                ready = true;
+                break;
+            }
+            if child.try_wait().expect("poll haldir child").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        if ready {
+            launched = Some((child, main_addr, admin_addr));
             break;
         }
-        assert!(
-            tokio::time::Instant::now() < ready_deadline,
-            "haldir child did not become ready on {admin_addr}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
+    let (mut child, main_addr, admin_addr) =
+        launched.expect("haldir child failed to start and expose /metrics after 5 attempts");
+    let pid = child.id().to_string();
+
     // Edit haldir.toml on disk and deliver a real OS SIGHUP to the running daemon.
-    std::fs::write(&cfg_path, render_cfg("\"198.51.100.88/32\"")).expect("update sighup toml");
+    std::fs::write(
+        &cfg_path,
+        render_cfg(main_addr, admin_addr, "\"198.51.100.88/32\""),
+    )
+    .expect("update sighup toml");
     let hup = Command::new("kill")
         .args(["-HUP", &pid])
         .status()

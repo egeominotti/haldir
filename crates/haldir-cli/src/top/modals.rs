@@ -5,14 +5,14 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use serde::Serialize;
 
 use crate::error::CliError;
 
 use super::filters::InspectTarget;
 use super::state::{BanRow, EventRow, MetricsSnapshot, TuiState};
-use super::ui::{BRAND, CRIT, DEMO, FG, MUTED, OK, WARN, decision_color};
+use super::ui::{BRAND, CRIT, FG, MUTED, OK, SUBTLE, WARN, decision_color, double_block};
 
 #[derive(Serialize)]
 struct SnapshotExport<'a> {
@@ -62,7 +62,7 @@ pub fn export_snapshot_json(state: &TuiState, dir: &Path) -> Result<PathBuf, Cli
 pub(crate) fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
     let popup = centered_rect(area, 76, 22);
     frame.render_widget(Clear, popup);
-    let block = modal_block(" HELP — Haldir SOC Dashboard ", BRAND);
+    let block = modal_block("HELP — Haldir SOC Dashboard", BRAND);
     let lines = vec![
         section_header("NAVIGATION & SOC CONTROLS"),
         help_line("1 / 2 / 3 / 4", "Jump to Overview, Active Bans, Traps, or Live Maze"),
@@ -93,25 +93,22 @@ pub(crate) fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
 pub(crate) fn render_detail_modal(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let popup = centered_rect(area, 78, 18);
     frame.render_widget(Clear, popup);
-    let (title, accent, lines) = match state.selected_inspect_target() {
+    let (title, border, lines) = match state.selected_inspect_target() {
         Some(InspectTarget::Event(ev)) => {
             let dec_color = decision_color(&ev.decision);
             let shadow_text = if ev.shadow_mode { "YES (shadow / observe-only)" } else { "NO (enforced)" };
             let shadow_color = if ev.shadow_mode { WARN } else { OK };
             (
-                " INCIDENT INSPECTOR — AUDIT EVENT ",
-                dec_color,
+                "INCIDENT INSPECTOR — AUDIT EVENT",
+                BRAND,
                 vec![
                     detail_line("Timestamp (UTC)", &ev.time, BRAND),
                     detail_line("Decision", &ev.decision, dec_color),
-                    detail_line("Actor Class", &ev.actor_class, DEMO),
+                    detail_line("Actor Class", &ev.actor_class, BRAND),
                     detail_line("Actor Key", &ev.actor, FG),
                     detail_line("Shadow Mode", shadow_text, shadow_color),
                     Line::from(""),
-                    Line::from(Span::styled(
-                        "REASON / URI / WAF RULE",
-                        Style::default().fg(WARN).add_modifier(Modifier::BOLD),
-                    )),
+                    section_header("REASON / URI / WAF RULE"),
                     Line::from(Span::styled(ev.reason.as_str(), Style::default().fg(FG))),
                     Line::from(""),
                     close_hint_line(),
@@ -121,21 +118,21 @@ pub(crate) fn render_detail_modal(frame: &mut Frame<'_>, area: Rect, state: &Tui
         Some(InspectTarget::Ban(ban)) => {
             let act_color = decision_color(&ban.action);
             (
-                " INCIDENT INSPECTOR — ACTIVE ENFORCEMENT ",
-                act_color,
+                "INCIDENT INSPECTOR — ACTIVE ENFORCEMENT",
+                BRAND,
                 vec![
                     detail_line("Enforcement ID", &ban.id, BRAND),
                     detail_line("Action", &ban.action, act_color),
                     detail_line("Target", &ban.target, FG),
-                    detail_line("Status / TTL", &ban.status, OK),
-                    detail_line("Created (UTC)", &ban.created, Color::Gray),
+                    detail_line("Status / TTL", &ban.status, SUBTLE),
+                    detail_line("Created (UTC)", &ban.created, MUTED),
                     Line::from(""),
                     close_hint_line(),
                 ],
             )
         }
         None => (
-            " INCIDENT INSPECTOR ",
+            "INCIDENT INSPECTOR",
             CRIT,
             vec![
                 Line::from(Span::styled(
@@ -147,33 +144,31 @@ pub(crate) fn render_detail_modal(frame: &mut Frame<'_>, area: Rect, state: &Tui
             ],
         ),
     };
-    let block = modal_block(title, accent);
+    let block = modal_block(title, border);
     frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), popup);
 }
 
 fn modal_block(title: &str, border_color: Color) -> Block<'_> {
-    Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Double)
-        .border_style(Style::default().fg(border_color))
-        .style(Style::default().bg(Color::Black))
-        .title(Span::styled(title, Style::default().fg(border_color).add_modifier(Modifier::BOLD)))
+    double_block(title, border_color).style(Style::default().bg(Color::Black))
 }
 
 fn section_header(title: &str) -> Line<'_> {
-    Line::from(Span::styled(title, Style::default().fg(WARN).add_modifier(Modifier::BOLD)))
+    Line::from(vec![
+        Span::styled("// ", Style::default().fg(SUBTLE)),
+        Span::styled(title, Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
+    ])
 }
 
 fn help_line<'a>(key: &'a str, desc: &'a str) -> Line<'a> {
     Line::from(vec![
-        Span::styled(format!("  {key:<16}"), Style::default().fg(OK).add_modifier(Modifier::BOLD)),
-        Span::styled(desc, Style::default().fg(FG)),
+        Span::styled(format!("  {key:<16}"), Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
+        Span::styled(desc, Style::default().fg(SUBTLE)),
     ])
 }
 
 fn detail_line<'a>(label: &'a str, value: &'a str, color: Color) -> Line<'a> {
     Line::from(vec![
-        Span::styled(format!("{label:<18} "), Style::default().fg(Color::Gray)),
+        Span::styled(format!("{label:<18} "), Style::default().fg(SUBTLE)),
         Span::styled(value, Style::default().fg(color).add_modifier(Modifier::BOLD)),
     ])
 }

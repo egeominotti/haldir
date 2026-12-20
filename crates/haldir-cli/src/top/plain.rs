@@ -89,38 +89,31 @@ pub fn render_dashboard(state: &DashboardState, opts: RenderOptions) -> String {
     if opts.clear_screen {
         out.push_str("\x1b[2J\x1b[H");
     }
-    let (cyan, green, red, yellow, reset) = if opts.use_color {
-        ("\x1b[36m", "\x1b[32m", "\x1b[31m", "\x1b[33m", "\x1b[0m")
+    let (white, green, red, yellow, reset) = if opts.use_color {
+        ("\x1b[1;37m", "\x1b[32m", "\x1b[31m", "\x1b[33m", "\x1b[0m")
     } else {
         ("", "", "", "", "")
     };
     let border = "═".repeat(BOX_INNER_WIDTH);
-    let _ = writeln!(out, "{cyan}╔{border}╗{reset}");
-    push_box_line(&mut out, &format!("[>] {}", state.title), cyan, reset);
-    let _ = writeln!(out, "{cyan}╠{border}╣{reset}");
+    let _ = writeln!(out, "{white}╔{border}╗{reset}");
+    push_box_line(&mut out, &format!("[>] {}", state.title), white, white, reset);
+    let _ = writeln!(out, "{white}╠{border}╣{reset}");
 
     let status_word = if state.online { "UP" } else { "OFFLINE" };
     let status_color = if state.online { green } else { red };
-    push_box_line(
-        &mut out,
-        &format!("STATUS: {status_word}  |  MODE: {}  |  SOURCE: {}", state.mode_label, state.source_label),
-        status_color,
-        reset,
-    );
+    let status_line =
+        format!("STATUS: {status_word}  |  MODE: {}  |  SOURCE: {}", state.mode_label, state.source_label);
+    push_box_line(&mut out, &status_line, status_color, white, reset);
     if !state.online {
-        push_box_line(
-            &mut out,
-            "HINT: start with 'haldir run --config haldir.toml' or 'haldir top --demo'",
-            yellow,
-            reset,
-        );
+        let hint = "HINT: start with 'haldir run --config haldir.toml' or 'haldir top --demo'";
+        push_box_line(&mut out, hint, yellow, white, reset);
     }
     if let Some(err) = state.error_note.as_deref() {
-        push_box_line(&mut out, &format!("NOTE: {err}"), yellow, reset);
+        push_box_line(&mut out, &format!("NOTE: {err}"), yellow, white, reset);
     }
 
     let m = &state.metrics;
-    let _ = writeln!(out, "{cyan}╠{border}╣{reset}");
+    let _ = writeln!(out, "{white}╠{border}╣{reset}");
     let rows = [
         format!(
             "DECISIONS   allow={}  tarpit={}  block={}  rehydrated={}",
@@ -136,74 +129,60 @@ pub fn render_dashboard(state: &DashboardState, opts: RenderOptions) -> String {
         ),
     ];
     for row in &rows {
-        push_box_line(&mut out, row, "", "");
+        push_box_line(&mut out, row, "", white, reset);
     }
     if let Some(store) = &state.store {
         let c = store.counts;
-        let _ = writeln!(out, "{cyan}╠{border}╣{reset}");
-        push_box_line(
-            &mut out,
-            &format!(
-                "SQLITE WAL  canaries={}/{}  trips={}  active_bans={}  audits={}",
-                c.canaries_active, c.canaries_total, c.canary_trips, store.active_enforcements, c.audit_events
-            ),
-            "",
-            "",
+        let _ = writeln!(out, "{white}╠{border}╣{reset}");
+        let wal = format!(
+            "SQLITE WAL  canaries={}/{}  trips={}  active_bans={}  audits={}",
+            c.canaries_active, c.canaries_total, c.canary_trips, store.active_enforcements, c.audit_events
         );
-        push_box_line(
-            &mut out,
-            &format!(
-                "OUTBOX      pending={}  delivered={}  dead_letter={}",
-                c.outbox_pending, c.outbox_delivered, c.outbox_dead_letter
-            ),
-            "",
-            "",
+        let outbox = format!(
+            "OUTBOX      pending={}  delivered={}  dead_letter={}",
+            c.outbox_pending, c.outbox_delivered, c.outbox_dead_letter
         );
+        push_box_line(&mut out, &wal, "", white, reset);
+        push_box_line(&mut out, &outbox, "", white, reset);
     }
     if let Some(maze) = &state.maze {
-        let _ = writeln!(out, "{cyan}╠{border}╣{reset}");
+        let _ = writeln!(out, "{white}╠{border}╣{reset}");
         let bar = render_bar(maze.step, maze.total_steps);
-        push_box_line(
-            &mut out,
-            &format!(
-                "MAZE [{bar}] step {}/{} | unexplored fake links: {}",
-                maze.step, maze.total_steps, maze.remaining_fake_links
-            ),
-            green,
-            reset,
+        let progress = format!(
+            "MAZE [{bar}] step {}/{} | unexplored fake links: {}",
+            maze.step, maze.total_steps, maze.remaining_fake_links
         );
-        push_box_line(
-            &mut out,
-            &format!("ZERO-LLM    LLM calls: {}  |  upstream hits: {}", maze.llm_calls, maze.upstream_hits),
-            "",
-            "",
-        );
+        let cost = format!("ZERO-LLM    LLM calls: {}  |  upstream hits: {}", maze.llm_calls, maze.upstream_hits);
+        push_box_line(&mut out, &progress, green, white, reset);
+        push_box_line(&mut out, &cost, "", white, reset);
         if let Some(path) = maze.entry_trap_path.as_deref() {
-            push_box_line(&mut out, &format!("ENTRY TRAP  {path}"), yellow, reset);
+            push_box_line(&mut out, &format!("ENTRY TRAP  {path}"), yellow, white, reset);
         }
         if let Some(path) = maze.last_node_path.as_deref() {
-            push_box_line(&mut out, &format!("LAST HOP    {path}"), "", "");
+            push_box_line(&mut out, &format!("LAST HOP    {path}"), "", white, reset);
         }
     }
 
-    let _ = writeln!(out, "{cyan}╠{border}╣{reset}");
-    push_box_line(&mut out, "RECENT EVENTS", cyan, reset);
+    let _ = writeln!(out, "{white}╠{border}╣{reset}");
+    push_box_line(&mut out, "RECENT EVENTS", white, white, reset);
     if state.events.is_empty() {
-        push_box_line(&mut out, "  (waiting for telemetry events...)", "", "");
+        push_box_line(&mut out, "  (waiting for telemetry events...)", "", white, reset);
     } else {
         for ev in state.events.iter().take(6) {
-            push_box_line(&mut out, &format!("  - {ev}"), "", "");
+            push_box_line(&mut out, &format!("  - {ev}"), "", white, reset);
         }
     }
-    let _ = writeln!(out, "{cyan}╚{border}╝{reset}");
+    let _ = writeln!(out, "{white}╚{border}╝{reset}");
     out
 }
 
-fn push_box_line(out: &mut String, text: &str, color: &str, reset: &str) {
+fn push_box_line(out: &mut String, text: &str, color: &str, border: &str, reset: &str) {
     let max_text = BOX_INNER_WIDTH.saturating_sub(2);
     let trimmed = truncate_chars(text, max_text);
     let pad = max_text.saturating_sub(trimmed.chars().count());
-    let _ = writeln!(out, "║ {color}{trimmed}{reset}{} ║", " ".repeat(pad));
+    let b_reset = if border.is_empty() { "" } else { reset };
+    let t_reset = if color.is_empty() { "" } else { reset };
+    let _ = writeln!(out, "{border}║{b_reset} {color}{trimmed}{t_reset}{} {border}║{b_reset}", " ".repeat(pad));
 }
 
 fn render_bar(done: usize, total: usize) -> String {

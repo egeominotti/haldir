@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::state::{ActiveTab, BanRow, EventRow, TOAST_TTL_MS, TuiState};
-use super::ui::{BRAND, DEMO, FG, MUTED, OK, WARN};
+use super::ui::{BRAND, MUTED, SUBTLE, WARN};
 
 /// Maximum length (in Unicode scalar values) accepted in the interactive `/` search bar.
 pub const MAX_SEARCH_QUERY_CHARS: usize = 64;
@@ -219,9 +219,9 @@ impl TuiState {
 /// Renders the compact inline search & quick-filter bar when active.
 pub(crate) fn render_filter_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let filter_style = if state.filter == EventFilter::All {
-        Style::default().fg(Color::Gray)
+        Style::default().fg(SUBTLE)
     } else {
-        Style::default().fg(Color::Black).bg(DEMO).add_modifier(Modifier::BOLD)
+        Style::default().fg(Color::Black).bg(BRAND).add_modifier(Modifier::BOLD)
     };
     let search_val = if state.search_editing {
         format!("/{}_", state.search_query)
@@ -235,7 +235,7 @@ pub(crate) fn render_filter_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiSt
     } else if state.search_query.is_empty() {
         Style::default().fg(MUTED)
     } else {
-        Style::default().fg(OK).add_modifier(Modifier::BOLD)
+        Style::default().fg(Color::Black).bg(BRAND).add_modifier(Modifier::BOLD)
     };
     let hint = if state.search_editing {
         "  [Enter apply · Esc clear]"
@@ -247,7 +247,7 @@ pub(crate) fn render_filter_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiSt
         Span::styled(format!(" {} ", state.filter.label()), filter_style),
         Span::styled("  SEARCH ", Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
         Span::styled(format!(" {search_val} "), search_style),
-        Span::styled(hint, Style::default().fg(FG)),
+        Span::styled(hint, Style::default().fg(SUBTLE)),
     ]);
     frame.render_widget(Paragraph::new(line), area);
 }

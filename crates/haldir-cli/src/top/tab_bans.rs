@@ -6,7 +6,7 @@ use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
 
 use super::filters::render_filter_bar;
 use super::state::TuiState;
-use super::ui::{BRAND, CRIT, DEMO, FG, MUTED, OK, WARN, card_block, decision_color};
+use super::ui::{BRAND, CRIT, FG, MUTED, SUBTLE, WARN, card_block, decision_color, double_block};
 
 /// Renders Tab 2 (`[2] Active Bans`): summary strip, filter bar, selectable Table, and detail bar.
 pub(crate) fn render_bans(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
@@ -32,19 +32,19 @@ pub(crate) fn render_bans(frame: &mut Frame<'_>, area: Rect, state: &mut TuiStat
         }
     }
     let summary = Line::from(vec![
-        Span::styled(" ACTIVE: ", Style::default().fg(Color::Gray)),
-        bold_num(state.bans.len(), FG),
-        Span::styled("   drop_ip: ", Style::default().fg(Color::Gray)),
-        bold_num(drops, CRIT),
-        Span::styled("   tarpit_ip: ", Style::default().fg(Color::Gray)),
-        bold_num(tarpits, DEMO),
-        Span::styled("   revoke_cred: ", Style::default().fg(Color::Gray)),
-        bold_num(revokes, WARN),
-        Span::styled("   isolate_pod: ", Style::default().fg(Color::Gray)),
-        bold_num(isolates, BRAND),
+        Span::styled(" ACTIVE: ", Style::default().fg(SUBTLE)),
+        bold_num(state.bans.len(), BRAND),
+        Span::styled("   drop_ip: ", Style::default().fg(SUBTLE)),
+        bold_num(drops, if drops > 0 { CRIT } else { SUBTLE }),
+        Span::styled("   tarpit_ip: ", Style::default().fg(SUBTLE)),
+        bold_num(tarpits, BRAND),
+        Span::styled("   revoke_cred: ", Style::default().fg(SUBTLE)),
+        bold_num(revokes, if revokes > 0 { WARN } else { SUBTLE }),
+        Span::styled("   isolate_pod: ", Style::default().fg(SUBTLE)),
+        bold_num(isolates, if isolates > 0 { CRIT } else { SUBTLE }),
     ]);
     frame.render_widget(
-        Paragraph::new(summary).block(card_block("ENFORCEMENT SUMMARY", CRIT)),
+        Paragraph::new(summary).block(card_block("ENFORCEMENT SUMMARY", SUBTLE)),
         chunks[idx],
     );
     idx += 1;
@@ -66,7 +66,9 @@ pub(crate) fn render_bans(frame: &mut Frame<'_>, area: Rect, state: &mut TuiStat
             "No active delivered enforcements in SQLite outbox."
         };
         frame.render_widget(
-            Paragraph::new(msg).style(Style::default().fg(MUTED)).block(card_block(&table_title, BRAND)),
+            Paragraph::new(msg)
+                .style(Style::default().fg(MUTED))
+                .block(double_block(&table_title, SUBTLE)),
             chunks[idx],
         );
         frame.render_widget(
@@ -83,14 +85,26 @@ pub(crate) fn render_bans(frame: &mut Frame<'_>, area: Rect, state: &mut TuiStat
         .style(Style::default().fg(BRAND).add_modifier(Modifier::BOLD));
     let rows: Vec<Row<'_>> = filtered
         .iter()
-        .map(|b| {
+        .enumerate()
+        .map(|(i, b)| {
+            if i == selected {
+                let inv = Style::default().fg(Color::Black).bg(BRAND);
+                let inv_bold = inv.add_modifier(Modifier::BOLD);
+                return Row::new([
+                    Cell::from(b.id.as_str()).style(inv),
+                    Cell::from(b.action.as_str()).style(inv_bold),
+                    Cell::from(b.target.as_str()).style(inv_bold),
+                    Cell::from(b.status.as_str()).style(inv),
+                    Cell::from(b.created.as_str()).style(inv),
+                ]);
+            }
             let color = decision_color(&b.action);
             Row::new([
                 Cell::from(b.id.as_str()).style(Style::default().fg(MUTED)),
                 Cell::from(b.action.as_str()).style(Style::default().fg(color).add_modifier(Modifier::BOLD)),
                 Cell::from(b.target.as_str()).style(Style::default().fg(FG)),
-                Cell::from(b.status.as_str()).style(Style::default().fg(OK)),
-                Cell::from(b.created.as_str()).style(Style::default().fg(Color::Gray)),
+                Cell::from(b.status.as_str()).style(Style::default().fg(SUBTLE)),
+                Cell::from(b.created.as_str()).style(Style::default().fg(MUTED)),
             ])
         })
         .collect();
@@ -105,8 +119,8 @@ pub(crate) fn render_bans(frame: &mut Frame<'_>, area: Rect, state: &mut TuiStat
         ],
     )
     .header(header)
-    .block(card_block(&table_title, BRAND))
-    .row_highlight_style(Style::default().bg(Color::DarkGray).fg(FG).add_modifier(Modifier::BOLD))
+    .block(double_block(&table_title, SUBTLE))
+    .row_highlight_style(Style::default().bg(BRAND).fg(Color::Black).add_modifier(Modifier::BOLD))
     .highlight_symbol("▸ ");
     let mut table_state = TableState::default().with_selected(Some(selected));
     frame.render_stateful_widget(table, chunks[idx], &mut table_state);
@@ -120,7 +134,10 @@ pub(crate) fn render_bans(frame: &mut Frame<'_>, area: Rect, state: &mut TuiStat
         },
     );
     frame.render_widget(
-        Paragraph::new(detail).wrap(Wrap { trim: true }).block(card_block("SELECTED RECORD", OK)),
+        Paragraph::new(detail)
+            .style(Style::default().fg(FG))
+            .wrap(Wrap { trim: true })
+            .block(card_block("SELECTED RECORD", SUBTLE)),
         chunks[idx + 1],
     );
 }

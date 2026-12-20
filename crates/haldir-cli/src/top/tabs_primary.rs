@@ -7,8 +7,8 @@ use ratatui::widgets::{List, ListItem, Paragraph, Sparkline};
 use super::filters::render_filter_bar;
 use super::state::TuiState;
 use super::ui::{
-    BRAND, CRIT, DEMO, MUTED, OFFLINE_BANNER, OK, WARN, card_block, event_list_item, hero_line,
-    kv_line, viewport_window,
+    BRAND, CRIT, MUTED, OFFLINE_BANNER, OK, SUBTLE, WARN, card_block, double_block,
+    event_list_item, hero_line, kv_line, viewport_window,
 };
 
 /// Renders Tab 1 (`[1] Overview`): KPI cards, activity sparkline, filter bar, and event stream.
@@ -73,39 +73,43 @@ fn render_decisions_card(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         Line::from(vec![
             Span::styled(
                 format!("{:.1} req/s", state.current_rps),
-                Style::default().fg(OK).add_modifier(Modifier::BOLD),
+                Style::default().fg(BRAND).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" live", Style::default().fg(MUTED)),
+            Span::styled(" live", Style::default().fg(OK)),
         ])
     };
+    let block_col = if m.check_block > 0 { CRIT } else { SUBTLE };
+    let rehyd_col = if m.rehydrated_enforcements > 0 { WARN } else { SUBTLE };
     let lines = vec![
         hero_line(&state.total_decisions().to_string(), "total", BRAND),
-        kv_line("allow", m.check_allow, OK, "block", m.check_block, CRIT),
-        kv_line("tarpit", state.effective_tarpit(), DEMO, "rehyd", m.rehydrated_enforcements, WARN),
+        kv_line("allow", m.check_allow, BRAND, "block", m.check_block, block_col),
+        kv_line("tarpit", state.effective_tarpit(), BRAND, "rehyd", m.rehydrated_enforcements, rehyd_col),
         rate_line,
     ];
-    frame.render_widget(Paragraph::new(lines).block(card_block("DECISIONS", BRAND)), area);
+    frame.render_widget(Paragraph::new(lines).block(card_block("DECISIONS", SUBTLE)), area);
 }
 
 fn render_traps_card(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let m = &state.metrics;
     let canary_label = if state.is_demo { "html" } else { "cnry" };
+    let waf_col = if m.waf_bridge_alerts > 0 { CRIT } else { SUBTLE };
+    let expl_col = if m.exploit_traps > 0 { WARN } else { SUBTLE };
     let lines = vec![
-        hero_line(&state.total_traps().to_string(), "trips", DEMO),
-        kv_line(canary_label, state.effective_canary_trips(), WARN, "mcp", m.mcp_bait_trips, DEMO),
-        kv_line("vlm", m.vlm_trap_trips, BRAND, "waf", m.waf_bridge_alerts, CRIT),
-        kv_line("expl", m.exploit_traps, WARN, "ssh", m.ssh_tarpit_sessions, OK),
+        hero_line(&state.total_traps().to_string(), "trips", BRAND),
+        kv_line(canary_label, state.effective_canary_trips(), BRAND, "mcp", m.mcp_bait_trips, BRAND),
+        kv_line("vlm", m.vlm_trap_trips, BRAND, "waf", m.waf_bridge_alerts, waf_col),
+        kv_line("expl", m.exploit_traps, expl_col, "ssh", m.ssh_tarpit_sessions, BRAND),
     ];
-    frame.render_widget(Paragraph::new(lines).block(card_block("TRAPS HIT", DEMO)), area);
+    frame.render_widget(Paragraph::new(lines).block(card_block("TRAPS HIT", SUBTLE)), area);
 }
 
 fn render_maze_card(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let lines = match &state.maze {
         Some(mz) => vec![
-            hero_line(&format!("{}/{}", mz.step, mz.total_steps), "step", OK),
-            kv_line("links", mz.remaining_fake_links as u64, BRAND, "up", mz.upstream_hits, WARN),
+            hero_line(&format!("{}/{}", mz.step, mz.total_steps), "step", if state.demo_done { OK } else { BRAND }),
+            kv_line("links", mz.remaining_fake_links as u64, BRAND, "up", mz.upstream_hits, if mz.upstream_hits > 1 { WARN } else { SUBTLE }),
             Line::from(vec![
-                Span::styled("LLM calls: ", Style::default().fg(Color::Gray)),
+                Span::styled("LLM calls: ", Style::default().fg(SUBTLE)),
                 Span::styled(mz.llm_calls.to_string(), Style::default().fg(OK).add_modifier(Modifier::BOLD)),
                 Span::styled(" (zero-LLM)", Style::default().fg(MUTED)),
             ]),
@@ -113,15 +117,16 @@ fn render_maze_card(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         ],
         None => {
             let trapped = state.bans.iter().filter(|b| b.action == "tarpit_ip").count() as u64;
+            let shed_col = if state.metrics.tarpit_shed > 0 { WARN } else { SUBTLE };
             vec![
-                hero_line(&state.metrics.check_tarpit.to_string(), "tarpit", DEMO),
-                kv_line("act", trapped, WARN, "shed", state.metrics.tarpit_shed, WARN),
+                hero_line(&state.metrics.check_tarpit.to_string(), "tarpit", BRAND),
+                kv_line("act", trapped, if trapped > 0 { WARN } else { BRAND }, "shed", state.metrics.tarpit_shed, shed_col),
                 Line::from(Span::styled("0 LLM calls (Tier-0)", Style::default().fg(OK))),
                 Line::from(Span::styled("press [4] for tarpit tab", Style::default().fg(MUTED))),
             ]
         }
     };
-    frame.render_widget(Paragraph::new(lines).block(card_block("AI MAZE", OK)), area);
+    frame.render_widget(Paragraph::new(lines).block(card_block("AI MAZE", SUBTLE)), area);
 }
 
 fn render_health_card(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
@@ -133,20 +138,20 @@ fn render_health_card(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             let revoked = c.canaries_total.saturating_sub(c.canaries_active);
             vec![
                 hero_line(&format!("{}/{}", c.canaries_active, c.canaries_total), "canaries", BRAND),
-                kv_line("trips", c.canary_trips, DEMO, "bans", st.active_enforcements as u64, CRIT),
-                kv_line("pend", c.outbox_pending, WARN, "dlvr", c.outbox_delivered, OK),
-                kv_line("dead", c.outbox_dead_letter, CRIT, "rev", revoked, WARN),
+                kv_line("trips", c.canary_trips, BRAND, "bans", st.active_enforcements as u64, if st.active_enforcements > 0 { CRIT } else { SUBTLE }),
+                kv_line("pend", c.outbox_pending, if c.outbox_pending > 0 { WARN } else { SUBTLE }, "dlvr", c.outbox_delivered, BRAND),
+                kv_line("dead", c.outbox_dead_letter, if c.outbox_dead_letter > 0 { CRIT } else { SUBTLE }, "rev", revoked, if revoked > 0 { WARN } else { SUBTLE }),
             ]
         }
         None => vec![
             hero_line(if state.online { "NO DB" } else { "DOWN" }, "sqlite", if state.online { WARN } else { CRIT }),
-            kv_line("f_open", m.inline_fail_open, WARN, "shed", shed, CRIT),
+            kv_line("f_open", m.inline_fail_open, if m.inline_fail_open > 0 { WARN } else { SUBTLE }, "shed", shed, if shed > 0 { CRIT } else { SUBTLE }),
             Line::from(Span::styled("pass --sqlite-path or", Style::default().fg(MUTED))),
             Line::from(Span::styled("--config haldir.toml", Style::default().fg(MUTED))),
         ],
     };
-    let color = if state.store.is_some() { OK } else { WARN };
-    frame.render_widget(Paragraph::new(lines).block(card_block("STORAGE & HEALTH", color)), area);
+    let border = if !state.online && !state.is_demo { CRIT } else { SUBTLE };
+    frame.render_widget(Paragraph::new(lines).block(card_block("STORAGE & HEALTH", border)), area);
 }
 
 fn render_activity_sparkline(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
@@ -162,9 +167,9 @@ fn render_activity_sparkline(frame: &mut Frame<'_>, area: Rect, state: &TuiState
         )
     };
     let spark = Sparkline::default()
-        .block(card_block(&title, BRAND))
+        .block(card_block(&title, SUBTLE))
         .data(&data)
-        .style(Style::default().fg(if state.is_demo { DEMO } else { OK }));
+        .style(Style::default().fg(BRAND).bg(Color::Black));
     frame.render_widget(spark, area);
 }
 
@@ -204,5 +209,5 @@ fn render_event_stream(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             .map(|(idx, ev)| event_list_item(ev, idx == selected))
             .collect()
     };
-    frame.render_widget(List::new(items).block(card_block(&title, BRAND)), area);
+    frame.render_widget(List::new(items).block(double_block(&title, SUBTLE)), area);
 }

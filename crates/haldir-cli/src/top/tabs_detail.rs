@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Gauge, Paragraph, Wrap};
 
 use super::state::TuiState;
-use super::ui::{BRAND, CRIT, DEMO, FG, MUTED, OK, WARN, card_block, stat_line};
+use super::ui::{BRAND, CRIT, FG, MUTED, SUBTLE, WARN, card_block, double_block, stat_line};
 
 /// Renders Tab 3 (`[3] Traps & Canaries`): trap surfaces, WAF Bridge breakdown, and health.
 pub(crate) fn render_traps(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
@@ -24,17 +24,17 @@ fn render_trap_surfaces(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let m = &state.metrics;
     let route_env_note = state.store.as_ref().map_or(0, |s| s.counts.canary_trips);
     let surfaces: [(&str, u64, Color); 8] = [
-        ("HTML Comment", state.demo_html_trap_hits, WARN),
-        ("Route / Env", route_env_note, OK),
-        ("MCP Bait", m.mcp_bait_trips, DEMO),
+        ("HTML Comment", state.demo_html_trap_hits, BRAND),
+        ("Route / Env", route_env_note, BRAND),
+        ("MCP Bait", m.mcp_bait_trips, BRAND),
         ("VLM Optical SVG", m.vlm_trap_trips, BRAND),
-        ("Exploit Traps", m.exploit_traps, WARN),
-        ("WAF Bridge", m.waf_bridge_alerts, CRIT),
-        ("PQ-SSH Tarpit", m.ssh_tarpit_sessions, OK),
+        ("Exploit Traps", m.exploit_traps, if m.exploit_traps > 0 { CRIT } else { BRAND }),
+        ("WAF Bridge", m.waf_bridge_alerts, if m.waf_bridge_alerts > 0 { CRIT } else { BRAND }),
+        ("PQ-SSH Tarpit", m.ssh_tarpit_sessions, BRAND),
         ("Tetragon/Ingest", m.ingest_canary_trips, BRAND),
     ];
     let peak = surfaces.iter().map(|(_, v, _)| *v).max().unwrap_or(0).max(1);
-    let block = card_block("TRAP SURFACES", DEMO);
+    let block = double_block("TRAP SURFACES", SUBTLE);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -54,7 +54,7 @@ fn render_trap_surfaces(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
         if row_area.width >= 26 {
             let gauge = Gauge::default()
                 .ratio(ratio)
-                .label(Span::styled(label, Style::default().fg(FG).add_modifier(Modifier::BOLD)))
+                .label(Span::styled(label, Style::default().add_modifier(Modifier::BOLD)))
                 .gauge_style(Style::default().fg(*color).bg(Color::Black));
             frame.render_widget(gauge, Rect::new(row_area.x, row_area.y, row_area.width, 1));
         } else {
@@ -76,46 +76,45 @@ fn render_trap_surfaces(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 
 fn render_waf_bridge_breakdown(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let m = &state.metrics;
+    let drop_col = if m.waf_action_drop > 0 { CRIT } else { SUBTLE };
+    let total_col = if m.waf_bridge_alerts > 0 { CRIT } else { BRAND };
     let lines = vec![
         Line::from(vec![
-            Span::styled("  Coraza: ", Style::default().fg(Color::Gray)),
+            Span::styled("  Coraza: ", Style::default().fg(SUBTLE)),
             Span::styled(format!("{:<6}", m.waf_coraza), Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
-            Span::styled("  ModSecurity: ", Style::default().fg(Color::Gray)),
-            Span::styled(m.waf_modsecurity.to_string(), Style::default().fg(WARN).add_modifier(Modifier::BOLD)),
+            Span::styled("  ModSecurity: ", Style::default().fg(SUBTLE)),
+            Span::styled(m.waf_modsecurity.to_string(), Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
         ]),
         Line::from(vec![
-            Span::styled("  Cloudflare: ", Style::default().fg(Color::Gray)),
-            Span::styled(format!("{:<4}", m.waf_cloudflare), Style::default().fg(OK).add_modifier(Modifier::BOLD)),
-            Span::styled("  Other: ", Style::default().fg(Color::Gray)),
-            Span::styled(m.waf_other.to_string(), Style::default().fg(FG).add_modifier(Modifier::BOLD)),
+            Span::styled("  Cloudflare: ", Style::default().fg(SUBTLE)),
+            Span::styled(format!("{:<4}", m.waf_cloudflare), Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
+            Span::styled("  Other: ", Style::default().fg(SUBTLE)),
+            Span::styled(m.waf_other.to_string(), Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
         ]),
         Line::from(vec![
-            Span::styled("  Actions -> ", Style::default().fg(Color::Gray)),
-            Span::styled("Tarpit: ", Style::default().fg(Color::Gray)),
-            Span::styled(format!("{:<6}", m.waf_action_tarpit), Style::default().fg(DEMO).add_modifier(Modifier::BOLD)),
-            Span::styled("  Drop: ", Style::default().fg(Color::Gray)),
-            Span::styled(m.waf_action_drop.to_string(), Style::default().fg(CRIT).add_modifier(Modifier::BOLD)),
+            Span::styled("  Actions -> ", Style::default().fg(MUTED)),
+            Span::styled("Tarpit: ", Style::default().fg(SUBTLE)),
+            Span::styled(format!("{:<6}", m.waf_action_tarpit), Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
+            Span::styled("  Drop: ", Style::default().fg(SUBTLE)),
+            Span::styled(m.waf_action_drop.to_string(), Style::default().fg(drop_col).add_modifier(Modifier::BOLD)),
         ]),
         Line::from(vec![
-            Span::styled("  Total WAF Bridge Alerts: ", Style::default().fg(Color::Gray)),
+            Span::styled("  Total WAF Bridge Alerts: ", Style::default().fg(SUBTLE)),
             Span::styled(
                 m.waf_bridge_alerts.to_string(),
-                Style::default().fg(CRIT).add_modifier(Modifier::BOLD),
+                Style::default().fg(total_col).add_modifier(Modifier::BOLD),
             ),
         ]),
     ];
     frame.render_widget(
-        Paragraph::new(lines).block(card_block("WAF BRIDGE BREAKDOWN", CRIT)),
+        Paragraph::new(lines).block(card_block("WAF BRIDGE BREAKDOWN", SUBTLE)),
         area,
     );
 }
 
 fn render_canary_and_outbox(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let m = &state.metrics;
-    let mut lines = vec![Line::from(Span::styled(
-        "CANARY REGISTRY (SQLite WAL)",
-        Style::default().fg(BRAND).add_modifier(Modifier::BOLD),
-    ))];
+    let mut lines = vec![section_title("CANARY REGISTRY (SQLite WAL)")];
     match &state.store {
         Some(st) => {
             let c = st.counts;
@@ -123,19 +122,16 @@ fn render_canary_and_outbox(frame: &mut Frame<'_>, area: Rect, state: &TuiState)
             lines.push(stat_line(
                 "Active / Total",
                 &format!("{} / {}", c.canaries_active, c.canaries_total),
-                OK,
+                BRAND,
             ));
-            lines.push(stat_line("Revoked Canaries", &revoked.to_string(), WARN));
-            lines.push(stat_line("Recorded Trips", &c.canary_trips.to_string(), DEMO));
-            lines.push(stat_line("Audit Events", &c.audit_events.to_string(), FG));
+            lines.push(stat_line("Revoked Canaries", &revoked.to_string(), if revoked > 0 { WARN } else { SUBTLE }));
+            lines.push(stat_line("Recorded Trips", &c.canary_trips.to_string(), BRAND));
+            lines.push(stat_line("Audit Events", &c.audit_events.to_string(), BRAND));
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "TRANSACTIONAL OUTBOX",
-                Style::default().fg(BRAND).add_modifier(Modifier::BOLD),
-            )));
-            lines.push(stat_line("Pending", &c.outbox_pending.to_string(), WARN));
-            lines.push(stat_line("Delivered", &c.outbox_delivered.to_string(), OK));
-            lines.push(stat_line("Dead-Letter", &c.outbox_dead_letter.to_string(), CRIT));
+            lines.push(section_title("TRANSACTIONAL OUTBOX"));
+            lines.push(stat_line("Pending", &c.outbox_pending.to_string(), if c.outbox_pending > 0 { WARN } else { SUBTLE }));
+            lines.push(stat_line("Delivered", &c.outbox_delivered.to_string(), BRAND));
+            lines.push(stat_line("Dead-Letter", &c.outbox_dead_letter.to_string(), if c.outbox_dead_letter > 0 { CRIT } else { SUBTLE }));
         }
         None => {
             lines.push(Line::from(Span::styled(
@@ -145,44 +141,52 @@ fn render_canary_and_outbox(frame: &mut Frame<'_>, area: Rect, state: &TuiState)
         }
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "BACKPRESSURE & GUARDS",
-        Style::default().fg(BRAND).add_modifier(Modifier::BOLD),
-    )));
+    lines.push(section_title("BACKPRESSURE & GUARDS"));
     lines.push(stat_line(
         "Fail-open / Inline shed",
         &format!("{} / {}", m.inline_fail_open, m.inline_shed),
-        WARN,
+        if m.inline_fail_open > 0 || m.inline_shed > 0 { WARN } else { SUBTLE },
     ));
     lines.push(stat_line(
         "Tarpit shed (HTTP/SSH)",
         &format!("{} / {}", m.tarpit_shed, m.ssh_tarpit_shed),
-        WARN,
+        if m.tarpit_shed > 0 || m.ssh_tarpit_shed > 0 { WARN } else { SUBTLE },
     ));
     lines.push(stat_line(
         "Conn shed (HTTP/SSH)",
         &format!("{} / {}", m.http_connections_shed, m.ssh_connections_shed),
-        CRIT,
+        if m.http_connections_shed > 0 || m.ssh_connections_shed > 0 { CRIT } else { SUBTLE },
     ));
     lines.push(stat_line(
         "PROXYv2 rej (HTTP/SSH)",
         &format!("{} / {}", m.proxy_v2_rejected, m.ssh_proxy_v2_rejected),
-        CRIT,
+        if m.proxy_v2_rejected > 0 || m.ssh_proxy_v2_rejected > 0 { CRIT } else { SUBTLE },
     ));
     lines.push(stat_line(
         "TLS / Auth / Sanitizer",
         &format!("{} / {} / {}", m.tls_handshake_errors, m.ingest_auth_failed, m.ssh_sanitizer_blocked),
-        DEMO,
+        if m.tls_handshake_errors > 0 || m.ingest_auth_failed > 0 || m.ssh_sanitizer_blocked > 0 { WARN } else { SUBTLE },
     ));
-    lines.push(stat_line("Persist Dropped", &m.persist_dropped.to_string(), CRIT));
+    lines.push(stat_line(
+        "Persist Dropped",
+        &m.persist_dropped.to_string(),
+        if m.persist_dropped > 0 { CRIT } else { SUBTLE },
+    ));
     if let Some(check) = state.check_addr.as_deref() {
-        lines.push(stat_line("Check Listener", check, OK));
+        lines.push(stat_line("Check Listener", check, BRAND));
     }
 
     frame.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: true }).block(card_block("CANARIES & HEALTH", OK)),
+        Paragraph::new(lines).wrap(Wrap { trim: true }).block(double_block("CANARIES & HEALTH", SUBTLE)),
         area,
     );
+}
+
+fn section_title(title: &str) -> Line<'_> {
+    Line::from(vec![
+        Span::styled("// ", Style::default().fg(SUBTLE)),
+        Span::styled(title, Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
+    ])
 }
 
 fn compact_bar(val: u64, peak: u64, width: usize) -> String {
