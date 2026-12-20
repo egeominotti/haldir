@@ -8,6 +8,7 @@ use axum::body::Body;
 use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, HeaderName, Method, Request, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
+use axum::routing::get;
 use futures_util::Stream;
 use haldir_core::{CanonicalError, CanonicalPath, CoreEffect, Observation, normalize_path};
 use haldir_enforce::BanVerdict;
@@ -21,6 +22,7 @@ use crate::discovery_bait::finalize_inline_response;
 use crate::persist::{evaluate_and_apply, now_unix_ms};
 use crate::state::{HttpState, PeerInfo, RequestContext};
 use crate::tarpit_stream::serve_tarpit_node;
+use crate::vlm_traps::{handle_verify_get, handle_verify_post};
 
 const UPSTREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 const HOP_BY_HOP_HEADERS: [HeaderName; 8] = [
@@ -70,6 +72,10 @@ impl<S: Stream + Unpin> Stream for PermitBoundStream<S> {
 /// Builds the fail-open streaming inline reverse-proxy router with bulkhead isolation.
 pub(crate) fn build_inline_router(state: HttpState) -> Router {
     Router::new()
+        .route(
+            "/_internal/verify",
+            get(handle_verify_get).post(handle_verify_post),
+        )
         .fallback(handle_inline_proxy)
         .with_state(state)
 }

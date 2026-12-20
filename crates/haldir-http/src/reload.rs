@@ -6,6 +6,7 @@ use haldir_core::{CanaryEngine, CognitiveTarpit, DeploymentMode, HaldirConfig};
 
 use crate::standalone::register_standalone_env_canary;
 use crate::state::{HttpError, HttpState};
+use crate::waf_bridge::register_exploit_trap_aws_canaries;
 
 /// Summary of non-hot-reloadable HTTP/listener settings that changed during a reload.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -77,6 +78,9 @@ impl HttpReloadHandle {
             DeploymentMode::Standalone | DeploymentMode::ForwardAuth
         ) {
             let _ = register_standalone_env_canary(&mut canary_engine, &self.node_secret);
+        }
+        if new_policy.http.exploit_traps {
+            register_exploit_trap_aws_canaries(&mut canary_engine, &self.node_secret);
         }
 
         let new_tarpit = CognitiveTarpit::with_template(

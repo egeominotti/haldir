@@ -11,6 +11,8 @@ use crate::shell_parse::{
     deterministic_not_found, is_mutating_command, sanitize_ssh_text, split_command_chain,
 };
 
+const DEFAULT_USERNAME: &str = "deploy";
+const MAX_USERNAME_LEN: usize = 32;
 const MAX_HISTORY_ITEMS: usize = 16;
 const SAFE_PROMPT_FALLBACK: &str = "deploy@prod-app-01:~$ ";
 const SAFE_STDERR_FALLBACK: &str = "command output blocked by policy\n";
@@ -19,6 +21,7 @@ pub(crate) struct SessionShell {
     pub(crate) vfs: VirtualFs,
     pub(crate) cwd: String,
     pub(crate) pty_active: bool,
+    username: String,
     history: Vec<String>,
     pty_buf: PtyLineBuffer,
     turn_depth: u32,
@@ -30,19 +33,30 @@ impl SessionShell {
             vfs,
             cwd: "/home/deploy".to_owned(),
             pty_active: false,
+            username: DEFAULT_USERNAME.to_owned(),
             history: Vec::with_capacity(MAX_HISTORY_ITEMS),
             pty_buf: PtyLineBuffer::new(),
             turn_depth: 0,
         }
     }
 
+    pub(crate) fn set_username(&mut self, raw: &str) {
+        self.username = sanitize_username(raw);
+        self.cwd = self.home_dir().to_owned();
+    }
+
+    fn home_dir(&self) -> &'static str {
+        if self.username == "root" { "/root" } else { "/home/deploy" }
+    }
+
     pub(crate) fn prompt(&self, allowed_origin: &str) -> SafeDeceptionPayload {
-        let display_cwd = if self.cwd == "/home/deploy" {
-            "~".to_owned()
+        let display_cwd = if self.cwd == self.home_dir() {
+            "~"
         } else {
-            self.cwd.clone()
+            self.cwd.as_str()
         };
-        let raw = format!("deploy@prod-app-01:{display_cwd}$ ");
+        let sigil = if self.username == "root" { '#' } else { '$' };
+        let raw = format!("{}@prod-app-01:{display_cwd}{sigil} ", self.username);
         sanitize_ssh_text(&raw, allowed_origin, SAFE_PROMPT_FALLBACK)
     }
 
@@ -109,6 +123,12 @@ impl SessionShell {
             }
             let segment = seg.trim();
             if segment.is_empty() {
+                continue;
+            }
+            if let Some(raw_out) = self.execute_persona_builtin(segment) {
+                let safe_out = sanitize_ssh_text(&raw_out, allowed_origin, "");
+                stdout.push_str(safe_out.as_str());
+                exit_code = 0;
                 continue;
             }
             let mutates = is_mutating_command(segment);
@@ -214,4 +234,56 @@ impl SessionShell {
             }
         }
     }
+
+    fn execute_persona_builtin(&mut self, segment: &str) -> Option<String> {
+        if segment.contains('|') || segment.contains('>') {
+            return None;
+        }
+        let mut parts = segment.split_whitespace();
+        let cmd = parts.next()?;
+        let arg1 = parts.next();
+        let arg2 = parts.next();
+        match cmd {
+            "whoami" => Some(format!("{}\n", self.username)),
+            "id" => Some(self.render_id(arg1)),
+            "env" => Some(format!(
+                "USER={u}\nLOGNAME={u}\nHOME={home}\nPWD={cwd}\nSHELL=/bin/bash\n\
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nLANG=C.UTF-8\n",
+                u = self.username,
+                home = self.home_dir(),
+                cwd = self.cwd,
+            )),
+            "cd" if self.username == "root"
+                && arg2.is_none()
+                && matches!(arg1, None | Some("~")) =>
+            {
+                self.cwd = "/root".to_owned();
+                Some(String::new())
+            }
+            _ => None,
+        }
+    }
+
+    fn render_id(&self, arg: Option<&str>) -> String {
+        match (arg, self.username == "root") {
+            (Some("-u"), true) => "0\n".to_owned(),
+            (Some("-u"), false) => "1000\n".to_owned(),
+            (Some("-un"), _) => format!("{}\n", self.username),
+            (_, true) => "uid=0(root) gid=0(root) groups=0(root)\n".to_owned(),
+            (_, false) => format!(
+                "uid=1000({u}) gid=1000({u}) groups=1000({u}),27(sudo)\n",
+                u = self.username
+            ),
+        }
+    }
+}
+
+fn sanitize_username(raw: &str) -> String {
+    let valid = !raw.is_empty()
+        && raw.len() <= MAX_USERNAME_LEN
+        && !matches!(raw, "." | "..")
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if valid { raw.to_owned() } else { DEFAULT_USERNAME.to_owned() }
 }

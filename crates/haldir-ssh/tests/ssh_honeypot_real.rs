@@ -600,3 +600,133 @@ async fn test_real_ssh_slow_banner_tarpit_bulkhead() {
 
     harness.stop().await;
 }
+
+#[tokio::test]
+async fn test_real_ssh_username_persona_root_and_custom_user() {
+    let mut cfg = SshServerConfig::new(test_policy(PathBuf::from("unused")));
+    cfg.policy.ssh.reject_first_n_auth_attempts = 0;
+    cfg.auth_rejection_delay = Duration::from_millis(10);
+    let harness = TestHarness::start(cfg, vec![]);
+    let kex_cfg = client_config_with_kex(&[kex::MLKEM768X25519_SHA256]);
+
+    // 1. Logging in as root yields uid=0(root), /root home, and `# ` prompt.
+    let (h_root, _) = TestClient::new();
+    let mut root_sess = client::connect(kex_cfg.clone(), harness.addr, h_root)
+        .await
+        .expect("connect root");
+    assert!(
+        root_sess
+            .authenticate_password("root", "toor")
+            .await
+            .expect("auth root")
+            .success()
+    );
+    let (who_root, _, code_who) = exec_command(&mut root_sess, "whoami").await;
+    assert_eq!(code_who, Some(0));
+    assert_eq!(who_root, "root\n");
+    let (id_root, _, code_id) = exec_command(&mut root_sess, "id").await;
+    assert_eq!(code_id, Some(0));
+    assert_eq!(id_root, "uid=0(root) gid=0(root) groups=0(root)\n");
+    let (pwd_root, _, code_pwd) = exec_command(&mut root_sess, "pwd").await;
+    assert_eq!(code_pwd, Some(0));
+    assert_eq!(pwd_root, "/root\n");
+
+    let mut root_pty = root_sess.channel_open_session().await.expect("open root pty");
+    root_pty
+        .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
+        .await
+        .expect("root pty req");
+    root_pty.request_shell(true).await.expect("root shell req");
+    root_pty.data(&b"exit\r"[..]).await.expect("root exit");
+    let mut root_pty_out = Vec::new();
+    while let Some(msg) = root_pty.wait().await {
+        match msg {
+            ChannelMsg::Data { data } => root_pty_out.extend_from_slice(&data),
+            ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    let root_pty_text = String::from_utf8_lossy(&root_pty_out);
+    assert!(
+        root_pty_text.contains("root@prod-app-01:~# "),
+        "expected root prompt, got: {root_pty_text:?}"
+    );
+    let _ = root_sess
+        .disconnect(Disconnect::ByApplication, "", "")
+        .await;
+
+    // 2. Logging in as a custom valid user mirrors that username in prompt, whoami, and id.
+    let (h_custom, _) = TestClient::new();
+    let mut custom_sess = client::connect(kex_cfg.clone(), harness.addr, h_custom)
+        .await
+        .expect("connect custom");
+    assert!(
+        custom_sess
+            .authenticate_password("ops-admin.1", "secret")
+            .await
+            .expect("auth custom")
+            .success()
+    );
+    let (who_custom, _, _) = exec_command(&mut custom_sess, "whoami").await;
+    assert_eq!(who_custom, "ops-admin.1\n");
+    let (id_custom, _, _) = exec_command(&mut custom_sess, "id").await;
+    assert_eq!(
+        id_custom,
+        "uid=1000(ops-admin.1) gid=1000(ops-admin.1) groups=1000(ops-admin.1),27(sudo)\n"
+    );
+
+    let mut custom_pty = custom_sess
+        .channel_open_session()
+        .await
+        .expect("open custom pty");
+    custom_pty
+        .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
+        .await
+        .expect("custom pty req");
+    custom_pty
+        .request_shell(true)
+        .await
+        .expect("custom shell req");
+    custom_pty.data(&b"exit\r"[..]).await.expect("custom exit");
+    let mut custom_pty_out = Vec::new();
+    while let Some(msg) = custom_pty.wait().await {
+        match msg {
+            ChannelMsg::Data { data } => custom_pty_out.extend_from_slice(&data),
+            ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    let custom_pty_text = String::from_utf8_lossy(&custom_pty_out);
+    assert!(
+        custom_pty_text.contains("ops-admin.1@prod-app-01:~$ "),
+        "expected custom user prompt, got: {custom_pty_text:?}"
+    );
+    let _ = custom_sess
+        .disconnect(Disconnect::ByApplication, "", "")
+        .await;
+
+    // 3. Invalid characters in SSH username safely fall back to "deploy".
+    let (h_bad, _) = TestClient::new();
+    let mut bad_sess = client::connect(kex_cfg, harness.addr, h_bad)
+        .await
+        .expect("connect bad user");
+    assert!(
+        bad_sess
+            .authenticate_password("root; id", "pw")
+            .await
+            .expect("auth bad user")
+            .success()
+    );
+    let (who_bad, _, _) = exec_command(&mut bad_sess, "whoami").await;
+    assert_eq!(who_bad, "deploy\n");
+    let (id_bad, _, _) = exec_command(&mut bad_sess, "id").await;
+    assert_eq!(
+        id_bad,
+        "uid=1000(deploy) gid=1000(deploy) groups=1000(deploy),27(sudo)\n"
+    );
+    let _ = bad_sess
+        .disconnect(Disconnect::ByApplication, "", "")
+        .await;
+
+    harness.stop().await;
+}

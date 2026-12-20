@@ -123,21 +123,40 @@ fn update_len_prefixed_ascii_lower(hasher: &mut blake3::Hasher, s: &str) {
     }
 }
 
-fn is_body_framing_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("content-length")
-        || name.eq_ignore_ascii_case("content-type")
-        || name.eq_ignore_ascii_case("transfer-encoding")
-        || name.eq_ignore_ascii_case("expect")
-        || name.eq_ignore_ascii_case("content-encoding")
+const IGNORED_FINGERPRINT_HEADERS: [&str; 16] = [
+    "content-length",
+    "content-type",
+    "transfer-encoding",
+    "expect",
+    "content-encoding",
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+    "x-forwarded-uri",
+    "x-forwarded-method",
+    "x-forwarded-prefix",
+    "x-original-uri",
+    "x-original-url",
+    "x-original-method",
+    "x-real-ip",
+    "forwarded",
+];
+
+fn is_ignored_fingerprint_header(name: &str) -> bool {
+    IGNORED_FINGERPRINT_HEADERS
+        .iter()
+        .any(|ignored| name.eq_ignore_ascii_case(ignored))
 }
 
 /// Computes a deterministic 128-bit HTTP client fingerprint sensitive to
 /// header name ordering (case-insensitive), User-Agent, and optional JA4 value.
 ///
-/// The HTTP `method` parameter and per-request body-framing headers (`Content-Length`,
-/// `Content-Type`, `Transfer-Encoding`, `Expect`, `Content-Encoding`) are intentionally
-/// ignored so clients cannot evade NAT-safe session tracking by switching from `GET` to
-/// a body-bearing `POST`.
+/// The HTTP `method` parameter, per-request body-framing headers (`Content-Length`,
+/// `Content-Type`, `Transfer-Encoding`, `Expect`, `Content-Encoding`), and reverse-proxy
+/// forwarding metadata (`X-Forwarded-*`, `X-Original-*`, `X-Real-IP`, `Forwarded`) are
+/// intentionally ignored so clients cannot evade NAT-safe session tracking by switching
+/// from `GET` to a body-bearing `POST` and hybrid `auth_request` + inline deployments
+/// compute identical session fingerprints across hops.
 pub fn compute_http_fingerprint(
     _method: &str,
     header_names: &[&str],
@@ -149,13 +168,13 @@ pub fn compute_http_fingerprint(
 
     let filtered_count = header_names
         .iter()
-        .filter(|name| !is_body_framing_header(name))
+        .filter(|name| !is_ignored_fingerprint_header(name))
         .count();
     hasher.update(&(filtered_count as u64).to_le_bytes());
     for name in header_names
         .iter()
         .copied()
-        .filter(|name| !is_body_framing_header(name))
+        .filter(|name| !is_ignored_fingerprint_header(name))
     {
         update_len_prefixed_ascii_lower(&mut hasher, name);
     }

@@ -17,6 +17,7 @@ use crate::reload::HttpReloadHandle;
 use crate::standalone::{build_standalone_router, register_standalone_env_canary};
 use crate::state::{HttpDeps, HttpError, HttpServerConfig, HttpState, parse_inline_upstream_url};
 use crate::tls::load_tls_acceptor;
+use crate::waf_bridge::register_exploit_trap_aws_canaries;
 
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -93,12 +94,18 @@ impl HaldirHttpServer {
             None => (None, None),
         };
 
-        let canary_engine = if matches!(
+        let register_env = matches!(
             cfg.policy.mode,
             DeploymentMode::Standalone | DeploymentMode::ForwardAuth
-        ) {
+        );
+        let canary_engine = if register_env || cfg.policy.http.exploit_traps {
             let mut cloned = (*deps.canary_engine).clone();
-            let _ = register_standalone_env_canary(&mut cloned, &deps.node_secret);
+            if register_env {
+                let _ = register_standalone_env_canary(&mut cloned, &deps.node_secret);
+            }
+            if cfg.policy.http.exploit_traps {
+                register_exploit_trap_aws_canaries(&mut cloned, &deps.node_secret);
+            }
             Arc::new(cloned)
         } else {
             deps.canary_engine

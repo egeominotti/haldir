@@ -245,11 +245,55 @@ fn test_resolve_client_ip_ignores_spoofed_xff_from_untrusted_peer() {
         Some("bot/1"),
         Some("ja4a"),
     );
+    let fp_proxy_auth_request = compute_http_fingerprint(
+        "GET",
+        &[
+            "Host",
+            "X-Original-URI",
+            "X-Original-URL",
+            "X-Original-Method",
+            "X-Forwarded-Uri",
+            "X-Forwarded-Method",
+            "X-Forwarded-Host",
+            "X-Forwarded-Proto",
+            "X-Forwarded-Prefix",
+            "X-Forwarded-For",
+            "X-Real-IP",
+            "Forwarded",
+            "User-Agent",
+        ],
+        Some("bot/1"),
+        Some("ja4a"),
+    );
+    let fp_proxy_lower = compute_http_fingerprint(
+        "GET",
+        &[
+            "host",
+            "x-original-uri",
+            "x-forwarded-uri",
+            "x-forwarded-method",
+            "x-forwarded-host",
+            "x-forwarded-for",
+            "x-real-ip",
+            "user-agent",
+        ],
+        Some("bot/1"),
+        Some("ja4a"),
+    );
+    let fp_extra_client_hdr = compute_http_fingerprint(
+        "GET",
+        &["Host", "Accept-Language", "User-Agent"],
+        Some("bot/1"),
+        Some("ja4a"),
+    );
     assert_eq!(fp_a, fp_a_repeat);
     assert_eq!(fp_a, fp_post);
     assert_eq!(fp_a, fp_post_json);
+    assert_eq!(fp_a, fp_proxy_auth_request);
+    assert_eq!(fp_a, fp_proxy_lower);
     assert_eq!(fp_long_header, fp_long_header_lower);
     assert_ne!(fp_a, fp_b);
+    assert_ne!(fp_a, fp_extra_client_hdr);
     assert_ne!(fp_a, fp_diff_ua);
     assert_ne!(fp_a, fp_diff_ja4);
 

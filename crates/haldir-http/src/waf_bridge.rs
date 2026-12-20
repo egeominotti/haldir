@@ -7,9 +7,9 @@ use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, REFERER, USER_AGEN
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use haldir_core::{
-    ActorClass, ActorKey, AuditRecord, CanaryKind, CanaryMatch, ContainmentState,
-    DEFAULT_HTTP_BEARER_SCOPE, EnforcementAction, EnforcementCommand, Observation, canonical_ip,
-    detect_high_confidence_exploit, render_exploit_decoy,
+    ActorClass, ActorKey, AuditRecord, CanaryEngine, CanaryKind, CanaryMatch, ContainmentState,
+    DEFAULT_HTTP_BEARER_SCOPE, EnforcementAction, EnforcementCommand, ExploitTrapKind, Observation,
+    canonical_ip, detect_high_confidence_exploit, render_exploit_decoy,
 };
 use haldir_enforce::{HEADER_SIGNATURE_256, verify_hmac_sha256_header};
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,14 @@ use crate::state::{HttpState, RequestContext};
 
 const MAX_WAF_ALERT_BODY_BYTES: usize = 64 * 1024;
 const MAX_AUDIT_URI_BYTES: usize = 128;
+const EXPLOIT_TRAP_KINDS: [ExploitTrapKind; 6] = [
+    ExploitTrapKind::SsrfCloudMetadata,
+    ExploitTrapKind::Log4ShellJndi,
+    ExploitTrapKind::Shellshock,
+    ExploitTrapKind::PhpWrapper,
+    ExploitTrapKind::StructuralSqli,
+    ExploitTrapKind::CommandInjectionGadget,
+];
 static TRAP_HEADERS: [HeaderName; 6] = [
     USER_AGENT,
     REFERER,
@@ -134,6 +142,23 @@ pub(crate) async fn handle_waf_alert(
     }
     metrics::counter!("haldir_waf_bridge_alerts_total", "source" => normalize_waf_source(source), "action" => action_label).increment(1);
     (StatusCode::ACCEPTED, Json(WafAlertResponse { status: status_label, action: action_label, client_ip: ip.to_string() })).into_response()
+}
+
+/// Registers deterministic AWS `AKIA` keypairs for every exploit-trap class in `engine`
+/// when not already registered (preserving prior revocations loaded from SQLite), so
+/// cross-IP AWS SigV4 replays of harvested decoy keys trip `CanaryKind::AwsAccessKey`.
+pub(crate) fn register_exploit_trap_aws_canaries(
+    engine: &mut CanaryEngine,
+    node_secret: &[u8; 32],
+) {
+    for kind in EXPLOIT_TRAP_KINDS {
+        let aws_id = deterministic_canary_id(node_secret, "exploit-trap-aws", kind.as_str());
+        if !engine.has_canary(aws_id) {
+            let mut aws = engine.mint_aws_keypair(aws_id);
+            aws.created_at_ms = now_unix_ms();
+            engine.register_static(aws);
+        }
+    }
 }
 
 /// Evaluates opt-in high-confidence exploit traps for non-allowlisted inline proxy traffic.

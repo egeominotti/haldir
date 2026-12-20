@@ -100,18 +100,19 @@ impl Handler for HaldirSshHandler {
         Ok(self.reject_with_methods())
     }
 
-    async fn auth_password(&mut self, _user: &str, _password: &str) -> Result<Auth, Self::Error> {
+    async fn auth_password(&mut self, user: &str, _password: &str) -> Result<Auth, Self::Error> {
         let attempt = record_auth_attempt(&self.state, &self.actor_key);
         if attempt <= self.state.policy.ssh.reject_first_n_auth_attempts {
             return Ok(self.reject_with_methods());
         }
+        self.shell.set_username(user);
         self.ensure_vfs_loaded().await;
         Ok(Auth::Accept)
     }
 
     async fn auth_publickey(
         &mut self,
-        _user: &str,
+        user: &str,
         key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
         let fingerprint = key.public_key.fingerprint(HashAlg::Sha256).to_string();
@@ -123,6 +124,7 @@ impl Handler for HaldirSshHandler {
                 Some(canary_match),
             )
             .await;
+            self.shell.set_username(user);
             self.ensure_vfs_loaded().await;
             return Ok(Auth::Accept);
         }
@@ -131,6 +133,7 @@ impl Handler for HaldirSshHandler {
         if attempt <= self.state.policy.ssh.reject_first_n_auth_attempts {
             return Ok(self.reject_with_methods());
         }
+        self.shell.set_username(user);
         self.ensure_vfs_loaded().await;
         Ok(Auth::Accept)
     }
