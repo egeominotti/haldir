@@ -1,0 +1,22 @@
+---
+// Benchmarks page: requests per second on the three hot paths. Height is throughput.
+import IsoScene from '../IsoScene.astro';
+
+const PATHS = [
+  { name: 'check 288k/s', rate: 288, tone: 'ok' },
+  { name: 'inline 102k/s', rate: 102.2, tone: 'ink' },
+  { name: 'tarpit full 99.8k/s', rate: 99.8, tone: 'warn' },
+];
+---
+
+<figure class="iso-figure">
+  <IsoScene
+    id="throughput"
+    label="Isometric bar chart of throughput. The check endpoint serves 288 thousand requests per second. The inline proxy serves 102 thousand on clean traffic and 99.8 thousand with the tarpit fully saturated."
+    blocks={PATHS.map((p, i) => ({ at: [i * 1.9, 0], size: [1, 1], h: (p.rate / 288) * 3.6, tone: p.tone }))}
+    captions={PATHS.map((p, i) => ({ at: [i * 1.9, 1], dx: -8, dy: 8, anchor: 'end', lines: [{ text: p.name, tone: p.tone }] }))}
+  />
+  <figcaption>
+    Requests per second. With every tarpit slot taken, clean traffic through the inline proxy slows by about 2%.
+  </figcaption>
+</figure>

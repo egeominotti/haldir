@@ -694,6 +694,16 @@ h1.hx-title {
   line-height: 1.55;
 }
 
+/* A wide table scrolls sideways. A green rule on the edge says there is more that way;
+   the cover layers travel with the content and hide the rule once that end is reached. */
+.sl-markdown-content table:not(:where(.not-content *)) {
+  background:
+    linear-gradient(var(--haldir-bg), var(--haldir-bg)) left / 2px 100% no-repeat local,
+    linear-gradient(var(--haldir-bg), var(--haldir-bg)) right / 2px 100% no-repeat local,
+    linear-gradient(var(--haldir-brand), var(--haldir-brand)) left / 2px 100% no-repeat scroll,
+    linear-gradient(var(--haldir-brand), var(--haldir-brand)) right / 2px 100% no-repeat scroll;
+}
+
 .sl-markdown-content :is(th, td):not(:where(.not-content *)) {
   padding: 0.5rem 0.8rem;
   border: 1px solid var(--haldir-line);
@@ -721,9 +731,11 @@ h1.hx-title {
    ============================================================================ */
 .starlight-aside {
   --hx-aside-rgb: var(--haldir-ink-rgb);
-  display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
+  /* The tag sits beside the text while there is room; a long title takes its own line. */
+  display: flex;
+  flex-wrap: wrap;
   column-gap: 1.5ch;
+  row-gap: 0.35rem;
   align-items: baseline;
   padding: 0.75rem 1rem;
   border: 1px solid rgb(var(--hx-aside-rgb) / 0.32);
@@ -746,7 +758,10 @@ h1.hx-title {
 }
 
 .starlight-aside__title {
-  gap: 0;
+  /* Block, not Starlight's flex row: the brackets stay inline when a long title wraps. */
+  display: block;
+  flex: 0 0 auto;
+  max-width: 100%;
   font-family: var(--sl-font-mono);
   font-size: 0.8125rem;
   font-weight: 700;
@@ -768,16 +783,11 @@ h1.hx-title {
 }
 
 .starlight-aside__content {
+  flex: 1 1 24rem;
+  min-width: 0;
   margin-top: 0 !important;
   font-size: 0.875rem;
   line-height: 1.65;
-}
-
-@media (max-width: 30em) {
-  .starlight-aside {
-    grid-template-columns: minmax(0, 1fr);
-    row-gap: 0.35rem;
-  }
 }
 
 /* ============================================================================

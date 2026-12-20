@@ -1,11 +1,13 @@
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
+import tableCodeBreaks from './src/plugins/table-code-breaks.mjs';
 
 export default defineConfig({
   site: 'https://egeominotti.github.io',
   base: '/haldir',
   trailingSlash: 'always',
   integrations: [
+    tableCodeBreaks(),
     starlight({
       title: 'HALDIR',
       description: 'Self-hosted Rust active-deception proxy that traps AI agents in an endless zero-LLM maze with 0.00% false positives.',

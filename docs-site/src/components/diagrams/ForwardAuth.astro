@@ -1,0 +1,44 @@
+---
+// Proxies page and landing: the forward-auth round trip behind every request.
+import IsoScene from '../IsoScene.astro';
+import { visibleStop } from '../../scripts/iso.js';
+
+const { id = 'fwdauth' } = Astro.props;
+const PROXY = { at: [3.6, -1.2], size: [2.4, 2.4], h: 0.6 };
+const HALDIR = { at: [3.9, 3.4], size: [1.8, 1.8], h: 0.9 };
+const OUT = { size: [2, 1.7], h: 0.7 };
+const stop = visibleStop(8.4, OUT.h);
+---
+
+<figure class="iso-figure">
+  <IsoScene
+    id={id}
+    label="Isometric diagram. A client request reaches your proxy. The proxy asks Haldir on port 9091 and reads the verdict from Haldir's own response header. It then forwards the request to your app or streams the maze."
+    blocks={[
+      { at: [0, -0.8], size: [1.6, 1.6], h: 0.7, tone: 'ink' },
+      { ...PROXY, tone: 'ink' },
+      { ...HALDIR, tone: 'ok' },
+      { ...OUT, at: [8.4, -2.9], tone: 'ok' },
+      { ...OUT, at: [8.4, 0.3], tone: 'warn' },
+    ]}
+    routes={[
+      { points: [[1.6, 0], [visibleStop(PROXY.at[0], PROXY.h), 0]], tone: 'ink' },
+      // Round trip: the check goes out, the verdict comes back.
+      { points: [[4.4, 1.2], [4.4, visibleStop(HALDIR.at[1], HALDIR.h)]], tone: 'ink' },
+      { points: [[5.2, 3.4], [5.2, 1.34]], tone: 'ok' },
+      { points: [[6, -0.6], [7.2, -0.6], [7.2, -2.05], [stop, -2.05]], tone: 'ok' },
+      { points: [[6, 0.6], [7.2, 0.6], [7.2, 1.15], [stop, 1.15]], tone: 'warn' },
+    ]}
+    captions={[
+      { at: [0, 0, 0.7], dx: -10, dy: -6, anchor: 'end', lines: [{ text: 'CLIENT' }] },
+      { at: [3.6, -1.2, 0.6], dx: -10, dy: -12, lines: [{ text: 'YOUR PROXY' }] },
+      { at: [5.95, 4.3], dx: 6, dy: 16, lines: [{ text: 'HALDIR :9091', tone: 'ok' }, { text: 'check, then verdict', tone: 'muted', sub: true }] },
+      { at: [8.4, -2.9, 0.7], dx: -10, dy: -12, lines: [{ text: 'YOUR APP', tone: 'ok' }] },
+      { at: [10.65, 1.15], dx: 6, dy: 14, lines: [{ text: 'MAZE', tone: 'warn' }] },
+    ]}
+  />
+  <figcaption>
+    The proxy trusts only the header Haldir sends back. A header the client sets itself never reaches the routing
+    decision.
+  </figcaption>
+</figure>

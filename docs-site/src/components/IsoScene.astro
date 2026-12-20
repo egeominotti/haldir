@@ -33,8 +33,10 @@ interface Caption {
 interface Props {
   /** Prefix for the arrowhead ids; must be unique on the page. */
   id: string;
-  /** Text alternative: say what the diagram shows. */
-  label: string;
+  /** Text alternative: say what the diagram shows. Omit only with `decorative`. */
+  label?: string;
+  /** Ornament that repeats nearby text: hidden from assistive technology. */
+  decorative?: boolean;
   blocks: Block[];
   routes?: Route[];
   captions?: Caption[];
@@ -48,6 +50,7 @@ interface Props {
 const {
   id,
   label,
+  decorative = false,
   blocks,
   routes = [],
   captions = [],
@@ -116,7 +119,7 @@ const usedTones = [...new Set(routes.map((r) => r.tone))];
 const edge = (tone: Tone) => ({ stroke: TONES[tone].stroke, 'stroke-width': 1.5, 'stroke-linejoin': 'round' as const });
 ---
 
-<svg class:list={['iso-scene', className]} viewBox={box} fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label={label} style={`--iso-w: ${boxWidth}`}>
+<svg class:list={['iso-scene', className]} viewBox={box} fill="none" xmlns="http://www.w3.org/2000/svg" {...(decorative ? { 'aria-hidden': 'true' } : { role: 'img', 'aria-label': label })} style={`--iso-w: ${boxWidth}`}>
   <defs>
     {
       usedTones.map((tone) => (

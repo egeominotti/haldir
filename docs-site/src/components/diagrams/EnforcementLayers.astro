@@ -1,0 +1,30 @@
+---
+// WAF and sinks page: where a ban is enforced, from the network card up.
+import IsoScene from '../IsoScene.astro';
+
+const LAYERS = [
+  { name: 'XDP', sub: 'kernel, at the NIC', tone: 'crit' },
+  { name: 'nftables / pf', sub: 'OS firewall', tone: 'crit' },
+  { name: 'PROXY + HALDIR', sub: 'tarpit or drop', tone: 'warn' },
+  { name: 'YOUR APP', sub: 'never sees it', tone: 'ok' },
+];
+const SIDE = 2.8;
+const slab = (i: number) => ({ at: [0, 0], size: [SIDE, SIDE], h: 0.35, z: i * 1.5 });
+---
+
+<figure class="iso-figure">
+  <IsoScene
+    id="layers"
+    label="Isometric stack of four layers a packet passes through: XDP in the kernel, the OS firewall, your proxy with Haldir, and your app on top. A dropped client is stopped at the lowest layer you enabled."
+    blocks={LAYERS.map((layer, i) => ({ ...slab(i), tone: layer.tone }))}
+    routes={[{ points: [[SIDE / 2, SIDE + 2.6], [SIDE / 2, SIDE + 0.14]], tone: 'ink' }]}
+    captions={[
+      { at: [SIDE / 2, SIDE + 2.6], dx: -10, dy: 6, anchor: 'end', lines: [{ text: 'PACKET' }] },
+      ...LAYERS.map((layer, i) => ({ at: [SIDE, 0, slab(i).z + 0.35], dx: 16, dy: 6, lines: [{ text: layer.name, tone: layer.tone }, { text: layer.sub, tone: 'muted', sub: true }] })),
+    ]}
+  />
+  <figcaption>
+    A drop lands as low as you enable it: kernel XDP first, then the OS firewall. Tarpits stay at the proxy.
+    Allowlists win at every layer.
+  </figcaption>
+</figure>

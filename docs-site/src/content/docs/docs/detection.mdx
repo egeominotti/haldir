@@ -4,6 +4,8 @@ description: Signal model, deterministic zero-LLM vertical mazes, anti-filter di
 ---
 
 import { Aside } from '@astrojs/starlight/components';
+import BaitSurfaces from '../../../components/diagrams/BaitSurfaces.astro';
+import MazeGraph from '../../../components/diagrams/MazeGraph.astro';
 import SignalModel from '../../../components/diagrams/SignalModel.astro';
 
 ## Signal Model
@@ -28,6 +30,8 @@ Haldir classifies actors by verifiable canary interaction rather than fragile be
 
 Deterministic `blake3` + `ChaCha8Rng` infinite HTML/JSON graph (`0` LLM calls, bounded `tarpit_permits` and `tarpit_max_body_bytes`).
 
+<MazeGraph />
+
 | `http.maze_template` | Rendered Paths | Deception Persona (HTML & JSON) |
 | --- | --- | --- |
 | `enterprise` | Dynamic safe prefix / `/api/v2/*` | Internal service shards, compliance tables, pagination checksums |
@@ -48,6 +52,8 @@ tarpit_max_body_bytes = 32768
 ## Anti-Filter Discovery Bait
 
 Enable `http.inject_web_canaries = true` to serve semantic audit traps across seven surfaces (skipped for `allowlist_cidrs`).
+
+<BaitSurfaces />
 
 | Surface | Bait Mechanism | Target |
 | --- | --- | --- |

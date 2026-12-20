@@ -1,0 +1,32 @@
+---
+// Quickstart page: what the systemd install leaves on the host.
+import IsoScene from '../IsoScene.astro';
+import { visibleStop } from '../../scripts/iso.js';
+
+const STEP = { size: [1.6, 1.6], h: 0.7 };
+const DAEMON = { at: [7.2, -1.3], size: [2.6, 2.6], h: 0.5 };
+---
+
+<figure class="iso-figure">
+  <IsoScene
+    id="install"
+    label="Isometric diagram of the install path. The installer verifies and installs the haldir binary, writes the config, keys and SQLite database, then sets up the haldir systemd service."
+    blocks={[
+      { ...STEP, at: [0, -0.8], tone: 'ink' },
+      { ...STEP, at: [3.6, -0.8], tone: 'ink' },
+      { ...DAEMON, tone: 'ink' },
+      { at: [7.8, -0.7], size: [1.4, 1.4], h: 0.8, z: DAEMON.h, tone: 'ok' },
+    ]}
+    routes={[
+      { points: [[1.6, 0], [visibleStop(3.6, STEP.h), 0]], tone: 'ink' },
+      { points: [[5.2, 0], [visibleStop(DAEMON.at[0], DAEMON.h), 0]], tone: 'ok' },
+    ]}
+    captions={[
+      { at: [0, -0.8, 0.7], dx: -10, dy: -30, lines: [{ text: 'install.sh' }, { text: 'SHA-256 verified', tone: 'muted', sub: true }] },
+      { at: [3.6, -0.8, 0.7], dx: -10, dy: -30, lines: [{ text: 'config + keys' }, { text: '/etc/haldir', tone: 'muted', sub: true }] },
+      // Under the row, where the floor is free: keeps the scene narrow enough for phones.
+      { at: [7.2, 1.3], dx: -10, dy: 20, anchor: 'end', lines: [{ text: 'haldir.service', tone: 'ok' }, { text: 'non-root, hardened', tone: 'muted', sub: true }] },
+    ]}
+  />
+  <figcaption>What <code>--systemd</code> leaves on the host: the verified binary, a config with fresh keys, and a hardened service.</figcaption>
+</figure>

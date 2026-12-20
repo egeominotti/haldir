@@ -1,6 +1,8 @@
 ---
 import AttackSimulator from './AttackSimulator.astro';
 import TopTuiSimulator from './TopTuiSimulator.astro';
+import CardGlyph from './diagrams/CardGlyph.astro';
+import ForwardAuth from './diagrams/ForwardAuth.astro';
 import TrafficFlow from './diagrams/TrafficFlow.astro';
 
 const rawBase = import.meta.env.BASE_URL;
@@ -337,11 +339,7 @@ backend haldir_tarpit
       <div class="hm-cards-3">
         <article class="hm-card">
           <div class="hm-card-head">
-            <span class="hm-card-icon" aria-hidden="true">
-              <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-                <path d="M2.5 2.5h11v11h-11v-11ZM6 2.5V8h4.5M10.5 5.5v5h-5V13.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="square" stroke-linejoin="miter" />
-              </svg>
-            </span>
+            <CardGlyph kind="maze" />
             <h3>Zero-LLM Mazes</h3>
           </div>
           <p>5 deterministic fake site templates. Pick one to preview:</p>
@@ -369,11 +367,7 @@ backend haldir_tarpit
 
         <article class="hm-card">
           <div class="hm-card-head">
-            <span class="hm-card-icon" aria-hidden="true">
-              <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-                <path d="M8 2.2 13.8 5.2 8 8.2 2.2 5.2 8 2.2ZM2.2 8.2 8 11.2l5.8-3M2.2 11.2 8 14.2l5.8-3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-              </svg>
-            </span>
+            <CardGlyph kind="proxy" />
             <h3>Reverse Proxy &amp; WAF</h3>
           </div>
           <p>Plugs into Nginx, Caddy, Traefik, Envoy, HAProxy, Kubernetes, Coraza, ModSecurity, and Cloudflare.</p>
@@ -381,12 +375,7 @@ backend haldir_tarpit
 
         <article class="hm-card">
           <div class="hm-card-head">
-            <span class="hm-card-icon" aria-hidden="true">
-              <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-                <path d="M8 1.8 13.2 4v3.8c0 3.2-2.2 5.4-5.2 6.4-3-1-5.2-3.2-5.2-6.4V4L8 1.8Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
-                <path d="M5.6 8.1 7.2 9.7 10.6 6.3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-              </svg>
-            </span>
+            <CardGlyph kind="defaults" />
             <h3>Production Defaults</h3>
           </div>
           <p>Fail-open on overload, zero-downtime SIGHUP reload, single static binary.</p>
@@ -416,6 +405,11 @@ backend haldir_tarpit
         </div>
       </div>
 
+      <div class="hm-proxy-body">
+        <div class="hm-proxy-scene">
+          <ForwardAuth id="home-fwdauth" />
+        </div>
+        <div class="hm-proxy-code">
       <div class="hm-proxy-tabs" role="tablist" aria-label="Reverse proxy configurations">
         {PROXIES.map((px, idx) => (
           <button
@@ -455,6 +449,8 @@ backend haldir_tarpit
           </div>
         </div>
       ))}
+        </div>
+      </div>
     </div>
   </section>
 

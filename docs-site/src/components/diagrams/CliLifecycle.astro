@@ -1,0 +1,41 @@
+---
+// CLI page: three commands bring the daemon up, the rest talk to it while it runs.
+import IsoScene from '../IsoScene.astro';
+import { visibleStop } from '../../scripts/iso.js';
+
+const STEP = { size: [1.4, 1.4], h: 0.6 };
+const DAEMON = { at: [5.2, -1.5], size: [4.2, 3], h: 0.5 };
+const TOOLS = [
+  { name: 'top', c: 5.9 },
+  { name: 'report', c: 7.3 },
+  { name: 'bans', c: 8.7 },
+];
+---
+
+<figure class="iso-figure">
+  <IsoScene
+    id="cli"
+    label="Isometric diagram of the CLI. init, validate-config and run bring the daemon up in that order. top, report and bans then read from or act on the running daemon."
+    blocks={[
+      { ...STEP, at: [-0.4, -0.7], tone: 'ink' },
+      { ...STEP, at: [2.4, -0.7], tone: 'ink' },
+      { ...DAEMON, tone: 'ink' },
+      { at: [6.6, -0.7], size: [1.4, 1.4], h: 0.8, z: DAEMON.h, tone: 'ok' },
+      ...TOOLS.map((tool) => ({ at: [tool.c - 0.55, 3.6], size: [1.1, 1.1], h: 0.5, tone: 'ink' })),
+    ]}
+    routes={[
+      { points: [[1, 0], [visibleStop(2.4, STEP.h), 0]], tone: 'ink' },
+      { points: [[3.8, 0], [visibleStop(DAEMON.at[0], DAEMON.h), 0]], tone: 'ok' },
+      ...TOOLS.map((tool) => ({ points: [[tool.c, 3.6], [tool.c, 1.64]], tone: 'ink' })),
+    ]}
+    captions={[
+      { at: [-0.4, -0.7, 0.6], dx: -10, dy: -12, lines: [{ text: 'init' }] },
+      { at: [2.4, -0.7, 0.6], dx: -10, dy: -12, lines: [{ text: 'validate-config' }] },
+      { at: [5.2, -1.5, 0.5], dx: -10, dy: -12, lines: [{ text: 'run', tone: 'ok' }] },
+      ...TOOLS.map((tool) => ({ at: [tool.c - 0.55, 4.7], dx: -8, dy: 12, anchor: 'end', lines: [{ text: tool.name }] })),
+    ]}
+  />
+  <figcaption>
+    Left to right, the commands that start Haldir. In front, the ones you use once it is running.
+  </figcaption>
+</figure>

@@ -4,12 +4,16 @@ description: Verified Haldir-Bench HQI scorecard, wrk throughput under tarpit sa
 ---
 
 import { Aside } from '@astrojs/starlight/components';
+import Scorecard from '../../../components/diagrams/Scorecard.astro';
+import Throughput from '../../../components/diagrams/Throughput.astro';
 
 <span id="hqi" />
 
 ## Haldir-Bench Scorecard
 
 Zero-dependency Python suite scores a live unmocked `haldir` binary across 6 weighted pillars and 5 safety gates.
+
+<Scorecard />
 
 <Aside type="tip" title="Debian 13 Full Run — 97.50 / 100.00 · Grade A+ · PASS">
   - **Confusion matrix:** `TP=25`, `FN=0`, `TN=150`, `FP=0` → `FPR 0.00%`, `F1 1.0000`, `MCC +1.0000`.
@@ -41,6 +45,8 @@ python3 bench/haldir-bench/haldir_bench.py --quick --no-nginx --min-hqi 90.0 \
 ## Throughput & Footprint
 
 Native Linux `wrk` and Nginx runs against real loopback upstreams confirm bulkhead isolation under full tarpit saturation.
+
+<Throughput />
 
 | Workload | Throughput / Latency | Footprint / Errors |
 | --- | --- | --- |

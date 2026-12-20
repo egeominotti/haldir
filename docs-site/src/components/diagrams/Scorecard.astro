@@ -1,0 +1,24 @@
+---
+// Benchmarks page: the six pillar scores as columns. Height is points earned.
+import IsoScene from '../IsoScene.astro';
+
+const PILLARS = [
+  { name: 'detect', score: 25, max: 25 },
+  { name: 'anti-AI', score: 20, max: 20 },
+  { name: 'cost', score: 15, max: 15 },
+  { name: 'boundary', score: 15, max: 15 },
+  { name: 'ops', score: 12.5, max: 15 },
+  { name: 'PQ', score: 10, max: 10 },
+];
+const tone = (p: (typeof PILLARS)[number]) => (p.score === p.max ? 'ok' : 'warn');
+---
+
+<figure class="iso-figure">
+  <IsoScene
+    id="scorecard"
+    label="Isometric bar chart of the six Haldir-Bench pillars. Five score full marks: 25, 20, 15, 15 and 10 points. Operational resilience scores 12.5 of 15."
+    blocks={PILLARS.map((p, i) => ({ at: [i * 1.6, 0], size: [0.8, 0.8], h: (p.score / 25) * 3.4, tone: tone(p) }))}
+    captions={PILLARS.map((p, i) => ({ at: [i * 1.6, 0.8], dx: -14, dy: 12, anchor: 'end', lines: [{ text: `${p.name} ${p.score}/${p.max}`, tone: tone(p) }] }))}
+  />
+  <figcaption>97.50 of 100. The only points lost are in operational resilience, to overhead in the Python harness.</figcaption>
+</figure>

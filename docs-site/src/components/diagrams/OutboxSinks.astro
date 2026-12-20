@@ -1,0 +1,40 @@
+---
+// WAF and sinks page: a ban is written once, then delivered to every sink.
+import IsoScene from '../IsoScene.astro';
+import { visibleStop } from '../../scripts/iso.js';
+
+const OUTBOX = { at: [3.8, -1.3], size: [1.6, 2.6], h: 0.5 };
+const SINK = { size: [1.8, 1.5], h: 0.7 };
+const stop = visibleStop(7.4, SINK.h);
+---
+
+<figure class="iso-figure">
+  <IsoScene
+    id="outbox"
+    label="Isometric diagram. Haldir writes each enforcement command to an outbox in SQLite. The outbox delivers it to Cloudflare lists, CrowdSec, and alert or SIEM webhooks, retrying until it lands."
+    blocks={[
+      { at: [0, -0.9], size: [1.8, 1.8], h: 0.9, tone: 'ok' },
+      { ...OUTBOX, tone: 'ink' },
+      { ...SINK, at: [7.4, -3.4], tone: 'ink' },
+      { ...SINK, at: [7.4, -0.75], tone: 'ink' },
+      { ...SINK, at: [7.4, 1.9], tone: 'ink' },
+    ]}
+    routes={[
+      { points: [[1.8, 0], [visibleStop(OUTBOX.at[0], OUTBOX.h), 0]], tone: 'ok' },
+      { points: [[5.4, -0.8], [6.3, -0.8], [6.3, -2.65], [stop, -2.65]], tone: 'ink' },
+      { points: [[5.4, 0], [stop, 0]], tone: 'ink' },
+      { points: [[5.4, 0.8], [6.3, 0.8], [6.3, 2.65], [stop, 2.65]], tone: 'ink' },
+    ]}
+    captions={[
+      { at: [0, 0, 0.9], dx: -10, dy: -6, anchor: 'end', lines: [{ text: 'HALDIR', tone: 'ok' }] },
+      { at: [3.8, -1.3, 0.5], dx: -10, dy: -30, lines: [{ text: 'OUTBOX' }, { text: 'SQLite WAL', tone: 'muted', sub: true }] },
+      { at: [7.4, -3.4, 0.7], dx: -10, dy: -12, lines: [{ text: 'CLOUDFLARE' }] },
+      { at: [9.45, 0], dx: 6, dy: 16, lines: [{ text: 'CROWDSEC' }] },
+      { at: [9.45, 2.65], dx: 6, dy: 16, lines: [{ text: 'ALERTS + SIEM' }] },
+    ]}
+  />
+  <figcaption>
+    The ban is durable before anything is sent. A sink that is down gets retried with backoff; one that never
+    recovers ends in the dead-letter list.
+  </figcaption>
+</figure>

@@ -4,6 +4,8 @@ description: Turn Coraza, ModSecurity, and Cloudflare WAF alerts into tarpit con
 ---
 
 import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+import EnforcementLayers from '../../../components/diagrams/EnforcementLayers.astro';
+import OutboxSinks from '../../../components/diagrams/OutboxSinks.astro';
 import WafBridge from '../../../components/diagrams/WafBridge.astro';
 
 <span id="waf-bridge" />
@@ -107,6 +109,8 @@ Every decoy passes `PassiveOnlySanitizer::sanitize` and embeds a registered `AKI
 
 Drop confirmed scanners in Linux kernel XDP and isolate Kubernetes pods via Cilium Tetragon canary events.
 
+<EnforcementLayers />
+
 | Layer | Mechanism | Safety Guarantee |
 | --- | --- | --- |
 | Linux XDP (`aya-ebpf`) | Pinned BTF maps at `/sys/fs/bpf/haldir` (`ALLOWLIST_V4`/`ALLOWLIST_V6` `LpmTrie`, `BLOCKLIST_V4`/`BLOCKLIST_V6` `HashMap`) | Kernel `LpmTrie` allowlists (including mirrored `::ffff:a.b.c.d/(96+p)`) always beat blocklists |
@@ -134,6 +138,8 @@ sigkill_policies = ["haldir-canary-sigkill"]
 ## Outbox Enforcement Sinks
 
 All enforcement commands persist atomically to SQLite WAL and deliver asynchronously with exponential backoff retries.
+
+<OutboxSinks />
 
 <Tabs>
   <TabItem label="Cloudflare Lists">

@@ -4,6 +4,7 @@ description: Listener separation, anti-spoofing headers, streaming tarpit config
 ---
 
 import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+import ForwardAuth from '../../../components/diagrams/ForwardAuth.astro';
 import ListenerMap from '../../../components/diagrams/ListenerMap.astro';
 
 <span id="listeners" style={{ display: 'block', scrollMarginTop: '5rem' }} />
@@ -26,6 +27,8 @@ Isolate data-plane forward-auth checks from control-plane admin endpoints and pu
 ## Anti-Spoofing & Fail-Open
 
 Forward-auth routing must trust only Haldir's upstream response headers and disable proxy response buffering.
+
+<ForwardAuth />
 
 <Aside type="caution" title="Never Read Client Request Headers">
 Always capture `$upstream_http_x_haldir_action` (from Haldir's `/_haldir/check` response)—never `$http_x_haldir_action`, which any client can spoof. Keep `proxy_intercept_errors off` so real upstream `403`s pass through untouched, disable buffering (`proxy_buffering off` / `flush_interval -1`) for streaming tarpits, and bound checks with fail-open `inline_decision_timeout_ms` (`10` ms default).

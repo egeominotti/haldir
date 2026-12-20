@@ -4,6 +4,7 @@ description: Install Haldir in 5 seconds via static Linux binary, hardened syste
 ---
 
 import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+import InstallPath from '../../../components/diagrams/InstallPath.astro';
 
 ## Quickstart
 
@@ -40,6 +41,8 @@ Linux defaults to static `musl` (`--libc auto|musl|glibc`) for zero glibc mismat
 ## Production systemd
 
 Provision a non-root `haldir` service (`1.1 OK` systemd exposure score) with auto-detected profile and proxy snippet.
+
+<InstallPath />
 
 ```bash title="Hardened systemd install"
 sudo sh install.sh --systemd --profile auto
