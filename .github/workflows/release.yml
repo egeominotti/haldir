@@ -75,21 +75,27 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256SUMS
+      - name: Stage installer and generate SHA256SUMS
         run: |
+          cp scripts/install.sh dist/install.sh
+          chmod 0755 dist/install.sh
           cd dist
-          sha256sum *.tar.gz > SHA256SUMS
+          sha256sum *.tar.gz install.sh > SHA256SUMS
           cat SHA256SUMS
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: dist/*.tar.gz
+          subject-path: |
+            dist/*.tar.gz
+            dist/install.sh
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
@@ -97,4 +103,5 @@ jobs:
           generate_release_notes: true
           files: |
             dist/*.tar.gz
+            dist/install.sh
             dist/SHA256SUMS
