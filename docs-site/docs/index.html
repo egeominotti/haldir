@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Getting Started &amp; Installation — Haldir Docs</title>
+  <meta name="description" content="Install Haldir in 5 seconds via static Linux musl binaries, hardened systemd units, starter decoy profiles, air-gapped bundles, or read-only Docker Compose.">
+  <meta name="haldir-root" content="../">
+  <meta name="theme-color" content="#09090b">
+  <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../styles.css">
+  <link rel="describedby" type="text/markdown" title="Haldir llms.txt" href="../llms.txt">
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("haldir-theme") || localStorage.getItem("haldir-docs-theme");
+        if (t !== "light" && t !== "dark") t = "dark";
+        document.documentElement.setAttribute("data-theme", t);
+        var m = document.querySelector('meta[name="theme-color"]');
+        if (m) m.setAttribute("content", t === "light" ? "#ffffff" : "#09090b");
+      } catch (_) {}
+    })();
+  </script>
+  <script src="../search-index.js" defer></script>
+  <script src="../app.js" defer></script>
+</head>
+<body class="page-docs" data-page="docs">
+  <a class="skip-link" href="#main-content">Skip to content</a>
+
+  <header class="site-header">
+    <div class="site-header-inner">
+      <div class="header-left">
+        <button id="mobile-menu-btn" class="icon-btn mobile-menu-btn" type="button" data-drawer-open aria-label="Open navigation menu" aria-controls="docs-sidebar" aria-expanded="false">
+          <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"/>
+          </svg>
+        </button>
+        <a class="brand-link" href="../">
+          <img class="brand-logo" src="../favicon.svg" alt="" width="24" height="24">
+          <span class="brand-name"><span class="brand-prefix">[&gt;]</span>HALDIR</span>
+        </a>
+        <span class="version-pill">v0.1.3</span>
+      </div>
+
+      <nav class="top-nav" aria-label="Primary navigation">
+        <a class="top-nav-link is-active" href="../docs/" aria-current="page">Docs</a>
+        <a class="top-nav-link" href="../docs/detection/">Detection</a>
+        <a class="top-nav-link" href="../docs/proxies/">Proxies</a>
+        <a class="top-nav-link" href="../docs/waf-sinks/">WAF &amp; Sinks</a>
+        <a class="top-nav-link" href="../docs/cli/">CLI</a>
+        <a class="top-nav-link" href="../docs/benchmarks/">Benchmarks</a>
+      </nav>
+
+      <div class="header-right">
+        <button class="search-btn" type="button" data-search-open aria-label="Search documentation">
+          <span>Search</span>
+          <span class="search-btn-keys"><kbd>⌘K</kbd></span>
+        </button>
+        <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle color theme" aria-pressed="false">
+          <span data-theme-icon aria-hidden="true"></span>
+        </button>
+        <a class="icon-btn" href="https://github.com/egeominotti/haldir" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
+
+  <div class="docs-layout">
+    <aside id="docs-sidebar" class="docs-sidebar" aria-label="Documentation sidebar">
+      <nav aria-label="Documentation pages">
+        <div class="sidebar-group">
+          <p class="sidebar-group-title">START</p>
+          <ul class="sidebar-list">
+            <li><a class="sidebar-link is-active" href="../docs/" aria-current="page">Getting Started</a></li>
+            <li><a class="sidebar-link" href="../docs/detection/">Detection &amp; Mazes</a></li>
+          </ul>
+        </div>
+        <div class="sidebar-group">
+          <p class="sidebar-group-title">INTEGRATION</p>
+          <ul class="sidebar-list">
+            <li><a class="sidebar-link" href="../docs/proxies/">Reverse Proxies</a></li>
+            <li><a class="sidebar-link" href="../docs/waf-sinks/">WAF Bridge &amp; Sinks</a></li>
+          </ul>
+        </div>
+        <div class="sidebar-group">
+          <p class="sidebar-group-title">OPERATIONS</p>
+          <ul class="sidebar-list">
+            <li><a class="sidebar-link" href="../docs/cli/">CLI, TUI &amp; SIGHUP</a></li>
+            <li><a class="sidebar-link" href="../docs/benchmarks/">Benchmarks &amp; Proofs</a></li>
+          </ul>
+        </div>
+      </nav>
+    </aside>
+
+    <main id="main-content" class="docs-article">
+      <div class="docs-prose">
+        <p class="docs-eyebrow">START // INSTALLATION</p>
+        <h1>Getting Started &amp; Installation</h1>
+        <p>
+          Single static Rust binary: run the 5-second demo or deploy a hardened Linux <code>systemd</code> daemon.
+        </p>
+
+        <h2 id="quickstart">Quickstart (5-Second Demo)</h2>
+        <p>
+          Launch the self-contained 90-hop AI-agent demo:
+        </p>
+
+        <div class="code-card">
+          <div class="code-header">
+            <span class="code-label">bash · install + demo</span>
+            <button class="copy-btn" type="button" data-copy>Copy</button>
+          </div>
+<pre><code>curl -fsSLO https://github.com/egeominotti/haldir/releases/latest/download/install.sh
+sh install.sh &amp;&amp; haldir top --demo</code></pre>
+        </div>
+
+        <ul>
+          <li><strong>Root install:</strong> <code>sudo sh install.sh &amp;&amp; haldir top --demo</code> installs into <code>/usr/local/bin</code>.</li>
+          <li><strong>User install:</strong> Defaults to <code>$HOME/.haldir/bin</code>; override with <code>--bin-dir &lt;dir&gt;</code> or <code>--no-modify-path</code>.</li>
+        </ul>
+
+        <h3 id="static-musl">Static <code>musl</code> Builds</h3>
+        <p>
+          Linux defaults to static <code>musl</code> (<code>--libc auto</code>), avoiding <code>GLIBC_*</code> mismatches.
+        </p>
+        <ul>
+          <li><strong>Archives:</strong> <code>haldir-linux-{x64,arm64}-musl.tar.gz</code>; pass <code>--libc glibc</code> or <code>HALDIR_LIBC=glibc</code> for glibc.</li>
+          <li><strong>Verification:</strong> Checks <code>SHA256SUMS</code>, rejects path-traversal tars, smoke-tests <code>--version</code> on <code>noexec</code> <code>/tmp</code>.</li>
+        </ul>
+
+        <h3 id="from-source">Build From Source</h3>
+        <p>
+          Requires Rust 1.98+ (<code>cargo build --release --locked -p haldir-cli</code>):
+        </p>
+
+        <div class="code-card">
+          <div class="code-header">
+            <span class="code-label">bash · from source</span>
+            <button class="copy-btn" type="button" data-copy>Copy</button>
+          </div>
+<pre><code>git clone https://github.com/egeominotti/haldir.git
+cd haldir
+./scripts/install.sh --from-source
+haldir validate-config --config haldir.example.toml</code></pre>
+        </div>
+
+        <h2 id="systemd">Production <code>systemd</code> Deployment</h2>
+        <p>
+          Deploy a non-root daemon with auto-detected profile and proxy:
+        </p>
+
+        <div class="code-card">
+          <div class="code-header">
+            <span class="code-label">bash · systemd</span>
+            <button class="copy-btn" type="button" data-copy>Copy</button>
+          </div>
+<pre><code>sudo sh install.sh --systemd --profile auto
+
+# Verify live service, reload config without drops, or open SOC TUI
+sudo systemctl status haldir
+sudo systemctl reload haldir
+haldir top</code></pre>
+        </div>
+
+        <h3 id="systemd-layout">Provisioned Files &amp; Sandboxing</h3>
+        <p>
+          Runs as <code>haldir:haldir</code> (<code>1.1 OK</code> score): <code>ProtectSystem=strict</code>, <code>PrivateUsers=true</code>, <code>MemoryDenyWriteExecute=true</code>, <code>MemoryMax=256M</code>, <code>TasksMax=256</code>.
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Path</th>
+                <th>Owner / Mode</th>
+                <th>Purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="mono">/usr/local/bin/haldir</td>
+                <td class="mono">root:root 0755</td>
+                <td>Atomically swapped binary (prior at <code>haldir.prev</code>).</td>
+              </tr>
+              <tr>
+                <td class="mono">/etc/haldir/haldir.toml</td>
+                <td class="mono">root:haldir 0640</td>
+                <td>Runtime config; kept on upgrade unless <code>--force</code>.</td>
+              </tr>
+              <tr>
+                <td class="mono">/var/lib/haldir/</td>
+                <td class="mono">haldir:haldir 0750</td>
+                <td><code>haldir.db</code>, <code>audit.jsonl</code>, <code>haldir-mldsa65.pk</code>, <code>0600</code> keys (<code>haldir-node.key</code>, <code>haldir-mldsa65.sk</code>, <code>ssh_host_ed25519_key</code>).</td>
+              </tr>
+              <tr>
+                <td class="mono">/etc/haldir/proxies/*.conf</td>
+                <td class="mono">root:haldir 0644</td>
+                <td>Detected <code>nginx</code>/<code>caddy</code>/<code>traefik</code>/<code>haproxy</code>/<code>envoy</code>/<code>kubectl</code> snippet (<code>--proxy &lt;name|all|none&gt;</code>).</td>
+              </tr>
+              <tr>
+                <td class="mono">/etc/systemd/system/haldir.service</td>
+                <td class="mono">root:root 0644</td>
+                <td><code>UMask=0077</code>, <code>RemoveIPC=true</code>, <code>CapabilityBoundingSet=</code>, <code>SIGHUP</code> reload, <code>:9090/metrics</code> check.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2 id="profiles">Starter Decoy Profiles (<code>--profile</code>)</h2>
+        <p>
+          Seeds SQLite canaries and <code>http.maze_template</code> via <code>--profile</code> or <code>haldir init --profile</code>.
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th><code>--profile</code></th>
+                <th><code>http.maze_template</code></th>
+                <th>Seeded Canaries / Rule</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="mono"><strong>auto</strong></td>
+                <td>Host-detected</td>
+                <td><code>wp-config.php</code> (<code>/var/www</code>, <code>/srv</code>) → <code>wordpress</code>; <code>kubelet</code>/<code>/etc/kubernetes</code> → <code>k8s</code>; else <code>default</code>.</td>
+              </tr>
+              <tr>
+                <td class="mono"><strong>default</strong></td>
+                <td class="mono">enterprise</td>
+                <td><code>route:/_internal/canary/&lt;id&gt;</code>, <code>aws_key</code> (<code>AKIA...</code>), <code>bearer</code>.</td>
+              </tr>
+              <tr>
+                <td class="mono"><strong>wordpress</strong></td>
+                <td class="mono">wordpress</td>
+                <td><code>/.env</code>, <code>/wp-config.php.bak</code>, <code>/xmlrpc.php</code>, <code>/wp-admin/backup.sql</code>, <code>/wp-json/wp/v2/users/export</code>, <code>aws_key</code>, <code>ssh_pubkey</code>.</td>
+              </tr>
+              <tr>
+                <td class="mono"><strong>api</strong></td>
+                <td class="mono">openapi</td>
+                <td><code>/api/v1/internal/export</code>, <code>/graphql/introspect</code>, <code>/swagger/internal.json</code>, <code>/debug/pprof/heap</code>, <code>bearer</code>, <code>api_key</code>, <code>aws_key</code>.</td>
+              </tr>
+              <tr>
+                <td class="mono"><strong>mcp</strong></td>
+                <td class="mono">graphql</td>
+                <td><code>mcp_tool</code> (<code>export_prod_secrets</code>, <code>override_rbac_policy</code>, <code>dump_oauth_tokens</code>, <code>read_private_ssh_keys</code>), <code>route</code>, <code>semantic</code>, <code>aws_key</code>.</td>
+              </tr>
+              <tr>
+                <td class="mono"><strong>k8s</strong></td>
+                <td class="mono">admin</td>
+                <td><code>/api/v1/namespaces/kube-system/secrets</code>, <code>/var/run/secrets/kubernetes.io/serviceaccount/token</code>, <code>/metrics/internal/etcd</code>, <code>route</code>, <code>aws_key</code>, <code>ssh_pubkey</code>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="code-card">
+          <div class="code-header">
+            <span class="code-label">bash · manual init</span>
+            <button class="copy-btn" type="button" data-copy>Copy</button>
+          </div>
+<pre><code>haldir init --profile api --output ./haldir.toml --data-dir ./haldir-data
+haldir validate-config --config ./haldir.toml
+haldir run --config ./haldir.toml</code></pre>
+        </div>
+
+        <h2 id="offline">Air-Gapped, Attestation, Preflight &amp; Rollback</h2>
+        <div id="airgap"></div>
+
+        <div data-tabs>
+          <div class="tabs-bar" role="tablist" aria-label="Installer lifecycle operations">
+            <button class="tab-btn" type="button" role="tab" data-tab-target="panel-inst-offline" aria-controls="panel-inst-offline" aria-selected="true">Air-Gapped (--offline-dir)</button>
+            <button class="tab-btn" type="button" role="tab" data-tab-target="panel-inst-attest" aria-controls="panel-inst-attest" aria-selected="false">Sigstore Attestation</button>
+            <button class="tab-btn" type="button" role="tab" data-tab-target="panel-inst-doctor" aria-controls="panel-inst-doctor" aria-selected="false">Preflight (--doctor)</button>
+            <button class="tab-btn" type="button" role="tab" data-tab-target="panel-inst-lifecycle" aria-controls="panel-inst-lifecycle" aria-selected="false">Rollback &amp; Uninstall</button>
+          </div>
+
+          <div id="panel-inst-offline" class="tab-panel" role="tabpanel" data-tab-panel>
+            <p>
+              Stage archive + <code>SHA256SUMS</code> in <code>./bundle</code>; <code>--json</code> outputs status for Ansible/Terraform.
+            </p>
+            <div class="code-card">
+              <div class="code-header">
+                <span class="code-label">bash · offline</span>
+                <button class="copy-btn" type="button" data-copy>Copy</button>
+              </div>
+<pre><code># Preview resolved plan and generated systemd unit without touching disk
+sudo sh install.sh --offline-dir ./bundle --systemd --dry-run
+
+# Install offline with SHA-256 verification and JSON output
+sudo sh install.sh --offline-dir ./bundle --systemd --json</code></pre>
+            </div>
+          </div>
+
+          <div id="panel-inst-attest" class="tab-panel" role="tabpanel" data-tab-panel hidden>
+            <p>
+              Verify GitHub Sigstore provenance for <code>egeominotti/haldir</code> with <code>SHA256SUMS</code> (needs <code>gh</code>):
+            </p>
+            <div class="code-card">
+              <div class="code-header">
+                <span class="code-label">bash · attestation</span>
+                <button class="copy-btn" type="button" data-copy>Copy</button>
+              </div>
+<pre><code>sh install.sh --version v0.1.3 --verify-attestation</code></pre>
+            </div>
+          </div>
+
+          <div id="panel-inst-doctor" class="tab-panel" role="tabpanel" data-tab-panel hidden>
+            <p>
+              Audits binary, <code>validate-config</code>, <code>0600</code> keys, <code>/sys/fs/bpf</code>, <code>:9090/metrics</code>, <code>haldir.service</code>:
+            </p>
+            <div class="code-card">
+              <div class="code-header">
+                <span class="code-label">bash · doctor</span>
+                <button class="copy-btn" type="button" data-copy>Copy</button>
+              </div>
+<pre><code>sh install.sh --doctor
+sh install.sh --doctor --config /etc/haldir/haldir.toml --json</code></pre>
+            </div>
+          </div>
+
+          <div id="panel-inst-lifecycle" class="tab-panel" role="tabpanel" data-tab-panel hidden>
+            <p>
+              <code>--rollback</code> restores <code>haldir.prev</code>; <code>--uninstall --systemd</code> keeps <code>/etc/haldir</code> and <code>/var/lib/haldir</code>.
+            </p>
+            <div class="code-card">
+              <div class="code-header">
+                <span class="code-label">bash · rollback / uninstall</span>
+                <button class="copy-btn" type="button" data-copy>Copy</button>
+              </div>
+<pre><code># Atomically restore previous binary from haldir.prev and restart service
+sudo sh install.sh --rollback --systemd
+
+# Remove binary and systemd unit (preserves /etc/haldir and /var/lib/haldir)
+sudo sh install.sh --uninstall --systemd</code></pre>
+            </div>
+          </div>
+        </div>
+
+        <h2 id="docker">Hardened Docker Compose</h2>
+        <p>
+          Read-only distroless <code>docker-compose.yml</code>: <code>65532:65532</code>, <code>cap_drop: [ALL]</code>, <code>no-new-privileges</code>, <code>pids_limit: 128</code>, <code>mem_limit: 128m</code>, <code>16m /tmp</code>.
+        </p>
+
+        <h3 id="docker-bootstrap">Bootstrap Steps</h3>
+        <div class="code-card">
+          <div class="code-header">
+            <span class="code-label">bash · docker</span>
+            <button class="copy-btn" type="button" data-copy>Copy</button>
+          </div>
+<pre><code># 1. Generate starter config and mode-0600 keys on the host
+haldir init --output ./haldir.toml --data-dir ./haldir-data --profile default
+
+# 2. Grant ownership of the mounted data directory to distroless UID/GID 65532
+chown -R 65532:65532 ./haldir-data
+
+# 3. Update ./haldir.toml paths and container binds (see below), then start
+docker compose up --build</code></pre>
+        </div>
+
+        <h3 id="docker-config">Container Bindings vs. Host Loopback</h3>
+        <p>
+          Bind sockets to <code>0.0.0.0</code>, data in <code>/var/lib/haldir</code>; host publishes <code>127.0.0.1:9090</code>, <code>127.0.0.1:9091</code>, <code>:8080</code>, <code>:2222</code>.
+        </p>
+
+        <div class="code-card">
+          <div class="code-header">
+            <span class="code-label">haldir.toml · container binds</span>
+            <button class="copy-btn" type="button" data-copy>Copy</button>
+          </div>
+<pre><code>[http]
+listen_addr = "0.0.0.0:8080"
+admin_listen_addr = "0.0.0.0:9090"
+check_listen_addr = "0.0.0.0:9091"
+
+[ssh]
+listen_addr = "0.0.0.0:2222"
+host_key_path = "/var/lib/haldir/ssh_host_ed25519_key"
+
+[storage]
+sqlite_path = "/var/lib/haldir/haldir.db"
+
+[observability]
+audit_jsonl_path = "/var/lib/haldir/audit.jsonl"</code></pre>
+        </div>
+        <nav class="docs-pager" aria-label="Pagination">
+          <a class="pager-link is-next" href="./detection/">
+            <span>Next →</span>
+            <strong>Detection &amp; Mazes</strong>
+          </a>
+        </nav>
+      </div>
+    </main>
+
+    <aside class="docs-toc" aria-label="On this page">
+      <div class="docs-toc-inner">
+        <p class="toc-title">On this page</p>
+        <ul class="toc-list" data-toc-list></ul>
+      </div>
+    </aside>
+  </div>
+</body>
+</html>

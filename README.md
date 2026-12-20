@@ -25,11 +25,11 @@ Self-hosted Rust active-deception proxy and perimeter honeypot (`HTTP`, `MCP`, `
 
 ## Quickstart
 
-**Try in 5 seconds** (Linux `x64` / `ARM64` / IoT `musl`, SHA-256 verified automatically):
+**Try in 5 seconds** (static Linux `x64` / `ARM64` binary — works on any distro, SHA-256 verified automatically):
 
 ```bash
 curl -fsSLO https://github.com/egeominotti/haldir/releases/latest/download/install.sh
-sh install.sh && haldir top --demo
+sh install.sh && haldir top --demo       # non-root? use: sudo sh install.sh && haldir top --demo
 ```
 
 **Production in 10 seconds** (hardened `systemd` + auto-detects WordPress/K8s & Nginx/Caddy/Traefik):
@@ -43,7 +43,8 @@ sudo sh install.sh --systemd --profile auto
 ```bash
 sh install.sh --print-proxy nginx                                # nginx|caddy|traefik|envoy|haproxy|k8s
 sudo sh install.sh --offline-dir ./bundle --systemd --json       # air-gapped + Ansible/Terraform JSON
-sh install.sh --doctor  &&  sudo sh install.sh --rollback --systemd
+sh install.sh --doctor                                           # verify binary, config, 0600 keys, XDP
+sudo sh install.sh --rollback --systemd                          # atomic rollback to previous binary
 ```
 
 Docker Compose (`read_only`, non-root `USER 65532`) and `--from-source` instructions are in the **[Docs →](https://egeominotti.github.io/haldir/#quickstart)**.

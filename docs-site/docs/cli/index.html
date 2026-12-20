@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CLI Reference, SOC TUI, Reports &amp; SIGHUP — Haldir Docs</title>
+  <meta name="description" content="Exact CLI reference for haldir init, run, validate-config, canary, top, report, sim, and eval, plus the 4-tab ratatui SOC TUI, SIGHUP hot-reload, Prometheus alerts, and secret hygiene.">
+  <meta name="haldir-root" content="../../">
+  <meta name="theme-color" content="#09090b">
+  <link rel="icon" href="../../favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../../styles.css">
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("haldir-theme") || localStorage.getItem("haldir-docs-theme");
+        if (t !== "light" && t !== "dark") t = "dark";
+        document.documentElement.setAttribute("data-theme", t);
+        var m = document.querySelector('meta[name="theme-color"]');
+        if (m) m.setAttribute("content", t === "light" ? "#ffffff" : "#09090b");
+      } catch (_) {}
+    })();
+  </script>
+  <script src="../../search-index.js" defer></script>
+  <script src="../../app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+
+  <header class="site-header">
+    <div class="site-header-inner">
+      <div class="header-left">
+        <button id="mobile-menu-btn" class="icon-btn mobile-menu-btn" type="button" aria-label="Open navigation" aria-controls="docs-sidebar" aria-expanded="false" data-drawer-open>
+          <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"/>
+          </svg>
+        </button>
+        <a class="brand-link" href="../../">
+          <img class="brand-logo" src="../../favicon.svg" alt="" width="24" height="24">
+          <span class="brand-name"><span class="brand-prefix">[&gt;]</span>HALDIR</span>
+        </a>
+        <span class="version-pill">v0.1.3</span>
+      </div>
+
+      <nav class="top-nav" aria-label="Primary navigation">
+        <a class="top-nav-link" href="../../docs/">Docs</a>
+        <a class="top-nav-link" href="../../docs/detection/">Detection</a>
+        <a class="top-nav-link" href="../../docs/proxies/">Proxies</a>
+        <a class="top-nav-link" href="../../docs/waf-sinks/">WAF &amp; Sinks</a>
+        <a class="top-nav-link is-active" href="../../docs/cli/" aria-current="page">CLI</a>
+        <a class="top-nav-link" href="../../docs/benchmarks/">Benchmarks</a>
+      </nav>
+
+      <div class="header-right">
+        <button class="search-btn" type="button" data-search-open aria-label="Search documentation">
+          <span>Search</span>
+          <span class="search-btn-keys"><kbd>/</kbd><kbd>⌘K</kbd></span>
+        </button>
+        <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme" aria-pressed="false">
+          <span data-theme-icon></span>
+          <span data-theme-label class="sr-only">Light</span>
+        </button>
+        <a class="icon-btn" href="https://github.com/egeominotti/haldir" target="_blank" rel="noopener noreferrer" aria-label="GitHub repository">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
+
+  <div class="docs-layout">
+    <aside id="docs-sidebar" class="docs-sidebar" aria-label="Documentation sidebar">
+      <nav aria-label="Documentation pages">
+        <div class="sidebar-group">
+          <p class="sidebar-group-title">START</p>
+          <ul class="sidebar-list">
+            <li><a class="sidebar-link" href="../../docs/">Getting Started</a></li>
+            <li><a class="sidebar-link" href="../../docs/detection/">Detection &amp; Mazes</a></li>
+          </ul>
+        </div>
+        <div class="sidebar-group">
+          <p class="sidebar-group-title">INTEGRATION</p>
+          <ul class="sidebar-list">
+            <li><a class="sidebar-link" href="../../docs/proxies/">Reverse Proxies</a></li>
+            <li><a class="sidebar-link" href="../../docs/waf-sinks/">WAF Bridge &amp; Sinks</a></li>
+          </ul>
+        </div>
+        <div class="sidebar-group">
+          <p class="sidebar-group-title">OPERATIONS</p>
+          <ul class="sidebar-list">
+            <li><a class="sidebar-link is-active" href="../../docs/cli/" aria-current="page">CLI, TUI &amp; SIGHUP</a></li>
+            <li><a class="sidebar-link" href="../../docs/benchmarks/">Benchmarks &amp; Proofs</a></li>
+          </ul>
+        </div>
+      </nav>
+    </aside>
+
+    <main id="main-content" class="docs-article">
+      <div class="docs-prose">
+        <p class="docs-eyebrow">OPERATIONS // CLI, SOC TUI &amp; RELOAD</p>
+        <h1>CLI Reference, SOC TUI, Reports &amp; SIGHUP</h1>
+        <p>
+          Single <code>haldir</code> binary for init, daemon, canaries, TUI, reports, SIGHUP, and DST.
+        </p>
+
+        <h2 id="commands">CLI Command Reference</h2>
+        <p>
+          Source: <code>crates/haldir-cli/src/cli.rs</code>
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Command</th>
+                <th>Flags (Defaults)</th>
+                <th>Purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr id="init">
+                <td class="mono"><strong>haldir init</strong></td>
+                <td class="mono">--output=haldir.toml<br>--data-dir=./haldir-data<br>--force (false)<br>--profile=default|wordpress|api|mcp|k8s</td>
+                <td>Writes mode-<code>0600</code> keys (<code>haldir-node.key</code>, <code>haldir-mldsa65.{sk,pk}</code>), TOML + <code>maze_template</code>, seeded SQLite WAL.</td>
+              </tr>
+              <tr>
+                <td class="mono"><strong>haldir run</strong></td>
+                <td class="mono">--config=&lt;PATH&gt; (req)<br>--quiet (false)</td>
+                <td>Starts daemon listeners, PQ-SSH, Tetragon, outbox, pruner (<code>--quiet</code> hides banner).</td>
+              </tr>
+              <tr>
+                <td class="mono"><strong>haldir validate-config</strong></td>
+                <td class="mono">--config=&lt;PATH&gt; (req)</td>
+                <td>Validates TOML, CIDRs, TLS paths without binding; non-zero on error.</td>
+              </tr>
+              <tr id="canary">
+                <td class="mono"><strong>haldir canary generate</strong></td>
+                <td class="mono">--kind=route|aws-key|bearer|api-key|mcp-tool|semantic|ssh-pubkey<br>--config=&lt;PATH&gt;<br>--pubkey=&lt;SHA256:...&gt; (ssh-pubkey)</td>
+                <td>Mints canary or AWS <code>AKIA</code> keypair (JSON).</td>
+              </tr>
+              <tr>
+                <td class="mono"><strong>haldir canary revoke</strong></td>
+                <td class="mono">--id=&lt;16-HEX&gt; (req)<br>--config=&lt;PATH&gt; (req)</td>
+                <td>Revokes canary by 16-hex <code>CanaryId</code>; <code>SIGHUP</code> applies live.</td>
+              </tr>
+              <tr>
+                <td class="mono"><strong>haldir top</strong></td>
+                <td class="mono">--config=&lt;PATH&gt; (auto)<br>--metrics-url=http://127.0.0.1:9090/metrics<br>--sqlite-path=&lt;PATH&gt;<br>--interval-ms=1000<br>--once / --demo / --demo-steps=90</td>
+                <td>4-tab <code>ratatui</code> SOC TUI, <code>--once</code> frame, or 90-hop <code>--demo</code>.</td>
+              </tr>
+              <tr>
+                <td class="mono"><strong>haldir report</strong></td>
+                <td class="mono">--config=&lt;PATH&gt; (auto)<br>--sqlite-path=&lt;PATH&gt;<br>--actor=&lt;SUBSTR&gt;<br>--format=markdown|json<br>--since-hours=0<br>--limit=5000 (max 50000)<br>--output=&lt;PATH&gt;</td>
+                <td>Read-only SQLite WAL kill chains &amp; ROI (zero secrets).</td>
+              </tr>
+              <tr id="sim-eval">
+                <td class="mono"><strong>haldir sim</strong></td>
+                <td class="mono">--seeds=&lt;N&gt; --ticks=&lt;N&gt; (req)<br>--seed=1<br>--mode=standalone|inline</td>
+                <td>Zero-Mock fault-injected virtual-clock DST.</td>
+              </tr>
+              <tr>
+                <td class="mono"><strong>haldir eval</strong></td>
+                <td class="mono">--seed=1</td>
+                <td>Deterministic Honeyval deception benchmark.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="code-card">
+          <div class="code-header">
+            <span class="code-label">$ bash :: init, validate &amp; canaries</span>
+            <button class="copy-btn" type="button" data-copy>Copy</button>
+          </div>
+<pre><code># Bootstrap a WordPress decoy pack with paired zero-LLM maze
+haldir init --profile wordpress --output ./haldir.toml --data-dir ./haldir-data
+
+# Validate before deploying or reloading
+haldir validate-config --config ./haldir.toml
+
+# Mint a new AWS AKIA canary or SSH pubkey canary, then revoke by 16-hex ID
+haldir canary generate --kind aws-key --config ./haldir.toml
+haldir canary generate --kind ssh-pubkey --pubkey SHA256:exampleFingerprint --config ./haldir.toml
+haldir canary revoke --id 0123456789abcdef --config ./haldir.toml</code></pre>
+        </div>
+
+        <section id="top">
+          <h2 id="soc-tui">Interactive SOC TUI (<code>haldir top</code>)</h2>
+          <p>
+            Polls <code>:9090/metrics</code> and reads SQLite WAL read-only across 4 tabs.
+          </p>
+
+          <div class="hm-bento" style="grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); margin: 18px 0 24px;">
+            <div class="bento-card">
+              <span class="bento-tag">[1] Overview</span>
+              <h3>KPIs &amp; Stream</h3>
+              <p><code>DECISIONS</code>, <code>TRAPS HIT</code>, <code>AI MAZE</code>, <code>STORAGE</code>, 60-tick sparkline, audit log.</p>
+            </div>
+            <div class="bento-card">
+              <span class="bento-tag">[2] Active Bans</span>
+              <h3>Enforcements &amp; TTLs</h3>
+              <p><code>drop_ip</code>, <code>tarpit_ip</code>, <code>revoke_cred</code>, <code>isolate_pod</code> counts and TTLs.</p>
+            </div>
+            <div class="bento-card">
+              <span class="bento-tag">[3] Traps &amp; Canaries</span>
+              <h3>8 Surface Gauges</h3>
+              <p>HTML, Route, MCP, VLM, Exploit, WAF, PQ-SSH, Tetragon + outbox.</p>
+            </div>
+            <div class="bento-card">
+              <span class="bento-tag">[4] Live Maze</span>
+              <h3>Tarpit &amp; Demo</h3>
+              <p>Live tarpit load; <code>--demo</code> animates 90 zero-LLM hops.</p>
+            </div>
+          </div>
+
+          <h3 id="tui-keys">Keybindings</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Key</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td><kbd>1</kbd>–<kbd>4</kbd> / <kbd>Tab</kbd></td><td>Switch tabs (<kbd>Shift+Tab</kbd>, <kbd>←</kbd>/<kbd>→</kbd>, <kbd>h</kbd>/<kbd>l</kbd>).</td></tr>
+                <tr><td><kbd>↑</kbd> <kbd>↓</kbd> / <kbd>j</kbd> <kbd>k</kbd></td><td>Move cursor (<kbd>PgUp</kbd>/<kbd>PgDn</kbd> ±10; <kbd>g</kbd>/<kbd>G</kbd>, <kbd>Home</kbd>/<kbd>End</kbd>).</td></tr>
+                <tr><td><kbd>/</kbd></td><td>Search (64 chars; <kbd>Enter</kbd> apply, <kbd>Esc</kbd> clear).</td></tr>
+                <tr><td><kbd>f</kbd></td><td>Filter: <code>ALL</code> → <code>TARPIT</code> → <code>BLOCK</code> → <code>WAF/EXPLOIT</code> → <code>SHADOW</code>.</td></tr>
+                <tr><td><kbd>c</kbd></td><td>Clear filter/search.</td></tr>
+                <tr><td><kbd>Enter</kbd></td><td><strong>Incident Inspector</strong> modal (UTC, actor, decision, shadow, reason).</td></tr>
+                <tr><td><kbd>e</kbd></td><td>Export <code>haldir-snapshot-&lt;unix_ms&gt;.json</code> (mode <code>0600</code>).</td></tr>
+                <tr><td><kbd>Space</kbd></td><td>Pause/resume polling or <code>--demo</code>.</td></tr>
+                <tr><td><kbd>r</kbd></td><td>Refresh (live) or replay <code>--demo</code>.</td></tr>
+                <tr><td><kbd>?</kbd></td><td>Help &amp; Metrics Guide.</td></tr>
+                <tr><td><kbd>q</kbd> / <kbd>Esc</kbd></td><td>Close modal or quit (<kbd>Ctrl+C</kbd>).</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3 id="top-once">Scripting (<code>--once</code>)</h3>
+          <p>
+            <code>--once</code> (or non-TTY) prints one frame and exits (<code>NO_COLOR</code>/<code>TERM=dumb</code>).
+          </p>
+          <div class="code-card">
+            <div class="code-header">
+              <span class="code-label">$ bash :: haldir top</span>
+              <button class="copy-btn" type="button" data-copy>Copy</button>
+            </div>
+<pre><code>haldir top                                          # live interactive 4-tab SOC TUI
+haldir top --demo --demo-steps 90                   # self-contained 90-hop zero-LLM demo
+NO_COLOR=1 haldir top --config /etc/haldir/haldir.toml --once</code></pre>
+          </div>
+        </section>
+
+        <section id="report">
+          <h2 id="reports">Forensic Reports (<code>haldir report</code>)</h2>
+          <p>
+            Emits read-only ROI totals (<code>0</code> LLM calls) and per-actor kill chains from SQLite WAL.
+          </p>
+
+          <div class="code-card">
+            <div class="code-header">
+              <span class="code-label">$ bash :: haldir report</span>
+              <button class="copy-btn" type="button" data-copy>Copy</button>
+            </div>
+<pre><code># Last 24h Markdown executive summary + per-attacker timelines
+haldir report --format markdown --since-hours 24 --output ./haldir-report.md
+
+# Single-actor JSON kill chain (matches IP, session fingerprint, or K8s pod substring)
+haldir report --format json --actor 198.51.100.42 --since-hours 168 --limit 10000</code></pre>
+          </div>
+        </section>
+
+        <h2 id="sighup">Zero-Downtime <code>SIGHUP</code> Reload</h2>
+        <p>
+          Validates <code>haldir.toml</code>, reloads secrets/canaries, and swaps policy via <code>ArcSwap</code> with zero drops.
+        </p>
+
+        <div class="code-card">
+          <div class="code-header">
+            <span class="code-label">$ bash :: SIGHUP reload</span>
+            <button class="copy-btn" type="button" data-copy>Copy</button>
+          </div>
+<pre><code>haldir validate-config --config /etc/haldir/haldir.toml
+sudo systemctl reload haldir      # or: kill -HUP $(pidof haldir)</code></pre>
+        </div>
+
+        <div class="callout callout-ok">
+          <strong class="callout-title">Hot-Reloaded Live</strong>
+          <ul>
+            <li><code>allowlist_cidrs</code> (<code>BanTable::replace_allowlist</code>)</li>
+            <li><code>shadow_mode</code>, <code>nat_safe_inline_blocking</code>, <code>blocked_ai_sink</code>, <code>trusted_proxies</code>, <code>inline_decision_timeout_ms</code></li>
+            <li><code>http.inject_web_canaries</code>, <code>http.exploit_traps</code>, <code>http.maze_template</code>, <code>http.allowed_origin</code></li>
+            <li>SQLite canaries, <code>active_key_version</code>, <code>previous_secrets_env</code>, <code>HALDIR_INGEST_SECRET</code></li>
+          </ul>
+        </div>
+
+        <div class="callout callout-warn">
+          <strong class="callout-title">Fail-Closed &amp; Restart-Only</strong>
+          <ul>
+            <li><strong>Invalid config:</strong> Rejected atomically; increments <code>haldir_config_reload_failed_total</code>.</li>
+            <li><strong>Restart-only:</strong> <code>mode</code>, <code>http.enabled</code>, bind addrs, <code>upstream_url</code>, <code>proxy_protocol_v2</code>, <code>tls_*</code>, permits, non-HTTP sections.</li>
+          </ul>
+        </div>
+
+        <h3 id="prometheus">Prometheus Metrics &amp; Alerts</h3>
+        <p>
+          Scrape <code>:9090/metrics</code> (<code>haldir_config_reloads_total</code>); rules in <code>deploy/observability/prometheus-alerts.yml</code>:
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Alert</th>
+                <th>PromQL</th>
+                <th>Severity</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="mono">HaldirRuntimeDown</td>
+                <td class="mono">haldir_runtime_up == 0 (for 1m)</td>
+                <td><span class="badge-crit">critical</span></td>
+              </tr>
+              <tr>
+                <td class="mono">HaldirInlineFailOpenSpike</td>
+                <td class="mono">increase(haldir_inline_fail_open_total[5m]) &gt; 0</td>
+                <td><span class="badge-warn">warning</span></td>
+              </tr>
+              <tr>
+                <td class="mono">HaldirTarpitBulkheadShedding</td>
+                <td class="mono">increase(haldir_tarpit_shed_total[5m]) &gt; 50 (for 2m)</td>
+                <td><span class="badge-warn">warning</span></td>
+              </tr>
+              <tr>
+                <td class="mono">HaldirPersistBackpressure</td>
+                <td class="mono">increase(haldir_persist_dropped_total[5m]) &gt; 0 (for 1m)</td>
+                <td><span class="badge-warn">warning</span></td>
+              </tr>
+              <tr>
+                <td class="mono">HaldirWafOrExploitTrapBurst</td>
+                <td class="mono">increase(haldir_waf_bridge_alerts_total[5m]) + increase(haldir_exploit_traps_total[5m]) &gt; 10 (for 1m)</td>
+                <td><span class="badge-warn">warning</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2 id="secrets">Secret Hygiene &amp; Key Files</h2>
+        <p>
+          No secret literals in <code>haldir.toml</code>; redacted from logs and reports.
+        </p>
+        <ul>
+          <li><strong><code>*_env</code> / <code>{VAR}_FILE</code>:</strong> <code>HALDIR_CANARY_SECRET</code>, <code>HALDIR_INGEST_SECRET</code>, <code>HALDIR_WEBHOOK_SECRET</code>, <code>HALDIR_CLOUDFLARE_API_TOKEN</code>, <code>HALDIR_CROWDSEC_API_KEY</code> read <code>{VAR}_FILE</code>; <code>llm.tier{1,2}_api_key_env</code> env-only.</li>
+          <li><strong>Keys (<code>0600</code>):</strong> <code>haldir-node.key</code> + <code>haldir-mldsa65.{sk,pk}</code>; override both via <code>HALDIR_ML_DSA_PK_FILE</code> + <code>HALDIR_ML_DSA_SK_FILE</code> (fail-closed).</li>
+          <li><strong>Rotation:</strong> Bump <code>canary.active_key_version</code>, set <code>canary.previous_secrets_env</code> (<code>ver:secret</code>), send <code>SIGHUP</code>.</li>
+        </ul>
+      </div>
+
+      <nav class="docs-pager" aria-label="Pagination">
+        <a class="pager-link" href="../waf-sinks/">
+          <span>← Previous</span>
+          <strong>WAF Bridge &amp; Sinks</strong>
+        </a>
+        <a class="pager-link is-next" href="../benchmarks/">
+          <span>Next →</span>
+          <strong>Benchmarks &amp; Proofs</strong>
+        </a>
+      </nav>
+    </main>
+
+    <aside class="docs-toc" aria-label="On this page">
+      <div class="docs-toc-inner">
+        <p class="toc-title">On this page</p>
+        <ul class="toc-list" data-toc-list></ul>
+      </div>
+    </aside>
+  </div>
+
+  <footer class="site-footer">
+    <div class="hm-container">
+      <div class="footer-bottom">
+        <span>HALDIR · APACHE-2.0 · SINGLE-BINARY ACTIVE DECEPTION PROXY</span>
+        <span>
+          <a href="../../">Home</a> ·
+          <a href="../../llms.txt">llms.txt</a> ·
+          <a href="https://github.com/egeominotti/haldir" target="_blank" rel="noopener noreferrer">GitHub</a> ·
+          <a href="https://github.com/egeominotti/haldir/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">Security</a>
+        </span>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

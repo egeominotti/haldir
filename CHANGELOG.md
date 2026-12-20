@@ -5,6 +5,18 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-20
+
+### Changed
+
+- **Universal Static Linux Installer Default (`scripts/install.sh`)**: Default Linux installs now select the statically linked `-musl` archive (`haldir-linux-x64-musl` / `haldir-linux-arm64-musl`) with zero glibc version dependency across Debian 11/12/13, Ubuntu 20.04–24.04, Rocky/RHEL 8/9, Alpine, and ARM64 IoT. Added `--libc auto|musl|glibc` (`HALDIR_LIBC`) with automatic `--offline-dir` glibc fallback.
+- **Custom Multi-Page Developer Documentation (`docs-site/`)**: Redesigned from scratch as a zero-dependency custom static site with an interactive wire-level hero Honeypot Simulator, in-browser monochrome `haldir top` TUI simulator, interactive flow diagram, 5-template maze previewer, 6-proxy switcher, 6 concise multi-page guides (`/docs/*`), global `⌘K` search, `/llms.txt`, and WCAG AA Dark + Light themes.
+
+### Fixed
+
+- **`noexec` `/tmp` & Smoke-Check Diagnostics (`scripts/install.sh`)**: Run pre-install `--version` smoke check on the staged temporary binary inside `$BIN_DIR` (working cleanly on hardened servers with `noexec` `/tmp`) and surface the real OS/loader stderr diagnostic on failure.
+- **Graceful `haldir top` SQLite Fallback (`crates/haldir-cli/src/top/mod.rs`)**: Non-root users running `haldir top` without read/write permission on auto-discovered `/var/lib/haldir/haldir.db` gracefully fall back to live Prometheus polling instead of exiting with a database permission error.
+
 ## [0.1.2] - 2026-12-20
 
 ### Changed

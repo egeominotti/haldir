@@ -1,0 +1,704 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Reverse Proxies &amp; Listener Separation — Haldir Docs</title>
+  <meta name="description" content="Isolate data-plane /_haldir/check (:9091) from control-plane admin (:9090), prevent header spoofing, and wire Nginx, Caddy, Traefik, Envoy, HAProxy, and Kubernetes Ingress.">
+  <meta name="haldir-root" content="../../">
+  <meta name="theme-color" content="#09090b">
+  <link rel="icon" href="../../favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../../styles.css">
+  <link rel="describedby" type="text/markdown" title="Haldir llms.txt" href="../../llms.txt">
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("haldir-theme") || localStorage.getItem("haldir-docs-theme");
+        if (t !== "light" && t !== "dark") t = "dark";
+        document.documentElement.setAttribute("data-theme", t);
+        var m = document.querySelector('meta[name="theme-color"]');
+        if (m) m.setAttribute("content", t === "light" ? "#ffffff" : "#09090b");
+      } catch (_) {}
+    })();
+  </script>
+  <script src="../../search-index.js" defer></script>
+  <script src="../../app.js" defer></script>
+</head>
+<body class="page-docs" data-page="docs">
+  <a class="skip-link" href="#main-content">Skip to content</a>
+
+  <header class="site-header">
+    <div class="site-header-inner">
+      <div class="header-left">
+        <button id="mobile-menu-btn" class="icon-btn mobile-menu-btn" type="button" data-drawer-open aria-label="Open navigation menu" aria-controls="docs-sidebar" aria-expanded="false">
+          <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"/>
+          </svg>
+        </button>
+        <a class="brand-link" href="../../">
+          <img class="brand-logo" src="../../favicon.svg" alt="" width="24" height="24">
+          <span class="brand-name"><span class="brand-prefix">[&gt;]</span>HALDIR</span>
+        </a>
+        <span class="version-pill">v0.1.3</span>
+      </div>
+
+      <nav class="top-nav" aria-label="Primary navigation">
+        <a class="top-nav-link" href="../../docs/">Docs</a>
+        <a class="top-nav-link" href="../../docs/detection/">Detection</a>
+        <a class="top-nav-link is-active" href="../../docs/proxies/" aria-current="page">Proxies</a>
+        <a class="top-nav-link" href="../../docs/waf-sinks/">WAF &amp; Sinks</a>
+        <a class="top-nav-link" href="../../docs/cli/">CLI</a>
+        <a class="top-nav-link" href="../../docs/benchmarks/">Benchmarks</a>
+      </nav>
+
+      <div class="header-right">
+        <button class="search-btn" type="button" data-search-open aria-label="Search documentation">
+          <span>Search</span>
+          <span class="search-btn-keys"><kbd>⌘K</kbd></span>
+        </button>
+        <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle color theme" aria-pressed="false">
+          <span data-theme-icon aria-hidden="true"></span>
+        </button>
+        <a class="icon-btn" href="https://github.com/egeominotti/haldir" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
+
+  <div class="docs-layout">
+    <aside id="docs-sidebar" class="docs-sidebar" aria-label="Documentation sidebar">
+      <nav aria-label="Documentation pages">
+        <div class="sidebar-group">
+          <p class="sidebar-group-title">START</p>
+          <ul class="sidebar-list">
+            <li><a class="sidebar-link" href="../../docs/">Getting Started</a></li>
+            <li><a class="sidebar-link" href="../../docs/detection/">Detection &amp; Mazes</a></li>
+          </ul>
+        </div>
+        <div class="sidebar-group">
+          <p class="sidebar-group-title">INTEGRATION</p>
+          <ul class="sidebar-list">
+            <li><a class="sidebar-link is-active" href="../../docs/proxies/" aria-current="page">Reverse Proxies</a></li>
+            <li><a class="sidebar-link" href="../../docs/waf-sinks/">WAF Bridge &amp; Sinks</a></li>
+          </ul>
+        </div>
+        <div class="sidebar-group">
+          <p class="sidebar-group-title">OPERATIONS</p>
+          <ul class="sidebar-list">
+            <li><a class="sidebar-link" href="../../docs/cli/">CLI, TUI &amp; SIGHUP</a></li>
+            <li><a class="sidebar-link" href="../../docs/benchmarks/">Benchmarks &amp; Proofs</a></li>
+          </ul>
+        </div>
+      </nav>
+    </aside>
+
+    <main id="main-content" class="docs-article">
+      <div class="docs-prose">
+        <p class="docs-eyebrow">INTEGRATION // INGRESS ARCHITECTURE</p>
+        <h1>Reverse Proxies &amp; Listener Separation</h1>
+        <p>
+          Isolate data-plane forward-auth (<code>:9091</code>) from control-plane admin (<code>:9090</code>) so proxies never reach metrics or ingest.
+        </p>
+
+        <h2 id="listeners">Listener Separation Architecture</h2>
+        <div id="listener-separation"></div>
+        <p>
+          Set <code>http.check_listen_addr</code> to mount only <code>/_haldir/check*</code> on <code>:9091</code>; omitting it falls back to <code>:9090</code>.
+        </p>
+
+        <div class="code-card">
+          <div class="code-header">
+            <span class="code-label">// topology :: data-plane vs control-plane</span>
+            <button class="copy-btn" type="button" data-copy>Copy</button>
+          </div>
+<pre><code>Client ──▶ Reverse Proxy (Nginx / Caddy / Traefik / Envoy / HAProxy / K8s)
+              │
+              ├──(1) forward-auth ──▶ 127.0.0.1:9091  [DATA PLANE: /_haldir/check ONLY]
+              │                         ├── 200 (allow)   ──▶ Real Upstream (127.0.0.1:3000)
+              │                         ├── 403/418 tarpit ──▶ 127.0.0.1:8080 [TARPIT / MAZE]
+              │                         └── 403 (block)   ──▶ 403 Forbidden
+              │
+              └──(X) NO ACCESS ─────▶ 127.0.0.1:9090  [CONTROL PLANE: LOOPBACK / MGMT ONLY]
+                                        ├── GET  /metrics
+                                        ├── POST /_haldir/ingest/canary-trip (HMAC-SHA256)
+                                        └── POST /_haldir/ingest/waf-alert   (HMAC-SHA256)
+
+SSH Client ─────────────────────────▶ :2222           [PQ-SSH HONEYPOT: russh + VFS]</code></pre>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Config Key</th>
+                <th>Default Bind</th>
+                <th>Routes / Role</th>
+                <th>Exposure</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="mono">http.check_listen_addr</td>
+                <td class="mono">127.0.0.1:9091</td>
+                <td><code>/_haldir/check*</code> only (lock-free <code>BanTable</code> + canary check).</td>
+                <td>Proxy data plane only.</td>
+              </tr>
+              <tr>
+                <td class="mono">http.admin_listen_addr</td>
+                <td class="mono">127.0.0.1:9090</td>
+                <td><code>/metrics</code>, <code>/_haldir/ingest/{canary-trip,waf-alert}</code>.</td>
+                <td>Loopback / mgmt VLAN.</td>
+              </tr>
+              <tr>
+                <td class="mono">http.listen_addr</td>
+                <td class="mono">127.0.0.1:8080</td>
+                <td>Zero-LLM tarpit, <code>/mcp</code>, <code>/sse</code>, <code>/_internal/verify</code>, or inline proxy.</td>
+                <td>Tarpit target / PQ-TLS ingress.</td>
+              </tr>
+              <tr>
+                <td class="mono">ssh.listen_addr</td>
+                <td class="mono">127.0.0.1:2222</td>
+                <td>PQ <code>russh</code> shell (<code>mlkem768x25519-sha256</code>) + slow tarpit.</td>
+                <td>Public TCP / L4 LB (<code>proxy_protocol_v2</code>).</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3 id="check-contract"><code>/_haldir/check</code> Response Contract</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Verdict</th>
+                <th>Status</th>
+                <th>Response Headers</th>
+                <th>Proxy Routing</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Allow / Allowlisted</strong></td>
+                <td class="mono">200 OK</td>
+                <td class="mono">X-Haldir-Decision: allow</td>
+                <td>Forward to real upstream.</td>
+              </tr>
+              <tr>
+                <td><strong>Tarpit (AI Agent)</strong></td>
+                <td class="mono">403 (or 418 via <code>?tarpit_status=418</code>)</td>
+                <td class="mono">X-Haldir-Decision: tarpit<br>X-Haldir-Action: tarpit</td>
+                <td>Route to <code>127.0.0.1:8080</code> (unbuffered).</td>
+              </tr>
+              <tr>
+                <td><strong>Hard Block</strong></td>
+                <td class="mono">403 Forbidden</td>
+                <td class="mono">X-Haldir-Decision: block</td>
+                <td>Return <code>403 Forbidden</code>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3 id="pq-tls">Native Post-Quantum TLS 1.3</h3>
+        <p>
+          Set <code>http.tls_cert_path</code> and <code>http.tls_key_path</code> for native <code>aws-lc-rs</code> TLS 1.3 (<code>X25519MLKEM768</code>); partial or invalid PEM fails closed.
+        </p>
+
+        <h2 id="anti-spoofing">Anti-Spoofing, Streaming &amp; Fail-Open Budget</h2>
+
+        <div class="callout callout-warn">
+          <p class="callout-title">[!] Nginx &amp; Kubernetes Anti-Spoofing</p>
+          <p>
+            <code>auth_request</code> rejects <code>418</code> as <code>500</code>; capture <code>$upstream_http_x_haldir_action</code> via <code>auth_request_set</code> (<strong>never</strong> <code>$http_x_haldir_action</code>) and keep <code>proxy_intercept_errors off;</code>.
+          </p>
+        </div>
+
+        <ul>
+          <li><strong>Unbuffered tarpit:</strong> Set <code>proxy_buffering off;</code> (Nginx/K8s) or <code>flush_interval -1</code> (Caddy) on <code>:8080</code>.</li>
+          <li><strong>Fail-open budget:</strong> <code>inline_decision_timeout_ms = 10</code> fails open (<code>haldir_inline_fail_open_total</code>) for non-blocked actors.</li>
+          <li><strong>Subrequest timeouts:</strong> Use <code>50ms</code> in Nginx/K8s and <code>0.05s</code> + <code>failure_mode_allow: true</code> in Envoy.</li>
+        </ul>
+
+        <h2 id="snippets">Hardened Reverse Proxy Snippets</h2>
+        <p>
+          All six configs ship verbatim inside <code>install.sh</code> (export without root):
+        </p>
+
+        <div class="code-card">
+          <div class="code-header">
+            <span class="code-label">$ bash :: export proxy configs</span>
+            <button class="copy-btn" type="button" data-copy>Copy</button>
+          </div>
+<pre><code># Print one config to stdout (nginx|caddy|traefik|envoy|haproxy|k8s)
+sh install.sh --print-proxy nginx
+
+# Write all 6 configs to ./proxies/*.conf without root
+sh install.sh --proxy all --proxy-out ./proxies</code></pre>
+        </div>
+
+        <div data-tabs>
+          <div class="tabs-bar" role="tablist" aria-label="Hardened reverse proxy snippets">
+            <button class="tab-btn" type="button" role="tab" data-tab-target="nginx" aria-controls="nginx" aria-selected="true">Nginx</button>
+            <button class="tab-btn" type="button" role="tab" data-tab-target="caddy" aria-controls="caddy" aria-selected="false">Caddy</button>
+            <button class="tab-btn" type="button" role="tab" data-tab-target="traefik" aria-controls="traefik" aria-selected="false">Traefik</button>
+            <button class="tab-btn" type="button" role="tab" data-tab-target="envoy" aria-controls="envoy" aria-selected="false">Envoy</button>
+            <button class="tab-btn" type="button" role="tab" data-tab-target="haproxy" aria-controls="haproxy" aria-selected="false">HAProxy</button>
+            <button class="tab-btn" type="button" role="tab" data-tab-target="kubernetes" aria-controls="kubernetes" aria-selected="false">Kubernetes Ingress</button>
+          </div>
+
+          <div id="nginx" class="tab-panel" role="tabpanel" data-tab-panel>
+            <div class="code-card">
+              <div class="code-header">
+                <span class="code-label">// nginx :: auth_request + $upstream_http_x_haldir_action</span>
+                <button class="copy-btn" type="button" data-copy>Copy</button>
+              </div>
+<pre><code># Haldir universal auth_request integration for Nginx
+# Keeps proxy_intercept_errors off so real upstream 403s pass through untouched,
+# and captures Haldir's response header via $upstream_http_x_haldir_action
+# (never client-supplied request headers).
+# Assumes:
+#   - Real upstream app listens on 127.0.0.1:3000
+#   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
+#   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
+
+upstream real_app {
+    server 127.0.0.1:3000;
+    keepalive 64;
+}
+
+upstream haldir_check {
+    server 127.0.0.1:9091;
+    keepalive 32;
+}
+
+upstream haldir_tarpit {
+    server 127.0.0.1:8080;
+    keepalive 32;
+}
+
+server {
+    listen 80;
+    server_name example.internal;
+
+    location = /_haldir/check {
+        internal;
+        proxy_pass http://haldir_check/_haldir/check;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header X-Original-URI $request_uri;
+        proxy_set_header X-Forwarded-Uri $request_uri;
+        proxy_set_header X-Forwarded-Method $request_method;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_connect_timeout 50ms;
+        proxy_read_timeout 50ms;
+    }
+
+    location @haldir_denied {
+        if ($haldir_action != "tarpit") {
+            return 403 "Forbidden\n";
+        }
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_buffering off;
+        proxy_pass http://haldir_tarpit;
+    }
+
+    location / {
+        auth_request /_haldir/check;
+        auth_request_set $haldir_decision $upstream_http_x_haldir_decision;
+        auth_request_set $haldir_action $upstream_http_x_haldir_action;
+        proxy_intercept_errors off;
+        error_page 403 = @haldir_denied;
+
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_buffering off;
+        proxy_pass http://real_app;
+    }
+}</code></pre>
+            </div>
+          </div>
+
+          <div id="caddy" class="tab-panel" role="tabpanel" data-tab-panel hidden>
+            <div class="code-card">
+              <div class="code-header">
+                <span class="code-label">// caddy :: forward_auth + flush_interval -1</span>
+                <button class="copy-btn" type="button" data-copy>Copy</button>
+              </div>
+<pre><code># Haldir universal forward_auth integration for Caddy 2.x
+# Assumes:
+#   - Real upstream app listens on 127.0.0.1:3000
+#   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
+#   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
+
+example.internal {
+	handle {
+		forward_auth 127.0.0.1:9091 {
+			uri /_haldir/check
+			copy_headers X-Haldir-Decision X-Haldir-Action
+			header_up X-Forwarded-Uri {uri}
+			header_up X-Forwarded-Method {method}
+			header_up X-Forwarded-Host {host}
+			header_up X-Real-IP {remote_host}
+			@tarpit header X-Haldir-Action tarpit
+			handle_response @tarpit {
+				reverse_proxy 127.0.0.1:8080 {
+					flush_interval -1
+					header_up X-Real-IP {remote_host}
+					header_up X-Forwarded-For {remote_host}
+				}
+			}
+			@blocked header X-Haldir-Decision block
+			handle_response @blocked {
+				respond "Forbidden" 403
+			}
+		}
+
+		reverse_proxy 127.0.0.1:3000 {
+			flush_interval -1
+		}
+	}
+}</code></pre>
+            </div>
+          </div>
+
+          <div id="traefik" class="tab-panel" role="tabpanel" data-tab-panel hidden>
+            <div class="code-card">
+              <div class="code-header">
+                <span class="code-label">// traefik :: forwardAuth + ?tarpit_status=418</span>
+                <button class="copy-btn" type="button" data-copy>Copy</button>
+              </div>
+<pre><code># Haldir universal forwardAuth integration for Traefik v3
+# Uses ?tarpit_status=418 so the errors middleware catches ONLY Haldir tarpit decisions
+# without hijacking legitimate upstream 403 or Haldir hard-block 403 responses.
+# Assumes:
+#   - Real upstream app listens on 127.0.0.1:3000
+#   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
+#   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
+
+http:
+  middlewares:
+    haldir-check:
+      forwardAuth:
+        address: "http://127.0.0.1:9091/_haldir/check?tarpit_status=418"
+        trustForwardHeader: true
+        authResponseHeaders:
+          - "X-Haldir-Decision"
+          - "X-Haldir-Action"
+    haldir-tarpit-errors:
+      errors:
+        status:
+          - "418"
+        service: haldir-tarpit-svc
+        query: "/{url}"
+
+  routers:
+    app-router:
+      rule: "Host(`example.internal`)"
+      entryPoints:
+        - websecure
+      middlewares:
+        - haldir-tarpit-errors
+        - haldir-check
+      service: real-app-svc
+
+  services:
+    real-app-svc:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:3000"
+    haldir-tarpit-svc:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:8080"</code></pre>
+            </div>
+          </div>
+
+          <div id="envoy" class="tab-panel" role="tabpanel" data-tab-panel hidden>
+            <div class="code-card">
+              <div class="code-header">
+                <span class="code-label">// envoy :: ext_authz v3 (failure_mode_allow: true)</span>
+                <button class="copy-btn" type="button" data-copy>Copy</button>
+              </div>
+<pre><code># Haldir ext_authz HTTP integration for Envoy Proxy (v3)
+# Assumes:
+#   - Real upstream app listens on 127.0.0.1:3000
+#   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
+#   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
+# Note: ext_authz returns 403 with X-Haldir-Decision / X-Haldir-Action directly;
+# add a Lua/Wasm filter targeting the haldir_tarpit cluster to stream tarpit responses.
+
+static_resources:
+  listeners:
+    - name: ingress_http
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 8000 }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: ingress_http
+                route_config:
+                  name: local_route
+                  virtual_hosts:
+                    - name: backend
+                      domains: ["*"]
+                      routes:
+                        - match: { prefix: "/" }
+                          route: { cluster: real_app }
+                http_filters:
+                  - name: envoy.filters.http.ext_authz
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+                      transport_api_version: V3
+                      failure_mode_allow: true
+                      http_service:
+                        server_uri:
+                          uri: http://127.0.0.1:9091
+                          cluster: haldir_check
+                          timeout: 0.05s
+                        path_prefix: /_haldir/check
+                        authorization_request:
+                          allowed_headers:
+                            patterns:
+                              - exact: authorization
+                              - exact: x-api-key
+                              - exact: cookie
+                              - exact: x-forwarded-for
+                              - exact: x-forwarded-uri
+                              - exact: user-agent
+                        authorization_response:
+                          allowed_client_headers:
+                            patterns:
+                              - exact: x-haldir-decision
+                              - exact: x-haldir-action
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+  clusters:
+    - name: real_app
+      type: STATIC
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: real_app
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: 3000 }
+    - name: haldir_check
+      type: STATIC
+      connect_timeout: 0.05s
+      load_assignment:
+        cluster_name: haldir_check
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: 9091 }
+    - name: haldir_tarpit
+      type: STATIC
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: haldir_tarpit
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: 8080 }</code></pre>
+            </div>
+          </div>
+
+          <div id="haproxy" class="tab-panel" role="tabpanel" data-tab-panel hidden>
+            <div class="code-card">
+              <div class="code-header">
+                <span class="code-label">// haproxy :: PROXY v2 + lua.haldir_check</span>
+                <button class="copy-btn" type="button" data-copy>Copy</button>
+              </div>
+<pre><code># Haldir integration for HAProxy (PROXY protocol v2 + /_haldir/check routing)
+# Assumes:
+#   - Real upstream app listens on 127.0.0.1:3000
+#   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
+#   - Haldir inline/tarpit listener (with proxy_protocol_v2 = true) listens on 127.0.0.1:8080
+
+global
+    log stdout format raw local0
+    maxconn 4096
+
+defaults
+    mode http
+    timeout connect 500ms
+    timeout client  30s
+    timeout server  30s
+
+frontend http_ingress
+    bind *:443 ssl crt /etc/ssl/certs/site.pem
+    option forwardfor
+
+    # lua.haldir_check queries http://127.0.0.1:9091/_haldir/check (fail-open)
+    # and sets txn.haldir_action / txn.haldir_decision from Haldir's response headers.
+    http-request lua.haldir_check if { path_beg / }
+    use_backend haldir_tarpit if { var(txn.haldir_action) -m str tarpit }
+    http-request deny deny_status 403 if { var(txn.haldir_decision) -m str block }
+
+    default_backend real_app
+
+backend real_app
+    option http-keep-alive
+    server app1 127.0.0.1:3000 check
+
+backend haldir_check
+    timeout connect 50ms
+    timeout server 50ms
+    server haldir_check1 127.0.0.1:9091 check
+
+backend haldir_tarpit
+    # Forward true client IP via binary PROXY protocol v2
+    server tarpit1 127.0.0.1:8080 send-proxy-v2 check</code></pre>
+            </div>
+          </div>
+
+          <div id="kubernetes" class="tab-panel" role="tabpanel" data-tab-panel hidden>
+            <div class="code-card">
+              <div class="code-header">
+                <span class="code-label">// k8s :: Ingress-NGINX auth-url</span>
+                <button class="copy-btn" type="button" data-copy>Copy</button>
+              </div>
+<pre><code># Haldir external auth integration for Kubernetes NGINX Ingress Controller
+# Captures Haldir's response header via $upstream_http_x_haldir_action
+# (never client-supplied request headers) with proxy_intercept_errors off.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: protected-app
+  namespace: production
+  annotations:
+    nginx.ingress.kubernetes.io/auth-url: "http://haldir-check.haldir.svc.cluster.local:9091/_haldir/check"
+    nginx.ingress.kubernetes.io/auth-method: "GET"
+    nginx.ingress.kubernetes.io/auth-response-headers: "X-Haldir-Decision,X-Haldir-Action"
+    nginx.ingress.kubernetes.io/auth-snippet: |
+      proxy_set_header X-Forwarded-Uri $request_uri;
+      proxy_set_header X-Original-URI $request_uri;
+      proxy_set_header X-Forwarded-Method $request_method;
+      proxy_set_header X-Forwarded-Host $host;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_connect_timeout 50ms;
+      proxy_read_timeout 50ms;
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      auth_request_set $haldir_action $upstream_http_x_haldir_action;
+      proxy_buffering off;
+      proxy_intercept_errors off;
+      error_page 403 = @haldir_denied;
+    nginx.ingress.kubernetes.io/server-snippet: |
+      location @haldir_denied {
+        if ($haldir_action != "tarpit") {
+          return 403 "Forbidden\n";
+        }
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_buffering off;
+        proxy_pass http://haldir-tarpit.haldir.svc.cluster.local:8080;
+      }
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: app.example.internal
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: real-app
+                port:
+                  number: 3000</code></pre>
+            </div>
+          </div>
+        </div>
+
+        <h2 id="nat-proxy-v2"><code>trusted_proxies</code>, NAT-Safe Blocking &amp; PROXY Protocol v2</h2>
+        <p>
+          Configure proxy trust, shared-NAT isolation, and L4 preambles in <code>haldir.toml</code>:
+        </p>
+
+        <h3 id="trusted-proxies"><code>trusted_proxies</code> &amp; Right-to-Left XFF</h3>
+        <ul>
+          <li><strong>Defaults:</strong> <code>["127.0.0.1/8", "::1/128"]</code>; add ingress or pod CIDRs (e.g., <code>10.244.0.0/16</code>).</li>
+          <li><strong>Trust boundary:</strong> Honors <code>X-Forwarded-*</code>, <code>X-Real-IP</code>, <code>X-Original-URI</code>, <code>X-JA4</code>, and PROXY v2 from trusted peers only.</li>
+          <li><strong>Right-to-left XFF:</strong> Stops at the first untrusted hop to block client-injected spoofing.</li>
+        </ul>
+
+        <h3 id="nat-safe">NAT-Safe Blocking (<code>nat_safe_inline_blocking = true</code>)</h3>
+        <p>
+          Keys on method-invariant <code>ActorKey::Session { ip, fingerprint }</code> (BLAKE3 of header order, <code>User-Agent</code>, <code>X-JA4</code>) for shared NATs.
+        </p>
+
+        <h3 id="proxy-protocol-v2">HAProxy &amp; L4 <code>PROXY protocol v2</code></h3>
+        <p>
+          Enable <code>http.proxy_protocol_v2</code> / <code>ssh.proxy_protocol_v2</code> for HAProxy <code>send-proxy-v2</code> or AWS NLB (Kani-verified <code>parse_proxy_v2_header</code>).
+        </p>
+
+        <div class="code-card">
+          <div class="code-header">
+            <span class="code-label">// haldir.toml :: forward_auth + NAT-safe + PROXY v2</span>
+            <button class="copy-btn" type="button" data-copy>Copy</button>
+          </div>
+<pre><code>mode = "forward_auth"
+shadow_mode = false
+allowlist_cidrs = ["127.0.0.1/8", "::1/128", "10.0.0.0/8"]
+trusted_proxies = ["127.0.0.1/8", "::1/128"]
+inline_decision_timeout_ms = 10
+nat_safe_inline_blocking = true
+blocked_ai_sink = "tarpit"
+
+[http]
+enabled = true
+listen_addr = "127.0.0.1:8080"
+admin_listen_addr = "127.0.0.1:9090"
+check_listen_addr = "127.0.0.1:9091"
+proxy_protocol_v2 = true   # enable when HAProxy / NLB sends send-proxy-v2 to :8080
+
+[ssh]
+enabled = true
+listen_addr = "0.0.0.0:2222"
+proxy_protocol_v2 = false  # set true when SSH passes through an L4 PROXY v2 LB</code></pre>
+        </div>
+        <nav class="docs-pager" aria-label="Pagination">
+          <a class="pager-link" href="../detection/">
+            <span>← Previous</span>
+            <strong>Detection &amp; Mazes</strong>
+          </a>
+          <a class="pager-link is-next" href="../waf-sinks/">
+            <span>Next →</span>
+            <strong>WAF Bridge &amp; Sinks</strong>
+          </a>
+        </nav>
+      </div>
+    </main>
+
+    <aside class="docs-toc" aria-label="On this page">
+      <div class="docs-toc-inner">
+        <p class="toc-title">On this page</p>
+        <ul class="toc-list" data-toc-list></ul>
+      </div>
+    </aside>
+  </div>
+</body>
+</html>

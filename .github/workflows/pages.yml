@@ -40,9 +40,19 @@ jobs:
           test -f _site/index.html
           test -f _site/styles.css
           test -f _site/app.js
+          test -f _site/attack-sim.js
+          test -f _site/tui-sim.js
+          test -f _site/search-index.js
           test -f _site/favicon.svg
+          test -f _site/llms.txt
           test -f _site/assets/haldir-demo.gif
-          ls -lh _site _site/assets
+          test -f _site/docs/index.html
+          test -f _site/docs/detection/index.html
+          test -f _site/docs/proxies/index.html
+          test -f _site/docs/waf-sinks/index.html
+          test -f _site/docs/cli/index.html
+          test -f _site/docs/benchmarks/index.html
+          ls -lh _site _site/assets _site/docs
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

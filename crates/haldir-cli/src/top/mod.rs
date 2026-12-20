@@ -76,7 +76,13 @@ pub async fn run_top(opts: TopOptions) -> Result<(), CliError> {
         opts.sqlite_path.as_deref(),
     );
     let store = match cfg.sqlite_path.as_deref() {
-        Some(path) if path.exists() => Some(SqliteStore::open(path)?),
+        Some(path) if path.exists() => {
+            if opts.sqlite_path.is_some() {
+                Some(SqliteStore::open(path)?)
+            } else {
+                SqliteStore::open(path).ok()
+            }
+        }
         _ => None,
     };
     let interval = Duration::from_millis(opts.interval_ms.max(100));

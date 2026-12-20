@@ -1,0 +1,75 @@
+# Haldir — Active Deception Proxy & Zero-LLM AI Tarpit
+
+> Self-hosted single-binary Rust active-deception proxy and perimeter honeypot for HTTP, MCP, VLM, PQ-SSH, Linux eBPF XDP, and Cilium Tetragon. Hides passive instructions in HTML comments and discovery surfaces to separate autonomous AI agents from normal traffic, then traps them in an infinite deterministic zero-LLM maze while keeping humans and Googlebot at 0.00% false positives.
+
+- Website: https://egeominotti.github.io/haldir/
+- Repository: https://github.com/egeominotti/haldir
+- License: Apache-2.0
+- Latest Release: v0.1.3 (static Linux x64 / ARM64 musl default & glibc)
+
+## Key Verified Metrics
+
+- False positives (humans & Googlebot): 0.00% FP
+- Haldir-Bench Quality Index: 97.50/100 HQI
+- Check drop throughput (`/_haldir/check`): 288,969 req/s (p50 182 us, p99 1.27 ms, 0 errors)
+- Check allow throughput (`/_haldir/check`): 269,393 req/s (p50 192 us, p99 1.28 ms, 0 errors)
+- Inline reverse proxy throughput: 111,961 req/s (p50 534 us); 100,318 req/s at 100% tarpit saturation (0 errors across 1.01M reqs)
+- Linux XDP LpmTrie (6.8 / 6.12): 1.1 us pass / 1.6–2.3 us drop (kernel allowlist beats blocklist)
+- Tarpit LLM cost: 0 LLM calls (deterministic Tier-0 `blake3` + `ChaCha8Rng` vertical mazes)
+- Resident memory: 15–26 MiB (38 MiB flat under soak, 0 FD leaks)
+- Assurance: `#![forbid(unsafe_code)]` in userspace, TLA+ TLC + code-to-model trace refinement, 11 Kani CBMC proofs, 200-seed Chaos DST
+
+## Documentation Map
+
+- Home & Live TUI Simulator: https://egeominotti.github.io/haldir/
+- Quickstart & Profiles: https://egeominotti.github.io/haldir/docs/
+  - Fast Linux install, Enterprise systemd, Air-gapped `--offline-dir`, Docker Compose, From Source
+  - 5 starter profiles: `default`, `wordpress`, `api`, `mcp`, `k8s`
+- Detection & Trap Surfaces: https://egeominotti.github.io/haldir/docs/detection/
+  - Hidden HTML comment (`<!-- haldir-ref:... -->`), anti-filter discovery bait (`/robots.txt`, `/.well-known/agent.json`, `/llms.txt`, `x-api-schema-ref`, off-screen `aria-hidden`)
+  - 5 vertical zero-LLM mazes (`enterprise`, `wordpress`, `openapi`, `graphql`, `admin`)
+  - MCP bait tools (`/mcp`), VLM optical SVG (`/_internal/verify`), PQ-SSH decoy shell (`mlkem768x25519`), opt-in exploit traps (`http.exploit_traps = true`)
+  - NAT-safe containment via method-invariant `ActorKey::Session` (`nat_safe_inline_blocking = true`)
+- Reverse Proxies & PQ-TLS: https://egeominotti.github.io/haldir/docs/proxies/
+  - Strict listener isolation: data-plane `127.0.0.1:9091` (`/_haldir/check`) vs control-plane `127.0.0.1:9090` (`/metrics`, `/_haldir/ingest/*`)
+  - Ready-to-use templates for Caddy, Nginx, Traefik (`?tarpit_status=418`), Envoy (`ext_authz`), HAProxy (PROXY v2), Kubernetes Ingress
+  - Optional native TLS 1.3 (`X25519MLKEM768` via `aws-lc-rs`)
+- WAF Bridge, Sinks & Kernel XDP: https://egeominotti.github.io/haldir/docs/waf-sinks/
+  - HMAC-SHA256 `POST /_haldir/ingest/waf-alert` for Coraza / ModSecurity and Cloudflare Workers
+  - SQLite WAL transactional outbox sinks: Cloudflare IP Lists, CrowdSec LAPI, Slack, Discord, OCSF v1.1, `ML-DSA-65` + HMAC SIEM webhooks
+  - Linux Aya XDP `LpmTrie` (`ALLOWLIST_V4`/`ALLOWLIST_V6`), `nftables`/`pf`, Cilium Tetragon gRPC/JSON
+- CLI, SOC TUI & Operations: https://egeominotti.github.io/haldir/docs/cli/
+  - `haldir top` (4-tab monochrome SOC TUI + `--demo` + `--once`), `haldir report` (Markdown/JSON kill-chain & ROI), `SIGHUP` zero-downtime hot-reload, Prometheus alerts
+- Benchmarks & Formal Proofs: https://egeominotti.github.io/haldir/docs/benchmarks/
+  - Throughput tables, `Haldir-Bench` (`HQI` & `MCC`), TLA+, 11 Kani proofs, Chaos DST, comparison vs Cloudflare AI Labyrinth / Anubis / Nepenthes / Cowrie
+
+## Verified Quickstart Commands
+
+```bash
+# Try in 5 seconds (static Linux x64 / ARM64, SHA-256 verified automatically)
+curl -fsSLO https://github.com/egeominotti/haldir/releases/latest/download/install.sh
+sh install.sh && haldir top --demo
+
+# Production in 10 seconds (hardened systemd + auto-detects WordPress/K8s & Nginx/Caddy/Traefik)
+sudo sh install.sh --systemd --profile auto
+
+# Air-gapped bundle + Ansible/Terraform JSON output
+sudo sh install.sh --offline-dir ./haldir-bundle --systemd --profile k8s --json
+
+# Preflight checks, proxy snippet printer, and atomic rollback
+sh install.sh --doctor
+sh install.sh --print-proxy nginx
+sudo sh install.sh --rollback --systemd
+```
+
+## CLI Subcommands (`haldir`)
+
+- `haldir init --profile default|wordpress|api|mcp|k8s --output haldir.toml --data-dir ./haldir-data`
+- `haldir run --config haldir.toml [--quiet]`
+- `haldir validate-config --config haldir.toml`
+- `haldir canary generate --kind route|aws-key|bearer|api-key|mcp-tool|semantic|ssh-pubkey --config haldir.toml`
+- `haldir canary revoke --id <16-hex-id> --config haldir.toml`
+- `haldir top [--config haldir.toml] [--demo] [--once] [--interval-ms 1000]`
+- `haldir report [--format markdown|json] [--actor <substr>] [--since-hours 24] [--output file]`
+- `haldir sim --seeds 200 --ticks 1000 [--mode standalone|inline]`
+- `haldir eval [--seed 1]`

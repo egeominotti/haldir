@@ -45,22 +45,10 @@ case "$(uname -s):$(uname -m)" in
             BIN_NAME="haldir-darwin-x64"
         fi
         ;;
-    Linux:x86_64|Linux:amd64) BIN_NAME="haldir-linux-x64" ;;
-    Linux:aarch64|Linux:arm64) BIN_NAME="haldir-linux-arm64" ;;
+    Linux:x86_64|Linux:amd64) BIN_NAME="haldir-linux-x64-musl" ;;
+    Linux:aarch64|Linux:arm64) BIN_NAME="haldir-linux-arm64-musl" ;;
     *) fail "unsupported host platform $(uname -s)/$(uname -m)" ;;
 esac
-if [[ "$(uname -s)" == "Linux" ]]; then
-    if [[ -f /etc/alpine-release ]] || (ldd --version 2>&1 || true) | grep -qi musl; then
-        BIN_NAME="${BIN_NAME}-musl"
-    else
-        for musl_ld in /lib/ld-musl-*.so.1; do
-            if [[ -e "${musl_ld}" ]]; then
-                BIN_NAME="${BIN_NAME}-musl"
-                break
-            fi
-        done
-    fi
-fi
 ARCHIVE_NAME="${BIN_NAME}.tar.gz"
 
 # 3. CLI help, dry-run, and dry-run --systemd assertions.
@@ -136,7 +124,7 @@ with tarfile.open(archive_path, "w:gz") as tf:
         info.size = len(script)
         tf.addfile(info, io.BytesIO(script))
     elif mode == "broken":
-        script = b"#!/bin/sh\nexit 1\n"
+        script = b"#!/bin/sh\necho 'simulated loader error: GLIBC_2.39 not found' >&2\nexit 1\n"
         info = tarfile.TarInfo(name=bin_name)
         info.mode = 0o755
         info.size = len(script)
@@ -293,13 +281,15 @@ fi
 [[ "$("${EXACT_BIN_DIR}/haldir" --version)" == "haldir 0.1.0" ]] || fail "expected upgrade from 0.1.0-beta.1 to 0.1.0"
 pass "exact version check upgraded 0.1.0-beta.1 -> 0.1.0"
 
-# 8. Atomic rollback / protection: broken upgrade leaves original working binary untouched.
+# 8. Atomic rollback / protection: broken upgrade leaves original working binary untouched
+#    and surfaces the staged binary's real stderr diagnostic.
 make_fake_release "${REL_DIR}" "broken"
 if HALDIR_DOWNLOAD_BASE="${BASE_URL}" "${INSTALL_SH}" --version 0.1.0 --force --no-modify-path --bin-dir "${TEST_BIN_DIR}" >/dev/null 2>"${TMP_ROOT}/broken.err"; then
     fail "expected broken upgrade binary to fail"
 fi
+grep -qF "GLIBC_2.39 not found" "${TMP_ROOT}/broken.err" || fail "broken smoke check hid stderr diagnostic: $(cat "${TMP_ROOT}/broken.err")"
 [[ "$("${TEST_BIN_DIR}/haldir" --version)" == "haldir 0.1.0" ]] || fail "original working binary was corrupted after failed upgrade"
-pass "broken upgrade failed cleanly and preserved working binary"
+pass "broken upgrade failed cleanly, surfaced stderr diagnostic, and preserved working binary"
 
 # 9. Uninstall removes binary and .prev.
 cp "${TEST_BIN_DIR}/haldir" "${TEST_BIN_DIR}/haldir.prev"
@@ -324,10 +314,19 @@ if grep -q 'ls /lib64/ld-linux' "${INSTALL_SH}"; then
 fi
 pass "systemd existing-key safety guard and POSIX glibc loader check"
 
-# 10. --profile validation, --help completeness, and updated Next steps.
-for flag in '--profile' '--proxy' '--print-proxy' '--proxy-out' '--offline-dir' '--rollback' '--doctor' '--json' 'HALDIR_PROFILE' 'HALDIR_PROXY' 'HALDIR_OFFLINE_DIR'; do
+# 10. --profile & --libc validation, --help completeness, and updated Next steps.
+for flag in '--profile' '--libc' '--proxy' '--print-proxy' '--proxy-out' '--offline-dir' '--rollback' '--doctor' '--json' 'HALDIR_PROFILE' 'HALDIR_LIBC' 'HALDIR_PROXY' 'HALDIR_OFFLINE_DIR'; do
     printf '%s\n' "${help_out}" | grep -qF -- "${flag}" || fail "--help missing '${flag}'"
 done
+if [[ "$(uname -s)" == "Linux" ]]; then
+    libc_glibc="$("${INSTALL_SH}" --dry-run --libc glibc --version 0.1.0 --bin-dir "${TMP_ROOT}/dry-glibc")"
+    printf '%s\n' "${libc_glibc}" | grep -qF "${BIN_NAME%-musl}.tar.gz" || fail "--libc glibc did not select glibc archive"
+    libc_musl="$("${INSTALL_SH}" --dry-run --libc musl --version 0.1.0 --bin-dir "${TMP_ROOT}/dry-musl")"
+    printf '%s\n' "${libc_musl}" | grep -qF "${BIN_NAME}.tar.gz" || fail "--libc musl did not select static musl archive"
+    if "${INSTALL_SH}" --dry-run --libc bogus --version 0.1.0 >/dev/null 2>&1; then
+        fail "expected invalid --libc bogus to fail"
+    fi
+fi
 for prof in default wordpress api mcp k8s; do
     prof_out="$("${INSTALL_SH}" --dry-run --profile "${prof}" --version 0.1.0 --bin-dir "${TMP_ROOT}/dry-prof-${prof}")"
     printf '%s\n' "${prof_out}" | grep -qF "Profile" || fail "--dry-run --profile ${prof} missing Profile line"
@@ -369,6 +368,31 @@ OFFLINE_ENV_BIN="${TMP_ROOT}/offline-env-bin"
 HALDIR_DOWNLOAD_BASE="https://invalid.invalid" HALDIR_OFFLINE_DIR="${OFFLINE_GOOD}" \
     "${INSTALL_SH}" --no-modify-path --bin-dir "${OFFLINE_ENV_BIN}" >/dev/null
 [[ "$("${OFFLINE_ENV_BIN}/haldir" --version)" == "haldir 0.1.0" ]] || fail "HALDIR_OFFLINE_DIR env install failed"
+
+if [[ "$(uname -s)" == "Linux" ]]; then
+    OFFLINE_GLIBC="${TMP_ROOT}/offline-glibc-fallback"
+    GLIBC_BIN="${BIN_NAME%-musl}"
+    GLIBC_ARCH="${GLIBC_BIN}.tar.gz"
+    python3 - "${OFFLINE_GLIBC}" "${GLIBC_BIN}" "${GLIBC_ARCH}" <<'PY'
+import hashlib, io, os, sys, tarfile
+dest, bname, aname = sys.argv[1:4]
+os.makedirs(dest, exist_ok=True)
+apath = os.path.join(dest, aname)
+with tarfile.open(apath, "w:gz") as tf:
+    script = b"#!/bin/sh\necho 'haldir 0.1.0'\n"
+    info = tarfile.TarInfo(name=bname)
+    info.mode = 0o755
+    info.size = len(script)
+    tf.addfile(info, io.BytesIO(script))
+digest = hashlib.sha256(open(apath, "rb").read()).hexdigest()
+with open(os.path.join(dest, "SHA256SUMS"), "w") as fh:
+    fh.write(f"{digest}  {aname}\n")
+PY
+    OFFLINE_GLIBC_BIN="${TMP_ROOT}/offline-glibc-bin"
+    HALDIR_DOWNLOAD_BASE="https://invalid.invalid" \
+        "${INSTALL_SH}" --offline-dir "${OFFLINE_GLIBC}" --no-modify-path --bin-dir "${OFFLINE_GLIBC_BIN}" >/dev/null
+    [[ "$("${OFFLINE_GLIBC_BIN}/haldir" --version)" == "haldir 0.1.0" ]] || fail "--offline-dir auto glibc fallback failed"
+fi
 
 OFFLINE_BADSUM="${TMP_ROOT}/offline-badsum"
 make_fake_release "${OFFLINE_BADSUM}" "good"

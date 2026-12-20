@@ -29,6 +29,7 @@ PROXY_WRITTEN_DIR=""
 PROXY_WRITTEN_LIST=""
 PROXY_WRITTEN_COUNT=0
 OFFLINE_DIR="${HALDIR_OFFLINE_DIR:-}"
+LIBC_MODE="${HALDIR_LIBC:-auto}"
 CONFIG_PATH=""
 NO_MODIFY_PATH="${HALDIR_NO_MODIFY_PATH:-0}"
 VERIFY_ATTESTATION="${HALDIR_VERIFY_ATTESTATION:-0}"
@@ -231,6 +232,7 @@ Options:
   --print-proxy <name>  Print hardened reverse-proxy config (nginx|caddy|traefik|envoy|haproxy|k8s) and exit
   --proxy-out <dir>     Write resolved reverse-proxy snippet(s) into <dir> (works without root or with --dry-run)
   --offline-dir <dir>   Air-gapped install from local directory containing archive & SHA256SUMS
+  --libc <mode>         Linux C library target: auto|musl|glibc (default: auto -> static musl)
   --from-source         Build and install from a local Haldir git checkout (cargo --locked)
   --bin-dir <dir>       Target install directory (default: /usr/local/bin as root or --systemd, else \$HOME/.haldir/bin)
   --config <path>       Optional haldir.toml path for --doctor validation
@@ -252,6 +254,7 @@ Environment variables:
   HALDIR_PROFILE             Default init profile (overridden by --profile)
   HALDIR_PROXY               Default reverse-proxy mode (overridden by --proxy)
   HALDIR_OFFLINE_DIR         Default air-gapped artifact directory (overridden by --offline-dir)
+  HALDIR_LIBC                Linux C library target: auto|musl|glibc (overridden by --libc)
   HALDIR_INSTALL_DIR         Default install directory (overridden by --bin-dir)
   HALDIR_NO_MODIFY_PATH      Set to 1 to skip PATH modification
   HALDIR_VERIFY_ATTESTATION  Set to 1 to require GitHub attestation verification
@@ -291,6 +294,11 @@ while [ $# -gt 0 ]; do
         --offline-dir)
             [ $# -ge 2 ] && [ -n "$2" ] || die "--offline-dir requires a directory path"
             OFFLINE_DIR="$2"
+            shift 2
+            ;;
+        --libc)
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--libc requires a value (auto|musl|glibc)"
+            LIBC_MODE="$2"
             shift 2
             ;;
         --from-source)
@@ -420,6 +428,17 @@ validate_proxy_mode() {
             ;;
         *)
             die "invalid proxy '$PROXY_MODE' (expected: auto, nginx, caddy, traefik, envoy, haproxy, k8s, all, or none)"
+            ;;
+    esac
+}
+
+validate_libc_mode() {
+    case "$LIBC_MODE" in
+        auto|musl|glibc)
+            return 0
+            ;;
+        *)
+            die "invalid libc '$LIBC_MODE' (expected: auto, musl, or glibc)"
             ;;
     esac
 }
@@ -977,34 +996,26 @@ detect_platform() {
                 aarch64|arm64) TARGET_ARCH="arm64" ;;
                 *) die "unsupported Linux architecture '$arch'" ;;
             esac
-            is_musl=0
-            ldd_out="$(ldd --version 2>&1 || true)"
-            if [ -f /etc/alpine-release ]; then
-                is_musl=1
-            elif printf '%s\n' "$ldd_out" | grep -qi musl; then
-                is_musl=1
-            elif printf '%s\n' "$ldd_out" | grep -Eqi 'glibc|gnu libc'; then
-                is_musl=0
-            else
-                has_glibc_ld=0
-                for glibc_ld in /lib64/ld-linux-*.so.* /lib/ld-linux-*.so.* /lib/*/ld-linux-*.so.*; do
-                    if [ -e "$glibc_ld" ]; then
-                        has_glibc_ld=1
-                        break
+            validate_libc_mode
+            case "$LIBC_MODE" in
+                musl)
+                    LIBC_SUFFIX="-musl"
+                    ;;
+                glibc)
+                    LIBC_SUFFIX=""
+                    ;;
+                auto)
+                    # Default to static musl on Linux so prebuilt binaries run across all
+                    # Linux distributions without GLIBC version mismatch (Debian 11/12/13,
+                    # Ubuntu 20.04-24.04, RHEL/Rocky 8/9, Alpine, distroless, ARM64 IoT).
+                    LIBC_SUFFIX="-musl"
+                    if [ -n "$OFFLINE_DIR" ] \
+                        && [ ! -f "${OFFLINE_DIR%/}/haldir-${TARGET_OS}-${TARGET_ARCH}-musl.tar.gz" ] \
+                        && [ -f "${OFFLINE_DIR%/}/haldir-${TARGET_OS}-${TARGET_ARCH}.tar.gz" ]; then
+                        LIBC_SUFFIX=""
                     fi
-                done
-                if [ "$has_glibc_ld" -eq 0 ]; then
-                    for musl_ld in /lib/ld-musl-*.so.1; do
-                        if [ -e "$musl_ld" ]; then
-                            is_musl=1
-                            break
-                        fi
-                    done
-                fi
-            fi
-            if [ "$is_musl" -eq 1 ]; then
-                LIBC_SUFFIX="-musl"
-            fi
+                    ;;
+            esac
             ;;
         *)
             die "unsupported operating system '$os' (supported: macOS, Linux)"
@@ -1418,14 +1429,22 @@ find_repo_root() {
 
 atomic_install_with_rollback() {
     staged_bin="$1"
-    # Pre-install smoke check prevents replacing a working binary with a broken one.
-    if ! "$staged_bin" --version >/dev/null 2>&1; then
-        die "pre-install smoke check failed: staged binary returned non-zero for --version"
-    fi
     mkdir -p "$BIN_DIR"
     TMP_DEST="$(mktemp "${BIN_DIR%/}/.haldir.tmp.XXXXXX")"
     cp "$staged_bin" "$TMP_DEST"
     chmod 0755 "$TMP_DEST"
+
+    # Run pre-install smoke check inside BIN_DIR (works even when /tmp is mounted noexec)
+    # and surface the real OS/loader diagnostic if execution fails.
+    if ! smoke_out="$("$TMP_DEST" --version 2>&1)"; then
+        rm -f "$TMP_DEST"
+        TMP_DEST=""
+        smoke_detail="$(printf '%s' "$smoke_out" | tr '\r\n' ' ' | awk '{ $1=$1; print substr($0, 1, 220) }')"
+        if [ -n "$smoke_detail" ]; then
+            die "pre-install smoke check failed: staged binary returned non-zero for --version ($smoke_detail)"
+        fi
+        die "pre-install smoke check failed: staged binary returned non-zero for --version"
+    fi
 
     had_prev=0
     if [ -f "$TARGET_BIN" ]; then

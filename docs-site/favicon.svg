@@ -1,14 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" shape-rendering="crispEdges">
   <rect x="0" y="0" width="64" height="64" fill="#0d1117"/>
-  <rect x="3" y="3" width="58" height="58" stroke="#6e7681" stroke-width="2"/>
-  <rect x="7" y="7" width="50" height="50" stroke="#e6edf3" stroke-width="1.5"/>
-  <!-- Double-line shadow edges matching ASCII box-drawing glyph (╗ ║ ╝) -->
-  <path d="M25 17V25" stroke="#8b949e" stroke-width="2"/>
-  <path d="M25 36.5H39" stroke="#8b949e" stroke-width="2"/>
-  <path d="M25 36.5V48H16" stroke="#8b949e" stroke-width="2"/>
-  <path d="M50 17V48H41" stroke="#8b949e" stroke-width="2"/>
-  <!-- Solid blocky H glyph -->
-  <rect x="14" y="15" width="9" height="31" fill="#e6edf3"/>
-  <rect x="39" y="15" width="9" height="31" fill="#e6edf3"/>
-  <rect x="23" y="26.5" width="16" height="8" fill="#e6edf3"/>
+  <!-- Outer and inner double-box frame (╔═══╗) -->
+  <rect x="2" y="2" width="60" height="60" stroke="#71717a" stroke-width="2"/>
+  <rect x="6" y="6" width="52" height="52" stroke="#fafafa" stroke-width="1.5"/>
+  <!-- Prompt chevron [>] -->
+  <path d="M13 21L23 32L13 43" stroke="#a1a1b0" stroke-width="4" stroke-linecap="square" stroke-linejoin="miter"/>
+  <!-- ASCII double-line shadow accents for H -->
+  <path d="M36 19V27" stroke="#71717a" stroke-width="2"/>
+  <path d="M36 37H45" stroke="#71717a" stroke-width="2"/>
+  <path d="M52 19V48H46" stroke="#71717a" stroke-width="2"/>
+  <path d="M36 37V48H30" stroke="#71717a" stroke-width="2"/>
+  <!-- Crisp monochrome H mark -->
+  <rect x="29" y="17" width="6" height="29" fill="#fafafa"/>
+  <rect x="45" y="17" width="6" height="29" fill="#fafafa"/>
+  <rect x="35" y="28.5" width="10" height="6" fill="#fafafa"/>
 </svg>
