@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **SIMD Multi-Pattern Exploit Scanner & 1-Click XDP Loader (`haldir-core`, `haldir-enforce`, `.github/workflows/release.yml`)**:
+  - Replaced linear exploit-trap scans with single-pass `aho-corasick` SIMD (`Teddy`/AVX2/NEON) multi-pattern automata (`exploit_traps/simd.rs`) in 100% safe Sans-IO Rust (`#![forbid(unsafe_code)]`).
+  - Added integrated Linux XDP ELF loader (`EbpfXdpEnforcer::open_or_load` with `enforce.ebpf_program_path` + `enforce.ebpf_interface`, preferring native `DRV_MODE` with `SKB_MODE` fallback and automatic BTF map pinning) and bundled `haldir-ebpf.o` in GitHub Releases + `SHA256SUMS` + Sigstore provenance.
 - **Universal Multi-Stack Backend Coverage (`haldir-core`, `haldir-http`, `haldir-cli`, `deploy/proxies/`)**:
   - Expanded zero-FP exploit traps to **10 classes** with 3-pass percent decoding (`8192`-byte scan window), adding Path Traversal/LFI, SSTI, XXE, MySQL `SLEEP`/`wp_users`, Spring Boot Actuator (`/actuator/env`, `heapdump`, `jolokia`), Laravel (`/_ignition/execute-solution`, `laravel.log`, `phpunit`), ASP.NET (`/elmah.axd`, `/web.config`), Rails (`/rails/info/properties`), and PHP webshell/secret probes.
   - Inline proxy mode now negotiates `Accept-Encoding: identity` on local HTML `GET` upstream requests when `inject_web_canaries = true` (enabling HTML bait injection behind gzip/brotli backends on every framework) and synthesizes `/sitemap.xml` on upstream `404`.

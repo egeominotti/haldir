@@ -82,8 +82,10 @@ pub(crate) fn build_enforcers(
     if cfg.enforce.ebpf_enabled {
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
         {
-            let xdp = haldir_enforce::EbpfXdpEnforcer::open(
+            let xdp = haldir_enforce::EbpfXdpEnforcer::open_or_load(
                 &cfg.enforce.ebpf_pin_path,
+                cfg.enforce.ebpf_program_path.as_deref().map(std::path::Path::new),
+                cfg.enforce.ebpf_interface.as_deref(),
                 cfg.allowlist_cidrs.clone(),
             )?;
             enforcers.push(Arc::new(xdp));

@@ -1,6 +1,6 @@
 /* ============================================================================
    HALDIR — Full-width phosphor-terminal homepage + interactive simulators
-   Covers: HomeLanding, AttackSimulator (.atk-*), TopTuiSimulator (.tui-*),
+   Covers: HomeLanding, AttackSimulator (.atk-*), TopTuiSimulator (.dash-*),
            Animated Flow SVG, 5-Template Maze, 6-Proxy Switcher, Comparison,
            and Streamlined Footer. Zero horizontal overflow on 390px mobile.
    ============================================================================ */
@@ -810,7 +810,7 @@
 }
 
 /* ============================================================================
-   4. Interactive Monochrome haldir top TUI Simulator (.tui-*) + GIF Frame
+   4. Live Dashboard (.dash-*) + GIF Frame
    ============================================================================ */
 .hm-top-section {
   background: var(--haldir-bg);
@@ -896,613 +896,271 @@
   font-weight: 600;
 }
 
-/* TUI Simulator Outer Frame — Always Obsidian Dark, Crisp 0px Double-Box Internal Geometry */
-.tui-sim-frame {
-  position: relative;
-  width: 100%;
-  border-radius: 0;
+/* Live dashboard (.dash-*): isometric scene + readout.
+   Always on the dark terminal surface, in both themes. */
+.dash-card {
+  --iso-ink: var(--term-ink);
+  --iso-ok: var(--term-ok);
+  --iso-warn: var(--term-warn);
+  --iso-crit: var(--term-crit);
+  --iso-muted: var(--term-double);
+  --iso-base: var(--term-bg);
+  --iso-side: var(--term-surface);
+  --iso-ink-fill: var(--term-elev);
+  --iso-ok-fill: var(--term-ok-soft);
+  --iso-warn-fill: var(--term-warn-soft);
+  --iso-crit-fill: var(--term-crit-soft);
   border: 1px solid var(--term-line-strong);
   background-color: var(--term-bg);
   color: var(--term-ink);
-  box-shadow: var(--shadow-lg);
-  overflow: hidden;
   font-family: var(--sl-font-mono);
-  font-size: 0.76rem;
-  line-height: 1.45;
+  font-size: 0.78rem;
+  line-height: 1.5;
 }
 
-:root[data-theme='light'] .tui-sim-frame {
-  border-color: rgba(15, 23, 42, 0.24);
+:root[data-theme='light'] .dash-card {
+  border-color: var(--haldir-ink);
 }
 
-.tui-sim-toolbar {
+.dash-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
   flex-wrap: wrap;
-  padding: 0.6rem 0.85rem;
-  background-color: var(--term-surface);
+  gap: 0.4rem 0.9rem;
+  padding: 0.55rem 0.85rem;
   border-bottom: 1px solid var(--term-line);
+  background-color: var(--term-surface);
 }
 
-.tui-sim-tabs,
-.tui-sim-actions {
-  display: flex;
-  align-items: center;
-  gap: 0.35rem;
-  flex-wrap: wrap;
-}
-
-.tui-sim-tab,
-.tui-sim-btn {
-  appearance: none;
-  padding: 0.34rem 0.62rem;
-  border-radius: 0;
-  border: 1px solid var(--term-line);
-  background-color: var(--term-elev);
-  color: var(--term-muted);
-  font-family: var(--sl-font-mono);
-  font-size: 0.71rem;
-  font-weight: 500;
-  cursor: pointer;
-  transition: border-color 130ms ease, background-color 130ms ease, color 130ms ease;
-}
-
-.tui-sim-tab:hover,
-.tui-sim-btn:hover {
-  color: var(--term-ink);
-  border-color: var(--term-line-strong);
-}
-
-.tui-sim-tab.is-active,
-.tui-sim-btn.is-active {
+.dash-title {
+  font-weight: 700;
   color: var(--term-brand);
-  background-color: var(--term-brand-soft);
-  border-color: var(--term-brand-border);
-  font-weight: 600;
 }
 
-.tui-sim-screen {
-  position: relative;
-  padding: 0.9rem;
-  background-color: var(--term-bg);
-  color: var(--term-ink);
-  outline: none;
-}
-
-.tui-sim-screen:focus-visible {
-  box-shadow: inset 0 0 0 2px var(--term-brand-solid);
-}
-
-.tui-sim-body {
-  display: flex;
-  flex-direction: column;
-  gap: 0.72rem;
-}
-
-/* Crisp 0px Terminal Boxes */
-.tui-box-double {
-  border: 3px double var(--term-double);
-  border-radius: 0;
-  padding: 0.62rem 0.78rem;
-  background-color: rgba(16, 19, 27, 0.78);
-}
-
-.tui-box-double.is-ok-border {
-  border-color: var(--term-ok);
-}
-
-.tui-box-plain {
-  border: 1px solid var(--term-line-strong);
-  border-radius: 0;
-  padding: 0.58rem 0.72rem;
-  background-color: rgba(16, 19, 27, 0.52);
-}
-
-.tui-box-title {
-  font-size: 0.69rem;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  color: var(--term-muted);
-  margin-bottom: 0.45rem;
-}
-
-.tui-header-box {
-  padding-block: 0.55rem;
-}
-
-.tui-header-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  flex-wrap: wrap;
-}
-
-.tui-header-left {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 0.22rem;
-  font-size: 0.75rem;
-}
-
-.tui-header-clock {
-  font-variant-numeric: tabular-nums;
-  font-weight: 700;
-  color: var(--term-ink);
-}
-
-/* Monochrome & Semantic Tokens inside TUI */
-.tui-sim-frame .tui-brand,
-.tui-sim-frame .is-brand {
-  color: var(--term-ink);
-}
-
-.tui-sim-frame .tui-dim {
-  color: var(--term-dim);
-}
-
-.tui-sim-frame .tui-subtle {
+.dash-title::before {
+  content: '$ ';
   color: var(--term-muted);
 }
 
-.tui-sim-frame .is-ok {
+.dash-meta {
+  color: var(--term-muted);
+}
+
+.dash-status {
+  font-weight: 700;
+}
+
+.dash-card .is-ok {
   color: var(--term-ok);
 }
 
-.tui-sim-frame .is-warn {
+.dash-card .is-warn {
   color: var(--term-warn);
 }
 
-.tui-sim-frame .is-crit {
+.dash-card .is-crit {
   color: var(--term-crit);
 }
 
-.tui-pill-warn {
-  display: inline-block;
-  margin-left: 0.3rem;
-  padding: 0.06rem 0.36rem;
-  background-color: var(--term-warn);
-  color: #0a0c10;
-  font-weight: 700;
-  font-size: 0.68rem;
-}
-
-.tui-pill-inv {
-  display: inline-block;
-  margin-left: 0.3rem;
-  padding: 0.06rem 0.36rem;
-  background-color: var(--term-ink);
-  color: #0a0c10;
-  font-weight: 700;
-  font-size: 0.68rem;
-}
-
-/* Inline Terminal Tabbar */
-.tui-inline-tabbar {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 0.2rem;
-  padding: 0.25rem 0.1rem;
-  font-size: 0.73rem;
-}
-
-.tui-inline-tab {
-  appearance: none;
-  border: none;
-  background: transparent;
+.dash-card .is-dim {
   color: var(--term-muted);
-  font-family: var(--sl-font-mono);
-  font-size: 0.73rem;
-  padding: 0.16rem 0.35rem;
+}
+
+.dash-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-inline-start: auto;
+}
+
+.dash-btn,
+.dash-tab,
+.dash-row {
+  margin: 0;
+  border-radius: 0;
+  background: none;
+  font: inherit;
   cursor: pointer;
 }
 
-.tui-inline-tab:hover {
-  color: var(--term-ink);
+.dash-btn {
+  padding: 0.1rem 0.55rem;
+  border: 1px solid var(--term-line-strong);
+  color: var(--term-muted);
 }
 
-.tui-inline-tab.is-active {
+.dash-btn:hover:not(:disabled) {
   background-color: var(--term-ink);
-  color: #0a0c10;
-  font-weight: 700;
+  border-color: var(--term-ink);
+  color: var(--term-bg);
 }
 
-/* Overview KPI Grid */
-.tui-kpi-grid {
+.dash-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.dash-btn.is-active:not(:hover) {
+  border-color: var(--term-warn);
+  color: var(--term-warn);
+}
+
+.dash-tabs {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 0.6rem;
+  border-bottom: 1px solid var(--term-line);
 }
 
-.tui-hero-val {
-  font-size: 1.05rem;
-  font-variant-numeric: tabular-nums;
-  margin-bottom: 0.35rem;
-  color: var(--term-ink);
-}
-
-.tui-hero-val strong {
-  font-weight: 700;
-}
-
-.tui-kv {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  font-size: 0.71rem;
-  font-variant-numeric: tabular-nums;
+.dash-tab {
+  padding: 0.5rem 0.3rem;
+  border: 0;
+  border-inline-end: 1px solid var(--term-line);
   color: var(--term-muted);
-}
-
-.tui-kv b {
-  color: var(--term-ink);
-}
-
-.tui-kv-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0.35rem 0.75rem;
-  margin-bottom: 0.45rem;
-  font-size: 0.72rem;
-  color: var(--term-muted);
-}
-
-.tui-kv-grid b {
-  color: var(--term-ink);
-}
-
-/* Sparkline */
-.tui-spark {
-  display: grid;
-  grid-template-columns: repeat(60, minmax(0, 1fr));
-  align-items: end;
-  gap: 2px;
-  height: 46px;
-  padding-top: 0.25rem;
-}
-
-.tui-spark-bar {
-  display: block;
-  width: 100%;
-  background-color: var(--term-ink);
-  opacity: 0.88;
-}
-
-.tui-spark-bar.is-empty {
-  background-color: var(--term-line-strong);
-  opacity: 0.45;
-}
-
-/* Interactive Rows & Lists */
-.tui-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.tui-hop-list {
-  font-variant-numeric: tabular-nums;
-}
-
-.tui-row {
-  appearance: none;
-  display: flex;
-  align-items: baseline;
-  gap: 0.35rem;
-  width: 100%;
-  padding: 0.28rem 0.4rem;
-  border: none;
-  border-radius: 0;
-  background: transparent;
-  color: var(--term-ink);
-  font-family: var(--sl-font-mono);
-  font-size: 0.72rem;
-  text-align: left;
-  cursor: pointer;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  text-align: center;
   white-space: nowrap;
 }
 
-.tui-row:hover {
-  background-color: rgba(255, 255, 255, 0.06);
+.dash-tab:last-child {
+  border-inline-end: 0;
 }
 
-.tui-row.is-selected {
-  background-color: rgba(255, 255, 255, 0.12);
-  box-shadow: inset 2px 0 0 var(--term-brand);
-}
-
-.tui-row-prefix {
-  width: 0.9rem;
-  flex-shrink: 0;
-  color: var(--term-brand);
-  font-weight: 700;
-}
-
-.tui-dec {
-  font-weight: 700;
-  flex-shrink: 0;
-}
-
-/* Bans Table */
-.tui-summary-line {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 0.65rem 1.25rem;
-  font-size: 0.74rem;
-  color: var(--term-muted);
-}
-
-.tui-summary-line b {
+.dash-tab:hover {
   color: var(--term-ink);
 }
 
-.tui-ban-head,
-.tui-ban-row {
-  display: grid;
-  grid-template-columns: 7.2rem 7.8rem minmax(10rem, 1.2fr) minmax(9rem, 1fr) 5.5rem;
-  gap: 0.55rem;
-  align-items: center;
-}
-
-.tui-ban-head {
-  padding: 0.25rem 0.4rem 0.4rem;
-  margin-bottom: 0.25rem;
-  border-bottom: 1px solid var(--term-line-strong);
-  font-size: 0.68rem;
+.dash-tab.is-active {
+  background-color: var(--term-brand);
+  color: #060807;
   font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--term-dim);
 }
 
-.tui-selected-record {
-  font-size: 0.73rem;
-  line-height: 1.55;
-  color: var(--term-muted);
-  overflow-wrap: anywhere;
-}
-
-.tui-selected-record b {
-  color: var(--term-ink);
-}
-
-/* Traps & Canaries Tab */
-.tui-traps-grid {
+.dash-body {
   display: grid;
-  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
-  gap: 0.7rem;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
 }
 
-.tui-traps-col {
-  display: flex;
-  flex-direction: column;
-  gap: 0.7rem;
-  min-width: 0;
-}
-
-.tui-gauges-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 0.42rem;
-}
-
-.tui-gauge {
-  position: relative;
-  height: 1.65rem;
-  border: 1px solid var(--term-line-strong);
-  background-color: var(--term-bg);
-  overflow: hidden;
+.dash-stage {
   display: flex;
   align-items: center;
+  padding: 0.5rem;
+  border-inline-end: 1px solid var(--term-line);
 }
 
-.tui-gauge-sm {
-  height: 1.45rem;
-}
-
-.tui-gauge-fill {
-  position: absolute;
-  inset: 0 auto 0 0;
-  background-color: rgba(241, 245, 249, 0.16);
-  transition: width 120ms linear;
-}
-
-.tui-gauge-fill.is-brand {
-  background-color: rgb(var(--term-brand-rgb) / 0.22);
-}
-
-.tui-gauge-fill.is-ok {
-  background-color: rgb(var(--term-brand-rgb) / 0.30);
-}
-
-.tui-gauge-fill.is-warn {
-  background-color: rgba(251, 191, 36, 0.24);
-}
-
-.tui-gauge-fill.is-crit {
-  background-color: rgba(248, 113, 113, 0.24);
-}
-
-.tui-gauge-label {
-  position: relative;
-  z-index: 1;
+.dash-svg {
+  display: block;
   width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  padding-inline: 0.55rem;
-  font-size: 0.71rem;
-  color: var(--term-ink);
-  font-variant-numeric: tabular-nums;
+  height: auto;
 }
 
-.tui-sec-head {
-  margin-top: 0.65rem;
-  margin-bottom: 0.3rem;
-  font-size: 0.67rem;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  color: var(--term-dim);
-}
-
-.tui-sec-head:first-of-type {
-  margin-top: 0;
-}
-
-.tui-stat-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  padding-block: 0.16rem;
-  font-size: 0.72rem;
-  font-variant-numeric: tabular-nums;
-  color: var(--term-muted);
-  border-bottom: 1px dashed rgba(255, 255, 255, 0.06);
-}
-
-.tui-stat-row:last-child {
-  border-bottom: none;
-}
-
-.tui-stat-row b {
-  color: var(--term-ink);
-}
-
-/* Maze Tab */
-.tui-coord-line {
-  font-size: 0.71rem;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-}
-
-.tui-maze-mid {
-  display: grid;
-  grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.65fr);
-  gap: 0.7rem;
-}
-
-/* TUI Footer Keyhints */
-.tui-footer-bar {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 0.5rem 1.15rem;
-  padding: 0.42rem 0.55rem;
-  border-top: 1px solid var(--term-line);
-  font-size: 0.69rem;
-  color: var(--term-dim);
-}
-
-.tui-footer-bar b {
-  color: var(--term-ink);
-}
-
-/* Incident Inspector Modal Overlay */
-.tui-modal-overlay {
-  position: absolute;
-  inset: 0;
-  z-index: 20;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 1rem;
-  background-color: rgba(6, 8, 12, 0.78);
-  backdrop-filter: blur(4px);
-}
-
-.tui-modal-overlay[hidden] {
-  display: none;
-}
-
-.tui-modal {
-  width: 100%;
-  max-width: 560px;
-  border: 3px double var(--term-ink);
-  border-radius: 0;
-  background-color: var(--term-bg);
-  color: var(--term-ink);
-  box-shadow: var(--shadow-lg);
-}
-
-.tui-modal-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  padding: 0.62rem 0.85rem;
-  border-bottom: 1px solid var(--term-line-strong);
-  background-color: var(--term-surface);
-}
-
-.tui-modal-head .tui-box-title {
-  margin-bottom: 0;
-  color: var(--term-ink);
-}
-
-.tui-modal-close {
-  appearance: none;
-  border: 1px solid var(--term-line-strong);
-  background-color: var(--term-elev);
-  color: var(--term-ink);
+/* Captions are flat (unprojected) so they stay readable; sized in SVG units */
+.dash-cap {
   font-family: var(--sl-font-mono);
-  font-size: 0.7rem;
-  font-weight: 600;
-  padding: 0.24rem 0.52rem;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.dash-cap-sub {
+  font-size: 10.5px;
+  font-weight: 400;
+}
+
+.dash-pick {
   cursor: pointer;
 }
 
-.tui-modal-close:hover {
-  border-color: var(--term-brand-border);
-  color: var(--term-brand);
-}
-
-.tui-modal-body {
-  padding: 0.85rem;
+.dash-readout {
   display: flex;
   flex-direction: column;
-  gap: 0.35rem;
+  gap: 0.45rem;
+  min-width: 0;
+  padding: 0.75rem 0.85rem 0.85rem;
 }
 
-.tui-modal-kv {
+.dash-h {
+  margin-top: 0.4rem;
+  padding-bottom: 0.2rem;
+  border-bottom: 1px solid var(--term-line);
+  font-size: 0.7rem;
+  color: var(--term-muted);
+}
+
+.dash-h:first-child {
+  margin-top: 0;
+}
+
+.dash-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.35rem 0.9rem;
+  margin: 0;
+}
+
+.dash-stat dt {
+  margin: 0;
+  font-size: 0.7rem;
+  font-weight: 400;
+  color: var(--term-muted);
+}
+
+.dash-stat dd {
+  margin: 0;
+  font-weight: 700;
+}
+
+.dash-rows {
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 0.85rem;
-  padding-block: 0.22rem;
-  border-bottom: 1px dashed var(--term-line);
-  font-size: 0.74rem;
+  flex-direction: column;
 }
 
-.tui-modal-kv span {
-  color: var(--term-dim);
-}
-
-.tui-modal-reason {
-  padding: 0.58rem 0.68rem;
-  border: 1px solid var(--term-line-strong);
-  background-color: var(--term-surface);
+.dash-row {
+  display: grid;
+  grid-template-columns: 4.9rem 6rem minmax(0, 1fr);
+  column-gap: 0.7rem;
+  padding: 0.18rem 0.4rem;
+  border: 0;
   color: var(--term-ink);
-  font-size: 0.73rem;
-  line-height: 1.55;
+  text-align: start;
+  white-space: nowrap;
+}
+
+.dash-rows.is-hops .dash-row {
+  grid-template-columns: 2rem 1.6rem minmax(0, 1fr);
+}
+
+.dash-row > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dash-row:hover {
+  background-color: var(--term-elev);
+}
+
+/* Selected row in inverse video, like the cursor line of the real TUI */
+.dash-row.is-selected,
+.dash-row.is-selected > span {
+  background-color: var(--term-ink);
+  color: var(--term-bg);
+}
+
+.dash-line {
   overflow-wrap: anywhere;
 }
 
-.tui-modal-foot {
-  padding: 0.52rem 0.85rem;
+.dash-keys {
+  margin: 0;
+  padding: 0.45rem 0.85rem;
   border-top: 1px solid var(--term-line);
   background-color: var(--term-surface);
-  font-size: 0.69rem;
-  color: var(--term-dim);
+  font-size: 0.7rem;
+  color: var(--term-muted);
+}
+
+/* No keyboard on touch screens */
+@media (hover: none) {
+  .dash-keys {
+    display: none;
+  }
 }
 
 /* ============================================================================
@@ -2132,6 +1790,15 @@
 }
 
 @media (max-width: 900px) {
+  .dash-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .dash-stage {
+    border-inline-end: 0;
+    border-bottom: 1px solid var(--term-line);
+  }
+
   .hm-flow-body {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -2152,24 +1819,6 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .tui-kpi-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .tui-traps-grid,
-  .tui-maze-mid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .tui-ban-head,
-  .tui-ban-row {
-    grid-template-columns: 5.8rem 6.5rem minmax(0, 1fr) 4.6rem;
-  }
-
-  .tui-ban-head > :nth-child(4),
-  .tui-ban-row > :nth-child(4) {
-    display: none;
-  }
 
   .hm-footer-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2204,6 +1853,35 @@
     font-size: 13px;
   }
 
+  .dash-cap {
+    font-size: 14.5px;
+  }
+
+  .dash-cap-sub {
+    font-size: 13px;
+  }
+
+  .dash-tabs {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .dash-tab:nth-child(2n) {
+    border-inline-end: 0;
+  }
+
+  .dash-tab:nth-child(-n + 2) {
+    border-bottom: 1px solid var(--term-line);
+  }
+
+  .dash-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .dash-row {
+    grid-template-columns: 4.6rem 5.6rem minmax(0, 1fr);
+    column-gap: 0.5rem;
+  }
+
   .atk-cap-sub {
     font-size: 12px;
   }
@@ -2227,19 +1905,8 @@
 }
 
 @media (max-width: 480px) {
-  .tui-kpi-grid,
   .hm-footer-grid {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .tui-ban-head,
-  .tui-ban-row {
-    grid-template-columns: 5.2rem 5.8rem minmax(0, 1fr);
-  }
-
-  .tui-ban-head > :nth-child(5),
-  .tui-ban-row > :nth-child(5) {
-    display: none;
   }
 
   .hm-proof-strip {

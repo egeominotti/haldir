@@ -21,7 +21,7 @@ const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
           data-tab-target="panel-tui-interactive"
           aria-controls="panel-tui-interactive"
           aria-selected="true"
-        >Interactive TUI</button>
+        >Live view</button>
         <button
           id="tab-tui-gif"
           class="hm-op-tab"
@@ -30,7 +30,7 @@ const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
           data-tab-target="panel-tui-gif"
           aria-controls="panel-tui-gif"
           aria-selected="false"
-        >Recorded GIF</button>
+        >Terminal recording</button>
       </div>
     </div>
   </div>
@@ -41,9 +41,9 @@ const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
     data-tab-panel
     aria-labelledby="tab-tui-interactive"
   >
-    <div id="haldir-tui-sim" data-tui-sim></div>
+    <div id="haldir-tui-sim" data-tui-sim data-hm-tabs-skip></div>
     <noscript>
-      <p>Run <code>haldir top --demo</code> or switch to Recorded GIF.</p>
+      <p>Run <code>haldir top --demo</code> or switch to Terminal recording.</p>
     </noscript>
   </div>
 

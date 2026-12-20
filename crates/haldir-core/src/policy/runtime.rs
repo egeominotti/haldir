@@ -128,6 +128,7 @@ pub struct EnforceConfig {
     pub ebpf_enabled: bool,
     pub ebpf_pin_path: String,
     pub ebpf_interface: Option<String>,
+    pub ebpf_program_path: Option<String>,
     pub outbox_max_attempts: u32,
     pub outbox_initial_backoff_ms: u64,
     pub outbox_max_backoff_ms: u64,
@@ -154,6 +155,7 @@ impl Default for EnforceConfig {
             ebpf_enabled: false,
             ebpf_pin_path: "/sys/fs/bpf/haldir".to_owned(),
             ebpf_interface: None,
+            ebpf_program_path: None,
             outbox_max_attempts: 10,
             outbox_initial_backoff_ms: 500,
             outbox_max_backoff_ms: 60_000,
@@ -222,6 +224,11 @@ impl EnforceConfig {
                 field: "enforce.alert_format",
                 reason: "must be \"slack\", \"discord\", or \"ocsf\"",
             });
+        }
+        reject_if_blank(self.ebpf_interface.as_deref(), "enforce.ebpf_interface")?;
+        reject_if_blank(self.ebpf_program_path.as_deref(), "enforce.ebpf_program_path")?;
+        if self.ebpf_enabled && self.ebpf_program_path.is_some() {
+            require_non_empty(self.ebpf_interface.as_deref(), "enforce.ebpf_interface")?;
         }
         Ok(())
     }

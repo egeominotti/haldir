@@ -119,6 +119,7 @@ fn symbolic_inline_policy(allow_net: Ipv4Net) -> HaldirConfig {
             ebpf_enabled: false,
             ebpf_pin_path: String::new(),
             ebpf_interface: None,
+            ebpf_program_path: None,
             outbox_max_attempts: 1,
             outbox_initial_backoff_ms: 1,
             outbox_max_backoff_ms: 1,

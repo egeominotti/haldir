@@ -30,7 +30,7 @@ impl Default for GrpcBackoffConfig {
 }
 
 enum GrpcTarget {
-    Network(Endpoint),
+    Network(Box<Endpoint>),
     #[cfg(unix)]
     Unix(PathBuf),
 }
@@ -237,7 +237,7 @@ fn parse_endpoint(endpoint: &str) -> Result<GrpcTarget, TetragonError> {
         let tls = ClientTlsConfig::new().with_webpki_roots();
         ep = ep.tls_config(tls)?;
     }
-    Ok(GrpcTarget::Network(ep))
+    Ok(GrpcTarget::Network(Box::new(ep)))
 }
 
 async fn connect_target(target: &GrpcTarget) -> Result<Channel, tonic::transport::Error> {

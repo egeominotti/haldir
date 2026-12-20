@@ -231,7 +231,7 @@ backend haldir_tarpit
 
           <div class="hm-cta-row">
             <a class="hm-btn-primary" href={`${base}docs/`}>Docs &rarr;</a>
-            <a class="hm-btn-secondary" href="#live-top">Live TUI &darr;</a>
+            <a class="hm-btn-secondary" href="#live-top">Live dashboard &darr;</a>
           </div>
         </div>
 
@@ -548,7 +548,7 @@ backend haldir_tarpit
         <div class="hm-footer-col">
           <h3>Try Now</h3>
           <a href="#installer">Install</a>
-          <a href="#live-top">Live TUI</a>
+          <a href="#live-top">Live dashboard</a>
           <a href="#proxies">Proxies</a>
           <a href="https://github.com/egeominotti/haldir/blob/main/docker-compose.yml" target="_blank" rel="noopener noreferrer">docker-compose.yml</a>
         </div>
@@ -592,9 +592,10 @@ backend haldir_tarpit
       },
     };
 
+    // A widget that manages its own tabs inside a tab group opts out with data-hm-tabs-skip.
     function ownElements(root: HTMLElement, selector: string): HTMLElement[] {
       return Array.from(root.querySelectorAll<HTMLElement>(selector)).filter(
-        (el) => el.closest('[data-hm-tabs]') === root
+        (el) => el.closest('[data-hm-tabs]') === root && !el.closest('[data-hm-tabs-skip]')
       );
     }
 

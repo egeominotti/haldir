@@ -2,9 +2,9 @@
 // Pick an actor, act as it, and watch where Haldir routes the traffic.
 // DOM is built with createElement / textContent only (no HTML strings).
 
-import { project, pointsAttr, pathAttr, slabFaces, visibleStop, TONES } from './iso.js';
+import { project, visibleStop, TONES } from './iso.js';
+import { svgEl, createIsoKit } from './iso-dom.js';
 
-const SVG_NS = 'http://www.w3.org/2000/svg';
 const U = 28; // stage scale, pixels per world unit
 
 const SCENARIOS = [
@@ -113,46 +113,16 @@ function el(tag, className, attrs, text) {
   return node;
 }
 
-function svg(tag, attrs, text) {
-  const node = document.createElementNS(SVG_NS, tag);
-  if (attrs) for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
-
 function reducedMotion() {
   return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 }
 
 /* ---- Stage drawing ------------------------------------------------------- */
-function drawSlab(block, tone, extra) {
-  const { stroke, fill } = TONES[tone];
-  const faces = slabFaces(block, U);
-  const g = svg('g', Object.assign({ class: 'atk-block' }, extra || {}));
-  const edge = { stroke, 'stroke-width': '1.4', 'stroke-linejoin': 'round' };
-  g.appendChild(svg('polygon', { points: pointsAttr(faces.hull), fill: 'var(--iso-base)' }));
-  g.appendChild(svg('polygon', Object.assign({ points: pointsAttr(faces.left), fill: 'var(--iso-side)' }, edge)));
-  g.appendChild(svg('polygon', Object.assign({ points: pointsAttr(faces.right), fill: 'var(--iso-base)' }, edge)));
-  g.appendChild(svg('polygon', Object.assign({ points: pointsAttr(faces.top), fill }, edge)));
-  return g;
-}
-
-function drawRoute(points, tone, active) {
-  const { stroke } = TONES[active ? tone : 'muted'];
-  const g = svg('g', { class: active ? 'atk-route is-active' : 'atk-route' });
-  const d = pathAttr(points, 0, U);
-  g.appendChild(svg('path', { d, stroke, 'stroke-width': '1.5', 'stroke-linejoin': 'round', fill: 'none', 'marker-end': `url(#atk-arr-${active ? tone : 'muted'})` }));
-  if (active) g.appendChild(svg('path', { class: 'iso-pulse', d, stroke, 'stroke-width': '2.2', fill: 'none' }));
-  return g;
-}
-
-function drawCaption(x, y, lines, anchor) {
-  const t = svg('text', { class: 'atk-cap', x: x.toFixed(1), y: y.toFixed(1), 'text-anchor': anchor || 'start' });
-  lines.forEach((line, i) => {
-    t.appendChild(svg('tspan', { x: x.toFixed(1), dy: i === 0 ? '0' : '1.35em', fill: TONES[line.tone || 'ink'].stroke, class: line.sub ? 'atk-cap-sub' : '' }, line.text));
-  });
-  return t;
-}
+const kit = createIsoKit({ unit: U, prefix: 'atk', capClass: 'atk-cap' });
+const svg = svgEl;
+const drawSlab = kit.slab;
+const drawRoute = kit.route;
+const drawCaption = kit.caption;
 
 function mazeCube(i) {
   return { at: [MAZE.x + i * MAZE.step, MAZE.y], size: [MAZE.cube, MAZE.cube], h: MAZE.h };
@@ -170,16 +140,6 @@ function drawMaze(tone, dim) {
   return g;
 }
 
-function defs() {
-  const d = svg('defs');
-  for (const tone of ['ink', 'ok', 'warn', 'crit', 'muted']) {
-    const m = svg('marker', { id: `atk-arr-${tone}`, viewBox: '0 0 10 10', refX: '8', refY: '5', markerWidth: '6', markerHeight: '6', orient: 'auto' });
-    m.appendChild(svg('path', { d: 'M0 1L10 5L0 9Z', fill: TONES[tone].stroke }));
-    d.appendChild(m);
-  }
-  return d;
-}
-
 /**
  * Render the whole stage for a view description:
  * { actor, actorTone, center, centerSub?, real: [title, state], realTone, trap: 'maze' | 'decoy',
@@ -188,7 +148,7 @@ function defs() {
 function renderStage(root, view) {
   while (root.firstChild) root.removeChild(root.firstChild);
   root.setAttribute('aria-label', view.aria);
-  root.appendChild(defs());
+  root.appendChild(kit.defs());
 
   const blocked = view.route === 'blocked';
   const routeTone = view.route === 'app' ? 'ok' : view.route === 'blocked' ? 'crit' : view.trapTone;

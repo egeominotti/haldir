@@ -1376,6 +1376,7 @@ dependencies = [
 name = "haldir-core"
 version = "0.2.0"
 dependencies = [
+ "aho-corasick",
  "base64 0.22.1",
  "blake3",
  "hmac",

@@ -8,6 +8,8 @@ use crate::ban_table::{canonicalize_net, is_allowlisted};
 
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 mod linux_ebpf;
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+mod linux_loader;
 
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 pub use linux_ebpf::EbpfXdpEnforcer;

@@ -9,6 +9,7 @@ use haldir_core::EnforcementCommand;
 use haldir_ebpf_common::{BlockEntry, Ipv6Key};
 use ipnet::IpNet;
 
+use super::linux_loader::load_and_attach_xdp;
 use super::{
     XdpMapKey, plan_xdp_update, xdp_v4_key_is_allowlisted_normalized,
     xdp_v6_key_is_allowlisted_normalized,
@@ -17,7 +18,12 @@ use crate::ban_table::canonicalize_net;
 use crate::{EnforceError, Enforcer};
 
 /// Linux XDP enforcement driver syncing pinned BPF maps under `/sys/fs/bpf/haldir`.
+///
+/// When loaded via [`EbpfXdpEnforcer::open_or_load`] with `program_path` + `interface`,
+/// owns the live `aya::Ebpf` handle so the attached XDP program stays active for the
+/// lifetime of Haldir and detaches cleanly on shutdown.
 pub struct EbpfXdpEnforcer {
+    _ebpf: Option<Mutex<aya::Ebpf>>,
     blocklist_v4: Mutex<HashMap<MapData, u32, BlockEntry>>,
     blocklist_v6: Mutex<HashMap<MapData, Ipv6Key, BlockEntry>>,
     allowlist: Vec<IpNet>,
@@ -42,6 +48,34 @@ impl EbpfXdpEnforcer {
     /// nanosecond timestamps matching eBPF `bpf_ktime_get_ns()` (excluding suspend time).
     pub fn open(pin_path: impl AsRef<Path>, allowlist: Vec<IpNet>) -> Result<Self, EnforceError> {
         Self::open_with_clock(pin_path, allowlist, Arc::new(monotonic_clock_ns))
+    }
+
+    /// Loads and attaches `haldir_xdp` from `program_path` onto `interface` when configured
+    /// (pinning maps under `pin_path`), then opens/syncs the pinned maps and allowlist `LpmTrie`s.
+    /// Falls back to opening pre-pinned maps when `program_path` is `None`.
+    pub fn open_or_load(
+        pin_path: impl AsRef<Path>,
+        program_path: Option<&Path>,
+        interface: Option<&str>,
+        allowlist: Vec<IpNet>,
+    ) -> Result<Self, EnforceError> {
+        let root = pin_path.as_ref();
+        let attached = match (program_path, interface) {
+            (Some(prog), Some(iface)) => {
+                let (ebpf, _mode) = load_and_attach_xdp(root, prog, iface)?;
+                Some(Mutex::new(ebpf))
+            }
+            (Some(_), None) => {
+                return Err(EnforceError::Ebpf(
+                    "enforce.ebpf_interface must be set when enforce.ebpf_program_path is configured"
+                        .to_owned(),
+                ));
+            }
+            (None, _) => None,
+        };
+        let mut enforcer = Self::open_with_clock(root, allowlist, Arc::new(monotonic_clock_ns))?;
+        enforcer._ebpf = attached;
+        Ok(enforcer)
     }
 
     /// Opens pinned BPF maps using a caller-supplied fallible monotonic clock returning
@@ -100,6 +134,7 @@ impl EbpfXdpEnforcer {
         purge_allowlisted_blocklist_entries(&mut blocklist_v4, &mut blocklist_v6, &normalized)?;
 
         Ok(Self {
+            _ebpf: None,
             blocklist_v4: Mutex::new(blocklist_v4),
             blocklist_v6: Mutex::new(blocklist_v6),
             allowlist: normalized,
