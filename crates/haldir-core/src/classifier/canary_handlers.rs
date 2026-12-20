@@ -25,13 +25,20 @@ pub(super) fn handle_canary_trip(
     if canary.kind == CanaryKind::SemanticNonce {
         state.class = ActorClass::AiAgent;
         if allowlisted || policy.shadow_mode {
+            let is_exploit = canary.source.starts_with("exploit_trap:");
             let reason = if allowlisted {
-                "allowlisted_semantic_canary"
+                if is_exploit {
+                    format!("allowlisted_{}", canary.source)
+                } else {
+                    "allowlisted_semantic_canary".to_owned()
+                }
+            } else if is_exploit {
+                format!("shadow_{}", canary.source)
             } else {
-                "shadow_semantic_canary"
+                "shadow_semantic_canary".to_owned()
             };
             let action = EnforcementAction::AuditOnly {
-                reason: reason.to_owned(),
+                reason: reason.clone(),
             };
             effects.push(CoreEffect::EnqueueEnforcement(EnforcementCommand::new(
                 action.clone(),
@@ -55,7 +62,7 @@ pub(super) fn handle_canary_trip(
                 Some(action),
                 decision,
                 policy.shadow_mode,
-                reason,
+                &reason,
             )));
             return;
         }
@@ -96,6 +103,11 @@ pub(super) fn handle_canary_trip(
             CoreEffect::ServeTarpit
         };
         let decision = decision_label(&response);
+        let audit_reason = if canary.source.starts_with("exploit_trap:") {
+            canary.source.as_str()
+        } else {
+            "semantic_canary_tripped"
+        };
         effects.push(response);
         effects.push(CoreEffect::EmitAudit(build_audit(
             now,
@@ -105,7 +117,7 @@ pub(super) fn handle_canary_trip(
             Some(action),
             decision,
             policy.shadow_mode,
-            "semantic_canary_tripped",
+            audit_reason,
         )));
         return;
     }

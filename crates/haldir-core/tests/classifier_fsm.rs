@@ -859,3 +859,39 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn test_exploit_trap_semantic_canary_preserves_exploit_reason_in_audit() {
+    let exploit_match = CanaryMatch {
+        canary_id: CanaryId([0xEE; 8]),
+        kind: CanaryKind::SemanticNonce,
+        token_hash: [0x11; 32],
+        source: "exploit_trap:ssrf_cloud_metadata".to_owned(),
+    };
+
+    let active_policy = inline_config(false);
+    let (_, active_effects) = evaluate(
+        ActorState::new(ActorKey::Ip(test_ip(91))),
+        Observation::CanaryTripped(exploit_match.clone()),
+        VirtualTimestamp(1_000),
+        &active_policy,
+    );
+    let active_reason = active_effects.iter().find_map(|eff| match eff {
+        CoreEffect::EmitAudit(audit) => Some(audit.reason.as_str()),
+        _ => None,
+    });
+    assert_eq!(active_reason, Some("exploit_trap:ssrf_cloud_metadata"));
+
+    let shadow_policy = inline_config(true);
+    let (_, shadow_effects) = evaluate(
+        ActorState::new(ActorKey::Ip(test_ip(92))),
+        Observation::CanaryTripped(exploit_match),
+        VirtualTimestamp(2_000),
+        &shadow_policy,
+    );
+    let shadow_reason = shadow_effects.iter().find_map(|eff| match eff {
+        CoreEffect::EmitAudit(audit) => Some(audit.reason.as_str()),
+        _ => None,
+    });
+    assert_eq!(shadow_reason, Some("shadow_exploit_trap:ssrf_cloud_metadata"));
+}
