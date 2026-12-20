@@ -68,7 +68,7 @@ pub(crate) fn render_help_modal(frame: &mut Frame<'_>, area: Rect, state: &mut T
     frame.render_widget(block, popup);
     let parts = Layout::vertical([Constraint::Min(4), Constraint::Length(1)]).split(inner);
     let lines = vec![
-        section_header("KEYBOARD & MOUSE CONTROLS"),
+        section_header("NAVIGATION & MOUSE CONTROLS"),
         help_line("1-4 / Tab / Click", "Switch Overview, Active Bans, Traps, or Live Maze"),
         help_line("↑↓ / jk / Wheel", "Move row cursor or scroll smoothly (PgUp/PgDn, g/G)"),
         help_line("Click / Dbl-Click", "Select row; double-click or right-click opens Inspector"),
