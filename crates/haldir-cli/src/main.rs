@@ -91,6 +91,7 @@ async fn dispatch(cli: Cli) -> Result<(), CliError> {
             Ok(())
         }
         Commands::Top {
+            config,
             metrics_url,
             sqlite_path,
             interval_ms,
@@ -99,6 +100,7 @@ async fn dispatch(cli: Cli) -> Result<(), CliError> {
             demo_steps,
         } => {
             run_top(TopOptions {
+                config_path: config,
                 metrics_url,
                 sqlite_path,
                 interval_ms,

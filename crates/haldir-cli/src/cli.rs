@@ -74,10 +74,13 @@ pub enum Commands {
     },
     /// Live terminal telemetry dashboard and zero-LLM maze demo.
     Top {
-        /// Admin metrics URL to poll (default: http://127.0.0.1:9090/metrics)
-        #[arg(long, default_value = "http://127.0.0.1:9090/metrics")]
-        metrics_url: String,
-        /// Optional SQLite database path for live trip/outbox counts
+        /// Optional path to haldir.toml for auto-discovering metrics URL, mode, and SQLite DB
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Admin metrics URL to poll (auto-discovered from haldir.toml, or http://127.0.0.1:9090/metrics)
+        #[arg(long)]
+        metrics_url: Option<String>,
+        /// Optional SQLite database path for live bans/trip/outbox counts
         #[arg(long)]
         sqlite_path: Option<PathBuf>,
         /// Refresh interval in milliseconds

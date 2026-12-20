@@ -1,68 +1,10 @@
 use std::fmt::Write as _;
 use std::io::IsTerminal;
 
-use haldir_storage::StoreCounts;
+use super::state::{DashboardState, MetricsSnapshot};
 
 const BOX_INNER_WIDTH: usize = 76;
 const BAR_WIDTH: usize = 12;
-
-/// Parsed Prometheus counters and gauges exposed by Haldir's `/metrics` endpoint.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct MetricsSnapshot {
-    pub runtime_up: Option<f64>,
-    pub rehydrated_enforcements: u64,
-    pub check_allow: u64,
-    pub check_tarpit: u64,
-    pub check_block: u64,
-    pub inline_fail_open: u64,
-    pub inline_shed: u64,
-    pub tarpit_shed: u64,
-    pub vlm_trap_trips: u64,
-    pub mcp_bait_trips: u64,
-    pub ingest_canary_trips: u64,
-    pub ingest_auth_failed: u64,
-    pub persist_dropped: u64,
-    pub ssh_tarpit_sessions: u64,
-    pub ssh_tarpit_shed: u64,
-    pub http_connections_shed: u64,
-    pub proxy_v2_rejected: u64,
-    pub tls_handshake_errors: u64,
-}
-
-/// Optional snapshot queried from Haldir's SQLite WAL database.
-#[derive(Debug, Clone, Default)]
-pub struct StoreSnapshot {
-    pub counts: StoreCounts,
-    pub active_enforcements: usize,
-    pub recent_events: Vec<String>,
-}
-
-/// Progress telemetry for the self-contained deterministic zero-LLM maze demo.
-#[derive(Debug, Clone, Default)]
-pub struct MazeProgress {
-    pub step: usize,
-    pub total_steps: usize,
-    pub remaining_fake_links: usize,
-    pub llm_calls: u64,
-    pub upstream_hits: u64,
-    pub bait_comment: Option<String>,
-    pub entry_trap_path: Option<String>,
-    pub last_node_path: Option<String>,
-}
-
-/// Complete view model rendered by [`render_dashboard`].
-#[derive(Debug, Clone)]
-pub struct DashboardState {
-    pub title: String,
-    pub online: bool,
-    pub mode_label: String,
-    pub source_label: String,
-    pub error_note: Option<String>,
-    pub metrics: MetricsSnapshot,
-    pub store: Option<StoreSnapshot>,
-    pub maze: Option<MazeProgress>,
-    pub events: Vec<String>,
-}
 
 /// Terminal rendering flags respecting `NO_COLOR` and non-TTY streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,11 +50,17 @@ pub fn parse_prometheus_metrics(text: &str) -> MetricsSnapshot {
             "haldir_tarpit_shed_total" => add(&mut s.tarpit_shed),
             "haldir_vlm_trap_trips_total" => add(&mut s.vlm_trap_trips),
             "haldir_mcp_bait_trips_total" => add(&mut s.mcp_bait_trips),
+            "haldir_waf_bridge_alerts_total" => add(&mut s.waf_bridge_alerts),
+            "haldir_exploit_traps_total" => add(&mut s.exploit_traps),
             "haldir_ingest_canary_trips_total" => add(&mut s.ingest_canary_trips),
             "haldir_ingest_auth_failed_total" => add(&mut s.ingest_auth_failed),
             "haldir_persist_dropped_total" => add(&mut s.persist_dropped),
             "haldir_ssh_tarpit_sessions_total" => add(&mut s.ssh_tarpit_sessions),
             "haldir_ssh_tarpit_shed_total" => add(&mut s.ssh_tarpit_shed),
+            "haldir_ssh_connections_shed_total" => add(&mut s.ssh_connections_shed),
+            "haldir_ssh_sessions_shed_total" => add(&mut s.ssh_sessions_shed),
+            "haldir_ssh_proxy_v2_rejected_total" => add(&mut s.ssh_proxy_v2_rejected),
+            "haldir_ssh_sanitizer_blocked_total" => add(&mut s.ssh_sanitizer_blocked),
             "haldir_http_connections_shed_total" => add(&mut s.http_connections_shed),
             "haldir_proxy_v2_rejected_total" => add(&mut s.proxy_v2_rejected),
             "haldir_http_tls_handshake_errors_total" => add(&mut s.tls_handshake_errors),
@@ -122,9 +70,9 @@ pub fn parse_prometheus_metrics(text: &str) -> MetricsSnapshot {
     s
 }
 
-/// Renders the Haldir live telemetry dashboard as a clean box-drawn ANSI or plain-text frame.
+/// Renders the Haldir telemetry snapshot as a box-drawn ANSI or plain-text frame.
 pub fn render_dashboard(state: &DashboardState, opts: RenderOptions) -> String {
-    let mut out = String::with_capacity(1400);
+    let mut out = String::with_capacity(1600);
     if opts.clear_screen {
         out.push_str("\x1b[2J\x1b[H");
     }
@@ -140,11 +88,20 @@ pub fn render_dashboard(state: &DashboardState, opts: RenderOptions) -> String {
 
     let status_word = if state.online { "UP" } else { "OFFLINE" };
     let status_color = if state.online { green } else { red };
-    let status_line = format!(
-        "STATUS: {status_word}  |  MODE: {}  |  SOURCE: {}",
-        state.mode_label, state.source_label
+    push_box_line(
+        &mut out,
+        &format!("STATUS: {status_word}  |  MODE: {}  |  SOURCE: {}", state.mode_label, state.source_label),
+        status_color,
+        reset,
     );
-    push_box_line(&mut out, &status_line, status_color, reset);
+    if !state.online {
+        push_box_line(
+            &mut out,
+            "HINT: start with 'haldir run --config haldir.toml' or 'haldir top --demo'",
+            yellow,
+            reset,
+        );
+    }
     if let Some(err) = state.error_note.as_deref() {
         push_box_line(&mut out, &format!("NOTE: {err}"), yellow, reset);
     }
@@ -152,9 +109,18 @@ pub fn render_dashboard(state: &DashboardState, opts: RenderOptions) -> String {
     let m = &state.metrics;
     let _ = writeln!(out, "{cyan}╠{border}╣{reset}");
     let rows = [
-        format!("DECISIONS   allow={}  tarpit={}  block={}  rehydrated={}", m.check_allow, m.check_tarpit, m.check_block, m.rehydrated_enforcements),
-        format!("TRAPS HIT   mcp={}  vlm={}  ingest={}  ssh_tarpit={}", m.mcp_bait_trips, m.vlm_trap_trips, m.ingest_canary_trips, m.ssh_tarpit_sessions),
-        format!("BACKPRESS   fail_open={}  tarpit_shed={}  inline_shed={}  persist_drop={}", m.inline_fail_open, m.tarpit_shed, m.inline_shed, m.persist_dropped),
+        format!(
+            "DECISIONS   allow={}  tarpit={}  block={}  rehydrated={}",
+            m.check_allow, m.check_tarpit, m.check_block, m.rehydrated_enforcements
+        ),
+        format!(
+            "TRAPS HIT   mcp={}  vlm={}  waf={}  exploit={}  ingest={}  ssh={}",
+            m.mcp_bait_trips, m.vlm_trap_trips, m.waf_bridge_alerts, m.exploit_traps, m.ingest_canary_trips, m.ssh_tarpit_sessions
+        ),
+        format!(
+            "BACKPRESS   fail_open={}  tarpit_shed={}  inline_shed={}  persist_drop={}",
+            m.inline_fail_open, m.tarpit_shed, m.inline_shed, m.persist_dropped
+        ),
     ];
     for row in &rows {
         push_box_line(&mut out, row, "", "");
@@ -162,23 +128,43 @@ pub fn render_dashboard(state: &DashboardState, opts: RenderOptions) -> String {
     if let Some(store) = &state.store {
         let c = store.counts;
         let _ = writeln!(out, "{cyan}╠{border}╣{reset}");
-        push_box_line(&mut out, &format!("SQLITE WAL  canaries={}/{}  trips={}  active_bans={}  audits={}", c.canaries_active, c.canaries_total, c.canary_trips, store.active_enforcements, c.audit_events), "", "");
-        push_box_line(&mut out, &format!("OUTBOX      pending={}  delivered={}  dead_letter={}", c.outbox_pending, c.outbox_delivered, c.outbox_dead_letter), "", "");
+        push_box_line(
+            &mut out,
+            &format!(
+                "SQLITE WAL  canaries={}/{}  trips={}  active_bans={}  audits={}",
+                c.canaries_active, c.canaries_total, c.canary_trips, store.active_enforcements, c.audit_events
+            ),
+            "",
+            "",
+        );
+        push_box_line(
+            &mut out,
+            &format!(
+                "OUTBOX      pending={}  delivered={}  dead_letter={}",
+                c.outbox_pending, c.outbox_delivered, c.outbox_dead_letter
+            ),
+            "",
+            "",
+        );
     }
-
     if let Some(maze) = &state.maze {
         let _ = writeln!(out, "{cyan}╠{border}╣{reset}");
         let bar = render_bar(maze.step, maze.total_steps);
-        let maze_line = format!(
-            "MAZE [{bar}] step {}/{} | unexplored fake links: {}",
-            maze.step, maze.total_steps, maze.remaining_fake_links
+        push_box_line(
+            &mut out,
+            &format!(
+                "MAZE [{bar}] step {}/{} | unexplored fake links: {}",
+                maze.step, maze.total_steps, maze.remaining_fake_links
+            ),
+            green,
+            reset,
         );
-        let cost_line = format!(
-            "ZERO-LLM    LLM calls: {}  |  upstream hits: {}",
-            maze.llm_calls, maze.upstream_hits
+        push_box_line(
+            &mut out,
+            &format!("ZERO-LLM    LLM calls: {}  |  upstream hits: {}", maze.llm_calls, maze.upstream_hits),
+            "",
+            "",
         );
-        push_box_line(&mut out, &maze_line, green, reset);
-        push_box_line(&mut out, &cost_line, "", "");
         if let Some(path) = maze.entry_trap_path.as_deref() {
             push_box_line(&mut out, &format!("ENTRY TRAP  {path}"), yellow, reset);
         }
@@ -267,7 +253,8 @@ fn extract_label<'a>(labels: &'a str, key: &str) -> Option<&'a str> {
     let mut offset = 0usize;
     while let Some(rel) = labels.get(offset..)?.find(&prefix) {
         let idx = offset.saturating_add(rel);
-        let boundary = idx == 0 || labels.as_bytes().get(idx - 1).is_some_and(|b| matches!(b, b',' | b' ' | b'\t'));
+        let boundary = idx == 0
+            || labels.as_bytes().get(idx - 1).is_some_and(|b| matches!(b, b',' | b' ' | b'\t'));
         if boundary {
             let rest = labels.get(idx.saturating_add(prefix.len())..)?;
             return rest.get(..rest.find('"')?);

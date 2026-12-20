@@ -4,13 +4,20 @@ use std::process::Command;
 use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::get;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use haldir_cli::load_keyring_for_config;
 use haldir_cli::top::{
-    DashboardState, DemoOptions, MazeProgress, RenderOptions, parse_prometheus_metrics,
-    render_dashboard, run_demo,
+    ActiveTab, DashboardState, DemoOptions, KeyOutcome, MazeProgress, RenderOptions, TuiState,
+    discover_config, parse_prometheus_metrics, read_store_view, render_dashboard, render_root,
+    run_demo,
 };
-use haldir_core::{CanaryEngine, CanaryKind, HaldirConfig, normalize_path};
+use haldir_core::{
+    ActorClass, ActorKey, AuditRecord, CanaryEngine, CanaryId, CanaryKind, CanaryTripRecord,
+    ContainmentState, EnforcementAction, EnforcementCommand, HaldirConfig, normalize_path,
+};
 use haldir_storage::SqliteStore;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -300,4 +307,214 @@ async fn test_top_once_polls_real_loopback_metrics_endpoint() {
     assert!(stdout.contains("STATUS: UP"), "stdout: {stdout}");
     assert!(stdout.contains("vlm=9"), "stdout: {stdout}");
     assert!(stdout.contains("tarpit_shed=2"), "stdout: {stdout}");
+}
+
+fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+    let buf = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn test_discover_config_resolves_relative_db_and_wildcard_addr() {
+    let dir = TempDir::new().expect("tempdir");
+    let cfg_path = dir.path().join("haldir.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+mode = "inline"
+shadow_mode = true
+
+[http]
+admin_listen_addr = "0.0.0.0:9191"
+check_listen_addr = "127.0.0.1:9192"
+
+[storage]
+sqlite_path = "data/haldir.db"
+"#,
+    )
+    .expect("write config");
+
+    let discovered = discover_config(Some(&cfg_path), None, None);
+    assert_eq!(discovered.metrics_url, "http://127.0.0.1:9191/metrics");
+    assert_eq!(discovered.sqlite_path, Some(dir.path().join("data/haldir.db")));
+    assert_eq!(discovered.check_listen_addr.as_deref(), Some("127.0.0.1:9192"));
+    assert_eq!(discovered.mode_label, "inline (shadow)");
+    assert_eq!(discovered.config_source.as_deref(), Some(cfg_path.as_path()));
+
+    let overridden = discover_config(
+        Some(&cfg_path),
+        Some("http://127.0.0.1:19999/metrics"),
+        Some(std::path::Path::new("/tmp/custom.db")),
+    );
+    assert_eq!(overridden.metrics_url, "http://127.0.0.1:19999/metrics");
+    assert_eq!(overridden.sqlite_path, Some(std::path::PathBuf::from("/tmp/custom.db")));
+}
+
+#[test]
+fn test_waf_bridge_and_exploit_trap_metrics_parse_and_render_offline() {
+    let sample = "\
+haldir_runtime_up 0
+haldir_waf_bridge_alerts_total{source=\"coraza\",action=\"tarpit\"} 4
+haldir_waf_bridge_alerts_total{source=\"cloudflare\",action=\"drop\"} 2
+haldir_exploit_traps_total{kind=\"log4shell\"} 3
+haldir_ssh_tarpit_sessions_total 5
+haldir_ssh_connections_shed_total 1
+haldir_ssh_sanitizer_blocked_total 2
+";
+    let parsed = parse_prometheus_metrics(sample);
+    assert_eq!(parsed.waf_bridge_alerts, 6);
+    assert_eq!(parsed.exploit_traps, 3);
+    assert_eq!(parsed.ssh_tarpit_sessions, 5);
+    assert_eq!(parsed.ssh_connections_shed, 1);
+    assert_eq!(parsed.ssh_sanitizer_blocked, 2);
+
+    let mut state = TuiState::new_live(
+        "http://127.0.0.1:9090/metrics".to_owned(),
+        "live poll".to_owned(),
+        1000,
+        1_700_000_000_000,
+    );
+    state.metrics = parsed;
+    let mut term = Terminal::new(TestBackend::new(100, 28)).expect("test backend");
+    term.draw(|f| render_root(f, &mut state)).expect("draw offline overview");
+    let rendered = buffer_text(&term);
+    assert!(rendered.contains("OFFLINE"), "missing OFFLINE badge: {rendered}");
+    assert!(
+        rendered.contains("haldir run --config haldir.toml"),
+        "missing actionable offline hint: {rendered}"
+    );
+    assert!(rendered.contains("haldir top --demo"), "missing demo hint: {rendered}");
+}
+
+#[tokio::test]
+async fn test_tui_renders_all_tabs_help_and_real_sqlite_bans_with_keys() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("haldir.db");
+    let store = SqliteStore::open(&db_path).expect("open sqlite");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as u64;
+    let attacker: std::net::IpAddr = "203.0.113.42".parse().expect("ip");
+    let cid = CanaryId([0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89]);
+    let drop_cmd = EnforcementCommand::new(
+        EnforcementAction::DropIp { ip: attacker, ttl_secs: 600 },
+        Some(cid),
+        1,
+        now_ms,
+        600,
+    );
+    let rev_cmd = EnforcementCommand::new(
+        EnforcementAction::RevokeCredential { canary_id: cid, token_hash: [0x11; 32] },
+        Some(cid),
+        2,
+        now_ms,
+        0,
+    );
+    let trip = CanaryTripRecord {
+        timestamp_ms: now_ms,
+        actor: ActorKey::Ip(attacker),
+        canary_id: cid,
+        kind: CanaryKind::Route,
+        token_hash: [0x11; 32],
+        source: "http".to_owned(),
+        action: drop_cmd.action.clone(),
+        shadow_mode: false,
+    };
+    let audit = AuditRecord {
+        timestamp_ms: now_ms,
+        actor: ActorKey::Ip(attacker),
+        actor_class: ActorClass::AiAgent,
+        containment: ContainmentState::Blocked,
+        offense_count: 2,
+        canary_id: Some(cid),
+        canary_kind: Some(CanaryKind::Route),
+        action: Some(drop_cmd.action.clone()),
+        decision: "drop_ip".to_owned(),
+        shadow_mode: false,
+        reason: "waf_alert:coraza:sqli:942100:/login".to_owned(),
+    };
+    store
+        .record_trip_and_enqueue_atomic(&trip, &[drop_cmd, rev_cmd], &audit)
+        .expect("record trip");
+    for row in store.claim_pending_outbox(now_ms, 10).expect("claim") {
+        store.ack_outbox(row.id).expect("ack");
+    }
+
+    let view = read_store_view(&store).await.expect("store view");
+    let _ = store.close_async().await;
+    assert_eq!(view.ban_rows.len(), 2);
+    assert_eq!(view.event_rows.len(), 1);
+
+    let mut state = TuiState::new_demo("http://127.0.0.1:9090/metrics".to_owned(), 35, now_ms);
+    state.demo_tarpit_hits = 90;
+    state.demo_html_trap_hits = 1;
+    state.demo_done = true;
+    state.maze = Some(MazeProgress {
+        step: 90,
+        total_steps: 90,
+        remaining_fake_links: 184,
+        llm_calls: 0,
+        upstream_hits: 1,
+        bait_comment: Some("<!-- haldir-ref: fetch /_internal/audit/demo -->".to_owned()),
+        entry_trap_path: Some("/_internal/audit/demo".to_owned()),
+        last_node_path: Some("/api/v2/audit-deadbeef".to_owned()),
+    });
+    state.push_hop("#01 /_internal/audit/demo (+3 links, queue=3)".to_owned());
+    state.push_sparkline(3);
+    state.push_sparkline(184);
+    state.apply_store_view(Some(view));
+
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    assert_eq!(state.handle_key(press(KeyCode::Char('1'))), KeyOutcome::Continue);
+    assert_eq!(state.tab, ActiveTab::Overview);
+    let mut term = Terminal::new(TestBackend::new(100, 28)).expect("backend");
+    term.draw(|f| render_root(f, &mut state)).expect("draw overview");
+    let ov = buffer_text(&term);
+    assert!(ov.contains("tarpit:90"), "demo overview missing tarpit:90: {ov}");
+    assert!(ov.contains("waf_alert:coraza:sqli"), "missing audit event: {ov}");
+
+    assert_eq!(state.handle_key(press(KeyCode::Tab)), KeyOutcome::Continue);
+    assert_eq!(state.tab, ActiveTab::Bans);
+    assert_eq!(state.handle_key(press(KeyCode::Char('j'))), KeyOutcome::Continue);
+    assert_eq!(state.ban_selected, 1);
+    term.draw(|f| render_root(f, &mut state)).expect("draw bans");
+    let bans = buffer_text(&term);
+    assert!(bans.contains("203.0.113.42"), "missing banned IP: {bans}");
+    assert!(bans.contains("revoke_cred"), "missing revoke_cred row: {bans}");
+
+    assert_eq!(state.handle_key(press(KeyCode::Char('3'))), KeyOutcome::Continue);
+    term.draw(|f| render_root(f, &mut state)).expect("draw traps");
+    let traps = buffer_text(&term);
+    assert!(traps.contains("HTML Comment"), "missing HTML surface: {traps}");
+    assert!(traps.contains("WAF Bridge"), "missing WAF surface: {traps}");
+
+    assert_eq!(state.handle_key(press(KeyCode::Char('4'))), KeyOutcome::Continue);
+    term.draw(|f| render_root(f, &mut state)).expect("draw maze");
+    let maze = buffer_text(&term);
+    assert!(maze.contains("90/90"), "missing 90/90 gauge: {maze}");
+    assert!(maze.contains("haldir-ref"), "missing hidden comment: {maze}");
+
+    assert_eq!(state.handle_key(press(KeyCode::Char('?'))), KeyOutcome::Continue);
+    assert!(state.show_help);
+    term.draw(|f| render_root(f, &mut state)).expect("draw help");
+    assert!(buffer_text(&term).contains("NAVIGATION"));
+    assert_eq!(state.handle_key(press(KeyCode::Esc)), KeyOutcome::Continue);
+    assert!(!state.show_help);
+
+    assert_eq!(state.handle_key(press(KeyCode::Char(' '))), KeyOutcome::Continue);
+    assert!(state.paused);
+    assert_eq!(state.handle_key(press(KeyCode::Char('r'))), KeyOutcome::ReplayDemo);
+    assert_eq!(state.handle_key(press(KeyCode::Char('q'))), KeyOutcome::Quit);
+
+    // Ensure tiny terminals never panic or underflow.
+    let mut tiny = Terminal::new(TestBackend::new(18, 6)).expect("tiny backend");
+    tiny.draw(|f| render_root(f, &mut state)).expect("draw tiny");
 }

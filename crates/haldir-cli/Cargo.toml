@@ -24,6 +24,7 @@ ebpf = ["haldir-enforce/ebpf"]
 base64 = { workspace = true }
 blake3 = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
+crossterm = { workspace = true }
 fips204 = { workspace = true }
 getrandom = "0.4"
 haldir-core = { path = "../haldir-core" }
@@ -36,6 +37,7 @@ haldir-storage = { path = "../haldir-storage" }
 haldir-tetragon = { path = "../haldir-tetragon" }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true, default-features = false }
+ratatui = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
