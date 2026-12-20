@@ -1,0 +1,65 @@
+# Product Specifications Index — Haldir
+
+Concise subsystem product specifications and acceptance criteria. Detailed security contracts live in [docs/SECURITY.md](../SECURITY.md); operational journeys live in [docs/RELIABILITY.md](../RELIABILITY.md); verified completion state lives in [feature_list.json](../../feature_list.json).
+
+## 1. Deception Engine & Zero-LLM Cognitive Tarpit
+
+- **Goal**: Trap autonomous AI agents, scanners, and exploiters at zero LLM inference cost while keeping legitimate humans and search crawlers (e.g., Googlebot) at `0.00%` false-positive rate.
+- **Core Capabilities**:
+  - Pure Sans-IO deterministic state machine (`haldir-core::classifier`) with strict allowlist precedence (`allowlist_cidrs`) and `shadow_mode` parity.
+  - Zero-LLM deterministic graph (`blake3` + `ChaCha8Rng`) with 5 vertical maze templates (`enterprise`, `wordpress`, `openapi`, `graphql`, `admin`) plus opt-in `auto_camouflage` mirroring upstream branding without SSRF or redirect following.
+  - Multi-surface AI & API decoys: SourceMap v3 (`app.js.map`), non-URL JSON-LD `PropertyValue`, OpenAPI/Swagger/GraphQL introspection, stateful multi-step MCP honeypot (`/mcp`, `/sse`), and VLM SVG traps (`/_internal/verify`).
+  - Optional Tier-1/Tier-2 OpenAI-compatible LLM escalation (`haldir-llm`) behind strict concurrency/token bulkheads and `PassiveOnlySanitizer`.
+- **Acceptance Criteria**:
+  - `SafeDeceptionPayload` constructed exclusively via `PassiveOnlySanitizer::sanitize`.
+  - `haldir sim --seeds 200 --ticks 1000` and `haldir eval` pass with zero invariant violations.
+  - All TLA+ (`HaldirSafety`, `HaldirRouter`, `HaldirSafetyTrace`) and Kani proofs pass.
+
+## 2. Zero-Fingerprint Stealth Surface
+
+- **Goal**: Eliminate static deployment signatures that allow red teams or scanners to identify Haldir before interacting with traps.
+- **Core Capabilities**:
+  - Standard RFC 8288 `Link: <<stealth_path>>; rel="describedby"` (appended without clobbering upstream `Link` headers) and `X-Request-Id` (inserted only when absent); zero custom `X-Haldir-*` or `X-Api-Schema-Ref` tells on public responses.
+  - Per-node deterministic stealth path prefix selected from `STEALTH_BAIT_PREFIXES` (or explicit `http.bait_path_prefix`), combined with 60-second time-bucketed + path-scoped polymorphic BLAKE3 + stateless HMAC-SHA256 tokens (`crates/haldir-core/src/canary/stealth.rs`).
+  - Node-varied neutral HTML build comments, hidden `aria-hidden="true"` `rel="nofollow"` anchors, and neutral JSON-LD metadata; opt-in JSON body `_trace` injection (`http.inject_json_canaries`, bounded 256 KiB / 5s fail-open buffer).
+  - Strict 2-credential constant-time SSH authentication (`derive_ssh_default_credentials` or `ssh.accepted_credentials`) rejecting unknown public keys by default (`allow_any_publickey = false`) and emitting zero Haldir wire fingerprints.
+- **Acceptance Criteria**:
+  - Zero `haldir` / `_internal/audit` / fixed template fingerprints in public HTTP responses or SSH banners/auth behavior.
+  - Tokens emitted in distinct 60s buckets or routes differ while all historical tokens still trip `CanaryEngine`.
+  - Verified by `crates/haldir-http/tests/zero_fingerprint_real.rs` and `haldir-ssh` auth policy tests.
+
+## 3. Opt-In Zero-Rule Syntactic & Behavioral WAF (`[waf]`)
+
+- **Goal**: Detect SQLi, XSS, shell injection, HTTP protocol anomalies, and L7 burst abuse without maintaining brittle regex rulesets, while routing attackers straight into Haldir's passive deception maze or block actions.
+- **Core Capabilities**:
+  - Strictly opt-in (`waf.enabled = false` by default); configurable `waf.mode = "detect" | "tarpit" | "block"`.
+  - Grammatical lexers in pure Sans-IO `haldir-core::waf` (`sqli_lexer`/`sqli_grammar`, `xss_shell_lexer`) with 3-pass bounded percent-decoding across query params, headers (`User-Agent`, `Referer`, `Cookie`), and bounded `POST`/`PUT`/`PATCH` bodies (`waf.inspect_post_body_bytes`, default 8 KiB, hard cap 64 KiB; form-urlencoded, JSON string walker, skips binary MIME).
+  - Canonicalized `waf.exclude_paths` defeating `..` traversal bypasses (`is_path_excluded`), protocol anomaly detector, and bounded per-IP `AdaptiveRateGuard` (`waf.rate_limit_rpm`, default 120 RPM).
+  - Panic-free libFuzzer harness in `fuzz/fuzz_targets/fuzz_waf.rs`.
+- **Acceptance Criteria**:
+  - Zero runtime impact when `waf.enabled = false`.
+  - Zero panics across fuzzing and full coverage in `crates/haldir-core/tests/zero_rule_waf.rs` and `crates/haldir-http/tests/zero_rule_waf_real.rs`.
+
+## 4. Parallel Deception Layer & Multi-Layer Kill-Chain Correlation
+
+- **Goal**: Extend deception beyond the web perimeter into host filesystems, SSH post-exploitation, internal APIs, and internal TCP services, correlating attacker campaigns across layers and IPs.
+- **Core Capabilities**:
+  - **Fake Ubuntu 24.04 OS VFS & Lateral Movement (`haldir-core::vfs`, `haldir-ssh`)**: Realistic `/etc/hosts`, `/etc/os-release`, `/etc/passwd`, `/var/log/auth.log`, `/home/deploy/.ssh/{config,deploy_prod.key}`, `/srv/app/{.env,config/database.yml,README.md}`, bounded 4-stage pipelines (`head`/`tail`/`grep`/`wc`/`cat`, 64 KiB cap), and passive lateral-movement auditing (`haldir_ssh_lateral_movement_total`).
+  - **Host File Canaries & Tetragon eBPF Pack (`haldir canary plant`, `deploy/tetragon/haldir-kernel-deception.yaml`)**: Symlink-safe `0600` decoy planting (`.env.production.bak`, `database.yml`, `id_ed25519_prod.pub`), SQLite registration, and generated Cilium Tetragon `TracingPolicy` (`security_file_open` + `security_bprm_check`).
+  - **Fake Internal APIs (`crates/haldir-http/src/internal_api_bait.rs`)**: Passive-sanitized `/admin/api/users` and `/internal/config` JSON decoys seeded with live registered/stateless canaries and async SQLite audit persistence.
+  - **Network Decoy Services (`[decoy_services]`, in-progress for `v0.2.5`)**: Config schema (`crates/haldir-core/src/policy/decoy.rs`) and `KillChainLayer::DecoyService` ready; opt-in Redis, MySQL, and Elasticsearch TCP decoy crate (`haldir-decoy`) tracked as `passes: false` in [feature_list.json](../../feature_list.json).
+  - **Multi-Layer Kill-Chain Correlator (`crates/haldir-core/src/correlator.rs`)**: Disjoint-set correlation across 6 layers (`HttpCanary`, `ZeroRuleWaf`, `InternalApiDecoy`, `SshHoneypot`, `DecoyService`, `KernelTetragon`) linking events by canonical IP or shared stolen `canary_id` into deterministic `CoordinatedCampaign` records.
+- **Acceptance Criteria**:
+  - Cross-layer and cross-IP campaigns render accurately in `haldir report` (`--format markdown|json`).
+  - All planted host files enforce symlink rejection and `0600` permissions.
+
+## 5. Operations, Containment & SIEM Observability
+
+- **Goal**: Operate cleanly at production perimeters with zero downtime, strict listener separation, durable enforcement delivery, and drop-in SIEM compatibility.
+- **Core Capabilities**:
+  - Separated listeners: data-plane `check_listen_addr` (`:9091` `/_haldir/check*`) isolated from control-plane `admin_listen_addr` (`:9090` `/healthz`, `/readyz`, `/metrics`, `/_haldir/ingest/*`, `/_haldir/admin/*`).
+  - Durable SQLite WAL transactional outbox driving `BanTable`, Linux XDP (`aya-ebpf`), `nftables`/`pf`, Cloudflare Lists, CrowdSec LAPI, Slack/Discord/OCSF v1.1 alerts, and `ML-DSA-65` + HMAC-SHA256 webhooks.
+  - Flat SIEM NDJSON logging (`flatten_event(true)`, zero duplicate `"target"` key, zero Debug enum dumps) with symlink-safe `0600` size rotation (`RotatingAuditWriter`).
+  - Day-2 CLI: `haldir top` (mouse + keyboard 4-tab `ratatui` TUI + `--once` + `--demo`), `haldir report`, `haldir bans`, `haldir unban`, `haldir check`, `haldir test-alert`, `haldir emit-bait`, and zero-downtime `SIGHUP` hot-reload.
+- **Acceptance Criteria**:
+  - Verified by `crates/haldir-cli/tests/{e2e_full_stack,day2_ops,report_forensics,siem_logging,concurrency_stress,top_and_profiles}.rs` and `./scripts/test-install.sh`.

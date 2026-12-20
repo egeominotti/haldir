@@ -5,6 +5,38 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.5] - 2026-12-20
+
+### Added
+
+- **Zero-Fingerprint Stealth Surface (`haldir-core`, `haldir-http`, `haldir-ssh`, `haldir-cli`, `deploy/proxies/`)**:
+  - Replaced custom `X-Api-Schema-Ref` / `X-Request-Trace` headers and static `/_internal/audit/` paths with standard RFC 8288 `Link: <<stealth_path>>; rel="describedby"` (appended without overwriting upstream `Link` headers) and `X-Request-Id` (inserted only when absent).
+  - Added per-node BLAKE3-selected neutral prefixes (`/assets/v2/manifest`, `/api/v1/schema`, `/static/chunks/ref`, `/cdn/meta`, `/res/v2/spec`, `/media/meta`) with optional operator override `http.bait_path_prefix`, plus 60-second time-bucketed and per-path polymorphic stateless BLAKE3+HMAC canaries (rotating per route/minute while keeping all historical tokens verifiable forever).
+  - Replaced static HTML comment / hidden-anchor / JSON-LD strings with node-varied neutral metadata (`<!-- v:... ref:... -->`, `manifest`/`schema`/`metadata`/`spec`, `urn:schema:org:` `PropertyValue`), and added opt-in `http.inject_json_canaries = false` (injecting sanitized `"_trace": { "id", "ref" }` into inline JSON object responses via a `256 KiB` / `5s` fail-open buffer).
+  - Updated all 6 hardened reverse-proxy templates (`nginx.conf`, `Caddyfile`, `traefik.yml`, `envoy.yaml`, `haproxy.cfg`, `k8s-ingress.yaml`) and `haldir emit-bait` (13 stacks) to emit zero-fingerprint `Link` + `X-Request-Id` headers.
+- **Opt-In Zero-Rule Syntactic & Behavioral WAF (`haldir-core::waf`, `haldir-http`)**:
+  - Added strictly opt-in `[waf]` (`enabled = false` default, `mode = "tarpit" | "detect" | "block"`, hot-reloaded on `SIGHUP`) with pure Sans-IO grammatical tokenizers (zero regex rulesets, zero CRS maintenance) for SQLi (`UNION SELECT`, MySQL `/*!50000...*/` conditional comments, stacked queries, time/error functions, boolean tautologies), XSS (`<script>`/`<iframe>`, 60+ DOM `on*=` handlers, `javascript:`/`vbscript:`/`data:text/html` schemes, JS sink breakouts), and Shell injection (`${IFS}`, `$(...)`, backticks, `;`/`&&`/`||`/`|` chains), plus HTTP protocol anomaly checks (`Chrome/Firefox` over `HTTP/1.0`, spoofed headers, HPP) and bounded `AdaptiveRateGuard` (`MAX_RATE_TRACKED_IPS = 8192`, `rate_limit_rpm = 120` default).
+  - Added bounded streaming `POST`/`PUT`/`PATCH` body peeking (`inspect_post_body_bytes = 8192` default, capped at `65536`; preserves multi-chunk bodies `> 8 KiB` byte-for-byte intact; parses form-urlencoded & JSON string leaves; skips binary MIME types) and canonicalized `exclude_paths` traversal protection (`normalize_path_cow` segment boundaries), emitting `haldir_waf_detections_total{kind,mode}`.
+- **Parallel Deception Layer (`haldir-core`, `haldir-ssh`, `haldir-http`, `haldir-cli`, `deploy/tetragon/`)**:
+  - Upgraded SSH decoy VFS to a realistic **Ubuntu 24.04.1 LTS** OS (`prod-app-01`, `sudo`, `ss`, `netstat`, `ip`, `hostname`, `/etc/hosts`, `~/.ssh/config`, `deploy_prod.key`, `database.yml`) with passive lateral-movement interception (`ssh`/`scp`/`psql`/`mysql`/`redis-cli`/`nc`, `haldir_ssh_lateral_movement_total{signal}`) logged durably to SQLite WAL without breaking interactive sessions.
+  - Added `haldir canary plant --config <path> --dir <path> [--tetragon-out <path>] [--force]` writing symlink-safe `0600` decoy files (`.env.production.bak`, `database.yml`, `id_ed25519_prod.pub`), registering 4 canaries (`AwsAccessKey`, `ApiKey`, `BearerToken`, `SshPubKey`), and generating a matching Cilium Tetragon `TracingPolicy`.
+  - Bundled Cilium Tetragon kernel telemetry pack `deploy/tetragon/haldir-kernel-deception.yaml` (`security_file_open` + `security_bprm_check`).
+  - Added passive-sanitized fake internal API JSON decoys `/admin/api/users` and `/internal/config` (`haldir_internal_api_decoys_total{route}`) seeded with live canaries.
+  - Added opt-in `[decoy_services]` policy schema (`enabled = false` default, bounded Redis `:6379`, MySQL `:3306`, Elasticsearch `:9200` listeners, `max_connections = 64`, `max_connections_per_ip = 8`, `idle_timeout_secs = 15`) and TUI/metric hooks (`haldir_decoy_service_events_total{service}`).
+  - Added deterministic Disjoint-Set Multi-Layer & Cross-IP Kill-Chain Correlator (`haldir-core::correlator`) linking `http_canary`, `zero_rule_waf`, `internal_api_decoy`, `ssh_honeypot`, `decoy_service`, and `kernel_tetragon` events by canonical IP or shared stolen `canary_id`, surfaced in `haldir report` (`## Coordinated Kill-Chain Campaigns` / `coordinated_campaigns`) and `haldir top` (`CAMPAIGNS:` banner, `Zero-Rule WAF`/`Internal APIs`/`Decoy TCP`/`Landlock` panels, and `haldir top --once` `DECEPTION`/`SANDBOX/KC` rows).
+
+### Security & Hardening
+
+- **Pre-Tokio Linux Landlock `ABI::V5` & In-Memory SQLite Temp Store (`haldir-cli`, `haldir-storage`)**: Applied pure-Rust Landlock `ABI::V5` confinement in `main.rs` while single-threaded before constructing the Tokio runtime so all worker threads inherit the sandbox atomically on Linux `>= 5.13` (`haldir_landlock_enforced` gauge; skipped only when external `nftables`/`pf` CLI execution is enabled), paired with `PRAGMA temp_store = MEMORY` in SQLite.
+- **Strict OpenSSH-Faithful SSH Authentication (`haldir-ssh`, `haldir-core`)**: Switched SSH auth to constant-time exact matching against operator-configured `ssh.accepted_credentials` or exactly 2 deterministic node-pinned weak credentials (`root` + 1 service account, max 1 password/user) with `ssh.allow_any_publickey = false` default, defeating HoneypotBuster probes.
+- **Supply Chain, ELF Hardening & 8-Target Fuzzing (`deny.toml`, `.github/workflows/`, `fuzz/`)**: Added `cargo-deny` + `cargo-audit` CI enforcement (banning `ring` and mock crates), signed CycloneDX 1.5 SBOM (`haldir-sbom.cdx.json`) + Sigstore provenance, `readelf`-verified glibc Full RELRO/BIND_NOW/PIE and musl Static PIE release checks, and expanded `fuzz/` to 8 panic-free `libfuzzer-sys` targets (`fuzz_waf`).
+- **Harness Engineering & Complete `v0.2.5` Documentation (`docs-site/`, `README.md`, `ARCHITECTURE.md`, `docs/`)**: Added system-of-record architecture/security/reliability/quality docs, `feature_list.json`, `scripts/init.sh`, and two new Starlight deep-dive pages (`Zero-Rule WAF` and `Parallel Deception & Hardening`).
+
+### Compatibility & Safe Defaults
+
+- All new behavioral capabilities (`[waf]`, `[decoy_services]`, `http.inject_json_canaries`, `ssh.allow_any_publickey`) default to `false` so existing configurations upgrade without unintended blocking or protocol changes.
+- Operators using `forward_auth` should refresh reverse-proxy configs via `sh install.sh --print-proxy <nginx|caddy|traefik|envoy|haproxy|k8s>` to propagate standard RFC 8288 `Link` and `X-Request-Id` instead of the retired `X-Api-Schema-Ref` header.
+
 ## [0.2.4] - 2026-12-20
 
 ### Security

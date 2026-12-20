@@ -667,12 +667,16 @@ default_prof="$(sh -eu -c ". \"${INSTALL_LIB}\"; PATH=\"${DETECT_EMPTY}\"; HALDI
 [[ "${default_prof}" == "default" ]] || fail "expected empty root/PATH to resolve auto profile to default, got '${default_prof}'"
 pass "--profile auto detection (wordpress html/var-www/srv, k8s dir/kubelet, default fallback) + --dry-run"
 
-# 14c. --print-proxy for all 6 proxies, security invariants, and invalid proxy rejection.
+# 14c. --print-proxy for all 6 proxies, security invariants, byte-for-byte repo sync, and invalid proxy rejection.
 nginx_snip="$("${INSTALL_SH}" --print-proxy nginx)"
 for token in \
     'location = /_haldir/check' \
     '127.0.0.1:9091' \
     '$upstream_http_x_haldir_action' \
+    '$upstream_http_link' \
+    '$upstream_http_x_request_id' \
+    'add_header Link $haldir_link always;' \
+    'add_header X-Request-Id $haldir_req_id always;' \
     'location @haldir_denied' \
     'proxy_buffering off;' \
     '127.0.0.1:8080' \
@@ -685,32 +689,54 @@ if printf '%s\n' "${nginx_snip}" | grep -qF '$http_x_haldir_action'; then
 fi
 
 caddy_snip="$("${INSTALL_SH}" --print-proxy caddy)"
-for token in '@haldir_check' 'forward_auth @haldir_check 127.0.0.1:9091' 'uri /_haldir/check' 'copy_headers X-Haldir-Decision X-Haldir-Action X-Api-Schema-Ref' 'X-Original-URI {uri}' '{client_ip}' '@tarpit' 'flush_interval -1' '127.0.0.1:8080' '@blocked' '403'; do
+for token in '@haldir_check' 'forward_auth @haldir_check 127.0.0.1:9091' 'uri /_haldir/check' 'copy_headers Link X-Request-Id' '+Link {http.request.header.Link}' '?X-Request-Id {http.request.header.X-Request-Id}' 'X-Original-URI {uri}' '{client_ip}' '@tarpit' 'flush_interval -1' '127.0.0.1:8080' '@blocked' '403'; do
     printf '%s\n' "${caddy_snip}" | grep -qF -- "${token}" || fail "--print-proxy caddy missing '${token}'"
 done
 
 traefik_snip="$("${INSTALL_SH}" --print-proxy traefik)"
-for token in '127.0.0.1:9091/_haldir/check?tarpit_status=418' 'haldir-tarpit-svc' '127.0.0.1:8080'; do
+for token in '127.0.0.1:9091/_haldir/check?tarpit_status=418' 'authResponseHeaders:' '- "Link"' '- "X-Request-Id"' 'haldir-tarpit-svc' '127.0.0.1:8080'; do
     printf '%s\n' "${traefik_snip}" | grep -qF -- "${token}" || fail "--print-proxy traefik missing '${token}'"
 done
 
 envoy_snip="$("${INSTALL_SH}" --print-proxy envoy)"
-for token in 'envoy.filters.http.ext_authz' 'http://127.0.0.1:9091' 'path_prefix: /_haldir/check' 'port_value: 9091' 'port_value: 8080'; do
+for token in 'envoy.filters.http.ext_authz' 'http://127.0.0.1:9091' 'path_prefix: /_haldir/check' 'allowed_upstream_headers:' 'allowed_client_headers_on_success:' 'exact: link' 'exact: x-request-id' 'port_value: 9091' 'port_value: 8080'; do
     printf '%s\n' "${envoy_snip}" | grep -qF -- "${token}" || fail "--print-proxy envoy missing '${token}'"
 done
+if printf '%s\n' "${envoy_snip}" | grep -qE 'allowed_client_headers:|exact:[[:space:]]*x-haldir-(decision|action)'; then
+    fail "--print-proxy envoy must NEVER expose x-haldir-* headers via allowed_client_headers"
+fi
 
 haproxy_snip="$("${INSTALL_SH}" --print-proxy haproxy)"
-for token in '127.0.0.1:9091' '127.0.0.1:8080' 'send-proxy-v2' 'deny_status 403'; do
+for token in '127.0.0.1:9091' '127.0.0.1:8080' 'send-proxy-v2' 'deny_status 403' 'http-response add-header Link' 'http-response set-header X-Request-Id'; do
     printf '%s\n' "${haproxy_snip}" | grep -qF -- "${token}" || fail "--print-proxy haproxy missing '${token}'"
 done
 
 k8s_snip="$("${INSTALL_SH}" --print-proxy k8s)"
-for token in ':9091/_haldir/check' '$upstream_http_x_haldir_action' 'proxy_buffering off;' ':8080' '@haldir_denied'; do
+for token in ':9091/_haldir/check' 'auth-response-headers: "Link,X-Request-Id"' '$upstream_http_x_haldir_action' '$upstream_http_link' '$upstream_http_x_request_id' 'add_header Link $haldir_link always;' 'add_header X-Request-Id $haldir_req_id always;' 'proxy_buffering off;' ':8080' '@haldir_denied'; do
     printf '%s\n' "${k8s_snip}" | grep -qF -- "${token}" || fail "--print-proxy k8s missing '${token}'"
 done
 if printf '%s\n' "${k8s_snip}" | grep -qF '$http_x_haldir_action'; then
     fail "--print-proxy k8s must NEVER reference client-spoofable \$http_x_haldir_action"
 fi
+
+for pair in \
+    "nginx:nginx.conf" \
+    "caddy:Caddyfile" \
+    "traefik:traefik.yml" \
+    "envoy:envoy.yaml" \
+    "haproxy:haproxy.cfg" \
+    "k8s:k8s-ingress.yaml"
+do
+    pname="${pair%%:*}"
+    pfile="${pair##*:}"
+    rendered_file="${TMP_ROOT}/sync-${pname}"
+    "${INSTALL_SH}" --print-proxy "${pname}" > "${rendered_file}"
+    if grep -qiF 'x-api-schema-ref' "${rendered_file}"; then
+        fail "--print-proxy ${pname} leaked legacy X-Api-Schema-Ref header"
+    fi
+    cmp -s "${rendered_file}" "${REPO_ROOT}/deploy/proxies/${pfile}" \
+        || fail "--print-proxy ${pname} drifted from deploy/proxies/${pfile}"
+done
 
 for bad_print in bogus all none auto; do
     if "${INSTALL_SH}" --print-proxy "${bad_print}" >/dev/null 2>&1; then

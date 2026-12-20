@@ -1,0 +1,141 @@
+---
+title: Parallel Deception & Hardening
+description: 'Zero-fingerprint stealth architecture, the 7 Parallel Deception Layer pillars (Ubuntu VFS, lateral movement, host canaries, Tetragon, decoy services, internal APIs, kill-chain correlator), and critical-infrastructure Rust hardening.'
+head:
+  - tag: title
+    content: 'Haldir Parallel Deception, Zero-Fingerprint Stealth & Rust Hardening'
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+<span id="zero-fingerprint" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Zero-Fingerprint Stealth Architecture
+
+Automated honeypot detectors (such as HoneypotBuster, Shodan fingerprint probes, and AI agent pre-flight checks) look for static custom headers, fixed trap URLs, repeated tokens, and accept-all SSH logins. Haldir `v0.2.5` eliminates cross-deployment wire tells across every HTTP and SSH surface.
+
+| Surface | Zero-Fingerprint Mechanism | Config / Code Guarantee |
+| --- | --- | --- |
+| **Standard RFC 8288 Headers** | Appends `Link: <<stealth_path>>; rel="describedby"` (preserving existing upstream `Link` headers such as WordPress `rel="https://api.w.org/"`) and sets `X-Request-Id` with a polymorphic `SemanticNonce` only when absent | Zero custom Haldir wire headers on client responses (`haldir-http/src/stealth_bait.rs`) |
+| **Per-Node Stealth Prefixes** | Deterministically derives a neutral prefix per node from `node_secret` via keyed `BLAKE3` across 6 realistic prefixes: `/assets/v2/manifest`, `/api/v1/schema`, `/static/chunks/ref`, `/cdn/meta`, `/res/v2/spec`, `/media/meta` | Override anytime with `http.bait_path_prefix = "/custom/meta"` (`2..=64` safe path chars, hot-reloaded on `SIGHUP`) |
+| **Polymorphic 60s + Per-Path Tokens** | `derive_polymorphic_canary_id(node_secret, domain, path, bucket)` rotates every `60` seconds and per request path, minting stateless HMAC-SHA256 tokens | Every route & minute looks unique while **all historical tokens remain verifiable forever** with `O(1)` memory |
+| **Neutral HTML, JSON-LD & Opt-In `_trace`** | Node-varied neutral comments (`<!-- v:<tok> ref:<path> -->`, `<!-- rev:... schema:... -->`, `<!-- manifest:... id:... -->`, `<!-- meta:... trace:... -->`), neutral off-screen anchor labels (`manifest`/`schema`/`metadata`/`spec`), and non-URL JSON-LD (`urn:schema:org:` `PropertyValue`, `0.00%` Googlebot FP) | Opt-in `http.inject_json_canaries = true` (default `false`) injects `"_trace": { "id", "ref" }` into top-level JSON objects (`256 KiB` / `5s` fail-open buffer, sanitized via `PassiveOnlySanitizer`) |
+| **Strict OpenSSH-Faithful Honeypot** | Constant-time `SshAuthPolicy` matches **only** explicit `ssh.accepted_credentials` or exactly **2 deterministic weak credentials per node** (`root` + one of `deploy`/`ubuntu`/`admin`/`devops`, max 1 password per user); `MAX_AUTH_TRIES = 6` | `ssh.allow_any_publickey = false` by default (rejects unknown non-canary SSH public keys like real OpenSSH) |
+
+```toml title="haldir.toml (Zero-Fingerprint Stealth tuning)"
+[http]
+inject_web_canaries = true
+inject_json_canaries = false               # opt-in: inject "_trace" into inline JSON object responses (<= 256 KiB)
+# bait_path_prefix = "/cdn/v2/meta"        # optional override; omit to derive per-node from 6 neutral prefixes
+
+[ssh]
+# accepted_credentials = ["root:toor", "deploy:deploy2026"]  # optional override; default pins 2 deterministic node creds
+allow_any_publickey = false                # default false: reject non-canary pubkeys like real OpenSSH
+```
+
+<span id="parallel-deception" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## The 7 Parallel Deception Layer Pillars
+
+When an attacker probes beyond the HTTP perimeter, Haldir surrounds them with seven synchronized passive deception layers that feed a single SQLite WAL audit log and kill-chain correlator.
+
+### 1. Fake Ubuntu 24.04.1 LTS VFS OS
+
+Authenticated PQ-SSH sessions (`russh` with `mlkem768x25519` / `sntrup761`) land inside an isolated, per-session virtual filesystem (`haldir-core::vfs`) seeded as `prod-app-01` running **Ubuntu 24.04.1 LTS**:
+
+- **Realistic OS files:** `/etc/os-release`, `/etc/hostname`, `/etc/hosts` (mapping `prod-db-01.internal`, `vault-01.internal`, `k8s-ctrl-01.internal`, `redis-prod-01.internal`), `/etc/passwd`, `/var/log/auth.log`, `/home/deploy/.ssh/config`, `/home/deploy/.ssh/deploy_prod.key` (canary-fingerprinted decoy key), `/srv/app/.env`, `/srv/app/config/database.yml`, and `/srv/app/README.md`.
+- **Realistic OS builtins & bounded pipelines:** `sudo` (`sudo -l`), `ss`, `netstat`, `ip` (`addr`/`route`/`neigh`), `hostname`, plus 4-stage Unix pipelines (`head`, `tail`, `grep`, `wc`, `cat`, `ls`, `find`, …) strictly capped at `MAX_SHELL_OUTPUT_BYTES = 64 KiB` and `MAX_CHAIN_SEGMENTS = 16` so single-command OOM DoS is impossible.
+
+### 2. Passive SSH Lateral-Movement Interceptor
+
+When an intruder attempts to pivot from `prod-app-01` to the internal hosts listed in `/etc/hosts` or `~/.ssh/config`, Haldir answers passively with authentic error messages — never opening real outbound sockets — while logging high-signal telemetry:
+
+- Intercepts `ssh`, `scp`, `psql`, `mysql`, `redis-cli`, `nc`, `sudo`, and sensitive credential file reads (`database.yml`, `deploy_prod.key`, `.ssh/config`, `/etc/hosts`, `/etc/shadow`).
+- Increments `haldir_ssh_lateral_movement_total{signal}` (`ssh_pivot`, `db_pivot`, `redis_pivot`, `net_pivot`, `sudo_enum`, `credential_harvest`) and writes durable passive `AuditRecord` rows into SQLite WAL without prematurely terminating the interactive session.
+
+### 3. Host Filesystem Canary Planter (`haldir canary plant`)
+
+Plant real decoy credential files directly on production hosts (for post-compromise insider or RCE detection) with symlink-safe `0700`/`0600` permissions:
+
+```bash title="Plant host file canaries & generate matching Tetragon TracingPolicy"
+haldir canary plant \
+  --config /etc/haldir/haldir.toml \
+  --dir /etc/haldir-canary \
+  --tetragon-out /etc/tetragon/tetragon.tp.d/haldir-planted.yaml
+```
+
+- Writes **3 decoy files** (`0600`, refusing symlinks): `.env.production.bak`, `database.yml`, and `id_ed25519_prod.pub`.
+- Registers **4 cryptographic canaries** in SQLite WAL (`AwsAccessKey`, `ApiKey`, `BearerToken`, `SshPubKey`) so any subsequent HTTP/API/SSH replay — even from a completely different IP — triggers immediate revocation and cross-IP campaign correlation.
+- Emits a ready-to-apply Cilium Tetragon `TracingPolicy` watching `security_file_open` on the planted directory and exact decoy file paths.
+
+### 4. Cilium Tetragon Kernel eBPF Telemetry Pack
+
+Ship **`deploy/tetragon/haldir-kernel-deception.yaml`** alongside `haldir-tetragon` (`unix:///var/run/tetragon/tetragon.sock` gRPC or JSONL log tailing):
+
+- **`security_file_open` hooks:** detects reads of `/etc/haldir-canary/`, `/srv/haldir-canary/`, `/etc/shadow`, `/root/.ssh/`, and planted credential filenames (`.env.production.bak`, `database.yml`, `id_ed25519_prod*`).
+- **`security_bprm_check` hooks:** detects post-exploitation recon and pivot binary execution (`/nmap`, `/masscan`, `/nc`, `/ncat`, `/socat`, `/hydra`, `/redis-cli`, `/psql`, `/mysql`).
+- Passive by default (emits kernel forensic telemetry with `(binary, pid, uid)` into Haldir's correlator); pair with `deploy/tetragon/canary-sigkill.yaml` if immediate kernel `Sigkill` is desired.
+
+### 5. Opt-In Network Deception Services (`[decoy_services]`)
+
+Strictly opt-in (`enabled = false` by default) TCP deception listeners defined in `crates/haldir-core/src/policy/decoy.rs` for fake **Redis (`:6379`)**, **MySQL (`:3306`)**, and **Elasticsearch (`:9200`)** internal services, bounded by global/per-IP connection caps and idle timeouts and wired to `haldir_decoy_service_events_total{service}` and `KillChainLayer::DecoyService`:
+
+```toml title="haldir.toml (opt-in Network Decoy Services)"
+[decoy_services]
+enabled = true
+redis_listen_addr = "0.0.0.0:6379"
+mysql_listen_addr = "0.0.0.0:3306"
+elasticsearch_listen_addr = "0.0.0.0:9200"
+max_connections = 64              # global cap across decoy listeners (default 64)
+max_connections_per_ip = 8        # per-IP concurrent cap (default 8)
+idle_timeout_secs = 15            # idle session timeout in seconds (default 15)
+```
+
+When `decoy_services.enabled = true`, at least one listener address (`redis_listen_addr`, `mysql_listen_addr`, or `elasticsearch_listen_addr`) must be configured or startup fails closed.
+
+### 6. Fake Internal APIs (`/admin/api/users` & `/internal/config`)
+
+Served on standalone `:8080` and as an inline upstream `404` fallback when `http.inject_web_canaries = true` (strictly preserving real upstream `200 OK` endpoints):
+
+- **`GET /admin/api/users`:** returns a realistic paginated service-account directory (`svc-billing`, `ops-deploy`, `audit-bot`) embedding live stateless `ApiKey`, `BearerToken`, and `Route` export canaries.
+- **`GET /internal/config`:** returns a realistic platform configuration document embedding a live registered AWS `AKIA` keypair, `ApiKey`, `BearerToken`, and decoy `postgres`/`redis`/`vault` internal endpoints matching the SSH VFS topology.
+- Every response passes `PassiveOnlySanitizer::sanitize`, increments `haldir_internal_api_decoys_total{route}`, and queues a non-blocking SQLite WAL audit event.
+
+### 7. Multi-Layer & Cross-IP Kill-Chain Correlation
+
+`haldir-core::correlator::correlate_audit_records` runs a deterministic Disjoint-Set Union (DSU) across retained SQLite WAL `AuditRecord`s, linking events by **canonical IP** or **shared cryptographic `canary_id`**:
+
+- **6 correlated layers:** `http_canary`, `zero_rule_waf`, `internal_api_decoy`, `ssh_honeypot`, `decoy_service`, `kernel_tetragon`.
+- **5 kill-chain stages:** `recon`, `exploitation`, `credential_harvest`, `lateral_movement`, `kernel_post_exploit`.
+- **Cross-IP stolen canary detection:** If IP `A` harvests an `AKIA` key from `/internal/config`, a SourceMap decoy, or `/etc/haldir-canary/.env.production.bak`, and IP `B` replays that key later, the DSU merges both actors into a single **`CRITICAL` `CoordinatedCampaign`** with a deterministic `BLAKE3` `campaign_id`.
+- **Live & offline visibility:** Surfaced automatically in `haldir report` (`## Coordinated Kill-Chain Campaigns` in Markdown, `coordinated_campaigns` in JSON) and in `haldir top` (Overview `CAMPAIGNS:` alert banner, Tab 3 `SSH Lateral / Campaigns`, and `haldir top --once` `SANDBOX/KC` line).
+
+<span id="rust-hardening" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Critical-Infrastructure Rust Hardening Stack
+
+Haldir treats every byte from the network as hostile and layers kernel confinement, ELF binary hardening, supply-chain verification, fuzzing, and formal verification around the runtime.
+
+### Pre-Tokio Linux Landlock `ABI::V5` Kernel Self-Sandboxing
+
+On Linux (`>= 5.13`), `haldir run` applies pure-Rust **Landlock `ABI::V5`** filesystem confinement (`crates/haldir-cli/src/sandbox.rs`, zero `unsafe`) inside `main.rs` **while still single-threaded, before constructing the Tokio runtime**. Every Tokio worker and blocking thread inherits the sandbox domain atomically:
+
+- **Minimal read-write allowlist:** SQLite DB directory, `audit_jsonl_path` parent directory, SSH host-key directory, Tetragon Unix socket (when enabled), and `/sys/fs/bpf` (when Linux XDP is enabled) — all with `AccessFs::Execute` stripped.
+- **Minimal read-only allowlist:** `haldir.toml` directory, TLS cert/key, Tetragon JSON log, `ebpf_program_path`, parent directories of any `*_FILE` secrets, and minimal OS resolver/CA paths (`/etc/ssl`, `/etc/resolv.conf`, `/etc/hosts`, `/dev/null`, `/dev/urandom`, …).
+- **Zero `/tmp` dependency for SQLite:** `haldir-storage` sets `PRAGMA temp_store = MEMORY` so SQLite never writes temporary files outside the Landlock-permitted data directory.
+- **Observable & safe fail-open:** exports `haldir_landlock_enforced` (`1` when enforced or partially enforced, `0` otherwise, shown as `Landlock: ENFORCED` in `haldir top`). Automatically skipped only when external CLI firewall execution (`nftables`/`pf`) is enabled, and falls back gracefully on older kernels without Landlock.
+
+### ELF Binary Hardening & Signed Supply Chain
+
+| Control | Implementation & Verification Gate |
+| --- | --- |
+| **Release Profile & Binary Mitigations** | `[profile.release]` uses `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`. `.github/workflows/release.yml` verifies every Linux **glibc** binary with `readelf` for PIE (`Type: DYN`), Full RELRO (`GNU_RELRO`), and `BIND_NOW`, and verifies every Linux **musl** binary as **Static PIE** (`Type: DYN`, zero `INTERP`, zero `NEEDED`). |
+| **Dependency & License Gate (`deny.toml`)** | CI runs `cargo deny --locked --all-features check advisories bans licenses sources` and `cargo audit`. Explicitly bans `ring` (requiring NIST PQ `aws-lc-rs`), bans mocking crates (`mockall`, `mockito`, `wiremock`), rejects wildcards, yanked crates, and non-`crates.io` sources. |
+| **CycloneDX 1.5 SBOM + Sigstore** | Every GitHub Release publishes `haldir-sbom.cdx.json` (CycloneDX 1.5), records its SHA-256 hash in `SHA256SUMS`, and attaches GitHub Sigstore build provenance attestations (`actions/attest-build-provenance`). |
+| **8-Target Coverage-Guided Fuzzing** | Excluded `fuzz/` (`libfuzzer-sys`) workspace continuously fuzzes all untrusted parsers and deception generators: `fuzz_canonical`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_camouflage`, `fuzz_exploit_traps`, `fuzz_vfs_shell`, `fuzz_tetragon_json`, and `fuzz_waf`. |
+
+### Lock-Free Hot Path, Acyclic Locks & Formal Harness
+
+- **Lock-free reads (`ArcSwap`):** hot-path checks load `ArcSwap<BanSnapshot>` (`BanTable`) and `ArcSwap<HttpConfigSnapshot>` with zero lock contention; `BanTable::apply_batch` publishes startup rehydration in `O(N)` with a single pointer swap (`126.1 µs` for 2,000 bans).
+- **Strict acyclic lock hierarchy:** all state mutations obey **`actors -> BanTable::write_mu`** (never reversed), zero `std::sync::MutexGuard` is ever held across `.await`, and every mutex recovers safely from poison.
+- **Formal + Harness Engineering gates:** TLA+/TLC (`HaldirSafety.tla`, `HaldirRouter.tla`, `HaldirSafetyTrace.tla`), 11 `#[kani::proof]` CBMC harnesses, Zero-Mock `haldir-sim` DST, and mechanically enforced invariants (`./scripts/check-agent-invariants.sh`, `./scripts/init.sh`, `AGENTS.md`, `ARCHITECTURE.md`, `feature_list.json`). See [Benchmarks & Proofs](../benchmarks/) for the full verification matrix.

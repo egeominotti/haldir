@@ -86,6 +86,10 @@ async fn handle_inline_proxy(
             {
                 return trap_resp;
             }
+            let req = match crate::zero_rule_waf::maybe_inspect_inline_request(&state, &ctx, req).await {
+                Ok(req) => req,
+                Err(resp) => return resp,
+            };
             forward_upstream(&state, &ctx, req).await
         }
     }
@@ -229,9 +233,12 @@ async fn forward_upstream(
     }
 
     let client_ip = ctx.client_ip;
-    let (inject_web_canaries, allowlisted) = {
+    let (inject_any_canaries, allowlisted) = {
         let policy = state.policy();
-        (policy.http.inject_web_canaries, policy.is_allowlisted(client_ip))
+        (
+            policy.http.inject_web_canaries || policy.http.inject_json_canaries,
+            policy.is_allowlisted(client_ip),
+        )
     };
     prepare_upstream_headers(
         &mut parts.headers,
@@ -239,7 +246,7 @@ async fn forward_upstream(
         parts.uri.path(),
         client_ip,
         ctx.effective_peer_trusted,
-        inject_web_canaries,
+        inject_any_canaries,
         allowlisted,
     );
 

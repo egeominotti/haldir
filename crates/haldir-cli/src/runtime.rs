@@ -16,6 +16,9 @@ use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
+#[path = "decoy_wiring.rs"]
+mod decoy_wiring;
+
 use crate::banner::print_banner;
 use crate::error::CliError;
 use crate::reload::{ReloadSummary, reload_config_impl, reload_from_path_impl};
@@ -24,6 +27,9 @@ use crate::runtime_wiring::{
 };
 use crate::secrets::LoadedSecrets;
 use crate::telemetry::build_metrics_renderer;
+use decoy_wiring::{
+    DecoyBoundAddrs, bind_decoy_server, register_decoy_service_canaries, spawn_decoy_server,
+};
 
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -35,12 +41,7 @@ pub struct RuntimeOptions {
 }
 
 impl Default for RuntimeOptions {
-    fn default() -> Self {
-        Self {
-            quiet: false,
-            install_metrics: true,
-        }
-    }
+    fn default() -> Self { Self { quiet: false, install_metrics: true } }
 }
 
 /// Live composition root holding all wired Haldir servers, workers, and persistence handles.
@@ -49,6 +50,7 @@ pub struct HaldirRuntime {
     admin_addr: Option<SocketAddr>,
     check_addr: Option<SocketAddr>,
     ssh_addr: Option<SocketAddr>,
+    decoy_addrs: DecoyBoundAddrs,
     pub(crate) store: SqliteStore,
     pub(crate) ban_table: Arc<BanTable>,
     canary_engine: Arc<CanaryEngine>,
@@ -99,6 +101,7 @@ impl HaldirRuntime {
                 store.save_canary_async(&ssh_env.aws_canary).await?;
             }
         }
+        register_decoy_service_canaries(&cfg, &secrets.node_secret, &mut engine, &mut probe, &store).await?;
         let canary_engine = Arc::new(engine);
 
         let ban_table = Arc::new(BanTable::new(cfg.allowlist_cidrs.clone()));
@@ -110,6 +113,7 @@ impl HaldirRuntime {
         let metrics_renderer = build_metrics_renderer(cfg.observability.metrics_enabled && opts.install_metrics);
         if metrics_renderer.is_some() {
             metrics::gauge!("haldir_runtime_up").set(1.0);
+            metrics::gauge!("haldir_landlock_enforced").set(crate::sandbox::last_sandbox_enforced_gauge());
             metrics::counter!("haldir_rehydrated_enforcements_total")
                 .increment(rehydrated_count as u64);
         }
@@ -129,31 +133,23 @@ impl HaldirRuntime {
 
         let http_server = if cfg.http.enabled {
             let deps = HttpDeps {
-                ban_table: Arc::clone(&ban_table),
-                canary_engine: Arc::clone(&canary_engine),
-                store: Some(store.clone()),
-                llm: llm.clone(),
-                ingest_secret: secrets.ingest_secret.clone(),
-                node_secret: secrets.node_secret,
+                ban_table: Arc::clone(&ban_table), canary_engine: Arc::clone(&canary_engine),
+                store: Some(store.clone()), llm: llm.clone(),
+                ingest_secret: secrets.ingest_secret.clone(), node_secret: secrets.node_secret,
                 metrics_renderer,
             };
             Some(HaldirHttpServer::bind(HttpServerConfig::new(cfg.clone()), deps)?)
-        } else {
-            None
-        };
+        } else { None };
 
         let ssh_server = if cfg.ssh.enabled {
             let deps = SshDeps {
-                ban_table: Arc::clone(&ban_table),
-                canary_engine: Arc::clone(&canary_engine),
-                store: Some(store.clone()),
-                llm,
-                node_secret: secrets.node_secret,
+                ban_table: Arc::clone(&ban_table), canary_engine: Arc::clone(&canary_engine),
+                store: Some(store.clone()), llm, node_secret: secrets.node_secret,
             };
             Some(HaldirSshServer::bind(SshServerConfig::new(cfg.clone()), deps)?)
-        } else {
-            None
-        };
+        } else { None };
+
+        let decoy_server = bind_decoy_server(&cfg, &ban_table, &canary_engine, &store, secrets.node_secret)?;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tasks = Vec::new();
@@ -166,25 +162,19 @@ impl HaldirRuntime {
         if let Some(server) = http_server {
             let rx = shutdown_rx.clone();
             tasks.push(tokio::spawn(async move {
-                if let Err(err) = server.serve(rx).await {
-                    warn!(error = %err, "HTTP server exited with error");
-                }
+                if let Err(err) = server.serve(rx).await { warn!(error = %err, "HTTP server exited with error"); }
             }));
         }
-
         if let Some(server) = ssh_server {
             let rx = shutdown_rx.clone();
             tasks.push(tokio::spawn(async move {
-                if let Err(err) = server.serve(rx).await {
-                    warn!(error = %err, "SSH server exited with error");
-                }
+                if let Err(err) = server.serve(rx).await { warn!(error = %err, "SSH server exited with error"); }
             }));
         }
+        let decoy_addrs = spawn_decoy_server(decoy_server, &shutdown_rx, &mut tasks);
 
         let worker = OutboxWorker::new(store.clone(), enforcers.clone(), backoff_cfg);
-        let worker_rx = shutdown_rx.clone();
-        tasks.push(tokio::spawn(worker.run_until_shutdown(worker_rx)));
-
+        tasks.push(tokio::spawn(worker.run_until_shutdown(shutdown_rx.clone())));
         spawn_retention_pruner(&cfg, &store, &shutdown_rx, &mut tasks);
         spawn_tetragon_ingestors(&cfg, &ban_table, &store, &shutdown_rx, &mut tasks);
 
@@ -196,24 +186,17 @@ impl HaldirRuntime {
             admin_addr = admin_addr.map(tracing::field::display),
             check_addr = check_addr.map(tracing::field::display),
             ssh_addr = ssh_addr.map(tracing::field::display),
+            decoy_redis_addr = decoy_addrs.redis.map(tracing::field::display),
+            decoy_mysql_addr = decoy_addrs.mysql.map(tracing::field::display),
+            decoy_elastic_addr = decoy_addrs.elasticsearch.map(tracing::field::display),
             "haldir runtime started"
         );
 
         Ok(Self {
-            http_addr,
-            admin_addr,
-            check_addr,
-            ssh_addr,
-            store,
-            ban_table,
-            canary_engine,
-            http_reload,
-            current_policy: Mutex::new(cfg),
-            config_path: None,
-            final_enforcers: enforcers,
-            backoff_cfg,
-            shutdown_tx,
-            tasks,
+            http_addr, admin_addr, check_addr, ssh_addr, decoy_addrs,
+            store, ban_table, canary_engine, http_reload,
+            current_policy: Mutex::new(cfg), config_path: None,
+            final_enforcers: enforcers, backoff_cfg, shutdown_tx, tasks,
         })
     }
 
@@ -227,6 +210,9 @@ impl HaldirRuntime {
     pub fn admin_addr(&self) -> Option<SocketAddr> { self.admin_addr }
     pub fn check_addr(&self) -> Option<SocketAddr> { self.check_addr }
     pub fn ssh_addr(&self) -> Option<SocketAddr> { self.ssh_addr }
+    pub fn decoy_redis_addr(&self) -> Option<SocketAddr> { self.decoy_addrs.redis }
+    pub fn decoy_mysql_addr(&self) -> Option<SocketAddr> { self.decoy_addrs.mysql }
+    pub fn decoy_elastic_addr(&self) -> Option<SocketAddr> { self.decoy_addrs.elasticsearch }
     pub fn ban_table(&self) -> &Arc<BanTable> { &self.ban_table }
     pub fn canary_engine(&self) -> &Arc<CanaryEngine> { &self.canary_engine }
     pub fn store(&self) -> &SqliteStore { &self.store }

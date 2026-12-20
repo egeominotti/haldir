@@ -1,0 +1,43 @@
+# Execution Plans & Release Tracker — Haldir
+
+Defines how Haldir manages multi-step plans, enforces formal-first changes, promotes review findings into mechanical checks, and tracks active `v0.2.5` release milestones.
+
+## 1. Plan Lifecycle
+
+1. **Draft**: Scope the problem, verify ground-truth code paths (`verify-findings`), and record non-trivial designs under `docs/superpowers/specs/` or `docs/superpowers/plans/`.
+2. **Active**: Decompose into bounded slices in [feature_list.json](../feature_list.json) with explicit runnable `verification` commands. Start every slice with `"passes": false`.
+3. **Verified**: Execute the slice's verification commands + `./scripts/verify-all.sh`. Only flip `"passes": true` after fresh green execution output.
+4. **Archived**: Record verified outcomes in [claude-progress.md](../claude-progress.md), update [docs/QUALITY_SCORE.md](QUALITY_SCORE.md) and [CHANGELOG.md](../CHANGELOG.md), and keep `docs/design-docs/index.md` synced.
+
+## 2. Formal-First Change Playbook
+
+Required for any change affecting containment FSM transitions, allowlist/XDP precedence, router permits/LLM budgets, tarpit reachability, or outbox semantics:
+
+1. **Model first**: Update `formal/tla/HaldirSafety.tla`, `formal/tla/HaldirRouter.tla`, and/or `formal/tla/HaldirSafetyTrace.tla` and run `./scripts/verify-tla.sh` (TLC + real Rust trace refinement via `crates/haldir-sim/examples/export_tla_trace.rs`).
+2. **Prove failing case first**: Add a failing Zero-Mock test, `proptest`, `haldir-sim` DST scenario, or `#[kani::proof]` harness.
+3. **Implement minimally**: Stay within `<= 300` lines per `crates/**/src/**/*.rs`, obey the inward crate DAG in [ARCHITECTURE.md](../ARCHITECTURE.md), and keep secrets out of TOML/logs.
+4. **Verify end-to-end**: Run `./scripts/verify-all.sh` and confirm 0 warnings / 0 errors.
+
+## 3. Promoting Review Feedback Into Mechanical Checks
+
+Whenever code review, red-team audits, or incident triage surfaces a repeatable failure class:
+
+| Failure Class | Where to Promote the Mechanical Guard |
+| --- | --- |
+| Forbidden crate, `ring` leak, or mock dependency | `deny.toml` + `./scripts/check-agent-invariants.sh` |
+| Parser crash, OOB slice, or DoS input | Panic-free fuzz target in `fuzz/fuzz_targets/` + Zero-Mock regression test |
+| Concurrency deadlock, race, or lock-order bug | `crates/haldir-cli/tests/concurrency_stress.rs` + `ARCHITECTURE.md` lock-order contract |
+| State-machine or allowlist bypass | `formal/tla/*.tla` invariant + `#[kani::proof]` + `haldir-sim` DST assertion |
+| Structural repo/doc drift or oversized file | `./scripts/check-agent-invariants.sh` (e.g., 300-line cap, Harness check #8) |
+
+## 4. Active `v0.2.5` Release Tracker
+
+| Milestone | Scope | Status | Evidence / Tracking |
+| --- | --- | --- | --- |
+| **Part A — Rust Supply Chain & Binary Hardening** | `deny.toml`, `cargo-deny`/`cargo-audit` CI, CycloneDX 1.5 SBOM + attestation, Full RELRO/PIE & Static PIE, pre-Tokio Linux Landlock `ABI::V5` (root `/` guard), `PRAGMA temp_store = MEMORY`, 8-target `fuzz/` | Completed | Verified on Linux 6.12 KVM (`haldir_landlock_enforced=1`, `readelf` Full RELRO/PIE) |
+| **Part B — Opt-In Zero-Rule Syntactic & Behavioral WAF** | `haldir-core::waf` SQLi/XSS/Shell lexers, bounded POST inspection, `exclude_paths` traversal (`..` + `%5c`) guard, 7-header allowlist, `&`-padding defense, `AdaptiveRateGuard`, `haldir-http` integration, `fuzz_waf` | Completed | `zero_rule_waf.rs`, `zero_rule_waf_real.rs`, 9/9 live KVM evasion suite + 0.00% FP |
+| **Part C1/C2 — Parallel Deception Layer (VFS, Host Plant, Internal APIs, Correlator)** | Fake Ubuntu 24.04 VFS + SSH lateral movement, `haldir canary plant` + `deploy/tetragon/haldir-kernel-deception.yaml`, `/admin/api/users` & `/internal/config` decoys, `haldir-core::correlator` + `haldir report` & `haldir top` v0.2.5 | Completed | `parallel_deception.rs`, `internal_api_decoys_real.rs`, 2 live KVM cross-IP CRITICAL campaigns |
+| **Wave D — Zero-Fingerprint Stealth Surface** | RFC 8288 `Link` + `X-Request-Id`, per-node stealth prefixes, 60s+path polymorphic tokens, neutral HTML/JSON-LD, opt-in JSON `_trace`, strict 2-cred SSH auth + non-canary pubkey rejection, Envoy stealth fix | Completed | `zero_fingerprint_real.rs`, `auth_policy.rs`, 0 leaks across 10 live surfaces on KVM |
+| **Wave E0/E1 — Harness Engineering** | `ARCHITECTURE.md`, routerized `AGENTS.md`/`CLAUDE.md`, `docs/` system-of-record suite, `scripts/init.sh`, `feature_list.json` (12/12), `claude-progress.md`, Invariant #8 | Completed | `./scripts/init.sh`, `./scripts/check-agent-invariants.sh` (8/8 PASS) |
+| **Wave E2 — Network Decoy Services (`haldir-decoy`)** | Opt-in `[decoy_services]` Redis RESP, MySQL v10 (dynamic scramble/conn_id + ResultSet), and Elasticsearch 8.13.2 (per-node UUID) TCP decoy listeners wired into `haldir-cli` runtime | Completed (`passes: true`) | `decoy_services_real.rs` (6/6), `decoy_wiring`, live KVM cross-IP AKIA replay campaign |
+| **Docs Site, Audit & Proxmox KVM `v0.2.5` E2E Verification** | Updated `docs-site/` (11 pages), `README.md`, `CHANGELOG.md`; closed all 10 independent audit findings; passed 7/7 live adversarial hacking stages on Linux 6.12 KVM (`VM 906`, purged cleanly) | Completed (`passes: true`) | `./scripts/verify-all.sh`, `docs-site` build, `proxmox-e2e-012` verified |

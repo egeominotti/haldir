@@ -14,7 +14,8 @@ example.internal {
 	# Check ALL proxied requests so blocked actors cannot bypass Haldir via path-info
 	# suffixes like /wp-login.php/x.css or skip .map/.svg decoys.
 	@haldir_check path *
-	@has_schema_ref header X-Api-Schema-Ref *
+	@has_haldir_link header Link *
+	@has_haldir_req_id header X-Request-Id *
 
 	# `route` preserves literal top-to-bottom order so untrusted client headers
 	# are stripped BEFORE forward_auth executes (default order runs forward_auth first).
@@ -23,12 +24,13 @@ example.internal {
 		request_header -X-Haldir-Client-IP
 		request_header -X-Haldir-Decision
 		request_header -X-Haldir-Action
-		request_header -X-Api-Schema-Ref
+		request_header -Link
+		request_header -X-Request-Id
 		request_header -X-JA4
 
 		forward_auth @haldir_check 127.0.0.1:9091 {
 			uri /_haldir/check
-			copy_headers X-Haldir-Decision X-Haldir-Action X-Api-Schema-Ref
+			copy_headers Link X-Request-Id
 			header_up -Connection
 			header_up X-Original-URI {uri}
 			header_up X-Forwarded-Uri {uri}
@@ -53,8 +55,15 @@ example.internal {
 			}
 		}
 
-		# Deferred `>` emits X-Api-Schema-Ref only when Haldir populated it above.
-		header @has_schema_ref >X-Api-Schema-Ref {http.request.header.X-Api-Schema-Ref}
+		# Deferred emission appends Link and sets X-Request-Id only when Haldir populated them above.
+		header @has_haldir_link {
+			defer
+			+Link {http.request.header.Link}
+		}
+		header @has_haldir_req_id {
+			defer
+			?X-Request-Id {http.request.header.X-Request-Id}
+		}
 
 		reverse_proxy 127.0.0.1:3000 {
 			flush_interval -1

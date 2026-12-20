@@ -80,6 +80,21 @@ pub enum CanaryAction {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Plant realistic host decoy credential files and emit a Cilium Tetragon TracingPolicy.
+    Plant {
+        /// Path to haldir.toml.
+        #[arg(short, long, default_value = "haldir.toml")]
+        config: PathBuf,
+        /// Directory where decoy credential files will be planted.
+        #[arg(long)]
+        dir: PathBuf,
+        /// Optional path to write the generated Cilium Tetragon TracingPolicy YAML.
+        #[arg(long)]
+        tetragon_out: Option<PathBuf>,
+        /// Overwrite existing planted files (symlinks are always rejected).
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
 }
 
 /// Supported CLI canary kinds.

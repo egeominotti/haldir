@@ -4,6 +4,7 @@ pub mod actor;
 pub mod canary;
 pub mod canonical;
 pub mod classifier;
+pub mod correlator;
 pub mod enforcement;
 pub mod exploit_traps;
 pub mod mcp_trap;
@@ -12,6 +13,7 @@ pub mod proxy_v2;
 pub mod router;
 pub mod tarpit;
 pub mod vfs;
+pub mod waf;
 
 pub use actor::{
     ActorKey, canonical_ip, compute_http_fingerprint, resolve_client_ip, resolve_ja4,
@@ -20,7 +22,10 @@ pub use actor::{
 pub use canary::{
     CanaryEngine, CanaryId, CanaryKind, CanaryMatch, DEFAULT_AWS_SCOPE, DEFAULT_HTTP_API_KEY_SCOPE,
     DEFAULT_HTTP_BEARER_SCOPE, DEFAULT_HTTP_ROUTE_SCOPE, DEFAULT_HTTP_SEMANTIC_SCOPE, KeyRing,
-    RegisteredCanary,
+    POLYMORPHIC_BAIT_BUCKET_SECS, RegisteredCanary, STEALTH_BAIT_PREFIXES,
+    derive_polymorphic_canary_id, derive_ssh_default_credentials, derive_stealth_bait_prefix,
+    format_stealth_bait_path, format_stealth_html_comment, format_stealth_link_header,
+    polymorphic_time_bucket, stealth_anchor_label, stealth_json_ld_metadata,
 };
 pub use canonical::{
     CanonicalError, CanonicalPath, MAX_DECODE_PASSES, MAX_PATH_BYTES, contains_encoded_or_raw_null,
@@ -28,6 +33,10 @@ pub use canonical::{
 };
 pub use classifier::{
     ActorClass, ActorState, ContainmentState, CoreEffect, Observation, VirtualTimestamp, evaluate,
+};
+pub use correlator::{
+    CoordinatedCampaign, KillChainLayer, KillChainStage, classify_audit_event,
+    correlate_audit_records,
 };
 pub use enforcement::{
     AuditRecord, CanaryTripRecord, EnforcementAction, EnforcementCommand, compute_idempotency_key,
@@ -43,9 +52,10 @@ pub use mcp_trap::{
     render_mcp_resource_read,
 };
 pub use policy::{
-    BlockedAiSink, CanaryConfig, ClassifierConfig, ConfigError, DeploymentMode, EnforceConfig,
-    FirewallBackend, HaldirConfig, HttpConfig, LlmConfig, LogFormat, ObservabilityConfig,
-    RouterConfig, SshConfig, StorageConfig, TetragonConfig,
+    BlockedAiSink, CanaryConfig, ClassifierConfig, ConfigError, DecoyServicesConfig,
+    DeploymentMode, EnforceConfig, FirewallBackend, HaldirConfig, HttpConfig, LlmConfig, LogFormat,
+    ObservabilityConfig, RouterConfig, SshConfig, StorageConfig, TetragonConfig, WafConfig,
+    WafMode,
 };
 pub use proxy_v2::{ProxyV2Error, ProxyV2Parse, parse_proxy_v2_header};
 pub use router::{LlmTier, ReservationId, RouterLimits, RouterState, try_allocate_budget};
@@ -56,5 +66,9 @@ pub use tarpit::{
 pub use vfs::{
     BuiltinResult, MAX_CHAIN_SEGMENTS, MAX_SHELL_OUTPUT_BYTES, MAX_VFS_FILE_BYTES, MAX_VFS_INODES,
     MAX_VFS_OVERLAY_BYTES, MAX_VFS_PATH_DEPTH, ShellOutput, VfsDelta, VfsQuotaError, VirtualFs,
-    validate_overlay_write,
+    detect_lateral_movement_command, validate_overlay_write,
+};
+pub use waf::{
+    AdaptiveRateGuard, MAX_RATE_TRACKED_IPS, WafFinding, WafFindingKind, WafRequestView,
+    detect_protocol_anomaly, inspect_request, is_path_excluded,
 };

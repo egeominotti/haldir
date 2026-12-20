@@ -51,6 +51,8 @@ pub fn render_dashboard(state: &DashboardState, opts: RenderOptions) -> String {
     }
 
     let m = &state.metrics;
+    let campaigns = state.store.as_ref().map_or(0, |s| s.coordinated_campaigns.len());
+    let landlock = if m.landlock_enforced.is_some_and(|v| v > 0.0) { "ENFORCED" } else { "host-only" };
     let _ = writeln!(out, "{white}╠{border}╣{reset}");
     let rows = [
         format!(
@@ -62,8 +64,15 @@ pub fn render_dashboard(state: &DashboardState, opts: RenderOptions) -> String {
             m.mcp_bait_trips, m.vlm_trap_trips, m.waf_bridge_alerts, m.exploit_traps, m.ingest_canary_trips, m.ssh_tarpit_sessions
         ),
         format!(
+            "DECEPTION   z_waf={}  api={}  decoy_tcp={} (r={} m={} e={})  ssh_lat={}",
+            m.waf_detections, m.internal_api_decoys, m.decoy_service_events, m.decoy_redis, m.decoy_mysql, m.decoy_elastic, m.ssh_lateral_movement
+        ),
+        format!(
             "KERNEL/ENF  tetragon_ev={}  tet_trips={}  enforcer_ok={}  err={}",
             m.tetragon_events, m.tetragon_trips, m.enforcer_ok, m.enforcer_err
+        ),
+        format!(
+            "SANDBOX/KC  landlock={landlock}  campaigns={campaigns}"
         ),
         format!(
             "BACKPRESS   fail_open={}  tarpit_shed={}  inline_shed={}  persist_drop={}",

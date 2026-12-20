@@ -11,19 +11,18 @@ use haldir_cli::report::{ReportOptions, run_report};
 use haldir_cli::top::{TopOptions, run_top};
 use haldir_cli::{
     BaitFormat, BansAction, CanaryAction, Cli, CliError, Commands, HaldirRuntime, RuntimeOptions,
-    emit_bait, format_bans_table, format_canaries_table, format_check_output,
-    format_dead_letters_table, generate_canary, init_tracing, list_bans_cmd, list_canaries_at,
-    list_dead_letters_cmd, load_secrets_for_config, requeue_dead_letters_cmd,
-    resolve_sqlite_path_for_config, revoke_canary, run_check_dry_run,
+    apply_runtime_sandbox, emit_bait, format_bans_table, format_canaries_table,
+    format_check_output, format_dead_letters_table, generate_canary, init_tracing, list_bans_cmd,
+    list_canaries_at, list_dead_letters_cmd, load_secrets_for_config, plant_canaries,
+    requeue_dead_letters_cmd, resolve_sqlite_path_for_config, revoke_canary, run_check_dry_run,
     run_until_shutdown_with_reload, test_alert_cmd, unban_ip_cmd,
 };
 use haldir_core::{DeploymentMode, HaldirConfig};
 use haldir_sim::{ChaosConfig, SimConfig, run_honeyval_benchmark, run_multi_seed, run_simulation};
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cli = Cli::parse();
-    match dispatch(cli).await {
+    match dispatch(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
@@ -32,7 +31,17 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn dispatch(cli: Cli) -> Result<(), CliError> {
+fn run_with_runtime<T, F: std::future::Future<Output = Result<T, CliError>>>(
+    fut: F,
+) -> Result<T, CliError> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| CliError::TaskJoin(format!("failed to build tokio runtime: {err}")))?;
+    rt.block_on(fut)
+}
+
+fn dispatch(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Commands::Init {
             output,
@@ -55,45 +64,43 @@ async fn dispatch(cli: Cli) -> Result<(), CliError> {
             let cfg = load_config(&config)?;
             init_tracing(&cfg.observability)?;
             let secrets = load_secrets_for_config(&cfg)?;
-            let runtime = HaldirRuntime::start(
-                cfg,
-                secrets,
-                RuntimeOptions {
-                    quiet,
-                    install_metrics: true,
-                },
-            )
-            .await?
-            .with_config_path(&config);
-            run_until_shutdown_with_reload(&runtime, &config).await;
-            runtime.shutdown().await
+            // Enforce Linux Landlock while single-threaded BEFORE spawning Tokio workers so
+            // every runtime and blocking thread inherits the sandbox domain atomically.
+            let _ = apply_runtime_sandbox(&cfg, Some(&config));
+            run_with_runtime(async move {
+                let runtime = HaldirRuntime::start(
+                    cfg,
+                    secrets,
+                    RuntimeOptions {
+                        quiet,
+                        install_metrics: true,
+                    },
+                )
+                .await?
+                .with_config_path(&config);
+                run_until_shutdown_with_reload(&runtime, &config).await;
+                runtime.shutdown().await
+            })
         }
         Commands::Canary { action } => match action {
-            CanaryAction::Generate {
-                kind,
-                config,
-                pubkey,
-            } => {
-                let cfg = load_config(&config)?;
-                let out = generate_canary(kind, &cfg, pubkey.as_deref())?;
+            CanaryAction::Generate { kind, config, pubkey } => {
+                let out = generate_canary(kind, &load_config(&config)?, pubkey.as_deref())?;
                 println!("{}", serde_json::to_string_pretty(&out)?);
                 Ok(())
             }
             CanaryAction::Revoke { id, config } => {
-                let cfg = load_config(&config)?;
-                let out = revoke_canary(&id, &cfg)?;
+                let out = revoke_canary(&id, &load_config(&config)?)?;
                 println!("{}", serde_json::to_string_pretty(&out)?);
                 Ok(())
             }
             CanaryAction::List { config, json } => {
-                let cfg = load_config(&config)?;
-                let db_path = resolve_sqlite_path_for_config(&config, &cfg);
-                let rows = list_canaries_at(&db_path)?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&rows)?);
-                } else {
-                    print!("{}", format_canaries_table(&rows));
-                }
+                let rows = list_canaries_at(&resolve_sqlite_path_for_config(&config, &load_config(&config)?))?;
+                if json { println!("{}", serde_json::to_string_pretty(&rows)?); } else { print!("{}", format_canaries_table(&rows)); }
+                Ok(())
+            }
+            CanaryAction::Plant { config, dir, tetragon_out, force } => {
+                let out = plant_canaries(&config, &load_config(&config)?, &dir, tetragon_out.as_deref(), force)?;
+                println!("{}", serde_json::to_string_pretty(&out)?);
                 Ok(())
             }
         },
@@ -116,18 +123,15 @@ async fn dispatch(cli: Cli) -> Result<(), CliError> {
             once,
             demo,
             demo_steps,
-        } => {
-            run_top(TopOptions {
-                config_path: config,
-                metrics_url,
-                sqlite_path,
-                interval_ms,
-                once,
-                demo,
-                demo_steps,
-            })
-            .await
-        }
+        } => run_with_runtime(run_top(TopOptions {
+            config_path: config,
+            metrics_url,
+            sqlite_path,
+            interval_ms,
+            once,
+            demo,
+            demo_steps,
+        })),
         Commands::Report {
             config,
             sqlite_path,
@@ -153,8 +157,8 @@ async fn dispatch(cli: Cli) -> Result<(), CliError> {
             }
             Ok(())
         }
-        Commands::Bans { action } => dispatch_bans(action).await,
-        Commands::Unban { ip, config, json } => dispatch_unban(&config, ip, json).await,
+        Commands::Bans { action } => run_with_runtime(dispatch_bans(action)),
+        Commands::Unban { ip, config, json } => run_with_runtime(dispatch_unban(&config, ip, json)),
         Commands::Check {
             config,
             uri,
@@ -173,7 +177,7 @@ async fn dispatch(cli: Cli) -> Result<(), CliError> {
         }
         Commands::TestAlert { config } => {
             let cfg = load_config(&config)?;
-            let out = test_alert_cmd(&cfg).await?;
+            let out = run_with_runtime(test_alert_cmd(&cfg))?;
             println!(
                 "alert delivered (HTTP {}, format={})",
                 out.http_status, out.format

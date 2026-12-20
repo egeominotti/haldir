@@ -48,6 +48,27 @@ pub fn parse_prometheus_metrics(text: &str) -> MetricsSnapshot {
                     _ => {}
                 }
             }
+            "haldir_waf_detections_total" => {
+                add(&mut s.waf_detections);
+                match extract_label(labels, "kind") {
+                    Some("syntactic_sqli" | "sqli") => add(&mut s.waf_sqli),
+                    Some("syntactic_xss" | "xss") => add(&mut s.waf_xss),
+                    Some("syntactic_shell" | "shell") => add(&mut s.waf_shell),
+                    Some("protocol_anomaly" | "proto") => add(&mut s.waf_proto),
+                    Some("adaptive_rate_limit" | "rate") => add(&mut s.waf_rate),
+                    _ => {}
+                }
+            }
+            "haldir_internal_api_decoys_total" => add(&mut s.internal_api_decoys),
+            "haldir_decoy_service_events_total" => {
+                add(&mut s.decoy_service_events);
+                match extract_label(labels, "service") {
+                    Some("redis") => add(&mut s.decoy_redis),
+                    Some("mysql") => add(&mut s.decoy_mysql),
+                    Some("elasticsearch" | "elastic") => add(&mut s.decoy_elastic),
+                    _ => {}
+                }
+            }
             "haldir_exploit_traps_total" => {
                 add(&mut s.exploit_traps);
                 if let Some(kind) = extract_label(labels, "kind")
@@ -61,6 +82,7 @@ pub fn parse_prometheus_metrics(text: &str) -> MetricsSnapshot {
             "haldir_ingest_auth_failed_total" => add(&mut s.ingest_auth_failed),
             "haldir_persist_dropped_total" => add(&mut s.persist_dropped),
             "haldir_ssh_tarpit_sessions_total" => add(&mut s.ssh_tarpit_sessions),
+            "haldir_ssh_lateral_movement_total" => add(&mut s.ssh_lateral_movement),
             "haldir_ssh_tarpit_shed_total" => add(&mut s.ssh_tarpit_shed),
             "haldir_ssh_connections_shed_total" => add(&mut s.ssh_connections_shed),
             "haldir_ssh_sessions_shed_total" => add(&mut s.ssh_sessions_shed),
@@ -91,6 +113,7 @@ pub fn parse_prometheus_metrics(text: &str) -> MetricsSnapshot {
                 }
             }
             "haldir_outbox_dead_letter_total" => add(&mut s.outbox_dead_letter_metric),
+            "haldir_landlock_enforced" => s.landlock_enforced = Some(value),
             _ => {}
         }
     }

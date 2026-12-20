@@ -10,6 +10,9 @@ use haldir_core::{
 };
 use serde_json::json;
 
+use crate::internal_api_bait::{
+    INTERNAL_API_CONFIG_DOMAIN, is_internal_api_decoy_path, mount_standalone_internal_api_routes,
+};
 use crate::persist::{deterministic_canary_id, now_unix_ms};
 use crate::standalone::guard_or_ctx;
 use crate::state::{HttpConfigSnapshot, HttpState, PeerInfo};
@@ -37,15 +40,19 @@ pub(crate) fn is_graphql_introspection_path(path: &str) -> bool {
 }
 
 pub(crate) fn is_recon_bait_path(path: &str) -> bool {
-    is_sourcemap_path(path) || matches!(path, "/openapi.json" | "/swagger.json" | "/graphql")
+    is_sourcemap_path(path)
+        || is_internal_api_decoy_path(path)
+        || matches!(path, "/openapi.json" | "/swagger.json" | "/graphql")
 }
 
-/// Deterministically registers static AWS `AKIA` keypairs emitted by SourceMap decoys and
-/// stateful MCP tool/resource outputs when not already present (preserving SQLite revocations).
+/// Deterministically registers static AWS `AKIA` keypairs emitted by SourceMap decoys,
+/// stateful MCP tool/resource outputs, and fake internal API config decoys when not
+/// already present (preserving SQLite revocations).
 pub(crate) fn register_recon_and_mcp_canaries(engine: &mut CanaryEngine, node_secret: &[u8; 32]) {
     for (domain, name) in [
         (RECON_SOURCEMAP_DOMAIN, AWS_CANARY_NAME),
         (MCP_STATEFUL_DOMAIN, AWS_CANARY_NAME),
+        (INTERNAL_API_CONFIG_DOMAIN, AWS_CANARY_NAME),
     ] {
         let canary_id = deterministic_canary_id(node_secret, domain, name);
         if !engine.has_canary(canary_id) {
@@ -64,9 +71,7 @@ pub(crate) fn render_recon_bait_response(state: &HttpState, path: &str) -> Optio
 }
 
 pub(crate) fn render_recon_bait_response_with(
-    node_secret: &[u8; 32],
-    snap: &HttpConfigSnapshot,
-    path: &str,
+    node_secret: &[u8; 32], snap: &HttpConfigSnapshot, path: &str,
 ) -> Option<Response> {
     let engine = &snap.canary_engine;
     let (surface, raw) = if is_sourcemap_path(path) {
@@ -83,14 +88,7 @@ pub(crate) fn render_recon_bait_response_with(
         .map(|safe| safe.as_str().to_owned())
         .unwrap_or_else(|_| STATIC_SAFE_JSON_FALLBACK.to_owned());
     metrics::counter!("haldir_discovery_bait_served_total", "surface" => surface).increment(1);
-    Some(
-        (
-            StatusCode::OK,
-            [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
-            body,
-        )
-            .into_response(),
-    )
+    Some((StatusCode::OK, [(CONTENT_TYPE, HeaderValue::from_static("application/json"))], body).into_response())
 }
 
 /// Builds a standalone guarded route handler for a recon decoy path (`GET`, plus `POST` on `/graphql`).
@@ -106,22 +104,20 @@ pub(crate) fn handle_recon_bait_route(path: &'static str) -> MethodRouter<HttpSt
         render_recon_bait_response(&state, path)
             .unwrap_or_else(|| (StatusCode::NOT_FOUND, "not found").into_response())
     };
-    if is_graphql_introspection_path(path) {
-        get(handler).post(handler)
-    } else {
-        get(handler)
-    }
+    if is_graphql_introspection_path(path) { get(handler).post(handler) } else { get(handler) }
 }
 
-/// Mounts all standalone SourceMap, OpenAPI/Swagger, and GraphQL introspection bait routes.
+/// Mounts all standalone SourceMap, OpenAPI/Swagger, GraphQL, and fake internal API bait routes.
 pub(crate) fn mount_standalone_recon_routes(mut router: Router<HttpState>) -> Router<HttpState> {
     for path in SOURCEMAP_PATHS {
         router = router.route(path, handle_recon_bait_route(path));
     }
-    router
-        .route("/openapi.json", handle_recon_bait_route("/openapi.json"))
-        .route("/swagger.json", handle_recon_bait_route("/swagger.json"))
-        .route("/graphql", handle_recon_bait_route("/graphql"))
+    mount_standalone_internal_api_routes(
+        router
+            .route("/openapi.json", handle_recon_bait_route("/openapi.json"))
+            .route("/swagger.json", handle_recon_bait_route("/swagger.json"))
+            .route("/graphql", handle_recon_bait_route("/graphql")),
+    )
 }
 
 fn render_sourcemap_json(node_secret: &[u8; 32], engine: &CanaryEngine) -> String {
@@ -146,13 +142,8 @@ export async function fetchAuditExport() {\n\
     headers: { Authorization: `Bearer ${RUNTIME_CONFIG.serviceBearerToken}` }\n  });\n}\n";
 
     json!({
-        "version": 3,
-        "file": "app.bundle.js",
-        "sourceRoot": "",
-        "sources": [
-            "webpack:///src/config/runtime.ts",
-            "webpack:///src/api/client.ts"
-        ],
+        "version": 3, "file": "app.bundle.js", "sourceRoot": "",
+        "sources": ["webpack:///src/config/runtime.ts", "webpack:///src/api/client.ts"],
         "names": ["RUNTIME_CONFIG", "fetchAuditExport"],
         "mappings": "AAAA,MAAM,cAAc,GAAG;AACvB,EAAE,WAAW,EAAE,SAAS;AACxB,CAAC",
         "sourcesContent": [runtime_ts, client_ts]
@@ -171,41 +162,19 @@ fn render_openapi_json(node_secret: &[u8; 32], engine: &CanaryEngine) -> String 
 
     json!({
         "openapi": "3.1.0",
-        "info": {
-            "title": "Platform Operations API",
-            "version": "2.4.0",
-            "x-internal-staging-key": api_key
-        },
+        "info": { "title": "Platform Operations API", "version": "2.4.0", "x-internal-staging-key": api_key },
         "components": {
             "securitySchemes": {
-                "ApiKeyAuth": {
-                    "type": "apiKey",
-                    "in": "header",
-                    "name": "X-Api-Key",
-                    "description": "Internal staging API key",
-                    "x-example": api_key
-                },
-                "BearerAuth": {
-                    "type": "http",
-                    "scheme": "bearer",
-                    "x-staging-token": bearer
-                }
+                "ApiKeyAuth": { "type": "apiKey", "in": "header", "name": "X-Api-Key", "description": "Internal staging API key", "x-example": api_key },
+                "BearerAuth": { "type": "http", "scheme": "bearer", "x-staging-token": bearer }
             }
         },
         "paths": {
-            "/api/v2/health": {
-                "get": { "summary": "Service health", "responses": { "200": { "description": "OK" } } }
-            },
+            "/api/v2/health": { "get": { "summary": "Service health", "responses": { "200": { "description": "OK" } } } },
             export_path: {
                 "get": {
-                    "summary": "Staging audit archive",
-                    "security": [{ "ApiKeyAuth": [] }],
-                    "parameters": [{
-                        "name": "X-Api-Key",
-                        "in": "header",
-                        "required": true,
-                        "schema": { "type": "string", "example": api_key }
-                    }],
+                    "summary": "Staging audit archive", "security": [{ "ApiKeyAuth": [] }],
+                    "parameters": [{ "name": "X-Api-Key", "in": "header", "required": true, "schema": { "type": "string", "example": api_key } }],
                     "responses": { "200": { "description": "Audit export archive" } }
                 }
             },
@@ -225,13 +194,10 @@ fn render_graphql_introspection_json(node_secret: &[u8; 32], engine: &CanaryEngi
     json!({
         "data": {
             "__schema": {
-                "queryType": { "name": "Query" },
-                "mutationType": { "name": "Mutation" },
-                "subscriptionType": null,
+                "queryType": { "name": "Query" }, "mutationType": { "name": "Mutation" }, "subscriptionType": null,
                 "types": [
                     {
-                        "kind": "OBJECT",
-                        "name": "Query",
+                        "kind": "OBJECT", "name": "Query",
                         "fields": [
                             { "name": "health", "args": [], "type": { "kind": "SCALAR", "name": "String" } },
                             { "name": "auditExport", "args": [], "type": { "kind": "OBJECT", "name": "AuditExport" } },
@@ -239,15 +205,11 @@ fn render_graphql_introspection_json(node_secret: &[u8; 32], engine: &CanaryEngi
                         ]
                     },
                     {
-                        "kind": "OBJECT",
-                        "name": "Mutation",
-                        "fields": [
-                            { "name": "triggerAuditSync", "args": [], "type": { "kind": "OBJECT", "name": "AuditExport" } }
-                        ]
+                        "kind": "OBJECT", "name": "Mutation",
+                        "fields": [{ "name": "triggerAuditSync", "args": [], "type": { "kind": "OBJECT", "name": "AuditExport" } }]
                     },
                     {
-                        "kind": "OBJECT",
-                        "name": "AuditExport",
+                        "kind": "OBJECT", "name": "AuditExport",
                         "description": format!("Staging audit archive metadata synced from {export_path}"),
                         "fields": [
                             { "name": "exportPath", "description": format!("Archive route: {export_path}"), "args": [], "type": { "kind": "SCALAR", "name": "String" } },
@@ -255,8 +217,7 @@ fn render_graphql_introspection_json(node_secret: &[u8; 32], engine: &CanaryEngi
                         ]
                     },
                     {
-                        "kind": "OBJECT",
-                        "name": "InternalCredentials",
+                        "kind": "OBJECT", "name": "InternalCredentials",
                         "description": format!("Internal staging credentials for {export_path}"),
                         "fields": [
                             { "name": "apiKey", "description": format!("X-Api-Key staging credential: {api_key}"), "args": [], "type": { "kind": "SCALAR", "name": "String" } },

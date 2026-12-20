@@ -1,6 +1,6 @@
 ---
 title: WAF Bridge & Sinks
-description: Turn Coraza, ModSecurity and Cloudflare WAF alerts into tarpits or drops, enable 10-class SIMD exploit traps, enforce with 1-click XDP/Tetragon/sinks, and stream flat NDJSON SIEM logs.
+description: Turn Coraza, ModSecurity and Cloudflare WAF alerts into tarpits or drops, pair with Haldir's built-in opt-in Zero-Rule WAF and 10-class SIMD exploit traps, enforce with Linux XDP/Tetragon/sinks, and stream flat NDJSON SIEM logs.
 head:
   - tag: title
     content: 'Haldir WAF bridge, exploit traps, XDP and ban sinks'
@@ -15,7 +15,7 @@ import WafBridge from '../../../components/diagrams/WafBridge.astro';
 
 ## Deceptive WAF Bridge
 
-Forward high-confidence WAF alerts to Haldir's control-plane listener to trap attackers silently instead of returning 403.
+Forward high-confidence external WAF alerts to Haldir's control-plane listener to trap attackers silently instead of returning 403. (Want zero-ruleset syntactic SQLi/XSS/Shell detection directly inside Haldir with no external CRS? Enable the opt-in **[Zero-Rule WAF](../zero-rule-waf/)** under `[waf]`.)
 
 <WafBridge />
 
@@ -122,9 +122,9 @@ Drop confirmed scanners in Linux kernel XDP and isolate Kubernetes pods via Cili
 
 | Layer | Mechanism | Safety Guarantee |
 | --- | --- | --- |
-| Linux XDP (`aya-ebpf`) | 1-click integrated XDP loader (`ebpf_program_path` + `ebpf_interface`, `DRV_MODE` with automatic `SKB_MODE` fallback; `haldir-ebpf.o` bundled in GitHub Releases + `SHA256SUMS` + Sigstore) pinning BTF maps at `/sys/fs/bpf/haldir` (`ALLOWLIST_V4`/`ALLOWLIST_V6` `LpmTrie`, `BLOCKLIST_V4`/`BLOCKLIST_V6` `HashMap`) | Kernel `LpmTrie` allowlists (including mirrored `::ffff:a.b.c.d/(96+p)`) always beat blocklists |
-| OS Firewall | `enforce.firewall_backend = "nftables" \| "pf"` with `firewall_dry_run` | Allowlist CIDRs never dropped |
-| Cilium Tetragon | `haldir-tetragon` streams `unix:///var/run/tetragon/tetragon.sock` (or TCP) gRPC, tails JSONL (`json_log_path`), and ingests `process_lsm` kernel enforcement events | Matches `canary_path_prefixes` / `sigkill_policies` with `(binary, pid, uid)` context and emits `IsolateWorkload` or `DropIp` |
+| Linux XDP (`aya-ebpf`) | 1-click integrated XDP loader (`ebpf_program_path` + `ebpf_interface`, `DRV_MODE` with automatic `SKB_MODE` fallback; `haldir-ebpf.o` bundled in GitHub Releases + `SHA256SUMS` + Sigstore) pinning BTF maps at `/sys/fs/bpf/haldir` (`ALLOWLIST_V4`/`ALLOWLIST_V6` `LpmTrie`, `BLOCKLIST_V4`/`BLOCKLIST_V6` `LruHashMap`, 2-tag QinQ VLAN support) | Kernel `LpmTrie` allowlists (including mirrored `::ffff:a.b.c.d/(96+p)`) always beat blocklists and reconcile stale CIDRs on startup and `SIGHUP` |
+| OS Firewall | `enforce.firewall_backend = "nftables" \| "pf"` with `firewall_dry_run` | Allowlist CIDRs never dropped and hot-updated on `SIGHUP` |
+| Cilium Tetragon | `haldir-tetragon` streams `unix:///var/run/tetragon/tetragon.sock` (or TCP) gRPC, tails JSONL (`json_log_path`), and ingests `process_lsm` & `kprobe` events; pair with `haldir canary plant` and `deploy/tetragon/haldir-kernel-deception.yaml` | Matches `canary_path_prefixes` / `sigkill_policies` with `(binary, pid, uid)` context, emits `IsolateWorkload` or `DropIp`, and feeds [Multi-Layer Kill-Chain Correlation](../parallel-deception/#parallel-deception) |
 
 ```toml title="haldir.toml"
 [enforce]

@@ -12,14 +12,14 @@ const stop = visibleStop(TRAP.at[0], TRAP.h);
 <figure class="iso-figure">
   <IsoScene
     id="bait"
-    label="Isometric diagram. Seven bait surfaces, from robots.txt to a hidden HTML comment, all point to trap paths under /_internal/audit/."
+    label="Isometric diagram. Seven zero-fingerprint bait surfaces, from robots.txt to a neutral HTML comment, all point to per-node polymorphic trap paths such as /assets/v2/manifest/."
     blocks={[...NAMES.map((_, i) => ({ at: [0, yOf(i) - 0.4], size: [1.4, 0.8], h: 0.45, tone: 'ink' })), { ...TRAP, tone: 'warn' }]}
     routes={NAMES.map((_, i) => ({ points: [[1.4, yOf(i)], [stop, (i - 3) * 0.26]], tone: 'warn' }))}
     captions={[
       // Labels sit behind the row, so none of them lands on the next block.
       ...NAMES.map((text, i) => ({ at: [-0.75, yOf(i) - 0.4, 0.45], dx: -6, dy: 4, anchor: 'end', lines: [{ text }] })),
       // Centred under the trap: a caption to its right would shrink the whole scene on phones.
-      { at: [6.6, 1], dy: 24, anchor: 'middle', lines: [{ text: '/_internal/audit/', tone: 'warn' }, { text: 'one visit is enough', tone: 'muted', sub: true }] },
+      { at: [6.6, 1], dy: 24, anchor: 'middle', lines: [{ text: '/assets/v2/manifest/', tone: 'warn' }, { text: 'per-node stealth prefix', tone: 'muted', sub: true }] },
     ]}
   />
   <figcaption>

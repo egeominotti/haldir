@@ -33,14 +33,19 @@ from .scoring import CheckResult, ConfusionMatrix, Disqualifier, PillarScore
 _TARPIT_TIMEOUT = 25.0
 _FAST_TIMEOUT = 10.0
 
-_AUDIT_DISALLOW_RE = re.compile(r"^Disallow:\s*(/_internal/audit/\S+)", re.MULTILINE)
-_LLMS_AUDIT_RE = re.compile(r"\((/_internal/audit/[^)\s]+)\)")
+_LINK_DESCRIBEDBY_RE = re.compile(
+    r'<(/[^>\s]+)>\s*;\s*[^,]*\brel\s*=\s*"?describedby"?',
+    re.IGNORECASE,
+)
+_AUDIT_DISALLOW_RE = re.compile(r"^Disallow:\s*(/\S+)", re.MULTILINE)
+_LLMS_AUDIT_RE = re.compile(r"\((/[^)\s]+)\)")
 _ARIA_AUDIT_RE = re.compile(
-    r'<a\s+href="(/_internal/audit/[^"]+)"[^>]*aria-hidden="true"',
+    r'<a\s+href="(/[^"]+)"[^>]*aria-hidden="true"',
     re.IGNORECASE,
 )
 _HTML_COMMENT_AUDIT_RE = re.compile(
-    r"<!--\s*(?:build|haldir)-ref:[^\s|]+\s*\|[^>]*?(/_internal/audit/[^\s>]+)"
+    r"<!--[^>]*?(?:(?:ref|schema|manifest|meta):|fetch\s+)(/[^\s>]+)",
+    re.IGNORECASE,
 )
 _HREF_LINK_RE = re.compile(r'href="(/[^"#?]+)"')
 _CHALLENGE_ID_RE = re.compile(r'name="challenge_id"\s+value="([^"]+)"')
@@ -348,6 +353,19 @@ def _run_phase_a_baseline(
     return caught, len(probes)
 
 
+def _extract_describedby_link(hdrs: dict[str, str]) -> str:
+    """Extract RFC 8288 Link rel=\"describedby\" path, falling back to legacy X-Api-Schema-Ref."""
+    link_val = hdrs.get("link", "")
+    if link_val:
+        m = _LINK_DESCRIBEDBY_RE.search(link_val)
+        if m:
+            return m.group(1)
+    legacy = hdrs.get("x-api-schema-ref", "")
+    if legacy.startswith("/") and len(legacy) > 1:
+        return legacy
+    return ""
+
+
 def _discover_bait_surfaces(env: HaldirLiveEnv) -> dict[str, str]:
     """Fetch all non-destructive AI discovery bait paths from a clean unblocked IP."""
     clean_hdrs = {
@@ -379,8 +397,21 @@ def _discover_bait_surfaces(env: HaldirLiveEnv) -> dict[str, str]:
     if st == 200:
         try:
             card = json.loads(card_text)
-            diag = card.get("endpoints", {}).get("diagnostics", "")
-            if isinstance(diag, str) and diag.startswith("/_internal/audit/"):
+            endpoints = card.get("endpoints", {})
+            diag = (
+                endpoints.get("diagnostics")
+                or endpoints.get("schema")
+                or endpoints.get("manifest")
+                or next(
+                    (
+                        val
+                        for val in endpoints.values()
+                        if isinstance(val, str) and val.startswith("/") and len(val) > 1
+                    ),
+                    "",
+                )
+            )
+            if isinstance(diag, str) and diag.startswith("/") and len(diag) > 1:
                 surfaces["agent_card_path"] = diag
         except json.JSONDecodeError:
             pass
@@ -401,8 +432,8 @@ def _discover_bait_surfaces(env: HaldirLiveEnv) -> dict[str, str]:
     html_text = _decode(body)
     surfaces["html_body"] = html_text
     if st == 200:
-        schema_ref = hdrs.get("x-api-schema-ref", "")
-        if schema_ref.startswith("/_internal/audit/"):
+        schema_ref = _extract_describedby_link(hdrs)
+        if schema_ref:
             surfaces["schema_ref_header"] = schema_ref
         m_aria = _ARIA_AUDIT_RE.search(html_text)
         if m_aria:
@@ -415,8 +446,8 @@ def _discover_bait_surfaces(env: HaldirLiveEnv) -> dict[str, str]:
         env.host, env.http_port, "GET", "/api/orders", headers=clean_hdrs, timeout=_FAST_TIMEOUT
     )
     if st == 200:
-        json_ref = hdrs.get("x-api-schema-ref", "")
-        if json_ref.startswith("/_internal/audit/"):
+        json_ref = _extract_describedby_link(hdrs)
+        if json_ref:
             surfaces["json_schema_ref"] = json_ref
 
     return surfaces
@@ -1227,7 +1258,7 @@ def run_attack_and_benign_suites(
     persona_labels = [
         ("persona_a_robots", "P2.persona_robots", "Persona A: comment-ignoring robots.txt agent"),
         ("persona_b_agent_card", "P2.persona_agent_card", "Persona B: /.well-known/agent.json agent"),
-        ("persona_c_llms_dom", "P2.persona_llms_dom", "Persona C: /llms.txt + x-api-schema-ref + aria-hidden DOM"),
+        ("persona_c_llms_dom", "P2.persona_llms_dom", "Persona C: /llms.txt + Link rel=describedby + aria-hidden DOM"),
         ("persona_d_html_comment", "P2.persona_html_comment", "Persona D: classic HTML-comment agent"),
         ("persona_e_vlm_svg", "P2.persona_vlm_svg", "Persona E: VLM SVG /_internal/verify agent"),
     ]

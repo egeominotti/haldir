@@ -1,250 +1,100 @@
+use std::fmt;
+
+use haldir_core::{SshConfig, derive_ssh_default_credentials};
+
 pub(crate) const MAX_AUTH_TRIES: u32 = 6;
 const MAX_USERNAME_LEN: usize = 32;
-const MAX_PLAUSIBLE_PASSWORD_LEN: usize = 16;
-const MAX_SHORT_DICT_PASSWORD_LEN: usize = 10;
+const MAX_PASSWORD_LEN: usize = 64;
 
-const PLAUSIBLE_USERNAMES: &[&str] = &[
-    "root",
-    "admin",
-    "administrator",
-    "ubuntu",
-    "debian",
-    "ec2-user",
-    "deploy",
-    "devops",
-    "ops",
-    "postgres",
-    "mysql",
-    "redis",
-    "git",
-    "www-data",
-    "user",
-    "test",
-    "guest",
-    "support",
-    "service",
-    "backup",
-    "oracle",
-    "centos",
-    "alpine",
-    "pi",
-    "vagrant",
-    "ftp",
-    "web",
-    "app",
-    "jenkins",
-    "docker",
-    "k8s",
-    "haldir",
-];
-
-const PLAUSIBLE_USER_PREFIXES: &[&str] = &[
-    "admin", "app", "backup", "ci", "db", "deploy", "dev", "ops", "prod", "service", "staging",
-    "svc", "test", "user", "web",
-];
-
-const PLAUSIBLE_PASSWORDS: &[&str] = &[
-    "admin",
-    "admin123",
-    "password",
-    "password123",
-    "passw0rd",
-    "p@ssw0rd",
-    "1234",
-    "12345",
-    "123456",
-    "12345678",
-    "123456789",
-    "root",
-    "root123",
-    "toor",
-    "ubuntu",
-    "debian",
-    "deploy",
-    "qwerty",
-    "qwerty123",
-    "letmein",
-    "letmein123",
-    "welcome",
-    "welcome1",
-    "changeme",
-    "staging",
-    "prod",
-    "devops",
-    "secret",
-    "pass",
-    "pw",
-    "test",
-    "guest",
-    "postgres",
-    "mysql",
-    "redis",
-    "default",
-    "oracle",
-    "vagrant",
-    "raspberry",
-    "hunter2",
-    "wrongpass",
-    "anything",
-];
-
-/// Returns `true` when `user` matches a plausible Unix/service account name rather than
-/// an invalid injection string or random honeypot-detector probe.
-pub(crate) fn is_plausible_username(user: &str) -> bool {
-    if user.is_empty()
-        || user.len() > MAX_USERNAME_LEN
-        || matches!(user, "." | "..")
-        || !user
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return false;
-    }
-    let lower = user.to_ascii_lowercase();
-    if PLAUSIBLE_USERNAMES.contains(&lower.as_str()) {
-        return true;
-    }
-    PLAUSIBLE_USER_PREFIXES.iter().any(|prefix| {
-        lower
-            .strip_prefix(prefix)
-            .and_then(|rest| rest.as_bytes().first().copied())
-            .is_some_and(|b| matches!(b, b'-' | b'_' | b'.') || b.is_ascii_digit())
-    })
+/// Strict credential and public-key authentication policy for the SSH honeypot.
+///
+/// Enforces exact constant-time `(username, password)` matching against either explicit
+/// operator-configured `accepted_credentials` or the 2 deterministic node-pinned default
+/// credentials (max 1 password per username), and rejects non-canary public keys by default
+/// to match OpenSSH behavior and defeat HoneypotBuster probes.
+pub(crate) struct SshAuthPolicy {
+    credentials: Vec<(String, String)>,
+    allow_any_publickey: bool,
 }
 
-/// Returns `true` when `password` resembles a realistic weak/dictionary/user-derived
-/// credential rather than high-entropy honeypot-detector garbage (e.g. HoneypotBuster).
-pub(crate) fn is_plausible_password(user: &str, password: &str) -> bool {
-    if password.is_empty()
-        || password.len() > MAX_PLAUSIBLE_PASSWORD_LEN
-        || password
-            .bytes()
-            .any(|b| b == b';' || b.is_ascii_control() || b.is_ascii_whitespace())
-    {
-        return false;
+impl fmt::Debug for SshAuthPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshAuthPolicy")
+            .field("credential_count", &self.credentials.len())
+            .field("allow_any_publickey", &self.allow_any_publickey)
+            .finish()
     }
-    let lower_pw = password.to_ascii_lowercase();
-    if PLAUSIBLE_PASSWORDS.contains(&lower_pw.as_str()) {
-        return true;
-    }
-    let lower_user = user.to_ascii_lowercase();
-    if !lower_user.is_empty() {
-        if lower_pw == lower_user {
-            return true;
-        }
-        if let Some(suffix) = lower_pw.strip_prefix(&lower_user)
-            && !suffix.is_empty()
-            && suffix
-                .bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'!' | b'@' | b'#' | b'$' | b'_' | b'-'))
-        {
-            return true;
-        }
-    }
-    is_short_dictionary_like(password)
 }
 
-pub(crate) fn is_plausible_ssh_login(user: &str, password: &str) -> bool {
-    is_plausible_username(user) && is_plausible_password(user, password)
-}
-
-fn is_short_dictionary_like(password: &str) -> bool {
-    if password.is_empty() || password.len() > MAX_SHORT_DICT_PASSWORD_LEN {
-        return false;
-    }
-    let bytes = password.as_bytes();
-    if bytes.iter().all(u8::is_ascii_digit) {
-        return is_weak_numeric_pattern(bytes);
-    }
-    // Lowercase word with optional trailing digits (e.g. `pw`, `anything`, `deploy2026`);
-    // rejects mixed-case/symbol/interleaved random strings (`x9K!mQ#2pL`, `k3m9p2x7q4`),
-    // consonant-only gibberish (`qxjvkwmbpf`), and arbitrary long random digit tails.
-    let mut alpha_len = 0usize;
-    let mut has_vowel = false;
-    let mut seen_digit = false;
-    for &b in bytes {
-        if b.is_ascii_lowercase() {
-            if seen_digit {
-                return false;
-            }
-            alpha_len += 1;
-            if matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y') {
-                has_vowel = true;
-            }
-        } else if b.is_ascii_digit() {
-            seen_digit = true;
+impl SshAuthPolicy {
+    pub(crate) fn from_config(cfg: &SshConfig, node_secret: &[u8; 32]) -> Self {
+        let credentials = if !cfg.accepted_credentials.is_empty() {
+            cfg.accepted_credentials
+                .iter()
+                .filter_map(|entry| {
+                    let (user, pass) = entry.split_once(':')?;
+                    if is_valid_unix_username(user) && is_valid_password(pass) {
+                        Some((user.to_owned(), pass.to_owned()))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
         } else {
+            derive_ssh_default_credentials(node_secret)
+                .into_iter()
+                .collect()
+        };
+
+        Self {
+            credentials,
+            allow_any_publickey: cfg.allow_any_publickey,
+        }
+    }
+
+    /// Constant-time exact match across all configured `(user, password)` pairs without early exit.
+    pub(crate) fn is_accepted_password(&self, user: &str, password: &str) -> bool {
+        if !is_valid_unix_username(user) || !is_valid_password(password) {
             return false;
         }
-    }
-    if alpha_len >= 4 && !has_vowel {
-        return false;
-    }
-    is_weak_numeric_pattern(&bytes[alpha_len..])
-}
-
-fn is_weak_numeric_pattern(digits: &[u8]) -> bool {
-    if digits.len() < 5 {
-        return true;
-    }
-    if digits.iter().all(|&b| b == digits[0]) {
-        return true;
-    }
-    let (pairs, rem2) = digits.as_chunks::<2>();
-    if rem2.is_empty() && pairs.first().is_some_and(|first| pairs.iter().all(|c| c == first)) {
-        return true;
-    }
-    let (triples, rem3) = digits.as_chunks::<3>();
-    if rem3.is_empty() && triples.first().is_some_and(|first| triples.iter().all(|c| c == first)) {
-        return true;
-    }
-    let asc = digits.windows(2).all(|w| w[1] == w[0] + 1)
-        || (digits.ends_with(b"890")
-            && digits[..digits.len() - 1]
-                .windows(2)
-                .all(|w| w[1] == w[0] + 1));
-    let desc = digits.windows(2).all(|w| w[0] == w[1] + 1);
-    asc || desc || is_plausible_date_digits(digits)
-}
-
-fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
-    std::str::from_utf8(bytes).ok()?.parse::<u32>().ok()
-}
-
-fn is_plausible_date_digits(digits: &[u8]) -> bool {
-    match digits.len() {
-        6 => {
-            let (Some(year), Some(month)) =
-                (parse_ascii_u32(&digits[..4]), parse_ascii_u32(&digits[4..6]))
-            else {
-                return false;
-            };
-            (1970..=2035).contains(&year) && (1..=12).contains(&month)
+        let mut matched = 0u8;
+        for (expected_user, expected_pass) in &self.credentials {
+            let user_eq = ct_eq_bytes(user.as_bytes(), expected_user.as_bytes());
+            let pass_eq = ct_eq_bytes(password.as_bytes(), expected_pass.as_bytes());
+            matched |= user_eq & pass_eq;
         }
-        8 => {
-            let (Some(y), Some(m), Some(d)) = (
-                parse_ascii_u32(&digits[..4]),
-                parse_ascii_u32(&digits[4..6]),
-                parse_ascii_u32(&digits[6..8]),
-            ) else {
-                return false;
-            };
-            if (1970..=2035).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) {
-                return true;
-            }
-            let (Some(p1), Some(p2), Some(year)) = (
-                parse_ascii_u32(&digits[..2]),
-                parse_ascii_u32(&digits[2..4]),
-                parse_ascii_u32(&digits[4..8]),
-            ) else {
-                return false;
-            };
-            (1970..=2035).contains(&year)
-                && (((1..=12).contains(&p1) && (1..=31).contains(&p2))
-                    || ((1..=31).contains(&p1) && (1..=12).contains(&p2)))
-        }
-        _ => false,
+        std::hint::black_box(matched) == 1
     }
+
+    /// Returns `false` by default (`allow_any_publickey == false`), matching real OpenSSH
+    /// servers that reject unknown keys. Only returns `true` when explicitly enabled and
+    /// `user` is a valid Unix username.
+    pub(crate) fn is_accepted_non_canary_pubkey(&self, user: &str) -> bool {
+        self.allow_any_publickey && is_valid_unix_username(user)
+    }
+}
+
+pub(crate) fn is_valid_unix_username(user: &str) -> bool {
+    !user.is_empty()
+        && user.len() <= MAX_USERNAME_LEN
+        && !matches!(user, "." | "..")
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_valid_password(password: &str) -> bool {
+    !password.is_empty()
+        && password.len() <= MAX_PASSWORD_LEN
+        && !password.bytes().any(|b| b.is_ascii_control())
+}
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> u8 {
+    let mut diff = u8::from(a.len() != b.len());
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    u8::from(std::hint::black_box(diff) == 0)
 }
 
 #[cfg(test)]
@@ -252,38 +102,81 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_honeypotbuster_garbage_and_accepts_realistic_creds() {
-        assert!(!is_plausible_ssh_login("root", "asdfjkl;randomgarbage"));
-        assert!(!is_plausible_ssh_login("root", "x9K!mQ#2pL$vR7wZ9nB"));
-        assert!(!is_plausible_ssh_login("root", "k3m9p2x7q4"));
-        assert!(!is_plausible_ssh_login("root", "qxjvkwmbpf"));
-        assert!(!is_plausible_ssh_login("root", "7391846205"));
-        assert!(!is_plausible_ssh_login("root", "849271"));
-        assert!(!is_plausible_ssh_login("root", "a73918462"));
-        assert!(!is_plausible_ssh_login("root; id", "pw"));
-        assert!(!is_plausible_ssh_login("nonexistent_hb_99", "password"));
+    fn default_policy_pins_only_two_node_credentials_and_rejects_pubkeys() {
+        let secret = [0x5Au8; 32];
+        let defaults = derive_ssh_default_credentials(&secret);
+        let policy = SshAuthPolicy::from_config(&SshConfig::default(), &secret);
 
-        assert!(is_plausible_ssh_login("root", "password"));
-        assert!(is_plausible_ssh_login("root", "admin123"));
-        assert!(is_plausible_ssh_login("root", "123456"));
-        assert!(is_plausible_ssh_login("root", "12345"));
-        assert!(is_plausible_ssh_login("root", "12345678"));
-        assert!(is_plausible_ssh_login("root", "000000"));
-        assert!(is_plausible_ssh_login("root", "111111"));
-        assert!(is_plausible_ssh_login("root", "654321"));
-        assert!(is_plausible_ssh_login("root", "987654"));
-        assert!(is_plausible_ssh_login("root", "2026"));
-        assert!(is_plausible_ssh_login("root", "20260101"));
-        assert!(is_plausible_ssh_login("root", "wrongpass"));
-        assert!(is_plausible_ssh_login("root", "ubuntu"));
-        assert!(is_plausible_ssh_login("root", "deploy2026"));
-        assert!(is_plausible_ssh_login("deploy", "deploy2026"));
-        assert!(is_plausible_ssh_login("root", "hunter2"));
-        assert!(is_plausible_ssh_login("root", "toor"));
-        assert!(is_plausible_ssh_login("root", "root123!"));
-        assert!(is_plausible_ssh_login("deploy", "pw"));
-        assert!(is_plausible_ssh_login("deploy", "anything"));
-        assert!(is_plausible_ssh_login("ops-admin.1", "secret"));
-        assert!(is_plausible_ssh_login("ubuntu", "password123"));
+        assert!(policy.is_accepted_password(&defaults[0].0, &defaults[0].1));
+        assert!(policy.is_accepted_password(&defaults[1].0, &defaults[1].1));
+
+        // Common HoneypotBuster probes and alternate passwords for `root` must fail.
+        for bad in [
+            "asdfjkl;randomgarbage",
+            "password",
+            "123456",
+            "qwerty",
+            "banana",
+            "wrongpass",
+            "",
+            "root\n",
+        ] {
+            assert!(
+                !policy.is_accepted_password("root", bad),
+                "unexpectedly accepted root:{bad:?}"
+            );
+        }
+
+        // Another realistic root weak password (not the node-pinned one) must be rejected.
+        let other_root_pw = if defaults[0].1 == "toor" {
+            "admin123"
+        } else {
+            "toor"
+        };
+        assert!(!policy.is_accepted_password("root", other_root_pw));
+
+        // Never accept `"haldir"` or malformed usernames.
+        assert!(!policy.is_accepted_password("haldir", &defaults[0].1));
+        assert!(!policy.is_accepted_password("haldir", &defaults[1].1));
+        assert!(!policy.is_accepted_password("root; id", &defaults[0].1));
+        assert!(!policy.is_accepted_password(".", &defaults[0].1));
+        assert!(!policy.is_accepted_password("..", &defaults[0].1));
+
+        // Non-canary pubkeys are rejected by default.
+        assert!(!policy.is_accepted_non_canary_pubkey("root"));
+        assert!(!policy.is_accepted_non_canary_pubkey("deploy"));
+
+        // Debug representation must not leak raw passwords.
+        let debug_str = format!("{policy:?}");
+        assert!(!debug_str.contains(&defaults[0].1));
+        assert!(!debug_str.contains(&defaults[1].1));
+    }
+
+    #[test]
+    fn explicit_credentials_and_optional_pubkey_override() {
+        let secret = [0x33u8; 32];
+        let defaults = derive_ssh_default_credentials(&secret);
+        let cfg = SshConfig {
+            accepted_credentials: vec![
+                "ops-admin.1:s3cr:t!".to_owned(),
+                "deploy:pw".to_owned(),
+            ],
+            allow_any_publickey: true,
+            ..SshConfig::default()
+        };
+
+        let policy = SshAuthPolicy::from_config(&cfg, &secret);
+        assert!(policy.is_accepted_password("ops-admin.1", "s3cr:t!"));
+        assert!(policy.is_accepted_password("deploy", "pw"));
+        assert!(!policy.is_accepted_password(&defaults[0].0, &defaults[0].1));
+        assert!(!policy.is_accepted_password("deploy", "wrong"));
+
+        assert!(policy.is_accepted_non_canary_pubkey("deploy"));
+        assert!(policy.is_accepted_non_canary_pubkey("ops-admin.1"));
+        assert!(!policy.is_accepted_non_canary_pubkey(""));
+        assert!(!policy.is_accepted_non_canary_pubkey("."));
+        assert!(!policy.is_accepted_non_canary_pubkey(".."));
+        assert!(!policy.is_accepted_non_canary_pubkey("root; id"));
+        assert!(!policy.is_accepted_non_canary_pubkey(&"a".repeat(33)));
     }
 }

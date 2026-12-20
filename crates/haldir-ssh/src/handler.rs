@@ -6,7 +6,7 @@ use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Session, VerifiedPubl
 use russh::{Channel, ChannelId, ChannelOpenFailure, MethodKind, MethodSet, Pty};
 use tracing::debug;
 
-use crate::auth_policy::{MAX_AUTH_TRIES, is_plausible_ssh_login, is_plausible_username};
+use crate::auth_policy::MAX_AUTH_TRIES;
 use crate::persist::{
     SshState, actor_session_id, evaluate_and_apply, load_actor_vfs, record_auth_attempt,
     session_vfs_lock,
@@ -135,7 +135,7 @@ impl Handler for HaldirSshHandler {
         }
         let attempt = record_auth_attempt(&self.state, &self.actor_key);
         if attempt <= self.state.policy.ssh.reject_first_n_auth_attempts
-            || !is_plausible_ssh_login(user, password)
+            || !self.state.auth_policy.is_accepted_password(user, password)
         {
             return Ok(self.record_auth_rejection("password", user, attempt));
         }
@@ -173,7 +173,7 @@ impl Handler for HaldirSshHandler {
         }
         let attempt = record_auth_attempt(&self.state, &self.actor_key);
         if attempt <= self.state.policy.ssh.reject_first_n_auth_attempts
-            || !is_plausible_username(user)
+            || !self.state.auth_policy.is_accepted_non_canary_pubkey(user)
         {
             return Ok(self.record_auth_rejection("publickey", user, attempt));
         }

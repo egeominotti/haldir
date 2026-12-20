@@ -177,6 +177,8 @@ async fn test_sourcemap_inline_404_decoy_cross_ip_sigv4_replay_reload_and_200_pa
         .await
         .expect("GET 200 app.js.map");
     assert_eq!(map_200.status(), StatusCode::OK);
+    assert!(!map_200.headers().contains_key("link"));
+    assert!(!map_200.headers().contains_key("x-request-id"));
     assert!(!map_200.headers().contains_key("x-api-schema-ref"));
     assert_eq!(map_200.text().await.expect("real map"), real_map);
 
@@ -187,6 +189,8 @@ async fn test_sourcemap_inline_404_decoy_cross_ip_sigv4_replay_reload_and_200_pa
         .await
         .expect("GET 200 openapi.json");
     assert_eq!(openapi_200.status(), StatusCode::OK);
+    assert!(!openapi_200.headers().contains_key("link"));
+    assert!(!openapi_200.headers().contains_key("x-request-id"));
     assert!(!openapi_200.headers().contains_key("x-api-schema-ref"));
     assert_eq!(openapi_200.text().await.expect("real openapi"), real_openapi);
 
@@ -321,15 +325,18 @@ async fn test_inline_html_json_ld_api_key_non_url_and_cross_ip_replay() {
         .expect("html body");
     PassiveOnlySanitizer::sanitize(&html, "http://127.0.0.1").expect("passive injected html");
     let json_ld = extract_json_ld_block(&html);
-    assert_eq!(json_ld["@type"], "WebAPI");
+    let (expected_type, expected_name, expected_prop) =
+        haldir_core::stealth_json_ld_metadata(&NODE_SECRET);
+    assert_eq!(json_ld["@type"], expected_type);
+    assert_eq!(json_ld["name"], expected_name);
     assert!(json_ld.get("url").is_none() && json_ld.get("sameAs").is_none());
     let prop = &json_ld["additionalProperty"][0];
     assert_eq!(prop["@type"], "PropertyValue");
-    assert_eq!(prop["name"], "x-api-key");
+    assert_eq!(prop["name"], expected_prop);
     let api_key = prop["value"].as_str().expect("api key string").to_owned();
     assert!(!api_key.is_empty());
 
-    // Admin bait-snippet exposes the same deterministic json_ld_api_key.
+    // Admin bait-snippet exposes a live stealth json_ld_api_key (distinct from polymorphic per-path key).
     let snippet: Value = client
         .get(format!("http://{admin_addr}/_haldir/admin/bait-snippet"))
         .send()
@@ -338,7 +345,10 @@ async fn test_inline_html_json_ld_api_key_non_url_and_cross_ip_replay() {
         .json()
         .await
         .expect("snippet json");
-    assert_eq!(snippet["json_ld_api_key"], api_key);
+    let snippet_key = snippet["json_ld_api_key"].as_str().expect("snippet json_ld_api_key");
+    assert!(!snippet_key.is_empty());
+    assert_eq!(snippet["header_name"], "Link");
+    assert_eq!(snippet["request_id_header"], "X-Request-Id");
 
     // 2. Allowlisted IP receives clean upstream HTML with zero JSON-LD injection.
     let allow_html = client
@@ -549,6 +559,8 @@ async fn test_graphql_and_openapi_standalone_and_inline_404_vs_200_passthrough()
         .await
         .expect("200 POST /graphql");
     assert_eq!(pass_gql.status(), StatusCode::OK);
+    assert!(!pass_gql.headers().contains_key("link"));
+    assert!(!pass_gql.headers().contains_key("x-request-id"));
     assert!(!pass_gql.headers().contains_key("x-api-schema-ref"));
     assert_eq!(pass_gql.text().await.expect("real gql body"), real_gql);
 
@@ -559,6 +571,8 @@ async fn test_graphql_and_openapi_standalone_and_inline_404_vs_200_passthrough()
         .await
         .expect("200 GET /swagger.json");
     assert_eq!(pass_swagger.status(), StatusCode::OK);
+    assert!(!pass_swagger.headers().contains_key("link"));
+    assert!(!pass_swagger.headers().contains_key("x-request-id"));
     assert!(!pass_swagger.headers().contains_key("x-api-schema-ref"));
     assert_eq!(pass_swagger.text().await.expect("real swagger"), real_swagger);
 

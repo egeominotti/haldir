@@ -6,15 +6,24 @@ use thiserror::Error;
 
 use crate::actor::canonical_ip;
 
+mod decoy;
 mod detection;
 mod observability;
 mod runtime;
+mod ssh_storage;
 mod surfaces;
+mod waf;
 
+pub use decoy::DecoyServicesConfig;
 pub use detection::{CanaryConfig, ClassifierConfig, TetragonConfig};
 pub use observability::ObservabilityConfig;
 pub use runtime::{EnforceConfig, LlmConfig, RouterConfig};
-pub use surfaces::{HttpConfig, SshConfig, StorageConfig};
+pub use ssh_storage::{SshConfig, StorageConfig};
+pub use surfaces::HttpConfig;
+pub use waf::{
+    DEFAULT_WAF_INSPECT_POST_BODY_BYTES, DEFAULT_WAF_RATE_LIMIT_RPM,
+    MAX_WAF_INSPECT_POST_BODY_BYTES, WafConfig, WafMode,
+};
 
 /// Deployment operating mode for Haldir.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -118,31 +127,13 @@ pub struct HaldirConfig {
     pub enforce: EnforceConfig,
     pub tetragon: TetragonConfig,
     pub observability: ObservabilityConfig,
+    pub waf: WafConfig,
+    pub decoy_services: DecoyServicesConfig,
 }
 
 impl Default for HaldirConfig {
     fn default() -> Self {
-        Self {
-            mode: DeploymentMode::Standalone,
-            shadow_mode: false,
-            allowlist_cidrs: Vec::new(),
-            trusted_proxies: default_trusted_proxies(),
-            inline_decision_timeout_ms: default_inline_decision_timeout_ms(),
-            nat_safe_inline_blocking: false,
-            heuristic_blocking: false,
-            standalone_scanner_xdp_drop: true,
-            blocked_ai_sink: BlockedAiSink::Tarpit,
-            http: HttpConfig::default(),
-            ssh: SshConfig::default(),
-            storage: StorageConfig::default(),
-            llm: LlmConfig::default(),
-            canary: CanaryConfig::default(),
-            classifier: ClassifierConfig::default(),
-            router: RouterConfig::default(),
-            enforce: EnforceConfig::default(),
-            tetragon: TetragonConfig::default(),
-            observability: ObservabilityConfig::default(),
-        }
+        Self::from(RawHaldirConfig::default())
     }
 }
 
@@ -171,6 +162,10 @@ struct RawHaldirConfig {
     enforce: EnforceConfig,
     tetragon: TetragonConfig,
     observability: ObservabilityConfig,
+    #[serde(default)]
+    waf: WafConfig,
+    #[serde(default)]
+    decoy_services: DecoyServicesConfig,
 }
 
 impl Default for RawHaldirConfig {
@@ -195,6 +190,8 @@ impl Default for RawHaldirConfig {
             enforce: EnforceConfig::default(),
             tetragon: TetragonConfig::default(),
             observability: ObservabilityConfig::default(),
+            waf: WafConfig::default(),
+            decoy_services: DecoyServicesConfig::default(),
         }
     }
 }
@@ -226,6 +223,8 @@ impl From<RawHaldirConfig> for HaldirConfig {
             enforce: raw.enforce,
             tetragon: raw.tetragon,
             observability: raw.observability,
+            waf: raw.waf,
+            decoy_services: raw.decoy_services,
         }
     }
 }
@@ -271,6 +270,8 @@ impl HaldirConfig {
         self.classifier.validate()?;
         self.enforce.validate()?;
         self.observability.validate()?;
+        self.waf.validate()?;
+        self.decoy_services.validate()?;
         Ok(())
     }
 }

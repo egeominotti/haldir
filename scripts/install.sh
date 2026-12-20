@@ -568,8 +568,10 @@ server {
         auth_request /_haldir/check;
         auth_request_set $haldir_decision $upstream_http_x_haldir_decision;
         auth_request_set $haldir_action $upstream_http_x_haldir_action;
-        auth_request_set $haldir_schema_ref $upstream_http_x_api_schema_ref;
-        add_header X-Api-Schema-Ref $haldir_schema_ref always;
+        auth_request_set $haldir_link $upstream_http_link;
+        auth_request_set $haldir_req_id $upstream_http_x_request_id;
+        add_header Link $haldir_link always;
+        add_header X-Request-Id $haldir_req_id always;
         proxy_intercept_errors off;
         error_page 403 = @haldir_denied;
 
@@ -603,7 +605,8 @@ example.internal {
 	# Check ALL proxied requests so blocked actors cannot bypass Haldir via path-info
 	# suffixes like /wp-login.php/x.css or skip .map/.svg decoys.
 	@haldir_check path *
-	@has_schema_ref header X-Api-Schema-Ref *
+	@has_haldir_link header Link *
+	@has_haldir_req_id header X-Request-Id *
 
 	# `route` preserves literal top-to-bottom order so untrusted client headers
 	# are stripped BEFORE forward_auth executes (default order runs forward_auth first).
@@ -612,12 +615,13 @@ example.internal {
 		request_header -X-Haldir-Client-IP
 		request_header -X-Haldir-Decision
 		request_header -X-Haldir-Action
-		request_header -X-Api-Schema-Ref
+		request_header -Link
+		request_header -X-Request-Id
 		request_header -X-JA4
 
 		forward_auth @haldir_check 127.0.0.1:9091 {
 			uri /_haldir/check
-			copy_headers X-Haldir-Decision X-Haldir-Action X-Api-Schema-Ref
+			copy_headers Link X-Request-Id
 			header_up -Connection
 			header_up X-Original-URI {uri}
 			header_up X-Forwarded-Uri {uri}
@@ -642,8 +646,15 @@ example.internal {
 			}
 		}
 
-		# Deferred `>` emits X-Api-Schema-Ref only when Haldir populated it above.
-		header @has_schema_ref >X-Api-Schema-Ref {http.request.header.X-Api-Schema-Ref}
+		# Deferred emission appends Link and sets X-Request-Id only when Haldir populated them above.
+		header @has_haldir_link {
+			defer
+			+Link {http.request.header.Link}
+		}
+		header @has_haldir_req_id {
+			defer
+			?X-Request-Id {http.request.header.X-Request-Id}
+		}
 
 		reverse_proxy 127.0.0.1:3000 {
 			flush_interval -1
@@ -676,7 +687,6 @@ http:
           X-Haldir-Client-IP: ""
           X-Haldir-Decision: ""
           X-Haldir-Action: ""
-          X-Api-Schema-Ref: ""
     haldir-check:
       forwardAuth:
         address: "http://127.0.0.1:9091/_haldir/check?tarpit_status=418"
@@ -684,9 +694,8 @@ http:
         # to a trusted upstream LB/CDN; otherwise clients can spoof X-Forwarded-* headers.
         trustForwardHeader: false
         authResponseHeaders:
-          - "X-Haldir-Decision"
-          - "X-Haldir-Action"
-          - "X-Api-Schema-Ref"
+          - "Link"
+          - "X-Request-Id"
     haldir-tarpit-errors:
       errors:
         status:
@@ -724,9 +733,10 @@ EOF
 #   - Haldir data-plane check listener (/_haldir/check and /_haldir/check/{*suffix} ONLY) listens on 127.0.0.1:9091
 #   - Haldir control-plane admin listener (/metrics, /_haldir/ingest/canary-trip) stays on 127.0.0.1:9090
 #   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
-# Note: Envoy ext_authz v3 returns denied responses (403 with X-Haldir-Decision / X-Haldir-Action)
-# directly to the client. To transparently reroute X-Haldir-Action: tarpit requests to Haldir's
-# tarpit listener (haldir_tarpit / 127.0.0.1:8080), use Caddy/Nginx/Traefik or add an Envoy Lua/Wasm filter.
+# Note: Envoy ext_authz v3 returns denied responses (plain 403, omitting internal X-Haldir-* headers
+# so external clients see zero Haldir wire fingerprints) directly to the client. To transparently
+# reroute tarpit decisions to Haldir's tarpit listener (haldir_tarpit / 127.0.0.1:8080), use
+# Caddy/Nginx/Traefik or add an Envoy Lua/Wasm filter.
 
 static_resources:
   listeners:
@@ -751,7 +761,6 @@ static_resources:
                     - x-haldir-client-ip
                     - x-haldir-decision
                     - x-haldir-action
-                    - x-api-schema-ref
                   virtual_hosts:
                     - name: backend
                       domains: ["*"]
@@ -782,11 +791,14 @@ static_resources:
                               - exact: x-forwarded-for
                               - exact: user-agent
                         authorization_response:
-                          allowed_client_headers:
+                          allowed_upstream_headers:
                             patterns:
-                              - exact: x-haldir-decision
-                              - exact: x-haldir-action
-                              - exact: x-api-schema-ref
+                              - exact: link
+                              - exact: x-request-id
+                          allowed_client_headers_on_success:
+                            patterns:
+                              - exact: link
+                              - exact: x-request-id
                   - name: envoy.filters.http.router
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
@@ -854,16 +866,19 @@ frontend http_ingress
     http-request del-header X-JA4
     http-request del-header X-Haldir-Action
     http-request del-header X-Haldir-Decision
-    http-request del-header X-Api-Schema-Ref
     http-request set-header X-Haldir-Client-IP %[src]
 
     # Query Haldir sidecar synchronously (fail-open if sidecar is unreachable).
     # Note: `lua.haldir_check` is a user-supplied HAProxy Lua script (not bundled in deploy/)
-    # that calls `http://127.0.0.1:9091/_haldir/check` and sets `txn.haldir_action` /
-    # `txn.haldir_decision` from the response headers.
+    # that calls `http://127.0.0.1:9091/_haldir/check` and captures `txn.haldir_action`,
+    # `txn.haldir_decision`, `txn.haldir_link` (`Link`), and `txn.haldir_req_id` (`X-Request-Id`).
     http-request lua.haldir_check if { path_beg / }
     use_backend haldir_tarpit if { var(txn.haldir_action) -m str tarpit }
     http-request deny deny_status 403 if { var(txn.haldir_decision) -m str block }
+
+    # Forward RFC 8288 Link (append) and X-Request-Id captured from /_haldir/check.
+    http-response add-header Link %[var(txn.haldir_link)] if { var(txn.haldir_link) -m found }
+    http-response set-header X-Request-Id %[var(txn.haldir_req_id)] if { var(txn.haldir_req_id) -m found } !{ res.hdr(X-Request-Id) -m found }
 
     default_backend real_app
 
@@ -896,7 +911,7 @@ metadata:
   annotations:
     nginx.ingress.kubernetes.io/auth-url: "http://haldir-check.haldir.svc.cluster.local:9091/_haldir/check"
     nginx.ingress.kubernetes.io/auth-method: "GET"
-    nginx.ingress.kubernetes.io/auth-response-headers: "X-Haldir-Decision,X-Haldir-Action,X-Api-Schema-Ref"
+    nginx.ingress.kubernetes.io/auth-response-headers: "Link,X-Request-Id"
     nginx.ingress.kubernetes.io/auth-snippet: |
       proxy_set_header Connection "";
       proxy_set_header X-Forwarded-Uri $request_uri;
@@ -912,8 +927,10 @@ metadata:
       proxy_read_timeout 50ms;
     nginx.ingress.kubernetes.io/configuration-snippet: |
       auth_request_set $haldir_action $upstream_http_x_haldir_action;
-      auth_request_set $haldir_schema_ref $upstream_http_x_api_schema_ref;
-      add_header X-Api-Schema-Ref $haldir_schema_ref always;
+      auth_request_set $haldir_link $upstream_http_link;
+      auth_request_set $haldir_req_id $upstream_http_x_request_id;
+      add_header Link $haldir_link always;
+      add_header X-Request-Id $haldir_req_id always;
       proxy_set_header X-JA4 "";
       proxy_buffering off;
       proxy_intercept_errors off;

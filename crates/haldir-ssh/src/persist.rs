@@ -14,6 +14,7 @@ use haldir_storage::{SessionRecord, SqliteStore};
 use tokio::sync::Semaphore;
 use tracing::warn;
 
+use crate::auth_policy::SshAuthPolicy;
 use crate::config::{SshEnvCanaries, now_unix_ms};
 
 const MAX_TRACKED_ACTORS: usize = 4096;
@@ -21,6 +22,7 @@ const MIN_SESSION_RETENTION_MS: u64 = 86_400_000;
 
 pub(crate) struct SshState {
     pub(crate) policy: Arc<HaldirConfig>,
+    pub(crate) auth_policy: SshAuthPolicy,
     pub(crate) ban_table: Arc<BanTable>,
     pub(crate) canary_engine: Arc<CanaryEngine>,
     pub(crate) env_canaries: SshEnvCanaries,

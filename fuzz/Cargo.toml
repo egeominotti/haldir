@@ -1,0 +1,72 @@
+[package]
+name = "haldir-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+haldir-core = { path = "../crates/haldir-core" }
+haldir-tetragon = { path = "../crates/haldir-tetragon" }
+
+[[bin]]
+name = "fuzz_canonical"
+path = "fuzz_targets/fuzz_canonical.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_proxy_v2"
+path = "fuzz_targets/fuzz_proxy_v2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sanitizer"
+path = "fuzz_targets/fuzz_sanitizer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_camouflage"
+path = "fuzz_targets/fuzz_camouflage.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_exploit_traps"
+path = "fuzz_targets/fuzz_exploit_traps.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_vfs_shell"
+path = "fuzz_targets/fuzz_vfs_shell.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_tetragon_json"
+path = "fuzz_targets/fuzz_tetragon_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_waf"
+path = "fuzz_targets/fuzz_waf.rs"
+test = false
+doc = false
+bench = false

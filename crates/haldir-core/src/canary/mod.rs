@@ -9,7 +9,15 @@ mod crypto;
 mod kani_proofs;
 mod scan;
 mod scan_match;
+pub mod stealth;
 mod types;
+
+pub use stealth::{
+    POLYMORPHIC_BAIT_BUCKET_SECS, STEALTH_BAIT_PREFIXES, derive_polymorphic_canary_id,
+    derive_ssh_default_credentials, derive_stealth_bait_prefix, format_stealth_bait_path,
+    format_stealth_html_comment, format_stealth_link_header, polymorphic_time_bucket,
+    stealth_anchor_label, stealth_json_ld_metadata,
+};
 
 pub use types::{
     CanaryId, CanaryKind, CanaryMatch, DEFAULT_AWS_SCOPE, DEFAULT_HTTP_API_KEY_SCOPE,

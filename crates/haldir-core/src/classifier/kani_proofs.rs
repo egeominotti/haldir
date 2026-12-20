@@ -69,6 +69,8 @@ fn symbolic_inline_policy(allow_net: Ipv4Net) -> HaldirConfig {
             tarpit_max_body_bytes: 1,
             tarpit_idle_timeout_secs: 1,
             inject_web_canaries: false,
+            inject_json_canaries: false,
+            bait_path_prefix: None,
             exploit_traps: false,
             maze_template: crate::tarpit::MazeTemplate::Enterprise,
             auto_camouflage: false,
@@ -86,6 +88,8 @@ fn symbolic_inline_policy(allow_net: Ipv4Net) -> HaldirConfig {
             reject_first_n_auth_attempts: 1,
             ssh_tarpit_permits: 1,
             max_session_duration_secs: 1,
+            accepted_credentials: Vec::new(),
+            allow_any_publickey: false,
         },
         storage: crate::policy::StorageConfig {
             sqlite_path: String::new(),
@@ -142,6 +146,8 @@ fn symbolic_inline_policy(allow_net: Ipv4Net) -> HaldirConfig {
             audit_max_bytes: 50 * 1024 * 1024,
             audit_max_backups: 5,
         },
+        waf: crate::policy::WafConfig::default(),
+        decoy_services: crate::policy::DecoyServicesConfig::default(),
     }
 }
 

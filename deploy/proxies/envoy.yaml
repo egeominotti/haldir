@@ -4,9 +4,10 @@
 #   - Haldir data-plane check listener (/_haldir/check and /_haldir/check/{*suffix} ONLY) listens on 127.0.0.1:9091
 #   - Haldir control-plane admin listener (/metrics, /_haldir/ingest/canary-trip) stays on 127.0.0.1:9090
 #   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
-# Note: Envoy ext_authz v3 returns denied responses (403 with X-Haldir-Decision / X-Haldir-Action)
-# directly to the client. To transparently reroute X-Haldir-Action: tarpit requests to Haldir's
-# tarpit listener (haldir_tarpit / 127.0.0.1:8080), use Caddy/Nginx/Traefik or add an Envoy Lua/Wasm filter.
+# Note: Envoy ext_authz v3 returns denied responses (plain 403, omitting internal X-Haldir-* headers
+# so external clients see zero Haldir wire fingerprints) directly to the client. To transparently
+# reroute tarpit decisions to Haldir's tarpit listener (haldir_tarpit / 127.0.0.1:8080), use
+# Caddy/Nginx/Traefik or add an Envoy Lua/Wasm filter.
 
 static_resources:
   listeners:
@@ -31,7 +32,6 @@ static_resources:
                     - x-haldir-client-ip
                     - x-haldir-decision
                     - x-haldir-action
-                    - x-api-schema-ref
                   virtual_hosts:
                     - name: backend
                       domains: ["*"]
@@ -62,11 +62,14 @@ static_resources:
                               - exact: x-forwarded-for
                               - exact: user-agent
                         authorization_response:
-                          allowed_client_headers:
+                          allowed_upstream_headers:
                             patterns:
-                              - exact: x-haldir-decision
-                              - exact: x-haldir-action
-                              - exact: x-api-schema-ref
+                              - exact: link
+                              - exact: x-request-id
+                          allowed_client_headers_on_success:
+                            patterns:
+                              - exact: link
+                              - exact: x-request-id
                   - name: envoy.filters.http.router
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router

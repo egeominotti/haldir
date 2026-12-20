@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 mod builtins_basic;
 mod builtins_copy;
 mod builtins_mut;
+mod builtins_os;
 mod builtins_search;
 mod builtins_text;
 #[cfg(kani)]
@@ -15,6 +16,7 @@ mod seed;
 mod tree;
 mod types;
 
+pub use builtins_os::detect_lateral_movement_command;
 pub use types::{
     BuiltinResult, MAX_VFS_FILE_BYTES, MAX_VFS_INODES, MAX_VFS_OVERLAY_BYTES, MAX_VFS_PATH_DEPTH,
     ShellOutput, VfsDelta, VfsQuotaError, validate_overlay_write,
@@ -255,6 +257,8 @@ deploy      2241  0.0  0.0  11392  3968 pts/0    R+   09:46   0:00 ps aux\n",
             "head" => self.cmd_head(cwd, args, stdin),
             "tail" => self.cmd_tail(cwd, args, stdin),
             "wc" => self.cmd_wc(cwd, args, stdin),
+            "hostname" | "sudo" | "ss" | "netstat" | "ip" | "ssh" | "scp" | "psql" | "mysql"
+            | "redis-cli" | "nc" => self.dispatch_os_builtin(cmd, args),
             _ => return None,
         };
         Some(out)

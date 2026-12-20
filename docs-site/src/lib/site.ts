@@ -11,7 +11,17 @@ export const TAGLINE =
 export const OG_IMAGE = { path: 'og.png', width: 1200, height: 630, alt: 'Haldir: an AI agent is checked by the proxy and sent into a maze of fake pages, while the real app stays untouched.' };
 
 /** Docs pages in reading order (the sidebar order). */
-export const DOC_ORDER = ['docs', 'docs/detection', 'docs/proxies', 'docs/waf-sinks', 'docs/cli', 'docs/benchmarks', 'docs/faq'];
+export const DOC_ORDER = [
+  'docs',
+  'docs/detection',
+  'docs/faq',
+  'docs/zero-rule-waf',
+  'docs/parallel-deception',
+  'docs/proxies',
+  'docs/waf-sinks',
+  'docs/cli',
+  'docs/benchmarks',
+];
 
 /** Absolute URL of a path under the site's base. */
 export function absolute(site: URL | undefined, base: string, path = ''): string {

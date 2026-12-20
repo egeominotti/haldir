@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 use std::net::IpAddr;
 
+use haldir_core::CoordinatedCampaign;
+
 use super::filters::EventFilter;
 pub use super::model::{
     BanRow, DashboardState, EventRow, MazeProgress, MetricsSnapshot, StoreSnapshot, StoreView,
@@ -86,6 +88,7 @@ pub struct TuiState {
     pub store: Option<StoreSnapshot>,
     pub bans: Vec<BanRow>,
     pub events: Vec<EventRow>,
+    pub campaigns: Vec<CoordinatedCampaign>,
     pub maze: Option<MazeProgress>,
     pub demo_tarpit_hits: u64,
     pub demo_html_trap_hits: u64,
@@ -137,6 +140,7 @@ impl TuiState {
             store: None,
             bans: Vec::new(),
             events: Vec::new(),
+            campaigns: Vec::new(),
             maze: None,
             demo_tarpit_hits: 0,
             demo_html_trap_hits: 0,
@@ -193,8 +197,12 @@ impl TuiState {
             .saturating_add(self.metrics.mcp_bait_trips)
             .saturating_add(self.metrics.vlm_trap_trips)
             .saturating_add(self.metrics.waf_bridge_alerts)
+            .saturating_add(self.metrics.waf_detections)
             .saturating_add(self.metrics.exploit_traps)
+            .saturating_add(self.metrics.internal_api_decoys)
+            .saturating_add(self.metrics.decoy_service_events)
             .saturating_add(self.metrics.ssh_tarpit_sessions)
+            .saturating_add(self.metrics.ssh_lateral_movement)
             .saturating_add(self.metrics.ingest_canary_trips)
     }
 
@@ -251,17 +259,15 @@ impl TuiState {
     pub fn apply_store_view(&mut self, view: Option<StoreView>) {
         match view {
             Some(v) => {
+                self.campaigns = v.coordinated_campaigns;
                 self.store = Some(v.summary);
-                if !self.bans_live_ram {
-                    self.bans = v.ban_rows;
-                }
+                if !self.bans_live_ram { self.bans = v.ban_rows; }
                 self.events = v.event_rows;
             }
             None => {
+                self.campaigns.clear();
                 self.store = None;
-                if !self.bans_live_ram {
-                    self.bans.clear();
-                }
+                if !self.bans_live_ram { self.bans.clear(); }
                 self.events.clear();
             }
         }

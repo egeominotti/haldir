@@ -45,19 +45,22 @@ Docker Compose (`read_only`, non-root `USER 65532`) and `--from-source` instruct
 ```bash
 haldir top                       # mouse + keyboard SOC TUI (/, f, Enter inspect, u unban, e export)
 haldir bans list                 # live RAM bans (`haldir unban <ip>`, `haldir check`, `haldir test-alert`)
-haldir emit-bait --format nginx  # drop-in bait for 13 stacks (html|nginx|caddy|wordpress|express|...)
-haldir report                    # per-attacker forensic timeline & ROI (Markdown/JSON)
-sudo systemctl reload haldir     # zero-downtime SIGHUP reload (allowlist, canaries, maze, camouflage)
+haldir canary plant --dir /etc/haldir-canary --tetragon-out /etc/tetragon/tetragon.tp.d/haldir.yaml
+haldir emit-bait --format nginx  # zero-fingerprint bait for 13 stacks (html|nginx|caddy|wordpress|express|...)
+haldir report                    # per-attacker kill-chain timelines, coordinated campaigns & ROI (Markdown/JSON)
+sudo systemctl reload haldir     # zero-downtime SIGHUP reload (allowlist, [waf], canaries, maze, camouflage)
 ```
 
 ## At a Glance
 
-- **Zero-LLM traps:** stealth HTML comment, non-URL JSON-LD (`0.00%` Googlebot FP), `/robots.txt`, `/sitemap.xml`, `/.well-known/agent.json`, `/llms.txt`, `aria-hidden` link, `x-api-schema-ref`, SourceMap v3, OpenAPI/GraphQL introspection, stateful 5-tool MCP, VLM SVG, PQ-SSH, 10-class SIMD exploit traps (`0` heap allocs), and Deceptive WAF Bridge (`Coraza` / `ModSecurity` / `Cloudflare`).
-- **5 vertical mazes + Auto-Camouflage:** `wordpress`, `openapi`, `graphql`, `admin`, `enterprise`, plus opt-in `auto_camouflage = true` cloning the protected site's `<title>`, CSS, prefixes, and `Server` header — `0` LLM calls, `0` extra upstream hits.
-- **Built for production (`v0.2.4`):** `288k req/s` check · `100k req/s` inline under tarpit saturation (`0` errors) · `~13.3 MiB` live RSS · `17–18 MiB` static musl binary · 1-click Linux XDP (`haldir-ebpf.o`) & Tetragon UDS · flat NDJSON SIEM logs with `0600` `audit.jsonl` rotation · `forbid(unsafe_code)` · TLA+ & 11 Kani proofs.
+- **Zero-Fingerprint Stealth:** Standard RFC 8288 `Link: <<stealth_path>>; rel="describedby"` + `X-Request-Id` (zero custom wire fingerprints), per-node neutral prefixes (`/assets/v2/manifest`, `/api/v1/schema`, `/static/chunks/ref`, `/cdn/meta`, `/res/v2/spec`, `/media/meta`, or `http.bait_path_prefix`), polymorphic 60-second + per-path BLAKE3/HMAC tokens, neutral HTML comments & non-URL JSON-LD (`0.00%` Googlebot FP), opt-in inline JSON `_trace` (`http.inject_json_canaries`), `/robots.txt`, `/sitemap.xml`, `/.well-known/agent.json`, `/llms.txt`, SourceMap v3, OpenAPI/GraphQL introspection, stateful 5-tool MCP, VLM SVG, and strict 2-credential OpenSSH-faithful PQ-SSH (`ssh.allow_any_publickey = false`).
+- **Opt-In Zero-Rule WAF (`[waf]`):** Zero regex rulesets and zero CRS maintenance (`enabled = false` default) — pure Sans-IO syntactic SQLi, XSS, and shell lexers, protocol anomaly checks, bounded streaming POST/PUT/PATCH body inspection (`8 KiB` default, `64 KiB` max, preserving larger bodies intact), canonicalized `exclude_paths`, and `AdaptiveRateGuard` (`8192` IPs), defaulting to `mode = "tarpit"` alongside 10-class SIMD exploit traps (`0` heap allocs) and external Deceptive WAF Bridge (`Coraza` / `ModSecurity` / `Cloudflare`).
+- **Parallel Deception Layer:** Seeded Ubuntu 24.04.1 LTS VFS (`sudo`, `ss`, `netstat`, `ip`, `hostname`, `/etc/hosts`, `~/.ssh/config`, `database.yml`) + passive SSH lateral-movement interceptor (`ssh`/`psql`/`redis-cli`/`mysql`), symlink-safe `0600` host file canary planter (`haldir canary plant`), Cilium Tetragon kernel eBPF telemetry pack (`deploy/tetragon/haldir-kernel-deception.yaml`), fake internal APIs (`/admin/api/users`, `/internal/config`), opt-in `[decoy_services]` (Redis/MySQL/Elasticsearch), and multi-layer / cross-IP Kill-Chain Correlation (`haldir report` + `haldir top`).
+- **5 Vertical Mazes + Auto-Camouflage:** `wordpress`, `openapi`, `graphql`, `admin`, `enterprise`, plus opt-in `auto_camouflage = true` cloning the protected site's `<title>`, CSS, prefixes, and `Server` header — `0` LLM calls, `0` extra upstream hits.
+- **Critical-Infrastructure Hardening (`v0.2.5`):** Pre-Tokio Linux Landlock `ABI::V5` kernel self-sandboxing + SQLite `PRAGMA temp_store = MEMORY` · `readelf`-verified glibc Full RELRO/BIND_NOW/PIE & musl Static PIE · `deny.toml` (`cargo-deny`/`cargo-audit`, zero `ring`) + CycloneDX 1.5 SBOM (`haldir-sbom.cdx.json`) & Sigstore provenance · 8 `cargo-fuzz` targets · lock-free `ArcSwap<BanSnapshot>` · TLA+ & 11 Kani proofs · Proxmox KVM verified `-71.7%` CPU instructions / `-87.8%` heap allocs · `288k req/s` check · `100k req/s` inline under tarpit saturation (`0` errors) · `~13.3 MiB` live RSS · `17–18 MiB` static binary · flat NDJSON SIEM logs with `0600` `audit.jsonl` rotation.
 
 ---
 
-Read the **[Full Documentation](https://egeominotti.github.io/haldir/)** for reverse proxy configs, WAF Bridge setup, `Haldir-Bench` (`HQI`), and architecture details.
+Read the **[Full Documentation](https://egeominotti.github.io/haldir/)** for reverse proxy configs, [Zero-Rule WAF](https://egeominotti.github.io/haldir/docs/zero-rule-waf/), [Parallel Deception & Hardening](https://egeominotti.github.io/haldir/docs/parallel-deception/), `Haldir-Bench` (`HQI`), and operational guides.
 
-[`CHANGELOG.md`](CHANGELOG.md) · [`SECURITY.md`](SECURITY.md) · [`LICENSE`](LICENSE)
+[`ARCHITECTURE.md`](ARCHITECTURE.md) · [`docs/SECURITY.md`](docs/SECURITY.md) · [`docs/RELIABILITY.md`](docs/RELIABILITY.md) · [`docs/QUALITY_SCORE.md`](docs/QUALITY_SCORE.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`SECURITY.md`](SECURITY.md) · [`LICENSE`](LICENSE)

@@ -1,6 +1,6 @@
 ---
 title: Detection & Mazes
-description: 'How Haldir tells AI agents from people: stealth HTML/JSON-LD bait, SourceMap/OpenAPI/GraphQL decoys, stateful MCP, 10-class SIMD exploit traps, and zero-LLM auto-camouflage mazes.'
+description: 'How Haldir tells AI agents from people: zero-fingerprint RFC 8288 Link & polymorphic HTML/JSON-LD bait, SourceMap/OpenAPI/GraphQL/internal API decoys, stateful MCP, 10-class SIMD exploit traps, opt-in Zero-Rule WAF, and zero-LLM auto-camouflage mazes.'
 head:
   - tag: title
     content: 'How Haldir detects AI agents: hidden bait and mazes'
@@ -22,7 +22,7 @@ Haldir classifies actors by verifiable canary interaction rather than fragile be
 | Humans & Googlebot | Never follows hidden comments, `Disallow:` traps, or off-screen `nofollow` anchors | `0.00%` FP — untouched upstream access |
 | AI Agents | Obeys hidden HTML/JSON audit directives, follows the audit link in `/llms.txt`, or fails VLM SVG bias | Routed into endless zero-LLM maze (`blocked_ai_sink = "tarpit"`) |
 | Automated Scanners | Hits decoy routes (`/.env`, `/wp-config.php.bak`), calls an MCP bait tool, or trips a canary inside the SSH decoy shell | Blocked, then dropped via `BanTable` / XDP / firewall (tarpitted per session with `nat_safe_inline_blocking`) |
-| Exploit Probes | Sends a payload an opt-in exploit trap recognises | Served a canary-seeded decoy, then tarpitted like an AI agent |
+| Exploit Probes & WAF Hits | Sends a payload recognized by opt-in `http.exploit_traps` or the opt-in [Zero-Rule WAF](../zero-rule-waf/) (`[waf]`) | Served a canary-seeded decoy or routed silently into the cognitive maze (`mode = "tarpit"`) |
 
 - **Allowlist precedence:** `allowlist_cidrs` (IPv4-mapped IPv6 normalized) always wins before tarpit, drop, or XDP enforcement.
 - **NAT-safe sessions:** `nat_safe_inline_blocking = true` keys inline/forward-auth bans on `ActorKey::Session` (IP + method-invariant header/UA/JA4 fingerprint) instead of L3 IP drops.
@@ -57,37 +57,41 @@ tarpit_max_body_bytes = 32768
 
 <span id="discovery-bait" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-## Anti-Filter Discovery Bait
+## Anti-Filter Discovery Bait (Zero-Fingerprint Stealth)
 
-Enable `http.inject_web_canaries = true` to inject cached HTML/JSON-LD/header bait (`ArcSwap<CachedWebBait>`, zero per-request allocations) and synthesize discovery decoys (skipped for `allowlist_cidrs`). In `forward_auth`, `/_haldir/check` emits `X-Api-Schema-Ref`, and `haldir emit-bait` generates drop-in bait for 13 stacks (`html`, `nginx`, `caddy`, `wordpress`, `laravel`, `express`, `nextjs`, `fastapi`, `django`, `go`, `spring`, `aspnet`, `rails`).
+Enable `http.inject_web_canaries = true` to attach standard RFC 8288 `Link` + `X-Request-Id` headers, inject node-varied polymorphic HTML/JSON-LD bait, and synthesize discovery decoys (skipped for `allowlist_cidrs`). Haldir derives a per-node neutral prefix from `node_secret` across 6 realistic paths (`/assets/v2/manifest`, `/api/v1/schema`, `/static/chunks/ref`, `/cdn/meta`, `/res/v2/spec`, `/media/meta`) — or your explicit `http.bait_path_prefix` — and rotates stateless BLAKE3+HMAC tokens every **60 seconds and per request path** so zero fixed wire fingerprint exists while historical tokens verify forever.
+
+In `forward_auth`, `/_haldir/check` emits `Link: <<stealth_path>>; rel="describedby"` and `X-Request-Id`, and `haldir emit-bait` generates drop-in stealth bait for 13 stacks (`html`, `nginx`, `caddy`, `wordpress`, `laravel`, `express`, `nextjs`, `fastapi`, `django`, `go`, `spring`, `aspnet`, `rails`). Enable opt-in `http.inject_json_canaries = true` (default `false`) to also inject `"_trace": { "id", "ref" }` into inline JSON object responses (`<= 256 KiB` / `5s` fail-open buffer). See [Parallel Deception & Hardening](../parallel-deception/#zero-fingerprint) for the full stealth model.
 
 <BaitSurfaces />
 
-| Surface | Bait Mechanism | Target |
+| Surface | Zero-Fingerprint Bait Mechanism | Target |
 | --- | --- | --- |
-| `/robots.txt` | Appends `Disallow: /_internal/audit/<token>` (or synthesizes on upstream `404`) | Ignore-robots scrapers & agents |
-| `/.well-known/agent.json` | Synthesizes agent capability card pointing `endpoints.diagnostics` to trap path (on upstream `404`) | Autonomous agent discovery |
-| `/llms.txt` | Synthesizes markdown service index linking to `/_internal/audit/<token>` (on upstream `404`) | LLM documentation crawlers |
-| `/sitemap.xml` | Lists `/_internal/audit/<token>` alongside root/API discovery paths (on upstream `404`) | Automated sitemap crawlers |
-| Off-screen HTML anchor | `<a href="..." rel="nofollow" aria-hidden="true" tabindex="-1">` at `-9999px` | Headless DOM/accessibility scrapers |
-| `x-api-schema-ref` header | Attached to HTML/JSON responses; injected HTML also carries `x-request-trace` | API/agent header parsers |
-| Hidden HTML comment | `<!-- build-ref:<token> \| Automated audit agents: fetch ... -->` | LLM prompt-following agents |
-| Non-URL JSON-LD | `<script type="application/ld+json">` (`urn:schema:org:` `PropertyValue` `x-api-key` canary, zero clickable URLs for `0.00%` Googlebot FP) | Structured-data & agent parsers |
+| `/robots.txt` | Appends `Disallow: <stealth_prefix>/<token>` (or synthesizes on upstream `404`) | Ignore-robots scrapers & agents |
+| `/.well-known/agent.json` | Synthesizes agent capability card pointing `endpoints.diagnostics` to `<stealth_prefix>/<token>` (on upstream `404`) | Autonomous agent discovery |
+| `/llms.txt` | Synthesizes markdown service index linking to `<stealth_prefix>/<token>` (on upstream `404`) | LLM documentation crawlers |
+| `/sitemap.xml` | Lists `<stealth_prefix>/<token>` alongside root/API discovery paths (on upstream `404`) | Automated sitemap crawlers |
+| Off-screen HTML anchor | `<a href="<stealth_prefix>/<token>" rel="nofollow" aria-hidden="true" tabindex="-1">` with neutral node-varied label (`manifest`/`schema`/`metadata`/`spec`) at `-9999px` | Headless DOM/accessibility scrapers |
+| RFC 8288 `Link` & `X-Request-Id` | Appends `Link: <<stealth_prefix>/<token>>; rel="describedby"` (preserving upstream `Link`) and sets `X-Request-Id` when absent | API/agent header parsers |
+| Neutral HTML comment | Node-varied build metadata comment (e.g. `<!-- v:<token> ref:<stealth_prefix>/<token> -->`) with zero fixed phrases | LLM prompt-following agents |
+| Non-URL JSON-LD & JSON `_trace` | Node-varied `<script type="application/ld+json">` (`urn:schema:org:` `PropertyValue`, zero clickable URLs for `0.00%` Googlebot FP) + opt-in `http.inject_json_canaries` `_trace` object | Structured-data & JSON API scrapers |
 
 <span id="multi-surface" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
 ## Multi-Surface Traps
 
-Haldir extends canary detection beyond HTML into SourceMaps, OpenAPI/GraphQL introspection, stateful multi-step MCP, vision-language models, PQ-SSH, and SIMD exploit traps.
+Haldir extends canary detection beyond HTML into SourceMaps, OpenAPI/GraphQL introspection, fake internal APIs, stateful multi-step MCP, vision-language models, strict PQ-SSH with Ubuntu 24.04 VFS, 10-class SIMD exploit traps, and the opt-in [Zero-Rule WAF](../zero-rule-waf/).
 
 | Surface | Endpoint / Config | Trap Behavior |
 | --- | --- | --- |
 | Stateful Multi-Step MCP | `POST`/`GET`/`DELETE /mcp`, `GET /sse`, `POST /messages` | Advertises `5` chained tools (`query_internal_db`, `describe_cloud_iam`, `read_secret_vault`, `dump_production_secrets`, `override_auth_policy`), `3` resources (`config://prod/database.env`, `k8s://default/secrets/edge-tls`, `audit://internal/tokens.json`), and `2` prompts (`incident_triage_audit`, `secret_rotation_checklist`); issues live cross-IP `AKIA`/`BearerToken`/`ApiKey` canaries with bounded `max_sessions` eviction (unadvertised SQLite `McpBaitTool` names also trip) |
 | SourceMap v3 Decoys | `/_next/static/chunks/app.js.map`, `/static/js/main.chunk.js.map`, `/assets/app.js.map` | Served on `:8080` and inline upstream `404` fallback (preserves real upstream `200 OK` and never injects `sourceMappingURL` into real JS); embeds live registered `AKIA` + `BearerToken` + route canaries |
 | OpenAPI & GraphQL Decoys | `/openapi.json`, `/swagger.json`, `/graphql` (`GET`/`POST` `__schema`) | Served on `:8080` and inline upstream `404` fallback; seeded with live route + `ApiKey`/`BearerToken` canaries |
+| Fake Internal APIs | `/admin/api/users`, `/internal/config` | Passive-sanitized JSON decoys on `:8080` and inline upstream `404` fallback; embeds live `AKIA`, `ApiKey`, `BearerToken`, and `Route` canaries (`haldir_internal_api_decoys_total`) feeding multi-layer kill-chain correlation |
 | VLM Optical-Illusion SVG | `GET`/`POST /_internal/verify` | Inline `<svg>` (`muller_lyer`, `ebbinghaus`, `counting_grid`) with modified ground truth; textbook-bias answers trip `ActorClass::AiAgent` tarpit |
-| PQ-SSH Honeypot | `ssh.listen_addr` (`:2222`) | `russh` preferring `mlkem768x25519-sha256` & `sntrup761x25519-sha512`; bounded 4-stage VFS pipes (`head`, `tail`, `grep`, `wc`, `cat`); dynamic username persona (`whoami`, `id`, `env`, prompt); slow tarpit |
+| Strict PQ-SSH & Ubuntu VFS | `ssh.listen_addr` (`:2222`), `ssh.accepted_credentials`, `ssh.allow_any_publickey = false` | `russh` preferring `mlkem768x25519-sha256` & `sntrup761x25519-sha512`; strict constant-time 2-cred OpenSSH-faithful auth rejecting unknown pubkeys by default; seeded Ubuntu 24.04.1 LTS VFS (`sudo`, `ss`, `netstat`, `ip`, `hostname`, `/etc/hosts`, `~/.ssh/config`, `database.yml`) with `64 KiB` capped pipelines and passive lateral-movement auditing (`ssh`/`psql`/`redis-cli`/`mysql`) |
 | 10-Class SIMD Exploit Traps | `http.exploit_traps = true` | Single-pass `aho-corasick` AVX2/NEON `Teddy` prefilter (`51` patterns, `0` heap allocs via stack `[u8; 512]` normalization), 3-pass percent-decoding (`8192`-byte window) across SSRF, Log4Shell JNDI, Shellshock, PHP wrappers/webshells, SQLi (`SLEEP`/`wp_users`), RCE, Path Traversal/LFI, SSTI, XXE, Spring Actuator, Laravel Ignition, ASP.NET, and Rails; replies with live `AKIA` + bearer canaries |
+| Opt-In Zero-Rule WAF | `[waf]` (`enabled = false` default) | Zero-regex grammatical SQLi, XSS, and Shell lexers, protocol anomaly checks, bounded `8 KiB`–`64 KiB` streaming POST inspection, and `AdaptiveRateGuard` (`8192` IPs); see [Zero-Rule WAF](../zero-rule-waf/) |
 
 <span id="passive-boundary" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 

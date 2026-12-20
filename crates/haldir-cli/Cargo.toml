@@ -28,6 +28,7 @@ crossterm = { workspace = true }
 fips204 = { workspace = true }
 getrandom = "0.4"
 haldir-core = { path = "../haldir-core" }
+haldir-decoy = { path = "../haldir-decoy" }
 haldir-enforce = { path = "../haldir-enforce" }
 haldir-http = { path = "../haldir-http" }
 haldir-llm = { path = "../haldir-llm" }
@@ -44,6 +45,9 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
 
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "json", "tokio"] }

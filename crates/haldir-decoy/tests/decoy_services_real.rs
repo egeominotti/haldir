@@ -1,0 +1,663 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use haldir_core::{
+    ActorClass, ActorKey, AuditRecord, CanaryEngine, CanaryKind, ContainmentState,
+    DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_BEARER_SCOPE, HaldirConfig, KeyRing, KillChainLayer,
+    correlate_audit_records,
+};
+use haldir_decoy::{DecoyDeps, DecoyError, HaldirDecoyServer};
+use haldir_enforce::{BanTable, BanVerdict};
+use haldir_storage::SqliteStore;
+use serde_json::Value;
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as u64
+}
+
+fn test_keyring() -> KeyRing {
+    KeyRing::new(1, [0x42u8; 32], Vec::new())
+}
+
+fn base_decoy_config(redis: bool, mysql: bool, elastic: bool) -> HaldirConfig {
+    HaldirConfig {
+        shadow_mode: false,
+        decoy_services: haldir_core::DecoyServicesConfig {
+            enabled: true,
+            redis_listen_addr: redis.then(|| "127.0.0.1:0".to_owned()),
+            mysql_listen_addr: mysql.then(|| "127.0.0.1:0".to_owned()),
+            elasticsearch_listen_addr: elastic.then(|| "127.0.0.1:0".to_owned()),
+            max_connections: 32,
+            max_connections_per_ip: 8,
+            idle_timeout_secs: 5,
+        },
+        ..HaldirConfig::default()
+    }
+}
+
+struct TestHarness {
+    _dir: TempDir,
+    store: SqliteStore,
+    ban_table: Arc<BanTable>,
+    engine: Arc<CanaryEngine>,
+    redis_addr: Option<SocketAddr>,
+    mysql_addr: Option<SocketAddr>,
+    elastic_addr: Option<SocketAddr>,
+    tx: watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+fn spawn_test_server(cfg: HaldirConfig) -> TestHarness {
+    spawn_test_server_with_secret(cfg, [0x99u8; 32])
+}
+
+fn spawn_test_server_with_secret(cfg: HaldirConfig, node_secret: [u8; 32]) -> TestHarness {
+    let dir = TempDir::new().expect("tempdir");
+    let store = SqliteStore::open(&dir.path().join("decoy.db")).expect("sqlite open");
+    let ban_table = Arc::new(BanTable::new(cfg.allowlist_cidrs.clone()));
+    let initial_engine = Arc::new(CanaryEngine::new(test_keyring(), Vec::new()));
+    let server = HaldirDecoyServer::bind(
+        cfg,
+        DecoyDeps {
+            ban_table: Arc::clone(&ban_table),
+            canary_engine: initial_engine,
+            store: Some(store.clone()),
+            node_secret,
+        },
+    )
+    .expect("bind decoy server");
+    let engine = Arc::clone(server.canary_engine());
+    let redis_addr = server.redis_addr();
+    let mysql_addr = server.mysql_addr();
+    let elastic_addr = server.elasticsearch_addr();
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(async move {
+        server.serve(rx).await.expect("serve decoy");
+    });
+    TestHarness {
+        _dir: dir,
+        store,
+        ban_table,
+        engine,
+        redis_addr,
+        mysql_addr,
+        elastic_addr,
+        tx,
+        handle,
+    }
+}
+
+async fn read_resp_bulk(reader: &mut BufReader<tokio::net::tcp::ReadHalf<'_>>) -> String {
+    let mut header = String::new();
+    reader.read_line(&mut header).await.expect("bulk header");
+    assert!(header.starts_with('$'), "expected bulk header, got: {header:?}");
+    let len: usize = header[1..].trim().parse().expect("bulk len");
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await.expect("bulk body");
+    let mut crlf = [0u8; 2];
+    reader.read_exact(&mut crlf).await.expect("bulk crlf");
+    assert_eq!(&crlf, b"\r\n");
+    String::from_utf8(buf).expect("utf8 bulk")
+}
+
+async fn read_mysql_pkt(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+    let mut hdr = [0u8; 4];
+    stream.read_exact(&mut hdr).await.expect("mysql hdr");
+    let len = usize::from(hdr[0]) | (usize::from(hdr[1]) << 8) | (usize::from(hdr[2]) << 16);
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).await.expect("mysql payload");
+    (hdr[3], payload)
+}
+
+async fn write_mysql_pkt(stream: &mut TcpStream, seq: u8, payload: &[u8]) {
+    let len = payload.len();
+    let hdr = [
+        (len & 0xff) as u8,
+        ((len >> 8) & 0xff) as u8,
+        ((len >> 16) & 0xff) as u8,
+        seq,
+    ];
+    stream.write_all(&hdr).await.expect("write mysql hdr");
+    stream.write_all(payload).await.expect("write mysql payload");
+    stream.flush().await.expect("flush mysql");
+}
+
+fn parse_lenenc_row(mut slice: &[u8]) -> Vec<String> {
+    let mut cells = Vec::new();
+    while !slice.is_empty() {
+        let len = match slice[0] {
+            n if n < 251 => {
+                slice = &slice[1..];
+                usize::from(n)
+            }
+            0xfc => {
+                let n = u16::from_le_bytes([slice[1], slice[2]]);
+                slice = &slice[3..];
+                usize::from(n)
+            }
+            other => panic!("unexpected lenenc byte: {other:#x}"),
+        };
+        cells.push(String::from_utf8(slice[..len].to_vec()).expect("utf8 cell"));
+        slice = &slice[len..];
+    }
+    cells
+}
+
+async fn read_mysql_resultset(stream: &mut TcpStream) -> Vec<Vec<String>> {
+    let (_seq, col_count_pkt) = read_mysql_pkt(stream).await;
+    let col_count = usize::from(col_count_pkt[0]);
+    for _ in 0..col_count {
+        let _ = read_mysql_pkt(stream).await;
+    }
+    let (_seq, eof1) = read_mysql_pkt(stream).await;
+    assert_eq!(eof1[0], 0xfe, "expected first EOF packet");
+
+    let mut rows = Vec::new();
+    loop {
+        let (_seq, pkt) = read_mysql_pkt(stream).await;
+        if pkt.first() == Some(&0xfe) && pkt.len() <= 5 {
+            break;
+        }
+        rows.push(parse_lenenc_row(&pkt));
+    }
+    rows
+}
+
+async fn http_request(addr: SocketAddr, req: &str) -> String {
+    let mut stream = TcpStream::connect(addr).await.expect("connect elastic");
+    stream.write_all(req.as_bytes()).await.expect("write http");
+    stream.flush().await.expect("flush http");
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.expect("read http");
+    String::from_utf8(resp).expect("utf8 http")
+}
+
+#[tokio::test]
+async fn test_redis_decoy_real_tcp_canaries_and_sqlite_persistence() {
+    let cfg = base_decoy_config(true, false, false);
+    let h = spawn_test_server(cfg);
+    let (store, ban_table, engine, addr) = (h.store, h.ban_table, h.engine, h.redis_addr.expect("redis bound"));
+
+    let mut wire_log = String::new();
+    let mut stream = TcpStream::connect(addr).await.expect("connect redis");
+    let (read_half, mut write_half) = stream.split();
+    let mut reader = BufReader::new(read_half);
+
+    // 1. Inline PING
+    write_half.write_all(b"PING\r\n").await.expect("write ping");
+    let mut line = String::new();
+    reader.read_line(&mut line).await.expect("read pong");
+    assert_eq!(line, "+PONG\r\n");
+    wire_log.push_str(&line);
+
+    // 2. RESP array INFO
+    write_half.write_all(b"*1\r\n$4\r\nINFO\r\n").await.expect("write info");
+    let info_body = read_resp_bulk(&mut reader).await;
+    assert!(info_body.contains("redis_version:7.2.4"));
+    assert!(info_body.contains("db0:keys=4"));
+    wire_log.push_str(&info_body);
+
+    // 3. Inline KEYS *
+    write_half.write_all(b"KEYS *\r\n").await.expect("write keys");
+    line.clear();
+    reader.read_line(&mut line).await.expect("keys array hdr");
+    assert_eq!(line, "*4\r\n");
+    let mut keys = Vec::new();
+    for _ in 0..4 {
+        let k = read_resp_bulk(&mut reader).await;
+        wire_log.push_str(&k);
+        keys.push(k);
+    }
+    assert_eq!(keys, vec!["config:prod", "aws:credentials", "session:admin", "db:primary"]);
+
+    // 4. RESP array GET aws:credentials
+    write_half
+        .write_all(b"*2\r\n$3\r\nGET\r\n$15\r\naws:credentials\r\n")
+        .await
+        .expect("write get aws");
+    let aws_body = read_resp_bulk(&mut reader).await;
+    wire_log.push_str(&aws_body);
+    let aws_json: Value = serde_json::from_str(&aws_body).expect("aws json");
+    let akia = aws_json["aws_access_key_id"].as_str().expect("akia");
+    assert!(akia.starts_with("AKIA"));
+    let sigv4 = format!("AWS4-HMAC-SHA256 Credential={akia}/20261220/us-east-1/s3/aws4_request");
+    let aws_match = engine
+        .scan_http_headers_and_uri_iter("/", None, [("authorization", sigv4.as_str())])
+        .expect("AKIA must verify in CanaryEngine");
+    assert_eq!(aws_match.kind, CanaryKind::AwsAccessKey);
+
+    // 5. Inline GET config:prod -> live ApiKey
+    write_half.write_all(b"GET config:prod\r\n").await.expect("write get config");
+    let cfg_body = read_resp_bulk(&mut reader).await;
+    wire_log.push_str(&cfg_body);
+    let cfg_json: Value = serde_json::from_str(&cfg_body).expect("config json");
+    let api_key = cfg_json["api_key"].as_str().expect("api_key");
+    assert_eq!(
+        engine.verify_stateless(CanaryKind::ApiKey, api_key, DEFAULT_HTTP_API_KEY_SCOPE),
+        Some(aws_match.canary_id)
+    );
+
+    // 6. Inline GET session:admin -> live BearerToken
+    write_half.write_all(b"GET session:admin\r\n").await.expect("write get session");
+    let sess_body = read_resp_bulk(&mut reader).await;
+    wire_log.push_str(&sess_body);
+    let sess_json: Value = serde_json::from_str(&sess_body).expect("session json");
+    let bearer = sess_json["bearer_token"].as_str().expect("bearer");
+    assert_eq!(
+        engine.verify_stateless(CanaryKind::BearerToken, bearer, DEFAULT_HTTP_BEARER_SCOPE),
+        Some(aws_match.canary_id)
+    );
+
+    // 7. Inline GET db:primary -> Postgres DSN containing tracked canary password
+    write_half.write_all(b"GET db:primary\r\n").await.expect("write get db");
+    let dsn = read_resp_bulk(&mut reader).await;
+    wire_log.push_str(&dsn);
+    assert!(dsn.starts_with("postgres://billing_ro:"));
+    assert!(dsn.contains(api_key));
+
+    // 8. Inline QUIT
+    write_half.write_all(b"QUIT\r\n").await.expect("write quit");
+    line.clear();
+    reader.read_line(&mut line).await.expect("read quit ok");
+    assert_eq!(line, "+OK\r\n");
+    drop(stream);
+
+    // Stealth check: ZERO "haldir" strings anywhere on wire.
+    assert!(!wire_log.to_ascii_lowercase().contains("haldir"), "leaked brand name: {wire_log}");
+
+    // BanTable & SQLite WAL checks: 1st session -> Tarpit + single outbox row (no spam).
+    let actor = ActorKey::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(ban_table.check(&actor, None, now_ms()), BanVerdict::Tarpit);
+    let outbox = store.claim_pending_outbox_async(now_ms() + 1000, 16).await.expect("outbox");
+    assert_eq!(outbox.len(), 1, "expected exactly 1 enforcement row for single Redis session");
+    let audits = store.list_audit_events_async(32).await.expect("audits");
+    assert!(audits.len() >= 8);
+    assert!(audits.iter().all(|a| a.decision == "decoy_service"));
+    assert!(audits.iter().any(|a| a.reason == "decoy_service:redis:get:aws:credentials"));
+
+    // Second connection from same IP escalates Tarpit -> Drop.
+    let mut s2 = TcpStream::connect(addr).await.expect("reconnect redis");
+    s2.write_all(b"PING\r\nQUIT\r\n").await.expect("ping2");
+    let mut sink = Vec::new();
+    let _ = s2.read_to_end(&mut sink).await;
+    assert_eq!(ban_table.check(&actor, None, now_ms()), BanVerdict::Drop);
+
+    let _ = h.tx.send(true);
+    h.handle.await.expect("shutdown join");
+}
+
+#[tokio::test]
+async fn test_mysql_decoy_real_tcp_handshake_resultsets_and_sqlite() {
+    let cfg = base_decoy_config(false, true, false);
+    let h = spawn_test_server(cfg);
+    let (store, ban_table, engine, addr) = (h.store, h.ban_table, h.engine, h.mysql_addr.expect("mysql bound"));
+
+    let mut stream = TcpStream::connect(addr).await.expect("connect mysql");
+
+    // 1. Parse MySQL v10 Initial Handshake Packet.
+    let (seq0, hs) = read_mysql_pkt(&mut stream).await;
+    assert_eq!(seq0, 0);
+    assert_eq!(hs[0], 0x0a, "expected MySQL protocol v10");
+    let hs_text = String::from_utf8_lossy(&hs);
+    assert!(hs_text.contains("8.0.36-0ubuntu0.24.04.1"));
+    assert!(hs_text.contains("mysql_native_password"));
+    assert!(!hs_text.to_ascii_lowercase().contains("haldir"));
+
+    // 2. Send client HandshakeResponse (seq 1) and verify OK packet (seq 2).
+    let client_hs = b"\x0d\xa2\x08\x00\x00\x00\x00\x01\x21\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00root\x00\x00";
+    write_mysql_pkt(&mut stream, 1, client_hs).await;
+    let (seq2, ok_pkt) = read_mysql_pkt(&mut stream).await;
+    assert_eq!(seq2, 2);
+    assert_eq!(ok_pkt, vec![0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
+
+    // 3. COM_QUERY: SHOW DATABASES
+    write_mysql_pkt(&mut stream, 0, b"\x03SHOW DATABASES").await;
+    let dbs = read_mysql_resultset(&mut stream).await;
+    assert_eq!(
+        dbs,
+        vec![
+            vec!["information_schema".to_owned()],
+            vec!["billing_prod".to_owned()],
+            vec!["auth_core".to_owned()],
+        ]
+    );
+
+    // 4. COM_QUERY: SHOW TABLES
+    write_mysql_pkt(&mut stream, 0, b"\x03SHOW TABLES").await;
+    let tables = read_mysql_resultset(&mut stream).await;
+    assert_eq!(
+        tables,
+        vec![
+            vec!["users".to_owned()],
+            vec!["api_tokens".to_owned()],
+            vec!["aws_integrations".to_owned()],
+        ]
+    );
+
+    // 5. COM_QUERY: SELECT * FROM api_tokens -> returns live tracked canaries
+    write_mysql_pkt(&mut stream, 0, b"\x03SELECT * FROM api_tokens").await;
+    let creds = read_mysql_resultset(&mut stream).await;
+    assert_eq!(creds.len(), 4);
+    let akia = &creds[0][1];
+    let api_key = &creds[2][1];
+    let bearer = &creds[3][1];
+    assert!(akia.starts_with("AKIA"));
+    for row in &creds {
+        for cell in row {
+            assert!(!cell.to_ascii_lowercase().contains("haldir"));
+        }
+    }
+
+    let sigv4 = format!("AWS4-HMAC-SHA256 Credential={akia}/20261220/us-east-1/s3/aws4_request");
+    let aws_m = engine
+        .scan_http_headers_and_uri_iter("/", None, [("authorization", sigv4.as_str())])
+        .expect("MySQL AKIA must verify");
+    assert_eq!(
+        engine.verify_stateless(CanaryKind::ApiKey, api_key, DEFAULT_HTTP_API_KEY_SCOPE),
+        Some(aws_m.canary_id)
+    );
+    assert_eq!(
+        engine.verify_stateless(CanaryKind::BearerToken, bearer, DEFAULT_HTTP_BEARER_SCOPE),
+        Some(aws_m.canary_id)
+    );
+
+    // 6. COM_QUIT
+    write_mysql_pkt(&mut stream, 0, b"\x01").await;
+    drop(stream);
+
+    let actor = ActorKey::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(ban_table.check(&actor, None, now_ms()), BanVerdict::Tarpit);
+    let audits = store.list_audit_events_async(32).await.expect("audits");
+    assert!(audits.iter().any(|a| a.reason == "decoy_service:mysql:handshake"));
+    assert!(audits.iter().any(|a| a.reason == "decoy_service:mysql:select_query"));
+
+    let _ = h.tx.send(true);
+    h.handle.await.expect("shutdown join");
+}
+
+#[tokio::test]
+async fn test_elasticsearch_decoy_real_tcp_endpoints_canaries_and_sqlite() {
+    let cfg = base_decoy_config(false, false, true);
+    let h = spawn_test_server(cfg);
+    let (store, engine, addr) = (h.store, h.engine, h.elastic_addr.expect("elastic bound"));
+
+    // 1. GET /
+    let root_resp = http_request(addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert!(root_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(root_resp.contains("X-elastic-product: Elasticsearch\r\n"));
+    assert!(!root_resp.to_ascii_lowercase().contains("haldir"));
+    let (_, root_body) = root_resp.split_once("\r\n\r\n").expect("split root");
+    let root_json: Value = serde_json::from_str(root_body).expect("root json");
+    assert_eq!(root_json["version"]["number"], "8.13.2");
+    assert_eq!(root_json["tagline"], "You Know, for Search");
+
+    // 2. GET /_cat/indices
+    let cat_resp = http_request(addr, "GET /_cat/indices HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert!(cat_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(cat_resp.contains("green open prod-customers-2026"));
+    assert!(cat_resp.contains("green open audit-secrets-2026"));
+    assert!(cat_resp.contains("green open billing-ledger"));
+    assert!(!cat_resp.to_ascii_lowercase().contains("haldir"));
+
+    // 3. GET /_search -> live AKIA, ApiKey, and BearerToken canaries
+    let search_resp = http_request(addr, "GET /_search HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert!(search_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(!search_resp.to_ascii_lowercase().contains("haldir"));
+    let (_, search_body) = search_resp.split_once("\r\n\r\n").expect("split search");
+    let search_json: Value = serde_json::from_str(search_body).expect("search json");
+    let hits = search_json["hits"]["hits"].as_array().expect("hits array");
+    assert_eq!(hits.len(), 3);
+    let akia = hits[0]["_source"]["aws_access_key_id"].as_str().expect("akia");
+    let api_key = hits[1]["_source"]["internal_api_key"].as_str().expect("api_key");
+    let bearer = hits[2]["_source"]["bearer_token"].as_str().expect("bearer");
+    let sigv4 = format!("AWS4-HMAC-SHA256 Credential={akia}/20261220/us-east-1/s3/aws4_request");
+    let aws_m = engine
+        .scan_http_headers_and_uri_iter("/", None, [("authorization", sigv4.as_str())])
+        .expect("ES AKIA must verify");
+    assert_eq!(
+        engine.verify_stateless(CanaryKind::ApiKey, api_key, DEFAULT_HTTP_API_KEY_SCOPE),
+        Some(aws_m.canary_id)
+    );
+    assert_eq!(
+        engine.verify_stateless(CanaryKind::BearerToken, bearer, DEFAULT_HTTP_BEARER_SCOPE),
+        Some(aws_m.canary_id)
+    );
+
+    // 4. Unknown path -> 404 ES JSON
+    let nf_resp = http_request(addr, "GET /unknown-index HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert!(nf_resp.starts_with("HTTP/1.1 404 Not Found\r\n"));
+    assert!(nf_resp.contains("index_not_found_exception"));
+
+    let audits = store.list_audit_events_async(32).await.expect("audits");
+    assert!(audits.iter().any(|a| a.reason == "decoy_service:elasticsearch:root"));
+    assert!(audits.iter().any(|a| a.reason == "decoy_service:elasticsearch:_cat_indices"));
+    assert!(audits.iter().any(|a| a.reason == "decoy_service:elasticsearch:_search"));
+
+    let _ = h.tx.send(true);
+    h.handle.await.expect("shutdown join");
+}
+
+#[tokio::test]
+async fn test_allowlist_never_banned_and_cross_ip_kill_chain_correlation() {
+    // Part A: Allowlisted loopback IP receives audit-only, NEVER banned or enqueued.
+    let mut allow_cfg = base_decoy_config(true, false, true);
+    allow_cfg.allowlist_cidrs = vec!["127.0.0.0/8".parse().expect("cidr")];
+    let h1 = spawn_test_server(allow_cfg);
+    let (store1, ban1, engine1, redis1, elastic1) =
+        (h1.store, h1.ban_table, h1.engine, h1.redis_addr, h1.elastic_addr);
+
+    // Harvest Redis AKIA and Elasticsearch BearerToken from allowlisted IP 127.0.0.1.
+    let mut r_stream = TcpStream::connect(redis1.expect("redis")).await.expect("connect");
+    let (rh, mut wh) = r_stream.split();
+    let mut reader = BufReader::new(rh);
+    wh.write_all(b"GET aws:credentials\r\nQUIT\r\n").await.expect("write");
+    let aws_body = read_resp_bulk(&mut reader).await;
+    let aws_json: Value = serde_json::from_str(&aws_body).expect("aws json");
+    let stolen_akia = aws_json["aws_access_key_id"].as_str().expect("akia").to_owned();
+    drop(r_stream);
+
+    let es_resp = http_request(
+        elastic1.expect("elastic"),
+        "GET /_search HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    let (_, es_body) = es_resp.split_once("\r\n\r\n").expect("split");
+    let es_json: Value = serde_json::from_str(es_body).expect("es json");
+    let stolen_bearer = es_json["hits"]["hits"][2]["_source"]["bearer_token"]
+        .as_str()
+        .expect("bearer")
+        .to_owned();
+
+    // Give server a brief moment to complete final QUIT flush/write if needed.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    let local_actor = ActorKey::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(
+        ban1.check(&local_actor, None, now_ms()),
+        BanVerdict::Allow,
+        "allowlisted IP must NEVER be banned"
+    );
+    let pending = store1.claim_pending_outbox_async(now_ms() + 1000, 16).await.expect("outbox");
+    assert!(pending.is_empty(), "allowlisted IP must NEVER enqueue outbox enforcement");
+
+    // Part B: Cross-IP Kill-Chain Correlation — replay stolen Redis AKIA and ES BearerToken from IP2.
+    let sigv4 = format!("AWS4-HMAC-SHA256 Credential={stolen_akia}/20261220/us-east-1/s3/aws4_request");
+    let redis_replay = engine1
+        .scan_http_headers_and_uri_iter("/api/export", None, [("authorization", sigv4.as_str())])
+        .expect("replayed Redis AKIA must trip CanaryEngine");
+
+    let bearer_hdr = format!("Bearer {stolen_bearer}");
+    let elastic_replay = engine1
+        .scan_http_headers_and_uri_iter("/api/admin", None, [("authorization", bearer_hdr.as_str())])
+        .expect("replayed ES BearerToken must trip CanaryEngine");
+
+    let mut records = store1.list_audit_events_async(64).await.expect("audits");
+    let attacker_ip_2 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77));
+    records.push(AuditRecord {
+        timestamp_ms: now_ms() + 500,
+        actor: ActorKey::Ip(attacker_ip_2),
+        actor_class: ActorClass::HumanAttacker,
+        containment: ContainmentState::Blocked,
+        offense_count: 1,
+        canary_id: Some(redis_replay.canary_id),
+        canary_kind: Some(redis_replay.kind),
+        action: None,
+        decision: "deny_blocked".to_owned(),
+        shadow_mode: false,
+        reason: "hard_canary_tripped".to_owned(),
+    });
+    records.push(AuditRecord {
+        timestamp_ms: now_ms() + 600,
+        actor: ActorKey::Ip(attacker_ip_2),
+        actor_class: ActorClass::HumanAttacker,
+        containment: ContainmentState::Blocked,
+        offense_count: 2,
+        canary_id: Some(elastic_replay.canary_id),
+        canary_kind: Some(elastic_replay.kind),
+        action: None,
+        decision: "deny_blocked".to_owned(),
+        shadow_mode: false,
+        reason: "hard_canary_tripped".to_owned(),
+    });
+
+    let campaigns = correlate_audit_records(&records);
+    assert_eq!(campaigns.len(), 1, "expected 1 cross-IP campaign: {campaigns:?}");
+    let camp = &campaigns[0];
+    assert_eq!(camp.severity, "critical");
+    assert!(camp.actor_ips.contains(&"127.0.0.1".to_owned()));
+    assert!(camp.actor_ips.contains(&"203.0.113.77".to_owned()));
+    assert!(camp.layers.contains(&KillChainLayer::DecoyService));
+    assert!(camp.layers.contains(&KillChainLayer::HttpCanary));
+    assert_eq!(camp.linked_canary_ids.len(), 2);
+
+    let _ = h1.tx.send(true);
+    h1.handle.await.expect("shutdown join");
+}
+
+#[tokio::test]
+async fn test_fail_closed_bind_and_shadow_mode_audit_only() {
+    // 1. Fail-closed bind on an already occupied port.
+    let occupied = StdTcpListener::bind("127.0.0.1:0").expect("occupy port");
+    let occupied_addr = occupied.local_addr().expect("addr");
+    let mut conflict_cfg = base_decoy_config(true, false, false);
+    conflict_cfg.decoy_services.redis_listen_addr = Some(occupied_addr.to_string());
+    let res = HaldirDecoyServer::bind(
+        conflict_cfg,
+        DecoyDeps {
+            ban_table: Arc::new(BanTable::new(Vec::new())),
+            canary_engine: Arc::new(CanaryEngine::new(test_keyring(), Vec::new())),
+            store: None,
+            node_secret: [0x11u8; 32],
+        },
+    );
+    assert!(matches!(res, Err(DecoyError::Bind { service: "redis", .. })));
+    drop(occupied);
+
+    // 2. Shadow mode records audit events without banning.
+    let mut shadow_cfg = base_decoy_config(true, false, false);
+    shadow_cfg.shadow_mode = true;
+    let h = spawn_test_server(shadow_cfg);
+    let mut stream = TcpStream::connect(h.redis_addr.expect("redis")).await.expect("connect");
+    stream.write_all(b"PING\r\nQUIT\r\n").await.expect("write");
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf).await;
+
+    let actor = ActorKey::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(h.ban_table.check(&actor, None, now_ms()), BanVerdict::Allow);
+    let pending = h.store.claim_pending_outbox_async(now_ms() + 1000, 16).await.expect("outbox");
+    assert!(pending.is_empty());
+    let audits = h.store.list_audit_events_async(16).await.expect("audits");
+    assert!(!audits.is_empty());
+    assert!(audits.iter().all(|a| a.shadow_mode && a.decision == "decoy_service"));
+
+    let _ = h.tx.send(true);
+    h.handle.await.expect("shutdown join");
+}
+
+fn parse_mysql_handshake_conn_and_scramble(hs: &[u8]) -> (u32, [u8; 20]) {
+    assert_eq!(hs[0], 0x0a, "expected MySQL protocol v10");
+    let nul_pos = hs[1..].iter().position(|&b| b == 0).expect("version NUL") + 1;
+    let conn_id_start = nul_pos + 1;
+    let conn_id = u32::from_le_bytes(
+        hs[conn_id_start..conn_id_start + 4].try_into().expect("conn_id bytes"),
+    );
+    let part1_start = conn_id_start + 4;
+    // part1(8) + filler(1) + cap_low(2) + charset(1) + status(2) + cap_high(2) + auth_len(1) + reserved(10) = 27
+    let part2_start = part1_start + 27;
+    let mut scramble = [0u8; 20];
+    scramble[..8].copy_from_slice(&hs[part1_start..part1_start + 8]);
+    scramble[8..20].copy_from_slice(&hs[part2_start..part2_start + 12]);
+    (conn_id, scramble)
+}
+
+#[tokio::test]
+async fn test_mysql_per_connection_handshake_and_elastic_per_node_identity() {
+    // 1. Two MySQL connections on the same node get distinct connection_id and 20-byte ASCII scrambles.
+    let h_mysql = spawn_test_server_with_secret(base_decoy_config(false, true, false), [0xA1; 32]);
+    let mysql_addr = h_mysql.mysql_addr.expect("mysql addr");
+
+    let mut s1 = TcpStream::connect(mysql_addr).await.expect("mysql conn 1");
+    let (seq1, hs1) = read_mysql_pkt(&mut s1).await;
+    assert_eq!(seq1, 0);
+    let (cid1, sc1) = parse_mysql_handshake_conn_and_scramble(&hs1);
+    drop(s1);
+
+    let mut s2 = TcpStream::connect(mysql_addr).await.expect("mysql conn 2");
+    let (seq2, hs2) = read_mysql_pkt(&mut s2).await;
+    assert_eq!(seq2, 0);
+    let (cid2, sc2) = parse_mysql_handshake_conn_and_scramble(&hs2);
+    drop(s2);
+
+    assert_ne!(cid1, cid2, "MySQL connection_id must vary per connection");
+    assert_eq!(cid2, cid1.wrapping_add(1));
+    assert_ne!(cid1, 42);
+    assert_ne!(sc1, sc2, "MySQL auth scramble must vary per connection");
+    assert_ne!(&sc1, b"7k9m2p4qr8t3v6x1z4b9");
+    assert_ne!(&sc2, b"7k9m2p4qr8t3v6x1z4b9");
+    assert!(sc1.iter().all(|&b| (0x21..=0x7e).contains(&b)));
+    assert!(sc2.iter().all(|&b| (0x21..=0x7e).contains(&b)));
+
+    let _ = h_mysql.tx.send(true);
+    h_mysql.handle.await.expect("mysql shutdown");
+
+    // 2. Two Elasticsearch nodes with different node_secret derive distinct cluster_uuid values.
+    let h_es1 = spawn_test_server_with_secret(base_decoy_config(false, false, true), [0x11; 32]);
+    let h_es2 = spawn_test_server_with_secret(base_decoy_config(false, false, true), [0x22; 32]);
+    let es1_addr = h_es1.elastic_addr.expect("es1 addr");
+    let es2_addr = h_es2.elastic_addr.expect("es2 addr");
+
+    let parse_root = |resp: &str| -> Value {
+        let (_, body) = resp.split_once("\r\n\r\n").expect("split http");
+        serde_json::from_str(body).expect("json body")
+    };
+    let r1a = parse_root(&http_request(es1_addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await);
+    let r1b = parse_root(&http_request(es1_addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await);
+    let r2 = parse_root(&http_request(es2_addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await);
+
+    let uuid1a = r1a["cluster_uuid"].as_str().expect("uuid1a");
+    let uuid1b = r1b["cluster_uuid"].as_str().expect("uuid1b");
+    let uuid2 = r2["cluster_uuid"].as_str().expect("uuid2");
+    assert_eq!(uuid1a, uuid1b, "same node_secret must produce deterministic cluster_uuid");
+    assert_ne!(uuid1a, uuid2, "different node_secret must produce distinct cluster_uuid");
+    for uuid in [uuid1a, uuid2] {
+        assert_eq!(uuid.len(), 20);
+        assert!(uuid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_ne!(uuid, "9f2a8c1e7b4d40a39e1c");
+    }
+    let valid_names = ["es-data-01", "es-data-02", "es-data-03", "es-data-04"];
+    assert!(valid_names.contains(&r1a["name"].as_str().expect("name1")));
+    assert!(valid_names.contains(&r2["name"].as_str().expect("name2")));
+
+    let _ = h_es1.tx.send(true);
+    let _ = h_es2.tx.send(true);
+    h_es1.handle.await.expect("es1 shutdown");
+    h_es2.handle.await.expect("es2 shutdown");
+}

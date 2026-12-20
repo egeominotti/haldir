@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use axum::Router;
 use axum::extract::{Extension, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, Version};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use haldir_core::{
@@ -18,11 +18,11 @@ use crate::context::{
     extract_all_credential_hashes, resolve_request_context, scan_headers_iter,
     split_uri_path_query,
 };
-use crate::discovery_bait::HEADER_API_SCHEMA_REF;
 use crate::http_guards::{bad_request_close_response, has_malicious_hop_by_hop_connection};
 use crate::persist::{evaluate_and_apply, now_unix_ms};
 use crate::proxy_headers::{has_proxied_check_marker, select_check_raw_uri};
-use crate::state::{CachedWebBait, HttpState, PeerInfo};
+use crate::state::{HttpConfigSnapshot, HttpState, PeerInfo};
+use crate::stealth_bait::{attach_stealth_headers, mint_polymorphic_bait};
 use crate::waf_bridge::{detect_exploit_in_headers, exploit_trap_canary_match};
 
 pub(crate) const HEADER_DECISION: &str = "x-haldir-decision";
@@ -64,6 +64,7 @@ async fn handle_forward_auth_check(
     State(state): State<HttpState>,
     peer_ext: Option<Extension<PeerInfo>>,
     method: Method,
+    version: Version,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
@@ -73,7 +74,7 @@ async fn handle_forward_auth_check(
             tcp_peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             proxy_v2_ip: None,
         });
-    match evaluate_check(&state, peer, &method, &uri, &headers) {
+    match evaluate_check(&state, peer, &method, &uri, &headers, version == Version::HTTP_10) {
         Ok(resp) => resp,
         Err(reason) => {
             metrics::counter!("haldir_inline_fail_open_total").increment(1);
@@ -89,6 +90,7 @@ fn evaluate_check(
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
+    is_http10: bool,
 ) -> Result<Response, &'static str> {
     if has_malicious_hop_by_hop_connection(headers) {
         return Ok(bad_request_close_response("invalid connection header"));
@@ -179,6 +181,12 @@ fn evaluate_check(
         ));
     }
 
+    if let Some(resp) = crate::zero_rule_waf::maybe_handle_check_waf(
+        state, &ctx, method.as_str(), raw_path, query, headers, is_http10, tarpit_status,
+    ) {
+        return Ok(resp);
+    }
+
     if path_invalid {
         metrics::counter!("haldir_inline_fail_open_total").increment(1);
         warn!(reason = "invalid_path", "forward_auth check failed open after clean scan");
@@ -186,8 +194,7 @@ fn evaluate_check(
 
     metrics::counter!("haldir_check_decisions_total", "decision" => "allow").increment(1);
     Ok(allow_response_with_bait(
-        &snap.cached_web_bait,
-        inject_web_canaries && !allowlisted,
+        &state.node_secret, &snap, canonical.as_ref(), now_ms, inject_web_canaries && !allowlisted,
     ))
 }
 
@@ -237,12 +244,22 @@ fn parse_tarpit_status(query: Option<&str>) -> StatusCode {
     StatusCode::FORBIDDEN
 }
 
-fn allow_response_with_bait(bait: &CachedWebBait, attach_bait: bool) -> Response {
+fn allow_response_with_bait(
+    node_secret: &[u8; 32],
+    snap: &HttpConfigSnapshot,
+    path: &str,
+    now_ms: u64,
+    attach_bait: bool,
+) -> Response {
     let mut resp = allow_response();
-    if attach_bait
-        && let Some(hv) = &bait.schema_ref_header
-    {
-        resp.headers_mut().insert(HEADER_API_SCHEMA_REF, hv.clone());
+    if attach_bait {
+        let bait =
+            mint_polymorphic_bait(node_secret, &snap.canary_engine, &snap.policy.http, path, now_ms);
+        attach_stealth_headers(
+            resp.headers_mut(),
+            bait.link_header_value.as_ref(),
+            bait.request_id_header_value.as_ref(),
+        );
     }
     resp
 }

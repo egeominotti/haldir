@@ -1,3 +1,4 @@
+use haldir_core::CoordinatedCampaign;
 use haldir_storage::StoreCounts;
 use serde::Serialize;
 
@@ -21,11 +22,23 @@ pub struct MetricsSnapshot {
     pub waf_other: u64,
     pub waf_action_tarpit: u64,
     pub waf_action_drop: u64,
+    pub waf_detections: u64,
+    pub waf_sqli: u64,
+    pub waf_xss: u64,
+    pub waf_shell: u64,
+    pub waf_proto: u64,
+    pub waf_rate: u64,
+    pub internal_api_decoys: u64,
+    pub decoy_service_events: u64,
+    pub decoy_redis: u64,
+    pub decoy_mysql: u64,
+    pub decoy_elastic: u64,
     pub exploit_traps: u64,
     pub ingest_canary_trips: u64,
     pub ingest_auth_failed: u64,
     pub persist_dropped: u64,
     pub ssh_tarpit_sessions: u64,
+    pub ssh_lateral_movement: u64,
     pub ssh_tarpit_shed: u64,
     pub ssh_connections_shed: u64,
     pub ssh_sessions_shed: u64,
@@ -44,6 +57,7 @@ pub struct MetricsSnapshot {
     pub enforcer_crowdsec_ok: u64,
     pub enforcer_alert_ok: u64,
     pub outbox_dead_letter_metric: u64,
+    pub landlock_enforced: Option<f64>,
     pub exploit_by_kind: Vec<(String, u64)>,
 }
 
@@ -74,6 +88,7 @@ pub struct StoreSnapshot {
     pub counts: StoreCounts,
     pub active_enforcements: usize,
     pub recent_events: Vec<String>,
+    pub coordinated_campaigns: Vec<CoordinatedCampaign>,
 }
 
 /// Extended store payload used by the interactive `ratatui` dashboard.
@@ -82,6 +97,7 @@ pub struct StoreView {
     pub summary: StoreSnapshot,
     pub ban_rows: Vec<BanRow>,
     pub event_rows: Vec<EventRow>,
+    pub coordinated_campaigns: Vec<CoordinatedCampaign>,
 }
 
 /// Progress telemetry for the self-contained deterministic zero-LLM maze demo.

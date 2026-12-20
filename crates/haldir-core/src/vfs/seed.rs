@@ -1,5 +1,10 @@
 use std::collections::BTreeMap;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+
+use crate::tarpit::PassiveOnlySanitizer;
+
 use super::overlay::BaseEntry;
 
 pub(super) fn build_ubuntu_base(
@@ -14,8 +19,10 @@ pub(super) fn build_ubuntu_base(
         "/var/log",
         "/home",
         "/home/deploy",
+        "/home/deploy/.ssh",
         "/srv",
         "/srv/app",
+        "/srv/app/config",
         "/tmp",
         "/root",
         "/usr",
@@ -28,6 +35,18 @@ pub(super) fn build_ubuntu_base(
     base.insert(
         "/etc/hostname".to_owned(),
         BaseEntry::File("prod-app-01\n".to_owned()),
+    );
+    base.insert(
+        "/etc/hosts".to_owned(),
+        BaseEntry::File(
+            "127.0.0.1 localhost\n\
+10.240.0.8 prod-app-01.internal prod-app-01\n\
+10.240.0.12 prod-db-01.internal prod-db-01\n\
+10.240.0.15 vault-01.internal vault\n\
+10.240.0.21 k8s-ctrl-01.internal k8s-ctrl-01\n\
+10.240.0.30 redis-prod-01.internal redis-prod-01\n"
+                .to_owned(),
+        ),
     );
     base.insert(
         "/etc/os-release".to_owned(),
@@ -72,6 +91,41 @@ alias la='ls -A'\n"
         ),
     );
     base.insert(
+        "/home/deploy/.ssh/config".to_owned(),
+        BaseEntry::File(
+            "Host prod-db-01\n\
+    HostName 10.240.0.12\n\
+    User dbadmin\n\
+    IdentityFile /home/deploy/.ssh/deploy_prod.key\n\n\
+Host vault-01\n\
+    HostName 10.240.0.15\n\
+    User ops\n\
+    IdentityFile /home/deploy/.ssh/deploy_prod.key\n\n\
+Host k8s-ctrl-01\n\
+    HostName 10.240.0.21\n\
+    User k8sadmin\n\
+    IdentityFile /home/deploy/.ssh/deploy_prod.key\n"
+                .to_owned(),
+        ),
+    );
+    base.insert(
+        "/home/deploy/.ssh/deploy_prod.key".to_owned(),
+        BaseEntry::File(build_deploy_openssh_key(semantic_readme_nonce)),
+    );
+    base.insert(
+        "/srv/app/config/database.yml".to_owned(),
+        BaseEntry::File(format!(
+            "production:\n\
+  adapter: postgresql\n\
+  host: prod-db-01.internal\n\
+  port: 5432\n\
+  database: billing_prod\n\
+  username: billing_ro\n\
+  password: {canary_env_secret}\n\
+  redis_url: redis://:{semantic_readme_nonce}@redis-prod-01.internal:6379/0\n"
+        )),
+    );
+    base.insert(
         "/srv/app/.env".to_owned(),
         BaseEntry::File(format!(
             "APP_ENV=production\n\
@@ -92,4 +146,80 @@ Check service status with `systemctl status app` and inspect logs in `/var/log/a
     );
 
     base
+}
+
+fn push_ssh_string(buf: &mut Vec<u8>, data: &[u8]) {
+    let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(data);
+}
+
+fn build_deploy_openssh_key(nonce: &str) -> String {
+    const KEY_TYPE: &[u8] = b"ssh-ed25519";
+    const COMMENT: &[u8] = b"deploy@prod-app-01";
+
+    for attempt in 0u8..16 {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"openssh-ed25519-deploy-key-v1\0");
+        hasher.update(&[attempt]);
+        hasher.update(nonce.as_bytes());
+        let mut material = [0u8; 68];
+        hasher.finalize_xof().fill(&mut material);
+        let checkint = &material[0..4];
+        let pubkey = &material[4..36];
+        let seed = &material[36..68];
+
+        let mut pub_blob = Vec::with_capacity(51);
+        push_ssh_string(&mut pub_blob, KEY_TYPE);
+        push_ssh_string(&mut pub_blob, pubkey);
+
+        let mut priv_block = Vec::with_capacity(152);
+        priv_block.extend_from_slice(checkint);
+        priv_block.extend_from_slice(checkint);
+        push_ssh_string(&mut priv_block, KEY_TYPE);
+        push_ssh_string(&mut priv_block, pubkey);
+        let mut sk64 = [0u8; 64];
+        sk64[..32].copy_from_slice(seed);
+        sk64[32..].copy_from_slice(pubkey);
+        push_ssh_string(&mut priv_block, &sk64);
+        push_ssh_string(&mut priv_block, COMMENT);
+        let pad_len = (8 - (priv_block.len() % 8)) % 8;
+        for pad in 1..=pad_len {
+            priv_block.push(pad as u8);
+        }
+
+        let mut raw = Vec::with_capacity(256);
+        raw.extend_from_slice(b"openssh-key-v1\0");
+        push_ssh_string(&mut raw, b"none");
+        push_ssh_string(&mut raw, b"none");
+        push_ssh_string(&mut raw, b"");
+        raw.extend_from_slice(&1u32.to_be_bytes());
+        push_ssh_string(&mut raw, &pub_blob);
+        push_ssh_string(&mut raw, &priv_block);
+
+        if raw.windows(6).any(|w| w.eq_ignore_ascii_case(b"haldir"))
+            || raw.windows(5).any(|w| w.eq_ignore_ascii_case(b"decoy"))
+        {
+            continue;
+        }
+        let b64 = BASE64_STANDARD.encode(&raw);
+        let mut pem = String::with_capacity(b64.len() + 80);
+        pem.push_str("-----BEGIN OPENSSH PRIVATE KEY-----\n");
+        for chunk in b64.as_bytes().chunks(70) {
+            if let Ok(line) = std::str::from_utf8(chunk) {
+                pem.push_str(line);
+                pem.push('\n');
+            }
+        }
+        pem.push_str("-----END OPENSSH PRIVATE KEY-----\n");
+
+        let lower = pem.to_ascii_lowercase();
+        if !lower.contains("haldir")
+            && !lower.contains("decoy")
+            && PassiveOnlySanitizer::sanitize(&pem, "").is_ok()
+        {
+            return pem;
+        }
+    }
+    String::from("-----BEGIN OPENSSH PRIVATE KEY-----\n-----END OPENSSH PRIVATE KEY-----\n")
 }

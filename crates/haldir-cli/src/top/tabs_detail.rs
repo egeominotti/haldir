@@ -15,7 +15,7 @@ pub(crate) fn render_traps(frame: &mut Frame<'_>, area: Rect, state: &TuiState) 
         Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)]).split(area)
     };
     let left_rows =
-        Layout::vertical([Constraint::Min(9), Constraint::Length(6), Constraint::Length(5)])
+        Layout::vertical([Constraint::Min(11), Constraint::Length(7), Constraint::Length(5)])
             .split(cols[0]);
     render_trap_surfaces(frame, left_rows[0], state);
     render_waf_bridge_breakdown(frame, left_rows[1], state);
@@ -28,13 +28,16 @@ fn render_trap_surfaces(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let route_env_note = state.store.as_ref().map_or(0, |s| s.counts.canary_trips);
     let html_trips = state.html_comment_trips();
     let tet_ingest = m.tetragon_trips.saturating_add(m.ingest_canary_trips);
-    let surfaces: [(&str, u64, Color); 8] = [
+    let surfaces: [(&str, u64, Color); 11] = [
         ("HTML Comment", html_trips, BRAND),
         ("Route / Env", route_env_note, BRAND),
+        ("Zero-Rule WAF", m.waf_detections, if m.waf_detections > 0 { CRIT } else { BRAND }),
+        ("Internal APIs", m.internal_api_decoys, if m.internal_api_decoys > 0 { WARN } else { BRAND }),
+        ("Decoy TCP", m.decoy_service_events, if m.decoy_service_events > 0 { WARN } else { BRAND }),
+        ("WAF Bridge", m.waf_bridge_alerts, if m.waf_bridge_alerts > 0 { CRIT } else { BRAND }),
+        ("Exploit Traps", m.exploit_traps, if m.exploit_traps > 0 { CRIT } else { BRAND }),
         ("MCP Bait", m.mcp_bait_trips, BRAND),
         ("VLM Optical SVG", m.vlm_trap_trips, BRAND),
-        ("Exploit Traps", m.exploit_traps, if m.exploit_traps > 0 { CRIT } else { BRAND }),
-        ("WAF Bridge", m.waf_bridge_alerts, if m.waf_bridge_alerts > 0 { CRIT } else { BRAND }),
         ("PQ-SSH Tarpit", m.ssh_tarpit_sessions, BRAND),
         ("Tetragon/Ingest", tet_ingest, if tet_ingest > 0 { WARN } else { BRAND }),
     ];
@@ -43,7 +46,7 @@ fn render_trap_surfaces(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let row_h = if inner.height >= 16 { 2 } else { 1 };
+    let row_h = if inner.height >= 22 { 2 } else { 1 };
     let mut constraints: Vec<Constraint> =
         surfaces.iter().map(|_| Constraint::Length(row_h)).collect();
     constraints.push(Constraint::Min(0));
@@ -82,39 +85,34 @@ fn render_trap_surfaces(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 fn render_waf_bridge_breakdown(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let m = &state.metrics;
     let drop_col = if m.waf_action_drop > 0 { CRIT } else { SUBTLE };
-    let total_col = if m.waf_bridge_alerts > 0 { CRIT } else { BRAND };
+    let zwaf_col = if m.waf_detections > 0 { CRIT } else { BRAND };
+    let bridge_col = if m.waf_bridge_alerts > 0 { CRIT } else { BRAND };
+    let b = |c| Style::default().fg(c).add_modifier(Modifier::BOLD);
+    let s = Style::default().fg(SUBTLE);
     let lines = vec![
         Line::from(vec![
-            Span::styled("  Coraza: ", Style::default().fg(SUBTLE)),
-            Span::styled(format!("{:<6}", m.waf_coraza), Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
-            Span::styled("  ModSecurity: ", Style::default().fg(SUBTLE)),
-            Span::styled(m.waf_modsecurity.to_string(), Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
+            Span::styled("  Zero-Rule: ", s),
+            Span::styled(format!("SQLi:{} XSS:{} Shell:{} Proto:{} Rate:{}", m.waf_sqli, m.waf_xss, m.waf_shell, m.waf_proto, m.waf_rate), b(zwaf_col)),
         ]),
         Line::from(vec![
-            Span::styled("  Cloudflare: ", Style::default().fg(SUBTLE)),
-            Span::styled(format!("{:<4}", m.waf_cloudflare), Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
-            Span::styled("  Other: ", Style::default().fg(SUBTLE)),
-            Span::styled(m.waf_other.to_string(), Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
+            Span::styled("  Coraza: ", s), Span::styled(format!("{:<6}", m.waf_coraza), b(BRAND)),
+            Span::styled("  ModSecurity: ", s), Span::styled(m.waf_modsecurity.to_string(), b(BRAND)),
+        ]),
+        Line::from(vec![
+            Span::styled("  Cloudflare: ", s), Span::styled(format!("{:<4}", m.waf_cloudflare), b(BRAND)),
+            Span::styled("  Other: ", s), Span::styled(m.waf_other.to_string(), b(BRAND)),
         ]),
         Line::from(vec![
             Span::styled("  Actions -> ", Style::default().fg(MUTED)),
-            Span::styled("Tarpit: ", Style::default().fg(SUBTLE)),
-            Span::styled(format!("{:<6}", m.waf_action_tarpit), Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
-            Span::styled("  Drop: ", Style::default().fg(SUBTLE)),
-            Span::styled(m.waf_action_drop.to_string(), Style::default().fg(drop_col).add_modifier(Modifier::BOLD)),
+            Span::styled("Tarpit: ", s), Span::styled(format!("{:<6}", m.waf_action_tarpit), b(BRAND)),
+            Span::styled("  Drop: ", s), Span::styled(m.waf_action_drop.to_string(), b(drop_col)),
         ]),
         Line::from(vec![
-            Span::styled("  Total WAF Bridge Alerts: ", Style::default().fg(SUBTLE)),
-            Span::styled(
-                m.waf_bridge_alerts.to_string(),
-                Style::default().fg(total_col).add_modifier(Modifier::BOLD),
-            ),
+            Span::styled("  Totals -> Zero-Rule: ", s), Span::styled(format!("{:<5}", m.waf_detections), b(zwaf_col)),
+            Span::styled(" WAF Bridge: ", s), Span::styled(m.waf_bridge_alerts.to_string(), b(bridge_col)),
         ]),
     ];
-    frame.render_widget(
-        Paragraph::new(lines).block(card_block("WAF BRIDGE BREAKDOWN", SUBTLE)),
-        area,
-    );
+    frame.render_widget(Paragraph::new(lines).block(card_block("ZERO-RULE & WAF BRIDGE BREAKDOWN", SUBTLE)), area);
 }
 
 fn render_exploit_breakdown(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
@@ -205,11 +203,25 @@ fn render_canary_and_outbox(frame: &mut Frame<'_>, area: Rect, state: &TuiState)
     ));
     lines.push(stat_line(
         "XDP / CF / CS / Alerts",
-        &format!(
-            "{} / {} / {} / {}",
-            m.enforcer_xdp_ok, m.enforcer_cloudflare_ok, m.enforcer_crowdsec_ok, m.enforcer_alert_ok
-        ),
+        &format!("{} / {} / {} / {}", m.enforcer_xdp_ok, m.enforcer_cloudflare_ok, m.enforcer_crowdsec_ok, m.enforcer_alert_ok),
         if m.enforcer_xdp_ok > 0 { OK } else { BRAND },
+    ));
+    lines.push(section_title("PARALLEL DECEPTION & SANDBOX"));
+    lines.push(stat_line(
+        "Decoy Redis/MySQL/ES",
+        &format!("{} / {} / {}", m.decoy_redis, m.decoy_mysql, m.decoy_elastic),
+        if m.decoy_service_events > 0 { WARN } else { SUBTLE },
+    ));
+    lines.push(stat_line(
+        "SSH Lateral / Campaigns",
+        &format!("{} / {}", m.ssh_lateral_movement, state.campaigns.len()),
+        if m.ssh_lateral_movement > 0 || !state.campaigns.is_empty() { CRIT } else { SUBTLE },
+    ));
+    let landlock_ok = m.landlock_enforced.is_some_and(|v| v > 0.0);
+    lines.push(stat_line(
+        "Kernel Sandbox",
+        if landlock_ok { "Landlock: ENFORCED" } else { "Landlock: host-only" },
+        if landlock_ok { OK } else { SUBTLE },
     ));
     lines.push(section_title("BACKPRESSURE & GUARDS"));
     lines.push(stat_line(

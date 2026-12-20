@@ -148,9 +148,93 @@ else
     pass "no 'ring' dependency or feature enabled in any Cargo.toml"
 fi
 
+# 8. Harness Engineering system-of-record files & feature_list.json schema integrity.
+HARNESS_FILES=(
+    "ARCHITECTURE.md"
+    "AGENTS.md"
+    "CLAUDE.md"
+    "scripts/init.sh"
+    "feature_list.json"
+    "claude-progress.md"
+    "docs/SECURITY.md"
+    "docs/RELIABILITY.md"
+    "docs/QUALITY_SCORE.md"
+    "docs/PLANS.md"
+    "docs/design-docs/index.md"
+    "docs/design-docs/core-beliefs.md"
+    "docs/product-specs/index.md"
+)
+harness_errors=""
+for hf in "${HARNESS_FILES[@]}"; do
+    if [[ ! -f "${hf}" ]]; then
+        harness_errors+="  missing required Harness file: ${hf}"$'\n'
+    fi
+done
+if [[ -f "scripts/init.sh" && ! -x "scripts/init.sh" ]]; then
+    harness_errors+="  scripts/init.sh must be executable (chmod +x scripts/init.sh)"$'\n'
+fi
+if [[ -f "feature_list.json" ]]; then
+    if ! command -v python3 >/dev/null 2>&1; then
+        harness_errors+="  python3 is required to validate feature_list.json"$'\n'
+    else
+        fl_err="$(python3 - "feature_list.json" 2>&1 <<'PY' || true
+import json, sys
+
+path = sys.argv[1]
+try:
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception as exc:
+    print(f"invalid JSON in {path}: {exc}")
+    sys.exit(0)
+
+if not isinstance(data, list) or len(data) == 0:
+    print(f"{path} must be a non-empty JSON array")
+    sys.exit(0)
+
+seen_ids = set()
+errors = []
+for idx, entry in enumerate(data):
+    if not isinstance(entry, dict):
+        errors.append(f"entry[{idx}] must be an object")
+        continue
+    for field in ("id", "category", "description"):
+        val = entry.get(field)
+        if not isinstance(val, str) or not val.strip():
+            errors.append(f"entry[{idx}].{field} must be a non-empty string")
+    fid = entry.get("id")
+    if isinstance(fid, str) and fid.strip():
+        if fid in seen_ids:
+            errors.append(f"duplicate feature id '{fid}'")
+        seen_ids.add(fid)
+    ver = entry.get("verification")
+    if (
+        not isinstance(ver, list)
+        or len(ver) == 0
+        or any(not isinstance(step, str) or not step.strip() for step in ver)
+    ):
+        errors.append(f"entry[{idx}].verification must be a non-empty list of strings")
+    if not isinstance(entry.get("passes"), bool):
+        errors.append(f"entry[{idx}].passes must be a boolean")
+
+if errors:
+    print("; ".join(errors))
+PY
+)"
+        if [[ -n "${fl_err}" ]]; then
+            harness_errors+="  feature_list.json schema error: ${fl_err}"$'\n'
+        fi
+    fi
+fi
+if [[ -n "${harness_errors}" ]]; then
+    fail "Harness Engineering system-of-record check failed:"$'\n'"${harness_errors}"
+else
+    pass "Harness Engineering system-of-record files (${#HARNESS_FILES[@]}) and feature_list.json schema valid"
+fi
+
 if (( FAILURES > 0 )); then
     echo "Agent invariant checks FAILED (${FAILURES} violation group(s))." >&2
     exit 1
 fi
 
-echo "All 7 agent invariant checks PASSED."
+echo "All 8 agent invariant checks PASSED."

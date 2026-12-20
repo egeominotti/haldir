@@ -204,6 +204,7 @@ fn configure_connection(conn: &Connection, busy_timeout_ms: u64) -> Result<(), S
     conn.execute_batch(&format!(
         "PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
+         PRAGMA temp_store = MEMORY;
          PRAGMA busy_timeout = {timeout_ms};"
     ))?;
     Ok(())

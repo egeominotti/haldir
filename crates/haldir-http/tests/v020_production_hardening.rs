@@ -561,7 +561,8 @@ async fn test_health_probes_admin_ops_isolation_hmac_unban_and_check_schema_ref(
         StatusCode::NOT_FOUND
     );
 
-    // 3. GET /_haldir/admin/bait-snippet returns live token + stealth build-ref comment.
+    // 3. GET /_haldir/admin/bait-snippet returns live stealth path, comment, Link & X-Request-Id metadata.
+    let expected_prefix = format!("{}/", haldir_core::derive_stealth_bait_prefix(&NODE_SECRET, None));
     let snippet_resp = client
         .get(format!("http://{admin_addr}/_haldir/admin/bait-snippet"))
         .send()
@@ -571,13 +572,16 @@ async fn test_health_probes_admin_ops_isolation_hmac_unban_and_check_schema_ref(
     let snippet: Value = snippet_resp.json().await.expect("snippet json");
     let audit_path = snippet["audit_path"].as_str().expect("audit_path").to_owned();
     let html_comment = snippet["html_comment"].as_str().expect("html_comment");
-    assert!(audit_path.starts_with("/_internal/audit/"));
-    assert!(html_comment.contains("<!-- build-ref:"));
+    assert!(audit_path.starts_with(&expected_prefix), "bad audit_path: {audit_path}");
+    assert!(!audit_path.contains("/_internal/audit/"));
+    assert!(html_comment.starts_with("<!-- ") && html_comment.contains(&audit_path));
+    assert!(!html_comment.contains("build-ref"));
     assert!(!html_comment.to_ascii_lowercase().contains("haldir"));
-    assert_eq!(snippet["header_name"], "X-Api-Schema-Ref");
-    assert_eq!(snippet["header_value"], audit_path);
+    assert_eq!(snippet["header_name"], "Link");
+    assert_eq!(snippet["header_value"], haldir_core::format_stealth_link_header(&audit_path));
+    assert_eq!(snippet["request_id_header"], "X-Request-Id");
 
-    // 4. /_haldir/check attaches X-Api-Schema-Ref for non-allowlisted clients (omitted for allowlist).
+    // 4. /_haldir/check attaches polymorphic Link + X-Request-Id for non-allowlisted clients (omitted for allowlist).
     let allow_non_listed = client
         .get(format!("http://{check_addr}/_haldir/check"))
         .header("X-Forwarded-For", "198.51.100.80")
@@ -586,10 +590,19 @@ async fn test_health_probes_admin_ops_isolation_hmac_unban_and_check_schema_ref(
         .await
         .expect("check non-allowlisted");
     assert_eq!(allow_non_listed.status(), StatusCode::OK);
-    assert_eq!(
-        allow_non_listed.headers().get("x-api-schema-ref").and_then(|v| v.to_str().ok()),
-        Some(audit_path.as_str())
+    assert!(!allow_non_listed.headers().contains_key("x-api-schema-ref"));
+    assert!(!allow_non_listed.headers().contains_key("x-request-trace"));
+    let check_link = allow_non_listed
+        .headers()
+        .get("link")
+        .and_then(|v| v.to_str().ok())
+        .expect("Link header on /_haldir/check");
+    assert!(
+        check_link.starts_with(&format!("<{expected_prefix}"))
+            && check_link.ends_with(">; rel=\"describedby\""),
+        "unexpected check Link header: {check_link}"
     );
+    assert!(allow_non_listed.headers().contains_key("x-request-id"));
 
     let allow_listed = client
         .get(format!("http://{check_addr}/_haldir/check"))
@@ -599,7 +612,8 @@ async fn test_health_probes_admin_ops_isolation_hmac_unban_and_check_schema_ref(
         .await
         .expect("check allowlisted");
     assert_eq!(allow_listed.status(), StatusCode::OK);
-    assert!(!allow_listed.headers().contains_key("x-api-schema-ref"));
+    assert!(!allow_listed.headers().contains_key("link"));
+    assert!(!allow_listed.headers().contains_key("x-request-id"));
 
     // 5. Trip bait -> visible in /_haldir/admin/bans and persisted in SQLite.
     let trip = client
@@ -790,11 +804,22 @@ async fn test_inline_mode_negotiates_identity_for_gzip_backends_and_synthesizes_
         .send()
         .await
         .expect("inline gzip negotiation");
+    let expected_prefix = format!("{}/", haldir_core::derive_stealth_bait_prefix(&NODE_SECRET, None));
     assert_eq!(resp.status(), StatusCode::OK);
-    assert!(resp.headers().get("x-api-schema-ref").is_some());
+    assert!(!resp.headers().contains_key("x-api-schema-ref"));
+    assert!(resp.headers().contains_key("x-request-id"));
+    assert!(
+        resp.headers()
+            .get("link")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("rel=\"describedby\""))
+    );
     let html = resp.text().await.expect("html body");
     assert!(html.contains("Any Backend App"));
-    assert!(html.contains("<!-- build-ref:"), "missing injected HTML bait: {html}");
+    assert!(
+        html.contains("<!-- ") && html.contains(&expected_prefix),
+        "missing injected stealth HTML bait: {html}"
+    );
 
     // /sitemap.xml returns synthetic XML bait when upstream 404s.
     let sitemap = client
@@ -805,7 +830,7 @@ async fn test_inline_mode_negotiates_identity_for_gzip_backends_and_synthesizes_
         .expect("inline sitemap");
     assert_eq!(sitemap.status(), StatusCode::OK);
     let xml = sitemap.text().await.expect("sitemap body");
-    assert!(xml.contains("<urlset") && xml.contains("/_internal/audit/"), "bad sitemap: {xml}");
+    assert!(xml.contains("<urlset") && xml.contains(&expected_prefix), "bad sitemap: {xml}");
 
     let _ = shut_tx.send(true);
     let _ = up_tx.send(true);

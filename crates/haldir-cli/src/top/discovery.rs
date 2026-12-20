@@ -113,6 +113,7 @@ pub async fn read_store_view(store: &SqliteStore) -> Option<StoreView> {
     let ban_rows: Vec<BanRow> =
         enforcements.iter().rev().map(|cmd| format_ban_row(cmd, now_ms)).collect();
     let mut audits = store.list_audit_events_async(MAX_AUDIT_EVENTS).await.unwrap_or_default();
+    let coordinated_campaigns = haldir_core::correlate_audit_records(&audits);
     audits.reverse();
     let recent_events: Vec<String> = audits
         .iter()
@@ -131,9 +132,15 @@ pub async fn read_store_view(store: &SqliteStore) -> Option<StoreView> {
         })
         .collect();
     Some(StoreView {
-        summary: StoreSnapshot { counts, active_enforcements, recent_events },
+        summary: StoreSnapshot {
+            counts,
+            active_enforcements,
+            recent_events,
+            coordinated_campaigns: coordinated_campaigns.clone(),
+        },
         ban_rows,
         event_rows,
+        coordinated_campaigns,
     })
 }
 

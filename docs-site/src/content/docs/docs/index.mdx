@@ -11,7 +11,7 @@ import InstallPath from '../../../components/diagrams/InstallPath.astro';
 
 ## Quickstart
 
-Install the SHA-256 verified `v0.2.4` static Linux binary (`17–18 MiB` stripped `musl`/`glibc`; `haldir-ebpf.o` XDP ELF bundled in GitHub Releases with `SHA256SUMS` and Sigstore provenance) and launch the interactive TUI demo.
+Install the SHA-256 verified `v0.2.5` static Linux binary (`17–18 MiB` Static PIE `musl` / Full RELRO + PIE `glibc`; `haldir-ebpf.o` XDP ELF and CycloneDX 1.5 SBOM `haldir-sbom.cdx.json` bundled in GitHub Releases with `SHA256SUMS` and Sigstore provenance; pre-Tokio Linux Landlock `ABI::V5` confinement on Linux `>= 5.13`) and launch the interactive TUI demo.
 
 <Tabs>
   <TabItem label="Prebuilt Static (Default)">
@@ -87,7 +87,7 @@ Run deterministic offline installs, Sigstore provenance verification, health dia
 sudo sh install.sh --offline-dir ./bundle --systemd --json
 
 # Pin exact version and verify GitHub Sigstore build provenance via `gh`
-sh install.sh --version v0.2.4 --verify-attestation
+sh install.sh --version v0.2.5 --verify-attestation
 
 # Non-destructive preflight: binary, config, 0600 keys, /sys/fs/bpf XDP, metrics
 sh install.sh --doctor

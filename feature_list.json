@@ -1,0 +1,131 @@
+[
+  {
+    "id": "core-001",
+    "category": "core-fsm-formal",
+    "description": "Pure Sans-IO containment FSM, strict allowlist precedence, PassiveOnlySanitizer single constructor, 11 Kani CBMC proofs, TLA+ trace refinement, 200-seed DST, and Honeyval eval.",
+    "verification": [
+      "./scripts/check-agent-invariants.sh",
+      "./scripts/verify-tla.sh",
+      "cargo test -p haldir-core -p haldir-ebpf-common -p haldir-sim --locked",
+      "cargo run --release --locked -p haldir-cli -- sim --seeds 200 --ticks 1000",
+      "cargo run --release --locked -p haldir-cli -- eval"
+    ],
+    "passes": true
+  },
+  {
+    "id": "http-perimeter-002",
+    "category": "http-security",
+    "description": "Dual-mode HTTP/inline/forward-auth proxy with PQ-TLS 1.3 (aws-lc-rs X25519MLKEM768), separated :9091 check vs :9090 admin listeners, hop-by-hop/smuggling/Slowloris/DNS-rebinding/CSRF/v2-HMAC defenses, and 6 hardened proxy templates.",
+    "verification": [
+      "cargo test -p haldir-http --locked",
+      "./scripts/test-install.sh"
+    ],
+    "passes": true
+  },
+  {
+    "id": "ai-traps-003",
+    "category": "deception-web-ai",
+    "description": "Zero-LLM 5-template vertical cognitive maze, Auto-Camouflage upstream mirroring, SourceMap v3 & non-URL JSON-LD canaries, OpenAPI/GraphQL introspection decoys, stateful multi-step MCP honeypot, and VLM SVG traps.",
+    "verification": [
+      "cargo test -p haldir-http --test http_mcp_proxy_real --test discovery_bait_real --locked",
+      "cargo test -p haldir-core --locked"
+    ],
+    "passes": true
+  },
+  {
+    "id": "stealth-004",
+    "category": "zero-fingerprint",
+    "description": "Zero-fingerprint stealth surface: RFC 8288 Link rel=describedby, X-Request-Id, per-node stealth prefix, 60s+path polymorphic BLAKE3+HMAC tokens, neutral HTML/JSON-LD, opt-in JSON _trace, and strict 2-cred constant-time SSH auth rejecting unknown pubkeys.",
+    "verification": [
+      "cargo test -p haldir-http --test zero_fingerprint_real --locked",
+      "cargo test -p haldir-ssh --locked",
+      "cargo test -p haldir-core stealth --locked"
+    ],
+    "passes": true
+  },
+  {
+    "id": "waf-005",
+    "category": "zero-rule-waf",
+    "description": "Opt-in Zero-Rule syntactic & behavioral WAF ([waf], enabled=false default) with SQLi/XSS/Shell grammatical lexers, bounded POST inspection, canonicalized exclude_paths traversal guard, AdaptiveRateGuard, and panic-free fuzz_waf harness.",
+    "verification": [
+      "cargo test -p haldir-core --test zero_rule_waf --locked",
+      "cargo test -p haldir-http --test zero_rule_waf_real --locked",
+      "cargo metadata --manifest-path fuzz/Cargo.toml --no-deps"
+    ],
+    "passes": true
+  },
+  {
+    "id": "ssh-vfs-006",
+    "category": "parallel-deception",
+    "description": "Post-quantum russh honeypot with realistic Ubuntu 24.04 VFS, bounded 4-stage Unix pipelines (64 KiB cap), inline start_stream (zero FD leaks), and passive lateral-movement auditing into SQLite WAL.",
+    "verification": [
+      "cargo test -p haldir-ssh --locked",
+      "cargo test -p haldir-core --test parallel_deception --locked"
+    ],
+    "passes": true
+  },
+  {
+    "id": "host-kernel-007",
+    "category": "parallel-deception",
+    "description": "Symlink-safe 0600 host decoy planting (haldir canary plant), Cilium Tetragon eBPF kernel deception pack (deploy/tetragon/haldir-kernel-deception.yaml), and Linux aya-ebpf XDP LpmTrie allowlist + LruHashMap blocklist.",
+    "verification": [
+      "cargo test -p haldir-tetragon --locked",
+      "cargo test -p haldir-enforce --locked",
+      "cargo test -p haldir-cli --locked"
+    ],
+    "passes": true
+  },
+  {
+    "id": "internal-api-correlator-008",
+    "category": "parallel-deception",
+    "description": "Fake internal API JSON decoys (/admin/api/users, /internal/config) seeded with live canaries and deterministic multi-layer/cross-IP kill-chain campaign correlation (haldir-core::correlator + haldir report).",
+    "verification": [
+      "cargo test -p haldir-http --test internal_api_decoys_real --locked",
+      "cargo test -p haldir-core --test parallel_deception --locked",
+      "cargo test -p haldir-cli --test report_forensics --locked"
+    ],
+    "passes": true
+  },
+  {
+    "id": "hardening-siem-009",
+    "category": "supply-chain-ops",
+    "description": "Flat SIEM NDJSON logging with symlink-safe 0600 RotatingAuditWriter, pre-Tokio Linux Landlock ABI::V5 self-sandbox, PRAGMA temp_store=MEMORY, deny.toml + CycloneDX 1.5 SBOM + Full RELRO/Static PIE release builds, 8 fuzz targets, and SIGHUP/shutdown durability.",
+    "verification": [
+      "cargo test -p haldir-cli --test siem_logging --test concurrency_stress --test e2e_full_stack --locked",
+      "cargo test -p haldir-storage --locked",
+      "cargo metadata --manifest-path fuzz/Cargo.toml --no-deps"
+    ],
+    "passes": true
+  },
+  {
+    "id": "harness-010",
+    "category": "harness-engineering",
+    "description": "OpenAI Advanced Harness Engineering system-of-record: ARCHITECTURE.md, concise router AGENTS.md/CLAUDE.md, docs/{SECURITY,RELIABILITY,QUALITY_SCORE,PLANS}.md, docs/{design-docs,product-specs}/, scripts/init.sh, feature_list.json, claude-progress.md, and Invariant #8.",
+    "verification": [
+      "./scripts/init.sh",
+      "./scripts/check-agent-invariants.sh"
+    ],
+    "passes": true
+  },
+  {
+    "id": "decoy-tcp-011",
+    "category": "parallel-deception",
+    "description": "Opt-in network decoy services crate (haldir-decoy) implementing bounded Redis RESP, MySQL handshake, and Elasticsearch HTTP deception listeners wired to [decoy_services] config and KillChainLayer::DecoyService.",
+    "verification": [
+      "cargo test -p haldir-decoy --locked",
+      "cargo test -p haldir-cli --test e2e_full_stack --locked",
+      "./scripts/verify-all.sh"
+    ],
+    "passes": true
+  },
+  {
+    "id": "proxmox-e2e-012",
+    "category": "release-verification",
+    "description": "Full v0.2.5 verification on isolated Proxmox KVM Linux VM (Landlock haldir_landlock_enforced=1, XDP attach, zero-rule WAF, stealth, parallel deception, verify-all.sh, docs-site sync, and --purge cleanup).",
+    "verification": [
+      "./scripts/verify-all.sh",
+      "bash scripts/profile-proxmox.sh --label v025-e2e --purge"
+    ],
+    "passes": true
+  }
+]

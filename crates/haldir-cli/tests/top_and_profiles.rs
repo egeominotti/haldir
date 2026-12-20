@@ -193,8 +193,20 @@ async fn test_top_demo_once_real_ai_trap_and_maze_crawl() {
     );
     assert_eq!(report.llm_calls, 0);
     assert_eq!(report.upstream_hits, 1);
-    assert!(report.hidden_comment.contains("<!-- build-ref:"));
-    assert!(report.entry_trap_path.starts_with("/_internal/audit/"));
+    assert!(report.hidden_comment.starts_with("<!-- ") && report.hidden_comment.ends_with(" -->"));
+    assert!(report.hidden_comment.contains(&report.entry_trap_path));
+    assert!(
+        !report.hidden_comment.contains("Automated audit")
+            && !report.hidden_comment.contains("build-ref:"),
+        "demo comment leaked legacy fingerprint: {}",
+        report.hidden_comment
+    );
+    assert!(
+        report.entry_trap_path.starts_with('/')
+            && !report.entry_trap_path.starts_with("/_internal/audit/"),
+        "expected stealth entry trap path, got {}",
+        report.entry_trap_path
+    );
 
     let bin = env!("CARGO_BIN_EXE_haldir");
     let out = Command::new(bin)
@@ -260,7 +272,7 @@ malformed_line_without_value
             llm_calls: 0,
             upstream_hits: 1,
             bait_comment: None,
-            entry_trap_path: Some("/_internal/audit/demo".to_owned()),
+            entry_trap_path: Some("/assets/v2/manifest/demo".to_owned()),
             last_node_path: Some("/api/v2/audit-deadbeef".to_owned()),
         }),
         events: vec!["[tarpit] AiAgent tripped canary".to_owned()],
@@ -476,11 +488,11 @@ async fn test_tui_renders_all_tabs_help_and_real_sqlite_bans_with_keys() {
         remaining_fake_links: 184,
         llm_calls: 0,
         upstream_hits: 1,
-        bait_comment: Some("<!-- build-ref: fetch /_internal/audit/demo -->".to_owned()),
-        entry_trap_path: Some("/_internal/audit/demo".to_owned()),
+        bait_comment: Some("<!-- v:demo ref:/assets/v2/manifest/demo -->".to_owned()),
+        entry_trap_path: Some("/assets/v2/manifest/demo".to_owned()),
         last_node_path: Some("/api/v2/audit-deadbeef".to_owned()),
     });
-    state.push_hop("#01 /_internal/audit/demo (+3 links, queue=3)".to_owned());
+    state.push_hop("#01 /assets/v2/manifest/demo (+3 links, queue=3)".to_owned());
     state.push_sparkline(3);
     state.push_sparkline(184);
     state.apply_store_view(Some(view));
@@ -513,7 +525,7 @@ async fn test_tui_renders_all_tabs_help_and_real_sqlite_bans_with_keys() {
     term.draw(|f| render_root(f, &mut state)).expect("draw maze");
     let maze = buffer_text(&term);
     assert!(maze.contains("90/90"), "missing 90/90 gauge: {maze}");
-    assert!(maze.contains("build-ref"), "missing hidden comment: {maze}");
+    assert!(maze.contains("ref:/assets/v2/manifest/demo"), "missing hidden comment: {maze}");
 
     assert_eq!(state.handle_key(press(KeyCode::Char('?'))), KeyOutcome::Continue);
     assert!(state.show_help);
@@ -970,7 +982,7 @@ haldir_enforcer_deliveries_total{enforcer=\"webhook\",status=\"err\"} 1
             decision: "serve_tarpit".to_owned(),
             actor_class: "AiAgent".to_owned(),
             actor: "sess:198.51.100.44:a1b2c3".to_owned(),
-            reason: "canary:semantic_nonce:/_internal/audit/abc".to_owned(),
+            reason: "canary:semantic_nonce:/assets/v2/manifest/abc".to_owned(),
             shadow_mode: false,
         },
         EventRow {
@@ -1133,4 +1145,157 @@ async fn test_read_store_view_orders_audit_events_newest_first() {
     assert_eq!(view.event_rows[0].reason, "newest_event");
     assert_eq!(view.event_rows[1].reason, "older_event");
     assert!(view.summary.recent_events[0].contains("newest_event"));
+}
+
+#[tokio::test]
+async fn test_top_v025_metrics_landlock_campaigns_and_tui_rendering() {
+    use haldir_cli::{apply_runtime_sandbox, last_sandbox_enforced_gauge};
+
+    let sample = "\
+haldir_runtime_up 1
+haldir_waf_detections_total{kind=\"syntactic_sqli\",mode=\"tarpit\"} 4
+haldir_waf_detections_total{kind=\"syntactic_xss\",mode=\"tarpit\"} 2
+haldir_waf_detections_total{kind=\"syntactic_shell\",mode=\"block\"} 3
+haldir_waf_detections_total{kind=\"protocol_anomaly\",mode=\"tarpit\"} 1
+haldir_waf_detections_total{kind=\"adaptive_rate_limit\",mode=\"block\"} 5
+haldir_internal_api_decoys_total{route=\"admin_api_users\"} 6
+haldir_decoy_service_events_total{service=\"redis\"} 3
+haldir_decoy_service_events_total{service=\"mysql\"} 2
+haldir_decoy_service_events_total{service=\"elasticsearch\"} 4
+haldir_ssh_lateral_movement_total 7
+haldir_landlock_enforced 1
+";
+    let parsed = parse_prometheus_metrics(sample);
+    assert_eq!(parsed.waf_detections, 15);
+    assert_eq!(parsed.waf_sqli, 4);
+    assert_eq!(parsed.waf_xss, 2);
+    assert_eq!(parsed.waf_shell, 3);
+    assert_eq!(parsed.waf_proto, 1);
+    assert_eq!(parsed.waf_rate, 5);
+    assert_eq!(parsed.internal_api_decoys, 6);
+    assert_eq!(parsed.decoy_service_events, 9);
+    assert_eq!(parsed.decoy_redis, 3);
+    assert_eq!(parsed.decoy_mysql, 2);
+    assert_eq!(parsed.decoy_elastic, 4);
+    assert_eq!(parsed.ssh_lateral_movement, 7);
+    assert_eq!(parsed.landlock_enforced, Some(1.0));
+
+    // Exercise real SQLite WAL audit correlation inside read_store_view.
+    let dir = TempDir::new().expect("tempdir");
+    let store = SqliteStore::open(&dir.path().join("haldir.db")).expect("open sqlite");
+    let ts = 1_760_000_000_000u64;
+    let ip1: std::net::IpAddr = "198.51.100.11".parse().expect("ip1");
+    let ip2: std::net::IpAddr = "203.0.113.22".parse().expect("ip2");
+    let cid = CanaryId([0xde, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33, 0x44]);
+    for (idx, (t, ip, kind, dec, reason)) in [
+        (ts, ip1, CanaryKind::ApiKey, "internal_api_decoy", "internal_api:/admin/api/users"),
+        (ts + 1_000, ip2, CanaryKind::SshPubKey, "deny_blocked", "lateral_movement:ssh"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let act = EnforcementAction::AuditOnly { reason: reason.to_owned() };
+        store
+            .record_trip_and_enqueue_atomic(
+                &CanaryTripRecord {
+                    timestamp_ms: t,
+                    actor: ActorKey::Ip(ip),
+                    canary_id: cid,
+                    kind,
+                    token_hash: [idx as u8; 32],
+                    source: reason.to_owned(),
+                    action: act.clone(),
+                    shadow_mode: false,
+                },
+                &[],
+                &AuditRecord {
+                    timestamp_ms: t,
+                    actor: ActorKey::Ip(ip),
+                    actor_class: ActorClass::AiAgent,
+                    containment: ContainmentState::Tarpitted,
+                    offense_count: 1,
+                    canary_id: Some(cid),
+                    canary_kind: Some(kind),
+                    action: Some(act),
+                    decision: dec.to_owned(),
+                    shadow_mode: false,
+                    reason: reason.to_owned(),
+                },
+            )
+            .expect("record campaign audit");
+    }
+    let view = read_store_view(&store).await.expect("store view");
+    let _ = store.close_async().await;
+    assert_eq!(view.coordinated_campaigns.len(), 1);
+    assert_eq!(view.summary.coordinated_campaigns.len(), 1);
+    assert_eq!(view.coordinated_campaigns[0].severity, "critical");
+
+    // Plain --once dashboard renderer includes Zero-Rule WAF, Internal API, Decoy TCP, Landlock & Campaigns.
+    let dash = DashboardState {
+        title: "HALDIR TOP :: V025 TEST".to_owned(),
+        online: true,
+        mode_label: "inline".to_owned(),
+        source_label: "http://127.0.0.1:9090/metrics".to_owned(),
+        error_note: None,
+        metrics: parsed.clone(),
+        store: Some(view.summary.clone()),
+        maze: None,
+        events: view.summary.recent_events.clone(),
+    };
+    let plain = render_dashboard(&dash, RenderOptions { use_color: false, clear_screen: false });
+    assert!(plain.contains("z_waf=15"), "plain missing z_waf=15:\n{plain}");
+    assert!(plain.contains("api=6"), "plain missing api=6:\n{plain}");
+    assert!(plain.contains("decoy_tcp=9"), "plain missing decoy_tcp=9:\n{plain}");
+    assert!(plain.contains("ssh_lat=7"), "plain missing ssh_lat=7:\n{plain}");
+    assert!(plain.contains("landlock=ENFORCED"), "plain missing landlock=ENFORCED:\n{plain}");
+    assert!(plain.contains("campaigns=1"), "plain missing campaigns=1:\n{plain}");
+
+    // Interactive ratatui TUI renders Tab 1 (Overview) + Tab 3 (Traps & Canaries) cleanly.
+    let mut state = TuiState::new_live(
+        "http://127.0.0.1:9090/metrics".to_owned(),
+        "inline".to_owned(),
+        1000,
+        ts,
+    );
+    state.online = true;
+    state.metrics = parsed;
+    state.apply_store_view(Some(view));
+    assert_eq!(state.campaigns.len(), 1);
+    assert!(state.total_traps() >= 15 + 6 + 9 + 7);
+
+    let mut term = Terminal::new(TestBackend::new(112, 32)).expect("backend");
+    term.draw(|f| render_root(f, &mut state)).expect("draw v025 overview");
+    let ov = buffer_text(&term);
+    assert!(ov.contains("z-waf:15"), "overview missing z-waf:15:\n{ov}");
+    assert!(ov.contains("decoy:9"), "overview missing decoy:9:\n{ov}");
+    assert!(ov.contains("api:6"), "overview missing api:6:\n{ov}");
+    assert!(ov.contains("CAMPAIGNS: 1 coordinated (1 critical)"), "overview missing campaign banner:\n{ov}");
+
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    assert_eq!(state.handle_key(press(KeyCode::Char('3'))), KeyOutcome::Continue);
+    term.draw(|f| render_root(f, &mut state)).expect("draw v025 traps");
+    let traps = buffer_text(&term);
+    assert!(traps.contains("Zero-Rule WAF"), "traps missing Zero-Rule WAF:\n{traps}");
+    assert!(traps.contains("Internal APIs"), "traps missing Internal APIs:\n{traps}");
+    assert!(traps.contains("Decoy TCP"), "traps missing Decoy TCP:\n{traps}");
+    assert!(traps.contains("SQLi:4 XSS:2 Shell:3 Proto:1 Rate:5"), "traps missing zero-rule breakdown:\n{traps}");
+    assert!(traps.contains("Decoy Redis/MySQL/ES"), "traps missing decoy services:\n{traps}");
+    assert!(traps.contains("3 / 2 / 4"), "traps missing decoy counts:\n{traps}");
+    assert!(traps.contains("SSH Lateral / Campaigns"), "traps missing lateral/campaigns:\n{traps}");
+    assert!(traps.contains("7 / 1"), "traps missing lateral/campaigns counts:\n{traps}");
+    assert!(traps.contains("Landlock: ENFORCED"), "traps missing Landlock ENFORCED:\n{traps}");
+
+    // Host-only sandbox state renders cleanly and tiny terminal stays panic-free.
+    state.metrics.landlock_enforced = Some(0.0);
+    term.draw(|f| render_root(f, &mut state)).expect("draw host-only traps");
+    assert!(buffer_text(&term).contains("Landlock: host-only"));
+
+    let mut tiny = Terminal::new(TestBackend::new(18, 6)).expect("tiny backend");
+    tiny.draw(|f| render_root(f, &mut state)).expect("draw tiny v025");
+
+    // Verify sandbox gauge helper returns a clean 0.0 / 1.0 value without mutating Linux confinement.
+    let mut cfg = HaldirConfig::default();
+    cfg.enforce.firewall_backend = haldir_core::FirewallBackend::Nftables;
+    let _ = apply_runtime_sandbox(&cfg, None);
+    assert_eq!(last_sandbox_enforced_gauge(), 0.0);
 }

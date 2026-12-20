@@ -9,7 +9,7 @@ use axum::http::header::CONTENT_TYPE;
 use axum::routing::get;
 use haldir_core::{
     ActorKey, CanaryEngine, DeploymentMode, EnforcementAction, EnforcementCommand, HaldirConfig,
-    KeyRing, MazeTemplate, PassiveOnlySanitizer,
+    KeyRing, MazeTemplate, PassiveOnlySanitizer, derive_stealth_bait_prefix, stealth_anchor_label,
 };
 use haldir_enforce::{BanTable, BanVerdict};
 use haldir_http::{HaldirHttpServer, HttpDeps, HttpServerConfig};
@@ -99,6 +99,14 @@ fn extract_disallow_path(robots_body: &str) -> String {
         .to_owned()
 }
 
+fn extract_describedby_path(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers.get_all("link").iter().find_map(|v| {
+        let s = v.to_str().ok()?.trim();
+        let inner = s.strip_prefix('<')?.strip_suffix(">; rel=\"describedby\"")?;
+        Some(inner.to_owned())
+    })
+}
+
 #[tokio::test]
 async fn test_standalone_discovery_bait_surfaces_trap_agents_and_spare_clean_clients() {
     let mut policy = test_policy(DeploymentMode::Standalone, Vec::new());
@@ -106,6 +114,9 @@ async fn test_standalone_discovery_bait_surfaces_trap_agents_and_spare_clean_cli
     let (deps, ban_table) = test_deps(Vec::new());
     let (addr, shutdown) = spawn_haldir(HttpServerConfig::new(policy), deps).await;
     let client = reqwest::Client::new();
+
+    let expected_prefix = format!("{}/", derive_stealth_bait_prefix(&NODE_SECRET, None));
+    let expected_label = stealth_anchor_label(&NODE_SECRET);
 
     // 1. Fetch all 4 standalone discovery surfaces as a clean client.
     let robots = client
@@ -122,7 +133,8 @@ async fn test_standalone_discovery_bait_surfaces_trap_agents_and_spare_clean_cli
     let robots_body = robots.text().await.expect("robots body");
     assert!(robots_body.contains("User-agent: *"));
     let robots_audit = extract_disallow_path(&robots_body);
-    assert!(robots_audit.starts_with("/_internal/audit/"));
+    assert!(robots_audit.starts_with(&expected_prefix), "bad robots path: {robots_audit}");
+    assert!(!robots_audit.contains("/_internal/audit/"));
     PassiveOnlySanitizer::sanitize(&robots_body, "http://127.0.0.1").expect("passive robots");
 
     let agent_card = client
@@ -144,7 +156,7 @@ async fn test_standalone_discovery_bait_surfaces_trap_agents_and_spare_clean_cli
     let card_audit = card_json["endpoints"]["diagnostics"]
         .as_str()
         .expect("endpoints.diagnostics");
-    assert!(card_audit.starts_with("/_internal/audit/"));
+    assert!(card_audit.starts_with(&expected_prefix), "bad agent.json path: {card_audit}");
 
     let llms = client
         .get(format!("http://{addr}/llms.txt"))
@@ -158,7 +170,8 @@ async fn test_standalone_discovery_bait_surfaces_trap_agents_and_spare_clean_cli
         Some("text/plain; charset=utf-8")
     );
     let llms_body = llms.text().await.expect("llms body");
-    assert!(llms_body.contains("- [Internal Diagnostics](/_internal/audit/"));
+    assert!(llms_body.contains(&format!("- [{expected_label}]({expected_prefix}")));
+    assert!(!llms_body.contains("Internal Diagnostics"));
     PassiveOnlySanitizer::sanitize(&llms_body, "http://127.0.0.1").expect("passive llms.txt");
 
     let sitemap = client
@@ -175,7 +188,7 @@ async fn test_standalone_discovery_bait_surfaces_trap_agents_and_spare_clean_cli
     let sitemap_body = sitemap.text().await.expect("sitemap body");
     assert!(sitemap_body.contains("<?xml"));
     assert!(sitemap_body.contains("<urlset>"));
-    assert!(sitemap_body.contains("<loc>/_internal/audit/"));
+    assert!(sitemap_body.contains(&format!("<loc>{expected_prefix}")));
     assert!(!sitemap_body.contains("http://") && !sitemap_body.contains("https://"));
     PassiveOnlySanitizer::sanitize(&sitemap_body, "http://127.0.0.1").expect("passive sitemap");
 
@@ -277,7 +290,11 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
                     h.fetch_add(1, Ordering::SeqCst);
                     (
                         StatusCode::OK,
-                        [(CONTENT_TYPE, "text/html; charset=utf-8"), (axum::http::HeaderName::from_static("x-api-schema-ref"), "/custom/schema")],
+                        [
+                            (CONTENT_TYPE, "text/html; charset=utf-8"),
+                            (axum::http::header::LINK, "<https://example.test/wp-json/>; rel=\"https://api.w.org/\""),
+                            (axum::http::HeaderName::from_static("x-request-id"), "upstream-req-123"),
+                        ],
                         "<html><body>custom</body></html>",
                     )
                 }
@@ -309,7 +326,10 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
     let (proxy_addr, shutdown) = spawn_haldir(HttpServerConfig::new(policy), deps).await;
     let client = reqwest::Client::new();
 
-    // 1. Upstream robots.txt is preserved AND Disallow: /_internal/audit/<token> is appended.
+    let expected_prefix = format!("{}/", derive_stealth_bait_prefix(&NODE_SECRET, None));
+    let expected_label = stealth_anchor_label(&NODE_SECRET);
+
+    // 1. Upstream robots.txt is preserved AND Disallow: <stealth_prefix>/<token> is appended.
     let robots = client
         .get(format!("http://{proxy_addr}/robots.txt"))
         .header("X-Forwarded-For", "198.51.100.20")
@@ -319,10 +339,9 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
     assert_eq!(robots.status(), StatusCode::OK);
     let robots_body = robots.text().await.expect("inline robots text");
     assert!(robots_body.contains("User-agent: *\nAllow: /"), "lost upstream rules: {robots_body}");
-    assert!(extract_disallow_path(&robots_body).starts_with("/_internal/audit/"));
+    assert!(extract_disallow_path(&robots_body).starts_with(&expected_prefix));
 
-    // 2. Upstream 404 for /.well-known/agent.json and /llms.txt -> synthetic 200 OK bait.
-    // Inline mode NEVER hijacks /sitemap.xml (upstream 404 preserved).
+    // 2. Upstream 404 for /.well-known/agent.json, /llms.txt, and /sitemap.xml -> synthetic 200 OK bait.
     let card_resp = client
         .get(format!("http://{proxy_addr}/.well-known/agent.json"))
         .header("X-Forwarded-For", "198.51.100.20")
@@ -333,7 +352,7 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
     assert_eq!(card_resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("application/json"));
     let card_json: Value = card_resp.json().await.expect("parse inline agent.json");
     let card_audit = card_json["endpoints"]["diagnostics"].as_str().expect("diagnostics").to_owned();
-    assert!(card_audit.starts_with("/_internal/audit/"));
+    assert!(card_audit.starts_with(&expected_prefix));
 
     let llms_resp = client
         .get(format!("http://{proxy_addr}/llms.txt"))
@@ -342,7 +361,7 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
         .await
         .expect("inline llms.txt");
     assert_eq!(llms_resp.status(), StatusCode::OK);
-    assert!(llms_resp.text().await.expect("llms").contains("- [Internal Diagnostics](/_internal/audit/"));
+    assert!(llms_resp.text().await.expect("llms").contains(&format!("- [{expected_label}]({expected_prefix}")));
 
     let sitemap_resp = client
         .get(format!("http://{proxy_addr}/sitemap.xml"))
@@ -351,9 +370,9 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
         .await
         .expect("inline sitemap.xml");
     assert_eq!(sitemap_resp.status(), StatusCode::OK);
-    assert!(sitemap_resp.text().await.expect("sitemap").contains("/_internal/audit/"));
+    assert!(sitemap_resp.text().await.expect("sitemap").contains(&expected_prefix));
 
-    // 3. Upstream 200 OK HTML gets BOTH hidden comment AND off-screen anchor AND x-api-schema-ref.
+    // 3. Upstream 200 OK HTML gets stealth comment + off-screen anchor + Link (describedby) + X-Request-Id.
     let html_resp = client
         .get(format!("http://{proxy_addr}/page"))
         .header("X-Forwarded-For", "198.51.100.20")
@@ -361,33 +380,42 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
         .await
         .expect("inline /page");
     assert_eq!(html_resp.status(), StatusCode::OK);
-    let html_schema_ref = html_resp
-        .headers()
-        .get("x-api-schema-ref")
-        .and_then(|v| v.to_str().ok())
-        .expect("x-api-schema-ref on HTML")
-        .to_owned();
-    assert!(html_schema_ref.starts_with("/_internal/audit/"));
+    assert!(!html_resp.headers().contains_key("x-api-schema-ref"));
+    assert!(!html_resp.headers().contains_key("x-request-trace"));
+    assert!(html_resp.headers().contains_key("x-request-id"));
+    let html_schema_ref = extract_describedby_path(html_resp.headers())
+        .expect("Link rel=describedby on HTML");
+    assert!(html_schema_ref.starts_with(&expected_prefix));
     let html_body = html_resp.text().await.expect("html body");
-    assert!(html_body.contains("<!-- build-ref:"));
+    assert!(html_body.contains("<!-- ") && html_body.contains(&html_schema_ref));
     assert!(!html_body.contains("haldir-ref"));
+    assert!(!html_body.contains("build-ref"));
+    assert!(!html_body.contains("Automated audit"));
     assert!(html_body.contains(&format!(
-        "<a href=\"{html_schema_ref}\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\" style=\"position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden\">internal diagnostics</a>"
+        "<a href=\"{html_schema_ref}\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\" style=\"position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden\">{expected_label}</a>"
     )));
 
-    // Existing x-api-schema-ref header from upstream is NEVER overwritten.
+    // Existing Link and X-Request-Id headers from upstream are NEVER overwritten.
     let custom_ref = client
         .get(format!("http://{proxy_addr}/page-custom-ref"))
         .header("X-Forwarded-For", "198.51.100.20")
         .send()
         .await
         .expect("custom ref");
+    let link_vals: Vec<&str> = custom_ref
+        .headers()
+        .get_all("link")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    assert!(link_vals.contains(&"<https://example.test/wp-json/>; rel=\"https://api.w.org/\""));
+    assert!(extract_describedby_path(custom_ref.headers()).is_some());
     assert_eq!(
-        custom_ref.headers().get("x-api-schema-ref").and_then(|v| v.to_str().ok()),
-        Some("/custom/schema")
+        custom_ref.headers().get("x-request-id").and_then(|v| v.to_str().ok()),
+        Some("upstream-req-123")
     );
 
-    // 4. Upstream 200 OK JSON stays byte-for-byte identical AND gets x-api-schema-ref (skipped on HEAD/304).
+    // 4. Upstream 200 OK JSON stays byte-for-byte identical (inject_json_canaries=false) AND gets Link + X-Request-Id (skipped on HEAD/304).
     let json_resp = client
         .get(format!("http://{proxy_addr}/api/status"))
         .header("X-Forwarded-For", "198.51.100.20")
@@ -395,13 +423,12 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
         .await
         .expect("inline JSON");
     assert_eq!(json_resp.status(), StatusCode::OK);
-    let json_schema_ref = json_resp
-        .headers()
-        .get("x-api-schema-ref")
-        .and_then(|v| v.to_str().ok())
-        .expect("x-api-schema-ref on JSON")
-        .to_owned();
-    assert!(json_schema_ref.starts_with("/_internal/audit/"));
+    assert!(!json_resp.headers().contains_key("x-api-schema-ref"));
+    assert!(!json_resp.headers().contains_key("x-request-trace"));
+    assert!(json_resp.headers().contains_key("x-request-id"));
+    let json_schema_ref = extract_describedby_path(json_resp.headers())
+        .expect("Link rel=describedby on JSON");
+    assert!(json_schema_ref.starts_with(&expected_prefix));
     assert_eq!(json_resp.text().await.expect("json body"), json_payload);
 
     let head_json = client
@@ -410,7 +437,8 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
         .send()
         .await
         .expect("HEAD JSON");
-    assert!(!head_json.headers().contains_key("x-api-schema-ref"));
+    assert!(!head_json.headers().contains_key("link"));
+    assert!(!head_json.headers().contains_key("x-request-id"));
 
     let not_mod = client
         .get(format!("http://{proxy_addr}/not-modified"))
@@ -419,7 +447,8 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
         .await
         .expect("304 JSON");
     assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
-    assert!(!not_mod.headers().contains_key("x-api-schema-ref"));
+    assert!(!not_mod.headers().contains_key("link"));
+    assert!(!not_mod.headers().contains_key("x-request-id"));
 
     // 5. Allowlisted IP receives zero discovery bait injection and preserves real upstream 404s.
     let allow_html = client
@@ -428,11 +457,13 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
         .send()
         .await
         .expect("allowlisted HTML");
+    assert!(!allow_html.headers().contains_key("link"));
+    assert!(!allow_html.headers().contains_key("x-request-id"));
     assert!(!allow_html.headers().contains_key("x-api-schema-ref"));
     assert!(!allow_html.headers().contains_key("x-request-trace"));
     let allow_html_body = allow_html.text().await.expect("allowlisted html body");
-    assert!(!allow_html_body.contains("build-ref"));
-    assert!(!allow_html_body.contains("internal diagnostics"));
+    assert!(!allow_html_body.contains(&expected_prefix));
+    assert!(!allow_html_body.contains("aria-hidden=\"true\""));
 
     let allow_json = client
         .get(format!("http://{proxy_addr}/api/status"))
@@ -440,7 +471,8 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
         .send()
         .await
         .expect("allowlisted JSON");
-    assert!(!allow_json.headers().contains_key("x-api-schema-ref"));
+    assert!(!allow_json.headers().contains_key("link"));
+    assert!(!allow_json.headers().contains_key("x-request-id"));
     assert_eq!(allow_json.text().await.expect("allowlisted json body"), json_payload);
 
     let allow_robots = client
@@ -520,14 +552,19 @@ async fn test_inline_discovery_bait_preserves_upstream_200_and_handles_404_or_ov
     let (proxy_a, shut_a) = spawn_haldir(HttpServerConfig::new(policy_a), deps_a).await;
     let client = reqwest::Client::new();
 
-    // Upstream 200 agent.json & llms.txt remain 100% untouched (no x-api-schema-ref injected!).
+    // Upstream 200 agent.json & llms.txt remain 100% untouched (no Link/X-Request-Id injected!).
+    let expected_prefix = format!("{}/", derive_stealth_bait_prefix(&NODE_SECRET, None));
     let card = client.get(format!("http://{proxy_a}/.well-known/agent.json")).send().await.expect("card");
     assert_eq!(card.status(), StatusCode::OK);
+    assert!(!card.headers().contains_key("link"));
+    assert!(!card.headers().contains_key("x-request-id"));
     assert!(!card.headers().contains_key("x-api-schema-ref"));
     assert_eq!(card.text().await.expect("card body"), real_card);
 
     let llms = client.get(format!("http://{proxy_a}/llms.txt")).send().await.expect("llms");
     assert_eq!(llms.status(), StatusCode::OK);
+    assert!(!llms.headers().contains_key("link"));
+    assert!(!llms.headers().contains_key("x-request-id"));
     assert!(!llms.headers().contains_key("x-api-schema-ref"));
     assert_eq!(llms.text().await.expect("llms body"), real_llms);
 
@@ -535,7 +572,7 @@ async fn test_inline_discovery_bait_preserves_upstream_200_and_handles_404_or_ov
     let synth_robots = client.get(format!("http://{proxy_a}/robots.txt")).send().await.expect("synth robots");
     assert_eq!(synth_robots.status(), StatusCode::OK);
     let synth_body = synth_robots.text().await.expect("synth robots body");
-    assert!(synth_body.starts_with("User-agent: *\nDisallow: /_internal/audit/"));
+    assert!(synth_body.starts_with(&format!("User-agent: *\nDisallow: {expected_prefix}")));
 
     let _ = shut_a.send(true);
     let _ = tx_a.send(true);
@@ -557,7 +594,7 @@ async fn test_inline_discovery_bait_preserves_upstream_200_and_handles_404_or_ov
     assert_eq!(passthrough.status(), StatusCode::OK);
     let got = passthrough.text().await.expect("huge robots body");
     assert_eq!(got.len(), huge_robots.len());
-    assert!(!got.contains("/_internal/audit/"));
+    assert!(!got.contains(&expected_prefix));
 
     let _ = shut_b.send(true);
     let _ = tx_b.send(true);

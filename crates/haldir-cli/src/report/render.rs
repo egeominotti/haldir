@@ -1,8 +1,8 @@
 use std::fmt::Write as _;
 
 use haldir_core::{
-    ActorClass, ActorKey, CanaryId, CanaryKind, ContainmentState, EnforcementAction,
-    EnforcementCommand, canonical_ip,
+    ActorClass, ActorKey, CanaryId, CanaryKind, ContainmentState, CoordinatedCampaign,
+    EnforcementAction, EnforcementCommand, canonical_ip,
 };
 
 use crate::error::CliError;
@@ -27,6 +27,7 @@ pub fn render_markdown(report: &ForensicReport) -> String {
     let _ = writeln!(out, "- **Actor Filter:** `{}`\n", sanitize_inline(filter_label));
 
     write_summary_section(&mut out, report);
+    write_campaigns_section(&mut out, &report.coordinated_campaigns);
     write_timelines_section(&mut out, &report.timelines);
     out
 }
@@ -59,7 +60,34 @@ fn write_summary_section(out: &mut String, report: &ForensicReport) {
     let _ = writeln!(out, "| WAF Bridge / Exploit Traps | {} WAF / {} exploit |", s.waf_bridge_events, s.exploit_trap_events);
     let _ = writeln!(out, "| Active Enforcements & Outbox Health | {} active ({} delivered, {} pending, {} dead-letter) |", s.active_enforcements, s.outbox_delivered, s.outbox_pending, s.outbox_dead_letter);
     let _ = writeln!(out, "| Canary Registry | {} active / {} revoked |", s.canaries_active, s.canaries_revoked);
+    let _ = writeln!(out, "| Coordinated Kill-Chain Campaigns | {} |", s.coordinated_campaigns);
     let _ = writeln!(out, "| Audit Events Analyzed | {} ({} shadow) |\n", s.total_events, s.shadow_events);
+}
+
+fn write_campaigns_section(out: &mut String, campaigns: &[CoordinatedCampaign]) {
+    let _ = writeln!(out, "## Coordinated Kill-Chain Campaigns\n");
+    if campaigns.is_empty() {
+        let _ = writeln!(out, "_No multi-layer or cross-IP coordinated campaigns detected in this window._\n");
+        return;
+    }
+    for c in campaigns {
+        let sev = sanitize_inline(&c.severity.to_ascii_uppercase());
+        let _ = writeln!(out, "### [{sev}] Campaign `{}`\n", sanitize_inline(&c.campaign_id));
+        let layers: Vec<String> = c.layers.iter().map(|l| l.as_str().to_owned()).collect();
+        let stages: Vec<String> = c.stages.iter().map(|s| s.as_str().to_owned()).collect();
+        let _ = writeln!(
+            out,
+            "- **Actor IPs ({}):** {} | **Events:** {} | **Window:** `{}` -> `{}`",
+            c.actor_ips.len(),
+            join_sanitized(&c.actor_ips),
+            c.event_count,
+            format_utc_iso8601(c.first_seen_ms),
+            format_utc_iso8601(c.last_seen_ms)
+        );
+        let _ = writeln!(out, "- **Layers Touched:** {} | **Kill-Chain Stages:** {}", join_sanitized(&layers), join_sanitized(&stages));
+        let _ = writeln!(out, "- **Linked Canaries:** {}", join_sanitized(&c.linked_canary_ids));
+        let _ = writeln!(out, "- **Summary:** {}\n", sanitize_inline(&c.summary));
+    }
 }
 
 fn write_timelines_section(out: &mut String, timelines: &[ActorTimeline]) {

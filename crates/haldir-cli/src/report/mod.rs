@@ -5,7 +5,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use haldir_core::{ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, ContainmentState, EnforcementAction, EnforcementCommand, HaldirConfig, canonical_ip};
+use haldir_core::{
+    ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, ContainmentState, CoordinatedCampaign,
+    EnforcementAction, EnforcementCommand, HaldirConfig, canonical_ip, correlate_audit_records,
+};
 use haldir_storage::SqliteStore;
 use serde::Serialize;
 
@@ -39,6 +42,7 @@ pub struct ForensicReport {
     pub window_hours: u64,
     pub actor_filter: Option<String>,
     pub summary: ReportSummary,
+    pub coordinated_campaigns: Vec<CoordinatedCampaign>,
     pub timelines: Vec<ActorTimeline>,
 }
 
@@ -63,6 +67,7 @@ pub struct ReportSummary {
     pub defender_llm_calls: u64,
     pub estimated_attacker_time_wasted_secs: u64,
     pub shadow_events: usize,
+    pub coordinated_campaigns: usize,
 }
 
 /// Chronological kill-chain summary for a single tracked actor.
@@ -135,18 +140,26 @@ pub fn build_forensic_report(store: &SqliteStore, sqlite_label: &str, opts: &Rep
     let cutoff_ms = (opts.since_hours > 0).then(|| now_ms.saturating_sub(opts.since_hours.saturating_mul(MS_PER_HOUR)));
     let actor_filter = opts.actor_filter.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
     let filter_lower = actor_filter.as_deref().map(str::to_ascii_lowercase);
+    let raw_audits: Vec<AuditRecord> = audits
+        .into_iter()
+        .filter(|ev| {
+            !cutoff_ms.is_some_and(|c| ev.timestamp_ms < c)
+                && !filter_lower.as_ref().is_some_and(|f| {
+                    !format_actor(&canonical_actor(&ev.actor)).to_ascii_lowercase().contains(f)
+                })
+        })
+        .collect();
+    let coordinated_campaigns = correlate_audit_records(&raw_audits);
     let (mut total_events, mut shadow_events, mut waf_bridge_events, mut exploit_trap_events) = (0, 0, 0, 0);
     let (mut revoked_ids, mut revoked_untagged, mut buckets) = (HashSet::<CanaryId>::new(), 0usize, HashMap::<ActorKey, ActorBucket>::new());
 
-    for (seq, ev) in audits.into_iter().enumerate() {
-        if cutoff_ms.is_some_and(|c| ev.timestamp_ms < c) { continue; }
+    for (seq, ev) in raw_audits.into_iter().enumerate() {
         let key = canonical_actor(&ev.actor);
         let label = format_actor(&key);
-        if filter_lower.as_ref().is_some_and(|f| !label.to_ascii_lowercase().contains(f)) { continue; }
         let (r_low, d_low) = (ev.reason.to_ascii_lowercase(), ev.decision.to_ascii_lowercase());
         total_events += 1;
         shadow_events += usize::from(ev.shadow_mode);
-        waf_bridge_events += usize::from(r_low.contains("waf_alert") || r_low.contains("waf_bridge") || d_low.contains("waf"));
+        waf_bridge_events += usize::from(r_low.contains("waf_alert") || r_low.contains("waf_bridge") || r_low.contains("zero_rule_waf") || d_low.contains("waf"));
         exploit_trap_events += usize::from(r_low.contains("exploit_trap") || r_low.contains("exploit:") || d_low.contains("exploit"));
         let canary_id = match ev.action { Some(EnforcementAction::RevokeCredential { canary_id, .. }) => Some(canary_id), _ => ev.canary_id };
         if is_credential_revocation(&ev, &d_low) {
@@ -205,8 +218,9 @@ pub fn build_forensic_report(store: &SqliteStore, sqlite_label: &str, opts: &Rep
         canaries_revoked: counts.canaries_total.saturating_sub(counts.canaries_active), outbox_pending: counts.outbox_pending,
         outbox_delivered: counts.outbox_delivered, outbox_dead_letter: counts.outbox_dead_letter, defender_llm_calls: 0,
         estimated_attacker_time_wasted_secs: (tarpit_requests_absorbed as u64).saturating_mul(CONSERVATIVE_TARPIT_SECS_PER_HOP), shadow_events,
+        coordinated_campaigns: coordinated_campaigns.len(),
     };
-    Ok(ForensicReport { generated_at_ms: now_ms, sqlite_path: sqlite_label.to_owned(), window_hours: opts.since_hours, actor_filter, summary, timelines })
+    Ok(ForensicReport { generated_at_ms: now_ms, sqlite_path: sqlite_label.to_owned(), window_hours: opts.since_hours, actor_filter, summary, coordinated_campaigns, timelines })
 }
 
 fn resolve_sqlite_path(explicit_sqlite: Option<&Path>, explicit_config: Option<&Path>) -> Result<PathBuf, CliError> {

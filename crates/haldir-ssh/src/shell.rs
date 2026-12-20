@@ -6,6 +6,7 @@ use haldir_llm::ShellSimRequest;
 use tracing::debug;
 
 use crate::canary_scan::scan_command_for_canary;
+use crate::lateral::audit_lateral_movement;
 use crate::persist::{
     RouterReservationGuard, SshState, current_actor_class, evaluate_and_apply, load_actor_vfs,
     persist_actor_vfs, session_vfs_lock,
@@ -104,6 +105,7 @@ impl SessionShell {
         }
         let obs = Observation::ShellCommand { has_typos, cmd_len: trimmed.len() };
         let _ = evaluate_and_apply(state, actor_key.clone(), obs, None).await;
+        audit_lateral_movement(state, session_id, actor_key, trimmed).await;
 
         let mut stdout = String::new();
         let mut stderr = String::new();

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/haldir-cli",
     "crates/haldir-core",
+    "crates/haldir-decoy",
     "crates/haldir-ebpf-common",
     "crates/haldir-enforce",
     "crates/haldir-http",
@@ -14,10 +15,11 @@ members = [
 ]
 exclude = [
     "crates/haldir-ebpf",
+    "fuzz",
 ]
 
 [workspace.package]
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.98"
 license = "Apache-2.0"

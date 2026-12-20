@@ -131,14 +131,16 @@ fn collect_restart_required(
     if prev.llm != next.llm { fields.push("llm"); }
     if prev.enforce != next.enforce { fields.push("enforce"); }
     if prev.tetragon != next.tetragon { fields.push("tetragon"); }
+    if prev.decoy_services != next.decoy_services { fields.push("decoy_services"); }
     if prev.observability != next.observability { fields.push("observability"); }
     let ssh_active = prev.ssh.enabled || next.ssh.enabled;
     let tetragon_active = prev.tetragon.enabled || next.tetragon.enabled;
-    if (ssh_active || tetragon_active) && prev.allowlist_cidrs != next.allowlist_cidrs {
-        fields.push("allowlist_cidrs (ssh/tetragon)");
+    let decoy_active = prev.decoy_services.enabled || next.decoy_services.enabled;
+    if (ssh_active || tetragon_active || decoy_active) && prev.allowlist_cidrs != next.allowlist_cidrs {
+        fields.push("allowlist_cidrs (ssh/tetragon/decoy_services)");
     }
-    if (ssh_active || tetragon_active) && prev.shadow_mode != next.shadow_mode {
-        fields.push("shadow_mode (ssh/tetragon)");
+    if (ssh_active || tetragon_active || decoy_active) && prev.shadow_mode != next.shadow_mode {
+        fields.push("shadow_mode (ssh/tetragon/decoy_services)");
     }
     if ssh_active && prev.trusted_proxies != next.trusted_proxies {
         fields.push("trusted_proxies (ssh)");
@@ -199,23 +201,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn restart_required_reports_ssh_and_tetragon_policy_drift_only_when_enabled() {
+    fn restart_required_reports_subsystem_policy_drift_only_when_enabled() {
         let mut prev = HaldirConfig::default();
         prev.ssh.enabled = false;
         prev.tetragon.enabled = false;
+        prev.decoy_services.enabled = false;
         let mut next = prev.clone();
         next.allowlist_cidrs = vec!["10.0.0.0/8".parse().expect("cidr")];
         next.shadow_mode = !prev.shadow_mode;
         next.trusted_proxies = vec!["127.0.0.1/32".parse().expect("cidr")];
 
         let fields = collect_restart_required(&prev, &next, None);
-        assert!(fields.is_empty(), "disabled ssh/tetragon should not flag restart: {fields:?}");
+        assert!(fields.is_empty(), "disabled subsystems should not flag restart: {fields:?}");
 
         prev.ssh.enabled = true;
         next.ssh.enabled = true;
         let ssh_fields = collect_restart_required(&prev, &next, None);
-        assert!(ssh_fields.contains(&"allowlist_cidrs (ssh/tetragon)"));
-        assert!(ssh_fields.contains(&"shadow_mode (ssh/tetragon)"));
+        assert!(ssh_fields.contains(&"allowlist_cidrs (ssh/tetragon/decoy_services)"));
+        assert!(ssh_fields.contains(&"shadow_mode (ssh/tetragon/decoy_services)"));
         assert!(ssh_fields.contains(&"trusted_proxies (ssh)"));
 
         prev.ssh.enabled = false;
@@ -223,8 +226,19 @@ mod tests {
         prev.tetragon.enabled = true;
         next.tetragon.enabled = true;
         let tet_fields = collect_restart_required(&prev, &next, None);
-        assert!(tet_fields.contains(&"allowlist_cidrs (ssh/tetragon)"));
-        assert!(tet_fields.contains(&"shadow_mode (ssh/tetragon)"));
+        assert!(tet_fields.contains(&"allowlist_cidrs (ssh/tetragon/decoy_services)"));
+        assert!(tet_fields.contains(&"shadow_mode (ssh/tetragon/decoy_services)"));
         assert!(!tet_fields.contains(&"trusted_proxies (ssh)"));
+
+        prev.tetragon.enabled = false;
+        next.tetragon.enabled = false;
+        prev.decoy_services.enabled = true;
+        next.decoy_services.enabled = true;
+        next.decoy_services.max_connections = prev.decoy_services.max_connections + 1;
+        let decoy_fields = collect_restart_required(&prev, &next, None);
+        assert!(decoy_fields.contains(&"decoy_services"));
+        assert!(decoy_fields.contains(&"allowlist_cidrs (ssh/tetragon/decoy_services)"));
+        assert!(decoy_fields.contains(&"shadow_mode (ssh/tetragon/decoy_services)"));
+        assert!(!decoy_fields.contains(&"trusted_proxies (ssh)"));
     }
 }

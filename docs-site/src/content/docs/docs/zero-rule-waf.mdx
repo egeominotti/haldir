@@ -1,0 +1,111 @@
+---
+title: Zero-Rule WAF
+description: 'Opt-in pure Sans-IO syntactic and behavioral WAF ([waf]): grammatical SQLi, XSS, and shell lexers with zero regex rulesets, bounded streaming POST inspection, canonicalized exclusions, and tarpit containment.'
+head:
+  - tag: title
+    content: 'Haldir Zero-Rule WAF: syntactic lexers, bounded POST inspection and tarpit mode'
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+<span id="why-zero-rule" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Why Zero Rulesets & Zero CRS Maintenance
+
+Traditional Web Application Firewalls rely on hundreds of regular-expression signatures (such as OWASP Core Rule Set) that suffer from catastrophic backtracking (`ReDoS`), constant version churn, and fragile false positives on technical prose, JSON payloads, or developer traffic.
+
+Haldir's opt-in **`[waf]`** (`enabled = false` by default) is implemented in 100% pure Sans-IO Rust (`haldir-core::waf`) using **grammatical tokenizers and structural lexers** instead of regex rulesets:
+
+- **Zero external rulesets or CRS updates:** every detector parses language structure directly in bounded linear time (`O(n)`).
+- **3-pass bounded percent-decoding:** every inspected slice is normalized through up to 3 percent-decoding passes (`MAX_FIELD_SCAN_BYTES = 8192`) using a stack `[u8; 512]` fast path and zero-copy borrowing when no `%`/`+` encoding is present.
+- **Continuously fuzzed & panic-free:** exercised by `fuzz/fuzz_targets/fuzz_waf.rs` under workspace `#![forbid(unsafe_code)]` and `deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)`.
+
+<Aside type="tip" title="Strictly Opt-In by Default">
+`[waf]` ships with `enabled = false` so existing Haldir deployments remain completely unaffected until you explicitly opt in. When `shadow_mode = true`, `[waf]` automatically downgrades to `mode = "detect"` (observe-only), and `allowlist_cidrs` always bypasses WAF inspection unconditionally.
+</Aside>
+
+<span id="grammatical-detectors" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Syntactic Lexers & Behavioral Guards
+
+Every `[waf]` match returns a structured `WafFinding` (`kind`, `fingerprint`, `location`), increments `haldir_waf_detections_total{kind,mode}`, and writes a flat SIEM warning + SQLite WAL audit event that participates automatically in multi-layer Kill-Chain correlation.
+
+| Engine / Toggle | Metric `kind` | Structural Grammars & Signals |
+| --- | --- | --- |
+| **SQLi Tokenizer** (`syntactic_sqli`) | `syntactic_sqli` | Bounded `[SqlTok; 32]` token ring (`MAX_LEXED_TOKENS = 512`) evaluating raw and `'…'` / `"…"` quote-break contexts: `UNION [ALL\|DISTINCT] SELECT`, MySQL conditional comments (`/*!50000...*/`), stacked queries (`; SELECT`/`DROP`/`INSERT`/`UPDATE`/`DELETE`/`EXEC`/`WAITFOR`), time/error functions (`pg_sleep`, `sleep`, `benchmark`, `extractvalue`, `updatexml`, `load_file`, `WAITFOR DELAY`, `INTO OUTFILE`), and boolean tautologies (`' OR 1=1--`, `XOR`). |
+| **XSS Tokenizer** (`syntactic_xss`) | `syntactic_xss` | Structural HTML/JS scanner with `0%` FP on prose/math/JSON: `<script>` and `<iframe>` tags, 60+ DOM `on*=` event handler attributes (`onload`, `onerror`, `onclick`, `onfocus`, `ontoggle`, …), dangerous URI schemes (`javascript:`, `vbscript:`, `data:text/html` even with ASCII control-char smuggling), and JS sink breakouts (`document.cookie`, `window.location`, `fromCharCode(`, `eval(`). |
+| **Shell Lexer** (`syntactic_shell`) | `syntactic_shell` | Structural command-injection detector: `${IFS}` / `$IFS` separator obfuscation, `$(...)` command substitution, backtick `` `...` `` substitution, and chained commands across `;`, `&&`, `||`, `|`, and newlines targeting `/bin/*`, `/usr/bin/*`, `sh`/`bash`, `curl`/`wget`, `nc`/`ncat`/`socat`, `python`/`perl`/`php`, `whoami`/`id`, `cat /etc/...`, `powershell`/`cmd.exe`. |
+| **Protocol Anomalies** (`protocol_anomalies`) | `protocol_anomaly` | High-precision impossible contradictions with `0%` FP on Chrome, Firefox, Safari, Googlebot, `curl`, and APIs: modern `Chrome/1xx` or `Firefox/1xx` claiming `HTTP/1.0` (`proto:modern_browser_http10`), spoofed Chrome HTML requests missing `Accept-Language` with malformed `Host`/control bytes (`proto:spoofed_chrome_headers`), and HTTP Parameter Pollution (`> 64` query params `proto:hpp_param_flood`, or `>= 5` conflicting duplicate non-array params `proto:hpp_duplicate_param`). |
+| **Bounded Rate Guard** (`rate_limit_rpm`) | `adaptive_rate_limit` | Pure Sans-IO 60-second sliding-window per-IP L7 rate guard (`AdaptiveRateGuard`), capped strictly at `MAX_RATE_TRACKED_IPS = 8192` canonical IPs with deterministic stale/oldest eviction (`O(1)` memory bound). Set `rate_limit_rpm = 0` to disable. |
+
+<span id="config-reference" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## `[waf]` Configuration Reference
+
+All keys live under `[waf]` in `haldir.toml` (strict `deny_unknown_fields`) and **hot-reload atomically on `SIGHUP`** without dropping active connections.
+
+| Key | Type | Default | Constraints & Notes |
+| --- | --- | --- | --- |
+| `enabled` | `bool` | `false` | Master opt-in switch; immediately skips inspection when `false` |
+| `mode` | `string` | `"tarpit"` | Enforcement action on match: `"tarpit"` \| `"detect"` \| `"block"` (`shadow_mode = true` forces `"detect"`) |
+| `syntactic_sqli` | `bool` | `true` | Enable grammatical SQLi tokenizer |
+| `syntactic_xss` | `bool` | `true` | Enable structural HTML/JS XSS tokenizer |
+| `syntactic_shell` | `bool` | `true` | Enable structural shell command-injection lexer |
+| `protocol_anomalies` | `bool` | `true` | Enable HTTP/1.0 browser contradiction, spoofed header, and HPP detector |
+| `inspect_post_body_bytes` | `usize` | `8192` | Bounded prefix (`8 KiB` default, hard cap `65536`; `0` disables write-body inspection) |
+| `rate_limit_rpm` | `u32` | `120` | Sliding-window requests per minute per canonical IP (`0` disables `AdaptiveRateGuard`) |
+| `exclude_paths` | `string[]` | `[]` | Canonicalized path prefixes exempt from `[waf]` (blank entries fail config validation) |
+
+```toml title="haldir.toml (opt-in Zero-Rule WAF)"
+[waf]
+enabled = true
+mode = "tarpit"                  # "tarpit" | "detect" | "block"
+syntactic_sqli = true
+syntactic_xss = true
+syntactic_shell = true
+protocol_anomalies = true
+inspect_post_body_bytes = 8192   # hard max: 65536 (0 disables body inspection)
+rate_limit_rpm = 120             # 0 disables AdaptiveRateGuard (capped at 8192 tracked IPs)
+exclude_paths = ["/webhooks/stripe", "/api/v1/markdown-preview"]
+```
+
+<span id="bounded-body-inspection" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Bounded Streaming POST/PUT/PATCH Body Inspection
+
+In `inline` proxy mode, Haldir inspects query parameters (up to `64`), headers (`User-Agent`, `Referer`, and RFC 6265 `Cookie` values rejoining injected `;` fragments), and `POST`/`PUT`/`PATCH` request bodies **without buffering arbitrary uploads into RAM**:
+
+1. **Streaming prefix peek:** `maybe_inspect_inline_request` reads only up to `waf.inspect_post_body_bytes` (default `8 KiB`, capped at `64 KiB`) under the bounded `5s` body read timeout.
+2. **Byte-for-byte preservation on bodies `> 8 KiB`:** When a request is clean (or in `mode = "detect"` / `shadow_mode = true`), Haldir chains the peeked `Bytes` prefix directly in front of the unread `BodyDataStream` so multi-chunk bodies larger than `inspect_post_body_bytes` reach your upstream server byte-for-byte intact.
+3. **Structured decoding & binary MIME bypass:**
+   - `application/x-www-form-urlencoded`: splits up to `64` form fields and decodes `+` as space on pass 1.
+   - `application/json` and `*+json`: iteratively walks JSON string leaves (capped at `2048` nodes) so structural JSON punctuation never causes false positives; falls back to raw prefix inspection if JSON is truncated/malformed.
+   - **Binary skips:** bypasses body peeking completely for `image/*` (except SVG), `video/*`, `audio/*`, `font/*`, `application/octet-stream`, `multipart/form-data`, `application/pdf`, `application/zip`, and `application/gzip`.
+
+In `forward_auth` (`/_haldir/check`) and `standalone` modes, `[waf]` runs the same syntactic lexers, protocol anomaly checks, and `AdaptiveRateGuard` over URI query parameters, headers, and HTTP version with zero body buffering.
+
+<span id="exclude-paths" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Traversal-Proof `exclude_paths` Canonicalization
+
+Naive prefix exclusions are trivially bypassed with dot-segments (`/webhooks/../admin/login`) or shared-prefix siblings (`/webhooks-evil`). Haldir's `is_path_excluded` canonicalizes **both** the incoming request path and every configured entry in `waf.exclude_paths` using `normalize_path_cow` and enforces clean path-segment boundaries:
+
+- `exclude_paths = ["/webhooks"]` matches `/webhooks` and `/webhooks/stripe`.
+- `/webhooks-admin` does **not** match (segment boundary mismatch).
+- `/webhooks/../api/users?id=1' OR 1=1--` canonicalizes to `/api/users` and is **inspected normally**.
+- Paths failing canonicalization (such as null-byte `%00` attacks) are never excluded.
+
+<span id="tarpit-mode" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Why `WafMode::Tarpit` Beats Noisy `403`s
+
+Returning `403 Forbidden` immediately tells automated scanners and autonomous AI pentest agents exactly which payload triggered a filter, letting them mutate encodings until one slips through.
+
+With `mode = "tarpit"` (the default when `[waf]` is enabled):
+
+- **Silent diversion:** matched attackers are inserted into the lock-free `BanTable` with `EnforcementAction::TarpitIp` (respecting `nat_safe_inline_blocking`) and served Haldir's deterministic zero-LLM cognitive maze (or `x-haldir-action: tarpit` in `forward_auth`) instead of a `403` error oracle.
+- **Zero upstream load, zero defender LLM spend:** every follow-up request from that attacker is absorbed inside the maze while legitimate traffic passes untouched.
+- **Seamless SIEM & kill-chain telemetry:** detections populate the `Zero-Rule WAF` breakdown (`SQLi`, `XSS`, `Shell`, `Proto`, `Rate`) in `haldir top` (Tab 3) and correlate automatically with SSH, Internal API, and Tetragon events in `haldir report`.
+- **Switch to hard drop anytime:** set `mode = "block"` to issue `EnforcementAction::DropIp` (TCP `Connection: close` plus OS firewall / Linux XDP / Cloudflare / CrowdSec outbox sinks) and reload with `SIGHUP`.
+
+For integrating external WAFs (`Coraza`, `ModSecurity`, `Cloudflare`) alongside or instead of `[waf]`, see [WAF Bridge & Sinks](../waf-sinks/).

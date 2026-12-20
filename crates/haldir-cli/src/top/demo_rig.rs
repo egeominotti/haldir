@@ -189,16 +189,43 @@ async fn serve_upstream_conn(stream: TcpStream, hits: Arc<AtomicU64>) -> Result<
     write_all_tcp(&stream, resp.as_bytes()).await
 }
 
-/// Extracts the hidden `<!-- build-ref:... -->` (or legacy `<!-- haldir-ref:... -->`)
-/// comment and its `/_internal/audit/...` path.
+/// Extracts the neutral hidden HTML metadata comment (e.g. `<!-- v:... ref:/assets/v2/manifest/... -->`
+/// or `<!-- manifest:/... id:... -->`) and its rooted stealth trap path.
 pub(crate) fn extract_hidden_audit_trap(html: &str) -> Option<(String, String)> {
-    let pos = html.find("<!-- build-ref:").or_else(|| html.find("<!-- haldir-ref:"))?;
-    let tail = html.get(pos..)?;
-    let comment = tail.get(..tail.find("-->")?.saturating_add(3))?.to_owned();
-    let path_tail = comment.get(comment.find("fetch ")?.saturating_add(6)..)?;
-    let path =
-        path_tail.get(..path_tail.find(char::is_whitespace).unwrap_or(path_tail.len()))?.to_owned();
-    path.starts_with("/_internal/audit/").then_some((comment, path))
+    let mut rest = html;
+    while let Some(pos) = rest.find("<!--") {
+        let tail = rest.get(pos..)?;
+        let end = tail.find("-->")?;
+        let comment = tail.get(..end.saturating_add(3))?;
+        let inner = comment.get(4..end)?.trim();
+        if let Some(path) = extract_comment_trap_path(inner) {
+            return Some((comment.to_owned(), path));
+        }
+        rest = tail.get(end.saturating_add(3)..).unwrap_or("");
+    }
+    None
+}
+
+fn extract_comment_trap_path(inner: &str) -> Option<String> {
+    let mut prev_fetch = false;
+    for part in inner.split_whitespace() {
+        for key in ["ref:", "schema:", "manifest:", "meta:"] {
+            if let Some(val) = part.strip_prefix(key)
+                && is_valid_trap_path(val)
+            {
+                return Some(val.to_owned());
+            }
+        }
+        if prev_fetch && is_valid_trap_path(part) {
+            return Some(part.to_owned());
+        }
+        prev_fetch = part == "fetch";
+    }
+    None
+}
+
+fn is_valid_trap_path(path: &str) -> bool {
+    path.starts_with('/') && path.len() > 1 && !path.contains('\0') && !path.contains('"')
 }
 
 /// Extracts rooted `href="/..."` links emitted by deterministic tarpit HTML pages.

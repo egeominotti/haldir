@@ -9,6 +9,7 @@ mod canary_scan;
 pub mod config;
 mod handler;
 mod host_key;
+mod lateral;
 mod persist;
 mod proxy_io;
 mod server;

@@ -2097,8 +2097,8 @@ async fn test_wave2_concurrent_reload_atomic_snapshot_and_admin_unban_ordering()
     }
 
     let reader_client = client.clone();
-    let audit_a_clone = audit_path_a.clone();
-    let audit_b_clone = audit_path_b.clone();
+    let verifier_a = CanaryEngine::new(KeyRing::new(1, SECRET_A, Vec::new()), Vec::new());
+    let verifier_b = CanaryEngine::new(KeyRing::new(1, SECRET_B, Vec::new()), Vec::new());
     let reader = tokio::spawn(async move {
         for _ in 0..80 {
             let resp = reader_client
@@ -2109,16 +2109,24 @@ async fn test_wave2_concurrent_reload_atomic_snapshot_and_admin_unban_ordering()
                 .await
                 .expect("concurrent check");
             assert_eq!(resp.status(), StatusCode::OK);
+            assert!(!resp.headers().contains_key("x-api-schema-ref"));
             let hdr = resp
                 .headers()
-                .get("x-api-schema-ref")
+                .get("link")
                 .and_then(|v| v.to_str().ok());
-            // Snapshot A => Some(audit_path_a); Snapshot B (inject=false, allowlisted) => None.
-            // Torn snapshot (policy A + bait B) would emit Some(audit_path_b) — strictly impossible!
-            assert!(
-                hdr.is_none() || hdr == Some(audit_a_clone.as_str()),
-                "observed torn snapshot header {hdr:?} (expected None or {audit_a_clone}, never {audit_b_clone})"
-            );
+            // Snapshot A => Link with token signed by SECRET_A; Snapshot B (inject=false, allowlisted) => None.
+            // Torn snapshot (policy A + engine B) would emit a SECRET_B token — strictly impossible!
+            if let Some(link) = hdr {
+                let path = link
+                    .strip_prefix('<')
+                    .and_then(|s| s.strip_suffix(">; rel=\"describedby\""))
+                    .expect("parse stealth Link header");
+                assert!(
+                    verifier_a.scan_http_headers_and_uri_iter(path, None, []).is_some()
+                        && verifier_b.scan_http_headers_and_uri_iter(path, None, []).is_none(),
+                    "observed torn snapshot Link header {link:?} (must verify with SECRET_A only)"
+                );
+            }
         }
     });
 

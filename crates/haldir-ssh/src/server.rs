@@ -14,7 +14,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
-use crate::auth_policy::MAX_AUTH_TRIES;
+use crate::auth_policy::{MAX_AUTH_TRIES, SshAuthPolicy};
 use crate::config::{
     SshDeps, SshError, SshServerConfig, build_ssh_preferred, derive_ssh_env_canaries,
     now_unix_ms, register_ssh_env_canaries, ssh_env_aws_id,
@@ -107,10 +107,12 @@ impl HaldirSshServer {
             })
             .max(1);
         let router_limits = RouterLimits::from(&cfg.policy.router);
+        let auth_policy = SshAuthPolicy::from_config(&cfg.policy.ssh, &deps.node_secret);
         let state = Arc::new(SshState {
             session_permits: Arc::new(Semaphore::new(cfg.max_sessions)),
             tarpit_permits: Arc::new(Semaphore::new(cfg.policy.ssh.ssh_tarpit_permits)),
             policy: Arc::new(cfg.policy),
+            auth_policy,
             ban_table: deps.ban_table,
             canary_engine,
             env_canaries,

@@ -258,6 +258,7 @@ fn build_inline_config(
     cfg.ssh.proxy_protocol_v2 = true;
     cfg.ssh.reject_first_n_auth_attempts = 1;
     cfg.ssh.max_session_duration_secs = 60;
+    cfg.ssh.accepted_credentials = vec!["root:hunter2".to_owned()];
 
     cfg.storage.sqlite_path = dir.path().join("inline.db").to_string_lossy().into_owned();
 

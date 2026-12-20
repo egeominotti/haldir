@@ -19,7 +19,6 @@ http:
           X-Haldir-Client-IP: ""
           X-Haldir-Decision: ""
           X-Haldir-Action: ""
-          X-Api-Schema-Ref: ""
     haldir-check:
       forwardAuth:
         address: "http://127.0.0.1:9091/_haldir/check?tarpit_status=418"
@@ -27,9 +26,8 @@ http:
         # to a trusted upstream LB/CDN; otherwise clients can spoof X-Forwarded-* headers.
         trustForwardHeader: false
         authResponseHeaders:
-          - "X-Haldir-Decision"
-          - "X-Haldir-Action"
-          - "X-Api-Schema-Ref"
+          - "Link"
+          - "X-Request-Id"
     haldir-tarpit-errors:
       errors:
         status:

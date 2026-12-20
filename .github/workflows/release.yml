@@ -25,15 +25,19 @@ jobs:
           - artifact: haldir-linux-x64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            rustflags: "-C relocation-model=pic -C link-arg=-Wl,-z,relro,-z,now"
           - artifact: haldir-linux-arm64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            rustflags: "-C relocation-model=pic -C link-arg=-Wl,-z,relro,-z,now"
           - artifact: haldir-linux-x64-musl
             os: ubuntu-latest
             target: x86_64-unknown-linux-musl
+            rustflags: "-C target-feature=+crt-static -C relocation-model=pic"
           - artifact: haldir-linux-arm64-musl
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
+            rustflags: "-C target-feature=+crt-static -C relocation-model=pic"
     steps:
       - uses: actions/checkout@v7
 
@@ -62,14 +66,27 @@ jobs:
           shared-key: release-${{ matrix.artifact }}
           cache-on-failure: true
 
-      - name: Build release binary (with Linux XDP support)
+      - name: Build release binary (with Linux XDP support and hardened linker flags)
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo build --release --locked -p haldir-cli --features ebpf --target ${{ matrix.target }}
 
-      - name: Smoke-check and package flat release tarball
+      - name: Smoke-check, verify ELF hardening, and package flat release tarball
         run: |
           BIN="target/${{ matrix.target }}/release/haldir"
           ls -lh "$BIN"
           "$BIN" --version
+          readelf -h "$BIN" | grep -q 'Type:[[:space:]]*DYN'
+          case "${{ matrix.target }}" in
+            *-gnu)
+              readelf -l "$BIN" | grep -q 'GNU_RELRO'
+              readelf -d "$BIN" | grep -qE 'BIND_NOW|\(FLAGS_1\).*NOW|\(FLAGS\).*BIND_NOW'
+              ;;
+            *-musl)
+              ! readelf -l "$BIN" | grep -q 'INTERP'
+              ! readelf -d "$BIN" | grep -q 'NEEDED'
+              ;;
+          esac
           mkdir -p dist/stage
           cp "$BIN" "dist/stage/${{ matrix.artifact }}"
           chmod 0755 "dist/stage/${{ matrix.artifact }}"
@@ -143,12 +160,106 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Generate deterministic CycloneDX 1.5 SBOM from Cargo.lock
+        run: |
+          python3 - <<'PY'
+          import datetime, json, pathlib, subprocess, tomllib, uuid
+
+          root = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          version = root["workspace"]["package"]["version"]
+          license_id = root["workspace"]["package"].get("license", "Apache-2.0")
+          lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text(encoding="utf-8"))
+          pkgs = lock.get("package", [])
+
+          try:
+              raw_ts = subprocess.check_output(
+                  ["git", "show", "-s", "--format=%cI", "HEAD"], text=True
+              ).strip()
+              ts = (
+                  datetime.datetime.fromisoformat(raw_ts)
+                  .astimezone(datetime.timezone.utc)
+                  .strftime("%Y-%m-%dT%H:%M:%SZ")
+              )
+          except Exception:
+              ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          by_name = {}
+          for pkg in pkgs:
+              by_name.setdefault(pkg["name"], []).append(pkg["version"])
+
+          def bom_ref(name, ver):
+              return f"pkg:cargo/{name}@{ver}"
+
+          root_ref = bom_ref("haldir-cli", version)
+          components = []
+          dependencies = []
+          seen = set()
+
+          for pkg in sorted(pkgs, key=lambda item: (item["name"], item["version"])):
+              name, ver = pkg["name"], pkg["version"]
+              ref = bom_ref(name, ver)
+              if ref in seen:
+                  continue
+              seen.add(ref)
+
+              if ref != root_ref:
+                  comp = {
+                      "type": "library",
+                      "bom-ref": ref,
+                      "name": name,
+                      "version": ver,
+                      "purl": ref,
+                      "scope": "required",
+                  }
+                  if "checksum" in pkg:
+                      comp["hashes"] = [{"alg": "SHA-256", "content": pkg["checksum"]}]
+                  components.append(comp)
+
+              dep_refs = []
+              for raw_dep in pkg.get("dependencies", []):
+                  parts = raw_dep.split()
+                  dname = parts[0]
+                  if len(parts) >= 2 and not parts[1].startswith("("):
+                      dver = parts[1]
+                  else:
+                      vers = by_name.get(dname, [])
+                      dver = vers[0] if len(vers) == 1 else ""
+                  if dver:
+                      dep_refs.append(bom_ref(dname, dver))
+              dependencies.append({"ref": ref, "dependsOn": sorted(set(dep_refs))})
+
+          sbom = {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.5",
+              "serialNumber": f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_URL, f'https://github.com/haldir/releases/v{version}')}",
+              "version": 1,
+              "metadata": {
+                  "timestamp": ts,
+                  "component": {
+                      "type": "application",
+                      "bom-ref": root_ref,
+                      "name": "haldir",
+                      "version": version,
+                      "licenses": [{"license": {"id": license_id}}],
+                      "purl": root_ref,
+                  },
+              },
+              "components": components,
+              "dependencies": dependencies,
+          }
+
+          out = pathlib.Path("dist/haldir-sbom.cdx.json")
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8")
+          print(f"Generated {out} ({len(components)} components, {len(dependencies)} dependency nodes)")
+          PY
+
       - name: Stage installer and generate SHA256SUMS
         run: |
           cp scripts/install.sh dist/install.sh
           chmod 0755 dist/install.sh
           cd dist
-          sha256sum *.tar.gz haldir-ebpf.o install.sh > SHA256SUMS
+          sha256sum *.tar.gz haldir-ebpf.o haldir-sbom.cdx.json install.sh > SHA256SUMS
           cat SHA256SUMS
 
       - name: Attest build provenance
@@ -157,6 +268,7 @@ jobs:
           subject-path: |
             dist/*.tar.gz
             dist/haldir-ebpf.o
+            dist/haldir-sbom.cdx.json
             dist/install.sh
 
       - name: Publish release
@@ -166,5 +278,6 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/haldir-ebpf.o
+            dist/haldir-sbom.cdx.json
             dist/install.sh
             dist/SHA256SUMS

@@ -78,11 +78,8 @@ impl HttpReloadHandle {
 
         register_policy_canaries(&new_policy, &mut canary_engine, &self.node_secret);
 
-        let new_web_bait = CachedWebBait::new(
-            &self.node_secret,
-            &canary_engine,
-            &new_policy.http.allowed_origin,
-        );
+        let new_web_bait =
+            CachedWebBait::new(&self.node_secret, &canary_engine, &new_policy.http);
         let new_tarpit = Arc::new(CognitiveTarpit::with_template(
             self.node_secret,
             new_policy.http.allowed_origin.clone(),

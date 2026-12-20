@@ -95,6 +95,13 @@ export default defineConfig({
           ],
         },
         {
+          label: 'Security & Architecture',
+          items: [
+            { label: 'Zero-Rule WAF', slug: 'docs/zero-rule-waf' },
+            { label: 'Parallel Deception & Hardening', slug: 'docs/parallel-deception' },
+          ],
+        },
+        {
           label: 'Integration',
           items: [
             { label: 'Reverse Proxies', slug: 'docs/proxies' },

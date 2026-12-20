@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -15,14 +17,18 @@ use super::ui::{
 pub(crate) fn render_overview(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
     let show_offline = !state.online && !state.is_demo;
     let show_filter = state.has_active_filter();
+    let show_campaigns = !state.campaigns.is_empty();
     let kpi_height = if area.width >= 78 { 6 } else { 12 };
-    let mut constraints = Vec::with_capacity(5);
+    let mut constraints = Vec::with_capacity(6);
     if show_offline {
         constraints.push(Constraint::Length(1));
     }
     constraints.push(Constraint::Length(kpi_height));
     constraints.push(Constraint::Length(4));
     if show_filter {
+        constraints.push(Constraint::Length(1));
+    }
+    if show_campaigns {
         constraints.push(Constraint::Length(1));
     }
     constraints.push(Constraint::Min(4));
@@ -46,7 +52,29 @@ pub(crate) fn render_overview(frame: &mut Frame<'_>, area: Rect, state: &mut Tui
         render_filter_bar(frame, rows[idx], state);
         idx += 1;
     }
+    if show_campaigns {
+        render_campaign_alert_line(frame, rows[idx], state);
+        idx += 1;
+    }
     render_event_stream(frame, rows[idx], state);
+}
+
+fn render_campaign_alert_line(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let total = state.campaigns.len();
+    let critical = state.campaigns.iter().filter(|c| c.severity == "critical").count();
+    let layers: BTreeSet<&str> =
+        state.campaigns.iter().flat_map(|c| c.layers.iter().map(|l| l.as_str())).collect();
+    let layer_list = layers.into_iter().collect::<Vec<_>>().join(", ");
+    let badge_bg = if critical > 0 { CRIT } else { WARN };
+    let text_col = if critical > 0 { CRIT } else { WARN };
+    let line = Line::from(vec![
+        Span::styled(" ! ", Style::default().fg(Color::Black).bg(badge_bg).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!(" CAMPAIGNS: {total} coordinated ({critical} critical) · layers: {layer_list}"),
+            Style::default().fg(text_col).add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 fn render_kpi_cards(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
@@ -92,13 +120,17 @@ fn render_decisions_card(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
 fn render_traps_card(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let m = &state.metrics;
     let canary_label = if state.is_demo { "html" } else { "cnry" };
-    let waf_col = if m.waf_bridge_alerts > 0 { CRIT } else { SUBTLE };
-    let expl_col = if m.exploit_traps > 0 { WARN } else { SUBTLE };
+    let zwaf_col = if m.waf_detections > 0 { CRIT } else { SUBTLE };
+    let decoy_col = if m.decoy_service_events > 0 { WARN } else { SUBTLE };
+    let api_col = if m.internal_api_decoys > 0 { WARN } else { SUBTLE };
+    let ssh_total = m.ssh_tarpit_sessions.saturating_add(m.ssh_lateral_movement);
+    let waf_expl = m.waf_bridge_alerts.saturating_add(m.exploit_traps);
+    let waf_col = if waf_expl > 0 { CRIT } else { SUBTLE };
     let lines = vec![
         hero_line(&state.total_traps().to_string(), "trips", BRAND),
-        kv_line(canary_label, state.effective_canary_trips(), BRAND, "mcp", m.mcp_bait_trips, BRAND),
-        kv_line("vlm", m.vlm_trap_trips, BRAND, "waf", m.waf_bridge_alerts, waf_col),
-        kv_line("expl", m.exploit_traps, expl_col, "ssh", m.ssh_tarpit_sessions, BRAND),
+        kv_line(canary_label, state.effective_canary_trips(), BRAND, "z-waf", m.waf_detections, zwaf_col),
+        kv_line("decoy", m.decoy_service_events, decoy_col, "api", m.internal_api_decoys, api_col),
+        kv_line("ssh", ssh_total, BRAND, "waf", waf_expl, waf_col),
     ];
     frame.render_widget(Paragraph::new(lines).block(card_block("TRAPS HIT", SUBTLE)), area);
 }

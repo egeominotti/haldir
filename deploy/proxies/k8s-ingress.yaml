@@ -11,7 +11,7 @@ metadata:
   annotations:
     nginx.ingress.kubernetes.io/auth-url: "http://haldir-check.haldir.svc.cluster.local:9091/_haldir/check"
     nginx.ingress.kubernetes.io/auth-method: "GET"
-    nginx.ingress.kubernetes.io/auth-response-headers: "X-Haldir-Decision,X-Haldir-Action,X-Api-Schema-Ref"
+    nginx.ingress.kubernetes.io/auth-response-headers: "Link,X-Request-Id"
     nginx.ingress.kubernetes.io/auth-snippet: |
       proxy_set_header Connection "";
       proxy_set_header X-Forwarded-Uri $request_uri;
@@ -27,8 +27,10 @@ metadata:
       proxy_read_timeout 50ms;
     nginx.ingress.kubernetes.io/configuration-snippet: |
       auth_request_set $haldir_action $upstream_http_x_haldir_action;
-      auth_request_set $haldir_schema_ref $upstream_http_x_api_schema_ref;
-      add_header X-Api-Schema-Ref $haldir_schema_ref always;
+      auth_request_set $haldir_link $upstream_http_link;
+      auth_request_set $haldir_req_id $upstream_http_x_request_id;
+      add_header Link $haldir_link always;
+      add_header X-Request-Id $haldir_req_id always;
       proxy_set_header X-JA4 "";
       proxy_buffering off;
       proxy_intercept_errors off;

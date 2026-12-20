@@ -68,12 +68,16 @@ const PROXIES = [
     proxy_pass http://127.0.0.1:9091/_haldir/check;
     proxy_pass_request_body off;
     proxy_set_header Content-Length "";
+    proxy_set_header Connection "";
     proxy_set_header X-Original-URI $request_uri;
-    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Haldir-Client-IP $remote_addr;
+    proxy_set_header X-JA4 "";
 }
 location / {
     auth_request /_haldir/check;
     auth_request_set $haldir_action $upstream_http_x_haldir_action;
+    auth_request_set $haldir_link $upstream_http_link;
+    add_header Link $haldir_link always;
     error_page 403 = @haldir_denied; # tarpit -> 127.0.0.1:8080
     proxy_pass http://127.0.0.1:3000;
 }`,
@@ -87,17 +91,22 @@ location / {
     note: 'Streams tarpit without response buffering.',
     linkLabel: 'Caddy docs',
     code: `example.internal {
-    forward_auth 127.0.0.1:9091 {
-        uri /_haldir/check
-        copy_headers X-Haldir-Decision X-Haldir-Action X-Api-Schema-Ref
-        @tarpit header X-Haldir-Action tarpit
-        handle_response @tarpit {
-            reverse_proxy 127.0.0.1:8080 { flush_interval -1 }
+    route {
+        request_header -Connection
+        request_header -X-JA4
+        forward_auth 127.0.0.1:9091 {
+            uri /_haldir/check
+            copy_headers Link X-Request-Id
+            header_up X-Haldir-Client-IP {client_ip}
+            @tarpit header X-Haldir-Action tarpit
+            handle_response @tarpit {
+                reverse_proxy 127.0.0.1:8080 { flush_interval -1 }
+            }
+            @blocked header X-Haldir-Decision block
+            handle_response @blocked { respond "Forbidden" 403 }
         }
-        @blocked header X-Haldir-Decision block
-        handle_response @blocked { respond "Forbidden" 403 }
+        reverse_proxy 127.0.0.1:3000 { flush_interval -1 }
     }
-    reverse_proxy 127.0.0.1:3000 { flush_interval -1 }
 }`,
   },
   {
@@ -113,8 +122,8 @@ location / {
     haldir-check:
       forwardAuth:
         address: "http://127.0.0.1:9091/_haldir/check?tarpit_status=418"
-        trustForwardHeader: true
-        authResponseHeaders: ["X-Haldir-Decision", "X-Haldir-Action", "X-Api-Schema-Ref"]
+        trustForwardHeader: false
+        authResponseHeaders: ["Link", "X-Request-Id"]
     haldir-tarpit-errors:
       errors:
         status: ["418"]
@@ -168,11 +177,15 @@ backend haldir_tarpit
     code: `metadata:
   annotations:
     nginx.ingress.kubernetes.io/auth-url: "http://haldir-check.haldir.svc.cluster.local:9091/_haldir/check"
-    nginx.ingress.kubernetes.io/auth-response-headers: "X-Haldir-Decision,X-Haldir-Action,X-Api-Schema-Ref"
+    nginx.ingress.kubernetes.io/auth-response-headers: "Link,X-Request-Id"
     nginx.ingress.kubernetes.io/auth-snippet: |
       proxy_set_header X-Forwarded-Uri $request_uri;
+      proxy_set_header X-Haldir-Client-IP $remote_addr;
+      proxy_set_header X-JA4 "";
     nginx.ingress.kubernetes.io/configuration-snippet: |
       auth_request_set $haldir_action $upstream_http_x_haldir_action;
+      auth_request_set $haldir_link $upstream_http_link;
+      add_header Link $haldir_link always;
       proxy_buffering off; error_page 403 = @haldir_denied;
     nginx.ingress.kubernetes.io/server-snippet: |
       location @haldir_denied {
@@ -195,7 +208,7 @@ backend haldir_tarpit
             target="_blank"
             rel="noopener noreferrer"
           >
-            <span class="hm-pill-badge">v0.2.4</span>
+            <span class="hm-pill-badge">v0.2.5</span>
             <span>Static Linux &middot; Apache-2.0 &rarr;</span>
           </a>
 
@@ -370,17 +383,17 @@ backend haldir_tarpit
         <article class="hm-card">
           <div class="hm-card-head">
             <CardGlyph kind="proxy" />
-            <h3>Reverse Proxy &amp; WAF</h3>
+            <h3>Zero-Rule WAF &amp; Proxies</h3>
           </div>
-          <p>Plugs into Nginx, Caddy, Traefik, Envoy, HAProxy, K8s, Coraza, Cloudflare, Linux XDP, and Tetragon.</p>
+          <p>Opt-in grammatical SQLi/XSS/Shell WAF (zero regex rulesets), 6 hardened proxy configs, Linux XDP, and Cilium Tetragon.</p>
         </article>
 
         <article class="hm-card">
           <div class="hm-card-head">
             <CardGlyph kind="defaults" />
-            <h3>Production Defaults</h3>
+            <h3>Stealth &amp; Hardening</h3>
           </div>
-          <p>Fail-open checks, flat NDJSON SIEM logs with rotation, zero-downtime SIGHUP reload, 17&ndash;18 MiB static binary.</p>
+          <p>Zero-fingerprint RFC 8288 stealth, pre-Tokio Landlock ABI::V5, flat NDJSON SIEM logs, CycloneDX SBOM, and 17&ndash;18 MiB Static PIE binary.</p>
         </article>
       </div>
     </div>
@@ -539,9 +552,10 @@ backend haldir_tarpit
         <div class="hm-footer-col">
           <h3>Architecture</h3>
           <a href={`${base}docs/detection/`}>Detection</a>
+          <a href={`${base}docs/zero-rule-waf/`}>Zero-Rule WAF</a>
+          <a href={`${base}docs/parallel-deception/`}>Parallel Deception</a>
           <a href={`${base}docs/proxies/`}>Proxies</a>
           <a href={`${base}docs/waf-sinks/`}>WAF &amp; Sinks</a>
-          <a href="#architecture">Traffic Flow</a>
         </div>
         <div class="hm-footer-col">
           <h3>Try Now</h3>
@@ -560,7 +574,7 @@ backend haldir_tarpit
       </div>
 
       <div class="hm-footer-bottom">
-        <span>[&gt;] HALDIR v0.2.4 &middot; APACHE-2.0</span>
+        <span>[&gt;] HALDIR v0.2.5 &middot; APACHE-2.0</span>
         <span>SELF-HOSTED DECEPTION PROXY</span>
       </div>
     </div>

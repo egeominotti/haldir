@@ -1,0 +1,60 @@
+# Haldir Parallel Deception Layer — Cilium Tetragon eBPF Kernel Telemetry Pack
+#
+# Monitors high-signal post-exploitation kernel activity and streams structured events
+# to Haldir's `haldir-tetragon` ingestor (`unix:///var/run/tetragon/tetragon.sock` or JSONL):
+#   1. Reads of planted host canary files (`/etc/haldir-canary/`, `/srv/haldir-canary/`)
+#   2. Credential harvesting reads (`/etc/shadow`, `/root/.ssh/`, `/home/*/.ssh/id_`)
+#   3. High-signal process execution (`security_bprm_check`) for recon/pivot tooling
+#
+# Apply on Kubernetes:   kubectl apply -f deploy/tetragon/haldir-kernel-deception.yaml
+# Apply on bare-metal:   cp deploy/tetragon/haldir-kernel-deception.yaml /etc/tetragon/tetragon.tp.d/
+#
+# Passive by default (no Sigkill). To terminate a process immediately on canary file read,
+# pair with `deploy/tetragon/canary-sigkill.yaml` or add `matchActions: [{ action: Sigkill }]`.
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: haldir-kernel-deception
+spec:
+  kprobes:
+    - call: "security_file_open"
+      syscall: false
+      args:
+        - index: 0
+          type: "file"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/etc/haldir-canary/"
+                - "/srv/haldir-canary/"
+                - "/etc/shadow"
+                - "/root/.ssh/"
+        - matchArgs:
+            - index: 0
+              operator: "Postfix"
+              values:
+                - "/.env.production.bak"
+                - "/id_ed25519_prod"
+                - "/id_ed25519_prod.pub"
+                - "/database.yml"
+    - call: "security_bprm_check"
+      syscall: false
+      args:
+        - index: 0
+          type: "linux_binprm"
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: "Postfix"
+              values:
+                - "/nmap"
+                - "/masscan"
+                - "/nc"
+                - "/ncat"
+                - "/socat"
+                - "/hydra"
+                - "/redis-cli"
+                - "/psql"
+                - "/mysql"

@@ -10,11 +10,11 @@ use crate::persist::SshState;
 use crate::shell_parse::sanitize_ssh_text;
 
 static TARPIT_SEQ: AtomicU64 = AtomicU64::new(1);
-const SAFE_TARPIT_FALLBACK: &str = "X-Haldir-Pad: 0000000000000000\r\n";
+const SAFE_TARPIT_FALLBACK: &str = "# notice: pre-auth-queue-0000000000000000\r\n";
 const MIN_UNBOUNDED_TARPIT_INTERVAL: Duration = Duration::from_millis(10);
 
-/// Serves slow RFC 4253 §4.2 pre-banner padding lines (`X-Haldir-Pad: ...\r\n`, never
-/// prefixed with `SSH-`) bounded strictly by the isolated `ssh_tarpit_permits` bulkhead.
+/// Serves slow RFC 4253 §4.2 pre-banner lines (never prefixed with `SSH-` and carrying zero
+/// product fingerprint) bounded strictly by the isolated `ssh_tarpit_permits` bulkhead.
 pub(crate) async fn serve_slow_banner_tarpit<S: AsyncWrite + Unpin>(
     mut stream: S,
     state: Arc<SshState>,
@@ -45,7 +45,7 @@ pub(crate) async fn serve_slow_banner_tarpit<S: AsyncWrite + Unpin>(
         }
 
         let token = TARPIT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let raw = format!("X-Haldir-Pad: {token:016x}\r\n");
+        let raw = format!("# notice: pre-auth-queue-{token:016x}\r\n");
         let safe_line = sanitize_ssh_text(&raw, allowed_origin, SAFE_TARPIT_FALLBACK);
         if stream.write_all(safe_line.as_str().as_bytes()).await.is_err()
             || stream.flush().await.is_err()

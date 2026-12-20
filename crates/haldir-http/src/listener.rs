@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use haldir_core::{CognitiveTarpit, DeploymentMode, HaldirConfig};
+use haldir_core::{AdaptiveRateGuard, CognitiveTarpit, DeploymentMode, HaldirConfig};
 use reqwest::redirect::Policy;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
@@ -124,7 +124,7 @@ impl HaldirHttpServer {
             cfg.policy.http.maze_template,
         ));
         let cached_web_bait =
-            CachedWebBait::new(&deps.node_secret, &canary_engine, &cfg.policy.http.allowed_origin);
+            CachedWebBait::new(&deps.node_secret, &canary_engine, &cfg.policy.http);
         let startup_policy = Arc::new(cfg.policy);
         let config_snapshot = HttpConfigSnapshot {
             policy: Arc::clone(&startup_policy),
@@ -154,6 +154,7 @@ impl HaldirHttpServer {
             actors: Arc::new(Mutex::new(HashMap::new())),
             mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
             mcp_progress: Arc::new(Mutex::new(HashMap::new())),
+            waf_rate_guard: Arc::new(Mutex::new(AdaptiveRateGuard::new())),
         };
 
         Ok(Self {

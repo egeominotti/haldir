@@ -8,10 +8,14 @@ use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
-use haldir_cli::load_keyring_for_config;
+use haldir_cli::{
+    BaitFormat, load_keyring_for_config, render_bait_snippet, render_wp_mu_plugin,
+};
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryEngine, CanaryId, CanaryKind, CanaryTripRecord,
-    ContainmentState, EnforcementAction, EnforcementCommand, HaldirConfig, normalize_path,
+    ContainmentState, EnforcementAction, EnforcementCommand, HaldirConfig,
+    derive_stealth_bait_prefix, format_stealth_bait_path, format_stealth_html_comment,
+    format_stealth_link_header, normalize_path, stealth_anchor_label,
 };
 use haldir_enforce::{HEADER_SIGNATURE_256, verify_hmac_sha256_header};
 use haldir_storage::SqliteStore;
@@ -198,6 +202,16 @@ fn test_emit_wp_plugin_mints_verifiable_stateless_semantic_token() {
     let streamed = String::from_utf8_lossy(&stdout_res.stdout);
     assert_eq!(written, streamed, "file output and stdout must match deterministically");
 
+    let cfg = HaldirConfig::from_toml(&std::fs::read_to_string(&cfg_path).expect("cfg"))
+        .expect("parse cfg");
+    let (keyring, node_secret) = load_keyring_for_config(&cfg).expect("load keyring");
+    let token = haldir_cli::derive_wp_semantic_token(&cfg_path, &cfg).expect("derive token");
+    assert_eq!(token.len(), 34, "stateless semantic token must be 34 base64url chars");
+    let prefix = derive_stealth_bait_prefix(&node_secret, cfg.http.bait_path_prefix.as_deref());
+    let stealth_uri = format_stealth_bait_path(&prefix, &token);
+    let expected_link = format!("header( 'Link: {}', false );", format_stealth_link_header(&stealth_uri));
+    let expected_comment = format_stealth_html_comment(&node_secret, &token, &stealth_uri);
+
     for expected in [
         "if ( ! defined( 'ABSPATH' ) )",
         "is_admin()",
@@ -206,26 +220,32 @@ fn test_emit_wp_plugin_mints_verifiable_stateless_semantic_token() {
         "is_robots()",
         "'wp_footer'",
         "'send_headers'",
-        "X-Api-Schema-Ref: /_internal/audit/",
-        "<!-- build-ref:",
+        expected_link.as_str(),
+        expected_comment.as_str(),
     ] {
-        assert!(written.contains(expected), "PHP plugin missing `{expected}`");
+        assert!(written.contains(expected), "PHP plugin missing `{expected}`:\n{written}");
+    }
+    for forbidden in [
+        "X-Api-Schema-Ref",
+        "/_internal/audit/",
+        "Automated audit",
+        "build-ref:",
+    ] {
+        assert!(
+            !written.contains(forbidden),
+            "PHP plugin leaked forbidden fingerprint `{forbidden}`:\n{written}"
+        );
     }
 
-    let marker = "<!-- build-ref:";
-    let start = written.find(marker).expect("build-ref marker") + marker.len();
-    let tail = &written[start..];
-    let end = tail.find(' ').expect("token end");
-    let token = &tail[..end];
-    assert_eq!(token.len(), 34, "stateless semantic token must be 34 base64url chars");
+    // Backward-compatible default renderer uses neutral /assets/v2/manifest prefix + RFC 8288 Link.
+    let default_wp = render_wp_mu_plugin("tok_default");
+    assert!(default_wp.contains("header( 'Link: </assets/v2/manifest/tok_default>; rel=\"describedby\"', false );"));
+    assert!(default_wp.contains("<!-- v:tok_default ref:/assets/v2/manifest/tok_default -->"));
+    assert!(!default_wp.contains("X-Api-Schema-Ref") && !default_wp.contains("/_internal/audit/"));
 
     // Verify token verifies in CanaryEngine AND triggers `tarpit` in `haldir check`.
-    let cfg = HaldirConfig::from_toml(&std::fs::read_to_string(&cfg_path).expect("cfg"))
-        .expect("parse cfg");
-    let (keyring, _) = load_keyring_for_config(&cfg).expect("load keyring");
     let engine = CanaryEngine::new(keyring, Vec::new());
-    let audit_uri = format!("/_internal/audit/{token}");
-    let canon = normalize_path(&audit_uri).expect("normalize audit path");
+    let canon = normalize_path(&stealth_uri).expect("normalize stealth path");
     let matched = engine
         .scan_http_headers_and_uri(&canon, None, &[])
         .expect("token must verify in CanaryEngine");
@@ -234,9 +254,9 @@ fn test_emit_wp_plugin_mints_verifiable_stateless_semantic_token() {
     let check_out = Command::new(bin)
         .args(["check", "--config"])
         .arg(&cfg_path)
-        .args(["--uri", &audit_uri, "--json"])
+        .args(["--uri", &stealth_uri, "--json"])
         .output()
-        .expect("check emitted audit uri");
+        .expect("check emitted stealth uri");
     assert!(check_out.status.success());
     let parsed: Value = serde_json::from_slice(&check_out.stdout).expect("check json");
     assert_eq!(parsed["decision"], "tarpit");
@@ -573,8 +593,12 @@ fn test_emit_bait_supports_all_thirteen_backend_stacks_with_verifiable_token() {
     let (_dir, cfg_path, _data_dir) = init_profile_workspace("api");
     let cfg = HaldirConfig::from_toml(&std::fs::read_to_string(&cfg_path).expect("cfg"))
         .expect("parse cfg");
+    let (_, node_secret) = load_keyring_for_config(&cfg).expect("load keyring");
     let token = haldir_cli::derive_wp_semantic_token(&cfg_path, &cfg).expect("derive token");
-    let expected_audit = format!("/_internal/audit/{token}");
+    let prefix = derive_stealth_bait_prefix(&node_secret, cfg.http.bait_path_prefix.as_deref());
+    let expected_path = format_stealth_bait_path(&prefix, &token);
+    let expected_comment = format_stealth_html_comment(&node_secret, &token, &expected_path);
+    let expected_anchor = stealth_anchor_label(&node_secret);
 
     let bin = env!("CARGO_BIN_EXE_haldir");
     for fmt in [
@@ -604,8 +628,246 @@ fn test_emit_bait_supports_all_thirteen_backend_stacks_with_verifiable_token() {
         );
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(
-            text.contains(&expected_audit),
-            "emit-bait --format {fmt} missing verifiable audit path {expected_audit}: {text}"
+            text.contains(&expected_path),
+            "emit-bait --format {fmt} missing verifiable stealth path {expected_path}: {text}"
         );
+        assert!(
+            text.contains(&expected_comment),
+            "emit-bait --format {fmt} missing neutral comment {expected_comment}: {text}"
+        );
+        assert!(
+            text.contains("describedby"),
+            "emit-bait --format {fmt} missing RFC 8288 rel=\"describedby\": {text}"
+        );
+        if fmt == "html" {
+            assert!(
+                text.contains("<link rel=\"describedby\"") && text.contains(expected_anchor),
+                "emit-bait --format html missing <link rel=\"describedby\"> or anchor label: {text}"
+            );
+        } else {
+            assert!(
+                text.contains("Link"),
+                "emit-bait --format {fmt} missing RFC 8288 Link header: {text}"
+            );
+        }
+        for forbidden in [
+            "X-Api-Schema-Ref",
+            "/_internal/audit/",
+            "Automated audit",
+            "build-ref:",
+            "internal diagnostics",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "emit-bait --format {fmt} leaked forbidden fingerprint `{forbidden}`:\n{text}"
+            );
+        }
     }
+
+    // Backward-compatible render_bait_snippet uses neutral default prefix + RFC 8288 Link.
+    for fmt in BaitFormat::ALL {
+        let default_snip = render_bait_snippet(fmt, "tok_compat");
+        assert!(default_snip.contains("/assets/v2/manifest/tok_compat"));
+        assert!(default_snip.contains("describedby"));
+        assert!(!default_snip.contains("X-Api-Schema-Ref"));
+        assert!(!default_snip.contains("/_internal/audit/"));
+        assert!(!default_snip.contains("Automated audit"));
+        assert!(!default_snip.contains("build-ref:"));
+    }
+}
+
+#[test]
+fn test_canary_plant_writes_secure_decoys_persists_sqlite_and_emits_tetragon_policy() {
+    use haldir_cli::{CliError, plant_canaries};
+    use russh::keys::{HashAlg, PublicKey};
+
+    let (dir, cfg_path, data_dir) = init_profile_workspace("default");
+    let cfg = HaldirConfig::from_toml(&std::fs::read_to_string(&cfg_path).expect("read cfg"))
+        .expect("parse cfg");
+    let plant_dir = dir.path().join("host-decoys");
+    let tetragon_out = dir.path().join("tetragon/planted-policy.yaml");
+
+    let out = plant_canaries(&cfg_path, &cfg, &plant_dir, Some(&tetragon_out), false)
+        .expect("plant_canaries");
+    assert_eq!(out.canaries_registered, 4);
+    assert_eq!(out.files_written.len(), 3);
+    assert_eq!(out.tetragon_policy_path.as_deref(), Some(tetragon_out.to_string_lossy().as_ref()));
+
+    let env_file = plant_dir.join(".env.production.bak");
+    let db_yml = plant_dir.join("database.yml");
+    let ssh_pub = plant_dir.join("id_ed25519_prod.pub");
+    for f in [&env_file, &db_yml, &ssh_pub] {
+        assert!(f.is_file(), "missing planted decoy {}", f.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(f).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0600 on {}", f.display());
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dmode = std::fs::metadata(&plant_dir).expect("dir meta").permissions().mode() & 0o777;
+        assert_eq!(dmode, 0o700, "expected 0700 on planted dir");
+    }
+
+    let env_txt = std::fs::read_to_string(&env_file).expect("read .env.production.bak");
+    assert!(env_txt.contains("AWS_ACCESS_KEY_ID=AKIA"));
+    assert!(env_txt.contains("AWS_SECRET_ACCESS_KEY="));
+    assert!(env_txt.contains("API_KEY="));
+    assert!(env_txt.contains("SERVICE_BEARER_TOKEN="));
+
+    let db_txt = std::fs::read_to_string(&db_yml).expect("read database.yml");
+    assert!(db_txt.contains("prod-db-01.internal:5432"));
+    assert!(db_txt.contains("redis-prod-01.internal:6379"));
+
+    let pub_txt = std::fs::read_to_string(&ssh_pub).expect("read id_ed25519_prod.pub");
+    assert!(pub_txt.starts_with("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5"));
+    assert!(pub_txt.trim_end().ends_with("deploy@prod-app-01"));
+
+    // Verify OpenSSH key parses cleanly in russh AND its SHA-256 fingerprint trips CanaryEngine.
+    let parsed_pk = PublicKey::from_openssh(pub_txt.trim()).expect("valid openssh ed25519 key");
+    let expected_fp = parsed_pk.fingerprint(HashAlg::Sha256).to_string();
+
+    let store = SqliteStore::open(&data_dir.join("haldir.db")).expect("open sqlite");
+    let all = store.load_active_canaries().expect("load active canaries");
+    let _ = store.close();
+    let (keyring, _) = load_keyring_for_config(&cfg).expect("load keyring");
+    let engine = CanaryEngine::new(keyring, all.clone());
+
+    assert!(all.iter().any(|c| c.kind == CanaryKind::AwsAccessKey && env_txt.contains(&c.token)));
+    assert!(all.iter().any(|c| c.kind == CanaryKind::ApiKey && env_txt.contains(&c.token) && db_txt.contains(&c.token)));
+    assert!(all.iter().any(|c| c.kind == CanaryKind::BearerToken && env_txt.contains(&c.token) && db_txt.contains(&c.token)));
+    assert!(all.iter().any(|c| c.kind == CanaryKind::SshPubKey && c.token == expected_fp));
+    let ssh_hit = engine.match_ssh_pubkey(&expected_fp).expect("SSH pubkey canary must trip");
+    assert_eq!(ssh_hit.kind, CanaryKind::SshPubKey);
+
+    // Verify Tetragon TracingPolicy YAML watches canonical dir prefix + all 3 planted filenames.
+    let yaml_on_disk = std::fs::read_to_string(&tetragon_out).expect("read tetragon yaml");
+    assert_eq!(yaml_on_disk, out.tetragon_policy_yaml);
+    assert!(yaml_on_disk.contains("kind: TracingPolicy"));
+    assert!(yaml_on_disk.contains("security_file_open"));
+    assert!(yaml_on_disk.contains(&format!("{}/", out.dir)));
+    assert!(yaml_on_disk.contains(".env.production.bak"));
+    assert!(yaml_on_disk.contains("database.yml"));
+    assert!(yaml_on_disk.contains("id_ed25519_prod.pub"));
+
+    // Refuses overwrite without --force, succeeds with --force, and rejects symlinks always.
+    let err = plant_canaries(&cfg_path, &cfg, &plant_dir, Some(&tetragon_out), false)
+        .expect_err("must refuse overwrite without force");
+    assert!(matches!(err, CliError::AlreadyExists(_)), "unexpected err: {err}");
+
+    let forced = plant_canaries(&cfg_path, &cfg, &plant_dir, Some(&tetragon_out), true)
+        .expect("plant_canaries with force");
+    assert_eq!(forced.canaries_registered, 4);
+
+    #[cfg(unix)]
+    {
+        let sym_dir = dir.path().join("sym-target");
+        std::os::unix::fs::symlink(&plant_dir, &sym_dir).expect("create symlink");
+        let sym_err = plant_canaries(&cfg_path, &cfg, &sym_dir, None, true)
+            .expect_err("must refuse symlink dir even with force");
+        assert!(sym_err.to_string().contains("symlink"), "unexpected err: {sym_err}");
+    }
+
+    // Verify CLI subcommand `haldir canary plant -c ... --dir ...`.
+    let cli_dir = dir.path().join("cli-decoys");
+    let bin = env!("CARGO_BIN_EXE_haldir");
+    let cli_out = Command::new(bin)
+        .args(["canary", "plant", "-c"])
+        .arg(&cfg_path)
+        .args(["--dir"])
+        .arg(&cli_dir)
+        .output()
+        .expect("run haldir canary plant");
+    assert!(cli_out.status.success(), "stderr: {}", String::from_utf8_lossy(&cli_out.stderr));
+    let parsed: Value = serde_json::from_slice(&cli_out.stdout).expect("valid plant json");
+    assert_eq!(parsed["canaries_registered"], 4);
+    assert_eq!(parsed["files_written"].as_array().map(Vec::len), Some(3));
+}
+
+#[test]
+fn test_forensic_report_correlates_multi_layer_and_cross_ip_kill_chain_campaigns() {
+    use haldir_cli::cli::ReportFormatArg;
+    use haldir_cli::report::{ReportOptions, build_forensic_report, render_json, render_markdown};
+
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("haldir.db");
+    let store = SqliteStore::open(&db_path).expect("open sqlite");
+    let ts = now_ms();
+    let ip_web: IpAddr = "198.51.100.50".parse().expect("ip1");
+    let ip_ssh: IpAddr = "203.0.113.88".parse().expect("ip2");
+    let shared_cid = CanaryId([0xca, 0xfe, 0xba, 0xbe, 0x01, 0x02, 0x03, 0x04]);
+
+    let events = [
+        (ts, ip_web, ActorClass::AiAgent, ContainmentState::Monitored, Some(CanaryKind::ApiKey), "internal_api_decoy", "internal_api:/internal/config"),
+        (ts + 5_000, ip_web, ActorClass::AiAgent, ContainmentState::Tarpitted, Some(CanaryKind::SemanticNonce), "tarpit", "waf_detection:syntactic_sqli:union_select"),
+        (ts + 10_000, ip_ssh, ActorClass::HumanAttacker, ContainmentState::Blocked, Some(CanaryKind::SshPubKey), "deny_blocked", "ssh_pubkey_replay"),
+        (ts + 15_000, ip_ssh, ActorClass::HumanAttacker, ContainmentState::Blocked, Some(CanaryKind::SshPubKey), "deny_blocked", "tetragon:kprobe:security_file_open"),
+    ];
+    for (idx, (t, ip, cls, state, kind, dec, reason)) in events.into_iter().enumerate() {
+        let act = EnforcementAction::AuditOnly { reason: reason.to_owned() };
+        store
+            .record_trip_and_enqueue_atomic(
+                &CanaryTripRecord {
+                    timestamp_ms: t,
+                    actor: ActorKey::Ip(ip),
+                    canary_id: shared_cid,
+                    kind: kind.unwrap_or(CanaryKind::Route),
+                    token_hash: [idx as u8; 32],
+                    source: reason.to_owned(),
+                    action: act.clone(),
+                    shadow_mode: false,
+                },
+                &[],
+                &AuditRecord {
+                    timestamp_ms: t,
+                    actor: ActorKey::Ip(ip),
+                    actor_class: cls,
+                    containment: state,
+                    offense_count: (idx as u32) + 1,
+                    canary_id: Some(shared_cid),
+                    canary_kind: kind,
+                    action: Some(act),
+                    decision: dec.to_owned(),
+                    shadow_mode: false,
+                    reason: reason.to_owned(),
+                },
+            )
+            .expect("record kill-chain audit");
+    }
+
+    let opts = ReportOptions {
+        config_path: None,
+        sqlite_path: Some(db_path.clone()),
+        actor_filter: None,
+        format: ReportFormatArg::Markdown,
+        since_hours: 0,
+        limit: 1_000,
+        output: None,
+    };
+    let report = build_forensic_report(&store, "haldir.db", &opts, ts + 20_000).expect("report");
+    let _ = store.close();
+
+    assert_eq!(report.summary.coordinated_campaigns, 1);
+    assert_eq!(report.coordinated_campaigns.len(), 1);
+    let camp = &report.coordinated_campaigns[0];
+    assert_eq!(camp.severity, "critical");
+    assert_eq!(camp.actor_ips, vec!["198.51.100.50", "203.0.113.88"]);
+    assert!(camp.layers.len() >= 3);
+    assert_eq!(camp.linked_canary_ids, vec!["cafebabe01020304"]);
+
+    let md = render_markdown(&report);
+    assert!(md.contains("## Coordinated Kill-Chain Campaigns"), "missing campaigns section:\n{md}");
+    assert!(md.contains(&camp.campaign_id), "missing campaign_id:\n{md}");
+    assert!(md.contains("198.51.100.50") && md.contains("203.0.113.88"));
+    assert!(md.contains("cafebabe01020304"));
+    assert!(md.contains("kernel_tetragon"));
+
+    let json = render_json(&report).expect("render json");
+    let parsed: Value = serde_json::from_str(&json).expect("valid report json");
+    assert_eq!(parsed["summary"]["coordinated_campaigns"], 1);
+    assert_eq!(parsed["coordinated_campaigns"][0]["severity"], "critical");
+    assert_eq!(parsed["coordinated_campaigns"][0]["campaign_id"], camp.campaign_id);
 }

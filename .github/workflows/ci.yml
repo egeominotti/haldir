@@ -211,3 +211,49 @@ jobs:
 
       - name: Check haldir-enforce with ebpf feature (MSRV 1.98)
         run: cargo +1.98 check --locked -p haldir-enforce --features ebpf
+
+  supply-chain-and-security:
+    name: Supply-Chain & Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98"
+
+      - name: Check dependencies with cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: "--locked --all-features"
+          command-arguments: "advisories bans licenses sources"
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit Cargo.lock against RustSec advisories
+        run: cargo audit
+
+      - name: Verify fuzz crate manifest and targets
+        run: |
+          cargo metadata --manifest-path fuzz/Cargo.toml --no-deps --format-version 1 \
+            | python3 -c '
+          import json, sys
+          meta = json.load(sys.stdin)
+          bins = sorted(t["name"] for p in meta["packages"] for t in p["targets"] if "bin" in t["kind"])
+          expected = [
+              "fuzz_camouflage",
+              "fuzz_canonical",
+              "fuzz_exploit_traps",
+              "fuzz_proxy_v2",
+              "fuzz_sanitizer",
+              "fuzz_tetragon_json",
+              "fuzz_vfs_shell",
+              "fuzz_waf",
+          ]
+          assert len(bins) == 8 and bins == expected, f"unexpected fuzz targets: {bins}"
+          print(f"Verified {len(bins)} fuzz targets: {bins}")
+          '

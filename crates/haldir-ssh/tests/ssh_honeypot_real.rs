@@ -183,6 +183,8 @@ fn build_proxy_v2_ipv4(src_ip: Ipv4Addr) -> Vec<u8> {
 #[tokio::test]
 async fn test_real_ssh_auth_realism_and_vfs_persistence() {
     let mut cfg = SshServerConfig::new(test_policy(PathBuf::from("unused")));
+    cfg.policy.ssh.accepted_credentials =
+        vec!["root:hunter2".to_owned(), "deploy:anything".to_owned()];
     cfg.auth_rejection_delay = Duration::from_millis(20);
     let harness = TestHarness::start(cfg, vec![]);
 
@@ -379,6 +381,7 @@ async fn test_real_ssh_pubkey_canary_and_env_read_triggers_enforcement() {
     // Part B: Reading /srv/app/.env and replaying its AKIA canary triggers Drop + outbox row.
     let mut cfg_b = SshServerConfig::new(test_policy(PathBuf::from("unused")));
     cfg_b.policy.ssh.reject_first_n_auth_attempts = 0;
+    cfg_b.policy.ssh.accepted_credentials = vec!["deploy:pw".to_owned()];
     cfg_b.auth_rejection_delay = Duration::from_millis(10);
     let harness_b = TestHarness::start(cfg_b, vec![]);
     let (handler_b, _) = TestClient::new();
@@ -421,6 +424,7 @@ async fn test_real_ssh_pubkey_canary_and_env_read_triggers_enforcement() {
     // Part C: Reading /srv/app/README.md and replaying its semantic nonce triggers Tarpit + outbox.
     let mut cfg_c = SshServerConfig::new(test_policy(PathBuf::from("unused")));
     cfg_c.policy.ssh.reject_first_n_auth_attempts = 0;
+    cfg_c.policy.ssh.accepted_credentials = vec!["deploy:pw".to_owned()];
     cfg_c.auth_rejection_delay = Duration::from_millis(10);
     let harness_c = TestHarness::start(cfg_c, vec![]);
     let (handler_c, _) = TestClient::new();
@@ -459,12 +463,13 @@ async fn test_real_ssh_pubkey_canary_and_env_read_triggers_enforcement() {
     let _ = session_c.disconnect(Disconnect::ByApplication, "", "").await;
     harness_c.stop().await;
 
-    // Part D: Unknown non-canary pubkey respects reject_first_n = 1.
+    // Part D: Unknown non-canary pubkey respects reject_first_n = 1 when explicitly enabled.
     let unknown_key =
         PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519).expect("keygen");
     let unknown_key = Arc::new(unknown_key);
     let mut cfg_d = SshServerConfig::new(test_policy(PathBuf::from("unused")));
     cfg_d.policy.ssh.reject_first_n_auth_attempts = 1;
+    cfg_d.policy.ssh.allow_any_publickey = true;
     cfg_d.auth_rejection_delay = Duration::from_millis(10);
     let harness_d = TestHarness::start(cfg_d, vec![]);
     let (handler_d, _) = TestClient::new();
@@ -504,6 +509,7 @@ async fn test_real_ssh_slow_banner_tarpit_bulkhead() {
     policy.ssh.proxy_protocol_v2 = true;
     policy.ssh.reject_first_n_auth_attempts = 0;
     policy.ssh.ssh_tarpit_permits = 1;
+    policy.ssh.accepted_credentials = vec!["deploy:pw".to_owned()];
     policy.trusted_proxies = vec!["127.0.0.0/8".parse().expect("cidr")];
     let mut cfg = SshServerConfig::new(policy);
     cfg.tarpit_interval = Duration::from_millis(120);
@@ -542,6 +548,10 @@ async fn test_real_ssh_slow_banner_tarpit_bulkhead() {
     let first_line_at = Instant::now();
     assert!(!first_line.starts_with("SSH-"), "must be pre-banner line");
     assert!(first_line.ends_with("\r\n"), "must end in CRLF: {first_line:?}");
+    assert!(
+        !first_line.to_ascii_lowercase().contains("haldir"),
+        "tarpit wire output must contain zero product fingerprint: {first_line:?}"
+    );
 
     // While permit #1 is held, a second blocked scanner is shed immediately.
     let shed_start = Instant::now();
@@ -597,6 +607,10 @@ async fn test_real_ssh_slow_banner_tarpit_bulkhead() {
     );
     assert!(!second_line.starts_with("SSH-"));
     assert!(second_line.ends_with("\r\n"));
+    assert!(
+        !second_line.to_ascii_lowercase().contains("haldir"),
+        "tarpit wire output must contain zero product fingerprint: {second_line:?}"
+    );
 
     harness.stop().await;
 }
@@ -617,6 +631,8 @@ async fn test_real_ssh_username_persona_root_and_custom_user() {
     };
     let mut cfg = SshServerConfig::new(test_policy(PathBuf::from("unused")));
     cfg.policy.ssh.reject_first_n_auth_attempts = 0;
+    cfg.policy.ssh.accepted_credentials =
+        vec!["root:toor".to_owned(), "ops-admin.1:secret".to_owned()];
     cfg.auth_rejection_delay = Duration::from_millis(10);
     let harness = TestHarness::start(cfg, vec![pubkey_canary]);
     let kex_cfg = client_config_with_kex(&[kex::MLKEM768X25519_SHA256]);

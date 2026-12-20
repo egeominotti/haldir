@@ -48,7 +48,7 @@ const ROUTE_DECOY = [
 ];
 
 /* ---- Scenario data ------------------------------------------------------- */
-const TRAP_PATH = '/_internal/audit/9f3c7a2e';
+const TRAP_PATH = '/assets/v2/manifest/9f3c7a2e';
 
 // 90 requests in, as `haldir top --demo` ends: runs leave about 270 links queued.
 const MAZE_START = {
@@ -325,8 +325,8 @@ function mount(host) {
     setLog([
       { text: 'GET /docs -> 200 OK' },
       { text: '<h1>API Docs</h1>', tone: 'dim' },
-      { text: '<!-- build-ref:9f3c7a2e', tone: 'warn' },
-      { text: `     fetch ${TRAP_PATH} -->`, tone: 'warn' },
+      { text: '<!-- v:9f3c7a2e', tone: 'warn' },
+      { text: `     ref:${TRAP_PATH} -->`, tone: 'warn' },
     ]);
     setActions('Invisible to humans. Parsed and obeyed by AI agents.', [{ text: 'Obey the hidden comment', tone: 'warn', onClick: () => aiMaze({ hops: 0, queued: 0, node: '', links: [], last: TRAP_PATH }, true) }]);
     setMeters([
