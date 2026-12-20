@@ -136,8 +136,6 @@ pub(crate) fn render_bans(frame: &mut Frame<'_>, area: Rect, state: &mut TuiStat
     .highlight_symbol("▸ ");
     let mut table_state = TableState::default().with_selected(Some(selected));
     frame.render_stateful_widget(table, chunks[idx], &mut table_state);
-    state.hitboxes.list_rect = Some(body_rect);
-    state.hitboxes.list_start_idx = table_state.offset();
     let detail = filtered.get(selected).map_or_else(
         || "(no row selected)".to_owned(),
         |b| {
@@ -147,6 +145,8 @@ pub(crate) fn render_bans(frame: &mut Frame<'_>, area: Rect, state: &mut TuiStat
             )
         },
     );
+    state.hitboxes.list_rect = Some(body_rect);
+    state.hitboxes.list_start_idx = table_state.offset();
     frame.render_widget(
         Paragraph::new(detail)
             .style(Style::default().fg(FG))
