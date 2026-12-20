@@ -29,7 +29,11 @@ fail() {
 
 # 1. Strict POSIX syntax check.
 sh -n "${INSTALL_SH}"
-pass "sh -n scripts/install.sh"
+if command -v dash >/dev/null 2>&1; then
+    dash -n "${INSTALL_SH}"
+fi
+bash --posix -n "${INSTALL_SH}"
+pass "sh -n, dash -n, and bash --posix -n scripts/install.sh"
 
 # 2. Detect matching platform artifact name.
 case "$(uname -s):$(uname -m)" in
@@ -83,6 +87,7 @@ for key in \
     'SystemCallArchitectures=native' \
     'SystemCallFilter=@system-service' \
     'MemoryDenyWriteExecute=true' \
+    'RemoveIPC=true' \
     'ReadWritePaths=/var/lib/haldir' \
     'CapabilityBoundingSet=' \
     'MemoryMax=256M' \
@@ -320,7 +325,7 @@ fi
 pass "systemd existing-key safety guard and POSIX glibc loader check"
 
 # 10. --profile validation, --help completeness, and updated Next steps.
-for flag in '--profile' '--offline-dir' '--rollback' '--doctor' '--json' 'HALDIR_PROFILE' 'HALDIR_OFFLINE_DIR'; do
+for flag in '--profile' '--proxy' '--print-proxy' '--proxy-out' '--offline-dir' '--rollback' '--doctor' '--json' 'HALDIR_PROFILE' 'HALDIR_PROXY' 'HALDIR_OFFLINE_DIR'; do
     printf '%s\n' "${help_out}" | grep -qF -- "${flag}" || fail "--help missing '${flag}'"
 done
 for prof in default wordpress api mcp k8s; do
@@ -582,6 +587,193 @@ json_esc="$("${INSTALL_SH}" --dry-run --version 0.1.0 --bin-dir "${ESCAPED_DIR}"
 assert_json_payload "json_escape --json" "${json_esc}" \
     "status=ok" "action=install" "dry_run=true" "binary=${ESCAPED_DIR}/haldir"
 pass "--json verified for install, offline-dir, rollback, doctor (ok+err), dry-run, uninstall, and escaping"
+
+# 14b. --profile auto resolution + --dry-run --profile auto.
+auto_dry_out="$("${INSTALL_SH}" --dry-run --profile auto --version 0.1.0 --bin-dir "${TMP_ROOT}/dry-prof-auto")"
+printf '%s\n' "${auto_dry_out}" | grep -qF "Profile" || fail "--dry-run --profile auto missing Profile line"
+printf '%s\n' "${auto_dry_out}" | grep -qF "(auto-detected)" || fail "--dry-run --profile auto missing '(auto-detected)'"
+
+auto_json="$(HALDIR_PROFILE="auto" "${INSTALL_SH}" --dry-run --version 0.1.0 --bin-dir "${TMP_ROOT}/dry-prof-auto-json" --json)"
+python3 - "${auto_json}" <<'PY'
+import json, sys
+obj = json.loads(sys.argv[1])
+if obj.get("profile") not in ("default", "wordpress", "k8s"):
+    sys.stderr.write(f"expected concrete auto-resolved profile, got {obj.get('profile')!r}\n")
+    sys.exit(1)
+PY
+
+DETECT_WP_HTML="${TMP_ROOT}/detect-wp-html"
+mkdir -p "${DETECT_WP_HTML}/var/www/html"
+touch "${DETECT_WP_HTML}/var/www/html/wp-config.php"
+wp_html_json="$(HALDIR_DETECT_ROOT="${DETECT_WP_HTML}" "${INSTALL_SH}" --dry-run --profile auto --version 0.1.0 --json)"
+assert_json_payload "profile auto wp html" "${wp_html_json}" "profile=wordpress"
+
+DETECT_WP_SITE="${TMP_ROOT}/detect-wp-site"
+mkdir -p "${DETECT_WP_SITE}/var/www/blog"
+touch "${DETECT_WP_SITE}/var/www/blog/wp-config.php"
+wp_site_json="$(HALDIR_DETECT_ROOT="${DETECT_WP_SITE}" "${INSTALL_SH}" --dry-run --profile auto --version 0.1.0 --json)"
+assert_json_payload "profile auto wp /var/www/*" "${wp_site_json}" "profile=wordpress"
+
+DETECT_WP_SRV="${TMP_ROOT}/detect-wp-srv"
+mkdir -p "${DETECT_WP_SRV}/srv/shop"
+touch "${DETECT_WP_SRV}/srv/shop/wp-config.php"
+wp_srv_json="$(HALDIR_DETECT_ROOT="${DETECT_WP_SRV}" "${INSTALL_SH}" --dry-run --profile auto --version 0.1.0 --json)"
+assert_json_payload "profile auto wp /srv/*" "${wp_srv_json}" "profile=wordpress"
+
+DETECT_K8S_DIR="${TMP_ROOT}/detect-k8s-dir"
+mkdir -p "${DETECT_K8S_DIR}/etc/kubernetes"
+k8s_dir_json="$(HALDIR_DETECT_ROOT="${DETECT_K8S_DIR}" "${INSTALL_SH}" --dry-run --profile auto --version 0.1.0 --json)"
+assert_json_payload "profile auto k8s dir" "${k8s_dir_json}" "profile=k8s"
+
+DETECT_EMPTY="${TMP_ROOT}/detect-empty"
+DETECT_KUBELET_BIN="${TMP_ROOT}/detect-kubelet-bin"
+mkdir -p "${DETECT_EMPTY}" "${DETECT_KUBELET_BIN}"
+printf '#!/bin/sh\nexit 0\n' > "${DETECT_KUBELET_BIN}/kubelet"
+chmod 0755 "${DETECT_KUBELET_BIN}/kubelet"
+k8s_bin_prof="$(sh -eu -c ". \"${INSTALL_LIB}\"; PATH=\"${DETECT_KUBELET_BIN}\"; HALDIR_DETECT_ROOT=\"${DETECT_EMPTY}\"; PROFILE=auto; resolve_profile; printf '%s' \"\$PROFILE\"")"
+[[ "${k8s_bin_prof}" == "k8s" ]] || fail "expected kubelet in PATH to resolve auto profile to k8s, got '${k8s_bin_prof}'"
+
+default_prof="$(sh -eu -c ". \"${INSTALL_LIB}\"; PATH=\"${DETECT_EMPTY}\"; HALDIR_DETECT_ROOT=\"${DETECT_EMPTY}\"; PROFILE=auto; resolve_profile; printf '%s' \"\$PROFILE\"")"
+[[ "${default_prof}" == "default" ]] || fail "expected empty root/PATH to resolve auto profile to default, got '${default_prof}'"
+pass "--profile auto detection (wordpress html/var-www/srv, k8s dir/kubelet, default fallback) + --dry-run"
+
+# 14c. --print-proxy for all 6 proxies, security invariants, and invalid proxy rejection.
+nginx_snip="$("${INSTALL_SH}" --print-proxy nginx)"
+for token in \
+    'location = /_haldir/check' \
+    '127.0.0.1:9091' \
+    '$upstream_http_x_haldir_action' \
+    'location @haldir_denied' \
+    'proxy_buffering off;' \
+    '127.0.0.1:8080' \
+    'return 403'
+do
+    printf '%s\n' "${nginx_snip}" | grep -qF -- "${token}" || fail "--print-proxy nginx missing '${token}'"
+done
+if printf '%s\n' "${nginx_snip}" | grep -qF '$http_x_haldir_action'; then
+    fail "--print-proxy nginx must NEVER reference client-spoofable \$http_x_haldir_action"
+fi
+
+caddy_snip="$("${INSTALL_SH}" --print-proxy caddy)"
+for token in 'forward_auth 127.0.0.1:9091' 'uri /_haldir/check' '@tarpit' 'flush_interval -1' '127.0.0.1:8080' '@blocked' '403'; do
+    printf '%s\n' "${caddy_snip}" | grep -qF -- "${token}" || fail "--print-proxy caddy missing '${token}'"
+done
+
+traefik_snip="$("${INSTALL_SH}" --print-proxy traefik)"
+for token in '127.0.0.1:9091/_haldir/check?tarpit_status=418' 'haldir-tarpit-svc' '127.0.0.1:8080'; do
+    printf '%s\n' "${traefik_snip}" | grep -qF -- "${token}" || fail "--print-proxy traefik missing '${token}'"
+done
+
+envoy_snip="$("${INSTALL_SH}" --print-proxy envoy)"
+for token in 'envoy.filters.http.ext_authz' 'http://127.0.0.1:9091' 'path_prefix: /_haldir/check' 'port_value: 9091' 'port_value: 8080'; do
+    printf '%s\n' "${envoy_snip}" | grep -qF -- "${token}" || fail "--print-proxy envoy missing '${token}'"
+done
+
+haproxy_snip="$("${INSTALL_SH}" --print-proxy haproxy)"
+for token in '127.0.0.1:9091' '127.0.0.1:8080' 'send-proxy-v2' 'deny_status 403'; do
+    printf '%s\n' "${haproxy_snip}" | grep -qF -- "${token}" || fail "--print-proxy haproxy missing '${token}'"
+done
+
+k8s_snip="$("${INSTALL_SH}" --print-proxy k8s)"
+for token in ':9091/_haldir/check' '$upstream_http_x_haldir_action' 'proxy_buffering off;' ':8080' '@haldir_denied'; do
+    printf '%s\n' "${k8s_snip}" | grep -qF -- "${token}" || fail "--print-proxy k8s missing '${token}'"
+done
+if printf '%s\n' "${k8s_snip}" | grep -qF '$http_x_haldir_action'; then
+    fail "--print-proxy k8s must NEVER reference client-spoofable \$http_x_haldir_action"
+fi
+
+for bad_print in bogus all none auto; do
+    if "${INSTALL_SH}" --print-proxy "${bad_print}" >/dev/null 2>&1; then
+        fail "expected --print-proxy '${bad_print}' to fail"
+    fi
+done
+if "${INSTALL_SH}" --dry-run --proxy bogus --version 0.1.0 >/dev/null 2>&1; then
+    fail "expected --proxy bogus to fail"
+fi
+pass "--print-proxy verified for all 6 proxies (nginx/caddy/traefik/envoy/haproxy/k8s) and rejected bogus values"
+
+# 14d. --proxy all --proxy-out <tmpdir> (dry-run + offline), single/none, and detect_proxy().
+PROXY_ALL_DIR="${TMP_ROOT}/proxy-all-dry"
+proxy_all_out="$("${INSTALL_SH}" --dry-run --proxy all --proxy-out "${PROXY_ALL_DIR}" --version 0.1.0)"
+printf '%s\n' "${proxy_all_out}" | grep -qF "6 snippets" || fail "--proxy all --proxy-out missing '6 snippets' step"
+for pname in nginx caddy traefik envoy haproxy k8s; do
+    pfile="${PROXY_ALL_DIR}/${pname}.conf"
+    [[ -s "${pfile}" ]] || fail "missing or empty proxy snippet '${pfile}'"
+    expected_file="${TMP_ROOT}/expected-${pname}.conf"
+    "${INSTALL_SH}" --print-proxy "${pname}" > "${expected_file}"
+    cmp -s "${pfile}" "${expected_file}" || fail "written snippet '${pfile}' differs from --print-proxy ${pname}"
+done
+
+PROXY_OFFLINE_OUT="${TMP_ROOT}/proxy-all-offline"
+HALDIR_DOWNLOAD_BASE="https://invalid.invalid" \
+    "${INSTALL_SH}" --offline-dir "${OFFLINE_GOOD}" --proxy all --proxy-out "${PROXY_OFFLINE_OUT}" \
+    --no-modify-path --bin-dir "${TMP_ROOT}/proxy-offline-bin" >/dev/null
+for pname in nginx caddy traefik envoy haproxy k8s; do
+    [[ -s "${PROXY_OFFLINE_OUT}/${pname}.conf" ]] || fail "offline --proxy all missing '${pname}.conf'"
+done
+
+PROXY_SINGLE_DIR="${TMP_ROOT}/proxy-single"
+"${INSTALL_SH}" --dry-run --proxy nginx --proxy-out "${PROXY_SINGLE_DIR}" --version 0.1.0 >/dev/null
+[[ -s "${PROXY_SINGLE_DIR}/nginx.conf" ]] || fail "--proxy nginx --proxy-out did not write nginx.conf"
+[[ ! -e "${PROXY_SINGLE_DIR}/caddy.conf" ]] || fail "--proxy nginx --proxy-out unexpectedly wrote caddy.conf"
+
+PROXY_NONE_DIR="${TMP_ROOT}/proxy-none"
+"${INSTALL_SH}" --dry-run --proxy none --proxy-out "${PROXY_NONE_DIR}" --version 0.1.0 >/dev/null
+[[ ! -e "${PROXY_NONE_DIR}/nginx.conf" ]] || fail "--proxy none --proxy-out unexpectedly wrote nginx.conf"
+
+for pair in "nginx:nginx" "caddy:caddy" "traefik:traefik" "haproxy:haproxy" "envoy:envoy" "kubectl:k8s"; do
+    cmd_name="${pair%%:*}"
+    exp_proxy="${pair##*:}"
+    stub_dir="${TMP_ROOT}/stub-${cmd_name}"
+    mkdir -p "${stub_dir}"
+    printf '#!/bin/sh\nexit 0\n' > "${stub_dir}/${cmd_name}"
+    chmod 0755 "${stub_dir}/${cmd_name}"
+    got_proxy="$(sh -eu -c ". \"${INSTALL_LIB}\"; PATH=\"${stub_dir}\"; detect_proxy")"
+    [[ "${got_proxy}" == "${exp_proxy}" ]] || fail "detect_proxy with '${cmd_name}' returned '${got_proxy}', expected '${exp_proxy}'"
+done
+got_none="$(sh -eu -c ". \"${INSTALL_LIB}\"; PATH=\"${DETECT_EMPTY}\"; detect_proxy")"
+[[ "${got_none}" == "none" ]] || fail "detect_proxy with empty PATH returned '${got_none}', expected 'none'"
+pass "--proxy all --proxy-out wrote all 6 verified snippets + detect_proxy() verified for all 6 proxies & none"
+
+# 14e. Zero-friction PATH hint and --systemd Next-Steps UX.
+PATH_HINT_HOME="${TMP_ROOT}/path-hint-home"
+mkdir -p "${PATH_HINT_HOME}"
+PATH_HINT_BIN="${PATH_HINT_HOME}/.haldir/bin"
+path_hint_out="$(HOME="${PATH_HINT_HOME}" HALDIR_DOWNLOAD_BASE="${BASE_URL}" \
+    "${INSTALL_SH}" --version 0.1.0 --no-modify-path --bin-dir "${PATH_HINT_BIN}")"
+python3 - "${path_hint_out}" <<'PY'
+import sys
+lines = [line.rstrip() for line in sys.argv[1].splitlines()]
+want_export = '  export PATH="$HOME/.haldir/bin:$PATH"   # or open a new shell'
+want_demo = '  haldir top --demo'
+try:
+    idx = lines.index(want_export)
+except ValueError:
+    sys.stderr.write(f"missing exact PATH export hint line in output:\n{sys.argv[1]}\n")
+    sys.exit(1)
+if idx + 1 >= len(lines) or lines[idx + 1] != want_demo:
+    got = lines[idx + 1] if idx + 1 < len(lines) else "<EOF>"
+    sys.stderr.write(f"expected '{want_demo}' immediately after PATH hint, got {got!r}\n")
+    sys.exit(1)
+PY
+
+in_path_out="$(PATH="${PATH_HINT_BIN}:${PATH}" HOME="${PATH_HINT_HOME}" HALDIR_DOWNLOAD_BASE="${BASE_URL}" \
+    "${INSTALL_SH}" --version 0.1.0 --no-modify-path --bin-dir "${PATH_HINT_BIN}")"
+if printf '%s\n' "${in_path_out}" | grep -qF 'export PATH='; then
+    fail "Next steps printed export PATH= even though BIN_DIR was already in PATH"
+fi
+
+systemd_next="$(sh -eu -c ". \"${INSTALL_LIB}\"; DO_SYSTEMD=1; QUIET=0; PROXY_WRITTEN_COUNT=1; PROXY_WRITTEN_DIR=/etc/haldir/proxies; PROXY_WRITTEN_LIST=nginx; print_next_steps")"
+for token in \
+    '/etc/haldir/proxies/nginx.conf' \
+    'sudo systemctl status haldir' \
+    'sudo systemctl reload haldir' \
+    'haldir top' \
+    'haldir report'
+do
+    printf '%s\n' "${systemd_next}" | grep -qF -- "${token}" || fail "--systemd Next steps missing '${token}'"
+done
+pass "Zero-friction PATH hint (immediate haldir top --demo) and --systemd proxy Next steps UX"
 
 # 15. Real --from-source install into temp --bin-dir (optional skip via HALDIR_TEST_SKIP_SOURCE=1).
 if [[ "${HALDIR_TEST_SKIP_SOURCE:-0}" != "1" ]]; then

@@ -19,35 +19,29 @@
 
 Haldir is a self-hosted Rust active-deception proxy and perimeter honeypot (`HTTP`, `MCP`, `VLM`, `SSH`, optional Linux `XDP` / `Tetragon`) that traps autonomous AI agents and automated scanners without blocking real users.
 
-`Rust` · `Apache-2.0` · `Linux x64 / ARM64 / IoT` · `eBPF / XDP` · `TLA+ & Kani`
+`Rust` · `Apache-2.0` · `Linux x64 / ARM64 / IoT` · `eBPF / XDP` · `TLA+ & Kani` · [Docs](https://egeominotti.github.io/haldir/)
 
 ![Haldir live demo — AI agent trapped in zero-LLM maze](assets/haldir-demo.gif)
 
 ## Quickstart
 
-**Fast install (Linux x64 / ARM64 / IoT `musl` — pinned `v0.1.0`, SHA-256 + Sigstore provenance):**
+**Try in 5 seconds (Linux x64 / ARM64 / IoT `musl` — SHA-256 verified automatically):**
 
 ```bash
-curl -fsSLO https://github.com/egeominotti/haldir/releases/download/v0.1.0/install.sh
-sh install.sh --version v0.1.0 --verify-attestation
-haldir top --demo        # watch an AI agent get trapped in 1 second (zero LLM)
+curl -fsSLO https://github.com/egeominotti/haldir/releases/latest/download/install.sh
+sh install.sh && haldir top --demo
 ```
 
-**Enterprise production deployment (hardened `systemd`, profiles, air-gapped, rollback, Ansible/Terraform JSON):**
+**Production in 10 seconds (hardened `systemd` + auto-detects WordPress/K8s & Nginx/Caddy/Traefik):**
 
 ```bash
-# Hardened systemd service + vertical decoy pack (default|wordpress|api|mcp|k8s)
-sudo sh install.sh --version v0.1.0 --systemd --profile wordpress
-
-# Air-gapped / offline mirror + machine-readable JSON output
-sudo sh install.sh --offline-dir ./haldir-bundle --systemd --json
-
-# Preflight security check, zero-downtime SIGHUP reload, and atomic rollback
-sh install.sh --doctor
-sudo systemctl reload haldir
-sudo sh install.sh --rollback --systemd
+sudo sh install.sh --systemd --profile auto          # writes proxy snippet to /etc/haldir/proxies/
+sh install.sh --print-proxy nginx                    # print ready-to-paste proxy config anytime
+sudo sh install.sh --offline-dir ./bundle --systemd --json   # air-gapped + Ansible/Terraform JSON
+sh install.sh --doctor   &&   sudo sh install.sh --rollback --systemd
 ```
 
+- **Pinned / Sigstore:** pass `--version v0.1.1` (and `--verify-attestation` if `gh` is installed).
 - **Docker Compose** (non-root distroless, `read_only`, `cap_drop: ALL`): `haldir init --output ./haldir.toml --data-dir ./haldir-data && chown -R 65532:65532 ./haldir-data && docker compose up --build`
 - **From source:** `git clone https://github.com/egeominotti/haldir.git && cd haldir && ./scripts/install.sh --from-source`
 
@@ -155,4 +149,4 @@ Memory footprint: `15–26 MiB` idle/bench (`38 MiB` flat under soak, `0` FD lea
 
 ---
 
-[`SECURITY.md`](SECURITY.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`LICENSE`](LICENSE) · [`haldir.example.toml`](haldir.example.toml) · [`deploy/proxies/`](deploy/proxies/) · [`deploy/observability/prometheus-alerts.yml`](deploy/observability/prometheus-alerts.yml) · [`deploy/tetragon/`](deploy/tetragon/)
+[**Docs**](https://egeominotti.github.io/haldir/) · [**Haldir-Bench (`HQI`)**](bench/haldir-bench/README.md) · [`SECURITY.md`](SECURITY.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`LICENSE`](LICENSE) · [`haldir.example.toml`](haldir.example.toml) · [`deploy/proxies/`](deploy/proxies/) · [`deploy/observability/prometheus-alerts.yml`](deploy/observability/prometheus-alerts.yml) · [`deploy/tetragon/`](deploy/tetragon/)

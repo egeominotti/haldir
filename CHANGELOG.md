@@ -5,6 +5,20 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-20
+
+### Added
+
+- **All-in-One Enterprise POSIX Installer (`scripts/install.sh`)**: Zero-friction quickstart (`sh install.sh && haldir top --demo`, root defaults to `/usr/local/bin`, SHA-256 verified automatically), `--profile auto` (WordPress/K8s auto-detection), `--proxy auto|all|none` & `--print-proxy <nginx|caddy|traefik|envoy|haproxy|k8s>` with embedded hardened snippets, `--offline-dir` air-gapped install, atomic `--rollback`, `--doctor` preflight & `0600` key audit, `--json` Ansible/Terraform output, and `RemoveIPC=true` systemd hardening.
+- **`Haldir-Bench` Quality Evaluation Framework (`bench/haldir-bench/`)**: Zero-dependency Python 3 live benchmark computing the 6-pillar **Haldir Quality Index (`HQI 0–100`)**, **Matthews Correlation Coefficient (`MCC`)**, cost asymmetry, deception fidelity, bulkhead resilience, and 5 hard disqualifiers.
+- **GitHub Pages Developer Documentation (`docs-site/` + `.github/workflows/pages.yml`)**: Static zero-slop dev docs with instant search (`⌘K`/`/`), 1-click copy, interactive proxy/profile/WAF tabs, and Dark/Light themes.
+
+### Fixed
+
+- **Exploit-Trap `AKIA` Cross-IP Revocation (`haldir-http`)**: Register all 6 deterministic exploit-trap AWS keypairs in `CanaryEngine` at startup and `SIGHUP` reload so replaying harvested `AKIA` keys via AWS SigV4 from any fresh IP immediately triggers `403` and `RevokeCredential`.
+- **Hybrid Reverse-Proxy Session Fingerprint Consistency (`haldir-core`)**: Ignore standard reverse-proxy forwarding headers (`X-Original-URI`, `X-Forwarded-Uri`, `X-Forwarded-Method`, `X-Forwarded-Host`, `X-Real-IP`, `Forwarded`, etc.) inside `compute_http_fingerprint` so `nat_safe_inline_blocking` stays consistent across `/_haldir/check` and inline `@haldir_denied`.
+- **Inline VLM Trap & SSH Persona Fidelity (`haldir-http`, `haldir-ssh`)**: Mounted `/_internal/verify` in `inline` mode and aligned SSH decoy shell username/prompt/`whoami`/`id` with the authenticated username (`root` -> `uid=0(root)`).
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

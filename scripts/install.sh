@@ -11,12 +11,23 @@ if [ -n "$BIN_DIR" ]; then
     BIN_DIR_EXPLICIT=1
 fi
 PROFILE_EXPLICIT=0
+PROFILE_AUTO=0
 if [ -n "${HALDIR_PROFILE:-}" ]; then
     PROFILE="$HALDIR_PROFILE"
     PROFILE_EXPLICIT=1
 else
     PROFILE="default"
 fi
+PROXY_MODE="${HALDIR_PROXY:-auto}"
+PROXY_EXPLICIT=0
+if [ -n "${HALDIR_PROXY:-}" ]; then
+    PROXY_EXPLICIT=1
+fi
+PRINT_PROXY=""
+PROXY_OUT_DIR=""
+PROXY_WRITTEN_DIR=""
+PROXY_WRITTEN_LIST=""
+PROXY_WRITTEN_COUNT=0
 OFFLINE_DIR="${HALDIR_OFFLINE_DIR:-}"
 CONFIG_PATH=""
 NO_MODIFY_PATH="${HALDIR_NO_MODIFY_PATH:-0}"
@@ -214,10 +225,14 @@ Usage: install.sh [OPTIONS]
 
 Options:
   --version <ver>       Install specific release version (e.g. 0.1.0 or v0.1.0; default: latest)
-  --profile <name>      Starter decoy pack profile: default|wordpress|api|mcp|k8s (default: default)
+  --profile <name>      Starter decoy pack profile: auto|default|wordpress|api|mcp|k8s (default: default)
+  --proxy <name>        Reverse-proxy snippet for --systemd/--proxy-out:
+                        auto|nginx|caddy|traefik|envoy|haproxy|k8s|all|none (default: auto)
+  --print-proxy <name>  Print hardened reverse-proxy config (nginx|caddy|traefik|envoy|haproxy|k8s) and exit
+  --proxy-out <dir>     Write resolved reverse-proxy snippet(s) into <dir> (works without root or with --dry-run)
   --offline-dir <dir>   Air-gapped install from local directory containing archive & SHA256SUMS
   --from-source         Build and install from a local Haldir git checkout (cargo --locked)
-  --bin-dir <dir>       Target install directory (default: \$HOME/.haldir/bin, or /usr/local/bin with --systemd)
+  --bin-dir <dir>       Target install directory (default: /usr/local/bin as root or --systemd, else \$HOME/.haldir/bin)
   --config <path>       Optional haldir.toml path for --doctor validation
   --no-modify-path      Do not edit shell profile files to add bin dir to PATH
   --verify-attestation  Verify GitHub Sigstore build provenance via 'gh attestation verify'
@@ -235,6 +250,7 @@ Environment variables:
   HALDIR_DOWNLOAD_BASE       Release host base URL (default: https://github.com/$REPO)
   HALDIR_VERSION             Default version (overridden by --version)
   HALDIR_PROFILE             Default init profile (overridden by --profile)
+  HALDIR_PROXY               Default reverse-proxy mode (overridden by --proxy)
   HALDIR_OFFLINE_DIR         Default air-gapped artifact directory (overridden by --offline-dir)
   HALDIR_INSTALL_DIR         Default install directory (overridden by --bin-dir)
   HALDIR_NO_MODIFY_PATH      Set to 1 to skip PATH modification
@@ -251,9 +267,25 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         --profile)
-            [ $# -ge 2 ] && [ -n "$2" ] || die "--profile requires a value (default|wordpress|api|mcp|k8s)"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--profile requires a value (auto|default|wordpress|api|mcp|k8s)"
             PROFILE="$2"
             PROFILE_EXPLICIT=1
+            shift 2
+            ;;
+        --proxy)
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--proxy requires a value (auto|nginx|caddy|traefik|envoy|haproxy|k8s|all|none)"
+            PROXY_MODE="$2"
+            PROXY_EXPLICIT=1
+            shift 2
+            ;;
+        --print-proxy)
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--print-proxy requires a proxy name (nginx|caddy|traefik|envoy|haproxy|k8s)"
+            PRINT_PROXY="$2"
+            shift 2
+            ;;
+        --proxy-out)
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--proxy-out requires a directory path"
+            PROXY_OUT_DIR="$2"
             shift 2
             ;;
         --offline-dir)
@@ -327,8 +359,8 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-if [ -z "$BIN_DIR" ]; then
-    if [ "$DO_SYSTEMD" -eq 1 ]; then
+if [ -z "$PRINT_PROXY" ] && [ -z "$BIN_DIR" ]; then
+    if [ "$DO_SYSTEMD" -eq 1 ] || [ "$(id -u)" -eq 0 ]; then
         BIN_DIR="/usr/local/bin"
     else
         [ -n "${HOME:-}" ] || die "HOME is unset; pass --bin-dir <dir>"
@@ -341,13 +373,544 @@ JSON_BINARY="$TARGET_BIN"
 
 validate_profile() {
     case "$PROFILE" in
-        default|wordpress|api|mcp|k8s)
+        auto|default|wordpress|api|mcp|k8s)
             return 0
             ;;
         *)
-            die "invalid profile '$PROFILE' (expected: default, wordpress, api, mcp, or k8s)"
+            die "invalid profile '$PROFILE' (expected: auto, default, wordpress, api, mcp, or k8s)"
             ;;
     esac
+}
+
+resolve_profile() {
+    if [ "$PROFILE" != "auto" ]; then
+        return 0
+    fi
+    PROFILE_AUTO=1
+    detect_root="${HALDIR_DETECT_ROOT:-}"
+    for wp_cfg in \
+        "${detect_root}/var/www/html/wp-config.php" \
+        "${detect_root}/var/www"/*/wp-config.php \
+        "${detect_root}/srv"/*/wp-config.php
+    do
+        if [ -f "$wp_cfg" ]; then
+            PROFILE="wordpress"
+            return 0
+        fi
+    done
+    if command -v kubelet >/dev/null 2>&1 || [ -d "${detect_root}/etc/kubernetes" ]; then
+        PROFILE="k8s"
+        return 0
+    fi
+    PROFILE="default"
+}
+
+profile_display() {
+    if [ "$PROFILE_AUTO" -eq 1 ]; then
+        printf '%s (auto-detected)' "$PROFILE"
+    else
+        printf '%s' "$PROFILE"
+    fi
+}
+
+validate_proxy_mode() {
+    case "$PROXY_MODE" in
+        auto|nginx|caddy|traefik|envoy|haproxy|k8s|all|none)
+            return 0
+            ;;
+        *)
+            die "invalid proxy '$PROXY_MODE' (expected: auto, nginx, caddy, traefik, envoy, haproxy, k8s, all, or none)"
+            ;;
+    esac
+}
+
+validate_proxy_name() {
+    case "$1" in
+        nginx|caddy|traefik|envoy|haproxy|k8s)
+            return 0
+            ;;
+        *)
+            die "invalid proxy name '$1' (expected: nginx, caddy, traefik, envoy, haproxy, or k8s)"
+            ;;
+    esac
+}
+
+detect_proxy() {
+    if command -v nginx >/dev/null 2>&1; then
+        printf '%s\n' "nginx"
+    elif command -v caddy >/dev/null 2>&1; then
+        printf '%s\n' "caddy"
+    elif command -v traefik >/dev/null 2>&1; then
+        printf '%s\n' "traefik"
+    elif command -v haproxy >/dev/null 2>&1; then
+        printf '%s\n' "haproxy"
+    elif command -v envoy >/dev/null 2>&1; then
+        printf '%s\n' "envoy"
+    elif command -v kubectl >/dev/null 2>&1; then
+        printf '%s\n' "k8s"
+    else
+        printf '%s\n' "none"
+    fi
+}
+
+resolve_proxy_list() {
+    case "$PROXY_MODE" in
+        none)
+            return 0
+            ;;
+        all)
+            printf '%s\n' "nginx caddy traefik envoy haproxy k8s"
+            ;;
+        auto)
+            detected_proxy="$(detect_proxy)"
+            if [ "$detected_proxy" != "none" ]; then
+                printf '%s\n' "$detected_proxy"
+            fi
+            ;;
+        nginx|caddy|traefik|envoy|haproxy|k8s)
+            printf '%s\n' "$PROXY_MODE"
+            ;;
+    esac
+}
+
+render_proxy_snippet() {
+    proxy_name="$1"
+    validate_proxy_name "$proxy_name"
+    case "$proxy_name" in
+        nginx)
+            cat <<'EOF'
+# Haldir universal auth_request integration for Nginx
+# Keeps proxy_intercept_errors off so real upstream 403s pass through untouched,
+# and captures Haldir's response header via $upstream_http_x_haldir_action
+# (never client-supplied request headers).
+# Assumes:
+#   - Real upstream app listens on 127.0.0.1:3000
+#   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
+#   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
+
+upstream real_app {
+    server 127.0.0.1:3000;
+    keepalive 64;
+}
+
+upstream haldir_check {
+    server 127.0.0.1:9091;
+    keepalive 32;
+}
+
+upstream haldir_tarpit {
+    server 127.0.0.1:8080;
+    keepalive 32;
+}
+
+server {
+    listen 80;
+    server_name example.internal;
+
+    location = /_haldir/check {
+        internal;
+        proxy_pass http://haldir_check/_haldir/check;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header X-Original-URI $request_uri;
+        proxy_set_header X-Forwarded-Uri $request_uri;
+        proxy_set_header X-Forwarded-Method $request_method;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_connect_timeout 50ms;
+        proxy_read_timeout 50ms;
+    }
+
+    location @haldir_denied {
+        if ($haldir_action != "tarpit") {
+            return 403 "Forbidden\n";
+        }
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_buffering off;
+        proxy_pass http://haldir_tarpit;
+    }
+
+    location / {
+        auth_request /_haldir/check;
+        auth_request_set $haldir_decision $upstream_http_x_haldir_decision;
+        auth_request_set $haldir_action $upstream_http_x_haldir_action;
+        proxy_intercept_errors off;
+        error_page 403 = @haldir_denied;
+
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_buffering off;
+        proxy_pass http://real_app;
+    }
+}
+EOF
+            ;;
+        caddy)
+            cat <<'EOF'
+# Haldir universal forward_auth integration for Caddy 2.x
+# Assumes:
+#   - Real upstream app listens on 127.0.0.1:3000
+#   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
+#   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
+
+example.internal {
+	handle {
+		forward_auth 127.0.0.1:9091 {
+			uri /_haldir/check
+			copy_headers X-Haldir-Decision X-Haldir-Action
+			header_up X-Forwarded-Uri {uri}
+			header_up X-Forwarded-Method {method}
+			header_up X-Forwarded-Host {host}
+			header_up X-Real-IP {remote_host}
+			@tarpit header X-Haldir-Action tarpit
+			handle_response @tarpit {
+				reverse_proxy 127.0.0.1:8080 {
+					flush_interval -1
+					header_up X-Real-IP {remote_host}
+					header_up X-Forwarded-For {remote_host}
+				}
+			}
+			@blocked header X-Haldir-Decision block
+			handle_response @blocked {
+				respond "Forbidden" 403
+			}
+		}
+
+		reverse_proxy 127.0.0.1:3000 {
+			flush_interval -1
+		}
+	}
+}
+EOF
+            ;;
+        traefik)
+            cat <<'EOF'
+# Haldir universal forwardAuth integration for Traefik v3
+# Uses ?tarpit_status=418 so the errors middleware catches ONLY Haldir tarpit decisions
+# without hijacking legitimate upstream 403 or Haldir hard-block 403 responses.
+# Assumes:
+#   - Real upstream app listens on 127.0.0.1:3000
+#   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
+#   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
+
+http:
+  middlewares:
+    haldir-check:
+      forwardAuth:
+        address: "http://127.0.0.1:9091/_haldir/check?tarpit_status=418"
+        trustForwardHeader: true
+        authResponseHeaders:
+          - "X-Haldir-Decision"
+          - "X-Haldir-Action"
+    haldir-tarpit-errors:
+      errors:
+        status:
+          - "418"
+        service: haldir-tarpit-svc
+        query: "/{url}"
+
+  routers:
+    app-router:
+      rule: "Host(`example.internal`)"
+      entryPoints:
+        - websecure
+      middlewares:
+        - haldir-tarpit-errors
+        - haldir-check
+      service: real-app-svc
+
+  services:
+    real-app-svc:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:3000"
+    haldir-tarpit-svc:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:8080"
+EOF
+            ;;
+        envoy)
+            cat <<'EOF'
+# Haldir ext_authz HTTP integration for Envoy Proxy (v3)
+# Assumes:
+#   - Real upstream app listens on 127.0.0.1:3000
+#   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
+#   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
+# Note: ext_authz returns 403 with X-Haldir-Decision / X-Haldir-Action directly;
+# add a Lua/Wasm filter targeting the haldir_tarpit cluster to stream tarpit responses.
+
+static_resources:
+  listeners:
+    - name: ingress_http
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 8000 }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: ingress_http
+                route_config:
+                  name: local_route
+                  virtual_hosts:
+                    - name: backend
+                      domains: ["*"]
+                      routes:
+                        - match: { prefix: "/" }
+                          route: { cluster: real_app }
+                http_filters:
+                  - name: envoy.filters.http.ext_authz
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+                      transport_api_version: V3
+                      failure_mode_allow: true
+                      http_service:
+                        server_uri:
+                          uri: http://127.0.0.1:9091
+                          cluster: haldir_check
+                          timeout: 0.05s
+                        path_prefix: /_haldir/check
+                        authorization_request:
+                          allowed_headers:
+                            patterns:
+                              - exact: authorization
+                              - exact: x-api-key
+                              - exact: cookie
+                              - exact: x-forwarded-for
+                              - exact: x-forwarded-uri
+                              - exact: user-agent
+                        authorization_response:
+                          allowed_client_headers:
+                            patterns:
+                              - exact: x-haldir-decision
+                              - exact: x-haldir-action
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+  clusters:
+    - name: real_app
+      type: STATIC
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: real_app
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: 3000 }
+    - name: haldir_check
+      type: STATIC
+      connect_timeout: 0.05s
+      load_assignment:
+        cluster_name: haldir_check
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: 9091 }
+    - name: haldir_tarpit
+      type: STATIC
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: haldir_tarpit
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: 8080 }
+EOF
+            ;;
+        haproxy)
+            cat <<'EOF'
+# Haldir integration for HAProxy (PROXY protocol v2 + /_haldir/check routing)
+# Assumes:
+#   - Real upstream app listens on 127.0.0.1:3000
+#   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
+#   - Haldir inline/tarpit listener (with proxy_protocol_v2 = true) listens on 127.0.0.1:8080
+
+global
+    log stdout format raw local0
+    maxconn 4096
+
+defaults
+    mode http
+    timeout connect 500ms
+    timeout client  30s
+    timeout server  30s
+
+frontend http_ingress
+    bind *:443 ssl crt /etc/ssl/certs/site.pem
+    option forwardfor
+
+    # lua.haldir_check queries http://127.0.0.1:9091/_haldir/check (fail-open)
+    # and sets txn.haldir_action / txn.haldir_decision from Haldir's response headers.
+    http-request lua.haldir_check if { path_beg / }
+    use_backend haldir_tarpit if { var(txn.haldir_action) -m str tarpit }
+    http-request deny deny_status 403 if { var(txn.haldir_decision) -m str block }
+
+    default_backend real_app
+
+backend real_app
+    option http-keep-alive
+    server app1 127.0.0.1:3000 check
+
+backend haldir_check
+    timeout connect 50ms
+    timeout server 50ms
+    server haldir_check1 127.0.0.1:9091 check
+
+backend haldir_tarpit
+    # Forward true client IP via binary PROXY protocol v2
+    server tarpit1 127.0.0.1:8080 send-proxy-v2 check
+EOF
+            ;;
+        k8s)
+            cat <<'EOF'
+# Haldir external auth integration for Kubernetes NGINX Ingress Controller
+# Captures Haldir's response header via $upstream_http_x_haldir_action
+# (never client-supplied request headers) with proxy_intercept_errors off.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: protected-app
+  namespace: production
+  annotations:
+    nginx.ingress.kubernetes.io/auth-url: "http://haldir-check.haldir.svc.cluster.local:9091/_haldir/check"
+    nginx.ingress.kubernetes.io/auth-method: "GET"
+    nginx.ingress.kubernetes.io/auth-response-headers: "X-Haldir-Decision,X-Haldir-Action"
+    nginx.ingress.kubernetes.io/auth-snippet: |
+      proxy_set_header X-Forwarded-Uri $request_uri;
+      proxy_set_header X-Original-URI $request_uri;
+      proxy_set_header X-Forwarded-Method $request_method;
+      proxy_set_header X-Forwarded-Host $host;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_connect_timeout 50ms;
+      proxy_read_timeout 50ms;
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      auth_request_set $haldir_action $upstream_http_x_haldir_action;
+      proxy_buffering off;
+      proxy_intercept_errors off;
+      error_page 403 = @haldir_denied;
+    nginx.ingress.kubernetes.io/server-snippet: |
+      location @haldir_denied {
+        if ($haldir_action != "tarpit") {
+          return 403 "Forbidden\n";
+        }
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_buffering off;
+        proxy_pass http://haldir-tarpit.haldir.svc.cluster.local:8080;
+      }
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: app.example.internal
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: real-app
+                port:
+                  number: 3000
+EOF
+            ;;
+    esac
+}
+
+write_proxy_snippets() {
+    out_dir="$1"
+    apply_owner="${2:-0}"
+    PROXY_WRITTEN_DIR=""
+    PROXY_WRITTEN_LIST=""
+    PROXY_WRITTEN_COUNT=0
+
+    proxy_list="$(resolve_proxy_list)"
+    if [ "$PROXY_MODE" = "none" ]; then
+        if [ "$PROXY_EXPLICIT" -eq 1 ] || [ "$DO_SYSTEMD" -eq 1 ] || [ -n "$PROXY_OUT_DIR" ]; then
+            step "Proxy" "disabled (--proxy none)"
+        fi
+        return 0
+    fi
+    if [ -z "$proxy_list" ]; then
+        step "Proxy" "none detected (run: install.sh --print-proxy nginx|caddy|traefik|envoy|haproxy|k8s)"
+        return 0
+    fi
+
+    if [ "$apply_owner" -eq 1 ]; then
+        install -d -m 0755 -o root -g "$SYSTEMD_GROUP" "$out_dir"
+    else
+        mkdir -p "$out_dir"
+    fi
+
+    for p_name in $proxy_list; do
+        dest_file="${out_dir%/}/${p_name}.conf"
+        render_proxy_snippet "$p_name" > "$dest_file"
+        chmod 0644 "$dest_file"
+        if [ "$apply_owner" -eq 1 ]; then
+            chown "root:${SYSTEMD_GROUP}" "$dest_file"
+        fi
+        if [ -z "$PROXY_WRITTEN_LIST" ]; then
+            PROXY_WRITTEN_LIST="$p_name"
+        else
+            PROXY_WRITTEN_LIST="${PROXY_WRITTEN_LIST} ${p_name}"
+        fi
+        PROXY_WRITTEN_COUNT=$((PROXY_WRITTEN_COUNT + 1))
+    done
+    PROXY_WRITTEN_DIR="${out_dir%/}"
+
+    if [ "$PROXY_WRITTEN_COUNT" -eq 1 ]; then
+        if [ "$PROXY_MODE" = "auto" ]; then
+            step "Proxy" "${PROXY_WRITTEN_LIST} (auto-detected) -> ${PROXY_WRITTEN_DIR}/${PROXY_WRITTEN_LIST}.conf"
+        else
+            step "Proxy" "${PROXY_WRITTEN_LIST} -> ${PROXY_WRITTEN_DIR}/${PROXY_WRITTEN_LIST}.conf"
+        fi
+    else
+        step "Proxy" "${PROXY_WRITTEN_COUNT} snippets -> ${PROXY_WRITTEN_DIR} (${PROXY_WRITTEN_LIST})"
+    fi
+}
+
+handle_dry_run_proxy() {
+    if [ -n "$PROXY_OUT_DIR" ]; then
+        write_proxy_snippets "$PROXY_OUT_DIR" 0
+    elif [ "$DO_SYSTEMD" -eq 1 ] || [ "$PROXY_EXPLICIT" -eq 1 ]; then
+        proxy_list="$(resolve_proxy_list)"
+        proxy_target_dir="${SYSTEMD_CONFIG_DIR}/proxies"
+        if [ "$PROXY_MODE" = "none" ]; then
+            step "Proxy" "[dry-run] disabled (--proxy none)"
+        elif [ -z "$proxy_list" ]; then
+            step "Proxy" "[dry-run] none detected (use --proxy <name> or --print-proxy <name>)"
+        else
+            p_count=0
+            p_single=""
+            for p_item in $proxy_list; do
+                p_count=$((p_count + 1))
+                p_single="$p_item"
+            done
+            if [ "$p_count" -eq 1 ]; then
+                step "Proxy" "[dry-run] ${p_single} -> ${proxy_target_dir}/${p_single}.conf"
+            else
+                step "Proxy" "[dry-run] ${p_count} snippets -> ${proxy_target_dir} (${proxy_list})"
+            fi
+        fi
+    fi
 }
 
 validate_base_url() {
@@ -610,6 +1173,7 @@ SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources @mount @raw-io @reboot @swap @clock @module @debug @obsolete
 LockPersonality=true
 MemoryDenyWriteExecute=true
+RemoveIPC=true
 CapabilityBoundingSet=
 MemoryMax=256M
 TasksMax=256
@@ -772,15 +1336,21 @@ provision_systemd() {
                 chmod 0600 "${SYSTEMD_DATA_DIR}/${secret_file}"
             fi
         done
-        step "Profile" "$PROFILE ($SYSTEMD_CONFIG)"
+        step "Profile" "$(profile_display) ($SYSTEMD_CONFIG)"
     else
         warn "Preserving existing $SYSTEMD_CONFIG"
+    fi
+
+    if [ -n "$PROXY_OUT_DIR" ]; then
+        write_proxy_snippets "$PROXY_OUT_DIR" 0
+    else
+        write_proxy_snippets "${SYSTEMD_CONFIG_DIR}/proxies" 1
     fi
 
     render_systemd_unit > "$SYSTEMD_UNIT"
     chmod 0644 "$SYSTEMD_UNIT"
     systemctl daemon-reload >/dev/null
-    systemctl enable haldir.service >/dev/null
+    systemctl enable --quiet haldir.service >/dev/null
     systemctl restart haldir.service >/dev/null
 
     check_systemd_health "$SYSTEMD_CONFIG"
@@ -912,15 +1482,37 @@ print_next_steps() {
     fi
     printf '\n%sNext steps:%s\n' "$C_BOLD" "$C_RESET"
     if [ "$DO_SYSTEMD" -eq 1 ]; then
+        if [ "$PROXY_WRITTEN_COUNT" -eq 1 ]; then
+            printf '  # Reverse proxy snippet: %s/%s.conf\n' "${PROXY_WRITTEN_DIR%/}" "$PROXY_WRITTEN_LIST"
+        elif [ "$PROXY_WRITTEN_COUNT" -gt 1 ]; then
+            printf '  # Reverse proxy snippets: %s/*.conf (%s)\n' "${PROXY_WRITTEN_DIR%/}" "$PROXY_WRITTEN_LIST"
+        fi
         printf '  sudo systemctl status haldir\n'
         printf '  sudo systemctl reload haldir   # zero-downtime SIGHUP\n'
         printf '  haldir top\n'
         printf '  haldir report\n\n'
     else
+        in_path=0
+        case ":${PATH:-}:" in
+            *":${BIN_DIR%/}:"*|*":${BIN_DIR}:"*)
+                in_path=1
+                ;;
+        esac
+        if [ "$in_path" -eq 0 ]; then
+            if [ -n "${HOME:-}" ] && [ "${BIN_DIR%/}" = "${HOME%/}/.haldir/bin" ]; then
+                printf '  export PATH="$HOME/.haldir/bin:$PATH"   # or open a new shell\n'
+            else
+                printf '  export PATH="%s:$PATH"   # or open a new shell\n' "${BIN_DIR%/}"
+            fi
+        fi
         printf '  haldir top --demo\n'
-        printf '  haldir init --profile %s && haldir run --config haldir.toml\n' "$PROFILE"
-        printf '  haldir top\n'
-        printf '  haldir report\n\n'
+        printf '  haldir init --profile %s && haldir run --config haldir.toml   # then: haldir top | haldir report\n' "$PROFILE"
+        if [ "$PROXY_WRITTEN_COUNT" -eq 1 ]; then
+            printf '  # Reverse proxy snippet: %s/%s.conf\n' "${PROXY_WRITTEN_DIR%/}" "$PROXY_WRITTEN_LIST"
+        elif [ "$PROXY_WRITTEN_COUNT" -gt 1 ]; then
+            printf '  # Reverse proxy snippets: %s/*.conf (%s)\n' "${PROXY_WRITTEN_DIR%/}" "$PROXY_WRITTEN_LIST"
+        fi
+        printf '\n'
     fi
 }
 
@@ -1184,6 +1776,12 @@ do_doctor() {
 }
 
 main() {
+    if [ -n "$PRINT_PROXY" ]; then
+        validate_proxy_name "$PRINT_PROXY"
+        render_proxy_snippet "$PRINT_PROXY"
+        return 0
+    fi
+
     detect_platform
 
     if [ "$DO_UNINSTALL" -eq 1 ]; then
@@ -1201,6 +1799,8 @@ main() {
     fi
 
     validate_profile
+    resolve_profile
+    validate_proxy_mode
 
     action_modes=$((DO_UNINSTALL + DO_ROLLBACK + DO_DOCTOR))
     if [ "$action_modes" -gt 1 ]; then
@@ -1234,10 +1834,11 @@ main() {
         step "Target" "${BIN_NAME} (from source)"
         step "Version" "source checkout ($REPO_ROOT)"
         if [ "$DO_SYSTEMD" -eq 1 ] || [ "$PROFILE_EXPLICIT" -eq 1 ]; then
-            step "Profile" "$PROFILE"
+            step "Profile" "$(profile_display)"
         fi
         if [ "$DRY_RUN" -eq 1 ]; then
             step "Installed" "[dry-run] would build & install -> $TARGET_BIN"
+            handle_dry_run_proxy
             if [ "$DO_SYSTEMD" -eq 1 ] && [ "$JSON_OUTPUT" -eq 0 ]; then
                 printf '\n# Rendered systemd unit (%s)\n' "$SYSTEMD_UNIT"
                 render_systemd_unit
@@ -1272,6 +1873,9 @@ main() {
             provision_systemd
         else
             update_shell_path
+            if [ -n "$PROXY_OUT_DIR" ]; then
+                write_proxy_snippets "$PROXY_OUT_DIR" 0
+            fi
         fi
     elif [ -n "$OFFLINE_DIR" ]; then
         JSON_ACTION="offline_install"
@@ -1285,12 +1889,13 @@ main() {
         step "Target" "$BIN_NAME"
         step "OfflineDir" "$OFFLINE_DIR"
         if [ "$DO_SYSTEMD" -eq 1 ] || [ "$PROFILE_EXPLICIT" -eq 1 ]; then
-            step "Profile" "$PROFILE"
+            step "Profile" "$(profile_display)"
         fi
         if [ "$DRY_RUN" -eq 1 ]; then
             step "Archive" "$offline_archive"
             step "Checksum" "$offline_sums"
             step "Installed" "[dry-run] -> $TARGET_BIN"
+            handle_dry_run_proxy
             if [ "$DO_SYSTEMD" -eq 1 ] && [ "$JSON_OUTPUT" -eq 0 ]; then
                 printf '\n# Rendered systemd unit (%s)\n' "$SYSTEMD_UNIT"
                 render_systemd_unit
@@ -1308,6 +1913,9 @@ main() {
             provision_systemd
         else
             update_shell_path
+            if [ -n "$PROXY_OUT_DIR" ]; then
+                write_proxy_snippets "$PROXY_OUT_DIR" 0
+            fi
         fi
     else
         JSON_ACTION="install"
@@ -1327,11 +1935,12 @@ main() {
             fi
             step "Version" "$tag_display"
             if [ "$DO_SYSTEMD" -eq 1 ] || [ "$PROFILE_EXPLICIT" -eq 1 ]; then
-                step "Profile" "$PROFILE"
+                step "Profile" "$(profile_display)"
             fi
             step "Download" "$archive_url"
             step "Checksum" "$sums_url"
             step "Installed" "[dry-run] -> $TARGET_BIN"
+            handle_dry_run_proxy
             if [ "$DO_SYSTEMD" -eq 1 ] && [ "$JSON_OUTPUT" -eq 0 ]; then
                 printf '\n# Rendered systemd unit (%s)\n' "$SYSTEMD_UNIT"
                 render_systemd_unit
@@ -1347,7 +1956,7 @@ main() {
         VER_NO_V="${TAG#v}"
         step "Version" "$TAG"
         if [ "$DO_SYSTEMD" -eq 1 ] || [ "$PROFILE_EXPLICIT" -eq 1 ]; then
-            step "Profile" "$PROFILE"
+            step "Profile" "$(profile_display)"
         fi
 
         need_binary=1
@@ -1380,6 +1989,9 @@ main() {
             provision_systemd
         else
             update_shell_path
+            if [ -n "$PROXY_OUT_DIR" ]; then
+                write_proxy_snippets "$PROXY_OUT_DIR" 0
+            fi
         fi
     fi
 
