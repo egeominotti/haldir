@@ -4,6 +4,7 @@ members = [
     "crates/haldir-core",
     "crates/haldir-ebpf-common",
     "crates/haldir-enforce",
+    "crates/haldir-http",
     "crates/haldir-llm",
     "crates/haldir-storage",
     "crates/haldir-tetragon",

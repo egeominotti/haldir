@@ -1,0 +1,86 @@
+# Haldir ext_authz HTTP integration for Envoy Proxy
+# Assumes:
+#   - Real upstream app listens on 127.0.0.1:3000
+#   - Haldir admin/sidecar listener (/_haldir/check) listens on 127.0.0.1:9090
+#   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
+
+static_resources:
+  listeners:
+    - name: ingress_http
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 8000 }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: ingress_http
+                route_config:
+                  name: local_route
+                  virtual_hosts:
+                    - name: backend
+                      domains: ["*"]
+                      routes:
+                        - match: { prefix: "/" }
+                          route: { cluster: real_app }
+                http_filters:
+                  - name: envoy.filters.http.ext_authz
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+                      transport_api_version: V3
+                      failure_mode_allow: true
+                      http_service:
+                        server_uri:
+                          uri: http://127.0.0.1:9090/_haldir/check
+                          cluster: haldir_admin
+                          timeout: 0.05s
+                        path_prefix: /_haldir/check
+                        authorization_request:
+                          allowed_headers:
+                            patterns:
+                              - exact: authorization
+                              - exact: x-api-key
+                              - exact: cookie
+                              - exact: x-forwarded-for
+                              - exact: x-forwarded-uri
+                              - exact: user-agent
+                        authorization_response:
+                          allowed_client_headers:
+                            patterns:
+                              - exact: x-haldir-decision
+                              - exact: x-haldir-action
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+  clusters:
+    - name: real_app
+      type: STATIC
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: real_app
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: 3000 }
+    - name: haldir_admin
+      type: STATIC
+      connect_timeout: 0.05s
+      load_assignment:
+        cluster_name: haldir_admin
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: 9090 }
+    - name: haldir_tarpit
+      type: STATIC
+      connect_timeout: 0.5s
+      load_assignment:
+        cluster_name: haldir_tarpit
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: 8080 }

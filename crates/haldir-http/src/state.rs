@@ -1,0 +1,106 @@
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use haldir_core::{ActorKey, ActorState, CanaryEngine, CognitiveTarpit, HaldirConfig};
+use haldir_enforce::BanTable;
+use haldir_llm::DeceptionLlm;
+use haldir_storage::SqliteStore;
+use thiserror::Error;
+use tokio::sync::{Semaphore, mpsc};
+
+const DEFAULT_PROXY_V2_TIMEOUT_MS: u64 = 250;
+const DEFAULT_TARPIT_CHUNK_DELAY_MS: u64 = 250;
+const DEFAULT_TARPIT_MAX_CHUNKS: usize = 32;
+const DEFAULT_TARPIT_MAX_SESSIONS: usize = 256;
+
+/// Callback invoked by `GET /metrics` to emit Prometheus exposition text.
+pub type MetricsRenderer = Arc<dyn Fn() -> String + Send + Sync>;
+
+/// Per-connection peer metadata injected before routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerInfo {
+    pub tcp_peer: IpAddr,
+    pub proxy_v2_ip: Option<IpAddr>,
+}
+
+/// Errors produced while validating, binding, or running [`HaldirHttpServer`](crate::HaldirHttpServer).
+#[derive(Debug, Error)]
+pub enum HttpError {
+    #[error("invalid HTTP server configuration: {0}")]
+    InvalidConfig(String),
+    #[error("failed to bind listener `{addr}`: {source}")]
+    Bind {
+        addr: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("listener i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("failed to build upstream HTTP client: {0}")]
+    ClientBuild(String),
+}
+
+/// Runtime tuning and policy configuration for [`HaldirHttpServer`](crate::HaldirHttpServer).
+#[derive(Debug, Clone)]
+pub struct HttpServerConfig {
+    pub policy: HaldirConfig,
+    pub proxy_v2_read_timeout: Duration,
+    pub tarpit_chunk_delay: Duration,
+    pub tarpit_max_chunks: usize,
+    pub tarpit_max_sessions: usize,
+}
+
+impl HttpServerConfig {
+    /// Creates a server configuration using safe production defaults for listener timeouts and tarpit pacing.
+    pub fn new(policy: HaldirConfig) -> Self {
+        Self {
+            policy,
+            proxy_v2_read_timeout: Duration::from_millis(DEFAULT_PROXY_V2_TIMEOUT_MS),
+            tarpit_chunk_delay: Duration::from_millis(DEFAULT_TARPIT_CHUNK_DELAY_MS),
+            tarpit_max_chunks: DEFAULT_TARPIT_MAX_CHUNKS,
+            tarpit_max_sessions: DEFAULT_TARPIT_MAX_SESSIONS,
+        }
+    }
+}
+
+/// Shared runtime dependencies injected into `haldir-http`.
+pub struct HttpDeps {
+    pub ban_table: Arc<BanTable>,
+    pub canary_engine: Arc<CanaryEngine>,
+    pub store: Option<SqliteStore>,
+    pub llm: Option<Arc<dyn DeceptionLlm>>,
+    pub ingest_secret: Option<Vec<u8>>,
+    pub node_secret: [u8; 32],
+    pub metrics_renderer: Option<MetricsRenderer>,
+}
+
+#[derive(Clone)]
+pub(crate) struct HttpState {
+    pub(crate) policy: Arc<HaldirConfig>,
+    pub(crate) upstream_url: Option<String>,
+    pub(crate) ban_table: Arc<BanTable>,
+    pub(crate) canary_engine: Arc<CanaryEngine>,
+    pub(crate) store: Option<SqliteStore>,
+    pub(crate) _llm: Option<Arc<dyn DeceptionLlm>>,
+    pub(crate) ingest_secret: Option<Vec<u8>>,
+    pub(crate) node_secret: [u8; 32],
+    pub(crate) metrics_renderer: Option<MetricsRenderer>,
+    pub(crate) inline_permits: Arc<Semaphore>,
+    pub(crate) tarpit_permits: Arc<Semaphore>,
+    pub(crate) http_client: reqwest::Client,
+    pub(crate) tarpit: CognitiveTarpit,
+    pub(crate) tarpit_chunk_delay: Duration,
+    pub(crate) tarpit_max_chunks: usize,
+    pub(crate) max_sessions: usize,
+    pub(crate) actors: Arc<Mutex<HashMap<ActorKey, ActorState>>>,
+    pub(crate) mcp_sessions: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
+}
+
+pub(crate) struct RequestContext {
+    pub(crate) client_ip: IpAddr,
+    pub(crate) trusted_peer: bool,
+    pub(crate) actor_key: ActorKey,
+    pub(crate) fingerprint: [u8; 16],
+}

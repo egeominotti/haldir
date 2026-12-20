@@ -1,0 +1,24 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+//! Dual-mode HTTP/API/MCP surface, universal `/_haldir/check` sidecar endpoint,
+//! `PROXY protocol v2` listener support, VLM visual-perceptual SVG cognitive traps,
+//! and bulkhead-isolated cognitive tarpit streaming.
+
+pub mod auth_check;
+mod context;
+pub mod ingest;
+pub mod inline_proxy;
+pub mod listener;
+pub mod mcp;
+mod mcp_rpc;
+mod persist;
+mod proxy_io;
+pub mod standalone;
+pub mod state;
+pub mod tarpit_stream;
+mod vlm_svg;
+pub mod vlm_traps;
+
+pub use listener::HaldirHttpServer;
+pub use mcp::MCP_BAIT_TOOLS;
+pub use state::{HttpDeps, HttpError, HttpServerConfig, MetricsRenderer, PeerInfo};

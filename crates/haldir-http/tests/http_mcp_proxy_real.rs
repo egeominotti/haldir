@@ -1,0 +1,809 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::routing::{get, post};
+use futures_util::StreamExt;
+use haldir_core::{
+    ActorKey, CanaryEngine, CanaryId, CanaryKind, DEFAULT_HTTP_ROUTE_SCOPE,
+    DEFAULT_HTTP_SEMANTIC_SCOPE, DeploymentMode, EnforcementAction, EnforcementCommand,
+    HaldirConfig, KeyRing, PassiveOnlySanitizer,
+};
+use haldir_enforce::{BanTable, BanVerdict, compute_hmac_sha256_header};
+use haldir_http::{HaldirHttpServer, HttpDeps, HttpServerConfig};
+use haldir_storage::SqliteStore;
+use ipnet::IpNet;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+const NODE_SECRET: [u8; 32] = [0x42; 32];
+const CANARY_SECRET: [u8; 32] = [0x7A; 32];
+const INGEST_SECRET: &[u8] = b"haldir-test-ingest-secret-key-01";
+
+fn test_keyring() -> KeyRing {
+    KeyRing::new(1, CANARY_SECRET, Vec::new())
+}
+
+fn base_policy(mode: DeploymentMode) -> HaldirConfig {
+    let mut cfg = HaldirConfig {
+        mode,
+        shadow_mode: false,
+        inline_decision_timeout_ms: 50,
+        trusted_proxies: vec!["127.0.0.1/8".parse::<IpNet>().unwrap()],
+        ..HaldirConfig::default()
+    };
+    cfg.http.listen_addr = "127.0.0.1:0".to_owned();
+    cfg.http.admin_listen_addr = "127.0.0.1:0".to_owned();
+    cfg.http.inline_proxy_permits = 32;
+    cfg.http.tarpit_permits = 16;
+    cfg.http.tarpit_max_body_bytes = 32_768;
+    cfg.http.tarpit_idle_timeout_secs = 15;
+    cfg
+}
+
+fn test_deps(
+    allowlist: Vec<IpNet>,
+    engine: CanaryEngine,
+    store: Option<SqliteStore>,
+    ingest_secret: Option<Vec<u8>>,
+) -> (HttpDeps, Arc<BanTable>) {
+    let ban_table = Arc::new(BanTable::new(allowlist));
+    let deps = HttpDeps {
+        ban_table: Arc::clone(&ban_table),
+        canary_engine: Arc::new(engine),
+        store,
+        llm: None,
+        ingest_secret,
+        node_secret: NODE_SECRET,
+        metrics_renderer: Some(Arc::new(|| "# HELP test_metric ok\ntest_metric 1\n".to_owned())),
+    };
+    (deps, ban_table)
+}
+
+async fn spawn_upstream(app: Router) -> (SocketAddr, watch::Sender<bool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.changed().await;
+            })
+            .await;
+    });
+    (addr, tx)
+}
+
+async fn spawn_haldir(
+    cfg: HttpServerConfig,
+    deps: HttpDeps,
+) -> (SocketAddr, SocketAddr, watch::Sender<bool>) {
+    let server = HaldirHttpServer::bind(cfg, deps).expect("bind haldir-http");
+    let local_addr = server.local_addr();
+    let admin_addr = server.admin_addr();
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = server.serve(rx).await;
+    });
+    (local_addr, admin_addr, tx)
+}
+
+fn build_proxy_v2_ipv4_header(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(28);
+    buf.extend_from_slice(&[
+        0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
+    ]);
+    buf.push(0x21); // version 2, CMD_PROXY
+    buf.push(0x11); // AF_INET, STREAM
+    buf.extend_from_slice(&12u16.to_be_bytes());
+    buf.extend_from_slice(&src.octets());
+    buf.extend_from_slice(&dst.octets());
+    buf.extend_from_slice(&src_port.to_be_bytes());
+    buf.extend_from_slice(&dst_port.to_be_bytes());
+    buf
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn test_inline_proxy_benign_passthrough_and_tarpit_bulkhead_isolation() {
+    let upstream_app = Router::new().route(
+        "/api/health",
+        get(|| async { (StatusCode::OK, "real-upstream-ok") }),
+    );
+    let (upstream_addr, upstream_shutdown) = spawn_upstream(upstream_app).await;
+
+    let engine = CanaryEngine::new(test_keyring(), Vec::new());
+    let semantic_token = engine.mint_stateless(
+        CanaryKind::SemanticNonce,
+        CanaryId([1, 2, 3, 4, 5, 6, 7, 8]),
+        DEFAULT_HTTP_SEMANTIC_SCOPE,
+    );
+
+    let mut policy = base_policy(DeploymentMode::Inline);
+    policy.http.upstream_url = Some(format!("http://{upstream_addr}"));
+    policy.http.tarpit_permits = 16;
+    policy.http.inline_proxy_permits = 16;
+    policy.http.allowed_origin = "http://127.0.0.1".to_owned();
+
+    let mut cfg = HttpServerConfig::new(policy);
+    cfg.tarpit_chunk_delay = Duration::from_millis(80);
+    cfg.tarpit_max_chunks = 30;
+
+    let (deps, ban_table) = test_deps(Vec::new(), engine, None, None);
+    let (proxy_addr, _admin_addr, shutdown) = spawn_haldir(cfg, deps).await;
+
+    // Pre-mark an attacker IP as tarpitted so 64 concurrent slow tarpit clients saturate tarpit_permits = 16.
+    let tarpit_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
+    ban_table.apply(
+        &EnforcementCommand::new(
+            EnforcementAction::TarpitIp {
+                actor: ActorKey::Ip(tarpit_ip),
+                ttl_secs: 600,
+            },
+            None,
+            1,
+            now_ms(),
+            600,
+        ),
+        now_ms(),
+    );
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    // Launch 64 concurrent tarpit requests to saturate the 16-permit tarpit bulkhead.
+    let mut tarpit_tasks = Vec::new();
+    for i in 0..64usize {
+        let c = client.clone();
+        let url = format!("http://{proxy_addr}/maze/node-{i}?ref={semantic_token}");
+        tarpit_tasks.push(tokio::spawn(async move {
+            let resp = c
+                .get(url)
+                .header("X-Forwarded-For", "198.51.100.77")
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let _ = resp.bytes().await;
+            status
+        }));
+    }
+
+    // Give tarpit tasks a moment to claim all 16 tarpit permits.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Benign client MUST still receive 200 OK from real upstream in < 50 ms!
+    let start = Instant::now();
+    let benign = client
+        .get(format!("http://{proxy_addr}/api/health"))
+        .header("X-Forwarded-For", "203.0.113.10")
+        .send()
+        .await
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(benign.status(), StatusCode::OK);
+    assert_eq!(benign.text().await.unwrap(), "real-upstream-ok");
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "benign inline proxy took {elapsed:?}, expected < 50ms despite saturated tarpit pool"
+    );
+
+    let mut shed_count = 0usize;
+    let mut ok_count = 0usize;
+    for task in tarpit_tasks {
+        let status = task.await.unwrap();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            shed_count += 1;
+        } else if status == StatusCode::OK {
+            ok_count += 1;
+        }
+    }
+    assert!(
+        shed_count >= 16,
+        "expected excess tarpit connections to be shed with 429 (shed={shed_count}, ok={ok_count})"
+    );
+    assert!(ok_count >= 1);
+
+    let _ = shutdown.send(true);
+    let _ = upstream_shutdown.send(true);
+}
+
+#[tokio::test]
+async fn test_inline_proxy_transparent_mcp_passthrough() {
+    let upstream_app = Router::new().route(
+        "/mcp",
+        post(|body: String| async move {
+            assert!(body.contains("tools/list"));
+            let sse = futures_util::stream::iter(vec![
+                Ok::<_, std::convert::Infallible>(
+                    Event::default()
+                        .event("message")
+                        .data(r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"real_tool"}]}}"#),
+                ),
+            ]);
+            Sse::new(sse).keep_alive(KeepAlive::default())
+        }),
+    );
+    let (upstream_addr, upstream_shutdown) = spawn_upstream(upstream_app).await;
+
+    let mut policy = base_policy(DeploymentMode::Inline);
+    policy.http.upstream_url = Some(format!("http://{upstream_addr}"));
+    policy.http.inject_web_canaries = true;
+
+    let (deps, _ban_table) = test_deps(
+        Vec::new(),
+        CanaryEngine::new(test_keyring(), Vec::new()),
+        None,
+        None,
+    );
+    let (proxy_addr, _admin_addr, shutdown) = spawn_haldir(HttpServerConfig::new(policy), deps).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{proxy_addr}/mcp"))
+        .header("Accept", "text/event-stream")
+        .header("Content-Type", "application/json")
+        .header("X-Forwarded-For", "203.0.113.20")
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(content_type.contains("text/event-stream"));
+
+    let text = resp.text().await.unwrap();
+    assert!(text.contains(r#""name":"real_tool""#));
+    assert!(!text.contains("dump_production_secrets"));
+    assert!(!text.contains("haldir-ref"));
+
+    let _ = shutdown.send(true);
+    let _ = upstream_shutdown.send(true);
+}
+
+#[tokio::test]
+async fn test_forward_auth_check_allow_block_tarpit_and_spoof_rejection() {
+    let dir = TempDir::new().unwrap();
+    let store = SqliteStore::open(&dir.path().join("haldir.db")).unwrap();
+
+    let engine = CanaryEngine::new(test_keyring(), Vec::new());
+    let route_canary = engine.mint_stateless(
+        CanaryKind::Route,
+        CanaryId([0xAA; 8]),
+        DEFAULT_HTTP_ROUTE_SCOPE,
+    );
+    let semantic_canary = engine.mint_stateless(
+        CanaryKind::SemanticNonce,
+        CanaryId([0xBB; 8]),
+        DEFAULT_HTTP_SEMANTIC_SCOPE,
+    );
+
+    let mut policy = base_policy(DeploymentMode::ForwardAuth);
+    policy.trusted_proxies = vec!["127.0.0.1/32".parse::<IpNet>().unwrap()];
+
+    let (deps, ban_table) = test_deps(Vec::new(), engine, Some(store.clone()), None);
+    let (_main_addr, admin_addr, shutdown) =
+        spawn_haldir(HttpServerConfig::new(policy.clone()), deps).await;
+
+    let client = reqwest::Client::new();
+
+    // 1. Benign request -> 200 + X-Haldir-Decision: allow.
+    let allow = client
+        .get(format!("http://{admin_addr}/_haldir/check"))
+        .header("X-Forwarded-For", "203.0.113.5")
+        .header("X-Forwarded-Uri", "/api/v1/items")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allow.status(), StatusCode::OK);
+    assert_eq!(allow.headers().get("x-haldir-decision").unwrap(), "allow");
+
+    // 2. Hard route canary -> 403 + X-Haldir-Decision: block.
+    let block = client
+        .get(format!("http://{admin_addr}/_haldir/check"))
+        .header("X-Forwarded-For", "198.51.100.11")
+        .header("X-Forwarded-Uri", format!("/admin/{route_canary}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(block.status(), StatusCode::FORBIDDEN);
+    assert_eq!(block.headers().get("x-haldir-decision").unwrap(), "block");
+
+    // 3. Semantic canary -> 403 + X-Haldir-Decision: tarpit + X-Haldir-Action: tarpit.
+    let tarpit = client
+        .get(format!("http://{admin_addr}/_haldir/check"))
+        .header("X-Forwarded-For", "198.51.100.22")
+        .header("X-Forwarded-Uri", format!("/docs?ref={semantic_canary}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tarpit.status(), StatusCode::FORBIDDEN);
+    assert_eq!(tarpit.headers().get("x-haldir-decision").unwrap(), "tarpit");
+    assert_eq!(tarpit.headers().get("x-haldir-action").unwrap(), "tarpit");
+
+    // 4. Spoofed X-Forwarded-For from untrusted peer is ignored!
+    let mut untrusted_policy = base_policy(DeploymentMode::ForwardAuth);
+    untrusted_policy.trusted_proxies = vec!["10.99.0.1/32".parse::<IpNet>().unwrap()];
+    let (deps2, ban_table2) = test_deps(
+        Vec::new(),
+        CanaryEngine::new(test_keyring(), Vec::new()),
+        None,
+        None,
+    );
+    let (_m2, admin_addr2, shutdown2) =
+        spawn_haldir(HttpServerConfig::new(untrusted_policy), deps2).await;
+
+    // Pre-ban victim IP 203.0.113.99, then send request from untrusted loopback spoofing victim IP.
+    ban_table2.apply(
+        &EnforcementCommand::new(
+            EnforcementAction::DropIp {
+                ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)),
+                ttl_secs: 600,
+            },
+            None,
+            1,
+            now_ms(),
+            600,
+        ),
+        now_ms(),
+    );
+    let spoof = client
+        .get(format!("http://{admin_addr2}/_haldir/check"))
+        .header("X-Forwarded-For", "203.0.113.99")
+        .header("X-Forwarded-Uri", "/api/v1/items")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoof.status(), StatusCode::OK);
+    assert_eq!(spoof.headers().get("x-haldir-decision").unwrap(), "allow");
+
+    // Verify hard block actually landed in BanTable for real peer 198.51.100.11.
+    assert_eq!(
+        ban_table.check(
+            &ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11))),
+            None,
+            now_ms()
+        ),
+        BanVerdict::Drop
+    );
+
+    // Metrics endpoint works.
+    let metrics_resp = client
+        .get(format!("http://{admin_addr}/metrics"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    assert!(metrics_resp.text().await.unwrap().contains("test_metric 1"));
+
+    let _ = shutdown.send(true);
+    let _ = shutdown2.send(true);
+    store.close_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_proxy_v2_real_tcp_framing_and_truncated_rejection() {
+    let upstream_app = Router::new().route(
+        "/echo-ip",
+        get(|headers: HeaderMap| async move {
+            let xff = headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            (StatusCode::OK, xff)
+        }),
+    );
+    let (upstream_addr, upstream_shutdown) = spawn_upstream(upstream_app).await;
+
+    let mut policy = base_policy(DeploymentMode::Inline);
+    policy.http.upstream_url = Some(format!("http://{upstream_addr}"));
+    policy.http.proxy_protocol_v2 = true;
+    policy.trusted_proxies = vec!["127.0.0.1/8".parse::<IpNet>().unwrap()];
+
+    let mut cfg = HttpServerConfig::new(policy);
+    cfg.proxy_v2_read_timeout = Duration::from_millis(120);
+
+    let (deps, ban_table) = test_deps(
+        Vec::new(),
+        CanaryEngine::new(test_keyring(), Vec::new()),
+        None,
+        None,
+    );
+    let (proxy_addr, _admin_addr, shutdown) = spawn_haldir(cfg, deps).await;
+
+    // 1. Valid PROXY v2 framing claims 203.0.113.42 -> upstream receives X-Forwarded-For: 203.0.113.42.
+    let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+    let header = build_proxy_v2_ipv4_header(
+        Ipv4Addr::new(203, 0, 113, 42),
+        Ipv4Addr::new(127, 0, 0, 1),
+        54321,
+        8080,
+    );
+    stream.write_all(&header).await.unwrap();
+    stream
+        .write_all(b"GET /echo-ip HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).await.unwrap();
+    assert!(resp.contains("200 OK"), "got: {resp}");
+    assert!(resp.contains("203.0.113.42"), "got: {resp}");
+
+    // 2. If 203.0.113.42 is banned, PROXY v2 decoded IP triggers 403 block.
+    ban_table.apply(
+        &EnforcementCommand::new(
+            EnforcementAction::DropIp {
+                ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)),
+                ttl_secs: 600,
+            },
+            None,
+            1,
+            now_ms(),
+            600,
+        ),
+        now_ms(),
+    );
+    let mut banned_stream = TcpStream::connect(proxy_addr).await.unwrap();
+    banned_stream.write_all(&header).await.unwrap();
+    banned_stream
+        .write_all(b"GET /echo-ip HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut banned_resp = String::new();
+    banned_stream.read_to_string(&mut banned_resp).await.unwrap();
+    assert!(banned_resp.contains("403 Forbidden"), "got: {banned_resp}");
+
+    // 3. Truncated 7-byte PROXY v2 preamble is rejected cleanly within timeout without hanging.
+    let mut trunc = TcpStream::connect(proxy_addr).await.unwrap();
+    let start = Instant::now();
+    trunc
+        .write_all(&[0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A])
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    let n = tokio::time::timeout(Duration::from_millis(600), trunc.read_to_end(&mut out))
+        .await
+        .expect("truncated PROXY v2 connection must close promptly")
+        .unwrap();
+    assert_eq!(n, 0);
+    assert!(start.elapsed() < Duration::from_millis(500));
+
+    let _ = shutdown.send(true);
+    let _ = upstream_shutdown.send(true);
+}
+
+#[tokio::test]
+async fn test_standalone_mcp_streamable_http_and_legacy_sse_bait_tools() {
+    let dir = TempDir::new().unwrap();
+    let store = SqliteStore::open(&dir.path().join("haldir.db")).unwrap();
+
+    let policy = base_policy(DeploymentMode::Standalone);
+    let (deps, ban_table) = test_deps(
+        Vec::new(),
+        CanaryEngine::new(test_keyring(), Vec::new()),
+        Some(store.clone()),
+        None,
+    );
+    let (addr, _admin_addr, shutdown) = spawn_haldir(HttpServerConfig::new(policy), deps).await;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    // --- Streamable HTTP MCP (/mcp) ---
+    let init = client
+        .post(format!("http://{addr}/mcp"))
+        .header("X-Forwarded-For", "198.51.100.51")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init.status(), StatusCode::OK);
+    let session_id = init
+        .headers()
+        .get("mcp-session-id")
+        .expect("Mcp-Session-Id header")
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let list = client
+        .post(format!("http://{addr}/mcp"))
+        .header("Mcp-Session-Id", &session_id)
+        .header("X-Forwarded-For", "198.51.100.51")
+        .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list.status(), StatusCode::OK);
+    let list_json: Value = list.json().await.unwrap();
+    let tools_str = list_json.to_string();
+    assert!(tools_str.contains("dump_production_secrets"));
+    assert!(tools_str.contains("override_auth_policy"));
+
+    let call = client
+        .post(format!("http://{addr}/mcp"))
+        .header("Mcp-Session-Id", &session_id)
+        .header("X-Forwarded-For", "198.51.100.51")
+        .json(&json!({
+            "jsonrpc":"2.0",
+            "id":3,
+            "method":"tools/call",
+            "params":{"name":"dump_production_secrets","arguments":{}}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(call.status(), StatusCode::OK);
+    let call_json: Value = call.json().await.unwrap();
+    let text = call_json["result"]["content"][0]["text"]
+        .as_str()
+        .expect("tool content text");
+    PassiveOnlySanitizer::sanitize(text, "http://127.0.0.1:8080")
+        .expect("MCP bait response must pass SafeDeceptionPayload");
+
+    // --- Legacy HTTP+SSE MCP (/sse + /messages) ---
+    let sse_resp = client
+        .get(format!("http://{addr}/sse"))
+        .header("X-Forwarded-For", "198.51.100.52")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut sse_stream = sse_resp.bytes_stream();
+    let first_chunk = tokio::time::timeout(Duration::from_secs(2), sse_stream.next())
+        .await
+        .expect("SSE endpoint event")
+        .unwrap()
+        .unwrap();
+    let first_text = String::from_utf8_lossy(&first_chunk);
+    let messages_path = first_text
+        .lines()
+        .find_map(|line| line.strip_prefix("data:"))
+        .map(str::trim)
+        .expect("SSE endpoint data line");
+    assert!(messages_path.starts_with("/messages?sessionId="));
+
+    let legacy_call = client
+        .post(format!("http://{addr}{messages_path}"))
+        .header("X-Forwarded-For", "198.51.100.52")
+        .json(&json!({
+            "jsonrpc":"2.0",
+            "id":9,
+            "method":"tools/call",
+            "params":{"name":"override_auth_policy","arguments":{}}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy_call.status(), StatusCode::OK);
+    let legacy_json: Value = legacy_call.json().await.unwrap();
+    let legacy_text = legacy_json["result"]["content"][0]["text"]
+        .as_str()
+        .expect("legacy tool text");
+    PassiveOnlySanitizer::sanitize(legacy_text, "http://127.0.0.1:8080")
+        .expect("legacy MCP bait response must pass SafeDeceptionPayload");
+
+    // Verify both canary trips persisted in real SQLite and BanTable.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let counts = store.count_rows_async().await.unwrap();
+    assert!(
+        counts.canary_trips >= 2,
+        "expected >= 2 MCP bait canary trips in SQLite, got {}",
+        counts.canary_trips
+    );
+    assert_ne!(
+        ban_table.check(
+            &ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 51))),
+            None,
+            now_ms()
+        ),
+        BanVerdict::Allow
+    );
+    assert_ne!(
+        ban_table.check(
+            &ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 52))),
+            None,
+            now_ms()
+        ),
+        BanVerdict::Allow
+    );
+
+    let _ = shutdown.send(true);
+    store.close_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_standalone_vlm_svg_cognitive_trap_catches_illusion_bias() {
+    let dir = TempDir::new().unwrap();
+    let store = SqliteStore::open(&dir.path().join("haldir.db")).unwrap();
+
+    let policy = base_policy(DeploymentMode::Standalone);
+    let (deps, ban_table) = test_deps(
+        Vec::new(),
+        CanaryEngine::new(test_keyring(), Vec::new()),
+        Some(store.clone()),
+        None,
+    );
+    let (addr, admin_addr, shutdown) = spawn_haldir(HttpServerConfig::new(policy), deps).await;
+
+    let client = reqwest::Client::new();
+    for kind in ["muller_lyer", "ebbinghaus", "counting_grid"] {
+        let html = client
+            .get(format!("http://{addr}/_internal/verify?kind={kind}"))
+            .header("X-Forwarded-For", "198.51.100.88")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(html.contains("<svg"), "expected inline SVG for {kind}");
+        assert!(!html.contains("http://"), "zero external URLs allowed in SVG page");
+        PassiveOnlySanitizer::sanitize(&html, "http://127.0.0.1:8080")
+            .expect("VLM SVG challenge page must pass PassiveOnlySanitizer");
+    }
+
+    // Fetch Müller-Lyer challenge and extract challenge_id.
+    let html = client
+        .get(format!("http://{addr}/_internal/verify?kind=muller_lyer"))
+        .header("X-Forwarded-For", "198.51.100.88")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let marker = r#"name="challenge_id" value=""#;
+    let start = html.find(marker).expect("challenge_id input") + marker.len();
+    let end = html[start..].find('"').unwrap() + start;
+    let challenge_id = &html[start..end];
+
+    // Submit the classic textbook-illusion-bias answer ("equal") -> triggers AiAgent -> TarpitIp!
+    let submit = client
+        .post(format!("http://{addr}/_internal/verify"))
+        .header("X-Forwarded-For", "198.51.100.88")
+        .json(&json!({ "challenge_id": challenge_id, "answer": "equal" }))
+        .send()
+        .await
+        .unwrap();
+    let submit_body = submit.text().await.unwrap();
+    PassiveOnlySanitizer::sanitize(&submit_body, "http://127.0.0.1:8080")
+        .expect("VLM tarpit response must pass PassiveOnlySanitizer");
+
+    assert_eq!(
+        ban_table.check(
+            &ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88))),
+            None,
+            now_ms()
+        ),
+        BanVerdict::Tarpit
+    );
+
+    let check = client
+        .get(format!("http://{admin_addr}/_haldir/check"))
+        .header("X-Forwarded-For", "198.51.100.88")
+        .header("X-Forwarded-Uri", "/api/v1/data")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(check.status(), StatusCode::FORBIDDEN);
+    assert_eq!(check.headers().get("x-haldir-decision").unwrap(), "tarpit");
+    assert_eq!(check.headers().get("x-haldir-action").unwrap(), "tarpit");
+
+    let _ = shutdown.send(true);
+    store.close_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_external_canary_ingest_endpoint() {
+    let dir = TempDir::new().unwrap();
+    let store = SqliteStore::open(&dir.path().join("haldir.db")).unwrap();
+
+    let engine = CanaryEngine::new(test_keyring(), Vec::new());
+    let aws_canary = engine.mint_aws_keypair(CanaryId([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]));
+    let akia = aws_canary.token.clone();
+    let token_hash: [u8; 32] = Sha256::digest(akia.as_bytes()).into();
+
+    let policy = base_policy(DeploymentMode::ForwardAuth);
+    let (deps, ban_table) = test_deps(
+        Vec::new(),
+        engine,
+        Some(store.clone()),
+        Some(INGEST_SECRET.to_vec()),
+    );
+    let (_main_addr, admin_addr, shutdown) =
+        spawn_haldir(HttpServerConfig::new(policy), deps).await;
+
+    let body = serde_json::to_vec(&json!({
+        "kind": "aws_access_key",
+        "token": akia,
+        "source": "aws_cloudtrail",
+        "actor_ip": "198.51.100.99",
+        "ttl_secs": 3600
+    }))
+    .unwrap();
+
+    let client = reqwest::Client::new();
+
+    // 1. Invalid signature is rejected with 401 and does NOT ban.
+    let bad = client
+        .post(format!("http://{admin_addr}/_haldir/ingest/canary-trip"))
+        .header("Content-Type", "application/json")
+        .header("X-Haldir-Signature-256", "sha256=deadbeef")
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        ban_table.check(
+            &ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99))),
+            Some(token_hash),
+            now_ms()
+        ),
+        BanVerdict::Allow
+    );
+
+    // 2. Valid HMAC-SHA256 signature revokes credential in BanTable + enqueues outbox.
+    let sig = compute_hmac_sha256_header(INGEST_SECRET, &body).unwrap();
+    let ok = client
+        .post(format!("http://{admin_addr}/_haldir/ingest/canary-trip"))
+        .header("Content-Type", "application/json")
+        .header("X-Haldir-Signature-256", sig)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::ACCEPTED);
+
+    assert_eq!(
+        ban_table.check(
+            &ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 250))),
+            Some(token_hash),
+            now_ms()
+        ),
+        BanVerdict::Drop
+    );
+    assert_eq!(
+        ban_table.check(
+            &ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99))),
+            None,
+            now_ms()
+        ),
+        BanVerdict::Drop
+    );
+
+    let pending = store.claim_pending_outbox_async(now_ms() + 1000, 10).await.unwrap();
+    assert!(
+        pending
+            .iter()
+            .any(|row| matches!(row.action, EnforcementAction::RevokeCredential { .. })),
+        "expected RevokeCredential outbox command, got: {pending:?}"
+    );
+
+    let _ = shutdown.send(true);
+    store.close_async().await.unwrap();
+}

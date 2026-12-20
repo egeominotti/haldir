@@ -1,0 +1,34 @@
+# Haldir universal forward_auth integration for Caddy 2.x
+# Assumes:
+#   - Real upstream app listens on 127.0.0.1:3000
+#   - Haldir admin/sidecar listener (/_haldir/check) listens on 127.0.0.1:9090
+#   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
+
+example.internal {
+	handle {
+		forward_auth 127.0.0.1:9090 {
+			uri /_haldir/check
+			copy_headers X-Haldir-Decision X-Haldir-Action
+			header_up X-Forwarded-Uri {uri}
+			header_up X-Forwarded-Method {method}
+			header_up X-Forwarded-Host {host}
+			header_up X-Real-IP {remote_host}
+			@tarpit header X-Haldir-Action tarpit
+			handle_response @tarpit {
+				reverse_proxy 127.0.0.1:8080 {
+					flush_interval -1
+					header_up X-Real-IP {remote_host}
+					header_up X-Forwarded-For {remote_host}
+				}
+			}
+			@blocked header X-Haldir-Decision block
+			handle_response @blocked {
+				respond "Forbidden" 403
+			}
+		}
+
+		reverse_proxy 127.0.0.1:3000 {
+			flush_interval -1
+		}
+	}
+}

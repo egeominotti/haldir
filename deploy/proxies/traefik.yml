@@ -1,0 +1,42 @@
+# Haldir universal forwardAuth integration for Traefik v3
+# Static/dynamic file provider snippet.
+# Assumes:
+#   - Real upstream app listens on 127.0.0.1:3000
+#   - Haldir admin/sidecar listener (/_haldir/check) listens on 127.0.0.1:9090
+#   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
+
+http:
+  middlewares:
+    haldir-check:
+      forwardAuth:
+        address: "http://127.0.0.1:9090/_haldir/check"
+        trustForwardHeader: true
+        authResponseHeaders:
+          - "X-Haldir-Decision"
+          - "X-Haldir-Action"
+    haldir-tarpit-errors:
+      errors:
+        status:
+          - "403"
+        service: haldir-tarpit-svc
+        query: "/{url}"
+
+  routers:
+    app-router:
+      rule: "Host(`example.internal`)"
+      entryPoints:
+        - websecure
+      middlewares:
+        - haldir-tarpit-errors
+        - haldir-check
+      service: real-app-svc
+
+  services:
+    real-app-svc:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:3000"
+    haldir-tarpit-svc:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:8080"
