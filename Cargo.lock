@@ -1159,6 +1159,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "haldir-sim"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "haldir-core",
+ "haldir-enforce",
+ "haldir-storage",
+ "ipnet",
+ "rand_chacha",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "haldir-ssh"
 version = "0.1.0"
 dependencies = [

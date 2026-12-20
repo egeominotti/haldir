@@ -6,6 +6,7 @@ members = [
     "crates/haldir-enforce",
     "crates/haldir-http",
     "crates/haldir-llm",
+    "crates/haldir-sim",
     "crates/haldir-ssh",
     "crates/haldir-storage",
     "crates/haldir-tetragon",
