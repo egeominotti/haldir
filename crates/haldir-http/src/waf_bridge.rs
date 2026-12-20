@@ -23,7 +23,7 @@ use crate::state::{HttpState, RequestContext};
 
 const MAX_WAF_ALERT_BODY_BYTES: usize = 64 * 1024;
 const MAX_AUDIT_URI_BYTES: usize = 128;
-const TRAP_HEADERS: [HeaderName; 6] = [
+static TRAP_HEADERS: [HeaderName; 6] = [
     USER_AGENT,
     REFERER,
     AUTHORIZATION,
