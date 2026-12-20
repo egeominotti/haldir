@@ -32,7 +32,7 @@ TLC_WORKERS="${TLC_WORKERS:-auto}"
 if [[ $# -gt 0 ]]; then
     SPECS=("$@")
 else
-    SPECS=("HaldirSafety" "HaldirRouter")
+    SPECS=("HaldirSafety" "HaldirRouter" "HaldirSafetyTrace")
 fi
 
 # Note: In TLC, passing `-deadlock` *disables* deadlock checking.
@@ -121,10 +121,14 @@ RUNNER=""
 JAR_PATH=""
 TMP_META=""
 TMP_JAR=""
+TRACE_DIR=""
 
 cleanup() {
     if [[ -n "${TMP_META}" && -d "${TMP_META}" ]]; then
         rm -rf "${TMP_META}"
+    fi
+    if [[ -n "${TRACE_DIR}" && -d "${TRACE_DIR}" ]]; then
+        rm -rf "${TRACE_DIR}"
     fi
     if [[ -n "${TMP_JAR}" && -f "${TMP_JAR}" ]]; then
         rm -f "${TMP_JAR}"
@@ -147,6 +151,45 @@ fi
 
 echo "Using TLA+ TLC runner: ${RUNNER}"
 
+run_tlc() {
+    local work_dir="$1"
+    local spec_name="$2"
+    case "${RUNNER}" in
+        tlc)
+            TMP_META="$(mktemp -d "${TMPDIR:-/tmp}/haldir-tlc-meta.XXXXXX")"
+            (
+                cd "${work_dir}"
+                tlc "${TLC_BASE_ARGS[@]}" -metadir "${TMP_META}" -config "${spec_name}.cfg" "${spec_name}.tla"
+            )
+            rm -rf "${TMP_META}"
+            TMP_META=""
+            ;;
+        java)
+            TMP_META="$(mktemp -d "${TMPDIR:-/tmp}/haldir-tlc-meta.XXXXXX")"
+            (
+                cd "${work_dir}"
+                java -XX:+UseParallelGC -cp "${JAR_PATH}" tlc2.TLC \
+                    "${TLC_BASE_ARGS[@]}" -metadir "${TMP_META}" -config "${spec_name}.cfg" "${spec_name}.tla"
+            )
+            rm -rf "${TMP_META}"
+            TMP_META=""
+            ;;
+        docker)
+            local jar_abs
+            local jar_base
+            jar_abs="$(cd "$(dirname "${JAR_PATH}")" && pwd)/$(basename "${JAR_PATH}")"
+            jar_base="$(basename "${jar_abs}")"
+            docker run --rm \
+                -v "${work_dir}:/specs:ro" \
+                -v "${jar_abs}:/tla/${jar_base}:ro" \
+                -w /specs \
+                "${DOCKER_IMAGE}" \
+                java -XX:+UseParallelGC -cp "/tla/${jar_base}" tlc2.TLC \
+                    "${TLC_BASE_ARGS[@]}" -metadir /tmp/tlc-meta -config "${spec_name}.cfg" "${spec_name}.tla"
+            ;;
+    esac
+}
+
 for raw_spec in "${SPECS[@]}"; do
     spec_name="$(normalize_spec_name "${raw_spec}")"
     tla_file="${TLA_DIR}/${spec_name}.tla"
@@ -161,39 +204,22 @@ for raw_spec in "${SPECS[@]}"; do
         exit 1
     fi
 
-    echo "==> Verifying ${spec_name}.tla (config: ${spec_name}.cfg)"
-    case "${RUNNER}" in
-        tlc)
-            TMP_META="$(mktemp -d "${TMPDIR:-/tmp}/haldir-tlc-meta.XXXXXX")"
-            (
-                cd "${TLA_DIR}"
-                tlc "${TLC_BASE_ARGS[@]}" -metadir "${TMP_META}" -config "${spec_name}.cfg" "${spec_name}.tla"
-            )
-            rm -rf "${TMP_META}"
-            TMP_META=""
-            ;;
-        java)
-            TMP_META="$(mktemp -d "${TMPDIR:-/tmp}/haldir-tlc-meta.XXXXXX")"
-            (
-                cd "${TLA_DIR}"
-                java -XX:+UseParallelGC -cp "${JAR_PATH}" tlc2.TLC \
-                    "${TLC_BASE_ARGS[@]}" -metadir "${TMP_META}" -config "${spec_name}.cfg" "${spec_name}.tla"
-            )
-            rm -rf "${TMP_META}"
-            TMP_META=""
-            ;;
-        docker)
-            jar_abs="$(cd "$(dirname "${JAR_PATH}")" && pwd)/$(basename "${JAR_PATH}")"
-            jar_base="$(basename "${jar_abs}")"
-            docker run --rm \
-                -v "${TLA_DIR}:/specs:ro" \
-                -v "${jar_abs}:/tla/${jar_base}:ro" \
-                -w /specs \
-                "${DOCKER_IMAGE}" \
-                java -XX:+UseParallelGC -cp "/tla/${jar_base}" tlc2.TLC \
-                    "${TLC_BASE_ARGS[@]}" -metadir /tmp/tlc-meta -config "${spec_name}.cfg" "${spec_name}.tla"
-            ;;
-    esac
+    if [[ "${spec_name}" == "HaldirSafetyTrace" ]]; then
+        TRACE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/haldir-tla-trace.XXXXXX")"
+        echo "==> Exporting Rust execution trace for ${spec_name}.tla"
+        (
+            cd "${REPO_ROOT}"
+            cargo run --quiet -p haldir-sim --example export_tla_trace -- "${TRACE_DIR}/HaldirRustTrace.tla"
+        )
+        cp "${TLA_DIR}/HaldirSafety.tla" "${TLA_DIR}/HaldirSafetyTrace.tla" "${TLA_DIR}/HaldirSafetyTrace.cfg" "${TRACE_DIR}/"
+        echo "==> Verifying ${spec_name}.tla (config: ${spec_name}.cfg)"
+        run_tlc "${TRACE_DIR}" "${spec_name}"
+        rm -rf "${TRACE_DIR}"
+        TRACE_DIR=""
+    else
+        echo "==> Verifying ${spec_name}.tla (config: ${spec_name}.cfg)"
+        run_tlc "${TLA_DIR}" "${spec_name}"
+    fi
 done
 
 echo "All TLA+ specifications passed TLC verification."
