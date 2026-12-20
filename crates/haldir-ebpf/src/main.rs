@@ -3,15 +3,15 @@
 
 use aya_ebpf::{
     bindings::xdp_action,
+    btf_maps::{HashMap, LpmTrie, lpm_trie::Key as LpmKey},
     helpers::bpf_ktime_get_ns,
-    macros::{map, xdp},
-    maps::HashMap,
+    macros::{btf_map, xdp},
     programs::XdpContext,
 };
 use haldir_ebpf_common::{BlockEntry, Ipv6Key, XdpVerdict, evaluate_xdp_lookup};
 
-const MAX_ALLOWLIST_ENTRIES: u32 = 65_536;
-const MAX_BLOCKLIST_ENTRIES: u32 = 262_144;
+const MAX_ALLOWLIST_ENTRIES: usize = 65_536;
+const MAX_BLOCKLIST_ENTRIES: usize = 262_144;
 
 const ETH_HLEN: usize = 14;
 const ETH_TYPE_OFFSET: usize = 12;
@@ -28,23 +28,23 @@ const IPV4_SRC_OFFSET: usize = 12;
 const IPV6_HLEN: usize = 40;
 const IPV6_SRC_OFFSET: usize = 8;
 
-/// Allowlisted IPv4 addresses keyed in network byte order (`u32::from_ne_bytes(addr.octets())`).
+/// Allowlisted IPv4 CIDRs keyed in network byte order (`[u8; 4]`) via kernel `BPF_MAP_TYPE_LPM_TRIE`.
 /// Checked strictly before `BLOCKLIST_V4` to uphold `InvXdpAllowlistPrecedence`.
-#[map]
-static ALLOWLIST_V4: HashMap<u32, u8> = HashMap::pinned(MAX_ALLOWLIST_ENTRIES, 0);
+#[btf_map(pin_by_name)]
+static ALLOWLIST_V4: LpmTrie<[u8; 4], u8, MAX_ALLOWLIST_ENTRIES> = LpmTrie::new();
 
-/// Allowlisted IPv6 addresses.
+/// Allowlisted IPv6 CIDRs (including mirrored `::ffff:a.b.c.d/(96 + p)`) via kernel `BPF_MAP_TYPE_LPM_TRIE`.
 /// Checked strictly before `BLOCKLIST_V6` to uphold `InvXdpAllowlistPrecedence`.
-#[map]
-static ALLOWLIST_V6: HashMap<Ipv6Key, u8> = HashMap::pinned(MAX_ALLOWLIST_ENTRIES, 0);
+#[btf_map(pin_by_name)]
+static ALLOWLIST_V6: LpmTrie<Ipv6Key, u8, MAX_ALLOWLIST_ENTRIES> = LpmTrie::new();
 
 /// Blocklisted IPv4 addresses keyed in network byte order (`u32::from_ne_bytes(addr.octets())`).
-#[map]
-static BLOCKLIST_V4: HashMap<u32, BlockEntry> = HashMap::pinned(MAX_BLOCKLIST_ENTRIES, 0);
+#[btf_map(pin_by_name)]
+static BLOCKLIST_V4: HashMap<u32, BlockEntry, MAX_BLOCKLIST_ENTRIES> = HashMap::new();
 
 /// Blocklisted IPv6 addresses.
-#[map]
-static BLOCKLIST_V6: HashMap<Ipv6Key, BlockEntry> = HashMap::pinned(MAX_BLOCKLIST_ENTRIES, 0);
+#[btf_map(pin_by_name)]
+static BLOCKLIST_V6: HashMap<Ipv6Key, BlockEntry, MAX_BLOCKLIST_ENTRIES> = HashMap::new();
 
 #[xdp]
 pub fn haldir_xdp(ctx: XdpContext) -> u32 {
@@ -87,15 +87,17 @@ fn handle_ipv4(l3_start: usize, end: usize) -> Result<u32, ()> {
     }
 
     let src_bytes = read_bytes::<4>(l3_start, end, IPV4_SRC_OFFSET)?;
-    let key = u32::from_ne_bytes(src_bytes);
+    let allow_key = LpmKey::new(32, src_bytes);
 
-    // SAFETY: `ALLOWLIST_V4` is a valid pinned BPF HashMap initialized by Aya loader.
-    let in_allowlist = unsafe { ALLOWLIST_V4.get(&key) }.is_some();
+    // `ALLOWLIST_V4` is a pinned BTF `LpmTrie` (`BPF_F_NO_PREALLOC`), so lookup is safe.
+    let in_allowlist = ALLOWLIST_V4.get(&allow_key).is_some();
     let verdict = if in_allowlist {
         evaluate_xdp_lookup(true, None, 0)
     } else {
-        // SAFETY: `BLOCKLIST_V4` is a valid pinned BPF HashMap; `BlockEntry` is `Copy` and 16-byte aligned-safe.
-        let entry = unsafe { BLOCKLIST_V4.get(&key) }.copied();
+        let block_key = u32::from_ne_bytes(src_bytes);
+        // SAFETY: `BLOCKLIST_V4` is a pinned BTF HashMap; the returned reference is
+        // immediately copied by value before any map mutation can occur.
+        let entry = unsafe { BLOCKLIST_V4.get(&block_key) }.copied();
         let now_ns = if entry.is_some() {
             // SAFETY: `bpf_ktime_get_ns` takes no arguments and is safe in XDP context.
             unsafe { bpf_ktime_get_ns() }
@@ -120,13 +122,15 @@ fn handle_ipv6(l3_start: usize, end: usize) -> Result<u32, ()> {
 
     let octets = read_bytes::<16>(l3_start, end, IPV6_SRC_OFFSET)?;
     let key = Ipv6Key { octets };
+    let allow_key = LpmKey::new(128, key);
 
-    // SAFETY: `ALLOWLIST_V6` is a valid pinned BPF HashMap initialized by Aya loader.
-    let in_allowlist = unsafe { ALLOWLIST_V6.get(&key) }.is_some();
+    // `ALLOWLIST_V6` is a pinned BTF `LpmTrie` (`BPF_F_NO_PREALLOC`), so lookup is safe.
+    let in_allowlist = ALLOWLIST_V6.get(&allow_key).is_some();
     let verdict = if in_allowlist {
         evaluate_xdp_lookup(true, None, 0)
     } else {
-        // SAFETY: `BLOCKLIST_V6` is a valid pinned BPF HashMap; `BlockEntry` is `Copy`.
+        // SAFETY: `BLOCKLIST_V6` is a pinned BTF HashMap; the returned reference is
+        // immediately copied by value before any map mutation can occur.
         let entry = unsafe { BLOCKLIST_V6.get(&key) }.copied();
         let now_ns = if entry.is_some() {
             // SAFETY: `bpf_ktime_get_ns` takes no arguments and is safe in XDP context.

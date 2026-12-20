@@ -3,12 +3,16 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+use aya::maps::lpm_trie::{Key as LpmKey, LpmTrie};
 use aya::maps::{HashMap, Map, MapData};
 use haldir_core::EnforcementCommand;
 use haldir_ebpf_common::{BlockEntry, Ipv6Key};
 use ipnet::IpNet;
 
-use super::{XdpMapKey, plan_xdp_update, xdp_v4_key_is_allowlisted, xdp_v6_key_is_allowlisted};
+use super::{
+    XdpMapKey, plan_xdp_update, xdp_v4_key_is_allowlisted_normalized,
+    xdp_v6_key_is_allowlisted_normalized,
+};
 use crate::ban_table::canonicalize_net;
 use crate::{EnforceError, Enforcer};
 
@@ -29,8 +33,9 @@ impl std::fmt::Debug for EbpfXdpEnforcer {
 }
 
 impl EbpfXdpEnforcer {
-    /// Opens pinned `BLOCKLIST_V4` and `BLOCKLIST_V6` maps under `pin_path`, seeds host
-    /// `/32` and `/128` allowlist entries into `ALLOWLIST_V4`/`ALLOWLIST_V6`, and purges any
+    /// Opens pinned `BLOCKLIST_V4` and `BLOCKLIST_V6` hash maps under `pin_path`, seeds all
+    /// allowlist CIDRs (including `/0`..`/32` IPv4 mirrored to `::ffff:a.b.c.d/(96 + p)` and
+    /// `/0`..`/128` IPv6) into `ALLOWLIST_V4`/`ALLOWLIST_V6` `LpmTrie` maps, and purges any
     /// stale pinned blocklist entries covered by `allowlist` CIDRs.
     ///
     /// Uses `rustix::time::clock_gettime(ClockId::Monotonic)` for zero-`unsafe`
@@ -52,20 +57,24 @@ impl EbpfXdpEnforcer {
         let mut blocklist_v4 = open_hash_map::<u32, BlockEntry>(root, "BLOCKLIST_V4")?;
         let mut blocklist_v6 = open_hash_map::<Ipv6Key, BlockEntry>(root, "BLOCKLIST_V6")?;
 
-        // Seed host allowlist entries into pinned HashMap allowlist maps for kernel-side
-        // precedence. Broader CIDRs are enforced before insertion in `plan_xdp_update` and
-        // purged from stale pinned blocklist maps below.
-        let mut allow_v4 = open_hash_map::<u32, u8>(root, "ALLOWLIST_V4")?;
-        let mut allow_v6 = open_hash_map::<Ipv6Key, u8>(root, "ALLOWLIST_V6")?;
+        // Seed all allowlist CIDRs natively into kernel `BPF_MAP_TYPE_LPM_TRIE` maps so
+        // prefix rules (e.g. `/24`, `/16`, `/48`, `/64`, `/0`) enforce strictly ahead of
+        // `BLOCKLIST_V4`/`BLOCKLIST_V6` in kernel space.
+        let mut allow_v4 = open_lpm_trie::<[u8; 4], u8>(root, "ALLOWLIST_V4")?;
+        let mut allow_v6 = open_lpm_trie::<Ipv6Key, u8>(root, "ALLOWLIST_V6")?;
         let allow_flag = 1u8;
         for net in &normalized {
             match net {
-                IpNet::V4(v4) if v4.prefix_len() == 32 => {
-                    let addr = v4.addr();
-                    let key_v4 = u32::from_ne_bytes(addr.octets());
-                    let key_v6 = Ipv6Key {
-                        octets: addr.to_ipv6_mapped().octets(),
-                    };
+                IpNet::V4(v4) => {
+                    let net_addr = v4.network();
+                    let prefix_len = u32::from(v4.prefix_len());
+                    let key_v4 = LpmKey::new(prefix_len, net_addr.octets());
+                    let key_v6 = LpmKey::new(
+                        96 + prefix_len,
+                        Ipv6Key {
+                            octets: net_addr.to_ipv6_mapped().octets(),
+                        },
+                    );
                     allow_v4
                         .insert(&key_v4, &allow_flag, 0)
                         .map_err(|err| EnforceError::Ebpf(format!("ALLOWLIST_V4 insert: {err}")))?;
@@ -73,20 +82,21 @@ impl EbpfXdpEnforcer {
                         .insert(&key_v6, &allow_flag, 0)
                         .map_err(|err| EnforceError::Ebpf(format!("ALLOWLIST_V6 insert: {err}")))?;
                 }
-                IpNet::V6(v6) if v6.prefix_len() == 128 => {
-                    let key_v6 = Ipv6Key {
-                        octets: v6.addr().octets(),
-                    };
+                IpNet::V6(v6) => {
+                    let key_v6 = LpmKey::new(
+                        u32::from(v6.prefix_len()),
+                        Ipv6Key {
+                            octets: v6.network().octets(),
+                        },
+                    );
                     allow_v6
                         .insert(&key_v6, &allow_flag, 0)
                         .map_err(|err| EnforceError::Ebpf(format!("ALLOWLIST_V6 insert: {err}")))?;
                 }
-                _ => {}
             }
         }
 
-        // Purge any stale pinned blocklist entries covered by configured allowlist CIDRs
-        // (including non-host CIDRs such as 192.0.2.0/24 across restarts).
+        // Purge any stale pinned blocklist entries covered by configured allowlist CIDRs.
         purge_allowlisted_blocklist_entries(&mut blocklist_v4, &mut blocklist_v6, &normalized)?;
 
         Ok(Self {
@@ -101,15 +111,15 @@ impl EbpfXdpEnforcer {
 fn purge_allowlisted_blocklist_entries(
     blocklist_v4: &mut HashMap<MapData, u32, BlockEntry>,
     blocklist_v6: &mut HashMap<MapData, Ipv6Key, BlockEntry>,
-    allowlist: &[IpNet],
+    normalized_allowlist: &[IpNet],
 ) -> Result<(), EnforceError> {
-    if allowlist.is_empty() {
+    if normalized_allowlist.is_empty() {
         return Ok(());
     }
     let mut stale_v4 = Vec::new();
     for entry in blocklist_v4.keys() {
         let key = entry.map_err(|err| EnforceError::Ebpf(format!("BLOCKLIST_V4 scan: {err}")))?;
-        if xdp_v4_key_is_allowlisted(key, allowlist) {
+        if xdp_v4_key_is_allowlisted_normalized(key, normalized_allowlist) {
             stale_v4.push(key);
         }
     }
@@ -122,7 +132,7 @@ fn purge_allowlisted_blocklist_entries(
     let mut stale_v6 = Vec::new();
     for entry in blocklist_v6.keys() {
         let key = entry.map_err(|err| EnforceError::Ebpf(format!("BLOCKLIST_V6 scan: {err}")))?;
-        if xdp_v6_key_is_allowlisted(key, allowlist) {
+        if xdp_v6_key_is_allowlisted_normalized(key, normalized_allowlist) {
             stale_v6.push(key);
         }
     }
@@ -175,18 +185,34 @@ impl Enforcer for EbpfXdpEnforcer {
     }
 }
 
+fn open_pinned_map(root: &Path, name: &str) -> Result<Map, EnforceError> {
+    let path = root.join(name);
+    let data = MapData::from_pin(&path).map_err(|err| {
+        EnforceError::Ebpf(format!("failed to open pinned map {}: {err}", path.display()))
+    })?;
+    Map::from_map_data(data).map_err(|err| {
+        EnforceError::Ebpf(format!("failed to decode pinned map {}: {err}", path.display()))
+    })
+}
+
 fn open_hash_map<K: aya::Pod, V: aya::Pod>(
     root: &Path,
     name: &str,
 ) -> Result<HashMap<MapData, K, V>, EnforceError> {
     let path = root.join(name);
-    let data = MapData::from_pin(&path).map_err(|err| {
-        EnforceError::Ebpf(format!("failed to open pinned map {}: {err}", path.display()))
-    })?;
-    let map = Map::from_map_data(data).map_err(|err| {
-        EnforceError::Ebpf(format!("failed to decode pinned map {}: {err}", path.display()))
-    })?;
+    let map = open_pinned_map(root, name)?;
     HashMap::try_from(map).map_err(|err| {
+        EnforceError::Ebpf(format!("failed to wrap pinned map {}: {err}", path.display()))
+    })
+}
+
+fn open_lpm_trie<K: aya::Pod, V: aya::Pod>(
+    root: &Path,
+    name: &str,
+) -> Result<LpmTrie<MapData, K, V>, EnforceError> {
+    let path = root.join(name);
+    let map = open_pinned_map(root, name)?;
+    LpmTrie::try_from(map).map_err(|err| {
         EnforceError::Ebpf(format!("failed to wrap pinned map {}: {err}", path.display()))
     })
 }

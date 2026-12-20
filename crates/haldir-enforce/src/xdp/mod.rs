@@ -46,15 +46,35 @@ impl XdpMapUpdate {
 /// Returns `true` if a `BLOCKLIST_V4` network-byte-order key matches any CIDR in `allowlist`.
 pub fn xdp_v4_key_is_allowlisted(key_ne: u32, allowlist: &[IpNet]) -> bool {
     let normalized: Vec<IpNet> = allowlist.iter().copied().map(canonicalize_net).collect();
+    xdp_v4_key_is_allowlisted_normalized(key_ne, &normalized)
+}
+
+/// Returns `true` if a `BLOCKLIST_V4` network-byte-order key matches any CIDR in a
+/// pre-normalized `allowlist`.
+#[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
+pub(crate) fn xdp_v4_key_is_allowlisted_normalized(
+    key_ne: u32,
+    normalized_allowlist: &[IpNet],
+) -> bool {
     let ip = IpAddr::V4(Ipv4Addr::from(key_ne.to_ne_bytes()));
-    is_allowlisted(&normalized, ip)
+    is_allowlisted(normalized_allowlist, ip)
 }
 
 /// Returns `true` if a `BLOCKLIST_V6` key (including `::ffff:a.b.c.d`) matches any CIDR in `allowlist`.
 pub fn xdp_v6_key_is_allowlisted(key: Ipv6Key, allowlist: &[IpNet]) -> bool {
     let normalized: Vec<IpNet> = allowlist.iter().copied().map(canonicalize_net).collect();
+    xdp_v6_key_is_allowlisted_normalized(key, &normalized)
+}
+
+/// Returns `true` if a `BLOCKLIST_V6` key (including `::ffff:a.b.c.d`) matches any CIDR in a
+/// pre-normalized `allowlist`.
+#[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
+pub(crate) fn xdp_v6_key_is_allowlisted_normalized(
+    key: Ipv6Key,
+    normalized_allowlist: &[IpNet],
+) -> bool {
     let ip = canonical_ip(IpAddr::V6(Ipv6Addr::from(key.octets)));
-    is_allowlisted(&normalized, ip)
+    is_allowlisted(normalized_allowlist, ip)
 }
 
 /// Pure, cross-platform planner mapping an [`EnforcementCommand`] to XDP BPF map writes.
