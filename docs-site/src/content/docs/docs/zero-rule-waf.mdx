@@ -108,4 +108,23 @@ With `mode = "tarpit"` (the default when `[waf]` is enabled):
 - **Seamless SIEM & kill-chain telemetry:** detections populate the `Zero-Rule WAF` breakdown (`SQLi`, `XSS`, `Shell`, `Proto`, `Rate`) in `haldir top` (Tab 3) and correlate automatically with SSH, Internal API, and Tetragon events in `haldir report`.
 - **Switch to hard drop anytime:** set `mode = "block"` to issue `EnforcementAction::DropIp` (TCP `Connection: close` plus OS firewall / Linux XDP / Cloudflare / CrowdSec outbox sinks) and reload with `SIGHUP`.
 
+<span id="shadow-soak-promotion" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Shadow-Mode 24h Soak & Promotion
+
+Before enabling active tarpitting in production, soak `[waf]` for 24 hours in observe-only mode (`waf.mode = "detect"`, or global `shadow_mode = true`) with flat SIEM JSON logging enabled (`observability.audit_jsonl_path`), then run Haldir's zero-dependency promotion analyzer:
+
+```bash
+# Human-readable Markdown GO / REVIEW report
+./scripts/shadow-soak-report.sh --log /var/lib/haldir/audit.jsonl
+
+# Machine-readable JSON report (or pipe from stdin / journalctl)
+./scripts/shadow-soak-report.sh --log /var/lib/haldir/audit.jsonl --json
+```
+
+The report summarizes total SIEM events, `ERROR`-level logs, `waf_detection` counts by `waf_kind` and `waf_fingerprint`, top triggering paths, `internal_api_decoy` / `decoy_service_interaction` / `ssh_lateral_movement` counts, and Linux Landlock `sandbox_status` (`enforced` vs `unsupported_kernel`):
+
+- **`GO` verdict:** `0` errors and no unexpected repeated `waf_detection` bursts on benign application routes — flip `mode = "tarpit"` (and `shadow_mode = false`) and reload atomically with `SIGHUP` (`systemctl reload haldir`).
+- **`REVIEW` verdict:** lists every benign route with repeated triggers as ready-to-paste candidate `exclude_paths` (for example, rich-text editors or webhook endpoints) to inspect and allowlist before promoting.
+
 For integrating external WAFs (`Coraza`, `ModSecurity`, `Cloudflare`) alongside or instead of `[waf]`, see [WAF Bridge & Sinks](../waf-sinks/).

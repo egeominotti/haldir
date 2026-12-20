@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -46,13 +47,16 @@ jobs:
       - name: Check shell script syntax
         run: |
           sh -n scripts/install.sh
-          bash -n scripts/check-agent-invariants.sh scripts/test-install.sh scripts/verify-all.sh scripts/verify-tla.sh
+          bash -n scripts/check-agent-invariants.sh scripts/run-mutants.sh scripts/shadow-soak-report.sh scripts/test-install.sh scripts/verify-all.sh scripts/verify-tla.sh
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Workspace tests
         run: cargo test --workspace
+
+      - name: Loom deterministic concurrency model checks
+        run: cargo test --locked -p haldir-enforce --test loom_concurrency
 
       - name: Build haldir-cli for DST & Honeyval (fast -O3)
         env:
@@ -257,3 +261,42 @@ jobs:
           assert len(bins) == 8 and bins == expected, f"unexpected fuzz targets: {bins}"
           print(f"Verified {len(bins)} fuzz targets: {bins}")
           '
+
+  mutation-testing:
+    name: Mutation Testing (Diff-Scoped)
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install build dependencies
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends cmake
+          fi
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-mutants
+          cache-on-failure: true
+
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants
+
+      - name: Run mutation tests
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git diff "origin/${{ github.base_ref }}...HEAD" -- > /tmp/pr.diff
+            ./scripts/run-mutants.sh --in-diff /tmp/pr.diff -- --no-shuffle
+          else
+            ./scripts/run-mutants.sh --security-core -- --no-shuffle
+          fi

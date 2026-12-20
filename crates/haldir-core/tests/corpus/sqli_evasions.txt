@@ -1,0 +1,41 @@
+# Curated SQLi evasion regression corpus (100% must trigger WafFindingKind::SyntacticSqli).
+# Blank lines and '#' comments are ignored. Lines starting with '{' run as JSON POST bodies;
+# lines starting with '&' run as raw query strings; all others run as query parameter values.
+
+# MySQL conditional comments & inline block-comment splitting
+UNION/*!50000SELECT*/ 1,2
+/*!50000UnIoN*/ SELECT 1,2
+1/**/UNION/**/ALL/**/SELECT/**/1,2--
+1 UNION (SELECT 1,2)
+
+# Boolean tautologies, XOR, and quote-breakout parentheses
+1'^'1
+') OR ('1'='1
+1' OR '1'='1
+1' AND NOT (1=2)--
+
+# MySQL hex literals
+1' OR 0x31=0x31--
+1 UNION SELECT 0x61646d696e,0x70617373--
+
+# Stacked queries and time/error-based exfiltration
+1; DROP TABLE users--
+1'; DELETE FROM sessions--
+'; WAITFOR DELAY '0:0:5'--
+1 AND SLEEP(5)
+1 AND PG_SLEEP(5)
+1 AND BENCHMARK(5000000,MD5(1))
+1 AND EXTRACTVALUE(1,CONCAT(0x7e,VERSION()))
+1 INTO OUTFILE '/tmp/pwn'
+
+# Single, double, and triple percent-encoded SQLi
+%2F*%2150000UnIoN*%2F%20SELECT%201%2C2
+1%2527%2520OR%2520%25271%2527%253D%25271
+1%252527%252520OR%252520%2525271%252527%25253D%2525271
+
+# 70-ampersand padded query evasion
+&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&q=1' OR '1'='1
+
+# JSON request body SQLi
+{"coupon":"1' OR '1'='1"}
+{"filter":"UNION/*!50000SELECT*/ 1,2"}

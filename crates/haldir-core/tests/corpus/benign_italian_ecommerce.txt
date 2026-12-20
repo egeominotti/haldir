@@ -1,0 +1,35 @@
+# Realistic Italian & international e-commerce benign corpus (MUST achieve 0.00% FP).
+# Blank lines and '#' comments are ignored. Lines starting with '{' run as JSON POST bodies;
+# all other lines run as HTTP query strings.
+
+# Italian apostrophes, comparators, technical titles, and English verbs
+q=Orologio+d'oro+18k
+q=D'Angelo
+q=3+%3C+5+pezzi,+consegna+dell'ordine
+q=C%2B%2B+%26+Rust
+q=SELECT+your+size
+q=update+your+profile
+q=O'Brien
+q=l'orologio
+q=L'eleganza+dell'inverno
+q=L'amore+%C3%A8+bello
+q=Borsa+Balenciaga+3+%3C+5+cm
+q=Borsa+d'or+2026
+q=Union+Jack+scarf
+sort=order+by+price
+note=open+cart;+select+size;+update+quantity
+style=Wavy+%7C+Curl
+city=Charlotte+%7C+NC
+role=Backend+%7C+Python
+title=TV+55%22+--+Sale
+book=javascript:+the+good+parts
+calc=Price+$(USD)+2^3
+email=%3Cciao@negozio.example.it%3E
+
+# Realistic JSON checkout, search, and profile update payloads
+{"product":"Orologio d'oro 18k","brand":"D'Angelo"}
+{"note":"3 < 5 pezzi, consegna dell'ordine","langs":"C++ & Rust"}
+{"cta":"SELECT your size","action":"update your profile"}
+{"customer":"O'Brien","item":"l'orologio da tasca d'argento"}
+{"customer":"Lorenzo d'Amico","dimensions":"3 < 5 cm","note":"Consegna 5' -- citofono 2; select gift wrap"}
+{"query":"L'eleganza dell'inverno — sconto 20% su tutte le borse d'or"}

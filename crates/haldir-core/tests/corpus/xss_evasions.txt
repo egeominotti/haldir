@@ -1,0 +1,30 @@
+# Curated XSS evasion regression corpus (100% must trigger WafFindingKind::SyntacticXss).
+# Blank lines and '#' comments are ignored. <TAB>/<CR>/<LF> expand to literal control bytes.
+# Lines starting with '{' run as JSON POST bodies; all others run as query parameter values.
+
+# HTML tag and DOM event-handler breakouts
+<svg/onload=alert(1)>
+<img src=x onerror=alert(1)>
+<ScRiPt>alert(1)</ScRiPt>
+<iframe src="https://evil.test">
+<body onload=eval(document.cookie)>
+<details open ontoggle=alert(1)>
+<marquee onstart=alert(1)>
+
+# URI schemes and control-character smuggling
+javascript:alert(1)
+java<TAB>script:alert(1)
+java<CR>script:alert(1)
+vbscript:msgbox(1)
+data:text/html;base64,PHNjcmlwdD4=
+
+# JavaScript sink breakouts & double percent-encoding
+';document.cookie//
+";window.location='https://evil.test'
+';eval(atob('MQ=='))
+String.fromCharCode(88,83,83)
+%253Csvg%252Fonload%253Dalert%25281%2529%253E
+
+# JSON Unicode-escaped XSS payloads
+{"bio":"\u003csvg/onload=alert(1)\u003e"}
+{"note":"\u003cimg src=x onerror=alert(1)\u003e"}

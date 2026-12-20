@@ -126,10 +126,47 @@ fn ends_with_encoded_brackets(name: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct RateBucket {
-    window_start_ms: u64,
-    prev_count: u32,
-    curr_count: u32,
+pub(super) struct RateBucket {
+    pub(super) window_start_ms: u64,
+    pub(super) prev_count: u32,
+    pub(super) curr_count: u32,
+}
+
+impl RateBucket {
+    pub(super) const fn new(window_start_ms: u64) -> Self {
+        Self { window_start_ms, prev_count: 0, curr_count: 0 }
+    }
+}
+
+/// Returns `true` when inserting an untracked canonical IP must evict an existing bucket first.
+pub(super) const fn needs_eviction(tracked_ips: usize, key_present: bool) -> bool {
+    !key_present && tracked_ips >= MAX_RATE_TRACKED_IPS
+}
+
+/// Pure Sans-IO sliding-window step invoked directly by [`AdaptiveRateGuard::check_and_record`].
+///
+/// Immediately returns `false` without mutating `bucket` when `limit_rpm == 0`.
+pub(super) fn record_rate_bucket_hit(bucket: &mut RateBucket, now_ms: u64, limit_rpm: u32) -> bool {
+    if limit_rpm == 0 {
+        return false;
+    }
+    let elapsed = now_ms.saturating_sub(bucket.window_start_ms);
+    if elapsed >= RATE_WINDOW_MS.saturating_mul(2) {
+        bucket.window_start_ms = now_ms;
+        bucket.prev_count = 0;
+        bucket.curr_count = 0;
+    } else if elapsed >= RATE_WINDOW_MS {
+        bucket.prev_count = bucket.curr_count;
+        bucket.curr_count = 0;
+        bucket.window_start_ms = bucket.window_start_ms.saturating_add(RATE_WINDOW_MS);
+    }
+
+    bucket.curr_count = bucket.curr_count.saturating_add(1);
+    let in_window = now_ms.saturating_sub(bucket.window_start_ms);
+    let prev_weight = RATE_WINDOW_MS.saturating_sub(in_window);
+    let weighted_prev = u64::from(bucket.prev_count).saturating_mul(prev_weight) / RATE_WINDOW_MS;
+    let effective = u64::from(bucket.curr_count).saturating_add(weighted_prev);
+    effective > u64::from(limit_rpm)
 }
 
 /// Pure Sans-IO, memory-bounded per-IP 60-second sliding-window L7 rate guard.
@@ -157,32 +194,11 @@ impl AdaptiveRateGuard {
             return false;
         }
         let key = canonical_ip(ip);
-        if !self.buckets.contains_key(&key) && self.buckets.len() >= MAX_RATE_TRACKED_IPS {
+        if needs_eviction(self.buckets.len(), self.buckets.contains_key(&key)) {
             self.evict_for_capacity(now_ms);
         }
-        let bucket = self.buckets.entry(key).or_insert(RateBucket {
-            window_start_ms: now_ms,
-            prev_count: 0,
-            curr_count: 0,
-        });
-
-        let elapsed = now_ms.saturating_sub(bucket.window_start_ms);
-        if elapsed >= RATE_WINDOW_MS.saturating_mul(2) {
-            bucket.window_start_ms = now_ms;
-            bucket.prev_count = 0;
-            bucket.curr_count = 0;
-        } else if elapsed >= RATE_WINDOW_MS {
-            bucket.prev_count = bucket.curr_count;
-            bucket.curr_count = 0;
-            bucket.window_start_ms = bucket.window_start_ms.saturating_add(RATE_WINDOW_MS);
-        }
-
-        bucket.curr_count = bucket.curr_count.saturating_add(1);
-        let in_window = now_ms.saturating_sub(bucket.window_start_ms);
-        let prev_weight = RATE_WINDOW_MS.saturating_sub(in_window);
-        let weighted_prev = u64::from(bucket.prev_count).saturating_mul(prev_weight) / RATE_WINDOW_MS;
-        let effective = u64::from(bucket.curr_count).saturating_add(weighted_prev);
-        effective > u64::from(limit_rpm)
+        let bucket = self.buckets.entry(key).or_insert_with(|| RateBucket::new(now_ms));
+        record_rate_bucket_hit(bucket, now_ms, limit_rpm)
     }
 
     fn evict_for_capacity(&mut self, now_ms: u64) {

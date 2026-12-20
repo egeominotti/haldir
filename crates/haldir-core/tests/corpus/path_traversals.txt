@@ -1,0 +1,32 @@
+# Curated path-traversal & exclude_paths bypass corpus (100% must return false).
+# Blank lines and '#' comments are ignored. Tested against exclude_paths=["/api/editor", "/wp-admin/"].
+
+# Raw and single/double percent-encoded dot-dot traversals
+/api/editor/../admin
+/api/editor/../../etc/passwd
+/wp-admin/../search
+/api/editor/%2e%2e/admin
+/wp-admin/%2e%2e/%2e%2e/secret
+/api/editor/%252e%252e/admin
+/wp-admin/%252e%252e%252fadmin
+
+# Raw and percent-encoded backslash escapes (including backslash-before-dotdot)
+/api/editor/..\..
+/api/editor/..\..\admin
+/wp-admin/..\search
+/api/editor/..%5c..
+/api/editor/..%5C..
+/wp-admin/..%5csearch
+/api/editor/..%255c..
+/wp-admin/..%255c..%255csearch
+/api/editor/%5c/..
+/api/editor/a%5cb/..
+/api/editor/%5c../..
+/api/editor/%255c/..
+/api/editor/%25%35%63/..
+
+# Encoded NUL bytes and prefix-bleed siblings
+/api/editor/%00/admin
+/%00/wp-admin/
+/api/editor/%2500/secret
+/api/editor-evil/login

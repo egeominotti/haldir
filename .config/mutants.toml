@@ -1,0 +1,20 @@
+# Haldir security-core mutation testing configuration (`cargo-mutants`).
+# Run via `./scripts/run-mutants.sh` (which passes `--config .config/mutants.toml`).
+
+examine_globs = [
+    "crates/haldir-core/src/waf/**/*.rs",
+    "crates/haldir-core/src/canonical.rs",
+    "crates/haldir-core/src/canary/stealth.rs",
+    "crates/haldir-core/src/correlator.rs",
+    "crates/haldir-core/src/tarpit/sanitizer.rs",
+    "crates/haldir-core/src/classifier/**/*.rs",
+]
+
+exclude_globs = [
+    "**/kani_proofs.rs",
+    "**/tests/**",
+    "**/benches/**",
+]
+
+timeout_multiplier = 3.0
+minimum_test_timeout = 20.0

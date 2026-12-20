@@ -1,5 +1,7 @@
 mod anomaly;
 mod decode;
+#[cfg(kani)]
+pub mod kani_proofs;
 mod sqli_grammar;
 mod sqli_lexer;
 mod xss_shell_lexer;
@@ -65,20 +67,12 @@ pub struct WafRequestView<'a> {
 /// Returns `true` if `path` (canonicalized to defeat `..` traversal bypasses) matches any
 /// configured prefix in `exclude_paths` on a clean path-segment boundary.
 pub fn is_path_excluded(path: &str, exclude_paths: &[String]) -> bool {
-    if exclude_paths.is_empty() {
-        return false;
-    }
+    if exclude_paths.is_empty() { return false; }
     let raw_path = path.split(['?', '#']).next().unwrap_or(path);
-    if raw_path.contains('\\') {
-        return false;
-    }
-    let Ok(norm_path) = normalize_path_cow(raw_path) else {
-        return false;
-    };
+    if raw_path.contains('\\') || contains_encoded_backslash(raw_path) { return false; }
+    let Ok(norm_path) = normalize_path_cow(raw_path) else { return false; };
     let np = norm_path.as_ref();
-    if np.contains('\\') {
-        return false;
-    }
+    if np.contains('\\') { return false; }
     for raw_prefix in exclude_paths {
         let trimmed = raw_prefix.trim();
         if trimmed.is_empty() { continue; }
@@ -88,6 +82,22 @@ pub fn is_path_excluded(path: &str, exclude_paths: &[String]) -> bool {
         if np == p || (np.starts_with(p) && np.as_bytes().get(p.len()) == Some(&b'/')) {
             return true;
         }
+    }
+    false
+}
+
+fn contains_encoded_backslash(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    for (i, &c) in b.iter().enumerate() {
+        if c != b'%' { continue; }
+        let (mut p, mut n) = (i.saturating_add(1), 0u8);
+        while n < 4 && b.get(p..p.saturating_add(2)) == Some(b"25") { p = p.saturating_add(2); n += 1; }
+        let s1 = if b.get(p) == Some(&b'5') { 1usize }
+            else if n > 0 && b.get(p..p.saturating_add(3)) == Some(b"%35") { 3 } else { continue };
+        let q = p.saturating_add(s1);
+        if b.get(q).is_some_and(|x| x.eq_ignore_ascii_case(&b'c'))
+            || (n > 0 && b.get(q..q.saturating_add(3)).is_some_and(|s| s.eq_ignore_ascii_case(b"%63") || s.eq_ignore_ascii_case(b"%43")))
+        { return true; }
     }
     false
 }

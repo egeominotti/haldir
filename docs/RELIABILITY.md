@@ -9,6 +9,9 @@ Operational runbook defining Haldir's standard verification gates, required runt
 | **Session Bootstrap** | `./scripts/init.sh` (or `./scripts/init.sh --full`) | Start of every session before editing code (`< 3s` default check-only) |
 | **Fast Agent Invariants** | `./scripts/check-agent-invariants.sh` | After every code or harness edit (checks all 8 mechanical invariants) |
 | **Formal TLA+ & Trace Refinement** | `./scripts/verify-tla.sh` | Any state-machine, allowlist/XDP, router-budget, or outbox change |
+| **Loom Concurrency Model Check** | `cargo test -p haldir-enforce --test loom_concurrency` | Any lock-order (`actors -> write_mu`), tombstone, or per-IP limiter change (`< 2s`, 100% schedule coverage) |
+| **Mutation Testing (`cargo-mutants`)** | `./scripts/run-mutants.sh` (`--in-diff`, `--file`, `--security-core`) | Every PR (diff-scoped in CI `mutation-testing` job) or security-core logic change (configured in `.config/mutants.toml`) |
+| **Shadow-Mode Soak Promotion** | `./scripts/shadow-soak-report.sh --log <audit.jsonl> [--json]` | After a 24h shadow-mode / `waf.mode = "detect"` soak before promoting to `mode = "tarpit"` |
 | **Installer Zero-Mock E2E** | `./scripts/test-install.sh` | Any change touching `scripts/install.sh` or proxy templates |
 | **Full Completion Gate** | `./scripts/verify-all.sh` | Mandatory before claiming task completion, tagging, or flipping `passes: true` |
 | **Proxmox KVM Profiling** | `bash scripts/profile-proxmox.sh --label before --keep-vm` | Mandatory BEFORE and AFTER any performance optimization (always `--purge` afterward) |
@@ -24,6 +27,13 @@ Operational runbook defining Haldir's standard verification gates, required runt
 7. Kani formal proofs (`cargo kani -p haldir-core && cargo kani -p haldir-ebpf-common`, when installed/Docker available; mandatory in CI `formal-kani`)
 8. `cargo run --release --locked -p haldir-cli -- sim --seeds 200 --ticks 1000`
 9. `cargo run --release --locked -p haldir-cli -- eval` (Honeyval adversarial benchmark)
+
+### Additional Bug-Elimination & Rollout Gates
+
+- **Deterministic Concurrency Model Checking (`loom`):** `crates/haldir-enforce/tests/loom_concurrency.rs` exhaustively explores 100% of thread interleavings for (1) strict acyclic `actors -> BanTable::write_mu` lock ordering alongside lock-free atomic snapshot reads, (2) monotonic unban tombstones blocking stale outbox replays while permitting fresh post-unban commands, and (3) RAII `PerIpConnLimiter` cap enforcement and map cleanup. Runs in CI (`agent-invariants-and-rust`) and locally via `cargo test -p haldir-enforce --test loom_concurrency`.
+- **Mutation Testing (`cargo-mutants`):** `.config/mutants.toml` scopes mutation testing to Haldir's security-critical Sans-IO core (`waf/`, `canonical.rs`, `canary/stealth.rs`, `correlator.rs`, `tarpit/sanitizer.rs`, `classifier/`) while excluding `kani_proofs.rs`, `tests/`, and `benches/`. Run `./scripts/run-mutants.sh` locally (auto-selecting fast `--in-diff` against `origin/main` when a diff exists, or `--file <path>` / `--security-core`); CI runs diff-scoped mutation testing automatically on every pull request and full `--security-core` on manual `workflow_dispatch`.
+- **Deterministic Attack & Edge-Case Corpus (`crates/haldir-core/tests/corpus/`):** Curated adversarial and benign regression payloads stored under `tests/corpus/` (`crates/haldir-core/tests/corpus/`) complement Haldir's 8-target `fuzz/` suite so regressions are caught deterministically on every `cargo test` run without overnight fuzzing.
+- **Shadow-Mode Soak Promotion (`scripts/shadow-soak-report.sh`):** Parses flat SIEM NDJSON logs (`--log <path>` or stdin) using stdlib `python3` and prints a Markdown or `--json` promotion report summarizing `ERROR` events, `waf_detection` breakdowns (`waf_kind`, `waf_fingerprint`, top paths), `internal_api_decoy` / `decoy_service_interaction` / `ssh_lateral_movement` counts, `sandbox_status` (`enforced` vs `unsupported_kernel`), and an automatic `GO` / `REVIEW` verdict with candidate `exclude_paths`.
 
 ## 2. Required Runtime Signals
 
