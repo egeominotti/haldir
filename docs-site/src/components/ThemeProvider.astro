@@ -1,0 +1,17 @@
+---
+// Overrides Starlight's ThemeProvider: dark is the default for everyone.
+// Light applies only when a visitor picked it with the header toggle
+// (stored under the same `starlight-theme` key). The OS preference is ignored.
+---
+
+<script is:inline>
+  (() => {
+    let stored = null;
+    try {
+      stored = localStorage.getItem('starlight-theme');
+    } catch {
+      // Storage unavailable: fall through to dark.
+    }
+    document.documentElement.dataset.theme = stored === 'light' ? 'light' : 'dark';
+  })();
+</script>

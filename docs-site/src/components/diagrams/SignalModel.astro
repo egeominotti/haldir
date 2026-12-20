@@ -1,0 +1,47 @@
+---
+// Detection page: an actor is classified by what it does with the bait.
+import IsoScene from '../IsoScene.astro';
+import { visibleStop } from '../../scripts/iso.js';
+
+const LANES = [-2.3, 0, 2.3];
+const actor = (y: number) => ({ at: [0, y - 0.75], size: [1.5, 1.5], h: 0.7 });
+const bait = (y: number, h: number) => ({ at: [3.6, y - 0.6], size: [1.2, 1.2], h });
+const outcome = (y: number) => ({ at: [7, y - 0.75], size: [1.8, 1.5], h: 0.7 });
+const lane = (y: number, baitH: number, tone: 'ok' | 'warn' | 'crit') => [
+  { points: [[1.5, y], [visibleStop(3.6, baitH), y]], tone },
+  { points: [[4.8, y], [visibleStop(7, 0.7), y]], tone },
+];
+---
+
+<figure class="iso-figure">
+  <IsoScene
+    id="signal"
+    label="Isometric diagram with three lanes. A human walks past the bait and reaches your app. An AI agent obeys the bait and is sent to the maze. A scanner hits a decoy route and is dropped."
+    blocks={[
+      { ...actor(LANES[0]), tone: 'ok' },
+      { ...actor(LANES[1]), tone: 'warn' },
+      { ...actor(LANES[2]), tone: 'crit' },
+      // The bait is flat for a human (never touched) and a tripped block for the others.
+      { ...bait(LANES[0], 0.08), tone: 'muted' },
+      { ...bait(LANES[1], 0.7), tone: 'warn' },
+      { ...bait(LANES[2], 0.7), tone: 'crit' },
+      { ...outcome(LANES[0]), tone: 'ok' },
+      { ...outcome(LANES[1]), tone: 'warn' },
+      { ...outcome(LANES[2]), tone: 'crit' },
+    ]}
+    routes={[...lane(LANES[0], 0.08, 'ok'), ...lane(LANES[1], 0.7, 'warn'), ...lane(LANES[2], 0.7, 'crit')]}
+    captions={[
+      { at: [0, LANES[0], 0.7], dx: -10, dy: -6, anchor: 'end', lines: [{ text: 'HUMAN', tone: 'ok' }] },
+      { at: [0, LANES[1], 0.7], dx: -10, dy: -6, anchor: 'end', lines: [{ text: 'AI AGENT', tone: 'warn' }] },
+      { at: [0, LANES[2] + 0.75], dx: 0, dy: 44, lines: [{ text: 'SCANNER', tone: 'crit' }] },
+      { at: [3.6, LANES[0] - 0.6, 0.7], dx: 0, dy: -22, anchor: 'middle', lines: [{ text: 'BAIT' }, { text: 'canary', tone: 'muted', sub: true }] },
+      { at: [8.8, LANES[0] - 0.75, 0.7], dx: 0, dy: -40, anchor: 'end', lines: [{ text: 'YOUR APP', tone: 'ok' }] },
+      { at: [9.05, LANES[1]], dx: 6, dy: 12, lines: [{ text: 'MAZE', tone: 'warn' }] },
+      { at: [9.05, LANES[2]], dx: 6, dy: 12, lines: [{ text: 'DROP', tone: 'crit' }] },
+    ]}
+  />
+  <figcaption>
+    The verdict comes from what an actor does with the bait, not from how it behaves. A human never sees it, an
+    agent obeys it, a scanner walks into it.
+  </figcaption>
+</figure>

@@ -1,0 +1,42 @@
+---
+// WAF Bridge page: an alert becomes containment instead of a 403.
+import IsoScene from '../IsoScene.astro';
+import { visibleStop } from '../../scripts/iso.js';
+
+const WAF = { at: [3.2, -2.5], size: [1.7, 1.7], h: 0.7 };
+const HALDIR = { at: [3.1, 1.5], size: [1.9, 1.9], h: 0.9 };
+const TARPIT = { at: [7.4, -0.4], size: [1.7, 1.5], h: 0.7 };
+const SINKS = { at: [7.4, 2.3], size: [1.7, 1.5], h: 0.7 };
+---
+
+<figure class="iso-figure">
+  <IsoScene
+    id="wafbridge"
+    label="Isometric diagram. An attacker hits your WAF. The WAF sends a signed alert to Haldir's admin listener on port 9090. Haldir tarpits or drops the client and queues the ban for the outbox sinks."
+    blocks={[
+      { at: [0, -2.4], size: [1.5, 1.5], h: 0.7, tone: 'crit' },
+      { ...WAF, tone: 'ink' },
+      { ...HALDIR, tone: 'ok' },
+      { ...TARPIT, tone: 'warn' },
+      { ...SINKS, tone: 'ink' },
+    ]}
+    routes={[
+      { points: [[1.5, -1.65], [visibleStop(WAF.at[0], WAF.h), -1.65]], tone: 'crit' },
+      { points: [[4.05, -0.8], [4.05, visibleStop(HALDIR.at[1], HALDIR.h)]], tone: 'ink' },
+      { points: [[5.0, 1.9], [6.2, 1.9], [6.2, 0.35], [visibleStop(TARPIT.at[0], TARPIT.h), 0.35]], tone: 'warn' },
+      { points: [[5.0, 3.05], [visibleStop(SINKS.at[0], SINKS.h), 3.05]], tone: 'ink' },
+    ]}
+    captions={[
+      { at: [0, -1.65, 0.7], dx: -10, dy: -6, anchor: 'end', lines: [{ text: 'ATTACKER', tone: 'crit' }] },
+      { at: [4.9, -2.5, 0.7], dx: 0, dy: -30, anchor: 'end', lines: [{ text: 'YOUR WAF' }] },
+      { at: [4.9, -0.8], dx: -16, dy: 20, lines: [{ text: 'signed alert', tone: 'muted', sub: true }] },
+      { at: [3.1, 2.45, 0.9], dx: -10, dy: -6, anchor: 'end', lines: [{ text: 'HALDIR :9090', tone: 'ok' }] },
+      { at: [9.35, 0.35], dx: 6, dy: 12, lines: [{ text: 'TARPIT', tone: 'warn' }, { text: 'or drop', tone: 'muted', sub: true }] },
+      { at: [9.35, 3.05], dx: 6, dy: 12, lines: [{ text: 'OUTBOX' }, { text: 'sinks', tone: 'muted', sub: true }] },
+    ]}
+  />
+  <figcaption>
+    The WAF logs the hit and passes it on as a signed alert. Haldir contains the client and queues the ban for
+    Cloudflare, CrowdSec, or your SIEM.
+  </figcaption>
+</figure>

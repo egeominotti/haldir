@@ -1,28 +1,19 @@
 ---
+// Mount point for the interactive honeypot simulator (src/scripts/attack-sim.js).
+// Without JavaScript the three verdicts are listed as plain text instead.
 ---
+
 <div id="haldir-attack-sim" class="atk-mount" data-attack-sim>
   <noscript>
     <div class="atk-card">
       <div class="atk-head">
-        <span class="atk-title">
-          <span class="atk-dot" aria-hidden="true"></span>INTERACTIVE HONEYPOT
-        </span>
+        <span class="atk-title">How Haldir routes a request</span>
       </div>
-      <div class="atk-log">
-        <div class="atk-step">
-          <span class="atk-ts">00.0ms</span>
-          <span class="atk-tag atk-tag-ok">ALLOW</span>
-          <span class="atk-msg">Human / Googlebot &rarr; 200 OK upstream</span>
-        </div>
-        <div class="atk-step">
-          <span class="atk-ts">00.4ms</span>
-          <span class="atk-tag atk-tag-trap">TRAP</span>
-          <span class="atk-msg">AI agent obeys hidden comment &rarr; endless fake maze (0 LLM)</span>
-        </div>
-        <div class="atk-step">
-          <span class="atk-ts">00.9ms</span>
-          <span class="atk-tag atk-tag-drop">DROP</span>
-          <span class="atk-msg">Scanner / WAF alert &rarr; tarpit or drop at wire speed</span>
+      <div class="atk-console">
+        <div class="atk-log">
+          <div class="atk-line is-ok">allow: human or Googlebot gets 200 OK from your real app</div>
+          <div class="atk-line is-warn">trap: AI agent obeys the hidden comment and enters an endless fake maze (0 LLM calls)</div>
+          <div class="atk-line is-crit">drop: scanner or WAF alert is tarpitted or dropped at wire speed</div>
         </div>
       </div>
     </div>

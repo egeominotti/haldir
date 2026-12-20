@@ -1,6 +1,7 @@
 ---
 import AttackSimulator from './AttackSimulator.astro';
 import TopTuiSimulator from './TopTuiSimulator.astro';
+import TrafficFlow from './diagrams/TrafficFlow.astro';
 
 const rawBase = import.meta.env.BASE_URL;
 const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
@@ -286,69 +287,45 @@ backend haldir_tarpit
           </div>
         </div>
 
-        <svg
-          class="hm-flow-svg"
-          viewBox="0 0 920 210"
-          fill="none"
-          xmlns="http://www.w3.org/2000/svg"
-          role="img"
-          aria-label="Request enters your reverse proxy, which checks Haldir on port 9091. Humans and Googlebot receive 200 OK from your app. AI agents following hidden comments enter an endless fake maze with zero LLM cost. Scanners and WAF alerts are tarpitted or dropped."
-        >
-          <defs>
-            <marker id="hm-arr-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-              <path d="M0 1L10 5L0 9Z" fill="var(--haldir-ink)" />
-            </marker>
-            <marker id="hm-arr-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-              <path d="M0 1L10 5L0 9Z" fill="var(--haldir-ok)" />
-            </marker>
-            <marker id="hm-arr-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-              <path d="M0 1L10 5L0 9Z" fill="var(--haldir-warn)" />
-            </marker>
-            <marker id="hm-arr-crit" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-              <path d="M0 1L10 5L0 9Z" fill="var(--haldir-crit)" />
-            </marker>
-          </defs>
-
-          <rect x="16" y="70" width="120" height="70" fill="var(--haldir-panel)" stroke="var(--haldir-line-strong)" stroke-width="1.5" />
-          <text x="76" y="100" text-anchor="middle" fill="var(--haldir-ink)" font-size="13" font-weight="700" font-family="var(--sl-font-mono)">REQUEST</text>
-          <text x="76" y="120" text-anchor="middle" fill="var(--haldir-muted)" font-size="11" font-family="var(--sl-font-mono)">HTTP · MCP · SSH</text>
-
-          <path d="M136 105 H174" stroke="var(--haldir-ink)" stroke-width="1.6" marker-end="url(#hm-arr-ink)" />
-          <path class="hm-flow-pulse" d="M136 105 H174" stroke="var(--haldir-ink)" stroke-width="2" fill="none" />
-
-          <rect x="178" y="60" width="196" height="90" fill="var(--haldir-panel)" stroke="var(--haldir-ink)" stroke-width="1.5" />
-          <rect x="182" y="64" width="188" height="82" fill="none" stroke="var(--haldir-line-strong)" stroke-width="1" />
-          <text x="276" y="92" text-anchor="middle" fill="var(--haldir-ink)" font-size="12.5" font-weight="700" font-family="var(--sl-font-mono)">YOUR REVERSE PROXY</text>
-          <text x="276" y="113" text-anchor="middle" fill="var(--haldir-muted)" font-size="11" font-family="var(--sl-font-mono)">Asks Haldir on :9091</text>
-          <text x="276" y="131" text-anchor="middle" fill="var(--haldir-muted)" font-size="11" font-family="var(--sl-font-mono)">&lt;1ms check · fail-open</text>
-
-          <g class="hm-flow-branch is-active" data-flow-branch="human" style="cursor: pointer;">
-            <path d="M374 82 H410 V38 H544" stroke="var(--haldir-ok)" stroke-width="1.6" marker-end="url(#hm-arr-ok)" />
-            <path class="hm-flow-pulse" d="M374 82 H410 V38 H544" stroke="var(--haldir-ok)" stroke-width="2.2" fill="none" />
-            <text x="476" y="28" text-anchor="middle" fill="var(--haldir-ok)" font-size="11.5" font-weight="700" font-family="var(--sl-font-mono)">Human / Googlebot</text>
-            <rect x="548" y="10" width="356" height="56" fill="var(--haldir-ok-soft)" stroke="var(--haldir-ok)" stroke-width="1.5" />
-            <text x="726" y="34" text-anchor="middle" fill="var(--haldir-ok)" font-size="12.5" font-weight="700" font-family="var(--sl-font-mono)">200 OK — YOUR APP (:3000)</text>
-            <text x="726" y="52" text-anchor="middle" fill="var(--haldir-muted)" font-size="11" font-family="var(--sl-font-mono)">Zero friction · 0.00% false positives</text>
-          </g>
-
-          <g class="hm-flow-branch is-active" data-flow-branch="ai" style="cursor: pointer;">
-            <path d="M374 105 H544" stroke="var(--haldir-warn)" stroke-width="1.6" marker-end="url(#hm-arr-warn)" />
-            <path class="hm-flow-pulse" d="M374 105 H544" stroke="var(--haldir-warn)" stroke-width="2.2" fill="none" />
-            <text x="459" y="95" text-anchor="middle" fill="var(--haldir-warn)" font-size="11" font-weight="700" font-family="var(--sl-font-mono)">AI obeys hidden trap</text>
-            <rect x="548" y="77" width="356" height="56" fill="var(--haldir-warn-soft)" stroke="var(--haldir-warn)" stroke-width="1.5" />
-            <text x="726" y="101" text-anchor="middle" fill="var(--haldir-warn)" font-size="12.5" font-weight="700" font-family="var(--sl-font-mono)">INFINITE FAKE MAZE (:8080)</text>
-            <text x="726" y="119" text-anchor="middle" fill="var(--haldir-muted)" font-size="11" font-family="var(--sl-font-mono)">Zero LLM cost · zero hits on your app</text>
-          </g>
-
-          <g class="hm-flow-branch is-active" data-flow-branch="waf" style="cursor: pointer;">
-            <path d="M374 128 H410 V172 H544" stroke="var(--haldir-crit)" stroke-width="1.6" marker-end="url(#hm-arr-crit)" />
-            <path class="hm-flow-pulse" d="M374 128 H410 V172 H544" stroke="var(--haldir-crit)" stroke-width="2.2" fill="none" />
-            <text x="476" y="162" text-anchor="middle" fill="var(--haldir-crit)" font-size="11.5" font-weight="700" font-family="var(--sl-font-mono)">Scanner / WAF Alert</text>
-            <rect x="548" y="144" width="356" height="56" fill="var(--haldir-crit-soft)" stroke="var(--haldir-crit)" stroke-width="1.5" />
-            <text x="726" y="168" text-anchor="middle" fill="var(--haldir-crit)" font-size="12.5" font-weight="700" font-family="var(--sl-font-mono)">TARPIT OR WIRE-SPEED DROP</text>
-            <text x="726" y="186" text-anchor="middle" fill="var(--haldir-muted)" font-size="11" font-family="var(--sl-font-mono)">Blocks at proxy, Linux firewall, or Cloudflare</text>
-          </g>
-        </svg>
+        <div class="hm-flow-body">
+          <div class="hm-flow-stage">
+            <TrafficFlow />
+          </div>
+          <ul class="hm-flow-legend">
+            <li data-flow-key="all">
+              <span class="hm-flow-swatch" aria-hidden="true"></span>
+              <div>
+                <strong>Every request</strong>
+                <span>Your reverse proxy asks Haldir on :9091</span>
+                <small>&lt;1ms check, fail-open</small>
+              </div>
+            </li>
+            <li data-flow-key="human">
+              <span class="hm-flow-swatch" aria-hidden="true"></span>
+              <div>
+                <strong>Human / Googlebot</strong>
+                <span>200 OK from your app (:3000)</span>
+                <small>Zero friction, 0.00% false positives</small>
+              </div>
+            </li>
+            <li data-flow-key="ai">
+              <span class="hm-flow-swatch" aria-hidden="true"></span>
+              <div>
+                <strong>AI agent obeys the hidden trap</strong>
+                <span>Infinite fake maze (:8080)</span>
+                <small>Zero LLM cost, zero hits on your app</small>
+              </div>
+            </li>
+            <li data-flow-key="waf">
+              <span class="hm-flow-swatch" aria-hidden="true"></span>
+              <div>
+                <strong>Scanner / WAF alert</strong>
+                <span>Tarpit or wire-speed drop</span>
+                <small>At the proxy, Linux firewall, or Cloudflare</small>
+              </div>
+            </li>
+          </ul>
+        </div>
 
         <div class="hm-flow-status" aria-live="polite">
           <strong data-flow-status-badge>ALL PATHS</strong>

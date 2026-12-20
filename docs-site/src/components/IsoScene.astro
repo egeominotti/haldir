@@ -1,0 +1,162 @@
+---
+// Build-time isometric diagram. Describe blocks, routes and captions in world
+// units (see src/scripts/iso.js); the component projects them to an inline SVG.
+// Routes lie on the floor, so they are painted before the blocks. Items that
+// share a `group` are wrapped in one <g> so a page script can dim or select them.
+import { project, pointsAttr, pathAttr, slabFaces, depth, TONES } from '../scripts/iso.js';
+
+type Tone = 'ink' | 'ok' | 'warn' | 'crit' | 'muted';
+interface Block {
+  at: [number, number];
+  size: [number, number];
+  h: number;
+  z?: number;
+  tone: Tone;
+  group?: string;
+}
+interface Route {
+  points: [number, number][];
+  tone: Tone;
+  group?: string;
+}
+interface Caption {
+  /** World anchor; `dx`/`dy` then nudge the text in screen pixels. */
+  at?: [number, number, number?];
+  /** Or an absolute screen position. */
+  screen?: [number, number];
+  dx?: number;
+  dy?: number;
+  anchor?: 'start' | 'middle' | 'end';
+  lines: { text: string; tone?: Tone; sub?: boolean }[];
+  group?: string;
+}
+interface Props {
+  /** Prefix for the arrowhead ids; must be unique on the page. */
+  id: string;
+  /** Text alternative: say what the diagram shows. */
+  label: string;
+  blocks: Block[];
+  routes?: Route[];
+  captions?: Caption[];
+  grid?: { x: [number, number]; y: [number, number]; step: number };
+  viewBox?: string;
+  class?: string;
+  groupClass?: string;
+  groupAttr?: string;
+}
+
+const {
+  id,
+  label,
+  blocks,
+  routes = [],
+  captions = [],
+  grid,
+  viewBox,
+  class: className,
+  groupClass = 'iso-group',
+  groupAttr = 'data-iso-group',
+} = Astro.props;
+
+const placed = captions.map((c) => {
+  const [px, py] = c.screen ?? project(c.at![0], c.at![1], c.at![2] ?? 0);
+  return { ...c, x: px + (c.dx ?? 0), y: py + (c.dy ?? 0), anchor: c.anchor ?? 'start' };
+});
+
+const groupNames = [...new Set([...routes, ...blocks, ...placed].map((item) => item.group).filter(Boolean))] as string[];
+const layer = (group: string | undefined) => ({
+  group,
+  routes: routes.filter((r) => r.group === group),
+  blocks: blocks.filter((b) => b.group === group).sort((a, b) => depth(a) - depth(b)),
+  captions: placed.filter((c) => c.group === group),
+});
+const layers = [layer(undefined), ...groupNames.map(layer)];
+
+// Bounds: every block and route, plus a generous estimate of each caption
+// (sized for the larger phone font so text is never clipped).
+const CHAR = 10.4;
+const LINE = 23;
+const xs: number[] = [];
+const ys: number[] = [];
+for (const block of blocks) {
+  for (const [px, py] of slabFaces(block).hull) {
+    xs.push(px);
+    ys.push(py);
+  }
+}
+for (const route of routes) {
+  for (const [x, y] of route.points) {
+    const [px, py] = project(x, y);
+    xs.push(px);
+    ys.push(py);
+  }
+}
+for (const c of placed) {
+  const width = Math.max(...c.lines.map((line) => line.text.length)) * CHAR;
+  const left = c.anchor === 'end' ? c.x - width : c.anchor === 'middle' ? c.x - width / 2 : c.x;
+  xs.push(left, left + width);
+  ys.push(c.y - 18, c.y + (c.lines.length - 1) * LINE + 6);
+}
+const pad = 10;
+const minX = Math.floor(Math.min(...xs) - pad);
+const minY = Math.floor(Math.min(...ys) - pad);
+const box = viewBox ?? `${minX} ${minY} ${Math.ceil(Math.max(...xs) + pad) - minX} ${Math.ceil(Math.max(...ys) + pad) - minY}`;
+// Exposed to CSS so a small scene is not blown up to the full column width.
+const boxWidth = Number(box.split(' ')[2]);
+
+let gridPath = '';
+if (grid) {
+  const parts: string[] = [];
+  for (let gx = grid.x[0]; gx <= grid.x[1]; gx += grid.step) parts.push(pathAttr([[gx, grid.y[0]], [gx, grid.y[1]]]));
+  for (let gy = grid.y[0]; gy <= grid.y[1]; gy += grid.step) parts.push(pathAttr([[grid.x[0], gy], [grid.x[1], gy]]));
+  gridPath = parts.join(' ');
+}
+
+const usedTones = [...new Set(routes.map((r) => r.tone))];
+const edge = (tone: Tone) => ({ stroke: TONES[tone].stroke, 'stroke-width': 1.5, 'stroke-linejoin': 'round' as const });
+---
+
+<svg class:list={['iso-scene', className]} viewBox={box} fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label={label} style={`--iso-w: ${boxWidth}`}>
+  <defs>
+    {
+      usedTones.map((tone) => (
+        <marker id={`${id}-arr-${tone}`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0 1L10 5L0 9Z" fill={TONES[tone].stroke} />
+        </marker>
+      ))
+    }
+  </defs>
+  {gridPath && <path class="iso-grid" d={gridPath} stroke="var(--iso-grid)" stroke-width="1" />}
+  {
+    layers.map((l) => (
+      <g class={l.group ? groupClass : undefined} {...(l.group ? { [groupAttr]: l.group } : {})}>
+        {l.routes.map((r) => (
+          <>
+            <path d={pathAttr(r.points)} stroke={TONES[r.tone].stroke} stroke-width="1.6" stroke-linejoin="round" marker-end={`url(#${id}-arr-${r.tone})`} />
+            <path class="iso-pulse" d={pathAttr(r.points)} stroke={TONES[r.tone].stroke} stroke-width="2.2" />
+          </>
+        ))}
+        {l.blocks.map((b) => {
+          const faces = slabFaces(b);
+          return (
+            <>
+              <polygon points={pointsAttr(faces.hull)} fill="var(--iso-base)" />
+              <polygon points={pointsAttr(faces.left)} fill="var(--iso-side)" {...edge(b.tone)} />
+              <polygon points={pointsAttr(faces.right)} fill="var(--iso-base)" {...edge(b.tone)} />
+              <polygon points={pointsAttr(faces.top)} fill={TONES[b.tone].fill} {...edge(b.tone)} />
+            </>
+          );
+        })}
+        {l.captions.map((c) => (
+          <text class="iso-cap" x={c.x.toFixed(1)} y={c.y.toFixed(1)} text-anchor={c.anchor}>
+            {c.lines.map((line, i) => (
+              <tspan class={line.sub ? 'iso-cap-sub' : undefined} x={c.x.toFixed(1)} dy={i === 0 ? '0' : '1.4em'} fill={TONES[line.tone ?? 'ink'].stroke}>
+                {line.text}
+              </tspan>
+            ))}
+          </text>
+        ))}
+      </g>
+    ))
+  }
+</svg>

@@ -4,12 +4,15 @@ description: Turn Coraza, ModSecurity, and Cloudflare WAF alerts into tarpit con
 ---
 
 import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+import WafBridge from '../../../components/diagrams/WafBridge.astro';
 
 <span id="waf-bridge" />
 
 ## Deceptive WAF Bridge
 
 Forward high-confidence WAF alerts to Haldir's control-plane listener to trap attackers silently instead of returning 403.
+
+<WafBridge />
 
 | Setting | Value |
 | --- | --- |

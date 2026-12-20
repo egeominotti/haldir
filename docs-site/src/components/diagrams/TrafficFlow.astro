@@ -1,0 +1,43 @@
+---
+// Landing page: where one request ends up. The three verdict groups are
+// selectable from the page script through `data-flow-branch`.
+import IsoScene from '../IsoScene.astro';
+import { visibleStop } from '../../scripts/iso.js';
+
+const REQUEST = { at: [-0.8, -1], size: [2, 2], h: 0.8 };
+const PROXY = { at: [4, -1.5], size: [3, 3], h: 0.8 };
+const VERDICT = { size: [2.6, 2], h: 0.8 };
+const stop = visibleStop(10, VERDICT.h);
+---
+
+<IsoScene
+  id="flow"
+  class="hm-flow-svg"
+  groupClass="hm-flow-branch is-active"
+  groupAttr="data-flow-branch"
+  viewBox="-66 -112 678 434"
+  label="Isometric diagram. A request enters your reverse proxy, which asks Haldir on port 9091. Humans and Googlebot receive 200 OK from your app. AI agents following hidden comments enter an endless fake maze with zero LLM cost. Scanners and WAF alerts are tarpitted or dropped."
+  grid={{ x: [-2, 14], y: [-7, 7], step: 2 }}
+  blocks={[
+    { ...REQUEST, tone: 'ink' },
+    { ...PROXY, tone: 'ink' },
+    // Haldir sits on the proxy: the check happens inside the request path.
+    { at: [4.8, -0.7], size: [1.4, 1.4], h: 0.9, z: 0.8, tone: 'ok' },
+    { ...VERDICT, at: [10, -5], tone: 'ok', group: 'human' },
+    { ...VERDICT, at: [10, -1], tone: 'warn', group: 'ai' },
+    { ...VERDICT, at: [10, 3], tone: 'crit', group: 'waf' },
+  ]}
+  routes={[
+    { points: [[1.4, 0], [visibleStop(PROXY.at[0], PROXY.h), 0]], tone: 'ink' },
+    { points: [[7, -0.9], [8, -0.9], [8, -4], [stop, -4]], tone: 'ok', group: 'human' },
+    { points: [[7, 0], [stop, 0]], tone: 'warn', group: 'ai' },
+    { points: [[7, 0.9], [8, 0.9], [8, 4], [stop, 4]], tone: 'crit', group: 'waf' },
+  ]}
+  captions={[
+    { screen: [-56, 84], lines: [{ text: 'REQUEST' }] },
+    { screen: [96, -78], lines: [{ text: 'REVERSE PROXY' }, { text: '+ HALDIR :9091', tone: 'ok' }] },
+    { screen: [520, 34], anchor: 'end', lines: [{ text: 'YOUR APP :3000', tone: 'ok' }], group: 'human' },
+    { screen: [412, 236], lines: [{ text: 'FAKE MAZE :8080', tone: 'warn' }], group: 'ai' },
+    { screen: [294, 300], lines: [{ text: 'TARPIT / DROP', tone: 'crit' }], group: 'waf' },
+  ]}
+/>

@@ -377,6 +377,18 @@ footer .meta a::before {
   }
 }
 
+/* The landing page has no sidebar and so no mobile menu: keep the theme
+   toggle reachable in its header (the GitHub link is in the page footer). */
+@media not (min-width: 50rem) {
+  :root:not([data-has-sidebar]) .header .right-group {
+    display: flex;
+  }
+
+  :root:not([data-has-sidebar]) .header .social-icons {
+    display: none;
+  }
+}
+
 .sl-menu-button {
   border-radius: 0 !important;
   box-shadow: none !important;
@@ -999,6 +1011,94 @@ footer .meta a:hover {
   }
 
   .hx-cursor {
+    animation: none;
+  }
+}
+
+/* ============================================================================
+   Isometric diagrams (IsoScene component + honeypot simulator)
+   ============================================================================ */
+:root {
+  --iso-ink: var(--haldir-ink);
+  --iso-ok: var(--haldir-ok);
+  --iso-warn: var(--haldir-warn);
+  --iso-crit: var(--haldir-crit);
+  --iso-muted: var(--haldir-dim);
+  --iso-grid: var(--haldir-line);
+  --iso-base: var(--haldir-bg);
+  --iso-side: var(--haldir-panel);
+  --iso-ink-fill: var(--haldir-panel-2);
+  --iso-ok-fill: var(--haldir-ok-soft);
+  --iso-warn-fill: var(--haldir-warn-soft);
+  --iso-crit-fill: var(--haldir-crit-soft);
+}
+
+.iso-scene {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.iso-grid {
+  opacity: 0.7;
+}
+
+/* Captions are flat (unprojected) so they stay readable; sized in SVG units */
+.iso-cap {
+  font-family: var(--sl-font-mono);
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.iso-cap-sub {
+  font-size: 0.86em;
+  font-weight: 400;
+}
+
+.iso-pulse {
+  stroke-dasharray: 6 7;
+  stroke-linecap: round;
+  animation: isoDash 1.15s linear infinite;
+}
+
+@keyframes isoDash {
+  from {
+    stroke-dashoffset: 26;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.iso-figure {
+  margin: 1.5rem 0;
+  border: 1px solid var(--haldir-line-strong);
+  background-color: var(--haldir-bg);
+}
+
+/* Keep every scene near the same drawing scale, whatever its size */
+.iso-figure .iso-scene {
+  max-width: min(100%, calc(var(--iso-w) * 1.15px));
+  margin-inline: auto;
+  padding: 0.75rem;
+}
+
+.iso-figure figcaption {
+  padding: 0.6rem 0.9rem;
+  border-top: 1px solid var(--haldir-line);
+  font-size: var(--sl-text-sm);
+  line-height: 1.55;
+  color: var(--haldir-muted);
+}
+
+@media (max-width: 600px) {
+  .iso-figure .iso-cap {
+    font-size: 17px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .iso-pulse {
     animation: none;
   }
 }

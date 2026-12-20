@@ -1,0 +1,48 @@
+---
+// Reverse Proxies page: which caller reaches which Haldir listener.
+import IsoScene from '../IsoScene.astro';
+import { visibleStop } from '../../scripts/iso.js';
+
+const BASE = { at: [4.7, -4.2], size: [2.5, 8.4], h: 0.35 };
+const LANES = [-3.15, -1.05, 1.05, 3.15];
+const SOURCE_H = 0.55;
+const port = (y: number) => ({ at: [5.2, y - 0.65], size: [1.5, 1.3], h: 0.7, z: BASE.h });
+const stop = visibleStop(BASE.at[0], BASE.h);
+const edge = BASE.at[0] + BASE.size[0] + 0.25;
+---
+
+<figure class="iso-figure">
+  <IsoScene
+    id="listeners"
+    label="Isometric diagram of Haldir's four listeners. The reverse proxy calls port 9091 for checks and port 8080 for the tarpit. The WAF bridge and Prometheus call port 9090, which stays on loopback. SSH clients connect to the honeypot on port 2222."
+    blocks={[
+      { at: [0, -3.3], size: [1.6, 2.2], h: SOURCE_H, tone: 'ink' },
+      { at: [0, 0.5], size: [1.6, 1.1], h: SOURCE_H, tone: 'ink' },
+      { at: [0, 2.6], size: [1.6, 1.1], h: SOURCE_H, tone: 'crit' },
+      { ...BASE, tone: 'ink' },
+      { ...port(LANES[0]), tone: 'ok' },
+      { ...port(LANES[1]), tone: 'warn' },
+      { ...port(LANES[2]), tone: 'ink' },
+      { ...port(LANES[3]), tone: 'warn' },
+    ]}
+    routes={[
+      { points: [[1.6, -2.9], [stop, -2.9]], tone: 'ok' },
+      { points: [[1.6, -1.4], [stop, -1.4]], tone: 'warn' },
+      { points: [[1.6, LANES[2]], [stop, LANES[2]]], tone: 'ink' },
+      { points: [[1.6, LANES[3]], [stop, LANES[3]]], tone: 'crit' },
+    ]}
+    captions={[
+      { at: [0, -2.2, SOURCE_H], dx: -10, dy: -6, anchor: 'end', lines: [{ text: 'REVERSE PROXY' }] },
+      { at: [0, 1.05, SOURCE_H], dx: -12, dy: -26, anchor: 'end', lines: [{ text: 'WAF' }, { text: '+ metrics', tone: 'muted', sub: true }] },
+      { at: [0, 3.7], dx: -36, dy: 50, lines: [{ text: 'SSH CLIENT', tone: 'crit' }] },
+      { at: [edge, LANES[0]], dx: 8, dy: 20, lines: [{ text: ':9091', tone: 'ok' }, { text: 'check', tone: 'muted', sub: true }] },
+      { at: [edge, LANES[1]], dx: 8, dy: 20, lines: [{ text: ':8080', tone: 'warn' }, { text: 'tarpit', tone: 'muted', sub: true }] },
+      { at: [edge, LANES[2]], dx: 8, dy: 20, lines: [{ text: ':9090' }, { text: 'admin', tone: 'muted', sub: true }] },
+      { at: [edge, LANES[3]], dx: 8, dy: 20, lines: [{ text: ':2222', tone: 'warn' }, { text: 'ssh trap', tone: 'muted', sub: true }] },
+    ]}
+  />
+  <figcaption>
+    One binary, four listeners. Only the proxy reaches the data plane on :9091 and the tarpit on :8080. The admin
+    listener on :9090 stays on loopback.
+  </figcaption>
+</figure>
