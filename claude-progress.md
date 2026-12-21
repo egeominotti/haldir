@@ -2,6 +2,11 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Verified `v0.2.10` Zero-FP WordPress & Env Recon Exploit Traps
+
+- **Stop Plugin/Theme Version Fingerprinting on Request #1 (`haldir-core::exploit_traps`)**:
+  - Promoted live pentest + scanner recon paths observed on `dmluxurybrands-com` (`/wp-content/plugins/*/readme.txt`, `/wp-content/themes/*/readme.txt`, `changelog.txt`, `/wp-content/debug.log`, `/wp-content/uploads/wc-logs/*`, `/wp-includes/wlwmanifest.xml`, `/.env.old`, `/.env.backup`) into zero-FP `ExploitTrapKind::WebshellProbe` (`exploit_traps/patterns.rs`) so even clean browser-header scanners get trapped on Request #1 before reading plugin `Stable tag:` versions.
+
 ## Verified `v0.2.9` NAT-Safe Automatic `Session -> IP` Escalation
 
 - **Closed Live Pentest & Rotating-Bot Session Evasion (`haldir-core`, `haldir-enforce`, `haldir-http`)**:

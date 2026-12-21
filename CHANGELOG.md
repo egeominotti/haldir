@@ -5,6 +5,13 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.10] - 2026-12-21
+
+### Added
+
+- **Zero-FP WordPress & Secret-File Recon Exploit Traps (`haldir-core::exploit_traps`)**:
+  - Extended `WEBSHELL_PATHS` and `matches_webshell_normalized` (`exploit_traps/patterns.rs`) with zero-FP scanner-only recon and leak targets observed in live production traffic and pentesting: `/wp-content/debug.log`, `/wp-content/uploads/wc-logs` (and any file under `/wp-content/uploads/wc-logs/`), `/wp-content/plugins/*/readme.txt`, `/wp-content/plugins/*/changelog.txt`, `/wp-content/themes/*/readme.txt`, `/wp-content/themes/*/changelog.txt`, `/wp-includes/wlwmanifest.xml`, `/.env.old`, and `/.env.backup` — immediately trapping version-fingerprinting scanners into Haldir's tarpit on Request #1 even when presenting full clean Chrome browser headers (`0%` FP on site-root `/readme.txt`, plugin JS/CSS assets, and query strings).
+
 ## [0.2.9] - 2026-12-21
 
 ### Added
