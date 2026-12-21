@@ -15,5 +15,6 @@ pub mod nn_optim;
 pub mod nn_params;
 pub mod nn_train;
 pub mod quantize;
-mod quantize_eval;
+pub mod quantize_eval;
+mod sim_attacks;
 pub mod sim_gen;

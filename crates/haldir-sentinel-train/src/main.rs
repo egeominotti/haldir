@@ -9,7 +9,10 @@ use clap::{Parser, Subcommand};
 use haldir_sentinel_train::caddy_extract::{ExtractOptions, extract_caddy_logs};
 use haldir_sentinel_train::dataset::{DatasetSample, read_hds, split_grouped, write_hds};
 use haldir_sentinel_train::error::TrainError;
-use haldir_sentinel_train::export::{keygen_to_dir, verify_hmdl_file, write_signed_hmdl};
+use haldir_sentinel_train::export::{
+    keygen_to_dir, validate_sk_file, validate_window_header_args, verify_hmdl_file,
+    write_signed_hmdl,
+};
 use haldir_sentinel_train::nn_train::{TrainConfig, train_model};
 use haldir_sentinel_train::quantize::{CalibrationMetrics, calibrate_and_quantize};
 use haldir_sentinel_train::sim_gen::generate_sim_windows;
@@ -110,18 +113,17 @@ fn print_metrics(m: &CalibrationMetrics) {
         );
     }
     println!(
-        "Calibrated: benign={} benign_fpr={:.4}% attack={} attack_recall={:.2}%",
+        "Calibrated (benign={} attack={}):\n  tarpit  (>= {} / {:.4}): benign_fpr={:.4}% attack_recall={:.2}%\n  shadow  (>= {} / {:.4}): benign_fpr={:.4}% attack_recall={:.2}%\n  anomaly_mse_q16={} ({:.4})",
         m.benign_count,
-        m.benign_fpr * 100.0,
         m.attack_count,
-        m.attack_recall * 100.0
-    );
-    println!(
-        "Thresholds: tarpit_prob_q16={} ({:.4}) shadow_prob_q16={} ({:.4}) anomaly_mse_q16={} ({:.4})",
         m.tarpit_prob_q16,
         f32::from(m.tarpit_prob_q16) / 65_535.0,
+        m.tarpit_benign_fpr * 100.0,
+        m.tarpit_attack_recall * 100.0,
         m.shadow_prob_q16,
         f32::from(m.shadow_prob_q16) / 65_535.0,
+        m.shadow_benign_fpr * 100.0,
+        m.shadow_attack_recall * 100.0,
         m.anomaly_mse_q16,
         m.anomaly_mse_q16 as f64 / 65_536.0
     );
@@ -177,6 +179,8 @@ fn run(cli: Cli) -> Result<(), TrainError> {
             min_window_events,
             eval_stride,
         } => {
+            validate_window_header_args(min_window_events, eval_stride)?;
+            validate_sk_file(&sk)?;
             let mut all_samples: Vec<DatasetSample> = read_hds(&sim)?;
             for path in &benign {
                 let real = read_hds(path)?;

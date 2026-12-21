@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use fips204::ml_dsa_65::{self, PK_LEN, PrivateKey, PublicKey, SIG_LEN, SK_LEN};
 use fips204::traits::{SerDes, Signer, Verifier};
-use haldir_sentinel_proto::arch::{EXPECTED_PARAM_COUNT, TENSOR_SPECS, TensorId};
+use haldir_sentinel_proto::arch::{EXPECTED_PARAM_COUNT, TENSOR_SPECS, TensorId, WINDOW_LEN};
 use haldir_sentinel_proto::hmdl_format::{
     HMDL_ARCH_V1, HMDL_FLAG_INT8_PER_CHANNEL, HMDL_HEADER_LEN, HMDL_MAGIC, HMDL_SIG_DOMAIN,
     HMDL_VERSION, HmdlDtype, HmdlFormatError, HmdlHeader, MAX_HMDL_BYTES, ML_DSA_65_SIG_LEN,
@@ -74,6 +74,30 @@ pub fn keygen_to_dir(out_dir: &Path) -> Result<(PathBuf, PathBuf), TrainError> {
     Ok((pk_path, sk_path))
 }
 
+/// Validates `min_window_events in 4..=32` and `eval_stride in 1..=32`.
+pub fn validate_window_header_args(
+    min_window_events: u8,
+    eval_stride: u8,
+) -> Result<(), TrainError> {
+    if !(4..=WINDOW_LEN as u8).contains(&min_window_events) {
+        return Err(TrainError::InvalidArg(format!(
+            "min_window_events must be in 4..={WINDOW_LEN}, got {min_window_events}"
+        )));
+    }
+    if !(1..=WINDOW_LEN as u8).contains(&eval_stride) {
+        return Err(TrainError::InvalidArg(format!(
+            "eval_stride must be in 1..={WINDOW_LEN}, got {eval_stride}"
+        )));
+    }
+    Ok(())
+}
+
+/// Fail-closed preflight check confirming `path` is a regular 4,032-byte `ML-DSA-65` secret key.
+pub fn validate_sk_file(path: &Path) -> Result<(), TrainError> {
+    let _ = read_sk_file(path)?;
+    Ok(())
+}
+
 fn read_sk_file(path: &Path) -> Result<PrivateKey, TrainError> {
     let meta = check_regular_file(path, true)?;
     if meta.len() != SK_LEN as u64 {
@@ -125,6 +149,7 @@ pub fn write_signed_hmdl(
     eval_stride: u8,
     created_unix_secs: u64,
 ) -> Result<HmdlHeader, TrainError> {
+    validate_window_header_args(min_window_events, eval_stride)?;
     let sk = read_sk_file(sk_path)?;
     let tensors = quantized.to_tensor_bytes();
     let mut id_hasher = blake3::Hasher::new();

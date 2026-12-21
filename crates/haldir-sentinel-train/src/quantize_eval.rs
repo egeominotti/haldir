@@ -115,12 +115,27 @@ fn softmax4(logits: [f32; NUM_CLASSES]) -> [f32; NUM_CLASSES] {
     [exps[0] * inv, exps[1] * inv, exps[2] * inv, exps[3] * inv]
 }
 
+/// Prediction returned by [`infer_quantized`], matching `haldir-sentinel::model::InferenceOutput`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QuantizedPrediction {
+    pub predicted_class: usize,
+    pub confidence_q16: u16,
+    pub anomaly_mse_q16: u32,
+    pub anomaly_mse: f64,
+    pub probs: [f32; NUM_CLASSES],
+}
+
 /// Evaluates `sample` using exact `i8 * i8 -> i32` arithmetic matching `haldir-sentinel`.
-/// Returns `(predicted_class_idx, confidence_q16, anomaly_mse)`.
-pub(crate) fn infer_quantized(model: &QuantizedModel, sample: &DatasetSample) -> (usize, u16, f64) {
+pub fn infer_quantized(model: &QuantizedModel, sample: &DatasetSample) -> QuantizedPrediction {
     let active = usize::from(sample.len).min(WINDOW_LEN);
     if active == 0 {
-        return (0, 0, 0.0);
+        return QuantizedPrediction {
+            predicted_class: 0,
+            confidence_q16: 0,
+            anomaly_mse_q16: 0,
+            anomaly_mse: 0.0,
+            probs: [1.0, 0.0, 0.0, 0.0],
+        };
     }
     let active_c = active * CONV_CHANNELS;
     let mut seq_a = vec![0.0_f32; active_c];
@@ -229,5 +244,11 @@ pub(crate) fn infer_quantized(model: &QuantizedModel, sample: &DatasetSample) ->
         .enumerate()
         .skip(1)
         .fold((0usize, probs[0]), |best, cand| if cand.1 > best.1 { cand } else { best });
-    (best_idx, (max_prob.clamp(0.0, 1.0) * 65_535.0).round() as u16, mse)
+    QuantizedPrediction {
+        predicted_class: best_idx,
+        confidence_q16: (max_prob.clamp(0.0, 1.0) * 65_535.0).round() as u16,
+        anomaly_mse_q16: (mse.clamp(0.0, 65_535.999_9) * 65_536.0).round() as u32,
+        anomaly_mse: mse,
+        probs,
+    }
 }

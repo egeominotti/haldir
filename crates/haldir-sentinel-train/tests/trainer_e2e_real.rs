@@ -19,6 +19,7 @@ use haldir_sentinel_train::nn_fwd::{forward_sample, forward_sample_loss};
 use haldir_sentinel_train::nn_params::ModelParams;
 use haldir_sentinel_train::nn_train::{TrainConfig, train_model};
 use haldir_sentinel_train::quantize::{calibrate_and_quantize, quantize_row_i8};
+use haldir_sentinel_train::quantize_eval::infer_quantized;
 use haldir_sentinel_train::sim_gen::generate_sim_windows;
 
 struct CaddyLine<'a> {
@@ -222,7 +223,8 @@ fn test_quantize_zero_channel_no_nan() {
 fn test_analytic_backprop_matches_finite_differences() {
     let mut params = ModelParams::init_seeded(999);
     let mut events = [[0_i16; EVENT_FEATURES]; WINDOW_LEN];
-    for (t, row) in events.iter_mut().take(6).enumerate() {
+    // len=20 ensures Block 2 (d=4) tap 0 (t>=8) and Block 3 (d=8) taps 0-1 (t>=8, t>=16) are active.
+    for (t, row) in events.iter_mut().take(20).enumerate() {
         for (j, cell) in row.iter_mut().enumerate() {
             *cell = (((t * 17 + j * 13) % 21) as i16 - 10) * 32;
         }
@@ -234,7 +236,7 @@ fn test_analytic_backprop_matches_finite_differences() {
     let sample = DatasetSample {
         session_group_hash: 42,
         label: SentinelClass::Benign,
-        len: 6,
+        len: 20,
         events,
         summary,
     };
@@ -243,6 +245,11 @@ fn test_analytic_backprop_matches_finite_differences() {
     let cache = forward_sample(&params, &sample, 0.0, 0);
     let (_cls_l, _ae_l) = backward_sample(&params, &sample, &cache, 1.0, 0.5, &mut grads);
 
+    // Explicitly verify Block 2 (tensor 13) tap 0 and Block 3 (tensor 18) taps 0-1 are exercised.
+    assert!(grads.tensor_slice(13)[0].abs() > 1e-6, "b2 dw tap 0 gradient unexpectedly zero");
+    assert!(grads.tensor_slice(18)[0].abs() > 1e-6, "b3 dw tap 0 gradient unexpectedly zero");
+    assert!(grads.tensor_slice(18)[1].abs() > 1e-6, "b3 dw tap 1 gradient unexpectedly zero");
+
     // Check sampled parameters across ALL 38 learned tensors (every stage: in_proj, b0..b3, trunk1..3, cls, ae).
     let eps = 1e-3_f32;
     let total_tensors = params.tensor_count();
@@ -250,8 +257,12 @@ fn test_analytic_backprop_matches_finite_differences() {
     let mut checked = 0usize;
     for t_idx in 0..total_tensors {
         let t_len = params.tensor_slice(t_idx).len();
-        let indices = [0usize, t_len / 3, (2 * t_len) / 3, t_len - 1];
-        for &p_idx in &indices {
+        let indices: Vec<usize> = if matches!(t_idx, 3 | 8 | 13 | 18) {
+            vec![0, 1, 2, t_len / 3, (2 * t_len) / 3, t_len - 1]
+        } else {
+            vec![0, t_len / 3, (2 * t_len) / 3, t_len - 1]
+        };
+        for p_idx in indices {
             let orig = params.tensor_slice(t_idx)[p_idx];
             params.tensor_slice_mut(t_idx)[p_idx] = orig + eps;
             let l_plus = forward_sample_loss(&params, &sample, 1.0, 0.5);
@@ -270,7 +281,23 @@ fn test_analytic_backprop_matches_finite_differences() {
             checked += 1;
         }
     }
-    assert!(checked >= 100);
+    assert!(checked >= 150);
+
+    // Non-benign sample must produce exact 0.0 gradients on ae_enc (34,35) and ae_dec (36,37).
+    let attack_sample = DatasetSample {
+        label: SentinelClass::StealthAiAgent,
+        ..sample
+    };
+    let mut attack_grads = ModelParams::zeros();
+    let attack_cache = forward_sample(&params, &attack_sample, 0.0, 0);
+    let (_cl, ae_l) = backward_sample(&params, &attack_sample, &attack_cache, 1.0, 0.5, &mut attack_grads);
+    assert_eq!(ae_l, 0.0);
+    for t_idx in 34..=37 {
+        assert!(
+            attack_grads.tensor_slice(t_idx).iter().all(|&g| g == 0.0),
+            "expected zero AE grad for non-benign sample on tensor {t_idx}"
+        );
+    }
 }
 
 #[test]
@@ -307,7 +334,9 @@ fn test_end_to_end_train_quantize_sign_and_infer_in_sentinel() {
     assert!(metrics.tarpit_prob_q16 >= 60_292, "tarpit_prob_q16 fell below 0.92 floor: {}", metrics.tarpit_prob_q16);
     assert_eq!(metrics.shadow_prob_q16, 49_152);
     assert!(metrics.shadow_prob_q16 <= metrics.tarpit_prob_q16);
-    assert!(metrics.benign_fpr.is_finite());
+    assert!(metrics.tarpit_benign_fpr.is_finite() && metrics.shadow_benign_fpr.is_finite());
+    assert!(metrics.tarpit_attack_recall <= metrics.shadow_attack_recall);
+    assert!(metrics.tarpit_benign_fpr <= metrics.shadow_benign_fpr);
 
     let model_path = dir.path().join("sentinel-v1.hmdl");
     let hdr = write_signed_hmdl(&quantized, &metrics, &sk_path, &model_path, 6, 4, 1_766_340_000)
@@ -315,14 +344,61 @@ fn test_end_to_end_train_quantize_sign_and_infer_in_sentinel() {
     let verified_cli = verify_hmdl_file(&model_path, &pk_path).expect("verify hmdl");
     assert_eq!(verified_cli.model_id, hdr.model_id);
 
-    // Load directly into `haldir-sentinel` and execute zero-alloc inference!
+    // Load directly into `haldir-sentinel` and verify exact numeric parity with `quantize_eval`.
     let verified_rt = load_verified_hmdl(&model_path, &pk_path).expect("sentinel load");
     let model = SentinelModel::from_verified(&verified_rt).expect("sentinel model");
     let mut scratch = ScratchBuf::new();
     for sample in val_set.iter().take(16) {
-        let out = model.infer(&sample.events, usize::from(sample.len), &sample.summary, &mut scratch);
-        assert!(out.probs.iter().all(|p| p.is_finite() && *p >= 0.0 && *p <= 1.0));
-        let sum: f32 = out.probs.iter().sum();
+        let q_out = infer_quantized(&quantized, sample);
+        let rt_out = model.infer(&sample.events, usize::from(sample.len), &sample.summary, &mut scratch);
+        assert!(rt_out.probs.iter().all(|p| p.is_finite() && *p >= 0.0 && *p <= 1.0));
+        let sum: f32 = rt_out.probs.iter().sum();
         assert!((sum - 1.0).abs() < 1e-4, "probs sum {sum}");
+        assert_eq!(q_out.predicted_class, usize::from(rt_out.predicted_class.as_u8()));
+        assert_eq!(q_out.confidence_q16, rt_out.confidence_q16);
+        assert_eq!(q_out.anomaly_mse_q16, rt_out.anomaly_mse_q16);
+        for (qp, rp) in q_out.probs.iter().zip(rt_out.probs.iter()) {
+            assert!((qp - rp).abs() < 1e-5, "prob mismatch qp={qp} rp={rp}");
+        }
+    }
+}
+
+#[test]
+fn test_train_cli_rejects_invalid_sk_and_window_args_before_training() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = env!("CARGO_BIN_EXE_haldir-sentinel-train");
+    let missing_sim = dir.path().join("does-not-exist.hds");
+    let out_model = dir.path().join("out.hmdl");
+    let bad_sk = dir.path().join("bad.sk");
+    fs::write(&bad_sk, [0xAAu8; 64]).expect("write short sk");
+    let (_, valid_sk) = keygen_to_dir(dir.path()).expect("keygen");
+
+    // Bad --sk must fail with key error before opening --sim.
+    let res_sk = std::process::Command::new(bin)
+        .args(["train", "--sim", &missing_sim.to_string_lossy(), "--sk", &bad_sk.to_string_lossy(), "--out", &out_model.to_string_lossy()])
+        .output()
+        .expect("run cli");
+    assert!(!res_sk.status.success());
+    let stderr_sk = String::from_utf8_lossy(&res_sk.stderr);
+    assert!(stderr_sk.contains("invalid ML-DSA-65 key"), "unexpected stderr: {stderr_sk}");
+
+    // Bad --min-window-events must fail before opening --sim.
+    let res_min = std::process::Command::new(bin)
+        .args(["train", "--sim", &missing_sim.to_string_lossy(), "--sk", &valid_sk.to_string_lossy(), "--out", &out_model.to_string_lossy(), "--min-window-events", "3"])
+        .output()
+        .expect("run cli");
+    assert!(!res_min.status.success());
+    let stderr_min = String::from_utf8_lossy(&res_min.stderr);
+    assert!(stderr_min.contains("min_window_events"), "unexpected stderr: {stderr_min}");
+
+    // Bad --eval-stride (0 and 33) must fail before opening --sim.
+    for stride in ["0", "33"] {
+        let res_s = std::process::Command::new(bin)
+            .args(["train", "--sim", &missing_sim.to_string_lossy(), "--sk", &valid_sk.to_string_lossy(), "--out", &out_model.to_string_lossy(), "--eval-stride", stride])
+            .output()
+            .expect("run cli");
+        assert!(!res_s.status.success());
+        let stderr_s = String::from_utf8_lossy(&res_s.stderr);
+        assert!(stderr_s.contains("eval_stride"), "unexpected stderr for stride={stride}: {stderr_s}");
     }
 }
