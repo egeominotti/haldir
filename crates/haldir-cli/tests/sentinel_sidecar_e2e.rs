@@ -665,7 +665,7 @@ async fn test_e2e_shadow_mode_observes_without_blocking() {
     assert_eq!(decision, "allow");
     assert_eq!(
         rt.store()
-            .list_active_enforcements(u64::MAX / 2, 100)
+            .list_active_enforcements(0, 100)
             .expect("list active enforcements")
             .len(),
         0,
@@ -699,6 +699,8 @@ async fn test_e2e_tarpit_mode_traps_stealth_ai_and_spares_benign_and_allowlist()
         "haldir_sentinel_verdicts_total",
         &[("class", "stealth_ai_agent"), ("mode", "tarpit")],
     );
+    let mut expected_pre_allow_sent =
+        parse_metric_sum(&metrics_before, "haldir_sentinel_events_sent_total", &[]);
 
     // 1. Benign WooCommerce shopper stays 100% 200 OK (allow) across full window + follow-ups.
     let benign_ip = "198.51.100.10";
@@ -706,12 +708,16 @@ async fn test_e2e_tarpit_mode_traps_stealth_ai_and_spares_benign_and_allowlist()
         let (status, decision) = send_benign_shopper_req(&client, check_addr, benign_ip, path).await;
         assert_eq!(status, StatusCode::OK, "benign shopper must stay 200 OK on {path}");
         assert_eq!(decision, "allow");
+        expected_pre_allow_sent += 1.0;
     }
 
     // 2. Stealth AI agent triggers tarpit verdict (never block/DropIp).
     let attacker_ip = "198.51.100.20";
     for path in STEALTH_PATHS {
-        let _ = send_stealth_ai_req(&client, check_addr, attacker_ip, path).await;
+        let (_, decision) = send_stealth_ai_req(&client, check_addr, attacker_ip, path).await;
+        if decision == "allow" {
+            expected_pre_allow_sent += 1.0;
+        }
     }
 
     wait_for_counter_increase(
@@ -786,12 +792,31 @@ async fn test_e2e_tarpit_mode_traps_stealth_ai_and_spares_benign_and_allowlist()
         send_benign_shopper_req(&client, check_addr, benign_ip, "/checkout").await;
     assert_eq!(benign_status, StatusCode::OK);
     assert_eq!(benign_decision, "allow");
+    expected_pre_allow_sent += 1.0;
+
+    // Wait for every pre-allow queued event (including /checkout) to flush over the Unix socket
+    // before snapshotting `sent_pre_allow`, eliminating any async flush race under load.
+    let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
+    let sent_pre_allow = loop {
+        let text = fetch_metrics(&client, admin_addr).await;
+        let current = parse_metric_sum(&text, "haldir_sentinel_events_sent_total", &[]);
+        if current >= expected_pre_allow_sent {
+            break current;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for pre-allow events to flush: got {current}, expected {expected_pre_allow_sent}\n{text}"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    };
+    assert_eq!(
+        sent_pre_allow, expected_pre_allow_sent,
+        "unexpected pre-allow event count before allowlist phase"
+    );
 
     // 3. Allowlisted IP sending the exact same stealth AI trajectory stays 100% 200 OK
     //    (hot path skips emitting for allowlisted IPs, so zero events are emitted and zero bans apply).
     let allowlisted_ip = "203.0.113.50";
-    let metrics_pre_allow = fetch_metrics(&client, admin_addr).await;
-    let sent_pre_allow = parse_metric_sum(&metrics_pre_allow, "haldir_sentinel_events_sent_total", &[]);
     for path in STEALTH_PATHS {
         let (st, dec) = send_stealth_ai_req(&client, check_addr, allowlisted_ip, path).await;
         assert_eq!(st, StatusCode::OK, "allowlisted IP must stay 200 OK on {path}");
@@ -930,9 +955,14 @@ async fn test_e2e_sidecar_kill_fail_open_and_auto_reconnect() {
 #[test]
 fn test_e2e_tampered_hmdl_refuses_startup() {
     let artifacts = prepare_artifacts(6);
-    let assert_refused = |label: &str, bytes: &[u8]| {
+    let assert_refused = |label: &str, sock_name: &str, bytes: &[u8], expected_err: &str| {
         let bad_model = artifacts._dir.path().join(format!("bad-{label}.hmdl"));
-        let sock_path = artifacts._dir.path().join(format!("bad-{label}.sock"));
+        let sock_path = artifacts._dir.path().join(sock_name);
+        assert!(
+            sock_path.as_os_str().len() < 100,
+            "socket path exceeds safe SUN_LEN margin: {}",
+            sock_path.display()
+        );
         write_mode(&bad_model, bytes, 0o644);
         assert!(!sock_path.exists());
 
@@ -944,9 +974,14 @@ fn test_e2e_tampered_hmdl_refuses_startup() {
             .arg("--no-sandbox")
             .output()
             .expect("spawn haldir-sentinel with tampered hmdl");
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success(),
             "tampered .hmdl ({label}) must refuse startup"
+        );
+        assert!(
+            stderr.contains(expected_err),
+            "tampered .hmdl ({label}) stderr missing `{expected_err}`: {stderr}"
         );
         assert!(
             !sock_path.exists(),
@@ -958,11 +993,16 @@ fn test_e2e_tampered_hmdl_refuses_startup() {
     let mut bad_payload = artifacts.hmdl_bytes.clone();
     let payload_idx = HMDL_HEADER_LEN + 64;
     bad_payload[payload_idx] ^= 0x01;
-    assert_refused("payload", &bad_payload);
+    assert_refused("payload", "b1.sock", &bad_payload, "DigestMismatch");
 
     // 2. Flip 1 bit in the trailing ML-DSA-65 signature (fails PQ signature verification).
     let mut bad_sig = artifacts.hmdl_bytes.clone();
     let last_idx = bad_sig.len() - 1;
     bad_sig[last_idx] ^= 0x01;
-    assert_refused("sig", &bad_sig);
+    assert_refused(
+        "sig",
+        "b2.sock",
+        &bad_sig,
+        "ML-DSA-65 signature verification failed",
+    );
 }
