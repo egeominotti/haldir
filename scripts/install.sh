@@ -603,7 +603,10 @@ EOF
 
 example.internal {
 	# Check ALL proxied requests so blocked actors cannot bypass Haldir via path-info
-	# suffixes like /wp-login.php/x.css or skip .map/.svg decoys.
+	# suffixes like /wp-login.php/x.css or skip .map/.svg decoys. Haldir's AdaptiveRateGuard
+	# natively exempts clean GET/HEAD static assets (so e-commerce galleries never false-positive).
+	# If you ALSO skip static assets in Caddy for raw throughput, use `not path_regexp` — never
+	# `not path /wp-content/*.jpg` (Caddy v2 `path` wildcards do not match across `/`).
 	@haldir_check path *
 	@has_haldir_link header Link *
 	@has_haldir_req_id header X-Request-Id *

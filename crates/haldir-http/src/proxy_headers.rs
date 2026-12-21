@@ -102,3 +102,29 @@ pub(crate) fn select_check_raw_uri<'a>(
     }
     uri.path_and_query().map_or("/", |pq| pq.as_str())
 }
+
+/// Selects the authoritative HTTP method for `/_haldir/check`, honoring trusted-proxy
+/// `X-Original-Method` / `X-Forwarded-Method` (last occurrence) before falling back to
+/// the subrequest method itself (since Caddy/Nginx `forward_auth` always issue `GET`).
+pub(crate) fn select_check_method<'a>(
+    trusted_peer: bool,
+    method: &'a Method,
+    headers: &'a HeaderMap,
+) -> &'a str {
+    if trusted_peer {
+        let orig = headers.get_all("x-original-method").iter().next_back();
+        let chosen = if orig.is_some() {
+            orig
+        } else {
+            headers.get_all("x-forwarded-method").iter().next_back()
+        };
+        if let Some(val) = chosen
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return val;
+        }
+    }
+    method.as_str()
+}

@@ -4,7 +4,8 @@ use proptest::prelude::*;
 
 use haldir_core::{
     AdaptiveRateGuard, ConfigError, HaldirConfig, MAX_RATE_TRACKED_IPS, WafConfig, WafFindingKind,
-    WafMode, WafRequestView, detect_protocol_anomaly, inspect_request, is_path_excluded,
+    WafMode, WafRequestView, detect_protocol_anomaly, inspect_request,
+    is_clean_static_asset_request, is_path_excluded,
 };
 
 fn enabled_waf() -> WafConfig {
@@ -673,6 +674,7 @@ proptest! {
         };
         let _ = inspect_request(&cfg, &req);
         let _ = is_path_excluded(&path, &["/wp-admin/".to_owned()]);
+        let _ = is_clean_static_asset_request("GET", &path, query.as_deref());
     }
 }
 
@@ -890,4 +892,59 @@ fn ipv6_prefix_ban_len_escalates_native_ipv6_drops_to_cidr_without_affecting_ipv
             ttl_secs: policy.classifier.block_ttl_secs,
         })
     );
+}
+
+#[test]
+fn clean_static_asset_rate_guard_exemption_and_bypass_defenses() {
+    // Clean GET/HEAD static assets (including WordPress/CDN cache-buster queries) -> exempt.
+    for (method, path, query) in [
+        ("GET", "/wp-content/uploads/2026/04/borsa-1.jpg", None),
+        ("HEAD", "/wp-content/uploads/2026/04/photo.WEBP", None),
+        ("GET", "/wp-content/themes/store/style.css", Some("ver=11.3.2")),
+        ("GET", "/wp-includes/js/jquery/jquery.min.js", Some("?ver=3.7.1")),
+        ("GET", "/_next/static/media/font.woff2", Some("v=1745201928&w=800&q=75")),
+        ("GET", "/wp-content/uploads/Borsa%20Nera.png", None),
+        ("GET", "/assets/logo.svg", Some("")),
+        ("GET", "/assets/app.js.map", None),
+        ("GET", "/favicon.ico", None),
+    ] {
+        assert!(
+            is_clean_static_asset_request(method, path, query),
+            "expected clean static asset exemption for {method} {path} {query:?}"
+        );
+    }
+
+    // Dynamic routes, writes, PATH_INFO scripts, traversal, and non-cache queries -> NEVER exempt.
+    let long_q = format!("ver={}", "a".repeat(65));
+    for (method, path, query) in [
+        ("POST", "/wp-content/uploads/2026/04/borsa-1.jpg", None),
+        ("PUT", "/assets/style.css", None),
+        ("DELETE", "/assets/logo.png", None),
+        ("GET", "/shop/borse", None),
+        ("GET", "/wp-json/wc/v3/products", None),
+        ("GET", "/xmlrpc.php", None),
+        ("GET", "/wp-login.php/fake.css", None),
+        ("GET", "/index.PHP/theme.js", None),
+        ("GET", "/api.jsp/x.png", None),
+        ("GET", "/wp-content/uploads/shell.php.jpg", None),
+        ("GET", "/wp-login.php%2ffake.css", None),
+        ("GET", "/wp-content/../wp-login.php", None),
+        ("GET", "/wp-content/uploads/../../secret.jpg", None),
+        ("GET", "/wp-content/uploads/%2e%2e/x.jpg", None),
+        ("GET", "/wp-content/uploads/x%5cy.jpg", None),
+        ("GET", "/wp-content/uploads/x\\y.jpg", None),
+        ("GET", "/wp-content/uploads/x%00.jpg", None),
+        ("GET", "/.jpg", None),
+        ("GET", "relative.jpg", None),
+        ("GET", "/wp-content/uploads/a.jpg", Some("q=1'+OR+'1'='1")),
+        ("GET", "/wp-content/uploads/a.jpg", Some("a=1&b=2&c=3&d=4")),
+        ("GET", "/wp-content/uploads/a.jpg", Some("ver=1&&v=2")),
+        ("GET", "/wp-content/uploads/a.css", Some("ver=%27")),
+        ("GET", "/wp-content/uploads/a.jpg", Some(long_q.as_str())),
+    ] {
+        assert!(
+            !is_clean_static_asset_request(method, path, query),
+            "must NOT exempt {method} {path} {query:?} from AdaptiveRateGuard"
+        );
+    }
 }

@@ -13,7 +13,10 @@ use serde::{Deserialize, Serialize};
 use crate::canonical::normalize_path_cow;
 use crate::policy::WafConfig;
 
-pub use anomaly::{AdaptiveRateGuard, MAX_RATE_TRACKED_IPS, detect_protocol_anomaly};
+pub use anomaly::{
+    AdaptiveRateGuard, MAX_RATE_TRACKED_IPS, detect_protocol_anomaly,
+    is_clean_static_asset_request,
+};
 
 #[cfg(kani)]
 use decode::has_raw_or_encoded_backslash;

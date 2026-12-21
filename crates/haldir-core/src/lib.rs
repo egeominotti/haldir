@@ -70,5 +70,5 @@ pub use vfs::{
 };
 pub use waf::{
     AdaptiveRateGuard, MAX_RATE_TRACKED_IPS, WafFinding, WafFindingKind, WafRequestView,
-    detect_protocol_anomaly, inspect_request, is_path_excluded,
+    detect_protocol_anomaly, inspect_request, is_clean_static_asset_request, is_path_excluded,
 };

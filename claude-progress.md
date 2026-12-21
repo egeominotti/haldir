@@ -2,6 +2,14 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Verified `v0.2.8` Zero-FP Static-Asset Rate-Guard & Forward-Auth Method Fix
+
+- **Zero-FP `AdaptiveRateGuard` Static-Asset Exemption (`haldir-core::waf`, `haldir-http`)**:
+  - Promoted live Cycle 2 production study finding from `modernist-shop-com` (real Italian Fastweb shopper loading a WooCommerce gallery triggered 174 `adaptive_rate_limit` WAF detections due to Caddy v2 `not path /wp-content/*.jpg` not crossing `/`).
+  - Implemented pure Sans-IO `is_clean_static_asset_request` (`crates/haldir-core/src/waf/anomaly.rs`) exempting only clean `GET`/`HEAD` static assets (and clean short `?ver=...` cache-busters) from `AdaptiveRateGuard` while still enforcing syntactic WAF, ban checks, and rate-limiting on dynamic pages, write methods, traversal, and PHP/JSP `PATH_INFO` spoofs (`/wp-login.php/fake.css`).
+  - Fixed `/_haldir/check` (`auth_check.rs` + `proxy_headers.rs::select_check_method`) to honor trusted-proxy `X-Original-Method` / `X-Forwarded-Method` during WAF inspection instead of treating all reverse-proxy `forward_auth` subrequests as `GET`.
+  - Verified live `v0.2.7` rollout & multi-restart persistence (`systemctl restart haldir`) on BOTH `dmluxurybrands-com` (`9 -> 9` bans, `allow: 19 -> 22`, `tetragon_grpc: 1021 -> 1349`) and `modernist-shop-com` (`19 -> 19` bans, `allow: 55 -> 60`, `tarpit: 1 -> 1`, `tetragon_grpc: 39 -> 52`).
+
 ## Verified `v0.2.7` Production Study Fixes & Fast CI/CD (`everystate` + Restart Persistence)
 
 - **Full Ban & TUI Telemetry Persistence Across Restarts (`haldir-storage` V3, `haldir-cli`)**:

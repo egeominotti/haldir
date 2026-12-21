@@ -744,3 +744,145 @@ async fn inline_waf_header_padding_cannot_blind_content_type_or_cookie() {
     let _ = upstream_tx.send(true);
     serve_task.await.expect("join").expect("serve");
 }
+
+#[tokio::test]
+async fn waf_adaptive_rate_guard_exempts_clean_static_assets_but_catches_attacks_and_dynamic_floods() {
+    let (upstream_addr, hits, upstream_tx) = spawn_echo_upstream().await;
+
+    let mut policy = base_policy(DeploymentMode::Inline, Vec::new());
+    policy.http.upstream_url = Some(format!("http://{upstream_addr}"));
+    policy.http.check_listen_addr = Some("127.0.0.1:0".to_owned());
+    policy.waf.enabled = true;
+    policy.waf.mode = WafMode::Block;
+    policy.waf.rate_limit_rpm = 5;
+
+    let (deps, ban_table) = make_deps(Vec::new(), None);
+    let server = HaldirHttpServer::bind(HttpServerConfig::new(policy), deps).expect("bind");
+    let inline_addr = server.local_addr();
+    let check_addr = server.check_addr().expect("check_addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let serve_task = tokio::spawn(server.serve(shutdown_rx));
+
+    let client = reqwest::Client::new();
+
+    // 1. Real shopper loading 20 WooCommerce gallery images & versioned CSS/JS via forward_auth
+    //    AND 10 via inline mode MUST NEVER trip rate_limit_rpm = 5 (0% FP on real galleries).
+    let shopper_ip = "198.51.100.81";
+    for idx in 0..20 {
+        let uri = match idx % 4 {
+            0 => format!("/wp-content/uploads/2026/04/borsa-{idx}.jpg"),
+            1 => format!("/wp-content/themes/store/style-{idx}.css?ver=11.3.2"),
+            2 => format!("/wp-includes/js/chunk-{idx}.min.js?ver=6.7.2"),
+            _ => format!("/wp-content/uploads/2026/04/thumb-{idx}.webp?w=800&q=80"),
+        };
+        let resp = client
+            .get(format!("http://{check_addr}/_haldir/check"))
+            .header("X-Forwarded-For", shopper_ip)
+            .header("X-Forwarded-Method", "GET")
+            .header("X-Forwarded-Uri", &uri)
+            .send()
+            .await
+            .expect("static check");
+        assert_eq!(resp.status(), StatusCode::OK, "clean static asset #{idx} ({uri}) must never be rate-limited");
+        assert_eq!(resp.headers().get("x-haldir-decision").expect("decision"), "allow");
+    }
+    for idx in 0..10 {
+        let resp = client
+            .get(format!("http://{inline_addr}/assets/gallery-{idx}.png?v=42"))
+            .header("X-Forwarded-For", shopper_ip)
+            .send()
+            .await
+            .expect("static inline");
+        assert_eq!(resp.status(), StatusCode::OK, "inline static asset #{idx} must never be rate-limited");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 10);
+    assert_eq!(
+        ban_table.check(&ActorKey::Ip(shopper_ip.parse().expect("ip")), None, now_ms()),
+        BanVerdict::Allow
+    );
+
+    // 2. Dynamic page bursts from the same shopper IP DO count and trip on request #6.
+    for idx in 1..=5 {
+        let resp = client
+            .get(format!("http://{check_addr}/_haldir/check"))
+            .header("X-Forwarded-For", shopper_ip)
+            .header("X-Forwarded-Method", "GET")
+            .header("X-Forwarded-Uri", format!("/shop/product-{idx}"))
+            .send()
+            .await
+            .expect("dynamic within rpm");
+        assert_eq!(resp.status(), StatusCode::OK, "dynamic request #{idx} within rpm should pass");
+    }
+    let burst_dynamic = client
+        .get(format!("http://{check_addr}/_haldir/check"))
+        .header("X-Forwarded-For", shopper_ip)
+        .header("X-Forwarded-Method", "GET")
+        .header("X-Forwarded-Uri", "/shop/product-6")
+        .send()
+        .await
+        .expect("dynamic exceed rpm");
+    assert_eq!(burst_dynamic.status(), StatusCode::FORBIDDEN);
+    assert_eq!(burst_dynamic.headers().get("x-haldir-decision").expect("decision"), "block");
+
+    // 3. PHP PATH_INFO spoof (/wp-login.php/fake.css) MUST STILL count toward rate_limit_rpm.
+    let path_info_ip = "198.51.100.82";
+    for idx in 1..=5 {
+        let ok = client
+            .get(format!("http://{check_addr}/_haldir/check"))
+            .header("X-Forwarded-For", path_info_ip)
+            .header("X-Forwarded-Method", "GET")
+            .header("X-Forwarded-Uri", format!("/wp-login.php/fake-{idx}.css"))
+            .send()
+            .await
+            .expect("path-info within rpm");
+        assert_eq!(ok.status(), StatusCode::OK);
+    }
+    let path_info_6 = client
+        .get(format!("http://{check_addr}/_haldir/check"))
+        .header("X-Forwarded-For", path_info_ip)
+        .header("X-Forwarded-Method", "GET")
+        .header("X-Forwarded-Uri", "/wp-login.php/fake-6.css")
+        .send()
+        .await
+        .expect("path-info exceed rpm");
+    assert_eq!(path_info_6.status(), StatusCode::FORBIDDEN);
+
+    // 4. POST to a static extension MUST STILL count toward rate_limit_rpm.
+    let post_ip = "198.51.100.83";
+    for idx in 1..=5 {
+        let ok = client
+            .get(format!("http://{check_addr}/_haldir/check"))
+            .header("X-Forwarded-For", post_ip)
+            .header("X-Forwarded-Method", "POST")
+            .header("X-Forwarded-Uri", format!("/wp-content/uploads/img-{idx}.jpg"))
+            .send()
+            .await
+            .expect("post static within rpm");
+        assert_eq!(ok.status(), StatusCode::OK);
+    }
+    let post_6 = client
+        .get(format!("http://{check_addr}/_haldir/check"))
+        .header("X-Forwarded-For", post_ip)
+        .header("X-Forwarded-Method", "POST")
+        .header("X-Forwarded-Uri", "/wp-content/uploads/img-6.jpg")
+        .send()
+        .await
+        .expect("post static exceed rpm");
+    assert_eq!(post_6.status(), StatusCode::FORBIDDEN);
+
+    // 5. Syntactic SQLi in a static asset query string MUST STILL be caught immediately on request #1.
+    let sqli_static = client
+        .get(format!("http://{check_addr}/_haldir/check"))
+        .header("X-Forwarded-For", "198.51.100.84")
+        .header("X-Forwarded-Method", "GET")
+        .header("X-Forwarded-Uri", "/wp-content/uploads/img.jpg?q=1%27+OR+%271%27=%271")
+        .send()
+        .await
+        .expect("sqli static");
+    assert_eq!(sqli_static.status(), StatusCode::FORBIDDEN);
+    assert_eq!(sqli_static.headers().get("x-haldir-decision").expect("decision"), "block");
+
+    let _ = shutdown_tx.send(true);
+    let _ = upstream_tx.send(true);
+    serve_task.await.expect("join").expect("serve");
+}

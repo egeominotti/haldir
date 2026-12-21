@@ -152,6 +152,9 @@ server {
 #   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
 
 example.internal {
+	# Haldir's AdaptiveRateGuard natively exempts clean GET/HEAD static assets (zero gallery FP).
+	# If you also bypass static paths in Caddy for throughput, use `not path_regexp` — never
+	# `not path /wp-content/*.jpg` (Caddy v2 `path` `*` wildcards do not cross `/`).
 	@haldir_check path *
 	@has_haldir_link header Link *
 	@has_haldir_req_id header X-Request-Id *

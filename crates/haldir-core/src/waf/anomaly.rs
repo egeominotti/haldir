@@ -11,6 +11,68 @@ pub const MAX_RATE_TRACKED_IPS: usize = 8192;
 const RATE_WINDOW_MS: u64 = 60_000;
 const MAX_HPP_QUERY_PARAMS: usize = 64;
 const HPP_DUPLICATE_CONFLICT_THRESHOLD: u8 = 5;
+const MAX_STATIC_CACHE_QUERY_BYTES: usize = 64;
+const MAX_STATIC_CACHE_QUERY_PARAMS: usize = 3;
+const STATIC_ASSET_EXTENSIONS: [&str; 21] = [
+    "css", "js", "mjs", "png", "jpg", "jpeg", "webp", "gif", "ico", "avif",
+    "woff", "woff2", "ttf", "eot", "otf", "mp4", "webm", "ogg", "mp3", "svg", "map",
+];
+const SCRIPT_PATH_INFO_EXTENSIONS: [&str; 9] = [
+    ".php", ".phtml", ".phar", ".asp", ".aspx", ".jsp", ".cgi", ".pl", ".py",
+];
+
+/// Returns `true` iff this request is a clean `GET`/`HEAD` static-asset fetch (images,
+/// stylesheets, scripts, fonts) without traversal, executable `PATH_INFO` segments, or
+/// non-cache-buster query payloads. Used solely to exempt browser asset bursts from
+/// [`AdaptiveRateGuard`] while keeping syntactic WAF, canary, and ban checks fully enforced.
+pub fn is_clean_static_asset_request(method: &str, path: &str, query: Option<&str>) -> bool {
+    if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
+        return false;
+    }
+    if path.is_empty()
+        || path.contains("..") || path.contains('\\') || path.contains('\0')
+        || path.contains('?') || path.contains('#')
+        || contains_ascii_ci(path, "%2e") || contains_ascii_ci(path, "%2f")
+        || contains_ascii_ci(path, "%5c") || contains_ascii_ci(path, "%00")
+    {
+        return false;
+    }
+    let Some(last_slash) = path.rfind('/') else { return false };
+    let (dir_part, tail) = path.split_at(last_slash);
+    if dir_part.split('/').any(|seg| SCRIPT_PATH_INFO_EXTENSIONS.iter().any(|e| ends_with_ascii_ci(seg, e))) {
+        return false;
+    }
+    let filename = tail.strip_prefix('/').unwrap_or(tail);
+    let Some((stem, ext)) = filename.rsplit_once('.') else { return false };
+    if stem.is_empty()
+        || SCRIPT_PATH_INFO_EXTENSIONS.iter().any(|s| ends_with_ascii_ci(stem, s))
+        || !STATIC_ASSET_EXTENSIONS.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed))
+    {
+        return false;
+    }
+    query.is_none_or(is_clean_static_cache_query)
+}
+
+fn ends_with_ascii_ci(s: &str, lower_suffix: &str) -> bool {
+    s.len() >= lower_suffix.len()
+        && s.get(s.len() - lower_suffix.len()..).is_some_and(|t| t.eq_ignore_ascii_case(lower_suffix))
+}
+
+fn is_clean_static_cache_query(raw_q: &str) -> bool {
+    let q = raw_q.strip_prefix('?').unwrap_or(raw_q);
+    if q.is_empty() { return true; }
+    if q.len() > MAX_STATIC_CACHE_QUERY_BYTES
+        || !q.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'=' | b'&'))
+    {
+        return false;
+    }
+    let mut count = 0usize;
+    for seg in q.split('&') {
+        count += 1;
+        if seg.is_empty() || count > MAX_STATIC_CACHE_QUERY_PARAMS { return false; }
+    }
+    true
+}
 
 /// Detects high-confidence impossible HTTP/browser protocol contradictions and severe
 /// HTTP Parameter Pollution (0% FP on real Chrome, Firefox, Safari, Googlebot, curl, APIs).

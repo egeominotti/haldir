@@ -5,6 +5,15 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.8] - 2026-12-21
+
+### Fixed
+
+- **Zero-FP Static-Asset Exemption in WAF `AdaptiveRateGuard` & Forward-Auth Method Resolution (`haldir-core::waf`, `haldir-http`)**:
+  - Added pure Sans-IO `is_clean_static_asset_request(method, path, query)` (`haldir-core/src/waf/anomaly.rs`) so clean `GET`/`HEAD` static-asset bursts (`.css`, `.js`, `.jpg`, `.webp`, `.png`, `.woff2`, etc., including short cache-buster queries like `?ver=11.3.2`) never trip `AdaptiveRateGuard` (`rate_limit_rpm`) on real e-commerce/WooCommerce galleries, while continuing to enforce bans, canaries, syntactic WAF (SQLi/XSS/Shell/XXE/SSTI/NoSQLi), and rate limiting on dynamic routes, `POST`/`PUT`/`DELETE`, traversal/encoded escapes (`..`, `%2e`, `%2f`, `%5c`, `%00`), and PHP/JSP `PATH_INFO` spoofs (`/wp-login.php/fake.css`, `shell.php.jpg`).
+  - Fixed `/_haldir/check` (`auth_check.rs`, `proxy_headers.rs`) to pass trusted-proxy `X-Original-Method` / `X-Forwarded-Method` (`select_check_method`) into `maybe_handle_check_waf` instead of always passing Caddy/Nginx's `GET` subrequest method.
+  - Documented the Caddy v2 `not path_regexp` static-asset caveat (`*` does not match across `/`) in `scripts/install.sh` and `docs-site/src/content/docs/docs/proxies.mdx`.
+
 ## [0.2.7] - 2026-12-21
 
 ### Fixed

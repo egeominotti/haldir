@@ -20,7 +20,7 @@ use crate::context::{
 };
 use crate::http_guards::{bad_request_close_response, has_malicious_hop_by_hop_connection};
 use crate::persist::{evaluate_and_apply, now_unix_ms};
-use crate::proxy_headers::{has_proxied_check_marker, select_check_raw_uri};
+use crate::proxy_headers::{has_proxied_check_marker, select_check_method, select_check_raw_uri};
 use crate::state::{HttpConfigSnapshot, HttpState, PeerInfo};
 use crate::stealth_bait::{attach_stealth_headers, mint_polymorphic_bait};
 use crate::waf_bridge::{detect_exploit_in_headers, exploit_trap_canary_match};
@@ -181,8 +181,9 @@ fn evaluate_check(
         ));
     }
 
+    let check_method = select_check_method(ctx.trusted_peer, method, headers);
     if let Some(resp) = crate::zero_rule_waf::maybe_handle_check_waf(
-        state, &ctx, method.as_str(), raw_path, query, headers, is_http10, tarpit_status,
+        state, &ctx, check_method, raw_path, query, headers, is_http10, tarpit_status,
     ) {
         return Ok(resp);
     }

@@ -9,7 +9,7 @@ use haldir_core::policy::MAX_WAF_INSPECT_POST_BODY_BYTES;
 use haldir_core::{
     ActorClass, AuditRecord, CanaryKind, CanaryTripRecord, ContainmentState, EnforcementAction,
     EnforcementCommand, HaldirConfig, WafFinding, WafFindingKind, WafMode, WafRequestView,
-    inspect_request, is_path_excluded, normalize_path,
+    inspect_request, is_clean_static_asset_request, is_path_excluded, normalize_path,
 };
 
 use crate::auth_check::{block_response, tarpit_response};
@@ -172,7 +172,7 @@ fn detect_waf_finding(
     if let Some(finding) = inspect_request(&policy.waf, &view) {
         return Some(finding);
     }
-    if policy.waf.rate_limit_rpm > 0 {
+    if policy.waf.rate_limit_rpm > 0 && !is_clean_static_asset_request(method, path, query) {
         let exceeded = state
             .waf_rate_guard
             .lock()
