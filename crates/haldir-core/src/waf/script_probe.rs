@@ -182,12 +182,12 @@ pub(super) fn record_script_probe_hit(
         bucket.count = 0;
     }
     let used = usize::from(bucket.count).min(MAX_SCRIPT_PROBE_HASHES);
-    if bucket
-        .hashes
-        .get(..used)
-        .is_some_and(|seen| seen.contains(&path_hash))
-    {
-        return used >= eff_threshold;
+    let mut i = 0usize;
+    while i < used {
+        if bucket.hashes.get(i) == Some(&path_hash) {
+            return used >= eff_threshold;
+        }
+        i += 1;
     }
     if let Some(slot) = bucket.hashes.get_mut(used) {
         *slot = path_hash;

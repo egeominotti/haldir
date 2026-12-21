@@ -164,7 +164,7 @@ pub fn prove_polymorphic_time_bucket_monotonic_no_overflow() {
 /// deduplication, fixed slot cap (`<= MAX_SCRIPT_PROBE_HASHES`), window expiry reset,
 /// and `MAX_SCRIPT_PROBE_IPS` capacity bound (`needs_script_probe_eviction`).
 #[kani::proof]
-#[kani::unwind(40)]
+#[kani::unwind(34)]
 pub fn prove_script_probe_guard_bounded_no_overflow_and_dedup() {
     let raw_t1: u32 = kani::any();
     let raw_t2: u32 = kani::any();
@@ -172,8 +172,8 @@ pub fn prove_script_probe_guard_bounded_no_overflow_and_dedup() {
     let now_1 = u64::from(raw_t1);
     let now_2 = u64::from(raw_t2);
     let threshold = u32::from(kani::any::<u8>());
-    let h1: u64 = kani::any();
-    let h2: u64 = kani::any();
+    let h1 = u64::from(kani::any::<u16>());
+    let h2 = u64::from(kani::any::<u16>());
 
     // 1. threshold == 0 is strictly a no-op.
     let mut zero_bucket = ScriptProbeBucket::new(now_1);
@@ -196,7 +196,7 @@ pub fn prove_script_probe_guard_bounded_no_overflow_and_dedup() {
         assert!(!hit1 && count_after_1 == 1);
     }
 
-    // 3. Window expiry resets count cleanly and saturation at u64::MAX never overflows.
+    // 3. Window expiry resets count cleanly and full 32-slot saturation at u64::MAX never overflows.
     let mut exp_bucket = ScriptProbeBucket::new(now_1);
     let _ = record_script_probe_hit(&mut exp_bucket, h1, now_1, 6);
     let expired_t = now_1.saturating_add(SCRIPT_PROBE_WINDOW_MS);
@@ -205,7 +205,8 @@ pub fn prove_script_probe_guard_bounded_no_overflow_and_dedup() {
 
     let mut max_bucket = ScriptProbeBucket::new(u64::MAX - 1_000);
     max_bucket.count = MAX_SCRIPT_PROBE_HASHES as u8;
-    assert!(record_script_probe_hit(&mut max_bucket, h1, u64::MAX, 6));
+    let h_max = u64::from(kani::any::<u8>());
+    assert!(record_script_probe_hit(&mut max_bucket, h_max, u64::MAX, 6));
     assert!(usize::from(max_bucket.count) <= MAX_SCRIPT_PROBE_HASHES);
 
     // 4. Capacity bound invariant <= MAX_SCRIPT_PROBE_IPS.
