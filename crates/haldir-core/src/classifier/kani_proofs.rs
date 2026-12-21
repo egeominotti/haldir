@@ -234,7 +234,7 @@ fn verify_allowlist_and_zero_fp_invariants() {
 /// never turns IPv4 or IPv4-mapped IPv6 into `/64` CIDRs, and always produces a truncated CIDR
 /// containing the triggering native IPv6 address.
 #[kani::proof]
-#[kani::unwind(4)]
+#[kani::unwind(20)]
 fn verify_ipv6_prefix_tarpit_and_drop_cidr_invariants() {
     let Ok(allow_net) = Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 0), 8) else {
         return;
