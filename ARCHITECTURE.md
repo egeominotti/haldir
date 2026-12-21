@@ -31,7 +31,7 @@ Layer 3 — Verification, Fuzzing, Edge AI Micro-Sidecar & Sole Composition Root
   ├── haldir-sim            (Zero-Mock deterministic simulation, Honeyval eval, TLA+ trace exporter, profiling harness)
   ├── haldir-sentinel       (standalone <500 KiB pure-safe Rust INT8 Edge AI Unix-socket sidecar, Landlock ABI::V5, SO_PEERCRED)
   ├── haldir-sentinel-train (offline pure-Rust trainer, Caddy PII-stripped extractor, INT8 calibrator, ML-DSA-65 signer)
-  ├── fuzz/                 (excluded cargo-fuzz crate: 13 libfuzzer-sys parser/deception/decoy/DLP targets)
+  ├── fuzz/                 (excluded cargo-fuzz crate: 15 libfuzzer-sys parser/deception/decoy/DLP/sentinel targets)
   └── haldir-cli            (sole binary composition root: CLI, Landlock sandbox, flat SIEM telemetry, SIGHUP, TUI, reports)
 ```
 
@@ -53,7 +53,7 @@ Layer 3 — Verification, Fuzzing, Edge AI Micro-Sidecar & Sole Composition Root
 | `crates/haldir-sim` | 3 | Zero-Mock deterministic simulation testing (`haldir sim`), Honeyval adversarial benchmark (`haldir eval`), Rust-to-TLA+ trace exporter (`examples/export_tla_trace.rs`), and Proxmox profiling micro-harness (`examples/profile_harness.rs`) | `haldir-core`, `haldir-enforce`, `haldir-storage` |
 | `crates/haldir-sentinel` | 3 | Standalone `< 500 KiB` pure-safe Rust Edge AI micro-sidecar (`haldir-sentinel` binary, zero `clap`/`tokio`/`serde`): fail-closed `ML-DSA-65` + BLAKE3 `.hmdl` v1 loader, INT8 dilated-conv + MLP + benign-AE inference, Linux `SO_PEERCRED` Unix socket server (`0660`), pre-loop Landlock `ABI::V5` confinement | `haldir-sentinel-proto` |
 | `crates/haldir-sentinel-train` | 3 | Standalone offline pure-Rust trainer (`haldir-sentinel-train` binary): `keygen`, zero-PII streaming Caddy JSON log extractor (`extract-caddy`), deterministic 4-class synthetic generator (`gen-sim`), multi-threaded AdamW/CE+AE trainer, INT8 per-channel quantizer & FPR calibrator, `ML-DSA-65` signer, and `verify-hmdl` | `haldir-sentinel-proto` |
-| `fuzz/` | 3 | Excluded `cargo-fuzz` workspace with 13 panic-free `libfuzzer-sys` targets (`fuzz_camouflage`, `fuzz_canonical`, `fuzz_decoy_{elastic,mysql,postgres,redis}`, `fuzz_exploit_traps`, `fuzz_proxy_v2`, `fuzz_response_dlp`, `fuzz_sanitizer`, `fuzz_tetragon_json`, `fuzz_vfs_shell`, `fuzz_waf`) | `haldir-core`, `haldir-decoy`, `haldir-tetragon` |
+| `fuzz/` | 3 | Excluded `cargo-fuzz` workspace with 15 panic-free `libfuzzer-sys` targets (`fuzz_camouflage`, `fuzz_canonical`, `fuzz_decoy_{elastic,mysql,postgres,redis}`, `fuzz_exploit_traps`, `fuzz_hmdl_parser`, `fuzz_proxy_v2`, `fuzz_response_dlp`, `fuzz_sanitizer`, `fuzz_sentinel_wire`, `fuzz_tetragon_json`, `fuzz_vfs_shell`, `fuzz_waf`) | `haldir-core`, `haldir-decoy`, `haldir-sentinel-proto`, `haldir-tetragon` |
 | `crates/haldir-cli` | 3 | Sole composition root (`haldir` binary): `init`, `run`, `validate-config`, `canary` (`generate`/`revoke`/`list`/`plant`), `sim`, `eval`, `top`, `report`, `bans` (`list`/`unban`/`ban-cidr`/`dead-letters`/`requeue-dead-letters`), `unban`, `check` (with Zero-Rule WAF), `update` (SHA-256 + `.prev` rollback + offline), `doctor`, `status`, `reload`, `test-alert`, `emit-bait`, `emit-wp-plugin`; pre-Tokio Linux Landlock sandbox (`sandbox.rs`), flat SIEM `RotatingAuditWriter`, `SIGHUP` hot-reload, retention pruner, bounded 5s shutdown | All userspace crates (`haldir-ebpf-common` transitive via `haldir-enforce`; `haldir-ebpf` excluded) |
 
 ## 3. Hard Dependency & Structural Rules

@@ -237,7 +237,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends $missing
           fi
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.98"
           targets: ${{ matrix.target }}

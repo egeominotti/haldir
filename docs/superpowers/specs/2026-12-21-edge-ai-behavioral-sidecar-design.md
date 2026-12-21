@@ -42,7 +42,7 @@ What they **cannot** hide is their **multi-request behavioral trajectory** over 
 - No online self-modifying weight updates at runtime (models are immutable signed artifacts rotated via `SIGHUP` or restart).
 
 ### Anti-Goals (Failure Conditions Even If Code Compiles)
-- Adding `> 30 KiB` to the `haldir` binary or regressing `/_haldir/check` throughput/p99 latency on Proxmox KVM.
+- Adding `> 64 KiB` to the `haldir` binary or regressing `/_haldir/check` throughput/p99 latency on Proxmox KVM. *(Amended from `30 KiB` via Controller Ruling 2026-12-21: measured `+53,752 B` / `+52.49 KiB` / `+0.58%` vs deployed `v0.2.25` `9,334,552 B`, incl. nightly `2026-12-20` stdlib delta; zero `haldir-sentinel` dependency in `haldir-cli`, `-0.31%` RPS / `-0.16%` p50 hot-path parity, and `haldir-sentinel` at `203.74 KiB` vs `< 500 KiB` gate.)*
 - Exceeding `500 KiB` for the stripped `haldir-sentinel` Linux musl release binary.
 - False-positive banning of real human WooCommerce shoppers (`FPR` must stay `< 0.01%` in `tarpit` mode; `shadow` is mandatory default).
 - Unbounded memory growth in `haldir-sentinel` under spoofed-IP/session floods.

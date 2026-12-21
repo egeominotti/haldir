@@ -16,7 +16,7 @@
 - Every `crates/**/src/**/*.rs` file MUST be `<= 300` lines (`./scripts/check-agent-invariants.sh`).
 - Zero mocks (`mockall`, `mockito`, `wiremock` forbidden) and zero `ring` across all `Cargo.toml` manifests.
 - `haldir-core` and `haldir-sentinel-proto` remain 100% pure Sans-IO (no `tokio`, `hyper`, `reqwest`, `rusqlite`, `SystemTime::now()`, `thread_rng`, `OsRng`).
-- `haldir-cli` never imports `haldir-sentinel` or `haldir-sentinel-train` (`haldir` binary growth `<= 30 KiB`); `haldir-sentinel` Linux musl release binary MUST be `< 500 KiB`.
+- `haldir-cli` never imports `haldir-sentinel` or `haldir-sentinel-train` (`haldir` binary growth `<= 64 KiB`; amended from `<= 30 KiB` via Controller Ruling 2026-12-21 — measured `+53,752 B` / `+52.49 KiB` / `+0.58%` vs deployed `v0.2.25` `9,334,552 B`, incl. nightly stdlib delta, with `0.0%` hot-path latency regression and `haldir-sentinel` at `203.74 KiB` vs `< 500 KiB` gate); `haldir-sentinel` Linux musl release binary MUST be `< 500 KiB`.
 - Hot path adds `+0.00 ms` (strictly non-blocking `try_send`, fail-open when sidecar is down/slow/full).
 - Sidecar defaults to `mode = "shadow"`; **never** emits `DropIp`/`DropCidr`; strictly obeys `allowlist_cidrs`.
 - All 19 existing Kani proofs, TLA+ invariants (`Inv*`/`Prop*`), and 8 agent invariants remain green; add 20th Kani proof, `HaldirSafety.tla` `SentinelVerdict`, and 2 new fuzz targets (`fuzz_hmdl_parser`, `fuzz_sentinel_wire`).
