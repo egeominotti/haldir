@@ -17,14 +17,14 @@ use crate::camouflage_probe::spawn_camouflage_probe;
 use crate::conn::{AcceptOptions, accept_loop};
 use crate::http3::{BoundHttp3, attach_alt_svc, bind_http3, serve_http3};
 use crate::inline_proxy::build_inline_router;
-use crate::peer_sync::build_peer_router;
+use crate::peer_sync::{build_peer_router, load_peer_verify_keys};
 use crate::reload::{HttpReloadHandle, register_policy_canaries};
 use crate::standalone::build_standalone_router;
 use crate::state::{
     CachedWebBait, HttpConfigSnapshot, HttpDeps, HttpError, HttpServerConfig, HttpState,
     parse_inline_upstream_url,
 };
-use crate::tls::{load_quic_server_config, load_tls_acceptor};
+use crate::tls::{load_peer_tls_acceptor, load_quic_server_config, load_tls_acceptor};
 
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -75,8 +75,14 @@ impl HaldirHttpServer {
                 "both http.tls_cert_path and http.tls_key_path must be set together".to_owned(),
             )),
         };
-        let (upstream_url, upstream_base_path) =
-            parse_inline_upstream_url(&cfg.policy)?.map_or((None, String::new()), |(u, p)| (Some(u), p));
+        let (peer_tls_acceptor, (upstream_url, upstream_base_path)) = (
+            match (cfg.policy.http.peer_tls_cert_path.as_deref(), cfg.policy.http.peer_tls_key_path.as_deref()) {
+                (Some(cert), Some(key)) => Some(load_peer_tls_acceptor(cert.trim(), key.trim(), cfg.policy.http.peer_tls_client_ca_path.as_deref())?),
+                (None, None) => None,
+                _ => return Err(HttpError::InvalidConfig("both http.peer_tls_cert_path and http.peer_tls_key_path must be set together".to_owned())),
+            },
+            parse_inline_upstream_url(&cfg.policy)?.map_or((None, String::new()), |(u, p)| (Some(u), p)),
+        );
 
         // `reqwest` uses `rustls` (`aws-lc-rs` with hybrid PQ X25519MLKEM768) and streaming bodies.
         // Do NOT set `read_timeout` here: it wraps streaming response bodies and would sever SSE.
@@ -137,10 +143,12 @@ impl HaldirHttpServer {
         ));
         let cached_web_bait = CachedWebBait::new(&deps.node_secret, &canary_engine, &cfg.policy.http);
         let startup_policy = Arc::new(cfg.policy);
+        let peer_ml_dsa_verify_keys = load_peer_verify_keys(&startup_policy.http.peer_ml_dsa_verify_keys)?;
         let config_snapshot = HttpConfigSnapshot {
             policy: Arc::clone(&startup_policy), canary_engine,
             cached_web_bait: Arc::new(cached_web_bait), ingest_secret: Arc::new(deps.ingest_secret),
             peer_secret: Arc::new(cfg.peer_secret),
+            peer_ml_dsa_verify_keys: Arc::new(peer_ml_dsa_verify_keys),
         };
         let state = HttpState {
             inline_permits: Arc::new(Semaphore::new(startup_policy.http.inline_proxy_permits)),
@@ -153,6 +161,7 @@ impl HaldirHttpServer {
             ban_table: deps.ban_table, store: deps.store, llm: deps.llm,
             llm_router: Arc::new(Mutex::new(RouterState::new(RouterLimits::from(&startup_policy.router)))),
             tls_acceptor: Arc::new(ArcSwap::from_pointee(tls_acceptor)),
+            peer_tls_acceptor: Arc::new(ArcSwap::from_pointee(peer_tls_acceptor)),
             http3_endpoint: Arc::new(ArcSwap::from_pointee(None)),
             node_secret: deps.node_secret, metrics_renderer: deps.metrics_renderer, http_client,
             tarpit: Arc::new(ArcSwap::new(Arc::clone(&startup_tarpit))),
@@ -207,10 +216,9 @@ impl HaldirHttpServer {
 
         let main_opts = AcceptOptions {
             proxy_v2_enabled, proxy_v2_timeout: self.proxy_v2_read_timeout,
-            tls_handshake_timeout: self.tls_handshake_timeout,
-            header_read_timeout: self.header_read_timeout,
-            max_connections: self.max_connections,
-            max_connections_per_ip: Some(max_connections_per_ip), enable_http2,
+            tls_handshake_timeout: self.tls_handshake_timeout, header_read_timeout: self.header_read_timeout,
+            max_connections: self.max_connections, max_connections_per_ip: Some(max_connections_per_ip),
+            enable_http2, enforce_peer_allowlist: false,
         };
         let internal_opts = AcceptOptions {
             proxy_v2_enabled: false, max_connections_per_ip: None, enable_http2: false, ..main_opts
@@ -225,11 +233,15 @@ impl HaldirHttpServer {
                 None => Ok(()),
             }
         };
+        let peer_tls_slot = Some(Arc::clone(&self.state.peer_tls_acceptor));
+        let peer_opts = AcceptOptions {
+            max_connections_per_ip: Some(max_connections_per_ip), enforce_peer_allowlist: true, ..internal_opts
+        };
         let peer_fut = async {
             match self.peer_listener {
                 Some(std_peer) => {
                     let l = TcpListener::from_std(std_peer)?;
-                    accept_loop(l, build_peer_router(self.state.clone()), self.state.clone(), None, internal_opts, shutdown_rx.clone()).await
+                    accept_loop(l, build_peer_router(self.state.clone()), self.state.clone(), peer_tls_slot, peer_opts, shutdown_rx.clone()).await
                 }
                 None => Ok(()),
             }

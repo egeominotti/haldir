@@ -37,6 +37,7 @@ pub(crate) struct AcceptOptions {
     pub(crate) max_connections: usize,
     pub(crate) max_connections_per_ip: Option<usize>,
     pub(crate) enable_http2: bool,
+    pub(crate) enforce_peer_allowlist: bool,
 }
 
 pub(crate) async fn accept_loop(
@@ -71,6 +72,15 @@ pub(crate) async fn accept_loop(
                 };
                 while conns.try_join_next().is_some() {}
                 let tcp_peer = canonical_ip(remote_addr.ip());
+                if opts.enforce_peer_allowlist {
+                    let allowed = &state.policy().http.peer_allowed_cidrs;
+                    if !allowed.is_empty() && !allowed.iter().any(|net| net.contains(&tcp_peer)) {
+                        metrics::counter!("haldir_peer_sync_tcp_rejected_total").increment(1);
+                        debug!(peer = %tcp_peer, "dropped TCP peer connection outside http.peer_allowed_cidrs before TLS");
+                        drop(stream);
+                        continue;
+                    }
+                }
                 let bypass_peer_guards =
                     is_trusted_peer(tcp_peer, &state) || state.policy().is_allowlisted(tcp_peer);
                 if !bypass_peer_guards

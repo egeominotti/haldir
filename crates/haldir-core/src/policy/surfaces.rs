@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
 use crate::tarpit::MazeTemplate;
@@ -15,6 +16,11 @@ pub struct HttpConfig {
     pub admin_listen_addr: String,
     pub check_listen_addr: Option<String>,
     pub peer_listen_addr: Option<String>,
+    pub peer_allowed_cidrs: Vec<IpNet>,
+    pub peer_tls_cert_path: Option<String>,
+    pub peer_tls_key_path: Option<String>,
+    pub peer_tls_client_ca_path: Option<String>,
+    pub peer_ml_dsa_verify_keys: Vec<String>,
     pub upstream_url: Option<String>,
     pub proxy_protocol_v2: bool,
     pub inline_proxy_permits: usize,
@@ -46,6 +52,11 @@ impl Default for HttpConfig {
             admin_listen_addr: "127.0.0.1:9090".to_owned(),
             check_listen_addr: None,
             peer_listen_addr: None,
+            peer_allowed_cidrs: Vec::new(),
+            peer_tls_cert_path: None,
+            peer_tls_key_path: None,
+            peer_tls_client_ca_path: None,
+            peer_ml_dsa_verify_keys: Vec::new(),
             upstream_url: None,
             proxy_protocol_v2: false,
             inline_proxy_permits: 1024,
@@ -192,34 +203,37 @@ impl HttpConfig {
                 });
             }
         }
-        match (&self.tls_cert_path, &self.tls_key_path) {
-            (Some(cert), Some(key)) => {
-                if cert.trim().is_empty() {
-                    return Err(ConfigError::InvalidValue {
-                        field: "http.tls_cert_path",
-                        reason: "must not be empty when set",
-                    });
-                }
-                if key.trim().is_empty() {
-                    return Err(ConfigError::InvalidValue {
-                        field: "http.tls_key_path",
-                        reason: "must not be empty when set",
-                    });
-                }
-            }
-            (Some(_), None) => {
+        validate_tls_pair(
+            self.tls_cert_path.as_deref(),
+            self.tls_key_path.as_deref(),
+            "http.tls_cert_path",
+            "http.tls_key_path",
+        )?;
+        validate_tls_pair(
+            self.peer_tls_cert_path.as_deref(),
+            self.peer_tls_key_path.as_deref(),
+            "http.peer_tls_cert_path",
+            "http.peer_tls_key_path",
+        )?;
+        if let Some(ca) = &self.peer_tls_client_ca_path {
+            if ca.trim().is_empty() {
                 return Err(ConfigError::InvalidValue {
-                    field: "http.tls_key_path",
-                    reason: "must be set when http.tls_cert_path is configured",
+                    field: "http.peer_tls_client_ca_path",
+                    reason: "must not be empty when set",
                 });
             }
-            (None, Some(_)) => {
+            if self.peer_tls_cert_path.is_none() || self.peer_tls_key_path.is_none() {
                 return Err(ConfigError::InvalidValue {
-                    field: "http.tls_cert_path",
-                    reason: "must be set when http.tls_key_path is configured",
+                    field: "http.peer_tls_client_ca_path",
+                    reason: "requires both http.peer_tls_cert_path and http.peer_tls_key_path",
                 });
             }
-            (None, None) => {}
+        }
+        if self.peer_ml_dsa_verify_keys.iter().any(|p| p.trim().is_empty()) {
+            return Err(ConfigError::InvalidValue {
+                field: "http.peer_ml_dsa_verify_keys",
+                reason: "must not contain blank public key paths",
+            });
         }
         if let Some(h3_addr) = &self.http3_listen_addr
             && h3_addr.trim().is_empty()
@@ -237,6 +251,25 @@ impl HttpConfig {
         }
         Ok(())
     }
+}
+
+fn validate_tls_pair(
+    cert: Option<&str>, key: Option<&str>, cert_field: &'static str, key_field: &'static str,
+) -> Result<(), ConfigError> {
+    match (cert, key) {
+        (Some(c), Some(k)) => {
+            if c.trim().is_empty() {
+                return Err(ConfigError::InvalidValue { field: cert_field, reason: "must not be empty when set" });
+            }
+            if k.trim().is_empty() {
+                return Err(ConfigError::InvalidValue { field: key_field, reason: "must not be empty when set" });
+            }
+        }
+        (Some(_), None) => return Err(ConfigError::InvalidValue { field: key_field, reason: "must be set together with certificate path" }),
+        (None, Some(_)) => return Err(ConfigError::InvalidValue { field: cert_field, reason: "must be set together with key path" }),
+        (None, None) => {}
+    }
+    Ok(())
 }
 
 fn addrs_conflict(a: &str, b: &str) -> bool {

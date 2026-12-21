@@ -105,14 +105,20 @@ pub(crate) fn check_key_and_db_permissions(
 ) {
     let db_path = resolve_sqlite_path_for_config(cfg_path, cfg);
     let data_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
-    let targets = [
+    let mut targets = vec![
         data_dir.join("haldir-node.key"),
+        data_dir.join("haldir-peer.key"),
         data_dir.join("haldir-mldsa65.sk"),
         data_dir.join("ssh_host_ed25519_key"),
         db_path.clone(),
         PathBuf::from(format!("{}-wal", db_path.display())),
         PathBuf::from(format!("{}-shm", db_path.display())),
     ];
+    if let Some(k) = cfg.http.peer_tls_key_path.as_deref() { targets.push(PathBuf::from(k)); }
+    if let Some(k) = cfg.enforce.peer_client_key_path.as_deref() {
+        let p = PathBuf::from(k);
+        if !targets.contains(&p) { targets.push(p); }
+    }
     let (mut checked, mut warnings) = (0usize, Vec::new());
     for path in &targets {
         let Ok(meta) = fs::symlink_metadata(path) else { continue };
@@ -172,8 +178,17 @@ fn check_service_user_readability(
         }
     };
     check_path("config", cfg_path, &mut errors);
-    if let Some(cert) = cfg.http.tls_cert_path.as_deref() { check_path("tls_cert", Path::new(cert), &mut errors); }
-    if let Some(key) = cfg.http.tls_key_path.as_deref() { check_path("tls_key", Path::new(key), &mut errors); }
+    for (lbl, opt) in [
+        ("tls_cert", cfg.http.tls_cert_path.as_deref()), ("tls_key", cfg.http.tls_key_path.as_deref()),
+        ("peer_tls_cert", cfg.http.peer_tls_cert_path.as_deref()), ("peer_tls_key", cfg.http.peer_tls_key_path.as_deref()),
+        ("peer_tls_client_ca", cfg.http.peer_tls_client_ca_path.as_deref()), ("peer_ca_cert", cfg.enforce.peer_ca_cert_path.as_deref()),
+        ("peer_client_cert", cfg.enforce.peer_client_cert_path.as_deref()), ("peer_client_key", cfg.enforce.peer_client_key_path.as_deref()),
+    ] {
+        if let Some(p) = opt { check_path(lbl, Path::new(p), &mut errors); }
+    }
+    for pk in &cfg.http.peer_ml_dsa_verify_keys {
+        check_path("peer_ml_dsa_verify_key", Path::new(pk), &mut errors);
+    }
     if errors.is_empty() {
         checks.push(DoctorCheck {
             name: "svc_perms", status: "ok",
@@ -225,3 +240,32 @@ fn discover_target_service_identity(cfg_path: &Path, db_path: &Path, cfg_uid: u3
 fn check_service_user_readability(
     _cfg_path: &Path, _db_path: &Path, _cfg: &HaldirConfig, _checks: &mut Vec<DoctorCheck>, _healthy: &mut bool,
 ) {}
+
+/// Returns `Some(true)` when the Linux kernel release (`>= 5.14`) supports modern Tetragon
+/// `matchBinaries` selectors reliably, or `Some(false)` on older `v53` fallback kernels (e.g. 5.10).
+pub fn linux_kernel_supports_tetragon_match_binaries(osrelease: &str) -> Option<bool> {
+    let mut parts = osrelease.trim().split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor_raw = parts.next()?.split(|c: char| !c.is_ascii_digit()).next()?;
+    let minor: u32 = minor_raw.parse().ok()?;
+    Some((major, minor) >= (5, 14))
+}
+
+pub(crate) fn check_tetragon_kernel_compat(cfg: &HaldirConfig, checks: &mut Vec<DoctorCheck>) {
+    #[cfg(target_os = "linux")]
+    if cfg.tetragon.enabled
+        && let Ok(rel) = fs::read_to_string("/proc/sys/kernel/osrelease")
+        && linux_kernel_supports_tetragon_match_binaries(&rel) == Some(false)
+    {
+        checks.push(DoctorCheck {
+            name: "tetragon",
+            status: "warn",
+            detail: format!(
+                "Linux {} uses legacy bpf_generic_kprobe_v53 where Tetragon matchBinaries may not match; upgrade kernel to 6.1+ for reliable anti-RCE enforcement",
+                rel.trim()
+            ),
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (cfg, checks);
+}

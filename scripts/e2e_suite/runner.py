@@ -24,6 +24,7 @@ from domains_ops_chaos import (
     run_d13_reload_pq_webhook_report_and_top,
     run_d14_chaos_concurrency_slowloris_and_crash_recovery,
 )
+from domains_peer_pq import run_d15_pq_peer_mesh_and_soak
 from domains_waf_dlp import (
     run_d06_waf_exploit_traps_and_zero_fp,
     run_d07_nat_escalation_allowlist_and_bans_cli,
@@ -46,6 +47,7 @@ ALL_DOMAINS = [
     ("D12", run_d12_xdp_ebpf_veth),
     ("D13", run_d13_reload_pq_webhook_report_and_top),
     ("D14", run_d14_chaos_concurrency_slowloris_and_crash_recovery),
+    ("D15", run_d15_pq_peer_mesh_and_soak),
 ]
 
 

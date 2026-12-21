@@ -1,6 +1,6 @@
 # Execution Plans & Release Tracker — Haldir
 
-Defines how Haldir manages multi-step plans, enforces formal-first changes, promotes review findings into mechanical checks, and tracks active `v0.2.18` and historical release milestones.
+Defines how Haldir manages multi-step plans, enforces formal-first changes, promotes review findings into mechanical checks, and tracks active `v0.2.19` and historical release milestones.
 
 ## 1. Plan Lifecycle
 
@@ -30,10 +30,11 @@ Whenever code review, red-team audits, or incident triage surfaces a repeatable 
 | State-machine or allowlist bypass | `formal/tla/*.tla` invariant + `#[kani::proof]` + `haldir-sim` DST assertion |
 | Structural repo/doc drift or oversized file | `./scripts/check-agent-invariants.sh` (e.g., 300-line cap, Harness check #8) |
 
-## 4. Release Milestone Tracker (`v0.2.5` → `v0.2.18`)
+## 4. Release Milestone Tracker (`v0.2.5` → `v0.2.19`)
 
 | Milestone | Scope | Status | Evidence / Tracking |
 | --- | --- | --- | --- |
+| **`v0.2.19` — Full Post-Quantum Peer Mesh & Tetragon Master Safety** | Native TLS 1.3 (`X25519MLKEM768`) + mandatory mTLS + pre-TLS `peer_allowed_cidrs` + mandatory NIST FIPS 204 `ML-DSA-65` signatures on `http.peer_listen_addr` (`SIGHUP` live rotation), pinned Mesh CA + mTLS client auth (`PeerSyncEnforcer`), fail-closed public `http://` rejection (`is_private_or_mesh_peer_ip` in Kani), zero-dep Ed25519 PKI CLI (`haldir peer init-tls` / `issue-cert`), Landlock & `doctor` parity; Tetragon anti-RCE `php-fpm` master safety (`matchCapabilities`, audit-only `sys_memfd_create`, symlinked `/python3.*`/`/nc.*`, `/proc/self/fd/` + `/dev/fd/`, Linux `<5.14` `doctor` warning); 15-domain Proxmox KVM E2E/soak (`D11` real PHP-FPM 8.4 + `D15` PQ mesh) | Completed (`passes: true`) | `peer_federation.rs`, `peer_federation_e2e.rs`, `anti_0day_rce_real.rs`, `verify-all.sh` |
 | **`v0.2.18` — Peer-to-Peer Threat Federation ("Herd Immunity")** | Isolated `http.peer_listen_addr` (`/_haldir/ingest/peer-sync` + `/healthz` only), `enforce.{peer_urls,peer_secret_env,peer_timeout_ms}` (`PeerSyncEnforcer`), strict timestamp-bound `v2` HMAC (±300s), loop-free `status = 'delivered'` SQLite WAL persistence (survives restarts + `haldir unban`), receiver `allowlist_cidrs` precedence + `shadow_mode`, 18th Kani proof, `haldir doctor` `peers=` / `peer_bind` warning, Prometheus/TUI counters | Completed (`passes: true`) | `peer_federation.rs`, `peer_federation_e2e.rs`, `verify-all.sh` |
 | **`v0.2.17` — Zero-Dictionary Structural Webshell & Probe Traps** | Zero-alloc structural W^X / path-stutter / `.php.{suspected,bak,…}` / `.env.*` / `.sql*` / `0x<hex>.php` grammar (`structural.rs`), pure Sans-IO bounded `ScriptProbeGuard` (`waf.script_probe_threshold = 6`, `ScriptProbeFlood`, WP core/admin zero-FP exemptions, IPv6 `/64` prefix keying), inline upstream `404` `NotFoundProbeFlood`, WAF NAT escalation (`waf_enforce.rs`), 17th Kani proof, `fuzz_waf` + `haldir top` `Probe:` | Completed (`passes: true`) | `exploit_traps.rs`, `zero_rule_waf.rs`, `zero_rule_waf_real.rs`, `verify-all.sh` |
 | **`v0.2.16` — IPv6 `/64` `TarpitCidr` Escalation, `doctor` Service Perms & Docs Sync** | `EnforcementAction::TarpitCidr` + IPv6 `/64` privacy-rotation NAT escalation (`BanTable` LPM, XDP `PASS_TO_TARPIT`, SQLite unban, boot rehydration), `HaldirSafety.tla` + 16th Kani proof, `haldir doctor` non-root `svc_perms` check, full docs/ledger/docs-site sync (`v0.2.7`→`v0.2.16`) | Completed (`passes: true`) | `zero_rule_waf.rs`, `cidr_and_xdp_real.rs`, `v020_production_hardening.rs`, `update_doctor_status_real.rs`, `verify-all.sh` |

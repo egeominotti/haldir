@@ -119,6 +119,7 @@ pub(crate) struct HttpConfigSnapshot {
     pub(crate) cached_web_bait: Arc<CachedWebBait>,
     pub(crate) ingest_secret: Arc<Option<Vec<u8>>>,
     pub(crate) peer_secret: Arc<Option<Vec<u8>>>,
+    pub(crate) peer_ml_dsa_verify_keys: Arc<Vec<Vec<u8>>>,
 }
 
 /// Zero-refcount-bounce projection over an [`arc_swap::Guard`] of [`HttpConfigSnapshot`].
@@ -147,6 +148,7 @@ pub(crate) struct HttpState {
     pub(crate) llm: Option<Arc<dyn DeceptionLlm>>,
     pub(crate) llm_router: Arc<Mutex<RouterState>>,
     pub(crate) tls_acceptor: Arc<ArcSwap<Option<TlsAcceptor>>>,
+    pub(crate) peer_tls_acceptor: Arc<ArcSwap<Option<TlsAcceptor>>>,
     pub(crate) http3_endpoint: Arc<ArcSwap<Option<quinn::Endpoint>>>,
     pub(crate) node_secret: [u8; 32],
     pub(crate) metrics_renderer: Option<MetricsRenderer>,
@@ -200,6 +202,11 @@ impl HttpState {
     #[inline]
     pub(crate) fn peer_secret(&self) -> SnapshotRef<Option<Vec<u8>>> {
         SnapshotRef { guard: self.config.load(), project: |s| &s.peer_secret }
+    }
+
+    #[inline]
+    pub(crate) fn peer_ml_dsa_verify_keys(&self) -> SnapshotRef<Vec<Vec<u8>>> {
+        SnapshotRef { guard: self.config.load(), project: |s| &s.peer_ml_dsa_verify_keys }
     }
 }
 

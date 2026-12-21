@@ -19,6 +19,8 @@ pub mod ops_cidr;
 pub mod ops_cmd;
 pub mod ops_dispatch;
 mod ops_format;
+mod peer_asn1;
+pub mod peer_pki;
 pub mod profiles;
 pub mod reload;
 pub mod report;
@@ -49,8 +51,8 @@ pub use check_cmd::{
     run_check_dry_run_with_body,
 };
 pub use cli::{
-    BansAction, CanaryAction, CanaryKindArg, Cli, Commands, ReportFormatArg, SandboxArgs,
-    SimModeArg, TetragonAction,
+    BansAction, CanaryAction, CanaryKindArg, Cli, Commands, PeerAction, ReportFormatArg,
+    SandboxArgs, SimModeArg, TetragonAction,
 };
 pub use doctor_cmd::{DoctorCheck, DoctorReport, format_doctor_report, run_doctor};
 pub use error::CliError;
@@ -60,6 +62,10 @@ pub use ops_cmd::{
     BanListEntry, BansListOutput, RequeueOutput, TestAlertOutput, UnbanOutput, format_bans_table,
     format_dead_letters_table, list_bans_cmd, list_dead_letters_cmd, requeue_dead_letters_cmd,
     resolve_sqlite_path_for_config, test_alert_cmd, unban_ip_cmd,
+};
+pub use peer_pki::{
+    IssuedPeerNode, PeerInitTlsOptions, PeerInitTlsOutput, PeerIssueCertOptions, PeerNodeSpec,
+    parse_node_spec, run_peer_init_tls, run_peer_issue_cert,
 };
 pub use reload::{ReloadSummary, run_until_shutdown_with_reload};
 pub use runtime::{HaldirRuntime, RuntimeOptions};

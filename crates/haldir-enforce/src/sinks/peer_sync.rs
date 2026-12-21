@@ -11,10 +11,18 @@ use haldir_core::{
 };
 use ipnet::IpNet;
 use reqwest::header::{CONTENT_TYPE, HeaderValue};
-use reqwest::redirect::Policy;
 
+use crate::pq_sign::{
+    PqSigningKeyPair, build_peer_v2_signing_payload, compute_peer_ml_dsa_65_header,
+};
+use crate::sinks::peer_tls::{
+    PeerTlsClientConfig, build_peer_http_client, validate_peer_url_transport,
+};
 use crate::sinks::{read_redacted_error_preview, sanitize_secret, validate_http_url};
-use crate::webhook::{HEADER_IDEMPOTENCY_KEY, HEADER_SIGNATURE_256, compute_hmac_sha256_header};
+use crate::webhook::{
+    HEADER_IDEMPOTENCY_KEY, HEADER_SIGNATURE_256, HEADER_SIGNATURE_ML_DSA_65,
+    compute_hmac_sha256_header,
+};
 use crate::{EnforceError, Enforcer, encode_hex_lower};
 
 /// Canonical control-plane ingest path for peer-to-peer threat federation.
@@ -31,25 +39,17 @@ pub fn compute_v2_hmac_header(
     path: &str,
     body: &[u8],
 ) -> Result<String, EnforceError> {
-    let ts_str = ts_secs.to_string();
-    let mut payload = Vec::with_capacity(6 + ts_str.len() + method.len() + path.len() + body.len());
-    payload.extend_from_slice(b"v2\n");
-    payload.extend_from_slice(ts_str.as_bytes());
-    payload.push(b'\n');
-    payload.extend_from_slice(method.as_bytes());
-    payload.push(b'\n');
-    payload.extend_from_slice(path.as_bytes());
-    payload.push(b'\n');
-    payload.extend_from_slice(body);
+    let payload = build_peer_v2_signing_payload(ts_secs, method, path, body);
     compute_hmac_sha256_header(secret, &payload)
 }
 
 /// Outbound peer-to-peer threat-federation driver propagating confirmed IP/session/CIDR bans
-/// to configured Haldir peers over HMAC-v2-signed HTTP/PQ-TLS without gossip loops.
+/// to configured Haldir peers over PQ-TLS 1.3 / mTLS + `v2` HMAC-SHA256 + NIST FIPS 204 `ML-DSA-65`.
 pub struct PeerSyncEnforcer {
     client: reqwest::Client,
     peer_endpoints: Vec<(String, String)>,
     peer_secret: Vec<u8>,
+    ml_dsa_keypair: Option<Arc<PqSigningKeyPair>>,
     origin_node_id: String,
     allowlist: Arc<ArcSwap<Vec<IpNet>>>,
 }
@@ -71,6 +71,24 @@ impl PeerSyncEnforcer {
         peer_secret: Vec<u8>,
         origin_node_id: String,
         timeout: Duration,
+    ) -> Result<Self, EnforceError> {
+        Self::new_with_tls(
+            peer_urls,
+            peer_secret,
+            origin_node_id,
+            timeout,
+            &PeerTlsClientConfig::default(),
+        )
+    }
+
+    /// Validates peer URLs, transport security (rejecting plaintext `http://` to public hosts),
+    /// optional Mesh CA pinning / mTLS client credentials, and builds a bounded [`PeerSyncEnforcer`].
+    pub fn new_with_tls(
+        peer_urls: &[String],
+        peer_secret: Vec<u8>,
+        origin_node_id: String,
+        timeout: Duration,
+        tls_cfg: &PeerTlsClientConfig,
     ) -> Result<Self, EnforceError> {
         if peer_urls.is_empty() {
             return Err(EnforceError::InvalidConfig(
@@ -96,6 +114,7 @@ impl PeerSyncEnforcer {
         let mut peer_endpoints = Vec::with_capacity(peer_urls.len());
         for raw in peer_urls {
             let mut parsed = validate_http_url(raw, "peer_sync")?;
+            validate_peer_url_transport(&parsed)?;
             if parsed.path().is_empty() || parsed.path() == "/" {
                 parsed.set_path(PEER_SYNC_PATH);
             }
@@ -106,22 +125,22 @@ impl PeerSyncEnforcer {
             }
         }
 
-        let client = reqwest::Client::builder()
-            .redirect(Policy::none())
-            .connect_timeout(timeout)
-            .timeout(timeout)
-            .build()
-            .map_err(|err| {
-                EnforceError::InvalidConfig(format!("failed to build peer_sync HTTP client: {err}"))
-            })?;
+        let client = build_peer_http_client(timeout, tls_cfg)?;
 
         Ok(Self {
             client,
             peer_endpoints,
             peer_secret,
+            ml_dsa_keypair: None,
             origin_node_id,
             allowlist: Arc::new(ArcSwap::from_pointee(Vec::new())),
         })
+    }
+
+    /// Attaches a NIST FIPS 204 `ML-DSA-65` keypair to dual-sign every outbound peer-sync request.
+    pub fn with_shared_ml_dsa_keypair(mut self, keypair: Arc<PqSigningKeyPair>) -> Self {
+        self.ml_dsa_keypair = Some(keypair);
+        self
     }
 
     /// Attaches initial defense-in-depth `allowlist_cidrs` (atomically updated on `SIGHUP`).
@@ -157,22 +176,25 @@ impl PeerSyncEnforcer {
 
         let mut failures: Vec<String> = Vec::new();
         for (url, sign_path) in &self.peer_endpoints {
-            let sig = compute_v2_hmac_header(&self.peer_secret, ts_secs, "POST", sign_path, &body)?;
+            let signing_payload = build_peer_v2_signing_payload(ts_secs, "POST", sign_path, &body);
+            let sig = compute_hmac_sha256_header(&self.peer_secret, &signing_payload)?;
             let mut sig_val = HeaderValue::from_str(&sig).map_err(|err| {
                 EnforceError::InvalidConfig(format!("invalid HMAC header: {err}"))
             })?;
             sig_val.set_sensitive(true);
 
-            let send_res = self
+            let mut req = self
                 .client
                 .post(url)
                 .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
                 .header(HEADER_TIMESTAMP, &ts_header)
                 .header(HEADER_SIGNATURE_256, sig_val)
-                .header(HEADER_IDEMPOTENCY_KEY, &idem_hex)
-                .body(body.clone())
-                .send()
-                .await;
+                .header(HEADER_IDEMPOTENCY_KEY, &idem_hex);
+            if let Some(kp) = self.ml_dsa_keypair.as_deref() {
+                let pq_hdr = compute_peer_ml_dsa_65_header(kp, &signing_payload)?;
+                req = req.header(HEADER_SIGNATURE_ML_DSA_65, pq_hdr);
+            }
+            let send_res = req.body(body.clone()).send().await;
 
             match send_res {
                 Ok(resp) if resp.status().is_success() => {}

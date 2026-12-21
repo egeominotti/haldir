@@ -5,9 +5,9 @@ use std::process::ExitCode;
 use clap::Parser;
 use haldir_cli::init::run_init_with_profile;
 use haldir_cli::ops_dispatch::{
-    dispatch_bans, dispatch_doctor, dispatch_emit_bait, dispatch_eval, dispatch_reload,
-    dispatch_sandbox, dispatch_sim, dispatch_status, dispatch_tetragon, dispatch_unban,
-    dispatch_update, load_config_file,
+    dispatch_bans, dispatch_doctor, dispatch_emit_bait, dispatch_eval, dispatch_peer,
+    dispatch_reload, dispatch_sandbox, dispatch_sim, dispatch_status, dispatch_tetragon,
+    dispatch_unban, dispatch_update, load_config_file,
 };
 use haldir_cli::report::{ReportOptions, run_report};
 use haldir_cli::top::{TopOptions, run_top};
@@ -158,6 +158,7 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             dispatch_emit_bait(&config, format, output.as_deref())
         }
         Commands::Tetragon { action } => dispatch_tetragon(action),
+        Commands::Peer { action } => dispatch_peer(action),
         Commands::Sandbox(args) => dispatch_sandbox(args),
     }
 }

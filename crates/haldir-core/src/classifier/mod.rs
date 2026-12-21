@@ -20,7 +20,7 @@ mod probe_handlers;
 pub use helpers::{drop_action_for_ip, ipv6_prefix_cidr_for_ip, tarpit_action_for_actor};
 pub use peer::{
     PEER_SYNC_VERSION, PeerSyncEnvelope, canonicalize_peer_action, derive_peer_node_id,
-    is_peer_sync_action_permitted,
+    is_peer_sync_action_permitted, is_private_or_mesh_peer_ip,
 };
 use cadence::record_arrival;
 use canary_handlers::handle_canary_trip;

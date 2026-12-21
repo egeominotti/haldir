@@ -60,13 +60,20 @@ pub fn build_sandbox_plan(cfg: &HaldirConfig, config_path: Option<&Path>) -> San
         push_parent_and_canonical_target(&mut ro_paths, cfg_path);
     }
     let optional_ro = [
-        cfg.http.tls_cert_path.as_deref(),
-        cfg.http.tls_key_path.as_deref(),
+        cfg.http.tls_cert_path.as_deref(), cfg.http.tls_key_path.as_deref(),
+        cfg.http.peer_tls_cert_path.as_deref(), cfg.http.peer_tls_key_path.as_deref(),
+        cfg.http.peer_tls_client_ca_path.as_deref(), cfg.enforce.peer_ca_cert_path.as_deref(),
+        cfg.enforce.peer_client_cert_path.as_deref(), cfg.enforce.peer_client_key_path.as_deref(),
         cfg.tetragon.enabled.then_some(cfg.tetragon.json_log_path.as_deref()).flatten(),
         cfg.enforce.ebpf_enabled.then_some(cfg.enforce.ebpf_program_path.as_deref()).flatten(),
     ];
     for p in optional_ro.into_iter().filter_map(non_empty) {
         push_parent_and_canonical_target(&mut ro_paths, Path::new(p));
+    }
+    for pk in &cfg.http.peer_ml_dsa_verify_keys {
+        if let Some(p) = non_empty(Some(pk.as_str())) {
+            push_parent_and_canonical_target(&mut ro_paths, Path::new(p));
+        }
     }
 
     collect_secret_file_ro_paths(cfg, &mut ro_paths);
@@ -135,9 +142,10 @@ fn collect_secret_file_ro_paths(cfg: &HaldirConfig, ro_paths: &mut Vec<PathBuf>)
     let suffixed_vars = [
         Some(cfg.canary.secret_env.as_str()), cfg.canary.previous_secrets_env.as_deref(),
         Some(cfg.canary.ingest_secret_env.as_str()), cfg.enforce.webhook_secret_env.as_deref(),
-        cfg.enforce.cloudflare_api_token_env.as_deref(), cfg.enforce.crowdsec_api_key_env.as_deref(),
-        cfg.enforce.alert_webhook_url_env.as_deref(), cfg.enforce.alert_auth_header_env.as_deref(),
-        cfg.llm.tier1_api_key_env.as_deref(), cfg.llm.tier2_api_key_env.as_deref(),
+        cfg.enforce.peer_secret_env.as_deref(), cfg.enforce.cloudflare_api_token_env.as_deref(),
+        cfg.enforce.crowdsec_api_key_env.as_deref(), cfg.enforce.alert_webhook_url_env.as_deref(),
+        cfg.enforce.alert_auth_header_env.as_deref(), cfg.llm.tier1_api_key_env.as_deref(),
+        cfg.llm.tier2_api_key_env.as_deref(),
     ];
     for trimmed in suffixed_vars.into_iter().filter_map(non_empty) {
         push_env_file_parent(ro_paths, &format!("{trimmed}_FILE"));

@@ -6,6 +6,7 @@ pub mod cloudflare;
 pub mod crowdsec;
 mod crowdsec_auth;
 pub mod peer_sync;
+pub mod peer_tls;
 
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ pub use cloudflare::{CloudflareListEnforcer, DEFAULT_CLOUDFLARE_API_BASE_URL};
 pub use crowdsec::CrowdSecLapiEnforcer;
 pub use haldir_core::{PEER_SYNC_VERSION, PeerSyncEnvelope};
 pub use peer_sync::{HEADER_TIMESTAMP, PEER_SYNC_PATH, PeerSyncEnforcer, compute_v2_hmac_header};
+pub use peer_tls::PeerTlsClientConfig;
 
 pub(crate) const SINK_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const SINK_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);

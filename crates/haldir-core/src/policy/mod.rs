@@ -281,6 +281,12 @@ impl HaldirConfig {
                 reason: "must be set when http.peer_listen_addr is configured",
             });
         }
+        if self.http.peer_tls_cert_path.is_some() && self.http.peer_listen_addr.is_none() {
+            return Err(ConfigError::InvalidValue {
+                field: "http.peer_tls_cert_path",
+                reason: "requires http.peer_listen_addr to be set",
+            });
+        }
         Ok(())
     }
 }

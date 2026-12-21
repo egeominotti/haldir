@@ -25,11 +25,15 @@ use tracing::info;
 pub use haldir_ebpf_common::XdpStats;
 pub use ban_table::{ActiveBanInfo, BanTable, BanVerdict, LocalBanEnforcer};
 pub use firewall::FirewallCommandEnforcer;
-pub use pq_sign::{ML_DSA_65_CONTEXT, PqSigningKeyPair, verify_ml_dsa_65};
+pub use pq_sign::{
+    ML_DSA_65_CONTEXT, ML_DSA_65_PEER_CONTEXT, ML_DSA_65_PK_LEN, PqSigningKeyPair,
+    build_peer_v2_signing_payload, compute_peer_ml_dsa_65_header, load_ml_dsa_65_verify_keys,
+    verify_ml_dsa_65, verify_ml_dsa_65_with_context, verify_peer_ml_dsa_65_header,
+};
 pub use sinks::{
     AlertFormat, AlertSinkEnforcer, CloudflareListEnforcer, CrowdSecLapiEnforcer,
     DEFAULT_CLOUDFLARE_API_BASE_URL, HEADER_TIMESTAMP, PEER_SYNC_PATH, PEER_SYNC_VERSION,
-    PeerSyncEnforcer, PeerSyncEnvelope, compute_v2_hmac_header,
+    PeerSyncEnforcer, PeerSyncEnvelope, PeerTlsClientConfig, compute_v2_hmac_header,
 };
 pub use webhook::{
     HEADER_IDEMPOTENCY_KEY, HEADER_SIGNATURE_256, HEADER_SIGNATURE_ML_DSA_65, WebhookEnforcer,

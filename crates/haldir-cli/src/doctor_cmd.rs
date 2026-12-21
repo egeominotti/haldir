@@ -6,7 +6,7 @@ use std::time::Duration;
 use haldir_core::HaldirConfig;
 use serde::Serialize;
 
-use crate::doctor_perms::check_key_and_db_permissions;
+use crate::doctor_perms::{check_key_and_db_permissions, check_tetragon_kernel_compat};
 use crate::error::CliError;
 use crate::top::client::http_get;
 use crate::top::discovery::normalize_connect_host;
@@ -14,7 +14,8 @@ use crate::top::parse_prometheus_metrics;
 
 pub use crate::doctor_perms::{
     ServiceIdentity, can_identity_read_file, can_identity_traverse_dir,
-    evaluate_service_file_access, parse_systemd_service_user, resolve_service_identity_from_etc,
+    evaluate_service_file_access, linux_kernel_supports_tetragon_match_binaries,
+    parse_systemd_service_user, resolve_service_identity_from_etc,
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -86,13 +87,14 @@ pub async fn run_doctor(explicit_config: Option<&Path>) -> Result<DoctorReport, 
                 );
                 checks.push(DoctorCheck { name: "config", status: "ok", detail });
                 if let Some(peer_addr) = cfg.http.peer_listen_addr.as_deref()
-                    && (peer_addr.trim().starts_with("0.0.0.0:") || peer_addr.trim().starts_with("[::]:"))
+                    && cfg.http.peer_tls_client_ca_path.is_none()
+                    && is_public_or_wildcard_peer_bind(peer_addr)
                 {
                     checks.push(DoctorCheck {
                         name: "peer_bind",
                         status: "warn",
                         detail: format!(
-                            "http.peer_listen_addr (`{peer_addr}`) binds all interfaces; bind strictly to a private/Tailscale IP"
+                            "http.peer_listen_addr (`{peer_addr}`) is exposed without mandatory mTLS; enable http.peer_tls_client_ca_path (+ peer_allowed_cidrs) or bind a private/Tailscale IP"
                         ),
                     });
                 }
@@ -112,7 +114,9 @@ pub async fn run_doctor(explicit_config: Option<&Path>) -> Result<DoctorReport, 
 
     if let Some((cfg_path, cfg)) = parsed_cfg.as_ref() {
         check_tls_files(cfg, &mut checks, &mut healthy);
+        check_peer_tls_files(cfg, &mut checks, &mut healthy);
         check_key_and_db_permissions(cfg_path, cfg, &mut checks, &mut healthy);
+        check_tetragon_kernel_compat(cfg, &mut checks);
         check_live_daemon(cfg, &mut checks).await;
     }
     check_kernel_platform(&mut checks);
@@ -176,6 +180,46 @@ fn check_tls_files(cfg: &HaldirConfig, checks: &mut Vec<DoctorCheck>, healthy: &
             detail: format!("unreadable or invalid PEM (cert_ok={cert_ok}, key_ok={key_ok})"),
         });
     }
+}
+
+fn is_public_or_wildcard_peer_bind(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if trimmed.starts_with("0.0.0.0:") || trimmed.starts_with("[::]:") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|sa| !haldir_core::is_private_or_mesh_peer_ip(sa.ip()))
+}
+
+fn check_peer_tls_files(cfg: &HaldirConfig, checks: &mut Vec<DoctorCheck>, healthy: &mut bool) {
+    let pems = [
+        ("peer_tls_cert", cfg.http.peer_tls_cert_path.as_deref(), "BEGIN CERTIFICATE"),
+        ("peer_tls_key", cfg.http.peer_tls_key_path.as_deref(), "PRIVATE KEY"),
+        ("peer_tls_client_ca", cfg.http.peer_tls_client_ca_path.as_deref(), "BEGIN CERTIFICATE"),
+        ("peer_ca_cert", cfg.enforce.peer_ca_cert_path.as_deref(), "BEGIN CERTIFICATE"),
+        ("peer_client_cert", cfg.enforce.peer_client_cert_path.as_deref(), "BEGIN CERTIFICATE"),
+        ("peer_client_key", cfg.enforce.peer_client_key_path.as_deref(), "PRIVATE KEY"),
+    ];
+    if pems.iter().all(|(_, p, _)| p.is_none()) && cfg.http.peer_ml_dsa_verify_keys.is_empty() { return; }
+    let mut bad = Vec::new();
+    for (lbl, path, needle) in pems {
+        if let Some(p) = path && !fs::read_to_string(p).is_ok_and(|s| s.contains(needle)) {
+            bad.push(format!("{lbl} unreadable/invalid (`{p}`)"));
+        }
+    }
+    for pk in &cfg.http.peer_ml_dsa_verify_keys {
+        if !fs::read(pk).is_ok_and(|b| b.len() == haldir_enforce::ML_DSA_65_PK_LEN) {
+            bad.push(format!("peer_ml_dsa_verify_key unreadable/invalid (`{pk}`)"));
+        }
+    }
+    if bad.is_empty() {
+        let mode = match (cfg.http.peer_tls_client_ca_path.is_some(), !cfg.http.peer_ml_dsa_verify_keys.is_empty()) {
+            (true, true) => "PQ-mTLS 1.3 + ML-DSA-65", (true, false) => "PQ-mTLS 1.3",
+            (false, true) => "PQ-TLS 1.3 + ML-DSA-65", (false, false) => "PQ-TLS 1.3",
+        };
+        checks.push(DoctorCheck { name: "peer_tls", status: "ok", detail: format!("{mode} credentials readable") });
+    } else { *healthy = false; checks.push(DoctorCheck { name: "peer_tls", status: "fail", detail: bad.join("; ") }); }
 }
 
 async fn check_live_daemon(cfg: &HaldirConfig, checks: &mut Vec<DoctorCheck>) {

@@ -57,7 +57,7 @@ Native Linux `wrk` and Nginx runs against real loopback upstreams confirm bulkhe
 | Inline proxy (clean traffic) | `102,181 req/s` · `0.98 ms p99` | `0` errors |
 | Inline proxy (100% tarpit saturation) | `99,821 req/s` · `1.15 ms p99` | `0` benign errors |
 | Live production RSS (`dmluxurybrands.com`) | `~13.3 MiB` RSS | `33` open FDs |
-| Release binary (`v0.2.18`) | `17–18 MiB` Static PIE musl (`17.03 MiB` stripped glibc Full RELRO + PIE, `-16.6%`) | Fat-LTO + `panic = "abort"` + CycloneDX 1.5 SBOM |
+| Release binary (`v0.2.19`) | `17–18 MiB` Static PIE musl (`17.03 MiB` stripped glibc Full RELRO + PIE, `-16.6%`) | Fat-LTO + `panic = "abort"` + CycloneDX 1.5 SBOM |
 | Linux XDP `LpmTrie` | `1.1 µs` pass · `1.6–2.3 µs` drop | Kernel allowlist beats blocklist |
 
 <span id="proxmox-profiling" />
@@ -111,7 +111,7 @@ Userspace forbids `unsafe_code` (apart from `aya::Pod` marker impls for the eBPF
 | `haldir-core::proxy_v2` | `verify_parse_proxy_v2_no_panic_and_bounds` | Panic-free 64-byte parse with `HEADER_LEN <= consumed <= len` |
 | `haldir-core::classifier` | `verify_allowlist_and_zero_fp_invariants` | Allowlist (IPv4-mapped IPv6), zero-FP benign, fail-open, monotonic epoch |
 | `haldir-core::classifier` | `verify_ipv6_prefix_tarpit_and_drop_cidr_invariants` | IPv6 prefix `TarpitCidr`/`DropCidr` preserves NAT-safe sessions, never turns IPv4/mapped into `/64`, and always truncates cleanly |
-| `haldir-core::classifier` | `verify_peer_sync_allowlist_and_action_safety` | Peer-to-peer threat sync enforces receiver `allowlist_cidrs` (`InvAllowlistProtected`), rejects node-local actions, and caps TTL safely |
+| `haldir-core::classifier` | `verify_peer_sync_allowlist_and_action_safety` | Peer-to-peer threat sync enforces receiver `allowlist_cidrs` (`InvAllowlistProtected`), rejects node-local actions, caps TTL, and rejects publicly routable IPs for plain `http://` |
 | `haldir-core::router` | `verify_router_budget_never_overflows_or_exceeds` | Concurrency permits and session token budgets never overflow |
 | `haldir-core::vfs` | `verify_vfs_quotas_never_exceeded` | SSH decoy VFS writes stay within inode, byte, and depth quotas |
 | `haldir-core::waf` | 4 harnesses (`exclude_paths`, `rate_guard`, `time_bucket`, `script_probe_guard`) | Bounded WAF traversal exclusion, `AdaptiveRateGuard` & `ScriptProbeGuard` slot/dedup/capacity invariants, and panic-freedom |

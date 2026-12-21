@@ -25,6 +25,9 @@ pub struct EnforceConfig {
     pub peer_urls: Vec<String>,
     pub peer_secret_env: Option<String>,
     pub peer_timeout_ms: u64,
+    pub peer_ca_cert_path: Option<String>,
+    pub peer_client_cert_path: Option<String>,
+    pub peer_client_key_path: Option<String>,
     pub firewall_backend: FirewallBackend,
     pub firewall_dry_run: bool,
     pub ebpf_enabled: bool,
@@ -57,6 +60,9 @@ impl Default for EnforceConfig {
             peer_urls: Vec::new(),
             peer_secret_env: None,
             peer_timeout_ms: 3000,
+            peer_ca_cert_path: None,
+            peer_client_cert_path: None,
+            peer_client_key_path: None,
             firewall_backend: FirewallBackend::None,
             firewall_dry_run: true,
             ebpf_enabled: false,
@@ -166,6 +172,15 @@ impl EnforceConfig {
             });
         }
         reject_if_blank(self.peer_secret_env.as_deref(), "enforce.peer_secret_env")?;
+        reject_if_blank(self.peer_ca_cert_path.as_deref(), "enforce.peer_ca_cert_path")?;
+        reject_if_blank(self.peer_client_cert_path.as_deref(), "enforce.peer_client_cert_path")?;
+        reject_if_blank(self.peer_client_key_path.as_deref(), "enforce.peer_client_key_path")?;
+        if self.peer_client_cert_path.is_some() != self.peer_client_key_path.is_some() {
+            return Err(ConfigError::InvalidValue {
+                field: "enforce.peer_client_cert_path",
+                reason: "enforce.peer_client_cert_path and enforce.peer_client_key_path must be set together",
+            });
+        }
         if !self.peer_urls.is_empty() {
             require_non_empty(self.peer_secret_env.as_deref(), "enforce.peer_secret_env")?;
         }

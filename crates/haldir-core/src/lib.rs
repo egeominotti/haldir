@@ -35,7 +35,7 @@ pub use classifier::{
     ActorClass, ActorState, ContainmentState, CoreEffect, Observation, PEER_SYNC_VERSION,
     PeerSyncEnvelope, VirtualTimestamp, canonicalize_peer_action, derive_peer_node_id,
     drop_action_for_ip, evaluate, ipv6_prefix_cidr_for_ip, is_peer_sync_action_permitted,
-    tarpit_action_for_actor,
+    is_private_or_mesh_peer_ip, tarpit_action_for_actor,
 };
 pub use correlator::{
     CoordinatedCampaign, KillChainLayer, KillChainStage, classify_audit_event,

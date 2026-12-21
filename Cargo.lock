@@ -197,6 +197,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2dbbdc8722ddc7f6da71858a981715a41419aec33c97fee383567cece1b67ba8"
 dependencies = [
  "aws-lc-sys",
+ "untrusted 0.7.1",
  "zeroize",
 ]
 
@@ -1397,8 +1398,9 @@ dependencies = [
 
 [[package]]
 name = "haldir-cli"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
+ "aws-lc-rs",
  "axum",
  "base64 0.22.1",
  "blake3",
@@ -1434,7 +1436,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-core"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -1453,7 +1455,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-decoy"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -1471,7 +1473,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-ebpf-common"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "aya",
  "proptest",
@@ -1479,7 +1481,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-enforce"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "arc-swap",
  "axum",
@@ -1495,6 +1497,8 @@ dependencies = [
  "metrics",
  "reqwest",
  "rustix",
+ "rustls",
+ "rustls-pki-types",
  "serde_json",
  "sha2",
  "subtle",
@@ -1502,11 +1506,12 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "webpki-roots",
 ]
 
 [[package]]
 name = "haldir-http"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "arc-swap",
  "axum",
@@ -1544,7 +1549,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-llm"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "axum",
  "haldir-core",
@@ -1558,7 +1563,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-sim"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "blake3",
  "haldir-core",
@@ -1575,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-ssh"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "arc-swap",
  "axum",
@@ -1599,7 +1604,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-storage"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "haldir-core",
  "ipnet",
@@ -1613,7 +1618,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-tetragon"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -3398,7 +3403,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.2.17",
  "libc",
- "untrusted",
+ "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
 
@@ -3642,7 +3647,7 @@ dependencies = [
  "aws-lc-rs",
  "ring",
  "rustls-pki-types",
- "untrusted",
+ "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -4661,6 +4666,12 @@ dependencies = [
  "crypto-common 0.2.2",
  "ctutils",
 ]
+
+[[package]]
+name = "untrusted"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a156c684c91ea7d62626509bce3cb4e1d9ed5c4d978f7b4352658f96a4c26b4a"
 
 [[package]]
 name = "untrusted"

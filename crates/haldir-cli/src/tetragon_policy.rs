@@ -8,6 +8,7 @@ use clap::ValueEnum;
 use crate::error::CliError;
 
 const DEFAULT_BACKEND_BINARIES: &[&str] = &[
+    "/usr/sbin/php-fpm",
     "/usr/sbin/php-fpm8.4",
     "/usr/sbin/php-fpm8.3",
     "/usr/sbin/php-fpm8.2",
@@ -29,11 +30,13 @@ const DEFAULT_BACKEND_BINARIES: &[&str] = &[
 
 const RCE_CHILD_POSTFIXES: &[&str] = &[
     "/sh", "/bash", "/dash", "/zsh", "/ash", "/busybox", "/curl", "/wget",
-    "/nc", "/ncat", "/socat", "/nmap", "/masscan", "/perl", "/ruby", "/python", "/python3",
+    "/nc", "/nc.openbsd", "/nc.traditional", "/ncat", "/socat", "/nmap", "/masscan",
+    "/perl", "/ruby", "/python", "/python3",
+    "/python3.10", "/python3.11", "/python3.12", "/python3.13", "/python3.14",
 ];
 
 const WRITABLE_EXEC_PREFIXES: &[&str] = &[
-    "/tmp/", "/dev/shm/", "/var/tmp/", "/run/shm/", "/memfd:",
+    "/tmp/", "/dev/shm/", "/var/tmp/", "/run/shm/", "/memfd:", "/proc/self/fd/", "/dev/fd/",
 ];
 
 const SENSITIVE_HOST_FILES: &[&str] = &[
@@ -99,21 +102,26 @@ pub fn render_anti_rce_policy(opts: &AntiRcePolicyOptions) -> Result<String, Cli
     write_arg_list(&mut y, 0, "Prefix", WRITABLE_EXEC_PREFIXES);
     write_sigkill_if(&mut y, enforce);
 
-    // 2. Fileless in-memory ELF execution (memfd_create)
+    // 2. Fileless in-memory ELF prep (memfd_create): audit-only for unprivileged workers even in
+    // enforce mode so PHP 8.4 OPcache/JIT, Node/V8, and JVM startup are never SIGKILLed; actual
+    // fileless ELF execution (`fexecve`) is hard-killed by Hook 1 (`security_bprm_check` `/memfd:`).
     y.push_str("    - call: \"sys_memfd_create\"\n      syscall: true\n      selectors:\n");
     write_selector_binaries(&mut y, &binaries);
-    write_sigkill_if(&mut y, enforce);
+    write_not_in_capability(&mut y, "CAP_SYS_ADMIN");
 
-    // 3. Process injection / credential scraping (ptrace)
+    // 3. Process injection / credential scraping (ptrace) by unprivileged workers (excludes
+    // privileged masters holding CAP_SYS_PTRACE, e.g. php-fpm master slowlog stack-trace capture).
     y.push_str("    - call: \"sys_ptrace\"\n      syscall: true\n      selectors:\n");
     write_selector_binaries(&mut y, &binaries);
+    write_not_in_capability(&mut y, "CAP_SYS_PTRACE");
     write_sigkill_if(&mut y, enforce);
 
-    // 4. Root privilege escalation attempt (setuid(0))
+    // 4. Root privilege escalation attempt (setuid(0)) by unprivileged workers.
     y.push_str(
         "    - call: \"sys_setuid\"\n      syscall: true\n      args:\n        - index: 0\n          type: \"int\"\n      selectors:\n",
     );
     write_selector_binaries(&mut y, &binaries);
+    write_not_in_capability(&mut y, "CAP_SETUID");
     write_arg_list(&mut y, 0, "Equal", &["0"]);
     write_sigkill_if(&mut y, enforce);
 
@@ -241,6 +249,13 @@ fn write_arg_list_cont(out: &mut String, index: u32, op: &str, values: &[&str]) 
     for val in values {
         let _ = writeln!(out, "                - \"{val}\"");
     }
+}
+
+fn write_not_in_capability(out: &mut String, cap: &str) {
+    let _ = writeln!(
+        out,
+        "          matchCapabilities:\n            - type: \"Effective\"\n              operator: \"NotIn\"\n              values:\n                - \"{cap}\""
+    );
 }
 
 fn write_sigkill_if(out: &mut String, enforce: bool) {

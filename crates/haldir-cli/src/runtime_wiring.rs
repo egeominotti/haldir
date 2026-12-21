@@ -5,7 +5,7 @@ use haldir_core::{FirewallBackend, HaldirConfig, derive_peer_node_id};
 use haldir_enforce::{
     AlertFormat, AlertSinkEnforcer, AuditOnlyEnforcer, BanTable, CloudflareListEnforcer,
     CrowdSecLapiEnforcer, Enforcer, FirewallCommandEnforcer, LocalBanEnforcer, PeerSyncEnforcer,
-    WebhookEnforcer, WebhookEnforcerConfig,
+    PeerTlsClientConfig, WebhookEnforcer, WebhookEnforcerConfig,
 };
 use haldir_storage::SqliteStore;
 use haldir_tetragon::{
@@ -162,11 +162,18 @@ fn push_optional_sinks(
                 "enforce.peer_urls is configured but peer_secret is missing".to_owned(),
             ));
         };
-        let peer_sink = PeerSyncEnforcer::new(
+        let peer_tls = PeerTlsClientConfig {
+            ca_cert_path: e.peer_ca_cert_path.clone(),
+            client_cert_path: e.peer_client_cert_path.clone(),
+            client_key_path: e.peer_client_key_path.clone(),
+        };
+        let mut peer_sink = PeerSyncEnforcer::new_with_tls(
             &e.peer_urls, peer_secret, derive_peer_node_id(&secrets.node_secret),
-            Duration::from_millis(e.peer_timeout_ms),
-        )?
-        .with_allowlist(cfg.allowlist_cidrs.clone());
+            Duration::from_millis(e.peer_timeout_ms), &peer_tls,
+        )?.with_allowlist(cfg.allowlist_cidrs.clone());
+        if let Some(kp) = secrets.ml_dsa_keypair.as_ref() {
+            peer_sink = peer_sink.with_shared_ml_dsa_keypair(Arc::clone(kp));
+        }
         enforcers.push(Arc::new(peer_sink));
         *has_external = true;
     }
@@ -214,14 +221,8 @@ pub(crate) fn build_alert_sink_enforcer(
 
 fn require_env_or_file(var_name: &str, field: &str) -> Result<String, CliError> {
     let name = var_name.trim();
-    if name.is_empty() {
-        return Err(CliError::Secret(format!("{field} must not be empty")));
-    }
-    read_env_or_file(name)?.ok_or_else(|| {
-        CliError::Secret(format!(
-            "{field} is configured but neither `{name}` nor `{name}_FILE` is set"
-        ))
-    })
+    if name.is_empty() { return Err(CliError::Secret(format!("{field} must not be empty"))); }
+    read_env_or_file(name)?.ok_or_else(|| CliError::Secret(format!("{field} is configured but neither `{name}` nor `{name}_FILE` is set")))
 }
 
 pub(crate) fn spawn_retention_pruner(
@@ -291,8 +292,5 @@ pub(crate) fn spawn_tetragon_ingestors(
 }
 
 pub(crate) fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)).unwrap_or(0)
 }

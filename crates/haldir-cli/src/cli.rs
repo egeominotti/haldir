@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 
 use crate::bait_emit::BaitFormat;
 pub use crate::cli_args::{
-    BansAction, CanaryAction, CanaryKindArg, ReportFormatArg, SandboxArgs, SimModeArg,
+    BansAction, CanaryAction, CanaryKindArg, PeerAction, ReportFormatArg, SandboxArgs, SimModeArg,
     TetragonAction,
 };
 use crate::profiles::InitProfile;
@@ -266,6 +266,11 @@ pub enum Commands {
     Tetragon {
         #[command(subcommand)]
         action: TetragonAction,
+    },
+    /// Generate and manage self-contained Ed25519 PQ-TLS / mTLS certificates for peer federation.
+    Peer {
+        #[command(subcommand)]
+        action: PeerAction,
     },
     /// Confine any backend process under Linux Landlock W^X + NO_NEW_PRIVS and exec it directly.
     Sandbox(SandboxArgs),

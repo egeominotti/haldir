@@ -9,7 +9,11 @@ use haldir_core::{
     ActorClass, ActorKey, AuditRecord, ContainmentState, EnforcementAction, EnforcementCommand,
     canonicalize_peer_action, derive_peer_node_id, is_peer_sync_action_permitted,
 };
-use haldir_enforce::{PEER_SYNC_PATH, PEER_SYNC_VERSION, PeerSyncEnvelope};
+use haldir_enforce::{
+    HEADER_SIGNATURE_ML_DSA_65, HEADER_TIMESTAMP, PEER_SYNC_PATH, PEER_SYNC_VERSION,
+    PeerSyncEnvelope, build_peer_v2_signing_payload, load_ml_dsa_65_verify_keys,
+    verify_peer_ml_dsa_65_header,
+};
 use serde_json::json;
 use tracing::warn;
 
@@ -17,9 +21,16 @@ use crate::admin_guard::{admin_security_guard, has_json_content_type, verify_str
 use crate::admin_ops::handle_healthz;
 use crate::http_guards::{body_read_error_response, read_bounded_body};
 use crate::persist::now_unix_ms;
-use crate::state::HttpState;
+use crate::state::{HttpError, HttpState};
 
 const MAX_PEER_SYNC_BODY_BYTES: usize = 16 * 1024;
+
+pub(crate) fn load_peer_verify_keys(paths: &[String]) -> Result<Vec<Vec<u8>>, HttpError> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    load_ml_dsa_65_verify_keys(paths).map_err(|err| HttpError::InvalidConfig(err.to_string()))
+}
 
 /// Builds the isolated peer-federation listener router (`POST /_haldir/ingest/peer-sync`
 /// and `GET /healthz`), protected by `admin_security_guard` and strict `v2` HMAC auth.
@@ -67,6 +78,28 @@ pub(crate) async fn handle_ingest_peer_sync(
         };
         if let Err(resp) = verify_strict_v2_hmac(secret, &headers, "POST", PEER_SYNC_PATH, &body) {
             return resp;
+        }
+    }
+    {
+        let pq_keys = state.peer_ml_dsa_verify_keys();
+        if !pq_keys.is_empty() {
+            let Some(ts_secs) = headers
+                .get(HEADER_TIMESTAMP)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+            else {
+                return (StatusCode::UNAUTHORIZED, "missing timestamp for ML-DSA-65 verification").into_response();
+            };
+            let Some(pq_hdr) = headers.get(HEADER_SIGNATURE_ML_DSA_65).and_then(|v| v.to_str().ok()) else {
+                metrics::counter!("haldir_ingest_auth_failed_total").increment(1);
+                return (StatusCode::UNAUTHORIZED, "missing X-Haldir-Signature-ML-DSA-65 header").into_response();
+            };
+            let signing_payload = build_peer_v2_signing_payload(ts_secs, "POST", PEER_SYNC_PATH, &body);
+            if !verify_peer_ml_dsa_65_header(&pq_keys, &signing_payload, pq_hdr) {
+                metrics::counter!("haldir_ingest_auth_failed_total").increment(1);
+                return (StatusCode::UNAUTHORIZED, "invalid NIST FIPS 204 ML-DSA-65 peer signature").into_response();
+            }
+            metrics::counter!("haldir_peer_sync_pq_verified_total").increment(1);
         }
     }
 

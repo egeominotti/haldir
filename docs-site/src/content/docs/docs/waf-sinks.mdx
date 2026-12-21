@@ -175,16 +175,30 @@ crowdsec_api_key_env = "HALDIR_CROWDSEC_API_KEY"
 ```
   </TabItem>
   <TabItem label="Peer Federation (Mesh)">
-Propagate confirmed `DropIp`, `TarpitIp` (IP & NAT-safe session fingerprints), `DropCidr`, and IPv6 `/64` `TarpitCidr` bans in real time across Haldir nodes over Tailscale/WireGuard ("Herd Immunity"). Every peer POST is signed with strict timestamp-bound `v2` HMAC-SHA256 (`X-Haldir-Timestamp` ±300s), persisted directly as `status = 'delivered'` (zero gossip loops, survives restarts and `haldir unban`), and checked against each receiver's own `allowlist_cidrs` (`InvAllowlistProtected`).
+Propagate confirmed `DropIp`, `TarpitIp` (IP & NAT-safe session fingerprints), `DropCidr`, and IPv6 `/64` `TarpitCidr` bans in real time across Haldir nodes anywhere on the internet or private LAN ("Herd Immunity") — **zero Tailscale, VPN, or reverse proxy required**, with **100% Post-Quantum extreme defense-in-depth**. Bootstrap a self-contained Ed25519 Mesh CA + per-node IP-SAN certificates with `haldir peer init-tls` (and add future nodes with `haldir peer issue-cert`), drop unknown source IPs before TLS with `http.peer_allowed_cidrs`, run `http.peer_listen_addr` directly over **NIST FIPS 203 `X25519MLKEM768` PQ-TLS 1.3 + mandatory mTLS** (rotatable zero-downtime on `SIGHUP`), and layer BOTH strict timestamp-bound `v2` HMAC-SHA256 (`X-Haldir-Timestamp` ±300s) AND **mandatory NIST FIPS 204 `ML-DSA-65` lattice signatures** (`X-Haldir-Signature-ML-DSA-65` verified via `http.peer_ml_dsa_verify_keys`). Plain `http://` is rejected fail-closed for public IPs/hostnames (allowed only on private LAN/Tailscale/loopback). Receivers persist synced bans directly as `status = 'delivered'` (zero gossip loops, survives restarts and `haldir unban`) and strictly honor their own `allowlist_cidrs` (`InvAllowlistProtected`).
 
-```toml title="haldir.toml (Peer-to-Peer Mesh over Tailscale)"
+```bash title="Bootstrap Ed25519 PQ-mTLS Mesh CA + Node Certs + 0600 HMAC Key (zero external deps)"
+haldir peer init-tls --out-dir ./mesh-pki \
+  --node web-eu=91.99.228.133 \
+  --node web-us=49.12.69.133
+```
+
+```toml title="haldir.toml (Direct Internet PQ-TLS 1.3 + Mandatory mTLS — no Tailscale needed)"
 [http]
 # Isolated peer-only listener: serves ONLY POST /_haldir/ingest/peer-sync and GET /healthz (404 on /metrics & /_haldir/admin/*)
-peer_listen_addr = "100.71.239.89:9092"
+peer_listen_addr = "0.0.0.0:9092"
+peer_allowed_cidrs = ["49.12.69.133/32"]                # pre-TLS TCP gate: drops unknown IPs before TLS handshake (hot-reloaded on SIGHUP)
+peer_tls_cert_path = "/var/lib/haldir/peer-node.crt"
+peer_tls_key_path = "/var/lib/haldir/peer-node.key"
+peer_tls_client_ca_path = "/var/lib/haldir/peer-ca.crt"  # mandatory mTLS: rejects unknown peers during TLS 1.3 handshake
+peer_ml_dsa_verify_keys = ["/var/lib/haldir/peer-remote-mldsa65.pk"]  # mandatory NIST FIPS 204 ML-DSA-65 lattice signature verification
 
 [enforce]
-peer_urls = ["http://100.90.9.94:9092"]
-peer_secret_env = "HALDIR_PEER_SECRET"   # load via HALDIR_PEER_SECRET_FILE=/var/lib/haldir/haldir-peer.key (mode 0600)
+peer_urls = ["https://49.12.69.133:9092"]
+peer_secret_env = "HALDIR_PEER_SECRET"                   # load via HALDIR_PEER_SECRET_FILE=/var/lib/haldir/haldir-peer.key (mode 0600)
+peer_ca_cert_path = "/var/lib/haldir/peer-ca.crt"        # pins verification exclusively to your Mesh CA
+peer_client_cert_path = "/var/lib/haldir/peer-node.crt"
+peer_client_key_path = "/var/lib/haldir/peer-node.key"
 peer_timeout_ms = 3000
 ```
   </TabItem>

@@ -211,3 +211,96 @@ fn cli_binary_runs_tetragon_emit_sandbox_dry_run_and_check_response_dlp() {
     assert_eq!(chk_json["decision"], "block");
     assert_eq!(chk_json["matched"], "response_dlp:unix_passwd:etc_passwd_records");
 }
+
+fn kprobe_section<'a>(yaml: &'a str, call: &str) -> &'a str {
+    let needle = format!("    - call: \"{call}\"");
+    let start = yaml
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing kprobe `{call}` in YAML:\n{yaml}"));
+    let rest = &yaml[start + needle.len()..];
+    match rest.find("\n    - call: \"") {
+        Some(end) => &yaml[start..start + needle.len() + end],
+        None => &yaml[start..],
+    }
+}
+
+#[test]
+fn tetragon_anti_rce_enforce_protects_php_fpm_master_and_never_sigkills_memfd_create() {
+    let enforce_yaml = render_anti_rce_policy(&AntiRcePolicyOptions {
+        mode: TetragonPolicyMode::Enforce,
+        backend_binaries: vec!["/usr/sbin/php-fpm8.4".to_owned()],
+        app_dirs: Vec::new(),
+        deny_egress: false,
+    })
+    .expect("render enforce policy");
+
+    // 1. Fileless ELF execution (/memfd:, /proc/self/fd/, /dev/fd:) and symlinked shells/interpreters MUST remain hard-killed in enforce mode.
+    let bprm = kprobe_section(&enforce_yaml, "security_bprm_check");
+    assert!(bprm.contains("\"/memfd:\""), "security_bprm_check must catch /memfd: exec");
+    assert!(bprm.contains("\"/proc/self/fd/\""), "security_bprm_check must catch /proc/self/fd/ fexecve");
+    assert!(bprm.contains("\"/dev/fd/\""), "security_bprm_check must catch /dev/fd/ execveat");
+    assert!(bprm.contains("\"/python3.13\""), "security_bprm_check must catch symlink-resolved /usr/bin/python3.13");
+    assert!(bprm.contains("\"/nc.openbsd\""), "security_bprm_check must catch symlink-resolved /usr/bin/nc.openbsd");
+    assert!(bprm.contains("action: Sigkill"), "security_bprm_check must enforce Sigkill");
+
+    let default_detect = render_anti_rce_policy(&AntiRcePolicyOptions {
+        mode: TetragonPolicyMode::Detect,
+        backend_binaries: Vec::new(),
+        app_dirs: Vec::new(),
+        deny_egress: false,
+    })
+    .expect("render default detect");
+    assert!(default_detect.contains("\"/usr/sbin/php-fpm\""), "default backends must include unversioned /usr/sbin/php-fpm");
+
+    // 6. Doctor kernel helper detects Linux 5.10 legacy bpf_generic_kprobe_v53 vs Linux 6.1+.
+    assert_eq!(
+        haldir_cli::doctor_cmd::linux_kernel_supports_tetragon_match_binaries("5.10.0-35-amd64"),
+        Some(false)
+    );
+    assert_eq!(
+        haldir_cli::doctor_cmd::linux_kernel_supports_tetragon_match_binaries("6.1.0-0.deb11.52-amd64"),
+        Some(true)
+    );
+    assert_eq!(
+        haldir_cli::doctor_cmd::linux_kernel_supports_tetragon_match_binaries("6.12.22-amd64"),
+        Some(true)
+    );
+
+    // 2. sys_memfd_create MUST NOT Sigkill (PHP 8.4 OPcache/JIT, Node/V8, JVM call memfd_create legitimately)
+    //    and must exclude CAP_SYS_ADMIN masters so startup never causes workload-drop false positives.
+    let memfd = kprobe_section(&enforce_yaml, "sys_memfd_create");
+    assert!(
+        !memfd.contains("action: Sigkill"),
+        "sys_memfd_create must remain audit-only even in enforce mode:\n{memfd}"
+    );
+    assert!(
+        memfd.contains("matchCapabilities:") && memfd.contains("operator: \"NotIn\"") && memfd.contains("\"CAP_SYS_ADMIN\""),
+        "sys_memfd_create must exclude privileged master startup (CAP_SYS_ADMIN):\n{memfd}"
+    );
+
+    // 3. sys_ptrace MUST exclude CAP_SYS_PTRACE so php-fpm master slowlog tracing never gets SIGKILLed,
+    //    while unprivileged workers (www-data, CapEff=0) attempting ptrace injection still get Sigkill.
+    let ptrace = kprobe_section(&enforce_yaml, "sys_ptrace");
+    assert!(
+        ptrace.contains("matchCapabilities:") && ptrace.contains("operator: \"NotIn\"") && ptrace.contains("\"CAP_SYS_PTRACE\""),
+        "sys_ptrace must exclude privileged masters holding CAP_SYS_PTRACE:\n{ptrace}"
+    );
+    assert!(ptrace.contains("action: Sigkill"), "unprivileged worker ptrace must still Sigkill");
+
+    // 4. sys_setuid(0) MUST exclude CAP_SETUID masters while killing unprivileged worker privesc.
+    let setuid = kprobe_section(&enforce_yaml, "sys_setuid");
+    assert!(
+        setuid.contains("matchCapabilities:") && setuid.contains("operator: \"NotIn\"") && setuid.contains("\"CAP_SETUID\""),
+        "sys_setuid must exclude privileged masters holding CAP_SETUID:\n{setuid}"
+    );
+    assert!(setuid.contains("action: Sigkill"), "unprivileged worker setuid(0) must still Sigkill");
+
+    // 5. Shipped static detect policy must stay in sync with capability filters.
+    let static_yaml = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deploy/tetragon/haldir-anti-rce-privesc.yaml"),
+    )
+    .expect("read deploy/tetragon/haldir-anti-rce-privesc.yaml");
+    assert!(kprobe_section(&static_yaml, "sys_memfd_create").contains("\"CAP_SYS_ADMIN\""));
+    assert!(kprobe_section(&static_yaml, "sys_ptrace").contains("\"CAP_SYS_PTRACE\""));
+    assert!(kprobe_section(&static_yaml, "sys_setuid").contains("\"CAP_SETUID\""));
+}

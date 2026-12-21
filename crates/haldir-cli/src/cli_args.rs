@@ -163,15 +163,68 @@ pub enum TetragonAction {
         /// Backend binary prefix to protect (repeatable; defaults to php-fpm/node/python/java/ruby/nginx/apache/caddy).
         #[arg(long = "backend-binary")]
         backend_binaries: Vec<String>,
-        /// Application or upload directory to protect against webshell writes (repeatable).
+        /// Upload or immutable code directory to guard against webshell writes (avoid writable plugin/cache dirs; repeatable).
         #[arg(long = "app-dir")]
         app_dirs: Vec<String>,
-        /// Also add a `tcp_connect` non-loopback reverse-shell egress guard for backend workers.
+        /// Also add a non-loopback `tcp_connect` reverse-shell egress guard (air-gapped backends only; breaks SMTP/payment/update APIs unless allowlisted).
         #[arg(long, default_value_t = false)]
         deny_egress: bool,
         /// Optional output path to write the YAML manifest (prints to stdout when omitted).
         #[arg(long)]
         output: Option<PathBuf>,
+    },
+}
+
+/// Peer-to-peer mesh PKI and PQ-TLS/mTLS certificate subcommands.
+#[derive(Debug, Subcommand)]
+pub enum PeerAction {
+    /// Bootstrap a private Ed25519 Mesh CA, per-node PQ-TLS 1.3 / mTLS certificates, and shared HMAC key.
+    InitTls {
+        /// Output directory for `peer-ca.{crt,key}`, `<node>.{crt,key}`, and optional `haldir-peer.key`.
+        #[arg(long, default_value = "./haldir-peer-pki")]
+        out_dir: PathBuf,
+        /// Peer node specification `<name>=<ip-or-dns>[,<ip-or-dns>...]` (repeatable).
+        #[arg(long = "node", required = true)]
+        nodes: Vec<String>,
+        /// Certificate validity period in days (1..=7300, default 3650).
+        #[arg(long, default_value_t = 3650)]
+        days: u32,
+        /// Also generate a fresh mode-0600 shared `haldir-peer.key` HMAC secret.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        with_secret: bool,
+        /// Overwrite existing non-symlink files in `--out-dir`.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Issue a certificate for an additional node signed by an existing Mesh CA.
+    IssueCert {
+        /// Path to existing `peer-ca.crt`.
+        #[arg(long)]
+        ca_cert: PathBuf,
+        /// Path to existing `peer-ca.key`.
+        #[arg(long)]
+        ca_key: PathBuf,
+        /// Node name (used as CN and output filename `<name>.{crt,key}`).
+        #[arg(long)]
+        name: String,
+        /// IP address or DNS Subject Alternative Name (repeatable).
+        #[arg(long = "san", required = true)]
+        sans: Vec<String>,
+        /// Output directory for `<name>.{crt,key}`.
+        #[arg(long, default_value = ".")]
+        out_dir: PathBuf,
+        /// Certificate validity period in days (1..=7300, default 3650).
+        #[arg(long, default_value_t = 3650)]
+        days: u32,
+        /// Overwrite existing non-symlink files.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 

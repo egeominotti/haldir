@@ -11,7 +11,7 @@ Central registry of Haldir's architectural design documents, formal verification
 | [docs/SECURITY.md](../SECURITY.md) | Threat model, passive boundary, stealth, zero-rule WAF, PQ crypto, Landlock, supply chain | Active |
 | [docs/RELIABILITY.md](../RELIABILITY.md) | Standard verification paths, runtime telemetry signals, golden journeys | Active |
 | [docs/QUALITY_SCORE.md](../QUALITY_SCORE.md) | Per-domain/per-layer grades & verified Proxmox KVM benchmark baselines | Active |
-| [docs/PLANS.md](../PLANS.md) | Plan lifecycle, Formal-First Playbook, mechanical rule promotion, `v0.2.5`→`v0.2.18` tracker | Active |
+| [docs/PLANS.md](../PLANS.md) | Plan lifecycle, Formal-First Playbook, mechanical rule promotion, `v0.2.5`→`v0.2.19` tracker | Active |
 | [docs/product-specs/index.md](../product-specs/index.md) | Subsystem product specs and acceptance criteria | Active |
 
 ## 2. Historical Architecture Specs & Plans (`docs/superpowers/`)
@@ -23,6 +23,7 @@ Central registry of Haldir's architectural design documents, formal verification
 | [2026-12-20-nextgen-ai-traps-v023.md](../superpowers/plans/2026-12-20-nextgen-ai-traps-v023.md) | Implementation plan for the `v0.2.3` next-gen AI traps wave | Completed (`v0.2.3`) |
 | [2026-12-21-zero-dictionary-webshell-and-probe-traps-design.md](../superpowers/specs/2026-12-21-zero-dictionary-webshell-and-probe-traps-design.md) | Zero-dictionary structural W^X/stutter/backup/hex webshell grammar + `ScriptProbeGuard` + inline 404 probe guard | Shipped (`v0.2.17`) |
 | [2026-12-21-peer-to-peer-federation-design.md](../superpowers/specs/2026-12-21-peer-to-peer-federation-design.md) | Peer-to-Peer Threat Federation ("Herd Immunity"): isolated `peer_listen_addr`, strict `v2` HMAC, loop-free `status='delivered'` SQLite WAL sync, receiver allowlist precedence | Shipped (`v0.2.18`) |
+| [2026-12-21-peer-pq-tls-mtls-design.md](../superpowers/specs/2026-12-21-peer-pq-tls-mtls-design.md) | Self-contained PQ-TLS 1.3 (`X25519MLKEM768`) + mandatory mTLS peer federation, fail-closed public `http://` guard, and `haldir peer init-tls`/`issue-cert` Ed25519 PKI | Shipped (`v0.2.19`) |
 
 ## 3. Formal TLA+ Specifications (`formal/tla/`)
 

@@ -6,10 +6,11 @@ use haldir_core::{CanaryEngine, CognitiveTarpit, DeploymentMode, HaldirConfig};
 use tokio_rustls::TlsAcceptor;
 
 use crate::camouflage_probe::spawn_camouflage_probe;
+use crate::peer_sync::load_peer_verify_keys;
 use crate::recon_bait::register_recon_and_mcp_canaries;
 use crate::standalone::register_standalone_env_canary;
 use crate::state::{CachedWebBait, HttpConfigSnapshot, HttpError, HttpState};
-use crate::tls::{load_quic_server_config, load_tls_acceptor};
+use crate::tls::{load_peer_tls_acceptor, load_quic_server_config, load_tls_acceptor};
 use crate::waf_bridge::register_exploit_trap_aws_canaries;
 
 /// Summary of non-hot-reloadable HTTP/listener settings that changed during a reload.
@@ -32,6 +33,7 @@ pub struct HttpReloadHandle {
     config: Arc<ArcSwap<HttpConfigSnapshot>>,
     tarpit: Arc<ArcSwap<CognitiveTarpit>>,
     tls_acceptor: Arc<ArcSwap<Option<TlsAcceptor>>>,
+    peer_tls_acceptor: Arc<ArcSwap<Option<TlsAcceptor>>>,
     http3_endpoint: Arc<ArcSwap<Option<quinn::Endpoint>>>,
     reload_mu: Arc<Mutex<()>>,
     http_client: reqwest::Client,
@@ -56,6 +58,7 @@ impl HttpReloadHandle {
             config: Arc::clone(&state.config),
             tarpit: Arc::clone(&state.tarpit),
             tls_acceptor: Arc::clone(&state.tls_acceptor),
+            peer_tls_acceptor: Arc::clone(&state.peer_tls_acceptor),
             http3_endpoint: Arc::clone(&state.http3_endpoint),
             reload_mu: Arc::clone(&state.reload_mu),
             http_client: state.http_client.clone(),
@@ -111,6 +114,19 @@ impl HttpReloadHandle {
             _ => None,
         };
 
+        let reloaded_peer_tls = match (
+            new_policy.http.peer_tls_cert_path.as_deref(),
+            new_policy.http.peer_tls_key_path.as_deref(),
+        ) {
+            (Some(cert), Some(key)) => Some(load_peer_tls_acceptor(
+                cert.trim(),
+                key.trim(),
+                new_policy.http.peer_tls_client_ca_path.as_deref(),
+            )?),
+            _ => None,
+        };
+
+        let reloaded_peer_keys = load_peer_verify_keys(&new_policy.http.peer_ml_dsa_verify_keys)?;
         register_policy_canaries(&new_policy, &mut canary_engine, &self.node_secret);
 
         let new_web_bait =
@@ -127,6 +143,7 @@ impl HttpReloadHandle {
             cached_web_bait: Arc::new(new_web_bait),
             ingest_secret: Arc::new(ingest_secret),
             peer_secret: Arc::new(peer_secret),
+            peer_ml_dsa_verify_keys: Arc::new(reloaded_peer_keys),
         });
 
         // Strictly serialize concurrent callers of `apply` so diff computation and atomic
@@ -140,6 +157,9 @@ impl HttpReloadHandle {
                 if let (Some(q_cfg), Some(ep)) = (new_quic, &**self.http3_endpoint.load()) {
                     ep.set_server_config(Some(q_cfg));
                 }
+            }
+            if let Some(new_peer_acc) = reloaded_peer_tls {
+                self.peer_tls_acceptor.store(Arc::new(Some(new_peer_acc)));
             }
             self.tarpit.store(Arc::clone(&new_tarpit));
             self.config.store(new_snapshot);
@@ -210,6 +230,9 @@ fn compute_reload_diff(prev: &HaldirConfig, next: &HaldirConfig) -> ReloadDiff {
     let next_tls_on = next.http.tls_cert_path.is_some();
     if prev_tls_on != next_tls_on {
         restart_required.push("http.tls_enabled");
+    }
+    if prev.http.peer_tls_cert_path.is_some() != next.http.peer_tls_cert_path.is_some() {
+        restart_required.push("http.peer_tls_enabled");
     }
     if prev.http.enable_http3 != next.http.enable_http3
         || prev.http.http3_listen_addr != next.http.http3_listen_addr

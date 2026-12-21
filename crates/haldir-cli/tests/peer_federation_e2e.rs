@@ -461,3 +461,285 @@ async fn test_peer_federation_auth_replay_self_loop_action_guard_and_shadow_mode
     rt_active.shutdown().await.expect("shutdown active");
     rt_shadow.shutdown().await.expect("shutdown shadow");
 }
+
+#[tokio::test]
+async fn test_peer_federation_pq_mtls_init_tls_issue_cert_sighup_and_public_http_rejection() {
+    use haldir_cli::{
+        PeerInitTlsOptions, PeerIssueCertOptions, build_sandbox_plan, parse_node_spec,
+        run_doctor, run_peer_init_tls, run_peer_issue_cert,
+    };
+    use haldir_enforce::PeerSyncEnforcer;
+
+    let dir = TempDir::new().expect("tempdir");
+    let pki_dir = dir.path().join("pki");
+    let rogue_dir = dir.path().join("rogue_pki");
+
+    // 1. Bootstrap Ed25519 Mesh CA + Node A & Node B certs + shared 0600 HMAC key via `haldir peer init-tls`.
+    let init_out = run_peer_init_tls(&PeerInitTlsOptions {
+        out_dir: pki_dir.clone(),
+        nodes: vec![
+            parse_node_spec("node-a=127.0.0.1,::1,localhost").expect("node-a"),
+            parse_node_spec("node-b=127.0.0.1,::1,localhost").expect("node-b"),
+        ],
+        days: 365,
+        generate_secret: true,
+        force: false,
+    })
+    .expect("run_peer_init_tls");
+    assert_eq!(init_out.nodes.len(), 2);
+    let secret_path = init_out.peer_secret_path.as_deref().expect("peer secret generated");
+    let shared_secret = std::fs::read_to_string(secret_path).expect("read secret").trim().as_bytes().to_vec();
+    assert_eq!(shared_secret.len(), 64);
+
+    // Issue a rotated cert for Node B using `haldir peer issue-cert` against the existing CA.
+    let rotated_b = run_peer_issue_cert(&PeerIssueCertOptions {
+        ca_cert_path: pki_dir.join("peer-ca.crt"),
+        ca_key_path: pki_dir.join("peer-ca.key"),
+        name: "node-b-v2".to_owned(),
+        sans: vec!["127.0.0.1".to_owned()],
+        out_dir: pki_dir.clone(),
+        days: 365,
+        force: false,
+    })
+    .expect("run_peer_issue_cert");
+
+    // Also generate an unrelated rogue CA + cert to verify strict mTLS rejection.
+    let rogue_out = run_peer_init_tls(&PeerInitTlsOptions {
+        out_dir: rogue_dir.clone(),
+        nodes: vec![parse_node_spec("rogue=127.0.0.1").expect("rogue")],
+        days: 30,
+        generate_secret: false,
+        force: false,
+    })
+    .expect("rogue pki");
+
+    // 2. Fail-closed guard: plain `http://` to public IP or public DNS is rejected; `https://` & private IP allowed.
+    assert!(PeerSyncEnforcer::new(
+        &["http://91.99.228.133:9092".to_owned()],
+        shared_secret.clone(), "node-a".to_owned(), Duration::from_secs(2)
+    ).is_err(), "plain http:// to public IP MUST fail closed");
+    assert!(PeerSyncEnforcer::new(
+        &["http://peer.example.com:9092".to_owned()],
+        shared_secret.clone(), "node-a".to_owned(), Duration::from_secs(2)
+    ).is_err(), "plain http:// to public DNS MUST fail closed");
+    assert!(PeerSyncEnforcer::new(
+        &["https://91.99.228.133:9092".to_owned()],
+        shared_secret.clone(), "node-a".to_owned(), Duration::from_secs(2)
+    ).is_ok());
+    assert!(PeerSyncEnforcer::new(
+        &["http://100.90.9.94:9092".to_owned()],
+        shared_secret.clone(), "node-a".to_owned(), Duration::from_secs(2)
+    ).is_ok());
+
+    // 3. Start Node B with PQ-TLS 1.3 + STRICT MANDATORY mTLS + MANDATORY NIST FIPS 204 ML-DSA-65!
+    let kp_a = std::sync::Arc::new(haldir_enforce::PqSigningKeyPair::generate().expect("ml-dsa-65 A"));
+    let kp_rogue = std::sync::Arc::new(haldir_enforce::PqSigningKeyPair::generate().expect("ml-dsa-65 rogue"));
+    let pk_a_path = pki_dir.join("node-a-mldsa65.pk");
+    std::fs::write(&pk_a_path, kp_a.public_key_bytes()).expect("write node-a ml-dsa pk");
+
+    let mut cfg_b = make_node_cfg(&dir.path().join("mtls_b.db"), Vec::new(), Vec::new(), false);
+    cfg_b.http.peer_tls_cert_path = Some(init_out.nodes[1].cert_path.clone());
+    cfg_b.http.peer_tls_key_path = Some(init_out.nodes[1].key_path.clone());
+    cfg_b.http.peer_tls_client_ca_path = Some(init_out.ca_cert_path.clone());
+    cfg_b.http.peer_ml_dsa_verify_keys = vec![pk_a_path.display().to_string()];
+    let secrets_b = make_secrets(0xE1, &shared_secret);
+    let rt_b = HaldirRuntime::start(
+        cfg_b.clone(),
+        secrets_b.clone(),
+        RuntimeOptions { quiet: true, install_metrics: false },
+    )
+    .await
+    .expect("start mTLS node B");
+    let peer_b_addr = rt_b.peer_addr().expect("node B peer addr");
+    let check_b_addr = rt_b.check_addr().expect("node B check addr");
+
+    // 4. Verify unauthorized TLS handshakes fail BEFORE HTTP:
+    //    (a) plain HTTP to PQ-mTLS listener fails;
+    let plain_client = reqwest::Client::builder().timeout(Duration::from_secs(2)).build().expect("plain");
+    assert!(plain_client.get(format!("http://{peer_b_addr}/healthz")).send().await.is_err());
+
+    //    (b) HTTPS trusting Mesh CA but presenting NO client certificate fails mTLS handshake;
+    let ca_pem = std::fs::read(&init_out.ca_cert_path).expect("ca pem");
+    let no_cert_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .tls_certs_only([reqwest::Certificate::from_pem(&ca_pem).expect("ca cert")])
+        .build()
+        .expect("no_cert_client");
+    assert!(
+        no_cert_client.get(format!("https://{peer_b_addr}/healthz")).send().await.is_err(),
+        "HTTPS client without mTLS cert MUST be rejected during TLS 1.3 handshake"
+    );
+
+    //    (c) PeerSyncEnforcer with cert signed by a ROGUE CA fails mTLS handshake;
+    let rogue_sink = PeerSyncEnforcer::new_with_tls(
+        &[format!("https://{peer_b_addr}")],
+        shared_secret.clone(),
+        "rogue-node".to_owned(),
+        Duration::from_secs(2),
+        &haldir_enforce::PeerTlsClientConfig {
+            ca_cert_path: Some(init_out.ca_cert_path.clone()),
+            client_cert_path: Some(rogue_out.nodes[0].cert_path.clone()),
+            client_key_path: Some(rogue_out.nodes[0].key_path.clone()),
+        },
+    )
+    .expect("build rogue sink");
+    let probe_cmd = EnforcementCommand::new(
+        EnforcementAction::DropIp { ip: "198.51.100.99".parse().expect("ip"), ttl_secs: 120 },
+        None, 1, now_ms(), 120,
+    );
+    use haldir_enforce::Enforcer as _;
+    assert!(
+        rogue_sink.execute(&probe_cmd).await.is_err(),
+        "rogue-CA client cert MUST be rejected by mandatory mTLS verifier"
+    );
+
+    //    (d) Valid mTLS cert + valid v2 HMAC WITHOUT ML-DSA-65 or with WRONG ML-DSA-65 key -> 401!
+    let valid_mtls_no_pq = PeerSyncEnforcer::new_with_tls(
+        &[format!("https://{peer_b_addr}")],
+        shared_secret.clone(),
+        "node-no-pq".to_owned(),
+        Duration::from_secs(2),
+        &haldir_enforce::PeerTlsClientConfig {
+            ca_cert_path: Some(init_out.ca_cert_path.clone()),
+            client_cert_path: Some(init_out.nodes[0].cert_path.clone()),
+            client_key_path: Some(init_out.nodes[0].key_path.clone()),
+        },
+    )
+    .expect("build no-pq sink");
+    assert!(
+        valid_mtls_no_pq.execute(&probe_cmd).await.is_err(),
+        "missing X-Haldir-Signature-ML-DSA-65 MUST return 401 when peer_ml_dsa_verify_keys is set"
+    );
+    let valid_mtls_wrong_pq = valid_mtls_no_pq.with_shared_ml_dsa_keypair(kp_rogue);
+    assert!(
+        valid_mtls_wrong_pq.execute(&probe_cmd).await.is_err(),
+        "forged/untrusted ML-DSA-65 signature MUST return 401"
+    );
+
+    // 5. Start Node A configured with `https://<peer_b_addr>` + pinned Mesh CA + mTLS + ML-DSA-65!
+    let mut cfg_a = make_node_cfg(
+        &dir.path().join("mtls_a.db"),
+        vec![format!("https://{peer_b_addr}")],
+        Vec::new(),
+        false,
+    );
+    cfg_a.enforce.peer_ca_cert_path = Some(init_out.ca_cert_path.clone());
+    cfg_a.enforce.peer_client_cert_path = Some(init_out.nodes[0].cert_path.clone());
+    cfg_a.enforce.peer_client_key_path = Some(init_out.nodes[0].key_path.clone());
+    let node_a_secret = [0xE2; 32];
+    let secrets_a = LoadedSecrets::from_parts(
+        KeyRing::new(1, node_a_secret, Vec::new()),
+        node_a_secret,
+        None,
+        None,
+        Some(kp_a),
+    )
+    .with_peer_secret(Some(shared_secret.clone()));
+    let rt_a = HaldirRuntime::start(
+        cfg_a.clone(),
+        secrets_a,
+        RuntimeOptions { quiet: true, install_metrics: false },
+    )
+    .await
+    .expect("start mTLS + ML-DSA-65 node A");
+
+    // Verify Landlock plan includes RO paths for peer TLS certs & Mesh CA!
+    let sb_a = build_sandbox_plan(&cfg_a, None);
+    let sb_b = build_sandbox_plan(&cfg_b, None);
+    assert!(sb_a.ro_paths.iter().any(|p| p == &pki_dir), "Landlock plan must allow peer CA/client dir: {:?}", sb_a.ro_paths);
+    assert!(sb_b.ro_paths.iter().any(|p| p == &pki_dir), "Landlock plan must allow peer TLS cert dir: {:?}", sb_b.ro_paths);
+
+    // Enqueue DropIp & IPv6 /64 TarpitCidr on Node A -> verify live delivery over PQ-mTLS 1.3 to Node B!
+    let drop_ip: IpAddr = "203.0.113.88".parse().expect("ip");
+    let cidr_v6: IpNet = "2001:db8:cafe:88::/64".parse().expect("cidr");
+    enqueue_action(&rt_a, ActorKey::Ip(drop_ip), EnforcementAction::DropIp { ip: drop_ip, ttl_secs: 600 }, 21).await;
+    enqueue_action(&rt_a, ActorKey::Ip("2001:db8:cafe:88::1".parse().expect("v6")), EnforcementAction::TarpitCidr { cidr: cidr_v6, ttl_secs: 600 }, 22).await;
+
+    let synced = wait_until(Duration::from_secs(5), || {
+        let client = plain_client.clone();
+        async move {
+            let a = client.get(format!("http://{check_b_addr}/_haldir/check"))
+                .header("X-Forwarded-For", "203.0.113.88").header("X-Original-URI", "/shop").send().await;
+            let b = client.get(format!("http://{check_b_addr}/_haldir/check"))
+                .header("X-Forwarded-For", "2001:db8:cafe:88::9999").header("X-Original-URI", "/shop").send().await;
+            matches!((a, b), (Ok(ra), Ok(rb)) if ra.status() == StatusCode::FORBIDDEN && rb.status() == StatusCode::FORBIDDEN)
+        }
+    }).await;
+    assert!(synced, "PQ-mTLS 1.3 ban propagation Node A -> Node B failed within 5s");
+
+    // 6. Zero-downtime SIGHUP peer certificate rotation AND pre-TLS `peer_allowed_cidrs` TCP gate!
+    //    First restrict `peer_allowed_cidrs` to a non-matching CIDR (`198.51.100.1/32`) and prove
+    //    Node B drops loopback connections BEFORE TLS handshake; then SIGHUP-allow `127.0.0.1/32`
+    //    alongside the rotated cert (`node-b-v2`) and prove delivery succeeds seamlessly!
+    let mut cfg_b_locked = cfg_b.clone();
+    cfg_b_locked.http.peer_tls_cert_path = Some(rotated_b.cert_path.clone());
+    cfg_b_locked.http.peer_tls_key_path = Some(rotated_b.key_path.clone());
+    cfg_b_locked.http.peer_allowed_cidrs = vec!["198.51.100.1/32".parse().expect("cidr")];
+    let locked_summary = rt_b.reload_config(cfg_b_locked, secrets_b.clone()).await.expect("SIGHUP lock peer_allowed_cidrs");
+    assert!(locked_summary.restart_required.is_empty(), "peer_allowed_cidrs + cert rotation must NOT require restart: {:?}", locked_summary.restart_required);
+
+    let probe_sink = PeerSyncEnforcer::new_with_tls(
+        &[format!("https://{peer_b_addr}")],
+        shared_secret.clone(),
+        "node-a-probe".to_owned(),
+        Duration::from_secs(2),
+        &haldir_enforce::PeerTlsClientConfig {
+            ca_cert_path: Some(init_out.ca_cert_path.clone()),
+            client_cert_path: Some(init_out.nodes[0].cert_path.clone()),
+            client_key_path: Some(init_out.nodes[0].key_path.clone()),
+        },
+    )
+    .expect("build probe sink");
+    assert!(
+        probe_sink.execute(&probe_cmd).await.is_err(),
+        "peer outside http.peer_allowed_cidrs MUST be dropped pre-TLS even with valid mTLS cert + HMAC!"
+    );
+
+    let mut cfg_b_rot = cfg_b.clone();
+    cfg_b_rot.http.peer_tls_cert_path = Some(rotated_b.cert_path);
+    cfg_b_rot.http.peer_tls_key_path = Some(rotated_b.key_path);
+    cfg_b_rot.http.peer_allowed_cidrs = vec!["127.0.0.1/32".parse().expect("cidr")];
+    let reload_summary = rt_b.reload_config(cfg_b_rot, secrets_b).await.expect("SIGHUP allow + rotate peer cert");
+    assert!(reload_summary.restart_required.is_empty(), "peer cert rotation must NOT require restart: {:?}", reload_summary.restart_required);
+
+    // Enqueue a fresh ban on Node A after rotation and confirm it syncs over the rotated PQ-mTLS cert!
+    let post_rot_ip: IpAddr = "203.0.113.89".parse().expect("ip");
+    enqueue_action(&rt_a, ActorKey::Ip(post_rot_ip), EnforcementAction::DropIp { ip: post_rot_ip, ttl_secs: 600 }, 23).await;
+    let synced_after_rot = wait_until(Duration::from_secs(5), || {
+        let client = plain_client.clone();
+        async move {
+            client.get(format!("http://{check_b_addr}/_haldir/check"))
+                .header("X-Forwarded-For", "203.0.113.89").header("X-Original-URI", "/shop")
+                .send().await.is_ok_and(|r| r.status() == StatusCode::FORBIDDEN)
+        }
+    }).await;
+    assert!(synced_after_rot, "PQ-mTLS sync MUST keep working seamlessly after zero-downtime SIGHUP cert rotation");
+
+    // 7. `haldir doctor` on wildcard `0.0.0.0:9092` WITH PQ-mTLS + ML-DSA-65 emits `[OK] peer_tls` and ZERO `peer_bind` warning!
+    let doc_cfg_path = dir.path().join("doctor_mtls.toml");
+    let doc_toml = format!(
+        "mode = \"forward_auth\"\nshadow_mode = false\n[http]\nlisten_addr = \"127.0.0.1:0\"\nadmin_listen_addr = \"127.0.0.1:0\"\npeer_listen_addr = \"0.0.0.0:9092\"\npeer_tls_cert_path = \"{}\"\npeer_tls_key_path = \"{}\"\npeer_tls_client_ca_path = \"{}\"\npeer_ml_dsa_verify_keys = [\"{}\"]\n[ssh]\nenabled = false\n[storage]\nsqlite_path = \"{}\"\n[enforce]\npeer_urls = [\"https://49.12.69.133:9092\"]\npeer_secret_env = \"HALDIR_PEER_SECRET\"\npeer_ca_cert_path = \"{}\"\npeer_client_cert_path = \"{}\"\npeer_client_key_path = \"{}\"\n",
+        init_out.nodes[0].cert_path,
+        init_out.nodes[0].key_path,
+        init_out.ca_cert_path,
+        pk_a_path.display(),
+        dir.path().join("doc_mtls.db").display(),
+        init_out.ca_cert_path,
+        init_out.nodes[0].cert_path,
+        init_out.nodes[0].key_path,
+    );
+    std::fs::write(&doc_cfg_path, doc_toml).expect("write doc toml");
+    let doc = run_doctor(Some(&doc_cfg_path)).await.expect("run_doctor");
+    assert!(doc.healthy, "PQ-mTLS doctor should be healthy: {:?}", doc.checks);
+    assert!(
+        doc.checks.iter().any(|c| c.name == "peer_tls" && c.status == "ok" && c.detail.contains("PQ-mTLS 1.3 + ML-DSA-65")),
+        "expected peer_tls PQ-mTLS 1.3 + ML-DSA-65 OK: {:?}", doc.checks
+    );
+    assert!(
+        !doc.checks.iter().any(|c| c.name == "peer_bind"),
+        "0.0.0.0:9092 protected by PQ-mTLS must NOT emit plaintext peer_bind warning: {:?}", doc.checks
+    );
+
+    rt_a.shutdown().await.expect("shutdown mTLS node A");
+    rt_b.shutdown().await.expect("shutdown mTLS node B");
+}

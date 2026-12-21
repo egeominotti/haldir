@@ -5,6 +5,24 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.19] - 2026-12-21
+
+### Added
+
+- **Self-Contained Post-Quantum TLS 1.3 & mTLS Peer Federation (Zero VPN / Zero Tailscale Required) (`haldir-core`, `haldir-enforce`, `haldir-http`, `haldir-cli`)**:
+  - **Inbound PQ-TLS 1.3, Mandatory mTLS & Pre-TLS IP Allowlist on `http.peer_listen_addr`**: added `http.{peer_allowed_cidrs, peer_tls_cert_path, peer_tls_key_path, peer_tls_client_ca_path}` (`crates/haldir-http/src/tls.rs`, `conn.rs`, `listener.rs`, `reload.rs`) dropping unauthorized source IPs BEFORE starting the TLS handshake (`haldir_peer_sync_tcp_rejected_total`), wrapping `:9092` in TLS 1.3-only `aws-lc-rs` (`X25519MLKEM768` preferred first, ALPN `http/1.1`), strict `WebPkiClientVerifier` mutual TLS (rejecting unauthorized peers during the TLS handshake before any HTTP bytes), per-IP Slowloris connection caps, and **zero-downtime `SIGHUP` peer certificate & CIDR rotation**.
+  - **Outbound Mesh CA Pinning, mTLS & Fail-Closed Public Plaintext Guard (`[enforce]`)**: added `enforce.{peer_ca_cert_path, peer_client_cert_path, peer_client_key_path}` (`crates/haldir-enforce/src/sinks/peer_tls.rs`) pinning `PeerSyncEnforcer` exclusively to the private Mesh CA with TLS 1.3 + `X25519MLKEM768` + mTLS client auth, and rejecting plain `http://` `peer_urls` targeting publicly routable IPs or public DNS hostnames (`is_private_or_mesh_peer_ip`, formally verified in Kani).
+  - **Zero-Dependency Built-In Ed25519 Mesh PKI CLI (`haldir peer init-tls` & `haldir peer issue-cert`)**: pure-Rust, zero-`unsafe`, zero-`ring` RFC 5280 X.509 v3 Ed25519 CA + per-node IP/DNS SAN certificate generator (`crates/haldir-cli/src/peer_pki.rs`, `peer_asn1.rs`, backed by `aws-lc-rs`) emitting symlink-safe mode-`0600` private keys + `serverAuth`/`clientAuth` node certs + optional shared `haldir-peer.key`.
+  - **End-to-End NIST Post-Quantum Cryptography (`FIPS 203 X25519MLKEM768` + `FIPS 204 ML-DSA-65`)**: `PeerSyncEnforcer` automatically dual-signs every outbound peer-sync request with the node's NIST FIPS 204 `ML-DSA-65` private key (`X-Haldir-Signature-ML-DSA-65`, context `haldir-peer-sync-v1`), and receivers enforcing `http.peer_ml_dsa_verify_keys = ["/var/lib/haldir/peer-a-mldsa65.pk"]` verify the pure lattice signature (`haldir_peer_sync_pq_verified_total`, hot-reloaded on `SIGHUP`) in addition to `X25519MLKEM768` TLS 1.3, mTLS, and `v2` HMAC-SHA256.
+  - **Linux Landlock & `haldir doctor` Parity**: added `peer_secret_env` (`*_FILE`), `peer_ml_dsa_verify_keys`, and all 6 peer TLS/CA/client PEM paths to pre-Tokio Linux Landlock `ABI::V5` (`sandbox.rs`), `haldir doctor` `peer_tls` verification (`PQ-mTLS 1.3 + ML-DSA-65`), `0600` key audit, and `svc_perms` non-root service readability checks.
+
+### Fixed
+
+- **Tetragon Anti-RCE `php-fpm8.4` Master Safety (`crates/haldir-cli/src/tetragon_policy.rs`, `deploy/tetragon/haldir-anti-rce-privesc.yaml`)**:
+  - Removed `action: Sigkill` from `sys_memfd_create` even in `--mode enforce` (keeping it audit-only for unprivileged workers while actual fileless ELF execution via `fexecve` remains hard-killed by `security_bprm_check` prefix `"/memfd:"`), preventing false-positive kills of PHP 8.4 OPcache/JIT, Node/V8, and JVM startups.
+  - Added `matchCapabilities` (`Effective` `NotIn`) exclusions for `CAP_SYS_ADMIN` (`sys_memfd_create`), `CAP_SYS_PTRACE` (`sys_ptrace`), and `CAP_SETUID` (`sys_setuid(0)`), preventing false-positive `SIGKILL` of privileged `uid=0` master processes (e.g., `php-fpm8.4` master calling `ptrace` for `request_slowlog_timeout` stack traces) while still immediately killing unprivileged `www-data` worker exploits (`CapEff=0`).
+  - Closed `security_bprm_check` symlink-resolution bypasses (`/python3.10..14`, `/nc.openbsd`, `/nc.traditional`), added `/proc/self/fd/` and `/dev/fd/` alongside `/memfd:` for fileless `fexecve`/`execveat` kills, added unversioned `/usr/sbin/php-fpm` (RHEL/Alpine/Docker), and added a `haldir doctor` warning when Tetragon runs on Linux `< 5.14` (`bpf_generic_kprobe_v53` `matchBinaries` incompatibility).
+
 ## [0.2.18] - 2026-12-21
 
 ### Added

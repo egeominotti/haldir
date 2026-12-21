@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use haldir_core::{
     ActorKey, CanaryId, ConfigError, EnforcementAction, HaldirConfig, canonicalize_peer_action,
-    derive_peer_node_id, is_peer_sync_action_permitted,
+    derive_peer_node_id, is_peer_sync_action_permitted, is_private_or_mesh_peer_ip,
 };
 use ipnet::IpNet;
 
@@ -185,4 +185,61 @@ fn peer_action_filter_enforces_allowlist_precedence_and_blocks_disallowed_action
             ttl_secs: 1,
         })
     );
+}
+
+#[test]
+fn peer_tls_config_validation_and_private_mesh_ip_classification() {
+    // Valid PQ-mTLS config parses cleanly.
+    let valid = HaldirConfig::from_toml(
+        r#"
+mode = "forward_auth"
+
+[http]
+listen_addr = "127.0.0.1:8080"
+admin_listen_addr = "127.0.0.1:9090"
+check_listen_addr = "127.0.0.1:9091"
+peer_listen_addr = "0.0.0.0:9092"
+peer_tls_cert_path = "/var/lib/haldir/peer-node.crt"
+peer_tls_key_path = "/var/lib/haldir/peer-node.key"
+peer_tls_client_ca_path = "/var/lib/haldir/peer-ca.crt"
+
+[enforce]
+peer_urls = ["https://49.12.69.133:9092"]
+peer_secret_env = "HALDIR_PEER_SECRET"
+peer_ca_cert_path = "/var/lib/haldir/peer-ca.crt"
+peer_client_cert_path = "/var/lib/haldir/peer-node.crt"
+peer_client_key_path = "/var/lib/haldir/peer-node.key"
+"#,
+    )
+    .expect("valid pq-mtls peer config");
+    assert_eq!(valid.http.peer_tls_client_ca_path.as_deref(), Some("/var/lib/haldir/peer-ca.crt"));
+    assert_eq!(valid.enforce.peer_ca_cert_path.as_deref(), Some("/var/lib/haldir/peer-ca.crt"));
+
+    // Rejects mismatched server TLS pair, client CA without server TLS, TLS without peer_listen_addr,
+    // and mismatched outbound mTLS client cert/key pair.
+    assert!(HaldirConfig::from_toml(
+        "[http]\npeer_listen_addr = \"0.0.0.0:9092\"\npeer_tls_cert_path = \"/a.crt\"\n[enforce]\npeer_secret_env = \"S\"\n"
+    ).is_err());
+    assert!(HaldirConfig::from_toml(
+        "[http]\npeer_listen_addr = \"0.0.0.0:9092\"\npeer_tls_client_ca_path = \"/ca.crt\"\n[enforce]\npeer_secret_env = \"S\"\n"
+    ).is_err());
+    assert!(HaldirConfig::from_toml(
+        "[http]\npeer_tls_cert_path = \"/a.crt\"\npeer_tls_key_path = \"/a.key\"\n"
+    ).is_err());
+    assert!(HaldirConfig::from_toml(
+        "[enforce]\npeer_client_cert_path = \"/c.crt\"\n"
+    ).is_err());
+
+    // Private/mesh IPs allow plain http://; public IPs (incl. mapped IPv6) MUST return false.
+    for priv_ip in [
+        "127.0.0.1", "10.0.0.5", "172.16.4.2", "192.168.1.9", "100.64.0.1", "100.90.9.94",
+        "169.254.1.2", "::1", "fd7a:115c:a1e0::1", "fe80::1", "::ffff:100.71.239.89",
+    ] {
+        let ip: IpAddr = priv_ip.parse().expect("ip");
+        assert!(is_private_or_mesh_peer_ip(ip), "expected private/mesh for {priv_ip}");
+    }
+    for pub_ip in ["91.99.228.133", "49.12.69.133", "8.8.8.8", "1.1.1.1", "2001:db8::1", "::ffff:91.99.228.133"] {
+        let ip: IpAddr = pub_ip.parse().expect("ip");
+        assert!(!is_private_or_mesh_peer_ip(ip), "expected public (forbidden plain http) for {pub_ip}");
+    }
 }

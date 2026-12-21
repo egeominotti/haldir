@@ -203,5 +203,16 @@
       "cargo test -p haldir-cli --test peer_federation_e2e --test update_doctor_status_real --test top_and_profiles --locked"
     ],
     "passes": true
+  },
+  {
+    "id": "peer-pq-tls-mtls-mesh-019",
+    "category": "mesh-federation-pq-tls",
+    "description": "Self-contained PQ-TLS 1.3 (X25519MLKEM768) + mandatory mTLS + pre-TLS peer_allowed_cidrs + mandatory NIST FIPS 204 ML-DSA-65 lattice signatures for Peer-to-Peer Threat Federation with zero Tailscale/VPN dependency (http.{peer_allowed_cidrs,peer_tls_cert_path,peer_tls_key_path,peer_tls_client_ca_path,peer_ml_dsa_verify_keys}, enforce.{peer_ca_cert_path,peer_client_cert_path,peer_client_key_path}, fail-closed public plaintext http:// rejection verified in Kani, pure-Rust Ed25519 Mesh PKI CLI haldir peer init-tls & issue-cert, Landlock & doctor parity), plus Tetragon anti-RCE php-fpm8.4 master safety (audit-only sys_memfd_create, matchCapabilities CAP_SYS_PTRACE/CAP_SYS_ADMIN/CAP_SETUID exclusions, symlinked /python3.* & /nc.*, /proc/self/fd/ & /dev/fd/ fileless exec, Linux <5.14 doctor warning) and 15-domain Proxmox KVM E2E/soak suite.",
+    "verification": [
+      "./scripts/verify-all.sh",
+      "cargo test -p haldir-core --test peer_federation --locked",
+      "cargo test -p haldir-cli --test peer_federation_e2e --test anti_0day_rce_real --locked"
+    ],
+    "passes": true
   }
 ]

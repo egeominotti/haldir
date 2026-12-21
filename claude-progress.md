@@ -2,6 +2,15 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Verified `v0.2.19` Self-Contained PQ-TLS 1.3 & mTLS Peer Federation (Zero VPN / Zero Tailscale)
+
+- **Native PQ-TLS 1.3 + Optional Mandatory mTLS (`haldir-core`, `haldir-enforce`, `haldir-http`, `haldir-cli`)**:
+  - Added `http.{peer_tls_cert_path, peer_tls_key_path, peer_tls_client_ca_path}` (`tls.rs`, `listener.rs`, `reload.rs`) wrapping `http.peer_listen_addr` in TLS 1.3-only `aws-lc-rs` (`X25519MLKEM768`), strict `WebPkiClientVerifier` mTLS, per-IP Slowloris caps, and zero-downtime `SIGHUP` peer certificate rotation.
+  - Added `enforce.{peer_ca_cert_path, peer_client_cert_path, peer_client_key_path}` (`peer_tls.rs`) pinning `PeerSyncEnforcer` exclusively to the private Mesh CA with TLS 1.3 + mTLS client auth, and fail-closed rejection of plain `http://` targeting public IPs/DNS (`is_private_or_mesh_peer_ip`, verified in Kani).
+  - Added zero-dependency pure-Rust Ed25519 RFC 5280 PKI CLI (`haldir peer init-tls` & `haldir peer issue-cert`, `peer_pki.rs` + `peer_asn1.rs`), mandatory NIST FIPS 204 `ML-DSA-65` dual-signing/verification (`http.peer_ml_dsa_verify_keys`, `X-Haldir-Signature-ML-DSA-65`), pre-TLS `http.peer_allowed_cidrs` gate, pre-Tokio Linux Landlock `ABI::V5` peer cert/secret allowlisting (`sandbox.rs`), `haldir doctor` `peer_tls` / `svc_perms` / `0600` diagnostics, and Zero-Mock 2-node PQ-mTLS + `ML-DSA-65` + `SIGHUP` cert-rotation E2E tests (`peer_federation_e2e.rs`).
+- **Tetragon Anti-RCE `php-fpm8.4` Master Safety, Symlink Hardening & 15-Domain Proxmox Soak Suite**:
+  - Removed `Sigkill` from `sys_memfd_create` even in `--mode enforce` (fileless `fexecve` remains hard-killed by `security_bprm_check` `/memfd:`, `/proc/self/fd/`, `/dev/fd/`), added `matchCapabilities` (`Effective` `NotIn`) exclusions for `CAP_SYS_ADMIN` / `CAP_SYS_PTRACE` / `CAP_SETUID` so privileged `php-fpm8.4` masters (`request_slowlog_timeout` `ptrace` + startup `memfd_create`) are never killed while unprivileged `www-data` workers (`CapEff=0`) remain killed, added symlinked `/python3.10..14` + `/nc.openbsd`/`/nc.traditional` + `/usr/sbin/php-fpm`, added Linux `< 5.14` `haldir doctor` warning, and extended `scripts/e2e_suite/` with real `php-fpm8.4` soak (`D11`) and 2-node PQ-mTLS+`ML-DSA-65` soak (`D15`).
+
 ## Verified `v0.2.18` Peer-to-Peer Threat Federation ("Herd Immunity")
 
 - **Isolated Peer Listener & Outbound Mesh Sink (`haldir-core`, `haldir-enforce`, `haldir-http`, `haldir-cli`)**:

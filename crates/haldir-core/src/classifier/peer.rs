@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::net::IpAddr;
 
 use ipnet::{IpNet, Ipv4Net};
 use serde::{Deserialize, Serialize};
@@ -104,6 +105,29 @@ pub fn is_peer_sync_action_permitted(action: &EnforcementAction, allowlist: &[Ip
     }
 }
 
+/// Returns `true` iff `ip` (after IPv4-mapped IPv6 canonicalization) belongs to a loopback,
+/// RFC 1918 private LAN, RFC 6598 CGNAT/Tailscale (`100.64.0.0/10`), link-local, or IPv6 ULA
+/// (`fc00::/7`) network where plain `http://` peer transport is permitted.
+///
+/// Publicly routable IPs return `false` and MUST use `https://` (PQ-TLS 1.3 / mTLS).
+pub fn is_private_or_mesh_peer_ip(ip: IpAddr) -> bool {
+    match canonical_ip(ip) {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 fn canonicalize_cidr(cidr: IpNet) -> IpNet {
     match cidr {
         IpNet::V6(v6) if v6.prefix_len() >= 96 => {
@@ -197,5 +221,12 @@ mod kani_proofs {
             &EnforcementAction::RevokeCredential { canary_id: CanaryId([1; 8]), token_hash: [2; 32] },
             &allowlist
         ));
+
+        // Publicly routable IPv4/IPv6 (and IPv4-mapped IPv6) MUST NOT be treated as private/mesh.
+        let pub_v4 = Ipv4Addr::new(91, 99, o2, o3);
+        assert!(!is_private_or_mesh_peer_ip(IpAddr::V4(pub_v4)));
+        assert!(!is_private_or_mesh_peer_ip(IpAddr::V6(pub_v4.to_ipv6_mapped())));
+        assert!(is_private_or_mesh_peer_ip(IpAddr::V4(Ipv4Addr::new(100, 64 | (o1 & 0x3f), o2, o3))));
+        assert!(is_private_or_mesh_peer_ip(IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, sub_seg, 0, 0, 0, 0, 1))));
     }
 }
