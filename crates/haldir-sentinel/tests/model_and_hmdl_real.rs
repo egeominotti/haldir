@@ -474,3 +474,89 @@ fn test_full_2m_model_inference_deterministic_and_bounded() {
     assert!(bad_out.probs.iter().all(|p| p.is_finite()));
     assert!((bad_out.probs.iter().sum::<f32>() - 1.0).abs() < 1e-4);
 }
+
+#[test]
+fn test_linear_i8_simd_bit_exact_across_all_shapes() {
+    let mut rng = Xorshift64(0x9E37_79B9_7F4A_7C15);
+    let shapes = [
+        (0usize, 5usize),
+        (1, 1),
+        (3, 7),
+        (15, 5),
+        (16, 4),
+        (17, 6),
+        (31, 4),
+        (32, 128),
+        (33, 9),
+        (48, 4),
+        (63, 7),
+        (64, 48),
+        (400, 1024),
+        (512, 64),
+        (1024, 512),
+    ];
+    for (in_dim, out_dim) in shapes {
+        let mut w: Vec<i8> = (0..out_dim * in_dim).map(|_| rng.next_i8(127)).collect();
+        let mut x_q: Vec<i8> = (0..in_dim).map(|_| rng.next_i8(127)).collect();
+        if !w.is_empty() {
+            w[0] = i8::MIN;
+        }
+        if !x_q.is_empty() {
+            x_q[0] = i8::MIN;
+        }
+        let w_scale: Vec<f32> = (0..out_dim).map(|_| rng.next_f32(0.001, 0.02)).collect();
+        let bias: Vec<f32> = (0..out_dim).map(|_| rng.next_f32(-1.0, 1.0)).collect();
+        let act_scale = rng.next_f32(0.005, 0.05);
+
+        let mut got = vec![-123.0_f32; out_dim];
+        linear_i8_acc_i32(&w, &w_scale, &bias, &x_q, act_scale, &mut got);
+
+        for o in 0..out_dim {
+            let expected = if in_dim == 0 {
+                if bias[o].is_finite() { bias[o] } else { 0.0 }
+            } else {
+                let mut acc: i32 = 0;
+                for i in 0..in_dim {
+                    acc = acc.wrapping_add(i32::from(w[o * in_dim + i]) * i32::from(x_q[i]));
+                }
+                let y = (acc as f32) * (w_scale[o] * act_scale) + bias[o];
+                if y.is_finite() { y } else { 0.0 }
+            };
+            assert_eq!(
+                got[o].to_bits(),
+                expected.to_bits(),
+                "bit-exact mismatch at shape ({in_dim},{out_dim}) row {o}: got={} expected={}",
+                got[o],
+                expected
+            );
+        }
+    }
+
+    // Verify branchless quantize_activations_i8 matches f32::round bit-for-bit on critical edges
+    // including the famous 0.49999997 (0x3effffff) half-ULP boundary.
+    let edges = [
+        127.0_f32,
+        -127.0,
+        0.5,
+        -0.5,
+        f32::from_bits(0x3eff_ffff),
+        -f32::from_bits(0x3eff_ffff),
+        1.5,
+        -1.5,
+        126.5,
+        -126.5,
+        0.0,
+        -0.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    let mut q_got = [0i8; 15];
+    let scale = quantize_activations_i8(&edges, &mut q_got);
+    assert_eq!(scale, 1.0);
+    for (i, &x) in edges.iter().enumerate() {
+        let xf = if x.is_finite() { x } else { 0.0 };
+        let expected = (xf / scale).round().clamp(-127.0, 127.0) as i8;
+        assert_eq!(q_got[i], expected, "quantize edge mismatch at idx={i} x={x}");
+    }
+}

@@ -15,6 +15,7 @@ use haldir_sentinel::hmdl::load_verified_hmdl;
 use haldir_sentinel::model::SentinelModel;
 use haldir_sentinel::sandbox::{SandboxOutcome, SentinelSandboxPaths, apply_sentinel_sandbox};
 use haldir_sentinel::server::{SentinelServerConfig, run_unix_server};
+use haldir_sentinel::workers::parse_workers_arg;
 
 const DEFAULT_SOCKET_PATH: &str = "/run/haldir/sentinel.sock";
 const MAX_SECRET_BYTES: u64 = 4_096;
@@ -27,6 +28,7 @@ struct CliArgs {
     secret_file: PathBuf,
     allow_uid: Option<u32>,
     allow_gid: Option<u32>,
+    workers: usize,
     no_sandbox: bool,
 }
 
@@ -45,6 +47,7 @@ Options:
   --secret-file <PATH>  Shared verdict MAC keyfile (mode 0600, >= 16 bytes)
   --allow-uid <UID>     Permit connecting peer UID (Linux SO_PEERCRED)
   --allow-gid <GID>     Permit connecting peer GID (Linux SO_PEERCRED)
+  --workers <N|auto>    IP-sharded inference workers (1..=32 or 'auto', default: 1)
   --no-sandbox          Disable Linux Landlock ABI::V5 self-confinement
   --version             Print version and exit
   --help, -h            Print help and exit";
@@ -85,6 +88,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<ParseOutcome, St
     let mut secret_file: Option<PathBuf> = None;
     let mut allow_uid: Option<u32> = None;
     let mut allow_gid: Option<u32> = None;
+    let mut workers: Option<usize> = None;
     let mut no_sandbox = false;
 
     let mut iter = args.into_iter();
@@ -134,6 +138,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<ParseOutcome, St
                 let raw = take_value(flag, inline, &mut iter)?;
                 set_once(&mut allow_gid, parse_u32_flag(flag, &raw)?, flag)?;
             }
+            "--workers" => {
+                let raw = take_value(flag, inline, &mut iter)?;
+                set_once(&mut workers, parse_workers_arg(&raw)?, flag)?;
+            }
             _ => return Err(format!("unknown argument: {flag}")),
         }
     }
@@ -145,6 +153,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<ParseOutcome, St
         secret_file: secret_file.ok_or_else(|| "--secret-file is required".to_string())?,
         allow_uid,
         allow_gid,
+        workers: workers.unwrap_or(1),
         no_sandbox,
     }))
 }
@@ -253,6 +262,7 @@ fn run() -> Result<(), (ExitCode, String)> {
     let mut cfg = SentinelServerConfig::new(args.socket, secret);
     cfg.allow_uid = args.allow_uid;
     cfg.allow_gid = args.allow_gid;
+    cfg.workers = args.workers;
     run_unix_server(&cfg, &model, shutdown)
         .map_err(|e| (ExitCode::FAILURE, format!("server error: {e}")))
 }

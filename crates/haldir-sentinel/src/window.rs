@@ -114,15 +114,28 @@ pub struct WindowTracker {
 }
 
 impl WindowTracker {
-    pub fn new(
+    pub fn new(min_window_events: u8, eval_stride: u8, shadow_prob_q16: u16, anomaly_mse_q16: u32) -> Self {
+        Self::with_capacities(
+            MAX_SESSION_WINDOWS,
+            MAX_IP_WINDOWS,
+            min_window_events,
+            eval_stride,
+            shadow_prob_q16,
+            anomaly_mse_q16,
+        )
+    }
+
+    pub fn with_capacities(
+        session_cap: usize,
+        ip_cap: usize,
         min_window_events: u8,
         eval_stride: u8,
         shadow_prob_q16: u16,
         anomaly_mse_q16: u32,
     ) -> Self {
         Self {
-            sessions: BoundedLru::new(MAX_SESSION_WINDOWS),
-            ips: BoundedLru::new(MAX_IP_WINDOWS),
+            sessions: BoundedLru::new(session_cap.max(1)),
+            ips: BoundedLru::new(ip_cap.max(1)),
             min_window_events: usize::from(min_window_events.max(1)),
             eval_stride: usize::from(eval_stride.max(1)),
             shadow_prob_q16,
@@ -131,7 +144,13 @@ impl WindowTracker {
     }
 
     pub fn from_header(header: &HmdlHeader) -> Self {
-        Self::new(
+        Self::from_header_with_capacities(header, MAX_SESSION_WINDOWS, MAX_IP_WINDOWS)
+    }
+
+    pub fn from_header_with_capacities(header: &HmdlHeader, session_cap: usize, ip_cap: usize) -> Self {
+        Self::with_capacities(
+            session_cap,
+            ip_cap,
             header.min_window_events,
             header.eval_stride,
             header.shadow_prob_q16,

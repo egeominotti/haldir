@@ -33,6 +33,7 @@ use haldir_sentinel::server::{SentinelServerConfig, run_unix_server};
 use haldir_sentinel::window::{
     MAX_IP_WINDOWS, MAX_SESSION_WINDOWS, VERDICT_COOLDOWN_MS, WindowTracker, ip_or_v6_64,
 };
+use haldir_sentinel::workers::{AUTO_WORKERS_CAP, MAX_WORKERS, parse_workers_arg, shard_for_actor};
 
 const STATIC_SLOT_HAS_REFERER: usize = 10;
 const STATIC_SLOT_HAS_COOKIE: usize = 12;
@@ -364,6 +365,7 @@ fn test_unix_server_handles_truncated_frame_and_reconnect_cleanly() {
         secret: secret.clone(),
         allow_uid: None,
         allow_gid: None,
+        workers: 1,
         io_timeout: Duration::from_secs(2),
         idle_timeout: Duration::from_secs(5),
         accept_poll_interval: Duration::from_millis(20),
@@ -535,12 +537,28 @@ fn test_cli_fail_closed_and_sigterm_shutdown() {
     assert!(!sh_out.status.success());
     assert!(!sock_path.exists());
 
-    // 4. Valid startup serves heartbeat and shuts down cleanly on SIGTERM, removing socket.
+    // 4. Invalid --workers values fail closed with exit code 2 without creating socket.
+    for bad_w in ["0", "33", "bogus"] {
+        let w_out = Command::new(bin)
+            .args(["--socket", sock_path.to_str().expect("utf8")])
+            .args(["--model", model_path.to_str().expect("utf8")])
+            .args(["--model-pk", pk_path.to_str().expect("utf8")])
+            .args(["--secret-file", secret_path.to_str().expect("utf8")])
+            .args(["--workers", bad_w])
+            .arg("--no-sandbox")
+            .output()
+            .expect("run bad workers");
+        assert!(!w_out.status.success(), "--workers {bad_w} must fail closed");
+        assert!(!sock_path.exists());
+    }
+
+    // 5. Valid startup (--workers 2) serves heartbeat and shuts down cleanly on SIGTERM, removing socket.
     let mut child = Command::new(bin)
         .args(["--socket", sock_path.to_str().expect("utf8")])
         .args(["--model", model_path.to_str().expect("utf8")])
         .args(["--model-pk", pk_path.to_str().expect("utf8")])
         .args(["--secret-file", secret_path.to_str().expect("utf8")])
+        .args(["--workers", "2"])
         .arg("--no-sandbox")
         .spawn()
         .expect("spawn valid sidecar");
@@ -659,4 +677,191 @@ fn test_concurrent_idle_peer_does_not_block_other_clients() {
     drop(client2);
     shutdown.store(true, Ordering::Release);
     handle.join().expect("join").expect("clean exit");
+}
+
+#[test]
+fn test_shard_for_actor_and_parse_workers_arg() {
+    assert_eq!(parse_workers_arg("1"), Ok(1));
+    assert_eq!(parse_workers_arg("8"), Ok(8));
+    assert_eq!(parse_workers_arg(&MAX_WORKERS.to_string()), Ok(MAX_WORKERS));
+    let auto = parse_workers_arg("auto").expect("auto valid");
+    assert!((1..=AUTO_WORKERS_CAP).contains(&auto));
+    assert!(parse_workers_arg("0").is_err());
+    assert!(parse_workers_arg(&(MAX_WORKERS + 1).to_string()).is_err());
+    assert!(parse_workers_arg("abc").is_err());
+
+    let v6_a = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1];
+    let v6_b = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0xde, 0xad, 0xbe, 0xef, 0, 0, 0, 9];
+    for w in [1usize, 2, 4, 8, 16, 32] {
+        assert_eq!(
+            shard_for_actor(&v6_a, w),
+            shard_for_actor(&v6_b, w),
+            "same IPv6 /64 prefix must always map to the same shard for workers={w}"
+        );
+    }
+
+    let mut seen = [false; 8];
+    for i in 0..64u8 {
+        let ip = ipv4_mapped(198, 51, 100, i);
+        seen[shard_for_actor(&ip, 8)] = true;
+    }
+    assert!(seen.iter().all(|&b| b), "sequential IPv4 addresses must spread across all 8 shards");
+}
+
+#[cfg(unix)]
+fn send_workload_and_collect_verdicts(
+    sock_path: &Path,
+    secret: &[u8],
+) -> Vec<SentinelVerdictFrame> {
+    let mut s = UnixStream::connect(sock_path).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    let mut payload = Vec::new();
+    let mut ts = 1_766_500_000_000u64;
+
+    // 12 IPv4 actors x 6 events (Level A)
+    for a in 0..12u8 {
+        let ip = ipv4_mapped(198, 51, 100, 10 + a);
+        let fp = [0x10 + a; 16];
+        for i in 0..6u32 {
+            payload.extend_from_slice(&make_event(ts, ip, fp, 100 + i, 50 + u32::from(a), false, false).encode());
+            ts += 100;
+        }
+    }
+    // 2 rotating-UA native IPv6 /64 actors (2 host IDs in same /64 -> Level B)
+    for prefix in 0..2u8 {
+        for i in 0..8u32 {
+            let mut ip = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 10 + prefix, 0, 0, 0, 0, 0, 0, 0, 0];
+            ip[15] = (i % 2) as u8 + 1;
+            let fp = [0x80 + prefix * 16 + i as u8; 16];
+            payload.extend_from_slice(&make_event(ts, ip, fp, 500 + i, 1000 + (i % 4), false, false).encode());
+            ts += 100;
+        }
+    }
+    // CGNAT IPv4: 5 shoppers x 2 events (must suppress Level B)
+    let nat_ip = ipv4_mapped(203, 0, 113, 99);
+    for round in 0..2u32 {
+        for sh in 0..5u8 {
+            payload.extend_from_slice(
+                &make_event(ts, nat_ip, [0xE0 + sh; 16], 900 + round, 2000 + u32::from(sh), true, true).encode(),
+            );
+            ts += 100;
+        }
+    }
+    let hb = SentinelHeartbeatFrame { ts_ms: 42_424_242 };
+    payload.extend_from_slice(&hb.encode());
+    s.write_all(&payload).expect("write workload");
+
+    let mut verdicts = Vec::new();
+    let mut hdr = [0u8; 4];
+    loop {
+        s.read_exact(&mut hdr).expect("read header");
+        match hdr[3] {
+            2 => {
+                let mut rest = [0u8; VERDICT_FRAME_LEN - 4];
+                s.read_exact(&mut rest).expect("read verdict");
+                let mut full = [0u8; VERDICT_FRAME_LEN];
+                full[..4].copy_from_slice(&hdr);
+                full[4..].copy_from_slice(&rest);
+                let v = SentinelVerdictFrame::decode(&full).expect("decode verdict");
+                assert!(verify_verdict_mac(secret, &v), "verdict MAC must verify");
+                verdicts.push(v);
+            }
+            3 => {
+                let mut rest = [0u8; HEARTBEAT_FRAME_LEN - 4];
+                s.read_exact(&mut rest).expect("read hb");
+                let mut full = [0u8; HEARTBEAT_FRAME_LEN];
+                full[..4].copy_from_slice(&hdr);
+                full[4..].copy_from_slice(&rest);
+                assert_eq!(SentinelHeartbeatFrame::decode(&full).expect("decode hb"), hb);
+                break;
+            }
+            other => panic!("unexpected wire kind {other}"),
+        }
+    }
+    verdicts.sort_by_key(|v| (v.actor_ip, v.session_fp, v.target_scope.as_u8(), v.ts_ms));
+    verdicts
+}
+
+#[cfg(unix)]
+#[test]
+fn test_multi_worker_parity_and_heartbeat_barrier_ordering() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (hmdl_bytes, pk_bytes) = build_signed_model_bytes(16_384, 1);
+    let verified = verify_hmdl_bytes(&hmdl_bytes, &pk_bytes).expect("verify hmdl");
+    let model = Arc::new(SentinelModel::from_verified(&verified).expect("load model"));
+    let secret = b"multi-worker-parity-secret-32byt".to_vec();
+
+    // Run identical workload on workers=1 and workers=4 and assert exact bit-for-bit verdict parity.
+    let mut collected = Vec::new();
+    for workers in [1usize, 4usize] {
+        let sock_path = dir.path().join(format!("sentinel-w{workers}.sock"));
+        let mut cfg = SentinelServerConfig::new(sock_path.clone(), secret.clone());
+        cfg.workers = workers;
+        cfg.accept_poll_interval = Duration::from_millis(10);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let sh = Arc::clone(&shutdown);
+        let m = Arc::clone(&model);
+        let handle = thread::spawn(move || run_unix_server(&cfg, &m, sh));
+        wait_for_socket(&sock_path, Duration::from_secs(2));
+
+        let verdicts = send_workload_and_collect_verdicts(&sock_path, &secret);
+        assert!(verdicts.len() >= 12, "workers={workers} expected >= 12 verdicts, got {}", verdicts.len());
+        collected.push(verdicts);
+
+        // On workers=4, also verify 4 concurrent peers with barriers simultaneously.
+        if workers == 4 {
+            let mut clients = Vec::new();
+            for cid in 0..4u8 {
+                let sp = sock_path.clone();
+                let sec = secret.clone();
+                clients.push(thread::spawn(move || {
+                    let mut s = UnixStream::connect(&sp).expect("connect conc");
+                    s.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+                    let mut buf = Vec::new();
+                    for a in 0..8u8 {
+                        let ip = ipv4_mapped(10, cid, 0, a + 1);
+                        let fp = [0x40 + cid * 16 + a; 16];
+                        for step in 0..6u32 {
+                            buf.extend_from_slice(
+                                &make_event(1_766_600_000_000 + u64::from(step) * 50, ip, fp, step, 33, false, false).encode(),
+                            );
+                        }
+                    }
+                    let hb = SentinelHeartbeatFrame { ts_ms: 88_000 + u64::from(cid) };
+                    buf.extend_from_slice(&hb.encode());
+                    s.write_all(&buf).expect("write conc");
+                    let mut got = 0usize;
+                    let mut hdr = [0u8; 4];
+                    loop {
+                        s.read_exact(&mut hdr).expect("read conc hdr");
+                        if hdr[3] == 2 {
+                            let mut rest = [0u8; VERDICT_FRAME_LEN - 4];
+                            s.read_exact(&mut rest).expect("read conc verdict");
+                            let mut full = [0u8; VERDICT_FRAME_LEN];
+                            full[..4].copy_from_slice(&hdr);
+                            full[4..].copy_from_slice(&rest);
+                            let v = SentinelVerdictFrame::decode(&full).expect("decode");
+                            assert!(verify_verdict_mac(&sec, &v));
+                            got += 1;
+                        } else if hdr[3] == 3 {
+                            let mut rest = [0u8; HEARTBEAT_FRAME_LEN - 4];
+                            s.read_exact(&mut rest).expect("read conc hb");
+                            break;
+                        } else {
+                            panic!("unexpected kind {}", hdr[3]);
+                        }
+                    }
+                    assert_eq!(got, 8, "client {cid} must receive all 8 verdicts before heartbeat barrier");
+                }));
+            }
+            for c in clients {
+                c.join().expect("client join");
+            }
+        }
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("server join").expect("clean exit");
+        assert!(!sock_path.exists());
+    }
+    assert_eq!(collected[0], collected[1], "workers=4 verdicts must match workers=1 bit-for-bit");
 }

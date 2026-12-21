@@ -1,14 +1,12 @@
 //! Non-blocking bounded multi-peer Unix Domain Socket server (`0660`, Linux `SO_PEERCRED`).
 
 #[cfg(unix)]
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(unix)]
-use std::thread;
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
@@ -26,16 +24,15 @@ use crate::model::{ScratchBuf, SentinelModel};
 pub use crate::server_io::ServerError;
 #[cfg(unix)]
 use crate::server_io::{
-    FRAME_HEADER_LEN, PeerSlot, PeerStep, bind_unix_socket, check_peercred, target_frame_len,
+    PeerSlot, PeerStep, ReadFrame, bind_unix_socket, check_peercred, wait_for_io,
 };
 #[cfg(unix)]
 use crate::window::WindowTracker;
+#[cfg(unix)]
+use crate::server_multi::run_multi_worker_server;
 
 pub const MAX_CONCURRENT_PEERS: usize = 8;
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
-
-#[cfg(unix)]
-const ACTIVE_POLL_CAP: Duration = Duration::from_millis(2);
 
 /// Runtime settings for [`run_unix_server`].
 #[derive(Debug, Clone)]
@@ -44,6 +41,7 @@ pub struct SentinelServerConfig {
     pub secret: Vec<u8>,
     pub allow_uid: Option<u32>,
     pub allow_gid: Option<u32>,
+    pub workers: usize,
     pub io_timeout: Duration,
     pub idle_timeout: Duration,
     pub accept_poll_interval: Duration,
@@ -56,6 +54,7 @@ impl SentinelServerConfig {
             secret,
             allow_uid: None,
             allow_gid: None,
+            workers: 1,
             io_timeout: Duration::from_secs(5),
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             accept_poll_interval: Duration::from_millis(50),
@@ -75,16 +74,17 @@ struct ServerState {
 #[cfg(unix)]
 fn dispatch_frame(
     peer: &mut PeerSlot,
+    start: usize,
     frame_len: usize,
     cfg: &SentinelServerConfig,
     model: &SentinelModel,
     state: &mut ServerState,
     now: Instant,
 ) -> bool {
-    let kind = peer.buf[3];
-    match kind {
+    let frame_bytes = &peer.buf[start..start + frame_len];
+    match frame_bytes[3] {
         FRAME_KIND_EVENT if frame_len == EVENT_FRAME_LEN => {
-            let Ok(event) = SentinelEventFrame::decode(&peer.buf[..EVENT_FRAME_LEN]) else {
+            let Ok(event) = SentinelEventFrame::decode(frame_bytes) else {
                 return false;
             };
             let mut verdicts = [None, None];
@@ -106,7 +106,7 @@ fn dispatch_frame(
             true
         }
         FRAME_KIND_HEARTBEAT if frame_len == HEARTBEAT_FRAME_LEN => {
-            let Ok(hb) = SentinelHeartbeatFrame::decode(&peer.buf[..HEARTBEAT_FRAME_LEN]) else {
+            let Ok(hb) = SentinelHeartbeatFrame::decode(frame_bytes) else {
                 return false;
             };
             peer.queue_bytes(&hb.encode(), now)
@@ -125,63 +125,33 @@ fn step_peer(
     idle_timeout: Duration,
     now: Instant,
 ) -> PeerStep {
-    if peer.out_pos < peer.out_len {
+    if peer.has_pending_out() {
         let res = peer.flush_out(io_timeout, now);
-        if matches!(res, PeerStep::Close) || peer.out_pos < peer.out_len {
+        if matches!(res, PeerStep::Close) || peer.has_pending_out() {
             return res;
         }
     }
-    if peer.filled == 0 && now.duration_since(peer.last_active) >= idle_timeout {
+    if peer.buffered_len() == 0 && now.duration_since(peer.last_active) >= idle_timeout {
         return PeerStep::Close;
     }
-    if peer.filled > 0 && peer.frame_started.is_some_and(|t| now.duration_since(t) >= io_timeout) {
+    if peer.buffered_len() > 0 && peer.frame_started.is_some_and(|t| now.duration_since(t) >= io_timeout) {
         return PeerStep::Close;
     }
 
-    let mut progressed = false;
-    loop {
-        let target = if peer.filled < FRAME_HEADER_LEN {
-            FRAME_HEADER_LEN
-        } else {
-            let Some(len) = target_frame_len(&peer.buf[..FRAME_HEADER_LEN]) else {
-                return PeerStep::Close;
-            };
-            len
-        };
-        match peer.stream.read(&mut peer.buf[peer.filled..target]) {
-            Ok(0) => return PeerStep::Close,
-            Ok(n) => {
-                peer.filled += n;
-                peer.last_active = now;
-                if peer.frame_started.is_none() {
-                    peer.frame_started = Some(now);
-                }
-                progressed = true;
-            }
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                return PeerStep::Keep(progressed);
-            }
-            Err(_) => return PeerStep::Close,
-        }
-        if peer.filled == FRAME_HEADER_LEN
-            && target_frame_len(&peer.buf[..FRAME_HEADER_LEN]).is_none()
-        {
-            return PeerStep::Close;
-        }
-        if peer.filled == target && target > FRAME_HEADER_LEN {
-            peer.filled = 0;
-            peer.frame_started = None;
-            if !dispatch_frame(peer, target, cfg, model, state, now) {
+    match peer.read_next_frame(now) {
+        ReadFrame::Close => PeerStep::Close,
+        ReadFrame::Pending(progressed) => PeerStep::Keep(progressed),
+        ReadFrame::Complete(start, target) => {
+            if !dispatch_frame(peer, start, target, cfg, model, state, now) {
                 return PeerStep::Close;
             }
-            if peer.out_pos < peer.out_len {
+            if peer.has_pending_out() {
                 return match peer.flush_out(io_timeout, now) {
                     PeerStep::Close => PeerStep::Close,
                     PeerStep::Keep(_) => PeerStep::Keep(true),
                 };
             }
-            return PeerStep::Keep(true);
+            PeerStep::Keep(true)
         }
     }
 }
@@ -200,10 +170,17 @@ pub fn run_unix_server(
         .try_into()
         .map_err(|_| ServerError::InvalidModelId)?;
     let (listener, _cleanup) = bind_unix_socket(&cfg.socket_path)?;
+    if cfg.workers > 1 {
+        return run_multi_worker_server(cfg, model, &listener, model_id_prefix, shutdown);
+    }
+
     let io_timeout = cfg.io_timeout.max(Duration::from_millis(1));
     let idle_timeout = cfg.idle_timeout.max(Duration::from_millis(1));
-    let idle_poll = cfg.accept_poll_interval.max(Duration::from_millis(1));
-    let active_poll = idle_poll.min(ACTIVE_POLL_CAP);
+    let poll_wait = cfg
+        .accept_poll_interval
+        .max(Duration::from_millis(1))
+        .min(io_timeout)
+        .min(idle_timeout);
     let mut state = ServerState {
         tracker: WindowTracker::from_header(model.header()),
         scratch: ScratchBuf::new(),
@@ -212,6 +189,7 @@ pub fn run_unix_server(
         model_id_prefix,
     };
     let mut peers: Vec<PeerSlot> = Vec::with_capacity(MAX_CONCURRENT_PEERS);
+    let mut next_peer_id = 1u64;
 
     while !shutdown.load(Ordering::Acquire) {
         let now = Instant::now();
@@ -219,15 +197,15 @@ pub fn run_unix_server(
         for _ in 0..MAX_CONCURRENT_PEERS {
             match listener.accept() {
                 Ok((stream, _addr)) => {
-                    if peers.len() >= MAX_CONCURRENT_PEERS {
-                        continue;
-                    }
-                    if stream.set_nonblocking(true).is_err()
+                    if peers.len() >= MAX_CONCURRENT_PEERS
+                        || stream.set_nonblocking(true).is_err()
                         || !check_peercred(&stream, cfg.allow_uid, cfg.allow_gid)
                     {
                         continue;
                     }
-                    peers.push(PeerSlot::new(stream, now));
+                    let id = next_peer_id;
+                    next_peer_id = next_peer_id.wrapping_add(1);
+                    peers.push(PeerSlot::new(id, stream, now));
                     made_progress = true;
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => break,
@@ -249,7 +227,12 @@ pub fn run_unix_server(
             }
         }
         if !made_progress {
-            thread::sleep(if peers.is_empty() { idle_poll } else { active_poll });
+            wait_for_io(
+                &listener,
+                peers.iter().map(|p| (&p.stream, true, p.has_pending_out())),
+                None,
+                poll_wait,
+            );
         }
     }
     Ok(())

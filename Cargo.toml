@@ -80,6 +80,9 @@ opt-level = 3
 [profile.release.package.aho-corasick]
 opt-level = 3
 
+[profile.release.package.haldir-sentinel]
+opt-level = 3
+
 [profile.profiling]
 inherits = "release"
 opt-level = 3

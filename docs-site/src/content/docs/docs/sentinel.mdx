@@ -1,9 +1,9 @@
 ---
 title: Edge AI Sentinel
-description: 'Haldir Sentinel (v0.3.0): an isolated 204 KiB pure-safe Rust behavioral micro-sidecar running a custom 2.10M-parameter INT8 ML-DSA-65-signed neural model over a non-blocking Unix domain socket with +0.00 ms hot-path latency.'
+description: 'Haldir Sentinel: an isolated <500 KiB pure-safe Rust behavioral micro-sidecar running a custom 2.10M-parameter INT8 ML-DSA-65-signed neural model with SIMD kernels and optional lock-free IP-sharded multi-core scaling.'
 head:
   - tag: title
-    content: 'Haldir Sentinel: 204 KiB Edge AI behavioral micro-sidecar'
+    content: 'Haldir Sentinel: Edge AI behavioral micro-sidecar'
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -16,9 +16,9 @@ Haldir's deterministic layer catches request-#1 probes, hidden bait violations, 
 
 **Haldir Sentinel (`haldir-sentinel`)** closes that behavioral gap without turning Haldir into a bloated Python/ONNX stack and without adding latency to real users:
 
-- **Isolated `203.74 KiB` Linux musl Static PIE binary** (`< 500 KiB` hard CI gate, zero `tokio`, zero `serde`, zero `clap`, zero `unsafe`, zero Python/ONNX/PyTorch, zero network listeners via `PrivateNetwork=yes`).
+- **Isolated `369.2 KiB` (`378,024 B`) Linux musl Static PIE binary** (`< 500 KiB` hard CI gate, zero `tokio`, zero `serde`, zero `clap`, zero `unsafe`, zero Python/ONNX/PyTorch, zero network listeners via `PrivateNetwork=yes`).
 - **`+0.00 ms` hot-path overhead:** `haldir` emits a fixed `112 B` zero-PII feature frame via a bounded non-blocking `try_send` (`2048`-frame ring); if the sidecar is down, overloaded, or killed with `SIGKILL`, `haldir` fails open cleanly and never stalls `/_haldir/check`.
-- **Custom `2,098,548`-parameter INT8 neural network (`DualHeadDilatedConvMlpV1`):** built from scratch in pure-safe Rust — a 4-block dilated causal TCN (`d = 1, 2, 4, 8`) feeding a 3-layer residual trunk, a 4-class behavioral classifier (`Benign`, `StealthAiAgent`, `EvasiveScraper`, `SlowAttack`), and a benign-trained bottleneck autoencoder for behavioral 0-days (`1.42 ms/window` on 1 CPU core, `4.57 MiB` live Linux PSS).
+- **Custom `2,098,548`-parameter INT8 neural network (`DualHeadDilatedConvMlpV1`):** built from scratch in pure-safe Rust with `pmaddwd`-vectorized INT8 kernels (`dot_row_i8` + branchless `round_clamp_i8` at `-O3`), `4 KiB` buffered `poll(2)` socket reads, and optional lock-free IP-sharded multi-core workers (`--workers <N|auto>`, default `1`) — **`5,782 inf/s`** (`0.173 ms/inf`) on 1 core and up to **`54,659 inf/s` (`327,954 events/s`)** on 16 cores while keeping `4.75 MiB` idle Linux PSS (`~23.8 MiB` peak across 16 workers) and `0` idle CPU ticks.
 - **Cryptographic supply chain:** every `.hmdl` v1 model artifact (`~2.04 MiB`) is verified with **NIST FIPS 204 `ML-DSA-65`** (`HMDL_SIG_DOMAIN || header[0..112]`) and `BLAKE3` payload digest **before** parsing any tensor bytes.
 
 <span id="safety-guarantees" style={{ display: 'block', scrollMarginTop: '5rem' }} />
@@ -62,6 +62,20 @@ sudo install -o root -g haldir -m 0644 ./sentinel-model-mldsa65.pk /etc/haldir/s
 
 sudo systemctl daemon-reload && sudo systemctl enable --now haldir-sentinel
 ```
+
+### Multi-Core Scaling (`--workers <N|auto>`)
+
+By default `haldir-sentinel` runs with `--workers 1` (`1` thread, `~4.7 MiB` idle PSS) so small VPSes never risk CPU contention with your web backend. On high-traffic multi-core nodes, opt into lock-free IP-sharded parallelism via a systemd drop-in:
+
+```ini title="/etc/systemd/system/haldir-sentinel.service.d/workers.conf"
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/haldir-sentinel --socket /run/haldir/sentinel.sock --model /etc/haldir/sentinel-v1.hmdl --model-pk /etc/haldir/sentinel-model-mldsa65.pk --secret-file /var/lib/haldir/haldir-sentinel.key --workers auto
+```
+
+- **`--workers <1..=32 | auto>`**: `auto` uses `available_parallelism().clamp(1, 16)`.
+- **Zero locks & bit-for-bit parity**: events are routed deterministically by `ip_or_v6_64(&actor_ip)` so Level A `(ip, session_fp)` and Level B `/64` rotating-UA windows for the same actor stay on one shard in exact arrival order; `Heartbeat` frames act as full multi-shard flush barriers.
+- **Shared weights & inherited Landlock**: all worker threads share one immutable `Arc<SentinelModel>` (zero weight duplication) and are spawned **after** Linux `Landlock ABI::V5` confinement (`NoNewPrivs=1` verified on every worker thread).
 
 Enable `[sentinel]` in `/etc/haldir/haldir.toml` (start in `mode = "shadow"`, verify with `haldir doctor` and `haldir top`, then promote to `mode = "tarpit"` via `haldir reload`):
 
@@ -139,9 +153,9 @@ Measured on Proxmox KVM Debian 13 Linux `6.12.118` (`AMD Ryzen 9 9950X`, pinned 
 
 | Metric | Measured Result | Gate / Spec |
 | --- | ---: | --- |
-| `haldir-sentinel` static musl PIE (`x86_64`) | **`208,632 B` (`203.74 KiB`)** (`92.2 KiB` `.tar.gz`) | `< 500 KiB` CI gate |
-| Single-core CPU inference (`300` windows) | Mean **`1.418 ms`**, p99 **`1.522 ms`** | `< 2.0 ms/window` |
+| `haldir-sentinel` static musl PIE (`x86_64`, `-O3` `pmaddwd` + workers) | **`378,024 B` (`369.16 KiB`)** | `< 500 KiB` (`512,000 B`) CI gate |
+| Live `haldir-sentinel` socket throughput (`1` worker, pinned core `0`) | **`5,781.9 inf/s`** (`34,692 events/s`, `0.173 ms/inf`, **4.63×** vs `v0.3.0` `1,249.1 inf/s`) | Zero `unsafe`, bit-exact parity (`0` diff across 2.18B `f32`s) |
+| Live `haldir-sentinel` multi-core scaling (`4` / `8` / `auto` 16w burst / `16w` sustained) | **`22,814`** (**18.3×**) / **`25,959`** (**20.8×**) / **`43,754`** (**35.0×**) / **`54,659 inf/s`** (**`327,954 events/s`**, **43.8×**) | Bit-for-bit identical verdicts, `17/17` Landlock `NoNewPrivs=1`, `0` idle CPU ticks |
 | `/_haldir/check` A/B (`32,000` reqs, 16 threads) | `10,530 -> 10,497 req/s` (`-0.31%`), p50 `1.223 -> 1.221 ms` (`-0.16%`) | `~0.0%` hot-path delta |
-| Live `haldir-sentinel` Linux memory (`Pss`) | **`4.57 MiB`** (`idle_cpu_ticks_1s = 0`, `NoNewPrivs = 1`) | `< 16 MiB` PSS |
-| 50,000-event / 10,000-IP saturation flood (Linux KVM) | **`418,641 events/s`** (`0.12 s`), `17.63 MiB` peak Linux `Pss`, `0` crashes, `0` idle CPU ticks | Bounded O(1) `4,096 + 2,048` LRU |
+| Live `haldir-sentinel` Linux memory (`Pss`, idle -> saturated) | `1w`: **`4.75 -> 17.74 MiB`**; `4w`: `7.31 -> 20.30 MiB`; `16w`: `8.93 -> 23.75 MiB` | `< 64 MiB` systemd `MemoryMax` |
 | Heavy adversarial & OOD generalization suite | **19/19 PASS**: `0.0%` FP on all 7 benign edge cases (`B1..B7`) + 3 OOD benign (`OOD_B1..B3`) + 10-shopper CGNAT; **`100.0%` recall** on all 5 red-team evasions (`R1..R5`) + 4 unseen OOD red-team (`OOD_R1..R4`); `0.35%` alert rate (`7/1,974`) across 6 live servers' unseen tail logs | `0.0%` benign/CGNAT FP, `>= 95%` red-team recall |

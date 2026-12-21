@@ -2,6 +2,18 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Haldir Sentinel `pmaddwd` SIMD Kernels, Linux `poll(2)` & Lock-Free Multi-Core Worker Pool
+
+- **Pure-Safe `pmaddwd` SIMD & Branchless Quantization (`Cargo.toml`, `crates/haldir-sentinel/src/matmul.rs`)**:
+  - Pinned `[profile.release.package.haldir-sentinel] opt-level = 3` and shaped `dot_row_i8` (`as_chunks::<32>()`/`<16>()` `i16*i16 -> i32`) so LLVM emits full 128-bit `movdqu` + `pmaddwd` + `paddd` on portable x86_64 SSE2 (`vpmaddwd` on AVX2/AVX-512) with zero `unsafe` and bit-exact `to_bits()` parity across 15 matrix shapes (`test_linear_i8_simd_bit_exact_across_all_shapes`).
+  - Added branchless `round_clamp_i8` inside `quantize_activations_i8` (exhaustively verified `0` diffs across all 2.18B `f32` values in `[-128.0, 128.0]`, eliminating `2.66%` libm `roundf` overhead to `0.00%`).
+- **Kernel `poll(2)`, `4 KiB` Buffered Reads & Optional Lock-Free IP-Sharded Worker Pool (`server_io.rs`, `workers.rs`, `server_multi.rs`, `server.rs`, `window.rs`, `main.rs`)**:
+  - Replaced Linux `thread::sleep(2ms)` polling with `rustix::event::poll` (zero new crates, zero idle CPU ticks), upgraded `PeerSlot` to `4 KiB` buffered reads (up to 36 frames per `read(2)` syscall) and bounded `128 KiB/peer` `VecDeque<u8>` outbound queues.
+  - Added `--workers <1..=32 | auto>` (default `1`; `auto` clamps `available_parallelism()` to `1..=16`): routes events by `shard_for_actor(&ip_or_v6_64(&actor_ip))` so Level A `(ip, session_fp)` and Level B `/64` windows stay serialized on one shard with zero cross-thread locks, shares one `Arc<SentinelModel>` across all workers, enforces exact `Heartbeat` multi-shard flush barriers, bounds per-shard LRU capacities, and spawns workers strictly after pre-thread Linux Landlock `ABI::V5` confinement.
+- **Proxmox KVM 2-Round BEFORE vs AFTER Verified (`VM 906`, Ryzen 9 9950X, `--cpu host --balloon 0`, ASLR off; VM destroyed `--purge`)**:
+  - Stripped `x86_64-unknown-linux-musl` Static PIE: **`378,024 B` (`369.16 KiB`)** (`< 512,000 B` hard CI gate, `GNU_RELRO`, NX, `Type: DYN`, `0 NEEDED`).
+  - Live 8-client socket benchmark (exact bit-for-bit verdict parity across all worker counts): `v0.3.0` `1w` `1,249.1 inf/s` -> Round 1 `1w` `3,835.0 inf/s` -> **Round 2 `1w` `5,781.9 inf/s` (`0.173 ms/inf`, `4.63×`)** -> `4w` **`22,814.2 inf/s` (`18.26×`)** -> `8w` **`25,958.9 inf/s` (`20.78×`)** -> `auto` (`16w`) **`43,753.5` burst / `54,658.9 inf/s` (`327,954 events/s`, `43.76×`, `-47.5%` `perf` cycles vs Round 1)**, with `Landlock NoNewPrivs=1` on `17/17` threads, `idle_cpu_ticks_1s = 0`, and peak Linux `Pss = 23.75 MiB`.
+
 ## Haldir Sentinel (`v0.3.0` Release) — Model Hardening (`sentinel-v2.hmdl` 19/19 Heavy + OOD Pass), Full Docs & Proxmox Release Verification
 
 - **Model Hardening & Blind Generalization (`crates/haldir-sentinel-train/src/{caddy_extract,sim_benign,sim_attacks}.rs`)**:
