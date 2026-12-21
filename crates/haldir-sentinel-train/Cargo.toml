@@ -1,0 +1,33 @@
+[package]
+name = "haldir-sentinel-train"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "haldir-sentinel-train"
+path = "src/main.rs"
+
+[lib]
+name = "haldir_sentinel_train"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3 = { workspace = true }
+clap = { workspace = true, default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+fips204 = { version = "0.5", default-features = false, features = ["default-rng", "ml-dsa-65"] }
+flate2 = { workspace = true }
+getrandom = "0.4"
+haldir-sentinel-proto = { path = "../haldir-sentinel-proto" }
+rand_chacha = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+haldir-sentinel = { path = "../haldir-sentinel" }
+tempfile = { workspace = true }

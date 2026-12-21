@@ -10,6 +10,7 @@ members = [
     "crates/haldir-llm",
     "crates/haldir-sentinel",
     "crates/haldir-sentinel-proto",
+    "crates/haldir-sentinel-train",
     "crates/haldir-sim",
     "crates/haldir-ssh",
     "crates/haldir-storage",
@@ -57,6 +58,7 @@ ipnet = "2.11"
 base64 = "0.22"
 crossterm = "0.29"
 fips204 = "0.5"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 proptest = "1.12"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
 tempfile = "3.27"

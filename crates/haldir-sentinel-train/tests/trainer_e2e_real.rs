@@ -1,0 +1,328 @@
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use haldir_sentinel::hmdl::load_verified_hmdl;
+use haldir_sentinel::model::{ScratchBuf, SentinelModel};
+use haldir_sentinel_proto::arch::{EVENT_FEATURES, EXPECTED_PARAM_COUNT, SUMMARY_FEATURES, WINDOW_LEN};
+use haldir_sentinel_proto::features::Q8_ONE;
+use haldir_sentinel_proto::wire::SentinelClass;
+use haldir_sentinel_train::caddy_extract::{ExtractOptions, extract_caddy_logs};
+use haldir_sentinel_train::dataset::{DatasetSample, read_hds, split_grouped, write_hds};
+use haldir_sentinel_train::export::{keygen_to_dir, verify_hmdl_file, write_signed_hmdl};
+use haldir_sentinel_train::nn_bwd::backward_sample;
+use haldir_sentinel_train::nn_fwd::{forward_sample, forward_sample_loss};
+use haldir_sentinel_train::nn_params::ModelParams;
+use haldir_sentinel_train::nn_train::{TrainConfig, train_model};
+use haldir_sentinel_train::quantize::{calibrate_and_quantize, quantize_row_i8};
+use haldir_sentinel_train::sim_gen::generate_sim_windows;
+
+struct CaddyLine<'a> {
+    ts: f64,
+    ip: &'a str,
+    uri: &'a str,
+    status: u16,
+    decision: Option<&'a str>,
+    ua: &'a str,
+    has_cookie: bool,
+    referer: Option<&'a str>,
+}
+
+fn caddy_line(row: CaddyLine<'_>) -> String {
+    let mut headers = serde_json::Map::new();
+    headers.insert("User-Agent".to_owned(), serde_json::json!([row.ua]));
+    headers.insert("Accept".to_owned(), serde_json::json!(["text/html"]));
+    headers.insert("Accept-Encoding".to_owned(), serde_json::json!(["gzip, br"]));
+    headers.insert("Accept-Language".to_owned(), serde_json::json!(["en-US,en;q=0.9"]));
+    headers.insert("Sec-Fetch-Site".to_owned(), serde_json::json!(["same-origin"]));
+    headers.insert("Sec-Fetch-Mode".to_owned(), serde_json::json!(["navigate"]));
+    headers.insert("Sec-Fetch-Dest".to_owned(), serde_json::json!(["document"]));
+    if row.has_cookie {
+        headers.insert("Cookie".to_owned(), serde_json::json!(["PRESENT"]));
+    }
+    if let Some(ref_val) = row.referer {
+        headers.insert("Referer".to_owned(), serde_json::json!([ref_val]));
+    }
+    let mut obj = serde_json::json!({
+        "ts": row.ts,
+        "status": row.status,
+        "request": {
+            "client_ip": row.ip,
+            "remote_ip": row.ip,
+            "method": "GET",
+            "uri": row.uri,
+            "host": "shop.example.test",
+            "headers": headers
+        }
+    });
+    if let Some(dec) = row.decision {
+        obj.as_object_mut()
+            .expect("json object")
+            .insert("haldir_decision".to_owned(), serde_json::json!(dec));
+    }
+    obj.to_string()
+}
+
+#[test]
+fn test_caddy_extract_plain_and_gzip_strips_pii_and_honors_haldir_decision() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let plain_path = dir.path().join("access.jsonl");
+    let gz_path = dir.path().join("access.jsonl.gz");
+    let out_path = dir.path().join("benign.hds");
+
+    let secret_ip_allow = "198.51.100.42";
+    let secret_ip_bad = "203.0.113.99";
+    let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 Chrome/130.0 Safari/537.36";
+
+    let mut plain_lines = Vec::new();
+    for i in 0..8 {
+        let uri = format!("/product/item-{i}?ref=nav");
+        plain_lines.push(caddy_line(CaddyLine {
+            ts: 1_766_340_000.0 + f64::from(i) * 1.5,
+            ip: secret_ip_allow,
+            uri: &uri,
+            status: 200,
+            decision: Some("allow"),
+            ua,
+            has_cookie: true,
+            referer: Some("https://shop.example.test/shop"),
+        }));
+    }
+    // Filtered records: tarpit, block, agent_trap, 403, 502, probe path.
+    for (i, (dec, status, uri)) in [
+        (Some("tarpit"), 200, "/product/t"),
+        (Some("block"), 403, "/product/b"),
+        (Some("agent_trap"), 200, "/product/a"),
+        (Some("allow"), 403, "/product/forbidden"),
+        (Some("allow"), 502, "/product/err"),
+        (Some("allow"), 200, "/.env"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        plain_lines.push(caddy_line(CaddyLine {
+            ts: 1_766_340_100.0 + i as f64,
+            ip: secret_ip_bad,
+            uri,
+            status,
+            decision: dec,
+            ua,
+            has_cookie: false,
+            referer: None,
+        }));
+    }
+    fs::write(&plain_path, plain_lines.join("\n")).expect("write plain");
+
+    let mut gz_lines = Vec::new();
+    for i in 0..7 {
+        let uri = format!("/blog/post-{i}");
+        gz_lines.push(caddy_line(CaddyLine {
+            ts: 1_766_340_200.0 + f64::from(i) * 2.0,
+            ip: "198.51.100.77",
+            uri: &uri,
+            status: 200,
+            decision: Some("allow"),
+            ua,
+            has_cookie: true,
+            referer: Some("https://shop.example.test/"),
+        }));
+    }
+    let gz_file = File::create(&gz_path).expect("create gz");
+    let mut enc = GzEncoder::new(gz_file, Compression::fast());
+    writeln!(enc, "{}", gz_lines.join("\n")).expect("write gz");
+    enc.finish().expect("finish gz");
+
+    let stats = extract_caddy_logs(
+        &[
+            plain_path.to_string_lossy().into_owned(),
+            gz_path.to_string_lossy().into_owned(),
+        ],
+        &out_path,
+        ExtractOptions {
+            min_events: 6,
+            max_windows: None,
+        },
+    )
+    .expect("extract caddy logs");
+
+    assert!(stats.windows_emitted >= 2, "expected >=2 windows, got {stats:?}");
+    assert!(stats.events_filtered >= 6, "expected filtered events, got {stats:?}");
+
+    let raw_hds = fs::read(&out_path).expect("read raw hds");
+    assert_eq!(&raw_hds[..4], b"HDS1");
+    assert!(
+        !raw_hds.windows(secret_ip_allow.len()).any(|w| w == secret_ip_allow.as_bytes()),
+        "raw allow IP leaked into .hds"
+    );
+    assert!(
+        !raw_hds.windows(secret_ip_bad.len()).any(|w| w == secret_ip_bad.as_bytes()),
+        "raw blocked IP leaked into .hds"
+    );
+    assert!(
+        !raw_hds.windows("198.51.100.77".len()).any(|w| w == b"198.51.100.77"),
+        "raw gz IP leaked into .hds"
+    );
+
+    let samples = read_hds(&out_path).expect("parse hds");
+    assert_eq!(samples.len(), stats.windows_emitted);
+    for s in &samples {
+        assert_eq!(s.label, SentinelClass::Benign);
+        assert!((6..=WINDOW_LEN as u8).contains(&s.len));
+        // Redacted Cookie: "PRESENT" must set full feature index 16 to Q8_ONE (256).
+        assert_eq!(s.events[0][16], Q8_ONE, "Cookie: PRESENT must be recognized");
+    }
+}
+
+#[test]
+fn test_grouped_split_zero_session_leakage() {
+    let samples = generate_sim_windows(123, 240);
+    let (train, val) = split_grouped(&samples, 0.2, 7);
+    assert!(!train.is_empty());
+    assert!(!val.is_empty());
+    assert_eq!(train.len() + val.len(), samples.len());
+    let train_groups: HashSet<u64> = train.iter().map(|s| s.session_group_hash).collect();
+    let val_groups: HashSet<u64> = val.iter().map(|s| s.session_group_hash).collect();
+    assert!(
+        train_groups.is_disjoint(&val_groups),
+        "session leakage detected between train and val"
+    );
+
+    // Also verify .hds round-trip preserves exact bytes and fields.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hds_path = dir.path().join("rt.hds");
+    write_hds(&hds_path, &train).expect("write hds");
+    let loaded = read_hds(&hds_path).expect("read hds");
+    assert_eq!(loaded.len(), train.len());
+    assert_eq!(loaded[0].session_group_hash, train[0].session_group_hash);
+    assert_eq!(loaded[0].label, train[0].label);
+    assert_eq!(loaded[0].len, train[0].len);
+    assert_eq!(loaded[0].events, train[0].events);
+}
+
+#[test]
+fn test_quantize_zero_channel_no_nan() {
+    let zero_row = [0.0_f32; 16];
+    let mut out = [7_i8; 16];
+    let scale = quantize_row_i8(&zero_row, &mut out);
+    assert!(scale.is_finite() && scale == 1.0);
+    assert_eq!(out, [0_i8; 16]);
+
+    let nan_row = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0];
+    let mut out2 = [3_i8; 4];
+    let scale2 = quantize_row_i8(&nan_row, &mut out2);
+    assert!(scale2.is_finite() && scale2 == 1.0);
+    assert_eq!(out2, [0_i8; 4]);
+}
+
+#[test]
+fn test_analytic_backprop_matches_finite_differences() {
+    let mut params = ModelParams::init_seeded(999);
+    let mut events = [[0_i16; EVENT_FEATURES]; WINDOW_LEN];
+    for (t, row) in events.iter_mut().take(6).enumerate() {
+        for (j, cell) in row.iter_mut().enumerate() {
+            *cell = (((t * 17 + j * 13) % 21) as i16 - 10) * 32;
+        }
+    }
+    let mut summary = [0.0_f32; SUMMARY_FEATURES];
+    for (i, slot) in summary.iter_mut().enumerate() {
+        *slot = (i as f32 - 7.5) * 0.08;
+    }
+    let sample = DatasetSample {
+        session_group_hash: 42,
+        label: SentinelClass::Benign,
+        len: 6,
+        events,
+        summary,
+    };
+
+    let mut grads = ModelParams::zeros();
+    let cache = forward_sample(&params, &sample, 0.0, 0);
+    let (_cls_l, _ae_l) = backward_sample(&params, &sample, &cache, 1.0, 0.5, &mut grads);
+
+    // Check sampled parameters across ALL 38 learned tensors (every stage: in_proj, b0..b3, trunk1..3, cls, ae).
+    let eps = 1e-3_f32;
+    let total_tensors = params.tensor_count();
+    assert_eq!(total_tensors, 38);
+    let mut checked = 0usize;
+    for t_idx in 0..total_tensors {
+        let t_len = params.tensor_slice(t_idx).len();
+        let indices = [0usize, t_len / 3, (2 * t_len) / 3, t_len - 1];
+        for &p_idx in &indices {
+            let orig = params.tensor_slice(t_idx)[p_idx];
+            params.tensor_slice_mut(t_idx)[p_idx] = orig + eps;
+            let l_plus = forward_sample_loss(&params, &sample, 1.0, 0.5);
+            params.tensor_slice_mut(t_idx)[p_idx] = orig - eps;
+            let l_minus = forward_sample_loss(&params, &sample, 1.0, 0.5);
+            params.tensor_slice_mut(t_idx)[p_idx] = orig;
+
+            let fd = ((l_plus - l_minus) / (2.0 * f64::from(eps))) as f32;
+            let ana = grads.tensor_slice(t_idx)[p_idx];
+            let tol = 3e-3_f32 + 5e-2_f32 * ana.abs().max(fd.abs());
+            assert!(
+                (ana - fd).abs() <= tol,
+                "grad mismatch tensor={t_idx} idx={p_idx}: ana={ana} fd={fd} diff={} tol={tol}",
+                (ana - fd).abs()
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= 100);
+}
+
+#[test]
+fn test_end_to_end_train_quantize_sign_and_infer_in_sentinel() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (pk_path, sk_path) = keygen_to_dir(dir.path()).expect("keygen");
+    assert_eq!(fs::metadata(&pk_path).expect("pk meta").len(), 1952);
+    let sk_meta = fs::metadata(&sk_path).expect("sk meta");
+    assert_eq!(sk_meta.len(), 4032);
+    #[cfg(unix)]
+    assert_eq!(sk_meta.permissions().mode() & 0o777, 0o600);
+
+    let samples = generate_sim_windows(42, 240);
+    let (train_set, val_set) = split_grouped(&samples, 0.2, 42);
+    let cfg = TrainConfig {
+        epochs: 3,
+        batch_size: 32,
+        lr: 0.004,
+        weight_decay: 0.01,
+        dropout: 0.1,
+        ae_loss_weight: 0.5,
+        seed: 42,
+        threads: 4,
+    };
+    let (params, history) = train_model(&train_set, &cfg).expect("train model");
+    assert_eq!(params.param_count(), EXPECTED_PARAM_COUNT);
+    assert_eq!(history.len(), 3);
+    assert!(
+        history[2].total_loss < history[0].total_loss,
+        "expected loss to decrease: {history:?}"
+    );
+
+    let (quantized, metrics) = calibrate_and_quantize(&params, &val_set);
+    assert!(metrics.tarpit_prob_q16 >= 60_292, "tarpit_prob_q16 fell below 0.92 floor: {}", metrics.tarpit_prob_q16);
+    assert_eq!(metrics.shadow_prob_q16, 49_152);
+    assert!(metrics.shadow_prob_q16 <= metrics.tarpit_prob_q16);
+    assert!(metrics.benign_fpr.is_finite());
+
+    let model_path = dir.path().join("sentinel-v1.hmdl");
+    let hdr = write_signed_hmdl(&quantized, &metrics, &sk_path, &model_path, 6, 4, 1_766_340_000)
+        .expect("write signed hmdl");
+    let verified_cli = verify_hmdl_file(&model_path, &pk_path).expect("verify hmdl");
+    assert_eq!(verified_cli.model_id, hdr.model_id);
+
+    // Load directly into `haldir-sentinel` and execute zero-alloc inference!
+    let verified_rt = load_verified_hmdl(&model_path, &pk_path).expect("sentinel load");
+    let model = SentinelModel::from_verified(&verified_rt).expect("sentinel model");
+    let mut scratch = ScratchBuf::new();
+    for sample in val_set.iter().take(16) {
+        let out = model.infer(&sample.events, usize::from(sample.len), &sample.summary, &mut scratch);
+        assert!(out.probs.iter().all(|p| p.is_finite() && *p >= 0.0 && *p <= 1.0));
+        let sum: f32 = out.probs.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-4, "probs sum {sum}");
+    }
+}

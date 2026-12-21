@@ -1,0 +1,19 @@
+//! Offline pure-Rust trainer, Caddy log calibrator, INT8 quantizer, and `ML-DSA-65` signer
+//! for Haldir Sentinel (`DualHeadDilatedConvMlpV1`).
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+pub mod caddy_extract;
+mod caddy_parse;
+pub mod dataset;
+pub mod error;
+pub mod export;
+pub mod nn_bwd;
+mod nn_bwd_layers;
+pub mod nn_fwd;
+mod nn_fwd_layers;
+pub mod nn_optim;
+pub mod nn_params;
+pub mod nn_train;
+pub mod quantize;
+mod quantize_eval;
+pub mod sim_gen;

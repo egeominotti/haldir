@@ -1,0 +1,276 @@
+//! Streaming zero-PII Caddy JSON log extractor (plain `.log`/`.jsonl`, `.gz`, or `-` stdin).
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader};
+use std::path::Path;
+
+use flate2::read::MultiGzDecoder;
+use haldir_sentinel_proto::arch::WINDOW_LEN;
+use haldir_sentinel_proto::features::{
+    FLAG_PATH_INVALID, Q8_ONE, RawRequestView, extract_static_features,
+};
+use haldir_sentinel_proto::window_ring::RingWindow;
+use haldir_sentinel_proto::wire::{SentinelClass, SentinelEventFrame};
+use serde_json::Value;
+
+use crate::caddy_parse::{
+    collect_headers, hash_session, parse_ts_ms, should_filter_decision_or_status, strip_port,
+};
+use crate::dataset::{DatasetSample, write_hds};
+use crate::error::TrainError;
+
+const MAX_ACTIVE_SESSIONS: usize = 65_536;
+const FULL_WINDOW_EMIT_STRIDE: u64 = 16;
+const PATH_CLASS_SLOT: usize = 7; // static_features[7] -> full idx 9
+const PATH_CLASS_PROBE: i16 = 7 * Q8_ONE;
+
+/// Configuration for [`extract_caddy_logs`].
+#[derive(Debug, Clone, Copy)]
+pub struct ExtractOptions {
+    pub min_events: usize,
+    pub max_windows: Option<usize>,
+}
+
+/// Summary counters returned by [`extract_caddy_logs`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExtractStats {
+    pub lines_read: usize,
+    pub parse_errors: usize,
+    pub events_kept: usize,
+    pub events_filtered: usize,
+    pub windows_emitted: usize,
+}
+
+struct SessionBuf {
+    ring: RingWindow,
+    last_ts_ms: u64,
+    last_emitted_total: u64,
+}
+
+impl SessionBuf {
+    const fn new(ts_ms: u64) -> Self {
+        Self {
+            ring: RingWindow::new(),
+            last_ts_ms: ts_ms,
+            last_emitted_total: 0,
+        }
+    }
+}
+
+fn emit_sample(group_hash: u64, ring: &RingWindow, min_events: usize) -> Option<DatasetSample> {
+    if ring.len() < min_events {
+        return None;
+    }
+    let (events, summary, len) = ring.materialize();
+    if len < min_events || summary.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    Some(DatasetSample {
+        session_group_hash: group_hash,
+        label: SentinelClass::Benign,
+        len: len as u8,
+        events,
+        summary,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_line(
+    line: &str,
+    salt: &[u8; 32],
+    min_events: usize,
+    max_windows: Option<usize>,
+    sessions: &mut HashMap<u64, SessionBuf>,
+    lru: &mut BTreeSet<(u64, u64)>,
+    out: &mut Vec<DatasetSample>,
+    stats: &mut ExtractStats,
+) {
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else {
+        stats.parse_errors += 1;
+        return;
+    };
+    if should_filter_decision_or_status(&obj) {
+        stats.events_filtered += 1;
+        return;
+    }
+    let Some(ts_ms) = obj.get("ts").and_then(parse_ts_ms) else {
+        stats.parse_errors += 1;
+        return;
+    };
+    let Some(Value::Object(req)) = obj.get("request") else {
+        stats.parse_errors += 1;
+        return;
+    };
+    let raw_ip = req
+        .get("client_ip")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| req.get("remote_ip").and_then(Value::as_str))
+        .unwrap_or("");
+    let ip = strip_port(raw_ip);
+    if ip.is_empty() {
+        stats.events_filtered += 1;
+        return;
+    }
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("GET");
+    let uri = req.get("uri").and_then(Value::as_str).unwrap_or("/");
+    let (path, query) = match uri.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (uri, None),
+    };
+    let host = req.get("host").and_then(Value::as_str);
+    let hdr_pairs = req
+        .get("headers")
+        .and_then(Value::as_object)
+        .map(collect_headers)
+        .unwrap_or_default();
+    let hdr_refs: Vec<(&str, &str)> = hdr_pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let ua = hdr_refs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+        .map(|(_, v)| v.trim())
+        .unwrap_or("");
+
+    let extracted = extract_static_features(&RawRequestView {
+        method,
+        path,
+        query,
+        host,
+        allowed_origin: host,
+        headers: &hdr_refs,
+    });
+    if extracted.static_features[PATH_CLASS_SLOT] == PATH_CLASS_PROBE
+        || (extracted.canonical_flags & FLAG_PATH_INVALID) != 0
+    {
+        stats.events_filtered += 1;
+        return;
+    }
+
+    let group_hash = hash_session(salt, ip, ua);
+    if !sessions.contains_key(&group_hash)
+        && sessions.len() >= MAX_ACTIVE_SESSIONS
+        && let Some(&(ev_ts, ev_hash)) = lru.iter().next()
+    {
+        lru.remove(&(ev_ts, ev_hash));
+        if let Some(evicted) = sessions.remove(&ev_hash)
+            && evicted.ring.total_events() > evicted.last_emitted_total
+            && max_windows.is_none_or(|cap| out.len() < cap)
+            && let Some(sample) = emit_sample(ev_hash, &evicted.ring, min_events)
+        {
+            out.push(sample);
+        }
+    }
+
+    let entry = sessions
+        .entry(group_hash)
+        .or_insert_with(|| SessionBuf::new(ts_ms));
+    lru.remove(&(entry.last_ts_ms, group_hash));
+    entry.last_ts_ms = ts_ms;
+    lru.insert((ts_ms, group_hash));
+
+    entry.ring.push(&SentinelEventFrame {
+        ts_ms,
+        actor_ip: [0u8; 16],
+        session_fp: [0u8; 16],
+        path_hash: extracted.path_hash,
+        ua_hash: extracted.ua_hash,
+        static_features: extracted.static_features,
+        flags: extracted.canonical_flags,
+    });
+    stats.events_kept += 1;
+
+    let total = entry.ring.total_events();
+    if total >= WINDOW_LEN as u64
+        && (total - entry.last_emitted_total) >= FULL_WINDOW_EMIT_STRIDE
+        && max_windows.is_none_or(|cap| out.len() < cap)
+        && let Some(sample) = emit_sample(group_hash, &entry.ring, min_events)
+    {
+        entry.last_emitted_total = total;
+        out.push(sample);
+    }
+}
+
+fn stream_reader<R: BufRead>(
+    mut reader: R,
+    salt: &[u8; 32],
+    opts: ExtractOptions,
+    sessions: &mut HashMap<u64, SessionBuf>,
+    lru: &mut BTreeSet<(u64, u64)>,
+    out: &mut Vec<DatasetSample>,
+    stats: &mut ExtractStats,
+) -> Result<(), TrainError> {
+    let mut line = String::new();
+    loop {
+        if opts.max_windows.is_some_and(|cap| out.len() >= cap) {
+            break;
+        }
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        stats.lines_read += 1;
+        process_line(trimmed, salt, opts.min_events, opts.max_windows, sessions, lru, out, stats);
+    }
+    Ok(())
+}
+
+/// Streams plain, `.gz`, or `-` (stdin) Caddy JSON logs into a zero-PII `HDS1` dataset.
+pub fn extract_caddy_logs(
+    inputs: &[String],
+    out_path: &Path,
+    opts: ExtractOptions,
+) -> Result<ExtractStats, TrainError> {
+    if inputs.is_empty() {
+        return Err(TrainError::InvalidArg("at least one --log input is required".to_owned()));
+    }
+    let opts = ExtractOptions {
+        min_events: opts.min_events.clamp(4, WINDOW_LEN),
+        ..opts
+    };
+    let mut salt = [0u8; 32];
+    getrandom::fill(&mut salt).map_err(|e| TrainError::Rng(e.to_string()))?;
+
+    let mut sessions: HashMap<u64, SessionBuf> = HashMap::new();
+    let mut lru: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let mut samples: Vec<DatasetSample> = Vec::new();
+    let mut stats = ExtractStats::default();
+
+    for src in inputs {
+        if src == "-" {
+            let stdin = io::stdin();
+            stream_reader(stdin.lock(), &salt, opts, &mut sessions, &mut lru, &mut samples, &mut stats)?;
+        } else if src.ends_with(".gz") {
+            let file = File::open(src)?;
+            let dec = MultiGzDecoder::new(BufReader::new(file));
+            stream_reader(BufReader::new(dec), &salt, opts, &mut sessions, &mut lru, &mut samples, &mut stats)?;
+        } else {
+            let file = File::open(src)?;
+            stream_reader(BufReader::new(file), &salt, opts, &mut sessions, &mut lru, &mut samples, &mut stats)?;
+        }
+    }
+
+    for (_, group_hash) in lru {
+        if opts.max_windows.is_some_and(|cap| samples.len() >= cap) {
+            break;
+        }
+        if let Some(buf) = sessions.remove(&group_hash)
+            && buf.ring.total_events() > buf.last_emitted_total
+            && let Some(sample) = emit_sample(group_hash, &buf.ring, opts.min_events)
+        {
+            samples.push(sample);
+        }
+    }
+
+    stats.windows_emitted = samples.len();
+    write_hds(out_path, &samples)?;
+    Ok(stats)
+}
