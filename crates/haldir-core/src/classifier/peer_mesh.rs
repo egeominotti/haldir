@@ -230,21 +230,34 @@ mod kani_proofs {
     /// admission safety: revoked peers, self-loops, expired bans, node-local actions, and
     /// allowlisted targets are NEVER admitted.
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(34)]
     fn verify_peer_revocation_and_anti_entropy_safety() {
+        const LO: &[u8; 16] = b"0123456789abcdef";
+        const HI: &[u8; 16] = b"0123456789ABCDEF";
         let (b0, b1): (u8, u8) = (kani::any(), kani::any());
         kani::assume(b0 != 0);
-        assert!(is_peer_cert_serial_revoked(&format!("{b0:02x}{b1:02x}"), &[format!("00:{b0:02X}:{b1:02X}")]));
+        let lower_buf = [
+            LO[usize::from(b0 >> 4)], LO[usize::from(b0 & 0x0f)],
+            LO[usize::from(b1 >> 4)], LO[usize::from(b1 & 0x0f)],
+        ];
+        let upper_buf = [
+            b'0', b'0', b':',
+            HI[usize::from(b0 >> 4)], HI[usize::from(b0 & 0x0f)], b':',
+            HI[usize::from(b1 >> 4)], HI[usize::from(b1 & 0x0f)],
+        ];
+        let Ok(hex_lower) = std::str::from_utf8(&lower_buf) else { return };
+        let Ok(hex_upper) = std::str::from_utf8(&upper_buf) else { return };
+        assert!(is_peer_cert_serial_revoked(hex_lower, &[hex_upper.to_owned()]));
         assert!(normalize_cert_serial_hex("not-hex!").is_none());
 
         let revoked_nodes = vec!["DEADbeef01234567".to_owned()];
         assert!(is_peer_node_revoked("deadbeef01234567", &revoked_nodes));
         let Ok(allow_v4) = Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 0), 8) else { return };
         let allowlist = [IpNet::V4(allow_v4)];
-        let idem = "ab".repeat(32);
+        const IDEM: &str = "abababababababababababababababababababababababababababababababab";
         let mk = |origin: &str, action: EnforcementAction, ttl_secs: u64| PeerSyncEnvelope {
             version: PEER_SYNC_VERSION, origin_node_id: origin.to_owned(),
-            idempotency_key_hex: idem.clone(), action, created_at_ms: 1_000, ttl_secs,
+            idempotency_key_hex: IDEM.to_owned(), action, created_at_ms: 1_000, ttl_secs,
         };
         let pub_drop = EnforcementAction::DropIp { ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)), ttl_secs: 600 };
         assert!(filter_snapshot_envelope(&mk("deadbeef01234567", pub_drop.clone(), 600), "selfnode00000001", &revoked_nodes, &allowlist, 3600, 2_000).is_none());
