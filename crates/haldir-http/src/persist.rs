@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use haldir_core::{
     ActorKey, ActorState, AuditRecord, CanaryId, CanaryKind, CanaryMatch, CanaryTripRecord,
     CoreEffect, EnforcementAction, EnforcementCommand, Observation, VirtualTimestamp, canonical_ip,
-    evaluate,
+    evaluate, ipv6_prefix_cidr_for_ip,
 };
 use haldir_storage::StorageError;
 use sha2::{Digest, Sha256};
@@ -246,32 +246,37 @@ fn maybe_escalate_nat_sessions(
     canary_id: Option<CanaryId>, cmds: &mut Vec<EnforcementCommand>, now_ms: u64,
 ) {
     let threshold = policy.classifier.nat_escalation_sessions as usize;
-    if !policy.nat_safe_inline_blocking || threshold == 0 || policy.shadow_mode {
-        return;
-    }
+    if !policy.nat_safe_inline_blocking || threshold == 0 || policy.shadow_mode { return; }
     let ActorKey::Session { ip, .. } = actor_key else { return };
     let canon_ip = canonical_ip(*ip);
-    if policy.is_allowlisted(canon_ip) || state.ban_table.has_active_ip_rule(canon_ip, now_ms) {
-        return;
-    }
+    if policy.is_allowlisted(canon_ip) { return; }
     let Some(src_cmd) = cmds.iter().find(|c| {
         matches!(c.action, EnforcementAction::TarpitIp { actor: ActorKey::Session { .. }, .. })
     }) else { return };
-    let active_sessions = state.ban_table.active_session_count_for_ip(canon_ip, now_ms);
-    if active_sessions < threshold {
-        return;
-    }
     let ttl_secs = src_cmd.ttl_secs.max(1);
     let epoch_window = now_ms / ttl_secs.saturating_mul(1_000).max(60_000);
-    let escalated = EnforcementCommand::new(
-        EnforcementAction::TarpitIp { actor: ActorKey::Ip(canon_ip), ttl_secs },
-        canary_id, epoch_window, now_ms, ttl_secs,
-    );
+    let (action, active_sessions, target_label) =
+        if let Some(cidr) = ipv6_prefix_cidr_for_ip(canon_ip, policy.enforce.ipv6_prefix_ban_len) {
+            if policy.allowlist_cidrs.iter().any(|a| a.contains(&cidr))
+                || state.ban_table.has_active_cidr_rule(cidr, now_ms)
+            {
+                return;
+            }
+            let cnt = state.ban_table.active_session_count_for_cidr(cidr, now_ms);
+            if cnt < threshold { return; }
+            (EnforcementAction::TarpitCidr { cidr, ttl_secs }, cnt, cidr.to_string())
+        } else {
+            if state.ban_table.has_active_ip_rule(canon_ip, now_ms) { return; }
+            let cnt = state.ban_table.active_session_count_for_ip(canon_ip, now_ms);
+            if cnt < threshold { return; }
+            (EnforcementAction::TarpitIp { actor: ActorKey::Ip(canon_ip), ttl_secs }, cnt, canon_ip.to_string())
+        };
+    let escalated = EnforcementCommand::new(action, canary_id, epoch_window, now_ms, ttl_secs);
     state.ban_table.apply(&escalated, now_ms);
     cmds.push(escalated);
     metrics::counter!("haldir_nat_session_escalations_total").increment(1);
     tracing::warn!(
-        target: "haldir::audit", client_ip = %canon_ip, active_sessions, threshold, ttl_secs,
-        "escalated rotating NAT sessions to IP-level tarpit"
+        target: "haldir::audit", client_ip = %canon_ip, escalation_target = %target_label,
+        active_sessions, threshold, ttl_secs, "escalated rotating NAT sessions to IP/CIDR tarpit"
     );
 }

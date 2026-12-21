@@ -149,6 +149,7 @@ fn format_ban_row(cmd: &EnforcementCommand, now_ms: u64) -> BanRow {
     let (action, target) = match &cmd.action {
         EnforcementAction::DropIp { ip, .. } => ("drop_ip", ip.to_string()),
         EnforcementAction::DropCidr { cidr, .. } => ("drop_cidr", cidr.trunc().to_string()),
+        EnforcementAction::TarpitCidr { cidr, .. } => ("tarpit_cidr", cidr.trunc().to_string()),
         EnforcementAction::TarpitIp { actor, .. } => ("tarpit_ip", format_actor(actor)),
         EnforcementAction::RevokeCredential { canary_id, .. } => {
             ("revoke_cred", format!("canary:{}", short_hex(&canary_id.0)))

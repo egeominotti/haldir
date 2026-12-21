@@ -100,7 +100,8 @@ impl Enforcer for AuditOnlyEnforcer {
                     let ip = canonical_ip(*ip);
                     (Some(ip), None, ip.to_string())
                 }
-                EnforcementAction::DropCidr { cidr, .. } => {
+                EnforcementAction::DropCidr { cidr, .. }
+                | EnforcementAction::TarpitCidr { cidr, .. } => {
                     let canon = ban_table::canonicalize_net(*cidr).trunc();
                     (None, None, canon.to_string())
                 }

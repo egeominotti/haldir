@@ -25,7 +25,7 @@ Haldir classifies actors by verifiable canary interaction rather than fragile be
 | Exploit Probes & WAF Hits | Sends a payload recognized by opt-in `http.exploit_traps` or the opt-in [Zero-Rule WAF](../zero-rule-waf/) (`[waf]`) | Served a canary-seeded decoy or routed silently into the cognitive maze (`mode = "tarpit"`) |
 
 - **Allowlist precedence:** `allowlist_cidrs` (IPv4-mapped IPv6 normalized) always wins before tarpit, drop, or XDP enforcement.
-- **NAT-safe sessions:** `nat_safe_inline_blocking = true` keys inline/forward-auth bans on `ActorKey::Session` (IP + method-invariant header/UA/JA4 fingerprint) instead of L3 IP drops.
+- **NAT-safe sessions & automatic `Session -> IP / IPv6 /64` escalation:** `nat_safe_inline_blocking = true` keys inline/forward-auth bans on `ActorKey::Session` (IP + method-invariant header/UA/JA4 fingerprint) so innocent users behind shared CGNAT experience zero collateral impact. Once a rotating attacker accumulates `>= classifier.nat_escalation_sessions` (default `3`, `0` disables) distinct active tripped sessions — either rotating UAs on the same IP or rotating IPv6 privacy addresses inside the same prefix when `enforce.ipv6_prefix_ban_len = 64` is set — Haldir automatically escalates to a durable IP-level `TarpitIp` or `/64` `TarpitCidr` (preserved across restarts and reversible via `haldir unban <ip|cidr>`).
 - **Null-byte guard:** Requests containing `%00` (`CanonicalError::NullByte`) fail fast with `400 Bad Request` before upstream forwarding.
 
 <span id="zero-llm-maze" style={{ display: 'block', scrollMarginTop: '5rem' }} />
@@ -53,7 +53,7 @@ tarpit_permits = 256
 tarpit_max_body_bytes = 32768
 ```
 
-- **Auto-Camouflage Maze (`auto_camouflage = true`):** runs a non-blocking startup and `SIGHUP` probe (`3s` timeout, `128 KiB` cap, `Policy::none()` anti-SSRF no-redirect guard, strictly same-origin stylesheets only) to clone the protected site's `<title>`, `lang`, `<body>` class, stylesheets, URL prefixes, and `Server` header. Unreachable or non-HTML targets fail open to `maze_template`.
+- **Auto-Camouflage Maze (`auto_camouflage = true`):** runs a non-blocking startup and `SIGHUP` probe (`3s` timeout, `128 KiB` cap, `Policy::none()` anti-SSRF no-redirect guard, strictly same-origin stylesheets only) with bounded cold-boot retry backoff (`[2s, 8s, 20s, 30s]`, up to 5 attempts if upstream is still warming up after an OS reboot) to clone the protected site's `<title>`, `lang`, `<body>` class, stylesheets, URL prefixes, and `Server` header. Unreachable or non-HTML targets fail open to `maze_template`.
 
 <span id="discovery-bait" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 

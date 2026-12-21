@@ -6,8 +6,9 @@ use crate::actor::ActorKey;
 use crate::policy::{BlockedAiSink, DeploymentMode, HaldirConfig};
 
 use super::helpers::{
-    activate_epoch, default_non_blocked_response, escalate_monitoring, is_actor_allowlisted,
-    non_blocked_probe_response, scanner_drop_allowed,
+    activate_epoch, default_non_blocked_response, drop_action_for_ip, escalate_monitoring,
+    ipv6_prefix_cidr_for_ip, is_actor_allowlisted, non_blocked_probe_response,
+    scanner_drop_allowed, tarpit_action_for_actor,
 };
 use super::{ActorClass, ActorState, ContainmentState, CoreEffect, VirtualTimestamp};
 
@@ -226,5 +227,54 @@ fn verify_allowlist_and_zero_fp_invariants() {
     assert!(ttl_secs <= policy.classifier.max_ttl_secs);
     if was_active {
         assert!(state.expires_at_ms >= prev_expiry);
+    }
+}
+
+/// Proves IPv6 prefix escalation (`ipv6_prefix_ban_len`) preserves NAT-safe session scoping,
+/// never turns IPv4 or IPv4-mapped IPv6 into `/64` CIDRs, and always produces a truncated CIDR
+/// containing the triggering native IPv6 address.
+#[kani::proof]
+#[kani::unwind(4)]
+fn verify_ipv6_prefix_tarpit_and_drop_cidr_invariants() {
+    let Ok(allow_net) = Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 0), 8) else {
+        return;
+    };
+    let mut policy = symbolic_inline_policy(allow_net);
+    let prefix_len: u8 = kani::any();
+    policy.enforce.ipv6_prefix_ban_len = Some(prefix_len);
+
+    // 1. IPv4 and IPv4-mapped IPv6 never escalate to IPv6 CIDR.
+    let v4 = Ipv4Addr::new(kani::any(), kani::any(), kani::any(), kani::any());
+    let mapped = IpAddr::V6(v4.to_ipv6_mapped());
+    assert!(ipv6_prefix_cidr_for_ip(IpAddr::V4(v4), Some(prefix_len)).is_none());
+    assert!(ipv6_prefix_cidr_for_ip(mapped, Some(prefix_len)).is_none());
+    assert!(matches!(
+        tarpit_action_for_actor(&ActorKey::Ip(mapped), 60, &policy),
+        crate::EnforcementAction::TarpitIp { .. }
+    ));
+
+    // 2. Native non-mapped IPv6 ActorKey::Session stays Session-scoped (NAT-safe).
+    let v6 = IpAddr::V6(Ipv6Addr::new(
+        0x2001, 0x0db8, kani::any(), kani::any(), kani::any(), kani::any(), kani::any(), kani::any(),
+    ));
+    let sess = ActorKey::Session { ip: v6, fingerprint: [0x11; 16] };
+    assert!(matches!(
+        tarpit_action_for_actor(&sess, 60, &policy),
+        crate::EnforcementAction::TarpitIp { actor: ActorKey::Session { .. }, .. }
+    ));
+
+    // 3. Valid prefix_len in 16..128 produces a truncated CIDR containing the native IPv6 address.
+    if (16..128).contains(&prefix_len) {
+        let act = tarpit_action_for_actor(&ActorKey::Ip(v6), 60, &policy);
+        assert!(matches!(
+            act,
+            crate::EnforcementAction::TarpitCidr { cidr, ttl_secs: 60 }
+                if cidr == cidr.trunc() && cidr.contains(&v6)
+        ));
+        assert!(matches!(
+            drop_action_for_ip(v6, 60, &policy),
+            crate::EnforcementAction::DropCidr { cidr, ttl_secs: 60 }
+                if cidr == cidr.trunc() && cidr.contains(&v6)
+        ));
     }
 }

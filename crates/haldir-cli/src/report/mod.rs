@@ -249,7 +249,9 @@ fn canonical_actor(actor: &ActorKey) -> ActorKey {
 fn enforcement_matches_actor(cmd: &EnforcementCommand, actor: &ActorKey, canaries: &HashSet<CanaryId>) -> bool {
     match &cmd.action {
         EnforcementAction::DropIp { ip, .. } => actor.ip() == Some(canonical_ip(*ip)),
-        EnforcementAction::DropCidr { cidr, .. } => actor.ip().is_some_and(|ip| cidr.contains(&canonical_ip(ip))),
+        EnforcementAction::DropCidr { cidr, .. } | EnforcementAction::TarpitCidr { cidr, .. } => {
+            actor.ip().is_some_and(|ip| cidr.contains(&canonical_ip(ip)))
+        }
         EnforcementAction::TarpitIp { actor: t, .. } => { let t = canonical_actor(t); t == *actor || matches!(t, ActorKey::Ip(ip) if actor.ip() == Some(ip)) }
         EnforcementAction::RevokeCredential { canary_id, .. } => canaries.contains(canary_id),
         EnforcementAction::IsolateWorkload { namespace, pod, .. } => matches!(actor, ActorKey::Workload { namespace: ns, pod: p, .. } if ns == namespace && p == pod),
@@ -260,7 +262,9 @@ fn enforcement_matches_actor(cmd: &EnforcementCommand, actor: &ActorKey, canarie
 fn enforcement_matches_filter(cmd: &EnforcementCommand, needle: &str, matched: &HashSet<CanaryId>) -> bool {
     match &cmd.action {
         EnforcementAction::DropIp { ip, .. } => canonical_ip(*ip).to_string().to_ascii_lowercase().contains(needle),
-        EnforcementAction::DropCidr { cidr, .. } => cidr.trunc().to_string().to_ascii_lowercase().contains(needle),
+        EnforcementAction::DropCidr { cidr, .. } | EnforcementAction::TarpitCidr { cidr, .. } => {
+            cidr.trunc().to_string().to_ascii_lowercase().contains(needle)
+        }
         EnforcementAction::TarpitIp { actor, .. } => format_actor(actor).to_ascii_lowercase().contains(needle),
         EnforcementAction::RevokeCredential { canary_id, .. } => matched.contains(canary_id) || encode_hex(&canary_id.0).contains(needle),
         EnforcementAction::IsolateWorkload { namespace, pod, .. } => format!("pod:{namespace}/{pod}").to_ascii_lowercase().contains(needle),

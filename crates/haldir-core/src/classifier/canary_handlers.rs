@@ -7,6 +7,7 @@ use super::cadence::record_arrival;
 use super::helpers::{
     activate_epoch, active_epoch_response, audit_epoch_window, build_audit, decision_label,
     default_non_blocked_response, drop_action_for_ip, is_ai_tarpit_sink, is_credential_canary,
+    tarpit_action_for_actor,
 };
 use super::kernel_handlers::isolate_workload_action;
 use super::{ActorClass, ActorState, ContainmentState, CoreEffect, VirtualTimestamp};
@@ -84,10 +85,7 @@ pub(super) fn handle_canary_trip(
         } else {
             tarpit_ttl_secs
         };
-        let action = EnforcementAction::TarpitIp {
-            actor: state.key.clone(),
-            ttl_secs,
-        };
+        let action = tarpit_action_for_actor(&state.key, ttl_secs, policy);
         effects.push(CoreEffect::EnqueueEnforcement(EnforcementCommand::new(
             action.clone(),
             Some(canary.canary_id),
@@ -189,18 +187,12 @@ pub(super) fn handle_canary_trip(
 
     let (action, response) = if is_ai_tarpit_sink(state, policy) {
         (
-            EnforcementAction::TarpitIp {
-                actor: state.key.clone(),
-                ttl_secs,
-            },
+            tarpit_action_for_actor(&state.key, ttl_secs, policy),
             CoreEffect::ServeTarpit,
         )
     } else if nat_safe_inline {
         (
-            EnforcementAction::TarpitIp {
-                actor: state.key.clone(),
-                ttl_secs,
-            },
+            tarpit_action_for_actor(&state.key, ttl_secs, policy),
             CoreEffect::DenyBlocked,
         )
     } else if let Some(ip) = state.key.ip() {

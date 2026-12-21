@@ -5,6 +5,22 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.16] - 2026-12-21
+
+### Added
+
+- **End-to-End IPv6 `/64` Prefix Escalation for Tarpit & NAT (`EnforcementAction::TarpitCidr`)**:
+  - Added `EnforcementAction::TarpitCidr { cidr, ttl_secs }` (discriminant `7`, canonical truncated CIDR idempotency hashing) across `haldir-core`, `haldir-enforce`, `haldir-storage`, `haldir-http`, `haldir-cli`, and `haldir-sim`.
+  - Extended `enforce.ipv6_prefix_ban_len` (e.g. `64`) beyond `DropIp -> DropCidr` to cover BOTH direct IPv6 tarpits (`tarpit_action_for_actor`) AND NAT-safe session escalation (`maybe_escalate_nat_sessions` + boot-time `BanTable::escalate_rehydrated_nat_sessions_with_ipv6_prefix`), closing IPv6 privacy-address rotation within the same `/64` prefix while keeping 1–2 sessions NAT-isolated, preserving strict `allowlist_cidrs` precedence (`InvAllowlistProtected`), and never emitting L3 firewall or XDP drops (`plan_xdp_update` maps `TarpitCidr` to `ACTION_PASS_TO_TARPIT`; deterministic LPM longest-prefix matching in `BanTable`; cleanly reversible via `haldir unban <cidr>`).
+  - Updated `formal/tla/HaldirSafety.tla` (`EscalateTarpitCidr`, `XdpCidrMapValues`, 224.6M states verified via `everystate`), `crates/haldir-sim/examples/export_tla_trace.rs` (`HaldirSafetyTrace` 37/37 refinement states), and added the **16th Kani CBMC proof** (`verify_ipv6_prefix_tarpit_and_drop_cidr_invariants`).
+- **Non-Root Service Config Permission Diagnostics in `haldir doctor` (`haldir-cli`)**:
+  - Added zero-`unsafe` POSIX service-user readability checks (`crates/haldir-cli/src/doctor_perms.rs`): resolves `User=` from `haldir.service` (or non-root SQLite DB ownership mismatch) via `/etc/passwd` + `/etc/group` (including supplementary groups), checks both parent directory traversal (`+x`) and file readability (`+r`) for `haldir.toml` and TLS PEM files, fails `svc_perms` with an exact remediation command (`chown root:<user> ... && chmod 0640 ...`) when `0600 root:root` would break `SIGHUP` reload with `EACCES`, and warns on symlink or world-writable (`0666`) configs.
+
+### Changed
+
+- **System-of-Record Documentation & Docs-Site Sync (`v0.2.7` → `v0.2.16`)**:
+  - Updated `docs/PLANS.md`, `feature_list.json`, `docs/QUALITY_SCORE.md`, `docs/design-docs/index.md`, `README.md`, `claude-progress.md`, and `docs-site/` to reflect all milestones shipped from `v0.2.7` through `v0.2.16` (V3 restart persistence, static-asset zero-FP rate guard, NAT `Session -> IP/CIDR` escalation, WP/env recon traps, inline Response DLP + 13th fuzz target, Tetragon Anti-RCE `emit-rce-policy`, `haldir sandbox` W^X confinement, Linux 6.12 XDP & expired outbox re-arming fixes, 14-domain Proxmox E2E framework, auto-camouflage boot retry, `TarpitCidr` + 16th Kani proof, and `haldir doctor` service-user permission checks).
+
 ## [0.2.15] - 2026-12-21
 
 ### Fixed

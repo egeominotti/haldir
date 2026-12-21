@@ -11,6 +11,7 @@ pub mod check_cmd;
 pub mod cli;
 mod cli_args;
 pub mod doctor_cmd;
+mod doctor_perms;
 pub mod error;
 pub mod init;
 pub mod metrics_persist;

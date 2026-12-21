@@ -31,9 +31,11 @@ The single `haldir` binary handles initialization, daemon execution, validation,
 | `haldir unban` / `haldir bans unban` | `<ip-or-cidr>`, `--config <path>`, `--json` | Unban an IP or CIDR prefix immediately in SQLite WAL and the live daemon `BanTable` |
 | `haldir bans dead-letters` | `--config <path>`, `--limit 50`, `--json` | Inspect outbox rows that exhausted retries and entered `dead_letter` |
 | `haldir bans requeue-dead-letters` | `--config <path>` | Requeue all `dead_letter` outbox rows back to `pending` for immediate retry |
-| `haldir check` | `--config <path>`, `--method GET`, `--uri <uri>`, `--header "K: V"`, `--body <str>`, `--ip <ip>`, `--json` | Offline dry-run tester for allowlist, canonicalizer, canaries, exploit traps, and Zero-Rule WAF |
+| `haldir check` | `--config <path>`, `--method GET`, `--uri <uri>`, `--header "K: V"`, `--body <str>`, `--response-body <str>`, `--ip <ip>`, `--json` | Offline dry-run tester for allowlist, canonicalizer, canaries, exploit traps, Zero-Rule WAF, and inline Response DLP |
+| `haldir tetragon emit-rce-policy` | `--mode detect\|enforce`, `--backend-binary <path>`, `--app-dir <path>`, `--deny-egress`, `--output <path>` | Generate backend-agnostic Cilium Tetragon `v1alpha1` anti-0-day RCE/fileless/privesc `TracingPolicy` YAML |
+| `haldir sandbox` | `--ro <path>`, `--rw <path>`, `--exec-dir <path>`, `--strict`, `--dry-run`, `--json`, `-- <CMD> [ARGS...]` | Launch any backend process (`php-fpm`, `node`, `python`, `java`, `go`, `ruby`) inside pure-Rust Linux Landlock `ABI::V5` W^X + `NO_NEW_PRIVS` confinement |
 | `haldir update` | `--version latest`, `--check`, `--rollback`, `--offline-dir <dir>`, `--libc auto\|musl\|glibc`, `--restart-systemd`, `--dry-run`, `--force`, `--json` | Self-update from SHA-256 verified GitHub Releases with flat tar guard and atomic `.prev` rollback |
-| `haldir doctor` | `--config <path>`, `--json` | Preflight diagnostics: config, TLS PEM readability, `0600`/symlink key & DB audit, Landlock/BPF kernel, and live daemon probe |
+| `haldir doctor` | `--config <path>`, `--json` | Preflight diagnostics: config, non-root service user config/TLS permissions (`svc_perms`), TLS PEM readability, `0600`/symlink key & DB audit, Landlock LSM & BPF kernel check, and live daemon probe |
 | `haldir status` | `--config <path>`, `--json` | Concise one-shot summary of daemon health, Landlock, active bans, outbox, and XDP/H3/WS/LLM telemetry |
 | `haldir reload` | `--config <path>`, `--pid <pid>`, `--json` | Pre-validate `haldir.toml` and send zero-downtime `SIGHUP` to the running daemon |
 | `haldir test-alert` | `--config <path>` | Send a synthetic connectivity test to the configured Slack/Discord/OCSF webhook |
@@ -78,11 +80,17 @@ haldir unban 2001:db8:abcd::/64 --config /etc/haldir/haldir.toml
 haldir bans dead-letters --config /etc/haldir/haldir.toml --limit 50
 haldir bans requeue-dead-letters --config /etc/haldir/haldir.toml
 
-# Offline dry-run check against allowlists, canonicalizer, canaries, exploit traps, and Zero-Rule WAF
+# Offline dry-run check against allowlists, canonicalizer, canaries, exploit traps, Zero-Rule WAF, and Response DLP
 haldir check --config /etc/haldir/haldir.toml --uri "/%252e%252e/.env"
 haldir check --config /etc/haldir/haldir.toml --uri "/render?q={{7*7}}"
 haldir check --config /etc/haldir/haldir.toml --method POST --uri "/api/login" \
   --header "Content-Type: application/json" --body '{"password":{"$ne":null}}'
+haldir check --config /etc/haldir/haldir.toml --uri "/download" \
+  --response-body "root:x:0:0:root:/root:/bin/bash"
+
+# Emit Cilium Tetragon anti-0-day RCE/privesc TracingPolicy & confine backend with Landlock W^X
+haldir tetragon emit-rce-policy --mode detect --output /etc/tetragon/tetragon.tp.d/60-haldir-anti-rce.yaml
+haldir sandbox --ro /var/www/html --rw /var/www/html/wp-content/uploads --rw /tmp -- /usr/sbin/php-fpm8.4 -F
 
 # Test configured Slack, Discord, or OCSF alert sink (supports *_env and alert_auth_header_env)
 haldir test-alert --config /etc/haldir/haldir.toml
@@ -118,7 +126,7 @@ grpc_endpoint = "unix:///var/run/tetragon/tetragon.sock"
 
 Monitor live decisions, active bans, trap counters, and maze hops in a **mouse + keyboard** `ratatui` terminal UI: white and gray, with green, yellow, and red reserved for operational status.
 
-Four tabs: **`1 Overview`** (newest-first live event stream, `TRAPS HIT` KPI card with `z-waf`/`decoy`/`api`/`ssh` counters, plus live **`CAMPAIGNS:`** coordinated kill-chain alert banner whenever multi-layer or cross-IP campaigns are detected), **`2 Active Bans`** (live in-memory RAM sync via `GET /_haldir/admin/bans` with `[LIVE RAM]` badge, CIDR bans, and SQLite WAL fallback), **`3 Traps & Canaries`** (11 trap surfaces including `Zero-Rule WAF` `SQLi`/`XSS`/`Shell`/`XXE`/`SSTI`/`NoSQLi`/`Proto`/`Rate`, `Internal APIs`, `Decoy TCP` `Redis`/`MySQL`/`ES`/`PG`, `XDP drop/pass (v4/v6)`, `H3 / WS / LLM (H/S)`, `SSH Lateral / Campaigns`, `Kernel Sandbox` `Landlock: ENFORCED`, Cilium Tetragon counters, per-signature SIMD exploit traps, and Enforcer OK/Err breakdown), and **`4 Live Maze`**. `haldir top --once` also outputs `DECEPTION`, `PROTO/XDP`, and `SANDBOX/KC` summary rows.
+Four tabs: **`1 Overview`** (newest-first live event stream, `TRAPS HIT` KPI card with `z-waf`/`dlp`/`decoy`/`api`/`ssh` counters persisted across restarts via SQLite Schema V3 `runtime_counters`, plus live **`CAMPAIGNS:`** coordinated kill-chain alert banner whenever multi-layer or cross-IP campaigns are detected), **`2 Active Bans`** (live in-memory RAM sync via `GET /_haldir/admin/bans` with `[LIVE RAM]` badge, IP/session/`DropCidr`/`TarpitCidr` bans, and SQLite WAL fallback retaining both `pending` and `delivered` unexpired bans), **`3 Traps & Canaries`** (11 trap surfaces including `Zero-Rule WAF` `SQLi`/`XSS`/`Shell`/`XXE`/`SSTI`/`NoSQLi`/`Proto`/`Rate`/`DLP`, `Internal APIs`, `Decoy TCP` `Redis`/`MySQL`/`ES`/`PG`, `XDP drop/pass (v4/v6)`, `H3 / WS / LLM (H/S)`, `SSH Lateral / Campaigns`, `Kernel Sandbox` `Landlock: ENFORCED`, Cilium Tetragon counters, per-signature SIMD exploit traps, and Enforcer OK/Err breakdown), and **`4 Live Maze`**. `haldir top --once` also outputs `DECEPTION`, `PROTO/XDP`, and `SANDBOX/KC` summary rows.
 
 - **Mouse support:** click tabs, single-click rows, double-click or right-click any row to open the Forensic Kill-Chain Inspector, mouse-wheel scroll, click modal buttons or outside modals to dismiss, and click footer shortcuts directly.
 

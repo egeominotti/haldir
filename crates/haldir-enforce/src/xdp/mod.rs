@@ -132,8 +132,18 @@ pub fn plan_xdp_update(
     allowlist: &[IpNet],
     now_ns: u64,
 ) -> Option<XdpMapUpdate> {
-    if let EnforcementAction::DropCidr { cidr, ttl_secs } = &cmd.action {
-        return plan_xdp_cidr_update(*cidr, *ttl_secs, cmd.ttl_secs, allowlist, now_ns);
+    match &cmd.action {
+        EnforcementAction::DropCidr { cidr, ttl_secs } => {
+            return plan_xdp_cidr_update(
+                *cidr, *ttl_secs, cmd.ttl_secs, ACTION_DROP, allowlist, now_ns,
+            );
+        }
+        EnforcementAction::TarpitCidr { cidr, ttl_secs } => {
+            return plan_xdp_cidr_update(
+                *cidr, *ttl_secs, cmd.ttl_secs, ACTION_PASS_TO_TARPIT, allowlist, now_ns,
+            );
+        }
+        _ => {}
     }
 
     let (ip, action_ttl, action_code) = match &cmd.action {
@@ -145,6 +155,7 @@ pub fn plan_xdp_update(
             (canonical_ip(ip), *ttl_secs, ACTION_PASS_TO_TARPIT)
         }
         EnforcementAction::DropCidr { .. }
+        | EnforcementAction::TarpitCidr { .. }
         | EnforcementAction::RevokeCredential { .. }
         | EnforcementAction::IsolateWorkload { .. }
         | EnforcementAction::AuditOnly { .. } => return None,
@@ -199,6 +210,7 @@ fn plan_xdp_cidr_update(
     cidr: IpNet,
     action_ttl: u64,
     cmd_ttl: u64,
+    action_code: u32,
     allowlist: &[IpNet],
     now_ns: u64,
 ) -> Option<XdpMapUpdate> {
@@ -211,7 +223,7 @@ fn plan_xdp_cidr_update(
         return None;
     }
     let expires_ns = now_ns.saturating_add(effective_ttl.saturating_mul(1_000_000_000));
-    let entry = BlockEntry::new(ACTION_DROP, expires_ns);
+    let entry = BlockEntry::new(action_code, expires_ns);
     match canon {
         IpNet::V4(v4) => {
             let prefix_len = u32::from(v4.prefix_len());

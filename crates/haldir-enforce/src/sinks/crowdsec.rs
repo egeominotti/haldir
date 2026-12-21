@@ -85,7 +85,8 @@ impl CrowdSecLapiEnforcer {
                     effective_ttl_secs(cmd.ttl_secs, Some(*ttl_secs)),
                 )
             }
-            EnforcementAction::DropCidr { cidr, ttl_secs } => {
+            EnforcementAction::DropCidr { cidr, ttl_secs }
+            | EnforcementAction::TarpitCidr { cidr, ttl_secs } => {
                 let canon = canonicalize_net(*cidr).trunc();
                 if self.allowlist.load().iter().any(|a| a.contains(&canon)) {
                     return Ok(());

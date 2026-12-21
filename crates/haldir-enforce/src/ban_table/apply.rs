@@ -120,6 +120,26 @@ fn upsert_revoked_credential(
     true
 }
 
+fn apply_cidr_rule(
+    snapshot: &mut BanSnapshot, cidr: IpNet, ttl_secs: u64, cmd: &EnforcementCommand,
+    verdict: BanVerdict, now_ms: u64, max_entries: usize,
+) -> bool {
+    let canon = canonicalize_net(cidr).trunc();
+    if is_cidr_fully_allowlisted(&snapshot.allowlist, canon) || is_cidr_superseded_by_unban(snapshot, canon, cmd.created_at_ms) {
+        return false;
+    }
+    let effective_ttl = if ttl_secs > 0 { ttl_secs } else { cmd.ttl_secs };
+    if effective_ttl == 0 {
+        return remove_if_not_older(&mut snapshot.cidr_rules, &canon, cmd.created_at_ms);
+    }
+    let expires_at_ms = finite_expiry_ms(cmd.created_at_ms, effective_ttl);
+    if now_ms < expires_at_ms {
+        let rule = RuleEntry { verdict, expires_at_ms, created_at_ms: cmd.created_at_ms };
+        return upsert_rule(&mut snapshot.cidr_rules, canon, rule, now_ms, max_entries);
+    }
+    false
+}
+
 pub(super) fn apply_to_snapshot(
     snapshot: &mut BanSnapshot,
     cmd: &EnforcementCommand,
@@ -129,9 +149,7 @@ pub(super) fn apply_to_snapshot(
     match &cmd.action {
         EnforcementAction::DropIp { ip, ttl_secs } => {
             let canon = canonical_ip(*ip);
-            if is_allowlisted(&snapshot.allowlist, canon)
-                || is_superseded_by_unban(snapshot, canon, cmd.created_at_ms)
-            {
+            if is_allowlisted(&snapshot.allowlist, canon) || is_superseded_by_unban(snapshot, canon, cmd.created_at_ms) {
                 return false;
             }
             let effective_ttl = if *ttl_secs > 0 { *ttl_secs } else { cmd.ttl_secs };
@@ -140,46 +158,16 @@ pub(super) fn apply_to_snapshot(
             }
             let expires_at_ms = finite_expiry_ms(cmd.created_at_ms, effective_ttl);
             if now_ms < expires_at_ms {
-                return upsert_rule(
-                    &mut snapshot.ip_rules,
-                    canon,
-                    RuleEntry {
-                        verdict: BanVerdict::Drop,
-                        expires_at_ms,
-                        created_at_ms: cmd.created_at_ms,
-                    },
-                    now_ms,
-                    max_entries,
-                );
+                let rule = RuleEntry { verdict: BanVerdict::Drop, expires_at_ms, created_at_ms: cmd.created_at_ms };
+                return upsert_rule(&mut snapshot.ip_rules, canon, rule, now_ms, max_entries);
             }
             false
         }
         EnforcementAction::DropCidr { cidr, ttl_secs } => {
-            let canon = canonicalize_net(*cidr).trunc();
-            if is_cidr_fully_allowlisted(&snapshot.allowlist, canon)
-                || is_cidr_superseded_by_unban(snapshot, canon, cmd.created_at_ms)
-            {
-                return false;
-            }
-            let effective_ttl = if *ttl_secs > 0 { *ttl_secs } else { cmd.ttl_secs };
-            if effective_ttl == 0 {
-                return remove_if_not_older(&mut snapshot.cidr_rules, &canon, cmd.created_at_ms);
-            }
-            let expires_at_ms = finite_expiry_ms(cmd.created_at_ms, effective_ttl);
-            if now_ms < expires_at_ms {
-                return upsert_rule(
-                    &mut snapshot.cidr_rules,
-                    canon,
-                    RuleEntry {
-                        verdict: BanVerdict::Drop,
-                        expires_at_ms,
-                        created_at_ms: cmd.created_at_ms,
-                    },
-                    now_ms,
-                    max_entries,
-                );
-            }
-            false
+            apply_cidr_rule(snapshot, *cidr, *ttl_secs, cmd, BanVerdict::Drop, now_ms, max_entries)
+        }
+        EnforcementAction::TarpitCidr { cidr, ttl_secs } => {
+            apply_cidr_rule(snapshot, *cidr, *ttl_secs, cmd, BanVerdict::Tarpit, now_ms, max_entries)
         }
         EnforcementAction::TarpitIp { actor, ttl_secs } => {
             if let Some(ip) = actor.ip() {

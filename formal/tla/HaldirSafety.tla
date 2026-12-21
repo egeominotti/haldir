@@ -41,11 +41,11 @@ ContainmentStates ==
 CanaryKinds == {"semantic", "hard", "kernel_workload"}
 
 EnforcementActions ==
-    {"DropIp", "DropCidr", "TarpitIp", "RevokeCredential", "IsolateWorkload", "AuditOnly"}
+    {"DropIp", "DropCidr", "TarpitIp", "TarpitCidr", "RevokeCredential", "IsolateWorkload", "AuditOnly"}
 
 XdpMapValues == {"NONE", "XDP_DROP", "PASS_TO_TARPIT"}
 
-XdpCidrMapValues == {"NONE", "XDP_DROP"}
+XdpCidrMapValues == {"NONE", "XDP_DROP", "PASS_TO_TARPIT"}
 
 Decisions ==
     {"None", "ForwardUpstream", "Allow200", "Block403", "Tarpit", "Decoy", "AuditOnly"}
@@ -107,6 +107,7 @@ XdpEval(a) ==
     IF a \in Allowlist THEN "XDP_PASS"
     ELSE IF xdp_blocklist[a] = "PASS_TO_TARPIT" THEN "XDP_PASS"
     ELSE IF xdp_blocklist[a] = "XDP_DROP" THEN "XDP_DROP"
+    ELSE IF xdp_cidr_blocklist[a] = "PASS_TO_TARPIT" THEN "XDP_PASS"
     ELSE IF xdp_cidr_blocklist[a] = "XDP_DROP" THEN "XDP_DROP"
     ELSE "XDP_PASS"
 
@@ -369,6 +370,23 @@ XdpCidrOverlayInsert(a) ==
     /\ UNCHANGED <<mode, shadow, blocked_ai_sink, containment, epoch_ttl,
                    tripped_canary, outbox, xdp_blocklist, last_outcome, emitted_payloads, l3_dropped>>
 
+(*
+ * Models IPv6 prefix tarpit escalation (enforce.ipv6_prefix_ban_len, e.g. /64):
+ * enqueues TarpitCidr and marks BLOCKLIST_CIDR PASS_TO_TARPIT while NEVER
+ * adding the actor to l3_dropped or dropping packets at XDP.
+ *)
+EscalateTarpitCidr(a) ==
+    /\ a \in (Actors \ Allowlist)
+    /\ ~shadow
+    /\ containment[a] = "Tarpitted"
+    /\ epoch_ttl[a] > 0
+    /\ xdp_cidr_blocklist[a] /= "PASS_TO_TARPIT"
+    /\ outbox' = outbox \cup {[actor |-> a, action |-> "TarpitCidr", canary |-> "semantic"]}
+    /\ xdp_cidr_blocklist' = [xdp_cidr_blocklist EXCEPT ![a] = "PASS_TO_TARPIT"]
+    /\ l3_dropped' = l3_dropped \ {a}
+    /\ UNCHANGED <<mode, shadow, blocked_ai_sink, containment, epoch_ttl,
+                   tripped_canary, xdp_blocklist, last_outcome, emitted_payloads>>
+
 EmitTrapPayload(p) ==
     /\ p \in PassivePayloadSet
     /\ p \notin emitted_payloads
@@ -386,6 +404,7 @@ Next ==
     \/ \E a \in Actors : TickTtlExpiry(a)
     \/ \E a \in Actors : XdpStaleRaceInsert(a)
     \/ \E a \in Actors : XdpCidrOverlayInsert(a)
+    \/ \E a \in Actors : EscalateTarpitCidr(a)
     \/ \E p \in PassivePayloadSet : EmitTrapPayload(p)
 
 Spec == Init /\ [][Next]_vars

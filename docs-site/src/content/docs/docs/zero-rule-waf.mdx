@@ -39,7 +39,8 @@ Every `[waf]` match returns a structured `WafFinding` (`kind`, `fingerprint`, `l
 | **SSTI Detector** (`syntactic_ssti`) | `syntactic_ssti` | Detects Jinja2/Twig/SpEL/Freemarker/ERB execution gadgets (`__class__`, `__mro__`, `T(java.lang.Runtime)`, `freemarker.template.utility.Execute`, `system(`) and tight template arithmetic probes (`{{7*7}}`, `${7*7}`, `#{7*7}`, `<%= 7*7 %>`), while ignoring benign placeholders (`{{username}}`, `${order_id}`). |
 | **NoSQLi Detector** (`syntactic_nosqli`) | `syntactic_nosqli` | Inspects JSON object keys (excluding benign JSON Schema `$schema`/`$id`/`$ref`/`$defs`/`$comment`), URL/form bracket parameters (`user[$ne]`, `filter[$regex]`), and inline JSON values (`{"$gt":""}`) for MongoDB/NoSQL operators (`$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`, `$regex`, `$where`, `$expr`, `$function`, `$accumulator`). |
 | **Protocol Anomalies** (`protocol_anomalies`) | `protocol_anomaly` | High-precision impossible contradictions with `0%` FP on Chrome, Firefox, Safari, Googlebot, `curl`, and APIs: modern `Chrome/1xx` or `Firefox/1xx` claiming `HTTP/1.0` (`proto:modern_browser_http10`), spoofed Chrome HTML requests missing `Accept-Language` with malformed `Host`/control bytes (`proto:spoofed_chrome_headers`), and HTTP Parameter Pollution (`> 64` query params `proto:hpp_param_flood`, or `>= 5` conflicting duplicate non-array params `proto:hpp_duplicate_param`). |
-| **Bounded Rate Guard** (`rate_limit_rpm`) | `adaptive_rate_limit` | Pure Sans-IO 60-second sliding-window per-IP L7 rate guard (`AdaptiveRateGuard`), capped strictly at `MAX_RATE_TRACKED_IPS = 8192` canonical IPs with deterministic stale/oldest eviction (`O(1)` memory bound). Set `rate_limit_rpm = 0` to disable. |
+| **Bounded Rate Guard** (`rate_limit_rpm`) | `adaptive_rate_limit` | Pure Sans-IO 60-second sliding-window per-IP L7 rate guard (`AdaptiveRateGuard`), capped strictly at `MAX_RATE_TRACKED_IPS = 8192` canonical IPs with deterministic stale/oldest eviction (`O(1)` memory bound). Clean `GET`/`HEAD` static assets (`.css`, `.js`, `.jpg`, `.webp`, `.png`, `.woff2`, including short `?ver=...` cache-busters) are automatically exempt (`is_clean_static_asset_request`) while dynamic routes, write methods, traversal, and PHP/JSP `PATH_INFO` spoofs remain enforced. Set `rate_limit_rpm = 0` to disable. |
+| **Inline Response Exfiltration / DLP** (`response_dlp_enabled`) | `haldir_response_dlp_blocks_total{kind,mode}` | Opt-in (`false` default) linear-time inline response body guard (`inspect_response_leak`, fuzzed by `fuzz_response_dlp`) intercepting 0-day LFI (`/etc/passwd`, `/etc/shadow`), PEM private keys, `wp-config.php`/`.env`/AWS/DSN secret dumps, `/proc/*/environ`, and verbatim `uid=... gid=...` RCE output BEFORE reaching the client (requires `mode = "inline"`). |
 
 <span id="config-reference" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
@@ -62,8 +63,11 @@ All keys live under `[waf]` in `haldir.toml` (strict `deny_unknown_fields`) and 
 | `inspect_post_body_bytes` | `usize` | `8192` | Bounded prefix (`8 KiB` default, hard cap `65536`; `0` disables write-body inspection) |
 | `rate_limit_rpm` | `u32` | `120` | Sliding-window requests per minute per canonical IP (`0` disables `AdaptiveRateGuard`) |
 | `exclude_paths` | `string[]` | `[]` | Canonicalized path prefixes exempt from `[waf]` (blank entries fail config validation) |
+| `response_dlp_enabled` | `bool` | `false` | Opt-in inline Response Exfiltration / DLP guard blocking 0-day LFI/RCE/secret dumps (`mode = "inline"` only) |
+| `response_dlp_mode` | `string` | `"block"` | Action on response leak: `"block"` (`502` + ban) \| `"tarpit"` \| `"detect"` |
+| `response_dlp_max_bytes` | `usize` | `65536` | Bounded response prefix inspected (`64 KiB` default, hard cap `262144`) |
 
-```toml title="haldir.toml (opt-in Zero-Rule WAF)"
+```toml title="haldir.toml (opt-in Zero-Rule WAF + Response DLP)"
 [waf]
 enabled = true
 mode = "tarpit"                  # "tarpit" | "detect" | "block"
@@ -76,8 +80,11 @@ syntactic_nosqli = true
 inspect_multipart = true
 protocol_anomalies = true
 inspect_post_body_bytes = 8192   # hard max: 65536 (0 disables body inspection)
-rate_limit_rpm = 120             # 0 disables AdaptiveRateGuard (capped at 8192 tracked IPs)
+rate_limit_rpm = 120             # 0 disables AdaptiveRateGuard (capped at 8192 tracked IPs; clean static assets exempt)
 exclude_paths = ["/webhooks/stripe", "/api/v1/markdown-preview"]
+response_dlp_enabled = false     # opt-in inline 0-day LFI/RCE/credential leak blocker (mode = "inline")
+response_dlp_mode = "block"      # "block" | "tarpit" | "detect"
+response_dlp_max_bytes = 65536   # hard max: 262144
 ```
 
 <span id="bounded-body-inspection" style={{ display: 'block', scrollMarginTop: '5rem' }} />

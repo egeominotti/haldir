@@ -25,6 +25,10 @@ pub enum EnforcementAction {
         actor: ActorKey,
         ttl_secs: u64,
     },
+    TarpitCidr {
+        cidr: IpNet,
+        ttl_secs: u64,
+    },
     RevokeCredential {
         canary_id: CanaryId,
         token_hash: [u8; 32],
@@ -47,6 +51,7 @@ impl EnforcementAction {
             Self::DropIp { .. } => "drop_ip",
             Self::DropCidr { .. } => "drop_cidr",
             Self::TarpitIp { .. } => "tarpit_ip",
+            Self::TarpitCidr { .. } => "tarpit_cidr",
             Self::RevokeCredential { .. } => "revoke_credential",
             Self::IsolateWorkload { .. } => "isolate_workload",
             Self::AuditOnly { .. } => "audit_only",
@@ -62,6 +67,7 @@ impl EnforcementAction {
             Self::IsolateWorkload { .. } => 4,
             Self::AuditOnly { .. } => 5,
             Self::DropCidr { .. } => 6,
+            Self::TarpitCidr { .. } => 7,
         }
     }
 }
@@ -155,7 +161,8 @@ fn hash_target(hasher: &mut blake3::Hasher, action: &EnforcementAction) {
         EnforcementAction::DropIp { ip, .. } => {
             hash_ip(hasher, *ip);
         }
-        EnforcementAction::DropCidr { cidr, .. } => {
+        EnforcementAction::DropCidr { cidr, .. }
+        | EnforcementAction::TarpitCidr { cidr, .. } => {
             hash_cidr(hasher, *cidr);
         }
         EnforcementAction::TarpitIp { actor, .. } => {

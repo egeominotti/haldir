@@ -16,6 +16,7 @@ mod kani_proofs;
 mod kernel_handlers;
 mod probe_handlers;
 
+pub use helpers::{drop_action_for_ip, ipv6_prefix_cidr_for_ip, tarpit_action_for_actor};
 use cadence::record_arrival;
 use canary_handlers::handle_canary_trip;
 use helpers::{

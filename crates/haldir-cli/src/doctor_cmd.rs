@@ -6,11 +6,16 @@ use std::time::Duration;
 use haldir_core::HaldirConfig;
 use serde::Serialize;
 
+use crate::doctor_perms::check_key_and_db_permissions;
 use crate::error::CliError;
-use crate::ops_cmd::resolve_sqlite_path_for_config;
 use crate::top::client::http_get;
 use crate::top::discovery::normalize_connect_host;
 use crate::top::parse_prometheus_metrics;
+
+pub use crate::doctor_perms::{
+    ServiceIdentity, can_identity_read_file, can_identity_traverse_dir,
+    evaluate_service_file_access, parse_systemd_service_user, resolve_service_identity_from_etc,
+};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -95,7 +100,7 @@ pub async fn run_doctor(explicit_config: Option<&Path>) -> Result<DoctorReport, 
 
     if let Some((cfg_path, cfg)) = parsed_cfg.as_ref() {
         check_tls_files(cfg, &mut checks, &mut healthy);
-        check_key_and_db_permissions(cfg_path, cfg, &mut checks);
+        check_key_and_db_permissions(cfg_path, cfg, &mut checks, &mut healthy);
         check_live_daemon(cfg, &mut checks).await;
     }
     check_kernel_platform(&mut checks);
@@ -157,59 +162,6 @@ fn check_tls_files(cfg: &HaldirConfig, checks: &mut Vec<DoctorCheck>, healthy: &
             name: "tls",
             status: "fail",
             detail: format!("unreadable or invalid PEM (cert_ok={cert_ok}, key_ok={key_ok})"),
-        });
-    }
-}
-
-fn check_key_and_db_permissions(
-    cfg_path: &Path,
-    cfg: &HaldirConfig,
-    checks: &mut Vec<DoctorCheck>,
-) {
-    let db_path = resolve_sqlite_path_for_config(cfg_path, cfg);
-    let data_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
-    let targets = [
-        data_dir.join("haldir-node.key"),
-        data_dir.join("haldir-mldsa65.sk"),
-        data_dir.join("ssh_host_ed25519_key"),
-        db_path.clone(),
-        PathBuf::from(format!("{}-wal", db_path.display())),
-        PathBuf::from(format!("{}-shm", db_path.display())),
-    ];
-    let (mut checked, mut warnings) = (0usize, Vec::new());
-    for path in &targets {
-        let Ok(meta) = fs::symlink_metadata(path) else { continue };
-        checked += 1;
-        if meta.file_type().is_symlink() {
-            warnings.push(format!("{} is a symlink", path.display()));
-            continue;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = meta.permissions().mode() & 0o777;
-            if mode & 0o177 != 0 {
-                warnings.push(format!("{} has mode {:04o} (recommend 0600)", path.display(), mode));
-            }
-        }
-    }
-    if checked == 0 {
-        checks.push(DoctorCheck {
-            name: "files",
-            status: "ok",
-            detail: format!("no key/SQLite files present yet in {}", data_dir.display()),
-        });
-    } else if warnings.is_empty() {
-        checks.push(DoctorCheck {
-            name: "files",
-            status: "ok",
-            detail: format!("{checked} sensitive key/SQLite file(s) symlink-safe & mode-0600"),
-        });
-    } else {
-        checks.push(DoctorCheck {
-            name: "files",
-            status: "warn",
-            detail: warnings.join("; "),
         });
     }
 }

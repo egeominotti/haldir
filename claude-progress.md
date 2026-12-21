@@ -2,6 +2,16 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Verified `v0.2.16` IPv6 `/64` `TarpitCidr` Escalation, `haldir doctor` Service-User Perms & Full Docs Sync
+
+- **End-to-End `EnforcementAction::TarpitCidr` & IPv6 `/64` Privacy-Rotation NAT Escalation (`haldir-core`, `haldir-enforce`, `haldir-storage`, `haldir-http`, `haldir-cli`, `haldir-sim`)**:
+  - Updated `formal/tla/HaldirSafety.tla` (`EscalateTarpitCidr`, `XdpCidrMapValues`, 224.6M states verified via `everystate`), `crates/haldir-sim/examples/export_tla_trace.rs` (`HaldirSafetyTrace` 37/37 refinement states), and added the **16th Kani CBMC proof** (`verify_ipv6_prefix_tarpit_and_drop_cidr_invariants`).
+  - Added `EnforcementAction::TarpitCidr { cidr, ttl_secs }`, `tarpit_action_for_actor`, `ipv6_prefix_cidr_for_ip`, deterministic LPM `active_cidr_verdict` + `BanTable::{active_session_count_for_cidr, has_active_cidr_rule, escalate_rehydrated_nat_sessions_with_ipv6_prefix}` (`ban_table/nat.rs`), XDP `ACTION_PASS_TO_TARPIT` planning, CrowdSec `Range` + OCSF `tarpit_cidr` delivery (while L3 firewalls & Cloudflare skip `TarpitCidr`), SQLite `op_unban_cidr`, and live NAT `/64` escalation in `haldir-http/src/persist.rs`.
+- **Non-Root Service Config Permission Diagnostics in `haldir doctor` (`crates/haldir-cli/src/doctor_perms.rs`)**:
+  - Promoted live Cycle-20 incident (`0600 root:root` `/etc/haldir/haldir.toml` causing `SIGHUP` `EACCES` for `User=haldir`) into zero-`unsafe` POSIX service-user checks (`svc_perms`) validating parent dir traversal (`+x`) and config/TLS readability (`+r`), plus symlink & world-writable (`0666`) warnings.
+- **Full Documentation, Ledger & Docs-Site Alignment (`v0.2.7` → `v0.2.16`)**:
+  - Synced `docs/PLANS.md`, `feature_list.json`, `docs/QUALITY_SCORE.md`, `docs/design-docs/index.md`, `README.md`, `CHANGELOG.md`, and `docs-site/` across all milestones from `v0.2.7` through `v0.2.16`.
+
 ## Verified `v0.2.15` Production Reboot-Race Fix (`auto-camouflage` Bounded Retry)
 
 - **Auto-Camouflage Cold-Boot Retry (`crates/haldir-http/src/camouflage_probe.rs`)**:

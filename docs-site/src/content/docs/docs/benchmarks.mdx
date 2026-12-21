@@ -1,6 +1,6 @@
 ---
 title: Benchmarks & Proofs
-description: Haldir-Bench scorecard, throughput under full tarpit load, Proxmox KVM function-level profiling (callgrind, heaptrack, vPMU), TLA+ models, 15 Kani proofs, 12 fuzz targets, Landlock/SBOM hardening, and tool comparison.
+description: Haldir-Bench scorecard, throughput under full tarpit load, Proxmox KVM function-level profiling (callgrind, heaptrack, vPMU), 14-domain E2E chaos suite, TLA+ (everystate), 16 Kani proofs, 13 fuzz targets, Landlock/SBOM hardening, and tool comparison.
 head:
   - tag: title
     content: 'Haldir benchmarks, throughput and formal proofs'
@@ -57,7 +57,7 @@ Native Linux `wrk` and Nginx runs against real loopback upstreams confirm bulkhe
 | Inline proxy (clean traffic) | `102,181 req/s` · `0.98 ms p99` | `0` errors |
 | Inline proxy (100% tarpit saturation) | `99,821 req/s` · `1.15 ms p99` | `0` benign errors |
 | Live production RSS (`dmluxurybrands.com`) | `~13.3 MiB` RSS | `33` open FDs |
-| Release binary (`v0.2.6`) | `17–18 MiB` Static PIE musl (`17.03 MiB` stripped glibc Full RELRO + PIE, `-16.6%`) | Fat-LTO + `panic = "abort"` + CycloneDX 1.5 SBOM |
+| Release binary (`v0.2.16`) | `17–18 MiB` Static PIE musl (`17.03 MiB` stripped glibc Full RELRO + PIE, `-16.6%`) | Fat-LTO + `panic = "abort"` + CycloneDX 1.5 SBOM |
 | Linux XDP `LpmTrie` | `1.1 µs` pass · `1.6–2.3 µs` drop | Kernel allowlist beats blocklist |
 
 <span id="proxmox-profiling" />
@@ -94,7 +94,7 @@ bash scripts/profile-proxmox.sh --destroy-only   # ensure ephemeral VM is purged
 
 ## Formal Proofs & DST
 
-Userspace forbids `unsafe_code` (apart from `aya::Pod` marker impls for the eBPF map types) and denies panics; safety properties are checked by TLA+, 15 Kani proofs, `loom`, and DST.
+Userspace forbids `unsafe_code` (apart from `aya::Pod` marker impls for the eBPF map types) and denies panics; safety properties are checked by TLA+ (Rust `everystate` zero-JVM model checker), 16 Kani proofs, `loom`, DST, and a reproducible 14-domain Proxmox KVM E2E torture framework (`scripts/e2e-proxmox.sh`, `15/15` domains PASS on Debian 13 Linux `6.12`).
 
 - **`HaldirSafety.tla`:** `InvZeroFalsePositiveBenign`, `InvAllowlistProtected`, `InvXdpAllowlistPrecedence`, `InvTarpitReachable`, `InvFailOpenInline`, `InvCanaryRevocationMonotonic`, `InvPassiveOnlyAlphabet`, `PropEpochMonotonic`.
 - **`HaldirRouter.tla`:** `InvBoundedLlmConcurrency`, `InvBoundedSessionBudget`, `InvBulkheadIsolation`, `PropBulkheadIndependence`, `InvNoScannerLlmSpend`, `LivenessOutboxDelivery`.
@@ -110,6 +110,7 @@ Userspace forbids `unsafe_code` (apart from `aya::Pod` marker impls for the eBPF
 | `haldir-core::canonical` | `verify_normalize_path_no_panic_and_clean` | Canonical fast path admits no NUL, `%`, backslash, `//`, `/.` or `/..`; percent-decoding never emits NUL or grows the input |
 | `haldir-core::proxy_v2` | `verify_parse_proxy_v2_no_panic_and_bounds` | Panic-free 64-byte parse with `HEADER_LEN <= consumed <= len` |
 | `haldir-core::classifier` | `verify_allowlist_and_zero_fp_invariants` | Allowlist (IPv4-mapped IPv6), zero-FP benign, fail-open, monotonic epoch |
+| `haldir-core::classifier` | `verify_ipv6_prefix_tarpit_and_drop_cidr_invariants` | IPv6 prefix `TarpitCidr`/`DropCidr` preserves NAT-safe sessions, never turns IPv4/mapped into `/64`, and always truncates cleanly |
 | `haldir-core::router` | `verify_router_budget_never_overflows_or_exceeds` | Concurrency permits and session token budgets never overflow |
 | `haldir-core::vfs` | `verify_vfs_quotas_never_exceeded` | SSH decoy VFS writes stay within inode, byte, and depth quotas |
 | `haldir-core::waf` | 3 harnesses (`decode`, `exclude_paths`, `inspect`) | Bounded WAF decoding, traversal-proof exclusions, and panic-freedom |
@@ -123,7 +124,7 @@ haldir eval --seed 1
 ./scripts/verify-all.sh
 ```
 
-In addition to TLA+, 15 Kani CBMC proofs, `loom`, and Zero-Mock DST, Haldir enforces **12 coverage-guided `cargo-fuzz` targets** (`fuzz_canonical`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_camouflage`, `fuzz_exploit_traps`, `fuzz_vfs_shell`, `fuzz_tetragon_json`, `fuzz_waf`, `fuzz_decoy_redis`, `fuzz_decoy_mysql`, `fuzz_decoy_elastic`, `fuzz_decoy_postgres`), **`deny.toml`** (`cargo-deny` + `cargo-audit`, banning `ring` and mock crates), **pre-Tokio Linux Landlock `ABI::V5`** confinement, **`readelf`-verified Full RELRO/PIE & Static PIE**, and signed **CycloneDX 1.5 SBOMs** (`haldir-sbom.cdx.json`). See [Parallel Deception & Hardening](../parallel-deception/#rust-hardening) for the complete hardening stack.
+In addition to TLA+ (`everystate`), 16 Kani CBMC proofs, `loom`, Zero-Mock DST, and the 14-domain Proxmox KVM E2E torture suite, Haldir enforces **13 coverage-guided `cargo-fuzz` targets** (`fuzz_canonical`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_camouflage`, `fuzz_exploit_traps`, `fuzz_vfs_shell`, `fuzz_tetragon_json`, `fuzz_waf`, `fuzz_decoy_redis`, `fuzz_decoy_mysql`, `fuzz_decoy_elastic`, `fuzz_decoy_postgres`, `fuzz_response_dlp`), **`deny.toml`** (`cargo-deny` + `cargo-audit`, banning `ring` and mock crates), **pre-Tokio Linux Landlock `ABI::V5`** confinement + `haldir sandbox -- <CMD>`, **`readelf`-verified Full RELRO/PIE & Static PIE**, and signed **CycloneDX 1.5 SBOMs** (`haldir-sbom.cdx.json`). See [Parallel Deception & Hardening](../parallel-deception/#rust-hardening) for the complete hardening stack.
 
 <span id="comparison" />
 

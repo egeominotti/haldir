@@ -123,7 +123,11 @@ impl HaldirRuntime {
         let rehydrated_count = active_cmds.len();
         ban_table.apply_batch(&active_cmds, now_ms);
         if cfg.nat_safe_inline_blocking && cfg.classifier.nat_escalation_sessions > 0 {
-            ban_table.escalate_rehydrated_nat_sessions(cfg.classifier.nat_escalation_sessions as usize, now_ms);
+            ban_table.escalate_rehydrated_nat_sessions_with_ipv6_prefix(
+                cfg.classifier.nat_escalation_sessions as usize,
+                cfg.enforce.ipv6_prefix_ban_len,
+                now_ms,
+            );
         }
 
         let saved_counters = store.load_runtime_counters_async().await.unwrap_or_default();

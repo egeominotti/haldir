@@ -340,6 +340,21 @@ async fn test_haldir_doctor_status_reload_validation_and_waf_check() {
         format_linux_kernel_detail(true, Some(false)).contains("Landlock unavailable on this kernel")
     );
 
+    // World-writable config file (`0666`) MUST trigger a doctor `files` warning.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let orig_mode = fs::metadata(&cfg_path).expect("meta").permissions().mode();
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o666)).expect("chmod 0666");
+        let ww_doc = run_doctor(Some(&cfg_path)).await.expect("ww doctor");
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(orig_mode)).expect("restore mode");
+        assert!(
+            ww_doc.checks.iter().any(|c| c.name == "files" && c.status == "warn" && c.detail.contains("world-writable")),
+            "expected world-writable warning: {:?}",
+            ww_doc.checks
+        );
+    }
+
     let missing_doc = run_doctor(Some(&dir.path().join("missing.toml"))).await.expect("missing doc");
     assert!(!missing_doc.healthy);
 
@@ -684,4 +699,193 @@ enabled = false
     assert_eq!(fresh_ua.headers().get("x-haldir-action").expect("action"), "tarpit");
 
     rt.shutdown().await.expect("shutdown rt");
+}
+
+#[tokio::test]
+async fn test_startup_rehydration_escalates_ipv6_multi_session_64_to_tarpit_cidr() {
+    use haldir_core::{
+        ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord,
+        ContainmentState, EnforcementAction, EnforcementCommand,
+    };
+    use haldir_storage::SqliteStore;
+    use std::net::IpAddr;
+
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("rehydrate_v6_cidr.db");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as u64;
+
+    let store = SqliteStore::open(&db_path).expect("open sqlite");
+    for (idx, ip_str) in [
+        (1u8, "2001:db8:beef:42::11"),
+        (2u8, "2001:db8:beef:42::22"),
+        (3u8, "2001:db8:beef:42::33"),
+    ] {
+        let ip: IpAddr = ip_str.parse().expect("v6");
+        let actor = ActorKey::Session { ip, fingerprint: [idx; 16] };
+        let action = EnforcementAction::TarpitIp { actor: actor.clone(), ttl_secs: 3600 };
+        let cmd = EnforcementCommand::new(action.clone(), Some(CanaryId([idx; 8])), 1, now_ms, 3600);
+        store
+            .record_trip_and_enqueue_atomic(
+                &CanaryTripRecord {
+                    timestamp_ms: now_ms,
+                    actor: actor.clone(),
+                    canary_id: CanaryId([idx; 8]),
+                    kind: CanaryKind::Route,
+                    token_hash: [idx; 32],
+                    source: "ipv6_privacy_session".to_owned(),
+                    action: action.clone(),
+                    shadow_mode: false,
+                },
+                &[cmd],
+                &AuditRecord {
+                    timestamp_ms: now_ms,
+                    actor,
+                    actor_class: ActorClass::Unknown,
+                    containment: ContainmentState::Tarpitted,
+                    offense_count: 1,
+                    canary_id: Some(CanaryId([idx; 8])),
+                    canary_kind: Some(CanaryKind::Route),
+                    action: Some(action),
+                    decision: "serve_tarpit".to_owned(),
+                    shadow_mode: false,
+                    reason: "hard_canary_tripped".to_owned(),
+                },
+            )
+            .expect("seed v6 session");
+    }
+    store.close().expect("close seed store");
+
+    let mut cfg = HaldirConfig::from_toml(
+        r#"
+mode = "forward_auth"
+shadow_mode = false
+nat_safe_inline_blocking = true
+trusted_proxies = ["127.0.0.1/8"]
+[http]
+enabled = true
+listen_addr = "127.0.0.1:0"
+admin_listen_addr = "127.0.0.1:0"
+check_listen_addr = "127.0.0.1:0"
+[ssh]
+enabled = false
+[enforce]
+ipv6_prefix_ban_len = 64
+"#,
+    )
+    .expect("parse cfg");
+    let key_path = dir.path().join("haldir-node.key");
+    fs::write(&key_path, "22".repeat(32)).expect("write key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).expect("chmod key");
+    }
+    cfg.storage.sqlite_path = db_path.display().to_string();
+    let secrets = load_secrets_for_config(&cfg).expect("secrets");
+
+    let rt = HaldirRuntime::start(cfg, secrets, RuntimeOptions { quiet: true, install_metrics: false })
+        .await
+        .expect("start rt");
+    let check_addr = rt.check_addr().expect("check_addr");
+    let client = reqwest::Client::new();
+
+    // Brand-new 4th IPv6 address in the same /64 MUST be immediately tarpitted on boot!
+    let fresh_v6 = client
+        .get(format!("http://{check_addr}/_haldir/check"))
+        .header("X-Forwarded-For", "2001:db8:beef:42::99")
+        .header("X-Original-URI", "/wp-login.php")
+        .header("User-Agent", "Mozilla/5.0 Chrome/138.0.0.0 Safari/537.36")
+        .header("Accept-Language", "it-IT,it;q=0.9")
+        .send()
+        .await
+        .expect("fresh v6 check");
+    assert_eq!(fresh_v6.status(), StatusCode::FORBIDDEN);
+    assert_eq!(fresh_v6.headers().get("x-haldir-decision").expect("decision"), "tarpit");
+
+    // Different /64 remains allowed.
+    let other_v6 = client
+        .get(format!("http://{check_addr}/_haldir/check"))
+        .header("X-Forwarded-For", "2001:db8:beef:99::1")
+        .header("X-Original-URI", "/shop")
+        .header("User-Agent", "Mozilla/5.0 Chrome/138.0.0.0 Safari/537.36")
+        .send()
+        .await
+        .expect("other v6 check");
+    assert_eq!(other_v6.status(), StatusCode::OK);
+
+    rt.shutdown().await.expect("shutdown rt");
+}
+
+#[test]
+fn test_doctor_non_root_service_config_permission_diagnostics() {
+    use haldir_cli::doctor_cmd::{
+        can_identity_read_file, can_identity_traverse_dir, evaluate_service_file_access,
+        parse_systemd_service_user, resolve_service_identity_from_etc,
+    };
+    use std::path::Path;
+
+    let unit = r#"
+[Unit]
+Description=Haldir
+[Service]
+# User=commented
+User=haldir
+ExecStart=/usr/local/bin/haldir serve --config /etc/haldir/haldir.toml
+"#;
+    assert_eq!(parse_systemd_service_user(unit).as_deref(), Some("haldir"));
+
+    let passwd = "root:x:0:0:root:/root:/bin/bash\nhaldir:x:998:997:Haldir Daemon:/var/lib/haldir:/usr/sbin/nologin\n";
+    let group = "root:x:0:\nhaldir:x:997:\nssl-cert:x:115:haldir,caddy\n";
+    let svc = resolve_service_identity_from_etc("haldir", passwd, group).expect("resolve haldir");
+    assert_eq!(svc.uid, 998);
+    assert_eq!(svc.primary_gid, 997);
+    assert_eq!(svc.supplementary_gids, vec![115]);
+
+    // Cycle-20 exact bug: `/etc/haldir/haldir.toml` is 0600 root:root -> NOT readable by User=haldir!
+    assert!(!can_identity_read_file(0, 0, 0o600, &svc));
+    let err = evaluate_service_file_access(
+        "config",
+        Path::new("/etc/haldir/haldir.toml"),
+        0,
+        0,
+        0o600,
+        Some((0, 997, 0o750)),
+        &svc,
+    )
+    .expect("must flag 0600 root:root unreadable by haldir");
+    assert!(err.contains("0600") && err.contains("haldir") && err.contains("0640"), "unexpected msg: {err}");
+
+    // Fixed perms: 0640 root:haldir inside 0750 root:haldir -> readable!
+    assert!(can_identity_read_file(0, 997, 0o640, &svc));
+    assert!(can_identity_traverse_dir(0, 997, 0o750, &svc));
+    assert!(
+        evaluate_service_file_access(
+            "config",
+            Path::new("/etc/haldir/haldir.toml"),
+            0,
+            997,
+            0o640,
+            Some((0, 997, 0o750)),
+            &svc,
+        )
+        .is_none()
+    );
+
+    // Supplementary group (ssl-cert gid 115) can read 0640 root:ssl-cert TLS key!
+    assert!(can_identity_read_file(0, 115, 0o640, &svc));
+    // Non-traversable parent dir (0700 root:root) MUST fail even if file is 0640 root:haldir!
+    let dir_err = evaluate_service_file_access(
+        "config",
+        Path::new("/etc/haldir/haldir.toml"),
+        0,
+        997,
+        0o640,
+        Some((0, 0, 0o700)),
+        &svc,
+    )
+    .expect("must flag non-traversable parent dir");
+    assert!(dir_err.contains("directory") && dir_err.contains("0700"), "unexpected dir msg: {dir_err}");
 }

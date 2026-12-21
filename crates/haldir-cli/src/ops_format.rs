@@ -50,6 +50,7 @@ pub(crate) fn command_to_ban_entry(cmd: &EnforcementCommand) -> BanListEntry {
     let (kind, target, verdict) = match &cmd.action {
         EnforcementAction::DropIp { ip, .. } => ("ip", ip.to_string(), "drop"),
         EnforcementAction::DropCidr { cidr, .. } => ("cidr", cidr.trunc().to_string(), "drop"),
+        EnforcementAction::TarpitCidr { cidr, .. } => ("cidr", cidr.trunc().to_string(), "tarpit"),
         EnforcementAction::TarpitIp { actor, .. } => {
             let k = match actor {
                 ActorKey::Ip(_) => "ip",

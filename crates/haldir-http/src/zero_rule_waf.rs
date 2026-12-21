@@ -7,9 +7,10 @@ use axum::response::Response;
 use futures_util::StreamExt;
 use haldir_core::policy::MAX_WAF_INSPECT_POST_BODY_BYTES;
 use haldir_core::{
-    ActorClass, AuditRecord, CanaryKind, CanaryTripRecord, ContainmentState, EnforcementAction,
-    EnforcementCommand, HaldirConfig, WafFinding, WafFindingKind, WafMode, WafRequestView,
+    ActorClass, AuditRecord, CanaryKind, CanaryTripRecord, ContainmentState, EnforcementCommand,
+    HaldirConfig, WafFinding, WafFindingKind, WafMode, WafRequestView, drop_action_for_ip,
     inspect_request, is_clean_static_asset_request, is_path_excluded, normalize_path,
+    tarpit_action_for_actor,
 };
 
 use crate::auth_check::{block_response, tarpit_response};
@@ -215,11 +216,11 @@ fn apply_waf_finding(
         WafMode::Detect => return WafMode::Detect,
         WafMode::Tarpit => {
             let ttl = policy.classifier.tarpit_ttl_secs.max(1).min(max_ttl);
-            (ttl, EnforcementAction::TarpitIp { actor: ctx.actor_key.clone(), ttl_secs: ttl }, ContainmentState::Tarpitted)
+            (ttl, tarpit_action_for_actor(&ctx.actor_key, ttl, policy), ContainmentState::Tarpitted)
         }
         WafMode::Block => {
             let ttl = policy.classifier.block_ttl_secs.max(1).min(max_ttl);
-            (ttl, EnforcementAction::DropIp { ip: ctx.client_ip, ttl_secs: ttl }, ContainmentState::Blocked)
+            (ttl, drop_action_for_ip(ctx.client_ip, ttl, policy), ContainmentState::Blocked)
         }
     };
 

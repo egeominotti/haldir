@@ -12,7 +12,8 @@ use haldir_core::{
     ALL_EXPLOIT_TRAP_KINDS, ActorClass, ActorKey, AuditRecord, CanaryEngine, CanaryKind,
     CanaryMatch, ContainmentState, DEFAULT_HTTP_BEARER_SCOPE, EnforcementAction,
     EnforcementCommand, ExploitTrapKind, Observation, canonical_ip,
-    detect_exploit_with_source_iter, render_exploit_decoy,
+    detect_exploit_with_source_iter, drop_action_for_ip, render_exploit_decoy,
+    tarpit_action_for_actor,
 };
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -253,12 +254,12 @@ fn classify_waf_action(
     match requested {
         WafBridgeAction::Tarpit => {
             let ttl = policy.classifier.tarpit_ttl_secs.max(1).min(max_ttl);
-            let action = EnforcementAction::TarpitIp { actor: actor_key.clone(), ttl_secs: ttl };
+            let action = tarpit_action_for_actor(actor_key, ttl, policy);
             ("accepted", "tarpit", ContainmentState::Tarpitted, "tarpit", ttl, action)
         }
         WafBridgeAction::Drop => {
             let ttl = policy.classifier.block_ttl_secs.max(1).min(max_ttl);
-            let action = EnforcementAction::DropIp { ip, ttl_secs: ttl };
+            let action = drop_action_for_ip(ip, ttl, policy);
             ("accepted", "drop", ContainmentState::Blocked, "block", ttl, action)
         }
     }

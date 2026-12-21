@@ -10,6 +10,7 @@ use ipnet::IpNet;
 use crate::{EnforceError, Enforcer};
 
 mod apply;
+mod nat;
 mod ops;
 mod types;
 
@@ -264,12 +265,18 @@ fn active_cidr_verdict(
     if cidr_rules.is_empty() {
         return None;
     }
+    let mut best: Option<(u8, BanVerdict)> = None;
     for (net, entry) in cidr_rules {
         if entry.is_active(now_ms) && net.contains(&canon_ip) {
-            return Some(entry.verdict);
+            let len = net.prefix_len();
+            if best.is_none_or(|(best_len, best_v)| {
+                len > best_len || (len == best_len && entry.verdict == BanVerdict::Tarpit && best_v != BanVerdict::Tarpit)
+            }) {
+                best = Some((len, entry.verdict));
+            }
         }
     }
-    None
+    best.map(|(_, verdict)| verdict)
 }
 
 #[cfg(test)]

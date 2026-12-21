@@ -11,7 +11,7 @@ Central registry of Haldir's architectural design documents, formal verification
 | [docs/SECURITY.md](../SECURITY.md) | Threat model, passive boundary, stealth, zero-rule WAF, PQ crypto, Landlock, supply chain | Active |
 | [docs/RELIABILITY.md](../RELIABILITY.md) | Standard verification paths, runtime telemetry signals, golden journeys | Active |
 | [docs/QUALITY_SCORE.md](../QUALITY_SCORE.md) | Per-domain/per-layer grades & verified Proxmox KVM benchmark baselines | Active |
-| [docs/PLANS.md](../PLANS.md) | Plan lifecycle, Formal-First Playbook, mechanical rule promotion, `v0.2.6` tracker | Active |
+| [docs/PLANS.md](../PLANS.md) | Plan lifecycle, Formal-First Playbook, mechanical rule promotion, `v0.2.5`→`v0.2.16` tracker | Active |
 | [docs/product-specs/index.md](../product-specs/index.md) | Subsystem product specs and acceptance criteria | Active |
 
 ## 2. Historical Architecture Specs & Plans (`docs/superpowers/`)
@@ -24,7 +24,7 @@ Central registry of Haldir's architectural design documents, formal verification
 
 ## 3. Formal TLA+ Specifications (`formal/tla/`)
 
-Verified via `./scripts/verify-tla.sh` (pinned `tla2tools.jar` SHA-256 verification + TLC model checker):
+Verified via `./scripts/verify-tla.sh` (Rust-native `everystate v0.4.13` with SHA-256 verification; fallback to pinned `tla2tools.jar` TLC):
 
 | Specification | Config | What It Proves |
 | --- | --- | --- |
@@ -32,7 +32,7 @@ Verified via `./scripts/verify-tla.sh` (pinned `tla2tools.jar` SHA-256 verificat
 | [HaldirRouter.tla](../../formal/tla/HaldirRouter.tla) | [HaldirRouter.cfg](../../formal/tla/HaldirRouter.cfg) | Bounded concurrency permits, LLM Tier-1/Tier-2 token & concurrency bulkheads, fail-open inline liveness |
 | [HaldirSafetyTrace.tla](../../formal/tla/HaldirSafetyTrace.tla) | [HaldirSafetyTrace.cfg](../../formal/tla/HaldirSafetyTrace.cfg) | Code-to-model trace refinement verifying real Rust traces exported by `crates/haldir-sim/examples/export_tla_trace.rs` refine `HaldirSafety.tla` |
 
-## 4. Kani CBMC Bounded Proofs (15 Harnesses)
+## 4. Kani CBMC Bounded Proofs (16 Harnesses)
 
 Verified in CI (`formal-kani` job) and locally via `cargo kani -p haldir-core && cargo kani -p haldir-ebpf-common`:
 
@@ -40,7 +40,7 @@ Verified in CI (`formal-kani` job) and locally via `cargo kani -p haldir-core &&
 | --- | --- | --- |
 | `crates/haldir-core/src/canary/kani_proofs.rs` | 2 | Stateless canary verification & constant-time matching bounds |
 | `crates/haldir-core/src/canonical/kani_proofs.rs` | 1 | Path canonicalizer traversal & null-byte safety |
-| `crates/haldir-core/src/classifier/kani_proofs.rs` | 1 | Classifier allowlist precedence & containment monotonicity |
+| `crates/haldir-core/src/classifier/kani_proofs.rs` | 2 | Classifier allowlist precedence, containment monotonicity, & IPv6 `/64` `TarpitCidr`/`DropCidr` NAT-safety |
 | `crates/haldir-core/src/proxy_v2.rs` | 1 | PROXY protocol v2 binary header parser bounds (zero panic/OOB) |
 | `crates/haldir-core/src/router/kani_proofs.rs` | 1 | Router bulkhead permit & token budget bounds |
 | `crates/haldir-core/src/tarpit/kani_proofs.rs` | 3 | `PassiveOnlySanitizer` & tarpit bounded output invariants |
@@ -48,9 +48,9 @@ Verified in CI (`formal-kani` job) and locally via `cargo kani -p haldir-core &&
 | `crates/haldir-core/src/waf/kani_proofs.rs` | 3 | Zero-Rule WAF bounded decoding, traversal exclusion, and panic-freedom |
 | `crates/haldir-ebpf-common/src/lib.rs` | 2 | XDP `evaluate_xdp_lookup` & `evaluate_xdp_lookup_with_cidr` allowlist & tarpit precedence |
 
-## 5. Coverage-Guided Fuzz Targets (`fuzz/fuzz_targets/`, 12 Targets)
+## 5. Coverage-Guided Fuzz Targets (`fuzz/fuzz_targets/`, 13 Targets)
 
-`fuzz_canonical.rs`, `fuzz_proxy_v2.rs`, `fuzz_sanitizer.rs`, `fuzz_camouflage.rs`, `fuzz_exploit_traps.rs`, `fuzz_vfs_shell.rs`, `fuzz_tetragon_json.rs`, `fuzz_waf.rs`, `fuzz_decoy_redis.rs`, `fuzz_decoy_mysql.rs`, `fuzz_decoy_elastic.rs`, and `fuzz_decoy_postgres.rs`.
+`fuzz_canonical.rs`, `fuzz_proxy_v2.rs`, `fuzz_sanitizer.rs`, `fuzz_camouflage.rs`, `fuzz_exploit_traps.rs`, `fuzz_vfs_shell.rs`, `fuzz_tetragon_json.rs`, `fuzz_waf.rs`, `fuzz_decoy_redis.rs`, `fuzz_decoy_mysql.rs`, `fuzz_decoy_elastic.rs`, `fuzz_decoy_postgres.rs`, and `fuzz_response_dlp.rs`.
 
 ## 6. Project-Local Engineering Skills (`.agents/skills/`)
 

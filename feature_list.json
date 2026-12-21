@@ -142,5 +142,42 @@
       "./scripts/test-install.sh"
     ],
     "passes": true
+  },
+  {
+    "id": "restart-persistence-nat-recon-014",
+    "category": "reliability-nat-waf",
+    "description": "SQLite V3 persistent runtime counters + pending/delivered ban rehydration + expired outbox ON CONFLICT re-arming, zero-FP static-asset WAF rate-guard exemption + X-Original-Method check, NAT-safe Session -> IP escalation (+ boot rehydration), WP/env recon exploit traps, bounded cold-boot auto-camouflage retry, and Rust everystate TLA+ verification.",
+    "verification": [
+      "cargo test -p haldir-storage --test sqlite_wal_real --locked",
+      "cargo test -p haldir-http --test v020_production_hardening --test nextgen_ai_traps_real --locked",
+      "cargo test -p haldir-cli --test update_doctor_status_real --locked",
+      "./scripts/verify-tla.sh"
+    ],
+    "passes": true
+  },
+  {
+    "id": "anti-rce-dlp-sandbox-e2e-015",
+    "category": "anti-0day-kernel-e2e",
+    "description": "Backend-agnostic inline Response Exfiltration / DLP guard (response_dlp.rs + 13th fuzz target fuzz_response_dlp + haldir check --response-body), Cilium Tetragon Anti-RCE policy generator (haldir tetragon emit-rce-policy with Linux 6.12 In matcher & detect_policies), pure-Rust Landlock W^X backend launcher (haldir sandbox -- <CMD>), Linux 6.12 XDP verifier fix, and 14-domain reproducible Proxmox KVM E2E torture framework (scripts/e2e-proxmox.sh).",
+    "verification": [
+      "cargo test -p haldir-core --test zero_rule_waf --locked",
+      "cargo test -p haldir-http --test response_dlp_real --locked",
+      "cargo test -p haldir-cli --test tetragon_anti_rce_real --test sandbox_exec_real --locked",
+      "cargo metadata --manifest-path fuzz/Cargo.toml --no-deps"
+    ],
+    "passes": true
+  },
+  {
+    "id": "ipv6-tarpit-cidr-doctor-perms-docs-016",
+    "category": "ipv6-deception-ops-docs",
+    "description": "End-to-end EnforcementAction::TarpitCidr and IPv6 /64 privacy-address rotation NAT escalation (BanTable deterministic LPM, XDP PASS_TO_TARPIT, SQLite unban, boot rehydration, HaldirSafety.tla + HaldirSafetyTrace + 16th Kani proof), non-root service config/TLS permission diagnostics in haldir doctor (svc_perms), and full Harness/docs-site sync through v0.2.16.",
+    "verification": [
+      "./scripts/verify-all.sh",
+      "cargo test -p haldir-core --test zero_rule_waf --locked",
+      "cargo test -p haldir-enforce --test cidr_and_xdp_real --locked",
+      "cargo test -p haldir-http --test v020_production_hardening --locked",
+      "cargo test -p haldir-cli --test update_doctor_status_real --locked"
+    ],
+    "passes": true
   }
 ]

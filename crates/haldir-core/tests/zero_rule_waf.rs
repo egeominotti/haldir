@@ -895,6 +895,97 @@ fn ipv6_prefix_ban_len_escalates_native_ipv6_drops_to_cidr_without_affecting_ipv
 }
 
 #[test]
+fn ipv6_prefix_ban_len_escalates_native_ipv6_tarpits_to_tarpit_cidr_and_preserves_session_and_ipv4() {
+    use haldir_core::{
+        ActorKey, ActorState, CanaryId, CanaryKind, CanaryMatch, CoreEffect, DeploymentMode,
+        EnforcementAction, Observation, VirtualTimestamp, compute_idempotency_key, evaluate,
+    };
+
+    let mut policy = HaldirConfig {
+        mode: DeploymentMode::Inline,
+        shadow_mode: false,
+        nat_safe_inline_blocking: true,
+        ..HaldirConfig::default()
+    };
+    policy.enforce.ipv6_prefix_ban_len = Some(64);
+
+    let sem = CanaryMatch {
+        canary_id: CanaryId([0xCD; 8]),
+        kind: CanaryKind::SemanticNonce,
+        token_hash: [0x22; 32],
+        source: "semantic".to_owned(),
+    };
+
+    // 1. Direct IP-scoped native IPv6 actor -> TarpitCidr /64.
+    let v6_ip: IpAddr = "2001:db8:abcd:1234::99".parse().expect("v6");
+    let (_, v6_effects) = evaluate(
+        ActorState::new(ActorKey::Ip(v6_ip)),
+        Observation::CanaryTripped(sem.clone()),
+        VirtualTimestamp(1_000),
+        &policy,
+    );
+    let expected_cidr: ipnet::IpNet = "2001:db8:abcd:1234::/64".parse().expect("cidr");
+    let v6_cmd = v6_effects.iter().find_map(|e| match e {
+        CoreEffect::EnqueueEnforcement(c) => Some(&c.action),
+        _ => None,
+    });
+    assert_eq!(
+        v6_cmd,
+        Some(&EnforcementAction::TarpitCidr {
+            cidr: expected_cidr,
+            ttl_secs: policy.classifier.tarpit_ttl_secs,
+        })
+    );
+
+    // 2. Session-scoped native IPv6 actor stays Session-scoped on first offense (NAT-safe).
+    let sess = ActorKey::Session { ip: v6_ip, fingerprint: [0x55; 16] };
+    let (_, sess_effects) = evaluate(
+        ActorState::new(sess.clone()),
+        Observation::CanaryTripped(sem.clone()),
+        VirtualTimestamp(1_000),
+        &policy,
+    );
+    let sess_cmd = sess_effects.iter().find_map(|e| match e {
+        CoreEffect::EnqueueEnforcement(c) => Some(&c.action),
+        _ => None,
+    });
+    assert_eq!(
+        sess_cmd,
+        Some(&EnforcementAction::TarpitIp {
+            actor: sess,
+            ttl_secs: policy.classifier.tarpit_ttl_secs,
+        })
+    );
+
+    // 3. IPv4-mapped IPv6 actor stays TarpitIp (never escalated to /64 CIDR).
+    let mapped_ip = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc633, 0x6409));
+    let (_, v4_effects) = evaluate(
+        ActorState::new(ActorKey::Ip(mapped_ip)),
+        Observation::CanaryTripped(sem),
+        VirtualTimestamp(1_000),
+        &policy,
+    );
+    let v4_cmd = v4_effects.iter().find_map(|e| match e {
+        CoreEffect::EnqueueEnforcement(c) => Some(&c.action),
+        _ => None,
+    });
+    assert!(matches!(v4_cmd, Some(EnforcementAction::TarpitIp { .. })));
+
+    // 4. TarpitCidr has a distinct discriminant/idempotency key from DropCidr.
+    let drop_key = compute_idempotency_key(
+        &EnforcementAction::DropCidr { cidr: expected_cidr, ttl_secs: 300 },
+        None,
+        1,
+    );
+    let tarpit_key = compute_idempotency_key(
+        &EnforcementAction::TarpitCidr { cidr: expected_cidr, ttl_secs: 300 },
+        None,
+        1,
+    );
+    assert_ne!(drop_key, tarpit_key);
+}
+
+#[test]
 fn clean_static_asset_rate_guard_exemption_and_bypass_defenses() {
     // Clean GET/HEAD static assets (including WordPress/CDN cache-buster queries) -> exempt.
     for (method, path, query) in [

@@ -6,9 +6,9 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use haldir_core::policy::MAX_RESPONSE_DLP_MAX_BYTES;
 use haldir_core::{
-    ActorClass, AuditRecord, CanaryKind, CanaryTripRecord, ContainmentState, EnforcementAction,
-    EnforcementCommand, HaldirConfig, ResponseLeakFinding, WafMode, inspect_response_leak,
-    normalize_path,
+    ActorClass, AuditRecord, CanaryKind, CanaryTripRecord, ContainmentState, EnforcementCommand,
+    HaldirConfig, ResponseLeakFinding, WafMode, drop_action_for_ip, inspect_response_leak,
+    normalize_path, tarpit_action_for_actor,
 };
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -194,19 +194,11 @@ fn enforce_dlp_finding(
         WafMode::Detect => return None,
         WafMode::Tarpit => {
             let ttl = policy.classifier.tarpit_ttl_secs.max(1).min(max_ttl);
-            (
-                ttl,
-                EnforcementAction::TarpitIp { actor: ctx.actor_key.clone(), ttl_secs: ttl },
-                ContainmentState::Tarpitted,
-            )
+            (ttl, tarpit_action_for_actor(&ctx.actor_key, ttl, policy), ContainmentState::Tarpitted)
         }
         WafMode::Block => {
             let ttl = policy.classifier.block_ttl_secs.max(1).min(max_ttl);
-            (
-                ttl,
-                EnforcementAction::DropIp { ip: ctx.client_ip, ttl_secs: ttl },
-                ContainmentState::Blocked,
-            )
+            (ttl, drop_action_for_ip(ctx.client_ip, ttl, policy), ContainmentState::Blocked)
         }
     };
 

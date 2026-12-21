@@ -15,25 +15,51 @@ pub(super) fn is_actor_allowlisted(key: &ActorKey, policy: &HaldirConfig) -> boo
     key.ip().is_some_and(|ip| policy.is_allowlisted(ip))
 }
 
+/// Returns the canonical truncated IPv6 prefix `IpNet::V6` when `canonical_ip(ip)` is a
+/// native IPv6 address and `prefix_len` is configured within `16..128`.
+/// IPv4 and IPv4-mapped IPv6 (`::ffff:a.b.c.d`) always return `None`.
+pub fn ipv6_prefix_cidr_for_ip(ip: IpAddr, prefix_len: Option<u8>) -> Option<IpNet> {
+    let canonical = canonical_ip(ip);
+    if let (IpAddr::V6(v6), Some(len)) = (canonical, prefix_len)
+        && (16..128).contains(&len)
+        && let Ok(net) = Ipv6Net::new(v6, len)
+    {
+        return Some(IpNet::V6(net.trunc()));
+    }
+    None
+}
+
 /// Builds a `DropIp` or IPv6 prefix `DropCidr` action according to `enforce.ipv6_prefix_ban_len`.
 /// IPv4-mapped IPv6 addresses are canonicalized to IPv4 first and remain `/32` `DropIp` bans.
-pub(super) fn drop_action_for_ip(
+pub fn drop_action_for_ip(
     ip: IpAddr,
     ttl_secs: u64,
     policy: &HaldirConfig,
 ) -> EnforcementAction {
-    let canonical = canonical_ip(ip);
-    if let (IpAddr::V6(v6), Some(prefix_len)) = (canonical, policy.enforce.ipv6_prefix_ban_len)
-        && (16..128).contains(&prefix_len)
-        && let Ok(net) = Ipv6Net::new(v6, prefix_len)
-    {
-        return EnforcementAction::DropCidr {
-            cidr: IpNet::V6(net.trunc()),
-            ttl_secs,
-        };
+    if let Some(cidr) = ipv6_prefix_cidr_for_ip(ip, policy.enforce.ipv6_prefix_ban_len) {
+        return EnforcementAction::DropCidr { cidr, ttl_secs };
     }
     EnforcementAction::DropIp {
-        ip: canonical,
+        ip: canonical_ip(ip),
+        ttl_secs,
+    }
+}
+
+/// Builds a `TarpitCidr` (when `actor` is an IP-scoped native IPv6 address and
+/// `enforce.ipv6_prefix_ban_len` is configured within `16..128`) or `TarpitIp`
+/// (preserving `ActorKey::Session`, IPv4, IPv4-mapped IPv6, and `Workload` targets unchanged).
+pub fn tarpit_action_for_actor(
+    actor: &ActorKey,
+    ttl_secs: u64,
+    policy: &HaldirConfig,
+) -> EnforcementAction {
+    if let ActorKey::Ip(ip) = actor
+        && let Some(cidr) = ipv6_prefix_cidr_for_ip(*ip, policy.enforce.ipv6_prefix_ban_len)
+    {
+        return EnforcementAction::TarpitCidr { cidr, ttl_secs };
+    }
+    EnforcementAction::TarpitIp {
+        actor: actor.clone(),
         ttl_secs,
     }
 }

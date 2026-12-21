@@ -12,7 +12,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 ## Zero-Fingerprint Stealth Architecture
 
-Automated honeypot detectors (such as HoneypotBuster, Shodan fingerprint probes, and AI agent pre-flight checks) look for static custom headers, fixed trap URLs, repeated tokens, and accept-all SSH logins. Haldir `v0.2.6` eliminates cross-deployment wire tells across every HTTP and SSH surface.
+Automated honeypot detectors (such as HoneypotBuster, Shodan fingerprint probes, and AI agent pre-flight checks) look for static custom headers, fixed trap URLs, repeated tokens, and accept-all SSH logins. Haldir `v0.2.16` eliminates cross-deployment wire tells across every HTTP and SSH surface.
 
 | Surface | Zero-Fingerprint Mechanism | Config / Code Guarantee |
 | --- | --- | --- |
@@ -74,7 +74,7 @@ Ship **`deploy/tetragon/haldir-kernel-deception.yaml`** alongside `haldir-tetrag
 
 - **`security_file_open` hooks:** detects reads of `/etc/haldir-canary/`, `/srv/haldir-canary/`, `/etc/shadow`, `/root/.ssh/`, and planted credential filenames (`.env.production.bak`, `database.yml`, `id_ed25519_prod*`).
 - **`security_bprm_check` hooks:** detects post-exploitation recon and pivot binary execution (`/nmap`, `/masscan`, `/nc`, `/ncat`, `/socat`, `/hydra`, `/redis-cli`, `/psql`, `/mysql`).
-- Passive by default (emits kernel forensic telemetry with `(binary, pid, uid)` into Haldir's correlator); pair with `deploy/tetragon/canary-sigkill.yaml` if immediate kernel `Sigkill` is desired.
+- Passive by default (emits kernel forensic telemetry with `(binary, pid, uid)` into Haldir's correlator); pair with `haldir tetragon emit-rce-policy --mode enforce` (or `deploy/tetragon/haldir-anti-rce-privesc.yaml`) to stop 0-day RCE shell/dropper spawns, `/tmp`/`/dev/shm`/`/memfd:` execution, fileless `memfd_create`, `ptrace`, `setuid(0)` escalation, and webshell drops directly in the kernel with `SIGKILL` (`0%` FP on PHP-FPM/Node/Python/Java/Go/Ruby backends).
 
 ### 5. Opt-In Network Deception Services (`[decoy_services]`)
 
@@ -125,6 +125,7 @@ On Linux (`>= 5.13`), `haldir run` applies pure-Rust **Landlock `ABI::V5`** file
 - **Minimal read-only allowlist:** `haldir.toml` directory, TLS cert/key, Tetragon JSON log, `ebpf_program_path`, parent directories of any `*_FILE` secrets, and minimal OS resolver/CA paths (`/etc/ssl`, `/etc/resolv.conf`, `/etc/hosts`, `/dev/null`, `/dev/urandom`, …).
 - **Zero `/tmp` dependency for SQLite:** `haldir-storage` sets `PRAGMA temp_store = MEMORY` so SQLite never writes temporary files outside the Landlock-permitted data directory.
 - **Observable & safe fail-open:** exports `haldir_landlock_enforced` (`1` when enforced or partially enforced, `0` otherwise, shown as `Landlock: ENFORCED` in `haldir top`). Automatically skipped only when external CLI firewall execution (`nftables`/`pf`) is enabled, and falls back gracefully on older kernels without Landlock.
+- **Backend W^X Confinement (`haldir sandbox -- <CMD>`):** wrap any backend runtime (`php-fpm`, `node`, `python`, `java`, `go`, `ruby`) inside pure-Rust Linux Landlock `ABI::V5` W^X separation (`--ro` code, `--rw` no-exec uploads/`/tmp`, root `/` rejected in `--rw`) plus inherited `PR_SET_NO_NEW_PRIVS` blocking `setuid(0)` escalation via safe `CommandExt::exec`.
 
 ### ELF Binary Hardening & Signed Supply Chain
 
@@ -133,10 +134,10 @@ On Linux (`>= 5.13`), `haldir run` applies pure-Rust **Landlock `ABI::V5`** file
 | **Release Profile & Binary Mitigations** | `[profile.release]` uses `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`. `.github/workflows/release.yml` verifies every Linux binary with `readelf` for `GNU_RELRO` + non-executable `GNU_STACK` (NX), every Linux **glibc** binary for PIE (`Type: DYN`) + `BIND_NOW` (Full RELRO), `x86_64` **musl** as **Static PIE** (`Type: DYN`, zero `INTERP`/`NEEDED`), and `aarch64` **musl** as fully static (`GNU_RELRO`, NX, zero `INTERP`/`NEEDED`; Static PIE automatically on `rustc >= 1.102`). |
 | **Dependency & License Gate (`deny.toml`)** | CI runs `cargo deny --locked --all-features check advisories bans licenses sources` and `cargo audit`. Explicitly bans `ring` (requiring NIST PQ `aws-lc-rs`), bans mocking crates (`mockall`, `mockito`, `wiremock`), rejects wildcards, yanked crates, and non-`crates.io` sources. |
 | **CycloneDX 1.5 SBOM + Sigstore** | Every GitHub Release publishes `haldir-sbom.cdx.json` (CycloneDX 1.5), records its SHA-256 hash in `SHA256SUMS`, and attaches GitHub Sigstore build provenance attestations (`actions/attest-build-provenance`). |
-| **12-Target Coverage-Guided Fuzzing** | Excluded `fuzz/` (`libfuzzer-sys`) workspace continuously fuzzes all untrusted parsers, network decoys, and deception generators: `fuzz_canonical`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_camouflage`, `fuzz_exploit_traps`, `fuzz_vfs_shell`, `fuzz_tetragon_json`, `fuzz_waf`, `fuzz_decoy_redis`, `fuzz_decoy_mysql`, `fuzz_decoy_elastic`, and `fuzz_decoy_postgres`. |
+| **13-Target Coverage-Guided Fuzzing** | Excluded `fuzz/` (`libfuzzer-sys`) workspace continuously fuzzes all untrusted parsers, network decoys, response DLP, and deception generators: `fuzz_canonical`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_camouflage`, `fuzz_exploit_traps`, `fuzz_vfs_shell`, `fuzz_tetragon_json`, `fuzz_waf`, `fuzz_decoy_redis`, `fuzz_decoy_mysql`, `fuzz_decoy_elastic`, `fuzz_decoy_postgres`, and `fuzz_response_dlp`. |
 
 ### Lock-Free Hot Path, Acyclic Locks & Formal Harness
 
 - **Lock-free reads (`ArcSwap`):** hot-path checks load `ArcSwap<BanSnapshot>` (`BanTable`) and `ArcSwap<HttpConfigSnapshot>` with zero lock contention; `BanTable::apply_batch` publishes startup rehydration in `O(N)` with a single pointer swap (`126.1 µs` for 2,000 bans).
 - **Strict acyclic lock hierarchy:** all state mutations obey **`actors -> BanTable::write_mu`** (never reversed), zero `std::sync::MutexGuard` is ever held across `.await`, and every mutex recovers safely from poison.
-- **Formal + Harness Engineering gates:** TLA+/TLC (`HaldirSafety.tla`, `HaldirRouter.tla`, `HaldirSafetyTrace.tla`), 15 `#[kani::proof]` CBMC harnesses, `loom` deterministic concurrency proofs, Zero-Mock `haldir-sim` DST, and mechanically enforced invariants (`./scripts/check-agent-invariants.sh`, `./scripts/init.sh`, `AGENTS.md`, `ARCHITECTURE.md`, `feature_list.json`). See [Benchmarks & Proofs](../benchmarks/) for the full verification matrix.
+- **Formal + Harness Engineering gates:** TLA+ (`everystate`: `HaldirSafety.tla`, `HaldirRouter.tla`, `HaldirSafetyTrace.tla`), 16 `#[kani::proof]` CBMC harnesses, `loom` deterministic concurrency proofs, Zero-Mock `haldir-sim` DST, reproducible 14-domain Proxmox KVM E2E torture suite (`scripts/e2e-proxmox.sh`), and mechanically enforced invariants (`./scripts/check-agent-invariants.sh`, `./scripts/init.sh`, `AGENTS.md`, `ARCHITECTURE.md`, `feature_list.json`). See [Benchmarks & Proofs](../benchmarks/) for the full verification matrix.

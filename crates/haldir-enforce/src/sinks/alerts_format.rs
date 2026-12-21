@@ -61,6 +61,20 @@ pub(super) fn summarize_command(cmd: &EnforcementCommand) -> CommandSummary {
                 3,
                 0x00F3_9C12,
             ),
+            EnforcementAction::TarpitCidr { cidr, ttl_secs } => {
+                let canon = crate::ban_table::canonicalize_net(*cidr).trunc();
+                let s = canon.to_string();
+                (
+                    "tarpit_cidr",
+                    "Tarpitted",
+                    s.clone(),
+                    None,
+                    Some(s),
+                    effective_ttl_secs(cmd.ttl_secs, Some(*ttl_secs)),
+                    3,
+                    0x00F3_9C12,
+                )
+            }
             EnforcementAction::RevokeCredential { canary_id, .. } => (
                 "revoke_credential",
                 "Revoked",

@@ -995,3 +995,136 @@ async fn test_nat_safe_rotating_sessions_escalate_to_ip_tarpit_at_threshold() {
     let _ = s2_tx.send(true);
     t2.await.expect("join2").expect("serve2");
 }
+
+#[tokio::test]
+async fn test_nat_safe_ipv6_privacy_rotation_within_64_escalates_to_tarpit_cidr() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = SqliteStore::open(&dir.path().join("nat_v6_cidr.db")).expect("open sqlite");
+
+    let allow_v6: ipnet::IpNet = "2001:db8:cafe:1234::1/128".parse().expect("allow v6");
+    let mut policy = base_policy(DeploymentMode::ForwardAuth, vec![allow_v6]);
+    policy.nat_safe_inline_blocking = true;
+    policy.enforce.ipv6_prefix_ban_len = Some(64);
+    policy.http.check_listen_addr = Some("127.0.0.1:0".to_owned());
+
+    let engine = CanaryEngine::new(KeyRing::new(1, CANARY_SECRET, Vec::new()), Vec::new());
+    let route_tok = engine.mint_stateless(
+        CanaryKind::Route,
+        CanaryId([0xEB; 8]),
+        haldir_core::DEFAULT_HTTP_ROUTE_SCOPE,
+    );
+    let (deps, ban_table) = make_deps(vec![allow_v6], engine, Some(store.clone()), None);
+    let server = HaldirHttpServer::bind(HttpServerConfig::new(policy), deps).expect("bind");
+    let check_addr = server.check_addr().expect("check_addr");
+    let (shut_tx, shut_rx) = watch::channel(false);
+    let serve_task = tokio::spawn(server.serve(shut_rx));
+    let client = reqwest::Client::new();
+
+    // Attacker rotates 2 different IPv6 privacy addresses inside 2001:db8:cafe:1234::/64 ->
+    // below threshold (3), clean neighbor in same /64 remains allowed (NAT-safe).
+    for (ip, ua) in [
+        ("2001:db8:cafe:1234::a1", "PrivacyBot/1.0"),
+        ("2001:db8:cafe:1234::a2", "PrivacyBot/2.0"),
+    ] {
+        let trip = client
+            .get(format!("http://{check_addr}/_haldir/check"))
+            .header("X-Forwarded-For", ip)
+            .header("X-Forwarded-Uri", format!("/_internal/canary/{route_tok}"))
+            .header("User-Agent", ua)
+            .send()
+            .await
+            .expect("trip v6");
+        assert_eq!(trip.status(), StatusCode::FORBIDDEN);
+
+        let neighbor = client
+            .get(format!("http://{check_addr}/_haldir/check"))
+            .header("X-Forwarded-For", "2001:db8:cafe:1234::beef")
+            .header("X-Forwarded-Uri", "/shop")
+            .header("User-Agent", "CleanShopper/1.0")
+            .send()
+            .await
+            .expect("neighbor before threshold");
+        assert_eq!(neighbor.status(), StatusCode::OK, "neighbor in /64 allowed below threshold");
+    }
+
+    // 3rd rotated IPv6 privacy address within the SAME /64 trips -> escalates to TarpitCidr /64!
+    let trip_3 = client
+        .get(format!("http://{check_addr}/_haldir/check"))
+        .header("X-Forwarded-For", "2001:db8:cafe:1234::a3")
+        .header("X-Forwarded-Uri", format!("/_internal/canary/{route_tok}"))
+        .header("User-Agent", "PrivacyBot/3.0")
+        .send()
+        .await
+        .expect("trip 3");
+    assert_eq!(trip_3.status(), StatusCode::FORBIDDEN);
+
+    // 4th brand-new IPv6 privacy address + brand-new clean Chrome UA in the same /64 is tarpitted!
+    let rotated_4 = client
+        .get(format!("http://{check_addr}/_haldir/check"))
+        .header("X-Forwarded-For", "2001:db8:cafe:1234::9999")
+        .header("X-Forwarded-Uri", "/wp-login.php")
+        .header("User-Agent", "Mozilla/5.0 Chrome/137.0.0.0 Safari/537.36")
+        .header("Accept-Language", "it-IT,it;q=0.9")
+        .send()
+        .await
+        .expect("rotated 4");
+    assert_eq!(
+        rotated_4.status(),
+        StatusCode::FORBIDDEN,
+        "4th rotated IPv6 privacy address in same /64 must be immediately tarpitted"
+    );
+    assert_eq!(rotated_4.headers().get("x-haldir-decision").expect("decision"), "tarpit");
+    assert_eq!(rotated_4.headers().get("x-haldir-action").expect("action"), "tarpit");
+
+    // Allowlisted /128 inside the tarpitted /64 MUST still be allowed (InvAllowlistProtected).
+    let allow_resp = client
+        .get(format!("http://{check_addr}/_haldir/check"))
+        .header("X-Forwarded-For", "2001:db8:cafe:1234::1")
+        .header("X-Forwarded-Uri", "/shop")
+        .header("User-Agent", "AllowlistedMonitor/1.0")
+        .send()
+        .await
+        .expect("allowlisted in /64");
+    assert_eq!(allow_resp.status(), StatusCode::OK);
+
+    // Unrelated /64 remains completely untouched.
+    let other_64 = client
+        .get(format!("http://{check_addr}/_haldir/check"))
+        .header("X-Forwarded-For", "2001:db8:cafe:9999::1")
+        .header("X-Forwarded-Uri", "/shop")
+        .header("User-Agent", "CleanShopper/1.0")
+        .send()
+        .await
+        .expect("other /64");
+    assert_eq!(other_64.status(), StatusCode::OK);
+
+    // Durable TarpitCidr persisted to SQLite WAL.
+    let expected_cidr: ipnet::IpNet = "2001:db8:cafe:1234::/64".parse().expect("cidr");
+    let mut found_cidr = false;
+    for _ in 0..20 {
+        let active = store.list_active_enforcements_async(now_ms(), 100).await.expect("list active");
+        if active.iter().any(|c| matches!(c.action, EnforcementAction::TarpitCidr { cidr, .. } if cidr == expected_cidr)) {
+            found_cidr = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(found_cidr, "escalated TarpitCidr /64 must persist to SQLite outbox");
+
+    // `unban_cidr` cleanly clears both BanTable and SQLite WAL.
+    assert_eq!(ban_table.unban_cidr(expected_cidr), 1);
+    assert_eq!(store.unban_cidr_async(expected_cidr).await.expect("unban sqlite"), 1);
+    let after_unban = client
+        .get(format!("http://{check_addr}/_haldir/check"))
+        .header("X-Forwarded-For", "2001:db8:cafe:1234::9999")
+        .header("X-Forwarded-Uri", "/shop")
+        .header("User-Agent", "Mozilla/5.0 Chrome/137.0.0.0 Safari/537.36")
+        .send()
+        .await
+        .expect("after unban");
+    assert_eq!(after_unban.status(), StatusCode::OK);
+
+    let _ = shut_tx.send(true);
+    serve_task.await.expect("join").expect("serve");
+    store.close_async().await.expect("close sqlite");
+}

@@ -108,7 +108,7 @@ Runs a single-pass `aho-corasick` AVX2/NEON `Teddy` SIMD prefilter (`51` pattern
 | `path_traversal_lfi` | `../etc/passwd`, `/etc/passwd`, `/etc/shadow`, `/proc/self/environ`, `..\windows\win.ini`, `../wp-config.php` | `text/plain` staging configuration file |
 | `ssti_template` | `{{7*7}}`, `${7*7}`, `#{7*7}`, `{{''.__class__`, `{{config.items()}}`, `freemarker.template.utility.Execute` | `text/plain` staging environment variables |
 | `xxe_entity` | `<!ENTITY`, `SYSTEM "file://` | `text/plain` staging environment variables |
-| `webshell_probe` | Known webshell and secret/framework paths: `/alfa.php`, `/.git/config`, `/.aws/credentials`, Spring Actuator (`/actuator/env`, `heapdump`, `jolokia`), Laravel Ignition (`/_ignition/execute-solution`, `laravel.log`, `phpunit`), ASP.NET (`/elmah.axd`, `/web.config`), Rails (`/rails/info/properties`) | `text/plain` staging configuration file |
+| `webshell_probe` | Known webshell, secret, and WP/framework recon paths: `/alfa.php`, `/.git/config`, `/.aws/credentials`, `/.env.old`, `/.env.backup`, `/wp-content/debug.log`, `/wp-content/uploads/wc-logs/*`, `/wp-content/{plugins,themes}/*/readme.txt`, `changelog.txt`, `/wp-includes/wlwmanifest.xml`, Spring Actuator (`/actuator/env`, `heapdump`, `jolokia`), Laravel Ignition (`/_ignition/execute-solution`, `laravel.log`, `phpunit`), ASP.NET (`/elmah.axd`, `/web.config`), Rails (`/rails/info/properties`) | `text/plain` staging configuration file |
 
 Every decoy passes `PassiveOnlySanitizer::sanitize` and embeds a registered `AKIA` keypair plus a stateless `BearerToken`. Cross-IP AWS SigV4 replays of harvested `AKIA` keys return `403` and emit `RevokeCredential`.
 
@@ -122,9 +122,9 @@ Drop confirmed scanners in Linux kernel XDP and isolate Kubernetes pods via Cili
 
 | Layer | Mechanism | Safety Guarantee |
 | --- | --- | --- |
-| Linux XDP (`aya-ebpf`) | 1-click integrated multi-NIC XDP loader (`ebpf_program_path` + `ebpf_interfaces` / `ebpf_interface`, `DRV_MODE` with automatic `SKB_MODE` fallback; `haldir-ebpf.o` bundled in GitHub Releases + `SHA256SUMS` + Sigstore) pinning BTF maps at `/sys/fs/bpf/haldir` (`ALLOWLIST_V4`/`ALLOWLIST_V6` `LpmTrie`, exact `BLOCKLIST_V4`/`V6` `LruHashMap`, CIDR `BLOCKLIST_CIDR_V4`/`V6` `LpmTrie`, `PerCpuArray<XdpStats, 1>` packet telemetry exported as `haldir_xdp_packets_total`, 2-tag QinQ VLAN) | Kernel `LpmTrie` allowlists beat exact and CIDR blocklists (`allowlist > exact PASS_TO_TARPIT > CIDR DROP`), proven by 2 Kani harnesses and reconciled on startup & `SIGHUP` |
-| OS Firewall | `enforce.firewall_backend = "nftables" \| "pf"` with `firewall_dry_run` supporting both `DropIp` and `DropCidr` prefix bans | Allowlist CIDRs never dropped and hot-updated on `SIGHUP` |
-| Cilium Tetragon | `haldir-tetragon` streams `unix:///var/run/tetragon/tetragon.sock` (or TCP) gRPC, tails JSONL (`json_log_path`), and ingests `process_lsm` & `kprobe` events; pair with `haldir canary plant` and `deploy/tetragon/haldir-kernel-deception.yaml` | Matches `canary_path_prefixes` / `sigkill_policies` with `(binary, pid, uid)` context, emits `IsolateWorkload` or `DropIp`, and feeds [Multi-Layer Kill-Chain Correlation](../parallel-deception/#parallel-deception) |
+| Linux XDP (`aya-ebpf`) | 1-click integrated multi-NIC XDP loader (`ebpf_program_path` + `ebpf_interfaces` / `ebpf_interface`, `DRV_MODE` with automatic `SKB_MODE` fallback; Linux 6.12 verifier-clean `haldir-ebpf.o` bundled in GitHub Releases + `SHA256SUMS` + Sigstore) pinning BTF maps at `/sys/fs/bpf/haldir` (`ALLOWLIST_V4`/`ALLOWLIST_V6` `LpmTrie`, exact `BLOCKLIST_V4`/`V6` `LruHashMap`, CIDR `BLOCKLIST_CIDR_V4`/`V6` `LpmTrie` supporting both `DropCidr` `XDP_DROP` and `TarpitCidr` `PASS_TO_TARPIT`, `PerCpuArray<XdpStats, 1>` packet telemetry exported as `haldir_xdp_packets_total`, 2-tag QinQ VLAN) | Kernel `LpmTrie` allowlists beat exact and CIDR blocklists (`allowlist > exact PASS_TO_TARPIT > CIDR`), proven by 2 Kani harnesses and reconciled on startup & `SIGHUP` |
+| OS Firewall | `enforce.firewall_backend = "nftables" \| "pf"` with `firewall_dry_run` supporting both `DropIp` and `DropCidr` prefix bans (`TarpitIp`/`TarpitCidr` are never L3-dropped) | Allowlist CIDRs never dropped and hot-updated on `SIGHUP` |
+| Cilium Tetragon | `haldir-tetragon` streams `unix:///var/run/tetragon/tetragon.sock` (or TCP) gRPC, tails JSONL (`json_log_path`), and ingests `process_lsm` & `kprobe` events; pair with `haldir canary plant`, `deploy/tetragon/haldir-kernel-deception.yaml`, and `haldir tetragon emit-rce-policy` (`detect` or `enforce` `SIGKILL` against 0-day RCE/fileless/privesc) | Matches `canary_path_prefixes`, `sigkill_policies`, and `detect_policies` with `(binary, pid, uid)` context, emits `IsolateWorkload`/`DropIp` (or forensic audit in `detect`), and feeds [Multi-Layer Kill-Chain Correlation](../parallel-deception/#parallel-deception) |
 
 ```toml title="haldir.toml"
 [enforce]
@@ -134,14 +134,15 @@ ebpf_enabled = false            # Linux + --features ebpf
 ebpf_pin_path = "/sys/fs/bpf/haldir"
 # ebpf_interfaces = ["eth0", "eth1"]                           # multi-NIC attach (merged with legacy ebpf_interface)
 # ebpf_program_path = "/usr/local/share/haldir/haldir-ebpf.o"  # 1-click DRV_MODE -> SKB_MODE loader; omit to open pre-pinned maps only
-# ipv6_prefix_ban_len = 64                                     # optional: escalate native IPv6 drops to /64 DropCidr bans (16..=128)
+# ipv6_prefix_ban_len = 64                                     # optional: escalate native IPv6 drops to /64 DropCidr AND tarpits/NAT escalation to /64 TarpitCidr (16..=128)
 
 [tetragon]
 enabled = false
 # grpc_endpoint = "unix:///var/run/tetragon/tetragon.sock"     # or "http://127.0.0.1:54321"
 # json_log_path = "/var/run/cilium/tetragon/tetragon.log"
 canary_path_prefixes = ["/etc/haldir-canary"]
-sigkill_policies = ["haldir-canary-sigkill"]
+sigkill_policies = ["haldir-canary-sigkill", "haldir-anti-rce-enforce"]
+detect_policies = ["haldir-kernel-deception", "haldir-anti-rce", "haldir-anti-privesc"]
 ```
 
 <span id="outbox-sinks" />

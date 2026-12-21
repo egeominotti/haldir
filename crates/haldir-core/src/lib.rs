@@ -32,7 +32,8 @@ pub use canonical::{
     normalize_path, normalize_path_cow,
 };
 pub use classifier::{
-    ActorClass, ActorState, ContainmentState, CoreEffect, Observation, VirtualTimestamp, evaluate,
+    ActorClass, ActorState, ContainmentState, CoreEffect, Observation, VirtualTimestamp,
+    drop_action_for_ip, evaluate, ipv6_prefix_cidr_for_ip, tarpit_action_for_actor,
 };
 pub use correlator::{
     CoordinatedCampaign, KillChainLayer, KillChainStage, classify_audit_event,

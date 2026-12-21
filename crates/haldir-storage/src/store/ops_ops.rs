@@ -195,7 +195,12 @@ pub(super) fn op_unban_cidr(conn: &mut Connection, cidr: IpNet) -> Result<usize,
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
             let action: EnforcementAction = read_json_col(row, 1)?;
-            if matches!(action, EnforcementAction::DropCidr { cidr: c, .. } if canonicalize_cidr(c) == target) {
+            if matches!(
+                action,
+                EnforcementAction::DropCidr { cidr: c, .. }
+                    | EnforcementAction::TarpitCidr { cidr: c, .. }
+                    if canonicalize_cidr(c) == target
+            ) {
                 ids_to_delete.push(id);
             }
         }
@@ -251,7 +256,7 @@ fn actor_key_targets_ip(key: &ActorKey, canon: IpAddr) -> bool {
 fn action_targets_ip(action: &EnforcementAction, canon: IpAddr) -> bool {
     match action {
         EnforcementAction::DropIp { ip, .. } => canonical_ip(*ip) == canon,
-        EnforcementAction::DropCidr { .. } => false,
+        EnforcementAction::DropCidr { .. } | EnforcementAction::TarpitCidr { .. } => false,
         EnforcementAction::TarpitIp { actor, .. } => actor_key_targets_ip(actor, canon),
         EnforcementAction::RevokeCredential { .. }
         | EnforcementAction::IsolateWorkload { .. }
