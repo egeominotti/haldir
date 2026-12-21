@@ -89,3 +89,20 @@ Configured in [crates/haldir-core/src/policy/waf.rs](../crates/haldir-core/src/p
 - `SqliteStore` pre-creates DB files with `0600`, validates `(dev, ino)` identity against symlink swaps on primary DB and `-wal`/`-shm` sidecars.
 - `RotatingAuditWriter` enforces `0600` and refuses symlinks on open, write, external unlink/reopen, and `.1..N` rotation slots.
 - `haldir-llm` redacts/scrubs API keys from debug/log output.
+
+## 9. Edge AI Behavioral Micro-Sidecar (`haldir-sentinel`, `v0.3.0`)
+
+Haldir Sentinel runs an isolated, opt-in pure-safe Rust micro-sidecar (`crates/haldir-sentinel`, zero `tokio`/`clap`/`serde`/`unsafe`, static musl PIE `< 500 KiB` CI-gated) decoupled from the `haldir` data plane over a local Unix domain socket:
+
+- **Signed `.hmdl` v1 Model Trust Boundary (`crates/haldir-sentinel/src/hmdl.rs`)**:
+  - Offline models are trained via `haldir-sentinel-train` on zero-PII behavioral feature vectors and signed with NIST FIPS 204 `ML-DSA-65` over `HMDL_SIG_DOMAIN || header[0..112]` (empty FIPS 204 context `&[]`). Offline signing keys (`.sk`, mode `0600`), `.hmdl`, and `.hds` files are never committed to git.
+  - On startup, `haldir-sentinel` rejects symlinks, non-regular files, world-writable files, inode swaps during open (`dev`/`ino` check), oversized files (`> MAX_HMDL_BYTES`), bad magic/version/length, invalid `ML-DSA-65` signatures (**verified before tensor parsing or binding the Unix socket**), invalid constant-time BLAKE3 payload digests, missing/mismatched tensors, non-finite `f32` values (`NaN`/`Inf`), and negative quantization scales fail-closed.
+- **Socket Peer Authentication & Verdict MAC (`crates/haldir-sentinel-proto/src/wire.rs`, `crates/haldir-sentinel/src/server.rs`)**:
+  - Linux `SO_PEERCRED` enforcement (`--allow-uid` / `--allow-gid`) gates connecting peers on the `0660` Unix socket (`MAX_CONCURRENT_PEERS = 8`, bounded non-blocking reads/writes and idle/frame timeouts).
+  - Every `92 B` verdict frame carries a 32-byte keyed `BLAKE3` tag (`derive_key("haldir-sentinel-verdict-mac-v1", secret)` with domain `b"haldir-sentinel-verdict-v1"`), verified in constant time via `subtle::ConstantTimeEq`. Secret keyfiles reject symlinks, non-regular files, world-accessible bits (`mode & 0o007 != 0`), inode swaps, `< 16` bytes, and `> 4096` bytes.
+- **Defense-in-Depth Confinement (`crates/haldir-sentinel/src/sandbox.rs`, `deploy/systemd/haldir-sentinel.service`)**:
+  - Pre-loop Linux Landlock `ABI::V5` grants read-only non-execute access strictly to `.hmdl`, `.pk`, and the secret keyfile, and read-write non-execute access strictly to the Unix socket parent directory (zero execute rights, zero root `/` rule).
+  - Bundled `deploy/systemd/haldir-sentinel.service` adds `PrivateNetwork=yes`, `RestrictAddressFamilies=AF_UNIX`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`, `CapabilityBoundingSet=`, `MemoryDenyWriteExecute=yes`, `RestrictNamespaces=yes`, `LockPersonality=yes`, `SystemCallArchitectures=native`, and `MemoryMax=64M`.
+- **Safe Operational Defaults & Precedence**:
+  - Strictly opt-in (`sentinel.enabled = false` by default) and defaults to `sentinel.mode = "shadow"` (observe/log/metrics only, zero active enforcements).
+  - Even in `mode = "tarpit"`, verdicts map strictly to reversible passive tarpit actions (`edge_sentinel:*`, `KillChainLayer::EdgeSentinel`) — **never** `DropIp` or `DropCidr` — and `allowlist_cidrs` unconditionally supersedes every sentinel verdict.

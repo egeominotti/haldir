@@ -2,6 +2,22 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Haldir Sentinel (`v0.3.0` target, `feat/haldir-sentinel`) — Release Packaging, Proxmox KVM Verification & Real Fleet Calibration
+
+- **Release Packaging (`.github/workflows/release.yml`)**:
+  - Added `build-sentinel` (`haldir-sentinel-linux-{x64,arm64}-musl.tar.gz`, nightly `build-std=std,panic_abort` + `optimize_for_size` + `panic=immediate-abort`, bundling `haldir-sentinel` + `deploy/systemd/haldir-sentinel.service`, hard CI gate `test "$SENTINEL_BYTES" -lt 512000`) and `build-sentinel-train` (`haldir-sentinel-train-linux-{x64,arm64}-musl.tar.gz`, stable `1.98` `-O3` release), automatically included in `SHA256SUMS`, Sigstore provenance attestations, and GitHub Release assets.
+- **Proxmox KVM Linux `6.12.118` Verification (`AMD Ryzen 9 9950X`, `VM 906` purged cleanly)**:
+  - `cargo test -p haldir-sentinel --locked` (`3 + 7` pass) and `cargo test -p haldir-cli --test sentinel_sidecar_e2e --locked` (`4` pass).
+  - Stripped `x86_64-unknown-linux-musl` Static PIE `haldir-sentinel`: **`208,632 B` (`203.74 KiB`)** (`text=203,854`, `data=2,168`, `bss=4,280`, `.tar.gz`: `92,201 B`), `GNU_RELRO`, NX, zero `INTERP`/`NEEDED`; `haldir` (`--features ebpf`): **`9,388,304 B`** (`+53,752 B` / `+52.49 KiB` vs live `v0.2.25` `9,334,552 B`).
+  - Live Landlock `ABI::V5` (without `--no-sandbox`): `NoNewPrivs=1`, `stderr=''`, `idle_cpu_ticks_1s=0`.
+  - Single-core CPU inference (`300` windows, pinned core `4`): mean **`1.4183 ms`**, p50 `1.4012 ms`, p95 `1.4992 ms`, p99 `1.5224 ms`.
+  - Live A/B `/_haldir/check` (`32,000` reqs, 16 threads): baseline `10,529.9 req/s` (p50 `1.223 ms`, p99 `4.964 ms`, PSS `12,564 kB`) vs streaming `32,300` events live to `haldir-sentinel` `10,497.4 req/s` (`-0.31%`, p50 `1.221 ms` / `-0.16%`, p99 `4.979 ms` / `+0.30%`, `haldir` PSS `12,600 kB`, `haldir-sentinel` live PSS **`4,680 kB` / `4.57 MiB`**).
+- **Real 6-Server Fleet `sentinel-v1.hmdl` Calibration (offline `~/.haldir-mesh-pki/`, temp `.hds` deleted)**:
+  - Streamed read-only zero-PII Caddy windows from `nowhopstore` (`2,926`), `dmluxurybrands-com` (`2,500`), `franzstore` (`783`), `modernist-shop-com` (`262`), `evbets` (`76`), and `evbets-staging` (`14`) = `6,561` real benign + `8,000` synthetic (`gen-sim --seed 42`) = `14,561` total (`11,684` train / `2,877` val, zero session overlap).
+  - 12 epochs (`lr=0.002`, `batch=32`, `1m51s`): `cls_loss 0.0949 -> 0.0001`, `ae_loss 0.3396 -> 0.0176`; held-out `tarpit (>= 0.9200)` `benign_fpr=0.0000%`, `attack_recall=100.00%`; `shadow (>= 0.7500)` `benign_fpr=0.0596%`, `attack_recall=100.00%`; `anomaly_mse_q16=98683 (1.5058)`; verified `ML-DSA-65` `.hmdl v1` (`model_id=93aeaa099ac2fedc7823539f408c96a3`, `2,140,493 B`).
+  - *Note*: Attack validation classes are synthetic (`gen-sim`), so deploy in `mode = "shadow"` first to gather real attacker traces before enabling `tarpit`.
+- **Mandatory Gate (`./scripts/verify-all.sh`)**: **PASS** (exit `0`, 8/8 invariants across `328` files/`15` entrypoints, shell syntax, `test-install.sh`, Clippy `-D warnings`, full `cargo test --workspace`, `everystate` TLA+, 200-seed DST `0` violations, `haldir eval` `F1=0.9091` / `0.0000` FP; Kani skipped locally).
+
 ## Verified `v0.2.25` Ultra-Compact `build-std` + `panic=immediate-abort` Linux Releases
 
 - **Zero-Loss Stdlib Size Compaction (`.github/workflows/release.yml`)**:

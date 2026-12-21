@@ -8,28 +8,31 @@ Dependencies flow strictly inward — lower layers never import upper layers, an
 
 ```text
 Layer 0 — Pure Sans-IO Core & Kernel ABI (zero I/O, zero async, zero clocks/RNG)
-  ├── haldir-core          (FSM, canaries, stealth, zero-rule WAF, SIMD traps, correlator, VFS, sanitizer)
-  └── haldir-ebpf-common   (#![no_std] XDP ABI structs + XdpStats + evaluate_xdp_lookup_with_cidr + Kani proofs)
+  ├── haldir-core           (FSM, canaries, stealth, zero-rule WAF, SIMD traps, correlator, VFS, sanitizer)
+  ├── haldir-ebpf-common    (#![no_std] XDP ABI structs + XdpStats + evaluate_xdp_lookup_with_cidr + Kani proofs)
+  └── haldir-sentinel-proto (pure wire frames, DualHeadDilatedConvMlpV1 arch constants, .hmdl v1 format, BLAKE3 MAC)
           │
           ▼
 Layer 1 — Persistence, LLM & Enforcement Adapters
-  ├── haldir-storage       (real SQLite WAL single-writer store, canary registry, llm_call_events, transactional outbox)
-  ├── haldir-llm           (OpenAI-compatible Tier-1/Tier-2 client, circuit breakers, sanitizer gate)
-  ├── haldir-enforce       (lock-free ArcSwap BanTable + CIDR, nftables/pf, multi-NIC aya XDP + stats, PQ webhooks, PeerSyncEnforcer, sinks)
-  └── haldir-ebpf          (excluded Linux aya-ebpf XDP ELF: LpmTrie allowlist + exact/CIDR blocklists + PerCpuArray stats)
+  ├── haldir-storage        (real SQLite WAL single-writer store, canary registry, llm_call_events, transactional outbox)
+  ├── haldir-llm            (OpenAI-compatible Tier-1/Tier-2 client, circuit breakers, sanitizer gate)
+  ├── haldir-enforce        (lock-free ArcSwap BanTable + CIDR, nftables/pf, multi-NIC aya XDP + stats, PQ webhooks, PeerSyncEnforcer, sinks)
+  └── haldir-ebpf           (excluded Linux aya-ebpf XDP ELF: LpmTrie allowlist + exact/CIDR blocklists + PerCpuArray stats)
           │
           ▼
 Layer 2 — Protocol & Telemetry Surface Adapters (ZERO sibling coupling)
-  ├── haldir-http          (HTTP/1.0-1.1/2/3 + WebSocket proxy, PQ-TLS 1.3 + live cert reload, WAF, LLM tarpit, decoys)
-  ├── haldir-ssh           (PQ russh honeypot, strict 2-cred auth, live SIGHUP reload, Ubuntu VFS, lateral, slow tarpit)
-  ├── haldir-tetragon      (Cilium Tetragon JSONL + Unix/TCP gRPC ingestion with live SIGHUP policy reload)
-  └── haldir-decoy         (opt-in Redis RESP, MySQL v10, PostgreSQL v3, Elasticsearch HTTP decoys + live SIGHUP reload)
+  ├── haldir-http           (HTTP/1.0-1.1/2/3 + WebSocket proxy, PQ-TLS 1.3 + live cert reload, WAF, LLM tarpit, decoys)
+  ├── haldir-ssh            (PQ russh honeypot, strict 2-cred auth, live SIGHUP reload, Ubuntu VFS, lateral, slow tarpit)
+  ├── haldir-tetragon       (Cilium Tetragon JSONL + Unix/TCP gRPC ingestion with live SIGHUP policy reload)
+  └── haldir-decoy          (opt-in Redis RESP, MySQL v10, PostgreSQL v3, Elasticsearch HTTP decoys + live SIGHUP reload)
           │
           ▼
-Layer 3 — Verification, Fuzzing & Sole Composition Root
-  ├── haldir-sim           (Zero-Mock deterministic simulation, Honeyval eval, TLA+ trace exporter, profiling harness)
-  ├── fuzz/                (excluded cargo-fuzz crate: 13 libfuzzer-sys parser/deception/decoy/DLP targets)
-  └── haldir-cli           (sole binary composition root: CLI, Landlock sandbox, flat SIEM telemetry, SIGHUP, TUI, reports)
+Layer 3 — Verification, Fuzzing, Edge AI Micro-Sidecar & Sole Composition Root
+  ├── haldir-sim            (Zero-Mock deterministic simulation, Honeyval eval, TLA+ trace exporter, profiling harness)
+  ├── haldir-sentinel       (standalone <500 KiB pure-safe Rust INT8 Edge AI Unix-socket sidecar, Landlock ABI::V5, SO_PEERCRED)
+  ├── haldir-sentinel-train (offline pure-Rust trainer, Caddy PII-stripped extractor, INT8 calibrator, ML-DSA-65 signer)
+  ├── fuzz/                 (excluded cargo-fuzz crate: 13 libfuzzer-sys parser/deception/decoy/DLP targets)
+  └── haldir-cli            (sole binary composition root: CLI, Landlock sandbox, flat SIEM telemetry, SIGHUP, TUI, reports)
 ```
 
 ## 2. Domain & Crate Map
@@ -38,6 +41,7 @@ Layer 3 — Verification, Fuzzing & Sole Composition Root
 | --- | --- | --- | --- |
 | `crates/haldir-core` | 0 | Pure Sans-IO state machine (`classifier`), `CanaryEngine` + polymorphic stealth helpers (`canary/stealth.rs`), `PassiveOnlySanitizer` + `SafeDeceptionPayload`, SIMD exploit traps (`exploit_traps`), opt-in zero-rule syntactic/behavioral WAF (`waf`), multi-layer kill-chain correlator (`correlator.rs`), canonicalizer, PROXY protocol v2, router budget, Ubuntu VFS (`vfs`), and config policies (`policy`) | *(none)* |
 | `crates/haldir-ebpf-common` | 0 | `#![no_std]` XDP map ABI (`BlockEntry`, `Ipv6Key`, `XdpStats`, `evaluate_xdp_lookup_with_cidr`) shared by kernel eBPF and userspace + 2 `#[kani::proof]` harnesses | *(none)* |
+| `crates/haldir-sentinel-proto` | 0 | Pure Sans-IO fixed-size Unix socket frames (`112 B` event, `92 B` verdict, `16 B` heartbeat), `DualHeadDilatedConvMlpV1` architecture constants (`2,098,548` params, 53 tensors), `.hmdl` v1 envelope format, and constant-time keyed BLAKE3 verdict MAC (`blake3`, `subtle` only) | *(none)* |
 | `crates/haldir-ebpf` | 1 | Linux `aya-ebpf` XDP program (`exclude`d from root workspace); BTF `.maps`, `LpmTrie` CIDR allowlists (`ALLOWLIST_V4`/`ALLOWLIST_V6`), exact `LruHashMap` + CIDR `LpmTrie` blocklists (`BLOCKLIST_CIDR_V4`/`V6`), `PerCpuArray<XdpStats, 1>`, 2-tag QinQ VLAN parser | `haldir-ebpf-common` |
 | `crates/haldir-storage` | 1 | Dedicated writer-thread SQLite WAL store (`PRAGMA journal_mode = WAL`, `temp_store = MEMORY`, `0600` symlink-safe files), canary store, durable `llm_call_events` accounting, transactional outbox with per-row poison-pill dead-lettering | `haldir-core` |
 | `crates/haldir-llm` | 1 | Bounded OpenAI-compatible multi-tier deception LLM client with circuit breakers, scrubbed API keys, and mandatory `PassiveOnlySanitizer` output gating | `haldir-core` |
@@ -47,6 +51,8 @@ Layer 3 — Verification, Fuzzing & Sole Composition Root
 | `crates/haldir-tetragon` | 2 | Cilium Tetragon JSONL log + Unix/TCP gRPC (`protox` pure-Rust) ingestion for `kprobe`/`process_lsm` host canary and credential-harvest telemetry with live `TetragonReloadHandle` | `haldir-core`, `haldir-enforce`, `haldir-storage` |
 | `crates/haldir-decoy` | 2 | Opt-in `[decoy_services]` network deception listeners (Redis RESP, MySQL v10, PostgreSQL wire v3, Elasticsearch HTTP) wired behind `DecoyServicesConfig`, `DecoyReloadHandle`, and `KillChainLayer::DecoyService` | `haldir-core`, `haldir-enforce`, `haldir-storage` |
 | `crates/haldir-sim` | 3 | Zero-Mock deterministic simulation testing (`haldir sim`), Honeyval adversarial benchmark (`haldir eval`), Rust-to-TLA+ trace exporter (`examples/export_tla_trace.rs`), and Proxmox profiling micro-harness (`examples/profile_harness.rs`) | `haldir-core`, `haldir-enforce`, `haldir-storage` |
+| `crates/haldir-sentinel` | 3 | Standalone `< 500 KiB` pure-safe Rust Edge AI micro-sidecar (`haldir-sentinel` binary, zero `clap`/`tokio`/`serde`): fail-closed `ML-DSA-65` + BLAKE3 `.hmdl` v1 loader, INT8 dilated-conv + MLP + benign-AE inference, Linux `SO_PEERCRED` Unix socket server (`0660`), pre-loop Landlock `ABI::V5` confinement | `haldir-sentinel-proto` |
+| `crates/haldir-sentinel-train` | 3 | Standalone offline pure-Rust trainer (`haldir-sentinel-train` binary): `keygen`, zero-PII streaming Caddy JSON log extractor (`extract-caddy`), deterministic 4-class synthetic generator (`gen-sim`), multi-threaded AdamW/CE+AE trainer, INT8 per-channel quantizer & FPR calibrator, `ML-DSA-65` signer, and `verify-hmdl` | `haldir-sentinel-proto` |
 | `fuzz/` | 3 | Excluded `cargo-fuzz` workspace with 13 panic-free `libfuzzer-sys` targets (`fuzz_camouflage`, `fuzz_canonical`, `fuzz_decoy_{elastic,mysql,postgres,redis}`, `fuzz_exploit_traps`, `fuzz_proxy_v2`, `fuzz_response_dlp`, `fuzz_sanitizer`, `fuzz_tetragon_json`, `fuzz_vfs_shell`, `fuzz_waf`) | `haldir-core`, `haldir-decoy`, `haldir-tetragon` |
 | `crates/haldir-cli` | 3 | Sole composition root (`haldir` binary): `init`, `run`, `validate-config`, `canary` (`generate`/`revoke`/`list`/`plant`), `sim`, `eval`, `top`, `report`, `bans` (`list`/`unban`/`ban-cidr`/`dead-letters`/`requeue-dead-letters`), `unban`, `check` (with Zero-Rule WAF), `update` (SHA-256 + `.prev` rollback + offline), `doctor`, `status`, `reload`, `test-alert`, `emit-bait`, `emit-wp-plugin`; pre-Tokio Linux Landlock sandbox (`sandbox.rs`), flat SIEM `RotatingAuditWriter`, `SIGHUP` hot-reload, retention pruner, bounded 5s shutdown | All userspace crates (`haldir-ebpf-common` transitive via `haldir-enforce`; `haldir-ebpf` excluded) |
 
@@ -70,6 +76,7 @@ Mechanically verified by `./scripts/check-agent-invariants.sh`:
 | **Lock-Free Enforcement & Lock Hierarchy** | `crates/haldir-enforce/src/ban_table/mod.rs`, `crates/haldir-http/src/persist.rs`, `crates/haldir-http/src/admin_ops.rs`, `crates/haldir-ssh/src/persist.rs` | Hot-path reads use lock-free `ArcSwap<BanSnapshot>::load()`. Mutations serialize behind `BanTable::write_mu`. Strict acyclic lock order: **`actors` -> `BanTable::write_mu`** (never reverse). Zero `std::sync::MutexGuard` held across `.await`; poison recovery via `unwrap_or_else(PoisonError::into_inner)`. |
 | **Zero-Fingerprint Stealth Surface** | `crates/haldir-core/src/canary/stealth.rs`, `crates/haldir-http/src/stealth_bait.rs`, `crates/haldir-ssh/src/auth_policy.rs` | Standard RFC 8288 `Link: <<stealth_path>>; rel="describedby"` (appended, never overwriting upstream `Link`), `X-Request-Id` (inserted only if absent), per-node stealth prefix (`STEALTH_BAIT_PREFIXES` or `http.bait_path_prefix`), 60s + path-scoped polymorphic BLAKE3 + stateless HMAC-SHA256 tokens, opt-in JSON `_trace` (`http.inject_json_canaries`), and strict 2-cred constant-time SSH auth rejecting unknown public keys by default. |
 | **Process Confinement & Binary Hardening** | `crates/haldir-cli/src/sandbox.rs`, `crates/haldir-cli/src/main.rs`, `crates/haldir-storage/src/store/mod.rs`, `.github/workflows/release.yml` | Pure-Rust Linux Landlock `ABI::V5` applied in `main.rs` **while single-threaded before constructing the Tokio runtime** so all threads inherit confinement atomically (`haldir_landlock_enforced` gauge); SQLite enforces `PRAGMA temp_store = MEMORY` so temp files never require `/tmp` write access; release builds ship glibc Full RELRO/BIND_NOW/PIE and musl Static PIE with CycloneDX 1.5 SBOM + Sigstore provenance. |
+| **Zero-Latency Edge AI Sidecar Bridge** | `crates/haldir-core/src/policy/sentinel.rs`, `crates/haldir-sentinel-proto`, `crates/haldir-sentinel`, `crates/haldir-http`, `crates/haldir-cli` | Opt-in (`sentinel.enabled = false`, `mode = "shadow"` default). `haldir` streams fixed `112 B` zero-PII behavioral event frames over a bounded non-blocking channel (`queue_capacity = 2048`) to the standalone `haldir-sentinel` Unix domain socket (`/run/haldir/sentinel.sock`); zero blocking or model weights on the HTTP `/_haldir/check` hot path (`haldir-cli` carries zero Cargo dependency on `haldir-sentinel` or `haldir-sentinel-train`). Verdicts return as keyed BLAKE3-MAC-authenticated `92 B` frames, honoring `allowlist_cidrs` unconditionally and never emitting `DropIp`/`DropCidr`. |
 
 ## 5. Current Hot Spots & Active Work Areas
 

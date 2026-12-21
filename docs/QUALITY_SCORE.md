@@ -25,6 +25,7 @@ Honest, evidence-backed quality grades across every Haldir domain and architectu
 | **Storage & Outbox** (`haldir-storage`, `haldir-enforce`) | **A** | Real SQLite WAL single-writer, Schema V3 `runtime_counters`, expired outbox idempotency re-arming (`ON CONFLICT DO UPDATE`), loop-free `PeerSyncEnforcer` + `op_record_peer_sync_durable` (`status='delivered'`), pending+delivered boot rehydration, `PRAGMA temp_store = MEMORY`, `llm_call_events`, CIDR unban (`DropCidr`+`TarpitCidr`), `0600` symlink-safe DB/WAL/SHM, poison-pill dead-lettering, `O(N)` `apply_batch` | None known |
 | **Supply Chain, Landlock & Fuzzing** (`deny.toml`, `sandbox.rs`, `sandbox_exec.rs`, `fuzz/`) | **A** | `cargo-deny`/`cargo-audit` CI (zero `ring`), CycloneDX 1.5 SBOM + Sigstore, `readelf` Full RELRO/BIND_NOW/PIE, pre-Tokio Landlock `ABI::V5` + `haldir sandbox -- <CMD>` backend W^X confinement, 13 libFuzzer targets | Verified live on KVM (`D10`–`D12`) |
 | **CLI, TUI & Forensic Reports** (`haldir-cli`) | **A** | `siem_logging.rs`, `day2_ops.rs`, `report_forensics.rs` (real `defender_llm_calls`), `concurrency_stress.rs`, `update_doctor_status_real.rs` (`svc_perms` non-root reload check), `top_and_profiles.rs` (persistent V3 counters + DLP/XDP/H3/WS/LLM/PG), CIDR bans CLI, live `SIGHUP` across all subsystems | Verified live on KVM (`D01`–`D14`) |
+| **Edge AI Behavioral Micro-Sidecar** (`haldir-sentinel-proto`, `haldir-sentinel`, `haldir-sentinel-train`) | **B** | Linux 6.12 musl Static PIE `208,632 B` (`< 500 KiB` CI gate), Landlock `ABI::V5` (`NoNewPrivs=1`), `sentinel_sidecar_e2e.rs` (4/4), Proxmox KVM A/B `/_haldir/check` (`-0.31%` RPS, `-0.16%` p50), `1.42 ms/window` CPU inference, `4.57 MiB` PSS, 6-server `sentinel-v1.hmdl` (`tarpit FPR=0.0000%`, `recall=100.00%` vs synthetic attacks) | Keep in `shadow` mode until live real-world attacker windows are collected; `haldir` musl binary delta vs live `v0.2.25` is `+52.49 KiB` |
 
 ## 3. Architectural Layers Scorecard
 
@@ -33,7 +34,7 @@ Honest, evidence-backed quality grades across every Haldir domain and architectu
 | **Layer 0 — Pure Sans-IO Core & Kernel ABI** | `haldir-core`, `haldir-ebpf-common` | **A** | Zero I/O, zero async, zero panics, 19 Kani proofs, TLA+ trace refined |
 | **Layer 1 — Persistence, LLM & Enforce** | `haldir-storage`, `haldir-llm`, `haldir-enforce`, `haldir-ebpf` | **A** | Lock-free `ArcSwap<BanSnapshot>` + LPM CIDR (`DropCidr`/`TarpitCidr`), multi-NIC Linux 6.12 XDP + `PerCpuArray` stats, strict `actors -> write_mu` order, V3 `0600` WAL |
 | **Layer 2 — Surface Adapters** | `haldir-http`, `haldir-ssh`, `haldir-tetragon`, `haldir-decoy` | **A** | Zero sibling coupling enforced across all 4 surface adapters; HTTP/1.0-3 + WS + Response DLP + live `SIGHUP` reload |
-| **Layer 3 — Verification & Composition Root** | `haldir-sim`, `fuzz/`, `haldir-cli` | **A** | Sole composition root, 13 fuzz targets, 14-domain Proxmox E2E torture suite, Harness Engineering 8/8 checks wired & verified |
+| **Layer 3 — Verification & Composition Root** | `haldir-sim`, `haldir-sentinel`, `haldir-sentinel-train`, `fuzz/`, `haldir-cli` | **A** | Sole composition root, `< 500 KiB` isolated Edge AI sidecar (`208,632 B` musl PIE), 13 fuzz targets, 14-domain Proxmox E2E torture suite, Harness Engineering 8/8 checks wired & verified |
 
 ## 4. Proxmox KVM Verified Benchmark Snapshot (`v0.2.2` Baseline)
 
@@ -69,3 +70,37 @@ Measured identically BEFORE vs AFTER inside an ephemeral Proxmox KVM Linux VM (`
 - **`v0.2.23`**: Promoted 6-VM Proxmox KVM `C14` finding (`sudo haldir peer revoke` breaking `0640 root:haldir` ownership on `User=haldir` `SIGHUP` reload) into atomic symlink-safe `create_new` + `fsync` + `uid:gid` preservation across `peer_revoke.rs`, `peer_apply.rs`, and `init.rs`, and hardened `D14` Python test backend backlog (`request_queue_size = 256`).
 - **`v0.2.24`**: Zero-loss Linux binary & RSS reduction verified BEFORE/AFTER on 16-vCPU Proxmox KVM (`20.11 -> 10.97 MiB` plain release ELF `-45.5%`; `20.70 -> 10.88 MiB` release-flags ELF / `4.88 MiB` `.tar.gz`; live HTTP `/_haldir/check` `+2.0%` RPS `10,198 -> 10,402 req/s`, `p50 -2.8%`, `p99 -2.4%`, `callgrind` Ir `0.0%` delta) via hot-path-protected `opt-level = "z"` (`haldir-core`/`blake3`/`aho-corasick` at `-O3`), `russh`/`tonic`/`clap`/`tracing-subscriber` (`Targets`) feature pruning, `lld --gc-sections --icf=safe` + `force-unwind-tables=no` + C `-Os` + `LIBSQLITE3_FLAGS`, and `llvm-strip -g` on `haldir-ebpf.o` (`138.9 KiB -> 15.6 KiB`, preserving `.BTF`/`.maps`/`xdp`).
 - **`v0.2.25`**: Added `-Z build-std=std,panic_abort -Z build-std-features=optimize_for_size` + `-C panic=immediate-abort` + `-Z location-detail=none` to Linux Release CI (zero business logic change; CI/Clippy/Kani/TLA+ remain on Rust stable `1.98`).
+- **`v0.3.0` (`feat/haldir-sentinel`)**: Added isolated `< 500 KiB` Edge AI behavioral micro-sidecar (`haldir-sentinel-proto`, `haldir-sentinel`, `haldir-sentinel-train`), `.github/workflows/release.yml` hard `< 512,000 B` CI gate, Proxmox KVM Linux `6.12.118` verification (`VM 906` purged), and first real 6-server fleet `sentinel-v1.hmdl` calibration.
+
+## 6. Proxmox KVM Verified Haldir Sentinel Benchmark & Real Fleet Calibration (`v0.3.0`)
+
+Measured inside an ephemeral Proxmox KVM Debian 13 Linux `6.12.118` VM (`AMD Ryzen 9 9950X 16-Core`, `--cpu host --balloon 0`, ASLR off, `rustc 1.98.1` + `rustc 1.103.0-nightly 2026-12-20`; `VM 906` destroyed with `--purge`):
+
+| Metric | Measured Value | Target / Gate |
+| --- | ---: | --- |
+| `haldir-sentinel` static musl PIE (`x86_64-unknown-linux-musl`) | **`208,632 B` (`203.74 KiB`)** (`text=203,854`, `data=2,168`, `bss=4,280`) | `< 512,000 B` (`500 KiB` hard CI gate) |
+| `haldir-sentinel-linux-x64-musl.tar.gz` (binary + systemd unit) | **`92,201 B` (`90.04 KiB`)** | — |
+| `haldir` static musl PIE (`--features ebpf`) | **`9,388,304 B` (`8.95 MiB`, `.tar.gz`: `4,369,687 B`)** | `+53,752 B` (`+52.49 KiB`, `+0.58%`) vs live `v0.2.25` (`9,334,552 B`) |
+| Linux tests (`haldir-sentinel` + `sentinel_sidecar_e2e`) | `3 + 7 + 4` passed, `0` failed | All pass |
+| `Landlock ABI::V5` (no `--no-sandbox`, `stderr=''`) | **`NoNewPrivs=1`**, `idle_cpu_ticks_1s=0` | Enforced cleanly |
+| Single-core CPU inference (`300` windows, pinned core `4`) | Mean **`1.4183 ms`**, p50 `1.4012 ms`, p95 `1.4992 ms`, p99 `1.5224 ms` (`1.3732–1.5978 ms`) | `< 2.0 ms/window` |
+| `/_haldir/check` A/B (`32,000` reqs, 16 threads, cores `0-1` vs `2-3`) | Baseline: `10,529.9 req/s`, p50 `1.223 ms`, p95 `3.494 ms`, p99 `4.964 ms` | — |
+| `/_haldir/check` + live `haldir-sentinel` (`32,300` events streamed, core `4`) | `10,497.4 req/s` (**`-0.31%`**), p50 `1.221 ms` (**`-0.16%`**), p95 `3.530 ms` (`+1.03%`), p99 `4.979 ms` (`+0.30%`) | `~0.0%` regression |
+| `haldir` memory (`VmRSS` / `Pss`) | Baseline `12,568` / `12,564 kB` -> Sentinel `12,604` / `12,600 kB` (`+36 kB`) | Minimal overhead |
+| `haldir-sentinel` live memory under load | `VmRSS = 4,688 kB`, **`Pss = 4,680 kB` (`4.57 MiB`)** | `< 16 MiB` PSS |
+
+### Real 6-Server Fleet `sentinel-v1.hmdl` Calibration (Zero Raw Logs Saved Locally)
+
+Extracted read-only over SSH pipes into zero-PII `.hds` windows (`nowhopstore`: 2,926; `dmluxurybrands-com`: 2,500; `franzstore`: 783; `modernist-shop-com`: 262; `evbets`: 76; `evbets-staging`: 14 = **`6,561` real benign windows**) + `8,000` synthetic windows (`gen-sim --seed 42`) = **`14,561` total** -> grouped split **`11,684` train / `2,877` val** (zero session overlap), trained 12 epochs (`lr=0.002`, `batch=32`, `1m51s` local release), signed with offline `ML-DSA-65` (`model_id=93aeaa099ac2fedc7823539f408c96a3`, `2,098,548` params, `53` tensors, `2,140,493 B`, verified via `verify-hmdl`; temp `.hds` deleted):
+
+| Truth \ Predicted | `benign_human` | `stealth_ai` | `evasive_scrp` | `slow_attack` | Raw Recall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `benign_human` (`1,677`) | `1,675` | `0` | `0` | `2` | `99.88%` |
+| `stealth_ai` (`400`) | `0` | `400` | `0` | `0` | `100.00%` |
+| `evasive_scrp` (`400`) | `0` | `0` | `400` | `0` | `100.00%` |
+| `slow_attack` (`400`) | `0` | `0` | `0` | `400` | `100.00%` |
+
+- **Calibrated `tarpit` (`>= 60292 / 0.9200`)**: `benign_fpr = 0.0000%` (`0 / 1,677`), `attack_recall = 100.00%` (`1,200 / 1,200`)
+- **Calibrated `shadow` (`>= 49152 / 0.7500`)**: `benign_fpr = 0.0596%` (`1 / 1,677`), `attack_recall = 100.00%` (`1,200 / 1,200`)
+- **Anomaly MSE threshold**: `anomaly_mse_q16 = 98683` (`1.5058`)
+- **Caveat**: Attack classes in `v1` are synthetic (`gen-sim`); operators should run `sentinel.mode = "shadow"` first to gather real-world attack windows before enabling `tarpit` mode.

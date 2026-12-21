@@ -119,6 +119,174 @@ jobs:
           path: dist/${{ matrix.artifact }}.tar.gz
           if-no-files-found: error
 
+  build-sentinel:
+    name: Build (${{ matrix.artifact }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: haldir-sentinel-linux-x64-musl
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            rustflags: "-C target-feature=+crt-static -C relocation-model=pic -C force-unwind-tables=no -Z unstable-options -C panic=immediate-abort -Z location-detail=none -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--gc-sections,--icf=safe"
+          - artifact: haldir-sentinel-linux-arm64-musl
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            rustflags: "-C target-feature=+crt-static -C relocation-model=pic -C force-unwind-tables=no -Z unstable-options -C panic=immediate-abort -Z location-detail=none -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--gc-sections,--icf=safe"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          missing=""
+          command -v ld.lld >/dev/null 2>&1 || missing="$missing lld"
+          command -v musl-gcc >/dev/null 2>&1 || missing="$missing musl-tools"
+          if [ -n "$missing" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends $missing
+          fi
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+          targets: ${{ matrix.target }}
+          components: rust-src
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-sentinel-${{ matrix.artifact }}
+          cache-on-failure: true
+
+      - name: Build haldir-sentinel (build-std optimize_for_size + immediate-abort + hardened musl)
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+          CFLAGS: "-Os -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections"
+          CXXFLAGS: "-Os -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections"
+        run: |
+          cargo +nightly build --release \
+            -Z build-std=std,panic_abort \
+            -Z build-std-features=optimize_for_size \
+            -p haldir-sentinel --target ${{ matrix.target }}
+          git diff --exit-code Cargo.lock
+
+      - name: Enforce < 500 KiB size gate, verify ELF hardening, and package tarball
+        run: |
+          SENTINEL_BIN="target/${{ matrix.target }}/release/haldir-sentinel"
+          SENTINEL_BYTES="$(stat -c%s "$SENTINEL_BIN")"
+          echo "haldir-sentinel (${{ matrix.target }}) stripped size: ${SENTINEL_BYTES} bytes"
+          test "$SENTINEL_BYTES" -lt 512000
+          "$SENTINEL_BIN" --version
+          readelf -h "$SENTINEL_BIN" | grep -E 'Type:|Machine:'
+          readelf -Wl "$SENTINEL_BIN" | grep -E 'GNU_RELRO|GNU_STACK|INTERP' || true
+          readelf -Wl "$SENTINEL_BIN" | grep -q 'GNU_RELRO'
+          ! readelf -Wl "$SENTINEL_BIN" | grep -qE 'GNU_STACK.*RWE'
+          case "${{ matrix.target }}" in
+            x86_64-unknown-linux-musl)
+              readelf -h "$SENTINEL_BIN" | grep -q 'Type:[[:space:]]*DYN'
+              ! readelf -Wl "$SENTINEL_BIN" | grep -q 'INTERP'
+              ! readelf -d "$SENTINEL_BIN" | grep -q 'NEEDED'
+              ;;
+            aarch64-unknown-linux-musl)
+              readelf -h "$SENTINEL_BIN" | grep -qE 'Type:[[:space:]]*(DYN|EXEC)'
+              ! readelf -Wl "$SENTINEL_BIN" | grep -q 'INTERP'
+              ! readelf -d "$SENTINEL_BIN" | grep -q 'NEEDED'
+              ;;
+          esac
+          rm -rf dist/stage
+          mkdir -p dist/stage/deploy/systemd
+          cp "$SENTINEL_BIN" dist/stage/haldir-sentinel
+          chmod 0755 dist/stage/haldir-sentinel
+          cp deploy/systemd/haldir-sentinel.service dist/stage/deploy/systemd/haldir-sentinel.service
+          chmod 0644 dist/stage/deploy/systemd/haldir-sentinel.service
+          tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C dist/stage haldir-sentinel deploy/systemd/haldir-sentinel.service
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}.tar.gz
+          if-no-files-found: error
+
+  build-sentinel-train:
+    name: Build (${{ matrix.artifact }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: haldir-sentinel-train-linux-x64-musl
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            rustflags: "-C target-feature=+crt-static -C relocation-model=pic -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--gc-sections,--icf=safe"
+          - artifact: haldir-sentinel-train-linux-arm64-musl
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            rustflags: "-C target-feature=+crt-static -C relocation-model=pic -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--gc-sections,--icf=safe"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          missing=""
+          command -v ld.lld >/dev/null 2>&1 || missing="$missing lld"
+          command -v musl-gcc >/dev/null 2>&1 || missing="$missing musl-tools"
+          if [ -n "$missing" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends $missing
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.98"
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-sentinel-train-${{ matrix.artifact }}
+          cache-on-failure: true
+
+      - name: Build haldir-sentinel-train (standard release -O3 for fast multi-threaded training)
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
+        run: |
+          cargo build --release --locked -p haldir-sentinel-train --target ${{ matrix.target }}
+          git diff --exit-code Cargo.lock
+
+      - name: Smoke-check, verify ELF hardening, and package tarball
+        run: |
+          TRAIN_BIN="target/${{ matrix.target }}/release/haldir-sentinel-train"
+          ls -lh "$TRAIN_BIN"
+          "$TRAIN_BIN" --help >/dev/null
+          readelf -h "$TRAIN_BIN" | grep -E 'Type:|Machine:'
+          readelf -Wl "$TRAIN_BIN" | grep -q 'GNU_RELRO'
+          ! readelf -Wl "$TRAIN_BIN" | grep -qE 'GNU_STACK.*RWE'
+          case "${{ matrix.target }}" in
+            x86_64-unknown-linux-musl)
+              readelf -h "$TRAIN_BIN" | grep -q 'Type:[[:space:]]*DYN'
+              ! readelf -Wl "$TRAIN_BIN" | grep -q 'INTERP'
+              ! readelf -d "$TRAIN_BIN" | grep -q 'NEEDED'
+              ;;
+            aarch64-unknown-linux-musl)
+              readelf -h "$TRAIN_BIN" | grep -qE 'Type:[[:space:]]*(DYN|EXEC)'
+              ! readelf -Wl "$TRAIN_BIN" | grep -q 'INTERP'
+              ! readelf -d "$TRAIN_BIN" | grep -q 'NEEDED'
+              ;;
+          esac
+          rm -rf dist/stage
+          mkdir -p dist/stage
+          cp "$TRAIN_BIN" dist/stage/haldir-sentinel-train
+          chmod 0755 dist/stage/haldir-sentinel-train
+          tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C dist/stage haldir-sentinel-train
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}.tar.gz
+          if-no-files-found: error
+
   build-ebpf:
     name: Build (haldir-ebpf.o XDP ELF)
     runs-on: ubuntu-latest
@@ -185,7 +353,7 @@ jobs:
 
   release:
     name: Attest & Publish GitHub Release
-    needs: [build, build-ebpf]
+    needs: [build, build-ebpf, build-sentinel, build-sentinel-train]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
