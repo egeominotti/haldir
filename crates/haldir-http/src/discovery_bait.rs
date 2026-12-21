@@ -15,7 +15,8 @@ use crate::persist::now_unix_ms;
 use crate::recon_bait::{
     is_graphql_introspection_path, is_recon_bait_path, render_recon_bait_response_with,
 };
-use crate::state::{HttpConfigSnapshot, HttpState};
+use crate::response_dlp::{inspect_and_finalize_inline_response, is_dlp_inspectable_response};
+use crate::state::{HttpConfigSnapshot, HttpState, RequestContext};
 use crate::stealth_bait::{
     BufferOutcome, MAX_INLINE_JSON_CANARY_BYTES, PermitBoundStream, PolymorphicWebBait,
     attach_stealth_headers, buffer_bounded_stream, build_response, handle_inline_json_canary,
@@ -105,7 +106,7 @@ fn build_synthetic_discovery_response_with(
     (StatusCode::OK, [(CONTENT_TYPE, HeaderValue::from_static(surface.content_type()))], body).into_response()
 }
 
-fn media_type(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn media_type(headers: &HeaderMap) -> Option<&str> {
     headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok())?.split(';').next().map(str::trim)
 }
 
@@ -150,25 +151,35 @@ enum InlinePlan {
     JsonBody(Box<JsonBodyPlan>),
 }
 
-/// Applies non-destructive discovery bait and polymorphic HTML/JSON canary decoration to an upstream response.
+/// Applies non-destructive discovery bait, optional Response DLP guard, and polymorphic HTML/JSON
+/// canary decoration to an upstream response.
 pub(crate) async fn finalize_inline_response(
-    state: &HttpState, client_ip: IpAddr, method: &Method, path: &str,
+    state: &HttpState, ctx: &RequestContext, method: &Method, path: &str,
     upstream: reqwest::Response, out_headers: HeaderMap, permit: OwnedSemaphorePermit,
 ) -> Response {
+    let client_ip = ctx.client_ip;
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let plan = {
-        let snap = state.snapshot();
-        let allowlisted = snap.policy.is_allowlisted(client_ip);
-        let bait_enabled = snap.policy.http.inject_web_canaries && !allowlisted;
-        if bait_enabled && *method == Method::GET && path == "/robots.txt" {
-            InlinePlan::Robots(upstream, out_headers, permit)
-        } else {
-            let json_body_enabled = snap.policy.http.inject_json_canaries && !allowlisted;
-            finalize_inline_sync(
-                state, client_ip, &snap, bait_enabled, json_body_enabled,
-                status, method, path, upstream, out_headers, permit,
-            )
-        }
+    let snap = state.snapshot();
+    let allowlisted = snap.policy.is_allowlisted(client_ip);
+    if snap.policy.waf.response_dlp_enabled
+        && !allowlisted
+        && !is_mcp_route(path)
+        && is_dlp_inspectable_response(&out_headers)
+    {
+        return inspect_and_finalize_inline_response(
+            state, ctx, &snap, status, method, path, upstream, out_headers, permit,
+        )
+        .await;
+    }
+    let bait_enabled = snap.policy.http.inject_web_canaries && !allowlisted;
+    let plan = if bait_enabled && *method == Method::GET && path == "/robots.txt" {
+        InlinePlan::Robots(upstream, out_headers, permit)
+    } else {
+        let json_body_enabled = snap.policy.http.inject_json_canaries && !allowlisted;
+        finalize_inline_sync(
+            state, client_ip, &snap, bait_enabled, json_body_enabled,
+            status, method, path, upstream, out_headers, permit,
+        )
     };
     match plan {
         InlinePlan::Done(resp) => resp,

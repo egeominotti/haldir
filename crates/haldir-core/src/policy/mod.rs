@@ -21,8 +21,9 @@ pub use runtime::{EnforceConfig, LlmConfig, RouterConfig};
 pub use ssh_storage::{SshConfig, StorageConfig};
 pub use surfaces::HttpConfig;
 pub use waf::{
-    DEFAULT_WAF_INSPECT_POST_BODY_BYTES, DEFAULT_WAF_RATE_LIMIT_RPM,
-    MAX_WAF_INSPECT_POST_BODY_BYTES, WafConfig, WafMode,
+    DEFAULT_RESPONSE_DLP_MAX_BYTES, DEFAULT_WAF_INSPECT_POST_BODY_BYTES,
+    DEFAULT_WAF_RATE_LIMIT_RPM, MAX_RESPONSE_DLP_MAX_BYTES, MAX_WAF_INSPECT_POST_BODY_BYTES,
+    WafConfig, WafMode,
 };
 
 /// Deployment operating mode for Haldir.

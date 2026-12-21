@@ -93,6 +93,9 @@ pub fn classify_audit_event(ev: &AuditRecord) -> (KillChainLayer, KillChainStage
     if has(&["lateral_movement", "ssh", "shell_command"]) {
         return (KillChainLayer::SshHoneypot, KillChainStage::LateralMovement);
     }
+    if has(&["response_dlp:"]) {
+        return (KillChainLayer::ZeroRuleWaf, KillChainStage::CredentialHarvest);
+    }
     if has(&["zero_rule_waf:", "waf_detection:", "waf_alert:", "exploit_trap:"]) {
         return (KillChainLayer::ZeroRuleWaf, KillChainStage::Exploitation);
     }

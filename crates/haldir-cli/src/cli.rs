@@ -5,7 +5,8 @@ use clap::{Parser, Subcommand};
 
 use crate::bait_emit::BaitFormat;
 pub use crate::cli_args::{
-    BansAction, CanaryAction, CanaryKindArg, ReportFormatArg, SimModeArg,
+    BansAction, CanaryAction, CanaryKindArg, ReportFormatArg, SandboxArgs, SimModeArg,
+    TetragonAction,
 };
 use crate::profiles::InitProfile;
 use crate::update_cmd::LibcArg;
@@ -158,6 +159,9 @@ pub enum Commands {
         /// Optional request body string to inspect with Zero-Rule WAF.
         #[arg(long)]
         body: Option<String>,
+        /// Optional upstream response body string to test against Response Exfiltration / DLP Guard.
+        #[arg(long)]
+        response_body: Option<String>,
         /// Optional client IP address to test against `allowlist_cidrs`.
         #[arg(long)]
         ip: Option<IpAddr>,
@@ -258,4 +262,11 @@ pub enum Commands {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// Generate backend-agnostic Cilium Tetragon kernel anti-RCE / anti-privesc TracingPolicies.
+    Tetragon {
+        #[command(subcommand)]
+        action: TetragonAction,
+    },
+    /// Confine any backend process under Linux Landlock W^X + NO_NEW_PRIVS and exec it directly.
+    Sandbox(SandboxArgs),
 }

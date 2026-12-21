@@ -202,7 +202,21 @@ pub async fn process_mapped_event(
     ban_table.apply_batch(&cmds, now_ms);
 
     metrics::counter!("haldir_tetragon_trips_total").increment(1);
+    let policy_kind = classify_policy_kind(&rule);
+    metrics::counter!("haldir_tetragon_policy_trips_total", "kind" => policy_kind).increment(1);
     Ok(effects)
+}
+
+fn classify_policy_kind(rule: &str) -> &'static str {
+    if rule.contains("anti-rce") || rule.contains("rce") || rule.contains("webshell") {
+        "anti_rce"
+    } else if rule.contains("privesc") || rule.contains("setuid") || rule.contains("ptrace") {
+        "anti_privesc"
+    } else if rule.contains("canary") || rule.contains("deception") {
+        "canary"
+    } else {
+        "other"
+    }
 }
 
 fn canary_id_from_rule(rule: &str) -> CanaryId {

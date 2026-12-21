@@ -63,6 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "sentinel-secret-files".to_owned(),
             "sentinel-webshell-drop".to_owned(),
         ],
+        detect_policies: Vec::new(),
     };
 
     let ignored_kprobe = pb::GetEventsResponse {

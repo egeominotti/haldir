@@ -13,6 +13,7 @@ const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto
 
 /// Strips hop-by-hop and untrusted forwarding headers, negotiates `identity` for injectable
 /// HTML responses, and writes authoritative `X-Forwarded-For` / `X-Real-IP` headers.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_upstream_headers(
     headers: &mut HeaderMap,
     method: &Method,
@@ -20,10 +21,12 @@ pub(crate) fn prepare_upstream_headers(
     client_ip: IpAddr,
     effective_peer_trusted: bool,
     inject_web_canaries: bool,
+    inspect_response_dlp: bool,
     allowlisted: bool,
 ) {
-    let request_identity_html =
-        inject_web_canaries && !allowlisted && *method == Method::GET && !is_static_asset_path(path);
+    let request_identity = !allowlisted
+        && !is_static_asset_path(path)
+        && ((inject_web_canaries && *method == Method::GET) || inspect_response_dlp);
     strip_hop_by_hop_headers(headers);
     headers.remove(HOST);
     if !effective_peer_trusted {
@@ -31,7 +34,7 @@ pub(crate) fn prepare_upstream_headers(
         headers.remove(&X_FORWARDED_HOST);
         headers.remove(&X_FORWARDED_PROTO);
     }
-    if request_identity_html {
+    if request_identity {
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     }
     if let Some(ip_val) = ip_header_value(client_ip) {

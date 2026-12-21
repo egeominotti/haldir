@@ -1,0 +1,164 @@
+# Haldir Backend-Agnostic Anti-0-Day RCE, Fileless & Privilege Escalation Policy
+# Mode: detect (audit-only — zero disruption to live workloads; switch to `--mode enforce` for Sigkill)
+# Regenerate/customize with:
+#   haldir tetragon emit-rce-policy --mode detect --app-dir /var/www/html/wp-content/uploads
+# Bare-metal install: cp deploy/tetragon/haldir-anti-rce-privesc.yaml /etc/tetragon/tetragon.tp.d/
+# Kubernetes install: kubectl apply -f deploy/tetragon/haldir-anti-rce-privesc.yaml
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: "haldir-anti-rce"
+spec:
+  kprobes:
+    - call: "security_bprm_check"
+      syscall: false
+      args:
+        - index: 0
+          type: "linux_binprm"
+      selectors:
+        - matchBinaries:
+            - operator: "Prefix"
+              values:
+                - "/usr/sbin/php-fpm"
+                - "/usr/sbin/apache2"
+                - "/usr/sbin/httpd"
+                - "/usr/sbin/nginx"
+                - "/usr/bin/node"
+                - "/usr/local/bin/node"
+                - "/usr/bin/python"
+                - "/usr/local/bin/python"
+                - "/usr/bin/java"
+                - "/usr/bin/ruby"
+                - "/usr/bin/caddy"
+          matchArgs:
+            - index: 0
+              operator: "Postfix"
+              values:
+                - "/sh"
+                - "/bash"
+                - "/dash"
+                - "/zsh"
+                - "/ash"
+                - "/busybox"
+                - "/curl"
+                - "/wget"
+                - "/nc"
+                - "/ncat"
+                - "/socat"
+                - "/nmap"
+                - "/masscan"
+                - "/perl"
+                - "/ruby"
+                - "/python"
+                - "/python3"
+        - matchBinaries:
+            - operator: "Prefix"
+              values:
+                - "/usr/sbin/php-fpm"
+                - "/usr/sbin/apache2"
+                - "/usr/sbin/httpd"
+                - "/usr/sbin/nginx"
+                - "/usr/bin/node"
+                - "/usr/local/bin/node"
+                - "/usr/bin/python"
+                - "/usr/local/bin/python"
+                - "/usr/bin/java"
+                - "/usr/bin/ruby"
+                - "/usr/bin/caddy"
+          matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/tmp/"
+                - "/dev/shm/"
+                - "/var/tmp/"
+                - "/run/shm/"
+                - "/memfd:"
+    - call: "sys_memfd_create"
+      syscall: true
+      selectors:
+        - matchBinaries:
+            - operator: "Prefix"
+              values:
+                - "/usr/sbin/php-fpm"
+                - "/usr/sbin/apache2"
+                - "/usr/sbin/httpd"
+                - "/usr/sbin/nginx"
+                - "/usr/bin/node"
+                - "/usr/local/bin/node"
+                - "/usr/bin/python"
+                - "/usr/local/bin/python"
+                - "/usr/bin/java"
+                - "/usr/bin/ruby"
+                - "/usr/bin/caddy"
+    - call: "sys_ptrace"
+      syscall: true
+      selectors:
+        - matchBinaries:
+            - operator: "Prefix"
+              values:
+                - "/usr/sbin/php-fpm"
+                - "/usr/sbin/apache2"
+                - "/usr/sbin/httpd"
+                - "/usr/sbin/nginx"
+                - "/usr/bin/node"
+                - "/usr/local/bin/node"
+                - "/usr/bin/python"
+                - "/usr/local/bin/python"
+                - "/usr/bin/java"
+                - "/usr/bin/ruby"
+                - "/usr/bin/caddy"
+    - call: "sys_setuid"
+      syscall: true
+      args:
+        - index: 0
+          type: "int"
+      selectors:
+        - matchBinaries:
+            - operator: "Prefix"
+              values:
+                - "/usr/sbin/php-fpm"
+                - "/usr/sbin/apache2"
+                - "/usr/sbin/httpd"
+                - "/usr/sbin/nginx"
+                - "/usr/bin/node"
+                - "/usr/local/bin/node"
+                - "/usr/bin/python"
+                - "/usr/local/bin/python"
+                - "/usr/bin/java"
+                - "/usr/bin/ruby"
+                - "/usr/bin/caddy"
+          matchArgs:
+            - index: 0
+              operator: "Equal"
+              values:
+                - "0"
+    - call: "security_file_open"
+      syscall: false
+      args:
+        - index: 0
+          type: "file"
+      selectors:
+        - matchBinaries:
+            - operator: "Prefix"
+              values:
+                - "/usr/sbin/php-fpm"
+                - "/usr/sbin/apache2"
+                - "/usr/sbin/httpd"
+                - "/usr/sbin/nginx"
+                - "/usr/bin/node"
+                - "/usr/local/bin/node"
+                - "/usr/bin/python"
+                - "/usr/local/bin/python"
+                - "/usr/bin/java"
+                - "/usr/bin/ruby"
+                - "/usr/bin/caddy"
+          matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/etc/shadow"
+                - "/var/run/docker.sock"
+                - "/run/containerd/containerd.sock"
+                - "/proc/1/environ"
+                - "/root/.ssh/"

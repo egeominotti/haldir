@@ -20,6 +20,7 @@ use json_schema::{
 pub struct TetragonFilterConfig {
     pub canary_path_prefixes: Vec<String>,
     pub sigkill_policies: Vec<String>,
+    pub detect_policies: Vec<String>,
 }
 
 impl Default for TetragonFilterConfig {
@@ -33,6 +34,7 @@ impl From<&TetragonConfig> for TetragonFilterConfig {
         Self {
             canary_path_prefixes: cfg.canary_path_prefixes.clone(),
             sigkill_policies: cfg.sigkill_policies.clone(),
+            detect_policies: cfg.detect_policies.clone(),
         }
     }
 }

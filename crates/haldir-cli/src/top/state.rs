@@ -198,6 +198,7 @@ impl TuiState {
             .saturating_add(self.metrics.vlm_trap_trips)
             .saturating_add(self.metrics.waf_bridge_alerts)
             .saturating_add(self.metrics.waf_detections)
+            .saturating_add(self.metrics.response_dlp_blocks)
             .saturating_add(self.metrics.exploit_traps)
             .saturating_add(self.metrics.internal_api_decoys)
             .saturating_add(self.metrics.decoy_service_events)

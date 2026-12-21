@@ -11,6 +11,12 @@ pub const MAX_WAF_INSPECT_POST_BODY_BYTES: usize = 65_536;
 /// Default per-IP L7 request-per-minute guard when the opt-in WAF is enabled.
 pub const DEFAULT_WAF_RATE_LIMIT_RPM: u32 = 120;
 
+/// Default bounded response prefix inspected by the opt-in inline Response Exfiltration / DLP guard.
+pub const DEFAULT_RESPONSE_DLP_MAX_BYTES: usize = 65_536;
+
+/// Hard upper bound on inspected response bytes to guarantee bounded O(1) memory/CPU.
+pub const MAX_RESPONSE_DLP_MAX_BYTES: usize = 262_144;
+
 /// Enforcement action when the opt-in zero-rule WAF matches a malicious request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,6 +58,9 @@ pub struct WafConfig {
     pub inspect_post_body_bytes: usize,
     pub rate_limit_rpm: u32,
     pub exclude_paths: Vec<String>,
+    pub response_dlp_enabled: bool,
+    pub response_dlp_mode: WafMode,
+    pub response_dlp_max_bytes: usize,
 }
 
 impl Default for WafConfig {
@@ -70,6 +79,9 @@ impl Default for WafConfig {
             inspect_post_body_bytes: DEFAULT_WAF_INSPECT_POST_BODY_BYTES,
             rate_limit_rpm: DEFAULT_WAF_RATE_LIMIT_RPM,
             exclude_paths: Vec::new(),
+            response_dlp_enabled: false,
+            response_dlp_mode: WafMode::Block,
+            response_dlp_max_bytes: DEFAULT_RESPONSE_DLP_MAX_BYTES,
         }
     }
 }
@@ -81,6 +93,12 @@ impl WafConfig {
             return Err(ConfigError::InvalidValue {
                 field: "waf.inspect_post_body_bytes",
                 reason: "must be <= 65536",
+            });
+        }
+        if self.response_dlp_max_bytes > MAX_RESPONSE_DLP_MAX_BYTES {
+            return Err(ConfigError::InvalidValue {
+                field: "waf.response_dlp_max_bytes",
+                reason: "must be <= 262144",
             });
         }
         if self.exclude_paths.iter().any(|path| path.trim().is_empty()) {

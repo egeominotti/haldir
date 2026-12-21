@@ -57,10 +57,16 @@ pub(super) fn evaluate_probe<'a, I>(
 where
     I: Iterator<Item = NormalizedArg<'a>> + Clone,
 {
-    let policy_match = ctx.has_enforcing_action
+    let sigkill_match = ctx.has_enforcing_action
         && !ctx.policy_name.is_empty()
         && cfg
             .sigkill_policies
+            .iter()
+            .any(|policy| policy == ctx.policy_name);
+
+    let detect_match = !ctx.policy_name.is_empty()
+        && cfg
+            .detect_policies
             .iter()
             .any(|policy| policy == ctx.policy_name);
 
@@ -70,12 +76,13 @@ where
             NormalizedArg::Sock { .. } => false,
         });
 
-    if !path_match && !policy_match {
+    if !path_match && !sigkill_match && !detect_match {
         return None;
     }
 
-    // Never turn a canary file-prefix match into DropIp even if the event also carries a sock_arg.
-    let remote_ip = if path_match {
+    // Never turn a canary file-prefix match or passive `detect_policies` match into `DropIp`
+    // even if the event carries a `sock_arg`; only enforcing `sigkill_policies` extract `remote_ip`.
+    let remote_ip = if path_match || !sigkill_match {
         None
     } else {
         args.chain(return_arg).find_map(|arg| match arg {

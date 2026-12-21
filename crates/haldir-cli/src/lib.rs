@@ -24,9 +24,11 @@ pub mod report;
 pub mod runtime;
 mod runtime_wiring;
 pub mod sandbox;
+pub mod sandbox_exec;
 pub mod secrets;
 pub mod status_reload_cmd;
 pub mod telemetry;
+pub mod tetragon_policy;
 pub mod top;
 pub mod update_cmd;
 mod update_http;
@@ -42,10 +44,12 @@ pub use canary_cmd::{
 };
 pub use canary_plant::{PlantedCanariesOutput, plant_canaries};
 pub use check_cmd::{
-    CheckDryRunOutput, format_check_output, run_check_dry_run, run_check_dry_run_with_body,
+    CheckDryRunOutput, format_check_output, run_check_dry_run, run_check_dry_run_full,
+    run_check_dry_run_with_body,
 };
 pub use cli::{
-    BansAction, CanaryAction, CanaryKindArg, Cli, Commands, ReportFormatArg, SimModeArg,
+    BansAction, CanaryAction, CanaryKindArg, Cli, Commands, ReportFormatArg, SandboxArgs,
+    SimModeArg, TetragonAction,
 };
 pub use doctor_cmd::{DoctorCheck, DoctorReport, format_doctor_report, run_doctor};
 pub use error::CliError;
@@ -62,6 +66,13 @@ pub use runtime_wiring::wait_for_shutdown_signal;
 pub use sandbox::{
     SandboxOutcome, SandboxPlan, apply_runtime_sandbox, build_sandbox_plan,
     last_sandbox_enforced_gauge,
+};
+pub use sandbox_exec::{
+    BackendSandboxOptions, BackendSandboxPlan, build_backend_sandbox_plan, exec_backend_sandbox,
+    format_backend_sandbox_plan,
+};
+pub use tetragon_policy::{
+    AntiRcePolicyOptions, TetragonPolicyMode, emit_anti_rce_policy, render_anti_rce_policy,
 };
 pub use secrets::{LoadedSecrets, load_keyring_for_config, load_secrets_for_config};
 pub use status_reload_cmd::{

@@ -6,7 +6,8 @@ use clap::Parser;
 use haldir_cli::init::run_init_with_profile;
 use haldir_cli::ops_dispatch::{
     dispatch_bans, dispatch_doctor, dispatch_emit_bait, dispatch_eval, dispatch_reload,
-    dispatch_sim, dispatch_status, dispatch_unban, dispatch_update, load_config_file,
+    dispatch_sandbox, dispatch_sim, dispatch_status, dispatch_tetragon, dispatch_unban,
+    dispatch_update, load_config_file,
 };
 use haldir_cli::report::{ReportOptions, run_report};
 use haldir_cli::top::{TopOptions, run_top};
@@ -14,7 +15,7 @@ use haldir_cli::{
     BaitFormat, CanaryAction, Cli, CliError, Commands, HaldirRuntime, RuntimeOptions,
     UpdateOptions, apply_runtime_sandbox, format_canaries_table, format_check_output,
     generate_canary, init_tracing, list_canaries_at, load_secrets_for_config, plant_canaries,
-    resolve_sqlite_path_for_config, revoke_canary, run_check_dry_run_with_body,
+    resolve_sqlite_path_for_config, revoke_canary, run_check_dry_run_full,
     run_until_shutdown_with_reload, test_alert_cmd,
 };
 use haldir_core::DeploymentMode;
@@ -120,9 +121,14 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
         Commands::Unban { target, config, json } => {
             run_with_runtime(dispatch_unban(&config, &target, json))
         }
-        Commands::Check { config, method, uri, headers, body, ip, json } => {
+        Commands::Check { config, method, uri, headers, body, response_body, ip, json } => {
             let cfg = load_config_file(&config)?;
-            let out = run_check_dry_run_with_body(&config, &cfg, &method, &uri, &headers, body.as_deref().map(str::as_bytes), ip)?;
+            let out = run_check_dry_run_full(
+                &config, &cfg, &method, &uri, &headers,
+                body.as_deref().map(str::as_bytes),
+                response_body.as_deref().map(str::as_bytes),
+                ip,
+            )?;
             if json { println!("{}", serde_json::to_string_pretty(&out)?); } else { print!("{}", format_check_output(&out)); }
             Ok(())
         }
@@ -151,5 +157,7 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
         Commands::EmitBait { format, config, output } => {
             dispatch_emit_bait(&config, format, output.as_deref())
         }
+        Commands::Tetragon { action } => dispatch_tetragon(action),
+        Commands::Sandbox(args) => dispatch_sandbox(args),
     }
 }

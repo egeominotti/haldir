@@ -34,6 +34,7 @@ fn filter_cfg() -> TetragonFilterConfig {
     TetragonFilterConfig {
         canary_path_prefixes: vec!["/etc/haldir-canary".to_owned()],
         sigkill_policies: vec!["haldir-canary-sigkill".to_owned()],
+        detect_policies: Vec::new(),
     }
 }
 
@@ -193,6 +194,7 @@ async fn test_real_tetragon_network_kprobe_correlates_to_ip_drop() {
     let cfg = TetragonFilterConfig {
         canary_path_prefixes: vec!["/etc/haldir-canary".to_owned()],
         sigkill_policies: vec!["haldir-c2-egress".to_owned()],
+        detect_policies: Vec::new(),
     };
 
     let line = r#"{"process_kprobe":{"process":{"exec_id":"node1:9","pid":512,"binary":"/usr/bin/curl","pod":{"namespace":"prod","name":"worker-9a"}},"function_name":"tcp_connect","args":[{"sock_arg":{"family":"AF_INET","type":"SOCK_STREAM","protocol":"IPPROTO_TCP","saddr":"10.244.0.12","daddr":"198.51.100.77","sport":52314,"dport":443}}],"action":"KPROBE_ACTION_SIGKILL","policy_name":"haldir-c2-egress"},"node_name":"node-1","cluster_name":"prod-us"}"#;
@@ -373,6 +375,7 @@ async fn test_mapper_zero_fp_and_async_reader_edge_cases() {
     let cfg = TetragonFilterConfig {
         canary_path_prefixes: vec!["/etc/haldir-canary".to_owned()],
         sigkill_policies: vec!["haldir-canary-sigkill".to_owned(), "net-watch".to_owned()],
+        detect_policies: Vec::new(),
     };
 
     // Unrelated file open and sibling prefix collision must return Ok(None).
@@ -979,6 +982,7 @@ async fn test_real_tetragon_json_process_lsm_and_forensics() {
             "haldir-canary-sigkill".to_owned(),
             "haldir-lsm-egress".to_owned(),
         ],
+        detect_policies: Vec::new(),
     };
 
     let lsm_file = r#"{"process_lsm":{"process":{"exec_id":"node2:1","pid":8181,"uid":33,"binary":"/usr/sbin/nginx","pod":{"namespace":"edge","name":"ingress-0"}},"function_name":"file_open","args":[{"file_arg":{"path":"/etc/haldir-canary/lsm_secret"}}],"action":"KPROBE_ACTION_SIGKILL","policy_name":"haldir-canary-sigkill"},"node_name":"node-2","cluster_name":"prod-us"}"#;

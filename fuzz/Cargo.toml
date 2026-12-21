@@ -99,3 +99,10 @@ path = "fuzz_targets/fuzz_decoy_postgres.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_response_dlp"
+path = "fuzz_targets/fuzz_response_dlp.rs"
+test = false
+doc = false
+bench = false

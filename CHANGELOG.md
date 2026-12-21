@@ -5,6 +5,19 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.12] - 2026-12-21
+
+### Added
+
+- **Backend-Agnostic Inline Response Exfiltration / DLP Guard (`haldir-core`, `haldir-http`, `fuzz/`)**:
+  - Added pure Sans-IO linear-time `inspect_response_leak` (`crates/haldir-core/src/waf/response_dlp.rs`) and opt-in `[waf]` controls (`response_dlp_enabled = false`, `response_dlp_mode = "block" | "tarpit" | "detect"`, `response_dlp_max_bytes = 65536`, hard cap `262144`) intercepting 0-day LFI, RCE, XXE, and secret dumps (`/etc/passwd`, `/etc/shadow`, PEM private keys including truncated leaks, `wp-config.php`/`.env`/AWS/DSN credentials, `/proc/*/environ`, and verbatim `uid=... gid=...` RCE output) before the response leaves the server, banning the actor in `BanTable` + SQLite WAL, emitting `haldir_response_dlp_blocks_total{kind,mode}`, and correlating `response_dlp:` into Kill-Chain Campaigns (`KillChainStage::CredentialHarvest`).
+  - Added 13th `cargo-fuzz` target `fuzz_response_dlp`, offline `haldir check --response-body`, `haldir doctor` `dlp=` reporting, and `haldir top` `dlp=` metric tracking.
+- **Backend-Agnostic Kernel eBPF Anti-0-Day RCE, Fileless & Privesc Suite (`haldir-core`, `haldir-tetragon`, `haldir-cli`, `deploy/tetragon/`)**:
+  - Added `haldir tetragon emit-rce-policy` (`--mode detect|enforce`, `--backend-binary`, `--app-dir`, `--deny-egress`, `--output`) plus bundled `deploy/tetragon/haldir-anti-rce-privesc.yaml` generating Cilium Tetragon `v1alpha1` policies covering shell/dropper spawn and `/tmp`/`/dev/shm`/`/memfd:` execution (`security_bprm_check`), fileless `sys_memfd_create`, `sys_ptrace`, `sys_setuid(0)`, sensitive host credential/container-socket opens, optional webshell-drop immutability (`security_file_permission` `Mask: 2`), and optional non-loopback `tcp_connect` reverse-shell egress guards.
+  - Added `[tetragon] detect_policies` (default `["haldir-kernel-deception", "haldir-anti-rce", "haldir-anti-privesc"]`) alongside `sigkill_policies` (`"haldir-anti-rce-enforce"`, `"haldir-anti-privesc-enforce"`) in `TetragonConfig` / `TetragonFilterConfig` so passive `detect` soak policies emit full process forensics (`binary`, `pid`, `uid`), SQLite audits, Kill-Chain correlation, and `haldir_tetragon_policy_trips_total{kind}` without risking false `DropIp` blocks.
+- **Pure-Rust Zero-`unsafe` Linux Landlock Backend Confinement Launcher (`haldir sandbox -- <CMD>`)**:
+  - Added `haldir sandbox [--ro <PATH>]... [--rw <PATH>]... [--exec-dir <PATH>]... [--strict] [--dry-run] [--json] -- <CMD> [ARGS...]` (`crates/haldir-cli/src/sandbox_exec.rs`), enforcing Linux Landlock `ABI::V5` W^X separation (read-only app code, no-exec writable upload/`/tmp` dirs, root `/` rejected in `--rw`) plus kernel-inherited `PR_SET_NO_NEW_PRIVS` (blocking `setuid(0)` escalation) before `execve(2)` via safe `CommandExt::exec` — confining PHP-FPM, Node, Python, Java, Go, or Ruby backends natively inside `haldir`.
+
 ## [0.2.11] - 2026-12-21
 
 ### Fixed

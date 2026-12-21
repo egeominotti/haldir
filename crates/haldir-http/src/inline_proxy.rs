@@ -238,10 +238,11 @@ async fn forward_upstream(
     }
 
     let client_ip = ctx.client_ip;
-    let (inject_any_canaries, allowlisted) = {
+    let (inject_any_canaries, inspect_response_dlp, allowlisted) = {
         let policy = state.policy();
         (
             policy.http.inject_web_canaries || policy.http.inject_json_canaries,
+            policy.waf.response_dlp_enabled,
             policy.is_allowlisted(client_ip),
         )
     };
@@ -252,6 +253,7 @@ async fn forward_upstream(
         client_ip,
         ctx.effective_peer_trusted,
         inject_any_canaries,
+        inspect_response_dlp,
         allowlisted,
     );
 
@@ -283,7 +285,7 @@ async fn forward_upstream(
 
     finalize_inline_response(
         state,
-        client_ip,
+        ctx,
         &parts.method,
         parts.uri.path(),
         upstream_resp,

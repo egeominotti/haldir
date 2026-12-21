@@ -131,6 +131,7 @@ pub struct TetragonConfig {
     pub grpc_endpoint: Option<String>,
     pub canary_path_prefixes: Vec<String>,
     pub sigkill_policies: Vec<String>,
+    pub detect_policies: Vec<String>,
 }
 
 impl Default for TetragonConfig {
@@ -140,7 +141,16 @@ impl Default for TetragonConfig {
             json_log_path: None,
             grpc_endpoint: None,
             canary_path_prefixes: vec!["/etc/haldir-canary".to_owned()],
-            sigkill_policies: vec!["haldir-canary-sigkill".to_owned()],
+            sigkill_policies: vec![
+                "haldir-canary-sigkill".to_owned(),
+                "haldir-anti-rce-enforce".to_owned(),
+                "haldir-anti-privesc-enforce".to_owned(),
+            ],
+            detect_policies: vec![
+                "haldir-kernel-deception".to_owned(),
+                "haldir-anti-rce".to_owned(),
+                "haldir-anti-privesc".to_owned(),
+            ],
         }
     }
 }

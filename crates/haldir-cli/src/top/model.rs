@@ -31,6 +31,7 @@ pub struct MetricsSnapshot {
     pub waf_nosqli: u64,
     pub waf_proto: u64,
     pub waf_rate: u64,
+    pub response_dlp_blocks: u64,
     pub internal_api_decoys: u64,
     pub decoy_service_events: u64,
     pub decoy_redis: u64,

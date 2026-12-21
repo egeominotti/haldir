@@ -143,6 +143,7 @@ fn symbolic_inline_policy(allow_net: Ipv4Net) -> HaldirConfig {
             grpc_endpoint: None,
             canary_path_prefixes: Vec::new(),
             sigkill_policies: Vec::new(),
+            detect_policies: Vec::new(),
         },
         observability: crate::policy::ObservabilityConfig {
             log_format: crate::policy::LogFormat::Json,

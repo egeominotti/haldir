@@ -3,6 +3,7 @@ mod decode;
 #[cfg(kani)]
 pub mod kani_proofs;
 mod multipart;
+mod response_dlp;
 mod sqli_grammar;
 mod sqli_lexer;
 mod xss_shell_lexer;
@@ -17,6 +18,7 @@ pub use anomaly::{
     AdaptiveRateGuard, MAX_RATE_TRACKED_IPS, detect_protocol_anomaly,
     is_clean_static_asset_request,
 };
+pub use response_dlp::{ResponseLeakFinding, ResponseLeakKind, inspect_response_leak};
 
 #[cfg(kani)]
 use decode::has_raw_or_encoded_backslash;

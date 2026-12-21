@@ -5,7 +5,7 @@ use haldir_core::{DeploymentMode, HaldirConfig};
 use haldir_sim::{ChaosConfig, SimConfig, run_honeyval_benchmark, run_multi_seed, run_simulation};
 
 use crate::bait_emit::{BaitFormat, emit_bait};
-use crate::cli::BansAction;
+use crate::cli::{BansAction, SandboxArgs, TetragonAction};
 use crate::doctor_cmd::{format_doctor_report, run_doctor};
 use crate::error::CliError;
 use crate::ops_cidr::{ban_cidr_cmd, unban_target_cmd};
@@ -13,9 +13,14 @@ use crate::ops_cmd::{
     format_bans_table, format_dead_letters_table, list_bans_cmd, list_dead_letters_cmd,
     requeue_dead_letters_cmd,
 };
+use crate::sandbox_exec::{
+    BackendSandboxOptions, build_backend_sandbox_plan, exec_backend_sandbox,
+    format_backend_sandbox_plan,
+};
 use crate::status_reload_cmd::{
     format_reload_output, format_status_output, run_reload_cmd, run_status,
 };
+use crate::tetragon_policy::{AntiRcePolicyOptions, emit_anti_rce_policy};
 use crate::update_cmd::{UpdateOptions, format_update_output, run_update};
 
 pub fn load_config_file(path: &Path) -> Result<HaldirConfig, CliError> {
@@ -181,4 +186,41 @@ pub fn dispatch_eval(seed: u64) -> Result<(), CliError> {
     let report = run_honeyval_benchmark(seed).map_err(|err| CliError::Sim(err.to_string()))?;
     println!("{report}");
     Ok(())
+}
+
+pub fn dispatch_tetragon(action: TetragonAction) -> Result<(), CliError> {
+    match action {
+        TetragonAction::EmitRcePolicy {
+            mode, backend_binaries, app_dirs, deny_egress, output,
+        } => {
+            let opts = AntiRcePolicyOptions { mode, backend_binaries, app_dirs, deny_egress };
+            let yaml = emit_anti_rce_policy(&opts, output.as_deref())?;
+            match output {
+                Some(path) => println!("wrote Tetragon anti-RCE TracingPolicy to {}", path.display()),
+                None => print!("{yaml}"),
+            }
+            Ok(())
+        }
+    }
+}
+
+pub fn dispatch_sandbox(args: SandboxArgs) -> Result<(), CliError> {
+    let opts = BackendSandboxOptions {
+        ro_paths: args.ro_paths,
+        rw_paths: args.rw_paths,
+        exec_dirs: args.exec_dirs,
+        include_default_sys: !args.no_default_sys,
+        strict: args.strict,
+        command: args.command,
+    };
+    if args.dry_run {
+        let plan = build_backend_sandbox_plan(&opts)?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+        } else {
+            print!("{}", format_backend_sandbox_plan(&plan));
+        }
+        return Ok(());
+    }
+    exec_backend_sandbox(&opts)
 }

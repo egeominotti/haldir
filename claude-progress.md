@@ -2,6 +2,15 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Verified `v0.2.12` Backend-Agnostic Anti-0-Day RCE, Exfiltration DLP & Landlock Backend Sandbox
+
+- **Inline Response Exfiltration / DLP Guard (`haldir-core`, `haldir-http`, `fuzz/`)**:
+  - Pure Sans-IO `inspect_response_leak` (`response_dlp.rs`) + opt-in inline streaming interceptor (`haldir-http/src/response_dlp.rs`) blocking 0-day LFI (`/etc/passwd`, `/etc/shadow`), PEM private keys, `wp-config.php`/`.env`/AWS/DSN dumps, `/proc/*/environ`, and verbatim `uid=... gid=...` RCE output BEFORE reaching the client, plus `fuzz_response_dlp` (13th fuzz target), `haldir check --response-body`, `haldir doctor` `dlp=`, and `haldir top` `dlp=`.
+- **Kernel eBPF Anti-RCE / Fileless / Privesc via Cilium Tetragon (`haldir-tetragon`, `haldir-cli`, `deploy/tetragon/`)**:
+  - Added `haldir tetragon emit-rce-policy` (`detect`/`enforce` `Sigkill`, `--backend-binary`, `--app-dir` webshell-drop immutability, `--deny-egress`), bundled `deploy/tetragon/haldir-anti-rce-privesc.yaml`, and `[tetragon] detect_policies` ingestion with safe non-`DropIp` forensic correlation.
+- **Pure-Rust Linux Landlock Backend Sandbox (`haldir sandbox -- <CMD>`)**:
+  - Added zero-`unsafe` Landlock `ABI::V5` W^X + `PR_SET_NO_NEW_PRIVS` launcher (`crates/haldir-cli/src/sandbox_exec.rs`) confining any backend runtime (`php-fpm`, `node`, `python`, `java`, `go`, `ruby`) via safe `CommandExt::exec`.
+
 ## Verified `v0.2.11` Startup Rehydration NAT `Session -> IP` Escalation
 
 - **Immediate IP Escalation on Boot for Pre-Existing Multi-Session Bans (`haldir-enforce`, `haldir-cli`)**:

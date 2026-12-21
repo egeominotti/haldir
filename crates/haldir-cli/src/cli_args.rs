@@ -1,8 +1,10 @@
 use std::path::PathBuf;
 
-use clap::{Subcommand, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 use haldir_core::DeploymentMode;
 use ipnet::IpNet;
+
+use crate::tetragon_policy::TetragonPolicyMode;
 
 /// Ban and outbox operator subcommands.
 #[derive(Debug, Subcommand)]
@@ -148,4 +150,56 @@ impl From<SimModeArg> for DeploymentMode {
             SimModeArg::Inline => Self::Inline,
         }
     }
+}
+
+/// Cilium Tetragon kernel anti-RCE / anti-privesc policy subcommands.
+#[derive(Debug, Subcommand)]
+pub enum TetragonAction {
+    /// Emit a backend-agnostic Cilium Tetragon TracingPolicy blocking 0-day RCE, fileless exec, and privesc.
+    EmitRcePolicy {
+        /// Policy mode: `detect` (audit-only soak) or `enforce` (`Sigkill`).
+        #[arg(long, value_enum, default_value_t = TetragonPolicyMode::Detect)]
+        mode: TetragonPolicyMode,
+        /// Backend binary prefix to protect (repeatable; defaults to php-fpm/node/python/java/ruby/nginx/apache/caddy).
+        #[arg(long = "backend-binary")]
+        backend_binaries: Vec<String>,
+        /// Application or upload directory to protect against webshell writes (repeatable).
+        #[arg(long = "app-dir")]
+        app_dirs: Vec<String>,
+        /// Also add a `tcp_connect` non-loopback reverse-shell egress guard for backend workers.
+        #[arg(long, default_value_t = false)]
+        deny_egress: bool,
+        /// Optional output path to write the YAML manifest (prints to stdout when omitted).
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+}
+
+/// Arguments for `haldir sandbox -- <COMMAND> [ARGS...]`.
+#[derive(Debug, Args)]
+pub struct SandboxArgs {
+    /// Read-only path (no Execute permission; repeatable, e.g. `/var/www/html`).
+    #[arg(long = "ro")]
+    pub ro_paths: Vec<PathBuf>,
+    /// Read-write W^X path (NEVER Execute; repeatable, e.g. `/var/www/html/wp-content/uploads`).
+    #[arg(long = "rw")]
+    pub rw_paths: Vec<PathBuf>,
+    /// Read+Execute binary/library directory (repeatable; system runtime dirs included by default).
+    #[arg(long = "exec-dir")]
+    pub exec_dirs: Vec<PathBuf>,
+    /// Do not automatically include standard system runtime RO/Exec directories.
+    #[arg(long, default_value_t = false)]
+    pub no_default_sys: bool,
+    /// Fail closed without executing if the kernel lacks Landlock LSM support.
+    #[arg(long, default_value_t = false)]
+    pub strict: bool,
+    /// Validate and print the confinement plan without executing the target command.
+    #[arg(long, default_value_t = false)]
+    pub dry_run: bool,
+    /// Emit machine-readable JSON output (for `--dry-run`).
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+    /// Target backend command and arguments after `--`.
+    #[arg(last = true, required = true)]
+    pub command: Vec<String>,
 }

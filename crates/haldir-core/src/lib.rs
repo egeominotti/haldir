@@ -69,6 +69,7 @@ pub use vfs::{
     detect_lateral_movement_command, validate_overlay_write,
 };
 pub use waf::{
-    AdaptiveRateGuard, MAX_RATE_TRACKED_IPS, WafFinding, WafFindingKind, WafRequestView,
-    detect_protocol_anomaly, inspect_request, is_clean_static_asset_request, is_path_excluded,
+    AdaptiveRateGuard, MAX_RATE_TRACKED_IPS, ResponseLeakFinding, ResponseLeakKind, WafFinding,
+    WafFindingKind, WafRequestView, detect_protocol_anomaly, inspect_request,
+    inspect_response_leak, is_clean_static_asset_request, is_path_excluded,
 };

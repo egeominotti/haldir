@@ -96,6 +96,7 @@ pub(crate) async fn handle_websocket_upgrade(
         ctx.client_ip,
         ctx.effective_peer_trusted,
         false,
+        false,
         allowlisted,
     );
     let host_hdr = if (is_tls && port == 443) || (!is_tls && port == 80) {

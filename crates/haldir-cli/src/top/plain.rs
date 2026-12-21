@@ -64,8 +64,8 @@ pub fn render_dashboard(state: &DashboardState, opts: RenderOptions) -> String {
             m.mcp_bait_trips, m.vlm_trap_trips, m.waf_bridge_alerts, m.exploit_traps, m.ingest_canary_trips, m.ssh_tarpit_sessions
         ),
         format!(
-            "DECEPTION   z_waf={} api={} decoy_tcp={} (r={} m={} e={} p={}) ssh_lat={}",
-            m.waf_detections, m.internal_api_decoys, m.decoy_service_events, m.decoy_redis, m.decoy_mysql, m.decoy_elastic, m.decoy_postgres, m.ssh_lateral_movement
+            "DECEPTION   z_waf={} dlp={} api={} decoy_tcp={} (r={} m={} e={} p={}) ssh_lat={}",
+            m.waf_detections, m.response_dlp_blocks, m.internal_api_decoys, m.decoy_service_events, m.decoy_redis, m.decoy_mysql, m.decoy_elastic, m.decoy_postgres, m.ssh_lateral_movement
         ),
         format!(
             "KERNEL/ENF  tetragon_ev={}  tet_trips={}  enforcer_ok={}  err={}",

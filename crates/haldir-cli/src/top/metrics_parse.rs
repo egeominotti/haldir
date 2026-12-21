@@ -62,6 +62,7 @@ pub fn parse_prometheus_metrics(text: &str) -> MetricsSnapshot {
                     _ => {}
                 }
             }
+            "haldir_response_dlp_blocks_total" => add(&mut s.response_dlp_blocks),
             "haldir_internal_api_decoys_total" => add(&mut s.internal_api_decoys),
             "haldir_decoy_service_events_total" => {
                 add(&mut s.decoy_service_events);

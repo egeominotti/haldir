@@ -137,12 +137,23 @@ outbox_max_attempts = 10
 outbox_initial_backoff_ms = 500
 outbox_max_backoff_ms = 60000
 
+[waf]
+enabled = false
+mode = "tarpit"
+# Opt-in inline Response Exfiltration / DLP Guard (intercepts 0-day LFI/RCE/credential dumps
+# before leaving the server: /etc/passwd, /etc/shadow, PEM private keys, wp-config.php, .env,
+# /proc/*/environ, and verbatim Unix `id` RCE output).
+response_dlp_enabled = false
+response_dlp_mode = "block"
+response_dlp_max_bytes = 65536
+
 [tetragon]
 enabled = false
 # json_log_path = "/var/run/cilium/tetragon/tetragon.log"
-# grpc_endpoint = "http://127.0.0.1:54321"
+# grpc_endpoint = "unix:///var/run/tetragon/tetragon.sock"
 canary_path_prefixes = ["/etc/haldir-canary"]
-sigkill_policies = ["haldir-canary-sigkill"]
+sigkill_policies = ["haldir-canary-sigkill", "haldir-anti-rce-enforce", "haldir-anti-privesc-enforce"]
+detect_policies = ["haldir-kernel-deception", "haldir-anti-rce", "haldir-anti-privesc"]
 
 [observability]
 # "json" | "pretty"
