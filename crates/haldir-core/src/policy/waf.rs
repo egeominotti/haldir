@@ -11,6 +11,12 @@ pub const MAX_WAF_INSPECT_POST_BODY_BYTES: usize = 65_536;
 /// Default per-IP L7 request-per-minute guard when the opt-in WAF is enabled.
 pub const DEFAULT_WAF_RATE_LIMIT_RPM: u32 = 120;
 
+/// Default distinct non-core script / 404 probe threshold in a 120s window (`0` disables).
+pub const DEFAULT_WAF_SCRIPT_PROBE_THRESHOLD: u32 = 6;
+
+/// Hard upper bound on `waf.script_probe_threshold` to keep per-IP probe slots fixed-size.
+pub const MAX_WAF_SCRIPT_PROBE_THRESHOLD: u32 = 32;
+
 /// Default bounded response prefix inspected by the opt-in inline Response Exfiltration / DLP guard.
 pub const DEFAULT_RESPONSE_DLP_MAX_BYTES: usize = 65_536;
 
@@ -57,6 +63,7 @@ pub struct WafConfig {
     pub protocol_anomalies: bool,
     pub inspect_post_body_bytes: usize,
     pub rate_limit_rpm: u32,
+    pub script_probe_threshold: u32,
     pub exclude_paths: Vec<String>,
     pub response_dlp_enabled: bool,
     pub response_dlp_mode: WafMode,
@@ -78,6 +85,7 @@ impl Default for WafConfig {
             protocol_anomalies: true,
             inspect_post_body_bytes: DEFAULT_WAF_INSPECT_POST_BODY_BYTES,
             rate_limit_rpm: DEFAULT_WAF_RATE_LIMIT_RPM,
+            script_probe_threshold: DEFAULT_WAF_SCRIPT_PROBE_THRESHOLD,
             exclude_paths: Vec::new(),
             response_dlp_enabled: false,
             response_dlp_mode: WafMode::Block,
@@ -99,6 +107,12 @@ impl WafConfig {
             return Err(ConfigError::InvalidValue {
                 field: "waf.response_dlp_max_bytes",
                 reason: "must be <= 262144",
+            });
+        }
+        if self.script_probe_threshold > MAX_WAF_SCRIPT_PROBE_THRESHOLD {
+            return Err(ConfigError::InvalidValue {
+                field: "waf.script_probe_threshold",
+                reason: "must be <= 32",
             });
         }
         if self.exclude_paths.iter().any(|path| path.trim().is_empty()) {

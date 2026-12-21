@@ -34,7 +34,7 @@ Concise subsystem product specifications and acceptance criteria. Detailed secur
 - **Core Capabilities**:
   - Strictly opt-in (`waf.enabled = false` by default); configurable `waf.mode = "detect" | "tarpit" | "block"`.
   - Grammatical lexers in pure Sans-IO `haldir-core::waf` (`sqli_lexer`/`sqli_grammar`, `xss_shell_lexer`, `xxe_ssti_nosqli`, `multipart`) with 3-pass bounded percent-decoding across query params, headers (`User-Agent`, `Referer`, `Cookie`), and bounded `POST`/`PUT`/`PATCH` bodies (`waf.inspect_post_body_bytes`, default 8 KiB, hard cap 64 KiB; form-urlencoded, JSON key+string walker, XML/XXE, `multipart/form-data` text fields & filenames while skipping binary upload parts).
-  - Canonicalized `waf.exclude_paths` defeating `..` traversal bypasses (`is_path_excluded`), protocol anomaly detector, and bounded per-IP `AdaptiveRateGuard` (`waf.rate_limit_rpm`, default 120 RPM).
+  - Canonicalized `waf.exclude_paths` defeating `..` traversal bypasses (`is_path_excluded`), protocol anomaly detector, bounded per-IP `AdaptiveRateGuard` (`waf.rate_limit_rpm`, default 120 RPM, clean static assets exempt), and bounded `ScriptProbeGuard` + inline `404` `NotFoundProbeFlood` (`waf.script_probe_threshold`, default `6`, zero-FP core/admin exemptions, IPv6 `/64` prefix keying).
   - Panic-free libFuzzer harness in `fuzz/fuzz_targets/fuzz_waf.rs`.
 - **Acceptance Criteria**:
   - Zero runtime impact when `waf.enabled = false`.

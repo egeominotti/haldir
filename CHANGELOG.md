@@ -5,6 +5,19 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.17] - 2026-12-21
+
+### Added
+
+- **Zero-Dictionary Structural Webshell & Probe Traps (`haldir-core`, `haldir-http`, `haldir-cli`, `fuzz/`)**:
+  - **Layer 1 — Zero-Allocation Structural Webshell & Leak Grammar (`crates/haldir-core/src/exploit_traps/structural.rs`)**: catches arbitrary unnamed webshells and backup probes on request #1 with `0.00%` FP across 29,969 real production requests:
+    - **W^X directory violations**: executable scripts (`.php`, `.phtml`, `.phar`, `.php3..8`, `.phps`, `.asp`, `.aspx`, `.jsp`, `.jspx`, `.cgi`) inside strictly non-executable upload/cache/backup/asset directories (`wp-content/{uploads,upgrade,upgrade-temp-backup,cache,languages,ai1wm-backups,backups,backup}`, `wp-includes/{assets,images,css,js,fonts}`, `wp-admin/{images,css,js}`, `storage/{logs,media,framework}`, or any `uploads/` directory segment).
+    - **Path-stutter recursion**: adjacent identical directory segments (`seg[i] == seg[i+1]`, len `>= 2`) ending in an executable script extension (e.g., `/cache/cache/cache/cache/cache.php`, `/wp-admin/includes/includes/cache.php`).
+    - **Quarantine, backup, SQL dump & hex-webshell grammar**: `*.php.{suspected,bak,old,orig,save,swp,swo,dist,disabled,tmp,backup,txt}`, `*.php~`, generic `.env.<backup/env/archive>`, `.sql`/`.sql.{gz,bz2,zip,bak,xz}`/`.sqlite`/`.sqlite3`/`.db.gz`, and `0x<hex+>.php`.
+  - **Layer 2 — Pure Sans-IO `ScriptProbeGuard` (`crates/haldir-core/src/waf/script_probe.rs`, `WafFindingKind::ScriptProbeFlood`)**: O(1)-memory-bounded per-IP / IPv6 `/64` distinct non-core script enumeration guard (`waf.script_probe_threshold = 6` default, `0` disables, max `32`, 120s window, `MAX_SCRIPT_PROBE_IPS = 8192`, fixed `[u64; 32]` hash slots with zero per-IP heap strings). Automatically exempts core CMS scripts (`/index.php`, `/wp-login.php`, `/wp-cron.php`, standard `/wp-admin/*.php`) and authenticated `/wp-admin/` requests carrying a `wordpress_logged_in_` cookie, works in BOTH `forward_auth` and `inline` deployments, and adds the **17th Kani CBMC proof** (`prove_script_probe_guard_bounded_no_overflow_and_dedup`).
+  - **Layer 3 — Inline Upstream `404` Probe Guard (`WafFindingKind::NotFoundProbeFlood`)**: tracks distinct real upstream `404 Not Found` hits on high-signal script/backup/config/VCS/secret extensions (`is_inline_404_probe_path`) in `inline` mode while ignoring normal `200 OK` routes and broken product/image slugs.
+  - **WAF NAT-Escalation Parity & TUI Observability**: wired `maybe_escalate_nat_sessions` into `apply_waf_finding` (`crates/haldir-http/src/waf_enforce.rs`) so rotating-UA WAF/probe scanners escalate to IP or IPv6 `/64` `TarpitCidr`, extended `fuzz_waf.rs` to fuzz `ScriptProbeGuard`, and surfaced `Probe:` counters in `haldir top` Tab 3 (`metrics_parse.rs`, `tabs_detail.rs`).
+
 ## [0.2.16] - 2026-12-21
 
 ### Added

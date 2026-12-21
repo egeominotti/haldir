@@ -5,6 +5,10 @@ use crate::canary::{POLYMORPHIC_BAIT_BUCKET_SECS, polymorphic_time_bucket};
 
 use super::anomaly::{MAX_RATE_TRACKED_IPS, RateBucket, needs_eviction, record_rate_bucket_hit};
 use super::has_raw_or_encoded_backslash;
+use super::script_probe::{
+    MAX_SCRIPT_PROBE_HASHES, MAX_SCRIPT_PROBE_IPS, SCRIPT_PROBE_WINDOW_MS, ScriptProbeBucket,
+    needs_script_probe_eviction, record_script_probe_hit,
+};
 
 /// Proves that ANY 8-byte ASCII path slice containing a raw backslash `'\\'`, single-encoded
 /// `"%5c"` / `"%5C"`, or double-encoded `"%255c"` / `"%255C"` (including dot-dot traversal
@@ -153,4 +157,70 @@ pub fn prove_polymorphic_time_bucket_monotonic_no_overflow() {
         polymorphic_time_bucket(u64::MAX) - polymorphic_time_bucket(u64::MAX - bucket_ms),
         1
     );
+}
+
+/// Proves zero panic/overflow in [`ScriptProbeGuard`]'s distinct-hash probe tracking
+/// (`record_script_probe_hit`), `threshold == 0` no-op/no-track guarantee, same-hash
+/// deduplication, fixed slot cap (`<= MAX_SCRIPT_PROBE_HASHES`), window expiry reset,
+/// and `MAX_SCRIPT_PROBE_IPS` capacity bound (`needs_script_probe_eviction`).
+#[kani::proof]
+#[kani::unwind(40)]
+pub fn prove_script_probe_guard_bounded_no_overflow_and_dedup() {
+    let raw_t1: u32 = kani::any();
+    let raw_t2: u32 = kani::any();
+    kani::assume(raw_t1 <= 0x00ff_ffff && raw_t2 <= 0x00ff_ffff && raw_t1 <= raw_t2);
+    let now_1 = u64::from(raw_t1);
+    let now_2 = u64::from(raw_t2);
+    let threshold = u32::from(kani::any::<u8>());
+    let h1: u64 = kani::any();
+    let h2: u64 = kani::any();
+
+    // 1. threshold == 0 is strictly a no-op.
+    let mut zero_bucket = ScriptProbeBucket::new(now_1);
+    assert!(!record_script_probe_hit(&mut zero_bucket, h1, now_1, 0));
+    assert!(!record_script_probe_hit(&mut zero_bucket, h2, now_2, 0));
+    assert_eq!(zero_bucket.count, 0);
+    assert_eq!(zero_bucket.window_start_ms, now_1);
+
+    // 2. Duplicate path hash within the same window never increments count.
+    let mut dedup_bucket = ScriptProbeBucket::new(now_1);
+    let hit1 = record_script_probe_hit(&mut dedup_bucket, h1, now_1, threshold);
+    let count_after_1 = dedup_bucket.count;
+    let hit2 = record_script_probe_hit(&mut dedup_bucket, h1, now_1, threshold);
+    assert_eq!(dedup_bucket.count, count_after_1);
+    assert_eq!(hit1, hit2);
+    assert!(usize::from(dedup_bucket.count) <= MAX_SCRIPT_PROBE_HASHES);
+    if threshold == 0 {
+        assert!(!hit1 && count_after_1 == 0);
+    } else if threshold >= 2 {
+        assert!(!hit1 && count_after_1 == 1);
+    }
+
+    // 3. Window expiry resets count cleanly and saturation at u64::MAX never overflows.
+    let mut exp_bucket = ScriptProbeBucket::new(now_1);
+    let _ = record_script_probe_hit(&mut exp_bucket, h1, now_1, 6);
+    let expired_t = now_1.saturating_add(SCRIPT_PROBE_WINDOW_MS);
+    assert!(!record_script_probe_hit(&mut exp_bucket, h2, expired_t, 6));
+    assert_eq!(exp_bucket.count, 1);
+
+    let mut max_bucket = ScriptProbeBucket::new(u64::MAX - 1_000);
+    max_bucket.count = MAX_SCRIPT_PROBE_HASHES as u8;
+    assert!(record_script_probe_hit(&mut max_bucket, h1, u64::MAX, 6));
+    assert!(usize::from(max_bucket.count) <= MAX_SCRIPT_PROBE_HASHES);
+
+    // 4. Capacity bound invariant <= MAX_SCRIPT_PROBE_IPS.
+    let tracked: usize = kani::any();
+    kani::assume(tracked <= MAX_SCRIPT_PROBE_IPS);
+    let key_present: bool = kani::any();
+    let post_evict = if needs_script_probe_eviction(tracked, key_present) {
+        tracked - 1
+    } else {
+        tracked
+    };
+    let next_tracked = if threshold == 0 || key_present {
+        tracked
+    } else {
+        post_evict + 1
+    };
+    assert!(next_tracked <= MAX_SCRIPT_PROBE_IPS);
 }

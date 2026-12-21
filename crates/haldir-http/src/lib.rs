@@ -34,6 +34,7 @@ mod tls;
 mod vlm_svg;
 pub mod vlm_traps;
 pub mod waf_bridge;
+mod waf_enforce;
 mod ws_proxy;
 pub mod zero_rule_waf;
 

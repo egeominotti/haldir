@@ -70,7 +70,8 @@ pub use vfs::{
     detect_lateral_movement_command, validate_overlay_write,
 };
 pub use waf::{
-    AdaptiveRateGuard, MAX_RATE_TRACKED_IPS, ResponseLeakFinding, ResponseLeakKind, WafFinding,
-    WafFindingKind, WafRequestView, detect_protocol_anomaly, inspect_request,
-    inspect_response_leak, is_clean_static_asset_request, is_path_excluded,
+    AdaptiveRateGuard, MAX_RATE_TRACKED_IPS, MAX_SCRIPT_PROBE_IPS, ResponseLeakFinding,
+    ResponseLeakKind, ScriptProbeGuard, WafFinding, WafFindingKind, WafRequestView,
+    detect_protocol_anomaly, inspect_request, inspect_response_leak, is_clean_static_asset_request,
+    is_inline_404_probe_path, is_path_excluded, is_probeable_script_path, script_probe_path_hash,
 };

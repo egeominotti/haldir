@@ -4,6 +4,7 @@ mod decode;
 pub mod kani_proofs;
 mod multipart;
 mod response_dlp;
+mod script_probe;
 mod sqli_grammar;
 mod sqli_lexer;
 mod xss_shell_lexer;
@@ -19,6 +20,10 @@ pub use anomaly::{
     is_clean_static_asset_request,
 };
 pub use response_dlp::{ResponseLeakFinding, ResponseLeakKind, inspect_response_leak};
+pub use script_probe::{
+    MAX_SCRIPT_PROBE_IPS, ScriptProbeGuard, is_inline_404_probe_path, is_probeable_script_path,
+    script_probe_path_hash,
+};
 
 #[cfg(kani)]
 use decode::has_raw_or_encoded_backslash;
@@ -46,6 +51,8 @@ pub enum WafFindingKind {
     SyntacticNosqli,
     ProtocolAnomaly,
     AdaptiveRateLimit,
+    ScriptProbeFlood,
+    NotFoundProbeFlood,
 }
 
 impl WafFindingKind {
@@ -60,6 +67,8 @@ impl WafFindingKind {
             Self::SyntacticNosqli => "syntactic_nosqli",
             Self::ProtocolAnomaly => "protocol_anomaly",
             Self::AdaptiveRateLimit => "adaptive_rate_limit",
+            Self::ScriptProbeFlood => "script_probe_flood",
+            Self::NotFoundProbeFlood => "not_found_probe_flood",
         }
     }
 }

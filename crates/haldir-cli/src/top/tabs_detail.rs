@@ -96,7 +96,7 @@ fn render_waf_bridge_breakdown(frame: &mut Frame<'_>, area: Rect, state: &TuiSta
         ]),
         Line::from(vec![
             Span::styled("  Extra WAF: ", s),
-            Span::styled(format!("XXE:{} SSTI:{} NoSQLi:{}", m.waf_xxe, m.waf_ssti, m.waf_nosqli), b(zwaf_col)),
+            Span::styled(format!("XXE:{} SSTI:{} NoSQLi:{} Probe:{}", m.waf_xxe, m.waf_ssti, m.waf_nosqli, m.waf_probe), b(zwaf_col)),
         ]),
         Line::from(vec![
             Span::styled("  Coraza: ", s), Span::styled(format!("{} ", m.waf_coraza), b(BRAND)),

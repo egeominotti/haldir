@@ -886,3 +886,234 @@ async fn waf_adaptive_rate_guard_exempts_clean_static_assets_but_catches_attacks
     let _ = upstream_tx.send(true);
     serve_task.await.expect("join").expect("serve");
 }
+
+#[tokio::test]
+async fn forward_auth_script_probe_flood_catches_random_php_and_ipv6_rotation_with_zero_fp() {
+    let mut policy = base_policy(DeploymentMode::ForwardAuth, Vec::new());
+    policy.http.check_listen_addr = Some("127.0.0.1:0".to_owned());
+    policy.http.exploit_traps = true;
+    policy.waf.enabled = true;
+    policy.waf.mode = WafMode::Tarpit;
+    policy.waf.script_probe_threshold = 6;
+    policy.enforce.ipv6_prefix_ban_len = Some(64);
+
+    let (deps, ban_table) = make_deps(Vec::new(), None);
+    let server = HaldirHttpServer::bind(HttpServerConfig::new(policy), deps).expect("bind");
+    let check_addr = server.check_addr().expect("check_addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let serve_task = tokio::spawn(server.serve(shutdown_rx));
+    let client = reqwest::Client::new();
+
+    // 1. Structural W^X, path-stutter, quarantine & hex webshells trap immediately on hit #1.
+    for (idx, path) in [
+        "/wp-content/uploads/2026/01/index.php",
+        "/cache/cache/cache/cache/cache.php",
+        "/wp-content/plugins/apikey/apikey.php.suspected",
+        "/wp-admin/0x0.php",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let ip = format!("198.51.100.{}", 110 + idx);
+        let resp = client
+            .get(format!("http://{check_addr}/_haldir/check?tarpit_status=418"))
+            .header("X-Forwarded-For", &ip)
+            .header("X-Forwarded-Uri", *path)
+            .send()
+            .await
+            .expect("structural probe");
+        assert_eq!(resp.status(), StatusCode::IM_A_TEAPOT, "hit #1 must trap {path}");
+    }
+
+    // 2. Random-name webshell scanner (6 distinct .php files) trips ScriptProbeFlood on #6.
+    let scanner = "198.51.100.120";
+    for path in ["/po55.php", "/pu9.php", "/gck.php", "/tiakmlo.php", "/filefuns.php"] {
+        let resp = client
+            .get(format!("http://{check_addr}/_haldir/check?tarpit_status=418"))
+            .header("X-Forwarded-For", scanner)
+            .header("X-Forwarded-Uri", path)
+            .send()
+            .await
+            .expect("probe 1..5");
+        assert_eq!(resp.status(), StatusCode::OK, "probe {path} before threshold should pass");
+    }
+    let hit6 = client
+        .get(format!("http://{check_addr}/_haldir/check?tarpit_status=418"))
+        .header("X-Forwarded-For", scanner)
+        .header("X-Forwarded-Uri", "/moddofuns.php")
+        .send()
+        .await
+        .expect("probe 6");
+    assert_eq!(hit6.status(), StatusCode::IM_A_TEAPOT);
+    assert_eq!(hit6.headers().get("x-haldir-decision").expect("decision"), "tarpit");
+    assert_eq!(
+        ban_table.check(&ActorKey::Ip(scanner.parse().expect("ip")), None, now_ms()),
+        BanVerdict::Tarpit
+    );
+
+    // 3. Authenticated WP admin + core WP scripts NEVER trip ScriptProbeFlood (0% FP).
+    let admin = "198.51.100.121";
+    for idx in 1..=8 {
+        let resp = client
+            .get(format!("http://{check_addr}/_haldir/check?tarpit_status=418"))
+            .header("X-Forwarded-For", admin)
+            .header("Cookie", "wordpress_logged_in_deadbeef=admin")
+            .header("X-Forwarded-Uri", format!("/wp-admin/custom-tool-{idx}.php"))
+            .send()
+            .await
+            .expect("wp admin");
+        assert_eq!(resp.status(), StatusCode::OK, "authenticated WP admin #{idx} must pass");
+    }
+    for core_path in [
+        "/index.php",
+        "/wp-login.php",
+        "/wp-cron.php",
+        "/wp-admin/admin-ajax.php",
+        "/wp-admin/edit.php",
+        "/wp-admin/post.php",
+        "/wp-admin/upload.php",
+    ] {
+        let resp = client
+            .get(format!("http://{check_addr}/_haldir/check?tarpit_status=418"))
+            .header("X-Forwarded-For", "198.51.100.122")
+            .header("X-Forwarded-Uri", core_path)
+            .send()
+            .await
+            .expect("core wp");
+        assert_eq!(resp.status(), StatusCode::OK, "core script {core_path} must pass");
+    }
+
+    // 4. IPv6 /64 privacy-address rotation across 6 distinct /128s trips on #6 & traps ::7!
+    for idx in 1..=6u16 {
+        let v6 = format!("2001:db8:cafe:babe::{idx}");
+        let resp = client
+            .get(format!("http://{check_addr}/_haldir/check?tarpit_status=418"))
+            .header("X-Forwarded-For", &v6)
+            .header("X-Forwarded-Uri", format!("/rand_{idx}.php"))
+            .send()
+            .await
+            .expect("ipv6 probe");
+        if idx < 6 {
+            assert_eq!(resp.status(), StatusCode::OK);
+        } else {
+            assert_eq!(resp.status(), StatusCode::IM_A_TEAPOT, "6th /64 IPv6 probe must trap");
+        }
+    }
+    let v6_fresh = client
+        .get(format!("http://{check_addr}/_haldir/check?tarpit_status=418"))
+        .header("X-Forwarded-For", "2001:db8:cafe:babe::99")
+        .header("X-Forwarded-Uri", "/")
+        .send()
+        .await
+        .expect("ipv6 fresh");
+    assert_eq!(v6_fresh.status(), StatusCode::IM_A_TEAPOT, "sibling /64 address must be tarpitted");
+
+    let _ = shutdown_tx.send(true);
+    serve_task.await.expect("join").expect("serve");
+}
+
+#[tokio::test]
+async fn inline_not_found_probe_flood_catches_404_backup_scanners_with_zero_fp() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let app = Router::new().fallback(move |uri: axum::http::Uri| {
+        let h = Arc::clone(&hits_clone);
+        async move {
+            h.fetch_add(1, Ordering::SeqCst);
+            if matches!(uri.path(), "/" | "/legit-app.php" | "/export.zip") {
+                (StatusCode::OK, "real-upstream-ok")
+            } else {
+                (StatusCode::NOT_FOUND, "not found")
+            }
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind 404 upstream");
+    let upstream_addr = listener.local_addr().expect("upstream addr");
+    let (up_tx, mut up_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = up_rx.changed().await;
+            })
+            .await;
+    });
+
+    let mut policy = base_policy(DeploymentMode::Inline, Vec::new());
+    policy.http.upstream_url = Some(format!("http://{upstream_addr}"));
+    policy.waf.enabled = true;
+    policy.waf.mode = WafMode::Tarpit;
+    policy.waf.script_probe_threshold = 6;
+    let mut cfg = HttpServerConfig::new(policy);
+    cfg.tarpit_chunk_delay = Duration::ZERO;
+    cfg.tarpit_max_chunks = 2;
+
+    let (deps, ban_table) = make_deps(Vec::new(), None);
+    let server = HaldirHttpServer::bind(cfg, deps).expect("bind inline");
+    let local_addr = server.local_addr();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let serve_task = tokio::spawn(server.serve(shutdown_rx));
+    let client = reqwest::Client::new();
+
+    // 1. Real shopper hitting 8 broken product slugs + real 200 OK .zip/.php NEVER triggers 404 flood.
+    let shopper = "198.51.100.130";
+    for idx in 1..=8 {
+        let r = client
+            .get(format!("http://{local_addr}/prodotto/discontinued-{idx}/"))
+            .header("X-Forwarded-For", shopper)
+            .send()
+            .await
+            .expect("broken slug");
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+    let ok_zip = client
+        .get(format!("http://{local_addr}/export.zip"))
+        .header("X-Forwarded-For", shopper)
+        .send()
+        .await
+        .expect("real zip");
+    assert_eq!(ok_zip.status(), StatusCode::OK);
+    assert_eq!(
+        ban_table.check(&ActorKey::Ip(shopper.parse().expect("ip")), None, now_ms()),
+        BanVerdict::Allow
+    );
+
+    // 2. Scanner probing 6 distinct missing backup/config/archive files trips NotFoundProbeFlood on #6.
+    let scanner = "198.51.100.131";
+    for p in ["/db1.zip", "/db2.tar", "/db3.bak", "/db4.old", "/db5.ini"] {
+        let r = client
+            .get(format!("http://{local_addr}{p}"))
+            .header("X-Forwarded-For", scanner)
+            .send()
+            .await
+            .expect("404 probe 1..5");
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "probe {p} before threshold should return 404");
+    }
+    let probe6 = client
+        .get(format!("http://{local_addr}/db6.conf"))
+        .header("X-Forwarded-For", scanner)
+        .send()
+        .await
+        .expect("404 probe 6");
+    assert_eq!(probe6.status(), StatusCode::OK, "6th 404 probe must switch to tarpit");
+    let body6 = probe6.text().await.expect("tarpit body");
+    assert!(!body6.contains("not found") && !body6.contains("real-upstream-ok"));
+    assert_eq!(
+        ban_table.check(&ActorKey::Ip(scanner.parse().expect("ip")), None, now_ms()),
+        BanVerdict::Tarpit
+    );
+
+    let hits_before_followup = hits.load(Ordering::SeqCst);
+    let followup = client
+        .get(format!("http://{local_addr}/"))
+        .header("X-Forwarded-For", scanner)
+        .send()
+        .await
+        .expect("followup");
+    assert_eq!(followup.status(), StatusCode::OK);
+    assert!(!followup.text().await.expect("followup body").contains("real-upstream-ok"));
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before_followup, "banned scanner must never hit upstream again");
+
+    let _ = shutdown_tx.send(true);
+    let _ = up_tx.send(true);
+    serve_task.await.expect("join").expect("serve");
+}

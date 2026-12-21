@@ -160,16 +160,12 @@ pub(crate) async fn finalize_inline_response(
     let client_ip = ctx.client_ip;
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let snap = state.snapshot();
+    if let Some(resp) = crate::waf_enforce::maybe_record_inline_404_probe(state, &snap.policy, ctx, method, path, status) {
+        return resp;
+    }
     let allowlisted = snap.policy.is_allowlisted(client_ip);
-    if snap.policy.waf.response_dlp_enabled
-        && !allowlisted
-        && !is_mcp_route(path)
-        && is_dlp_inspectable_response(&out_headers)
-    {
-        return inspect_and_finalize_inline_response(
-            state, ctx, &snap, status, method, path, upstream, out_headers, permit,
-        )
-        .await;
+    if snap.policy.waf.response_dlp_enabled && !allowlisted && !is_mcp_route(path) && is_dlp_inspectable_response(&out_headers) {
+        return inspect_and_finalize_inline_response(state, ctx, &snap, status, method, path, upstream, out_headers, permit).await;
     }
     let bait_enabled = snap.policy.http.inject_web_canaries && !allowlisted;
     let plan = if bait_enabled && *method == Method::GET && path == "/robots.txt" {

@@ -3,8 +3,9 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use haldir_core::{
-    AdaptiveRateGuard, MAX_RATE_TRACKED_IPS, WafConfig, WafRequestView, inspect_request,
-    is_path_excluded,
+    AdaptiveRateGuard, MAX_RATE_TRACKED_IPS, MAX_SCRIPT_PROBE_IPS, ScriptProbeGuard, WafConfig,
+    WafRequestView, inspect_request, is_inline_404_probe_path, is_path_excluded,
+    is_probeable_script_path, script_probe_path_hash,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -52,6 +53,9 @@ fuzz_target!(|data: &[u8]| {
 
     let exclude_paths = vec!["/api/editor".to_owned(), "/health".to_owned()];
     let _ = is_path_excluded(path, &exclude_paths);
+    let _ = is_probeable_script_path(path, None);
+    let _ = is_inline_404_probe_path(path);
+    let path_hash = script_probe_path_hash(path);
 
     let mut cfg = WafConfig {
         enabled: true,
@@ -77,6 +81,7 @@ fuzz_target!(|data: &[u8]| {
     }
 
     let mut guard = AdaptiveRateGuard::new();
+    let mut probe_guard = ScriptProbeGuard::new();
     let mut now_ms: u64 = 1_000_000;
     for (idx, chunk) in rest.chunks(5).take(64).enumerate() {
         let a = chunk.first().copied().unwrap_or(1);
@@ -102,5 +107,7 @@ fuzz_target!(|data: &[u8]| {
         let limit_rpm = u32::from(d % 16);
         let _ = guard.check_and_record(ip, now_ms, limit_rpm);
         assert!(guard.tracked_ips() <= MAX_RATE_TRACKED_IPS);
+        let _ = probe_guard.check_and_record(ip, path_hash ^ u64::from(a), now_ms, limit_rpm);
+        assert!(probe_guard.tracked_ips() <= MAX_SCRIPT_PROBE_IPS);
     }
 });

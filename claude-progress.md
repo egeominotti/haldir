@@ -2,6 +2,13 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Verified `v0.2.17` Zero-Dictionary Structural Webshell & Probe Traps
+
+- **Layer 1 — Zero-Allocation Structural Webshell & Leak Grammar (`crates/haldir-core/src/exploit_traps/structural.rs`)**:
+  - Catches arbitrary unnamed webshells and backup/dump probes on request #1 with `0.00%` FP across 29,969 replayed production requests: W^X non-executable directories (`wp-content/{uploads,upgrade,upgrade-temp-backup,cache,languages,ai1wm-backups,backups,backup}`, `wp-includes/{assets,images,css,js,fonts}`, `wp-admin/{images,css,js}`, `storage/{logs,media,framework}`, `uploads/`), path-stutter recursion (`cache/cache/…/*.php`, `includes/includes/*.php`), quarantine/backup/dump suffixes (`*.php.{suspected,bak,old,orig,save,swp,swo,dist,disabled,tmp,backup,txt}`, `*.php~`, `.env.*`, `.sql*`, `.sqlite*`), and hex-prefixed webshells (`0x<hex+>.php`).
+- **Layer 2 & 3 — Pure Sans-IO `ScriptProbeGuard` + Inline Upstream `404` Probe Guard (`crates/haldir-core/src/waf/script_probe.rs`, `crates/haldir-http/src/waf_enforce.rs`)**:
+  - Added `waf.script_probe_threshold = 6` (`0` disables, max `32`), `WafFindingKind::{ScriptProbeFlood, NotFoundProbeFlood}`, O(1)-bounded `ScriptProbeGuard` (`MAX_SCRIPT_PROBE_IPS = 8192`, 120s window, fixed `[u64; 32]` hash slots, zero per-IP heap strings), core CMS script & authenticated `/wp-admin/` (`wordpress_logged_in_`) zero-FP exemptions, IPv6 `/64` prefix keying, WAF NAT escalation parity, 17th Kani CBMC proof (`prove_script_probe_guard_bounded_no_overflow_and_dedup`), `fuzz_waf` coverage, and `haldir top` `Probe:` display.
+
 ## Verified `v0.2.16` IPv6 `/64` `TarpitCidr` Escalation, `haldir doctor` Service-User Perms & Full Docs Sync
 
 - **End-to-End `EnforcementAction::TarpitCidr` & IPv6 `/64` Privacy-Rotation NAT Escalation (`haldir-core`, `haldir-enforce`, `haldir-storage`, `haldir-http`, `haldir-cli`, `haldir-sim`)**:

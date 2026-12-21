@@ -241,7 +241,7 @@ pub(crate) fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn maybe_escalate_nat_sessions(
+pub(crate) fn maybe_escalate_nat_sessions(
     state: &HttpState, policy: &haldir_core::HaldirConfig, actor_key: &ActorKey,
     canary_id: Option<CanaryId>, cmds: &mut Vec<EnforcementCommand>, now_ms: u64,
 ) {

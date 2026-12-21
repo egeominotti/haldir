@@ -59,6 +59,9 @@ pub fn parse_prometheus_metrics(text: &str) -> MetricsSnapshot {
                     Some("syntactic_nosqli" | "nosqli") => add(&mut s.waf_nosqli),
                     Some("protocol_anomaly" | "proto") => add(&mut s.waf_proto),
                     Some("adaptive_rate_limit" | "rate") => add(&mut s.waf_rate),
+                    Some("script_probe_flood" | "not_found_probe_flood" | "probe") => {
+                        add(&mut s.waf_probe)
+                    }
                     _ => {}
                 }
             }

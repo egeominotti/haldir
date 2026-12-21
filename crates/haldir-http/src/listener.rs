@@ -4,7 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use haldir_core::{AdaptiveRateGuard, CognitiveTarpit, DeploymentMode, HaldirConfig, RouterLimits, RouterState};
+use haldir_core::{
+    AdaptiveRateGuard, CognitiveTarpit, DeploymentMode, HaldirConfig, RouterLimits, RouterState,
+    ScriptProbeGuard,
+};
 use reqwest::redirect::Policy;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
@@ -149,6 +152,8 @@ impl HaldirHttpServer {
             max_sessions: cfg.tarpit_max_sessions.max(1),
             actors: Arc::new(Mutex::new(HashMap::new())), mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
             mcp_progress: Arc::new(Mutex::new(HashMap::new())), waf_rate_guard: Arc::new(Mutex::new(AdaptiveRateGuard::new())),
+            waf_script_probe_guard: Arc::new(Mutex::new(ScriptProbeGuard::new())),
+            waf_not_found_probe_guard: Arc::new(Mutex::new(ScriptProbeGuard::new())),
         };
         Ok(Self {
             state, startup_policy, startup_tarpit, main_listener, admin_listener, check_listener, http3_bound,

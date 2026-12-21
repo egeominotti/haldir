@@ -179,5 +179,18 @@
       "cargo test -p haldir-cli --test update_doctor_status_real --locked"
     ],
     "passes": true
+  },
+  {
+    "id": "zero-dictionary-webshell-probe-traps-017",
+    "category": "zero-rule-waf-exploit-traps",
+    "description": "Zero-dictionary structural W^X/path-stutter/quarantine/backup/SQL/hex webshell grammar (haldir-core::exploit_traps::structural), pure Sans-IO bounded ScriptProbeGuard (waf.script_probe_threshold=6, ScriptProbeFlood) + inline 404 probe guard (NotFoundProbeFlood) with IPv6 /64 prefix keying, WP core/admin zero-FP exemptions, WAF NAT escalation, 17th Kani CBMC proof, fuzz_waf coverage, and haldir top Probe counter.",
+    "verification": [
+      "./scripts/verify-all.sh",
+      "cargo test -p haldir-core --test exploit_traps --test zero_rule_waf --locked",
+      "cargo test -p haldir-http --test zero_rule_waf_real --locked",
+      "cargo test -p haldir-cli --test top_and_profiles --locked",
+      "cargo metadata --manifest-path fuzz/Cargo.toml --no-deps"
+    ],
+    "passes": true
   }
 ]

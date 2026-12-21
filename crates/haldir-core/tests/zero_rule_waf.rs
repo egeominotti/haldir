@@ -3,9 +3,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use proptest::prelude::*;
 
 use haldir_core::{
-    AdaptiveRateGuard, ConfigError, HaldirConfig, MAX_RATE_TRACKED_IPS, WafConfig, WafFindingKind,
-    WafMode, WafRequestView, detect_protocol_anomaly, inspect_request,
-    is_clean_static_asset_request, is_path_excluded,
+    AdaptiveRateGuard, ConfigError, HaldirConfig, MAX_RATE_TRACKED_IPS, MAX_SCRIPT_PROBE_IPS,
+    ScriptProbeGuard, WafConfig, WafFindingKind, WafMode, WafRequestView, detect_protocol_anomaly,
+    inspect_request, is_clean_static_asset_request, is_inline_404_probe_path, is_path_excluded,
+    is_probeable_script_path, script_probe_path_hash,
 };
 
 fn enabled_waf() -> WafConfig {
@@ -675,6 +676,9 @@ proptest! {
         let _ = inspect_request(&cfg, &req);
         let _ = is_path_excluded(&path, &["/wp-admin/".to_owned()]);
         let _ = is_clean_static_asset_request("GET", &path, query.as_deref());
+        let _ = is_probeable_script_path(&path, Some(&cookie));
+        let _ = is_inline_404_probe_path(&path);
+        let _ = script_probe_path_hash(&path);
     }
 }
 
@@ -1038,4 +1042,111 @@ fn clean_static_asset_rate_guard_exemption_and_bypass_defenses() {
             "must NOT exempt {method} {path} {query:?} from AdaptiveRateGuard"
         );
     }
+}
+
+#[test]
+fn script_probe_guard_catches_random_webshell_scanners_with_zero_fp_on_admins_and_shoppers() {
+    let default_cfg = HaldirConfig::default();
+    assert_eq!(default_cfg.waf.script_probe_threshold, 6);
+    assert_eq!(WafFindingKind::ScriptProbeFlood.as_str(), "script_probe_flood");
+    assert_eq!(WafFindingKind::NotFoundProbeFlood.as_str(), "not_found_probe_flood");
+
+    // Validation rejects threshold > 32, accepts 0 (disabled) and 6 (default).
+    assert!(HaldirConfig::from_toml("[waf]\nscript_probe_threshold = 0\n").is_ok());
+    assert!(HaldirConfig::from_toml("[waf]\nscript_probe_threshold = 32\n").is_ok());
+    assert_eq!(
+        HaldirConfig::from_toml("[waf]\nscript_probe_threshold = 33\n"),
+        Err(ConfigError::InvalidValue {
+            field: "waf.script_probe_threshold",
+            reason: "must be <= 32",
+        })
+    );
+
+    // Random non-core PHP/script paths ARE probeable (real prod scanner paths).
+    for path in [
+        "/po55.php",
+        "/pu9.php",
+        "/gck.php",
+        "/tiakmlo.php",
+        "/filefuns.php",
+        "/moddofuns.php",
+        "/djpiukbf.php",
+        "/about.php",
+        "/wp-content/plugins/unknown/backdoor.php",
+        "/wp-admin/includes/random_shell.php",
+        "/api/v1/legacy.jsp",
+    ] {
+        assert!(
+            is_probeable_script_path(path, None),
+            "expected probeable script path for {path}"
+        );
+    }
+
+    // Core CMS scripts, clean storefront routes, static assets, and authenticated /wp-admin/ are EXEMPT.
+    for (path, cookie) in [
+        ("/index.php", None),
+        ("/wp-login.php", None),
+        ("/wp-cron.php", None),
+        ("/wp-admin/admin-ajax.php", None),
+        ("/wp-admin/admin-post.php", None),
+        ("/wp-admin/edit.php", None),
+        ("/wp-admin/post.php", None),
+        ("/wp-admin/index.php", None),
+        ("/wp-admin/upload.php", None),
+        ("/wp-admin/custom-plugin-tool.php", Some("wordpress_logged_in_abc123=admin")),
+        ("/prodotto/borsa-balenciaga/", None),
+        ("/wp-json/wc/store/v1/products", None),
+        ("/wp-content/themes/xstore/style.css", None),
+    ] {
+        assert!(
+            !is_probeable_script_path(path, cookie),
+            "must NOT classify benign path as scanner probe: {path} cookie={cookie:?}"
+        );
+    }
+
+    // Authenticated WP cookie does NOT exempt non-/wp-admin/ webshell probes!
+    assert!(is_probeable_script_path("/po55.php", Some("wordpress_logged_in_fake=1")));
+
+    // Inline 404 probe filter catches high-signal script/backup/config/secret paths, ignores normal slugs/media.
+    for p in ["/x.php", "/backup.sql", "/site.zip", "/.env", "/app.bak", "/.git/HEAD", "/secret.yaml"] {
+        assert!(is_inline_404_probe_path(p), "expected inline 404 probe path for {p}");
+    }
+    for p in ["/prodotto/old-item/", "/images/missing.jpg", "/favicon.ico", "/robots.txt", "/blog/404"] {
+        assert!(!is_inline_404_probe_path(p), "must NOT track benign 404 slug {p}");
+    }
+
+    // ScriptProbeGuard: distinct path hashing, deduplication, threshold=6, canonical IP, window reset, 8192 cap.
+    let mut guard = ScriptProbeGuard::new();
+    let ip_v4 = IpAddr::V4(Ipv4Addr::new(94, 26, 83, 88));
+    let ip_v6_mapped: IpAddr = "::ffff:94.26.83.88".parse().expect("mapped");
+
+    // threshold == 0 is a strict no-op.
+    assert!(!guard.check_and_record(ip_v4, script_probe_path_hash("/a.php"), 1_000, 0));
+    assert_eq!(guard.tracked_ips(), 0);
+
+    // Repeating the same path (even with different case/query/slashes) counts only ONCE.
+    for variant in ["/po55.php", "/PO55.PHP", "//po55.php", "/po55.php?cmd=id", "/po55.php?x=2"] {
+        assert!(!guard.check_and_record(ip_v4, script_probe_path_hash(variant), 10_000, 6));
+    }
+
+    // 4 more distinct scripts (total 5) stay below threshold=6; 6th (via mapped IPv6) triggers!
+    for p in ["/pu9.php", "/gck.php", "/tiakmlo.php", "/filefuns.php"] {
+        assert!(!guard.check_and_record(ip_v4, script_probe_path_hash(p), 10_500, 6));
+    }
+    assert!(guard.check_and_record(ip_v6_mapped, script_probe_path_hash("/moddofuns.php"), 11_000, 6));
+    assert_eq!(guard.tracked_ips(), 1);
+
+    // After 120s window expiry, bucket resets cleanly.
+    assert!(!guard.check_and_record(ip_v4, script_probe_path_hash("/fresh.php"), 135_000, 6));
+
+    // Bounded capacity cap at MAX_SCRIPT_PROBE_IPS (8192).
+    let mut bounded = ScriptProbeGuard::new();
+    for idx in 0u32..8_600 {
+        let a = ((idx >> 8) & 0xff) as u8;
+        let b = (idx & 0xff) as u8;
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, a, b));
+        let _ = bounded.check_and_record(ip, script_probe_path_hash("/rand.php"), 1_000 + u64::from(idx), 6);
+        assert!(bounded.tracked_ips() <= MAX_SCRIPT_PROBE_IPS);
+    }
+    assert_eq!(bounded.tracked_ips(), MAX_SCRIPT_PROBE_IPS);
 }

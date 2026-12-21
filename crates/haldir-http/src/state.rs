@@ -8,8 +8,9 @@ use arc_swap::{ArcSwap, Guard};
 use haldir_core::{
     ActorKey, ActorState, AdaptiveRateGuard, CanaryEngine, CanaryKind, CognitiveTarpit,
     DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_SEMANTIC_SCOPE, DeploymentMode, HaldirConfig,
-    HttpConfig, McpSessionProgress, PassiveOnlySanitizer, RouterState, derive_stealth_bait_prefix,
-    format_stealth_bait_path, format_stealth_html_comment, format_stealth_link_header,
+    HttpConfig, McpSessionProgress, PassiveOnlySanitizer, RouterState, ScriptProbeGuard,
+    derive_stealth_bait_prefix, format_stealth_bait_path, format_stealth_html_comment,
+    format_stealth_link_header,
 };
 use haldir_enforce::BanTable;
 use haldir_llm::DeceptionLlm;
@@ -152,6 +153,8 @@ pub(crate) struct HttpState {
     pub(crate) mcp_sessions: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
     pub(crate) mcp_progress: Arc<Mutex<HashMap<String, McpSessionProgress>>>,
     pub(crate) waf_rate_guard: Arc<Mutex<AdaptiveRateGuard>>,
+    pub(crate) waf_script_probe_guard: Arc<Mutex<ScriptProbeGuard>>,
+    pub(crate) waf_not_found_probe_guard: Arc<Mutex<ScriptProbeGuard>>,
 }
 
 impl HttpState {

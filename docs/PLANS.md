@@ -1,6 +1,6 @@
 # Execution Plans & Release Tracker — Haldir
 
-Defines how Haldir manages multi-step plans, enforces formal-first changes, promotes review findings into mechanical checks, and tracks active `v0.2.16` and historical release milestones.
+Defines how Haldir manages multi-step plans, enforces formal-first changes, promotes review findings into mechanical checks, and tracks active `v0.2.17` and historical release milestones.
 
 ## 1. Plan Lifecycle
 
@@ -30,10 +30,11 @@ Whenever code review, red-team audits, or incident triage surfaces a repeatable 
 | State-machine or allowlist bypass | `formal/tla/*.tla` invariant + `#[kani::proof]` + `haldir-sim` DST assertion |
 | Structural repo/doc drift or oversized file | `./scripts/check-agent-invariants.sh` (e.g., 300-line cap, Harness check #8) |
 
-## 4. Release Milestone Tracker (`v0.2.5` → `v0.2.16`)
+## 4. Release Milestone Tracker (`v0.2.5` → `v0.2.17`)
 
 | Milestone | Scope | Status | Evidence / Tracking |
 | --- | --- | --- | --- |
+| **`v0.2.17` — Zero-Dictionary Structural Webshell & Probe Traps** | Zero-alloc structural W^X / path-stutter / `.php.{suspected,bak,…}` / `.env.*` / `.sql*` / `0x<hex>.php` grammar (`structural.rs`), pure Sans-IO bounded `ScriptProbeGuard` (`waf.script_probe_threshold = 6`, `ScriptProbeFlood`, WP core/admin zero-FP exemptions, IPv6 `/64` prefix keying), inline upstream `404` `NotFoundProbeFlood`, WAF NAT escalation (`waf_enforce.rs`), 17th Kani proof, `fuzz_waf` + `haldir top` `Probe:` | Completed (`passes: true`) | `exploit_traps.rs`, `zero_rule_waf.rs`, `zero_rule_waf_real.rs`, `verify-all.sh` |
 | **`v0.2.16` — IPv6 `/64` `TarpitCidr` Escalation, `doctor` Service Perms & Docs Sync** | `EnforcementAction::TarpitCidr` + IPv6 `/64` privacy-rotation NAT escalation (`BanTable` LPM, XDP `PASS_TO_TARPIT`, SQLite unban, boot rehydration), `HaldirSafety.tla` + 16th Kani proof, `haldir doctor` non-root `svc_perms` check, full docs/ledger/docs-site sync (`v0.2.7`→`v0.2.16`) | Completed (`passes: true`) | `zero_rule_waf.rs`, `cidr_and_xdp_real.rs`, `v020_production_hardening.rs`, `update_doctor_status_real.rs`, `verify-all.sh` |
 | **`v0.2.14–v0.2.15` — Linux 6.12 XDP Verifier, Expired Outbox Re-Arming, Cold-Boot Retry & 14-Domain E2E** | Fixed Linux 6.12 `R8 !read_ok` eBPF verifier rejection (`haldir-ebpf`), fixed expired outbox `ON CONFLICT DO UPDATE` re-arming (`ops_outbox.rs`), added bounded `[2s, 8s, 20s, 30s]` `auto-camouflage` boot retry (`camouflage_probe.rs`), built 14-domain Proxmox KVM E2E/chaos suite (`scripts/e2e-proxmox.sh`, 15/15 PASS on Linux 6.12) | Completed (`passes: true`) | `sqlite_wal_real.rs`, `nextgen_ai_traps_real.rs`, Proxmox KVM VM `907` (15/15 PASS, purged) |
 | **`v0.2.12–v0.2.13` — Anti-0-Day Response DLP, Tetragon Anti-RCE & `haldir sandbox` W^X** | Inline Response Exfiltration/DLP guard (`response_dlp.rs`, 13th fuzz target `fuzz_response_dlp`, `haldir check --response-body`), `haldir tetragon emit-rce-policy` (`In` matcher for Linux 6.12 + 5× less BPF RAM, 6/6 live `SIGKILL` kills, 0% FP), pure-Rust zero-`unsafe` Landlock W^X `haldir sandbox -- <CMD>` | Completed (`passes: true`) | `response_dlp_real.rs`, `tetragon_anti_rce_real.rs`, `sandbox_exec_real.rs`, live prod `enforce` 0% FP |

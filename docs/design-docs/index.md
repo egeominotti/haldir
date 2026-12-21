@@ -11,7 +11,7 @@ Central registry of Haldir's architectural design documents, formal verification
 | [docs/SECURITY.md](../SECURITY.md) | Threat model, passive boundary, stealth, zero-rule WAF, PQ crypto, Landlock, supply chain | Active |
 | [docs/RELIABILITY.md](../RELIABILITY.md) | Standard verification paths, runtime telemetry signals, golden journeys | Active |
 | [docs/QUALITY_SCORE.md](../QUALITY_SCORE.md) | Per-domain/per-layer grades & verified Proxmox KVM benchmark baselines | Active |
-| [docs/PLANS.md](../PLANS.md) | Plan lifecycle, Formal-First Playbook, mechanical rule promotion, `v0.2.5`→`v0.2.16` tracker | Active |
+| [docs/PLANS.md](../PLANS.md) | Plan lifecycle, Formal-First Playbook, mechanical rule promotion, `v0.2.5`→`v0.2.17` tracker | Active |
 | [docs/product-specs/index.md](../product-specs/index.md) | Subsystem product specs and acceptance criteria | Active |
 
 ## 2. Historical Architecture Specs & Plans (`docs/superpowers/`)
@@ -21,6 +21,7 @@ Central registry of Haldir's architectural design documents, formal verification
 | [2026-12-19-haldir-design.md](../superpowers/specs/2026-12-19-haldir-design.md) | Foundational Haldir architecture: Sans-IO core, dual-mode HTTP, SSH VFS, SQLite WAL outbox, eBPF XDP, PQ crypto | Shipped (`v0.1.0`+) |
 | [2026-12-20-nextgen-ai-traps-v023-design.md](../superpowers/specs/2026-12-20-nextgen-ai-traps-v023-design.md) | SourceMap/JSON-LD canaries, OpenAPI/GraphQL introspection decoys, stateful MCP traps, Auto-Camouflage maze | Shipped (`v0.2.3`) |
 | [2026-12-20-nextgen-ai-traps-v023.md](../superpowers/plans/2026-12-20-nextgen-ai-traps-v023.md) | Implementation plan for the `v0.2.3` next-gen AI traps wave | Completed (`v0.2.3`) |
+| [2026-12-21-zero-dictionary-webshell-and-probe-traps-design.md](../superpowers/specs/2026-12-21-zero-dictionary-webshell-and-probe-traps-design.md) | Zero-dictionary structural W^X/stutter/backup/hex webshell grammar + `ScriptProbeGuard` + inline 404 probe guard | Shipped (`v0.2.17`) |
 
 ## 3. Formal TLA+ Specifications (`formal/tla/`)
 
@@ -32,7 +33,7 @@ Verified via `./scripts/verify-tla.sh` (Rust-native `everystate v0.4.13` with SH
 | [HaldirRouter.tla](../../formal/tla/HaldirRouter.tla) | [HaldirRouter.cfg](../../formal/tla/HaldirRouter.cfg) | Bounded concurrency permits, LLM Tier-1/Tier-2 token & concurrency bulkheads, fail-open inline liveness |
 | [HaldirSafetyTrace.tla](../../formal/tla/HaldirSafetyTrace.tla) | [HaldirSafetyTrace.cfg](../../formal/tla/HaldirSafetyTrace.cfg) | Code-to-model trace refinement verifying real Rust traces exported by `crates/haldir-sim/examples/export_tla_trace.rs` refine `HaldirSafety.tla` |
 
-## 4. Kani CBMC Bounded Proofs (16 Harnesses)
+## 4. Kani CBMC Bounded Proofs (17 Harnesses)
 
 Verified in CI (`formal-kani` job) and locally via `cargo kani -p haldir-core && cargo kani -p haldir-ebpf-common`:
 
@@ -45,7 +46,7 @@ Verified in CI (`formal-kani` job) and locally via `cargo kani -p haldir-core &&
 | `crates/haldir-core/src/router/kani_proofs.rs` | 1 | Router bulkhead permit & token budget bounds |
 | `crates/haldir-core/src/tarpit/kani_proofs.rs` | 3 | `PassiveOnlySanitizer` & tarpit bounded output invariants |
 | `crates/haldir-core/src/vfs/kani_proofs.rs` | 1 | SSH decoy VFS inode/byte quota & path confinement |
-| `crates/haldir-core/src/waf/kani_proofs.rs` | 3 | Zero-Rule WAF bounded decoding, traversal exclusion, and panic-freedom |
+| `crates/haldir-core/src/waf/kani_proofs.rs` | 4 | Zero-Rule WAF bounded decoding, traversal exclusion, `AdaptiveRateGuard`, `ScriptProbeGuard` bounds/dedup, and panic-freedom |
 | `crates/haldir-ebpf-common/src/lib.rs` | 2 | XDP `evaluate_xdp_lookup` & `evaluate_xdp_lookup_with_cidr` allowlist & tarpit precedence |
 
 ## 5. Coverage-Guided Fuzz Targets (`fuzz/fuzz_targets/`, 13 Targets)
