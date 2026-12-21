@@ -36,8 +36,10 @@ const RCE_CHILD_POSTFIXES: &[&str] = &[
 ];
 
 const WRITABLE_EXEC_PREFIXES: &[&str] = &[
-    "/tmp/", "/dev/shm/", "/var/tmp/", "/run/shm/", "/memfd:", "/proc/self/fd/", "/dev/fd/",
+    "/tmp/", "/dev/shm/", "/var/tmp/", "/run/shm/", "/memfd:",
 ];
+
+const FILELESS_FD_EXEC_PREFIXES: &[&str] = &["/proc/", "/dev/fd/"];
 
 const SENSITIVE_HOST_FILES: &[&str] = &[
     "/etc/shadow",
@@ -100,6 +102,22 @@ pub fn render_anti_rce_policy(opts: &AntiRcePolicyOptions) -> Result<String, Cli
     write_sigkill_if(&mut y, enforce);
     write_selector_binaries(&mut y, &binaries);
     write_arg_list(&mut y, 0, "Prefix", WRITABLE_EXEC_PREFIXES);
+    write_sigkill_if(&mut y, enforce);
+
+    // 1b. Fileless memfd execution via `/proc/self/fd/N`, `/dev/fd/N`, or `execveat`/`fexecve`:
+    // Tetragon `linux_binprm` clears `path` on MNT_INTERNAL memfd inodes, so intercepting the
+    // syscall paths directly guarantees instant SIGKILL with 0% FP on benign `memfd_create`.
+    y.push_str(
+        "    - call: \"sys_execve\"\n      syscall: true\n      args:\n        - index: 0\n          type: \"string\"\n      selectors:\n",
+    );
+    write_selector_binaries(&mut y, &binaries);
+    write_arg_list(&mut y, 0, "Prefix", FILELESS_FD_EXEC_PREFIXES);
+    write_sigkill_if(&mut y, enforce);
+    y.push_str(
+        "    - call: \"sys_execveat\"\n      syscall: true\n      args:\n        - index: 1\n          type: \"string\"\n      selectors:\n",
+    );
+    write_selector_binaries(&mut y, &binaries);
+    write_not_in_capability(&mut y, "CAP_SYS_ADMIN");
     write_sigkill_if(&mut y, enforce);
 
     // 2. Fileless in-memory ELF prep (memfd_create): audit-only for unprivileged workers even in

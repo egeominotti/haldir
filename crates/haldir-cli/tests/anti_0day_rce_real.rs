@@ -234,14 +234,22 @@ fn tetragon_anti_rce_enforce_protects_php_fpm_master_and_never_sigkills_memfd_cr
     })
     .expect("render enforce policy");
 
-    // 1. Fileless ELF execution (/memfd:, /proc/self/fd/, /dev/fd:) and symlinked shells/interpreters MUST remain hard-killed in enforce mode.
+    // 1. Fileless ELF execution and symlinked shells/interpreters MUST remain hard-killed in enforce mode:
+    //    Tetragon `linux_binprm` clears `path` on MNT_INTERNAL memfd inodes, so real fileless
+    //    `execve("/proc/self/fd/N")` / `fexecve(fd)` MUST be hard-killed via `sys_execve` + `sys_execveat`.
     let bprm = kprobe_section(&enforce_yaml, "security_bprm_check");
     assert!(bprm.contains("\"/memfd:\""), "security_bprm_check must catch /memfd: exec");
-    assert!(bprm.contains("\"/proc/self/fd/\""), "security_bprm_check must catch /proc/self/fd/ fexecve");
-    assert!(bprm.contains("\"/dev/fd/\""), "security_bprm_check must catch /dev/fd/ execveat");
     assert!(bprm.contains("\"/python3.13\""), "security_bprm_check must catch symlink-resolved /usr/bin/python3.13");
     assert!(bprm.contains("\"/nc.openbsd\""), "security_bprm_check must catch symlink-resolved /usr/bin/nc.openbsd");
     assert!(bprm.contains("action: Sigkill"), "security_bprm_check must enforce Sigkill");
+
+    let execve = kprobe_section(&enforce_yaml, "sys_execve");
+    assert!(execve.contains("\"/proc/\"") && execve.contains("\"/dev/fd/\""), "sys_execve must catch /proc/ & /dev/fd/ fileless exec:\n{execve}");
+    assert!(execve.contains("action: Sigkill"), "sys_execve fileless exec must Sigkill:\n{execve}");
+
+    let execveat = kprobe_section(&enforce_yaml, "sys_execveat");
+    assert!(execveat.contains("\"CAP_SYS_ADMIN\""), "sys_execveat must exclude CAP_SYS_ADMIN masters:\n{execveat}");
+    assert!(execveat.contains("action: Sigkill"), "sys_execveat fileless exec must Sigkill:\n{execveat}");
 
     let default_detect = render_anti_rce_policy(&AntiRcePolicyOptions {
         mode: TetragonPolicyMode::Detect,

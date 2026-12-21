@@ -95,8 +95,71 @@ spec:
                 - "/var/tmp/"
                 - "/run/shm/"
                 - "/memfd:"
-                - "/proc/self/fd/"
+    - call: "sys_execve"
+      syscall: true
+      args:
+        - index: 0
+          type: "string"
+      selectors:
+        - matchBinaries:
+            - operator: "In"
+              values:
+                - "/usr/sbin/php-fpm"
+                - "/usr/sbin/php-fpm8.4"
+                - "/usr/sbin/php-fpm8.3"
+                - "/usr/sbin/php-fpm8.2"
+                - "/usr/sbin/php-fpm8.1"
+                - "/usr/sbin/php-fpm8.0"
+                - "/usr/sbin/apache2"
+                - "/usr/sbin/httpd"
+                - "/usr/sbin/nginx"
+                - "/usr/bin/caddy"
+                - "/usr/bin/node"
+                - "/usr/local/bin/node"
+                - "/usr/bin/java"
+                - "/usr/bin/ruby"
+                - "/usr/bin/gunicorn"
+                - "/usr/local/bin/gunicorn"
+                - "/usr/bin/uvicorn"
+                - "/usr/local/bin/uvicorn"
+          matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/proc/"
                 - "/dev/fd/"
+    - call: "sys_execveat"
+      syscall: true
+      args:
+        - index: 1
+          type: "string"
+      selectors:
+        - matchBinaries:
+            - operator: "In"
+              values:
+                - "/usr/sbin/php-fpm"
+                - "/usr/sbin/php-fpm8.4"
+                - "/usr/sbin/php-fpm8.3"
+                - "/usr/sbin/php-fpm8.2"
+                - "/usr/sbin/php-fpm8.1"
+                - "/usr/sbin/php-fpm8.0"
+                - "/usr/sbin/apache2"
+                - "/usr/sbin/httpd"
+                - "/usr/sbin/nginx"
+                - "/usr/bin/caddy"
+                - "/usr/bin/node"
+                - "/usr/local/bin/node"
+                - "/usr/bin/java"
+                - "/usr/bin/ruby"
+                - "/usr/bin/gunicorn"
+                - "/usr/local/bin/gunicorn"
+                - "/usr/bin/uvicorn"
+                - "/usr/local/bin/uvicorn"
+          matchCapabilities:
+            - type: "Effective"
+              operator: "NotIn"
+              values:
+                - "CAP_SYS_ADMIN"
     - call: "sys_memfd_create"
       syscall: true
       selectors:

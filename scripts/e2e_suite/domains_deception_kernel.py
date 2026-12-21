@@ -326,7 +326,7 @@ grpc_endpoint = "unix:///var/run/tetragon/tetragon.sock"
         _ensure_tetragon_running()
         # Install real Debian 13 php-fpm (PHP 8.4) to test the exact production PHP-FPM lifecycle
         if not list(Path("/usr/sbin").glob("php-fpm*")):
-            run_cmd(["bash", "-c", "DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y -qq --no-install-recommends php-fpm"], timeout=120.0)
+            run_cmd(["bash", "-c", "DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 update -qq && apt-get -o DPkg::Lock::Timeout=120 install -y -qq --no-install-recommends php-fpm"], timeout=120.0)
         fpm_bins = sorted(Path("/usr/sbin").glob("php-fpm*"))
         assert fpm_bins, "php-fpm binary not found after install"
         fpm_bin = str(fpm_bins[-1])
@@ -359,8 +359,9 @@ grpc_endpoint = "unix:///var/run/tetragon/tetragon.sock"
             ])
             run_cmd(["tetra", "tracingpolicy", "add", str(pol_path)])
 
-            # 1. 5 consecutive real `php-fpm` restarts under enforce (proves sys_memfd_create startup NEVER kills master!)
-            for i in range(5):
+            # 1. 4 consecutive real `php-fpm` restarts under enforce (reset systemd StartLimitBurst counter first)
+            run_cmd(["systemctl", "reset-failed", svc], check=False)
+            for i in range(4):
                 run_cmd(["systemctl", "restart", svc])
                 st = run_cmd(["systemctl", "is-active", svc]).stdout.strip()
                 assert st == "active", f"{svc} failed on restart #{i+1}: {st}"

@@ -105,13 +105,14 @@ peer_urls = ["http://91.99.228.133:9092/_haldir/ingest/peer-sync"]
             bad_cp = run_cmd([HALDIR_BIN, "run", "--config", str(bad_cfg), "--quiet"], env={"HALDIR_PEER_SECRET_FILE": str(secret_file)}, check=False)
             assert bad_cp.returncode != 0, "public plain http:// peer_url must fail closed"
 
-            def write_node_cfg(path: Path, data_dir: Path, http_p: int, admin_p: int, peer_p: int, target_peer_p: int, cert_name: str, peer_pk: Path, allowed_cidrs: list[str]) -> None:
+            def write_node_cfg(path: Path, data_dir: Path, http_p: int, admin_p: int, peer_p: int, target_peer_p: int, cert_name: str, peer_pk: Path, allowed_cidrs: list[str], allowlist_cidrs: list[str]) -> None:
                 cidrs_toml = ", ".join(f'"{c}"' for c in allowed_cidrs)
+                al_toml = ", ".join(f'"{c}"' for c in allowlist_cidrs)
                 path.write_text(f"""
 mode = "standalone"
 shadow_mode = false
 trusted_proxies = ["127.0.0.1/8"]
-allowlist_cidrs = ["203.0.113.250/32"]
+allowlist_cidrs = [{al_toml}]
 [http]
 enabled = true
 listen_addr = "127.0.0.1:{http_p}"
@@ -135,8 +136,8 @@ peer_client_key_path = "{pki}/{cert_name}.key"
 peer_timeout_ms = 5000
 """)
 
-            write_node_cfg(cfg1, n1_dir / "data", 19410, 19411, 19412, 19422, "node1", pk2, ["127.0.0.1/32"])
-            write_node_cfg(cfg2, n2_dir / "data", 19420, 19421, 19422, 19412, "node2", pk1, ["198.51.100.0/24"])
+            write_node_cfg(cfg1, n1_dir / "data", 19410, 19411, 19412, 19422, "node1", pk2, ["127.0.0.1/32"], [])
+            write_node_cfg(cfg2, n2_dir / "data", 19420, 19421, 19422, 19412, "node2", pk1, ["198.51.100.0/24"], ["203.0.113.250/32"])
 
             env = {"HALDIR_PEER_SECRET_FILE": str(secret_file)}
             with HaldirDaemon(cfg1, admin_port=19411, env=env) as n1, HaldirDaemon(cfg2, admin_port=19421, env=env) as n2:
@@ -160,7 +161,7 @@ peer_timeout_ms = 5000
                 assert n2.metric_sum("haldir_peer_sync_tcp_rejected_total") >= 1.0
 
                 # 7. Zero-downtime SIGHUP unlocks 127.0.0.1/32 on node2 + rotates node2 cert to node3 cert
-                write_node_cfg(cfg2, n2_dir / "data", 19420, 19421, 19422, 19412, "node3", pk1, ["127.0.0.1/32"])
+                write_node_cfg(cfg2, n2_dir / "data", 19420, 19421, 19422, 19412, "node3", pk1, ["127.0.0.1/32"], ["203.0.113.250/32"])
                 os.kill(n2.pid, signal.SIGHUP)
                 time.sleep(0.5)
 

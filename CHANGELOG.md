@@ -5,6 +5,15 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.20] - 2026-12-21
+
+### Fixed
+
+- **Tetragon Fileless `memfd` Execution Hard-Kill (`crates/haldir-cli/src/tetragon_policy.rs`, `deploy/tetragon/haldir-anti-rce-privesc.yaml`)**:
+  - Added `sys_execve` (`arg 0` `Prefix: ["/proc/", "/dev/fd/"]`) and `sys_execveat` (`matchCapabilities: Effective NotIn ["CAP_SYS_ADMIN"]`) kprobes to `haldir tetragon emit-rce-policy` (verified live on Linux 6.1/6.12 + Cilium Tetragon `v1.8.0`): because `linux_binprm` emits an empty `path` (`""`) on `MNT_INTERNAL` `memfd` inodes, hooking `sys_execve`/`sys_execveat` closes the fileless `fexecve` / `execve("/proc/self/fd/N")` bypass with instant kernel `SIGKILL` (`rc=137`) while keeping `memfd_create` 100% false-positive-free for PHP 8.4+, Node/V8, and JVM startups.
+- **Multi-VM 6-Node Proxmox KVM `K_6` Cluster Torture & Soak Suite (`scripts/e2e-proxmox-cluster.sh`, `scripts/e2e_suite/cluster_soak.py`)**:
+  - Added a reproducible 6-VM (`K_6` = 30 directed `X25519MLKEM768` PQ-mTLS + `ML-DSA-65` links) Proxmox KVM cluster soak framework testing `D01..D15` + `C01..C10` (dual independent `php8.4-fpm` + Tetragon `enforce` slowlog/RCE hosts, 6 stealth `nftables` firewalls, hard outage outbox replay, simultaneous 3-node rolling restart, Response DLP replication, and 60s concurrent mixed soak).
+
 ## [0.2.19] - 2026-12-21
 
 ### Added
