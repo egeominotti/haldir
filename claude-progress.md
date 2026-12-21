@@ -2,6 +2,11 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Verified `v0.2.11` Startup Rehydration NAT `Session -> IP` Escalation
+
+- **Immediate IP Escalation on Boot for Pre-Existing Multi-Session Bans (`haldir-enforce`, `haldir-cli`)**:
+  - Live re-test on `dmluxurybrands-com` showed that 5 session bans persisted prior to `v0.2.9` didn't escalate until a 6th session tripped, allowing a fresh `Chrome/136` UA through. Added `BanTable::escalate_rehydrated_nat_sessions` called during `HaldirRuntime::start` so any IP with `>= nat_escalation_sessions` active SQLite sessions immediately escalates to IP-level tarpit on boot (verified via Zero-Mock test `test_startup_rehydration_escalates_existing_multi_session_ip_to_ip_tarpit`).
+
 ## Verified `v0.2.10` Zero-FP WordPress & Env Recon Exploit Traps
 
 - **Stop Plugin/Theme Version Fingerprinting on Request #1 (`haldir-core::exploit_traps`)**:

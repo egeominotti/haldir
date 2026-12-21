@@ -122,6 +122,9 @@ impl HaldirRuntime {
         let active_cmds = store.list_active_enforcements_async(now_ms, 100_000).await?;
         let rehydrated_count = active_cmds.len();
         ban_table.apply_batch(&active_cmds, now_ms);
+        if cfg.nat_safe_inline_blocking && cfg.classifier.nat_escalation_sessions > 0 {
+            ban_table.escalate_rehydrated_nat_sessions(cfg.classifier.nat_escalation_sessions as usize, now_ms);
+        }
 
         let saved_counters = store.load_runtime_counters_async().await.unwrap_or_default();
         let persistent_metrics = build_metrics_renderer(cfg.observability.metrics_enabled && opts.install_metrics)

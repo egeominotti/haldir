@@ -579,3 +579,109 @@ async fn test_restart_preserves_pending_and_delivered_bans_and_prometheus_counte
 
     rt2.shutdown().await.expect("shutdown rt2");
 }
+
+#[tokio::test]
+async fn test_startup_rehydration_escalates_existing_multi_session_ip_to_ip_tarpit() {
+    use haldir_core::{
+        ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord,
+        ContainmentState, EnforcementAction, EnforcementCommand,
+    };
+    use haldir_storage::SqliteStore;
+    use std::net::IpAddr;
+
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("rehydrate_esc.db");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as u64;
+
+    let attacker_ip: IpAddr = "198.51.100.77".parse().expect("ip");
+    let store = SqliteStore::open(&db_path).expect("open sqlite");
+    for idx in 1u8..=3 {
+        let actor = ActorKey::Session { ip: attacker_ip, fingerprint: [idx; 16] };
+        let action = EnforcementAction::TarpitIp { actor: actor.clone(), ttl_secs: 3600 };
+        let cmd = EnforcementCommand::new(action.clone(), Some(CanaryId([idx; 8])), 1, now_ms, 3600);
+        store
+            .record_trip_and_enqueue_atomic(
+                &CanaryTripRecord {
+                    timestamp_ms: now_ms,
+                    actor: actor.clone(),
+                    canary_id: CanaryId([idx; 8]),
+                    kind: CanaryKind::Route,
+                    token_hash: [idx; 32],
+                    source: "pre_v029_session".to_owned(),
+                    action: action.clone(),
+                    shadow_mode: false,
+                },
+                &[cmd],
+                &AuditRecord {
+                    timestamp_ms: now_ms,
+                    actor,
+                    actor_class: ActorClass::Unknown,
+                    containment: ContainmentState::Blocked,
+                    offense_count: 1,
+                    canary_id: Some(CanaryId([idx; 8])),
+                    canary_kind: Some(CanaryKind::Route),
+                    action: Some(action),
+                    decision: "deny_blocked".to_owned(),
+                    shadow_mode: false,
+                    reason: "hard_canary_tripped".to_owned(),
+                },
+            )
+            .expect("seed session");
+    }
+    store.close().expect("close seed store");
+
+    let mut cfg = HaldirConfig::from_toml(
+        r#"
+mode = "forward_auth"
+shadow_mode = false
+nat_safe_inline_blocking = true
+trusted_proxies = ["127.0.0.1/8"]
+[http]
+enabled = true
+listen_addr = "127.0.0.1:0"
+admin_listen_addr = "127.0.0.1:0"
+check_listen_addr = "127.0.0.1:0"
+[ssh]
+enabled = false
+"#,
+    )
+    .expect("parse cfg");
+    let key_path = dir.path().join("haldir-node.key");
+    fs::write(&key_path, "11".repeat(32)).expect("write key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).expect("chmod key");
+    }
+    cfg.storage.sqlite_path = db_path.display().to_string();
+    let secrets = load_secrets_for_config(&cfg).expect("secrets");
+
+    let rt = HaldirRuntime::start(cfg, secrets, RuntimeOptions { quiet: true, install_metrics: false })
+        .await
+        .expect("start rt");
+    let check_addr = rt.check_addr().expect("check_addr");
+    let client = reqwest::Client::new();
+
+    // Brand-new Chrome/136 User-Agent from the same IP with 3 rehydrated sessions MUST be tarpitted!
+    let fresh_ua = client
+        .get(format!("http://{check_addr}/_haldir/check"))
+        .header("X-Forwarded-For", "198.51.100.77")
+        .header("X-Original-URI", "/wp-login.php")
+        .header("User-Agent", "Mozilla/5.0 Chrome/136.0.0.0 Safari/537.36")
+        .header("Accept-Language", "it-IT,it;q=0.9")
+        .send()
+        .await
+        .expect("fresh ua check");
+    assert_eq!(
+        fresh_ua.status(),
+        StatusCode::FORBIDDEN,
+        "fresh Chrome/136 must be immediately tarpitted when IP already has >=3 rehydrated sessions"
+    );
+    assert_eq!(fresh_ua.headers().get("x-haldir-decision").expect("decision"), "tarpit");
+    assert_eq!(fresh_ua.headers().get("x-haldir-action").expect("action"), "tarpit");
+
+    rt.shutdown().await.expect("shutdown rt");
+}

@@ -5,6 +5,13 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.11] - 2026-12-21
+
+### Fixed
+
+- **Immediate Startup Rehydration NAT `Session -> IP` Escalation (`haldir-enforce`, `haldir-cli`)**:
+  - Added `BanTable::escalate_rehydrated_nat_sessions(threshold, now_ms)` (`ban_table/ops.rs`) invoked at boot in `HaldirRuntime::start` (`runtime.rs`) right after SQLite outbox rehydration, so any non-allowlisted IP that already accumulated `>= classifier.nat_escalation_sessions` active session bans prior to restart or upgrade is immediately promoted to an IP-level tarpit before serving the first request (respecting allowlist precedence, unban tombstones, and `max_entries`).
+
 ## [0.2.10] - 2026-12-21
 
 ### Added

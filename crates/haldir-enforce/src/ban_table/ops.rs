@@ -174,74 +174,25 @@ impl BanTable {
     pub fn list_active(&self, now_ms: u64) -> Vec<ActiveBanInfo> {
         let snapshot = self.state.load();
         let mut out = Vec::new();
-
-        for (ip, entry) in snapshot.ip_rules.iter() {
-            if entry.is_active(now_ms) {
-                out.push(ActiveBanInfo {
-                    kind: "ip".to_owned(),
-                    target: ip.to_string(),
-                    verdict: verdict_label(entry.verdict).to_owned(),
-                    expires_at_ms: entry.expires_at_ms,
-                });
-            }
+        let push = |out: &mut Vec<ActiveBanInfo>, kind: &str, target: String, verdict: &str, expires_at_ms: u64| {
+            out.push(ActiveBanInfo { kind: kind.to_owned(), target, verdict: verdict.to_owned(), expires_at_ms });
+        };
+        for (ip, e) in snapshot.ip_rules.iter().filter(|(_, e)| e.is_active(now_ms)) {
+            push(&mut out, "ip", ip.to_string(), verdict_label(e.verdict), e.expires_at_ms);
         }
-
-        for (cidr, entry) in snapshot.cidr_rules.iter() {
-            if entry.is_active(now_ms) {
-                out.push(ActiveBanInfo {
-                    kind: "cidr".to_owned(),
-                    target: cidr.to_string(),
-                    verdict: verdict_label(entry.verdict).to_owned(),
-                    expires_at_ms: entry.expires_at_ms,
-                });
-            }
+        for (cidr, e) in snapshot.cidr_rules.iter().filter(|(_, e)| e.is_active(now_ms)) {
+            push(&mut out, "cidr", cidr.to_string(), verdict_label(e.verdict), e.expires_at_ms);
         }
-
-        for ((ip, fingerprint), entry) in snapshot.session_rules.iter() {
-            if entry.is_active(now_ms) {
-                out.push(ActiveBanInfo {
-                    kind: "session".to_owned(),
-                    target: format!(
-                        "{ip} (session:{})",
-                        encode_hex_lower(&fingerprint[..4])
-                    ),
-                    verdict: verdict_label(entry.verdict).to_owned(),
-                    expires_at_ms: entry.expires_at_ms,
-                });
-            }
+        for ((ip, fp), e) in snapshot.session_rules.iter().filter(|(_, e)| e.is_active(now_ms)) {
+            push(&mut out, "session", format!("{ip} (session:{})", encode_hex_lower(&fp[..4])), verdict_label(e.verdict), e.expires_at_ms);
         }
-
-        for (workload, entry) in snapshot.workload_rules.iter() {
-            if entry.is_active(now_ms) {
-                out.push(ActiveBanInfo {
-                    kind: "workload".to_owned(),
-                    target: format!(
-                        "{}/{}/{}",
-                        workload.cluster, workload.namespace, workload.pod
-                    ),
-                    verdict: verdict_label(entry.verdict).to_owned(),
-                    expires_at_ms: entry.expires_at_ms,
-                });
-            }
+        for (w, e) in snapshot.workload_rules.iter().filter(|(_, e)| e.is_active(now_ms)) {
+            push(&mut out, "workload", format!("{}/{}/{}", w.cluster, w.namespace, w.pod), verdict_label(e.verdict), e.expires_at_ms);
         }
-
-        for (token_hash, &expires_at_ms) in snapshot.revoked_credentials.iter() {
-            if now_ms < expires_at_ms {
-                out.push(ActiveBanInfo {
-                    kind: "credential".to_owned(),
-                    target: encode_hex_lower(token_hash),
-                    verdict: "drop".to_owned(),
-                    expires_at_ms,
-                });
-            }
+        for (tok, &exp) in snapshot.revoked_credentials.iter().filter(|&(_, &exp)| now_ms < exp) {
+            push(&mut out, "credential", encode_hex_lower(tok), "drop", exp);
         }
-
-        out.sort_by(|a, b| {
-            a.expires_at_ms
-                .cmp(&b.expires_at_ms)
-                .then_with(|| a.kind.cmp(&b.kind))
-                .then_with(|| a.target.cmp(&b.target))
-        });
+        out.sort_by(|a, b| a.expires_at_ms.cmp(&b.expires_at_ms).then_with(|| a.kind.cmp(&b.kind)).then_with(|| a.target.cmp(&b.target)));
         out
     }
 
@@ -260,10 +211,44 @@ impl BanTable {
     pub fn has_active_ip_rule(&self, ip: IpAddr, now_ms: u64) -> bool {
         let canon = canonical_ip(ip);
         let snapshot = self.state.load();
-        snapshot
-            .ip_rules
-            .get(&canon)
-            .is_some_and(|entry| entry.is_active(now_ms))
+        snapshot.ip_rules.get(&canon).is_some_and(|entry| entry.is_active(now_ms))
+    }
+
+    /// Escalates any non-allowlisted canonical IP with `>= threshold` active session rules
+    /// (and no active IP rule) into an IP-level tarpit rule capped at the longest session TTL.
+    pub fn escalate_rehydrated_nat_sessions(&self, threshold: usize, now_ms: u64) -> usize {
+        if threshold == 0 { return 0; }
+        let _write_guard = self.write_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = self.state.load();
+        let mut counts: HashMap<IpAddr, (usize, u64, u64)> = HashMap::new();
+        for ((ip, _), entry) in current.session_rules.iter() {
+            if entry.is_active(now_ms) && !is_allowlisted(&current.allowlist, *ip) {
+                let slot = counts.entry(*ip).or_insert((0, 0, 0));
+                slot.0 = slot.0.saturating_add(1);
+                slot.1 = slot.1.max(entry.expires_at_ms);
+                slot.2 = slot.2.max(entry.created_at_ms);
+            }
+        }
+        let to_add: Vec<(IpAddr, u64, u64)> = counts
+            .into_iter()
+            .filter(|(ip, (cnt, _, created))| {
+                *cnt >= threshold
+                    && !current.ip_rules.get(ip).is_some_and(|e| e.is_active(now_ms))
+                    && !current.unbanned_ips.get(ip).is_some_and(|&ts| ts >= *created)
+            })
+            .map(|(ip, (_, exp, created))| (ip, exp, created))
+            .collect();
+        if to_add.is_empty() { return 0; }
+        let mut next = (**current).clone();
+        let ip_rules = Arc::make_mut(&mut next.ip_rules);
+        let mut added = 0usize;
+        for (ip, expires_at_ms, created_at_ms) in to_add {
+            if ip_rules.len() >= self.max_entries { break; }
+            ip_rules.insert(ip, RuleEntry { verdict: BanVerdict::Tarpit, expires_at_ms, created_at_ms });
+            added += 1;
+        }
+        if added > 0 { self.state.store(Arc::new(next)); }
+        added
     }
 }
 
