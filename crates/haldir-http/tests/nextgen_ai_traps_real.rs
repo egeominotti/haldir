@@ -1441,3 +1441,85 @@ async fn test_camouflage_skips_json_root_and_gates_wordpress_headers() {
     let _ = shut_c.send(true);
     let _ = html_tx.send(true);
 }
+
+#[tokio::test]
+async fn test_auto_camouflage_retries_after_transient_boot_503_and_activates() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let cold_boot_app = Router::new().route(
+        "/",
+        get({
+            let attempts = Arc::clone(&attempts);
+            move || {
+                let attempts = Arc::clone(&attempts);
+                async move {
+                    let n = attempts.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            [(CONTENT_TYPE, "text/plain")],
+                            "backend warming up",
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            [(CONTENT_TYPE, "text/html; charset=utf-8")],
+                            r#"<!doctype html><html lang="it"><head><title>Modernist Cold Boot</title><link rel="stylesheet" href="/assets/boot.css"></head><body><a href="/catalogo/uno">Uno</a></body></html>"#,
+                        )
+                    }
+                }
+            }
+        }),
+    );
+    let (up_addr, up_tx) = spawn_upstream(cold_boot_app).await;
+
+    let mut policy = test_policy(DeploymentMode::Standalone, Vec::new());
+    policy.http.auto_camouflage = true;
+    policy.http.camouflage_probe_url = Some(format!("http://{up_addr}"));
+    policy.http.maze_template = MazeTemplate::Wordpress;
+
+    let attacker_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 79));
+    let (deps, ban_table) = test_deps(Vec::new(), None);
+    let (addr, _, _reload, shut) = spawn_haldir(HttpServerConfig::new(policy), deps).await;
+    ban_table.apply(
+        &EnforcementCommand::new(
+            EnforcementAction::TarpitIp { actor: ActorKey::Ip(attacker_ip), ttl_secs: 600 },
+            None,
+            1,
+            now_ms(),
+            600,
+        ),
+        now_ms(),
+    );
+
+    let client = reqwest::Client::new();
+    let mut activated = false;
+    for _ in 0..40 {
+        let body = client
+            .get(format!("http://{addr}/catalogo/test"))
+            .header("X-Forwarded-For", "198.51.100.79")
+            .send()
+            .await
+            .expect("tarpit response")
+            .text()
+            .await
+            .expect("tarpit text");
+        if body.contains("Modernist Cold Boot") {
+            activated = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    assert!(
+        activated,
+        "auto-camouflage failed to recover after transient boot 503 (attempts={})",
+        attempts.load(Ordering::SeqCst)
+    );
+    assert!(
+        attempts.load(Ordering::SeqCst) >= 2,
+        "expected retry after initial 503"
+    );
+
+    let _ = shut.send(true);
+    let _ = up_tx.send(true);
+}

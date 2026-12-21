@@ -6,10 +6,18 @@ use futures_util::StreamExt;
 use haldir_core::{CamouflageProfile, CognitiveTarpit, HaldirConfig};
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE, HeaderMap};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// Maximum wall-clock duration allowed for each upstream auto-camouflage sample request.
 pub(crate) const CAMOUFLAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Bounded backoff schedule for transient upstream startup/reboot races (up to 5 total attempts).
+const CAMOUFLAGE_RETRY_DELAYS: &[Duration] = &[
+    Duration::from_secs(2),
+    Duration::from_secs(8),
+    Duration::from_secs(20),
+    Duration::from_secs(30),
+];
 
 /// Hard cap on sampled upstream HTML bytes read per auto-camouflage probe request (`128 KiB`).
 pub(crate) const CAMOUFLAGE_MAX_BODY_BYTES: usize = 128 * 1024;
@@ -95,23 +103,49 @@ async fn probe_and_apply(
     expected_tarpit: Arc<CognitiveTarpit>,
 ) {
     let home_url = format!("{base_url}/");
-    let home = match fetch_capped_sample(&client, &home_url, true).await {
-        Ok(sample) if !sample.body.trim().is_empty() => sample,
-        Ok(_) => {
-            warn!(
-                probe_url = %base_url,
-                "auto-camouflage home sample was empty; retaining configured maze_template"
-            );
+    let mut home = None;
+    for attempt in 0..=CAMOUFLAGE_RETRY_DELAYS.len() {
+        if !Arc::ptr_eq(&tarpit_slot.load_full(), &expected_tarpit) {
             return;
         }
-        Err(reason) => {
-            warn!(
-                probe_url = %base_url,
-                reason,
-                "auto-camouflage upstream probe failed; retaining configured maze_template"
-            );
-            return;
+        match fetch_capped_sample(&client, &home_url, true).await {
+            Ok(sample) if !sample.body.trim().is_empty() => {
+                home = Some(sample);
+                break;
+            }
+            Ok(_) => {
+                warn!(
+                    probe_url = %base_url,
+                    "auto-camouflage home sample was empty; retaining configured maze_template"
+                );
+                return;
+            }
+            Err(reason) => {
+                if is_retryable_probe_error(reason)
+                    && let Some(&delay) = CAMOUFLAGE_RETRY_DELAYS.get(attempt)
+                {
+                    debug!(
+                        probe_url = %base_url,
+                        reason,
+                        attempt = attempt + 1,
+                        retry_in_secs = delay.as_secs(),
+                        "auto-camouflage upstream probe transient failure; scheduling retry"
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                warn!(
+                    probe_url = %base_url,
+                    reason,
+                    attempts = attempt + 1,
+                    "auto-camouflage upstream probe failed; retaining configured maze_template"
+                );
+                return;
+            }
         }
+    }
+    let Some(home) = home else {
+        return;
     };
 
     let not_found_url = format!("{base_url}{CAMOUFLAGE_NOT_FOUND_PATH}");
@@ -211,6 +245,13 @@ async fn fetch_capped_sample(
     })
     .await
     .map_err(|_| "probe_timeout")?
+}
+
+fn is_retryable_probe_error(reason: &str) -> bool {
+    matches!(
+        reason,
+        "request_error" | "probe_timeout" | "non_2xx_status" | "body_stream_error"
+    )
 }
 
 fn is_html_content_type(headers: &HeaderMap) -> bool {

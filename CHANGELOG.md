@@ -5,6 +5,14 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.15] - 2026-12-21
+
+### Fixed
+
+- **Auto-Camouflage Cold-Boot Startup Race (`haldir-http`)**:
+  - Caught live on `modernist-shop-com` during its scheduled `04:00 UTC` bare-metal OS reboot: when `haldir.service` started before Caddy/PHP-FPM finished warming up the local upstream probe endpoint, `camouflage_probe::probe_and_apply` made a single 3s attempt and permanently gave up until manual `SIGHUP`.
+  - Added bounded exponential retry backoff (`[2s, 8s, 20s, 30s]`, up to 5 total attempts) for transient upstream startup errors (`request_error`, `probe_timeout`, `non_2xx_status`, `body_stream_error`) while exiting immediately on `SIGHUP` reload replacement or deterministic non-HTML responses (`non_html_content_type`), guarded by Zero-Mock loopback test `test_auto_camouflage_retries_after_transient_boot_503_and_activates`.
+
 ## [0.2.14] - 2026-12-21
 
 ### Fixed

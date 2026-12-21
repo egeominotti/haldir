@@ -2,6 +2,11 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Verified `v0.2.15` Production Reboot-Race Fix (`auto-camouflage` Bounded Retry)
+
+- **Auto-Camouflage Cold-Boot Retry (`crates/haldir-http/src/camouflage_probe.rs`)**:
+  - Caught live on `modernist-shop-com` Cycle 35 (`04:00:45 UTC` daily OS reboot — all `22` bans rehydrated losslessly, but `camouflage_probe` timed out once before PHP-FPM warmed up `:8081` and never retried). Added bounded retry backoff (`[2s, 8s, 20s, 30s]`) with `Arc::ptr_eq` reload-cancellation and non-HTML short-circuit, proven via Zero-Mock TDD test `test_auto_camouflage_retries_after_transient_boot_503_and_activates`.
+
 ## Verified `v0.2.14` E2E-Discovered Linux 6.12 XDP Verifier Fix, Expired Outbox Re-Arming & 14-Domain Proxmox E2E Framework
 
 - **Critical Linux 6.12 Kernel eBPF/XDP Verifier Fix (`crates/haldir-ebpf/src/main.rs`)**:
