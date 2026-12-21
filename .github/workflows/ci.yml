@@ -118,8 +118,7 @@ jobs:
         run: ./scripts/test-install.sh
 
   formal-tla:
-    name: Formal Verification (TLA+ / TLC)
-    if: github.event_name == 'workflow_dispatch'
+    name: Formal Verification (TLA+ / everystate)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -140,19 +139,14 @@ jobs:
           shared-key: ci-tla
           cache-on-failure: true
 
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: "21"
-
       - uses: actions/cache@v6
         with:
           path: ~/.cache/haldir/tla
-          key: tla2tools-v1.8.0
+          key: everystate-v0.4.13-${{ runner.os }}-${{ runner.arch }}
 
-      - name: Run TLC model checks and Rust trace refinement
+      - name: Run TLA+ model checks and Rust trace refinement (everystate)
         env:
-          HALDIR_TLC_JAVA_OPTS: "-XX:+UseParallelGC -Xms4g -Xmx8g -XX:+AlwaysPreTouch"
+          HALDIR_TLA_RUNNER: everystate
         run: ./scripts/verify-tla.sh
 
   formal-kani:
