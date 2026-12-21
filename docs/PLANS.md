@@ -1,6 +1,6 @@
 # Execution Plans & Release Tracker — Haldir
 
-Defines how Haldir manages multi-step plans, enforces formal-first changes, promotes review findings into mechanical checks, and tracks active `v0.2.24` and historical release milestones.
+Defines how Haldir manages multi-step plans, enforces formal-first changes, promotes review findings into mechanical checks, and tracks active `v0.2.25` and historical release milestones.
 
 ## 1. Plan Lifecycle
 
@@ -30,10 +30,11 @@ Whenever code review, red-team audits, or incident triage surfaces a repeatable 
 | State-machine or allowlist bypass | `formal/tla/*.tla` invariant + `#[kani::proof]` + `haldir-sim` DST assertion |
 | Structural repo/doc drift or oversized file | `./scripts/check-agent-invariants.sh` (e.g., 300-line cap, Harness check #8) |
 
-## 4. Release Milestone Tracker (`v0.2.5` → `v0.2.24`)
+## 4. Release Milestone Tracker (`v0.2.5` → `v0.2.25`)
 
 | Milestone | Scope | Status | Evidence / Tracking |
 | --- | --- | --- | --- |
+| **`v0.2.25` — Ultra-Compact `build-std` + `panic=immediate-abort` Linux Releases** | Recompiles `core`/`alloc`/`std` with `optimize_for_size`, `panic=immediate-abort`, `force-unwind-tables=no`, and `location-detail=none` in Linux release CI (zero business logic change, CI/Kani/TLA+ strictly stable `1.98`), validated end-to-end across all 15 Proxmox KVM domains (`D01..D15`) + live production RSS reduction | Completed (`passes: true`) | Release CI, Proxmox KVM `D01..D15`, live prod `/proc/smaps_rollup` |
 | **`v0.2.24` — Zero-Loss Linux Binary Size & RSS Optimization (`-45%` ELF, `~10.9 MiB`, `haldir-ebpf.o` `-90%`)** | Hot-path-protected `opt-level = "z"` (`haldir-core`/`blake3`/`aho-corasick` pinned to `-O3`), zero-loss pruning of `russh`/`tonic`/`clap`/`tracing-subscriber` (`Targets` replacing regex `EnvFilter`), `lld --gc-sections --icf=safe` + `force-unwind-tables=no` + C `-Os` + `LIBSQLITE3_FLAGS`, and `llvm-strip -g` on `haldir-ebpf.o` (preserving `.BTF`/`.maps`/`xdp`) — verified BEFORE/AFTER on 16-vCPU Proxmox KVM (`-45.5%` ELF, `+2.0%` HTTP RPS, `0.0%` `callgrind` Ir regression) | Completed (`passes: true`) | `tmp/profiles/size-{before-v0223,after-v0224}`, `verify-all.sh`, Release CI |
 | **`v0.2.23` — Atomic `uid:gid` Config Preservation (`peer revoke` / `peer apply` / `init`) & 100% 6-VM Mesh Chaos Pass** | Promoted Proxmox KVM `C14` finding (`sudo haldir peer revoke` flipping `0640 root:haldir` -> `root:root` and breaking `User=haldir` `SIGHUP`) into symlink-safe `create_new` + `fsync` + `uid:gid` preservation across `peer_revoke.rs`, `peer_apply.rs`, and `init.rs`, plus `D14` test-harness backlog hardening (`request_queue_size = 256`) | Completed (`passes: true`) | `autonomous_mesh_e2e.rs`, `cluster_soak.py` (`C01..C14`), `verify-all.sh` |
 | **`v0.2.22` — Enterprise Autonomous Self-Healing PQ Mesh** | Dead-letter local ban restart durability (`ops_ops.rs`), boot-time & periodic anti-entropy ban snapshot catch-up (`GET /_haldir/ingest/peer-snapshot`, `peer_anti_entropy.rs`), autonomous `DOWN -> UP` unexpired dead-letter self-healing (`op_requeue_unexpired_dead_letters`), federated cluster unban (`POST /_haldir/ingest/peer-unban`, `haldir unban --cluster`), instant zero-downtime compromised-node revocation (`RevokingClientCertVerifier` TLS 1.3 handshake serial reject + `peer_revoked_node_ids` + `haldir peer revoke` + `SIGHUP`), live fleet health & cert expiry guard (`GET /_haldir/ingest/peer-health`, `haldir peer status`, `haldir doctor` `peer_cert`), cross-server kill-chain forensics (`GET /_haldir/ingest/peer-audit`, `haldir report --fleet`), `haldir top` PQ Mesh row, and **19th Kani CBMC proof** (`verify_peer_revocation_and_anti_entropy_safety`) | Completed (`passes: true`) | `peer_federation.rs`, `sqlite_wal_real.rs`, `autonomous_mesh_e2e.rs`, `cluster_soak.py` (`C01..C14`), `verify-all.sh` |

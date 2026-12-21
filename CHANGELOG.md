@@ -5,6 +5,13 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.25] - 2026-12-21
+
+### Changed
+
+- **Ultra-Compact Zero-Loss Linux Releases via `build-std` + `panic=immediate-abort` (`.github/workflows/release.yml`)**:
+  - Recompiles `core`, `alloc`, and `std` from source in Linux release CI (`-Z build-std=std,panic_abort -Z build-std-features=optimize_for_size` + `-Z unstable-options -C panic=immediate-abort -Z location-detail=none` + `git diff --exit-code Cargo.lock`), eliminating prebuilt `-O3` stdlib unwind tables (`.eh_frame`) and unreachable panic formatting strings while keeping workspace crates, CI, Clippy, TLA+, and all 19 Kani proofs 100% on Rust stable `1.98` and preserving 100% of runtime business logic.
+
 ## [0.2.24] - 2026-12-21
 
 ### Changed

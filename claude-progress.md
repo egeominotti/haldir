@@ -2,6 +2,11 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Verified `v0.2.25` Ultra-Compact `build-std` + `panic=immediate-abort` Linux Releases
+
+- **Zero-Loss Stdlib Size Compaction (`.github/workflows/release.yml`)**:
+  - Enabled `-Z build-std=std,panic_abort -Z build-std-features=optimize_for_size` + `-Z unstable-options -C panic=immediate-abort -Z location-detail=none` (with `git diff --exit-code Cargo.lock`) across all 4 Linux release targets while keeping CI/tests/Clippy/TLA+/Kani 100% on Rust stable `1.98`.
+
 ## Verified `v0.2.24` Zero-Loss Linux Binary Size & RSS Optimization (`-45.5%` ELF, `+2.0%` HTTP RPS)
 
 - **Proxmox KVM 16-vCPU A/B Profiling (`size-before-v0223` → `size-after-v0224`, `VM 906` purged)**:

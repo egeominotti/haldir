@@ -25,19 +25,19 @@ jobs:
           - artifact: haldir-linux-x64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            rustflags: "-C relocation-model=pic -C force-unwind-tables=no -C link-arg=-fuse-ld=lld -C link-arg=-Wl,-z,relro,-z,now,--gc-sections,--icf=safe"
+            rustflags: "-C relocation-model=pic -C force-unwind-tables=no -Z unstable-options -C panic=immediate-abort -Z location-detail=none -C link-arg=-fuse-ld=lld -C link-arg=-Wl,-z,relro,-z,now,--gc-sections,--icf=safe"
           - artifact: haldir-linux-arm64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            rustflags: "-C relocation-model=pic -C force-unwind-tables=no -C link-arg=-fuse-ld=lld -C link-arg=-Wl,-z,relro,-z,now,--gc-sections,--icf=safe"
+            rustflags: "-C relocation-model=pic -C force-unwind-tables=no -Z unstable-options -C panic=immediate-abort -Z location-detail=none -C link-arg=-fuse-ld=lld -C link-arg=-Wl,-z,relro,-z,now,--gc-sections,--icf=safe"
           - artifact: haldir-linux-x64-musl
             os: ubuntu-latest
             target: x86_64-unknown-linux-musl
-            rustflags: "-C target-feature=+crt-static -C relocation-model=pic -C force-unwind-tables=no -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--gc-sections,--icf=safe"
+            rustflags: "-C target-feature=+crt-static -C relocation-model=pic -C force-unwind-tables=no -Z unstable-options -C panic=immediate-abort -Z location-detail=none -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--gc-sections,--icf=safe"
           - artifact: haldir-linux-arm64-musl
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
-            rustflags: "-C target-feature=+crt-static -C relocation-model=pic -C force-unwind-tables=no -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--gc-sections,--icf=safe"
+            rustflags: "-C target-feature=+crt-static -C relocation-model=pic -C force-unwind-tables=no -Z unstable-options -C panic=immediate-abort -Z location-detail=none -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--gc-sections,--icf=safe"
     steps:
       - uses: actions/checkout@v7
 
@@ -59,21 +59,27 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.98"
+          toolchain: nightly
           targets: ${{ matrix.target }}
+          components: rust-src
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-compact-${{ matrix.artifact }}
+          shared-key: release-buildstd-${{ matrix.artifact }}
           cache-on-failure: true
 
-      - name: Build release binary (with Linux XDP support and hardened linker flags)
+      - name: Build release binary (build-std optimize_for_size + immediate-abort + XDP + hardened linker)
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
           CFLAGS: "-Os -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections"
           CXXFLAGS: "-Os -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections"
           LIBSQLITE3_FLAGS: "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_JSON1 -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_STAT4 -USQLITE_SOUNDEX -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_PROGRESS_CALLBACK -DSQLITE_OMIT_SHARED_CACHE"
-        run: cargo build --release --locked -p haldir-cli --features ebpf --target ${{ matrix.target }}
+        run: |
+          cargo +nightly build --release \
+            -Z build-std=std,panic_abort \
+            -Z build-std-features=optimize_for_size \
+            -p haldir-cli --features ebpf --target ${{ matrix.target }}
+          git diff --exit-code Cargo.lock
 
       - name: Smoke-check, verify ELF hardening, and package flat release tarball
         run: |
