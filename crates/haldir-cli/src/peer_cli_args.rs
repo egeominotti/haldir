@@ -113,4 +113,37 @@ pub enum PeerAction {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Probe all configured PQ-mTLS + ML-DSA-65 mesh peers for live health, bans, DLQ, and cert expiry.
+    Status {
+        /// Optional path to haldir.toml (auto-discovers `./haldir.toml` or `/etc/haldir/haldir.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Emit machine-readable JSON fleet status report.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Revoke a compromised peer's X.509 cert serial and/or node_id in `haldir.toml` (activate with `haldir reload`).
+    Revoke {
+        /// Path to the compromised peer's PEM certificate (serial extracted automatically).
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        /// Explicit hex X.509 certificate serial to revoke (repeatable via successive runs).
+        #[arg(long)]
+        serial: Option<String>,
+        /// Compromised peer's 16-hex `origin_node_id` to block at application layer.
+        #[arg(long)]
+        node_id: Option<String>,
+        /// Also remove this CIDR from `[http] peer_allowed_cidrs` (repeatable).
+        #[arg(long = "remove-cidr")]
+        remove_cidrs: Vec<String>,
+        /// Also remove this peer URL from `[enforce] peer_urls` (repeatable).
+        #[arg(long = "remove-url")]
+        remove_urls: Vec<String>,
+        /// Target `haldir.toml` to update atomically.
+        #[arg(long, default_value = "/etc/haldir/haldir.toml")]
+        config: PathBuf,
+        /// Emit machine-readable JSON summary.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }

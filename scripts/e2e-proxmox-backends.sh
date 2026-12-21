@@ -226,6 +226,7 @@ JS
     cat >/etc/systemd/system/poly-node.service <<'UNIT'
 [Unit]
 Description=Polyglot Node.js Backend
+StartLimitIntervalSec=0
 [Service]
 User=www-data
 ExecStart=/usr/bin/node /opt/poly-node.js

@@ -175,9 +175,9 @@ crowdsec_api_key_env = "HALDIR_CROWDSEC_API_KEY"
 ```
   </TabItem>
   <TabItem label="Peer Federation (Mesh)">
-Propagate confirmed `DropIp`, `TarpitIp` (IP & NAT-safe session fingerprints), `DropCidr`, and IPv6 `/64` `TarpitCidr` bans in real time across Haldir nodes anywhere on the internet or private LAN ("Herd Immunity") — **zero Tailscale, VPN, or reverse proxy required**, with **100% Post-Quantum extreme defense-in-depth**. Bootstrap a self-contained Ed25519 Mesh CA + per-node IP-SAN certificates with `haldir peer init-tls` (and add future nodes with `haldir peer issue-cert`), drop unknown source IPs before TLS with `http.peer_allowed_cidrs`, run `http.peer_listen_addr` directly over **NIST FIPS 203 `X25519MLKEM768` PQ-TLS 1.3 + mandatory mTLS** (rotatable zero-downtime on `SIGHUP`), and layer BOTH strict timestamp-bound `v2` HMAC-SHA256 (`X-Haldir-Timestamp` ±300s) AND **mandatory NIST FIPS 204 `ML-DSA-65` lattice signatures** (`X-Haldir-Signature-ML-DSA-65` verified via `http.peer_ml_dsa_verify_keys`). Plain `http://` is rejected fail-closed for public IPs/hostnames (allowed only on private LAN/Tailscale/loopback). Receivers persist synced bans directly as `status = 'delivered'` (zero gossip loops, survives restarts and `haldir unban`) and strictly honor their own `allowlist_cidrs` (`InvAllowlistProtected`).
+Build an **enterprise autonomous, self-healing Post-Quantum mesh** propagating confirmed `DropIp`, `TarpitIp` (IP & NAT-safe session fingerprints), `DropCidr`, and IPv6 `/64` `TarpitCidr` bans in real time across Haldir nodes anywhere on the internet or private LAN ("Herd Immunity") — **zero Tailscale, VPN, or reverse proxy required**. Bootstrap a self-contained Ed25519 Mesh CA + per-node IP-SAN certificates with `haldir peer init-tls` (and add future nodes with `haldir peer issue-cert`), drop unknown source IPs before TLS with `http.peer_allowed_cidrs`, run `http.peer_listen_addr` directly over **NIST FIPS 203 `X25519MLKEM768` PQ-TLS 1.3 + mandatory mTLS** (rotatable zero-downtime on `SIGHUP`), and layer BOTH strict timestamp-bound `v2` HMAC-SHA256 (`X-Haldir-Timestamp` ±300s) AND **mandatory NIST FIPS 204 `ML-DSA-65` lattice signatures** (`X-Haldir-Signature-ML-DSA-65` verified via `http.peer_ml_dsa_verify_keys`). Brand-new or wiped nodes automatically catch up on startup and periodically via **anti-entropy snapshots** (`GET /_haldir/ingest/peer-snapshot`, `enforce.peer_anti_entropy_secs = 300`), recovered peers automatically self-heal unexpired dead-letters (`enforce.peer_self_heal_dead_letters = true`), operators unban across the whole fleet in one command (`haldir unban <target> --cluster`), compromised nodes are revoked with zero restart directly inside the PQ-TLS 1.3 handshake (`haldir peer revoke` + `haldir reload`), and `haldir peer status` + `haldir report --fleet` provide live fleet health, certificate expiry guards, and cross-server kill-chain correlation.
 
-```bash title="2-Command Offline-CA Post-Quantum Mesh Enrollment (CA private key NEVER leaves operator machine)"
+```bash title="2-Command Offline-CA Post-Quantum Mesh Enrollment & Day-2 Fleet Ops"
 # 1. On operator workstation: bootstrap CA + pack per-node bundle (excludes peer-ca.key!)
 haldir peer init-tls --out-dir ./mesh-pki \
   --node web-eu=91.99.228.133 \
@@ -195,25 +195,35 @@ sudo haldir peer apply --bundle ./web-eu.bundle.json \
   --nft-out /etc/haldir/haldir-peer-stealth.nft \
   --install-systemd-dropin
 sudo nft -f /etc/haldir/haldir-peer-stealth.nft && sudo systemctl daemon-reload && sudo haldir reload
+
+# 3. Enterprise autonomous fleet operations (zero restart!)
+haldir peer status --config /etc/haldir/haldir.toml                  # live RTT, bans, DLQ, Landlock & cert expiry
+haldir unban 198.51.100.42 --cluster --config /etc/haldir/haldir.toml
+haldir peer revoke --cert ./compromised.crt --config /etc/haldir/haldir.toml && haldir reload
+haldir report --fleet --config /etc/haldir/haldir.toml               # cross-server CRITICAL campaign correlation
 ```
 
-```toml title="haldir.toml (Direct Internet PQ-TLS 1.3 + Mandatory mTLS — no Tailscale needed)"
+```toml title="haldir.toml (Autonomous Self-Healing PQ-mTLS + ML-DSA-65 Mesh)"
 [http]
-# Isolated peer-only listener: serves ONLY POST /_haldir/ingest/peer-sync and GET /healthz (404 on /metrics & /_haldir/admin/*)
+# Isolated peer-only listener: serves ONLY /_haldir/ingest/peer-{sync,unban,snapshot,health,audit} + /healthz (404 on /metrics & /_haldir/admin/*)
 peer_listen_addr = "0.0.0.0:9092"
 peer_allowed_cidrs = ["49.12.69.133/32"]                # pre-TLS TCP gate: drops unknown IPs before TLS handshake (hot-reloaded on SIGHUP)
 peer_tls_cert_path = "/var/lib/haldir/peer-node.crt"
 peer_tls_key_path = "/var/lib/haldir/peer-node.key"
-peer_tls_client_ca_path = "/var/lib/haldir/peer-ca.crt"  # mandatory mTLS: rejects unknown peers during TLS 1.3 handshake
+peer_tls_client_ca_path = "/var/lib/haldir/peer-ca.crt" # mandatory mTLS: rejects unknown peers during TLS 1.3 handshake
 peer_ml_dsa_verify_keys = ["/var/lib/haldir/peer-remote-mldsa65.pk"]  # mandatory NIST FIPS 204 ML-DSA-65 lattice signature verification
+peer_tls_revoked_serials = []                           # instant PQ-TLS 1.3 handshake cert serial revocation (SIGHUP hot-reloaded)
+peer_revoked_node_ids = []                              # instant application-layer node_id revocation (403 Forbidden, SIGHUP hot-reloaded)
 
 [enforce]
 peer_urls = ["https://49.12.69.133:9092"]
-peer_secret_env = "HALDIR_PEER_SECRET"                   # load via HALDIR_PEER_SECRET_FILE=/var/lib/haldir/haldir-peer.key (mode 0600)
-peer_ca_cert_path = "/var/lib/haldir/peer-ca.crt"        # pins verification exclusively to your Mesh CA
+peer_secret_env = "HALDIR_PEER_SECRET"                  # auto-loads <data_dir>/haldir-peer.key (mode 0600) or HALDIR_PEER_SECRET_FILE
+peer_ca_cert_path = "/var/lib/haldir/peer-ca.crt"       # pins verification exclusively to your Mesh CA
 peer_client_cert_path = "/var/lib/haldir/peer-node.crt"
 peer_client_key_path = "/var/lib/haldir/peer-node.key"
 peer_timeout_ms = 3000
+peer_anti_entropy_secs = 300                            # boot-time + periodic anti-entropy ban snapshot sync (0 disables)
+peer_self_heal_dead_letters = true                      # auto-requeue unexpired dead-letters when offline peers recover
 ```
   </TabItem>
   <TabItem label="Alerts & SIEM">

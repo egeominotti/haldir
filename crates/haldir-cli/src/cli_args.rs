@@ -25,6 +25,9 @@ pub enum BansAction {
         /// Path to haldir.toml.
         #[arg(long, default_value = "haldir.toml")]
         config: PathBuf,
+        /// Also propagate a signed cluster unban across all configured `[enforce] peer_urls`.
+        #[arg(long, default_value_t = false)]
+        cluster: bool,
         /// Emit machine-readable JSON output.
         #[arg(long, default_value_t = false)]
         json: bool,

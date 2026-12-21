@@ -73,6 +73,7 @@ pub struct HttpServerConfig {
     pub tarpit_max_chunks: usize,
     pub tarpit_max_sessions: usize,
     pub peer_secret: Option<Vec<u8>>,
+    pub landlock_enforced: bool,
 }
 
 impl HttpServerConfig {
@@ -90,12 +91,19 @@ impl HttpServerConfig {
             tarpit_max_chunks: DEFAULT_TARPIT_MAX_CHUNKS,
             tarpit_max_sessions: DEFAULT_TARPIT_MAX_SESSIONS,
             peer_secret: None,
+            landlock_enforced: false,
         }
     }
 
     /// Attaches the shared HMAC-v2 secret authenticating peer-to-peer threat federation.
     pub fn with_peer_secret(mut self, peer_secret: Option<Vec<u8>>) -> Self {
         self.peer_secret = peer_secret;
+        self
+    }
+
+    /// Records whether Linux Landlock kernel self-sandboxing is active in this process.
+    pub fn with_landlock_enforced(mut self, enforced: bool) -> Self {
+        self.landlock_enforced = enforced;
         self
     }
 }
@@ -151,6 +159,8 @@ pub(crate) struct HttpState {
     pub(crate) peer_tls_acceptor: Arc<ArcSwap<Option<TlsAcceptor>>>,
     pub(crate) http3_endpoint: Arc<ArcSwap<Option<quinn::Endpoint>>>,
     pub(crate) node_secret: [u8; 32],
+    pub(crate) started_at_ms: u64,
+    pub(crate) landlock_enforced: bool,
     pub(crate) metrics_renderer: Option<MetricsRenderer>,
     pub(crate) inline_permits: Arc<Semaphore>,
     pub(crate) tarpit_permits: Arc<Semaphore>,
@@ -169,45 +179,14 @@ pub(crate) struct HttpState {
 }
 
 impl HttpState {
-    #[inline]
-    pub(crate) fn snapshot(&self) -> Guard<Arc<HttpConfigSnapshot>> {
-        self.config.load()
-    }
-
-    #[inline]
-    pub(crate) fn policy(&self) -> SnapshotRef<HaldirConfig> {
-        SnapshotRef { guard: self.config.load(), project: |s| &s.policy }
-    }
-
-    #[inline]
-    pub(crate) fn canary_engine(&self) -> SnapshotRef<CanaryEngine> {
-        SnapshotRef { guard: self.config.load(), project: |s| &s.canary_engine }
-    }
-
-    #[inline]
-    pub(crate) fn cached_web_bait(&self) -> SnapshotRef<CachedWebBait> {
-        SnapshotRef { guard: self.config.load(), project: |s| &s.cached_web_bait }
-    }
-
-    #[inline]
-    pub(crate) fn tarpit(&self) -> Guard<Arc<CognitiveTarpit>> {
-        self.tarpit.load()
-    }
-
-    #[inline]
-    pub(crate) fn ingest_secret(&self) -> SnapshotRef<Option<Vec<u8>>> {
-        SnapshotRef { guard: self.config.load(), project: |s| &s.ingest_secret }
-    }
-
-    #[inline]
-    pub(crate) fn peer_secret(&self) -> SnapshotRef<Option<Vec<u8>>> {
-        SnapshotRef { guard: self.config.load(), project: |s| &s.peer_secret }
-    }
-
-    #[inline]
-    pub(crate) fn peer_ml_dsa_verify_keys(&self) -> SnapshotRef<Vec<Vec<u8>>> {
-        SnapshotRef { guard: self.config.load(), project: |s| &s.peer_ml_dsa_verify_keys }
-    }
+    #[inline] pub(crate) fn snapshot(&self) -> Guard<Arc<HttpConfigSnapshot>> { self.config.load() }
+    #[inline] pub(crate) fn policy(&self) -> SnapshotRef<HaldirConfig> { SnapshotRef { guard: self.config.load(), project: |s| &s.policy } }
+    #[inline] pub(crate) fn canary_engine(&self) -> SnapshotRef<CanaryEngine> { SnapshotRef { guard: self.config.load(), project: |s| &s.canary_engine } }
+    #[inline] pub(crate) fn cached_web_bait(&self) -> SnapshotRef<CachedWebBait> { SnapshotRef { guard: self.config.load(), project: |s| &s.cached_web_bait } }
+    #[inline] pub(crate) fn tarpit(&self) -> Guard<Arc<CognitiveTarpit>> { self.tarpit.load() }
+    #[inline] pub(crate) fn ingest_secret(&self) -> SnapshotRef<Option<Vec<u8>>> { SnapshotRef { guard: self.config.load(), project: |s| &s.ingest_secret } }
+    #[inline] pub(crate) fn peer_secret(&self) -> SnapshotRef<Option<Vec<u8>>> { SnapshotRef { guard: self.config.load(), project: |s| &s.peer_secret } }
+    #[inline] pub(crate) fn peer_ml_dsa_verify_keys(&self) -> SnapshotRef<Vec<Vec<u8>>> { SnapshotRef { guard: self.config.load(), project: |s| &s.peer_ml_dsa_verify_keys } }
 }
 
 pub(crate) fn parse_inline_upstream_url(

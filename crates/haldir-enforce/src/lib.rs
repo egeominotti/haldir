@@ -33,7 +33,8 @@ pub use pq_sign::{
 pub use sinks::{
     AlertFormat, AlertSinkEnforcer, CloudflareListEnforcer, CrowdSecLapiEnforcer,
     DEFAULT_CLOUDFLARE_API_BASE_URL, HEADER_TIMESTAMP, PEER_SYNC_PATH, PEER_SYNC_VERSION,
-    PeerSyncEnforcer, PeerSyncEnvelope, PeerTlsClientConfig, compute_v2_hmac_header,
+    PeerCallOutcome, PeerMeshClient, PeerSyncEnforcer, PeerSyncEnvelope, PeerTlsClientConfig,
+    compute_v2_hmac_header,
 };
 pub use webhook::{
     HEADER_IDEMPOTENCY_KEY, HEADER_SIGNATURE_256, HEADER_SIGNATURE_ML_DSA_65, WebhookEnforcer,

@@ -1,3 +1,4 @@
+pub mod fleet;
 pub mod render;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -134,9 +135,17 @@ pub fn run_report(opts: ReportOptions) -> Result<String, CliError> {
 
 /// Aggregates bounded SQLite audit events, counts, and active enforcements into a report.
 pub fn build_forensic_report(store: &SqliteStore, sqlite_label: &str, opts: &ReportOptions, now_ms: u64) -> Result<ForensicReport, CliError> {
+    build_forensic_report_with_extra_audits(store, sqlite_label, opts, now_ms, Vec::new())
+}
+
+/// Aggregates local SQLite audit events plus optional federated peer audit records into a report.
+pub fn build_forensic_report_with_extra_audits(
+    store: &SqliteStore, sqlite_label: &str, opts: &ReportOptions, now_ms: u64, extra_audits: Vec<AuditRecord>,
+) -> Result<ForensicReport, CliError> {
     let counts = store.count_rows()?;
-    let active_cmds = store.list_active_delivered_enforcements(now_ms)?;
-    let audits = store.list_audit_events(opts.limit.min(MAX_REPORT_EVENTS))?;
+    let active_cmds = store.list_active_enforcements(now_ms, 100_000)?;
+    let mut audits = store.list_audit_events(opts.limit.min(MAX_REPORT_EVENTS))?;
+    audits.extend(extra_audits);
     let cutoff_ms = (opts.since_hours > 0).then(|| now_ms.saturating_sub(opts.since_hours.saturating_mul(MS_PER_HOUR)));
     let actor_filter = opts.actor_filter.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
     let filter_lower = actor_filter.as_deref().map(str::to_ascii_lowercase);

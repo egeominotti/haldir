@@ -161,8 +161,11 @@ impl HaldirRuntime {
                 ingest_secret: secrets.ingest_secret.clone(), node_secret: secrets.node_secret,
                 metrics_renderer,
             };
+            let ll_active = crate::sandbox::last_sandbox_enforced_gauge() > 0.0;
             Some(HaldirHttpServer::bind(
-                HttpServerConfig::new(cfg.clone()).with_peer_secret(secrets.peer_secret.clone()),
+                HttpServerConfig::new(cfg.clone())
+                    .with_peer_secret(secrets.peer_secret.clone())
+                    .with_landlock_enforced(ll_active),
                 deps,
             )?)
         } else { None };
@@ -207,21 +210,18 @@ impl HaldirRuntime {
         spawn_retention_pruner(&cfg, &store, &shutdown_rx, &mut tasks);
         let tetragon_reload = spawn_tetragon_ingestors(&cfg, &ban_table, &store, &shutdown_rx, &mut tasks);
         spawn_xdp_stats_poller(&enforcers, &shutdown_rx, &mut tasks);
+        crate::peer_anti_entropy::spawn_peer_anti_entropy(
+            &cfg, &secrets, &ban_table, &store, http_reload.clone(), &shutdown_rx, &mut tasks,
+        )?;
         if let Some(pm) = &persistent_metrics { tasks.push(pm.spawn_flusher(store.clone(), shutdown_rx.clone())); }
 
         info!(
-            mode = cfg.mode.as_str(), shadow_mode = cfg.shadow_mode,
-            rehydrated_enforcements = rehydrated_count,
-            http_addr = http_addr.map(tracing::field::display),
-            http3_addr = http3_addr.map(tracing::field::display),
-            admin_addr = admin_addr.map(tracing::field::display),
-            check_addr = check_addr.map(tracing::field::display),
-            peer_addr = peer_addr.map(tracing::field::display),
-            ssh_addr = ssh_addr.map(tracing::field::display),
-            decoy_redis_addr = decoy_addrs.redis.map(tracing::field::display),
-            decoy_mysql_addr = decoy_addrs.mysql.map(tracing::field::display),
-            decoy_elastic_addr = decoy_addrs.elasticsearch.map(tracing::field::display),
-            decoy_postgres_addr = decoy_addrs.postgres.map(tracing::field::display),
+            mode = cfg.mode.as_str(), shadow_mode = cfg.shadow_mode, rehydrated_enforcements = rehydrated_count,
+            http_addr = http_addr.map(tracing::field::display), http3_addr = http3_addr.map(tracing::field::display),
+            admin_addr = admin_addr.map(tracing::field::display), check_addr = check_addr.map(tracing::field::display),
+            peer_addr = peer_addr.map(tracing::field::display), ssh_addr = ssh_addr.map(tracing::field::display),
+            decoy_redis_addr = decoy_addrs.redis.map(tracing::field::display), decoy_mysql_addr = decoy_addrs.mysql.map(tracing::field::display),
+            decoy_elastic_addr = decoy_addrs.elasticsearch.map(tracing::field::display), decoy_postgres_addr = decoy_addrs.postgres.map(tracing::field::display),
             "haldir runtime started"
         );
 

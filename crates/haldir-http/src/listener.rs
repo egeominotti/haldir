@@ -77,7 +77,10 @@ impl HaldirHttpServer {
         };
         let (peer_tls_acceptor, (upstream_url, upstream_base_path)) = (
             match (cfg.policy.http.peer_tls_cert_path.as_deref(), cfg.policy.http.peer_tls_key_path.as_deref()) {
-                (Some(cert), Some(key)) => Some(load_peer_tls_acceptor(cert.trim(), key.trim(), cfg.policy.http.peer_tls_client_ca_path.as_deref())?),
+                (Some(cert), Some(key)) => Some(load_peer_tls_acceptor(
+                    cert.trim(), key.trim(), cfg.policy.http.peer_tls_client_ca_path.as_deref(),
+                    &cfg.policy.http.peer_tls_revoked_serials,
+                )?),
                 (None, None) => None,
                 _ => return Err(HttpError::InvalidConfig("both http.peer_tls_cert_path and http.peer_tls_key_path must be set together".to_owned())),
             },
@@ -163,7 +166,8 @@ impl HaldirHttpServer {
             tls_acceptor: Arc::new(ArcSwap::from_pointee(tls_acceptor)),
             peer_tls_acceptor: Arc::new(ArcSwap::from_pointee(peer_tls_acceptor)),
             http3_endpoint: Arc::new(ArcSwap::from_pointee(None)),
-            node_secret: deps.node_secret, metrics_renderer: deps.metrics_renderer, http_client,
+            node_secret: deps.node_secret, started_at_ms: crate::persist::now_unix_ms(),
+            landlock_enforced: cfg.landlock_enforced, metrics_renderer: deps.metrics_renderer, http_client,
             tarpit: Arc::new(ArcSwap::new(Arc::clone(&startup_tarpit))),
             tarpit_chunk_delay: cfg.tarpit_chunk_delay, tarpit_max_chunks: cfg.tarpit_max_chunks.max(1),
             max_sessions: cfg.tarpit_max_sessions.max(1),

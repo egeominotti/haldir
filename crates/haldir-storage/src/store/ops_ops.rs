@@ -22,7 +22,7 @@ pub(super) fn op_list_active_enforcements(
     let mut stmt = conn.prepare_cached(
         "SELECT idempotency_key, action_json, created_at_ms, ttl_secs
          FROM enforcement_outbox
-         WHERE status IN ('pending', 'delivered')
+         WHERE status IN ('pending', 'delivered', 'dead_letter')
            AND (ttl_secs <= 0 OR created_at_ms < 0 OR created_at_ms + ttl_secs * 1000 > ?1)
          ORDER BY id DESC",
     )?;
@@ -70,7 +70,7 @@ pub(super) fn op_unban_ip(conn: &mut Connection, ip: IpAddr) -> Result<usize, St
         let mut stmt = tx.prepare_cached(
             "SELECT id, action_json
              FROM enforcement_outbox
-             WHERE status IN ('pending', 'delivered')",
+             WHERE status IN ('pending', 'delivered', 'dead_letter')",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -181,6 +181,24 @@ pub(super) fn op_requeue_dead_letter_outbox(
     Ok(updated)
 }
 
+pub(super) fn op_requeue_unexpired_dead_letters(
+    conn: &Connection,
+    now_ms: u64,
+) -> Result<usize, StorageError> {
+    let now_i64 = u64_to_i64("enforcement_outbox.next_attempt_ms", now_ms)?;
+    let mut stmt = conn.prepare_cached(
+        "UPDATE enforcement_outbox
+         SET status = 'pending',
+             attempts = 0,
+             next_attempt_ms = ?1,
+             last_error = NULL
+         WHERE status = 'dead_letter'
+           AND (ttl_secs <= 0 OR created_at_ms < 0 OR created_at_ms + ttl_secs * 1000 > ?1)",
+    )?;
+    let updated = stmt.execute([now_i64])?;
+    Ok(updated)
+}
+
 pub(super) fn op_unban_cidr(conn: &mut Connection, cidr: IpNet) -> Result<usize, StorageError> {
     let target = canonicalize_cidr(cidr);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -189,7 +207,7 @@ pub(super) fn op_unban_cidr(conn: &mut Connection, cidr: IpNet) -> Result<usize,
         let mut stmt = tx.prepare_cached(
             "SELECT id, action_json
              FROM enforcement_outbox
-             WHERE status IN ('pending', 'delivered')",
+             WHERE status IN ('pending', 'delivered', 'dead_letter')",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {

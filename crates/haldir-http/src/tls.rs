@@ -12,6 +12,7 @@ use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::TlsAcceptor;
 
+use crate::peer_tls_verify::RevokingClientCertVerifier;
 use crate::state::HttpError;
 
 const MAX_TLS_PEM_BYTES: u64 = 1024 * 1024;
@@ -64,11 +65,13 @@ pub(crate) fn load_peer_tls_acceptor(
     cert_path: &str,
     key_path: &str,
     client_ca_path: Option<&str>,
+    revoked_serials: &[String],
 ) -> Result<TlsAcceptor, HttpError> {
     let server_cfg = build_rustls_server_config_with_client_ca(
         cert_path,
         key_path,
         client_ca_path,
+        revoked_serials,
         vec![b"http/1.1".to_vec()],
     )?;
     Ok(TlsAcceptor::from(Arc::new(server_cfg)))
@@ -79,13 +82,14 @@ fn build_rustls_server_config(
     key_path: &str,
     alpn_protocols: Vec<Vec<u8>>,
 ) -> Result<ServerConfig, HttpError> {
-    build_rustls_server_config_with_client_ca(cert_path, key_path, None, alpn_protocols)
+    build_rustls_server_config_with_client_ca(cert_path, key_path, None, &[], alpn_protocols)
 }
 
 fn build_rustls_server_config_with_client_ca(
     cert_path: &str,
     key_path: &str,
     client_ca_path: Option<&str>,
+    revoked_serials: &[String],
     alpn_protocols: Vec<Vec<u8>>,
 ) -> Result<ServerConfig, HttpError> {
     let certs = read_pem_certs(cert_path, "certificate")?;
@@ -115,7 +119,13 @@ fn build_rustls_server_config_with_client_ca(
                 .map_err(|err| {
                     HttpError::TlsConfig(format!("failed to build mTLS client verifier: {err}"))
                 })?;
-            builder.with_client_cert_verifier(verifier)
+            let final_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> =
+                if revoked_serials.is_empty() {
+                    verifier
+                } else {
+                    Arc::new(RevokingClientCertVerifier::new(verifier, revoked_serials))
+                };
+            builder.with_client_cert_verifier(final_verifier)
         }
         None => builder.with_no_client_auth(),
     }

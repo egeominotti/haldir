@@ -375,8 +375,15 @@ async fn test_bans_list_unban_dead_letters_and_live_admin_http() {
     assert!(list_sqlite.status.success());
     let parsed_list: Value = serde_json::from_slice(&list_sqlite.stdout).expect("bans list json");
     assert_eq!(parsed_list["source"], "sqlite");
-    assert_eq!(parsed_list["count"], 1);
-    assert_eq!(parsed_list["bans"][0]["target"], "203.0.113.77");
+    assert_eq!(parsed_list["count"], 2);
+    let listed_targets: Vec<&str> = parsed_list["bans"]
+        .as_array()
+        .expect("bans array")
+        .iter()
+        .filter_map(|b| b["target"].as_str())
+        .collect();
+    assert!(listed_targets.contains(&"203.0.113.77"));
+    assert!(listed_targets.contains(&dead_ip.to_string().as_str()));
 
     // Dead-letters list & requeue.
     let cfg_dl = cfg_path.clone();

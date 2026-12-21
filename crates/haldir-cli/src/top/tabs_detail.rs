@@ -213,6 +213,11 @@ fn render_canary_and_outbox(frame: &mut Frame<'_>, area: Rect, state: &TuiState)
         &format!("{}/{} drop · {}/{} pass", m.xdp_drop_v4, m.xdp_drop_v6, m.xdp_pass_v4, m.xdp_pass_v6),
         if m.xdp_drop_v4 > 0 || m.xdp_drop_v6 > 0 { CRIT } else { SUBTLE },
     ));
+    lines.push(stat_line(
+        "PQ Mesh (PQ/AE/Heal/Rev)",
+        &format!("{}/{}/{}/{}", m.peer_pq_verified, m.peer_anti_entropy_synced, m.peer_self_heal_requeued, m.peer_revoked_rejected),
+        if m.peer_revoked_rejected > 0 { CRIT } else if m.peer_pq_verified > 0 || m.peer_anti_entropy_synced > 0 { OK } else { SUBTLE },
+    ));
     lines.push(section_title("PARALLEL DECEPTION & SANDBOX"));
     lines.push(stat_line(
         "Decoy Redis/MySQL/ES/PG",

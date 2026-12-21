@@ -501,6 +501,78 @@ def main() -> int:
             summary.append(f"{nm}(bans {b_before}->{b_after}, decs {d_before}->{d_after}, LL=1)")
         return "simultaneous 3-node restart ZERO loss: " + ", ".join(summary)
 
+    # C11: Authenticated Fleet Health & Cert Expiry Audit (`haldir peer status`) across K_6
+    def c11_peer_status_fleet_health() -> str:
+        st = json.loads(ssh_vm(n1_ip, "/usr/local/bin/haldir peer status --config /etc/haldir/haldir.toml --json").stdout)
+        assert st["healthy"] is True, f"peer status degraded: {st}"
+        peers = st.get("peers", [])
+        assert len(peers) == len(node_list) - 1, f"expected {len(node_list)-1} peers, got {len(peers)}"
+        assert all(p["reachable"] and (p.get("peer_cert_days_remaining") or 0) > 300 and p.get("landlock_enforced") for p in peers), f"unhealthy peer entry: {peers}"
+        rtts = [p.get("latency_ms", 0) for p in peers]
+        return f"haldir peer status HEALTHY: {len(peers)}/{len(peers)} PQ-mTLS peers UP (max_rtt={max(rtts)}ms, LL=1, cert>{min(p['peer_cert_days_remaining'] for p in peers)}d)"
+
+    # C12: Total Node Wipe & Cold Rejoin — Autonomous Boot Anti-Entropy Catch-Up on node6!
+    def c12_cold_node_wipe_anti_entropy_catchup() -> str:
+        bans_before = len(vm_bans(n_last_ip))
+        assert bans_before >= 10, f"expected >=10 bans on {n_last_nm} before wipe, got {bans_before}"
+        ssh_vm(n_last_ip, "systemctl stop haldir && rm -f /var/lib/haldir/haldir.db /var/lib/haldir/haldir.db-wal /var/lib/haldir/haldir.db-shm && systemctl start haldir")
+        deadline = time.monotonic() + 20.0
+        caught = 0
+        while time.monotonic() < deadline:
+            cur = vm_bans(n_last_ip)
+            caught = len(cur)
+            if caught >= bans_before - 2 and any("198.51.100.77" in b["target"] for b in cur):
+                break
+            time.sleep(0.7)
+        assert caught >= bans_before - 2, f"cold-wiped {n_last_nm} failed autonomous boot anti-entropy catch-up ({caught} vs {bans_before})"
+        m_last = vm_metrics(n_last_ip)
+        ae_synced = int(metric_sum(m_last, "haldir_peer_anti_entropy_synced_total"))
+        assert ae_synced >= 10, f"expected haldir_peer_anti_entropy_synced_total>=10, got {ae_synced}"
+        return f"wiped {n_last_nm} SQLite DB -> autonomous boot anti-entropy restored {caught} bans (ae_synced={ae_synced}, 0 human steps)"
+
+    # C13: Single-Command Federated Cluster Unban (`haldir unban --cluster`) Across All 6 VMs
+    def c13_federated_cluster_unban() -> str:
+        assert any("198.51.100.244" in b["target"] for b in vm_bans(n1_ip)), "198.51.100.244 not banned on node1 before cluster unban"
+        out = json.loads(ssh_vm(n1_ip, "/usr/local/bin/haldir unban 198.51.100.244 --cluster --config /etc/haldir/haldir.toml --json").stdout)
+        assert out["peers_notified"] == len(node_list) - 1 and out["peers_failed"] == 0, f"cluster unban partial: {out}"
+        still_banned = [nm for nm, ip in node_list if any("198.51.100.244" in b["target"] for b in vm_bans(ip))]
+        assert not still_banned, f"198.51.100.244 still banned on {still_banned} after --cluster unban"
+        return f"haldir unban 198.51.100.244 --cluster cleared all {len(node_list)}/{len(node_list)} VMs (peers_notified={out['peers_notified']}, failed=0)"
+
+    # C14: Instant Compromised-Node Revocation (`haldir peer revoke` + SIGHUP) & Cross-Server `haldir report --fleet`
+    def c14_instant_revocation_and_fleet_report() -> str:
+        ssh_vm(n1_ip, "cp -a /etc/haldir/haldir.toml /tmp/haldir.toml.c14.bak")
+        try:
+            subprocess.run(
+                ["scp", "-q", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                 str(args.pki_dir / f"{n_last_nm}.crt"), f"root@{n1_ip}:/tmp/revoke-target.crt"],
+                check=True, capture_output=True,
+            )
+            rev = json.loads(ssh_vm(n1_ip, "/usr/local/bin/haldir peer revoke --cert /tmp/revoke-target.crt --config /etc/haldir/haldir.toml --json").stdout)
+            assert len(rev["added_serials"]) == 1, f"expected 1 revoked serial: {rev}"
+            ssh_vm(n1_ip, "/usr/local/bin/haldir reload --config /etc/haldir/haldir.toml")
+            time.sleep(0.8)
+            # Revoked node6 MUST be rejected immediately inside PQ-TLS 1.3 mTLS handshake!
+            rev_rc = ssh_vm(
+                n_last_ip,
+                f"curl -fsS --max-time 4 --cacert /etc/haldir/peer-ca.crt --cert /etc/haldir/{n_last_nm}.crt --key /etc/haldir/{n_last_nm}.key https://{n1_ip}:9092/healthz",
+                check=False,
+            ).returncode
+            assert rev_rc != 0, f"revoked {n_last_nm} cert was NOT rejected by {n1_nm} after SIGHUP!"
+            # Non-revoked node2 MUST remain 100% healthy!
+            ok_rc = ssh_vm(
+                n2_ip,
+                f"curl -fsS --max-time 4 --cacert /etc/haldir/peer-ca.crt --cert /etc/haldir/{n2_nm}.crt --key /etc/haldir/{n2_nm}.key https://{n1_ip}:9092/healthz",
+                check=False,
+            ).returncode
+            assert ok_rc == 0, f"healthy {n2_nm} affected by {n_last_nm} revocation!"
+        finally:
+            ssh_vm(n1_ip, "mv /tmp/haldir.toml.c14.bak /etc/haldir/haldir.toml && rm -f /tmp/revoke-target.crt && /usr/local/bin/haldir reload --config /etc/haldir/haldir.toml")
+            time.sleep(0.6)
+        fleet_rep = json.loads(ssh_vm(n1_ip, "/usr/local/bin/haldir report --fleet --config /etc/haldir/haldir.toml --format json").stdout)
+        assert "+5 mesh peer(s)" in fleet_rep.get("sqlite_path", ""), f"fleet report did not include all 5 peers: {fleet_rep.get('sqlite_path')}"
+        return f"revoked {n_last_nm} serial={rev['added_serials'][0]} live via SIGHUP (mTLS=rejected, {n2_nm}=OK, 0 restart); report --fleet merged {fleet_rep['summary']['total_events']} events across 6 nodes"
+
     for code, name, fn in [
         ("C01", f"{len(node_list)}-VM Health, PQ-mTLS 1.3 + ML-DSA-65 Doctor, Landlock=1 & Dual PHP-FPM 8.4 Tetragon Enforce", c01_health_and_doctor),
         ("C02", f"All-{len(node_list)} Stealth nftables DROP, Rogue-CA mTLS Handshake Reject & Forged ML-DSA-65 401", c02_security_boundaries),
@@ -512,6 +584,10 @@ def main() -> int:
         ("C08", "Dual-Host Real PHP-FPM 8.4 Restarts + Live www-data RCE SIGKILL (node1 & node5)", c08_dual_php_fpm_rce_and_restarts),
         ("C09", "Inline Response DLP Exfiltration Block + Mesh Replication + Report & Top on All 6 VMs", c09_response_dlp_and_observability),
         ("C10", "Simultaneous 3-Node Rolling Restart (100% Zero-Loss Bans, Counters & Landlock)", c10_simultaneous_rolling_restart_persistence),
+        ("C11", "Authenticated Fleet Health & Cert Expiry Audit (`haldir peer status` Across K_6)", c11_peer_status_fleet_health),
+        ("C12", "Total Node Wipe & Cold Rejoin (Autonomous Boot Anti-Entropy Catch-Up on node6)", c12_cold_node_wipe_anti_entropy_catchup),
+        ("C13", "Single-Command Federated Cluster Unban (`haldir unban --cluster` Across All 6 VMs)", c13_federated_cluster_unban),
+        ("C14", "Instant Compromised-Node Revocation (`haldir peer revoke` + SIGHUP) & `haldir report --fleet`", c14_instant_revocation_and_fleet_report),
     ]:
         run_case(code, name, fn)
 

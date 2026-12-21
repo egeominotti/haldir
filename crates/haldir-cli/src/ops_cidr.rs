@@ -4,20 +4,21 @@ use std::time::Duration;
 
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord, ContainmentState,
-    EnforcementAction, EnforcementCommand, HaldirConfig,
+    EnforcementAction, EnforcementCommand, HaldirConfig, PeerUnbanTarget,
 };
-use haldir_enforce::{HEADER_SIGNATURE_256, compute_hmac_sha256_header};
+use haldir_enforce::{HEADER_SIGNATURE_256, PeerCallOutcome, compute_hmac_sha256_header};
 use haldir_storage::SqliteStore;
 use ipnet::IpNet;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::CliError;
 use crate::ops_cmd::{
     BanListEntry, UnbanOutput, open_sqlite_if_exists, resolve_sqlite_path_for_config, unban_ip_cmd,
 };
 use crate::ops_format::command_to_ban_entry;
+use crate::peer_anti_entropy::build_peer_mesh_client_for_config;
 use crate::runtime_wiring::now_unix_ms;
-use crate::secrets::read_env_or_file;
+use crate::secrets::{load_secrets_for_config, read_env_or_file};
 use crate::top::client::http_post;
 use crate::top::discovery::normalize_connect_host;
 
@@ -29,6 +30,50 @@ struct LiveUnbanResponse {
     memory_removed: usize,
     #[serde(default)]
     storage_removed: usize,
+}
+
+/// Structured output emitted by `haldir unban --cluster`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ClusterUnbanOutput {
+    pub local: UnbanOutput,
+    pub peers_notified: usize,
+    pub peers_failed: usize,
+    pub peer_results: Vec<PeerCallOutcome>,
+}
+
+/// Unbans `target` locally AND fans out a signed PQ-mTLS + `ML-DSA-65` cluster unban to every
+/// peer configured in `[enforce] peer_urls`.
+pub async fn unban_target_cluster_cmd(
+    config_path: &Path,
+    cfg: &HaldirConfig,
+    target: &str,
+) -> Result<ClusterUnbanOutput, CliError> {
+    let trimmed = target.trim();
+    let parsed_target = if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        PeerUnbanTarget::Ip(ip)
+    } else if let Ok(cidr) = trimmed.parse::<IpNet>() {
+        PeerUnbanTarget::Cidr(cidr.trunc())
+    } else {
+        return Err(CliError::Config(format!(
+            "invalid unban target `{target}`: expected IPv4/IPv6 address or CIDR prefix"
+        )));
+    };
+    let local = unban_target_cmd(config_path, cfg, trimmed).await?;
+    let mut peer_results = Vec::new();
+    if !cfg.enforce.peer_urls.is_empty() {
+        let secrets = load_secrets_for_config(cfg)?;
+        if let Some(client) = build_peer_mesh_client_for_config(cfg, &secrets)? {
+            peer_results = client.push_unban(parsed_target, now_unix_ms()).await;
+        }
+    }
+    let peers_notified = peer_results.iter().filter(|r| r.ok).count();
+    let peers_failed = peer_results.len().saturating_sub(peers_notified);
+    Ok(ClusterUnbanOutput {
+        local,
+        peers_notified,
+        peers_failed,
+        peer_results,
+    })
 }
 
 /// Parses `target` as an IPv4/IPv6 address or CIDR prefix and dispatches to the matching unban.

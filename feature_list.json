@@ -225,5 +225,17 @@
       "HALDIR_TEST_SKIP_SOURCE=1 bash scripts/test-install.sh"
     ],
     "passes": true
+  },
+  {
+    "id": "enterprise-autonomous-self-healing-mesh-022",
+    "category": "autonomous-mesh-federation",
+    "description": "Enterprise autonomous self-healing PQ-mTLS + ML-DSA-65 mesh: dead-letter local ban restart durability (ops_ops.rs), boot-time & periodic anti-entropy ban snapshot catch-up (GET /_haldir/ingest/peer-snapshot, peer_anti_entropy.rs), autonomous DOWN->UP unexpired dead-letter self-healing (op_requeue_unexpired_dead_letters), single-command federated cluster unban (POST /_haldir/ingest/peer-unban, haldir unban --cluster), instant zero-downtime compromised-node revocation (RevokingClientCertVerifier TLS 1.3 handshake serial reject + peer_revoked_node_ids + haldir peer revoke + SIGHUP), live fleet health & cert expiry guard (haldir peer status, haldir doctor peer_cert), cross-server kill-chain forensics (haldir report --fleet), haldir top PQ Mesh telemetry, 19th Kani CBMC proof, and Zero-Mock PQ-mTLS E2E suite.",
+    "verification": [
+      "./scripts/verify-all.sh",
+      "cargo test -p haldir-core --test peer_federation --locked",
+      "cargo test -p haldir-storage --test sqlite_wal_real --locked",
+      "cargo test -p haldir-cli --test autonomous_mesh_e2e --locked"
+    ],
+    "passes": true
   }
 ]

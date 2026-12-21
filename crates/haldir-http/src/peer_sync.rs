@@ -7,19 +7,23 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, ContainmentState, EnforcementAction, EnforcementCommand,
-    canonicalize_peer_action, derive_peer_node_id, is_peer_sync_action_permitted,
+    PEER_AUDIT_PATH, PEER_HEALTH_PATH, PEER_SNAPSHOT_PATH, PEER_UNBAN_PATH,
+    canonicalize_peer_action, derive_peer_node_id, is_peer_node_revoked,
+    is_peer_sync_action_permitted,
 };
 use haldir_enforce::{
-    HEADER_SIGNATURE_ML_DSA_65, HEADER_TIMESTAMP, PEER_SYNC_PATH, PEER_SYNC_VERSION,
-    PeerSyncEnvelope, build_peer_v2_signing_payload, load_ml_dsa_65_verify_keys,
-    verify_peer_ml_dsa_65_header,
+    PEER_SYNC_PATH, PEER_SYNC_VERSION, PeerSyncEnvelope, load_ml_dsa_65_verify_keys,
 };
 use serde_json::json;
 use tracing::warn;
 
-use crate::admin_guard::{admin_security_guard, has_json_content_type, verify_strict_v2_hmac};
+use crate::admin_guard::{admin_security_guard, has_json_content_type};
 use crate::admin_ops::handle_healthz;
 use crate::http_guards::{body_read_error_response, read_bounded_body};
+use crate::peer_auth::{is_valid_node_id, parse_hex_32, verify_peer_request_auth};
+use crate::peer_mesh::{
+    handle_peer_audit, handle_peer_health, handle_peer_snapshot, handle_peer_unban,
+};
 use crate::persist::now_unix_ms;
 use crate::state::{HttpError, HttpState};
 
@@ -32,11 +36,16 @@ pub(crate) fn load_peer_verify_keys(paths: &[String]) -> Result<Vec<Vec<u8>>, Ht
     load_ml_dsa_65_verify_keys(paths).map_err(|err| HttpError::InvalidConfig(err.to_string()))
 }
 
-/// Builds the isolated peer-federation listener router (`POST /_haldir/ingest/peer-sync`
-/// and `GET /healthz`), protected by `admin_security_guard` and strict `v2` HMAC auth.
+/// Builds the isolated peer-federation listener router (`/peer-sync`, `/peer-unban`,
+/// `/peer-snapshot`, `/peer-health`, `/peer-audit`, and `/healthz`), protected by
+/// `admin_security_guard`, mandatory `v2` HMAC, optional PQ-mTLS, and optional `ML-DSA-65`.
 pub(crate) fn build_peer_router(state: HttpState) -> Router {
     Router::new()
         .route(PEER_SYNC_PATH, post(handle_ingest_peer_sync))
+        .route(PEER_UNBAN_PATH, post(handle_peer_unban))
+        .route(PEER_SNAPSHOT_PATH, get(handle_peer_snapshot))
+        .route(PEER_HEALTH_PATH, get(handle_peer_health))
+        .route(PEER_AUDIT_PATH, get(handle_peer_audit))
         .route("/healthz", get(handle_healthz))
         .layer(axum::middleware::from_fn(admin_security_guard))
         .with_state(state)
@@ -67,40 +76,8 @@ pub(crate) async fn handle_ingest_peer_sync(
         Ok(bytes) => bytes,
         Err(status) => return body_read_error_response(status),
     };
-    {
-        let secret_guard = state.peer_secret();
-        let Some(secret) = secret_guard.as_deref() else {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "peer sync secret not configured",
-            )
-                .into_response();
-        };
-        if let Err(resp) = verify_strict_v2_hmac(secret, &headers, "POST", PEER_SYNC_PATH, &body) {
-            return resp;
-        }
-    }
-    {
-        let pq_keys = state.peer_ml_dsa_verify_keys();
-        if !pq_keys.is_empty() {
-            let Some(ts_secs) = headers
-                .get(HEADER_TIMESTAMP)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok())
-            else {
-                return (StatusCode::UNAUTHORIZED, "missing timestamp for ML-DSA-65 verification").into_response();
-            };
-            let Some(pq_hdr) = headers.get(HEADER_SIGNATURE_ML_DSA_65).and_then(|v| v.to_str().ok()) else {
-                metrics::counter!("haldir_ingest_auth_failed_total").increment(1);
-                return (StatusCode::UNAUTHORIZED, "missing X-Haldir-Signature-ML-DSA-65 header").into_response();
-            };
-            let signing_payload = build_peer_v2_signing_payload(ts_secs, "POST", PEER_SYNC_PATH, &body);
-            if !verify_peer_ml_dsa_65_header(&pq_keys, &signing_payload, pq_hdr) {
-                metrics::counter!("haldir_ingest_auth_failed_total").increment(1);
-                return (StatusCode::UNAUTHORIZED, "invalid NIST FIPS 204 ML-DSA-65 peer signature").into_response();
-            }
-            metrics::counter!("haldir_peer_sync_pq_verified_total").increment(1);
-        }
+    if let Err(resp) = verify_peer_request_auth(&state, &headers, "POST", PEER_SYNC_PATH, &body) {
+        return resp;
     }
 
     let env: PeerSyncEnvelope = match serde_json::from_slice(&body) {
@@ -127,14 +104,20 @@ pub(crate) async fn handle_ingest_peer_sync(
         return (StatusCode::OK, Json(json!({ "status": "ignored_self" }))).into_response();
     }
 
-    let (max_ttl_secs, shadow_mode, allowlist) = {
+    let (max_ttl_secs, shadow_mode, allowlist, revoked_nodes) = {
         let policy = state.policy();
         (
             policy.classifier.max_ttl_secs,
             policy.shadow_mode,
             policy.allowlist_cidrs.clone(),
+            policy.http.peer_revoked_node_ids.clone(),
         )
     };
+    if is_peer_node_revoked(&env.origin_node_id, &revoked_nodes) {
+        metrics::counter!("haldir_peer_sync_revoked_rejected_total", "layer" => "node_id")
+            .increment(1);
+        return (StatusCode::FORBIDDEN, "peer node_id is revoked").into_response();
+    }
     let Some(action) = canonicalize_peer_action(&env.action, max_ttl_secs) else {
         return (StatusCode::BAD_REQUEST, "unsupported peer sync action").into_response();
     };
@@ -261,35 +244,5 @@ fn actor_and_containment_for_action(
             },
             ContainmentState::Tarpitted,
         ),
-    }
-}
-
-fn is_valid_node_id(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw.len() <= 64
-        && raw.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
-fn parse_hex_32(input: &str) -> Option<[u8; 32]> {
-    let trimmed = input.trim();
-    if trimmed.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    let bytes = trimmed.as_bytes();
-    for (idx, slot) in out.iter_mut().enumerate() {
-        let hi = hex_nibble(*bytes.get(idx * 2)?)?;
-        let lo = hex_nibble(*bytes.get(idx * 2 + 1)?)?;
-        *slot = (hi << 4) | lo;
-    }
-    Some(out)
-}
-
-const fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
     }
 }

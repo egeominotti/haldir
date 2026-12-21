@@ -99,6 +99,10 @@ pub(super) enum StoreMsg {
         now_ms: u64,
         reply: Reply<usize>,
     },
+    RequeueUnexpiredDeadLetters {
+        now_ms: u64,
+        reply: Reply<usize>,
+    },
     AckOutbox {
         id: i64,
         reply: Reply<()>,

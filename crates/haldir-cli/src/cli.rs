@@ -128,6 +128,9 @@ pub enum Commands {
         /// Optional file path to write the report (prints to stdout when omitted).
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Merge authenticated audit streams from all configured mesh peers for cross-server correlation.
+        #[arg(long, default_value_t = false)]
+        fleet: bool,
     },
     /// Inspect active bans, unban an IP, or manage dead-letter outbox rows.
     Bans {
@@ -141,6 +144,9 @@ pub enum Commands {
         /// Path to haldir.toml.
         #[arg(long, default_value = "haldir.toml")]
         config: PathBuf,
+        /// Also propagate a signed cluster unban across all configured `[enforce] peer_urls`.
+        #[arg(long, default_value_t = false)]
+        cluster: bool,
         /// Emit machine-readable JSON output.
         #[arg(long, default_value_t = false)]
         json: bool,

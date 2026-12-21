@@ -5,6 +5,7 @@ mod alerts_format;
 pub mod cloudflare;
 pub mod crowdsec;
 mod crowdsec_auth;
+pub mod peer_client;
 pub mod peer_sync;
 pub mod peer_tls;
 
@@ -18,6 +19,7 @@ pub use alerts::{AlertFormat, AlertSinkEnforcer};
 pub use cloudflare::{CloudflareListEnforcer, DEFAULT_CLOUDFLARE_API_BASE_URL};
 pub use crowdsec::CrowdSecLapiEnforcer;
 pub use haldir_core::{PEER_SYNC_VERSION, PeerSyncEnvelope};
+pub use peer_client::{PeerCallOutcome, PeerMeshClient};
 pub use peer_sync::{HEADER_TIMESTAMP, PEER_SYNC_PATH, PeerSyncEnforcer, compute_v2_hmac_header};
 pub use peer_tls::PeerTlsClientConfig;
 

@@ -21,6 +21,8 @@ pub struct HttpConfig {
     pub peer_tls_key_path: Option<String>,
     pub peer_tls_client_ca_path: Option<String>,
     pub peer_ml_dsa_verify_keys: Vec<String>,
+    pub peer_revoked_node_ids: Vec<String>,
+    pub peer_tls_revoked_serials: Vec<String>,
     pub upstream_url: Option<String>,
     pub proxy_protocol_v2: bool,
     pub inline_proxy_permits: usize,
@@ -57,6 +59,8 @@ impl Default for HttpConfig {
             peer_tls_key_path: None,
             peer_tls_client_ca_path: None,
             peer_ml_dsa_verify_keys: Vec::new(),
+            peer_revoked_node_ids: Vec::new(),
+            peer_tls_revoked_serials: Vec::new(),
             upstream_url: None,
             proxy_protocol_v2: false,
             inline_proxy_permits: 1024,
@@ -234,6 +238,12 @@ impl HttpConfig {
                 field: "http.peer_ml_dsa_verify_keys",
                 reason: "must not contain blank public key paths",
             });
+        }
+        if self.peer_revoked_node_ids.iter().any(|id| id.trim().is_empty()) {
+            return Err(ConfigError::InvalidValue { field: "http.peer_revoked_node_ids", reason: "must not contain blank node IDs" });
+        }
+        if self.peer_tls_revoked_serials.iter().any(|s| crate::classifier::normalize_cert_serial_hex(s).is_none()) {
+            return Err(ConfigError::InvalidValue { field: "http.peer_tls_revoked_serials", reason: "must contain valid hex certificate serials" });
         }
         if let Some(h3_addr) = &self.http3_listen_addr
             && h3_addr.trim().is_empty()

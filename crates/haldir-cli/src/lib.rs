@@ -20,11 +20,14 @@ pub mod ops_cmd;
 pub mod ops_dispatch;
 mod ops_format;
 mod peer_asn1;
+pub mod peer_anti_entropy;
 pub mod peer_apply;
 pub mod peer_bundle;
 mod peer_cli_args;
 mod peer_dispatch;
 pub mod peer_pki;
+pub mod peer_revoke;
+pub mod peer_status_cmd;
 pub mod profiles;
 pub mod reload;
 pub mod report;
@@ -63,11 +66,14 @@ pub use cli::{
 pub use doctor_cmd::{DoctorCheck, DoctorReport, format_doctor_report, run_doctor};
 pub use error::CliError;
 pub use init::{InitSummary, run_init, run_init_auto};
-pub use ops_cidr::{ban_cidr_cmd, unban_cidr_cmd, unban_target_cmd};
+pub use ops_cidr::{ClusterUnbanOutput, ban_cidr_cmd, unban_cidr_cmd, unban_target_cluster_cmd, unban_target_cmd};
 pub use ops_cmd::{
     BanListEntry, BansListOutput, RequeueOutput, TestAlertOutput, UnbanOutput, format_bans_table,
     format_dead_letters_table, list_bans_cmd, list_dead_letters_cmd, requeue_dead_letters_cmd,
     resolve_sqlite_path_for_config, test_alert_cmd, unban_ip_cmd,
+};
+pub use peer_anti_entropy::{
+    AntiEntropyPassStats, build_peer_mesh_client_for_config, run_anti_entropy_once,
 };
 pub use peer_apply::{PeerApplyOptions, PeerApplyOutput, run_peer_apply};
 pub use peer_bundle::{
@@ -77,6 +83,10 @@ pub use peer_bundle::{
 pub use peer_pki::{
     IssuedPeerNode, PeerInitTlsOptions, PeerInitTlsOutput, PeerIssueCertOptions, PeerNodeSpec,
     parse_node_spec, run_peer_init_tls, run_peer_issue_cert,
+};
+pub use peer_revoke::{PeerRevokeOptions, PeerRevokeOutput, run_peer_revoke};
+pub use peer_status_cmd::{
+    PeerFleetStatusOutput, PeerStatusEntry, format_peer_status_table, run_peer_status,
 };
 pub use reload::{ReloadSummary, run_until_shutdown_with_reload};
 pub use runtime::{HaldirRuntime, RuntimeOptions};

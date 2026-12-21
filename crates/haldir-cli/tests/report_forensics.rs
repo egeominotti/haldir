@@ -564,6 +564,7 @@ fn test_empty_db_config_discovery_exploit_shadow_workload_and_cli_parse() {
             since_hours,
             limit,
             output,
+            fleet,
         } => {
             assert!(config.is_none());
             assert!(sqlite_path.is_none());
@@ -572,6 +573,7 @@ fn test_empty_db_config_discovery_exploit_shadow_workload_and_cli_parse() {
             assert_eq!(since_hours, 0);
             assert_eq!(limit, 5_000);
             assert!(output.is_none());
+            assert!(!fleet);
         }
         other => panic!("expected Commands::Report, got {other:?}"),
     }

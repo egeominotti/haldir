@@ -32,10 +32,14 @@ pub use canonical::{
     normalize_path, normalize_path_cow,
 };
 pub use classifier::{
-    ActorClass, ActorState, ContainmentState, CoreEffect, Observation, PEER_SYNC_VERSION,
-    PeerSyncEnvelope, VirtualTimestamp, canonicalize_peer_action, derive_peer_node_id,
-    drop_action_for_ip, evaluate, ipv6_prefix_cidr_for_ip, is_peer_sync_action_permitted,
-    is_private_or_mesh_peer_ip, tarpit_action_for_actor,
+    ActorClass, ActorState, ContainmentState, CoreEffect, MAX_PEER_AUDIT_EVENTS,
+    MAX_PEER_SNAPSHOT_BANS, Observation, PEER_AUDIT_PATH, PEER_HEALTH_PATH, PEER_SNAPSHOT_PATH,
+    PEER_SYNC_VERSION, PEER_UNBAN_PATH, PeerAuditResponse, PeerHealthResponse,
+    PeerSnapshotResponse, PeerSyncEnvelope, PeerUnbanRequest, PeerUnbanTarget, VirtualTimestamp,
+    canonicalize_peer_action, canonicalize_peer_unban_target, derive_peer_node_id,
+    drop_action_for_ip, evaluate, filter_snapshot_envelope, ipv6_prefix_cidr_for_ip,
+    is_peer_cert_serial_revoked, is_peer_node_revoked, is_peer_sync_action_permitted,
+    is_private_or_mesh_peer_ip, normalize_cert_serial_hex, tarpit_action_for_actor,
 };
 pub use correlator::{
     CoordinatedCampaign, KillChainLayer, KillChainStage, classify_audit_event,

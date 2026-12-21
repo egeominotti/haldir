@@ -158,7 +158,7 @@ def main() -> int:
         ip = vms["node2"]
         exe = ssh_vm(ip, "readlink -f /usr/bin/node").stdout.strip()
         for _ in range(3):
-            ssh_vm(ip, "systemctl restart poly-node && sleep 0.4")
+            ssh_vm(ip, "systemctl reset-failed poly-node >/dev/null 2>&1 || true; systemctl restart poly-node && sleep 0.4")
             assert ssh_vm(ip, "systemctl is-active poly-node").stdout.strip() == "active"
         pid0 = ssh_vm(ip, "systemctl show -p MainPID --value poly-node").stdout.strip()
         for i in range(25):
@@ -173,7 +173,7 @@ def main() -> int:
         _, b_ws, _ = http_vm(ip, 8080, "/rce-ws", client_ip="192.0.2.23")
         ws_ex = ssh_vm(ip, "test -s /tmp/haldir-uploads/evil.js && echo YES || echo NO").stdout.strip()
         assert b"WS_OK" not in b_ws and ws_ex == "NO", f"node /rce-ws survived! body={b_ws[:120]!r} nonempty={ws_ex}"
-        ssh_vm(ip, "systemctl restart poly-node && sleep 0.4")
+        ssh_vm(ip, "systemctl reset-failed poly-node >/dev/null 2>&1 || true; systemctl restart poly-node && sleep 0.4")
         st_post, b_post, _ = http_vm(ip, 8080, "/benign", client_ip="192.0.2.24")
         assert st_post == 200 and b"POLY_OK_NODE" in b_post
         return exe, f"3/3 restarts, 25/25 V8 benign OK (0% FP), child_process /bin/sh + webshell .js SIGKILLed"

@@ -9,7 +9,7 @@ use haldir_cli::ops_dispatch::{
     dispatch_reload, dispatch_sandbox, dispatch_sim, dispatch_status, dispatch_tetragon,
     dispatch_unban, dispatch_update, load_config_file,
 };
-use haldir_cli::report::{ReportOptions, run_report};
+use haldir_cli::report::{ReportOptions, fleet::run_fleet_report, run_report};
 use haldir_cli::top::{TopOptions, run_top};
 use haldir_cli::{
     BaitFormat, CanaryAction, Cli, CliError, Commands, HaldirRuntime, RuntimeOptions,
@@ -106,11 +106,16 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
                 config_path: config, metrics_url, sqlite_path, interval_ms, once, demo, demo_steps,
             }))
         }
-        Commands::Report { config, sqlite_path, actor, format, since_hours, limit, output } => {
+        Commands::Report { config, sqlite_path, actor, format, since_hours, limit, output, fleet } => {
             let output_path = output.clone();
-            let rendered = run_report(ReportOptions {
+            let opts = ReportOptions {
                 config_path: config, sqlite_path, actor_filter: actor, format, since_hours, limit, output,
-            })?;
+            };
+            let rendered = if fleet {
+                run_with_runtime(run_fleet_report(opts))?
+            } else {
+                run_report(opts)?
+            };
             match output_path {
                 Some(path) => println!("wrote forensic report to {}", path.display()),
                 None => print!("{rendered}"),
@@ -118,8 +123,8 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             Ok(())
         }
         Commands::Bans { action } => run_with_runtime(dispatch_bans(action)),
-        Commands::Unban { target, config, json } => {
-            run_with_runtime(dispatch_unban(&config, &target, json))
+        Commands::Unban { target, config, cluster, json } => {
+            run_with_runtime(dispatch_unban(&config, &target, cluster, json))
         }
         Commands::Check { config, method, uri, headers, body, response_body, ip, json } => {
             let cfg = load_config_file(&config)?;
@@ -158,7 +163,7 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             dispatch_emit_bait(&config, format, output.as_deref())
         }
         Commands::Tetragon { action } => dispatch_tetragon(action),
-        Commands::Peer { action } => dispatch_peer(action),
+        Commands::Peer { action } => run_with_runtime(dispatch_peer(action)),
         Commands::Sandbox(args) => dispatch_sandbox(args),
     }
 }

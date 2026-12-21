@@ -136,6 +136,20 @@ impl SqliteStore {
             .await
     }
 
+    /// Requeues only still-unexpired `dead_letter` outbox rows for autonomous self-healing.
+    pub fn requeue_unexpired_dead_letters(&self, now_ms: u64) -> Result<usize, StorageError> {
+        self.call_sync(|reply| StoreMsg::RequeueUnexpiredDeadLetters { now_ms, reply })
+    }
+
+    /// Async counterpart to [`SqliteStore::requeue_unexpired_dead_letters`].
+    pub async fn requeue_unexpired_dead_letters_async(
+        &self,
+        now_ms: u64,
+    ) -> Result<usize, StorageError> {
+        self.call_async(|reply| StoreMsg::RequeueUnexpiredDeadLetters { now_ms, reply })
+            .await
+    }
+
     /// Loads persisted cumulative runtime Prometheus counters from SQLite WAL.
     pub fn load_runtime_counters(&self) -> Result<Vec<(String, u64)>, StorageError> {
         self.call_sync(|reply| StoreMsg::LoadRuntimeCounters { reply })

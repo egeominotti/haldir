@@ -9,7 +9,7 @@ use crate::cli::{BansAction, PeerAction, SandboxArgs, TetragonAction};
 use crate::peer_dispatch::dispatch_peer_action;
 use crate::doctor_cmd::{format_doctor_report, run_doctor};
 use crate::error::CliError;
-use crate::ops_cidr::{ban_cidr_cmd, unban_target_cmd};
+use crate::ops_cidr::{ban_cidr_cmd, unban_target_cluster_cmd, unban_target_cmd};
 use crate::ops_cmd::{
     format_bans_table, format_dead_letters_table, list_bans_cmd, list_dead_letters_cmd,
     requeue_dead_letters_cmd,
@@ -54,7 +54,9 @@ pub async fn dispatch_bans(action: BansAction) -> Result<(), CliError> {
             }
             Ok(())
         }
-        BansAction::Unban { target, config, json } => dispatch_unban(&config, &target, json).await,
+        BansAction::Unban { target, config, cluster, json } => {
+            dispatch_unban(&config, &target, cluster, json).await
+        }
         BansAction::BanCidr { cidr, ttl_secs, config, json } => {
             let out = ban_cidr_cmd(&config, &load_config_file(&config)?, cidr, ttl_secs)?;
             if json {
@@ -81,8 +83,35 @@ pub async fn dispatch_bans(action: BansAction) -> Result<(), CliError> {
     }
 }
 
-pub async fn dispatch_unban(config: &Path, target: &str, json: bool) -> Result<(), CliError> {
+pub async fn dispatch_unban(
+    config: &Path,
+    target: &str,
+    cluster: bool,
+    json: bool,
+) -> Result<(), CliError> {
     let cfg = load_config_file(config)?;
+    if cluster {
+        let out = unban_target_cluster_cmd(config, &cfg, target).await?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        } else {
+            println!(
+                "cluster-unbanned {} (local_mem={}, local_storage={}, peers_ok={}, peers_failed={})",
+                out.local.ip, out.local.memory_removed, out.local.storage_removed,
+                out.peers_notified, out.peers_failed
+            );
+            for p in &out.peer_results {
+                println!("  peer {} -> {} ({})", p.peer_url, if p.ok { "OK" } else { "FAIL" }, p.detail);
+            }
+        }
+        if out.peers_failed > 0 {
+            return Err(CliError::Config(format!(
+                "cluster unban failed on {} peer(s)",
+                out.peers_failed
+            )));
+        }
+        return Ok(());
+    }
     let out = unban_target_cmd(config, &cfg, target).await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&out)?);
@@ -207,8 +236,8 @@ pub fn dispatch_tetragon(action: TetragonAction) -> Result<(), CliError> {
     }
 }
 
-pub fn dispatch_peer(action: PeerAction) -> Result<(), CliError> {
-    dispatch_peer_action(action)
+pub async fn dispatch_peer(action: PeerAction) -> Result<(), CliError> {
+    dispatch_peer_action(action).await
 }
 
 pub fn dispatch_sandbox(args: SandboxArgs) -> Result<(), CliError> {

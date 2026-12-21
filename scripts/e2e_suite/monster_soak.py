@@ -193,12 +193,13 @@ def main() -> int:
 
     print(f"[MONSTER SOAK] Starting {args.soak_secs}s torture across 6 VMs / 8 backends (36 benign + 20 botnet + 12 slowloris + Chaos Monkey)...", flush=True)
 
-    # 1. 36 concurrent benign browser threads (4 per backend listener!)
+    # 1. 36 concurrent benign browser threads (4 per backend listener, realistic rotating customer IP pool < 120 rpm/IP)
     def benign_worker(wid: int) -> None:
         ep_name, ip, port, marker = BENIGN_ENDPOINTS[wid % len(BENIGN_ENDPOINTS)]
         n = 0
         while time.monotonic() < stop_at:
-            client_ip = f"192.0.2.{10 + (wid % 200)}"
+            slot = (wid * 131 + n) % 5000
+            client_ip = f"100.64.{1 + (slot // 250)}.{1 + (slot % 250)}"
             st, body, lat_ms = http_req(ip, port, f"/benign?w={wid}&n={n}", client_ip, str(135 + (wid % 5)), timeout=8.0)
             with lock:
                 in_chaos = ip in restarting_ips

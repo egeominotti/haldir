@@ -2,6 +2,17 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Verified `v0.2.22` Enterprise Autonomous Self-Healing Post-Quantum Mesh
+
+- **Pillar 1 — Dead-Letter Local Ban Durability & Autonomous Self-Healing (`ops_ops.rs`, `peer_anti_entropy.rs`)**:
+  - Updated `op_list_active_enforcements`, `op_unban_ip`, and `op_unban_cidr` to cover `status IN ('pending', 'delivered', 'dead_letter')` so unexpired local bans NEVER drop across restarts during remote sink outages. Added `op_requeue_unexpired_dead_letters` invoked autonomously when an offline peer recovers (`DOWN -> UP`), incrementing `haldir_peer_self_heal_requeued_total`.
+- **Pillar 2 — Boot-Time & Periodic Anti-Entropy Snapshot Catch-Up (`peer_mesh.rs`, `peer_client.rs`, `peer_anti_entropy.rs`)**:
+  - Added authenticated `GET /_haldir/ingest/peer-snapshot` and background anti-entropy loop (`enforce.peer_anti_entropy_secs = 300`, initial boot catch-up) so brand-new or wiped nodes converge automatically over PQ-mTLS + `ML-DSA-65` (`status = 'delivered'`, zero gossip storms, honoring local `allowlist_cidrs`, `peer_revoked_node_ids`, `shadow_mode`).
+- **Pillar 3 & 4 — Federated Cluster Unban & Instant Compromised-Node Revocation (`peer_mesh.rs`, `peer_tls_verify.rs`, `peer_revoke.rs`)**:
+  - Added `POST /_haldir/ingest/peer-unban` and `haldir unban <target> --cluster` (IP & CIDR). Added pure-Rust `RevokingClientCertVerifier` enforcing `http.peer_tls_revoked_serials` inside the PQ-TLS 1.3 handshake before HTTP bytes flow, plus `http.peer_revoked_node_ids` (`403 Forbidden`) and `haldir peer revoke` (`SIGHUP` zero-downtime reload, `0` restart!).
+- **Pillar 5 & 6 — Fleet Health, Cert Expiry Guard, Cross-Server Kill-Chain Report & 19th Kani Proof (`peer_status_cmd.rs`, `report/fleet.rs`, `classifier/peer_mesh.rs`)**:
+  - Added `GET /_haldir/ingest/peer-health`, `haldir peer status`, `haldir doctor` `peer_cert` expiry check (`< 30d` warn / expired fail), `GET /_haldir/ingest/peer-audit`, `haldir report --fleet` (cross-server stolen canary `CRITICAL` campaign correlation), `haldir top` PQ Mesh row, **19th Kani CBMC proof** (`verify_peer_revocation_and_anti_entropy_safety`), and 5-scenario Zero-Mock E2E suite (`autonomous_mesh_e2e.rs`).
+
 ## Verified `v0.2.20`–`v0.2.21` Universal Stack Zero-Touch Setup, OpenJDK `jspawnhelper` Fix & 2-Command PQ Mesh
 
 - **Tetragon Universal Stack `--auto-detect` + OpenJDK `jspawnhelper` & Fileless `memfd` Hard-Kill (`tetragon_detect.rs`, `tetragon_policy.rs`)**:

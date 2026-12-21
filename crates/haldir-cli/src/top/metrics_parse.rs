@@ -145,6 +145,11 @@ pub fn parse_prometheus_metrics(text: &str) -> MetricsSnapshot {
                     add(&mut s.peer_sync_applied);
                 }
             }
+            "haldir_peer_sync_pq_verified_total" => add(&mut s.peer_pq_verified),
+            "haldir_peer_anti_entropy_synced_total" => add(&mut s.peer_anti_entropy_synced),
+            "haldir_peer_self_heal_requeued_total" => add(&mut s.peer_self_heal_requeued),
+            "haldir_peer_sync_revoked_rejected_total" => add(&mut s.peer_revoked_rejected),
+            "haldir_peer_unban_received_total" => add(&mut s.peer_unban_received),
             "haldir_outbox_dead_letter_total" => add(&mut s.outbox_dead_letter_metric),
             "haldir_landlock_enforced" => s.landlock_enforced = Some(value),
             _ => {}

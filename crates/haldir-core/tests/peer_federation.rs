@@ -1,8 +1,11 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use haldir_core::{
-    ActorKey, CanaryId, ConfigError, EnforcementAction, HaldirConfig, canonicalize_peer_action,
-    derive_peer_node_id, is_peer_sync_action_permitted, is_private_or_mesh_peer_ip,
+    ActorKey, CanaryId, ConfigError, EnforcementAction, HaldirConfig, PEER_SYNC_VERSION,
+    PeerSyncEnvelope, PeerUnbanTarget, canonicalize_peer_action, canonicalize_peer_unban_target,
+    derive_peer_node_id, filter_snapshot_envelope, is_peer_cert_serial_revoked,
+    is_peer_node_revoked, is_peer_sync_action_permitted, is_private_or_mesh_peer_ip,
+    normalize_cert_serial_hex,
 };
 use ipnet::IpNet;
 
@@ -242,4 +245,43 @@ peer_client_key_path = "/var/lib/haldir/peer-node.key"
         let ip: IpAddr = pub_ip.parse().expect("ip");
         assert!(!is_private_or_mesh_peer_ip(ip), "expected public (forbidden plain http) for {pub_ip}");
     }
+}
+
+#[test]
+fn peer_revocation_normalization_and_anti_entropy_snapshot_filter() {
+    assert_eq!(normalize_cert_serial_hex("00:ab:cd:0f"), Some("ABCD0F".to_owned()));
+    assert_eq!(normalize_cert_serial_hex("0x0000"), Some("0".to_owned()));
+    assert_eq!(normalize_cert_serial_hex("xyz"), None);
+    assert!(is_peer_cert_serial_revoked("abcd0f", &["00:AB:CD:0F".to_owned()]));
+    assert!(is_peer_node_revoked("deadBEEF01234567", &["deadbeef01234567".to_owned()]));
+
+    assert!(HaldirConfig::from_toml(
+        "[http]\npeer_tls_revoked_serials = [\"not-hex!\"]\n"
+    ).is_err());
+    let valid_rev = HaldirConfig::from_toml(
+        "[http]\npeer_revoked_node_ids = [\"deadbeef01234567\"]\npeer_tls_revoked_serials = [\"00:ab:cd\"]\n[enforce]\npeer_anti_entropy_secs = 120\npeer_self_heal_dead_letters = true\n"
+    ).expect("valid revocation & anti-entropy config");
+    assert_eq!(valid_rev.enforce.peer_anti_entropy_secs, 120);
+    assert!(valid_rev.enforce.peer_self_heal_dead_letters);
+
+    let mapped = IpAddr::V6(Ipv4Addr::new(198, 51, 100, 9).to_ipv6_mapped());
+    assert_eq!(
+        canonicalize_peer_unban_target(&PeerUnbanTarget::Ip(mapped)),
+        PeerUnbanTarget::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)))
+    );
+
+    let allowlist: Vec<IpNet> = vec!["10.0.0.0/8".parse().expect("cidr")];
+    let idem = "ab".repeat(32);
+    let good = PeerSyncEnvelope {
+        version: PEER_SYNC_VERSION,
+        origin_node_id: "peer000000000002".to_owned(),
+        idempotency_key_hex: idem.clone(),
+        action: EnforcementAction::DropIp { ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 44)), ttl_secs: 600 },
+        created_at_ms: 10_000,
+        ttl_secs: 600,
+    };
+    assert!(filter_snapshot_envelope(&good, "peer000000000001", &[], &allowlist, 3600, 20_000).is_some());
+    assert!(filter_snapshot_envelope(&good, "peer000000000002", &[], &allowlist, 3600, 20_000).is_none());
+    assert!(filter_snapshot_envelope(&good, "peer000000000001", &["PEER000000000002".to_owned()], &allowlist, 3600, 20_000).is_none());
+    assert!(filter_snapshot_envelope(&good, "peer000000000001", &[], &allowlist, 3600, 700_000).is_none());
 }

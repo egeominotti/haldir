@@ -5,6 +5,24 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.22] - 2026-12-21
+
+### Added
+
+- **Enterprise Autonomous Self-Healing Post-Quantum Mesh (`haldir-core`, `haldir-storage`, `haldir-enforce`, `haldir-http`, `haldir-cli`)**:
+  - **Boot-Time & Periodic Anti-Entropy Catch-Up (`GET /_haldir/ingest/peer-snapshot`, `peer_anti_entropy.rs`, `enforce.peer_anti_entropy_secs = 300`)**: brand-new, wiped, or long-offline nodes automatically pull up to `1,000` active unexpired peer-syncable bans over PQ-mTLS (`X25519MLKEM768`) + `v2` HMAC-SHA256 + NIST FIPS 204 `ML-DSA-65` on startup and periodically, applying them into RAM `BanTable` and durable SQLite WAL (`status = 'delivered'`, zero gossip storms) while strictly honoring receiver `allowlist_cidrs`, `peer_revoked_node_ids`, and `shadow_mode` (`haldir_peer_anti_entropy_synced_total`).
+  - **Autonomous Dead-Letter Self-Healing (`enforce.peer_self_heal_dead_letters = true`, `op_requeue_unexpired_dead_letters`)**: when an offline peer recovers (`DOWN -> UP`) and local `outbox_dead_letter > 0`, Haldir automatically requeues only still-unexpired dead-lettered rows (`haldir_peer_self_heal_requeued_total`) so bans sync seamlessly with zero operator intervention.
+  - **Single-Command Federated Cluster Unban (`POST /_haldir/ingest/peer-unban`, `haldir unban <target> --cluster`, `haldir bans unban <target> --cluster`)**: unbans an IPv4/IPv6 address or CIDR prefix locally and fans out signed PQ-mTLS + `ML-DSA-65` unban directives across every configured peer (`haldir_peer_unban_received_total`).
+  - **Instant Zero-Downtime Compromised-Node Revocation (`haldir peer revoke`, `http.peer_tls_revoked_serials`, `http.peer_revoked_node_ids`, `RevokingClientCertVerifier`)**: revokes a compromised peer's X.509 certificate serial (enforced during the PQ-TLS 1.3 mTLS handshake before any HTTP bytes flow!) and/or `origin_node_id` (`403 Forbidden`) with zero restart via `SIGHUP` / `haldir reload` (`haldir_peer_sync_revoked_rejected_total`), plus optional `--remove-cidr` / `--remove-url` pruning.
+  - **Live Fleet Health, Certificate Expiry Guard & Cross-Server Kill-Chain Forensics (`GET /_haldir/ingest/peer-health`, `GET /_haldir/ingest/peer-audit`, `haldir peer status`, `haldir doctor` `peer_cert`, `haldir report --fleet`, `haldir top` PQ Mesh telemetry)**: probes all peers for latency, version, active bans, dead-letters, Landlock, and `NotAfter` certificate expiry days (`haldir doctor` warns `< 30d`, fails expired); `haldir report --fleet` merges authenticated peer audit streams into `correlate_audit_records` to detect cross-server stolen canary campaigns (`CRITICAL`); added the **19th Kani CBMC proof** (`verify_peer_revocation_and_anti_entropy_safety`) and 5-scenario Zero-Mock PQ-mTLS E2E suite (`autonomous_mesh_e2e.rs`).
+
+### Fixed
+
+- **Dead-Lettered Local Ban Restart Durability (`crates/haldir-storage/src/store/ops_ops.rs`)**:
+  - Fixed a real production edge case where an unexpired local ban whose remote sink (e.g. an unreachable peer or Cloudflare outage) hit `status = 'dead_letter'` was skipped by `op_list_active_enforcements` on daemon restart and by `op_unban_ip` / `op_unban_cidr`. All three queries now cover `status IN ('pending', 'delivered', 'dead_letter')`, guaranteeing 100% local ban survival across restarts even during prolonged remote sink outages.
+- **Proxmox KVM 6-VM Torture Harness Polish (`scripts/e2e-proxmox-backends.sh`, `scripts/e2e_suite/{polyglot_soak,monster_soak,cluster_soak}.py`)**:
+  - Fixed systemd `StartLimitIntervalSec=0` on `poly-node`, rotated simulated benign browser IPs in `monster_soak.py` (`< 120 rpm/IP` realistic pool), and added `C11..C14` autonomous mesh chaos cases (live `peer status`, total node wipe -> boot anti-entropy catch-up, `unban --cluster`, live `peer revoke` + `SIGHUP`, and `report --fleet`) to `cluster_soak.py`.
+
 ## [0.2.21] - 2026-12-21
 
 ### Added

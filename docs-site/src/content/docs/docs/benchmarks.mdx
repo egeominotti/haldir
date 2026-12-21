@@ -1,6 +1,6 @@
 ---
 title: Benchmarks & Proofs
-description: Haldir-Bench scorecard, throughput under full tarpit load, Proxmox KVM function-level profiling (callgrind, heaptrack, vPMU), 14-domain E2E chaos suite, TLA+ (everystate), 18 Kani proofs, 13 fuzz targets, Landlock/SBOM hardening, and tool comparison.
+description: Haldir-Bench scorecard, throughput under full tarpit load, Proxmox KVM function-level profiling (callgrind, heaptrack, vPMU), 15-domain E2E & 6-VM K_6 chaos suites, TLA+ (everystate), 19 Kani proofs, 13 fuzz targets, Landlock/SBOM hardening, and tool comparison.
 head:
   - tag: title
     content: 'Haldir benchmarks, throughput and formal proofs'
@@ -57,7 +57,7 @@ Native Linux `wrk` and Nginx runs against real loopback upstreams confirm bulkhe
 | Inline proxy (clean traffic) | `102,181 req/s` · `0.98 ms p99` | `0` errors |
 | Inline proxy (100% tarpit saturation) | `99,821 req/s` · `1.15 ms p99` | `0` benign errors |
 | Live production RSS (`dmluxurybrands.com`) | `~13.3 MiB` RSS | `33` open FDs |
-| Release binary (`v0.2.21`) | `17–18 MiB` Static PIE musl (`17.03 MiB` stripped glibc Full RELRO + PIE, `-16.6%`) | Fat-LTO + `panic = "abort"` + CycloneDX 1.5 SBOM |
+| Release binary (`v0.2.22`) | `17–18 MiB` Static PIE musl (`17.03 MiB` stripped glibc Full RELRO + PIE, `-16.6%`) | Fat-LTO + `panic = "abort"` + CycloneDX 1.5 SBOM |
 | Linux XDP `LpmTrie` | `1.1 µs` pass · `1.6–2.3 µs` drop | Kernel allowlist beats blocklist |
 
 <span id="proxmox-profiling" />
@@ -94,7 +94,7 @@ bash scripts/profile-proxmox.sh --destroy-only   # ensure ephemeral VM is purged
 
 ## Formal Proofs & DST
 
-Userspace forbids `unsafe_code` (apart from `aya::Pod` marker impls for the eBPF map types) and denies panics; safety properties are checked by TLA+ (Rust `everystate` zero-JVM model checker), 18 Kani proofs, `loom`, DST, and reproducible Proxmox KVM E2E/soak suites (`scripts/e2e-proxmox.sh` 15-domain `17/17` PASS, `scripts/e2e-proxmox-cluster.sh` 6-VM `K_6` PQ-mTLS mesh, and `scripts/e2e-proxmox-backends.sh` 8-backend polyglot soak across PHP-FPM 8.4, Node.js, Python Gunicorn/Uvicorn, Nginx, Caddy, Apache2, Java OpenJDK 21, and Ruby 3.3 with `0.00%` FP under live Tetragon `enforce`).
+Userspace forbids `unsafe_code` (apart from `aya::Pod` marker impls for the eBPF map types) and denies panics; safety properties are checked by TLA+ (Rust `everystate` zero-JVM model checker), 19 Kani proofs, `loom`, DST, and reproducible Proxmox KVM E2E/soak suites (`scripts/e2e-proxmox.sh` 15-domain `17/17` PASS, `scripts/e2e-proxmox-cluster.sh` 6-VM `K_6` autonomous self-healing PQ-mTLS mesh `C01..C14`, and `scripts/e2e-proxmox-backends.sh` 8-backend polyglot + 5-min Monster APT soak across PHP-FPM 8.4, Node.js, Python Gunicorn/Uvicorn, Nginx, Caddy, Apache2, Java OpenJDK 21, and Ruby 3.3 with `0.00%` FP under live Tetragon `enforce`).
 
 - **`HaldirSafety.tla`:** `InvZeroFalsePositiveBenign`, `InvAllowlistProtected`, `InvXdpAllowlistPrecedence`, `InvTarpitReachable`, `InvFailOpenInline`, `InvCanaryRevocationMonotonic`, `InvPassiveOnlyAlphabet`, `PropEpochMonotonic`.
 - **`HaldirRouter.tla`:** `InvBoundedLlmConcurrency`, `InvBoundedSessionBudget`, `InvBulkheadIsolation`, `PropBulkheadIndependence`, `InvNoScannerLlmSpend`, `LivenessOutboxDelivery`.
@@ -112,6 +112,7 @@ Userspace forbids `unsafe_code` (apart from `aya::Pod` marker impls for the eBPF
 | `haldir-core::classifier` | `verify_allowlist_and_zero_fp_invariants` | Allowlist (IPv4-mapped IPv6), zero-FP benign, fail-open, monotonic epoch |
 | `haldir-core::classifier` | `verify_ipv6_prefix_tarpit_and_drop_cidr_invariants` | IPv6 prefix `TarpitCidr`/`DropCidr` preserves NAT-safe sessions, never turns IPv4/mapped into `/64`, and always truncates cleanly |
 | `haldir-core::classifier` | `verify_peer_sync_allowlist_and_action_safety` | Peer-to-peer threat sync enforces receiver `allowlist_cidrs` (`InvAllowlistProtected`), rejects node-local actions, caps TTL, and rejects publicly routable IPs for plain `http://` |
+| `haldir-core::classifier` | `verify_peer_revocation_and_anti_entropy_safety` | Autonomous mesh cert-serial & node_id revocation normalization and anti-entropy snapshot admission uphold `InvAllowlistProtected` and reject revoked, self, expired, or node-local bans |
 | `haldir-core::router` | `verify_router_budget_never_overflows_or_exceeds` | Concurrency permits and session token budgets never overflow |
 | `haldir-core::vfs` | `verify_vfs_quotas_never_exceeded` | SSH decoy VFS writes stay within inode, byte, and depth quotas |
 | `haldir-core::waf` | 4 harnesses (`exclude_paths`, `rate_guard`, `time_bucket`, `script_probe_guard`) | Bounded WAF traversal exclusion, `AdaptiveRateGuard` & `ScriptProbeGuard` slot/dedup/capacity invariants, and panic-freedom |
@@ -125,7 +126,7 @@ haldir eval --seed 1
 ./scripts/verify-all.sh
 ```
 
-In addition to TLA+ (`everystate`), 18 Kani CBMC proofs, `loom`, Zero-Mock DST, and the 14-domain Proxmox KVM E2E torture suite, Haldir enforces **13 coverage-guided `cargo-fuzz` targets** (`fuzz_canonical`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_camouflage`, `fuzz_exploit_traps`, `fuzz_vfs_shell`, `fuzz_tetragon_json`, `fuzz_waf`, `fuzz_decoy_redis`, `fuzz_decoy_mysql`, `fuzz_decoy_elastic`, `fuzz_decoy_postgres`, `fuzz_response_dlp`), **`deny.toml`** (`cargo-deny` + `cargo-audit`, banning `ring` and mock crates), **pre-Tokio Linux Landlock `ABI::V5`** confinement + `haldir sandbox -- <CMD>`, **`readelf`-verified Full RELRO/PIE & Static PIE**, and signed **CycloneDX 1.5 SBOMs** (`haldir-sbom.cdx.json`). See [Parallel Deception & Hardening](../parallel-deception/#rust-hardening) for the complete hardening stack.
+In addition to TLA+ (`everystate`), 19 Kani CBMC proofs, `loom`, Zero-Mock DST, and the 15-domain + 6-VM `K_6` Proxmox KVM E2E torture suites, Haldir enforces **13 coverage-guided `cargo-fuzz` targets** (`fuzz_canonical`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_camouflage`, `fuzz_exploit_traps`, `fuzz_vfs_shell`, `fuzz_tetragon_json`, `fuzz_waf`, `fuzz_decoy_redis`, `fuzz_decoy_mysql`, `fuzz_decoy_elastic`, `fuzz_decoy_postgres`, `fuzz_response_dlp`), **`deny.toml`** (`cargo-deny` + `cargo-audit`, banning `ring` and mock crates), **pre-Tokio Linux Landlock `ABI::V5`** confinement + `haldir sandbox -- <CMD>`, **`readelf`-verified Full RELRO/PIE & Static PIE**, and signed **CycloneDX 1.5 SBOMs** (`haldir-sbom.cdx.json`). See [Parallel Deception & Hardening](../parallel-deception/#rust-hardening) for the complete hardening stack.
 
 <span id="comparison" />
 

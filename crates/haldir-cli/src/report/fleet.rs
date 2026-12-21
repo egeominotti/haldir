@@ -1,0 +1,116 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use haldir_core::{AuditRecord, HaldirConfig};
+use haldir_storage::SqliteStore;
+use tracing::warn;
+
+use crate::cli::ReportFormatArg;
+use crate::doctor_cmd::resolve_config_candidate;
+use crate::error::CliError;
+use crate::ops_dispatch::load_config_file;
+use crate::peer_anti_entropy::build_peer_mesh_client_for_config;
+use crate::report::{ReportOptions, build_forensic_report_with_extra_audits, render_json, render_markdown};
+use crate::secrets::load_secrets_for_config;
+
+/// Generates a fleet-wide forensic report merging local SQLite WAL audit events with
+/// authenticated `GET /_haldir/ingest/peer-audit` streams from all reachable mesh peers so
+/// cross-server stolen canary hops (e.g. `node-A -> node-B`) correlate as `CRITICAL` campaigns.
+pub async fn run_fleet_report(opts: ReportOptions) -> Result<String, CliError> {
+    let cfg_path = resolve_config_candidate(opts.config_path.as_deref()).ok_or_else(|| {
+        CliError::Config(
+            "`haldir report --fleet` requires a haldir.toml (pass --config <path>)".to_owned(),
+        )
+    })?;
+    let cfg = load_config_file(&cfg_path)?;
+    let db_path = resolve_db_for_fleet(opts.sqlite_path.as_deref(), &cfg_path, &cfg);
+    if !db_path.is_file() {
+        return Err(CliError::Config(format!(
+            "SQLite database not found at `{}`; run `haldir init` or pass `--sqlite-path`",
+            db_path.display()
+        )));
+    }
+
+    let mut remote_events: Vec<AuditRecord> = Vec::new();
+    let mut peers_included = 0usize;
+    if !cfg.enforce.peer_urls.is_empty() {
+        let secrets = load_secrets_for_config(&cfg)?;
+        if let Some(client) = build_peer_mesh_client_for_config(&cfg, &secrets)? {
+            for peer_url in client.peer_urls() {
+                match client.fetch_audit(&peer_url).await {
+                    Ok(resp) => {
+                        peers_included += 1;
+                        let tag = format!("[peer:{}] ", resp.origin_node_id);
+                        for mut ev in resp.events {
+                            if !ev.reason.starts_with("[peer:") {
+                                ev.reason = format!("{tag}{}", ev.reason);
+                            }
+                            remote_events.push(ev);
+                        }
+                    }
+                    Err(err) => {
+                        warn!(peer = %peer_url, error = %err, "peer audit fetch failed during --fleet report");
+                    }
+                }
+            }
+        }
+    }
+
+    let store = SqliteStore::open(&db_path)?;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let label = format!("{} (+{} mesh peer(s))", db_path.display(), peers_included);
+    let deduped_remote = dedup_remote_audits(remote_events);
+    let report =
+        build_forensic_report_with_extra_audits(&store, &label, &opts, now_ms, deduped_remote);
+    let _ = store.close();
+    let report = report?;
+
+    let rendered = match opts.format {
+        ReportFormatArg::Markdown => render_markdown(&report),
+        ReportFormatArg::Json => render_json(&report)?,
+    };
+    if let Some(out_path) = opts.output.as_deref() {
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|err| CliError::io(parent, err))?;
+        }
+        fs::write(out_path, &rendered).map_err(|err| CliError::io(out_path, err))?;
+    }
+    Ok(rendered)
+}
+
+fn resolve_db_for_fleet(explicit_sqlite: Option<&Path>, cfg_path: &Path, cfg: &HaldirConfig) -> PathBuf {
+    if let Some(p) = explicit_sqlite {
+        return p.to_path_buf();
+    }
+    let p = PathBuf::from(&cfg.storage.sqlite_path);
+    if p.is_absolute() {
+        p
+    } else {
+        cfg_path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .join(p)
+    }
+}
+
+fn dedup_remote_audits(events: Vec<AuditRecord>) -> Vec<AuditRecord> {
+    let mut seen = HashSet::with_capacity(events.len());
+    let mut out = Vec::with_capacity(events.len());
+    for ev in events {
+        let key = (
+            ev.timestamp_ms,
+            ev.decision.clone(),
+            ev.reason.clone(),
+            ev.canary_id,
+        );
+        if seen.insert(key) {
+            out.push(ev);
+        }
+    }
+    out
+}

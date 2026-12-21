@@ -8,9 +8,11 @@ use crate::peer_pki::{
     PeerInitTlsOptions, PeerIssueCertOptions, parse_node_spec, run_peer_init_tls,
     run_peer_issue_cert,
 };
+use crate::peer_revoke::{PeerRevokeOptions, run_peer_revoke};
+use crate::peer_status_cmd::{format_peer_status_table, run_peer_status};
 
-/// Dispatches `haldir peer <init-tls|issue-cert|pack|apply>` subcommands.
-pub fn dispatch_peer_action(action: PeerAction) -> Result<(), CliError> {
+/// Dispatches `haldir peer <init-tls|issue-cert|pack|apply|status|revoke>` subcommands.
+pub async fn dispatch_peer_action(action: PeerAction) -> Result<(), CliError> {
     match action {
         PeerAction::InitTls { out_dir, nodes, days, with_secret, force, json } => {
             let mut specs = Vec::with_capacity(nodes.len());
@@ -100,6 +102,45 @@ pub fn dispatch_peer_action(action: PeerAction) -> Result<(), CliError> {
                 if let Some(dropin) = &out.systemd_dropin_path {
                     println!("  systemd drop-in written: {dropin} (reload: systemctl daemon-reload && haldir reload)");
                 }
+            }
+            Ok(())
+        }
+        PeerAction::Status { config, json } => {
+            let out = run_peer_status(config.as_deref()).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                print!("{}", format_peer_status_table(&out));
+            }
+            if !out.healthy {
+                return Err(CliError::Config(
+                    "one or more mesh peers are unreachable or have certificates expiring soon"
+                        .to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        PeerAction::Revoke {
+            cert, serial, node_id, remove_cidrs, remove_urls, config, json,
+        } => {
+            let out = run_peer_revoke(&PeerRevokeOptions {
+                config_path: config,
+                cert_path: cert,
+                serial,
+                node_id,
+                remove_cidrs,
+                remove_urls,
+            })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!(
+                    "updated `{}`: revoked_serials=+{} (total={}), revoked_node_ids=+{} (total={}), removed_cidrs={}, removed_urls={}",
+                    out.config_path, out.added_serials.len(), out.total_revoked_serials,
+                    out.added_node_ids.len(), out.total_revoked_node_ids,
+                    out.removed_cidrs, out.removed_urls
+                );
+                println!("  activate with zero downtime: haldir reload --config {}", out.config_path);
             }
             Ok(())
         }

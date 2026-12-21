@@ -26,6 +26,7 @@ metrics = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = ["rustls"] }
 rustls = { workspace = true, default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std"] }
 rustls-pki-types = { version = "1.16", default-features = false, features = ["std"] }
+serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 subtle = { workspace = true }

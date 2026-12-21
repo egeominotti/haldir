@@ -20,7 +20,10 @@ pub mod listener;
 mod llm_tarpit;
 pub mod mcp;
 mod mcp_rpc;
+mod peer_auth;
+mod peer_mesh;
 mod peer_sync;
+pub mod peer_tls_verify;
 mod persist;
 mod proxy_headers;
 mod proxy_io;
@@ -41,6 +44,7 @@ pub mod zero_rule_waf;
 
 pub use listener::HaldirHttpServer;
 pub use mcp::MCP_BAIT_TOOLS;
+pub use peer_tls_verify::{inspect_pem_cert_serial_and_days, parse_x509_serial_and_not_after_unix};
 pub use reload::{HttpReloadHandle, ReloadDiff};
 pub use standalone::register_standalone_env_canary;
 pub use state::{HttpDeps, HttpError, HttpServerConfig, MetricsRenderer, PeerInfo};

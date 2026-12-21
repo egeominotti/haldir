@@ -122,6 +122,7 @@ impl HttpReloadHandle {
                 cert.trim(),
                 key.trim(),
                 new_policy.http.peer_tls_client_ca_path.as_deref(),
+                &new_policy.http.peer_tls_revoked_serials,
             )?),
             _ => None,
         };

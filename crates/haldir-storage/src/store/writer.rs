@@ -12,7 +12,7 @@ use super::ops_canaries::{
 use super::ops_counters::{op_load_runtime_counters, op_save_runtime_counters};
 use super::ops_ops::{
     op_list_active_enforcements, op_list_dead_letter_outbox, op_record_llm_call,
-    op_requeue_dead_letter_outbox, op_unban_cidr, op_unban_ip,
+    op_requeue_dead_letter_outbox, op_requeue_unexpired_dead_letters, op_unban_cidr, op_unban_ip,
 };
 use super::ops_outbox::{
     op_ack_outbox, op_claim_pending_outbox, op_list_active_delivered_enforcements,
@@ -73,6 +73,9 @@ pub(super) fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<StoreMsg>) {
             }
             StoreMsg::RequeueDeadLetterOutbox { now_ms, reply } => {
                 reply.send(op_requeue_dead_letter_outbox(&conn, now_ms))
+            }
+            StoreMsg::RequeueUnexpiredDeadLetters { now_ms, reply } => {
+                reply.send(op_requeue_unexpired_dead_letters(&conn, now_ms))
             }
             StoreMsg::AckOutbox { id, reply } => reply.send(op_ack_outbox(&conn, id)),
             StoreMsg::NackOutbox {

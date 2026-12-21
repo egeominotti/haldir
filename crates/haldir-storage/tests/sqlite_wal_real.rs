@@ -1268,3 +1268,49 @@ fn test_expired_outbox_idempotency_key_rearms_after_restart_without_losing_activ
     );
     store.close().expect("close store");
 }
+
+#[test]
+fn test_dead_letter_local_ban_durability_unban_and_unexpired_self_heal_requeue() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("dead_letter_durability.sqlite");
+    let store = SqliteStore::open(&db_path).expect("open store");
+
+    let active_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
+    let expired_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 78));
+    let t0 = 1_000_000u64;
+
+    // 1. Enqueue one unexpired ban (TTL 3600s) and one short ban (TTL 10s), and dead-letter both.
+    let (t1, c1, a1) = sample_trip_and_audit(active_ip, CanaryId([0x77; 8]), t0, 1, 3_600);
+    let (t2, c2, a2) = sample_trip_and_audit(expired_ip, CanaryId([0x78; 8]), t0, 2, 10);
+    store.record_trip_and_enqueue_atomic(&t1, &[c1], &a1).expect("enqueue active");
+    store.record_trip_and_enqueue_atomic(&t2, &[c2], &a2).expect("enqueue expired");
+
+    let rows = store.claim_pending_outbox(t0, 10).expect("claim");
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        store.nack_outbox(row.id, t0 + 1_000, 1, "peer unreachable").expect("dead-letter");
+    }
+    assert_eq!(store.count_rows().expect("counts").outbox_dead_letter, 2);
+
+    // 2. At t0 + 60s, the unexpired dead-lettered ban MUST STILL be returned by list_active_enforcements
+    //    so a daemon restart never drops local protection when a remote sink is down.
+    let t_now = t0 + 60_000;
+    let active = store.list_active_enforcements(t_now, 10).expect("list active");
+    assert_eq!(active.len(), 1);
+    assert!(matches!(active[0].action, EnforcementAction::DropIp { ip, .. } if ip == active_ip));
+
+    // 3. Autonomous self-heal requeue MUST only requeue unexpired dead-letter rows (1 of 2).
+    let requeued = store.requeue_unexpired_dead_letters(t_now).expect("requeue unexpired");
+    assert_eq!(requeued, 1);
+    let counts = store.count_rows().expect("counts after self-heal");
+    assert_eq!(counts.outbox_pending, 1);
+    assert_eq!(counts.outbox_dead_letter, 1);
+
+    // 4. Dead-letter it again, then prove unban_ip removes dead_letter rows cleanly too!
+    let re_claimed = store.claim_pending_outbox(t_now, 10).expect("claim again");
+    assert_eq!(re_claimed.len(), 1);
+    store.nack_outbox(re_claimed[0].id, t_now + 1_000, 1, "still down").expect("dead-letter 2");
+    assert_eq!(store.unban_ip(active_ip).expect("unban dead-lettered ip"), 1);
+    assert!(store.list_active_enforcements(t_now, 10).expect("active after unban").is_empty());
+    store.close().expect("close store");
+}
