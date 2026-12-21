@@ -2,6 +2,15 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Verified `v0.2.14` E2E-Discovered Linux 6.12 XDP Verifier Fix, Expired Outbox Re-Arming & 14-Domain Proxmox E2E Framework
+
+- **Critical Linux 6.12 Kernel eBPF/XDP Verifier Fix (`crates/haldir-ebpf/src/main.rs`)**:
+  - Caught live on Proxmox Debian 13 KVM (`6.12.118`) by the new `D12` E2E test (`R8 !read_ok` in `BLOCKLIST_V6` + `BLOCKLIST_CIDR_V6`). Split exact-match and CIDR-fallback evaluations cleanly so zero uninitialized registers cross `bpf_ktime_get_ns()` and exact hits skip the second LPM-trie lookup.
+- **Critical Repeat-Offender Ban Persistence Fix (`crates/haldir-storage/src/store/ops_outbox.rs`)**:
+  - Caught live on `modernist-shop-com` Cycle 19 audit (`6 -> 3` bans across restart): replaced `INSERT OR IGNORE` with conditional `ON CONFLICT(idempotency_key) DO UPDATE ... WHERE expired` (proven via TDD test `test_expired_outbox_idempotency_key_rearms_after_restart_without_losing_active_dedup`).
+- **14-Domain Reproducible Proxmox KVM E2E Torture Suite (`scripts/e2e-proxmox.sh`, `scripts/e2e_suite/`)**:
+  - Covers every single Haldir surface (D01..D14) with zero mocks, structured Markdown/JSON matrix output, and automatic `--purge`.
+
 ## Verified `v0.2.13` Tetragon Anti-RCE Linux 6.12 eBPF & Zero-FP Fix (Proxmox KVM Lab + Prod Soak)
 
 - **Promoted 2 Real Findings from Proxmox Debian 13 KVM Lab (`6.12.118`) & Live Cycle 17 Prod Soak**:

@@ -9,7 +9,7 @@ use aya_ebpf::{
     programs::XdpContext,
 };
 use haldir_ebpf_common::{
-    BlockEntry, CidrBlockEntry, Ipv6Key, XdpStats, XdpVerdict, evaluate_xdp_lookup_with_cidr,
+    BlockEntry, CidrBlockEntry, Ipv6Key, XdpStats, XdpVerdict, evaluate_xdp_lookup,
 };
 
 const MAX_ALLOWLIST_ENTRIES: usize = 65_536;
@@ -140,22 +140,29 @@ fn handle_ipv4(l3_start: usize, end: usize) -> Result<u32, ()> {
     let lpm_key = LpmKey::new(32, src_bytes);
 
     // `ALLOWLIST_V4` is a pinned BTF `LpmTrie` (`BPF_F_NO_PREALLOC`), checked strictly FIRST.
-    let in_allowlist = ALLOWLIST_V4.get(&lpm_key).is_some();
-    let verdict = if in_allowlist {
-        evaluate_xdp_lookup_with_cidr(true, None, None, 0)
+    let verdict = if ALLOWLIST_V4.get(&lpm_key).is_some() {
+        XdpVerdict::Pass
     } else {
         let block_key = u32::from_ne_bytes(src_bytes);
-        // SAFETY: `BLOCKLIST_V4` is a pinned BTF LruHashMap; the returned reference is
-        // immediately copied by value before any map mutation can occur.
-        let exact_entry = unsafe { BLOCKLIST_V4.get(&block_key) }.copied();
-        let cidr_entry = BLOCKLIST_CIDR_V4.get(&lpm_key).copied().map(CidrBlockEntry::to_block_entry);
-        let now_ns = if exact_entry.is_some() || cidr_entry.is_some() {
-            // SAFETY: `bpf_ktime_get_ns` takes no arguments and is safe in XDP context.
-            unsafe { bpf_ktime_get_ns() }
-        } else {
-            0
+        // SAFETY: `BLOCKLIST_V4` is a pinned BTF LruHashMap; value is copied before any map mutation.
+        let exact_verdict = match unsafe { BLOCKLIST_V4.get(&block_key) }.copied() {
+            Some(entry) => {
+                // SAFETY: `bpf_ktime_get_ns` takes no arguments and is safe in XDP context.
+                evaluate_xdp_lookup(false, Some(entry), unsafe { bpf_ktime_get_ns() })
+            }
+            None => XdpVerdict::Pass,
         };
-        evaluate_xdp_lookup_with_cidr(false, exact_entry, cidr_entry, now_ns)
+        if !matches!(exact_verdict, XdpVerdict::Pass) {
+            exact_verdict
+        } else {
+            match BLOCKLIST_CIDR_V4.get(&lpm_key).copied() {
+                Some(cidr) => {
+                    // SAFETY: `bpf_ktime_get_ns` takes no arguments and is safe in XDP context.
+                    evaluate_xdp_lookup(false, Some(cidr.to_block_entry()), unsafe { bpf_ktime_get_ns() })
+                }
+                None => XdpVerdict::Pass,
+            }
+        }
     };
 
     record_stat_v4(verdict);
@@ -177,21 +184,28 @@ fn handle_ipv6(l3_start: usize, end: usize) -> Result<u32, ()> {
     let lpm_key = LpmKey::new(128, key);
 
     // `ALLOWLIST_V6` is a pinned BTF `LpmTrie` (`BPF_F_NO_PREALLOC`), checked strictly FIRST.
-    let in_allowlist = ALLOWLIST_V6.get(&lpm_key).is_some();
-    let verdict = if in_allowlist {
-        evaluate_xdp_lookup_with_cidr(true, None, None, 0)
+    let verdict = if ALLOWLIST_V6.get(&lpm_key).is_some() {
+        XdpVerdict::Pass
     } else {
-        // SAFETY: `BLOCKLIST_V6` is a pinned BTF LruHashMap; the returned reference is
-        // immediately copied by value before any map mutation can occur.
-        let exact_entry = unsafe { BLOCKLIST_V6.get(&key) }.copied();
-        let cidr_entry = BLOCKLIST_CIDR_V6.get(&lpm_key).copied().map(CidrBlockEntry::to_block_entry);
-        let now_ns = if exact_entry.is_some() || cidr_entry.is_some() {
-            // SAFETY: `bpf_ktime_get_ns` takes no arguments and is safe in XDP context.
-            unsafe { bpf_ktime_get_ns() }
-        } else {
-            0
+        // SAFETY: `BLOCKLIST_V6` is a pinned BTF LruHashMap; value is copied before any map mutation.
+        let exact_verdict = match unsafe { BLOCKLIST_V6.get(&key) }.copied() {
+            Some(entry) => {
+                // SAFETY: `bpf_ktime_get_ns` takes no arguments and is safe in XDP context.
+                evaluate_xdp_lookup(false, Some(entry), unsafe { bpf_ktime_get_ns() })
+            }
+            None => XdpVerdict::Pass,
         };
-        evaluate_xdp_lookup_with_cidr(false, exact_entry, cidr_entry, now_ns)
+        if !matches!(exact_verdict, XdpVerdict::Pass) {
+            exact_verdict
+        } else {
+            match BLOCKLIST_CIDR_V6.get(&lpm_key).copied() {
+                Some(cidr) => {
+                    // SAFETY: `bpf_ktime_get_ns` takes no arguments and is safe in XDP context.
+                    evaluate_xdp_lookup(false, Some(cidr.to_block_entry()), unsafe { bpf_ktime_get_ns() })
+                }
+                None => XdpVerdict::Pass,
+            }
+        }
     };
 
     record_stat_v6(verdict);

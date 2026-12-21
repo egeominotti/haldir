@@ -1207,3 +1207,64 @@ fn test_sqlite_refuses_symlink_path_without_modifying_target_permissions() {
         b"do-not-chmod-or-overwrite"
     );
 }
+
+#[test]
+fn test_expired_outbox_idempotency_key_rearms_after_restart_without_losing_active_dedup() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("rearm_expired.sqlite");
+    let store = SqliteStore::open(&db_path).expect("open store");
+
+    let ip = IpAddr::V4(Ipv4Addr::new(119, 156, 99, 158));
+    let canary_id = CanaryId([0x42; 8]);
+    let ttl_secs = 3_600u64;
+    let t0 = 1_000_000u64;
+
+    // 1. Initial offense (epoch_window = 1) at t0 -> enqueued and delivered.
+    let (trip1, cmd1, audit1) = sample_trip_and_audit(ip, canary_id, t0, 1, ttl_secs);
+    store
+        .record_trip_and_enqueue_atomic(&trip1, std::slice::from_ref(&cmd1), &audit1)
+        .expect("enqueue initial");
+    let claimed = store.claim_pending_outbox(t0, 10).expect("claim 1");
+    assert_eq!(claimed.len(), 1);
+    store.ack_outbox(claimed[0].id).expect("ack 1");
+
+    // 2. Duplicate enqueue while STILL ACTIVE (t0 + 60s < t0 + 3600s) MUST stay idempotent (ignored).
+    let t_active = t0 + 60_000;
+    let (trip_dup, cmd_dup, audit_dup) = sample_trip_and_audit(ip, canary_id, t_active, 1, ttl_secs);
+    assert_eq!(cmd1.idempotency_key, cmd_dup.idempotency_key);
+    store
+        .record_trip_and_enqueue_atomic(&trip_dup, &[cmd_dup], &audit_dup)
+        .expect("enqueue active duplicate");
+    assert!(
+        store.claim_pending_outbox(t_active, 10).expect("claim active dup").is_empty(),
+        "active outbox row must NOT be re-enqueued while still unexpired"
+    );
+
+    // 3. After daemon restart + TTL expiry (t_after >= t0 + 3600s), the same attacker trips again
+    //    with fresh RAM offense_count = 1 (identical idempotency_key). It MUST re-arm the expired row
+    //    as pending with the fresh timestamp so it persists across restarts and re-delivers!
+    let t_after = t0 + ttl_secs * 1_000 + 5_000;
+    let (trip2, cmd2, audit2) = sample_trip_and_audit(ip, canary_id, t_after, 1, ttl_secs);
+    assert_eq!(cmd1.idempotency_key, cmd2.idempotency_key);
+    store
+        .record_trip_and_enqueue_atomic(&trip2, &[cmd2], &audit2)
+        .expect("enqueue post-expiry repeat offense");
+
+    let active_after = store
+        .list_active_enforcements(t_after + 1_000, 10)
+        .expect("list active after rearm");
+    assert_eq!(
+        active_after.len(),
+        1,
+        "expired outbox row must re-arm with fresh created_at_ms so bans survive restart"
+    );
+    assert_eq!(active_after[0].created_at_ms, t_after);
+
+    let pending_after = store.claim_pending_outbox(t_after + 1_000, 10).expect("claim rearmed");
+    assert_eq!(
+        pending_after.len(),
+        1,
+        "re-armed outbox row must transition back to pending for enforcer delivery"
+    );
+    store.close().expect("close store");
+}

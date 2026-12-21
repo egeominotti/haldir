@@ -5,6 +5,22 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.14] - 2026-12-21
+
+### Fixed
+
+- **Linux 6.12 Kernel eBPF/XDP Verifier Rejection (`haldir-ebpf`)**:
+  - Caught by the new Proxmox KVM 14-domain E2E torture framework (`D12`): evaluating `Option<BlockEntry>` for both exact `BLOCKLIST_V4/V6` and `BLOCKLIST_CIDR_V4/V6` simultaneously across `bpf_ktime_get_ns()` allowed LLVM to emit a speculative uninitialized register read (`R8 !read_ok`) rejected by Linux 6.12's eBPF verifier.
+  - Refactored `handle_ipv4` and `handle_ipv6` (`crates/haldir-ebpf/src/main.rs`) to evaluate exact `BLOCKLIST_V4/V6` first and fall through to `BLOCKLIST_CIDR_V4/V6` only on miss/expiry — eliminating the uninitialized register read, passing the Linux 6.12 kernel eBPF verifier cleanly, and skipping a redundant LPM-trie lookup on every exact-match hit while preserving `InvXdpAllowlistPrecedence` and `InvTarpitReachable`.
+- **Expired Outbox Idempotency-Key Re-Arming After Restart (`haldir-storage`)**:
+  - Caught by live Cycle 19 ban-persistence auditing on `modernist-shop-com`: when an attacker repeated an offense after a daemon restart and after a previous outbox ban's TTL had already expired, `INSERT OR IGNORE` silently dropped the new ban due to `UNIQUE(idempotency_key)` colliding with the expired historical row, causing the new ban to exist only in RAM and vanish on the next restart.
+  - Replaced `INSERT OR IGNORE` in `op_record_trip_and_enqueue_atomic` (`ops_outbox.rs`) with `ON CONFLICT(idempotency_key) DO UPDATE ... WHERE ttl_secs > 0 AND (created_at_ms + ttl_secs * 1000) <= excluded.created_at_ms`, preserving strict idempotent deduplication for all active bans while cleanly re-arming expired rows as `pending` so repeat offenses persist across restarts and re-deliver to all enforcers.
+
+### Added
+
+- **Reproducible 14-Domain Proxmox KVM E2E & Chaos Torture Framework (`scripts/e2e-proxmox.sh`, `scripts/e2e_suite/`)**:
+  - Zero-mock reproducible E2E harness testing all 14 Haldir domains on ephemeral Debian 13 KVM VMs (`D01..D14`: CLI/profiles, forward-auth plane isolation, PQ-TLS 1.3 + HTTP/2 + HTTP/3 + WebSocket + PROXY v2, stealth canaries, VLM/MCP/internal decoys, Zero-Rule WAF + 150-req static asset 0% FP burst, NAT escalation + allowlist + unban, Response DLP, SSH + all 4 TCP decoys, Landlock W^X sandbox, Cilium Tetragon `detect` + 6/6 live `SIGKILL`, kernel eBPF/XDP on `veth`, SIGHUP zero-downtime TLS cert rotation + ML-DSA-65 PQ webhook, and 64-thread 1000-req chaos torture + SIGTERM/SIGKILL crash recovery) with structured `report.json` + `report.md` output and automatic VM `--purge`.
+
 ## [0.2.13] - 2026-12-21
 
 ### Fixed

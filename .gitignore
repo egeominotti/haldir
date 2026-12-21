@@ -11,3 +11,4 @@ docs-site/dist/
 docs-site/.astro/
 docs-site/public/assets/
 tmp/profiles/
+tmp/e2e/

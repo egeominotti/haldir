@@ -34,7 +34,7 @@ jobs:
       - name: Check shell script syntax
         run: |
           sh -n scripts/install.sh
-          bash -n scripts/check-agent-invariants.sh scripts/run-mutants.sh scripts/shadow-soak-report.sh scripts/test-install.sh scripts/verify-all.sh scripts/verify-tla.sh
+          bash -n scripts/check-agent-invariants.sh scripts/e2e-proxmox.sh scripts/profile-proxmox.sh scripts/run-mutants.sh scripts/shadow-soak-report.sh scripts/test-install.sh scripts/verify-all.sh scripts/verify-tla.sh
 
       - name: Install build dependencies
         run: |

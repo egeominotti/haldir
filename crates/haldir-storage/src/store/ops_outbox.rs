@@ -59,10 +59,22 @@ pub(super) fn op_record_trip_atomic(
 
     {
         let mut stmt = tx.prepare_cached(
-            "INSERT OR IGNORE INTO enforcement_outbox (
+            "INSERT INTO enforcement_outbox (
                 trip_id, idempotency_key, action_json, status, attempts,
                 next_attempt_ms, last_error, created_at_ms, ttl_secs
-             ) VALUES (?1, ?2, ?3, 'pending', 0, ?4, NULL, ?4, ?5)",
+             ) VALUES (?1, ?2, ?3, 'pending', 0, ?4, NULL, ?4, ?5)
+             ON CONFLICT(idempotency_key) DO UPDATE SET
+                trip_id = excluded.trip_id,
+                action_json = excluded.action_json,
+                status = 'pending',
+                attempts = 0,
+                next_attempt_ms = excluded.next_attempt_ms,
+                last_error = NULL,
+                created_at_ms = excluded.created_at_ms,
+                ttl_secs = excluded.ttl_secs
+             WHERE enforcement_outbox.ttl_secs > 0
+               AND (enforcement_outbox.created_at_ms + enforcement_outbox.ttl_secs * 1000)
+                   <= excluded.created_at_ms",
         )?;
         for (idempotency_key, action_json, created_at_ms, ttl_secs) in prepared_cmds {
             stmt.execute(params![
