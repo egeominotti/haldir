@@ -1,0 +1,565 @@
+use std::fs;
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use fips204::ml_dsa_65;
+use fips204::traits::{SerDes, Signer};
+use haldir_sentinel_proto::arch::{
+    EVENT_FEATURES, EXPECTED_PARAM_COUNT, SUMMARY_FEATURES, TENSOR_SPECS, TensorId, WINDOW_LEN,
+};
+use haldir_sentinel_proto::features::Q8_ONE;
+use haldir_sentinel_proto::hmdl_format::{
+    HMDL_ARCH_V1, HMDL_FLAG_INT8_PER_CHANNEL, HMDL_HEADER_LEN, HMDL_MAGIC, HMDL_SIG_DOMAIN,
+    HMDL_VERSION, HmdlDtype, HmdlHeader, append_hmdl_signature, serialize_hmdl_unsigned,
+};
+use haldir_sentinel_proto::wire::{
+    HEARTBEAT_FRAME_LEN, SentinelClass, SentinelEventFrame, SentinelHeartbeatFrame,
+    SentinelVerdictFrame, TargetScope, VERDICT_FRAME_LEN, VerdictTrigger, WIRE_MAGIC, WIRE_VERSION,
+    verify_verdict_mac,
+};
+
+use haldir_sentinel::hmdl::verify_hmdl_bytes;
+use haldir_sentinel::model::{InferenceOutput, SentinelModel};
+use haldir_sentinel::server::{SentinelServerConfig, run_unix_server};
+use haldir_sentinel::window::{
+    MAX_IP_WINDOWS, MAX_SESSION_WINDOWS, VERDICT_COOLDOWN_MS, WindowTracker, ip_or_v6_64,
+};
+
+const STATIC_SLOT_HAS_REFERER: usize = 10;
+const STATIC_SLOT_HAS_COOKIE: usize = 12;
+
+struct Xorshift64(u64);
+
+impl Xorshift64 {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn next_f32(&mut self, lo: f32, hi: f32) -> f32 {
+        let u = (self.next_u64() >> 40) as f32 / ((1u32 << 24) as f32);
+        lo + (hi - lo) * u
+    }
+
+    fn next_i8(&mut self, max_abs: i8) -> i8 {
+        let span = (i16::from(max_abs) * 2 + 1) as u64;
+        ((self.next_u64() % span) as i16 - i16::from(max_abs)) as i8
+    }
+}
+
+fn ipv4_mapped(a: u8, b: u8, c: u8, d: u8) -> [u8; 16] {
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, a, b, c, d]
+}
+
+fn make_event(
+    ts_ms: u64,
+    actor_ip: [u8; 16],
+    session_fp: [u8; 16],
+    path_hash: u32,
+    ua_hash: u32,
+    has_cookie: bool,
+    has_referer: bool,
+) -> SentinelEventFrame {
+    let mut static_features = [0i16; 24];
+    static_features[STATIC_SLOT_HAS_COOKIE] = if has_cookie { Q8_ONE } else { 0 };
+    static_features[STATIC_SLOT_HAS_REFERER] = if has_referer { Q8_ONE } else { 0 };
+    SentinelEventFrame {
+        ts_ms,
+        actor_ip,
+        session_fp,
+        path_hash,
+        ua_hash,
+        static_features,
+        flags: 0,
+    }
+}
+
+fn build_signed_model_bytes(
+    shadow_prob_q16: u16,
+    anomaly_mse_q16: u32,
+) -> (Vec<u8>, Vec<u8>) {
+    let (pk, sk) = ml_dsa_65::try_keygen().expect("keygen");
+    let mut rng = Xorshift64(0xCAFE_0123_4567_89AB);
+    let owned: Vec<(TensorId, Vec<u8>)> = TENSOR_SPECS
+        .iter()
+        .map(|spec| {
+            let elems = spec.elem_count().expect("elem count");
+            let data = match spec.dtype {
+                HmdlDtype::I8 => (0..elems).map(|_| rng.next_i8(24) as u8).collect(),
+                HmdlDtype::F32 => {
+                    let mut buf = Vec::with_capacity(elems * 4);
+                    for _ in 0..elems {
+                        buf.extend_from_slice(&rng.next_f32(0.002, 0.01).to_le_bytes());
+                    }
+                    buf
+                }
+            };
+            (spec.id, data)
+        })
+        .collect();
+    let header = HmdlHeader {
+        magic: HMDL_MAGIC,
+        version: HMDL_VERSION,
+        arch_id: HMDL_ARCH_V1,
+        flags: HMDL_FLAG_INT8_PER_CHANNEL,
+        created_unix_secs: 1_766_340_000,
+        param_count: EXPECTED_PARAM_COUNT as u32,
+        tensor_count: TENSOR_SPECS.len() as u32,
+        payload_len: 0,
+        model_id: [0xA1, 0xB2, 0xC3, 0xD4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+        tarpit_prob_q16: 60_292,
+        shadow_prob_q16,
+        anomaly_mse_q16,
+        min_window_events: 6,
+        eval_stride: 4,
+        reserved: [0; 18],
+        payload_blake3: [0; 32],
+    };
+    let refs: Vec<(TensorId, &[u8])> = owned
+        .iter()
+        .map(|(id, b)| (*id, b.as_slice()))
+        .collect();
+    let unsigned = serialize_hmdl_unsigned(&header, &refs).expect("serialize unsigned");
+    let mut msg = [0u8; HMDL_SIG_DOMAIN.len() + HMDL_HEADER_LEN];
+    msg[..HMDL_SIG_DOMAIN.len()].copy_from_slice(HMDL_SIG_DOMAIN);
+    msg[HMDL_SIG_DOMAIN.len()..].copy_from_slice(&unsigned[..HMDL_HEADER_LEN]);
+    let sig = sk.try_sign(&msg, &[]).expect("sign");
+    let signed = append_hmdl_signature(unsigned, &sig).expect("append sig");
+    (signed, pk.into_bytes().to_vec())
+}
+
+fn write_mode(path: &Path, bytes: &[u8], mode: u32) {
+    fs::write(path, bytes).expect("write");
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+fn wait_for_socket(path: &Path, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if path.exists() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("socket {} did not appear within {:?}", path.display(), timeout);
+}
+
+#[test]
+fn test_dual_level_window_isolates_cgnat_shoppers_and_catches_rotating_ua() {
+    let mut tracker = WindowTracker::new(6, 4, 49_152, 0);
+    let mut seq = Box::new([[0i16; EVENT_FEATURES]; WINDOW_LEN]);
+    let mut summary = [0.0f32; SUMMARY_FEATURES];
+    let mut out = [None, None];
+    let scraper_out = InferenceOutput {
+        predicted_class: SentinelClass::EvasiveScraper,
+        confidence_q16: 65_535,
+        anomaly_mse_q16: 0,
+        probs: [0.0, 0.0, 1.0, 0.0],
+    };
+
+    // Part 1: 5 benign shoppers behind one CGNAT IPv4 (2 reqs each = 10 total, 5 distinct UAs).
+    let nat_ip = ipv4_mapped(198, 51, 100, 10);
+    let mut ts = 10_000u64;
+    let mut ip_eval_count = 0usize;
+    for round in 0..2u32 {
+        for shopper in 0..5u8 {
+            let fp = [shopper + 1; 16];
+            let ev = make_event(ts, nat_ip, fp, 100 + round, 10 + u32::from(shopper), true, true);
+            ts += 300;
+            let count = tracker.process_event(
+                &ev,
+                &mut seq,
+                &mut summary,
+                |scope, _, _, _| {
+                    if scope == TargetScope::IpOrPrefix {
+                        ip_eval_count += 1;
+                    }
+                    scraper_out
+                },
+                &mut out,
+            );
+            assert_eq!(count, 0, "CGNAT shoppers must not trigger Level B emission");
+        }
+    }
+    assert_eq!(ip_eval_count, 0, "CGNAT guard must suppress Level B scoring");
+    assert_eq!(tracker.session_len(), 5, "each shopper gets its own Level A ring");
+    assert_eq!(tracker.ip_len(), 1);
+    for shopper in 0..5u8 {
+        let ring = tracker
+            .session_ring(nat_ip, [shopper + 1; 16])
+            .expect("shopper ring present");
+        assert_eq!(ring.len(), 2);
+        assert_eq!(ring.distinct_ua_count(), 1);
+    }
+
+    // Verify native IPv6 /64 prefix bucketing vs IPv4-mapped preservation.
+    let v6_a = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1];
+    let v6_b = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0xff, 0, 0, 0, 0, 0, 0, 9];
+    let v6_other = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1];
+    assert_eq!(ip_or_v6_64(&v6_a), ip_or_v6_64(&v6_b));
+    assert_ne!(ip_or_v6_64(&v6_a), ip_or_v6_64(&v6_other));
+    assert_eq!(ip_or_v6_64(&nat_ip), nat_ip);
+
+    // Part 2: Rotating-UA evasive scraper (8 reqs, 4 UAs, cookie=0, referer=0, new session_fp each).
+    let bot_ip = ipv4_mapped(203, 0, 113, 42);
+    let mut saw_ip_verdict = false;
+    let mut saw_ua_changed = false;
+    for i in 0..8u32 {
+        let fp = [0x80 + i as u8; 16];
+        let ev = make_event(ts, bot_ip, fp, 500 + i, 1_000 + (i % 4), false, false);
+        ts += 500;
+        let count = tracker.process_event(
+            &ev,
+            &mut seq,
+            &mut summary,
+            |scope, window_seq, len, _| {
+                if scope == TargetScope::IpOrPrefix {
+                    for row in &window_seq[1..len] {
+                        if row[27] > 0 {
+                            saw_ua_changed = true;
+                        }
+                    }
+                }
+                scraper_out
+            },
+            &mut out,
+        );
+        for v in out.iter().take(count).flatten() {
+            if v.target_scope == TargetScope::IpOrPrefix {
+                saw_ip_verdict = true;
+                assert_eq!(v.predicted_class, SentinelClass::EvasiveScraper);
+                assert_eq!(v.trigger_kind, VerdictTrigger::Classifier);
+                assert_eq!(v.session_fp, [0u8; 16]);
+                assert_eq!(v.actor_ip, bot_ip);
+                assert_eq!(v.window_events, 6);
+            }
+        }
+    }
+    assert!(saw_ip_verdict, "Level B must emit IpOrPrefix verdict for rotating UA scraper");
+    assert!(saw_ua_changed, "ua_changed feature [27] must be > 0 for rotating UAs");
+
+    // Part 3: 10s cooldown suppresses immediate re-emission on next cadence step (req 10), then lifts.
+    for i in 8..10u32 {
+        let ev = make_event(ts, bot_ip, [0x90 + i as u8; 16], 700 + i, 1_000 + (i % 4), false, false);
+        ts += 500;
+        let count = tracker.process_event(&ev, &mut seq, &mut summary, |_, _, _, _| scraper_out, &mut out);
+        assert_eq!(count, 0, "cooldown must suppress re-emission within 10s");
+    }
+    ts += VERDICT_COOLDOWN_MS + 1_000;
+    let mut emitted_after_cooldown = false;
+    for i in 10..14u32 {
+        let ev = make_event(ts, bot_ip, [0xA0 + i as u8; 16], 800 + i, 1_000 + (i % 4), false, false);
+        ts += 100;
+        let count = tracker.process_event(&ev, &mut seq, &mut summary, |_, _, _, _| scraper_out, &mut out);
+        if count > 0 {
+            emitted_after_cooldown = true;
+        }
+    }
+    assert!(emitted_after_cooldown, "verdict must re-emit once 10s cooldown elapses");
+
+    // Part 4: Zero session_fp skips Level B and emits IpOrPrefix from Level A directly.
+    let before_ip_len = tracker.ip_len();
+    let stateless_ip = ipv4_mapped(192, 0, 2, 77);
+    let mut stateless_verdict = None;
+    for i in 0..6u32 {
+        let ev = make_event(ts, stateless_ip, [0u8; 16], 900 + i, 42, false, false);
+        ts += 200;
+        let count = tracker.process_event(&ev, &mut seq, &mut summary, |_, _, _, _| scraper_out, &mut out);
+        if count > 0 {
+            stateless_verdict = out[0];
+        }
+    }
+    assert_eq!(tracker.ip_len(), before_ip_len, "session_fp == [0;16] must skip Level B");
+    assert_eq!(stateless_verdict.expect("stateless verdict").target_scope, TargetScope::IpOrPrefix);
+}
+
+#[test]
+fn test_window_lru_strictly_bounded_under_ip_flood() {
+    let mut tracker = WindowTracker::new(6, 4, 49_152, 0);
+    let mut seq = Box::new([[0i16; EVENT_FEATURES]; WINDOW_LEN]);
+    let mut summary = [0.0f32; SUMMARY_FEATURES];
+    let mut out = [None, None];
+    let benign = InferenceOutput {
+        predicted_class: SentinelClass::Benign,
+        confidence_q16: 65_000,
+        anomaly_mse_q16: 0,
+        probs: [0.99, 0.01, 0.0, 0.0],
+    };
+
+    for i in 0..6_000u32 {
+        let bytes = i.to_be_bytes();
+        let ip = ipv4_mapped(10, bytes[1], bytes[2], bytes[3]);
+        let mut fp = [0u8; 16];
+        fp[0..4].copy_from_slice(&bytes);
+        fp[15] = 1;
+        let ev = make_event(100_000 + u64::from(i), ip, fp, i, i, false, false);
+        let _ = tracker.process_event(&ev, &mut seq, &mut summary, |_, _, _, _| benign, &mut out);
+    }
+    assert!(tracker.session_len() <= MAX_SESSION_WINDOWS);
+    assert_eq!(tracker.session_len(), MAX_SESSION_WINDOWS);
+    assert!(tracker.ip_len() <= MAX_IP_WINDOWS);
+    assert_eq!(tracker.ip_len(), MAX_IP_WINDOWS);
+
+    // Oldest entry evicted, newest entry retained.
+    let oldest_ip = ipv4_mapped(10, 0, 0, 0);
+    let mut oldest_fp = [0u8; 16];
+    oldest_fp[15] = 1;
+    assert!(tracker.session_ring(oldest_ip, oldest_fp).is_none());
+    let newest_bytes = 5_999u32.to_be_bytes();
+    let newest_ip = ipv4_mapped(10, newest_bytes[1], newest_bytes[2], newest_bytes[3]);
+    let mut newest_fp = [0u8; 16];
+    newest_fp[0..4].copy_from_slice(&newest_bytes);
+    newest_fp[15] = 1;
+    assert!(tracker.session_ring(newest_ip, newest_fp).is_some());
+
+    // Backward timestamp (ts < prev_ts) must clamp dt_log_ms to 0 without underflow.
+    let mut backward_dt = None;
+    let base_ip = ipv4_mapped(198, 51, 100, 99);
+    let base_fp = [0x55; 16];
+    for (idx, ts) in [50_000u64, 51_000, 52_000, 53_000, 54_000, 40_000].into_iter().enumerate() {
+        let ev = make_event(ts, base_ip, base_fp, idx as u32, 7, true, true);
+        let _ = tracker.process_event(
+            &ev,
+            &mut seq,
+            &mut summary,
+            |scope, window_seq, len, _| {
+                if scope == TargetScope::Session {
+                    backward_dt = Some(window_seq[len - 1][0]);
+                }
+                benign
+            },
+            &mut out,
+        );
+    }
+    assert_eq!(backward_dt, Some(0), "backward timestamp must yield dt_log_ms == 0");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_unix_server_handles_truncated_frame_and_reconnect_cleanly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("sentinel.sock");
+    let (hmdl_bytes, pk_bytes) = build_signed_model_bytes(16_384, 1);
+    let verified = verify_hmdl_bytes(&hmdl_bytes, &pk_bytes).expect("verify hmdl");
+    let model = Arc::new(SentinelModel::from_verified(&verified).expect("load model"));
+    let expected_prefix: [u8; 4] = model.header().model_id[0..4].try_into().expect("4 bytes");
+
+    let secret = b"super-secret-sentinel-key-32byte".to_vec();
+    let cfg = SentinelServerConfig {
+        socket_path: sock_path.clone(),
+        secret: secret.clone(),
+        allow_uid: None,
+        allow_gid: None,
+        io_timeout: Duration::from_secs(2),
+        accept_poll_interval: Duration::from_millis(20),
+    };
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let server_shutdown = Arc::clone(&shutdown);
+    let server_model = Arc::clone(&model);
+    let handle = thread::spawn(move || run_unix_server(&cfg, &server_model, server_shutdown));
+
+    wait_for_socket(&sock_path, Duration::from_secs(2));
+    let mode = fs::symlink_metadata(&sock_path).expect("sock meta").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o660, "Unix socket permissions must be 0660");
+
+    // Client #1: 17 garbage bytes + EOF.
+    {
+        let mut s = UnixStream::connect(&sock_path).expect("connect #1");
+        s.write_all(&[0xDE; 17]).expect("write garbage");
+        s.shutdown(std::net::Shutdown::Write).expect("shutdown write");
+        let mut discard = [0u8; 16];
+        let _ = s.read(&mut discard);
+    }
+
+    // Client #2: valid magic/version but unknown frame kind 99 + EOF.
+    {
+        let mut s = UnixStream::connect(&sock_path).expect("connect #2");
+        let mut hdr = [0u8; 4];
+        hdr[0..2].copy_from_slice(&WIRE_MAGIC.to_le_bytes());
+        hdr[2] = WIRE_VERSION;
+        hdr[3] = 99;
+        s.write_all(&hdr).expect("write unknown kind");
+        s.shutdown(std::net::Shutdown::Write).expect("shutdown write");
+    }
+
+    // Client #3: valid heartbeat + 6 events -> verified verdict frame.
+    {
+        let mut s = UnixStream::connect(&sock_path).expect("connect #3");
+        s.set_read_timeout(Some(Duration::from_secs(2))).expect("read timeout");
+        let hb = SentinelHeartbeatFrame { ts_ms: 1_766_340_123_456 };
+        s.write_all(&hb.encode()).expect("send heartbeat");
+        let mut hb_reply = [0u8; HEARTBEAT_FRAME_LEN];
+        s.read_exact(&mut hb_reply).expect("read heartbeat reply");
+        assert_eq!(SentinelHeartbeatFrame::decode(&hb_reply).expect("decode hb"), hb);
+
+        let ip = ipv4_mapped(198, 51, 100, 7);
+        let fp = [0x33; 16];
+        for i in 0..6u32 {
+            let ev = make_event(1_766_340_124_000 + u64::from(i) * 200, ip, fp, i, 77, false, false);
+            s.write_all(&ev.encode()).expect("send event");
+        }
+        let mut verdict_buf = [0u8; VERDICT_FRAME_LEN];
+        s.read_exact(&mut verdict_buf).expect("read verdict");
+        let verdict = SentinelVerdictFrame::decode(&verdict_buf).expect("decode verdict");
+        assert!(verify_verdict_mac(&secret, &verdict), "verdict BLAKE3 MAC must verify");
+        assert!(!verify_verdict_mac(b"wrong-secret-key-0123456789abcde", &verdict));
+        assert_eq!(verdict.model_id_prefix, expected_prefix);
+        assert_eq!(verdict.window_events, 6);
+        assert_eq!(verdict.target_scope, TargetScope::Session);
+        assert_eq!(verdict.actor_ip, ip);
+        assert_eq!(verdict.session_fp, fp);
+    }
+
+    shutdown.store(true, Ordering::Release);
+    handle.join().expect("server thread join").expect("server clean exit");
+    assert!(!sock_path.exists(), "socket file must be removed on clean shutdown");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_stale_socket_cleanup_refuses_regular_file_and_symlink() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (hmdl_bytes, pk_bytes) = build_signed_model_bytes(49_152, 0);
+    let verified = verify_hmdl_bytes(&hmdl_bytes, &pk_bytes).expect("verify hmdl");
+    let model = SentinelModel::from_verified(&verified).expect("load model");
+    let shutdown = Arc::new(AtomicBool::new(false));
+
+    let regular = dir.path().join("not-a-socket");
+    fs::write(&regular, b"preserve-me").expect("write regular");
+    let cfg = SentinelServerConfig::new(regular.clone(), b"secret-key-at-least-16-bytes".to_vec());
+    assert!(run_unix_server(&cfg, &model, Arc::clone(&shutdown)).is_err());
+    assert_eq!(fs::read(&regular).expect("read regular"), b"preserve-me");
+
+    let link = dir.path().join("link.sock");
+    std::os::unix::fs::symlink(&regular, &link).expect("symlink");
+    let cfg_link = SentinelServerConfig::new(link.clone(), b"secret-key-at-least-16-bytes".to_vec());
+    assert!(run_unix_server(&cfg_link, &model, shutdown).is_err());
+    assert!(fs::symlink_metadata(&link).expect("meta").file_type().is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cli_fail_closed_and_sigterm_shutdown() {
+    let bin = env!("CARGO_BIN_EXE_haldir-sentinel");
+    let out_ver = Command::new(bin).arg("--version").output().expect("run --version");
+    assert!(out_ver.status.success());
+    assert!(String::from_utf8_lossy(&out_ver.stdout).contains("haldir-sentinel"));
+
+    let out_help = Command::new(bin).arg("--help").output().expect("run --help");
+    assert!(out_help.status.success());
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (hmdl_bytes, pk_bytes) = build_signed_model_bytes(49_152, 0);
+    let model_path = dir.path().join("model.hmdl");
+    let pk_path = dir.path().join("model.pk");
+    let secret_path = dir.path().join("sentinel.key");
+    let sock_path = dir.path().join("sentinel.sock");
+    let secret_text = "top-secret-hmac-key-never-log-me";
+
+    write_mode(&model_path, &hmdl_bytes, 0o644);
+    write_mode(&pk_path, &pk_bytes, 0o644);
+    write_mode(&secret_path, secret_text.as_bytes(), 0o600);
+
+    // 1. Tampered .hmdl must exit non-zero without creating socket.
+    let mut tampered = hmdl_bytes.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    let bad_model = dir.path().join("bad.hmdl");
+    write_mode(&bad_model, &tampered, 0o644);
+    let bad_out = Command::new(bin)
+        .args(["--socket", sock_path.to_str().expect("utf8")])
+        .args(["--model", bad_model.to_str().expect("utf8")])
+        .args(["--model-pk", pk_path.to_str().expect("utf8")])
+        .args(["--secret-file", secret_path.to_str().expect("utf8")])
+        .arg("--no-sandbox")
+        .output()
+        .expect("run tampered");
+    assert!(!bad_out.status.success());
+    assert!(!sock_path.exists());
+    assert!(!String::from_utf8_lossy(&bad_out.stderr).contains(secret_text));
+
+    // 2. World-readable 0644 secret must exit non-zero without creating socket.
+    let world_secret = dir.path().join("world.key");
+    write_mode(&world_secret, secret_text.as_bytes(), 0o644);
+    let ww_out = Command::new(bin)
+        .args(["--socket", sock_path.to_str().expect("utf8")])
+        .args(["--model", model_path.to_str().expect("utf8")])
+        .args(["--model-pk", pk_path.to_str().expect("utf8")])
+        .args(["--secret-file", world_secret.to_str().expect("utf8")])
+        .arg("--no-sandbox")
+        .output()
+        .expect("run world secret");
+    assert!(!ww_out.status.success());
+    assert!(!sock_path.exists());
+    assert!(!String::from_utf8_lossy(&ww_out.stderr).contains(secret_text));
+
+    // 3. Symlink secret and short secret must fail closed.
+    let sym_secret = dir.path().join("sym.key");
+    std::os::unix::fs::symlink(&secret_path, &sym_secret).expect("symlink secret");
+    let sym_out = Command::new(bin)
+        .args(["--socket", sock_path.to_str().expect("utf8")])
+        .args(["--model", model_path.to_str().expect("utf8")])
+        .args(["--model-pk", pk_path.to_str().expect("utf8")])
+        .args(["--secret-file", sym_secret.to_str().expect("utf8")])
+        .arg("--no-sandbox")
+        .output()
+        .expect("run sym secret");
+    assert!(!sym_out.status.success());
+    assert!(!sock_path.exists());
+
+    let short_secret = dir.path().join("short.key");
+    write_mode(&short_secret, b"too-short", 0o600);
+    let sh_out = Command::new(bin)
+        .args(["--socket", sock_path.to_str().expect("utf8")])
+        .args(["--model", model_path.to_str().expect("utf8")])
+        .args(["--model-pk", pk_path.to_str().expect("utf8")])
+        .args(["--secret-file", short_secret.to_str().expect("utf8")])
+        .arg("--no-sandbox")
+        .output()
+        .expect("run short secret");
+    assert!(!sh_out.status.success());
+    assert!(!sock_path.exists());
+
+    // 4. Valid startup serves heartbeat and shuts down cleanly on SIGTERM, removing socket.
+    let mut child = Command::new(bin)
+        .args(["--socket", sock_path.to_str().expect("utf8")])
+        .args(["--model", model_path.to_str().expect("utf8")])
+        .args(["--model-pk", pk_path.to_str().expect("utf8")])
+        .args(["--secret-file", secret_path.to_str().expect("utf8")])
+        .arg("--no-sandbox")
+        .spawn()
+        .expect("spawn valid sidecar");
+    wait_for_socket(&sock_path, Duration::from_secs(3));
+    let mut s = UnixStream::connect(&sock_path).expect("connect daemon");
+    s.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+    let hb = SentinelHeartbeatFrame { ts_ms: 999_888_777 };
+    s.write_all(&hb.encode()).expect("write hb");
+    let mut buf = [0u8; HEARTBEAT_FRAME_LEN];
+    s.read_exact(&mut buf).expect("read hb");
+    assert_eq!(SentinelHeartbeatFrame::decode(&buf).expect("decode hb"), hb);
+    drop(s);
+
+    let pid = child.id().to_string();
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("send SIGTERM");
+    assert!(kill_status.success());
+    let exit = child.wait().expect("wait child");
+    assert!(exit.success(), "sidecar must exit 0 on SIGTERM, got {exit:?}");
+    assert!(!sock_path.exists(), "SIGTERM must remove socket file");
+}

@@ -1382,6 +1382,8 @@ dependencies = [
  "fips204",
  "haldir-sentinel-proto",
  "landlock",
+ "rustix",
+ "signal-hook",
  "tempfile",
 ]
 
