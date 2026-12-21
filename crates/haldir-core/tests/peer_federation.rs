@@ -1,0 +1,188 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use haldir_core::{
+    ActorKey, CanaryId, ConfigError, EnforcementAction, HaldirConfig, canonicalize_peer_action,
+    derive_peer_node_id, is_peer_sync_action_permitted,
+};
+use ipnet::IpNet;
+
+#[test]
+fn peer_federation_config_defaults_and_validation() {
+    let default_cfg = HaldirConfig::default();
+    assert!(default_cfg.enforce.peer_urls.is_empty());
+    assert!(default_cfg.enforce.peer_secret_env.is_none());
+    assert_eq!(default_cfg.enforce.peer_timeout_ms, 3000);
+    assert!(default_cfg.http.peer_listen_addr.is_none());
+
+    // Valid full peer federation config.
+    let valid = HaldirConfig::from_toml(
+        r#"
+mode = "forward_auth"
+
+[http]
+listen_addr = "127.0.0.1:8080"
+admin_listen_addr = "127.0.0.1:9090"
+check_listen_addr = "127.0.0.1:9091"
+peer_listen_addr = "100.71.239.89:9092"
+
+[enforce]
+peer_urls = ["http://100.90.9.94:9092"]
+peer_secret_env = "HALDIR_PEER_SECRET"
+peer_timeout_ms = 2500
+"#,
+    )
+    .expect("valid peer config");
+    assert_eq!(valid.http.peer_listen_addr.as_deref(), Some("100.71.239.89:9092"));
+    assert_eq!(valid.enforce.peer_urls, vec!["http://100.90.9.94:9092"]);
+    assert_eq!(valid.enforce.peer_secret_env.as_deref(), Some("HALDIR_PEER_SECRET"));
+    assert_eq!(valid.enforce.peer_timeout_ms, 2500);
+
+    // Rejects peer_urls without peer_secret_env.
+    assert_eq!(
+        HaldirConfig::from_toml("[enforce]\npeer_urls = [\"http://100.90.9.94:9092\"]\n"),
+        Err(ConfigError::InvalidValue {
+            field: "enforce.peer_secret_env",
+            reason: "must be set and non-empty when connector is configured",
+        })
+    );
+
+    // Rejects peer_listen_addr without peer_secret_env (fail-closed startup).
+    assert_eq!(
+        HaldirConfig::from_toml("[http]\npeer_listen_addr = \"100.71.239.89:9092\"\n"),
+        Err(ConfigError::InvalidValue {
+            field: "enforce.peer_secret_env",
+            reason: "must be set when http.peer_listen_addr is configured",
+        })
+    );
+
+    // Rejects blank peer_urls entry, zero timeout, >32 peers, and port collision with admin_listen_addr.
+    assert!(
+        HaldirConfig::from_toml(
+            "[enforce]\npeer_urls = [\"   \"]\npeer_secret_env = \"S\"\n"
+        )
+        .is_err()
+    );
+    assert!(
+        HaldirConfig::from_toml("[enforce]\npeer_timeout_ms = 0\n").is_err()
+    );
+    assert!(
+        HaldirConfig::from_toml(
+            "[http]\nadmin_listen_addr = \"127.0.0.1:9090\"\npeer_listen_addr = \"127.0.0.1:9090\"\n[enforce]\npeer_secret_env = \"S\"\n"
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn peer_node_id_is_deterministic_16_hex_and_never_exposes_secret() {
+    let secret_a = [0xAA; 32];
+    let secret_b = [0xBB; 32];
+    let id_a = derive_peer_node_id(&secret_a);
+    let id_b = derive_peer_node_id(&secret_b);
+    assert_eq!(id_a.len(), 16);
+    assert!(id_a.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    assert_eq!(id_a, derive_peer_node_id(&secret_a));
+    assert_ne!(id_a, id_b);
+    assert_ne!(id_a, "aaaaaaaaaaaaaaaa");
+}
+
+#[test]
+fn peer_action_filter_enforces_allowlist_precedence_and_blocks_disallowed_actions() {
+    let allowlist: Vec<IpNet> = vec![
+        "10.0.0.0/8".parse().expect("v4"),
+        "2001:db8:aaaa::/48".parse().expect("v6"),
+    ];
+    let attacker_v4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
+    let allow_v4 = IpAddr::V4(Ipv4Addr::new(10, 42, 0, 1));
+    let allow_v4_mapped = IpAddr::V6(Ipv4Addr::new(10, 42, 0, 1).to_ipv6_mapped());
+
+    // Permitted non-allowlisted actions (DropIp, DropCidr, TarpitIp Ip/Session, TarpitCidr).
+    assert!(is_peer_sync_action_permitted(
+        &EnforcementAction::DropIp { ip: attacker_v4, ttl_secs: 600 },
+        &allowlist
+    ));
+    assert!(is_peer_sync_action_permitted(
+        &EnforcementAction::TarpitIp {
+            actor: ActorKey::Session { ip: attacker_v4, fingerprint: [0x12; 16] },
+            ttl_secs: 600,
+        },
+        &allowlist
+    ));
+    assert!(is_peer_sync_action_permitted(
+        &EnforcementAction::TarpitCidr {
+            cidr: "2409:40d6:10ee:1f4e::/64".parse().expect("cidr"),
+            ttl_secs: 3600,
+        },
+        &allowlist
+    ));
+
+    // Allowlisted IPv4, IPv4-mapped IPv6, and overlapping/covered IPv6 CIDRs are ALWAYS rejected.
+    assert!(!is_peer_sync_action_permitted(
+        &EnforcementAction::DropIp { ip: allow_v4, ttl_secs: 600 },
+        &allowlist
+    ));
+    assert!(!is_peer_sync_action_permitted(
+        &EnforcementAction::DropIp { ip: allow_v4_mapped, ttl_secs: 600 },
+        &allowlist
+    ));
+    assert!(!is_peer_sync_action_permitted(
+        &EnforcementAction::TarpitIp {
+            actor: ActorKey::Session { ip: allow_v4_mapped, fingerprint: [0x12; 16] },
+            ttl_secs: 600,
+        },
+        &allowlist
+    ));
+    assert!(!is_peer_sync_action_permitted(
+        &EnforcementAction::TarpitCidr {
+            cidr: "2001:db8:aaaa:1234::/64".parse().expect("sub"),
+            ttl_secs: 600,
+        },
+        &allowlist
+    ));
+    assert!(!is_peer_sync_action_permitted(
+        &EnforcementAction::DropCidr {
+            cidr: "2001:db8::/32".parse().expect("super"),
+            ttl_secs: 600,
+        },
+        &allowlist
+    ));
+
+    // Disallowed local-only actions are ALWAYS rejected.
+    for disallowed in [
+        EnforcementAction::RevokeCredential { canary_id: CanaryId([1; 8]), token_hash: [2; 32] },
+        EnforcementAction::IsolateWorkload {
+            cluster: "c".into(),
+            namespace: "n".into(),
+            pod: "p".into(),
+            pod_ip: Some(attacker_v4),
+        },
+        EnforcementAction::TarpitIp {
+            actor: ActorKey::Workload {
+                cluster: "c".into(),
+                namespace: "n".into(),
+                pod: "p".into(),
+                pod_ip: Some(attacker_v4),
+            },
+            ttl_secs: 600,
+        },
+        EnforcementAction::AuditOnly { reason: "test".into() },
+    ] {
+        assert!(!is_peer_sync_action_permitted(&disallowed, &[]));
+        assert!(canonicalize_peer_action(&disallowed, 3600).is_none());
+    }
+
+    // Canonicalization unwraps mapped IPv6, truncates CIDRs, and clamps TTL cleanly.
+    let mapped_attacker = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc633, 0x644d));
+    assert_eq!(
+        canonicalize_peer_action(&EnforcementAction::DropIp { ip: mapped_attacker, ttl_secs: 99_999 }, 3600),
+        Some(EnforcementAction::DropIp { ip: attacker_v4, ttl_secs: 3600 })
+    );
+    let untrunced: IpNet = "2409:40d6:10ee:1f4e::99/64".parse().expect("untrunced");
+    assert_eq!(
+        canonicalize_peer_action(&EnforcementAction::TarpitCidr { cidr: untrunced, ttl_secs: 0 }, 3600),
+        Some(EnforcementAction::TarpitCidr {
+            cidr: "2409:40d6:10ee:1f4e::/64".parse().expect("trunced"),
+            ttl_secs: 1,
+        })
+    );
+}

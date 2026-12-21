@@ -17,6 +17,7 @@ use crate::camouflage_probe::spawn_camouflage_probe;
 use crate::conn::{AcceptOptions, accept_loop};
 use crate::http3::{BoundHttp3, attach_alt_svc, bind_http3, serve_http3};
 use crate::inline_proxy::build_inline_router;
+use crate::peer_sync::build_peer_router;
 use crate::reload::{HttpReloadHandle, register_policy_canaries};
 use crate::standalone::build_standalone_router;
 use crate::state::{
@@ -38,10 +39,12 @@ pub struct HaldirHttpServer {
     main_listener: StdTcpListener,
     admin_listener: StdTcpListener,
     check_listener: Option<StdTcpListener>,
+    peer_listener: Option<StdTcpListener>,
     http3_bound: Option<BoundHttp3>,
     local_addr: SocketAddr,
     admin_addr: SocketAddr,
     check_addr: Option<SocketAddr>,
+    peer_addr: Option<SocketAddr>,
     proxy_v2_read_timeout: Duration,
     tls_handshake_timeout: Duration,
     header_read_timeout: Duration,
@@ -89,19 +92,23 @@ impl HaldirHttpServer {
         let admin_listener = bind_std_listener(&cfg.policy.http.admin_listen_addr)?;
         let local_addr = main_listener.local_addr()?;
         let admin_addr = admin_listener.local_addr()?;
-        let (check_listener, check_addr) = match cfg.policy.http.check_listen_addr.as_deref() {
-            Some(addr) => {
-                let listener = bind_std_listener(addr.trim())?;
-                let bound = listener.local_addr()?;
-                if bound == local_addr || bound == admin_addr {
-                    return Err(HttpError::InvalidConfig(
-                        "http.check_listen_addr must differ from listen_addr and admin_listen_addr".to_owned(),
-                    ));
-                }
-                (Some(listener), Some(bound))
-            }
-            None => (None, None),
-        };
+        let (check_listener, check_addr) = bind_optional_listener(
+            cfg.policy.http.check_listen_addr.as_deref(),
+            &[local_addr, admin_addr],
+            "http.check_listen_addr must differ from listen_addr and admin_listen_addr",
+        )?;
+        let mut peer_conflicts = vec![local_addr, admin_addr];
+        if let Some(c) = check_addr { peer_conflicts.push(c); }
+        let (peer_listener, peer_addr) = bind_optional_listener(
+            cfg.policy.http.peer_listen_addr.as_deref(),
+            &peer_conflicts,
+            "http.peer_listen_addr must differ from listen_addr, admin_listen_addr, and check_listen_addr",
+        )?;
+        if peer_listener.is_some() && cfg.peer_secret.is_none() {
+            return Err(HttpError::InvalidConfig(
+                "http.peer_listen_addr requires a configured peer sync secret".to_owned(),
+            ));
+        }
         let http3_bound = match quic_cfg {
             Some(q_cfg) => {
                 let h3_addr = cfg.policy.http.http3_listen_addr.as_deref()
@@ -133,6 +140,7 @@ impl HaldirHttpServer {
         let config_snapshot = HttpConfigSnapshot {
             policy: Arc::clone(&startup_policy), canary_engine,
             cached_web_bait: Arc::new(cached_web_bait), ingest_secret: Arc::new(deps.ingest_secret),
+            peer_secret: Arc::new(cfg.peer_secret),
         };
         let state = HttpState {
             inline_permits: Arc::new(Semaphore::new(startup_policy.http.inline_proxy_permits)),
@@ -156,39 +164,19 @@ impl HaldirHttpServer {
             waf_not_found_probe_guard: Arc::new(Mutex::new(ScriptProbeGuard::new())),
         };
         Ok(Self {
-            state, startup_policy, startup_tarpit, main_listener, admin_listener, check_listener, http3_bound,
-            local_addr, admin_addr, check_addr, proxy_v2_read_timeout: cfg.proxy_v2_read_timeout,
+            state, startup_policy, startup_tarpit, main_listener, admin_listener, check_listener, peer_listener, http3_bound,
+            local_addr, admin_addr, check_addr, peer_addr, proxy_v2_read_timeout: cfg.proxy_v2_read_timeout,
             tls_handshake_timeout: cfg.tls_handshake_timeout.max(Duration::from_millis(1)),
             header_read_timeout: cfg.header_read_timeout.max(Duration::from_millis(1)), max_connections,
         })
     }
 
-    /// Returns the bound address of the primary HTTP/MCP/inline-proxy listener.
-    pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
-    }
-
-    /// Returns the bound address of the internal control-plane admin listener
-    /// (`/metrics`, `/_haldir/ingest/canary-trip`, and `/_haldir/check` only when
-    /// `http.check_listen_addr` is unset).
-    pub fn admin_addr(&self) -> SocketAddr {
-        self.admin_addr
-    }
-
-    /// Returns the bound address of the isolated data-plane `/_haldir/check` listener, if enabled.
-    pub fn check_addr(&self) -> Option<SocketAddr> {
-        self.check_addr
-    }
-
-    /// Returns the bound UDP address of the HTTP/3 (QUIC) listener, if enabled.
-    pub fn http3_addr(&self) -> Option<SocketAddr> {
-        self.http3_bound.as_ref().map(|b| b.local_addr)
-    }
-
-    /// Returns a lock-free [`HttpReloadHandle`] for zero-downtime hot-reload of live HTTP state.
-    pub fn reload_handle(&self) -> HttpReloadHandle {
-        HttpReloadHandle::from_state(&self.state)
-    }
+    pub fn local_addr(&self) -> SocketAddr { self.local_addr }
+    pub fn admin_addr(&self) -> SocketAddr { self.admin_addr }
+    pub fn check_addr(&self) -> Option<SocketAddr> { self.check_addr }
+    pub fn peer_addr(&self) -> Option<SocketAddr> { self.peer_addr }
+    pub fn http3_addr(&self) -> Option<SocketAddr> { self.http3_bound.as_ref().map(|b| b.local_addr) }
+    pub fn reload_handle(&self) -> HttpReloadHandle { HttpReloadHandle::from_state(&self.state) }
 
     #[doc(hidden)]
     pub fn control_admin_router(&self) -> axum::Router {
@@ -198,29 +186,19 @@ impl HaldirHttpServer {
     /// Serves all configured listeners concurrently until `shutdown_rx` transitions to `true`.
     pub async fn serve(self, shutdown_rx: watch::Receiver<bool>) -> Result<(), HttpError> {
         spawn_camouflage_probe(
-            self.state.http_client.clone(),
-            self.startup_policy,
-            self.state.node_secret,
-            Arc::clone(&self.state.tarpit),
-            self.startup_tarpit,
+            self.state.http_client.clone(), self.startup_policy, self.state.node_secret,
+            Arc::clone(&self.state.tarpit), self.startup_tarpit,
         );
         let main_listener = TcpListener::from_std(self.main_listener)?;
         let admin_listener = TcpListener::from_std(self.admin_listener)?;
 
         let (mode, proxy_v2_enabled, max_connections_per_ip, enable_http2) = {
-            let policy = self.state.policy();
-            (
-                policy.mode,
-                policy.http.proxy_protocol_v2,
-                policy.http.max_connections_per_ip,
-                policy.http.enable_http2,
-            )
+            let p = self.state.policy();
+            (p.mode, p.http.proxy_protocol_v2, p.http.max_connections_per_ip, p.http.enable_http2)
         };
         let base_main_router = match mode {
             DeploymentMode::Inline => build_inline_router(self.state.clone()),
-            DeploymentMode::Standalone | DeploymentMode::ForwardAuth => {
-                build_standalone_router(self.state.clone())
-            }
+            DeploymentMode::Standalone | DeploymentMode::ForwardAuth => build_standalone_router(self.state.clone()),
         };
         let main_router = match self.http3_bound.as_ref() {
             Some(bound) => attach_alt_svc(base_main_router.clone(), bound.local_addr.port()),
@@ -247,30 +225,49 @@ impl HaldirHttpServer {
                 None => Ok(()),
             }
         };
-
-        if let Some(std_check_listener) = self.check_listener {
-            let check_listener = TcpListener::from_std(std_check_listener)?;
-            let admin_router = build_control_admin_router(self.state.clone());
-            let check_router = build_check_router(self.state.clone());
-            let (sm, sa, sc) = (self.state.clone(), self.state.clone(), self.state.clone());
-            tokio::try_join!(
-                accept_loop(main_listener, main_router, sm, tls_slot, main_opts, shutdown_rx.clone()),
-                accept_loop(admin_listener, admin_router, sa, None, internal_opts, shutdown_rx.clone()),
-                accept_loop(check_listener, check_router, sc, None, internal_opts, shutdown_rx.clone()),
-                h3_fut,
-            )?;
+        let peer_fut = async {
+            match self.peer_listener {
+                Some(std_peer) => {
+                    let l = TcpListener::from_std(std_peer)?;
+                    accept_loop(l, build_peer_router(self.state.clone()), self.state.clone(), None, internal_opts, shutdown_rx.clone()).await
+                }
+                None => Ok(()),
+            }
+        };
+        let admin_router = if self.check_listener.is_some() {
+            build_control_admin_router(self.state.clone())
         } else {
-            let admin_router = build_admin_router(self.state.clone());
-            let (sm, sa) = (self.state.clone(), self.state.clone());
-            tokio::try_join!(
-                accept_loop(main_listener, main_router, sm, tls_slot, main_opts, shutdown_rx.clone()),
-                accept_loop(admin_listener, admin_router, sa, None, internal_opts, shutdown_rx.clone()),
-                h3_fut,
-            )?;
-        }
-
+            build_admin_router(self.state.clone())
+        };
+        let check_fut = async {
+            match self.check_listener {
+                Some(std_check) => {
+                    let l = TcpListener::from_std(std_check)?;
+                    accept_loop(l, build_check_router(self.state.clone()), self.state.clone(), None, internal_opts, shutdown_rx.clone()).await
+                }
+                None => Ok(()),
+            }
+        };
+        let (sm, sa) = (self.state.clone(), self.state.clone());
+        tokio::try_join!(
+            accept_loop(main_listener, main_router, sm, tls_slot, main_opts, shutdown_rx.clone()),
+            accept_loop(admin_listener, admin_router, sa, None, internal_opts, shutdown_rx.clone()),
+            check_fut, peer_fut, h3_fut,
+        )?;
         Ok(())
     }
+}
+
+fn bind_optional_listener(
+    raw: Option<&str>, conflicts: &[SocketAddr], conflict_msg: &str,
+) -> Result<(Option<StdTcpListener>, Option<SocketAddr>), HttpError> {
+    let Some(addr) = raw else { return Ok((None, None)); };
+    let listener = bind_std_listener(addr.trim())?;
+    let bound = listener.local_addr()?;
+    if conflicts.contains(&bound) {
+        return Err(HttpError::InvalidConfig(conflict_msg.to_owned()));
+    }
+    Ok((Some(listener), Some(bound)))
 }
 
 fn bind_std_listener(addr: &str) -> Result<StdTcpListener, HttpError> {

@@ -2,6 +2,14 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Verified `v0.2.18` Peer-to-Peer Threat Federation ("Herd Immunity")
+
+- **Isolated Peer Listener & Outbound Mesh Sink (`haldir-core`, `haldir-enforce`, `haldir-http`, `haldir-cli`)**:
+  - Added optional `http.peer_listen_addr` (serves ONLY `POST /_haldir/ingest/peer-sync` + `GET /healthz`, returning `404` on `/metrics`, `/_haldir/admin/*`, and `/_haldir/check`), `enforce.{peer_urls, peer_secret_env, peer_timeout_ms}`, strict timestamp-bound `v2` HMAC-SHA256 (`X-Haldir-Timestamp` ±300s, zero legacy fallback), and fail-closed `HALDIR_PEER_SECRET` / `HALDIR_PEER_SECRET_FILE` secret loading.
+- **Loop-Free Durable Sync, Safety Invariants & 18th Kani Proof (`haldir-core`, `haldir-storage`, `haldir-cli`)**:
+  - Persisted received peer bans directly into SQLite WAL (`op_record_peer_sync_durable`) as `status = 'delivered'` (`trip_id = NULL`, zero schema migration), guaranteeing zero gossip ping-pong loops while surviving restarts and supporting `haldir unban`.
+  - Enforced receiver-local `allowlist_cidrs` precedence (`InvAllowlistProtected`), self-originated `origin_node_id` drop, disallowed node-local action rejection, `shadow_mode` parity, live `SIGHUP` `peer_secret` + `allowlist_cidrs` reload, `haldir doctor` `peers=` + `peer_bind` wildcard warning, Prometheus/TUI counters (`enforcer_peer_ok`, `peer_sync_applied`), the **18th Kani CBMC proof** (`verify_peer_sync_allowlist_and_action_safety`), and full 2-node Zero-Mock E2E coverage (`crates/haldir-cli/tests/peer_federation_e2e.rs`).
+
 ## Verified `v0.2.17` Zero-Dictionary Structural Webshell & Probe Traps
 
 - **Layer 1 — Zero-Allocation Structural Webshell & Leak Grammar (`crates/haldir-core/src/exploit_traps/structural.rs`)**:

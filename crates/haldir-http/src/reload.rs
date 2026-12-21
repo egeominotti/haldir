@@ -75,8 +75,20 @@ impl HttpReloadHandle {
     pub fn apply(
         &self,
         new_policy: HaldirConfig,
+        canary_engine: CanaryEngine,
+        ingest_secret: Option<Vec<u8>>,
+    ) -> Result<ReloadDiff, HttpError> {
+        let existing_peer = (*self.config.load().peer_secret).clone();
+        self.apply_with_peer_secret(new_policy, canary_engine, ingest_secret, existing_peer)
+    }
+
+    /// Atomically swaps live policy, canary engine, tarpit, ingest secret, and peer-sync secret.
+    pub fn apply_with_peer_secret(
+        &self,
+        new_policy: HaldirConfig,
         mut canary_engine: CanaryEngine,
         ingest_secret: Option<Vec<u8>>,
+        peer_secret: Option<Vec<u8>>,
     ) -> Result<ReloadDiff, HttpError> {
         new_policy
             .validate()
@@ -114,6 +126,7 @@ impl HttpReloadHandle {
             canary_engine: Arc::new(canary_engine),
             cached_web_bait: Arc::new(new_web_bait),
             ingest_secret: Arc::new(ingest_secret),
+            peer_secret: Arc::new(peer_secret),
         });
 
         // Strictly serialize concurrent callers of `apply` so diff computation and atomic
@@ -183,6 +196,9 @@ fn compute_reload_diff(prev: &HaldirConfig, next: &HaldirConfig) -> ReloadDiff {
     }
     if prev.http.check_listen_addr != next.http.check_listen_addr {
         restart_required.push("http.check_listen_addr");
+    }
+    if prev.http.peer_listen_addr != next.http.peer_listen_addr {
+        restart_required.push("http.peer_listen_addr");
     }
     if prev.http.upstream_url != next.http.upstream_url {
         restart_required.push("http.upstream_url");

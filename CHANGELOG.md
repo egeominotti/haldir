@@ -5,6 +5,18 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.18] - 2026-12-21
+
+### Added
+
+- **Peer-to-Peer Threat Federation / "Herd Immunity" (`haldir-core`, `haldir-storage`, `haldir-enforce`, `haldir-http`, `haldir-cli`)**:
+  - **Isolated Peer Sync Listener (`http.peer_listen_addr`) & Outbound Mesh Sink (`enforce.peer_urls`, `enforce.peer_secret_env`, `enforce.peer_timeout_ms`)**: propagates confirmed `DropIp`, `TarpitIp` (both IP-level and node-independent NAT-safe `Session` fingerprints), `DropCidr`, and IPv6 `/64` `TarpitCidr` bans in real time across Haldir nodes over private/Tailscale WireGuard meshes without exposing `/metrics`, `/_haldir/admin/*`, or `/_haldir/check` on the peer port (`404`).
+  - **Strict `v2` HMAC Replay-Protected Auth & Fail-Closed Secrets**: every `POST /_haldir/ingest/peer-sync` request requires `application/json`, `<= 16 KiB` body, mandatory `X-Haldir-Timestamp` (±300s window), and timestamp-bound `v2` HMAC-SHA256 (`HALDIR_PEER_SECRET` / `HALDIR_PEER_SECRET_FILE`, zero legacy body-only fallback, zero secrets in TOML/logs).
+  - **100% Loop-Free Persistence & Per-Node Safety Invariants**:
+    - Received peer bans persist atomically into SQLite WAL (`op_record_peer_sync_durable`) directly as `status = 'delivered'` with `trip_id = NULL` — **zero schema migration**, **zero gossip ping-pong loops** (`OutboxWorker` only claims `pending`), full survival across restarts/reboots, and full `haldir unban` support.
+    - Enforces receiver-local `allowlist_cidrs` (`InvAllowlistProtected`), rejects self-originated `origin_node_id`, rejects node-local actions (`RevokeCredential`/`IsolateWorkload`/`AuditOnly`), respects `shadow_mode = true`, and adds the **18th Kani CBMC proof** (`verify_peer_sync_allowlist_and_action_safety`).
+    - Wired live `SIGHUP` `peer_secret` & `allowlist_cidrs` updates, `haldir doctor` `peers=` + `peer_bind` wildcard (`0.0.0.0:`/`[::]:`) warning, and Prometheus/TUI counters (`haldir_enforcer_deliveries_total{enforcer="peer_sync",status="ok"}` and `haldir_peer_sync_received_total{status}`).
+
 ## [0.2.17] - 2026-12-21
 
 ### Added

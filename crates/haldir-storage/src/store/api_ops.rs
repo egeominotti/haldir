@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 
-use haldir_core::{EnforcementCommand, RegisteredCanary};
+use haldir_core::{AuditRecord, EnforcementCommand, RegisteredCanary};
 use ipnet::IpNet;
 
 use super::{DeadLetterRow, SqliteStore, StorageError, StoreMsg};
@@ -144,6 +144,30 @@ impl SqliteStore {
     /// Async counterpart to [`SqliteStore::load_runtime_counters`].
     pub async fn load_runtime_counters_async(&self) -> Result<Vec<(String, u64)>, StorageError> {
         self.call_async(|reply| StoreMsg::LoadRuntimeCounters { reply }).await
+    }
+
+    /// Persists a peer-federated enforcement command directly as `delivered` (zero gossip loop)
+    /// alongside its audit record inside a single SQLite WAL transaction.
+    pub fn record_peer_sync_durable(
+        &self,
+        cmd: &EnforcementCommand,
+        audit: &AuditRecord,
+    ) -> Result<(), StorageError> {
+        let cmd = Box::new(cmd.clone());
+        let audit = Box::new(audit.clone());
+        self.call_sync(|reply| StoreMsg::RecordPeerSyncDurable { cmd, audit, reply })
+    }
+
+    /// Async counterpart to [`SqliteStore::record_peer_sync_durable`].
+    pub async fn record_peer_sync_durable_async(
+        &self,
+        cmd: &EnforcementCommand,
+        audit: &AuditRecord,
+    ) -> Result<(), StorageError> {
+        let cmd = Box::new(cmd.clone());
+        let audit = Box::new(audit.clone());
+        self.call_async(|reply| StoreMsg::RecordPeerSyncDurable { cmd, audit, reply })
+            .await
     }
 
     /// Persists monotonic runtime Prometheus counters into SQLite WAL (bounded to 512 keys).

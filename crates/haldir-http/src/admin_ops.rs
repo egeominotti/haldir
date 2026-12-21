@@ -17,6 +17,7 @@ use tracing::warn;
 use crate::admin_guard::{has_json_content_type, verify_admin_read_auth, verify_signed_post_hmac};
 use crate::http_guards::{body_read_error_response, read_bounded_body};
 use crate::ingest::handle_ingest_canary_trip;
+use crate::peer_sync::handle_ingest_peer_sync;
 use crate::persist::now_unix_ms;
 use crate::state::{HttpState, PeerInfo};
 use crate::waf_bridge::handle_waf_alert;
@@ -37,6 +38,7 @@ pub(crate) fn mount_control_admin_routes(router: Router<HttpState>) -> Router<Ht
     router
         .route("/_haldir/ingest/canary-trip", post(handle_ingest_canary_trip))
         .route("/_haldir/ingest/waf-alert", post(handle_waf_alert))
+        .route("/_haldir/ingest/peer-sync", post(handle_ingest_peer_sync))
         .route("/_haldir/admin/bans", get(handle_admin_bans))
         .route("/_haldir/admin/unban", post(handle_admin_unban))
         .route("/_haldir/admin/bait-snippet", get(handle_admin_bait_snippet))

@@ -192,5 +192,16 @@
       "cargo metadata --manifest-path fuzz/Cargo.toml --no-deps"
     ],
     "passes": true
+  },
+  {
+    "id": "peer-to-peer-federation-018",
+    "category": "mesh-federation",
+    "description": "Peer-to-Peer Threat Federation ('Herd Immunity') across Haldir nodes: isolated http.peer_listen_addr + enforce.{peer_urls,peer_secret_env,peer_timeout_ms}, strict timestamp-bound v2 HMAC POST /_haldir/ingest/peer-sync, loop-free status='delivered' SQLite WAL durability (survives restarts + haldir unban), receiver allowlist_cidrs precedence (18th Kani CBMC proof), shadow_mode parity, live SIGHUP peer_secret/allowlist reload, haldir doctor peer_bind wildcard warning, and Zero-Mock 2-node E2E suite.",
+    "verification": [
+      "./scripts/verify-all.sh",
+      "cargo test -p haldir-core --test peer_federation --locked",
+      "cargo test -p haldir-cli --test peer_federation_e2e --test update_doctor_status_real --test top_and_profiles --locked"
+    ],
+    "passes": true
   }
 ]

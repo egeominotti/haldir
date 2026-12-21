@@ -184,6 +184,26 @@ pub(crate) fn verify_signed_post_hmac(
     Ok(())
 }
 
+/// Verifies mandatory timestamp-bound `v2` HMAC-SHA256 authentication (no legacy fallback).
+pub(crate) fn verify_strict_v2_hmac(
+    secret: &[u8],
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Result<(), Response> {
+    let Some(ts_str) = extract_optional_timestamp(headers)? else {
+        metrics::counter!("haldir_ingest_auth_failed_total").increment(1);
+        return Err((StatusCode::UNAUTHORIZED, "missing request timestamp").into_response());
+    };
+    let sig = single_signature_header(headers)?;
+    if !verify_v2_hmac(secret, ts_str, method, path, body, sig) {
+        metrics::counter!("haldir_ingest_auth_failed_total").increment(1);
+        return Err((StatusCode::UNAUTHORIZED, "invalid webhook signature").into_response());
+    }
+    Ok(())
+}
+
 /// Verifies mandatory HMAC-SHA256 webhook signature (timestamp-bound `v2` when
 /// `X-Haldir-Timestamp` is present; legacy body-only fallback when omitted).
 pub(crate) fn verify_required_ingest_hmac(

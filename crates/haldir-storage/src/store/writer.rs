@@ -18,6 +18,7 @@ use super::ops_outbox::{
     op_ack_outbox, op_claim_pending_outbox, op_list_active_delivered_enforcements,
     op_nack_outbox, op_record_trip_atomic,
 };
+use super::ops_peer::op_record_peer_sync_durable;
 use super::{StorageError, StoreMsg};
 
 pub(super) fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<StoreMsg>) {
@@ -34,6 +35,9 @@ pub(super) fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<StoreMsg>) {
                 audit,
                 reply,
             } => reply.send(op_record_trip_atomic(&mut conn, &trip, &cmds, &audit)),
+            StoreMsg::RecordPeerSyncDurable { cmd, audit, reply } => {
+                reply.send(op_record_peer_sync_durable(&mut conn, &cmd, &audit))
+            }
             StoreMsg::ClaimPendingOutbox {
                 now_ms,
                 limit,

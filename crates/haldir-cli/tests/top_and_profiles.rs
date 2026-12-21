@@ -621,6 +621,15 @@ haldir_waf_bridge_alerts_total{source=\"custom_waf\",action=\"audit_only\"} 1
     assert_eq!(parsed.waf_other, 3);
     assert_eq!(parsed.waf_action_tarpit, 7);
     assert_eq!(parsed.waf_action_drop, 7);
+
+    let peer_sample = "\
+haldir_enforcer_deliveries_total{enforcer=\"peer_sync\",status=\"ok\"} 11
+haldir_peer_sync_received_total{status=\"applied\"} 7
+haldir_peer_sync_received_total{status=\"skipped_allowlisted\"} 2
+";
+    let peer_parsed = parse_prometheus_metrics(peer_sample);
+    assert_eq!(peer_parsed.enforcer_peer_ok, 11);
+    assert_eq!(peer_parsed.peer_sync_applied, 7);
 }
 
 #[test]

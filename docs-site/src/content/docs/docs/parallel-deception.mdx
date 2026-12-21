@@ -12,7 +12,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 ## Zero-Fingerprint Stealth Architecture
 
-Automated honeypot detectors (such as HoneypotBuster, Shodan fingerprint probes, and AI agent pre-flight checks) look for static custom headers, fixed trap URLs, repeated tokens, and accept-all SSH logins. Haldir `v0.2.17` eliminates cross-deployment wire tells across every HTTP and SSH surface.
+Automated honeypot detectors (such as HoneypotBuster, Shodan fingerprint probes, and AI agent pre-flight checks) look for static custom headers, fixed trap URLs, repeated tokens, and accept-all SSH logins. Haldir `v0.2.18` eliminates cross-deployment wire tells across every HTTP and SSH surface.
 
 | Surface | Zero-Fingerprint Mechanism | Config / Code Guarantee |
 | --- | --- | --- |
@@ -140,4 +140,4 @@ On Linux (`>= 5.13`), `haldir run` applies pure-Rust **Landlock `ABI::V5`** file
 
 - **Lock-free reads (`ArcSwap`):** hot-path checks load `ArcSwap<BanSnapshot>` (`BanTable`) and `ArcSwap<HttpConfigSnapshot>` with zero lock contention; `BanTable::apply_batch` publishes startup rehydration in `O(N)` with a single pointer swap (`126.1 µs` for 2,000 bans).
 - **Strict acyclic lock hierarchy:** all state mutations obey **`actors -> BanTable::write_mu`** (never reversed), zero `std::sync::MutexGuard` is ever held across `.await`, and every mutex recovers safely from poison.
-- **Formal + Harness Engineering gates:** TLA+ (`everystate`: `HaldirSafety.tla`, `HaldirRouter.tla`, `HaldirSafetyTrace.tla`), 16 `#[kani::proof]` CBMC harnesses, `loom` deterministic concurrency proofs, Zero-Mock `haldir-sim` DST, reproducible 14-domain Proxmox KVM E2E torture suite (`scripts/e2e-proxmox.sh`), and mechanically enforced invariants (`./scripts/check-agent-invariants.sh`, `./scripts/init.sh`, `AGENTS.md`, `ARCHITECTURE.md`, `feature_list.json`). See [Benchmarks & Proofs](../benchmarks/) for the full verification matrix.
+- **Formal + Harness Engineering gates:** TLA+ (`everystate`: `HaldirSafety.tla`, `HaldirRouter.tla`, `HaldirSafetyTrace.tla`), 18 `#[kani::proof]` CBMC harnesses, `loom` deterministic concurrency proofs, Zero-Mock `haldir-sim` DST, reproducible 14-domain Proxmox KVM E2E torture suite (`scripts/e2e-proxmox.sh`), and mechanically enforced invariants (`./scripts/check-agent-invariants.sh`, `./scripts/init.sh`, `AGENTS.md`, `ARCHITECTURE.md`, `feature_list.json`). See [Benchmarks & Proofs](../benchmarks/) for the full verification matrix.

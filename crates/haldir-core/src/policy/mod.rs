@@ -8,6 +8,7 @@ use crate::actor::canonical_ip;
 
 mod decoy;
 mod detection;
+mod enforce;
 mod observability;
 mod runtime;
 mod ssh_storage;
@@ -16,8 +17,9 @@ mod waf;
 
 pub use decoy::DecoyServicesConfig;
 pub use detection::{CanaryConfig, ClassifierConfig, TetragonConfig};
+pub use enforce::{EnforceConfig, MAX_PEER_URLS};
 pub use observability::ObservabilityConfig;
-pub use runtime::{EnforceConfig, LlmConfig, RouterConfig};
+pub use runtime::{LlmConfig, RouterConfig};
 pub use ssh_storage::{SshConfig, StorageConfig};
 pub use surfaces::HttpConfig;
 pub use waf::{
@@ -273,6 +275,12 @@ impl HaldirConfig {
         self.observability.validate()?;
         self.waf.validate()?;
         self.decoy_services.validate()?;
+        if self.http.peer_listen_addr.is_some() && self.enforce.peer_secret_env.is_none() {
+            return Err(ConfigError::InvalidValue {
+                field: "enforce.peer_secret_env",
+                reason: "must be set when http.peer_listen_addr is configured",
+            });
+        }
         Ok(())
     }
 }

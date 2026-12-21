@@ -24,6 +24,7 @@ pub struct LoadedSecrets {
     pub(crate) node_secret: [u8; 32],
     pub(crate) ingest_secret: Option<Vec<u8>>,
     pub(crate) webhook_secret: Option<Vec<u8>>,
+    pub(crate) peer_secret: Option<Vec<u8>>,
     pub(crate) ml_dsa_keypair: Option<Arc<PqSigningKeyPair>>,
 }
 
@@ -34,6 +35,7 @@ impl fmt::Debug for LoadedSecrets {
             .field("node_secret", &"<redacted>")
             .field("ingest_secret", &self.ingest_secret.as_ref().map(|_| "<redacted>"))
             .field("webhook_secret", &self.webhook_secret.as_ref().map(|_| "<redacted>"))
+            .field("peer_secret", &self.peer_secret.as_ref().map(|_| "<redacted>"))
             .field("ml_dsa_keypair", &self.ml_dsa_keypair)
             .finish()
     }
@@ -42,19 +44,16 @@ impl fmt::Debug for LoadedSecrets {
 impl LoadedSecrets {
     /// Constructs a [`LoadedSecrets`] bundle directly from caller-supplied key material.
     pub fn from_parts(
-        keyring: KeyRing,
-        node_secret: [u8; 32],
-        ingest_secret: Option<Vec<u8>>,
-        webhook_secret: Option<Vec<u8>>,
-        ml_dsa_keypair: Option<Arc<PqSigningKeyPair>>,
+        keyring: KeyRing, node_secret: [u8; 32], ingest_secret: Option<Vec<u8>>,
+        webhook_secret: Option<Vec<u8>>, ml_dsa_keypair: Option<Arc<PqSigningKeyPair>>,
     ) -> Self {
-        Self {
-            keyring,
-            node_secret,
-            ingest_secret,
-            webhook_secret,
-            ml_dsa_keypair,
-        }
+        Self { keyring, node_secret, ingest_secret, webhook_secret, peer_secret: None, ml_dsa_keypair }
+    }
+
+    /// Attaches the shared HMAC-v2 secret authenticating peer-to-peer threat federation.
+    pub fn with_peer_secret(mut self, peer_secret: Option<Vec<u8>>) -> Self {
+        self.peer_secret = peer_secret;
+        self
     }
 }
 
@@ -108,23 +107,23 @@ pub fn load_secrets_for_config(cfg: &HaldirConfig) -> Result<LoadedSecrets, CliE
         Some(var_name) => read_env_or_file(var_name)?.map(|s| s.into_bytes()),
         None => None,
     };
-
+    let peer_secret = match cfg.enforce.peer_secret_env.as_deref() {
+        Some(var_name) => read_env_or_file(var_name)?.map(|s| s.into_bytes()),
+        None => None,
+    };
     if cfg.enforce.webhook_url.is_some() && webhook_secret.is_none() {
         return Err(CliError::Secret(
-            "enforce.webhook_url is configured without a readable enforce.webhook_secret_env (or *_FILE)"
-                .to_owned(),
+            "enforce.webhook_url is configured without a readable enforce.webhook_secret_env (or *_FILE)".to_owned(),
         ));
     }
-
+    if (!cfg.enforce.peer_urls.is_empty() || cfg.http.peer_listen_addr.is_some()) && peer_secret.is_none() {
+        return Err(CliError::Secret(
+            "peer federation is configured without a readable enforce.peer_secret_env (or *_FILE)".to_owned(),
+        ));
+    }
     let ml_dsa_keypair = load_ml_dsa_keypair(&data_dir)?;
-
-    Ok(LoadedSecrets::from_parts(
-        keyring,
-        node_secret,
-        ingest_secret,
-        webhook_secret,
-        ml_dsa_keypair,
-    ))
+    Ok(LoadedSecrets::from_parts(keyring, node_secret, ingest_secret, webhook_secret, ml_dsa_keypair)
+        .with_peer_secret(peer_secret))
 }
 
 pub(crate) fn sqlite_data_dir(sqlite_path: &str) -> PathBuf {

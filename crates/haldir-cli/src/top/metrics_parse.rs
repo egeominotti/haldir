@@ -133,9 +133,16 @@ pub fn parse_prometheus_metrics(text: &str) -> MetricsSnapshot {
                         add(&mut s.enforcer_crowdsec_ok);
                     } else if enforcer.contains("alert") || enforcer.contains("webhook") {
                         add(&mut s.enforcer_alert_ok);
+                    } else if enforcer.contains("peer") {
+                        add(&mut s.enforcer_peer_ok);
                     }
                 } else {
                     add(&mut s.enforcer_err);
+                }
+            }
+            "haldir_peer_sync_received_total" => {
+                if extract_label(labels, "status") == Some("applied") {
+                    add(&mut s.peer_sync_applied);
                 }
             }
             "haldir_outbox_dead_letter_total" => add(&mut s.outbox_dead_letter_metric),

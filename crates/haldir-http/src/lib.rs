@@ -20,6 +20,7 @@ pub mod listener;
 mod llm_tarpit;
 pub mod mcp;
 mod mcp_rpc;
+mod peer_sync;
 mod persist;
 mod proxy_headers;
 mod proxy_io;

@@ -77,13 +77,25 @@ pub async fn run_doctor(explicit_config: Option<&Path>) -> Result<DoctorReport, 
         {
             Ok(cfg) => {
                 let detail = format!(
-                    "valid ({}) mode={} shadow={} h2={} h3={} ws={} waf={} dlp={} ssh={} decoys={} xdp_ifaces={}",
+                    "valid ({}) mode={} shadow={} h2={} h3={} ws={} waf={} dlp={} ssh={} decoys={} xdp_ifaces={} peers={}",
                     path.display(), cfg.mode.as_str(), cfg.shadow_mode,
                     cfg.http.enable_http2, cfg.http.enable_http3, cfg.http.enable_websocket,
                     cfg.waf.enabled, cfg.waf.response_dlp_enabled, cfg.ssh.enabled,
                     cfg.decoy_services.enabled, cfg.enforce.resolved_ebpf_interfaces().len(),
+                    cfg.enforce.peer_urls.len(),
                 );
                 checks.push(DoctorCheck { name: "config", status: "ok", detail });
+                if let Some(peer_addr) = cfg.http.peer_listen_addr.as_deref()
+                    && (peer_addr.trim().starts_with("0.0.0.0:") || peer_addr.trim().starts_with("[::]:"))
+                {
+                    checks.push(DoctorCheck {
+                        name: "peer_bind",
+                        status: "warn",
+                        detail: format!(
+                            "http.peer_listen_addr (`{peer_addr}`) binds all interfaces; bind strictly to a private/Tailscale IP"
+                        ),
+                    });
+                }
                 Some((path.clone(), cfg))
             }
             Err(err) => {

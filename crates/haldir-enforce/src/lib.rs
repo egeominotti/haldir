@@ -28,7 +28,8 @@ pub use firewall::FirewallCommandEnforcer;
 pub use pq_sign::{ML_DSA_65_CONTEXT, PqSigningKeyPair, verify_ml_dsa_65};
 pub use sinks::{
     AlertFormat, AlertSinkEnforcer, CloudflareListEnforcer, CrowdSecLapiEnforcer,
-    DEFAULT_CLOUDFLARE_API_BASE_URL,
+    DEFAULT_CLOUDFLARE_API_BASE_URL, HEADER_TIMESTAMP, PEER_SYNC_PATH, PEER_SYNC_VERSION,
+    PeerSyncEnforcer, PeerSyncEnvelope, compute_v2_hmac_header,
 };
 pub use webhook::{
     HEADER_IDEMPOTENCY_KEY, HEADER_SIGNATURE_256, HEADER_SIGNATURE_ML_DSA_65, WebhookEnforcer,

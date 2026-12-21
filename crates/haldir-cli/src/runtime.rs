@@ -58,6 +58,7 @@ pub struct HaldirRuntime {
     http3_addr: Option<SocketAddr>,
     admin_addr: Option<SocketAddr>,
     check_addr: Option<SocketAddr>,
+    peer_addr: Option<SocketAddr>,
     ssh_addr: Option<SocketAddr>,
     decoy_addrs: DecoyBoundAddrs,
     pub(crate) store: SqliteStore,
@@ -160,7 +161,10 @@ impl HaldirRuntime {
                 ingest_secret: secrets.ingest_secret.clone(), node_secret: secrets.node_secret,
                 metrics_renderer,
             };
-            Some(HaldirHttpServer::bind(HttpServerConfig::new(cfg.clone()), deps)?)
+            Some(HaldirHttpServer::bind(
+                HttpServerConfig::new(cfg.clone()).with_peer_secret(secrets.peer_secret.clone()),
+                deps,
+            )?)
         } else { None };
 
         let ssh_server = if cfg.ssh.enabled {
@@ -179,6 +183,7 @@ impl HaldirRuntime {
         let http3_addr = http_server.as_ref().and_then(HaldirHttpServer::http3_addr);
         let admin_addr = http_server.as_ref().map(HaldirHttpServer::admin_addr);
         let check_addr = http_server.as_ref().and_then(HaldirHttpServer::check_addr);
+        let peer_addr = http_server.as_ref().and_then(HaldirHttpServer::peer_addr);
         let http_reload = http_server.as_ref().map(HaldirHttpServer::reload_handle);
         let ssh_addr = ssh_server.as_ref().map(HaldirSshServer::local_addr);
         let ssh_reload = ssh_server.as_ref().map(HaldirSshServer::reload_handle);
@@ -211,6 +216,7 @@ impl HaldirRuntime {
             http3_addr = http3_addr.map(tracing::field::display),
             admin_addr = admin_addr.map(tracing::field::display),
             check_addr = check_addr.map(tracing::field::display),
+            peer_addr = peer_addr.map(tracing::field::display),
             ssh_addr = ssh_addr.map(tracing::field::display),
             decoy_redis_addr = decoy_addrs.redis.map(tracing::field::display),
             decoy_mysql_addr = decoy_addrs.mysql.map(tracing::field::display),
@@ -220,7 +226,7 @@ impl HaldirRuntime {
         );
 
         Ok(Self {
-            http_addr, http3_addr, admin_addr, check_addr, ssh_addr, decoy_addrs,
+            http_addr, http3_addr, admin_addr, check_addr, peer_addr, ssh_addr, decoy_addrs,
             store, ban_table, canary_engine, http_reload, ssh_reload, tetragon_reload, decoy_reload,
             current_policy: Mutex::new(cfg), config_path: None,
             final_enforcers: enforcers, persistent_metrics, backoff_cfg, shutdown_tx, tasks,
@@ -237,6 +243,7 @@ impl HaldirRuntime {
     pub fn http3_addr(&self) -> Option<SocketAddr> { self.http3_addr }
     pub fn admin_addr(&self) -> Option<SocketAddr> { self.admin_addr }
     pub fn check_addr(&self) -> Option<SocketAddr> { self.check_addr }
+    pub fn peer_addr(&self) -> Option<SocketAddr> { self.peer_addr }
     pub fn ssh_addr(&self) -> Option<SocketAddr> { self.ssh_addr }
     pub fn decoy_redis_addr(&self) -> Option<SocketAddr> { self.decoy_addrs.redis }
     pub fn decoy_mysql_addr(&self) -> Option<SocketAddr> { self.decoy_addrs.mysql }
@@ -246,18 +253,10 @@ impl HaldirRuntime {
     pub fn canary_engine(&self) -> &Arc<CanaryEngine> { &self.canary_engine }
     pub fn store(&self) -> &SqliteStore { &self.store }
 
-    /// Atomically reloads runtime policy, allowlist CIDRs, SQLite canaries, and HTTP secrets
-    /// without restarting listeners or dropping active connections. Fails closed on error.
-    pub async fn reload_config(
-        &self,
-        new_cfg: HaldirConfig,
-        secrets: LoadedSecrets,
-    ) -> Result<ReloadSummary, CliError> {
+    pub async fn reload_config(&self, new_cfg: HaldirConfig, secrets: LoadedSecrets) -> Result<ReloadSummary, CliError> {
         reload_config_impl(self, new_cfg, secrets).await
     }
 
-    /// Reads, parses, validates, and hot-reloads configuration and secrets from `config_path`.
-    /// Fails closed on any I/O, TOML, validation, secret, or SQLite error.
     pub async fn reload_from_path(&self, config_path: &Path) -> Result<ReloadSummary, CliError> {
         reload_from_path_impl(self, config_path).await
     }

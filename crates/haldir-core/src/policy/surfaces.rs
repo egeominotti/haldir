@@ -14,6 +14,7 @@ pub struct HttpConfig {
     pub listen_addr: String,
     pub admin_listen_addr: String,
     pub check_listen_addr: Option<String>,
+    pub peer_listen_addr: Option<String>,
     pub upstream_url: Option<String>,
     pub proxy_protocol_v2: bool,
     pub inline_proxy_permits: usize,
@@ -44,6 +45,7 @@ impl Default for HttpConfig {
             listen_addr: "0.0.0.0:8080".to_owned(),
             admin_listen_addr: "127.0.0.1:9090".to_owned(),
             check_listen_addr: None,
+            peer_listen_addr: None,
             upstream_url: None,
             proxy_protocol_v2: false,
             inline_proxy_permits: 1024,
@@ -101,6 +103,27 @@ impl HttpConfig {
                 return Err(ConfigError::InvalidValue {
                     field: "http.check_listen_addr",
                     reason: "must differ from http.listen_addr",
+                });
+            }
+        }
+        if let Some(peer_addr) = &self.peer_listen_addr {
+            let trimmed = peer_addr.trim();
+            if trimmed.is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: "http.peer_listen_addr",
+                    reason: "must not be empty when set",
+                });
+            }
+            if addrs_conflict(trimmed, &self.admin_listen_addr)
+                || addrs_conflict(trimmed, &self.listen_addr)
+                || self
+                    .check_listen_addr
+                    .as_deref()
+                    .is_some_and(|chk| addrs_conflict(trimmed, chk))
+            {
+                return Err(ConfigError::InvalidValue {
+                    field: "http.peer_listen_addr",
+                    reason: "must differ from listen_addr, admin_listen_addr, and check_listen_addr",
                 });
             }
         }

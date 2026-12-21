@@ -14,9 +14,14 @@ mod helpers;
 #[cfg(kani)]
 mod kani_proofs;
 mod kernel_handlers;
+mod peer;
 mod probe_handlers;
 
 pub use helpers::{drop_action_for_ip, ipv6_prefix_cidr_for_ip, tarpit_action_for_actor};
+pub use peer::{
+    PEER_SYNC_VERSION, PeerSyncEnvelope, canonicalize_peer_action, derive_peer_node_id,
+    is_peer_sync_action_permitted,
+};
 use cadence::record_arrival;
 use canary_handlers::handle_canary_trip;
 use helpers::{

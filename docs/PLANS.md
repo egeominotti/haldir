@@ -1,6 +1,6 @@
 # Execution Plans & Release Tracker — Haldir
 
-Defines how Haldir manages multi-step plans, enforces formal-first changes, promotes review findings into mechanical checks, and tracks active `v0.2.17` and historical release milestones.
+Defines how Haldir manages multi-step plans, enforces formal-first changes, promotes review findings into mechanical checks, and tracks active `v0.2.18` and historical release milestones.
 
 ## 1. Plan Lifecycle
 
@@ -30,10 +30,11 @@ Whenever code review, red-team audits, or incident triage surfaces a repeatable 
 | State-machine or allowlist bypass | `formal/tla/*.tla` invariant + `#[kani::proof]` + `haldir-sim` DST assertion |
 | Structural repo/doc drift or oversized file | `./scripts/check-agent-invariants.sh` (e.g., 300-line cap, Harness check #8) |
 
-## 4. Release Milestone Tracker (`v0.2.5` → `v0.2.17`)
+## 4. Release Milestone Tracker (`v0.2.5` → `v0.2.18`)
 
 | Milestone | Scope | Status | Evidence / Tracking |
 | --- | --- | --- | --- |
+| **`v0.2.18` — Peer-to-Peer Threat Federation ("Herd Immunity")** | Isolated `http.peer_listen_addr` (`/_haldir/ingest/peer-sync` + `/healthz` only), `enforce.{peer_urls,peer_secret_env,peer_timeout_ms}` (`PeerSyncEnforcer`), strict timestamp-bound `v2` HMAC (±300s), loop-free `status = 'delivered'` SQLite WAL persistence (survives restarts + `haldir unban`), receiver `allowlist_cidrs` precedence + `shadow_mode`, 18th Kani proof, `haldir doctor` `peers=` / `peer_bind` warning, Prometheus/TUI counters | Completed (`passes: true`) | `peer_federation.rs`, `peer_federation_e2e.rs`, `verify-all.sh` |
 | **`v0.2.17` — Zero-Dictionary Structural Webshell & Probe Traps** | Zero-alloc structural W^X / path-stutter / `.php.{suspected,bak,…}` / `.env.*` / `.sql*` / `0x<hex>.php` grammar (`structural.rs`), pure Sans-IO bounded `ScriptProbeGuard` (`waf.script_probe_threshold = 6`, `ScriptProbeFlood`, WP core/admin zero-FP exemptions, IPv6 `/64` prefix keying), inline upstream `404` `NotFoundProbeFlood`, WAF NAT escalation (`waf_enforce.rs`), 17th Kani proof, `fuzz_waf` + `haldir top` `Probe:` | Completed (`passes: true`) | `exploit_traps.rs`, `zero_rule_waf.rs`, `zero_rule_waf_real.rs`, `verify-all.sh` |
 | **`v0.2.16` — IPv6 `/64` `TarpitCidr` Escalation, `doctor` Service Perms & Docs Sync** | `EnforcementAction::TarpitCidr` + IPv6 `/64` privacy-rotation NAT escalation (`BanTable` LPM, XDP `PASS_TO_TARPIT`, SQLite unban, boot rehydration), `HaldirSafety.tla` + 16th Kani proof, `haldir doctor` non-root `svc_perms` check, full docs/ledger/docs-site sync (`v0.2.7`→`v0.2.16`) | Completed (`passes: true`) | `zero_rule_waf.rs`, `cidr_and_xdp_real.rs`, `v020_production_hardening.rs`, `update_doctor_status_real.rs`, `verify-all.sh` |
 | **`v0.2.14–v0.2.15` — Linux 6.12 XDP Verifier, Expired Outbox Re-Arming, Cold-Boot Retry & 14-Domain E2E** | Fixed Linux 6.12 `R8 !read_ok` eBPF verifier rejection (`haldir-ebpf`), fixed expired outbox `ON CONFLICT DO UPDATE` re-arming (`ops_outbox.rs`), added bounded `[2s, 8s, 20s, 30s]` `auto-camouflage` boot retry (`camouflage_probe.rs`), built 14-domain Proxmox KVM E2E/chaos suite (`scripts/e2e-proxmox.sh`, 15/15 PASS on Linux 6.12) | Completed (`passes: true`) | `sqlite_wal_real.rs`, `nextgen_ai_traps_real.rs`, Proxmox KVM VM `907` (15/15 PASS, purged) |

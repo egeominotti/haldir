@@ -16,9 +16,11 @@ mod ops_canaries;
 mod ops_counters;
 mod ops_ops;
 mod ops_outbox;
+mod ops_peer;
 mod types;
 mod writer;
-pub use ops_counters::MAX_PERSISTED_RUNTIME_COUNTERS;pub use types::{
+pub use ops_counters::MAX_PERSISTED_RUNTIME_COUNTERS;
+pub use types::{
     DeadLetterRow, OutboxRow, OutboxStatus, PruneStats, SessionRecord, StorageError, StoreCounts,
 };
 
@@ -57,12 +59,10 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
-    /// Opens a SQLite WAL store at `path` with default `busy_timeout = 5000ms` and bounded queue.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
         Self::open_with_options(path, DEFAULT_BUSY_TIMEOUT_MS, DEFAULT_STORE_QUEUE_CAPACITY)
     }
 
-    /// Opens a SQLite WAL store at `path` with a custom `PRAGMA busy_timeout` in milliseconds.
     pub fn open_with_busy_timeout(path: &Path, busy_timeout_ms: u64) -> Result<Self, StorageError> {
         Self::open_with_options(path, busy_timeout_ms, DEFAULT_STORE_QUEUE_CAPACITY)
     }

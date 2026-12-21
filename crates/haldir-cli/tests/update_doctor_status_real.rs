@@ -889,3 +889,28 @@ ExecStart=/usr/local/bin/haldir serve --config /etc/haldir/haldir.toml
     .expect("must flag non-traversable parent dir");
     assert!(dir_err.contains("directory") && dir_err.contains("0700"), "unexpected dir msg: {dir_err}");
 }
+
+#[tokio::test]
+async fn test_doctor_warns_on_wildcard_peer_listen_addr_and_reports_peer_count() {
+    let dir = TempDir::new().expect("tempdir");
+    let cfg_path = dir.path().join("haldir.toml");
+    let data_dir = dir.path().join("data");
+    run_init(&cfg_path, &data_dir, false).expect("haldir init");
+    let toml_out = format!(
+        "mode = \"forward_auth\"\nshadow_mode = false\n\n[http]\nlisten_addr = \"127.0.0.1:0\"\nadmin_listen_addr = \"127.0.0.1:0\"\npeer_listen_addr = \"0.0.0.0:9092\"\n\n[ssh]\nenabled = false\n\n[storage]\nsqlite_path = \"{}\"\n\n[enforce]\npeer_urls = [\"http://100.90.9.94:9092\"]\npeer_secret_env = \"HALDIR_PEER_SECRET\"\n",
+        data_dir.join("haldir.db").display()
+    );
+    fs::write(&cfg_path, toml_out).expect("write wildcard peer cfg");
+
+    let doc = run_doctor(Some(&cfg_path)).await.expect("doctor");
+    assert!(
+        doc.checks.iter().any(|c| c.name == "config" && c.status == "ok" && c.detail.contains("peers=1")),
+        "expected peers=1 in doctor config check: {:?}",
+        doc.checks
+    );
+    assert!(
+        doc.checks.iter().any(|c| c.name == "peer_bind" && c.status == "warn" && c.detail.contains("0.0.0.0:9092")),
+        "expected peer_bind warning for 0.0.0.0:9092: {:?}",
+        doc.checks
+    );
+}

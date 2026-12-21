@@ -72,6 +72,8 @@ pub struct MetricsSnapshot {
     pub enforcer_cloudflare_ok: u64,
     pub enforcer_crowdsec_ok: u64,
     pub enforcer_alert_ok: u64,
+    pub enforcer_peer_ok: u64,
+    pub peer_sync_applied: u64,
     pub outbox_dead_letter_metric: u64,
     pub landlock_enforced: Option<f64>,
     pub exploit_by_kind: Vec<(String, u64)>,

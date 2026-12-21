@@ -72,6 +72,7 @@ pub struct HttpServerConfig {
     pub tarpit_chunk_delay: Duration,
     pub tarpit_max_chunks: usize,
     pub tarpit_max_sessions: usize,
+    pub peer_secret: Option<Vec<u8>>,
 }
 
 impl HttpServerConfig {
@@ -88,7 +89,14 @@ impl HttpServerConfig {
             tarpit_chunk_delay: Duration::from_millis(DEFAULT_TARPIT_CHUNK_DELAY_MS),
             tarpit_max_chunks: DEFAULT_TARPIT_MAX_CHUNKS,
             tarpit_max_sessions: DEFAULT_TARPIT_MAX_SESSIONS,
+            peer_secret: None,
         }
+    }
+
+    /// Attaches the shared HMAC-v2 secret authenticating peer-to-peer threat federation.
+    pub fn with_peer_secret(mut self, peer_secret: Option<Vec<u8>>) -> Self {
+        self.peer_secret = peer_secret;
+        self
     }
 }
 
@@ -110,6 +118,7 @@ pub(crate) struct HttpConfigSnapshot {
     pub(crate) canary_engine: Arc<CanaryEngine>,
     pub(crate) cached_web_bait: Arc<CachedWebBait>,
     pub(crate) ingest_secret: Arc<Option<Vec<u8>>>,
+    pub(crate) peer_secret: Arc<Option<Vec<u8>>>,
 }
 
 /// Zero-refcount-bounce projection over an [`arc_swap::Guard`] of [`HttpConfigSnapshot`].
@@ -186,6 +195,11 @@ impl HttpState {
     #[inline]
     pub(crate) fn ingest_secret(&self) -> SnapshotRef<Option<Vec<u8>>> {
         SnapshotRef { guard: self.config.load(), project: |s| &s.ingest_secret }
+    }
+
+    #[inline]
+    pub(crate) fn peer_secret(&self) -> SnapshotRef<Option<Vec<u8>>> {
+        SnapshotRef { guard: self.config.load(), project: |s| &s.peer_secret }
     }
 }
 

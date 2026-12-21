@@ -1,11 +1,11 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use haldir_core::{FirewallBackend, HaldirConfig};
+use haldir_core::{FirewallBackend, HaldirConfig, derive_peer_node_id};
 use haldir_enforce::{
     AlertFormat, AlertSinkEnforcer, AuditOnlyEnforcer, BanTable, CloudflareListEnforcer,
-    CrowdSecLapiEnforcer, Enforcer, FirewallCommandEnforcer, LocalBanEnforcer, WebhookEnforcer,
-    WebhookEnforcerConfig,
+    CrowdSecLapiEnforcer, Enforcer, FirewallCommandEnforcer, LocalBanEnforcer, PeerSyncEnforcer,
+    WebhookEnforcer, WebhookEnforcerConfig,
 };
 use haldir_storage::SqliteStore;
 use haldir_tetragon::{
@@ -69,7 +69,7 @@ pub(crate) fn build_enforcers(
         has_external = true;
     }
 
-    push_optional_sinks(cfg, &mut enforcers, &mut has_external)?;
+    push_optional_sinks(cfg, secrets, &mut enforcers, &mut has_external)?;
 
     if cfg.enforce.firewall_backend != FirewallBackend::None {
         enforcers.push(Arc::new(FirewallCommandEnforcer::new(
@@ -110,6 +110,7 @@ pub(crate) fn build_enforcers(
 
 fn push_optional_sinks(
     cfg: &HaldirConfig,
+    secrets: &LoadedSecrets,
     enforcers: &mut Vec<Arc<dyn Enforcer>>,
     has_external: &mut bool,
 ) -> Result<(), CliError> {
@@ -155,7 +156,20 @@ fn push_optional_sinks(
         enforcers.push(Arc::new(sink));
         *has_external = true;
     }
-
+    if !e.peer_urls.is_empty() {
+        let Some(peer_secret) = secrets.peer_secret.clone() else {
+            return Err(CliError::Secret(
+                "enforce.peer_urls is configured but peer_secret is missing".to_owned(),
+            ));
+        };
+        let peer_sink = PeerSyncEnforcer::new(
+            &e.peer_urls, peer_secret, derive_peer_node_id(&secrets.node_secret),
+            Duration::from_millis(e.peer_timeout_ms),
+        )?
+        .with_allowlist(cfg.allowlist_cidrs.clone());
+        enforcers.push(Arc::new(peer_sink));
+        *has_external = true;
+    }
     Ok(())
 }
 
@@ -227,24 +241,14 @@ pub(crate) fn spawn_retention_pruner(
             }
             tokio::select! {
                 () = tokio::time::sleep(interval) => {
-                    if *rx.borrow() {
-                        break;
-                    }
+                    if *rx.borrow() { break; }
                     let cutoff_ms = now_unix_ms().saturating_sub(retention_ms);
                     match store.prune_expired_async(cutoff_ms).await {
-                        Ok(stats) => {
-                            tracing::debug!(?stats, cutoff_ms, "periodic SQLite retention prune completed");
-                        }
-                        Err(err) => {
-                            warn!(error = %err, "periodic SQLite retention prune failed");
-                        }
+                        Ok(stats) => tracing::debug!(?stats, cutoff_ms, "periodic SQLite retention prune completed"),
+                        Err(err) => warn!(error = %err, "periodic SQLite retention prune failed"),
                     }
                 }
-                changed = rx.changed() => {
-                    if changed.is_err() || *rx.borrow() {
-                        break;
-                    }
-                }
+                changed = rx.changed() => { if changed.is_err() || *rx.borrow() { break; } }
             }
         }
     }));

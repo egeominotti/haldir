@@ -11,7 +11,7 @@ Central registry of Haldir's architectural design documents, formal verification
 | [docs/SECURITY.md](../SECURITY.md) | Threat model, passive boundary, stealth, zero-rule WAF, PQ crypto, Landlock, supply chain | Active |
 | [docs/RELIABILITY.md](../RELIABILITY.md) | Standard verification paths, runtime telemetry signals, golden journeys | Active |
 | [docs/QUALITY_SCORE.md](../QUALITY_SCORE.md) | Per-domain/per-layer grades & verified Proxmox KVM benchmark baselines | Active |
-| [docs/PLANS.md](../PLANS.md) | Plan lifecycle, Formal-First Playbook, mechanical rule promotion, `v0.2.5`→`v0.2.17` tracker | Active |
+| [docs/PLANS.md](../PLANS.md) | Plan lifecycle, Formal-First Playbook, mechanical rule promotion, `v0.2.5`→`v0.2.18` tracker | Active |
 | [docs/product-specs/index.md](../product-specs/index.md) | Subsystem product specs and acceptance criteria | Active |
 
 ## 2. Historical Architecture Specs & Plans (`docs/superpowers/`)
@@ -22,6 +22,7 @@ Central registry of Haldir's architectural design documents, formal verification
 | [2026-12-20-nextgen-ai-traps-v023-design.md](../superpowers/specs/2026-12-20-nextgen-ai-traps-v023-design.md) | SourceMap/JSON-LD canaries, OpenAPI/GraphQL introspection decoys, stateful MCP traps, Auto-Camouflage maze | Shipped (`v0.2.3`) |
 | [2026-12-20-nextgen-ai-traps-v023.md](../superpowers/plans/2026-12-20-nextgen-ai-traps-v023.md) | Implementation plan for the `v0.2.3` next-gen AI traps wave | Completed (`v0.2.3`) |
 | [2026-12-21-zero-dictionary-webshell-and-probe-traps-design.md](../superpowers/specs/2026-12-21-zero-dictionary-webshell-and-probe-traps-design.md) | Zero-dictionary structural W^X/stutter/backup/hex webshell grammar + `ScriptProbeGuard` + inline 404 probe guard | Shipped (`v0.2.17`) |
+| [2026-12-21-peer-to-peer-federation-design.md](../superpowers/specs/2026-12-21-peer-to-peer-federation-design.md) | Peer-to-Peer Threat Federation ("Herd Immunity"): isolated `peer_listen_addr`, strict `v2` HMAC, loop-free `status='delivered'` SQLite WAL sync, receiver allowlist precedence | Shipped (`v0.2.18`) |
 
 ## 3. Formal TLA+ Specifications (`formal/tla/`)
 
@@ -33,7 +34,7 @@ Verified via `./scripts/verify-tla.sh` (Rust-native `everystate v0.4.13` with SH
 | [HaldirRouter.tla](../../formal/tla/HaldirRouter.tla) | [HaldirRouter.cfg](../../formal/tla/HaldirRouter.cfg) | Bounded concurrency permits, LLM Tier-1/Tier-2 token & concurrency bulkheads, fail-open inline liveness |
 | [HaldirSafetyTrace.tla](../../formal/tla/HaldirSafetyTrace.tla) | [HaldirSafetyTrace.cfg](../../formal/tla/HaldirSafetyTrace.cfg) | Code-to-model trace refinement verifying real Rust traces exported by `crates/haldir-sim/examples/export_tla_trace.rs` refine `HaldirSafety.tla` |
 
-## 4. Kani CBMC Bounded Proofs (17 Harnesses)
+## 4. Kani CBMC Bounded Proofs (18 Harnesses)
 
 Verified in CI (`formal-kani` job) and locally via `cargo kani -p haldir-core && cargo kani -p haldir-ebpf-common`:
 
@@ -41,7 +42,7 @@ Verified in CI (`formal-kani` job) and locally via `cargo kani -p haldir-core &&
 | --- | --- | --- |
 | `crates/haldir-core/src/canary/kani_proofs.rs` | 2 | Stateless canary verification & constant-time matching bounds |
 | `crates/haldir-core/src/canonical/kani_proofs.rs` | 1 | Path canonicalizer traversal & null-byte safety |
-| `crates/haldir-core/src/classifier/kani_proofs.rs` | 2 | Classifier allowlist precedence, containment monotonicity, & IPv6 `/64` `TarpitCidr`/`DropCidr` NAT-safety |
+| `crates/haldir-core/src/classifier/kani_proofs.rs` | 3 | Classifier allowlist precedence, containment monotonicity, IPv6 `/64` `TarpitCidr`/`DropCidr` NAT-safety, & peer-sync allowlist/action safety |
 | `crates/haldir-core/src/proxy_v2.rs` | 1 | PROXY protocol v2 binary header parser bounds (zero panic/OOB) |
 | `crates/haldir-core/src/router/kani_proofs.rs` | 1 | Router bulkhead permit & token budget bounds |
 | `crates/haldir-core/src/tarpit/kani_proofs.rs` | 3 | `PassiveOnlySanitizer` & tarpit bounded output invariants |

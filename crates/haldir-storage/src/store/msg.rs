@@ -49,6 +49,11 @@ pub(super) enum StoreMsg {
         audit: Box<AuditRecord>,
         reply: Reply<()>,
     },
+    RecordPeerSyncDurable {
+        cmd: Box<EnforcementCommand>,
+        audit: Box<AuditRecord>,
+        reply: Reply<()>,
+    },
     ClaimPendingOutbox {
         now_ms: u64,
         limit: usize,
