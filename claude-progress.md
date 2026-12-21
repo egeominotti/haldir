@@ -2,6 +2,13 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Verified `v0.2.24` Zero-Loss Linux Binary Size & RSS Optimization (`-45.5%` ELF, `+2.0%` HTTP RPS)
+
+- **Proxmox KVM 16-vCPU A/B Profiling (`size-before-v0223` → `size-after-v0224`, `VM 906` purged)**:
+  - Plain release ELF: `21,090,800 B` (`20.11 MiB`) → **`11,502,064 B` (`10.97 MiB`, `-45.5%`)**; full release-flags x86_64 GNU (`--features ebpf`, `lld --icf=safe`, `CFLAGS="-Os"`, `LIBSQLITE3_FLAGS`): **`11,406,096 B` (`10.88 MiB`, `4.88 MiB` `.tar.gz`, `.text` `-54.9%`)** with all Full RELRO/BIND_NOW/PIE/NX checks passing.
+  - Hot path zero regression: live `/_haldir/check` `10,198 → 10,402 req/s` (`+2.0%`), `p50 1.25 → 1.22 ms` (`-2.8%`), `p99 5.24 → 5.11 ms` (`-2.4%`), `callgrind` Ir `473.1M → 473.1M` (`0.0%` delta).
+  - Stripped redundant `.debug_*` from `haldir-ebpf.o` via `llvm-strip -g` while verifying `.maps`/`.BTF`/`xdp` preservation.
+
 ## Verified `v0.2.23` Atomic `uid:gid` Config Preservation & 100% 6-VM Proxmox KVM Autonomous Mesh
 
 - **Promoted Proxmox KVM `C14` Finding (`peer_revoke.rs`, `peer_apply.rs`, `init.rs`)**:

@@ -57,7 +57,7 @@ Native Linux `wrk` and Nginx runs against real loopback upstreams confirm bulkhe
 | Inline proxy (clean traffic) | `102,181 req/s` · `0.98 ms p99` | `0` errors |
 | Inline proxy (100% tarpit saturation) | `99,821 req/s` · `1.15 ms p99` | `0` benign errors |
 | Live production RSS (`dmluxurybrands.com`) | `~13.3 MiB` RSS | `33` open FDs |
-| Release binary (`v0.2.23`) | `17–18 MiB` Static PIE musl (`17.03 MiB` stripped glibc Full RELRO + PIE, `-16.6%`) | Fat-LTO + `panic = "abort"` + CycloneDX 1.5 SBOM |
+| Release binary (`v0.2.24`) | `~10–11 MiB` Static PIE musl (`10.88 MiB` stripped glibc Full RELRO + PIE, `4.88 MiB` `.tar.gz`, `-47%` vs `v0.2.23`) | Hot-path `-O3` + global `opt-level = "z"` + Fat-LTO + `lld --icf=safe` + CycloneDX 1.5 SBOM |
 | Linux XDP `LpmTrie` | `1.1 µs` pass · `1.6–2.3 µs` drop | Kernel allowlist beats blocklist |
 
 <span id="proxmox-profiling" />

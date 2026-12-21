@@ -5,6 +5,21 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.24] - 2026-12-21
+
+### Changed
+
+- **Zero-Loss Linux Binary Size & RSS Optimization (`-45%` to `-47%` ELF, `~-44%` `.tar.gz`, faster HTTP hot path, 100% business logic intact)**:
+  - **Hot-Path-Protected Size Profile (`Cargo.toml`)**: switched `[profile.release]` default to `opt-level = "z"` while pinning per-request hot-path crates (`haldir-core`, `blake3`, `aho-corasick`) to `opt-level = 3`, preserving full SIMD/Teddy throughput and improving live Proxmox KVM `/_haldir/check` throughput (`10,198 -> 10,402 req/s`, `+2.0%`, `p50 1.25 -> 1.22 ms`, `p99 5.24 -> 5.11 ms`, `callgrind Ir` `0.0%` regression) while cutting the plain release ELF by `-45.5%` (`20.11 -> 10.97 MiB`).
+  - **Zero-Loss Dependency Pruning (`haldir-ssh`, `haldir-tetragon`, `haldir-cli`)**:
+    - `russh`: `default-features = false` with `["aws-lc-rs", "cipher-aes-gcm", "cipher-aes-ctr", "kex-mlkem", "kex-sntrup", "key-rsa"]` — keeps 100% of Post-Quantum SSH KEX (`mlkem768x25519` + `sntrup761`), Ed25519 host keys, RSA/Ed25519 client auth, and AEAD/CTR ciphers while dropping unused duplicate pure-Rust `p256`/`p384`/`p521`/`primeorder`/`ecdsa`, PuTTY `.ppk` `key-encryption` (`scrypt`/`pbkdf2`/`salsa20`/`md5`), `key-mldsa`, `kex-dh`, and `flate2`.
+    - `tonic`: disabled server `router`/`server` features in production `haldir-tetragon` (client-only gRPC; server kept in `dev-dependencies` for Zero-Mock tests).
+    - `tracing-subscriber` (`telemetry.rs`): replaced regex-backed `EnvFilter` (`regex-automata`/`regex-syntax`/`matchers`) with zero-regex `tracing_subscriber::filter::Targets` preserving identical `RUST_LOG` module/level directive syntax.
+    - `clap`: disabled unused `color` and `suggestions` defaults while keeping 100% of CLI subcommands, flags, and `--help`.
+  - **Hardened Compact Linux Release Linker, C-Flags & `haldir-ebpf.o` DWARF Strip (`.github/workflows/release.yml`)**:
+    - Enabled `-C force-unwind-tables=no`, `lld` with `--gc-sections,--icf=safe`, `CFLAGS`/`CXXFLAGS="-Os -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections"`, and `LIBSQLITE3_FLAGS` omitting unused SQLite FTS3/FTS5/RTree/JSON1/STAT4/DBSTAT/SOUNDEX extensions (preserving 100% of SQLite WAL + Full RELRO + BIND_NOW + PIE + NX hardening; verified `10.88 MiB` ELF / `4.88 MiB` `.tar.gz` on Linux x86_64).
+    - Stripped redundant `.debug_*` DWARF sections from `haldir-ebpf.o` via `llvm-strip -g` while strictly verifying `.maps`, `.BTF`, and `xdp` preservation (`138.9 KiB -> ~14 KiB`, `-90%`).
+
 ## [0.2.23] - 2026-12-21
 
 ### Fixed

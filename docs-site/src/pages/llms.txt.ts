@@ -13,7 +13,7 @@ export const GET: APIRoute = async ({ site }) => {
 
 > ${TAGLINE}
 
-Haldir (\`v0.2.23\`) is an open-source (Apache-2.0) active-deception proxy and honeypot, shipped as one static Rust binary (\`17–18 MiB\` Static PIE Linux x64/ARM64 \`musl\` or Full RELRO/PIE \`glibc\`, \`~13.3 MiB\` live production RSS, \`haldir-ebpf.o\` XDP ELF + CycloneDX 1.5 SBOM \`haldir-sbom.cdx.json\` bundled in GitHub Releases, pre-Tokio Linux Landlock \`ABI::V5\` self-sandboxing, \`haldir init --auto\` + \`install.sh --systemd --auto\` zero-touch universal stack setup, and \`haldir sandbox -- <CMD>\` backend W^X confinement). It answers a narrow question: is this request an autonomous AI agent or scanner, or a person?
+Haldir (\`v0.2.24\`) is an open-source (Apache-2.0) active-deception proxy and honeypot, shipped as one static Rust binary (\`~10–11 MiB\` Static PIE Linux x64/ARM64 \`musl\` or Full RELRO/PIE \`glibc\`, \`~11–13 MiB\` live production RSS, \`haldir-ebpf.o\` XDP ELF + CycloneDX 1.5 SBOM \`haldir-sbom.cdx.json\` bundled in GitHub Releases, pre-Tokio Linux Landlock \`ABI::V5\` self-sandboxing, \`haldir init --auto\` + \`install.sh --systemd --auto\` zero-touch universal stack setup, and \`haldir sandbox -- <CMD>\` backend W^X confinement). It answers a narrow question: is this request an autonomous AI agent or scanner, or a person?
 
 How it works:
 

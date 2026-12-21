@@ -4,10 +4,11 @@ use std::sync::{Arc, OnceLock};
 use haldir_core::{LogFormat, ObservabilityConfig};
 use haldir_http::MetricsRenderer;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::{EnvFilter, Layer, fmt};
+use tracing_subscriber::{Layer, fmt};
 
 use crate::audit_writer::RotatingAuditWriter;
 use crate::error::CliError;
@@ -33,8 +34,15 @@ where
 /// Initializes structured flat SIEM JSONL (or pretty) logging and optional rotating
 /// `0600` audit JSONL file output.
 pub fn init_tracing(cfg: &ObservabilityConfig) -> Result<(), CliError> {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(cfg.log_level.as_str()));
+    let filter: Targets = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|raw| raw.parse().ok())
+        .unwrap_or_else(|| {
+            cfg.log_level
+                .as_str()
+                .parse()
+                .unwrap_or_else(|_| Targets::new().with_default(LevelFilter::INFO))
+        });
 
     let file_writer = if let Some(path_str) = cfg.audit_jsonl_path.as_deref() {
         let path = Path::new(path_str);
@@ -111,4 +119,19 @@ pub fn build_metrics_renderer(enabled: bool) -> Option<MetricsRenderer> {
             let handle = existing.clone();
             Arc::new(move || handle.render()) as MetricsRenderer
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn targets_filter_parses_single_level_and_module_directives() {
+        let single: Targets = "info".parse().expect("parse single level");
+        assert_eq!(single.default_level(), Some(LevelFilter::INFO));
+        let multi: Targets = "warn,haldir_http=debug,hyper=error"
+            .parse()
+            .expect("parse module directives");
+        assert_eq!(multi.default_level(), Some(LevelFilter::WARN));
+    }
 }
