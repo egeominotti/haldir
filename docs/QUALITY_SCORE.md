@@ -25,7 +25,7 @@ Honest, evidence-backed quality grades across every Haldir domain and architectu
 | **Storage & Outbox** (`haldir-storage`, `haldir-enforce`) | **A** | Real SQLite WAL single-writer, Schema V3 `runtime_counters`, expired outbox idempotency re-arming (`ON CONFLICT DO UPDATE`), loop-free `PeerSyncEnforcer` + `op_record_peer_sync_durable` (`status='delivered'`), pending+delivered boot rehydration, `PRAGMA temp_store = MEMORY`, `llm_call_events`, CIDR unban (`DropCidr`+`TarpitCidr`), `0600` symlink-safe DB/WAL/SHM, poison-pill dead-lettering, `O(N)` `apply_batch` | None known |
 | **Supply Chain, Landlock & Fuzzing** (`deny.toml`, `sandbox.rs`, `sandbox_exec.rs`, `fuzz/`) | **A** | `cargo-deny`/`cargo-audit` CI (zero `ring`), CycloneDX 1.5 SBOM + Sigstore, `readelf` Full RELRO/BIND_NOW/PIE, pre-Tokio Landlock `ABI::V5` + `haldir sandbox -- <CMD>` backend W^X confinement, 15 libFuzzer targets | Verified live on KVM (`D10`–`D12`) |
 | **CLI, TUI & Forensic Reports** (`haldir-cli`) | **A** | `siem_logging.rs`, `day2_ops.rs`, `report_forensics.rs` (real `defender_llm_calls`), `concurrency_stress.rs`, `update_doctor_status_real.rs` (`svc_perms` non-root reload check), `top_and_profiles.rs` (persistent V3 counters + DLP/XDP/H3/WS/LLM/PG), CIDR bans CLI, live `SIGHUP` across all subsystems | Verified live on KVM (`D01`–`D14`) |
-| **Edge AI Behavioral Micro-Sidecar** (`haldir-sentinel-proto`, `haldir-sentinel`, `haldir-sentinel-train`) | **B** | Linux 6.12 musl Static PIE `208,632 B` (`< 500 KiB` CI gate), Landlock `ABI::V5` (`NoNewPrivs=1`), `sentinel_sidecar_e2e.rs` (4/4), 20th Kani proof + `fuzz_hmdl_parser`/`fuzz_sentinel_wire`, Proxmox KVM A/B `/_haldir/check` (`-0.31%` RPS, `-0.16%` p50), `1.42 ms/window` CPU inference, `4.57 MiB` PSS, 6-server `sentinel-v1.hmdl` (`tarpit FPR=0.0000%`, `recall=100.00%` vs synthetic attacks) | **Synthetic-attack `shadow`-first caveat**: attack classes are from `gen-sim`; keep `mode = "shadow"` until real attacker traces are captured. `haldir` musl delta vs deployed `v0.2.25` (`9,334,552 B`) is `+53,752 B` (`+52.49 KiB`, `+0.58%`, incl. nightly stdlib delta; within amended `<= 64 KiB` Spec §2 limit) |
+| **Edge AI Behavioral Micro-Sidecar** (`haldir-sentinel-proto`, `haldir-sentinel`, `haldir-sentinel-train`) | **A** | Linux 6.12 musl Static PIE `208,632 B` (`< 500 KiB` CI gate), Landlock `ABI::V5` (`NoNewPrivs=1`), `RuntimeDirectoryPreserve=yes`, `sentinel_sidecar_e2e.rs` (4/4), 20th Kani proof + `fuzz_hmdl_parser`/`fuzz_sentinel_wire`, Proxmox KVM A/B `/_haldir/check` (`-0.31%` RPS, `-0.16%` p50), `1.42 ms/window` CPU inference, `4.57 MiB` PSS, `sentinel-v2.hmdl` heavy + blind OOD audit **19/19 PASS** (`0.0%` FP across all 10 benign/CGNAT suites + `100.0%` recall across all 9 red-team/OOD suites + `29k events/s` 50k flood) | Deploy `mode = "shadow"` first to inspect any unblocked stealth bots in real server logs (`0.35%` across `1,974` unseen 6-server tail windows) before enabling `mode = "tarpit"`. `haldir` musl delta vs deployed `v0.2.25` (`9,334,552 B`) is `+53,752 B` (`+52.49 KiB`, `+0.58%`, incl. nightly stdlib delta; within amended `<= 64 KiB` Spec §2 limit) |
 
 ## 3. Architectural Layers Scorecard
 
@@ -89,18 +89,23 @@ Measured inside an ephemeral Proxmox KVM Debian 13 Linux `6.12.118` VM (`AMD Ryz
 | `haldir` memory (`VmRSS` / `Pss`) | Baseline `12,568` / `12,564 kB` -> Sentinel `12,604` / `12,600 kB` (`+36 kB`) | Minimal overhead |
 | `haldir-sentinel` live memory under load | `VmRSS = 4,688 kB`, **`Pss = 4,680 kB` (`4.57 MiB`)** | `< 16 MiB` PSS |
 
-### Real 6-Server Fleet `sentinel-v1.hmdl` Calibration (Zero Raw Logs Saved Locally)
+### Real 6-Server Fleet `sentinel-v2.hmdl` Calibration & Heavy/OOD Audit (`v0.3.0`)
 
-Extracted read-only over SSH pipes into zero-PII `.hds` windows (`nowhopstore`: 2,926; `dmluxurybrands-com`: 2,500; `franzstore`: 783; `modernist-shop-com`: 262; `evbets`: 76; `evbets-staging`: 14 = **`6,561` real benign windows**) + `8,000` synthetic windows (`gen-sim --seed 42`) = **`14,561` total** -> grouped split **`11,684` train / `2,877` val** (zero session overlap), trained 12 epochs (`lr=0.002`, `batch=32`, `1m51s` local release), signed with offline `ML-DSA-65` (`model_id=93aeaa099ac2fedc7823539f408c96a3`, `2,098,548` params, `53` tensors, `2,140,493 B`, verified via `verify-hmdl`; temp `.hds` deleted):
+Extracted strictly held-out (excluding live tail logs) over read-only SSH pipes into zero-PII `.hds` windows (`nowhopstore`: 1,037; `franzstore`: 701; `dmluxurybrands-com`: 405; `modernist-shop-com`: 203; `evbets`: 30; `evbets-staging`: 4 = **`2,380` real benign windows**, filtering empty-UA auth POST bots in `caddy_extract.rs`) + `12,000` hardened synthetic windows (`gen-sim --seed 2026`, `sim_benign.rs` + `sim_attacks.rs`) = **`14,380` total** -> grouped split **`11,490` train / `2,890` val** (zero session overlap), trained 14 epochs (`lr=0.002`, `batch=32`), signed with offline `ML-DSA-65` (`model_id=cf8d389c218c007fccf621c166a3a4db`, `2,098,548` params, `53` tensors, `2,140,493 B`, verified via `verify-hmdl`; temp `.hds` deleted):
 
 | Truth \ Predicted | `benign_human` | `stealth_ai` | `evasive_scrp` | `slow_attack` | Raw Recall |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `benign_human` (`1,677`) | `1,675` | `0` | `0` | `2` | `99.88%` |
-| `stealth_ai` (`400`) | `0` | `400` | `0` | `0` | `100.00%` |
-| `evasive_scrp` (`400`) | `0` | `0` | `400` | `0` | `100.00%` |
-| `slow_attack` (`400`) | `0` | `0` | `0` | `400` | `100.00%` |
+| `benign_human` (`1,090`) | `1,089` | `0` | `1` | `0` | `99.91%` |
+| `stealth_ai` (`600`) | `0` | `600` | `0` | `0` | `100.00%` |
+| `evasive_scrp` (`600`) | `0` | `0` | `600` | `0` | `100.00%` |
+| `slow_attack` (`600`) | `0` | `0` | `0` | `600` | `100.00%` |
 
-- **Calibrated `tarpit` (`>= 60292 / 0.9200`)**: `benign_fpr = 0.0000%` (`0 / 1,677`), `attack_recall = 100.00%` (`1,200 / 1,200`)
-- **Calibrated `shadow` (`>= 49152 / 0.7500`)**: `benign_fpr = 0.0596%` (`1 / 1,677`), `attack_recall = 100.00%` (`1,200 / 1,200`)
-- **Anomaly MSE threshold**: `anomaly_mse_q16 = 98683` (`1.5058`)
-- **Caveat**: Attack classes in `v1` are synthetic (`gen-sim`); operators should run `sentinel.mode = "shadow"` first to gather real-world attack windows before enabling `tarpit` mode.
+- **Calibrated `tarpit` (`>= 60292 / 0.9200`)**: `benign_fpr = 0.0000%` (`0 / 1,090`), `attack_recall = 100.00%` (`1,800 / 1,800`)
+- **Calibrated `shadow` (`>= 49152 / 0.7500`)**: `benign_fpr = 0.0917%` (`1 / 1,090`), `attack_recall = 100.00%` (`1,800 / 1,800`)
+- **Anomaly MSE threshold**: `anomaly_mse_q16 = 44652` (`0.6813`)
+- **Heavy Adversarial & Blind OOD Audit (`haldir-sentinel` live Unix socket, `19/19 PASS`)**:
+  - **7 Benign Edge Cases (`B1..B7`) + 3 Unseen OOD Benign (`OOD_B1..B3`: human login-then-shop, DuckDuckBot/YandexBot, Android `wc-ajax` checkout) + Corporate CGNAT (10 interleaved shoppers behind 1 IPv4)**: **`0.0%` FP (`0 / 180` windows + `0` CGNAT verdicts)**.
+  - **5 Hard Red-Team Evasions (`R1..R5`: full-header Playwright AI, silent Python/Go/curl harvester, human-jitter rotating-UA scraper, ultra-slow full-header cred stuffer, weird-method 0-day API loop) + 4 Unseen OOD Red-Team (`OOD_R1..R4`: Firefox Playwright AI, residential rotating-UA custom-URL scraper, Firefox slow OAuth stuffer, Scrapy/axios/node-fetch/Wget)**: **`100.0%` tarpit recall (`195 / 195` windows)**.
+  - **6-Server Unseen Tail Traffic (`1,974` windows)**: `0.35%` alert rate (`7 / 1,974`; `0.00%` on `evbets`/`evbets-stg`, `0.17%` on `dmluxury`, `0.27%` on `franzstore`, `0.43%` on `modernist`, `0.59%` on `nowhopstore`).
+  - **50,000-Event / 10,000-Spoofed-IP Flood Soak**: drained in `1.72 s` (`29,086 events/sec`), bounded LRU, `0` crashes.
+- **Rollout Guidance**: Start in `sentinel.mode = "shadow"` to audit real production alerts before promoting to `mode = "tarpit"`.

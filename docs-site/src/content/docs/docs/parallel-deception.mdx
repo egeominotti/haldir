@@ -12,7 +12,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 ## Zero-Fingerprint Stealth Architecture
 
-Automated honeypot detectors (such as HoneypotBuster, Shodan fingerprint probes, and AI agent pre-flight checks) look for static custom headers, fixed trap URLs, repeated tokens, and accept-all SSH logins. Haldir `v0.2.25` eliminates cross-deployment wire tells across every HTTP and SSH surface.
+Automated honeypot detectors (such as HoneypotBuster, Shodan fingerprint probes, and AI agent pre-flight checks) look for static custom headers, fixed trap URLs, repeated tokens, and accept-all SSH logins. Haldir `v0.3.0` eliminates cross-deployment wire tells across every HTTP and SSH surface.
 
 | Surface | Zero-Fingerprint Mechanism | Config / Code Guarantee |
 | --- | --- | --- |
@@ -106,7 +106,7 @@ Served on standalone `:8080` and as an inline upstream `404` fallback when `http
 
 `haldir-core::correlator::correlate_audit_records` runs a deterministic Disjoint-Set Union (DSU) across retained SQLite WAL `AuditRecord`s, linking events by **canonical IP** or **shared cryptographic `canary_id`**:
 
-- **6 correlated layers:** `http_canary`, `zero_rule_waf`, `internal_api_decoy`, `ssh_honeypot`, `decoy_service`, `kernel_tetragon`.
+- **7 correlated layers:** `http_canary`, `zero_rule_waf`, `internal_api_decoy`, `ssh_honeypot`, `decoy_service`, `kernel_tetragon`, `edge_sentinel`.
 - **5 kill-chain stages:** `recon`, `exploitation`, `credential_harvest`, `lateral_movement`, `kernel_post_exploit`.
 - **Cross-IP stolen canary detection:** If IP `A` harvests an `AKIA` key from `/internal/config`, a SourceMap decoy, or `/etc/haldir-canary/.env.production.bak`, and IP `B` replays that key later, the DSU merges both actors into a single **`CRITICAL` `CoordinatedCampaign`** with a deterministic `BLAKE3` `campaign_id`.
 - **Live & offline visibility:** Surfaced automatically in `haldir report` (`## Coordinated Kill-Chain Campaigns` in Markdown, `coordinated_campaigns` in JSON) and in `haldir top` (Overview `CAMPAIGNS:` alert banner, Tab 3 `SSH Lateral / Campaigns`, and `haldir top --once` `SANDBOX/KC` line).
@@ -134,10 +134,10 @@ On Linux (`>= 5.13`), `haldir run` applies pure-Rust **Landlock `ABI::V5`** file
 | **Release Profile & Binary Mitigations** | `[profile.release]` uses `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`. `.github/workflows/release.yml` verifies every Linux binary with `readelf` for `GNU_RELRO` + non-executable `GNU_STACK` (NX), every Linux **glibc** binary for PIE (`Type: DYN`) + `BIND_NOW` (Full RELRO), `x86_64` **musl** as **Static PIE** (`Type: DYN`, zero `INTERP`/`NEEDED`), and `aarch64` **musl** as fully static (`GNU_RELRO`, NX, zero `INTERP`/`NEEDED`; Static PIE automatically on `rustc >= 1.102`). |
 | **Dependency & License Gate (`deny.toml`)** | CI runs `cargo deny --locked --all-features check advisories bans licenses sources` and `cargo audit`. Explicitly bans `ring` (requiring NIST PQ `aws-lc-rs`), bans mocking crates (`mockall`, `mockito`, `wiremock`), rejects wildcards, yanked crates, and non-`crates.io` sources. |
 | **CycloneDX 1.5 SBOM + Sigstore** | Every GitHub Release publishes `haldir-sbom.cdx.json` (CycloneDX 1.5), records its SHA-256 hash in `SHA256SUMS`, and attaches GitHub Sigstore build provenance attestations (`actions/attest-build-provenance`). |
-| **13-Target Coverage-Guided Fuzzing** | Excluded `fuzz/` (`libfuzzer-sys`) workspace continuously fuzzes all untrusted parsers, network decoys, response DLP, and deception generators: `fuzz_canonical`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_camouflage`, `fuzz_exploit_traps`, `fuzz_vfs_shell`, `fuzz_tetragon_json`, `fuzz_waf`, `fuzz_decoy_redis`, `fuzz_decoy_mysql`, `fuzz_decoy_elastic`, `fuzz_decoy_postgres`, and `fuzz_response_dlp`. |
+| **15-Target Coverage-Guided Fuzzing** | Excluded `fuzz/` (`libfuzzer-sys`) workspace continuously fuzzes all untrusted parsers, network decoys, response DLP, Edge AI Sentinel `.hmdl`/wire codecs, and deception generators: `fuzz_canonical`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_camouflage`, `fuzz_exploit_traps`, `fuzz_vfs_shell`, `fuzz_tetragon_json`, `fuzz_waf`, `fuzz_decoy_redis`, `fuzz_decoy_mysql`, `fuzz_decoy_elastic`, `fuzz_decoy_postgres`, `fuzz_response_dlp`, `fuzz_hmdl_parser`, and `fuzz_sentinel_wire`. |
 
 ### Lock-Free Hot Path, Acyclic Locks & Formal Harness
 
 - **Lock-free reads (`ArcSwap`):** hot-path checks load `ArcSwap<BanSnapshot>` (`BanTable`) and `ArcSwap<HttpConfigSnapshot>` with zero lock contention; `BanTable::apply_batch` publishes startup rehydration in `O(N)` with a single pointer swap (`126.1 µs` for 2,000 bans).
 - **Strict acyclic lock hierarchy:** all state mutations obey **`actors -> BanTable::write_mu`** (never reversed), zero `std::sync::MutexGuard` is ever held across `.await`, and every mutex recovers safely from poison.
-- **Formal + Harness Engineering gates:** TLA+ (`everystate`: `HaldirSafety.tla`, `HaldirRouter.tla`, `HaldirSafetyTrace.tla`), 18 `#[kani::proof]` CBMC harnesses, `loom` deterministic concurrency proofs, Zero-Mock `haldir-sim` DST, reproducible 14-domain Proxmox KVM E2E torture suite (`scripts/e2e-proxmox.sh`), and mechanically enforced invariants (`./scripts/check-agent-invariants.sh`, `./scripts/init.sh`, `AGENTS.md`, `ARCHITECTURE.md`, `feature_list.json`). See [Benchmarks & Proofs](../benchmarks/) for the full verification matrix.
+- **Formal + Harness Engineering gates:** TLA+ (`everystate`: `HaldirSafety.tla`, `HaldirRouter.tla`, `HaldirSafetyTrace.tla`), 20 `#[kani::proof]` CBMC harnesses, `loom` deterministic concurrency proofs, Zero-Mock `haldir-sim` DST, reproducible 15-domain Proxmox KVM E2E torture suite (`scripts/e2e-proxmox.sh`), and mechanically enforced invariants (`./scripts/check-agent-invariants.sh`, `./scripts/init.sh`, `AGENTS.md`, `ARCHITECTURE.md`, `feature_list.json`). See [Benchmarks & Proofs](../benchmarks/) for the full verification matrix.

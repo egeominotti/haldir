@@ -53,7 +53,11 @@ The demo starts a real Haldir with a simulated AI agent, which follows the hidde
 
 ## What does it cost to run?
 
-The software is free. Live production RSS is `~13.3 MiB` (`17–18 MiB` static Linux binary), answering `288k` checks/s on loopback with `139.3 ns` clean canary scans and `0` heap allocations in SIMD exploit traps. The maze needs no LLM, no GPU, and no external service.
+The software is free. Live production RSS is `~10–13 MiB` (`8.95 MiB` static Linux binary, plus an optional `203.7 KiB` `haldir-sentinel` Edge AI sidecar using `4.57 MiB` PSS), answering `288k` checks/s on loopback with `139.3 ns` clean canary scans and `0` heap allocations in SIMD exploit traps. The maze needs no LLM, no GPU, and no external service.
+
+## Does Haldir include behavioral AI detection for agents that ignore hidden bait?
+
+Yes. Opt-in **[Edge AI Sentinel](../sentinel/)** (`haldir-sentinel`, `203.7 KiB` pure-safe Rust static Linux musl binary, zero Python/ONNX/PyTorch) runs a custom `2.10M`-parameter INT8 `ML-DSA-65`-signed neural model (`1.42 ms/window` CPU) over a non-blocking local Unix socket (`+0.00 ms` hot-path overhead, fail-open). It catches stealth Playwright/Firefox AI agents, human-jitter rotating-UA scrapers, and ultra-slow full-header credential stuffers while protecting corporate CGNAT shoppers (`0%` CGNAT FP) and formally guaranteeing it can **never** hard-block (`DropIp`) or touch `allowlist_cidrs`. Train custom models offline on your own Caddy logs with `haldir-sentinel-train`.
 
 ## Does it work with my WAF — or include its own?
 

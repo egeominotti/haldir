@@ -98,6 +98,7 @@ export default defineConfig({
           label: 'Security & Architecture',
           items: [
             { label: 'Zero-Rule WAF', slug: 'docs/zero-rule-waf' },
+            { label: 'Edge AI Sentinel', slug: 'docs/sentinel' },
             { label: 'Parallel Deception & Hardening', slug: 'docs/parallel-deception' },
           ],
         },

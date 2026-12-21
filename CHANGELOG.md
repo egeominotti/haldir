@@ -5,6 +5,18 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-21
+
+### Added
+
+- **Haldir Sentinel — Isolated `< 500 KiB` Edge AI Behavioral Micro-Sidecar (`haldir-sentinel-proto`, `haldir-sentinel`, `haldir-sentinel-train`)**:
+  - **Standalone Pure-Safe Rust Micro-Sidecar (`crates/haldir-sentinel`)**: compiles to a **`208,632 B` (`203.74 KiB`)** static Linux x86_64 musl PIE binary (`92.2 KiB` `.tar.gz`, enforced by a hard `< 512,000 B` CI release gate; zero `tokio`, `serde`, `clap`, `unsafe`, Python, ONNX, or PyTorch) running a custom from-scratch **`2,098,548`-parameter INT8 `DualHeadDilatedConvMlpV1`** neural network (4-block dilated causal TCN `d=1,2,4,8` + 3-layer residual MLP + 4-class behavioral head + benign-trained bottleneck anomaly autoencoder; `1.42 ms/window` single-core CPU inference, `4.57 MiB` live Linux PSS).
+  - **Zero-PII Layer 0 Protocol & Exact Train/Serve Parity (`crates/haldir-sentinel-proto`)**: pure Sans-IO leaf crate (`blake3` + `subtle` only) defining 32 proxy-invariant `Q8.8` behavioral features, shared `RingWindow` (`W = 32`), fixed binary frames (`112 B` Event / `92 B` Verdict / `16 B` Heartbeat), keyed `BLAKE3` verdict MACs, and the `.hmdl` v1 binary envelope.
+  - **Cryptographic Supply Chain, Kernel Isolation & Dual-Level CGNAT Guard**: verifies **NIST FIPS 204 `ML-DSA-65`** signatures (`HMDL_SIG_DOMAIN || header[0..112]`) and `BLAKE3` payload digests **before** parsing any tensor bytes; serves over an 8-slot non-blocking Unix domain socket (`0660`) with Linux `SO_PEERCRED` UID checking, pre-loop Linux Landlock `ABI::V5` (`NoNewPrivs=1`), systemd `PrivateNetwork=yes` + `RuntimeDirectoryPreserve=yes`, and dual-level O(1) `BoundedLru` (`4,096` session + `2,048` IP/v6-`/64`) with a strict CGNAT guard (`distinct_ua >= 3 && cookie_ratio <= 0.15 && referer_ratio <= 0.15`).
+  - **Fail-Open `+0.00 ms` `haldir` Integration (`haldir-core`, `haldir-http`, `haldir-cli`, `deploy/systemd/haldir-sentinel.service`)**: opt-in `[sentinel]` config (`enabled = false`, `mode = "shadow"` default, hot-reloaded on `SIGHUP`), bounded non-blocking `try_emit` channel (`-0.31%` RPS / `-0.16%` p50 `/_haldir/check` delta across `32,000` reqs on Proxmox KVM), `KillChainLayer::EdgeSentinel` (7th correlation layer), `haldir doctor` socket `+w`/secret/heartbeat checks, `haldir top` `SENTINEL` row, Prometheus `haldir_sentinel_*` metrics, and Zero-Mock E2E suite (`sentinel_sidecar_e2e.rs`).
+  - **Formal Proofs & Fuzzing**: TLA+ `HaldirSafety.tla` (`SentinelVerdict(a)`, `InvSentinelNeverBlocksDirectly`, compositional per-role `everystate` parity check), **20th Kani CBMC proof** (`verify_sentinel_never_blocks_directly_and_respects_allowlist`, proving Sentinel never emits `DropIp`/`DropCidr`, always honors `allowlist_cidrs`, and falls back from `/64` `TarpitCidr` to `TarpitIp` on narrower allowlist overlap), and 2 new libFuzzer targets (`fuzz_hmdl_parser`, `fuzz_sentinel_wire` — **15 total**).
+  - **Offline Pure-Rust Trainer & Calibrator (`crates/haldir-sentinel-train`)**: standalone CLI (`keygen`, `extract-caddy` streaming plain/`.gz`/stdin Caddy logs while filtering probes and empty-UA auth POST bots, diverse `gen-sim`, multi-threaded pure-Rust AdamW + Dropout `train` with 38-tensor finite-difference gradient tests, per-channel INT8 calibration, and `verify-hmdl`), published alongside `haldir-sentinel` in GitHub Releases (`SHA256SUMS` + Sigstore provenance).
+
 ## [0.2.25] - 2026-12-21
 
 ### Changed

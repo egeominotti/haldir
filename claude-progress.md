@@ -2,6 +2,15 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Haldir Sentinel (`v0.3.0` Release) — Model Hardening (`sentinel-v2.hmdl` 19/19 Heavy + OOD Pass), Full Docs & Proxmox Release Verification
+
+- **Model Hardening & Blind Generalization (`crates/haldir-sentinel-train/src/{caddy_extract,sim_benign,sim_attacks}.rs`)**:
+  - Split `sim_benign.rs` (desktop/mobile browsers, iOS/Android PWA AJAX polling, authenticated cached-asset SPAs, single-section & mixed good crawlers, payment webhooks) and generalized `sim_attacks.rs` (desktop Chrome/Firefox/Safari Playwright AI agents, human-jitter rotating-browser-UA scrapers across custom URL structures, single-UA CLI harvesters, full-browser-header ultra-slow credential stuffers across Chrome/Firefox/Safari, and weird-method 0-day API loops); filtered empty-UA non-GET auth POST bots in `caddy_extract.rs` so live login bots never poison benign training sets.
+  - Trained & verified `sentinel-v2.hmdl` (`model_id=cf8d389c218c007fccf621c166a3a4db`, `2,140,493 B`, `ML-DSA-65` verified; `2,380` strictly held-out real 6-server benign windows + `12,000` hardened sim windows, `11,490` train / `2,890` val): `tarpit (>= 0.9200)` `benign_fpr=0.0000%`, `attack_recall=100.00%`.
+  - **Heavy Adversarial + Blind OOD Generalization Audit (`19/19 PASS`)**: `0.0%` FP on `B1..B7`, `OOD_B1..B3`, and 10-shopper Corporate CGNAT; `100.0%` tarpit recall on `R1..R5` and `OOD_R1..R4`; `0.35%` (`7/1,974`) across 6 servers' unseen tail logs; `29,086 events/sec` on 50,000-event / 10,000-IP saturation flood.
+- **Public Docs Site (`docs-site/`) & Version `0.3.0`**:
+  - Added dedicated `docs-site/src/content/docs/docs/sentinel.mdx`, updated `astro.config.mjs`, `DOC_ORDER`, `HomeLanding.astro`, `llms.txt.ts`, `README.md`, `CHANGELOG.md`, and 6 docs pages to `v0.3.0` (`20` Kani proofs, `15` fuzz targets, `7` kill-chain layers, `8.95 MiB` + `203.7 KiB` Sentinel).
+
 ## Haldir Sentinel (`v0.3.0` target, `feat/haldir-sentinel`) — Release Packaging, Proxmox KVM Verification & Real Fleet Calibration
 
 - **Release Packaging (`.github/workflows/release.yml`)**:

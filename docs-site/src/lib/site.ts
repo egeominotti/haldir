@@ -16,6 +16,7 @@ export const DOC_ORDER = [
   'docs/detection',
   'docs/faq',
   'docs/zero-rule-waf',
+  'docs/sentinel',
   'docs/parallel-deception',
   'docs/proxies',
   'docs/waf-sinks',

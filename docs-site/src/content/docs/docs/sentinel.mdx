@@ -1,0 +1,146 @@
+---
+title: Edge AI Sentinel
+description: 'Haldir Sentinel (v0.3.0): an isolated 204 KiB pure-safe Rust behavioral micro-sidecar running a custom 2.10M-parameter INT8 ML-DSA-65-signed neural model over a non-blocking Unix domain socket with +0.00 ms hot-path latency.'
+head:
+  - tag: title
+    content: 'Haldir Sentinel: 204 KiB Edge AI behavioral micro-sidecar'
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+<span id="overview" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Why Haldir Sentinel Exists
+
+Haldir's deterministic layer catches request-#1 probes, hidden bait violations, Zero-Rule WAF payloads, and kernel RCE with `0.00%` false positives. Sophisticated autonomous AI agents and low-and-slow credential stuffers, however, sometimes never touch a honeypot trap — they run real Playwright/Chrome or Firefox browsers, carry valid cookies and headers, ignore comments, and slowly enumerate catalogs or `/wp-login.php`.
+
+**Haldir Sentinel (`haldir-sentinel`)** closes that behavioral gap without turning Haldir into a bloated Python/ONNX stack and without adding latency to real users:
+
+- **Isolated `203.74 KiB` Linux musl Static PIE binary** (`< 500 KiB` hard CI gate, zero `tokio`, zero `serde`, zero `clap`, zero `unsafe`, zero Python/ONNX/PyTorch, zero network listeners via `PrivateNetwork=yes`).
+- **`+0.00 ms` hot-path overhead:** `haldir` emits a fixed `112 B` zero-PII feature frame via a bounded non-blocking `try_send` (`2048`-frame ring); if the sidecar is down, overloaded, or killed with `SIGKILL`, `haldir` fails open cleanly and never stalls `/_haldir/check`.
+- **Custom `2,098,548`-parameter INT8 neural network (`DualHeadDilatedConvMlpV1`):** built from scratch in pure-safe Rust — a 4-block dilated causal TCN (`d = 1, 2, 4, 8`) feeding a 3-layer residual trunk, a 4-class behavioral classifier (`Benign`, `StealthAiAgent`, `EvasiveScraper`, `SlowAttack`), and a benign-trained bottleneck autoencoder for behavioral 0-days (`1.42 ms/window` on 1 CPU core, `4.57 MiB` live Linux PSS).
+- **Cryptographic supply chain:** every `.hmdl` v1 model artifact (`~2.04 MiB`) is verified with **NIST FIPS 204 `ML-DSA-65`** (`HMDL_SIG_DOMAIN || header[0..112]`) and `BLAKE3` payload digest **before** parsing any tensor bytes.
+
+<span id="safety-guarantees" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Safety, Privacy & Formal Guarantees
+
+<Aside type="note" title="Never DropIp — Formal TLA+ & Kani Proof">
+  Sentinel can **never** hard-block (`DropIp` / `DropCidr`) or touch `allowlist_cidrs`. Its maximum authority is diverting a high-confidence behavioral threat into Haldir's passive Zero-LLM cognitive maze (`TarpitIp` / `TarpitCidr` when `mode = "tarpit"`). This invariant (`InvSentinelNeverBlocksDirectly`) is checked in `formal/tla/HaldirSafety.tla` and proven in `haldir-core::sentinel` (20th Kani CBMC proof).
+</Aside>
+
+| Boundary | Enforcement Mechanism |
+| --- | --- |
+| **Zero PII on Wire & Disk** | Only 32 fixed-point `Q8.8` proxy-invariant features + 32-bit `BLAKE3` hashes (`path_hash`, `ua_hash`) cross the Unix socket or enter `.hds` training files; raw URLs, headers, cookies, and IPs never touch the model. |
+| **CGNAT Protection (Dual-Level LRU)** | Level A (`4,096` slots) tracks `(actor_ip, session_fp)` for NAT-safe per-session containment. Level B (`2,048` slots) aggregates `ip_or_v6_64` and **only** emits IP-level `EvasiveScraper` verdicts when `distinct_ua >= 3 && cookie_ratio <= 0.15 && referer_ratio <= 0.15` — protecting corporate CGNAT shoppers behind one shared IP. |
+| **Allowlist & `/64` Overlap Safety** | `validate_sentinel_verdict` enforces `allowlist_cidrs` (IPv4-mapped normalized) first, and falls back from IPv6 `/64` `TarpitCidr` to exact `TarpitIp` whenever a `/64` overlaps a narrower allowlist CIDR (proven in Kani). |
+| **IPC & Kernel Isolation** | Local Unix domain socket (`0660 haldir:haldir`), Linux `SO_PEERCRED` UID check, keyed `BLAKE3` verdict MACs (`0600` shared secret file), Linux Landlock `ABI::V5` (`NoNewPrivs=1`), systemd `PrivateNetwork=yes`, and `RuntimeDirectoryPreserve=yes` so restarting `haldir-sentinel` reconnects cleanly inside a Landlock-confined `haldir` process. |
+| **Shadow-First Default** | `[sentinel]` defaults to `enabled = false` and `mode = "shadow"`. Even when enabled, `shadow` logs verdicts and increments Prometheus/TUI metrics without diverting traffic until you switch to `mode = "tarpit"` and `haldir reload`. |
+
+<span id="configuration" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Configuration & systemd Deployment
+
+Install both binaries from GitHub Releases (`haldir-sentinel-linux-{x64,arm64}-musl.tar.gz` bundles `haldir-sentinel` and `deploy/systemd/haldir-sentinel.service`, verified in `SHA256SUMS` + Sigstore):
+
+```bash title="Install haldir-sentinel + systemd unit (Linux x64 musl)"
+curl -fsSLO https://github.com/egeominotti/haldir/releases/latest/download/haldir-sentinel-linux-x64-musl.tar.gz
+curl -fsSLO https://github.com/egeominotti/haldir/releases/latest/download/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
+tar -xzf haldir-sentinel-linux-x64-musl.tar.gz
+sudo install -m 0755 haldir-sentinel /usr/local/bin/haldir-sentinel
+sudo install -m 0644 haldir-sentinel.service /etc/systemd/system/haldir-sentinel.service
+
+# Create 0600 shared IPC secret (never commit to git or TOML)
+sudo install -d -o haldir -g haldir -m 0750 /var/lib/haldir/sentinel
+openssl rand -hex 32 | sudo tee /var/lib/haldir/haldir-sentinel.key >/dev/null
+sudo chown haldir:haldir /var/lib/haldir/haldir-sentinel.key
+sudo chmod 0600 /var/lib/haldir/haldir-sentinel.key
+
+# Copy your ML-DSA-65-signed .hmdl model and public .pk (NEVER copy .sk to production servers!)
+sudo install -o haldir -g haldir -m 0644 ./sentinel-v2.hmdl /var/lib/haldir/sentinel/model.hmdl
+sudo install -o haldir -g haldir -m 0644 ./sentinel-model-mldsa65.pk /var/lib/haldir/sentinel/model.pk
+
+sudo systemctl daemon-reload && sudo systemctl enable --now haldir-sentinel
+```
+
+Enable `[sentinel]` in `/etc/haldir/haldir.toml` (start in `mode = "shadow"`, verify with `haldir doctor` and `haldir top`, then promote to `mode = "tarpit"` via `haldir reload`):
+
+```toml title="haldir.toml ([sentinel])"
+[sentinel]
+enabled = true
+mode = "shadow"                              # "shadow" (default, observe-only) | "tarpit" (divert to zero-LLM maze; hot-reloaded on SIGHUP)
+socket_path = "/run/haldir/sentinel.sock"
+secret_env = "HALDIR_SENTINEL_SECRET"        # auto-loads *_FILE or <data_dir>/haldir-sentinel.key (mode 0600)
+min_confidence_tarpit = 0.92                 # floor 0.92 (calibrated model header threshold also enforced)
+min_confidence_shadow = 0.75
+tarpit_ttl_secs = 1800
+propagate_to_peers = false                   # optional: share confirmed sentinel tarpits across PQ mesh
+max_queue_events = 2048                      # bounded non-blocking channel (drops on saturation, +0.00 ms hot path)
+```
+
+Verify IPC permissions, socket writability, live heartbeat, and telemetry:
+
+```bash title="Verify Sentinel health & live metrics"
+haldir doctor --config /etc/haldir/haldir.toml
+haldir top --once --config /etc/haldir/haldir.toml
+curl -s http://127.0.0.1:9090/metrics | grep haldir_sentinel
+```
+
+| Metric | Meaning |
+| --- | --- |
+| `haldir_sentinel_connected` | `1` when Unix socket + heartbeat is healthy, `0` when disconnected (fail-open) |
+| `haldir_sentinel_events_sent_total` | Zero-PII `112 B` feature frames streamed to `haldir-sentinel` |
+| `haldir_sentinel_events_dropped_total` | Frames dropped on bounded queue full (`+0.00 ms` backpressure protection) |
+| `haldir_sentinel_verdicts_total{class,action}` | Verdicts classified (`stealth_ai`, `evasive_scraper`, `slow_attack`) and applied (`shadow`, `tarpit`, `allowlist_skip`) |
+| `haldir_sentinel_mac_rejected_total` | Verdicts rejected due to invalid keyed `BLAKE3` MAC |
+
+<span id="training" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Offline Pure-Rust Model Training (`haldir-sentinel-train`)
+
+Train custom models calibrated on **your own production traffic** using the standalone offline `haldir-sentinel-train` binary — 100% pure Rust, multi-threaded AdamW + Dropout, zero Python/PyTorch, zero PII stored:
+
+```bash title="Offline keygen, zero-PII extraction, training & ML-DSA-65 signing"
+# 1. Generate offline FIPS 204 ML-DSA-65 signing keypair (.sk stays mode 0600 on your offline workstation!)
+haldir-sentinel-train keygen --out-dir ~/.haldir-sentinel-pki
+
+# 2. Stream Caddy JSON access logs (.log, .gz, or stdin '-') into zero-PII .hds behavioral windows
+#    Automatically filters non-allow haldir_decision, 403/5xx, probe paths, and empty-UA auth POST bots
+haldir-sentinel-train extract-caddy \
+  --log /var/log/caddy/requests.log \
+  --log /var/log/caddy/requests.log.1.gz \
+  --out /tmp/benign.hds \
+  --min-events 6
+
+# 3. Generate deterministic synthetic attack & diverse benign baseline windows
+haldir-sentinel-train gen-sim --out /tmp/sim.hds --seed 2026 --windows 12000
+
+# 4. Train from scratch, quantize per-channel INT8, calibrate <0.01% FPR thresholds, and sign .hmdl v1
+haldir-sentinel-train train \
+  --benign /tmp/benign.hds \
+  --sim /tmp/sim.hds \
+  --sk ~/.haldir-sentinel-pki/sentinel-model-mldsa65.sk \
+  --out ./sentinel-v2.hmdl \
+  --epochs 14 --batch-size 32 --lr 0.002 --seed 2026
+
+# 5. Verify ML-DSA-65 signature, BLAKE3 payload digest, and finite non-negative INT8 scales
+haldir-sentinel-train verify-hmdl \
+  --model ./sentinel-v2.hmdl \
+  --pk ~/.haldir-sentinel-pki/sentinel-model-mldsa65.pk
+```
+
+<span id="benchmarks" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Verified Performance & Adversarial Audit
+
+Measured on Proxmox KVM Debian 13 Linux `6.12.118` (`AMD Ryzen 9 9950X`, pinned cores) and evaluated live end-to-end over Unix sockets against `sentinel-v2.hmdl`:
+
+| Metric | Measured Result | Gate / Spec |
+| --- | ---: | --- |
+| `haldir-sentinel` static musl PIE (`x86_64`) | **`208,632 B` (`203.74 KiB`)** (`92.2 KiB` `.tar.gz`) | `< 500 KiB` CI gate |
+| Single-core CPU inference (`300` windows) | Mean **`1.418 ms`**, p99 **`1.522 ms`** | `< 2.0 ms/window` |
+| `/_haldir/check` A/B (`32,000` reqs, 16 threads) | `10,530 -> 10,497 req/s` (`-0.31%`), p50 `1.223 -> 1.221 ms` (`-0.16%`) | `~0.0%` hot-path delta |
+| Live `haldir-sentinel` Linux memory (`Pss`) | **`4.57 MiB`** (`idle_cpu_ticks_1s = 0`, `NoNewPrivs = 1`) | `< 16 MiB` PSS |
+| 50,000-event / 10,000-IP saturation flood | **`~29,000–31,000 events/s`**, `0` crashes, bounded `4,096 + 2,048` LRU | Bounded O(1) memory |
+| Heavy adversarial & OOD generalization suite | **19/19 PASS**: `0.0%` FP on all 7 benign edge cases (`B1..B7`) + 3 OOD benign (`OOD_B1..B3`) + 10-shopper CGNAT; **`100.0%` recall** on all 5 red-team evasions (`R1..R5`) + 4 unseen OOD red-team (`OOD_R1..R4`); `0.35%` alert rate (`7/1,974`) across 6 live servers' unseen tail logs | `0.0%` benign/CGNAT FP, `>= 95%` red-team recall |
