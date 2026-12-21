@@ -172,6 +172,7 @@ fn symbolic_inline_policy(allow_net: Ipv4Net) -> HaldirConfig {
         },
         waf: crate::policy::WafConfig::default(),
         decoy_services: crate::policy::DecoyServicesConfig::default(),
+        sentinel: crate::policy::SentinelConfig::default(),
     }
 }
 

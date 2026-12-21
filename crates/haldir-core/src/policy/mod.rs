@@ -11,6 +11,7 @@ mod detection;
 mod enforce;
 mod observability;
 mod runtime;
+mod sentinel;
 mod ssh_storage;
 mod surfaces;
 mod waf;
@@ -20,6 +21,7 @@ pub use detection::{CanaryConfig, ClassifierConfig, TetragonConfig};
 pub use enforce::{EnforceConfig, MAX_PEER_URLS};
 pub use observability::ObservabilityConfig;
 pub use runtime::{LlmConfig, RouterConfig};
+pub use sentinel::{SentinelConfig, SentinelMode};
 pub use ssh_storage::{SshConfig, StorageConfig};
 pub use surfaces::HttpConfig;
 pub use waf::{
@@ -132,6 +134,7 @@ pub struct HaldirConfig {
     pub observability: ObservabilityConfig,
     pub waf: WafConfig,
     pub decoy_services: DecoyServicesConfig,
+    pub sentinel: SentinelConfig,
 }
 
 impl Default for HaldirConfig {
@@ -169,6 +172,7 @@ struct RawHaldirConfig {
     waf: WafConfig,
     #[serde(default)]
     decoy_services: DecoyServicesConfig,
+    sentinel: SentinelConfig,
 }
 
 impl Default for RawHaldirConfig {
@@ -195,6 +199,7 @@ impl Default for RawHaldirConfig {
             observability: ObservabilityConfig::default(),
             waf: WafConfig::default(),
             decoy_services: DecoyServicesConfig::default(),
+            sentinel: SentinelConfig::default(),
         }
     }
 }
@@ -228,6 +233,7 @@ impl From<RawHaldirConfig> for HaldirConfig {
             observability: raw.observability,
             waf: raw.waf,
             decoy_services: raw.decoy_services,
+            sentinel: raw.sentinel,
         }
     }
 }
@@ -275,6 +281,7 @@ impl HaldirConfig {
         self.observability.validate()?;
         self.waf.validate()?;
         self.decoy_services.validate()?;
+        self.sentinel.validate()?;
         if self.http.peer_listen_addr.is_some() && self.enforce.peer_secret_env.is_none() {
             return Err(ConfigError::InvalidValue {
                 field: "enforce.peer_secret_env",

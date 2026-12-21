@@ -14,6 +14,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 haldir-core = { path = "../crates/haldir-core" }
 haldir-decoy = { path = "../crates/haldir-decoy" }
+haldir-sentinel-proto = { path = "../crates/haldir-sentinel-proto" }
 haldir-tetragon = { path = "../crates/haldir-tetragon" }
 
 [[bin]]
@@ -103,6 +104,20 @@ bench = false
 [[bin]]
 name = "fuzz_response_dlp"
 path = "fuzz_targets/fuzz_response_dlp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_hmdl_parser"
+path = "fuzz_targets/fuzz_hmdl_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sentinel_wire"
+path = "fuzz_targets/fuzz_sentinel_wire.rs"
 test = false
 doc = false
 bench = false

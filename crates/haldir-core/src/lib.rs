@@ -11,6 +11,7 @@ pub mod mcp_trap;
 pub mod policy;
 pub mod proxy_v2;
 pub mod router;
+pub mod sentinel;
 pub mod tarpit;
 pub mod vfs;
 pub mod waf;
@@ -61,11 +62,18 @@ pub use mcp_trap::{
 pub use policy::{
     BlockedAiSink, CanaryConfig, ClassifierConfig, ConfigError, DecoyServicesConfig,
     DeploymentMode, EnforceConfig, FirewallBackend, HaldirConfig, HttpConfig, LlmConfig, LogFormat,
-    ObservabilityConfig, RouterConfig, SshConfig, StorageConfig, TetragonConfig, WafConfig,
-    WafMode,
+    ObservabilityConfig, RouterConfig, SentinelConfig, SentinelMode, SshConfig, StorageConfig,
+    TetragonConfig, WafConfig, WafMode,
 };
 pub use proxy_v2::{ProxyV2Error, ProxyV2Parse, parse_proxy_v2_header};
 pub use router::{LlmTier, ReservationId, RouterLimits, RouterState, try_allocate_budget};
+pub use sentinel::{
+    EVENT_FRAME_LEN, ExtractedStaticFeatures, HEARTBEAT_FRAME_LEN, MAX_VERDICT_SKEW_MS,
+    RawRequestView, SentinelClass, SentinelEventFrame, SentinelHeartbeatFrame,
+    SentinelVerdictDecision, SentinelVerdictFrame, TargetScope, VERDICT_FRAME_LEN,
+    VerdictTrigger, WireError, extract_static_features, sign_verdict_mac,
+    validate_sentinel_verdict, verify_verdict_mac,
+};
 pub use tarpit::{
     CamouflageProfile, CognitiveTarpit, MazeTemplate, PassiveDirectiveKind, PassiveOnlySanitizer,
     SafeDeceptionPayload, SanitizerViolation, TarpitResponse,

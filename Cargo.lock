@@ -1252,6 +1252,7 @@ dependencies = [
  "aho-corasick",
  "base64 0.22.1",
  "blake3",
+ "haldir-sentinel-proto",
  "hmac",
  "ipnet",
  "proptest",

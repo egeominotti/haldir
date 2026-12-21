@@ -18,6 +18,7 @@ pub enum KillChainLayer {
     InternalApiDecoy,
     SshHoneypot,
     DecoyService,
+    EdgeSentinel,
     KernelTetragon,
 }
 
@@ -29,6 +30,7 @@ impl KillChainLayer {
             Self::InternalApiDecoy => "internal_api_decoy",
             Self::SshHoneypot => "ssh_honeypot",
             Self::DecoyService => "decoy_service",
+            Self::EdgeSentinel => "edge_sentinel",
             Self::KernelTetragon => "kernel_tetragon",
         }
     }
@@ -86,6 +88,9 @@ pub fn classify_audit_event(ev: &AuditRecord) -> (KillChainLayer, KillChainStage
     }
     if has(&["internal_api:"]) {
         return (KillChainLayer::InternalApiDecoy, KillChainStage::Recon);
+    }
+    if has(&["edge_sentinel:"]) {
+        return (KillChainLayer::EdgeSentinel, KillChainStage::Recon);
     }
     if ev.canary_kind == Some(CanaryKind::SshPubKey) {
         return (KillChainLayer::SshHoneypot, KillChainStage::CredentialHarvest);
