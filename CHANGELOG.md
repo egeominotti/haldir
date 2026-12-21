@@ -5,6 +5,14 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.13] - 2026-12-21
+
+### Fixed
+
+- **Cilium Tetragon Anti-RCE Policy Linux 6.12 eBPF Verifier & Zero-FP Hardening (`haldir-cli`, `deploy/tetragon/`)**:
+  - Switched `matchBinaries` in `haldir tetragon emit-rce-policy` (`tetragon_policy.rs`) and `deploy/tetragon/haldir-anti-rce-privesc.yaml` from `operator: "Prefix"` to `operator: "In"`, fixing the Linux `6.12` `bpf_multi_kprobe_v61.o` 8-map `string_prefix_map_8` limit when combining `--app-dir` and `--deny-egress` while cutting kernel BPF map memory by **5×** (`4.95 MB -> 910 kB`, verified live on Proxmox Debian 13 Linux `6.12.118`).
+  - Replaced bare `/usr/bin/python` / `/usr/local/bin/python` in `DEFAULT_BACKEND_BINARIES` with explicit dedicated web/app server binaries (`php-fpm8.{0..4}`, `apache2`, `httpd`, `nginx`, `caddy`, `node`, `java`, `ruby`, `gunicorn`, `uvicorn`) after live production soak on `dmluxurybrands-com` and `modernist-shop-com` caught legitimate root Python daemons (`/usr/bin/python3`) tripping the policy (`0%` FP on `php-fpm8.4`/`php-fpm8.3`).
+
 ## [0.2.12] - 2026-12-21
 
 ### Added

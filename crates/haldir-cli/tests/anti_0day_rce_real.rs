@@ -24,8 +24,18 @@ fn tetragon_anti_rce_policy_renders_detect_and_enforce_variants_with_valid_hooks
     assert!(detect_yaml.contains("call: \"sys_ptrace\""));
     assert!(detect_yaml.contains("call: \"sys_setuid\""));
     assert!(detect_yaml.contains("call: \"security_file_open\""));
-    assert!(detect_yaml.contains("/usr/sbin/php-fpm"));
+    assert!(detect_yaml.contains("operator: \"In\""));
+    assert!(
+        !detect_yaml.contains("matchBinaries:\n            - operator: \"Prefix\""),
+        "matchBinaries must use `In` to avoid Linux 6.12 string_prefix_map_8 overflow"
+    );
+    assert!(detect_yaml.contains("/usr/sbin/php-fpm8.4"));
+    assert!(detect_yaml.contains("/usr/sbin/php-fpm8.3"));
     assert!(detect_yaml.contains("/usr/bin/node"));
+    assert!(
+        !detect_yaml.contains("\"/usr/bin/python\"") && !detect_yaml.contains("\"/usr/local/bin/python\""),
+        "default backend binaries must not include bare /usr/bin/python (root OS daemons)"
+    );
     assert!(detect_yaml.contains("/memfd:"));
     assert!(
         !detect_yaml.contains("action: Sigkill"),

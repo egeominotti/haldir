@@ -2,6 +2,12 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Verified `v0.2.13` Tetragon Anti-RCE Linux 6.12 eBPF & Zero-FP Fix (Proxmox KVM Lab + Prod Soak)
+
+- **Promoted 2 Real Findings from Proxmox Debian 13 KVM Lab (`6.12.118`) & Live Cycle 17 Prod Soak**:
+  - Switched `matchBinaries` from `Prefix` to `In` (`tetragon_policy.rs`) — resolves Linux 6.12 `string_prefix_map_8` 8-map overflow with `--app-dir` + `--deny-egress` and slashes BPF RAM 5× (`4.95 MB -> 910 kB`), verified live with 6/6 kernel `SIGKILL (-9)` exploit kills + 0% FP benign worker pass on VM `906`.
+  - Removed bare `/usr/bin/python` from `DEFAULT_BACKEND_BINARIES` (replaced with explicit `php-fpm8.{0..4}`, `gunicorn`, `uvicorn`, `node`, `nginx`, `apache2`, `httpd`, `caddy`, `java`, `ruby`) so root OS Python daemons never false-positive.
+
 ## Verified `v0.2.12` Backend-Agnostic Anti-0-Day RCE, Exfiltration DLP & Landlock Backend Sandbox
 
 - **Inline Response Exfiltration / DLP Guard (`haldir-core`, `haldir-http`, `fuzz/`)**:

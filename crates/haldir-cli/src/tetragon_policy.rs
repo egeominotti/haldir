@@ -8,17 +8,23 @@ use clap::ValueEnum;
 use crate::error::CliError;
 
 const DEFAULT_BACKEND_BINARIES: &[&str] = &[
-    "/usr/sbin/php-fpm",
+    "/usr/sbin/php-fpm8.4",
+    "/usr/sbin/php-fpm8.3",
+    "/usr/sbin/php-fpm8.2",
+    "/usr/sbin/php-fpm8.1",
+    "/usr/sbin/php-fpm8.0",
     "/usr/sbin/apache2",
     "/usr/sbin/httpd",
     "/usr/sbin/nginx",
+    "/usr/bin/caddy",
     "/usr/bin/node",
     "/usr/local/bin/node",
-    "/usr/bin/python",
-    "/usr/local/bin/python",
     "/usr/bin/java",
     "/usr/bin/ruby",
-    "/usr/bin/caddy",
+    "/usr/bin/gunicorn",
+    "/usr/local/bin/gunicorn",
+    "/usr/bin/uvicorn",
+    "/usr/local/bin/uvicorn",
 ];
 
 const RCE_CHILD_POSTFIXES: &[&str] = &[
@@ -216,7 +222,7 @@ fn validate_abs_path<'a>(raw: &'a str, field: &str) -> Result<&'a str, CliError>
 }
 
 fn write_selector_binaries(out: &mut String, binaries: &[String]) {
-    out.push_str("        - matchBinaries:\n            - operator: \"Prefix\"\n              values:\n");
+    out.push_str("        - matchBinaries:\n            - operator: \"In\"\n              values:\n");
     for bin in binaries {
         let _ = writeln!(out, "                - \"{bin}\"");
     }
