@@ -155,7 +155,7 @@ pub(crate) async fn record_direct_enforcement_durable(
     Ok(())
 }
 
-fn emit_audit_log(audit: &AuditRecord) {
+pub(crate) fn emit_audit_log(audit: &AuditRecord) {
     let (actor_type, client_ip, session_fp, workload) = match &audit.actor {
         ActorKey::Ip(ip) => ("ip", Some(canonical_ip(*ip)), None, None),
         ActorKey::Session { ip, fingerprint } => (

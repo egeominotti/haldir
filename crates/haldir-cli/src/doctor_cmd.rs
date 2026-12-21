@@ -117,6 +117,7 @@ pub async fn run_doctor(explicit_config: Option<&Path>) -> Result<DoctorReport, 
         check_peer_tls_files(cfg, &mut checks, &mut healthy);
         crate::peer_status_cmd::check_peer_cert_expiry(cfg, &mut checks, &mut healthy);
         check_key_and_db_permissions(cfg_path, cfg, &mut checks, &mut healthy);
+        crate::doctor_sentinel::check_sentinel(cfg_path, cfg, &mut checks, &mut healthy).await;
         check_tetragon_kernel_compat(cfg, &mut checks);
         check_live_daemon(cfg, &mut checks).await;
     }

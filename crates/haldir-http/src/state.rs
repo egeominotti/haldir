@@ -20,6 +20,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_rustls::TlsAcceptor;
 
 use crate::persist::deterministic_canary_id;
+use crate::sentinel_client::SentinelHandle;
 
 const DEFAULT_PROXY_V2_TIMEOUT_MS: u64 = 250;
 const DEFAULT_TLS_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
@@ -73,6 +74,7 @@ pub struct HttpServerConfig {
     pub tarpit_max_chunks: usize,
     pub tarpit_max_sessions: usize,
     pub peer_secret: Option<Vec<u8>>,
+    pub sentinel_secret: Option<Vec<u8>>,
     pub landlock_enforced: bool,
 }
 
@@ -91,6 +93,7 @@ impl HttpServerConfig {
             tarpit_max_chunks: DEFAULT_TARPIT_MAX_CHUNKS,
             tarpit_max_sessions: DEFAULT_TARPIT_MAX_SESSIONS,
             peer_secret: None,
+            sentinel_secret: None,
             landlock_enforced: false,
         }
     }
@@ -98,6 +101,12 @@ impl HttpServerConfig {
     /// Attaches the shared HMAC-v2 secret authenticating peer-to-peer threat federation.
     pub fn with_peer_secret(mut self, peer_secret: Option<Vec<u8>>) -> Self {
         self.peer_secret = peer_secret;
+        self
+    }
+
+    /// Attaches the shared BLAKE3 MAC secret authenticating `haldir-sentinel` verdicts.
+    pub fn with_sentinel_secret(mut self, sentinel_secret: Option<Vec<u8>>) -> Self {
+        self.sentinel_secret = sentinel_secret;
         self
     }
 
@@ -127,6 +136,7 @@ pub(crate) struct HttpConfigSnapshot {
     pub(crate) cached_web_bait: Arc<CachedWebBait>,
     pub(crate) ingest_secret: Arc<Option<Vec<u8>>>,
     pub(crate) peer_secret: Arc<Option<Vec<u8>>>,
+    pub(crate) sentinel_secret: Arc<Option<Vec<u8>>>,
     pub(crate) peer_ml_dsa_verify_keys: Arc<Vec<Vec<u8>>>,
 }
 
@@ -176,6 +186,7 @@ pub(crate) struct HttpState {
     pub(crate) waf_rate_guard: Arc<Mutex<AdaptiveRateGuard>>,
     pub(crate) waf_script_probe_guard: Arc<Mutex<ScriptProbeGuard>>,
     pub(crate) waf_not_found_probe_guard: Arc<Mutex<ScriptProbeGuard>>,
+    pub(crate) sentinel: Option<SentinelHandle>,
 }
 
 impl HttpState {

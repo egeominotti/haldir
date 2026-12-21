@@ -165,6 +165,7 @@ impl HaldirRuntime {
             Some(HaldirHttpServer::bind(
                 HttpServerConfig::new(cfg.clone())
                     .with_peer_secret(secrets.peer_secret.clone())
+                    .with_sentinel_secret(secrets.sentinel_secret.clone())
                     .with_landlock_enforced(ll_active),
                 deps,
             )?)

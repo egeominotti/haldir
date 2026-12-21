@@ -90,6 +90,7 @@ async fn handle_inline_proxy(
                 Ok(req) => req,
                 Err(resp) => return resp,
             };
+            crate::sentinel_hook::maybe_emit_inline(&state, &ctx, req.method(), req.uri(), req.headers());
             if state.policy().http.enable_websocket
                 && crate::ws_proxy::is_websocket_upgrade(req.method(), req.headers())
             {

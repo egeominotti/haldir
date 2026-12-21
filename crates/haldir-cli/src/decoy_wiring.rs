@@ -140,6 +140,7 @@ mod tests {
             node_secret: [0x77u8; 32],
             webhook_secret: None,
             peer_secret: None,
+            sentinel_secret: None,
             ml_dsa_keypair: None,
         };
         let rt = HaldirRuntime::start(

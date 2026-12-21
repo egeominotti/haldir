@@ -81,6 +81,11 @@ pub struct MetricsSnapshot {
     pub peer_unban_received: u64,
     pub outbox_dead_letter_metric: u64,
     pub landlock_enforced: Option<f64>,
+    pub sentinel_connected: Option<f64>,
+    pub sentinel_events_sent: u64,
+    pub sentinel_events_dropped: u64,
+    pub sentinel_verdicts: u64,
+    pub sentinel_verdict_rejected: u64,
     pub exploit_by_kind: Vec<(String, u64)>,
 }
 

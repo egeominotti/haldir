@@ -92,11 +92,12 @@ async fn try_commit_reload(
 
     // Apply HTTP state (including TLS certs) first so any error fails closed without partial updates.
     let http_diff = if let Some(http_reload) = runtime.http_reload.as_ref() {
-        Some(http_reload.apply_with_peer_secret(
+        Some(http_reload.apply_with_all_secrets(
             new_cfg.clone(),
             engine.clone(),
             secrets.ingest_secret,
             secrets.peer_secret,
+            secrets.sentinel_secret,
         )?)
     } else {
         None
@@ -138,6 +139,10 @@ fn collect_restart_required(
             let mut f = Vec::new();
             if prev.mode != next.mode { f.push("mode"); }
             if prev.http.enabled != next.http.enabled { f.push("http.enabled"); }
+            if prev.sentinel.enabled != next.sentinel.enabled { f.push("sentinel.enabled"); }
+            if prev.sentinel.socket_path != next.sentinel.socket_path { f.push("sentinel.socket_path"); }
+            if prev.sentinel.secret_env != next.sentinel.secret_env { f.push("sentinel.secret_env"); }
+            if prev.sentinel.queue_capacity != next.sentinel.queue_capacity { f.push("sentinel.queue_capacity"); }
             f
         }
     };

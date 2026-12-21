@@ -193,6 +193,9 @@ fn evaluate_check(
         warn!(reason = "invalid_path", "forward_auth check failed open after clean scan");
     }
 
+    crate::sentinel_hook::maybe_emit_check(
+        &snap, state.sentinel.as_ref(), &ctx, check_method, raw_path, query, headers, now_ms, allowlisted,
+    );
     metrics::counter!("haldir_check_decisions_total", "decision" => "allow").increment(1);
     Ok(allow_response_with_bait(
         &state.node_secret, &snap, canonical.as_ref(), now_ms, inject_web_canaries && !allowlisted,

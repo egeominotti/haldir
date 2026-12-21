@@ -119,6 +119,8 @@ pub(crate) fn check_key_and_db_permissions(
         let p = PathBuf::from(k);
         if !targets.contains(&p) { targets.push(p); }
     }
+    let sentinel_key = crate::doctor_sentinel::sentinel_secret_file_path(cfg_path, cfg);
+    if let Some(p) = sentinel_key.clone() && !targets.contains(&p) { targets.push(p); }
     let (mut checked, mut warnings) = (0usize, Vec::new());
     for path in &targets {
         let Ok(meta) = fs::symlink_metadata(path) else { continue };
@@ -131,7 +133,10 @@ pub(crate) fn check_key_and_db_permissions(
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = meta.permissions().mode() & 0o777;
-            if mode & 0o177 != 0 {
+            let is_sentinel = sentinel_key.as_ref().is_some_and(|p| p == path);
+            if is_sentinel && (mode & 0o137 != 0) {
+                warnings.push(format!("{} has mode {:04o} (recommend 0600 or 0640)", path.display(), mode));
+            } else if !is_sentinel && (mode & 0o177 != 0) {
                 warnings.push(format!("{} has mode {:04o} (recommend 0600)", path.display(), mode));
             }
         }
@@ -188,6 +193,12 @@ fn check_service_user_readability(
     }
     for pk in &cfg.http.peer_ml_dsa_verify_keys {
         check_path("peer_ml_dsa_verify_key", Path::new(pk), &mut errors);
+    }
+    if cfg.sentinel.enabled {
+        if let Some(sk) = crate::doctor_sentinel::sentinel_secret_file_path(cfg_path, cfg) {
+            check_path("sentinel_key", &sk, &mut errors);
+        }
+        check_path("sentinel_socket", Path::new(&cfg.sentinel.socket_path), &mut errors);
     }
     if errors.is_empty() {
         checks.push(DoctorCheck {

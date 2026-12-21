@@ -10,6 +10,9 @@ use haldir_core::{HaldirConfig, KeyRing};
 use haldir_enforce::PqSigningKeyPair;
 
 use crate::error::CliError;
+use crate::secrets_sentinel::{load_sentinel_secret, warn_if_permissive_key_file};
+
+pub use crate::secrets_sentinel::SENTINEL_KEY_FILENAME;
 
 pub const NODE_KEY_FILENAME: &str = "haldir-node.key";
 pub const PEER_KEY_FILENAME: &str = "haldir-peer.key";
@@ -26,6 +29,7 @@ pub struct LoadedSecrets {
     pub(crate) ingest_secret: Option<Vec<u8>>,
     pub(crate) webhook_secret: Option<Vec<u8>>,
     pub(crate) peer_secret: Option<Vec<u8>>,
+    pub(crate) sentinel_secret: Option<Vec<u8>>,
     pub(crate) ml_dsa_keypair: Option<Arc<PqSigningKeyPair>>,
 }
 
@@ -37,6 +41,7 @@ impl fmt::Debug for LoadedSecrets {
             .field("ingest_secret", &self.ingest_secret.as_ref().map(|_| "<redacted>"))
             .field("webhook_secret", &self.webhook_secret.as_ref().map(|_| "<redacted>"))
             .field("peer_secret", &self.peer_secret.as_ref().map(|_| "<redacted>"))
+            .field("sentinel_secret", &self.sentinel_secret.as_ref().map(|_| "<redacted>"))
             .field("ml_dsa_keypair", &self.ml_dsa_keypair)
             .finish()
     }
@@ -48,12 +53,18 @@ impl LoadedSecrets {
         keyring: KeyRing, node_secret: [u8; 32], ingest_secret: Option<Vec<u8>>,
         webhook_secret: Option<Vec<u8>>, ml_dsa_keypair: Option<Arc<PqSigningKeyPair>>,
     ) -> Self {
-        Self { keyring, node_secret, ingest_secret, webhook_secret, peer_secret: None, ml_dsa_keypair }
+        Self { keyring, node_secret, ingest_secret, webhook_secret, peer_secret: None, sentinel_secret: None, ml_dsa_keypair }
     }
 
     /// Attaches the shared HMAC-v2 secret authenticating peer-to-peer threat federation.
     pub fn with_peer_secret(mut self, peer_secret: Option<Vec<u8>>) -> Self {
         self.peer_secret = peer_secret;
+        self
+    }
+
+    /// Attaches the shared BLAKE3 MAC secret authenticating `haldir-sentinel` verdicts.
+    pub fn with_sentinel_secret(mut self, sentinel_secret: Option<Vec<u8>>) -> Self {
+        self.sentinel_secret = sentinel_secret;
         self
     }
 }
@@ -128,8 +139,10 @@ pub fn load_secrets_for_config(cfg: &HaldirConfig) -> Result<LoadedSecrets, CliE
         return Err(CliError::Secret("peer federation is configured without a readable enforce.peer_secret_env, *_FILE, or <data_dir>/haldir-peer.key".to_owned()));
     }
     let ml_dsa_keypair = load_ml_dsa_keypair(&data_dir)?;
+    let sentinel_secret = load_sentinel_secret(cfg, &data_dir)?;
     Ok(LoadedSecrets::from_parts(keyring, node_secret, ingest_secret, webhook_secret, ml_dsa_keypair)
-        .with_peer_secret(peer_secret))
+        .with_peer_secret(peer_secret)
+        .with_sentinel_secret(sentinel_secret))
 }
 
 pub(crate) fn sqlite_data_dir(sqlite_path: &str) -> PathBuf {
@@ -281,15 +294,3 @@ fn load_ml_dsa_keypair(data_dir: &Path) -> Result<Option<Arc<PqSigningKeyPair>>,
     let kp = PqSigningKeyPair::from_bytes(&pk_bytes, &sk_bytes)?;
     Ok(Some(Arc::new(kp)))
 }
-
-#[cfg(unix)]
-fn warn_if_permissive_key_file(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(path) && (meta.permissions().mode() & 0o077) != 0 {
-            tracing::warn!(path = %path.display(), mode = format_args!("{:04o}", meta.permissions().mode() & 0o777),
-                "private key or secret file has permissive group/world permissions; recommend chmod 0600");
-        }
-}
-
-#[cfg(not(unix))]
-fn warn_if_permissive_key_file(_path: &Path) {}

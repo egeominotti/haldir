@@ -19,6 +19,7 @@ use crate::http3::{BoundHttp3, attach_alt_svc, bind_http3, serve_http3};
 use crate::inline_proxy::build_inline_router;
 use crate::peer_sync::{build_peer_router, load_peer_verify_keys};
 use crate::reload::{HttpReloadHandle, register_policy_canaries};
+use crate::sentinel_client::{init_sentinel_channel, run_optional_bridge};
 use crate::standalone::build_standalone_router;
 use crate::state::{
     CachedWebBait, HttpConfigSnapshot, HttpDeps, HttpError, HttpServerConfig, HttpState,
@@ -41,6 +42,7 @@ pub struct HaldirHttpServer {
     check_listener: Option<StdTcpListener>,
     peer_listener: Option<StdTcpListener>,
     http3_bound: Option<BoundHttp3>,
+    sentinel_rx: Option<tokio::sync::mpsc::Receiver<haldir_core::SentinelEventFrame>>,
     local_addr: SocketAddr,
     admin_addr: SocketAddr,
     check_addr: Option<SocketAddr>,
@@ -150,9 +152,12 @@ impl HaldirHttpServer {
         let config_snapshot = HttpConfigSnapshot {
             policy: Arc::clone(&startup_policy), canary_engine,
             cached_web_bait: Arc::new(cached_web_bait), ingest_secret: Arc::new(deps.ingest_secret),
-            peer_secret: Arc::new(cfg.peer_secret),
+            peer_secret: Arc::new(cfg.peer_secret), sentinel_secret: Arc::new(cfg.sentinel_secret),
             peer_ml_dsa_verify_keys: Arc::new(peer_ml_dsa_verify_keys),
         };
+        let (sentinel, sentinel_rx) = init_sentinel_channel(
+            startup_policy.sentinel.enabled, startup_policy.sentinel.queue_capacity,
+        );
         let state = HttpState {
             inline_permits: Arc::new(Semaphore::new(startup_policy.http.inline_proxy_permits)),
             tarpit_permits: Arc::new(Semaphore::new(startup_policy.http.tarpit_permits)),
@@ -174,10 +179,10 @@ impl HaldirHttpServer {
             actors: Arc::new(Mutex::new(HashMap::new())), mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
             mcp_progress: Arc::new(Mutex::new(HashMap::new())), waf_rate_guard: Arc::new(Mutex::new(AdaptiveRateGuard::new())),
             waf_script_probe_guard: Arc::new(Mutex::new(ScriptProbeGuard::new())),
-            waf_not_found_probe_guard: Arc::new(Mutex::new(ScriptProbeGuard::new())),
+            waf_not_found_probe_guard: Arc::new(Mutex::new(ScriptProbeGuard::new())), sentinel,
         };
         Ok(Self {
-            state, startup_policy, startup_tarpit, main_listener, admin_listener, check_listener, peer_listener, http3_bound,
+            state, startup_policy, startup_tarpit, main_listener, admin_listener, check_listener, peer_listener, http3_bound, sentinel_rx,
             local_addr, admin_addr, check_addr, peer_addr, proxy_v2_read_timeout: cfg.proxy_v2_read_timeout,
             tls_handshake_timeout: cfg.tls_handshake_timeout.max(Duration::from_millis(1)),
             header_read_timeout: cfg.header_read_timeout.max(Duration::from_millis(1)), max_connections,
@@ -198,6 +203,7 @@ impl HaldirHttpServer {
 
     /// Serves all configured listeners concurrently until `shutdown_rx` transitions to `true`.
     pub async fn serve(self, shutdown_rx: watch::Receiver<bool>) -> Result<(), HttpError> {
+        let startup_socket = std::path::PathBuf::from(&self.startup_policy.sentinel.socket_path);
         spawn_camouflage_probe(
             self.state.http_client.clone(), self.startup_policy, self.state.node_secret,
             Arc::clone(&self.state.tarpit), self.startup_tarpit,
@@ -265,10 +271,14 @@ impl HaldirHttpServer {
             }
         };
         let (sm, sa) = (self.state.clone(), self.state.clone());
+        let sentinel_pair = self.state.sentinel.clone().zip(self.sentinel_rx).map(|(h, rx)| {
+            (h, rx, startup_socket)
+        });
+        let sentinel_fut = run_optional_bridge(sentinel_pair, self.state.clone(), shutdown_rx.clone());
         tokio::try_join!(
             accept_loop(main_listener, main_router, sm, tls_slot, main_opts, shutdown_rx.clone()),
             accept_loop(admin_listener, admin_router, sa, None, internal_opts, shutdown_rx.clone()),
-            check_fut, peer_fut, h3_fut,
+            check_fut, peer_fut, h3_fut, sentinel_fut,
         )?;
         Ok(())
     }
@@ -280,17 +290,11 @@ fn bind_optional_listener(
     let Some(addr) = raw else { return Ok((None, None)); };
     let listener = bind_std_listener(addr.trim())?;
     let bound = listener.local_addr()?;
-    if conflicts.contains(&bound) {
-        return Err(HttpError::InvalidConfig(conflict_msg.to_owned()));
-    }
+    if conflicts.contains(&bound) { return Err(HttpError::InvalidConfig(conflict_msg.to_owned())); }
     Ok((Some(listener), Some(bound)))
 }
-
 fn bind_std_listener(addr: &str) -> Result<StdTcpListener, HttpError> {
-    let listener = StdTcpListener::bind(addr).map_err(|source| HttpError::Bind {
-        addr: addr.to_owned(),
-        source,
-    })?;
+    let listener = StdTcpListener::bind(addr).map_err(|source| HttpError::Bind { addr: addr.to_owned(), source })?;
     listener.set_nonblocking(true)?;
     Ok(listener)
 }

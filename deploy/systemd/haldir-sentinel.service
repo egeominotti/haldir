@@ -1,0 +1,38 @@
+[Unit]
+Description=Haldir Sentinel Edge AI behavioral micro-sidecar
+Documentation=https://github.com/kernelvoid/haldir
+After=local-fs.target
+Before=haldir.service
+
+[Service]
+Type=simple
+User=haldir
+Group=haldir
+UMask=0117
+RuntimeDirectory=haldir
+RuntimeDirectoryMode=0750
+ExecStart=/usr/local/bin/haldir-sentinel --socket /run/haldir/sentinel.sock --model /etc/haldir/sentinel-v1.hmdl --model-pk /etc/haldir/sentinel-model-mldsa65.pk --secret-file /var/lib/haldir/haldir-sentinel.key
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=5s
+
+# Hardened sandbox (defense-in-depth alongside Landlock ABI::V5)
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/run/haldir
+ReadOnlyPaths=-/etc/haldir -/var/lib/haldir/haldir-sentinel.key
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

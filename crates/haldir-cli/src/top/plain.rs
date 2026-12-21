@@ -86,6 +86,19 @@ pub fn render_dashboard(state: &DashboardState, opts: RenderOptions) -> String {
     for row in &rows {
         push_box_line(&mut out, row, "", white, reset);
     }
+    if m.sentinel_connected.is_some()
+        || m.sentinel_events_sent > 0
+        || m.sentinel_events_dropped > 0
+        || m.sentinel_verdicts > 0
+        || m.sentinel_verdict_rejected > 0
+    {
+        let up = if m.sentinel_connected.is_some_and(|v| v > 0.0) { "UP" } else { "DOWN" };
+        let line = format!(
+            "SENTINEL    {up}  sent={}  drop={}  verdicts={}  rej={}",
+            m.sentinel_events_sent, m.sentinel_events_dropped, m.sentinel_verdicts, m.sentinel_verdict_rejected
+        );
+        push_box_line(&mut out, &line, "", white, reset);
+    }
     if let Some(store) = &state.store {
         let c = store.counts;
         let _ = writeln!(out, "{white}╠{border}╣{reset}");

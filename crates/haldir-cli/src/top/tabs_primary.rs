@@ -18,8 +18,14 @@ pub(crate) fn render_overview(frame: &mut Frame<'_>, area: Rect, state: &mut Tui
     let show_offline = !state.online && !state.is_demo;
     let show_filter = state.has_active_filter();
     let show_campaigns = !state.campaigns.is_empty();
+    let m = &state.metrics;
+    let show_sentinel = m.sentinel_connected.is_some()
+        || m.sentinel_events_sent > 0
+        || m.sentinel_events_dropped > 0
+        || m.sentinel_verdicts > 0
+        || m.sentinel_verdict_rejected > 0;
     let kpi_height = if area.width >= 78 { 6 } else { 12 };
-    let mut constraints = Vec::with_capacity(6);
+    let mut constraints = Vec::with_capacity(7);
     if show_offline {
         constraints.push(Constraint::Length(1));
     }
@@ -29,6 +35,9 @@ pub(crate) fn render_overview(frame: &mut Frame<'_>, area: Rect, state: &mut Tui
         constraints.push(Constraint::Length(1));
     }
     if show_campaigns {
+        constraints.push(Constraint::Length(1));
+    }
+    if show_sentinel {
         constraints.push(Constraint::Length(1));
     }
     constraints.push(Constraint::Min(4));
@@ -54,6 +63,23 @@ pub(crate) fn render_overview(frame: &mut Frame<'_>, area: Rect, state: &mut Tui
     }
     if show_campaigns {
         render_campaign_alert_line(frame, rows[idx], state);
+        idx += 1;
+    }
+    if show_sentinel {
+        let up = m.sentinel_connected.is_some_and(|v| v > 0.0);
+        let badge_col = if up { OK } else { WARN };
+        let line = Line::from(vec![
+            Span::styled(" Sentinel: ", Style::default().fg(Color::Black).bg(badge_col).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!(
+                    " {}  sent={}  drop={}  verdicts={}  rej={}",
+                    if up { "UP" } else { "DOWN" },
+                    m.sentinel_events_sent, m.sentinel_events_dropped, m.sentinel_verdicts, m.sentinel_verdict_rejected
+                ),
+                Style::default().fg(badge_col),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(line), rows[idx]);
         idx += 1;
     }
     render_event_stream(frame, rows[idx], state);
