@@ -202,7 +202,7 @@ pub fn extract_static_features(req: &RawRequestView<'_>) -> ExtractedStaticFeatu
         scaled_q8(path_depth),                                     // [1]  -> idx 3
         log2_q8((req.path.len() as u64).saturating_add(1)),        // [2]  -> idx 4
         log2_q8((query.len() as u64).saturating_add(1)),           // [3]  -> idx 5
-        scaled_q8(query_params),                                   // [4]  -> idx 6
+        clamp_q8((query_params.min(32) as i32).saturating_mul(128)), // [4]  -> idx 6 (count / 2.0)
         shannon_entropy_q8(req.path.as_bytes()),                   // [5]  -> idx 7
         shannon_entropy_q8(query.as_bytes()),                      // [6]  -> idx 8
         scaled_q8(usize::from(p_class)),                           // [7]  -> idx 9
@@ -211,7 +211,7 @@ pub fn extract_static_features(req: &RawRequestView<'_>) -> ExtractedStaticFeatu
         if !referer.is_empty() { Q8_ONE } else { 0 },              // [10] -> idx 14
         if referer_same { Q8_ONE } else { 0 },                     // [11] -> idx 15
         if has_cookie { Q8_ONE } else { 0 },                       // [12] -> idx 16
-        scaled_q8(client_headers.min(64)),                         // [13] -> idx 17
+        clamp_q8((client_headers.min(64) as i32).saturating_mul(64)), // [13] -> idx 17 (count / 4.0)
         log2_q8((ua.len() as u64).saturating_add(1)),              // [14] -> idx 18
         scaled_q8(usize::from(ua_family(ua))),                     // [15] -> idx 19
         scaled_q8(sec_fetch_coherence),                            // [16] -> idx 20

@@ -144,7 +144,7 @@ Fuzzing (Layer 3)
 | 3 | `path_depth` | Canonical path segment count (capped `16`) |
 | 4 | `path_len_log` | `log2(1 + path_len)` |
 | 5 | `query_len_log` | `log2(1 + query_len)` |
-| 6 | `query_param_count` | Count of `&`-delimited params (capped `32`) |
+| 6 | `query_param_count` | Count of `&`-delimited params (capped `32`, encoded `count / 2.0` Q8.8 = `count * 128`, range `0..=4096`) |
 | 7 | `path_entropy` | Shannon byte entropy of canonical path (`0.0..8.0`) |
 | 8 | `query_entropy` | Shannon byte entropy of query string (`0.0..8.0`) |
 | 9 | `path_class` | Structural bucket (`0=root, 1=catalog/content, 2=cart/checkout, 3=auth/login, 4=api/json, 5=static_asset, 6=admin, 7=probe_like, 8=other`) |
@@ -155,7 +155,7 @@ Fuzzing (Layer 3)
 | 14 | `has_referer` | `1.0` if `Referer` present |
 | 15 | `referer_same_origin` | `1.0` if `Referer` host matches request `Host` / `allowed_origin` |
 | 16 | `has_cookie` | `1.0` if `Cookie` header present (works identically with Caddy redacted `"PRESENT"`) |
-| 17 | `client_header_count` | Count of non-proxy client headers (capped `64`) |
+| 17 | `client_header_count` | Count of non-proxy client headers (capped `64`, encoded `count / 4.0` Q8.8 = `count * 64`, range `0..=4096`) |
 | 18 | `ua_len_log` | `log2(1 + ua_len)` |
 | 19 | `ua_family` | Coarse bucket (`0=empty, 1=chrome, 2=safari, 3=firefox, 4=mobile, 5=cli/http_lib, 6=declared_bot, 7=other`) |
 | 20 | `sec_fetch_coherence` | `0..4` count of coherent browser signals (`Sec-Fetch-Site`, `Sec-Fetch-Mode`, `Sec-Fetch-Dest`, `Accept-Language`) |
@@ -167,8 +167,8 @@ Fuzzing (Layer 3)
 | 26 | `has_auth_or_origin` | `0=none, 1=Origin, 2=Authorization, 3=both` (works identically with redacted `"PRESENT"`) |
 | 27 | `ua_changed` | `1.0` if `ua_hash` changed vs previous event in window (computed in sidecar; active on IP/v6-`/64` level) |
 | 28 | `path_novelty` | `1.0` if `path_hash` unseen in current 32-event window (computed in sidecar) |
-| 29 | `burst_1s` | Events in same window in last `1s` (capped `64`; computed in sidecar) |
-| 30 | `burst_10s` | Events in same window in last `10s` (capped `255`; computed in sidecar) |
+| 29 | `burst_1s` | Events in same window in last `1s` (capped `64`, encoded `count / 4.0` Q8.8 = `count * 64`, range `0..=4096`; computed in sidecar) |
+| 30 | `burst_10s` | Events in same window in last `10s` (capped `255`, encoded `count / 16.0` Q8.8 = `count * 16`, range `0..=4080`; computed in sidecar) |
 | 31 | `canonical_flags` | Proxy-invariant bitmask (`bit0=path_invalid, bit1=has_query, bit2=non_get_method, bit3=missing_ua`) |
 
 **Dual-Level Sliding Window (`window.rs`)**:

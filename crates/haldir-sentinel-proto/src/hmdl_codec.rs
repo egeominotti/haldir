@@ -1,6 +1,6 @@
 //! Serialization and shared low-level bounds helpers for `.hmdl` v1 envelopes.
 
-use crate::arch::{EXPECTED_PARAM_COUNT, TENSOR_SPECS, TensorId};
+use crate::arch::{EXPECTED_PARAM_COUNT, TENSOR_SPECS, TensorId, WINDOW_LEN};
 use crate::hmdl_format::{
     HMDL_ARCH_V1, HMDL_FLAG_INT8_PER_CHANNEL, HMDL_HEADER_LEN, HMDL_HEADER_PREFIX_LEN,
     HMDL_MAGIC, HMDL_TENSOR_ALIGN, HMDL_TENSOR_DESC_LEN, HMDL_VERSION, HmdlFormatError,
@@ -45,8 +45,17 @@ pub(crate) fn validate_header_fields(header: &HmdlHeader) -> Result<(), HmdlForm
     if header.arch_id != HMDL_ARCH_V1 {
         return Err(HmdlFormatError::UnsupportedArch);
     }
-    if header.flags & !HMDL_FLAG_INT8_PER_CHANNEL != 0 {
+    if header.flags != HMDL_FLAG_INT8_PER_CHANNEL {
         return Err(HmdlFormatError::InvalidFlags);
+    }
+    if header.eval_stride == 0 || usize::from(header.eval_stride) > WINDOW_LEN {
+        return Err(HmdlFormatError::InvalidWindowConfig);
+    }
+    if header.min_window_events < 4 || usize::from(header.min_window_events) > WINDOW_LEN {
+        return Err(HmdlFormatError::InvalidWindowConfig);
+    }
+    if header.tarpit_prob_q16 == 0 || header.shadow_prob_q16 > header.tarpit_prob_q16 {
+        return Err(HmdlFormatError::InvalidThresholds);
     }
     if header.reserved != [0u8; 18] {
         return Err(HmdlFormatError::NonZeroReserved);

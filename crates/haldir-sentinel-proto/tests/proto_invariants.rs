@@ -12,7 +12,7 @@ use haldir_sentinel_proto::hmdl_format::{
     HMDL_ARCH_V1, HMDL_FLAG_INT8_PER_CHANNEL, HMDL_HEADER_LEN, HMDL_MAGIC, HMDL_SIG_DOMAIN,
     HMDL_TENSOR_DESC_LEN, HMDL_VERSION, HmdlFormatError, HmdlHeader, MAX_HMDL_BYTES,
     ML_DSA_65_SIG_LEN, append_hmdl_signature, compute_payload_blake3, parse_hmdl_envelope,
-    serialize_hmdl_unsigned,
+    parse_hmdl_header_and_sig, serialize_hmdl_unsigned,
 };
 use haldir_sentinel_proto::window_ring::RingWindow;
 use haldir_sentinel_proto::wire::{
@@ -239,7 +239,7 @@ fn test_proxy_invariant_features_match_caddy_vs_forward_auth() {
     assert_eq!(caddy.static_features[10], 256); // has_referer
     assert_eq!(caddy.static_features[11], 256); // referer_same_origin
     assert_eq!(caddy.static_features[12], 256); // has_cookie
-    assert_eq!(caddy.static_features[13], 11 * 256); // 11 non-proxy client headers
+    assert_eq!(caddy.static_features[13], 11 * 64); // 11 non-proxy client headers (count / 4.0)
     assert_eq!(caddy.static_features[16], 4 * 256); // sec_fetch_coherence
     assert_eq!(caddy.static_features[22], 2 * 256); // Authorization only
     assert_eq!(caddy.canonical_flags, FLAG_HAS_QUERY);
@@ -282,6 +282,107 @@ fn test_feature_extractor_extremes_clamped_no_panic() {
     });
     assert!(extreme.static_features.iter().all(|&v| (Q8_MIN..=Q8_MAX).contains(&v)));
     assert_eq!(extreme.static_features[13], Q8_MAX);
+}
+
+#[test]
+fn test_scaled_count_features_unclipped_across_full_caps() {
+    let make_query = |n: usize| (0..n).map(|i| format!("k{i}=v{i}")).collect::<Vec<_>>().join("&");
+    let q16 = make_query(16);
+    let q32 = make_query(32);
+    let q40 = make_query(40);
+    let fq = |q: &str| {
+        extract_static_features(&RawRequestView {
+            method: "GET",
+            path: "/search",
+            query: Some(q),
+            host: Some("shop.example"),
+            allowed_origin: None,
+            headers: &[],
+        })
+        .static_features[4]
+    };
+    assert_eq!(fq(&q16), 2048);
+    assert_eq!(fq(&q32), 4096);
+    assert_eq!(fq(&q40), 4096);
+    assert_ne!(fq(&q16), fq(&q32));
+
+    let fh = |n: usize| {
+        let hdrs: Vec<(&str, &str)> = (0..n).map(|_| ("X-Custom-Header", "v")).collect();
+        extract_static_features(&RawRequestView {
+            method: "GET",
+            path: "/",
+            query: None,
+            host: Some("shop.example"),
+            allowed_origin: None,
+            headers: &hdrs,
+        })
+        .static_features[13]
+    };
+    assert_eq!(fh(16), 1024);
+    assert_eq!(fh(32), 2048);
+    assert_eq!(fh(64), 4096);
+    assert_eq!(fh(100), 4096);
+    assert!(fh(16) < fh(32) && fh(32) < fh(64));
+
+    let mut ring = RingWindow::new();
+    for i in 0..32u64 {
+        ring.push(&SentinelEventFrame {
+            ts_ms: 10_000 + i * 20, // all 32 events within 620ms (<= 1s and <= 10s)
+            actor_ip: [0; 16],
+            session_fp: [0; 16],
+            path_hash: i as u32,
+            ua_hash: 1,
+            static_features: [0; 24],
+            flags: 0,
+        });
+    }
+    let (seq, _, active) = ring.materialize();
+    assert_eq!(active, 32);
+    assert_eq!(seq[15][29], 1024); // burst_1s: 16 * 64
+    assert_eq!(seq[31][29], 2048); // burst_1s: 32 * 64
+    assert_eq!(seq[15][30], 256); // burst_10s: 16 * 16
+    assert_eq!(seq[31][30], 512); // burst_10s: 32 * 16
+    assert!(seq[15][29] < seq[31][29] && seq[31][29] <= Q8_MAX);
+    assert!(seq[15][30] < seq[31][30] && seq[31][30] <= Q8_MAX);
+}
+
+#[test]
+fn test_hmdl_header_rejects_invalid_flags_window_and_thresholds() {
+    let valid = build_valid_hmdl_bytes();
+    let payload_len = usize::try_from(
+        u64::from_le_bytes(valid[28..36].try_into().expect("8 bytes")),
+    )
+    .expect("fits usize");
+
+    type HeaderCase = (&'static str, fn(&mut [u8]), HmdlFormatError);
+    let cases: [HeaderCase; 7] = [
+        ("flags==0", |b| b[8..12].copy_from_slice(&0u32.to_le_bytes()), HmdlFormatError::InvalidFlags),
+        ("eval_stride==0", |b| b[61] = 0, HmdlFormatError::InvalidWindowConfig),
+        ("eval_stride==33", |b| b[61] = 33, HmdlFormatError::InvalidWindowConfig),
+        ("min_window_events==3", |b| b[60] = 3, HmdlFormatError::InvalidWindowConfig),
+        ("min_window_events==33", |b| b[60] = 33, HmdlFormatError::InvalidWindowConfig),
+        ("tarpit_prob_q16==0", |b| {
+            b[52..54].copy_from_slice(&0u16.to_le_bytes());
+            b[54..56].copy_from_slice(&0u16.to_le_bytes());
+        }, HmdlFormatError::InvalidThresholds),
+        ("shadow>tarpit", |b| {
+            b[52..54].copy_from_slice(&40_000u16.to_le_bytes());
+            b[54..56].copy_from_slice(&50_000u16.to_le_bytes());
+        }, HmdlFormatError::InvalidThresholds),
+    ];
+
+    for (label, mutate, expected_err) in cases {
+        let mut mutated = valid.clone();
+        mutate(&mut mutated);
+        let prefix: [u8; 80] = mutated[..80].try_into().expect("80 bytes");
+        let digest = compute_payload_blake3(
+            &prefix,
+            &mutated[HMDL_HEADER_LEN..HMDL_HEADER_LEN + payload_len],
+        );
+        mutated[80..112].copy_from_slice(&digest);
+        assert_eq!(parse_hmdl_header_and_sig(&mutated), Err(expected_err), "header_and_sig case: {label}");
+        assert_eq!(parse_hmdl_envelope(&mutated), Err(expected_err), "envelope case: {label}");
+    }
 }
 
 #[test]
@@ -393,7 +494,7 @@ fn test_ring_window_temporal_features_backward_ts_and_wraparound() {
     assert_eq!(seq[1][11], 256); // same_path_prev
     assert_eq!(seq[1][12], 256); // same_prefix_prev
     assert_eq!(seq[1][28], 0); // repeated path not novel
-    assert_eq!(seq[1][29], 2 * 256); // burst_1s
+    assert_eq!(seq[1][29], 2 * 64); // burst_1s (count / 4.0)
     assert_eq!(seq[2][0], 0); // backward ts clamped dt=0 => log2(1+0)=0
     assert_eq!(seq[2][27], 256); // ua_changed
     assert_eq!(seq[2][28], 256); // path_novelty

@@ -194,8 +194,8 @@ impl RingWindow {
                 unique_paths += 1;
             }
             row[28] = if path_novel { Q8_ONE } else { 0 };
-            row[29] = clamp_q8((b1.min(64) as i32).saturating_mul(i32::from(Q8_ONE)));
-            row[30] = clamp_q8((b10.min(255) as i32).saturating_mul(i32::from(Q8_ONE)));
+            row[29] = clamp_q8((b1.min(64) as i32).saturating_mul(64));
+            row[30] = clamp_q8((b10.min(255) as i32).saturating_mul(16));
 
             if i > 0
                 && let Some(prev) = self.entry_at(i - 1)

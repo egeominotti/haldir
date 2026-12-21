@@ -58,6 +58,8 @@ pub enum HmdlFormatError {
     UnsupportedVersion,
     UnsupportedArch,
     InvalidFlags,
+    InvalidWindowConfig,
+    InvalidThresholds,
     NonZeroReserved,
     ParamCountMismatch,
     TensorCountMismatch,
