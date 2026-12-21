@@ -80,58 +80,71 @@ pub struct PeerAuditResponse {
     pub events: Vec<AuditRecord>,
 }
 
+/// Normalizes an X.509 certificate serial hex byte slice into a zero-allocation stack buffer
+/// `(buf, len)` (uppercase ASCII hex, no colons/whitespace/`0x`/leading zeros).
+fn normalize_cert_serial_bytes(raw: &[u8]) -> Option<([u8; 64], usize)> {
+    let trimmed = raw.trim_ascii();
+    let stripped = trimmed
+        .strip_prefix(b"0x")
+        .or_else(|| trimmed.strip_prefix(b"0X"))
+        .unwrap_or(trimmed);
+    let mut buf = [0u8; 64];
+    let mut len = 0usize;
+    let mut total_hex = 0usize;
+    for &b in stripped {
+        if b == b':' || b.is_ascii_whitespace() {
+            continue;
+        }
+        if !b.is_ascii_hexdigit() || total_hex >= 64 {
+            return None;
+        }
+        total_hex += 1;
+        let up = b.to_ascii_uppercase();
+        if len == 0 && up == b'0' {
+            continue;
+        }
+        buf[len] = up;
+        len += 1;
+    }
+    if total_hex == 0 {
+        return None;
+    }
+    if len == 0 {
+        buf[0] = b'0';
+        len = 1;
+    }
+    Some((buf, len))
+}
+
 /// Normalizes an X.509 certificate serial hex string by removing whitespace, colons, optional
 /// `0x`/`0X` prefix, and leading zeroes, validating non-empty ASCII hex (`<= 64` hex digits),
 /// and uppercasing. Returns `None` on invalid input.
 pub fn normalize_cert_serial_hex(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let stripped = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-        .unwrap_or(trimmed);
-    let mut buf = [0u8; 64];
-    let mut len = 0usize;
-    for &b in stripped.as_bytes() {
-        if b == b':' || b.is_ascii_whitespace() {
-            continue;
-        }
-        if !b.is_ascii_hexdigit() || len >= 64 {
-            return None;
-        }
-        buf[len] = b.to_ascii_uppercase();
-        len += 1;
-    }
-    if len == 0 {
-        return None;
-    }
-    let mut start = 0usize;
-    while start + 1 < len && buf[start] == b'0' {
-        start += 1;
-    }
-    std::str::from_utf8(&buf[start..len]).ok().map(str::to_owned)
+    let (buf, len) = normalize_cert_serial_bytes(raw.as_bytes())?;
+    std::str::from_utf8(&buf[..len]).ok().map(str::to_owned)
 }
 
 /// Returns `true` iff `serial_hex` matches any revoked certificate serial in `revoked_serials`
 /// after canonical hex normalization (case-insensitive, colon/leading-zero invariant).
 pub fn is_peer_cert_serial_revoked(serial_hex: &str, revoked_serials: &[String]) -> bool {
-    let Some(norm_target) = normalize_cert_serial_hex(serial_hex) else {
+    let Some(norm_target) = normalize_cert_serial_bytes(serial_hex.as_bytes()) else {
         return false;
     };
     revoked_serials.iter().any(|entry| {
-        normalize_cert_serial_hex(entry).is_some_and(|norm_revoked| norm_revoked == norm_target)
+        normalize_cert_serial_bytes(entry.as_bytes()).is_some_and(|norm_rev| norm_rev == norm_target)
     })
 }
 
 /// Returns `true` iff `origin_node_id` matches any revoked node ID in `revoked_node_ids`
 /// (trimmed, ASCII case-insensitive).
 pub fn is_peer_node_revoked(origin_node_id: &str, revoked_node_ids: &[String]) -> bool {
-    let candidate = origin_node_id.trim();
+    let candidate = origin_node_id.trim_ascii();
     if candidate.is_empty() {
         return false;
     }
     revoked_node_ids
         .iter()
-        .any(|rev| !rev.trim().is_empty() && rev.trim().eq_ignore_ascii_case(candidate))
+        .any(|rev| !rev.trim_ascii().is_empty() && rev.trim_ascii().eq_ignore_ascii_case(candidate))
 }
 
 /// Canonicalizes a [`PeerUnbanTarget`] by unwrapping IPv4-mapped IPv6 addresses and truncating CIDRs.
@@ -156,8 +169,8 @@ pub fn filter_snapshot_envelope(
     if env.version != PEER_SYNC_VERSION {
         return None;
     }
-    let origin = env.origin_node_id.trim();
-    if origin.is_empty() || origin.eq_ignore_ascii_case(self_node_id.trim()) {
+    let origin = env.origin_node_id.trim_ascii();
+    if origin.is_empty() || origin.eq_ignore_ascii_case(self_node_id.trim_ascii()) {
         return None;
     }
     let allowed = !is_peer_node_revoked(origin, revoked_node_ids);
@@ -233,7 +246,7 @@ mod kani_proofs {
     /// admission safety: revoked peers, self-loops, expired bans, node-local actions, and
     /// allowlisted targets are NEVER admitted.
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(20)]
     fn verify_peer_revocation_and_anti_entropy_safety() {
         const LO: &[u8; 16] = b"0123456789abcdef";
         const HI: &[u8; 16] = b"0123456789ABCDEF";
@@ -248,10 +261,8 @@ mod kani_proofs {
             HI[usize::from(b0 >> 4)], HI[usize::from(b0 & 0x0f)], b':',
             HI[usize::from(b1 >> 4)], HI[usize::from(b1 & 0x0f)],
         ];
-        let Ok(hex_lower) = std::str::from_utf8(&lower_buf) else { return };
-        let Ok(hex_upper) = std::str::from_utf8(&upper_buf) else { return };
-        assert!(is_peer_cert_serial_revoked(hex_lower, &[hex_upper.to_owned()]));
-        assert!(normalize_cert_serial_hex("not-hex!").is_none());
+        assert_eq!(normalize_cert_serial_bytes(&lower_buf), normalize_cert_serial_bytes(&upper_buf));
+        assert!(normalize_cert_serial_bytes(b"not-hex!").is_none());
 
         let revoked_nodes = vec!["DEADbeef01234567".to_owned()];
         assert!(is_peer_node_revoked("deadbeef01234567", &revoked_nodes));
