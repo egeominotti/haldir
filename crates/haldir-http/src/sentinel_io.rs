@@ -57,12 +57,31 @@ pub(crate) async fn pump_connection(
             };
             len
         };
+        let stall_deadline = frame_started.map(|started| started + IO_TIMEOUT);
 
         tokio::select! {
             biased;
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     return (false, true);
+                }
+            }
+            () = async {
+                match stall_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                warn!("sentinel partial frame stalled; resetting connection");
+                return (false, false);
+            }
+            _ = heartbeat.tick() => {
+                let hb: [u8; HEARTBEAT_FRAME_LEN] = SentinelHeartbeatFrame {
+                    ts_ms: crate::persist::now_unix_ms(),
+                }.encode();
+                if !matches!(tokio::time::timeout(IO_TIMEOUT, writer.write_all(&hb)).await, Ok(Ok(()))) {
+                    debug!("sentinel heartbeat write failed; reconnecting");
+                    return (false, false);
                 }
             }
             res = reader.read(&mut read_buf[filled..target]) => match res {
@@ -116,19 +135,6 @@ pub(crate) async fn pump_connection(
                 }
                 None => return (true, false),
             },
-            _ = heartbeat.tick() => {
-                if frame_started.is_some_and(|t| t.elapsed() >= IO_TIMEOUT) {
-                    warn!("sentinel partial frame stalled; resetting connection");
-                    return (false, false);
-                }
-                let hb: [u8; HEARTBEAT_FRAME_LEN] = SentinelHeartbeatFrame {
-                    ts_ms: crate::persist::now_unix_ms(),
-                }.encode();
-                if !matches!(tokio::time::timeout(IO_TIMEOUT, writer.write_all(&hb)).await, Ok(Ok(()))) {
-                    debug!("sentinel heartbeat write failed; reconnecting");
-                    return (false, false);
-                }
-            }
         }
     }
 }

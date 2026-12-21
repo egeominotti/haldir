@@ -7,7 +7,7 @@ use crate::error::CliError;
 
 /// Default fallback filename for the shared `haldir-sentinel` BLAKE3 verdict MAC key.
 pub const SENTINEL_KEY_FILENAME: &str = "haldir-sentinel.key";
-const MIN_SENTINEL_SECRET_BYTES: usize = 16;
+pub(crate) const MIN_SENTINEL_SECRET_BYTES: usize = 16;
 
 /// Resolves the shared `haldir-sentinel` BLAKE3 verdict MAC secret fail-closed
 /// exclusively when `cfg.sentinel.enabled == true`.

@@ -198,7 +198,14 @@ fn check_service_user_readability(
         if let Some(sk) = crate::doctor_sentinel::sentinel_secret_file_path(cfg_path, cfg) {
             check_path("sentinel_key", &sk, &mut errors);
         }
-        check_path("sentinel_socket", Path::new(&cfg.sentinel.socket_path), &mut errors);
+        let sock = Path::new(&cfg.sentinel.socket_path);
+        if let Ok(meta) = fs::metadata(sock) {
+            let parent = sock.parent().filter(|p| !p.as_os_str().is_empty())
+                .and_then(|p| fs::metadata(p).ok()).map(|m| (m.uid(), m.gid(), m.mode()));
+            if let Some(msg) = crate::doctor_sentinel::evaluate_service_socket_access(
+                "sentinel_socket", sock, meta.uid(), meta.gid(), meta.mode(), parent, &svc,
+            ) { errors.push(msg); }
+        }
     }
     if errors.is_empty() {
         checks.push(DoctorCheck {
@@ -252,13 +259,11 @@ fn check_service_user_readability(
     _cfg_path: &Path, _db_path: &Path, _cfg: &HaldirConfig, _checks: &mut Vec<DoctorCheck>, _healthy: &mut bool,
 ) {}
 
-/// Returns `Some(true)` when the Linux kernel release (`>= 5.14`) supports modern Tetragon
-/// `matchBinaries` selectors reliably, or `Some(false)` on older `v53` fallback kernels (e.g. 5.10).
+/// Returns `Some(true)` on Linux kernels `>= 5.14` supporting modern Tetragon `matchBinaries`.
 pub fn linux_kernel_supports_tetragon_match_binaries(osrelease: &str) -> Option<bool> {
     let mut parts = osrelease.trim().split('.');
     let major: u32 = parts.next()?.parse().ok()?;
-    let minor_raw = parts.next()?.split(|c: char| !c.is_ascii_digit()).next()?;
-    let minor: u32 = minor_raw.parse().ok()?;
+    let minor: u32 = parts.next()?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
     Some((major, minor) >= (5, 14))
 }
 
@@ -269,14 +274,26 @@ pub(crate) fn check_tetragon_kernel_compat(cfg: &HaldirConfig, checks: &mut Vec<
         && linux_kernel_supports_tetragon_match_binaries(&rel) == Some(false)
     {
         checks.push(DoctorCheck {
-            name: "tetragon",
-            status: "warn",
-            detail: format!(
-                "Linux {} uses legacy bpf_generic_kprobe_v53 where Tetragon matchBinaries may not match; upgrade kernel to 6.1+ for reliable anti-RCE enforcement",
-                rel.trim()
-            ),
+            name: "tetragon", status: "warn",
+            detail: format!("Linux {} uses legacy bpf_generic_kprobe_v53 where Tetragon matchBinaries may not match; upgrade kernel to 6.1+ for reliable anti-RCE enforcement", rel.trim()),
         });
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (cfg, checks);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doctor_sentinel::{can_identity_write_file, evaluate_service_socket_access};
+    #[test]
+    fn sentinel_socket_requires_write_permission_not_read() {
+        let svc = ServiceIdentity { username: "haldir".into(), uid: 999, primary_gid: 999, supplementary_gids: vec![] };
+        let sock = Path::new("/run/haldir/sentinel.sock");
+        assert!(!can_identity_write_file(0, 999, 0o640, &svc) && can_identity_write_file(0, 999, 0o660, &svc) && can_identity_write_file(0, 999, 0o620, &svc));
+        assert!(evaluate_service_socket_access("sentinel_socket", sock, 0, 999, 0o640, Some((0, 999, 0o750)), &svc).is_some());
+        assert!(evaluate_service_socket_access("sentinel_socket", sock, 0, 999, 0o660, Some((0, 999, 0o750)), &svc).is_none());
+        assert!(evaluate_service_socket_access("sentinel_socket", sock, 0, 999, 0o620, Some((0, 999, 0o750)), &svc).is_none());
+        assert!(evaluate_service_socket_access("sentinel_socket", sock, 0, 999, 0o660, Some((0, 999, 0o740)), &svc).is_some());
+    }
 }

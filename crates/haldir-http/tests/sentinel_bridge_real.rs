@@ -654,3 +654,81 @@ async fn test_inline_clean_allow_emits_and_shadow_verdict_audits_without_ban() {
     serve_task.await.expect("join").expect("exit ok");
     store.close_async().await.expect("close");
 }
+
+#[tokio::test]
+async fn test_bridge_resets_stalled_partial_frame_under_sustained_traffic() {
+    let _guard = gauge_lock().lock().await;
+    let metrics = metrics_store();
+    let dir = TempDir::new().expect("tempdir");
+    let sock_path = dir.path().join("stall.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind unix peer");
+
+    let policy = base_forward_auth_policy(&sock_path, Vec::new());
+    let (deps, _) = make_deps(Vec::new(), None);
+    let server = HaldirHttpServer::bind(
+        HttpServerConfig::new(policy).with_sentinel_secret(Some(SENTINEL_SECRET.to_vec())),
+        deps,
+    )
+    .expect("bind");
+    let admin_addr = server.admin_addr();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let serve_task = tokio::spawn(server.serve(shutdown_rx));
+
+    let (mut peer1, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .expect("accept 1")
+        .expect("accept 1 ok");
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            metrics.gauge("haldir_sentinel_connected") == Some(1.0)
+        })
+        .await
+    );
+
+    // Send 3 bytes of a 4-byte header and stall while keeping peer1 open.
+    peer1.write_all(&[0x53, 0x48, 0x01]).await.expect("write partial hdr");
+
+    // Continuously pump events on rx to prove outbound traffic cannot starve the stall timeout.
+    let (stop_pump_tx, mut stop_pump_rx) = watch::channel(false);
+    let pump_task = tokio::spawn(async move {
+        let client = reqwest::Client::new();
+        let mut idx = 0u64;
+        while !*stop_pump_rx.borrow() {
+            let _ = client
+                .get(format!("http://{admin_addr}/_haldir/check"))
+                .header("X-Forwarded-For", "198.51.100.99")
+                .header("X-Original-URI", format!("/p/{idx}"))
+                .send()
+                .await;
+            idx += 1;
+            tokio::select! {
+                _ = stop_pump_rx.changed() => break,
+                () = tokio::time::sleep(Duration::from_millis(25)) => {}
+            }
+        }
+    });
+
+    // Dedicated stall timer (`IO_TIMEOUT = 2s` + `200ms` backoff) must reconnect well under 5s,
+    // never waiting for the `15s` heartbeat interval.
+    let started = tokio::time::Instant::now();
+    let (mut peer2, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("bridge must reset stalled partial frame well under 5s")
+        .expect("accept 2 ok");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let hb = SentinelHeartbeatFrame { ts_ms: now_ms() }.encode();
+    peer2.write_all(&hb).await.expect("write hb");
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            metrics.gauge("haldir_sentinel_connected") == Some(1.0)
+        })
+        .await
+    );
+
+    let _ = stop_pump_tx.send(true);
+    let _ = pump_task.await;
+    drop(peer1);
+    drop(peer2);
+    let _ = shutdown_tx.send(true);
+    serve_task.await.expect("join server").expect("server exit ok");
+}
