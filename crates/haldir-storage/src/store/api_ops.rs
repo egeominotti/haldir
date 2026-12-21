@@ -135,4 +135,41 @@ impl SqliteStore {
         self.call_async(|reply| StoreMsg::RequeueDeadLetterOutbox { now_ms, reply })
             .await
     }
+
+    /// Loads persisted cumulative runtime Prometheus counters from SQLite WAL.
+    pub fn load_runtime_counters(&self) -> Result<Vec<(String, u64)>, StorageError> {
+        self.call_sync(|reply| StoreMsg::LoadRuntimeCounters { reply })
+    }
+
+    /// Async counterpart to [`SqliteStore::load_runtime_counters`].
+    pub async fn load_runtime_counters_async(&self) -> Result<Vec<(String, u64)>, StorageError> {
+        self.call_async(|reply| StoreMsg::LoadRuntimeCounters { reply }).await
+    }
+
+    /// Persists monotonic runtime Prometheus counters into SQLite WAL (bounded to 512 keys).
+    pub fn save_runtime_counters(
+        &self,
+        entries: Vec<(String, u64)>,
+        updated_at_ms: u64,
+    ) -> Result<(), StorageError> {
+        self.call_sync(|reply| StoreMsg::SaveRuntimeCounters {
+            entries,
+            updated_at_ms,
+            reply,
+        })
+    }
+
+    /// Async counterpart to [`SqliteStore::save_runtime_counters`].
+    pub async fn save_runtime_counters_async(
+        &self,
+        entries: Vec<(String, u64)>,
+        updated_at_ms: u64,
+    ) -> Result<(), StorageError> {
+        self.call_async(|reply| StoreMsg::SaveRuntimeCounters {
+            entries,
+            updated_at_ms,
+            reply,
+        })
+        .await
+    }
 }

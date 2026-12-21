@@ -327,6 +327,18 @@ async fn test_haldir_doctor_status_reload_validation_and_waf_check() {
     let doc = run_doctor(Some(&cfg_path)).await.expect("doctor");
     assert!(doc.healthy, "doctor checks: {:?}", doc.checks);
     assert!(doc.checks.iter().any(|c| c.name == "daemon" && c.status == "ok"));
+    let doc_text = haldir_cli::format_doctor_report(&doc);
+    assert!(!doc_text.contains("(haldir "), "doctor header must not duplicate 'haldir': {doc_text}");
+    assert!(doc_text.starts_with("Haldir Doctor (v"));
+
+    // Verify Linux kernel Landlock LSM parsing (Linux 6.1 vs Linux 5.10 without Landlock).
+    use haldir_cli::doctor_cmd::{format_linux_kernel_detail, kernel_lsm_supports_landlock};
+    assert!(kernel_lsm_supports_landlock("lockdown,capability,landlock,yama,apparmor,bpf"));
+    assert!(!kernel_lsm_supports_landlock("lockdown,capability,yama,apparmor,tomoyo"));
+    assert!(format_linux_kernel_detail(true, Some(true)).contains("XDP & Landlock supported"));
+    assert!(
+        format_linux_kernel_detail(true, Some(false)).contains("Landlock unavailable on this kernel")
+    );
 
     let missing_doc = run_doctor(Some(&dir.path().join("missing.toml"))).await.expect("missing doc");
     assert!(!missing_doc.healthy);
@@ -334,6 +346,26 @@ async fn test_haldir_doctor_status_reload_validation_and_waf_check() {
     let st = run_status(Some(&cfg_path)).await.expect("status");
     assert!(st.online);
     assert!(st.canaries_active >= 1);
+    let st_text = haldir_cli::format_status_output(&st);
+    assert!(!st_text.contains("Haldir haldir "), "status header must not duplicate 'haldir': {st_text}");
+    assert!(st_text.starts_with("Haldir v"));
+
+    // Verify WordPress mu-plugin skips duplicate RFC 8288 Link header behind forward_auth.
+    let wp_php = haldir_cli::render_wp_mu_plugin("tok_test");
+    assert!(wp_php.contains("empty( $_SERVER['HTTP_LINK'] )"));
+
+    // Verify forensic JSON report terminates with a POSIX newline.
+    let rendered_json = haldir_cli::report::run_report(haldir_cli::report::ReportOptions {
+        config_path: Some(cfg_path.clone()),
+        sqlite_path: None,
+        actor_filter: None,
+        format: haldir_cli::ReportFormatArg::Json,
+        since_hours: 1,
+        limit: 100,
+        output: None,
+    })
+    .expect("run report json");
+    assert!(rendered_json.ends_with('\n'), "JSON report must end with trailing newline");
 
     // 3. `haldir reload` rejects invalid TOML BEFORE trying to signal any PID.
     let bad_cfg = dir.path().join("broken.toml");
@@ -341,4 +373,209 @@ async fn test_haldir_doctor_status_reload_validation_and_waf_check() {
     assert!(run_reload_cmd(Some(&bad_cfg), Some(999_999)).await.is_err());
 
     rt.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn test_restart_preserves_pending_and_delivered_bans_and_prometheus_counters() {
+    use haldir_core::{
+        ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord,
+        ContainmentState, EnforcementAction, EnforcementCommand,
+    };
+    use std::net::IpAddr;
+
+    let dir = TempDir::new().expect("tempdir");
+    let cfg_path = dir.path().join("haldir.toml");
+    let data_dir = dir.path().join("data");
+    run_init(&cfg_path, &data_dir, false).expect("haldir init");
+
+    let raw = fs::read_to_string(&cfg_path).expect("read cfg");
+    let mut cfg = HaldirConfig::from_toml(&raw).expect("parse cfg");
+    cfg.mode = haldir_core::DeploymentMode::ForwardAuth;
+    cfg.http.listen_addr = "127.0.0.1:0".to_owned();
+    cfg.http.admin_listen_addr = "127.0.0.1:0".to_owned();
+    cfg.http.check_listen_addr = Some("127.0.0.1:0".to_owned());
+    cfg.ssh.enabled = false;
+    cfg.shadow_mode = false;
+    cfg.storage.sqlite_path = data_dir.join("haldir.db").display().to_string();
+
+    let secrets = load_secrets_for_config(&cfg).expect("secrets");
+    let rt1 = HaldirRuntime::start(
+        cfg.clone(),
+        secrets.clone(),
+        RuntimeOptions { quiet: true, install_metrics: true },
+    )
+    .await
+    .expect("start rt1");
+    let check1 = rt1.check_addr().expect("check1");
+    let admin1 = rt1.admin_addr().expect("admin1");
+    let client = reqwest::Client::new();
+
+    for _ in 0..3 {
+        let r = client
+            .get(format!("http://{check1}/_haldir/check"))
+            .header("X-Forwarded-For", "198.51.100.10")
+            .header("X-Original-URI", "/products")
+            .send()
+            .await
+            .expect("check allow");
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1_797_800_000_000);
+    let ip_delivered: IpAddr = "203.0.113.41".parse().expect("ip1");
+    let ip_pending: IpAddr = "203.0.113.42".parse().expect("ip2");
+    for (idx, ip) in [(1u8, ip_delivered), (2u8, ip_pending)] {
+        let action = EnforcementAction::DropIp { ip, ttl_secs: 3600 };
+        let cmd = EnforcementCommand::new(action.clone(), None, u64::from(idx), now_ms, 3600);
+        rt1.store()
+            .record_trip_and_enqueue_atomic_async(
+                &CanaryTripRecord {
+                    timestamp_ms: now_ms,
+                    actor: ActorKey::Ip(ip),
+                    canary_id: CanaryId([idx; 8]),
+                    kind: CanaryKind::Route,
+                    token_hash: [idx; 32],
+                    source: "restart_test".to_owned(),
+                    action: action.clone(),
+                    shadow_mode: false,
+                },
+                &[cmd],
+                &AuditRecord {
+                    timestamp_ms: now_ms,
+                    actor: ActorKey::Ip(ip),
+                    actor_class: ActorClass::Scanner,
+                    containment: ContainmentState::Blocked,
+                    offense_count: 1,
+                    canary_id: Some(CanaryId([idx; 8])),
+                    canary_kind: Some(CanaryKind::Route),
+                    action: Some(action),
+                    decision: "deny_blocked".to_owned(),
+                    shadow_mode: false,
+                    reason: "restart_persistence".to_owned(),
+                },
+            )
+            .await
+            .expect("record ban");
+    }
+
+    let m1 = client
+        .get(format!("http://{admin1}/metrics"))
+        .send()
+        .await
+        .expect("m1")
+        .text()
+        .await
+        .expect("m1 text");
+    let parsed1 = haldir_cli::top::parse_prometheus_metrics(&m1);
+    assert!(parsed1.check_allow >= 3, "expected >=3 allows before restart, got {}", parsed1.check_allow);
+
+    rt1.shutdown().await.expect("shutdown rt1");
+
+    // Enqueue a strictly-PENDING ban while daemon is down to verify pending bans rehydrate too!
+    let store_offline = haldir_storage::SqliteStore::open(Path::new(&cfg.storage.sqlite_path))
+        .expect("open offline");
+    let ip_offline_pending: IpAddr = "203.0.113.43".parse().expect("ip3");
+    let pend_action = EnforcementAction::DropIp { ip: ip_offline_pending, ttl_secs: 3600 };
+    let pend_cmd = EnforcementCommand::new(pend_action.clone(), None, 3, now_ms, 3600);
+    store_offline
+        .record_trip_and_enqueue_atomic(
+            &CanaryTripRecord {
+                timestamp_ms: now_ms,
+                actor: ActorKey::Ip(ip_offline_pending),
+                canary_id: CanaryId([3; 8]),
+                kind: CanaryKind::Route,
+                token_hash: [3; 32],
+                source: "offline_pending".to_owned(),
+                action: pend_action.clone(),
+                shadow_mode: false,
+            },
+            &[pend_cmd],
+            &AuditRecord {
+                timestamp_ms: now_ms,
+                actor: ActorKey::Ip(ip_offline_pending),
+                actor_class: ActorClass::Scanner,
+                containment: ContainmentState::Blocked,
+                offense_count: 1,
+                canary_id: Some(CanaryId([3; 8])),
+                canary_kind: Some(CanaryKind::Route),
+                action: Some(pend_action),
+                decision: "deny_blocked".to_owned(),
+                shadow_mode: false,
+                reason: "offline_pending_ban".to_owned(),
+            },
+        )
+        .expect("record pending ban");
+    store_offline.close().expect("close offline");
+
+    let rt2 = HaldirRuntime::start(
+        cfg.clone(),
+        secrets,
+        RuntimeOptions { quiet: true, install_metrics: true },
+    )
+    .await
+    .expect("start rt2");
+    let check2 = rt2.check_addr().expect("check2");
+    let admin2 = rt2.admin_addr().expect("admin2");
+
+    let m2_before = client
+        .get(format!("http://{admin2}/metrics"))
+        .send()
+        .await
+        .expect("m2_before")
+        .text()
+        .await
+        .expect("m2_before text");
+    let parsed2_before = haldir_cli::top::parse_prometheus_metrics(&m2_before);
+    assert_eq!(
+        parsed2_before.check_allow, parsed1.check_allow,
+        "allow counter MUST survive restart without reset or double-count"
+    );
+
+    let bans_json: serde_json::Value = client
+        .get(format!("http://{admin2}/_haldir/admin/bans"))
+        .send()
+        .await
+        .expect("admin bans")
+        .json()
+        .await
+        .expect("bans json");
+    let targets: Vec<&str> = bans_json["bans"]
+        .as_array()
+        .expect("bans array")
+        .iter()
+        .filter_map(|b| b["target"].as_str())
+        .collect();
+    assert!(targets.contains(&"203.0.113.41"), "delivered ban missing after restart: {targets:?}");
+    assert!(targets.contains(&"203.0.113.42"), "second ban missing after restart: {targets:?}");
+    assert!(targets.contains(&"203.0.113.43"), "pending ban missing after restart: {targets:?}");
+
+    for _ in 0..2 {
+        let r = client
+            .get(format!("http://{check2}/_haldir/check"))
+            .header("X-Forwarded-For", "198.51.100.10")
+            .header("X-Original-URI", "/products")
+            .send()
+            .await
+            .expect("check allow rt2");
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+    let m2_after = client
+        .get(format!("http://{admin2}/metrics"))
+        .send()
+        .await
+        .expect("m2_after")
+        .text()
+        .await
+        .expect("m2_after text");
+    let parsed2_after = haldir_cli::top::parse_prometheus_metrics(&m2_after);
+    assert_eq!(
+        parsed2_after.check_allow,
+        parsed1.check_allow + 2,
+        "allow counter must increment monotonically by +2 after restart"
+    );
+
+    rt2.shutdown().await.expect("shutdown rt2");
 }

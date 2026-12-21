@@ -27,6 +27,7 @@ mod xdp_stats_poller;
 
 use crate::banner::print_banner;
 use crate::error::CliError;
+use crate::metrics_persist::PersistentMetrics;
 use crate::reload::{ReloadSummary, reload_config_impl, reload_from_path_impl};
 use crate::runtime_wiring::{
     build_enforcers, now_unix_ms, spawn_retention_pruner, spawn_tetragon_ingestors,
@@ -69,6 +70,7 @@ pub struct HaldirRuntime {
     pub(crate) current_policy: Mutex<HaldirConfig>,
     config_path: Option<PathBuf>,
     pub(crate) final_enforcers: Vec<Arc<dyn Enforcer>>,
+    persistent_metrics: Option<Arc<PersistentMetrics>>,
     backoff_cfg: BackoffConfig,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
@@ -117,16 +119,18 @@ impl HaldirRuntime {
 
         let ban_table = Arc::new(BanTable::new(cfg.allowlist_cidrs.clone()));
         let now_ms = now_unix_ms();
-        let active_cmds = store.list_active_delivered_enforcements_async(now_ms).await?;
+        let active_cmds = store.list_active_enforcements_async(now_ms, 100_000).await?;
         let rehydrated_count = active_cmds.len();
         ban_table.apply_batch(&active_cmds, now_ms);
 
-        let metrics_renderer = build_metrics_renderer(cfg.observability.metrics_enabled && opts.install_metrics);
+        let saved_counters = store.load_runtime_counters_async().await.unwrap_or_default();
+        let persistent_metrics = build_metrics_renderer(cfg.observability.metrics_enabled && opts.install_metrics)
+            .map(|raw| Arc::new(PersistentMetrics::new(raw, saved_counters)));
+        let metrics_renderer = persistent_metrics.as_ref().map(|pm| pm.renderer());
         if metrics_renderer.is_some() {
             metrics::gauge!("haldir_runtime_up").set(1.0);
             metrics::gauge!("haldir_landlock_enforced").set(crate::sandbox::last_sandbox_enforced_gauge());
-            metrics::counter!("haldir_rehydrated_enforcements_total")
-                .increment(rehydrated_count as u64);
+            metrics::counter!("haldir_rehydrated_enforcements_total").increment(rehydrated_count as u64);
         }
 
         let llm: Option<Arc<dyn DeceptionLlm>> = if cfg.llm.enabled {
@@ -189,13 +193,12 @@ impl HaldirRuntime {
         let worker = OutboxWorker::new(store.clone(), enforcers.clone(), backoff_cfg);
         tasks.push(tokio::spawn(worker.run_until_shutdown(shutdown_rx.clone())));
         spawn_retention_pruner(&cfg, &store, &shutdown_rx, &mut tasks);
-        let tetragon_reload =
-            spawn_tetragon_ingestors(&cfg, &ban_table, &store, &shutdown_rx, &mut tasks);
+        let tetragon_reload = spawn_tetragon_ingestors(&cfg, &ban_table, &store, &shutdown_rx, &mut tasks);
         spawn_xdp_stats_poller(&enforcers, &shutdown_rx, &mut tasks);
+        if let Some(pm) = &persistent_metrics { tasks.push(pm.spawn_flusher(store.clone(), shutdown_rx.clone())); }
 
         info!(
-            mode = cfg.mode.as_str(),
-            shadow_mode = cfg.shadow_mode,
+            mode = cfg.mode.as_str(), shadow_mode = cfg.shadow_mode,
             rehydrated_enforcements = rehydrated_count,
             http_addr = http_addr.map(tracing::field::display),
             http3_addr = http3_addr.map(tracing::field::display),
@@ -213,7 +216,7 @@ impl HaldirRuntime {
             http_addr, http3_addr, admin_addr, check_addr, ssh_addr, decoy_addrs,
             store, ban_table, canary_engine, http_reload, ssh_reload, tetragon_reload, decoy_reload,
             current_policy: Mutex::new(cfg), config_path: None,
-            final_enforcers: enforcers, backoff_cfg, shutdown_tx, tasks,
+            final_enforcers: enforcers, persistent_metrics, backoff_cfg, shutdown_tx, tasks,
         })
     }
 
@@ -269,27 +272,19 @@ impl HaldirRuntime {
         .await;
         if joined.is_err() {
             warn!("shutdown task join deadline exceeded; aborting remaining tasks");
-            for task in &tasks {
-                task.abort();
-            }
+            for task in &tasks { task.abort(); }
             let _ = tokio::time::timeout(Duration::from_millis(250), async {
-                for task in tasks {
-                    let _ = task.await;
-                }
-            })
-            .await;
+                for task in tasks { let _ = task.await; }
+            }).await;
         }
-        let drain_worker = OutboxWorker::new(
-            self.store.clone(),
-            self.final_enforcers,
-            self.backoff_cfg,
-        )
-        .with_enforcer_timeout(SHUTDOWN_DEADLINE);
+        let drain_worker = OutboxWorker::new(self.store.clone(), self.final_enforcers, self.backoff_cfg)
+            .with_enforcer_timeout(SHUTDOWN_DEADLINE);
         match tokio::time::timeout(SHUTDOWN_DEADLINE, drain_worker.run_once(now_unix_ms())).await {
             Ok(Ok(_)) => {}
             Ok(Err(err)) => warn!(error = %err, "final outbox drain encountered errors"),
             Err(_) => warn!("final outbox drain timed out during shutdown"),
         }
+        if let Some(pm) = &self.persistent_metrics { pm.flush(&self.store, now_unix_ms()).await; }
         self.store.close_async().await?;
         info!("haldir runtime stopped cleanly");
         Ok(())

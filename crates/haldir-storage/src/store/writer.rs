@@ -9,6 +9,7 @@ use super::ops_canaries::{
     op_count_rows, op_list_audit_events, op_load_active_canaries, op_load_all_canaries,
     op_prune_expired, op_revoke_canary, op_save_canary,
 };
+use super::ops_counters::{op_load_runtime_counters, op_save_runtime_counters};
 use super::ops_ops::{
     op_list_active_enforcements, op_list_dead_letter_outbox, op_record_llm_call,
     op_requeue_dead_letter_outbox, op_unban_cidr, op_unban_ip,
@@ -55,6 +56,14 @@ pub(super) fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<StoreMsg>) {
                 tokens,
                 reply,
             } => reply.send(op_record_llm_call(&conn, timestamp_ms, &surface, &tier, tokens)),
+            StoreMsg::LoadRuntimeCounters { reply } => {
+                reply.send(op_load_runtime_counters(&conn))
+            }
+            StoreMsg::SaveRuntimeCounters {
+                entries,
+                updated_at_ms,
+                reply,
+            } => reply.send(op_save_runtime_counters(&mut conn, &entries, updated_at_ms)),
             StoreMsg::ListDeadLetterOutbox { limit, reply } => {
                 reply.send(op_list_dead_letter_outbox(&conn, limit))
             }

@@ -32,9 +32,11 @@ pub fn render_markdown(report: &ForensicReport) -> String {
     out
 }
 
-/// Renders the forensic report as pretty-printed JSON.
+/// Renders the forensic report as pretty-printed JSON with a trailing POSIX newline.
 pub fn render_json(report: &ForensicReport) -> Result<String, CliError> {
-    Ok(serde_json::to_string_pretty(report)?)
+    let mut json = serde_json::to_string_pretty(report)?;
+    json.push('\n');
+    Ok(json)
 }
 
 fn write_summary_section(out: &mut String, report: &ForensicReport) {

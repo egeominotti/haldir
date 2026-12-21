@@ -74,7 +74,7 @@ pub fn render_wp_mu_plugin_with(token: &str, stealth_path: &str, comment: &str) 
 /**
  * Plugin Name: Haldir Canary Comment (mu-plugin)
  * Description: Emits a strictly passive semantic canary comment and RFC 8288 Link header for autonomous AI agent detection.
- * Version: 1.1.0
+ * Version: 1.1.1
  * License: Apache-2.0
  */
 
@@ -101,6 +101,9 @@ add_action(
 	'send_headers',
 	static function () {{
 		if ( ! haldir_is_public_html_request() || headers_sent() ) {{
+			return;
+		}}
+		if ( ! empty( $_SERVER['HTTP_LINK'] ) ) {{
 			return;
 		}}
 		header( 'Link: {link_value}', false );

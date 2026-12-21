@@ -13,6 +13,7 @@ mod cli_args;
 pub mod doctor_cmd;
 pub mod error;
 pub mod init;
+pub mod metrics_persist;
 pub mod ops_cidr;
 pub mod ops_cmd;
 pub mod ops_dispatch;

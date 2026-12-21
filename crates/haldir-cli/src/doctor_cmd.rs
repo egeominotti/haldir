@@ -117,9 +117,9 @@ pub async fn run_doctor(explicit_config: Option<&Path>) -> Result<DoctorReport, 
 
 /// Formats `haldir doctor` checks as a concise human-readable diagnostic table.
 pub fn format_doctor_report(report: &DoctorReport) -> String {
+    let ver = report.version.strip_prefix("haldir ").unwrap_or(&report.version);
     let mut out = format!(
-        "Haldir Doctor ({}) — {}\n",
-        report.version,
+        "Haldir Doctor (v{ver}) — {}\n",
         if report.healthy { "HEALTHY" } else { "ISSUES DETECTED" }
     );
     for c in &report.checks {
@@ -252,16 +252,37 @@ async fn check_live_daemon(cfg: &HaldirConfig, checks: &mut Vec<DoctorCheck>) {
     }
 }
 
+/// Returns `true` when `/sys/kernel/security/lsm` lists `landlock` as an active LSM.
+pub fn kernel_lsm_supports_landlock(lsm_list: &str) -> bool {
+    lsm_list.split(',').any(|entry| entry.trim() == "landlock")
+}
+
+/// Formats the Linux kernel diagnostic line from `/proc/mounts` BPF status and LSM support.
+pub fn format_linux_kernel_detail(bpf_mounted: bool, landlock_supported: Option<bool>) -> String {
+    match (bpf_mounted, landlock_supported) {
+        (true, Some(true)) => "Linux (/sys/fs/bpf mounted; XDP & Landlock supported)".to_owned(),
+        (true, Some(false)) => {
+            "Linux (/sys/fs/bpf mounted; XDP supported; Landlock unavailable on this kernel)".to_owned()
+        }
+        (true, None) => "Linux (/sys/fs/bpf mounted; XDP supported; Landlock status unreadable)".to_owned(),
+        (false, Some(true)) => {
+            "Linux (/sys/fs/bpf not mounted; XDP map pinning unavailable; Landlock supported)".to_owned()
+        }
+        (false, Some(false)) => {
+            "Linux (/sys/fs/bpf not mounted; XDP map pinning & Landlock unavailable)".to_owned()
+        }
+        (false, None) => "Linux (/sys/fs/bpf not mounted; XDP map pinning unavailable)".to_owned(),
+    }
+}
+
 fn check_kernel_platform(checks: &mut Vec<DoctorCheck>) {
     #[cfg(target_os = "linux")]
     {
-        let bpf_mounted = fs::read_to_string("/proc/mounts")
-            .is_ok_and(|m| m.contains(" /sys/fs/bpf "));
-        let detail = if bpf_mounted {
-            "Linux (/sys/fs/bpf mounted; XDP & Landlock supported)".to_owned()
-        } else {
-            "Linux (/sys/fs/bpf not mounted; XDP map pinning unavailable)".to_owned()
-        };
+        let bpf_mounted = fs::read_to_string("/proc/mounts").is_ok_and(|m| m.contains(" /sys/fs/bpf "));
+        let landlock_supported = fs::read_to_string("/sys/kernel/security/lsm")
+            .ok()
+            .map(|raw| kernel_lsm_supports_landlock(&raw));
+        let detail = format_linux_kernel_detail(bpf_mounted, landlock_supported);
         checks.push(DoctorCheck { name: "kernel", status: "ok", detail });
     }
     #[cfg(not(target_os = "linux"))]

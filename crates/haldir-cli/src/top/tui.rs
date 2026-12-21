@@ -193,7 +193,9 @@ async fn refresh_live_state(
 ) {
     let (online, metrics, error_note) = poll_metrics(&cfg.metrics_url).await;
     state.online = online;
-    state.metrics = metrics;
+    if online {
+        state.metrics = metrics;
+    }
     state.error_note = error_note;
     let now_ms = now_unix_ms();
     state.last_updated_ms = now_ms;

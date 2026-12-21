@@ -5,6 +5,26 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.7] - 2026-12-21
+
+### Fixed
+
+- **Full Ban & TUI Telemetry Persistence Across Restarts (`haldir-storage`, `haldir-cli`)**:
+  - Added SQLite schema V3 (`runtime_counters` table, bounded to 512 keys, monotonic `MAX` upserts) and `PersistentMetrics` (`metrics_persist.rs`) that checkpoints changed `haldir_*_total` Prometheus counters every 10s and on graceful `SIGTERM` shutdown, merging SQLite baselines into `/metrics` on restart so `haldir top`, `haldir status`, and Prometheus counters (`DECISIONS`, `TRAPS HIT`, `Zero-Rule WAF`, `Exploit Traps`, `Tetragon`, `Decoys`, `SSH`, `XDP`, `H3`, `WS`, `LLM`) never reset to zero on restart or upgrade.
+  - Updated startup ban rehydration (`runtime.rs`) and `haldir top` SQLite view (`top/discovery.rs`) to load BOTH `pending` and `delivered` unexpired enforcements (`list_active_enforcements_async`) instead of `delivered`-only rows, ensuring recently enqueued bans never drop across restarts.
+  - Updated interactive `haldir top` (`top/tui.rs`) to retain last-known metrics while displaying the `OFFLINE` banner during a daemon restart (falling back seamlessly to SQLite active bans) instead of wiping KPI cards to zero.
+- **Accurate Linux Landlock Kernel Detection in `haldir doctor` (`haldir-cli`)**:
+  - Updated `check_kernel_platform` (`doctor_cmd.rs`) to inspect `/sys/kernel/security/lsm` for active `landlock` support instead of assuming every Linux kernel supports Landlock (discovered live on Linux `5.10.237-1` `modernist-shop-com` where `haldir_landlock_enforced = 0`).
+- **Avoid Duplicate RFC 8288 `Link` Header Behind `forward_auth` (`haldir-cli`)**:
+  - Updated `haldir emit-wp-plugin` (`wp_plugin.rs` v1.1.1) to skip emitting a second `Link: </cdn/meta/...>; rel="describedby"` header in PHP `send_headers` when `$_SERVER['HTTP_LINK']` is already populated by reverse-proxy `forward_auth` (`copy_headers Link`), while preserving the `<!-- manifest:... -->` footer comment and standalone WordPress behavior.
+- **CLI Output Polish (`haldir-cli`)**:
+  - Fixed duplicate binary prefix in `haldir status` (`Haldir v0.2.7 — UP`) and `haldir doctor` (`Haldir Doctor (v0.2.7) — HEALTHY`), and ensured `haldir report --format json` ends with a trailing POSIX newline (`\n`).
+
+### Changed
+
+- **Faster CI/CD & Rust `everystate` TLA+ Model Checker (`.github/workflows/`, `scripts/verify-tla.sh`)**:
+  - Switched `scripts/verify-tla.sh` and CI `formal-tla` to Rust-native `everystate v0.4.13` (SHA-256 verified, zero JVM, bit-for-bit identical 117.2M-state / 7.1M-distinct verification in `3s` locally / `1m 20s` in CI vs `4m 33s` Java TLC), adopted `cargo-nextest` + `mold`, parallelized `cargo kani -j`, split `DST/Honeyval/Installer` into a parallel job, and replaced Docker `cargo-deny-action` with prebuilt `cargo-deny` + `cargo-audit` — cutting CI critical path by **48%** (`4m 33s` -> `2m 22s`).
+
 ## [0.2.6] - 2026-12-21
 
 ### Added

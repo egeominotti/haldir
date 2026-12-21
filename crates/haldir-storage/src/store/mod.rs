@@ -13,12 +13,12 @@ mod codec;
 mod msg;
 mod ops_actors;
 mod ops_canaries;
+mod ops_counters;
 mod ops_ops;
 mod ops_outbox;
 mod types;
 mod writer;
-
-pub use types::{
+pub use ops_counters::MAX_PERSISTED_RUNTIME_COUNTERS;pub use types::{
     DeadLetterRow, OutboxRow, OutboxStatus, PruneStats, SessionRecord, StorageError, StoreCounts,
 };
 

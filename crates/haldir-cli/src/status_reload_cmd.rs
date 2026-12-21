@@ -95,7 +95,8 @@ pub async fn run_status(explicit_config: Option<&Path>) -> Result<StatusOutput, 
 /// Formats `haldir status` output for terminal display.
 pub fn format_status_output(s: &StatusOutput) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "Haldir {} — {}", s.version, if s.online { "UP" } else { "OFFLINE" });
+    let ver = s.version.strip_prefix("haldir ").unwrap_or(&s.version);
+    let _ = writeln!(out, "Haldir v{ver} — {}", if s.online { "UP" } else { "OFFLINE" });
     let _ = writeln!(out, "  mode:        {} (shadow={})", s.mode, s.shadow_mode);
     let _ = writeln!(out, "  admin:       {}", s.admin_url);
     let _ = writeln!(out, "  landlock:    {}", if s.landlock_enforced { "ENFORCED" } else { "inactive" });

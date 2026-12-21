@@ -106,7 +106,7 @@ pub async fn read_store_view(store: &SqliteStore) -> Option<StoreView> {
     let counts = store.count_rows_async().await.ok()?;
     let now_ms = now_unix_ms();
     let enforcements = store
-        .list_active_delivered_enforcements_async(now_ms)
+        .list_active_enforcements_async(now_ms, 100_000)
         .await
         .unwrap_or_default();
     let active_enforcements = enforcements.len();

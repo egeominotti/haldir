@@ -78,6 +78,14 @@ pub(super) enum StoreMsg {
         tokens: u32,
         reply: Reply<()>,
     },
+    LoadRuntimeCounters {
+        reply: Reply<Vec<(String, u64)>>,
+    },
+    SaveRuntimeCounters {
+        entries: Vec<(String, u64)>,
+        updated_at_ms: u64,
+        reply: Reply<()>,
+    },
     ListDeadLetterOutbox {
         limit: usize,
         reply: Reply<Vec<DeadLetterRow>>,

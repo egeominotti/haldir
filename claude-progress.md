@@ -2,6 +2,16 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Verified `v0.2.7` Production Study Fixes & Fast CI/CD (`everystate` + Restart Persistence)
+
+- **Full Ban & TUI Telemetry Persistence Across Restarts (`haldir-storage` V3, `haldir-cli`)**:
+  - Added SQLite schema V3 `runtime_counters` (bounded at 512 keys, monotonic `MAX` upserts) and `PersistentMetrics` (`metrics_persist.rs`) flushing changed `haldir_*_total` counters every 10s and on graceful shutdown, merging SQLite baselines into `/metrics` on boot so `haldir top`, `haldir status`, and Prometheus counters survive restarts/upgrades seamlessly without resetting to 0.
+  - Upgraded startup ban rehydration (`runtime.rs`) and `haldir top` (`top/discovery.rs`) to load BOTH `pending` and `delivered` unexpired enforcements (`list_active_enforcements_async`), and prevented `top/tui.rs` from wiping KPI cards to zero during a live daemon restart.
+- **Live Production Fixes from `dmluxurybrands-com` (Linux 6.1) & `modernist-shop-com` (Linux 5.10)**:
+  - Fixed `haldir doctor` Linux kernel check (`doctor_cmd.rs`) to inspect `/sys/kernel/security/lsm` instead of assuming Landlock on Linux < 5.13; fixed duplicate `Haldir haldir 0.2.x` header prefix in `status`/`doctor`; fixed duplicate RFC 8288 `Link` header in `wp_plugin.rs` behind `forward_auth`; added trailing POSIX newline to `haldir report --format json`.
+- **CI/CD Speedup (-48% Critical Path: `4m 33s` -> `2m 22s`)**:
+  - Switched `scripts/verify-tla.sh` and CI `formal-tla` to Rust `everystate v0.4.13` (SHA-256 verified, zero JVM, 117.2M states in `3s` local / `1m 20s` CI), adopted `cargo-nextest` + `mold`, parallelized `cargo kani -j`, split `DST/Honeyval/Installer` into a parallel job, and replaced Docker `cargo-deny-action` with prebuilt `cargo-deny` + `cargo-audit`.
+
 ## Verified `v0.2.6` Release Preparation (`protocols-waf-deception-xdp-reload-cli-013`) — 13/13 `feature_list.json` Passing
 
 - **Critical Production Fix (POSIX `fcntl` SQLite WAL Lock Preservation)**:
