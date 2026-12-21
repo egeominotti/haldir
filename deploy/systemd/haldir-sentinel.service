@@ -11,6 +11,7 @@ Group=haldir
 UMask=0117
 RuntimeDirectory=haldir
 RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
 ExecStart=/usr/local/bin/haldir-sentinel --socket /run/haldir/sentinel.sock --model /etc/haldir/sentinel-v1.hmdl --model-pk /etc/haldir/sentinel-model-mldsa65.pk --secret-file /var/lib/haldir/haldir-sentinel.key
 Restart=on-failure
 RestartSec=2s

@@ -98,15 +98,15 @@ pub(crate) fn evaluate_service_socket_access(
     {
         let dir_d = path.parent().unwrap_or_else(|| Path::new(".")).display();
         return Some(format!(
-            "{label} parent directory `{dir_d}` (mode {:04o}, uid={p_uid} gid={p_gid}) is NOT traversable by service user `{}` (uid={} gid={}); connect() will fail with EACCES — fix: chown root:{} {dir_d} && chmod 0750 {dir_d}",
-            p_mode & 0o777, svc.username, svc.uid, svc.primary_gid, svc.username
+            "{label} parent directory `{dir_d}` (mode {:04o}, uid={p_uid} gid={p_gid}) is NOT traversable by service user `{}` (uid={} gid={}); connect() will fail with EACCES — fix: chown {}:{} {dir_d} && chmod 0750 {dir_d}",
+            p_mode & 0o777, svc.username, svc.uid, svc.primary_gid, svc.username, svc.username
         ));
     }
     if !can_identity_write_file(sock_uid, sock_gid, sock_mode, svc) {
         let p = path.display();
         return Some(format!(
-            "{label} `{p}` (mode {:04o}, uid={sock_uid} gid={sock_gid}) is NOT writable by service user `{}` (uid={} gid={}); AF_UNIX connect() requires +w — fix: chown root:{} {p} && chmod 0660 {p}",
-            sock_mode & 0o777, svc.username, svc.uid, svc.primary_gid, svc.username
+            "{label} `{p}` (mode {:04o}, uid={sock_uid} gid={sock_gid}) is NOT writable by service user `{}` (uid={} gid={}); AF_UNIX connect() requires +w — fix: chown {}:{} {p} && chmod 0660 {p}",
+            sock_mode & 0o777, svc.username, svc.uid, svc.primary_gid, svc.username, svc.username
         ));
     }
     None

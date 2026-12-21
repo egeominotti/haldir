@@ -291,9 +291,9 @@ mod tests {
         let svc = ServiceIdentity { username: "haldir".into(), uid: 999, primary_gid: 999, supplementary_gids: vec![] };
         let sock = Path::new("/run/haldir/sentinel.sock");
         assert!(!can_identity_write_file(0, 999, 0o640, &svc) && can_identity_write_file(0, 999, 0o660, &svc) && can_identity_write_file(0, 999, 0o620, &svc));
-        assert!(evaluate_service_socket_access("sentinel_socket", sock, 0, 999, 0o640, Some((0, 999, 0o750)), &svc).is_some());
+        assert!(evaluate_service_socket_access("sentinel_socket", sock, 0, 999, 0o640, Some((0, 999, 0o750)), &svc).is_some_and(|m| m.contains("chown haldir:haldir /run/haldir/sentinel.sock && chmod 0660 /run/haldir/sentinel.sock")));
         assert!(evaluate_service_socket_access("sentinel_socket", sock, 0, 999, 0o660, Some((0, 999, 0o750)), &svc).is_none());
         assert!(evaluate_service_socket_access("sentinel_socket", sock, 0, 999, 0o620, Some((0, 999, 0o750)), &svc).is_none());
-        assert!(evaluate_service_socket_access("sentinel_socket", sock, 0, 999, 0o660, Some((0, 999, 0o740)), &svc).is_some());
+        assert!(evaluate_service_socket_access("sentinel_socket", sock, 0, 999, 0o660, Some((0, 999, 0o740)), &svc).is_some_and(|m| m.contains("chown haldir:haldir /run/haldir && chmod 0750 /run/haldir")));
     }
 }

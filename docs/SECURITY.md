@@ -55,7 +55,7 @@ Configured in [crates/haldir-core/src/policy/waf.rs](../crates/haldir-core/src/p
 - **Network Decoy Services (`[decoy_services]`, `crates/haldir-decoy`)**:
   - Opt-in bounded Redis RESP, MySQL v10, PostgreSQL wire v3, and Elasticsearch HTTP decoy listeners (`enabled = false` default, `max_connections = 64`, `max_connections_per_ip = 8`, `idle_timeout_secs = 15`) with live `SIGHUP` reload (`DecoyReloadHandle`) and 4 dedicated `cargo-fuzz` targets (`fuzz_decoy_{redis,mysql,postgres,elastic}`).
 - **Multi-Layer Kill-Chain Correlation (`crates/haldir-core/src/correlator.rs`)**:
-  - Disjoint-set union links events by canonical IP or shared stolen `canary_id` across 6 layers (`HttpCanary`, `ZeroRuleWaf`, `InternalApiDecoy`, `SshHoneypot`, `DecoyService`, `KernelTetragon`) into deterministic `CoordinatedCampaign` clusters.
+  - Disjoint-set union links events by canonical IP or shared stolen `canary_id` across 7 layers (`HttpCanary`, `ZeroRuleWaf`, `InternalApiDecoy`, `SshHoneypot`, `DecoyService`, `EdgeSentinel`, `KernelTetragon`) into deterministic `CoordinatedCampaign` clusters.
 
 ## 5. Perimeter Hardening Matrix
 
