@@ -1374,6 +1374,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "haldir-sentinel-proto"
+version = "0.2.25"
+dependencies = [
+ "blake3",
+ "proptest",
+ "subtle",
+]
+
+[[package]]
 name = "haldir-sim"
 version = "0.2.25"
 dependencies = [
