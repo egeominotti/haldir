@@ -127,11 +127,12 @@ pub fn normalize_cert_serial_hex(raw: &str) -> Option<String> {
 /// Returns `true` iff `serial_hex` matches any revoked certificate serial in `revoked_serials`
 /// after canonical hex normalization (case-insensitive, colon/leading-zero invariant).
 pub fn is_peer_cert_serial_revoked(serial_hex: &str, revoked_serials: &[String]) -> bool {
-    let Some(norm_target) = normalize_cert_serial_bytes(serial_hex.as_bytes()) else {
+    let Some((t_buf, t_len)) = normalize_cert_serial_bytes(serial_hex.as_bytes()) else {
         return false;
     };
     revoked_serials.iter().any(|entry| {
-        normalize_cert_serial_bytes(entry.as_bytes()).is_some_and(|norm_rev| norm_rev == norm_target)
+        normalize_cert_serial_bytes(entry.as_bytes())
+            .is_some_and(|(r_buf, r_len)| r_len == t_len && r_buf[..r_len] == t_buf[..t_len])
     })
 }
 
@@ -261,7 +262,15 @@ mod kani_proofs {
             HI[usize::from(b0 >> 4)], HI[usize::from(b0 & 0x0f)], b':',
             HI[usize::from(b1 >> 4)], HI[usize::from(b1 & 0x0f)],
         ];
-        assert_eq!(normalize_cert_serial_bytes(&lower_buf), normalize_cert_serial_bytes(&upper_buf));
+        let (Some((b_lo, l_lo)), Some((b_hi, l_hi))) = (
+            normalize_cert_serial_bytes(&lower_buf),
+            normalize_cert_serial_bytes(&upper_buf),
+        ) else {
+            assert!(false);
+            return;
+        };
+        assert_eq!(l_lo, l_hi);
+        assert_eq!(&b_lo[..l_lo], &b_hi[..l_hi]);
         assert!(normalize_cert_serial_bytes(b"not-hex!").is_none());
 
         let revoked_nodes = vec!["DEADbeef01234567".to_owned()];
