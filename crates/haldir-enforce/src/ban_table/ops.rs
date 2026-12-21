@@ -244,6 +244,27 @@ impl BanTable {
         });
         out
     }
+
+    /// Counts distinct active (non-expired) session bans currently enforced for canonical `ip`.
+    pub fn active_session_count_for_ip(&self, ip: IpAddr, now_ms: u64) -> usize {
+        let canon = canonical_ip(ip);
+        let snapshot = self.state.load();
+        snapshot
+            .session_rules
+            .iter()
+            .filter(|((rule_ip, _), entry)| *rule_ip == canon && entry.is_active(now_ms))
+            .count()
+    }
+
+    /// Returns `true` when canonical `ip` already has an active IP-level rule at `now_ms`.
+    pub fn has_active_ip_rule(&self, ip: IpAddr, now_ms: u64) -> bool {
+        let canon = canonical_ip(ip);
+        let snapshot = self.state.load();
+        snapshot
+            .ip_rules
+            .get(&canon)
+            .is_some_and(|entry| entry.is_active(now_ms))
+    }
 }
 
 const fn verdict_label(verdict: BanVerdict) -> &'static str {

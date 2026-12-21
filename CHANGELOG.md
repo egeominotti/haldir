@@ -5,6 +5,14 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.9] - 2026-12-21
+
+### Added
+
+- **NAT-Safe Automatic `Session -> IP` Escalation Against Rotating Scanners (`haldir-core`, `haldir-enforce`, `haldir-http`)**:
+  - Added `classifier.nat_escalation_sessions` (`3` default, `0` disables) plus lock-free `BanTable::active_session_count_for_ip` / `has_active_ip_rule` (`ban_table/ops.rs`) and `maybe_escalate_nat_sessions` (`persist.rs`).
+  - Under `nat_safe_inline_blocking = true`, single- or two-session canary trips stay strictly session-scoped (`ActorKey::Session`) so real shoppers behind shared CGNAT experience zero collateral impact; once the same canonical IP accumulates `>= nat_escalation_sessions` distinct active tripped sessions (closing User-Agent/tool rotation bypasses observed live during production pentesting on `dmluxurybrands-com` and XML-RPC bot rotation on `modernist-shop-com`), Haldir automatically escalates to a durable SQLite-backed IP-level `TarpitIp` (`haldir_nat_session_escalations_total`), cleanly reversible via `haldir unban <ip>`.
+
 ## [0.2.8] - 2026-12-21
 
 ### Fixed

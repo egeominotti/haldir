@@ -99,6 +99,9 @@ scanner_min_events = 5
 ai_pause_min_ms = 1500
 ai_burst_max_ms = 200
 inter_arrival_window = 16
+# Under nat_safe_inline_blocking = true, escalate rotating UAs/sessions from the
+# same IP to an IP-level tarpit once this many distinct sessions trip (0 = disable).
+nat_escalation_sessions = 3
 
 [router]
 max_concurrent_llm_tier1 = 4

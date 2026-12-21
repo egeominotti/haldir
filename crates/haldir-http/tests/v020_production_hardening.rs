@@ -836,3 +836,162 @@ async fn test_inline_mode_negotiates_identity_for_gzip_backends_and_synthesizes_
     let _ = up_tx.send(true);
     serve_task.await.expect("join").expect("serve");
 }
+
+#[tokio::test]
+async fn test_nat_safe_rotating_sessions_escalate_to_ip_tarpit_at_threshold() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = SqliteStore::open(&dir.path().join("nat_escalate.db")).expect("open sqlite");
+
+    let mut policy = base_policy(DeploymentMode::ForwardAuth, Vec::new());
+    policy.nat_safe_inline_blocking = true;
+    policy.http.check_listen_addr = Some("127.0.0.1:0".to_owned());
+
+    let engine = CanaryEngine::new(KeyRing::new(1, CANARY_SECRET, Vec::new()), Vec::new());
+    let route_tok = engine.mint_stateless(
+        CanaryKind::Route,
+        CanaryId([0xE9; 8]),
+        haldir_core::DEFAULT_HTTP_ROUTE_SCOPE,
+    );
+    let (deps, ban_table) = make_deps(Vec::new(), engine, Some(store.clone()), None);
+    let server = HaldirHttpServer::bind(HttpServerConfig::new(policy), deps).expect("bind");
+    let check_addr = server.check_addr().expect("check_addr");
+    let (shut_tx, shut_rx) = watch::channel(false);
+    let serve_task = tokio::spawn(server.serve(shut_rx));
+
+    let client = reqwest::Client::new();
+    let attacker_ip = "198.51.100.99";
+
+    // Sessions #1 and #2 trip the route canary -> session-scoped only; clean neighbor STILL allowed!
+    for ua in ["RotatingBot/1.0", "RotatingBot/2.0"] {
+        let trip = client
+            .get(format!("http://{check_addr}/_haldir/check"))
+            .header("X-Forwarded-For", attacker_ip)
+            .header("X-Forwarded-Uri", format!("/_internal/canary/{route_tok}"))
+            .header("User-Agent", ua)
+            .send()
+            .await
+            .expect("trip session");
+        assert_eq!(trip.status(), StatusCode::FORBIDDEN);
+
+        let clean_neighbor = client
+            .get(format!("http://{check_addr}/_haldir/check"))
+            .header("X-Forwarded-For", attacker_ip)
+            .header("X-Forwarded-Uri", "/shop/product")
+            .header("User-Agent", "CleanShopperBrowser/99.0")
+            .send()
+            .await
+            .expect("clean neighbor before threshold");
+        assert_eq!(
+            clean_neighbor.status(),
+            StatusCode::OK,
+            "NAT neighbor must remain allowed below nat_escalation_sessions threshold after {ua}"
+        );
+    }
+
+    // Session #3 from the exact same IP trips -> automatic escalation to IP-level tarpit!
+    let trip_3 = client
+        .get(format!("http://{check_addr}/_haldir/check"))
+        .header("X-Forwarded-For", attacker_ip)
+        .header("X-Forwarded-Uri", format!("/_internal/canary/{route_tok}"))
+        .header("User-Agent", "RotatingBot/3.0")
+        .send()
+        .await
+        .expect("trip session 3");
+    assert_eq!(trip_3.status(), StatusCode::FORBIDDEN);
+
+    // Unseen Session #4 (fresh User-Agent + extra header) from same IP is NOW trapped in tarpit!
+    let rotated_4 = client
+        .get(format!("http://{check_addr}/_haldir/check"))
+        .header("X-Forwarded-For", attacker_ip)
+        .header("X-Forwarded-Method", "POST")
+        .header("X-Forwarded-Uri", "/wp-login.php")
+        .header("User-Agent", "CompletelyFreshPentestTool/9.9")
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .expect("rotated session 4");
+    assert_eq!(
+        rotated_4.status(),
+        StatusCode::FORBIDDEN,
+        "rotating UA/tool after 3 tripped sessions from same IP must escalate to IP-level tarpit"
+    );
+    assert_eq!(rotated_4.headers().get("x-haldir-decision").expect("decision"), "tarpit");
+    assert_eq!(rotated_4.headers().get("x-haldir-action").expect("action"), "tarpit");
+
+    // Verify durable IP-level TarpitIp outbox record persisted in SQLite WAL (survives restart).
+    let expected_ip: IpAddr = attacker_ip.parse().expect("ip");
+    let mut found_ip_tarpit = false;
+    for _ in 0..20 {
+        let active = store
+            .list_active_enforcements_async(now_ms(), 100)
+            .await
+            .expect("list active");
+        if active.iter().any(|cmd| {
+            matches!(
+                &cmd.action,
+                EnforcementAction::TarpitIp { actor: haldir_core::ActorKey::Ip(ip), .. } if *ip == expected_ip
+            )
+        }) {
+            found_ip_tarpit = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(found_ip_tarpit, "escalated IP-level TarpitIp must persist to SQLite outbox");
+
+    // Operator unban clears BOTH the escalated IP ban and all 3 session bans cleanly.
+    assert!(ban_table.unban_ip(expected_ip) >= 4);
+    let after_unban = client
+        .get(format!("http://{check_addr}/_haldir/check"))
+        .header("X-Forwarded-For", attacker_ip)
+        .header("X-Forwarded-Uri", "/shop/product")
+        .header("User-Agent", "CompletelyFreshPentestTool/9.9")
+        .send()
+        .await
+        .expect("after unban");
+    assert_eq!(after_unban.status(), StatusCode::OK);
+
+    let _ = shut_tx.send(true);
+    serve_task.await.expect("join").expect("serve");
+    store.close_async().await.expect("close sqlite");
+
+    // Verify nat_escalation_sessions = 0 cleanly disables IP escalation.
+    let parsed_disabled = HaldirConfig::from_toml(
+        "mode = \"forward_auth\"\nshadow_mode = false\nnat_safe_inline_blocking = true\n[classifier]\nnat_escalation_sessions = 0\n",
+    )
+    .expect("parse disabled escalation");
+    assert_eq!(parsed_disabled.classifier.nat_escalation_sessions, 0);
+    let mut no_esc = base_policy(DeploymentMode::ForwardAuth, Vec::new());
+    no_esc.nat_safe_inline_blocking = true;
+    no_esc.classifier.nat_escalation_sessions = 0;
+    no_esc.http.check_listen_addr = Some("127.0.0.1:0".to_owned());
+    let engine2 = CanaryEngine::new(KeyRing::new(1, CANARY_SECRET, Vec::new()), Vec::new());
+    let tok2 = engine2.mint_stateless(CanaryKind::Route, CanaryId([0xEA; 8]), haldir_core::DEFAULT_HTTP_ROUTE_SCOPE);
+    let (deps2, _) = make_deps(Vec::new(), engine2, None, None);
+    let srv2 = HaldirHttpServer::bind(HttpServerConfig::new(no_esc), deps2).expect("bind2");
+    let addr2 = srv2.check_addr().expect("check2");
+    let (s2_tx, s2_rx) = watch::channel(false);
+    let t2 = tokio::spawn(srv2.serve(s2_rx));
+    for i in 1..=4 {
+        let r = client
+            .get(format!("http://{addr2}/_haldir/check"))
+            .header("X-Forwarded-For", "198.51.100.100")
+            .header("X-Forwarded-Uri", format!("/_internal/canary/{tok2}"))
+            .header("User-Agent", format!("Bot/{i}"))
+            .send()
+            .await
+            .expect("trip no-esc");
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    }
+    let clean_after_4 = client
+        .get(format!("http://{addr2}/_haldir/check"))
+        .header("X-Forwarded-For", "198.51.100.100")
+        .header("X-Forwarded-Uri", "/shop")
+        .header("User-Agent", "CleanNeighbor/1.0")
+        .send()
+        .await
+        .expect("clean no-esc");
+    assert_eq!(clean_after_4.status(), StatusCode::OK);
+    let _ = s2_tx.send(true);
+    t2.await.expect("join2").expect("serve2");
+}

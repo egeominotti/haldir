@@ -49,6 +49,7 @@ pub struct ClassifierConfig {
     pub ai_pause_min_ms: u64,
     pub ai_burst_max_ms: u64,
     pub inter_arrival_window: usize,
+    pub nat_escalation_sessions: u32,
 }
 
 impl Default for ClassifierConfig {
@@ -62,6 +63,7 @@ impl Default for ClassifierConfig {
             ai_pause_min_ms: 1500,
             ai_burst_max_ms: 200,
             inter_arrival_window: 16,
+            nat_escalation_sessions: 3,
         }
     }
 }

@@ -52,6 +52,9 @@ pub(crate) fn evaluate_and_apply(
         if !cmds.is_empty() {
             // Strictly acyclic lock order: `actors -> BanTable::write_mu`.
             state.ban_table.apply_batch(&cmds, now_ms);
+            maybe_escalate_nat_sessions(
+                state, &policy, &actor_key, trip_meta.as_ref().map(|m| m.canary_id), &mut cmds, now_ms,
+            );
         }
         (effects, cmds, audit_opt)
     };
@@ -206,46 +209,28 @@ fn emit_audit_log(audit: &AuditRecord) {
 
 fn encode_hex_lower(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        let _ = write!(&mut out, "{byte:02x}");
-    }
+    for byte in bytes { let _ = write!(&mut out, "{byte:02x}"); }
     out
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_trip_record(
-    timestamp_ms: u64,
-    actor: ActorKey,
-    canary_id: CanaryId,
-    kind: CanaryKind,
-    token_hash: [u8; 32],
-    source: &str,
-    cmds: &[EnforcementCommand],
-    audit: &AuditRecord,
+    timestamp_ms: u64, actor: ActorKey, canary_id: CanaryId, kind: CanaryKind,
+    token_hash: [u8; 32], source: &str, cmds: &[EnforcementCommand], audit: &AuditRecord,
     shadow_mode: bool,
 ) -> CanaryTripRecord {
     let action = cmds
         .first()
         .map(|c| c.action.clone())
-        .unwrap_or_else(|| EnforcementAction::AuditOnly {
-            reason: audit.reason.clone(),
-        });
+        .unwrap_or_else(|| EnforcementAction::AuditOnly { reason: audit.reason.clone() });
     CanaryTripRecord {
-        timestamp_ms,
-        actor,
-        canary_id,
-        kind,
-        token_hash,
-        source: source.to_owned(),
-        action,
-        shadow_mode,
+        timestamp_ms, actor, canary_id, kind, token_hash, source: source.to_owned(), action, shadow_mode,
     }
 }
 
 pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
-    let digest = Sha256::digest(bytes);
     let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
+    out.copy_from_slice(&Sha256::digest(bytes));
     out
 }
 
@@ -254,4 +239,39 @@ pub(crate) fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+fn maybe_escalate_nat_sessions(
+    state: &HttpState, policy: &haldir_core::HaldirConfig, actor_key: &ActorKey,
+    canary_id: Option<CanaryId>, cmds: &mut Vec<EnforcementCommand>, now_ms: u64,
+) {
+    let threshold = policy.classifier.nat_escalation_sessions as usize;
+    if !policy.nat_safe_inline_blocking || threshold == 0 || policy.shadow_mode {
+        return;
+    }
+    let ActorKey::Session { ip, .. } = actor_key else { return };
+    let canon_ip = canonical_ip(*ip);
+    if policy.is_allowlisted(canon_ip) || state.ban_table.has_active_ip_rule(canon_ip, now_ms) {
+        return;
+    }
+    let Some(src_cmd) = cmds.iter().find(|c| {
+        matches!(c.action, EnforcementAction::TarpitIp { actor: ActorKey::Session { .. }, .. })
+    }) else { return };
+    let active_sessions = state.ban_table.active_session_count_for_ip(canon_ip, now_ms);
+    if active_sessions < threshold {
+        return;
+    }
+    let ttl_secs = src_cmd.ttl_secs.max(1);
+    let epoch_window = now_ms / ttl_secs.saturating_mul(1_000).max(60_000);
+    let escalated = EnforcementCommand::new(
+        EnforcementAction::TarpitIp { actor: ActorKey::Ip(canon_ip), ttl_secs },
+        canary_id, epoch_window, now_ms, ttl_secs,
+    );
+    state.ban_table.apply(&escalated, now_ms);
+    cmds.push(escalated);
+    metrics::counter!("haldir_nat_session_escalations_total").increment(1);
+    tracing::warn!(
+        target: "haldir::audit", client_ip = %canon_ip, active_sessions, threshold, ttl_secs,
+        "escalated rotating NAT sessions to IP-level tarpit"
+    );
 }

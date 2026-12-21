@@ -2,6 +2,13 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Verified `v0.2.9` NAT-Safe Automatic `Session -> IP` Escalation
+
+- **Closed Live Pentest & Rotating-Bot Session Evasion (`haldir-core`, `haldir-enforce`, `haldir-http`)**:
+  - Live pentest on `dmluxurybrands-com` (`2001:b07:6469:a5f6:...`) and live XML-RPC credential-stuffing bot (`119.156.99.158`, 28 rotated sessions) on `modernist-shop-com` showed that under `nat_safe_inline_blocking = true`, rotating User-Agent/headers creates fresh `ActorKey::Session` fingerprints that bypass prior session bans for the same IP.
+  - Added `classifier.nat_escalation_sessions = 3` (`0` = disabled) in `ClassifierConfig`, lock-free `BanTable::{active_session_count_for_ip, has_active_ip_rule}`, and automatic IP-level `TarpitIp` escalation in `haldir-http/src/persist.rs` persisted durably to SQLite WAL (`haldir_nat_session_escalations_total`), preserving CGNAT isolation for 1–2 sessions and full `allowlist_cidrs`/`shadow_mode`/`unban_ip` invariants.
+  - Verified live `v0.2.7 -> v0.2.8` binary upgrade zero-loss persistence on BOTH production servers (`dmluxury`: `12->12` bans, `allow 629->633`; `modernist`: `27->27` bans, `allow 1033->1043`, `webshell_probe 1->1`, `75/75` webshell scanner requests tarpitted).
+
 ## Verified `v0.2.8` Zero-FP Static-Asset Rate-Guard & Forward-Auth Method Fix
 
 - **Zero-FP `AdaptiveRateGuard` Static-Asset Exemption (`haldir-core::waf`, `haldir-http`)**:
