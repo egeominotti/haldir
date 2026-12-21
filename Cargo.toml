@@ -8,6 +8,7 @@ members = [
     "crates/haldir-enforce",
     "crates/haldir-http",
     "crates/haldir-llm",
+    "crates/haldir-sentinel",
     "crates/haldir-sentinel-proto",
     "crates/haldir-sim",
     "crates/haldir-ssh",

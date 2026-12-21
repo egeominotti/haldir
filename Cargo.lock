@@ -1375,6 +1375,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "haldir-sentinel"
+version = "0.2.25"
+dependencies = [
+ "blake3",
+ "fips204",
+ "haldir-sentinel-proto",
+ "landlock",
+ "tempfile",
+]
+
+[[package]]
 name = "haldir-sentinel-proto"
 version = "0.2.25"
 dependencies = [
