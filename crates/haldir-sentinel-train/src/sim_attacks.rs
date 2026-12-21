@@ -15,90 +15,156 @@ const SCRAPER_UAS: [&str; 6] = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Edg/123.0.0.0 Safari/537.36",
 ];
 
+const ROTATING_BROWSER_UAS: [&str; 6] = [
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/17.6 Safari/605.1.15",
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36",
+];
+
+const CLI_HARVESTER_UAS: [&str; 4] = [
+    "python-httpx/0.27.2",
+    "python-requests/2.32.3",
+    "Go-http-client/2.0",
+    "curl/8.7.1",
+];
+
 pub(crate) fn gen_stealth_ai_agent(rng: &mut ChaCha8Rng, ring: &mut RingWindow, target_len: usize) {
     let mut ts = 1_766_340_000_000u64 + range_u64(rng, 0, 100_000);
-    let ua = CHROME_UAS[(rng.next_u32() as usize) % CHROME_UAS.len()];
+    const DESKTOP_IDX: [usize; 4] = [0, 2, 3, 4];
+    let ua_idx = DESKTOP_IDX[(rng.next_u32() as usize) % DESKTOP_IDX.len()];
+    let ua = ROTATING_BROWSER_UAS[ua_idx];
+    let is_chromium = matches!(ua_idx, 0 | 3);
     let enc = enc_choice(rng);
-    let has_session_cookie = chance(rng, 50);
-    let think_ms = range_u64(rng, 1_200, 4_500);
+    let full_playwright = chance(rng, 55);
+    let has_session_cookie = full_playwright || chance(rng, 55);
+    let think_ms = range_u64(rng, 1_300, 4_200);
+    let base_item = range_u64(rng, 100, 2_000);
     let mut prev_path = "/".to_owned();
     for i in 0..target_len {
-        let is_asset = i > 0 && chance(rng, 8);
-        let is_api = !is_asset && chance(rng, 30);
-        let path = if is_asset {
-            ASSETS[(rng.next_u32() as usize) % ASSETS.len()].to_owned()
-        } else if is_api {
-            format!("/api/v1/catalog/{}", range_u64(rng, 1, 90))
+        let is_landing = full_playwright && i == 0;
+        let is_asset = if full_playwright {
+            i == 1 && chance(rng, 80)
         } else {
-            format!("/product/item-{}", 100 + i * 3 + (rng.next_u32() as usize % 3))
+            i > 0 && chance(rng, 7)
         };
-        let (path_only, query) = match path.split_once('?') {
-            Some((p, q)) => (p, Some(q)),
-            None => (
-                path.as_str(),
-                if !is_asset && chance(rng, 40) {
-                    Some("view=full&limit=50")
-                } else {
-                    None
-                },
-            ),
+        let is_api = !is_landing && !is_asset && chance(rng, 33);
+        let path = if is_landing {
+            "/".to_owned()
+        } else if is_asset {
+            if full_playwright {
+                "/wp-content/themes/store/style.css".to_owned()
+            } else {
+                ASSETS[(rng.next_u32() as usize) % ASSETS.len()].to_owned()
+            }
+        } else if is_api {
+            if chance(rng, 60) {
+                format!("/wp-json/wc/store/v1/products?page={}&per_page=20", i + 1)
+            } else {
+                format!("/api/v1/catalog/{}", base_item + i as u64)
+            }
+        } else if chance(rng, 30) {
+            format!("/collection/item-{}", base_item + (i as u64) * 2)
+        } else {
+            format!("/product/item-{}", base_item + (i as u64) * 2)
         };
+        let (path_only, query) = path.split_once('?').map_or_else(
+            || {
+                let q = (!is_landing && !is_asset && !full_playwright && chance(rng, 35))
+                    .then_some("view=full&limit=50");
+                (path.as_str(), q)
+            },
+            |(p, q)| (p, Some(q)),
+        );
         let referer = format!("{ORIGIN}{prev_path}");
+        let accept = if is_api {
+            "application/json"
+        } else if is_asset && !full_playwright {
+            "*/*"
+        } else {
+            "text/html,application/xhtml+xml"
+        };
+        let sf_site = if i == 0 && !full_playwright { "none" } else { "same-origin" };
+        let sf_mode = if is_api { "cors" } else if is_asset && !full_playwright { "no-cors" } else { "navigate" };
+        let sf_dest = if is_api { "empty" } else if is_asset && !full_playwright { "script" } else { "document" };
         let mut hdrs = vec![
             ("User-Agent", ua),
-            (
-                "Accept",
-                if is_api {
-                    "application/json"
-                } else if is_asset {
-                    "*/*"
-                } else {
-                    "text/html,application/xhtml+xml"
-                },
-            ),
+            ("Accept", accept),
             ("Accept-Encoding", enc),
             ("Accept-Language", "en-US,en;q=0.9"),
-            ("Sec-Fetch-Site", if i == 0 { "none" } else { "same-origin" }),
-            (
-                "Sec-Fetch-Mode",
-                if is_api {
-                    "cors"
-                } else if is_asset {
-                    "no-cors"
-                } else {
-                    "navigate"
-                },
-            ),
-            (
-                "Sec-Fetch-Dest",
-                if is_api {
-                    "empty"
-                } else if is_asset {
-                    "script"
-                } else {
-                    "document"
-                },
-            ),
-            ("Sec-Ch-Ua", "\"Chromium\";v=\"131\""),
+            ("Sec-Fetch-Site", sf_site),
+            ("Sec-Fetch-Mode", sf_mode),
+            ("Sec-Fetch-Dest", sf_dest),
         ];
+        if is_chromium {
+            hdrs.push(("Sec-Ch-Ua", "\"Chromium\";v=\"131\""));
+        }
         if has_session_cookie {
             hdrs.push(("Cookie", "PRESENT"));
         }
-        if i > 0 && chance(rng, 40) {
+        if full_playwright || (i > 0 && chance(rng, 45)) {
             hdrs.push(("Referer", &referer));
         }
         push_req(ring, ts, "GET", path_only, query, &hdrs);
-        if !is_asset {
+        if !is_asset && !full_playwright {
             prev_path = path_only.to_owned();
         }
-        ts += think_ms + range_u64(rng, 0, 280);
+        ts += think_ms + range_u64(rng, 0, 320);
     }
 }
 
 pub(crate) fn gen_evasive_scraper(rng: &mut ChaCha8Rng, ring: &mut RingWindow, target_len: usize) {
     let mut ts = 1_766_340_000_000u64 + range_u64(rng, 0, 100_000);
-    let base_dt = range_u64(rng, 420, 1_150);
     let start_id = range_u64(rng, 1_000, 50_000);
+    let variant = rng.next_u32() % 10;
+
+    if variant < 5 {
+        // Human-jitter rotating realistic browser-UA scraper (any catalog or custom path class).
+        let path_mode = rng.next_u32() % 3;
+        for i in 0..target_len {
+            let ua = ROTATING_BROWSER_UAS[(i + (rng.next_u32() as usize % 2)) % ROTATING_BROWSER_UAS.len()];
+            let path = match path_mode {
+                0 => format!("/shop/product-{}", start_id + i as u64),
+                1 => format!("/product/sku-{}", start_id + i as u64),
+                _ => format!("/listings/entry-{}", start_id + i as u64),
+            };
+            let q = if chance(rng, 60) { Some("currency=EUR&sort=new") } else { None };
+            let mut hdrs = vec![
+                ("User-Agent", ua),
+                ("Accept", "text/html,application/xhtml+xml"),
+                ("Accept-Encoding", "gzip, deflate, br"),
+            ];
+            if chance(rng, 75) {
+                hdrs.push(("Accept-Language", "en-US,en;q=0.9"));
+            }
+            if chance(rng, 5) {
+                hdrs.push(("Cookie", "PRESENT"));
+            }
+            if chance(rng, 5) {
+                hdrs.push(("Referer", ORIGIN));
+            }
+            push_req(ring, ts, "GET", &path, q, &hdrs);
+            ts += range_u64(rng, 700, 7_500);
+        }
+        return;
+    }
+
+    if variant < 7 {
+        // Silent single-UA CLI harvester (python-httpx / requests / Go-http-client / curl, slow 1-3.5s).
+        let ua = CLI_HARVESTER_UAS[(rng.next_u32() as usize) % CLI_HARVESTER_UAS.len()];
+        let hdrs = [("User-Agent", ua), ("Accept", "*/*"), ("Accept-Encoding", "gzip, deflate")];
+        for i in 0..target_len {
+            let path = format!("/product/sku-{}/", start_id + i as u64);
+            push_req(ring, ts, "GET", &path, None, &hdrs);
+            ts += range_u64(rng, 1_000, 3_500);
+        }
+        return;
+    }
+
+    // Fast mechanical rotating mixed-UA scraper.
+    let base_dt = range_u64(rng, 380, 1_150);
     for i in 0..target_len {
         let ua = SCRAPER_UAS[(i + (rng.next_u32() as usize % 3)) % SCRAPER_UAS.len()];
         let path = format!("/product/sku-{}", start_id + i as u64);
@@ -117,19 +183,84 @@ pub(crate) fn gen_evasive_scraper(rng: &mut ChaCha8Rng, ring: &mut RingWindow, t
         }
         let q = if chance(rng, 55) { Some("page=1&sort=price&ref=ext") } else { None };
         push_req(ring, ts, "GET", &path, q, &hdrs);
-        ts += base_dt + range_u64(rng, 0, 60);
+        ts += base_dt + range_u64(rng, 0, 70);
     }
 }
 
 pub(crate) fn gen_slow_attack(rng: &mut ChaCha8Rng, ring: &mut RingWindow, target_len: usize) {
     let mut ts = 1_766_340_000_000u64 + range_u64(rng, 0, 100_000);
-    let base_dt = range_u64(rng, 3_500, 10_500);
-    let ua = if chance(rng, 45) { "python-httpx/0.27.2" } else { CHROME_UAS[0] };
     let enc = enc_choice(rng);
-    let api_mode = chance(rng, 50);
+    let variant = rng.next_u32() % 10;
+
+    if variant < 5 {
+        // Ultra-slow full-browser-header credential stuffer (Chrome/Firefox/Safari/Mobile).
+        let ua_idx = (rng.next_u32() as usize) % ROTATING_BROWSER_UAS.len();
+        let ua = ROTATING_BROWSER_UAS[ua_idx];
+        let is_chromium = matches!(ua_idx, 0 | 3 | 5);
+        let login_ref = format!("{ORIGIN}/wp-login.php");
+        let auth_paths = ["/wp-login.php", "/api/v1/auth/login", "/login", "/signin", "/oauth/token"];
+        let use_alt = chance(rng, 50);
+        for i in 0..target_len {
+            let method = if chance(rng, 85) { "POST" } else { "GET" };
+            let path = if use_alt {
+                if i % 2 == 0 { auth_paths[0] } else { auth_paths[1] }
+            } else {
+                auth_paths[(i + (rng.next_u32() as usize % 2)) % auth_paths.len()]
+            };
+            let mut hdrs = vec![
+                ("User-Agent", ua),
+                ("Accept", "application/json, text/html"),
+                ("Accept-Language", "en-US,en;q=0.9"),
+                ("Accept-Encoding", enc),
+                ("Origin", ORIGIN),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("Sec-Fetch-Mode", if path.starts_with("/api") || path.starts_with("/oauth") { "cors" } else { "navigate" }),
+                ("Sec-Fetch-Dest", if path.starts_with("/api") || path.starts_with("/oauth") { "empty" } else { "document" }),
+            ];
+            if is_chromium {
+                hdrs.push(("Sec-Ch-Ua", "\"Chromium\";v=\"131\""));
+            }
+            if chance(rng, 80) {
+                hdrs.push(("Cookie", "PRESENT"));
+            }
+            if chance(rng, 85) {
+                hdrs.push(("Referer", &login_ref));
+            }
+            push_req(ring, ts, method, path, None, &hdrs);
+            ts += range_u64(rng, 3_000, 14_000);
+        }
+        return;
+    }
+
+    if variant < 7 {
+        // Unusual HTTP method API probing loop (OPTIONS / PATCH / DELETE / PUT).
+        let ua = CHROME_UAS[(rng.next_u32() as usize) % CHROME_UAS.len()];
+        let methods = ["OPTIONS", "PATCH", "DELETE", "PUT"];
+        for i in 0..target_len {
+            let path = format!("/api/v2/internal/obj/{i}");
+            let hdrs = [
+                ("User-Agent", ua),
+                ("Accept", "application/json"),
+                ("Authorization", "PRESENT"),
+                ("Accept-Encoding", enc),
+            ];
+            push_req(ring, ts, methods[i % methods.len()], &path, Some("debug=1&fmt=raw"), &hdrs);
+            ts += range_u64(rng, 500, 3_200);
+        }
+        return;
+    }
+
+    // Minimal-header / empty-UA / CLI slow login & user-enum attack.
+    let base_dt = range_u64(rng, 3_200, 11_000);
+    let ua = match rng.next_u32() % 3 {
+        0 => "",
+        1 => "python-httpx/0.27.2",
+        _ => CHROME_UAS[0],
+    };
+    let api_mode = chance(rng, 45);
     for i in 0..target_len {
         let (method, path, q) = if api_mode {
-            let m = if chance(rng, 55) { "POST" } else { "GET" };
+            let m = if chance(rng, 60) { "POST" } else { "GET" };
             let p = if m == "POST" {
                 "/api/v1/auth/login".to_owned()
             } else {
@@ -137,7 +268,7 @@ pub(crate) fn gen_slow_attack(rng: &mut ChaCha8Rng, ring: &mut RingWindow, targe
             };
             (m, p, if m == "POST" { Some("redirect=false") } else { None })
         } else {
-            let m = if chance(rng, 70) { "POST" } else { "GET" };
+            let m = if chance(rng, 80) { "POST" } else { "GET" };
             let p = match i % 3 {
                 0 => "/wp-login.php",
                 1 => "/login",
@@ -146,20 +277,19 @@ pub(crate) fn gen_slow_attack(rng: &mut ChaCha8Rng, ring: &mut RingWindow, targe
             (m, p.to_owned(), None)
         };
         let mut hdrs = vec![
-            ("User-Agent", ua),
             ("Accept", if api_mode { "application/json" } else { "text/html" }),
             ("Accept-Encoding", enc),
         ];
-        if chance(rng, 60) {
-            hdrs.push(("Origin", ORIGIN));
-        }
-        if chance(rng, 35) {
-            hdrs.push(("Referer", ORIGIN));
+        if !ua.is_empty() {
+            hdrs.push(("User-Agent", ua));
         }
         if chance(rng, 55) {
+            hdrs.push(("Origin", ORIGIN));
+        }
+        if chance(rng, 50) {
             hdrs.push(("Authorization", "PRESENT"));
         }
         push_req(ring, ts, method, &path, q, &hdrs);
-        ts += base_dt + range_u64(rng, 0, 800);
+        ts += base_dt + range_u64(rng, 0, 900);
     }
 }

@@ -93,7 +93,7 @@ fn test_caddy_extract_plain_and_gzip_strips_pii_and_honors_haldir_decision() {
             referer: Some("https://shop.example.test/shop"),
         }));
     }
-    // Filtered records: tarpit, block, agent_trap, 403, 502, probe path.
+    // Filtered records: tarpit, block, agent_trap, 403, 502, probe path, empty-UA POST /wp-login.php.
     for (i, (dec, status, uri)) in [
         (Some("tarpit"), 200, "/product/t"),
         (Some("block"), 403, "/product/b"),
@@ -116,6 +116,22 @@ fn test_caddy_extract_plain_and_gzip_strips_pii_and_honors_haldir_decision() {
             referer: None,
         }));
     }
+    plain_lines.push(
+        serde_json::json!({
+            "ts": 1_766_340_120.0,
+            "status": 200,
+            "haldir_decision": "allow",
+            "request": {
+                "client_ip": secret_ip_bad,
+                "remote_ip": secret_ip_bad,
+                "method": "POST",
+                "uri": "/wp-login.php",
+                "host": "shop.example.test",
+                "headers": { "User-Agent": [""] }
+            }
+        })
+        .to_string(),
+    );
     fs::write(&plain_path, plain_lines.join("\n")).expect("write plain");
 
     let mut gz_lines = Vec::new();
@@ -151,7 +167,7 @@ fn test_caddy_extract_plain_and_gzip_strips_pii_and_honors_haldir_decision() {
     .expect("extract caddy logs");
 
     assert!(stats.windows_emitted >= 2, "expected >=2 windows, got {stats:?}");
-    assert!(stats.events_filtered >= 6, "expected filtered events, got {stats:?}");
+    assert!(stats.events_filtered >= 7, "expected filtered events, got {stats:?}");
 
     let raw_hds = fs::read(&out_path).expect("read raw hds");
     assert_eq!(&raw_hds[..4], b"HDS1");

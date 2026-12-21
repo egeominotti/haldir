@@ -17,4 +17,5 @@ pub mod nn_train;
 pub mod quantize;
 pub mod quantize_eval;
 mod sim_attacks;
+mod sim_benign;
 pub mod sim_gen;

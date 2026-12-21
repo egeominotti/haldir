@@ -8,7 +8,8 @@ use std::path::Path;
 use flate2::read::MultiGzDecoder;
 use haldir_sentinel_proto::arch::WINDOW_LEN;
 use haldir_sentinel_proto::features::{
-    FLAG_PATH_INVALID, Q8_ONE, RawRequestView, extract_static_features,
+    FLAG_MISSING_UA, FLAG_NON_GET_METHOD, FLAG_PATH_INVALID, Q8_ONE, RawRequestView,
+    extract_static_features,
 };
 use haldir_sentinel_proto::window_ring::RingWindow;
 use haldir_sentinel_proto::wire::{SentinelClass, SentinelEventFrame};
@@ -23,6 +24,7 @@ use crate::error::TrainError;
 const MAX_ACTIVE_SESSIONS: usize = 65_536;
 const FULL_WINDOW_EMIT_STRIDE: u64 = 16;
 const PATH_CLASS_SLOT: usize = 7; // static_features[7] -> full idx 9
+const PATH_CLASS_AUTH: i16 = 3 * Q8_ONE;
 const PATH_CLASS_PROBE: i16 = 7 * Q8_ONE;
 
 /// Configuration for [`extract_caddy_logs`].
@@ -143,8 +145,12 @@ fn process_line(
         allowed_origin: host,
         headers: &hdr_refs,
     });
+    let is_empty_ua_auth_mutation = extracted.static_features[PATH_CLASS_SLOT] == PATH_CLASS_AUTH
+        && (extracted.canonical_flags & FLAG_NON_GET_METHOD) != 0
+        && (extracted.canonical_flags & FLAG_MISSING_UA) != 0;
     if extracted.static_features[PATH_CLASS_SLOT] == PATH_CLASS_PROBE
         || (extracted.canonical_flags & FLAG_PATH_INVALID) != 0
+        || is_empty_ua_auth_mutation
     {
         stats.events_filtered += 1;
         return;
