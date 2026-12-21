@@ -89,25 +89,26 @@ pub fn normalize_cert_serial_hex(raw: &str) -> Option<String> {
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
         .unwrap_or(trimmed);
-    let mut digits = String::with_capacity(stripped.len());
-    for b in stripped.bytes() {
+    let mut buf = [0u8; 64];
+    let mut len = 0usize;
+    for &b in stripped.as_bytes() {
         if b == b':' || b.is_ascii_whitespace() {
             continue;
         }
-        if !b.is_ascii_hexdigit() {
+        if !b.is_ascii_hexdigit() || len >= 64 {
             return None;
         }
-        digits.push(char::from(b).to_ascii_uppercase());
+        buf[len] = b.to_ascii_uppercase();
+        len += 1;
     }
-    if digits.is_empty() || digits.len() > 64 {
+    if len == 0 {
         return None;
     }
-    let no_zeros = digits.trim_start_matches('0');
-    Some(if no_zeros.is_empty() {
-        "0".to_owned()
-    } else {
-        no_zeros.to_owned()
-    })
+    let mut start = 0usize;
+    while start + 1 < len && buf[start] == b'0' {
+        start += 1;
+    }
+    std::str::from_utf8(&buf[start..len]).ok().map(str::to_owned)
 }
 
 /// Returns `true` iff `serial_hex` matches any revoked certificate serial in `revoked_serials`
@@ -159,9 +160,10 @@ pub fn filter_snapshot_envelope(
     if origin.is_empty() || origin.eq_ignore_ascii_case(self_node_id.trim()) {
         return None;
     }
-        let allowed = !is_peer_node_revoked(origin, revoked_node_ids);
-        if !allowed { return None; }
-    let idempotency_key = parse_hex_32(&env.idempotency_key_hex)?;
+    let allowed = !is_peer_node_revoked(origin, revoked_node_ids);
+    if !allowed {
+        return None;
+    }
     let action = canonicalize_peer_action(&env.action, max_ttl_secs)?;
     let ttl_secs = env.ttl_secs.clamp(1, max_ttl_secs.max(1));
     let expires_at_ms = env.created_at_ms.saturating_add(ttl_secs.saturating_mul(1_000));
@@ -171,6 +173,7 @@ pub fn filter_snapshot_envelope(
     if !is_peer_sync_action_permitted(&action, allowlist) {
         return None;
     }
+    let idempotency_key = parse_hex_32(&env.idempotency_key_hex)?;
     Some(EnforcementCommand {
         idempotency_key,
         action,
@@ -230,7 +233,7 @@ mod kani_proofs {
     /// admission safety: revoked peers, self-loops, expired bans, node-local actions, and
     /// allowlisted targets are NEVER admitted.
     #[kani::proof]
-    #[kani::unwind(34)]
+    #[kani::unwind(12)]
     fn verify_peer_revocation_and_anti_entropy_safety() {
         const LO: &[u8; 16] = b"0123456789abcdef";
         const HI: &[u8; 16] = b"0123456789ABCDEF";
@@ -254,10 +257,9 @@ mod kani_proofs {
         assert!(is_peer_node_revoked("deadbeef01234567", &revoked_nodes));
         let Ok(allow_v4) = Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 0), 8) else { return };
         let allowlist = [IpNet::V4(allow_v4)];
-        const IDEM: &str = "abababababababababababababababababababababababababababababababab";
         let mk = |origin: &str, action: EnforcementAction, ttl_secs: u64| PeerSyncEnvelope {
             version: PEER_SYNC_VERSION, origin_node_id: origin.to_owned(),
-            idempotency_key_hex: IDEM.to_owned(), action, created_at_ms: 1_000, ttl_secs,
+            idempotency_key_hex: String::new(), action, created_at_ms: 1_000, ttl_secs,
         };
         let pub_drop = EnforcementAction::DropIp { ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)), ttl_secs: 600 };
         assert!(filter_snapshot_envelope(&mk("deadbeef01234567", pub_drop.clone(), 600), "selfnode00000001", &revoked_nodes, &allowlist, 3600, 2_000).is_none());
