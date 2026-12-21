@@ -226,7 +226,7 @@ fn verify_sentinel_verdict_allowlist_and_never_drop() {
     else {
         return;
     };
-    let policy = symbolic_sentinel_policy(allow_v4, allow_v6, allow_v6_host);
+    let mut policy = symbolic_sentinel_policy(allow_v4, allow_v6, allow_v6_host);
     let now_ms: u64 = kani::any();
 
     // 1. Arbitrary verdict never yields DropIp/DropCidr, and TarpitCidr never overlaps allowlist_cidrs.
@@ -276,7 +276,8 @@ fn verify_sentinel_verdict_allowlist_and_never_drop() {
         VerdictCoreDecision::Reject("allowlisted")
     );
 
-    // 3. Attacker sharing /64 with allowlisted /128 host falls back to TarpitIp (never TarpitCidr).
+    // 3. Under /64 widening, attacker sharing /64 with allowlisted /128 falls back to TarpitIp.
+    policy.enforce.ipv6_prefix_ban_len = if kani::any::<bool>() { None } else { Some(64) };
     let neighbor_host: u16 = kani::any();
     kani::assume(neighbor_host != 1);
     let neighbor_v6 =
