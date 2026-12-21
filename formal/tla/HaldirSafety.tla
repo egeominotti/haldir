@@ -434,6 +434,14 @@ EmitTrapPayload(p) ==
     /\ UNCHANGED <<mode, shadow, blocked_ai_sink, containment, epoch_ttl,
                    tripped_canary, outbox, xdp_blocklist, xdp_cidr_blocklist, last_outcome, l3_dropped>>
 
+(*
+ * NOTE: scripts/verify-tla.sh verifies HaldirSafety.tla via compositional
+ * per-role configs assuming strict actor non-interference (each action reads
+ * and mutates only a single actor's slice; mode/shadow/blocked_ai_sink are
+ * immutable after Init; last_outcome is write-only; emitted_payloads is
+ * decoupled). If you introduce cross-actor coupling here, revisit per-role
+ * slicing in scripts/verify-tla.sh (or check coupled actor subsets together).
+ *)
 Next ==
     \/ \E a \in Actors : BenignNormalRequest(a)
     \/ \E a \in Actors : BackendFaultOnNormalRequest(a)

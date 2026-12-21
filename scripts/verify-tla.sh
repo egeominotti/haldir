@@ -325,6 +325,156 @@ run_tlc() {
     esac
 }
 
+check_safety_cfg_parity() {
+    local tla_dir="$1"
+    shift
+    local -a role_names=("$@")
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "error: python3 is required to verify HaldirSafety.cfg parity" >&2
+        exit 1
+    fi
+    python3 - "${tla_dir}" "${role_names[@]}" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+tla_dir = Path(sys.argv[1])
+role_names = sys.argv[2:]
+ROLE_SETS = (
+    "Allowlist",
+    "BenignActors",
+    "AiActors",
+    "WorkloadActors",
+    "ScannerActors",
+    "HumanActors",
+)
+SHARED_CONSTS = ("Modes", "MaxTtl", "PassivePayloadSet", "ActivePayloadSet")
+LIST_DIRECTIVES = ("INVARIANT", "PROPERTY")
+
+
+def parse_cfg(path: Path):
+    text = path.read_text(encoding="utf-8")
+    # Strip TLC block comments (* ... *) and line comments \* ...
+    text = re.sub(r"\(\*.*?\*\)", "", text, flags=re.S)
+    lines = []
+    for raw in text.splitlines():
+        line = raw.split(r"\*", 1)[0].strip()
+        if line:
+            lines.append(line)
+
+    spec = []
+    directives = {k: [] for k in LIST_DIRECTIVES}
+    other_directives = []
+    consts = {}
+    in_consts = False
+
+    for line in lines:
+        if line == "CONSTANTS" or line == "CONSTANT":
+            in_consts = True
+            continue
+        if in_consts and "=" in line and not line.startswith(("INVARIANT ", "PROPERTY ", "SPECIFICATION ", "INIT ", "NEXT ", "VIEW ", "SYMMETRY ", "CONSTRAINT ", "ACTION_CONSTRAINT ", "CHECK_DEADLOCK ")):
+            key, val = line.split("=", 1)
+            key, val = key.strip(), val.strip()
+            if key in consts:
+                raise ValueError(f"{path.name}: duplicate constant {key}")
+            consts[key] = val
+            continue
+        in_consts = False
+        if line.startswith("SPECIFICATION "):
+            spec.append(line.split(None, 1)[1].strip())
+        elif line.startswith("INVARIANT "):
+            directives["INVARIANT"].append(line.split(None, 1)[1].strip())
+        elif line.startswith("PROPERTY "):
+            directives["PROPERTY"].append(line.split(None, 1)[1].strip())
+        else:
+            other_directives.append(line)
+
+    return spec, directives, other_directives, consts
+
+
+def parse_set(val: str, ctx: str):
+    if not (val.startswith("{") and val.endswith("}")):
+        raise ValueError(f"{ctx}: expected set literal, got {val!r}")
+    inner = val[1:-1].strip()
+    if not inner:
+        return set()
+    items = [item.strip() for item in inner.split(",") if item.strip()]
+    return set(items)
+
+
+def fail(msg: str):
+    print(f"error: HaldirSafety cfg parity check failed: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+try:
+    full_path = tla_dir / "HaldirSafety.cfg"
+    full_spec, full_dirs, full_other, full_consts = parse_cfg(full_path)
+    full_actors = parse_set(full_consts.get("Actors", ""), "HaldirSafety.cfg:Actors")
+    full_roles = {
+        r: parse_set(full_consts.get(r, ""), f"HaldirSafety.cfg:{r}") for r in ROLE_SETS
+    }
+    expected_role_keys = {"Actors", *ROLE_SETS, *SHARED_CONSTS}
+    extra_full = set(full_consts) - expected_role_keys
+    if extra_full:
+        fail(f"HaldirSafety.cfg has unverified constant(s): {sorted(extra_full)}")
+
+    seen_actors = {}
+    union_roles = {r: set() for r in ROLE_SETS}
+
+    for role in role_names:
+        role_cfg = tla_dir / f"HaldirSafety{role}.cfg"
+        if not role_cfg.is_file():
+            fail(f"missing {role_cfg}")
+        spec, dirs, other, consts = parse_cfg(role_cfg)
+        if spec != full_spec:
+            fail(f"{role_cfg.name}: SPECIFICATION {spec} != HaldirSafety.cfg {full_spec}")
+        for key in LIST_DIRECTIVES:
+            if dirs[key] != full_dirs[key]:
+                fail(f"{role_cfg.name}: {key} {dirs[key]} != HaldirSafety.cfg {full_dirs[key]}")
+        if other != full_other:
+            fail(f"{role_cfg.name}: extra directives {other} != HaldirSafety.cfg {full_other}")
+        if set(consts) != set(full_consts):
+            fail(f"{role_cfg.name}: constants {sorted(consts)} != HaldirSafety.cfg {sorted(full_consts)}")
+        for key in SHARED_CONSTS:
+            if consts[key] != full_consts[key]:
+                fail(f"{role_cfg.name}: {key} = {consts[key]!r} != HaldirSafety.cfg {full_consts[key]!r}")
+
+        actors = parse_set(consts["Actors"], f"{role_cfg.name}:Actors")
+        for actor in actors:
+            if actor in seen_actors:
+                fail(f"actor {actor!r} appears in both {seen_actors[actor]} and {role_cfg.name}")
+            seen_actors[actor] = role_cfg.name
+
+        role_sets = {r: parse_set(consts[r], f"{role_cfg.name}:{r}") for r in ROLE_SETS}
+        for r in ROLE_SETS:
+            if not role_sets[r].issubset(actors):
+                fail(f"{role_cfg.name}: {r} {sorted(role_sets[r])} not subset of Actors {sorted(actors)}")
+            union_roles[r] |= role_sets[r]
+
+        for actor in actors:
+            slice_sig = {r for r in ROLE_SETS if actor in role_sets[r]}
+            full_sig = {r for r in ROLE_SETS if actor in full_roles[r]}
+            if slice_sig != full_sig:
+                fail(
+                    f"{role_cfg.name}: actor {actor!r} role signature {sorted(slice_sig)} "
+                    f"!= HaldirSafety.cfg {sorted(full_sig)}"
+                )
+
+    if set(seen_actors) != full_actors:
+        fail(
+            f"union of role Actors {sorted(seen_actors)} != HaldirSafety.cfg Actors {sorted(full_actors)}"
+        )
+    for r in ROLE_SETS:
+        if union_roles[r] != full_roles[r]:
+            fail(
+                f"union of role {r} {sorted(union_roles[r])} != HaldirSafety.cfg {r} {sorted(full_roles[r])}"
+            )
+except ValueError as exc:
+    fail(str(exc))
+PY
+}
+
 for raw_spec in "${SPECS[@]}"; do
     spec_name="$(normalize_spec_name "${raw_spec}")"
     tla_file="${TLA_DIR}/${spec_name}.tla"
@@ -346,7 +496,9 @@ for raw_spec in "${SPECS[@]}"; do
         # verifying each role slice exhaustively avoids the ~1.7B-state joint
         # Cartesian product while preserving full safety & epoch-monotonicity coverage.
         # Set HALDIR_TLA_FULL_SAFETY=1 to invoke monolithic HaldirSafety.cfg directly.
-        for role in Benign Allowlist Ai Scanner Human Workload; do
+        SAFETY_ROLES=(Benign Allowlist Ai Scanner Human Workload)
+        check_safety_cfg_parity "${TLA_DIR}" "${SAFETY_ROLES[@]}"
+        for role in "${SAFETY_ROLES[@]}"; do
             role_cfg_name="HaldirSafety${role}"
             role_cfg_file="${TLA_DIR}/${role_cfg_name}.cfg"
             if [[ ! -f "${role_cfg_file}" ]]; then
