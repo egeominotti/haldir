@@ -355,7 +355,7 @@ def main() -> int:
 
         benign_ok = 0
         benign_fp = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6 + len(php_nodes)) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8 + len(php_nodes)) as pool:
             b_futs = [pool.submit(benign_worker, wid) for wid in range(6)]
             a_fut = pool.submit(attacker_worker)
             s_futs = {pnm: pool.submit(php_slowlog_worker, pnm) for pnm in php_nodes}
@@ -437,9 +437,14 @@ def main() -> int:
                 ssh_vm(pip, "systemctl restart php8.4-fpm")
                 assert ssh_vm(pip, "systemctl is-active php8.4-fpm").stdout.strip() == "active", f"{pnm} php8.4-fpm failed restart #{i+1}"
             pid_before = int(ssh_vm(pip, "systemctl show -p MainPID --value php8.4-fpm").stdout.strip())
-            for route, marker in [("/rce-sh", b"SURVIVED_SH"), ("/rce-py", b"SURVIVED_PY"), ("/rce-ws", b"SURVIVED_WS")]:
-                _, _, body, _ = http_vm(pip, 8080, route, headers=browser_headers("192.0.2.210", "138"), timeout=8.0)
-                assert marker not in body and b"PWNED_SH" not in body, f"{pnm} {route} NOT killed! body={body[:120]!r}"
+            ssh_vm(pip, "rm -f /tmp/haldir-cluster-uploads/shell.php")
+            _, _, body_sh, _ = http_vm(pip, 8080, "/rce-sh", headers=browser_headers("192.0.2.210", "138"), timeout=8.0)
+            assert b"PWNED_SH" not in body_sh and b"SH_RC=0" not in body_sh, f"{pnm} /rce-sh NOT killed! body={body_sh[:120]!r}"
+            _, _, body_py, _ = http_vm(pip, 8080, "/rce-py", headers=browser_headers("192.0.2.210", "138"), timeout=8.0)
+            assert b"PWNED_PY" not in body_py and b"PY_RC=0" not in body_py, f"{pnm} /rce-py NOT killed! body={body_py[:120]!r}"
+            _, _, body_ws, _ = http_vm(pip, 8080, "/rce-ws", headers=browser_headers("192.0.2.210", "138"), timeout=8.0)
+            ws_nonempty = ssh_vm(pip, "test -s /tmp/haldir-cluster-uploads/shell.php && echo YES || echo NO").stdout.strip()
+            assert b"SURVIVED_WS" not in body_ws and ws_nonempty == "NO", f"{pnm} /rce-ws NOT killed! body={body_ws[:120]!r} nonempty={ws_nonempty}"
             pid_after = int(ssh_vm(pip, "systemctl show -p MainPID --value php8.4-fpm").stdout.strip())
             assert pid_after == pid_before, f"{pnm} php8.4-fpm master died during RCE kills ({pid_before}->{pid_after})"
             st_ok, _, body_ok, _ = http_vm(pip, 8080, "/", headers=browser_headers("192.0.2.211", "138"), timeout=6.0)
@@ -465,7 +470,7 @@ def main() -> int:
         # Verify `haldir report --format json` and `haldir top --once` across all 6 VMs
         for label, ip in node_list:
             rep = json.loads(ssh_vm(ip, "/usr/local/bin/haldir report --config /etc/haldir/haldir.toml --format json").stdout)
-            assert "total_events" in rep or "actors" in rep, f"{label} bad report json"
+            assert "summary" in rep and "timelines" in rep, f"{label} bad report json: {list(rep.keys())}"
             ssh_vm(ip, "/usr/local/bin/haldir top --config /etc/haldir/haldir.toml --once >/dev/null")
         return f"Response DLP blocked /etc/passwd+AWS leak on {n_last_nm} (blocks={dlp_blocks}) & synced ban to {n1_nm}; report+top verified on all 6 VMs"
 

@@ -35,6 +35,8 @@ NO_MODIFY_PATH="${HALDIR_NO_MODIFY_PATH:-0}"
 VERIFY_ATTESTATION="${HALDIR_VERIFY_ATTESTATION:-0}"
 DO_FROM_SOURCE=0
 DO_SYSTEMD=0
+DO_AUTO=0
+PEER_BUNDLE=""
 DO_UNINSTALL=0
 DO_ROLLBACK=0
 DO_DOCTOR=0
@@ -226,11 +228,13 @@ Usage: install.sh [OPTIONS]
 
 Options:
   --version <ver>       Install specific release version (e.g. 0.1.0 or v0.1.0; default: latest)
+  --auto                Zero-touch universal setup (auto-detects proxy & stack; enables hardened init)
   --profile <name>      Starter decoy pack profile: auto|default|wordpress|api|mcp|k8s (default: default)
   --proxy <name>        Reverse-proxy snippet for --systemd/--proxy-out:
-                        auto|nginx|caddy|traefik|envoy|haproxy|k8s|all|none (default: auto)
-  --print-proxy <name>  Print hardened reverse-proxy config (nginx|caddy|traefik|envoy|haproxy|k8s) and exit
+                        auto|nginx|caddy|apache|traefik|envoy|haproxy|k8s|all|none (default: auto)
+  --print-proxy <name>  Print hardened reverse-proxy config (nginx|caddy|apache|traefik|envoy|haproxy|k8s) and exit
   --proxy-out <dir>     Write resolved reverse-proxy snippet(s) into <dir> (works without root or with --dry-run)
+  --peer-bundle <file>  Apply a PQ-mTLS enrollment bundle ('haldir peer pack') automatically under --systemd
   --offline-dir <dir>   Air-gapped install from local directory containing archive & SHA256SUMS
   --libc <mode>         Linux C library target: auto|musl|glibc (default: auto -> static musl)
   --from-source         Build and install from a local Haldir git checkout (cargo --locked)
@@ -269,6 +273,23 @@ while [ $# -gt 0 ]; do
             VERSION="$2"
             shift 2
             ;;
+        --auto)
+            DO_AUTO=1
+            if [ "$PROFILE_EXPLICIT" -eq 0 ]; then
+                PROFILE="auto"
+                PROFILE_EXPLICIT=1
+            fi
+            if [ "$PROXY_EXPLICIT" -eq 0 ]; then
+                PROXY_MODE="auto"
+                PROXY_EXPLICIT=1
+            fi
+            shift
+            ;;
+        --peer-bundle)
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--peer-bundle requires a file path"
+            PEER_BUNDLE="$2"
+            shift 2
+            ;;
         --profile)
             [ $# -ge 2 ] && [ -n "$2" ] || die "--profile requires a value (auto|default|wordpress|api|mcp|k8s)"
             PROFILE="$2"
@@ -276,13 +297,13 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         --proxy)
-            [ $# -ge 2 ] && [ -n "$2" ] || die "--proxy requires a value (auto|nginx|caddy|traefik|envoy|haproxy|k8s|all|none)"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--proxy requires a value (auto|nginx|caddy|apache|traefik|envoy|haproxy|k8s|all|none)"
             PROXY_MODE="$2"
             PROXY_EXPLICIT=1
             shift 2
             ;;
         --print-proxy)
-            [ $# -ge 2 ] && [ -n "$2" ] || die "--print-proxy requires a proxy name (nginx|caddy|traefik|envoy|haproxy|k8s)"
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--print-proxy requires a proxy name (nginx|caddy|apache|traefik|envoy|haproxy|k8s)"
             PRINT_PROXY="$2"
             shift 2
             ;;
@@ -411,6 +432,22 @@ resolve_profile() {
         PROFILE="k8s"
         return 0
     fi
+    for app_marker in \
+        "${detect_root}/var/www"/*/artisan \
+        "${detect_root}/var/www/html/artisan" \
+        "${detect_root}/srv"/*/package.json \
+        "${detect_root}/var/www"/*/package.json \
+        "${detect_root}/opt"/*/pyproject.toml \
+        "${detect_root}/srv"/*/pyproject.toml \
+        "${detect_root}/opt"/*/pom.xml \
+        "${detect_root}/srv"/*/Gemfile \
+        "${detect_root}/srv"/*/go.mod
+    do
+        if [ -f "$app_marker" ]; then
+            PROFILE="api"
+            return 0
+        fi
+    done
     PROFILE="default"
 }
 
@@ -424,11 +461,11 @@ profile_display() {
 
 validate_proxy_mode() {
     case "$PROXY_MODE" in
-        auto|nginx|caddy|traefik|envoy|haproxy|k8s|all|none)
+        auto|nginx|caddy|apache|traefik|envoy|haproxy|k8s|all|none)
             return 0
             ;;
         *)
-            die "invalid proxy '$PROXY_MODE' (expected: auto, nginx, caddy, traefik, envoy, haproxy, k8s, all, or none)"
+            die "invalid proxy '$PROXY_MODE' (expected: auto, nginx, caddy, apache, traefik, envoy, haproxy, k8s, all, or none)"
             ;;
     esac
 }
@@ -446,11 +483,11 @@ validate_libc_mode() {
 
 validate_proxy_name() {
     case "$1" in
-        nginx|caddy|traefik|envoy|haproxy|k8s)
+        nginx|caddy|apache|traefik|envoy|haproxy|k8s)
             return 0
             ;;
         *)
-            die "invalid proxy name '$1' (expected: nginx, caddy, traefik, envoy, haproxy, or k8s)"
+            die "invalid proxy name '$1' (expected: nginx, caddy, apache, traefik, envoy, haproxy, or k8s)"
             ;;
     esac
 }
@@ -460,6 +497,8 @@ detect_proxy() {
         printf '%s\n' "nginx"
     elif command -v caddy >/dev/null 2>&1; then
         printf '%s\n' "caddy"
+    elif command -v apache2 >/dev/null 2>&1 || command -v httpd >/dev/null 2>&1; then
+        printf '%s\n' "apache"
     elif command -v traefik >/dev/null 2>&1; then
         printf '%s\n' "traefik"
     elif command -v haproxy >/dev/null 2>&1; then
@@ -479,7 +518,7 @@ resolve_proxy_list() {
             return 0
             ;;
         all)
-            printf '%s\n' "nginx caddy traefik envoy haproxy k8s"
+            printf '%s\n' "nginx caddy apache traefik envoy haproxy k8s"
             ;;
         auto)
             detected_proxy="$(detect_proxy)"
@@ -487,7 +526,7 @@ resolve_proxy_list() {
                 printf '%s\n' "$detected_proxy"
             fi
             ;;
-        nginx|caddy|traefik|envoy|haproxy|k8s)
+        nginx|caddy|apache|traefik|envoy|haproxy|k8s)
             printf '%s\n' "$PROXY_MODE"
             ;;
     esac
@@ -665,6 +704,43 @@ example.internal {
 		}
 	}
 }
+EOF
+            ;;
+        apache)
+            cat <<'EOF'
+# Haldir universal reverse-proxy integration for Apache HTTP Server 2.4+
+# Uses standard built-in Apache modules (`mod_proxy`, `mod_proxy_http`, `mod_headers`) with
+# ZERO third-party modules required. Strips untrusted client headers (including hop-by-hop
+# Connection, X-JA4, and X-Haldir-*), stamps the authoritative client IP, and forwards traffic
+# through Haldir's inline listener (`mode = "inline"` on 127.0.0.1:8080 -> upstream 127.0.0.1:3000).
+# Enable modules once:
+#   sudo a2enmod proxy proxy_http headers && sudo systemctl reload apache2
+# Assumes:
+#   - Haldir runs with `mode = "inline"`, `[http] listen_addr = "127.0.0.1:8080"`,
+#     and `[http] upstream_url = "http://127.0.0.1:3000"`
+#   - Haldir control-plane admin listener (/metrics, /_haldir/ingest/canary-trip) stays on 127.0.0.1:9090
+
+<VirtualHost *:80>
+    ServerName example.internal
+
+    ProxyPreserveHost On
+    ProxyRequests Off
+    ProxyTimeout 30
+
+    # Strip client-spoofable internal headers and hop-by-hop Connection before Haldir.
+    RequestHeader unset Connection
+    RequestHeader unset X-JA4
+    RequestHeader unset X-Haldir-Client-IP
+    RequestHeader unset X-Haldir-Decision
+    RequestHeader unset X-Haldir-Action
+    RequestHeader set X-Haldir-Client-IP "%{REMOTE_ADDR}s"
+    RequestHeader set X-Real-IP "%{REMOTE_ADDR}s"
+
+    # Forward all requests through Haldir inline (clean traffic proxies to upstream;
+    # confirmed attackers/scrapers/WAF hits are silently tarpitted or blocked).
+    ProxyPass / http://127.0.0.1:8080/ flushpackets=on
+    ProxyPassReverse / http://127.0.0.1:8080/
+</VirtualHost>
 EOF
             ;;
         traefik)
@@ -986,7 +1062,7 @@ write_proxy_snippets() {
         return 0
     fi
     if [ -z "$proxy_list" ]; then
-        step "Proxy" "none detected (run: install.sh --print-proxy nginx|caddy|traefik|envoy|haproxy|k8s)"
+        step "Proxy" "none detected (run: install.sh --print-proxy nginx|caddy|apache|traefik|envoy|haproxy|k8s)"
         return 0
     fi
 
@@ -1468,6 +1544,7 @@ harden_systemd_data_dir() {
     chmod 0700 "$data_dir"
     for sensitive_file in \
         "${data_dir%/}/haldir-node.key" \
+        "${data_dir%/}/haldir-peer.key" \
         "${data_dir%/}/haldir-mldsa65.sk" \
         "${data_dir%/}/ssh_host_ed25519_key" \
         "${data_dir%/}/haldir.db" \
@@ -1493,8 +1570,12 @@ provision_systemd() {
 
     if [ ! -f "$SYSTEMD_CONFIG" ]; then
         guard_systemd_existing_keys "$SYSTEMD_DATA_DIR"
-        # Pass --profile and --data-dir so haldir init writes /var/lib/haldir/{haldir.db,ssh_host_ed25519_key,haldir-node.key,haldir-mldsa65.{pk,sk},audit.jsonl}
-        if [ "$FORCE" -eq 1 ]; then
+        # Pass --profile, optional --auto, and --data-dir so haldir init writes /var/lib/haldir/{haldir.db,ssh_host_ed25519_key,haldir-node.key,haldir-mldsa65.{pk,sk},audit.jsonl}
+        if [ "$DO_AUTO" -eq 1 ] && [ "$FORCE" -eq 1 ]; then
+            "$TARGET_BIN" init --auto --profile "$PROFILE" --output "$SYSTEMD_CONFIG" --data-dir "$SYSTEMD_DATA_DIR" --force >/dev/null
+        elif [ "$DO_AUTO" -eq 1 ]; then
+            "$TARGET_BIN" init --auto --profile "$PROFILE" --output "$SYSTEMD_CONFIG" --data-dir "$SYSTEMD_DATA_DIR" >/dev/null
+        elif [ "$FORCE" -eq 1 ]; then
             "$TARGET_BIN" init --profile "$PROFILE" --output "$SYSTEMD_CONFIG" --data-dir "$SYSTEMD_DATA_DIR" --force >/dev/null
         else
             "$TARGET_BIN" init --profile "$PROFILE" --output "$SYSTEMD_CONFIG" --data-dir "$SYSTEMD_DATA_DIR" >/dev/null
@@ -1505,6 +1586,30 @@ provision_systemd() {
         step "Profile" "$(profile_display) ($SYSTEMD_CONFIG)"
     else
         warn "Preserving existing $SYSTEMD_CONFIG"
+    fi
+
+    if [ -n "$PEER_BUNDLE" ]; then
+        [ -f "$PEER_BUNDLE" ] || die "--peer-bundle file not found: '$PEER_BUNDLE'"
+        "$TARGET_BIN" peer apply --bundle "$PEER_BUNDLE" --config "$SYSTEMD_CONFIG" \
+            --pki-dir "${SYSTEMD_CONFIG_DIR}/peer-pki" \
+            --nft-out "${SYSTEMD_CONFIG_DIR}/haldir-peer-stealth.nft" \
+            --install-systemd-dropin >/dev/null
+        chown "root:${SYSTEMD_GROUP}" "$SYSTEMD_CONFIG" "${SYSTEMD_CONFIG_DIR}/peer-pki"
+        chmod 0640 "$SYSTEMD_CONFIG"
+        chmod 0750 "${SYSTEMD_CONFIG_DIR}/peer-pki"
+        for pub_f in "${SYSTEMD_CONFIG_DIR}/peer-pki"/*.crt; do
+            if [ -f "$pub_f" ] && [ ! -L "$pub_f" ]; then
+                chown "root:${SYSTEMD_GROUP}" "$pub_f"
+                chmod 0640 "$pub_f"
+            fi
+        done
+        for priv_f in "${SYSTEMD_CONFIG_DIR}/peer-pki"/*.key; do
+            if [ -f "$priv_f" ] && [ ! -L "$priv_f" ]; then
+                chown "${SYSTEMD_USER}:${SYSTEMD_GROUP}" "$priv_f"
+                chmod 0600 "$priv_f"
+            fi
+        done
+        step "PeerMesh" "applied PQ-mTLS bundle (${SYSTEMD_CONFIG_DIR}/peer-pki)"
     fi
 
     harden_systemd_data_dir "$SYSTEMD_DATA_DIR"

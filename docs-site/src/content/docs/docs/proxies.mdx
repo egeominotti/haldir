@@ -1,9 +1,9 @@
 ---
 title: Reverse Proxies
-description: 'Put Haldir behind Nginx, Caddy, Traefik, Envoy, HAProxy or Kubernetes Ingress: listener layout, trusted headers, and configs that stream the tarpit.'
+description: 'Put Haldir behind Nginx, Caddy, Apache2, Traefik, Envoy, HAProxy or Kubernetes Ingress: listener layout, trusted headers, and configs that stream the tarpit.'
 head:
   - tag: title
-    content: 'Haldir with Nginx, Caddy, Traefik, Envoy, HAProxy, K8s'
+    content: 'Haldir with Nginx, Caddy, Apache2, Traefik, Envoy, HAProxy, K8s'
 ---
 
 import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
@@ -44,11 +44,11 @@ Always capture `$upstream_http_x_haldir_action` (from Haldir's `/_haldir/check` 
 
 ## Hardened Proxy Snippets
 
-Print any single config or export all six directly from the installer without root privileges.
+Print any single config or export all seven directly from the installer without root privileges.
 
 ```bash title="Generate hardened reverse-proxy configs"
-sh install.sh --print-proxy nginx              # nginx|caddy|traefik|envoy|haproxy|k8s
-sh install.sh --dry-run --proxy all --proxy-out ./proxies   # writes the six snippets, installs nothing
+sh install.sh --print-proxy nginx              # nginx|caddy|apache|traefik|envoy|haproxy|k8s
+sh install.sh --dry-run --proxy all --proxy-out ./proxies   # writes all seven snippets, installs nothing
 ```
 
 <Tabs>
@@ -210,6 +210,36 @@ example.internal {
 		}
 	}
 }
+```
+  </TabItem>
+  <TabItem label="Apache2">
+```apache title="apache2.conf"
+# Haldir universal reverse-proxy integration for Apache HTTP Server 2.4+
+# Uses standard built-in Apache modules (`mod_proxy`, `mod_proxy_http`, `mod_headers`) with
+# ZERO third-party modules required. Strips untrusted client headers (including hop-by-hop
+# Connection, X-JA4, and X-Haldir-*), stamps the authoritative client IP, and forwards traffic
+# through Haldir's inline listener (`mode = "inline"` on 127.0.0.1:8080 -> upstream 127.0.0.1:3000).
+# Enable modules once:
+#   sudo a2enmod proxy proxy_http headers && sudo systemctl reload apache2
+
+<VirtualHost *:80>
+    ServerName example.internal
+
+    ProxyPreserveHost On
+    ProxyRequests Off
+    ProxyTimeout 30
+
+    RequestHeader unset Connection
+    RequestHeader unset X-JA4
+    RequestHeader unset X-Haldir-Client-IP
+    RequestHeader unset X-Haldir-Decision
+    RequestHeader unset X-Haldir-Action
+    RequestHeader set X-Haldir-Client-IP "%{REMOTE_ADDR}s"
+    RequestHeader set X-Real-IP "%{REMOTE_ADDR}s"
+
+    ProxyPass / http://127.0.0.1:8080/ flushpackets=on
+    ProxyPassReverse / http://127.0.0.1:8080/
+</VirtualHost>
 ```
   </TabItem>
   <TabItem label="Traefik">

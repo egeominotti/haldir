@@ -57,7 +57,7 @@ Native Linux `wrk` and Nginx runs against real loopback upstreams confirm bulkhe
 | Inline proxy (clean traffic) | `102,181 req/s` · `0.98 ms p99` | `0` errors |
 | Inline proxy (100% tarpit saturation) | `99,821 req/s` · `1.15 ms p99` | `0` benign errors |
 | Live production RSS (`dmluxurybrands.com`) | `~13.3 MiB` RSS | `33` open FDs |
-| Release binary (`v0.2.19`) | `17–18 MiB` Static PIE musl (`17.03 MiB` stripped glibc Full RELRO + PIE, `-16.6%`) | Fat-LTO + `panic = "abort"` + CycloneDX 1.5 SBOM |
+| Release binary (`v0.2.21`) | `17–18 MiB` Static PIE musl (`17.03 MiB` stripped glibc Full RELRO + PIE, `-16.6%`) | Fat-LTO + `panic = "abort"` + CycloneDX 1.5 SBOM |
 | Linux XDP `LpmTrie` | `1.1 µs` pass · `1.6–2.3 µs` drop | Kernel allowlist beats blocklist |
 
 <span id="proxmox-profiling" />
@@ -94,7 +94,7 @@ bash scripts/profile-proxmox.sh --destroy-only   # ensure ephemeral VM is purged
 
 ## Formal Proofs & DST
 
-Userspace forbids `unsafe_code` (apart from `aya::Pod` marker impls for the eBPF map types) and denies panics; safety properties are checked by TLA+ (Rust `everystate` zero-JVM model checker), 18 Kani proofs, `loom`, DST, and a reproducible 14-domain Proxmox KVM E2E torture framework (`scripts/e2e-proxmox.sh`, `15/15` domains PASS on Debian 13 Linux `6.12`).
+Userspace forbids `unsafe_code` (apart from `aya::Pod` marker impls for the eBPF map types) and denies panics; safety properties are checked by TLA+ (Rust `everystate` zero-JVM model checker), 18 Kani proofs, `loom`, DST, and reproducible Proxmox KVM E2E/soak suites (`scripts/e2e-proxmox.sh` 15-domain `17/17` PASS, `scripts/e2e-proxmox-cluster.sh` 6-VM `K_6` PQ-mTLS mesh, and `scripts/e2e-proxmox-backends.sh` 8-backend polyglot soak across PHP-FPM 8.4, Node.js, Python Gunicorn/Uvicorn, Nginx, Caddy, Apache2, Java OpenJDK 21, and Ruby 3.3 with `0.00%` FP under live Tetragon `enforce`).
 
 - **`HaldirSafety.tla`:** `InvZeroFalsePositiveBenign`, `InvAllowlistProtected`, `InvXdpAllowlistPrecedence`, `InvTarpitReachable`, `InvFailOpenInline`, `InvCanaryRevocationMonotonic`, `InvPassiveOnlyAlphabet`, `PropEpochMonotonic`.
 - **`HaldirRouter.tla`:** `InvBoundedLlmConcurrency`, `InvBoundedSessionBudget`, `InvBulkheadIsolation`, `PropBulkheadIndependence`, `InvNoScannerLlmSpend`, `LivenessOutboxDelivery`.

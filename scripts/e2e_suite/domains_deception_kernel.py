@@ -386,13 +386,25 @@ grpc_endpoint = "unix:///var/run/tetragon/tetragon.sock"
                 out = _fcgi_exec_php(sock_path, str(webroot / "benign.php"))
                 assert b"BENIGN_OK_" in out, f"benign soak req #{i+1} failed: {out!r}"
 
-            # 4. Real www-data PHP 0-day RCE exploit kills (shell, direct proc_open symlinked /usr/bin/python3, webshell write)
-            (webroot / "rce_sh.php").write_text("<?php system('/bin/sh -c \"echo PWNED_SH\"'); echo 'SURVIVED_SH'; ?>")
-            (webroot / "rce_py.php").write_text("<?php $p = proc_open(['/usr/bin/python3', '-c', 'print(123)'], [1=>['pipe','w']], $pipes); if ($p) { echo stream_get_contents($pipes[1]); proc_close($p); } echo 'SURVIVED_PY'; ?>")
+            # 4. Real www-data PHP 0-day RCE exploit kills:
+            #    - system()/proc_open() fork a child php-fpm process that calls execve() -> Tetragon SIGKILLs the forked child
+            #      (exit 137 / empty stdout, ZERO attacker output!) while keeping the PHP worker pool alive.
+            #    - file_put_contents() runs in-process -> Tetragon SIGKILLs the worker directly and prevents evil.php write.
+            (uploads / "evil.php").unlink(missing_ok=True)
+            (webroot / "rce_sh.php").write_text("<?php $rc=0; system('/bin/sh -c \"echo PWNED_SH\"', $rc); echo 'SH_RC=' . $rc; ?>")
+            (webroot / "rce_py.php").write_text("<?php $p = proc_open(['/usr/bin/python3', '-c', 'print(\"PWNED_PY\")'], [1=>['pipe','w']], $pipes); $o=''; $rc=-99; if ($p) { $o=stream_get_contents($pipes[1]); $rc=proc_close($p); } echo 'PY_OUT=' . trim($o) . ';PY_RC=' . $rc; ?>")
             (webroot / "rce_ws.php").write_text(f"<?php file_put_contents('{uploads}/evil.php', '<?php ?>'); echo 'SURVIVED_WS'; ?>")
-            for name, marker in [("rce_sh.php", b"SURVIVED_SH"), ("rce_py.php", b"SURVIVED_PY"), ("rce_ws.php", b"SURVIVED_WS")]:
-                rce_out = _fcgi_exec_php(sock_path, str(webroot / name))
-                assert marker not in rce_out and b"PWNED_SH" not in rce_out, f"{name} was NOT killed by Tetragon! out={rce_out!r}"
+
+            out_sh = _fcgi_exec_php(sock_path, str(webroot / "rce_sh.php"))
+            assert b"PWNED_SH" not in out_sh and b"SH_RC=0" not in out_sh, f"rce_sh.php was NOT killed! out={out_sh!r}"
+
+            out_py = _fcgi_exec_php(sock_path, str(webroot / "rce_py.php"))
+            assert b"PWNED_PY" not in out_py and b"PY_RC=0" not in out_py, f"rce_py.php was NOT killed! out={out_py!r}"
+
+            out_ws = _fcgi_exec_php(sock_path, str(webroot / "rce_ws.php"))
+            evil_php = uploads / "evil.php"
+            evil_bytes = evil_php.stat().st_size if evil_php.exists() else 0
+            assert b"SURVIVED_WS" not in out_ws and evil_bytes == 0, f"rce_ws.php was NOT killed! out={out_ws!r} evil_bytes={evil_bytes}"
 
             # 5. Master PID is STILL alive and immediately serves benign traffic after killing all 3 RCE workers!
             master_pid_final = int(run_cmd(["systemctl", "show", "-p", "MainPID", "--value", svc]).stdout.strip())

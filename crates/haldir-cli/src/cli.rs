@@ -34,8 +34,11 @@ pub enum Commands {
         #[arg(long, default_value_t = false)]
         force: bool,
         /// Starter decoy pack profile to seed into SQLite.
-        #[arg(long, value_enum, default_value_t = InitProfile::Default)]
-        profile: InitProfile,
+        #[arg(long, value_enum)]
+        profile: Option<InitProfile>,
+        /// Auto-detect reverse proxy & backend stack and write a production-hardened config.
+        #[arg(long, default_value_t = false)]
+        auto: bool,
     },
     /// Run the Haldir daemon using the specified TOML configuration.
     Run {

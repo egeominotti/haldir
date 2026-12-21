@@ -12,6 +12,7 @@ use haldir_enforce::PqSigningKeyPair;
 use crate::error::CliError;
 
 pub const NODE_KEY_FILENAME: &str = "haldir-node.key";
+pub const PEER_KEY_FILENAME: &str = "haldir-peer.key";
 pub const ML_DSA_PK_FILENAME: &str = "haldir-mldsa65.pk";
 pub const ML_DSA_SK_FILENAME: &str = "haldir-mldsa65.sk";
 pub const ENV_ML_DSA_PK_FILE: &str = "HALDIR_ML_DSA_PK_FILE";
@@ -107,19 +108,24 @@ pub fn load_secrets_for_config(cfg: &HaldirConfig) -> Result<LoadedSecrets, CliE
         Some(var_name) => read_env_or_file(var_name)?.map(|s| s.into_bytes()),
         None => None,
     };
-    let peer_secret = match cfg.enforce.peer_secret_env.as_deref() {
+    let mut peer_secret = match cfg.enforce.peer_secret_env.as_deref() {
         Some(var_name) => read_env_or_file(var_name)?.map(|s| s.into_bytes()),
         None => None,
     };
+    if peer_secret.is_none() && (!cfg.enforce.peer_urls.is_empty() || cfg.http.peer_listen_addr.is_some()) {
+        let fallback = data_dir.join(PEER_KEY_FILENAME);
+        if fallback.exists() {
+            warn_if_permissive_key_file(&fallback);
+            let raw = fs::read_to_string(&fallback).map_err(|err| CliError::io(&fallback, err))?;
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() { peer_secret = Some(trimmed.as_bytes().to_vec()); }
+        }
+    }
     if cfg.enforce.webhook_url.is_some() && webhook_secret.is_none() {
-        return Err(CliError::Secret(
-            "enforce.webhook_url is configured without a readable enforce.webhook_secret_env (or *_FILE)".to_owned(),
-        ));
+        return Err(CliError::Secret("enforce.webhook_url is configured without a readable enforce.webhook_secret_env (or *_FILE)".to_owned()));
     }
     if (!cfg.enforce.peer_urls.is_empty() || cfg.http.peer_listen_addr.is_some()) && peer_secret.is_none() {
-        return Err(CliError::Secret(
-            "peer federation is configured without a readable enforce.peer_secret_env (or *_FILE)".to_owned(),
-        ));
+        return Err(CliError::Secret("peer federation is configured without a readable enforce.peer_secret_env, *_FILE, or <data_dir>/haldir-peer.key".to_owned()));
     }
     let ml_dsa_keypair = load_ml_dsa_keypair(&data_dir)?;
     Ok(LoadedSecrets::from_parts(keyring, node_secret, ingest_secret, webhook_secret, ml_dsa_keypair)
@@ -279,16 +285,10 @@ fn load_ml_dsa_keypair(data_dir: &Path) -> Result<Option<Arc<PqSigningKeyPair>>,
 #[cfg(unix)]
 fn warn_if_permissive_key_file(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = fs::metadata(path) {
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            tracing::warn!(
-                path = %path.display(),
-                mode = format_args!("{mode:04o}"),
-                "private key or secret file has permissive group/world permissions; recommend chmod 0600"
-            );
+        if let Ok(meta) = fs::metadata(path) && (meta.permissions().mode() & 0o077) != 0 {
+            tracing::warn!(path = %path.display(), mode = format_args!("{:04o}", meta.permissions().mode() & 0o777),
+                "private key or secret file has permissive group/world permissions; recommend chmod 0600");
         }
-    }
 }
 
 #[cfg(not(unix))]

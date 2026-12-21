@@ -3,7 +3,7 @@
 use std::process::ExitCode;
 
 use clap::Parser;
-use haldir_cli::init::run_init_with_profile;
+use haldir_cli::init::run_init_auto;
 use haldir_cli::ops_dispatch::{
     dispatch_bans, dispatch_doctor, dispatch_emit_bait, dispatch_eval, dispatch_peer,
     dispatch_reload, dispatch_sandbox, dispatch_sim, dispatch_status, dispatch_tetragon,
@@ -43,8 +43,8 @@ fn run_with_runtime<T, F: std::future::Future<Output = Result<T, CliError>>>(
 
 fn dispatch(cli: Cli) -> Result<(), CliError> {
     match cli.command {
-        Commands::Init { output, data_dir, force, profile } => {
-            let _ = run_init_with_profile(&output, &data_dir, force, profile)?;
+        Commands::Init { output, data_dir, force, profile, auto } => {
+            let _ = run_init_auto(&output, &data_dir, force, profile, auto)?;
             Ok(())
         }
         Commands::ValidateConfig { config } => {

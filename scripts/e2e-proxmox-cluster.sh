@@ -215,19 +215,77 @@ configure_vm() {
     PK_FILES+=("${PKI}/${PNM}-mldsa65.pk")
   done
 
+  # Generate haldir.toml and nftables rules locally on Proxmox host (eliminates all SSH arg-splitting!)
+  cat >"${PKI}/${NM}.toml" <<TOML
+mode = "inline"
+shadow_mode = false
+nat_safe_inline_blocking = true
+trusted_proxies = ["127.0.0.1/8", "192.168.8.0/24"]
+allowlist_cidrs = [${ALLOWLIST}]
+
+[http]
+enabled = true
+listen_addr = "0.0.0.0:8080"
+admin_listen_addr = "127.0.0.1:9090"
+upstream_url = "http://127.0.0.1:8081"
+exploit_traps = true
+peer_listen_addr = "${IP}:9092"
+peer_allowed_cidrs = [${PEER_CIDRS}]
+peer_tls_cert_path = "/etc/haldir/${NM}.crt"
+peer_tls_key_path = "/etc/haldir/${NM}.key"
+peer_tls_client_ca_path = "/etc/haldir/peer-ca.crt"
+peer_ml_dsa_verify_keys = [${PEER_PKS}]
+
+[classifier]
+nat_escalation_sessions = 3
+
+[waf]
+enabled = true
+mode = "tarpit"
+script_probe_threshold = 6
+response_dlp_enabled = true
+response_dlp_mode = "block"
+
+[ssh]
+enabled = false
+
+[storage]
+sqlite_path = "/var/lib/haldir/haldir.db"
+
+[enforce]
+ipv6_prefix_ban_len = 64
+peer_urls = [${PEER_URLS}]
+peer_secret_env = "HALDIR_PEER_SECRET"
+peer_ca_cert_path = "/etc/haldir/peer-ca.crt"
+peer_client_cert_path = "/etc/haldir/${NM}.crt"
+peer_client_key_path = "/etc/haldir/${NM}.key"
+peer_timeout_ms = 5000
+TOML
+
+  cat >"${PKI}/${NM}.nft" <<NFT
+table inet haldir_peer_stealth {
+  chain input {
+    type filter hook input priority -20; policy accept;
+    tcp dport 9092 ip saddr { ${NFT_IPS} } accept
+    tcp dport 9092 drop
+  }
+}
+NFT
+
   scp -q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
     "${PKI}/peer-ca.crt" "${PKI}/${NM}.crt" "${PKI}/${NM}.key" "${PKI}/haldir-peer.key" \
-    "${PK_FILES[@]}" "root@${IP}:/etc/haldir/"
+    "${PKI}/${NM}.toml" "${PKI}/${NM}.nft" "${PK_FILES[@]}" "root@${IP}:/etc/haldir/"
   if [ "$NM" = "node3" ]; then
     scp -q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
       "${ROGUE}/rogue.crt" "${ROGUE}/rogue.key" "root@${IP}:/tmp/"
   fi
 
   ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "root@${IP}" \
-    bash -s -- "$NM" "$IP" "$PEER_CIDRS" "$PEER_URLS" "$PEER_PKS" "$NFT_IPS" "$ALLOWLIST" "$WITH_PHP" <<'VM_CFG'
+    bash -s -- "$NM" "$IP" "$WITH_PHP" <<'VM_CFG'
 set -euo pipefail
-NM="$1"; IP="$2"; PEER_CIDRS="$3"; PEER_URLS="$4"; PEER_PKS="$5"; NFT_IPS="$6"; ALLOWLIST="$7"; WITH_PHP="$8"
+NM="$1"; IP="$2"; WITH_PHP="$3"
 
+mv "/etc/haldir/${NM}.toml" /etc/haldir/haldir.toml
 mv /etc/haldir/haldir-peer.key /var/lib/haldir/haldir-peer.key
 for f in /etc/haldir/*-mldsa65.pk; do
   [ -f "$f" ] || continue
@@ -238,19 +296,12 @@ for f in /etc/haldir/*-mldsa65.pk; do
 done
 chown haldir:haldir "/etc/haldir/${NM}.key" /var/lib/haldir/haldir-peer.key
 chmod 0600 "/etc/haldir/${NM}.key" /var/lib/haldir/haldir-peer.key
-chown root:haldir /etc/haldir/peer-ca.crt "/etc/haldir/${NM}.crt"
-chmod 0640 /etc/haldir/peer-ca.crt "/etc/haldir/${NM}.crt"
+chown root:haldir /etc/haldir/peer-ca.crt "/etc/haldir/${NM}.crt" /etc/haldir/haldir.toml
+chmod 0640 /etc/haldir/peer-ca.crt "/etc/haldir/${NM}.crt" /etc/haldir/haldir.toml
 
 nft delete table inet haldir_peer_stealth >/dev/null 2>&1 || true
-nft -f - <<NFT
-table inet haldir_peer_stealth {
-  chain input {
-    type filter hook input priority -20; policy accept;
-    tcp dport 9092 ip saddr { ${NFT_IPS} } accept
-    tcp dport 9092 drop
-  }
-}
-NFT
+nft -f "/etc/haldir/${NM}.nft"
+rm -f "/etc/haldir/${NM}.nft"
 
 cat >/opt/haldir-origin.py <<'ORIG'
 import http.server, socket, struct, sys
@@ -313,8 +364,8 @@ if [ "$WITH_PHP" = "1" ]; then
   fi
   mkdir -p /tmp/haldir-cluster-uploads && chmod 0777 /tmp/haldir-cluster-uploads
   printf '<?php usleep(1300000); echo "PHP_SLOW_OK"; ?>' >/tmp/haldir-cluster-slow.php
-  printf '<?php system("/bin/sh -c '\''echo PWNED_SH'\''"); echo "SURVIVED_SH"; ?>' >/tmp/haldir-cluster-rce-sh.php
-  printf '<?php $p=proc_open(["/usr/bin/python3","-c","print(123)"],[1=>["pipe","w"]],$pipes); if($p){echo stream_get_contents($pipes[1]); proc_close($p);} echo "SURVIVED_PY"; ?>' >/tmp/haldir-cluster-rce-py.php
+  printf '<?php $rc=0; system("/bin/sh -c '\''echo PWNED_SH'\''", $rc); echo "SH_RC=" . $rc; ?>' >/tmp/haldir-cluster-rce-sh.php
+  printf '<?php $p=proc_open(["/usr/bin/python3","-c","print(\"PWNED_PY\")"],[1=>["pipe","w"]],$pipes); $o=""; $rc=-99; if($p){$o=stream_get_contents($pipes[1]); $rc=proc_close($p);} echo "PY_OUT=".trim($o).";PY_RC=".$rc; ?>' >/tmp/haldir-cluster-rce-py.php
   printf '<?php file_put_contents("/tmp/haldir-cluster-uploads/shell.php","<?php ?>"); echo "SURVIVED_WS"; ?>' >/tmp/haldir-cluster-rce-ws.php
   grep -q "request_slowlog_timeout = 1s" /etc/php/8.4/fpm/pool.d/www.conf || \
     printf '\nrequest_slowlog_timeout = 1s\nslowlog = /tmp/haldir-cluster-php-slow.log\n' >>/etc/php/8.4/fpm/pool.d/www.conf
@@ -326,52 +377,6 @@ if [ "$WITH_PHP" = "1" ]; then
 fi
 systemd-run --unit=haldir-origin --description="Haldir E2E Origin" /usr/bin/python3 /opt/haldir-origin.py "$WITH_PHP" >/dev/null 2>&1
 
-cat >/etc/haldir/haldir.toml <<TOML
-mode = "inline"
-shadow_mode = false
-trusted_proxies = ["127.0.0.1/8", "192.168.8.0/24"]
-allowlist_cidrs = [${ALLOWLIST}]
-
-[http]
-enabled = true
-listen_addr = "0.0.0.0:8080"
-admin_listen_addr = "127.0.0.1:9090"
-upstream_url = "http://127.0.0.1:8081"
-nat_safe_inline_blocking = true
-peer_listen_addr = "${IP}:9092"
-peer_allowed_cidrs = [${PEER_CIDRS}]
-peer_tls_cert_path = "/etc/haldir/${NM}.crt"
-peer_tls_key_path = "/etc/haldir/${NM}.key"
-peer_tls_client_ca_path = "/etc/haldir/peer-ca.crt"
-peer_ml_dsa_verify_keys = [${PEER_PKS}]
-
-[classifier]
-nat_escalation_sessions = 3
-
-[waf]
-enabled = true
-mode = "tarpit"
-script_probe_threshold = 6
-response_dlp_enabled = true
-response_dlp_mode = "block"
-
-[ssh]
-enabled = false
-
-[storage]
-sqlite_path = "/var/lib/haldir/haldir.db"
-
-[enforce]
-ipv6_prefix_ban_len = 64
-peer_urls = [${PEER_URLS}]
-peer_secret_env = "HALDIR_PEER_SECRET"
-peer_ca_cert_path = "/etc/haldir/peer-ca.crt"
-peer_client_cert_path = "/etc/haldir/${NM}.crt"
-peer_client_key_path = "/etc/haldir/${NM}.key"
-peer_timeout_ms = 5000
-TOML
-
-chown root:haldir /etc/haldir/haldir.toml && chmod 0640 /etc/haldir/haldir.toml
 cat >/etc/systemd/system/haldir.service.d/30-peer.conf <<DROPIN
 [Service]
 Environment="HALDIR_PEER_SECRET_FILE=/var/lib/haldir/haldir-peer.key"

@@ -5,6 +5,27 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.21] - 2026-12-21
+
+### Added
+
+- **Zero-Touch Universal Stack Discovery & 1-Command Installer (`haldir init --auto`, `scripts/install.sh`, `deploy/proxies/apache2.conf`)**:
+  - Added pure-Rust host stack & reverse-proxy discovery (`crates/haldir-cli/src/stack_detect.rs`) detecting **Caddy, Nginx, Apache2/httpd, Traefik, Envoy, HAProxy, and Kubernetes** plus **WordPress, Laravel, PHP, Node.js, Next.js, Python (Gunicorn/Uvicorn/Django/FastAPI), Java/Spring, Ruby/Rails, Go, and .NET**.
+  - Added `haldir init --auto` and `install.sh --systemd --auto` generating production-hardened `haldir.toml` out of the box (`mode = "forward_auth"` when a proxy is present, `nat_safe_inline_blocking = true`, `exploit_traps = true`, `[waf] enabled = true / mode = "tarpit" / script_probe_threshold = 6 / response_dlp_enabled = true`, and `enforce.ipv6_prefix_ban_len = 64`), without mutating existing reverse-proxy configs.
+  - Added hardened **Apache HTTP Server 2.4+** integration (`deploy/proxies/apache2.conf`, `install.sh --print-proxy apache`, auto-detected via `apache2`/`httpd`, bringing total bundled proxy snippets to **7**).
+- **2-Command Offline-CA Post-Quantum Mesh Enrollment (`haldir peer pack` & `haldir peer apply`, `install.sh --peer-bundle`)**:
+  - Added `haldir peer pack` (`crates/haldir-cli/src/peer_bundle.rs`) packing a node's `peer-ca.crt`, `<node>.{crt,key}`, shared `haldir-peer.key`, peer URLs, allowed CIDRs, and peer `ML-DSA-65` `.pk` files into a mode-`0600` JSON bundle or compact `haldir-mesh-v1:...` token while **strictly excluding `peer-ca.key`** so the Mesh CA remains offline.
+  - Added `haldir peer apply` (`crates/haldir-cli/src/peer_apply.rs`) and `install.sh --systemd --peer-bundle <file>`: atomically installs `0600` private keys & `0644` public certs/ML-DSA keys, patches `[http]` & `[enforce]` in `haldir.toml` (pre-validated via `HaldirConfig::from_toml` before swap), and optionally emits isolated `table inet haldir_peer_stealth` `nftables` rules (`priority -20`, never calling `flush ruleset`) and systemd `30-peer.conf`.
+  - Added automatic `<data_dir>/haldir-peer.key` fallback in `load_secrets_for_config` (`crates/haldir-cli/src/secrets.rs`), matching `haldir-node.key` so `haldir run` works immediately with zero env-var plumbing when `HALDIR_PEER_SECRET`/`*_FILE` is unset.
+- **Universal Runtime Auto-Detection for Cilium Tetragon Anti-RCE (`haldir tetragon emit-rce-policy --auto-detect`)**:
+  - Added `crates/haldir-cli/src/tetragon_detect.rs` scanning live `/proc/*/exe` + symlink-resolved system binaries (`php-fpm*`, `node`, `nginx`, `caddy`, `apache2`, `httpd`, `java`, `ruby*`, `dotnet`, `beam.smp`, `uwsgi`) and automatically isolating shared Python web workers (`gunicorn`, `uvicorn`, `fastapi`, `django`, `flask`, `celery`) into `CAP_SYS_ADMIN NotIn` selectors so root OS daemons (`unattended-upgrades`, `cloud-init`, `apt`) have `0.00%` FP while unprivileged web workers are still `SIGKILL`ed on RCE.
+
+### Fixed
+
+- **OpenJDK `jspawnhelper` Java RCE Bypass (`crates/haldir-cli/src/tetragon_policy.rs`, `tetragon_detect.rs`, `deploy/tetragon/haldir-anti-rce-privesc.yaml`)**:
+  - Uncovered during our 6-VM 8-backend Proxmox KVM polyglot soak (`P06`): on Linux with OpenJDK 13–25, `ProcessBuilder("/bin/sh")` / `Runtime.exec` invokes `<jvm_home>/lib/jspawnhelper` before `execve("/bin/sh")`, bypassing policies matching only `bin/java`.
+  - Fixed universally via `expand_java_spawn_helpers` (automatically pairing `<jvm_home>/lib/jspawnhelper` alongside every `.../bin/java` entry in `--auto-detect`, explicit `--backend-binary`, and `DEFAULT_BACKEND_BINARIES`), killing Java shell/dropper/fileless RCE with `0%` FP on JVM C2 JIT and benign non-shell helpers.
+
 ## [0.2.20] - 2026-12-21
 
 ### Fixed

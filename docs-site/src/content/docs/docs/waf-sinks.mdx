@@ -124,7 +124,7 @@ Drop confirmed scanners in Linux kernel XDP and isolate Kubernetes pods via Cili
 | --- | --- | --- |
 | Linux XDP (`aya-ebpf`) | 1-click integrated multi-NIC XDP loader (`ebpf_program_path` + `ebpf_interfaces` / `ebpf_interface`, `DRV_MODE` with automatic `SKB_MODE` fallback; Linux 6.12 verifier-clean `haldir-ebpf.o` bundled in GitHub Releases + `SHA256SUMS` + Sigstore) pinning BTF maps at `/sys/fs/bpf/haldir` (`ALLOWLIST_V4`/`ALLOWLIST_V6` `LpmTrie`, exact `BLOCKLIST_V4`/`V6` `LruHashMap`, CIDR `BLOCKLIST_CIDR_V4`/`V6` `LpmTrie` supporting both `DropCidr` `XDP_DROP` and `TarpitCidr` `PASS_TO_TARPIT`, `PerCpuArray<XdpStats, 1>` packet telemetry exported as `haldir_xdp_packets_total`, 2-tag QinQ VLAN) | Kernel `LpmTrie` allowlists beat exact and CIDR blocklists (`allowlist > exact PASS_TO_TARPIT > CIDR`), proven by 2 Kani harnesses and reconciled on startup & `SIGHUP` |
 | OS Firewall | `enforce.firewall_backend = "nftables" \| "pf"` with `firewall_dry_run` supporting both `DropIp` and `DropCidr` prefix bans (`TarpitIp`/`TarpitCidr` are never L3-dropped) | Allowlist CIDRs never dropped and hot-updated on `SIGHUP` |
-| Cilium Tetragon | `haldir-tetragon` streams `unix:///var/run/tetragon/tetragon.sock` (or TCP) gRPC, tails JSONL (`json_log_path`), and ingests `process_lsm` & `kprobe` events; pair with `haldir canary plant`, `deploy/tetragon/haldir-kernel-deception.yaml`, and `haldir tetragon emit-rce-policy` (`detect` or `enforce` `SIGKILL` against 0-day RCE/fileless/privesc) | Matches `canary_path_prefixes`, `sigkill_policies`, and `detect_policies` with `(binary, pid, uid)` context, emits `IsolateWorkload`/`DropIp` (or forensic audit in `detect`), and feeds [Multi-Layer Kill-Chain Correlation](../parallel-deception/#parallel-deception) |
+| Cilium Tetragon | `haldir-tetragon` streams `unix:///var/run/tetragon/tetragon.sock` (or TCP) gRPC, tails JSONL (`json_log_path`), and ingests `process_lsm` & `kprobe` events; pair with `haldir canary plant`, `deploy/tetragon/haldir-kernel-deception.yaml`, and `haldir tetragon emit-rce-policy --auto-detect` (`detect` or `enforce` `SIGKILL` against 0-day RCE/fileless `execve`/`execveat`/OpenJDK `jspawnhelper`/privesc) | Matches `canary_path_prefixes`, `sigkill_policies`, and `detect_policies` with `(binary, pid, uid)` context, emits `IsolateWorkload`/`DropIp` (or forensic audit in `detect`), and feeds [Multi-Layer Kill-Chain Correlation](../parallel-deception/#parallel-deception) |
 
 ```toml title="haldir.toml"
 [enforce]
@@ -177,10 +177,24 @@ crowdsec_api_key_env = "HALDIR_CROWDSEC_API_KEY"
   <TabItem label="Peer Federation (Mesh)">
 Propagate confirmed `DropIp`, `TarpitIp` (IP & NAT-safe session fingerprints), `DropCidr`, and IPv6 `/64` `TarpitCidr` bans in real time across Haldir nodes anywhere on the internet or private LAN ("Herd Immunity") — **zero Tailscale, VPN, or reverse proxy required**, with **100% Post-Quantum extreme defense-in-depth**. Bootstrap a self-contained Ed25519 Mesh CA + per-node IP-SAN certificates with `haldir peer init-tls` (and add future nodes with `haldir peer issue-cert`), drop unknown source IPs before TLS with `http.peer_allowed_cidrs`, run `http.peer_listen_addr` directly over **NIST FIPS 203 `X25519MLKEM768` PQ-TLS 1.3 + mandatory mTLS** (rotatable zero-downtime on `SIGHUP`), and layer BOTH strict timestamp-bound `v2` HMAC-SHA256 (`X-Haldir-Timestamp` ±300s) AND **mandatory NIST FIPS 204 `ML-DSA-65` lattice signatures** (`X-Haldir-Signature-ML-DSA-65` verified via `http.peer_ml_dsa_verify_keys`). Plain `http://` is rejected fail-closed for public IPs/hostnames (allowed only on private LAN/Tailscale/loopback). Receivers persist synced bans directly as `status = 'delivered'` (zero gossip loops, survives restarts and `haldir unban`) and strictly honor their own `allowlist_cidrs` (`InvAllowlistProtected`).
 
-```bash title="Bootstrap Ed25519 PQ-mTLS Mesh CA + Node Certs + 0600 HMAC Key (zero external deps)"
+```bash title="2-Command Offline-CA Post-Quantum Mesh Enrollment (CA private key NEVER leaves operator machine)"
+# 1. On operator workstation: bootstrap CA + pack per-node bundle (excludes peer-ca.key!)
 haldir peer init-tls --out-dir ./mesh-pki \
   --node web-eu=91.99.228.133 \
   --node web-us=49.12.69.133
+
+haldir peer pack --pki-dir ./mesh-pki --node web-eu \
+  --peer-url https://49.12.69.133:9092/_haldir/ingest/peer-sync \
+  --peer-cidr 49.12.69.133/32 \
+  --peer-mldsa-pk web-us=./web-us-mldsa65.pk \
+  --output ./web-eu.bundle.json
+
+# 2. On target server: apply in 1 command (or pass --peer-bundle to install.sh --systemd --auto)
+sudo haldir peer apply --bundle ./web-eu.bundle.json \
+  --config /etc/haldir/haldir.toml \
+  --nft-out /etc/haldir/haldir-peer-stealth.nft \
+  --install-systemd-dropin
+sudo nft -f /etc/haldir/haldir-peer-stealth.nft && sudo systemctl daemon-reload && sudo haldir reload
 ```
 
 ```toml title="haldir.toml (Direct Internet PQ-TLS 1.3 + Mandatory mTLS — no Tailscale needed)"

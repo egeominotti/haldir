@@ -17,7 +17,7 @@ const INSTALL_MODES = [
   {
     id: 'systemd',
     label: 'Systemd',
-    cmd: 'curl -fsSLO https://github.com/egeominotti/haldir/releases/latest/download/install.sh\nsudo sh install.sh --systemd --profile auto',
+    cmd: 'curl -fsSLO https://github.com/egeominotti/haldir/releases/latest/download/install.sh\nsudo sh install.sh --systemd --auto',
   },
   {
     id: 'docker',
@@ -108,6 +108,26 @@ location / {
         reverse_proxy 127.0.0.1:3000 { flush_interval -1 }
     }
 }`,
+  },
+  {
+    id: 'apache',
+    label: 'Apache2',
+    file: 'apache2.conf',
+    cmd: 'sh install.sh --print-proxy apache',
+    anchor: 'apache',
+    note: 'Built-in mod_proxy + mod_headers; zero third-party modules.',
+    linkLabel: 'Apache2 docs',
+    code: `<VirtualHost *:80>
+    ServerName example.internal
+    ProxyPreserveHost On
+    ProxyRequests Off
+    RequestHeader unset Connection
+    RequestHeader unset X-JA4
+    RequestHeader unset X-Haldir-Client-IP
+    RequestHeader set X-Haldir-Client-IP "%{REMOTE_ADDR}s"
+    ProxyPass / http://127.0.0.1:8080/ flushpackets=on
+    ProxyPassReverse / http://127.0.0.1:8080/
+</VirtualHost>`,
   },
   {
     id: 'traefik',
@@ -208,7 +228,7 @@ backend haldir_tarpit
             target="_blank"
             rel="noopener noreferrer"
           >
-            <span class="hm-pill-badge">v0.2.19</span>
+            <span class="hm-pill-badge">v0.2.21</span>
             <span>Static Linux &middot; Apache-2.0 &rarr;</span>
           </a>
 
@@ -385,7 +405,7 @@ backend haldir_tarpit
             <CardGlyph kind="proxy" />
             <h3>Zero-Rule WAF &amp; Proxies</h3>
           </div>
-          <p>Opt-in grammatical SQLi/XSS/Shell/XXE/SSTI/NoSQLi WAF + Response DLP, 6 hardened proxies, full-PQ peer mesh, Linux XDP, and Cilium Tetragon.</p>
+          <p>Opt-in grammatical SQLi/XSS/Shell/XXE/SSTI/NoSQLi WAF + Response DLP, 7 hardened proxies (incl. Apache2), 2-command PQ peer mesh, Linux XDP, and Cilium Tetragon.</p>
         </article>
 
         <article class="hm-card">
@@ -574,7 +594,7 @@ backend haldir_tarpit
       </div>
 
       <div class="hm-footer-bottom">
-        <span>[&gt;] HALDIR v0.2.19 &middot; APACHE-2.0</span>
+        <span>[&gt;] HALDIR v0.2.21 &middot; APACHE-2.0</span>
         <span>SELF-HOSTED DECEPTION PROXY</span>
       </div>
     </div>

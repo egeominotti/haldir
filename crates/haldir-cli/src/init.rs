@@ -15,8 +15,9 @@ use crate::profiles::{InitProfile, build_profile_canaries};
 use crate::secrets::{
     ML_DSA_PK_FILENAME, ML_DSA_SK_FILENAME, NODE_KEY_FILENAME, encode_hex_lower,
 };
+use crate::stack_detect::{DetectedProxy, StackDiscovery, discover_host_stack};
 
-/// Result returned by [`run_init`] and [`run_init_with_profile`].
+/// Result returned by [`run_init`], [`run_init_with_profile`], and [`run_init_auto`].
 #[derive(Debug, Clone)]
 pub struct InitSummary {
     pub config_path: PathBuf,
@@ -28,6 +29,7 @@ pub struct InitSummary {
     pub profile: InitProfile,
     pub starter_canaries: usize,
     pub seeded_decoys: Vec<String>,
+    pub discovered: Option<StackDiscovery>,
 }
 
 /// Generates keys, starter `haldir.toml`, and SQLite WAL DB seeded with default starter canaries.
@@ -42,6 +44,23 @@ pub fn run_init_with_profile(
     force: bool,
     profile: InitProfile,
 ) -> Result<InitSummary, CliError> {
+    run_init_auto(output, data_dir, force, Some(profile), false)
+}
+
+/// Generates keys, `haldir.toml`, and SQLite WAL DB; when `auto` is enabled, discovers the host
+/// reverse proxy and backend stack and writes a production-hardened configuration automatically.
+pub fn run_init_auto(
+    output: &Path,
+    data_dir: &Path,
+    force: bool,
+    profile_override: Option<InitProfile>,
+    auto: bool,
+) -> Result<InitSummary, CliError> {
+    let discovered = auto.then(discover_host_stack);
+    let profile = profile_override.unwrap_or_else(|| {
+        discovered.as_ref().map_or(InitProfile::Default, |d| d.profile)
+    });
+
     let node_key_path = data_dir.join(NODE_KEY_FILENAME);
     let ml_dsa_pk_path = data_dir.join(ML_DSA_PK_FILENAME);
     let ml_dsa_sk_path = data_dir.join(ML_DSA_SK_FILENAME);
@@ -58,29 +77,24 @@ pub fn run_init_with_profile(
     }
 
     fs::create_dir_all(data_dir).map_err(|err| CliError::io(data_dir, err))?;
-    if let Some(parent) = output.parent()
-        && !parent.as_os_str().is_empty()
-    {
+    if let Some(parent) = output.parent() && !parent.as_os_str().is_empty() {
         fs::create_dir_all(parent).map_err(|err| CliError::io(parent, err))?;
     }
 
     let mut node_secret = [0u8; 32];
     getrandom::fill(&mut node_secret).map_err(|err| CliError::Rng(err.to_string()))?;
-    let node_key_hex = format!("{}\n", encode_hex_lower(&node_secret));
-    write_atomic(&node_key_path, node_key_hex.as_bytes(), true)?;
+    write_atomic(&node_key_path, format!("{}\n", encode_hex_lower(&node_secret)).as_bytes(), true)?;
 
     let (pk, sk) = ml_dsa_65::try_keygen().map_err(|err| CliError::Keygen(err.to_owned()))?;
-    let pk_bytes = pk.into_bytes();
-    let sk_bytes = sk.into_bytes();
-    // Validate the generated pair round-trips through haldir-enforce before persisting.
+    let (pk_bytes, sk_bytes) = (pk.into_bytes(), sk.into_bytes());
     let _ = PqSigningKeyPair::from_bytes(&pk_bytes, &sk_bytes)?;
     write_atomic(&ml_dsa_pk_path, &pk_bytes, false)?;
     write_atomic(&ml_dsa_sk_path, &sk_bytes, true)?;
 
-    let toml_text =
-        render_starter_config(&sqlite_path, &host_key_path, &audit_jsonl_path, profile)?;
-    let _ = HaldirConfig::from_toml(&toml_text)
-        .map_err(|err| CliError::Config(err.to_string()))?;
+    let toml_text = render_starter_config(
+        &sqlite_path, &host_key_path, &audit_jsonl_path, profile, discovered.as_ref(),
+    )?;
+    let _ = HaldirConfig::from_toml(&toml_text).map_err(|err| CliError::Config(err.to_string()))?;
     write_atomic(output, toml_text.as_bytes(), false)?;
 
     let seeded = build_profile_canaries(profile, node_secret, now_unix_ms())?;
@@ -92,19 +106,23 @@ pub fn run_init_with_profile(
     let starter_canaries = seeded.canaries.len();
 
     print_banner(false);
-    println!(
-        "  1. Config & PQ keys written (profile={}): {}",
-        profile.as_str(),
-        output.display()
-    );
-    println!(
-        "  2. Decoys seeded ({starter_canaries}): {}",
-        sqlite_path.display()
-    );
+    println!("  1. Config & PQ keys written (profile={}): {}", profile.as_str(), output.display());
+    if let Some(disc) = discovered.as_ref() {
+        let stacks = if disc.detected_stacks.is_empty() {
+            "generic".to_owned()
+        } else {
+            disc.detected_stacks.join(", ")
+        };
+        println!("     auto-detected: proxy={} stacks=[{}]", disc.proxy.as_str(), stacks);
+    }
+    println!("  2. Decoys seeded ({starter_canaries}): {}", sqlite_path.display());
     for label in &seeded.labels {
         println!("     - {label}");
     }
     println!("  3. Start daemon: haldir run --config {}", output.display());
+    if let Some(disc) = discovered.as_ref() && disc.proxy != DetectedProxy::None {
+        println!("     Proxy snippet: install.sh --print-proxy {}", disc.proxy.as_str());
+    }
 
     Ok(InitSummary {
         config_path: output.to_path_buf(),
@@ -116,6 +134,7 @@ pub fn run_init_with_profile(
         profile,
         starter_canaries,
         seeded_decoys: seeded.labels,
+        discovered,
     })
 }
 
@@ -124,25 +143,35 @@ fn render_starter_config(
     host_key_path: &Path,
     audit_jsonl_path: &Path,
     profile: InitProfile,
+    discovered: Option<&StackDiscovery>,
 ) -> Result<String, CliError> {
     let db = toml_string(sqlite_path)?;
     let host_key = toml_string(host_key_path)?;
     let audit = toml_string(audit_jsonl_path)?;
     let profile_comment = profile.config_comment();
     let maze_template = profile.default_maze_template().as_str();
-    let exploit_traps = profile.default_exploit_traps();
+    let auto = discovered.is_some();
+    let mode = if discovered.is_some_and(|d| d.forward_auth) { "forward_auth" } else { "standalone" };
+    let nat_safe = auto;
+    let exploit_traps = auto || profile.default_exploit_traps();
+    let waf_block = if auto {
+        "\n[waf]\nenabled = true\nmode = \"tarpit\"\nscript_probe_threshold = 6\nresponse_dlp_enabled = true\nresponse_dlp_mode = \"detect\"\n"
+    } else {
+        ""
+    };
+    let ipv6_line = if auto { "\nipv6_prefix_ban_len = 64" } else { "" };
 
     Ok(format!(
         r#"# Generated by `haldir init`
 {profile_comment}
 # Secrets are loaded from *_env, {{VAR}}_FILE (e.g., HALDIR_CANARY_SECRET_FILE),
 # or mode-0600 files alongside haldir.db (llm.tier{{1,2}}_api_key_env read from env vars directly).
-mode = "standalone"
+mode = "{mode}"
 shadow_mode = false
 allowlist_cidrs = []
 trusted_proxies = ["127.0.0.1/8", "::1/128"]
 inline_decision_timeout_ms = 10
-nat_safe_inline_blocking = false
+nat_safe_inline_blocking = {nat_safe}
 heuristic_blocking = false
 standalone_scanner_xdp_drop = true
 blocked_ai_sink = "tarpit"
@@ -163,7 +192,7 @@ inject_web_canaries = false
 exploit_traps = {exploit_traps}
 maze_template = "{maze_template}"
 allowed_origin = "http://127.0.0.1:8080"
-
+{waf_block}
 [ssh]
 enabled = true
 listen_addr = "127.0.0.1:2222"
@@ -192,7 +221,7 @@ route_prefix = "/_internal/canary"
 [enforce]
 firewall_backend = "none"
 firewall_dry_run = true
-ebpf_enabled = false
+ebpf_enabled = false{ipv6_line}
 
 [tetragon]
 enabled = false
@@ -207,15 +236,11 @@ audit_jsonl_path = {audit}
 }
 
 fn toml_string(path: &Path) -> Result<String, CliError> {
-    let raw = path.to_string_lossy();
-    Ok(serde_json::to_string(&raw)?)
+    Ok(serde_json::to_string(&path.to_string_lossy())?)
 }
 
 fn write_atomic(target: &Path, bytes: &[u8], secret_mode: bool) -> Result<(), CliError> {
-    let name = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("haldir-file");
+    let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("haldir-file");
     let tmp_path = target.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
     let _ = fs::remove_file(&tmp_path);
 

@@ -13,6 +13,7 @@ fn tetragon_anti_rce_policy_renders_detect_and_enforce_variants_with_valid_hooks
         backend_binaries: Vec::new(),
         app_dirs: Vec::new(),
         deny_egress: false,
+        auto_detect: false,
     })
     .expect("render detect policy");
 
@@ -47,6 +48,7 @@ fn tetragon_anti_rce_policy_renders_detect_and_enforce_variants_with_valid_hooks
         backend_binaries: vec!["/usr/sbin/php-fpm8.4".to_owned()],
         app_dirs: vec!["/var/www/html/wp-content/uploads".to_owned()],
         deny_egress: true,
+        auto_detect: false,
     })
     .expect("render enforce policy");
 
@@ -68,6 +70,7 @@ fn tetragon_anti_rce_policy_renders_detect_and_enforce_variants_with_valid_hooks
             backend_binaries: Vec::new(),
             app_dirs: vec!["/var/www/html".to_owned()],
             deny_egress: false,
+            auto_detect: false,
         },
         Some(&out_file),
     )
@@ -83,6 +86,7 @@ fn tetragon_anti_rce_policy_rejects_unsafe_paths_and_injections() {
         backend_binaries: Vec::new(),
         app_dirs: vec!["var/www/html".to_owned()],
         deny_egress: false,
+        auto_detect: false,
     });
     assert!(bad_relative.is_err(), "relative app_dir must be rejected");
 
@@ -91,6 +95,7 @@ fn tetragon_anti_rce_policy_rejects_unsafe_paths_and_injections() {
         backend_binaries: Vec::new(),
         app_dirs: vec!["/".to_owned()],
         deny_egress: false,
+        auto_detect: false,
     });
     assert!(bad_root.is_err(), "root `/` app_dir must be rejected");
 
@@ -99,6 +104,7 @@ fn tetragon_anti_rce_policy_rejects_unsafe_paths_and_injections() {
         backend_binaries: vec!["/usr/bin/node\n- evil".to_owned()],
         app_dirs: Vec::new(),
         deny_egress: false,
+        auto_detect: false,
     });
     assert!(bad_newline.is_err(), "newline injection in binary path must be rejected");
 }
@@ -231,6 +237,7 @@ fn tetragon_anti_rce_enforce_protects_php_fpm_master_and_never_sigkills_memfd_cr
         backend_binaries: vec!["/usr/sbin/php-fpm8.4".to_owned()],
         app_dirs: Vec::new(),
         deny_egress: false,
+        auto_detect: false,
     })
     .expect("render enforce policy");
 
@@ -256,6 +263,7 @@ fn tetragon_anti_rce_enforce_protects_php_fpm_master_and_never_sigkills_memfd_cr
         backend_binaries: Vec::new(),
         app_dirs: Vec::new(),
         deny_egress: false,
+        auto_detect: false,
     })
     .expect("render default detect");
     assert!(default_detect.contains("\"/usr/sbin/php-fpm\""), "default backends must include unversioned /usr/sbin/php-fpm");
@@ -311,4 +319,114 @@ fn tetragon_anti_rce_enforce_protects_php_fpm_master_and_never_sigkills_memfd_cr
     assert!(kprobe_section(&static_yaml, "sys_memfd_create").contains("\"CAP_SYS_ADMIN\""));
     assert!(kprobe_section(&static_yaml, "sys_ptrace").contains("\"CAP_SYS_PTRACE\""));
     assert!(kprobe_section(&static_yaml, "sys_setuid").contains("\"CAP_SETUID\""));
+    assert!(
+        static_yaml.contains("jspawnhelper"),
+        "shipped deploy policy must cover OpenJDK jspawnhelper"
+    );
+}
+
+#[test]
+fn tetragon_anti_rce_closes_openjdk_jspawnhelper_bypass_and_auto_detects_real_runtimes() {
+    use haldir_cli::tetragon_detect::{detect_runtime_binaries_from, expand_java_spawn_helpers};
+
+    // 1. Explicit JVM binary MUST automatically pair its sibling `../lib/jspawnhelper` so
+    //    OpenJDK ProcessBuilder("/bin/sh") / Log4Shell / Spring4Shell cannot bypass `bin/java`.
+    let java_yaml = render_anti_rce_policy(&AntiRcePolicyOptions {
+        mode: TetragonPolicyMode::Enforce,
+        backend_binaries: vec!["/usr/lib/jvm/java-21-openjdk-amd64/bin/java".to_owned()],
+        app_dirs: Vec::new(),
+        deny_egress: false,
+        auto_detect: false,
+    })
+    .expect("render java enforce policy");
+    let bprm = kprobe_section(&java_yaml, "security_bprm_check");
+    assert!(
+        bprm.contains("\"/usr/lib/jvm/java-21-openjdk-amd64/bin/java\""),
+        "expected java binary in bprm selector:\n{bprm}"
+    );
+    assert!(
+        bprm.contains("\"/usr/lib/jvm/java-21-openjdk-amd64/lib/jspawnhelper\""),
+        "OpenJDK jspawnhelper MUST be paired alongside bin/java to close ProcessBuilder RCE bypass:\n{bprm}"
+    );
+
+    // Works for any custom JDK distribution path (Temurin, Corretto, GraalVM, Alpine).
+    let mut custom_jvms = vec!["/opt/temurin-21/bin/java".to_owned()];
+    expand_java_spawn_helpers(&mut custom_jvms);
+    assert!(custom_jvms.contains(&"/opt/temurin-21/lib/jspawnhelper".to_owned()));
+
+    // 2. Real fake `/proc` + symlink root discovery (zero mocks — real temp filesystem + symlinks):
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path().join("root");
+    let proc_dir = dir.path().join("proc");
+    let jvm_bin = root.join("usr/lib/jvm/java-21-openjdk-amd64/bin/java");
+    let jvm_helper = root.join("usr/lib/jvm/java-21-openjdk-amd64/lib/jspawnhelper");
+    let ruby_bin = root.join("usr/bin/ruby3.3");
+    let py_bin = root.join("usr/bin/python3.13");
+    let php_bin = root.join("usr/sbin/php-fpm8.4");
+    for p in [&jvm_bin, &jvm_helper, &ruby_bin, &py_bin, &php_bin] {
+        std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        std::fs::write(p, b"elf").expect("write bin");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&jvm_bin, root.join("usr/bin/java")).expect("sym java");
+        std::os::unix::fs::symlink(&ruby_bin, root.join("usr/bin/ruby")).expect("sym ruby");
+        // Live /proc entries:
+        // PID 101: Gunicorn web worker running python3.13 -> MUST land in unprivileged_binaries!
+        let p101 = proc_dir.join("101");
+        std::fs::create_dir_all(&p101).expect("p101");
+        std::os::unix::fs::symlink(&py_bin, p101.join("exe")).expect("p101 exe");
+        std::fs::write(p101.join("cmdline"), b"/usr/bin/python3\0/usr/bin/gunicorn\0app:app\0").expect("cmd");
+        // PID 102: Root OS unattended-upgrades running python3.13 -> MUST NOT trigger bare python unless web worker!
+        let p102 = proc_dir.join("102");
+        std::fs::create_dir_all(&p102).expect("p102");
+        std::os::unix::fs::symlink(&py_bin, p102.join("exe")).expect("p102 exe");
+        std::fs::write(p102.join("cmdline"), b"/usr/bin/python3\0/usr/bin/unattended-upgrade\0").expect("cmd");
+        // PID 103: PHP-FPM 8.4 -> dedicated binary
+        let p103 = proc_dir.join("103");
+        std::fs::create_dir_all(&p103).expect("p103");
+        std::os::unix::fs::symlink(&php_bin, p103.join("exe")).expect("p103 exe");
+        std::fs::write(p103.join("cmdline"), b"php-fpm: pool www\0").expect("cmd");
+    }
+
+    let detected = detect_runtime_binaries_from(&proc_dir, &root);
+    let expected_java = std::fs::canonicalize(&jvm_bin).expect("canon java").display().to_string();
+    let expected_helper = std::fs::canonicalize(&jvm_helper).expect("canon helper").display().to_string();
+    let expected_ruby = std::fs::canonicalize(&ruby_bin).expect("canon ruby").display().to_string();
+    let expected_php = std::fs::canonicalize(&php_bin).expect("canon php").display().to_string();
+    let expected_py = std::fs::canonicalize(&py_bin).expect("canon py").display().to_string();
+
+    assert!(detected.binaries.contains(&expected_java), "missing resolved java: {:?}", detected);
+    assert!(detected.binaries.contains(&expected_helper), "missing paired jspawnhelper: {:?}", detected);
+    assert!(detected.binaries.contains(&expected_ruby), "missing resolved ruby3.3: {:?}", detected);
+    assert!(detected.binaries.contains(&expected_php), "missing php-fpm8.4: {:?}", detected);
+    assert!(
+        !detected.binaries.contains(&expected_py),
+        "shared python3.13 must NOT sit in privileged binaries (would risk root OS apt/unattended-upgrades): {:?}",
+        detected
+    );
+    assert!(
+        detected.unprivileged_binaries.contains(&expected_py),
+        "gunicorn python3.13 MUST sit in unprivileged_binaries (CAP_SYS_ADMIN NotIn): {:?}",
+        detected
+    );
+
+    // 3. Render with detected unprivileged Python -> security_bprm_check MUST gate python3.13 with CAP_SYS_ADMIN NotIn!
+    let rendered = haldir_cli::tetragon_policy::render_anti_rce_policy_with_unprivileged(
+        &AntiRcePolicyOptions {
+            mode: TetragonPolicyMode::Enforce,
+            backend_binaries: detected.binaries,
+            app_dirs: vec!["/tmp/haldir-uploads".to_owned()],
+            deny_egress: false,
+            auto_detect: false,
+        },
+        &detected.unprivileged_binaries,
+    )
+    .expect("render with unprivileged python");
+    let bprm_all = kprobe_section(&rendered, "security_bprm_check");
+    assert!(bprm_all.contains(&expected_py), "missing unprivileged python in bprm:\n{bprm_all}");
+    assert!(
+        bprm_all.contains("\"CAP_SYS_ADMIN\""),
+        "unprivileged python selector in security_bprm_check MUST exclude CAP_SYS_ADMIN root daemons:\n{bprm_all}"
+    );
 }

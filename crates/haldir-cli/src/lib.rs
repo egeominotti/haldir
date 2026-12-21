@@ -20,6 +20,10 @@ pub mod ops_cmd;
 pub mod ops_dispatch;
 mod ops_format;
 mod peer_asn1;
+pub mod peer_apply;
+pub mod peer_bundle;
+mod peer_cli_args;
+mod peer_dispatch;
 pub mod peer_pki;
 pub mod profiles;
 pub mod reload;
@@ -29,8 +33,10 @@ mod runtime_wiring;
 pub mod sandbox;
 pub mod sandbox_exec;
 pub mod secrets;
+pub mod stack_detect;
 pub mod status_reload_cmd;
 pub mod telemetry;
+pub mod tetragon_detect;
 pub mod tetragon_policy;
 pub mod top;
 pub mod update_cmd;
@@ -56,12 +62,17 @@ pub use cli::{
 };
 pub use doctor_cmd::{DoctorCheck, DoctorReport, format_doctor_report, run_doctor};
 pub use error::CliError;
-pub use init::{InitSummary, run_init};
+pub use init::{InitSummary, run_init, run_init_auto};
 pub use ops_cidr::{ban_cidr_cmd, unban_cidr_cmd, unban_target_cmd};
 pub use ops_cmd::{
     BanListEntry, BansListOutput, RequeueOutput, TestAlertOutput, UnbanOutput, format_bans_table,
     format_dead_letters_table, list_bans_cmd, list_dead_letters_cmd, requeue_dead_letters_cmd,
     resolve_sqlite_path_for_config, test_alert_cmd, unban_ip_cmd,
+};
+pub use peer_apply::{PeerApplyOptions, PeerApplyOutput, run_peer_apply};
+pub use peer_bundle::{
+    MESH_TOKEN_PREFIX, PeerEnrollBundle, PeerMlDsaKeyEntry, PeerPackOptions, PeerPackOutput,
+    decode_enroll_token, encode_enroll_token, render_stealth_nftables, run_peer_pack,
 };
 pub use peer_pki::{
     IssuedPeerNode, PeerInitTlsOptions, PeerInitTlsOutput, PeerIssueCertOptions, PeerNodeSpec,
@@ -78,8 +89,13 @@ pub use sandbox_exec::{
     BackendSandboxOptions, BackendSandboxPlan, build_backend_sandbox_plan, exec_backend_sandbox,
     format_backend_sandbox_plan,
 };
+pub use stack_detect::{DetectedProxy, StackDiscovery, discover_host_stack};
+pub use tetragon_detect::{
+    DetectedRuntimeBinaries, detect_runtime_binaries, expand_java_spawn_helpers,
+};
 pub use tetragon_policy::{
     AntiRcePolicyOptions, TetragonPolicyMode, emit_anti_rce_policy, render_anti_rce_policy,
+    render_anti_rce_policy_with_unprivileged,
 };
 pub use secrets::{LoadedSecrets, load_keyring_for_config, load_secrets_for_config};
 pub use status_reload_cmd::{

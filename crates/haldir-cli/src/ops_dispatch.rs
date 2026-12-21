@@ -6,10 +6,7 @@ use haldir_sim::{ChaosConfig, SimConfig, run_honeyval_benchmark, run_multi_seed,
 
 use crate::bait_emit::{BaitFormat, emit_bait};
 use crate::cli::{BansAction, PeerAction, SandboxArgs, TetragonAction};
-use crate::peer_pki::{
-    PeerInitTlsOptions, PeerIssueCertOptions, parse_node_spec, run_peer_init_tls,
-    run_peer_issue_cert,
-};
+use crate::peer_dispatch::dispatch_peer_action;
 use crate::doctor_cmd::{format_doctor_report, run_doctor};
 use crate::error::CliError;
 use crate::ops_cidr::{ban_cidr_cmd, unban_target_cmd};
@@ -195,9 +192,11 @@ pub fn dispatch_eval(seed: u64) -> Result<(), CliError> {
 pub fn dispatch_tetragon(action: TetragonAction) -> Result<(), CliError> {
     match action {
         TetragonAction::EmitRcePolicy {
-            mode, backend_binaries, app_dirs, deny_egress, output,
+            mode, backend_binaries, app_dirs, deny_egress, auto_detect, output,
         } => {
-            let opts = AntiRcePolicyOptions { mode, backend_binaries, app_dirs, deny_egress };
+            let opts = AntiRcePolicyOptions {
+                mode, backend_binaries, app_dirs, deny_egress, auto_detect,
+            };
             let yaml = emit_anti_rce_policy(&opts, output.as_deref())?;
             match output {
                 Some(path) => println!("wrote Tetragon anti-RCE TracingPolicy to {}", path.display()),
@@ -209,40 +208,7 @@ pub fn dispatch_tetragon(action: TetragonAction) -> Result<(), CliError> {
 }
 
 pub fn dispatch_peer(action: PeerAction) -> Result<(), CliError> {
-    match action {
-        PeerAction::InitTls { out_dir, nodes, days, with_secret, force, json } => {
-            let mut specs = Vec::with_capacity(nodes.len());
-            for raw in &nodes {
-                specs.push(parse_node_spec(raw)?);
-            }
-            let out = run_peer_init_tls(&PeerInitTlsOptions {
-                out_dir, nodes: specs, days, generate_secret: with_secret, force,
-            })?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
-            } else {
-                println!("initialized Haldir PQ-TLS/mTLS Mesh CA: {}", out.ca_cert_path);
-                for n in &out.nodes {
-                    println!("  node {}: {} (SANs: {})", n.name, n.cert_path, n.sans.join(", "));
-                }
-                if let Some(sec) = &out.peer_secret_path {
-                    println!("  shared HMAC key (0600): {sec}");
-                }
-            }
-            Ok(())
-        }
-        PeerAction::IssueCert { ca_cert, ca_key, name, sans, out_dir, days, force, json } => {
-            let out = run_peer_issue_cert(&PeerIssueCertOptions {
-                ca_cert_path: ca_cert, ca_key_path: ca_key, name, sans, out_dir, days, force,
-            })?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
-            } else {
-                println!("issued peer cert {}: {} (SANs: {})", out.name, out.cert_path, out.sans.join(", "));
-            }
-            Ok(())
-        }
-    }
+    dispatch_peer_action(action)
 }
 
 pub fn dispatch_sandbox(args: SandboxArgs) -> Result<(), CliError> {

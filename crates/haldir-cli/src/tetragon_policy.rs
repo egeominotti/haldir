@@ -6,52 +6,11 @@ use std::path::Path;
 use clap::ValueEnum;
 
 use crate::error::CliError;
-
-const DEFAULT_BACKEND_BINARIES: &[&str] = &[
-    "/usr/sbin/php-fpm",
-    "/usr/sbin/php-fpm8.4",
-    "/usr/sbin/php-fpm8.3",
-    "/usr/sbin/php-fpm8.2",
-    "/usr/sbin/php-fpm8.1",
-    "/usr/sbin/php-fpm8.0",
-    "/usr/sbin/apache2",
-    "/usr/sbin/httpd",
-    "/usr/sbin/nginx",
-    "/usr/bin/caddy",
-    "/usr/bin/node",
-    "/usr/local/bin/node",
-    "/usr/bin/java",
-    "/usr/bin/ruby",
-    "/usr/bin/gunicorn",
-    "/usr/local/bin/gunicorn",
-    "/usr/bin/uvicorn",
-    "/usr/local/bin/uvicorn",
-];
-
-const RCE_CHILD_POSTFIXES: &[&str] = &[
-    "/sh", "/bash", "/dash", "/zsh", "/ash", "/busybox", "/curl", "/wget",
-    "/nc", "/nc.openbsd", "/nc.traditional", "/ncat", "/socat", "/nmap", "/masscan",
-    "/perl", "/ruby", "/python", "/python3",
-    "/python3.10", "/python3.11", "/python3.12", "/python3.13", "/python3.14",
-];
-
-const WRITABLE_EXEC_PREFIXES: &[&str] = &[
-    "/tmp/", "/dev/shm/", "/var/tmp/", "/run/shm/", "/memfd:",
-];
-
-const FILELESS_FD_EXEC_PREFIXES: &[&str] = &["/proc/", "/dev/fd/"];
-
-const SENSITIVE_HOST_FILES: &[&str] = &[
-    "/etc/shadow",
-    "/var/run/docker.sock",
-    "/run/containerd/containerd.sock",
-    "/proc/1/environ",
-    "/root/.ssh/",
-];
-
-const WEBSHELL_EXTENSIONS: &[&str] = &[
-    ".php", ".phtml", ".phar", ".php5", ".php7", ".pht", ".js", ".mjs", ".py", ".so", ".cgi", ".sh",
-];
+use crate::tetragon_detect::{
+    DEFAULT_BACKEND_BINARIES, FILELESS_FD_EXEC_PREFIXES, RCE_CHILD_POSTFIXES,
+    SENSITIVE_HOST_FILES, WEBSHELL_EXTENSIONS, WRITABLE_EXEC_PREFIXES, detect_runtime_binaries,
+    expand_java_spawn_helpers,
+};
 
 /// Enforcement mode for Haldir's generated Cilium Tetragon anti-RCE / anti-privesc policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -67,14 +26,53 @@ pub struct AntiRcePolicyOptions {
     pub backend_binaries: Vec<String>,
     pub app_dirs: Vec<String>,
     pub deny_egress: bool,
+    pub auto_detect: bool,
 }
 
 /// Renders a Cilium Tetragon `v1alpha1` `TracingPolicy` blocking or auditing backend-agnostic
-/// 0-day RCE (shell/dropper spawn, `/tmp`/`memfd:` execution), fileless `sys_memfd_create`,
+/// 0-day RCE (shell/dropper spawn, `/tmp`/`memfd:` execution), fileless `sys_execve`/`execveat`,
 /// privilege escalation (`sys_ptrace`, `sys_setuid(0)`), host credential/container-socket reads,
 /// optional webshell drop writes (`security_file_permission`), and optional reverse-shell egress.
 pub fn render_anti_rce_policy(opts: &AntiRcePolicyOptions) -> Result<String, CliError> {
-    let binaries = resolve_binaries(&opts.backend_binaries)?;
+    if opts.auto_detect {
+        let detected = detect_runtime_binaries();
+        let mut merged = detected.binaries;
+        for raw in &opts.backend_binaries {
+            let p = validate_abs_path(raw, "backend_binary")?.to_owned();
+            if !merged.contains(&p) {
+                merged.push(p);
+            }
+        }
+        expand_java_spawn_helpers(&mut merged);
+        let fallback = merged.is_empty() && detected.unprivileged_binaries.is_empty();
+        let effective = AntiRcePolicyOptions {
+            backend_binaries: if fallback { Vec::new() } else { merged },
+            auto_detect: false,
+            ..opts.clone()
+        };
+        return render_anti_rce_policy_with_unprivileged(&effective, &detected.unprivileged_binaries);
+    }
+    render_anti_rce_policy_with_unprivileged(opts, &[])
+}
+
+/// Renders the Tetragon policy with an additional list of unprivileged-only shared interpreter
+/// binaries (e.g. `/usr/bin/python3.13` running Gunicorn/Uvicorn) gated by `CAP_SYS_ADMIN NotIn`.
+pub fn render_anti_rce_policy_with_unprivileged(
+    opts: &AntiRcePolicyOptions,
+    unprivileged_binaries: &[String],
+) -> Result<String, CliError> {
+    let mut binaries = resolve_binaries(&opts.backend_binaries, unprivileged_binaries.is_empty())?;
+    expand_java_spawn_helpers(&mut binaries);
+    let mut unpriv = Vec::with_capacity(unprivileged_binaries.len());
+    for raw in unprivileged_binaries {
+        let p = validate_abs_path(raw, "unprivileged_binary")?.to_owned();
+        if !binaries.contains(&p) && !unpriv.contains(&p) {
+            unpriv.push(p);
+        }
+    }
+    let mut all_bins = binaries.clone();
+    all_bins.extend(unpriv.iter().cloned());
+
     let app_dirs = normalize_app_dirs(&opts.app_dirs)?;
     let enforce = opts.mode == TetragonPolicyMode::Enforce;
     let policy_name = if enforce { "haldir-anti-rce-enforce" } else { "haldir-anti-rce" };
@@ -97,40 +95,31 @@ pub fn render_anti_rce_policy(opts: &AntiRcePolicyOptions) -> Result<String, Cli
     y.push_str(
         "    - call: \"security_bprm_check\"\n      syscall: false\n      args:\n        - index: 0\n          type: \"linux_binprm\"\n      selectors:\n",
     );
-    write_selector_binaries(&mut y, &binaries);
-    write_arg_list(&mut y, 0, "Postfix", RCE_CHILD_POSTFIXES);
-    write_sigkill_if(&mut y, enforce);
-    write_selector_binaries(&mut y, &binaries);
-    write_arg_list(&mut y, 0, "Prefix", WRITABLE_EXEC_PREFIXES);
-    write_sigkill_if(&mut y, enforce);
+    write_bprm_selectors(&mut y, &binaries, None, enforce);
+    write_bprm_selectors(&mut y, &unpriv, Some("CAP_SYS_ADMIN"), enforce);
 
-    // 1b. Fileless memfd execution via `/proc/self/fd/N`, `/dev/fd/N`, or `execveat`/`fexecve`:
-    // Tetragon `linux_binprm` clears `path` on MNT_INTERNAL memfd inodes, so intercepting the
-    // syscall paths directly guarantees instant SIGKILL with 0% FP on benign `memfd_create`.
+    // 1b. Fileless memfd execution via `/proc/self/fd/N`, `/dev/fd/N`, or `execveat`/`fexecve`.
     y.push_str(
         "    - call: \"sys_execve\"\n      syscall: true\n      args:\n        - index: 0\n          type: \"string\"\n      selectors:\n",
     );
-    write_selector_binaries(&mut y, &binaries);
-    write_arg_list(&mut y, 0, "Prefix", FILELESS_FD_EXEC_PREFIXES);
-    write_sigkill_if(&mut y, enforce);
+    write_arg_selector(&mut y, &binaries, None, 0, "Prefix", FILELESS_FD_EXEC_PREFIXES, enforce);
+    write_arg_selector(&mut y, &unpriv, Some("CAP_SYS_ADMIN"), 0, "Prefix", FILELESS_FD_EXEC_PREFIXES, enforce);
+
     y.push_str(
         "    - call: \"sys_execveat\"\n      syscall: true\n      args:\n        - index: 1\n          type: \"string\"\n      selectors:\n",
     );
-    write_selector_binaries(&mut y, &binaries);
+    write_selector_binaries(&mut y, &all_bins);
     write_not_in_capability(&mut y, "CAP_SYS_ADMIN");
     write_sigkill_if(&mut y, enforce);
 
-    // 2. Fileless in-memory ELF prep (memfd_create): audit-only for unprivileged workers even in
-    // enforce mode so PHP 8.4 OPcache/JIT, Node/V8, and JVM startup are never SIGKILLed; actual
-    // fileless ELF execution (`fexecve`) is hard-killed by Hook 1 (`security_bprm_check` `/memfd:`).
+    // 2. Fileless in-memory ELF prep (memfd_create): audit-only for unprivileged workers.
     y.push_str("    - call: \"sys_memfd_create\"\n      syscall: true\n      selectors:\n");
-    write_selector_binaries(&mut y, &binaries);
+    write_selector_binaries(&mut y, &all_bins);
     write_not_in_capability(&mut y, "CAP_SYS_ADMIN");
 
-    // 3. Process injection / credential scraping (ptrace) by unprivileged workers (excludes
-    // privileged masters holding CAP_SYS_PTRACE, e.g. php-fpm master slowlog stack-trace capture).
+    // 3. Process injection / credential scraping (ptrace) by unprivileged workers.
     y.push_str("    - call: \"sys_ptrace\"\n      syscall: true\n      selectors:\n");
-    write_selector_binaries(&mut y, &binaries);
+    write_selector_binaries(&mut y, &all_bins);
     write_not_in_capability(&mut y, "CAP_SYS_PTRACE");
     write_sigkill_if(&mut y, enforce);
 
@@ -138,40 +127,36 @@ pub fn render_anti_rce_policy(opts: &AntiRcePolicyOptions) -> Result<String, Cli
     y.push_str(
         "    - call: \"sys_setuid\"\n      syscall: true\n      args:\n        - index: 0\n          type: \"int\"\n      selectors:\n",
     );
-    write_selector_binaries(&mut y, &binaries);
+    write_selector_binaries(&mut y, &all_bins);
     write_not_in_capability(&mut y, "CAP_SETUID");
     write_arg_list(&mut y, 0, "Equal", &["0"]);
     write_sigkill_if(&mut y, enforce);
 
-    // 5. Host credential / container runtime socket reads by web/app workers
+    // 5. Host credential / container runtime socket reads by web/app workers.
     y.push_str(
         "    - call: \"security_file_open\"\n      syscall: false\n      args:\n        - index: 0\n          type: \"file\"\n      selectors:\n",
     );
-    write_selector_binaries(&mut y, &binaries);
-    write_arg_list(&mut y, 0, "Prefix", SENSITIVE_HOST_FILES);
-    write_sigkill_if(&mut y, enforce);
+    write_arg_selector(&mut y, &binaries, None, 0, "Prefix", SENSITIVE_HOST_FILES, enforce);
+    write_arg_selector(&mut y, &unpriv, Some("CAP_SYS_ADMIN"), 0, "Prefix", SENSITIVE_HOST_FILES, enforce);
 
-    // 6. Optional webshell drop / code immutability guard inside configured app directories
+    // 6. Optional webshell drop / code immutability guard inside configured app directories.
     if !app_dirs.is_empty() {
         y.push_str(
             "    - call: \"security_file_permission\"\n      syscall: false\n      args:\n        - index: 0\n          type: \"file\"\n        - index: 1\n          type: \"int\"\n      selectors:\n",
         );
-        write_selector_binaries(&mut y, &binaries);
         let dir_refs: Vec<&str> = app_dirs.iter().map(String::as_str).collect();
-        write_arg_list(&mut y, 0, "Prefix", &dir_refs);
-        write_arg_list_cont(&mut y, 0, "Postfix", WEBSHELL_EXTENSIONS);
-        write_arg_list_cont(&mut y, 1, "Mask", &["2"]);
-        write_sigkill_if(&mut y, enforce);
+        write_webshell_selector(&mut y, &binaries, None, &dir_refs, enforce);
+        write_webshell_selector(&mut y, &unpriv, Some("CAP_SYS_ADMIN"), &dir_refs, enforce);
     }
 
-    // 7. Optional outbound reverse-shell / C2 egress guard (non-loopback TCP connect)
+    // 7. Optional outbound reverse-shell / C2 egress guard (non-loopback TCP connect).
     if opts.deny_egress {
         y.push_str(
             "    - call: \"tcp_connect\"\n      syscall: false\n      args:\n        - index: 0\n          type: \"sock\"\n      selectors:\n",
         );
-        write_selector_binaries(&mut y, &binaries);
-        write_arg_list(&mut y, 0, "NotDAddr", &["127.0.0.0/8", "::1/128"]);
-        write_sigkill_if(&mut y, enforce);
+        let loopbacks = &["127.0.0.0/8", "::1/128"];
+        write_arg_selector(&mut y, &binaries, None, 0, "NotDAddr", loopbacks, enforce);
+        write_arg_selector(&mut y, &unpriv, Some("CAP_SYS_ADMIN"), 0, "NotDAddr", loopbacks, enforce);
     }
 
     Ok(y)
@@ -184,9 +169,7 @@ pub fn emit_anti_rce_policy(
 ) -> Result<String, CliError> {
     let yaml = render_anti_rce_policy(opts)?;
     if let Some(path) = output {
-        if let Ok(meta) = fs::symlink_metadata(path)
-            && meta.file_type().is_symlink()
-        {
+        if let Ok(meta) = fs::symlink_metadata(path) && meta.file_type().is_symlink() {
             return Err(CliError::Config(format!(
                 "refusing to write policy through symlink `{}`",
                 path.display()
@@ -196,9 +179,7 @@ pub fn emit_anti_rce_policy(
             fs::create_dir_all(parent).map_err(|err| CliError::io(parent, err))?;
         }
         let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
+            .write(true).create(true).truncate(true)
             .open(path)
             .map_err(|err| CliError::io(path, err))?;
         file.write_all(yaml.as_bytes())
@@ -208,14 +189,17 @@ pub fn emit_anti_rce_policy(
     Ok(yaml)
 }
 
-fn resolve_binaries(custom: &[String]) -> Result<Vec<String>, CliError> {
+fn resolve_binaries(custom: &[String], use_defaults_if_empty: bool) -> Result<Vec<String>, CliError> {
     if custom.is_empty() {
-        return Ok(DEFAULT_BACKEND_BINARIES.iter().map(|s| (*s).to_owned()).collect());
+        return Ok(if use_defaults_if_empty {
+            DEFAULT_BACKEND_BINARIES.iter().map(|s| (*s).to_owned()).collect()
+        } else {
+            Vec::new()
+        });
     }
     let mut out = Vec::with_capacity(custom.len());
     for raw in custom {
-        let p = validate_abs_path(raw, "backend_binary")?;
-        out.push(p.to_owned());
+        out.push(validate_abs_path(raw, "backend_binary")?.to_owned());
     }
     Ok(out)
 }
@@ -247,11 +231,37 @@ fn validate_abs_path<'a>(raw: &'a str, field: &str) -> Result<&'a str, CliError>
     Ok(p)
 }
 
+fn write_bprm_selectors(y: &mut String, bins: &[String], cap: Option<&str>, enforce: bool) {
+    if bins.is_empty() { return; }
+    write_arg_selector(y, bins, cap, 0, "Postfix", RCE_CHILD_POSTFIXES, enforce);
+    write_arg_selector(y, bins, cap, 0, "Prefix", WRITABLE_EXEC_PREFIXES, enforce);
+}
+
+fn write_arg_selector(
+    y: &mut String, bins: &[String], cap: Option<&str>, idx: u32, op: &str, vals: &[&str], enforce: bool,
+) {
+    if bins.is_empty() { return; }
+    write_selector_binaries(y, bins);
+    if let Some(c) = cap { write_not_in_capability(y, c); }
+    write_arg_list(y, idx, op, vals);
+    write_sigkill_if(y, enforce);
+}
+
+fn write_webshell_selector(
+    y: &mut String, bins: &[String], cap: Option<&str>, dirs: &[&str], enforce: bool,
+) {
+    if bins.is_empty() { return; }
+    write_selector_binaries(y, bins);
+    if let Some(c) = cap { write_not_in_capability(y, c); }
+    write_arg_list(y, 0, "Prefix", dirs);
+    write_arg_list_cont(y, 0, "Postfix", WEBSHELL_EXTENSIONS);
+    write_arg_list_cont(y, 1, "Mask", &["2"]);
+    write_sigkill_if(y, enforce);
+}
+
 fn write_selector_binaries(out: &mut String, binaries: &[String]) {
     out.push_str("        - matchBinaries:\n            - operator: \"In\"\n              values:\n");
-    for bin in binaries {
-        let _ = writeln!(out, "                - \"{bin}\"");
-    }
+    for bin in binaries { let _ = writeln!(out, "                - \"{bin}\""); }
 }
 
 fn write_arg_list(out: &mut String, index: u32, op: &str, values: &[&str]) {
@@ -260,13 +270,8 @@ fn write_arg_list(out: &mut String, index: u32, op: &str, values: &[&str]) {
 }
 
 fn write_arg_list_cont(out: &mut String, index: u32, op: &str, values: &[&str]) {
-    let _ = writeln!(
-        out,
-        "            - index: {index}\n              operator: \"{op}\"\n              values:"
-    );
-    for val in values {
-        let _ = writeln!(out, "                - \"{val}\"");
-    }
+    let _ = writeln!(out, "            - index: {index}\n              operator: \"{op}\"\n              values:");
+    for val in values { let _ = writeln!(out, "                - \"{val}\""); }
 }
 
 fn write_not_in_capability(out: &mut String, cap: &str) {
@@ -277,7 +282,5 @@ fn write_not_in_capability(out: &mut String, cap: &str) {
 }
 
 fn write_sigkill_if(out: &mut String, enforce: bool) {
-    if enforce {
-        out.push_str("          matchActions:\n            - action: Sigkill\n");
-    }
+    if enforce { out.push_str("          matchActions:\n            - action: Sigkill\n"); }
 }

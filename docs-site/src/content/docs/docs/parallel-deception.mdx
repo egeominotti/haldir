@@ -12,7 +12,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 ## Zero-Fingerprint Stealth Architecture
 
-Automated honeypot detectors (such as HoneypotBuster, Shodan fingerprint probes, and AI agent pre-flight checks) look for static custom headers, fixed trap URLs, repeated tokens, and accept-all SSH logins. Haldir `v0.2.19` eliminates cross-deployment wire tells across every HTTP and SSH surface.
+Automated honeypot detectors (such as HoneypotBuster, Shodan fingerprint probes, and AI agent pre-flight checks) look for static custom headers, fixed trap URLs, repeated tokens, and accept-all SSH logins. Haldir `v0.2.21` eliminates cross-deployment wire tells across every HTTP and SSH surface.
 
 | Surface | Zero-Fingerprint Mechanism | Config / Code Guarantee |
 | --- | --- | --- |
@@ -74,7 +74,7 @@ Ship **`deploy/tetragon/haldir-kernel-deception.yaml`** alongside `haldir-tetrag
 
 - **`security_file_open` hooks:** detects reads of `/etc/haldir-canary/`, `/srv/haldir-canary/`, `/etc/shadow`, `/root/.ssh/`, and planted credential filenames (`.env.production.bak`, `database.yml`, `id_ed25519_prod*`).
 - **`security_bprm_check` hooks:** detects post-exploitation recon and pivot binary execution (`/nmap`, `/masscan`, `/nc`, `/ncat`, `/socat`, `/hydra`, `/redis-cli`, `/psql`, `/mysql`).
-- Passive by default (emits kernel forensic telemetry with `(binary, pid, uid)` into Haldir's correlator); pair with `haldir tetragon emit-rce-policy --mode enforce` (or `deploy/tetragon/haldir-anti-rce-privesc.yaml`) to stop 0-day RCE shell/dropper spawns, `/tmp`/`/dev/shm`/`/memfd:` execution, fileless `memfd_create`, `ptrace`, `setuid(0)` escalation, and webshell drops directly in the kernel with `SIGKILL` (`0%` FP on PHP-FPM/Node/Python/Java/Go/Ruby backends).
+- Passive by default (emits kernel forensic telemetry with `(binary, pid, uid)` into Haldir's correlator); pair with `haldir tetragon emit-rce-policy --mode enforce --auto-detect` (or `deploy/tetragon/haldir-anti-rce-privesc.yaml`) to stop 0-day RCE shell/dropper spawns, `/tmp`/`/dev/shm`/`/memfd:` execution, fileless `sys_execve`/`sys_execveat` (`/proc/self/fd/`, `/dev/fd/`), OpenJDK `jspawnhelper` escapes, `ptrace`, `setuid(0)` escalation, and webshell drops directly in the kernel with `SIGKILL` (`0%` FP across PHP-FPM 8.4, Node.js V8, Python Gunicorn/Uvicorn with `CAP_SYS_ADMIN NotIn`, Nginx, Caddy, Apache2, Java OpenJDK 21, and Ruby 3.3).
 
 ### 5. Opt-In Network Deception Services (`[decoy_services]`)
 

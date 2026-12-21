@@ -2,6 +2,16 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Verified `v0.2.20`–`v0.2.21` Universal Stack Zero-Touch Setup, OpenJDK `jspawnhelper` Fix & 2-Command PQ Mesh
+
+- **Tetragon Universal Stack `--auto-detect` + OpenJDK `jspawnhelper` & Fileless `memfd` Hard-Kill (`tetragon_detect.rs`, `tetragon_policy.rs`)**:
+  - Closed Linux 6.1/6.12 fileless `memfd` bypass (`sys_execve` `/proc/`+`/dev/fd/` + `sys_execveat` `CAP_SYS_ADMIN NotIn`, verified 17/17 single-node Proxmox KVM E2E).
+  - Closed OpenJDK 13–25 `ProcessBuilder` / `Runtime.exec` bypass uncovered in 8-backend Proxmox soak `P06` via `expand_java_spawn_helpers` (auto-pairing `<jvm_home>/lib/jspawnhelper` alongside every `.../bin/java` entry) and added `--auto-detect` scanning live `/proc/*/exe` + symlinks while gating shared Python web workers (`gunicorn`/`uvicorn`/`django`/`fastapi`) with `CAP_SYS_ADMIN NotIn` for `0%` FP on root OS daemons.
+- **Zero-Touch Universal Stack Installer (`stack_detect.rs`, `init.rs`, `scripts/install.sh`, `deploy/proxies/apache2.conf`)**:
+  - Added `haldir init --auto` and `install.sh --systemd --auto` auto-detecting all 7 reverse proxies (**Nginx, Caddy, Apache2/httpd, Traefik, Envoy, HAProxy, K8s**) and major backend stacks (**WordPress, Laravel, PHP, Node.js, Next.js, Python, Java, Ruby, Go, .NET**), generating production-hardened `haldir.toml` (`forward_auth`, `waf.mode = "tarpit"`, `script_probe_threshold = 6`, `response_dlp_enabled = true`, `nat_safe_inline_blocking = true`, `ipv6_prefix_ban_len = 64`, `exploit_traps = true`) without mutating live proxy configs.
+- **2-Command Offline-CA Post-Quantum Mesh (`peer_bundle.rs`, `peer_apply.rs`, `secrets.rs`, `install.sh --peer-bundle`)**:
+  - Added `haldir peer pack` (mode-`0600` JSON bundle or `haldir-mesh-v1:...` token, strictly excluding `peer-ca.key`), `haldir peer apply` (atomic validated TOML update, `0600` keys, isolated `table inet haldir_peer_stealth` nftables, optional systemd `30-peer.conf`), and `<data_dir>/haldir-peer.key` fallback in `load_secrets_for_config`.
+
 ## Verified `v0.2.19` Self-Contained PQ-TLS 1.3 & mTLS Peer Federation (Zero VPN / Zero Tailscale)
 
 - **Native PQ-TLS 1.3 + Optional Mandatory mTLS (`haldir-core`, `haldir-enforce`, `haldir-http`, `haldir-cli`)**:

@@ -214,5 +214,16 @@
       "cargo test -p haldir-cli --test peer_federation_e2e --test anti_0day_rce_real --locked"
     ],
     "passes": true
+  },
+  {
+    "id": "universal-stack-zero-touch-mesh-021",
+    "category": "universal-setup-tetragon-mesh",
+    "description": "Zero-touch 1-command universal stack installation (haldir init --auto, stack_detect.rs, install.sh --systemd --auto, 7th proxy deploy/proxies/apache2.conf), universal Tetragon --auto-detect (/proc/*/exe + symlink resolution + OpenJDK <jvm>/lib/jspawnhelper bypass fix + unprivileged Python CAP_SYS_ADMIN NotIn + fileless sys_execve/sys_execveat hard-kill), and 2-command offline-CA PQ mesh enrollment (haldir peer pack / haldir peer apply, install.sh --peer-bundle, <data_dir>/haldir-peer.key auto-load).",
+    "verification": [
+      "./scripts/verify-all.sh",
+      "cargo test -p haldir-cli --test universal_setup_e2e --test anti_0day_rce_real --test peer_federation_e2e --locked",
+      "HALDIR_TEST_SKIP_SOURCE=1 bash scripts/test-install.sh"
+    ],
+    "passes": true
   }
 ]

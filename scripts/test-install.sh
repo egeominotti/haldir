@@ -316,7 +316,7 @@ fi
 pass "systemd existing-key safety guard and POSIX glibc loader check"
 
 # 10. --profile & --libc validation, --help completeness, and updated Next steps.
-for flag in '--profile' '--libc' '--proxy' '--print-proxy' '--proxy-out' '--offline-dir' '--rollback' '--doctor' '--json' 'HALDIR_PROFILE' 'HALDIR_LIBC' 'HALDIR_PROXY' 'HALDIR_OFFLINE_DIR'; do
+for flag in '--auto' '--peer-bundle' '--profile' '--libc' '--proxy' '--print-proxy' '--proxy-out' '--offline-dir' '--rollback' '--doctor' '--json' 'HALDIR_PROFILE' 'HALDIR_LIBC' 'HALDIR_PROXY' 'HALDIR_OFFLINE_DIR'; do
     printf '%s\n' "${help_out}" | grep -qF -- "${flag}" || fail "--help missing '${flag}'"
 done
 if [[ "$(uname -s)" == "Linux" ]]; then
@@ -720,9 +720,15 @@ if printf '%s\n' "${k8s_snip}" | grep -qF '$http_x_haldir_action'; then
     fail "--print-proxy k8s must NEVER reference client-spoofable \$http_x_haldir_action"
 fi
 
+apache_snip="$("${INSTALL_SH}" --print-proxy apache)"
+for token in 'ProxyPreserveHost On' 'RequestHeader unset Connection' 'RequestHeader unset X-JA4' 'RequestHeader set X-Haldir-Client-IP' 'http://127.0.0.1:8080/' 'flushpackets=on'; do
+    printf '%s\n' "${apache_snip}" | grep -qF -- "${token}" || fail "--print-proxy apache missing '${token}'"
+done
+
 for pair in \
     "nginx:nginx.conf" \
     "caddy:Caddyfile" \
+    "apache:apache2.conf" \
     "traefik:traefik.yml" \
     "envoy:envoy.yaml" \
     "haproxy:haproxy.cfg" \
@@ -747,13 +753,13 @@ done
 if "${INSTALL_SH}" --dry-run --proxy bogus --version 0.1.0 >/dev/null 2>&1; then
     fail "expected --proxy bogus to fail"
 fi
-pass "--print-proxy verified for all 6 proxies (nginx/caddy/traefik/envoy/haproxy/k8s) and rejected bogus values"
+pass "--print-proxy verified for all 7 proxies (nginx/caddy/apache/traefik/envoy/haproxy/k8s) and rejected bogus values"
 
 # 14d. --proxy all --proxy-out <tmpdir> (dry-run + offline), single/none, and detect_proxy().
 PROXY_ALL_DIR="${TMP_ROOT}/proxy-all-dry"
 proxy_all_out="$("${INSTALL_SH}" --dry-run --proxy all --proxy-out "${PROXY_ALL_DIR}" --version 0.1.0)"
-printf '%s\n' "${proxy_all_out}" | grep -qF "6 snippets" || fail "--proxy all --proxy-out missing '6 snippets' step"
-for pname in nginx caddy traefik envoy haproxy k8s; do
+printf '%s\n' "${proxy_all_out}" | grep -qF "7 snippets" || fail "--proxy all --proxy-out missing '7 snippets' step"
+for pname in nginx caddy apache traefik envoy haproxy k8s; do
     pfile="${PROXY_ALL_DIR}/${pname}.conf"
     [[ -s "${pfile}" ]] || fail "missing or empty proxy snippet '${pfile}'"
     expected_file="${TMP_ROOT}/expected-${pname}.conf"
@@ -765,7 +771,7 @@ PROXY_OFFLINE_OUT="${TMP_ROOT}/proxy-all-offline"
 HALDIR_DOWNLOAD_BASE="https://invalid.invalid" \
     "${INSTALL_SH}" --offline-dir "${OFFLINE_GOOD}" --proxy all --proxy-out "${PROXY_OFFLINE_OUT}" \
     --no-modify-path --bin-dir "${TMP_ROOT}/proxy-offline-bin" >/dev/null
-for pname in nginx caddy traefik envoy haproxy k8s; do
+for pname in nginx caddy apache traefik envoy haproxy k8s; do
     [[ -s "${PROXY_OFFLINE_OUT}/${pname}.conf" ]] || fail "offline --proxy all missing '${pname}.conf'"
 done
 
@@ -778,7 +784,7 @@ PROXY_NONE_DIR="${TMP_ROOT}/proxy-none"
 "${INSTALL_SH}" --dry-run --proxy none --proxy-out "${PROXY_NONE_DIR}" --version 0.1.0 >/dev/null
 [[ ! -e "${PROXY_NONE_DIR}/nginx.conf" ]] || fail "--proxy none --proxy-out unexpectedly wrote nginx.conf"
 
-for pair in "nginx:nginx" "caddy:caddy" "traefik:traefik" "haproxy:haproxy" "envoy:envoy" "kubectl:k8s"; do
+for pair in "nginx:nginx" "caddy:caddy" "apache2:apache" "httpd:apache" "traefik:traefik" "haproxy:haproxy" "envoy:envoy" "kubectl:k8s"; do
     cmd_name="${pair%%:*}"
     exp_proxy="${pair##*:}"
     stub_dir="${TMP_ROOT}/stub-${cmd_name}"

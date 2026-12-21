@@ -19,7 +19,7 @@ The single `haldir` binary handles initialization, daemon execution, validation,
 
 | Command | Flags & Defaults | Purpose |
 | --- | --- | --- |
-| `haldir init` | `--output haldir.toml`, `--data-dir ./haldir-data`, `--profile default\|wordpress\|api\|mcp\|k8s`, `--force` | Generate mode-`0600` keys, starter TOML, and SQLite WAL DB |
+| `haldir init` | `--output haldir.toml`, `--data-dir ./haldir-data`, `--profile default\|wordpress\|api\|mcp\|k8s`, `--auto`, `--force` | Generate mode-`0600` keys, starter TOML (or production-hardened auto-discovered config with `--auto`), and SQLite WAL DB |
 | `haldir run` | `--config <path>`, `--quiet` | Start the Haldir HTTP/SSH/enforcement daemon |
 | `haldir validate-config` | `--config <path>` | Parse and validate TOML without binding sockets |
 | `haldir canary generate` | `--kind route\|aws-key\|bearer\|api-key\|mcp-tool\|semantic\|ssh-pubkey`, `--config <path>`, `--pubkey SHA256:<fingerprint>` (required with `--kind ssh-pubkey`, rejected otherwise) | Mint and persist a canary artifact in SQLite |
@@ -32,9 +32,11 @@ The single `haldir` binary handles initialization, daemon execution, validation,
 | `haldir bans dead-letters` | `--config <path>`, `--limit 50`, `--json` | Inspect outbox rows that exhausted retries and entered `dead_letter` |
 | `haldir bans requeue-dead-letters` | `--config <path>` | Requeue all `dead_letter` outbox rows back to `pending` for immediate retry |
 | `haldir check` | `--config <path>`, `--method GET`, `--uri <uri>`, `--header "K: V"`, `--body <str>`, `--response-body <str>`, `--ip <ip>`, `--json` | Offline dry-run tester for allowlist, canonicalizer, canaries, exploit traps, Zero-Rule WAF, and inline Response DLP |
-| `haldir tetragon emit-rce-policy` | `--mode detect\|enforce`, `--backend-binary <path>`, `--app-dir <path>`, `--deny-egress`, `--output <path>` | Generate backend-agnostic Cilium Tetragon `v1alpha1` anti-0-day RCE/fileless/privesc `TracingPolicy` YAML |
+| `haldir tetragon emit-rce-policy` | `--mode detect\|enforce`, `--auto-detect`, `--backend-binary <path>`, `--app-dir <path>`, `--deny-egress`, `--output <path>` | Generate backend-agnostic Cilium Tetragon `v1alpha1` anti-0-day RCE/fileless/privesc `TracingPolicy` YAML (`--auto-detect` scans `/proc/*/exe` + symlinks, auto-pairs OpenJDK `jspawnhelper`, and isolates Python workers with `CAP_SYS_ADMIN NotIn`) |
 | `haldir peer init-tls` | `--out-dir <dir>`, `--node <name>=<ip\|dns>[,...]`, `--days 3650`, `--with-secret`, `--force`, `--json` | Bootstrap a self-contained Ed25519 Mesh CA, per-node PQ-TLS 1.3 / mTLS certificates, and mode-`0600` shared HMAC key |
 | `haldir peer issue-cert` | `--ca-cert <crt>`, `--ca-key <key>`, `--name <name>`, `--san <ip\|dns>`, `--out-dir <dir>`, `--days 3650`, `--force`, `--json` | Issue a new node certificate signed by an existing Mesh CA when adding or rotating mesh servers |
+| `haldir peer pack` | `--pki-dir <dir>`, `--node <name>`, `--listen-addr 0.0.0.0:9092`, `--peer-url <url>`, `--peer-cidr <cidr>`, `--peer-mldsa-pk <name>=<pk>`, `--output <file>` \| `--token` | Pack a per-node PQ-mTLS + `ML-DSA-65` enrollment bundle or `haldir-mesh-v1:` token (**never includes `peer-ca.key`** so the Mesh CA stays offline) |
+| `haldir peer apply` | `--bundle <file>` \| `--token <tok>`, `--config /etc/haldir/haldir.toml`, `--pki-dir <dir>`, `--nft-out <file>`, `--install-systemd-dropin` | Atomically install `0600` peer keys/certs, validate & update `haldir.toml`, and optionally write isolated `table inet haldir_peer_stealth` nftables & systemd drop-in |
 | `haldir sandbox` | `--ro <path>`, `--rw <path>`, `--exec-dir <path>`, `--strict`, `--dry-run`, `--json`, `-- <CMD> [ARGS...]` | Launch any backend process (`php-fpm`, `node`, `python`, `java`, `go`, `ruby`) inside pure-Rust Linux Landlock `ABI::V5` W^X + `NO_NEW_PRIVS` confinement |
 | `haldir update` | `--version latest`, `--check`, `--rollback`, `--offline-dir <dir>`, `--libc auto\|musl\|glibc`, `--restart-systemd`, `--dry-run`, `--force`, `--json` | Self-update from SHA-256 verified GitHub Releases with flat tar guard and atomic `.prev` rollback |
 | `haldir doctor` | `--config <path>`, `--json` | Preflight diagnostics: config (incl. `peers=`), non-root service user config/TLS permissions (`svc_perms`), wildcard `peer_listen_addr` warning (`peer_bind`), TLS PEM readability, `0600`/symlink key & DB audit, Landlock LSM & BPF kernel check, and live daemon probe |
@@ -90,8 +92,8 @@ haldir check --config /etc/haldir/haldir.toml --method POST --uri "/api/login" \
 haldir check --config /etc/haldir/haldir.toml --uri "/download" \
   --response-body "root:x:0:0:root:/root:/bin/bash"
 
-# Emit Cilium Tetragon anti-0-day RCE/privesc TracingPolicy & confine backend with Landlock W^X
-haldir tetragon emit-rce-policy --mode detect --output /etc/tetragon/tetragon.tp.d/60-haldir-anti-rce.yaml
+# Emit Cilium Tetragon anti-0-day RCE/privesc TracingPolicy (auto-detects live runtimes + symlinks + OpenJDK jspawnhelper)
+haldir tetragon emit-rce-policy --mode detect --auto-detect --output /etc/tetragon/tetragon.tp.d/60-haldir-anti-rce.yaml
 haldir sandbox --ro /var/www/html --rw /var/www/html/wp-content/uploads --rw /tmp -- /usr/sbin/php-fpm8.4 -F
 
 # Test configured Slack, Discord, or OCSF alert sink (supports *_env and alert_auth_header_env)
@@ -218,7 +220,8 @@ Haldir takes no key or token as a TOML literal; load secrets via `*_env`, `{VAR}
 | Secret | Resolution Order |
 | --- | --- |
 | Canary node key | `canary.secret_env` (`HALDIR_CANARY_SECRET`) → `{VAR}_FILE` → `<data_dir>/haldir-node.key` (mode `0600`) |
-| Ingest, peer sync & webhook HMAC | `*_env` (`HALDIR_INGEST_SECRET`, `HALDIR_PEER_SECRET`, `HALDIR_WEBHOOK_SECRET`, sink tokens) → `{VAR}_FILE` |
+| Peer sync HMAC key | `enforce.peer_secret_env` (`HALDIR_PEER_SECRET`) → `{VAR}_FILE` → `<data_dir>/haldir-peer.key` (mode `0600`) |
+| Ingest & webhook HMAC | `*_env` (`HALDIR_INGEST_SECRET`, `HALDIR_WEBHOOK_SECRET`, sink tokens) → `{VAR}_FILE` |
 | `ML-DSA-65` webhook & peer-sync keypair | `HALDIR_ML_DSA_PK_FILE` + `HALDIR_ML_DSA_SK_FILE` → `<data_dir>/haldir-mldsa65.pk` (mode `0644`) and `haldir-mldsa65.sk` (mode `0600`) |
 | LLM API keys | Direct environment variables named by `llm.tier1_api_key_env` / `llm.tier2_api_key_env` |
 

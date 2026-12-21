@@ -23,16 +23,17 @@ curl -fsSLO https://github.com/egeominotti/haldir/releases/latest/download/insta
 sh install.sh && PATH="$HOME/.haldir/bin:$PATH" haldir top --demo   # without root the binary lands in ~/.haldir/bin
 ```
 
-**Production in 10 seconds** (hardened `systemd` + auto-detects WordPress/K8s & Nginx/Caddy/Traefik):
+**Production in 10 seconds** (hardened `systemd` + zero-touch auto-detect across **7 proxies** & **every major backend stack**):
 
 ```bash
-sudo sh install.sh --systemd --profile auto
+sudo sh install.sh --systemd --auto
 ```
 
 **Other deployment modes:**
 
 ```bash
-sh install.sh --print-proxy nginx                                # nginx|caddy|traefik|envoy|haproxy|k8s
+sh install.sh --print-proxy nginx                                # nginx|caddy|apache|traefik|envoy|haproxy|k8s
+sudo sh install.sh --systemd --auto --peer-bundle ./node.json    # 1-command install + PQ-mTLS mesh enrollment
 sudo sh install.sh --offline-dir ./bundle --systemd --json       # air-gapped + Ansible/Terraform JSON
 sh install.sh --doctor                                           # verify binary, config, 0600 keys, XDP
 sudo sh install.sh --rollback --systemd                          # atomic rollback to previous binary
@@ -50,7 +51,8 @@ haldir update                    # self-update via verified SHA-256 release (`--
 haldir reload                    # validate haldir.toml and trigger zero-downtime SIGHUP reload (TLS + all subsystems)
 haldir bans list                 # live RAM bans (`haldir bans ban-cidr`, `haldir unban <ip|cidr>`, `haldir check --response-body`)
 haldir peer init-tls             # bootstrap self-contained Ed25519 PQ-TLS 1.3 / mTLS mesh CA + node certs (no Tailscale/VPN required)
-haldir tetragon emit-rce-policy  # generate backend-agnostic Cilium Tetragon anti-0-day RCE/privesc TracingPolicy (`--mode detect|enforce`)
+haldir peer pack / apply         # 2-command offline-CA PQ-mTLS + ML-DSA-65 mesh enrollment (`--bundle` or `haldir-mesh-v1:` token)
+haldir tetragon emit-rce-policy --auto-detect  # universal kernel anti-0-day RCE policy (resolves symlinks + OpenJDK jspawnhelper)
 haldir sandbox -- php-fpm        # confine any backend runtime with pure-Rust Linux Landlock ABI::V5 W^X + NO_NEW_PRIVS
 haldir canary plant --dir /etc/haldir-canary --tetragon-out /etc/tetragon/tetragon.tp.d/haldir.yaml
 haldir emit-bait --format nginx  # zero-fingerprint bait for 13 stacks (html|nginx|caddy|wordpress|express|...)
