@@ -172,6 +172,56 @@ fn test_validate_sentinel_verdict_rejects_allowlisted_v4_v6_and_mapped() {
 }
 
 #[test]
+fn test_validate_sentinel_verdict_ipv6_cidr_overlap_falls_back_to_tarpit_ip() {
+    let mut cfg = tarpit_policy();
+    cfg.allowlist_cidrs = vec![IpNet::V6(
+        Ipv6Net::new(Ipv6Addr::new(0x2001, 0x0db8, 0xcafe, 0x0001, 0, 0, 0, 1), 128)
+            .expect("v6 /128 allowlist"),
+    )];
+    let now_ms = 2_000_000;
+
+    // Attacker in the same /64 as the allowlisted /128 host must NOT widen to TarpitCidr.
+    let neighbor_v6 = Ipv6Addr::new(0x2001, 0x0db8, 0xcafe, 0x0001, 0, 0, 0, 0x99);
+    let mut neighbor = base_verdict(now_ms, v6_bytes(neighbor_v6));
+    neighbor.target_scope = TargetScope::IpOrPrefix;
+    match validate_sentinel_verdict(&neighbor, &cfg, now_ms) {
+        SentinelVerdictDecision::EnforceTarpit { action, .. } => {
+            assert_eq!(
+                action,
+                EnforcementAction::TarpitIp {
+                    actor: ActorKey::Ip(IpAddr::V6(neighbor_v6)),
+                    ttl_secs: cfg.sentinel.tarpit_ttl_secs,
+                }
+            );
+            assert!(haldir_core::is_peer_sync_action_permitted(&action, &cfg.allowlist_cidrs));
+        }
+        other => panic!("expected TarpitIp fallback on allowlist /128 overlap, got {other:?}"),
+    }
+
+    // Non-overlapping IPv6 /64 still emits TarpitCidr.
+    let other_v6 = Ipv6Addr::new(0x2001, 0x0db8, 0xcafe, 0x0002, 0, 0, 0, 0x99);
+    let mut other = base_verdict(now_ms, v6_bytes(other_v6));
+    other.target_scope = TargetScope::IpOrPrefix;
+    let expected_cidr = IpNet::V6(
+        Ipv6Net::new(Ipv6Addr::new(0x2001, 0x0db8, 0xcafe, 0x0002, 0, 0, 0, 0), 64)
+            .expect("v6 /64"),
+    );
+    match validate_sentinel_verdict(&other, &cfg, now_ms) {
+        SentinelVerdictDecision::EnforceTarpit { action, .. } => {
+            assert_eq!(
+                action,
+                EnforcementAction::TarpitCidr {
+                    cidr: expected_cidr,
+                    ttl_secs: cfg.sentinel.tarpit_ttl_secs,
+                }
+            );
+            assert!(haldir_core::is_peer_sync_action_permitted(&action, &cfg.allowlist_cidrs));
+        }
+        other => panic!("expected TarpitCidr for non-overlapping IPv6, got {other:?}"),
+    }
+}
+
+#[test]
 fn test_validate_sentinel_verdict_rejects_skew_and_short_windows() {
     let cfg = tarpit_policy();
     let now_ms = 1_000_000;

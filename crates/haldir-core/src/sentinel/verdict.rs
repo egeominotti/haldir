@@ -40,29 +40,108 @@ pub enum SentinelVerdictDecision {
     },
 }
 
+/// Non-allocating, non-formatting core decision produced by [`evaluate_sentinel_verdict_core`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VerdictCoreDecision {
+    Reject(&'static str),
+    AuditOnly {
+        actor: ActorKey,
+        predicted_class: SentinelClass,
+        trigger: VerdictTrigger,
+        confidence_q16: u16,
+        anomaly_mse_q16: u32,
+    },
+    EnforceTarpit {
+        action: EnforcementAction,
+        actor: ActorKey,
+        predicted_class: SentinelClass,
+        trigger: VerdictTrigger,
+        confidence_q16: u16,
+        anomaly_mse_q16: u32,
+        ttl_secs: u64,
+    },
+}
+
 /// Validates a MAC-verified [`SentinelVerdictFrame`] against Haldir policy invariants.
 ///
 /// Guarantees:
 /// - Rejects stale/future verdicts (`|now_ms - ts_ms| > 30_000`).
 /// - Rejects allowlisted IPv4, IPv6, and `::ffff:` IPv4-mapped IPv6 targets unconditionally.
+/// - Never widens an IPv6 `TarpitCidr` across any allowlisted CIDR (falls back to `TarpitIp`).
 /// - Never emits `DropIp` or `DropCidr` (only `AuditOnly`, `TarpitIp`, or IPv6 `TarpitCidr`).
 pub fn validate_sentinel_verdict(
     frame: &SentinelVerdictFrame,
     policy: &HaldirConfig,
     now_ms: u64,
 ) -> SentinelVerdictDecision {
+    match evaluate_sentinel_verdict_core(frame, policy, now_ms) {
+        VerdictCoreDecision::Reject(reason) => SentinelVerdictDecision::Reject(reason),
+        VerdictCoreDecision::AuditOnly {
+            actor,
+            predicted_class,
+            trigger,
+            confidence_q16,
+            anomaly_mse_q16,
+        } => SentinelVerdictDecision::AuditOnly {
+            actor,
+            predicted_class,
+            trigger,
+            confidence_q16,
+            anomaly_mse_q16,
+            reason: format_verdict_reason(predicted_class, confidence_q16, anomaly_mse_q16),
+        },
+        VerdictCoreDecision::EnforceTarpit {
+            action,
+            actor,
+            predicted_class,
+            trigger,
+            confidence_q16,
+            anomaly_mse_q16,
+            ttl_secs,
+        } => SentinelVerdictDecision::EnforceTarpit {
+            action,
+            actor,
+            predicted_class,
+            trigger,
+            confidence_q16,
+            anomaly_mse_q16,
+            ttl_secs,
+            reason: format_verdict_reason(predicted_class, confidence_q16, anomaly_mse_q16),
+        },
+    }
+}
+
+fn format_verdict_reason(
+    predicted_class: SentinelClass,
+    confidence_q16: u16,
+    anomaly_mse_q16: u32,
+) -> String {
+    let confidence = f64::from(confidence_q16) / CONFIDENCE_Q16_DENOM;
+    let anomaly_mse = f64::from(anomaly_mse_q16) / ANOMALY_MSE_Q16_DENOM;
+    format!(
+        "edge_sentinel:{}:conf={confidence:.3}:anom={anomaly_mse:.4}",
+        predicted_class.as_str()
+    )
+}
+
+/// Pure, allocation-free, formatting-free core verdict evaluator verified directly by Kani.
+pub(crate) fn evaluate_sentinel_verdict_core(
+    frame: &SentinelVerdictFrame,
+    policy: &HaldirConfig,
+    now_ms: u64,
+) -> VerdictCoreDecision {
     if now_ms.abs_diff(frame.ts_ms) > MAX_VERDICT_SKEW_MS {
-        return SentinelVerdictDecision::Reject("stale_timestamp");
+        return VerdictCoreDecision::Reject("stale_timestamp");
     }
 
     let ip = canonical_ip(IpAddr::V6(Ipv6Addr::from(frame.actor_ip)));
     if policy.is_allowlisted(ip) {
-        return SentinelVerdictDecision::Reject("allowlisted");
+        return VerdictCoreDecision::Reject("allowlisted");
     }
 
     let cfg = &policy.sentinel;
     if frame.window_events < cfg.min_window_events {
-        return SentinelVerdictDecision::Reject("window_too_small");
+        return VerdictCoreDecision::Reject("window_too_small");
     }
 
     if !cfg.shadow_threshold.is_finite()
@@ -71,7 +150,7 @@ pub fn validate_sentinel_verdict(
         || cfg.anomaly_mse_threshold < 0.0
         || cfg.shadow_threshold > cfg.tarpit_threshold
     {
-        return SentinelVerdictDecision::Reject("invalid_policy");
+        return VerdictCoreDecision::Reject("invalid_policy");
     }
 
     let confidence = f64::from(frame.confidence_q16) / CONFIDENCE_Q16_DENOM;
@@ -83,28 +162,28 @@ pub fn validate_sentinel_verdict(
     let should_enforce = match frame.trigger_kind {
         VerdictTrigger::Classifier => {
             if frame.predicted_class == SentinelClass::Benign {
-                return SentinelVerdictDecision::Reject("benign_class");
+                return VerdictCoreDecision::Reject("benign_class");
             }
             if confidence < cfg.shadow_threshold {
-                return SentinelVerdictDecision::Reject("below_shadow_threshold");
+                return VerdictCoreDecision::Reject("below_shadow_threshold");
             }
             enforce_allowed && confidence >= cfg.tarpit_threshold
         }
         VerdictTrigger::AnomalyOnly => {
             if !anomaly_ok {
-                return SentinelVerdictDecision::Reject("below_anomaly_threshold");
+                return VerdictCoreDecision::Reject("below_anomaly_threshold");
             }
             enforce_allowed && cfg.anomaly_enforce
         }
         VerdictTrigger::Both => {
             if frame.predicted_class == SentinelClass::Benign {
-                return SentinelVerdictDecision::Reject("benign_class");
+                return VerdictCoreDecision::Reject("benign_class");
             }
             if confidence < cfg.shadow_threshold {
-                return SentinelVerdictDecision::Reject("below_shadow_threshold");
+                return VerdictCoreDecision::Reject("below_shadow_threshold");
             }
             if !anomaly_ok {
-                return SentinelVerdictDecision::Reject("below_anomaly_threshold");
+                return VerdictCoreDecision::Reject("below_anomaly_threshold");
             }
             enforce_allowed && (confidence >= cfg.tarpit_threshold || cfg.anomaly_enforce)
         }
@@ -140,8 +219,15 @@ pub fn validate_sentinel_verdict(
                 .ipv6_prefix_ban_len
                 .unwrap_or(DEFAULT_SENTINEL_IPV6_PREFIX_LEN);
             let action = match ipv6_prefix_cidr_for_ip(ip, Some(prefix_len)) {
-                Some(cidr) => EnforcementAction::TarpitCidr { cidr, ttl_secs },
-                None => EnforcementAction::TarpitIp {
+                Some(cidr)
+                    if !policy
+                        .allowlist_cidrs
+                        .iter()
+                        .any(|net| net.contains(&cidr) || cidr.contains(net)) =>
+                {
+                    EnforcementAction::TarpitCidr { cidr, ttl_secs }
+                }
+                _ => EnforcementAction::TarpitIp {
                     actor: actor.clone(),
                     ttl_secs,
                 },
@@ -150,13 +236,8 @@ pub fn validate_sentinel_verdict(
         }
     };
 
-    let reason = format!(
-        "edge_sentinel:{}:conf={confidence:.3}:anom={anomaly_mse:.4}",
-        frame.predicted_class.as_str()
-    );
-
     if should_enforce {
-        SentinelVerdictDecision::EnforceTarpit {
+        VerdictCoreDecision::EnforceTarpit {
             action,
             actor,
             predicted_class: frame.predicted_class,
@@ -164,16 +245,14 @@ pub fn validate_sentinel_verdict(
             confidence_q16: frame.confidence_q16,
             anomaly_mse_q16: frame.anomaly_mse_q16,
             ttl_secs,
-            reason,
         }
     } else {
-        SentinelVerdictDecision::AuditOnly {
+        VerdictCoreDecision::AuditOnly {
             actor,
             predicted_class: frame.predicted_class,
             trigger: frame.trigger_kind,
             confidence_q16: frame.confidence_q16,
             anomaly_mse_q16: frame.anomaly_mse_q16,
-            reason,
         }
     }
 }

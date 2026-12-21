@@ -10,9 +10,13 @@ use haldir_sentinel_proto::wire::{
 use crate::enforcement::EnforcementAction;
 use crate::policy::{BlockedAiSink, DeploymentMode, HaldirConfig, SentinelConfig, SentinelMode};
 
-use super::verdict::{SentinelVerdictDecision, validate_sentinel_verdict};
+use super::verdict::{VerdictCoreDecision, evaluate_sentinel_verdict_core};
 
-fn symbolic_sentinel_policy(allow_v4: Ipv4Net, allow_v6: Ipv6Net) -> HaldirConfig {
+fn symbolic_sentinel_policy(
+    allow_v4: Ipv4Net,
+    allow_v6: Ipv6Net,
+    allow_v6_host: Ipv6Net,
+) -> HaldirConfig {
     let mode = if kani::any::<bool>() {
         SentinelMode::Shadow
     } else {
@@ -26,7 +30,11 @@ fn symbolic_sentinel_policy(allow_v4: Ipv4Net, allow_v6: Ipv6Net) -> HaldirConfi
     HaldirConfig {
         mode: DeploymentMode::ForwardAuth,
         shadow_mode: kani::any::<bool>(),
-        allowlist_cidrs: vec![IpNet::V4(allow_v4), IpNet::V6(allow_v6)],
+        allowlist_cidrs: vec![
+            IpNet::V4(allow_v4),
+            IpNet::V6(allow_v6),
+            IpNet::V6(allow_v6_host),
+        ],
         trusted_proxies: Vec::new(),
         inline_decision_timeout_ms: 10,
         nat_safe_inline_blocking: kani::any::<bool>(),
@@ -196,10 +204,12 @@ fn symbolic_verdict(ts_ms: u64, actor_ip: [u8; 16]) -> SentinelVerdictFrame {
     }
 }
 
-/// 20th Kani CBMC proof:
-/// 1. `validate_sentinel_verdict` never emits `DropIp`/`DropCidr` for any frame or mode.
+/// 20th Kani CBMC proof (pure non-formatting core path, zero `flt2dec`/`String`):
+/// 1. `evaluate_sentinel_verdict_core` never emits `DropIp`/`DropCidr` for any frame or mode,
+///    and any emitted `TarpitCidr` never overlaps any CIDR in `policy.allowlist_cidrs`.
 /// 2. Allowlisted IPv4, IPv6, and `::ffff:` IPv4-mapped IPv6 targets are always rejected.
-/// 3. `SentinelEventFrame::decode` and `SentinelVerdictFrame::decode` never panic on
+/// 3. Narrower `/128` allowlist inside an attacker's `/64` falls back to `TarpitIp` (never `TarpitCidr`).
+/// 4. `SentinelEventFrame::decode` and `SentinelVerdictFrame::decode` never panic on
 ///    arbitrary fixed-size byte buffers.
 #[kani::proof]
 #[kani::unwind(26)]
@@ -211,18 +221,31 @@ fn verify_sentinel_verdict_allowlist_and_never_drop() {
     else {
         return;
     };
-    let policy = symbolic_sentinel_policy(allow_v4, allow_v6);
+    let Ok(allow_v6_host) =
+        Ipv6Net::new(Ipv6Addr::new(0x2001, 0x0db8, 0x1234, 0x5678, 0, 0, 0, 1), 128)
+    else {
+        return;
+    };
+    let policy = symbolic_sentinel_policy(allow_v4, allow_v6, allow_v6_host);
     let now_ms: u64 = kani::any();
 
-    // 1. Arbitrary verdict never yields DropIp/DropCidr (only Reject, AuditOnly, TarpitIp, or TarpitCidr).
+    // 1. Arbitrary verdict never yields DropIp/DropCidr, and TarpitCidr never overlaps allowlist_cidrs.
     let arbitrary = symbolic_verdict(kani::any(), kani::any());
-    if let SentinelVerdictDecision::EnforceTarpit { action, .. } =
-        validate_sentinel_verdict(&arbitrary, &policy, now_ms)
+    if let VerdictCoreDecision::EnforceTarpit { action, .. } =
+        evaluate_sentinel_verdict_core(&arbitrary, &policy, now_ms)
     {
-        assert!(matches!(
-            action,
-            EnforcementAction::TarpitIp { .. } | EnforcementAction::TarpitCidr { .. }
-        ));
+        match action {
+            EnforcementAction::TarpitIp { .. } => {}
+            EnforcementAction::TarpitCidr { cidr, .. } => {
+                assert!(
+                    !policy
+                        .allowlist_cidrs
+                        .iter()
+                        .any(|net| net.contains(&cidr) || cidr.contains(net))
+                );
+            }
+            _ => assert!(false),
+        }
     }
 
     // 2. Fresh verdicts targeting allowlisted IPv4/mapped-IPv6 or native IPv6 always return Reject("allowlisted").
@@ -232,8 +255,8 @@ fn verify_sentinel_verdict_allowlist_and_never_drop() {
     let mapped_v4 = Ipv4Addr::new(10, o1, o2, o3).to_ipv6_mapped().octets();
     let mapped_verdict = symbolic_verdict(now_ms, mapped_v4);
     assert_eq!(
-        validate_sentinel_verdict(&mapped_verdict, &policy, now_ms),
-        SentinelVerdictDecision::Reject("allowlisted")
+        evaluate_sentinel_verdict_core(&mapped_verdict, &policy, now_ms),
+        VerdictCoreDecision::Reject("allowlisted")
     );
 
     let v6_allow = Ipv6Addr::new(
@@ -249,11 +272,24 @@ fn verify_sentinel_verdict_allowlist_and_never_drop() {
     .octets();
     let v6_verdict = symbolic_verdict(now_ms, v6_allow);
     assert_eq!(
-        validate_sentinel_verdict(&v6_verdict, &policy, now_ms),
-        SentinelVerdictDecision::Reject("allowlisted")
+        evaluate_sentinel_verdict_core(&v6_verdict, &policy, now_ms),
+        VerdictCoreDecision::Reject("allowlisted")
     );
 
-    // 3. Fixed-size wire frame decoders never panic on arbitrary byte buffers.
+    // 3. Attacker sharing /64 with allowlisted /128 host falls back to TarpitIp (never TarpitCidr).
+    let neighbor_host: u16 = kani::any();
+    kani::assume(neighbor_host != 1);
+    let neighbor_v6 =
+        Ipv6Addr::new(0x2001, 0x0db8, 0x1234, 0x5678, 0, 0, 0, neighbor_host).octets();
+    let mut neighbor_verdict = symbolic_verdict(now_ms, neighbor_v6);
+    neighbor_verdict.target_scope = TargetScope::IpOrPrefix;
+    if let VerdictCoreDecision::EnforceTarpit { action, .. } =
+        evaluate_sentinel_verdict_core(&neighbor_verdict, &policy, now_ms)
+    {
+        assert!(matches!(action, EnforcementAction::TarpitIp { .. }));
+    }
+
+    // 4. Fixed-size wire frame decoders never panic on arbitrary byte buffers.
     let event_buf: [u8; EVENT_FRAME_LEN] = kani::any();
     let _ = SentinelEventFrame::decode(&event_buf);
 
