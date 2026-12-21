@@ -365,6 +365,7 @@ fn test_unix_server_handles_truncated_frame_and_reconnect_cleanly() {
         allow_uid: None,
         allow_gid: None,
         io_timeout: Duration::from_secs(2),
+        idle_timeout: Duration::from_secs(5),
         accept_poll_interval: Duration::from_millis(20),
     };
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -562,4 +563,100 @@ fn test_cli_fail_closed_and_sigterm_shutdown() {
     let exit = child.wait().expect("wait child");
     assert!(exit.success(), "sidecar must exit 0 on SIGTERM, got {exit:?}");
     assert!(!sock_path.exists(), "SIGTERM must remove socket file");
+}
+
+#[test]
+fn test_backward_clock_jump_does_not_extend_cooldown() {
+    let mut tracker = WindowTracker::new(6, 4, 49_152, 0);
+    let mut seq = Box::new([[0i16; EVENT_FEATURES]; WINDOW_LEN]);
+    let mut summary = [0.0f32; SUMMARY_FEATURES];
+    let mut out = [None, None];
+    let attack = InferenceOutput {
+        predicted_class: SentinelClass::StealthAiAgent,
+        confidence_q16: 65_535,
+        anomaly_mse_q16: 0,
+        probs: [0.0, 1.0, 0.0, 0.0],
+    };
+    let ip = ipv4_mapped(198, 51, 100, 88);
+    let fp = [0x44; 16];
+
+    // Events 1..6 trigger verdict at ts = 100_000.
+    let mut emitted_at_100k = 0usize;
+    for i in 0..6u64 {
+        let ev = make_event(95_000 + i * 1_000, ip, fp, i as u32, 7, false, false);
+        emitted_at_100k += tracker.process_event(&ev, &mut seq, &mut summary, |_, _, _, _| attack, &mut out);
+    }
+    assert_eq!(emitted_at_100k, 1, "initial verdict must emit at ts = 100_000");
+
+    // Events 7..10 at ts = 105_000 are within forward 10s cooldown -> suppressed.
+    let mut emitted_at_105k = 0usize;
+    for i in 0..4u64 {
+        let ev = make_event(102_000 + i * 1_000, ip, fp, 10 + i as u32, 7, false, false);
+        emitted_at_105k += tracker.process_event(&ev, &mut seq, &mut summary, |_, _, _, _| attack, &mut out);
+    }
+    assert_eq!(emitted_at_105k, 0, "forward event within 10s cooldown must stay suppressed");
+
+    // Events 11..14 after backward clock jump to ts = 50_000 must NOT stay silenced indefinitely.
+    let mut emitted_at_50k = 0usize;
+    for i in 0..4u64 {
+        let ev = make_event(50_000 + i, ip, fp, 20 + i as u32, 7, false, false);
+        emitted_at_50k += tracker.process_event(&ev, &mut seq, &mut summary, |_, _, _, _| attack, &mut out);
+    }
+    assert_eq!(emitted_at_50k, 1, "backward clock jump must not extend cooldown indefinitely");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_concurrent_idle_peer_does_not_block_other_clients() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("sentinel.sock");
+    let (hmdl_bytes, pk_bytes) = build_signed_model_bytes(16_384, 1);
+    let verified = verify_hmdl_bytes(&hmdl_bytes, &pk_bytes).expect("verify hmdl");
+    let model = Arc::new(SentinelModel::from_verified(&verified).expect("load model"));
+    let secret = b"concurrent-peer-secret-key-32byt".to_vec();
+    let cfg = SentinelServerConfig::new(sock_path.clone(), secret.clone());
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let server_shutdown = Arc::clone(&shutdown);
+    let server_model = Arc::clone(&model);
+    let handle = thread::spawn(move || run_unix_server(&cfg, &server_model, server_shutdown));
+
+    wait_for_socket(&sock_path, Duration::from_secs(2));
+
+    // Client 1 connects and stays idle (simulating persistent Haldir connection).
+    let mut client1 = UnixStream::connect(&sock_path).expect("connect client 1");
+    client1.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout 1");
+    thread::sleep(Duration::from_millis(50));
+
+    // Client 2 connects concurrently (simulating `haldir doctor` probe or reconnect) and gets replies immediately.
+    let mut client2 = UnixStream::connect(&sock_path).expect("connect client 2");
+    client2.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout 2");
+    let hb2 = SentinelHeartbeatFrame { ts_ms: 222_333_444 };
+    client2.write_all(&hb2.encode()).expect("client 2 send hb");
+    let mut reply2 = [0u8; HEARTBEAT_FRAME_LEN];
+    client2.read_exact(&mut reply2).expect("client 2 must not be blocked by idle client 1");
+    assert_eq!(SentinelHeartbeatFrame::decode(&reply2).expect("decode hb2"), hb2);
+
+    // Client 2 also gets a verified verdict while Client 1 remains open and idle.
+    let ip = ipv4_mapped(192, 0, 2, 55);
+    let fp = [0x66; 16];
+    for i in 0..6u32 {
+        let ev = make_event(1_766_340_200_000 + u64::from(i) * 100, ip, fp, i, 91, false, false);
+        client2.write_all(&ev.encode()).expect("client 2 send event");
+    }
+    let mut verdict_buf = [0u8; VERDICT_FRAME_LEN];
+    client2.read_exact(&mut verdict_buf).expect("client 2 read verdict");
+    let verdict = SentinelVerdictFrame::decode(&verdict_buf).expect("decode verdict");
+    assert!(verify_verdict_mac(&secret, &verdict));
+
+    // Client 1 subsequently sends a heartbeat and also receives its reply cleanly.
+    let hb1 = SentinelHeartbeatFrame { ts_ms: 111_222_333 };
+    client1.write_all(&hb1.encode()).expect("client 1 send hb");
+    let mut reply1 = [0u8; HEARTBEAT_FRAME_LEN];
+    client1.read_exact(&mut reply1).expect("client 1 read hb reply");
+    assert_eq!(SentinelHeartbeatFrame::decode(&reply1).expect("decode hb1"), hb1);
+
+    drop(client1);
+    drop(client2);
+    shutdown.store(true, Ordering::Release);
+    handle.join().expect("join").expect("clean exit");
 }

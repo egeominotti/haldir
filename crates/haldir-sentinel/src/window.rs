@@ -45,7 +45,7 @@ impl WindowState {
 
     fn in_cooldown(&self, now_ts_ms: u64) -> bool {
         self.last_alert_ts_ms
-            .is_some_and(|last| now_ts_ms.saturating_sub(last) < VERDICT_COOLDOWN_MS)
+            .is_some_and(|last| now_ts_ms >= last && (now_ts_ms - last) < VERDICT_COOLDOWN_MS)
     }
 }
 
