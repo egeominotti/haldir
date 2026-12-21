@@ -52,14 +52,13 @@ sudo install -m 0755 haldir-sentinel /usr/local/bin/haldir-sentinel
 sudo install -m 0644 haldir-sentinel.service /etc/systemd/system/haldir-sentinel.service
 
 # Create 0600 shared IPC secret (never commit to git or TOML)
-sudo install -d -o haldir -g haldir -m 0750 /var/lib/haldir/sentinel
 openssl rand -hex 32 | sudo tee /var/lib/haldir/haldir-sentinel.key >/dev/null
 sudo chown haldir:haldir /var/lib/haldir/haldir-sentinel.key
 sudo chmod 0600 /var/lib/haldir/haldir-sentinel.key
 
-# Copy your ML-DSA-65-signed .hmdl model and public .pk (NEVER copy .sk to production servers!)
-sudo install -o haldir -g haldir -m 0644 ./sentinel-v2.hmdl /var/lib/haldir/sentinel/model.hmdl
-sudo install -o haldir -g haldir -m 0644 ./sentinel-model-mldsa65.pk /var/lib/haldir/sentinel/model.pk
+# Copy your ML-DSA-65-signed .hmdl model and public .pk to the exact paths in haldir-sentinel.service (NEVER copy .sk to production servers!)
+sudo install -o root -g haldir -m 0644 ./sentinel-v2.hmdl /etc/haldir/sentinel-v1.hmdl
+sudo install -o root -g haldir -m 0644 ./sentinel-model-mldsa65.pk /etc/haldir/sentinel-model-mldsa65.pk
 
 sudo systemctl daemon-reload && sudo systemctl enable --now haldir-sentinel
 ```
