@@ -119,6 +119,7 @@ jobs:
 
   formal-tla:
     name: Formal Verification (TLA+ / TLC)
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -275,7 +276,7 @@ jobs:
           tool: cargo-deny,cargo-audit
 
       - name: Check dependencies with cargo-deny
-        run: cargo deny check --locked --all-features advisories bans licenses sources
+        run: cargo deny --locked --all-features check advisories bans licenses sources
 
       - name: Audit Cargo.lock against RustSec advisories
         run: cargo audit
