@@ -2,6 +2,11 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Verified `v0.2.23` Atomic `uid:gid` Config Preservation & 100% 6-VM Proxmox KVM Autonomous Mesh
+
+- **Promoted Proxmox KVM `C14` Finding (`peer_revoke.rs`, `peer_apply.rs`, `init.rs`)**:
+  - Caught live on 6-VM Proxmox KVM `C14` (`sudo haldir peer revoke` replacing `0640 root:haldir` `/etc/haldir/haldir.toml` with `0640 root:root`, causing `User=haldir` `SIGHUP` reload `os error 13: Permission denied`). Hardened all three atomic config writers with symlink rejection, PID-unique `create_new(true)` + mode-at-creation, `fsync`, and `uid:gid` (`chown`) preservation, plus regression assertions in `autonomous_mesh_e2e.rs` and `request_queue_size = 256` in `scripts/e2e_suite/harness.py`.
+
 ## Verified `v0.2.22` Enterprise Autonomous Self-Healing Post-Quantum Mesh
 
 - **Pillar 1 — Dead-Letter Local Ban Durability & Autonomous Self-Healing (`ops_ops.rs`, `peer_anti_entropy.rs`)**:

@@ -1398,7 +1398,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-cli"
-version = "0.2.22"
+version = "0.2.23"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -1437,7 +1437,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-core"
-version = "0.2.22"
+version = "0.2.23"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -1456,7 +1456,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-decoy"
-version = "0.2.22"
+version = "0.2.23"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -1474,7 +1474,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-ebpf-common"
-version = "0.2.22"
+version = "0.2.23"
 dependencies = [
  "aya",
  "proptest",
@@ -1482,7 +1482,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-enforce"
-version = "0.2.22"
+version = "0.2.23"
 dependencies = [
  "arc-swap",
  "axum",
@@ -1513,7 +1513,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-http"
-version = "0.2.22"
+version = "0.2.23"
 dependencies = [
  "arc-swap",
  "axum",
@@ -1551,7 +1551,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-llm"
-version = "0.2.22"
+version = "0.2.23"
 dependencies = [
  "axum",
  "haldir-core",
@@ -1565,7 +1565,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-sim"
-version = "0.2.22"
+version = "0.2.23"
 dependencies = [
  "blake3",
  "haldir-core",
@@ -1582,7 +1582,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-ssh"
-version = "0.2.22"
+version = "0.2.23"
 dependencies = [
  "arc-swap",
  "axum",
@@ -1606,7 +1606,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-storage"
-version = "0.2.22"
+version = "0.2.23"
 dependencies = [
  "haldir-core",
  "ipnet",
@@ -1620,7 +1620,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-tetragon"
-version = "0.2.22"
+version = "0.2.23"
 dependencies = [
  "arc-swap",
  "blake3",

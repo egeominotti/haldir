@@ -259,11 +259,16 @@ def generate_self_signed_cert(cert_path: Path, key_path: Path, cn: str = "haldir
     return fp.strip()
 
 
+class _HighBacklogThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    request_queue_size = 256
+    allow_reuse_address = True
+
+
 def start_threaded_http_server(
     handler_cls: type[http.server.BaseHTTPRequestHandler],
     port: int = 0,
 ) -> tuple[http.server.ThreadingHTTPServer, int]:
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler_cls)
+    srv = _HighBacklogThreadingHTTPServer(("127.0.0.1", port), handler_cls)
     actual_port = srv.server_address[1]
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()

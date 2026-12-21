@@ -240,6 +240,13 @@ fn toml_string(path: &Path) -> Result<String, CliError> {
 }
 
 fn write_atomic(target: &Path, bytes: &[u8], secret_mode: bool) -> Result<(), CliError> {
+    let orig_meta = match fs::symlink_metadata(target) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(CliError::Config(format!("refusing to write through symlink `{}`", target.display())));
+        }
+        Ok(m) => Some(m),
+        Err(_) => None,
+    };
     let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("haldir-file");
     let tmp_path = target.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
     let _ = fs::remove_file(&tmp_path);
@@ -248,18 +255,24 @@ fn write_atomic(target: &Path, bytes: &[u8], secret_mode: bool) -> Result<(), Cl
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(if secret_mode { 0o600 } else { 0o644 });
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mode = if secret_mode { 0o600 } else { orig_meta.as_ref().map_or(0o644, |m| m.permissions().mode() & 0o777) };
+        opts.mode(mode);
     }
     let mut file = opts.open(&tmp_path).map_err(|err| CliError::io(&tmp_path, err))?;
 
     #[cfg(unix)]
-    if secret_mode {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(CliError::io(&tmp_path, err));
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+        if secret_mode {
+            if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(CliError::io(&tmp_path, err));
+            }
+        } else if let Some(m) = &orig_meta {
+            let _ = file.set_permissions(m.permissions());
         }
+        if let Some(m) = &orig_meta { let _ = chown(&tmp_path, Some(m.uid()), Some(m.gid())); }
     }
 
     if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {

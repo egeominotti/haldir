@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
 
 use haldir_core::{HaldirConfig, normalize_cert_serial_hex};
@@ -177,14 +178,7 @@ pub fn run_peer_revoke(opts: &PeerRevokeOptions) -> Result<PeerRevokeOutput, Cli
     HaldirConfig::from_toml(&rendered)
         .map_err(|err| CliError::Config(format!("revocation produced invalid haldir.toml: {err}")))?;
 
-    let orig_perms = fs::metadata(&opts.config_path).ok().map(|m| m.permissions());
-    let tmp_path = opts.config_path.with_extension("toml.revoke.tmp");
-    fs::write(&tmp_path, &rendered).map_err(|err| CliError::io(&tmp_path, err))?;
-    if let Some(perms) = orig_perms {
-        let _ = fs::set_permissions(&tmp_path, perms);
-    }
-    fs::rename(&tmp_path, &opts.config_path)
-        .map_err(|err| CliError::io(&opts.config_path, err))?;
+    write_config_atomic_preserving_owner(&opts.config_path, rendered.as_bytes())?;
 
     Ok(PeerRevokeOutput {
         config_path: opts.config_path.display().to_string(),
@@ -219,4 +213,43 @@ fn ensure_string_array<'a>(
     tbl.get_mut(key)
         .and_then(toml::Value::as_array_mut)
         .ok_or_else(|| CliError::Config(format!("`{key}` in haldir.toml must be an array")))
+}
+
+fn write_config_atomic_preserving_owner(target: &std::path::Path, bytes: &[u8]) -> Result<(), CliError> {
+    let orig_meta = match fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(CliError::Config(format!("refusing to write through symlink `{}`", target.display())));
+        }
+        Ok(meta) => Some(meta),
+        Err(_) => None,
+    };
+    let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("haldir.toml");
+    let tmp_path = target.with_file_name(format!(".{name}.{}.revoke.tmp", std::process::id()));
+    let _ = fs::remove_file(&tmp_path);
+    let mut open = OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mode = orig_meta.as_ref().map_or(0o640, |m| m.permissions().mode() & 0o777);
+        open.mode(mode);
+    }
+    let mut file = open.open(&tmp_path).map_err(|err| CliError::io(&tmp_path, err))?;
+    if let Some(meta) = &orig_meta {
+        let _ = file.set_permissions(meta.permissions());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, chown};
+            let _ = chown(&tmp_path, Some(meta.uid()), Some(meta.gid()));
+        }
+    }
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CliError::io(&tmp_path, err));
+    }
+    drop(file);
+    fs::rename(&tmp_path, target).map_err(|err| {
+        let _ = fs::remove_file(&tmp_path);
+        CliError::io(target, err)
+    })
 }

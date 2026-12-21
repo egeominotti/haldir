@@ -5,6 +5,16 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.23] - 2026-12-21
+
+### Fixed
+
+- **Non-Root Service Ownership Preservation on Atomic Config Updates (`crates/haldir-cli/src/{peer_revoke,peer_apply,init}.rs`)**:
+  - Uncovered live during 6-VM Proxmox KVM autonomous mesh chaos testing (`C14`): running `sudo haldir peer revoke --config /etc/haldir/haldir.toml` (or `peer apply` / `init --force`) as `root` on a `0640 root:haldir` config previously renamed a `root:root` temporary file over it, causing subsequent `SIGHUP` reloads by `User=haldir` to fail closed with `os error 13: Permission denied` and retain the old unrevoked `TlsAcceptor`.
+  - All three atomic config writers now reject symlinks fail-closed, create PID-unique hidden tempfiles directly with the target file's mode (`create_new(true)` + `OpenOptionsExt::mode`), `fsync` before swap, and preserve the original `uid:gid` (`chown`) so `haldir peer revoke` + `haldir reload` activates TLS 1.3 serial revocation instantaneously with zero downtime under `User=haldir` (verified with Zero-Mock regression test in `autonomous_mesh_e2e.rs`).
+- **Proxmox E2E `D14` Test Backend Backlog (`scripts/e2e_suite/harness.py`)**:
+  - Raised the Python stdlib `ThreadingHTTPServer` mock-origin `request_queue_size` from `5` to `256` (`allow_reuse_address = True`) so `D14`'s 64-thread torture flood no longer drops SYNs inside the Python test harness itself.
+
 ## [0.2.22] - 2026-12-21
 
 ### Added

@@ -537,18 +537,54 @@ async fn test_instant_compromised_node_revocation_mtls_and_node_id_via_sighup() 
     assert!(mk_client(b).fetch_health(&peer_a_url).await.is_ok());
     assert!(mk_client(c).fetch_health(&peer_a_url).await.is_ok());
 
-    // Revoke Node C via `haldir peer revoke` + zero-downtime hot-reload (`SIGHUP` path)!
-    let rev = run_peer_revoke(&PeerRevokeOptions {
-        config_path: cfg_a_path.clone(),
-        cert_path: Some(PathBuf::from(&c.cert)),
-        serial: None,
-        node_id: Some(c.node_id.clone()),
-        remove_cidrs: Vec::new(),
-        remove_urls: Vec::new(),
-    })
-    .expect("revoke C");
-    assert_eq!(rev.added_serials.len(), 1);
-    assert_eq!(rev.added_node_ids, vec![c.node_id.clone()]);
+    // Regression guard (C14): verify symlink rejection & exact 0640 mode/owner preservation.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        fs::set_permissions(&cfg_a_path, fs::Permissions::from_mode(0o640)).expect("chmod 0640");
+        let sym_cfg = dir.path().join("haldir-a-symlink.toml");
+        symlink(&cfg_a_path, &sym_cfg).expect("symlink");
+        let sym_err = run_peer_revoke(&PeerRevokeOptions {
+            config_path: sym_cfg,
+            cert_path: Some(PathBuf::from(&c.cert)),
+            serial: None,
+            node_id: None,
+            remove_cidrs: Vec::new(),
+            remove_urls: Vec::new(),
+        })
+        .expect_err("must reject writing through symlink");
+        assert!(sym_err.to_string().contains("symlink"), "unexpected error: {sym_err}");
+        let orig_meta = fs::metadata(&cfg_a_path).expect("meta before");
+        let rev = run_peer_revoke(&PeerRevokeOptions {
+            config_path: cfg_a_path.clone(),
+            cert_path: Some(PathBuf::from(&c.cert)),
+            serial: None,
+            node_id: Some(c.node_id.clone()),
+            remove_cidrs: Vec::new(),
+            remove_urls: Vec::new(),
+        })
+        .expect("revoke C");
+        assert_eq!(rev.added_serials.len(), 1);
+        assert_eq!(rev.added_node_ids, vec![c.node_id.clone()]);
+        let after_meta = fs::metadata(&cfg_a_path).expect("meta after");
+        assert_eq!(after_meta.permissions().mode() & 0o777, 0o640, "must preserve 0640 mode");
+        assert_eq!(after_meta.uid(), orig_meta.uid(), "must preserve uid");
+        assert_eq!(after_meta.gid(), orig_meta.gid(), "must preserve gid");
+    }
+    #[cfg(not(unix))]
+    {
+        let rev = run_peer_revoke(&PeerRevokeOptions {
+            config_path: cfg_a_path.clone(),
+            cert_path: Some(PathBuf::from(&c.cert)),
+            serial: None,
+            node_id: Some(c.node_id.clone()),
+            remove_cidrs: Vec::new(),
+            remove_urls: Vec::new(),
+        })
+        .expect("revoke C");
+        assert_eq!(rev.added_serials.len(), 1);
+        assert_eq!(rev.added_node_ids, vec![c.node_id.clone()]);
+    }
 
     let reload_summary = rt_a.reload_from_path(&cfg_a_path).await.expect("hot-reload A");
     assert!(reload_summary.restart_required.is_empty(), "revocation must hot-reload with ZERO restart");

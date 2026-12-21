@@ -1,6 +1,6 @@
 # Execution Plans & Release Tracker — Haldir
 
-Defines how Haldir manages multi-step plans, enforces formal-first changes, promotes review findings into mechanical checks, and tracks active `v0.2.22` and historical release milestones.
+Defines how Haldir manages multi-step plans, enforces formal-first changes, promotes review findings into mechanical checks, and tracks active `v0.2.23` and historical release milestones.
 
 ## 1. Plan Lifecycle
 
@@ -30,10 +30,11 @@ Whenever code review, red-team audits, or incident triage surfaces a repeatable 
 | State-machine or allowlist bypass | `formal/tla/*.tla` invariant + `#[kani::proof]` + `haldir-sim` DST assertion |
 | Structural repo/doc drift or oversized file | `./scripts/check-agent-invariants.sh` (e.g., 300-line cap, Harness check #8) |
 
-## 4. Release Milestone Tracker (`v0.2.5` → `v0.2.22`)
+## 4. Release Milestone Tracker (`v0.2.5` → `v0.2.23`)
 
 | Milestone | Scope | Status | Evidence / Tracking |
 | --- | --- | --- | --- |
+| **`v0.2.23` — Atomic `uid:gid` Config Preservation (`peer revoke` / `peer apply` / `init`) & 100% 6-VM Mesh Chaos Pass** | Promoted Proxmox KVM `C14` finding (`sudo haldir peer revoke` flipping `0640 root:haldir` -> `root:root` and breaking `User=haldir` `SIGHUP`) into symlink-safe `create_new` + `fsync` + `uid:gid` preservation across `peer_revoke.rs`, `peer_apply.rs`, and `init.rs`, plus `D14` test-harness backlog hardening (`request_queue_size = 256`) | Completed (`passes: true`) | `autonomous_mesh_e2e.rs`, `cluster_soak.py` (`C01..C14`), `verify-all.sh` |
 | **`v0.2.22` — Enterprise Autonomous Self-Healing PQ Mesh** | Dead-letter local ban restart durability (`ops_ops.rs`), boot-time & periodic anti-entropy ban snapshot catch-up (`GET /_haldir/ingest/peer-snapshot`, `peer_anti_entropy.rs`), autonomous `DOWN -> UP` unexpired dead-letter self-healing (`op_requeue_unexpired_dead_letters`), federated cluster unban (`POST /_haldir/ingest/peer-unban`, `haldir unban --cluster`), instant zero-downtime compromised-node revocation (`RevokingClientCertVerifier` TLS 1.3 handshake serial reject + `peer_revoked_node_ids` + `haldir peer revoke` + `SIGHUP`), live fleet health & cert expiry guard (`GET /_haldir/ingest/peer-health`, `haldir peer status`, `haldir doctor` `peer_cert`), cross-server kill-chain forensics (`GET /_haldir/ingest/peer-audit`, `haldir report --fleet`), `haldir top` PQ Mesh row, and **19th Kani CBMC proof** (`verify_peer_revocation_and_anti_entropy_safety`) | Completed (`passes: true`) | `peer_federation.rs`, `sqlite_wal_real.rs`, `autonomous_mesh_e2e.rs`, `cluster_soak.py` (`C01..C14`), `verify-all.sh` |
 | **`v0.2.21` — Zero-Touch Universal Stack, OpenJDK `jspawnhelper` Fix & 2-Command PQ Mesh** | `haldir init --auto` & `install.sh --systemd --auto` (`stack_detect.rs` across 7 proxies incl. Apache2 + PHP/WP/Laravel/Node/Next.js/Python/Java/Ruby/Go/.NET), `haldir tetragon emit-rce-policy --auto-detect` (`/proc/*/exe` + symlink resolution + OpenJDK `<jvm>/lib/jspawnhelper` auto-pairing + unprivileged Python `CAP_SYS_ADMIN NotIn`), 2-command offline-CA PQ mesh (`haldir peer pack` / `haldir peer apply` + `install.sh --peer-bundle` + `<data_dir>/haldir-peer.key` fallback), and 6-VM 8-Backend Polyglot + 5-min Monster APT Proxmox KVM soak | Completed (`passes: true`) | `universal_setup_e2e.rs`, `anti_0day_rce_real.rs`, `test-install.sh`, `verify-all.sh` |
 | **`v0.2.20` — Fileless `sys_execve`/`sys_execveat` Hard-Kill & 6-VM `K_6` Cluster Soak** | Closed Linux 6.1/6.12 Tetragon `linux_binprm` empty-path `memfd` bypass (`sys_execve` `/proc/`+`/dev/fd/` + `sys_execveat` `CAP_SYS_ADMIN NotIn`), verified 17/17 single-node & 6-VM `K_6` PQ-mTLS + 8-backend polyglot soak (`2,652` benign OK / `0` FP) | Completed (`passes: true`) | `anti_0day_rce_real.rs`, `e2e-proxmox-cluster.sh`, `e2e-proxmox-backends.sh` |

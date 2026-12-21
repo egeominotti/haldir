@@ -260,9 +260,13 @@ fn existing_file_mode(path: &Path) -> Option<u32> {
 }
 
 fn write_atomic_mode(target: &Path, bytes: &[u8], mode: u32) -> Result<(), CliError> {
-    if let Ok(meta) = fs::symlink_metadata(target) && meta.file_type().is_symlink() {
-        return Err(CliError::Config(format!("refusing to write through symlink `{}`", target.display())));
-    }
+    let orig_meta = match fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(CliError::Config(format!("refusing to write through symlink `{}`", target.display())));
+        }
+        Ok(meta) => Some(meta),
+        Err(_) => None,
+    };
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|err| CliError::io(parent, err))?;
     }
@@ -272,15 +276,13 @@ fn write_atomic_mode(target: &Path, bytes: &[u8], mode: u32) -> Result<(), CliEr
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(mode);
-    }
+    { use std::os::unix::fs::OpenOptionsExt; opts.mode(mode); }
     let mut f = opts.open(&tmp).map_err(|err| CliError::io(&tmp, err))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
         let _ = f.set_permissions(fs::Permissions::from_mode(mode));
+        if let Some(m) = &orig_meta { let _ = chown(&tmp, Some(m.uid()), Some(m.gid())); }
     }
     if let Err(err) = f.write_all(bytes).and_then(|()| f.sync_all()) {
         let _ = fs::remove_file(&tmp);
