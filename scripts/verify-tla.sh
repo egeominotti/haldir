@@ -166,9 +166,13 @@ run_tlc() {
             ;;
         java)
             TMP_META="$(mktemp -d "${TMPDIR:-/tmp}/haldir-tlc-meta.XXXXXX")"
+            local -a java_opts=(-XX:+UseParallelGC)
+            if [[ -n "${HALDIR_TLC_JAVA_OPTS:-}" ]]; then
+                read -r -a java_opts <<< "${HALDIR_TLC_JAVA_OPTS}"
+            fi
             (
                 cd "${work_dir}"
-                java -XX:+UseParallelGC -cp "${JAR_PATH}" tlc2.TLC \
+                java "${java_opts[@]}" -cp "${JAR_PATH}" tlc2.TLC \
                     "${TLC_BASE_ARGS[@]}" -metadir "${TMP_META}" -config "${spec_name}.cfg" "${spec_name}.tla"
             )
             rm -rf "${TMP_META}"

@@ -130,6 +130,13 @@ jobs:
           toolchain: nightly
           components: rust-src
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-ebpf
+          cache-on-failure: true
+          workspaces: |
+            crates/haldir-ebpf
+
       - name: Cache prebuilt bpf-linker v0.13.0
         uses: actions/cache@v6
         with:

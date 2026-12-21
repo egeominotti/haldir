@@ -3,7 +3,11 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "docs-site/**"
   pull_request:
+    paths-ignore:
+      - "docs-site/**"
   workflow_dispatch:
 
 permissions:
@@ -24,6 +28,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Check AI-agent invariants
+        run: ./scripts/check-agent-invariants.sh
+
+      - name: Check shell script syntax
+        run: |
+          sh -n scripts/install.sh
+          bash -n scripts/check-agent-invariants.sh scripts/run-mutants.sh scripts/shadow-soak-report.sh scripts/test-install.sh scripts/verify-all.sh scripts/verify-tla.sh
+
       - name: Install build dependencies
         run: |
           if ! command -v cmake >/dev/null 2>&1; then
@@ -36,30 +48,58 @@ jobs:
           toolchain: "1.98"
           components: clippy
 
+      - name: Install cargo-nextest & mold linker
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,mold
+
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ci-workspace
+          shared-key: ci-workspace-nextest
           cache-on-failure: true
 
-      - name: Check AI-agent invariants
-        run: ./scripts/check-agent-invariants.sh
-
-      - name: Check shell script syntax
-        run: |
-          sh -n scripts/install.sh
-          bash -n scripts/check-agent-invariants.sh scripts/run-mutants.sh scripts/shadow-soak-report.sh scripts/test-install.sh scripts/verify-all.sh scripts/verify-tla.sh
-
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Workspace tests
-        run: cargo test --workspace
+      - name: Workspace & Loom tests (cargo-nextest)
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+        run: |
+          cargo nextest run --workspace --locked --no-fail-fast
+          cargo test --doc --workspace --locked
 
-      - name: Loom deterministic concurrency model checks
-        run: cargo test --locked -p haldir-enforce --test loom_concurrency
+  dst-honeyval-and-installer:
+    name: DST, Honeyval & Installer (Linux x64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends cmake
+          fi
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98"
+
+      - name: Install mold linker
+        uses: taiki-e/install-action@v2
+        with:
+          tool: mold
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-dst-release
+          cache-on-failure: true
 
       - name: Build haldir-cli for DST & Honeyval (fast -O3)
         env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
           CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: cargo build --release --locked -p haldir-cli
@@ -72,6 +112,7 @@ jobs:
 
       - name: Installer Zero-Mock loopback tests
         env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
           CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: ./scripts/test-install.sh
@@ -109,6 +150,8 @@ jobs:
           key: tla2tools-v1.8.0
 
       - name: Run TLC model checks and Rust trace refinement
+        env:
+          HALDIR_TLC_JAVA_OPTS: "-XX:+UseParallelGC -Xms4g -Xmx8g -XX:+AlwaysPreTouch"
         run: ./scripts/verify-tla.sh
 
   formal-kani:
@@ -148,10 +191,10 @@ jobs:
           cargo kani --version
 
       - name: Verify haldir-ebpf-common proofs
-        run: cargo kani -p haldir-ebpf-common
+        run: cargo kani -p haldir-ebpf-common -j --output-format=terse
 
       - name: Verify haldir-core proofs
-        run: cargo kani -p haldir-core
+        run: cargo kani -p haldir-core -j --output-format=terse
 
   linux-ebpf-check:
     name: Linux eBPF / XDP Build Check
@@ -226,17 +269,13 @@ jobs:
         with:
           toolchain: "1.98"
 
-      - name: Check dependencies with cargo-deny
-        uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check
-          arguments: "--locked --all-features"
-          command-arguments: "advisories bans licenses sources"
-
-      - name: Install cargo-audit
+      - name: Install cargo-deny & cargo-audit
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-audit
+          tool: cargo-deny,cargo-audit
+
+      - name: Check dependencies with cargo-deny
+        run: cargo deny check --locked --all-features advisories bans licenses sources
 
       - name: Audit Cargo.lock against RustSec advisories
         run: cargo audit
