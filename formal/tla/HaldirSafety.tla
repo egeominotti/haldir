@@ -55,7 +55,7 @@ SinkModes == {"drop", "tarpit"}
 AllPayloads == PassivePayloadSet \cup ActivePayloadSet
 
 OutboxCommandSet ==
-    [actor : Actors, action : EnforcementActions, canary : CanaryKinds \cup {"heuristic"}]
+    [actor : Actors, action : EnforcementActions, canary : CanaryKinds \cup {"heuristic", "edge_sentinel"}]
 
 CanaryRecordSet ==
     [actor : Actors, kind : CanaryKinds]
@@ -326,6 +326,46 @@ HeuristicScannerProbe(a) ==
     /\ UNCHANGED <<mode, shadow, blocked_ai_sink, tripped_canary, xdp_cidr_blocklist, emitted_payloads>>
 
 (*
+ * Edge AI sentinel behavioral verdict: may only audit (allowlist/shadow) or
+ * tarpit non-blocked actors — never emits DropIp/DropCidr/RevokeCredential/
+ * IsolateWorkload and never modifies l3_dropped.
+ *)
+SentinelVerdict(a) ==
+    /\ a \in (Allowlist \cup AiActors \cup ScannerActors \cup HumanActors)
+    /\ IF a \in Allowlist \/ shadow THEN
+         /\ outbox' = outbox \cup {[actor |-> a, action |-> "AuditOnly", canary |-> "edge_sentinel"]}
+         /\ last_outcome' =
+             [actor |-> a,
+              decision |-> "AuditOnly",
+              fault |-> FALSE,
+              canary |-> FALSE,
+              was_blocked |-> FALSE]
+         /\ UNCHANGED <<containment, epoch_ttl, xdp_blocklist, l3_dropped>>
+       ELSE
+         LET nextState == IF containment[a] = "Blocked" /\ epoch_ttl[a] > 0
+                          THEN "Blocked"
+                          ELSE "Tarpitted"
+             nextXdp == IF nextState = "Blocked"
+                        THEN xdp_blocklist[a]
+                        ELSE "PASS_TO_TARPIT"
+             nextDecision == IF nextState = "Blocked" /\ ~IsAiTarpitSink(a)
+                             THEN "Block403"
+                             ELSE "Tarpit"
+         IN
+         /\ containment' = [containment EXCEPT ![a] = nextState]
+         /\ epoch_ttl' = [epoch_ttl EXCEPT ![a] = MaxTtl]
+         /\ outbox' = outbox \cup {[actor |-> a, action |-> "TarpitIp", canary |-> "edge_sentinel"]}
+         /\ xdp_blocklist' = [xdp_blocklist EXCEPT ![a] = nextXdp]
+         /\ last_outcome' =
+             [actor |-> a,
+              decision |-> nextDecision,
+              fault |-> FALSE,
+              canary |-> FALSE,
+              was_blocked |-> (containment[a] \in {"Blocked", "Tarpitted"})]
+         /\ UNCHANGED l3_dropped
+    /\ UNCHANGED <<mode, shadow, blocked_ai_sink, tripped_canary, xdp_cidr_blocklist, emitted_payloads>>
+
+(*
  * Active TTL epochs count down; upon reaching 0 containment decays to Monitored
  * while clearing active-epoch canary marks and evicting L3/XDP block entries.
  * Previously enqueued outbox commands remain intact.
@@ -401,6 +441,7 @@ Next ==
     \/ \E a \in Actors : TripHardCanary(a)
     \/ \E a \in Actors : TripKernelWorkloadCanary(a)
     \/ \E a \in Actors : HeuristicScannerProbe(a)
+    \/ \E a \in Actors : SentinelVerdict(a)
     \/ \E a \in Actors : TickTtlExpiry(a)
     \/ \E a \in Actors : XdpStaleRaceInsert(a)
     \/ \E a \in Actors : XdpCidrOverlayInsert(a)
@@ -463,6 +504,11 @@ InvCanaryRevocationMonotonic ==
 InvPassiveOnlyAlphabet ==
     /\ emitted_payloads \subseteq PassivePayloadSet
     /\ emitted_payloads \cap ActivePayloadSet = {}
+
+InvSentinelNeverBlocksDirectly ==
+    \A cmd \in outbox :
+        cmd.canary = "edge_sentinel"
+        => cmd.action \in {"AuditOnly", "TarpitIp", "TarpitCidr"}
 
 (* Action property: containment never downgrades within an active TTL epoch. *)
 EpochMonotonicStep ==

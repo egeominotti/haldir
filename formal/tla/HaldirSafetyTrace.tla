@@ -129,6 +129,7 @@ InvTarpitReachable == Safety!InvTarpitReachable
 InvFailOpenInline == Safety!InvFailOpenInline
 InvCanaryRevocationMonotonic == Safety!InvCanaryRevocationMonotonic
 InvPassiveOnlyAlphabet == Safety!InvPassiveOnlyAlphabet
+InvSentinelNeverBlocksDirectly == Safety!InvSentinelNeverBlocksDirectly
 
 (* True transition refinement: every step satisfies Safety!Next \/ UNCHANGED. *)
 PropRefines == [][Safety!Next \/ UNCHANGED safety_vars]_safety_vars

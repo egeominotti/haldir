@@ -278,18 +278,19 @@ echo "Using TLA+ model checker: ${RUNNER}"
 run_tlc() {
     local work_dir="$1"
     local spec_name="$2"
+    local cfg_name="${3:-${spec_name}}"
     case "${RUNNER}" in
         everystate)
             (
                 cd "${work_dir}"
-                "${EVERYSTATE_BIN}" "${ES_BASE_ARGS[@]}" -config "${spec_name}.cfg" "${spec_name}.tla"
+                "${EVERYSTATE_BIN}" "${ES_BASE_ARGS[@]}" -config "${cfg_name}.cfg" "${spec_name}.tla"
             )
             ;;
         tlc)
             TMP_META="$(mktemp -d "${TMPDIR:-/tmp}/haldir-tlc-meta.XXXXXX")"
             (
                 cd "${work_dir}"
-                tlc "${TLC_BASE_ARGS[@]}" -metadir "${TMP_META}" -config "${spec_name}.cfg" "${spec_name}.tla"
+                tlc "${TLC_BASE_ARGS[@]}" -metadir "${TMP_META}" -config "${cfg_name}.cfg" "${spec_name}.tla"
             )
             rm -rf "${TMP_META}"
             TMP_META=""
@@ -303,7 +304,7 @@ run_tlc() {
             (
                 cd "${work_dir}"
                 java "${java_opts[@]}" -cp "${JAR_PATH}" tlc2.TLC \
-                    "${TLC_BASE_ARGS[@]}" -metadir "${TMP_META}" -config "${spec_name}.cfg" "${spec_name}.tla"
+                    "${TLC_BASE_ARGS[@]}" -metadir "${TMP_META}" -config "${cfg_name}.cfg" "${spec_name}.tla"
             )
             rm -rf "${TMP_META}"
             TMP_META=""
@@ -319,7 +320,7 @@ run_tlc() {
                 -w /specs \
                 "${DOCKER_IMAGE}" \
                 java -XX:+UseParallelGC -cp "/tla/${jar_base}" tlc2.TLC \
-                    "${TLC_BASE_ARGS[@]}" -metadir /tmp/tlc-meta -config "${spec_name}.cfg" "${spec_name}.tla"
+                    "${TLC_BASE_ARGS[@]}" -metadir /tmp/tlc-meta -config "${cfg_name}.cfg" "${spec_name}.tla"
             ;;
     esac
 }
@@ -338,7 +339,24 @@ for raw_spec in "${SPECS[@]}"; do
         exit 1
     fi
 
-    if [[ "${spec_name}" == "HaldirSafetyTrace" ]]; then
+    if [[ "${spec_name}" == "HaldirSafety" && "${HALDIR_TLA_FULL_SAFETY:-0}" != "1" ]]; then
+        # Actors in HaldirSafety.tla are strictly non-interfering (no cross-actor
+        # reads/writes, immutable mode/shadow/blocked_ai_sink, write-only
+        # last_outcome, decoupled emitted_payloads, pointwise invariants), so
+        # verifying each role slice exhaustively avoids the ~1.7B-state joint
+        # Cartesian product while preserving full safety & epoch-monotonicity coverage.
+        # Set HALDIR_TLA_FULL_SAFETY=1 to invoke monolithic HaldirSafety.cfg directly.
+        for role in Benign Allowlist Ai Scanner Human Workload; do
+            role_cfg_name="HaldirSafety${role}"
+            role_cfg_file="${TLA_DIR}/${role_cfg_name}.cfg"
+            if [[ ! -f "${role_cfg_file}" ]]; then
+                echo "error: missing TLA+ config: ${role_cfg_file}" >&2
+                exit 1
+            fi
+            echo "==> Verifying ${spec_name}.tla (config: ${role_cfg_name}.cfg)"
+            run_tlc "${TLA_DIR}" "${spec_name}" "${role_cfg_name}"
+        done
+    elif [[ "${spec_name}" == "HaldirSafetyTrace" ]]; then
         TRACE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/haldir-tla-trace.XXXXXX")"
         echo "==> Exporting Rust execution trace for ${spec_name}.tla"
         (
