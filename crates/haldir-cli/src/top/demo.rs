@@ -56,6 +56,7 @@ async fn execute_plain_crawl(
     clear_screen: bool,
 ) -> Result<DemoReport, CliError> {
     let hdr = [("X-Forwarded-For", DEMO_AGENT_IP)];
+    let mut shutdown = std::pin::pin!(wait_for_shutdown_signal());
     let docs =
         http_get(&format!("http://{}/docs", rig.http_addr), "text/html", &hdr, DEMO_TIMEOUT).await?;
     if docs.status != 200 {
@@ -103,7 +104,7 @@ async fn execute_plain_crawl(
         if !delay.is_zero() && step < target_steps {
             tokio::select! {
                 () = tokio::time::sleep(delay) => {}
-                () = wait_for_shutdown_signal() => break,
+                () = &mut shutdown => break,
             }
         }
     }
@@ -178,7 +179,7 @@ async fn render_demo_frame(
     };
     metrics.check_tarpit = metrics.check_tarpit.max(requests_in as u64);
     let view = read_store_view(&rig.store).await;
-    let store_snap = view.map(|v| v.summary);
+    let store_snap = view.ok().map(|v| v.summary);
     let events = store_snap.as_ref().map(|s| s.recent_events.clone()).unwrap_or_default();
     let state = DashboardState {
         title: "HALDIR TOP :: ZERO-LLM MAZE DEMO".to_owned(),

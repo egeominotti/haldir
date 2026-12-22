@@ -47,5 +47,6 @@ axum = { workspace = true, features = ["http1", "http2", "tokio"] }
 blake3 = { workspace = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 reqwest = { workspace = true, default-features = false, features = ["http2", "rustls", "json", "stream"] }
+rusqlite = { workspace = true, features = ["bundled"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

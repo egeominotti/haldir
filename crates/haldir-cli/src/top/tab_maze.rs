@@ -5,10 +5,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Gauge, List, ListItem, Paragraph, Row, Sparkline, Table, Wrap};
 
 use super::filters::{ban_matches_query, render_filter_bar};
+use super::kpi_cards::llm_calls_line;
+use super::sanitize::clean_text;
 use super::state::{MazeProgress, TuiState};
+use super::tab_bans::ALL_COLUMNS_WIDTH;
 use super::ui::{
-    BRAND, CRIT, FG, MUTED, OK, SUBTLE, WARN, card_block, double_block, event_list_item, hero_line,
-    stat_line, viewport_window,
+    BRAND, CRIT, FG, MUTED, OK, SUBTLE, WARN, card_block, double_block, event_list_item, fit_title,
+    hero_line, stat_line, viewport_window,
 };
 
 /// Renders Tab 4 (`[4] Live Maze`): deterministic demo maze OR production tarpit dashboard.
@@ -25,10 +28,7 @@ fn render_live_tarpit_dashboard(frame: &mut Frame<'_>, area: Rect, state: &mut T
     if show_filter {
         constraints.push(Constraint::Length(1));
     }
-    constraints.push(Constraint::Length(5));
-    constraints.push(Constraint::Length(7));
-    constraints.push(Constraint::Min(4));
-    constraints.push(Constraint::Length(1));
+    constraints.extend([Constraint::Length(5), Constraint::Length(7), Constraint::Min(4), Constraint::Length(1)]);
     let chunks = Layout::vertical(constraints).split(area);
     let mut idx = 0usize;
 
@@ -54,44 +54,53 @@ fn render_live_tarpit_dashboard(frame: &mut Frame<'_>, area: Rect, state: &mut T
 fn render_live_tarpit_kpis(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
     let cols = Layout::horizontal([Constraint::Percentage(34), Constraint::Percentage(33), Constraint::Percentage(33)]).split(area);
     let m = &state.metrics;
-    let active_tarpits = state.bans.iter().filter(|b| b.action == "tarpit_ip").count();
+    let active_tarpits = state.bans.iter().filter(|b| b.is_tarpit()).count();
     let total_shed = m.tarpit_shed.saturating_add(m.ssh_tarpit_shed);
 
+    let bold = |n: u64, color: Color| {
+        Span::styled(n.to_string(), Style::default().fg(color).add_modifier(Modifier::BOLD))
+    };
+    // The second half of a line is left out rather than clipped in the middle of a number.
+    let with_extra = |mut line: Line<'static>, column: Rect, extra: String| {
+        if line.width() + extra.chars().count() <= usize::from(column.width.saturating_sub(2)) {
+            line.push_span(Span::styled(extra, Style::default().fg(MUTED)));
+        }
+        line
+    };
+    let ssh = Line::from(vec![
+        Span::styled("ssh tarpit: ", Style::default().fg(SUBTLE)),
+        bold(m.ssh_tarpit_sessions, BRAND),
+    ]);
     let absorbed = vec![
         hero_line(&m.check_tarpit.to_string(), "requests", BRAND),
-        Line::from(vec![
-            Span::styled("ssh tarpit: ", Style::default().fg(SUBTLE)),
-            Span::styled(m.ssh_tarpit_sessions.to_string(), Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
-            Span::styled(format!(" · rate {:.1}/s", state.current_rps), Style::default().fg(MUTED)),
-        ]),
+        with_extra(ssh, cols[0], format!(" · all {:.1} req/s", state.current_rps)),
     ];
-    frame.render_widget(Paragraph::new(absorbed).block(card_block("TARPIT REQUESTS ABSORBED", SUBTLE)), cols[0]);
+    let title = |long: &str, short: &str| fit_title(cols[1].width, &[long.to_owned(), short.to_owned()]);
+    let name = title("TARPIT REQUESTS ABSORBED", "ABSORBED");
+    frame.render_widget(Paragraph::new(absorbed).block(card_block(&name, SUBTLE)), cols[0]);
 
     let actors = vec![
         hero_line(&active_tarpits.to_string(), "trapped", if active_tarpits > 0 { WARN } else { BRAND }),
         Line::from(Span::styled(
-            if active_tarpits == 0 { "perimeter quiet" } else { "active tarpit_ip bans" },
+            if active_tarpits == 0 { "perimeter quiet" } else { "active tarpit bans" },
             Style::default().fg(if active_tarpits == 0 { MUTED } else { SUBTLE }),
         )),
     ];
-    frame.render_widget(Paragraph::new(actors).block(card_block("ACTIVE TRAPPED ACTORS", SUBTLE)), cols[1]);
+    let name = title("ACTIVE TRAPPED ACTORS", "TRAPPED");
+    frame.render_widget(Paragraph::new(actors).block(card_block(&name, SUBTLE)), cols[1]);
 
-    let cost = vec![
-        hero_line("0", "LLM calls (Tier-0)", OK),
-        Line::from(vec![
-            Span::styled("shed: ", Style::default().fg(SUBTLE)),
-            Span::styled(
-                total_shed.to_string(),
-                Style::default().fg(if total_shed > 0 { CRIT } else { OK }).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!(" (http:{} ssh:{})", m.tarpit_shed, m.ssh_tarpit_shed), Style::default().fg(MUTED)),
-        ]),
-    ];
-    frame.render_widget(Paragraph::new(cost).block(card_block("ZERO-LLM / BACKPRESSURE", SUBTLE)), cols[2]);
+    let shed = Line::from(vec![
+        Span::styled("shed: ", Style::default().fg(SUBTLE)),
+        bold(total_shed, if total_shed > 0 { CRIT } else { OK }),
+    ]);
+    let by_protocol = format!(" (http:{} ssh:{})", m.tarpit_shed, m.ssh_tarpit_shed);
+    let cost = vec![llm_calls_line(state.llm_calls()), with_extra(shed, cols[2], by_protocol)];
+    let name = title("ZERO-LLM / BACKPRESSURE", "LLM / SHED");
+    frame.render_widget(Paragraph::new(cost).block(card_block(&name, SUBTLE)), cols[2]);
 }
 
 fn render_active_tarpit_actors(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let all_tarpit: Vec<_> = state.bans.iter().filter(|b| b.action == "tarpit_ip").collect();
+    let all_tarpit: Vec<_> = state.bans.iter().filter(|b| b.is_tarpit()).collect();
     let shown: Vec<_> = all_tarpit
         .iter()
         .copied()
@@ -101,7 +110,7 @@ fn render_active_tarpit_actors(frame: &mut Frame<'_>, area: Rect, state: &TuiSta
 
     if shown.is_empty() {
         let msg = if all_tarpit.is_empty() {
-            "  Perimeter quiet — no active tarpit_ip actors currently trapped in the Tier-0 maze."
+            "  Perimeter quiet — no actor is trapped in the tarpit right now."
         } else {
             "  No tarpitted actors match the active search query (press 'c' to clear)."
         };
@@ -116,21 +125,20 @@ fn render_active_tarpit_actors(frame: &mut Frame<'_>, area: Rect, state: &TuiSta
         .style(Style::default().fg(BRAND).add_modifier(Modifier::BOLD));
     let rows: Vec<Row<'_>> = shown
         .iter()
+        .take(usize::from(area.height))
         .map(|b| {
             Row::new([
                 Cell::from(b.id.as_str()).style(Style::default().fg(MUTED)),
-                Cell::from(b.target.as_str()).style(Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
+                Cell::from(clean_text(&b.target)).style(Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
                 Cell::from(b.status.as_str()).style(Style::default().fg(SUBTLE)),
                 Cell::from(b.created.as_str()).style(Style::default().fg(MUTED)),
             ])
         })
         .collect();
-    let table = Table::new(
-        rows,
-        [Constraint::Length(10), Constraint::Min(22), Constraint::Length(18), Constraint::Length(10)],
-    )
-    .header(header)
-    .block(card_block(&title, SUBTLE));
+    // Narrow terminals give the room of the ID and date columns to the actor.
+    let [id, status, since] = if area.width >= ALL_COLUMNS_WIDTH { [8, 18, 14] } else { [0, 16, 0] };
+    let widths = [Constraint::Length(id), Constraint::Min(22), Constraint::Length(status), Constraint::Length(since)];
+    let table = Table::new(rows, widths).header(header).block(card_block(&title, SUBTLE));
     frame.render_widget(table, area);
 }
 
@@ -138,15 +146,16 @@ fn render_live_tarpit_stream(frame: &mut Frame<'_>, area: Rect, state: &mut TuiS
     let events = state.live_maze_events();
     let total = events.len();
     let inner_h = usize::from(area.height.saturating_sub(2)).max(1);
-    let (selected, start, end) = viewport_window(total, state.hop_scroll, inner_h);
+    let (selected, start, end) = viewport_window(total, state.hop_scroll, inner_h, state.hop_view.start);
     let title = if total == 0 {
         "LIVE TARPIT & AI AGENT STREAM".to_owned()
     } else {
-        format!(
-            "LIVE TARPIT & AI AGENT STREAM  [{}-{} of {total} · Click/Enter inspect · u unban]",
-            start.saturating_add(1),
-            end
-        )
+        let range = format!("{}-{end} of {total}", start.saturating_add(1));
+        fit_title(area.width, &[
+            format!("LIVE TARPIT & AI AGENT STREAM  [{range} · Click/Enter inspect · u unban]"),
+            format!("LIVE TARPIT & AI AGENT STREAM  [{range}]"),
+            format!("TARPIT STREAM [{range}]"),
+        ])
     };
 
     let items: Vec<ListItem<'_>> = if total == 0 {
@@ -170,6 +179,7 @@ fn render_live_tarpit_stream(frame: &mut Frame<'_>, area: Rect, state: &mut TuiS
     frame.render_widget(List::new(items).block(block), area);
     state.hitboxes.list_rect = Some(list_inner);
     state.hitboxes.list_start_idx = start;
+    state.hop_view.start = start;
 }
 
 fn render_demo_maze(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState, maze: &MazeProgress) {
@@ -235,7 +245,9 @@ fn render_demo_maze(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState, maz
     );
 
     let mid = Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)]).split(chunks[2]);
-    let data: Vec<u64> = state.sparkline.iter().copied().collect();
+    let columns = usize::from(mid[0].width.saturating_sub(2));
+    let skip = state.sparkline.len().saturating_sub(columns);
+    let data: Vec<u64> = state.sparkline.iter().skip(skip).copied().collect();
     let spark = Sparkline::default()
         .block(card_block("DISCOVERED FAKE LINKS (GROWTH)", SUBTLE))
         .data(&data)

@@ -1,4 +1,5 @@
 use std::collections::{HashSet, VecDeque};
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -13,11 +14,13 @@ use super::demo::{
 use super::discovery::read_store_view;
 use super::input::KeyOutcome;
 use super::state::TuiState;
-use super::tui::{TerminalGuard, drain_key_events, handle_export_snapshot};
+use super::tui::{TerminalGuard, UI_TICK, drain_key_events, handle_export_snapshot};
 use super::write_frame;
 
 const DEFAULT_DEMO_HOP_MS: u64 = 35;
-const HOLD_TICK: Duration = Duration::from_millis(40);
+
+/// The one shutdown listener of the session, shared by its loops so no signal is missed.
+type Shutdown = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Launches the interactive `ratatui` demo on `[4] Live Maze`, animates the real
 /// 90-hop crawl, and holds for inspection/replay until the user exits cleanly.
@@ -29,14 +32,19 @@ pub(crate) async fn run_demo_tui(opts: DemoOptions) -> Result<DemoReport, CliErr
         opts.interval_ms.clamp(10, 250)
     };
     let mut guard = TerminalGuard::enter()?;
+    let mut shutdown: Shutdown = Box::pin(wait_for_shutdown_signal());
     let report = loop {
-        let rig = DemoRig::start().await?;
+        let rig = tokio::select! {
+            biased;
+            () = shutdown.as_mut() => return Err(CliError::Sim("demo interrupted".to_owned())),
+            rig = DemoRig::start() => rig?,
+        };
         let metrics_url = format!("http://{}/metrics", rig.admin_addr);
         let mut state = TuiState::new_demo(metrics_url.clone(), hop_ms, now_unix_ms());
         state.sqlite_label = Some("in-memory temp WAL".to_owned());
 
         let (report, quit_now, replay_now) =
-            run_single_session(&mut guard, &rig, &mut state, &metrics_url, target_steps, hop_ms)
+            run_single_session(&mut guard, &rig, &mut state, &mut shutdown, target_steps, hop_ms)
                 .await?;
         rig.shutdown().await;
 
@@ -61,11 +69,12 @@ async fn run_single_session(
     guard: &mut TerminalGuard,
     rig: &DemoRig,
     state: &mut TuiState,
-    metrics_url: &str,
+    shutdown: &mut Shutdown,
     target_steps: usize,
     hop_ms: u64,
 ) -> Result<(DemoReport, bool, bool), CliError> {
     let hdr = [("X-Forwarded-For", DEMO_AGENT_IP)];
+    let metrics_url = state.source_label.clone();
     let docs =
         http_get(&format!("http://{}/docs", rig.http_addr), "text/html", &hdr, DEMO_TIMEOUT).await?;
     if docs.status != 200 {
@@ -93,7 +102,9 @@ async fn run_single_session(
     guard.draw(state)?;
 
     while requests_in < target_steps {
-        match drain_key_events(state) {
+        let ticked = state.tick(now_unix_ms());
+        let (outcome, any_input) = drain_key_events(state);
+        match outcome {
             KeyOutcome::Quit => {
                 quit_now = true;
                 break;
@@ -101,13 +112,13 @@ async fn run_single_session(
             KeyOutcome::ExportSnapshot => handle_export_snapshot(state),
             _ => {}
         }
-        state.prune_toast(now_unix_ms());
         if state.paused {
-            state.last_updated_ms = now_unix_ms();
-            guard.draw(state)?;
+            if ticked || any_input {
+                guard.draw(state)?;
+            }
             tokio::select! {
-                () = tokio::time::sleep(HOLD_TICK) => {}
-                () = wait_for_shutdown_signal() => { quit_now = true; break; }
+                () = tokio::time::sleep(UI_TICK) => {}
+                () = shutdown.as_mut() => { quit_now = true; break; }
             }
             continue;
         }
@@ -139,19 +150,19 @@ async fn run_single_session(
             &last_node_path,
         ));
         if requests_in == 1 || requests_in % 5 == 0 || requests_in == target_steps {
-            refresh_demo_telemetry(state, rig, metrics_url).await;
+            refresh_demo_telemetry(state, rig, &metrics_url).await;
         }
         guard.draw(state)?;
 
         if requests_in < target_steps {
             tokio::select! {
                 () = tokio::time::sleep(delay) => {}
-                () = wait_for_shutdown_signal() => { quit_now = true; break; }
+                () = shutdown.as_mut() => { quit_now = true; break; }
             }
         }
     }
 
-    refresh_demo_telemetry(state, rig, metrics_url).await;
+    refresh_demo_telemetry(state, rig, &metrics_url).await;
     state.demo_done = true;
     state.paused = false;
     state.hop_scroll = state.demo_hop_log.len().saturating_sub(1);
@@ -172,10 +183,12 @@ async fn run_single_session(
     let mut replay_now = false;
     loop {
         tokio::select! {
-            () = tokio::time::sleep(HOLD_TICK) => {}
-            () = wait_for_shutdown_signal() => { quit_now = true; break; }
+            () = tokio::time::sleep(UI_TICK) => {}
+            () = shutdown.as_mut() => { quit_now = true; break; }
         }
-        match drain_key_events(state) {
+        let ticked = state.tick(now_unix_ms());
+        let (outcome, any_input) = drain_key_events(state);
+        match outcome {
             KeyOutcome::Quit => {
                 quit_now = true;
                 break;
@@ -187,10 +200,9 @@ async fn run_single_session(
             KeyOutcome::ExportSnapshot => handle_export_snapshot(state),
             _ => {}
         }
-        let now_ms = now_unix_ms();
-        state.last_updated_ms = now_ms;
-        state.prune_toast(now_ms);
-        guard.draw(state)?;
+        if ticked || any_input {
+            guard.draw(state)?;
+        }
     }
     Ok((report, quit_now, replay_now))
 }
@@ -201,5 +213,5 @@ async fn refresh_demo_telemetry(state: &mut TuiState, rig: &DemoRig, metrics_url
         state.metrics = metrics;
     }
     let view = read_store_view(&rig.store).await;
-    state.apply_store_view(view);
+    state.apply_store_view(view.ok());
 }

@@ -247,7 +247,7 @@ pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn civil_from_days(days_since_epoch: i64) -> (i64, u64, u64) {
+pub(crate) fn civil_from_days(days_since_epoch: i64) -> (i64, u64, u64) {
     let z = days_since_epoch + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;

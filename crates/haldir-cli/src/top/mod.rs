@@ -1,24 +1,37 @@
 pub mod actions;
+mod active_tab;
 pub mod client;
+mod counters;
 pub mod demo;
 mod demo_rig;
 mod demo_tui;
 pub mod discovery;
 pub mod filters;
+mod footer;
+mod header;
 pub mod input;
+mod kpi_cards;
+mod live_bans;
 mod metrics_parse;
 pub mod modals;
 mod modals_confirm;
 pub mod model;
 pub mod mouse;
 pub mod plain;
+mod poller;
+mod sanitize;
+mod selection;
 pub mod state;
 mod tab_bans;
 mod tab_maze;
 mod tabs_detail;
 mod tabs_primary;
+mod timefmt;
+mod toast;
+mod traps_panel;
 mod tui;
 pub mod ui;
+mod unban;
 
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
@@ -29,7 +42,7 @@ use haldir_storage::SqliteStore;
 use crate::error::CliError;
 use crate::runtime_wiring::wait_for_shutdown_signal;
 
-pub use actions::extract_ip_from_target;
+pub use actions::{UnbanTarget, extract_ip_from_target};
 pub use demo::{DemoOptions, DemoReport, run_demo};
 pub use discovery::{DiscoveredConfig, discover_config, read_store_view};
 pub use filters::EventFilter;
@@ -41,6 +54,8 @@ pub use state::{
     ActiveTab, BanRow, DashboardState, EventRow, MazeProgress, MetricsSnapshot, StoreSnapshot,
     StoreView, TuiState,
 };
+pub use selection::InspectedRecord;
+pub use toast::{Toast, ToastKind};
 pub use ui::render_root;
 
 use client::poll_metrics;
@@ -81,57 +96,93 @@ pub async fn run_top(opts: TopOptions) -> Result<(), CliError> {
         opts.metrics_url.as_deref(),
         opts.sqlite_path.as_deref(),
     );
-    let store = match cfg.sqlite_path.as_deref() {
-        Some(path) if path.exists() => {
-            if opts.sqlite_path.is_some() {
-                Some(SqliteStore::open(path)?)
-            } else {
-                SqliteStore::open(path).ok()
-            }
+    let mut notes = Vec::new();
+    if let Some(problem) = &cfg.problem {
+        if opts.config_path.is_some() {
+            return Err(CliError::Config(problem.clone()));
         }
-        _ => None,
+        notes.push(format!("{problem}; using default addresses"));
+    }
+    let store = match cfg.sqlite_path.as_deref() {
+        Some(path) => match SqliteStore::open_existing(path) {
+            Ok(store) => Some(store),
+            Err(err) if opts.sqlite_path.is_some() => {
+                return Err(CliError::Config(format!("cannot open {}: {err}", path.display())));
+            }
+            Err(err) => {
+                notes.push(format!("Database {} not opened: {err}", path.display()));
+                None
+            }
+        },
+        None => None,
     };
     let interval = Duration::from_millis(opts.interval_ms.max(100));
-
     if interactive {
-        return run_live_tui(cfg, store, interval).await;
+        run_live_tui(cfg, store, interval, notes).await
+    } else {
+        run_plain(&cfg, store, interval, opts.once, &notes).await
     }
+}
 
+/// Prints one frame (`--once`) or one frame per interval when stdout is not a terminal.
+async fn run_plain(
+    cfg: &DiscoveredConfig,
+    store: Option<SqliteStore>,
+    interval: Duration,
+    once: bool,
+    notes: &[String],
+) -> Result<(), CliError> {
     let use_color = should_use_color();
-    let clear_screen = !opts.once && use_color;
+    let clear_screen = !once && use_color;
+    let mut shutdown = std::pin::pin!(wait_for_shutdown_signal());
+    let mut offline = None;
     loop {
         let (online, metrics, error_note) = poll_metrics(&cfg.metrics_url).await;
-        let view = match &store {
-            Some(handle) => read_store_view(handle).await,
+        let mut notes = notes.to_vec();
+        let store_snap = match &store {
+            Some(handle) => match read_store_view(handle).await {
+                Ok(view) => Some(view.summary),
+                Err(err) => {
+                    notes.push(format!("Database not readable: {err}"));
+                    None
+                }
+            },
             None => None,
         };
-        let store_snap = view.map(|v| v.summary);
+        if !online {
+            offline = Some(error_note.clone().unwrap_or_default());
+        }
+        notes.extend(error_note);
         let events = store_snap.as_ref().map(|s| s.recent_events.clone()).unwrap_or_default();
         let state = DashboardState {
             title: "HALDIR TOP :: LIVE PERIMETER TELEMETRY".to_owned(),
             online,
             mode_label: cfg.mode_label.clone(),
             source_label: cfg.metrics_url.clone(),
-            error_note,
+            error_note: (!notes.is_empty()).then(|| notes.join("\n")),
             metrics,
             store: store_snap,
             maze: None,
             events,
         };
         write_frame(&render_dashboard(&state, RenderOptions { use_color, clear_screen }));
-        if opts.once {
+        if once {
             break;
         }
         tokio::select! {
             () = tokio::time::sleep(interval) => {}
-            () = wait_for_shutdown_signal() => break,
+            () = &mut shutdown => break,
         }
     }
 
     if let Some(handle) = store {
         let _ = handle.close_async().await;
     }
-    Ok(())
+    match offline {
+        // Scripts and health checks look at the exit code, not at the frame.
+        Some(reason) if once => Err(CliError::DaemonOffline { url: cfg.metrics_url.clone(), reason }),
+        _ => Ok(()),
+    }
 }
 
 fn is_interactive_tty(once: bool) -> bool {

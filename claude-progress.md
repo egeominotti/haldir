@@ -2,6 +2,19 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## `haldir top` Bug-Fix Slice (`fix/top-tui-bugs`)
+
+- **Unban is safe (`ops_unban.rs`, shared by `haldir top` and `haldir unban`)**: the daemon is asked first. Refused, unanswered, or unparsable answers never touch SQLite and are shown as errors (a daemon that was only slow may still apply a request it had already received); SQLite is touched alone only when the connection is refused (no daemon). `CIDR` bans are supported. On quit, a confirmed unban is awaited and its outcome printed.
+- **Selection is stable (`top/selection.rs`)**: cursors are restored by record after each refresh, the Inspector and `u` use a frozen copy of the opened record, and double click only opens the row that the first click selected.
+- **Interface never waits for the network (`top/poller.rs`)**: polls and actions run in `JoinSet`s; one pinned shutdown future per session; a poll that overlaps an action is discarded, so a lifted ban cannot reappear. Frames are drawn only when something changed.
+- **Counters (`top/counters.rs`, `haldir-storage` `StoreCounts`)**: `canary_trips_metered` and `canary_trips_html` separate trips that already have their own metric; the source whitelist is tied to the real scanner by a test. `haldir_check_decisions_total` now counts `inline` requests too, once each (`haldir-http/src/decisions.rs`).
+- **Read-only database access**: `SqliteStore::open_existing` never creates or migrates (`StorageError::SchemaMismatch`).
+- **Layout and output safety**: scrollable Traps panel, whole items or none on narrow terminals, explicit background, `top/sanitize.rs` for attacker text, `create_new` + `0600` export.
+- **Behaviour changes for users**: `Esc` no longer quits; `--once` exits non-zero when the daemon does not answer; an unusable `--config` or `--sqlite-path` is an error (see `CHANGELOG.md`, `docs-site` `cli.mdx`).
+- **Dashboard tests**: `top_tui_regressions.rs`, `top_live_real.rs`, `dashboard_reads_real.rs`, and unit tests in `top/poller.rs`, each seen failing before its fix.
+- **Live check (ephemeral Proxmox `VM 909`, unoptimized build, `tmux` terminal)**: 51 checks, 0 failures. With the daemon frozen (`SIGSTOP`) a key reaches the screen within `0.05 s` (was up to `2.9 s`) and `SIGTERM` exits in `0.02 s` (was lost 3 times out of 3). `24,000` bans are listed from RAM (was a silent SQLite fallback); CPU on the Bans tab is `6.6%` with `24,000` bans (was `20.8%` with `14,000`).
+- **No lost writes in ban bursts (`haldir-storage` `ops_trips.rs`, `writer.rs`; `haldir-http` `state.rs`)**: the writer saves up to `256` queued trips per transaction, one savepoint each, and answers after the commit; `DEFAULT_PERSIST_PERMITS` is half of the writer queue (`2,048`, was `256`). Release build on Proxmox `VM 909`, `24,000` distinct attackers, 3 alternating runs: saved `8,345`/`9,604`/`9,107` before, `24,000` each time after; p50 `0.27-0.31 ms` before, `0.27-0.34 ms` after; peak RSS `43-46 MiB` before, `45-48 MiB` after. Published `v0.3.2` binaries on the same burst: `glibc` saved `10,927`, `musl` `21,387` and `21,338`; a `0.3.3` `musl` build with the release flags saved `24,000` twice (`9,461,960 B`, was `9,440,920 B`). Not addressed: the `musl` build answers about `3,000` requests/s in this test, in `v0.3.2` too, against `13,000-19,000` for `glibc`. Tests: `burst_writes_real.rs`, `burst_persistence_real.rs`, `unban_command_real.rs`.
+
 ## Optional Zero-`unsafe` `x86-64-v3` (AVX2 `vpmaddwd`) Build Target for `haldir-sentinel`
 
 - **Release Matrix Addition (`.github/workflows/release.yml`)**:

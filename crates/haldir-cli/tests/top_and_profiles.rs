@@ -648,6 +648,7 @@ fn test_soc_search_filter_modal_keys_and_json_snapshot_export() {
     state.metrics.waf_action_tarpit = 4;
     state.events = vec![
         EventRow {
+            timestamp_ms: 0,
             time: "12:00:01".to_owned(),
             decision: "serve_tarpit".to_owned(),
             actor_class: "AiAgent".to_owned(),
@@ -656,6 +657,7 @@ fn test_soc_search_filter_modal_keys_and_json_snapshot_export() {
             shadow_mode: false,
         },
         EventRow {
+            timestamp_ms: 0,
             time: "12:00:02".to_owned(),
             decision: "drop_ip".to_owned(),
             actor_class: "Scanner".to_owned(),
@@ -664,6 +666,7 @@ fn test_soc_search_filter_modal_keys_and_json_snapshot_export() {
             shadow_mode: false,
         },
         EventRow {
+            timestamp_ms: 0,
             time: "12:00:03".to_owned(),
             decision: "audit_only".to_owned(),
             actor_class: "Unknown".to_owned(),
@@ -819,6 +822,7 @@ haldir_waf_bridge_alerts_total{source=\"envoy\",action=\"drop\"} 1
     ];
     state.events = vec![
         EventRow {
+            timestamp_ms: 0,
             time: "09:15:01".to_owned(),
             decision: "serve_tarpit".to_owned(),
             actor_class: "AiAgent".to_owned(),
@@ -827,6 +831,7 @@ haldir_waf_bridge_alerts_total{source=\"envoy\",action=\"drop\"} 1
             shadow_mode: false,
         },
         EventRow {
+            timestamp_ms: 0,
             time: "09:16:02".to_owned(),
             decision: "drop_ip".to_owned(),
             actor_class: "Scanner".to_owned(),
@@ -987,6 +992,7 @@ haldir_enforcer_deliveries_total{enforcer=\"webhook\",status=\"err\"} 1
     ];
     state.events = vec![
         EventRow {
+            timestamp_ms: 0,
             time: "15:45:02".to_owned(),
             decision: "serve_tarpit".to_owned(),
             actor_class: "AiAgent".to_owned(),
@@ -995,6 +1001,7 @@ haldir_enforcer_deliveries_total{enforcer=\"webhook\",status=\"err\"} 1
             shadow_mode: false,
         },
         EventRow {
+            timestamp_ms: 0,
             time: "15:44:01".to_owned(),
             decision: "serve_tarpit".to_owned(),
             actor_class: "AiAgent".to_owned(),
@@ -1003,6 +1010,7 @@ haldir_enforcer_deliveries_total{enforcer=\"webhook\",status=\"err\"} 1
             shadow_mode: false,
         },
         EventRow {
+            timestamp_ms: 0,
             time: "15:43:00".to_owned(),
             decision: "drop_ip".to_owned(),
             actor_class: "Scanner".to_owned(),

@@ -1,36 +1,22 @@
 use std::net::IpAddr;
 use std::path::Path;
-use std::time::Duration;
 
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord, ContainmentState,
     EnforcementAction, EnforcementCommand, HaldirConfig, PeerUnbanTarget,
 };
-use haldir_enforce::{HEADER_SIGNATURE_256, PeerCallOutcome, compute_hmac_sha256_header};
+use haldir_enforce::PeerCallOutcome;
 use haldir_storage::SqliteStore;
 use ipnet::IpNet;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::error::CliError;
-use crate::ops_cmd::{
-    BanListEntry, UnbanOutput, open_sqlite_if_exists, resolve_sqlite_path_for_config, unban_ip_cmd,
-};
+use crate::ops_cmd::{BanListEntry, UnbanOutput, resolve_sqlite_path_for_config};
 use crate::ops_format::command_to_ban_entry;
+use crate::ops_unban::{unban_cidr_cmd, unban_ip_cmd};
 use crate::peer_anti_entropy::build_peer_mesh_client_for_config;
 use crate::runtime_wiring::now_unix_ms;
-use crate::secrets::{load_secrets_for_config, read_env_or_file};
-use crate::top::client::http_post;
-use crate::top::discovery::normalize_connect_host;
-
-const ADMIN_POST_TIMEOUT: Duration = Duration::from_secs(2);
-
-#[derive(Debug, Deserialize)]
-struct LiveUnbanResponse {
-    #[serde(default)]
-    memory_removed: usize,
-    #[serde(default)]
-    storage_removed: usize,
-}
+use crate::secrets::load_secrets_for_config;
 
 /// Structured output emitted by `haldir unban --cluster`.
 #[derive(Debug, Clone, Serialize)]
@@ -92,69 +78,6 @@ pub async fn unban_target_cmd(
     Err(CliError::Config(format!(
         "invalid unban target `{target}`: expected IPv4/IPv6 address or CIDR prefix (e.g. 2001:db8::/64)"
     )))
-}
-
-/// Removes active CIDR prefix bans matching `cidr` from SQLite WAL and the live daemon.
-pub async fn unban_cidr_cmd(
-    config_path: &Path,
-    cfg: &HaldirConfig,
-    cidr: IpNet,
-) -> Result<UnbanOutput, CliError> {
-    let canon = cidr.trunc();
-    let db_path = resolve_sqlite_path_for_config(config_path, cfg);
-    let (has_db, local_removed) = match open_sqlite_if_exists(db_path.clone()).await? {
-        Some(store) => {
-            let removed_res = store.unban_cidr_async(canon).await;
-            let close_res = store.close_async().await;
-            let removed = removed_res?;
-            close_res?;
-            (true, removed)
-        }
-        None => (false, 0),
-    };
-
-    let url = format!(
-        "http://{}/_haldir/admin/unban",
-        normalize_connect_host(&cfg.http.admin_listen_addr)
-    );
-    let body = serde_json::to_vec(&serde_json::json!({ "cidr": canon.to_string() }))?;
-    let sig_header = match read_env_or_file(&cfg.canary.ingest_secret_env)? {
-        Some(secret) => Some(compute_hmac_sha256_header(secret.as_bytes(), &body)?),
-        None => None,
-    };
-    let mut headers: Vec<(&str, &str)> = Vec::new();
-    if let Some(sig) = sig_header.as_deref() {
-        headers.push((HEADER_SIGNATURE_256, sig));
-    }
-
-    match http_post(&url, "application/json", &headers, &body, ADMIN_POST_TIMEOUT).await {
-        Ok(resp) if (200..300).contains(&resp.status) => {
-            let parsed: LiveUnbanResponse = serde_json::from_str(&resp.body)?;
-            Ok(UnbanOutput {
-                status: "unbanned",
-                ip: canon.to_string(),
-                memory_removed: parsed.memory_removed,
-                storage_removed: local_removed.saturating_add(parsed.storage_removed),
-                live_daemon_notified: true,
-            })
-        }
-        Ok(resp) => Err(CliError::Config(format!(
-            "live daemon rejected CIDR unban with HTTP {}: {}",
-            resp.status,
-            resp.body.trim()
-        ))),
-        Err(err) if !has_db => Err(CliError::Config(format!(
-            "live daemon unreachable ({err}) and SQLite database not found at `{}`",
-            db_path.display()
-        ))),
-        Err(_) => Ok(UnbanOutput {
-            status: "unbanned",
-            ip: canon.to_string(),
-            memory_removed: 0,
-            storage_removed: local_removed,
-            live_daemon_notified: false,
-        }),
-    }
 }
 
 /// Enqueues a durable `DropCidr` enforcement command into SQLite WAL outbox for operator prefix bans.

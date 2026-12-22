@@ -20,6 +20,7 @@ pub mod ops_cidr;
 pub mod ops_cmd;
 pub mod ops_dispatch;
 mod ops_format;
+mod ops_unban;
 mod peer_asn1;
 pub mod peer_anti_entropy;
 pub mod peer_apply;
@@ -69,12 +70,13 @@ pub use cli::{
 pub use doctor_cmd::{DoctorCheck, DoctorReport, format_doctor_report, run_doctor};
 pub use error::CliError;
 pub use init::{InitSummary, run_init, run_init_auto};
-pub use ops_cidr::{ClusterUnbanOutput, ban_cidr_cmd, unban_cidr_cmd, unban_target_cluster_cmd, unban_target_cmd};
+pub use ops_cidr::{ClusterUnbanOutput, ban_cidr_cmd, unban_target_cluster_cmd, unban_target_cmd};
 pub use ops_cmd::{
     BanListEntry, BansListOutput, RequeueOutput, TestAlertOutput, UnbanOutput, format_bans_table,
     format_dead_letters_table, list_bans_cmd, list_dead_letters_cmd, requeue_dead_letters_cmd,
-    resolve_sqlite_path_for_config, test_alert_cmd, unban_ip_cmd,
+    resolve_sqlite_path_for_config, test_alert_cmd,
 };
+pub use ops_unban::{UnbanTarget, unban_cidr_cmd, unban_ip_cmd};
 pub use peer_anti_entropy::{
     AntiEntropyPassStats, build_peer_mesh_client_for_config, run_anti_entropy_once,
 };

@@ -37,12 +37,11 @@ const EVENT_MATCH = {
   'WAF/EXPLOIT': (e) => has(e.decision, 'waf', 'exploit') || has(e.reason, 'waf', 'exploit'),
   SHADOW: (e) => Boolean(e.shadow),
 };
+// Bans carry no WAF rule and no shadow flag, so only these choices are offered for them.
 const BAN_MATCH = {
   ALL: () => true,
   TARPIT: (b) => has(b.action, 'tarpit'),
   BLOCK: (b) => has(b.action, 'drop', 'block', 'isolate'),
-  'WAF/EXPLOIT': (b) => has(b.action, 'revoke') || has(b.detail.toLowerCase(), 'waf', 'exploit'),
-  SHADOW: () => false,
 };
 
 /* ---- Deterministic 90-hop crawl (same shape as haldir-core tarpit/maze.rs) -- */
@@ -266,7 +265,7 @@ function mount(host) {
   /* -- Header ------------------------------------------------------------- */
   function renderHead() {
     const elapsed = Math.max(0, Math.floor(((state.endedAt ?? Date.now()) - state.startedAt) / 1000));
-    meta.textContent = `demo, up ${String(Math.floor(elapsed / 60)).padStart(2, '0')}:${String(elapsed % 60).padStart(2, '0')}`;
+    meta.textContent = `demo, session ${String(Math.floor(elapsed / 60)).padStart(2, '0')}:${String(elapsed % 60).padStart(2, '0')}`;
     const [text, tone] = state.done ? ['complete', 'ok'] : state.paused ? ['paused', 'warn'] : ['crawling', 'warn'];
     statusEl.textContent = `[${text}]`;
     statusEl.className = `dash-status is-${tone}`;
@@ -485,7 +484,7 @@ function mount(host) {
       ),
     ];
     if (ban) out.push(line(`${ban.status}, created ${ban.created} UTC`), line(ban.detail, 'dim'));
-    else out.push(line(filterName() === 'SHADOW' ? 'No shadow-mode bans: this node is enforcing.' : 'No active ban matches this filter.', 'dim'));
+    else out.push(line('No active ban matches this filter.', 'dim'));
     return out;
   }
 
@@ -585,7 +584,8 @@ function mount(host) {
 
   function cycleFilter() {
     if (filterBtn.disabled) return;
-    state.filter = (state.filter + 1) % FILTERS.length;
+    const choices = state.tab === 'bans' ? Object.keys(BAN_MATCH).length : FILTERS.length;
+    state.filter = (state.filter + 1) % choices;
     state.eventIdx = 0;
     state.banIdx = 0;
     render();
@@ -593,6 +593,7 @@ function mount(host) {
 
   function switchTab(id) {
     state.tab = id;
+    if (id === 'bans' && !(filterName() in BAN_MATCH)) state.filter = 0;
     render();
   }
 

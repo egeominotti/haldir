@@ -16,15 +16,17 @@ use ratatui::backend::CrosstermBackend;
 use crate::error::CliError;
 use crate::runtime_wiring::wait_for_shutdown_signal;
 
-use super::actions::{execute_live_unban, execute_requeue_dead_letters, poll_live_bans};
-use super::client::{now_unix_ms, poll_metrics};
-use super::discovery::{DiscoveredConfig, read_store_view};
+use super::client::now_unix_ms;
+use super::discovery::DiscoveredConfig;
 use super::input::KeyOutcome;
 use super::modals::export_snapshot_json;
+use super::poller::{Finished, Worker, apply_poll};
 use super::state::TuiState;
+use super::toast::ToastKind;
 use super::ui::render_root;
+use super::write_frame;
 
-const UI_TICK: Duration = Duration::from_millis(40);
+pub(crate) const UI_TICK: Duration = Duration::from_millis(40);
 
 /// RAII terminal guard guaranteeing raw mode and alternate screen are always restored on exit.
 pub(crate) struct TerminalGuard {
@@ -81,9 +83,11 @@ impl Drop for TerminalGuard {
 }
 
 /// Drains all immediately queued keyboard and mouse events without blocking the async runtime.
-pub(crate) fn drain_key_events(state: &mut TuiState) -> KeyOutcome {
-    let mut outcome = KeyOutcome::Continue;
+/// The flag tells whether there was any, that is, whether the screen may have to change.
+pub(crate) fn drain_key_events(state: &mut TuiState) -> (KeyOutcome, bool) {
+    let (mut outcome, mut any) = (KeyOutcome::Continue, false);
     while let Ok(true) = event::poll(Duration::ZERO) {
+        any = true;
         let next = match event::read() {
             Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => state.handle_key(key),
             Ok(Event::Mouse(mouse)) => state.handle_mouse(mouse, now_unix_ms()),
@@ -91,9 +95,9 @@ pub(crate) fn drain_key_events(state: &mut TuiState) -> KeyOutcome {
             Err(_) => break,
         };
         match next {
-            KeyOutcome::Quit => return KeyOutcome::Quit,
-            KeyOutcome::ConfirmUnban(ip) => return KeyOutcome::ConfirmUnban(ip),
-            KeyOutcome::ConfirmRequeue => return KeyOutcome::ConfirmRequeue,
+            KeyOutcome::Quit | KeyOutcome::ConfirmUnban(_) | KeyOutcome::ConfirmRequeue => {
+                return (next, true);
+            }
             KeyOutcome::ReplayDemo => outcome = KeyOutcome::ReplayDemo,
             KeyOutcome::ExportSnapshot => outcome = KeyOutcome::ExportSnapshot,
             KeyOutcome::Refresh if outcome == KeyOutcome::Continue => {
@@ -102,7 +106,7 @@ pub(crate) fn drain_key_events(state: &mut TuiState) -> KeyOutcome {
             _ => {}
         }
     }
-    outcome
+    (outcome, any)
 }
 
 /// Runs the interactive live-polling `ratatui` dashboard until quit or shutdown signal.
@@ -110,6 +114,7 @@ pub(crate) async fn run_live_tui(
     cfg: DiscoveredConfig,
     store: Option<SqliteStore>,
     interval: Duration,
+    startup_notes: Vec<String>,
 ) -> Result<(), CliError> {
     let interval_ms = u64::try_from(interval.as_millis()).unwrap_or(1000);
     let mut state = TuiState::new_live(
@@ -118,108 +123,93 @@ pub(crate) async fn run_live_tui(
         interval_ms,
         now_unix_ms(),
     );
+    state.connecting = true;
+    state.startup_notes = startup_notes;
     state.check_addr = cfg.check_listen_addr.clone();
     state.sqlite_label = cfg.sqlite_path.as_ref().map(|p| p.display().to_string());
     state.config_source = cfg.config_source.as_ref().map(|p| p.display().to_string());
 
     let mut guard = TerminalGuard::enter()?;
-    refresh_live_state(&mut state, &cfg, store.as_ref()).await;
+    let mut worker = Worker::new(cfg, store);
+    let result = live_loop(&mut guard, &mut state, &mut worker, interval).await;
+    drop(guard);
+    for outcome in worker.close().await {
+        write_frame(&format!("{outcome}\n"));
+    }
+    result
+}
+
+async fn live_loop(
+    guard: &mut TerminalGuard,
+    state: &mut TuiState,
+    worker: &mut Worker,
+    interval: Duration,
+) -> Result<(), CliError> {
+    // One listener for the whole session: a signal is kept even while a frame is being drawn.
+    let mut shutdown = std::pin::pin!(wait_for_shutdown_signal());
+    worker.poll();
     let mut last_poll = Instant::now();
-    guard.draw(&mut state)?;
+    // Paused screens change only when the operator asks for it.
+    let mut refresh_wanted = false;
+    guard.draw(state)?;
 
     loop {
-        tokio::select! {
-            () = tokio::time::sleep(UI_TICK) => {}
-            () = wait_for_shutdown_signal() => break,
+        let finished = tokio::select! {
+            () = &mut shutdown => return Ok(()),
+            done = worker.finished() => Some(done),
+            () = tokio::time::sleep(UI_TICK) => None,
+        };
+        let mut dirty = state.tick(now_unix_ms());
+        match finished {
+            Some(Finished::Poll(result)) if !state.paused || refresh_wanted => {
+                refresh_wanted = false;
+                apply_poll(state, *result);
+                // Clicks are resolved against the last frame, so draw before reading any.
+                guard.draw(state)?;
+            }
+            Some(Finished::Poll(_)) => {}
+            Some(Finished::Action(outcome)) => {
+                state.report_outcome(outcome);
+                refresh_wanted = true;
+                dirty = true;
+            }
+            None => {}
         }
-        let action = drain_key_events(&mut state);
-        if action == KeyOutcome::Quit {
-            break;
-        }
-        let mut force_refresh = action == KeyOutcome::Refresh;
-        match action {
-            KeyOutcome::ExportSnapshot => handle_export_snapshot(&mut state),
-            KeyOutcome::ConfirmUnban(ip) => {
-                let msg = match execute_live_unban(&cfg, store.as_ref(), ip).await {
-                    Ok(ok) | Err(ok) => ok,
-                };
-                state.set_toast(msg, now_unix_ms());
-                force_refresh = true;
+
+        let (outcome, any_input) = drain_key_events(state);
+        dirty |= any_input;
+        match outcome {
+            KeyOutcome::Quit => return Ok(()),
+            KeyOutcome::ExportSnapshot => handle_export_snapshot(state),
+            KeyOutcome::ConfirmUnban(target) => {
+                state.set_toast(ToastKind::Info, format!("Unbanning {target}..."));
+                worker.unban(target);
             }
             KeyOutcome::ConfirmRequeue => {
-                let msg = match execute_requeue_dead_letters(store.as_ref()).await {
-                    Ok(ok) | Err(ok) => ok,
-                };
-                state.set_toast(msg, now_unix_ms());
-                force_refresh = true;
+                state.set_toast(ToastKind::Info, "Requeueing...");
+                worker.requeue_dead_letters();
             }
-            _ => {}
+            KeyOutcome::Refresh => {
+                refresh_wanted = true;
+                worker.poll();
+                last_poll = Instant::now();
+            }
+            KeyOutcome::Continue | KeyOutcome::ReplayDemo => {}
         }
-        state.prune_toast(now_unix_ms());
-        let due = !state.paused && last_poll.elapsed() >= interval;
-        if force_refresh || due {
-            refresh_live_state(&mut state, &cfg, store.as_ref()).await;
+        if !state.paused && !worker.is_polling() && last_poll.elapsed() >= interval {
+            worker.poll();
             last_poll = Instant::now();
         }
-        guard.draw(&mut state)?;
+        if dirty {
+            guard.draw(state)?;
+        }
     }
-
-    drop(guard);
-    if let Some(handle) = store {
-        let _ = handle.close_async().await;
-    }
-    Ok(())
 }
 
 pub(crate) fn handle_export_snapshot(state: &mut TuiState) {
     let dir = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
-    let now_ms = now_unix_ms();
-    state.last_updated_ms = now_ms;
-    match export_snapshot_json(state, &dir) {
-        Ok(path) => {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("snapshot.json");
-            state.set_toast(format!("Saved {name}"), now_ms);
-        }
-        Err(err) => {
-            state.set_toast(format!("Export failed: {err}"), now_ms);
-        }
-    }
-}
-
-async fn refresh_live_state(
-    state: &mut TuiState,
-    cfg: &DiscoveredConfig,
-    store: Option<&SqliteStore>,
-) {
-    let (online, metrics, error_note) = poll_metrics(&cfg.metrics_url).await;
-    state.online = online;
-    if online {
-        state.metrics = metrics;
-    }
-    state.error_note = error_note;
-    let now_ms = now_unix_ms();
-    state.last_updated_ms = now_ms;
-    if online {
-        if let Some(live_bans) = poll_live_bans(&cfg.admin_base_url(), now_ms).await {
-            state.bans_live_ram = true;
-            state.bans = live_bans;
-        } else {
-            state.bans_live_ram = false;
-        }
-    } else {
-        state.bans_live_ram = false;
-    }
-    let view = match store {
-        Some(handle) => read_store_view(handle).await,
-        None => None,
-    };
-    state.apply_store_view(view);
-    if online {
-        state.record_live_sample(now_ms);
-    } else {
-        state.current_rps = 0.0;
-        state.prev_activity = None;
-        state.prev_sample_ms = None;
-        state.push_sparkline(0);
-    }
+    let outcome = export_snapshot_json(state, &dir)
+        .map(|path| format!("Saved {}", path.display()))
+        .map_err(|err| format!("Export failed: {err}"));
+    state.report_outcome(outcome);
 }

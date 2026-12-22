@@ -21,7 +21,11 @@ pub(crate) async fn poll_metrics(url: &str) -> (bool, MetricsSnapshot, Option<St
     match http_get(url, "text/plain", &[], HTTP_POLL_TIMEOUT).await {
         Ok(resp) if (200..300).contains(&resp.status) => {
             let parsed = parse_prometheus_metrics(&resp.body);
-            (parsed.runtime_up.is_none_or(|v| v > 0.0), parsed, None)
+            match parsed.runtime_up {
+                Some(up) if up > 0.0 => (true, parsed, None),
+                Some(_) => (false, parsed, Some("the daemon is shutting down".to_owned())),
+                None => (false, parsed, Some("this address does not serve Haldir metrics".to_owned())),
+            }
         }
         Ok(resp) => (false, MetricsSnapshot::default(), Some(format!("metrics HTTP {}", resp.status))),
         Err(err) => (false, MetricsSnapshot::default(), Some(err.to_string())),
@@ -42,6 +46,17 @@ pub(crate) async fn http_get(
     extra_headers: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<HttpResponse, CliError> {
+    http_get_up_to(url, accept, extra_headers, timeout, MAX_HTTP_RESPONSE_BYTES).await
+}
+
+/// [`http_get`] with an explicit response size limit, for endpoints that list many rows.
+pub(crate) async fn http_get_up_to(
+    url: &str,
+    accept: &str,
+    extra_headers: &[(&str, &str)],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<HttpResponse, CliError> {
     let (connect_addr, host, path) = parse_http_url(url)?;
     let mut req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: {accept}\r\nConnection: close\r\n"
@@ -51,14 +66,12 @@ pub(crate) async fn http_get(
     }
     req.push_str("\r\n");
     let raw = tokio::time::timeout(timeout, async {
-        let stream = TcpStream::connect(&connect_addr)
-            .await
-            .map_err(|err| CliError::Sim(format!("connect {connect_addr} failed: {err}")))?;
+        let stream = connect(&connect_addr).await?;
         write_all_tcp(&stream, req.as_bytes()).await?;
-        read_to_end_tcp(&stream, MAX_HTTP_RESPONSE_BYTES).await
+        read_to_end_tcp(&stream, max_bytes).await
     })
     .await
-    .map_err(|_| CliError::Sim(format!("HTTP request to {url} timed out")))??;
+    .map_err(|_| timed_out(url, timeout))??;
     parse_http_response(&raw)
 }
 
@@ -82,15 +95,23 @@ pub(crate) async fn http_post(
     let mut payload = head.into_bytes();
     payload.extend_from_slice(body);
     let raw = tokio::time::timeout(timeout, async {
-        let stream = TcpStream::connect(&connect_addr)
-            .await
-            .map_err(|err| CliError::Sim(format!("connect {connect_addr} failed: {err}")))?;
+        let stream = connect(&connect_addr).await?;
         write_all_tcp(&stream, &payload).await?;
         read_to_end_tcp(&stream, MAX_HTTP_RESPONSE_BYTES).await
     })
     .await
-    .map_err(|_| CliError::Sim(format!("HTTP POST to {url} timed out")))??;
+    .map_err(|_| timed_out(url, timeout))??;
     parse_http_response(&raw)
+}
+
+fn timed_out(url: &str, after: Duration) -> CliError {
+    CliError::NoAnswer { url: url.to_owned(), secs: after.as_secs_f64() }
+}
+
+async fn connect(addr: &str) -> Result<TcpStream, CliError> {
+    TcpStream::connect(addr)
+        .await
+        .map_err(|source| CliError::Connect { addr: addr.to_owned(), source })
 }
 
 pub(crate) async fn write_all_tcp(stream: &TcpStream, mut data: &[u8]) -> Result<(), CliError> {
@@ -107,7 +128,7 @@ pub(crate) async fn write_all_tcp(stream: &TcpStream, mut data: &[u8]) -> Result
 }
 
 pub(crate) async fn read_to_end_tcp(stream: &TcpStream, max_bytes: usize) -> Result<Vec<u8>, CliError> {
-    let (mut out, mut buf) = (Vec::with_capacity(4096), [0u8; 4096]);
+    let (mut out, mut buf) = (Vec::with_capacity(4096), vec![0u8; 16 * 1024]);
     loop {
         stream.readable().await.map_err(|e| CliError::Sim(format!("tcp readable: {e}")))?;
         match stream.try_read(&mut buf) {

@@ -4,7 +4,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::state::{ActiveTab, BanRow, EventRow, TOAST_TTL_MS, TuiState};
+use super::state::{BanRow, EventRow, TuiState};
 use super::ui::{BRAND, MUTED, SUBTLE, WARN};
 
 /// Maximum length (in Unicode scalar values) accepted in the interactive `/` search bar.
@@ -22,6 +22,17 @@ pub enum EventFilter {
 }
 
 impl EventFilter {
+    /// Choices that a ban can match: bans carry no WAF rule and no shadow flag.
+    pub const FOR_BANS: [Self; 3] = [Self::All, Self::Tarpit, Self::Block];
+
+    pub(crate) const fn next_for_bans(self) -> Self {
+        match self {
+            Self::All => Self::Tarpit,
+            Self::Tarpit => Self::Block,
+            Self::Block | Self::WafExploit | Self::Shadow => Self::All,
+        }
+    }
+
     pub const fn next(self) -> Self {
         match self {
             Self::All => Self::Tarpit,
@@ -43,6 +54,9 @@ impl EventFilter {
     }
 
     pub fn matches_event(self, ev: &EventRow) -> bool {
+        if self == Self::All {
+            return true;
+        }
         let dec = ev.decision.to_ascii_lowercase();
         let reason = ev.reason.to_ascii_lowercase();
         match self {
@@ -65,16 +79,11 @@ impl EventFilter {
     }
 
     pub fn matches_ban(self, ban: &BanRow) -> bool {
-        let action = ban.action.to_ascii_lowercase();
-        let target = ban.target.to_ascii_lowercase();
         match self {
             Self::All => true,
-            Self::Tarpit => action.contains("tarpit"),
-            Self::Block => {
-                action.contains("drop") || action.contains("block") || action.contains("isolate")
-            }
-            Self::WafExploit => target.contains("waf") || target.contains("exploit"),
-            Self::Shadow => action.contains("audit") || target.contains("shadow"),
+            Self::Tarpit => ban.is_tarpit(),
+            Self::Block => ["drop", "block", "isolate"].iter().any(|w| ban.action.contains(w)),
+            Self::WafExploit | Self::Shadow => false,
         }
     }
 }
@@ -164,55 +173,6 @@ impl TuiState {
                     && event_matches_query(ev, &self.search_query)
             })
             .collect()
-    }
-
-    pub fn selected_inspect_target(&self) -> Option<InspectTarget<'_>> {
-        match self.tab {
-            ActiveTab::Overview => {
-                self.filtered_events().get(self.event_scroll).copied().map(InspectTarget::Event)
-            }
-            ActiveTab::Bans => {
-                self.filtered_bans().get(self.ban_selected).copied().map(InspectTarget::Ban)
-            }
-            ActiveTab::Maze if self.maze.is_none() => {
-                self.live_maze_events().get(self.hop_scroll).copied().map(InspectTarget::Event)
-            }
-            ActiveTab::Maze | ActiveTab::Traps => None,
-        }
-    }
-
-    pub fn set_toast(&mut self, message: String, now_ms: u64) {
-        self.toast = Some((message, now_ms.saturating_add(TOAST_TTL_MS)));
-    }
-
-    pub fn active_toast(&self, now_ms: u64) -> Option<&str> {
-        let (msg, expires_at_ms) = self.toast.as_ref()?;
-        (now_ms < *expires_at_ms).then_some(msg.as_str())
-    }
-
-    pub fn prune_toast(&mut self, now_ms: u64) {
-        if self.toast.as_ref().is_some_and(|(_, exp)| now_ms >= *exp) {
-            self.toast = None;
-        }
-    }
-
-    pub fn reset_selections(&mut self) {
-        self.ban_selected = 0;
-        self.event_scroll = 0;
-        self.hop_scroll = 0;
-    }
-
-    pub fn clamp_selections(&mut self) {
-        let ban_len = self.filtered_bans().len();
-        let event_len = self.filtered_events().len();
-        let maze_len = if self.maze.is_some() {
-            self.demo_hop_log.len()
-        } else {
-            self.live_maze_events().len()
-        };
-        self.ban_selected = self.ban_selected.min(ban_len.saturating_sub(1));
-        self.event_scroll = self.event_scroll.min(event_len.saturating_sub(1));
-        self.hop_scroll = self.hop_scroll.min(maze_len.saturating_sub(1));
     }
 }
 

@@ -28,7 +28,7 @@ The single `haldir` binary handles initialization, daemon execution, validation,
 | `haldir canary plant` | `--config <path>`, `--dir <path>`, `--tetragon-out <path>`, `--force` | Plant symlink-safe `0600` decoy files (`.env.production.bak`, `database.yml`, `id_ed25519_prod.pub`), register 4 canaries in SQLite WAL, and emit a matching Cilium Tetragon `TracingPolicy` YAML |
 | `haldir bans list` | `--config <path>`, `--json` | List active IP, session, and CIDR bans from the live daemon (falling back to SQLite WAL) |
 | `haldir bans ban-cidr` | `<cidr>`, `--ttl-secs 3600`, `--config <path>`, `--json` | Enqueue a durable CIDR prefix ban (`DropCidr`, e.g. `2001:db8::/64`) into SQLite WAL outbox |
-| `haldir unban` / `haldir bans unban` | `<ip-or-cidr>`, `--cluster`, `--config <path>`, `--json` | Unban an IP or CIDR prefix immediately in SQLite WAL and the live daemon `BanTable` (add `--cluster` to fan out signed PQ-mTLS + `ML-DSA-65` unbans across all peers) |
+| `haldir unban` / `haldir bans unban` | `<ip-or-cidr>`, `--cluster`, `--config <path>`, `--json` | Unban an IP or CIDR prefix immediately in the live daemon `BanTable` and SQLite WAL. If the daemon refuses or does not answer, the command fails and leaves the saved ban alone (a daemon that was only slow may still apply it); if no daemon is running, only the saved ban is removed (add `--cluster` to fan out signed PQ-mTLS + `ML-DSA-65` unbans across all peers) |
 | `haldir bans dead-letters` | `--config <path>`, `--limit 50`, `--json` | Inspect outbox rows that exhausted retries and entered `dead_letter` |
 | `haldir bans requeue-dead-letters` | `--config <path>` | Requeue all `dead_letter` outbox rows back to `pending` for immediate retry |
 | `haldir check` | `--config <path>`, `--method GET`, `--uri <uri>`, `--header "K: V"`, `--body <str>`, `--response-body <str>`, `--ip <ip>`, `--json` | Offline dry-run tester for allowlist, canonicalizer, canaries, exploit traps, Zero-Rule WAF, and inline Response DLP |
@@ -132,31 +132,38 @@ grpc_endpoint = "unix:///var/run/tetragon/tetragon.sock"
 
 Monitor live decisions, active bans, trap counters, and maze hops in a **mouse + keyboard** `ratatui` terminal UI: white and gray, with green, yellow, and red reserved for operational status.
 
-Four tabs: **`1 Overview`** (newest-first live event stream, `TRAPS HIT` KPI card with `z-waf`/`dlp`/`decoy`/`api`/`ssh` counters persisted across restarts via SQLite Schema V3 `runtime_counters`, plus live **`CAMPAIGNS:`** coordinated kill-chain alert banner whenever multi-layer or cross-IP campaigns are detected), **`2 Active Bans`** (live in-memory RAM sync via `GET /_haldir/admin/bans` with `[LIVE RAM]` badge, IP/session/`DropCidr`/`TarpitCidr` bans, and SQLite WAL fallback retaining both `pending` and `delivered` unexpired bans), **`3 Traps & Canaries`** (12 trap surfaces including `Zero-Rule WAF` `SQLi`/`XSS`/`Shell`/`XXE`/`SSTI`/`NoSQLi`/`Proto`/`Rate`/`DLP`, `Edge Sentinel` live connection/events/verdicts row, `Internal APIs`, `Decoy TCP` `Redis`/`MySQL`/`ES`/`PG`, `XDP drop/pass (v4/v6)`, `H3 / WS / LLM (H/S)`, `SSH Lateral / Campaigns`, `Kernel Sandbox` `Landlock: ENFORCED`, Cilium Tetragon counters, per-signature SIMD exploit traps, and Enforcer OK/Err breakdown), and **`4 Live Maze`**. `haldir top --once` also outputs `DECEPTION`, `PROTO/XDP`, `SENTINEL`, and `SANDBOX/KC` summary rows.
+Four tabs: **`1 Overview`** (newest-first live event stream, `TRAPS HIT` KPI card with `z-waf`/`dlp`/`decoy`/`api`/`ssh` counters persisted across restarts via SQLite Schema V3 `runtime_counters`, plus live **`CAMPAIGNS:`** coordinated kill-chain alert banner whenever multi-layer or cross-IP campaigns are detected), **`2 Active Bans`** (live in-memory RAM sync via `GET /_haldir/admin/bans` with `[LIVE RAM]` badge, IP/session/`DropCidr`/`TarpitCidr` bans, and SQLite WAL fallback retaining both `pending` and `delivered` unexpired bans, with a line that says why the live list is not available), **`3 Traps & Canaries`** (12 trap surfaces including `Zero-Rule WAF` `SQLi`/`XSS`/`Shell`/`XXE`/`SSTI`/`NoSQLi`/`Proto`/`Rate`/`DLP`, `Edge Sentinel` live connection/events/verdicts row, `Internal APIs`, `Decoy TCP` `Redis`/`MySQL`/`ES`/`PG`, `XDP drop/pass (v4/v6)`, `H3 / WS / LLM (H/S)`, `SSH Lateral / Campaigns`, `Kernel Sandbox` `Landlock: ENFORCED`, Cilium Tetragon counters, per-signature SIMD exploit traps, and Enforcer OK/Err breakdown), and **`4 Live Maze`**. `haldir top --once` also outputs `DECEPTION`, `PROTO/XDP`, `SENTINEL`, and `SANDBOX/KC` summary rows.
 
+- **Counters:** each trap hit is counted once, and `req/s` counts requests that received a verdict (`haldir_check_decisions_total`, in `inline` mode too). `rehyd` is the number of bans restored at startup; those are not requests.
+- **Selection:** the cursor stays on the event or ban you selected while new ones arrive, and the Inspector keeps showing the record you opened. Press `g` to follow the newest event again.
+- **Time:** all times are UTC. Events from another day also show month and day.
+- **Slow or stopped daemon:** the keyboard keeps working while a request is waiting. If you quit right after confirming an unban, `haldir top` waits for the answer and prints it.
 - **Mouse support:** click tabs, single-click rows, double-click or right-click any row to open the Forensic Kill-Chain Inspector, mouse-wheel scroll, click modal buttons or outside modals to dismiss, and click footer shortcuts directly.
 
 | Key | Action |
 | --- | --- |
 | `1`–`4` / `Tab` / `Shift-Tab` | Jump directly to a tab or cycle forward/backward (also `←`/`→`, `h`/`l`) |
-| `↑`/`↓` or `j`/`k` | Move cursor row (`PgUp`/`PgDn` jumps 10; `g`/`G` jumps to top/end) |
+| `↑`/`↓` or `j`/`k` | Move cursor row, or scroll the side panel in Traps (`PgUp`/`PgDn` jumps 10; `g`/`G` jumps to top/end) |
 | `/` | Open case-insensitive live search across audit events and active bans |
-| `f` | Cycle quick filter (`All`, `Tarpit`, `Block`, `WAF`, `Shadow`) |
+| `f` | Cycle quick filter (`All`, `Tarpit`, `Block`, `WAF`, `Shadow`; in Active Bans only `All`, `Tarpit`, `Block`) |
 | `c` | Clear active search query and quick filter |
 | `Enter` | Open Forensic Kill-Chain Inspector modal for the selected event or ban |
-| `u` | Unban selected IP/session live via `POST /_haldir/admin/unban` + SQLite WAL (`[y/N]` modal; also `[u: Unban]` in Inspector) |
+| `u` | Unban the selected IP, session, or network live via `POST /_haldir/admin/unban` + SQLite WAL (`[y/N]` modal; also `[u: Unban]` in Inspector). If the daemon refuses or does not answer, the saved ban is left alone and the error is shown; if no daemon is running, only the saved ban is removed |
 | `x` | Requeue dead-letter outbox rows live (in Traps tab, with confirmation modal) |
-| `e` | Export read-only mode-`0600` JSON snapshot (`haldir-snapshot-<unix_ms>.json`) |
+| `e` | Export mode-`0600` JSON snapshot (`haldir-snapshot-<unix_ms>.json`): all active bans, and the events that match the current filter |
 | `Space` | Pause or resume live polling |
 | `r` | Trigger immediate refresh (live), or replay the demo once it has finished (`--demo`) |
 | `?` | Toggle full help modal overlay |
-| `q` / `Esc` / `Ctrl-C` | Exit cleanly (or close active modal) |
+| `Esc` | Close the open window, or clear search and filter; it never quits |
+| `q` / `Ctrl-C` | Exit cleanly (`q` closes the open window first) |
 
 ```bash title="Interactive, scriptable, and self-contained demo modes"
 haldir top --config /etc/haldir/haldir.toml
 haldir top --once --metrics-url http://127.0.0.1:9090/metrics
 haldir top --demo --demo-steps 90
 ```
+
+`haldir top --once` prints one frame and exits with a non-zero status when the daemon does not answer, so scripts can test it. A `--config` file that cannot be read or parsed, or a `--sqlite-path` that cannot be opened, is an error. `haldir top` never creates or migrates a database.
 
 <span id="report" />
 

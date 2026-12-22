@@ -10,6 +10,7 @@ pub mod auth_check;
 pub mod camouflage_probe;
 mod conn;
 mod context;
+mod decisions;
 pub mod discovery_bait;
 mod http3;
 mod http_guards;

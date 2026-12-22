@@ -1360,6 +1360,7 @@ dependencies = [
  "metrics",
  "quinn",
  "reqwest",
+ "rusqlite",
  "rustls",
  "rustls-pki-types",
  "serde",

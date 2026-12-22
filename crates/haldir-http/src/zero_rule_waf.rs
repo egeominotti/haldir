@@ -13,6 +13,7 @@ use haldir_core::{
 };
 
 use crate::auth_check::{block_response, tarpit_response};
+use crate::decisions::count_waf_decision;
 use crate::http_guards::{body_read_error_response, drop_close_response};
 use crate::persist::now_unix_ms;
 use crate::state::{HttpState, RequestContext};
@@ -33,16 +34,12 @@ pub(crate) fn maybe_handle_check_waf(
     let finding = detect_waf_finding(
         state, &policy, ctx, method, raw_path, query, headers, None, is_http10,
     )?;
-    match apply_waf_finding(state, &policy, ctx, raw_path, finding) {
+    let mode = apply_waf_finding(state, &policy, ctx, raw_path, finding);
+    count_waf_decision(mode);
+    match mode {
         WafMode::Detect => None,
-        WafMode::Tarpit => {
-            metrics::counter!("haldir_check_decisions_total", "decision" => "tarpit").increment(1);
-            Some(tarpit_response(tarpit_status))
-        }
-        WafMode::Block => {
-            metrics::counter!("haldir_check_decisions_total", "decision" => "block").increment(1);
-            Some(block_response())
-        }
+        WafMode::Tarpit => Some(tarpit_response(tarpit_status)),
+        WafMode::Block => Some(block_response()),
     }
 }
 
@@ -51,7 +48,7 @@ pub(crate) fn maybe_handle_standalone_waf(
     state: &HttpState, ctx: &RequestContext, method: &str, uri: &Uri, headers: &HeaderMap,
     is_http10: bool,
 ) -> Option<Response> {
-    enforce_surface_waf(state, ctx, method, uri, headers, None, is_http10)
+    enforce_surface_waf(state, ctx, method, uri, headers, None, is_http10).map(|(_, resp)| resp)
 }
 
 /// Inspects an inline reverse-proxy request with the opt-in zero-rule WAF, peeking up to
@@ -80,9 +77,10 @@ pub(crate) async fn maybe_inspect_inline_request(
         && !is_non_inspectable_content_type(req.headers(), inspect_multipart);
     if !needs_body_peek {
         let is_http10 = req.version() == Version::HTTP_10;
-        if let Some(resp) = enforce_surface_waf(
+        if let Some((mode, resp)) = enforce_surface_waf(
             state, ctx, req.method().as_str(), req.uri(), req.headers(), None, is_http10,
         ) {
+            count_waf_decision(mode);
             return Err(resp);
         }
         return Ok(req);
@@ -93,9 +91,10 @@ pub(crate) async fn maybe_inspect_inline_request(
         peek_body_prefix(body, inspect_limit, state.body_read_timeout).await?;
     let inspected = prefix.get(..prefix.len().min(inspect_limit)).unwrap_or(&prefix);
     let is_http10 = parts.version == Version::HTTP_10;
-    if let Some(resp) = enforce_surface_waf(
+    if let Some((mode, resp)) = enforce_surface_waf(
         state, ctx, parts.method.as_str(), &parts.uri, &parts.headers, Some(inspected), is_http10,
     ) {
+        count_waf_decision(mode);
         return Err(resp);
     }
 
@@ -113,17 +112,19 @@ pub(crate) async fn maybe_inspect_inline_request(
 fn enforce_surface_waf(
     state: &HttpState, ctx: &RequestContext, method: &str, uri: &Uri, headers: &HeaderMap,
     body: Option<&[u8]>, is_http10: bool,
-) -> Option<Response> {
+) -> Option<(WafMode, Response)> {
     let policy = state.policy();
     let raw_path = uri.path();
     let finding = detect_waf_finding(
         state, &policy, ctx, method, raw_path, uri.query(), headers, body, is_http10,
     )?;
-    match apply_waf_finding(state, &policy, ctx, raw_path, finding) {
-        WafMode::Detect => None,
-        WafMode::Tarpit => Some(serve_waf_tarpit(state, ctx, method, raw_path, headers)),
-        WafMode::Block => Some(drop_close_response()),
-    }
+    let mode = apply_waf_finding(state, &policy, ctx, raw_path, finding);
+    let resp = match mode {
+        WafMode::Detect => return None,
+        WafMode::Tarpit => serve_waf_tarpit(state, ctx, method, raw_path, headers),
+        WafMode::Block => drop_close_response(),
+    };
+    Some((mode, resp))
 }
 
 async fn peek_body_prefix(

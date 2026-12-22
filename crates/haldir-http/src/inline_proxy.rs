@@ -18,6 +18,7 @@ use crate::context::{
     extract_all_credential_hashes, resolve_fingerprint_hex, resolve_request_context,
     scan_headers_iter,
 };
+use crate::decisions::count_decision;
 use crate::discovery_bait::finalize_inline_response;
 use crate::http_guards::{
     bad_request_close_response, drop_close_response, has_malicious_hop_by_hop_connection,
@@ -35,20 +36,13 @@ enum InlineDecision {
     Forward,
     BadRequest(&'static str),
     Block,
-    Tarpit {
-        session_id: String,
-        path: CanonicalPath,
-        accept_json: bool,
-    },
+    Tarpit { session_id: String, path: CanonicalPath, accept_json: bool },
 }
 
 /// Builds the fail-open streaming inline reverse-proxy router with bulkhead isolation.
 pub(crate) fn build_inline_router(state: HttpState) -> Router {
     Router::new()
-        .route(
-            "/_internal/verify",
-            get(handle_verify_get).post(handle_verify_post),
-        )
+        .route("/_internal/verify", get(handle_verify_get).post(handle_verify_post))
         .fallback(handle_inline_proxy)
         .with_state(state)
 }
@@ -74,15 +68,21 @@ async fn handle_inline_proxy(
 
     match decision {
         InlineDecision::BadRequest(msg) => bad_request_close_response(msg),
-        InlineDecision::Block => drop_close_response(),
-        InlineDecision::Tarpit {
-            session_id,
-            path,
-            accept_json,
-        } => serve_tarpit_node(&state, &session_id, &path, accept_json),
+        InlineDecision::Block => {
+            count_decision("block");
+            drop_close_response()
+        }
+        InlineDecision::Tarpit { session_id, path, accept_json } => {
+            count_decision("tarpit");
+            serve_tarpit_node(&state, &session_id, &path, accept_json)
+        }
         InlineDecision::Forward => {
-            if let Some(resp) = crate::internal_api_bait::maybe_handle_wp_users_decoy(&state, &ctx, req.method().as_str(), req.uri(), req.headers()) { return resp; }
-            if let Some(trap_resp) = crate::waf_bridge::maybe_handle_exploit_trap(&state, &ctx, req.uri(), req.headers()) { return trap_resp; }
+            let bait = crate::internal_api_bait::maybe_handle_wp_users_decoy(&state, &ctx, req.method().as_str(), req.uri(), req.headers())
+                .or_else(|| crate::waf_bridge::maybe_handle_exploit_trap(&state, &ctx, req.uri(), req.headers()));
+            if let Some(resp) = bait {
+                count_decision("tarpit");
+                return resp;
+            }
             let req = match crate::zero_rule_waf::maybe_inspect_inline_request(&state, &ctx, req).await {
                 Ok(req) => req,
                 Err(resp) => return resp,
@@ -90,6 +90,7 @@ async fn handle_inline_proxy(
             if state.policy().http.enable_websocket
                 && crate::ws_proxy::is_websocket_upgrade(req.method(), req.headers())
             {
+                count_decision("allow");
                 crate::sentinel_hook::maybe_emit_inline(&state, &ctx, req.method(), req.uri(), req.headers());
                 return crate::ws_proxy::handle_websocket_upgrade(&state, &ctx, req).await;
             }
@@ -197,17 +198,19 @@ async fn forward_upstream(
     ) {
         BanVerdict::Drop => {
             drop(permit);
+            count_decision("block");
             return drop_close_response();
         }
         BanVerdict::Tarpit => {
             drop(permit);
+            count_decision("tarpit");
             let Ok(path) = normalize_path(req.uri().path()).or_else(|_| normalize_path("/")) else {
                 return drop_close_response();
             };
             let session_id = resolve_fingerprint_hex(ctx, req.method().as_str(), req.headers());
             return serve_tarpit_node(state, &session_id, &path, accepts_json(req.headers()));
         }
-        BanVerdict::Allow => {}
+        BanVerdict::Allow => count_decision("allow"),
     }
     let Some(base) = state.upstream_url.as_deref() else {
         return (StatusCode::BAD_GATEWAY, "upstream_url not configured").into_response();

@@ -1,23 +1,19 @@
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use haldir_core::{HaldirConfig, canonical_ip};
-use haldir_enforce::{HEADER_SIGNATURE_256, compute_hmac_sha256_header};
+use haldir_core::HaldirConfig;
 use haldir_storage::{DeadLetterRow, SqliteStore};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CliError;
 use crate::ops_format::command_to_ban_entry;
 use crate::runtime_wiring::{build_alert_sink_enforcer, now_unix_ms};
-use crate::secrets::read_env_or_file;
-use crate::top::client::{http_get, http_post};
+use crate::top::client::http_get;
 use crate::top::discovery::normalize_connect_host;
 
 pub use crate::ops_format::{format_bans_table, format_dead_letters_table};
 
 const ADMIN_GET_TIMEOUT: Duration = Duration::from_secs(1);
-const ADMIN_POST_TIMEOUT: Duration = Duration::from_secs(2);
 const SQLITE_BANS_LIMIT: usize = 200;
 
 /// Single active ban entry returned by `haldir bans list`.
@@ -64,14 +60,6 @@ pub struct TestAlertOutput {
 #[derive(Debug, Deserialize)]
 struct LiveBansResponse {
     bans: Vec<BanListEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-struct LiveUnbanResponse {
-    #[serde(default)]
-    memory_removed: usize,
-    #[serde(default)]
-    storage_removed: usize,
 }
 
 /// Resolves `cfg.storage.sqlite_path` relative to `config_path`'s directory when non-absolute.
@@ -142,69 +130,6 @@ pub async fn list_bans_cmd(
         count: bans.len(),
         bans,
     })
-}
-
-/// Removes active bans for `ip` from SQLite WAL and notifies the live daemon admin endpoint.
-pub async fn unban_ip_cmd(
-    config_path: &Path,
-    cfg: &HaldirConfig,
-    ip: IpAddr,
-) -> Result<UnbanOutput, CliError> {
-    let canon_ip = canonical_ip(ip);
-    let db_path = resolve_sqlite_path_for_config(config_path, cfg);
-    let (has_db, local_removed) = match open_sqlite_if_exists(db_path.clone()).await? {
-        Some(store) => {
-            let removed_res = store.unban_ip_async(canon_ip).await;
-            let close_res = store.close_async().await;
-            let removed = removed_res?;
-            close_res?;
-            (true, removed)
-        }
-        None => (false, 0),
-    };
-
-    let url = format!(
-        "http://{}/_haldir/admin/unban",
-        normalize_connect_host(&cfg.http.admin_listen_addr)
-    );
-    let body = serde_json::to_vec(&serde_json::json!({ "ip": canon_ip.to_string() }))?;
-    let sig_header = match read_env_or_file(&cfg.canary.ingest_secret_env)? {
-        Some(secret) => Some(compute_hmac_sha256_header(secret.as_bytes(), &body)?),
-        None => None,
-    };
-    let mut headers: Vec<(&str, &str)> = Vec::new();
-    if let Some(sig) = sig_header.as_deref() {
-        headers.push((HEADER_SIGNATURE_256, sig));
-    }
-
-    match http_post(&url, "application/json", &headers, &body, ADMIN_POST_TIMEOUT).await {
-        Ok(resp) if (200..300).contains(&resp.status) => {
-            let parsed: LiveUnbanResponse = serde_json::from_str(&resp.body)?;
-            Ok(UnbanOutput {
-                status: "unbanned",
-                ip: canon_ip.to_string(),
-                memory_removed: parsed.memory_removed,
-                storage_removed: local_removed.saturating_add(parsed.storage_removed),
-                live_daemon_notified: true,
-            })
-        }
-        Ok(resp) => Err(CliError::Config(format!(
-            "live daemon rejected unban with HTTP {}: {}",
-            resp.status,
-            resp.body.trim()
-        ))),
-        Err(err) if !has_db => Err(CliError::Config(format!(
-            "live daemon unreachable ({err}) and SQLite database not found at `{}`",
-            db_path.display()
-        ))),
-        Err(_) => Ok(UnbanOutput {
-            status: "unbanned",
-            ip: canon_ip.to_string(),
-            memory_removed: 0,
-            storage_removed: local_removed,
-            live_daemon_notified: false,
-        }),
-    }
 }
 
 /// Lists up to `limit` enforcement outbox rows currently in `dead_letter` status.

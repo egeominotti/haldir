@@ -4,7 +4,8 @@ use haldir_core::{
 };
 
 use super::{
-    OutboxRow, PruneStats, SessionRecord, SqliteStore, StorageError, StoreCounts, StoreMsg,
+    OutboxRow, PruneStats, QueuedTrip, SessionRecord, SqliteStore, StorageError, StoreCounts,
+    StoreMsg,
 };
 
 impl SqliteStore {
@@ -45,7 +46,8 @@ impl SqliteStore {
     }
 
     /// Inserts the canary trip, idempotent enforcement outbox commands (`INSERT OR IGNORE`),
-    /// and audit event atomically inside a single SQLite `BEGIN IMMEDIATE` transaction.
+    /// and audit event atomically: all of them or none. Trips queued together share one SQLite
+    /// `BEGIN IMMEDIATE` transaction; this returns once it is committed.
     pub fn record_trip_and_enqueue_atomic(
         &self,
         trip: &CanaryTripRecord,
@@ -55,12 +57,7 @@ impl SqliteStore {
         let trip = Box::new(trip.clone());
         let cmds = cmds.to_vec();
         let audit = Box::new(audit.clone());
-        self.call_sync(|reply| StoreMsg::RecordTripAtomic {
-            trip,
-            cmds,
-            audit,
-            reply,
-        })
+        self.call_sync(|reply| StoreMsg::RecordTripAtomic(QueuedTrip { trip, cmds, audit, reply }))
     }
 
     pub async fn record_trip_and_enqueue_atomic_async(
@@ -72,12 +69,7 @@ impl SqliteStore {
         let trip = Box::new(trip.clone());
         let cmds = cmds.to_vec();
         let audit = Box::new(audit.clone());
-        self.call_async(|reply| StoreMsg::RecordTripAtomic {
-            trip,
-            cmds,
-            audit,
-            reply,
-        })
+        self.call_async(|reply| StoreMsg::RecordTripAtomic(QueuedTrip { trip, cmds, audit, reply }))
         .await
     }
 

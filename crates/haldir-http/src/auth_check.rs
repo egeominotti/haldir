@@ -18,6 +18,7 @@ use crate::context::{
     extract_all_credential_hashes, resolve_request_context, scan_headers_iter,
     split_uri_path_query,
 };
+use crate::decisions::count_decision;
 use crate::http_guards::{bad_request_close_response, has_malicious_hop_by_hop_connection};
 use crate::persist::{evaluate_and_apply, now_unix_ms};
 use crate::proxy_headers::{has_proxied_check_marker, select_check_method, select_check_raw_uri};
@@ -126,11 +127,11 @@ fn evaluate_check(
         now_ms,
     ) {
         BanVerdict::Drop => {
-            metrics::counter!("haldir_check_decisions_total", "decision" => "block").increment(1);
+            count_decision("block");
             return Ok(block_response());
         }
         BanVerdict::Tarpit => {
-            metrics::counter!("haldir_check_decisions_total", "decision" => "tarpit").increment(1);
+            count_decision("tarpit");
             return Ok(tarpit_response(tarpit_status));
         }
         BanVerdict::Allow => {}
@@ -167,7 +168,7 @@ fn evaluate_check(
         && !policy.shadow_mode
         && crate::internal_api_bait::is_wp_users_enum_request(check_method, canonical.as_ref(), query, headers)
     {
-        metrics::counter!("haldir_check_decisions_total", "decision" => "tarpit").increment(1);
+        count_decision("tarpit");
         return Ok(tarpit_response(tarpit_status));
     }
     if policy.http.exploit_traps
@@ -192,7 +193,7 @@ fn evaluate_check(
     crate::sentinel_hook::maybe_emit_check(
         &snap, state.sentinel.as_ref(), &ctx, check_method, raw_path, query, headers, now_ms, allowlisted,
     );
-    metrics::counter!("haldir_check_decisions_total", "decision" => "allow").increment(1);
+    count_decision("allow");
     Ok(allow_response_with_bait(
         &state.node_secret, &snap, canonical.as_ref(), now_ms, policy.http.inject_web_canaries && !allowlisted,
     ))
@@ -213,19 +214,17 @@ fn decision_from_canary(
     for effect in effects {
         match effect {
             CoreEffect::ServeTarpit => {
-                metrics::counter!("haldir_check_decisions_total", "decision" => "tarpit")
-                    .increment(1);
+                count_decision("tarpit");
                 return tarpit_response(tarpit_status);
             }
             CoreEffect::DenyBlocked => {
-                metrics::counter!("haldir_check_decisions_total", "decision" => "block")
-                    .increment(1);
+                count_decision("block");
                 return block_response();
             }
             _ => {}
         }
     }
-    metrics::counter!("haldir_check_decisions_total", "decision" => "allow").increment(1);
+    count_decision("allow");
     allow_response()
 }
 

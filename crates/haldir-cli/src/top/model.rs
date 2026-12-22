@@ -90,7 +90,7 @@ pub struct MetricsSnapshot {
 }
 
 /// One active delivered enforcement row formatted for the Active Bans table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct BanRow {
     pub id: String,
     pub action: String,
@@ -99,9 +99,17 @@ pub struct BanRow {
     pub created: String,
 }
 
+impl BanRow {
+    /// Address, session and network tarpits alike: all of them hold an actor in the maze.
+    pub fn is_tarpit(&self) -> bool {
+        self.action.starts_with("tarpit")
+    }
+}
+
 /// One structured audit event formatted for the scrollable Live Event Stream.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct EventRow {
+    pub timestamp_ms: u64,
     pub time: String,
     pub decision: String,
     pub actor_class: String,

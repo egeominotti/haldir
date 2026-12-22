@@ -7,6 +7,8 @@ use thiserror::Error;
 pub enum StorageError {
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("transaction not committed: {0}")]
+    NotCommitted(String),
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
     #[error("serialization error: {0}")]
@@ -21,6 +23,8 @@ pub enum StorageError {
     },
     #[error("unexpected journal mode '{actual}' (expected 'wal')")]
     UnexpectedJournalMode { actual: String },
+    #[error("database schema is version {found}, this build needs {expected}; run the matching daemon version first")]
+    SchemaMismatch { found: u32, expected: u32 },
     #[error("storage writer thread is closed")]
     StoreClosed,
     #[error("storage writer queue is full")]
@@ -100,6 +104,13 @@ pub struct StoreCounts {
     pub canaries_total: u64,
     pub canaries_active: u64,
     pub canary_trips: u64,
+    /// Part of `canary_trips` written by surfaces that also have their own metric (WAF, response
+    /// DLP, MCP, sentinel, ingest, ...) or by an operator: adding both would count a hit twice.
+    #[serde(default)]
+    pub canary_trips_metered: u64,
+    /// Part of `canary_trips` caused by hidden HTML-comment tokens.
+    #[serde(default)]
+    pub canary_trips_html: u64,
     pub outbox_pending: u64,
     pub outbox_delivered: u64,
     pub outbox_dead_letter: u64,

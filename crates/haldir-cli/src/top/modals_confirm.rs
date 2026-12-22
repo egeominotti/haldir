@@ -1,6 +1,8 @@
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use haldir_storage::StoreCounts;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -12,6 +14,7 @@ use crate::error::CliError;
 
 use super::modals::{centered_rect, modal_block, section_header};
 use super::state::{BanRow, EventRow, MetricsSnapshot, TuiState};
+use super::timefmt::format_full_time;
 use super::ui::{BRAND, FG, OK, SUBTLE, WARN};
 
 #[derive(Serialize)]
@@ -26,13 +29,17 @@ struct SnapshotExport<'a> {
     current_rps: f64,
     peak_rps: f64,
     metrics: &'a MetricsSnapshot,
-    active_bans: Vec<&'a BanRow>,
+    store_counts: Option<StoreCounts>,
+    data_read_at_utc: String,
+    bans_source: &'static str,
+    active_bans: &'a [BanRow],
     filtered_events: Vec<&'a EventRow>,
 }
 
-/// Writes a passive read-only JSON telemetry snapshot (`haldir-snapshot-<unix_ms>.json`).
+/// Writes a JSON telemetry snapshot (`haldir-snapshot-<unix_ms>.json`) readable only by its owner:
+/// every active ban, and the events that match the current filter. Never replaces a file.
 pub fn export_snapshot_json(state: &TuiState, dir: &Path) -> Result<PathBuf, CliError> {
-    let ts = state.last_updated_ms;
+    let ts = state.clock_ms();
     let path = dir.join(format!("haldir-snapshot-{ts}.json"));
     let payload = SnapshotExport {
         exported_at_ms: ts,
@@ -45,16 +52,24 @@ pub fn export_snapshot_json(state: &TuiState, dir: &Path) -> Result<PathBuf, Cli
         current_rps: state.current_rps,
         peak_rps: state.peak_rps,
         metrics: &state.metrics,
-        active_bans: state.filtered_bans(),
+        store_counts: state.store.as_ref().map(|s| s.counts),
+        data_read_at_utc: format_full_time(state.last_updated_ms),
+        bans_source: if state.bans_live_ram { "daemon" } else { "sqlite" },
+        active_bans: &state.bans,
         filtered_events: state.filtered_events(),
     };
     let json = serde_json::to_string_pretty(&payload)?;
-    fs::write(&path, json.as_bytes()).map_err(|err| CliError::io(&path, err))?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    options
+        .open(&path)
+        .and_then(|mut file| file.write_all(json.as_bytes()))
+        .map_err(|err| CliError::io(&path, err))?;
     Ok(path)
 }
 
@@ -70,18 +85,18 @@ pub(crate) fn render_help_modal(frame: &mut Frame<'_>, area: Rect, state: &mut T
     let lines = vec![
         section_header("NAVIGATION & MOUSE CONTROLS"),
         help_line("1-4 / Tab / Click", "Switch Overview, Active Bans, Traps, or Live Maze"),
-        help_line("↑↓ / jk / Wheel", "Move row cursor or scroll smoothly (PgUp/PgDn, g/G)"),
+        help_line("↑↓ / jk / Wheel", "Move row cursor or scroll the Traps panel (PgUp/PgDn, g/G)"),
         help_line("Click / Dbl-Click", "Select row; double-click or right-click opens Inspector"),
-        help_line("/  /  f  /  c", "Live search, cycle filter (All/Tarpit/Block/WAF/Shadow), clear"),
+        help_line("/  /  f  /  c", "Search, cycle filter (bans: All/Tarpit/Block), clear both"),
         help_line("Enter", "Open Forensic Kill-Chain Inspector for selected row"),
-        help_line("u / x", "Unban selected IP live [y/N]; requeue dead-letter outbox"),
+        help_line("u / x", "Unban selected address or network [y/N]; requeue dead letters"),
         help_line("e / Space / r", "Export JSON snapshot; pause/resume; refresh or replay"),
-        help_line("? / Esc / q", "Toggle help; click outside or press Esc/q to close/quit"),
+        help_line("? / Esc / q", "Help; Esc closes a window or clears filters; q quits"),
         Line::from(""),
         section_header("METRICS GUIDE"),
-        help_line("DECISIONS", "Allow, Tarpit, Block, rehydrated, and live delta req/s"),
-        help_line("TRAPS & TETRAGON", "Canaries, MCP, VLM, WAF, SIMD exploits, SSH, Tetragon gRPC"),
-        help_line("ACTIVE BANS", "Live RAM BanTable (instant unban) or SQLite WAL fallback"),
+        help_line("DECISIONS", "Requests by verdict and req/s; rehyd = bans restored at start"),
+        help_line("TRAPS & TETRAGON", "Each hit counted once: canaries, WAF, DLP, decoys, SSH, ..."),
+        help_line("ACTIVE BANS", "Bans in the daemon's memory, or the saved ones if unavailable"),
         help_line("OUTBOX & XDP", "Atomic outbox queue + enforcer delivery & XDP sync stats"),
     ];
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), parts[0]);
@@ -98,10 +113,10 @@ pub(crate) fn render_help_modal(frame: &mut Frame<'_>, area: Rect, state: &mut T
 
 /// Renders the confirmation modal for destructive live SOC actions (`u` unban / `x` requeue).
 pub(crate) fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
-    let (title, prompt, yes_lbl) = if let Some(ip) = state.confirm_unban {
+    let (title, prompt, yes_lbl) = if let Some(target) = state.confirm_unban {
         (
             "CONFIRM LIVE UNBAN",
-            format!("Immediately remove all active RAM + SQLite bans for {ip}?"),
+            format!("Remove every active and saved ban on {target}?"),
             " [ y / Click: YES, UNBAN ] ",
         )
     } else if state.confirm_requeue {

@@ -30,6 +30,14 @@ impl<T> Reply<T> {
     }
 }
 
+/// A canary trip waiting to be saved with its enforcement commands and audit event.
+pub(super) struct QueuedTrip {
+    pub(super) trip: Box<CanaryTripRecord>,
+    pub(super) cmds: Vec<EnforcementCommand>,
+    pub(super) audit: Box<AuditRecord>,
+    pub(super) reply: Reply<()>,
+}
+
 pub(super) enum StoreMsg {
     UpsertActor {
         actor: ActorState,
@@ -43,12 +51,7 @@ pub(super) enum StoreMsg {
         session: SessionRecord,
         reply: Reply<()>,
     },
-    RecordTripAtomic {
-        trip: Box<CanaryTripRecord>,
-        cmds: Vec<EnforcementCommand>,
-        audit: Box<AuditRecord>,
-        reply: Reply<()>,
-    },
+    RecordTripAtomic(QueuedTrip),
     RecordPeerSyncDurable {
         cmd: Box<EnforcementCommand>,
         audit: Box<AuditRecord>,

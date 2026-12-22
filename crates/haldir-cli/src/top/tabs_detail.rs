@@ -2,51 +2,95 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Gauge, Paragraph, Wrap};
+use ratatui::widgets::{Gauge, Paragraph};
 
 use super::state::TuiState;
-use super::ui::{BRAND, CRIT, FG, MUTED, OK, SUBTLE, WARN, card_block, double_block, stat_line};
+use super::traps_panel::{exploit_lines, render_health_panel, waf_lines};
+use super::ui::{BRAND, CRIT, FG, SUBTLE, WARN, card_block, double_block};
 
-/// Renders Tab 3 (`[3] Traps & Canaries`): trap surfaces, WAF/Exploit breakdowns, Tetragon & health.
-pub(crate) fn render_traps(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let cols = if area.width >= 76 {
-        Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)]).split(area)
-    } else {
-        Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)]).split(area)
-    };
-    let left_rows =
-        Layout::vertical([Constraint::Min(11), Constraint::Length(7), Constraint::Length(5)])
-            .split(cols[0]);
-    render_trap_surfaces(frame, left_rows[0], state);
-    render_waf_bridge_breakdown(frame, left_rows[1], state);
-    render_exploit_breakdown(frame, left_rows[2], state);
-    render_canary_and_outbox(frame, cols[1], state);
+const SURFACES: usize = 12;
+/// Rows the surface list needs, borders included.
+const SURFACES_HEIGHT: u16 = SURFACES as u16 + 2;
+const MIN_PANEL_HEIGHT: u16 = 8;
+
+/// Breakdowns that found no room of their own and go into the scrollable panel instead.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Moved {
+    pub(crate) surfaces: bool,
+    pub(crate) waf: bool,
+    pub(crate) exploits: bool,
 }
 
-fn render_trap_surfaces(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+/// Renders Tab 3 (`[3] Traps & Canaries`). Whatever does not fit as a card is listed in the
+/// scrollable panel, so every number can be reached at any terminal size.
+pub(crate) fn render_traps(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
+    let mut moved = Moved { surfaces: false, waf: true, exploits: true };
+    let panel = if area.width >= 76 && area.height >= SURFACES_HEIGHT {
+        let cols =
+            Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)]).split(area);
+        let inner_width = cols[0].width.saturating_sub(2);
+        let mut free = area.height - SURFACES_HEIGHT;
+        let mut cards = Vec::new();
+        for (title, lines, moved) in [
+            ("ZERO-RULE & WAF BRIDGE BREAKDOWN", waf_lines(state, inner_width), &mut moved.waf),
+            ("SIMD EXPLOIT SIGNATURES", exploit_lines(state, inner_width), &mut moved.exploits),
+        ] {
+            let height = u16::try_from(lines.len()).unwrap_or(u16::MAX).saturating_add(2);
+            if height <= free {
+                free -= height;
+                *moved = false;
+                cards.push((title, lines, height));
+            }
+        }
+        let mut constraints = vec![Constraint::Min(SURFACES_HEIGHT)];
+        constraints.extend(cards.iter().map(|(_, _, height)| Constraint::Length(*height)));
+        let rows = Layout::vertical(constraints).split(cols[0]);
+        render_trap_surfaces(frame, rows[0], state);
+        for ((title, lines, _), row) in cards.into_iter().zip(rows.iter().skip(1)) {
+            frame.render_widget(Paragraph::new(lines).block(card_block(title, SUBTLE)), *row);
+        }
+        cols[1]
+    } else if area.height >= SURFACES_HEIGHT + MIN_PANEL_HEIGHT {
+        let rows = Layout::vertical([Constraint::Length(SURFACES_HEIGHT), Constraint::Min(MIN_PANEL_HEIGHT)])
+            .split(area);
+        render_trap_surfaces(frame, rows[0], state);
+        rows[1]
+    } else {
+        moved.surfaces = true;
+        area
+    };
+    render_health_panel(frame, panel, state, moved);
+}
+
+/// Hits per trap surface, in display order.
+pub(crate) fn trap_surfaces(state: &TuiState) -> [(&'static str, u64, Color); SURFACES] {
     let m = &state.metrics;
-    let route_env_note = state.store.as_ref().map_or(0, |s| s.counts.canary_trips);
-    let html_trips = state.html_comment_trips();
+    let hot = |n: u64, color: Color| if n > 0 { color } else { BRAND };
     let tet_ingest = m.tetragon_trips.saturating_add(m.ingest_canary_trips);
-    let surfaces: [(&str, u64, Color); 11] = [
-        ("HTML Comment", html_trips, BRAND),
-        ("Route / Env", route_env_note, BRAND),
-        ("Zero-Rule WAF", m.waf_detections, if m.waf_detections > 0 { CRIT } else { BRAND }),
-        ("Internal APIs", m.internal_api_decoys, if m.internal_api_decoys > 0 { WARN } else { BRAND }),
-        ("Decoy TCP", m.decoy_service_events, if m.decoy_service_events > 0 { WARN } else { BRAND }),
-        ("WAF Bridge", m.waf_bridge_alerts, if m.waf_bridge_alerts > 0 { CRIT } else { BRAND }),
-        ("Exploit Traps", m.exploit_traps, if m.exploit_traps > 0 { CRIT } else { BRAND }),
+    [
+        ("HTML Comment", state.html_comment_trips(), BRAND),
+        ("Route / Env", state.route_env_trips(), BRAND),
+        ("Zero-Rule WAF", m.waf_detections, hot(m.waf_detections, CRIT)),
+        ("Response DLP", m.response_dlp_blocks, hot(m.response_dlp_blocks, CRIT)),
+        ("Internal APIs", m.internal_api_decoys, hot(m.internal_api_decoys, WARN)),
+        ("Decoy TCP", m.decoy_service_events, hot(m.decoy_service_events, WARN)),
+        ("WAF Bridge", m.waf_bridge_alerts, hot(m.waf_bridge_alerts, CRIT)),
+        ("Exploit Traps", m.exploit_traps, hot(m.exploit_traps, CRIT)),
         ("MCP Bait", m.mcp_bait_trips, BRAND),
         ("VLM Optical SVG", m.vlm_trap_trips, BRAND),
         ("PQ-SSH Tarpit", m.ssh_tarpit_sessions, BRAND),
-        ("Tetragon/Ingest", tet_ingest, if tet_ingest > 0 { WARN } else { BRAND }),
-    ];
+        ("Tetragon/Ingest", tet_ingest, hot(tet_ingest, WARN)),
+    ]
+}
+
+fn render_trap_surfaces(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
+    let surfaces = trap_surfaces(state);
     let peak = surfaces.iter().map(|(_, v, _)| *v).max().unwrap_or(0).max(1);
     let block = double_block("TRAP SURFACES", SUBTLE);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let row_h = if inner.height >= 22 { 2 } else { 1 };
+    let row_h = if usize::from(inner.height) >= 2 * SURFACES { 2 } else { 1 };
     let mut constraints: Vec<Constraint> =
         surfaces.iter().map(|_| Constraint::Length(row_h)).collect();
     constraints.push(Constraint::Min(0));
@@ -58,7 +102,8 @@ fn render_trap_surfaces(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             break;
         }
         let ratio = (*count as f64 / peak as f64).clamp(0.0, 1.0);
-        let label = format!("{name:<16} {count}");
+        // Padded, because the gauge centres its label: equal widths keep the columns aligned.
+        let label = format!("{name:<16} {count:<7}");
         if row_area.width >= 26 {
             let gauge = Gauge::default()
                 .ratio(ratio)
@@ -80,212 +125,6 @@ fn render_trap_surfaces(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
             );
         }
     }
-}
-
-fn render_waf_bridge_breakdown(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let m = &state.metrics;
-    let drop_col = if m.waf_action_drop > 0 { CRIT } else { SUBTLE };
-    let zwaf_col = if m.waf_detections > 0 { CRIT } else { BRAND };
-    let bridge_col = if m.waf_bridge_alerts > 0 { CRIT } else { BRAND };
-    let b = |c| Style::default().fg(c).add_modifier(Modifier::BOLD);
-    let s = Style::default().fg(SUBTLE);
-    let lines = vec![
-        Line::from(vec![
-            Span::styled("  Zero-Rule: ", s),
-            Span::styled(format!("SQLi:{} XSS:{} Shell:{} Proto:{} Rate:{}", m.waf_sqli, m.waf_xss, m.waf_shell, m.waf_proto, m.waf_rate), b(zwaf_col)),
-        ]),
-        Line::from(vec![
-            Span::styled("  Extra WAF: ", s),
-            Span::styled(format!("XXE:{} SSTI:{} NoSQLi:{} Probe:{}", m.waf_xxe, m.waf_ssti, m.waf_nosqli, m.waf_probe), b(zwaf_col)),
-        ]),
-        Line::from(vec![
-            Span::styled("  Coraza: ", s), Span::styled(format!("{} ", m.waf_coraza), b(BRAND)),
-            Span::styled("ModSecurity: ", s), Span::styled(format!("{} ", m.waf_modsecurity), b(BRAND)),
-            Span::styled("Cloudflare: ", s), Span::styled(format!("{} ", m.waf_cloudflare), b(BRAND)),
-            Span::styled("Other: ", s), Span::styled(m.waf_other.to_string(), b(BRAND)),
-        ]),
-        Line::from(vec![
-            Span::styled("  Actions -> ", Style::default().fg(MUTED)),
-            Span::styled("Tarpit: ", s), Span::styled(format!("{:<6}", m.waf_action_tarpit), b(BRAND)),
-            Span::styled("  Drop: ", s), Span::styled(m.waf_action_drop.to_string(), b(drop_col)),
-        ]),
-        Line::from(vec![
-            Span::styled("  Totals -> Zero-Rule: ", s), Span::styled(format!("{:<5}", m.waf_detections), b(zwaf_col)),
-            Span::styled(" WAF Bridge: ", s), Span::styled(m.waf_bridge_alerts.to_string(), b(bridge_col)),
-        ]),
-    ];
-    frame.render_widget(Paragraph::new(lines).block(card_block("ZERO-RULE & WAF BRIDGE BREAKDOWN", SUBTLE)), area);
-}
-
-fn render_exploit_breakdown(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let kinds = &state.metrics.exploit_by_kind;
-    let lines = if kinds.is_empty() {
-        vec![Line::from(Span::styled(
-            "  No SIMD exploit trap signatures triggered yet.",
-            Style::default().fg(MUTED),
-        ))]
-    } else {
-        kinds
-            .chunks(2)
-            .take(3)
-            .map(|pair| {
-                let mut spans = Vec::new();
-                for (i, (kind, count)) in pair.iter().enumerate() {
-                    if i > 0 {
-                        spans.push(Span::styled("  ·  ", Style::default().fg(MUTED)));
-                    } else {
-                        spans.push(Span::raw("  "));
-                    }
-                    spans.push(Span::styled(format!("{kind}: "), Style::default().fg(SUBTLE)));
-                    spans.push(Span::styled(
-                        count.to_string(),
-                        Style::default().fg(WARN).add_modifier(Modifier::BOLD),
-                    ));
-                }
-                Line::from(spans)
-            })
-            .collect()
-    };
-    frame.render_widget(
-        Paragraph::new(lines).block(card_block("SIMD EXPLOIT SIGNATURES", SUBTLE)),
-        area,
-    );
-}
-
-fn render_canary_and_outbox(frame: &mut Frame<'_>, area: Rect, state: &TuiState) {
-    let m = &state.metrics;
-    let mut lines = vec![section_title("CANARY REGISTRY (SQLite WAL)")];
-    match &state.store {
-        Some(st) => {
-            let c = st.counts;
-            let revoked = c.canaries_total.saturating_sub(c.canaries_active);
-            lines.push(stat_line(
-                "Active / Total / Rev",
-                &format!("{} / {} / {}", c.canaries_active, c.canaries_total, revoked),
-                if revoked > 0 { WARN } else { BRAND },
-            ));
-            lines.push(stat_line(
-                "Trips / Audit Events",
-                &format!("{} / {}", c.canary_trips, c.audit_events),
-                BRAND,
-            ));
-            lines.push(section_title("TRANSACTIONAL OUTBOX"));
-            lines.push(stat_line(
-                "Pending / Delivered",
-                &format!("{} / {}", c.outbox_pending, c.outbox_delivered),
-                if c.outbox_pending > 0 { WARN } else { BRAND },
-            ));
-            lines.push(stat_line(
-                "Dead-Letter",
-                &if c.outbox_dead_letter > 0 {
-                    format!("{}  (press [x] to requeue)", c.outbox_dead_letter)
-                } else {
-                    "0".to_owned()
-                },
-                if c.outbox_dead_letter > 0 { CRIT } else { SUBTLE },
-            ));
-        }
-        None => {
-            lines.push(Line::from(Span::styled(
-                "  (no SQLite DB — pass --config or --sqlite-path)",
-                Style::default().fg(MUTED),
-            )));
-        }
-    }
-    lines.push(section_title("CILIUM TETRAGON & ENFORCERS"));
-    lines.push(stat_line(
-        "Tetragon Events / Trips",
-        &format!("{} / {} (reconn:{})", m.tetragon_events, m.tetragon_trips, m.tetragon_reconnects),
-        if m.tetragon_trips > 0 { WARN } else if m.tetragon_events > 0 { OK } else { SUBTLE },
-    ));
-    lines.push(stat_line(
-        "Enforcer OK / Err",
-        &format!("{} / {}", m.enforcer_ok, m.enforcer_err),
-        if m.enforcer_err > 0 { CRIT } else if m.enforcer_ok > 0 { OK } else { SUBTLE },
-    ));
-    lines.push(stat_line(
-        "XDP / CF / CS / Alerts",
-        &format!("{} / {} / {} / {}", m.enforcer_xdp_ok, m.enforcer_cloudflare_ok, m.enforcer_crowdsec_ok, m.enforcer_alert_ok),
-        if m.enforcer_xdp_ok > 0 { OK } else { BRAND },
-    ));
-    lines.push(stat_line(
-        "XDP drop/pass (v4/v6)",
-        &format!("{}/{} drop · {}/{} pass", m.xdp_drop_v4, m.xdp_drop_v6, m.xdp_pass_v4, m.xdp_pass_v6),
-        if m.xdp_drop_v4 > 0 || m.xdp_drop_v6 > 0 { CRIT } else { SUBTLE },
-    ));
-    lines.push(stat_line(
-        "PQ Mesh (PQ/AE/Heal/Rev)",
-        &format!("{}/{}/{}/{}", m.peer_pq_verified, m.peer_anti_entropy_synced, m.peer_self_heal_requeued, m.peer_revoked_rejected),
-        if m.peer_revoked_rejected > 0 { CRIT } else if m.peer_pq_verified > 0 || m.peer_anti_entropy_synced > 0 { OK } else { SUBTLE },
-    ));
-    lines.push(section_title("PARALLEL DECEPTION & SANDBOX"));
-    lines.push(stat_line(
-        "Decoy Redis/MySQL/ES/PG",
-        &format!("{} / {} / {} / {}", m.decoy_redis, m.decoy_mysql, m.decoy_elastic, m.decoy_postgres),
-        if m.decoy_service_events > 0 { WARN } else { SUBTLE },
-    ));
-    lines.push(stat_line(
-        "H3 / WS / LLM (H/S)",
-        &format!("{} / {} / ({}/{})", m.http3_requests, m.websocket_upgrades, m.llm_calls_http, m.llm_calls_ssh),
-        if m.llm_calls_http > 0 || m.llm_calls_ssh > 0 { OK } else { SUBTLE },
-    ));
-    lines.push(stat_line(
-        "SSH Lateral / Campaigns",
-        &format!("{} / {}", m.ssh_lateral_movement, state.campaigns.len()),
-        if m.ssh_lateral_movement > 0 || !state.campaigns.is_empty() { CRIT } else { SUBTLE },
-    ));
-    let landlock_ok = m.landlock_enforced.is_some_and(|v| v > 0.0);
-    lines.push(stat_line(
-        "Kernel Sandbox",
-        if landlock_ok { "Landlock: ENFORCED" } else { "Landlock: host-only" },
-        if landlock_ok { OK } else { SUBTLE },
-    ));
-    lines.push(section_title("BACKPRESSURE & GUARDS"));
-    lines.push(stat_line(
-        "Fail-open / Inline shed",
-        &format!("{} / {}", m.inline_fail_open, m.inline_shed),
-        if m.inline_fail_open > 0 || m.inline_shed > 0 { WARN } else { SUBTLE },
-    ));
-    lines.push(stat_line(
-        "Tarpit shed (HTTP/SSH)",
-        &format!("{} / {}", m.tarpit_shed, m.ssh_tarpit_shed),
-        if m.tarpit_shed > 0 || m.ssh_tarpit_shed > 0 { WARN } else { SUBTLE },
-    ));
-    lines.push(stat_line(
-        "Conn shed (HTTP/SSH)",
-        &format!("{} / {}", m.http_connections_shed, m.ssh_connections_shed),
-        if m.http_connections_shed > 0 || m.ssh_connections_shed > 0 { CRIT } else { SUBTLE },
-    ));
-    lines.push(stat_line(
-        "PROXYv2 rej (HTTP/SSH)",
-        &format!("{} / {}", m.proxy_v2_rejected, m.ssh_proxy_v2_rejected),
-        if m.proxy_v2_rejected > 0 || m.ssh_proxy_v2_rejected > 0 { CRIT } else { SUBTLE },
-    ));
-    lines.push(stat_line(
-        "TLS / Auth / Sanitizer",
-        &format!("{} / {} / {}", m.tls_handshake_errors, m.ingest_auth_failed, m.ssh_sanitizer_blocked),
-        if m.tls_handshake_errors > 0 || m.ingest_auth_failed > 0 || m.ssh_sanitizer_blocked > 0 { WARN } else { SUBTLE },
-    ));
-    lines.push(stat_line(
-        "Persist Dropped",
-        &m.persist_dropped.to_string(),
-        if m.persist_dropped > 0 { CRIT } else { SUBTLE },
-    ));
-    if let Some(check) = state.check_addr.as_deref() {
-        lines.push(stat_line("Check Listener", check, BRAND));
-    }
-
-    frame.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: true }).block(double_block("CANARIES & HEALTH", SUBTLE)),
-        area,
-    );
-}
-
-fn section_title(title: &str) -> Line<'_> {
-    Line::from(vec![
-        Span::styled("// ", Style::default().fg(SUBTLE)),
-        Span::styled(title, Style::default().fg(BRAND).add_modifier(Modifier::BOLD)),
-    ])
 }
 
 fn compact_bar(val: u64, peak: u64, width: usize) -> String {

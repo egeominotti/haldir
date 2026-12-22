@@ -10,33 +10,37 @@ use super::actions::extract_ip_from_target;
 use super::filters::InspectTarget;
 pub use super::modals_confirm::export_snapshot_json;
 pub(crate) use super::modals_confirm::{render_confirm_modal, render_help_modal};
+use super::sanitize::clean_text;
 use super::state::TuiState;
-use super::ui::{BRAND, CRIT, FG, MUTED, OK, SUBTLE, WARN, decision_color, double_block};
+use super::timefmt::format_full_time;
+use super::ui::{BRAND, CRIT, FG, MUTED, OK, SUBTLE, WARN, base_style, decision_color, double_block};
 
 /// Renders the centered Forensic Kill-Chain Inspector modal (`Enter` / double-click / right-click).
 pub(crate) fn render_detail_modal(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
     let popup = centered_rect(area, 82, 22);
     state.hitboxes.modal_rect = Some(popup);
     frame.render_widget(Clear, popup);
-    let actor_ip = state.selected_actor_ip();
-    let (title, border, mut lines) = match state.selected_inspect_target() {
+    let target = state.selected_unban_target();
+    let (title, border, mut lines) = match state.action_target() {
         Some(InspectTarget::Event(ev)) => {
             let dec_color = decision_color(&ev.decision);
             let shadow_text =
                 if ev.shadow_mode { "YES (shadow / observe-only)" } else { "NO (enforced)" };
             let shadow_color = if ev.shadow_mode { WARN } else { OK };
+            let time =
+                if ev.timestamp_ms > 0 { format_full_time(ev.timestamp_ms) } else { ev.time.clone() };
             (
                 "INCIDENT INSPECTOR — AUDIT EVENT & KILL-CHAIN",
                 BRAND,
                 vec![
-                    detail_line("Timestamp (UTC)", &ev.time, BRAND),
+                    detail_line("Timestamp (UTC)", &time, BRAND),
                     detail_line("Decision", &ev.decision, dec_color),
                     detail_line("Actor Class", &ev.actor_class, BRAND),
                     detail_line("Actor Key", &ev.actor, FG),
                     detail_line("Shadow Mode", shadow_text, shadow_color),
                     Line::from(""),
                     section_header("REASON / URI / WAF RULE"),
-                    Line::from(Span::styled(ev.reason.clone(), Style::default().fg(FG))),
+                    Line::from(Span::styled(clean_text(&ev.reason).into_owned(), Style::default().fg(FG))),
                 ],
             )
         }
@@ -64,15 +68,15 @@ pub(crate) fn render_detail_modal(frame: &mut Frame<'_>, area: Rect, state: &mut
         ),
     };
 
-    if let Some(ip) = actor_ip {
+    if let Some(target) = target {
         lines.push(Line::from(""));
         lines.push(section_header("ACTOR KILL-CHAIN SUMMARY"));
-        let ip_str = ip.to_string();
+        let concerns = |raw: &str| extract_ip_from_target(raw).is_some_and(|ip| target.covers(ip));
         let mut count = 0usize;
         let mut reasons: BTreeSet<&str> = BTreeSet::new();
         let (mut newest, mut oldest) = (None::<&str>, None::<&str>);
         for ev in &state.events {
-            if extract_ip_from_target(&ev.actor) == Some(ip) {
+            if concerns(&ev.actor) {
                 count = count.saturating_add(1);
                 if newest.is_none() {
                     newest = Some(ev.time.as_str());
@@ -84,7 +88,7 @@ pub(crate) fn render_detail_modal(frame: &mut Frame<'_>, area: Rect, state: &mut
         let active_bans = state
             .bans
             .iter()
-            .filter(|b| extract_ip_from_target(&b.target) == Some(ip))
+            .filter(|b| concerns(&b.target) || b.target.parse() == Ok(target))
             .count();
         let span_txt = match (oldest, newest) {
             (Some(a), Some(b)) if a != b => format!("{a} -> {b} UTC"),
@@ -92,7 +96,7 @@ pub(crate) fn render_detail_modal(frame: &mut Frame<'_>, area: Rect, state: &mut
             _ => "no retained audit rows".to_owned(),
         };
         let surfaces: String = reasons.into_iter().take(4).collect::<Vec<_>>().join(" · ");
-        lines.push(detail_line("Actor IP", &ip_str, BRAND));
+        lines.push(detail_line("Actor", &target.to_string(), BRAND));
         lines.push(detail_line(
             "Events / Active Bans",
             &format!("{count} event(s) · {active_bans} active ban(s) · {span_txt}"),
@@ -111,10 +115,10 @@ pub(crate) fn render_detail_modal(frame: &mut Frame<'_>, area: Rect, state: &mut
 
     let mut btn_spans: Vec<Span<'static>> = Vec::new();
     let mut cursor_x = parts[1].x;
-    if let Some(ip) = actor_ip
+    if let Some(target) = target
         && !state.is_demo
     {
-        let lbl = format!(" [ u: Unban {ip} ] ");
+        let lbl = format!(" [ u: Unban {target} ] ");
         let w = u16::try_from(lbl.chars().count()).unwrap_or(24).min(parts[1].width);
         state.hitboxes.modal_primary_btn = Some(Rect::new(cursor_x, parts[1].y, w, 1));
         cursor_x = cursor_x.saturating_add(w).saturating_add(2);
@@ -137,7 +141,7 @@ pub(crate) fn render_detail_modal(frame: &mut Frame<'_>, area: Rect, state: &mut
 }
 
 pub(crate) fn modal_block(title: &str, border_color: Color) -> Block<'_> {
-    double_block(title, border_color).style(Style::default().bg(Color::Black))
+    double_block(title, border_color).style(base_style())
 }
 
 pub(crate) fn section_header(title: &str) -> Line<'_> {
@@ -150,7 +154,10 @@ pub(crate) fn section_header(title: &str) -> Line<'_> {
 fn detail_line(label: &str, value: &str, color: Color) -> Line<'static> {
     Line::from(vec![
         Span::styled(format!("{label:<18} "), Style::default().fg(SUBTLE)),
-        Span::styled(value.to_owned(), Style::default().fg(color).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            clean_text(value).into_owned(),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
     ])
 }
 

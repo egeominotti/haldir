@@ -26,7 +26,8 @@ const DEFAULT_PROXY_V2_TIMEOUT_MS: u64 = 250;
 const DEFAULT_TLS_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_HEADER_READ_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_BODY_READ_TIMEOUT_SECS: u64 = 5;
-const DEFAULT_PERSIST_PERMITS: usize = 256;
+/// Half of the SQLite writer queue: a burst of bans leaves room for the outbox and for unbans.
+const DEFAULT_PERSIST_PERMITS: usize = haldir_storage::store::DEFAULT_STORE_QUEUE_CAPACITY / 2;
 const DEFAULT_TARPIT_CHUNK_DELAY_MS: u64 = 250;
 const DEFAULT_TARPIT_MAX_CHUNKS: usize = 32;
 const DEFAULT_TARPIT_MAX_SESSIONS: usize = 256;

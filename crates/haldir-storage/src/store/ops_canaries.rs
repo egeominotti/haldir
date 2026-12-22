@@ -1,4 +1,4 @@
-use haldir_core::{AuditRecord, CanaryId, RegisteredCanary};
+use haldir_core::{AuditRecord, CanaryId, CanaryKind, RegisteredCanary};
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::codec::{
@@ -202,6 +202,20 @@ pub(super) fn op_count_rows(conn: &Connection) -> Result<StoreCounts, StorageErr
         })?
     };
 
+    // Labels the canary scanner itself puts on a match; every other surface uses its own name.
+    // `every_label_of_the_real_scanner_counts_as_a_canary_hit` fails if the scanner gains one.
+    let (scanned, scanned_html) = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT COUNT(*), COALESCE(SUM(kind = ?1), 0)
+             FROM canary_trips
+             WHERE source IN ('path', 'query', 'cookie', 'x_api_key', 'authorization_bearer',
+                              'authorization_sigv4', 'ssh_command', 'ssh_pubkey')",
+        )?;
+        stmt.query_row([canary_kind_str(CanaryKind::SemanticNonce)], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?
+    };
+
     let (canaries_total, canaries_active) = {
         let mut stmt = conn.prepare_cached(
             "SELECT COUNT(*),
@@ -234,6 +248,8 @@ pub(super) fn op_count_rows(conn: &Connection) -> Result<StoreCounts, StorageErr
         canaries_total: to_u64(canaries_total),
         canaries_active: to_u64(canaries_active),
         canary_trips: to_u64(canary_trips),
+        canary_trips_metered: to_u64(canary_trips.saturating_sub(scanned)),
+        canary_trips_html: to_u64(scanned_html),
         outbox_pending: to_u64(outbox_pending),
         outbox_delivered: to_u64(outbox_delivered),
         outbox_dead_letter: to_u64(outbox_dead_letter),

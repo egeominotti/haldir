@@ -29,6 +29,18 @@ pub enum CliError {
     Ssh(#[from] haldir_ssh::SshError),
     #[error("LLM backend error: {0}")]
     Llm(#[from] haldir_llm::LlmError),
+    #[error("connect {addr} failed: {source}")]
+    Connect {
+        addr: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("no answer from {url} within {secs:.1} s")]
+    NoAnswer { url: String, secs: f64 },
+    #[error("daemon not available at {url}: {reason}")]
+    DaemonOffline { url: String, reason: String },
+    #[error("{0}")]
+    Unban(String),
     #[error("simulation error: {0}")]
     Sim(String),
     #[error("serialization error: {0}")]

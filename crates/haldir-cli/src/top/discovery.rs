@@ -3,11 +3,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use haldir_core::{ActorKey, DeploymentMode, EnforcementAction, EnforcementCommand, HaldirConfig};
-use haldir_storage::SqliteStore;
+use haldir_storage::{SqliteStore, StorageError};
 
 use super::client::now_unix_ms;
+use super::timefmt::{format_elapsed, format_event_time};
 use super::state::{BanRow, EventRow, MAX_AUDIT_EVENTS, StoreSnapshot, StoreView};
 
+const MAX_SAVED_BANS: usize = 100_000;
 pub(crate) const DEFAULT_METRICS_URL: &str = "http://127.0.0.1:9090/metrics";
 
 /// Resolved telemetry target after CLI overrides and optional `haldir.toml` auto-discovery.
@@ -19,6 +21,8 @@ pub struct DiscoveredConfig {
     pub mode_label: String,
     pub config_source: Option<PathBuf>,
     pub ingest_secret_env: Option<String>,
+    /// Why a configuration file that should have been used was not.
+    pub problem: Option<String>,
 }
 
 impl DiscoveredConfig {
@@ -43,10 +47,13 @@ pub fn discover_config(
         Some(path) => vec![path.to_path_buf()],
         None => vec![PathBuf::from("haldir.toml"), PathBuf::from("/etc/haldir/haldir.toml")],
     };
-    let loaded = candidates.into_iter().find_map(|path| {
-        let raw = fs::read_to_string(&path).ok()?;
-        let cfg = HaldirConfig::from_toml(&raw).ok()?;
-        Some((path, cfg))
+    let mut problem = None;
+    let loaded = candidates.into_iter().find_map(|path| match load_config(&path, explicit_config.is_some()) {
+        Ok(cfg) => cfg.map(|cfg| (path, cfg)),
+        Err(reason) => {
+            let _ = problem.get_or_insert(reason);
+            None
+        }
     });
 
     if let Some((path, cfg)) = loaded {
@@ -75,6 +82,7 @@ pub fn discover_config(
             mode_label,
             config_source: Some(path),
             ingest_secret_env: Some(cfg.canary.ingest_secret_env),
+            problem,
         };
     }
 
@@ -85,7 +93,19 @@ pub fn discover_config(
         mode_label: "live poll".to_owned(),
         config_source: None,
         ingest_secret_env: None,
+        problem,
     }
+}
+
+/// Reads one candidate file. A default location that does not exist is normal; every other failure
+/// is reported, because the dashboard would otherwise watch the wrong daemon without saying so.
+fn load_config(path: &Path, required: bool) -> Result<Option<HaldirConfig>, String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !required => return Ok(None),
+        Err(err) => return Err(format!("cannot read {}: {err}", path.display())),
+    };
+    HaldirConfig::from_toml(&raw).map(Some).map_err(|err| format!("cannot use {}: {err}", path.display()))
 }
 
 pub(crate) fn normalize_connect_host(addr: &str) -> String {
@@ -102,17 +122,26 @@ pub(crate) fn normalize_connect_host(addr: &str) -> String {
 }
 
 /// Reads table counts, active delivered bans, and recent audit events from SQLite WAL.
-pub async fn read_store_view(store: &SqliteStore) -> Option<StoreView> {
-    let counts = store.count_rows_async().await.ok()?;
+pub async fn read_store_view(store: &SqliteStore) -> Result<StoreView, StorageError> {
+    read_store(store, true).await
+}
+
+/// [`read_store_view`] without the ban list, for when the daemon already supplied the live one.
+pub(crate) async fn read_store_without_bans(store: &SqliteStore) -> Result<StoreView, StorageError> {
+    read_store(store, false).await
+}
+
+async fn read_store(store: &SqliteStore, with_bans: bool) -> Result<StoreView, StorageError> {
+    let counts = store.count_rows_async().await?;
     let now_ms = now_unix_ms();
-    let enforcements = store
-        .list_active_enforcements_async(now_ms, 100_000)
-        .await
-        .unwrap_or_default();
-    let active_enforcements = enforcements.len();
+    let enforcements = if with_bans {
+        store.list_active_enforcements_async(now_ms, MAX_SAVED_BANS).await?
+    } else {
+        Vec::new()
+    };
     let ban_rows: Vec<BanRow> =
         enforcements.iter().rev().map(|cmd| format_ban_row(cmd, now_ms)).collect();
-    let mut audits = store.list_audit_events_async(MAX_AUDIT_EVENTS).await.unwrap_or_default();
+    let mut audits = store.list_audit_events_async(MAX_AUDIT_EVENTS).await?;
     let coordinated_campaigns = haldir_core::correlate_audit_records(&audits);
     audits.reverse();
     let recent_events: Vec<String> = audits
@@ -123,7 +152,8 @@ pub async fn read_store_view(store: &SqliteStore) -> Option<StoreView> {
     let event_rows: Vec<EventRow> = audits
         .into_iter()
         .map(|ev| EventRow {
-            time: format_clock_hms(ev.timestamp_ms),
+            timestamp_ms: ev.timestamp_ms,
+            time: format_event_time(ev.timestamp_ms, now_ms),
             decision: ev.decision,
             actor_class: format!("{:?}", ev.actor_class),
             actor: format_actor(&ev.actor),
@@ -131,10 +161,10 @@ pub async fn read_store_view(store: &SqliteStore) -> Option<StoreView> {
             shadow_mode: ev.shadow_mode,
         })
         .collect();
-    Some(StoreView {
+    Ok(StoreView {
         summary: StoreSnapshot {
             counts,
-            active_enforcements,
+            active_enforcements: ban_rows.len(),
             recent_events,
             coordinated_campaigns: coordinated_campaigns.clone(),
         },
@@ -171,7 +201,7 @@ fn format_ban_row(cmd: &EnforcementCommand, now_ms: u64) -> BanRow {
         action: action.to_owned(),
         target,
         status,
-        created: format_clock_hms(cmd.created_at_ms),
+        created: format_event_time(cmd.created_at_ms, now_ms),
     }
 }
 
@@ -182,21 +212,6 @@ pub(crate) fn format_actor(actor: &ActorKey) -> String {
             format!("sess:{ip}:{}", short_hex(fingerprint.get(..3).unwrap_or(&[])))
         }
         ActorKey::Workload { namespace, pod, .. } => format!("pod:{namespace}/{pod}"),
-    }
-}
-
-pub(crate) fn format_clock_hms(unix_ms: u64) -> String {
-    let secs = (unix_ms / 1_000) % 86_400;
-    format!("{:02}:{:02}:{:02}", secs / 3_600, (secs % 3_600) / 60, secs % 60)
-}
-
-pub(crate) fn format_elapsed(total_secs: u64) -> String {
-    if total_secs >= 3_600 {
-        format!("{}h{:02}m", total_secs / 3_600, (total_secs % 3_600) / 60)
-    } else if total_secs >= 60 {
-        format!("{}m{:02}s", total_secs / 60, total_secs % 60)
-    } else {
-        format!("{total_secs}s")
     }
 }
 

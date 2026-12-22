@@ -16,25 +16,37 @@ use super::ops_ops::{
 };
 use super::ops_outbox::{
     op_ack_outbox, op_claim_pending_outbox, op_list_active_delivered_enforcements,
-    op_nack_outbox, op_record_trip_atomic,
+    op_nack_outbox,
 };
 use super::ops_peer::op_record_peer_sync_durable;
+use super::ops_trips::{MAX_TRIP_BATCH, op_record_trips};
 use super::{StorageError, StoreMsg};
 
 pub(super) fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<StoreMsg>) {
-    while let Ok(msg) = rx.recv() {
+    // The message that ended a batch of trips, handled next so the queue order is kept.
+    let mut deferred = None;
+    while let Some(msg) = deferred.take().or_else(|| rx.recv().ok()) {
         match msg {
             StoreMsg::UpsertActor { actor, reply } => reply.send(op_upsert_actor(&conn, &actor)),
             StoreMsg::GetActor { key, reply } => reply.send(op_get_actor(&conn, &key)),
             StoreMsg::UpsertSession { session, reply } => {
                 reply.send(op_upsert_session(&conn, &session))
             }
-            StoreMsg::RecordTripAtomic {
-                trip,
-                cmds,
-                audit,
-                reply,
-            } => reply.send(op_record_trip_atomic(&mut conn, &trip, &cmds, &audit)),
+            StoreMsg::RecordTripAtomic(first) => {
+                let mut batch = vec![first];
+                while batch.len() < MAX_TRIP_BATCH
+                    && let Ok(msg) = rx.try_recv()
+                {
+                    match msg {
+                        StoreMsg::RecordTripAtomic(trip) => batch.push(trip),
+                        other => {
+                            deferred = Some(other);
+                            break;
+                        }
+                    }
+                }
+                op_record_trips(&mut conn, batch);
+            }
             StoreMsg::RecordPeerSyncDurable { cmd, audit, reply } => {
                 reply.send(op_record_peer_sync_durable(&mut conn, &cmd, &audit))
             }

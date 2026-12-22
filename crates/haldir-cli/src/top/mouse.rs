@@ -91,7 +91,7 @@ impl TuiState {
             .find(|(_, rect)| rect_contains(*rect, col, row))
             .map(|(t, r)| (*r, *t))
         {
-            self.tab = tab;
+            self.set_tab(tab);
             self.search_editing = false;
             self.hitboxes.last_click = None;
             return KeyOutcome::Continue;
@@ -117,8 +117,10 @@ impl TuiState {
                 prev_row == row && now_ms.saturating_sub(prev_ms) <= DOUBLE_CLICK_MS
             });
             self.hitboxes.last_click = Some((col, row, now_ms));
-            if self.select_list_index(target_idx) && is_double && self.selected_inspect_target().is_some() {
-                self.show_detail = true;
+            // The second click must land on the row the first one highlighted.
+            let same_record = self.active_pos() == target_idx;
+            if self.pin_row(target_idx) && is_double && same_record {
+                self.open_inspector();
             }
             return KeyOutcome::Continue;
         }
@@ -137,8 +139,8 @@ impl TuiState {
         {
             let rel_row = usize::from(row.saturating_sub(list_rect.y));
             let target_idx = self.hitboxes.list_start_idx.saturating_add(rel_row);
-            if self.select_list_index(target_idx) && self.selected_inspect_target().is_some() {
-                self.show_detail = true;
+            if self.pin_row(target_idx) {
+                self.open_inspector();
             }
         }
         KeyOutcome::Continue
@@ -158,10 +160,10 @@ impl TuiState {
             .modal_rect
             .is_some_and(|r| rect_contains(r, col, row));
 
-        if let Some(ip) = self.confirm_unban {
+        if let Some(target) = self.confirm_unban {
             if hit_primary {
                 self.confirm_unban = None;
-                return KeyOutcome::ConfirmUnban(ip);
+                return KeyOutcome::ConfirmUnban(target);
             }
             if hit_secondary || !inside_modal {
                 self.confirm_unban = None;
@@ -180,10 +182,10 @@ impl TuiState {
         }
         if self.show_detail {
             if hit_primary {
-                self.show_detail = false;
                 self.request_unban_selected();
+                self.close_inspector();
             } else if hit_secondary || !inside_modal {
-                self.show_detail = false;
+                self.close_inspector();
             }
             return KeyOutcome::Continue;
         }
@@ -196,20 +198,15 @@ impl TuiState {
     fn apply_footer_action(&mut self, action: FooterAction) -> KeyOutcome {
         match action {
             FooterAction::Search => {
-                if matches!(self.tab, ActiveTab::Overview | ActiveTab::Bans | ActiveTab::Maze) {
-                    self.search_editing = true;
-                }
+                self.start_search();
                 KeyOutcome::Continue
             }
             FooterAction::Filter => {
-                self.filter = self.filter.next();
-                self.reset_selections();
+                self.cycle_filter();
                 KeyOutcome::Continue
             }
             FooterAction::Inspect => {
-                if self.selected_inspect_target().is_some() {
-                    self.show_detail = true;
-                }
+                self.open_inspector();
                 KeyOutcome::Continue
             }
             FooterAction::Unban => {
@@ -231,37 +228,5 @@ impl TuiState {
             }
             FooterAction::Quit => KeyOutcome::Quit,
         }
-    }
-
-    fn select_list_index(&mut self, index: usize) -> bool {
-        match self.tab {
-            ActiveTab::Bans => {
-                let len = self.filtered_bans().len();
-                if index < len {
-                    self.ban_selected = index;
-                    return true;
-                }
-            }
-            ActiveTab::Overview => {
-                let len = self.filtered_events().len();
-                if index < len {
-                    self.event_scroll = index;
-                    return true;
-                }
-            }
-            ActiveTab::Maze => {
-                let len = if self.maze.is_some() {
-                    self.demo_hop_log.len()
-                } else {
-                    self.live_maze_events().len()
-                };
-                if index < len {
-                    self.hop_scroll = index;
-                    return true;
-                }
-            }
-            ActiveTab::Traps => {}
-        }
-        false
     }
 }

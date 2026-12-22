@@ -2,6 +2,7 @@ use std::fmt::Write as _;
 use std::io::IsTerminal;
 
 pub use super::metrics_parse::parse_prometheus_metrics;
+use super::sanitize::clean_text;
 use super::state::DashboardState;
 
 const BOX_INNER_WIDTH: usize = 76;
@@ -46,8 +47,11 @@ pub fn render_dashboard(state: &DashboardState, opts: RenderOptions) -> String {
         let hint = "HINT: start with 'haldir run --config haldir.toml' or 'haldir top --demo'";
         push_box_line(&mut out, hint, yellow, white, reset);
     }
-    if let Some(err) = state.error_note.as_deref() {
-        push_box_line(&mut out, &format!("NOTE: {err}"), yellow, white, reset);
+    for note in state.error_note.iter().flat_map(|notes| notes.lines()) {
+        let text: Vec<char> = format!("NOTE: {note}").chars().collect();
+        for part in text.chunks(BOX_INNER_WIDTH.saturating_sub(2)) {
+            push_box_line(&mut out, &part.iter().collect::<String>(), yellow, white, reset);
+        }
     }
 
     let m = &state.metrics;
@@ -159,12 +163,9 @@ fn render_bar(done: usize, total: usize) -> String {
 }
 
 fn truncate_chars(input: &str, max_chars: usize) -> String {
-    let clean: String = input
-        .chars()
-        .map(|ch| if matches!(ch, '\n' | '\r' | '\t') { ' ' } else { ch })
-        .collect();
+    let clean = clean_text(input);
     if clean.chars().count() <= max_chars {
-        return clean;
+        return clean.into_owned();
     }
     if max_chars <= 3 {
         return clean.chars().take(max_chars).collect();
