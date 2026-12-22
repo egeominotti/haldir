@@ -2,6 +2,20 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Haldir Sentinel Trainer v4 Scientific Upgrades (`feat/sentinel-train-v4-scientific`, Tasks 1–4)
+
+- **Scope & Compatibility (`f43beb2`, `ad03bd1`, `eebb486`, `4a8fd0a`)**:
+  - Pure-Rust scientific training upgrades strictly inside `crates/haldir-sentinel-train` (zero runtime changes, zero new external crates, **100% `.hmdl` v1 wire- and schema-compatible**: `DualHeadDilatedConvMlpV1`, `2,098,548` params, `53` tensors).
+  - **Outlier Exposure (OE) Margin Loss (`nn_bwd.rs`, `ad03bd1`)**: *ANADOE (2025)* / *IEEE TDSC Outlier Exposure* — benign MSE (`ae_loss_weight = 0.5`) plus attack margin hinge `--ae-oe-weight 0.25` / `--ae-oe-margin 2.0` with exact analytic gradients (zero gradient when `mse >= margin`); legacy `backward_sample` / `forward_sample_loss` preserved.
+  - **Anti-Shortcut Augmentation & Behavioral GroupDRO (`augment.rs`, `eebb486`)**: *Guida et al. (IEEE TDSC 2026)* / `arXiv (Sep 2026)` — deterministic `SplitMix64` perturbations (`status_dropout = 0.50`, `proxy_header_jitter = true` `{-128, -64, +64, +128}` Q8.8 on `idx 17`, `timing_jitter = true` `[-64, +64]` Q8.8 on `idx 0` syncing `idx 1` and `summary[1..=5]`, `shortcut_dropout = 0.12` on `idx 10+12` / `idx 23`; all disabled by `--no-augment`) plus 12-cohort zero-PII GroupDRO (`--dro-eta 0.05`, mean-normalized weights clamped `[0.5, 4.0]`).
+  - **Contamination-Robust PU / Trimmed Loss & INT8 QAT/STE (`pu_trim.rs`, `qat.rs`, `nn_train.rs`, `cli_args.rs`, `4a8fd0a`)**: *PUMD (2026)* / *FLANDRE* (`arXiv Jul 2026`) (`--trim-fraction 0.02`, `trim_warmup_epochs = 2`, `trim_floor_weight = 0.10`, trimming benign rows strictly above the `(1 - trim_fraction)` prior-epoch unweighted loss quantile) and *Octo (USENIX/IEEE 2024–2025)* (`--qat-epochs 3`, active when `epochs >= 2 && epoch + qat_epochs >= epochs`, symmetric per-output-channel INT8 fake quantization matching `quantize_row_i8` on all 15 quantized 2D weight tensors with `f32` biases/RMSNorm gammas and STE updates to master weights).
+  - Thread-count deterministic (`threads = 1` vs `4`) end-to-end tests in `crates/haldir-sentinel-train/tests/trainer_v4_scientific.rs`.
+- **Public Docs & Citations**:
+  - Updated `docs-site/src/content/docs/docs/{sentinel,benchmarks}.mdx`, `docs/design-docs/index.md`, and `claude-progress.md` with verified CLI flags/defaults and all 4 peer-reviewed / arXiv citations.
+  - *Next validation step (no `sentinel-v4.hmdl` eval numbers fabricated)*: retrain `sentinel-v4.hmdl` on real 7-server Caddy logs + synthetic windows and run Proxmox KVM A/B `eval-sentinel-proxmox.sh` (`sentinel-v3.hmdl` vs. `sentinel-v4.hmdl`, purging the ephemeral VM afterward) before promoting any node out of `mode = "shadow"`.
+  - Untracked `scripts/eval-sentinel-proxmox.sh` and `scripts/sentinel_eval/` were left untouched and excluded from commits.
+- **Verification**: `./scripts/verify-all.sh` (exit `0`: 8/8 invariants across `368` files/`15` entrypoints, shell syntax, `test-install.sh`, Clippy `-D warnings`, `554/554` workspace tests across `98` suites, `everystate` TLA+, 200-seed DST `0` violations, Honeyval `F1=0.9091` / `0.0000` FP; `cargo-kani` skipped locally and verified in CI `formal-kani`) and `(cd docs-site && npm run build)` (exit `0`, `12` pages built in `824ms`).
+
 ## Cognitive Goal-Sink Tarpit (`feat/cognitive-goal-sink-tarpit`, Tasks 1–6)
 
 - **Config, Profiles & Stateless Token (`c66ebec`, `986777a`)**:

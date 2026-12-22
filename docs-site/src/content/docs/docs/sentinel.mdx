@@ -114,7 +114,7 @@ curl -s http://127.0.0.1:9090/metrics | grep haldir_sentinel
 
 ## Offline Pure-Rust Model Training (`haldir-sentinel-train`)
 
-Train custom models calibrated on **your own production traffic** using the standalone offline `haldir-sentinel-train` binary — 100% pure Rust, multi-threaded AdamW + Dropout, zero Python/PyTorch, zero PII stored:
+Train custom models calibrated on **your own production traffic** using the standalone offline `haldir-sentinel-train` binary — 100% pure Rust, multi-threaded deterministic AdamW + Dropout, zero Python/PyTorch, zero PII stored, and **100% `.hmdl` v1 wire- and schema-compatible** (`DualHeadDilatedConvMlpV1`, `2,098,548` learned parameters, `53` tensors; zero runtime or inference-latency changes in `haldir-sentinel`):
 
 ```bash title="Offline keygen, zero-PII extraction, training & ML-DSA-65 signing"
 # 1. Generate offline FIPS 204 ML-DSA-65 signing keypair (.sk stays mode 0600 on your offline workstation!)
@@ -151,6 +151,30 @@ haldir-sentinel-train verify-hmdl \
   --pk ~/.haldir-sentinel-pki/sentinel-model-mldsa65.pk
 ```
 
+### Trainer v4 Scientific Upgrades (`.hmdl` v1 Compatible)
+
+`haldir-sentinel-train train` enables four peer-reviewed training upgrades **by default** (`TrainConfig::default()`) while emitting the exact same `.hmdl` v1 format (`DualHeadDilatedConvMlpV1`, `2,098,548` learned params, `53` tensors) deployable to existing `haldir-sentinel` daemons with zero runtime changes. Each upgrade is individually toggleable for reproducible ablation studies:
+
+| Upgrade | CLI Flags & Defaults | Internal `TrainConfig` Defaults | Mechanism |
+| --- | --- | --- | --- |
+| **Outlier Exposure (OE) Margin Loss on AE** | `--ae-oe-weight 0.25`, `--ae-oe-margin 2.0` | `ae_loss_weight = 0.5` | Benign windows minimize `ae_loss_weight * mse`; attack windows with `mse < ae_oe_margin` incur hinge penalty `ae_oe_weight * (ae_oe_margin - mse)` (exact analytic gradients through `ae_dec -> SiLU -> ae_enc -> trunk3`, zero gradient once `mse >= ae_oe_margin`). |
+| **Anti-Shortcut Augmentation** | `--no-augment` (default `false`; disables all 4) | `status_dropout = 0.50`, `proxy_header_jitter = true` (`p = 0.50`), `timing_jitter = true` (`p = 0.50`), `shortcut_dropout = 0.12` | Deterministic per-sample `SplitMix64` perturbations on active rows only: masks HTTP status flags (`bits 5..=7`), shifts `client_header_count` (`idx 17`) by `{-128, -64, +64, +128}` Q8.8 (`±1..2` headers, clamped `[0, 4096]`), shifts `log2(dt_ms + 1)` (`idx 0`, `t >= 1`) by `[-64, +64]` Q8.8 (`±0.25`) while recomputing `dt_delta` (`idx 1`) and `summary[1..=5]` (`cv_dt` capped at `10.0`), and independently drops `prefix_bucket`+`same_prefix` (`idx 10`+`12`) or `accept_enc_modern` (`idx 23`). |
+| **Behavioral GroupDRO (12 Cohorts)** | `--dro-eta 0.05` (`0.0` disables updates) | `NUM_DOMAINS = 12`, weight clamp `[0.5, 4.0]` | Zero-PII cohort partition: 6 `Benign` cohorts (desktop browser, mobile/PWA, crawler, REST/ERP API, webhook/cron, other) and 2 cohorts each for `StealthAiAgent`, `EvasiveScraper`, and `SlowAttack`. Per-epoch update `q_d <- q_d * exp(dro_eta * (L_d - mean_L))`, normalized to mean active weight `1.0` and clamped to `[0.5, 4.0]`. |
+| **Contamination-Robust PU / Trimmed Loss** | `--trim-fraction 0.02` (clamped `<= 0.5`; `0.0` disables) | `trim_warmup_epochs = 2`, `trim_floor_weight = 0.10` | After warmup epochs, computes the deterministic `(1.0 - trim_fraction)` quantile `tau` of prior-epoch unweighted finite benign losses (`raw_cls + raw_ae`). Benign rows strictly above `tau` are multiplied by `0.10×` on both classification and benign AE loss to suppress unlabeled stealth bots in real logs. Attack rows are never trimmed. |
+| **INT8 QAT with Straight-Through Estimator** | `--qat-epochs 3` (`0` disables) | Activates when `epochs >= 2 && epoch + qat_epochs >= epochs` | Once per mini-batch, applies symmetric per-output-channel INT8 fake quantization matching `quantize_row_i8` (`[-127, 127]`, `scale = max_abs / 127.0`) across all 15 quantized 2D weight tensors (`in_proj`, `b{0..3}.{dw_w, pw}`, `trunk{1..3}`, `cls_head`, `ae_enc`, `ae_dec`); biases and RMSNorm gammas stay exact `f32`. Gradients from the fake-quantized forward/backward update `f32` master weights via STE prior to validation-NLL temperature scaling and `.hmdl` v1 export. |
+
+```bash title="Ablation example (trainer v4 defaults vs. disabling individual upgrades)"
+# CLI defaults: --epochs 12 --batch-size 32 --lr 0.002 --seed 42 --threads 0 (auto, 1..=32)
+#               --ae-oe-weight 0.25 --ae-oe-margin 2.0 --dro-eta 0.05 --trim-fraction 0.02 --qat-epochs 3
+haldir-sentinel-train train \
+  --benign /tmp/benign.hds --attacks /tmp/attacks.hds --sim /tmp/sim.hds \
+  --sk ~/.haldir-sentinel-pki/sentinel-model-mldsa65.sk \
+  --out ./sentinel-v4-ablation.hmdl \
+  --ae-oe-weight 0.0 --dro-eta 0.0 --trim-fraction 0.0 --qat-epochs 0 --no-augment
+```
+
+Other default `TrainConfig` parameters remain `weight_decay = 0.01`, `dropout = 0.15`, `label_smoothing = 0.04`, `--min-window-events 6`, and `--eval-stride 4`. Note that `--no-augment` disables the four input augmentations without disabling GroupDRO (`--dro-eta 0.0` disables GroupDRO independently).
+
 <span id="benchmarks" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
 ## Verified Performance & Adversarial Audit
@@ -166,3 +190,18 @@ Measured on Proxmox KVM Debian 13 Linux `6.12.118` (`AMD Ryzen 9 9950X`, pinned 
 | `/_haldir/check` A/B (`32,000` reqs, 16 threads) | `10,530 -> 10,497 req/s` (`-0.31%`), p50 `1.223 -> 1.221 ms` (`-0.16%`) | `~0.0%` hot-path delta |
 | Live `haldir-sentinel` Linux memory (`Pss`, idle -> saturated) | `1w`: **`4.75 -> 17.74 MiB`**; `4w`: `7.31 -> 20.30 MiB`; `16w`: `8.93 -> 23.75 MiB` | `< 64 MiB` systemd `MemoryMax` |
 | 7-server `sentinel-v3.hmdl` calibration (`235,436` windows: `2.66M` real reqs + `84k` sim) | Held-out `tarpit` **`0.0034%` benign FPR** / **`99.75%` attack recall** (`42,255` val); blind live tail (`594` sessions / 7 sites): **`0.00%` FP** (incl. ERP API & webhooks); 19-scenario OOD A/B (`570` windows + 20-user CGNAT): **`100.00%` precision**, **`0.00%` FPR (`0/270`, `B9` PASS)**, **`100.0%` tarpit recall** on `R1`/`R3`/`R5`/`R6`/`R7a`/`R7b`/`R8`/`R9` (`F1 = 88.89%` incl. `R2`/`R4` limits), bit-exact `1w` vs `4w` parity | Start in `mode = "shadow"`, promote to `"tarpit"` after live audit |
+
+<Aside type="note" title="sentinel-v4.hmdl Empirical Validation Status">
+  No `sentinel-v4.hmdl` evaluation numbers have been recorded yet — every Sentinel accuracy and throughput metric above reflects the verified `sentinel-v2.hmdl` / `sentinel-v3.hmdl` baselines. The next validation step is retraining `sentinel-v4.hmdl` on real 7-server Caddy logs plus synthetic windows and running an ephemeral Proxmox KVM A/B comparison via `eval-sentinel-proxmox.sh` (`sentinel-v3.hmdl` vs. `sentinel-v4.hmdl`, purging the VM afterward) before promoting any production node out of `mode = "shadow"`.
+</Aside>
+
+<span id="scientific-references" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Scientific References
+
+The `haldir-sentinel-train` v4 upgrades implement four peer-reviewed / arXiv techniques inside a pure-Rust, `.hmdl` v1-compatible trainer:
+
+1. **Outlier Exposure (OE) Margin Loss on Autoencoder** — *ANADOE (2025)* / *IEEE TDSC Outlier Exposure*: margin-hinge autoencoder separation (`--ae-oe-weight 0.25`, `--ae-oe-margin 2.0`) pushing attack reconstruction MSE above the margin to resolve the Autoencoder Generalization Paradox without unbounded divergence.
+2. **Anti-Shortcut Augmentation & Behavioral GroupDRO** — *Guida et al. (IEEE TDSC 2026)* / `arXiv (Sep 2026)`: deterministic proxy-header, timing, and shortcut-feature perturbations paired with 12-cohort exponentiated-gradient GroupDRO (`--dro-eta 0.05`, `--no-augment`) to eliminate reverse-proxy header and synthetic timing shortcuts.
+3. **Contamination-Robust PU / Trimmed Loss** — *PUMD (2026)* / *FLANDRE* (`arXiv Jul 2026`): post-warmup trimming that downweights the top `--trim-fraction` (`0.02`) high-loss benign tail (`0.10×` floor weight) to prevent unlabeled stealth bots in real production Caddy logs from distorting the benign manifold.
+4. **Quantization-Aware Training (QAT with Straight-Through Estimator)** — *Octo (USENIX/IEEE 2024–2025)*: symmetric per-output-channel INT8 fake quantization matching `.hmdl` v1 `quantize_row_i8` across all 15 quantized 2D weight tensors during the final `--qat-epochs` (`3`) epochs with STE updates to `f32` master weights.

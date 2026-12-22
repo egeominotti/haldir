@@ -28,6 +28,8 @@ Central registry of Haldir's architectural design documents, formal verification
 | [2026-12-21-haldir-sentinel-edge-ai.md](../superpowers/plans/2026-12-21-haldir-sentinel-edge-ai.md) | Implementation plan for Haldir Sentinel (`haldir-sentinel-proto`, `haldir-sentinel`, `haldir-sentinel-train`) | Completed (`v0.3.0`) |
 | [2026-12-22-cognitive-goal-sink-tarpit-design.md](../superpowers/specs/2026-12-22-cognitive-goal-sink-tarpit-design.md) | Cognitive Goal-Sink Tarpit (`http.tarpit_sink = "off" \| "stealth" \| "tetris" \| "adaptive"`): `O(1)` stateless `BLAKE3` tokens, OverThink 4×4/MDP, CHeaT 3-endpoint loop, 3-phase Hatetris/Burgiel Tetris `< 10,000`, adaptive `step >= 8` gate, cyclic MCP | Implemented (`feat/cognitive-goal-sink-tarpit`) |
 | [2026-12-22-cognitive-goal-sink-tarpit.md](../superpowers/plans/2026-12-22-cognitive-goal-sink-tarpit.md) | Implementation plan for the Cognitive Goal-Sink tarpit (Tasks 1–6) | Completed (branch) |
+| [2026-12-22-sentinel-train-v4-scientific-design.md](../superpowers/specs/2026-12-22-sentinel-train-v4-scientific-design.md) | Haldir Sentinel Trainer v4 scientific upgrades (pure-Rust, 100% `.hmdl` v1 compatible): OE margin loss, anti-shortcut augmentation + 12-cohort GroupDRO, PU trimmed loss, INT8 QAT/STE | Implemented (`feat/sentinel-train-v4-scientific`) |
+| [2026-12-22-sentinel-train-v4-scientific.md](../superpowers/plans/2026-12-22-sentinel-train-v4-scientific.md) | Implementation plan for Haldir Sentinel Trainer v4 scientific upgrades (Tasks 1–4) | Completed (branch) |
 
 ## 3. Formal TLA+ Specifications (`formal/tla/`)
 
@@ -79,3 +81,12 @@ Verified in CI (`formal-kani` job) and locally via `cargo kani -p haldir-core &&
 5. *"AgentTrap: Stateful Feedback Deception against Autonomous Penetration Testing Agents"* (`arXiv:2610.02869`, 8 agents): behavior-guided stateful escalation (`M4` > `M3` > `M2`; real-target ASR `95.8% -> 79.2%`).
 6. Xie et al. — *"LLM-Based Penetration Testing in the Presence of Honeypots"* (`arXiv:2609.08093` / MDPI 2026): honeypot-detector-equipped budgeted probing driving our `stealth` anti-goal (no off-narrative artifacts on request #1).
 7. Burgiel (1997) — *"How to lose at Tetris"* & Hatetris depth-1 minimax: alternating `S`/`Z` guaranteed top-out paired with worst-piece depth-1 minimax (`score <= 9,980 < 10,000`).
+
+## 8. Scientific References (Haldir Sentinel Trainer v4)
+
+All four upgrades live strictly inside `crates/haldir-sentinel-train` and keep **100% `.hmdl` v1 compatibility** (`DualHeadDilatedConvMlpV1`, `2,098,548` params, `53` tensors). No `sentinel-v4.hmdl` eval numbers are recorded yet; Proxmox KVM A/B validation via `eval-sentinel-proxmox.sh` (`sentinel-v3.hmdl` vs. `sentinel-v4.hmdl` over real 7-server Caddy logs + synthetic windows) is the next step.
+
+1. *ANADOE (2025)* / *IEEE TDSC Outlier Exposure*: Autoencoder Outlier Exposure (OE) margin-hinge loss (`--ae-oe-weight 0.25`, `--ae-oe-margin 2.0`), resolving the Autoencoder Generalization Paradox by penalizing attack reconstruction MSE below the margin with exact analytic gradients (`mse >= margin` yields zero gradient).
+2. *Guida et al. (IEEE TDSC 2026)* / `arXiv (Sep 2026)`: Anti-shortcut window augmentation (`--no-augment`; defaults `status_dropout = 0.50`, `proxy_header_jitter = true`, `timing_jitter = true`, `shortcut_dropout = 0.12`) and 12-cohort behavioral GroupDRO (`--dro-eta 0.05`, weights clamped `[0.5, 4.0]`), eliminating reverse-proxy header and synthetic timing shortcuts.
+3. *PUMD (2026)* / *FLANDRE* (`arXiv Jul 2026`): Contamination-robust PU / trimmed loss (`--trim-fraction 0.02`; internal defaults `trim_warmup_epochs = 2`, `trim_floor_weight = 0.10`), downweighting the high-loss benign tail after warmup to isolate unlabeled stealth bots in real production Caddy logs.
+4. *Octo (USENIX/IEEE 2024–2025)*: Quantization-Aware Training (QAT) with Straight-Through Estimator (`--qat-epochs 3`), applying symmetric per-output-channel INT8 fake quantization matching `.hmdl` v1 `quantize_row_i8` across all 15 quantized 2D weight tensors during the final `qat_epochs` (when `epochs >= 2`).
