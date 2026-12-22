@@ -5,6 +5,14 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-22
+
+### Added
+
+- **Optional Zero-`unsafe` `x86-64-v3` (AVX2 `vpmaddwd`) Release Target for `haldir-sentinel` (`.github/workflows/release.yml`)**:
+  - Added **`haldir-sentinel-linux-x64-v3-musl.tar.gz`** (`-C target-cpu=x86-64-v3`, compatible with Intel/AMD CPUs from ~2015+ supporting AVX2/FMA/BMI2) alongside existing portable `haldir-sentinel-linux-x64-musl.tar.gz` (SSE2) and `haldir-sentinel-linux-arm64-musl.tar.gz` — zero `unsafe`, zero Rust code changes, same `< 512,000 B` (`500 KiB`) hard CI gate (`392,232 B` / `383.04 KiB` stripped Static PIE), `objdump` `vpmaddwd > 0` CI verification, `SHA256SUMS`, and Sigstore provenance attestation.
+  - Verified BEFORE (`x64` SSE2) vs AFTER (`x64-v3` AVX2) on ephemeral Proxmox KVM Debian 13 (`AMD Ryzen 9 9950X`, `--cpu host --balloon 0`, ASLR off, `sentinel-v3.hmdl`, Landlock `ABI::V5` ON): **`-49.3%` vPMU CPU cycles** (`7.72B -> 3.91B`), **`-45.1%` instructions**, `1w` **`5,742 -> 10,962 inf/s`** (`0.091 ms/inf`, **`1.91×`**), `4w` **`20,509 -> 39,491 inf/s`** (**`1.93×`**), `8w` **`39,398 -> 72,138 inf/s`** (**`1.83×`**) with 100% bit-exact verdict SHA-256 parity (`1w`/`4w`/`8w`), and `16w` **`63,129 -> 89,707 inf/s`** median / **`97,141 inf/s`** peak (**`538k–583k events/s`**).
+
 ## [0.3.1] - 2026-12-22
 
 ### Added

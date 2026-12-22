@@ -57,8 +57,8 @@ Native Linux `wrk` and Nginx runs against real loopback upstreams confirm bulkhe
 | Inline proxy (clean traffic) | `102,181 req/s` · `0.98 ms p99` | `0` errors |
 | Inline proxy (100% tarpit saturation) | `99,821 req/s` · `1.15 ms p99` | `0` benign errors |
 | Live production RSS (`dmluxurybrands.com`) | `~13.3 MiB` RSS | `33` open FDs |
-| Release binary (`v0.3.1`) | `8.95 MiB` Static PIE musl & Full RELRO + PIE glibc (`build-std` + `immediate-abort` + hot-path `-O3` + `lld --icf=safe`) + **`369.2 KiB`** `haldir-sentinel` Edge AI sidecar (`-O3` `pmaddwd`) | Fat-LTO + `15.6 KiB` `haldir-ebpf.o` + `haldir-sentinel-train` + CycloneDX 1.5 SBOM |
-| Haldir Sentinel Edge AI (`v0.3.1+`, KVM) | Portable SSE2: `0.174 ms/inf` (`5,742 inf/s` 1w, `63,129 inf/s` 16w) · Optional **`x86-64-v3` AVX2**: **`0.091 ms/inf`** (`10,962 inf/s` 1w [`1.91×`, `-49.3%` cycles], `39,491 inf/s` 4w, `72,138 inf/s` 8w, **`89,707 inf/s`** med / **`97,141 inf/s`** peak 16w [`538k–583k events/s`]) · `-0.31%` RPS `/_haldir/check` delta | `369.2 KiB` (`x64`) / `383.0 KiB` (`x64-v3`) musl PIE · `4.75 MiB` idle PSS (`24.0 MiB` 16w peak) · `Landlock ABI::V5` · `0` idle CPU ticks |
+| Release binary (`v0.3.2`) | `8.95 MiB` Static PIE musl & Full RELRO + PIE glibc (`build-std` + `immediate-abort` + hot-path `-O3` + `lld --icf=safe`) + **`369.2 KiB`** (`x64`) / **`383.0 KiB`** (`x64-v3`) `haldir-sentinel` Edge AI sidecar (`-O3` `pmaddwd`/`vpmaddwd`) | Fat-LTO + `15.6 KiB` `haldir-ebpf.o` + `haldir-sentinel-train` + CycloneDX 1.5 SBOM |
+| Haldir Sentinel Edge AI (`v0.3.2`, KVM) | Portable SSE2: `0.174 ms/inf` (`5,742 inf/s` 1w, `63,129 inf/s` 16w) · Optional **`x86-64-v3` AVX2**: **`0.091 ms/inf`** (`10,962 inf/s` 1w [`1.91×`, `-49.3%` cycles], `39,491 inf/s` 4w, `72,138 inf/s` 8w, **`89,707 inf/s`** med / **`97,141 inf/s`** peak 16w [`538k–583k events/s`]) · `-0.31%` RPS `/_haldir/check` delta | `369.2 KiB` (`x64`) / `383.0 KiB` (`x64-v3`) musl PIE · `4.75 MiB` idle PSS (`24.0 MiB` 16w peak) · `Landlock ABI::V5` · `0` idle CPU ticks |
 | Linux XDP `LpmTrie` | `1.1 µs` pass · `1.6–2.3 µs` drop | Kernel allowlist beats blocklist |
 
 <span id="proxmox-profiling" />
