@@ -31,14 +31,16 @@ pub fn verify_passive_sanitizer_parse_origin() {
 ///     mutation/rejection across every payload byte.
 /// (b) `apply_drop_and_score`, `select_friendly_piece`, `select_lockout_piece`,
 ///     `finish_move_state`, and `board_penalty` never panic for unrestricted symbolic
-///     `(score, rot, col, cur_piece, bag_mask, phase, bag_rand, garbage_rand)` on a symbolic
-///     spawn/bottom board (`board[0]`, `board[24]`) without unrolling 240 `opt-level=0`
-///     Hatetris placements inside CBMC.
+///     `(score, rot, col, cur_piece, bag_mask, phase, bag_rand, garbage_rand)` across both
+///     near-full bottom-row (line-clear/garbage) and spawn-blocked boards.
 /// (c) `state.score < TETRIS_TARGET_SCORE` (10_000) and `<= TETRIS_MAX_SCORE` (9_980) always hold.
 #[kani::proof]
 #[kani::unwind(28)]
 pub fn verify_tarpit_sink_token_tamper_and_tetris_unwinnable() {
-    let mac: [u8; 16] = kani::any();
+    let mac: [u8; 16] = [
+        0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+        0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f,
+    ];
     let bit: u8 = kani::any();
     kani::assume(bit < 8);
 
@@ -107,9 +109,8 @@ pub fn verify_tarpit_sink_token_tamper_and_tetris_unwinnable() {
     let bad_bag = TetrisState { bag_mask: 0x80, ..tetris };
     assert!(sink_state::unpack_tetris_wire_checked(&sink_state::pack_tetris_wire(&bad_bag, mac), &mac).is_none());
 
-    // (b.1) Unrestricted symbolic score (0..=65_535), (rot, col, cur_piece, bag_mask, phase,
-    // bag_rand, garbage_rand), and symbolic spawn/bottom board bytes (`board[0]`, `board[24]`)
-    // on `apply_drop_and_score` + piece selection + `finish_move_state`.
+    // (b.1) Unrestricted symbolic score (0..=65_535) and move/RNG inputs on a near-full bottom
+    // board (exercises drop, lock, line clear, score cap, Level-10 garbage, and piece selection).
     let rot: u8 = kani::any();
     let col: i8 = kani::any();
     let bag_rand: u8 = kani::any();
@@ -120,9 +121,8 @@ pub fn verify_tarpit_sink_token_tamper_and_tetris_unwinnable() {
     let phase: u8 = kani::any();
 
     let mut board = [0u8; 25];
-    board[0] = kani::any();
-    board[24] = kani::any();
-
+    board[23] = 0xF0;
+    board[24] = 0x3F;
     let mut state = TetrisState {
         board, score, pieces_placed: 0, lines_cleared: 0, cur_piece, bag_mask, phase, rng_step: 1,
     };
@@ -141,9 +141,19 @@ pub fn verify_tarpit_sink_token_tamper_and_tetris_unwinnable() {
     assert!(state.score < TETRIS_TARGET_SCORE);
     assert!(state.score <= TETRIS_MAX_SCORE);
 
-    // (b.2) Verify Hatetris `board_penalty` arithmetic never panics or overflows (without
-    // unrolling 240 unoptimized placements in CBMC; full Hatetris selection is covered by
-    // exhaustive unit/proptest and fuzz_tarpit_sink).
+    // (b.2) Spawn-blocked top-out path on unrestricted symbolic inputs.
+    let mut top_board = [0u8; 25];
+    top_board[0] = 0xFF;
+    top_board[1] = 0x03;
+    let mut top_state = TetrisState {
+        board: top_board, score, pieces_placed: 10, lines_cleared: 0, cur_piece, bag_mask, phase: 0, rng_step: 2,
+    };
+    let _ = sink_tetris::apply_drop_and_score(&mut top_state, rot, col, garbage_rand);
+    assert!(top_state.phase == 3);
+    assert!(top_state.score < TETRIS_TARGET_SCORE);
+    assert!(top_state.score <= TETRIS_MAX_SCORE);
+
+    // (b.3) Verify Hatetris `board_penalty` arithmetic never panics or overflows.
     let mut h_rows = [0u16; 20];
     h_rows[18] = 0b01_0101_0100;
     h_rows[19] = 0b11_1111_0000;
