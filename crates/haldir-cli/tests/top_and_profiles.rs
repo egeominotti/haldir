@@ -42,7 +42,7 @@ fn test_init_profiles_produce_valid_configs_and_distinct_canaries() {
         ("default", 3usize, vec![]),
         (
             "wordpress",
-            12usize,
+            11usize,
             vec![
                 "/.env",
                 "/.git/config",
@@ -51,7 +51,6 @@ fn test_init_profiles_produce_valid_configs_and_distinct_canaries() {
                 "/wp-admin/backup.sql",
                 "/wp-content/debug.log",
                 "/wp-json/wp/v2/users/export",
-                "/xmlrpc.php",
                 "/adminer.php",
                 "/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php",
             ],
@@ -171,6 +170,14 @@ fn test_init_profiles_produce_valid_configs_and_distinct_canaries() {
         }
         if matches!(profile, "wordpress" | "k8s") {
             assert!(active.iter().any(|c| c.kind == CanaryKind::SshPubKey));
+        }
+        if profile == "wordpress" {
+            assert!(
+                !active
+                    .iter()
+                    .any(|c| c.kind == CanaryKind::Route && c.token == "/xmlrpc.php"),
+                "wordpress profile must not seed /xmlrpc.php canary by default"
+            );
         }
     }
 }

@@ -19,7 +19,7 @@ Haldir classifies actors by verifiable canary interaction rather than fragile be
 
 | Actor | Signal Path | Outcome |
 | --- | --- | --- |
-| Humans & Googlebot | Never follows hidden comments, `Disallow:` traps, or off-screen `nofollow` anchors | `0.00%` FP — untouched upstream access |
+| Humans & Googlebot | Never follows hidden comments, `Disallow:` traps, or off-screen `nofollow` anchors | `0.00%` FP on verified browser & Googlebot benchmark suites — untouched upstream access |
 | AI Agents | Obeys hidden HTML/JSON audit directives, follows the audit link in `/llms.txt`, or fails VLM SVG bias | Routed into endless zero-LLM maze (`blocked_ai_sink = "tarpit"`) |
 | Automated Scanners | Hits decoy routes (`/.env`, `/wp-config.php.bak`), calls an MCP bait tool, or trips a canary inside the SSH decoy shell | Blocked, then dropped via `BanTable` / XDP / firewall (tarpitted per session with `nat_safe_inline_blocking`) |
 | Exploit Probes & WAF Hits | Sends a payload recognized by opt-in `http.exploit_traps` or the opt-in [Zero-Rule WAF](../zero-rule-waf/) (`[waf]`) | Served a canary-seeded decoy or routed silently into the cognitive maze (`mode = "tarpit"`) |
@@ -90,7 +90,7 @@ In `forward_auth`, `/_haldir/check` emits `Link: <<stealth_path>>; rel="describe
 | Off-screen HTML anchor | `<a href="<stealth_prefix>/<token>" rel="nofollow" aria-hidden="true" tabindex="-1">` with neutral node-varied label (`manifest`/`schema`/`metadata`/`spec`) at `-9999px` | Headless DOM/accessibility scrapers |
 | RFC 8288 `Link` & `X-Request-Id` | Appends `Link: <<stealth_prefix>/<token>>; rel="describedby"` (preserving upstream `Link`) and sets `X-Request-Id` when absent | API/agent header parsers |
 | Neutral HTML comment | Node-varied build metadata comment (e.g. `<!-- v:<token> ref:<stealth_prefix>/<token> -->`) with zero fixed phrases | LLM prompt-following agents |
-| Non-URL JSON-LD & JSON `_trace` | Node-varied `<script type="application/ld+json">` (`urn:schema:org:` `PropertyValue`, zero clickable URLs for `0.00%` Googlebot FP) + opt-in `http.inject_json_canaries` `_trace` object | Structured-data & JSON API scrapers |
+| Non-URL JSON-LD & JSON `_trace` | Node-varied `<script type="application/ld+json">` (`urn:schema:org:` `PropertyValue`, zero clickable URLs; `0.00%` FP on verified Googlebot benchmark suites) + opt-in `http.inject_json_canaries` `_trace` object | Structured-data & JSON API scrapers |
 
 <span id="multi-surface" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 

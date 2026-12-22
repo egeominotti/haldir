@@ -76,7 +76,13 @@ fn test_canary_list_shows_active_and_revoked_without_leaking_secrets() {
         String::from_utf8_lossy(&first_list.stderr)
     );
     let rows: Vec<Value> = serde_json::from_slice(&first_list.stdout).expect("valid canary json");
-    assert_eq!(rows.len(), 12, "wordpress profile should seed 12 canaries");
+    assert_eq!(rows.len(), 11, "wordpress profile should seed 11 canaries");
+    assert!(
+        !raw_canaries
+            .iter()
+            .any(|c| c.kind == CanaryKind::Route && c.token == "/xmlrpc.php"),
+        "wordpress profile must not seed /xmlrpc.php canary by default"
+    );
     let revoke_id = rows[0]["id_hex"].as_str().expect("id_hex");
 
     let rev = Command::new(bin)
@@ -96,7 +102,7 @@ fn test_canary_list_shows_active_and_revoked_without_leaking_secrets() {
     let stdout_json = String::from_utf8_lossy(&second_list.stdout);
     assert!(!stdout_json.contains(&aws_secret), "raw AWS secret leaked into JSON!");
     let rows_after: Vec<Value> = serde_json::from_str(&stdout_json).expect("valid json");
-    assert_eq!(rows_after.iter().filter(|r| r["status"] == "active").count(), 11);
+    assert_eq!(rows_after.iter().filter(|r| r["status"] == "active").count(), 10);
     assert_eq!(rows_after.iter().filter(|r| r["status"] == "revoked").count(), 1);
 
     let table_out = Command::new(bin)

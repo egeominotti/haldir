@@ -109,7 +109,7 @@ rate_limit_rpm = 40
                     # 2. Exploit trap SSTI decoy + WP & secret recon traps (v0.2.10) with clean browser headers -> trapped!
                     for idx, rpath in enumerate((
                         "/tpl?name=%7B%7B7*7%7D%7D",
-                        "/wp-content/plugins/elementor/readme.txt",
+                        "/.env.production",
                         "/wp-content/debug.log",
                         "/wp-content/uploads/wc-logs/fatal.log",
                         "/wp-includes/wlwmanifest.xml",
@@ -145,7 +145,7 @@ rate_limit_rpm = 40
                             blocked_spoof = True
                             break
                     assert blocked_spoof, "PHP PATH_INFO spoof /wp-login.php/fake.css bypassed rate guard!"
-                    return f"7/7 WAF classes + 5 WP recon traps blocked, 150/150 static assets 0% FP, PATH_INFO spoof caught (waf_total={int(daemon.metric_sum('haldir_waf_detections_total'))})"
+                    return f"7/7 WAF classes + 5 WP/env recon traps blocked, 150/150 static assets 0% FP, PATH_INFO spoof caught (waf_total={int(daemon.metric_sum('haldir_waf_detections_total'))})"
         finally:
             srv.shutdown()
 

@@ -86,7 +86,7 @@ pub struct SeededProfile {
     pub labels: Vec<String>,
 }
 
-const WORDPRESS_ROUTES: [(&str, &[u8]); 10] = [
+const WORDPRESS_ROUTES: [(&str, &[u8]); 9] = [
     ("/.env", b"haldir-profile-wp-route-env-v1"),
     ("/.git/config", b"haldir-profile-wp-route-git-config-v1"),
     ("/wp-config.php.bak", b"haldir-profile-wp-route-config-v1"),
@@ -94,7 +94,6 @@ const WORDPRESS_ROUTES: [(&str, &[u8]); 10] = [
     ("/wp-admin/backup.sql", b"haldir-profile-wp-route-backup-v1"),
     ("/wp-content/debug.log", b"haldir-profile-wp-route-debug-log-v1"),
     ("/wp-json/wp/v2/users/export", b"haldir-profile-wp-route-users-v1"),
-    ("/xmlrpc.php", b"haldir-profile-wp-route-xmlrpc-v1"),
     ("/adminer.php", b"haldir-profile-wp-route-adminer-v1"),
     (
         "/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php",

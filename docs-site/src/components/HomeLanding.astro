@@ -238,7 +238,7 @@ backend haldir_tarpit
           </h1>
 
           <p class="hm-hero-hook">Traditional WAFs (Cloudflare, ModSecurity, AWS WAF) still defend against 2018 regex scanners. Autonomous AI pentesting agents walk right past them.</p>
-          <p class="hm-hero-sub">Haldir is zero-LLM (defender-side), strictly passive-legal, stack-agnostic active defense for Artex, Shannon, XBOW, and Claude/Codex pentest loops. It traps them in deterministic Cognitive Goal-Sinks, drains their token budgets, and poisons their reports with realistic decoy findings &mdash; with 0.00% false positives on real users and Googlebot.</p>
+          <p class="hm-hero-sub">Haldir is a zero-LLM (defender-side), strictly passive-legal, stack-agnostic defense-in-depth layer complementing patching and edge WAFs against Artex, Shannon, XBOW, and Claude/Codex pentest loops. It pairs canary-seeded decoy poisoning with deterministic Cognitive Goal-Sinks to drain token budgets and poison reports &mdash; with 0.00% FP on verified browser &amp; Googlebot benchmark suites.</p>
 
           <div id="installer" class="hm-install-deck" data-hm-tabs>
             <span id="install" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;">Install Haldir</span>
@@ -280,7 +280,7 @@ backend haldir_tarpit
       <div class="hm-proof-strip" aria-label="Headline runtime stats">
         <div class="hm-proof-item">
           <strong class="hm-proof-val" style="color: var(--haldir-ok);">0.00%</strong>
-          <span class="hm-proof-label">False positives</span>
+          <span class="hm-proof-label">Benchmark FP</span>
         </div>
         <div class="hm-proof-item">
           <strong class="hm-proof-val">288k/s</strong>
@@ -370,7 +370,7 @@ backend haldir_tarpit
               <div>
                 <strong>Human / Googlebot</strong>
                 <span>200 OK from your app (:3000)</span>
-                <small>Zero friction, 0.00% false positives</small>
+                <small>Zero friction, 0.00% benchmark FP</small>
               </div>
             </li>
             <li data-flow-key="ai">
@@ -641,7 +641,7 @@ backend haldir_tarpit
       },
       human: {
         badge: '200 OK',
-        text: 'GET /pricing \u2192 :9091/_haldir/check (<1ms) \u2192 200 OK from your app (:3000) \u00b7 Zero friction, 0.00% false positives.',
+        text: 'GET /pricing \u2192 :9091/_haldir/check (<1ms) \u2192 200 OK from your app (:3000) \u00b7 Zero friction, 0.00% benchmark FP.',
       },
       ai: {
         badge: 'TARPIT',
