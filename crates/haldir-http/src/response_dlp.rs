@@ -57,31 +57,19 @@ pub(crate) fn is_dlp_inspectable_response(headers: &HeaderMap) -> bool {
 /// tarpits exfiltrated system files, credentials, private keys, or RCE output before delivery.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn inspect_and_finalize_inline_response(
-    state: &HttpState,
-    ctx: &RequestContext,
-    snap: &HttpConfigSnapshot,
-    status: StatusCode,
-    method: &Method,
-    path: &str,
-    upstream: reqwest::Response,
-    out_headers: HeaderMap,
-    permit: OwnedSemaphorePermit,
+    state: &HttpState, ctx: &RequestContext, snap: &HttpConfigSnapshot, status: StatusCode,
+    method: &Method, path: &str, inbound_headers: &HeaderMap, upstream: reqwest::Response,
+    out_headers: HeaderMap, permit: OwnedSemaphorePermit,
 ) -> Response {
-    let max_bytes = snap
-        .policy
-        .waf
-        .response_dlp_max_bytes
-        .min(MAX_RESPONSE_DLP_MAX_BYTES);
+    let max_bytes = snap.policy.waf.response_dlp_max_bytes.min(MAX_RESPONSE_DLP_MAX_BYTES);
     if max_bytes == 0 || *method == Method::HEAD {
         return stream_upstream(status, out_headers, None, upstream.bytes_stream(), permit);
     }
 
-    match buffer_bounded_stream(Box::pin(upstream.bytes_stream()), max_bytes, DLP_BUFFER_TIMEOUT)
-        .await
-    {
+    match buffer_bounded_stream(Box::pin(upstream.bytes_stream()), max_bytes, DLP_BUFFER_TIMEOUT).await {
         BufferOutcome::Complete(buf) => {
             if let Some(finding) = inspect_response_leak(&buf)
-                && let Some(resp) = enforce_dlp_finding(state, &snap.policy, ctx, path, finding)
+                && let Some(resp) = enforce_dlp_finding(state, &snap.policy, ctx, path, inbound_headers, finding)
             {
                 drop(permit);
                 return resp;
@@ -90,7 +78,7 @@ pub(crate) async fn inspect_and_finalize_inline_response(
         }
         BufferOutcome::Passthrough { prefix, rest } => {
             if let Some(finding) = inspect_response_leak(&prefix)
-                && let Some(resp) = enforce_dlp_finding(state, &snap.policy, ctx, path, finding)
+                && let Some(resp) = enforce_dlp_finding(state, &snap.policy, ctx, path, inbound_headers, finding)
             {
                 drop(rest);
                 drop(permit);
@@ -100,18 +88,12 @@ pub(crate) async fn inspect_and_finalize_inline_response(
         }
         BufferOutcome::StreamErr { prefix, err } => {
             if let Some(finding) = inspect_response_leak(&prefix)
-                && let Some(resp) = enforce_dlp_finding(state, &snap.policy, ctx, path, finding)
+                && let Some(resp) = enforce_dlp_finding(state, &snap.policy, ctx, path, inbound_headers, finding)
             {
                 drop(permit);
                 return resp;
             }
-            stream_upstream(
-                status,
-                out_headers,
-                Some(Bytes::from(prefix)),
-                futures_util::stream::once(async move { Err(err) }),
-                permit,
-            )
+            stream_upstream(status, out_headers, Some(Bytes::from(prefix)), futures_util::stream::once(async move { Err(err) }), permit)
         }
     }
 }
@@ -161,11 +143,8 @@ fn finalize_clean_buffered(
 }
 
 fn enforce_dlp_finding(
-    state: &HttpState,
-    policy: &HaldirConfig,
-    ctx: &RequestContext,
-    path: &str,
-    finding: ResponseLeakFinding,
+    state: &HttpState, policy: &HaldirConfig, ctx: &RequestContext, path: &str,
+    inbound_headers: &HeaderMap, finding: ResponseLeakFinding,
 ) -> Option<Response> {
     let effective_mode = if policy.shadow_mode {
         WafMode::Detect
@@ -274,7 +253,7 @@ fn enforce_dlp_finding(
                 .as_str()
                 .parse::<axum::http::Uri>()
                 .unwrap_or_else(|_| axum::http::Uri::from_static("/"));
-            Some(serve_tarpit_sink_or_maze(state, ctx, &uri, &HeaderMap::new(), &[], false))
+            Some(serve_tarpit_sink_or_maze(state, ctx, &uri, inbound_headers, &[], false))
         }
     }
 }

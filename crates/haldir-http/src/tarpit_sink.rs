@@ -5,7 +5,7 @@ use std::time::Duration;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::header::{ACCEPT, USER_AGENT};
-use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderName, Method, Request, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use haldir_core::{
@@ -79,9 +79,9 @@ pub(crate) async fn tarpit_sink_standalone_middleware(
             }
             if *req.method() == Method::POST {
                 let (parts, body) = req.into_parts();
-                let bytes = match read_bounded_body(body, MAX_SINK_BODY_BYTES, state.body_read_timeout).await {
+                let bytes = match read_sink_post_body(&state, &parts.method, body).await {
                     Ok(b) => b,
-                    Err(status) => return body_read_error_response(status),
+                    Err(resp) => return resp,
                 };
                 serve_tarpit_sink_for_method(&state, &ctx, "POST", &parts.uri, &parts.headers, &bytes, false)
             } else {
@@ -93,6 +93,37 @@ pub(crate) async fn tarpit_sink_standalone_middleware(
     }
 }
 
+/// Reads up to `MAX_SINK_BODY_BYTES` for `POST` requests when `http.tarpit_sink != Off`,
+/// returning empty bytes for non-`POST` methods or when `http.tarpit_sink == Off`.
+pub(crate) async fn read_sink_post_body(
+    state: &HttpState, method: &Method, body: Body,
+) -> Result<Bytes, Response> {
+    if *method != Method::POST || state.policy().http.tarpit_sink == TarpitSinkMode::Off {
+        return Ok(Bytes::new());
+    }
+    read_bounded_body(body, MAX_SINK_BODY_BYTES, state.body_read_timeout)
+        .await
+        .map_err(body_read_error_response)
+}
+
+/// Captures inbound `Accept`, `User-Agent`, and trusted `X-JA4` before header rewriting when
+/// DLP or inline 404-probe tarpits may emit a `SinkToken` on the response path.
+pub(crate) fn capture_inbound_sink_headers(
+    state: &HttpState, ctx: &RequestContext, headers: &HeaderMap,
+) -> HeaderMap {
+    let policy = state.policy();
+    let needed = policy.http.tarpit_sink != TarpitSinkMode::Off
+        && (policy.waf.response_dlp_enabled || (policy.waf.enabled && policy.waf.script_probe_threshold > 0));
+    if !needed { return HeaderMap::new(); }
+    let mut out = HeaderMap::with_capacity(3);
+    if let Some(v) = headers.get(ACCEPT) { out.insert(ACCEPT, v.clone()); }
+    if let Some(v) = headers.get(USER_AGENT) { out.insert(USER_AGENT, v.clone()); }
+    if ctx.effective_peer_trusted && let Some(v) = headers.get_all("x-ja4").iter().next_back() {
+        out.insert(HeaderName::from_static("x-ja4"), v.clone());
+    }
+    out
+}
+
 /// Reads up to `MAX_SINK_BODY_BYTES` for inline `POST` requests already in `BanVerdict::Tarpit`
 /// when `http.tarpit_sink != Off`, then delegates to [`serve_tarpit_sink_for_method`].
 pub(crate) async fn serve_tarpit_sink_from_inline(
@@ -101,12 +132,11 @@ pub(crate) async fn serve_tarpit_sink_from_inline(
     req: Request<Body>,
     read_body: bool,
 ) -> Response {
-    let sink_active = state.policy().http.tarpit_sink != TarpitSinkMode::Off;
-    if read_body && sink_active && *req.method() == Method::POST {
+    if read_body && *req.method() == Method::POST && state.policy().http.tarpit_sink != TarpitSinkMode::Off {
         let (parts, body) = req.into_parts();
-        let bytes = match read_bounded_body(body, MAX_SINK_BODY_BYTES, state.body_read_timeout).await {
+        let bytes = match read_sink_post_body(state, &parts.method, body).await {
             Ok(b) => b,
-            Err(status) => return body_read_error_response(status),
+            Err(resp) => return resp,
         };
         return serve_tarpit_sink_for_method(state, ctx, "POST", &parts.uri, &parts.headers, &bytes, false);
     }

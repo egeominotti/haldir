@@ -203,6 +203,7 @@ async fn forward_upstream(
             policy.is_allowlisted(client_ip),
         )
     };
+    let inbound_sink_headers = crate::tarpit_sink::capture_inbound_sink_headers(state, ctx, &parts.headers);
     let sentinel_frame = crate::sentinel_hook::build_inline_frame(state, ctx, &parts.method, &parts.uri, &parts.headers);
     prepare_upstream_headers(
         &mut parts.headers,
@@ -247,6 +248,7 @@ async fn forward_upstream(
         ctx,
         &parts.method,
         parts.uri.path(),
+        &inbound_sink_headers,
         upstream_resp,
         out_headers,
         permit,

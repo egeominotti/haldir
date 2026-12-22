@@ -129,7 +129,7 @@ pub(crate) fn serve_waf_tarpit(
 /// in `inline` mode, switching scanners to tarpit/block once `waf.script_probe_threshold` is met.
 pub(crate) fn maybe_record_inline_404_probe(
     state: &HttpState, policy: &HaldirConfig, ctx: &RequestContext, method: &Method, path: &str,
-    status: StatusCode,
+    status: StatusCode, inbound_headers: &HeaderMap,
 ) -> Option<Response> {
     if status != StatusCode::NOT_FOUND
         || !policy.waf.enabled
@@ -158,7 +158,7 @@ pub(crate) fn maybe_record_inline_404_probe(
     };
     match apply_waf_finding(state, policy, ctx, path, finding) {
         WafMode::Detect => None,
-        WafMode::Tarpit => Some(serve_waf_tarpit(state, ctx, method.as_str(), path, &HeaderMap::new())),
+        WafMode::Tarpit => Some(serve_waf_tarpit(state, ctx, method.as_str(), path, inbound_headers)),
         WafMode::Block => Some(drop_close_response()),
     }
 }

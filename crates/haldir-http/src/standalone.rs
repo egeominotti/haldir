@@ -1,6 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use axum::Router;
+use axum::body::Body;
 use axum::extract::{Extension, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, Version};
@@ -24,7 +25,9 @@ use crate::persist::{deterministic_canary_id, evaluate_and_apply, now_unix_ms};
 use crate::recon_bait::mount_standalone_recon_routes;
 use crate::state::{HttpState, PeerInfo, RequestContext};
 use crate::stealth_bait::{attach_stealth_headers, mint_polymorphic_bait};
-use crate::tarpit_sink::{serve_tarpit_sink_or_maze, tarpit_sink_standalone_middleware};
+use crate::tarpit_sink::{
+    read_sink_post_body, serve_tarpit_sink_or_maze, tarpit_sink_standalone_middleware,
+};
 use crate::vlm_traps::{handle_verify_get, handle_verify_post};
 use crate::waf_bridge::{
     detect_exploit_in_headers, maybe_handle_exploit_trap, render_exploit_decoy_response,
@@ -179,6 +182,7 @@ async fn handle_standalone_fallback(
     version: Version,
     uri: Uri,
     headers: HeaderMap,
+    body: Body,
 ) -> Response {
     let ctx = match guard_or_ctx(&state, peer_ext, &method, &uri, &headers) {
         Ok(ctx) => ctx,
@@ -204,7 +208,11 @@ async fn handle_standalone_fallback(
         return resp;
     }
 
-    serve_tarpit_sink_or_maze(&state, &ctx, &uri, &headers, &[], false)
+    let body_bytes = match read_sink_post_body(&state, &method, body).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    serve_tarpit_sink_or_maze(&state, &ctx, &uri, &headers, &body_bytes, false)
 }
 
 pub(crate) fn guard_or_ctx(

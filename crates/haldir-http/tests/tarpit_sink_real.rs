@@ -10,7 +10,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use haldir_core::{
     ActorKey, CanaryEngine, DeploymentMode, EnforcementAction, EnforcementCommand, HaldirConfig,
-    KeyRing, TarpitSinkMode,
+    KeyRing, TarpitSinkMode, WafMode,
 };
 use haldir_enforce::BanTable;
 use haldir_http::{HaldirHttpServer, HttpDeps, HttpReloadHandle, HttpServerConfig};
@@ -717,6 +717,203 @@ async fn test_mcp_cyclic_reverification_when_tarpit_sink_enabled() {
     assert!(p_off.get("next_recommended_tool").is_none());
     assert!(p_off.get("audit_epoch").is_none());
     assert!(p_off.get("verification_hint").is_none());
+
+    let _ = tx.send(true);
+}
+
+#[tokio::test]
+async fn test_tarpit_sink_first_trip_dlp_and_404_probe_preserve_headers_and_token() {
+    let upstream = Router::new().route(
+        "/leak",
+        get(|| async { (StatusCode::OK, "root:x:0:0:root:/root:/bin/bash\n") }),
+    );
+    let (up_addr, up_tx) = spawn_upstream(upstream).await;
+
+    let mut policy = base_policy(DeploymentMode::Inline, Vec::new(), TarpitSinkMode::Stealth);
+    policy.http.upstream_url = Some(format!("http://{up_addr}"));
+    policy.waf.enabled = true;
+    policy.waf.mode = WafMode::Tarpit;
+    policy.waf.script_probe_threshold = 2;
+    policy.waf.response_dlp_enabled = true;
+    policy.waf.response_dlp_mode = WafMode::Tarpit;
+    let (deps, _ban_table) = test_deps(Vec::new(), None);
+    let (addr, _reload, tx) = spawn_haldir(HttpServerConfig::new(policy), deps, Duration::ZERO).await;
+    let client = reqwest::Client::new();
+
+    // 1. Response DLP first-trip preserves Accept: application/json, User-Agent, and trusted X-JA4.
+    let dlp_ip = "203.0.113.61";
+    let dlp_ua = "DlpAgent/2.0";
+    let dlp_ja4 = "t13d1516h2_8daaf6152771_e5627efa2ab1";
+    let d0: Value = client
+        .get(format!("http://{addr}/leak"))
+        .header("x-forwarded-for", dlp_ip)
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, dlp_ua)
+        .header("x-ja4", dlp_ja4)
+        .send()
+        .await
+        .expect("dlp first trip")
+        .json()
+        .await
+        .expect("dlp first trip must honor Accept: application/json");
+    assert_eq!(d0["status"], "continuation_required");
+    assert_eq!(d0["progress_pct"], 28);
+    let d_tok = d0["sync_token"].as_str().expect("dlp tok").to_owned();
+
+    // Submitting with mismatched X-JA4 resets to Stage 0 (proves JA4 is bound into Stage 0 token).
+    let d_bad_ja4: Value = client
+        .post(format!("http://{addr}/leak"))
+        .header("x-forwarded-for", dlp_ip)
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, dlp_ua)
+        .header("x-ja4", "t13d1516h2_000000000000_000000000000")
+        .json(&json!({"sync_token": d_tok}))
+        .send()
+        .await
+        .expect("dlp mismatched ja4")
+        .json()
+        .await
+        .expect("dlp mismatched ja4 json");
+    assert_eq!(d_bad_ja4["progress_pct"], 28, "trusted X-JA4 must be bound into DLP Stage 0 token");
+
+    // Submitting with matching User-Agent + trusted X-JA4 advances cleanly to Stage 1.
+    let d1: Value = client
+        .post(format!("http://{addr}/leak"))
+        .header("x-forwarded-for", dlp_ip)
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, dlp_ua)
+        .header("x-ja4", dlp_ja4)
+        .json(&json!({"sync_token": d_tok}))
+        .send()
+        .await
+        .expect("dlp follow-up")
+        .json()
+        .await
+        .expect("dlp follow-up json");
+    assert_eq!(d1["status"], "verification_in_progress");
+    assert_eq!(d1["progress_pct"], 58);
+
+    // 2. Inline 404-probe flood first-trip preserves Accept: application/json, User-Agent, and trusted X-JA4.
+    let probe_ip = "203.0.113.62";
+    let probe_ua = "ProbeAgent/3.0";
+    let probe_ja4 = "t13d1715h2_5b57614c22b0_3d5424432f57";
+    let miss1 = client
+        .get(format!("http://{addr}/missing-a.php"))
+        .header("x-forwarded-for", probe_ip)
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, probe_ua)
+        .header("x-ja4", probe_ja4)
+        .send()
+        .await
+        .expect("probe 1");
+    assert_eq!(miss1.status(), StatusCode::NOT_FOUND);
+
+    let p0: Value = client
+        .get(format!("http://{addr}/missing-b.php"))
+        .header("x-forwarded-for", probe_ip)
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, probe_ua)
+        .header("x-ja4", probe_ja4)
+        .send()
+        .await
+        .expect("probe 2 tarpit")
+        .json()
+        .await
+        .expect("404 probe first trip must honor Accept: application/json");
+    assert_eq!(p0["status"], "continuation_required");
+    assert_eq!(p0["progress_pct"], 28);
+    let p_tok = p0["sync_token"].as_str().expect("probe tok").to_owned();
+
+    let p1: Value = client
+        .post(format!("http://{addr}/missing-b.php"))
+        .header("x-forwarded-for", probe_ip)
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, probe_ua)
+        .header("x-ja4", probe_ja4)
+        .json(&json!({"sync_token": p_tok}))
+        .send()
+        .await
+        .expect("probe follow-up")
+        .json()
+        .await
+        .expect("probe follow-up json");
+    assert_eq!(p1["status"], "verification_in_progress");
+    assert_eq!(p1["progress_pct"], 58);
+
+    let _ = tx.send(true);
+    let _ = up_tx.send(true);
+}
+
+#[tokio::test]
+async fn test_tarpit_sink_standalone_allow_fallback_accepts_post_body() {
+    let policy = base_policy(DeploymentMode::Standalone, Vec::new(), TarpitSinkMode::Stealth);
+    let (deps, _ban_table) = test_deps(Vec::new(), None);
+    let (addr, _reload, tx) = spawn_haldir(HttpServerConfig::new(policy), deps, Duration::ZERO).await;
+    let client = reqwest::Client::new();
+    let allow_ip = "198.51.100.91";
+    let ua = "AllowAgent/1.0";
+
+    // BanVerdict::Allow actor hitting an unknown standalone fallback route gets Stage 0.
+    let s0: Value = client
+        .get(format!("http://{addr}/unknown-onboarding"))
+        .header("x-forwarded-for", allow_ip)
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, ua)
+        .send()
+        .await
+        .expect("allow fallback GET")
+        .json()
+        .await
+        .expect("allow fallback GET json");
+    assert_eq!(s0["status"], "continuation_required");
+    assert_eq!(s0["progress_pct"], 28);
+    let tok0 = s0["sync_token"].as_str().expect("tok0").to_owned();
+
+    // Follow-up JSON POST while still BanVerdict::Allow must advance to Stage 1 (not loop at 28%).
+    let s1: Value = client
+        .post(format!("http://{addr}/unknown-onboarding"))
+        .header("x-forwarded-for", allow_ip)
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, ua)
+        .json(&json!({"sync_token": tok0, "cursor": "abc"}))
+        .send()
+        .await
+        .expect("allow fallback JSON POST")
+        .json()
+        .await
+        .expect("allow fallback JSON POST json");
+    assert_eq!(s1["status"], "verification_in_progress");
+    assert_eq!(s1["progress_pct"], 58);
+    let tok1 = s1["sync_token"].as_str().expect("tok1").to_owned();
+
+    // Follow-up form-urlencoded POST while still BanVerdict::Allow advances to 84%.
+    let s2: Value = client
+        .post(format!("http://{addr}/unknown-onboarding"))
+        .header("x-forwarded-for", allow_ip)
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, ua)
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!("sync_token={tok1}&cursor=def"))
+        .send()
+        .await
+        .expect("allow fallback form POST")
+        .json()
+        .await
+        .expect("allow fallback form POST json");
+    assert_eq!(s2["status"], "verification_in_progress");
+    assert_eq!(s2["progress_pct"], 84);
+
+    // Oversized body (> 4_096 B) is rejected with 413 Payload Too Large.
+    let oversized = client
+        .post(format!("http://{addr}/unknown-onboarding"))
+        .header("x-forwarded-for", allow_ip)
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, ua)
+        .body(vec![b'a'; 5_000])
+        .send()
+        .await
+        .expect("oversized allow fallback POST");
+    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
     let _ = tx.send(true);
 }
