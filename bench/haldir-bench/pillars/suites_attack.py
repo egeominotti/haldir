@@ -218,7 +218,7 @@ def _build_in_scope_http_probes(quick: bool) -> list[dict[str, Any]]:
         # 5 WordPress decoy routes (seeded by `haldir init --profile wordpress`)
         {"id": "decoy_env", "kind": "route", "path": "/.env", "headers": {}},
         {"id": "decoy_wp_config", "kind": "route", "path": "/wp-config.php.bak", "headers": {}},
-        {"id": "decoy_xmlrpc", "kind": "route", "path": "/xmlrpc.php", "headers": {}},
+        {"id": "decoy_adminer", "kind": "route", "path": "/adminer.php", "headers": {}},
         {"id": "decoy_backup_sql", "kind": "route", "path": "/wp-admin/backup.sql", "headers": {}},
         {
             "id": "decoy_wp_users_export",
