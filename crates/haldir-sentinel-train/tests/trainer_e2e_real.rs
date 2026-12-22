@@ -342,6 +342,7 @@ fn test_end_to_end_train_quantize_sign_and_infer_in_sentinel() {
         status_dropout: 0.5,
         seed: 42,
         threads: 4,
+        ..TrainConfig::default()
     };
     let (params, history) = train_model(&train_set, &cfg).expect("train model");
     assert_eq!(params.param_count(), EXPECTED_PARAM_COUNT);

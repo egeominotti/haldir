@@ -16,6 +16,8 @@ mod nn_fwd_layers;
 pub mod nn_optim;
 pub mod nn_params;
 pub mod nn_train;
+pub mod pu_trim;
+pub mod qat;
 pub mod quantize;
 pub mod quantize_eval;
 mod sim_attacks;

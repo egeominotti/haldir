@@ -1,6 +1,10 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::fs;
+use std::process::Command;
 
+use haldir_sentinel::hmdl::load_verified_hmdl;
+use haldir_sentinel::model::{ScratchBuf, SentinelModel};
 use haldir_sentinel_proto::arch::{AE_TARGET_DIM, EVENT_FEATURES, SUMMARY_FEATURES, WINDOW_LEN};
 use haldir_sentinel_proto::features::{
     FLAG_HAS_QUERY, FLAG_STATUS_404, FLAG_STATUS_4XX, FLAG_STATUS_AUTH_ERR, Q8_MAX, Q8_MIN, Q8_ONE,
@@ -10,12 +14,18 @@ use haldir_sentinel_proto::wire::SentinelClass;
 use haldir_sentinel_train::augment::{
     AugmentConfig, DomainWeights, NUM_DOMAINS, augment_sample, sample_domain_id,
 };
-use haldir_sentinel_train::dataset::DatasetSample;
+use haldir_sentinel_train::dataset::{DatasetSample, split_grouped};
+use haldir_sentinel_train::export::{keygen_to_dir, write_signed_hmdl};
 use haldir_sentinel_train::nn_bwd::{AeLossConfig, backward_sample, backward_sample_with_ae};
 use haldir_sentinel_train::nn_fwd::{
     forward_sample, forward_sample_loss, forward_sample_loss_with_ae,
 };
 use haldir_sentinel_train::nn_params::ModelParams;
+use haldir_sentinel_train::nn_train::{TrainConfig, train_model};
+use haldir_sentinel_train::pu_trim::{benign_trim_multiplier, compute_benign_trim_threshold};
+use haldir_sentinel_train::qat::fake_quantize_params;
+use haldir_sentinel_train::quantize::{calibrate_and_quantize, quantize_row_i8};
+use haldir_sentinel_train::quantize_eval::infer_quantized;
 use haldir_sentinel_train::sim_gen::generate_sim_windows;
 
 fn make_sample(label: SentinelClass) -> DatasetSample {
@@ -464,4 +474,248 @@ fn test_group_dro_domain_partition_and_worst_domain_upweighting() {
     for d in 0..11 {
         assert_eq!(extreme.weight_for(d), 0.5);
     }
+}
+
+#[test]
+fn test_pu_trim_threshold_and_edge_cases() {
+    assert_eq!(compute_benign_trim_threshold(&[], 0.02), None);
+    assert_eq!(compute_benign_trim_threshold(&[1.25], 0.02), None);
+    assert_eq!(compute_benign_trim_threshold(&[0.1, 0.2, 0.3], 0.0), None);
+    assert_eq!(compute_benign_trim_threshold(&[0.1, 0.2, 0.3], -0.1), None);
+    assert_eq!(compute_benign_trim_threshold(&[0.1, 0.2, 0.3], f32::NAN), None);
+    assert_eq!(compute_benign_trim_threshold(&[f32::NAN, f32::INFINITY], 0.02), None);
+    assert_eq!(compute_benign_trim_threshold(&[f32::NAN, 1.0, f32::NEG_INFINITY], 0.02), None);
+
+    // Non-finite elements are ignored when computing quantile over remaining finite losses.
+    let mixed = [f32::NAN, 0.1, 0.2, 0.3, f32::INFINITY, 9.0];
+    let mixed_thr = compute_benign_trim_threshold(&mixed, 0.25).expect("mixed threshold");
+    assert!(mixed_thr.is_finite());
+    assert_eq!(benign_trim_multiplier(Some(9.0), Some(mixed_thr), 0.10), 0.10);
+    assert_eq!(benign_trim_multiplier(Some(0.1), Some(mixed_thr), 0.10), 1.0);
+    assert_eq!(benign_trim_multiplier(None, Some(mixed_thr), 0.10), 1.0);
+    assert_eq!(benign_trim_multiplier(Some(9.0), None, 0.10), 1.0);
+    assert_eq!(benign_trim_multiplier(Some(f32::NAN), Some(mixed_thr), 0.10), 1.0);
+
+    // Exact 98th-percentile separation on 100 losses (98 small + 2 high outliers).
+    let mut losses: Vec<f32> = (1..=98).map(|i| (i as f32) * 0.01).collect();
+    losses.push(5.0);
+    losses.push(9.0);
+    let thr = compute_benign_trim_threshold(&losses, 0.02).expect("98th pct threshold");
+    assert!((thr - 0.98).abs() < 1e-6, "expected threshold 0.98, got {thr}");
+    let mut trimmed = 0usize;
+    for &l in &losses {
+        let m = benign_trim_multiplier(Some(l), Some(thr), 0.10);
+        if l > 1.0 {
+            assert_eq!(m, 0.10);
+            trimmed += 1;
+        } else {
+            assert_eq!(m, 1.0);
+        }
+    }
+    assert_eq!(trimmed, 2);
+}
+
+#[test]
+fn test_qat_fake_quantize_matches_int8_dequant_and_handles_zero_and_nan() {
+    let mut params = ModelParams::init_seeded(2026);
+    // Inject a zero row into cls_head (tensor 32) and non-finite row into in_proj (tensor 0).
+    let in_dim_cls = params.cls_head.in_dim;
+    params.cls_head.w[..in_dim_cls].fill(0.0);
+    let in_dim_proj = params.in_proj.in_dim;
+    params.in_proj.w[0] = f32::NAN;
+    params.in_proj.w[1] = f32::INFINITY;
+    params.in_proj.w[2] = f32::NEG_INFINITY;
+    params.in_proj.w[in_dim_proj..2 * in_dim_proj].fill(f32::NAN);
+
+    let q_params = fake_quantize_params(&params);
+    assert_eq!(q_params.tensor_count(), params.tensor_count());
+
+    let quantized_specs: &[(usize, usize, usize)] = &[
+        (0, params.in_proj.out_dim, params.in_proj.in_dim),
+        (3, params.blocks[0].dw_b.len(), 3),
+        (5, params.blocks[0].pw.out_dim, params.blocks[0].pw.in_dim),
+        (8, params.blocks[1].dw_b.len(), 3),
+        (10, params.blocks[1].pw.out_dim, params.blocks[1].pw.in_dim),
+        (13, params.blocks[2].dw_b.len(), 3),
+        (15, params.blocks[2].pw.out_dim, params.blocks[2].pw.in_dim),
+        (18, params.blocks[3].dw_b.len(), 3),
+        (20, params.blocks[3].pw.out_dim, params.blocks[3].pw.in_dim),
+        (23, params.trunk1.out_dim, params.trunk1.in_dim),
+        (26, params.trunk2.out_dim, params.trunk2.in_dim),
+        (29, params.trunk3.out_dim, params.trunk3.in_dim),
+        (32, params.cls_head.out_dim, params.cls_head.in_dim),
+        (34, params.ae_enc.out_dim, params.ae_enc.in_dim),
+        (36, params.ae_dec.out_dim, params.ae_dec.in_dim),
+    ];
+    for &(t_idx, out_dim, in_dim) in quantized_specs {
+        let orig = params.tensor_slice(t_idx);
+        let fq = q_params.tensor_slice(t_idx);
+        assert_eq!(orig.len(), out_dim * in_dim);
+        assert_eq!(fq.len(), orig.len());
+        let mut q_row = vec![0_i8; in_dim];
+        for (row_idx, (src_row, fq_row)) in orig
+            .chunks_exact(in_dim)
+            .zip(fq.chunks_exact(in_dim))
+            .enumerate()
+        {
+            let scale = quantize_row_i8(src_row, &mut q_row);
+            for (c_idx, (&qi, &fv)) in q_row.iter().zip(fq_row.iter()).enumerate() {
+                let expected = (qi as f32) * scale;
+                assert!(
+                    fv.is_finite() && (fv - expected).abs() < 1e-6,
+                    "tensor={t_idx} row={row_idx} col={c_idx}: fq={fv} expected={expected}"
+                );
+            }
+        }
+    }
+    // Zero and all-NaN rows must produce exact finite 0.0.
+    assert!(q_params.cls_head.w[..in_dim_cls].iter().all(|&v| v == 0.0 && v.is_finite()));
+    assert!(q_params.in_proj.w[in_dim_proj..2 * in_dim_proj].iter().all(|&v| v == 0.0 && v.is_finite()));
+    assert_eq!(q_params.in_proj.w[0], 0.0);
+    assert_eq!(q_params.in_proj.w[1], 0.0);
+    assert_eq!(q_params.in_proj.w[2], 0.0);
+
+    // Biases and RMSNorm gammas (all 23 non-weight tensors) remain exact bit-identical f32.
+    for t_idx in 0..params.tensor_count() {
+        if ModelParams::is_decay_tensor(t_idx) {
+            continue;
+        }
+        let orig = params.tensor_slice(t_idx);
+        let fq = q_params.tensor_slice(t_idx);
+        assert_eq!(orig.len(), fq.len());
+        for (&a, &b) in orig.iter().zip(fq.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits(), "non-weight tensor {t_idx} altered by fake_quantize");
+        }
+    }
+}
+
+#[test]
+fn test_train_model_v4_scientific_deterministic_across_threads_and_sentinel_parity() {
+    let def = TrainConfig::default();
+    assert_eq!(def.ae_oe_weight, 0.25);
+    assert_eq!(def.ae_oe_margin, 2.0);
+    assert!(def.proxy_header_jitter);
+    assert!(def.timing_jitter);
+    assert_eq!(def.shortcut_dropout, 0.12);
+    assert_eq!(def.dro_eta, 0.05);
+    assert_eq!(def.trim_fraction, 0.02);
+    assert_eq!(def.trim_warmup_epochs, 2);
+    assert_eq!(def.trim_floor_weight, 0.10);
+    assert_eq!(def.qat_epochs, 3);
+
+    let samples = generate_sim_windows(42, 240);
+    let (train_set, val_set) = split_grouped(&samples, 0.2, 42);
+    let cfg_1 = TrainConfig {
+        epochs: 4,
+        batch_size: 32,
+        lr: 0.004,
+        trim_warmup_epochs: 2,
+        qat_epochs: 2,
+        seed: 42,
+        threads: 1,
+        ..TrainConfig::default()
+    };
+    let cfg_4 = TrainConfig { threads: 4, ..cfg_1 };
+
+    let (params_1, hist_1) = train_model(&train_set, &cfg_1).expect("train threads=1");
+    let (params_4, hist_4) = train_model(&train_set, &cfg_4).expect("train threads=4");
+    assert_eq!(hist_1.len(), 4);
+    assert_eq!(hist_4.len(), 4);
+
+    for t_idx in 0..params_1.tensor_count() {
+        let a = params_1.tensor_slice(t_idx);
+        let b = params_4.tensor_slice(t_idx);
+        assert_eq!(a.len(), b.len());
+        for (i, (&va, &vb)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(
+                va.to_bits(),
+                vb.to_bits(),
+                "thread determinism mismatch tensor={t_idx} idx={i}: t1={va} t4={vb}"
+            );
+        }
+    }
+    assert!(!hist_1[0].qat_active && !hist_1[1].qat_active);
+    assert!(hist_1[2].qat_active && hist_1[3].qat_active);
+    assert_eq!(hist_1[0].trimmed_benign, 0);
+    assert_eq!(hist_1[1].trimmed_benign, 0);
+    assert!(hist_1[2].trimmed_benign > 0, "expected trimmed_benign > 0 at epoch 3, got {:?}", hist_1[2]);
+    assert!(
+        hist_1[3].total_loss < hist_1[0].total_loss,
+        "expected total_loss to drop: {:?}",
+        hist_1
+    );
+    for (s1, s4) in hist_1.iter().zip(hist_4.iter()) {
+        assert_eq!(s1.cls_loss.to_bits(), s4.cls_loss.to_bits());
+        assert_eq!(s1.ae_loss.to_bits(), s4.ae_loss.to_bits());
+        assert_eq!(s1.oe_loss.to_bits(), s4.oe_loss.to_bits());
+        assert_eq!(s1.trimmed_benign, s4.trimmed_benign);
+        assert_eq!(s1.qat_active, s4.qat_active);
+        assert_eq!(s1.max_domain_weight.to_bits(), s4.max_domain_weight.to_bits());
+        assert!(s1.oe_loss.is_finite() && s1.oe_loss >= 0.0);
+        assert!(s1.max_domain_weight >= 1.0 && s1.max_domain_weight <= 4.0);
+    }
+
+    // Export signed .hmdl v1 and confirm exact parity inside haldir-sentinel.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (pk_path, sk_path) = keygen_to_dir(dir.path()).expect("keygen");
+    let (quantized, metrics) = calibrate_and_quantize(&params_4, &val_set);
+    let model_path = dir.path().join("sentinel-v4.hmdl");
+    write_signed_hmdl(&quantized, &metrics, &sk_path, &model_path, 6, 4, 1_766_340_000)
+        .expect("write signed hmdl");
+    let verified = load_verified_hmdl(&model_path, &pk_path).expect("load verified hmdl");
+    let model = SentinelModel::from_verified(&verified).expect("sentinel model");
+    let mut scratch = ScratchBuf::new();
+    for sample in val_set.iter().take(16) {
+        let q_out = infer_quantized(&quantized, sample);
+        let rt_out = model.infer(&sample.events, usize::from(sample.len), &sample.summary, &mut scratch);
+        assert_eq!(q_out.predicted_class, usize::from(rt_out.predicted_class.as_u8()));
+        assert_eq!(q_out.confidence_q16, rt_out.confidence_q16);
+        assert_eq!(q_out.anomaly_mse_q16, rt_out.anomaly_mse_q16);
+        for (qp, rp) in q_out.probs.iter().zip(rt_out.probs.iter()) {
+            assert!((qp - rp).abs() < 1e-5, "prob mismatch qp={qp} rp={rp}");
+        }
+    }
+}
+
+#[test]
+fn test_train_cli_accepts_v4_scientific_flags_and_ablation() {
+    let bin = env!("CARGO_BIN_EXE_haldir-sentinel-train");
+    let help = Command::new(bin).args(["train", "--help"]).output().expect("run --help");
+    assert!(help.status.success(), "help failed: {}", String::from_utf8_lossy(&help.stderr));
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    for flag in [
+        "--ae-oe-weight",
+        "--ae-oe-margin",
+        "--trim-fraction",
+        "--qat-epochs",
+        "--dro-eta",
+        "--no-augment",
+    ] {
+        assert!(stdout.contains(flag), "missing flag {flag} in train --help:\n{stdout}");
+    }
+
+    // Verify clap accepts every new flag and --no-augment together (fails at missing/bad --sk).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bad_sk = dir.path().join("bad.sk");
+    fs::write(&bad_sk, [0xAAu8; 64]).expect("write bad sk");
+    let missing_sim = dir.path().join("missing.hds");
+    let out_model = dir.path().join("out.hmdl");
+    let res = Command::new(bin)
+        .args([
+            "train",
+            "--sim", &missing_sim.to_string_lossy(),
+            "--sk", &bad_sk.to_string_lossy(),
+            "--out", &out_model.to_string_lossy(),
+            "--ae-oe-weight", "0.0",
+            "--ae-oe-margin", "1.5",
+            "--trim-fraction", "0.0",
+            "--qat-epochs", "0",
+            "--dro-eta", "0.0",
+            "--no-augment",
+        ])
+        .output()
+        .expect("run train with v4 flags");
+    assert!(!res.status.success());
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(stderr.contains("invalid ML-DSA-65 key"), "unexpected stderr: {stderr}");
 }
