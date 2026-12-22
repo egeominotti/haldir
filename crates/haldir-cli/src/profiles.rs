@@ -4,7 +4,7 @@ use clap::ValueEnum;
 use haldir_core::{
     CanaryEngine, CanaryId, CanaryKind, DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_BEARER_SCOPE,
     DEFAULT_HTTP_ROUTE_SCOPE, DEFAULT_HTTP_SEMANTIC_SCOPE, KeyRing, MazeTemplate, RegisteredCanary,
-    normalize_path,
+    TarpitSinkMode, normalize_path,
 };
 
 use crate::error::CliError;
@@ -68,6 +68,14 @@ impl InitProfile {
     /// Returns whether unauthenticated WordPress `/wp-json/wp/v2/users` decoy trapping is enabled.
     pub const fn default_wp_users_decoy(self) -> bool {
         matches!(self, Self::Wordpress)
+    }
+
+    /// Returns the default Cognitive Goal-Sink tarpit mode matched to this profile.
+    pub const fn default_tarpit_sink(self) -> TarpitSinkMode {
+        match self {
+            Self::Default => TarpitSinkMode::Off,
+            Self::Wordpress | Self::Api | Self::Mcp | Self::K8s => TarpitSinkMode::Stealth,
+        }
     }
 }
 
