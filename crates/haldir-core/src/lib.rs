@@ -77,7 +77,9 @@ pub use sentinel::{
 };
 pub use tarpit::{
     CamouflageProfile, CognitiveTarpit, MazeTemplate, PassiveDirectiveKind, PassiveOnlySanitizer,
-    SafeDeceptionPayload, SanitizerViolation, TarpitResponse,
+    SafeDeceptionPayload, SanitizerViolation, SinkActorId, SinkPayload, StealthState,
+    TarpitResponse, TarpitSinkMode, TetrisState, decode_sink_token, derive_sink_actor_id,
+    encode_sink_token,
 };
 pub use vfs::{
     BuiltinResult, MAX_CHAIN_SEGMENTS, MAX_SHELL_OUTPUT_BYTES, MAX_VFS_FILE_BYTES, MAX_VFS_INODES,

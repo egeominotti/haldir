@@ -1,11 +1,10 @@
-use std::net::SocketAddr;
-
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
-use crate::tarpit::MazeTemplate;
+use crate::tarpit::{MazeTemplate, TarpitSinkMode};
 
 use super::ConfigError;
+use super::surfaces_validate::{addrs_conflict, validate_tls_pair};
 
 /// HTTP/API/MCP and universal proxy check configuration (`[http]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +35,7 @@ pub struct HttpConfig {
     pub exploit_traps: bool,
     pub wp_users_decoy: bool,
     pub maze_template: MazeTemplate,
+    pub tarpit_sink: TarpitSinkMode,
     pub auto_camouflage: bool,
     pub camouflage_probe_url: Option<String>,
     pub allowed_origin: String,
@@ -75,6 +75,7 @@ impl Default for HttpConfig {
             exploit_traps: false,
             wp_users_decoy: false,
             maze_template: MazeTemplate::Enterprise,
+            tarpit_sink: TarpitSinkMode::Off,
             auto_camouflage: false,
             camouflage_probe_url: None,
             allowed_origin: "http://127.0.0.1:8080".to_owned(),
@@ -262,33 +263,5 @@ impl HttpConfig {
             });
         }
         Ok(())
-    }
-}
-
-fn validate_tls_pair(
-    cert: Option<&str>, key: Option<&str>, cert_field: &'static str, key_field: &'static str,
-) -> Result<(), ConfigError> {
-    match (cert, key) {
-        (Some(c), Some(k)) => {
-            if c.trim().is_empty() {
-                return Err(ConfigError::InvalidValue { field: cert_field, reason: "must not be empty when set" });
-            }
-            if k.trim().is_empty() {
-                return Err(ConfigError::InvalidValue { field: key_field, reason: "must not be empty when set" });
-            }
-        }
-        (Some(_), None) => return Err(ConfigError::InvalidValue { field: key_field, reason: "must be set together with certificate path" }),
-        (None, Some(_)) => return Err(ConfigError::InvalidValue { field: cert_field, reason: "must be set together with key path" }),
-        (None, None) => {}
-    }
-    Ok(())
-}
-
-fn addrs_conflict(a: &str, b: &str) -> bool {
-    let a = a.trim();
-    let b = b.trim();
-    match (a.parse::<SocketAddr>(), b.parse::<SocketAddr>()) {
-        (Ok(sa), Ok(sb)) => sa.port() != 0 && sb.port() != 0 && sa == sb,
-        _ => a == b,
     }
 }

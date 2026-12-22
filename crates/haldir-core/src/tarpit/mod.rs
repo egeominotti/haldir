@@ -7,6 +7,7 @@ mod html_entities;
 pub mod kani_proofs;
 mod maze;
 mod sanitizer;
+mod sink_state;
 mod templates;
 mod url_scan;
 mod urls;
@@ -15,4 +16,8 @@ mod wordpress;
 pub use camouflage::CamouflageProfile;
 pub use maze::{CognitiveTarpit, PassiveDirectiveKind, TarpitResponse};
 pub use sanitizer::{PassiveOnlySanitizer, SafeDeceptionPayload, SanitizerViolation};
+pub use sink_state::{
+    SinkActorId, SinkPayload, StealthState, TarpitSinkMode, TetrisState, decode_sink_token,
+    derive_sink_actor_id, encode_sink_token,
+};
 pub use templates::MazeTemplate;

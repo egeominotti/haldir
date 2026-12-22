@@ -14,6 +14,7 @@ mod runtime;
 mod sentinel;
 mod ssh_storage;
 mod surfaces;
+mod surfaces_validate;
 mod waf;
 
 pub use decoy::DecoyServicesConfig;
