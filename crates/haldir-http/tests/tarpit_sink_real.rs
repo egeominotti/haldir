@@ -996,17 +996,16 @@ async fn test_tarpit_sink_get_only_agent_following_links_advances_into_overthink
 
     let challenge_href = alt_challenge_href.expect("step 8 must expose adaptive ?sink=challenge link");
     assert!(challenge_href.contains("?sink=challenge&sync_token="), "unexpected challenge href: {challenge_href}");
-    let tetris_html = client
+    let tetris_resp = client
         .get(format!("http://{addr}{challenge_href}"))
         .header("x-forwarded-for", html_agent_ip.to_string())
         .header(ACCEPT, "text/html")
         .header(USER_AGENT, ua)
         .send()
         .await
-        .expect("adaptive tetris GET")
-        .text()
-        .await
-        .expect("tetris html");
+        .expect("adaptive tetris GET");
+    assert_eq!(tetris_resp.status(), StatusCode::OK);
+    let tetris_html = tetris_resp.text().await.expect("tetris html");
     assert!(
         tetris_html.contains("<canvas") && tetris_html.contains("<pre id=\"board\">"),
         "expected Tetris challenge HTML via GET link, got: {tetris_html}"
@@ -1027,10 +1026,18 @@ async fn test_tarpitted_actor_nonexistent_readme_slug_gets_sink_not_synthesized_
     let client = reqwest::Client::new();
     let xff = attacker.to_string();
 
+    let exploit_readme_path = "/wp-content/plugins/definitely-not-a-plugin-xyz/readme.txt?a=1+AND+SLEEP(5)";
+    assert_eq!(
+        haldir_core::detect_exploit_with_source(exploit_readme_path, &[]),
+        Some((haldir_core::ExploitTrapKind::StructuralSqli, false)),
+        "precondition: exploit query on readme.txt must trigger detect_exploit_in_headers"
+    );
+
     for path in [
         "/wp-content/plugins/definitely-not-a-plugin-xyz/readme.txt",
         "/wp-content/themes/definitely-not-a-theme-xyz/changelog.txt",
         "/wp-content/plugins/definitely-not-a-plugin-xyz/%72eadme.txt",
+        exploit_readme_path,
     ] {
         let resp = client
             .get(format!("http://{addr}{path}"))
@@ -1052,16 +1059,17 @@ async fn test_tarpitted_actor_nonexistent_readme_slug_gets_sink_not_synthesized_
     }
 
     let html_resp = client
-        .get(format!("http://{addr}/wp-content/themes/definitely-not-a-theme-xyz/readme.txt"))
+        .get(format!("http://{addr}{exploit_readme_path}"))
         .header("x-forwarded-for", &xff)
         .header(ACCEPT, "text/html")
         .header(USER_AGENT, "OracleProbe/1.0")
         .send()
         .await
         .expect("tarpitted html readme probe");
+    assert_eq!(html_resp.status(), StatusCode::OK);
     let html = html_resp.text().await.expect("html body");
     assert!(html.contains("sync_token"), "expected HTML Cognitive Goal-Sink, got: {html}");
-    assert!(!html.contains("Definitely Not A Theme Xyz") && !html.contains("=== "));
+    assert!(!html.contains("Definitely Not A Plugin Xyz") && !html.contains("=== "));
 
     let _ = tx.send(true);
 }

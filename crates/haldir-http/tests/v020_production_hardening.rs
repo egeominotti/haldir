@@ -1272,3 +1272,151 @@ async fn test_ipv6_single_host_blocks_ua_rotation_on_first_hit_while_preserving_
     let _ = s2_tx.send(true);
     t2.await.expect("join2").expect("serve2");
 }
+
+#[tokio::test]
+async fn test_ipv6_host_tarpit_not_inserted_when_matching_64_cidr_rule_is_active() {
+    use haldir_core::{
+        SentinelClass, SentinelMode, SentinelVerdictFrame, TargetScope, VerdictTrigger,
+        sign_verdict_mac,
+    };
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::UnixListener;
+
+    let dir = TempDir::new().expect("tempdir");
+    let sock_path = dir.path().join("sentinel.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind unix peer");
+    let secret = b"ipv6-cidr-guard-sentinel-secret-32b";
+
+    let mut policy = base_policy(DeploymentMode::ForwardAuth, Vec::new());
+    policy.nat_safe_inline_blocking = true;
+    policy.classifier.nat_escalation_sessions = 3;
+    policy.enforce.ipv6_prefix_ban_len = Some(64);
+    policy.http.check_listen_addr = Some("127.0.0.1:0".to_owned());
+    policy.sentinel.enabled = true;
+    policy.sentinel.mode = SentinelMode::Tarpit;
+    policy.sentinel.socket_path = sock_path.display().to_string();
+    policy.sentinel.shadow_threshold = 0.70;
+    policy.sentinel.tarpit_threshold = 0.90;
+    policy.sentinel.min_window_events = 6;
+    policy.sentinel.tarpit_ttl_secs = 600;
+
+    let engine = CanaryEngine::new(KeyRing::new(1, CANARY_SECRET, Vec::new()), Vec::new());
+    let (deps, ban_table) = make_deps(Vec::new(), engine, None, None);
+    let now = now_ms();
+    let drop_cidr: IpNet = "2001:db8:cafe:9999::/64".parse().expect("parse drop /64");
+    let drop_host: std::net::Ipv6Addr = "2001:db8:cafe:9999::a1".parse().expect("parse drop host");
+    ban_table.apply(
+        &EnforcementCommand::new(
+            EnforcementAction::DropCidr { cidr: drop_cidr, ttl_secs: 3600 },
+            None,
+            1,
+            now,
+            3600,
+        ),
+        now,
+    );
+    let tarpit_cidr: IpNet = "2001:db8:cafe:8888::/64".parse().expect("parse tarpit /64");
+    let tarpit_host: std::net::Ipv6Addr = "2001:db8:cafe:8888::a1".parse().expect("parse tarpit host");
+    ban_table.apply(
+        &EnforcementCommand::new(
+            EnforcementAction::TarpitCidr { cidr: tarpit_cidr, ttl_secs: 3600 },
+            None,
+            1,
+            now,
+            3600,
+        ),
+        now,
+    );
+
+    let server = HaldirHttpServer::bind(
+        HttpServerConfig::new(policy).with_sentinel_secret(Some(secret.to_vec())),
+        deps,
+    )
+    .expect("bind");
+    let check_addr = server.check_addr().expect("check_addr");
+    let (shut_tx, shut_rx) = watch::channel(false);
+    let serve_task = tokio::spawn(server.serve(shut_rx));
+
+    let (mut peer, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .expect("accept timeout")
+        .expect("accept ok");
+
+    // Drive maybe_escalate_nat_sessions directly via real Unix-socket Sentinel TargetScope::Session
+    // verdicts for hosts covered by active /64 DropCidr and TarpitCidr rules (bypassing
+    // auth_check's pre-ban short-circuit, matching an in-flight async verdict race).
+    for (host, fp_byte) in [(drop_host, 0x11u8), (tarpit_host, 0x22u8)] {
+        let mut frame = SentinelVerdictFrame {
+            ts_ms: now_ms(),
+            actor_ip: host.octets(),
+            session_fp: [fp_byte; 16],
+            predicted_class: SentinelClass::StealthAiAgent,
+            confidence_q16: 64_000,
+            anomaly_mse_q16: 0,
+            window_events: 8,
+            trigger_kind: VerdictTrigger::Classifier,
+            target_scope: TargetScope::Session,
+            model_id_prefix: [1, 2, 3, 4],
+            mac_blake3: [0u8; 32],
+        };
+        frame.mac_blake3 = sign_verdict_mac(secret, &frame);
+        peer.write_all(&frame.encode()).await.expect("write verdict frame");
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if ban_table.active_session_count_for_cidr(drop_cidr, now_ms()) >= 1
+            && ban_table.active_session_count_for_cidr(tarpit_cidr, now_ms()) >= 1
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        ban_table.active_session_count_for_cidr(drop_cidr, now_ms()) >= 1,
+        "precondition: DropCidr session verdict must have been applied"
+    );
+    assert!(
+        ban_table.active_session_count_for_cidr(tarpit_cidr, now_ms()) >= 1,
+        "precondition: TarpitCidr session verdict must have been applied"
+    );
+
+    assert!(
+        !ban_table.has_active_ip_rule(IpAddr::V6(drop_host), now_ms()),
+        "active /64 DropCidr must prevent /128 TarpitIp insertion"
+    );
+    assert!(
+        !ban_table.has_active_ip_rule(IpAddr::V6(tarpit_host), now_ms()),
+        "active /64 TarpitCidr must prevent redundant /128 TarpitIp insertion"
+    );
+
+    let client = reqwest::Client::new();
+    let followup_drop = client
+        .get(format!("http://{check_addr}/_haldir/check?tarpit_status=418"))
+        .header("X-Forwarded-For", drop_host.to_string())
+        .header("X-Forwarded-Uri", "/shop/product")
+        .header("User-Agent", "Mozilla/5.0 Chrome/131")
+        .send()
+        .await
+        .expect("drop cidr followup");
+    assert_eq!(
+        followup_drop.status(),
+        StatusCode::FORBIDDEN,
+        "DropCidr /64 host must not be downgraded to Tarpit by a /128 TarpitIp"
+    );
+    assert_eq!(followup_drop.headers().get("x-haldir-decision").expect("decision"), "block");
+
+    let followup_tarpit = client
+        .get(format!("http://{check_addr}/_haldir/check?tarpit_status=418"))
+        .header("X-Forwarded-For", tarpit_host.to_string())
+        .header("X-Forwarded-Uri", "/shop/product")
+        .header("User-Agent", "Mozilla/5.0 Chrome/131")
+        .send()
+        .await
+        .expect("tarpit cidr followup");
+    assert_eq!(followup_tarpit.status(), StatusCode::IM_A_TEAPOT);
+    assert_eq!(followup_tarpit.headers().get("x-haldir-decision").expect("decision"), "tarpit");
+
+    let _ = shut_tx.send(true);
+    serve_task.await.expect("join").expect("serve");
+}

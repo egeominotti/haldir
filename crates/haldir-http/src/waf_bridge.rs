@@ -184,7 +184,7 @@ pub(crate) fn exploit_trap_canary_match(state: &HttpState, kind: ExploitTrapKind
 }
 
 /// Renders a passive-sanitized `200 OK` path-aware exploit decoy seeded with live `AKIA` and
-/// per-path stateless `BearerToken` canaries (emitting realistic `readme.txt` on plugin docs).
+/// per-path stateless `BearerToken` canaries (format-faithful artifacts for matched exploit paths).
 pub(crate) fn render_exploit_decoy_response(
     state: &HttpState,
     kind: ExploitTrapKind,

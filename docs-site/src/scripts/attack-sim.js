@@ -410,7 +410,7 @@ function mount(host) {
       { k: 'Real app', v: `${hits === 1 ? '1 hit' : `${hits} hits`}, ${page.latency}`, tone: 'ok' },
       { k: 'Maze', v: '0 hits', tone: 'ok' },
       { k: 'Challenges', v: '0', tone: 'ok' },
-      { k: 'False positives', v: '0.00%', tone: 'ok' },
+      { k: 'Benchmark FP', v: '0.00%', tone: 'ok' },
     ]);
   }
 
