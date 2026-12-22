@@ -8,7 +8,8 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, Version};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, get, post};
 use haldir_core::{
-    CanaryEngine, Observation, PassiveOnlySanitizer, RegisteredCanary, normalize_path,
+    CanaryEngine, Observation, PassiveOnlySanitizer, RegisteredCanary, TarpitSinkMode,
+    normalize_path,
 };
 use haldir_enforce::BanVerdict;
 
@@ -264,6 +265,13 @@ pub(crate) fn maybe_render_tarpitted_exploit_decoy(
     }
     let raw_uri = uri.path_and_query().map_or_else(|| uri.path(), |pq| pq.as_str());
     let (kind, _) = detect_exploit_in_headers(raw_uri, headers)?;
+    if policy.http.tarpit_sink != TarpitSinkMode::Off {
+        let norm = normalize_path(uri.path()).ok();
+        let lower = norm.as_ref().map_or(uri.path(), |p| p.as_str()).to_ascii_lowercase();
+        if lower.ends_with("/readme.txt") || lower.ends_with("/changelog.txt") {
+            return None;
+        }
+    }
     Some(render_exploit_decoy_response(state, kind, uri.path()))
 }
 

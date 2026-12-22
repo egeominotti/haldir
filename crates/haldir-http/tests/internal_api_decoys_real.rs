@@ -602,8 +602,12 @@ async fn test_wp_users_decoy_traps_unauthenticated_webfetch_and_allows_authentic
     let arr: Value = serde_json::from_str(&decoy_text).expect("valid wp users json array");
     let users = arr.as_array().expect("json array");
     assert!(users.len() >= 2);
+    assert_eq!(users[0]["slug"], "editorial");
+    assert_eq!(users[1]["slug"], "catalog");
     let canary_link = users[0]["link"].as_str().expect("user link").to_owned();
-    assert!(canary_link.contains("/author/"));
+    let canary_link_b = users[1]["link"].as_str().expect("user 1 link").to_owned();
+    assert!(canary_link.contains("/author/editorial/"), "unexpected link: {canary_link}");
+    assert!(canary_link_b.contains("/author/catalog/"), "unexpected link_b: {canary_link_b}");
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
 
     // Following the embedded author canary link from ANY IP immediately trips & bans.

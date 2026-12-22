@@ -100,20 +100,20 @@ pub(crate) fn render_wp_users_decoy_with(
     let route_id_b = deterministic_canary_id(&state.node_secret, WP_REST_USERS_DOMAIN, "author-b");
     let tok_a = snap.canary_engine.mint_stateless(CanaryKind::Route, route_id_a, DEFAULT_HTTP_ROUTE_SCOPE);
     let tok_b = snap.canary_engine.mint_stateless(CanaryKind::Route, route_id_b, DEFAULT_HTTP_ROUTE_SCOPE);
-    let link_a = format!("{origin}/author/editorial-{tok_a}/");
-    let link_b = format!("{origin}/author/catalog-{tok_b}/");
+    let link_a = format!("{origin}/author/editorial/{tok_a}/");
+    let link_b = format!("{origin}/author/catalog/{tok_b}/");
     let self_a = format!("{origin}/wp-json/wp/v2/users/2");
     let self_b = format!("{origin}/wp-json/wp/v2/users/4");
     let coll = format!("{origin}/wp-json/wp/v2/users");
     let raw = json!([
         {
             "id": 2, "name": "Editorial Desk", "url": "", "description": "",
-            "link": link_a, "slug": format!("editorial-{tok_a}"), "avatar_urls": {}, "meta": [],
+            "link": link_a, "slug": "editorial", "avatar_urls": {}, "meta": [],
             "_links": { "self": [{ "href": self_a }], "collection": [{ "href": coll }] }
         },
         {
             "id": 4, "name": "Catalog Team", "url": "", "description": "",
-            "link": link_b, "slug": format!("catalog-{tok_b}"), "avatar_urls": {}, "meta": [],
+            "link": link_b, "slug": "catalog", "avatar_urls": {}, "meta": [],
             "_links": { "self": [{ "href": self_b }], "collection": [{ "href": coll }] }
         }
     ])

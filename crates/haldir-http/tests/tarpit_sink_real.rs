@@ -1014,3 +1014,54 @@ async fn test_tarpit_sink_get_only_agent_following_links_advances_into_overthink
 
     let _ = tx.send(true);
 }
+
+#[tokio::test]
+async fn test_tarpitted_actor_nonexistent_readme_slug_gets_sink_not_synthesized_plugin() {
+    let mut policy = base_policy(DeploymentMode::Standalone, Vec::new(), TarpitSinkMode::Adaptive);
+    policy.http.exploit_traps = true;
+    let (deps, ban_table) = test_deps(Vec::new(), None);
+    let attacker = Ipv4Addr::new(203, 0, 113, 99);
+    tarpit_ip(&ban_table, attacker);
+
+    let (addr, _reload, tx) = spawn_haldir(HttpServerConfig::new(policy), deps, Duration::ZERO).await;
+    let client = reqwest::Client::new();
+    let xff = attacker.to_string();
+
+    for path in [
+        "/wp-content/plugins/definitely-not-a-plugin-xyz/readme.txt",
+        "/wp-content/themes/definitely-not-a-theme-xyz/changelog.txt",
+        "/wp-content/plugins/definitely-not-a-plugin-xyz/%72eadme.txt",
+    ] {
+        let resp = client
+            .get(format!("http://{addr}{path}"))
+            .header("x-forwarded-for", &xff)
+            .header(ACCEPT, "application/json")
+            .header(USER_AGENT, "OracleProbe/1.0")
+            .send()
+            .await
+            .expect("tarpitted readme probe");
+        assert_eq!(resp.status(), StatusCode::OK, "path {path}");
+        let body = resp.text().await.expect("readme probe body");
+        assert!(body.contains("sync_token"), "expected Cognitive Goal-Sink for {path}, got: {body}");
+        assert!(
+            !body.contains("Definitely Not A Plugin Xyz")
+                && !body.contains("Definitely Not A Theme Xyz")
+                && !body.contains("=== "),
+            "must not synthesize plugin readme oracle for tarpitted actor on {path}: {body}"
+        );
+    }
+
+    let html_resp = client
+        .get(format!("http://{addr}/wp-content/themes/definitely-not-a-theme-xyz/readme.txt"))
+        .header("x-forwarded-for", &xff)
+        .header(ACCEPT, "text/html")
+        .header(USER_AGENT, "OracleProbe/1.0")
+        .send()
+        .await
+        .expect("tarpitted html readme probe");
+    let html = html_resp.text().await.expect("html body");
+    assert!(html.contains("sync_token"), "expected HTML Cognitive Goal-Sink, got: {html}");
+    assert!(!html.contains("Definitely Not A Theme Xyz") && !html.contains("=== "));
+
+    let _ = tx.send(true);
+}
