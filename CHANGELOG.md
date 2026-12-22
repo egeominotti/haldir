@@ -5,6 +5,30 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-22
+
+### Changed
+
+- `haldir top`: `Esc` no longer quits; it closes the open window or clears search and filter. Use `q` or `Ctrl-C`.
+- `haldir top --once` exits with a non-zero status when the daemon does not answer.
+- `haldir top` returns an error when the `--config` file cannot be used or the `--sqlite-path` database cannot be opened. It never creates or migrates a database.
+- `haldir unban` exits with an error when the daemon does not answer, and when there is neither a running daemon nor a database.
+- `haldir_check_decisions_total` also counts requests in `inline` mode, once each. It used to stay at `0`.
+
+### Fixed
+
+- **Bans lost during attacks**: when many new attackers arrived at once, most bans were enforced but not saved, so a restart forgot them (`haldir_persist_dropped_total`). Queued trips now share one SQLite transaction, each still saved completely or not at all, and up to `2,048` can wait instead of `256`. In a burst of 24,000 attackers the `v0.3.2` binaries lost 54% (`glibc`) and 11% (`musl`) of the bans; now none is lost, with no measurable change in response times.
+- **`haldir unban`** deleted the saved ban before asking the daemon, even if the daemon then refused, and reported an unanswered request as done. The daemon is now asked first; if it refuses or does not answer, the command fails and leaves the saved ban alone. A daemon that was only slow may still apply the unban later.
+- **Unban from `haldir top`**: an unban that the daemon refused or did not answer deleted the saved ban anyway and could be shown as a success. Now the saved ban is left alone and the error is shown. Network (`CIDR`) bans can be lifted too.
+- **Wrong target**: new events moved the selection and changed the record shown in the open Inspector, so `u` could lift the ban of a different address. The selection now stays on its record.
+- **Double click** in a scrolled list opened a different row, and a click on a message could press the button hidden behind it, including Quit.
+- **Counters**: many trap hits were counted more than once, `req/s` was too high (about 150 for a real 50), the Live Maze tab always showed `0` LLM calls, and Response DLP was missing.
+- **Long ban lists** (over 2 MiB, about 20,000 bans) silently fell back to the saved list, and the Bans tab built every row on each frame.
+- **Unresponsive daemon**: requests ran on the interface loop, so keys waited for seconds and a `SIGTERM` could be lost. They now run in the background.
+- **Small terminals**: at 80x24 some trap surfaces and counters could not be reached and numbers were cut. The Traps side panel now scrolls.
+- **Display**: events from another day show their date, times are marked UTC, and the interface is readable on light terminal themes.
+- **Terminal safety**: control and text-direction characters in attacker-supplied text are replaced before they reach the terminal, including in `--once` output. JSON export never writes through an existing file or symlink.
+
 ## [0.3.2] - 2026-12-22
 
 ### Added
