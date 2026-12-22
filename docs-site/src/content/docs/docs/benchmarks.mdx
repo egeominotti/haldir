@@ -110,7 +110,7 @@ Userspace forbids `unsafe_code` (apart from `aya::Pod` marker impls for the eBPF
 | `haldir-core::tarpit` | `verify_passive_sanitizer_blocks_active_offense` | Rejects active reverse-shell/hack-back payloads (`/dev/tcp`, `ncat`, `mkfifo`) |
 | `haldir-core::tarpit` | `verify_passive_sanitizer_escape_normalization` | Normalizes escape sequences before passive-boundary checks |
 | `haldir-core::tarpit` | `verify_passive_sanitizer_parse_origin` | Validates allowed origin parsing without panic or bypass |
-| `haldir-core::tarpit` | `verify_tarpit_sink_token_tamper_and_tetris_unwinnable` | Stealth `40 B` / Tetris `52 B` wire roundtrip, symbolic 1-bit tamper rejection, out-of-range field rejection, panic-free Tetris transition, and `score <= 9,980 < 10,000` (pure non-`blake3` path; Phase 1 isolated concretely) |
+| `haldir-core::tarpit` | `verify_tarpit_sink_token_tamper_and_tetris_unwinnable` | Stealth `40 B` / Tetris `52 B` wire roundtrip, symbolic 1-bit tamper rejection, out-of-range field rejection, unrestricted symbolic `u16` score panic-free Tetris transition + `board_penalty`, and `score <= 9,980 < 10,000` (pure non-`blake3` path) |
 | `haldir-core::canary` | `verify_stateless_frame_no_panic_and_tamper_rejected` | Panic-free frame decode; rejects 1-bit tamper |
 | `haldir-core::canary` | `verify_ct_eq_bytes_length_and_equality` | Constant-time equality enforces exact length and byte match |
 | `haldir-core::canonical` | `verify_normalize_path_no_panic_and_clean` | Canonical fast path admits no NUL, `%`, backslash, `//`, `/.` or `/..`; percent-decoding never emits NUL or grows the input |

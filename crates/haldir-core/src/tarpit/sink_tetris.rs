@@ -227,7 +227,7 @@ fn best_player_penalty(rows: &[u16; BOARD_ROWS], piece: u8) -> i32 {
     best
 }
 
-fn board_penalty(rows: &[u16; BOARD_ROWS], cleared: usize) -> i32 {
+pub(super) fn board_penalty(rows: &[u16; BOARD_ROWS], cleared: usize) -> i32 {
     let mut heights = [0i32; BOARD_COLS];
     let mut max_height = 0i32;
     let mut holes = 0i32;
