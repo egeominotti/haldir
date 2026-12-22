@@ -52,3 +52,8 @@ These beliefs synthesize **OpenAI Harness Engineering** discipline with **Haldir
 
 - Never optimize blind, never guess speedups from source inspection, and never benchmark Rust latency/allocations on macOS or live production hosts.
 - Always measure BEFORE and AFTER identically inside an ephemeral Proxmox KVM VM (`--cpu host --balloon 0`, ASLR off, core-pinned) via `scripts/profile-proxmox.sh` and always `--purge` when finished.
+
+## 11. Strictly Stack-Agnostic Core
+
+- Haldir protects **any** HTTP, SSH, or TCP backend equally: Bun/Node/Elysia/Next.js, Python/Django/FastAPI, Go, Rust, Ruby/Rails, Java/Spring, .NET, PHP/Laravel/WordPress, and static/SPA origins.
+- Never couple core detection, decoy rendering, Cognitive Goal-Sinks, or enforcement state transitions to a single CMS or framework. Stack presets (`--profile wordpress|api|mcp|k8s`) and CMS-specific path shapes are strictly optional opt-in templates or format-faithful passive decoys, never assumptions about the protected origin.

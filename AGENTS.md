@@ -43,6 +43,7 @@ Before designing or editing code, execute this exact sequence:
 - **Bounded resources**: Permits, connections, body sizes, VFS quotas, and LLM budgets stay strictly capped (`inline_proxy_permits`, `max_connections_per_ip`, `tarpit_permits`, `ssh_tarpit_permits`, `max_concurrent_llm_tier{1,2}`, `max_session_tokens_tier{1,2}`, `tarpit_max_body_bytes`).
 - **Fail-open inline, fail-closed startup**: Runtime inline/forward-auth faults or timeouts fail open for non-blocked actors; startup partial binds, invalid TOML, or missing secrets fail closed immediately.
 - **Strictly passive legal boundary**: Traps only waste attacker time and emit passive telemetry — never hack back, never issue commands targeting attacker hosts, and never emit outbound exfiltration URLs.
+- **Strictly stack-agnostic core**: Haldir protects any HTTP/SSH/TCP backend equally (Bun/Node/Elysia/Next.js, Python/Django/FastAPI, Go, Rust, Ruby/Rails, Java/Spring, .NET, PHP/Laravel/WordPress, static/SPA). Never couple core logic to a single CMS or framework; stack presets (`--profile`) are strictly optional opt-in templates.
 
 ## 4. Hard Prohibitions (Mechanically Enforced)
 

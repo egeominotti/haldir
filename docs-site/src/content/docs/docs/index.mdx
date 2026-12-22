@@ -68,6 +68,10 @@ sudo sh install.sh --systemd --auto --peer-bundle ./node-eu.bundle.json
 
 ## Starter Profiles
 
+<Aside type="note" title="Strictly Stack-Agnostic Core">
+  Haldir protects **any** HTTP, SSH, or TCP backend equally — Bun/Node/Elysia/Next.js, Python/Django/FastAPI, Go, Rust, Ruby/Rails, Java/Spring, .NET, PHP/Laravel/WordPress, and static/SPA origins. Every `--profile` pack below is strictly an optional opt-in template, never core coupling. In `v0.3.5`, Haldir also locks native IPv6 `/128` hosts on the first confirmed canary hit (closing single-host UA rotation while preserving `/64` neighbors and IPv4 CGNAT), embeds GET-navigable `?sync_token=` links in Cognitive Goal-Sinks, and serves format-faithful passive artifact decoys.
+</Aside>
+
 Select a decoy pack with `--profile` to match `http.maze_template` and seeded SQLite canaries.
 
 | `--profile` | `http.maze_template` | Seeded Canaries / Behavior |

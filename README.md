@@ -8,11 +8,22 @@
 >
 > **90 requests in, about 270 links left to explore. None are real.**
 
-Self-hosted Rust active-deception proxy and perimeter honeypot (`HTTP`, `MCP`, `VLM`, `SSH`, Linux `XDP`, `Tetragon`). Traps autonomous AI agents and automated scanners with `0.00%` false positives on real users and Googlebot.
+Self-hosted Rust active-deception proxy and perimeter honeypot (`HTTP`, `MCP`, `VLM`, `SSH`, Linux `XDP`, `Tetragon`). Traditional WAFs (Cloudflare, ModSecurity, AWS WAF) still defend against 2018 regex scanners — autonomous AI pentesting agents (Artex, Shannon, XBOW, Claude/Codex pentest loops) walk right past them. Haldir is the **zero-LLM (defender-side), strictly passive-legal, stack-agnostic active defense** built for autonomous offensive AI agents: it traps them in deterministic Cognitive Goal-Sinks, drains their token budgets, and poisons their reports with realistic decoy findings — while keeping **`0.00%` false positives** on real users and Googlebot.
 
 **[Documentation →](https://egeominotti.github.io/haldir/)** · **[Releases](https://github.com/egeominotti/haldir/releases/latest)** · **[Benchmarks & Proofs](https://egeominotti.github.io/haldir/#benchmarks)** · **[Security](SECURITY.md)**
 
 ![Haldir live demo — AI agent trapped in zero-LLM maze](assets/haldir-demo.gif)
+
+## Strictly Stack-Agnostic
+
+Haldir protects **any** HTTP, SSH, or TCP backend equally — **Bun / Node / Elysia / Next.js, Python / Django / FastAPI, Go, Rust, Ruby / Rails, Java / Spring, .NET, PHP / Laravel / WordPress, and static/SPA origins**. Core detection, traps, Cognitive Goal-Sinks, and enforcement are completely framework-independent; CMS and API presets (`--profile`) are strictly optional opt-in templates, never core coupling.
+
+Highlights of the **`v0.3.5`** stack-agnostic red-team hardening:
+
+- **Native IPv6 `/128` immediate lock:** First confirmed hard-canary hit from a native IPv6 host locks that single `/128` against User-Agent rotation immediately (`TarpitIp`), while keeping neighboring `/128` hosts in the same `/64` and IPv4 CGNAT sessions isolated below `nat_escalation_sessions`.
+- **GET-navigable Cognitive Goal-Sink links:** HTML `<nav><a href>` links carry `?sync_token=` and JSON emits `"next_url"` alongside `"next_endpoint"`, advancing GET-only AI agents straight into `OverThink` and Impossible Tetris.
+- **Format-faithful passive artifact decoys:** Path-specific, zero-outbound-URL decoys for runtime logs (`*.log`, `/actuator/logfile`, `wc-logs`), `/.git/config`, `/.aws/credentials`, `*.yaml`/`*.yml`/`*.toml`, `/actuator/env`, `/rails/info/properties`, `/web.config`, and modern 2025–2026 `readme.txt`/`changelog.txt` (no `Build-Ref:`).
+- **Anti-oracle uniform routing & natural decoy slugs:** Already-tarpitted actors probing arbitrary nonexistent `/readme.txt` or `/changelog.txt` slugs receive the uniform Cognitive Goal-Sink when `tarpit_sink != "off"`, and REST user decoys use clean slugs (`"editorial"`, `"catalog"`) while keeping verifiable `/author/...` route canary links.
 
 ## Quickstart
 

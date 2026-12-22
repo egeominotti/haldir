@@ -2,6 +2,20 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## `v0.3.5` Stack-Agnostic Red-Team Hardening & Sentinel v4 Proxmox KVM A/B (`feat/v035-stack-agnostic-hardening`)
+
+- **Specs & Plans**: [2026-12-22-v035-stack-agnostic-hardening-design.md](docs/superpowers/specs/2026-12-22-v035-stack-agnostic-hardening-design.md) and [2026-12-22-v035-stack-agnostic-hardening.md](docs/superpowers/plans/2026-12-22-v035-stack-agnostic-hardening.md).
+- **Tasks 1–2 Implemented (`b4425f5`, `a033bce`, `60fff12`)**:
+  - Native IPv6 `/128` immediate `TarpitIp` lock on first hard-canary hit (`crates/haldir-http/src/persist.rs`) closing single-host IPv6 UA-rotation while keeping `/64` neighbors and IPv4 CGNAT sessions isolated below `nat_escalation_sessions`.
+  - GET-navigable `?sync_token=` links in Cognitive Goal-Sink HTML `<nav><a href>` and JSON `"next_url"` (`crates/haldir-core/src/tarpit/sink_overthink_render.rs`), advancing GET-only AI agents into `OverThink` and Impossible Tetris.
+  - Stack-agnostic format-faithful passive artifact decoys (`crates/haldir-core/src/exploit_traps/{decoy.rs,decoy_artifacts.rs}`): runtime logs (`*.log`, `/actuator/logfile`, `wc-logs`), `/.git/config` (zero outbound URLs), `/.aws/credentials`, `*.yaml`/`*.yml`/`*.toml`, `/actuator/env`, `/rails/info/properties`, `/web.config`, and modern 2025–2026 `readme.txt`/`changelog.txt` without `Build-Ref:` (plus `60fff12` fix preventing inverted changelog versions when minor & patch are zero).
+  - Anti-oracle uniform Cognitive Goal-Sink routing (`crates/haldir-http/src/standalone.rs`) for already-tarpitted actors probing arbitrary nonexistent `/readme.txt` / `/changelog.txt` slugs when `tarpit_sink != "off"`, and clean natural REST decoy slugs (`"editorial"`, `"catalog"`, `crates/haldir-http/src/internal_api_bait.rs`) preserving verifiable `/author/...` route canary links.
+- **Task 3 — Constitution, Anti-AI-Agent Positioning & Verified `sentinel-v4.hmdl` A/B**:
+  - Codified **Strictly Stack-Agnostic Core** across `README.md`, `AGENTS.md` §3, `docs/design-docs/core-beliefs.md` (Belief #11), `docs/design-docs/index.md`, and `docs-site/src/content/docs/docs/{index,waf-sinks}.mdx`.
+  - Updated `docs-site/src/components/HomeLanding.astro` (keeping existing `v0.3.4` release badge until release step), `docs-site/src/content/docs/index.mdx`, and `README.md` with zero-LLM (defender-side), strictly passive-legal, stack-agnostic anti-AI-agent positioning contrasting traditional WAFs (Cloudflare, ModSecurity, AWS WAF) against autonomous offensive AI agents (Artex, Shannon, XBOW, Claude/Codex pentest loops).
+  - Recorded verified Proxmox KVM controlled A/B (`tmp/e2e/eval-{v3,v4}-ab/`, `1,208` sessions, `42,966` reqs/lane, seed `20261222`) in `docs-site/src/content/docs/docs/{sentinel,benchmarks}.mdx` and `docs/QUALITY_SCORE.md` (superseding the earlier "no `sentinel-v4.hmdl` eval numbers" note below): `caddy` benign FP `0.2%` (`1/528`, `[0.0, 1.1]`) vs `v3` `0.0%` (`0/528`), OOD attack recall **`31.7% -> 49.4%` (`+17.7` pp / `+85` sessions)**, CPU `4.22s -> 3.82s` (`-9.5%`), PSS `15.84 -> 13.85 MiB` (`-12.6%`), SIGKILL fail-open PASS; honest `nginx` lane limitation (`6.2% -> 18.0%` benign FP due to 3 Chrome header wire orders + unsorted hashing in `compute_http_fingerprint`, queued for order-invariant / JA4-keyed session fingerprinting). Both models still `FAIL` the `>= 95%` attack recall gate; keep `sentinel.mode = "shadow"`.
+  - Left untracked `scripts/eval-sentinel-proxmox.sh`, `scripts/sentinel_eval/`, and `tmp/` untouched and unstaged.
+
 ## Haldir Sentinel Trainer v4 Scientific Upgrades (`feat/sentinel-train-v4-scientific`, Tasks 1–4)
 
 - **Scope & Compatibility (`f43beb2`, `ad03bd1`, `eebb486`, `4a8fd0a`)**:

@@ -237,8 +237,8 @@ backend haldir_tarpit
             <span class="hm-hero-line" aria-hidden="true"><span class="hm-hero-sigil">&gt;</span> Drop wire-speed.<span class="hx-cursor"></span></span>
           </h1>
 
-          <p class="hm-hero-hook">How do you tell an AI agent from a scanner? Hide an instruction in a comment and see who obeys.</p>
-          <p class="hm-hero-sub">Haldir then sends it into a maze of fake pages that never ends. No LLM behind it. 90 requests in, about 270 links left to explore. None are real.</p>
+          <p class="hm-hero-hook">Traditional WAFs (Cloudflare, ModSecurity, AWS WAF) still defend against 2018 regex scanners. Autonomous AI pentesting agents walk right past them.</p>
+          <p class="hm-hero-sub">Haldir is zero-LLM (defender-side), strictly passive-legal, stack-agnostic active defense for Artex, Shannon, XBOW, and Claude/Codex pentest loops. It traps them in deterministic Cognitive Goal-Sinks, drains their token budgets, and poisons their reports with realistic decoy findings &mdash; with 0.00% false positives on real users and Googlebot.</p>
 
           <div id="installer" class="hm-install-deck" data-hm-tabs>
             <span id="install" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;">Install Haldir</span>
@@ -294,6 +294,34 @@ backend haldir_tarpit
           <strong class="hm-proof-val">13.3 MiB</strong>
           <span class="hm-proof-label">Live RSS</span>
         </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- POSITIONING & STACK-AGNOSTIC -->
+  <section id="positioning" class="hm-section" aria-labelledby="heading-positioning">
+    <div class="hm-container">
+      <div class="hm-section-head">
+        <div>
+          <h2 id="heading-positioning">Built for autonomous AI agents. Any stack.</h2>
+          <p>Regex WAFs match yesterday&rsquo;s payloads. Haldir turns autonomous reasoning against itself &mdash; with zero defender LLM spend and zero backend coupling.</p>
+        </div>
+        <a class="hm-section-link" href={`${base}docs/waf-sinks/#exploit-traps`}>Defense layers &rarr;</a>
+      </div>
+
+      <div class="hm-cards-3">
+        <article class="hm-card">
+          <h3>Why Traditional WAFs Miss</h3>
+          <p>Cloudflare, ModSecurity, and AWS WAF inspect static signatures from 2018 scanners. Autonomous pentest agents (Artex, Shannon, XBOW, Claude/Codex loops) adapt headers, chain valid requests, and read your DOM like a human.</p>
+        </article>
+        <article class="hm-card">
+          <h3>Goal-Sinks &amp; Decoy Poisoning</h3>
+          <p>Trapped agents enter stateless Cognitive Goal-Sinks (OverThink proofs, GET-navigable <code>?sync_token=</code> loops, Impossible Tetris) that burn token budgets while format-faithful passive decoys poison their final reports &mdash; strictly passive-legal, 0 LLM calls.</p>
+        </article>
+        <article class="hm-card">
+          <h3>Strictly Stack-Agnostic</h3>
+          <p>Protects any HTTP, SSH, or TCP backend equally: Bun/Node/Elysia/Next.js, Python/Django/FastAPI, Go, Rust, Ruby/Rails, Java/Spring, .NET, PHP/Laravel/WordPress, and static/SPA. Stack presets (<code>--profile</code>) are strictly optional opt-in templates, never core coupling.</p>
+        </article>
       </div>
     </div>
   </section>
