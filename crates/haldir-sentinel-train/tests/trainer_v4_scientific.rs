@@ -1,11 +1,22 @@
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+
 use haldir_sentinel_proto::arch::{AE_TARGET_DIM, EVENT_FEATURES, SUMMARY_FEATURES, WINDOW_LEN};
+use haldir_sentinel_proto::features::{
+    FLAG_HAS_QUERY, FLAG_STATUS_404, FLAG_STATUS_4XX, FLAG_STATUS_AUTH_ERR, Q8_MAX, Q8_MIN, Q8_ONE,
+    STATUS_FLAGS_MASK,
+};
 use haldir_sentinel_proto::wire::SentinelClass;
+use haldir_sentinel_train::augment::{
+    AugmentConfig, DomainWeights, NUM_DOMAINS, augment_sample, sample_domain_id,
+};
 use haldir_sentinel_train::dataset::DatasetSample;
 use haldir_sentinel_train::nn_bwd::{AeLossConfig, backward_sample, backward_sample_with_ae};
 use haldir_sentinel_train::nn_fwd::{
     forward_sample, forward_sample_loss, forward_sample_loss_with_ae,
 };
 use haldir_sentinel_train::nn_params::ModelParams;
+use haldir_sentinel_train::sim_gen::generate_sim_windows;
 
 fn make_sample(label: SentinelClass) -> DatasetSample {
     let mut events = [[0_i16; EVENT_FEATURES]; WINDOW_LEN];
@@ -194,4 +205,263 @@ fn test_oe_margin_analytic_gradients_match_finite_differences() {
     let fwd_legacy = forward_sample_loss(&params, &benign_sample, 1.0, 0.5, 0.04);
     assert_eq!(fwd_with_oe, fwd_no_oe);
     assert_eq!(fwd_no_oe, fwd_legacy);
+}
+
+#[test]
+fn test_augment_sample_bounds_summary_consistency_and_determinism() {
+    let mut base = make_sample(SentinelClass::Benign);
+    base.len = 10;
+    base.events = [[0_i16; EVENT_FEATURES]; WINDOW_LEN];
+    for t in 0..10 {
+        base.events[t][0] = if t == 0 { 0 } else { (t as i16) * 16 };
+        base.events[t][1] = if t == 0 {
+            0
+        } else if t == 1 {
+            base.events[t][0]
+        } else {
+            base.events[t][0] - base.events[t - 1][0]
+        };
+        base.events[t][10] = 3 * Q8_ONE;
+        base.events[t][12] = Q8_ONE;
+        base.events[t][17] = 512;
+        base.events[t][23] = Q8_ONE;
+        base.events[t][31] = (FLAG_HAS_QUERY | FLAG_STATUS_4XX | FLAG_STATUS_404 | FLAG_STATUS_AUTH_ERR) as i16;
+    }
+
+    // 1. Disabled config borrows without mutating.
+    let disabled = AugmentConfig::disabled();
+    let out_disabled = augment_sample(&base, &disabled, 123);
+    assert!(matches!(out_disabled, Cow::Borrowed(_)));
+    assert_eq!(out_disabled.events, base.events);
+    assert_eq!(out_disabled.summary, base.summary);
+
+    // 2. Determinism and label/session invariance under default config.
+    let def = AugmentConfig::default();
+    assert_eq!(def.status_dropout, 0.50);
+    assert!(def.proxy_header_jitter);
+    assert!(def.timing_jitter);
+    assert_eq!(def.shortcut_dropout, 0.12);
+    for seed in 0..64u64 {
+        let a = augment_sample(&base, &def, seed);
+        let b = augment_sample(&base, &def, seed);
+        assert_eq!(a.events, b.events);
+        assert_eq!(a.summary, b.summary);
+        assert_eq!(a.len, base.len);
+        assert_eq!(a.label, base.label);
+        assert_eq!(a.session_group_hash, base.session_group_hash);
+        for row in a.events.iter().skip(usize::from(base.len)) {
+            assert!(row.iter().all(|&v| v == 0), "padded row modified at seed={seed}");
+        }
+    }
+
+    // 3. Status dropout clears bits 5..=7 only on active rows.
+    let status_cfg = AugmentConfig {
+        status_dropout: 1.0,
+        ..AugmentConfig::disabled()
+    };
+    let s_out = augment_sample(&base, &status_cfg, 7);
+    for t in 0..10 {
+        assert_eq!(s_out.events[t][31] as u32 & STATUS_FLAGS_MASK, 0);
+        assert_eq!(s_out.events[t][31] as u32 & FLAG_HAS_QUERY, FLAG_HAS_QUERY);
+    }
+
+    // 4. Proxy header jitter shifts active events[t][17] uniformly within [0, Q8_MAX].
+    let hdr_cfg = AugmentConfig {
+        proxy_header_jitter: true,
+        ..AugmentConfig::disabled()
+    };
+    let mut saw_hdr_shift = false;
+    for seed in 0..64u64 {
+        let h_out = augment_sample(&base, &hdr_cfg, seed);
+        let delta = h_out.events[0][17] - base.events[0][17];
+        if delta != 0 {
+            saw_hdr_shift = true;
+            assert!(matches!(delta, -128 | -64 | 64 | 128), "unexpected header delta {delta}");
+        }
+        for t in 0..10 {
+            assert_eq!(h_out.events[t][17], h_out.events[0][17]);
+            assert!((0..=Q8_MAX).contains(&h_out.events[t][17]));
+        }
+        for t in 10..WINDOW_LEN {
+            assert_eq!(h_out.events[t][17], 0);
+        }
+    }
+    assert!(saw_hdr_shift, "expected proxy header jitter to trigger at least once");
+
+    // 5. Timing jitter updates events[t][0], events[t][1], and summary[1..=5] consistently,
+    // including zero-mean and clamping boundaries (0 and Q8_MAX).
+    let sync_timing = |s: &mut DatasetSample| {
+        let mut prev_dt: i16 = 0;
+        let mut dts = Vec::new();
+        for t in 1..usize::from(s.len) {
+            let dt = s.events[t][0];
+            s.events[t][1] = (i32::from(dt) - i32::from(prev_dt))
+                .clamp(i32::from(Q8_MIN), i32::from(Q8_MAX)) as i16;
+            prev_dt = dt;
+            dts.push(f32::from(dt) / f32::from(Q8_ONE));
+        }
+        let mean = dts.iter().sum::<f32>() / dts.len() as f32;
+        let var = dts.iter().map(|&x| (x - mean) * (x - mean)).sum::<f32>() / dts.len() as f32;
+        let std = var.sqrt();
+        let min_v = dts.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_v = dts.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let cv = if mean > 1e-6 { (std / mean).min(10.0) } else { 0.0 };
+        s.summary[1..=5].copy_from_slice(&[mean, std, cv, min_v, max_v]);
+    };
+    let mut edge_sample = base.clone();
+    for t in 1..10 {
+        edge_sample.events[t][0] = if t < 5 { 0 } else { Q8_MAX };
+    }
+    sync_timing(&mut edge_sample);
+    let timing_cfg = AugmentConfig {
+        timing_jitter: true,
+        ..AugmentConfig::disabled()
+    };
+    let mut saw_timing_shift = false;
+    let mut saw_zero_mean = false;
+    let mut zero_sample = base.clone();
+    for t in 0..10 {
+        zero_sample.events[t][0] = 0;
+        zero_sample.events[t][1] = 0;
+    }
+    sync_timing(&mut zero_sample);
+    for seed in 0..64u64 {
+        let t_out = augment_sample(&edge_sample, &timing_cfg, seed);
+        assert_eq!(t_out.events[0][0], edge_sample.events[0][0]);
+        assert_eq!(t_out.events[0][1], edge_sample.events[0][1]);
+        let mut prev_dt: i16 = 0;
+        let mut dts = Vec::new();
+        for t in 1..10 {
+            let dt = t_out.events[t][0];
+            assert!((0..=Q8_MAX).contains(&dt));
+            if dt != edge_sample.events[t][0] {
+                saw_timing_shift = true;
+            }
+            let expected_delta = (i32::from(dt) - i32::from(prev_dt))
+                .clamp(i32::from(Q8_MIN), i32::from(Q8_MAX)) as i16;
+            assert_eq!(t_out.events[t][1], expected_delta, "dt_delta mismatch at t={t} seed={seed}");
+            prev_dt = dt;
+            dts.push(f32::from(dt) / f32::from(Q8_ONE));
+        }
+        let mean = dts.iter().sum::<f32>() / dts.len() as f32;
+        let var = dts.iter().map(|&x| (x - mean) * (x - mean)).sum::<f32>() / dts.len() as f32;
+        let std = var.sqrt();
+        let min_v = dts.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_v = dts.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let cv = if mean > 1e-6 { (std / mean).min(10.0) } else { 0.0 };
+        assert!((t_out.summary[1] - mean).abs() < 1e-5);
+        assert!((t_out.summary[2] - std).abs() < 1e-5);
+        assert!((t_out.summary[3] - cv).abs() < 1e-5);
+        assert!((t_out.summary[4] - min_v).abs() < 1e-5);
+        assert!((t_out.summary[5] - max_v).abs() < 1e-5);
+        assert!(t_out.summary[1..=5].iter().all(|v| v.is_finite()));
+
+        let z_out = augment_sample(&zero_sample, &timing_cfg, seed);
+        assert!(z_out.summary[1..=5].iter().all(|v| v.is_finite()));
+        if matches!(z_out, Cow::Owned(_)) && z_out.summary[1] == 0.0 {
+            saw_zero_mean = true;
+            assert_eq!(z_out.summary[3], 0.0);
+        }
+    }
+    assert!(saw_timing_shift, "expected timing jitter to shift at least one clamped row");
+    assert!(saw_zero_mean, "expected zero-mean timing case to occur");
+
+    // 5b. Active len=1 keeps summary[1..=5] at 0.0 (no NaN) even when timing jitter fires.
+    let mut single = base.clone();
+    single.len = 1;
+    let mut saw_single_owned = false;
+    for seed in 0..64u64 {
+        let out = augment_sample(&single, &timing_cfg, seed);
+        if matches!(out, Cow::Owned(_)) {
+            saw_single_owned = true;
+            assert_eq!(out.summary[1..=5], [0.0; 5]);
+        }
+    }
+    assert!(saw_single_owned, "expected timing jitter to trigger on len=1 sample");
+
+    // 6. Shortcut dropout zeroes idx 10+12 or idx 23 independently across active rows.
+    let sc_all = AugmentConfig {
+        shortcut_dropout: 1.0,
+        ..AugmentConfig::disabled()
+    };
+    let sc_out = augment_sample(&base, &sc_all, 19);
+    for t in 0..10 {
+        assert_eq!(sc_out.events[t][10], 0);
+        assert_eq!(sc_out.events[t][12], 0);
+        assert_eq!(sc_out.events[t][23], 0);
+    }
+    let sc_half = AugmentConfig {
+        shortcut_dropout: 0.5,
+        ..AugmentConfig::disabled()
+    };
+    let (mut saw_only_prefix, mut saw_only_enc) = (false, false);
+    for seed in 0..64u64 {
+        let out = augment_sample(&base, &sc_half, seed);
+        let prefix_dropped = out.events[0][10] == 0 && out.events[0][12] == 0;
+        let enc_dropped = out.events[0][23] == 0;
+        if prefix_dropped && !enc_dropped {
+            saw_only_prefix = true;
+        }
+        if !prefix_dropped && enc_dropped {
+            saw_only_enc = true;
+        }
+    }
+    assert!(saw_only_prefix && saw_only_enc, "shortcut features must drop independently");
+}
+
+#[test]
+fn test_group_dro_domain_partition_and_worst_domain_upweighting() {
+    let windows = generate_sim_windows(2026, 600);
+    let mut seen = BTreeSet::new();
+    for s in &windows {
+        let d = sample_domain_id(s);
+        assert!(d < NUM_DOMAINS, "domain {d} out of bounds");
+        match s.label {
+            SentinelClass::Benign => assert!(d < 6, "benign mapped to {d}"),
+            SentinelClass::StealthAiAgent => assert!((6..8).contains(&d), "ai mapped to {d}"),
+            SentinelClass::EvasiveScraper => assert!((8..10).contains(&d), "scraper mapped to {d}"),
+            SentinelClass::SlowAttack => assert!((10..12).contains(&d), "slow mapped to {d}"),
+        }
+        seen.insert(d);
+    }
+    assert!(
+        seen.len() >= 8,
+        "expected >= 8 distinct cohorts, got {}: {seen:?}",
+        seen.len()
+    );
+
+    // Empty domains ignored with zero NaN/Inf.
+    let mut dw = DomainWeights::new();
+    let zero_sums = [0.0_f64; NUM_DOMAINS];
+    let zero_counts = [0_usize; NUM_DOMAINS];
+    dw.update(&zero_sums, &zero_counts, 0.05);
+    for d in 0..NUM_DOMAINS {
+        assert_eq!(dw.weight_for(d), 1.0);
+    }
+
+    // Populated subset upweights high-loss domain above low-loss domain while leaving empty domains at 1.0.
+    let mut sums = [0.0_f64; NUM_DOMAINS];
+    let mut counts = [0_usize; NUM_DOMAINS];
+    counts[0] = 10;
+    sums[0] = 2.0; // L_0 = 0.2
+    counts[3] = 5;
+    sums[3] = 10.0; // L_3 = 2.0
+    dw.update(&sums, &counts, 0.2);
+    assert!(dw.weight_for(3) > dw.weight_for(0));
+    assert_eq!(dw.weight_for(1), 1.0);
+    for d in 0..NUM_DOMAINS {
+        let w = dw.weight_for(d);
+        assert!(w.is_finite() && (0.5..=4.0).contains(&w), "weight[{d}]={w} out of bounds");
+    }
+
+    // Extreme spread clamps strictly inside [0.5, 4.0] with zero NaN/Inf.
+    let mut extreme = DomainWeights::new();
+    let mut ext_sums = [1.0_f64; NUM_DOMAINS];
+    let ext_counts = [10_usize; NUM_DOMAINS];
+    ext_sums[11] = 10_000.0;
+    extreme.update(&ext_sums, &ext_counts, 5.0);
+    assert_eq!(extreme.weight_for(11), 4.0);
+    for d in 0..11 {
+        assert_eq!(extreme.weight_for(d), 0.5);
+    }
 }

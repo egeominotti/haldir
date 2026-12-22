@@ -2,6 +2,7 @@
 //! for Haldir Sentinel (`DualHeadDilatedConvMlpV1`).
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+pub mod augment;
 pub mod caddy_extract;
 mod caddy_parse;
 mod calibrate;
