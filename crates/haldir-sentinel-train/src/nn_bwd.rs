@@ -13,6 +13,25 @@ use crate::nn_bwd_layers::{
 use crate::nn_fwd::ForwardCache;
 use crate::nn_params::ModelParams;
 
+/// Weights and hinge margin for the Autoencoder reconstruction and Outlier Exposure heads.
+#[derive(Debug, Clone, Copy)]
+pub struct AeLossConfig {
+    pub ae_weight: f32,
+    pub oe_weight: f32,
+    pub oe_margin: f32,
+}
+
+impl AeLossConfig {
+    /// Configures benign-only MSE reconstruction loss with Outlier Exposure disabled.
+    pub const fn benign_only(ae_weight: f32) -> Self {
+        Self {
+            ae_weight,
+            oe_weight: 0.0,
+            oe_margin: 0.0,
+        }
+    }
+}
+
 /// Accumulates exact analytic parameter gradients into `grads` and returns `(cls_loss, ae_loss)`.
 pub fn backward_sample(
     params: &ModelParams,
@@ -20,6 +39,28 @@ pub fn backward_sample(
     cache: &ForwardCache,
     class_weight: f32,
     ae_weight: f32,
+    label_smoothing: f32,
+    grads: &mut ModelParams,
+) -> (f32, f32) {
+    backward_sample_with_ae(
+        params,
+        sample,
+        cache,
+        class_weight,
+        AeLossConfig::benign_only(ae_weight),
+        label_smoothing,
+        grads,
+    )
+}
+
+/// Accumulates exact analytic parameter gradients into `grads` with benign MSE and optional
+/// attack Outlier Exposure hinge loss, returning `(cls_loss, ae_loss)`.
+pub fn backward_sample_with_ae(
+    params: &ModelParams,
+    sample: &DatasetSample,
+    cache: &ForwardCache,
+    class_weight: f32,
+    ae_cfg: AeLossConfig,
     label_smoothing: f32,
     grads: &mut ModelParams,
 ) -> (f32, f32) {
@@ -38,22 +79,40 @@ pub fn backward_sample(
     let mut d_h3 = vec![0.0_f32; TRUNK3_DIM];
     linear_bwd_acc(&params.cls_head, &cache.h3, &d_logits, &mut grads.cls_head, &mut d_h3);
 
-    // Head 2: benign-only reconstruction AE -> accumulates into d_h3.
+    // Head 2: benign MSE reconstruction or attack Outlier Exposure hinge -> accumulates into d_h3.
     let mut ae_loss = 0.0_f32;
-    if sample.label == SentinelClass::Benign && ae_weight > 0.0 {
-        let mut mse_sum = 0.0_f32;
-        let mut d_ae_pred = [0.0_f32; AE_TARGET_DIM];
-        let coeff = ae_weight * (2.0_f32 / (AE_TARGET_DIM as f32));
-        for (i, d_slot) in d_ae_pred.iter_mut().enumerate().take(AE_TARGET_DIM) {
-            let diff = cache.ae_pred[i] - cache.ae_target[i];
-            mse_sum += diff * diff;
-            *d_slot = coeff * diff;
+    let is_benign = sample.label == SentinelClass::Benign;
+    let oe_active = !is_benign && ae_cfg.oe_weight > 0.0 && ae_cfg.oe_margin > 0.0;
+    if (is_benign && ae_cfg.ae_weight > 0.0) || oe_active {
+        let mse_sum: f32 = cache
+            .ae_pred
+            .iter()
+            .zip(cache.ae_target.iter())
+            .map(|(&p, &t)| (p - t) * (p - t))
+            .sum();
+        let mse = mse_sum / (AE_TARGET_DIM as f32);
+        let active_term = if is_benign {
+            Some((ae_cfg.ae_weight * mse, ae_cfg.ae_weight))
+        } else if mse < ae_cfg.oe_margin {
+            Some((ae_cfg.oe_weight * (ae_cfg.oe_margin - mse), -ae_cfg.oe_weight))
+        } else {
+            None
+        };
+        if let Some((loss, grad_scale)) = active_term {
+            ae_loss = loss;
+            let mut d_ae_pred = [0.0_f32; AE_TARGET_DIM];
+            let coeff = grad_scale * (2.0_f32 / (AE_TARGET_DIM as f32));
+            for (d_slot, (&p, &t)) in d_ae_pred
+                .iter_mut()
+                .zip(cache.ae_pred.iter().zip(cache.ae_target.iter()))
+            {
+                *d_slot = coeff * (p - t);
+            }
+            let mut d_ae_lat = vec![0.0_f32; AE_LATENT_DIM];
+            linear_bwd_acc(&params.ae_dec, &cache.ae_lat, &d_ae_pred, &mut grads.ae_dec, &mut d_ae_lat);
+            silu_bwd_inplace(&cache.ae_pre, &mut d_ae_lat);
+            linear_bwd_acc(&params.ae_enc, &cache.h3, &d_ae_lat, &mut grads.ae_enc, &mut d_h3);
         }
-        ae_loss = ae_weight * (mse_sum / (AE_TARGET_DIM as f32));
-        let mut d_ae_lat = vec![0.0_f32; AE_LATENT_DIM];
-        linear_bwd_acc(&params.ae_dec, &cache.ae_lat, &d_ae_pred, &mut grads.ae_dec, &mut d_ae_lat);
-        silu_bwd_inplace(&cache.ae_pre, &mut d_ae_lat);
-        linear_bwd_acc(&params.ae_enc, &cache.h3, &d_ae_lat, &mut grads.ae_enc, &mut d_h3);
     }
 
     // Trunk 3: dropout -> SiLU -> RMSNorm -> Linear(1024 -> 512).

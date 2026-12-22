@@ -7,6 +7,7 @@ use haldir_sentinel_proto::arch::{
 use haldir_sentinel_proto::wire::SentinelClass;
 
 use crate::dataset::DatasetSample;
+use crate::nn_bwd::AeLossConfig;
 use crate::nn_fwd_layers::{
     apply_silu_dropout, dw_conv_fwd, linear_fwd, relu6, rmsnorm_fwd, silu, softmax4_f32,
 };
@@ -217,12 +218,38 @@ pub fn forward_sample(
     }
 }
 
+fn ae_mse_f64(pred: &[f32; AE_TARGET_DIM], target: &[f32; AE_TARGET_DIM]) -> f64 {
+    pred.iter()
+        .zip(target.iter())
+        .map(|(&p, &t)| (f64::from(p) - f64::from(t)).powi(2))
+        .sum::<f64>()
+        / (AE_TARGET_DIM as f64)
+}
+
 /// Computes exact `f64` scalar loss (class-balanced smoothed CE + benign-only MSE) with dropout disabled.
 pub fn forward_sample_loss(
     params: &ModelParams,
     sample: &DatasetSample,
     class_weight: f32,
     ae_weight: f32,
+    label_smoothing: f32,
+) -> f64 {
+    forward_sample_loss_with_ae(
+        params,
+        sample,
+        class_weight,
+        AeLossConfig::benign_only(ae_weight),
+        label_smoothing,
+    )
+}
+
+/// Computes exact `f64` scalar loss (class-balanced smoothed CE + benign MSE / attack OE hinge)
+/// with dropout disabled.
+pub fn forward_sample_loss_with_ae(
+    params: &ModelParams,
+    sample: &DatasetSample,
+    class_weight: f32,
+    ae_cfg: AeLossConfig,
     label_smoothing: f32,
 ) -> f64 {
     let cache = forward_sample(params, sample, 0.0, 0);
@@ -246,15 +273,17 @@ pub fn forward_sample_loss(
         ce -= target * (f64::from(logit) - max_l - log_sum_exp);
     }
     let cls_loss = f64::from(class_weight) * ce;
-    let ae_loss = if sample.label == SentinelClass::Benign && ae_weight > 0.0 {
-        let mse: f64 = cache
-            .ae_pred
-            .iter()
-            .zip(cache.ae_target.iter())
-            .map(|(&p, &t)| (f64::from(p) - f64::from(t)).powi(2))
-            .sum::<f64>()
-            / (AE_TARGET_DIM as f64);
-        f64::from(ae_weight) * mse
+    let is_benign = sample.label == SentinelClass::Benign;
+    let ae_loss = if is_benign && ae_cfg.ae_weight > 0.0 {
+        f64::from(ae_cfg.ae_weight) * ae_mse_f64(&cache.ae_pred, &cache.ae_target)
+    } else if !is_benign && ae_cfg.oe_weight > 0.0 && ae_cfg.oe_margin > 0.0 {
+        let mse = ae_mse_f64(&cache.ae_pred, &cache.ae_target);
+        let margin = f64::from(ae_cfg.oe_margin);
+        if mse < margin {
+            f64::from(ae_cfg.oe_weight) * (margin - mse)
+        } else {
+            0.0
+        }
     } else {
         0.0
     };
