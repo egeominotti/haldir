@@ -5,6 +5,29 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.5] - 2026-12-22
+
+### Added
+
+- **Haldir Sentinel Trainer v4 Peer-Reviewed Scientific Upgrades (`haldir-sentinel-train`)**:
+  - **Outlier Exposure Margin Loss (`--oe-weight`)**: Trains against real and synthetic OOD benign/attack outliers without sacrificing ID calibration.
+  - **Anti-Shortcut Feature Dropout + 12-Cohort GroupDRO (`--feature-dropout`, `--groupdro-eta`)**: Prevents shortcut reliance on single header/timing cues and equalizes worst-group loss across benign/attack cohorts (crawlers, shoppers, mobile APIs, webhooks, ERP, agents, scrapers, stuffers).
+  - **Positive-Unlabeled (PU) Trimmed Loss (`--pu-trim-frac`, warmup `--pu-warmup-epochs`)**: Automatically trims top-loss contaminated benign windows from noisy production logs so unblocked scanners never poison benign training cohorts.
+  - **INT8 Quantization-Aware Training with Straight-Through Estimator (`--qat-epochs`)**: Simulates symmetric INT8 quantization during final epochs before exporting `ML-DSA-65`-signed `.hmdl` v1 weights, plus fail-closed v4 CLI/config argument validation (`nn_train_cfg.rs`).
+  - **Controlled Proxmox KVM A/B (`sentinel-v3.hmdl` vs. `sentinel-v4.hmdl`, 1,208 real-time sessions, seed `20261222`)**: On `caddy` (`nat_safe=true`, sorted headers), OOD attack recall jumped from `31.7%` (`152/480`) to **`49.4%` (`237/480`, `+17.7 pp` / `+85` attacks**: `llm_fetcher 5% -> 90%`, `rotating_ua 0% -> 100%`, `coupon_bruteforce 75% -> 100%`) at `0.2%` benign FP (`1/528`, passing `<= 1%` gate; `0%` on shoppers/Googlebot/mobile/ERP/office NAT), `-9.5%` sidecar CPU, `-12.6%` PSS. Documented honest open limitation: `sentinel.mode` stays `"shadow"` (`< 95%` OOD recall gate) and `nginx` unsorted Chromium header-order drift (`6.2% -> 18.0%` FP) is queued for order-invariant / JA4-keyed session fingerprinting.
+- **Stack-Agnostic Artifact Decoys & GET-Navigable Cognitive Goal-Sink (`haldir-core`, `haldir-http`)**:
+  - **Format-Faithful Passive Artifact Decoys (`crates/haldir-core/src/exploit_traps/decoy_artifacts.rs`)**: Renders authentic timestamped runtime log lines for `*.log`, `*/actuator/logfile`, and `/wp-content/uploads/wc-logs/*` (PHP/WordPress, Laravel, Spring, generic services — eliminating `.env` header tells), zero-URL `/.git/config` INI (`git@internal-git.local:platform/app.git` + `[s3]`/`[credential]` canaries), `/.aws/credentials` INI, structured YAML/TOML, `/actuator/env` and `/rails/info/properties` JSON, XML `/web.config`, and modernized 2025–2026 `readme.txt` with strictly ordered changelog versions — every branch gated by `PassiveOnlySanitizer::sanitize`.
+  - **GET-Navigable Goal-Sink Links (`sink_overthink_render.rs`)**: Embeds `?sync_token={esc_tok}` in HTML `<nav><a href>` and adds `"next_url"` alongside `"next_endpoint"` in JSON so GET-only autonomous agents advance into `OverThink` puzzles and `?sink=challenge` Tetris without `POST`.
+  - **Anti-Oracle Tarpit Routing & Natural REST Slugs (`standalone.rs`, `internal_api_bait.rs`)**: Suppresses plugin `readme.txt`/`changelog.txt` synthesis for already-tarpitted actors under `tarpit_sink != "off"` (routing nonexistent-slug probes uniformly into the Cognitive Goal-Sink) and switches `wp_users_decoy` slugs to natural `"editorial"` / `"catalog"` while preserving `/author/<slug>/<token>/` route-canary verification.
+  - **Strictly Stack-Agnostic Constitution & Evidence-Backed Docs**: Codified **Strictly Stack-Agnostic Core** across `README.md`, `AGENTS.md`, `core-beliefs.md` (Belief #11), and `docs-site/`, updated homepage positioning for autonomous AI pentesting agents (Artex, Shannon, XBOW, Claude/Codex) with explicit defense-in-depth framing and benchmark-scoped FP claims.
+
+### Fixed
+
+- **Single-Host Native IPv6 `/128` UA-Rotation Closure (`crates/haldir-http/src/persist.rs`)**: Under `nat_safe_inline_blocking = true`, the first hard-canary hit from a native IPv6 address immediately locks that single `/128` (`TarpitIp`) against User-Agent rotation (guarded by `has_active_cidr_rule` so an already-active `/64` `DropCidr`/`TarpitCidr` is never shadowed or downgraded), while preserving neighboring `/128` hosts in the same `/64` and IPv4 CGNAT isolation below `nat_escalation_sessions`.
+- **Live Production False-Positive Elimination (`patterns.rs`, `profiles.rs`)**:
+  - Removed `/wp-content/{plugins,themes}/*/{readme,changelog}.txt` from global `exploit_traps` (`is_wp_recon_leak_path` now matches only `/wp-content/uploads/wc-logs/`), eliminating Automattic / WordPress.com (`GET /wp-content/plugins/jetpack/readme.txt`) false positives.
+  - Removed `/xmlrpc.php` from default `--profile wordpress` route canaries (now 9 safe default routes / 11 canaries; `/xmlrpc.php` is strictly opt-in for sites with XML-RPC, `X-Pingback`, and `EditURI` disabled and no Jetpack), eliminating Meta (`meta-webindexer/1.1` on `/xmlrpc.php?rsd=`) and Jetpack false positives.
+
 ## [0.3.4] - 2026-12-22
 
 ### Added
