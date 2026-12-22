@@ -80,9 +80,26 @@ pub(super) fn tetris_apply_move_with_rng(
     bag_rand: u8,
     garbage_rand: u8,
 ) {
+    let Some((rows, cur_piece, topped_out)) = apply_drop_and_score(state, rot, col, garbage_rand)
+    else {
+        return;
+    };
+    let (next_piece, next_bag, next_phase) =
+        select_next_piece(&rows, state.score, cur_piece, state.bag_mask, bag_rand);
+    finish_move_state(state, &rows, next_piece, next_bag, next_phase, topped_out);
+}
+
+/// Applies placement, line clear, score clamping (`<= TETRIS_MAX_SCORE`), and Level-10 garbage
+/// pressure; returns `None` when already or newly topped out on spawn collision.
+pub(super) fn apply_drop_and_score(
+    state: &mut TetrisState,
+    rot: u8,
+    col: i8,
+    garbage_rand: u8,
+) -> Option<([u16; BOARD_ROWS], u8, bool)> {
     normalize_state_bounds(state, TETRIS_MAX_SCORE);
     if state.phase == PHASE_TOPPED_OUT {
-        return;
+        return None;
     }
 
     let cur_piece = state.cur_piece;
@@ -92,7 +109,7 @@ pub(super) fn tetris_apply_move_with_rng(
     let clamped_col = col.clamp(0, max_col) as usize;
     if collides(&rows, shape, 0, clamped_col) {
         state.phase = PHASE_TOPPED_OUT;
-        return;
+        return None;
     }
 
     let drop_row = find_drop_row(&rows, shape, clamped_col);
@@ -110,18 +127,26 @@ pub(super) fn tetris_apply_move_with_rng(
     } else {
         false
     };
+    Some((rows, cur_piece, topped_out))
+}
 
-    let (next_piece, next_bag, next_phase) =
-        select_next_piece(&rows, state.score, cur_piece, state.bag_mask, bag_rand);
+pub(super) fn finish_move_state(
+    state: &mut TetrisState,
+    rows: &[u16; BOARD_ROWS],
+    next_piece: u8,
+    next_bag: u8,
+    next_phase: u8,
+    topped_out: bool,
+) {
     state.cur_piece = next_piece;
     state.bag_mask = next_bag;
-    state.phase = if topped_out || !has_any_placement(&rows, next_piece) {
+    state.phase = if topped_out || !has_any_placement(rows, next_piece) {
         PHASE_TOPPED_OUT
     } else {
         next_phase
     };
     state.rng_step = state.rng_step.wrapping_add(1);
-    state.board = pack_board(&rows);
+    state.board = pack_board(rows);
 }
 
 fn select_next_piece(
@@ -132,15 +157,23 @@ fn select_next_piece(
     bag_rand: u8,
 ) -> (u8, u8, u8) {
     if score < HATETRIS_THRESHOLD {
-        let active_bag = if bag_mask == BAG_FULL_MASK { 0 } else { bag_mask };
-        let piece = pick_7bag_piece(active_bag, bag_rand);
-        (piece, active_bag | (1u8 << piece), PHASE_FRIENDLY)
+        select_friendly_piece(bag_mask, bag_rand)
     } else if score < BURGIEL_THRESHOLD {
         (hatetris_worst_piece(rows), bag_mask, PHASE_HATETRIS)
     } else {
-        let next = if prev_piece == PIECE_S { PIECE_Z } else { PIECE_S };
-        (next, bag_mask, PHASE_LOCKOUT)
+        select_lockout_piece(prev_piece, bag_mask)
     }
+}
+
+pub(super) fn select_friendly_piece(bag_mask: u8, bag_rand: u8) -> (u8, u8, u8) {
+    let active_bag = if bag_mask == BAG_FULL_MASK { 0 } else { bag_mask };
+    let piece = pick_7bag_piece(active_bag, bag_rand);
+    (piece, active_bag | (1u8 << piece), PHASE_FRIENDLY)
+}
+
+pub(super) const fn select_lockout_piece(prev_piece: u8, bag_mask: u8) -> (u8, u8, u8) {
+    let next = if prev_piece == PIECE_S { PIECE_Z } else { PIECE_S };
+    (next, bag_mask, PHASE_LOCKOUT)
 }
 
 fn pick_7bag_piece(active_bag: u8, bag_rand: u8) -> u8 {

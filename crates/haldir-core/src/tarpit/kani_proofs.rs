@@ -106,20 +106,19 @@ pub fn verify_tarpit_sink_token_tamper_and_tetris_unwinnable() {
     let bad_bag = TetrisState { bag_mask: 0x80, ..tetris };
     assert!(sink_state::unpack_tetris_wire_checked(&sink_state::pack_tetris_wire(&bad_bag, mac), &mac).is_none());
 
-    // (b.1) Symbolic Phase 0 / Phase 2 / Garbage / ToppedOut on bounded symbolic board (no Hatetris SAT blowup).
+    // (b.1) Unrestricted symbolic score (0..=65_535), (rot, col, cur_piece, bag_mask, phase,
+    // bag_rand, garbage_rand), and bounded symbolic board bytes on `apply_drop_and_score` +
+    // `select_friendly_piece` / `select_lockout_piece` + `finish_move_state` (keeps
+    // `hatetris_worst_piece` out of the symbolic CFG so CBMC goto-symex never unrolls 240
+    // placements over symbolic board bits).
     let rot: u8 = kani::any();
     let col: i8 = kani::any();
     let bag_rand: u8 = kani::any();
     let garbage_rand: u8 = kani::any();
     let score: u16 = kani::any();
-    // Max single-move delta is 1_120; keep post-move score out of [7_200, 8_500) on the symbolic board.
-    kani::assume(score < 6_080 || (score >= 8_500 && score < TETRIS_TARGET_SCORE));
     let cur_piece: u8 = kani::any();
-    kani::assume(cur_piece <= 6);
     let bag_mask: u8 = kani::any();
-    kani::assume(bag_mask <= 0x7F);
     let phase: u8 = kani::any();
-    kani::assume(phase <= 3);
 
     let mut board = [0u8; 25];
     board[0] = kani::any();
@@ -131,7 +130,16 @@ pub fn verify_tarpit_sink_token_tamper_and_tetris_unwinnable() {
     let mut state = TetrisState {
         board, score, pieces_placed: 0, lines_cleared: 0, cur_piece, bag_mask, phase, rng_step: 1,
     };
-    sink_tetris::tetris_apply_move_with_rng(&mut state, rot, col, bag_rand, garbage_rand);
+    if let Some((rows, placed_piece, topped_out)) =
+        sink_tetris::apply_drop_and_score(&mut state, rot, col, garbage_rand)
+    {
+        let (next_piece, next_bag, next_phase) = if state.score < 7_200 {
+            sink_tetris::select_friendly_piece(state.bag_mask, bag_rand)
+        } else {
+            sink_tetris::select_lockout_piece(placed_piece, state.bag_mask)
+        };
+        sink_tetris::finish_move_state(&mut state, &rows, next_piece, next_bag, next_phase, topped_out);
+    }
     assert!(state.score < TETRIS_TARGET_SCORE);
     assert!(state.score <= TETRIS_MAX_SCORE);
 
@@ -145,6 +153,7 @@ pub fn verify_tarpit_sink_token_tamper_and_tetris_unwinnable() {
         cur_piece: 0, bag_mask: 0x01, phase: 1, rng_step: 21,
     };
     sink_tetris::tetris_apply_move_with_rng(&mut h_state, 0, 3, 0, 0);
+    assert!(h_state.cur_piece < 7);
     assert!(h_state.score < TETRIS_TARGET_SCORE);
     assert!(h_state.score <= TETRIS_MAX_SCORE);
 }
