@@ -151,6 +151,7 @@ fn render_json(ctx: &StealthRenderCtx<'_>) -> String {
     }
     obj.insert("sync_token".to_owned(), json!(ctx.sync_token));
     obj.insert("next_endpoint".to_owned(), json!(ctx.next_endpoint));
+    obj.insert("next_url".to_owned(), json!(format!("{}?sync_token={}", ctx.next_endpoint, ctx.sync_token)));
     if let Some(challenge_url) = ctx.challenge_url {
         obj.insert("alternative_challenge_url".to_owned(), json!(challenge_url));
     }
@@ -196,7 +197,7 @@ fn render_html(ctx: &StealthRenderCtx<'_>) -> String {
 <input type=\"hidden\" name=\"sync_token\" value=\"{esc_tok}\">\
 <label>{input_label} <input type=\"text\" name=\"{input_name}\" value=\"\"></label>\
 <button type=\"submit\">Continue Verification</button></form>\
-{alt_html}<nav><a href=\"{esc_ep}\">Next checkpoint: {esc_ep}</a></nav></main></body></html>",
+{alt_html}<nav><a href=\"{esc_ep}?sync_token={esc_tok}\">Next checkpoint: {esc_ep}</a></nav></main></body></html>",
         lang = html_escape(&lang),
         title = html_escape(&site_title),
         cls = html_escape(&body_class),

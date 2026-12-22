@@ -1128,3 +1128,147 @@ async fn test_nat_safe_ipv6_privacy_rotation_within_64_escalates_to_tarpit_cidr(
     serve_task.await.expect("join").expect("serve");
     store.close_async().await.expect("close sqlite");
 }
+
+#[tokio::test]
+async fn test_ipv6_single_host_blocks_ua_rotation_on_first_hit_while_preserving_ipv6_neighbors_and_ipv4_nat() {
+    let mut policy = base_policy(DeploymentMode::ForwardAuth, Vec::new());
+    policy.nat_safe_inline_blocking = true;
+    policy.classifier.nat_escalation_sessions = 3;
+    policy.enforce.ipv6_prefix_ban_len = Some(64);
+    policy.http.check_listen_addr = Some("127.0.0.1:0".to_owned());
+
+    let engine = CanaryEngine::new(KeyRing::new(1, CANARY_SECRET, Vec::new()), Vec::new());
+    let route_tok = engine.mint_stateless(
+        CanaryKind::Route,
+        CanaryId([0xEC; 8]),
+        haldir_core::DEFAULT_HTTP_ROUTE_SCOPE,
+    );
+    let (deps, _) = make_deps(Vec::new(), engine, None, None);
+    let server = HaldirHttpServer::bind(HttpServerConfig::new(policy), deps).expect("bind");
+    let check_addr = server.check_addr().expect("check_addr");
+    let (shut_tx, shut_rx) = watch::channel(false);
+    let serve_task = tokio::spawn(server.serve(shut_rx));
+    let client = reqwest::Client::new();
+
+    // Native IPv6 host ::a1 trips hard canary with curl/8.0 -> immediate /128 host tarpit.
+    // Hard canary hit #1 returns DenyBlocked (403) while installing TarpitIp in BanTable.
+    let hit1 = client
+        .get(format!("http://{check_addr}/_haldir/check?tarpit_status=418"))
+        .header("X-Forwarded-For", "2001:db8:cafe:5678::a1")
+        .header("X-Forwarded-Uri", format!("/_internal/canary/{route_tok}"))
+        .header("User-Agent", "curl/8.0")
+        .send()
+        .await
+        .expect("ipv6 canary hit 1");
+    assert_eq!(hit1.status(), StatusCode::FORBIDDEN);
+    assert_eq!(hit1.headers().get("x-haldir-decision").expect("decision"), "block");
+
+    // Switching UA immediately on the exact same ::a1 MUST remain tarpitted (418 / dec=tarpit).
+    let ua_switch = client
+        .get(format!("http://{check_addr}/_haldir/check?tarpit_status=418"))
+        .header("X-Forwarded-For", "2001:db8:cafe:5678::a1")
+        .header("X-Forwarded-Uri", "/shop/product")
+        .header("User-Agent", "Mozilla/5.0 Chrome/131")
+        .send()
+        .await
+        .expect("ipv6 same host ua switch");
+    assert_eq!(
+        ua_switch.status(),
+        StatusCode::IM_A_TEAPOT,
+        "native IPv6 /128 must lock on first canary hit even when UA rotates"
+    );
+    assert_eq!(ua_switch.headers().get("x-haldir-decision").expect("decision"), "tarpit");
+
+    // Different host ::beef in the same /64 MUST remain allowed below /64 escalation threshold.
+    let neighbor = client
+        .get(format!("http://{check_addr}/_haldir/check?tarpit_status=418"))
+        .header("X-Forwarded-For", "2001:db8:cafe:5678::beef")
+        .header("X-Forwarded-Uri", "/shop/product")
+        .header("User-Agent", "Mozilla/5.0 Chrome/131")
+        .send()
+        .await
+        .expect("ipv6 neighbor");
+    assert_eq!(neighbor.status(), StatusCode::OK);
+    assert_eq!(neighbor.headers().get("x-haldir-decision").expect("decision"), "allow");
+
+    // IPv4-mapped ::ffff:198.51.100.77 canonicalizes to IPv4 and preserves CGNAT session isolation.
+    let v4_hit = client
+        .get(format!("http://{check_addr}/_haldir/check?tarpit_status=418"))
+        .header("X-Forwarded-For", "::ffff:198.51.100.77")
+        .header("X-Forwarded-Uri", format!("/_internal/canary/{route_tok}"))
+        .header("User-Agent", "curl/8.0")
+        .send()
+        .await
+        .expect("ipv4-mapped canary hit");
+    assert_eq!(v4_hit.status(), StatusCode::FORBIDDEN);
+    assert_eq!(v4_hit.headers().get("x-haldir-decision").expect("decision"), "block");
+
+    let v4_nat_neighbor = client
+        .get(format!("http://{check_addr}/_haldir/check?tarpit_status=418"))
+        .header("X-Forwarded-For", "::ffff:198.51.100.77")
+        .header("X-Forwarded-Uri", "/shop/product")
+        .header("User-Agent", "Mozilla/5.0")
+        .send()
+        .await
+        .expect("ipv4-mapped nat neighbor");
+    assert_eq!(
+        v4_nat_neighbor.status(),
+        StatusCode::OK,
+        "IPv4-mapped CGNAT neighbor must remain allowed after single session canary trip"
+    );
+
+    let _ = shut_tx.send(true);
+    serve_task.await.expect("join").expect("serve");
+
+    // Also confirm native IPv6 /128 locks immediately when enforce.ipv6_prefix_ban_len is None.
+    let mut no_prefix_policy = base_policy(DeploymentMode::ForwardAuth, Vec::new());
+    no_prefix_policy.nat_safe_inline_blocking = true;
+    no_prefix_policy.classifier.nat_escalation_sessions = 3;
+    no_prefix_policy.enforce.ipv6_prefix_ban_len = None;
+    no_prefix_policy.http.check_listen_addr = Some("127.0.0.1:0".to_owned());
+    let engine2 = CanaryEngine::new(KeyRing::new(1, CANARY_SECRET, Vec::new()), Vec::new());
+    let tok2 = engine2.mint_stateless(
+        CanaryKind::Route,
+        CanaryId([0xED; 8]),
+        haldir_core::DEFAULT_HTTP_ROUTE_SCOPE,
+    );
+    let (deps2, _) = make_deps(Vec::new(), engine2, None, None);
+    let srv2 = HaldirHttpServer::bind(HttpServerConfig::new(no_prefix_policy), deps2).expect("bind2");
+    let addr2 = srv2.check_addr().expect("check2");
+    let (s2_tx, s2_rx) = watch::channel(false);
+    let t2 = tokio::spawn(srv2.serve(s2_rx));
+
+    let p_hit = client
+        .get(format!("http://{addr2}/_haldir/check?tarpit_status=418"))
+        .header("X-Forwarded-For", "2001:db8:cafe:5678::c1")
+        .header("X-Forwarded-Uri", format!("/_internal/canary/{tok2}"))
+        .header("User-Agent", "curl/8.0")
+        .send()
+        .await
+        .expect("ipv6 no-prefix hit");
+    assert_eq!(p_hit.status(), StatusCode::FORBIDDEN);
+
+    let p_switch = client
+        .get(format!("http://{addr2}/_haldir/check?tarpit_status=418"))
+        .header("X-Forwarded-For", "2001:db8:cafe:5678::c1")
+        .header("X-Forwarded-Uri", "/shop")
+        .header("User-Agent", "Mozilla/5.0 Chrome/131")
+        .send()
+        .await
+        .expect("ipv6 no-prefix ua switch");
+    assert_eq!(p_switch.status(), StatusCode::IM_A_TEAPOT);
+    assert_eq!(p_switch.headers().get("x-haldir-decision").expect("decision"), "tarpit");
+
+    let p_neighbor = client
+        .get(format!("http://{addr2}/_haldir/check?tarpit_status=418"))
+        .header("X-Forwarded-For", "2001:db8:cafe:5678::c2")
+        .header("X-Forwarded-Uri", "/shop")
+        .header("User-Agent", "Mozilla/5.0 Chrome/131")
+        .send()
+        .await
+        .expect("ipv6 no-prefix neighbor");
+    assert_eq!(p_neighbor.status(), StatusCode::OK);
+
+    let _ = s2_tx.send(true);
+    t2.await.expect("join2").expect("serve2");
+}

@@ -255,6 +255,17 @@ pub(crate) fn maybe_escalate_nat_sessions(
     }) else { return };
     let ttl_secs = src_cmd.ttl_secs.max(1);
     let epoch_window = now_ms / ttl_secs.saturating_mul(1_000).max(60_000);
+    if canon_ip.is_ipv6() && !state.ban_table.has_active_ip_rule(canon_ip, now_ms) {
+        let host_cmd = EnforcementCommand::new(
+            EnforcementAction::TarpitIp { actor: ActorKey::Ip(canon_ip), ttl_secs },
+            canary_id, epoch_window, now_ms, ttl_secs,
+        );
+        state.ban_table.apply(&host_cmd, now_ms);
+        cmds.push(host_cmd);
+        tracing::warn!(
+            target: "haldir::audit", client_ip = %canon_ip, ttl_secs, "ipv6_host_tarpit_applied"
+        );
+    }
     let (action, active_sessions, target_label) =
         if let Some(cidr) = ipv6_prefix_cidr_for_ip(canon_ip, policy.enforce.ipv6_prefix_ban_len) {
             if policy.allowlist_cidrs.iter().any(|a| a.contains(&cidr))

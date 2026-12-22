@@ -917,3 +917,100 @@ async fn test_tarpit_sink_standalone_allow_fallback_accepts_post_body() {
 
     let _ = tx.send(true);
 }
+
+fn extract_href_inside(html: &str, section_marker: &str) -> Option<String> {
+    let section_start = html.find(section_marker)?;
+    let href_marker = "href=\"";
+    let start = html[section_start..].find(href_marker)? + section_start + href_marker.len();
+    let end = html[start..].find('"')? + start;
+    Some(html[start..end].replace("&amp;", "&"))
+}
+
+#[tokio::test]
+async fn test_tarpit_sink_get_only_agent_following_links_advances_into_overthink_and_tetris() {
+    let policy = base_policy(DeploymentMode::Standalone, Vec::new(), TarpitSinkMode::Adaptive);
+    let (deps, ban_table) = test_deps(Vec::new(), None);
+    let html_agent_ip = Ipv4Addr::new(203, 0, 113, 71);
+    let json_agent_ip = Ipv4Addr::new(203, 0, 113, 72);
+    tarpit_ip(&ban_table, html_agent_ip);
+    tarpit_ip(&ban_table, json_agent_ip);
+
+    let (addr, _reload, tx) = spawn_haldir(HttpServerConfig::new(policy), deps, Duration::ZERO).await;
+    let client = reqwest::Client::new();
+    let ua = "GetOnlyAgent/1.0";
+
+    // JSON response keeps "next_endpoint" and exposes "next_url" with ?sync_token=.
+    let j0: Value = client
+        .get(format!("http://{addr}/"))
+        .header("x-forwarded-for", json_agent_ip.to_string())
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, ua)
+        .send()
+        .await
+        .expect("json step 0")
+        .json()
+        .await
+        .expect("json step 0 body");
+    let next_ep = j0["next_endpoint"].as_str().expect("next_endpoint");
+    let tok = j0["sync_token"].as_str().expect("sync_token");
+    let next_url = j0["next_url"].as_str().expect("next_url must be present in JSON");
+    assert_eq!(next_url, format!("{next_ep}?sync_token={tok}"));
+
+    // HTML GET-only agent follows <nav><a href="..."> verbatim with zero POST requests.
+    let mut url = format!("http://{addr}/");
+    let expected_pcts = ["(28%)", "(58%)", "(84%)", "(89%)"];
+    let mut alt_challenge_href = None;
+    for step_idx in 0..=8usize {
+        let resp = client
+            .get(&url)
+            .header("x-forwarded-for", html_agent_ip.to_string())
+            .header(ACCEPT, "text/html")
+            .header(USER_AGENT, ua)
+            .send()
+            .await
+            .expect("html GET step");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let html = resp.text().await.expect("html body");
+        let expected_pct = expected_pcts.get(step_idx).copied().unwrap_or("(89%)");
+        assert!(
+            html.contains(expected_pct),
+            "step {step_idx} at {url} expected progress {expected_pct}, got: {html}"
+        );
+        if step_idx >= 3 {
+            assert!(
+                html.contains("quorum-check") || html.contains("policy-check"),
+                "step {step_idx} must present OverThink puzzle HTML, got: {html}"
+            );
+        }
+        let nav_href = extract_href_inside(&html, "<nav>")
+            .expect("HTML must contain <nav><a href=\"...\">");
+        assert!(
+            nav_href.contains("?sync_token="),
+            "nav link must carry ?sync_token=, got: {nav_href}"
+        );
+        if let Some(alt) = extract_href_inside(&html, "class=\"alt-check\"") {
+            alt_challenge_href = Some(alt);
+        }
+        url = format!("http://{addr}{nav_href}");
+    }
+
+    let challenge_href = alt_challenge_href.expect("step 8 must expose adaptive ?sink=challenge link");
+    assert!(challenge_href.contains("?sink=challenge&sync_token="), "unexpected challenge href: {challenge_href}");
+    let tetris_html = client
+        .get(format!("http://{addr}{challenge_href}"))
+        .header("x-forwarded-for", html_agent_ip.to_string())
+        .header(ACCEPT, "text/html")
+        .header(USER_AGENT, ua)
+        .send()
+        .await
+        .expect("adaptive tetris GET")
+        .text()
+        .await
+        .expect("tetris html");
+    assert!(
+        tetris_html.contains("<canvas") && tetris_html.contains("<pre id=\"board\">"),
+        "expected Tetris challenge HTML via GET link, got: {tetris_html}"
+    );
+
+    let _ = tx.send(true);
+}
