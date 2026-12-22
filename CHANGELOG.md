@@ -5,6 +5,22 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6] - 2026-12-22
+
+### Changed
+
+- **Proxmox KVM Verified Zero-Behavior-Change Hot-Path Optimizations (`haldir-core`, `haldir-http`, `haldir-storage`, `haldir-enforce`, `haldir-tetragon`)**:
+  - **Stealth-Bait & `PassiveOnlySanitizer` Fast Paths**: Added zero-alloc `CanaryEngine::mint_stateless_bytes`, cached `bait_prefix` on `CachedWebBait`, and split header-only `mint_stealth_headers_with_prefix` + JSON-only `mint_polymorphic_core` so `/_haldir/check`, compressed HTML, and JSON responses never build dead HTML/JSON-LD or invoke `PassiveOnlySanitizer` (eliminating `check_segment_commands` from live HTTP `perf report`: `2.14% -> 0.00%`). Added `#[cfg(not(kani))]` `AhoCorasick` command prefilter (`commands_prefilter.rs`) and lazy `Cow` HTML-entity / escape decoding (`-18.8%` `sanitizer_passive`).
+  - **HTTP Fingerprinting, Exploit Traps & Canary Scan**: Single `512 B` stack-buffered `blake3::hash` (`compute_http_fingerprint_iter` with streaming overflow fallback, eliminating `1 KiB` stack copy + `Vec<&str>` in `haldir-http/src/context.rs`, `-15.5%` `actor_fingerprint`), `\n`-batched header `aho_corasick::packed::Searcher` prefilter (`-45.5%` `exploit_traps_clean` / `-30.4%` `exploit_traps_hit`), no-`%` fast path (`normalize.rs`), `'.'` short-circuit (`structural.rs`), `normalize_path_cow` (`decoy.rs`), and exact length-gates (`-39.9%` `canary_scan_clean`).
+  - **Storage, `BanTable` & Tetragon**: Streaming zero-`Content`-buffer `Deserialize` for `EnforcementAction` (`enforcement_de.rs`, eliminating `4,200` `serde::Content` `grow_one` calls), `op_list_active_enforcements` direct `rowid` reverse scan (`-19.7%` `sqlite_count_and_active`), `BanTable::apply_batch` guarded removal + `reserve_batch_maps` (`-58.3%` `ban_table_rehydrate_2k`), and zero-alloc `Cow` lexical normalization + compact `JsonEventEnvelope`/`JsonKprobeArgument` (`-68.0%` `tetragon_proto_ignored_kprobe`, `-27.7%` `tetragon_json_ignored_kprobe`).
+  - **Verified Proxmox KVM 5-Pillar A/B (`before-v035 -> after-v035-v2`, Debian 13 Linux `6.12.118`, Ryzen 9 9950X, ASLR off, pinned cores, 0 regressions across all 15 functions)**: `callgrind` Ir **`-28.1%`** (`503.9M -> 362.4M`), vPMU hardware `instructions` **`-35.8%`**, `branches` **`-37.8%`**, `cycles` **`-21.8%`**, `heaptrack` allocations **`-18.5%`** (peak **`-8.3%`**), live HTTP `/_haldir/check` RSS **`-3.5%`**.
+- **Exhaustive 18-Domain Proxmox KVM Functional Matrix (`scripts/e2e-proxmox.sh --local-source`, `D01..D18`)**:
+  - Added `--local-source` (builds `haldir --features ebpf`, `haldir-sentinel`, `haldir-sentinel-train`, and `haldir-ebpf.o` directly from the local tree) and 3 new E2E domains (`D16` Cognitive Goal-Sinks + 11 `v0.3.5` decoys + `shadow_mode`, `D17` full `haldir-sentinel-train` + live `haldir-sentinel` Landlock/`SO_PEERCRED`/`SIGKILL` fail-open, `D18` Autonomous PQ-Mesh `pack`/`apply`/anti-entropy/`status`/`report --fleet`/`unban --cluster`/`revoke` + complete CLI surface), passing **`23/23` (`0` failed)** on Linux `6.12.118`.
+
+### Fixed
+
+- **macOS Keychain TLS Test Timeout (`crates/haldir-http/tests/tls_and_check_separation.rs`)**: Switched test `reqwest::Client` builders from `.add_root_certificate(ca_cert)` to `.tls_certs_only([ca_cert])` (matching `peer_federation_e2e.rs`), trusting only the ephemeral test CA and eliminating parallel macOS `Security.framework` root-store contention.
+
 ## [0.3.5] - 2026-12-22
 
 ### Added

@@ -13,7 +13,7 @@ export const GET: APIRoute = async ({ site }) => {
 
 > ${TAGLINE}
 
-Haldir (\`v0.3.5\`) is an open-source (Apache-2.0) active-deception proxy and honeypot, shipped as one static Rust binary (\`9.02 MiB\` Static PIE Linux x64/ARM64 \`musl\` or Full RELRO/PIE \`glibc\`, \`~10–12 MiB\` live production RSS, optional \`369.2 KiB\` SSE2 / \`383.0 KiB\` \`x86-64-v3\` AVX2 \`haldir-sentinel\` Edge AI behavioral micro-sidecar + offline \`haldir-sentinel-train\`, \`15.6 KiB\` \`haldir-ebpf.o\` XDP ELF + CycloneDX 1.5 SBOM \`haldir-sbom.cdx.json\` bundled in GitHub Releases, pre-Tokio Linux Landlock \`ABI::V5\` self-sandboxing, \`haldir init --auto\` + \`install.sh --systemd --auto\` zero-touch universal stack setup, and \`haldir sandbox -- <CMD>\` backend W^X confinement). It answers a narrow question: is this request an autonomous AI agent or scanner, or a person?
+Haldir (\`v0.3.6\`) is an open-source (Apache-2.0) active-deception proxy and honeypot, shipped as one static Rust binary (\`9.02 MiB\` Static PIE Linux x64/ARM64 \`musl\` or Full RELRO/PIE \`glibc\`, \`~10–12 MiB\` live production RSS, optional \`369.2 KiB\` SSE2 / \`383.0 KiB\` \`x86-64-v3\` AVX2 \`haldir-sentinel\` Edge AI behavioral micro-sidecar + offline \`haldir-sentinel-train\`, \`15.6 KiB\` \`haldir-ebpf.o\` XDP ELF + CycloneDX 1.5 SBOM \`haldir-sbom.cdx.json\` bundled in GitHub Releases, pre-Tokio Linux Landlock \`ABI::V5\` self-sandboxing, \`haldir init --auto\` + \`install.sh --systemd --auto\` zero-touch universal stack setup, and \`haldir sandbox -- <CMD>\` backend W^X confinement). It answers a narrow question: is this request an autonomous AI agent or scanner, or a person?
 
 How it works:
 
