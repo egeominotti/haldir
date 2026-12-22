@@ -11,62 +11,11 @@ use crate::nn_bwd::{AeLossConfig, backward_sample_with_ae};
 use crate::nn_fwd::{ForwardCache, forward_sample};
 use crate::nn_optim::{AdamW, cosine_lr};
 use crate::nn_params::ModelParams;
+pub use crate::nn_train_cfg::{EpochStats, TrainConfig, validate_train_config};
 use crate::pu_trim::BenignTrimState;
 use crate::qat::{fake_quantize_params, qat_is_active};
 
 const MICRO_CHUNK_SIZE: usize = 4;
-
-/// Hyperparameters for [`train_model`].
-#[derive(Debug, Clone, Copy)]
-pub struct TrainConfig {
-    pub epochs: usize,
-    pub batch_size: usize,
-    pub lr: f32,
-    pub weight_decay: f32,
-    pub dropout: f32,
-    pub ae_loss_weight: f32,
-    pub ae_oe_weight: f32,
-    pub ae_oe_margin: f32,
-    pub label_smoothing: f32,
-    pub status_dropout: f32,
-    pub proxy_header_jitter: bool,
-    pub timing_jitter: bool,
-    pub shortcut_dropout: f32,
-    pub dro_eta: f32,
-    pub trim_fraction: f32,
-    pub trim_warmup_epochs: usize,
-    pub trim_floor_weight: f32,
-    pub qat_epochs: usize,
-    pub seed: u64,
-    pub threads: usize,
-}
-
-impl Default for TrainConfig {
-    fn default() -> Self {
-        Self {
-            epochs: 12, batch_size: 32, lr: 0.002, weight_decay: 0.01, dropout: 0.15,
-            ae_loss_weight: 0.5, ae_oe_weight: 0.25, ae_oe_margin: 2.0, label_smoothing: 0.04,
-            status_dropout: 0.50, proxy_header_jitter: true, timing_jitter: true, shortcut_dropout: 0.12,
-            dro_eta: 0.05, trim_fraction: 0.02, trim_warmup_epochs: 2, trim_floor_weight: 0.10,
-            qat_epochs: 3, seed: 42, threads: 0,
-        }
-    }
-}
-
-/// Summary metrics emitted after each epoch.
-#[derive(Debug, Clone, Copy)]
-pub struct EpochStats {
-    pub epoch: usize,
-    pub lr: f32,
-    pub cls_loss: f32,
-    pub ae_loss: f32,
-    pub oe_loss: f32,
-    pub total_loss: f32,
-    pub train_acc: f32,
-    pub trimmed_benign: usize,
-    pub qat_active: bool,
-    pub max_domain_weight: f32,
-}
 
 struct BatchCtx<'a> {
     train_set: &'a [DatasetSample],
@@ -178,10 +127,8 @@ fn run_micro_chunk(ctx: &BatchCtx<'_>, mc: &[usize], mc_base: usize) -> ChunkRes
 }
 
 fn validate_config(train_set: &[DatasetSample], cfg: &TrainConfig) -> Result<usize, TrainError> {
+    validate_train_config(cfg)?;
     if train_set.is_empty() { return Err(TrainError::EmptyDataset("training set is empty")); }
-    if cfg.epochs == 0 { return Err(TrainError::InvalidArg("epochs must be >= 1".to_owned())); }
-    if cfg.batch_size == 0 { return Err(TrainError::InvalidArg("batch_size must be >= 1".to_owned())); }
-    if !cfg.lr.is_finite() || cfg.lr <= 0.0 { return Err(TrainError::InvalidArg("lr must be finite and > 0".to_owned())); }
     let auto_threads = || std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     Ok((if cfg.threads == 0 { auto_threads() } else { cfg.threads }).clamp(1, 32))
 }

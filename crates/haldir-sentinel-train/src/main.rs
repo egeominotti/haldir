@@ -15,7 +15,7 @@ use haldir_sentinel_train::export::{
     keygen_to_dir, validate_sk_file, validate_window_header_args, verify_hmdl_file,
     write_signed_hmdl,
 };
-use haldir_sentinel_train::nn_train::train_model;
+use haldir_sentinel_train::nn_train::{train_model, validate_train_config};
 use haldir_sentinel_train::quantize::calibrate_and_quantize;
 use haldir_sentinel_train::sim_gen::generate_sim_windows;
 
@@ -64,6 +64,8 @@ fn run(cli: Cli) -> Result<(), TrainError> {
         }
         Command::Train(args) => {
             validate_window_header_args(args.min_window_events, args.eval_stride)?;
+            let cfg = build_train_config(&args);
+            validate_train_config(&cfg)?;
             validate_sk_file(&args.sk)?;
             let mut all_samples: Vec<DatasetSample> = read_hds(&args.sim)?;
             for path in &args.benign {
@@ -86,7 +88,6 @@ fn run(cli: Cli) -> Result<(), TrainError> {
                 train_set.len(),
                 val_set.len()
             );
-            let cfg = build_train_config(&args);
             let (params, history) = train_model(&train_set, &cfg)?;
             for ep in &history {
                 println!(

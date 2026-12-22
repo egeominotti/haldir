@@ -719,3 +719,232 @@ fn test_train_cli_accepts_v4_scientific_flags_and_ablation() {
     let stderr = String::from_utf8_lossy(&res.stderr);
     assert!(stderr.contains("invalid ML-DSA-65 key"), "unexpected stderr: {stderr}");
 }
+
+#[test]
+fn test_train_model_rejects_invalid_v4_hyperparameters() {
+    let samples = generate_sim_windows(7, 8);
+    let valid = TrainConfig {
+        epochs: 1,
+        batch_size: 4,
+        lr: 0.002,
+        ae_oe_weight: 0.0,
+        ae_oe_margin: 0.0,
+        dro_eta: 0.0,
+        trim_fraction: 0.0,
+        trim_floor_weight: 0.0,
+        shortcut_dropout: 0.0,
+        qat_epochs: 0,
+        threads: 1,
+        ..TrainConfig::default()
+    };
+    let (_, hist) = train_model(&samples, &valid).expect("all-zero ablation flags must pass");
+    assert_eq!(hist.len(), 1);
+
+    let invalid_cases: Vec<(&str, TrainConfig)> = vec![
+        ("ae_oe_weight negative", TrainConfig { ae_oe_weight: -0.01, ..valid }),
+        ("ae_oe_weight nan", TrainConfig { ae_oe_weight: f32::NAN, ..valid }),
+        ("ae_oe_weight inf", TrainConfig { ae_oe_weight: f32::INFINITY, ..valid }),
+        ("ae_oe_weight neg_inf", TrainConfig { ae_oe_weight: f32::NEG_INFINITY, ..valid }),
+        ("ae_oe_margin negative", TrainConfig { ae_oe_margin: -0.01, ..valid }),
+        ("ae_oe_margin nan", TrainConfig { ae_oe_margin: f32::NAN, ..valid }),
+        ("ae_oe_margin inf", TrainConfig { ae_oe_margin: f32::INFINITY, ..valid }),
+        ("dro_eta negative", TrainConfig { dro_eta: -0.01, ..valid }),
+        ("dro_eta nan", TrainConfig { dro_eta: f32::NAN, ..valid }),
+        ("dro_eta inf", TrainConfig { dro_eta: f32::INFINITY, ..valid }),
+        ("trim_fraction negative", TrainConfig { trim_fraction: -0.01, ..valid }),
+        ("trim_fraction gt_half", TrainConfig { trim_fraction: 0.51, ..valid }),
+        ("trim_fraction nan", TrainConfig { trim_fraction: f32::NAN, ..valid }),
+        ("trim_fraction inf", TrainConfig { trim_fraction: f32::INFINITY, ..valid }),
+        ("trim_floor_weight negative", TrainConfig { trim_floor_weight: -0.01, ..valid }),
+        ("trim_floor_weight gt_one", TrainConfig { trim_floor_weight: 1.01, ..valid }),
+        ("trim_floor_weight nan", TrainConfig { trim_floor_weight: f32::NAN, ..valid }),
+        ("trim_floor_weight inf", TrainConfig { trim_floor_weight: f32::INFINITY, ..valid }),
+        ("shortcut_dropout negative", TrainConfig { shortcut_dropout: -0.01, ..valid }),
+        ("shortcut_dropout gt_one", TrainConfig { shortcut_dropout: 1.01, ..valid }),
+        ("shortcut_dropout nan", TrainConfig { shortcut_dropout: f32::NAN, ..valid }),
+        ("shortcut_dropout inf", TrainConfig { shortcut_dropout: f32::INFINITY, ..valid }),
+    ];
+
+    for (name, bad_cfg) in invalid_cases {
+        match train_model(&samples, &bad_cfg) {
+            Err(err) => {
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("invalid training argument"),
+                    "{name}: expected invalid training argument error, got: {msg}"
+                );
+            }
+            Ok(_) => panic!("{name} must fail"),
+        }
+    }
+}
+
+#[test]
+fn test_train_cli_rejects_invalid_v4_flags_before_reading_sim() {
+    let bin = env!("CARGO_BIN_EXE_haldir-sentinel-train");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing_sim = dir.path().join("does-not-exist.hds");
+    let missing_sk = dir.path().join("does-not-exist.sk");
+    let out_model = dir.path().join("out.hmdl");
+
+    let cases: &[(&[&str], &str)] = &[
+        (&["--trim-fraction", "1.5"], "trim_fraction"),
+        (&["--ae-oe-weight=-0.25"], "ae_oe_weight"),
+        (&["--dro-eta=-0.05"], "dro_eta"),
+        (&["--ae-oe-margin=-0.1"], "ae_oe_margin"),
+    ];
+    for &(extra, expected_field) in cases {
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "train",
+            "--sim", &missing_sim.to_string_lossy(),
+            "--sk", &missing_sk.to_string_lossy(),
+            "--out", &out_model.to_string_lossy(),
+        ]);
+        cmd.args(extra);
+        let res = cmd.output().expect("run train with invalid flag");
+        assert!(!res.status.success(), "expected failure for {extra:?}");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("invalid training argument") && stderr.contains(expected_field),
+            "for {extra:?}, expected invalid training argument mentioning {expected_field}, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn test_pu_trim_isolates_injected_mislabeled_attacks_in_benign() {
+    let all_samples = generate_sim_windows(2026, 520);
+    let (grouped_train, val_set) = split_grouped(&all_samples, 0.2, 2026);
+    let mut clean_benign: Vec<DatasetSample> = grouped_train
+        .iter()
+        .filter(|s| s.label == SentinelClass::Benign)
+        .cloned()
+        .collect();
+    let attacks: Vec<DatasetSample> = grouped_train
+        .iter()
+        .filter(|s| s.label != SentinelClass::Benign)
+        .cloned()
+        .collect();
+    assert!(clean_benign.len() >= 100 && attacks.len() >= 102);
+    clean_benign.truncate(100);
+    let attack_pool: Vec<DatasetSample> = attacks[100..].to_vec();
+    let mut train_set: Vec<DatasetSample> = clean_benign;
+    train_set.extend(attacks.into_iter().take(100));
+
+    // Replace exactly 2% (2 of 100) of benign training windows with real attack windows mislabeled as Benign.
+    let benign_indices: Vec<usize> = (0..100).collect();
+    let mut injected_indices = BTreeSet::new();
+    for (k, &target_idx) in [0usize, 50usize].iter().enumerate() {
+        let mut mislabeled = attack_pool[k].clone();
+        mislabeled.session_group_hash = train_set[target_idx].session_group_hash;
+        mislabeled.label = SentinelClass::Benign;
+        train_set[target_idx] = mislabeled;
+        injected_indices.insert(target_idx);
+    }
+
+    let base_cfg = TrainConfig {
+        epochs: 5,
+        batch_size: 32,
+        lr: 0.002,
+        dropout: 0.0,
+        status_dropout: 0.0,
+        proxy_header_jitter: false,
+        timing_jitter: false,
+        shortcut_dropout: 0.0,
+        dro_eta: 0.0,
+        trim_warmup_epochs: 2,
+        trim_floor_weight: 0.10,
+        qat_epochs: 0,
+        seed: 2026,
+        threads: 0,
+        ..TrainConfig::default()
+    };
+    let cfg_trim = TrainConfig { trim_fraction: 0.02, ..base_cfg };
+    let cfg_untrim = TrainConfig { trim_fraction: 0.0, ..base_cfg };
+
+    let (params_trim, hist_trim) = train_model(&train_set, &cfg_trim).expect("train with PU trim");
+    let (params_untrim, hist_untrim) = train_model(&train_set, &cfg_untrim).expect("train untrimmed");
+
+    assert_eq!(hist_trim[0].trimmed_benign, 0);
+    assert_eq!(hist_trim[1].trimmed_benign, 0);
+    assert!(
+        hist_trim[2..].iter().all(|e| e.trimmed_benign > 0),
+        "expected trimmed_benign > 0 after warmup: {hist_trim:?}"
+    );
+    assert!(hist_untrim.iter().all(|e| e.trimmed_benign == 0));
+
+    // Evaluate per-sample benign loss on train_set using forward_sample_loss_with_ae.
+    let ae_cfg = AeLossConfig::benign_only(cfg_trim.ae_loss_weight);
+    let mut benign_losses = Vec::with_capacity(benign_indices.len());
+    let mut clean_losses = Vec::new();
+    let mut injected_losses = Vec::new();
+    for &idx in &benign_indices {
+        let loss = forward_sample_loss_with_ae(
+            &params_trim,
+            &train_set[idx],
+            1.0,
+            ae_cfg,
+            cfg_trim.label_smoothing,
+        ) as f32;
+        assert!(loss.is_finite());
+        benign_losses.push((idx, loss));
+        if injected_indices.contains(&idx) {
+            injected_losses.push(loss);
+        } else {
+            clean_losses.push(loss);
+        }
+    }
+    let all_loss_vals: Vec<f32> = benign_losses.iter().map(|&(_, l)| l).collect();
+    let thr = compute_benign_trim_threshold(&all_loss_vals, cfg_trim.trim_fraction)
+        .expect("trim threshold");
+    let injected_trimmed = benign_losses
+        .iter()
+        .filter(|&&(idx, l)| injected_indices.contains(&idx) && l > thr)
+        .count();
+    let clean_trimmed = benign_losses
+        .iter()
+        .filter(|&&(idx, l)| !injected_indices.contains(&idx) && l > thr)
+        .count();
+    let injected_mean = injected_losses.iter().sum::<f32>() / (injected_losses.len() as f32);
+    let clean_mean = clean_losses.iter().sum::<f32>() / (clean_losses.len() as f32);
+    let injected_trim_rate = (injected_trimmed as f32) / (injected_indices.len() as f32);
+    let clean_trim_rate = (clean_trimmed as f32) / (clean_losses.len() as f32);
+
+    let val_benign_mse = |p: &ModelParams| -> f32 {
+        let mses: Vec<f32> = val_set
+            .iter()
+            .filter(|s| s.label == SentinelClass::Benign)
+            .map(|s| {
+                let c = forward_sample(p, s, 0.0, 0);
+                sample_mse(&c.ae_pred, &c.ae_target)
+            })
+            .collect();
+        mses.iter().sum::<f32>() / (mses.len() as f32)
+    };
+    let trim_val_mse = val_benign_mse(&params_trim);
+    let untrim_val_mse = val_benign_mse(&params_untrim);
+
+    eprintln!(
+        "PU-trim 2% contamination: benign=100 injected=2 thr={thr:.4} clean_mean={clean_mean:.4} injected_mean={injected_mean:.4} injected_trimmed={injected_trimmed}/2 ({:.1}%) clean_trimmed={clean_trimmed}/98 ({:.1}%) val_mse_trim={trim_val_mse:.4} val_mse_untrim={untrim_val_mse:.4}",
+        injected_trim_rate * 100.0,
+        clean_trim_rate * 100.0,
+    );
+
+    assert!(
+        injected_mean > clean_mean,
+        "expected injected mean loss ({injected_mean}) > clean mean loss ({clean_mean})"
+    );
+    assert!(
+        injected_trim_rate >= 0.50 && injected_trim_rate > clean_trim_rate,
+        "expected >= 50% injected attacks trimmed and > clean rate, got injected={injected_trimmed}/2 ({:.1}%) clean={clean_trimmed}/98 ({:.1}%)",
+        injected_trim_rate * 100.0,
+        clean_trim_rate * 100.0
+    );
+    assert!(
+        clean_trim_rate <= 0.05,
+        "expected <= 5% clean benign trimmed, got {clean_trimmed}/98 ({:.1}%)",
+        clean_trim_rate * 100.0
+    );
+    assert!(trim_val_mse.is_finite() && untrim_val_mse.is_finite() && trim_val_mse < 5.0);
+}

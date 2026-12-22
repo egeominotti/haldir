@@ -16,6 +16,7 @@ mod nn_fwd_layers;
 pub mod nn_optim;
 pub mod nn_params;
 pub mod nn_train;
+mod nn_train_cfg;
 pub mod pu_trim;
 pub mod qat;
 pub mod quantize;

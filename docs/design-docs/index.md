@@ -84,7 +84,7 @@ Verified in CI (`formal-kani` job) and locally via `cargo kani -p haldir-core &&
 
 ## 8. Scientific References (Haldir Sentinel Trainer v4)
 
-All four upgrades live strictly inside `crates/haldir-sentinel-train` and keep **100% `.hmdl` v1 compatibility** (`DualHeadDilatedConvMlpV1`, `2,098,548` params, `53` tensors). No `sentinel-v4.hmdl` eval numbers are recorded yet; Proxmox KVM A/B validation via `eval-sentinel-proxmox.sh` (`sentinel-v3.hmdl` vs. `sentinel-v4.hmdl` over real 7-server Caddy logs + synthetic windows) is the next step.
+All four upgrades live strictly inside `crates/haldir-sentinel-train` and keep **100% `.hmdl` v1 compatibility** (`DualHeadDilatedConvMlpV1`, `2,098,548` params, `53` tensors). No `sentinel-v4.hmdl` eval numbers are recorded yet; Proxmox KVM A/B validation via `scripts/eval-sentinel-proxmox.sh` (`sentinel-v3.hmdl` vs. `sentinel-v4.hmdl` over real 7-server Caddy logs + synthetic windows) is the next step.
 
 1. *ANADOE (2025)* / *IEEE TDSC Outlier Exposure*: Autoencoder Outlier Exposure (OE) margin-hinge loss (`--ae-oe-weight 0.25`, `--ae-oe-margin 2.0`), resolving the Autoencoder Generalization Paradox by penalizing attack reconstruction MSE below the margin with exact analytic gradients (`mse >= margin` yields zero gradient).
 2. *Guida et al. (IEEE TDSC 2026)* / `arXiv (Sep 2026)`: Anti-shortcut window augmentation (`--no-augment`; defaults `status_dropout = 0.50`, `proxy_header_jitter = true`, `timing_jitter = true`, `shortcut_dropout = 0.12`) and 12-cohort behavioral GroupDRO (`--dro-eta 0.05`, weights clamped `[0.5, 4.0]`), eliminating reverse-proxy header and synthetic timing shortcuts.

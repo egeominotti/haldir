@@ -12,7 +12,7 @@ Repository-local continuity log for autonomous agents and human operators. Updat
   - Thread-count deterministic (`threads = 1` vs `4`) end-to-end tests in `crates/haldir-sentinel-train/tests/trainer_v4_scientific.rs`.
 - **Public Docs & Citations**:
   - Updated `docs-site/src/content/docs/docs/{sentinel,benchmarks}.mdx`, `docs/design-docs/index.md`, and `claude-progress.md` with verified CLI flags/defaults and all 4 peer-reviewed / arXiv citations.
-  - *Next validation step (no `sentinel-v4.hmdl` eval numbers fabricated)*: retrain `sentinel-v4.hmdl` on real 7-server Caddy logs + synthetic windows and run Proxmox KVM A/B `eval-sentinel-proxmox.sh` (`sentinel-v3.hmdl` vs. `sentinel-v4.hmdl`, purging the ephemeral VM afterward) before promoting any node out of `mode = "shadow"`.
+  - *Next validation step (no `sentinel-v4.hmdl` eval numbers fabricated)*: retrain `sentinel-v4.hmdl` on real 7-server Caddy logs + synthetic windows and run Proxmox KVM A/B `scripts/eval-sentinel-proxmox.sh` (`sentinel-v3.hmdl` vs. `sentinel-v4.hmdl`, purging the ephemeral VM afterward) before promoting any node out of `mode = "shadow"`.
   - Untracked `scripts/eval-sentinel-proxmox.sh` and `scripts/sentinel_eval/` were left untouched and excluded from commits.
 - **Verification**: `./scripts/verify-all.sh` (exit `0`: 8/8 invariants across `368` files/`15` entrypoints, shell syntax, `test-install.sh`, Clippy `-D warnings`, `554/554` workspace tests across `98` suites, `everystate` TLA+, 200-seed DST `0` violations, Honeyval `F1=0.9091` / `0.0000` FP; `cargo-kani` skipped locally and verified in CI `formal-kani`) and `(cd docs-site && npm run build)` (exit `0`, `12` pages built in `824ms`).
 

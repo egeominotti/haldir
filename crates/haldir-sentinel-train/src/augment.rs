@@ -139,7 +139,7 @@ fn decode_q8_bucket(val: i16, max_bucket: usize) -> usize {
 }
 
 /// Maps a window deterministically (zero PII) to one of `NUM_DOMAINS` (12) behavioral cohorts:
-/// - `Benign`: `0` desktop browser, `1` mobile/PWA, `2` crawler, `3` REST/ERP API, `4` webhook/cron, `5` other
+/// - `Benign`: `0` desktop browser, `1` mobile/PWA or interactive AJAX/form POST browser, `2` crawler, `3` REST/ERP API, `4` webhook/cron, `5` other
 /// - `StealthAiAgent`: `6` search flood/query-heavy, `7` browser/agent navigation
 /// - `EvasiveScraper`: `8` CLI/API/spoofed UA, `9` rotating browser scraper
 /// - `SlowAttack`: `10` auth/card-testing POST, `11` recon/API verb probe
