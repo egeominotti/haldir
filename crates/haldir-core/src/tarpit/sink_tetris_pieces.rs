@@ -72,8 +72,11 @@ pub(super) fn collides(rows: &[u16; BOARD_ROWS], shape: Shape, row: usize, col: 
     if row.saturating_add(shape.height) > BOARD_ROWS || col.saturating_add(shape.width) > BOARD_COLS {
         return true;
     }
-    for dy in 0..shape.height {
-        let mask = shape.masks.get(dy).copied().unwrap_or(0) << col;
+    for dy in 0..4 {
+        if dy >= shape.height {
+            break;
+        }
+        let mask = shape.masks[dy] << col;
         if rows.get(row.saturating_add(dy)).copied().unwrap_or(FULL_ROW_MASK) & mask != 0 {
             return true;
         }
@@ -83,15 +86,21 @@ pub(super) fn collides(rows: &[u16; BOARD_ROWS], shape: Shape, row: usize, col: 
 
 pub(super) fn find_drop_row(rows: &[u16; BOARD_ROWS], shape: Shape, col: usize) -> usize {
     let mut r = 0usize;
-    while !collides(rows, shape, r.saturating_add(1), col) {
+    for _ in 0..BOARD_ROWS {
+        if collides(rows, shape, r.saturating_add(1), col) {
+            break;
+        }
         r = r.saturating_add(1);
     }
     r
 }
 
 pub(super) fn lock_piece(rows: &mut [u16; BOARD_ROWS], shape: Shape, row: usize, col: usize) {
-    for dy in 0..shape.height {
-        let mask = shape.masks.get(dy).copied().unwrap_or(0) << col;
+    for dy in 0..4 {
+        if dy >= shape.height {
+            break;
+        }
+        let mask = shape.masks[dy] << col;
         if let Some(cell_row) = rows.get_mut(row.saturating_add(dy)) {
             *cell_row |= mask;
         }
@@ -112,8 +121,8 @@ pub(super) fn clear_full_lines(rows: &mut [u16; BOARD_ROWS]) -> usize {
             }
         }
     }
-    for r in 0..write {
-        if let Some(dst) = rows.get_mut(r) {
+    for r in 0..BOARD_ROWS {
+        if r < write && let Some(dst) = rows.get_mut(r) {
             *dst = 0;
         }
     }
@@ -138,7 +147,10 @@ pub(super) fn has_any_placement(rows: &[u16; BOARD_ROWS], piece: u8) -> bool {
     for rot in 0u8..4u8 {
         let shape = piece_shape(piece, rot);
         let max_col = BOARD_COLS.saturating_sub(shape.width);
-        for col in 0..=max_col {
+        for col in 0..BOARD_COLS {
+            if col > max_col {
+                break;
+            }
             if !collides(rows, shape, 0, col) {
                 return true;
             }
