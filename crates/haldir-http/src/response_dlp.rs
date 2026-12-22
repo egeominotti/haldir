@@ -20,7 +20,7 @@ use crate::stealth_bait::{
     build_response, inject_html_canary, inject_json_body_canary, mint_polymorphic_bait,
     stream_upstream,
 };
-use crate::tarpit_stream::serve_tarpit_node;
+use crate::tarpit_sink::serve_tarpit_sink_or_maze;
 
 const DLP_CANARY_DOMAIN: &str = "response-dlp";
 const DLP_BUFFER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -270,7 +270,11 @@ fn enforce_dlp_finding(
         ),
         WafMode::Tarpit => {
             let norm = normalize_path(path).or_else(|_| normalize_path("/")).ok()?;
-            Some(serve_tarpit_node(state, &ctx.client_ip.to_string(), &norm, false))
+            let uri = norm
+                .as_str()
+                .parse::<axum::http::Uri>()
+                .unwrap_or_else(|_| axum::http::Uri::from_static("/"));
+            Some(serve_tarpit_sink_or_maze(state, ctx, &uri, &HeaderMap::new(), &[], false))
         }
     }
 }

@@ -11,10 +11,7 @@ use haldir_core::{
 };
 use haldir_enforce::BanVerdict;
 
-use crate::context::{
-    extract_all_credential_hashes, resolve_fingerprint_hex, resolve_request_context,
-    scan_headers_iter,
-};
+use crate::context::{extract_all_credential_hashes, resolve_request_context, scan_headers_iter};
 use crate::discovery_bait::{DiscoverySurface, build_synthetic_discovery_response};
 use crate::http_guards::{
     bad_request_close_response, drop_close_response, has_malicious_hop_by_hop_connection,
@@ -27,7 +24,7 @@ use crate::persist::{deterministic_canary_id, evaluate_and_apply, now_unix_ms};
 use crate::recon_bait::mount_standalone_recon_routes;
 use crate::state::{HttpState, PeerInfo, RequestContext};
 use crate::stealth_bait::{attach_stealth_headers, mint_polymorphic_bait};
-use crate::tarpit_stream::serve_tarpit_node;
+use crate::tarpit_sink::{serve_tarpit_sink_or_maze, tarpit_sink_standalone_middleware};
 use crate::vlm_traps::{handle_verify_get, handle_verify_post};
 use crate::waf_bridge::{
     detect_exploit_in_headers, maybe_handle_exploit_trap, render_exploit_decoy_response,
@@ -55,6 +52,7 @@ pub(crate) fn build_standalone_router(state: HttpState) -> Router {
         .route("/_internal/verify", get(handle_verify_get).post(handle_verify_post));
     mount_standalone_recon_routes(router)
         .fallback(handle_standalone_fallback)
+        .layer(axum::middleware::from_fn_with_state(state.clone(), tarpit_sink_standalone_middleware))
         .with_state(state)
 }
 
@@ -206,8 +204,7 @@ async fn handle_standalone_fallback(
         return resp;
     }
 
-    let session_id = resolve_fingerprint_hex(&ctx, method.as_str(), &headers);
-    serve_tarpit_node(&state, &session_id, &canonical, accepts_json(&headers))
+    serve_tarpit_sink_or_maze(&state, &ctx, &uri, &headers, &[], false)
 }
 
 pub(crate) fn guard_or_ctx(
@@ -234,11 +231,7 @@ pub(crate) fn guard_or_ctx(
             if let Some(resp) = maybe_render_tarpitted_exploit_decoy(state, &ctx, uri, headers) {
                 return Err(resp);
             }
-            let Ok(canonical) = normalize_path(uri.path()).or_else(|_| normalize_path("/")) else {
-                return Err(drop_close_response());
-            };
-            let session_id = resolve_fingerprint_hex(&ctx, method.as_str(), headers);
-            Err(serve_tarpit_node(state, &session_id, &canonical, accepts_json(headers)))
+            Err(serve_tarpit_sink_or_maze(state, &ctx, uri, headers, &[], false))
         }
         BanVerdict::Allow => Ok(ctx),
     }
@@ -251,14 +244,7 @@ fn resolve_peer(peer_ext: Option<Extension<PeerInfo>>) -> PeerInfo {
     })
 }
 
-fn accepts_json(headers: &HeaderMap) -> bool {
-    headers
-        .get("accept")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.contains("application/json"))
-}
-
-fn maybe_render_tarpitted_exploit_decoy(
+pub(crate) fn maybe_render_tarpitted_exploit_decoy(
     state: &HttpState,
     ctx: &RequestContext,
     uri: &Uri,

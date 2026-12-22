@@ -2,9 +2,9 @@ use axum::http::HeaderMap;
 use haldir_core::{
     BlockedAiSink, CanaryEngine, CanaryKind, CanaryMatch, DEFAULT_HTTP_API_KEY_SCOPE,
     DEFAULT_HTTP_BEARER_SCOPE, DEFAULT_HTTP_ROUTE_SCOPE, MCP_BAIT_TOOL_NAMES, MCP_DECOY_RESOURCES,
-    McpCanaryMaterial, McpSessionProgress, Observation, advance_mcp_tool_call,
-    mcp_prompt_definitions_json, mcp_resource_definitions_json, mcp_tool_definitions_json,
-    render_mcp_prompt_get, render_mcp_resource_read,
+    McpCanaryMaterial, McpSessionProgress, Observation, TarpitSinkMode,
+    advance_mcp_tool_call_with_sink, mcp_prompt_definitions_json, mcp_resource_definitions_json,
+    mcp_tool_definitions_json, render_mcp_prompt_get, render_mcp_resource_read,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -141,8 +141,11 @@ fn handle_tool_call(
     let owned = OwnedMcpMaterial::mint(&state.node_secret, &snap.canary_engine);
     let material = owned.as_material();
     let allowed_origin = snap.policy.http.allowed_origin.as_str();
+    let cyclic_sink = snap.policy.http.tarpit_sink != TarpitSinkMode::Off;
     let output = with_bounded_mcp_progress(state, session_id, |progress| {
-        advance_mcp_tool_call(&state.node_secret, session_id, tool_name, progress, &material, allowed_origin)
+        advance_mcp_tool_call_with_sink(
+            &state.node_secret, session_id, tool_name, progress, &material, allowed_origin, cyclic_sink,
+        )
     });
     json!({ "content": [{ "type": "text", "text": output.payload.as_str() }], "isError": false })
 }

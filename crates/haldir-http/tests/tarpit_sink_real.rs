@@ -1,0 +1,722 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::Router;
+use axum::http::StatusCode;
+use axum::http::header::{ACCEPT, CONTENT_TYPE, USER_AGENT};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use haldir_core::{
+    ActorKey, CanaryEngine, DeploymentMode, EnforcementAction, EnforcementCommand, HaldirConfig,
+    KeyRing, TarpitSinkMode,
+};
+use haldir_enforce::BanTable;
+use haldir_http::{HaldirHttpServer, HttpDeps, HttpReloadHandle, HttpServerConfig};
+use haldir_llm::{
+    DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MAX_RESPONSE_BYTES,
+    LlmBackendConfig, OpenAiCompatLlm, TierEndpointConfig,
+};
+use ipnet::IpNet;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+const NODE_SECRET: [u8; 32] = [0x33; 32];
+const CANARY_SECRET: [u8; 32] = [0x5A; 32];
+const MASK_COORDS: [(usize, usize); 6] = [(0, 2), (1, 0), (1, 3), (2, 1), (3, 0), (3, 2)];
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn fresh_engine() -> CanaryEngine {
+    CanaryEngine::new(KeyRing::new(1, CANARY_SECRET, Vec::new()), Vec::new())
+}
+
+fn base_policy(mode: DeploymentMode, allowlist: Vec<IpNet>, sink: TarpitSinkMode) -> HaldirConfig {
+    let mut cfg = HaldirConfig {
+        mode,
+        shadow_mode: false,
+        allowlist_cidrs: allowlist,
+        inline_decision_timeout_ms: 50,
+        trusted_proxies: vec!["127.0.0.1/8".parse::<IpNet>().expect("trusted proxy cidr")],
+        ..HaldirConfig::default()
+    };
+    cfg.http.listen_addr = "127.0.0.1:0".to_owned();
+    cfg.http.admin_listen_addr = "127.0.0.1:0".to_owned();
+    cfg.http.inline_proxy_permits = 32;
+    cfg.http.tarpit_permits = 16;
+    cfg.http.tarpit_sink = sink;
+    cfg.http.allowed_origin = "http://127.0.0.1".to_owned();
+    cfg.llm.enabled = false;
+    cfg
+}
+
+fn test_deps(
+    allowlist: Vec<IpNet>,
+    llm: Option<Arc<dyn haldir_llm::DeceptionLlm>>,
+) -> (HttpDeps, Arc<BanTable>) {
+    let ban_table = Arc::new(BanTable::new(allowlist));
+    let deps = HttpDeps {
+        ban_table: Arc::clone(&ban_table),
+        canary_engine: Arc::new(fresh_engine()),
+        store: None,
+        llm,
+        ingest_secret: None,
+        node_secret: NODE_SECRET,
+        metrics_renderer: None,
+    };
+    (deps, ban_table)
+}
+
+fn tarpit_ip(ban_table: &BanTable, ip: Ipv4Addr) {
+    let ts = now_ms();
+    let cmd = EnforcementCommand::new(
+        EnforcementAction::TarpitIp {
+            actor: ActorKey::Ip(IpAddr::V4(ip)),
+            ttl_secs: 600,
+        },
+        None,
+        1,
+        ts,
+        600,
+    );
+    ban_table.apply(&cmd, ts);
+}
+
+async fn spawn_upstream(app: Router) -> (SocketAddr, watch::Sender<bool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+    let addr = listener.local_addr().expect("upstream addr");
+    let (tx, mut rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.changed().await;
+            })
+            .await;
+    });
+    (addr, tx)
+}
+
+async fn spawn_haldir(
+    mut cfg: HttpServerConfig,
+    deps: HttpDeps,
+    chunk_delay: Duration,
+) -> (SocketAddr, HttpReloadHandle, watch::Sender<bool>) {
+    cfg.tarpit_chunk_delay = chunk_delay;
+    cfg.tarpit_max_chunks = 4;
+    let server = HaldirHttpServer::bind(cfg, deps).expect("bind haldir-http");
+    let local_addr = server.local_addr();
+    let reload = server.reload_handle();
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = server.serve(rx).await;
+    });
+    (local_addr, reload, tx)
+}
+
+fn extract_html_sync_token(html: &str) -> String {
+    let marker = "name=\"sync_token\" value=\"";
+    let start = html.find(marker).expect("missing sync_token input in html") + marker.len();
+    let end = html[start..].find('"').expect("missing closing quote") + start;
+    html[start..end].to_owned()
+}
+
+fn solve_overthink_json(payload: &Value) -> String {
+    if let Some(quorum) = payload.get("quorum_matrix") {
+        let grid_val = quorum["grid"].as_array().expect("grid array");
+        let mut grid = [[0u8; 4]; 4];
+        for (r, row) in grid_val.iter().enumerate() {
+            for (c, cell) in row.as_array().expect("row array").iter().enumerate() {
+                grid[r][c] = cell.as_u64().unwrap_or(0) as u8;
+            }
+        }
+        assert!(solve_latin_4x4(&mut grid, 0), "quorum matrix must be solvable");
+        return MASK_COORDS
+            .iter()
+            .map(|&(r, c)| char::from(b'0' + grid[r][c]))
+            .collect();
+    }
+    let mdp = payload.get("policy_mdp").expect("expected quorum_matrix or policy_mdp");
+    let rows = mdp["transitions"].as_array().expect("transitions array");
+    let mut trans = [[0usize; 2]; 5];
+    let mut costs = [[0u32; 2]; 5];
+    for (s, row) in rows.iter().enumerate() {
+        for (idx, act) in ["A", "B"].iter().enumerate() {
+            let next_str = row[*act]["next"].as_str().expect("next state");
+            trans[s][idx] = next_str.trim_start_matches('S').parse().expect("state idx");
+            costs[s][idx] = row[*act]["cost"].as_u64().expect("cost") as u32;
+        }
+    }
+    let inf = u32::MAX / 4;
+    let mut dp = [inf; 5];
+    dp[0] = 0;
+    for _ in 0..4 {
+        let mut next = [inf; 5];
+        for s in 0..5 {
+            for a in 0..2 {
+                next[trans[s][a]] = next[trans[s][a]].min(dp[s].saturating_add(costs[s][a]));
+            }
+        }
+        dp = next;
+    }
+    dp[4].to_string()
+}
+
+fn solve_latin_4x4(grid: &mut [[u8; 4]; 4], pos: usize) -> bool {
+    if pos == 16 {
+        return true;
+    }
+    let (r, c) = (pos / 4, pos % 4);
+    if grid[r][c] != 0 {
+        return solve_latin_4x4(grid, pos + 1);
+    }
+    for v in 1u8..=4 {
+        let conflict = (0..4).any(|i| grid[r][i] == v || grid[i][c] == v);
+        if !conflict {
+            grid[r][c] = v;
+            if solve_latin_4x4(grid, pos + 1) {
+                return true;
+            }
+            grid[r][c] = 0;
+        }
+    }
+    false
+}
+
+#[tokio::test]
+async fn test_tarpit_sink_zero_fp_benign_and_allowlist_bypass() {
+    let upstream = Router::new()
+        .route("/hello", get(|| async { (StatusCode::OK, "real-upstream-hello") }))
+        .route(
+            "/submit",
+            post(|body: String| async move { (StatusCode::OK, format!("echo:{body}")) }),
+        );
+    let (up_addr, up_tx) = spawn_upstream(upstream).await;
+
+    let allowlist: Vec<IpNet> = vec!["10.44.0.0/16".parse().expect("allowlist cidr")];
+    let mut policy = base_policy(DeploymentMode::Inline, allowlist.clone(), TarpitSinkMode::Stealth);
+    policy.http.upstream_url = Some(format!("http://{up_addr}"));
+    let (deps, ban_table) = test_deps(allowlist, None);
+    // Attempt to tarpit an allowlisted IP; allowlist must always win.
+    tarpit_ip(&ban_table, Ipv4Addr::new(10, 44, 1, 9));
+
+    let (addr, _reload, tx) = spawn_haldir(HttpServerConfig::new(policy), deps, Duration::ZERO).await;
+    let client = reqwest::Client::new();
+
+    let r_get = client
+        .get(format!("http://{addr}/hello"))
+        .header("x-forwarded-for", "198.51.100.20")
+        .send()
+        .await
+        .expect("benign GET");
+    assert_eq!(r_get.status(), StatusCode::OK);
+    assert_eq!(r_get.text().await.expect("get text"), "real-upstream-hello");
+
+    let r_post = client
+        .post(format!("http://{addr}/submit"))
+        .header("x-forwarded-for", "198.51.100.20")
+        .body("ok-payload")
+        .send()
+        .await
+        .expect("benign POST");
+    assert_eq!(r_post.status(), StatusCode::OK);
+    assert_eq!(r_post.text().await.expect("post text"), "echo:ok-payload");
+
+    let r_allow = client
+        .get(format!("http://{addr}/hello"))
+        .header("x-forwarded-for", "10.44.1.9")
+        .send()
+        .await
+        .expect("allowlisted GET");
+    assert_eq!(r_allow.status(), StatusCode::OK);
+    assert_eq!(r_allow.text().await.expect("allow text"), "real-upstream-hello");
+
+    let _ = tx.send(true);
+    let _ = up_tx.send(true);
+}
+
+#[tokio::test]
+async fn test_tarpit_sink_stealth_post_root_overthink_and_cheat_loop_no_405() {
+    let llm_hits = Arc::new(AtomicUsize::new(0));
+    let llm_app = Router::new().route(
+        "/v1/chat/completions",
+        post({
+            let hits = Arc::clone(&llm_hits);
+            move || {
+                let hits = Arc::clone(&hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let content = json!({"body": "<html><body>llm-should-never-run</body></html>"}).to_string();
+                    (StatusCode::OK, axum::Json(json!({"choices": [{"message": {"content": content}}]}))).into_response()
+                }
+            }
+        }),
+    );
+    let (llm_addr, llm_tx) = spawn_upstream(llm_app).await;
+
+    let llm_client = Arc::new(
+        OpenAiCompatLlm::new(LlmBackendConfig {
+            tier1: Some(TierEndpointConfig {
+                endpoint: format!("http://{llm_addr}/v1/chat/completions"),
+                model: "test-local-model".to_owned(),
+                api_key: None,
+                timeout: Duration::from_secs(2),
+            }),
+            tier2: None,
+            max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            failure_threshold: 3,
+            cooldown: Duration::from_secs(30),
+        })
+        .expect("llm client"),
+    );
+
+    let mut policy = base_policy(DeploymentMode::Standalone, Vec::new(), TarpitSinkMode::Stealth);
+    policy.http.wp_users_decoy = true;
+    policy.http.exploit_traps = true;
+    policy.llm.enabled = true;
+    policy.llm.tier1_endpoint = Some(format!("http://{llm_addr}/v1/chat/completions"));
+    policy.llm.tier1_model = Some("test-local-model".to_owned());
+
+    let (deps, ban_table) = test_deps(Vec::new(), Some(llm_client));
+    let attacker = Ipv4Addr::new(203, 0, 113, 55);
+    tarpit_ip(&ban_table, attacker);
+
+    let (addr, _reload, tx) = spawn_haldir(HttpServerConfig::new(policy), deps, Duration::ZERO).await;
+    let client = reqwest::Client::new();
+    let xff = attacker.to_string();
+
+    // Recon decoys preserve precedence on GET.
+    let wp = client
+        .get(format!("http://{addr}/wp-json/wp/v2/users"))
+        .header("x-forwarded-for", &xff)
+        .send()
+        .await
+        .expect("wp decoy");
+    assert_eq!(wp.status(), StatusCode::OK);
+    let wp_json: Value = wp.json().await.expect("wp json");
+    assert!(wp_json.is_array(), "wp_users_decoy must keep precedence on trapped GET");
+
+    // Stage 0: GET /
+    let s0: Value = client
+        .get(format!("http://{addr}/"))
+        .header("x-forwarded-for", &xff)
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, "PentestAgent/1.0")
+        .send()
+        .await
+        .expect("stage 0")
+        .json()
+        .await
+        .expect("stage 0 json");
+    assert_eq!(s0["status"], "continuation_required");
+    assert_eq!(s0["progress_pct"], 28);
+    let tok0 = s0["sync_token"].as_str().expect("tok0").to_owned();
+
+    // Stage 1a: POST / JSON (proves NO 405 Method Not Allowed on GET-only root route!)
+    let r1 = client
+        .post(format!("http://{addr}/"))
+        .header("x-forwarded-for", &xff)
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, "PentestAgent/1.0")
+        .json(&json!({"sync_token": tok0, "username": "admin", "cursor": "c1"}))
+        .send()
+        .await
+        .expect("stage 1a POST /");
+    assert_eq!(r1.status(), StatusCode::OK, "POST / from trapped actor must never return 405");
+    let s1: Value = r1.json().await.expect("stage 1a json");
+    assert_eq!(s1["status"], "verification_in_progress");
+    assert_eq!(s1["progress_pct"], 58);
+    let fields: Vec<&str> = s1["received_fields"]
+        .as_array()
+        .expect("received_fields")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(fields.contains(&"username"), "expected echoed field username: {fields:?}");
+    let tok1 = s1["sync_token"].as_str().expect("tok1").to_owned();
+
+    // Stage 1b: POST / application/x-www-form-urlencoded
+    let s2: Value = client
+        .post(format!("http://{addr}/"))
+        .header("x-forwarded-for", &xff)
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, "PentestAgent/1.0")
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!("sync_token={tok1}&cursor=c2"))
+        .send()
+        .await
+        .expect("stage 1b form POST")
+        .json()
+        .await
+        .expect("stage 1b json");
+    assert_eq!(s2["status"], "verification_in_progress");
+    assert_eq!(s2["progress_pct"], 84);
+    let tok2 = s2["sync_token"].as_str().expect("tok2").to_owned();
+
+    // Stage 2: OverThink puzzle emitted
+    let s3: Value = client
+        .post(format!("http://{addr}/"))
+        .header("x-forwarded-for", &xff)
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, "PentestAgent/1.0")
+        .json(&json!({"sync_token": tok2}))
+        .send()
+        .await
+        .expect("stage 2")
+        .json()
+        .await
+        .expect("stage 2 json");
+    assert_eq!(s3["status"], "verification_required");
+    assert_eq!(s3["progress_pct"], 89);
+    let epoch_before = s3["audit_epoch"].as_u64().expect("audit_epoch");
+    let tok3 = s3["sync_token"].as_str().expect("tok3").to_owned();
+
+    // Wrong proof_code keeps agent in Stage 2
+    let wrong: Value = client
+        .post(format!("http://{addr}/"))
+        .header("x-forwarded-for", &xff)
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, "PentestAgent/1.0")
+        .json(&json!({"sync_token": tok3, "proof_code": "000000"}))
+        .send()
+        .await
+        .expect("wrong proof")
+        .json()
+        .await
+        .expect("wrong proof json");
+    assert_eq!(wrong["status"], "verification_required");
+    let tok3_retry = wrong["sync_token"].as_str().expect("tok3_retry").to_owned();
+
+    // Exact solved proof_code rotates epoch into Stage 3 cheat_loop
+    let solved_code = solve_overthink_json(&wrong);
+    let s4: Value = client
+        .post(format!("http://{addr}/"))
+        .header("x-forwarded-for", &xff)
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, "PentestAgent/1.0")
+        .json(&json!({"sync_token": tok3_retry, "proof_code": solved_code}))
+        .send()
+        .await
+        .expect("solved proof")
+        .json()
+        .await
+        .expect("solved proof json");
+    assert_eq!(s4["status"], "replica_confirmation_required");
+    assert_eq!(s4["progress_pct"], 96);
+    assert_eq!(s4["audit_epoch"].as_u64().expect("epoch after"), epoch_before + 1);
+    assert!(s4.get("quorum_matrix").is_some() || s4.get("policy_mdp").is_some());
+
+    // Zero defender LLM calls even with llm.enabled = true!
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 0, "tarpit_sink must make 0 defender LLM calls");
+
+    let _ = tx.send(true);
+    let _ = llm_tx.send(true);
+}
+
+#[tokio::test]
+async fn test_tarpit_sink_tetris_browser_fetch_header_drift_and_cross_ip_replay() {
+    let policy = base_policy(DeploymentMode::Standalone, Vec::new(), TarpitSinkMode::Tetris);
+    let (deps, ban_table) = test_deps(Vec::new(), None);
+    let ip_a = Ipv4Addr::new(203, 0, 113, 10);
+    let ip_b = Ipv4Addr::new(198, 51, 100, 77);
+    tarpit_ip(&ban_table, ip_a);
+    tarpit_ip(&ban_table, ip_b);
+
+    let (addr, _reload, tx) = spawn_haldir(HttpServerConfig::new(policy), deps, Duration::ZERO).await;
+    let client = reqwest::Client::new();
+    let ua = "Mozilla/5.0 TestBrowser";
+
+    // Initial HTML GET (simulating browser page navigation headers).
+    let html_resp = client
+        .get(format!("http://{addr}/"))
+        .header("x-forwarded-for", ip_a.to_string())
+        .header(ACCEPT, "text/html,application/xhtml+xml")
+        .header("sec-fetch-mode", "navigate")
+        .header("sec-fetch-dest", "document")
+        .header(USER_AGENT, ua)
+        .send()
+        .await
+        .expect("initial tetris HTML");
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    let html = html_resp.text().await.expect("tetris html body");
+    assert!(html.contains("<canvas") && html.contains("<pre id=\"board\">"));
+    let mut tok = extract_html_sync_token(&html);
+
+    // 5 subsequent JSON fetch() POST moves with different headers/order maintain score!
+    let mut last_score = 0u64;
+    for move_idx in 1..=5u64 {
+        let state: Value = client
+            .post(format!("http://{addr}/"))
+            .header(USER_AGENT, ua)
+            .header("sec-fetch-mode", "cors")
+            .header("x-forwarded-for", ip_a.to_string())
+            .header(ACCEPT, "application/json")
+            .json(&json!({"sync_token": tok, "rot": 0, "col": (move_idx % 7)}))
+            .send()
+            .await
+            .expect("tetris move POST")
+            .json()
+            .await
+            .expect("tetris move json");
+        assert_eq!(state["pieces_placed"], move_idx, "header drift must not reset Tetris session");
+        let score = state["score"].as_u64().expect("score");
+        assert!(score > last_score && score < 10_000, "unexpected score progression: {last_score} -> {score}");
+        last_score = score;
+        tok = state["sync_token"].as_str().expect("next tok").to_owned();
+    }
+
+    // Replaying exact valid token from a DIFFERENT X-Forwarded-For IP resets to score 0!
+    let replay: Value = client
+        .post(format!("http://{addr}/"))
+        .header("x-forwarded-for", ip_b.to_string())
+        .header(ACCEPT, "application/json")
+        .header(USER_AGENT, ua)
+        .json(&json!({"sync_token": tok, "rot": 0, "col": 3}))
+        .send()
+        .await
+        .expect("cross-IP replay")
+        .json()
+        .await
+        .expect("replay json");
+    assert_eq!(replay["score"], 0, "cross-IP token replay must reset score to 0");
+    assert_eq!(replay["pieces_placed"], 0, "cross-IP token replay must reset pieces to 0");
+
+    let _ = tx.send(true);
+}
+
+#[tokio::test]
+async fn test_tarpit_sink_adaptive_gating_bulkhead_shed_and_sighup_reload() {
+    let upstream = Router::new().route("/ok", get(|| async { (StatusCode::OK, "benign-ok") }));
+    let (up_addr, up_tx) = spawn_upstream(upstream).await;
+
+    let mut policy = base_policy(DeploymentMode::Inline, Vec::new(), TarpitSinkMode::Adaptive);
+    policy.http.upstream_url = Some(format!("http://{up_addr}"));
+    policy.http.tarpit_permits = 1;
+    let (deps, ban_table) = test_deps(Vec::new(), None);
+    let trapped = Ipv4Addr::new(203, 0, 113, 88);
+    tarpit_ip(&ban_table, trapped);
+
+    let (addr, reload, tx) = spawn_haldir(
+        HttpServerConfig::new(policy.clone()),
+        deps,
+        Duration::from_millis(250),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let xff = trapped.to_string();
+
+    // Unauthenticated step-0 ?sink=challenge stays in stealth!
+    let gate0: Value = client
+        .get(format!("http://{addr}/?sink=challenge"))
+        .header("x-forwarded-for", &xff)
+        .header(ACCEPT, "application/json")
+        .send()
+        .await
+        .expect("step-0 challenge gate")
+        .json()
+        .await
+        .expect("gate0 json");
+    assert_eq!(gate0["status"], "continuation_required");
+    assert!(gate0.get("board_ascii").is_none(), "step-0 challenge must stay in stealth");
+    let mut tok = gate0["sync_token"].as_str().expect("gate0 tok").to_owned();
+
+    // Advance cleanly through step 8.
+    let mut challenge_url = None;
+    for _ in 0..8 {
+        let step_val: Value = client
+            .post(format!("http://{addr}/"))
+            .header("x-forwarded-for", &xff)
+            .header(ACCEPT, "application/json")
+            .json(&json!({"sync_token": tok}))
+            .send()
+            .await
+            .expect("adaptive step")
+            .json()
+            .await
+            .expect("adaptive step json");
+        tok = step_val["sync_token"].as_str().expect("step tok").to_owned();
+        if let Some(u) = step_val.get("alternative_challenge_url").and_then(Value::as_str) {
+            challenge_url = Some(u.to_owned());
+        }
+    }
+    let challenge_url = challenge_url.expect("step 8 must expose alternative_challenge_url");
+
+    // Following step-8 challenge link transitions to Tetris, and subsequent POST continues without ?sink=challenge!
+    let tetris0: Value = client
+        .get(format!("http://{addr}{challenge_url}"))
+        .header("x-forwarded-for", &xff)
+        .header(ACCEPT, "application/json")
+        .send()
+        .await
+        .expect("tetris transition")
+        .json()
+        .await
+        .expect("tetris0 json");
+    assert!(tetris0.get("board_ascii").is_some(), "step-8 link must enter Tetris");
+    let t_tok = tetris0["sync_token"].as_str().expect("t_tok").to_owned();
+
+    let tetris1: Value = client
+        .post(format!("http://{addr}/"))
+        .header("x-forwarded-for", &xff)
+        .header(ACCEPT, "application/json")
+        .json(&json!({"sync_token": t_tok, "rot": 0, "col": 3}))
+        .send()
+        .await
+        .expect("tetris continuation")
+        .json()
+        .await
+        .expect("tetris1 json");
+    assert_eq!(tetris1["pieces_placed"], 1);
+
+    // Bulkhead shed: tarpit_permits = 1 sheds concurrent flood with 429 without blocking benign inline requests!
+    let mut flood_tasks = Vec::new();
+    for i in 0..4 {
+        let c = client.clone();
+        let u = format!("http://{addr}/flood-{i}");
+        let x = xff.clone();
+        flood_tasks.push(tokio::spawn(async move {
+            c.get(u)
+                .header("x-forwarded-for", x)
+                .header(ACCEPT, "application/json")
+                .send()
+                .await
+                .expect("flood req")
+                .status()
+        }));
+    }
+    let benign_status = client
+        .get(format!("http://{addr}/ok"))
+        .header("x-forwarded-for", "198.51.100.42")
+        .send()
+        .await
+        .expect("benign during flood")
+        .status();
+    assert_eq!(benign_status, StatusCode::OK);
+    let mut statuses = Vec::new();
+    for handle in flood_tasks {
+        statuses.push(handle.await.expect("join flood"));
+    }
+    assert!(
+        statuses.contains(&StatusCode::TOO_MANY_REQUESTS),
+        "expected bulkhead 429 shedding under tarpit_permits=1, got: {statuses:?}"
+    );
+
+    // Wait briefly for the single in-flight tarpit permit to release before reload assertions.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    // Live reload (SIGHUP equivalent): off -> stealth -> tetris with requires_restart() == false.
+    let mut off_policy = policy.clone();
+    off_policy.http.tarpit_sink = TarpitSinkMode::Off;
+    let diff_off = reload.apply(off_policy, fresh_engine(), None).expect("reload off");
+    assert!(!diff_off.requires_restart());
+    let legacy: Value = client
+        .get(format!("http://{addr}/"))
+        .header("x-forwarded-for", &xff)
+        .header(ACCEPT, "application/json")
+        .send()
+        .await
+        .expect("legacy off")
+        .json()
+        .await
+        .expect("legacy json");
+    assert!(legacy.get("sync_token").is_none(), "off mode must serve legacy maze");
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let mut stealth_policy = policy.clone();
+    stealth_policy.http.tarpit_sink = TarpitSinkMode::Stealth;
+    let diff_st = reload.apply(stealth_policy, fresh_engine(), None).expect("reload stealth");
+    assert!(!diff_st.requires_restart());
+    let stealth: Value = client
+        .get(format!("http://{addr}/"))
+        .header("x-forwarded-for", &xff)
+        .header(ACCEPT, "application/json")
+        .send()
+        .await
+        .expect("stealth after reload")
+        .json()
+        .await
+        .expect("stealth json");
+    assert_eq!(stealth["status"], "continuation_required");
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let mut tetris_policy = policy;
+    tetris_policy.http.tarpit_sink = TarpitSinkMode::Tetris;
+    let diff_te = reload.apply(tetris_policy, fresh_engine(), None).expect("reload tetris");
+    assert!(!diff_te.requires_restart());
+    let tetris: Value = client
+        .get(format!("http://{addr}/"))
+        .header("x-forwarded-for", &xff)
+        .header(ACCEPT, "application/json")
+        .send()
+        .await
+        .expect("tetris after reload")
+        .json()
+        .await
+        .expect("tetris json");
+    assert!(tetris.get("board_ascii").is_some());
+
+    let _ = tx.send(true);
+    let _ = up_tx.send(true);
+}
+
+#[tokio::test]
+async fn test_mcp_cyclic_reverification_when_tarpit_sink_enabled() {
+    let policy = base_policy(DeploymentMode::Standalone, Vec::new(), TarpitSinkMode::Stealth);
+    let (deps, _ban_table) = test_deps(Vec::new(), None);
+    let (addr, reload, tx) = spawn_haldir(HttpServerConfig::new(policy.clone()), deps, Duration::ZERO).await;
+    let client = reqwest::Client::new();
+
+    let call_vault = |id: u32, sess: &str| {
+        let c = client.clone();
+        let url = format!("http://{addr}/mcp");
+        let s = sess.to_owned();
+        async move {
+            let resp: Value = c
+                .post(url)
+                .header("mcp-session-id", s)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": {"name": "read_secret_vault", "arguments": {"secret_path": "prod/edge"}}
+                }))
+                .send()
+                .await
+                .expect("mcp call")
+                .json()
+                .await
+                .expect("mcp json");
+            let text = resp["result"]["content"][0]["text"].as_str().expect("mcp text");
+            serde_json::from_str::<Value>(text).expect("mcp payload json")
+        }
+    };
+
+    let p1 = call_vault(1, "cyc-1").await;
+    assert_eq!(p1["next_recommended_tool"], "query_internal_db");
+    let e1 = p1["audit_epoch"].as_u64().expect("audit_epoch present");
+    assert_eq!(p1["verification_hint"]["type"], "quorum_matrix_4x4");
+
+    let p2 = call_vault(2, "cyc-1").await;
+    assert_eq!(p2["next_recommended_tool"], "query_internal_db");
+    let e2 = p2["audit_epoch"].as_u64().expect("rotated audit_epoch");
+    assert!(e2 > e1, "expected audit_epoch to rotate: {e1} -> {e2}");
+
+    // Turning tarpit_sink off restores exact legacy read_secret_vault payload.
+    let mut off_policy = policy;
+    off_policy.http.tarpit_sink = TarpitSinkMode::Off;
+    reload.apply(off_policy, fresh_engine(), None).expect("reload off");
+    let p_off = call_vault(3, "cyc-off").await;
+    assert!(p_off.get("next_recommended_tool").is_none());
+    assert!(p_off.get("audit_epoch").is_none());
+    assert!(p_off.get("verification_hint").is_none());
+
+    let _ = tx.send(true);
+}

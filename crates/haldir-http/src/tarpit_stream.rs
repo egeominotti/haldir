@@ -8,7 +8,7 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER, SERVER};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
-use haldir_core::{CanonicalPath, HaldirConfig, MazeTemplate};
+use haldir_core::{CanonicalPath, HaldirConfig, MazeTemplate, TarpitSinkMode};
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -54,7 +54,7 @@ pub(crate) fn serve_tarpit_node(
     let idle_deadline = Duration::from_secs(policy.http.tarpit_idle_timeout_secs);
     let (session_owned, path_owned) = (session_id.to_owned(), path.as_str().to_owned());
     let (llm_enabled, llm, llm_router, store, allowed_origin) = (
-        policy.llm.enabled,
+        policy.llm.enabled && policy.http.tarpit_sink == TarpitSinkMode::Off,
         state.llm.clone(),
         Arc::clone(&state.llm_router),
         state.store.clone(),
@@ -220,7 +220,7 @@ pub(crate) fn bounded_sse_stream(
     ReceiverStream::new(out_rx)
 }
 
-fn apply_tarpit_headers(
+pub(crate) fn apply_tarpit_headers(
     headers: &mut HeaderMap,
     content_type: &'static str,
     policy: &HaldirConfig,
@@ -251,7 +251,7 @@ fn apply_tarpit_headers(
     }
 }
 
-fn jittered_chunk_delay(base: Duration, session_id: &str, path: &str, chunk_idx: usize) -> Duration {
+pub(crate) fn jittered_chunk_delay(base: Duration, session_id: &str, path: &str, chunk_idx: usize) -> Duration {
     if base.is_zero() {
         return Duration::ZERO;
     }

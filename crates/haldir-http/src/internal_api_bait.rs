@@ -9,17 +9,17 @@ use axum::routing::{MethodRouter, get};
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryEngine, CanaryId, CanaryKind, CanaryTripRecord,
     ContainmentState, CoreEffect, DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_BEARER_SCOPE,
-    DEFAULT_HTTP_ROUTE_SCOPE, EnforcementAction, Observation, PassiveOnlySanitizer, normalize_path,
+    DEFAULT_HTTP_ROUTE_SCOPE, EnforcementAction, Observation, PassiveOnlySanitizer,
 };
 use serde_json::json;
 
-use crate::context::{resolve_fingerprint_hex, scan_headers_iter};
+use crate::context::scan_headers_iter;
 use crate::http_guards::drop_close_response;
 use crate::persist::{deterministic_canary_id, evaluate_and_apply, now_unix_ms, sha256_bytes};
 use crate::recon_bait::AWS_CANARY_NAME;
 use crate::standalone::guard_or_ctx;
 use crate::state::{HttpConfigSnapshot, HttpState, PeerInfo};
-use crate::tarpit_stream::serve_tarpit_node;
+use crate::tarpit_sink::serve_tarpit_sink_or_maze;
 
 pub(crate) const INTERNAL_API_USERS_PATH: &str = "/admin/api/users";
 pub(crate) const INTERNAL_API_CONFIG_PATH: &str = "/internal/config";
@@ -155,15 +155,7 @@ fn handle_internal_api_route(path: &'static str) -> MethodRouter<HttpState> {
                     match effect {
                         CoreEffect::DenyBlocked => return drop_close_response(),
                         CoreEffect::ServeTarpit => {
-                            let Ok(canonical) = normalize_path(path) else {
-                                return drop_close_response();
-                            };
-                            let sid = resolve_fingerprint_hex(&ctx, method.as_str(), &headers);
-                            let json_accept = headers
-                                .get("accept")
-                                .and_then(|v| v.to_str().ok())
-                                .is_some_and(|s| s.contains("application/json"));
-                            return serve_tarpit_node(&state, &sid, &canonical, json_accept);
+                            return serve_tarpit_sink_or_maze(&state, &ctx, &uri, &headers, &[], false);
                         }
                         _ => {}
                     }
