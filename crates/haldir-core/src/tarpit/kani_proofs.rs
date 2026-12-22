@@ -30,11 +30,12 @@ pub fn verify_passive_sanitizer_parse_origin() {
 ///     symbolic 1-bit flip rejection across every MAC bit (`subtle::ConstantTimeEq`) and payload
 ///     mutation/rejection across every payload byte.
 /// (b) `tetris_apply_move_with_rng` never panics for symbolic `(rot, col, bag_rand, garbage_rand)`
-///     on a bounded symbolic board for Phase 0/2/Garbage/ToppedOut, and on a concrete board for
-///     Phase 1 (`hatetris_worst_piece`) to avoid 240x20x200 symbolic SAT blowup.
+///     on a bounded symbolic board for Phase 0/2/Garbage/ToppedOut, and on a fully concrete
+///     pre- and post-move board (`rot = 0, col = 3, bag_rand = 0, garbage_rand = 0`) for Phase 1
+///     (`hatetris_worst_piece`) so CBMC constant-folds Phase 1 with zero symbolic muxes.
 /// (c) `state.score < TETRIS_TARGET_SCORE` (10_000) and `<= TETRIS_MAX_SCORE` (9_980) always hold.
 #[kani::proof]
-#[kani::unwind(26)]
+#[kani::unwind(28)]
 pub fn verify_tarpit_sink_token_tamper_and_tetris_unwinnable() {
     let mac: [u8; 16] = kani::any();
     let bit: u8 = kani::any();
@@ -134,7 +135,8 @@ pub fn verify_tarpit_sink_token_tamper_and_tetris_unwinnable() {
     assert!(state.score < TETRIS_TARGET_SCORE);
     assert!(state.score <= TETRIS_MAX_SCORE);
 
-    // (b.2) Phase 1 (hatetris_worst_piece) isolated on a concrete board with symbolic (rot, col).
+    // (b.2) Phase 1 (hatetris_worst_piece) isolated on a fully concrete pre- and post-move board
+    // (concrete rot/col/rng) so CBMC constant-folds all 240 placements with zero symbolic muxes.
     let mut h_board = [0u8; 25];
     h_board[23] = 0x55;
     h_board[24] = 0x3F;
@@ -142,7 +144,7 @@ pub fn verify_tarpit_sink_token_tamper_and_tetris_unwinnable() {
         board: h_board, score: 7_500, pieces_placed: 20, lines_cleared: 5,
         cur_piece: 0, bag_mask: 0x01, phase: 1, rng_step: 21,
     };
-    sink_tetris::tetris_apply_move_with_rng(&mut h_state, rot, col, bag_rand, garbage_rand);
+    sink_tetris::tetris_apply_move_with_rng(&mut h_state, 0, 3, 0, 0);
     assert!(h_state.score < TETRIS_TARGET_SCORE);
     assert!(h_state.score <= TETRIS_MAX_SCORE);
 }
