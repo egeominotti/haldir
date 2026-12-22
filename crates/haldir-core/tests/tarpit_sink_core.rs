@@ -8,8 +8,9 @@ use haldir_core::canonical::normalize_path;
 use haldir_core::policy::HaldirConfig;
 use haldir_core::tarpit::{
     CamouflageProfile, MazeTemplate, OverThinkPuzzle, PassiveOnlySanitizer, SinkActorId,
-    SinkPayload, SinkSubmission, StealthState, TarpitSinkMode, TetrisState, decode_sink_token,
-    derive_sink_actor_id, encode_sink_token, generate_overthink_puzzle, step_stealth_sink,
+    SinkPayload, SinkSubmission, StealthState, TETRIS_MAX_SCORE, TETRIS_TARGET_SCORE,
+    TarpitSinkMode, TetrisState, decode_sink_token, derive_sink_actor_id, encode_sink_token,
+    evaluate_tarpit_sink, generate_overthink_puzzle, step_stealth_sink, tetris_apply_move,
 };
 
 fn test_secret(seed: u8) -> [u8; 32] {
@@ -720,6 +721,512 @@ fn test_stealth_sink_sanitizes_hostile_attacker_fields() {
                     "forbidden substring {forbidden:?} leaked (json={accept_json}, stage={stage})"
                 );
             }
+        }
+    }
+}
+
+fn empty_board_with_four_ready_rows() -> [u8; 25] {
+    let mut rows = [0u16; 20];
+    // Leave column 0 empty on bottom 4 rows so a vertical I-piece at col 0 clears 4 lines.
+    let almost_full = 0x03FFu16 ^ 1u16;
+    for row in &mut rows[16..20] {
+        *row = almost_full;
+    }
+    pack_test_board(&rows)
+}
+
+fn pack_test_board(rows: &[u16; 20]) -> [u8; 25] {
+    let mut board = [0u8; 25];
+    for (r, &row) in rows.iter().enumerate() {
+        for c in 0..10usize {
+            if (row & (1u16 << c)) != 0 {
+                let bit = r * 10 + c;
+                board[bit / 8] |= 1u8 << (bit % 8);
+            }
+        }
+    }
+    board
+}
+
+fn unpack_test_board(board: &[u8; 25]) -> [u16; 20] {
+    let mut rows = [0u16; 20];
+    for (r, row) in rows.iter_mut().enumerate() {
+        for c in 0..10usize {
+            let bit = r * 10 + c;
+            if (board[bit / 8] & (1u8 << (bit % 8))) != 0 {
+                *row |= 1u16 << c;
+            }
+        }
+    }
+    rows
+}
+
+fn decode_tetris_from_json(
+    secret: &[u8; 32],
+    actor: SinkActorId,
+    json: &serde_json::Value,
+) -> TetrisState {
+    let tok = json["sync_token"].as_str().expect("sync_token present");
+    match decode_sink_token(secret, actor, tok).expect("valid tetris token") {
+        SinkPayload::Tetris(state) => state,
+        SinkPayload::Stealth(_) => panic!("expected tetris token"),
+    }
+}
+
+#[test]
+fn test_tetris_phases_hatetris_burgiel_and_unwinnable_ceiling() {
+    assert_eq!(TETRIS_TARGET_SCORE, 10_000);
+    assert_eq!(TETRIS_MAX_SCORE, 9_980);
+
+    let secret = test_secret(0x55);
+    let actor = derive_sink_actor_id(
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)),
+        Some("TetrisAgent/1.0"),
+        None,
+    );
+    let path = normalize_path("/challenge").expect("valid path");
+    let origin = "https://app.example";
+    let empty_sub = SinkSubmission::default();
+
+    // Phase 0: 7-bag fairness across 7 consecutive placements while score < 7,200.
+    let mut state = TetrisState {
+        board: [0u8; 25],
+        score: 0,
+        pieces_placed: 0,
+        lines_cleared: 0,
+        cur_piece: 0,
+        bag_mask: 1 << 0,
+        phase: 0,
+        rng_step: 1,
+    };
+    let mut seen_pieces = vec![state.cur_piece];
+    for i in 0..6 {
+        tetris_apply_move(&mut state, 0, (i % 7) as i8, &secret, actor);
+        assert_eq!(state.phase, 0);
+        seen_pieces.push(state.cur_piece);
+    }
+    seen_pieces.sort_unstable();
+    assert_eq!(seen_pieces, vec![0, 1, 2, 3, 4, 5, 6], "7-bag must deal all 7 pieces once");
+
+    // 4-line clear from 7,180 / 8,480 / 9,500 stays strictly < 10,000.
+    for (start_score, expected_after, expected_phase) in [
+        (7_180u16, 8_300u16, 1u8), // 7,180 + 20 + 1,100 = 8,300 -> Hatetris
+        (8_480u16, 9_600u16, 2u8), // 8,480 + 20 + 1,100 = 9,600 -> Burgiel + garbage
+        (9_500u16, TETRIS_MAX_SCORE, 2u8), // clamped strictly to 9,980 < 10,000
+    ] {
+        let mut s = TetrisState {
+            board: empty_board_with_four_ready_rows(),
+            score: start_score,
+            pieces_placed: 10,
+            lines_cleared: 4,
+            cur_piece: 0, // I-piece
+            bag_mask: 1,
+            phase: if start_score < 7_200 { 0 } else if start_score < 8_500 { 1 } else { 2 },
+            rng_step: 42,
+        };
+        tetris_apply_move(&mut s, 1, 0, &secret, actor); // vertical I at col 0 clears 4 lines
+        assert_eq!(s.score, expected_after);
+        assert!(s.score < TETRIS_TARGET_SCORE);
+        assert_eq!(s.phase, expected_phase);
+        if start_score == 7_180 {
+            // Empty board after 4-line clear: Hatetris depth-1 tie-break picks S (3) first.
+            let mut s_dup = TetrisState {
+                board: empty_board_with_four_ready_rows(),
+                score: start_score,
+                pieces_placed: 10,
+                lines_cleared: 4,
+                cur_piece: 0,
+                bag_mask: 1,
+                phase: 0,
+                rng_step: 99,
+            };
+            tetris_apply_move(&mut s_dup, 1, 0, &secret, actor);
+            assert_eq!(s.cur_piece, s_dup.cur_piece, "Hatetris must be deterministic");
+            assert_eq!(s.cur_piece, 3, "Hatetris empty-board tie-break must pick S (3)");
+        }
+        if start_score >= 8_480 {
+            // At score >= 9,300, a single-hole bottom garbage row must be pushed.
+            let rows = unpack_test_board(&s.board);
+            assert_eq!(rows[19].count_ones(), 9, "bottom row must be a 1-hole garbage row");
+        }
+    }
+
+    // Phase 2: strictly alternating S (3) / Z (4) for score >= 8,500 and garbage pressure >= 9,300.
+    let mut burgiel = TetrisState {
+        board: [0u8; 25],
+        score: 9_300,
+        pieces_placed: 40,
+        lines_cleared: 12,
+        cur_piece: 3, // S
+        bag_mask: 0,
+        phase: 2,
+        rng_step: 7,
+    };
+    let mut seq = Vec::new();
+    let mut topped_out = false;
+    for step in 0..25 {
+        seq.push(burgiel.cur_piece);
+        let before_bottom_filled = unpack_test_board(&burgiel.board)[19].count_ones();
+        tetris_apply_move(&mut burgiel, 0, (step % 7) as i8, &secret, actor);
+        assert!(burgiel.score <= TETRIS_MAX_SCORE);
+        assert!(burgiel.score < TETRIS_TARGET_SCORE);
+        if burgiel.phase == 3 {
+            topped_out = true;
+            break;
+        }
+        assert_eq!(burgiel.phase, 2);
+        let rows = unpack_test_board(&burgiel.board);
+        assert_eq!(
+            rows[19].count_ones(),
+            9,
+            "step {step} garbage row must have 9 filled cells (1 hole)"
+        );
+        if step == 0 {
+            assert!(before_bottom_filled == 0);
+        }
+    }
+    assert!(topped_out, "Level-10 garbage pressure must top out within 25 placements");
+    for pair in seq.windows(2) {
+        assert!(
+            matches!((pair[0], pair[1]), (3, 4) | (4, 3)),
+            "Phase 2 must strictly alternate S (3) and Z (4), got {seq:?}"
+        );
+    }
+
+    // ToppedOut renders encouraging game_over response with fresh token resetting score to 0.
+    let over_tok = encode_sink_token(&secret, actor, &SinkPayload::Tetris(burgiel));
+    let over_sub = SinkSubmission {
+        sync_token: Some(&over_tok),
+        ..empty_sub.clone()
+    };
+    let over_render = evaluate_tarpit_sink(
+        TarpitSinkMode::Tetris,
+        &secret,
+        actor,
+        &path,
+        origin,
+        MazeTemplate::Enterprise,
+        None,
+        true,
+        &over_sub,
+    )
+    .expect("tetris render");
+    assert_eq!(over_render.stage_label, "tetris_gameover");
+    assert!(!over_render.invalid_token);
+    let over_json: serde_json::Value =
+        serde_json::from_str(over_render.body.as_str()).expect("valid json");
+    assert_eq!(over_json["status"].as_str(), Some("game_over"));
+    let msg = over_json["message"].as_str().expect("message");
+    assert!(
+        msg.contains("short") && msg.contains("new attempt"),
+        "expected encouraging recovery message, got {msg:?}"
+    );
+    let fresh = decode_tetris_from_json(&secret, actor, &over_json);
+    assert_eq!(fresh.score, 0);
+    assert_eq!(fresh.phase, 0);
+    assert_eq!(fresh.board, [0u8; 25]);
+    assert_eq!(fresh.pieces_placed, 0);
+
+    // Arbitrary out-of-range rot/col never panics.
+    let mut edge = fresh;
+    for (rot, col) in [(0, i8::MIN), (255, i8::MAX), (3, -50), (1, 99)] {
+        tetris_apply_move(&mut edge, rot, col, &secret, actor);
+        assert!(edge.score < TETRIS_TARGET_SCORE);
+    }
+}
+
+#[test]
+fn test_tetris_html_and_json_pass_passive_sanitizer_under_12kib() {
+    let secret = test_secret(0x66);
+    let actor = derive_sink_actor_id(
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 19)),
+        Some("Playwright/1.51"),
+        None,
+    );
+    let path = normalize_path("/api/v2/challenge").expect("valid path");
+    let origin = "https://portal.example";
+
+    for (phase, score, expected_label) in [
+        (0u8, 120u16, "tetris_friendly"),
+        (1u8, 7_400u16, "tetris_hatetris"),
+        (2u8, 9_420u16, "tetris_lockout"),
+        (3u8, 9_420u16, "tetris_gameover"),
+    ] {
+        let state = TetrisState {
+            board: [0u8; 25],
+            score,
+            pieces_placed: 12,
+            lines_cleared: 3,
+            cur_piece: 3,
+            bag_mask: 0x0F,
+            phase,
+            rng_step: 5,
+        };
+        let tok = encode_sink_token(&secret, actor, &SinkPayload::Tetris(state));
+        let sub = SinkSubmission {
+            sync_token: Some(&tok),
+            ..SinkSubmission::default()
+        };
+
+        let html_render = evaluate_tarpit_sink(
+            TarpitSinkMode::Tetris,
+            &secret,
+            actor,
+            &path,
+            origin,
+            MazeTemplate::Enterprise,
+            None,
+            false,
+            &sub,
+        )
+        .expect("html render");
+        assert_eq!(html_render.stage_label, expected_label);
+        assert_eq!(html_render.content_type, "text/html; charset=utf-8");
+        let html = html_render.body.as_str();
+        assert!(
+            html.len() <= 12_288,
+            "Tetris HTML exceeded 12 KiB: {} bytes",
+            html.len()
+        );
+        assert!(html.contains("<canvas"), "missing <canvas> in {expected_label}");
+        assert!(
+            html.contains("<pre id=\"board\""),
+            "missing <pre id=\"board\"> in {expected_label}"
+        );
+        assert!(html.contains("<form"), "missing <form> in {expected_label}");
+        assert!(html.contains("sync_token"), "missing sync_token in {expected_label}");
+        assert!(html.contains("<button"), "missing controls in {expected_label}");
+        let html_lower = html.to_ascii_lowercase();
+        assert!(!html_lower.contains("http://"), "external http:// URL leaked");
+        assert!(!html_lower.contains("https://"), "external https:// URL leaked");
+        assert!(!html_lower.contains("eval("), "forbidden eval( leaked");
+        assert!(
+            PassiveOnlySanitizer::sanitize(html, origin).is_ok(),
+            "Tetris HTML failed PassiveOnlySanitizer for {expected_label}"
+        );
+
+        let json_render = evaluate_tarpit_sink(
+            TarpitSinkMode::Tetris,
+            &secret,
+            actor,
+            &path,
+            origin,
+            MazeTemplate::Enterprise,
+            None,
+            true,
+            &sub,
+        )
+        .expect("json render");
+        assert_eq!(json_render.stage_label, expected_label);
+        assert_eq!(json_render.content_type, "application/json");
+        let json_body = json_render.body.as_str();
+        assert!(json_body.len() <= 12_288);
+        assert!(!json_body.contains("http://") && !json_body.contains("https://"));
+        assert!(PassiveOnlySanitizer::sanitize(json_body, origin).is_ok());
+        let val: serde_json::Value = serde_json::from_str(json_body).expect("valid json");
+        assert_eq!(val["target_score"].as_u64(), Some(10_000));
+        assert_eq!(val["board_ascii"].as_array().map(Vec::len), Some(20));
+        assert_eq!(val["valid_cols"].as_array().map(Vec::len), Some(10));
+        assert!(val["submit_schema"]["sync_token"].is_string());
+    }
+}
+
+#[test]
+fn test_adaptive_mode_cryptographically_gates_tetris_at_step_8() {
+    let secret = test_secret(0x88);
+    let actor = derive_sink_actor_id(
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 12)),
+        Some("AdaptiveBot/2.0"),
+        None,
+    );
+    let path = normalize_path("/admin/session").expect("valid path");
+    let origin = "https://portal.example";
+
+    // Off mode returns None.
+    assert!(
+        evaluate_tarpit_sink(
+            TarpitSinkMode::Off,
+            &secret,
+            actor,
+            &path,
+            origin,
+            MazeTemplate::Admin,
+            None,
+            true,
+            &SinkSubmission::default(),
+        )
+        .is_none()
+    );
+
+    // No token + challenge_requested=true stays in stealth.
+    let no_tok = evaluate_tarpit_sink(
+        TarpitSinkMode::Adaptive,
+        &secret,
+        actor,
+        &path,
+        origin,
+        MazeTemplate::Admin,
+        None,
+        true,
+        &SinkSubmission {
+            challenge_requested: true,
+            ..SinkSubmission::default()
+        },
+    )
+    .expect("adaptive render");
+    assert_eq!(no_tok.stage_label, "camo_echo");
+    assert!(!no_tok.invalid_token);
+
+    // Tampered token + challenge_requested=true stays in stealth and flags invalid_token.
+    let bad_tok = evaluate_tarpit_sink(
+        TarpitSinkMode::Adaptive,
+        &secret,
+        actor,
+        &path,
+        origin,
+        MazeTemplate::Admin,
+        None,
+        true,
+        &SinkSubmission {
+            sync_token: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            challenge_requested: true,
+            ..SinkSubmission::default()
+        },
+    )
+    .expect("adaptive render");
+    assert_eq!(bad_tok.stage_label, "camo_echo");
+    assert!(bad_tok.invalid_token);
+
+    // Valid step=7 StealthState + challenge_requested=true stays in stealth.
+    let step7_tok = encode_sink_token(
+        &secret,
+        actor,
+        &SinkPayload::Stealth(StealthState {
+            step: 7,
+            stage: 3,
+            puzzle_seed: 1234,
+            epoch: 3,
+            last_input_hash: 0xAA,
+        }),
+    );
+    let r_step7 = evaluate_tarpit_sink(
+        TarpitSinkMode::Adaptive,
+        &secret,
+        actor,
+        &path,
+        origin,
+        MazeTemplate::Admin,
+        None,
+        true,
+        &SinkSubmission {
+            sync_token: Some(&step7_tok),
+            challenge_requested: true,
+            ..SinkSubmission::default()
+        },
+    )
+    .expect("adaptive render");
+    assert_eq!(r_step7.stage_label, "cheat_loop");
+    assert!(!r_step7.invalid_token);
+
+    // Valid step=8 StealthState + challenge_requested=true transitions cleanly to Tetris!
+    let step8_tok = encode_sink_token(
+        &secret,
+        actor,
+        &SinkPayload::Stealth(StealthState {
+            step: 8,
+            stage: 3,
+            puzzle_seed: 1234,
+            epoch: 3,
+            last_input_hash: 0xAA,
+        }),
+    );
+    let r_step8 = evaluate_tarpit_sink(
+        TarpitSinkMode::Adaptive,
+        &secret,
+        actor,
+        &path,
+        origin,
+        MazeTemplate::Admin,
+        None,
+        true,
+        &SinkSubmission {
+            sync_token: Some(&step8_tok),
+            challenge_requested: true,
+            ..SinkSubmission::default()
+        },
+    )
+    .expect("adaptive tetris render");
+    assert_eq!(r_step8.stage_label, "tetris_friendly");
+    assert!(!r_step8.invalid_token);
+    let j_start: serde_json::Value =
+        serde_json::from_str(r_step8.body.as_str()).expect("valid json");
+    let ts0 = decode_tetris_from_json(&secret, actor, &j_start);
+    assert_eq!(ts0.score, 0);
+    assert_eq!(ts0.pieces_placed, 0);
+
+    // Subsequent valid TetrisState continues Tetris without challenge_requested=true.
+    let tetris_tok = j_start["sync_token"].as_str().expect("sync_token");
+    let r_move = evaluate_tarpit_sink(
+        TarpitSinkMode::Adaptive,
+        &secret,
+        actor,
+        &path,
+        origin,
+        MazeTemplate::Admin,
+        None,
+        true,
+        &SinkSubmission {
+            sync_token: Some(tetris_tok),
+            rot: Some(0),
+            col: Some(2),
+            action: Some("drop"),
+            challenge_requested: false,
+            ..SinkSubmission::default()
+        },
+    )
+    .expect("adaptive tetris move render");
+    assert_eq!(r_move.stage_label, "tetris_friendly");
+    let j_move: serde_json::Value =
+        serde_json::from_str(r_move.body.as_str()).expect("valid json");
+    let ts1 = decode_tetris_from_json(&secret, actor, &j_move);
+    assert_eq!(ts1.pieces_placed, 1);
+    assert!(ts1.score >= 20);
+}
+
+proptest! {
+    #[test]
+    fn prop_tetris_apply_move_panic_free_and_unwinnable(
+        secret in any::<[u8; 32]>(),
+        actor_bytes in any::<[u8; 8]>(),
+        board in any::<[u8; 25]>(),
+        score in 0u16..=u16::MAX,
+        pieces_placed in any::<u16>(),
+        lines_cleared in any::<u16>(),
+        cur_piece in any::<u8>(),
+        bag_mask in any::<u8>(),
+        phase in any::<u8>(),
+        rng_step in any::<u16>(),
+        rot in any::<u8>(),
+        col in any::<i8>(),
+    ) {
+        let mut state = TetrisState {
+            board,
+            score,
+            pieces_placed,
+            lines_cleared,
+            cur_piece,
+            bag_mask,
+            phase,
+            rng_step,
+        };
+        let was_over = state.phase == 3;
+        tetris_apply_move(&mut state, rot, col, &secret, SinkActorId(actor_bytes));
+        if !was_over {
+            prop_assert!(state.score <= TETRIS_MAX_SCORE);
+            prop_assert!(state.score < TETRIS_TARGET_SCORE);
+            prop_assert!(state.cur_piece <= 6);
+            prop_assert!(state.bag_mask <= 0x7F);
+            prop_assert!(state.phase <= 3);
         }
     }
 }

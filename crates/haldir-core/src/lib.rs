@@ -78,9 +78,10 @@ pub use sentinel::{
 pub use tarpit::{
     CamouflageProfile, CognitiveTarpit, MazeTemplate, OverThinkPuzzle, PassiveDirectiveKind,
     PassiveOnlySanitizer, SafeDeceptionPayload, SanitizerViolation, SinkActorId, SinkPayload,
-    SinkRender, SinkSubmission, StealthState, TarpitResponse, TarpitSinkMode, TetrisState,
-    decode_sink_token, derive_sink_actor_id, encode_sink_token, generate_overthink_puzzle,
-    step_stealth_sink,
+    SinkRender, SinkSubmission, StealthState, TETRIS_MAX_SCORE, TETRIS_TARGET_SCORE,
+    TarpitResponse, TarpitSinkMode, TetrisState, decode_sink_token, derive_sink_actor_id,
+    encode_sink_token, evaluate_tarpit_sink, generate_overthink_puzzle, step_stealth_sink,
+    tetris_apply_move,
 };
 pub use vfs::{
     BuiltinResult, MAX_CHAIN_SEGMENTS, MAX_SHELL_OUTPUT_BYTES, MAX_VFS_FILE_BYTES, MAX_VFS_INODES,

@@ -11,6 +11,9 @@ mod sink_overthink;
 mod sink_overthink_puzzle;
 mod sink_overthink_render;
 mod sink_state;
+mod sink_tetris;
+mod sink_tetris_pieces;
+mod sink_tetris_render;
 mod templates;
 mod url_scan;
 mod urls;
@@ -26,4 +29,6 @@ pub use sink_state::{
     SinkActorId, SinkPayload, StealthState, TarpitSinkMode, TetrisState, decode_sink_token,
     derive_sink_actor_id, encode_sink_token,
 };
+pub use sink_tetris::{TETRIS_MAX_SCORE, TETRIS_TARGET_SCORE, tetris_apply_move};
+pub use sink_tetris_render::evaluate_tarpit_sink;
 pub use templates::MazeTemplate;
