@@ -111,40 +111,47 @@ pub fn derive_sink_actor_id(ip: IpAddr, user_agent: Option<&str>, trusted_ja4: O
     SinkActorId(out)
 }
 
+pub(super) fn pack_stealth_wire(state: &StealthState, mac: [u8; MAC_LEN]) -> [u8; STEALTH_WIRE_LEN] {
+    let mut wire = [0u8; STEALTH_WIRE_LEN];
+    wire[0] = TOKEN_VERSION;
+    wire[1] = KIND_STEALTH;
+    wire[2..4].copy_from_slice(&state.step.to_le_bytes());
+    wire[4] = state.stage;
+    wire[5..13].copy_from_slice(&state.puzzle_seed.to_le_bytes());
+    wire[13..15].copy_from_slice(&state.epoch.to_le_bytes());
+    wire[15..23].copy_from_slice(&state.last_input_hash.to_le_bytes());
+    wire[STEALTH_RAW_LEN..STEALTH_WIRE_LEN].copy_from_slice(&mac);
+    wire
+}
+
+pub(super) fn pack_tetris_wire(state: &TetrisState, mac: [u8; MAC_LEN]) -> [u8; TETRIS_WIRE_LEN] {
+    let mut wire = [0u8; TETRIS_WIRE_LEN];
+    let score_phase = (state.score.min(TETRIS_TARGET_SCORE) & SCORE_MASK_14) | (u16::from(state.phase & 0x03) << 14);
+    let piece_bag = u16::from(state.cur_piece.min(MAX_TETRIS_PIECE + 1)) | (u16::from(state.bag_mask) << 4);
+    wire[0] = TETRIS_HEADER_BYTE;
+    wire[1..26].copy_from_slice(&state.board);
+    wire[26..28].copy_from_slice(&score_phase.to_le_bytes());
+    wire[28..30].copy_from_slice(&state.pieces_placed.to_le_bytes());
+    wire[30..32].copy_from_slice(&state.lines_cleared.to_le_bytes());
+    wire[32..34].copy_from_slice(&piece_bag.to_le_bytes());
+    wire[34..36].copy_from_slice(&state.rng_step.to_le_bytes());
+    wire[TETRIS_RAW_LEN..TETRIS_WIRE_LEN].copy_from_slice(&mac);
+    wire
+}
+
 /// Encodes and authenticates `payload` into a URL-safe unpadded base64 `SinkToken`.
 /// - `Stealth`: 24 B payload + 16 B MAC = 40 B (54 base64url chars).
 /// - `Tetris`: 36 B packed payload + 16 B MAC = 52 B (70 base64url chars).
 pub fn encode_sink_token(node_secret: &[u8; 32], actor: SinkActorId, payload: &SinkPayload) -> String {
     match payload {
         SinkPayload::Stealth(state) => {
-            let mut wire = [0u8; STEALTH_WIRE_LEN];
-            wire[0] = TOKEN_VERSION;
-            wire[1] = KIND_STEALTH;
-            wire[2..4].copy_from_slice(&state.step.to_le_bytes());
-            wire[4] = state.stage;
-            wire[5..13].copy_from_slice(&state.puzzle_seed.to_le_bytes());
-            wire[13..15].copy_from_slice(&state.epoch.to_le_bytes());
-            wire[15..23].copy_from_slice(&state.last_input_hash.to_le_bytes());
-            wire[23] = 0;
+            let mut wire = pack_stealth_wire(state, [0u8; MAC_LEN]);
             let mac = compute_sink_mac(node_secret, TOKEN_VERSION, KIND_STEALTH, actor, &wire[..STEALTH_RAW_LEN]);
             wire[STEALTH_RAW_LEN..STEALTH_WIRE_LEN].copy_from_slice(&mac);
             URL_SAFE_NO_PAD.encode(wire)
         }
         SinkPayload::Tetris(state) => {
-            // Packed 36-byte raw layout:
-            // [0]=(version<<4)|kind [1..26]=board [26..28]=score(14b)|phase(2b)
-            // [28..30]=pieces [30..32]=lines [32..34]=piece(4b)|bag(8b)|0(4b) [34..36]=rng_step
-            let mut wire = [0u8; TETRIS_WIRE_LEN];
-            let score_clamped = state.score.min(TETRIS_TARGET_SCORE);
-            let score_phase = (score_clamped & SCORE_MASK_14) | (u16::from(state.phase & 0x03) << 14);
-            let piece_bag = u16::from(state.cur_piece.min(MAX_TETRIS_PIECE + 1)) | (u16::from(state.bag_mask) << 4);
-            wire[0] = TETRIS_HEADER_BYTE;
-            wire[1..26].copy_from_slice(&state.board);
-            wire[26..28].copy_from_slice(&score_phase.to_le_bytes());
-            wire[28..30].copy_from_slice(&state.pieces_placed.to_le_bytes());
-            wire[30..32].copy_from_slice(&state.lines_cleared.to_le_bytes());
-            wire[32..34].copy_from_slice(&piece_bag.to_le_bytes());
-            wire[34..36].copy_from_slice(&state.rng_step.to_le_bytes());
+            let mut wire = pack_tetris_wire(state, [0u8; MAC_LEN]);
             let mac = compute_sink_mac(node_secret, TOKEN_VERSION, KIND_TETRIS, actor, &wire[..TETRIS_RAW_LEN]);
             wire[TETRIS_RAW_LEN..TETRIS_WIRE_LEN].copy_from_slice(&mac);
             URL_SAFE_NO_PAD.encode(wire)
@@ -172,64 +179,53 @@ pub fn decode_sink_token(node_secret: &[u8; 32], actor: SinkActorId, raw: &str) 
     }
 }
 
-fn decode_stealth_wire(node_secret: &[u8; 32], actor: SinkActorId, wire: &[u8]) -> Option<SinkPayload> {
+pub(super) fn unpack_stealth_wire_checked(wire: &[u8], expected_mac: &[u8; MAC_LEN]) -> Option<SinkPayload> {
     let raw = wire.get(..STEALTH_RAW_LEN)?;
     let provided_mac = wire.get(STEALTH_RAW_LEN..STEALTH_WIRE_LEN)?;
-    if *raw.first()? != TOKEN_VERSION || *raw.get(1)? != KIND_STEALTH {
-        return None;
-    }
-    let expected_mac = compute_sink_mac(node_secret, TOKEN_VERSION, KIND_STEALTH, actor, raw);
-    if !bool::from(provided_mac.ct_eq(&expected_mac)) {
+    if *raw.first()? != TOKEN_VERSION || *raw.get(1)? != KIND_STEALTH || !bool::from(provided_mac.ct_eq(expected_mac)) {
         return None;
     }
     let stage = *raw.get(4)?;
-    if stage > MAX_STEALTH_STAGE || *raw.get(23)? != 0 {
-        return None;
-    }
+    if stage > MAX_STEALTH_STAGE || *raw.get(23)? != 0 { return None; }
     Some(SinkPayload::Stealth(StealthState {
-        step: read_u16_le(raw, 2)?,
-        stage,
-        puzzle_seed: read_u64_le(raw, 5)?,
-        epoch: read_u16_le(raw, 13)?,
-        last_input_hash: read_u64_le(raw, 15)?,
+        step: read_u16_le(raw, 2)?, stage, puzzle_seed: read_u64_le(raw, 5)?,
+        epoch: read_u16_le(raw, 13)?, last_input_hash: read_u64_le(raw, 15)?,
     }))
 }
 
-fn decode_tetris_wire(node_secret: &[u8; 32], actor: SinkActorId, wire: &[u8]) -> Option<SinkPayload> {
+pub(super) fn unpack_tetris_wire_checked(wire: &[u8], expected_mac: &[u8; MAC_LEN]) -> Option<SinkPayload> {
     let raw = wire.get(..TETRIS_RAW_LEN)?;
     let provided_mac = wire.get(TETRIS_RAW_LEN..TETRIS_WIRE_LEN)?;
-    if *raw.first()? != TETRIS_HEADER_BYTE {
-        return None;
-    }
-    let expected_mac = compute_sink_mac(node_secret, TOKEN_VERSION, KIND_TETRIS, actor, raw);
-    if !bool::from(provided_mac.ct_eq(&expected_mac)) {
+    if *raw.first()? != TETRIS_HEADER_BYTE || !bool::from(provided_mac.ct_eq(expected_mac)) {
         return None;
     }
     let score_phase = read_u16_le(raw, 26)?;
-    let score = score_phase & SCORE_MASK_14;
-    let phase = (score_phase >> 14) as u8;
+    let (score, phase) = (score_phase & SCORE_MASK_14, (score_phase >> 14) as u8);
     let piece_bag = read_u16_le(raw, 32)?;
-    let cur_piece = (piece_bag & PIECE_MASK_4) as u8;
-    let bag_mask = ((piece_bag >> 4) & BAG_MASK_8) as u8;
-    if score >= TETRIS_TARGET_SCORE
-        || cur_piece > MAX_TETRIS_PIECE
-        || bag_mask > MAX_TETRIS_BAG_MASK
-        || (piece_bag & PIECE_BAG_RESERVED_MASK) != 0
-    {
+    let (cur_piece, bag_mask) = ((piece_bag & PIECE_MASK_4) as u8, ((piece_bag >> 4) & BAG_MASK_8) as u8);
+    if score >= TETRIS_TARGET_SCORE || cur_piece > MAX_TETRIS_PIECE || bag_mask > MAX_TETRIS_BAG_MASK || (piece_bag & PIECE_BAG_RESERVED_MASK) != 0 {
         return None;
     }
     let mut board = [0u8; 25];
     board.copy_from_slice(raw.get(1..26)?);
     Some(SinkPayload::Tetris(TetrisState {
-        board,
-        score,
-        pieces_placed: read_u16_le(raw, 28)?,
-        lines_cleared: read_u16_le(raw, 30)?,
-        cur_piece,
-        bag_mask,
-        phase,
-        rng_step: read_u16_le(raw, 34)?,
+        board, score, pieces_placed: read_u16_le(raw, 28)?, lines_cleared: read_u16_le(raw, 30)?,
+        cur_piece, bag_mask, phase, rng_step: read_u16_le(raw, 34)?,
     }))
+}
+
+fn decode_stealth_wire(node_secret: &[u8; 32], actor: SinkActorId, wire: &[u8]) -> Option<SinkPayload> {
+    let raw = wire.get(..STEALTH_RAW_LEN)?;
+    if *raw.first()? != TOKEN_VERSION || *raw.get(1)? != KIND_STEALTH { return None; }
+    let expected_mac = compute_sink_mac(node_secret, TOKEN_VERSION, KIND_STEALTH, actor, raw);
+    unpack_stealth_wire_checked(wire, &expected_mac)
+}
+
+fn decode_tetris_wire(node_secret: &[u8; 32], actor: SinkActorId, wire: &[u8]) -> Option<SinkPayload> {
+    let raw = wire.get(..TETRIS_RAW_LEN)?;
+    if *raw.first()? != TETRIS_HEADER_BYTE { return None; }
+    let expected_mac = compute_sink_mac(node_secret, TOKEN_VERSION, KIND_TETRIS, actor, raw);
+    unpack_tetris_wire_checked(wire, &expected_mac)
 }
 
 fn compute_sink_mac(

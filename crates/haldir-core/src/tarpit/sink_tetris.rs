@@ -54,6 +54,32 @@ pub fn tetris_apply_move(
     node_secret: &[u8; 32],
     actor: SinkActorId,
 ) {
+    if state.phase >= PHASE_TOPPED_OUT {
+        normalize_state_bounds(state, TETRIS_MAX_SCORE);
+        return;
+    }
+    let next_pieces = state.pieces_placed.saturating_add(1);
+    let bag_rand = if state.score < HATETRIS_THRESHOLD {
+        rng_byte(node_secret, actor, b"b", state.rng_step, next_pieces)
+    } else {
+        0
+    };
+    let garbage_rand = if state.score.saturating_add(PLACE_BONUS + 1_100) >= GARBAGE_THRESHOLD {
+        rng_byte(node_secret, actor, b"g", state.rng_step, next_pieces)
+    } else {
+        0
+    };
+    tetris_apply_move_with_rng(state, rot, col, bag_rand, garbage_rand);
+}
+
+/// Pure Sans-IO, hash-free core of [`tetris_apply_move`] taking pre-sampled RNG bytes.
+pub(super) fn tetris_apply_move_with_rng(
+    state: &mut TetrisState,
+    rot: u8,
+    col: i8,
+    bag_rand: u8,
+    garbage_rand: u8,
+) {
     normalize_state_bounds(state, TETRIS_MAX_SCORE);
     if state.phase == PHASE_TOPPED_OUT {
         return;
@@ -79,25 +105,14 @@ pub fn tetris_apply_move(
     state.score = state.score.saturating_add(delta).min(TETRIS_MAX_SCORE);
 
     let topped_out = if state.score >= GARBAGE_THRESHOLD {
-        let hole = usize::from(
-            rng_byte(node_secret, actor, b"g", state.rng_step, state.pieces_placed)
-                % (BOARD_COLS as u8),
-        );
+        let hole = usize::from(garbage_rand % (BOARD_COLS as u8));
         push_garbage_row(&mut rows, hole)
     } else {
         false
     };
 
-    let (next_piece, next_bag, next_phase) = select_next_piece(
-        &rows,
-        state.score,
-        cur_piece,
-        state.bag_mask,
-        state.rng_step,
-        state.pieces_placed,
-        node_secret,
-        actor,
-    );
+    let (next_piece, next_bag, next_phase) =
+        select_next_piece(&rows, state.score, cur_piece, state.bag_mask, bag_rand);
     state.cur_piece = next_piece;
     state.bag_mask = next_bag;
     state.phase = if topped_out || !has_any_placement(&rows, next_piece) {
@@ -109,20 +124,16 @@ pub fn tetris_apply_move(
     state.board = pack_board(&rows);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn select_next_piece(
     rows: &[u16; BOARD_ROWS],
     score: u16,
     prev_piece: u8,
     bag_mask: u8,
-    rng_step: u16,
-    pieces_placed: u16,
-    node_secret: &[u8; 32],
-    actor: SinkActorId,
+    bag_rand: u8,
 ) -> (u8, u8, u8) {
     if score < HATETRIS_THRESHOLD {
         let active_bag = if bag_mask == BAG_FULL_MASK { 0 } else { bag_mask };
-        let piece = pick_7bag_piece(active_bag, rng_step, pieces_placed, node_secret, actor);
+        let piece = pick_7bag_piece(active_bag, bag_rand);
         (piece, active_bag | (1u8 << piece), PHASE_FRIENDLY)
     } else if score < BURGIEL_THRESHOLD {
         (hatetris_worst_piece(rows), bag_mask, PHASE_HATETRIS)
@@ -132,19 +143,13 @@ fn select_next_piece(
     }
 }
 
-fn pick_7bag_piece(
-    active_bag: u8,
-    rng_step: u16,
-    pieces_placed: u16,
-    node_secret: &[u8; 32],
-    actor: SinkActorId,
-) -> u8 {
+fn pick_7bag_piece(active_bag: u8, bag_rand: u8) -> u8 {
     let available = (!active_bag) & BAG_FULL_MASK;
     let count = available.count_ones();
     if count == 0 {
         return 0;
     }
-    let pick_idx = u32::from(rng_byte(node_secret, actor, b"b", rng_step, pieces_placed)) % count;
+    let pick_idx = u32::from(bag_rand) % count;
     let mut seen = 0u32;
     for p in 0u8..(PIECE_COUNT as u8) {
         if (available & (1u8 << p)) != 0 {
