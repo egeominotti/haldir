@@ -57,6 +57,24 @@ sqlite_path = "{d}/data/haldir.db"
                 ], check=False)
                 assert cp_ssh.returncode != 0, "bogus SSH user should be rejected"
 
+                # Valid SSH credential login + real Ubuntu 24.04 VFS shell command & pipe execution!
+                askpass = d / "askpass.sh"
+                askpass.write_text("#!/bin/sh\necho 'HaldirE2ePass99!'\n")
+                os.chmod(askpass, 0o700)
+                cp_vfs = run_cmd(
+                    [
+                        "ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                        "-o", "PreferredAuthentications=password", "-o", "PubkeyAuthentication=no",
+                        "-o", "ConnectTimeout=5", "-p", "12222", "deploy@127.0.0.1",
+                        "uname -a; cat /etc/passwd | head -n 2",
+                    ],
+                    env={"SSH_ASKPASS": str(askpass), "SSH_ASKPASS_REQUIRE": "force", "DISPLAY": ":0"},
+                    timeout=12.0,
+                )
+                assert "Linux" in cp_vfs.stdout and "root:x:0:0:" in cp_vfs.stdout, (
+                    f"SSH Ubuntu VFS pipeline failed: out={cp_vfs.stdout!r} err={cp_vfs.stderr!r}"
+                )
+
                 # 2. Redis RESP decoy
                 with socket.create_connection(("127.0.0.1", 16379), timeout=4.0) as s:
                     s.settimeout(4.0)

@@ -51,18 +51,38 @@ def run_d01_cli_and_profiles(runner: SuiteRunner) -> None:
             return "5/5 profiles valid, 0600 keys enforced, invalid config & inline startup failed closed"
 
     def test_update_check_dry_run_and_emit_bait() -> str:
-        cp = run_cmd([HALDIR_BIN, "update", "--check", "--json"])
-        j = json.loads(cp.stdout)
-        assert j["action"] == "check" and "current_version" in j
-        with tempfile.TemporaryDirectory() as td:
-            cfg = Path(td) / "h.toml"
-            run_cmd([HALDIR_BIN, "init", "--output", str(cfg), "--data-dir", str(Path(td) / "d")])
-            wp = run_cmd([HALDIR_BIN, "emit-wp-plugin", "--config", str(cfg)]).stdout
-            assert "haldir-canary-comment" in wp or "send_headers" in wp
-            for fmt in ("html", "nginx", "caddy", "express", "fastapi"):
-                out = run_cmd([HALDIR_BIN, "emit-bait", "--format", fmt, "--config", str(cfg)]).stdout
-                assert len(out) > 40, f"empty bait for {fmt}"
-        return f"update --check ok (ver={j['current_version']}), emit-wp-plugin + 5 bait formats verified"
+        class _RelServer(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_GET(self):
+                if self.path == "/releases/latest":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/releases/tag/v9.9.9")
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+
+        rel_srv, rel_port = start_threaded_http_server(_RelServer)
+        try:
+            cp = run_cmd([HALDIR_BIN, "update", "--check", "--base-url", f"http://127.0.0.1:{rel_port}", "--json"])
+            j = json.loads(cp.stdout)
+            assert j["action"] == "check" and "current_version" in j and j["target_version"] == "v9.9.9"
+            with tempfile.TemporaryDirectory() as td:
+                cfg = Path(td) / "h.toml"
+                run_cmd([HALDIR_BIN, "init", "--output", str(cfg), "--data-dir", str(Path(td) / "d")])
+                wp = run_cmd([HALDIR_BIN, "emit-wp-plugin", "--config", str(cfg)]).stdout
+                assert "haldir-canary-comment" in wp or "send_headers" in wp
+                all_fmts = (
+                    "html", "nginx", "caddy", "wordpress", "laravel", "express",
+                    "nextjs", "fastapi", "django", "go", "spring", "aspnet", "rails",
+                )
+                for fmt in all_fmts:
+                    out = run_cmd([HALDIR_BIN, "emit-bait", "--format", fmt, "--config", str(cfg)]).stdout
+                    assert len(out) > 40, f"empty bait for {fmt}"
+            return f"update --check ok (ver={j['current_version']}->v9.9.9), emit-wp-plugin + 13/13 bait formats verified"
+        finally:
+            rel_srv.shutdown()
 
     runner.case("D01", "CLI init profiles (5), 0600 key hygiene & fail-closed config", test_init_profiles_and_validation)
     runner.case("D01", "haldir update --check & emit-wp-plugin / emit-bait snippets", test_update_check_dry_run_and_emit_bait)
@@ -311,11 +331,20 @@ enabled = false
 [storage]
 sqlite_path = "{d}/data/haldir.db"
 """)
-                # Canary generate, list, revoke, plant lifecycle
+                # Canary generate (all 7 kinds), list, revoke, plant lifecycle
                 gen = json.loads(run_cmd([HALDIR_BIN, "canary", "generate", "--kind", "api-key", "--config", str(cfg)]).stdout)
                 cid, token = gen["id_hex"], gen["token"]
+                for extra_kind in ("route", "aws-key", "bearer", "mcp-tool", "semantic"):
+                    eg = json.loads(run_cmd([HALDIR_BIN, "canary", "generate", "--kind", extra_kind, "--config", str(cfg)]).stdout)
+                    assert eg["id_hex"] and eg["token"]
+                sg = json.loads(run_cmd([
+                    HALDIR_BIN, "canary", "generate", "--kind", "ssh-pubkey",
+                    "--pubkey", "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
+                    "--config", str(cfg),
+                ]).stdout)
+                assert sg["id_hex"]
                 listed = json.loads(run_cmd([HALDIR_BIN, "canary", "list", "--config", str(cfg), "--json"]).stdout)
-                assert any(c["id_hex"] == cid and c["status"] == "active" for c in listed)
+                assert any(c["id_hex"] == cid and c["status"] == "active" for c in listed) and len(listed) >= 7
                 plant_dir = d / "planted"
                 planted = json.loads(run_cmd([
                     HALDIR_BIN, "canary", "plant", "--config", str(cfg), "--dir", str(plant_dir),
@@ -415,7 +444,20 @@ sqlite_path = "{d}/data/haldir.db"
                 akia = m_akia.group(0).decode()
                 assert daemon.metric_sum("haldir_internal_api_decoys_total") >= 1
 
-                # 4. Cross-IP stolen AKIA replay trips Haldir into Cognitive Tarpit (zero outbound URLs!)
+                # 4. OpenAPI, GraphQL introspection & SourceMap v3 decoys
+                st_oa, _, b_oa = http_req("http://127.0.0.1:18400/openapi.json", headers={"X-Forwarded-For": "198.51.100.44"})
+                assert st_oa == 200 and b"openapi" in b_oa
+                st_gql, _, b_gql = http_req(
+                    "http://127.0.0.1:18400/graphql",
+                    method="POST",
+                    headers={"Content-Type": "application/json", "X-Forwarded-For": "198.51.100.44"},
+                    body=b'{"query":"{ __schema { types { name } } }"}',
+                )
+                assert st_gql == 200 and b"__schema" in b_gql
+                st_sm, _, b_sm = http_req("http://127.0.0.1:18400/assets/app.js.map", headers={"X-Forwarded-For": "198.51.100.44"})
+                assert st_sm == 200 and b'"version"' in b_sm
+
+                # 5. Cross-IP stolen AKIA replay trips Haldir into Cognitive Tarpit (zero outbound URLs!)
                 st_r, _, body_r = http_req(
                     "http://127.0.0.1:18400/",
                     headers={"X-Forwarded-For": "198.51.100.43", "Authorization": f"AWS4-HMAC-SHA256 Credential={akia}/20261221/us-east-1/s3/aws4_request"},

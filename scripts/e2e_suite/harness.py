@@ -20,7 +20,18 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-HALDIR_BIN = "/usr/local/bin/haldir"
+HALDIR_BIN = os.environ.get("HALDIR_E2E_HALDIR_BIN", "/usr/local/bin/haldir")
+SENTINEL_BIN = os.environ.get("HALDIR_E2E_SENTINEL_BIN", "/usr/local/bin/haldir-sentinel")
+TRAIN_BIN = os.environ.get("HALDIR_E2E_TRAIN_BIN", "/usr/local/bin/haldir-sentinel-train")
+
+
+def wait_until(pred: Callable[[], bool], timeout: float = 10.0, interval: float = 0.1) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(interval)
+    return pred()
 
 
 @dataclass
@@ -203,6 +214,96 @@ class HaldirDaemon:
             self._log_fp = None
 
     def __enter__(self) -> "HaldirDaemon":
+        self.start()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.stop()
+
+
+class SentinelDaemon:
+    """Manages a real `haldir-sentinel` micro-sidecar process with UDS readiness and clean shutdown."""
+
+    def __init__(
+        self,
+        sock_path: Path,
+        model_path: Path,
+        pk_path: Path,
+        secret_file: Path,
+        *,
+        allow_uid: int | None = None,
+        allow_gid: int | None = None,
+        workers: int = 1,
+        no_sandbox: bool = False,
+        log_path: Path | None = None,
+    ) -> None:
+        self.sock_path = sock_path
+        self.model_path = model_path
+        self.pk_path = pk_path
+        self.secret_file = secret_file
+        self.allow_uid = allow_uid
+        self.allow_gid = allow_gid
+        self.workers = workers
+        self.no_sandbox = no_sandbox
+        self.log_path = log_path or sock_path.with_suffix(".log")
+        self.proc: subprocess.Popen[bytes] | None = None
+        self._log_fp: Any = None
+
+    def start(self, wait_secs: float = 10.0) -> None:
+        args = [
+            SENTINEL_BIN,
+            "--socket", str(self.sock_path),
+            "--model", str(self.model_path),
+            "--model-pk", str(self.pk_path),
+            "--secret-file", str(self.secret_file),
+            "--workers", str(self.workers),
+        ]
+        if self.allow_uid is not None:
+            args += ["--allow-uid", str(self.allow_uid)]
+        if self.allow_gid is not None:
+            args += ["--allow-gid", str(self.allow_gid)]
+        if self.no_sandbox:
+            args.append("--no-sandbox")
+        self._log_fp = open(self.log_path, "ab")
+        self.proc = subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=self._log_fp,
+            stderr=subprocess.STDOUT,
+        )
+        deadline = time.monotonic() + wait_secs
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                log_tail = self.log_path.read_text(errors="replace")[-800:]
+                raise RuntimeError(f"haldir-sentinel exited early ({self.proc.returncode}):\n{log_tail}")
+            if self.sock_path.exists():
+                return
+            time.sleep(0.05)
+        raise RuntimeError(f"haldir-sentinel socket {self.sock_path} not ready within {wait_secs}s")
+
+    @property
+    def pid(self) -> int:
+        assert self.proc is not None
+        return self.proc.pid
+
+    def rss_kib(self) -> int:
+        txt = Path(f"/proc/{self.pid}/status").read_text()
+        m = re.search(r"VmRSS:\s+(\d+)\s+kB", txt)
+        return int(m.group(1)) if m else 0
+
+    def stop(self, sig: int = signal.SIGTERM) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.send_signal(sig)
+            try:
+                self.proc.wait(timeout=6.0)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=3.0)
+        if self._log_fp is not None:
+            self._log_fp.close()
+            self._log_fp = None
+
+    def __enter__(self) -> "SentinelDaemon":
         self.start()
         return self
 

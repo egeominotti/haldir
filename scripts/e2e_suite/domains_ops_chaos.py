@@ -79,6 +79,8 @@ exploit_traps = true
 enabled = false
 [storage]
 sqlite_path = "{d}/data/haldir.db"
+[observability]
+audit_jsonl_path = "{d}/data/haldir-audit.jsonl"
 [enforce]
 webhook_url = "http://127.0.0.1:{cap_port}/webhook"
 webhook_secret_env = "HALDIR_E2E_WEBHOOK_SECRET"
@@ -135,7 +137,17 @@ alert_format = "ocsf"
                     assert "Haldir" in rep_md
                     top_out = run_cmd([HALDIR_BIN, "top", "--config", str(cfg), "--once"]).stdout
                     assert "DECISIONS" in top_out and "dlp=" in top_out
-                    return f"SIGHUP live TLS cert rotated (same PID {orig_pid}), HMAC+ML-DSA-65 webhook ok, OCSF alert + report + top --once ok"
+
+                    # Verify flat SIEM NDJSON RotatingAuditWriter (mode 0600, valid JSON, zero duplicate "target" key)
+                    audit_file = d / "data" / "haldir-audit.jsonl"
+                    assert audit_file.is_file(), "SIEM NDJSON audit log file not created!"
+                    assert (os.stat(audit_file).st_mode & 0o777) == 0o600, "audit log mode != 0600"
+                    audit_lines = [ln for ln in audit_file.read_text().splitlines() if ln.strip()]
+                    assert len(audit_lines) >= 1, "audit log empty!"
+                    for ln in audit_lines[:20]:
+                        assert ln.count('"target":') <= 1, f"duplicate SIEM target key: {ln[:160]}"
+                        json.loads(ln)
+                    return f"SIGHUP live TLS cert rotated (PID {orig_pid}), HMAC+ML-DSA-65 webhook, OCSF alert, SIEM NDJSON 0600, report & top ok"
         finally:
             cap_srv.shutdown()
 

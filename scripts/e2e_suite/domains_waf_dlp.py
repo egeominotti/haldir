@@ -145,7 +145,28 @@ rate_limit_rpm = 40
                             blocked_spoof = True
                             break
                     assert blocked_spoof, "PHP PATH_INFO spoof /wp-login.php/fake.css bypassed rate guard!"
-                    return f"7/7 WAF classes + 5 WP/env recon traps blocked, 150/150 static assets 0% FP, PATH_INFO spoof caught (waf_total={int(daemon.metric_sum('haldir_waf_detections_total'))})"
+
+                    # 5. v0.3.5 FP Regression Gate: /xmlrpc.php?rsd & /wp-content/plugins/jetpack/readme.txt MUST PASS 200 OK!
+                    for fp_path in ("/xmlrpc.php?rsd", "/wp-content/plugins/jetpack/readme.txt"):
+                        st_fp, _, b_fp = http_req(
+                            f"http://127.0.0.1:18500{fp_path}",
+                            headers={"X-Forwarded-For": "198.51.100.95", "User-Agent": "Jetpack by WordPress.com"},
+                        )
+                        assert st_fp == 200 and b"DM Luxury Shop" in b_fp, f"v0.3.5 FP regression on {fp_path}: HTTP {st_fp}"
+
+                    # 6. ScriptProbeGuard: 8 distinct random .php probes trip ScriptProbeFlood!
+                    probe_ip = "198.51.100.96"
+                    probe_tripped = False
+                    for i in range(10):
+                        st_p, _, _ = http_req(
+                            f"http://127.0.0.1:18500/rand-probe-{i}.php",
+                            headers={"X-Forwarded-For": probe_ip, "User-Agent": "Mozilla/5.0"},
+                        )
+                        if st_p == 403:
+                            probe_tripped = True
+                            break
+                    assert probe_tripped, "ScriptProbeGuard did not catch 10 distinct .php script probes!"
+                    return f"7/7 WAF classes + 5 WP/env traps + ScriptProbeGuard caught, 150/150 static & v0.3.5 xmlrpc/jetpack 0% FP (waf_total={int(daemon.metric_sum('haldir_waf_detections_total'))})"
         finally:
             srv.shutdown()
 
@@ -178,6 +199,8 @@ nat_escalation_sessions = 3
 enabled = false
 [storage]
 sqlite_path = "{d}/data/haldir.db"
+[enforce]
+ipv6_prefix_ban_len = 64
 """)
                 with HaldirDaemon(cfg, admin_port=19600) as daemon:
                     cgnat_ip = "198.51.100.90"
@@ -225,7 +248,31 @@ sqlite_path = "{d}/data/haldir.db"
                     # CIDR ban & unban lifecycle
                     run_cmd([HALDIR_BIN, "bans", "ban-cidr", "2001:db8:cafe::/64", "--ttl-secs", "600", "--config", str(cfg), "--json"])
                     run_cmd([HALDIR_BIN, "unban", "2001:db8:cafe::/64", "--config", str(cfg), "--json"])
-                    return "CGNAT 2-session isolation ok, 3rd UA -> IP escalation ok, IPv4/::ffff: allowlist ok, live unban & CIDR ok"
+
+                    # v0.3.5 Native IPv6 /128 immediate lock (single exploit hit locks rotated UAs on same /128!)
+                    v6_single = "2001:db8:1111:1::10"
+                    http_req(
+                        "http://127.0.0.1:18600/wp-content/debug.log",
+                        headers={"X-Forwarded-For": v6_single, "User-Agent": "V6Scanner/1"},
+                    )
+                    st_v6, _, b_v6 = http_req(
+                        "http://127.0.0.1:18600/",
+                        headers={"X-Forwarded-For": v6_single, "User-Agent": "FreshRotatedV6UA/99"},
+                    )
+                    assert b"DM Luxury Shop" not in b_v6, f"v0.3.5 IPv6 /128 immediate lock failed (st={st_v6})"
+
+                    # IPv6 /64 privacy-address rotation escalation (3 /128s in same /64 -> 4th /128 trapped!)
+                    for host_id in (1, 2, 3):
+                        http_req(
+                            "http://127.0.0.1:18600/wp-content/debug.log",
+                            headers={"X-Forwarded-For": f"2001:db8:2222:9::{host_id}", "User-Agent": f"Rot64/{host_id}"},
+                        )
+                    st_v64, _, b_v64 = http_req(
+                        "http://127.0.0.1:18600/",
+                        headers={"X-Forwarded-For": "2001:db8:2222:9::99", "User-Agent": "BrandNewV64/1"},
+                    )
+                    assert b"DM Luxury Shop" not in b_v64, f"IPv6 /64 privacy-rotation escalation failed (st={st_v64})"
+                    return "CGNAT isolation + 3-UA IP escalation, IPv4/::ffff: allowlist, IPv6 /128 lock + /64 escalation, live unban & CIDR ok"
         finally:
             srv.shutdown()
 

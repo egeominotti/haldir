@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Haldir Reproducible 14-Domain End-to-End & Chaos Torture Framework (Proxmox KVM)
+# Haldir Reproducible 18-Domain End-to-End & Functional Matrix Framework (Proxmox KVM)
 #
-# Provisions a clean ephemeral Debian 13 KVM VM (--cpu host --balloon 0), installs the
-# SHA-256 verified Haldir release binary + XDP eBPF ELF + Cilium Tetragon v1.8.0, and
-# executes real zero-mock end-to-end, adversarial, protocol, kernel, and chaos stress tests
-# across all 14 Haldir functional domains (D01..D14).
+# Provisions a clean ephemeral Debian 13 KVM VM (--cpu host --balloon 0), installs Haldir +
+# haldir-sentinel + haldir-sentinel-train + XDP eBPF ELF + Cilium Tetragon v1.8.0 (from a
+# release tag or `--local-source`), and executes real zero-mock end-to-end, adversarial,
+# protocol, ML sidecar, cognitive tarpit, kernel, PQ-mesh, and chaos tests across ALL 18
+# Haldir functional domains (D01..D18).
 #
 # Produces machine-readable `report.json` and human-readable `report.md` under `tmp/e2e/<label>/`
 # and ALWAYS destroys the ephemeral VM (`qm stop && qm destroy --purge`) unless `--keep-vm` is set.
@@ -20,6 +21,7 @@ STORAGE="${HALDIR_E2E_STORAGE:-local-zfs}"
 CORES="${HALDIR_E2E_CORES:-8}"
 MEMORY="${HALDIR_E2E_MEMORY:-8192}"
 VERSION="latest"
+LOCAL_SOURCE=0
 DOMAINS="all"
 LABEL="e2e-$(date +%Y%m%d-%H%M%S)"
 KEEP_VM=0
@@ -33,7 +35,9 @@ Usage: bash scripts/e2e-proxmox.sh [OPTIONS]
 
 Options:
   --version <tag|latest>   Haldir GitHub release tag to test (default: latest)
-  --domains <csv|all>      Comma-separated domains D01..D14 or 'all' (default: all)
+  --local-source           Build haldir, haldir-sentinel, haldir-sentinel-train & haldir-ebpf.o
+                           directly from the local workspace (works on private repos & branches)
+  --domains <csv|all>      Comma-separated domains D01..D18 or 'all' (default: all)
   --label <name>           Output folder under tmp/e2e/<name>
   --vmid <id>              Proxmox VMID (default: 907)
   --ip <ipv4>              Static IP on vmbr0 (default: 192.168.8.207)
@@ -47,6 +51,7 @@ EOF
 while [ $# -gt 0 ]; do
   case "$1" in
     --version) VERSION="$2"; shift 2 ;;
+    --local-source) LOCAL_SOURCE=1; shift ;;
     --domains) DOMAINS="$2"; shift 2 ;;
     --label) LABEL="$2"; shift 2 ;;
     --vmid) VMID="$2"; shift 2 ;;
@@ -120,49 +125,107 @@ fi
 
 echo "[haldir-e2e] Uploading suite to VM ${VMID} (${VM_IP})..."
 tar -C "${ROOT_DIR}/scripts" -czf - e2e_suite | ssh -o BatchMode=yes -o ConnectTimeout=10 "$PROXMOX_HOST" \
-  "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@${VM_IP} 'mkdir -p /opt/haldir-e2e && tar -xzf - -C /opt/haldir-e2e'"
+  "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@${VM_IP} 'rm -rf /opt/haldir-e2e/e2e_suite && mkdir -p /opt/haldir-e2e && tar -xzf - -C /opt/haldir-e2e'"
 
-echo "[haldir-e2e] Bootstrapping tools & executing 14-domain E2E torture matrix (version=${VERSION}, domains=${DOMAINS})..."
+if [ "$LOCAL_SOURCE" = "1" ]; then
+  echo "[haldir-e2e] Uploading local workspace snapshot to VM ${VMID} (${VM_IP})..."
+  SRC_TAR="$(mktemp /tmp/haldir-e2e-src-XXXXXX.tar.gz)"
+  COPYFILE_DISABLE=1 tar -C "$ROOT_DIR" --exclude='./target' --exclude='./.git' --exclude='./docs-site/node_modules' --exclude='./tmp' -czf "$SRC_TAR" .
+  scp -q -o BatchMode=yes -o ConnectTimeout=10 "$SRC_TAR" "${PROXMOX_HOST}:/tmp/haldir-e2e-src.tar.gz"
+  rm -f "$SRC_TAR"
+  ssh -o BatchMode=yes -o ConnectTimeout=10 "$PROXMOX_HOST" \
+    "scp -q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null /tmp/haldir-e2e-src.tar.gz root@${VM_IP}:/tmp/haldir-e2e-src.tar.gz && rm -f /tmp/haldir-e2e-src.tar.gz"
+fi
+
+echo "[haldir-e2e] Bootstrapping tools & executing 18-domain E2E functional matrix (local=${LOCAL_SOURCE}, version=${VERSION}, domains=${DOMAINS})..."
 set +e
 ssh -o BatchMode=yes -o ConnectTimeout=10 "$PROXMOX_HOST" \
-  "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@${VM_IP} bash -s -- '${VERSION}' '${DOMAINS}' '${REPO}'" <<'GUEST_EOF'
+  "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@${VM_IP} bash -s -- '${VERSION}' '${DOMAINS}' '${REPO}' '${LOCAL_SOURCE}'" <<'GUEST_EOF'
 set -euo pipefail
-VERSION="$1"; DOMAINS="$2"; REPO="$3"
+VERSION="$1"; DOMAINS="$2"; REPO="$3"; LOCAL_SOURCE="$4"
 export DEBIAN_FRONTEND=noninteractive
 
 echo "[guest] Kernel: $(uname -a)"
 echo "[guest] LSMs:   $(cat /sys/kernel/security/lsm)"
 
-# Ensure openssl, curl, iproute2, openssh-client are present (Debian 13 cloud image has most already)
+# Ensure openssl, curl, iproute2, openssh-client, zstd are present
 MISSING=""
-for bin in curl openssl ip ssh; do
+for bin in curl openssl ip ssh zstd; do
   command -v "$bin" >/dev/null 2>&1 || MISSING="$MISSING $bin"
 done
 if [ -n "$MISSING" ]; then
-  apt-get update -qq
-  apt-get install -y -qq --no-install-recommends curl openssl iproute2 openssh-client ca-certificates
+  apt-get -o DPkg::Lock::Timeout=120 update -qq
+  apt-get -o DPkg::Lock::Timeout=120 install -y -qq --no-install-recommends curl openssl iproute2 openssh-client ca-certificates zstd
 fi
 
-# Install Haldir via official SHA-256 verified release installer
-if [ "$VERSION" = "latest" ]; then
-  BASE="https://github.com/${REPO}/releases/latest/download"
-  curl -fsSL "${BASE}/install.sh" | sh -s -- --no-modify-path
-else
-  BASE="https://github.com/${REPO}/releases/download/${VERSION}"
-  curl -fsSL "${BASE}/install.sh" | sh -s -- --version "$VERSION" --no-modify-path
-fi
-/usr/local/bin/haldir --version
-
-# Fetch matching haldir-ebpf.o XDP ELF artifact from the same release for D12 (XDP tests)
 mkdir -p /opt/haldir-e2e/artifacts
-if curl -fsSL "${BASE}/haldir-ebpf.o" -o /opt/haldir-e2e/artifacts/haldir-ebpf.o 2>/dev/null; then
-  echo "[guest] Downloaded haldir-ebpf.o ($(stat -c%s /opt/haldir-e2e/artifacts/haldir-ebpf.o) bytes)"
+
+if [ "$LOCAL_SOURCE" = "1" ]; then
+  if ! command -v cargo >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
+    apt-get -o DPkg::Lock::Timeout=120 update -qq
+    apt-get -o DPkg::Lock::Timeout=120 install -y -qq --no-install-recommends build-essential cmake pkg-config git
+    curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.98 --profile minimal
+  fi
+  [ -f "$HOME/.cargo/env" ] && source "$HOME/.cargo/env"
+  export CARGO_TARGET_DIR="/root/haldir-target"
+  mkdir -p /root/haldir-src
+  rm -rf /root/haldir-src/*
+  tar -xzf /tmp/haldir-e2e-src.tar.gz -C /root/haldir-src
+  rm -f /tmp/haldir-e2e-src.tar.gz
+  cd /root/haldir-src
+
+  echo "[guest] Building release binaries (haldir+ebpf, haldir-sentinel, haldir-sentinel-train)..."
+  cargo build --release --locked -p haldir-cli --features ebpf --bin haldir
+  cargo build --release --locked \
+    -p haldir-sentinel --bin haldir-sentinel \
+    -p haldir-sentinel-train --bin haldir-sentinel-train
+  install -m 0755 "$CARGO_TARGET_DIR/release/haldir" /usr/local/bin/haldir
+  install -m 0755 "$CARGO_TARGET_DIR/release/haldir-sentinel" /usr/local/bin/haldir-sentinel
+  install -m 0755 "$CARGO_TARGET_DIR/release/haldir-sentinel-train" /usr/local/bin/haldir-sentinel-train
+
+  echo "[guest] Building haldir-ebpf.o XDP ELF (bpfel-unknown-none)..."
+  if [ ! -x "$HOME/.cargo/bin/bpf-linker" ]; then
+    mkdir -p "$HOME/.cargo/bin"
+    curl -fsSL https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
+      | tar --zstd -xf - -C "$HOME/.cargo/bin" bpf-linker
+    chmod 0755 "$HOME/.cargo/bin/bpf-linker"
+  fi
+  if ! rustup toolchain list | grep -q '^nightly'; then
+    rustup toolchain install nightly --profile minimal --component rust-src,llvm-tools
+  else
+    rustup component add --toolchain nightly rust-src llvm-tools >/dev/null 2>&1 || true
+  fi
+  (
+    cd /root/haldir-src/crates/haldir-ebpf
+    CARGO_TARGET_DIR="/root/haldir-ebpf-target" cargo +nightly build --target bpfel-unknown-none -Z build-std=core --release
+    LLVM_STRIP="$(find "$(rustc +nightly --print sysroot)" -name llvm-strip -type f | head -n1 || true)"
+    [ -n "$LLVM_STRIP" ] && "$LLVM_STRIP" -g /root/haldir-ebpf-target/bpfel-unknown-none/release/haldir-ebpf
+    cp /root/haldir-ebpf-target/bpfel-unknown-none/release/haldir-ebpf /opt/haldir-e2e/artifacts/haldir-ebpf.o
+  )
+  echo "[guest] Built haldir-ebpf.o ($(stat -c%s /opt/haldir-e2e/artifacts/haldir-ebpf.o) bytes)"
 else
-  echo "[guest] Note: haldir-ebpf.o not found at ${BASE}/haldir-ebpf.o"
+  # Install Haldir via official SHA-256 verified release installer
+  if [ "$VERSION" = "latest" ]; then
+    BASE="https://github.com/${REPO}/releases/latest/download"
+    curl -fsSL "${BASE}/install.sh" | sh -s -- --no-modify-path
+  else
+    BASE="https://github.com/${REPO}/releases/download/${VERSION}"
+    curl -fsSL "${BASE}/install.sh" | sh -s -- --version "$VERSION" --no-modify-path
+  fi
+  if curl -fsSL "${BASE}/haldir-ebpf.o" -o /opt/haldir-e2e/artifacts/haldir-ebpf.o 2>/dev/null; then
+    echo "[guest] Downloaded haldir-ebpf.o ($(stat -c%s /opt/haldir-e2e/artifacts/haldir-ebpf.o) bytes)"
+  else
+    echo "[guest] Note: haldir-ebpf.o not found at ${BASE}/haldir-ebpf.o"
+  fi
 fi
+
+/usr/local/bin/haldir --version
+[ -x /usr/local/bin/haldir-sentinel ] && /usr/local/bin/haldir-sentinel --version || true
 
 # Ensure bpffs is mounted for XDP tests
 mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf || true
+
+rm -rf /opt/haldir-e2e/out && mkdir -p /opt/haldir-e2e/out
 
 # Run the modular Python E2E suite
 python3 /opt/haldir-e2e/e2e_suite/runner.py \

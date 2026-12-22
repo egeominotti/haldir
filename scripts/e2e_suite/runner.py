@@ -25,6 +25,9 @@ from domains_ops_chaos import (
     run_d14_chaos_concurrency_slowloris_and_crash_recovery,
 )
 from domains_peer_pq import run_d15_pq_peer_mesh_and_soak
+from domains_v03_autonomous_mesh_cli import run_d18_autonomous_mesh_and_cli_surface
+from domains_v03_cognitive_decoys import run_d16_cognitive_sinks_and_decoys
+from domains_v03_sentinel import run_d17_edge_ai_sentinel_pipeline
 from domains_waf_dlp import (
     run_d06_waf_exploit_traps_and_zero_fp,
     run_d07_nat_escalation_allowlist_and_bans_cli,
@@ -48,12 +51,15 @@ ALL_DOMAINS = [
     ("D13", run_d13_reload_pq_webhook_report_and_top),
     ("D14", run_d14_chaos_concurrency_slowloris_and_crash_recovery),
     ("D15", run_d15_pq_peer_mesh_and_soak),
+    ("D16", run_d16_cognitive_sinks_and_decoys),
+    ("D17", run_d17_edge_ai_sentinel_pipeline),
+    ("D18", run_d18_autonomous_mesh_and_cli_surface),
 ]
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Haldir 14-Domain Zero-Mock E2E Torture Suite")
-    ap.add_argument("--domains", default="all", help="Comma-separated domain IDs (D01..D14) or 'all'")
+    ap = argparse.ArgumentParser(description="Haldir 18-Domain Zero-Mock E2E Functional Matrix")
+    ap.add_argument("--domains", default="all", help="Comma-separated domain IDs (D01..D18) or 'all'")
     ap.add_argument("--out-dir", required=True, type=Path)
     ap.add_argument("--ebpf-obj", type=Path, default=None)
     args = ap.parse_args()

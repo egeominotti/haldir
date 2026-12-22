@@ -2,6 +2,21 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Proxmox KVM Zero-Behavior-Change Hot-Path Optimizations & 18-Domain Functional Matrix (`perf/v035-proxmox-hotpath-optimizations`)
+
+- **Profile-First Hot-Path Optimizations (Waves A, B, C — zero business-logic changes, all 372 `src/` files `<= 300` lines)**:
+  - **Wave A (Stealth-Bait & `PassiveOnlySanitizer`)**: Added zero-alloc `CanaryEngine::mint_stateless_bytes`, cached `bait_prefix` on `CachedWebBait`, added header-only `mint_stealth_headers_with_prefix` and JSON-only `mint_polymorphic_core` (eliminating dead HTML+JSON-LD construction and `PassiveOnlySanitizer` execution on `/_haldir/check`, compressed HTML, and JSON responses), plus `#[cfg(not(kani))]` `AhoCorasick` prefilter (`commands_prefilter.rs`) and lazy `Cow` entity/escape decoding (`escape.rs`, `html_entities.rs`, `sanitizer.rs`).
+  - **Wave B (Exploit-Traps & HTTP Fingerprinting)**: Single `512 B` stack-buffered `blake3::hash` (`compute_http_fingerprint_iter` with streaming overflow fallback) eliminating the `1 KiB` stack buffer and `Vec<&str>` in `haldir-http/src/context.rs`; `\n`-batched header `aho_corasick::packed::Searcher` prefilter (`exploit_traps/{mod,simd}.rs`), no-`%` fast path (`normalize.rs`), `'.'` short-circuit (`structural.rs`), `normalize_path_cow` (`decoy.rs`), and length-gates (`canary/scan.rs`).
+  - **Wave C (Storage, `BanTable` & Tetragon)**: Streaming zero-`Content`-buffer `Deserialize` for `EnforcementAction` (`enforcement_de.rs`), `op_list_active_enforcements` direct `rowid` reverse scan (`ops_ops.rs`; reverted an `ops_canaries.rs` subquery after Proxmox `callgrind` caught a `+31.9%` regression!), `BanTable::apply_batch` guarded removal + `reserve_batch_maps`, zero-alloc `Cow` `is_lexically_normalized` + compact `JsonEventEnvelope`/`JsonKprobeArgument` (`haldir-tetragon/src/mapper/`).
+- **Verified Proxmox KVM BEFORE (`before-v035`) -> AFTER (`after-v035-v2`) (`VM 906`, Ryzen 9 9950X, `--cpu host --balloon 0`, ASLR off, pinned cores `0-1`; VM purged cleanly)**:
+  - **`callgrind` Ir**: `503,879,657 -> 362,362,554` (**`-28.1%` / `1.39×`**); **vPMU `perf stat`**: instructions **`-35.8%`**, branches **`-37.8%`**, cycles **`-21.8%`**, user CPU **`-27.8%`**; **`heaptrack`**: `79,822 -> 65,069` allocs (**`-18.5%`**), peak `1.44M -> 1.32M` (**`-8.3%`**).
+  - **Micro-harness (`0` regressions across all 15 functions)**: `tetragon_proto_ignored_kprobe` `-68.0%` (`3.12×`), `ban_table_rehydrate_2k` `-58.3%` (`2.40×`), `exploit_traps_clean` `-45.5%` (`1.83×`), `canary_scan_clean` `-39.9%` (`1.66×`), `exploit_traps_hit` `-30.4%` (`1.44×`), `tetragon_json_ignored_kprobe` `-27.7%` (`1.38×`), `canonical_clean` `-23.3%` (`1.30×`), `sqlite_count_and_active` `-19.7%` (`1.25×`), `sanitizer_passive` `-18.8%` (`1.23×`), `actor_fingerprint` `-15.5%` (`1.18×`), `tetragon_json_ignored_exec` `-14.7%` (`1.17×`).
+  - **Live HTTP `/_haldir/check`**: `check_segment_commands` eliminated (`2.14% -> 0.00%`), `malloc` `3.38% -> 2.53%`, RSS `18,212 -> 17,568 KiB` (`-3.5%`), `p99` `5.26 -> 5.21 ms` (`-1.0%`), `rps` `10,246 -> 10,304` (`+0.6%`).
+- **Exhaustive 18-Domain Proxmox KVM Functional Matrix (`scripts/e2e-proxmox.sh --local-source`, `D01..D18`)**:
+  - Added `--local-source` (builds `haldir --features ebpf`, `haldir-sentinel`, `haldir-sentinel-train`, and `haldir-ebpf.o` directly from local tree for private repos & branches), upgraded `D01`/`D04`/`D05`/`D06`/`D07`/`D09`/`D13`, and added `D16` (`domains_v03_cognitive_decoys.py`), `D17` (`domains_v03_sentinel.py`), and `D18` (`domains_v03_autonomous_mesh_cli.py`).
+  - **Result**: **`23/23` PASSED (`0` failed) in `144.17s`** on Debian 13 Linux `6.12.118`; `VM 906` destroyed with `--purge` and `qm list` verified empty.
+  - Pre-existing untracked `scripts/eval-sentinel-proxmox.sh` and `scripts/sentinel_eval/` left untouched and unstaged.
+
 ## `v0.3.5` Stack-Agnostic Red-Team Hardening & Sentinel v4 Proxmox KVM A/B (`feat/v035-stack-agnostic-hardening`)
 
 - **Specs & Plans**: [2026-12-22-v035-stack-agnostic-hardening-design.md](docs/superpowers/specs/2026-12-22-v035-stack-agnostic-hardening-design.md) and [2026-12-22-v035-stack-agnostic-hardening.md](docs/superpowers/plans/2026-12-22-v035-stack-agnostic-hardening.md).
