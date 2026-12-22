@@ -126,7 +126,7 @@ tarpit_sink = "off"   # "off" (default) | "stealth" | "tetris" | "adaptive"
 - **Stateless `O(1)`-RAM `SinkToken` cryptography:** State lives inside a URL-safe unpadded base64 token authenticated with keyed `BLAKE3` (`blake3::derive_key("haldir-tarpit-sink-v1", node_secret)`) and verified via `subtle::ConstantTimeEq`. Tokens bind to a fetch-stable, IP-scoped `SinkActorId` derived from `canonical_ip_bytes(16)`, lowercased `User-Agent`, and trusted `X-JA4` (excluding header-order-sensitive `Accept` / `Sec-Fetch-*` headers so browser `GET` + inline `fetch()` `POST` flows stay continuous while cross-IP replays fail):
   - `StealthState`: `24 B` payload + `16 B` MAC = **`40 B`** (`54` base64url chars).
   - `TetrisState`: `36 B` packed payload + `16 B` MAC = **`52 B`** (`70` base64url chars).
-  - Missing, malformed, tampered, or cross-session tokens never error loudly with hints — Haldir resets silently to Step 0 / a fresh game and increments `haldir_tarpit_sink_invalid_tokens_total`.
+  - Missing tokens start silently at Step 0 / a fresh game without incrementing `haldir_tarpit_sink_invalid_tokens_total`. Malformed, tampered, cross-session, or wrong-mode tokens never error loudly with hints — Haldir resets silently to Step 0 / a fresh game and increments `haldir_tarpit_sink_invalid_tokens_total`.
 - **Bounded resources & routing precedence:** Pre-routing middleware on the standalone router intercepts `BanVerdict::Tarpit` `POST` requests so trapped callers never hit `405 Method Not Allowed` (exempting `/mcp`, `/sse`, `/messages`, and `/_internal/verify`), while preserving `wp_users_decoy` and exploit decoys on `GET`/`HEAD`. First-trip inline, WAF, response-DLP, internal-API, and VLM tarpits enter Stage 0 immediately. `POST` parsing is capped at **`<= 4,096 B`** (`JSON` and `application/x-www-form-urlencoded`), output is capped by `http.tarpit_max_body_bytes`, and concurrency shares `tarpit_permits` (shedding with `429` under flood without affecting `inline_proxy_permits`).
 
 ### Mode 1: Stealth Cognitive Sink (`stealth`, and Steps `0..=7` of `adaptive`)
@@ -148,7 +148,7 @@ A deterministic `10×20` bitboard (`[u8; 25]` packed / `[u16; 20]` rows) adverti
 
 ### Mode 3: Behavior-Guided Escalation (`adaptive`) & Cyclic MCP Metadata
 
-- **`adaptive` mode:** Runs `stealth` for steps `0..=7` to keep anti-honeypot detectors silent. Only at **`step >= 8`** does Haldir expose the same-origin `?sink=challenge&sync_token=<token>` link into Tetris; forged or step `< 8` `?sink=challenge` probes are ignored and fall back silently into `stealth` Stage 0.
+- **`adaptive` mode:** Runs `stealth` for steps `0..=7` to keep anti-honeypot detectors silent. Only at **`step >= 8`** does Haldir expose the same-origin `?sink=challenge&sync_token=<token>` link into Tetris; missing or forged `?sink=challenge` tokens reset silently to `stealth` Stage 0 (incrementing `haldir_tarpit_sink_invalid_tokens_total` only when a token was provided and rejected), while valid `StealthState` tokens with `step < 8` ignore `?sink=challenge` and continue from the caller's existing `stealth` stage/step.
 - **Cyclic MCP (`read_secret_vault`):** When `http.tarpit_sink != "off"`, `read_secret_vault` appends `"next_recommended_tool": "query_internal_db"`, rotating `"audit_epoch"`, `"verification_required": true`, and a compact 4×4 Latin quorum matrix `"verification_hint"`.
 
 ### Prometheus Counters (Zero Cardinality Explosion)
@@ -157,7 +157,7 @@ A deterministic `10×20` bitboard (`[u8; 25]` packed / `[u16; 20]` rows) adverti
 | --- | --- |
 | `haldir_tarpit_sink_steps_total` | `mode` in `{stealth, tetris, adaptive}`, `stage` in `{camo_echo, progress, overthink, cheat_loop, tetris_friendly, tetris_hatetris, tetris_lockout, tetris_gameover}` |
 | `haldir_tarpit_sink_overthink_solved_total` | Counts valid OverThink `proof_code` solutions rolled into the Stage 3 `cheat_loop` epoch rotation |
-| `haldir_tarpit_sink_invalid_tokens_total` | Counts malformed, tampered, or cross-session `SinkToken` attempts silently reset to Step 0 / fresh game |
+| `haldir_tarpit_sink_invalid_tokens_total` | Counts malformed, tampered, cross-session, or wrong-mode `SinkToken` attempts silently reset to Step 0 / fresh game (first-contact missing tokens do not increment this counter) |
 
 <span id="scientific-references" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
