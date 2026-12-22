@@ -1,17 +1,16 @@
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use haldir_core::{
     ActorClass, AuditRecord, CanaryKind, CanaryTripRecord, ContainmentState, EnforcementCommand,
     HaldirConfig, WafFinding, WafFindingKind, WafMode, drop_action_for_ip,
-    ipv6_prefix_cidr_for_ip, is_inline_404_probe_path, is_path_excluded, normalize_path,
+    ipv6_prefix_cidr_for_ip, is_inline_404_probe_path, is_path_excluded,
     script_probe_path_hash, tarpit_action_for_actor,
 };
 
-use crate::context::resolve_fingerprint_hex;
 use crate::http_guards::drop_close_response;
 use crate::persist::{deterministic_canary_id, maybe_escalate_nat_sessions, now_unix_ms, sha256_bytes};
 use crate::state::{HttpState, RequestContext};
-use crate::tarpit_stream::serve_tarpit_node;
+use crate::tarpit_sink::serve_tarpit_sink_or_maze;
 
 const WAF_CANARY_DOMAIN: &str = "zero-rule-waf";
 
@@ -120,24 +119,17 @@ pub(crate) fn apply_waf_finding(
 }
 
 pub(crate) fn serve_waf_tarpit(
-    state: &HttpState, ctx: &RequestContext, method: &str, raw_path: &str, headers: &HeaderMap,
+    state: &HttpState, ctx: &RequestContext, _method: &str, raw_path: &str, headers: &HeaderMap,
 ) -> Response {
-    let Ok(path) = normalize_path(raw_path).or_else(|_| normalize_path("/")) else {
-        return drop_close_response();
-    };
-    let session_id = resolve_fingerprint_hex(ctx, method, headers);
-    let accept_json = headers
-        .get("accept")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.contains("application/json"));
-    serve_tarpit_node(state, &session_id, &path, accept_json)
+    let uri = raw_path.parse::<Uri>().unwrap_or_else(|_| Uri::from_static("/"));
+    serve_tarpit_sink_or_maze(state, ctx, &uri, headers, &[], false)
 }
 
 /// Tracks distinct upstream `404 Not Found` hits on high-signal script/backup/config/secret paths
 /// in `inline` mode, switching scanners to tarpit/block once `waf.script_probe_threshold` is met.
 pub(crate) fn maybe_record_inline_404_probe(
     state: &HttpState, policy: &HaldirConfig, ctx: &RequestContext, method: &Method, path: &str,
-    status: StatusCode,
+    status: StatusCode, inbound_headers: &HeaderMap,
 ) -> Option<Response> {
     if status != StatusCode::NOT_FOUND
         || !policy.waf.enabled
@@ -166,7 +158,7 @@ pub(crate) fn maybe_record_inline_404_probe(
     };
     match apply_waf_finding(state, policy, ctx, path, finding) {
         WafMode::Detect => None,
-        WafMode::Tarpit => Some(serve_waf_tarpit(state, ctx, method.as_str(), path, &HeaderMap::new())),
+        WafMode::Tarpit => Some(serve_waf_tarpit(state, ctx, method.as_str(), path, inbound_headers)),
         WafMode::Block => Some(drop_close_response()),
     }
 }

@@ -2,6 +2,22 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Cognitive Goal-Sink Tarpit (`feat/cognitive-goal-sink-tarpit`, Tasks 1–6)
+
+- **Config, Profiles & Stateless Token (`c66ebec`, `986777a`)**:
+  - Added `[http] tarpit_sink = "off" | "stealth" | "tetris" | "adaptive"` (default `"off"` in `HttpConfig::default()`; `--auto` and `--profile wordpress|api|mcp|k8s` emit `"stealth"`, bare `default` emits `"off"`; hot-reloaded on `SIGHUP`; `haldir doctor` reports `sink=<mode>`).
+  - Stateless `O(1)`-RAM `SinkToken`: keyed `BLAKE3` (`blake3::derive_key("haldir-tarpit-sink-v1", node_secret)`) + `subtle::ConstantTimeEq`, fetch-stable IP-scoped `SinkActorId` (`canonical_ip_bytes(16)` + lowercased `User-Agent` + trusted `X-JA4`), `40 B` (`54` base64url chars) `StealthState`, `52 B` (`70` base64url chars) `TetrisState`.
+- **Behavioral Engines, HTTP Wiring & Cyclic MCP (`a384b8f`, `4e81eb5`, `f40227a`, `b482ca9`)**:
+  - Stealth Cognitive Sink: Stage 0 `camo_echo` (`28%`) -> Stage 1 `progress` (`58%`/`84%`) -> Stage 2 `overthink` (`89%`, deterministic 4×4 Latin Quorum Matrix & 5-state integer MDP) -> Stage 3 `cheat_loop` (`92..=97%`, 3 same-origin endpoints `verify-primary`/`verify-replica`/`verify-quorum`, rotating `epoch`).
+  - Impossible Tetris (`10×20` bitboard): `+20`/piece + `[0, 200, 450, 750, 1100]`, Phase 0 7-bag (`< 7,200`), Phase 1 Hatetris depth-1 minimax (`7,200..8,499`, `<= 240` valid placements), Phase 2 Burgiel S/Z lockout (`>= 8,500`) + Level-10 garbage row rise (`>= 9,300`), hard cap `<= 9,980 < 10,000`, inline HTML5+DOM (`<= 12 KiB`, zero external URLs) + JSON/ASCII.
+  - Adaptive mode: runs `stealth` steps `0..=7`; exposes `?sink=challenge&sync_token=` only at `step >= 8` (missing/forged `?sink=challenge` probes reset to `stealth` Stage 0; valid `step < 8` tokens ignore `?sink=challenge` and continue their existing `stealth` stage/step).
+  - Pre-routing standalone `POST` interceptor (no `405`), first-trip Stage 0 across inline/WAF/DLP/internal-API/VLM, zero defender LLM calls when `tarpit_sink != "off"`, `<= 4,096 B` POST body bound, `tarpit_permits` shedding (`429`), 100% `PassiveOnlySanitizer::sanitize`, cyclic MCP `read_secret_vault` -> `query_internal_db` metadata (`mcp_trap_cyclic.rs`), and Prometheus counters (`haldir_tarpit_sink_steps_total{mode,stage}`, `haldir_tarpit_sink_overthink_solved_total`, `haldir_tarpit_sink_invalid_tokens_total`).
+- **Formal Proof, Fuzzing & Public Docs (`986777a`, `c2ced2c`, `09a5e0b`, `088bb27`, `4571a60`)**:
+  - **21st Kani CBMC proof** (`verify_tarpit_sink_token_tamper_and_tetris_unwinnable` in `crates/haldir-core/src/tarpit/kani_proofs.rs`, pure non-`blake3` wire + Tetris path with concrete Phase 1 Hatetris board) and **16th libFuzzer target** (`fuzz/fuzz_targets/fuzz_tarpit_sink.rs`).
+  - Updated `docs-site/src/content/docs/docs/{detection,parallel-deception,benchmarks}.mdx`, `docs-site/src/pages/llms.txt.ts`, `docs/design-docs/index.md`, and `docs/QUALITY_SCORE.md` with full `http.tarpit_sink` reference, metrics, and all 7 scientific citations (*CHeaT* USENIX Security ’25, *OverThink* `arXiv:2502.02542`, *Overthinking Loops* `arXiv:2602.14798`, *Narrative Coherence* `arXiv:2611.22589`, *AgentTrap* `arXiv:2610.02869`, *Xie et al.* `arXiv:2609.08093`, *Burgiel 1997* / *Hatetris*).
+  - *Not yet run*: Proxmox KVM latency profile for `evaluate_tarpit_sink`. (No benchmark figures fabricated.)
+- **Verification**: `./scripts/verify-all.sh` (8/8 invariants, 492/492 tests, TLA+, 200-seed DST, Honeyval `0.0000` FP; `cargo-kani` runs in CI `formal-kani`) and `(cd docs-site && npm run build)` (`12` pages, 0 errors).
+
 ## `haldir top` Bug-Fix Slice (`fix/top-tui-bugs`)
 
 - **Unban is safe (`ops_unban.rs`, shared by `haldir top` and `haldir unban`)**: the daemon is asked first. Refused, unanswered, or unparsable answers never touch SQLite and are shown as errors (a daemon that was only slow may still apply a request it had already received); SQLite is touched alone only when the connection is refused (no daemon). `CIDR` bans are supported. On quit, a confirmed unban is awaited and its outcome printed.

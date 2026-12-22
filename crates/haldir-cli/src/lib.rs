@@ -15,6 +15,7 @@ mod doctor_perms;
 mod doctor_sentinel;
 pub mod error;
 pub mod init;
+mod init_render;
 pub mod metrics_persist;
 pub mod ops_cidr;
 pub mod ops_cmd;

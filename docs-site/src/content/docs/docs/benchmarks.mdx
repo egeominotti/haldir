@@ -1,6 +1,6 @@
 ---
 title: Benchmarks & Proofs
-description: Haldir-Bench scorecard, throughput under full tarpit load, Proxmox KVM function-level & Haldir Sentinel Edge AI profiling (callgrind, heaptrack, vPMU), 15-domain E2E & 6-VM K_6 chaos suites, TLA+ (everystate), 20 Kani proofs, 15 fuzz targets, Landlock/SBOM hardening, and tool comparison.
+description: Haldir-Bench scorecard, throughput under full tarpit load, Proxmox KVM function-level & Haldir Sentinel Edge AI profiling (callgrind, heaptrack, vPMU), 15-domain E2E & 6-VM K_6 chaos suites, TLA+ (everystate), 21 Kani proofs, 16 fuzz targets, Landlock/SBOM hardening, and tool comparison.
 head:
   - tag: title
     content: 'Haldir benchmarks, throughput and formal proofs'
@@ -95,7 +95,11 @@ bash scripts/profile-proxmox.sh --destroy-only   # ensure ephemeral VM is purged
 
 ## Formal Proofs & DST
 
-Userspace forbids `unsafe_code` (apart from `aya::Pod` marker impls for the eBPF map types) and denies panics; safety properties are checked by TLA+ (Rust `everystate` zero-JVM model checker), 20 Kani proofs, `loom`, DST, and reproducible Proxmox KVM E2E/soak suites (`scripts/e2e-proxmox.sh` 15-domain `17/17` PASS, `scripts/e2e-proxmox-cluster.sh` 6-VM `K_6` autonomous self-healing PQ-mTLS mesh `C01..C14`, and `scripts/e2e-proxmox-backends.sh` 8-backend polyglot + 5-min Monster APT soak across PHP-FPM 8.4, Node.js, Python Gunicorn/Uvicorn, Nginx, Caddy, Apache2, Java OpenJDK 21, and Ruby 3.3 with `0.00%` FP under live Tetragon `enforce`).
+Userspace forbids `unsafe_code` (apart from `aya::Pod` marker impls for the eBPF map types) and denies panics; safety properties are checked by TLA+ (Rust `everystate` zero-JVM model checker), 21 Kani proofs, `loom`, DST, and reproducible Proxmox KVM E2E/soak suites (`scripts/e2e-proxmox.sh` 15-domain `17/17` PASS, `scripts/e2e-proxmox-cluster.sh` 6-VM `K_6` autonomous self-healing PQ-mTLS mesh `C01..C14`, and `scripts/e2e-proxmox-backends.sh` 8-backend polyglot + 5-min Monster APT soak across PHP-FPM 8.4, Node.js, Python Gunicorn/Uvicorn, Nginx, Caddy, Apache2, Java OpenJDK 21, and Ruby 3.3 with `0.00%` FP under live Tetragon `enforce`).
+
+<Aside type="note" title="Cognitive Goal-Sink Verification Status (http.tarpit_sink)">
+  No Proxmox KVM latency profile has been recorded yet for `evaluate_tarpit_sink` — all throughput and profiling figures above reflect the existing verified `v0.2.2`–`v0.3.2` baselines. Verified properties on the current branch include `O(1)`-RAM stateless `BLAKE3` tokens (`40 B` Stealth / `52 B` Tetris), zero defender LLM calls when `tarpit_sink != "off"`, `<= 240` valid Hatetris placements per move (`0` heap allocs), `<= 12 KiB` inline Tetris HTML/JSON, **21st Kani CBMC proof** (`verify_tarpit_sink_token_tamper_and_tetris_unwinnable`), **16th libFuzzer target** (`fuzz_tarpit_sink`), and Zero-Mock loopback E2E coverage (`crates/haldir-http/tests/tarpit_sink_real.rs`). See [Parallel Deception & Scientific References](../parallel-deception/#scientific-references) for the 7 cited studies (*CHeaT* USENIX Security ’25, *OverThink* `arXiv:2502.02542`, *Overthinking Loops* `arXiv:2602.14798`, *Narrative Coherence* `arXiv:2611.22589`, *AgentTrap* `arXiv:2610.02869`, *Xie et al.* `arXiv:2609.08093`, and *Burgiel 1997* / *Hatetris*).
+</Aside>
 
 - **`HaldirSafety.tla`:** `InvZeroFalsePositiveBenign`, `InvAllowlistProtected`, `InvXdpAllowlistPrecedence`, `InvTarpitReachable`, `InvFailOpenInline`, `InvCanaryRevocationMonotonic`, `InvPassiveOnlyAlphabet`, `InvSentinelNeverBlocksDirectly`, `PropEpochMonotonic`.
 - **`HaldirRouter.tla`:** `InvBoundedLlmConcurrency`, `InvBoundedSessionBudget`, `InvBulkheadIsolation`, `PropBulkheadIndependence`, `InvNoScannerLlmSpend`, `LivenessOutboxDelivery`.
@@ -106,6 +110,7 @@ Userspace forbids `unsafe_code` (apart from `aya::Pod` marker impls for the eBPF
 | `haldir-core::tarpit` | `verify_passive_sanitizer_blocks_active_offense` | Rejects active reverse-shell/hack-back payloads (`/dev/tcp`, `ncat`, `mkfifo`) |
 | `haldir-core::tarpit` | `verify_passive_sanitizer_escape_normalization` | Normalizes escape sequences before passive-boundary checks |
 | `haldir-core::tarpit` | `verify_passive_sanitizer_parse_origin` | Validates allowed origin parsing without panic or bypass |
+| `haldir-core::tarpit` | `verify_tarpit_sink_token_tamper_and_tetris_unwinnable` | Stealth `40 B` / Tetris `52 B` wire roundtrip, symbolic 1-bit tamper rejection, out-of-range field rejection, panic-free Tetris transition, and `score <= 9,980 < 10,000` (pure non-`blake3` path; Phase 1 isolated concretely) |
 | `haldir-core::canary` | `verify_stateless_frame_no_panic_and_tamper_rejected` | Panic-free frame decode; rejects 1-bit tamper |
 | `haldir-core::canary` | `verify_ct_eq_bytes_length_and_equality` | Constant-time equality enforces exact length and byte match |
 | `haldir-core::canonical` | `verify_normalize_path_no_panic_and_clean` | Canonical fast path admits no NUL, `%`, backslash, `//`, `/.` or `/..`; percent-decoding never emits NUL or grows the input |
@@ -128,7 +133,7 @@ haldir eval --seed 1
 ./scripts/verify-all.sh
 ```
 
-In addition to TLA+ (`everystate`), 20 Kani CBMC proofs, `loom`, Zero-Mock DST, and the 15-domain + 6-VM `K_6` Proxmox KVM E2E torture suites, Haldir enforces **15 coverage-guided `cargo-fuzz` targets** (`fuzz_canonical`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_camouflage`, `fuzz_exploit_traps`, `fuzz_vfs_shell`, `fuzz_tetragon_json`, `fuzz_waf`, `fuzz_decoy_redis`, `fuzz_decoy_mysql`, `fuzz_decoy_elastic`, `fuzz_decoy_postgres`, `fuzz_response_dlp`, `fuzz_hmdl_parser`, `fuzz_sentinel_wire`), **`deny.toml`** (`cargo-deny` + `cargo-audit`, banning `ring` and mock crates), **pre-Tokio Linux Landlock `ABI::V5`** confinement + `haldir sandbox -- <CMD>`, **`readelf`-verified Full RELRO/PIE & Static PIE**, and signed **CycloneDX 1.5 SBOMs** (`haldir-sbom.cdx.json`). See [Parallel Deception & Hardening](../parallel-deception/#rust-hardening) and [Edge AI Sentinel](../sentinel/) for the complete hardening stack.
+In addition to TLA+ (`everystate`), 21 Kani CBMC proofs, `loom`, Zero-Mock DST, and the 15-domain + 6-VM `K_6` Proxmox KVM E2E torture suites, Haldir enforces **16 coverage-guided `cargo-fuzz` targets** (`fuzz_canonical`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_camouflage`, `fuzz_exploit_traps`, `fuzz_vfs_shell`, `fuzz_tetragon_json`, `fuzz_waf`, `fuzz_decoy_redis`, `fuzz_decoy_mysql`, `fuzz_decoy_elastic`, `fuzz_decoy_postgres`, `fuzz_response_dlp`, `fuzz_hmdl_parser`, `fuzz_sentinel_wire`, `fuzz_tarpit_sink`), **`deny.toml`** (`cargo-deny` + `cargo-audit`, banning `ring` and mock crates), **pre-Tokio Linux Landlock `ABI::V5`** confinement + `haldir sandbox -- <CMD>`, **`readelf`-verified Full RELRO/PIE & Static PIE**, and signed **CycloneDX 1.5 SBOMs** (`haldir-sbom.cdx.json`). See [Parallel Deception & Hardening](../parallel-deception/#rust-hardening) and [Edge AI Sentinel](../sentinel/) for the complete hardening stack.
 
 <span id="comparison" />
 

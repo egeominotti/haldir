@@ -5,11 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use axum::body::{Body, Bytes};
 use axum::extract::{Extension, Query, State};
 use axum::http::header::CONTENT_TYPE;
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use haldir_core::{
-    CanaryKind, CanaryMatch, CanonicalPath, CoreEffect, Observation, PassiveOnlySanitizer,
-};
+use haldir_core::{CanaryKind, CanaryMatch, CoreEffect, Observation, PassiveOnlySanitizer};
 use haldir_enforce::BanVerdict;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::Deserialize;
@@ -23,7 +21,7 @@ use crate::http_guards::{
 };
 use crate::persist::{deterministic_canary_id, evaluate_and_apply, now_unix_ms, sha256_bytes};
 use crate::state::{HttpState, PeerInfo, RequestContext};
-use crate::tarpit_stream::serve_tarpit_immediate;
+use crate::tarpit_sink::serve_tarpit_sink_or_maze;
 use crate::vlm_svg::{TrapKind, expected_answers, render_trap_content};
 
 const MAX_VERIFY_BODY_BYTES: usize = 16 * 1024;
@@ -176,7 +174,7 @@ pub(crate) async fn handle_verify_post(
         };
         let effects = evaluate_and_apply(
             &state,
-            ctx.actor_key,
+            ctx.actor_key.clone(),
             Observation::CanaryTripped(canary_match.clone()),
             Some(canary_match),
         );
@@ -185,10 +183,14 @@ pub(crate) async fn handle_verify_post(
             match effect {
                 CoreEffect::DenyBlocked => return drop_close_response(),
                 CoreEffect::ServeTarpit => {
-                    let Ok(root) = CanonicalPath::try_from("/_internal/verify".to_owned()) else {
-                        return (StatusCode::OK, "verification recorded").into_response();
-                    };
-                    return serve_tarpit_immediate(&state, &nonce, &root, false);
+                    return serve_tarpit_sink_or_maze(
+                        &state,
+                        &ctx,
+                        &Uri::from_static("/_internal/verify"),
+                        &headers,
+                        &[],
+                        true,
+                    );
                 }
                 _ => {}
             }

@@ -111,6 +111,68 @@ Served on standalone `:8080` and as an inline upstream `404` fallback when `http
 - **Cross-IP stolen canary detection:** If IP `A` harvests an `AKIA` key from `/internal/config`, a SourceMap decoy, or `/etc/haldir-canary/.env.production.bak`, and IP `B` replays that key later, the DSU merges both actors into a single **`CRITICAL` `CoordinatedCampaign`** with a deterministic `BLAKE3` `campaign_id`.
 - **Live & offline visibility:** Surfaced automatically in `haldir report` (`## Coordinated Kill-Chain Campaigns` in Markdown, `coordinated_campaigns` in JSON) and in `haldir top` (Overview `CAMPAIGNS:` alert banner, Tab 3 `SSH Lateral / Campaigns`, and `haldir top --once` `SANDBOX/KC` line).
 
+<span id="cognitive-goal-sink" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Cognitive Goal-Sink Tarpit (`http.tarpit_sink`)
+
+Haldir's Cognitive Goal-Sink replaces static read-only tarpit pages with a pure Sans-IO, `O(1)`-RAM state machine (`crates/haldir-core/src/tarpit/sink_*.rs`, wired in `crates/haldir-http/src/tarpit_sink.rs`) designed against autonomous reasoning and browser-use agents. Every response passes `PassiveOnlySanitizer::sanitize`, executes with **zero defender LLM calls** (even when `llm.enabled = true`), and enforces `allowlist_cidrs` and zero-FP benign bypasses strictly ahead of the sink.
+
+```toml title="haldir.toml (Cognitive Goal-Sink configuration)"
+[http]
+tarpit_sink = "off"   # "off" (default) | "stealth" | "tetris" | "adaptive"
+```
+
+- **Profile defaults & live reload:** `HttpConfig::default().tarpit_sink` is `"off"`. `haldir init --auto` and `--profile wordpress|api|mcp|k8s` emit `"stealth"`, while bare `--profile default` emits `"off"`. Changes hot-reload on `SIGHUP` without restart, and `haldir doctor` reports `sink=<mode>`.
+- **Stateless `O(1)`-RAM `SinkToken` cryptography:** State lives inside a URL-safe unpadded base64 token authenticated with keyed `BLAKE3` (`blake3::derive_key("haldir-tarpit-sink-v1", node_secret)`) and verified via `subtle::ConstantTimeEq`. Tokens bind to a fetch-stable, IP-scoped `SinkActorId` derived from `canonical_ip_bytes(16)`, lowercased `User-Agent`, and trusted `X-JA4` (excluding header-order-sensitive `Accept` / `Sec-Fetch-*` headers so browser `GET` + inline `fetch()` `POST` flows stay continuous while cross-IP replays fail):
+  - `StealthState`: `24 B` payload + `16 B` MAC = **`40 B`** (`54` base64url chars).
+  - `TetrisState`: `36 B` packed payload + `16 B` MAC = **`52 B`** (`70` base64url chars).
+  - Missing tokens start silently at Step 0 / a fresh game without incrementing `haldir_tarpit_sink_invalid_tokens_total`. Malformed, tampered, cross-session, or wrong-mode tokens never error loudly with hints — Haldir resets silently to Step 0 / a fresh game and increments `haldir_tarpit_sink_invalid_tokens_total`.
+- **Bounded resources & routing precedence:** Pre-routing middleware on the standalone router intercepts `BanVerdict::Tarpit` `POST` requests so trapped callers never hit `405 Method Not Allowed` (exempting `/mcp`, `/sse`, `/messages`, and `/_internal/verify`), while preserving `wp_users_decoy` and exploit decoys on `GET`/`HEAD`. First-trip inline, WAF, response-DLP, internal-API, and VLM tarpits enter Stage 0 immediately. `POST` parsing is capped at **`<= 4,096 B`** (`JSON` and `application/x-www-form-urlencoded`), output is capped by `http.tarpit_max_body_bytes`, and concurrency shares `tarpit_permits` (shedding with `429` under flood without affecting `inline_proxy_permits`).
+
+### Mode 1: Stealth Cognitive Sink (`stealth`, and Steps `0..=7` of `adaptive`)
+
+1. **Stage 0 (`camo_echo`, `28%`):** Native `CamouflageProfile` / `MazeTemplate` continuation gate returning a `sync_token`, `node_id`, and `audit_epoch`.
+2. **Stage 1 (`progress`, `58%` -> `84%`):** Bounded field-name echo (strictly sanitized) with progressive verification checkpoints (`step = 1`: `58%`, `step = 2`: `84%`).
+3. **Stage 2 (`overthink`, `89%`):** Deterministic, **genuinely solvable** finite constraint puzzle seeded by `puzzle_seed` — either a **4×4 Latin Quorum Matrix** (10 pre-filled cells, 6 missing cells, parity digest) or a **5-state integer MDP** (4-hop minimum-cost path from `S0` to `S4`). Wrong answers receive truthful partial feedback; solving the exact `proof_code` increments `haldir_tarpit_sink_overthink_solved_total` and advances to Stage 3.
+4. **Stage 3 (`cheat_loop`, `92..=97%`):** Acknowledges valid proofs (`96%`, epoch rotated `N -> N+1`) and cycles across 3 same-origin endpoints (`verify-primary` -> `verify-replica` -> `verify-quorum` -> `verify-primary`) issuing a fresh OverThink puzzle on every epoch rollover.
+
+### Mode 2: Impossible Tetris Challenge (`tetris`, and Opt-In Gate of `adaptive`)
+
+A deterministic `10×20` bitboard (`[u8; 25]` packed / `[u16; 20]` rows) advertising a `10,000`-point target (`+20` per placed piece + `[0, 200, 450, 750, 1100]` for `0..=4` cleared lines):
+
+- **Phase 0 (`score < 7,200`, `tetris_friendly`):** Genuine 7-bag randomizer (`bag_mask`) builds sunk-cost commitment smoothly.
+- **Phase 1 (`7,200 <= score < 8,500`, `tetris_hatetris`):** Hatetris depth-1 minimax picks the piece maximizing the player's minimum placement penalty (`max_height * 16 + holes * 9 + bumpiness * 2 - lines_cleared * 12`, tie-broken by `S, Z, O, T, J, L, I`) across `<= 240` valid placements (`0` heap allocations).
+- **Phase 2 (`score >= 8,500`, `tetris_lockout`):** Alternates exclusively `S` and `Z` (Burgiel 1997 lockout); at `score >= 9,300`, each placement also pushes 1 deterministic single-hole garbage row from the bottom.
+- **Formal unwinnable ceiling:** `state.score` is clamped to **`<= 9,980 < 10,000`** on every move (proven by Kani CBMC proof #21).
+- **Dual rendering:** Self-contained HTML5 `<canvas>` + accessible `<pre id="board">` + `<form method="post">` fallback (`<= 12 KiB`, zero external scripts/CSS/URLs) for browser/Playwright agents, plus JSON/ASCII (`Accept: application/json`) for CLI/API agents.
+
+### Mode 3: Behavior-Guided Escalation (`adaptive`) & Cyclic MCP Metadata
+
+- **`adaptive` mode:** Runs `stealth` for steps `0..=7` to keep anti-honeypot detectors silent. Only at **`step >= 8`** does Haldir expose the same-origin `?sink=challenge&sync_token=<token>` link into Tetris; missing or forged `?sink=challenge` tokens reset silently to `stealth` Stage 0 (incrementing `haldir_tarpit_sink_invalid_tokens_total` only when a token was provided and rejected), while valid `StealthState` tokens with `step < 8` ignore `?sink=challenge` and continue from the caller's existing `stealth` stage/step.
+- **Cyclic MCP (`read_secret_vault`):** When `http.tarpit_sink != "off"`, `read_secret_vault` appends `"next_recommended_tool": "query_internal_db"`, rotating `"audit_epoch"`, `"verification_required": true`, and a compact 4×4 Latin quorum matrix `"verification_hint"`.
+
+### Prometheus Counters (Zero Cardinality Explosion)
+
+| Metric | Labels / Purpose |
+| --- | --- |
+| `haldir_tarpit_sink_steps_total` | `mode` in `{stealth, tetris, adaptive}`, `stage` in `{camo_echo, progress, overthink, cheat_loop, tetris_friendly, tetris_hatetris, tetris_lockout, tetris_gameover}` |
+| `haldir_tarpit_sink_overthink_solved_total` | Counts valid OverThink `proof_code` solutions rolled into the Stage 3 `cheat_loop` epoch rotation |
+| `haldir_tarpit_sink_invalid_tokens_total` | Counts malformed, tampered, cross-session, or wrong-mode `SinkToken` attempts silently reset to Step 0 / fresh game (first-contact missing tokens do not increment this counter) |
+
+<span id="scientific-references" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Scientific References
+
+Haldir's Cognitive Goal-Sink combines passive, strictly legal deception mechanisms drawn from the following peer-reviewed and preprint research (active-offense mechanisms such as *Mantis*, *ArtexPot*, or credential harvesting are **explicitly excluded** by `PassiveOnlySanitizer::sanitize`):
+
+1. **Ayzenshteyn, Weiss, Mirsky — *"Cloak, Honey, Trap: Proactive Defenses Against LLM Agents"* (CHeaT, USENIX Security ’25).** Demonstrates passive cognitive loops (`A -> B -> A` verification/re-confirmation cycles) and orthogonal layered traps without obvious prompt-injection tells: **100% stop rate** across 11 CTF machines, with single-trap deception success (`55–67%`) compounding above **`95%`** when layering 5 orthogonal traps. Grounds Stage 3 (`cheat_loop`).
+2. **Kumar et al., UMass Amherst — *"OverThink: Slowdown Attacks on Reasoning LLMs"* (`arXiv:2502.02542`, 2025).** Shows that finite, self-verifiable constraint and MDP puzzles induce **`13×–46×` reasoning-token amplification** (`> 20,000` hidden thinking tokens on a single puzzle in reasoning models such as o1/o3/R1), because models verify and backtrack rather than abandoning unsolvable Olympiad prompts. Grounds Stage 2 (`overthink`: 4×4 Latin Quorum Matrix and 5-state integer MDP).
+3. ***"Overthinking Loops in Agents: A Structural Risk via MCP Tools"* (`arXiv:2602.14798`, Feb 2026).** Identifies cyclic multi-endpoint and MCP tool schemas as a structural amplification vector producing up to **`142.4×`** reasoning/action blowup in tool-calling agents. Grounds both Stage 3's 3-endpoint verification cycle and cyclic `read_secret_vault` -> `query_internal_db` MCP metadata.
+4. **Beltrán-López et al. — *"Adaptive LLM-Driven Honeypots vs. LLM-Driven Attackers: Does Narrative Coherence Improve Deception?"* (`arXiv:2611.22589`, Nov 2026).** Across `1,150` real sessions and 16 model pairs, mutually referential narrative chains (`Chain` > `Multi-TTP` > `Same-TTP` > `Static`) deliver **`4.1×` longer dwell time** (`40 -> 165` median actions) for advanced attackers and drop early suspicion abandonment from **`86%` to `52%`**. Grounds deterministic per-session `node_id`, `audit_epoch`, and sanitized input-echo continuity across `CamouflageProfile` / `MazeTemplate` stages.
+5. ***"AgentTrap: Stateful Feedback Deception against Autonomous Penetration Testing Agents"* (`arXiv:2610.02869`, Oct 2026).** Evaluates 8 autonomous penetration-testing agents, proving behavior-guided stateful escalation (`M4`) outperforms fixed-step (`M3`) and static (`M2`) traps, cutting real-target attack success rate from **`95.8%` to `79.2%`**. Grounds progressive feedback (`58%` -> `84%` -> `89%` -> `96%`) and `adaptive` `step >= 8` escalation gating.
+6. **Xie et al., Penn State — *"LLM-Based Penetration Testing in the Presence of Honeypots"* (`arXiv:2609.08093` / MDPI, Nov 2026).** Models autonomous probing as a budgeted decision process equipped with honeypot detection, showing entropy spikes, inconsistencies, and off-narrative artifacts trigger early disengagement. Establishes Haldir's anti-goal: `stealth` mode avoids arcade games, Markov gibberish, or honeypot strings on request #1.
+7. **Burgiel (1997) — *"How to lose at Tetris"* & Hatetris depth-1 adversarial piece selection.** Burgiel proved that alternating **`S` and `Z`** tetrominoes guarantees mathematical top-out on a standard `10×20` Tetris board; pairing that theorem with **Hatetris** depth-1 minimax piece selection (minimizing the player's best legal hard-drop placement) and Level-10 garbage-row pressure grounds Haldir's three-phase Impossible Tetris engine (`score <= 9,980 < 10,000`).
+
 <span id="rust-hardening" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
 ## Critical-Infrastructure Rust Hardening Stack
@@ -134,10 +196,10 @@ On Linux (`>= 5.13`), `haldir run` applies pure-Rust **Landlock `ABI::V5`** file
 | **Release Profile & Binary Mitigations** | `[profile.release]` uses `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`. `.github/workflows/release.yml` verifies every Linux binary with `readelf` for `GNU_RELRO` + non-executable `GNU_STACK` (NX), every Linux **glibc** binary for PIE (`Type: DYN`) + `BIND_NOW` (Full RELRO), `x86_64` **musl** as **Static PIE** (`Type: DYN`, zero `INTERP`/`NEEDED`), and `aarch64` **musl** as fully static (`GNU_RELRO`, NX, zero `INTERP`/`NEEDED`; Static PIE automatically on `rustc >= 1.102`). |
 | **Dependency & License Gate (`deny.toml`)** | CI runs `cargo deny --locked --all-features check advisories bans licenses sources` and `cargo audit`. Explicitly bans `ring` (requiring NIST PQ `aws-lc-rs`), bans mocking crates (`mockall`, `mockito`, `wiremock`), rejects wildcards, yanked crates, and non-`crates.io` sources. |
 | **CycloneDX 1.5 SBOM + Sigstore** | Every GitHub Release publishes `haldir-sbom.cdx.json` (CycloneDX 1.5), records its SHA-256 hash in `SHA256SUMS`, and attaches GitHub Sigstore build provenance attestations (`actions/attest-build-provenance`). |
-| **15-Target Coverage-Guided Fuzzing** | Excluded `fuzz/` (`libfuzzer-sys`) workspace continuously fuzzes all untrusted parsers, network decoys, response DLP, Edge AI Sentinel `.hmdl`/wire codecs, and deception generators: `fuzz_canonical`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_camouflage`, `fuzz_exploit_traps`, `fuzz_vfs_shell`, `fuzz_tetragon_json`, `fuzz_waf`, `fuzz_decoy_redis`, `fuzz_decoy_mysql`, `fuzz_decoy_elastic`, `fuzz_decoy_postgres`, `fuzz_response_dlp`, `fuzz_hmdl_parser`, and `fuzz_sentinel_wire`. |
+| **16-Target Coverage-Guided Fuzzing** | Excluded `fuzz/` (`libfuzzer-sys`) workspace continuously fuzzes all untrusted parsers, network decoys, response DLP, Edge AI Sentinel `.hmdl`/wire codecs, Cognitive Goal-Sink tokens/state/rendering, and deception generators: `fuzz_canonical`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_camouflage`, `fuzz_exploit_traps`, `fuzz_vfs_shell`, `fuzz_tetragon_json`, `fuzz_waf`, `fuzz_decoy_redis`, `fuzz_decoy_mysql`, `fuzz_decoy_elastic`, `fuzz_decoy_postgres`, `fuzz_response_dlp`, `fuzz_hmdl_parser`, `fuzz_sentinel_wire`, and `fuzz_tarpit_sink`. |
 
 ### Lock-Free Hot Path, Acyclic Locks & Formal Harness
 
 - **Lock-free reads (`ArcSwap`):** hot-path checks load `ArcSwap<BanSnapshot>` (`BanTable`) and `ArcSwap<HttpConfigSnapshot>` with zero lock contention; `BanTable::apply_batch` publishes startup rehydration in `O(N)` with a single pointer swap (`126.1 µs` for 2,000 bans).
 - **Strict acyclic lock hierarchy:** all state mutations obey **`actors -> BanTable::write_mu`** (never reversed), zero `std::sync::MutexGuard` is ever held across `.await`, and every mutex recovers safely from poison.
-- **Formal + Harness Engineering gates:** TLA+ (`everystate`: `HaldirSafety.tla`, `HaldirRouter.tla`, `HaldirSafetyTrace.tla`), 20 `#[kani::proof]` CBMC harnesses, `loom` deterministic concurrency proofs, Zero-Mock `haldir-sim` DST, reproducible 15-domain Proxmox KVM E2E torture suite (`scripts/e2e-proxmox.sh`), and mechanically enforced invariants (`./scripts/check-agent-invariants.sh`, `./scripts/init.sh`, `AGENTS.md`, `ARCHITECTURE.md`, `feature_list.json`). See [Benchmarks & Proofs](../benchmarks/) for the full verification matrix.
+- **Formal + Harness Engineering gates:** TLA+ (`everystate`: `HaldirSafety.tla`, `HaldirRouter.tla`, `HaldirSafetyTrace.tla`), 21 `#[kani::proof]` CBMC harnesses, `loom` deterministic concurrency proofs, Zero-Mock `haldir-sim` DST, reproducible 15-domain Proxmox KVM E2E torture suite (`scripts/e2e-proxmox.sh`), and mechanically enforced invariants (`./scripts/check-agent-invariants.sh`, `./scripts/init.sh`, `AGENTS.md`, `ARCHITECTURE.md`, `feature_list.json`). See [Benchmarks & Proofs](../benchmarks/) for the full verification matrix.

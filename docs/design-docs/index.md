@@ -26,6 +26,8 @@ Central registry of Haldir's architectural design documents, formal verification
 | [2026-12-21-peer-pq-tls-mtls-design.md](../superpowers/specs/2026-12-21-peer-pq-tls-mtls-design.md) | Self-contained PQ-TLS 1.3 (`X25519MLKEM768`) + mandatory mTLS peer federation, fail-closed public `http://` guard, and `haldir peer init-tls`/`issue-cert` Ed25519 PKI | Shipped (`v0.2.19`) |
 | [2026-12-21-edge-ai-behavioral-sidecar-design.md](../superpowers/specs/2026-12-21-edge-ai-behavioral-sidecar-design.md) | Haldir Sentinel Edge AI behavioral micro-sidecar (`< 500 KiB` musl PIE, `ML-DSA-65` `.hmdl` v1, Landlock `ABI::V5`, `SO_PEERCRED`, zero-latency Unix socket bridge, amended `<= 64 KiB` `haldir` delta) | Verified (`v0.3.0`) |
 | [2026-12-21-haldir-sentinel-edge-ai.md](../superpowers/plans/2026-12-21-haldir-sentinel-edge-ai.md) | Implementation plan for Haldir Sentinel (`haldir-sentinel-proto`, `haldir-sentinel`, `haldir-sentinel-train`) | Completed (`v0.3.0`) |
+| [2026-12-22-cognitive-goal-sink-tarpit-design.md](../superpowers/specs/2026-12-22-cognitive-goal-sink-tarpit-design.md) | Cognitive Goal-Sink Tarpit (`http.tarpit_sink = "off" \| "stealth" \| "tetris" \| "adaptive"`): `O(1)` stateless `BLAKE3` tokens, OverThink 4×4/MDP, CHeaT 3-endpoint loop, 3-phase Hatetris/Burgiel Tetris `< 10,000`, adaptive `step >= 8` gate, cyclic MCP | Implemented (`feat/cognitive-goal-sink-tarpit`) |
+| [2026-12-22-cognitive-goal-sink-tarpit.md](../superpowers/plans/2026-12-22-cognitive-goal-sink-tarpit.md) | Implementation plan for the Cognitive Goal-Sink tarpit (Tasks 1–6) | Completed (branch) |
 
 ## 3. Formal TLA+ Specifications (`formal/tla/`)
 
@@ -37,7 +39,7 @@ Verified via `./scripts/verify-tla.sh` (Rust-native `everystate v0.4.13` with SH
 | [HaldirRouter.tla](../../formal/tla/HaldirRouter.tla) | [HaldirRouter.cfg](../../formal/tla/HaldirRouter.cfg) | Bounded concurrency permits, LLM Tier-1/Tier-2 token & concurrency bulkheads, fail-open inline liveness |
 | [HaldirSafetyTrace.tla](../../formal/tla/HaldirSafetyTrace.tla) | [HaldirSafetyTrace.cfg](../../formal/tla/HaldirSafetyTrace.cfg) | Code-to-model trace refinement verifying real Rust traces exported by `crates/haldir-sim/examples/export_tla_trace.rs` refine `HaldirSafety.tla` |
 
-## 4. Kani CBMC Bounded Proofs (20 Harnesses)
+## 4. Kani CBMC Bounded Proofs (21 Harnesses)
 
 Verified in CI (`formal-kani` job) and locally via `cargo kani -p haldir-core && cargo kani -p haldir-ebpf-common`:
 
@@ -51,14 +53,14 @@ Verified in CI (`formal-kani` job) and locally via `cargo kani -p haldir-core &&
 | `crates/haldir-core/src/proxy_v2.rs` | 1 | PROXY protocol v2 binary header parser bounds (zero panic/OOB) |
 | `crates/haldir-core/src/router/kani_proofs.rs` | 1 | Router bulkhead permit & token budget bounds |
 | `crates/haldir-core/src/sentinel/kani_proofs.rs` | 1 | Sentinel verdict allowlist precedence, shadow-default, & never-`DropIp`/`DropCidr` safety |
-| `crates/haldir-core/src/tarpit/kani_proofs.rs` | 3 | `PassiveOnlySanitizer` & tarpit bounded output invariants |
+| `crates/haldir-core/src/tarpit/kani_proofs.rs` | 4 | `PassiveOnlySanitizer` bounds plus `verify_tarpit_sink_token_tamper_and_tetris_unwinnable` (`40 B` Stealth / `52 B` Tetris wire tamper rejection, domain bounds, panic-freedom, `score <= 9,980 < 10,000`) |
 | `crates/haldir-core/src/vfs/kani_proofs.rs` | 1 | SSH decoy VFS inode/byte quota & path confinement |
 | `crates/haldir-core/src/waf/kani_proofs.rs` | 4 | Zero-Rule WAF bounded decoding, traversal exclusion, `AdaptiveRateGuard`, `ScriptProbeGuard` bounds/dedup, and panic-freedom |
 | `crates/haldir-ebpf-common/src/lib.rs` | 2 | XDP `evaluate_xdp_lookup` & `evaluate_xdp_lookup_with_cidr` allowlist & tarpit precedence |
 
-## 5. Coverage-Guided Fuzz Targets (`fuzz/fuzz_targets/`, 15 Targets)
+## 5. Coverage-Guided Fuzz Targets (`fuzz/fuzz_targets/`, 16 Targets)
 
-`fuzz_canonical.rs`, `fuzz_proxy_v2.rs`, `fuzz_sanitizer.rs`, `fuzz_camouflage.rs`, `fuzz_exploit_traps.rs`, `fuzz_vfs_shell.rs`, `fuzz_tetragon_json.rs`, `fuzz_waf.rs`, `fuzz_decoy_redis.rs`, `fuzz_decoy_mysql.rs`, `fuzz_decoy_elastic.rs`, `fuzz_decoy_postgres.rs`, `fuzz_response_dlp.rs`, `fuzz_hmdl_parser.rs`, and `fuzz_sentinel_wire.rs`.
+`fuzz_canonical.rs`, `fuzz_proxy_v2.rs`, `fuzz_sanitizer.rs`, `fuzz_camouflage.rs`, `fuzz_exploit_traps.rs`, `fuzz_vfs_shell.rs`, `fuzz_tetragon_json.rs`, `fuzz_waf.rs`, `fuzz_decoy_redis.rs`, `fuzz_decoy_mysql.rs`, `fuzz_decoy_elastic.rs`, `fuzz_decoy_postgres.rs`, `fuzz_response_dlp.rs`, `fuzz_hmdl_parser.rs`, `fuzz_sentinel_wire.rs`, and `fuzz_tarpit_sink.rs`.
 
 ## 6. Project-Local Engineering Skills (`.agents/skills/`)
 
@@ -67,3 +69,13 @@ Verified in CI (`formal-kani` job) and locally via `cargo kani -p haldir-core &&
 - [haldir-security-audit](../../.agents/skills/haldir-security-audit/SKILL.md)
 - [haldir-proxmox-profiling](../../.agents/skills/haldir-proxmox-profiling/SKILL.md)
 - [haldir-rust-hardening](../../.agents/skills/haldir-rust-hardening/SKILL.md)
+
+## 7. Scientific References (Cognitive Goal-Sink Tarpit)
+
+1. Ayzenshteyn, Weiss, Mirsky — *"Cloak, Honey, Trap: Proactive Defenses Against LLM Agents"* (**USENIX Security ’25**): passive cognitive loops and 5-layer trap composition (100% stop rate across 11 CTF machines; single-trap `55–67%` -> `> 95%` layered).
+2. Kumar et al. — *"OverThink: Slowdown Attacks on Reasoning LLMs"* (`arXiv:2502.02542`): finite self-verifiable constraint/MDP puzzles amplifying reasoning tokens `13×–46×` (`> 20,000` hidden thinking tokens).
+3. *"Overthinking Loops in Agents: A Structural Risk via MCP Tools"* (`arXiv:2602.14798`): cyclic multi-endpoint and MCP tool schemas driving up to `142.4×` agent overthinking amplification.
+4. Beltrán-López et al. — *"Adaptive LLM-Driven Honeypots vs. LLM-Driven Attackers: Does Narrative Coherence Improve Deception?"* (`arXiv:2611.22589`, `1,150` sessions, 16 model pairs): mutually referential narrative chains (`4.1×` dwell time `40 -> 165` median actions; abandonment `86% -> 52%`).
+5. *"AgentTrap: Stateful Feedback Deception against Autonomous Penetration Testing Agents"* (`arXiv:2610.02869`, 8 agents): behavior-guided stateful escalation (`M4` > `M3` > `M2`; real-target ASR `95.8% -> 79.2%`).
+6. Xie et al. — *"LLM-Based Penetration Testing in the Presence of Honeypots"* (`arXiv:2609.08093` / MDPI 2026): honeypot-detector-equipped budgeted probing driving our `stealth` anti-goal (no off-narrative artifacts on request #1).
+7. Burgiel (1997) — *"How to lose at Tetris"* & Hatetris depth-1 minimax: alternating `S`/`Z` guaranteed top-out paired with worst-piece depth-1 minimax (`score <= 9,980 < 10,000`).

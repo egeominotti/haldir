@@ -121,3 +121,10 @@ path = "fuzz_targets/fuzz_sentinel_wire.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_tarpit_sink"
+path = "fuzz_targets/fuzz_tarpit_sink.rs"
+test = false
+doc = false
+bench = false

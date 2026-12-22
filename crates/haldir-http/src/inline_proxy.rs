@@ -8,16 +8,11 @@ use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use haldir_core::{
-    CanonicalError, CanonicalPath, CoreEffect, Observation, normalize_path, normalize_path_cow,
-};
+use haldir_core::{CanonicalError, CoreEffect, Observation, normalize_path_cow};
 use haldir_enforce::BanVerdict;
 use tracing::warn;
 
-use crate::context::{
-    extract_all_credential_hashes, resolve_fingerprint_hex, resolve_request_context,
-    scan_headers_iter,
-};
+use crate::context::{extract_all_credential_hashes, resolve_request_context, scan_headers_iter};
 use crate::decisions::count_decision;
 use crate::discovery_bait::finalize_inline_response;
 use crate::http_guards::{
@@ -27,7 +22,7 @@ use crate::http_guards::{
 use crate::persist::{evaluate_and_apply, now_unix_ms};
 use crate::proxy_headers::prepare_upstream_headers;
 use crate::state::{HttpState, PeerInfo, RequestContext};
-use crate::tarpit_stream::serve_tarpit_node;
+use crate::tarpit_sink::serve_tarpit_sink_from_inline;
 use crate::vlm_traps::{handle_verify_get, handle_verify_post};
 
 const UPSTREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
@@ -36,7 +31,7 @@ enum InlineDecision {
     Forward,
     BadRequest(&'static str),
     Block,
-    Tarpit { session_id: String, path: CanonicalPath, accept_json: bool },
+    Tarpit { read_body: bool },
 }
 
 /// Builds the fail-open streaming inline reverse-proxy router with bulkhead isolation.
@@ -57,7 +52,7 @@ async fn handle_inline_proxy(
         proxy_v2_ip: None,
     });
     let ctx = resolve_request_context(peer, req.method().as_str(), req.headers(), &state);
-    let decision = match decide_inline(&state, &ctx, req.method(), req.uri(), req.headers()) {
+    let decision = match decide_inline(&state, &ctx, req.uri(), req.headers()) {
         Ok(d) => d,
         Err(reason) => {
             metrics::counter!("haldir_inline_fail_open_total").increment(1);
@@ -72,9 +67,9 @@ async fn handle_inline_proxy(
             count_decision("block");
             drop_close_response()
         }
-        InlineDecision::Tarpit { session_id, path, accept_json } => {
+        InlineDecision::Tarpit { read_body } => {
             count_decision("tarpit");
-            serve_tarpit_node(&state, &session_id, &path, accept_json)
+            serve_tarpit_sink_from_inline(&state, &ctx, req, read_body).await
         }
         InlineDecision::Forward => {
             let bait = crate::internal_api_bait::maybe_handle_wp_users_decoy(&state, &ctx, req.method().as_str(), req.uri(), req.headers())
@@ -102,7 +97,6 @@ async fn handle_inline_proxy(
 fn decide_inline(
     state: &HttpState,
     ctx: &RequestContext,
-    method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
 ) -> Result<InlineDecision, &'static str> {
@@ -117,16 +111,7 @@ fn decide_inline(
         now_ms,
     ) {
         BanVerdict::Drop => return Ok(InlineDecision::Block),
-        BanVerdict::Tarpit => {
-            let Ok(path) = normalize_path(uri.path()).or_else(|_| normalize_path("/")) else {
-                return Ok(InlineDecision::Block);
-            };
-            return Ok(InlineDecision::Tarpit {
-                session_id: resolve_fingerprint_hex(ctx, method.as_str(), headers),
-                path,
-                accept_json: accepts_json(headers),
-            });
-        }
+        BanVerdict::Tarpit => return Ok(InlineDecision::Tarpit { read_body: true }),
         BanVerdict::Allow => {}
     }
 
@@ -158,28 +143,12 @@ fn decide_inline(
     );
     for effect in effects {
         match effect {
-            CoreEffect::ServeTarpit => {
-                let path = CanonicalPath::try_from(canonical.into_owned())
-                    .or_else(|_| normalize_path("/"))
-                    .map_err(|_| "invalid_path")?;
-                return Ok(InlineDecision::Tarpit {
-                    session_id: resolve_fingerprint_hex(ctx, method.as_str(), headers),
-                    path,
-                    accept_json: accepts_json(headers),
-                });
-            }
+            CoreEffect::ServeTarpit => return Ok(InlineDecision::Tarpit { read_body: false }),
             CoreEffect::DenyBlocked => return Ok(InlineDecision::Block),
             _ => {}
         }
     }
     Ok(InlineDecision::Forward)
-}
-
-fn accepts_json(headers: &HeaderMap) -> bool {
-    headers
-        .get("accept")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.contains("application/json"))
 }
 
 async fn forward_upstream(
@@ -204,11 +173,7 @@ async fn forward_upstream(
         BanVerdict::Tarpit => {
             drop(permit);
             count_decision("tarpit");
-            let Ok(path) = normalize_path(req.uri().path()).or_else(|_| normalize_path("/")) else {
-                return drop_close_response();
-            };
-            let session_id = resolve_fingerprint_hex(ctx, req.method().as_str(), req.headers());
-            return serve_tarpit_node(state, &session_id, &path, accepts_json(req.headers()));
+            return serve_tarpit_sink_from_inline(state, ctx, req, true).await;
         }
         BanVerdict::Allow => count_decision("allow"),
     }
@@ -247,6 +212,7 @@ async fn forward_upstream(
             policy.is_allowlisted(client_ip),
         )
     };
+    let inbound_sink_headers = crate::tarpit_sink::capture_inbound_sink_headers(state, ctx, &parts.headers);
     let sentinel_frame = crate::sentinel_hook::build_inline_frame(state, ctx, &parts.method, &parts.uri, &parts.headers);
     prepare_upstream_headers(
         &mut parts.headers,
@@ -291,6 +257,7 @@ async fn forward_upstream(
         ctx,
         &parts.method,
         parts.uri.path(),
+        &inbound_sink_headers,
         upstream_resp,
         out_headers,
         permit,

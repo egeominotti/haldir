@@ -295,11 +295,12 @@ jobs:
               "fuzz_response_dlp",
               "fuzz_sanitizer",
               "fuzz_sentinel_wire",
+              "fuzz_tarpit_sink",
               "fuzz_tetragon_json",
               "fuzz_vfs_shell",
               "fuzz_waf",
           ]
-          assert len(bins) == 15 and bins == expected, f"unexpected fuzz targets: {bins}"
+          assert len(bins) == 16 and bins == expected, f"unexpected fuzz targets: {bins}"
           print(f"Verified {len(bins)} fuzz targets: {bins}")
           '
 

@@ -8,6 +8,7 @@ pub mod correlator;
 pub mod enforcement;
 pub mod exploit_traps;
 pub mod mcp_trap;
+mod mcp_trap_cyclic;
 pub mod policy;
 pub mod proxy_v2;
 pub mod router;
@@ -56,9 +57,9 @@ pub use exploit_traps::{
 };
 pub use mcp_trap::{
     MCP_BAIT_TOOL_NAMES, MCP_DECOY_PROMPTS, MCP_DECOY_RESOURCES, McpCanaryMaterial,
-    McpSessionProgress, McpTrapOutput, advance_mcp_tool_call, mcp_prompt_definitions_json,
-    mcp_resource_definitions_json, mcp_tool_definitions_json, render_mcp_prompt_get,
-    render_mcp_resource_read,
+    McpSessionProgress, McpTrapOutput, advance_mcp_tool_call, advance_mcp_tool_call_with_sink,
+    mcp_prompt_definitions_json, mcp_resource_definitions_json, mcp_tool_definitions_json,
+    render_mcp_prompt_get, render_mcp_resource_read,
 };
 pub use policy::{
     BlockedAiSink, CanaryConfig, ClassifierConfig, ConfigError, DecoyServicesConfig,
@@ -76,8 +77,12 @@ pub use sentinel::{
     sign_verdict_mac, status_flags_for_http_code, validate_sentinel_verdict, verify_verdict_mac,
 };
 pub use tarpit::{
-    CamouflageProfile, CognitiveTarpit, MazeTemplate, PassiveDirectiveKind, PassiveOnlySanitizer,
-    SafeDeceptionPayload, SanitizerViolation, TarpitResponse,
+    CamouflageProfile, CognitiveTarpit, MazeTemplate, OverThinkPuzzle, PassiveDirectiveKind,
+    PassiveOnlySanitizer, SafeDeceptionPayload, SanitizerViolation, SinkActorId, SinkPayload,
+    SinkRender, SinkSubmission, StealthState, TETRIS_MAX_SCORE, TETRIS_TARGET_SCORE,
+    TarpitResponse, TarpitSinkMode, TetrisState, decode_sink_token, derive_sink_actor_id,
+    encode_sink_token, evaluate_tarpit_sink, generate_overthink_puzzle, step_stealth_sink,
+    tetris_apply_move,
 };
 pub use vfs::{
     BuiltinResult, MAX_CHAIN_SEGMENTS, MAX_SHELL_OUTPUT_BYTES, MAX_VFS_FILE_BYTES, MAX_VFS_INODES,

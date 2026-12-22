@@ -1316,3 +1316,81 @@ haldir_landlock_enforced 1
     let _ = apply_runtime_sandbox(&cfg, None);
     assert_eq!(last_sandbox_enforced_gauge(), 0.0);
 }
+
+#[test]
+fn test_init_profiles_and_auto_emit_tarpit_sink_and_doctor_reports_sink() {
+    use haldir_core::TarpitSinkMode;
+
+    let bin = env!("CARGO_BIN_EXE_haldir");
+    let cases = [
+        (&["init", "--profile", "default"][..], "off", TarpitSinkMode::Off),
+        (&["init", "--profile", "wordpress"][..], "stealth", TarpitSinkMode::Stealth),
+        (&["init", "--profile", "api"][..], "stealth", TarpitSinkMode::Stealth),
+        (&["init", "--profile", "mcp"][..], "stealth", TarpitSinkMode::Stealth),
+        (&["init", "--profile", "k8s"][..], "stealth", TarpitSinkMode::Stealth),
+        (&["init", "--auto"][..], "stealth", TarpitSinkMode::Stealth),
+    ];
+
+    for (args, expected_str, expected_mode) in cases {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg_path = dir.path().join("haldir.toml");
+        let data_dir = dir.path().join("data");
+
+        let init_out = Command::new(bin)
+            .args(args)
+            .arg("--output")
+            .arg(&cfg_path)
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .output()
+            .expect("run haldir init");
+        assert!(
+            init_out.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&init_out.stderr)
+        );
+
+        let raw_cfg = std::fs::read_to_string(&cfg_path).expect("read config");
+        let expected_line = format!("tarpit_sink = \"{expected_str}\"");
+        assert!(
+            raw_cfg.contains(&expected_line),
+            "{args:?} missing `{expected_line}` in:\n{raw_cfg}"
+        );
+
+        let val_out = Command::new(bin)
+            .args(["validate-config", "--config"])
+            .arg(&cfg_path)
+            .output()
+            .expect("validate-config");
+        assert!(
+            val_out.status.success(),
+            "{args:?} validate-config failed: {}",
+            String::from_utf8_lossy(&val_out.stderr)
+        );
+
+        let cfg = HaldirConfig::from_toml(&raw_cfg).expect("parse config");
+        cfg.validate().expect("validate config");
+        assert_eq!(cfg.http.tarpit_sink, expected_mode, "{args:?} mode mismatch");
+
+        if matches!(expected_str, "off" | "stealth")
+            && (args.contains(&"default") || args.contains(&"wordpress") || args.contains(&"--auto"))
+        {
+            let doc_out = Command::new(bin)
+                .args(["doctor", "--config"])
+                .arg(&cfg_path)
+                .output()
+                .expect("run haldir doctor");
+            assert!(
+                doc_out.status.success(),
+                "{args:?} doctor failed: {}",
+                String::from_utf8_lossy(&doc_out.stderr)
+            );
+            let doc_stdout = String::from_utf8_lossy(&doc_out.stdout);
+            let expected_kv = format!("sink={expected_str}");
+            assert!(
+                doc_stdout.contains(&expected_kv),
+                "{args:?} doctor output missing `{expected_kv}`:\n{doc_stdout}"
+            );
+        }
+    }
+}

@@ -38,6 +38,8 @@ mod sentinel_io;
 pub mod standalone;
 pub mod state;
 pub mod stealth_bait;
+pub mod tarpit_sink;
+mod tarpit_sink_parse;
 pub mod tarpit_stream;
 mod tls;
 mod vlm_svg;
