@@ -17,7 +17,7 @@ mod types;
 pub use ops::ActiveBanInfo;
 pub(crate) use ops::{canonicalize_net, is_allowlisted};
 use apply::apply_to_snapshot;
-use ops::prune_expired;
+use ops::{prune_expired, reserve_batch_maps};
 use types::{BanSnapshot, RuleEntry, WorkloadKey, WorkloadKeyRef, WorkloadLookup};
 
 /// Default hard cap on tracked rules per table (`ip_rules`, `session_rules`, `workload_rules`).
@@ -197,6 +197,9 @@ impl BanTable {
         let mut changed = false;
         if crossed_prune_interval(prev, count) {
             changed |= prune_expired(&mut next, now_ms);
+        }
+        if cmds.len() >= 16 {
+            reserve_batch_maps(&mut next, cmds, now_ms, self.max_entries);
         }
         for cmd in cmds {
             changed |= apply_to_snapshot(&mut next, cmd, now_ms, self.max_entries);

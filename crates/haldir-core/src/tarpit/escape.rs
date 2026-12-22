@@ -1,4 +1,6 @@
-use super::html_entities::decode_html_entities_lenient;
+use std::borrow::Cow;
+
+use super::html_entities::decode_html_entities_lenient_lower;
 
 const MAX_ESCAPE_PASSES: usize = 4;
 
@@ -15,74 +17,72 @@ fn is_safe_decoded_ascii(ch: char) -> bool {
     ch.is_ascii() && (!ch.is_ascii_control() || matches!(ch, '\n' | '\r' | '\t'))
 }
 
-fn decode_escapes_once(input: &str) -> (String, bool) {
+fn decode_escape_at(bytes: &[u8], idx: usize) -> Option<(char, usize)> {
+    let next = bytes.get(idx.saturating_add(1))?;
+    if *next == b'/' {
+        return Some(('/', 2));
+    }
+    if *next == b'\\' {
+        return Some(('\\', 2));
+    }
+    if *next == b'x' {
+        let (h0, h1) = (
+            bytes.get(idx.saturating_add(2))?,
+            bytes.get(idx.saturating_add(3))?,
+        );
+        let ch = char::from((hex_nibble(*h0)? << 4) | hex_nibble(*h1)?);
+        return is_safe_decoded_ascii(ch).then_some((ch.to_ascii_lowercase(), 4));
+    }
+    if *next == b'u' {
+        let (n0, n1, n2, n3) = (
+            hex_nibble(*bytes.get(idx.saturating_add(2))?)?,
+            hex_nibble(*bytes.get(idx.saturating_add(3))?)?,
+            hex_nibble(*bytes.get(idx.saturating_add(4))?)?,
+            hex_nibble(*bytes.get(idx.saturating_add(5))?)?,
+        );
+        let code =
+            (u16::from(n0) << 12) | (u16::from(n1) << 8) | (u16::from(n2) << 4) | u16::from(n3);
+        let ch = char::from_u32(u32::from(code))?;
+        return is_safe_decoded_ascii(ch).then_some((ch.to_ascii_lowercase(), 6));
+    }
+    None
+}
+
+fn decode_escapes_once(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut changed = false;
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
     let mut idx = 0usize;
 
     while let Some(&b) = bytes.get(idx) {
-        if b == b'\\' {
-            if bytes.get(idx.saturating_add(1)) == Some(&b'/') {
-                out.push('/');
-                changed = true;
-                idx = idx.saturating_add(2);
+        if b != b'\\' {
+            if let Some(tail) = input.get(idx..)
+                && let Some(rel) = tail.find('\\')
+            {
+                idx = idx.saturating_add(rel);
                 continue;
             }
-            if bytes.get(idx.saturating_add(1)) == Some(&b'\\') {
-                out.push('\\');
-                changed = true;
-                idx = idx.saturating_add(2);
-                continue;
-            }
-            if bytes.get(idx.saturating_add(1)) == Some(&b'x')
-                && let (Some(&h0), Some(&h1)) = (
-                    bytes.get(idx.saturating_add(2)),
-                    bytes.get(idx.saturating_add(3)),
-                )
-                && let (Some(n0), Some(n1)) = (hex_nibble(h0), hex_nibble(h1))
-            {
-                let ch = char::from((n0 << 4) | n1);
-                if is_safe_decoded_ascii(ch) {
-                    out.push(ch.to_ascii_lowercase());
-                    changed = true;
-                    idx = idx.saturating_add(4);
-                    continue;
-                }
-            }
-            if bytes.get(idx.saturating_add(1)) == Some(&b'u')
-                && let (Some(&h0), Some(&h1), Some(&h2), Some(&h3)) = (
-                    bytes.get(idx.saturating_add(2)),
-                    bytes.get(idx.saturating_add(3)),
-                    bytes.get(idx.saturating_add(4)),
-                    bytes.get(idx.saturating_add(5)),
-                )
-                && let (Some(n0), Some(n1), Some(n2), Some(n3)) =
-                    (hex_nibble(h0), hex_nibble(h1), hex_nibble(h2), hex_nibble(h3))
-            {
-                let code = (u16::from(n0) << 12)
-                    | (u16::from(n1) << 8)
-                    | (u16::from(n2) << 4)
-                    | u16::from(n3);
-                if let Some(ch) = char::from_u32(u32::from(code))
-                    && is_safe_decoded_ascii(ch)
-                {
-                    out.push(ch.to_ascii_lowercase());
-                    changed = true;
-                    idx = idx.saturating_add(6);
-                    continue;
-                }
-            }
-        }
-        if let Some(ch) = input.get(idx..).and_then(|s| s.chars().next()) {
-            out.push(ch);
-            idx = idx.saturating_add(ch.len_utf8());
-        } else {
             break;
+        }
+        if let Some((ch, consumed)) = decode_escape_at(bytes, idx) {
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            if let Some(span) = input.get(copied..idx) {
+                buf.push_str(span);
+            }
+            buf.push(ch);
+            idx = idx.saturating_add(consumed);
+            copied = idx;
+        } else {
+            idx = idx.saturating_add(1);
         }
     }
 
-    (out, changed)
+    if let Some(buf) = out.as_mut()
+        && let Some(tail) = input.get(copied..)
+    {
+        buf.push_str(tail);
+    }
+    out
 }
 
 pub(super) fn check_normalized_views<E>(
@@ -92,24 +92,22 @@ pub(super) fn check_normalized_views<E>(
     if !lower.contains('\\') && !lower.contains('&') {
         return Ok(());
     }
-    let mut current = lower.to_owned();
+    let mut current = Cow::Borrowed(lower);
     for _ in 0..MAX_ESCAPE_PASSES {
         let mut pass_changed = false;
-        if current.contains('&') {
-            let decoded = decode_html_entities_lenient(&current).to_ascii_lowercase();
-            if decoded != current {
-                check(&decoded)?;
-                pass_changed = true;
-                current = decoded;
-            }
+        if current.contains('&')
+            && let Some(decoded) = decode_html_entities_lenient_lower(&current)
+        {
+            check(&decoded)?;
+            pass_changed = true;
+            current = Cow::Owned(decoded);
         }
-        if current.contains('\\') {
-            let (next, changed) = decode_escapes_once(&current);
-            if changed {
-                check(&next)?;
-                pass_changed = true;
-                current = next;
-            }
+        if current.contains('\\')
+            && let Some(next) = decode_escapes_once(&current)
+        {
+            check(&next)?;
+            pass_changed = true;
+            current = Cow::Owned(next);
         }
         if !pass_changed {
             break;

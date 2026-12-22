@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 
 use serde::Serialize;
@@ -60,7 +61,11 @@ impl PassiveOnlySanitizer {
         raw: &str,
         allowed_origin: &str,
     ) -> Result<SafeDeceptionPayload, SanitizerViolation> {
-        let lower = raw.to_ascii_lowercase();
+        let lower = if raw.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(raw.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(raw)
+        };
         check_forbidden_patterns(&lower)?;
 
         let allowed = parse_origin(allowed_origin);

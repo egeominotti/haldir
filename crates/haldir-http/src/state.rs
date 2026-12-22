@@ -245,6 +245,7 @@ pub(crate) struct RequestContext {
 /// for `GET /_haldir/admin/bait-snippet` and atomic reload visibility.
 #[derive(Debug, Clone)]
 pub(crate) struct CachedWebBait {
+    pub(crate) bait_prefix: String,
     pub(crate) audit_path: String,
     pub(crate) html_comment: String,
     pub(crate) json_ld_api_key: String,
@@ -269,15 +270,16 @@ impl CachedWebBait {
             api_key_id,
             DEFAULT_HTTP_API_KEY_SCOPE,
         );
-        let prefix =
+        let bait_prefix =
             derive_stealth_bait_prefix(node_secret, http_cfg.bait_path_prefix.as_deref());
-        let audit_path = format_stealth_bait_path(&prefix, &token);
+        let audit_path = format_stealth_bait_path(&bait_prefix, &token);
         let raw_comment = format_stealth_html_comment(node_secret, &token, &audit_path);
         let html_comment = PassiveOnlySanitizer::sanitize(&raw_comment, &http_cfg.allowed_origin)
             .map(|safe| safe.as_str().to_owned())
             .unwrap_or_default();
         let link_header = format_stealth_link_header(&audit_path);
         Self {
+            bait_prefix,
             audit_path,
             html_comment,
             json_ld_api_key,

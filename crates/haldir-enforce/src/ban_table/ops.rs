@@ -3,11 +3,12 @@ use std::net::IpAddr;
 use std::sync::{Arc, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use haldir_core::canonical_ip;
+use haldir_core::{ActorKey, EnforcementAction, EnforcementCommand, canonical_ip};
 use ipnet::{IpNet, Ipv4Net};
 
 use crate::encode_hex_lower;
 
+use super::apply::finite_expiry_ms;
 use super::{BanSnapshot, BanTable, BanVerdict, RuleEntry};
 
 /// Returns `true` if `ip` (after canonicalizing `::ffff:a.b.c.d` to IPv4) matches `allowlist`.
@@ -57,6 +58,77 @@ pub(super) fn prune_expired(snapshot: &mut BanSnapshot, now_ms: u64) -> bool {
     changed |= prune_rule_map(&mut snapshot.session_rules, now_ms);
     changed |= prune_rule_map(&mut snapshot.workload_rules, now_ms);
     changed
+}
+
+fn reserve_map<K: Eq + std::hash::Hash + Clone, V: Clone>(
+    map: &mut Arc<HashMap<K, V>>,
+    count: usize,
+    max_entries: usize,
+) {
+    if count == 0 {
+        return;
+    }
+    let additional = count.min(max_entries.saturating_sub(map.len()));
+    if additional == 0 {
+        return;
+    }
+    if let Some(inner) = Arc::get_mut(map) {
+        inner.reserve(additional);
+    } else {
+        let mut cloned = HashMap::with_capacity(map.len().saturating_add(additional));
+        for (k, v) in map.iter() {
+            cloned.insert(k.clone(), v.clone());
+        }
+        *map = Arc::new(cloned);
+    }
+}
+
+pub(super) fn reserve_batch_maps(
+    snapshot: &mut BanSnapshot,
+    cmds: &[EnforcementCommand],
+    now_ms: u64,
+    max_entries: usize,
+) {
+    let (mut ip, mut cidr, mut session, mut workload, mut cred) = (0usize, 0, 0, 0, 0);
+    for cmd in cmds {
+        match &cmd.action {
+            EnforcementAction::DropIp { ttl_secs, .. } => {
+                let eff = if *ttl_secs > 0 { *ttl_secs } else { cmd.ttl_secs };
+                if eff > 0 && now_ms < finite_expiry_ms(cmd.created_at_ms, eff) { ip += 1; }
+            }
+            EnforcementAction::DropCidr { ttl_secs, .. }
+            | EnforcementAction::TarpitCidr { ttl_secs, .. } => {
+                let eff = if *ttl_secs > 0 { *ttl_secs } else { cmd.ttl_secs };
+                if eff > 0 && now_ms < finite_expiry_ms(cmd.created_at_ms, eff) { cidr += 1; }
+            }
+            EnforcementAction::TarpitIp { actor, ttl_secs } => {
+                let eff = if *ttl_secs > 0 { *ttl_secs } else { cmd.ttl_secs };
+                if eff > 0 && now_ms < finite_expiry_ms(cmd.created_at_ms, eff) {
+                    match actor {
+                        ActorKey::Ip(_) => ip += 1,
+                        ActorKey::Session { .. } => session += 1,
+                        ActorKey::Workload { .. } => workload += 1,
+                    }
+                }
+            }
+            EnforcementAction::RevokeCredential { .. } => {
+                if cmd.ttl_secs == 0 || now_ms < finite_expiry_ms(cmd.created_at_ms, cmd.ttl_secs) {
+                    cred += 1;
+                }
+            }
+            EnforcementAction::IsolateWorkload { .. } => {
+                if cmd.ttl_secs == 0 || now_ms < finite_expiry_ms(cmd.created_at_ms, cmd.ttl_secs) {
+                    workload += 1;
+                }
+            }
+            EnforcementAction::AuditOnly { .. } => {}
+        }
+    }
+    reserve_map(&mut snapshot.ip_rules, ip, max_entries);
+    reserve_map(&mut snapshot.cidr_rules, cidr, max_entries);
+    reserve_map(&mut snapshot.session_rules, session, max_entries);
+    reserve_map(&mut snapshot.workload_rules, workload, max_entries);
+    reserve_map(&mut snapshot.revoked_credentials, cred, max_entries);
 }
 
 fn now_unix_ms() -> u64 {

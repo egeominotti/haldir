@@ -2,9 +2,8 @@ use std::net::IpAddr;
 
 use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::{HeaderMap, HeaderName};
-use haldir_core::{
-    ActorKey, DeploymentMode, canonical_ip, compute_http_fingerprint, validate_ja4_trusted,
-};
+use haldir_core::actor::compute_http_fingerprint_iter;
+use haldir_core::{ActorKey, DeploymentMode, canonical_ip, validate_ja4_trusted};
 use ipnet::IpNet;
 
 use crate::persist::sha256_bytes;
@@ -88,9 +87,31 @@ pub(crate) fn resolve_request_context(
     }
 }
 
+#[derive(Clone, Copy)]
+struct HeaderNames<'a>(&'a HeaderMap);
+
+struct HeaderNameCursor<'a>(axum::http::header::Keys<'a, axum::http::HeaderValue>);
+
+impl<'a> Iterator for HeaderNameCursor<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(HeaderName::as_str)
+    }
+}
+
+impl<'a> IntoIterator for HeaderNames<'a> {
+    type Item = &'a str;
+    type IntoIter = HeaderNameCursor<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        HeaderNameCursor(self.0.keys())
+    }
+}
+
 fn compute_http_fingerprint_lazy(
     effective_peer_trusted: bool,
-    method: &str,
+    _method: &str,
     headers: &HeaderMap,
 ) -> [u8; 16] {
     let ua = headers.get("user-agent").and_then(|v| v.to_str().ok());
@@ -104,27 +125,7 @@ fn compute_http_fingerprint_lazy(
     } else {
         None
     };
-    let mut stack_names = [""; 64];
-    let mut stack_len = 0usize;
-    let mut overflow: Option<Vec<&str>> = None;
-    for key in headers.keys() {
-        let name = key.as_str();
-        if let Some(vec) = overflow.as_mut() {
-            vec.push(name);
-        } else if let Some(slot) = stack_names.get_mut(stack_len) {
-            *slot = name;
-            stack_len += 1;
-        } else {
-            let mut vec = Vec::with_capacity(headers.keys_len());
-            vec.extend_from_slice(&stack_names);
-            vec.push(name);
-            overflow = Some(vec);
-        }
-    }
-    let header_names: &[&str] = overflow
-        .as_deref()
-        .unwrap_or_else(|| stack_names.get(..stack_len).unwrap_or(&[]));
-    compute_http_fingerprint(method, header_names, ua, ja4)
+    compute_http_fingerprint_iter(HeaderNames(headers), ua, ja4)
 }
 
 pub(crate) fn resolve_fingerprint_hex(
@@ -156,19 +157,18 @@ fn resolve_trusted_client_ip(
     headers: &HeaderMap,
     trusted_proxies: &[IpNet],
 ) -> Option<IpAddr> {
-    if headers.contains_key(&X_HALDIR_CLIENT_IP) {
-        return headers
-            .get_all(&X_HALDIR_CLIENT_IP)
-            .iter()
-            .next_back()
-            .and_then(|v| v.to_str().ok())
+    if let Some(last) = headers.get_all(&X_HALDIR_CLIENT_IP).iter().next_back() {
+        return last
+            .to_str()
+            .ok()
             .and_then(|s| s.trim().parse::<IpAddr>().ok())
             .map(canonical_ip);
     }
 
-    if headers.contains_key(&X_FORWARDED_FOR) {
+    let mut xff = headers.get_all(&X_FORWARDED_FOR).iter();
+    if let Some(last_xff) = xff.next_back() {
         let mut last_valid: Option<IpAddr> = None;
-        'outer: for value in headers.get_all(&X_FORWARDED_FOR).iter().rev() {
+        'outer: for value in std::iter::once(last_xff).chain(xff.rev()) {
             let Ok(raw) = value.to_str() else {
                 break 'outer;
             };
@@ -190,17 +190,13 @@ fn resolve_trusted_client_ip(
         return last_valid;
     }
 
-    if headers.contains_key(&X_REAL_IP) {
-        return headers
-            .get_all(&X_REAL_IP)
-            .iter()
-            .next_back()
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<IpAddr>().ok())
-            .map(canonical_ip);
-    }
-
-    None
+    headers
+        .get_all(&X_REAL_IP)
+        .iter()
+        .next_back()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        .map(canonical_ip)
 }
 
 pub(crate) fn extract_all_credential_hashes(headers: &HeaderMap) -> Vec<[u8; 32]> {

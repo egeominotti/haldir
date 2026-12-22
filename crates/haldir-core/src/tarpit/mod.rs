@@ -1,6 +1,7 @@
 mod camouflage;
 mod camouflage_scan;
 mod commands;
+mod commands_prefilter;
 mod escape;
 mod html_entities;
 #[cfg(kani)]

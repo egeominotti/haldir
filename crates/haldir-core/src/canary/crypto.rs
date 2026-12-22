@@ -2,7 +2,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use super::{CanaryId, CanaryKind};
+use super::{CanaryId, CanaryKind, KeyRing, encode_stateless_frame_bytes};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -59,6 +59,18 @@ pub(super) fn compute_stateless_mac(
     let bytes = mac.finalize().into_bytes();
     let tag_slice = bytes.get(..STATELESS_MAC_LEN)?;
     tag_slice.try_into().ok()
+}
+
+pub(super) fn mint_stateless_bytes_with_keyring(
+    keyring: &KeyRing,
+    kind: CanaryKind,
+    canary_id: CanaryId,
+    scope: &str,
+) -> Option<[u8; STATELESS_TOKEN_B64_LEN]> {
+    let version = keyring.active_version;
+    let mac_tag =
+        compute_stateless_mac(&keyring.active_secret, version, kind, canary_id, scope)?;
+    encode_stateless_frame_bytes(version, canary_id, mac_tag)
 }
 
 pub(super) fn compute_domain_hmac(

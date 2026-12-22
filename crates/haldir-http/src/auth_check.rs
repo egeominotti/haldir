@@ -23,7 +23,7 @@ use crate::http_guards::{bad_request_close_response, has_malicious_hop_by_hop_co
 use crate::persist::{evaluate_and_apply, now_unix_ms};
 use crate::proxy_headers::{has_proxied_check_marker, select_check_method, select_check_raw_uri};
 use crate::state::{HttpConfigSnapshot, HttpState, PeerInfo};
-use crate::stealth_bait::{attach_stealth_headers, mint_polymorphic_bait};
+use crate::stealth_bait::{attach_stealth_headers, mint_stealth_headers_with_prefix};
 use crate::waf_bridge::{detect_exploit_in_headers, exploit_trap_canary_match};
 
 pub(crate) const HEADER_DECISION: &str = "x-haldir-decision";
@@ -252,8 +252,9 @@ fn allow_response_with_bait(
 ) -> Response {
     let mut resp = allow_response();
     if attach_bait {
-        let bait =
-            mint_polymorphic_bait(node_secret, &snap.canary_engine, &snap.policy.http, path, now_ms);
+        let bait = mint_stealth_headers_with_prefix(
+            node_secret, &snap.canary_engine, &snap.cached_web_bait.bait_prefix, path, now_ms,
+        );
         attach_stealth_headers(
             resp.headers_mut(),
             bait.link_header_value.as_ref(),

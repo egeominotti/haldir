@@ -20,17 +20,6 @@ const NAMED_ENTITIES: [(&str, char); 12] = [
 /// in a single pass so `&amp;#8230;` and `&amp;mdash;` are never double-decoded.
 /// Control characters, invalid surrogates, and oversized codepoints are stripped.
 pub(super) fn decode_html_entities(input: &str) -> String {
-    decode_html_entities_with_mode(input, false)
-}
-
-/// Lenient single-pass HTML entity decoder for security inspection: skips arbitrary
-/// leading zeros on numeric character references and decodes numeric entities even
-/// when the trailing `;` is omitted (matching browser HTML5 error recovery).
-pub(super) fn decode_html_entities_lenient(input: &str) -> String {
-    decode_html_entities_with_mode(input, true)
-}
-
-fn decode_html_entities_with_mode(input: &str, lenient: bool) -> String {
     if !input.contains('&') {
         return input.to_owned();
     }
@@ -61,13 +50,7 @@ fn decode_html_entities_with_mode(input: &str, lenient: bool) -> String {
             i = i.saturating_add(1).saturating_add(consumed);
             continue;
         }
-
-        let numeric = if lenient {
-            decode_numeric_entity_lenient(after_amp)
-        } else {
-            decode_numeric_entity(after_amp)
-        };
-        if let Some((decoded, consumed)) = numeric {
+        if let Some((decoded, consumed)) = decode_numeric_entity(after_amp) {
             if let Some(ch) = decoded {
                 out.push(ch);
             }
@@ -80,6 +63,82 @@ fn decode_html_entities_with_mode(input: &str, lenient: bool) -> String {
     }
 
     out
+}
+
+/// Lenient single-pass HTML entity decoder for security inspection that skips arbitrary
+/// leading zeros and optional trailing `;`, lowercasing ASCII inline. Returns `None`
+/// (zero heap allocation) when no entity decodes.
+pub(super) fn decode_html_entities_lenient_lower(input: &str) -> Option<String> {
+    if !input.contains('&') {
+        return None;
+    }
+
+    let bytes = input.as_bytes();
+    let mut out: Option<String> = None;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let Some(tail) = input.get(i..) else { break };
+        let Some(rel_amp) = tail.find('&') else {
+            if let Some(buf) = out.as_mut() {
+                push_ascii_lowercase(buf, tail);
+            }
+            break;
+        };
+        if rel_amp > 0
+            && let Some(buf) = out.as_mut()
+            && let Some(prefix) = tail.get(..rel_amp)
+        {
+            push_ascii_lowercase(buf, prefix);
+        }
+        i = i.saturating_add(rel_amp);
+        let Some(after_amp) = input.get(i.saturating_add(1)..) else {
+            if let Some(buf) = out.as_mut() {
+                buf.push('&');
+            }
+            break;
+        };
+
+        if let Some((ch, consumed)) = decode_named_entity(after_amp) {
+            let buf = out.get_or_insert_with(|| init_lower_prefix(input, i));
+            buf.push(ch.to_ascii_lowercase());
+            i = i.saturating_add(1).saturating_add(consumed);
+            continue;
+        }
+        if let Some((decoded, consumed)) = decode_numeric_entity_lenient(after_amp) {
+            let buf = out.get_or_insert_with(|| init_lower_prefix(input, i));
+            if let Some(ch) = decoded {
+                buf.push(ch.to_ascii_lowercase());
+            }
+            i = i.saturating_add(1).saturating_add(consumed);
+            continue;
+        }
+
+        if let Some(buf) = out.as_mut() {
+            buf.push('&');
+        }
+        i = i.saturating_add(1);
+    }
+
+    out
+}
+
+fn init_lower_prefix(input: &str, end: usize) -> String {
+    let mut buf = String::with_capacity(input.len());
+    if let Some(prefix) = input.get(..end) {
+        push_ascii_lowercase(&mut buf, prefix);
+    }
+    buf
+}
+
+fn push_ascii_lowercase(out: &mut String, s: &str) {
+    if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+        out.push_str(s);
+        return;
+    }
+    for ch in s.chars() {
+        out.push(ch.to_ascii_lowercase());
+    }
 }
 
 fn decode_named_entity(after_amp: &str) -> Option<(char, usize)> {

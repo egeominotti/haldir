@@ -18,7 +18,7 @@ use crate::state::{HttpConfigSnapshot, HttpState, RequestContext};
 use crate::stealth_bait::{
     BufferOutcome, MAX_INLINE_JSON_CANARY_BYTES, attach_stealth_headers, buffer_bounded_stream,
     build_response, inject_html_canary, inject_json_body_canary, mint_polymorphic_bait,
-    stream_upstream,
+    mint_polymorphic_core, mint_stealth_headers_with_prefix, stream_upstream,
 };
 use crate::tarpit_sink::serve_tarpit_sink_or_maze;
 
@@ -119,23 +119,32 @@ fn finalize_clean_buffered(
             return build_response(status, out_headers, Body::from(buf));
         }
         if is_json_content_type(&out_headers) {
-            let bait = mint_polymorphic_bait(
-                &state.node_secret, &snap.canary_engine, &snap.policy.http, path, now_unix_ms(),
-            );
-            if bait_enabled {
+            if json_enabled && buf.len() <= MAX_INLINE_JSON_CANARY_BYTES {
+                let bait = mint_polymorphic_core(
+                    &state.node_secret, &snap.canary_engine, &snap.cached_web_bait.bait_prefix, path, now_unix_ms(),
+                );
+                if bait_enabled {
+                    attach_stealth_headers(
+                        &mut out_headers,
+                        bait.link_header_value.as_ref(),
+                        bait.request_id_header_value.as_ref(),
+                    );
+                }
+                if let Some(decorated) =
+                    inject_json_body_canary(&buf, &bait, &snap.policy.http.allowed_origin)
+                {
+                    out_headers.insert(CONTENT_LENGTH, HeaderValue::from(decorated.len()));
+                    return build_response(status, out_headers, Body::from(decorated));
+                }
+            } else if bait_enabled {
+                let hdr = mint_stealth_headers_with_prefix(
+                    &state.node_secret, &snap.canary_engine, &snap.cached_web_bait.bait_prefix, path, now_unix_ms(),
+                );
                 attach_stealth_headers(
                     &mut out_headers,
-                    bait.link_header_value.as_ref(),
-                    bait.request_id_header_value.as_ref(),
+                    hdr.link_header_value.as_ref(),
+                    hdr.request_id_header_value.as_ref(),
                 );
-            }
-            if json_enabled
-                && buf.len() <= MAX_INLINE_JSON_CANARY_BYTES
-                && let Some(decorated) =
-                    inject_json_body_canary(&buf, &bait, &snap.policy.http.allowed_origin)
-            {
-                out_headers.insert(CONTENT_LENGTH, HeaderValue::from(decorated.len()));
-                return build_response(status, out_headers, Body::from(decorated));
             }
         }
     }

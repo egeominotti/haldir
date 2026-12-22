@@ -28,7 +28,7 @@ fn is_cidr_fully_allowlisted(allowlist: &[IpNet], canon_cidr: IpNet) -> bool {
     allowlist.iter().any(|net| net.contains(&canon_cidr))
 }
 
-fn finite_expiry_ms(created_at_ms: u64, ttl_secs: u64) -> u64 {
+pub(super) fn finite_expiry_ms(created_at_ms: u64, ttl_secs: u64) -> u64 {
     created_at_ms.saturating_add(ttl_secs.saturating_mul(1_000))
 }
 
@@ -80,7 +80,9 @@ fn upsert_rule<K: Eq + std::hash::Hash + Clone>(
     if raw_existing == Some(merged) { return false; }
     let inner = Arc::make_mut(map);
     if existing.is_none() {
-        inner.remove(&key);
+        if raw_existing.is_some() {
+            inner.remove(&key);
+        }
         make_room_for_new_key(inner, max_entries, now_ms);
     }
     inner.insert(key, merged);
@@ -100,13 +102,19 @@ fn remove_if_not_older<K: Eq + std::hash::Hash + Clone>(
 fn upsert_revoked_credential(
     map: &mut Arc<HashMap<[u8; 32], u64>>, token_hash: [u8; 32], expires_at_ms: u64, now_ms: u64, max_entries: usize,
 ) -> bool {
-    if now_ms >= expires_at_ms || map.get(&token_hash).is_some_and(|&exp| exp >= expires_at_ms) {
+    if now_ms >= expires_at_ms {
+        return false;
+    }
+    let raw_existing = map.get(&token_hash).copied();
+    if raw_existing.is_some_and(|exp| exp >= expires_at_ms) {
         return false;
     }
     let inner = Arc::make_mut(map);
     if inner.len() >= REVOKED_CRED_PRUNE_THRESHOLD { inner.retain(|_, exp| now_ms < *exp); }
-    if !inner.get(&token_hash).is_some_and(|&exp| now_ms < exp) {
-        inner.remove(&token_hash);
+    if !raw_existing.is_some_and(|exp| now_ms < exp) {
+        if raw_existing.is_some() {
+            inner.remove(&token_hash);
+        }
         if inner.len() >= max_entries {
             inner.retain(|_, exp| now_ms < *exp);
             while inner.len() >= max_entries {
@@ -115,7 +123,7 @@ fn upsert_revoked_credential(
             }
         }
     }
-    let merged = inner.get(&token_hash).copied().filter(|&exp| now_ms < exp).map_or(expires_at_ms, |p| p.max(expires_at_ms));
+    let merged = raw_existing.filter(|&exp| now_ms < exp).map_or(expires_at_ms, |p| p.max(expires_at_ms));
     inner.insert(token_hash, merged);
     true
 }

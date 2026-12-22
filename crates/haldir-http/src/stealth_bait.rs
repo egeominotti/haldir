@@ -22,13 +22,74 @@ pub(crate) const JSON_CANARY_BUFFER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Polymorphic, time- and path-scoped stateless web-bait bundle with zero Haldir fingerprints.
 #[derive(Debug, Clone)]
 pub struct PolymorphicWebBait {
-    pub token: String,
-    pub stealth_path: String,
-    pub html_comment: String,
-    pub json_ld_api_key: String,
-    pub link_header_value: Option<HeaderValue>,
-    pub request_id_header_value: Option<HeaderValue>,
-    pub html_suffix_bytes: Bytes,
+    pub token: String, pub stealth_path: String, pub html_comment: String,
+    pub json_ld_api_key: String, pub link_header_value: Option<HeaderValue>,
+    pub request_id_header_value: Option<HeaderValue>, pub html_suffix_bytes: Bytes,
+}
+
+/// Lightweight header-only polymorphic web-bait bundle (zero HTML/JSON-LD or sanitizer work).
+#[derive(Debug, Clone)]
+pub struct StealthHeaderBait {
+    pub link_header_value: Option<HeaderValue>, pub request_id_header_value: Option<HeaderValue>,
+}
+
+/// Core polymorphic web-bait bundle for JSON callers (skips HTML suffix and JSON-LD generation).
+#[derive(Debug, Clone)]
+pub(crate) struct PolymorphicCoreBait {
+    pub(crate) token: String, pub(crate) stealth_path: String,
+    pub(crate) link_header_value: Option<HeaderValue>, pub(crate) request_id_header_value: Option<HeaderValue>,
+}
+
+fn write_link_header_bytes(dst: &mut [u8], eff: &[u8], token: &[u8], suffix: &[u8]) {
+    let (p_end, t_start) = (1 + eff.len(), 2 + eff.len());
+    let t_end = t_start + token.len();
+    if let Some(b) = dst.first_mut() { *b = b'<'; }
+    if let Some(s) = dst.get_mut(1..p_end) { s.copy_from_slice(eff); }
+    if let Some(b) = dst.get_mut(p_end) { *b = b'/'; }
+    if let Some(s) = dst.get_mut(t_start..t_end) { s.copy_from_slice(token); }
+    if let Some(s) = dst.get_mut(t_end..t_end + suffix.len()) { s.copy_from_slice(suffix); }
+}
+
+fn build_link_header_value(prefix: &str, token: &[u8]) -> Option<HeaderValue> {
+    const SUFFIX: &[u8] = b">; rel=\"describedby\"";
+    let clean = prefix.trim().trim_end_matches('/');
+    let eff = if clean.is_empty() || !clean.starts_with('/') { b"/assets/v2/manifest".as_slice() } else { clean.as_bytes() };
+    let total = 2usize.checked_add(eff.len())?.checked_add(token.len())?.checked_add(SUFFIX.len())?;
+    let mut stack = [0u8; 256];
+    if total <= stack.len() {
+        write_link_header_bytes(&mut stack, eff, token, SUFFIX);
+        return HeaderValue::from_bytes(stack.get(..total)?).ok();
+    }
+    let mut buf = vec![0u8; total];
+    write_link_header_bytes(&mut buf, eff, token, SUFFIX);
+    HeaderValue::from_bytes(&buf).ok()
+}
+
+/// Mints only `Link` and `X-Request-Id` stealth headers using a precomputed `prefix` (zero HTML/sanitizer).
+pub fn mint_stealth_headers_with_prefix(
+    node_secret: &[u8; 32], engine: &CanaryEngine, prefix: &str, path: &str, now_ms: u64,
+) -> StealthHeaderBait {
+    let sem_id = derive_polymorphic_canary_id(node_secret, "web-bait-poly", path, polymorphic_time_bucket(now_ms));
+    let Some(tb) = engine.mint_stateless_bytes(CanaryKind::SemanticNonce, sem_id, DEFAULT_HTTP_SEMANTIC_SCOPE) else {
+        return StealthHeaderBait { link_header_value: None, request_id_header_value: None };
+    };
+    StealthHeaderBait {
+        link_header_value: build_link_header_value(prefix, &tb),
+        request_id_header_value: HeaderValue::from_bytes(&tb).ok(),
+    }
+}
+
+/// Mints polymorphic `token`, `stealth_path`, and header values without HTML/JSON-LD suffix generation.
+pub(crate) fn mint_polymorphic_core(
+    node_secret: &[u8; 32], engine: &CanaryEngine, prefix: &str, path: &str, now_ms: u64,
+) -> PolymorphicCoreBait {
+    let sem_id = derive_polymorphic_canary_id(node_secret, "web-bait-poly", path, polymorphic_time_bucket(now_ms));
+    let token = engine.mint_stateless_bytes(CanaryKind::SemanticNonce, sem_id, DEFAULT_HTTP_SEMANTIC_SCOPE)
+        .and_then(|b| std::str::from_utf8(&b).ok().map(str::to_owned)).unwrap_or_default();
+    let stealth_path = format_stealth_bait_path(prefix, &token);
+    let link_header_value = build_link_header_value(prefix, token.as_bytes());
+    let request_id_header_value = HeaderValue::from_bytes(token.as_bytes()).ok();
+    PolymorphicCoreBait { token, stealth_path, link_header_value, request_id_header_value }
 }
 
 /// Mints a time-bucketed (60s), path-scoped polymorphic web-bait bundle using strictly
@@ -76,16 +137,9 @@ pub(crate) fn build_stealth_html_suffix(
     // Strictly non-URL PropertyValue JSON-LD block (zero crawlable url/sameAs/target fields
     // and zero outbound http(s) references so search crawlers stay 0.00% FP and sanitizer passes).
     let json_ld = serde_json::json!({
-        "@context": { "@vocab": "urn:schema:org:" },
-        "@type": ld_type,
-        "name": ld_name,
-        "additionalProperty": [{
-            "@type": "PropertyValue",
-            "name": ld_prop_name,
-            "value": json_ld_api_key
-        }]
-    })
-    .to_string();
+        "@context": { "@vocab": "urn:schema:org:" }, "@type": ld_type, "name": ld_name,
+        "additionalProperty": [{ "@type": "PropertyValue", "name": ld_prop_name, "value": json_ld_api_key }]
+    }).to_string();
     let raw_suffix =
         format!("{base_suffix}\n<script type=\"application/ld+json\">{json_ld}</script>");
     let sanitized = PassiveOnlySanitizer::sanitize(&raw_suffix, allowed_origin)
@@ -146,7 +200,7 @@ pub(crate) fn inject_html_canary(bait: &PolymorphicWebBait, out_headers: &mut He
 /// Injects `"_trace": { "id": token, "ref": stealth_path }` into top-level JSON objects that
 /// do not already define `_trace`, validated through [`PassiveOnlySanitizer::sanitize`].
 pub(crate) fn inject_json_body_canary(
-    buf: &[u8], bait: &PolymorphicWebBait, allowed_origin: &str,
+    buf: &[u8], bait: &PolymorphicCoreBait, allowed_origin: &str,
 ) -> Option<String> {
     let text = std::str::from_utf8(buf).ok()?;
     let mut val: serde_json::Value = serde_json::from_str(text).ok()?;
@@ -203,7 +257,7 @@ pub(crate) async fn buffer_bounded_stream<S: Stream<Item = Result<Bytes, reqwest
 /// into JSON objects or failing open to the untouched upstream stream/bytes.
 pub(crate) async fn handle_inline_json_canary(
     status: StatusCode, upstream: reqwest::Response, mut out_headers: HeaderMap,
-    bait: PolymorphicWebBait, allowed_origin: String, permit: OwnedSemaphorePermit,
+    bait: PolymorphicCoreBait, allowed_origin: String, permit: OwnedSemaphorePermit,
 ) -> Response {
     match buffer_bounded_stream(
         Box::pin(upstream.bytes_stream()), MAX_INLINE_JSON_CANARY_BYTES, JSON_CANARY_BUFFER_TIMEOUT,
@@ -232,17 +286,11 @@ pub(crate) fn stream_upstream<S: Stream<Item = Result<Bytes, reqwest::Error>> + 
 ) -> Response {
     let mapped = rest.map(|res| res.map_err(std::io::Error::other));
     let body = match prefix {
-        Some(buf) if !buf.is_empty() => Body::from_stream(PermitBoundStream::new(
-            Box::pin(futures_util::stream::once(async move { Ok::<Bytes, std::io::Error>(buf) }).chain(mapped)), permit,
-        )),
+        Some(buf) if !buf.is_empty() => Body::from_stream(PermitBoundStream::new(Box::pin(futures_util::stream::once(async move { Ok::<Bytes, std::io::Error>(buf) }).chain(mapped)), permit)),
         _ => Body::from_stream(PermitBoundStream::new(Box::pin(mapped), permit)),
     };
     build_response(status, out_headers, body)
 }
-
 pub(crate) fn build_response(status: StatusCode, headers: HeaderMap, body: Body) -> Response {
-    let mut resp = Response::new(body);
-    *resp.status_mut() = status;
-    *resp.headers_mut() = headers;
-    resp
+    let mut resp = Response::new(body); *resp.status_mut() = status; *resp.headers_mut() = headers; resp
 }

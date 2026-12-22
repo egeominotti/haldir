@@ -10,7 +10,7 @@ use crate::classifier::{ActorClass, ContainmentState};
 const IDEMPOTENCY_DOMAIN: &[u8] = b"haldir-enforcement-idempotency-v1\0";
 
 /// Typed enforcement directive emitted by `haldir-core` and consumed by local/external drivers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EnforcementAction {
     DropIp {

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 const MAX_JA4_LEN: usize = 128;
 const FINGERPRINT_DOMAIN: &[u8] = b"haldir-http-fp-v2\0";
+const FP_STACK_BUF_LEN: usize = 512;
 
 /// Stable identity key for actors across HTTP, SSH, and runtime (Tetragon) surfaces.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -133,67 +134,28 @@ fn update_len_prefixed_ascii_lower(hasher: &mut blake3::Hasher, s: &str) {
 }
 
 fn is_ignored_fingerprint_header(name: &str) -> bool {
+    let eq = |s: &str| name.eq_ignore_ascii_case(s);
     match name.len() {
-        2 => name.eq_ignore_ascii_case("te"),
-        3 => name.eq_ignore_ascii_case("dnt"),
-        5 => name.eq_ignore_ascii_case("range"),
-        6 => {
-            name.eq_ignore_ascii_case("cookie")
-                || name.eq_ignore_ascii_case("origin")
-                || name.eq_ignore_ascii_case("pragma")
-                || name.eq_ignore_ascii_case("expect")
-        }
-        7 => {
-            name.eq_ignore_ascii_case("referer")
-                || name.eq_ignore_ascii_case("purpose")
-                || name.eq_ignore_ascii_case("trailer")
-                || name.eq_ignore_ascii_case("upgrade")
-        }
-        8 => name.eq_ignore_ascii_case("priority"),
-        9 => {
-            name.eq_ignore_ascii_case("x-real-ip")
-                || name.eq_ignore_ascii_case("forwarded")
-                || name.eq_ignore_ascii_case("x-api-key")
-        }
-        10 => name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("keep-alive"),
-        12 => name.eq_ignore_ascii_case("content-type"),
-        13 => {
-            name.eq_ignore_ascii_case("authorization")
-                || name.eq_ignore_ascii_case("cache-control")
-                || name.eq_ignore_ascii_case("if-none-match")
-                || name.eq_ignore_ascii_case("x-api-version")
-        }
+        2 => eq("te"),
+        3 => eq("dnt"),
+        5 => eq("range"),
+        6 => eq("cookie") || eq("origin") || eq("pragma") || eq("expect"),
+        7 => eq("referer") || eq("purpose") || eq("trailer") || eq("upgrade"),
+        8 => eq("priority"),
+        9 => eq("x-real-ip") || eq("forwarded") || eq("x-api-key"),
+        10 => eq("connection") || eq("keep-alive"),
+        12 => eq("content-type"),
+        13 => eq("authorization") || eq("cache-control") || eq("if-none-match") || eq("x-api-version"),
         14 => {
-            name.eq_ignore_ascii_case("sec-fetch-site")
-                || name.eq_ignore_ascii_case("sec-fetch-mode")
-                || name.eq_ignore_ascii_case("sec-fetch-dest")
-                || name.eq_ignore_ascii_case("sec-fetch-user")
-                || name.eq_ignore_ascii_case("content-length")
-                || name.eq_ignore_ascii_case("x-original-uri")
-                || name.eq_ignore_ascii_case("x-original-url")
+            eq("sec-fetch-site") || eq("sec-fetch-mode") || eq("sec-fetch-dest")
+                || eq("sec-fetch-user") || eq("content-length")
+                || eq("x-original-uri") || eq("x-original-url")
         }
-        15 => {
-            name.eq_ignore_ascii_case("x-forwarded-for")
-                || name.eq_ignore_ascii_case("x-forwarded-uri")
-        }
-        16 => {
-            name.eq_ignore_ascii_case("content-encoding")
-                || name.eq_ignore_ascii_case("x-forwarded-host")
-                || name.eq_ignore_ascii_case("x-requested-with")
-                || name.eq_ignore_ascii_case("proxy-connection")
-        }
-        17 => {
-            name.eq_ignore_ascii_case("transfer-encoding")
-                || name.eq_ignore_ascii_case("x-forwarded-proto")
-                || name.eq_ignore_ascii_case("x-original-method")
-                || name.eq_ignore_ascii_case("if-modified-since")
-        }
-        18 => {
-            name.eq_ignore_ascii_case("x-forwarded-method")
-                || name.eq_ignore_ascii_case("x-forwarded-prefix")
-                || name.eq_ignore_ascii_case("x-haldir-client-ip")
-        }
-        25 => name.eq_ignore_ascii_case("upgrade-insecure-requests"),
+        15 => eq("x-forwarded-for") || eq("x-forwarded-uri"),
+        16 => eq("content-encoding") || eq("x-forwarded-host") || eq("x-requested-with") || eq("proxy-connection"),
+        17 => eq("transfer-encoding") || eq("x-forwarded-proto") || eq("x-original-method") || eq("if-modified-since"),
+        18 => eq("x-forwarded-method") || eq("x-forwarded-prefix") || eq("x-haldir-client-ip"),
+        25 => eq("upgrade-insecure-requests"),
         _ => false,
     }
 }
@@ -209,66 +171,100 @@ fn is_ignored_fingerprint_header(name: &str) -> bool {
 /// intentionally ignored so clients cannot evade NAT-safe session tracking across
 /// requests and hybrid `auth_request` + inline deployments compute identical session
 /// fingerprints across hops.
+fn push_opt_len_prefixed(buf: &mut [u8], pos: &mut usize, value: Option<&str>) -> bool {
+    let Some(s) = value else {
+        let Some(slot) = buf.get_mut(*pos) else { return false };
+        *slot = 0;
+        *pos = pos.saturating_add(1);
+        return true;
+    };
+    let bytes = s.as_bytes();
+    let Some(next) = pos.checked_add(9).and_then(|p| p.checked_add(bytes.len())).filter(|&n| n <= buf.len()) else {
+        return false;
+    };
+    let Some(out) = buf.get_mut(*pos..next) else { return false };
+    if let Some(tag) = out.first_mut() { *tag = 1; }
+    if let Some(len_slot) = out.get_mut(1..9) { len_slot.copy_from_slice(&(bytes.len() as u64).to_le_bytes()); }
+    if let Some(dst) = out.get_mut(9..) { dst.copy_from_slice(bytes); }
+    *pos = next;
+    true
+}
+
+fn push_len_prefixed_ascii_lower(buf: &mut [u8], pos: &mut usize, s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let Some(next) = pos.checked_add(8).and_then(|p| p.checked_add(bytes.len())).filter(|&n| n <= buf.len()) else {
+        return false;
+    };
+    let Some(out) = buf.get_mut(*pos..next) else { return false };
+    if let Some(len_slot) = out.get_mut(..8) { len_slot.copy_from_slice(&(bytes.len() as u64).to_le_bytes()); }
+    if let Some(dst) = out.get_mut(8..) {
+        if bytes.iter().any(u8::is_ascii_uppercase) {
+            for (d, &b) in dst.iter_mut().zip(bytes) { *d = b.to_ascii_lowercase(); }
+        } else {
+            dst.copy_from_slice(bytes);
+        }
+    }
+    *pos = next;
+    true
+}
+
+fn compute_http_fingerprint_streaming<'a, I: IntoIterator<Item = &'a str>>(
+    header_names: I, kept_count: u64, ua: Option<&str>, ja4: Option<&str>,
+) -> [u8; 16] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(FINGERPRINT_DOMAIN);
+    hasher.update(&kept_count.to_le_bytes());
+    for name in header_names {
+        if !is_ignored_fingerprint_header(name) { update_len_prefixed_ascii_lower(&mut hasher, name); }
+    }
+    for opt in [ua, ja4] {
+        match opt {
+            Some(value) => { hasher.update(&[1]); update_len_prefixed(&mut hasher, value.as_bytes()); }
+            None => { hasher.update(&[0]); }
+        }
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest.as_bytes()[..16]);
+    out
+}
+
+/// Zero-allocation iterator variant of [`compute_http_fingerprint`].
+///
+/// Serializes the exact BLAKE3 preimage into a 512-byte stack buffer for a single
+/// `blake3::hash` call, falling back seamlessly to streaming `blake3::Hasher` on overflow.
+pub fn compute_http_fingerprint_iter<'a, I: IntoIterator<Item = &'a str> + Clone>(
+    header_names: I, ua: Option<&str>, ja4: Option<&str>,
+) -> [u8; 16] {
+    let mut buf = [0u8; FP_STACK_BUF_LEN];
+    let count_pos = FINGERPRINT_DOMAIN.len();
+    let mut pos = count_pos + 8;
+    let mut stack_ok = buf.get_mut(..count_pos).is_some_and(|slot| { slot.copy_from_slice(FINGERPRINT_DOMAIN); true });
+    let mut kept_count = 0u64;
+    for name in header_names.clone() {
+        if is_ignored_fingerprint_header(name) { continue; }
+        kept_count = kept_count.saturating_add(1);
+        if stack_ok && !push_len_prefixed_ascii_lower(&mut buf, &mut pos, name) { stack_ok = false; }
+    }
+    if stack_ok {
+        stack_ok = buf.get_mut(count_pos..count_pos + 8).is_some_and(|slot| { slot.copy_from_slice(&kept_count.to_le_bytes()); true })
+            && push_opt_len_prefixed(&mut buf, &mut pos, ua)
+            && push_opt_len_prefixed(&mut buf, &mut pos, ja4);
+    }
+    if stack_ok && let Some(filled) = buf.get(..pos) {
+        let digest = blake3::hash(filled);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&digest.as_bytes()[..16]);
+        return out;
+    }
+    compute_http_fingerprint_streaming(header_names, kept_count, ua, ja4)
+}
+
 pub fn compute_http_fingerprint(
     _method: &str,
     header_names: &[&str],
     ua: Option<&str>,
     ja4: Option<&str>,
 ) -> [u8; 16] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(FINGERPRINT_DOMAIN);
-
-    let mut stack_kept = [""; 64];
-    let mut stack_len = 0usize;
-    let mut overflow: Option<Vec<&str>> = None;
-
-    for &name in header_names {
-        if is_ignored_fingerprint_header(name) {
-            continue;
-        }
-        if let Some(vec) = overflow.as_mut() {
-            vec.push(name);
-        } else if let Some(slot) = stack_kept.get_mut(stack_len) {
-            *slot = name;
-            stack_len += 1;
-        } else {
-            let mut vec = Vec::with_capacity(header_names.len());
-            vec.extend_from_slice(&stack_kept);
-            vec.push(name);
-            overflow = Some(vec);
-        }
-    }
-
-    let kept: &[&str] = overflow
-        .as_deref()
-        .unwrap_or_else(|| stack_kept.get(..stack_len).unwrap_or(&[]));
-    hasher.update(&(kept.len() as u64).to_le_bytes());
-    for &name in kept {
-        update_len_prefixed_ascii_lower(&mut hasher, name);
-    }
-
-    match ua {
-        Some(value) => {
-            hasher.update(&[1]);
-            update_len_prefixed(&mut hasher, value.as_bytes());
-        }
-        None => {
-            hasher.update(&[0]);
-        }
-    }
-
-    match ja4 {
-        Some(value) => {
-            hasher.update(&[1]);
-            update_len_prefixed(&mut hasher, value.as_bytes());
-        }
-        None => {
-            hasher.update(&[0]);
-        }
-    }
-
-    let digest = hasher.finalize();
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&digest.as_bytes()[..16]);
-    out
+    compute_http_fingerprint_iter(header_names.iter().copied(), ua, ja4)
 }

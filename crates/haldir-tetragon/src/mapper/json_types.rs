@@ -2,10 +2,10 @@ use std::borrow::Cow;
 use std::fmt;
 use std::marker::PhantomData;
 
-use serde::de::{SeqAccess, Visitor};
+use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
-use super::json_schema::JsonKprobeArgument;
+use super::eval::NormalizedArg;
 
 /// String wrapper that borrows directly from the JSON input buffer whenever no escape
 /// sequences are present, falling back to `Cow::Owned` seamlessly on escaped JSON strings.
@@ -157,3 +157,107 @@ impl<'de: 'a, 'a> Deserialize<'de> for JsonArgs<'a> {
         deserializer.deserialize_seq(ArgsVisitor(PhantomData))
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ArgPriority { String = 1, Sock = 2, Path = 3, File = 4 }
+
+#[derive(Debug)]
+pub(super) enum NormalizedJsonArg<'a> {
+    Path(BorrowedStr<'a>),
+    Sock(BorrowedStr<'a>),
+}
+
+#[derive(Debug, Default)]
+pub(super) struct JsonKprobeArgument<'a> {
+    arg: Option<(ArgPriority, NormalizedJsonArg<'a>)>,
+}
+
+impl JsonKprobeArgument<'_> {
+    pub(super) fn as_normalized(&self) -> Option<NormalizedArg<'_>> {
+        match self.arg.as_ref().map(|(_, a)| a) {
+            Some(NormalizedJsonArg::Path(p)) => Some(NormalizedArg::Path(p.as_str())),
+            Some(NormalizedJsonArg::Sock(daddr)) => Some(NormalizedArg::Sock { daddr: daddr.as_str() }),
+            None => None,
+        }
+    }
+}
+
+enum ArgField { StringArg, FileArg, PathArg, SockArg, Ignore }
+
+impl<'de> Deserialize<'de> for ArgField {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = ArgField;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("kprobe argument field identifier") }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(match v {
+                    "string_arg" => ArgField::StringArg, "file_arg" => ArgField::FileArg,
+                    "path_arg" => ArgField::PathArg, "sock_arg" => ArgField::SockArg,
+                    _ => ArgField::Ignore,
+                })
+            }
+        }
+        d.deserialize_identifier(V)
+    }
+}
+
+fn mark_seen<E: de::Error>(seen: &mut u8, bit: u8, name: &'static str) -> Result<(), E> {
+    if *seen & bit != 0 { return Err(E::duplicate_field(name)); }
+    *seen |= bit;
+    Ok(())
+}
+
+fn put_arg<'a>(slot: &mut Option<(ArgPriority, NormalizedJsonArg<'a>)>, prio: ArgPriority, val: NormalizedJsonArg<'a>) {
+    if slot.as_ref().is_none_or(|(p, _)| prio > *p) { *slot = Some((prio, val)); }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for JsonKprobeArgument<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ArgVisitor<'a>(PhantomData<&'a ()>);
+        impl<'de: 'a, 'a> Visitor<'de> for ArgVisitor<'a> {
+            type Value = JsonKprobeArgument<'a>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("a kprobe argument object") }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let (mut seen, mut arg) = (0u8, None);
+                while let Some(field) = map.next_key::<ArgField>()? {
+                    match field {
+                        ArgField::StringArg => {
+                            mark_seen(&mut seen, 1, "string_arg")?;
+                            if let Some(s) = map.next_value::<Option<BorrowedStr<'a>>>()? {
+                                put_arg(&mut arg, ArgPriority::String, NormalizedJsonArg::Path(s));
+                            }
+                        }
+                        ArgField::FileArg => {
+                            mark_seen(&mut seen, 2, "file_arg")?;
+                            if let Some(f) = map.next_value::<Option<JsonKprobeFileLike<'a>>>()? {
+                                put_arg(&mut arg, ArgPriority::File, NormalizedJsonArg::Path(f.path));
+                            }
+                        }
+                        ArgField::PathArg => {
+                            mark_seen(&mut seen, 4, "path_arg")?;
+                            if let Some(p) = map.next_value::<Option<JsonKprobeFileLike<'a>>>()? {
+                                put_arg(&mut arg, ArgPriority::Path, NormalizedJsonArg::Path(p.path));
+                            }
+                        }
+                        ArgField::SockArg => {
+                            mark_seen(&mut seen, 8, "sock_arg")?;
+                            if let Some(s) = map.next_value::<Option<JsonKprobeSock<'a>>>()? {
+                                put_arg(&mut arg, ArgPriority::Sock, NormalizedJsonArg::Sock(s.daddr));
+                            }
+                        }
+                        ArgField::Ignore => { let _ = map.next_value::<IgnoredAny>()?; }
+                    }
+                }
+                Ok(JsonKprobeArgument { arg })
+            }
+        }
+        deserializer.deserialize_map(ArgVisitor(PhantomData))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonKprobeFileLike<'a> { #[serde(default, borrow)] path: BorrowedStr<'a> }
+
+#[derive(Debug, Deserialize)]
+struct JsonKprobeSock<'a> { #[serde(default, borrow)] daddr: BorrowedStr<'a> }

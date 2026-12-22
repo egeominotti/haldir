@@ -18,9 +18,10 @@ use crate::recon_bait::{
 use crate::response_dlp::{inspect_and_finalize_inline_response, is_dlp_inspectable_response};
 use crate::state::{HttpConfigSnapshot, HttpState, RequestContext};
 use crate::stealth_bait::{
-    BufferOutcome, MAX_INLINE_JSON_CANARY_BYTES, PermitBoundStream, PolymorphicWebBait,
+    BufferOutcome, MAX_INLINE_JSON_CANARY_BYTES, PermitBoundStream, PolymorphicCoreBait,
     attach_stealth_headers, buffer_bounded_stream, build_response, handle_inline_json_canary,
-    inject_html_canary, mint_discovery_bait_with, mint_polymorphic_bait, stream_upstream,
+    inject_html_canary, mint_discovery_bait_with, mint_polymorphic_bait, mint_polymorphic_core,
+    mint_stealth_headers_with_prefix, stream_upstream,
 };
 
 pub(crate) const MAX_INLINE_ROBOTS_BYTES: usize = 64 * 1024;
@@ -140,7 +141,7 @@ fn content_length_exceeds(headers: &HeaderMap, limit: usize) -> bool {
 struct JsonBodyPlan {
     upstream: reqwest::Response,
     out_headers: HeaderMap,
-    bait: PolymorphicWebBait,
+    bait: PolymorphicCoreBait,
     allowed_origin: String,
     permit: OwnedSemaphorePermit,
 }
@@ -240,26 +241,26 @@ fn finalize_inline_sync(
     let is_json = !is_html && is_json_content_type(&out_headers);
     let uncompressed = !out_headers.contains_key(CONTENT_ENCODING);
     if is_html && bait_enabled {
-        let bait = mint_polymorphic_bait(node_secret, &snap.canary_engine, &snap.policy.http, path, now_unix_ms());
         if uncompressed {
+            let bait = mint_polymorphic_bait(node_secret, &snap.canary_engine, &snap.policy.http, path, now_unix_ms());
             let suffix = inject_html_canary(&bait, &mut out_headers);
             let combined = upstream.bytes_stream().map(|r| r.map_err(std::io::Error::other))
                 .chain(futures_util::stream::once(async move { Ok(suffix) }));
-            return InlinePlan::Done(build_response(
-                status, out_headers, Body::from_stream(PermitBoundStream::new(Box::pin(combined), permit)),
-            ));
+            return InlinePlan::Done(build_response(status, out_headers, Body::from_stream(PermitBoundStream::new(Box::pin(combined), permit))));
         }
-        attach_stealth_headers(&mut out_headers, bait.link_header_value.as_ref(), bait.request_id_header_value.as_ref());
-    } else if is_json {
-        let bait = mint_polymorphic_bait(node_secret, &snap.canary_engine, &snap.policy.http, path, now_unix_ms());
+        let hdr = mint_stealth_headers_with_prefix(node_secret, &snap.canary_engine, &snap.cached_web_bait.bait_prefix, path, now_unix_ms());
+        attach_stealth_headers(&mut out_headers, hdr.link_header_value.as_ref(), hdr.request_id_header_value.as_ref());
+    } else if is_json && json_body_enabled && uncompressed && !content_length_exceeds(&out_headers, MAX_INLINE_JSON_CANARY_BYTES) {
+        let bait = mint_polymorphic_core(node_secret, &snap.canary_engine, &snap.cached_web_bait.bait_prefix, path, now_unix_ms());
         if bait_enabled {
             attach_stealth_headers(&mut out_headers, bait.link_header_value.as_ref(), bait.request_id_header_value.as_ref());
         }
-        if json_body_enabled && uncompressed && !content_length_exceeds(&out_headers, MAX_INLINE_JSON_CANARY_BYTES) {
-            return InlinePlan::JsonBody(Box::new(JsonBodyPlan {
-                upstream, out_headers, bait, allowed_origin: snap.policy.http.allowed_origin.clone(), permit,
-            }));
-        }
+        return InlinePlan::JsonBody(Box::new(JsonBodyPlan {
+            upstream, out_headers, bait, allowed_origin: snap.policy.http.allowed_origin.clone(), permit,
+        }));
+    } else if is_json && bait_enabled {
+        let hdr = mint_stealth_headers_with_prefix(node_secret, &snap.canary_engine, &snap.cached_web_bait.bait_prefix, path, now_unix_ms());
+        attach_stealth_headers(&mut out_headers, hdr.link_header_value.as_ref(), hdr.request_id_header_value.as_ref());
     }
     InlinePlan::Done(stream_upstream(status, out_headers, None, upstream.bytes_stream(), permit))
 }

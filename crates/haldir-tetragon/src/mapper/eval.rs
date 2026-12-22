@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::net::IpAddr;
 
 use haldir_core::{ActorKey, Observation, canonical_ip};
@@ -163,24 +164,43 @@ fn normalize_lexical_path(raw: &str) -> String {
     }
 }
 
+fn is_lexically_normalized(raw: &str) -> bool {
+    raw.is_empty()
+        || raw == "/"
+        || raw
+            .strip_prefix('/')
+            .unwrap_or(raw)
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn normalize_lexical_path_cow(raw: &str) -> Cow<'_, str> {
+    if is_lexically_normalized(raw) {
+        Cow::Borrowed(raw)
+    } else {
+        Cow::Owned(normalize_lexical_path(raw))
+    }
+}
+
 fn matches_any_prefix(path: &str, prefixes: &[String]) -> bool {
-    let norm_path = normalize_lexical_path(path);
+    let norm_path = normalize_lexical_path_cow(path);
     prefixes.iter().any(|prefix| {
         if prefix.is_empty() {
             return false;
         }
-        let mut norm_prefix = normalize_lexical_path(prefix);
+        let norm_prefix = normalize_lexical_path_cow(prefix);
         let require_dir_child = prefix.ends_with('/') && norm_prefix != "/";
         if require_dir_child {
-            norm_prefix.push('/');
-            return norm_path.starts_with(&norm_prefix);
+            return norm_path
+                .strip_prefix(norm_prefix.as_ref())
+                .is_some_and(|rest| rest.starts_with('/'));
         }
         if norm_prefix == "/" {
             return norm_path.starts_with('/');
         }
-        norm_path == norm_prefix
-            || (norm_path.starts_with(&norm_prefix)
-                && norm_path.as_bytes().get(norm_prefix.len()) == Some(&b'/'))
+        norm_path
+            .strip_prefix(norm_prefix.as_ref())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     })
 }
 
@@ -215,5 +235,34 @@ fn parse_non_unspecified_ip(raw: &str) -> Option<IpAddr> {
         None
     } else {
         Some(canonical)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_cow_matches_owned_and_prefix_rules() {
+        for raw in [
+            "", "/", "//", "///", "/etc/passwd", "/etc/passwd/", "/etc//canary",
+            "/etc/./canary", "/etc/a/../canary", "/..", ".", "..", "../a", "a/b", "a/./b", "...",
+        ] {
+            let cow = normalize_lexical_path_cow(raw);
+            let owned = normalize_lexical_path(raw);
+            assert_eq!(cow.as_ref(), owned.as_str(), "mismatch for {raw:?}");
+            let expected_borrowed = matches!(raw, "" | "/" | "/etc/passwd" | "a/b" | "...");
+            assert_eq!(matches!(cow, Cow::Borrowed(_)), expected_borrowed, "borrow for {raw:?}");
+        }
+        let prefixes = vec!["/etc/canary/".to_owned(), "/opt/secret".to_owned()];
+        assert!(matches_any_prefix("/etc/canary/key", &prefixes));
+        assert!(!matches_any_prefix("/etc/canary", &prefixes));
+        assert!(!matches_any_prefix("/etc/canary2/key", &prefixes));
+        assert!(matches_any_prefix("/opt/secret", &prefixes));
+        assert!(matches_any_prefix("/opt/secret/sub", &prefixes));
+        assert!(!matches_any_prefix("/opt/secret2", &prefixes));
+        let rel_dir = vec!["./".to_owned()];
+        assert!(matches_any_prefix("/any", &rel_dir));
+        assert!(!matches_any_prefix("rel", &rel_dir));
     }
 }

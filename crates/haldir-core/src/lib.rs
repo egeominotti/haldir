@@ -6,6 +6,7 @@ pub mod canonical;
 pub mod classifier;
 pub mod correlator;
 pub mod enforcement;
+mod enforcement_de;
 pub mod exploit_traps;
 pub mod mcp_trap;
 mod mcp_trap_cyclic;

@@ -22,12 +22,11 @@ pub(super) fn op_list_active_enforcements(
     let mut stmt = conn.prepare_cached(
         "SELECT idempotency_key, action_json, created_at_ms, ttl_secs
          FROM enforcement_outbox
-         WHERE status IN ('pending', 'delivered', 'dead_letter')
-           AND (ttl_secs <= 0 OR created_at_ms < 0 OR created_at_ms + ttl_secs * 1000 > ?1)
+         WHERE ttl_secs <= 0 OR created_at_ms < 0 OR created_at_ms + ttl_secs * 1000 > ?1
          ORDER BY id DESC",
     )?;
     let mut rows = stmt.query([now_sql])?;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(limit.min(64));
     while let Some(row) = rows.next()? {
         if out.len() >= limit {
             break;

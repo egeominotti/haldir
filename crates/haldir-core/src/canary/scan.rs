@@ -40,15 +40,21 @@ impl CanaryEngine {
             return Some(m);
         }
 
+        let has_static_api_key = self.has_active_static(CanaryKind::ApiKey);
+        let has_static_bearer = self.has_active_static(CanaryKind::BearerToken);
+        let has_static_aws = self.has_active_static(CanaryKind::AwsAccessKey);
         let mut semantic_match: Option<CanaryMatch> = None;
 
-        for segment in canonical_path.split('/') {
-            if let Some(m) = self.scan_path_segment(segment, &mut semantic_match) {
-                return Some(m);
+        if canonical_path.len() >= STATELESS_TOKEN_B64_LEN {
+            for segment in canonical_path.split('/') {
+                if let Some(m) = self.scan_path_segment(segment, &mut semantic_match) {
+                    return Some(m);
+                }
             }
         }
 
         if let Some(q) = raw_query
+            && (has_static_api_key || q.len() >= STATELESS_TOKEN_B64_LEN)
             && let Some(m) = self.scan_query_pairs(q.split('&'), &mut semantic_match)
         {
             return Some(m);
@@ -56,7 +62,9 @@ impl CanaryEngine {
 
         for (name, value) in headers {
             if name.eq_ignore_ascii_case("authorization") {
-                if let Some(m) = self.scan_authorization_header(value) {
+                if let Some(m) =
+                    self.scan_authorization_header(value, has_static_bearer, has_static_aws)
+                {
                     return Some(m);
                 }
             } else if name.eq_ignore_ascii_case("x-api-key") {
@@ -73,7 +81,10 @@ impl CanaryEngine {
                     return Some(m);
                 }
             } else if name.eq_ignore_ascii_case("cookie")
-                && let Some(m) = self.scan_cookie_header(value, &mut semantic_match)
+                && (has_static_bearer || has_static_api_key || value.len() >= STATELESS_TOKEN_B64_LEN)
+                && let Some(m) = self.scan_cookie_header(
+                    value, has_static_bearer, has_static_api_key, &mut semantic_match,
+                )
             {
                 return Some(m);
             }
@@ -186,9 +197,17 @@ impl CanaryEngine {
         None
     }
 
-    fn scan_authorization_header(&self, value: &str) -> Option<CanaryMatch> {
+    fn scan_authorization_header(
+        &self,
+        value: &str,
+        has_static_bearer: bool,
+        has_static_aws: bool,
+    ) -> Option<CanaryMatch> {
+        if !has_static_bearer && !has_static_aws && value.len() < 7 + STATELESS_TOKEN_B64_LEN {
+            return None;
+        }
         let trimmed = value.trim();
-        let ws_idx = trimmed.find(|c: char| c.is_ascii_whitespace())?;
+        let ws_idx = trimmed.as_bytes().iter().position(u8::is_ascii_whitespace)?;
         let scheme = trimmed.get(..ws_idx)?;
         let rest = trimmed.get(ws_idx..)?.trim();
 
@@ -205,6 +224,9 @@ impl CanaryEngine {
         }
 
         if scheme.eq_ignore_ascii_case("aws4-hmac-sha256") {
+            if !has_static_aws {
+                return None;
+            }
             let access_key = extract_sigv4_access_key(rest)?;
             return self.match_static(CanaryKind::AwsAccessKey, access_key, "authorization_sigv4");
         }
@@ -215,10 +237,10 @@ impl CanaryEngine {
     fn scan_cookie_header(
         &self,
         value: &str,
+        has_static_bearer: bool,
+        has_static_api_key: bool,
         semantic_match: &mut Option<CanaryMatch>,
     ) -> Option<CanaryMatch> {
-        let has_static_bearer = self.has_active_static(CanaryKind::BearerToken);
-        let has_static_api_key = self.has_active_static(CanaryKind::ApiKey);
         for pair in value.split(';') {
             let Some((_, raw_val)) = pair.split_once('=') else {
                 continue;

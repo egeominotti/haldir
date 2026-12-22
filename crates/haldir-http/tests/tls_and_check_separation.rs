@@ -221,7 +221,7 @@ async fn test_native_pq_tls13_https_and_x25519mlkem768_negotiation() {
     // 1. Real reqwest HTTPS client trusting the ephemeral CA succeeds end-to-end.
     let ca_cert = reqwest::Certificate::from_pem(&cert_pem).expect("reqwest cert");
     let client = reqwest::Client::builder()
-        .add_root_certificate(ca_cert)
+        .tls_certs_only([ca_cert])
         .timeout(Duration::from_secs(5))
         .build()
         .expect("build reqwest TLS client");
@@ -367,7 +367,7 @@ async fn test_tls_handshake_timeout_releases_connection_permit() {
     // Slot is free: a real HTTPS client completes successfully.
     let ca_cert = reqwest::Certificate::from_pem(&cert_pem).expect("reqwest cert");
     let client = reqwest::Client::builder()
-        .add_root_certificate(ca_cert)
+        .tls_certs_only([ca_cert])
         .timeout(Duration::from_secs(5))
         .build()
         .expect("build reqwest client");

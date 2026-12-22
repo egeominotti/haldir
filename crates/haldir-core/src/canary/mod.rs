@@ -29,7 +29,7 @@ use crypto::{
     AWS_AKIA_DOMAIN, AWS_AKIA_SUFFIX_LEN, AWS_AKIA_TOTAL_LEN, AWS_SECRET_DOMAIN,
     AWS_SECRET_RAW_LEN, BASE32_ALPHABET, STATELESS_DECODE_BUF_LEN, STATELESS_ID_OFFSET,
     STATELESS_MAC_OFFSET, STATELESS_RAW_LEN, STATELESS_TOKEN_B64_LEN, compute_domain_hmac,
-    compute_stateless_mac, hash_token,
+    compute_stateless_mac, hash_token, mint_stateless_bytes_with_keyring,
 };
 
 const fn kind_index(kind: CanaryKind) -> usize {
@@ -78,6 +78,16 @@ impl CanaryEngine {
     /// `key_version (1B) || canary_id (8B) || truncated HMAC-SHA256 (16B)`.
     pub fn mint_stateless(&self, kind: CanaryKind, canary_id: CanaryId, scope: &str) -> String {
         mint_stateless_with_keyring(&self.keyring, kind, canary_id, scope)
+    }
+
+    /// Mints a stateless 34-byte URL-safe base64 token into a stack array (zero heap alloc).
+    pub fn mint_stateless_bytes(
+        &self,
+        kind: CanaryKind,
+        id: CanaryId,
+        scope: &str,
+    ) -> Option<[u8; 34]> {
+        mint_stateless_bytes_with_keyring(&self.keyring, kind, id, scope)
     }
 
     /// Verifies a stateless canary token in constant time using `subtle::ConstantTimeEq`.
@@ -219,17 +229,6 @@ pub(super) fn encode_stateless_frame_bytes(
     (written == STATELESS_TOKEN_B64_LEN).then_some(out)
 }
 
-pub(super) fn encode_stateless_frame(
-    version: u8,
-    canary_id: CanaryId,
-    mac_tag: [u8; crypto::STATELESS_MAC_LEN],
-) -> String {
-    let Some(bytes) = encode_stateless_frame_bytes(version, canary_id, mac_tag) else {
-        return String::new();
-    };
-    String::from_utf8(bytes.to_vec()).unwrap_or_default()
-}
-
 pub(super) fn parse_stateless_frame_bytes(
     bytes: &[u8],
 ) -> Option<(u8, CanaryId, [u8; crypto::STATELESS_MAC_LEN])> {
@@ -264,13 +263,10 @@ pub(super) fn mint_stateless_with_keyring(
     canary_id: CanaryId,
     scope: &str,
 ) -> String {
-    let version = keyring.active_version;
-    let Some(mac_tag) =
-        compute_stateless_mac(&keyring.active_secret, version, kind, canary_id, scope)
-    else {
+    let Some(bytes) = mint_stateless_bytes_with_keyring(keyring, kind, canary_id, scope) else {
         return String::new();
     };
-    encode_stateless_frame(version, canary_id, mac_tag)
+    String::from_utf8(bytes.to_vec()).unwrap_or_default()
 }
 
 pub(super) fn verify_stateless_with_keyring(

@@ -10,9 +10,8 @@ use eval::{
     BorrowedForensics, NormalizedArg, NormalizedPod, ProbeContext, evaluate_probe,
     is_enforcing_action_code,
 };
-use json_schema::{
-    JsonEventEnvelope, JsonKprobeAction, extract_json_forensics, normalize_json_arg,
-};
+use json_schema::{JsonEventEnvelope, JsonKprobeAction, extract_json_forensics};
+use json_types::JsonKprobeArgument;
 
 /// Filter matching rules for correlating Tetragon `process_kprobe` and `process_lsm` events
 /// into [`Observation::KernelCanaryTripped`].
@@ -125,15 +124,15 @@ pub fn map_json_event_with_forensics(
     cfg: &TetragonFilterConfig,
 ) -> Result<Option<MappedTetragonEvent>, TetragonError> {
     let envelope: JsonEventEnvelope<'_> = serde_json::from_str(line)?;
-    let (probe, default_rule) = if let Some(kprobe) = envelope.process_kprobe.as_ref() {
-        (kprobe, "tetragon_kprobe")
-    } else if let Some(lsm) = envelope.process_lsm.as_ref() {
-        (lsm, "tetragon_lsm")
-    } else {
+    let Some((kind, probe)) = envelope.probe.as_ref() else {
         return Ok(None);
     };
+    let default_rule = kind.default_rule();
 
-    let return_arg = probe.return_arg.as_ref().and_then(normalize_json_arg);
+    let return_arg = probe
+        .return_arg
+        .as_ref()
+        .and_then(JsonKprobeArgument::as_normalized);
     let has_enforcing_action = probe.action.is_some_and(JsonKprobeAction::is_enforcing)
         || probe
             .return_action
@@ -159,7 +158,7 @@ pub fn map_json_event_with_forensics(
             default_rule,
             has_enforcing_action,
         },
-        probe.args.iter().filter_map(normalize_json_arg),
+        probe.args.iter().filter_map(JsonKprobeArgument::as_normalized),
         return_arg,
         cfg,
     ))

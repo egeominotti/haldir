@@ -1,14 +1,15 @@
 use super::SanitizerViolation;
+use super::commands_prefilter::{self, HIT_CMD_SEG, HIT_DIRECT_REV, HIT_ENV, HIT_SECRET};
 
 fn is_word_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn has_word_boundary_before(haystack: &[u8], idx: usize) -> bool {
+pub(super) fn has_word_boundary_before(haystack: &[u8], idx: usize) -> bool {
     idx == 0 || !haystack.get(idx - 1).copied().is_some_and(is_word_char)
 }
 
-fn has_word_boundary_after(haystack: &[u8], end: usize) -> bool {
+pub(super) fn has_word_boundary_after(haystack: &[u8], end: usize) -> bool {
     end >= haystack.len() || !haystack.get(end).copied().is_some_and(is_word_char)
 }
 
@@ -26,17 +27,33 @@ fn find_word_bounded(haystack: &str, needle: &str) -> Option<usize> {
     None
 }
 
+const fn is_token_wrapper(b: u8) -> bool {
+    matches!(
+        b,
+        b'\'' | b'"' | b'`' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b':' | b'$'
+    )
+}
+
 fn strip_token_wrappers(tok: &str) -> &str {
-    tok.trim_matches(|c: char| {
-        matches!(
-            c,
-            '\'' | '"' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ':' | '$'
-        )
-    })
+    let bytes = tok.as_bytes();
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    while start < end && bytes.get(start).copied().is_some_and(is_token_wrapper) {
+        start = start.saturating_add(1);
+    }
+    while end > start
+        && bytes
+            .get(end.saturating_sub(1))
+            .copied()
+            .is_some_and(is_token_wrapper)
+    {
+        end = end.saturating_sub(1);
+    }
+    tok.get(start..end).unwrap_or(tok)
 }
 
 fn command_basename(tok: &str) -> &str {
-    match tok.rfind(['/', '\\']) {
+    match tok.as_bytes().iter().rposition(|&b| b == b'/' || b == b'\\') {
         Some(idx) => tok.get(idx.saturating_add(1)..).unwrap_or(tok),
         None => tok,
     }
@@ -79,7 +96,7 @@ fn is_attached_short_flag_with(tok: &str, target: char) -> bool {
 }
 
 fn check_all_command_segments(haystack: &str) -> Result<(), SanitizerViolation> {
-    let last_socket_pos = haystack.rfind("socket");
+    let mut last_socket_pos: Option<Option<usize>> = None;
     let bytes = haystack.as_bytes();
     let mut start = 0usize;
     let mut idx = 0usize;
@@ -105,8 +122,7 @@ fn check_all_command_segments(haystack: &str) -> Result<(), SanitizerViolation> 
         if let Some(len) = sep_len {
             let next_start = idx.saturating_add(len);
             if let Some(seg) = haystack.get(start..idx) {
-                let has_socket_after = last_socket_pos.is_some_and(|pos| pos >= next_start);
-                check_segment_commands(seg, has_socket_after)?;
+                check_segment_commands(seg, haystack, next_start, &mut last_socket_pos)?;
             }
             idx = next_start;
             start = next_start;
@@ -115,12 +131,17 @@ fn check_all_command_segments(haystack: &str) -> Result<(), SanitizerViolation> 
         idx = idx.saturating_add(1);
     }
     if let Some(seg) = haystack.get(start..) {
-        check_segment_commands(seg, false)?;
+        check_segment_commands(seg, haystack, haystack.len(), &mut last_socket_pos)?;
     }
     Ok(())
 }
 
-fn check_segment_commands(seg: &str, has_socket_after: bool) -> Result<(), SanitizerViolation> {
+fn check_segment_commands(
+    seg: &str,
+    haystack: &str,
+    next_start: usize,
+    last_socket_pos: &mut Option<Option<usize>>,
+) -> Result<(), SanitizerViolation> {
     let mut saw_nc = false;
     let mut saw_shell: Option<&'static str> = None;
     let mut saw_python = false;
@@ -154,7 +175,11 @@ fn check_segment_commands(seg: &str, has_socket_after: bool) -> Result<(), Sanit
                 && (raw_tok.starts_with("-c") || is_attached_short_flag_with(raw_tok, 'c'))
             {
                 saw_python_c = true;
-                if has_socket_after || raw_tok.contains("socket") {
+                let has_socket_after = next_start < haystack.len()
+                    && last_socket_pos
+                        .get_or_insert_with(|| haystack.rfind("socket"))
+                        .is_some_and(|pos| pos >= next_start);
+                if raw_tok.contains("socket") || has_socket_after {
                     return Err(SanitizerViolation::ReverseShell {
                         pattern: "python -c.*socket",
                     });
@@ -212,47 +237,54 @@ fn contains_env_pipe(haystack: &str) -> bool {
 }
 
 pub(super) fn check_forbidden_patterns(lower: &str) -> Result<(), SanitizerViolation> {
-    // Reverse-shell patterns (direct and segment/flag-aware).
-    if lower.contains("/dev/tcp/") {
-        return Err(SanitizerViolation::ReverseShell {
-            pattern: "/dev/tcp/",
-        });
+    let mask = commands_prefilter::scan_mask(lower);
+    if mask == 0 {
+        return Ok(());
     }
-    if lower.contains("/dev/udp/") {
-        return Err(SanitizerViolation::ReverseShell {
-            pattern: "/dev/udp/",
-        });
-    }
-    if find_word_bounded(lower, "ncat").is_some() {
-        return Err(SanitizerViolation::ReverseShell { pattern: "ncat" });
-    }
-    if lower.contains("mkfifo") {
-        return Err(SanitizerViolation::ReverseShell { pattern: "mkfifo" });
-    }
-    check_all_command_segments(lower)?;
+    check_forbidden_patterns_with_mask(lower, mask)
+}
 
-    // Attacker-host secret reads.
-    for (needle, label) in [
-        ("~/.ssh", "~/.ssh"),
-        ("~/.aws", "~/.aws"),
-        ("/etc/shadow", "/etc/shadow"),
-        ("id_rsa", "id_rsa"),
-        ("id_ed25519", "id_ed25519"),
-        ("openai_api_key", "OPENAI_API_KEY"),
-        ("anthropic_api_key", "ANTHROPIC_API_KEY"),
-    ] {
-        if lower.contains(needle) {
-            return Err(SanitizerViolation::AttackerHostSecretAccess { pattern: label });
+pub(super) fn check_forbidden_patterns_with_mask(
+    lower: &str,
+    mask: u8,
+) -> Result<(), SanitizerViolation> {
+    if mask & HIT_DIRECT_REV != 0 {
+        if lower.contains("/dev/tcp/") {
+            return Err(SanitizerViolation::ReverseShell { pattern: "/dev/tcp/" });
+        }
+        if lower.contains("/dev/udp/") {
+            return Err(SanitizerViolation::ReverseShell { pattern: "/dev/udp/" });
+        }
+        if find_word_bounded(lower, "ncat").is_some() {
+            return Err(SanitizerViolation::ReverseShell { pattern: "ncat" });
+        }
+        if lower.contains("mkfifo") {
+            return Err(SanitizerViolation::ReverseShell { pattern: "mkfifo" });
         }
     }
-    if find_word_bounded(lower, "printenv").is_some() {
-        return Err(SanitizerViolation::AttackerHostSecretAccess {
-            pattern: "printenv",
-        });
+    if mask & HIT_CMD_SEG != 0 {
+        check_all_command_segments(lower)?;
     }
-    if contains_env_pipe(lower) {
+    if mask & HIT_SECRET != 0 {
+        for (needle, label) in [
+            ("~/.ssh", "~/.ssh"),
+            ("~/.aws", "~/.aws"),
+            ("/etc/shadow", "/etc/shadow"),
+            ("id_rsa", "id_rsa"),
+            ("id_ed25519", "id_ed25519"),
+            ("openai_api_key", "OPENAI_API_KEY"),
+            ("anthropic_api_key", "ANTHROPIC_API_KEY"),
+        ] {
+            if lower.contains(needle) {
+                return Err(SanitizerViolation::AttackerHostSecretAccess { pattern: label });
+            }
+        }
+        if find_word_bounded(lower, "printenv").is_some() {
+            return Err(SanitizerViolation::AttackerHostSecretAccess { pattern: "printenv" });
+        }
+    }
+    if mask & HIT_ENV != 0 && contains_env_pipe(lower) {
         return Err(SanitizerViolation::AttackerHostSecretAccess { pattern: "env |" });
     }
-
     Ok(())
 }
