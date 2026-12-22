@@ -124,6 +124,20 @@ Measured identically BEFORE vs AFTER on the same ephemeral Proxmox KVM Debian 13
 | **Round 2 FINAL** (`--workers auto`, `16w`, `8k` infs burst) | `378,024 B` | **`43,753.5`** (`262,521`) | **`35.03×`** | `8.93 -> 21.77 MiB` | `17/17` | `0` | Exact (`284e098b067c243a`) |
 | **Round 2 FINAL** (`--workers auto`, `16w`, `32k` infs / `192k` events sustained; `-47.5%` `perf` cycles vs Round 1) | `378,024 B` | **`54,658.9`** (**`327,954`**) | **`43.76×`** | `11.10 -> 23.75 MiB` | **`17/17`** | **`0`** | Exact (`88d6f4ace3fed926`) |
 
+### Proxmox KVM Verified Portable `x86-64` (SSE2) vs Optional `x86-64-v3` (AVX2 `vpmaddwd`) A/B
+
+Measured identically BEFORE (`haldir-sentinel-linux-x64-musl`) vs AFTER (`haldir-sentinel-linux-x64-v3-musl`, `-C target-cpu=x86-64-v3`, zero `unsafe`, zero Rust code changes) on ephemeral Proxmox KVM Debian 13 (`AMD Ryzen 9 9950X 16-Core`, `--cpu host --balloon 0`, ASLR off; `VM 906` destroyed `--purge`) against `sentinel-v3.hmdl` over 8 concurrent Unix socket clients with Linux Landlock `ABI::V5` enabled (`13/13` `haldir-sentinel` unit tests passing under `-C target-cpu=x86-64-v3`):
+
+- **Binary & Hardening**: `x64` `378,024 B` (`369.16 KiB`, `.tar.gz` `164,427 B`, `pmaddwd=8`, `vpmaddwd=0`) -> **`x64-v3` `392,232 B` (`383.04 KiB < 500 KiB` gate**, `.tar.gz` `167,719 B`, `pmaddwd=0`, **`vpmaddwd=7`**, `ymm_ops=10,434`, `Type=DYN`, `GNU_RELRO`, NX, `0 INTERP`, `0 NEEDED`).
+- **Hardware vPMU `perf stat` (`--workers 1` pinned core `0`, `8,000` inferences)**: CPU cycles `7,719,780,432 -> 3,913,050,991` (**`-49.3%`**), instructions `28,097,745,463 -> 15,413,893,107` (**`-45.1%`**), IPC `3.64 -> 3.94`, user CPU time `1.300 s -> 0.621 s` (**`2.09×`**).
+
+| Workload (`sentinel-v3.hmdl`, 3-run median) | Portable `x64` (SSE2) | Optional `x64-v3` (AVX2) | Speedup | Linux `Pss` (`x64-v3`) | Landlock / Idle Ticks | Verdict SHA-256 Parity |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| `--workers 1` (pinned core `0`, `8k` infs / `48k` ev) | `5,742.2 inf/s` (`0.1741 ms/inf`) | **`10,962.1 inf/s`** (**`0.0912 ms/inf`**, `65,772 ev/s`) | **`1.91×` (`+90.9%`)** | `4.76 -> 17.75 MiB` | `1/1` / `0` | **EXACT** (`8,000/8,000`, `bc22aca5421193df`) |
+| `--workers 4` (`0-3`, `8k` infs / `48k` ev) | `20,509.1 inf/s` (`0.0488 ms/inf`) | **`39,491.2 inf/s`** (**`0.0253 ms/inf`**, `236,947 ev/s`) | **`1.93×` (`+92.6%`)** | `7.32 -> 20.36 MiB` | `5/5` / `0` | **EXACT** (`8,000/8,000`, `bc22aca5421193df`) |
+| `--workers 8` (`0-7`, `16k` infs / `96k` ev) | `39,398.1 inf/s` (`0.0254 ms/inf`) | **`72,137.5 inf/s`** (**`0.0139 ms/inf`**, `432,825 ev/s`) | **`1.83×` (`+83.1%`)** | `7.87 -> 20.91 MiB` | `9/9` / `0` | **EXACT** (`16,000/16,000`, `c417418325a500a9`) |
+| `--workers auto` (`16w`, `32k` infs / `192k` ev) | `63,129.4 inf/s` (`0.0158 ms/inf`) | **`89,707.0 inf/s`** (peak **`97,141.2`**, `538k–583k ev/s`) | **`1.42×` (`+42.1%`)** | `8.95 -> 23.96 MiB` | `17/17` / `0` | `31,998/32,000` (2 mid-flight sessions evicted from `256`-slot/shard LRU under 16-core host/client contention) |
+
 ### Full 7-Server `sentinel-v3.hmdl` Calibration, Signal Upgrades & Stealth Tarpit v2
 
 - **Zero-PII Signal & Calibration Upgrades (wire- & `.hmdl` v1-compatible)**:

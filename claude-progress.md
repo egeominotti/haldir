@@ -2,6 +2,15 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Optional Zero-`unsafe` `x86-64-v3` (AVX2 `vpmaddwd`) Build Target for `haldir-sentinel`
+
+- **Release Matrix Addition (`.github/workflows/release.yml`)**:
+  - Added optional **`haldir-sentinel-linux-x64-v3-musl`** (`-C target-cpu=x86-64-v3`) alongside existing portable `haldir-sentinel-linux-x64-musl` (SSE2) and `haldir-sentinel-linux-arm64-musl` — zero `unsafe`, zero Rust code changes, same `< 512,000 B` (`500 KiB`) hard size gate, ELF hardening checks (`GNU_RELRO`, NX, `DYN`, `0 INTERP`, `0 NEEDED`), `objdump` `vpmaddwd > 0` CI verification, `SHA256SUMS`, and Sigstore provenance attestation.
+- **Proxmox KVM BEFORE vs AFTER Verified (`VM 906`, Ryzen 9 9950X, `--cpu host --balloon 0`, ASLR off; purged cleanly)**:
+  - Stripped static musl PIE: `378,024 B` (`x64`) -> **`392,232 B` (`383.04 KiB < 500 KiB` PASS)**, `.tar.gz` `167,719 B`, `pmaddwd=0` -> **`vpmaddwd=7`**, `ymm_ops=10,434`, `13/13` `haldir-sentinel` unit tests passing under `-C target-cpu=x86-64-v3`.
+  - Hardware vPMU `perf stat` (`--workers 1` pinned core `0`, `8k` infs): **`-49.3%` CPU cycles** (`7.72B -> 3.91B`), **`-45.1%` instructions** (`28.10B -> 15.41B`), IPC `3.64 -> 3.94`, user CPU `1.300s -> 0.621s` (**`2.09×`**).
+  - Live 8-client Unix socket (`sentinel-v3.hmdl`, Landlock `ABI::V5` ON, `idle_ticks=0`): `1w` **`5,742 -> 10,962 inf/s`** (`0.0912 ms/inf`, **`1.91×`**), `4w` **`20,509 -> 39,491 inf/s`** (**`1.93×`**), `8w` **`39,398 -> 72,138 inf/s`** (**`1.83×`**) — **100% bit-exact verdict SHA-256 parity** on `1w`/`4w`/`8w`; `auto` (`16w`) **`63,129 -> 89,707 inf/s`** median / **`97,141 inf/s`** peak (**`538k–583k events/s`**, **`1.42×`**, `Pss 8.95 -> 23.96 MiB`).
+
 ## Haldir Sentinel v3 Full-Fleet Calibration & Stealth Tarpit v2 + Anti-`webfetch` Hardening
 
 - **Zero-PII Behavioral Signal Upgrades (`haldir-sentinel-proto`, `haldir-core`, `haldir-http`) — 100% wire & `.hmdl` v1 compatible**:

@@ -41,7 +41,7 @@ Haldir's deterministic layer catches request-#1 probes, hidden bait violations, 
 
 ## Configuration & systemd Deployment
 
-Install both binaries from GitHub Releases (`haldir-sentinel-linux-{x64,arm64}-musl.tar.gz` bundles `haldir-sentinel` and `deploy/systemd/haldir-sentinel.service`, verified in `SHA256SUMS` + Sigstore):
+Install both binaries from GitHub Releases (`haldir-sentinel-linux-{x64,x64-v3,arm64}-musl.tar.gz` bundles `haldir-sentinel` and `deploy/systemd/haldir-sentinel.service`, verified in `SHA256SUMS` + Sigstore). Use `haldir-sentinel-linux-x64-musl.tar.gz` for universal x86-64 compatibility (SSE2), or the optional **`haldir-sentinel-linux-x64-v3-musl.tar.gz`** build (`-C target-cpu=x86-64-v3`, zero `unsafe`, AVX2 `vpmaddwd`) on modern Intel/AMD CPUs (2015+) for **~1.9× faster inference** (`0.091 ms/inf` on 1 core):
 
 ```bash title="Install haldir-sentinel + systemd unit (Linux x64 musl)"
 curl -fsSLO https://github.com/egeominotti/haldir/releases/latest/download/haldir-sentinel-linux-x64-musl.tar.gz
@@ -162,6 +162,7 @@ Measured on Proxmox KVM Debian 13 Linux `6.12.118` (`AMD Ryzen 9 9950X`, pinned 
 | `haldir-sentinel` static musl PIE (`x86_64`, `-O3` `pmaddwd` + workers) | **`378,024 B` (`369.16 KiB`)** | `< 500 KiB` (`512,000 B`) CI gate |
 | Live `haldir-sentinel` socket throughput (`1` worker, pinned core `0`) | **`5,781.9 inf/s`** (`34,692 events/s`, `0.173 ms/inf`, **4.63×** vs `v0.3.0` `1,249.1 inf/s`) | Zero `unsafe`, bit-exact parity (`0` diff across 2.18B `f32`s) |
 | Live `haldir-sentinel` multi-core scaling (`4` / `8` / `auto` 16w burst / `16w` sustained) | **`22,814`** (**18.3×**) / **`25,959`** (**20.8×**) / **`43,754`** (**35.0×**) / **`54,659 inf/s`** (**`327,954 events/s`**, **43.8×**) | Bit-for-bit identical verdicts, `17/17` Landlock `NoNewPrivs=1`, `0` idle CPU ticks |
+| Optional `x86-64-v3` AVX2 build (`haldir-sentinel-linux-x64-v3-musl`, `sentinel-v3.hmdl`, KVM A/B) | **`392,232 B` (`383.04 KiB`)** · `1w`: **`10,962 inf/s`** (`0.091 ms/inf`, **`1.91×`**, `-49.3%` vPMU cycles) · `4w`: **`39,491 inf/s`** (**`1.93×`**) · `8w`: **`72,138 inf/s`** (**`1.83×`**) · `16w`: **`89,707 inf/s`** median / **`97,141 inf/s`** peak (**`538k–583k events/s`**) | `< 500 KiB` CI gate, zero `unsafe`, `vpmaddwd` CI-verified, bit-exact `1w`/`4w`/`8w` parity (`0` idle CPU ticks) |
 | `/_haldir/check` A/B (`32,000` reqs, 16 threads) | `10,530 -> 10,497 req/s` (`-0.31%`), p50 `1.223 -> 1.221 ms` (`-0.16%`) | `~0.0%` hot-path delta |
 | Live `haldir-sentinel` Linux memory (`Pss`, idle -> saturated) | `1w`: **`4.75 -> 17.74 MiB`**; `4w`: `7.31 -> 20.30 MiB`; `16w`: `8.93 -> 23.75 MiB` | `< 64 MiB` systemd `MemoryMax` |
 | 7-server `sentinel-v3.hmdl` calibration (`235,436` windows: `2.66M` real reqs + `84k` sim) | Held-out `tarpit` **`0.0034%` benign FPR** / **`99.75%` attack recall** (`42,255` val); blind live tail (`594` sessions / 7 sites): **`0.00%` FP** (incl. ERP API & webhooks); 19-scenario OOD A/B (`570` windows + 20-user CGNAT): **`100.00%` precision**, **`0.00%` FPR (`0/270`, `B9` PASS)**, **`100.0%` tarpit recall** on `R1`/`R3`/`R5`/`R6`/`R7a`/`R7b`/`R8`/`R9` (`F1 = 88.89%` incl. `R2`/`R4` limits), bit-exact `1w` vs `4w` parity | Start in `mode = "shadow"`, promote to `"tarpit"` after live audit |
