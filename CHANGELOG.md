@@ -5,6 +5,21 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-22
+
+### Added
+
+- **Haldir Sentinel `pmaddwd` SIMD Kernels, Linux `poll(2)` & Lock-Free Multi-Core Worker Pool (`haldir-sentinel`)**:
+  - Pinned `[profile.release.package.haldir-sentinel] opt-level = 3`, shaped pure-safe `dot_row_i8` (`as_chunks::<32>()`/`<16>()` `i16*i16 -> i32`) to emit 128-bit `pmaddwd`/`vpmaddwd` SIMD instructions, and added branchless `round_clamp_i8` (eliminating `2.66%` `roundf` overhead, exhaustively bit-exact across 2.18B `f32` values): **`5,781.9 inf/s`** single-core (`0.173 ms/inf`, **`4.63×`** vs `v0.3.0`) while keeping the static Linux x64 musl PIE binary at **`378,024 B` (`369.16 KiB` `< 500 KiB` CI gate)**.
+  - Replaced Linux `sleep(2ms)` with `rustix::event::poll` (`0` idle CPU ticks), upgraded `PeerSlot` to `4 KiB` buffered reads, and added optional lock-free IP-sharded `--workers <1..=32 | auto>` (default `1`): up to **`54,658.9 inf/s` (`327,954 events/s`, `43.76×`)** on 16 cores with bit-exact verdict parity, `Heartbeat` flush barriers, shared `Arc<SentinelModel>`, and inherited `Landlock ABI::V5` (`NoNewPrivs=1` across all worker threads).
+- **Sentinel v3 Zero-PII Behavioral Signals & OOD Calibration (`haldir-sentinel-proto`, `haldir-http`, `haldir-sentinel-train`)**:
+  - Added wire- & `.hmdl` v1-compatible `FLAG_UA_COHERENCE_MISMATCH` (`1 << 4`), post-response HTTP status flags (`FLAG_STATUS_4XX`/`FLAG_STATUS_404`/`FLAG_STATUS_AUTH_ERR`, `bits 5..=7`) wired into `haldir-http` inline proxy & `caddy_extract`, semantic `/wc-api/`/`/webhook`/`/?wc-ajax=` classification, WooCommerce query API auth presence, and social/uptime crawler bucketing (`facebookexternalhit`, `UptimeRobot`).
+  - Added label smoothing (`0.04`, finite-difference verified across all 38 tensors), `50%` status-bit dropout augmentation (preserving `forward_auth` parity), validation-NLL Temperature Scaling folded into `cls_head` prior to INT8 quantization (zero runtime cost), confirmed real attacker extraction (`extract-caddy --mode attack` + `train --attacks`), spoofed-Chrome benign filtering, and passive Caddy empty `haldir_decision: ""` handling.
+- **Haldir Stealth Tarpit v2 & Anti-`webfetch` Decoy (`haldir-core`, `haldir-http`, `haldir-cli`)**:
+  - Eliminated LLM tarpit tells (`revision archive`, `paginated cursor`, `ref-...`, fake `Reference|Section|Status|Revision` admin tables) in `tarpit/{maze,camouflage}.rs` in favor of site-native `<article class="entry-card">` items and neutral cache metadata comments.
+  - Added path-aware polymorphic exploit decoys (`exploit_traps/decoy.rs`, `waf_bridge.rs`, `standalone.rs`) emitting realistic per-plugin WordPress `readme.txt`/`changelog.txt` with unique per-path stateless bearer canaries instead of repeated `AWS_ACCESS_KEY_ID` dumps, plus widened per-`(session, path, chunk)` tarpit jitter (`0.35×–1.65×`).
+  - Added opt-in hot-reloadable `http.wp_users_decoy` (enabled by default in `haldir init --profile wordpress`): intercepts unauthenticated `/wp-json/wp/v2/users` (`webfetch` clean-IP recon) on request #1 with realistic synthetic WordPress author JSON + verifiable `/author/...` route canaries while letting authenticated WP admins (`Cookie`/`Authorization`) pass transparently (`0%` FP).
+
 ## [0.3.0] - 2026-12-21
 
 ### Added

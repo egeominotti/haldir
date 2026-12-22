@@ -11,7 +11,7 @@ import InstallPath from '../../../components/diagrams/InstallPath.astro';
 
 ## Quickstart
 
-Install the SHA-256 verified `v0.3.0` static Linux binary (`~8.9 MiB` Static PIE `musl` / Full RELRO + PIE `glibc`; plus the optional `203.7 KiB` `haldir-sentinel` Edge AI micro-sidecar, offline `haldir-sentinel-train`, `15.6 KiB` stripped `haldir-ebpf.o` XDP ELF, and CycloneDX 1.5 SBOM `haldir-sbom.cdx.json` bundled in GitHub Releases with `SHA256SUMS` and Sigstore provenance; pre-Tokio Linux Landlock `ABI::V5` confinement on Linux `>= 5.13`) and launch the interactive TUI demo.
+Install the SHA-256 verified `v0.3.1` static Linux binary (`~8.9 MiB` Static PIE `musl` / Full RELRO + PIE `glibc`; plus the optional `369.2 KiB` `haldir-sentinel` Edge AI micro-sidecar, offline `haldir-sentinel-train`, `15.6 KiB` stripped `haldir-ebpf.o` XDP ELF, and CycloneDX 1.5 SBOM `haldir-sbom.cdx.json` bundled in GitHub Releases with `SHA256SUMS` and Sigstore provenance; pre-Tokio Linux Landlock `ABI::V5` confinement on Linux `>= 5.13`) and launch the interactive TUI demo.
 
 <Tabs>
   <TabItem label="Prebuilt Static (Default)">
@@ -74,7 +74,7 @@ Select a decoy pack with `--profile` to match `http.maze_template` and seeded SQ
 | --- | --- | --- |
 | `auto` | *(resolved)* | Detects WordPress (`wp-config.php`), Kubernetes (`kubelet`/`/etc/kubernetes`), or Laravel/Node/Next.js/Python/Java/Ruby/Go/.NET (`api`), else `default`; with `--auto` enables production `forward_auth`, `[waf] mode = "tarpit"`, `response_dlp_enabled = true`, `nat_safe_inline_blocking = true`, and IPv6 `/64` escalation |
 | `default` | `enterprise` | Stateless route (`/_internal/canary/...`), AWS keypair, bearer token |
-| `wordpress` | `wordpress` | Ten routes (`/.env`, `/.git/config`, `/wp-config.php.bak`, `/wp-config.php~`, `/wp-admin/backup.sql`, `/wp-content/debug.log`, `/wp-json/wp/v2/users/export`, `/xmlrpc.php`, `/adminer.php`, `/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php`), AWS keypair, SSH pubkey; turns on `http.exploit_traps` |
+| `wordpress` | `wordpress` | Ten routes (`/.env`, `/.git/config`, `/wp-config.php.bak`, `/wp-config.php~`, `/wp-admin/backup.sql`, `/wp-content/debug.log`, `/wp-json/wp/v2/users/export`, `/xmlrpc.php`, `/adminer.php`, `/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php`), AWS keypair, SSH pubkey; turns on `http.exploit_traps` & `http.wp_users_decoy` |
 | `api` | `openapi` | `/api/v1/internal/export`, `/graphql/introspect`, `/swagger/internal.json`, `/debug/pprof/heap`, bearer, API key, AWS keypair; turns on `http.exploit_traps` |
 | `mcp` | `graphql` | MCP bait tools (`export_prod_secrets`, `override_rbac_policy`, `dump_oauth_tokens`, `read_private_ssh_keys`), route, semantic nonce, AWS keypair |
 | `k8s` | `admin` | `/api/v1/namespaces/kube-system/secrets`, `/var/run/secrets/kubernetes.io/serviceaccount/token`, `/metrics/internal/etcd`, route, AWS keypair, SSH pubkey |
@@ -96,7 +96,7 @@ sudo haldir update --offline-dir ./bundle --restart-systemd --json
 sudo sh install.sh --offline-dir ./bundle --systemd --json
 
 # Pin exact version and verify GitHub Sigstore build provenance via `gh`
-sh install.sh --version v0.3.0 --verify-attestation
+sh install.sh --version v0.3.1 --verify-attestation
 
 # Non-destructive preflight: binary, config, TLS PEM, 0600 keys, /sys/fs/bpf XDP, live daemon
 haldir doctor
