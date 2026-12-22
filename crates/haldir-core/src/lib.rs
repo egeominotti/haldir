@@ -76,10 +76,11 @@ pub use sentinel::{
     sign_verdict_mac, status_flags_for_http_code, validate_sentinel_verdict, verify_verdict_mac,
 };
 pub use tarpit::{
-    CamouflageProfile, CognitiveTarpit, MazeTemplate, PassiveDirectiveKind, PassiveOnlySanitizer,
-    SafeDeceptionPayload, SanitizerViolation, SinkActorId, SinkPayload, StealthState,
-    TarpitResponse, TarpitSinkMode, TetrisState, decode_sink_token, derive_sink_actor_id,
-    encode_sink_token,
+    CamouflageProfile, CognitiveTarpit, MazeTemplate, OverThinkPuzzle, PassiveDirectiveKind,
+    PassiveOnlySanitizer, SafeDeceptionPayload, SanitizerViolation, SinkActorId, SinkPayload,
+    SinkRender, SinkSubmission, StealthState, TarpitResponse, TarpitSinkMode, TetrisState,
+    decode_sink_token, derive_sink_actor_id, encode_sink_token, generate_overthink_puzzle,
+    step_stealth_sink,
 };
 pub use vfs::{
     BuiltinResult, MAX_CHAIN_SEGMENTS, MAX_SHELL_OUTPUT_BYTES, MAX_VFS_FILE_BYTES, MAX_VFS_INODES,
