@@ -1,6 +1,6 @@
 ---
 title: Detection & Mazes
-description: 'How Haldir tells AI agents from people: zero-fingerprint RFC 8288 Link & polymorphic HTML/JSON-LD bait, SourceMap/OpenAPI/GraphQL/internal API decoys, stateful MCP, 10-class SIMD exploit traps, opt-in Zero-Rule WAF, and zero-LLM auto-camouflage mazes.'
+description: 'How Haldir tells AI agents from people: zero-fingerprint RFC 8288 Link & polymorphic HTML/JSON-LD bait, SourceMap/OpenAPI/GraphQL/internal API decoys, stateful MCP, 10-class SIMD exploit traps, opt-in Zero-Rule WAF, zero-LLM auto-camouflage mazes, and the Cognitive Goal-Sink tarpit (http.tarpit_sink).'
 head:
   - tag: title
     content: 'How Haldir detects AI agents: hidden bait and mazes'
@@ -56,6 +56,21 @@ tarpit_max_body_bytes = 32768
 
 - **Auto-Camouflage Maze (`auto_camouflage = true`):** runs a non-blocking startup and `SIGHUP` probe (`3s` timeout, `128 KiB` cap, `Policy::none()` anti-SSRF no-redirect guard, strictly same-origin stylesheets only) with bounded cold-boot retry backoff (`[2s, 8s, 20s, 30s]`, up to 5 attempts if upstream is still warming up after an OS reboot) to clone the protected site's `<title>`, `lang`, `<body>` class, stylesheets, URL prefixes, and `Server` header. Unreachable or non-HTML targets fail open to `maze_template`.
 
+<span id="cognitive-goal-sink" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+### Cognitive Goal-Sink Tarpit (`http.tarpit_sink`)
+
+For autonomous reasoning agents that escape static read-only mazes, set `http.tarpit_sink = "off" | "stealth" | "tetris" | "adaptive"` (default `"off"` in `HttpConfig::default()`, hot-reloaded on `SIGHUP`, reported as `sink=<mode>` by `haldir doctor`). `haldir init --auto` and `--profile wordpress|api|mcp|k8s` emit `"stealth"`, while bare `--profile default` emits `"off"`.
+
+| Mode | Behavior | Key Properties |
+| --- | --- | --- |
+| `off` | Legacy deterministic read-only maze | Preserves existing maze behavior and optional `[llm]` HTTP escalation |
+| `stealth` | Stage 0 `camo_echo` -> Stage 1 `progress` (`58%` / `84%`) -> Stage 2 `overthink` (4×4 Latin Quorum Matrix or 5-state integer MDP) -> Stage 3 `cheat_loop` (3 same-origin endpoints cycling `92..=97%`, rotating `audit_epoch`) | Native app camouflage, zero honeypot tells on request #1 |
+| `tetris` | 10×20 bitboard Impossible Tetris (`10,000` advertised target): Phase 0 7-bag (`< 7,200`) -> Phase 1 Hatetris depth-1 minimax (`7,200..8,499`) -> Phase 2 Burgiel S/Z lockout (`>= 8,500`) + Level-10 garbage row rise (`>= 9,300`) | Hard-capped `<= 9,980 < 10,000`; inline HTML5+DOM (`<= 12 KiB`, zero external URLs) + JSON/ASCII |
+| `adaptive` | Runs `stealth` for steps `0..=7`; exposes `?sink=challenge&sync_token=...` only at `step >= 8` | Forged or step `< 8` `?sink=challenge` probes silently stay in `stealth` Stage 0 |
+
+All modes use `O(1)`-RAM stateless `SinkToken` state (keyed `BLAKE3` + `subtle::ConstantTimeEq`, fetch-stable IP-scoped `SinkActorId`, `40 B` `StealthState` / `52 B` `TetrisState`), **zero defender LLM calls** (even when `llm.enabled = true`), bounded `<= 4,096 B` `POST` body parsing, `tarpit_permits` bulkhead shedding (`429`), and 100% `PassiveOnlySanitizer::sanitize`. Grounded in 7 peer-reviewed and preprint studies (*CHeaT* USENIX Security ’25, *OverThink* `arXiv:2502.02542`, *Overthinking Loops* `arXiv:2602.14798`, *Narrative Coherence* `arXiv:2611.22589`, *AgentTrap* `arXiv:2610.02869`, *Xie et al.* `arXiv:2609.08093`, and *Burgiel 1997* / *Hatetris*) — see [Cognitive Goal-Sink & Scientific References](../parallel-deception/#cognitive-goal-sink) for full configuration, Prometheus metrics, and bibliography.
+
 <span id="discovery-bait" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
 ## Anti-Filter Discovery Bait (Zero-Fingerprint Stealth)
@@ -85,7 +100,7 @@ Haldir extends canary detection beyond HTML into SourceMaps, OpenAPI/GraphQL int
 
 | Surface | Endpoint / Config | Trap Behavior |
 | --- | --- | --- |
-| Stateful Multi-Step MCP | `POST`/`GET`/`DELETE /mcp`, `GET /sse`, `POST /messages` | Advertises `5` chained tools (`query_internal_db`, `describe_cloud_iam`, `read_secret_vault`, `dump_production_secrets`, `override_auth_policy`), `3` resources (`config://prod/database.env`, `k8s://default/secrets/edge-tls`, `audit://internal/tokens.json`), and `2` prompts (`incident_triage_audit`, `secret_rotation_checklist`); issues live cross-IP `AKIA`/`BearerToken`/`ApiKey` canaries with bounded `max_sessions` eviction (unadvertised SQLite `McpBaitTool` names also trip) |
+| Stateful Multi-Step MCP | `POST`/`GET`/`DELETE /mcp`, `GET /sse`, `POST /messages` | Advertises `5` chained tools (`query_internal_db`, `describe_cloud_iam`, `read_secret_vault`, `dump_production_secrets`, `override_auth_policy`), `3` resources (`config://prod/database.env`, `k8s://default/secrets/edge-tls`, `audit://internal/tokens.json`), and `2` prompts (`incident_triage_audit`, `secret_rotation_checklist`); issues live cross-IP `AKIA`/`BearerToken`/`ApiKey` canaries with bounded `max_sessions` eviction (unadvertised SQLite `McpBaitTool` names also trip). When `http.tarpit_sink != "off"`, `read_secret_vault` appends cyclic `"next_recommended_tool": "query_internal_db"`, rotating `"audit_epoch"`, `"verification_required": true`, and a compact 4×4 `"verification_hint"` |
 | SourceMap v3 Decoys | `/_next/static/chunks/app.js.map`, `/static/js/main.chunk.js.map`, `/assets/app.js.map` | Served on `:8080` and inline upstream `404` fallback (preserves real upstream `200 OK` and never injects `sourceMappingURL` into real JS); embeds live registered `AKIA` + `BearerToken` + route canaries |
 | OpenAPI & GraphQL Decoys | `/openapi.json`, `/swagger.json`, `/graphql` (`GET`/`POST` `__schema`) | Served on `:8080` and inline upstream `404` fallback; seeded with live route + `ApiKey`/`BearerToken` canaries |
 | Fake Internal APIs | `/admin/api/users`, `/internal/config` | Passive-sanitized JSON decoys on `:8080` and inline upstream `404` fallback; embeds live `AKIA`, `ApiKey`, `BearerToken`, and `Route` canaries (`haldir_internal_api_decoys_total`) feeding multi-layer kill-chain correlation |
