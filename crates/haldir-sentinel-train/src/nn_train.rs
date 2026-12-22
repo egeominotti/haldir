@@ -1,5 +1,9 @@
 //! Multi-threaded deterministic mini-batch training loop using `std::thread::scope`.
 
+use std::borrow::Cow;
+
+use haldir_sentinel_proto::arch::WINDOW_LEN;
+use haldir_sentinel_proto::features::STATUS_FLAGS_MASK;
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::{Rng, SeedableRng};
 
@@ -19,6 +23,8 @@ pub struct TrainConfig {
     pub weight_decay: f32,
     pub dropout: f32,
     pub ae_loss_weight: f32,
+    pub label_smoothing: f32,
+    pub status_dropout: f32,
     pub seed: u64,
     pub threads: usize,
 }
@@ -32,10 +38,39 @@ impl Default for TrainConfig {
             weight_decay: 0.01,
             dropout: 0.15,
             ae_loss_weight: 0.5,
+            label_smoothing: 0.04,
+            status_dropout: 0.50,
             seed: 42,
             threads: 0,
         }
     }
+}
+
+fn maybe_mask_status_flags(
+    sample: &DatasetSample,
+    status_dropout: f32,
+    seed: u64,
+) -> Cow<'_, DatasetSample> {
+    let p = status_dropout.clamp(0.0, 1.0);
+    if p <= 0.0 {
+        return Cow::Borrowed(sample);
+    }
+    let mixed = seed
+        .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        .rotate_left(27)
+        .wrapping_mul(0x94D0_49BB_1331_11EB);
+    let draw = ((mixed >> 40) as f32) / ((1u64 << 24) as f32);
+    if draw >= p {
+        return Cow::Borrowed(sample);
+    }
+    let mut masked = sample.clone();
+    let active = usize::from(masked.len).min(WINDOW_LEN);
+    let keep_mask = !STATUS_FLAGS_MASK;
+    for row in masked.events.iter_mut().take(active) {
+        let flags = (row[31].max(0) as u32) & keep_mask;
+        row[31] = flags as i16;
+    }
+    Cow::Owned(masked)
 }
 
 /// Summary metrics emitted after each epoch.
@@ -134,11 +169,15 @@ pub fn train_model(
                         let mut local_grads = ModelParams::zeros();
                         let (mut c_sum, mut a_sum, mut b_cnt, mut corr) = (0.0_f64, 0.0_f64, 0usize, 0usize);
                         for (local_i, &s_idx) in chunk.iter().enumerate() {
-                            let sample = &train_set[s_idx];
                             let d_seed = step_seed
                                 .wrapping_add((t_idx as u64) << 32)
                                 .wrapping_add(local_i as u64);
-                            let cache = forward_sample(params_ref, sample, cfg.dropout, d_seed);
+                            let sample = maybe_mask_status_flags(
+                                &train_set[s_idx],
+                                cfg.status_dropout,
+                                d_seed ^ 0x517C_C1B7_2722_0A95,
+                            );
+                            let cache = forward_sample(params_ref, &sample, cfg.dropout, d_seed);
                             let pred = cache
                                 .probs
                                 .iter()
@@ -152,8 +191,15 @@ pub fn train_model(
                                 corr += 1;
                             }
                             let cw = class_weights[usize::from(sample.label.as_u8())];
-                            let (cl, al) =
-                                backward_sample(params_ref, sample, &cache, cw, cfg.ae_loss_weight, &mut local_grads);
+                            let (cl, al) = backward_sample(
+                                params_ref,
+                                &sample,
+                                &cache,
+                                cw,
+                                cfg.ae_loss_weight,
+                                cfg.label_smoothing,
+                                &mut local_grads,
+                            );
                             c_sum += f64::from(cl);
                             if sample.label.as_u8() == 0 {
                                 a_sum += f64::from(al);

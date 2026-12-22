@@ -78,7 +78,7 @@ pub(crate) fn serve_tarpit_node(
             let (mut offset, mut idx) = (0usize, 0usize);
             while offset < total_len {
                 if idx > 0 && !chunk_delay.is_zero() {
-                    let delay = jittered_chunk_delay(chunk_delay, &session_owned, idx);
+                    let delay = jittered_chunk_delay(chunk_delay, &session_owned, &path_owned, idx);
                     tokio::select! {
                         () = tokio::time::sleep(delay) => {}
                         () = tx.closed() => break,
@@ -251,18 +251,20 @@ fn apply_tarpit_headers(
     }
 }
 
-fn jittered_chunk_delay(base: Duration, session_id: &str, chunk_idx: usize) -> Duration {
+fn jittered_chunk_delay(base: Duration, session_id: &str, path: &str, chunk_idx: usize) -> Duration {
     if base.is_zero() {
         return Duration::ZERO;
     }
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"haldir-tarpit-jitter-v1\0");
+    hasher.update(b"haldir-tarpit-jitter-v2\0");
     hasher.update(session_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(path.as_bytes());
     hasher.update(&(chunk_idx as u64).to_le_bytes());
     let digest = hasher.finalize();
     let bytes = digest.as_bytes();
     let sample = u16::from_le_bytes([bytes[0], bytes[1]]);
-    let factor_milli = 750u128 + (u128::from(sample) * 500) / u128::from(u16::MAX);
+    let factor_milli = 350u128 + (u128::from(sample) * 1300) / u128::from(u16::MAX);
     let scaled_nanos = base.as_nanos().saturating_mul(factor_milli) / 1000;
     Duration::from_nanos(u64::try_from(scaled_nanos).unwrap_or(u64::MAX))
 }
@@ -273,21 +275,16 @@ mod tests {
 
     #[test]
     fn jittered_delay_is_deterministic_bounded_and_preserves_zero() {
-        assert_eq!(
-            jittered_chunk_delay(Duration::ZERO, "sess-1", 1),
-            Duration::ZERO
-        );
+        assert_eq!(jittered_chunk_delay(Duration::ZERO, "sess-1", "/a", 1), Duration::ZERO);
         let base = Duration::from_millis(200);
-        let min = Duration::from_millis(150);
-        let max = Duration::from_millis(250);
-        let first = jittered_chunk_delay(base, "sess-abc", 1);
-        assert_eq!(first, jittered_chunk_delay(base, "sess-abc", 1));
+        let min = Duration::from_millis(70);
+        let max = Duration::from_millis(330);
+        let first = jittered_chunk_delay(base, "sess-abc", "/p1", 1);
+        assert_eq!(first, jittered_chunk_delay(base, "sess-abc", "/p1", 1));
+        assert_ne!(first, jittered_chunk_delay(base, "sess-abc", "/p2", 1));
         for idx in 1..32 {
-            let d = jittered_chunk_delay(base, "sess-abc", idx);
-            assert!(
-                (min..=max).contains(&d),
-                "delay {d:?} outside [{min:?}, {max:?}]"
-            );
+            let d = jittered_chunk_delay(base, "sess-abc", "/p1", idx);
+            assert!((min..=max).contains(&d), "delay {d:?} outside [{min:?}, {max:?}]");
         }
     }
 }

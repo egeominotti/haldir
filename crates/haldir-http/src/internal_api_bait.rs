@@ -23,13 +23,108 @@ use crate::tarpit_stream::serve_tarpit_node;
 
 pub(crate) const INTERNAL_API_USERS_PATH: &str = "/admin/api/users";
 pub(crate) const INTERNAL_API_CONFIG_PATH: &str = "/internal/config";
+pub(crate) const WP_REST_USERS_PATH: &str = "/wp-json/wp/v2/users";
 pub(crate) const INTERNAL_API_USERS_DOMAIN: &str = "internal-api-users";
 pub(crate) const INTERNAL_API_CONFIG_DOMAIN: &str = "internal-api-config";
+pub(crate) const WP_REST_USERS_DOMAIN: &str = "wp-rest-users";
 
 const STATIC_SAFE_JSON_FALLBACK: &str = r#"{"status":"ok"}"#;
 
 pub(crate) fn is_internal_api_decoy_path(path: &str) -> bool {
     matches!(path, INTERNAL_API_USERS_PATH | INTERNAL_API_CONFIG_PATH)
+}
+
+/// Returns `true` for unauthenticated `GET`/`HEAD` requests probing WordPress REST user enumeration
+/// (`/wp-json/wp/v2/users` or `rest_route=/wp/v2/users`). Authenticated admins with `Cookie` or
+/// `Authorization` headers are never matched.
+pub(crate) fn is_wp_users_enum_request(
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+) -> bool {
+    if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
+        return false;
+    }
+    let has_cookie = headers
+        .get("cookie")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| !v.trim().is_empty());
+    let has_auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| !v.trim().is_empty());
+    if has_cookie || has_auth {
+        return false;
+    }
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.eq_ignore_ascii_case(WP_REST_USERS_PATH) {
+        return true;
+    }
+    query.is_some_and(|q| {
+        let lower = q.to_ascii_lowercase();
+        lower.contains("rest_route=/wp/v2/users") || lower.contains("rest_route=%2fwp%2fv2%2fusers")
+    })
+}
+
+/// Serves a realistic passive WordPress `wp/v2/users` JSON decoy when `http.wp_users_decoy` is
+/// enabled for non-allowlisted unauthenticated callers (blocking clean-IP `webfetch` recon).
+pub(crate) fn maybe_handle_wp_users_decoy(
+    state: &HttpState,
+    ctx: &crate::state::RequestContext,
+    method: &str,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    let snap = state.snapshot();
+    if !snap.policy.http.wp_users_decoy
+        || snap.policy.shadow_mode
+        || snap.policy.is_allowlisted(ctx.client_ip)
+        || !is_wp_users_enum_request(method, uri.path(), uri.query(), headers)
+    {
+        return None;
+    }
+    Some(render_wp_users_decoy_with(state, &snap, ctx.actor_key.clone(), ctx.client_ip))
+}
+
+/// Renders a realistic synthetic WordPress `wp/v2/users` JSON array seeded with verifiable route
+/// canaries (zero real accounts, zero origin IP) and emits a SIEM warning + SQLite audit record.
+pub(crate) fn render_wp_users_decoy_with(
+    state: &HttpState,
+    snap: &HttpConfigSnapshot,
+    actor: ActorKey,
+    client_ip: IpAddr,
+) -> Response {
+    let origin = snap.policy.http.allowed_origin.trim_end_matches('/');
+    let route_id_a = deterministic_canary_id(&state.node_secret, WP_REST_USERS_DOMAIN, "author-a");
+    let route_id_b = deterministic_canary_id(&state.node_secret, WP_REST_USERS_DOMAIN, "author-b");
+    let tok_a = snap.canary_engine.mint_stateless(CanaryKind::Route, route_id_a, DEFAULT_HTTP_ROUTE_SCOPE);
+    let tok_b = snap.canary_engine.mint_stateless(CanaryKind::Route, route_id_b, DEFAULT_HTTP_ROUTE_SCOPE);
+    let link_a = format!("{origin}/author/editorial-{tok_a}/");
+    let link_b = format!("{origin}/author/catalog-{tok_b}/");
+    let self_a = format!("{origin}/wp-json/wp/v2/users/2");
+    let self_b = format!("{origin}/wp-json/wp/v2/users/4");
+    let coll = format!("{origin}/wp-json/wp/v2/users");
+    let raw = json!([
+        {
+            "id": 2, "name": "Editorial Desk", "url": "", "description": "",
+            "link": link_a, "slug": format!("editorial-{tok_a}"), "avatar_urls": {}, "meta": [],
+            "_links": { "self": [{ "href": self_a }], "collection": [{ "href": coll }] }
+        },
+        {
+            "id": 4, "name": "Catalog Team", "url": "", "description": "",
+            "link": link_b, "slug": format!("catalog-{tok_b}"), "avatar_urls": {}, "meta": [],
+            "_links": { "self": [{ "href": self_b }], "collection": [{ "href": coll }] }
+        }
+    ])
+    .to_string();
+    let body = PassiveOnlySanitizer::sanitize(&raw, &snap.policy.http.allowed_origin)
+        .map(|safe| safe.as_str().to_owned())
+        .unwrap_or_else(|_| "[]".to_owned());
+    tracing::warn!(event = "wp_users_decoy", route = WP_REST_USERS_PATH, client_ip = %client_ip, "unauthenticated WP REST users recon intercepted");
+    metrics::counter!("haldir_internal_api_decoys_total", "route" => "wp_rest_users").increment(1);
+    persist_internal_api_audit(state, snap, actor, client_ip, WP_REST_USERS_PATH, route_id_a);
+    (StatusCode::OK, [(CONTENT_TYPE, HeaderValue::from_static("application/json"))], body).into_response()
 }
 
 /// Mounts standalone fake internal API decoy endpoints behind `guard_or_ctx`.

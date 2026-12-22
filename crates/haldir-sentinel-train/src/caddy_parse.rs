@@ -2,7 +2,18 @@
 
 use std::net::SocketAddr;
 
+use haldir_sentinel_proto::features::{
+    FLAG_MISSING_UA, FLAG_NON_GET_METHOD, FLAG_PATH_INVALID, FLAG_STATUS_AUTH_ERR,
+    FLAG_UA_COHERENCE_MISMATCH, Q8_ONE,
+};
+use haldir_sentinel_proto::window_ring::RingWindow;
+use haldir_sentinel_proto::wire::SentinelClass;
 use serde_json::{Map, Value};
+
+pub(crate) const PATH_CLASS_SLOT: usize = 7; // static_features[7] -> full idx 9
+pub(crate) const IS_STATIC_SLOT: usize = 9; // static_features[9] -> full idx 13
+pub(crate) const PATH_CLASS_AUTH: i16 = 3 * Q8_ONE;
+pub(crate) const PATH_CLASS_PROBE: i16 = 7 * Q8_ONE;
 
 pub(crate) fn strip_port(raw: &str) -> &str {
     let s = raw.trim();
@@ -48,10 +59,11 @@ pub(crate) fn parse_ts_ms(val: &Value) -> Option<u64> {
 }
 
 pub(crate) fn should_filter_decision_or_status(obj: &Map<String, Value>) -> bool {
-    if let Some(dec) = obj.get("haldir_decision").and_then(Value::as_str)
-        && !dec.trim().eq_ignore_ascii_case("allow")
-    {
-        return true;
+    if let Some(dec) = obj.get("haldir_decision").and_then(Value::as_str) {
+        let trimmed = dec.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("allow") {
+            return true;
+        }
     }
     if let Some(status) = obj.get("status").and_then(Value::as_u64)
         && (status == 403 || status >= 500)
@@ -59,6 +71,60 @@ pub(crate) fn should_filter_decision_or_status(obj: &Map<String, Value>) -> bool
         return true;
     }
     false
+}
+
+pub(crate) fn is_filtered_benign_event(
+    static_features: &[i16; 24],
+    canonical_flags: u32,
+) -> bool {
+    let is_empty_ua_auth = static_features[PATH_CLASS_SLOT] == PATH_CLASS_AUTH
+        && (canonical_flags & FLAG_NON_GET_METHOD) != 0
+        && (canonical_flags & FLAG_MISSING_UA) != 0;
+    static_features[PATH_CLASS_SLOT] == PATH_CLASS_PROBE
+        || (canonical_flags & (FLAG_PATH_INVALID | FLAG_UA_COHERENCE_MISMATCH)) != 0
+        || is_empty_ua_auth
+}
+
+pub(crate) fn is_confirmed_attack_event(
+    obj: &Map<String, Value>,
+    status: u16,
+    static_features: &[i16; 24],
+    canonical_flags: u32,
+) -> bool {
+    if status >= 500 || static_features[IS_STATIC_SLOT] > 0 {
+        return false;
+    }
+    if let Some(dec) = obj.get("haldir_decision").and_then(Value::as_str) {
+        let trimmed = dec.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("allow") {
+            return true;
+        }
+    }
+    let is_empty_ua_auth = static_features[PATH_CLASS_SLOT] == PATH_CLASS_AUTH
+        && (canonical_flags & FLAG_NON_GET_METHOD) != 0
+        && (canonical_flags & FLAG_MISSING_UA) != 0;
+    status == 401
+        || status == 403
+        || static_features[PATH_CLASS_SLOT] == PATH_CLASS_PROBE
+        || (canonical_flags & (FLAG_PATH_INVALID | FLAG_UA_COHERENCE_MISMATCH)) != 0
+        || is_empty_ua_auth
+}
+
+pub(crate) fn classify_attack_window(ring: &RingWindow) -> SentinelClass {
+    let (seq, summary, active) = ring.materialize();
+    let mut auth_hits = 0usize;
+    for row in seq.iter().take(active) {
+        let is_auth_path = row[9] == PATH_CLASS_AUTH;
+        let is_auth_err = ((row[31].max(0) as u32) & FLAG_STATUS_AUTH_ERR) != 0;
+        if is_auth_path || is_auth_err {
+            auth_hits += 1;
+        }
+    }
+    if active > 0 && (auth_hits * 2 >= active || (summary[10] >= 0.5 && summary[1] >= 1.5)) {
+        SentinelClass::SlowAttack
+    } else {
+        SentinelClass::EvasiveScraper
+    }
 }
 
 pub(crate) fn collect_headers(hdr_obj: &Map<String, Value>) -> Vec<(String, String)> {

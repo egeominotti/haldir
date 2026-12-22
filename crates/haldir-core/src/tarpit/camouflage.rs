@@ -11,7 +11,7 @@ use super::camouflage_scan::{
     sanitize_url_prefix,
 };
 use super::maze::{html_escape, pick, pick_directive, render_nav_links};
-use super::templates::{RenderedVertical, finish, html_row};
+use super::templates::{RenderedVertical, finish};
 use super::urls::build_same_origin_url;
 
 const MAX_SERVER_HEADER_CHARS: usize = 48;
@@ -119,7 +119,7 @@ pub(super) fn render_camouflaged(
     let lang = sanitize_lang(&profile.lang).unwrap_or_else(|| DEFAULT_LANG.to_owned());
     let body_class =
         sanitize_body_class(&profile.body_class).unwrap_or_else(|| DEFAULT_BODY_CLASS.to_owned());
-    let node_id = format!("ref-{:08x}", rng.next_u32());
+    let node_id = format!("p{:06x}", rng.next_u32() & 0xff_ffff);
     let page = 1u32.saturating_add(rng.next_u32() % 18);
     let items: Vec<(String, &str, &str, u32)> = (0..3)
         .map(|idx| {
@@ -164,20 +164,25 @@ pub(super) fn render_camouflaged(
         {
             style_tags.push_str(&format!(r#"<link rel="stylesheet" href="{}">"#, html_escape(&href)));
         }
-        let rows: String = items
-            .iter()
-            .map(|(id, section, status, rev)| html_row(&[id, section, status, &format!("r{rev}")]))
-            .collect();
+        let mut cards = String::new();
+        for ((id, section, _status, rev), link) in items.iter().zip(links.iter()) {
+            let day = 1u32.saturating_add(rev % 28);
+            cards.push_str(&format!(
+                r#"<article class="entry-card"><h2><a href="{href}">{sec} &middot; {id}</a></h2><time datetime="2026-12-{day:02}">2026-12-{day:02}</time></article>"#,
+                href = html_escape(link),
+                sec = html_escape(section),
+                id = html_escape(id),
+            ));
+        }
         let nav = render_nav_links(&links);
         format!(
             "<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\">\
-<title>{title} — {node}</title>{style_tags}</head>\
-<body class=\"{cls}\"><!-- {dir} --><header><h1>{title}</h1><p>Page {page} | {node}</p></header>\
-<main><table><thead><tr><th>Reference</th><th>Section</th><th>Status</th><th>Revision</th></tr></thead>\
-<tbody>{rows}</tbody></table><nav><h2>Related</h2><ul>{nav}</ul></nav></main></body></html>",
+<title>{title}</title>{style_tags}</head>\
+<body class=\"{cls}\"><!-- {dir} --><header><h1>{title}</h1></header>\
+<main><section class=\"entry-grid\">{cards}</section>\
+<nav class=\"pagination\" aria-label=\"Navigation\"><ul>{nav}</ul></nav></main></body></html>",
             lang = html_escape(&lang),
             title = html_escape(&title),
-            node = html_escape(&node_id),
             cls = html_escape(&body_class),
             dir = html_escape(&directive),
         )

@@ -217,12 +217,13 @@ pub fn forward_sample(
     }
 }
 
-/// Computes exact `f64` scalar loss (class-balanced CE + benign-only MSE) with dropout disabled.
+/// Computes exact `f64` scalar loss (class-balanced smoothed CE + benign-only MSE) with dropout disabled.
 pub fn forward_sample_loss(
     params: &ModelParams,
     sample: &DatasetSample,
     class_weight: f32,
     ae_weight: f32,
+    label_smoothing: f32,
 ) -> f64 {
     let cache = forward_sample(params, sample, 0.0, 0);
     let label = usize::from(sample.label.as_u8());
@@ -237,7 +238,14 @@ pub fn forward_sample_loss(
         .map(|&v| (f64::from(v) - max_l).exp())
         .sum::<f64>()
         .ln();
-    let cls_loss = -f64::from(class_weight) * (f64::from(cache.logits[label]) - max_l - log_sum_exp);
+    let eps = f64::from(label_smoothing.clamp(0.0, 0.2));
+    let off = eps / ((NUM_CLASSES - 1) as f64);
+    let mut ce = 0.0_f64;
+    for (k, &logit) in cache.logits.iter().enumerate().take(NUM_CLASSES) {
+        let target = if k == label { 1.0 - eps } else { off };
+        ce -= target * (f64::from(logit) - max_l - log_sum_exp);
+    }
+    let cls_loss = f64::from(class_weight) * ce;
     let ae_loss = if sample.label == SentinelClass::Benign && ae_weight > 0.0 {
         let mse: f64 = cache
             .ae_pred

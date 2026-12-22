@@ -19,6 +19,7 @@ use crate::discovery_bait::{DiscoverySurface, build_synthetic_discovery_response
 use crate::http_guards::{
     bad_request_close_response, drop_close_response, has_malicious_hop_by_hop_connection,
 };
+use crate::internal_api_bait::maybe_handle_wp_users_decoy;
 use crate::mcp::{
     handle_legacy_messages, handle_legacy_sse, handle_mcp_delete, handle_mcp_get, handle_mcp_post,
 };
@@ -192,16 +193,11 @@ async fn handle_standalone_fallback(
     };
 
     if let Some(canary_match) = state.canary_engine().scan_http_headers_and_uri_iter(
-        canonical.as_str(),
-        uri.query(),
-        scan_headers_iter(&headers),
+        canonical.as_str(), uri.query(), scan_headers_iter(&headers),
     ) {
-        evaluate_and_apply(
-            &state,
-            ctx.actor_key.clone(),
-            Observation::CanaryTripped(canary_match.clone()),
-            Some(canary_match),
-        );
+        evaluate_and_apply(&state, ctx.actor_key.clone(), Observation::CanaryTripped(canary_match.clone()), Some(canary_match));
+    } else if let Some(resp) = maybe_handle_wp_users_decoy(&state, &ctx, method.as_str(), &uri, &headers) {
+        return resp;
     } else if let Some(resp) = maybe_handle_exploit_trap(&state, &ctx, &uri, &headers) {
         return resp;
     } else if let Some(resp) = maybe_handle_standalone_waf(
@@ -232,6 +228,9 @@ pub(crate) fn guard_or_ctx(
     ) {
         BanVerdict::Drop => Err(drop_close_response()),
         BanVerdict::Tarpit => {
+            if let Some(resp) = maybe_handle_wp_users_decoy(state, &ctx, method.as_str(), uri, headers) {
+                return Err(resp);
+            }
             if let Some(resp) = maybe_render_tarpitted_exploit_decoy(state, &ctx, uri, headers) {
                 return Err(resp);
             }
@@ -271,7 +270,7 @@ fn maybe_render_tarpitted_exploit_decoy(
     }
     let raw_uri = uri.path_and_query().map_or_else(|| uri.path(), |pq| pq.as_str());
     let (kind, _) = detect_exploit_in_headers(raw_uri, headers)?;
-    Some(render_exploit_decoy_response(state, kind))
+    Some(render_exploit_decoy_response(state, kind, uri.path()))
 }
 
 fn safe_response(status: StatusCode, content_type: &'static str, raw: String, state: &HttpState) -> Response {

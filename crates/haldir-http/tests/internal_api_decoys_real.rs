@@ -554,3 +554,133 @@ async fn test_inline_internal_api_404_decoy_vs_real_200_passthrough() {
     let _ = up_b_tx.send(true);
     store_b.close_async().await.expect("close sqlite b");
 }
+
+#[tokio::test]
+async fn test_wp_users_decoy_traps_unauthenticated_webfetch_and_allows_authenticated_admins() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = SqliteStore::open(&dir.path().join("wp_users.db")).expect("sqlite");
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&upstream_hits);
+    let upstream = Router::new().route(
+        "/wp-json/wp/v2/users",
+        get(move || {
+            let hits = Arc::clone(&hits_clone);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::OK,
+                    [("content-type", "application/json")],
+                    r#"[{"id":1,"name":"real-admin","url":"http://198.51.100.250"}]"#,
+                )
+            }
+        }),
+    );
+    let (up_addr, up_tx) = spawn_upstream(upstream).await;
+
+    // 1. Inline mode with wp_users_decoy = true: unauthenticated clean-IP webfetch gets
+    //    realistic synthetic WP JSON users (never real admin/origin IP), while Cookie/Auth passes.
+    let mut inline_policy = test_policy(DeploymentMode::Inline, Vec::new());
+    inline_policy.http.upstream_url = Some(format!("http://{up_addr}"));
+    inline_policy.http.wp_users_decoy = true;
+    let (deps_in, ban_in) = test_deps(Vec::new(), Some(store.clone()));
+    let (proxy_in, _admin_in, _reload_in, shut_in) =
+        spawn_haldir(HttpServerConfig::new(inline_policy), deps_in).await;
+
+    let client = reqwest::Client::new();
+    let webfetch_ip = "203.0.113.190";
+    let decoy_resp = client
+        .get(format!("http://{proxy_in}/wp-json/wp/v2/users?per_page=100"))
+        .header("X-Forwarded-For", webfetch_ip)
+        .header("User-Agent", "WebFetch/1.0")
+        .send()
+        .await
+        .expect("unauth wp users");
+    assert_eq!(decoy_resp.status(), StatusCode::OK);
+    let decoy_text = decoy_resp.text().await.expect("decoy text");
+    assert!(!decoy_text.contains("real-admin"));
+    assert!(!decoy_text.contains("198.51.100.250"));
+    let arr: Value = serde_json::from_str(&decoy_text).expect("valid wp users json array");
+    let users = arr.as_array().expect("json array");
+    assert!(users.len() >= 2);
+    let canary_link = users[0]["link"].as_str().expect("user link").to_owned();
+    assert!(canary_link.contains("/author/"));
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+
+    // Following the embedded author canary link from ANY IP immediately trips & bans.
+    let follow_path = canary_link
+        .split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
+        .unwrap_or(&canary_link);
+    let _ = client
+        .get(format!("http://{proxy_in}{follow_path}"))
+        .header("X-Forwarded-For", "203.0.113.191")
+        .send()
+        .await
+        .expect("follow wp decoy canary");
+    assert_ne!(
+        ban_in.check(&ActorKey::Ip("203.0.113.191".parse().expect("ip")), None, now_ms()),
+        BanVerdict::Allow
+    );
+
+    // Authenticated WP admin (with Cookie or Authorization) reaches real upstream untouched.
+    let authed_cookie = client
+        .get(format!("http://{proxy_in}/wp-json/wp/v2/users"))
+        .header("X-Forwarded-For", "198.51.100.12")
+        .header("Cookie", "wordpress_logged_in_abc=1")
+        .send()
+        .await
+        .expect("authed wp users");
+    assert_eq!(authed_cookie.status(), StatusCode::OK);
+    assert!(authed_cookie.text().await.expect("real body").contains("real-admin"));
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Forward-auth mode: check returns tarpit (418) for unauthenticated webfetch, allow for authed,
+    //    and standalone tarpit listener serves the realistic WP users JSON decoy on /wp-json/wp/v2/users.
+    let mut fa_policy = test_policy(DeploymentMode::ForwardAuth, Vec::new());
+    fa_policy.http.wp_users_decoy = true;
+    let (deps_fa, _) = test_deps(Vec::new(), Some(store.clone()));
+    let (tarpit_fa, admin_fa, _reload_fa, shut_fa) =
+        spawn_haldir(HttpServerConfig::new(fa_policy), deps_fa).await;
+
+    let chk_unauth = client
+        .get(format!("http://{admin_fa}/_haldir/check?tarpit_status=418"))
+        .header("X-Forwarded-For", "203.0.113.192")
+        .header("X-Original-URI", "/wp-json/wp/v2/users?per_page=100")
+        .send()
+        .await
+        .expect("fa check unauth");
+    assert_eq!(chk_unauth.status(), StatusCode::IM_A_TEAPOT);
+    assert_eq!(
+        chk_unauth.headers().get("x-haldir-decision").and_then(|v| v.to_str().ok()),
+        Some("tarpit")
+    );
+
+    let chk_authed = client
+        .get(format!("http://{admin_fa}/_haldir/check?tarpit_status=418"))
+        .header("X-Forwarded-For", "203.0.113.192")
+        .header("X-Original-URI", "/wp-json/wp/v2/users?per_page=100")
+        .header("Cookie", "wordpress_logged_in_abc=1")
+        .send()
+        .await
+        .expect("fa check authed");
+    assert_eq!(chk_authed.status(), StatusCode::OK);
+    assert_eq!(
+        chk_authed.headers().get("x-haldir-decision").and_then(|v| v.to_str().ok()),
+        Some("allow")
+    );
+
+    let tp_decoy = client
+        .get(format!("http://{tarpit_fa}/wp-json/wp/v2/users?per_page=100"))
+        .header("X-Forwarded-For", "203.0.113.192")
+        .send()
+        .await
+        .expect("tarpit wp users decoy");
+    assert_eq!(tp_decoy.status(), StatusCode::OK);
+    let tp_json: Value = tp_decoy.json().await.expect("tarpit json array");
+    assert!(tp_json.as_array().is_some_and(|a| a.len() >= 2));
+
+    let _ = shut_in.send(true);
+    let _ = shut_fa.send(true);
+    let _ = up_tx.send(true);
+    store.close_async().await.expect("close sqlite");
+}

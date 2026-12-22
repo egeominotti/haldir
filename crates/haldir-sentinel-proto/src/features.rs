@@ -3,13 +3,15 @@
 //! Temporal features `[0, 1, 11, 12, 27, 28, 29, 30]` are derived inside
 //! [`crate::window_ring::RingWindow`] so offline training and live inference share
 //! the exact same encoding. Feature `31` (`canonical_flags`) stores the raw bitmask
-//! `0..=15` verbatim so downstream validators can inspect flags directly.
+//! `0..=255` verbatim so downstream validators and the model can inspect flags directly.
 
 use crate::arch::STATIC_FEATURES;
 use crate::features_classify::{
     canonical_path_invalid, classify_path, contains_ascii_ci, first_segment_prefix_bucket,
-    hash32, is_clean_static_asset_request, method_bucket, referer_matches_origin, ua_family,
+    has_query_api_auth, hash32, is_clean_static_asset_request, method_bucket,
+    referer_matches_origin, ua_family,
 };
+use crate::wire::SentinelEventFrame;
 
 pub const Q8_ONE: i16 = 256;
 pub const Q8_MIN: i16 = -4096;
@@ -19,6 +21,35 @@ pub const FLAG_PATH_INVALID: u32 = 1 << 0;
 pub const FLAG_HAS_QUERY: u32 = 1 << 1;
 pub const FLAG_NON_GET_METHOD: u32 = 1 << 2;
 pub const FLAG_MISSING_UA: u32 = 1 << 3;
+/// Desktop browser UA (`Chrome`/`Safari`/`Firefox`) missing all standard browser coherence headers.
+pub const FLAG_UA_COHERENCE_MISMATCH: u32 = 1 << 4;
+/// Post-response HTTP `4xx` status bucket (inline proxy / log extraction; `0` in `forward_auth`).
+pub const FLAG_STATUS_4XX: u32 = 1 << 5;
+/// Post-response HTTP `404` Not Found signal.
+pub const FLAG_STATUS_404: u32 = 1 << 6;
+/// Post-response HTTP `401` / `403` / `429` auth/rate-rejection signal.
+pub const FLAG_STATUS_AUTH_ERR: u32 = 1 << 7;
+/// Bitmask covering all post-response HTTP status flags (`bits 5..=7`).
+pub const STATUS_FLAGS_MASK: u32 = FLAG_STATUS_4XX | FLAG_STATUS_404 | FLAG_STATUS_AUTH_ERR;
+
+/// Maps an HTTP status code to its zero-PII post-response status flag bits.
+pub const fn status_flags_for_http_code(status: u16) -> u32 {
+    match status {
+        404 => FLAG_STATUS_4XX | FLAG_STATUS_404,
+        401 | 403 | 429 => FLAG_STATUS_4XX | FLAG_STATUS_AUTH_ERR,
+        400..=499 => FLAG_STATUS_4XX,
+        _ => 0,
+    }
+}
+
+/// Applies post-response HTTP status flags to an already-extracted [`SentinelEventFrame`].
+pub fn apply_response_status_flags(frame: &mut SentinelEventFrame, status: u16) {
+    let bits = status_flags_for_http_code(status);
+    if bits != 0 {
+        frame.flags |= bits;
+        frame.static_features[STATIC_FEATURES - 1] = clamp_q8(frame.flags as i32);
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct RawRequestView<'a> {
@@ -130,7 +161,7 @@ pub fn extract_static_features(req: &RawRequestView<'_>) -> ExtractedStaticFeatu
     };
     let is_static = is_clean_static_asset_request(req.method, req.path, req.query);
     let m_bucket = method_bucket(req.method);
-    let p_class = classify_path(req.path, is_static);
+    let p_class = classify_path(req.path, (!query.is_empty()).then_some(query), is_static);
     let prefix_bucket = first_segment_prefix_bucket(req.path);
 
     let (mut ua, mut referer, mut host_hdr) = ("", "", "");
@@ -181,7 +212,9 @@ pub fn extract_static_features(req: &RawRequestView<'_>) -> ExtractedStaticFeatu
         + usize::from(has_sf_mode)
         + usize::from(has_sf_dest)
         + usize::from(has_accept_lang);
-    let auth_or_origin = usize::from(has_origin) + 2 * usize::from(has_auth);
+    let has_any_auth = has_auth || has_query_api_auth(query);
+    let auth_or_origin = usize::from(has_origin) + 2 * usize::from(has_any_auth);
+    let ua_fam = ua_family(ua);
 
     let mut canonical_flags = 0u32;
     if canonical_path_invalid(req.path) {
@@ -195,6 +228,15 @@ pub fn extract_static_features(req: &RawRequestView<'_>) -> ExtractedStaticFeatu
     }
     if ua.is_empty() {
         canonical_flags |= FLAG_MISSING_UA;
+    }
+    if matches!(ua_fam, 1..=3)
+        && !has_accept_lang
+        && !has_sec_ch_ua
+        && !has_sf_site
+        && !has_sf_mode
+        && !has_sf_dest
+    {
+        canonical_flags |= FLAG_UA_COHERENCE_MISMATCH;
     }
 
     let static_features = [
@@ -213,7 +255,7 @@ pub fn extract_static_features(req: &RawRequestView<'_>) -> ExtractedStaticFeatu
         if has_cookie { Q8_ONE } else { 0 },                       // [12] -> idx 16
         clamp_q8((client_headers.min(64) as i32).saturating_mul(64)), // [13] -> idx 17 (count / 4.0)
         log2_q8((ua.len() as u64).saturating_add(1)),              // [14] -> idx 18
-        scaled_q8(usize::from(ua_family(ua))),                     // [15] -> idx 19
+        scaled_q8(usize::from(ua_fam)),                            // [15] -> idx 19
         scaled_q8(sec_fetch_coherence),                            // [16] -> idx 20
         if accept_html { Q8_ONE } else { 0 },                      // [17] -> idx 21
         if accept_json { Q8_ONE } else { 0 },                      // [18] -> idx 22

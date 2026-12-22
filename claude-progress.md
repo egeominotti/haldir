@@ -2,6 +2,35 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Haldir Sentinel v3 Full-Fleet Calibration & Stealth Tarpit v2 + Anti-`webfetch` Hardening
+
+- **Zero-PII Behavioral Signal Upgrades (`haldir-sentinel-proto`, `haldir-core`, `haldir-http`) — 100% wire & `.hmdl` v1 compatible**:
+  - Added `FLAG_UA_COHERENCE_MISMATCH` (`1 << 4`), post-response HTTP status flags (`FLAG_STATUS_4XX`/`FLAG_STATUS_404`/`FLAG_STATUS_AUTH_ERR`, `bits 5..=7`) wired into `haldir-http` inline responses (`sentinel_hook.rs`, `inline_proxy.rs`) and `caddy_extract.rs`, semantic path buckets (`/wc-api/`, `/webhook` -> `4`; `/?wc-ajax=` -> `2`), WooCommerce query API auth presence (`consumer_key`+`consumer_secret`), and social/uptime crawler bucketing (`facebookexternalhit`, `UptimeRobot` -> `6`).
+- **Trainer Calibration, Real Attacker Extraction & Full 7-Server `sentinel-v3.hmdl` (`haldir-sentinel-train`)**:
+  - Added label smoothing (`0.04`, finite-difference verified across all 38 tensors), `50%` status-bit dropout augmentation (zero `forward_auth` skew), post-training validation-NLL temperature scaling (`calibrate.rs`, folded into `cls_head` prior to INT8 quantization at zero runtime cost), `extract-caddy --mode attack` + `train --attacks`, empty `haldir_decision: ""` fix for passive Caddy nodes (`funer24`), spoofed-Chrome benign filtering, and upgraded synthetic generators (`sim_benign.rs`, `sim_attacks.rs`, `sim_attacks_web.rs`).
+  - Trained & verified `~/.haldir-mesh-pki/sentinel-v3.hmdl` (`model_id=56d8072d01791796fad17d9accc6aa88`, `ML-DSA-65` verified; temp `.hds` wiped) on **all 7 servers' historical logs** (`2,663,288` real reqs -> `150,247` real benign + `1,189` real confirmed attacks) + `84,000` synthetic = **`235,436` windows** (`193,181` train / `42,255` val, zero session overlap):
+    - Held-out val `tarpit (>= 0.9200)`: **`0.0034%` benign FPR** (`1/29,368`), **`99.75%` attack recall**; `anomaly_mse_q16 = 43179` (`0.6589`).
+    - Blind live unseen tail across all 7 servers (`594` sessions): **`0.00%` FP** (including `WooCommerce API Client-PHP` & payment webhooks).
+    - 19-scenario OOD A/B (`v2 -> v3`, `570` windows + 20-user CGNAT, bit-exact `1w` vs `4w` parity `b587decdd5e8275b`): Benign FPR **`4.81% -> 0.00%` (`0/270`, `B9` PASS)**, Precision **`89.76% -> 100.00%`**, F1 **`57.43% -> 88.89%`** (`100.0%` tarpit recall on `R1`/`R3`/`R5`/`R6`/`R7a`/`R7b`/`R8`/`R9`).
+  - *Next recommended validation*: run the independent `scripts/eval-sentinel-proxmox.sh` suite against `sentinel-v3.hmdl` (without training on its scenarios) before promoting any production node out of `mode = "shadow"`.
+- **Haldir Stealth Tarpit v2 & Anti-`webfetch` Decoy (`haldir-core`, `haldir-http`, `haldir-cli`)**:
+  - Replaced obvious LLM tarpit tells (`revision archive`, `paginated cursor`, `ref-...`, fake `Reference|Section|Status|Revision` table) in `tarpit/{maze,camouflage}.rs` with site-native `<article class="entry-card">` cards and realistic cache comments.
+  - Added path-aware polymorphic exploit decoys (`exploit_traps/decoy.rs`, `waf_bridge.rs`, `standalone.rs`) emitting distinct realistic WordPress `readme.txt`/`changelog.txt` per plugin slug with unique per-path stateless bearer canaries, plus per-`(session, path, chunk)` tarpit jitter (`0.35×..1.65×`).
+  - Added opt-in hot-reloadable `http.wp_users_decoy` (enabled in `haldir init --profile wordpress`) intercepting unauthenticated `/wp-json/wp/v2/users` (`webfetch` clean-IP recon) with realistic synthetic WordPress user JSON + verifiable `/author/...` route canaries while letting authenticated WP admins (`Cookie`/`Authorization`) pass untouched (`0%` FP).
+
+## Haldir Sentinel Independent Behavioral Eval (`fc842f3` + `sentinel-v2.hmdl`) — Gate FAILED
+
+- **New suite**: `scripts/eval-sentinel-proxmox.sh` + `scripts/sentinel_eval/` (30 scenarios written without `gen-sim`, real `haldir` + `haldir-sentinel`, real-time HTTP, ephemeral `VM 908`, purged). Exit `3` = gate failed. Reports go to `tmp/e2e/<label>/` (git-ignored).
+- **Result** (1,208 sessions, 42,966 requests per lane, `mode = "tarpit"`, gates: benign `<= 1%`, attacks `>= 95%`):
+  - Caddy header order: benign diverted `65/528` (`12.3%`), attacks diverted `122/480` (`25.4%`). Nginx header order: `88/528` (`16.7%`) and `162/480` (`33.8%`).
+  - `gen-sim`-style controls: `120/120` bots, `0/40` humans. The `19/19` audit does not generalize to these scenarios.
+  - False positives (Caddy): `erp_sync` `40/40`, `mobile_app` `19/40`, `webhooks` `3/40`, `shopper` `2/40`, `shopper_private_mode` `2/40`. Nginx adds `forgot_password` (`42%`).
+  - Missed at `0%` in every lane: `agent_no_assets`, `tls_impersonator`, `llm_fetcher`, `rotating_ua`, `rotating_ua_cookies`, `order_idor`, `coupon_bruteforce`.
+  - Ablation: a `gen-sim` Playwright agent stays at `40/40` with real Chrome headers or any single behavior change; removing API calls, following referers, using `/prodotto/` slugs AND human-like jitter together drops it to `1/40`.
+  - Runtime is healthy: `0` dropped events, `0` request errors, check p99 `1.25 ms`, sidecar PSS `<= 15.9 MiB`, fail-open PASS.
+- **Not covered**: real production traffic, and the uncommitted response-status/trainer work present in the tree during this run.
+- **Guidance**: keep `sentinel.mode = "shadow"`; re-run this suite against any retrained model without training on its scenarios.
+
 ## Haldir Sentinel `pmaddwd` SIMD Kernels, Linux `poll(2)` & Lock-Free Multi-Core Worker Pool
 
 - **Pure-Safe `pmaddwd` SIMD & Branchless Quantization (`Cargo.toml`, `crates/haldir-sentinel/src/matmul.rs`)**:

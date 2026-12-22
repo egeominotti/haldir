@@ -12,7 +12,7 @@ use haldir_core::{
     ALL_EXPLOIT_TRAP_KINDS, ActorClass, ActorKey, AuditRecord, CanaryEngine, CanaryKind,
     CanaryMatch, ContainmentState, DEFAULT_HTTP_BEARER_SCOPE, EnforcementAction,
     EnforcementCommand, ExploitTrapKind, Observation, canonical_ip,
-    detect_exploit_with_source_iter, drop_action_for_ip, render_exploit_decoy,
+    detect_exploit_with_source_iter, drop_action_for_ip, render_exploit_decoy_for_path,
     tarpit_action_for_actor,
 };
 use serde::{Deserialize, Serialize};
@@ -183,8 +183,13 @@ pub(crate) fn exploit_trap_canary_match(state: &HttpState, kind: ExploitTrapKind
     }
 }
 
-/// Renders a passive-sanitized `200 OK` exploit decoy seeded with live `AKIA` and `BearerToken` canaries.
-pub(crate) fn render_exploit_decoy_response(state: &HttpState, kind: ExploitTrapKind) -> Response {
+/// Renders a passive-sanitized `200 OK` path-aware exploit decoy seeded with live `AKIA` and
+/// per-path stateless `BearerToken` canaries (emitting realistic `readme.txt` on plugin docs).
+pub(crate) fn render_exploit_decoy_response(
+    state: &HttpState,
+    kind: ExploitTrapKind,
+    path: &str,
+) -> Response {
     let snap = state.snapshot();
     let policy = &snap.policy;
     let engine = &snap.canary_engine;
@@ -192,14 +197,18 @@ pub(crate) fn render_exploit_decoy_response(state: &HttpState, kind: ExploitTrap
     let aws_id = deterministic_canary_id(&state.node_secret, "exploit-trap-aws", trap_tag);
     let aws = engine.mint_aws_keypair(aws_id);
     let aws_secret = aws.secret.as_deref().unwrap_or("synthetic-placeholder-secret");
-    let bearer_id = deterministic_canary_id(&state.node_secret, "exploit-trap-bearer", trap_tag);
+    let bearer_id = deterministic_canary_id(
+        &state.node_secret,
+        "exploit-trap-bearer",
+        &format!("{trap_tag}:{path}"),
+    );
     let bearer = engine.mint_stateless(
         CanaryKind::BearerToken,
         bearer_id,
         DEFAULT_HTTP_BEARER_SCOPE,
     );
-    let decoy = render_exploit_decoy(
-        kind, &aws.token, aws_secret, &bearer, &policy.http.allowed_origin,
+    let decoy = render_exploit_decoy_for_path(
+        kind, path, &aws.token, aws_secret, &bearer, &policy.http.allowed_origin,
     );
     (StatusCode::OK, [(CONTENT_TYPE, HeaderValue::from_static(decoy.content_type))], decoy.body.as_str().to_owned()).into_response()
 }
@@ -232,7 +241,7 @@ pub(crate) fn maybe_handle_exploit_trap(
     if policy.shadow_mode {
         return None;
     }
-    Some(render_exploit_decoy_response(state, kind))
+    Some(render_exploit_decoy_response(state, kind, uri.path()))
 }
 
 fn classify_waf_action(

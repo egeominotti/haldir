@@ -64,6 +64,11 @@ impl InitProfile {
     pub const fn default_exploit_traps(self) -> bool {
         matches!(self, Self::Wordpress | Self::Api)
     }
+
+    /// Returns whether unauthenticated WordPress `/wp-json/wp/v2/users` decoy trapping is enabled.
+    pub const fn default_wp_users_decoy(self) -> bool {
+        matches!(self, Self::Wordpress)
+    }
 }
 
 /// Profile-specific canary records plus secret-free display labels for CLI output.

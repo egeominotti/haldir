@@ -5,8 +5,10 @@ use haldir_sentinel_proto::arch::{
     WINDOW_LEN,
 };
 use haldir_sentinel_proto::features::{
-    FLAG_HAS_QUERY, FLAG_MISSING_UA, FLAG_NON_GET_METHOD, FLAG_PATH_INVALID, Q8_MAX, Q8_MIN,
-    RawRequestView, extract_static_features, is_proxy_injected_header, log2_q8, shannon_entropy_q8,
+    FLAG_HAS_QUERY, FLAG_MISSING_UA, FLAG_NON_GET_METHOD, FLAG_PATH_INVALID, FLAG_STATUS_4XX,
+    FLAG_STATUS_404, FLAG_STATUS_AUTH_ERR, FLAG_UA_COHERENCE_MISMATCH, Q8_MAX, Q8_MIN, Q8_ONE,
+    RawRequestView, STATUS_FLAGS_MASK, apply_response_status_flags, extract_static_features,
+    is_proxy_injected_header, log2_q8, shannon_entropy_q8, status_flags_for_http_code,
 };
 use haldir_sentinel_proto::hmdl_format::{
     HMDL_ARCH_V1, HMDL_FLAG_INT8_PER_CHANNEL, HMDL_HEADER_LEN, HMDL_MAGIC, HMDL_SIG_DOMAIN,
@@ -511,6 +513,132 @@ fn test_ring_window_temporal_features_backward_ts_and_wraparound() {
     assert_eq!(summary2.len(), SUMMARY_FEATURES);
     assert!(summary2.iter().all(|v| v.is_finite()));
     assert!(seq2.iter().flatten().all(|&v| (Q8_MIN..=Q8_MAX).contains(&v)));
+}
+
+#[test]
+fn test_ua_coherence_mismatch_and_semantic_path_api_classification() {
+    // 1. Spoofed desktop Chrome/Firefox/Safari missing all 5 browser coherence headers sets FLAG_UA_COHERENCE_MISMATCH.
+    let spoofed_hdrs = [
+        ("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"),
+        ("Accept", "text/html,application/xhtml+xml"),
+        ("Accept-Encoding", "gzip, br"),
+    ];
+    let spoofed = extract_static_features(&RawRequestView {
+        method: "GET",
+        path: "/product/item-1",
+        query: None,
+        host: Some("shop.example"),
+        allowed_origin: None,
+        headers: &spoofed_hdrs,
+    });
+    assert_ne!(spoofed.canonical_flags & FLAG_UA_COHERENCE_MISMATCH, 0);
+    assert_eq!(spoofed.static_features[23], spoofed.canonical_flags as i16);
+
+    // 2. Real privacy Firefox (no Cookie, no Referer, no Sec-Ch-Ua, HAS Accept-Language + Sec-Fetch) is NOT flagged.
+    let real_ff_hdrs = [
+        ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:134.0) Gecko/20100101 Firefox/134.0"),
+        ("Accept", "text/html"),
+        ("Accept-Language", "it-IT,it;q=0.9"),
+        ("Accept-Encoding", "gzip, deflate, br"),
+    ];
+    let real_ff = extract_static_features(&RawRequestView {
+        method: "GET",
+        path: "/shop/",
+        query: None,
+        host: Some("shop.example"),
+        allowed_origin: None,
+        headers: &real_ff_hdrs,
+    });
+    assert_eq!(real_ff.canonical_flags & FLAG_UA_COHERENCE_MISMATCH, 0);
+
+    // 3. CLI UA is NOT flagged as spoofed browser coherence mismatch.
+    let cli_hdrs = [("User-Agent", "curl/8.7.1"), ("Accept", "*/*")];
+    let cli = extract_static_features(&RawRequestView {
+        method: "GET",
+        path: "/graphql",
+        query: None,
+        host: Some("shop.example"),
+        allowed_origin: None,
+        headers: &cli_hdrs,
+    });
+    assert_eq!(cli.canonical_flags & FLAG_UA_COHERENCE_MISMATCH, 0);
+
+    // 4. Webhooks (/wc-api/, /webhook) -> path_class 4; /?wc-ajax=checkout -> path_class 2.
+    let wh = extract_static_features(&RawRequestView {
+        method: "POST",
+        path: "/wc-api/WC_Gateway_Paypal/",
+        query: None,
+        host: Some("shop.example"),
+        allowed_origin: None,
+        headers: &[("User-Agent", "PayPal/AUHD-214.0")],
+    });
+    assert_eq!(wh.static_features[7], 4 * Q8_ONE);
+
+    let wc_ajax = extract_static_features(&RawRequestView {
+        method: "POST",
+        path: "/",
+        query: Some("wc-ajax=checkout"),
+        host: Some("shop.example"),
+        allowed_origin: None,
+        headers: &real_ff_hdrs,
+    });
+    assert_eq!(wc_ajax.static_features[7], 2 * Q8_ONE);
+
+    // 5. WooCommerce REST query auth (consumer_key + consumer_secret) sets auth bit (>= 2 * Q8_ONE).
+    let woo_api = extract_static_features(&RawRequestView {
+        method: "GET",
+        path: "/wp-json/wc/v3/products",
+        query: Some("consumer_key=ck_test&consumer_secret=cs_test"),
+        host: Some("shop.example"),
+        allowed_origin: None,
+        headers: &[("User-Agent", "WooCommerce API Client-PHP-1.3.0"), ("Accept", "application/json")],
+    });
+    assert_eq!(woo_api.static_features[7], 4 * Q8_ONE);
+    assert!(woo_api.static_features[22] >= 2 * Q8_ONE);
+
+    // 6. Legitimate social/uptime crawlers map to ua_family 6 (GoodBots).
+    for ua in ["facebookexternalhit/1.1", "Mozilla/5.0+(compatible; UptimeRobot/2.0)"] {
+        let bot = extract_static_features(&RawRequestView {
+            method: "GET",
+            path: "/",
+            query: None,
+            host: Some("shop.example"),
+            allowed_origin: None,
+            headers: &[("User-Agent", ua)],
+        });
+        assert_eq!(bot.static_features[15], 6 * Q8_ONE, "expected GoodBot family 6 for {ua}");
+    }
+}
+
+#[test]
+fn test_response_status_flags_encoding_and_frame_application() {
+    assert_eq!(status_flags_for_http_code(200), 0);
+    assert_eq!(status_flags_for_http_code(302), 0);
+    assert_eq!(status_flags_for_http_code(500), 0);
+    assert_eq!(status_flags_for_http_code(400), FLAG_STATUS_4XX);
+    assert_eq!(status_flags_for_http_code(404), FLAG_STATUS_4XX | FLAG_STATUS_404);
+    assert_eq!(status_flags_for_http_code(401), FLAG_STATUS_4XX | FLAG_STATUS_AUTH_ERR);
+    assert_eq!(status_flags_for_http_code(403), FLAG_STATUS_4XX | FLAG_STATUS_AUTH_ERR);
+    assert_eq!(status_flags_for_http_code(429), FLAG_STATUS_4XX | FLAG_STATUS_AUTH_ERR);
+    assert_eq!(
+        STATUS_FLAGS_MASK,
+        FLAG_STATUS_4XX | FLAG_STATUS_404 | FLAG_STATUS_AUTH_ERR
+    );
+
+    let mut frame = SentinelEventFrame {
+        ts_ms: 1_766_340_000_000,
+        actor_ip: [0; 16],
+        session_fp: [0; 16],
+        path_hash: 1,
+        ua_hash: 2,
+        static_features: [0; 24],
+        flags: FLAG_HAS_QUERY,
+    };
+    frame.static_features[23] = FLAG_HAS_QUERY as i16;
+    apply_response_status_flags(&mut frame, 404);
+    assert_eq!(frame.flags, FLAG_HAS_QUERY | FLAG_STATUS_4XX | FLAG_STATUS_404);
+    assert_eq!(frame.static_features[23], frame.flags as i16);
+    assert!((Q8_MIN..=Q8_MAX).contains(&frame.static_features[23]));
 }
 
 proptest! {

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::{Parser, Subcommand};
-use haldir_sentinel_train::caddy_extract::{ExtractOptions, extract_caddy_logs};
+use clap::{Parser, Subcommand, ValueEnum};
+use haldir_sentinel_train::caddy_extract::{ExtractMode, ExtractOptions, extract_caddy_logs};
 use haldir_sentinel_train::dataset::{DatasetSample, read_hds, split_grouped, write_hds};
 use haldir_sentinel_train::error::TrainError;
 use haldir_sentinel_train::export::{
@@ -27,6 +27,12 @@ struct Cli {
     cmd: Command,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliExtractMode {
+    Benign,
+    Attack,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Generate a FIPS 204 ML-DSA-65 signing keypair (.pk + 0600 .sk).
@@ -44,6 +50,8 @@ enum Command {
         min_events: usize,
         #[arg(long)]
         max_windows: Option<usize>,
+        #[arg(long, value_enum, default_value_t = CliExtractMode::Benign)]
+        mode: CliExtractMode,
     },
     /// Generate deterministic synthetic behavioral windows across all 4 classes.
     GenSim {
@@ -58,6 +66,8 @@ enum Command {
     Train {
         #[arg(long = "benign")]
         benign: Vec<PathBuf>,
+        #[arg(long = "attacks")]
+        attacks: Vec<PathBuf>,
         #[arg(long)]
         sim: PathBuf,
         #[arg(long)]
@@ -113,9 +123,12 @@ fn print_metrics(m: &CalibrationMetrics) {
         );
     }
     println!(
-        "Calibrated (benign={} attack={}):\n  tarpit  (>= {} / {:.4}): benign_fpr={:.4}% attack_recall={:.2}%\n  shadow  (>= {} / {:.4}): benign_fpr={:.4}% attack_recall={:.2}%\n  anomaly_mse_q16={} ({:.4})",
+        "Calibrated (benign={} attack={} T={:.3} val_nll={:.4}->{:.4}):\n  tarpit  (>= {} / {:.4}): benign_fpr={:.4}% attack_recall={:.2}%\n  shadow  (>= {} / {:.4}): benign_fpr={:.4}% attack_recall={:.2}%\n  anomaly_mse_q16={} ({:.4})",
         m.benign_count,
         m.attack_count,
+        m.temperature,
+        m.val_nll_before,
+        m.val_nll_after,
         m.tarpit_prob_q16,
         f32::from(m.tarpit_prob_q16) / 65_535.0,
         m.tarpit_benign_fpr * 100.0,
@@ -142,13 +155,19 @@ fn run(cli: Cli) -> Result<(), TrainError> {
             out,
             min_events,
             max_windows,
+            mode,
         } => {
+            let ext_mode = match mode {
+                CliExtractMode::Benign => ExtractMode::Benign,
+                CliExtractMode::Attack => ExtractMode::Attack,
+            };
             let stats = extract_caddy_logs(
                 &logs,
                 &out,
                 ExtractOptions {
                     min_events,
                     max_windows,
+                    mode: ext_mode,
                 },
             )?;
             println!(
@@ -168,6 +187,7 @@ fn run(cli: Cli) -> Result<(), TrainError> {
         }
         Command::Train {
             benign,
+            attacks,
             sim,
             sk,
             out,
@@ -185,6 +205,11 @@ fn run(cli: Cli) -> Result<(), TrainError> {
             for path in &benign {
                 let real = read_hds(path)?;
                 println!("Loaded {} real benign windows from {}", real.len(), path.display());
+                all_samples.extend(real);
+            }
+            for path in &attacks {
+                let real = read_hds(path)?;
+                println!("Loaded {} real attack windows from {}", real.len(), path.display());
                 all_samples.extend(real);
             }
             if all_samples.is_empty() {

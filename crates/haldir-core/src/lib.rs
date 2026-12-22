@@ -52,6 +52,7 @@ pub use enforcement::{
 pub use exploit_traps::{
     ALL_EXPLOIT_TRAP_KINDS, ExploitDecoyResponse, ExploitTrapKind, detect_exploit_with_source,
     detect_exploit_with_source_iter, detect_high_confidence_exploit, render_exploit_decoy,
+    render_exploit_decoy_for_path,
 };
 pub use mcp_trap::{
     MCP_BAIT_TOOL_NAMES, MCP_DECOY_PROMPTS, MCP_DECOY_RESOURCES, McpCanaryMaterial,
@@ -71,8 +72,8 @@ pub use sentinel::{
     EVENT_FRAME_LEN, ExtractedStaticFeatures, HEARTBEAT_FRAME_LEN, MAX_VERDICT_SKEW_MS,
     RawRequestView, SentinelClass, SentinelEventFrame, SentinelHeartbeatFrame,
     SentinelVerdictDecision, SentinelVerdictFrame, TargetScope, VERDICT_FRAME_LEN,
-    VerdictTrigger, WireError, extract_static_features, sign_verdict_mac,
-    validate_sentinel_verdict, verify_verdict_mac,
+    VerdictTrigger, WireError, apply_response_status_flags, extract_static_features,
+    sign_verdict_mac, status_flags_for_http_code, validate_sentinel_verdict, verify_verdict_mac,
 };
 pub use tarpit::{
     CamouflageProfile, CognitiveTarpit, MazeTemplate, PassiveDirectiveKind, PassiveOnlySanitizer,

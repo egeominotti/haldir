@@ -81,19 +81,16 @@ async fn handle_inline_proxy(
             accept_json,
         } => serve_tarpit_node(&state, &session_id, &path, accept_json),
         InlineDecision::Forward => {
-            if let Some(trap_resp) =
-                crate::waf_bridge::maybe_handle_exploit_trap(&state, &ctx, req.uri(), req.headers())
-            {
-                return trap_resp;
-            }
+            if let Some(resp) = crate::internal_api_bait::maybe_handle_wp_users_decoy(&state, &ctx, req.method().as_str(), req.uri(), req.headers()) { return resp; }
+            if let Some(trap_resp) = crate::waf_bridge::maybe_handle_exploit_trap(&state, &ctx, req.uri(), req.headers()) { return trap_resp; }
             let req = match crate::zero_rule_waf::maybe_inspect_inline_request(&state, &ctx, req).await {
                 Ok(req) => req,
                 Err(resp) => return resp,
             };
-            crate::sentinel_hook::maybe_emit_inline(&state, &ctx, req.method(), req.uri(), req.headers());
             if state.policy().http.enable_websocket
                 && crate::ws_proxy::is_websocket_upgrade(req.method(), req.headers())
             {
+                crate::sentinel_hook::maybe_emit_inline(&state, &ctx, req.method(), req.uri(), req.headers());
                 return crate::ws_proxy::handle_websocket_upgrade(&state, &ctx, req).await;
             }
             forward_upstream(&state, &ctx, req).await
@@ -247,6 +244,7 @@ async fn forward_upstream(
             policy.is_allowlisted(client_ip),
         )
     };
+    let sentinel_frame = crate::sentinel_hook::build_inline_frame(state, ctx, &parts.method, &parts.uri, &parts.headers);
     prepare_upstream_headers(
         &mut parts.headers,
         &parts.method,
@@ -281,6 +279,7 @@ async fn forward_upstream(
         }
     };
 
+    crate::sentinel_hook::emit_inline_frame(state, sentinel_frame, Some(upstream_resp.status().as_u16()));
     let mut out_headers = std::mem::take(upstream_resp.headers_mut());
     strip_hop_by_hop_headers(&mut out_headers);
 

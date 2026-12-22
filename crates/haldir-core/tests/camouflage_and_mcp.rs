@@ -126,6 +126,10 @@ fn test_camouflage_extracts_italian_woocommerce_and_renders_deterministically() 
     assert!(body.contains("<!--"));
     assert!(!body.to_ascii_lowercase().contains("haldir"));
     assert!(!body.to_ascii_lowercase().contains("honeypot"));
+    assert!(!body.to_ascii_lowercase().contains("revision archive"));
+    assert!(!body.to_ascii_lowercase().contains("paginated cursor"));
+    assert!(!body.contains("<th>Reference</th>"));
+    assert!(!body.contains("ref-"));
     assert!(PassiveOnlySanitizer::sanitize(body, SHOP_ORIGIN).is_ok());
 
     for link in &html_a.links {

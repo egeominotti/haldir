@@ -619,6 +619,26 @@ async fn test_inline_clean_allow_emits_and_shadow_verdict_audits_without_ban() {
         .expect("read ok");
     let ev = SentinelEventFrame::decode(&ev_buf).expect("decode inline event");
     assert_eq!(ev.actor_ip, ip_to_mapped_octets(attacker_ip));
+    assert_eq!(ev.flags & haldir_core::sentinel::STATUS_FLAGS_MASK, 0);
+
+    // Inline 404 from real upstream must attach FLAG_STATUS_4XX | FLAG_STATUS_404.
+    let resp404 = reqwest::Client::new()
+        .get(format!("http://{local_addr}/missing-page"))
+        .header("X-Forwarded-For", attacker_ip.to_string())
+        .send()
+        .await
+        .expect("inline 404 req");
+    assert_eq!(resp404.status(), reqwest::StatusCode::NOT_FOUND);
+    tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut ev_buf))
+        .await
+        .expect("read inline 404 event")
+        .expect("read 404 ok");
+    let ev404 = SentinelEventFrame::decode(&ev_buf).expect("decode inline 404 event");
+    assert_eq!(
+        ev404.flags & haldir_core::sentinel::STATUS_FLAGS_MASK,
+        haldir_core::sentinel::FLAG_STATUS_4XX | haldir_core::sentinel::FLAG_STATUS_404
+    );
+    assert_eq!(ev404.static_features[23], ev404.flags as i16);
 
     let shadow_before =
         metrics.counter("haldir_sentinel_verdicts_total{class=stealth_ai_agent,mode=shadow}");

@@ -64,7 +64,7 @@ fn symbolic_sentinel_policy(
             inject_web_canaries: false,
             inject_json_canaries: false,
             bait_path_prefix: None,
-            exploit_traps: false,
+            exploit_traps: false, wp_users_decoy: false,
             maze_template: crate::tarpit::MazeTemplate::Enterprise,
             auto_camouflage: false,
             camouflage_probe_url: None,

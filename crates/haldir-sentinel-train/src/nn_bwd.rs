@@ -20,13 +20,17 @@ pub fn backward_sample(
     cache: &ForwardCache,
     class_weight: f32,
     ae_weight: f32,
+    label_smoothing: f32,
     grads: &mut ModelParams,
 ) -> (f32, f32) {
     let label = usize::from(sample.label.as_u8());
-    let cls_loss = -class_weight * cache.probs[label].max(1e-12).ln();
+    let eps = label_smoothing.clamp(0.0, 0.2);
+    let off = eps / ((NUM_CLASSES - 1) as f32);
+    let mut cls_loss = 0.0_f32;
     let mut d_logits = [0.0_f32; NUM_CLASSES];
     for (k, d_slot) in d_logits.iter_mut().enumerate().take(NUM_CLASSES) {
-        let target = if k == label { 1.0_f32 } else { 0.0_f32 };
+        let target = if k == label { 1.0_f32 - eps } else { off };
+        cls_loss -= class_weight * target * cache.probs[k].max(1e-12).ln();
         *d_slot = class_weight * (cache.probs[k] - target);
     }
 

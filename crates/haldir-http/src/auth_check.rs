@@ -160,28 +160,24 @@ fn evaluate_check(
     }
 
     let policy = &snap.policy;
-    let exploit_traps_enabled = policy.http.exploit_traps;
-    let inject_web_canaries = policy.http.inject_web_canaries;
     let allowlisted = policy.is_allowlisted(ctx.client_ip);
-    if exploit_traps_enabled
+    let check_method = select_check_method(ctx.trusted_peer, method, headers);
+    if policy.http.wp_users_decoy
+        && !allowlisted
+        && !policy.shadow_mode
+        && crate::internal_api_bait::is_wp_users_enum_request(check_method, canonical.as_ref(), query, headers)
+    {
+        metrics::counter!("haldir_check_decisions_total", "decision" => "tarpit").increment(1);
+        return Ok(tarpit_response(tarpit_status));
+    }
+    if policy.http.exploit_traps
         && !allowlisted
         && let Some((kind, from_user_agent)) = detect_exploit_in_headers(raw_uri, headers)
     {
-        let enforce_actor = if from_user_agent {
-            ActorKey::Ip(ctx.client_ip)
-        } else {
-            ctx.actor_key
-        };
+        let enforce_actor = if from_user_agent { ActorKey::Ip(ctx.client_ip) } else { ctx.actor_key };
         let canary_match = exploit_trap_canary_match(state, kind);
-        return Ok(decision_from_canary(
-            state,
-            enforce_actor,
-            canary_match,
-            tarpit_status,
-        ));
+        return Ok(decision_from_canary(state, enforce_actor, canary_match, tarpit_status));
     }
-
-    let check_method = select_check_method(ctx.trusted_peer, method, headers);
     if let Some(resp) = crate::zero_rule_waf::maybe_handle_check_waf(
         state, &ctx, check_method, raw_path, query, headers, is_http10, tarpit_status,
     ) {
@@ -198,7 +194,7 @@ fn evaluate_check(
     );
     metrics::counter!("haldir_check_decisions_total", "decision" => "allow").increment(1);
     Ok(allow_response_with_bait(
-        &state.node_secret, &snap, canonical.as_ref(), now_ms, inject_web_canaries && !allowlisted,
+        &state.node_secret, &snap, canonical.as_ref(), now_ms, policy.http.inject_web_canaries && !allowlisted,
     ))
 }
 

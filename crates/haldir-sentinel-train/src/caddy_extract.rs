@@ -8,30 +8,36 @@ use std::path::Path;
 use flate2::read::MultiGzDecoder;
 use haldir_sentinel_proto::arch::WINDOW_LEN;
 use haldir_sentinel_proto::features::{
-    FLAG_MISSING_UA, FLAG_NON_GET_METHOD, FLAG_PATH_INVALID, Q8_ONE, RawRequestView,
-    extract_static_features,
+    RawRequestView, apply_response_status_flags, extract_static_features,
 };
 use haldir_sentinel_proto::window_ring::RingWindow;
 use haldir_sentinel_proto::wire::{SentinelClass, SentinelEventFrame};
 use serde_json::Value;
 
 use crate::caddy_parse::{
-    collect_headers, hash_session, parse_ts_ms, should_filter_decision_or_status, strip_port,
+    classify_attack_window, collect_headers, hash_session, is_confirmed_attack_event,
+    is_filtered_benign_event, parse_ts_ms, should_filter_decision_or_status, strip_port,
 };
 use crate::dataset::{DatasetSample, write_hds};
 use crate::error::TrainError;
 
 const MAX_ACTIVE_SESSIONS: usize = 65_536;
 const FULL_WINDOW_EMIT_STRIDE: u64 = 16;
-const PATH_CLASS_SLOT: usize = 7; // static_features[7] -> full idx 9
-const PATH_CLASS_AUTH: i16 = 3 * Q8_ONE;
-const PATH_CLASS_PROBE: i16 = 7 * Q8_ONE;
+
+/// Extraction target mode for [`extract_caddy_logs`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExtractMode {
+    #[default]
+    Benign,
+    Attack,
+}
 
 /// Configuration for [`extract_caddy_logs`].
 #[derive(Debug, Clone, Copy)]
 pub struct ExtractOptions {
     pub min_events: usize,
     pub max_windows: Option<usize>,
+    pub mode: ExtractMode,
 }
 
 /// Summary counters returned by [`extract_caddy_logs`].
@@ -60,7 +66,12 @@ impl SessionBuf {
     }
 }
 
-fn emit_sample(group_hash: u64, ring: &RingWindow, min_events: usize) -> Option<DatasetSample> {
+fn emit_sample(
+    group_hash: u64,
+    ring: &RingWindow,
+    min_events: usize,
+    mode: ExtractMode,
+) -> Option<DatasetSample> {
     if ring.len() < min_events {
         return None;
     }
@@ -68,9 +79,13 @@ fn emit_sample(group_hash: u64, ring: &RingWindow, min_events: usize) -> Option<
     if len < min_events || summary.iter().any(|v| !v.is_finite()) {
         return None;
     }
+    let label = match mode {
+        ExtractMode::Benign => SentinelClass::Benign,
+        ExtractMode::Attack => classify_attack_window(ring),
+    };
     Some(DatasetSample {
         session_group_hash: group_hash,
-        label: SentinelClass::Benign,
+        label,
         len: len as u8,
         events,
         summary,
@@ -81,8 +96,7 @@ fn emit_sample(group_hash: u64, ring: &RingWindow, min_events: usize) -> Option<
 fn process_line(
     line: &str,
     salt: &[u8; 32],
-    min_events: usize,
-    max_windows: Option<usize>,
+    opts: ExtractOptions,
     sessions: &mut HashMap<u64, SessionBuf>,
     lru: &mut BTreeSet<(u64, u64)>,
     out: &mut Vec<DatasetSample>,
@@ -92,10 +106,15 @@ fn process_line(
         stats.parse_errors += 1;
         return;
     };
-    if should_filter_decision_or_status(&obj) {
+    if opts.mode == ExtractMode::Benign && should_filter_decision_or_status(&obj) {
         stats.events_filtered += 1;
         return;
     }
+    let status = obj
+        .get("status")
+        .and_then(Value::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+        .unwrap_or(200);
     let Some(ts_ms) = obj.get("ts").and_then(parse_ts_ms) else {
         stats.parse_errors += 1;
         return;
@@ -145,13 +164,11 @@ fn process_line(
         allowed_origin: host,
         headers: &hdr_refs,
     });
-    let is_empty_ua_auth_mutation = extracted.static_features[PATH_CLASS_SLOT] == PATH_CLASS_AUTH
-        && (extracted.canonical_flags & FLAG_NON_GET_METHOD) != 0
-        && (extracted.canonical_flags & FLAG_MISSING_UA) != 0;
-    if extracted.static_features[PATH_CLASS_SLOT] == PATH_CLASS_PROBE
-        || (extracted.canonical_flags & FLAG_PATH_INVALID) != 0
-        || is_empty_ua_auth_mutation
-    {
+    let keep = match opts.mode {
+        ExtractMode::Benign => !is_filtered_benign_event(&extracted.static_features, extracted.canonical_flags),
+        ExtractMode::Attack => is_confirmed_attack_event(&obj, status, &extracted.static_features, extracted.canonical_flags),
+    };
+    if !keep {
         stats.events_filtered += 1;
         return;
     }
@@ -164,8 +181,8 @@ fn process_line(
         lru.remove(&(ev_ts, ev_hash));
         if let Some(evicted) = sessions.remove(&ev_hash)
             && evicted.ring.total_events() > evicted.last_emitted_total
-            && max_windows.is_none_or(|cap| out.len() < cap)
-            && let Some(sample) = emit_sample(ev_hash, &evicted.ring, min_events)
+            && opts.max_windows.is_none_or(|cap| out.len() < cap)
+            && let Some(sample) = emit_sample(ev_hash, &evicted.ring, opts.min_events, opts.mode)
         {
             out.push(sample);
         }
@@ -178,7 +195,7 @@ fn process_line(
     entry.last_ts_ms = ts_ms;
     lru.insert((ts_ms, group_hash));
 
-    entry.ring.push(&SentinelEventFrame {
+    let mut frame = SentinelEventFrame {
         ts_ms,
         actor_ip: [0u8; 16],
         session_fp: [0u8; 16],
@@ -186,14 +203,16 @@ fn process_line(
         ua_hash: extracted.ua_hash,
         static_features: extracted.static_features,
         flags: extracted.canonical_flags,
-    });
+    };
+    apply_response_status_flags(&mut frame, status);
+    entry.ring.push(&frame);
     stats.events_kept += 1;
 
     let total = entry.ring.total_events();
     if total >= WINDOW_LEN as u64
         && (total - entry.last_emitted_total) >= FULL_WINDOW_EMIT_STRIDE
-        && max_windows.is_none_or(|cap| out.len() < cap)
-        && let Some(sample) = emit_sample(group_hash, &entry.ring, min_events)
+        && opts.max_windows.is_none_or(|cap| out.len() < cap)
+        && let Some(sample) = emit_sample(group_hash, &entry.ring, opts.min_events, opts.mode)
     {
         entry.last_emitted_total = total;
         out.push(sample);
@@ -210,13 +229,9 @@ fn stream_reader<R: BufRead>(
     stats: &mut ExtractStats,
 ) -> Result<(), TrainError> {
     let mut line = String::new();
-    loop {
-        if opts.max_windows.is_some_and(|cap| out.len() >= cap) {
-            break;
-        }
+    while opts.max_windows.is_none_or(|cap| out.len() < cap) {
         line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
+        if reader.read_line(&mut line)? == 0 {
             break;
         }
         let trimmed = line.trim();
@@ -224,7 +239,7 @@ fn stream_reader<R: BufRead>(
             continue;
         }
         stats.lines_read += 1;
-        process_line(trimmed, salt, opts.min_events, opts.max_windows, sessions, lru, out, stats);
+        process_line(trimmed, salt, opts, sessions, lru, out, stats);
     }
     Ok(())
 }
@@ -270,7 +285,7 @@ pub fn extract_caddy_logs(
         }
         if let Some(buf) = sessions.remove(&group_hash)
             && buf.ring.total_events() > buf.last_emitted_total
-            && let Some(sample) = emit_sample(group_hash, &buf.ring, opts.min_events)
+            && let Some(sample) = emit_sample(group_hash, &buf.ring, opts.min_events, opts.mode)
         {
             samples.push(sample);
         }

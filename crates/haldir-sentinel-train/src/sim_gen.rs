@@ -1,6 +1,8 @@
 //! Deterministic synthetic window generator reusing `extract_static_features` and `RingWindow`.
 
-use haldir_sentinel_proto::features::{RawRequestView, extract_static_features};
+use haldir_sentinel_proto::features::{
+    RawRequestView, apply_response_status_flags, extract_static_features,
+};
 use haldir_sentinel_proto::window_ring::RingWindow;
 use haldir_sentinel_proto::wire::{SentinelClass, SentinelEventFrame};
 use rand_chacha::ChaCha8Rng;
@@ -53,6 +55,18 @@ pub(crate) fn push_req(
     query: Option<&str>,
     headers: &[(&str, &str)],
 ) {
+    push_req_status(ring, ts_ms, method, path, query, headers, 200);
+}
+
+pub(crate) fn push_req_status(
+    ring: &mut RingWindow,
+    ts_ms: u64,
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    headers: &[(&str, &str)],
+    status: u16,
+) {
     let ext = extract_static_features(&RawRequestView {
         method,
         path,
@@ -61,7 +75,7 @@ pub(crate) fn push_req(
         allowed_origin: Some(ORIGIN),
         headers,
     });
-    ring.push(&SentinelEventFrame {
+    let mut frame = SentinelEventFrame {
         ts_ms,
         actor_ip: [0u8; 16],
         session_fp: [0u8; 16],
@@ -69,7 +83,9 @@ pub(crate) fn push_req(
         ua_hash: ext.ua_hash,
         static_features: ext.static_features,
         flags: ext.canonical_flags,
-    });
+    };
+    apply_response_status_flags(&mut frame, status);
+    ring.push(&frame);
 }
 
 /// Generates `total_windows` deterministic synthetic behavioral windows evenly across all 4 classes.

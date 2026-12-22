@@ -2,6 +2,7 @@
 
 use haldir_sentinel_proto::arch::TensorId;
 
+use crate::calibrate::{apply_temperature_to_params, fit_temperature};
 use crate::dataset::DatasetSample;
 use crate::nn_params::{ConvBlockParams, LinearParams, ModelParams};
 use crate::quantize_eval::infer_quantized;
@@ -57,6 +58,9 @@ pub struct CalibrationMetrics {
     pub tarpit_prob_q16: u16,
     pub shadow_prob_q16: u16,
     pub anomaly_mse_q16: u32,
+    pub temperature: f32,
+    pub val_nll_before: f32,
+    pub val_nll_after: f32,
 }
 
 /// Quantizes one output channel symmetrically into `[-127, 127]`.
@@ -198,7 +202,9 @@ pub fn calibrate_and_quantize(
     params: &ModelParams,
     val_set: &[DatasetSample],
 ) -> (QuantizedModel, CalibrationMetrics) {
-    let qmodel = quantize_model(params);
+    let (temperature, val_nll_before, val_nll_after) = fit_temperature(params, val_set);
+    let scaled_params = apply_temperature_to_params(params, temperature);
+    let qmodel = quantize_model(&scaled_params);
     let mut confusion = [[0usize; 4]; 4];
     let mut benign_attack_q16 = Vec::new();
     let mut attack_det_q16 = Vec::new();
@@ -283,6 +289,9 @@ pub fn calibrate_and_quantize(
             tarpit_prob_q16,
             shadow_prob_q16,
             anomaly_mse_q16,
+            temperature,
+            val_nll_before,
+            val_nll_after,
         },
     )
 }

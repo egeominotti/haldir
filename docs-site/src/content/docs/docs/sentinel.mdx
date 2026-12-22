@@ -121,27 +121,33 @@ Train custom models calibrated on **your own production traffic** using the stan
 haldir-sentinel-train keygen --out-dir ~/.haldir-sentinel-pki
 
 # 2. Stream Caddy JSON access logs (.log, .gz, or stdin '-') into zero-PII .hds behavioral windows
-#    Automatically filters non-allow haldir_decision, 403/5xx, probe paths, and empty-UA auth POST bots
-haldir-sentinel-train extract-caddy \
+#    --mode benign filters non-allow haldir_decision, 403/5xx, probe paths, empty-UA auth POSTs & spoofed-Chrome bots
+#    --mode attack extracts confirmed real attacker sessions (non-allow decisions, 401/403, probes, spoofed-Chrome bots)
+haldir-sentinel-train extract-caddy --mode benign \
   --log /var/log/caddy/requests.log \
   --log /var/log/caddy/requests.log.1.gz \
   --out /tmp/benign.hds \
   --min-events 6
+haldir-sentinel-train extract-caddy --mode attack \
+  --log /var/log/caddy/requests.log \
+  --out /tmp/attacks.hds \
+  --min-events 6
 
 # 3. Generate deterministic synthetic attack & diverse benign baseline windows
-haldir-sentinel-train gen-sim --out /tmp/sim.hds --seed 2026 --windows 12000
+haldir-sentinel-train gen-sim --out /tmp/sim.hds --seed 202603 --windows 84000
 
-# 4. Train from scratch, quantize per-channel INT8, calibrate <0.01% FPR thresholds, and sign .hmdl v1
+# 4. Train from scratch (label smoothing 0.04, 50% status dropout, val-NLL temperature scaling, INT8, ML-DSA-65)
 haldir-sentinel-train train \
   --benign /tmp/benign.hds \
+  --attacks /tmp/attacks.hds \
   --sim /tmp/sim.hds \
   --sk ~/.haldir-sentinel-pki/sentinel-model-mldsa65.sk \
-  --out ./sentinel-v2.hmdl \
-  --epochs 14 --batch-size 32 --lr 0.002 --seed 2026
+  --out ./sentinel-v3.hmdl \
+  --epochs 10 --batch-size 256 --lr 0.0025 --seed 202603
 
 # 5. Verify ML-DSA-65 signature, BLAKE3 payload digest, and finite non-negative INT8 scales
 haldir-sentinel-train verify-hmdl \
-  --model ./sentinel-v2.hmdl \
+  --model ./sentinel-v3.hmdl \
   --pk ~/.haldir-sentinel-pki/sentinel-model-mldsa65.pk
 ```
 
@@ -158,4 +164,4 @@ Measured on Proxmox KVM Debian 13 Linux `6.12.118` (`AMD Ryzen 9 9950X`, pinned 
 | Live `haldir-sentinel` multi-core scaling (`4` / `8` / `auto` 16w burst / `16w` sustained) | **`22,814`** (**18.3×**) / **`25,959`** (**20.8×**) / **`43,754`** (**35.0×**) / **`54,659 inf/s`** (**`327,954 events/s`**, **43.8×**) | Bit-for-bit identical verdicts, `17/17` Landlock `NoNewPrivs=1`, `0` idle CPU ticks |
 | `/_haldir/check` A/B (`32,000` reqs, 16 threads) | `10,530 -> 10,497 req/s` (`-0.31%`), p50 `1.223 -> 1.221 ms` (`-0.16%`) | `~0.0%` hot-path delta |
 | Live `haldir-sentinel` Linux memory (`Pss`, idle -> saturated) | `1w`: **`4.75 -> 17.74 MiB`**; `4w`: `7.31 -> 20.30 MiB`; `16w`: `8.93 -> 23.75 MiB` | `< 64 MiB` systemd `MemoryMax` |
-| Heavy adversarial & OOD generalization suite | **19/19 PASS**: `0.0%` FP on all 7 benign edge cases (`B1..B7`) + 3 OOD benign (`OOD_B1..B3`) + 10-shopper CGNAT; **`100.0%` recall** on all 5 red-team evasions (`R1..R5`) + 4 unseen OOD red-team (`OOD_R1..R4`); `0.35%` alert rate (`7/1,974`) across 6 live servers' unseen tail logs | `0.0%` benign/CGNAT FP, `>= 95%` red-team recall |
+| 7-server `sentinel-v3.hmdl` calibration (`235,436` windows: `2.66M` real reqs + `84k` sim) | Held-out `tarpit` **`0.0034%` benign FPR** / **`99.75%` attack recall** (`42,255` val); blind live tail (`594` sessions / 7 sites): **`0.00%` FP** (incl. ERP API & webhooks); 19-scenario OOD A/B (`570` windows + 20-user CGNAT): **`100.00%` precision**, **`0.00%` FPR (`0/270`, `B9` PASS)**, **`100.0%` tarpit recall** on `R1`/`R3`/`R5`/`R6`/`R7a`/`R7b`/`R8`/`R9` (`F1 = 88.89%` incl. `R2`/`R4` limits), bit-exact `1w` vs `4w` parity | Start in `mode = "shadow"`, promote to `"tarpit"` after live audit |

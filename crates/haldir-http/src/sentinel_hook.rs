@@ -4,7 +4,8 @@ use std::net::IpAddr;
 
 use axum::http::{HeaderMap, Method, Uri};
 use haldir_core::{
-    RawRequestView, SentinelEventFrame, canonical_ip, extract_static_features,
+    RawRequestView, SentinelEventFrame, apply_response_status_flags, canonical_ip,
+    extract_static_features,
 };
 
 use crate::persist::now_unix_ms;
@@ -55,12 +56,22 @@ pub(crate) fn maybe_emit_inline(
     uri: &Uri,
     headers: &HeaderMap,
 ) {
-    let Some(handle) = state.sentinel.as_ref() else {
-        return;
-    };
+    let frame = build_inline_frame(state, ctx, method, uri, headers);
+    emit_inline_frame(state, frame, None);
+}
+
+/// Captures a proxy-invariant Sentinel frame before upstream headers are mutated.
+pub(crate) fn build_inline_frame(
+    state: &HttpState,
+    ctx: &RequestContext,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Option<SentinelEventFrame> {
+    state.sentinel.as_ref()?;
     let snap = state.snapshot();
     if !snap.policy.sentinel.enabled || snap.policy.is_allowlisted(ctx.client_ip) {
-        return;
+        return None;
     }
     let host = headers
         .get("host")
@@ -78,8 +89,7 @@ pub(crate) fn maybe_emit_inline(
         });
     let allowed_origin = (!snap.policy.http.allowed_origin.is_empty())
         .then_some(snap.policy.http.allowed_origin.as_str());
-    emit_with_headers(
-        handle,
+    Some(build_frame_with_headers(
         ctx,
         method.as_str(),
         uri.path(),
@@ -88,7 +98,22 @@ pub(crate) fn maybe_emit_inline(
         allowed_origin,
         headers,
         now_unix_ms(),
-    );
+    ))
+}
+
+/// Emits a previously built inline frame, optionally attaching post-response status flags.
+pub(crate) fn emit_inline_frame(
+    state: &HttpState,
+    frame: Option<SentinelEventFrame>,
+    status: Option<u16>,
+) {
+    let (Some(handle), Some(mut frame)) = (state.sentinel.as_ref(), frame) else {
+        return;
+    };
+    if let Some(code) = status {
+        apply_response_status_flags(&mut frame, code);
+    }
+    let _ = handle.try_emit(frame);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -103,6 +128,21 @@ fn emit_with_headers(
     headers: &HeaderMap,
     now_ms: u64,
 ) {
+    let frame = build_frame_with_headers(ctx, method, path, query, host, allowed_origin, headers, now_ms);
+    let _ = handle.try_emit(frame);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_frame_with_headers(
+    ctx: &RequestContext,
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    host: Option<&str>,
+    allowed_origin: Option<&str>,
+    headers: &HeaderMap,
+    now_ms: u64,
+) -> SentinelEventFrame {
     let mut stack = [("", ""); STACK_HEADER_CAP];
     let mut stack_len = 0usize;
     let mut overflow: Option<Vec<(&str, &str)>> = None;
@@ -139,7 +179,7 @@ fn emit_with_headers(
         IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
         IpAddr::V6(v6) => v6.octets(),
     };
-    let frame = SentinelEventFrame {
+    SentinelEventFrame {
         ts_ms: now_ms,
         actor_ip,
         session_fp: ctx.fingerprint.unwrap_or([0u8; 16]),
@@ -147,6 +187,5 @@ fn emit_with_headers(
         ua_hash: extracted.ua_hash,
         static_features: extracted.static_features,
         flags: extracted.canonical_flags,
-    };
-    let _ = handle.try_emit(frame);
+    }
 }

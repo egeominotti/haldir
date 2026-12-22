@@ -125,11 +125,23 @@ pub(crate) fn first_segment_prefix_bucket(path: &str) -> u8 {
     }
 }
 
-pub(crate) fn classify_path(path: &str, is_static: bool) -> u8 {
+pub(crate) fn has_query_api_auth(query: &str) -> bool {
+    if query.is_empty() {
+        return false;
+    }
+    let has_ck = contains_ascii_ci(query, "consumer_key=") && contains_ascii_ci(query, "consumer_secret=");
+    let has_oauth = contains_ascii_ci(query, "oauth_signature=");
+    has_ck || has_oauth
+}
+
+pub(crate) fn classify_path(path: &str, query: Option<&str>, is_static: bool) -> u8 {
     if is_static {
         return 5;
     }
     if path == "/" {
+        if query.is_some_and(|q| contains_ascii_ci(q, "wc-ajax=")) {
+            return 2;
+        }
         return 0;
     }
     const PROBES: [&str; 8] = [
@@ -150,9 +162,11 @@ pub(crate) fn classify_path(path: &str, is_static: bool) -> u8 {
     }
     if starts_with_ascii_ci(path, "/api")
         || starts_with_ascii_ci(path, "/wp-json")
+        || starts_with_ascii_ci(path, "/wc-api")
         || starts_with_ascii_ci(path, "/graphql")
         || starts_with_ascii_ci(path, "/v1/")
         || starts_with_ascii_ci(path, "/v2/")
+        || contains_ascii_ci(path, "/webhook")
         || ends_with_ascii_ci(path, ".json")
     {
         return 4;
@@ -174,9 +188,10 @@ pub(crate) fn ua_family(ua: &str) -> u8 {
     if ua.trim().is_empty() {
         return 0;
     }
-    const BOTS: [&str; 10] = [
+    const BOTS: [&str; 15] = [
         "googlebot", "bingbot", "duckduckbot", "yandexbot", "baiduspider",
         "applebot", "slurp", "crawler", "spider", "bot/",
+        "facebookexternalhit", "uptimerobot", "twitterbot", "linkedinbot", "whatsapp",
     ];
     if BOTS.iter().any(|t| contains_ascii_ci(ua, t)) {
         return 6;

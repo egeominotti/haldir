@@ -154,6 +154,7 @@ fn render_starter_config(
     let mode = if discovered.is_some_and(|d| d.forward_auth) { "forward_auth" } else { "standalone" };
     let nat_safe = auto;
     let exploit_traps = auto || profile.default_exploit_traps();
+    let wp_users_decoy = profile.default_wp_users_decoy();
     let waf_block = if auto {
         "\n[waf]\nenabled = true\nmode = \"tarpit\"\nscript_probe_threshold = 6\nresponse_dlp_enabled = true\nresponse_dlp_mode = \"detect\"\n"
     } else {
@@ -190,6 +191,7 @@ tarpit_max_body_bytes = 32768
 tarpit_idle_timeout_secs = 30
 inject_web_canaries = false
 exploit_traps = {exploit_traps}
+wp_users_decoy = {wp_users_decoy}
 maze_template = "{maze_template}"
 allowed_origin = "http://127.0.0.1:8080"
 {waf_block}
