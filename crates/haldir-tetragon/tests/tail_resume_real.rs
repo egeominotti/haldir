@@ -1,14 +1,16 @@
 //! Restarting the JSONL reader: rotation, truncation, crashes and bad position files. Real files,
 //! real sink, real SQLite.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use haldir_core::{ActorKey, HaldirConfig};
+use haldir_core::{ActorKey, HaldirConfig, Observation};
 use haldir_enforce::BanTable;
 use haldir_storage::SqliteStore;
-use haldir_tetragon::{CorePipelineSink, JsonStreamIngestor, TetragonFilterConfig};
+use haldir_tetragon::{CorePipelineSink, JsonStreamIngestor, ObservationSink, TetragonError, TetragonFilterConfig};
 use tempfile::TempDir;
 use tokio::sync::watch;
 
@@ -43,6 +45,16 @@ fn event(pod: &str, secs_ago: u64) -> String {
 fn padded(pod: &str, secs_ago: u64, bytes: usize) -> String {
     let pad = "x".repeat(bytes);
     event(pod, secs_ago).replace(r#""pid":7"#, &format!(r#""pid":7,"cwd":"/{pad}""#))
+}
+
+/// Asks the reader to stop while it handles an event, before it has seen the end of the log.
+struct StopAtOnce(watch::Sender<bool>);
+
+impl ObservationSink for StopAtOnce {
+    fn handle<'a>(&'a self, _: Observation) -> Pin<Box<dyn Future<Output = Result<(), TetragonError>> + Send + 'a>> {
+        self.0.send_replace(true);
+        Box::pin(async { Ok(()) })
+    }
 }
 
 struct Host {
@@ -164,6 +176,43 @@ async fn a_rotated_file_that_is_gone_does_not_bring_back_old_events() {
     host.rename("tetragon.log.1.gz");
     host.write("tetragon.log", &(event("read-before", 200) + &event("new", 0)));
     assert_eq!(host.run("new", false).await, read(&["new"]));
+}
+
+#[tokio::test]
+async fn a_stop_right_after_the_last_event_does_not_bring_back_old_events() {
+    let host = Host::new();
+    host.write("tetragon.log", &event("a", 300));
+    let (stop, stopped) = watch::channel(false);
+    let position = Some(host.path("pos.position"));
+    let (cfg, sink) = (TetragonFilterConfig::default(), StopAtOnce(stop));
+    let run = JsonStreamIngestor::tail_file_resuming(host.path("tetragon.log"), position, &cfg, &sink, stopped);
+    assert_eq!(run.await.expect("reader ok").events_seen, 1);
+    host.rename("tetragon.log.1.gz");
+    host.write("tetragon.log", &(event("read-before", 200) + &event("new", 0)));
+    assert_eq!(host.run("new", false).await, read(&["new"]));
+}
+
+/// The log is replaced while its last event is handled: what the new one holds is still unread.
+#[tokio::test]
+async fn a_stop_during_a_rotation_loses_nothing() {
+    struct RotateAndStop<'h>(&'h Host, watch::Sender<bool>);
+    impl ObservationSink for RotateAndStop<'_> {
+        fn handle<'a>(&'a self, _: Observation) -> Pin<Box<dyn Future<Output = Result<(), TetragonError>> + Send + 'a>> {
+            self.0.rename("tetragon.log.1.gz");
+            self.0.write("tetragon.log", &event("unread", 200));
+            self.1.send_replace(true);
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let host = Host::new();
+    host.write("tetragon.log", &event("a", 300));
+    let (stop, stopped) = watch::channel(false);
+    let position = Some(host.path("pos.position"));
+    let cfg = TetragonFilterConfig::default();
+    let sink = RotateAndStop(&host, stop);
+    let run = JsonStreamIngestor::tail_file_resuming(host.path("tetragon.log"), position, &cfg, &sink, stopped);
+    assert_eq!(run.await.expect("reader ok").events_seen, 1);
+    assert_eq!(host.run("unread", false).await, read(&["unread"]));
 }
 
 #[tokio::test]

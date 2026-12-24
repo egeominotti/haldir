@@ -101,10 +101,26 @@ pub(super) async fn follow<S: ObservationSink + ?Sized>(
     }
 
     match open.as_mut() {
-        Some(file) => checkpoint.save(file, feed.line_end, feed.offset, true).await,
+        Some(file) => {
+            // The stop may come between the last line and the end of the file.
+            let now = current_unix_ms();
+            if all_read(file, feed.offset, path).await {
+                checkpoint.caught_up(now);
+            }
+            checkpoint.save(file, feed.line_end, feed.offset, true).await;
+        }
         None => checkpoint.write().await,
     }
     Ok(feed.stats)
+}
+
+/// Whether `file` ends at `offset` and is still the log at `path`, so that nothing is unread.
+async fn all_read(file: &File, offset: u64, path: &Path) -> bool {
+    let (Ok(open), Ok(log)) = (file.metadata().await, tokio::fs::metadata(path).await) else {
+        return false;
+    };
+    let same = file_identity(&open).is_some_and(|id| file_identity(&log) == Some(id));
+    same && open.len() == offset
 }
 
 async fn open_segment<S: ObservationSink + ?Sized>(
