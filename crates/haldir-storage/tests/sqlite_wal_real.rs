@@ -1314,3 +1314,43 @@ fn test_dead_letter_local_ban_durability_unban_and_unexpired_self_heal_requeue()
     assert!(store.list_active_enforcements(t_now, 10).expect("active after unban").is_empty());
     store.close().expect("close store");
 }
+
+/// The row cap removes the oldest history, but no ban, no undelivered command and no trip that
+/// such a command still refers to.
+#[tokio::test]
+async fn test_row_cap_removes_oldest_history_and_never_bans_or_pending_outbox() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = SqliteStore::open(&dir.path().join("cap.sqlite")).expect("open");
+    let (pending_ip, banned_ip) = (IpAddr::from([192, 0, 2, 1]), IpAddr::from([192, 0, 2, 2]));
+    let day = 86_400;
+    for (ip, id) in [(pending_ip, 1u8), (banned_ip, 2)] {
+        let (trip, cmd, audit) = sample_trip_and_audit(ip, CanaryId([id; 8]), 1_000, 1, day);
+        store.record_trip_and_enqueue_atomic(&trip, &[cmd], &audit).expect("seed");
+    }
+    let rows = store.claim_pending_outbox(2_000, 10).expect("claim");
+    let banned = rows.iter().find(|r| matches!(r.action, EnforcementAction::DropIp { ip, .. } if ip == banned_ip));
+    store.ack_outbox(banned.expect("row").id).expect("ack");
+
+    let (trip, _, audit) = sample_trip_and_audit(pending_ip, CanaryId([3; 8]), 2_000, 1, day);
+    for i in 0..25_000u64 {
+        let mut a = audit.clone();
+        a.reason = format!("n={i}");
+        store.record_trip_and_enqueue_atomic_async(&trip, &[], &a).await.expect("history");
+    }
+    assert_eq!(store.prune_excess_events_async(1_000_000).await.expect("below cap"), 0);
+    // More than one batch per table; 25_002 rows each, one of the trips still pending delivery.
+    let removed = store.prune_excess_events_async(1_000).await.expect("prune");
+    assert_eq!(removed, 24_002 + 24_001);
+    let counts = store.count_rows().expect("counts");
+    assert_eq!((counts.audit_events, counts.canary_trips), (1_000, 1_001));
+    assert_eq!((counts.outbox_pending, counts.outbox_delivered), (1, 1));
+    let newest = store.list_audit_events(1).expect("newest");
+    assert_eq!(newest[0].reason, "n=24999");
+
+    let active = store.list_active_enforcements(3_000, 10).expect("active");
+    assert_eq!(active.len(), 2, "both bans survive: {active:?}");
+    let still_pending = store.claim_pending_outbox(3_000, 10).expect("claim");
+    assert_eq!(still_pending.len(), 1);
+    assert!(still_pending[0].trip_id.is_some(), "the undelivered command keeps its trip");
+    assert_eq!(store.prune_excess_events_async(1_000).await.expect("again"), 0);
+}

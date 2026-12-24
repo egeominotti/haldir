@@ -179,7 +179,7 @@ impl HaldirHttpServer {
             actors: Arc::new(Mutex::new(HashMap::new())), mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
             mcp_progress: Arc::new(Mutex::new(HashMap::new())), waf_rate_guard: Arc::new(Mutex::new(AdaptiveRateGuard::new())),
             waf_script_probe_guard: Arc::new(Mutex::new(ScriptProbeGuard::new())),
-            waf_not_found_probe_guard: Arc::new(Mutex::new(ScriptProbeGuard::new())), sentinel,
+            waf_not_found_probe_guard: Arc::default(), waf_login_guard: Arc::default(), sentinel, waf_log: Arc::default(),
         };
         Ok(Self {
             state, startup_policy, startup_tarpit, main_listener, admin_listener, check_listener, peer_listener, http3_bound, sentinel_rx,
@@ -278,7 +278,7 @@ impl HaldirHttpServer {
         tokio::try_join!(
             accept_loop(main_listener, main_router, sm, tls_slot, main_opts, shutdown_rx.clone()),
             accept_loop(admin_listener, admin_router, sa, None, internal_opts, shutdown_rx.clone()),
-            check_fut, peer_fut, h3_fut, sentinel_fut,
+            check_fut, peer_fut, h3_fut, sentinel_fut, crate::waf_log::run_flusher(Arc::clone(&self.state.waf_log), shutdown_rx.clone()),
         )?;
         Ok(())
     }

@@ -159,12 +159,13 @@ impl<'de: 'a, 'a> Deserialize<'de> for JsonArgs<'a> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum ArgPriority { String = 1, Sock = 2, Path = 3, File = 4 }
+enum ArgPriority { Exec = 0, String = 1, Sock = 2, Path = 3, File = 4 }
 
 #[derive(Debug)]
 pub(super) enum NormalizedJsonArg<'a> {
     Path(BorrowedStr<'a>),
     Sock(BorrowedStr<'a>),
+    Exec(BorrowedStr<'a>),
 }
 
 #[derive(Debug, Default)]
@@ -177,12 +178,13 @@ impl JsonKprobeArgument<'_> {
         match self.arg.as_ref().map(|(_, a)| a) {
             Some(NormalizedJsonArg::Path(p)) => Some(NormalizedArg::Path(p.as_str())),
             Some(NormalizedJsonArg::Sock(daddr)) => Some(NormalizedArg::Sock { daddr: daddr.as_str() }),
+            Some(NormalizedJsonArg::Exec(p)) => Some(NormalizedArg::Exec(p.as_str())),
             None => None,
         }
     }
 }
 
-enum ArgField { StringArg, FileArg, PathArg, SockArg, Ignore }
+enum ArgField { StringArg, FileArg, PathArg, SockArg, ExecArg, Ignore }
 
 impl<'de> Deserialize<'de> for ArgField {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -194,6 +196,7 @@ impl<'de> Deserialize<'de> for ArgField {
                 Ok(match v {
                     "string_arg" => ArgField::StringArg, "file_arg" => ArgField::FileArg,
                     "path_arg" => ArgField::PathArg, "sock_arg" => ArgField::SockArg,
+                    "linux_binprm_arg" => ArgField::ExecArg,
                     _ => ArgField::Ignore,
                 })
             }
@@ -244,6 +247,12 @@ impl<'de: 'a, 'a> Deserialize<'de> for JsonKprobeArgument<'a> {
                             mark_seen(&mut seen, 8, "sock_arg")?;
                             if let Some(s) = map.next_value::<Option<JsonKprobeSock<'a>>>()? {
                                 put_arg(&mut arg, ArgPriority::Sock, NormalizedJsonArg::Sock(s.daddr));
+                            }
+                        }
+                        ArgField::ExecArg => {
+                            mark_seen(&mut seen, 16, "linux_binprm_arg")?;
+                            if let Some(e) = map.next_value::<Option<JsonKprobeFileLike<'a>>>()? {
+                                put_arg(&mut arg, ArgPriority::Exec, NormalizedJsonArg::Exec(e.path));
                             }
                         }
                         ArgField::Ignore => { let _ = map.next_value::<IgnoredAny>()?; }

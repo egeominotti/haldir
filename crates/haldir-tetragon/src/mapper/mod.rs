@@ -3,6 +3,7 @@ use haldir_core::{Observation, TetragonConfig};
 use crate::{TetragonError, pb};
 
 mod eval;
+mod forensics;
 mod json_schema;
 mod json_types;
 
@@ -12,6 +13,8 @@ use eval::{
 };
 use json_schema::{JsonEventEnvelope, JsonKprobeAction, extract_json_forensics};
 use json_types::JsonKprobeArgument;
+
+pub use forensics::ProcessForensics;
 
 /// Filter matching rules for correlating Tetragon `process_kprobe` and `process_lsm` events
 /// into [`Observation::KernelCanaryTripped`].
@@ -38,37 +41,6 @@ impl From<&TetragonConfig> for TetragonFilterConfig {
     }
 }
 
-/// Forensic process metadata captured from a Tetragon `process_kprobe` or `process_lsm` event.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ProcessForensics {
-    pub binary: Option<String>,
-    pub pid: Option<u32>,
-    pub uid: Option<u32>,
-}
-
-impl ProcessForensics {
-    /// Formats populated forensic fields as a concise space-separated tag for audit records.
-    pub fn format_summary(&self) -> Option<String> {
-        let mut parts = Vec::with_capacity(3);
-        if let Some(binary) = &self.binary
-            && !binary.is_empty()
-        {
-            parts.push(format!("binary={binary}"));
-        }
-        if let Some(pid) = self.pid {
-            parts.push(format!("pid={pid}"));
-        }
-        if let Some(uid) = self.uid {
-            parts.push(format!("uid={uid}"));
-        }
-        if parts.is_empty() {
-            None
-        } else {
-            Some(parts.join(" "))
-        }
-    }
-}
-
 /// Mapped Tetragon [`Observation`] paired with captured [`ProcessForensics`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MappedTetragonEvent {
@@ -84,6 +56,7 @@ fn normalize_proto_arg(arg: &pb::KprobeArgument) -> Option<NormalizedArg<'_>> {
             Some(NormalizedArg::Sock { daddr: &sock.daddr })
         }
         Some(pb::kprobe_argument::Arg::StringArg(raw)) => Some(NormalizedArg::Path(raw)),
+        Some(pb::kprobe_argument::Arg::LinuxBinprmArg(exec)) => Some(NormalizedArg::Exec(&exec.path)),
         _ => None,
     }
 }

@@ -5,6 +5,7 @@ use haldir_core::{DeploymentMode, HaldirConfig};
 use haldir_sim::{ChaosConfig, SimConfig, run_honeyval_benchmark, run_multi_seed, run_simulation};
 
 use crate::bait_emit::{BaitFormat, emit_bait};
+use crate::config_lookup::load_located_config;
 use crate::cli::{BansAction, PeerAction, SandboxArgs, TetragonAction};
 use crate::peer_dispatch::dispatch_peer_action;
 use crate::doctor_cmd::{format_doctor_report, run_doctor};
@@ -30,12 +31,12 @@ pub fn load_config_file(path: &Path) -> Result<HaldirConfig, CliError> {
 }
 
 pub fn dispatch_emit_bait(
-    config: &Path,
+    config: Option<&Path>,
     format: BaitFormat,
     output: Option<&Path>,
 ) -> Result<(), CliError> {
-    let cfg = load_config_file(config)?;
-    let snippet = emit_bait(config, &cfg, format, output)?;
+    let (config, cfg) = load_located_config(config)?;
+    let snippet = emit_bait(&config, &cfg, format, output)?;
     match output {
         Some(path) => println!("wrote {format:?} canary bait snippet to {}", path.display()),
         None => print!("{snippet}"),
@@ -46,7 +47,8 @@ pub fn dispatch_emit_bait(
 pub async fn dispatch_bans(action: BansAction) -> Result<(), CliError> {
     match action {
         BansAction::List { config, json } => {
-            let out = list_bans_cmd(&config, &load_config_file(&config)?).await?;
+            let (config, cfg) = load_located_config(config.as_deref())?;
+            let out = list_bans_cmd(&config, &cfg).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&out)?);
             } else {
@@ -55,10 +57,11 @@ pub async fn dispatch_bans(action: BansAction) -> Result<(), CliError> {
             Ok(())
         }
         BansAction::Unban { target, config, cluster, json } => {
-            dispatch_unban(&config, &target, cluster, json).await
+            dispatch_unban(config.as_deref(), &target, cluster, json).await
         }
         BansAction::BanCidr { cidr, ttl_secs, config, json } => {
-            let out = ban_cidr_cmd(&config, &load_config_file(&config)?, cidr, ttl_secs)?;
+            let (config, cfg) = load_located_config(config.as_deref())?;
+            let out = ban_cidr_cmd(&config, &cfg, cidr, ttl_secs)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&out)?);
             } else {
@@ -67,7 +70,8 @@ pub async fn dispatch_bans(action: BansAction) -> Result<(), CliError> {
             Ok(())
         }
         BansAction::DeadLetters { config, limit, json } => {
-            let rows = list_dead_letters_cmd(&config, &load_config_file(&config)?, limit)?;
+            let (config, cfg) = load_located_config(config.as_deref())?;
+            let rows = list_dead_letters_cmd(&config, &cfg, limit)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&rows)?);
             } else {
@@ -76,7 +80,8 @@ pub async fn dispatch_bans(action: BansAction) -> Result<(), CliError> {
             Ok(())
         }
         BansAction::RequeueDeadLetters { config } => {
-            let out = requeue_dead_letters_cmd(&config, &load_config_file(&config)?)?;
+            let (config, cfg) = load_located_config(config.as_deref())?;
+            let out = requeue_dead_letters_cmd(&config, &cfg)?;
             println!("requeued {} dead-letter outbox row(s)", out.requeued);
             Ok(())
         }
@@ -84,14 +89,14 @@ pub async fn dispatch_bans(action: BansAction) -> Result<(), CliError> {
 }
 
 pub async fn dispatch_unban(
-    config: &Path,
+    config: Option<&Path>,
     target: &str,
     cluster: bool,
     json: bool,
 ) -> Result<(), CliError> {
-    let cfg = load_config_file(config)?;
+    let (config, cfg) = load_located_config(config)?;
     if cluster {
-        let out = unban_target_cluster_cmd(config, &cfg, target).await?;
+        let out = unban_target_cluster_cmd(&config, &cfg, target).await?;
         if json {
             println!("{}", serde_json::to_string_pretty(&out)?);
         } else {
@@ -112,7 +117,7 @@ pub async fn dispatch_unban(
         }
         return Ok(());
     }
-    let out = unban_target_cmd(config, &cfg, target).await?;
+    let out = unban_target_cmd(&config, &cfg, target).await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {

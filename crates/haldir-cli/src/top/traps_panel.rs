@@ -63,6 +63,7 @@ pub(crate) fn waf_lines(state: &TuiState, width: u16) -> Vec<Line<'static>> {
         ("Extra WAF: ", vec![
             item("XXE:", m.waf_xxe, rule), item("SSTI:", m.waf_ssti, rule),
             item("NoSQLi:", m.waf_nosqli, rule), item("Probe:", m.waf_probe, rule),
+            item("Login:", m.waf_login, rule),
         ]),
         ("", vec![
             item("Coraza: ", m.waf_coraza, BRAND), item("ModSecurity: ", m.waf_modsecurity, BRAND),

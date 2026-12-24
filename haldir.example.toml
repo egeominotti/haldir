@@ -64,6 +64,8 @@ sqlite_path = "haldir-data/haldir.db"
 busy_timeout_ms = 5000
 retention_days = 30
 prune_interval_secs = 3600
+# Newest rows kept in each of audit_events and canary_trips, whatever their age (default 0 = no cap)
+# max_event_rows = 500000
 
 [llm]
 enabled = false
@@ -94,6 +96,10 @@ route_prefix = "/_internal/canary"
 block_ttl_secs = 3600
 tarpit_ttl_secs = 1800
 max_ttl_secs = 86400
+# An address that offends again after a ban ends is banned twice as long each time, up to
+# max_ttl_secs, whatever its User-Agent. Its history is forgotten after this quiet time
+# following its last ban, or as soon as an operator lifts the ban (1 to 2592000).
+offense_decay_secs = 86400
 scanner_median_interval_ms = 150
 scanner_min_events = 5
 ai_pause_min_ms = 1500
@@ -140,6 +146,18 @@ outbox_max_backoff_ms = 60000
 [waf]
 enabled = false
 mode = "tarpit"
+# Slow login brute force: POSTs to a sign-in path allowed per client in a rolling 24 hours
+# (0 = off). Haldir sees attempts, not failures, so successful logins count too. An attack spread
+# over many addresses with one or two attempts each is not caught.
+login_attempt_limit = 150
+# A bare name matches the last path segment in any directory ("/shop/login", "/login.php"); an
+# entry starting with "/" is one full path. login_paths replaces the built-in list, and
+# login_extra_paths adds to it:
+# login_paths = ["login", "log-in", "log_in", "signin", "sign-in", "sign_in", "logon", "loginpost", "wp-login"]
+# login_extra_paths = ["/my-account", "/realms/shop/login-actions/authenticate"]
+# Reported but never blocked, because apps and plugins send many legitimate POSTs there. If nothing
+# of yours uses XML-RPC, block it too with login_extra_paths = ["xmlrpc"]:
+# login_observe_paths = ["xmlrpc"]
 # Opt-in inline Response Exfiltration / DLP Guard (intercepts 0-day LFI/RCE/credential dumps
 # before leaving the server: /etc/passwd, /etc/shadow, PEM private keys, wp-config.php, .env,
 # /proc/*/environ, and verbatim Unix `id` RCE output).
@@ -149,7 +167,7 @@ response_dlp_max_bytes = 65536
 
 [tetragon]
 enabled = false
-# json_log_path = "/var/run/cilium/tetragon/tetragon.log"
+# json_log_path = "/var/run/cilium/tetragon/tetragon.log" # read on from where the last run stopped
 # grpc_endpoint = "unix:///var/run/tetragon/tetragon.sock"
 canary_path_prefixes = ["/etc/haldir-canary"]
 sigkill_policies = ["haldir-canary-sigkill", "haldir-anti-rce-enforce", "haldir-anti-privesc-enforce"]

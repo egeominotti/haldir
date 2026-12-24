@@ -1,9 +1,12 @@
+# Haldir policy revision: 4
 # Haldir Backend-Agnostic Anti-0-Day RCE, Fileless & Privilege Escalation Policy
 # Mode: detect (audit-only — zero disruption to live workloads; switch to `--mode enforce` for Sigkill)
-# Regenerate/customize with:
+# Regenerate/customize with (and generate your copy again after upgrading Haldir):
 #   haldir tetragon emit-rce-policy --mode detect --app-dir /var/www/html/wp-content/uploads
 # Bare-metal install: cp deploy/tetragon/haldir-anti-rce-privesc.yaml /etc/tetragon/tetragon.tp.d/
 # Kubernetes install: kubectl apply -f deploy/tetragon/haldir-anti-rce-privesc.yaml
+# Not covered: connections to a container runtime socket (docker.sock, containerd.sock). Do not
+# give a web service access to one.
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
 metadata:
@@ -43,6 +46,44 @@ spec:
                 - "/usr/local/bin/gunicorn"
                 - "/usr/bin/uvicorn"
                 - "/usr/local/bin/uvicorn"
+                - "/usr/lib/jspawnhelper"
+          matchArgs:
+            - index: 0
+              operator: "Prefix"
+              values:
+                - "/tmp/"
+                - "/dev/shm/"
+                - "/var/tmp/"
+                - "/run/shm/"
+                - "/memfd:"
+        - matchBinaries:
+            - operator: "In"
+              values:
+                - "/usr/sbin/php-fpm"
+                - "/usr/sbin/php-fpm8.4"
+                - "/usr/sbin/php-fpm8.3"
+                - "/usr/sbin/php-fpm8.2"
+                - "/usr/sbin/php-fpm8.1"
+                - "/usr/sbin/php-fpm8.0"
+                - "/usr/sbin/apache2"
+                - "/usr/sbin/httpd"
+                - "/usr/sbin/nginx"
+                - "/usr/bin/caddy"
+                - "/usr/bin/node"
+                - "/usr/local/bin/node"
+                - "/usr/bin/java"
+                - "/usr/lib/jvm/java-21-openjdk-amd64/bin/java"
+                - "/usr/lib/jvm/java-21-openjdk-amd64/lib/jspawnhelper"
+                - "/usr/lib/jvm/java-17-openjdk-amd64/bin/java"
+                - "/usr/lib/jvm/java-17-openjdk-amd64/lib/jspawnhelper"
+                - "/usr/lib/jvm/java-21-openjdk-arm64/bin/java"
+                - "/usr/lib/jvm/java-21-openjdk-arm64/lib/jspawnhelper"
+                - "/usr/bin/ruby"
+                - "/usr/bin/gunicorn"
+                - "/usr/local/bin/gunicorn"
+                - "/usr/bin/uvicorn"
+                - "/usr/local/bin/uvicorn"
+                - "/usr/lib/jspawnhelper"
           matchArgs:
             - index: 0
               operator: "Postfix"
@@ -71,42 +112,6 @@ spec:
                 - "/python3.12"
                 - "/python3.13"
                 - "/python3.14"
-        - matchBinaries:
-            - operator: "In"
-              values:
-                - "/usr/sbin/php-fpm"
-                - "/usr/sbin/php-fpm8.4"
-                - "/usr/sbin/php-fpm8.3"
-                - "/usr/sbin/php-fpm8.2"
-                - "/usr/sbin/php-fpm8.1"
-                - "/usr/sbin/php-fpm8.0"
-                - "/usr/sbin/apache2"
-                - "/usr/sbin/httpd"
-                - "/usr/sbin/nginx"
-                - "/usr/bin/caddy"
-                - "/usr/bin/node"
-                - "/usr/local/bin/node"
-                - "/usr/bin/java"
-                - "/usr/lib/jvm/java-21-openjdk-amd64/bin/java"
-                - "/usr/lib/jvm/java-21-openjdk-amd64/lib/jspawnhelper"
-                - "/usr/lib/jvm/java-17-openjdk-amd64/bin/java"
-                - "/usr/lib/jvm/java-17-openjdk-amd64/lib/jspawnhelper"
-                - "/usr/lib/jvm/java-21-openjdk-arm64/bin/java"
-                - "/usr/lib/jvm/java-21-openjdk-arm64/lib/jspawnhelper"
-                - "/usr/bin/ruby"
-                - "/usr/bin/gunicorn"
-                - "/usr/local/bin/gunicorn"
-                - "/usr/bin/uvicorn"
-                - "/usr/local/bin/uvicorn"
-          matchArgs:
-            - index: 0
-              operator: "Prefix"
-              values:
-                - "/tmp/"
-                - "/dev/shm/"
-                - "/var/tmp/"
-                - "/run/shm/"
-                - "/memfd:"
     - call: "sys_execve"
       syscall: true
       args:
@@ -140,6 +145,7 @@ spec:
                 - "/usr/local/bin/gunicorn"
                 - "/usr/bin/uvicorn"
                 - "/usr/local/bin/uvicorn"
+                - "/usr/lib/jspawnhelper"
           matchArgs:
             - index: 0
               operator: "Prefix"
@@ -179,6 +185,7 @@ spec:
                 - "/usr/local/bin/gunicorn"
                 - "/usr/bin/uvicorn"
                 - "/usr/local/bin/uvicorn"
+                - "/usr/lib/jspawnhelper"
           matchCapabilities:
             - type: "Effective"
               operator: "NotIn"
@@ -214,11 +221,13 @@ spec:
                 - "/usr/local/bin/gunicorn"
                 - "/usr/bin/uvicorn"
                 - "/usr/local/bin/uvicorn"
+                - "/usr/lib/jspawnhelper"
           matchCapabilities:
             - type: "Effective"
               operator: "NotIn"
               values:
                 - "CAP_SYS_ADMIN"
+                - "CAP_SETUID"
     - call: "sys_ptrace"
       syscall: true
       selectors:
@@ -249,11 +258,13 @@ spec:
                 - "/usr/local/bin/gunicorn"
                 - "/usr/bin/uvicorn"
                 - "/usr/local/bin/uvicorn"
+                - "/usr/lib/jspawnhelper"
           matchCapabilities:
             - type: "Effective"
               operator: "NotIn"
               values:
                 - "CAP_SYS_PTRACE"
+                - "CAP_SETUID"
     - call: "sys_setuid"
       syscall: true
       args:
@@ -287,6 +298,7 @@ spec:
                 - "/usr/local/bin/gunicorn"
                 - "/usr/bin/uvicorn"
                 - "/usr/local/bin/uvicorn"
+                - "/usr/lib/jspawnhelper"
           matchCapabilities:
             - type: "Effective"
               operator: "NotIn"
@@ -330,12 +342,11 @@ spec:
                 - "/usr/local/bin/gunicorn"
                 - "/usr/bin/uvicorn"
                 - "/usr/local/bin/uvicorn"
+                - "/usr/lib/jspawnhelper"
           matchArgs:
             - index: 0
               operator: "Prefix"
               values:
                 - "/etc/shadow"
-                - "/var/run/docker.sock"
-                - "/run/containerd/containerd.sock"
                 - "/proc/1/environ"
                 - "/root/.ssh/"

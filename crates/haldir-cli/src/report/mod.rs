@@ -14,6 +14,7 @@ use haldir_storage::SqliteStore;
 use serde::Serialize;
 
 use crate::cli::ReportFormatArg;
+use crate::config_lookup::locate_config;
 use crate::error::CliError;
 
 pub use render::{render_json, render_markdown};
@@ -234,17 +235,11 @@ pub fn build_forensic_report_with_extra_audits(
 
 fn resolve_sqlite_path(explicit_sqlite: Option<&Path>, explicit_config: Option<&Path>) -> Result<PathBuf, CliError> {
     if let Some(path) = explicit_sqlite { return Ok(path.to_path_buf()); }
-    let load = |cfg: &Path| -> Result<PathBuf, CliError> {
-        let raw = fs::read_to_string(cfg).map_err(|err| CliError::io(cfg, err))?;
-        let parsed = HaldirConfig::from_toml(&raw).map_err(|e| CliError::Config(format!("invalid config `{}`: {e}", cfg.display())))?;
-        let p = PathBuf::from(&parsed.storage.sqlite_path);
-        Ok(if p.is_absolute() { p } else { cfg.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).join(p) })
-    };
-    if let Some(cfg_path) = explicit_config { return load(cfg_path); }
-    for cand in [Path::new("haldir.toml"), Path::new("/etc/haldir/haldir.toml")] {
-        if cand.is_file() { return load(cand); }
-    }
-    Err(CliError::Config("no Haldir SQLite database found: pass `--sqlite-path <path>` or `--config <haldir.toml>`".to_owned()))
+    let cfg_path = locate_config(explicit_config)?;
+    let raw = fs::read_to_string(&cfg_path).map_err(|err| CliError::io(&cfg_path, err))?;
+    let parsed = HaldirConfig::from_toml(&raw).map_err(|e| CliError::Config(format!("invalid config `{}`: {e}", cfg_path.display())))?;
+    let p = PathBuf::from(&parsed.storage.sqlite_path);
+    Ok(if p.is_absolute() { p } else { cfg_path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).join(p) })
 }
 
 fn canonical_actor(actor: &ActorKey) -> ActorKey {

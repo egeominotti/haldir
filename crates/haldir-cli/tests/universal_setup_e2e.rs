@@ -112,6 +112,7 @@ fn init_auto_generates_production_hardened_config_and_cli_flag_works() {
     assert!(cfg.waf.enabled, "--auto must enable Zero-Rule WAF");
     assert_eq!(cfg.waf.mode, WafMode::Tarpit, "--auto must default WAF mode to tarpit");
     assert_eq!(cfg.waf.script_probe_threshold, 6);
+    assert_eq!(cfg.waf.login_attempt_limit, 150);
     assert!(cfg.waf.response_dlp_enabled, "--auto must enable Response DLP");
     assert_eq!(cfg.enforce.ipv6_prefix_ban_len, Some(64), "--auto must enable IPv6 /64 escalation");
     assert!(

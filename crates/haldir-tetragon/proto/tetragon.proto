@@ -110,6 +110,7 @@ message KprobeArgument {
     KprobeSock sock_arg = 9;
     int64 long_arg = 11;
     uint32 uint_arg = 15;
+    KprobeLinuxBinprm linux_binprm_arg = 26;
   }
 }
 
@@ -125,6 +126,10 @@ message KprobeFile {
   string path = 2;
   string flags = 3;
   string permission = 4;
+}
+
+message KprobeLinuxBinprm {
+  string path = 1;
 }
 
 message KprobeSock {

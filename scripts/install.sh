@@ -584,8 +584,22 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         # Strip client-supplied X-JA4 unless overwritten by a trusted proxy JA4 module.
         proxy_set_header X-JA4 "";
+        proxy_set_header X-Haldir-Decision "";
+        proxy_set_header X-Haldir-Action "";
+        # Upper bound on what a stopped or stuck Haldir can add to a request.
         proxy_connect_timeout 50ms;
-        proxy_read_timeout 50ms;
+        proxy_send_timeout 250ms;
+        proxy_read_timeout 250ms;
+        # Fail open: without these two lines auth_request turns a refused, closed or late check into
+        # a 500 for every visitor. Haldir never answers 5xx on purpose; its 403 (block and tarpit)
+        # is not listed here and still denies. Only this bodyless subrequest is affected, so the
+        # app gets each request once.
+        proxy_intercept_errors on;
+        error_page 500 502 503 504 = @haldir_no_answer;
+    }
+
+    location @haldir_no_answer {
+        return 204;
     }
 
     location @haldir_denied {
@@ -599,6 +613,8 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-JA4 "";
+        proxy_set_header X-Haldir-Decision "";
+        proxy_set_header X-Haldir-Action "";
         proxy_buffering off;
         proxy_pass http://haldir_tarpit;
     }
@@ -620,6 +636,9 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-JA4 "";
+        proxy_set_header X-Haldir-Client-IP "";
+        proxy_set_header X-Haldir-Decision "";
+        proxy_set_header X-Haldir-Action "";
         proxy_buffering off;
         proxy_pass http://real_app;
     }
@@ -661,6 +680,9 @@ example.internal {
 		request_header -X-Request-Id
 		request_header -X-JA4
 
+		# Marks the time between asking Haldir and getting its answer, for `handle_errors` below.
+		vars haldir_state asking
+
 		forward_auth @haldir_check 127.0.0.1:9091 {
 			uri /_haldir/check
 			copy_headers Link X-Request-Id
@@ -674,6 +696,7 @@ example.internal {
 			header_up X-Forwarded-For {client_ip}
 			@tarpit header X-Haldir-Action tarpit
 			handle_response @tarpit {
+				vars haldir_state answered
 				reverse_proxy 127.0.0.1:8080 {
 					flush_interval -1
 					header_up -Connection
@@ -686,7 +709,18 @@ example.internal {
 			handle_response @blocked {
 				respond "Forbidden" 403
 			}
+			# Haldir never answers 5xx on purpose, so a 5xx is a fault and not a verdict.
+			@fault status 5xx
+			handle_response @fault {
+				error 503
+			}
+			# Upper bound on what a stopped or stuck Haldir can add to a request.
+			transport http {
+				dial_timeout 50ms
+				response_header_timeout 250ms
+			}
 		}
+		vars haldir_state answered
 
 		# Deferred emission appends Link and sets X-Request-Id only when Haldir populated them above.
 		header @has_haldir_link {
@@ -703,18 +737,37 @@ example.internal {
 			header_up -Connection
 		}
 	}
+
+	# Fail open: Haldir refused the connection, closed it or did not answer in time, so the request
+	# goes to the app without a verdict. It has not been sent there yet: only the bodyless check ran,
+	# and an error from the app itself or from the tarpit happens after `answered` and is never
+	# retried here. Untrusted headers were already stripped above. Keep this address and its options
+	# in step with the `reverse_proxy` above. If the site already has a `handle_errors`, put the
+	# matcher and the `handle` first inside it.
+	handle_errors {
+		@haldir_no_answer {
+			vars haldir_state asking
+			expression `{err.status_code} in [502, 503, 504]`
+		}
+		handle @haldir_no_answer {
+			reverse_proxy 127.0.0.1:3000 {
+				flush_interval -1
+				header_up -Connection
+			}
+		}
+	}
 }
 EOF
             ;;
         apache)
             cat <<'EOF'
-# Haldir universal reverse-proxy integration for Apache HTTP Server 2.4+
-# Uses standard built-in Apache modules (`mod_proxy`, `mod_proxy_http`, `mod_headers`) with
-# ZERO third-party modules required. Strips untrusted client headers (including hop-by-hop
+# Haldir universal reverse-proxy integration for Apache HTTP Server 2.4.40+
+# Uses standard built-in Apache modules (`mod_proxy`, `mod_proxy_http`, `mod_proxy_balancer`,
+# `mod_lbmethod_byrequests`, `mod_headers`) with ZERO third-party modules required. Strips untrusted client headers (including hop-by-hop
 # Connection, X-JA4, and X-Haldir-*), stamps the authoritative client IP, and forwards traffic
 # through Haldir's inline listener (`mode = "inline"` on 127.0.0.1:8080 -> upstream 127.0.0.1:3000).
 # Enable modules once:
-#   sudo a2enmod proxy proxy_http headers && sudo systemctl reload apache2
+#   sudo a2enmod proxy proxy_http proxy_balancer lbmethod_byrequests headers && sudo systemctl reload apache2
 # Assumes:
 #   - Haldir runs with `mode = "inline"`, `[http] listen_addr = "127.0.0.1:8080"`,
 #     and `[http] upstream_url = "http://127.0.0.1:3000"`
@@ -726,6 +779,9 @@ EOF
     ProxyPreserveHost On
     ProxyRequests Off
     ProxyTimeout 30
+    # Required for the failover below: with a forwarded `Expect: 100-continue`, Apache would take a
+    # stuck Haldir for a refused connection and send the request a second time.
+    Proxy100Continue Off
 
     # Strip client-spoofable internal headers and hop-by-hop Connection before Haldir.
     RequestHeader unset Connection
@@ -733,13 +789,26 @@ EOF
     RequestHeader unset X-Haldir-Client-IP
     RequestHeader unset X-Haldir-Decision
     RequestHeader unset X-Haldir-Action
-    RequestHeader set X-Haldir-Client-IP "%{REMOTE_ADDR}s"
-    RequestHeader set X-Real-IP "%{REMOTE_ADDR}s"
+    # `expr=` works without mod_ssl; the shorter `%{REMOTE_ADDR}s` form sends "(null)" on plain HTTP.
+    RequestHeader set X-Haldir-Client-IP "expr=%{REMOTE_ADDR}"
+    RequestHeader set X-Real-IP "expr=%{REMOTE_ADDR}"
 
     # Forward all requests through Haldir inline (clean traffic proxies to upstream;
     # confirmed attackers/scrapers/WAF hits are silently tarpitted or blocked).
-    ProxyPass / http://127.0.0.1:8080/ flushpackets=on
+    # Fail open: when the connection to Haldir is refused, nothing has been sent yet, so the same
+    # request goes once to the app, the hot standby (`status=+H`), and Haldir is tried again one
+    # second later (`retry=1`; with `retry=0` Apache would never reach the standby).
+    # Limit: once Haldir has accepted a request it may already have passed it to the app, so Apache
+    # cannot safely send it again. If Haldir accepts connections but hangs, visitors get an error
+    # after `ProxyTimeout`; a request in flight while Haldir stops gets a 502. Do not add
+    # `failonstatus` or `failontimeout`: a slow or failing page would then bypass Haldir.
+    <Proxy "balancer://haldir">
+        BalancerMember "http://127.0.0.1:8080" connectiontimeout=250ms retry=1 flushpackets=on
+        BalancerMember "http://127.0.0.1:3000" status=+H retry=0 flushpackets=on
+    </Proxy>
+    ProxyPass / balancer://haldir/
     ProxyPassReverse / http://127.0.0.1:8080/
+    ProxyPassReverse / http://127.0.0.1:3000/
 </VirtualHost>
 EOF
             ;;
@@ -753,6 +822,25 @@ EOF
 #   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
 #   - Haldir control-plane admin listener (/metrics, /_haldir/ingest/canary-trip) stays on 127.0.0.1:9090
 #   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
+#
+# WARNING: this setup does NOT fail open. Traefik's forwardAuth has no such option and no timeout
+# setting (checked with v3.8.3): while Haldir is stopped every visitor gets a 500, and while it
+# accepts connections but hangs every visitor waits 30 s for that 500. Do not work around it with
+# the `errors` or `retry` middleware: `errors` turns a POST into a GET without its body and also
+# catches the app's own errors, and `retry` can send a request to the app twice.
+# To survive a stopped Haldir, run it with `mode = "inline"` (listen_addr 127.0.0.1:8080,
+# upstream_url http://127.0.0.1:3000) and use Traefik's health-checked failover instead of
+# forwardAuth. Visitors then see errors (502) only until a health check has failed, about 2 s after
+# Haldir stops, and no request is sent twice:
+#   routers:
+#     app-router: { rule: "Host(`example.internal`)", entryPoints: [websecure],
+#                   middlewares: [haldir-strip-untrusted], service: haldir-or-app-svc }
+#   services:
+#     haldir-or-app-svc: { failover: { service: haldir-inline-svc, fallback: real-app-svc } }
+#     haldir-inline-svc:
+#       loadBalancer:
+#         servers: [{ url: "http://127.0.0.1:8080" }]
+#         healthCheck: { path: /healthz, port: 9091, interval: 1s, timeout: 250ms }
 
 http:
   middlewares:
@@ -851,12 +939,14 @@ static_resources:
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
                       transport_api_version: V3
+                      # Fail open: a refused, closed, late (0.25s below) or 5xx check lets the request
+                      # through to the app, once. Haldir's 403 still denies.
                       failure_mode_allow: true
                       http_service:
                         server_uri:
                           uri: http://127.0.0.1:9091
                           cluster: haldir_check
-                          timeout: 0.05s
+                          timeout: 0.25s
                         path_prefix: /_haldir/check
                         authorization_request:
                           # Explicit allowlist: intentionally omits x-forwarded-uri, x-original-uri,
@@ -923,10 +1013,64 @@ EOF
 #   - Haldir inline/tarpit listener (with proxy_protocol_v2 = true) listens on 127.0.0.1:8080
 #   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
 #   - Haldir control-plane admin listener (/metrics, /_haldir/ingest/canary-trip) stays on 127.0.0.1:9090
+#
+# HAProxy has no built-in auth subrequest, so the check is a small Lua action (needs a build with
+# USE_LUA, see `haproxy -vv`). HAProxy does not start until that file exists. Extract it once from
+# the `#lua` lines below, from wherever you saved this file:
+#   sed -n 's/^#lua \{0,1\}//p' haproxy.cfg | sudo tee /etc/haproxy/haldir_check.lua >/dev/null
+# Fail open: when Haldir refuses the connection, closes it, answers 5xx or takes longer than 250 ms,
+# the action sets no variable and the request goes on to the app, once. The exception is a request
+# with more than 80 headers or 12 kB of headers and URI, which is then refused. The numbers assume
+# HAProxy's default `tune.bufsize` (16384) and `tune.http.maxhdr` (101): do not lower those. If you
+# write your own action, keep that contract and keep both `httpclient` limits in `global`.
+#
+#lua local skip = { ["content-length"] = true, ["transfer-encoding"] = true, expect = true, upgrade = true }
+#lua core.register_action("haldir_check", { "http-req" }, function(txn)
+#lua   local uri, src = txn.sf:pathq(), txn.sf:src()
+#lua   local headers, count, bytes = {}, 0, #uri
+#lua   for name, values in pairs(txn.http:req_get_headers()) do
+#lua     if not skip[name] then
+#lua       headers[name] = {}
+#lua       for _, value in pairs(values) do
+#lua         table.insert(headers[name], value)
+#lua         count, bytes = count + 1, bytes + #name + #value + 4
+#lua       end
+#lua     end
+#lua   end
+#lua   headers["x-original-uri"], headers["x-forwarded-uri"] = { uri }, nil
+#lua   headers["x-forwarded-method"] = { txn.sf:method() }
+#lua   headers["x-forwarded-host"] = { txn.sf:req_hdr("host") }
+#lua   headers["x-forwarded-for"], headers["x-real-ip"] = { src }, { src }
+#lua   headers["x-haldir-client-ip"] = { src }
+#lua   -- A request near HAProxy's own buffer or header limits cannot be checked, and the call below may
+#lua   -- even raise an error. It is refused unless Haldir answers; otherwise a visitor could pad a
+#lua   -- request to skip the check.
+#lua   if count > 80 or bytes > 12000 then txn:set_var("txn.haldir_decision", "block") end
+#lua   local res = core.httpclient():get({
+#lua     url = "http://127.0.0.1:9091/_haldir/check", headers = headers, timeout = 250,
+#lua   })
+#lua   local status = res and res.status or 0
+#lua   if status < 200 or status >= 500 then return end -- no verdict: fail open
+#lua   txn:unset_var("txn.haldir_decision")
+#lua   local function set(var, header)
+#lua     local value = res.headers and res.headers[header]
+#lua     if value then txn:set_var("txn." .. var, value[0]) end
+#lua   end
+#lua   set("haldir_action", "x-haldir-action")
+#lua   set("haldir_decision", "x-haldir-decision")
+#lua   set("haldir_link", "link")
+#lua   set("haldir_req_id", "x-request-id")
+#lua   if status >= 300 and not txn:get_var("txn.haldir_decision") then
+#lua     txn:set_var("txn.haldir_decision", "block") -- refused without a verdict, e.g. 400 or 431
+#lua   end
+#lua end)
 
 global
     log stdout format raw local0
     maxconn 4096
+    lua-load /etc/haproxy/haldir_check.lua
+    httpclient.timeout.connect 50ms
+    httpclient.retries 0
 
 defaults
     mode http
@@ -947,13 +1091,11 @@ frontend http_ingress
     http-request del-header X-Haldir-Decision
     http-request set-header X-Haldir-Client-IP %[src]
 
-    # Query Haldir sidecar synchronously (fail-open if sidecar is unreachable).
-    # Note: `lua.haldir_check` is a user-supplied HAProxy Lua script (not bundled in deploy/)
-    # that calls `http://127.0.0.1:9091/_haldir/check` and captures `txn.haldir_action`,
-    # `txn.haldir_decision`, `txn.haldir_link` (`Link`), and `txn.haldir_req_id` (`X-Request-Id`).
+    # Ask Haldir. The action sets `txn.haldir_action`, `txn.haldir_decision`, `txn.haldir_link`
+    # (`Link`) and `txn.haldir_req_id` (`X-Request-Id`), or nothing when Haldir gave no answer.
     http-request lua.haldir_check if { path_beg / }
-    use_backend haldir_tarpit if { var(txn.haldir_action) -m str tarpit }
     http-request deny deny_status 403 if { var(txn.haldir_decision) -m str block }
+    use_backend haldir_tarpit if { var(txn.haldir_action) -m str tarpit }
 
     # Forward RFC 8288 Link (append) and X-Request-Id captured from /_haldir/check.
     http-response add-header Link %[var(txn.haldir_link)] if { var(txn.haldir_link) -m found }
@@ -963,12 +1105,10 @@ frontend http_ingress
 
 backend real_app
     option http-keep-alive
+    # With a reused connection that dies, HAProxy tells an HTTP/2 client to send the request again,
+    # even a POST the app has already received.
+    http-reuse never
     server app1 127.0.0.1:3000 check
-
-backend haldir_check
-    timeout connect 50ms
-    timeout server 50ms
-    server haldir_check1 127.0.0.1:9091 check
 
 backend haldir_tarpit
     # Forward true client IP via binary PROXY protocol v2
@@ -1002,8 +1142,16 @@ metadata:
       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
       # Strip client-supplied X-JA4 unless overwritten by a trusted proxy JA4 module.
       proxy_set_header X-JA4 "";
+      proxy_set_header X-Haldir-Decision "";
+      proxy_set_header X-Haldir-Action "";
+      # Upper bound on what a stopped or stuck Haldir can add to a request.
       proxy_connect_timeout 50ms;
-      proxy_read_timeout 50ms;
+      proxy_send_timeout 250ms;
+      proxy_read_timeout 250ms;
+      # Fail open: without these two lines a refused, closed or late check is a 500 for every
+      # visitor. Haldir never answers 5xx on purpose; its 403 (block and tarpit) still denies.
+      proxy_intercept_errors on;
+      error_page 500 502 503 504 = @haldir_no_answer;
     nginx.ingress.kubernetes.io/configuration-snippet: |
       auth_request_set $haldir_action $upstream_http_x_haldir_action;
       auth_request_set $haldir_link $upstream_http_link;
@@ -1011,10 +1159,16 @@ metadata:
       add_header Link $haldir_link always;
       add_header X-Request-Id $haldir_req_id always;
       proxy_set_header X-JA4 "";
+      proxy_set_header X-Haldir-Client-IP "";
+      proxy_set_header X-Haldir-Decision "";
+      proxy_set_header X-Haldir-Action "";
       proxy_buffering off;
       proxy_intercept_errors off;
       error_page 403 = @haldir_denied;
     nginx.ingress.kubernetes.io/server-snippet: |
+      location @haldir_no_answer {
+        return 204;
+      }
       location @haldir_denied {
         if ($haldir_action != "tarpit") {
           return 403 "Forbidden\n";
@@ -1026,6 +1180,8 @@ metadata:
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-JA4 "";
+        proxy_set_header X-Haldir-Decision "";
+        proxy_set_header X-Haldir-Action "";
         proxy_buffering off;
         proxy_pass http://haldir-tarpit.haldir.svc.cluster.local:8080;
       }

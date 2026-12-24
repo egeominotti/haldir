@@ -4,13 +4,14 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use arc_swap::ArcSwap;
-use haldir_core::{ActorKey, EnforcementCommand, canonical_ip};
+use haldir_core::{ActorKey, EnforcementCommand, OffenseLedger, canonical_ip};
 use ipnet::IpNet;
 
 use crate::{EnforceError, Enforcer};
 
 mod apply;
 mod nat;
+mod offenses;
 mod ops;
 mod types;
 
@@ -44,6 +45,7 @@ pub enum BanVerdict {
 pub struct BanTable {
     state: ArcSwap<BanSnapshot>,
     write_mu: Mutex<u64>,
+    offenses: Mutex<OffenseLedger>,
     max_entries: usize,
 }
 
@@ -71,6 +73,7 @@ impl BanTable {
         Self {
             state: ArcSwap::from_pointee(snapshot),
             write_mu: Mutex::new(0),
+            offenses: Mutex::new(OffenseLedger::new(max_entries)),
             max_entries: max_entries.max(1),
         }
     }

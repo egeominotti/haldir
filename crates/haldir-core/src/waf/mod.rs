@@ -2,6 +2,7 @@ mod anomaly;
 mod decode;
 #[cfg(kani)]
 pub mod kani_proofs;
+mod login_guard;
 mod multipart;
 mod response_dlp;
 mod script_probe;
@@ -18,6 +19,9 @@ use crate::policy::WafConfig;
 pub use anomaly::{
     AdaptiveRateGuard, MAX_RATE_TRACKED_IPS, detect_protocol_anomaly,
     is_clean_static_asset_request,
+};
+pub use login_guard::{
+    LoginAttemptGuard, LoginPathClass, MAX_LOGIN_TRACKED_IPS, classify_login_submission,
 };
 pub use response_dlp::{ResponseLeakFinding, ResponseLeakKind, inspect_response_leak};
 pub use script_probe::{
@@ -53,6 +57,7 @@ pub enum WafFindingKind {
     AdaptiveRateLimit,
     ScriptProbeFlood,
     NotFoundProbeFlood,
+    LoginBruteForce,
 }
 
 impl WafFindingKind {
@@ -69,7 +74,14 @@ impl WafFindingKind {
             Self::AdaptiveRateLimit => "adaptive_rate_limit",
             Self::ScriptProbeFlood => "script_probe_flood",
             Self::NotFoundProbeFlood => "not_found_probe_flood",
+            Self::LoginBruteForce => "login_brute_force",
         }
+    }
+
+    /// `true` for limits on how much a client sends. Many people behind one address can reach
+    /// them without any attack, so they never count as an offence and their bans never grow.
+    pub const fn is_volume_limit(self) -> bool {
+        matches!(self, Self::AdaptiveRateLimit | Self::LoginBruteForce)
     }
 }
 

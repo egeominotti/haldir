@@ -13,6 +13,7 @@ use haldir_core::{
 };
 use haldir_enforce::BanVerdict;
 
+use crate::audit_log::AuditRequest;
 use crate::context::{extract_all_credential_hashes, resolve_request_context, scan_headers_iter};
 use crate::discovery_bait::{DiscoverySurface, build_synthetic_discovery_response};
 use crate::http_guards::{
@@ -198,7 +199,7 @@ async fn handle_standalone_fallback(
     if let Some(canary_match) = state.canary_engine().scan_http_headers_and_uri_iter(
         canonical.as_str(), uri.query(), scan_headers_iter(&headers),
     ) {
-        evaluate_and_apply(&state, ctx.actor_key.clone(), Observation::CanaryTripped(canary_match.clone()), Some(canary_match));
+        evaluate_and_apply(&state, ctx.actor_key.clone(), Observation::CanaryTripped(canary_match.clone()), Some(canary_match), AuditRequest::new(&ctx, uri.path()));
     } else if let Some(resp) = maybe_handle_wp_users_decoy(&state, &ctx, method.as_str(), &uri, &headers) {
         return resp;
     } else if let Some(resp) = maybe_handle_exploit_trap(&state, &ctx, &uri, &headers) {
@@ -260,7 +261,8 @@ pub(crate) fn maybe_render_tarpitted_exploit_decoy(
     headers: &HeaderMap,
 ) -> Option<Response> {
     let policy = state.policy();
-    if !policy.http.exploit_traps || policy.is_allowlisted(ctx.client_ip) {
+    // `/.env` has its own standalone route: contained actors get the maze there, not a decoy.
+    if !policy.http.exploit_traps || policy.is_allowlisted(ctx.client_ip) || uri.path() == "/.env" {
         return None;
     }
     let raw_uri = uri.path_and_query().map_or_else(|| uri.path(), |pq| pq.as_str());

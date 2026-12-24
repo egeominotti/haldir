@@ -248,5 +248,17 @@
       "cargo test -p haldir-cli --test sentinel_sidecar_e2e --locked"
     ],
     "passes": true
+  },
+  {
+    "id": "production-survey-corrections-024",
+    "category": "production-hardening",
+    "description": "Defects surveyed on 7 production servers and replayed as E2E domain D19: fail-open proxy templates, slow login guard, per-address offence history (volume limits excluded), secret-file traps, audit path/method and coalesced logs, bounded Tetragon trips, one binary list per Tetragon selector position, retention that never ends an active ban, shared CLI config lookup.",
+    "verification": [
+      "./scripts/verify-all.sh",
+      "cargo test -p haldir-http --test repeat_offender_real --test login_brute_force_real --locked",
+      "cargo test -p haldir-cli --test tetragon_policy_startup --test config_lookup_real --locked",
+      "./scripts/e2e-proxmox.sh --local-source"
+    ],
+    "passes": false
   }
 ]

@@ -36,7 +36,7 @@ REQUESTED_RUNNER="${HALDIR_TLA_RUNNER:-auto}"
 if [[ $# -gt 0 ]]; then
     SPECS=("$@")
 else
-    SPECS=("HaldirSafety" "HaldirRouter" "HaldirSafetyTrace")
+    SPECS=("HaldirSafety" "HaldirRouter" "HaldirOffense" "HaldirSafetyTrace")
 fi
 
 # Note: Passing `-deadlock` *disables* deadlock checking.

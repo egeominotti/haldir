@@ -207,7 +207,7 @@ peer_tls_key_path = "/var/lib/haldir/peer-node.key"
 peer_tls_client_ca_path = "/var/lib/haldir/peer-ca.crt"
 
 [enforce]
-peer_urls = ["https://49.12.69.133:9092"]
+peer_urls = ["https://203.0.113.20:9092"]
 peer_secret_env = "HALDIR_PEER_SECRET"
 peer_ca_cert_path = "/var/lib/haldir/peer-ca.crt"
 peer_client_cert_path = "/var/lib/haldir/peer-node.crt"
@@ -241,7 +241,7 @@ peer_client_key_path = "/var/lib/haldir/peer-node.key"
         let ip: IpAddr = priv_ip.parse().expect("ip");
         assert!(is_private_or_mesh_peer_ip(ip), "expected private/mesh for {priv_ip}");
     }
-    for pub_ip in ["91.99.228.133", "49.12.69.133", "8.8.8.8", "1.1.1.1", "2001:db8::1", "::ffff:91.99.228.133"] {
+    for pub_ip in ["203.0.113.10", "203.0.113.20", "8.8.8.8", "1.1.1.1", "2001:db8::1", "::ffff:203.0.113.10"] {
         let ip: IpAddr = pub_ip.parse().expect("ip");
         assert!(!is_private_or_mesh_peer_ip(ip), "expected public (forbidden plain http) for {pub_ip}");
     }

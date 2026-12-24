@@ -1,14 +1,12 @@
 use std::fmt::Write as _;
-use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use haldir_core::HaldirConfig;
 use haldir_storage::SqliteStore;
 use serde::Serialize;
 
-use crate::doctor_cmd::resolve_config_candidate;
+use crate::config_lookup::load_located_config;
 use crate::error::CliError;
 use crate::ops_cmd::{list_bans_cmd, resolve_sqlite_path_for_config};
 use crate::top::client::http_get;
@@ -49,11 +47,7 @@ pub struct ReloadCmdOutput {
 
 /// Queries live daemon health/metrics and SQLite WAL counts for a concise one-shot status view.
 pub async fn run_status(explicit_config: Option<&Path>) -> Result<StatusOutput, CliError> {
-    let cfg_path = resolve_config_candidate(explicit_config).ok_or_else(|| {
-        CliError::Config("no haldir.toml found (pass --config <path>)".to_owned())
-    })?;
-    let raw = fs::read_to_string(&cfg_path).map_err(|err| CliError::io(&cfg_path, err))?;
-    let cfg = HaldirConfig::from_toml(&raw).map_err(|err| CliError::Config(err.to_string()))?;
+    let (cfg_path, cfg) = load_located_config(explicit_config)?;
 
     let admin_base = format!("http://{}", normalize_connect_host(&cfg.http.admin_listen_addr));
     let health = http_get(&format!("{admin_base}/healthz"), "application/json", &[], PROBE_TIMEOUT).await;
@@ -119,11 +113,7 @@ pub async fn run_reload_cmd(
     explicit_config: Option<&Path>,
     explicit_pid: Option<u32>,
 ) -> Result<ReloadCmdOutput, CliError> {
-    let cfg_path = resolve_config_candidate(explicit_config).ok_or_else(|| {
-        CliError::Config("no haldir.toml found (pass --config <path>)".to_owned())
-    })?;
-    let raw = fs::read_to_string(&cfg_path).map_err(|err| CliError::io(&cfg_path, err))?;
-    let cfg = HaldirConfig::from_toml(&raw).map_err(|err| CliError::Config(err.to_string()))?;
+    let (cfg_path, cfg) = load_located_config(explicit_config)?;
 
     let (method, pid) = send_sighup_to_daemon(explicit_pid)?;
     tokio::time::sleep(Duration::from_millis(150)).await;

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Haldir Reproducible 18-Domain End-to-End & Functional Matrix Framework (Proxmox KVM)
+# Haldir Reproducible 19-Domain End-to-End & Functional Matrix Framework (Proxmox KVM)
 #
 # Provisions a clean ephemeral Debian 13 KVM VM (--cpu host --balloon 0), installs Haldir +
 # haldir-sentinel + haldir-sentinel-train + XDP eBPF ELF + Cilium Tetragon v1.8.0 (from a
 # release tag or `--local-source`), and executes real zero-mock end-to-end, adversarial,
-# protocol, ML sidecar, cognitive tarpit, kernel, PQ-mesh, and chaos tests across ALL 18
-# Haldir functional domains (D01..D18).
+# protocol, ML sidecar, cognitive tarpit, kernel, PQ-mesh, and chaos tests across ALL 19
+# Haldir functional domains (D01..D19).
 #
 # Produces machine-readable `report.json` and human-readable `report.md` under `tmp/e2e/<label>/`
 # and ALWAYS destroys the ephemeral VM (`qm stop && qm destroy --purge`) unless `--keep-vm` is set.
@@ -37,7 +37,7 @@ Options:
   --version <tag|latest>   Haldir GitHub release tag to test (default: latest)
   --local-source           Build haldir, haldir-sentinel, haldir-sentinel-train & haldir-ebpf.o
                            directly from the local workspace (works on private repos & branches)
-  --domains <csv|all>      Comma-separated domains D01..D18 or 'all' (default: all)
+  --domains <csv|all>      Comma-separated domains D01..D19 or 'all' (default: all)
   --label <name>           Output folder under tmp/e2e/<name>
   --vmid <id>              Proxmox VMID (default: 907)
   --ip <ipv4>              Static IP on vmbr0 (default: 192.168.8.207)
@@ -137,7 +137,7 @@ if [ "$LOCAL_SOURCE" = "1" ]; then
     "scp -q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null /tmp/haldir-e2e-src.tar.gz root@${VM_IP}:/tmp/haldir-e2e-src.tar.gz && rm -f /tmp/haldir-e2e-src.tar.gz"
 fi
 
-echo "[haldir-e2e] Bootstrapping tools & executing 18-domain E2E functional matrix (local=${LOCAL_SOURCE}, version=${VERSION}, domains=${DOMAINS})..."
+echo "[haldir-e2e] Bootstrapping tools & executing 19-domain E2E functional matrix (local=${LOCAL_SOURCE}, version=${VERSION}, domains=${DOMAINS})..."
 set +e
 ssh -o BatchMode=yes -o ConnectTimeout=10 "$PROXMOX_HOST" \
   "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@${VM_IP} bash -s -- '${VERSION}' '${DOMAINS}' '${REPO}' '${LOCAL_SOURCE}'" <<'GUEST_EOF'
@@ -147,6 +147,12 @@ export DEBIAN_FRONTEND=noninteractive
 
 echo "[guest] Kernel: $(uname -a)"
 echo "[guest] LSMs:   $(cat /sys/kernel/security/lsm)"
+
+# On first boot cloud-init runs its own apt-get. DPkg::Lock::Timeout does not cover the lock on
+# /var/lib/apt/lists, so `apt-get update` below would fail at once instead of waiting.
+if command -v cloud-init >/dev/null 2>&1; then
+  timeout 300 cloud-init status --wait >/dev/null 2>&1 || true
+fi
 
 # Ensure openssl, curl, iproute2, openssh-client, zstd are present
 MISSING=""

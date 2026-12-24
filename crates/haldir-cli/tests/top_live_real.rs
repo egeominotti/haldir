@@ -226,6 +226,7 @@ upstream_url = "http://{upstream}"
 [waf]
 enabled = true
 mode = "tarpit"
+login_attempt_limit = 2
 [ssh]
 enabled = false
 [storage]
@@ -278,4 +279,18 @@ ebpf_enabled = false
     let metrics = client.get(format!("http://{admin}/metrics")).send().await.expect("metrics").text().await.expect("text");
     let m = haldir_cli::top::parse_prometheus_metrics(&metrics);
     assert_eq!((m.check_allow, m.check_tarpit, m.check_block), (5, 2, 0), "{metrics}");
+
+    // An observe-only login path is reported once at the crossing and never blocked.
+    for _ in 0..5 {
+        let resp = client
+            .post(format!("http://{data}/xmlrpc.php"))
+            .header("X-Forwarded-For", "192.0.2.44")
+            .send()
+            .await
+            .expect("proxied");
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    let metrics = client.get(format!("http://{admin}/metrics")).send().await.expect("metrics").text().await.expect("text");
+    let m = haldir_cli::top::parse_prometheus_metrics(&metrics);
+    assert_eq!((m.waf_login, m.check_allow, m.check_tarpit), (1, 10, 2), "{metrics}");
 }

@@ -5,6 +5,44 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Corrects defects found by surveying seven production servers and by replaying them on a Proxmox KVM VM.
+
+### Upgrade notes
+
+- **Proxy configuration is not updated by upgrading Haldir.** Copy the new fail-open part of your proxy's template from `deploy/proxies/`; until then a stopped Haldir still takes the site down (Caddy `502`, nginx and Traefik `500`, Apache `503`).
+- **Installed Tetragon policies are not updated either.** Generate them again with `haldir tetragon emit-rce-policy`; `haldir doctor` lists the outdated ones.
+- **More is contained by default** where `[waf] enabled = true` or `exploit_traps = true`: more than 150 sign-in `POST`s per client in 24 hours, requests for secret files, and longer bans for repeat offenders. Put large shared offices and scripts that sign in often in `allowlist_cidrs`, or raise `waf.login_attempt_limit`.
+- **Metrics and logs:** hits on `.git`, `.env.*`, `*.sql` and similar move from `kind="webshell_probe"` to `kind="secret_file_probe"`. In `detect` mode add up `waf_count` instead of counting `waf_detection` lines.
+- **Rollback:** the database moves to schema 4. `v0.3.6` runs on it, but its `haldir top` refuses to open it. `v0.3.6` also rejects config keys it does not know, so remove the new ones first; `haldir init` writes them as comments.
+
+### Added
+
+- **Slow login guard** (`waf.login_attempt_limit`, default `150` per client in 24 hours; `login_paths`, `login_extra_paths`, `login_observe_paths`): brute force far below the per-minute limit. `/xmlrpc.php` is only reported by default. Attacks spread over many addresses are not caught.
+- **Offence history per address** (`classifier.offense_decay_secs`, default 24 hours): WAF findings now lengthen the next ban as exploit traps did, also with a new `User-Agent` under `nat_safe_inline_blocking` and after a restart. An unban clears it. Volume limits (`adaptive_rate_limit`, `login_brute_force`) keep the base length. New model `formal/tla/HaldirOffense.tla`.
+- **Secret-file traps** (`secret_file_probe`): `/.env` at any depth, `.npmrc`, SFTP and deployment settings, VCS and credential directories, whole-site backups.
+- `method` and a sanitized `path` in `security_audit` and `waf_detection` events.
+- `storage.max_event_rows` (off by default) caps `audit_events` and `canary_trips`.
+- `haldir doctor` warns about one-way peer meshes and outdated Tetragon policies.
+
+### Changed
+
+- **Proxy templates fail open** when Haldir is stopped, hangs or answers `5xx` (Caddy, nginx, Envoy, HAProxy, Kubernetes). Apache does so only when Haldir is stopped, not when it hangs. Traefik `forwardAuth` cannot; its template has an alternative.
+- Operator commands without `--config` use `./haldir.toml`, then `/etc/haldir/haldir.toml`.
+- Repeated `detect`-mode findings of one client are logged as summaries, and repeated Tetragon trips are stored as one row plus summaries.
+
+### Fixed
+
+- **Generated Tetragon policies could apply a rule to the wrong programs.** With Tetragon v1.8.0, the hooks of one policy share their binary lists by selector position. From the layout of the files, `v0.3.6` is affected when it covers a shared Python next to dedicated servers (not tested on a kernel). Every position now has one list in the whole file.
+- Enforcing policies no longer kill a `php-fpm` master that lacks `CAP_SYS_PTRACE`, Python servers starting their own workers, or shells that `npm start` needs.
+- Retention deleted bans that were still in force once they were older than `storage.retention_days`.
+- The Tetragon JSON log was read again from the start after every restart.
+- A `haldir unban` gives the address its sign-in allowance back.
+- Query strings of upstream URLs and of external WAF alerts no longer reach the logs.
+- The HAProxy template did not start, because it referenced a Lua action that was never shipped. The Apache template sent `(null)` as the client address over plain HTTP.
+- `scripts/e2e-proxmox.sh` waits for cloud-init before using `apt`. New domain `D19` replays the production findings.
+
 ## [0.3.6] - 2026-12-22
 
 ### Changed

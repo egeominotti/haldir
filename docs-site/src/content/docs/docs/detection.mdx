@@ -1,6 +1,6 @@
 ---
 title: Detection & Mazes
-description: 'How Haldir tells AI agents from people: zero-fingerprint RFC 8288 Link & polymorphic HTML/JSON-LD bait, SourceMap/OpenAPI/GraphQL/internal API decoys, stateful MCP, 10-class SIMD exploit traps, opt-in Zero-Rule WAF, zero-LLM auto-camouflage mazes, and the Cognitive Goal-Sink tarpit (http.tarpit_sink).'
+description: 'How Haldir tells AI agents from people: zero-fingerprint RFC 8288 Link & polymorphic HTML/JSON-LD bait, SourceMap/OpenAPI/GraphQL/internal API decoys, stateful MCP, 11-class SIMD exploit traps, opt-in Zero-Rule WAF, zero-LLM auto-camouflage mazes, and the Cognitive Goal-Sink tarpit (http.tarpit_sink).'
 head:
   - tag: title
     content: 'How Haldir detects AI agents: hidden bait and mazes'
@@ -106,7 +106,7 @@ Haldir extends canary detection beyond HTML into SourceMaps, OpenAPI/GraphQL int
 | Fake Internal APIs | `/admin/api/users`, `/internal/config` | Passive-sanitized JSON decoys on `:8080` and inline upstream `404` fallback; embeds live `AKIA`, `ApiKey`, `BearerToken`, and `Route` canaries (`haldir_internal_api_decoys_total`) feeding multi-layer kill-chain correlation |
 | VLM Optical-Illusion SVG | `GET`/`POST /_internal/verify` | Inline `<svg>` (`muller_lyer`, `ebbinghaus`, `counting_grid`) with modified ground truth; textbook-bias answers trip `ActorClass::AiAgent` tarpit |
 | Strict PQ-SSH & Ubuntu VFS | `ssh.listen_addr` (`:2222`), `ssh.accepted_credentials`, `ssh.allow_any_publickey = false` | `russh` preferring `mlkem768x25519-sha256` & `sntrup761x25519-sha512`; strict constant-time 2-cred OpenSSH-faithful auth rejecting unknown pubkeys by default; seeded Ubuntu 24.04.1 LTS VFS (`sudo`, `ss`, `netstat`, `ip`, `hostname`, `/etc/hosts`, `~/.ssh/config`, `database.yml`) with `64 KiB` capped pipelines and passive lateral-movement auditing (`ssh`/`psql`/`redis-cli`/`mysql`) |
-| 10-Class SIMD Exploit Traps | `http.exploit_traps = true` | Single-pass `aho-corasick` AVX2/NEON `Teddy` prefilter (`51` patterns, `0` heap allocs via stack `[u8; 512]` normalization), 3-pass percent-decoding (`8192`-byte window) across SSRF, Log4Shell JNDI, Shellshock, PHP wrappers/webshells, SQLi (`SLEEP`/`wp_users`), RCE, Path Traversal/LFI, SSTI, XXE, Spring Actuator, Laravel Ignition, ASP.NET, and Rails; replies with live `AKIA` + bearer canaries |
+| 11-Class SIMD Exploit Traps | `http.exploit_traps = true` | Single-pass `aho-corasick` AVX2/NEON `Teddy` prefilter (`51` patterns, `0` heap allocs via stack `[u8; 512]` normalization), 3-pass percent-decoding (`8192`-byte window) across SSRF, Log4Shell JNDI, Shellshock, PHP wrappers/webshells, SQLi (`SLEEP`/`wp_users`), RCE, Path Traversal/LFI, SSTI, XXE, Spring Actuator, Laravel Ignition, ASP.NET, Rails, and secret/credential/backup files at any depth; replies with live `AKIA` + bearer canaries |
 | Opt-In Zero-Rule WAF | `[waf]` (`enabled = false` default) | Zero-regex grammatical SQLi, XSS, and Shell lexers, protocol anomaly checks, bounded `8 KiB`–`64 KiB` streaming POST inspection, and `AdaptiveRateGuard` (`8192` IPs); see [Zero-Rule WAF](../zero-rule-waf/) |
 
 <span id="passive-boundary" style={{ display: 'block', scrollMarginTop: '5rem' }} />

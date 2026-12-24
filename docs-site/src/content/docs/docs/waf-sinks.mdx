@@ -1,6 +1,6 @@
 ---
 title: WAF Bridge & Sinks
-description: Turn Coraza, ModSecurity and Cloudflare WAF alerts into tarpits or drops, pair with Haldir's built-in opt-in Zero-Rule WAF and 10-class SIMD exploit traps, enforce with Linux XDP/Tetragon/sinks, and stream flat NDJSON SIEM logs.
+description: Turn Coraza, ModSecurity and Cloudflare WAF alerts into tarpits or drops, pair with Haldir's built-in opt-in Zero-Rule WAF and 11-class SIMD exploit traps, enforce with Linux XDP/Tetragon/sinks, and stream flat NDJSON SIEM logs.
 head:
   - tag: title
     content: 'Haldir WAF bridge, exploit traps, XDP and ban sinks'
@@ -108,7 +108,14 @@ Runs a single-pass `aho-corasick` AVX2/NEON `Teddy` SIMD prefilter (`51` pattern
 | `path_traversal_lfi` | `../etc/passwd`, `/etc/passwd`, `/etc/shadow`, `/proc/self/environ`, `..\windows\win.ini`, `../wp-config.php` | `text/plain` staging configuration file |
 | `ssti_template` | `{{7*7}}`, `${7*7}`, `#{7*7}`, `{{''.__class__`, `{{config.items()}}`, `freemarker.template.utility.Execute` | `text/plain` staging environment variables |
 | `xxe_entity` | `<!ENTITY`, `SYSTEM "file://` | `text/plain` staging environment variables |
-| `webshell_probe` | Known webshell, secret, and WP/framework recon paths: `/alfa.php`, `/.git/config`, `/.aws/credentials`, `/.env.old`, `/.env.backup`, `/wp-content/debug.log`, `/wp-content/uploads/wc-logs/*`, `/wp-includes/wlwmanifest.xml`, Spring Actuator (`/actuator/env`, `logfile`, `heapdump`, `jolokia`), Laravel Ignition (`/_ignition/execute-solution`, `laravel.log`, `phpunit`), ASP.NET (`/elmah.axd`, `/web.config`), Rails (`/rails/info/properties`), `/secrets.yaml`, `/config.yaml`, `/config.yml`, `/config.toml` | Format-faithful passive artifact decoy matching the requested extension/path (`text/plain`, YAML, TOML, JSON, XML) |
+| `webshell_probe` | Known webshell and WP/framework recon paths: `/alfa.php`, `*.php.bak`, `/wp-content/debug.log`, `/wp-content/uploads/wc-logs/*`, `/wp-includes/wlwmanifest.xml`, Spring Actuator (`/actuator/env`, `logfile`, `heapdump`, `jolokia`), Laravel Ignition (`/_ignition/execute-solution`, `laravel.log`, `phpunit`), ASP.NET (`/elmah.axd`), Rails (`/rails/info/properties`) | Format-faithful passive artifact decoy matching the requested extension/path (`text/plain`, JSON) |
+| `secret_file_probe` | Secret, credential, VCS, and backup files. At any depth: `.env` and its variants (`.env.aws`, `.env.production`, `.env~`), anything in `.git`, `.svn`, `.hg`, `.aws`, `.ssh`, `.kube`, `.docker`; `.npmrc`, `.htpasswd`, `.pgpass`, shell histories, `id_rsa`; editor and deployment credentials (`sftp-config.json`, `.vscode/sftp.json`, `.ftpconfig`, `.ftpquota`, `.idea/deployment.xml`); `*.sql` dumps, `wp-config.php.*` backups, `web.config`, `secrets.yaml`, `config.{yaml,yml,toml}`. At the web root only: archives named entirely as a backup (`/backup.zip`, `/db_backup-2026-01-15.tgz`, `/public_html.zip`) | Format-faithful passive artifact decoy matching the requested extension/path (`text/plain`, YAML, TOML, XML) |
+
+Files that a site might publish on purpose are never trapped on one request: `.env.example`, `.gitignore`, `.htaccess`, `.DS_Store`, `*.bak`, other files in `.vscode/` and `.idea/`, `/www.zip`, and backup archives outside the web root. With `[waf]` enabled they count toward [`waf.script_probe_threshold`](../zero-rule-waf/). Downloads such as `/downloads/backup-guide.zip`, everything ordinary under `/.well-known/`, and files shown by a code forge (`/owner/repo/blob/main/.env`) or synced through Nextcloud (`/remote.php/...`) are ignored.
+
+<Aside type="caution" title="New metric label for secret files">
+  Up to v0.3.6, `/.git/config`, `/.env.production`, `*.sql`, and similar probes were reported as `webshell_probe`. They now use `secret_file_probe` in `haldir_exploit_traps_total{kind}` and in the audit reason (`exploit_trap:secret_file_probe`). Totals such as `sum(haldir_exploit_traps_total)` and the bundled alert rules are unaffected, and stored `webshell_probe` events stay readable. If a query of yours selects `kind="webshell_probe"`, change it to `kind=~"webshell_probe|secret_file_probe"` to keep the same coverage.
+</Aside>
 
 <Aside type="note" title="v0.3.5 Stack-Agnostic Artifact Decoys, Anti-Oracle Routing & IPv6 /128 Lock">
   - **Format-faithful passive artifacts (`decoy_artifacts.rs`):** Runtime logs (`*.log`, `/actuator/logfile`, `wc-logs`) emit timestamped stack/worker traces; `/.git/config` emits INI config with **zero outbound URLs**; `/.aws/credentials`, `*.yaml`/`*.yml`/`*.toml`, `/actuator/env`, `/rails/info/properties`, and `/web.config` match their native formats; and `readme.txt`/`changelog.txt` emit modernized 2025–2026 metadata without `Build-Ref:` when routed through a trap (removed from global exploit traps to eliminate Automattic/Jetpack false positives). Every decoy flows through `PassiveOnlySanitizer::sanitize`.
@@ -130,7 +137,7 @@ Drop confirmed scanners in Linux kernel XDP and isolate Kubernetes pods via Cili
 | --- | --- | --- |
 | Linux XDP (`aya-ebpf`) | 1-click integrated multi-NIC XDP loader (`ebpf_program_path` + `ebpf_interfaces` / `ebpf_interface`, `DRV_MODE` with automatic `SKB_MODE` fallback; Linux 6.12 verifier-clean `haldir-ebpf.o` bundled in GitHub Releases + `SHA256SUMS` + Sigstore) pinning BTF maps at `/sys/fs/bpf/haldir` (`ALLOWLIST_V4`/`ALLOWLIST_V6` `LpmTrie`, exact `BLOCKLIST_V4`/`V6` `LruHashMap`, CIDR `BLOCKLIST_CIDR_V4`/`V6` `LpmTrie` supporting both `DropCidr` `XDP_DROP` and `TarpitCidr` `PASS_TO_TARPIT`, `PerCpuArray<XdpStats, 1>` packet telemetry exported as `haldir_xdp_packets_total`, 2-tag QinQ VLAN) | Kernel `LpmTrie` allowlists beat exact and CIDR blocklists (`allowlist > exact PASS_TO_TARPIT > CIDR`), proven by 2 Kani harnesses and reconciled on startup & `SIGHUP` |
 | OS Firewall | `enforce.firewall_backend = "nftables" \| "pf"` with `firewall_dry_run` supporting both `DropIp` and `DropCidr` prefix bans (`TarpitIp`/`TarpitCidr` are never L3-dropped) | Allowlist CIDRs never dropped and hot-updated on `SIGHUP` |
-| Cilium Tetragon | `haldir-tetragon` streams `unix:///var/run/tetragon/tetragon.sock` (or TCP) gRPC, tails JSONL (`json_log_path`), and ingests `process_lsm` & `kprobe` events; pair with `haldir canary plant`, `deploy/tetragon/haldir-kernel-deception.yaml`, and `haldir tetragon emit-rce-policy --auto-detect` (`detect` or `enforce` `SIGKILL` against 0-day RCE/fileless `execve`/`execveat`/OpenJDK `jspawnhelper`/privesc) | Matches `canary_path_prefixes`, `sigkill_policies`, and `detect_policies` with `(binary, pid, uid)` context, emits `IsolateWorkload`/`DropIp` (or forensic audit in `detect`), and feeds [Multi-Layer Kill-Chain Correlation](../parallel-deception/#parallel-deception) |
+| Cilium Tetragon | `haldir-tetragon` streams `unix:///var/run/tetragon/tetragon.sock` (or TCP) gRPC, tails JSONL (`json_log_path`), and ingests `process_lsm` & `kprobe` events; pair with `haldir canary plant`, `deploy/tetragon/haldir-kernel-deception.yaml`, and `haldir tetragon emit-rce-policy --auto-detect` (`detect` or `enforce` `SIGKILL` against 0-day RCE/fileless `execve`/`execveat`/OpenJDK `jspawnhelper`/privesc) | Matches `canary_path_prefixes`, `sigkill_policies`, and `detect_policies` with `(rule, hook, binary, pid, uid, target)` context, stores repeats of the same trip as one row plus counted summaries, emits `IsolateWorkload`/`DropIp` (or forensic audit in `detect`), and feeds [Multi-Layer Kill-Chain Correlation](../parallel-deception/#parallel-deception) |
 
 ```toml title="haldir.toml"
 [enforce]
@@ -186,12 +193,12 @@ Build an **enterprise autonomous, self-healing Post-Quantum mesh** propagating c
 ```bash title="2-Command Offline-CA Post-Quantum Mesh Enrollment & Day-2 Fleet Ops"
 # 1. On operator workstation: bootstrap CA + pack per-node bundle (excludes peer-ca.key!)
 haldir peer init-tls --out-dir ./mesh-pki \
-  --node web-eu=91.99.228.133 \
-  --node web-us=49.12.69.133
+  --node web-eu=203.0.113.10 \
+  --node web-us=203.0.113.20
 
 haldir peer pack --pki-dir ./mesh-pki --node web-eu \
-  --peer-url https://49.12.69.133:9092/_haldir/ingest/peer-sync \
-  --peer-cidr 49.12.69.133/32 \
+  --peer-url https://203.0.113.20:9092/_haldir/ingest/peer-sync \
+  --peer-cidr 203.0.113.20/32 \
   --peer-mldsa-pk web-us=./web-us-mldsa65.pk \
   --output ./web-eu.bundle.json
 
@@ -213,7 +220,7 @@ haldir report --fleet --config /etc/haldir/haldir.toml               # cross-ser
 [http]
 # Isolated peer-only listener: serves ONLY /_haldir/ingest/peer-{sync,unban,snapshot,health,audit} + /healthz (404 on /metrics & /_haldir/admin/*)
 peer_listen_addr = "0.0.0.0:9092"
-peer_allowed_cidrs = ["49.12.69.133/32"]                # pre-TLS TCP gate: drops unknown IPs before TLS handshake (hot-reloaded on SIGHUP)
+peer_allowed_cidrs = ["203.0.113.20/32"]                # pre-TLS TCP gate: drops unknown IPs before TLS handshake (hot-reloaded on SIGHUP)
 peer_tls_cert_path = "/var/lib/haldir/peer-node.crt"
 peer_tls_key_path = "/var/lib/haldir/peer-node.key"
 peer_tls_client_ca_path = "/var/lib/haldir/peer-ca.crt" # mandatory mTLS: rejects unknown peers during TLS 1.3 handshake
@@ -222,7 +229,7 @@ peer_tls_revoked_serials = []                           # instant PQ-TLS 1.3 han
 peer_revoked_node_ids = []                              # instant application-layer node_id revocation (403 Forbidden, SIGHUP hot-reloaded)
 
 [enforce]
-peer_urls = ["https://49.12.69.133:9092"]
+peer_urls = ["https://203.0.113.20:9092"]
 peer_secret_env = "HALDIR_PEER_SECRET"                  # auto-loads <data_dir>/haldir-peer.key (mode 0600) or HALDIR_PEER_SECRET_FILE
 peer_ca_cert_path = "/var/lib/haldir/peer-ca.crt"       # pins verification exclusively to your Mesh CA
 peer_client_cert_path = "/var/lib/haldir/peer-node.crt"
@@ -257,7 +264,9 @@ outbox_max_backoff_ms = 60000
 
 `haldir` emits flat top-level NDJSON (`flatten_event`, zero Rust `Debug` dumps) directly to stdout and `audit.jsonl`, with zero ASCII banner corruption in `json` or non-TTY mode so Vector, Fluent Bit, Filebeat, Promtail, and `journald` parse every line cleanly.
 
-- **Queryable top-level fields:** `event_kind`, `client_ip`, `session_fp`, `actor_class`, `containment`, `action_kind`, `decision`, `reason`.
+- **Queryable top-level fields:** `event_kind`, `client_ip`, `session_fp`, `method`, `path`, `actor_class`, `containment`, `action_kind`, `decision`, `reason`.
+- **Request behind an event:** `security_audit` and `waf_detection` events name the `method` and `path` of the request (events without a request of their own, such as Sentinel verdicts, leave them out; WAF bridge alerts carry only the reported `path`). The path never has a query string or fragment, is at most 256 bytes (`...` marks a cut), and has no control characters. Segments that look like a token, an e-mail address or a long number are written as `[redacted]`. This is a heuristic: short codes and plain names in a path stay readable, so protect the file like any access log.
+- **Repeated WAF detections:** in `detect` / `shadow_mode` the first `waf_detection` per client, kind and mode is written at once. Repeats are written as summaries with `waf_coalesced = true` every 5 minutes, after 60 seconds of silence, and at shutdown. A detection that contains a client is always written on its own. **To count detections, add up `waf_count`** instead of counting lines; lines from v0.3.6 and older have no `waf_count` and stand for one. `waf_mixed_paths` / `waf_mixed_fingerprints` mark a summary that covers more paths or fingerprints than the latest one it names. `haldir_waf_detections_total` still counts every detection.
 - **Built-in `0600` rotation:** `audit.jsonl` rotates automatically by size under `[observability]` without external `logrotate`.
 
 ```toml title="haldir.toml"

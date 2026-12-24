@@ -7,6 +7,7 @@ use ipnet::{IpNet, Ipv4Net};
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::codec::{i64_to_u64, read_fixed_blob, read_json_col, u64_to_i64};
+use super::ops_offenses::op_forget_offenses;
 use super::{DeadLetterRow, StorageError};
 
 pub(super) fn op_list_active_enforcements(
@@ -120,6 +121,7 @@ pub(super) fn op_unban_ip(conn: &mut Connection, ip: IpAddr) -> Result<usize, St
         }
     }
 
+    op_forget_offenses(&tx, IpNet::from(canon))?;
     tx.commit()?;
     Ok(removed)
 }
@@ -229,6 +231,7 @@ pub(super) fn op_unban_cidr(conn: &mut Connection, cidr: IpNet) -> Result<usize,
             removed += del_stmt.execute([id])?;
         }
     }
+    op_forget_offenses(&tx, target)?;
     tx.commit()?;
     Ok(removed)
 }

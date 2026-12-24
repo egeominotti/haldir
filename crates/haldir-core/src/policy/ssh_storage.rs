@@ -95,6 +95,8 @@ pub struct StorageConfig {
     pub busy_timeout_ms: u64,
     pub retention_days: u32,
     pub prune_interval_secs: u64,
+    /// Newest rows kept in each of `audit_events` and `canary_trips`, whatever their age (0 = no cap).
+    pub max_event_rows: u64,
 }
 
 impl Default for StorageConfig {
@@ -104,6 +106,7 @@ impl Default for StorageConfig {
             busy_timeout_ms: 5000,
             retention_days: 30,
             prune_interval_secs: 3600,
+            max_event_rows: 0,
         }
     }
 }
@@ -132,6 +135,12 @@ impl StorageConfig {
             return Err(ConfigError::InvalidValue {
                 field: "storage.prune_interval_secs",
                 reason: "must be > 0",
+            });
+        }
+        if self.max_event_rows != 0 && self.max_event_rows < 1_000 {
+            return Err(ConfigError::InvalidValue {
+                field: "storage.max_event_rows",
+                reason: "must be 0 (no cap) or >= 1000",
             });
         }
         Ok(())

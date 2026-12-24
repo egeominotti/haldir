@@ -64,10 +64,10 @@ pub enum PeerAction {
         /// Listener address for `[http] peer_listen_addr` (e.g. `0.0.0.0:9092`).
         #[arg(long, default_value = "0.0.0.0:9092")]
         listen_addr: String,
-        /// Remote peer sync endpoint URL (repeatable, e.g. `https://49.12.69.133:9092/_haldir/ingest/peer-sync`).
+        /// Remote peer sync endpoint URL (repeatable, e.g. `https://203.0.113.20:9092/_haldir/ingest/peer-sync`).
         #[arg(long = "peer-url", required = true)]
         peer_urls: Vec<String>,
-        /// Allowed peer source CIDR for pre-TLS gating and stealth nftables (repeatable, e.g. `49.12.69.133/32`).
+        /// Allowed peer source CIDR for pre-TLS gating and stealth nftables (repeatable, e.g. `203.0.113.20/32`).
         #[arg(long = "peer-cidr")]
         peer_allowed_cidrs: Vec<String>,
         /// Remote peer ML-DSA-65 public key `<name>=<path>` (repeatable).

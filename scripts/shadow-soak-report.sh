@@ -52,6 +52,23 @@ def normalize_path(raw: str) -> str:
     return path
 
 
+# These kinds are raised by requests to many different paths, so mixed paths are expected.
+PATH_SCAN_KINDS = {"script_probe_flood", "not_found_probe_flood"}
+
+
+def detection_count(rec: dict) -> int:
+    """Detections one log line stands for. Lines written before `waf_count` existed mean one."""
+    count = rec.get("waf_count")
+    if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+        return count
+    return 1
+
+
+def is_literal_path(path: str) -> bool:
+    """False for a path the log redacted or cut: it must not become an exclude_paths entry."""
+    return "[redacted]" not in path and not path.endswith("...")
+
+
 def is_known_probe_path(path: str) -> bool:
     lower = path.lower()
     if lower in KNOWN_PROBE_EXACT:
@@ -109,6 +126,8 @@ def analyze_stream(lines, burst_threshold: int, top_n: int) -> dict:
     waf_path_counts = Counter()
     waf_path_kinds = defaultdict(set)
     waf_path_ips = defaultdict(set)
+    unattributed_path_hits = 0
+    unattributed_review_hits = 0
 
     internal_api_decoy_total = 0
     internal_api_routes = Counter()
@@ -150,17 +169,26 @@ def analyze_stream(lines, burst_threshold: int, top_n: int) -> dict:
 
         event = rec.get("event")
         if event == "waf_detection":
-            waf_total += 1
+            count = detection_count(rec)
+            waf_total += count
             kind = str(rec.get("waf_kind") or "unknown")
             fp = str(rec.get("waf_fingerprint") or "unknown")
             mode = str(rec.get("waf_mode") or "unknown")
             path = normalize_path(str(rec.get("path") or "/"))
             client_ip = rec.get("client_ip")
 
-            waf_by_kind[kind] += 1
-            waf_by_fingerprint[fp] += 1
-            waf_by_mode[mode] += 1
-            waf_path_counts[path] += 1
+            waf_by_kind[kind] += count
+            waf_by_mode[mode] += count
+            # A mixed summary names only the latest path or fingerprint: that one got at least one.
+            fp_hits = 1 if rec.get("waf_mixed_fingerprints") is True else count
+            waf_by_fingerprint[fp] += fp_hits
+            if count > fp_hits:
+                waf_by_fingerprint["(mixed)"] += count - fp_hits
+            path_hits = 1 if rec.get("waf_mixed_paths") is True else count
+            waf_path_counts[path] += path_hits
+            unattributed_path_hits += count - path_hits
+            if kind not in PATH_SCAN_KINDS:
+                unattributed_review_hits += count - path_hits
             waf_path_kinds[path].add(kind)
             if isinstance(client_ip, str) and client_ip:
                 waf_path_ips[path].add(client_ip)
@@ -233,6 +261,11 @@ def analyze_stream(lines, burst_threshold: int, top_n: int) -> dict:
             f"Detected repeated waf_detection burst(s) (>= {threshold} hits) on benign candidate "
             f"path(s): {paths_preview}"
         )
+    if unattributed_review_hits >= threshold:
+        reasons.append(
+            f"{unattributed_review_hits} repeated waf_detection hit(s) were spread over several "
+            "paths of the same client; check that client before promoting."
+        )
 
     verdict = "GO" if not reasons else "REVIEW"
 
@@ -263,6 +296,7 @@ def analyze_stream(lines, burst_threshold: int, top_n: int) -> dict:
             ),
             "by_mode": dict(sorted(waf_by_mode.items(), key=lambda kv: (-kv[1], kv[0]))),
             "top_paths": top_paths,
+            "unattributed_path_hits": unattributed_path_hits,
         },
         "deception_breakdown": {
             "internal_api_decoy_routes": dict(
@@ -347,6 +381,12 @@ def render_markdown(report: dict) -> str:
                 f"`{kinds_str}` | {probe_str} |"
             )
         lines.append("")
+        if waf["unattributed_path_hits"]:
+            lines.append(
+                f"- {waf['unattributed_path_hits']} more hit(s) come from summaries that cover "
+                "several paths of one client."
+            )
+            lines.append("")
 
     lines.append("## Promotion Decision")
     lines.append("")
@@ -364,7 +404,9 @@ def render_markdown(report: dict) -> str:
         for reason in report["reasons"]:
             lines.append(f"  - {reason}")
         if report["candidate_exclude_paths"]:
-            candidates = [c["path"] for c in report["candidate_exclude_paths"]]
+            candidates = [
+                c["path"] for c in report["candidate_exclude_paths"] if is_literal_path(c["path"])
+            ]
             toml_list = ", ".join(json.dumps(p) for p in candidates)
             lines.append("")
             lines.append("### Candidate `exclude_paths` to Inspect")
@@ -375,11 +417,12 @@ def render_markdown(report: dict) -> str:
                     f"- `{c['path']}` — {c['count']} hits across {c['distinct_ips']} IP(s) "
                     f"(`{kinds_str}`)"
                 )
-            lines.append("")
-            lines.append("```toml")
-            lines.append("[waf]")
-            lines.append(f"exclude_paths = [{toml_list}]")
-            lines.append("```")
+            if candidates:
+                lines.append("")
+                lines.append("```toml")
+                lines.append("[waf]")
+                lines.append(f"exclude_paths = [{toml_list}]")
+                lines.append("```")
         if report["sample_errors"]:
             lines.append("")
             lines.append("### Sample `ERROR` Events")

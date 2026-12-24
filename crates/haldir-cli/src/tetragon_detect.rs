@@ -2,6 +2,11 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod node;
+
+pub(crate) use node::is_node_binary;
+use node::NodeUsage;
+
 /// Default backend binaries covered when neither `--backend-binary` nor `--auto-detect` is given.
 pub const DEFAULT_BACKEND_BINARIES: &[&str] = &[
     "/usr/sbin/php-fpm",
@@ -37,16 +42,19 @@ pub(crate) const RCE_CHILD_POSTFIXES: &[&str] = &[
     "/python3.10", "/python3.11", "/python3.12", "/python3.13", "/python3.14",
 ];
 
+/// Subset of [`RCE_CHILD_POSTFIXES`] that `npm start` and similar launchers run on every start.
+pub(crate) const SHELL_POSTFIXES: &[&str] = &["/sh", "/bash", "/dash", "/zsh", "/ash", "/busybox"];
+
 pub(crate) const WRITABLE_EXEC_PREFIXES: &[&str] = &[
     "/tmp/", "/dev/shm/", "/var/tmp/", "/run/shm/", "/memfd:",
 ];
 
 pub(crate) const FILELESS_FD_EXEC_PREFIXES: &[&str] = &["/proc/", "/dev/fd/"];
 
+/// No container runtime socket: connecting to one does not open a file, so a rule on
+/// `security_file_open` never sees it.
 pub(crate) const SENSITIVE_HOST_FILES: &[&str] = &[
     "/etc/shadow",
-    "/var/run/docker.sock",
-    "/run/containerd/containerd.sock",
     "/proc/1/environ",
     "/root/.ssh/",
 ];
@@ -62,6 +70,9 @@ pub(crate) const WEBSHELL_EXTENSIONS: &[&str] = &[
 pub struct DetectedRuntimeBinaries {
     pub binaries: Vec<String>,
     pub unprivileged_binaries: Vec<String>,
+    /// `node` binaries that may be started through `npm`, `yarn`, `pnpm` or `pm2`: the shells they
+    /// run are part of a normal start and must not be killed.
+    pub shell_report_only: Vec<String>,
 }
 
 const KNOWN_RUNTIME_REL_PATHS: &[&str] = &[
@@ -130,8 +141,9 @@ pub fn detect_runtime_binaries_from(
 ) -> DetectedRuntimeBinaries {
     let mut dedicated = BTreeSet::new();
     let mut unpriv = BTreeSet::new();
+    let mut node = NodeUsage::default();
 
-    scan_proc_processes(proc_root, &mut dedicated, &mut unpriv);
+    scan_proc_processes(proc_root, &mut dedicated, &mut unpriv, &mut node);
     scan_known_installed_binaries(root_prefix, &mut dedicated);
 
     let mut binaries: Vec<String> = dedicated.into_iter().collect();
@@ -141,13 +153,15 @@ pub fn detect_runtime_binaries_from(
         .filter(|p| !binaries.contains(p))
         .collect();
 
-    DetectedRuntimeBinaries { binaries, unprivileged_binaries }
+    let shell_report_only = node.shell_report_only(&binaries);
+    DetectedRuntimeBinaries { binaries, unprivileged_binaries, shell_report_only }
 }
 
 fn scan_proc_processes(
     proc_root: &Path,
     dedicated: &mut BTreeSet<String>,
     unpriv: &mut BTreeSet<String>,
+    node: &mut NodeUsage,
 ) {
     let Ok(entries) = fs::read_dir(proc_root) else {
         return;
@@ -164,6 +178,9 @@ fn scan_proc_processes(
             continue;
         };
         if is_dedicated_backend_basename(base) {
+            if is_node_binary(&exe_path) {
+                node.record(&exe_path, &read_proc_cmdline(&pid_dir.join("cmdline")));
+            }
             dedicated.insert(exe_path);
         } else if is_python_interpreter_basename(base) {
             let cmdline = read_proc_cmdline(&pid_dir.join("cmdline"));

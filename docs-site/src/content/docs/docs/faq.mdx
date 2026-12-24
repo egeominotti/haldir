@@ -32,7 +32,7 @@ Most deployments keep their reverse proxy. The proxy asks Haldir about each requ
 
 ## What happens to my site if Haldir fails?
 
-A check that fails inside Haldir answers allow and is counted in `haldir_inline_fail_open_total`. The shipped proxy configs also bound each check with a `50ms` timeout of their own, and the Envoy config sets `failure_mode_allow: true`.
+A check that fails inside Haldir answers allow and is counted in `haldir_inline_fail_open_total`. If Haldir is stopped or does not answer within `250ms`, the shipped Caddy, Nginx, HAProxy and Envoy configs send the request to your app without a verdict. Apache2 does so when Haldir is stopped, but not when it hangs. Traefik's `forwardAuth` cannot do it and answers `500`. See [Anti-Spoofing & Fail-Open](../proxies/#anti-spoofing).
 
 ## Can I try it without blocking anyone?
 

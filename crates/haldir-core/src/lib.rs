@@ -31,12 +31,14 @@ pub use canary::{
     polymorphic_time_bucket, stealth_anchor_label, stealth_json_ld_metadata,
 };
 pub use canonical::{
-    CanonicalError, CanonicalPath, MAX_DECODE_PASSES, MAX_PATH_BYTES, contains_encoded_or_raw_null,
-    normalize_path, normalize_path_cow,
+    AUDIT_PATH_REDACTED, CanonicalError, CanonicalPath, MAX_AUDIT_PATH_BYTES, MAX_DECODE_PASSES,
+    MAX_PATH_BYTES, audit_safe_path, contains_encoded_or_raw_null, normalize_path,
+    normalize_path_cow,
 };
 pub use classifier::{
     ActorClass, ActorState, ContainmentState, CoreEffect, MAX_PEER_AUDIT_EVENTS,
-    MAX_PEER_SNAPSHOT_BANS, Observation, PEER_AUDIT_PATH, PEER_HEALTH_PATH, PEER_SNAPSHOT_PATH,
+    MAX_PEER_SNAPSHOT_BANS, Observation, OffenseEscalation, OffenseLedger, OffenseRecord,
+    PEER_AUDIT_PATH, PEER_HEALTH_PATH, PEER_SNAPSHOT_PATH,
     PEER_SYNC_VERSION, PEER_UNBAN_PATH, PeerAuditResponse, PeerHealthResponse,
     PeerSnapshotResponse, PeerSyncEnvelope, PeerUnbanRequest, PeerUnbanTarget, VirtualTimestamp,
     canonicalize_peer_action, canonicalize_peer_unban_target, derive_peer_node_id,
@@ -53,8 +55,8 @@ pub use enforcement::{
 };
 pub use exploit_traps::{
     ALL_EXPLOIT_TRAP_KINDS, ExploitDecoyResponse, ExploitTrapKind, detect_exploit_with_source,
-    detect_exploit_with_source_iter, detect_high_confidence_exploit, render_exploit_decoy,
-    render_exploit_decoy_for_path,
+    detect_exploit_with_source_iter, detect_high_confidence_exploit, is_suspicious_secret_path,
+    render_exploit_decoy, render_exploit_decoy_for_path,
 };
 pub use mcp_trap::{
     MCP_BAIT_TOOL_NAMES, MCP_DECOY_PROMPTS, MCP_DECOY_RESOURCES, McpCanaryMaterial,
@@ -63,7 +65,7 @@ pub use mcp_trap::{
     render_mcp_prompt_get, render_mcp_resource_read,
 };
 pub use policy::{
-    BlockedAiSink, CanaryConfig, ClassifierConfig, ConfigError, DecoyServicesConfig,
+    BlockedAiSink, CanaryConfig, ClassifierConfig, ConfigError, DecoyServicesConfig, MAX_OFFENSE_DECAY_SECS,
     DeploymentMode, EnforceConfig, FirewallBackend, HaldirConfig, HttpConfig, LlmConfig, LogFormat,
     ObservabilityConfig, RouterConfig, SentinelConfig, SentinelMode, SshConfig, StorageConfig,
     TetragonConfig, WafConfig, WafMode,
@@ -91,8 +93,9 @@ pub use vfs::{
     detect_lateral_movement_command, validate_overlay_write,
 };
 pub use waf::{
-    AdaptiveRateGuard, MAX_RATE_TRACKED_IPS, MAX_SCRIPT_PROBE_IPS, ResponseLeakFinding,
-    ResponseLeakKind, ScriptProbeGuard, WafFinding, WafFindingKind, WafRequestView,
+    AdaptiveRateGuard, LoginAttemptGuard, LoginPathClass, MAX_LOGIN_TRACKED_IPS,
+    MAX_RATE_TRACKED_IPS, MAX_SCRIPT_PROBE_IPS, ResponseLeakFinding, ResponseLeakKind,
+    ScriptProbeGuard, WafFinding, WafFindingKind, WafRequestView, classify_login_submission,
     detect_protocol_anomaly, inspect_request, inspect_response_leak, is_clean_static_asset_request,
     is_inline_404_probe_path, is_path_excluded, is_probeable_script_path, script_probe_path_hash,
 };

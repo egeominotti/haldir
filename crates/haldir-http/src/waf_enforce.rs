@@ -2,7 +2,7 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use haldir_core::{
     ActorClass, AuditRecord, CanaryKind, CanaryTripRecord, ContainmentState, EnforcementCommand,
-    HaldirConfig, WafFinding, WafFindingKind, WafMode, drop_action_for_ip,
+    HaldirConfig, OffenseEscalation, WafFinding, WafFindingKind, WafMode, drop_action_for_ip,
     ipv6_prefix_cidr_for_ip, is_inline_404_probe_path, is_path_excluded,
     script_probe_path_hash, tarpit_action_for_actor,
 };
@@ -23,37 +23,33 @@ pub(crate) fn apply_waf_finding(
     state: &HttpState, policy: &HaldirConfig, ctx: &RequestContext, path: &str, finding: WafFinding,
 ) -> WafMode {
     let effective_mode = if policy.shadow_mode { WafMode::Detect } else { policy.waf.mode };
-    tracing::warn!(
-        event = "waf_detection",
-        waf_kind = finding.kind.as_str(),
-        waf_fingerprint = finding.fingerprint,
-        waf_location = finding.location,
-        waf_mode = effective_mode.as_str(),
-        client_ip = %ctx.client_ip,
-        path,
-        shadow_mode = policy.shadow_mode,
-        "zero-rule WAF detection triggered"
-    );
+    state.waf_log.record(ctx, path, finding, effective_mode, policy.shadow_mode);
     metrics::counter!(
         "haldir_waf_detections_total",
         "kind" => finding.kind.as_str(),
         "mode" => effective_mode.as_str()
     )
     .increment(1);
-    let max_ttl = policy.classifier.max_ttl_secs;
-    let (ttl_secs, action, containment) = match effective_mode {
+    let now_ms = now_unix_ms();
+    let escalate = |base: u64| {
+        if finding.kind.is_volume_limit() {
+            let ttl_secs = base.clamp(1, policy.classifier.max_ttl_secs.max(1));
+            return OffenseEscalation { offense_count: 1, ttl_secs, record: None };
+        }
+        state.ban_table.escalate_offense(&ctx.actor_key, base, now_ms, policy)
+    };
+    let (offense, action, containment) = match effective_mode {
         WafMode::Detect => return WafMode::Detect,
         WafMode::Tarpit => {
-            let ttl = policy.classifier.tarpit_ttl_secs.max(1).min(max_ttl);
-            (ttl, tarpit_action_for_actor(&ctx.actor_key, ttl, policy), ContainmentState::Tarpitted)
+            let o = escalate(policy.classifier.tarpit_ttl_secs);
+            (o, tarpit_action_for_actor(&ctx.actor_key, o.ttl_secs, policy), ContainmentState::Tarpitted)
         }
         WafMode::Block => {
-            let ttl = policy.classifier.block_ttl_secs.max(1).min(max_ttl);
-            (ttl, drop_action_for_ip(ctx.client_ip, ttl, policy), ContainmentState::Blocked)
+            let o = escalate(policy.classifier.block_ttl_secs);
+            (o, drop_action_for_ip(ctx.client_ip, o.ttl_secs, policy), ContainmentState::Blocked)
         }
     };
-
-    let now_ms = now_unix_ms();
+    let ttl_secs = offense.ttl_secs;
     let canary_id = deterministic_canary_id(
         &state.node_secret,
         WAF_CANARY_DOMAIN,
@@ -88,7 +84,7 @@ pub(crate) fn apply_waf_finding(
             actor: ctx.actor_key.clone(),
             actor_class: ActorClass::Unknown,
             containment,
-            offense_count: 1,
+            offense_count: offense.offense_count,
             canary_id: Some(canary_id),
             canary_kind: Some(CanaryKind::SemanticNonce),
             action: Some(action),
@@ -101,7 +97,7 @@ pub(crate) fn apply_waf_finding(
                 tokio::spawn(async move {
                     let _permit = permit;
                     if let Err(err) =
-                        store.record_trip_and_enqueue_atomic_async(&trip, &cmds, &audit).await
+                        store.record_offense_trip_async(&trip, &cmds, &audit, offense.record).await
                     {
                         tracing::warn!(error = %err, "failed to persist zero-rule WAF enforcement to SQLite");
                     }

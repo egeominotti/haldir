@@ -930,6 +930,7 @@ haldir_tetragon_reconnects_total 1
 haldir_exploit_traps_total{kind=\"webshell_probe\"} 16
 haldir_exploit_traps_total{kind=\"log4shell_jndi\"} 7
 haldir_exploit_traps_total{kind=\"structural_sqli\"} 2
+haldir_exploit_traps_total{kind=\"secret_file_probe\"} 9
 haldir_enforcer_deliveries_total{enforcer=\"ebpf_xdp\",status=\"ok\"} 5
 haldir_enforcer_deliveries_total{enforcer=\"cloudflare\",status=\"ok\"} 3
 haldir_enforcer_deliveries_total{enforcer=\"crowdsec\",status=\"ok\"} 2
@@ -940,9 +941,10 @@ haldir_enforcer_deliveries_total{enforcer=\"webhook\",status=\"err\"} 1
     assert_eq!(parsed.tetragon_events, 3216);
     assert_eq!(parsed.tetragon_trips, 2);
     assert_eq!(parsed.tetragon_reconnects, 1);
-    assert_eq!(parsed.exploit_traps, 25);
+    assert_eq!(parsed.exploit_traps, 34);
     assert_eq!(parsed.exploit_by_kind[0], ("webshell_probe".to_owned(), 16));
-    assert_eq!(parsed.exploit_by_kind[1], ("log4shell_jndi".to_owned(), 7));
+    assert_eq!(parsed.exploit_by_kind[1], ("secret_file_probe".to_owned(), 9));
+    assert_eq!(parsed.exploit_by_kind[2], ("log4shell_jndi".to_owned(), 7));
     assert_eq!(parsed.enforcer_ok, 14);
     assert_eq!(parsed.enforcer_err, 1);
     assert_eq!(parsed.enforcer_xdp_ok, 5);
@@ -1110,6 +1112,7 @@ haldir_enforcer_deliveries_total{enforcer=\"webhook\",status=\"err\"} 1
     let traps_txt = buffer_text(&term);
     assert!(traps_txt.contains("SIMD EXPLOIT SIGNATURES"), "missing SIMD card: {traps_txt}");
     assert!(traps_txt.contains("webshell_probe: 16"), "missing webshell_probe breakdown: {traps_txt}");
+    assert!(traps_txt.contains("secret_file_probe: 9"), "missing secret_file_probe breakdown: {traps_txt}");
     assert!(traps_txt.contains("CILIUM TETRAGON & ENFORCERS"), "missing Tetragon section: {traps_txt}");
     assert!(traps_txt.contains("3216 / 2"), "missing Tetragon events/trips: {traps_txt}");
     assert!(traps_txt.contains("5 / 3 / 2 / 4"), "missing XDP/CF/CS/Alerts counts: {traps_txt}");
@@ -1400,4 +1403,13 @@ fn test_init_profiles_and_auto_emit_tarpit_sink_and_doctor_reports_sink() {
             );
         }
     }
+}
+
+#[test]
+fn login_brute_force_detections_have_their_own_counter() {
+    let parsed = parse_prometheus_metrics(
+        "haldir_waf_detections_total{kind=\"login_brute_force\",mode=\"tarpit\"} 2\n\
+         haldir_waf_detections_total{kind=\"login_brute_force\",mode=\"detect\"} 6\n",
+    );
+    assert_eq!((parsed.waf_login, parsed.waf_rate, parsed.waf_detections), (8, 0, 8));
 }

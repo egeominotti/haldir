@@ -30,7 +30,7 @@ pub(crate) fn render_starter_config(
     }
     .as_str();
     let waf_block = if auto {
-        "\n[waf]\nenabled = true\nmode = \"tarpit\"\nscript_probe_threshold = 6\nresponse_dlp_enabled = true\nresponse_dlp_mode = \"detect\"\n"
+        "\n[waf]\nenabled = true\nmode = \"tarpit\"\nscript_probe_threshold = 6\n# Sign-in POSTs allowed per client in 24 h (0 = off). /xmlrpc.php is only reported by default;\n# to block there too: login_extra_paths = [\"xmlrpc\"]. Not caught: 1-2 attempts from each of many IPs.\n# login_attempt_limit = 150\nresponse_dlp_enabled = true\nresponse_dlp_mode = \"detect\"\n"
     } else {
         ""
     };
@@ -85,6 +85,7 @@ sqlite_path = {db}
 busy_timeout_ms = 5000
 retention_days = 30
 prune_interval_secs = 3600
+# max_event_rows = 500000
 
 [llm]
 enabled = false

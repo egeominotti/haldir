@@ -41,6 +41,7 @@ Verified via `./scripts/verify-tla.sh` (Rust-native `everystate v0.4.13` with SH
 | --- | --- | --- |
 | [HaldirSafety.tla](../../formal/tla/HaldirSafety.tla) | [HaldirSafety.cfg](../../formal/tla/HaldirSafety.cfg) | Containment FSM safety, strict allowlist precedence over block/XDP drops, outbox delivery & monotonicity invariants |
 | [HaldirRouter.tla](../../formal/tla/HaldirRouter.tla) | [HaldirRouter.cfg](../../formal/tla/HaldirRouter.cfg) | Bounded concurrency permits, LLM Tier-1/Tier-2 token & concurrency bulkheads, fail-open inline liveness |
+| [HaldirOffense.tla](../../formal/tla/HaldirOffense.tla) | [HaldirOffense.cfg](../../formal/tla/HaldirOffense.cfg) | Repeat offenders: one offence per served ban, longer bans across sessions and restarts, decay, unban clears the history, longer session bans never widen to the whole address |
 | [HaldirSafetyTrace.tla](../../formal/tla/HaldirSafetyTrace.tla) | [HaldirSafetyTrace.cfg](../../formal/tla/HaldirSafetyTrace.cfg) | Code-to-model trace refinement verifying real Rust traces exported by `crates/haldir-sim/examples/export_tla_trace.rs` refine `HaldirSafety.tla` |
 
 ## 4. Kani CBMC Bounded Proofs (21 Harnesses)

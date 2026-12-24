@@ -1,7 +1,8 @@
 use super::*;
 
 #[kani::proof]
-#[kani::unwind(12)]
+// The longest input, `/dev/tcp/1/1`, has 12 bytes: 12 iterations plus the exit check.
+#[kani::unwind(14)]
 pub fn verify_passive_sanitizer_blocks_active_offense() {
     assert!(PassiveOnlySanitizer::sanitize("/dev/tcp/1/1", "http://a").is_err());
     assert!(PassiveOnlySanitizer::sanitize("/dev/udp/1/1", "http://a").is_err());

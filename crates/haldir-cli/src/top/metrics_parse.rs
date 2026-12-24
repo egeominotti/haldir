@@ -62,6 +62,7 @@ pub fn parse_prometheus_metrics(text: &str) -> MetricsSnapshot {
                     Some("script_probe_flood" | "not_found_probe_flood" | "probe") => {
                         add(&mut s.waf_probe)
                     }
+                    Some("login_brute_force") => add(&mut s.waf_login),
                     _ => {}
                 }
             }

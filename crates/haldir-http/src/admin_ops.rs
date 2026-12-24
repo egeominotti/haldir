@@ -18,6 +18,7 @@ use crate::admin_guard::{has_json_content_type, verify_admin_read_auth, verify_s
 use crate::http_guards::{body_read_error_response, read_bounded_body};
 use crate::ingest::handle_ingest_canary_trip;
 use crate::peer_sync::handle_ingest_peer_sync;
+use crate::login_attempts::forget_login_attempts;
 use crate::persist::now_unix_ms;
 use crate::state::{HttpState, PeerInfo};
 use crate::waf_bridge::handle_waf_alert;
@@ -173,6 +174,7 @@ pub(crate) async fn handle_admin_unban(
             (ip.to_string(), Some(ip), mem, st)
         }
         (None, Some(cidr)) => {
+            forget_login_attempts(&state, cidr);
             let mut mem = state.ban_table.unban_cidr(cidr);
             let st = match &state.store {
                 Some(store) => match store.unban_cidr_async(cidr).await {
@@ -244,6 +246,7 @@ pub(crate) async fn handle_admin_bait_snippet(
 }
 
 fn clear_ip_memory_state(state: &HttpState, ip: IpAddr) -> usize {
+    forget_login_attempts(state, IpNet::from(canonical_ip(ip)));
     // Strictly acyclic lock order matching `persist.rs`: `actors -> BanTable::write_mu`.
     let mut guard = state.actors.lock().unwrap_or_else(|e| e.into_inner());
     guard.retain(|key, _| key.ip() != Some(ip));

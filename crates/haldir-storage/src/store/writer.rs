@@ -10,6 +10,7 @@ use super::ops_canaries::{
     op_prune_expired, op_revoke_canary, op_save_canary,
 };
 use super::ops_counters::{op_load_runtime_counters, op_save_runtime_counters};
+use super::ops_offenses::op_load_offenses;
 use super::ops_ops::{
     op_list_active_enforcements, op_list_dead_letter_outbox, op_record_llm_call,
     op_requeue_dead_letter_outbox, op_requeue_unexpired_dead_letters, op_unban_cidr, op_unban_ip,
@@ -19,6 +20,7 @@ use super::ops_outbox::{
     op_nack_outbox,
 };
 use super::ops_peer::op_record_peer_sync_durable;
+use super::ops_prune::op_prune_excess_events;
 use super::ops_trips::{MAX_TRIP_BATCH, op_record_trips};
 use super::{StorageError, StoreMsg};
 
@@ -50,6 +52,7 @@ pub(super) fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<StoreMsg>) {
             StoreMsg::RecordPeerSyncDurable { cmd, audit, reply } => {
                 reply.send(op_record_peer_sync_durable(&mut conn, &cmd, &audit))
             }
+            StoreMsg::LoadOffenses { limit, reply } => reply.send(op_load_offenses(&conn, limit)),
             StoreMsg::ClaimPendingOutbox {
                 now_ms,
                 limit,
@@ -111,6 +114,9 @@ pub(super) fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<StoreMsg>) {
             StoreMsg::RevokeCanary { id, reply } => reply.send(op_revoke_canary(&conn, id)),
             StoreMsg::PruneExpired { cutoff_ms, reply } => {
                 reply.send(op_prune_expired(&mut conn, cutoff_ms))
+            }
+            StoreMsg::PruneExcessEvents { max_rows, reply } => {
+                reply.send(op_prune_excess_events(&mut conn, max_rows))
             }
             StoreMsg::ListAuditEvents { limit, reply } => {
                 reply.send(op_list_audit_events(&conn, limit))

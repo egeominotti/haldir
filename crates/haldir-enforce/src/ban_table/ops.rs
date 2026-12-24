@@ -157,9 +157,10 @@ impl BanTable {
 
     /// Atomically removes any IP-level ban and all session-level bans associated with
     /// canonical `ip` and records a monotonic unban tombstone at `unbanned_at_ms` (bounded at
-    /// `max_entries`, evicting the oldest tombstone timestamp if full). Returns the total
-    /// number of removed entries.
+    /// `max_entries`, evicting the oldest tombstone timestamp if full). Also forgets the offences
+    /// of the address (or of its IPv6 prefix). Returns the total number of removed entries.
     pub fn unban_ip_at(&self, ip: IpAddr, unbanned_at_ms: u64) -> usize {
+        self.forget_offenses(IpNet::from(canonical_ip(ip)));
         let _write_guard = self.write_mu.lock().unwrap_or_else(PoisonError::into_inner);
         let canon = canonical_ip(ip);
         let current = self.state.load();
@@ -213,8 +214,10 @@ impl BanTable {
         self.unban_cidr_at(cidr, now_unix_ms())
     }
 
-    /// Atomically removes a CIDR-level ban at `unbanned_at_ms` with monotonic tombstoning.
+    /// Atomically removes a CIDR-level ban at `unbanned_at_ms` with monotonic tombstoning and
+    /// forgets the offences of every address in `cidr`.
     pub fn unban_cidr_at(&self, cidr: IpNet, unbanned_at_ms: u64) -> usize {
+        self.forget_offenses(cidr);
         let _write_guard = self.write_mu.lock().unwrap_or_else(PoisonError::into_inner);
         let canon = canonicalize_net(cidr).trunc();
         let current = self.state.load();

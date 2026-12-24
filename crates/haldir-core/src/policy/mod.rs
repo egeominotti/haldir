@@ -18,7 +18,7 @@ mod surfaces_validate;
 mod waf;
 
 pub use decoy::DecoyServicesConfig;
-pub use detection::{CanaryConfig, ClassifierConfig, TetragonConfig};
+pub use detection::{CanaryConfig, ClassifierConfig, MAX_OFFENSE_DECAY_SECS, TetragonConfig};
 pub use enforce::{EnforceConfig, MAX_PEER_URLS};
 pub use observability::ObservabilityConfig;
 pub use runtime::{LlmConfig, RouterConfig};

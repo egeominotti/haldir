@@ -1,23 +1,22 @@
-use std::io::SeekFrom;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tokio::fs::File;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncSeekExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::watch;
 use tracing::warn;
 
+use crate::sink::current_unix_ms;
 use crate::{IngestStats, ObservationSink, TetragonError, TetragonFilterConfig};
 
+mod event_time;
 mod io;
+mod resume;
+mod tail;
 
-use io::{
-    drain_open_file, drain_until_newline, feed_chunk_bytes, file_identity, process_raw_line,
-    wait_poll_or_shutdown,
-};
+use io::{LineFeed, drain_until_newline, process_raw_line};
+use resume::{Checkpoint, Plan};
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const READ_CHUNK_BYTES: usize = 8 * 1024;
 pub(super) const MAX_EVENT_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Streaming JSONL ingestor for Tetragon event logs (`tetra getevents -o json` or log files).
@@ -109,116 +108,31 @@ impl JsonStreamIngestor {
         P: AsRef<Path>,
         S: ObservationSink + ?Sized,
     {
+        let checkpoint = Checkpoint::load(None).await;
+        tail::follow(path.as_ref(), LineFeed::new(cfg, sink), Plan::default(), checkpoint, poll_interval, &mut shutdown).await
+    }
+
+    /// Like [`Self::tail_file`], but goes on where the previous run stopped, which
+    /// `position_file` remembers.
+    ///
+    /// Events written in between are read, also if the log was rotated or truncated, unless they
+    /// are more than a day old. If the position is missing or damaged, only events of the last
+    /// ten minutes are read from what is already in the log. An event without a valid `time`
+    /// counts as recent.
+    pub async fn tail_file_resuming<P, S>(
+        path: P,
+        position_file: Option<PathBuf>,
+        cfg: &TetragonFilterConfig,
+        sink: &S,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Result<IngestStats, TetragonError>
+    where
+        P: AsRef<Path>,
+        S: ObservationSink + ?Sized,
+    {
         let path = path.as_ref();
-        let mut stats = IngestStats::default();
-        let mut offset: u64 = 0;
-        let mut open_id: Option<(u64, u64)> = None;
-        let mut pending: Vec<u8> = Vec::new();
-        let mut discarding_oversized = false;
-        let mut chunk = vec![0u8; READ_CHUNK_BYTES];
-        let mut file_opt: Option<File> = None;
-
-        loop {
-            if *shutdown.borrow() {
-                break;
-            }
-
-            if file_opt.is_none() {
-                match File::open(path).await {
-                    Ok(file) => {
-                        open_id = file_identity(&file.metadata().await?);
-                        file_opt = Some(file);
-                        offset = 0;
-                        pending.clear();
-                        discarding_oversized = false;
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        if wait_poll_or_shutdown(poll_interval, &mut shutdown).await {
-                            break;
-                        }
-                        continue;
-                    }
-                    Err(err) => return Err(TetragonError::Io(err)),
-                }
-            }
-
-            let Some(file) = file_opt.as_mut() else {
-                continue;
-            };
-
-            let n = file.read(&mut chunk).await?;
-            if n == 0 {
-                let meta_len = file.metadata().await?.len();
-                if meta_len < offset {
-                    file.seek(SeekFrom::Start(0)).await?;
-                    offset = 0;
-                    pending.clear();
-                    discarding_oversized = false;
-                    continue;
-                }
-                if let Some(current_id) = open_id {
-                    match tokio::fs::metadata(path).await {
-                        Ok(path_meta) => {
-                            if file_identity(&path_meta) != Some(current_id) {
-                                // Drain any final bytes written to the rotated fd before switching.
-                                drain_open_file(
-                                    file,
-                                    &mut chunk,
-                                    &mut offset,
-                                    &mut pending,
-                                    &mut discarding_oversized,
-                                    cfg,
-                                    sink,
-                                    &mut stats,
-                                )
-                                .await?;
-                                file_opt = None;
-                                open_id = None;
-                                offset = 0;
-                                pending.clear();
-                                discarding_oversized = false;
-                                continue;
-                            }
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                            drain_open_file(
-                                file,
-                                &mut chunk,
-                                &mut offset,
-                                &mut pending,
-                                &mut discarding_oversized,
-                                cfg,
-                                sink,
-                                &mut stats,
-                            )
-                            .await?;
-                            file_opt = None;
-                            open_id = None;
-                            offset = 0;
-                            pending.clear();
-                            discarding_oversized = false;
-                        }
-                        Err(err) => return Err(TetragonError::Io(err)),
-                    }
-                }
-                if wait_poll_or_shutdown(poll_interval, &mut shutdown).await {
-                    break;
-                }
-                continue;
-            }
-
-            offset = offset.saturating_add(n as u64);
-            feed_chunk_bytes(
-                &chunk[..n],
-                &mut pending,
-                &mut discarding_oversized,
-                cfg,
-                sink,
-                &mut stats,
-            )
-            .await;
-        }
-
-        Ok(stats)
+        let mut checkpoint = Checkpoint::load(position_file).await;
+        let plan = checkpoint.plan(path, current_unix_ms()).await;
+        tail::follow(path, LineFeed::new(cfg, sink), plan, checkpoint, DEFAULT_POLL_INTERVAL, &mut shutdown).await
     }
 }

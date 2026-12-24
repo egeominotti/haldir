@@ -28,10 +28,10 @@ mod xdp_stats_poller;
 use crate::banner::print_banner;
 use crate::error::CliError;
 use crate::metrics_persist::PersistentMetrics;
+use crate::rehydrate::rehydrate_bans;
 use crate::reload::{ReloadSummary, reload_config_impl, reload_from_path_impl};
-use crate::runtime_wiring::{
-    build_enforcers, now_unix_ms, spawn_retention_pruner, spawn_tetragon_ingestors,
-};
+use crate::runtime_background::{spawn_retention_pruner, spawn_tetragon_ingestors};
+use crate::runtime_wiring::{build_enforcers, now_unix_ms};
 use crate::secrets::LoadedSecrets;
 use crate::telemetry::build_metrics_renderer;
 use decoy_wiring::{
@@ -120,16 +120,7 @@ impl HaldirRuntime {
 
         let ban_table = Arc::new(BanTable::new(cfg.allowlist_cidrs.clone()));
         let now_ms = now_unix_ms();
-        let active_cmds = store.list_active_enforcements_async(now_ms, 100_000).await?;
-        let rehydrated_count = active_cmds.len();
-        ban_table.apply_batch(&active_cmds, now_ms);
-        if cfg.nat_safe_inline_blocking && cfg.classifier.nat_escalation_sessions > 0 {
-            ban_table.escalate_rehydrated_nat_sessions_with_ipv6_prefix(
-                cfg.classifier.nat_escalation_sessions as usize,
-                cfg.enforce.ipv6_prefix_ban_len,
-                now_ms,
-            );
-        }
+        let rehydrated_count = rehydrate_bans(&store, &ban_table, &cfg, now_ms).await?;
 
         let saved_counters = store.load_runtime_counters_async().await.unwrap_or_default();
         let persistent_metrics = build_metrics_renderer(cfg.observability.metrics_enabled && opts.install_metrics)

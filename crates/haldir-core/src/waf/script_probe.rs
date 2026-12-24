@@ -14,7 +14,7 @@ pub(super) const MAX_SCRIPT_PROBE_HASHES: usize = MAX_WAF_SCRIPT_PROBE_THRESHOLD
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-const SCRIPT_EXTENSIONS: &[&str] = &[
+pub(super) const SCRIPT_EXTENSIONS: &[&str] = &[
     ".php", ".phtml", ".phar", ".php3", ".php4", ".php5", ".php7", ".php8", ".phps", ".asp",
     ".aspx", ".jsp", ".jspx", ".cgi",
 ];
@@ -114,7 +114,7 @@ pub fn script_probe_path_hash(raw_path: &str) -> u64 {
     hash
 }
 
-fn has_any_ext_ci(filename: &str, exts: &[&str]) -> bool {
+pub(super) fn has_any_ext_ci(filename: &str, exts: &[&str]) -> bool {
     exts.iter().any(|ext| {
         filename.len() > ext.len()
             && filename

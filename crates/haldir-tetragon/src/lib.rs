@@ -3,6 +3,7 @@
 //! Cilium Tetragon signal ingestor (JSONL file/stream & `tonic` gRPC `FineGuidanceSensors/GetEvents`)
 //! correlating kernel canary and `Sigkill` events into `haldir-core`, `BanTable`, and `SqliteStore`.
 
+mod coalesce;
 pub mod grpc_stream;
 pub mod json_stream;
 pub mod mapper;
@@ -35,6 +36,8 @@ pub use mapper::{
 };
 pub use sink::{CorePipelineSink, TetragonReloadHandle};
 
+use coalesce::StoredTrip;
+
 const KERNEL_RULE_DOMAIN: &[u8] = b"haldir-kernel-rule-v1\0";
 
 /// Errors returned by Tetragon mappers, stream ingestors, and the correlation pipeline.
@@ -62,6 +65,8 @@ pub enum TetragonError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct IngestStats {
     pub events_seen: u64,
+    /// Events found in the log at start that were too old to act upon.
+    pub events_skipped: u64,
     pub observations_emitted: u64,
     pub parse_errors: u64,
     pub sink_errors: u64,
@@ -136,6 +141,18 @@ pub async fn process_mapped_event(
     store: &SqliteStore,
     now_ms: u64,
 ) -> Result<Vec<CoreEffect>, TetragonError> {
+    let (effects, _) = process_and_store(event, policy, ban_table, store, now_ms).await?;
+    Ok(effects)
+}
+
+/// [`process_mapped_event`], also returning the rows written so that repeats can refer to them.
+pub(crate) async fn process_and_store(
+    event: MappedTetragonEvent,
+    policy: &HaldirConfig,
+    ban_table: &BanTable,
+    store: &SqliteStore,
+    now_ms: u64,
+) -> Result<(Vec<CoreEffect>, Option<StoredTrip>), TetragonError> {
     let MappedTetragonEvent {
         observation: obs,
         forensics,
@@ -154,7 +171,6 @@ pub async fn process_mapped_event(
         .unwrap_or_else(|| ActorState::new(actor_key.clone()));
 
     let (next_state, mut effects) = evaluate(state, obs, VirtualTimestamp(now_ms), policy);
-    let forensic_tag = forensics.format_summary();
 
     let mut cmds: Vec<EnforcementCommand> = Vec::new();
     let mut audit: Option<AuditRecord> = None;
@@ -162,9 +178,7 @@ pub async fn process_mapped_event(
         match effect {
             CoreEffect::EnqueueEnforcement(cmd) => cmds.push(cmd.clone()),
             CoreEffect::EmitAudit(record) => {
-                if let Some(tag) = &forensic_tag {
-                    record.reason = format!("{} ({tag})", record.reason);
-                }
+                record.reason = format!("{} ({})", record.reason, forensics.describe(&rule));
                 audit = Some(record.clone());
             }
             CoreEffect::ForwardUpstream
@@ -176,6 +190,7 @@ pub async fn process_mapped_event(
 
     store.upsert_actor_async(&next_state).await?;
 
+    let mut stored = None;
     if let Some(audit_record) = audit
         && !cmds.is_empty()
         && let Some(primary_action) = audit_record
@@ -196,15 +211,21 @@ pub async fn process_mapped_event(
         store
             .record_trip_and_enqueue_atomic_async(&trip, &cmds, &audit_record)
             .await?;
+        stored = Some(StoredTrip { trip, audit: audit_record });
     }
 
     // Apply in-memory fast-path rules only after durable SQLite persistence succeeds.
     ban_table.apply_batch(&cmds, now_ms);
 
+    count_trip(&rule);
+    Ok((effects, stored))
+}
+
+/// Counts one event, whether or not it gets a row of its own.
+pub(crate) fn count_trip(rule: &str) {
     metrics::counter!("haldir_tetragon_trips_total").increment(1);
-    let policy_kind = classify_policy_kind(&rule);
+    let policy_kind = classify_policy_kind(rule);
     metrics::counter!("haldir_tetragon_policy_trips_total", "kind" => policy_kind).increment(1);
-    Ok(effects)
 }
 
 fn classify_policy_kind(rule: &str) -> &'static str {

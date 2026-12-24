@@ -1117,3 +1117,153 @@ async fn inline_not_found_probe_flood_catches_404_backup_scanners_with_zero_fp()
     let _ = up_tx.send(true);
     serve_task.await.expect("join").expect("serve");
 }
+
+async fn check_status(
+    client: &reqwest::Client, check_addr: SocketAddr, ip: &str, uri: &str,
+) -> StatusCode {
+    client
+        .get(format!("http://{check_addr}/_haldir/check?tarpit_status=418"))
+        .header("X-Forwarded-For", ip)
+        .header("X-Forwarded-Uri", uri)
+        .send()
+        .await
+        .expect("forward_auth check")
+        .status()
+}
+
+fn secret_file_policy() -> HaldirConfig {
+    let mut policy =
+        base_policy(DeploymentMode::ForwardAuth, vec!["198.51.100.200/32".parse().expect("cidr")]);
+    policy.http.check_listen_addr = Some("127.0.0.1:0".to_owned());
+    policy.http.exploit_traps = true;
+    policy.waf.enabled = true;
+    policy.waf.mode = WafMode::Tarpit;
+    policy.waf.script_probe_threshold = 6;
+    policy.waf.exclude_paths = vec!["/files".to_owned()];
+    policy
+}
+
+#[tokio::test]
+async fn forward_auth_secret_files_trap_once_and_ambiguous_files_need_six_distinct_probes() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = SqliteStore::open(&dir.path().join("haldir.db")).expect("open store");
+    let policy = secret_file_policy();
+    let (deps, ban_table) = make_deps(policy.allowlist_cidrs.clone(), Some(store.clone()));
+    let server = HaldirHttpServer::bind(HttpServerConfig::new(policy), deps).expect("bind");
+    let check_addr = server.check_addr().expect("check_addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let serve_task = tokio::spawn(server.serve(shutdown_rx));
+    let client = reqwest::Client::new();
+
+    // 1. Conclusive files contain a fresh visitor on the first request, unless allowlisted.
+    for (idx, path) in
+        ["/api/.env", "/.env.aws", "/public/sftp-config.json", "/.idea/deployment.xml", "/backup.zip"]
+            .iter()
+            .enumerate()
+    {
+        let ip = format!("198.51.100.{}", 10 + idx);
+        assert_eq!(check_status(&client, check_addr, &ip, path).await, StatusCode::IM_A_TEAPOT, "{path}");
+        assert_eq!(check_status(&client, check_addr, "198.51.100.200", path).await, StatusCode::OK);
+    }
+    let mut audits = Vec::new();
+    for _ in 0..100 {
+        audits = store.list_audit_events_async(50).await.expect("audits");
+        if audits.len() >= 5 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(audits.len() >= 5, "expected 5 persisted trips, got {}", audits.len());
+    assert!(audits.iter().all(|a| a.reason == "exploit_trap:secret_file_probe"), "{audits:?}");
+
+    // 2. Ambiguous files pass until the sixth distinct one; repeats do not add up.
+    let scanner = "198.51.100.30";
+    for path in ["/.env.example", "/.gitignore", "/.gitignore", "/www.zip", "/.htaccess", "/app.bak"] {
+        assert_eq!(check_status(&client, check_addr, scanner, path).await, StatusCode::OK, "{path}");
+    }
+    assert_eq!(
+        check_status(&client, check_addr, scanner, "/.DS_Store").await,
+        StatusCode::IM_A_TEAPOT
+    );
+    assert_eq!(
+        ban_table.check(&ActorKey::Ip(scanner.parse().expect("ip")), None, now_ms()),
+        BanVerdict::Tarpit
+    );
+
+    // 3. Allowlisted visitors, excluded prefixes and ordinary downloads never add up.
+    for idx in 0..8 {
+        for (ip, path) in [
+            ("198.51.100.200", format!("/old-{idx}.bak")),
+            ("198.51.100.31", format!("/files/old-{idx}.bak")),
+            ("198.51.100.32", format!("/downloads/backup-guide-{idx}.zip")),
+            ("198.51.100.33", format!("/.well-known/acme-challenge/tok{idx}")),
+        ] {
+            assert_eq!(check_status(&client, check_addr, ip, &path).await, StatusCode::OK, "{path}");
+        }
+    }
+
+    let _ = shutdown_tx.send(true);
+    serve_task.await.expect("join").expect("serve");
+}
+
+#[tokio::test]
+async fn forward_auth_first_request_verdicts_match_the_vm_end_to_end_lists() {
+    let (deps, _ban_table) = make_deps(Vec::new(), None);
+    let server =
+        HaldirHttpServer::bind(HttpServerConfig::new(secret_file_policy()), deps).expect("bind");
+    let check_addr = server.check_addr().expect("check_addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let serve_task = tokio::spawn(server.serve(shutdown_rx));
+    let client = reqwest::Client::new();
+
+    let trapped = [
+        "/.env", "/api/.env", "/backend/.env", "/httpdocs/.env", "/.env.aws", "/sftp-config.json",
+        "/public/sftp-config.json", "/.vscode/sftp.json", "/.ftpconfig", "/.npmrc", "/.git/HEAD",
+        "/.env.production",
+    ];
+    let allowed = [
+        "/", "/shop/", "/cart/", "/checkout/", "/my-account/", "/blog/how-to-backup-your-photos/",
+        "/downloads/backup-guide.zip", "/files/catalogue.zip", "/docs/environment/",
+        "/.well-known/openid-configuration", "/.well-known/apple-app-site-association",
+        "/robots.txt", "/sitemap.xml", "/assets/app.js.map", "/wp-json/wp/v2/posts?page=2",
+        "/?s=env+jacket",
+    ];
+    let expected = trapped
+        .iter()
+        .map(|p| (*p, StatusCode::IM_A_TEAPOT))
+        .chain(allowed.iter().map(|p| (*p, StatusCode::OK)));
+    for (idx, (path, status)) in expected.enumerate() {
+        let ip = format!("203.0.113.{}", idx + 1);
+        assert_eq!(check_status(&client, check_addr, &ip, path).await, status, "{path}");
+    }
+
+    let _ = shutdown_tx.send(true);
+    serve_task.await.expect("join").expect("serve");
+}
+
+#[tokio::test]
+async fn shadow_mode_never_contains_secret_file_probes() {
+    let mut policy = secret_file_policy();
+    policy.shadow_mode = true;
+    let (deps, ban_table) = make_deps(Vec::new(), None);
+    let server = HaldirHttpServer::bind(HttpServerConfig::new(policy), deps).expect("bind");
+    let check_addr = server.check_addr().expect("check_addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let serve_task = tokio::spawn(server.serve(shutdown_rx));
+    let client = reqwest::Client::new();
+
+    let visitor = "198.51.100.40";
+    for path in [
+        "/.env", "/api/.env", "/backup.zip", "/.gitignore", "/.htaccess", "/.DS_Store", "/a.bak",
+        "/b.bak", "/c.bak", "/d.bak", "/e.bak",
+    ] {
+        assert_eq!(check_status(&client, check_addr, visitor, path).await, StatusCode::OK, "{path}");
+    }
+    assert_eq!(
+        ban_table.check(&ActorKey::Ip(visitor.parse().expect("ip")), None, now_ms()),
+        BanVerdict::Allow
+    );
+
+    let _ = shutdown_tx.send(true);
+    serve_task.await.expect("join").expect("serve");
+}

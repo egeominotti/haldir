@@ -177,20 +177,21 @@ fn enforce_dlp_finding(
     )
     .increment(1);
 
-    let max_ttl = policy.classifier.max_ttl_secs;
-    let (ttl_secs, action, containment) = match effective_mode {
+    let now_ms = now_unix_ms();
+    let escalate = |base| state.ban_table.escalate_offense(&ctx.actor_key, base, now_ms, policy);
+    let (offense, action, containment) = match effective_mode {
         WafMode::Detect => return None,
         WafMode::Tarpit => {
-            let ttl = policy.classifier.tarpit_ttl_secs.max(1).min(max_ttl);
-            (ttl, tarpit_action_for_actor(&ctx.actor_key, ttl, policy), ContainmentState::Tarpitted)
+            let o = escalate(policy.classifier.tarpit_ttl_secs);
+            (o, tarpit_action_for_actor(&ctx.actor_key, o.ttl_secs, policy), ContainmentState::Tarpitted)
         }
         WafMode::Block => {
-            let ttl = policy.classifier.block_ttl_secs.max(1).min(max_ttl);
-            (ttl, drop_action_for_ip(ctx.client_ip, ttl, policy), ContainmentState::Blocked)
+            let o = escalate(policy.classifier.block_ttl_secs);
+            (o, drop_action_for_ip(ctx.client_ip, o.ttl_secs, policy), ContainmentState::Blocked)
         }
     };
+    let ttl_secs = offense.ttl_secs;
 
-    let now_ms = now_unix_ms();
     let canary_id = deterministic_canary_id(
         &state.node_secret,
         DLP_CANARY_DOMAIN,
@@ -218,7 +219,7 @@ fn enforce_dlp_finding(
             actor: ctx.actor_key.clone(),
             actor_class: ActorClass::HumanAttacker,
             containment,
-            offense_count: 1,
+            offense_count: offense.offense_count,
             canary_id: Some(canary_id),
             canary_kind: Some(CanaryKind::SemanticNonce),
             action: Some(action),
@@ -230,7 +231,7 @@ fn enforce_dlp_finding(
             Ok(permit) => {
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Err(err) = store.record_trip_and_enqueue_atomic_async(&trip, &[cmd], &audit).await {
+                    if let Err(err) = store.record_offense_trip_async(&trip, &[cmd], &audit, offense.record).await {
                         tracing::warn!(error = %err, "failed to persist response DLP enforcement to SQLite");
                     }
                 });

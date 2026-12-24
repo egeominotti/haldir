@@ -6,6 +6,25 @@
 #   - Haldir data-plane check listener (/_haldir/check ONLY) listens on 127.0.0.1:9091
 #   - Haldir control-plane admin listener (/metrics, /_haldir/ingest/canary-trip) stays on 127.0.0.1:9090
 #   - Haldir tarpit/standalone listener listens on 127.0.0.1:8080
+#
+# WARNING: this setup does NOT fail open. Traefik's forwardAuth has no such option and no timeout
+# setting (checked with v3.8.3): while Haldir is stopped every visitor gets a 500, and while it
+# accepts connections but hangs every visitor waits 30 s for that 500. Do not work around it with
+# the `errors` or `retry` middleware: `errors` turns a POST into a GET without its body and also
+# catches the app's own errors, and `retry` can send a request to the app twice.
+# To survive a stopped Haldir, run it with `mode = "inline"` (listen_addr 127.0.0.1:8080,
+# upstream_url http://127.0.0.1:3000) and use Traefik's health-checked failover instead of
+# forwardAuth. Visitors then see errors (502) only until a health check has failed, about 2 s after
+# Haldir stops, and no request is sent twice:
+#   routers:
+#     app-router: { rule: "Host(`example.internal`)", entryPoints: [websecure],
+#                   middlewares: [haldir-strip-untrusted], service: haldir-or-app-svc }
+#   services:
+#     haldir-or-app-svc: { failover: { service: haldir-inline-svc, fallback: real-app-svc } }
+#     haldir-inline-svc:
+#       loadBalancer:
+#         servers: [{ url: "http://127.0.0.1:8080" }]
+#         healthCheck: { path: /healthz, port: 9091, interval: 1s, timeout: 250ms }
 
 http:
   middlewares:

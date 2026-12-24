@@ -6,6 +6,7 @@ use super::codec::{
     u64_to_i64,
 };
 use super::msg::QueuedTrip;
+use super::ops_offenses::op_save_offense;
 
 /// Upper bound on the trips sharing one transaction, so other writers get their turn.
 pub(super) const MAX_TRIP_BATCH: usize = 256;
@@ -43,9 +44,10 @@ fn abort(batch: impl IntoIterator<Item = QueuedTrip>, err: &rusqlite::Error) {
     }
 }
 
-/// Writes one trip, its enforcement commands and its audit event, or nothing at all.
+/// Writes one trip, its enforcement commands, its audit event and the offence history of the
+/// address, or nothing at all.
 fn record_one(batch: &mut Transaction<'_>, item: &QueuedTrip) -> Result<(), StorageError> {
-    let QueuedTrip { trip, cmds, audit, .. } = item;
+    let QueuedTrip { trip, cmds, audit, offense, .. } = item;
     // Prepare and validate all fields before the first write.
     let trip_ts = u64_to_i64("canary_trips.timestamp_ms", trip.timestamp_ms)?;
     let trip_actor = serialize_actor_key(&canonical_actor_key(&trip.actor))?;
@@ -141,6 +143,10 @@ fn record_one(batch: &mut Transaction<'_>, item: &QueuedTrip) -> Result<(), Stor
             audit.reason,
             audit_record_json,
         ])?;
+    }
+
+    if let Some(record) = offense {
+        op_save_offense(&tx, record)?;
     }
 
     tx.commit()?;

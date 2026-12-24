@@ -259,29 +259,6 @@ fn check_service_user_readability(
     _cfg_path: &Path, _db_path: &Path, _cfg: &HaldirConfig, _checks: &mut Vec<DoctorCheck>, _healthy: &mut bool,
 ) {}
 
-/// Returns `Some(true)` on Linux kernels `>= 5.14` supporting modern Tetragon `matchBinaries`.
-pub fn linux_kernel_supports_tetragon_match_binaries(osrelease: &str) -> Option<bool> {
-    let mut parts = osrelease.trim().split('.');
-    let major: u32 = parts.next()?.parse().ok()?;
-    let minor: u32 = parts.next()?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
-    Some((major, minor) >= (5, 14))
-}
-
-pub(crate) fn check_tetragon_kernel_compat(cfg: &HaldirConfig, checks: &mut Vec<DoctorCheck>) {
-    #[cfg(target_os = "linux")]
-    if cfg.tetragon.enabled
-        && let Ok(rel) = fs::read_to_string("/proc/sys/kernel/osrelease")
-        && linux_kernel_supports_tetragon_match_binaries(&rel) == Some(false)
-    {
-        checks.push(DoctorCheck {
-            name: "tetragon", status: "warn",
-            detail: format!("Linux {} uses legacy bpf_generic_kprobe_v53 where Tetragon matchBinaries may not match; upgrade kernel to 6.1+ for reliable anti-RCE enforcement", rel.trim()),
-        });
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (cfg, checks);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

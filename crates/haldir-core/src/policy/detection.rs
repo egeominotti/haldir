@@ -2,6 +2,10 @@ use serde::{Deserialize, Serialize};
 
 use super::ConfigError;
 
+/// Addresses change hands: a history older than this says little about who uses one today.
+/// Upper bound of `classifier.offense_decay_secs`.
+pub const MAX_OFFENSE_DECAY_SECS: u64 = 30 * 86_400;
+
 /// Cryptographic canary key-rotation and route prefix configuration (`[canary]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -44,6 +48,8 @@ pub struct ClassifierConfig {
     pub block_ttl_secs: u64,
     pub tarpit_ttl_secs: u64,
     pub max_ttl_secs: u64,
+    /// Quiet time after the last ban of an address before its earlier offences are forgotten.
+    pub offense_decay_secs: u64,
     pub scanner_median_interval_ms: u64,
     pub scanner_min_events: usize,
     pub ai_pause_min_ms: u64,
@@ -58,6 +64,7 @@ impl Default for ClassifierConfig {
             block_ttl_secs: 3600,
             tarpit_ttl_secs: 1800,
             max_ttl_secs: 86_400,
+            offense_decay_secs: 86_400,
             scanner_median_interval_ms: 150,
             scanner_min_events: 5,
             ai_pause_min_ms: 1500,
@@ -86,6 +93,12 @@ impl ClassifierConfig {
             return Err(ConfigError::InvalidValue {
                 field: "classifier.max_ttl_secs",
                 reason: "must be >= block_ttl_secs and >= tarpit_ttl_secs",
+            });
+        }
+        if !(1..=MAX_OFFENSE_DECAY_SECS).contains(&self.offense_decay_secs) {
+            return Err(ConfigError::InvalidValue {
+                field: "classifier.offense_decay_secs",
+                reason: "must be between 1 and 2592000 (30 days)",
             });
         }
         if self.scanner_median_interval_ms == 0 {

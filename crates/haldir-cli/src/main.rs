@@ -1,8 +1,10 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
+use haldir_cli::config_lookup::load_located_config;
 use haldir_cli::init::run_init_auto;
 use haldir_cli::ops_dispatch::{
     dispatch_bans, dispatch_doctor, dispatch_emit_bait, dispatch_eval, dispatch_peer,
@@ -14,11 +16,11 @@ use haldir_cli::top::{TopOptions, run_top};
 use haldir_cli::{
     BaitFormat, CanaryAction, Cli, CliError, Commands, HaldirRuntime, RuntimeOptions,
     UpdateOptions, apply_runtime_sandbox, format_canaries_table, format_check_output,
-    generate_canary, init_tracing, list_canaries_at, load_secrets_for_config, plant_canaries,
+    generate_canary, init_tracing, list_canaries, load_secrets_for_config, plant_canaries,
     resolve_sqlite_path_for_config, revoke_canary, run_check_dry_run_full,
     run_until_shutdown_with_reload, test_alert_cmd,
 };
-use haldir_core::DeploymentMode;
+use haldir_core::{DeploymentMode, HaldirConfig};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -41,6 +43,13 @@ fn run_with_runtime<T, F: std::future::Future<Output = Result<T, CliError>>>(
     rt.block_on(fut)
 }
 
+/// Loads the configuration with a relative database path resolved next to the configuration file.
+fn load_with_database(config: Option<&Path>) -> Result<HaldirConfig, CliError> {
+    let (path, mut cfg) = load_located_config(config)?;
+    cfg.storage.sqlite_path = resolve_sqlite_path_for_config(&path, &cfg).to_string_lossy().into_owned();
+    Ok(cfg)
+}
+
 fn dispatch(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Commands::Init { output, data_dir, force, profile, auto } => {
@@ -48,7 +57,7 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             Ok(())
         }
         Commands::ValidateConfig { config } => {
-            let cfg = load_config_file(&config)?;
+            let (_, cfg) = load_located_config(config.as_deref())?;
             println!(
                 "valid config: mode={:?} shadow_mode={} http={} ssh={} tetragon={}",
                 cfg.mode, cfg.shadow_mode, cfg.http.enabled, cfg.ssh.enabled, cfg.tetragon.enabled
@@ -76,23 +85,23 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
         }
         Commands::Canary { action } => match action {
             CanaryAction::Generate { kind, config, pubkey } => {
-                let out = generate_canary(kind, &load_config_file(&config)?, pubkey.as_deref())?;
+                let out = generate_canary(kind, &load_with_database(config.as_deref())?, pubkey.as_deref())?;
                 println!("{}", serde_json::to_string_pretty(&out)?);
                 Ok(())
             }
             CanaryAction::Revoke { id, config } => {
-                let out = revoke_canary(&id, &load_config_file(&config)?)?;
+                let out = revoke_canary(&id, &load_with_database(config.as_deref())?)?;
                 println!("{}", serde_json::to_string_pretty(&out)?);
                 Ok(())
             }
             CanaryAction::List { config, json } => {
-                let path = resolve_sqlite_path_for_config(&config, &load_config_file(&config)?);
-                let rows = list_canaries_at(&path)?;
+                let rows = list_canaries(&load_with_database(config.as_deref())?)?;
                 if json { println!("{}", serde_json::to_string_pretty(&rows)?); } else { print!("{}", format_canaries_table(&rows)); }
                 Ok(())
             }
             CanaryAction::Plant { config, dir, tetragon_out, force } => {
-                let out = plant_canaries(&config, &load_config_file(&config)?, &dir, tetragon_out.as_deref(), force)?;
+                let (config, cfg) = load_located_config(config.as_deref())?;
+                let out = plant_canaries(&config, &cfg, &dir, tetragon_out.as_deref(), force)?;
                 println!("{}", serde_json::to_string_pretty(&out)?);
                 Ok(())
             }
@@ -124,10 +133,10 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
         }
         Commands::Bans { action } => run_with_runtime(dispatch_bans(action)),
         Commands::Unban { target, config, cluster, json } => {
-            run_with_runtime(dispatch_unban(&config, &target, cluster, json))
+            run_with_runtime(dispatch_unban(config.as_deref(), &target, cluster, json))
         }
         Commands::Check { config, method, uri, headers, body, response_body, ip, json } => {
-            let cfg = load_config_file(&config)?;
+            let (config, cfg) = load_located_config(config.as_deref())?;
             let out = run_check_dry_run_full(
                 &config, &cfg, &method, &uri, &headers,
                 body.as_deref().map(str::as_bytes),
@@ -151,16 +160,16 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
         Commands::Status { config, json } => run_with_runtime(dispatch_status(config.as_deref(), json)),
         Commands::Reload { config, pid, json } => run_with_runtime(dispatch_reload(config.as_deref(), pid, json)),
         Commands::TestAlert { config } => {
-            let cfg = load_config_file(&config)?;
+            let (_, cfg) = load_located_config(config.as_deref())?;
             let out = run_with_runtime(test_alert_cmd(&cfg))?;
             println!("alert delivered (HTTP {}, format={})", out.http_status, out.format);
             Ok(())
         }
         Commands::EmitWpPlugin { config, output } => {
-            dispatch_emit_bait(&config, BaitFormat::Wordpress, output.as_deref())
+            dispatch_emit_bait(config.as_deref(), BaitFormat::Wordpress, output.as_deref())
         }
         Commands::EmitBait { format, config, output } => {
-            dispatch_emit_bait(&config, format, output.as_deref())
+            dispatch_emit_bait(config.as_deref(), format, output.as_deref())
         }
         Commands::Tetragon { action } => dispatch_tetragon(action),
         Commands::Peer { action } => run_with_runtime(dispatch_peer(action)),

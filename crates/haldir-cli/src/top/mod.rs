@@ -96,6 +96,9 @@ pub async fn run_top(opts: TopOptions) -> Result<(), CliError> {
         opts.metrics_url.as_deref(),
         opts.sqlite_path.as_deref(),
     );
+    if let (None, Some(path)) = (&opts.config_path, &cfg.config_source) {
+        crate::config_lookup::announce(path);
+    }
     let mut notes = Vec::new();
     if let Some(problem) = &cfg.problem {
         if opts.config_path.is_some() {

@@ -7,14 +7,6 @@ use haldir_enforce::{
     CrowdSecLapiEnforcer, Enforcer, FirewallCommandEnforcer, LocalBanEnforcer, PeerSyncEnforcer,
     PeerTlsClientConfig, WebhookEnforcer, WebhookEnforcerConfig,
 };
-use haldir_storage::SqliteStore;
-use haldir_tetragon::{
-    CorePipelineSink, GrpcStreamIngestor, JsonStreamIngestor, TetragonFilterConfig,
-    TetragonReloadHandle,
-};
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
-use tracing::warn;
 
 use crate::error::CliError;
 use crate::secrets::{LoadedSecrets, read_env_or_file};
@@ -223,72 +215,6 @@ fn require_env_or_file(var_name: &str, field: &str) -> Result<String, CliError> 
     let name = var_name.trim();
     if name.is_empty() { return Err(CliError::Secret(format!("{field} must not be empty"))); }
     read_env_or_file(name)?.ok_or_else(|| CliError::Secret(format!("{field} is configured but neither `{name}` nor `{name}_FILE` is set")))
-}
-
-pub(crate) fn spawn_retention_pruner(
-    cfg: &HaldirConfig,
-    store: &SqliteStore,
-    shutdown_rx: &watch::Receiver<bool>,
-    tasks: &mut Vec<JoinHandle<()>>,
-) {
-    let interval = Duration::from_secs(cfg.storage.prune_interval_secs.max(1));
-    let retention_ms = u64::from(cfg.storage.retention_days).saturating_mul(86_400_000);
-    let store = store.clone();
-    let mut rx = shutdown_rx.clone();
-    tasks.push(tokio::spawn(async move {
-        loop {
-            if *rx.borrow() {
-                break;
-            }
-            tokio::select! {
-                () = tokio::time::sleep(interval) => {
-                    if *rx.borrow() { break; }
-                    let cutoff_ms = now_unix_ms().saturating_sub(retention_ms);
-                    match store.prune_expired_async(cutoff_ms).await {
-                        Ok(stats) => tracing::debug!(?stats, cutoff_ms, "periodic SQLite retention prune completed"),
-                        Err(err) => warn!(error = %err, "periodic SQLite retention prune failed"),
-                    }
-                }
-                changed = rx.changed() => { if changed.is_err() || *rx.borrow() { break; } }
-            }
-        }
-    }));
-}
-
-pub(crate) fn spawn_tetragon_ingestors(
-    cfg: &HaldirConfig,
-    ban_table: &Arc<BanTable>,
-    store: &SqliteStore,
-    shutdown_rx: &watch::Receiver<bool>,
-    tasks: &mut Vec<JoinHandle<()>>,
-) -> Option<TetragonReloadHandle> {
-    if !cfg.tetragon.enabled {
-        return None;
-    }
-    let filter_cfg = TetragonFilterConfig::from(&cfg.tetragon);
-    let sink = CorePipelineSink::new(cfg.clone(), Arc::clone(ban_table), store.clone());
-    let reload = sink.reload_handle();
-    if let Some(json_path) = cfg.tetragon.json_log_path.clone() {
-        let f_cfg = filter_cfg.clone();
-        let s = sink.clone();
-        let rx = shutdown_rx.clone();
-        tasks.push(tokio::spawn(async move {
-            if let Err(err) = JsonStreamIngestor::tail_file(json_path, &f_cfg, &s, rx).await {
-                warn!(error = %err, "Tetragon JSONL ingestor exited with error");
-            }
-        }));
-    }
-    if let Some(grpc_endpoint) = cfg.tetragon.grpc_endpoint.clone() {
-        let rx = shutdown_rx.clone();
-        tasks.push(tokio::spawn(async move {
-            if let Err(err) =
-                GrpcStreamIngestor::connect_and_stream(grpc_endpoint, filter_cfg, sink, rx).await
-            {
-                warn!(error = %err, "Tetragon gRPC ingestor exited with error");
-            }
-        }));
-    }
-    Some(reload)
 }
 
 pub(crate) fn now_unix_ms() -> u64 {

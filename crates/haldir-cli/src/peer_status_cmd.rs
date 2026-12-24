@@ -5,9 +5,9 @@ use haldir_core::derive_peer_node_id;
 use haldir_http::inspect_pem_cert_serial_and_days;
 use serde::Serialize;
 
-use crate::doctor_cmd::{DoctorCheck, resolve_config_candidate};
+use crate::config_lookup::load_located_config;
+use crate::doctor_cmd::DoctorCheck;
 use crate::error::CliError;
-use crate::ops_dispatch::load_config_file;
 use crate::peer_anti_entropy::build_peer_mesh_client_for_config;
 use crate::runtime_wiring::now_unix_ms;
 use crate::secrets::load_secrets_for_config;
@@ -53,10 +53,7 @@ pub struct PeerFleetStatusOutput {
 /// Probes local daemon health + certificate expiry and queries every configured peer via
 /// authenticated PQ-mTLS + `ML-DSA-65` `GET /_haldir/ingest/peer-health`.
 pub async fn run_peer_status(explicit_config: Option<&Path>) -> Result<PeerFleetStatusOutput, CliError> {
-    let cfg_path = resolve_config_candidate(explicit_config).ok_or_else(|| {
-        CliError::Config("no haldir.toml found (pass --config <path>)".to_owned())
-    })?;
-    let cfg = load_config_file(&cfg_path)?;
+    let (cfg_path, cfg) = load_located_config(explicit_config)?;
     let secrets = load_secrets_for_config(&cfg)?;
     let local_node_id = derive_peer_node_id(&secrets.node_secret);
     let now_secs = (now_unix_ms() / 1_000) as i64;

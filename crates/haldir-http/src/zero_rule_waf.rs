@@ -9,12 +9,13 @@ use haldir_core::policy::MAX_WAF_INSPECT_POST_BODY_BYTES;
 use haldir_core::{
     HaldirConfig, WafFinding, WafFindingKind, WafMode, WafRequestView, inspect_request,
     ipv6_prefix_cidr_for_ip, is_clean_static_asset_request, is_path_excluded,
-    is_probeable_script_path, script_probe_path_hash,
+    is_probeable_script_path, is_suspicious_secret_path, script_probe_path_hash,
 };
 
 use crate::auth_check::{block_response, tarpit_response};
 use crate::decisions::count_waf_decision;
 use crate::http_guards::{body_read_error_response, drop_close_response};
+use crate::login_attempts::check_login_submission;
 use crate::persist::now_unix_ms;
 use crate::state::{HttpState, RequestContext};
 use crate::waf_enforce::{apply_waf_finding, serve_waf_tarpit};
@@ -171,6 +172,9 @@ fn detect_waf_finding(
     if let Some(finding) = inspect_request(&policy.waf, &view) {
         return Some(finding);
     }
+    if let Some(finding) = check_login_submission(state, policy, ctx, method, path) {
+        return Some(finding);
+    }
     if policy.waf.script_probe_threshold > 0 {
         let wp_cookie = headers
             .get_all(COOKIE)
@@ -181,7 +185,8 @@ fn detect_waf_finding(
                     .windows(20)
                     .any(|w| w.eq_ignore_ascii_case(b"wordpress_logged_in_"))
             });
-        if is_probeable_script_path(path, wp_cookie) {
+        let is_secret_file = is_suspicious_secret_path(path);
+        if is_secret_file || is_probeable_script_path(path, wp_cookie) {
             let probe_key =
                 ipv6_prefix_cidr_for_ip(ctx.client_ip, policy.enforce.ipv6_prefix_ban_len)
                     .map_or(ctx.client_ip, |c| c.network());
@@ -199,7 +204,11 @@ fn detect_waf_finding(
             if exceeded {
                 return Some(WafFinding {
                     kind: WafFindingKind::ScriptProbeFlood,
-                    fingerprint: "probe:distinct_scripts_exceeded",
+                    fingerprint: if is_secret_file {
+                        "probe:distinct_secret_files_exceeded"
+                    } else {
+                        "probe:distinct_scripts_exceeded"
+                    },
                     location: "path",
                 });
             }

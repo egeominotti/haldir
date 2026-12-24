@@ -161,6 +161,8 @@ pub(crate) async fn handle_ingest_canary_trip(
         &source,
         cmds,
         audit,
+        None,
+        None,
     )
     .await
     {

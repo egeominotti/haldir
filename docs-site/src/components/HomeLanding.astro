@@ -72,6 +72,9 @@ const PROXIES = [
     proxy_set_header X-Original-URI $request_uri;
     proxy_set_header X-Haldir-Client-IP $remote_addr;
     proxy_set_header X-JA4 "";
+    proxy_connect_timeout 50ms;
+    proxy_read_timeout 250ms;
+    error_page 500 502 503 504 = @haldir_no_answer; # return 204: fail open
 }
 location / {
     auth_request /_haldir/check;
@@ -107,6 +110,7 @@ location / {
         }
         reverse_proxy 127.0.0.1:3000 { flush_interval -1 }
     }
+    # The full file adds timeouts and handle_errors: fail open
 }`,
   },
   {
@@ -124,7 +128,8 @@ location / {
     RequestHeader unset Connection
     RequestHeader unset X-JA4
     RequestHeader unset X-Haldir-Client-IP
-    RequestHeader set X-Haldir-Client-IP "%{REMOTE_ADDR}s"
+    RequestHeader set X-Haldir-Client-IP "expr=%{REMOTE_ADDR}"
+    # The full file adds the app as hot standby: fail open
     ProxyPass / http://127.0.0.1:8080/ flushpackets=on
     ProxyPassReverse / http://127.0.0.1:8080/
 </VirtualHost>`,
@@ -135,7 +140,7 @@ location / {
     file: 'traefik.yml',
     cmd: 'sh install.sh --print-proxy traefik',
     anchor: 'traefik',
-    note: 'Uses 418 to preserve upstream 403s.',
+    note: 'Uses 418 to preserve upstream 403s. forwardAuth cannot fail open: see the docs.',
     linkLabel: 'Traefik docs',
     code: `http:
   middlewares:
@@ -156,7 +161,7 @@ location / {
     file: 'envoy.yaml',
     cmd: 'sh install.sh --print-proxy envoy',
     anchor: 'envoy',
-    note: 'Fail-open, 50ms check timeout. Routing to the maze needs a Lua or Wasm filter.',
+    note: 'Fail-open, 250ms check timeout. Routing to the maze needs a Lua or Wasm filter.',
     linkLabel: 'Envoy docs',
     code: `http_filters:
   - name: envoy.filters.http.ext_authz
@@ -165,7 +170,7 @@ location / {
       transport_api_version: V3
       failure_mode_allow: true
       http_service:
-        server_uri: { uri: http://127.0.0.1:9091, cluster: haldir_check, timeout: 0.05s }
+        server_uri: { uri: http://127.0.0.1:9091, cluster: haldir_check, timeout: 0.25s }
         path_prefix: /_haldir/check`,
   },
   {
@@ -174,13 +179,13 @@ location / {
     file: 'haproxy.cfg',
     cmd: 'sh install.sh --print-proxy haproxy',
     anchor: 'haproxy',
-    note: 'Needs your own lua.haldir_check script and http.proxy_protocol_v2 = true.',
+    note: 'Fail-open. Extract the Lua action included in the file and set http.proxy_protocol_v2 = true.',
     linkLabel: 'HAProxy docs',
     code: `frontend http_ingress
     bind *:443 ssl crt /etc/ssl/certs/site.pem
     http-request lua.haldir_check if { path_beg / }
-    use_backend haldir_tarpit if { var(txn.haldir_action) -m str tarpit }
     http-request deny deny_status 403 if { var(txn.haldir_decision) -m str block }
+    use_backend haldir_tarpit if { var(txn.haldir_action) -m str tarpit }
     default_backend real_app
 
 backend haldir_tarpit

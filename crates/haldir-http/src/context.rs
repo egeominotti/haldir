@@ -6,6 +6,7 @@ use haldir_core::actor::compute_http_fingerprint_iter;
 use haldir_core::{ActorKey, DeploymentMode, canonical_ip, validate_ja4_trusted};
 use ipnet::IpNet;
 
+use crate::audit_log::audit_method;
 use crate::persist::sha256_bytes;
 use crate::state::{HttpState, PeerInfo, RequestContext};
 
@@ -84,6 +85,7 @@ pub(crate) fn resolve_request_context(
         trusted_peer,
         actor_key,
         fingerprint,
+        method: audit_method(method),
     }
 }
 

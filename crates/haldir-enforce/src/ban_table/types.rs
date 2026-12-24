@@ -19,6 +19,10 @@ impl RuleEntry {
     pub(super) const fn is_active(self, now_ms: u64) -> bool {
         now_ms < self.expires_at_ms
     }
+
+    pub(super) const fn is_recent(self, window_ms: u64, now_ms: u64) -> bool {
+        self.is_active(now_ms) && now_ms < self.created_at_ms.saturating_add(window_ms)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

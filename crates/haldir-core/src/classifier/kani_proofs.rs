@@ -109,6 +109,7 @@ fn symbolic_inline_policy(allow_net: Ipv4Net) -> HaldirConfig {
             busy_timeout_ms: 1,
             retention_days: 1,
             prune_interval_secs: 1,
+            max_event_rows: 0,
         },
         llm: crate::policy::LlmConfig::default(),
         canary: crate::policy::CanaryConfig {
@@ -180,7 +181,8 @@ fn symbolic_inline_policy(allow_net: Ipv4Net) -> HaldirConfig {
 /// and monotonic epoch escalation over the pure classifier decision helpers (including
 /// dual-stack IPv4-mapped IPv6 allowlist canonicalization).
 #[kani::proof]
-#[kani::unwind(6)]
+// `WafConfig::default()` copies nine login paths: nine iterations plus the exit check.
+#[kani::unwind(10)]
 fn verify_allowlist_and_zero_fp_invariants() {
     let Ok(allow_net) = Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 0), 8) else {
         return;

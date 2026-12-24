@@ -1,7 +1,8 @@
 #![no_main]
 
 use haldir_core::{
-    CanonicalError, contains_encoded_or_raw_null, normalize_path, normalize_path_cow,
+    CanonicalError, MAX_AUDIT_PATH_BYTES, audit_safe_path, contains_encoded_or_raw_null,
+    normalize_path, normalize_path_cow,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -19,6 +20,10 @@ fn exercise(input: &str) {
         (Err(e1), Err(e2)) => assert_eq!(e1, e2),
         _ => panic!("normalize_path and normalize_path_cow diverged"),
     }
+
+    let logged = audit_safe_path(input);
+    assert!(logged.len() <= MAX_AUDIT_PATH_BYTES);
+    assert!(!logged.contains(['?', '#']) && !logged.chars().any(char::is_control));
 
     if has_null {
         assert_eq!(owned, Err(CanonicalError::NullByte));

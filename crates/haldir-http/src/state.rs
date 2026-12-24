@@ -8,7 +8,7 @@ use arc_swap::{ArcSwap, Guard};
 use haldir_core::{
     ActorKey, ActorState, AdaptiveRateGuard, CanaryEngine, CanaryKind, CognitiveTarpit,
     DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_SEMANTIC_SCOPE, DeploymentMode, HaldirConfig,
-    HttpConfig, McpSessionProgress, PassiveOnlySanitizer, RouterState, ScriptProbeGuard,
+    HttpConfig, LoginAttemptGuard, McpSessionProgress, PassiveOnlySanitizer, RouterState, ScriptProbeGuard,
     derive_stealth_bait_prefix, format_stealth_bait_path, format_stealth_html_comment,
     format_stealth_link_header,
 };
@@ -21,6 +21,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::persist::deterministic_canary_id;
 use crate::sentinel_client::SentinelHandle;
+use crate::waf_log::WafDetectionLog;
 
 const DEFAULT_PROXY_V2_TIMEOUT_MS: u64 = 250;
 const DEFAULT_TLS_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
@@ -187,7 +188,9 @@ pub(crate) struct HttpState {
     pub(crate) waf_rate_guard: Arc<Mutex<AdaptiveRateGuard>>,
     pub(crate) waf_script_probe_guard: Arc<Mutex<ScriptProbeGuard>>,
     pub(crate) waf_not_found_probe_guard: Arc<Mutex<ScriptProbeGuard>>,
+    pub(crate) waf_login_guard: Arc<Mutex<LoginAttemptGuard>>,
     pub(crate) sentinel: Option<SentinelHandle>,
+    pub(crate) waf_log: Arc<WafDetectionLog>,
 }
 
 impl HttpState {
@@ -239,6 +242,8 @@ pub(crate) struct RequestContext {
     pub(crate) trusted_peer: bool,
     pub(crate) actor_key: ActorKey,
     pub(crate) fingerprint: Option<[u8; 16]>,
+    /// Method of the visitor's request, reduced to a fixed set of names for the logs.
+    pub(crate) method: &'static str,
 }
 
 /// Precomputed deterministic startup/admin stealth web-bait metadata cached behind `ArcSwap`

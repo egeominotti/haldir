@@ -6,6 +6,7 @@
 
 mod admin_guard;
 pub mod admin_ops;
+mod audit_log;
 pub mod auth_check;
 pub mod camouflage_probe;
 mod conn;
@@ -19,8 +20,10 @@ pub mod inline_proxy;
 mod internal_api_bait;
 pub mod listener;
 mod llm_tarpit;
+mod login_attempts;
 pub mod mcp;
 mod mcp_rpc;
+mod nat_escalation;
 mod peer_auth;
 mod peer_mesh;
 mod peer_sync;
@@ -46,6 +49,7 @@ mod vlm_svg;
 pub mod vlm_traps;
 pub mod waf_bridge;
 mod waf_enforce;
+mod waf_log;
 mod ws_proxy;
 pub mod zero_rule_waf;
 

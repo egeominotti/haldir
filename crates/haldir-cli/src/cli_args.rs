@@ -11,9 +11,9 @@ use crate::tetragon_policy::TetragonPolicyMode;
 pub enum BansAction {
     /// List active bans from the live daemon (falling back to SQLite WAL).
     List {
-        /// Path to haldir.toml.
-        #[arg(long, default_value = "haldir.toml")]
-        config: PathBuf,
+        /// Path to haldir.toml (default: `./haldir.toml`, then `/etc/haldir/haldir.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
         /// Emit machine-readable JSON output.
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -22,9 +22,9 @@ pub enum BansAction {
     Unban {
         /// IP address (IPv4/IPv6) or CIDR prefix (e.g. `2001:db8::/64`) to unban.
         target: String,
-        /// Path to haldir.toml.
-        #[arg(long, default_value = "haldir.toml")]
-        config: PathBuf,
+        /// Path to haldir.toml (default: `./haldir.toml`, then `/etc/haldir/haldir.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
         /// Also propagate a signed cluster unban across all configured `[enforce] peer_urls`.
         #[arg(long, default_value_t = false)]
         cluster: bool,
@@ -39,18 +39,18 @@ pub enum BansAction {
         /// Ban TTL in seconds.
         #[arg(long, default_value_t = 3600)]
         ttl_secs: u64,
-        /// Path to haldir.toml.
-        #[arg(long, default_value = "haldir.toml")]
-        config: PathBuf,
+        /// Path to haldir.toml (default: `./haldir.toml`, then `/etc/haldir/haldir.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
         /// Emit machine-readable JSON output.
         #[arg(long, default_value_t = false)]
         json: bool,
     },
     /// List dead-letter outbox rows that exhausted retries.
     DeadLetters {
-        /// Path to haldir.toml.
-        #[arg(long, default_value = "haldir.toml")]
-        config: PathBuf,
+        /// Path to haldir.toml (default: `./haldir.toml`, then `/etc/haldir/haldir.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
         /// Maximum dead-letter rows to list.
         #[arg(long, default_value_t = 50)]
         limit: usize,
@@ -60,9 +60,9 @@ pub enum BansAction {
     },
     /// Requeue all dead-letter outbox rows back to pending for immediate retry.
     RequeueDeadLetters {
-        /// Path to haldir.toml.
-        #[arg(long, default_value = "haldir.toml")]
-        config: PathBuf,
+        /// Path to haldir.toml (default: `./haldir.toml`, then `/etc/haldir/haldir.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
 }
 
@@ -74,9 +74,9 @@ pub enum CanaryAction {
         /// Category of canary artifact to generate.
         #[arg(long, value_enum)]
         kind: CanaryKindArg,
-        /// Path to haldir.toml.
+        /// Path to haldir.toml (default: `./haldir.toml`, then `/etc/haldir/haldir.toml`).
         #[arg(long)]
-        config: PathBuf,
+        config: Option<PathBuf>,
         /// SSH public-key SHA-256 fingerprint (required for `--kind ssh-pubkey`).
         #[arg(long)]
         pubkey: Option<String>,
@@ -86,24 +86,24 @@ pub enum CanaryAction {
         /// 16-character lowercase/uppercase hex CanaryId.
         #[arg(long)]
         id: String,
-        /// Path to haldir.toml.
+        /// Path to haldir.toml (default: `./haldir.toml`, then `/etc/haldir/haldir.toml`).
         #[arg(long)]
-        config: PathBuf,
+        config: Option<PathBuf>,
     },
     /// List all registered canaries (active and revoked) stored in SQLite.
     List {
-        /// Path to haldir.toml.
-        #[arg(long, default_value = "haldir.toml")]
-        config: PathBuf,
+        /// Path to haldir.toml (default: `./haldir.toml`, then `/etc/haldir/haldir.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
         /// Emit machine-readable JSON output.
         #[arg(long, default_value_t = false)]
         json: bool,
     },
     /// Plant realistic host decoy credential files and emit a Cilium Tetragon TracingPolicy.
     Plant {
-        /// Path to haldir.toml.
-        #[arg(short, long, default_value = "haldir.toml")]
-        config: PathBuf,
+        /// Path to haldir.toml (default: `./haldir.toml`, then `/etc/haldir/haldir.toml`).
+        #[arg(short, long)]
+        config: Option<PathBuf>,
         /// Directory where decoy credential files will be planted.
         #[arg(long)]
         dir: PathBuf,
@@ -160,7 +160,7 @@ impl From<SimModeArg> for DeploymentMode {
 pub enum TetragonAction {
     /// Emit a backend-agnostic Cilium Tetragon TracingPolicy blocking 0-day RCE, fileless exec, and privesc.
     EmitRcePolicy {
-        /// Policy mode: `detect` (audit-only soak) or `enforce` (`Sigkill`).
+        /// Policy mode: `detect` (audit-only soak) or `enforce` (`Sigkill`, except for the rules a normal service start also matches; the file lists them).
         #[arg(long, value_enum, default_value_t = TetragonPolicyMode::Detect)]
         mode: TetragonPolicyMode,
         /// Backend binary prefix to protect (repeatable; defaults to php-fpm/node/python/java/ruby/nginx/apache/caddy).
@@ -172,7 +172,7 @@ pub enum TetragonAction {
         /// Also add a non-loopback `tcp_connect` reverse-shell egress guard (air-gapped backends only; breaks SMTP/payment/update APIs unless allowlisted).
         #[arg(long, default_value_t = false)]
         deny_egress: bool,
-        /// Auto-detect live running & installed backend binaries (resolving symlinks + OpenJDK jspawnhelper).
+        /// Auto-detect live running & installed backend binaries (resolving symlinks + OpenJDK jspawnhelper). Run it while the services are up: shells of a `node` that is not running, or runs under npm/yarn/pnpm/pm2, are only reported.
         #[arg(long, default_value_t = false)]
         auto_detect: bool,
         /// Optional output path to write the YAML manifest (prints to stdout when omitted).

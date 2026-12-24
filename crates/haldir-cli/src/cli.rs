@@ -51,9 +51,9 @@ pub enum Commands {
     },
     /// Parse and validate a haldir.toml configuration file without starting listeners.
     ValidateConfig {
-        /// Path to haldir.toml.
+        /// Path to haldir.toml (default: `./haldir.toml`, then `/etc/haldir/haldir.toml`).
         #[arg(long)]
-        config: PathBuf,
+        config: Option<PathBuf>,
     },
     /// Manage cryptographic canary artifacts stored in SQLite.
     Canary {
@@ -141,9 +141,9 @@ pub enum Commands {
     Unban {
         /// IP address (IPv4/IPv6) or CIDR prefix (e.g. `2001:db8::/64`) to unban.
         target: String,
-        /// Path to haldir.toml.
-        #[arg(long, default_value = "haldir.toml")]
-        config: PathBuf,
+        /// Path to haldir.toml (default: `./haldir.toml`, then `/etc/haldir/haldir.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
         /// Also propagate a signed cluster unban across all configured `[enforce] peer_urls`.
         #[arg(long, default_value_t = false)]
         cluster: bool,
@@ -153,9 +153,9 @@ pub enum Commands {
     },
     /// Offline dry-run tester evaluating allowlist, path canonicalizer, canaries, exploit traps, and Zero-Rule WAF.
     Check {
-        /// Path to haldir.toml.
-        #[arg(long, default_value = "haldir.toml")]
-        config: PathBuf,
+        /// Path to haldir.toml (default: `./haldir.toml`, then `/etc/haldir/haldir.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
         /// HTTP method (default: GET).
         #[arg(long, default_value = "GET")]
         method: String,
@@ -246,15 +246,15 @@ pub enum Commands {
     },
     /// Send a synthetic connectivity test to the configured Slack, Discord, or OCSF alert sink.
     TestAlert {
-        /// Path to haldir.toml.
-        #[arg(long, default_value = "haldir.toml")]
-        config: PathBuf,
+        /// Path to haldir.toml (default: `./haldir.toml`, then `/etc/haldir/haldir.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
     /// Emit a zero-dependency WordPress mu-plugin (`haldir-canary-comment.php`) for HTML canary bait.
     EmitWpPlugin {
-        /// Path to haldir.toml.
-        #[arg(long, default_value = "haldir.toml")]
-        config: PathBuf,
+        /// Path to haldir.toml (default: `./haldir.toml`, then `/etc/haldir/haldir.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
         /// Optional output path (prints PHP source to stdout when omitted).
         #[arg(long)]
         output: Option<PathBuf>,
@@ -264,9 +264,9 @@ pub enum Commands {
         /// Target backend stack or proxy format.
         #[arg(long, value_enum, default_value_t = BaitFormat::Html)]
         format: BaitFormat,
-        /// Path to haldir.toml.
-        #[arg(long, default_value = "haldir.toml")]
-        config: PathBuf,
+        /// Path to haldir.toml (default: `./haldir.toml`, then `/etc/haldir/haldir.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
         /// Optional output path (prints snippet to stdout when omitted).
         #[arg(long)]
         output: Option<PathBuf>,

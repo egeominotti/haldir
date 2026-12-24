@@ -3,7 +3,7 @@ use std::sync::mpsc;
 
 use haldir_core::{
     ActorKey, ActorState, AuditRecord, CanaryId, CanaryTripRecord, EnforcementCommand,
-    RegisteredCanary, VfsDelta,
+    OffenseRecord, RegisteredCanary, VfsDelta,
 };
 use ipnet::IpNet;
 use tokio::sync::oneshot;
@@ -35,6 +35,7 @@ pub(super) struct QueuedTrip {
     pub(super) trip: Box<CanaryTripRecord>,
     pub(super) cmds: Vec<EnforcementCommand>,
     pub(super) audit: Box<AuditRecord>,
+    pub(super) offense: Option<OffenseRecord>,
     pub(super) reply: Reply<()>,
 }
 
@@ -56,6 +57,10 @@ pub(super) enum StoreMsg {
         cmd: Box<EnforcementCommand>,
         audit: Box<AuditRecord>,
         reply: Reply<()>,
+    },
+    LoadOffenses {
+        limit: usize,
+        reply: Reply<Vec<OffenseRecord>>,
     },
     ClaimPendingOutbox {
         now_ms: u64,
@@ -143,6 +148,10 @@ pub(super) enum StoreMsg {
     PruneExpired {
         cutoff_ms: u64,
         reply: Reply<PruneStats>,
+    },
+    PruneExcessEvents {
+        max_rows: u64,
+        reply: Reply<u64>,
     },
     ListAuditEvents {
         limit: usize,

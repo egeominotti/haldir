@@ -6,6 +6,7 @@ use tokio::sync::watch;
 use tracing::warn;
 
 use super::MAX_EVENT_LINE_BYTES;
+use super::event_time::event_time_ms;
 use crate::{IngestStats, ObservationSink, TetragonError, TetragonFilterConfig, map_json_event_with_forensics};
 
 #[cfg(unix)]
@@ -86,80 +87,122 @@ pub(super) async fn wait_poll_or_shutdown(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn drain_open_file<S>(
-    file: &mut File,
-    chunk: &mut [u8],
-    offset: &mut u64,
-    pending: &mut Vec<u8>,
-    discarding_oversized: &mut bool,
-    cfg: &TetragonFilterConfig,
-    sink: &S,
-    stats: &mut IngestStats,
-) -> Result<(), TetragonError>
-where
-    S: ObservationSink + ?Sized,
-{
-    loop {
-        let drained = file.read(chunk).await?;
-        if drained == 0 {
-            return Ok(());
-        }
-        *offset = offset.saturating_add(drained as u64);
-        feed_chunk_bytes(&chunk[..drained], pending, discarding_oversized, cfg, sink, stats).await;
-    }
+/// Splits the bytes of one file into lines and hands complete lines to the sink.
+pub(super) struct LineFeed<'a, S: ?Sized> {
+    cfg: &'a TetragonFilterConfig,
+    sink: &'a S,
+    pub stats: IngestStats,
+    pending: Vec<u8>,
+    discarding_oversized: bool,
+    /// Bytes of the current file read so far.
+    pub offset: u64,
+    /// Offset after the last complete line.
+    pub line_end: u64,
+    /// While catching up after a start: events with an earlier `time` are skipped.
+    pub not_before_ms: Option<u64>,
 }
 
-pub(super) async fn feed_chunk_bytes<S>(
-    mut slice: &[u8],
-    pending: &mut Vec<u8>,
-    discarding_oversized: &mut bool,
-    cfg: &TetragonFilterConfig,
-    sink: &S,
-    stats: &mut IngestStats,
-) where
-    S: ObservationSink + ?Sized,
-{
-    while let Some(pos) = slice.iter().position(|&b| b == b'\n') {
-        let segment = &slice[..pos];
-        slice = &slice[pos.saturating_add(1)..];
-
-        if *discarding_oversized {
-            *discarding_oversized = false;
-            pending.clear();
-            continue;
-        }
-
-        if pending.len().saturating_add(segment.len()) > MAX_EVENT_LINE_BYTES {
-            stats.parse_errors = stats.parse_errors.saturating_add(1);
-            warn!(
-                max_bytes = MAX_EVENT_LINE_BYTES,
-                "discarded oversized Tetragon JSONL event line"
-            );
-            pending.clear();
-            continue;
-        }
-
-        if pending.is_empty() {
-            process_raw_line(segment, cfg, sink, stats).await;
-        } else {
-            pending.extend_from_slice(segment);
-            process_raw_line(pending, cfg, sink, stats).await;
-            pending.clear();
+impl<'a, S: ObservationSink + ?Sized> LineFeed<'a, S> {
+    pub(super) fn new(cfg: &'a TetragonFilterConfig, sink: &'a S) -> Self {
+        Self {
+            cfg,
+            sink,
+            stats: IngestStats::default(),
+            pending: Vec::new(),
+            discarding_oversized: false,
+            offset: 0,
+            line_end: 0,
+            not_before_ms: None,
         }
     }
 
-    if !slice.is_empty() && !*discarding_oversized {
-        if pending.len().saturating_add(slice.len()) > MAX_EVENT_LINE_BYTES {
-            stats.parse_errors = stats.parse_errors.saturating_add(1);
-            warn!(
-                max_bytes = MAX_EVENT_LINE_BYTES,
-                "discarded oversized unterminated Tetragon JSONL line"
-            );
-            pending.clear();
-            *discarding_oversized = true;
-        } else {
-            pending.extend_from_slice(slice);
+    /// Goes on at `offset`, the start of a line, of another file or of a truncated one.
+    pub(super) fn restart_at(&mut self, offset: u64) {
+        self.offset = offset;
+        self.line_end = offset;
+        self.pending.clear();
+        self.discarding_oversized = false;
+    }
+
+    /// Reads `file` to its end, or until `shutdown`.
+    pub(super) async fn drain(
+        &mut self,
+        file: &mut File,
+        chunk: &mut [u8],
+        shutdown: Option<&watch::Receiver<bool>>,
+    ) -> Result<(), TetragonError> {
+        while !shutdown.is_some_and(|rx| *rx.borrow()) {
+            let drained = file.read(chunk).await?;
+            if drained == 0 {
+                break;
+            }
+            self.feed(&chunk[..drained]).await;
         }
+        Ok(())
+    }
+
+    pub(super) async fn feed(&mut self, chunk: &[u8]) {
+        if let Some(pos) = chunk.iter().rposition(|&b| b == b'\n') {
+            self.line_end = self.offset.saturating_add(pos as u64).saturating_add(1);
+        }
+        self.offset = self.offset.saturating_add(chunk.len() as u64);
+
+        let mut slice = chunk;
+        while let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+            let segment = &slice[..pos];
+            slice = &slice[pos.saturating_add(1)..];
+
+            if self.discarding_oversized {
+                self.discarding_oversized = false;
+                self.pending.clear();
+                continue;
+            }
+
+            if self.pending.len().saturating_add(segment.len()) > MAX_EVENT_LINE_BYTES {
+                self.stats.parse_errors = self.stats.parse_errors.saturating_add(1);
+                warn!(
+                    max_bytes = MAX_EVENT_LINE_BYTES,
+                    "discarded oversized Tetragon JSONL event line"
+                );
+                self.pending.clear();
+                continue;
+            }
+
+            if self.pending.is_empty() {
+                self.line(segment).await;
+            } else {
+                self.pending.extend_from_slice(segment);
+                let mut line = std::mem::take(&mut self.pending);
+                self.line(&line).await;
+                line.clear();
+                self.pending = line;
+            }
+        }
+
+        if !slice.is_empty() && !self.discarding_oversized {
+            if self.pending.len().saturating_add(slice.len()) > MAX_EVENT_LINE_BYTES {
+                self.stats.parse_errors = self.stats.parse_errors.saturating_add(1);
+                warn!(
+                    max_bytes = MAX_EVENT_LINE_BYTES,
+                    "discarded oversized unterminated Tetragon JSONL line"
+                );
+                self.pending.clear();
+                self.discarding_oversized = true;
+            } else {
+                self.pending.extend_from_slice(slice);
+            }
+        }
+    }
+
+    async fn line(&mut self, raw: &[u8]) {
+        if let Some(limit) = self.not_before_ms
+            && let Ok(text) = std::str::from_utf8(raw)
+            && event_time_ms(text).is_some_and(|time| time < limit)
+        {
+            self.stats.events_skipped = self.stats.events_skipped.saturating_add(1);
+            metrics::counter!("haldir_tetragon_events_skipped_total").increment(1);
+            return;
+        }
+        process_raw_line(raw, self.cfg, self.sink, &mut self.stats).await;
     }
 }

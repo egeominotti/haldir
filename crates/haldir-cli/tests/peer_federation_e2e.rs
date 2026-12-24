@@ -515,7 +515,7 @@ async fn test_peer_federation_pq_mtls_init_tls_issue_cert_sighup_and_public_http
 
     // 2. Fail-closed guard: plain `http://` to public IP or public DNS is rejected; `https://` & private IP allowed.
     assert!(PeerSyncEnforcer::new(
-        &["http://91.99.228.133:9092".to_owned()],
+        &["http://203.0.113.10:9092".to_owned()],
         shared_secret.clone(), "node-a".to_owned(), Duration::from_secs(2)
     ).is_err(), "plain http:// to public IP MUST fail closed");
     assert!(PeerSyncEnforcer::new(
@@ -523,7 +523,7 @@ async fn test_peer_federation_pq_mtls_init_tls_issue_cert_sighup_and_public_http
         shared_secret.clone(), "node-a".to_owned(), Duration::from_secs(2)
     ).is_err(), "plain http:// to public DNS MUST fail closed");
     assert!(PeerSyncEnforcer::new(
-        &["https://91.99.228.133:9092".to_owned()],
+        &["https://203.0.113.10:9092".to_owned()],
         shared_secret.clone(), "node-a".to_owned(), Duration::from_secs(2)
     ).is_ok());
     assert!(PeerSyncEnforcer::new(
@@ -718,7 +718,7 @@ async fn test_peer_federation_pq_mtls_init_tls_issue_cert_sighup_and_public_http
     // 7. `haldir doctor` on wildcard `0.0.0.0:9092` WITH PQ-mTLS + ML-DSA-65 emits `[OK] peer_tls` and ZERO `peer_bind` warning!
     let doc_cfg_path = dir.path().join("doctor_mtls.toml");
     let doc_toml = format!(
-        "mode = \"forward_auth\"\nshadow_mode = false\n[http]\nlisten_addr = \"127.0.0.1:0\"\nadmin_listen_addr = \"127.0.0.1:0\"\npeer_listen_addr = \"0.0.0.0:9092\"\npeer_tls_cert_path = \"{}\"\npeer_tls_key_path = \"{}\"\npeer_tls_client_ca_path = \"{}\"\npeer_ml_dsa_verify_keys = [\"{}\"]\n[ssh]\nenabled = false\n[storage]\nsqlite_path = \"{}\"\n[enforce]\npeer_urls = [\"https://49.12.69.133:9092\"]\npeer_secret_env = \"HALDIR_PEER_SECRET\"\npeer_ca_cert_path = \"{}\"\npeer_client_cert_path = \"{}\"\npeer_client_key_path = \"{}\"\n",
+        "mode = \"forward_auth\"\nshadow_mode = false\n[http]\nlisten_addr = \"127.0.0.1:0\"\nadmin_listen_addr = \"127.0.0.1:0\"\npeer_listen_addr = \"0.0.0.0:9092\"\npeer_tls_cert_path = \"{}\"\npeer_tls_key_path = \"{}\"\npeer_tls_client_ca_path = \"{}\"\npeer_ml_dsa_verify_keys = [\"{}\"]\n[ssh]\nenabled = false\n[storage]\nsqlite_path = \"{}\"\n[enforce]\npeer_urls = [\"https://203.0.113.20:9092\"]\npeer_secret_env = \"HALDIR_PEER_SECRET\"\npeer_ca_cert_path = \"{}\"\npeer_client_cert_path = \"{}\"\npeer_client_key_path = \"{}\"\n",
         init_out.nodes[0].cert_path,
         init_out.nodes[0].key_path,
         init_out.ca_cert_path,

@@ -57,7 +57,9 @@ impl SqliteStore {
         let trip = Box::new(trip.clone());
         let cmds = cmds.to_vec();
         let audit = Box::new(audit.clone());
-        self.call_sync(|reply| StoreMsg::RecordTripAtomic(QueuedTrip { trip, cmds, audit, reply }))
+        self.call_sync(|reply| {
+            StoreMsg::RecordTripAtomic(QueuedTrip { trip, cmds, audit, offense: None, reply })
+        })
     }
 
     pub async fn record_trip_and_enqueue_atomic_async(
@@ -66,11 +68,7 @@ impl SqliteStore {
         cmds: &[EnforcementCommand],
         audit: &AuditRecord,
     ) -> Result<(), StorageError> {
-        let trip = Box::new(trip.clone());
-        let cmds = cmds.to_vec();
-        let audit = Box::new(audit.clone());
-        self.call_async(|reply| StoreMsg::RecordTripAtomic(QueuedTrip { trip, cmds, audit, reply }))
-        .await
+        self.record_offense_trip_async(trip, cmds, audit, None).await
     }
 
     /// Returns pending outbox rows with `next_attempt_ms <= now_ms`, ordered by `id ASC`.
@@ -246,9 +244,10 @@ impl SqliteStore {
             .await
     }
 
-    /// Deletes expired `delivered`/`dead_letter` outbox rows, `audit_events`, `sessions` (and
-    /// their linked `vfs_overlays`), and unreferenced `canary_trips` at or before `cutoff_ms`.
-    /// Active `pending` outbox rows and overlays without an expired session row are preserved.
+    /// Deletes `delivered`/`dead_letter` outbox rows whose ban is over, `audit_events`, `sessions`
+    /// (and their linked `vfs_overlays`), unreferenced `canary_trips` and offence histories at or
+    /// before `cutoff_ms`. Active `pending` outbox rows and overlays without an expired session
+    /// row are preserved.
     pub fn prune_expired(&self, cutoff_ms: u64) -> Result<PruneStats, StorageError> {
         self.call_sync(|reply| StoreMsg::PruneExpired { cutoff_ms, reply })
     }

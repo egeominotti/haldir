@@ -1,11 +1,37 @@
 use std::net::IpAddr;
 
-use haldir_core::{AuditRecord, EnforcementCommand, RegisteredCanary};
+use haldir_core::{
+    AuditRecord, CanaryTripRecord, EnforcementCommand, OffenseRecord, RegisteredCanary,
+};
 use ipnet::IpNet;
 
-use super::{DeadLetterRow, SqliteStore, StorageError, StoreMsg};
+use super::{DeadLetterRow, QueuedTrip, SqliteStore, StorageError, StoreMsg};
 
 impl SqliteStore {
+    /// Like [`Self::record_trip_and_enqueue_atomic`], saving in the same transaction the offence
+    /// history of the banned address, so the next ban is longer after a restart too.
+    pub async fn record_offense_trip_async(
+        &self,
+        trip: &CanaryTripRecord,
+        cmds: &[EnforcementCommand],
+        audit: &AuditRecord,
+        offense: Option<OffenseRecord>,
+    ) -> Result<(), StorageError> {
+        let trip = Box::new(trip.clone());
+        let cmds = cmds.to_vec();
+        let audit = Box::new(audit.clone());
+        self.call_async(|reply| {
+            StoreMsg::RecordTripAtomic(QueuedTrip { trip, cmds, audit, offense, reply })
+        })
+        .await
+    }
+
+    /// Returns the most recent `limit` offence histories saved with
+    /// [`Self::record_offense_trip_async`].
+    pub async fn load_offenses_async(&self, limit: usize) -> Result<Vec<OffenseRecord>, StorageError> {
+        self.call_async(|reply| StoreMsg::LoadOffenses { limit, reply }).await
+    }
+
     /// Lists all registered canaries (active and revoked), ordered by creation time.
     pub fn list_all_canaries(&self) -> Result<Vec<RegisteredCanary>, StorageError> {
         self.load_all_canaries()
@@ -209,5 +235,21 @@ impl SqliteStore {
             reply,
         })
         .await
+    }
+
+    /// Deletes the oldest `audit_events` and `canary_trips` beyond the newest `max_rows` of each
+    /// table, in short transactions that let other writers in between, and returns how many were
+    /// removed. Bans and undelivered outbox rows (with their trips) are never touched.
+    pub async fn prune_excess_events_async(&self, max_rows: u64) -> Result<u64, StorageError> {
+        let mut total = 0u64;
+        loop {
+            let removed = self
+                .call_async(|reply| StoreMsg::PruneExcessEvents { max_rows, reply })
+                .await?;
+            if removed == 0 {
+                return Ok(total);
+            }
+            total = total.saturating_add(removed);
+        }
     }
 }

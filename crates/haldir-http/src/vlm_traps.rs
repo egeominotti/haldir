@@ -14,6 +14,7 @@ use serde::Deserialize;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
+use crate::audit_log::AuditRequest;
 use crate::context::{extract_all_credential_hashes, resolve_request_context};
 use crate::http_guards::{
     bad_request_close_response, body_read_error_response, drop_close_response,
@@ -177,6 +178,7 @@ pub(crate) async fn handle_verify_post(
             ctx.actor_key.clone(),
             Observation::CanaryTripped(canary_match.clone()),
             Some(canary_match),
+            AuditRequest::new(&ctx, "/_internal/verify"),
         );
         metrics::counter!("haldir_vlm_trap_trips_total").increment(1);
         for effect in effects {

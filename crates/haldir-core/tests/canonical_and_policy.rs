@@ -768,3 +768,12 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn storage_row_cap_has_a_default_and_rejects_values_that_would_erase_history() {
+    let parse = |storage: &str| HaldirConfig::from_toml(&format!("[storage]\n{storage}"));
+    assert_eq!(parse("retention_days = 30").expect("old file").storage.max_event_rows, 0);
+    assert_eq!(parse("max_event_rows = 0").expect("no cap").storage.max_event_rows, 0);
+    assert_eq!(parse("max_event_rows = 1000").expect("minimum").storage.max_event_rows, 1_000);
+    assert!(parse("max_event_rows = 999").is_err());
+}

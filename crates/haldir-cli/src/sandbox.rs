@@ -232,7 +232,7 @@ fn non_empty(val: Option<&str>) -> Option<&str> {
     val.map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn is_memory_sqlite_path(path: &str) -> bool {
+pub(crate) fn is_memory_sqlite_path(path: &str) -> bool {
     let trimmed = path.trim();
     trimmed.is_empty() || trimmed == ":memory:" || trimmed.starts_with("file::memory:")
 }

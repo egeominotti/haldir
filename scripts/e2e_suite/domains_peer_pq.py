@@ -88,7 +88,7 @@ def run_d15_pq_peer_mesh_and_soak(runner: SuiteRunner) -> None:
             pk2 = n2_dir / "data/haldir-mldsa65.pk"
             assert pk1.stat().st_size == 1952 and pk2.stat().st_size == 1952
 
-            # 3. Fail-closed public plaintext guard: `http://91.99.228.133:9092` must fail startup
+            # 3. Fail-closed public plaintext guard: `http://203.0.113.10:9092` must fail startup
             bad_cfg = d / "bad-public-http.toml"
             bad_cfg.write_text(f"""
 mode = "standalone"
@@ -100,7 +100,7 @@ enabled = false
 [storage]
 sqlite_path = "{d}/bad.db"
 [enforce]
-peer_urls = ["http://91.99.228.133:9092/_haldir/ingest/peer-sync"]
+peer_urls = ["http://203.0.113.10:9092/_haldir/ingest/peer-sync"]
 """)
             bad_cp = run_cmd([HALDIR_BIN, "run", "--config", str(bad_cfg), "--quiet"], env={"HALDIR_PEER_SECRET_FILE": str(secret_file)}, check=False)
             assert bad_cp.returncode != 0, "public plain http:// peer_url must fail closed"

@@ -17,6 +17,7 @@ use tracing::warn;
 
 use crate::admin_guard::has_json_content_type;
 use crate::http_guards::{body_read_error_response, read_bounded_body};
+use crate::login_attempts::forget_login_attempts;
 use crate::peer_auth::{is_valid_node_id, verify_peer_request_auth};
 use crate::peer_tls_verify::inspect_pem_cert_serial_and_days;
 use crate::persist::now_unix_ms;
@@ -91,6 +92,7 @@ pub(crate) async fn handle_peer_unban(
             (ip.to_string(), mem, st)
         }
         PeerUnbanTarget::Cidr(cidr) => {
+            forget_login_attempts(&state, cidr);
             let mut mem = state.ban_table.unban_cidr(cidr);
             let st = match &state.store {
                 Some(store) => match store.unban_cidr_async(cidr).await {
@@ -278,6 +280,7 @@ pub(crate) async fn handle_peer_audit(
 }
 
 fn clear_peer_ip_memory(state: &HttpState, ip: std::net::IpAddr) -> usize {
+    forget_login_attempts(state, ipnet::IpNet::from(haldir_core::canonical_ip(ip)));
     // Strictly acyclic lock order matching `persist.rs`: `actors -> BanTable::write_mu`.
     let mut guard = state.actors.lock().unwrap_or_else(|e| e.into_inner());
     guard.retain(|key, _| key.ip() != Some(ip));

@@ -7,7 +7,7 @@ use arc_swap::{ArcSwap, Guard};
 use haldir_core::{
     ActorClass, ActorKey, ActorState, AuditRecord, CanaryEngine, CanaryMatch, CanaryTripRecord,
     CoreEffect, EnforcementAction, HaldirConfig, Observation, ReservationId, RouterState,
-    VirtualFs, VirtualTimestamp, canonical_ip, evaluate,
+    VirtualFs, canonical_ip,
 };
 use haldir_enforce::BanTable;
 use haldir_llm::DeceptionLlm;
@@ -181,13 +181,13 @@ pub(crate) async fn evaluate_and_apply(
 ) -> Vec<CoreEffect> {
     let now_ms = now_unix_ms();
     let policy = state.policy();
-    let (next, effects, cmds, audit_opt) = {
+    let (next, effects, cmds, audit_opt, offense) = {
         let mut guard = state.actors.lock().unwrap_or_else(|e| e.into_inner());
         let prev = guard
             .get(&actor_key)
             .cloned()
             .unwrap_or_else(|| ActorState::new(actor_key.clone()));
-        let (next, effects) = evaluate(prev, obs, VirtualTimestamp(now_ms), &policy);
+        let (next, effects, offense) = state.ban_table.evaluate_offense(prev, obs, now_ms, &policy);
         if guard.len() >= MAX_TRACKED_ACTORS
             && !guard.contains_key(&actor_key)
             && let Some(evict_key) = guard
@@ -213,7 +213,7 @@ pub(crate) async fn evaluate_and_apply(
             // Strictly acyclic lock order: `actors -> BanTable::write_mu`.
             state.ban_table.apply_batch(&cmds, now_ms);
         }
-        (next, effects, cmds, audit_opt)
+        (next, effects, cmds, audit_opt, offense)
     };
 
     if let Some(store) = state.store.as_ref()
@@ -238,7 +238,7 @@ pub(crate) async fn evaluate_and_apply(
             kind: canary.kind, token_hash: canary.token_hash, source: canary.source,
             action, shadow_mode: policy.shadow_mode,
         };
-        if let Err(err) = store.record_trip_and_enqueue_atomic_async(&trip, &cmds, &audit).await {
+        if let Err(err) = store.record_offense_trip_async(&trip, &cmds, &audit, offense).await {
             warn!(error = %err, "failed to persist SSH canary trip to SQLite");
         }
     }

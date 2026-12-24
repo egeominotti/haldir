@@ -17,6 +17,26 @@ pub const DEFAULT_WAF_SCRIPT_PROBE_THRESHOLD: u32 = 6;
 /// Hard upper bound on `waf.script_probe_threshold` to keep per-IP probe slots fixed-size.
 pub const MAX_WAF_SCRIPT_PROBE_THRESHOLD: u32 = 32;
 
+/// Default credential submissions allowed per client in a rolling 24 hours (`0` disables).
+///
+/// The slowest attack seen in production, 400 attempts in 44 hours from one address, makes 218 a
+/// day; an office of 60 signing in twice a day with 1 in 10 mistyped makes 132.
+pub const DEFAULT_WAF_LOGIN_ATTEMPT_LIMIT: u32 = 150;
+
+/// Hard upper bound on `waf.login_attempt_limit`, well inside the guard's per-hour counters.
+pub const MAX_WAF_LOGIN_ATTEMPT_LIMIT: u32 = 10_000;
+
+/// Hard upper bound on entries in each `waf.login_*_paths` list, so matching stays cheap.
+pub const MAX_WAF_LOGIN_PATH_ENTRIES: usize = 64;
+
+/// Names of interactive sign-in endpoints across common stacks.
+const DEFAULT_LOGIN_PATHS: [&str; 9] = [
+    "login", "log-in", "log_in", "signin", "sign-in", "sign_in", "logon", "loginpost", "wp-login",
+];
+
+/// Endpoints where plugins and mobile apps legitimately outnumber a slow attack.
+const DEFAULT_LOGIN_OBSERVE_PATHS: [&str; 1] = ["xmlrpc"];
+
 /// Default bounded response prefix inspected by the opt-in inline Response Exfiltration / DLP guard.
 pub const DEFAULT_RESPONSE_DLP_MAX_BYTES: usize = 65_536;
 
@@ -64,6 +84,10 @@ pub struct WafConfig {
     pub inspect_post_body_bytes: usize,
     pub rate_limit_rpm: u32,
     pub script_probe_threshold: u32,
+    pub login_attempt_limit: u32,
+    pub login_paths: Vec<String>,
+    pub login_extra_paths: Vec<String>,
+    pub login_observe_paths: Vec<String>,
     pub exclude_paths: Vec<String>,
     pub response_dlp_enabled: bool,
     pub response_dlp_mode: WafMode,
@@ -86,6 +110,10 @@ impl Default for WafConfig {
             inspect_post_body_bytes: DEFAULT_WAF_INSPECT_POST_BODY_BYTES,
             rate_limit_rpm: DEFAULT_WAF_RATE_LIMIT_RPM,
             script_probe_threshold: DEFAULT_WAF_SCRIPT_PROBE_THRESHOLD,
+            login_attempt_limit: DEFAULT_WAF_LOGIN_ATTEMPT_LIMIT,
+            login_paths: DEFAULT_LOGIN_PATHS.map(str::to_owned).to_vec(),
+            login_extra_paths: Vec::new(),
+            login_observe_paths: DEFAULT_LOGIN_OBSERVE_PATHS.map(str::to_owned).to_vec(),
             exclude_paths: Vec::new(),
             response_dlp_enabled: false,
             response_dlp_mode: WafMode::Block,
@@ -115,6 +143,15 @@ impl WafConfig {
                 reason: "must be <= 32",
             });
         }
+        if self.login_attempt_limit > MAX_WAF_LOGIN_ATTEMPT_LIMIT {
+            return Err(ConfigError::InvalidValue {
+                field: "waf.login_attempt_limit",
+                reason: "must be <= 10000",
+            });
+        }
+        validate_login_paths("waf.login_paths", &self.login_paths)?;
+        validate_login_paths("waf.login_extra_paths", &self.login_extra_paths)?;
+        validate_login_paths("waf.login_observe_paths", &self.login_observe_paths)?;
         if self.exclude_paths.iter().any(|path| path.trim().is_empty()) {
             return Err(ConfigError::InvalidValue {
                 field: "waf.exclude_paths",
@@ -123,4 +160,26 @@ impl WafConfig {
         }
         Ok(())
     }
+}
+
+/// Rejects entries that could never match, so a typo fails at startup instead of silently
+/// leaving a login endpoint unguarded.
+fn validate_login_paths(field: &'static str, entries: &[String]) -> Result<(), ConfigError> {
+    if entries.len() > MAX_WAF_LOGIN_PATH_ENTRIES {
+        return Err(ConfigError::InvalidValue { field, reason: "must have at most 64 entries" });
+    }
+    let malformed = |entry: &String| {
+        let e = entry.trim();
+        e.is_empty()
+            || e.contains(['?', '#', '%', ';', '*', '\\'])
+            || (!e.starts_with('/') && e.contains('/'))
+    };
+    if entries.iter().any(malformed) {
+        return Err(ConfigError::InvalidValue {
+            field,
+            reason: "entries must be a bare name (\"login\") or a full path (\"/account/login\"), \
+                     without query, wildcard or percent-encoding",
+        });
+    }
+    Ok(())
 }

@@ -11,24 +11,36 @@ use super::{BanTable, BanVerdict, RuleEntry};
 impl BanTable {
     /// Counts distinct active (non-expired) session bans currently enforced for canonical `ip`.
     pub fn active_session_count_for_ip(&self, ip: IpAddr, now_ms: u64) -> usize {
+        self.recent_session_count_for_ip(ip, u64::MAX, now_ms)
+    }
+
+    /// Like [`Self::active_session_count_for_ip`], for bans issued in the last `window_ms` only.
+    /// NAT escalation counts within the unescalated TTL: a repeat offender's longer session bans
+    /// must not add up to a ban of the whole address that shorter ones would not have caused.
+    pub fn recent_session_count_for_ip(&self, ip: IpAddr, window_ms: u64, now_ms: u64) -> usize {
         let canon = canonical_ip(ip);
         let snapshot = self.state.load();
         snapshot
             .session_rules
             .iter()
-            .filter(|((rule_ip, _), entry)| *rule_ip == canon && entry.is_active(now_ms))
+            .filter(|((rule_ip, _), entry)| *rule_ip == canon && entry.is_recent(window_ms, now_ms))
             .count()
     }
 
     /// Counts distinct active (non-expired) session bans whose canonical IP falls inside `cidr`.
     pub fn active_session_count_for_cidr(&self, cidr: IpNet, now_ms: u64) -> usize {
+        self.recent_session_count_for_cidr(cidr, u64::MAX, now_ms)
+    }
+
+    /// CIDR counterpart of [`Self::recent_session_count_for_ip`].
+    pub fn recent_session_count_for_cidr(&self, cidr: IpNet, window_ms: u64, now_ms: u64) -> usize {
         let canon_net = canonicalize_net(cidr).trunc();
         let snapshot = self.state.load();
         snapshot
             .session_rules
             .iter()
             .filter(|((rule_ip, _), entry)| {
-                entry.is_active(now_ms)
+                entry.is_recent(window_ms, now_ms)
                     && canon_net.contains(rule_ip)
                     && !is_allowlisted(&snapshot.allowlist, *rule_ip)
             })
@@ -71,6 +83,18 @@ impl BanTable {
         ipv6_prefix_ban_len: Option<u8>,
         now_ms: u64,
     ) -> usize {
+        self.escalate_rehydrated_recent_sessions(threshold, ipv6_prefix_ban_len, u64::MAX, now_ms)
+    }
+
+    /// Same, counting only session bans issued in the last `window_ms`; see
+    /// [`Self::recent_session_count_for_ip`].
+    pub fn escalate_rehydrated_recent_sessions(
+        &self,
+        threshold: usize,
+        ipv6_prefix_ban_len: Option<u8>,
+        window_ms: u64,
+        now_ms: u64,
+    ) -> usize {
         if threshold == 0 {
             return 0;
         }
@@ -79,7 +103,7 @@ impl BanTable {
         let mut ip_counts: HashMap<IpAddr, (usize, u64, u64)> = HashMap::new();
         let mut cidr_counts: HashMap<IpNet, (usize, u64, u64)> = HashMap::new();
         for ((ip, _), entry) in current.session_rules.iter() {
-            if !entry.is_active(now_ms) || is_allowlisted(&current.allowlist, *ip) {
+            if !entry.is_recent(window_ms, now_ms) || is_allowlisted(&current.allowlist, *ip) {
                 continue;
             }
             if let Some(net) = ipv6_prefix_cidr_for_ip(*ip, ipv6_prefix_ban_len) {

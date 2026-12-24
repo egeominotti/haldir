@@ -8,10 +8,11 @@ use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use haldir_core::{CanonicalError, CoreEffect, Observation, normalize_path_cow};
+use haldir_core::{CanonicalError, CoreEffect, Observation, audit_safe_path, normalize_path_cow};
 use haldir_enforce::BanVerdict;
 use tracing::warn;
 
+use crate::audit_log::AuditRequest;
 use crate::context::{extract_all_credential_hashes, resolve_request_context, scan_headers_iter};
 use crate::decisions::count_decision;
 use crate::discovery_bait::finalize_inline_response;
@@ -56,7 +57,7 @@ async fn handle_inline_proxy(
         Ok(d) => d,
         Err(reason) => {
             metrics::counter!("haldir_inline_fail_open_total").increment(1);
-            warn!(reason, path = %req.uri().path(), "inline decision failed open");
+            warn!(reason, path = %audit_safe_path(req.uri().path()), "inline decision failed open");
             InlineDecision::Forward
         }
     };
@@ -140,6 +141,7 @@ fn decide_inline(
         ctx.actor_key.clone(),
         Observation::CanaryTripped(canary_match.clone()),
         Some(canary_match),
+        AuditRequest::new(ctx, uri.path()),
     );
     for effect in effects {
         match effect {
@@ -191,7 +193,7 @@ async fn forward_upstream(
     let path_and_query = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
     let target = format!("{base}{path_and_query}");
     let Ok(url) = reqwest::Url::parse(&target) else {
-        warn!(target, "upstream request failed");
+        warn!(path = %audit_safe_path(&target), "upstream request failed");
         return (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response();
     };
     if let Err(resp) = validate_upstream_base_path(
@@ -239,11 +241,11 @@ async fn forward_upstream(
     {
         Ok(Ok(resp)) => resp,
         Ok(Err(err)) => {
-            warn!(error = %err, target, "upstream request failed");
+            warn!(error = %err.without_url(), path = %audit_safe_path(&target), "upstream request failed");
             return (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response();
         }
         Err(_) => {
-            warn!(target, "upstream response headers timed out");
+            warn!(path = %audit_safe_path(&target), "upstream response headers timed out");
             return (StatusCode::GATEWAY_TIMEOUT, "upstream timeout").into_response();
         }
     };

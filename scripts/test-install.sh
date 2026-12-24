@@ -681,6 +681,9 @@ for token in \
     'location @haldir_denied' \
     'proxy_buffering off;' \
     '127.0.0.1:8080' \
+    'error_page 500 502 503 504 = @haldir_no_answer;' \
+    'proxy_intercept_errors on;' \
+    'location @haldir_no_answer' \
     'return 403'
 do
     printf '%s\n' "${nginx_snip}" | grep -qF -- "${token}" || fail "--print-proxy nginx missing '${token}'"
@@ -690,17 +693,17 @@ if printf '%s\n' "${nginx_snip}" | grep -qF '$http_x_haldir_action'; then
 fi
 
 caddy_snip="$("${INSTALL_SH}" --print-proxy caddy)"
-for token in '@haldir_check' 'forward_auth @haldir_check 127.0.0.1:9091' 'uri /_haldir/check' 'copy_headers Link X-Request-Id' '+Link {http.request.header.Link}' '?X-Request-Id {http.request.header.X-Request-Id}' 'X-Original-URI {uri}' '{client_ip}' '@tarpit' 'flush_interval -1' '127.0.0.1:8080' '@blocked' '403'; do
+for token in '@haldir_check' 'forward_auth @haldir_check 127.0.0.1:9091' 'uri /_haldir/check' 'copy_headers Link X-Request-Id' '+Link {http.request.header.Link}' '?X-Request-Id {http.request.header.X-Request-Id}' 'X-Original-URI {uri}' '{client_ip}' '@tarpit' 'flush_interval -1' '127.0.0.1:8080' '@blocked' '403' 'handle_errors' 'vars haldir_state asking' 'vars haldir_state answered' 'response_header_timeout 250ms'; do
     printf '%s\n' "${caddy_snip}" | grep -qF -- "${token}" || fail "--print-proxy caddy missing '${token}'"
 done
 
 traefik_snip="$("${INSTALL_SH}" --print-proxy traefik)"
-for token in '127.0.0.1:9091/_haldir/check?tarpit_status=418' 'authResponseHeaders:' '- "Link"' '- "X-Request-Id"' 'haldir-tarpit-svc' '127.0.0.1:8080'; do
+for token in '127.0.0.1:9091/_haldir/check?tarpit_status=418' 'authResponseHeaders:' '- "Link"' '- "X-Request-Id"' 'haldir-tarpit-svc' '127.0.0.1:8080' 'does NOT fail open'; do
     printf '%s\n' "${traefik_snip}" | grep -qF -- "${token}" || fail "--print-proxy traefik missing '${token}'"
 done
 
 envoy_snip="$("${INSTALL_SH}" --print-proxy envoy)"
-for token in 'envoy.filters.http.ext_authz' 'http://127.0.0.1:9091' 'path_prefix: /_haldir/check' 'allowed_upstream_headers:' 'allowed_client_headers_on_success:' 'exact: link' 'exact: x-request-id' 'port_value: 9091' 'port_value: 8080'; do
+for token in 'failure_mode_allow: true' 'envoy.filters.http.ext_authz' 'http://127.0.0.1:9091' 'path_prefix: /_haldir/check' 'allowed_upstream_headers:' 'allowed_client_headers_on_success:' 'exact: link' 'exact: x-request-id' 'port_value: 9091' 'port_value: 8080'; do
     printf '%s\n' "${envoy_snip}" | grep -qF -- "${token}" || fail "--print-proxy envoy missing '${token}'"
 done
 if printf '%s\n' "${envoy_snip}" | grep -qE 'allowed_client_headers:|exact:[[:space:]]*x-haldir-(decision|action)'; then
@@ -708,12 +711,12 @@ if printf '%s\n' "${envoy_snip}" | grep -qE 'allowed_client_headers:|exact:[[:sp
 fi
 
 haproxy_snip="$("${INSTALL_SH}" --print-proxy haproxy)"
-for token in '127.0.0.1:9091' '127.0.0.1:8080' 'send-proxy-v2' 'deny_status 403' 'http-response add-header Link' 'http-response set-header X-Request-Id'; do
+for token in '127.0.0.1:9091' '127.0.0.1:8080' 'send-proxy-v2' 'deny_status 403' 'http-response add-header Link' 'http-response set-header X-Request-Id' 'httpclient.retries 0' 'http-reuse never' '#lua core.register_action("haldir_check"'; do
     printf '%s\n' "${haproxy_snip}" | grep -qF -- "${token}" || fail "--print-proxy haproxy missing '${token}'"
 done
 
 k8s_snip="$("${INSTALL_SH}" --print-proxy k8s)"
-for token in ':9091/_haldir/check' 'auth-response-headers: "Link,X-Request-Id"' '$upstream_http_x_haldir_action' '$upstream_http_link' '$upstream_http_x_request_id' 'add_header Link $haldir_link always;' 'add_header X-Request-Id $haldir_req_id always;' 'proxy_buffering off;' ':8080' '@haldir_denied'; do
+for token in ':9091/_haldir/check' 'auth-response-headers: "Link,X-Request-Id"' '$upstream_http_x_haldir_action' '$upstream_http_link' '$upstream_http_x_request_id' 'add_header Link $haldir_link always;' 'add_header X-Request-Id $haldir_req_id always;' 'proxy_buffering off;' ':8080' '@haldir_denied' 'error_page 500 502 503 504 = @haldir_no_answer;' 'location @haldir_no_answer'; do
     printf '%s\n' "${k8s_snip}" | grep -qF -- "${token}" || fail "--print-proxy k8s missing '${token}'"
 done
 if printf '%s\n' "${k8s_snip}" | grep -qF '$http_x_haldir_action'; then
@@ -721,7 +724,7 @@ if printf '%s\n' "${k8s_snip}" | grep -qF '$http_x_haldir_action'; then
 fi
 
 apache_snip="$("${INSTALL_SH}" --print-proxy apache)"
-for token in 'ProxyPreserveHost On' 'RequestHeader unset Connection' 'RequestHeader unset X-JA4' 'RequestHeader set X-Haldir-Client-IP' 'http://127.0.0.1:8080/' 'flushpackets=on'; do
+for token in 'ProxyPreserveHost On' 'RequestHeader unset Connection' 'RequestHeader unset X-JA4' 'RequestHeader set X-Haldir-Client-IP' 'http://127.0.0.1:8080/' 'flushpackets=on' 'status=+H' 'Proxy100Continue Off'; do
     printf '%s\n' "${apache_snip}" | grep -qF -- "${token}" || fail "--print-proxy apache missing '${token}'"
 done
 

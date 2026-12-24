@@ -9,6 +9,7 @@ use haldir_core::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::audit_log::AuditRequest;
 use crate::context::resolve_request_context;
 use crate::mcp::{MAX_MCP_SESSION_ID_LEN, MCP_BAIT_TOOLS};
 use crate::persist::{deterministic_canary_id, evaluate_and_apply, sha256_bytes};
@@ -103,6 +104,11 @@ pub(crate) fn process_jsonrpc(
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
 
+/// MCP calls carry no request line down here: each transport has one fixed `POST` endpoint.
+fn mcp_request(transport_label: &str) -> AuditRequest<'static> {
+    AuditRequest::with_method("POST", if transport_label == "mcp_streamable" { "/mcp" } else { "/messages" })
+}
+
 fn handle_tool_call(
     state: &HttpState,
     peer: PeerInfo,
@@ -134,7 +140,7 @@ fn handle_tool_call(
         } else {
             m.clone()
         };
-        evaluate_and_apply(state, ctx.actor_key, Observation::CanaryTripped(eval_match), Some(m));
+        evaluate_and_apply(state, ctx.actor_key, Observation::CanaryTripped(eval_match), Some(m), mcp_request(transport_label));
         metrics::counter!("haldir_mcp_bait_trips_total").increment(1);
     }
 
@@ -176,7 +182,7 @@ fn handle_resource_read(
     } else {
         canary_match.clone()
     };
-    evaluate_and_apply(state, ctx.actor_key, Observation::CanaryTripped(eval_match), Some(canary_match));
+    evaluate_and_apply(state, ctx.actor_key, Observation::CanaryTripped(eval_match), Some(canary_match), mcp_request(transport_label));
     metrics::counter!("haldir_mcp_bait_trips_total").increment(1);
 
     let owned = OwnedMcpMaterial::mint(&state.node_secret, &snap.canary_engine);

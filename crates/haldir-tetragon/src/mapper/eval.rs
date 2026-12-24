@@ -15,6 +15,8 @@ pub(super) struct NormalizedPod<'a> {
 pub(super) enum NormalizedArg<'a> {
     Path(&'a str),
     Sock { daddr: &'a str },
+    /// File about to be executed: forensic detail only, never compared to canary paths.
+    Exec(&'a str),
 }
 
 #[derive(Default)]
@@ -25,11 +27,13 @@ pub(super) struct BorrowedForensics<'a> {
 }
 
 impl BorrowedForensics<'_> {
-    fn into_owned(self) -> ProcessForensics {
+    fn into_owned(self, hook: &str, target: Option<&str>) -> ProcessForensics {
         ProcessForensics {
             binary: (!self.binary.is_empty()).then(|| self.binary.to_owned()),
             pid: self.pid,
             uid: self.uid,
+            hook: (!hook.is_empty()).then(|| hook.to_owned()),
+            target: target.filter(|t| !t.is_empty()).map(str::to_owned),
         }
     }
 }
@@ -74,12 +78,17 @@ where
     let path_match = !cfg.canary_path_prefixes.is_empty()
         && args.clone().any(|arg| match arg {
             NormalizedArg::Path(path) => matches_any_prefix(path, &cfg.canary_path_prefixes),
-            NormalizedArg::Sock { .. } => false,
+            NormalizedArg::Sock { .. } | NormalizedArg::Exec(_) => false,
         });
 
     if !path_match && !sigkill_match && !detect_match {
         return None;
     }
+
+    let target = args.clone().next().map(|arg| match arg {
+        NormalizedArg::Path(path) | NormalizedArg::Exec(path) => path,
+        NormalizedArg::Sock { daddr } => daddr,
+    });
 
     // Never turn a canary file-prefix match or passive `detect_policies` match into `DropIp`
     // even if the event carries a `sock_arg`; only enforcing `sigkill_policies` extract `remote_ip`.
@@ -88,7 +97,7 @@ where
     } else {
         args.chain(return_arg).find_map(|arg| match arg {
             NormalizedArg::Sock { daddr } => extract_remote_peer_ip(ctx.function_name, daddr),
-            NormalizedArg::Path(_) => None,
+            NormalizedArg::Path(_) | NormalizedArg::Exec(_) => None,
         })
     };
 
@@ -107,7 +116,7 @@ where
             remote_ip,
             rule,
         },
-        forensics: ctx.forensics.into_owned(),
+        forensics: ctx.forensics.into_owned(ctx.function_name, target),
     })
 }
 

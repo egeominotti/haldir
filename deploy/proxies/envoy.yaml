@@ -43,12 +43,14 @@ static_resources:
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
                       transport_api_version: V3
+                      # Fail open: a refused, closed, late (0.25s below) or 5xx check lets the request
+                      # through to the app, once. Haldir's 403 still denies.
                       failure_mode_allow: true
                       http_service:
                         server_uri:
                           uri: http://127.0.0.1:9091
                           cluster: haldir_check
-                          timeout: 0.05s
+                          timeout: 0.25s
                         path_prefix: /_haldir/check
                         authorization_request:
                           # Explicit allowlist: intentionally omits x-forwarded-uri, x-original-uri,

@@ -14,6 +14,7 @@ use tracing::warn;
 
 use crate::admin_guard::admin_security_guard;
 use crate::admin_ops::{handle_healthz, handle_readyz, mount_control_admin_routes};
+use crate::audit_log::{AuditRequest, audit_method};
 use crate::context::{
     extract_all_credential_hashes, resolve_request_context, scan_headers_iter,
     split_uri_path_query,
@@ -101,7 +102,7 @@ fn evaluate_check(
         .map(|pq| pq.as_str())
         .and_then(|s| s.strip_prefix(CHECK_PREFIX))
         .filter(|rest| rest.starts_with('/'));
-    let ctx = resolve_request_context(peer, method.as_str(), headers, state);
+    let mut ctx = resolve_request_context(peer, method.as_str(), headers, state);
     if ctx.trusted_peer
         && peer.proxy_v2_ip.is_none()
         && has_proxied_check_marker(suffix_uri, headers)
@@ -139,6 +140,9 @@ fn evaluate_check(
 
     let raw_uri = select_check_raw_uri(suffix_uri, ctx.trusted_peer, uri, headers);
     let (raw_path, query) = split_uri_path_query(raw_uri);
+    let check_method = select_check_method(ctx.trusted_peer, method, headers);
+    ctx.method = audit_method(check_method);
+    let request = AuditRequest::new(&ctx, raw_path);
     let (canonical, path_invalid) = match normalize_path_cow(raw_path) {
         Ok(canonical) => (canonical, false),
         Err(CanonicalError::NullByte) => {
@@ -157,12 +161,11 @@ fn evaluate_check(
                 .flatten()
         });
     if let Some(canary_match) = canary_match {
-        return Ok(decision_from_canary(state, ctx.actor_key, canary_match, tarpit_status));
+        return Ok(decision_from_canary(state, ctx.actor_key, canary_match, tarpit_status, request));
     }
 
     let policy = &snap.policy;
     let allowlisted = policy.is_allowlisted(ctx.client_ip);
-    let check_method = select_check_method(ctx.trusted_peer, method, headers);
     if policy.http.wp_users_decoy
         && !allowlisted
         && !policy.shadow_mode
@@ -177,7 +180,7 @@ fn evaluate_check(
     {
         let enforce_actor = if from_user_agent { ActorKey::Ip(ctx.client_ip) } else { ctx.actor_key };
         let canary_match = exploit_trap_canary_match(state, kind);
-        return Ok(decision_from_canary(state, enforce_actor, canary_match, tarpit_status));
+        return Ok(decision_from_canary(state, enforce_actor, canary_match, tarpit_status, request));
     }
     if let Some(resp) = crate::zero_rule_waf::maybe_handle_check_waf(
         state, &ctx, check_method, raw_path, query, headers, is_http10, tarpit_status,
@@ -204,12 +207,14 @@ fn decision_from_canary(
     actor_key: ActorKey,
     canary_match: CanaryMatch,
     tarpit_status: StatusCode,
+    request: AuditRequest<'_>,
 ) -> Response {
     let effects = evaluate_and_apply(
         state,
         actor_key,
         Observation::CanaryTripped(canary_match.clone()),
         Some(canary_match),
+        request,
     );
     for effect in effects {
         match effect {

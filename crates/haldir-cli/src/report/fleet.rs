@@ -8,9 +8,8 @@ use haldir_storage::SqliteStore;
 use tracing::warn;
 
 use crate::cli::ReportFormatArg;
-use crate::doctor_cmd::resolve_config_candidate;
+use crate::config_lookup::load_located_config;
 use crate::error::CliError;
-use crate::ops_dispatch::load_config_file;
 use crate::peer_anti_entropy::build_peer_mesh_client_for_config;
 use crate::report::{ReportOptions, build_forensic_report_with_extra_audits, render_json, render_markdown};
 use crate::secrets::load_secrets_for_config;
@@ -19,12 +18,7 @@ use crate::secrets::load_secrets_for_config;
 /// authenticated `GET /_haldir/ingest/peer-audit` streams from all reachable mesh peers so
 /// cross-server stolen canary hops (e.g. `node-A -> node-B`) correlate as `CRITICAL` campaigns.
 pub async fn run_fleet_report(opts: ReportOptions) -> Result<String, CliError> {
-    let cfg_path = resolve_config_candidate(opts.config_path.as_deref()).ok_or_else(|| {
-        CliError::Config(
-            "`haldir report --fleet` requires a haldir.toml (pass --config <path>)".to_owned(),
-        )
-    })?;
-    let cfg = load_config_file(&cfg_path)?;
+    let (cfg_path, cfg) = load_located_config(opts.config_path.as_deref())?;
     let db_path = resolve_db_for_fleet(opts.sqlite_path.as_deref(), &cfg_path, &cfg);
     if !db_path.is_file() {
         return Err(CliError::Config(format!(

@@ -162,7 +162,7 @@ pub(super) fn activate_epoch(
     (ttl_secs, u64::from(state.offense_count))
 }
 
-fn escalated_ttl_secs(base_ttl_secs: u64, offense_count: u32, max_ttl_secs: u64) -> u64 {
+pub(super) fn escalated_ttl_secs(base_ttl_secs: u64, offense_count: u32, max_ttl_secs: u64) -> u64 {
     let shift = offense_count.saturating_sub(1).min(63);
     let multiplier = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
     base_ttl_secs.saturating_mul(multiplier).min(max_ttl_secs)

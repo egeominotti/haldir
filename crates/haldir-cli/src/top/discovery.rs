@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use haldir_core::{ActorKey, DeploymentMode, EnforcementAction, EnforcementCommand, HaldirConfig};
 use haldir_storage::{SqliteStore, StorageError};
 
+use crate::config_lookup::find_config;
+
 use super::client::now_unix_ms;
 use super::timefmt::{format_elapsed, format_event_time};
 use super::state::{BanRow, EventRow, MAX_AUDIT_EVENTS, StoreSnapshot, StoreView};
@@ -43,17 +45,13 @@ pub fn discover_config(
     explicit_metrics_url: Option<&str>,
     explicit_sqlite_path: Option<&Path>,
 ) -> DiscoveredConfig {
-    let candidates: Vec<PathBuf> = match explicit_config {
-        Some(path) => vec![path.to_path_buf()],
-        None => vec![PathBuf::from("haldir.toml"), PathBuf::from("/etc/haldir/haldir.toml")],
-    };
     let mut problem = None;
-    let loaded = candidates.into_iter().find_map(|path| match load_config(&path, explicit_config.is_some()) {
-        Ok(cfg) => cfg.map(|cfg| (path, cfg)),
-        Err(reason) => {
-            let _ = problem.get_or_insert(reason);
-            None
-        }
+    let loaded = find_config(explicit_config).map_err(|err| err.to_string()).and_then(|found| {
+        found.map(|path| load_config(&path).map(|cfg| (path, cfg))).transpose()
+    });
+    let loaded = loaded.unwrap_or_else(|reason| {
+        problem = Some(reason);
+        None
     });
 
     if let Some((path, cfg)) = loaded {
@@ -97,15 +95,11 @@ pub fn discover_config(
     }
 }
 
-/// Reads one candidate file. A default location that does not exist is normal; every other failure
-/// is reported, because the dashboard would otherwise watch the wrong daemon without saying so.
-fn load_config(path: &Path, required: bool) -> Result<Option<HaldirConfig>, String> {
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !required => return Ok(None),
-        Err(err) => return Err(format!("cannot read {}: {err}", path.display())),
-    };
-    HaldirConfig::from_toml(&raw).map(Some).map_err(|err| format!("cannot use {}: {err}", path.display()))
+/// Reads the chosen file. A failure is reported, because the dashboard would otherwise watch the
+/// wrong daemon without saying so.
+fn load_config(path: &Path) -> Result<HaldirConfig, String> {
+    let raw = fs::read_to_string(path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    HaldirConfig::from_toml(&raw).map_err(|err| format!("cannot use {}: {err}", path.display()))
 }
 
 pub(crate) fn normalize_connect_host(addr: &str) -> String {

@@ -226,10 +226,15 @@ peer_self_heal_dead_letters = true
             # 5. `haldir check --json` across all 6 evaluation paths
             c_clean = json.loads(run_cmd([HALDIR_BIN, "check", "--config", str(cfg), "--uri", "/products", "--json"]).stdout)
             assert c_clean["decision"] == "allow"
-            c_al = json.loads(run_cmd([
-                HALDIR_BIN, "check", "--config", str(cfg), "--uri", "/.env", "--ip", "127.0.0.1", "--json",
-            ]).stdout)
-            assert c_al["decision"] == "allow"
+            assert "allowlist_cidrs = []" in toml_txt, "init --auto no longer starts with an empty allowlist"
+            cfg_al = d / "allowlisted.toml"
+            cfg_al.write_text(toml_txt.replace("allowlist_cidrs = []", 'allowlist_cidrs = ["203.0.113.7/32"]'))
+            cfg_al.chmod(0o600)
+            for ip, want in (("203.0.113.7", ("allowlisted",)), ("203.0.113.8", ("tarpit", "block"))):
+                c_al = json.loads(run_cmd([
+                    HALDIR_BIN, "check", "--config", str(cfg_al), "--uri", "/.env", "--ip", ip, "--json",
+                ]).stdout)
+                assert c_al["decision"] in want, f"/.env from {ip}: {c_al}"
             c_trap = json.loads(run_cmd([
                 HALDIR_BIN, "check", "--config", str(cfg), "--uri", "/.env.production", "--ip", "198.51.100.5", "--json",
             ]).stdout)

@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use haldir_core::{
     ALL_EXPLOIT_TRAP_KINDS, ActorClass, ActorKey, AuditRecord, CanaryEngine, CanaryKind,
     CanaryMatch, ContainmentState, DEFAULT_HTTP_BEARER_SCOPE, EnforcementAction,
-    EnforcementCommand, ExploitTrapKind, Observation, canonical_ip,
+    EnforcementCommand, ExploitTrapKind, Observation, OffenseEscalation, audit_safe_path, canonical_ip,
     detect_exploit_with_source_iter, drop_action_for_ip, render_exploit_decoy_for_path,
     tarpit_action_for_actor,
 };
@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::admin_guard::verify_required_ingest_hmac;
+use crate::audit_log::AuditRequest;
 use crate::http_guards::{body_read_error_response, read_bounded_body};
 use crate::persist::{
     deterministic_canary_id, evaluate_and_apply, now_unix_ms, record_direct_enforcement_durable,
@@ -103,12 +104,14 @@ pub(crate) async fn handle_waf_alert(
     );
     let token_hash = sha256_bytes(format!("waf:{source}:{rule_id}:{category}:{ip}").as_bytes());
     let reason = format_audit_reason(source, category, rule_id, payload.uri.as_deref());
-    let (status_label, action_label, containment, decision, ttl_secs, action, shadow_mode) = {
+    let (status_label, action_label, containment, decision, offense, action, shadow_mode) = {
         let policy = state.policy();
-        let (st, act_lbl, cont, dec, ttl, act) =
-            classify_waf_action(&policy, ip, &actor_key, payload.action, &reason);
-        (st, act_lbl, cont, dec, ttl, act, policy.shadow_mode)
+        let escalate = |base| state.ban_table.escalate_offense(&actor_key, base, now_ms, &policy);
+        let (st, act_lbl, cont, dec, off, act) =
+            classify_waf_action(&policy, ip, &actor_key, payload.action, &reason, escalate);
+        (st, act_lbl, cont, dec, off, act, policy.shadow_mode)
     };
+    let ttl_secs = offense.map_or(0, |o| o.ttl_secs);
 
     let epoch_window = now_ms / ttl_secs.saturating_mul(1_000).max(60_000);
     let cmd = EnforcementCommand::new(action.clone(), Some(canary_id), epoch_window, now_ms, ttl_secs);
@@ -117,7 +120,7 @@ pub(crate) async fn handle_waf_alert(
         actor: actor_key.clone(),
         actor_class: ActorClass::Unknown,
         containment,
-        offense_count: u32::from(ttl_secs > 0),
+        offense_count: offense.map_or(0, |o| o.offense_count),
         canary_id: Some(canary_id),
         canary_kind: Some(CanaryKind::SemanticNonce),
         action: Some(action),
@@ -128,6 +131,8 @@ pub(crate) async fn handle_waf_alert(
 
     if let Err(err) = record_direct_enforcement_durable(
         &state, actor_key, canary_id, CanaryKind::SemanticNonce, token_hash, source, vec![cmd], audit,
+        payload.uri.as_deref().map(AuditRequest::reported),
+        offense.and_then(|o| o.record),
     ).await {
         warn!(error = %err, "failed to persist WAF bridge alert");
         return (StatusCode::INTERNAL_SERVER_ERROR, "failed to persist WAF alert").into_response();
@@ -236,7 +241,7 @@ pub(crate) fn maybe_handle_exploit_trap(
         state,
         enforce_actor,
         Observation::CanaryTripped(canary_match.clone()),
-        Some(canary_match),
+        Some(canary_match), AuditRequest::new(ctx, uri.path()),
     );
     if policy.shadow_mode {
         return None;
@@ -250,26 +255,26 @@ fn classify_waf_action(
     actor_key: &ActorKey,
     requested: WafBridgeAction,
     reason: &str,
-) -> (&'static str, &'static str, ContainmentState, &'static str, u64, EnforcementAction) {
+    escalate: impl FnOnce(u64) -> OffenseEscalation,
+) -> (&'static str, &'static str, ContainmentState, &'static str, Option<OffenseEscalation>, EnforcementAction) {
     if policy.is_allowlisted(ip) {
         let action = EnforcementAction::AuditOnly { reason: format!("allowlisted_{reason}") };
-        return ("allowlisted_audit_only", "audit_only", ContainmentState::PassThrough, "audit_only", 0, action);
+        return ("allowlisted_audit_only", "audit_only", ContainmentState::PassThrough, "audit_only", None, action);
     }
     if policy.shadow_mode {
         let action = EnforcementAction::AuditOnly { reason: format!("shadow_{reason}") };
-        return ("shadow_audit_only", "audit_only", ContainmentState::Monitored, "audit_only", 0, action);
+        return ("shadow_audit_only", "audit_only", ContainmentState::Monitored, "audit_only", None, action);
     }
-    let max_ttl = policy.classifier.max_ttl_secs;
     match requested {
         WafBridgeAction::Tarpit => {
-            let ttl = policy.classifier.tarpit_ttl_secs.max(1).min(max_ttl);
-            let action = tarpit_action_for_actor(actor_key, ttl, policy);
-            ("accepted", "tarpit", ContainmentState::Tarpitted, "tarpit", ttl, action)
+            let offense = escalate(policy.classifier.tarpit_ttl_secs);
+            let action = tarpit_action_for_actor(actor_key, offense.ttl_secs, policy);
+            ("accepted", "tarpit", ContainmentState::Tarpitted, "tarpit", Some(offense), action)
         }
         WafBridgeAction::Drop => {
-            let ttl = policy.classifier.block_ttl_secs.max(1).min(max_ttl);
-            let action = drop_action_for_ip(ip, ttl, policy);
-            ("accepted", "drop", ContainmentState::Blocked, "block", ttl, action)
+            let offense = escalate(policy.classifier.block_ttl_secs);
+            let action = drop_action_for_ip(ip, offense.ttl_secs, policy);
+            ("accepted", "drop", ContainmentState::Blocked, "block", Some(offense), action)
         }
     }
 }
@@ -277,8 +282,9 @@ fn classify_waf_action(
 fn format_audit_reason(source: &str, category: &str, rule_id: &str, uri: Option<&str>) -> String {
     match uri.map(str::trim).filter(|u| !u.is_empty()) {
         Some(raw) => {
-            let end = raw.floor_char_boundary(raw.len().min(MAX_AUDIT_URI_BYTES));
-            format!("waf_alert:{source}:{category}:{rule_id}:{}", &raw[..end])
+            let path = audit_safe_path(raw);
+            let end = path.floor_char_boundary(path.len().min(MAX_AUDIT_URI_BYTES));
+            format!("waf_alert:{source}:{category}:{rule_id}:{}", &path[..end])
         }
         None => format!("waf_alert:{source}:{category}:{rule_id}"),
     }

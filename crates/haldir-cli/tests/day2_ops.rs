@@ -169,6 +169,10 @@ fn test_check_dry_run_evaluates_allowlist_canonical_canary_exploit_and_benign() 
     assert_eq!(ssrf["decision"], "tarpit");
     assert_eq!(ssrf["matched"], "exploit_trap:ssrf_cloud_metadata");
 
+    let deep_dotenv = run_check(&["--uri", "/api/.env"]);
+    assert_eq!(deep_dotenv["decision"], "tarpit");
+    assert_eq!(deep_dotenv["matched"], "exploit_trap:secret_file_probe");
+
     let jndi_hdr = run_check(&[
         "--uri",
         "/ok",

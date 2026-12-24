@@ -1,12 +1,13 @@
 use std::fmt::Write as _;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use haldir_core::HaldirConfig;
 use serde::Serialize;
 
-use crate::doctor_perms::{check_key_and_db_permissions, check_tetragon_kernel_compat};
+use crate::config_lookup::{find_config_announced, not_found_message};
+use crate::doctor_perms::check_key_and_db_permissions;
 use crate::error::CliError;
 use crate::top::client::http_get;
 use crate::top::discovery::normalize_connect_host;
@@ -14,9 +15,9 @@ use crate::top::parse_prometheus_metrics;
 
 pub use crate::doctor_perms::{
     ServiceIdentity, can_identity_read_file, can_identity_traverse_dir,
-    evaluate_service_file_access, linux_kernel_supports_tetragon_match_binaries,
-    parse_systemd_service_user, resolve_service_identity_from_etc,
+    evaluate_service_file_access, parse_systemd_service_user, resolve_service_identity_from_etc,
 };
+pub use crate::doctor_tetragon::linux_kernel_supports_tetragon_match_binaries;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -53,7 +54,10 @@ pub async fn run_doctor(explicit_config: Option<&Path>) -> Result<DoctorReport, 
         detail: format!("{version} ({bin})"),
     });
 
-    let found_cfg = resolve_config_candidate(explicit_config);
+    let (found_cfg, lookup_error) = match find_config_announced(explicit_config) {
+        Ok(found) => (found.filter(|p| explicit_config.is_none() || p.is_file()), None),
+        Err(err) => (None, Some(err.to_string())),
+    };
     let parsed_cfg = match (explicit_config, &found_cfg) {
         (Some(path), None) => {
             healthy = false;
@@ -68,7 +72,7 @@ pub async fn run_doctor(explicit_config: Option<&Path>) -> Result<DoctorReport, 
             checks.push(DoctorCheck {
                 name: "config",
                 status: "warn",
-                detail: "no haldir.toml found (checked ./haldir.toml and /etc/haldir/haldir.toml)".to_owned(),
+                detail: lookup_error.unwrap_or_else(not_found_message),
             });
             None
         }
@@ -115,10 +119,11 @@ pub async fn run_doctor(explicit_config: Option<&Path>) -> Result<DoctorReport, 
     if let Some((cfg_path, cfg)) = parsed_cfg.as_ref() {
         check_tls_files(cfg, &mut checks, &mut healthy);
         check_peer_tls_files(cfg, &mut checks, &mut healthy);
+        crate::doctor_peers::check_peer_push(cfg, &mut checks);
         crate::peer_status_cmd::check_peer_cert_expiry(cfg, &mut checks, &mut healthy);
         check_key_and_db_permissions(cfg_path, cfg, &mut checks, &mut healthy);
         crate::doctor_sentinel::check_sentinel(cfg_path, cfg, &mut checks, &mut healthy).await;
-        check_tetragon_kernel_compat(cfg, &mut checks);
+        crate::doctor_tetragon::check_tetragon(cfg, &mut checks);
         check_live_daemon(cfg, &mut checks).await;
     }
     check_kernel_platform(&mut checks);
@@ -148,18 +153,6 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
         let _ = writeln!(out, "  {badge} {:<10} {}", c.name, c.detail);
     }
     out
-}
-
-pub(crate) fn resolve_config_candidate(explicit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(path) = explicit {
-        return path.is_file().then(|| path.to_path_buf());
-    }
-    for cand in [Path::new("haldir.toml"), Path::new("/etc/haldir/haldir.toml")] {
-        if cand.is_file() {
-            return Some(cand.to_path_buf());
-        }
-    }
-    None
 }
 
 fn check_tls_files(cfg: &HaldirConfig, checks: &mut Vec<DoctorCheck>, healthy: &mut bool) {

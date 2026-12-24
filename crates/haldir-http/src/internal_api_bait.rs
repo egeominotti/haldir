@@ -13,6 +13,7 @@ use haldir_core::{
 };
 use serde_json::json;
 
+use crate::audit_log::AuditRequest;
 use crate::context::scan_headers_iter;
 use crate::http_guards::drop_close_response;
 use crate::persist::{deterministic_canary_id, evaluate_and_apply, now_unix_ms, sha256_bytes};
@@ -149,7 +150,7 @@ fn handle_internal_api_route(path: &'static str) -> MethodRouter<HttpState> {
                 path, uri.query(), scan_headers_iter(&headers),
             ) {
                 let effects = evaluate_and_apply(
-                    &state, ctx.actor_key.clone(), Observation::CanaryTripped(m.clone()), Some(m),
+                    &state, ctx.actor_key.clone(), Observation::CanaryTripped(m.clone()), Some(m), AuditRequest::new(&ctx, uri.path()),
                 );
                 for effect in effects {
                     match effect {

@@ -1,8 +1,11 @@
-use haldir_core::{AuditRecord, CanaryId, CanaryKind, RegisteredCanary};
+use haldir_core::{
+    AuditRecord, CanaryId, CanaryKind, MAX_OFFENSE_DECAY_SECS, RegisteredCanary,
+};
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::codec::{
     canary_kind_str, i64_to_u64, read_canary_kind, read_fixed_blob, read_json_col, u64_to_i64,
+    unix_now_ms_i64,
 };
 use super::{PruneStats, StorageError, StoreCounts};
 
@@ -119,12 +122,20 @@ pub(super) fn op_prune_expired(
         stmt.execute([cutoff])? as u64
     };
 
+    // A ban is restored at boot and lifted by `unban` from its row here, so the row stays for as
+    // long as the ban lasts: `ttl_secs = 0` means without end, except for audit-only commands. An
+    // unreadable row can do neither and goes by age.
     let outbox_deleted = {
         let mut stmt = tx.prepare_cached(
             "DELETE FROM enforcement_outbox
-             WHERE status IN ('delivered', 'dead_letter') AND created_at_ms <= ?1",
+             WHERE status IN ('delivered', 'dead_letter') AND created_at_ms <= ?1
+               AND CASE
+                   WHEN NOT json_valid(action_json) THEN 1
+                   WHEN ttl_secs > 0 THEN created_at_ms + ttl_secs * 1000 <= ?2
+                   ELSE json_extract(action_json, '$.type') = 'audit_only'
+               END",
         )?;
-        stmt.execute([cutoff])? as u64
+        stmt.execute([cutoff, unix_now_ms_i64()])? as u64
     };
 
     let audit_events_deleted = {
@@ -143,6 +154,12 @@ pub(super) fn op_prune_expired(
         )?;
         stmt.execute([cutoff])? as u64
     };
+
+    // `classifier.offense_decay_secs` may be longer than the retention. Keep each
+    // history, one small row per address, for the longest decay a config may ask for.
+    let offense_cutoff = cutoff.min(unix_now_ms_i64().saturating_sub(MAX_OFFENSE_DECAY_SECS as i64 * 1_000));
+    tx.prepare_cached("DELETE FROM offense_history WHERE last_ban_until_ms <= ?1")?
+        .execute([offense_cutoff])?;
 
     tx.commit()?;
     Ok(PruneStats {

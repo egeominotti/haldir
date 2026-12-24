@@ -1,3 +1,4 @@
+mod audit_path;
 #[cfg(kani)]
 mod kani_proofs;
 
@@ -6,6 +7,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use audit_path::{AUDIT_PATH_REDACTED, MAX_AUDIT_PATH_BYTES, audit_safe_path};
 
 /// Maximum accepted raw HTTP path length in bytes.
 pub const MAX_PATH_BYTES: usize = 4096;

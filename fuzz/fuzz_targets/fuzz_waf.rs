@@ -3,9 +3,10 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use haldir_core::{
-    AdaptiveRateGuard, MAX_RATE_TRACKED_IPS, MAX_SCRIPT_PROBE_IPS, ScriptProbeGuard, WafConfig,
-    WafRequestView, inspect_request, is_inline_404_probe_path, is_path_excluded,
-    is_probeable_script_path, script_probe_path_hash,
+    AdaptiveRateGuard, LoginAttemptGuard, LoginPathClass, MAX_LOGIN_TRACKED_IPS,
+    MAX_RATE_TRACKED_IPS, MAX_SCRIPT_PROBE_IPS, ScriptProbeGuard, WafConfig, WafRequestView,
+    classify_login_submission, inspect_request, is_inline_404_probe_path, is_path_excluded,
+    is_probeable_script_path, is_suspicious_secret_path, script_probe_path_hash,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -55,12 +56,15 @@ fuzz_target!(|data: &[u8]| {
     let _ = is_path_excluded(path, &exclude_paths);
     let _ = is_probeable_script_path(path, None);
     let _ = is_inline_404_probe_path(path);
+    let _ = is_suspicious_secret_path(path);
     let path_hash = script_probe_path_hash(path);
 
     let mut cfg = WafConfig {
         enabled: true,
         ..WafConfig::default()
     };
+    let login_class = classify_login_submission(&cfg, "POST", path);
+    assert!(classify_login_submission(&cfg, "GET", path).is_none());
     let view = WafRequestView {
         method,
         path,
@@ -82,6 +86,8 @@ fuzz_target!(|data: &[u8]| {
 
     let mut guard = AdaptiveRateGuard::new();
     let mut probe_guard = ScriptProbeGuard::new();
+    let mut login_guard = LoginAttemptGuard::new();
+    let login_class = login_class.unwrap_or(LoginPathClass::Enforced);
     let mut now_ms: u64 = 1_000_000;
     for (idx, chunk) in rest.chunks(5).take(64).enumerate() {
         let a = chunk.first().copied().unwrap_or(1);
@@ -109,5 +115,7 @@ fuzz_target!(|data: &[u8]| {
         assert!(guard.tracked_ips() <= MAX_RATE_TRACKED_IPS);
         let _ = probe_guard.check_and_record(ip, path_hash ^ u64::from(a), now_ms, limit_rpm);
         assert!(probe_guard.tracked_ips() <= MAX_SCRIPT_PROBE_IPS);
+        assert!(login_guard.record(login_class, ip, now_ms) >= 1);
+        assert!(login_guard.tracked_ips(login_class) <= MAX_LOGIN_TRACKED_IPS);
     }
 });

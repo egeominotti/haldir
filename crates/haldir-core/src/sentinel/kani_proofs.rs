@@ -93,6 +93,7 @@ fn symbolic_sentinel_policy(
             busy_timeout_ms: 1,
             retention_days: 1,
             prune_interval_secs: 1,
+            max_event_rows: 0,
         },
         llm: crate::policy::LlmConfig::default(),
         canary: crate::policy::CanaryConfig {
