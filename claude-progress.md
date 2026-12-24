@@ -2,11 +2,11 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
-## Production Survey Corrections (on `main` after `v0.3.6`, not released)
+## Production Survey Corrections (`v0.3.7`)
 
-- **Source**: read-only survey of 7 production servers, replayed as new E2E domain `D19` (`scripts/e2e_suite/domains_production_replay.py`). User-visible changes and upgrade notes are in `CHANGELOG.md` under Unreleased.
+- **Source**: read-only survey of 7 production servers, replayed as new E2E domain `D19` (`scripts/e2e_suite/domains_production_replay.py`). User-visible changes and upgrade notes are in `CHANGELOG.md` under 0.3.7.
 - **Proxmox KVM (Debian 13, Linux `6.12.118`, Tetragon v1.8.0, Caddy 2.11.4)**: `v0.3.6` passed `24/31` (all `D01..D18`, `1/8` of `D19`); the corrected tree passes **`31/31`**.
-- **Local gates**: invariants, clippy, 700 workspace tests, installer tests, 4 TLA+ specs, DST (200 seeds x 1000 ticks), Honeyval, `cargo-deny`, `cargo-audit`. The fuzz targets compile; the fuzzers were not run. Hot paths were not profiled.
+- **Local gates**: invariants, clippy, 702 workspace tests, installer tests, 4 TLA+ specs, DST (200 seeds x 1000 ticks), Honeyval, `cargo-deny`, `cargo-audit`. The fuzz targets compile; the fuzzers were not run. Hot paths were not profiled.
 - **Kani 0.68.0 (the version CI pins), 20 GB VM**: 21/21 proofs pass (19 core, 2 eBPF). Two loop bounds were too small: `verify_allowlist_and_zero_fp_invariants` (6 -> 10, broken by the new default login paths) and `verify_passive_sanitizer_blocks_active_offense` (12 -> 14, already failing in `v0.3.6`). With 8 GB and six jobs, CBMC runs out of memory.
 - **Learned on the kernel, invisible to local tests**: the hooks of one Tetragon policy share their binary lists by selector position (`docs/SECURITY.md`). `tests/tetragon_policy_startup.rs` now models this. Load every generator change on a real kernel.
 - **Known limits**: attacks spread over many addresses; Traefik `forwardAuth` cannot fail open; Apache does not when Haldir hangs; offence history is per node; the Kubernetes snippets were tested in plain nginx only.
