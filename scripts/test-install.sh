@@ -7,7 +7,10 @@ INSTALL_SH="${REPO_ROOT}/scripts/install.sh"
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/haldir-test-install.XXXXXX")"
 SERVER_PID=""
+HEALTH_PID=""
 cleanup() {
+    # A server left behind by a failed check keeps the caller's pipe open.
+    [[ -z "${HEALTH_PID}" ]] || kill "${HEALTH_PID}" 2>/dev/null || true
     if [[ -n "${SERVER_PID}" ]] && kill -0 "${SERVER_PID}" 2>/dev/null; then
         kill "${SERVER_PID}" 2>/dev/null || true
         wait "${SERVER_PID}" 2>/dev/null || true
@@ -231,7 +234,24 @@ out_idemp="$(HOME="${FAKE_HOME}" SHELL="/bin/zsh" HALDIR_DOWNLOAD_BASE="${BASE_U
     "${INSTALL_SH}" --version 0.1.0 --bin-dir "${TEST_BIN_DIR}")"
 printf '%s\n' "${out_idemp}" | grep -q "Already up to date" || fail "expected 'Already up to date' on second run"
 [[ "$(grep -c '# haldir' "${FAKE_HOME}/.zshrc")" -eq 1 ]] || fail "duplicate # haldir entries in .zshrc"
-pass "loopback --version 0.1.0 install, idempotency, and .zshrc PATH update"
+
+# Installing into another directory has to reach PATH too, and so has switching back.
+for next_dir in "${TMP_ROOT}/install-bin-2" "${TEST_BIN_DIR}"; do
+    HOME="${FAKE_HOME}" SHELL="/bin/zsh" HALDIR_DOWNLOAD_BASE="${BASE_URL}" \
+        "${INSTALL_SH}" --version 0.1.0 --bin-dir "${next_dir}" >/dev/null
+    last_line="$(grep -F '# haldir' "${FAKE_HOME}/.zshrc" | tail -n 1)"
+    [[ "${last_line}" == "export PATH=\"${next_dir}:\$PATH\" # haldir" ]] \
+        || fail "install into ${next_dir} left PATH at: ${last_line}"
+done
+# A new shell has both directories on PATH: the one installed last has to win, and only once.
+for attempt in 1 2; do
+    HOME="${FAKE_HOME}" SHELL="/bin/zsh" HALDIR_DOWNLOAD_BASE="${BASE_URL}" PATH="${TEST_BIN_DIR}:${TMP_ROOT}/install-bin-2:${PATH}" \
+        "${INSTALL_SH}" --version 0.1.0 --bin-dir "${TMP_ROOT}/install-bin-2" >/dev/null
+done
+[[ "$(grep -F '# haldir' "${FAKE_HOME}/.zshrc" | tail -n 1)" == *"${TMP_ROOT}/install-bin-2:"* ]] \
+    || fail "an older haldir earlier on PATH still shadows the new install"
+[[ "$(grep -c '# haldir' "${FAKE_HOME}/.zshrc")" -eq 4 ]] || fail "repeated install duplicated the PATH line"
+pass "loopback --version 0.1.0 install, idempotency, and .zshrc PATH update for every directory"
 
 # latest redirect + --no-modify-path.
 FAKE_HOME2="${TMP_ROOT}/home2"
@@ -611,7 +631,26 @@ ESCAPED_DIR="${TMP_ROOT}/dir with \"quotes\" and \\slash"
 json_esc="$("${INSTALL_SH}" --dry-run --version 0.1.0 --bin-dir "${ESCAPED_DIR}" --json)"
 assert_json_payload "json_escape --json" "${json_esc}" \
     "status=ok" "action=install" "dry_run=true" "binary=${ESCAPED_DIR}/haldir"
-pass "--json verified for install, offline-dir, rollback, doctor (ok+err), dry-run, uninstall, and escaping"
+
+# Every failure prints one JSON object: a die inside $(...), and a command stopped by `set -e`.
+LONE_DIR="${TMP_ROOT}/no-checkout/bin"
+mkdir -p "${LONE_DIR}"
+cp "${INSTALL_SH}" "${LONE_DIR}/install.sh"
+assert_json_error() {
+    local label="$1" expected="$2" payload rc=0
+    shift 2
+    payload="$(cd "${LONE_DIR}" && "$@" --json --no-modify-path --bin-dir "${TMP_ROOT}/json-err-bin" 2>/dev/null)" || rc=$?
+    [[ "${rc}" -ne 0 ]] || fail "${label}: expected a non-zero exit"
+    assert_json_payload "${label}" "${payload}" "status=error" "dry_run=false" "prefix:error:${expected}"
+}
+assert_json_error "invalid --version" "invalid version 'not-a-version'" "${INSTALL_SH}" --version not-a-version
+assert_json_error "failed release lookup" "failed to resolve latest release tag" \
+    env HALDIR_DOWNLOAD_BASE="${BASE_URL}/missing" "${INSTALL_SH}"
+assert_json_error "--from-source outside a checkout" "--from-source must be run inside" \
+    "${LONE_DIR}/install.sh" --from-source
+assert_json_error "download answered with 404" "installer stopped with exit code" \
+    env HALDIR_DOWNLOAD_BASE="${BASE_URL}" "${INSTALL_SH}" --version 9.9.9
+pass "--json verified for install, offline-dir, rollback, doctor (ok+err), dry-run, uninstall, escaping, and failures"
 
 # 14b. --profile auto resolution + --dry-run --profile auto.
 auto_dry_out="$("${INSTALL_SH}" --dry-run --profile auto --version 0.1.0 --bin-dir "${TMP_ROOT}/dry-prof-auto")"
@@ -684,6 +723,7 @@ for token in \
     'error_page 500 502 503 504 = @haldir_no_answer;' \
     'proxy_intercept_errors on;' \
     'location @haldir_no_answer' \
+    'proxy_set_header X-Original-Method $request_method;' \
     'return 403'
 do
     printf '%s\n' "${nginx_snip}" | grep -qF -- "${token}" || fail "--print-proxy nginx missing '${token}'"
@@ -693,12 +733,12 @@ if printf '%s\n' "${nginx_snip}" | grep -qF '$http_x_haldir_action'; then
 fi
 
 caddy_snip="$("${INSTALL_SH}" --print-proxy caddy)"
-for token in '@haldir_check' 'forward_auth @haldir_check 127.0.0.1:9091' 'uri /_haldir/check' 'copy_headers Link X-Request-Id' '+Link {http.request.header.Link}' '?X-Request-Id {http.request.header.X-Request-Id}' 'X-Original-URI {uri}' '{client_ip}' '@tarpit' 'flush_interval -1' '127.0.0.1:8080' '@blocked' '403' 'handle_errors' 'vars haldir_state asking' 'vars haldir_state answered' 'response_header_timeout 250ms'; do
+for token in '@haldir_check' 'forward_auth @haldir_check 127.0.0.1:9091' 'uri /_haldir/check' 'copy_headers Link X-Request-Id' '+Link {http.request.header.Link}' '?X-Request-Id {http.request.header.X-Request-Id}' 'X-Original-URI {uri}' 'header_up X-Original-Method {method}' '{client_ip}' '@tarpit' 'flush_interval -1' '127.0.0.1:8080' '@blocked' '403' 'handle_errors' 'vars haldir_state asking' 'vars haldir_state answered' 'response_header_timeout 250ms'; do
     printf '%s\n' "${caddy_snip}" | grep -qF -- "${token}" || fail "--print-proxy caddy missing '${token}'"
 done
 
 traefik_snip="$("${INSTALL_SH}" --print-proxy traefik)"
-for token in '127.0.0.1:9091/_haldir/check?tarpit_status=418' 'authResponseHeaders:' '- "Link"' '- "X-Request-Id"' 'haldir-tarpit-svc' '127.0.0.1:8080' 'does NOT fail open'; do
+for token in '127.0.0.1:9091/_haldir/check?tarpit_status=418' 'authResponseHeaders:' '- "Link"' '- "X-Request-Id"' 'haldir-tarpit-svc' '127.0.0.1:8080' 'does NOT fail open' 'X-Original-URI: ""' 'X-Original-Method: ""'; do
     printf '%s\n' "${traefik_snip}" | grep -qF -- "${token}" || fail "--print-proxy traefik missing '${token}'"
 done
 
@@ -711,12 +751,12 @@ if printf '%s\n' "${envoy_snip}" | grep -qE 'allowed_client_headers:|exact:[[:sp
 fi
 
 haproxy_snip="$("${INSTALL_SH}" --print-proxy haproxy)"
-for token in '127.0.0.1:9091' '127.0.0.1:8080' 'send-proxy-v2' 'deny_status 403' 'http-response add-header Link' 'http-response set-header X-Request-Id' 'httpclient.retries 0' 'http-reuse never' '#lua core.register_action("haldir_check"'; do
+for token in '127.0.0.1:9091' '127.0.0.1:8080' 'send-proxy-v2' 'deny_status 403' 'http-response add-header Link' 'http-response set-header X-Request-Id' 'httpclient.retries 0' 'http-reuse never' '#lua core.register_action("haldir_check"' 'headers["x-original-method"] = { txn.sf:method() }'; do
     printf '%s\n' "${haproxy_snip}" | grep -qF -- "${token}" || fail "--print-proxy haproxy missing '${token}'"
 done
 
 k8s_snip="$("${INSTALL_SH}" --print-proxy k8s)"
-for token in ':9091/_haldir/check' 'auth-response-headers: "Link,X-Request-Id"' '$upstream_http_x_haldir_action' '$upstream_http_link' '$upstream_http_x_request_id' 'add_header Link $haldir_link always;' 'add_header X-Request-Id $haldir_req_id always;' 'proxy_buffering off;' ':8080' '@haldir_denied' 'error_page 500 502 503 504 = @haldir_no_answer;' 'location @haldir_no_answer'; do
+for token in ':9091/_haldir/check' 'auth-response-headers: "Link,X-Request-Id"' '$upstream_http_x_haldir_action' '$upstream_http_link' '$upstream_http_x_request_id' 'add_header Link $haldir_link always;' 'add_header X-Request-Id $haldir_req_id always;' 'proxy_buffering off;' ':8080' '@haldir_denied' 'error_page 500 502 503 504 = @haldir_no_answer;' 'location @haldir_no_answer' 'proxy_set_header X-Original-Method $request_method;'; do
     printf '%s\n' "${k8s_snip}" | grep -qF -- "${token}" || fail "--print-proxy k8s missing '${token}'"
 done
 if printf '%s\n' "${k8s_snip}" | grep -qF '$http_x_haldir_action'; then
@@ -853,6 +893,11 @@ port_file, mode_file = sys.argv[1], sys.argv[2]
 class HealthHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         mode = open(mode_file).read().strip()
+        if mode == "foreign":
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"prometheus_build_info 1\n")
+            return
         if self.path == "/healthz" and mode == "healthz":
             self.send_response(200)
             self.end_headers()
@@ -890,12 +935,94 @@ EOF
 healthz_out="$(sh -eu -c ". \"${INSTALL_LIB}\"; QUIET=0; check_systemd_health \"${HEALTH_CFG}\"")"
 printf '%s\n' "${healthz_out}" | grep -qF "/healthz)" || fail "check_systemd_health did not prefer /healthz: ${healthz_out}"
 
+# A failed probe fails the install, so a proxy setting or other valid TOML must not cause one.
+printf "[http] # control plane\nadmin_listen_addr = '127.0.0.1:%s'\n" "${HEALTH_PORT}" > "${TMP_ROOT}/health-literal.toml"
+literal_out="$(http_proxy="http://127.0.0.1:1" sh -eu -c ". \"${INSTALL_LIB}\"; QUIET=0; sleep() { :; }; check_systemd_health \"${TMP_ROOT}/health-literal.toml\"" 2>&1)"
+printf '%s\n' "${literal_out}" | grep -qF "/healthz)" || fail "healthy service reported as down: ${literal_out}"
+
 printf 'metrics_only' > "${HEALTH_MODE_FILE}"
 metrics_fb_out="$(sh -eu -c ". \"${INSTALL_LIB}\"; QUIET=0; check_systemd_health \"${HEALTH_CFG}\"")"
 printf '%s\n' "${metrics_fb_out}" | grep -qF "/metrics)" || fail "check_systemd_health did not fall back to /metrics: ${metrics_fb_out}"
+
+# Prometheus listens on 9090 by default: its 200 answers must not pass for a running Haldir.
+printf 'foreign' > "${HEALTH_MODE_FILE}"
+foreign_out="$(sh -eu -c ". \"${INSTALL_LIB}\"; QUIET=0; sleep() { :; }; check_systemd_health \"${HEALTH_CFG}\"" 2>&1)"
+if printf '%s\n' "${foreign_out}" | grep -qF "haldir.service active"; then
+    fail "check_systemd_health accepted another service on the admin port: ${foreign_out}"
+fi
 kill "${HEALTH_PID}" 2>/dev/null || true
 wait "${HEALTH_PID}" 2>/dev/null || true
+HEALTH_PID=""
 pass "check_systemd_health probes /healthz first with /metrics fallback"
+
+# 14g. A service that never answers is a failed install: JSON status, stderr and exit code all say so.
+# Only the parts that need root and systemd are replaced; the health probe and main are the real ones.
+UNHEALTHY_BIN="${TMP_ROOT}/unhealthy-bin"
+run_unhealthy() {
+    local setup="$1"
+    shift
+    sh -eu -c ". \"${INSTALL_LIB}\"; sleep() { :; }; ${setup}" sh --systemd --bin-dir "${UNHEALTHY_BIN}" "$@" \
+        2>"${TMP_ROOT}/unhealthy.err"
+}
+INSTALL_SETUP="provision_systemd() { check_systemd_health \"${HEALTH_CFG}\"; }; main"
+rc=0
+unhealthy_json="$(run_unhealthy "${INSTALL_SETUP}" --offline-dir "${OFFLINE_GOOD}" --json)" || rc=$?
+[[ "${rc}" -eq 1 ]] || fail "--systemd --json with a dead service exited ${rc}: ${unhealthy_json}"
+assert_json_payload "unhealthy --systemd --json" "${unhealthy_json}" \
+    "status=error" "action=offline_install" "version=haldir 0.1.0" "systemd=true" "prefix:error:haldir.service did not answer"
+grep -qF "haldir.service did not answer" "${TMP_ROOT}/unhealthy.err" || fail "--json hid the unhealthy service from stderr"
+rc=0
+run_unhealthy "${INSTALL_SETUP}" --offline-dir "${OFFLINE_GOOD}" >/dev/null || rc=$?
+[[ "${rc}" -eq 1 ]] || fail "--systemd with a dead service exited ${rc}, expected 1"
+
+cp "${UNHEALTHY_BIN}/haldir" "${UNHEALTHY_BIN}/haldir.prev"
+rc=0
+unhealthy_json="$(run_unhealthy "id() { echo 0; }; systemctl() { :; }; detect_platform; TARGET_OS=linux; SYSTEMD_CONFIG=\"${HEALTH_CFG}\"; do_rollback" --rollback --json)" || rc=$?
+[[ "${rc}" -eq 1 ]] || fail "--rollback --systemd --json with a dead service exited ${rc}: ${unhealthy_json}"
+assert_json_payload "unhealthy --rollback --json" "${unhealthy_json}" "status=error" "action=rollback" "systemd=true"
+
+# Without an admin listener, or without curl and wget, systemd is asked instead of failing the install.
+NO_HTTP_CFG="${TMP_ROOT}/no-http.toml"
+printf '[http]\nenabled = false\n\n[ssh]\nenabled = true\n' > "${NO_HTTP_CFG}"
+NO_CLIENT_PATH="${TMP_ROOT}/no-http-client"
+mkdir -p "${NO_CLIENT_PATH}"
+ln -s "$(command -v awk)" "${NO_CLIENT_PATH}/awk"
+for probe in "check_systemd_health \"${NO_HTTP_CFG}\"" "PATH=\"${NO_CLIENT_PATH}\"; check_systemd_health \"${HEALTH_CFG}\""; do
+    state="$(run_unhealthy "systemctl() { [ \"\$1\" = is-active ]; }; ${probe}; printf '%s' \"\$SERVICE_UNHEALTHY\"" --quiet)"
+    [[ "${state}" == "0" ]] || fail "active unit without a probe target reported as unhealthy (${probe})"
+    state="$(run_unhealthy "systemctl() { return 3; }; ${probe}; printf '%s' \"\$SERVICE_UNHEALTHY\"" --quiet)"
+    [[ "${state}" == "1" ]] || fail "inactive unit without a probe target reported as healthy (${probe})"
+done
+pass "a service that does not come up fails --systemd and --rollback with status error and exit code 1"
+
+# 14h. Only the nftables firewall backend gets CAP_NET_ADMIN, from a drop-in that leaves the unit alone.
+NFT_DIR="${TMP_ROOT}/nft-dropin"
+NFT_CONF="${NFT_DIR}/haldir.service.d/40-nftables.conf"
+NFT_VARS="SYSTEMD_UNIT=\"${NFT_DIR}/haldir.service\"; SYSTEMD_NFT_DROPIN=\"${NFT_CONF}\"; SYSTEMD_CONFIG=\"${NFT_DIR}/haldir.toml\"; QUIET=0"
+mkdir -p "${NFT_DIR}"
+nft_run() { sh -eu -c ". \"${INSTALL_LIB}\"; ${NFT_VARS}; $1"; }
+enforce_cfg() { printf '[http]\nenabled = true\n\n[enforce] # drivers\n%b\n[storage]\nsqlite_path = "x"\n' "$1" > "${NFT_DIR}/haldir.toml"; }
+enforce_cfg 'firewall_backend = "nftables" # OS firewall\nfirewall_dry_run = false\n'
+nft_run "sync_nftables_dropin \"${NFT_DIR}/haldir.toml\"" >/dev/null
+for key in 'AmbientCapabilities=CAP_NET_ADMIN' 'CapabilityBoundingSet=CAP_NET_ADMIN' 'RestrictAddressFamilies=AF_NETLINK' 'PrivateUsers=false'; do
+    grep -qxF "${key}" "${NFT_CONF}" || fail "nftables drop-in misses '${key}'"
+done
+rendered="$(nft_run "show_rendered_units")"
+printf '%s\n' "${rendered}" | grep -qF "Rendered systemd drop-in (${NFT_CONF})" || fail "--dry-run hides the nftables drop-in"
+if printf '%s\n' "${unit_out}" | grep -q 'CAP_NET_ADMIN\|AF_NETLINK'; then
+    fail "the default unit grants more than before"
+fi
+for other in '' 'firewall_backend = "none"\n' 'firewall_backend = "nftables"\n' 'firewall_backend = "nftables"\nfirewall_dry_run = true\n' '# firewall_backend = "nftables"\nfirewall_dry_run = false\n' '[other]\nfirewall_backend = "nftables"\nfirewall_dry_run = false\n'; do
+    mkdir -p "${NFT_CONF%/*}"
+    : > "${NFT_CONF}"
+    enforce_cfg "${other}"
+    nft_run "sync_nftables_dropin \"${NFT_DIR}/haldir.toml\"" >/dev/null
+    [[ ! -e "${NFT_CONF}" ]] || fail "drop-in left in place for: ${other}"
+done
+: > "${NFT_CONF}"
+nft_run "id() { echo 0; }; systemctl() { :; }; DO_SYSTEMD=1; TARGET_BIN=\"${NFT_DIR}/haldir\"; PREV_BIN=\"${NFT_DIR}/haldir.prev\"; do_uninstall" >/dev/null
+[[ ! -e "${NFT_CONF}" ]] || fail "--uninstall --systemd left the nftables drop-in behind"
+pass "CAP_NET_ADMIN only from a drop-in for the nftables backend"
 
 # 15. Real --from-source install into temp --bin-dir (optional skip via HALDIR_TEST_SKIP_SOURCE=1).
 if [[ "${HALDIR_TEST_SKIP_SOURCE:-0}" != "1" ]]; then

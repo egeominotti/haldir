@@ -6,6 +6,7 @@ use super::codec::{
     actor_class_str, canary_kind_str, canonical_actor_key, containment_str, serialize_actor_key,
     u64_to_i64,
 };
+use super::ops_unban::is_overtaken_by_unban;
 
 /// Persists a peer-federated enforcement command directly as `status = 'delivered'` (so this
 /// node's `OutboxWorker` NEVER re-broadcasts it back to peers, preventing gossip loops) together
@@ -35,7 +36,7 @@ pub(super) fn op_record_peer_sync_durable(
     let audit_record_json = serde_json::to_string(audit)?;
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    {
+    if !is_overtaken_by_unban(&tx, &cmd.action, created_at_ms)? {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO enforcement_outbox (
                 trip_id, idempotency_key, action_json, status, attempts,

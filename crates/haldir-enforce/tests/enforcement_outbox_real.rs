@@ -371,16 +371,16 @@ async fn test_firewall_driver_argv_never_uses_shell_and_skips_tarpit() {
         1_000,
         600,
     );
+    // `nft` gets a fixed argv and one transaction on its standard input. The address is removed and
+    // added again in it, which sets the timeout whether or not `add` alone would.
+    assert_eq!(nft.build_args(&drop_v4), Some(vec!["-f".to_owned(), "-".to_owned()]));
     assert_eq!(
-        nft.build_args(&drop_v4),
-        Some(vec![
-            "add".to_owned(),
-            "element".to_owned(),
-            "inet".to_owned(),
-            "haldir".to_owned(),
-            "blocked_v4".to_owned(),
-            "{ 203.0.113.5 timeout 600s }".to_owned(),
-        ])
+        nft.nft_input(&drop_v4).as_deref(),
+        Some(
+            "add element inet haldir blocked_v4 { 203.0.113.5 timeout 600s }\n\
+             delete element inet haldir blocked_v4 { 203.0.113.5 }\n\
+             add element inet haldir blocked_v4 { 203.0.113.5 timeout 600s }\n"
+        )
     );
     assert_eq!(
         pf.build_args(&drop_v4),
@@ -404,7 +404,7 @@ async fn test_firewall_driver_argv_never_uses_shell_and_skips_tarpit() {
         1_000,
         600,
     );
-    assert_eq!(nft.build_args(&drop_mapped), nft.build_args(&drop_v4));
+    assert_eq!(nft.nft_input(&drop_mapped), nft.nft_input(&drop_v4));
 
     // Native IPv6 targets blocked_v6.
     let drop_v6 = EnforcementCommand::new(
@@ -418,16 +418,14 @@ async fn test_firewall_driver_argv_never_uses_shell_and_skips_tarpit() {
         300,
     );
     assert_eq!(
-        nft.build_args(&drop_v6),
-        Some(vec![
-            "add".to_owned(),
-            "element".to_owned(),
-            "inet".to_owned(),
-            "haldir".to_owned(),
-            "blocked_v6".to_owned(),
-            "{ 2001:db9::1 timeout 300s }".to_owned(),
-        ])
+        nft.nft_input(&drop_v6).as_deref(),
+        Some(
+            "add element inet haldir blocked_v6 { 2001:db9::1 timeout 300s }\n\
+             delete element inet haldir blocked_v6 { 2001:db9::1 }\n\
+             add element inet haldir blocked_v6 { 2001:db9::1 timeout 300s }\n"
+        )
     );
+    assert_eq!(pf.nft_input(&drop_v6), None);
 
     // Allowlisted IPs (including mapped IPv6) and non-DropIp actions MUST produce None.
     let drop_allowlisted = EnforcementCommand::new(
@@ -484,6 +482,7 @@ async fn test_firewall_driver_argv_never_uses_shell_and_skips_tarpit() {
 
     for cmd in [&drop_allowlisted, &tarpit, &revoke, &isolate, &audit_only] {
         assert_eq!(nft.build_args(cmd), None);
+        assert_eq!(nft.nft_input(cmd), None);
         assert_eq!(pf.build_args(cmd), None);
         nft.execute(cmd).await.expect("nft skip ok");
         pf.execute(cmd).await.expect("pf skip ok");
@@ -811,7 +810,9 @@ async fn test_outbox_worker_dead_letters_after_max_attempts() {
     assert_eq!(s1.failed, 1);
     assert_eq!(store.count_rows_async().await.expect("counts").outbox_pending, 1);
 
-    let s2 = worker.run_once(1_100).await.expect("attempt 2");
+    // The backoff of 100 ms runs from the end of the first attempt, which takes real time.
+    assert_eq!(worker.run_once(1_099).await.expect("too early").claimed, 0);
+    let s2 = worker.run_once(2_000).await.expect("attempt 2");
     assert_eq!(s2.failed, 1);
     let counts = store.count_rows_async().await.expect("counts");
     assert_eq!(counts.outbox_pending, 0);

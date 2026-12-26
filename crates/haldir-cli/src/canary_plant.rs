@@ -19,6 +19,8 @@ use crate::secrets::load_keyring_for_config;
 const ENV_FILE: &str = ".env.production.bak";
 const DB_YML: &str = "database.yml";
 const SSH_PUB: &str = "id_ed25519_prod.pub";
+/// Must be in the default `tetragon.detect_policies`, or its events are ignored.
+const POLICY_NAME: &str = "haldir-planted-canaries";
 const SSH_ALGO: &[u8] = b"ssh-ed25519";
 
 const SHA256_K: [u32; 64] = [
@@ -41,6 +43,9 @@ pub struct PlantedCanariesOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tetragon_policy_path: Option<String>,
     pub tetragon_policy_yaml: String,
+    /// What to change in haldir.toml so that a read of these files is treated as a tripped canary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_hint: Option<String>,
 }
 
 /// Plants realistic passive decoy credential files into `dir`, registers their cryptographic
@@ -95,7 +100,7 @@ pub fn plant_canaries(
     write_decoy_file(&db_yml_path, db_yml_body.as_bytes(), force, true)?;
     write_decoy_file(&ssh_pub_path, ssh_pub_line.as_bytes(), force, true)?;
 
-    let tetragon_policy_yaml = render_tetragon_policy_yaml(&dir_str)?;
+    let tetragon_policy_yaml = render_tetragon_policy_yaml(&dir_str, holds_only_decoys(&canon_dir)?)?;
     let tetragon_policy_path = match tetragon_out {
         Some(out_path) => {
             if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -106,13 +111,52 @@ pub fn plant_canaries(
         }
         None => None,
     };
+    let files_written: Vec<String> =
+        [env_path, db_yml_path, ssh_pub_path].into_iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    let config_hint = unwatched_files_hint(cfg, &files_written);
     Ok(PlantedCanariesOutput {
         dir: dir_str,
-        files_written: [env_path, db_yml_path, ssh_pub_path].into_iter().map(|p| p.to_string_lossy().into_owned()).collect(),
+        files_written,
         canaries_registered: records.len(),
         tetragon_policy_path,
         tetragon_policy_yaml,
+        config_hint,
     })
+}
+
+/// Haldir contains the reader of a file only if `tetragon.canary_path_prefixes` covers the file.
+/// The hint names the decoys and not their directory, which may hold files in normal use.
+fn unwatched_files_hint(cfg: &HaldirConfig, files: &[String]) -> Option<String> {
+    let tetragon = &cfg.tetragon;
+    let is_watched = |file: &String| {
+        tetragon.canary_path_prefixes.iter().any(|prefix| !prefix.is_empty() && Path::new(file).starts_with(prefix))
+    };
+    let mut changes = Vec::new();
+    if !tetragon.enabled {
+        changes.push("set tetragon.enabled = true".to_owned());
+    }
+    if !files.iter().all(is_watched) {
+        changes.push(format!("add \"{}\" to tetragon.canary_path_prefixes", files.join("\", \"")));
+    }
+    if changes.is_empty() {
+        return None;
+    }
+    let recorded = tetragon.enabled && tetragon.detect_policies.iter().any(|name| name == POLICY_NAME);
+    Some(format!(
+        "{} in haldir.toml and restart Haldir; until then reads of these files are {}",
+        changes.join(" and "),
+        if recorded { "only recorded" } else { "not reported at all" }
+    ))
+}
+
+fn holds_only_decoys(dir: &Path) -> Result<bool, CliError> {
+    for entry in fs::read_dir(dir).map_err(|err| CliError::io(dir, err))? {
+        let name = entry.map_err(|err| CliError::io(dir, err))?.file_name();
+        if ![ENV_FILE, DB_YML, SSH_PUB].iter().any(|decoy| name == *decoy) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn make_canary(id: CanaryId, kind: CanaryKind, token: String, scope: &str, now_ms: u64) -> RegisteredCanary {
@@ -132,7 +176,6 @@ fn prepare_plant_dir(dir: &Path) -> Result<PathBuf, CliError> {
         }
         Err(e) => return Err(CliError::io(dir, e)),
     }
-    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| CliError::io(dir, e))?; }
     fs::canonicalize(dir).map_err(|err| CliError::io(dir, err))
 }
 
@@ -159,18 +202,27 @@ fn write_decoy_file(path: &Path, bytes: &[u8], force: bool, secret_mode: bool) -
     Ok(())
 }
 
-fn render_tetragon_policy_yaml(canon_dir: &str) -> Result<String, CliError> {
+/// Watches the decoys, and the whole directory only if it is `dedicated` to them: elsewhere every
+/// normal use of the other files would be reported.
+fn render_tetragon_policy_yaml(canon_dir: &str, dedicated: bool) -> Result<String, CliError> {
     let trimmed = canon_dir.trim_end_matches('/');
     let prefix = serde_json::to_string(&format!("{trimmed}/"))?;
     let f_env = serde_json::to_string(&format!("{trimmed}/{ENV_FILE}"))?;
     let f_db = serde_json::to_string(&format!("{trimmed}/{DB_YML}"))?;
     let f_ssh = serde_json::to_string(&format!("{trimmed}/{SSH_PUB}"))?;
+    let whole_dir = if dedicated {
+        format!(
+            "- matchArgs:\n            - index: 0\n              operator: \"Prefix\"\n              \
+             values:\n                - {prefix}\n        "
+        )
+    } else {
+        String::new()
+    };
     Ok(format!(
         "apiVersion: cilium.io/v1alpha1\nkind: TracingPolicy\nmetadata:\n  \
-         name: haldir-planted-canaries\nspec:\n  kprobes:\n    - call: \"security_file_open\"\n      \
+         name: {POLICY_NAME}\nspec:\n  kprobes:\n    - call: \"security_file_open\"\n      \
          syscall: false\n      args:\n        - index: 0\n          type: \"file\"\n      \
-         selectors:\n        - matchArgs:\n            - index: 0\n              \
-         operator: \"Prefix\"\n              values:\n                - {prefix}\n        \
+         selectors:\n        {whole_dir}\
          - matchArgs:\n            - index: 0\n              operator: \"Equal\"\n              \
          values:\n                - {f_env}\n                - {f_db}\n                - {f_ssh}\n"
     ))

@@ -39,8 +39,10 @@ impl ParsedSubmission {
                                 }
                             }
                             "proof_code" => {
-                                if let Some(s) = v.as_str() {
-                                    out.proof_code.get_or_insert_with(|| s.to_owned());
+                                // The puzzles ask for an integer, so a JSON number is an answer too.
+                                let number = || v.as_u64().map(|n| n.to_string());
+                                if let Some(s) = v.as_str().map(str::to_owned).or_else(number) {
+                                    out.proof_code.get_or_insert(s);
                                 }
                             }
                             "action" => {

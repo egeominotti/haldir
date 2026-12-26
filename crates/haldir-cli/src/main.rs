@@ -6,12 +6,14 @@ use std::process::ExitCode;
 use clap::Parser;
 use haldir_cli::config_lookup::load_located_config;
 use haldir_cli::init::run_init_auto;
+use haldir_cli::ops_cmd::resolve_daemon_sqlite_path;
 use haldir_cli::ops_dispatch::{
     dispatch_bans, dispatch_doctor, dispatch_emit_bait, dispatch_eval, dispatch_peer,
     dispatch_reload, dispatch_sandbox, dispatch_sim, dispatch_status, dispatch_tetragon,
     dispatch_unban, dispatch_update, load_config_file,
 };
 use haldir_cli::report::{ReportOptions, fleet::run_fleet_report, run_report};
+use haldir_cli::stdout::{print_json, print_text};
 use haldir_cli::top::{TopOptions, run_top};
 use haldir_cli::{
     BaitFormat, CanaryAction, Cli, CliError, Commands, HaldirRuntime, RuntimeOptions,
@@ -58,15 +60,15 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
         }
         Commands::ValidateConfig { config } => {
             let (_, cfg) = load_located_config(config.as_deref())?;
-            println!(
-                "valid config: mode={:?} shadow_mode={} http={} ssh={} tetragon={}",
+            print_text(&format!(
+                "valid config: mode={:?} shadow_mode={} http={} ssh={} tetragon={}\n",
                 cfg.mode, cfg.shadow_mode, cfg.http.enabled, cfg.ssh.enabled, cfg.tetragon.enabled
-            );
-            Ok(())
+            ))
         }
         Commands::Run { config, quiet } => {
-            let cfg = load_config_file(&config)?;
+            let mut cfg = load_config_file(&config)?;
             init_tracing(&cfg.observability)?;
+            cfg.storage.sqlite_path = resolve_daemon_sqlite_path(&config, &cfg);
             let secrets = load_secrets_for_config(&cfg)?;
             // Enforce Linux Landlock while single-threaded BEFORE spawning Tokio workers so
             // every runtime and blocking thread inherits the sandbox domain atomically.
@@ -86,23 +88,23 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
         Commands::Canary { action } => match action {
             CanaryAction::Generate { kind, config, pubkey } => {
                 let out = generate_canary(kind, &load_with_database(config.as_deref())?, pubkey.as_deref())?;
-                println!("{}", serde_json::to_string_pretty(&out)?);
+                print_json(&out)?;
                 Ok(())
             }
             CanaryAction::Revoke { id, config } => {
                 let out = revoke_canary(&id, &load_with_database(config.as_deref())?)?;
-                println!("{}", serde_json::to_string_pretty(&out)?);
+                print_json(&out)?;
                 Ok(())
             }
             CanaryAction::List { config, json } => {
                 let rows = list_canaries(&load_with_database(config.as_deref())?)?;
-                if json { println!("{}", serde_json::to_string_pretty(&rows)?); } else { print!("{}", format_canaries_table(&rows)); }
+                if json { print_json(&rows)?; } else { print_text(&format_canaries_table(&rows))?; }
                 Ok(())
             }
             CanaryAction::Plant { config, dir, tetragon_out, force } => {
                 let (config, cfg) = load_located_config(config.as_deref())?;
                 let out = plant_canaries(&config, &cfg, &dir, tetragon_out.as_deref(), force)?;
-                println!("{}", serde_json::to_string_pretty(&out)?);
+                print_json(&out)?;
                 Ok(())
             }
         },
@@ -126,10 +128,9 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
                 run_report(opts)?
             };
             match output_path {
-                Some(path) => println!("wrote forensic report to {}", path.display()),
-                None => print!("{rendered}"),
+                Some(path) => print_text(&format!("wrote forensic report to {}\n", path.display())),
+                None => print_text(&rendered),
             }
-            Ok(())
         }
         Commands::Bans { action } => run_with_runtime(dispatch_bans(action)),
         Commands::Unban { target, config, cluster, json } => {
@@ -143,7 +144,7 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
                 response_body.as_deref().map(str::as_bytes),
                 ip,
             )?;
-            if json { println!("{}", serde_json::to_string_pretty(&out)?); } else { print!("{}", format_check_output(&out)); }
+            if json { print_json(&out)?; } else { print_text(&format_check_output(&out))?; }
             Ok(())
         }
         Commands::Update {
@@ -162,8 +163,7 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
         Commands::TestAlert { config } => {
             let (_, cfg) = load_located_config(config.as_deref())?;
             let out = run_with_runtime(test_alert_cmd(&cfg))?;
-            println!("alert delivered (HTTP {}, format={})", out.http_status, out.format);
-            Ok(())
+            print_text(&format!("alert delivered (HTTP {}, format={})\n", out.http_status, out.format))
         }
         Commands::EmitWpPlugin { config, output } => {
             dispatch_emit_bait(config.as_deref(), BaitFormat::Wordpress, output.as_deref())

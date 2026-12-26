@@ -632,6 +632,51 @@ async fn test_instant_compromised_node_revocation_mtls_and_node_id_via_sighup() 
     rt_a.shutdown().await.expect("stop A");
 }
 
+/// The certificate is checked during the TLS handshake, so a peer that was already connected kept
+/// its access until it chose to disconnect. Every client here holds one connection throughout.
+#[tokio::test]
+async fn test_revocation_and_removal_also_end_connections_that_are_already_open() {
+    let dir = TempDir::new().expect("tempdir");
+    let (peer_secret, nodes) = setup_mesh_pki(dir.path(), &["node_a", "node_b", "node_c"], 365);
+    let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+    let verify_keys = vec![b.mldsa_pk_path.clone(), c.mldsa_pk_path.clone()];
+    let mut cfg = make_mtls_cfg(&dir.path().join("a.db"), "127.0.0.1:0", Vec::new(), a, verify_keys, Vec::new());
+    let rt = HaldirRuntime::start(
+        cfg.clone(), make_secrets(a, &peer_secret), RuntimeOptions { quiet: true, install_metrics: false },
+    )
+    .await
+    .expect("start A");
+    let url = format!("https://{}", rt.peer_addr().expect("peer addr"));
+    let connect = |n: &MeshNodePki| {
+        let tls = PeerTlsClientConfig {
+            ca_cert_path: Some(n.ca_cert.clone()),
+            client_cert_path: Some(n.cert.clone()),
+            client_key_path: Some(n.key.clone()),
+        };
+        PeerMeshClient::new(
+            std::slice::from_ref(&url), peer_secret.clone(), n.node_id.clone(), Duration::from_secs(2),
+            &tls, Some(Arc::clone(&n.mldsa_kp)),
+        )
+        .expect("mesh client")
+    };
+    let (from_b, from_c) = (connect(b), connect(c));
+    from_b.fetch_health(&url).await.expect("B before");
+    from_c.fetch_health(&url).await.expect("C before");
+
+    let (serial, _) = haldir_http::inspect_pem_cert_serial_and_days(&c.cert, 0).expect("serial of C");
+    cfg.http.peer_tls_revoked_serials = vec![serial];
+    rt.reload_config(cfg.clone(), make_secrets(a, &peer_secret)).await.expect("revoke C");
+    for _ in 0..2 {
+        from_c.fetch_health(&url).await.expect_err("C is revoked, connected or not");
+        from_b.fetch_health(&url).await.expect("B is not");
+    }
+
+    cfg.http.peer_allowed_cidrs = vec!["203.0.113.0/24".parse().expect("cidr")];
+    rt.reload_config(cfg, make_secrets(a, &peer_secret)).await.expect("remove the network of B");
+    from_b.fetch_health(&url).await.expect_err("the address of B is no longer allowed");
+    rt.shutdown().await.expect("stop A");
+}
+
 #[tokio::test]
 async fn test_fleet_report_correlates_cross_server_stolen_canary_campaign() {
     let dir = TempDir::new().expect("tempdir");
@@ -712,6 +757,61 @@ async fn test_fleet_report_correlates_cross_server_stolen_canary_campaign() {
         report_json.contains("198.51.100.10") && report_json.contains("203.0.113.20"),
         "fleet report must link actors across BOTH servers"
     );
+
+    rt_dm.shutdown().await.expect("stop DM");
+    rt_m.shutdown().await.expect("stop MOD");
+}
+
+#[tokio::test]
+async fn test_fleet_report_does_not_turn_a_federated_ban_into_a_campaign() {
+    let dir = TempDir::new().expect("tempdir");
+    let (peer_secret, nodes) = setup_mesh_pki(dir.path(), &["dm", "mod"], 365);
+    let (dm, m) = (&nodes[0], &nodes[1]);
+    let data_dm = dir.path().join("data_dm");
+    write_node_keyfiles(&data_dm, dm, &peer_secret);
+    let options = || RuntimeOptions { quiet: true, install_metrics: false };
+
+    let mut cfg_m = make_mtls_cfg(
+        &dir.path().join("mod.db"), "127.0.0.1:0", Vec::new(), m, vec![dm.mldsa_pk_path.clone()], Vec::new(),
+    );
+    cfg_m.enforce.peer_anti_entropy_secs = 0;
+    let rt_m = HaldirRuntime::start(cfg_m, make_secrets(m, &peer_secret), options()).await.expect("start MOD");
+    let peer_m_addr = rt_m.peer_addr().expect("peer MOD addr");
+    let cfg_dm = make_mtls_cfg(
+        &data_dm.join("dm.db"), "127.0.0.1:0", vec![format!("https://{peer_m_addr}")], dm,
+        vec![m.mldsa_pk_path.clone()], Vec::new(),
+    );
+    let rt_dm = HaldirRuntime::start(cfg_dm.clone(), make_secrets(dm, &peer_secret), options()).await.expect("start DM");
+    let cfg_dm_path = dir.path().join("dm.toml");
+    fs::write(&cfg_dm_path, toml::to_string_pretty(&cfg_dm).expect("toml")).expect("write");
+
+    // One SQL injection on DM. MOD never sees the attacker, it only receives the ban.
+    let attacker: IpAddr = "203.0.113.77".parse().expect("ip");
+    seed_ban_with_reason(
+        &rt_dm, ActorKey::Ip(attacker), EnforcementAction::DropIp { ip: attacker, ttl_secs: 3600 },
+        0x4D, "zero_rule_waf:syntactic_sqli:sqli:boolean_tautology:query",
+    ).await;
+    let copied = wait_until(Duration::from_secs(10), || async {
+        rt_m.store().list_audit_events_async(50).await
+            .is_ok_and(|events| events.iter().any(|ev| ev.decision == "peer_synced"))
+    })
+    .await;
+    assert!(copied, "MOD must audit the ban it received from DM");
+
+    let report = run_fleet_report(ReportOptions {
+        config_path: Some(cfg_dm_path),
+        sqlite_path: None,
+        actor_filter: None,
+        format: ReportFormatArg::Json,
+        since_hours: 24,
+        limit: 1_000,
+        output: None,
+    })
+    .await
+    .expect("run fleet report");
+    let parsed: serde_json::Value = serde_json::from_str(&report).expect("valid JSON");
+    assert!(report.contains("peer_sync:"), "the copy must stay visible in the timeline: {report}");
+    assert_eq!(parsed["coordinated_campaigns"], serde_json::json!([]), "one WAF hit is not a campaign");
 
     rt_dm.shutdown().await.expect("stop DM");
     rt_m.shutdown().await.expect("stop MOD");

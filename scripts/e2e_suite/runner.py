@@ -71,6 +71,9 @@ def main() -> int:
         if args.domains.strip().lower() == "all"
         else {tok.strip().upper() for tok in args.domains.split(",") if tok.strip()}
     )
+    unknown = selected - {d for d, _ in ALL_DOMAINS}
+    if unknown or not selected:
+        ap.error(f"unknown or empty --domains: {', '.join(sorted(unknown)) or '(none)'}")
     runner = SuiteRunner(args.out_dir, args.ebpf_obj)
     t0 = time.monotonic()
     for code, fn in ALL_DOMAINS:

@@ -28,6 +28,7 @@ const INLINE_404_EXTRA_EXTENSIONS: &[&str] = &[
 const CORE_ROOT_SCRIPTS: &[&str] = &[
     "/index.php", "/wp-login.php", "/wp-cron.php", "/wp-signup.php", "/wp-activate.php",
     "/wp-comments-post.php", "/wp-trackback.php", "/wp-links-opml.php", "/wp-mail.php",
+    "/wp-includes/js/tinymce/wp-tinymce.php",
 ];
 
 const CORE_WP_ADMIN_SCRIPTS: &[&str] = &[

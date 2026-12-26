@@ -5,8 +5,19 @@ use std::sync::{Arc, PoisonError};
 use haldir_core::{canonical_ip, ipv6_prefix_cidr_for_ip};
 use ipnet::IpNet;
 
+use super::apply::is_cidr_superseded_by_unban;
 use super::ops::{canonicalize_net, is_allowlisted};
-use super::{BanTable, BanVerdict, RuleEntry};
+use super::{BanSnapshot, BanTable, BanVerdict, RuleEntry};
+
+fn count_sessions(snapshot: &BanSnapshot, net: IpNet, counts: impl Fn(&RuleEntry) -> bool) -> usize {
+    snapshot
+        .session_rules
+        .iter()
+        .filter(|((ip, _), entry)| {
+            counts(entry) && net.contains(ip) && !is_allowlisted(&snapshot.allowlist, *ip)
+        })
+        .count()
+}
 
 impl BanTable {
     /// Counts distinct active (non-expired) session bans currently enforced for canonical `ip`.
@@ -29,22 +40,18 @@ impl BanTable {
 
     /// Counts distinct active (non-expired) session bans whose canonical IP falls inside `cidr`.
     pub fn active_session_count_for_cidr(&self, cidr: IpNet, now_ms: u64) -> usize {
-        self.recent_session_count_for_cidr(cidr, u64::MAX, now_ms)
+        count_sessions(&self.state.load(), canonicalize_net(cidr).trunc(), |entry| entry.is_active(now_ms))
     }
 
-    /// CIDR counterpart of [`Self::recent_session_count_for_ip`].
+    /// CIDR counterpart of [`Self::recent_session_count_for_ip`]. Session bans from before the last
+    /// unban of `cidr` stay, but no longer count: one more would bring the ban of the prefix back.
     pub fn recent_session_count_for_cidr(&self, cidr: IpNet, window_ms: u64, now_ms: u64) -> usize {
         let canon_net = canonicalize_net(cidr).trunc();
         let snapshot = self.state.load();
-        snapshot
-            .session_rules
-            .iter()
-            .filter(|((rule_ip, _), entry)| {
-                entry.is_recent(window_ms, now_ms)
-                    && canon_net.contains(rule_ip)
-                    && !is_allowlisted(&snapshot.allowlist, *rule_ip)
-            })
-            .count()
+        count_sessions(&snapshot, canon_net, |entry| {
+            entry.is_recent(window_ms, now_ms)
+                && !is_cidr_superseded_by_unban(&snapshot, canon_net, entry.created_at_ms)
+        })
     }
 
     /// Returns `true` when canonical `ip` already has an active IP-level rule at `now_ms`.
@@ -107,6 +114,9 @@ impl BanTable {
                 continue;
             }
             if let Some(net) = ipv6_prefix_cidr_for_ip(*ip, ipv6_prefix_ban_len) {
+                if is_cidr_superseded_by_unban(&current, net, entry.created_at_ms) {
+                    continue;
+                }
                 let slot = cidr_counts.entry(net).or_insert((0, 0, 0));
                 slot.0 = slot.0.saturating_add(1);
                 slot.1 = slot.1.max(entry.expires_at_ms);
@@ -129,11 +139,10 @@ impl BanTable {
             .collect();
         let cidrs_to_add: Vec<(IpNet, u64, u64)> = cidr_counts
             .into_iter()
-            .filter(|(net, (cnt, _, created))| {
+            .filter(|(net, (cnt, _, _))| {
                 *cnt >= threshold
                     && !current.allowlist.iter().any(|allow| allow.contains(net))
                     && !current.cidr_rules.get(net).is_some_and(|e| e.is_active(now_ms))
-                    && !current.unbanned_cidrs.get(net).is_some_and(|&ts| ts >= *created)
             })
             .map(|(net, (_, exp, created))| (net, exp, created))
             .collect();

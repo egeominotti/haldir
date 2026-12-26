@@ -353,7 +353,7 @@ def main() -> int:
                 assert st == "active", f"{nm} service {s} not active: {st}"
             m = vm_metrics(ip)
             ll = metric_sum(m, "haldir_landlock_enforced")
-            dl = int(metric_sum(m, "haldir_outbox_dead_letters"))
+            dl = int(metric_sum(m, "haldir_outbox_dead_letter_total"))
             pq = int(metric_sum(m, "haldir_peer_sync_pq_verified_total"))
             total_pq += pq
             assert ll == 1.0, f"{nm} Landlock={ll}"

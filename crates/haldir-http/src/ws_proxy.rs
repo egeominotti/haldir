@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::header::{CONNECTION, HOST, UPGRADE};
+use axum::http::header::{CONNECTION, HOST, SET_COOKIE, UPGRADE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use hyper::client::conn::http1 as client_http1;
@@ -14,7 +14,8 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, warn};
 
-use crate::http_guards::validate_upstream_base_path;
+use crate::discovery_bait::finalize_inline_response;
+use crate::http_guards::{strip_hop_by_hop_headers, validate_upstream_base_path};
 use crate::proxy_headers::prepare_upstream_headers;
 use crate::state::{HttpState, RequestContext};
 
@@ -53,9 +54,9 @@ pub(crate) async fn handle_websocket_upgrade(
     ctx: &RequestContext,
     mut req: Request<Body>,
 ) -> Response {
-    let Ok(permit) = state.inline_permits.clone().try_acquire_owned() else {
-        metrics::counter!("haldir_inline_shed_total").increment(1);
-        return (StatusCode::SERVICE_UNAVAILABLE, "inline proxy busy").into_response();
+    let permit = match state.inline_permits.try_acquire(&state.policy(), ctx.client_ip, &req) {
+        Ok(permit) => permit,
+        Err(busy) => return busy,
     };
     let Some(base) = state.upstream_url.as_deref() else {
         return (StatusCode::BAD_GATEWAY, "upstream_url not configured").into_response();
@@ -88,7 +89,10 @@ pub(crate) async fn handle_websocket_upgrade(
     let ws_proto = out_headers.get(&SEC_WS_PROTOCOL).cloned();
     let ws_ext = out_headers.get(&SEC_WS_EXTENSIONS).cloned();
 
-    let allowlisted = state.policy().is_allowlisted(ctx.client_ip);
+    let (inspect_response_dlp, allowlisted) = {
+        let policy = state.policy();
+        (policy.waf.response_dlp_enabled, policy.is_allowlisted(ctx.client_ip))
+    };
     prepare_upstream_headers(
         &mut out_headers,
         &Method::GET,
@@ -96,7 +100,7 @@ pub(crate) async fn handle_websocket_upgrade(
         ctx.client_ip,
         ctx.effective_peer_trusted,
         false,
-        false,
+        inspect_response_dlp,
         allowlisted,
     );
     let host_hdr = if (is_tls && port == 443) || (!is_tls && port == 80) {
@@ -126,15 +130,24 @@ pub(crate) async fn handle_websocket_upgrade(
     };
 
     if up_resp.status() != StatusCode::SWITCHING_PROTOCOLS {
-        let mut resp = Response::new(Body::empty());
-        *resp.status_mut() = up_resp.status();
-        return resp;
+        // An ordinary answer, so it is judged and finished like the one to any other GET.
+        let sink_headers = crate::tarpit_sink::capture_inbound_sink_headers(state, ctx, req.headers());
+        let mut headers = std::mem::take(up_resp.headers_mut());
+        strip_hop_by_hop_headers(&mut headers);
+        let upstream = reqwest::Response::from(up_resp.map(reqwest::Body::wrap));
+        return finalize_inline_response(
+            state, ctx, &Method::GET, &raw_path, &sink_headers, upstream, headers, permit,
+        )
+        .await;
     }
 
     let mut client_resp = Response::new(Body::empty());
     *client_resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
     client_resp.headers_mut().insert(CONNECTION, HeaderValue::from_static("Upgrade"));
     client_resp.headers_mut().insert(UPGRADE, HeaderValue::from_static("websocket"));
+    for cookie in up_resp.headers().get_all(SET_COOKIE) {
+        client_resp.headers_mut().append(SET_COOKIE, cookie.clone());
+    }
     for name in [SEC_WS_ACCEPT, SEC_WS_PROTOCOL, SEC_WS_EXTENSIONS] {
         if let Some(val) = up_resp.headers().get(&name) {
             client_resp.headers_mut().insert(name, val.clone());
@@ -173,6 +186,8 @@ async fn send_upstream_ws_handshake(
     is_tls: bool,
     req: Request<Body>,
 ) -> Result<hyper::Response<hyper::body::Incoming>, StatusCode> {
+    // An IPv6 literal has brackets in a URL and in `Host`, but not as an address or a TLS name.
+    let host = host.trim_start_matches('[').trim_end_matches(']');
     let tcp = tokio::time::timeout(WS_CONNECT_TIMEOUT, TcpStream::connect((host, port)))
         .await
         .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?

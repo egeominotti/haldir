@@ -7,6 +7,7 @@ use haldir_core::{ActorKey, DeploymentMode, canonical_ip, validate_ja4_trusted};
 use ipnet::IpNet;
 
 use crate::audit_log::audit_method;
+use crate::header_text::{header_text, readable_headers};
 use crate::persist::sha256_bytes;
 use crate::state::{HttpState, PeerInfo, RequestContext};
 
@@ -14,7 +15,6 @@ const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 const X_HALDIR_CLIENT_IP: HeaderName = HeaderName::from_static("x-haldir-client-ip");
 const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
-static SCAN_HEADERS: [HeaderName; 3] = [AUTHORIZATION, X_API_KEY, COOKIE];
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 const MAX_CREDS_PER_AUTH_HEADER: usize = 16;
 const MAX_CREDS_PER_API_KEY_HEADER: usize = 16;
@@ -146,15 +146,6 @@ pub(crate) fn resolve_fingerprint_hex(
     String::from_utf8(out.to_vec()).unwrap_or_default()
 }
 
-pub(crate) fn scan_headers_iter(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
-    SCAN_HEADERS.iter().flat_map(move |name| {
-        headers
-            .get_all(name)
-            .into_iter()
-            .filter_map(move |value| value.to_str().ok().map(|val| (name.as_str(), val)))
-    })
-}
-
 fn resolve_trusted_client_ip(
     headers: &HeaderMap,
     trusted_proxies: &[IpNet],
@@ -171,15 +162,12 @@ fn resolve_trusted_client_ip(
     if let Some(last_xff) = xff.next_back() {
         let mut last_valid: Option<IpAddr> = None;
         'outer: for value in std::iter::once(last_xff).chain(xff.rev()) {
-            let Ok(raw) = value.to_str() else {
-                break 'outer;
-            };
-            for part in raw.rsplit(',') {
-                let trimmed = part.trim();
-                if trimmed.is_empty() {
+            for part in value.as_bytes().rsplit(|&b| b == b',').map(<[u8]>::trim_ascii) {
+                if part.is_empty() {
                     continue;
                 }
-                let Ok(parsed) = trimmed.parse::<IpAddr>() else {
+                let Some(parsed) = std::str::from_utf8(part).ok().and_then(|s| s.parse::<IpAddr>().ok())
+                else {
                     break 'outer;
                 };
                 let ip = canonical_ip(parsed);
@@ -202,11 +190,12 @@ fn resolve_trusted_client_ip(
 }
 
 pub(crate) fn extract_all_credential_hashes(headers: &HeaderMap) -> Vec<[u8; 32]> {
+    let headers = readable_headers(headers);
     let mut hashes = Vec::new();
     for auth in headers
         .get_all(AUTHORIZATION)
         .iter()
-        .filter_map(|v| v.to_str().ok())
+        .filter_map(header_text)
         .take(MAX_CREDS_PER_AUTH_HEADER)
     {
         let trimmed = auth.trim();
@@ -214,6 +203,10 @@ pub(crate) fn extract_all_credential_hashes(headers: &HeaderMap) -> Vec<[u8; 32]
             let rest = rest.trim();
             if scheme.eq_ignore_ascii_case("bearer") && !rest.is_empty() {
                 hashes.push(sha256_bytes(rest.as_bytes()));
+                // Many backends split the value at blanks and use the first word.
+                if let Some(token) = rest.split_ascii_whitespace().next().filter(|token| token.len() < rest.len()) {
+                    hashes.push(sha256_bytes(token.as_bytes()));
+                }
             } else if scheme.eq_ignore_ascii_case("aws4-hmac-sha256") {
                 for part in rest.split(',') {
                     if let Some((k, v)) = part.split_once('=')
@@ -231,7 +224,7 @@ pub(crate) fn extract_all_credential_hashes(headers: &HeaderMap) -> Vec<[u8; 32]
     for api_key in headers
         .get_all(&X_API_KEY)
         .iter()
-        .filter_map(|v| v.to_str().ok())
+        .filter_map(header_text)
         .take(MAX_CREDS_PER_API_KEY_HEADER)
     {
         let trimmed = api_key.trim();
@@ -240,7 +233,7 @@ pub(crate) fn extract_all_credential_hashes(headers: &HeaderMap) -> Vec<[u8; 32]
         }
     }
     let mut cookie_count = 0usize;
-    'cookies: for cookie_hdr in headers.get_all(COOKIE).iter().filter_map(|v| v.to_str().ok()) {
+    'cookies: for cookie_hdr in headers.get_all(COOKIE).iter().filter_map(header_text) {
         for pair in cookie_hdr.split(';') {
             if cookie_count >= MAX_CREDS_PER_COOKIE {
                 break 'cookies;

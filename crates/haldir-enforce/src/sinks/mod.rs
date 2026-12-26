@@ -32,6 +32,7 @@ const ERROR_PREVIEW_CHARS: usize = 256;
 pub(crate) fn build_sink_http_client(label: &str) -> Result<reqwest::Client, EnforceError> {
     // `reqwest` uses `rustls` with `aws-lc-rs` (hybrid PQ `X25519MLKEM768`) by default.
     reqwest::Client::builder()
+        .user_agent(concat!("haldir/", env!("CARGO_PKG_VERSION")))
         .redirect(Policy::none())
         .connect_timeout(SINK_CONNECT_TIMEOUT)
         .timeout(SINK_REQUEST_TIMEOUT)

@@ -1,11 +1,12 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
-use axum::http::header::CONTENT_TYPE;
-use axum::http::{HeaderValue, StatusCode};
-use axum::routing::get;
+use axum::http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, RANGE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
 use haldir_core::{ActorKey, CanaryEngine, DeploymentMode, HaldirConfig, KeyRing, WafMode};
 use haldir_enforce::{BanTable, BanVerdict};
 use haldir_http::{HaldirHttpServer, HttpDeps, HttpServerConfig};
@@ -93,6 +94,10 @@ async fn spawn_leaky_upstream() -> (SocketAddr, watch::Sender<bool>) {
                 )
             }),
         );
+    serve_upstream(app).await
+}
+
+async fn serve_upstream(app: Router) -> (SocketAddr, watch::Sender<bool>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
     let addr = listener.local_addr().expect("upstream addr");
     let (tx, mut rx) = watch::channel(false);
@@ -107,9 +112,14 @@ async fn spawn_leaky_upstream() -> (SocketAddr, watch::Sender<bool>) {
 }
 
 async fn send_http_get(addr: SocketAddr, path: &str, xff: &str) -> String {
+    send_http_get_with(addr, path, xff, "Connection: close\r\n").await
+}
+
+/// `extra` is a block of complete header lines and has to ask for the connection to be closed.
+async fn send_http_get_with(addr: SocketAddr, path: &str, xff: &str, extra: &str) -> String {
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: shop.example.com\r\nX-Forwarded-For: {xff}\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: shop.example.com\r\nX-Forwarded-For: {xff}\r\n{extra}\r\n"
     );
     stream.write_all(req.as_bytes()).await.expect("write");
     let mut buf = Vec::new();
@@ -248,5 +258,211 @@ async fn inline_response_dlp_detect_mode_and_allowlist_preserve_response() {
         BanVerdict::Allow
     );
     let _ = allow_stop.send(true);
+    let _ = up_stop.send(true);
+}
+
+const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\nwww-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\n";
+
+fn verdict(bans: &BanTable, ip: &str) -> BanVerdict {
+    bans.check(&ActorKey::Ip(ip.parse::<IpAddr>().expect("ip")), None, now_ms())
+}
+
+fn assert_leak_blocked(case: &str, reply: &str, bans: &BanTable, ip: &str) {
+    assert!(reply.starts_with("HTTP/1.1 502"), "{case}: expected the DLP block, got: {reply}");
+    assert!(!reply.contains("x:0:0:"), "{case}: the leak reached the client: {reply}");
+    assert_eq!(verdict(bans, ip), BanVerdict::Drop, "{case}: no ban");
+}
+
+/// The upstream URL has its dot segments resolved, so the raw path says nothing about the endpoint
+/// that answers; and an app may well leak from a path of its own below `/mcp/`.
+#[tokio::test]
+async fn inline_response_dlp_inspects_mcp_and_sse_paths() {
+    let rpc = "{\"jsonrpc\":\"2.0\", \"id\":1, \"result\":{\"total\":10000000000000000000000}}\n";
+    let app = Router::new()
+        .route("/0day-lfi", get(|| async { ([(CONTENT_TYPE, "text/plain")], PASSWD) }))
+        .route("/mcp/export", get(|| async { ([(CONTENT_TYPE, "text/plain")], PASSWD) }))
+        .route("/mcp", post(move || async move { ([(CONTENT_TYPE, "application/json")], rpc) }));
+    let (up_addr, up_stop) = serve_upstream(app).await;
+    let mut cfg = build_inline_cfg(up_addr, WafMode::Block, false, Vec::new());
+    cfg.http.inject_web_canaries = true;
+    cfg.http.inject_json_canaries = true;
+    let (addr, bans, stop) = start_proxy(cfg, None).await;
+
+    for (n, path) in ["/mcp/../0day-lfi", "/mcp/%2e%2e/0day-lfi", "/sse/../0day-lfi", "/mcp/export"].iter().enumerate() {
+        let ip = format!("198.51.100.{}", 80 + n);
+        let reply = send_http_get(addr, path, &ip).await;
+        assert_leak_blocked(path, &reply, &bans, &ip);
+    }
+
+    // JSON-RPC is checked, not decorated: a client may reject members it does not know.
+    let answer = reqwest::Client::new()
+        .post(format!("http://{addr}/mcp"))
+        .header("X-Forwarded-For", "198.51.100.89")
+        .body("{}")
+        .send()
+        .await
+        .expect("mcp call");
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert!(!answer.headers().contains_key("link"));
+    assert_eq!(answer.text().await.expect("mcp body"), rpc);
+
+    let _ = stop.send(true);
+    let _ = up_stop.send(true);
+}
+
+/// A compressed body cannot be inspected, so no client-chosen suffix may ask for one.
+#[tokio::test]
+async fn inline_response_dlp_asks_for_identity_whatever_the_path_looks_like() {
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&seen);
+    let app = Router::new().route("/index.php/a.css", get(move |headers: HeaderMap| {
+        let accepted = headers.get(ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+        log.lock().expect("log").push(accepted.clone());
+        async move {
+            let plain = [(CONTENT_TYPE, "text/plain")];
+            if accepted.contains("gzip") {
+                (plain, [(CONTENT_ENCODING, "gzip")], PASSWD).into_response()
+            } else {
+                (plain, PASSWD).into_response()
+            }
+        }
+    }));
+    let (up_addr, up_stop) = serve_upstream(app).await;
+    let (addr, bans, stop) =
+        start_proxy(build_inline_cfg(up_addr, WafMode::Block, false, Vec::new()), None).await;
+
+    let extra = "Accept-Encoding: gzip\r\nConnection: close\r\n";
+    let reply = send_http_get_with(addr, "/index.php/a.css", "198.51.100.90", extra).await;
+    assert_eq!(*seen.lock().expect("log"), ["identity"]);
+    assert_leak_blocked("static suffix", &reply, &bans, "198.51.100.90");
+
+    // An upgrade request the upstream answers like any other GET is no way around it either.
+    let upgrade = "Accept-Encoding: gzip\r\nUpgrade: websocket\r\nConnection: Upgrade, close\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n";
+    let reply = send_http_get_with(addr, "/index.php/a.css", "198.51.100.91", upgrade).await;
+    assert_leak_blocked("upgrade request", &reply, &bans, "198.51.100.91");
+    assert_eq!(*seen.lock().expect("log"), ["identity", "identity"]);
+
+    let _ = stop.send(true);
+    let _ = up_stop.send(true);
+}
+
+/// Answers `bytes=A-` and `bytes=A-B` like a static file handler, and two ranges as multipart. Like
+/// Apache it also takes the obsolete `Request-Range`.
+fn ranged(headers: &HeaderMap, mime: &'static str, body: &str) -> axum::response::Response {
+    let (asked, multipart) = match headers.get(RANGE) {
+        Some(range) => (Some(range), "multipart/byteranges; boundary=sep"),
+        None => (headers.get("request-range"), "multipart/x-byteranges; boundary=sep"),
+    };
+    let Some(spec) = asked.and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("bytes=")) else {
+        return ([(CONTENT_TYPE, mime)], body.to_owned()).into_response();
+    };
+    let slice = |one: &str| {
+        let (from, to) = one.split_once('-').expect("range");
+        let from: usize = from.parse().expect("range start");
+        let to = to.parse().unwrap_or(usize::MAX).min(body.len() - 1);
+        (format!("bytes {from}-{to}/{}", body.len()), body[from..=to].to_owned())
+    };
+    if spec.contains(',') {
+        let mut parts = String::new();
+        for (range, bytes) in spec.split(',').map(slice) {
+            parts.push_str(&format!("--sep\r\nContent-Type: {mime}\r\nContent-Range: {range}\r\n\r\n{bytes}\r\n"));
+        }
+        parts.push_str("--sep--\r\n");
+        return (StatusCode::PARTIAL_CONTENT, [(CONTENT_TYPE, multipart)], parts).into_response();
+    }
+    let (range, bytes) = slice(spec);
+    (StatusCode::PARTIAL_CONTENT, [(CONTENT_TYPE, mime.to_owned()), (CONTENT_RANGE, range)], bytes).into_response()
+}
+
+fn ranged_upstream() -> Router {
+    Router::new()
+        .route("/passwd", get(|h: HeaderMap| async move { ranged(&h, "text/plain", PASSWD) }))
+        .route("/notes", get(|h: HeaderMap| async move { ranged(&h, "text/plain", &"clean notes\n".repeat(20)) }))
+        .route("/long", get(|h: HeaderMap| async move { ranged(&h, "text/html", &"clean page\n".repeat(10_000)) }))
+        .route("/video", get(|h: HeaderMap| async move { ranged(&h, "video/mp4", &"frame".repeat(100)) }))
+        .route("/unlabelled", get(|| async {
+            (StatusCode::PARTIAL_CONTENT, [(CONTENT_TYPE, "text/plain")], PASSWD.split_once(':').expect("passwd").1)
+        }))
+        // A download script that slices the file itself but leaves the status at 200.
+        .route("/script", get(|h: HeaderMap| async move {
+            let mut answer = ranged(&h, "text/plain", PASSWD);
+            *answer.status_mut() = StatusCode::OK;
+            answer
+        }))
+        .route("/past-end", get(|| async {
+            (StatusCode::RANGE_NOT_SATISFIABLE, [(CONTENT_TYPE, "text/plain"), (CONTENT_RANGE, "bytes */240")], "past the end")
+        }))
+        .route("/first-page", get(|| async {
+            (StatusCode::PARTIAL_CONTENT, [(CONTENT_TYPE, "application/json")], "[{\"id\":1}]")
+        }))
+        .route("/rows", get(|| async {
+            let headers = [(CONTENT_TYPE, "application/json"), (CONTENT_RANGE, "0-9/100")];
+            (StatusCode::PARTIAL_CONTENT, headers, "[{\"id\":1},{\"id\":2}]")
+        }))
+}
+
+/// A byte range the client picked can leave out the bytes that give a leak away.
+#[tokio::test]
+async fn inline_response_dlp_refuses_byte_ranges_it_cannot_judge() {
+    let (up_addr, up_stop) = serve_upstream(ranged_upstream()).await;
+    let (addr, bans, stop) =
+        start_proxy(build_inline_cfg(up_addr, WafMode::Block, false, Vec::new()), None).await;
+    let ask = |path: &'static str, range: &'static str, ip: &'static str| async move {
+        send_http_get_with(addr, path, ip, &format!("{range}\r\nConnection: close\r\n")).await
+    };
+
+    let refused = [
+        ("/passwd", "Range: bytes=5-", "198.51.100.101"),
+        ("/passwd", "Range: bytes=0-7,9-", "198.51.100.102"),
+        ("/passwd", "Range: bytes=0-20", "198.51.100.103"),
+        ("/passwd", "Request-Range: bytes=5-", "198.51.100.104"),
+        ("/passwd", "Request-Range: bytes=0-7,9-", "198.51.100.105"),
+        ("/unlabelled", "Range: bytes=5-", "198.51.100.106"),
+        ("/script", "Range: bytes=5-", "198.51.100.112"),
+        ("/notes", "Range: bytes=5-", "198.51.100.110"),
+        ("/long", "Range: bytes=5-", "198.51.100.111"),
+    ];
+    for (path, range, ip) in refused {
+        let reply = ask(path, range, ip).await;
+        assert!(reply.starts_with("HTTP/1.1 416"), "{path} {range}: {reply}");
+        assert!(reply.ends_with("\r\n\r\n"), "{path} {range}: a refused range must carry no body: {reply}");
+        assert_eq!(verdict(&bans, ip), BanVerdict::Allow, "{path} {range}: asking for a range is no offence");
+    }
+    // Everything the whole answer would have shown is there: judged like it.
+    let reply = ask("/passwd", "Range: bytes=0-", "198.51.100.107").await;
+    assert_leak_blocked("whole range", &reply, &bans, "198.51.100.107");
+
+    // Link-preview crawlers send `bytes=0-N` for pages; media players and paged APIs need their slices.
+    let passed = [
+        ("/notes", "Range: bytes=0-", 240),
+        ("/notes", "Range: bytes=0-524287", 240),
+        ("/long", "Range: bytes=0-99999", 100_000),
+        ("/video", "Range: bytes=100-199", 100),
+        ("/rows", "Range: 0-9", 19),
+        // Not asked for a range: the app just calls a page of its list partial.
+        ("/first-page", "Accept: */*", 10),
+    ];
+    for (path, range, len) in passed {
+        let reply = ask(path, range, "198.51.100.108").await;
+        assert!(reply.starts_with("HTTP/1.1 206"), "{path} {range}: {reply}");
+        let (head, body) = reply.split_once("\r\n\r\n").expect("head and body");
+        assert_eq!(head.to_ascii_lowercase().contains("content-range: "), path != "/first-page", "{path}: {head}");
+        assert_eq!(body.len(), len, "{path} {range}");
+    }
+    // The upstream's own 416 tells a resuming client how long the file is.
+    let past = ask("/past-end", "Range: bytes=240-", "198.51.100.108").await;
+    assert!(past.starts_with("HTTP/1.1 416") && past.contains("bytes */240"), "{past}");
+    assert!(past.ends_with("past the end"), "{past}");
+    let _ = stop.send(true);
+
+    // Reporting only: nothing is withheld, in `detect` as in shadow mode.
+    for (mode, shadow) in [(WafMode::Detect, false), (WafMode::Block, true)] {
+        let (addr, _, stop) = start_proxy(build_inline_cfg(up_addr, mode, shadow, Vec::new()), None).await;
+        let extra = "Range: bytes=5-\r\nConnection: close\r\n";
+        let reply = send_http_get_with(addr, "/passwd", "198.51.100.109", extra).await;
+        assert!(reply.starts_with("HTTP/1.1 206"), "{mode:?} shadow={shadow}: {reply}");
+        assert!(reply.contains("daemon:x:1:1:"));
+        let _ = stop.send(true);
+    }
     let _ = up_stop.send(true);
 }

@@ -77,6 +77,9 @@ pub fn build_sandbox_plan(cfg: &HaldirConfig, config_path: Option<&Path>) -> San
     for p in optional_ro.into_iter().filter_map(non_empty) {
         push_parent_and_canonical_target(&mut ro_paths, Path::new(p));
     }
+    if cfg.tetragon.enabled && let Some(log) = non_empty(cfg.tetragon.json_log_path.as_deref()) {
+        push_ancestor_of_missing_dir(&mut ro_paths, &parent_dir_of(Path::new(log)));
+    }
     for pk in &cfg.http.peer_ml_dsa_verify_keys {
         if let Some(p) = non_empty(Some(pk.as_str())) {
             push_parent_and_canonical_target(&mut ro_paths, Path::new(p));
@@ -218,6 +221,20 @@ fn push_parent_and_canonical_target(list: &mut Vec<PathBuf>, file_path: &Path) {
     }
     if let Ok(canon) = fs::canonicalize(file_path) {
         push_canonical_parent_or_dir(list, canon);
+    }
+}
+
+/// Landlock takes rules only for what exists, and only now. For a directory that another service
+/// has yet to create, the nearest one above it is allowed instead, but never `/`.
+fn push_ancestor_of_missing_dir(list: &mut Vec<PathBuf>, dir: &Path) {
+    if dir.exists() { return; }
+    let above = dir.ancestors().skip(1).find_map(|path| fs::canonicalize(path).ok());
+    match above.filter(|path| !is_root_path(path)) {
+        Some(above) => {
+            tracing::warn!(missing = %dir.display(), allowed = %above.display(), "Tetragon log directory does not exist yet: the sandbox allows reading the directory above it. Start Haldir after Tetragon to avoid this");
+            push_unique(list, above);
+        }
+        None => tracing::warn!(missing = %dir.display(), "Tetragon log directory does not exist yet: the sandbox will not allow reading it. Restart Haldir once Tetragon runs"),
     }
 }
 

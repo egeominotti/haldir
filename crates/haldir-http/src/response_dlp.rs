@@ -1,25 +1,21 @@
 use std::time::Duration;
 
-use axum::body::{Body, Bytes};
-use axum::http::header::{CACHE_CONTROL, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
+use axum::body::Bytes;
+use axum::http::header::{CACHE_CONTROL, CONNECTION, CONTENT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
+use futures_util::{StreamExt, stream};
 use haldir_core::policy::MAX_RESPONSE_DLP_MAX_BYTES;
 use haldir_core::{
     ActorClass, AuditRecord, CanaryKind, CanaryTripRecord, ContainmentState, EnforcementCommand,
     HaldirConfig, ResponseLeakFinding, WafMode, drop_action_for_ip, inspect_response_leak,
     normalize_path, tarpit_action_for_actor,
 };
-use tokio::sync::OwnedSemaphorePermit;
 
-use crate::discovery_bait::{is_html_content_type, is_json_content_type, media_type};
+use crate::discovery_bait::{is_json_content_type, media_type};
 use crate::persist::{deterministic_canary_id, now_unix_ms, sha256_bytes};
-use crate::state::{HttpConfigSnapshot, HttpState, RequestContext};
-use crate::stealth_bait::{
-    BufferOutcome, MAX_INLINE_JSON_CANARY_BYTES, attach_stealth_headers, buffer_bounded_stream,
-    build_response, inject_html_canary, inject_json_body_canary, mint_polymorphic_bait,
-    mint_polymorphic_core, mint_stealth_headers_with_prefix, stream_upstream,
-};
+use crate::state::{HttpState, RequestContext};
+use crate::stealth_bait::{BufferOutcome, buffer_bounded_stream};
 use crate::tarpit_sink::serve_tarpit_sink_or_maze;
 
 const DLP_CANARY_DOMAIN: &str = "response-dlp";
@@ -27,7 +23,7 @@ const DLP_BUFFER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Returns `true` when an uncompressed upstream response carries a text/API/script media type
 /// (or no Content-Type) eligible for Response Exfiltration / DLP inspection.
-pub(crate) fn is_dlp_inspectable_response(headers: &HeaderMap) -> bool {
+fn is_dlp_inspectable_response(headers: &HeaderMap) -> bool {
     if headers.contains_key(CONTENT_ENCODING) {
         return false;
     }
@@ -42,6 +38,7 @@ pub(crate) fn is_dlp_inspectable_response(headers: &HeaderMap) -> bool {
         return true;
     }
     is_json_content_type(headers)
+        || is_multipart_byteranges(mime)
         || [
             "application/xml",
             "application/xhtml+xml",
@@ -53,113 +50,90 @@ pub(crate) fn is_dlp_inspectable_response(headers: &HeaderMap) -> bool {
         .any(|m| mime.eq_ignore_ascii_case(m))
 }
 
-/// Buffers up to `waf.response_dlp_max_bytes` from an inline upstream response and blocks or
-/// tarpits exfiltrated system files, credentials, private keys, or RCE output before delivery.
+/// Judges an upstream response by up to `waf.response_dlp_max_bytes` of its body before any of it is
+/// delivered. A clean response is handed back whole, to be finished like any other. `Err` is what the
+/// client gets instead of a leak (system files, credentials, private keys, RCE output), or instead of
+/// a part that cannot be judged.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn inspect_and_finalize_inline_response(
-    state: &HttpState, ctx: &RequestContext, snap: &HttpConfigSnapshot, status: StatusCode,
+pub(crate) async fn inspect_inline_response(
+    state: &HttpState, ctx: &RequestContext, policy: &HaldirConfig, status: StatusCode,
     method: &Method, path: &str, inbound_headers: &HeaderMap, upstream: reqwest::Response,
-    out_headers: HeaderMap, permit: OwnedSemaphorePermit,
-) -> Response {
-    let max_bytes = snap.policy.waf.response_dlp_max_bytes.min(MAX_RESPONSE_DLP_MAX_BYTES);
-    if max_bytes == 0 || *method == Method::HEAD {
-        return stream_upstream(status, out_headers, None, upstream.bytes_stream(), permit);
+    out_headers: &HeaderMap,
+) -> Result<reqwest::Response, Response> {
+    let max_bytes = policy.waf.response_dlp_max_bytes.min(MAX_RESPONSE_DLP_MAX_BYTES);
+    if !policy.waf.response_dlp_enabled || max_bytes == 0 || *method == Method::HEAD
+        || policy.is_allowlisted(ctx.client_ip) || !is_dlp_inspectable_response(out_headers)
+    {
+        return Ok(upstream);
     }
 
-    match buffer_bounded_stream(Box::pin(upstream.bytes_stream()), max_bytes, DLP_BUFFER_TIMEOUT).await {
-        BufferOutcome::Complete(buf) => {
-            if let Some(finding) = inspect_response_leak(&buf)
-                && let Some(resp) = enforce_dlp_finding(state, &snap.policy, ctx, path, inbound_headers, finding)
-            {
-                drop(permit);
-                return resp;
-            }
-            finalize_clean_buffered(state, snap, status, path, buf, out_headers)
-        }
+    let outcome = buffer_bounded_stream(Box::pin(upstream.bytes_stream()), max_bytes, DLP_BUFFER_TIMEOUT).await;
+    let (BufferOutcome::Complete(seen)
+    | BufferOutcome::Passthrough { prefix: seen, .. }
+    | BufferOutcome::StreamErr { prefix: seen, .. }) = &outcome;
+    if let Some(finding) = inspect_response_leak(seen)
+        && let Some(resp) = enforce_dlp_finding(state, policy, ctx, path, inbound_headers, finding)
+    {
+        return Err(resp);
+    }
+    let range_asked = inbound_headers.contains_key(RANGE);
+    // Scripts that cut the range out themselves do not all change the status to 206.
+    let is_part = status == StatusCode::PARTIAL_CONTENT
+        || (range_asked && status.is_success() && out_headers.contains_key(CONTENT_RANGE));
+    if is_part && effective_dlp_mode(policy) != WafMode::Detect
+        && is_unjudgeable_part(out_headers, range_asked, max_bytes)
+    {
+        tracing::debug!(client_ip = %ctx.client_ip, path, "refused a byte range that response DLP cannot judge");
+        // Clients answer a 416 by asking for the whole, and that can be judged.
+        return Err((StatusCode::RANGE_NOT_SATISFIABLE, [(CACHE_CONTROL, "no-store")]).into_response());
+    }
+
+    let body = match outcome {
+        BufferOutcome::Complete(buf) => reqwest::Body::from(buf),
         BufferOutcome::Passthrough { prefix, rest } => {
-            if let Some(finding) = inspect_response_leak(&prefix)
-                && let Some(resp) = enforce_dlp_finding(state, &snap.policy, ctx, path, inbound_headers, finding)
-            {
-                drop(rest);
-                drop(permit);
-                return resp;
-            }
-            stream_upstream(status, out_headers, Some(Bytes::from(prefix)), rest, permit)
+            reqwest::Body::wrap_stream(stream::iter([Ok(Bytes::from(prefix))]).chain(rest))
         }
         BufferOutcome::StreamErr { prefix, err } => {
-            if let Some(finding) = inspect_response_leak(&prefix)
-                && let Some(resp) = enforce_dlp_finding(state, &snap.policy, ctx, path, inbound_headers, finding)
-            {
-                drop(permit);
-                return resp;
-            }
-            stream_upstream(status, out_headers, Some(Bytes::from(prefix)), futures_util::stream::once(async move { Err(err) }), permit)
+            reqwest::Body::wrap_stream(stream::iter([Ok(Bytes::from(prefix)), Err(err)]))
         }
-    }
+    };
+    Ok(reqwest::Response::from(axum::http::Response::new(body)))
 }
 
-fn finalize_clean_buffered(
-    state: &HttpState,
-    snap: &HttpConfigSnapshot,
-    status: StatusCode,
-    path: &str,
-    mut buf: Vec<u8>,
-    mut out_headers: HeaderMap,
-) -> Response {
-    let bait_enabled = snap.policy.http.inject_web_canaries;
-    let json_enabled = snap.policy.http.inject_json_canaries;
-    if status == StatusCode::OK && (bait_enabled || json_enabled) {
-        if is_html_content_type(&out_headers) && bait_enabled {
-            let bait = mint_polymorphic_bait(
-                &state.node_secret, &snap.canary_engine, &snap.policy.http, path, now_unix_ms(),
-            );
-            let suffix = inject_html_canary(&bait, &mut out_headers);
-            buf.extend_from_slice(&suffix);
-            out_headers.insert(CONTENT_LENGTH, HeaderValue::from(buf.len()));
-            return build_response(status, out_headers, Body::from(buf));
-        }
-        if is_json_content_type(&out_headers) {
-            if json_enabled && buf.len() <= MAX_INLINE_JSON_CANARY_BYTES {
-                let bait = mint_polymorphic_core(
-                    &state.node_secret, &snap.canary_engine, &snap.cached_web_bait.bait_prefix, path, now_unix_ms(),
-                );
-                if bait_enabled {
-                    attach_stealth_headers(
-                        &mut out_headers,
-                        bait.link_header_value.as_ref(),
-                        bait.request_id_header_value.as_ref(),
-                    );
-                }
-                if let Some(decorated) =
-                    inject_json_body_canary(&buf, &bait, &snap.policy.http.allowed_origin)
-                {
-                    out_headers.insert(CONTENT_LENGTH, HeaderValue::from(decorated.len()));
-                    return build_response(status, out_headers, Body::from(decorated));
-                }
-            } else if bait_enabled {
-                let hdr = mint_stealth_headers_with_prefix(
-                    &state.node_secret, &snap.canary_engine, &snap.cached_web_bait.bait_prefix, path, now_unix_ms(),
-                );
-                attach_stealth_headers(
-                    &mut out_headers,
-                    hdr.link_header_value.as_ref(),
-                    hdr.request_id_header_value.as_ref(),
-                );
-            }
-        }
+/// `true` for a partial response with bytes the client picked. They can leave out just those that give
+/// a leak away, unless they start at the beginning and reach as far as a whole response is looked at.
+/// Ranges in another unit, such as the rows of an API, are documents of their own.
+fn is_unjudgeable_part(headers: &HeaderMap, range_asked: bool, max_bytes: usize) -> bool {
+    if media_type(headers).is_some_and(is_multipart_byteranges) {
+        return true;
     }
-    build_response(status, out_headers, Body::from(buf))
+    let Some(value) = headers.get(CONTENT_RANGE) else {
+        return range_asked;
+    };
+    let value = value.to_str().unwrap_or("bytes").trim().to_ascii_lowercase();
+    let Some(range) = value.strip_prefix("bytes") else {
+        return false;
+    };
+    let judged_like_the_whole = range.trim().strip_prefix("0-").and_then(|r| r.split_once('/')).is_some_and(|(last, total)| {
+        last.parse::<usize>().is_ok_and(|last| last >= max_bytes || total.parse() == Ok(last.saturating_add(1)))
+    });
+    !judged_like_the_whole
+}
+
+/// Apache still answers the obsolete `Request-Range` with the `x-` form.
+fn is_multipart_byteranges(mime: &str) -> bool {
+    mime.eq_ignore_ascii_case("multipart/byteranges") || mime.eq_ignore_ascii_case("multipart/x-byteranges")
+}
+
+fn effective_dlp_mode(policy: &HaldirConfig) -> WafMode {
+    if policy.shadow_mode { WafMode::Detect } else { policy.waf.response_dlp_mode }
 }
 
 fn enforce_dlp_finding(
     state: &HttpState, policy: &HaldirConfig, ctx: &RequestContext, path: &str,
     inbound_headers: &HeaderMap, finding: ResponseLeakFinding,
 ) -> Option<Response> {
-    let effective_mode = if policy.shadow_mode {
-        WafMode::Detect
-    } else {
-        policy.waf.response_dlp_mode
-    };
+    let effective_mode = effective_dlp_mode(policy);
     tracing::warn!(
         event = "response_dlp_triggered",
         leak_kind = finding.kind.as_str(),

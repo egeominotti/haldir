@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::time::Duration;
 
 use axum::Json;
 use axum::body::Body;
@@ -12,18 +13,21 @@ use haldir_core::{
     canonicalize_peer_action, canonicalize_peer_unban_target, derive_peer_node_id,
     is_peer_node_revoked,
 };
+use ipnet::IpNet;
 use serde_json::json;
 use tracing::warn;
 
 use crate::admin_guard::has_json_content_type;
 use crate::http_guards::{body_read_error_response, read_bounded_body};
-use crate::login_attempts::forget_login_attempts;
 use crate::peer_auth::{is_valid_node_id, verify_peer_request_auth};
 use crate::peer_tls_verify::inspect_pem_cert_serial_and_days;
 use crate::persist::now_unix_ms;
 use crate::state::HttpState;
+use crate::unban::lift_bans;
 
 const MAX_PEER_UNBAN_BODY_BYTES: usize = 8 * 1024;
+/// Well below the default `enforce.peer_timeout_ms` of the node that asks.
+const DRIVER_PATIENCE: Duration = Duration::from_millis(1_500);
 
 /// Handles signed cluster-wide unban (`POST /_haldir/ingest/peer-unban`) over PQ-mTLS + HMAC-v2 + ML-DSA-65.
 pub(crate) async fn handle_peer_unban(
@@ -75,36 +79,15 @@ pub(crate) async fn handle_peer_unban(
         return (StatusCode::ACCEPTED, Json(json!({ "status": "shadow" }))).into_response();
     }
 
-    let target = canonicalize_peer_unban_target(&req.target);
-    let (target_label, memory_removed, storage_removed) = match target {
-        PeerUnbanTarget::Ip(ip) => {
-            let mut mem = clear_peer_ip_memory(&state, ip);
-            let st = match &state.store {
-                Some(store) => match store.unban_ip_async(ip).await {
-                    Ok(removed) => { mem = mem.saturating_add(clear_peer_ip_memory(&state, ip)); removed }
-                    Err(err) => {
-                        warn!(error = %err, %ip, "failed to persist peer unban IP");
-                        return (StatusCode::INTERNAL_SERVER_ERROR, "failed to persist peer unban").into_response();
-                    }
-                },
-                None => 0,
-            };
-            (ip.to_string(), mem, st)
-        }
-        PeerUnbanTarget::Cidr(cidr) => {
-            forget_login_attempts(&state, cidr);
-            let mut mem = state.ban_table.unban_cidr(cidr);
-            let st = match &state.store {
-                Some(store) => match store.unban_cidr_async(cidr).await {
-                    Ok(removed) => { mem = mem.saturating_add(state.ban_table.unban_cidr(cidr)); removed }
-                    Err(err) => {
-                        warn!(error = %err, %cidr, "failed to persist peer unban CIDR");
-                        return (StatusCode::INTERNAL_SERVER_ERROR, "failed to persist peer unban").into_response();
-                    }
-                },
-                None => 0,
-            };
-            (cidr.to_string(), mem, st)
+    let (target_label, target) = match canonicalize_peer_unban_target(&req.target) {
+        PeerUnbanTarget::Ip(ip) => (ip.to_string(), IpNet::from(ip)),
+        PeerUnbanTarget::Cidr(cidr) => (cidr.to_string(), cidr),
+    };
+    let unbanned = match lift_bans(&state, target, DRIVER_PATIENCE).await {
+        Ok(unbanned) => unbanned,
+        Err(err) => {
+            warn!(error = %err, target = %target_label, "failed to persist peer unban");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to persist peer unban").into_response();
         }
     };
 
@@ -114,8 +97,9 @@ pub(crate) async fn handle_peer_unban(
         event_kind = "peer_unban_applied",
         origin_node_id = %req.origin_node_id,
         enforcement_target = %target_label,
-        memory_removed,
-        storage_removed,
+        memory_removed = unbanned.memory_removed,
+        storage_removed = unbanned.storage_removed,
+        not_lifted = %unbanned.drivers_not_lifted(),
         "federated cluster unban applied"
     );
     (
@@ -123,8 +107,9 @@ pub(crate) async fn handle_peer_unban(
         Json(json!({
             "status": "unbanned",
             "target": target_label,
-            "memory_removed": memory_removed,
-            "storage_removed": storage_removed,
+            "memory_removed": unbanned.memory_removed,
+            "storage_removed": unbanned.storage_removed,
+            "not_lifted": unbanned.not_lifted,
         })),
     )
         .into_response()
@@ -145,7 +130,7 @@ pub(crate) async fn handle_peer_snapshot(
 
     let cmds = match &state.store {
         Some(store) => match store
-            .list_active_enforcements_async(now_ms, MAX_PEER_SNAPSHOT_BANS)
+            .list_active_peer_syncable_async(now_ms, MAX_PEER_SNAPSHOT_BANS)
             .await
         {
             Ok(rows) => rows,
@@ -254,8 +239,11 @@ pub(crate) async fn handle_peer_audit(
     }
     let now_ms = now_unix_ms();
     let events = match &state.store {
-        Some(store) => match store.list_audit_events_async(MAX_PEER_AUDIT_EVENTS).await {
-            Ok(rows) => rows,
+        Some(store) => match store.load_audit_events_async(MAX_PEER_AUDIT_EVENTS).await {
+            Ok((rows, unreadable)) => {
+                if unreadable > 0 { warn!(rows = unreadable, "audit records left out of the peer fleet report: this version cannot read them"); }
+                rows
+            }
             Err(err) => {
                 warn!(error = %err, "failed to load audit records for peer fleet report");
                 return (
@@ -277,14 +265,6 @@ pub(crate) async fn handle_peer_audit(
         }),
     )
         .into_response()
-}
-
-fn clear_peer_ip_memory(state: &HttpState, ip: std::net::IpAddr) -> usize {
-    forget_login_attempts(state, ipnet::IpNet::from(haldir_core::canonical_ip(ip)));
-    // Strictly acyclic lock order matching `persist.rs`: `actors -> BanTable::write_mu`.
-    let mut guard = state.actors.lock().unwrap_or_else(|e| e.into_inner());
-    guard.retain(|key, _| key.ip() != Some(ip));
-    state.ban_table.unban_ip(ip)
 }
 
 fn encode_hex_32(bytes: &[u8; 32]) -> String {

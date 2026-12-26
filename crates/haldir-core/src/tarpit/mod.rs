@@ -4,6 +4,7 @@ mod commands;
 mod commands_prefilter;
 mod escape;
 mod html_entities;
+mod html_entity_names;
 #[cfg(kani)]
 pub mod kani_proofs;
 mod maze;
@@ -17,6 +18,7 @@ mod sink_tetris_pieces;
 mod sink_tetris_render;
 mod templates;
 mod url_scan;
+mod url_tail;
 mod urls;
 mod wordpress;
 

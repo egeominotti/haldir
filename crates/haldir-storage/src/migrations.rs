@@ -3,7 +3,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use crate::store::StorageError;
 
 /// Latest embedded schema version applied by [`apply_migrations`].
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS actors (
@@ -129,11 +129,64 @@ CREATE TABLE IF NOT EXISTS offense_history (
 );
 "#;
 
+/// Only adds: version 4 names its columns when it writes, so it still runs on this schema.
+///
+/// `tried_for_ms` is the creation time of the command that was tried last, and `accepted_by` a JSON
+/// array of the drivers that have that command. Both mean nothing once `created_at_ms` differs: a
+/// later ban reuses the row, and version 4 does not clear them when it does.
+///
+/// `cidr_unbans` has the time of the last unban of each network, and of each address as /32 or /128.
+///
+/// `driver_releases` has the time at which the entry of a target has to leave a driver, see
+/// `formal/tla/HaldirRelease.tla`: at once after an unban (`unban = 1`), otherwise when its ban ends.
+/// Entries that older versions left in `pf` and in a Cloudflare list have no end of their own. Those
+/// whose ban is still known get one here.
+const MIGRATION_V5_SQL: &str = r#"
+ALTER TABLE enforcement_outbox ADD COLUMN accepted_by TEXT;
+ALTER TABLE enforcement_outbox ADD COLUMN tried_for_ms INTEGER;
+
+CREATE TABLE IF NOT EXISTS cidr_unbans (
+    network TEXT PRIMARY KEY,
+    unbanned_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS driver_releases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    driver TEXT NOT NULL,
+    target TEXT NOT NULL,
+    due_ms INTEGER NOT NULL,
+    unban INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    UNIQUE (driver, target)
+);
+
+CREATE INDEX IF NOT EXISTS idx_driver_releases_due ON driver_releases (driver, due_ms);
+
+INSERT OR IGNORE INTO driver_releases (driver, target, due_ms)
+SELECT drivers.name, bans.target, MAX(bans.ends_ms)
+FROM (
+    SELECT COALESCE(
+               json_extract(action_json, '$.cidr'),
+               json_extract(action_json, '$.ip')
+                   || CASE WHEN instr(json_extract(action_json, '$.ip'), ':') THEN '/128' ELSE '/32' END
+           ) AS target,
+           created_at_ms + ttl_secs * 1000 AS ends_ms
+    FROM enforcement_outbox
+    WHERE json_valid(action_json) AND trip_id IS NOT NULL AND ttl_secs > 0
+      AND json_extract(action_json, '$.type') IN ('drop_ip', 'drop_cidr')
+) AS bans
+CROSS JOIN (SELECT 'firewall_pf' AS name UNION ALL SELECT 'cloudflare_waf_list') AS drivers
+WHERE bans.target IS NOT NULL
+GROUP BY drivers.name, bans.target;
+"#;
+
 const MIGRATIONS: &[(u32, &str)] = &[
     (1, MIGRATION_V1_SQL),
     (2, MIGRATION_V2_SQL),
     (3, MIGRATION_V3_SQL),
     (4, MIGRATION_V4_SQL),
+    (5, MIGRATION_V5_SQL),
 ];
 
 /// Applies all embedded forward-only schema migrations idempotently inside `BEGIN IMMEDIATE`

@@ -4,8 +4,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryEngine, CanaryKind, ContainmentState,
-    DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_BEARER_SCOPE, HaldirConfig, KeyRing, KillChainLayer,
-    correlate_audit_records,
+    DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_BEARER_SCOPE, EnforcementAction, HaldirConfig,
+    KeyRing, KillChainLayer, correlate_audit_records,
 };
 use haldir_decoy::{DecoyDeps, DecoyError, HaldirDecoyServer};
 use haldir_enforce::{BanTable, BanVerdict};
@@ -51,6 +51,7 @@ struct TestHarness {
     engine: Arc<CanaryEngine>,
     redis_addr: Option<SocketAddr>,
     mysql_addr: Option<SocketAddr>,
+    postgres_addr: Option<SocketAddr>,
     elastic_addr: Option<SocketAddr>,
     tx: watch::Sender<bool>,
     handle: tokio::task::JoinHandle<()>,
@@ -78,6 +79,7 @@ fn spawn_test_server_with_secret(cfg: HaldirConfig, node_secret: [u8; 32]) -> Te
     let engine = server.canary_engine();
     let redis_addr = server.redis_addr();
     let mysql_addr = server.mysql_addr();
+    let postgres_addr = server.postgres_addr();
     let elastic_addr = server.elasticsearch_addr();
     let (tx, rx) = watch::channel(false);
     let handle = tokio::spawn(async move {
@@ -90,6 +92,7 @@ fn spawn_test_server_with_secret(cfg: HaldirConfig, node_secret: [u8; 32]) -> Te
         engine,
         redis_addr,
         mysql_addr,
+        postgres_addr,
         elastic_addr,
         tx,
         handle,
@@ -802,6 +805,152 @@ async fn test_postgres_decoy_real_tcp_wire_v3_canaries_and_live_reload() {
 
     let _ = tx.send(true);
     handle.await.expect("pg shutdown");
+}
+
+#[tokio::test]
+async fn test_redis_rejected_first_command_is_recorded_and_banned() {
+    let big = "x".repeat(5000);
+    let mut set_big = format!("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n${}\r\n", big.len()).into_bytes();
+    set_big.extend_from_slice(big.as_bytes());
+    set_big.extend_from_slice(b"\r\n");
+    let mset = format!("*19\r\n$4\r\nMSET\r\n{}", "$1\r\nk\r\n".repeat(18)).into_bytes();
+    let restore = b"*4\r\n$7\r\nRESTORE\r\n$1\r\nk\r\n$1\r\n0\r\n$4\r\n\x00\xff\xfe\x09\r\n".to_vec();
+    let actor = ActorKey::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+    for payload in [set_big, mset, restore] {
+        let h = spawn_test_server(base_decoy_config(true, false, false));
+        let addr = h.redis_addr.expect("redis bound");
+
+        // Connecting and leaving without a command is not an event.
+        drop(TcpStream::connect(addr).await.expect("silent connect"));
+
+        let mut stream = TcpStream::connect(addr).await.expect("connect redis");
+        stream.write_all(&payload).await.expect("write payload");
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.expect("read reply");
+        let reply = String::from_utf8(reply).expect("utf8 reply");
+        assert!(reply.starts_with("-ERR Protocol error"), "got {reply:?}");
+
+        let audits = h.store.list_audit_events_async(16).await.expect("audits");
+        let reasons: Vec<&str> = audits.iter().map(|a| a.reason.as_str()).collect();
+        assert_eq!(reasons, vec!["decoy_service:redis:malformed_command"]);
+        assert_eq!(h.ban_table.check(&actor, None, now_ms()), BanVerdict::Tarpit);
+
+        let _ = h.tx.send(true);
+        h.handle.await.expect("shutdown join");
+    }
+}
+
+#[tokio::test]
+async fn test_decoy_bans_follow_the_ipv6_prefix() {
+    let neighbour = ActorKey::Ip("::2".parse().expect("v6"));
+    let outsider = ActorKey::Ip("0:0:0:1::1".parse().expect("v6"));
+    let ping = |addr: SocketAddr| async move {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream.write_all(b"PING\r\nQUIT\r\n").await.expect("ping");
+        let mut sink = Vec::new();
+        let _ = stream.read_to_end(&mut sink).await;
+    };
+
+    let mut cfg = base_decoy_config(true, false, false);
+    cfg.decoy_services.redis_listen_addr = Some("[::1]:0".to_owned());
+    cfg.enforce.ipv6_prefix_ban_len = Some(64);
+    let h = spawn_test_server(cfg);
+    let addr = h.redis_addr.expect("redis bound");
+    ping(addr).await;
+    assert_eq!(h.ban_table.check(&neighbour, None, now_ms()), BanVerdict::Tarpit);
+    // Of two bans dated in the same millisecond the ban table keeps the tarpit on purpose.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    ping(addr).await;
+    assert_eq!(h.ban_table.check(&neighbour, None, now_ms()), BanVerdict::Drop);
+    assert_eq!(h.ban_table.check(&outsider, None, now_ms()), BanVerdict::Allow);
+    let _ = h.tx.send(true);
+    h.handle.await.expect("shutdown join");
+
+    // IPv4 is unaffected by the prefix option.
+    let mut cfg = base_decoy_config(true, false, false);
+    cfg.enforce.ipv6_prefix_ban_len = Some(64);
+    let h = spawn_test_server(cfg);
+    let addr = h.redis_addr.expect("redis bound");
+    ping(addr).await;
+    ping(addr).await;
+    let audits = h.store.list_audit_events_async(16).await.expect("audits");
+    assert!(
+        audits.iter().any(|a| matches!(
+            a.action,
+            Some(EnforcementAction::DropIp { ip: IpAddr::V4(Ipv4Addr::LOCALHOST), .. })
+        )),
+        "{audits:?}"
+    );
+    let _ = h.tx.send(true);
+    h.handle.await.expect("shutdown join");
+}
+
+#[tokio::test]
+async fn test_postgres_extended_protocol_serves_the_canary() {
+    let mut cfg = base_decoy_config(false, false, false);
+    cfg.decoy_services.postgres_listen_addr = Some("127.0.0.1:0".to_owned());
+    let h = spawn_test_server(cfg);
+    let mut stream = TcpStream::connect(h.postgres_addr.expect("pg bound")).await.expect("connect pg");
+    stream.write_all(&build_pg_startup_packet("billing_ro", "billing_prod")).await.expect("startup");
+    let mut auth = [0u8; 9];
+    stream.read_exact(&mut auth).await.expect("auth request");
+    stream.write_all(&build_pg_msg(b'p', b"pw\0")).await.expect("password");
+    let _ = read_pg_until_ready(&mut stream).await;
+
+    let tags = |msgs: &[(u8, Vec<u8>)]| -> String { msgs.iter().map(|(t, _)| char::from(*t)).collect() };
+    let text = |msgs: &[(u8, Vec<u8>)]| -> String {
+        msgs.iter().map(|(_, b)| String::from_utf8_lossy(b).into_owned()).collect()
+    };
+    let parse = |query: &str| build_pg_msg(b'P', format!("\0{query}\0\0\0").as_bytes());
+    let sync = build_pg_msg(b'S', b"");
+    let bind = build_pg_msg(b'B', b"\0\0\0\0\0\0\0\0");
+    let execute = build_pg_msg(b'E', b"\0\0\0\0\0");
+
+    // What pgx sends first: Parse, Describe(statement), Sync in one write.
+    let batch = [parse("SELECT * FROM users"), build_pg_msg(b'D', b"S\0"), sync.clone()].concat();
+    stream.write_all(&batch).await.expect("prepare");
+    let prepared = read_pg_until_ready(&mut stream).await;
+    assert_eq!(tags(&prepared), "1tTZ", "one ReadyForQuery, for Sync only");
+
+    // Bind, Describe(portal), Execute, Sync.
+    let batch = [bind.clone(), build_pg_msg(b'D', b"P\0"), execute.clone(), sync.clone()].concat();
+    stream.write_all(&batch).await.expect("execute");
+    let result = read_pg_until_ready(&mut stream).await;
+    assert_eq!(tags(&result), "2TDDDDCZ");
+    assert!(text(&result).contains("AKIA"), "canary must reach extended-protocol drivers");
+
+    // A statement without rows, as pgjdbc sends while connecting; Flush gets no answer of its own.
+    let batch = [
+        parse("SET extra_float_digits = 3"),
+        bind,
+        build_pg_msg(b'D', b"P\0"),
+        execute.clone(),
+        build_pg_msg(b'C', b"P\0"),
+        build_pg_msg(b'H', b""),
+        sync.clone(),
+    ]
+    .concat();
+    stream.write_all(&batch).await.expect("set");
+    assert_eq!(tags(&read_pg_until_ready(&mut stream).await), "12nC3Z");
+
+    // An unknown statement is one error, and everything up to Sync is skipped.
+    let skipped = build_pg_msg(b'Q', b"SELECT 1;\0");
+    let batch = [build_pg_msg(b'B', b"\0nope\0\0\0\0\0\0\0"), execute, skipped, sync].concat();
+    stream.write_all(&batch).await.expect("bad bind");
+    let failed = read_pg_until_ready(&mut stream).await;
+    assert_eq!(tags(&failed), "EZ");
+    assert!(text(&failed).contains("26000"));
+
+    stream.write_all(&build_pg_msg(b'Q', b"SELECT 1;\0")).await.expect("simple query");
+    assert!(text(&read_pg_until_ready(&mut stream).await).contains("AKIA"));
+
+    let audits = h.store.list_audit_events_async(16).await.expect("audits");
+    let count = |reason: &str| audits.iter().filter(|a| a.reason == reason).count();
+    assert_eq!(count("decoy_service:postgres:select_query"), 2, "{audits:?}");
+    assert_eq!(count("decoy_service:postgres:query"), 1);
+    let _ = h.tx.send(true);
+    h.handle.await.expect("shutdown join");
 }
 
 #[test]

@@ -37,7 +37,7 @@ Forward-auth routing must trust only Haldir's upstream response headers and disa
 <ForwardAuth />
 
 <Aside type="caution" title="Never Read Client Request Headers & Strip Hop-by-Hop Abuse">
-Always capture `$upstream_http_x_haldir_action` (from Haldir's `/_haldir/check` response)—never `$http_x_haldir_action`, which any client can spoof. Strip client-supplied `Connection`, `X-JA4`, and `X-Haldir-*` headers before forwarding, pass authoritative `X-Haldir-Client-IP`, keep `proxy_intercept_errors off` so real upstream `403`s pass through untouched, disable buffering (`proxy_buffering off` / `flush_interval -1`) for streaming tarpits, and bound each check (`50ms` to connect, `250ms` to answer). Forward only standard RFC 8288 `Link` and `X-Request-Id` to clients for zero Haldir wire fingerprints.
+Always capture `$upstream_http_x_haldir_action` (from Haldir's `/_haldir/check` response)—never `$http_x_haldir_action`, which any client can spoof. Strip client-supplied `Connection`, `X-JA4`, and `X-Haldir-*` headers before forwarding, overwrite or strip `X-Original-URI` and `X-Original-Method`, pass authoritative `X-Haldir-Client-IP`, keep `proxy_intercept_errors off` so real upstream `403`s pass through untouched, disable buffering (`proxy_buffering off` / `flush_interval -1`) for streaming tarpits, and bound each check (`50ms` to connect, `250ms` to answer). Forward only standard RFC 8288 `Link` and `X-Request-Id` to clients for zero Haldir wire fingerprints.
 </Aside>
 
 What a visitor gets when Haldir gives no answer, for example during a restart or an upgrade. A `block` or `tarpit` answer is honoured in every case, and only requests that have not reached your app yet are passed on, so an order is never sent twice.
@@ -107,6 +107,7 @@ server {
         proxy_set_header X-Original-URI $request_uri;
         proxy_set_header X-Forwarded-Uri $request_uri;
         proxy_set_header X-Forwarded-Method $request_method;
+        proxy_set_header X-Original-Method $request_method;
         proxy_set_header X-Forwarded-Host $host;
         proxy_set_header X-Haldir-Client-IP $remote_addr;
         proxy_set_header X-Real-IP $remote_addr;
@@ -219,6 +220,7 @@ example.internal {
 			header_up X-Original-URI {uri}
 			header_up X-Forwarded-Uri {uri}
 			header_up X-Forwarded-Method {method}
+			header_up X-Original-Method {method}
 			header_up X-Forwarded-Host {host}
 			header_up X-Haldir-Client-IP {client_ip}
 			header_up X-Real-IP {client_ip}
@@ -374,7 +376,8 @@ example.internal {
 http:
   middlewares:
     # Strip client-supplied hop-by-hop Connection, JA4, and internal Haldir headers
-    # BEFORE forwardAuth runs.
+    # BEFORE forwardAuth runs. Traefik sets only X-Forwarded-Uri/-Method itself, so without the two
+    # X-Original-* lines a visitor could tell Haldir about another request than the one sent to the app.
     haldir-strip-untrusted:
       headers:
         customRequestHeaders:
@@ -383,6 +386,8 @@ http:
           X-Haldir-Client-IP: ""
           X-Haldir-Decision: ""
           X-Haldir-Action: ""
+          X-Original-URI: ""
+          X-Original-Method: ""
     haldir-check:
       forwardAuth:
         address: "http://127.0.0.1:9091/_haldir/check?tarpit_status=418"
@@ -568,6 +573,7 @@ static_resources:
 #lua   end
 #lua   headers["x-original-uri"], headers["x-forwarded-uri"] = { uri }, nil
 #lua   headers["x-forwarded-method"] = { txn.sf:method() }
+#lua   headers["x-original-method"] = { txn.sf:method() }
 #lua   headers["x-forwarded-host"] = { txn.sf:req_hdr("host") }
 #lua   headers["x-forwarded-for"], headers["x-real-ip"] = { src }, { src }
 #lua   headers["x-haldir-client-ip"] = { src }
@@ -667,6 +673,7 @@ metadata:
       proxy_set_header X-Forwarded-Uri $request_uri;
       proxy_set_header X-Original-URI $request_uri;
       proxy_set_header X-Forwarded-Method $request_method;
+      proxy_set_header X-Original-Method $request_method;
       proxy_set_header X-Forwarded-Host $host;
       proxy_set_header X-Haldir-Client-IP $remote_addr;
       proxy_set_header X-Real-IP $remote_addr;
@@ -771,3 +778,9 @@ enable_websocket = true    # inline 101 Switching Protocols tunnel (default true
 [ssh]
 proxy_protocol_v2 = true   # optional TCP PROXY v2 for L4 load balancers
 ```
+
+<Aside type="caution" title="Declare every proxy in front of an inline Haldir">
+In `inline` mode one client address holds at most a quarter of `http.inline_proxy_permits` (256 of 1024 by default) at a time; requests beyond that get `503`. Clients in `allowlist_cidrs` are exempt. An office or mobile network that reaches you through one address (NAT) counts as one client. If a proxy or load balancer in front of Haldir is missing from `trusted_proxies`, or does not send the visitor's address (`X-Forwarded-For`, `X-Real-IP`, `X-Haldir-Client-IP` or PROXY v2), all your visitors look like one client: they share that quarter, and a ban meant for one can hit all of them. `haldir_inline_shed_per_ip_total` counts the requests refused this way.
+
+A response or WebSocket tunnel of which the client reads nothing for 60 seconds is ended with an error. Streams on which your app is quiet (SSE, long polling) are not timed out.
+</Aside>

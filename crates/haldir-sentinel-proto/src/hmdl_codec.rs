@@ -35,6 +35,25 @@ pub(crate) fn align_up(val: usize, align: usize) -> Result<usize, HmdlFormatErro
     }
 }
 
+impl HmdlHeader {
+    /// What the operator has to configure for this model: `haldir` compares verdicts with its own
+    /// `sentinel.tarpit_threshold`, never with the value calibrated in the header.
+    pub fn tarpit_threshold_advice(&self) -> String {
+        // Rounded up, so that following the advice is never laxer than the calibration.
+        let e4 = (u32::from(self.tarpit_prob_q16) * 10_000).div_ceil(65_535);
+        // `haldir` accepts no threshold above 0.999.
+        if e4 > 9_990 {
+            return "no sentinel.tarpit_threshold meets the false-positive target of this model: \
+                    keep sentinel.mode = \"shadow\""
+                .to_owned();
+        }
+        format!(
+            "this model is calibrated for sentinel.tarpit_threshold = 0.{e4:04}: set at least \
+             that in haldir.toml, it is not read from the model"
+        )
+    }
+}
+
 pub(crate) fn validate_header_fields(header: &HmdlHeader) -> Result<(), HmdlFormatError> {
     if header.magic != HMDL_MAGIC {
         return Err(HmdlFormatError::InvalidMagic);

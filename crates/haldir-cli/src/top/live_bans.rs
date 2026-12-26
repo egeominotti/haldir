@@ -7,9 +7,9 @@ use super::model::BanRow;
 use super::timefmt::format_elapsed;
 
 /// Polling runs off the interface thread, so a long list may take its time.
-const LIVE_BANS_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const LIVE_BANS_TIMEOUT: Duration = Duration::from_secs(5);
 /// About 300,000 session bans; the daemon answers with roughly 110 bytes for each.
-const MAX_LIVE_BANS_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_LIVE_BANS_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct AdminBansResp {

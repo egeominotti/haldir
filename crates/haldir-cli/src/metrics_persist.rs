@@ -15,7 +15,8 @@ use crate::runtime_wiring::now_unix_ms;
 const COUNTER_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Wraps the process Prometheus renderer with a SQLite-backed monotonic baseline so
-/// `haldir_*_total` telemetry counters survive daemon restarts and upgrades seamlessly.
+/// `haldir_*_total` telemetry counters survive daemon restarts and upgrades seamlessly
+/// (see [`is_persisted_counter_key`] for the exceptions).
 pub struct PersistentMetrics {
     raw_renderer: MetricsRenderer,
     baseline: Arc<BTreeMap<String, u64>>,
@@ -126,6 +127,9 @@ impl PersistentMetrics {
 }
 
 /// Returns `true` for monotonic `haldir_*_total` counter keys eligible for SQLite persistence.
+///
+/// `haldir_xdp_packets_total` is not: its totals live in the pinned kernel map, which outlives the
+/// daemon and is read in full after every start, so a saved baseline would count them twice.
 pub fn is_persisted_counter_key(key: &str) -> bool {
     if key.is_empty()
         || key.len() > 256
@@ -137,9 +141,10 @@ pub fn is_persisted_counter_key(key: &str) -> bool {
     name.starts_with("haldir_")
         && name.ends_with("_total")
         && name != "haldir_rehydrated_enforcements_total"
+        && name != "haldir_xdp_packets_total"
 }
 
-/// Extracts all monotonic `haldir_*_total` counters from Prometheus text exposition.
+/// Extracts all persisted `haldir_*_total` counters from Prometheus text exposition.
 pub fn extract_persisted_counters(prometheus_text: &str) -> BTreeMap<String, u64> {
     let mut out = BTreeMap::new();
     for line in prometheus_text.lines() {
@@ -197,4 +202,28 @@ fn parse_counter_line(line: &str) -> Option<(&str, u64)> {
             .map(|v| v as u64)
     })?;
     Some((key, val))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const XDP: &str = "haldir_xdp_packets_total{action=\"drop\",ip_version=\"v4\"}";
+    const SHED: &str = "haldir_http_connections_shed_total";
+
+    #[test]
+    fn kernel_kept_xdp_totals_are_not_added_to_a_saved_total_after_a_restart() {
+        // The pinned kernel map still holds all 1,000,000 packets, so the first poll after the
+        // restart reports them again. A database written by an earlier version has the row too.
+        let live = Arc::new(Mutex::new(String::new()));
+        let raw = Arc::clone(&live);
+        let metrics = PersistentMetrics::new(
+            Arc::new(move || raw.lock().expect("lock").clone()),
+            vec![(XDP.to_owned(), 1_000_000), (SHED.to_owned(), 5)],
+        );
+        assert!(!metrics.renderer()().contains("haldir_xdp_packets_total"));
+        *live.lock().expect("lock") = format!("{XDP} 1000000\n{SHED} 2\n");
+        assert_eq!(metrics.renderer()(), format!("{XDP} 1000000\n{SHED} 7\n"));
+        assert_eq!(metrics.current_merged_counters(), BTreeMap::from([(SHED.to_owned(), 7)]));
+    }
 }

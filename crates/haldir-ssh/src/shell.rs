@@ -1,9 +1,11 @@
 use haldir_core::{
-    ActorKey, BuiltinResult, LlmTier, MAX_CHAIN_SEGMENTS, MAX_SHELL_OUTPUT_BYTES, Observation,
-    SafeDeceptionPayload, VirtualFs,
+    ActorKey, LlmTier, MAX_CHAIN_SEGMENTS, MAX_SHELL_OUTPUT_BYTES, Observation,
+    SafeDeceptionPayload, ScanBudget, VirtualFs,
 };
-use haldir_llm::ShellSimRequest;
+use haldir_llm::{LlmError, ShellSimRequest};
 use tracing::debug;
+
+mod exec;
 
 use crate::canary_scan::scan_command_for_canary;
 use crate::lateral::audit_lateral_movement;
@@ -12,24 +14,21 @@ use crate::persist::{
     persist_actor_vfs, session_vfs_lock,
 };
 use crate::shell_parse::{
-    ChainSep, MAX_LINE_BYTES, PtyInputResult, PtyLineBuffer, ShellReply, command_too_long_reply,
-    deterministic_not_found, is_mutating_command, push_capped, sanitize_ssh_text,
-    split_command_chain,
+    ChainSep, MAX_LINE_BYTES, SAFE_STDERR_FALLBACK, ShellReply, command_too_long_reply,
+    push_capped, sanitize_ssh_text, sanitize_stderr, split_command_chain,
 };
+use crate::shell_stage::{command_name, deterministic_not_found};
 
 const DEFAULT_USERNAME: &str = "deploy";
 const MAX_USERNAME_LEN: usize = 32;
 const MAX_HISTORY_ITEMS: usize = 16;
 const SAFE_PROMPT_FALLBACK: &str = "deploy@prod-app-01:~$ ";
-const SAFE_STDERR_FALLBACK: &str = "command output blocked by policy\n";
 
 pub(crate) struct SessionShell {
     pub(crate) vfs: VirtualFs,
     pub(crate) cwd: String,
-    pub(crate) pty_active: bool,
     username: String,
     history: Vec<String>,
-    pty_buf: PtyLineBuffer,
     turn_depth: u32,
 }
 
@@ -38,10 +37,8 @@ impl SessionShell {
         Self {
             vfs,
             cwd: "/home/deploy".to_owned(),
-            pty_active: false,
             username: DEFAULT_USERNAME.to_owned(),
             history: Vec::with_capacity(MAX_HISTORY_ITEMS),
-            pty_buf: PtyLineBuffer::new(),
             turn_depth: 0,
         }
     }
@@ -64,10 +61,6 @@ impl SessionShell {
         let sigil = if self.username == "root" { '#' } else { '$' };
         let raw = format!("{}@prod-app-01:{display_cwd}{sigil} ", self.username);
         sanitize_ssh_text(&raw, allowed_origin, SAFE_PROMPT_FALLBACK)
-    }
-
-    pub(crate) fn feed_pty_bytes(&mut self, bytes: &[u8]) -> PtyInputResult {
-        self.pty_buf.feed(bytes)
     }
 
     pub(crate) async fn execute_line(
@@ -112,40 +105,30 @@ impl SessionShell {
         let mut stderr = String::new();
         let mut exit_code = 0;
         let mut dirty = false;
+        let mut budget = ScanBudget::new();
 
         for (sep, seg) in split_command_chain(trimmed).into_iter().take(MAX_CHAIN_SEGMENTS) {
-            if sep == ChainSep::And && exit_code != 0 {
-                break;
+            if (sep == ChainSep::And && exit_code != 0) || (sep == ChainSep::Or && exit_code == 0) {
+                continue;
             }
             let segment = seg.trim();
             if segment.is_empty() {
                 continue;
             }
-            let capped = if let Some(raw_out) = self.execute_persona_builtin(segment) {
-                let safe_out = sanitize_ssh_text(&raw_out, &allowed_origin, "");
-                exit_code = 0;
+            let capped = if let Some(run) = self.run_local(segment, &allowed_origin, &mut budget) {
+                dirty |= run.wrote;
+                exit_code = run.exit_code;
+                let safe_out = sanitize_ssh_text(&run.stdout, &allowed_origin, "");
+                let safe_err = sanitize_stderr(&run.stderr, &allowed_origin);
                 !push_capped(&mut stdout, safe_out.as_str(), MAX_SHELL_OUTPUT_BYTES)
+                    || !push_capped(&mut stderr, &safe_err, MAX_SHELL_OUTPUT_BYTES)
             } else {
-                let mutates = is_mutating_command(segment);
-                match self.vfs.execute_builtin(&mut self.cwd, segment) {
-                    BuiltinResult::Handled(out) => {
-                        if mutates && out.exit_code == 0 { dirty = true; }
-                        let safe_out = sanitize_ssh_text(&out.stdout, &allowed_origin, "");
-                        let safe_err =
-                            sanitize_ssh_text(&out.stderr, &allowed_origin, SAFE_STDERR_FALLBACK);
-                        exit_code = out.exit_code;
-                        !push_capped(&mut stdout, safe_out.as_str(), MAX_SHELL_OUTPUT_BYTES)
-                            || !push_capped(&mut stderr, safe_err.as_str(), MAX_SHELL_OUTPUT_BYTES)
-                    }
-                    BuiltinResult::NeedsLlm => {
-                        let (reply, llm_dirty) =
-                            self.run_llm_or_fallback(state, session_id, actor_key, segment).await;
-                        if llm_dirty { dirty = true; }
-                        exit_code = reply.exit_code;
-                        !push_capped(&mut stdout, reply.stdout.as_str(), MAX_SHELL_OUTPUT_BYTES)
-                            || !push_capped(&mut stderr, reply.stderr.as_str(), MAX_SHELL_OUTPUT_BYTES)
-                    }
-                }
+                let (reply, llm_dirty) =
+                    self.run_llm_or_fallback(state, session_id, actor_key, segment).await;
+                dirty |= llm_dirty;
+                exit_code = reply.exit_code;
+                !push_capped(&mut stdout, reply.stdout.as_str(), MAX_SHELL_OUTPUT_BYTES)
+                    || !push_capped(&mut stderr, reply.stderr.as_str(), MAX_SHELL_OUTPUT_BYTES)
             };
             if capped
                 || stdout.len() >= MAX_SHELL_OUTPUT_BYTES
@@ -203,7 +186,13 @@ impl SessionShell {
             allowed_origin: allowed_origin.clone(),
         };
         let result = llm.simulate_shell(req).await;
-        guard.release_now(state.estimated_llm_tokens);
+        // A call that was not sent costs nothing. A tier 2 that is not configured, or whose circuit
+        // is open, still counts it: only a used-up tier 2 budget moves the session on to tier 1.
+        let unsent = matches!(
+            result,
+            Err(LlmError::InputTooLarge { .. } | LlmError::CircuitOpen { tier: LlmTier::Tier1Local })
+        );
+        guard.release_now(if unsent { 0 } else { state.estimated_llm_tokens });
 
         match result {
             Ok(resp) => {
@@ -235,23 +224,13 @@ impl SessionShell {
     }
 
     fn execute_persona_builtin(&mut self, segment: &str) -> Option<String> {
-        if segment.contains('|') || segment.contains('>') {
-            return None;
-        }
-        let mut parts = segment.split_whitespace();
-        let cmd = parts.next()?;
-        let arg1 = parts.next();
-        let arg2 = parts.next();
-        match cmd {
+        let mut args = segment.split_whitespace().skip(1);
+        let arg1 = args.next();
+        let arg2 = args.next();
+        match command_name(segment).as_str() {
             "whoami" => Some(format!("{}\n", self.username)),
             "id" => Some(self.render_id(arg1)),
-            "env" => Some(format!(
-                "USER={u}\nLOGNAME={u}\nHOME={home}\nPWD={cwd}\nSHELL=/bin/bash\n\
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nLANG=C.UTF-8\n",
-                u = self.username,
-                home = self.home_dir(),
-                cwd = self.cwd,
-            )),
+            "env" => Some(self.render_env()),
             "cd" if self.username == "root"
                 && arg2.is_none()
                 && matches!(arg1, None | Some("~")) =>
@@ -261,6 +240,16 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nLANG=C.UTF-8\
             }
             _ => None,
         }
+    }
+
+    fn render_env(&self) -> String {
+        format!(
+            "USER={u}\nLOGNAME={u}\nHOME={home}\nPWD={cwd}\nSHELL=/bin/bash\n\
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nLANG=C.UTF-8\n",
+            u = self.username,
+            home = self.home_dir(),
+            cwd = self.cwd,
+        )
     }
 
     fn render_id(&self, arg: Option<&str>) -> String {

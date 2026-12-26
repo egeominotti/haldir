@@ -15,10 +15,13 @@ use crate::peer_asn1::{
     der_ext, der_int_u8, der_octet_string, der_oid, der_positive_int, der_san_entry, der_seq,
     der_tlv, der_x509_time, extract_cert_subject_der, pem_decode_first, pem_encode,
 };
+use crate::peer_bundle::validate_safe_name;
 use crate::secrets::encode_hex_lower;
 
 const DEFAULT_CA_CN: &str = "Haldir Peer Mesh CA";
 const CLOCK_SKEW_BACKDATE_SECS: u64 = 300;
+/// File names of the mesh CA (`peer-ca.{crt,key}`) and of the shared secret (`haldir-peer.key`).
+const RESERVED_NODE_NAMES: [&str; 2] = ["peer-ca", "haldir-peer"];
 
 /// Single node specification (`name=san1,san2`) for `haldir peer init-tls`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +104,7 @@ pub fn run_peer_init_tls(opts: &PeerInitTlsOptions) -> Result<PeerInitTlsOutput,
     if opts.days == 0 || opts.days > 7300 {
         return Err(CliError::Config("certificate validity --days must be within 1..=7300".to_owned()));
     }
+    for node in &opts.nodes { validate_node_name(&node.name)?; }
     fs::create_dir_all(&opts.out_dir).map_err(|err| CliError::io(&opts.out_dir, err))?;
     let rng = SystemRandom::new();
     let ca_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
@@ -261,17 +265,14 @@ fn ski_20(pubkey: &[u8]) -> [u8; 20] {
     out
 }
 
-fn validate_node_name(raw: &str) -> Result<String, CliError> {
-    let name = raw.trim();
-    if name.is_empty()
-        || name.len() > 64
-        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        || name.starts_with('.')
-        || name.contains("..")
-    {
-        return Err(CliError::Config(format!("invalid peer node name `{raw}`")));
+/// Validates a node name, which names the node's `<name>.crt` and `<name>.key` beside the mesh's own
+/// files: a node called `peer-ca` would be handed the CA private key.
+pub(crate) fn validate_node_name(raw: &str) -> Result<String, CliError> {
+    let name = validate_safe_name(raw, "peer node name")?;
+    if RESERVED_NODE_NAMES.iter().any(|reserved| name.eq_ignore_ascii_case(reserved)) {
+        return Err(CliError::Config(format!("peer node name `{name}` is reserved for the mesh's own files")));
     }
-    Ok(name.to_owned())
+    Ok(name)
 }
 
 fn write_safe_file(path: &Path, bytes: &[u8], mode: u32, force: bool) -> Result<(), CliError> {

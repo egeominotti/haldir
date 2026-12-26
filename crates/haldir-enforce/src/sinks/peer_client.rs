@@ -3,17 +3,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use haldir_core::{
-    PEER_AUDIT_PATH, PEER_HEALTH_PATH, PEER_SNAPSHOT_PATH, PEER_SYNC_VERSION, PEER_UNBAN_PATH,
-    PeerAuditResponse, PeerHealthResponse, PeerSnapshotResponse, PeerUnbanRequest, PeerUnbanTarget,
+    PEER_AUDIT_PATH, PEER_HEALTH_PATH, PEER_SNAPSHOT_PATH, PeerAuditResponse, PeerHealthResponse,
+    PeerSnapshotResponse,
 };
 use reqwest::header::{CONTENT_TYPE, HeaderValue};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::EnforceError;
+use crate::{EnforceError, OutboundSecrets};
 use crate::pq_sign::{
     PqSigningKeyPair, build_peer_v2_signing_payload, compute_peer_ml_dsa_65_header,
 };
+use crate::signing_secrets::RotatingKeys;
 use crate::sinks::peer_sync::{HEADER_TIMESTAMP, PEER_SYNC_PATH};
 use crate::sinks::peer_tls::{
     PeerTlsClientConfig, build_peer_http_client, validate_peer_url_transport,
@@ -22,6 +23,9 @@ use crate::sinks::{read_redacted_error_preview, sanitize_secret, validate_http_u
 use crate::webhook::{
     HEADER_SIGNATURE_256, HEADER_SIGNATURE_ML_DSA_65, compute_hmac_sha256_header,
 };
+
+#[path = "peer_unban.rs"]
+mod unban;
 
 const MAX_PEER_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -44,8 +48,7 @@ pub struct PeerCallOutcome {
 pub struct PeerMeshClient {
     client: reqwest::Client,
     peers: Vec<PeerBaseEndpoint>,
-    peer_secret: Vec<u8>,
-    ml_dsa_keypair: Option<Arc<PqSigningKeyPair>>,
+    keys: RotatingKeys,
     origin_node_id: String,
 }
 
@@ -106,8 +109,7 @@ impl PeerMeshClient {
         Ok(Self {
             client,
             peers,
-            peer_secret,
-            ml_dsa_keypair,
+            keys: RotatingKeys::new(peer_secret, ml_dsa_keypair),
             origin_node_id,
         })
     }
@@ -117,48 +119,9 @@ impl PeerMeshClient {
         self.peers.iter().map(|p| p.display_url.clone()).collect()
     }
 
-    /// Fans out a signed `POST /_haldir/ingest/peer-unban` to every configured peer.
-    pub async fn push_unban(
-        &self,
-        target: PeerUnbanTarget,
-        timestamp_ms: u64,
-    ) -> Vec<PeerCallOutcome> {
-        let req_payload = PeerUnbanRequest {
-            version: PEER_SYNC_VERSION,
-            origin_node_id: self.origin_node_id.clone(),
-            target,
-            timestamp_ms,
-        };
-        let body = match serde_json::to_vec(&req_payload) {
-            Ok(b) => b,
-            Err(err) => {
-                return self
-                    .peers
-                    .iter()
-                    .map(|p| PeerCallOutcome {
-                        peer_url: p.display_url.clone(),
-                        ok: false,
-                        detail: err.to_string(),
-                    })
-                    .collect();
-            }
-        };
-        let mut out = Vec::with_capacity(self.peers.len());
-        for peer in &self.peers {
-            match self.signed_post_json(peer, PEER_UNBAN_PATH, &body).await {
-                Ok(detail) => out.push(PeerCallOutcome {
-                    peer_url: peer.display_url.clone(),
-                    ok: true,
-                    detail,
-                }),
-                Err(err) => out.push(PeerCallOutcome {
-                    peer_url: peer.display_url.clone(),
-                    ok: false,
-                    detail: err.to_string(),
-                }),
-            }
-        }
-        out
+    /// Replaces the keys that sign outgoing requests on hot-reload (`SIGHUP`).
+    pub fn replace_secrets(&self, secrets: OutboundSecrets<'_>) {
+        self.keys.rotate(secrets.peer, secrets.ml_dsa);
     }
 
     /// Fetches the active unexpired ban snapshot from `peer_url` for anti-entropy catch-up.
@@ -185,11 +148,16 @@ impl PeerMeshClient {
         self.signed_get(peer, PEER_AUDIT_PATH).await
     }
 
+    /// Finds the configured peer that `peer_url` is, or is a path below. One base URL can be the
+    /// start of another (`/n1` and `/n10`, or `/` and `/n1`), so the longest whole match wins.
     fn find_peer(&self, peer_url: &str) -> Result<&PeerBaseEndpoint, EnforceError> {
-        let needle = peer_url.trim().trim_end_matches('/');
+        let needle = peer_url.trim();
         self.peers
             .iter()
-            .find(|p| p.display_url == needle || peer_url.starts_with(&p.display_url))
+            .filter(|p| {
+                needle.strip_prefix(&p.display_url).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+            .max_by_key(|p| p.display_url.len())
             .ok_or_else(|| EnforceError::InvalidConfig(format!("unknown peer URL `{peer_url}`")))
     }
 
@@ -216,7 +184,8 @@ impl PeerMeshClient {
         let ts_secs = now_unix_secs();
         let payload_bytes = body.unwrap_or(b"");
         let signing_payload = build_peer_v2_signing_payload(ts_secs, method, &sign_path, payload_bytes);
-        let sig = compute_hmac_sha256_header(&self.peer_secret, &signing_payload)?;
+        let keys = self.keys.load();
+        let sig = compute_hmac_sha256_header(&keys.hmac, &signing_payload)?;
         let mut sig_val = HeaderValue::from_str(&sig)
             .map_err(|err| EnforceError::InvalidConfig(format!("invalid HMAC header: {err}")))?;
         sig_val.set_sensitive(true);
@@ -230,10 +199,10 @@ impl PeerMeshClient {
         }
         .header(HEADER_TIMESTAMP, ts_secs.to_string())
         .header(HEADER_SIGNATURE_256, sig_val);
-        if let Some(kp) = self.ml_dsa_keypair.as_deref() {
+        if let Some(kp) = keys.ml_dsa.as_deref() {
             req = req.header(HEADER_SIGNATURE_ML_DSA_65, compute_peer_ml_dsa_65_header(kp, &signing_payload)?);
         }
-        let secret_str = std::str::from_utf8(&self.peer_secret).unwrap_or("");
+        let secret_str = std::str::from_utf8(&keys.hmac).unwrap_or("");
         let resp = req
             .send()
             .await
@@ -254,16 +223,6 @@ impl PeerMeshClient {
         let resp = self.signed_request(peer, "GET", path, None).await?;
         let bytes = read_bounded_bytes(resp, MAX_PEER_RESPONSE_BYTES).await?;
         serde_json::from_slice(&bytes).map_err(EnforceError::from)
-    }
-
-    async fn signed_post_json(
-        &self,
-        peer: &PeerBaseEndpoint,
-        path: &str,
-        body: &[u8],
-    ) -> Result<String, EnforceError> {
-        let resp = self.signed_request(peer, "POST", path, Some(body)).await?;
-        Ok(format!("HTTP {}", resp.status().as_u16()))
     }
 }
 

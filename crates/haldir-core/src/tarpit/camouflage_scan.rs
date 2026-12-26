@@ -107,7 +107,7 @@ pub(super) fn extract_tag_text(raw: &str, lower: &str, tag: &str, allowed_origin
         Some(rel) => raw.get(content_start..content_start.saturating_add(rel))?,
         None => safe_prefix_str(raw.get(content_start..)?, 512),
     };
-    clean_text(inner, MAX_TITLE_CHARS, allowed_origin)
+    clean_decoded(&decode_html_entities(&strip_html_tags(inner)), MAX_TITLE_CHARS, allowed_origin)
 }
 
 fn strip_html_tags(raw: &str) -> String {
@@ -146,8 +146,13 @@ fn strip_html_tags(raw: &str) -> String {
     out
 }
 
+/// Cleans a stored title for a page. Its entities were decoded when it was sampled, so a `&` left
+/// in it is a plain character.
 pub(super) fn clean_text(raw: &str, max_chars: usize, allowed_origin: &str) -> Option<String> {
-    let stripped = decode_html_entities(&strip_html_tags(raw));
+    clean_decoded(&strip_html_tags(raw), max_chars, allowed_origin)
+}
+
+fn clean_decoded(stripped: &str, max_chars: usize, allowed_origin: &str) -> Option<String> {
     let (mut out, mut last_space, mut count) = (String::new(), true, 0usize);
     for ch in stripped.chars() {
         if ch == '<' || ch == '>' {

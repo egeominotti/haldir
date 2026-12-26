@@ -609,3 +609,39 @@ async fn test_opt_in_json_body_canaries_objects_arrays_oversized_and_trap() {
     let _ = shut_opt.send(true);
     let _ = up_tx.send(true);
 }
+
+/// `_trace` is added to the bytes the upstream sent: amounts, long decimals, key order and
+/// repeated keys reach the client as they were.
+#[tokio::test]
+async fn test_json_body_canary_keeps_every_upstream_byte() {
+    const ORIGINAL: &str = r#"{ "z":1, "balance":1000000000000000000001, "price":0.12345678901234567890, "a":1.10, "dup":1, "dup":2 }"#;
+    let upstream = Router::new()
+        .route("/api/balance", get(|| async { ([(CONTENT_TYPE, "application/json")], ORIGINAL) }))
+        .route("/api/empty", get(|| async { ([(CONTENT_TYPE, "application/json")], "{}") }))
+        .route("/api/blank", get(|| async { ([(CONTENT_TYPE, "application/json")], "{ }\n") }));
+    let (up_addr, up_tx) = spawn_upstream(upstream).await;
+
+    for dlp in [false, true] {
+        let mut policy = base_policy(DeploymentMode::Inline);
+        policy.http.upstream_url = Some(format!("http://{up_addr}"));
+        policy.http.inject_json_canaries = true;
+        policy.waf.response_dlp_enabled = dlp;
+        let (deps, _, _) = test_deps();
+        let (addr, _, _, stop) = spawn_haldir(HttpServerConfig::new(policy), deps).await;
+
+        let body = reqwest::get(format!("http://{addr}/api/balance")).await.expect("get").text().await.expect("body");
+        let expected_head = format!("{},\"_trace\":{{", &ORIGINAL[..ORIGINAL.len() - 1]);
+        assert!(body.starts_with(&expected_head), "dlp={dlp}: the upstream bytes changed: {body}");
+        let parsed: Value = serde_json::from_str(&body).expect("valid json");
+        assert!(parsed["_trace"]["ref"].as_str().is_some());
+
+        for path in ["/api/empty", "/api/blank"] {
+            let body = reqwest::get(format!("http://{addr}{path}")).await.expect("get").text().await.expect("body");
+            let parsed: Value = serde_json::from_str(&body).expect("valid json from an empty object");
+            let keys: Vec<&String> = parsed.as_object().expect("object").keys().collect();
+            assert_eq!(keys, ["_trace"], "dlp={dlp} {path}: {body}");
+        }
+        let _ = stop.send(true);
+    }
+    let _ = up_tx.send(true);
+}

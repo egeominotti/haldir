@@ -229,7 +229,12 @@ fn parse_endpoint(endpoint: &str) -> Result<GrpcTarget, TetragonError> {
             endpoint: endpoint.to_owned(),
             reason: err.to_string(),
         }
-    })?;
+    })?
+    .connect_timeout(Duration::from_secs(10))
+    // The client only listens: without these a peer lost without a word is never noticed.
+    .tcp_keepalive(Some(Duration::from_secs(60)))
+    .tcp_keepalive_interval(Some(Duration::from_secs(15)))
+    .tcp_keepalive_retries(Some(4));
     if endpoint
         .get(..8)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
@@ -277,3 +282,6 @@ async fn sleep_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>
         changed = shutdown.changed() => changed.is_err() || *shutdown.borrow(),
     }
 }
+
+#[cfg(test)]
+mod tests;

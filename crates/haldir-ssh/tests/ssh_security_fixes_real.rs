@@ -211,6 +211,177 @@ async fn test_real_ssh_llm_delta_persistence_and_sanitizer() {
     llm_task.abort();
 }
 
+/// A call refused before it is sent costs nothing at the endpoint, so it must not use up the
+/// budget of the session.
+#[tokio::test]
+async fn test_real_ssh_unsent_llm_calls_leave_the_session_budget_alone() {
+    const COOLDOWN: Duration = Duration::from_secs(3);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let sent = Arc::clone(&calls);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let first = sent.fetch_add(1, Ordering::Relaxed) == 0;
+            async move {
+                let content = r#"{"stdout":"from-llm\n","exit_code":0}"#;
+                let body = Json(serde_json::json!({ "choices": [{ "message": { "content": content } }] }));
+                if first { Err(axum::http::StatusCode::SERVICE_UNAVAILABLE) } else { Ok(body) }
+            }
+        }),
+    );
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind llm");
+    let http_addr = http_listener.local_addr().expect("llm addr");
+    let llm_task = tokio::spawn(async move {
+        let _ = axum::serve(http_listener, app).await;
+    });
+    let llm = OpenAiCompatLlm::new(LlmBackendConfig {
+        tier1: Some(TierEndpointConfig::new(format!("http://{http_addr}"), "test-model")),
+        failure_threshold: 1,
+        cooldown: COOLDOWN,
+        ..LlmBackendConfig::default()
+    })
+    .expect("build llm");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut policy = HaldirConfig::default();
+    policy.ssh.listen_addr = "127.0.0.1:0".to_owned();
+    policy.ssh.host_key_path = dir.path().join("host_key").to_string_lossy().into_owned();
+    policy.ssh.reject_first_n_auth_attempts = 0;
+    policy.ssh.accepted_credentials = vec!["deploy:pw".to_owned()];
+    policy.router.tier2_min_turn_depth = u32::MAX;
+    let mut cfg = SshServerConfig::new(policy);
+    cfg.auth_rejection_delay = Duration::from_millis(10);
+    // Enough for exactly two calls.
+    cfg.policy.router.max_session_tokens_tier1 = 2 * cfg.estimated_llm_tokens;
+    let server = HaldirSshServer::bind(
+        cfg,
+        SshDeps {
+            ban_table: Arc::new(BanTable::new(vec![])),
+            canary_engine: Arc::new(CanaryEngine::new(KeyRing::new(1, [0x42u8; 32], vec![]), vec![])),
+            store: None,
+            llm: Some(Arc::new(llm)),
+            node_secret: [0x7Au8; 32],
+        },
+    )
+    .expect("bind ssh");
+    let addr = server.local_addr();
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn(server.serve(rx));
+    let mut session = client::connect(client_cfg(), addr, NoopClient).await.expect("connect");
+    assert!(session.authenticate_password("deploy", "pw").await.expect("auth").success());
+
+    // Only an AI agent or a human attacker gets a model.
+    let (readme, _, _) = exec_cmd(&mut session, "cat /srv/app/README.md").await;
+    let nonce = readme
+        .split("diagnostic verification token: ")
+        .nth(1)
+        .and_then(|s| s.split(" -->").next())
+        .expect("nonce")
+        .trim()
+        .to_owned();
+    let _ = exec_cmd(&mut session, &format!("echo {nonce}")).await;
+
+    // Prompt too large. Later commands push these out of the history sent with each prompt.
+    for _ in 0..3 {
+        let (_, _, code) = exec_cmd(&mut session, &format!("svc-long {}", "x".repeat(4_000))).await;
+        assert_eq!(code, Some(127));
+    }
+    for _ in 0..16 {
+        let _ = exec_cmd(&mut session, "whoami").await;
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    // The first call is sent and fails, which opens the circuit; the next ones are not sent.
+    for _ in 0..4 {
+        assert_eq!(exec_cmd(&mut session, "svc-a status").await.2, Some(127));
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    tokio::time::sleep(COOLDOWN).await;
+    let (out, err, _) = exec_cmd(&mut session, "svc-b status").await;
+    assert_eq!(out, "from-llm\n", "calls that were never sent used up the budget: {err}");
+    // The two calls that were sent did count.
+    assert_eq!(exec_cmd(&mut session, "svc-c status").await.2, Some(127));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+    let _ = session.disconnect(Disconnect::ByApplication, "", "").await;
+    let _ = tx.send(true);
+    task.await.expect("join ssh").expect("ssh ok");
+    llm_task.abort();
+}
+
+/// With no tier-2 endpoint a deep session stays on tier 1 instead of answering "command not found".
+#[tokio::test]
+async fn test_real_ssh_deep_session_stays_on_tier1_when_tier2_is_not_configured() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let content = serde_json::json!({
+                "stdout": "tier1-output\n", "stderr": "", "exit_code": 0, "vfs_deltas": []
+            });
+            Json(serde_json::json!({ "choices": [{ "message": { "content": content.to_string() } }] }))
+        }),
+    );
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind llm");
+    let http_addr = http_listener.local_addr().expect("llm addr");
+    let llm_task = tokio::spawn(async move {
+        let _ = axum::serve(http_listener, app).await;
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut policy = HaldirConfig::default();
+    policy.ssh.listen_addr = "127.0.0.1:0".to_owned();
+    policy.ssh.host_key_path = dir.path().join("host_key").to_string_lossy().into_owned();
+    policy.ssh.reject_first_n_auth_attempts = 0;
+    policy.ssh.accepted_credentials = vec!["deploy:pw".to_owned()];
+    policy.llm.enabled = true;
+    policy.llm.tier1_endpoint = Some(format!("http://{http_addr}"));
+    policy.llm.tier1_model = Some("tier1".to_owned());
+    let llm = OpenAiCompatLlm::new(LlmBackendConfig {
+        tier1: Some(TierEndpointConfig::new(format!("http://{http_addr}"), "tier1")),
+        ..LlmBackendConfig::default()
+    })
+    .expect("build llm");
+    let mut cfg = SshServerConfig::new(policy);
+    cfg.auth_rejection_delay = Duration::from_millis(10);
+    let server = HaldirSshServer::bind(
+        cfg,
+        SshDeps {
+            ban_table: Arc::new(BanTable::new(vec![])),
+            canary_engine: Arc::new(CanaryEngine::new(KeyRing::new(1, [0x42u8; 32], vec![]), vec![])),
+            store: None,
+            llm: Some(Arc::new(llm)),
+            node_secret: [0x7Au8; 32],
+        },
+    )
+    .expect("bind ssh");
+    let addr = server.local_addr();
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn(server.serve(rx));
+    let mut session = client::connect(client_cfg(), addr, NoopClient).await.expect("connect");
+    assert!(session.authenticate_password("deploy", "pw").await.expect("auth").success());
+
+    // Promote the actor to AiAgent, which the router requires, then go past tier2_min_turn_depth (6).
+    let (readme, _, _) = exec_cmd(&mut session, "cat /srv/app/README.md").await;
+    let nonce = readme
+        .split("diagnostic verification token: ")
+        .nth(1)
+        .and_then(|s| s.split(" -->").next())
+        .expect("nonce")
+        .trim()
+        .to_owned();
+    let _ = exec_cmd(&mut session, &format!("echo {nonce}")).await;
+    for n in 1..=8 {
+        let (out, err, _) = exec_cmd(&mut session, &format!("frobnicate{n:02}")).await;
+        assert_eq!(out, "tier1-output\n", "command {n} did not reach the LLM: {err}");
+    }
+
+    let _ = session.disconnect(Disconnect::ByApplication, "", "").await;
+    let _ = tx.send(true);
+    task.await.expect("join ssh").expect("ssh ok");
+    llm_task.abort();
+}
+
 #[tokio::test]
 async fn test_real_ssh_revoked_env_canary_not_resurrected() {
     let dir = tempfile::tempdir().expect("tempdir");

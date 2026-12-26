@@ -4,6 +4,7 @@ use std::path::Path;
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord, ContainmentState,
     EnforcementAction, EnforcementCommand, HaldirConfig, PeerUnbanTarget,
+    canonical_net,
 };
 use haldir_enforce::PeerCallOutcome;
 use haldir_storage::SqliteStore;
@@ -11,7 +12,9 @@ use ipnet::IpNet;
 use serde::Serialize;
 
 use crate::error::CliError;
-use crate::ops_cmd::{BanListEntry, UnbanOutput, resolve_sqlite_path_for_config};
+use crate::ops_cmd::{
+    BanListEntry, UnbanOutput, config_with_resolved_database, resolve_sqlite_path_for_config,
+};
 use crate::ops_format::command_to_ban_entry;
 use crate::ops_unban::{unban_cidr_cmd, unban_ip_cmd};
 use crate::peer_anti_entropy::build_peer_mesh_client_for_config;
@@ -28,7 +31,7 @@ pub struct ClusterUnbanOutput {
 }
 
 /// Unbans `target` locally AND fans out a signed PQ-mTLS + `ML-DSA-65` cluster unban to every
-/// peer configured in `[enforce] peer_urls`.
+/// peer configured in `[enforce] peer_urls`. If the mesh cannot be used nothing is changed here.
 pub async fn unban_target_cluster_cmd(
     config_path: &Path,
     cfg: &HaldirConfig,
@@ -44,14 +47,17 @@ pub async fn unban_target_cluster_cmd(
             "invalid unban target `{target}`: expected IPv4/IPv6 address or CIDR prefix"
         )));
     };
+    let mesh = if cfg.enforce.peer_urls.is_empty() {
+        None
+    } else {
+        let secrets = load_secrets_for_config(&config_with_resolved_database(config_path, cfg))?;
+        build_peer_mesh_client_for_config(cfg, &secrets)?
+    };
     let local = unban_target_cmd(config_path, cfg, trimmed).await?;
-    let mut peer_results = Vec::new();
-    if !cfg.enforce.peer_urls.is_empty() {
-        let secrets = load_secrets_for_config(cfg)?;
-        if let Some(client) = build_peer_mesh_client_for_config(cfg, &secrets)? {
-            peer_results = client.push_unban(parsed_target, now_unix_ms()).await;
-        }
-    }
+    let peer_results = match mesh {
+        Some(client) => client.push_unban(parsed_target, now_unix_ms()).await,
+        None => Vec::new(),
+    };
     let peers_notified = peer_results.iter().filter(|r| r.ok).count();
     let peers_failed = peer_results.len().saturating_sub(peers_notified);
     Ok(ClusterUnbanOutput {
@@ -78,6 +84,24 @@ pub async fn unban_target_cmd(
     Err(CliError::Config(format!(
         "invalid unban target `{target}`: expected IPv4/IPv6 address or CIDR prefix (e.g. 2001:db8::/64)"
     )))
+}
+
+/// What an operator should know before a ban of `cidr`: allowlisted addresses in it stay reachable,
+/// at the price of the drivers that can only take a whole prefix. `None` without such addresses.
+pub fn allowlisted_inside_notice(cfg: &HaldirConfig, cidr: IpNet) -> Option<String> {
+    let net = canonical_net(cidr).trunc();
+    let inside: Vec<String> = cfg
+        .allowlist_cidrs
+        .iter()
+        .filter(|allowed| net.contains(&canonical_net(**allowed)))
+        .map(ToString::to_string)
+        .collect();
+    (!inside.is_empty()).then(|| {
+        format!(
+            "`{net}` contains allowlisted {}: Haldir and XDP block the other addresses, but the OS firewall, Cloudflare and CrowdSec leave out the whole prefix",
+            inside.join(", ")
+        )
+    })
 }
 
 /// Enqueues a durable `DropCidr` enforcement command into SQLite WAL outbox for operator prefix bans.
@@ -107,7 +131,9 @@ pub fn ban_cidr_cmd(
     }
     let now_ms = now_unix_ms();
     let action = EnforcementAction::DropCidr { cidr: canon, ttl_secs };
-    let cmd = EnforcementCommand::new(action.clone(), None, now_ms / 60_000, now_ms, ttl_secs);
+    // Every operator call is its own command: within a shared time window the outbox would take a
+    // corrected TTL for a repetition and drop it.
+    let cmd = EnforcementCommand::new(action.clone(), None, now_ms, now_ms, ttl_secs);
     let actor = ActorKey::Ip(canon.network());
     let trip = CanaryTripRecord {
         timestamp_ms: now_ms,

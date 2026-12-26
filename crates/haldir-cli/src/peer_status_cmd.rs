@@ -8,10 +8,11 @@ use serde::Serialize;
 use crate::config_lookup::load_located_config;
 use crate::doctor_cmd::DoctorCheck;
 use crate::error::CliError;
+use crate::ops_cmd::config_with_resolved_database;
 use crate::peer_anti_entropy::build_peer_mesh_client_for_config;
 use crate::runtime_wiring::now_unix_ms;
 use crate::secrets::load_secrets_for_config;
-use crate::status_reload_cmd::run_status;
+use crate::status_reload_cmd::{active_bans_label, run_status};
 
 const CERT_CRITICAL_DAYS: i64 = 7;
 
@@ -40,6 +41,7 @@ pub struct PeerFleetStatusOutput {
     pub local_version: String,
     pub local_online: bool,
     pub local_active_bans: usize,
+    pub local_active_bans_source: &'static str,
     pub local_outbox_dead_letter: u64,
     pub local_cert_serial: Option<String>,
     pub local_cert_days_remaining: Option<i64>,
@@ -54,7 +56,7 @@ pub struct PeerFleetStatusOutput {
 /// authenticated PQ-mTLS + `ML-DSA-65` `GET /_haldir/ingest/peer-health`.
 pub async fn run_peer_status(explicit_config: Option<&Path>) -> Result<PeerFleetStatusOutput, CliError> {
     let (cfg_path, cfg) = load_located_config(explicit_config)?;
-    let secrets = load_secrets_for_config(&cfg)?;
+    let secrets = load_secrets_for_config(&config_with_resolved_database(&cfg_path, &cfg))?;
     let local_node_id = derive_peer_node_id(&secrets.node_secret);
     let now_secs = (now_unix_ms() / 1_000) as i64;
 
@@ -71,7 +73,8 @@ pub async fn run_peer_status(explicit_config: Option<&Path>) -> Result<PeerFleet
 
     let local_status = run_status(Some(&cfg_path)).await.ok();
     let local_online = local_status.as_ref().is_some_and(|s| s.online);
-    let local_active_bans = local_status.as_ref().map_or(0, |s| s.active_bans);
+    let (local_active_bans, local_active_bans_source) =
+        local_status.as_ref().map_or((0, "unknown"), |s| (s.active_bans, s.active_bans_source));
     let local_outbox_dead_letter = local_status.as_ref().map_or(0, |s| s.outbox_dead_letter);
 
     let mut healthy = local_cert_days_remaining.is_none_or(|d| d >= CERT_CRITICAL_DAYS);
@@ -125,6 +128,7 @@ pub async fn run_peer_status(explicit_config: Option<&Path>) -> Result<PeerFleet
         local_version: env!("CARGO_PKG_VERSION").to_owned(),
         local_online,
         local_active_bans,
+        local_active_bans_source,
         local_outbox_dead_letter,
         local_cert_serial,
         local_cert_days_remaining,
@@ -149,7 +153,8 @@ pub fn format_peer_status_table(out: &PeerFleetStatusOutput) -> String {
     let _ = writeln!(
         s,
         "  Local: node={} v{} online={} bans={} dead_letters={} anti_entropy={}s self_heal={} cert=({}) revoked=(nodes:{}, certs:{})",
-        out.local_node_id, out.local_version, out.local_online, out.local_active_bans,
+        out.local_node_id, out.local_version, out.local_online,
+        active_bans_label(out.local_active_bans, out.local_active_bans_source),
         out.local_outbox_dead_letter, out.anti_entropy_secs, out.self_heal_enabled,
         cert_str, out.revoked_node_ids_count, out.revoked_cert_serials_count,
     );

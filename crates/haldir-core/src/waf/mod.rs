@@ -3,11 +3,14 @@ mod decode;
 #[cfg(kani)]
 pub mod kani_proofs;
 mod login_guard;
+mod md_fence;
 mod multipart;
 mod response_dlp;
 mod script_probe;
+mod shell_lexer;
 mod sqli_grammar;
 mod sqli_lexer;
+mod template_expr;
 mod xss_shell_lexer;
 mod xxe_ssti_nosqli;
 
@@ -109,7 +112,7 @@ pub struct WafRequestView<'a> {
 pub fn is_path_excluded(path: &str, exclude_paths: &[String]) -> bool {
     if exclude_paths.is_empty() { return false; }
     let raw_path = path.split(['?', '#']).next().unwrap_or(path);
-    if decode::has_raw_or_encoded_backslash(raw_path) { return false; }
+    if decode::has_raw_or_encoded_backslash(raw_path) || decode::has_dot_segment_with_params(raw_path) { return false; }
     let Ok(norm_path) = normalize_path_cow(raw_path) else { return false; };
     let np = norm_path.as_ref();
     if np.contains('\\') { return false; }
@@ -167,7 +170,8 @@ fn inspect_headers(
 ) -> Option<WafFinding> {
     for &(name, val) in headers {
         if name.eq_ignore_ascii_case("user-agent") {
-            if let Some(f) = inspect_slice(cfg, val.as_bytes(), false, MAX_FIELD_SCAN_BYTES, "header:user-agent", stack, scratch) {
+            let ua = shell_lexer::without_locale_field(val);
+            if let Some(f) = inspect_slice(cfg, ua.as_bytes(), false, MAX_FIELD_SCAN_BYTES, "header:user-agent", stack, scratch) {
                 return Some(f);
             }
         } else if name.eq_ignore_ascii_case("referer") {
@@ -275,7 +279,7 @@ pub(super) fn inspect_slice(
     if cfg.syntactic_xss && let Some(fp) = xss_shell_lexer::detect_syntactic_xss(decoded) {
         return Some(WafFinding { kind: WafFindingKind::SyntacticXss, fingerprint: fp, location });
     }
-    if cfg.syntactic_shell && let Some(fp) = xss_shell_lexer::detect_syntactic_shell(decoded) {
+    if cfg.syntactic_shell && let Some(fp) = shell_lexer::detect_syntactic_shell(decoded) {
         return Some(WafFinding { kind: WafFindingKind::SyntacticShell, fingerprint: fp, location });
     }
     if cfg.syntactic_xxe && let Some(fp) = detect_syntactic_xxe(decoded) {

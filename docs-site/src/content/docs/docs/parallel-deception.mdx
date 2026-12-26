@@ -55,7 +55,7 @@ When an intruder attempts to pivot from `prod-app-01` to the internal hosts list
 
 ### 3. Host Filesystem Canary Planter (`haldir canary plant`)
 
-Plant real decoy credential files directly on production hosts (for post-compromise insider or RCE detection) with symlink-safe `0700`/`0600` permissions:
+Plant real decoy credential files directly on production hosts (for post-compromise insider or RCE detection) with symlink-safe `0600` files (a directory it creates gets `0700`, an existing one keeps its permissions):
 
 ```bash title="Plant host file canaries & generate matching Tetragon TracingPolicy"
 haldir canary plant \
@@ -66,15 +66,16 @@ haldir canary plant \
 
 - Writes **3 decoy files** (`0600`, refusing symlinks): `.env.production.bak`, `database.yml`, and `id_ed25519_prod.pub`.
 - Registers **4 cryptographic canaries** in SQLite WAL (`AwsAccessKey`, `ApiKey`, `BearerToken`, `SshPubKey`) so any subsequent HTTP/API/SSH replay — even from a completely different IP — triggers immediate revocation and cross-IP campaign correlation.
-- Emits a ready-to-apply Cilium Tetragon `TracingPolicy` watching `security_file_open` on the planted directory and exact decoy file paths.
+- Emits a ready-to-apply Cilium Tetragon `TracingPolicy` watching `security_file_open` on the exact decoy file paths, and on the whole directory if it holds nothing but the decoys.
+- Says in `config_hint` what `haldir.toml` still lacks. Reads are reported only with `tetragon.enabled = true`. The reader is contained only if `tetragon.canary_path_prefixes` covers the decoys, as it does for `/etc/haldir-canary`; elsewhere reads are just recorded through `detect_policies` (`haldir-planted-canaries`) until you add the three files. Add a whole directory only if nothing else uses it: opening any file below a prefix counts as a tripped canary.
 
 ### 4. Cilium Tetragon Kernel eBPF Telemetry Pack
 
 Ship **`deploy/tetragon/haldir-kernel-deception.yaml`** alongside `haldir-tetragon` (`unix:///var/run/tetragon/tetragon.sock` gRPC or JSONL log tailing):
 
 - **`security_file_open` hooks:** detects reads of `/etc/haldir-canary/`, `/srv/haldir-canary/`, `/etc/shadow`, `/root/.ssh/`, and planted credential filenames (`.env.production.bak`, `database.yml`, `id_ed25519_prod*`).
-- **`security_bprm_check` hooks:** detects post-exploitation recon and pivot binary execution (`/nmap`, `/masscan`, `/nc`, `/ncat`, `/socat`, `/hydra`, `/redis-cli`, `/psql`, `/mysql`).
-- Passive by default (emits kernel forensic telemetry with `(binary, pid, uid)` into Haldir's correlator); pair with `haldir tetragon emit-rce-policy --mode enforce --auto-detect` (or `deploy/tetragon/haldir-anti-rce-privesc.yaml`) to stop 0-day RCE shell/dropper spawns, `/tmp`/`/dev/shm`/`/memfd:` execution, fileless `sys_execve`/`sys_execveat` (`/proc/self/fd/`, `/dev/fd/`), OpenJDK `jspawnhelper` escapes, `ptrace`, `setuid(0)` escalation, and webshell drops directly in the kernel with `SIGKILL` (`0%` FP across PHP-FPM 8.4, Node.js V8, Python Gunicorn/Uvicorn with `CAP_SYS_ADMIN NotIn`, Nginx, Caddy, Apache2, Java OpenJDK 21, and Ruby 3.3 in the E2E suites). Soak in `detect` first: `enforce` also kills the shell that PHP `mail()`/`exec()` runs, while shells of a Node.js service started through `npm`/`yarn`/`pnpm`/`pm2` are not killed.
+- **`security_bprm_check` hooks:** detects post-exploitation recon and pivot binary execution (`/nmap`, `/masscan`, `/nc`, `/ncat`, `/socat`, `/hydra`, `/redis-cli`, `/psql`, `/mysql`), including the files that `nc` and `mysql` link to on Debian and Ubuntu (`/nc.openbsd`, `/nc.traditional`, `/mariadb`).
+- Passive by default (emits kernel forensic telemetry with `(binary, pid, uid)` into Haldir's correlator, and never isolates a workload because of it; only opening a file below `tetragon.canary_path_prefixes`, by default `/etc/haldir-canary` and `/srv/haldir-canary`, does); pair with `haldir tetragon emit-rce-policy --mode enforce --auto-detect` (or `deploy/tetragon/haldir-anti-rce-privesc.yaml`) to stop 0-day RCE shell/dropper spawns, `/tmp`/`/dev/shm`/`/memfd:` execution, fileless `sys_execve`/`sys_execveat` (`/proc/self/fd/`, `/dev/fd/`), OpenJDK `jspawnhelper` escapes, `ptrace`, `setuid(0)` escalation, and webshell drops directly in the kernel with `SIGKILL` (`0%` FP across PHP-FPM 8.4, Node.js V8, Python Gunicorn/Uvicorn with `CAP_SYS_ADMIN NotIn`, Nginx, Caddy, Apache2, Java OpenJDK 21, and Ruby 3.3 in the E2E suites). Soak in `detect` first: `enforce` also kills the shell that PHP `mail()`/`exec()` runs, while shells of a Node.js service started through `npm`/`yarn`/`pnpm`/`pm2` are not killed.
 
 ### 5. Opt-In Network Deception Services (`[decoy_services]`)
 

@@ -1,10 +1,14 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use haldir_core::{ActorKey, Observation, SafeDeceptionPayload, VirtualFs};
+use haldir_core::{ActorKey, Observation, VirtualFs};
 use russh::keys::HashAlg;
-use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Session, VerifiedPublicKey};
+use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, PublicKeyOffer, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId, ChannelOpenFailure, MethodKind, MethodSet, Pty};
 use tracing::debug;
+
+mod channel_io;
+mod output_budget;
 
 use crate::auth_policy::MAX_AUTH_TRIES;
 use crate::persist::{
@@ -12,12 +16,12 @@ use crate::persist::{
     session_vfs_lock,
 };
 use crate::shell::SessionShell;
-use crate::shell_parse::{
-    MAX_LINE_BYTES, ShellReply, command_too_long_reply, format_pty_crlf, sanitize_ssh_text,
-};
+use crate::shell_parse::{MAX_LINE_BYTES, command_too_long_reply};
+
+use channel_io::ShellChannel;
+use output_budget::OutputBudget;
 
 const MAX_CHANNELS_PER_SESSION: usize = 4;
-const MAX_LINES_PER_PACKET: usize = 16;
 
 pub(crate) struct HaldirSshHandler {
     actor_key: ActorKey,
@@ -26,11 +30,23 @@ pub(crate) struct HaldirSshHandler {
     shell: SessionShell,
     vfs_loaded: bool,
     active_channels: Vec<ChannelId>,
+    shells: Vec<ShellChannel>,
+    output: OutputBudget,
     failed_auth_attempts: u32,
+    tripped_fingerprints: Vec<String>,
+    authenticated: Arc<AtomicBool>,
+}
+
+/// Counts and names a session ended because its peer left too much input or output waiting.
+fn end_stalled_session(what: &'static str) -> russh::Error {
+    metrics::counter!("haldir_ssh_stalled_sessions_closed_total").increment(1);
+    debug!(what, "SSH peer left too much waiting; ending session");
+    russh::Error::Disconnect
 }
 
 impl HaldirSshHandler {
-    pub(crate) fn new(actor_key: ActorKey, state: Arc<SshState>) -> Self {
+    /// `authenticated` is set once the peer has logged in.
+    pub(crate) fn new(actor_key: ActorKey, state: Arc<SshState>, authenticated: Arc<AtomicBool>) -> Self {
         let session_id = actor_session_id(&actor_key);
         let initial_vfs = VirtualFs::with_ubuntu_seed(
             &state.env_canaries.aws_canary.token,
@@ -43,7 +59,11 @@ impl HaldirSshHandler {
             shell: SessionShell::new(initial_vfs),
             vfs_loaded: false,
             active_channels: Vec::with_capacity(MAX_CHANNELS_PER_SESSION),
+            shells: Vec::new(),
+            output: OutputBudget::default(),
             failed_auth_attempts: 0,
+            tripped_fingerprints: Vec::new(),
+            authenticated,
         }
     }
 
@@ -76,50 +96,20 @@ impl HaldirSshHandler {
         self.reject_with_methods()
     }
 
-    fn close_channel(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), russh::Error> {
-        self.active_channels.retain(|&id| id != channel);
-        session.eof(channel)?;
-        session.close(channel)?;
-        Ok(())
-    }
-
-    fn emit_exec_reply(
-        &mut self,
-        channel: ChannelId,
-        reply: ShellReply,
-        session: &mut Session,
-    ) -> Result<(), russh::Error> {
-        session.channel_success(channel)?;
-        if !reply.stdout.as_str().is_empty() {
-            session.data(channel, reply.stdout.as_str().as_bytes().to_vec())?;
+    /// True for a registered public-key canary. The trip is recorded once per key and session,
+    /// because `russh` reports a key when it is offered and again with its signature.
+    async fn trip_pubkey_canary(&mut self, fingerprint: &str) -> bool {
+        let Some(hit) = self.state.canary_engine().match_ssh_pubkey(fingerprint) else {
+            return false;
+        };
+        if !self.tripped_fingerprints.iter().any(|seen| seen == fingerprint) {
+            self.tripped_fingerprints.push(fingerprint.to_owned());
+            let vfs_lock = session_vfs_lock(&self.state, &self.session_id);
+            let _guard = vfs_lock.lock().await;
+            let obs = Observation::CanaryTripped(hit.clone());
+            let _ = evaluate_and_apply(&self.state, self.actor_key.clone(), obs, Some(hit)).await;
         }
-        if !reply.stderr.as_str().is_empty() {
-            session.extended_data(channel, 1, reply.stderr.as_str().as_bytes().to_vec())?;
-        }
-        let code = u32::try_from(reply.exit_code.max(0)).unwrap_or(1);
-        session.exit_status_request(channel, code)?;
-        self.close_channel(channel, session)
-    }
-
-    fn emit_pty_payload(
-        &self,
-        channel: ChannelId,
-        extended: Option<u32>,
-        payload: &SafeDeceptionPayload,
-        fallback: &str,
-        session: &mut Session,
-    ) -> Result<(), russh::Error> {
-        if payload.as_str().is_empty() {
-            return Ok(());
-        }
-        let policy = self.state.policy();
-        let allowed_origin = policy.http.allowed_origin.as_str();
-        let safe_crlf = sanitize_ssh_text(&format_pty_crlf(payload.as_str()), allowed_origin, fallback);
-        match extended {
-            Some(ext) => session.extended_data(channel, ext, safe_crlf.as_str().as_bytes().to_vec())?,
-            None => session.data(channel, safe_crlf.as_str().as_bytes().to_vec())?,
-        }
-        Ok(())
+        true
     }
 }
 
@@ -145,27 +135,32 @@ impl Handler for HaldirSshHandler {
         Ok(Auth::Accept)
     }
 
+    /// Refuses unknown keys here, as sshd does: accepting the offer (`USERAUTH_PK_OK`) and then
+    /// refusing the signature would identify the honeypot. A canary counts without a signature,
+    /// because the planted `.pub` file has no private half.
+    async fn auth_publickey_offered(&mut self, user: &str, offer: PublicKeyOffer<'_>) -> Result<Auth, Self::Error> {
+        let fingerprint = offer.public_key.fingerprint(HashAlg::Sha256).to_string();
+        if self.trip_pubkey_canary(&fingerprint).await
+            || self.state.auth_policy().is_accepted_non_canary_pubkey(user)
+        {
+            return Ok(Auth::Accept);
+        }
+        if self.failed_auth_attempts >= MAX_AUTH_TRIES {
+            return Err(russh::Error::Disconnect);
+        }
+        let attempt = record_auth_attempt(&self.state, &self.actor_key);
+        Ok(self.record_auth_rejection("publickey", user, attempt))
+    }
+
     async fn auth_publickey(
         &mut self,
         user: &str,
         key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
         let fingerprint = key.public_key.fingerprint(HashAlg::Sha256).to_string();
-        if let Some(canary_match) = self.state.canary_engine().match_ssh_pubkey(&fingerprint) {
-            let vfs_lock = session_vfs_lock(&self.state, &self.session_id);
-            let _guard = vfs_lock.lock().await;
-            let _ = evaluate_and_apply(
-                &self.state,
-                self.actor_key.clone(),
-                Observation::CanaryTripped(canary_match.clone()),
-                Some(canary_match),
-            )
-            .await;
+        if self.trip_pubkey_canary(&fingerprint).await {
             self.shell.set_username(user);
-            if !self.vfs_loaded {
-                self.shell.vfs = load_actor_vfs(&self.state, &self.session_id).await;
-                self.vfs_loaded = true;
-            }
+            self.ensure_vfs_loaded().await;
             return Ok(Auth::Accept);
         }
 
@@ -183,13 +178,19 @@ impl Handler for HaldirSshHandler {
         Ok(Auth::Accept)
     }
 
+    async fn auth_succeeded(&mut self, _session: &mut Session) -> Result<(), Self::Error> {
+        self.authenticated.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
     async fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
         reply: ChannelOpenHandle,
-        _session: &mut Session,
+        session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if self.active_channels.len() >= MAX_CHANNELS_PER_SESSION {
+        let draining = self.output.draining(&self.active_channels, session);
+        if self.active_channels.len().saturating_add(draining) >= MAX_CHANNELS_PER_SESSION {
             reply.reject(ChannelOpenFailure::ResourceShortage).await;
             return Ok(());
         }
@@ -202,7 +203,7 @@ impl Handler for HaldirSshHandler {
     }
 
     async fn channel_close(&mut self, channel: ChannelId, _session: &mut Session) -> Result<(), Self::Error> {
-        self.active_channels.retain(|&id| id != channel);
+        self.forget_channel(channel);
         Ok(())
     }
 
@@ -210,7 +211,6 @@ impl Handler for HaldirSshHandler {
         &mut self, channel: ChannelId, _term: &str, _col_width: u32, _row_height: u32,
         _pix_width: u32, _pix_height: u32, _modes: &[(Pty, u32)], session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.shell.pty_active = true;
         session.channel_success(channel)?;
         Ok(())
     }
@@ -230,16 +230,21 @@ impl Handler for HaldirSshHandler {
         Ok(())
     }
 
+    /// No subsystem is offered. Without an answer `sftp` and `scp` would wait for one.
+    async fn subsystem_request(&mut self, channel: ChannelId, _name: &str, session: &mut Session) -> Result<(), Self::Error> {
+        session.channel_failure(channel)
+    }
+
     async fn shell_request(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
+        if !self.may_start_program(channel) { return session.channel_failure(channel); }
         self.ensure_vfs_loaded().await;
-        self.shell.pty_active = true;
+        self.shells.push(ShellChannel::new(channel));
         session.channel_success(channel)?;
-        let prompt = self.shell.prompt(&self.state.policy().http.allowed_origin);
-        session.data(channel, prompt.as_str().as_bytes().to_vec())?;
-        Ok(())
+        self.emit_prompt(channel, session)
     }
 
     async fn exec_request(&mut self, channel: ChannelId, data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
+        if !self.may_start_program(channel) { return session.channel_failure(channel); }
         if data.len() > MAX_LINE_BYTES {
             let reply = command_too_long_reply(&self.state.policy().http.allowed_origin);
             return self.emit_exec_reply(channel, reply, session);
@@ -251,26 +256,19 @@ impl Handler for HaldirSshHandler {
     }
 
     async fn data(&mut self, channel: ChannelId, data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
-        if !self.shell.pty_active { return Ok(()); }
-        self.ensure_vfs_loaded().await;
-        let res = self.shell.feed_pty_bytes(data);
-        if !res.echo.is_empty() { session.data(channel, res.echo)?; }
-        for (line, had_typos) in res.submitted_lines.into_iter().take(MAX_LINES_PER_PACKET) {
-            let trimmed = line.trim();
-            if matches!(trimmed, "exit" | "logout") {
-                session.exit_status_request(channel, 0)?;
-                return self.close_channel(channel, session);
-            }
-            let reply = self.shell.execute_line(&self.state, &self.session_id, &self.actor_key, trimmed, had_typos).await;
-            self.emit_pty_payload(channel, None, &reply.stdout, "", session)?;
-            self.emit_pty_payload(channel, Some(1), &reply.stderr, "command output blocked by policy\r\n", session)?;
-            let prompt = self.shell.prompt(&self.state.policy().http.allowed_origin);
-            session.data(channel, prompt.as_str().as_bytes().to_vec())?;
-        }
-        if res.exit_requested {
-            session.exit_status_request(channel, 0)?;
-            self.close_channel(channel, session)?;
-        }
-        Ok(())
+        let Some(shell) = self.shell_channel(channel) else { return Ok(()); };
+        let echo = shell.feed(data)?;
+        self.output.send(channel, None, echo, session)?;
+        self.run_waiting_lines(channel, session).await
+    }
+
+    async fn window_adjusted(&mut self, channel: ChannelId, _new_size: u32, session: &mut Session) -> Result<(), Self::Error> {
+        self.run_waiting_lines(channel, session).await
+    }
+
+    async fn channel_eof(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
+        let Some(shell) = self.shell_channel(channel) else { return Ok(()); };
+        shell.end_input()?;
+        self.run_waiting_lines(channel, session).await
     }
 }

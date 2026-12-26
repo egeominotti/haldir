@@ -1,10 +1,31 @@
-use haldir_core::HaldirConfig;
+use haldir_core::{HaldirConfig, RegisteredCanary};
 use haldir_enforce::BanTable;
 use haldir_enforce::ban_table::DEFAULT_MAX_BAN_ENTRIES;
 use haldir_storage::{SqliteStore, StorageError};
 use tracing::warn;
 
 const MAX_REHYDRATED_BANS: usize = 100_000;
+
+/// Loads the saved canaries for the scanner. One that cannot be read must not stop the daemon.
+pub(crate) async fn load_canaries(store: &SqliteStore) -> Result<Vec<RegisteredCanary>, StorageError> {
+    let (canaries, unreadable) = store.load_canaries_async().await?;
+    if unreadable > 0 {
+        warn!(
+            rows = unreadable,
+            "saved canaries not loaded, only their revocations: this version cannot read them (damaged, or saved by a newer version)"
+        );
+    }
+    Ok(canaries)
+}
+
+/// The same notice for a command that prints its result instead of writing a log.
+pub(crate) fn print_unreadable_canaries(unreadable: usize) {
+    if unreadable > 0 {
+        eprintln!(
+            "warning: {unreadable} saved canaries left out: this version cannot read them (damaged, or saved by a newer version)"
+        );
+    }
+}
 
 /// Reloads into `ban_table` the bans still active at `now_ms` and the offence history that decides
 /// how long the next ones last. Returns the number of bans.
@@ -14,7 +35,19 @@ pub(crate) async fn rehydrate_bans(
     cfg: &HaldirConfig,
     now_ms: u64,
 ) -> Result<usize, StorageError> {
-    let active_cmds = store.list_active_enforcements_async(now_ms, MAX_REHYDRATED_BANS).await?;
+    let (active_cmds, unreadable) =
+        store.load_active_enforcements_async(now_ms, MAX_REHYDRATED_BANS).await?;
+    if unreadable > 0 {
+        warn!(
+            rows = unreadable,
+            "saved bans not restored: this version cannot read them (damaged, or saved by a newer version)"
+        );
+    }
+    // Before the bans: those from before the unban of a prefix must not add up to its ban again.
+    match store.load_unbans_async(DEFAULT_MAX_BAN_ENTRIES).await {
+        Ok(unbans) => ban_table.restore_unbans(unbans),
+        Err(err) => warn!(error = %err, "earlier unbans not loaded; old session bans may ban their prefix again"),
+    }
     ban_table.apply_batch(&active_cmds, now_ms);
     if cfg.nat_safe_inline_blocking && cfg.classifier.nat_escalation_sessions > 0 {
         ban_table.escalate_rehydrated_recent_sessions(
@@ -24,8 +57,16 @@ pub(crate) async fn rehydrate_bans(
             now_ms,
         );
     }
-    match store.load_offenses_async(DEFAULT_MAX_BAN_ENTRIES).await {
-        Ok(records) => ban_table.restore_offenses(records),
+    match store.load_offense_history_async(DEFAULT_MAX_BAN_ENTRIES).await {
+        Ok((records, unreadable)) => {
+            if unreadable > 0 {
+                warn!(
+                    rows = unreadable,
+                    "offence histories not restored: this version cannot read them (damaged, or saved by a newer version); the next bans of these addresses start from the base TTL"
+                );
+            }
+            ban_table.restore_offenses(records);
+        }
         Err(err) => warn!(error = %err, "offence history not loaded; ban lengths start from the base TTL"),
     }
     Ok(active_cmds.len())

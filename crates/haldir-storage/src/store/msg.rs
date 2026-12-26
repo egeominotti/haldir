@@ -1,15 +1,15 @@
-use std::net::IpAddr;
 use std::sync::mpsc;
 
 use haldir_core::{
-    ActorKey, ActorState, AuditRecord, CanaryId, CanaryTripRecord, EnforcementCommand,
-    OffenseRecord, RegisteredCanary, VfsDelta,
+    ActorKey, ActorState, AuditRecord, CanaryId, CanaryTripRecord, EnforcementAction,
+    EnforcementCommand, OffenseRecord, RegisteredCanary, VfsDelta,
 };
 use ipnet::IpNet;
 use tokio::sync::oneshot;
 
 use super::{
-    DeadLetterRow, OutboxRow, PruneStats, SessionRecord, StorageError, StoreCounts,
+    DeadLetterRow, DriverRelease, OutboxRow, PruneStats, ReleaseResult, SessionRecord, StorageError,
+    StoreCounts,
 };
 
 pub(super) enum Reply<T> {
@@ -60,7 +60,7 @@ pub(super) enum StoreMsg {
     },
     LoadOffenses {
         limit: usize,
-        reply: Reply<Vec<OffenseRecord>>,
+        reply: Reply<(Vec<OffenseRecord>, usize)>,
     },
     ClaimPendingOutbox {
         now_ms: u64,
@@ -74,15 +74,41 @@ pub(super) enum StoreMsg {
     ListActiveEnforcements {
         now_ms: u64,
         limit: usize,
-        reply: Reply<Vec<EnforcementCommand>>,
+        keep: fn(&EnforcementAction) -> bool,
+        reply: Reply<(Vec<EnforcementCommand>, usize)>,
     },
-    UnbanIp {
-        ip: IpAddr,
+    Unban {
+        target: IpNet,
+        unbanned_at_ms: u64,
         reply: Reply<usize>,
     },
-    UnbanCidr {
-        cidr: IpNet,
-        reply: Reply<usize>,
+    LoadUnbans {
+        limit: usize,
+        reply: Reply<Vec<(IpNet, u64)>>,
+    },
+    ConfirmCommand {
+        id: i64,
+        created_at_ms: u64,
+        release: Option<(&'static str, IpNet, u64)>,
+        reply: Reply<bool>,
+    },
+    DueReleases {
+        driver: &'static str,
+        now_ms: u64,
+        limit: usize,
+        reply: Reply<Vec<DriverRelease>>,
+    },
+    ReleasesOf {
+        target: IpNet,
+        reply: Reply<Vec<DriverRelease>>,
+    },
+    SettleReleases {
+        results: Vec<(i64, ReleaseResult)>,
+        reply: Reply<()>,
+    },
+    ListOwnBans {
+        now_ms: u64,
+        reply: Reply<Vec<OutboxRow>>,
     },
     RecordLlmCall {
         timestamp_ms: u64,
@@ -113,13 +139,16 @@ pub(super) enum StoreMsg {
     },
     AckOutbox {
         id: i64,
+        created_at_ms: Option<u64>,
         reply: Reply<()>,
     },
     NackOutbox {
         id: i64,
+        created_at_ms: Option<u64>,
         next_attempt_ms: u64,
         max_attempts: u32,
         err: String,
+        accepted_by: Vec<String>,
         reply: Reply<()>,
     },
     SaveVfsOverlay {
@@ -136,10 +165,11 @@ pub(super) enum StoreMsg {
         reply: Reply<()>,
     },
     LoadActiveCanaries {
-        reply: Reply<Vec<RegisteredCanary>>,
+        reply: Reply<(Vec<RegisteredCanary>, usize)>,
     },
     LoadAllCanaries {
-        reply: Reply<Vec<RegisteredCanary>>,
+        stand_ins: bool,
+        reply: Reply<(Vec<RegisteredCanary>, usize)>,
     },
     RevokeCanary {
         id: CanaryId,
@@ -155,7 +185,7 @@ pub(super) enum StoreMsg {
     },
     ListAuditEvents {
         limit: usize,
-        reply: Reply<Vec<AuditRecord>>,
+        reply: Reply<(Vec<AuditRecord>, usize)>,
     },
     CountRows {
         reply: Reply<StoreCounts>,

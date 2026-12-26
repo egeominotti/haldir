@@ -1,3 +1,4 @@
+use super::budget::ScanBudget;
 use super::parser::{push_bounded, tokenize_command, truncate_utf8_in_place};
 use super::{BuiltinResult, MAX_SHELL_OUTPUT_BYTES, ShellOutput, VirtualFs};
 
@@ -82,28 +83,38 @@ pub(super) fn split_pipeline(input: &str) -> Result<Vec<&str>, ()> {
 }
 
 impl VirtualFs {
-    pub(super) fn execute_pipeline(&mut self, cwd: &str, stages: &[&str]) -> BuiltinResult {
+    pub(super) fn execute_pipeline(
+        &self,
+        cwd: &str,
+        home: &str,
+        stages: &[&str],
+        budget: &mut ScanBudget,
+    ) -> BuiltinResult {
         let mut parsed_stages = Vec::with_capacity(stages.len());
         for stage in stages {
-            let Ok(parsed) = tokenize_command(stage) else {
+            let Ok(parsed) = tokenize_command(stage, home) else {
                 return BuiltinResult::NeedsLlm;
             };
-            let Some((cmd, args)) = parsed.tokens.split_first() else {
+            let Some(cmd) = parsed.words.first() else {
                 return BuiltinResult::NeedsLlm;
             };
-            if parsed.redirect.is_some() || !is_pipe_safe_builtin(cmd) {
+            if parsed.redirect.is_some() || !is_pipe_safe_builtin(&cmd.text) {
                 return BuiltinResult::NeedsLlm;
             }
-            parsed_stages.push((cmd.clone(), args.to_vec()));
+            parsed_stages.push(parsed.words);
         }
 
         let mut prev_stdout: Option<String> = None;
         let mut stderr = String::new();
         let mut exit_code = 0;
 
-        for (cmd, args) in parsed_stages {
+        for words in parsed_stages {
+            let words = self.expand_words(cwd, &words, budget);
+            let Some((cmd, args)) = words.split_first() else {
+                return BuiltinResult::NeedsLlm;
+            };
             let Some(mut out) =
-                self.dispatch_pure_builtin(cwd, &cmd, &args, prev_stdout.as_deref())
+                self.dispatch_pure_builtin(cwd, cmd, args, prev_stdout.as_deref(), budget)
             else {
                 return BuiltinResult::NeedsLlm;
             };

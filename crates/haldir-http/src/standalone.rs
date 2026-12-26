@@ -14,8 +14,9 @@ use haldir_core::{
 use haldir_enforce::BanVerdict;
 
 use crate::audit_log::AuditRequest;
-use crate::context::{extract_all_credential_hashes, resolve_request_context, scan_headers_iter};
+use crate::context::{extract_all_credential_hashes, resolve_request_context};
 use crate::discovery_bait::{DiscoverySurface, build_synthetic_discovery_response};
+use crate::header_text::scan_for_canary;
 use crate::http_guards::{
     bad_request_close_response, drop_close_response, has_malicious_hop_by_hop_connection,
 };
@@ -196,9 +197,7 @@ async fn handle_standalone_fallback(
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid path").into_response(),
     };
 
-    if let Some(canary_match) = state.canary_engine().scan_http_headers_and_uri_iter(
-        canonical.as_str(), uri.query(), scan_headers_iter(&headers),
-    ) {
+    if let Some(canary_match) = scan_for_canary(&state.canary_engine(), canonical.as_str(), uri.query(), &headers) {
         evaluate_and_apply(&state, ctx.actor_key.clone(), Observation::CanaryTripped(canary_match.clone()), Some(canary_match), AuditRequest::new(&ctx, uri.path()));
     } else if let Some(resp) = maybe_handle_wp_users_decoy(&state, &ctx, method.as_str(), &uri, &headers) {
         return resp;

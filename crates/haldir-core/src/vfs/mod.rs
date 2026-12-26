@@ -1,22 +1,39 @@
 use std::collections::BTreeMap;
 
+mod budget;
 mod builtins_basic;
 mod builtins_copy;
+mod builtins_echo;
+mod builtins_find;
+mod builtins_ls;
 mod builtins_mut;
 mod builtins_os;
 mod builtins_search;
+mod builtins_sys;
 mod builtins_text;
+mod charset;
+mod find_expr;
+mod find_parse;
+mod glob;
+mod grep_options;
 #[cfg(kani)]
 pub mod kani_proofs;
+mod metadata;
 mod overlay;
 mod parser;
 mod path;
 mod pipe;
+mod regex;
+mod regex_parse;
 mod seed;
+mod seed_proc;
+mod text_slice;
 mod tree;
 mod types;
 
+pub use budget::ScanBudget;
 pub use builtins_os::detect_lateral_movement_command;
+pub use builtins_sys::app_service_status;
 pub use types::{
     BuiltinResult, MAX_VFS_FILE_BYTES, MAX_VFS_INODES, MAX_VFS_OVERLAY_BYTES, MAX_VFS_PATH_DEPTH,
     ShellOutput, VfsDelta, VfsQuotaError, validate_overlay_write,
@@ -32,7 +49,7 @@ use overlay::{
     read_file_in, remove_recursive,
 };
 use parser::{ok_output, tokenize_command, truncate_utf8_in_place};
-use path::{normalize_vfs_path, path_depth};
+use path::{DEFAULT_HOME, normalize_vfs_path, path_depth};
 use pipe::split_pipeline;
 use seed::build_ubuntu_base;
 
@@ -174,7 +191,19 @@ impl VirtualFs {
 
     /// Evaluates a shell command line using deterministic Tier 0 builtins without executing OS commands.
     pub fn execute_builtin(&mut self, cwd: &mut String, cmdline: &str) -> BuiltinResult {
-        let safe_cwd = normalize_vfs_path("/", cwd).unwrap_or_else(|_| "/home/deploy".to_owned());
+        self.execute_builtin_with_home(cwd, DEFAULT_HOME, cmdline, &mut ScanBudget::new())
+    }
+
+    /// Like [`execute_builtin`](Self::execute_builtin) for a session user whose home directory,
+    /// for `~` and a plain `cd`, is `home`. Commands typed on one line must share its `budget`.
+    pub fn execute_builtin_with_home(
+        &mut self,
+        cwd: &mut String,
+        home: &str,
+        cmdline: &str,
+        budget: &mut ScanBudget,
+    ) -> BuiltinResult {
+        let safe_cwd = normalize_vfs_path("/", cwd).unwrap_or_else(|_| DEFAULT_HOME.to_owned());
         if *cwd != safe_cwd {
             *cwd = safe_cwd;
         }
@@ -188,13 +217,14 @@ impl VirtualFs {
             return BuiltinResult::NeedsLlm;
         };
         if stages.len() > 1 {
-            return self.execute_pipeline(cwd, &stages);
+            return self.execute_pipeline(cwd, home, &stages, budget);
         }
 
-        let Ok(parsed) = tokenize_command(trimmed) else {
+        let Ok(parsed) = tokenize_command(trimmed, home) else {
             return BuiltinResult::NeedsLlm;
         };
-        let Some((cmd, args)) = parsed.tokens.split_first() else {
+        let words = self.expand_words(cwd, &parsed.words, budget);
+        let Some((cmd, args)) = words.split_first() else {
             return BuiltinResult::Handled(ok_output(""));
         };
 
@@ -203,7 +233,7 @@ impl VirtualFs {
         }
 
         if parsed.redirect.is_none()
-            && let Some(mut out) = self.dispatch_pure_builtin(cwd, cmd, args, None)
+            && let Some(mut out) = self.dispatch_pure_builtin(cwd, cmd, args, None, budget)
         {
             truncate_utf8_in_place(&mut out.stdout, MAX_SHELL_OUTPUT_BYTES);
             truncate_utf8_in_place(&mut out.stderr, MAX_SHELL_OUTPUT_BYTES);
@@ -211,13 +241,13 @@ impl VirtualFs {
         }
 
         let mut out = match cmd.as_str() {
-            "cd" => self.cmd_cd(cwd, args),
+            "cd" => self.cmd_cd(cwd, home, args),
             "echo" => self.cmd_echo(cwd, args, parsed.redirect.as_ref()),
             "mkdir" => self.cmd_mkdir(cwd, args),
             "touch" => self.cmd_touch(cwd, args),
             "rm" => self.cmd_rm(cwd, args),
-            "cp" => self.cmd_cp(cwd, args),
-            "mv" => self.cmd_mv(cwd, args),
+            "cp" => self.cmd_cp(cwd, args, budget),
+            "mv" => self.cmd_mv(cwd, args, budget),
             _ => return BuiltinResult::NeedsLlm,
         };
         truncate_utf8_in_place(&mut out.stdout, MAX_SHELL_OUTPUT_BYTES);
@@ -226,12 +256,13 @@ impl VirtualFs {
         BuiltinResult::Handled(out)
     }
 
-    pub(super) fn dispatch_pure_builtin(
-        &mut self,
+    fn dispatch_pure_builtin(
+        &self,
         cwd: &str,
         cmd: &str,
         args: &[String],
         stdin: Option<&str>,
+        budget: &mut ScanBudget,
     ) -> Option<ShellOutput> {
         let out = match cmd {
             "pwd" => ok_output(&format!("{cwd}\n")),
@@ -249,14 +280,14 @@ deploy      1088  0.0  0.4 184220 34816 ?        Ssl  08:12   0:04 /srv/app/bill
 deploy      2190  0.0  0.0   9216  4096 pts/0    Ss   09:44   0:00 -bash\n\
 deploy      2241  0.0  0.0  11392  3968 pts/0    R+   09:46   0:00 ps aux\n",
             ),
-            "ls" => self.cmd_ls(cwd, args),
+            "ls" => self.cmd_ls(cwd, args, budget),
             "cat" => self.cmd_cat(cwd, args, stdin),
-            "echo" => self.cmd_echo(cwd, args, None),
-            "grep" => self.cmd_grep(cwd, args, stdin),
-            "find" => self.cmd_find(cwd, args),
-            "head" => self.cmd_head(cwd, args, stdin),
-            "tail" => self.cmd_tail(cwd, args, stdin),
-            "wc" => self.cmd_wc(cwd, args, stdin),
+            "echo" => ok_output(&builtins_echo::render_echo(args)),
+            "grep" => self.cmd_grep(cwd, args, stdin, budget),
+            "find" => self.cmd_find(cwd, args, budget),
+            "head" => self.cmd_head(cwd, args, stdin, budget),
+            "tail" => self.cmd_tail(cwd, args, stdin, budget),
+            "wc" => self.cmd_wc(cwd, args, stdin, budget),
             "hostname" | "sudo" | "ss" | "netstat" | "ip" | "ssh" | "scp" | "psql" | "mysql"
             | "redis-cli" | "nc" => self.dispatch_os_builtin(cmd, args),
             _ => return None,

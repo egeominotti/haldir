@@ -120,7 +120,7 @@ generate_git_diff() {
 }
 
 if [[ -z "${MODE}" ]]; then
-    TMP_DIFF="$(mktemp "${TMPDIR:-/tmp}/haldir-mutants-XXXXXX.diff")"
+    TMP_DIFF="$(mktemp "${TMPDIR:-/tmp}/haldir-mutants-diff.XXXXXX")"
     generate_git_diff "${TMP_DIFF}"
     if [[ -s "${TMP_DIFF}" ]]; then
         MODE="in-diff"
@@ -137,7 +137,7 @@ CMD=(cargo mutants --config "${CONFIG_PATH}")
 case "${MODE}" in
     in-diff)
         if [[ -z "${DIFF_FILE}" ]]; then
-            TMP_DIFF="$(mktemp "${TMPDIR:-/tmp}/haldir-mutants-XXXXXX.diff")"
+            TMP_DIFF="$(mktemp "${TMPDIR:-/tmp}/haldir-mutants-diff.XXXXXX")"
             generate_git_diff "${TMP_DIFF}"
             DIFF_FILE="${TMP_DIFF}"
         elif [[ ! -f "${DIFF_FILE}" ]]; then
@@ -164,4 +164,5 @@ if (( ${#EXTRA_ARGS[@]} > 0 )); then
 fi
 
 echo "==> Running: ${CMD[*]}"
-exec "${CMD[@]}"
+# Not `exec`: the EXIT trap has to remove the temporary diff.
+"${CMD[@]}"

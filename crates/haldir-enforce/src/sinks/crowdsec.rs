@@ -6,13 +6,18 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use haldir_core::{ActorKey, EnforcementAction, EnforcementCommand, canonical_ip};
 use ipnet::IpNet;
+use reqwest::Method;
+use tracing::warn;
 
-use crate::ban_table::{canonicalize_net, is_allowlisted};
+use crate::ban_table::{canonicalize_net, is_allowlisted, is_prefix_exempt};
 use crate::sinks::crowdsec_auth::CrowdSecAuth;
 use crate::sinks::{
     build_sink_http_client, effective_ttl_secs, format_rfc3339_utc, validate_http_url,
 };
-use crate::{EnforceError, Enforcer, encode_hex_lower};
+use crate::{EnforceError, Enforcer, EntryKeeper, encode_hex_lower};
+
+#[path = "crowdsec_release.rs"]
+mod release;
 
 const CROWDSEC_SCENARIO: &str = "haldir/active-deception";
 
@@ -24,6 +29,7 @@ const CROWDSEC_SCENARIO: &str = "haldir/active-deception";
 pub struct CrowdSecLapiEnforcer {
     client: reqwest::Client,
     alerts_url: String,
+    decisions_url: String,
     auth: CrowdSecAuth,
     allowlist: Arc<ArcSwap<Vec<IpNet>>>,
 }
@@ -53,12 +59,19 @@ impl CrowdSecLapiEnforcer {
         let parsed = validate_http_url(&raw_url, "crowdsec_lapi_url")?;
         let base = parsed.as_str().trim_end_matches('/');
         let alerts_url = format!("{base}/v1/alerts");
+        let decisions_url = format!("{base}/v1/decisions");
 
         let auth = CrowdSecAuth::parse(base, &api_key.into())?;
+        if auth.mode_label() == "api_key" {
+            warn!(
+                "CrowdSec credentials are a plain API key. CrowdSec is expected to accept alerts from machines only, so bans may not reach it: use `machine_id:password` from `cscli machines add`"
+            );
+        }
         let client = build_sink_http_client("crowdsec")?;
         Ok(Self {
             client,
             alerts_url,
+            decisions_url,
             auth,
             allowlist: Arc::new(ArcSwap::from_pointee(Vec::new())),
         })
@@ -71,15 +84,15 @@ impl CrowdSecLapiEnforcer {
         self
     }
 
-    async fn send_command(&self, cmd: &EnforcementCommand) -> Result<(), EnforceError> {
-        let (source_scope, decision_scope, value_str, ttl_secs) = match &cmd.action {
+    /// The decision that `cmd` causes: its scope, its value and its time in seconds.
+    fn decision(&self, cmd: &EnforcementCommand) -> Option<(&'static str, String, u64)> {
+        let (scope, value, ttl_secs) = match &cmd.action {
             EnforcementAction::DropIp { ip, ttl_secs } => {
                 let canon = canonical_ip(*ip);
                 if is_allowlisted(&self.allowlist.load(), canon) {
-                    return Ok(());
+                    return None;
                 }
                 (
-                    "ip",
                     "Ip",
                     canon.to_string(),
                     effective_ttl_secs(cmd.ttl_secs, Some(*ttl_secs)),
@@ -88,11 +101,10 @@ impl CrowdSecLapiEnforcer {
             EnforcementAction::DropCidr { cidr, ttl_secs }
             | EnforcementAction::TarpitCidr { cidr, ttl_secs } => {
                 let canon = canonicalize_net(*cidr).trunc();
-                if self.allowlist.load().iter().any(|a| a.contains(&canon)) {
-                    return Ok(());
+                if is_prefix_exempt(&self.allowlist.load(), canon, self.name()) {
+                    return None;
                 }
                 (
-                    "range",
                     "Range",
                     canon.to_string(),
                     effective_ttl_secs(cmd.ttl_secs, Some(*ttl_secs)),
@@ -104,10 +116,9 @@ impl CrowdSecLapiEnforcer {
             } => {
                 let canon = canonical_ip(*ip);
                 if is_allowlisted(&self.allowlist.load(), canon) {
-                    return Ok(());
+                    return None;
                 }
                 (
-                    "ip",
                     "Ip",
                     canon.to_string(),
                     effective_ttl_secs(cmd.ttl_secs, Some(*ttl_secs)),
@@ -115,16 +126,18 @@ impl CrowdSecLapiEnforcer {
             }
             // NAT-safe: never ban an entire shared NAT IP for a session-scoped tarpit or
             // non-IP workload/credential/audit directive.
-            _ => return Ok(()),
+            _ => return None,
         };
-        if ttl_secs == 0 {
+        (ttl_secs > 0).then_some((scope, value, ttl_secs))
+    }
+
+    async fn send_command(&self, cmd: &EnforcementCommand) -> Result<(), EnforceError> {
+        let Some((decision_scope, value_str, ttl_secs)) = self.decision(cmd) else {
             return Ok(());
-        }
+        };
 
         let duration = format!("{ttl_secs}s");
         let start_at = format_rfc3339_utc(cmd.created_at_ms);
-        let stop_at =
-            format_rfc3339_utc(cmd.created_at_ms.saturating_add(ttl_secs.saturating_mul(1000)));
         let key_prefix = encode_hex_lower(&cmd.idempotency_key[..8]);
         let message = format!(
             "haldir:{key_prefix} action={} target={value_str}",
@@ -138,13 +151,14 @@ impl CrowdSecLapiEnforcer {
             "message": message,
             "events_count": 1,
             "start_at": start_at,
-            "stop_at": stop_at,
+            // LAPI ends the decision at `stop_at` + `duration`.
+            "stop_at": start_at,
             "capacity": 1,
-            "leaked": false,
+            "leakspeed": "0",
             "simulated": false,
             "events": [],
             "source": {
-                "scope": source_scope,
+                "scope": decision_scope.to_ascii_lowercase(),
                 "value": value_str,
             },
             "decisions": [{
@@ -158,9 +172,7 @@ impl CrowdSecLapiEnforcer {
         }]);
         let body = serde_json::to_vec(&payload)?;
 
-        self.auth
-            .post_alerts(&self.client, &self.alerts_url, body)
-            .await
+        self.auth.send(&self.client, &Method::POST, &self.alerts_url, body).await
     }
 }
 
@@ -174,6 +186,10 @@ impl Enforcer for CrowdSecLapiEnforcer {
         cmd: &'a EnforcementCommand,
     ) -> Pin<Box<dyn Future<Output = Result<(), EnforceError>> + Send + 'a>> {
         Box::pin(self.send_command(cmd))
+    }
+
+    fn entries(&self) -> Option<&dyn EntryKeeper> {
+        Some(self)
     }
 
     fn replace_allowlist(&self, allowlist: &[IpNet]) {

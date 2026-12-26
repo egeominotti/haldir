@@ -11,7 +11,7 @@ mod footer;
 mod header;
 pub mod input;
 mod kpi_cards;
-mod live_bans;
+pub(crate) mod live_bans;
 mod metrics_parse;
 pub mod modals;
 mod modals_confirm;
@@ -144,7 +144,10 @@ async fn run_plain(
         let mut notes = notes.to_vec();
         let store_snap = match &store {
             Some(handle) => match read_store_view(handle).await {
-                Ok(view) => Some(view.summary),
+                Ok(view) => {
+                    notes.extend(view.summary.note());
+                    Some(view.summary)
+                }
                 Err(err) => {
                     notes.push(format!("Database not readable: {err}"));
                     None

@@ -12,6 +12,10 @@ use crate::persist::{DecoyState, SERVICE_REDIS, record_decoy_event, sanitize_dec
 use crate::server::{MAX_COMMANDS_PER_SESSION, MAX_LINE_BYTES};
 
 const MAX_RESP_ARGS: usize = 16;
+/// Input read and dropped after a protocol error (and for how long), so that closing does not reset
+/// the connection before the client has seen the reply.
+const MAX_REJECTED_INPUT_BYTES: u64 = 64 * 1024;
+const REJECTED_INPUT_LINGER: Duration = Duration::from_millis(500);
 
 pub(crate) async fn handle_redis_connection(
     mut stream: TcpStream,
@@ -30,8 +34,21 @@ pub(crate) async fn handle_redis_connection(
                 if changed.is_err() || *shutdown_rx.borrow() { break; }
                 continue;
             }
-            res = tokio::time::timeout(idle_timeout, read_redis_command(&mut reader)) => {
-                res.ok().and_then(Result::ok).flatten()
+            res = tokio::time::timeout(idle_timeout, read_redis_command(&mut reader)) => match res {
+                Ok(Err(err)) if err.kind() == std::io::ErrorKind::InvalidData => {
+                    record_decoy_event(
+                        &state, SERVICE_REDIS, client_ip, "malformed_command",
+                        state.canaries.redis.canary_id, CanaryKind::AwsAccessKey, !enforced,
+                    ).await;
+                    let _ = tokio::time::timeout(REJECTED_INPUT_LINGER.min(idle_timeout), async {
+                        write_half.write_all(b"-ERR Protocol error: invalid bulk length\r\n").await?;
+                        write_half.shutdown().await?;
+                        let mut rest = reader.take(MAX_REJECTED_INPUT_BYTES);
+                        tokio::io::copy_buf(&mut rest, &mut tokio::io::sink()).await
+                    }).await;
+                    break;
+                }
+                other => other.ok().and_then(Result::ok).flatten(),
             }
         };
         let Some(args) = cmd_opt else { break };

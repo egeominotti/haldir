@@ -285,3 +285,25 @@ fn peer_revocation_normalization_and_anti_entropy_snapshot_filter() {
     assert!(filter_snapshot_envelope(&good, "peer000000000001", &["PEER000000000002".to_owned()], &allowlist, 3600, 20_000).is_none());
     assert!(filter_snapshot_envelope(&good, "peer000000000001", &[], &allowlist, 3600, 700_000).is_none());
 }
+
+/// The sender picks `created_at`. Dated ahead, a ban would last past the receiver's maximum.
+#[test]
+fn a_snapshot_ban_dated_in_the_future_cannot_outlive_the_local_maximum() {
+    let now = 1_800_000_000_000;
+    let ban = |created_at_ms| PeerSyncEnvelope {
+        version: PEER_SYNC_VERSION,
+        origin_node_id: "peer000000000002".to_owned(),
+        idempotency_key_hex: "ab".repeat(32),
+        action: EnforcementAction::DropIp { ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 44)), ttl_secs: 600 },
+        created_at_ms,
+        ttl_secs: 600,
+    };
+    let admit = |created_at_ms| {
+        filter_snapshot_envelope(&ban(created_at_ms), "peer000000000001", &[], &[], 3600, now)
+    };
+    assert_eq!(admit(now + 86_400_000), None);
+    assert_eq!(admit(u64::MAX), None);
+    // Clocks differ a little between hosts: accepted, but counted from now.
+    assert_eq!(admit(now + 60_000).expect("small skew").created_at_ms, now);
+    assert_eq!(admit(now - 60_000).expect("past").created_at_ms, now - 60_000);
+}

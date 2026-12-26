@@ -4,7 +4,9 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 
 use crate::actor::canonical_ip;
-use crate::canary::{CanaryId, CanaryKind};
+use crate::canary::CanaryId;
+pub use crate::correlator_classify::classify_audit_event;
+use crate::correlator_classify::is_detection;
 use crate::enforcement::AuditRecord;
 
 const CAMPAIGN_ID_DOMAIN: &[u8] = b"haldir-campaign-id-v1\0";
@@ -74,45 +76,9 @@ pub struct CoordinatedCampaign {
     pub summary: String,
 }
 
-/// Deterministically maps an [`AuditRecord`] to its `(KillChainLayer, KillChainStage)`.
-pub fn classify_audit_event(ev: &AuditRecord) -> (KillChainLayer, KillChainStage) {
-    let reason = ev.reason.to_ascii_lowercase();
-    let decision = ev.decision.to_ascii_lowercase();
-    let has = |xs: &[&str]| xs.iter().any(|n| reason.contains(n) || decision.contains(n));
-
-    if has(&["tetragon", "kernel", "kprobe"]) {
-        return (KillChainLayer::KernelTetragon, KillChainStage::KernelPostExploit);
-    }
-    if has(&["decoy_service:"]) {
-        return (KillChainLayer::DecoyService, KillChainStage::CredentialHarvest);
-    }
-    if has(&["internal_api:"]) {
-        return (KillChainLayer::InternalApiDecoy, KillChainStage::Recon);
-    }
-    if has(&["edge_sentinel:"]) {
-        return (KillChainLayer::EdgeSentinel, KillChainStage::Recon);
-    }
-    if ev.canary_kind == Some(CanaryKind::SshPubKey) {
-        return (KillChainLayer::SshHoneypot, KillChainStage::CredentialHarvest);
-    }
-    if has(&["lateral_movement", "ssh", "shell_command"]) {
-        return (KillChainLayer::SshHoneypot, KillChainStage::LateralMovement);
-    }
-    if has(&["response_dlp:"]) {
-        return (KillChainLayer::ZeroRuleWaf, KillChainStage::CredentialHarvest);
-    }
-    if has(&["zero_rule_waf:", "waf_detection:", "waf_alert:", "exploit_trap:"]) {
-        return (KillChainLayer::ZeroRuleWaf, KillChainStage::Exploitation);
-    }
-    let stage = match ev.canary_kind {
-        Some(CanaryKind::AwsAccessKey | CanaryKind::BearerToken | CanaryKind::ApiKey | CanaryKind::SshPubKey) => KillChainStage::CredentialHarvest,
-        _ => KillChainStage::Recon,
-    };
-    (KillChainLayer::HttpCanary, stage)
-}
-
 /// Correlates audit events into deterministic [`CoordinatedCampaign`] clusters linked by
 /// shared canonical IP or shared cryptographic `canary_id` (cross-IP stolen canary replay).
+/// Ban copies received from peers and bans typed by an operator are left out.
 pub fn correlate_audit_records(records: &[AuditRecord]) -> Vec<CoordinatedCampaign> {
     if records.is_empty() {
         return Vec::new();
@@ -123,7 +89,7 @@ pub fn correlate_audit_records(records: &[AuditRecord]) -> Vec<CoordinatedCampai
     let mut ip_first: HashMap<IpAddr, usize> = HashMap::new();
     let mut canary_hits: HashMap<CanaryId, (KillChainLayer, bool, Vec<usize>)> = HashMap::new();
 
-    for (idx, ev) in records.iter().enumerate() {
+    for (idx, ev) in records.iter().enumerate().filter(|(_, ev)| is_detection(ev)) {
         if let Some(ip) = ev.actor.ip().map(canonical_ip) {
             if let Some(&prev) = ip_first.get(&ip) { dsu.union(prev, idx); } else { ip_first.insert(ip, idx); }
         }
@@ -149,7 +115,9 @@ pub fn correlate_audit_records(records: &[AuditRecord]) -> Vec<CoordinatedCampai
     }
 
     let mut components: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for idx in 0..records.len() { components.entry(dsu.find(idx)).or_default().push(idx); }
+    for (idx, _) in records.iter().enumerate().filter(|(_, ev)| is_detection(ev)) {
+        components.entry(dsu.find(idx)).or_default().push(idx);
+    }
     let mut campaigns: Vec<CoordinatedCampaign> = components
         .into_values()
         .filter_map(|indices| build_campaign(records, &classified, &indices))

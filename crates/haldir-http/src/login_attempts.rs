@@ -1,6 +1,8 @@
+use std::cell::Cell;
+
 use haldir_core::{
-    HaldirConfig, LoginPathClass, WafFinding, WafFindingKind, WafMode, classify_login_submission,
-    ipv6_prefix_cidr_for_ip,
+    HaldirConfig, LoginPathClass, WafFinding, WafFindingKind, WafMode, canonicalize_cidr,
+    classify_login_submission, ipv6_prefix_cidr_for_ip,
 };
 use ipnet::IpNet;
 
@@ -14,10 +16,15 @@ const LOGIN_FINGERPRINT: &str = "login:attempt_limit_exceeded";
 ///
 /// Only the request is known here, never whether the login succeeded, so every submission counts.
 /// On `waf.login_observe_paths` the excess is reported in `detect` mode and the request goes on.
+/// `counted` keeps a request that is inspected twice from counting twice.
 pub(crate) fn check_login_submission(
     state: &HttpState, policy: &HaldirConfig, ctx: &RequestContext, method: &str, path: &str,
+    counted: &Cell<Option<LoginPathClass>>,
 ) -> Option<WafFinding> {
     let class = classify_login_submission(&policy.waf, method, path)?;
+    if counted.replace(Some(class)) == Some(class) {
+        return None;
+    }
     let client = ipv6_prefix_cidr_for_ip(ctx.client_ip, policy.enforce.ipv6_prefix_ban_len)
         .map_or(ctx.client_ip, |c| c.network());
     let attempts = state
@@ -57,6 +64,8 @@ fn report_observed(state: &HttpState, policy: &HaldirConfig, ctx: &RequestContex
 /// Gives `network` its sign-in allowance back when an operator lifts a ban. Otherwise the first
 /// sign-in after it would still be over the limit and restore the ban at once.
 pub(crate) fn forget_login_attempts(state: &HttpState, network: IpNet) {
+    // Clients are counted under their plain IPv4 address; the operator may write `::ffff:a.b.c.d/n`.
+    let network = canonicalize_cidr(network);
     let prefix_len = state.policy().enforce.ipv6_prefix_ban_len;
     let counted_as = ipv6_prefix_cidr_for_ip(network.network(), prefix_len)
         .filter(|prefix| prefix.contains(&network))

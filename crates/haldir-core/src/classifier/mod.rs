@@ -22,8 +22,9 @@ mod probe_handlers;
 pub use helpers::{drop_action_for_ip, ipv6_prefix_cidr_for_ip, tarpit_action_for_actor};
 pub use offense::{OffenseEscalation, OffenseLedger, OffenseRecord};
 pub use peer::{
-    PEER_SYNC_VERSION, PeerSyncEnvelope, canonicalize_peer_action, derive_peer_node_id,
-    is_peer_sync_action_permitted, is_private_or_mesh_peer_ip,
+    PEER_SYNC_VERSION, PeerSyncEnvelope, bound_peer_ban_lifetime, canonicalize_cidr,
+    canonicalize_peer_action, derive_peer_node_id, is_peer_sync_action_permitted,
+    is_private_or_mesh_peer_ip,
 };
 pub use peer_mesh::{
     MAX_PEER_AUDIT_EVENTS, MAX_PEER_SNAPSHOT_BANS, PEER_AUDIT_PATH, PEER_HEALTH_PATH,
@@ -35,7 +36,7 @@ pub use peer_mesh::{
 use cadence::record_arrival;
 use canary_handlers::handle_canary_trip;
 use helpers::{active_epoch_response, build_audit, decision_label, default_non_blocked_response, is_actor_allowlisted};
-use kernel_handlers::handle_kernel_canary_trip;
+use kernel_handlers::{handle_kernel_canary_trip, handle_kernel_policy_report};
 use probe_handlers::{handle_decoy_probe, handle_honeypot_check_probe, handle_shell_command};
 
 /// Deterministic monotonic timestamp in milliseconds provided by the caller or simulator.
@@ -149,6 +150,12 @@ pub enum Observation {
         remote_ip: Option<IpAddr>,
         rule: String,
     },
+    /// A kernel policy that only detects has matched, maybe on a legitimate process: recorded,
+    /// never enforced.
+    KernelPolicyReported {
+        workload: ActorKey,
+        rule: String,
+    },
     HoneypotCheckProbe,
     ShellCommand {
         has_typos: bool,
@@ -243,6 +250,11 @@ pub fn evaluate(
         Observation::KernelCanaryTripped { workload, remote_ip, rule } => {
             handle_kernel_canary_trip(
                 &mut state, workload, remote_ip, rule, now, policy, allowlisted, was_active_epoch, &mut effects,
+            );
+        }
+        Observation::KernelPolicyReported { workload, rule } => {
+            handle_kernel_policy_report(
+                &state, &workload, &rule, now, policy, allowlisted, was_active_epoch, &mut effects,
             );
         }
         Observation::DecoyProbe => {

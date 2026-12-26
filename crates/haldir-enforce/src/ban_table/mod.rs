@@ -10,20 +10,22 @@ use ipnet::IpNet;
 use crate::{EnforceError, Enforcer};
 
 mod apply;
+mod in_force;
 mod nat;
 mod offenses;
 mod ops;
+mod outcome;
 mod types;
+mod unban;
 
-pub use ops::ActiveBanInfo;
-pub(crate) use ops::{canonicalize_net, is_allowlisted};
+pub use {ops::ActiveBanInfo, outcome::ApplyOutcome, unban::RemainingBans};
+pub(crate) use ops::{canonicalize_net, is_allowlisted, is_prefix_exempt};
 use apply::apply_to_snapshot;
-use ops::{prune_expired, reserve_batch_maps};
+use ops::{crossed_prune_interval, prune_expired, reserve_batch_maps};
 use types::{BanSnapshot, RuleEntry, WorkloadKey, WorkloadKeyRef, WorkloadLookup};
 
 /// Default hard cap on tracked rules per table (`ip_rules`, `session_rules`, `workload_rules`).
 pub const DEFAULT_MAX_BAN_ENTRIES: usize = 65_536;
-const PRUNE_INTERVAL: u64 = 256;
 
 /// Fast-path enforcement verdict returned by [`BanTable::check`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,16 +182,21 @@ impl BanTable {
 
     /// Atomically applies `cmd` under a single-writer lock while keeping [`BanTable::check`]
     /// 100% lock-free via `ArcSwap::load()`, pruning periodically or on table capacity pressure.
-    pub fn apply(&self, cmd: &EnforcementCommand, now_ms: u64) {
-        self.apply_batch(std::slice::from_ref(cmd), now_ms);
+    /// The returned [`ApplyOutcome`] tells a caller that also saves the command whether to.
+    pub fn apply(&self, cmd: &EnforcementCommand, now_ms: u64) -> ApplyOutcome {
+        self.apply_all(std::slice::from_ref(cmd), now_ms)
     }
 
     /// Atomically applies every command in `cmds` under a single write lock, cloning each mutated
     /// inner map at most once across the entire batch and publishing a single `ArcSwap` snapshot.
     pub fn apply_batch(&self, cmds: &[EnforcementCommand], now_ms: u64) {
-        if cmds.is_empty() {
-            return;
-        }
+        self.apply_all(cmds, now_ms);
+    }
+
+    /// Applies `cmds` and returns the outcome of the last one.
+    fn apply_all(&self, cmds: &[EnforcementCommand], now_ms: u64) -> ApplyOutcome {
+        let mut outcome = ApplyOutcome::Unchanged;
+        if cmds.is_empty() { return outcome; }
         let mut applies = self.write_mu.lock().unwrap_or_else(PoisonError::into_inner);
         let prev = *applies;
         let count = u64::try_from(cmds.len()).unwrap_or(u64::MAX);
@@ -205,11 +212,14 @@ impl BanTable {
             reserve_batch_maps(&mut next, cmds, now_ms, self.max_entries);
         }
         for cmd in cmds {
-            changed |= apply_to_snapshot(&mut next, cmd, now_ms, self.max_entries);
+            let applied = apply_to_snapshot(&mut next, cmd, now_ms, self.max_entries);
+            changed |= applied;
+            outcome = ApplyOutcome::of(applied, &next, cmd);
         }
         if changed {
             self.state.store(Arc::new(next));
         }
+        outcome
     }
 
     /// Atomically replaces `allowlist_cidrs` (canonicalizing IPv4-mapped IPv6 CIDRs) while
@@ -253,10 +263,8 @@ impl Enforcer for LocalBanEnforcer {
             Ok(())
         })
     }
-}
 
-const fn crossed_prune_interval(prev: u64, count: u64) -> bool {
-    count >= PRUNE_INTERVAL - (prev % PRUNE_INTERVAL)
+    fn repeats_on_retry(&self) -> bool { true }
 }
 
 fn active_verdict(entry: Option<&RuleEntry>, now_ms: u64) -> Option<BanVerdict> {

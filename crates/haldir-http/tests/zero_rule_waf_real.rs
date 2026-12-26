@@ -609,15 +609,15 @@ async fn forward_auth_check_waf_tarpit_block_and_adaptive_rate_limit() {
     assert_eq!(sqli_check.headers().get("x-haldir-decision").expect("decision"), "tarpit");
     assert_eq!(sqli_check.headers().get("x-haldir-action").expect("action"), "tarpit");
 
-    // 2. Tarpit mode: HTTP/1.0 with modern Chrome UA triggers protocol anomaly.
+    // 2. The HTTP version is the proxy's (nginx may use 1.0 for its subrequest), never the browser's.
     let raw_http10 = "GET /_haldir/check HTTP/1.0\r\n\
                       Host: localhost\r\n\
                       X-Forwarded-For: 198.51.100.62\r\n\
                       X-Forwarded-Uri: /index.html\r\n\
                       User-Agent: Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36\r\n\r\n";
     let http10_resp = send_raw_http(check_addr, raw_http10).await;
-    assert!(http10_resp.starts_with("HTTP/1.0 403") || http10_resp.starts_with("HTTP/1.1 403"));
-    assert!(http10_resp.to_ascii_lowercase().contains("x-haldir-decision: tarpit"));
+    assert!(http10_resp.starts_with("HTTP/1.0 200") || http10_resp.starts_with("HTTP/1.1 200"));
+    assert!(http10_resp.to_ascii_lowercase().contains("x-haldir-decision: allow"));
 
     // 3. AdaptiveRateGuard burst (rate_limit_rpm = 3): first 3 pass, 4th triggers tarpit.
     for n in 1..=3 {

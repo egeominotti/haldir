@@ -667,6 +667,55 @@ async fn test_tarpit_sink_adaptive_gating_bulkhead_shed_and_sighup_reload() {
     let _ = up_tx.send(true);
 }
 
+/// With no tier-2 endpoint a deep session stays on tier 1 instead of losing the LLM half way.
+#[tokio::test]
+async fn test_deep_http_session_stays_on_tier1_when_tier2_is_not_configured() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let llm_app = Router::new().route(
+        "/v1/chat/completions",
+        post({
+            let calls = Arc::clone(&calls);
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let content = json!({ "body": "<html><body><p>tier1-page</p></body></html>" }).to_string();
+                async move { axum::Json(json!({ "choices": [{ "message": { "content": content } }] })) }
+            }
+        }),
+    );
+    let (llm_addr, llm_stop) = spawn_upstream(llm_app).await;
+
+    let mut policy = base_policy(DeploymentMode::Standalone, Vec::new(), TarpitSinkMode::Off);
+    policy.llm.enabled = true;
+    policy.llm.tier1_endpoint = Some(format!("http://{llm_addr}"));
+    policy.llm.tier1_model = Some("tier1".to_owned());
+    let llm = OpenAiCompatLlm::new(LlmBackendConfig {
+        tier1: Some(TierEndpointConfig::new(format!("http://{llm_addr}"), "tier1")),
+        ..LlmBackendConfig::default()
+    })
+    .expect("llm client");
+    let (deps, ban_table) = test_deps(Vec::new(), Some(Arc::new(llm)));
+    tarpit_ip(&ban_table, Ipv4Addr::new(203, 0, 113, 90));
+    let (addr, _reload, tx) = spawn_haldir(HttpServerConfig::new(policy), deps, Duration::ZERO).await;
+
+    let client = reqwest::Client::new();
+    for page in 1..=10 {
+        let body = client
+            .get(format!("http://{addr}/internal/page-{page}"))
+            .header("x-forwarded-for", "203.0.113.90")
+            .send()
+            .await
+            .expect("tarpit page")
+            .text()
+            .await
+            .expect("tarpit body");
+        assert!(body.contains("tier1-page"), "page {page} did not come from the LLM: {body}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 10);
+
+    let _ = tx.send(true);
+    let _ = llm_stop.send(true);
+}
+
 #[tokio::test]
 async fn test_mcp_cyclic_reverification_when_tarpit_sink_enabled() {
     let policy = base_policy(DeploymentMode::Standalone, Vec::new(), TarpitSinkMode::Stealth);
@@ -1072,4 +1121,48 @@ async fn test_tarpitted_actor_nonexistent_readme_slug_gets_sink_not_synthesized_
     assert!(!html.contains("Definitely Not A Plugin Xyz") && !html.contains("=== "));
 
     let _ = tx.send(true);
+}
+
+#[tokio::test]
+async fn test_tarpit_sink_accepts_solved_proof_sent_as_json_number() {
+    let policy = base_policy(DeploymentMode::Standalone, Vec::new(), TarpitSinkMode::Stealth);
+    let (deps, ban_table) = test_deps(Vec::new(), None);
+    let (addr, _reload, tx) = spawn_haldir(HttpServerConfig::new(policy), deps, Duration::ZERO).await;
+    let client = reqwest::Client::new();
+    let post_json = |xff: String, body: Value| {
+        let req = client
+            .post(format!("http://{addr}/"))
+            .header("x-forwarded-for", xff)
+            .header(ACCEPT, "application/json")
+            .header(USER_AGENT, "PentestAgent/1.0")
+            .json(&body);
+        async move { req.send().await.expect("sink POST").json::<Value>().await.expect("sink json") }
+    };
+
+    let mut outcomes = Vec::new();
+    for last in 60..76u8 {
+        let attacker = Ipv4Addr::new(203, 0, 113, last);
+        tarpit_ip(&ban_table, attacker);
+        let mut page = post_json(attacker.to_string(), json!({})).await;
+        for _ in 0..6 {
+            if page["status"] == "verification_required" {
+                break;
+            }
+            page = post_json(attacker.to_string(), json!({"sync_token": page["sync_token"]})).await;
+        }
+        let family = if page.get("quorum_matrix").is_some() { "quorum_matrix" } else { "policy_mdp" };
+        let proof: u64 = solve_overthink_json(&page).parse().expect("proofs are integers");
+        let answer =
+            post_json(attacker.to_string(), json!({"sync_token": page["sync_token"], "proof_code": proof})).await;
+        outcomes.push((family, answer["status"].as_str().unwrap_or_default().to_owned()));
+    }
+    let _ = tx.send(true);
+
+    for family in ["quorum_matrix", "policy_mdp"] {
+        assert!(outcomes.iter().any(|(f, _)| *f == family), "no actor got {family}: {outcomes:?}");
+    }
+    assert!(
+        outcomes.iter().all(|(_, status)| status == "replica_confirmation_required"),
+        "a correct numeric proof must open stage 3: {outcomes:?}"
+    );
 }

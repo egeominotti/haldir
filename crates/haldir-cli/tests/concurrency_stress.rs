@@ -615,6 +615,27 @@ fn backup_path(base: &Path, index: usize) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Landlock rules cannot be added later, and Tetragon creates its log directory (on a tmpfs) when
+/// it starts, maybe after Haldir: the plan has to cover a directory that is not there yet.
+#[test]
+fn sandbox_plan_covers_a_tetragon_log_directory_created_later() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = fs::canonicalize(dir.path()).expect("canonical");
+    let log_dir = root.join("cilium").join("tetragon");
+    let mut cfg = HaldirConfig::default();
+    cfg.tetragon.json_log_path = Some(log_dir.join("tetragon.log").to_string_lossy().into_owned());
+    assert!(!build_sandbox_plan(&cfg, None).ro_paths.contains(&root), "Tetragon is not enabled");
+    cfg.tetragon.enabled = true;
+    let plan = build_sandbox_plan(&cfg, None);
+    assert!(plan.ro_paths.contains(&root), "missing {} in {:?}", root.display(), plan.ro_paths);
+    assert!(!plan.rw_paths.contains(&root), "{:?}", plan.rw_paths);
+
+    // Once the directory exists, nothing beyond it is readable.
+    fs::create_dir_all(&log_dir).expect("mkdir");
+    let plan = build_sandbox_plan(&cfg, None);
+    assert!(plan.ro_paths.contains(&log_dir) && !plan.ro_paths.contains(&root), "{:?}", plan.ro_paths);
+}
+
 #[test]
 fn sandbox_plan_never_exposes_root_filesystem() {
     let mut cfg = HaldirConfig::default();
@@ -630,6 +651,12 @@ fn sandbox_plan_never_exposes_root_filesystem() {
     cfg.enforce.ebpf_program_path = Some("/haldir-xdp.o".to_owned());
     cfg.http.tls_cert_path = Some("/cert.pem".to_owned());
     cfg.http.tls_key_path = Some("/key.pem".to_owned());
+
+    // The nearest directory that exists is `/` for this one.
+    let mut missing_dir = cfg.clone();
+    missing_dir.tetragon.json_log_path = Some("/haldir-no-such-dir/tetragon/t.log".to_owned());
+    let plan = build_sandbox_plan(&missing_dir, None);
+    assert!(!plan.ro_paths.contains(&PathBuf::from("/")), "{:?}", plan.ro_paths);
 
     let plan = build_sandbox_plan(&cfg, Some(Path::new("/haldir.toml")));
     for (label, list) in [("ro_paths", &plan.ro_paths), ("rw_paths", &plan.rw_paths)] {
@@ -803,14 +830,23 @@ async fn reload_config_live_reloads_policy_across_subsystems_and_flags_structura
 
     let mut structural_cfg = live_cfg;
     structural_cfg.decoy_services.max_connections = 32;
-    let summary = runtime
-        .reload_config(structural_cfg, make_secrets())
-        .await
-        .expect("structural reload config");
+    // The second reload of the same file still runs with the listener limits of the start.
+    for attempt in 1..=2 {
+        let summary = runtime
+            .reload_config(structural_cfg.clone(), make_secrets())
+            .await
+            .expect("structural reload config");
+        assert!(
+            summary.restart_required.contains(&"decoy_services"),
+            "missing decoy_services structural warning in reload {attempt}: {:?}",
+            summary.restart_required
+        );
+    }
+    let reverted = runtime.reload_config(cfg, make_secrets()).await.expect("reload original config");
     assert!(
-        summary.restart_required.contains(&"decoy_services"),
-        "missing decoy_services structural warning in {:?}",
-        summary.restart_required
+        reverted.restart_required.is_empty(),
+        "the process runs exactly this configuration: {:?}",
+        reverted.restart_required
     );
 
     runtime.shutdown().await.expect("clean shutdown");

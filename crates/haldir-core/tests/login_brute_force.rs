@@ -134,6 +134,8 @@ fn login_endpoints_are_recognised_by_shape_and_ordinary_paths_are_not() {
         "/index.php/customer/account/loginPost", "/wp-login.php", "/blog/wp-login.php",
         // Same script on a PHP server, written to slip past an exact match.
         "//wp-login.php", "/x/../wp-login.php", "/%77p-login.php", "/wp-login.php/x.css",
+        // The same with PATH_INFO that is no valid path text by itself.
+        "/%77p-login.php/%25", "/%77p-login.php/%ff", "/%77p-login.php/%zz",
     ] {
         assert_eq!(class(&cfg, path), Some(ENFORCED), "{path}");
         assert_eq!(classify_login_submission(&cfg, "GET", path), None, "GET {path}");
@@ -143,6 +145,27 @@ fn login_endpoints_are_recognised_by_shape_and_ordinary_paths_are_not() {
         "/oauth/token", "/api/token/refresh", "/webhooks/payment", "/wp-admin/admin-ajax.php",
         "/wp-comments-post.php", "/my-account", "",
     ] {
+        assert_eq!(class(&cfg, path), None, "{path}");
+    }
+}
+
+#[test]
+fn a_path_that_cannot_be_normalised_is_still_compared_decoded() {
+    let cfg = WafConfig {
+        login_extra_paths: vec!["/members/enter.php".to_owned()],
+        ..WafConfig::default()
+    };
+    let long = format!("/%77p-login.php/{}", "a".repeat(5000));
+    // Longer than `normalize_path_cow` accepts, with dot segments a server resolves.
+    let long_dots = format!("/members/{}enter.php", "x/../".repeat(1000));
+    let long_tail = format!("/login/{}", "x/../".repeat(1000));
+    for path in [
+        "/members/%65nter.php/%25", "/x/../members/enter.php/%25", "//members/enter.php/%ff",
+        &long, &long_dots, &long_tail,
+    ] {
+        assert_eq!(class(&cfg, path), Some(ENFORCED), "{path}");
+    }
+    for path in ["/cart/%25", "/%ff", "/members/%65nter/%25", "/%"] {
         assert_eq!(class(&cfg, path), None, "{path}");
     }
 }

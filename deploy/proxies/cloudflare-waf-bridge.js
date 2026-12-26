@@ -11,6 +11,12 @@
  *   - `HALDIR_ADMIN_URL` MUST be HTTPS over a private or authenticated tunnel
  *     (e.g., Cloudflare Tunnel `cloudflared` + Access/mTLS, or Tailscale/WireGuard
  *     HTTPS proxy). Plain `http://` is rejected for non-loopback hosts.
+ *   - The tunnel or proxy in front of the admin listener MUST send `Host: 127.0.0.1:9090`.
+ *     Haldir answers any other host name with 421 (DNS-rebinding guard), and this Worker then
+ *     reports `502` with `"upstream_status": 421`. cloudflared: set
+ *     `originRequest: { httpHostHeader: "127.0.0.1:9090" }` on the ingress rule. Caddy: use
+ *     `header_up Host {upstream_hostport}`. nginx: `proxy_set_header Host 127.0.0.1:9090;`.
+ *     Tailscale: put one of these local proxies between `tailscale serve` and Haldir.
  *   - NEVER commit or hardcode secret literals in `wrangler.toml` or source code.
  *
  * Provision secrets via Wrangler:
@@ -35,6 +41,10 @@
  * with `#[serde(deny_unknown_fields)]`):
  *   { "source": "cloudflare", "rule_id": "...", "category": "...",
  *     "client_ip": "...", "action": "tarpit"|"drop", "uri": "..."|null }
+ *
+ * An event without a client address (a test message, an aggregate notification) is answered with
+ * 202 `{"status":"ignored"}` and never relayed: `cf-connecting-ip` names the webhook's sender, not
+ * an attacker.
  */
 
 const WAF_INGEST_PATH = "/_haldir/ingest/waf-alert";
@@ -91,7 +101,12 @@ export default {
       return jsonResponse(400, { error: "JSON body must be an object" });
     }
 
-    const alertPayload = buildWafAlertPayload(rawEvent, request, env);
+    const src = isPlainObject(rawEvent.data) ? rawEvent.data : rawEvent;
+    if (!hasClientIpField(src) && !hasClientIpField(rawEvent)) {
+      return jsonResponse(202, { status: "ignored", reason: "no client_ip" });
+    }
+
+    const alertPayload = buildWafAlertPayload(rawEvent, env);
     if (!alertPayload) {
       return jsonResponse(400, { error: "missing or invalid client_ip" });
     }
@@ -283,7 +298,13 @@ async function readBoundedText(request, maxBytes) {
   }
 }
 
-function buildWafAlertPayload(rawEvent, request, env) {
+function hasClientIpField(event) {
+  return [event.client_ip, event.ip, event.ClientIP, event.clientIP].some(
+    (value) => value !== undefined && value !== null && value !== "",
+  );
+}
+
+function buildWafAlertPayload(rawEvent, env) {
   const src = isPlainObject(rawEvent.data) ? rawEvent.data : rawEvent;
 
   const clientIp = normalizeClientIp(
@@ -296,7 +317,6 @@ function buildWafAlertPayload(rawEvent, request, env) {
       rawEvent.ip,
       rawEvent.ClientIP,
       rawEvent.clientIP,
-      request.headers.get("cf-connecting-ip"),
     ),
   );
   if (!clientIp) {

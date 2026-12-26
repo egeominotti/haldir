@@ -7,11 +7,14 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::post;
 use haldir_core::{ActorKey, EnforcementAction, EnforcementCommand, FirewallBackend};
-use haldir_ebpf_common::{ACTION_DROP, ACTION_PASS_TO_TARPIT};
+use haldir_ebpf_common::{
+    ACTION_DROP, ACTION_PASS_TO_TARPIT, BlockEntry, XdpVerdict, evaluate_xdp_lookup,
+};
+use haldir_enforce::xdp::{expired_xdp_keys, plan_xdp_update_in_force};
 use haldir_enforce::{
     AlertFormat, AlertSinkEnforcer, BanTable, BanVerdict, CloudflareListEnforcer,
     CrowdSecLapiEnforcer, Enforcer, FirewallCommandEnforcer, XdpMapKey, XdpMapWrite,
-    plan_xdp_update,
+    plan_xdp_update, render_nft_bootstrap,
 };
 use ipnet::IpNet;
 use tokio::net::TcpListener;
@@ -138,6 +141,114 @@ fn plan_xdp_update_supports_ipv4_ipv6_cidr_and_mapped_mirror() {
         XdpMapWrite { key: XdpMapKey::CidrV6 { prefix_len: 64, .. }, entry }
             if entry.action == ACTION_DROP
     ));
+}
+
+/// nftables and pf drop a whole prefix, with the allowlisted address in it.
+#[test]
+fn a_prefix_around_an_allowlisted_address_never_reaches_the_os_firewall() {
+    let allowlist: Vec<IpNet> =
+        ["2001:db8:1::5/128", "192.0.2.10/32"].iter().map(|net| net.parse().expect("cidr")).collect();
+    for backend in [FirewallBackend::Nftables, FirewallBackend::Pf] {
+        let fw = FirewallCommandEnforcer::new(backend, allowlist.clone(), true);
+        let args = |cidr: &str| {
+            let action = EnforcementAction::DropCidr { cidr: cidr.parse().expect("cidr"), ttl_secs: 60 };
+            fw.build_args(&EnforcementCommand::new(action, None, 1, 1_000, 60))
+        };
+        assert_eq!(args("2001:db8:1::/64"), None, "{backend:?}");
+        assert_eq!(args("192.0.2.0/24"), None, "{backend:?}");
+        assert_eq!(args("::ffff:192.0.2.0/120"), None, "{backend:?}");
+        assert!(args("2001:db8:2::/64").is_some() && args("192.0.3.0/24").is_some(), "{backend:?}");
+    }
+}
+
+/// A `DropIp` that comes late, retried because of another driver, must not cut off an address that
+/// was sent to the tarpit in the meantime.
+#[test]
+fn a_late_command_writes_the_newest_decision_to_xdp() {
+    let ip = IpAddr::from([203, 0, 113, 9]);
+    let net: IpNet = "2001:db8:7::/64".parse().expect("cidr");
+    let session = ActorKey::Session { ip, fingerprint: [7; 16] };
+    let cmd = |action, created_at_ms, ttl| EnforcementCommand::new(action, None, 1, created_at_ms, ttl);
+    let drop_ip = |created_at_ms, ttl_secs| cmd(EnforcementAction::DropIp { ip, ttl_secs }, created_at_ms, ttl_secs);
+    let drop_net = cmd(EnforcementAction::DropCidr { cidr: net, ttl_secs: 600 }, 1_000, 600);
+    // What the worker hands to a driver for `cmd` at `now_ms`, and what it writes, with the seconds.
+    let write = |bans: &BanTable, cmd: &EnforcementCommand, now_ms: u64| {
+        let sent = EnforcementCommand { created_at_ms: now_ms, ..cmd.clone() };
+        plan_xdp_update_in_force(&sent, bans, &[], 5_000_000_000)
+            .map(|update| (update.primary.entry.action, (update.primary.entry.expires_ns - 5_000_000_000) / 1_000_000_000))
+    };
+
+    for actor in [ActorKey::Ip(ip), session] {
+        let bans = BanTable::new(Vec::new());
+        let (old, tarpit) = (drop_ip(1_000, 600), cmd(EnforcementAction::TarpitIp { actor, ttl_secs: 900 }, 2_000, 900));
+        for cmd in [&old, &tarpit] {
+            bans.apply(cmd, cmd.created_at_ms);
+        }
+        assert_eq!(write(&bans, &old, 12_000), Some((ACTION_PASS_TO_TARPIT, 890)), "{:?}", tarpit.action);
+        // A ban decided after that one drops again.
+        let newer = drop_ip(3_000, 600);
+        bans.apply(&newer, 3_000);
+        assert_eq!(write(&bans, &tarpit, 12_000).map(|w| w.0), Some(ACTION_DROP), "{:?}", tarpit.action);
+    }
+
+    // The same for a prefix; and a shorter ban does not cut a longer one short.
+    let bans = BanTable::new(Vec::new());
+    let tarpit_net = cmd(EnforcementAction::TarpitCidr { cidr: net, ttl_secs: 60 }, 2_000, 60);
+    for cmd in [&drop_net, &tarpit_net, &drop_ip(1_000, 3_600), &drop_ip(2_000, 60)] {
+        bans.apply(cmd, cmd.created_at_ms);
+    }
+    assert_eq!(write(&bans, &drop_net, 3_000), Some((ACTION_PASS_TO_TARPIT, 598)));
+    assert_eq!(write(&bans, &drop_ip(2_000, 60), 2_000), Some((ACTION_DROP, 3_599)));
+
+    // Lifted or over: nothing comes back.
+    assert!(bans.unban_ip_at(ip, 4_000) > 0);
+    assert_eq!(write(&bans, &drop_ip(1_000, 3_600), 5_000), None);
+    assert_eq!(write(&bans, &drop_net, 700_000), None);
+}
+
+/// The XDP program takes `now >= expires` as over, also for an entry that says 0.
+#[test]
+fn only_entries_that_xdp_no_longer_applies_are_purged() {
+    let now_ns = 5_000;
+    let entry = |expires_ns| BlockEntry::new(ACTION_DROP, expires_ns);
+    let entries = [("over", entry(4_999)), ("ends now", entry(5_000)), ("active", entry(5_001)), ("zero", entry(0)), ("no end", entry(u64::MAX))];
+    for (_, entry) in entries {
+        let expired = !expired_xdp_keys([((), entry)], now_ns).is_empty();
+        assert_eq!(expired, evaluate_xdp_lookup(false, Some(entry), now_ns) == XdpVerdict::Pass, "{entry:?}");
+    }
+    assert_eq!(expired_xdp_keys(entries, now_ns), ["over", "ends now", "zero"]);
+}
+
+#[test]
+fn the_nft_bootstrap_creates_everything_and_touches_nothing_else() {
+    let allowlist: Vec<IpNet> =
+        ["10.1.0.0/16", "10.0.0.0/8", "127.0.0.1/8", "::1/128"].iter().map(|net| net.parse().expect("cidr")).collect();
+    let rules = render_nft_bootstrap(&allowlist);
+    let count = |needle: &str| rules.matches(needle).count();
+    for (set, kind, flags) in [
+        ("blocked_v4", "ipv4_addr", "timeout"),
+        ("blocked_v6", "ipv6_addr", "timeout"),
+        ("blocked_net_v4", "ipv4_addr", "interval, timeout"),
+        ("blocked_net_v6", "ipv6_addr", "interval, timeout"),
+    ] {
+        assert_eq!(count(&format!("add set inet haldir {set} {{ type {kind}; flags {flags}; }}")), 1, "{rules}");
+        let field = if kind == "ipv4_addr" { "ip saddr" } else { "ip6 saddr" };
+        assert_eq!(count(&format!("add rule inet haldir haldir_input {field} @{set} drop")), 1, "{rules}");
+    }
+    assert_eq!((count("add table inet haldir\n"), count("add chain "), count("add rule ")), (1, 1, 7));
+    // A ban of 127.0.0.1 must not cut the services of the host off from each other.
+    // An address that is allowlisted after it was banned is still in its set. One set of networks
+    // must not overlap, or `nft` refuses all of it.
+    let first_drop = rules.find(" drop\n");
+    for accepted in ["iifname \"lo\"", "ip saddr { 10.0.0.0/8, 127.0.0.0/8 }", "ip6 saddr { ::1/128 }"] {
+        let rule = rules.find(&format!("add rule inet haldir haldir_input {accepted} accept\n"));
+        assert!(rule.is_some() && rule < first_drop, "{accepted}: {rules}");
+    }
+    assert_eq!(render_nft_bootstrap(&[]).matches(" accept\n").count(), 1, "no rule for an empty list");
+    // Rules are added again on every start: the old ones go first, and nothing but them.
+    assert_eq!((count("flush chain inet haldir haldir_input\n"), count("flush "), count("delete ")), (1, 1, 0));
+    assert!(rules.find("flush chain") < rules.find("add rule"));
+    assert!(rules.lines().all(|line| line.contains(" inet haldir")), "{rules}");
 }
 
 #[tokio::test]

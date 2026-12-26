@@ -120,6 +120,12 @@ pub(crate) fn validate_upstream_base_path(
     resolved_url_path: &str,
 ) -> Result<(), Response> {
     if base_path.is_empty() {
+        // URL parsing makes a slash of a backslash and resolves `..`, even in a path that could not be
+        // normalised for inspection: the upstream would get another path than the inspected one.
+        let resolved_dots = raw_path.split('/').count() != resolved_url_path.split('/').count();
+        if raw_path.contains('\\') || (resolved_dots && normalize_path_cow(raw_path).is_err()) {
+            return Err(bad_request_close_response("invalid path"));
+        }
         return Ok(());
     }
     if !path_and_query.starts_with('/') {
@@ -167,6 +173,17 @@ fn contains_backslash_hint(raw_path: &str) -> bool {
 fn contains_dot_escape_hint(raw_path: &str) -> bool {
     let lower = raw_path.to_ascii_lowercase();
     lower.contains("..") || lower.contains("%2e") || lower.contains("%252e")
+}
+
+/// Whether a server drops segments of `raw_path` and so serves another path than the one written:
+/// `.` and `..`, also encoded or with `;params`, and runs of slashes. A single `//` may be a URL.
+pub(crate) fn has_dropped_segments(raw_path: &str) -> bool {
+    let mut path = raw_path.to_ascii_lowercase();
+    for (encoded, decoded) in [("%25", "%"), ("%25", "%"), ("%2e", "."), ("%2f", "/"), ("%5c", "/"), ("\\", "/")] {
+        path = path.replace(encoded, decoded);
+    }
+    let mut names = path.split('/').map(|segment| segment.split_once(';').map_or((segment, false), |(n, _)| (n, true)));
+    path.contains("///") || names.any(|(name, has_params)| matches!(name, "." | "..") || (has_params && name.is_empty()))
 }
 
 /// Reads an HTTP request body with streaming size and total timeout bounds.

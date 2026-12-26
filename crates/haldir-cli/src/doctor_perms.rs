@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use haldir_core::HaldirConfig;
 
 use crate::doctor_cmd::DoctorCheck;
-use crate::ops_cmd::resolve_sqlite_path_for_config;
+use crate::ops_cmd::{resolve_sqlite_path_for_config, sqlite_path_beside_config};
 
 /// Non-root POSIX service identity resolved from systemd unit / `/etc/passwd` / `/etc/group`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +104,12 @@ pub(crate) fn check_key_and_db_permissions(
     cfg_path: &Path, cfg: &HaldirConfig, checks: &mut Vec<DoctorCheck>, healthy: &mut bool,
 ) {
     let db_path = resolve_sqlite_path_for_config(cfg_path, cfg);
+    if let Some(beside) = sqlite_path_beside_config(cfg_path, cfg) {
+        checks.push(DoctorCheck { name: "db_path", status: "warn", detail: format!(
+            "storage.sqlite_path (`{}`) is relative: this means `{}`, but a daemon that already has a database in its working directory keeps using that one; set an absolute path",
+            cfg.storage.sqlite_path, beside.display()
+        ) });
+    }
     let data_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
     let mut targets = vec![
         data_dir.join("haldir-node.key"),

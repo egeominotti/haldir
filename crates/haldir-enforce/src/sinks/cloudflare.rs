@@ -1,27 +1,37 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use haldir_core::{EnforcementAction, EnforcementCommand, canonical_ip};
 use ipnet::IpNet;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use reqwest::header::{CONTENT_TYPE, HeaderValue};
 
-use crate::ban_table::{canonicalize_net, is_allowlisted};
-use crate::sinks::{
-    build_sink_http_client, effective_ttl_secs, read_redacted_error_preview, sanitize_secret,
-    validate_http_url,
-};
-use crate::{EnforceError, Enforcer, encode_hex_lower};
+use crate::ban_table::{canonicalize_net, is_allowlisted, is_prefix_exempt};
+use crate::sinks::{build_sink_http_client, effective_ttl_secs, validate_http_url};
+use crate::{EnforceError, Enforcer, EntryKeeper, encode_hex_lower};
+
+#[path = "cloudflare_release.rs"]
+mod release;
 
 /// Default Cloudflare REST API v4 base URL.
 pub const DEFAULT_CLOUDFLARE_API_BASE_URL: &str = "https://api.cloudflare.com/client/v4";
 
-/// Pushes confirmed `DropIp` addresses into a Cloudflare WAF custom IP list.
+/// How the comment of every item begins that Haldir adds. No other item is ever removed.
+const ITEM_MARK: &str = "haldir:";
+
+/// Pushes confirmed `DropIp` addresses into a Cloudflare WAF custom IP list, and removes them when
+/// the ban ends or is lifted.
 pub struct CloudflareListEnforcer {
     client: reqwest::Client,
+    lists_url: String,
     items_url: String,
+    /// The last change of the list that may not be finished yet.
+    operation: Mutex<Option<String>>,
+    /// Requests since the last pause, see [`EntryKeeper::pause`].
+    requests: AtomicU64,
     account_id: String,
     list_id: String,
     api_token: String,
@@ -68,12 +78,16 @@ impl CloudflareListEnforcer {
         let raw_base = base_url.unwrap_or(DEFAULT_CLOUDFLARE_API_BASE_URL);
         let parsed = validate_http_url(raw_base, "cloudflare_api_base_url")?;
         let base = parsed.as_str().trim_end_matches('/');
-        let items_url = format!("{base}/accounts/{account_id}/rules/lists/{list_id}/items");
+        let lists_url = format!("{base}/accounts/{account_id}/rules/lists");
+        let items_url = format!("{lists_url}/{list_id}/items");
         let client = build_sink_http_client("cloudflare")?;
 
         Ok(Self {
             client,
+            lists_url,
             items_url,
+            operation: Mutex::new(None),
+            requests: AtomicU64::new(0),
             account_id,
             list_id,
             api_token,
@@ -89,58 +103,46 @@ impl CloudflareListEnforcer {
         self
     }
 
-    async fn send_command(&self, cmd: &EnforcementCommand) -> Result<(), EnforceError> {
-        let (target_str, action_ttl) = match &cmd.action {
+    /// What `cmd` puts on the list, and for how many seconds.
+    fn target(&self, cmd: &EnforcementCommand) -> Option<(String, u64)> {
+        let (target, action_ttl) = match &cmd.action {
             EnforcementAction::DropIp { ip, ttl_secs } => {
                 let canon = canonical_ip(*ip);
                 if is_allowlisted(&self.allowlist.load(), canon) {
-                    return Ok(());
+                    return None;
                 }
                 (canon.to_string(), *ttl_secs)
             }
             EnforcementAction::DropCidr { cidr, ttl_secs } => {
                 let canon = canonicalize_net(*cidr).trunc();
-                if self.allowlist.load().iter().any(|a| a.contains(&canon)) {
-                    return Ok(());
+                if is_prefix_exempt(&self.allowlist.load(), canon, self.name()) {
+                    return None;
                 }
                 (canon.to_string(), *ttl_secs)
             }
-            _ => return Ok(()),
+            _ => return None,
         };
-
         let ttl = effective_ttl_secs(cmd.ttl_secs, Some(action_ttl));
-        if ttl == 0 {
+        (ttl > 0).then_some((target, ttl))
+    }
+
+    async fn send_command(&self, cmd: &EnforcementCommand) -> Result<(), EnforceError> {
+        let Some((target, ttl)) = self.target(cmd) else {
             return Ok(());
-        }
+        };
+        let until = (cmd.created_at_ms / 1_000).saturating_add(ttl);
         let key_prefix = encode_hex_lower(&cmd.idempotency_key[..8]);
         let payload = serde_json::json!([{
-            "ip": target_str,
-            "comment": format!("haldir:{key_prefix} ttl={ttl}s"),
+            "ip": target,
+            "comment": format!("{ITEM_MARK}{key_prefix} ttl={ttl}s until={until}"),
         }]);
         let body = serde_json::to_vec(&payload)?;
 
-        let resp = self
-            .client
-            .post(&self.items_url)
-            .header(AUTHORIZATION, self.auth_header.clone())
-            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .body(body)
-            .send()
-            .await
-            .map_err(|err| {
-                EnforceError::Transport(sanitize_secret(&err.to_string(), &self.api_token))
-            })?;
-
-        let status = resp.status();
-        if status.is_success() {
-            return Ok(());
-        }
-
-        let preview = read_redacted_error_preview(resp, &self.api_token).await;
-        Err(EnforceError::WebhookStatus {
-            status: status.as_u16(),
-            body_preview: preview,
-        })
+        let request = self.client.post(&self.items_url);
+        let request = request.header(CONTENT_TYPE, HeaderValue::from_static("application/json")).body(body);
+        let accepted = self.send(request).await?;
+        self.remember_operation(accepted).await;
+        Ok(())
     }
 }
 
@@ -154,6 +156,10 @@ impl Enforcer for CloudflareListEnforcer {
         cmd: &'a EnforcementCommand,
     ) -> Pin<Box<dyn Future<Output = Result<(), EnforceError>> + Send + 'a>> {
         Box::pin(self.send_command(cmd))
+    }
+
+    fn entries(&self) -> Option<&dyn EntryKeeper> {
+        Some(self)
     }
 
     fn replace_allowlist(&self, allowlist: &[IpNet]) {

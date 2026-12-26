@@ -11,6 +11,7 @@ pub mod fuzz_api;
 mod mysql;
 mod persist;
 mod postgres;
+mod postgres_extended;
 mod redis;
 mod server;
 

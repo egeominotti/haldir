@@ -112,6 +112,19 @@ async fn an_unban_that_removed_nothing_does_not_claim_success() {
 }
 
 #[tokio::test]
+async fn an_address_still_covered_by_a_network_ban_is_not_reported_as_unbanned() {
+    let addr = serve(Router::new().route(
+        "/_haldir/admin/unban",
+        post(|| async {
+            r#"{"memory_removed":1,"storage_removed":0,"still_covered_by":["198.51.100.0/24"],"bans_inside":0}"#
+        }),
+    ))
+    .await;
+    let res = execute_live_unban(&target_cfg(addr), None, ATTACKER.parse().expect("target")).await;
+    assert!(res.as_ref().is_err_and(|why| why.contains("198.51.100.0/24")), "claimed success: {res:?}");
+}
+
+#[tokio::test]
 async fn cidr_bans_are_unbanned_by_prefix() {
     let seen = Arc::new(Mutex::new(String::new()));
     let sink = Arc::clone(&seen);

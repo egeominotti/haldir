@@ -14,13 +14,16 @@ use tracing::warn;
 
 use super::linux_loader::load_and_attach_xdp_many;
 use super::linux_maps::{
-    monotonic_clock_ns, open_hash_map, open_lpm_trie, open_per_cpu_array,
-    purge_allowlisted_blocklist_entries, purge_allowlisted_cidr_blocklist, read_xdp_stats_map,
-    reconcile_allowlist_maps,
+    insert_cidr, monotonic_clock_ns, open_hash_map, open_lpm_trie, open_per_cpu_array,
+    purge_allowlisted_blocklist_entries, purge_allowlisted_cidr_blocklist, purge_expired_cidrs,
+    read_xdp_stats_map, reconcile_allowlist_maps,
 };
-use super::{XdpMapKey, plan_xdp_update};
-use crate::ban_table::{canonicalize_net, is_allowlisted};
-use crate::{EnforceError, Enforcer};
+use super::{XdpMapKey, plan_xdp_update, plan_xdp_update_in_force};
+use crate::ban_table::{BanTable, canonicalize_net, is_allowlisted};
+use crate::{EnforceError, Enforcer, EntryKeeper};
+
+#[path = "linux_release.rs"]
+mod release;
 
 /// Linux XDP enforcement driver syncing pinned BPF maps under `/sys/fs/bpf/haldir`.
 ///
@@ -36,6 +39,7 @@ pub struct EbpfXdpEnforcer {
     allowlist_v4: Mutex<LpmTrie<MapData, [u8; 4], u8>>,
     allowlist_v6: Mutex<LpmTrie<MapData, Ipv6Key, u8>>,
     allowlist: Arc<ArcSwap<Vec<IpNet>>>,
+    bans: Option<Arc<BanTable>>,
     clock_ns: Arc<dyn Fn() -> Result<u64, EnforceError> + Send + Sync>,
 }
 
@@ -115,6 +119,9 @@ impl EbpfXdpEnforcer {
         purge_allowlisted_blocklist_entries(&mut blocklist_v4, &mut blocklist_v6, &normalized)?;
         if let (Some(cv4), Some(cv6)) = (cidr_v4.as_mut(), cidr_v6.as_mut()) {
             purge_allowlisted_cidr_blocklist(cv4, cv6, &normalized)?;
+            let now_ns = clock_ns()?;
+            purge_expired_cidrs(cv4, "BLOCKLIST_CIDR_V4", now_ns)?;
+            purge_expired_cidrs(cv6, "BLOCKLIST_CIDR_V6", now_ns)?;
         }
 
         Ok(Self {
@@ -127,8 +134,25 @@ impl EbpfXdpEnforcer {
             allowlist_v4: Mutex::new(allowlist_v4),
             allowlist_v6: Mutex::new(allowlist_v6),
             allowlist: Arc::new(ArcSwap::from_pointee(normalized)),
+            bans: None,
             clock_ns,
         })
+    }
+
+    /// Writes what `bans` holds for the target of a command instead of the command itself.
+    pub fn with_ban_table(mut self, bans: Arc<BanTable>) -> Self {
+        self.bans = Some(bans);
+        self
+    }
+
+    fn purge_expired_prefixes(&self) -> Result<(), EnforceError> {
+        let now_ns = (self.clock_ns)()?;
+        let mut cv4 = self.cidr_v4.lock().map_err(|_| EnforceError::Ebpf("BLOCKLIST_CIDR_V4 mutex poisoned".to_owned()))?;
+        if let Some(trie) = cv4.as_mut() { purge_expired_cidrs(trie, "BLOCKLIST_CIDR_V4", now_ns)?; }
+        drop(cv4);
+        let mut cv6 = self.cidr_v6.lock().map_err(|_| EnforceError::Ebpf("BLOCKLIST_CIDR_V6 mutex poisoned".to_owned()))?;
+        if let Some(trie) = cv6.as_mut() { purge_expired_cidrs(trie, "BLOCKLIST_CIDR_V6", now_ns)?; }
+        Ok(())
     }
 
     /// Reads and aggregates per-CPU XDP packet counters from `XDP_STATS` when available.
@@ -174,7 +198,11 @@ impl Enforcer for EbpfXdpEnforcer {
         Box::pin(async move {
             let now_ns = (self.clock_ns)()?;
             let initial_allowlist = self.allowlist.load();
-            let Some(update) = plan_xdp_update(cmd, &initial_allowlist, now_ns) else {
+            let planned = match &self.bans {
+                Some(bans) => plan_xdp_update_in_force(cmd, bans, &initial_allowlist, now_ns),
+                None => plan_xdp_update(cmd, &initial_allowlist, now_ns),
+            };
+            let Some(update) = planned else {
                 return Ok(());
             };
 
@@ -207,9 +235,7 @@ impl Enforcer for EbpfXdpEnforcer {
                                 continue;
                             }
                             if let Some(map) = guard.as_mut() {
-                                let entry = CidrBlockEntry::from_block_entry(write.entry);
-                                map.insert(&LpmKey::new(prefix_len, octets), &entry, 0)
-                                    .map_err(|err| EnforceError::Ebpf(format!("BLOCKLIST_CIDR_V4 insert: {err}")))?;
+                                insert_cidr(map, "BLOCKLIST_CIDR_V4", &LpmKey::new(prefix_len, octets), write.entry, now_ns)?;
                             }
                         }
                         XdpMapKey::CidrV6 { prefix_len, key } => {
@@ -219,9 +245,7 @@ impl Enforcer for EbpfXdpEnforcer {
                                 if allowlist.load().iter().any(|a| a.contains(&canon)) { continue; }
                             }
                             if let Some(map) = guard.as_mut() {
-                                let entry = CidrBlockEntry::from_block_entry(write.entry);
-                                map.insert(&LpmKey::new(prefix_len, key), &entry, 0)
-                                    .map_err(|err| EnforceError::Ebpf(format!("BLOCKLIST_CIDR_V6 insert: {err}")))?;
+                                insert_cidr(map, "BLOCKLIST_CIDR_V6", &LpmKey::new(prefix_len, key), write.entry, now_ns)?;
                             }
                         }
                     }
@@ -236,6 +260,20 @@ impl Enforcer for EbpfXdpEnforcer {
     fn replace_allowlist(&self, allowlist: &[IpNet]) {
         if let Err(err) = EbpfXdpEnforcer::replace_allowlist(self, allowlist.to_vec()) {
             warn!(error = %err, "failed to reconcile XDP kernel allowlist maps on hot-reload");
+        }
+    }
+
+    fn anchors_ttl_at_delivery(&self) -> bool {
+        true
+    }
+
+    fn entries(&self) -> Option<&dyn EntryKeeper> {
+        Some(self)
+    }
+
+    fn purge_expired(&self) {
+        if let Err(err) = self.purge_expired_prefixes() {
+            warn!(error = %err, "failed to remove expired prefixes from the XDP blocklist");
         }
     }
 

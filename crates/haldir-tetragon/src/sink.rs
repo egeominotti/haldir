@@ -100,11 +100,12 @@ impl CorePipelineSink {
     }
 
     async fn handle_event(&self, event: MappedTetragonEvent) -> Result<(), TetragonError> {
-        let Observation::KernelCanaryTripped { workload, remote_ip, rule } = &event.observation
-        else {
-            return Err(TetragonError::UnsupportedObservation);
+        let (workload, remote_ip, rule, report_only) = match &event.observation {
+            Observation::KernelCanaryTripped { workload, remote_ip, rule } => (workload, *remote_ip, rule, false),
+            Observation::KernelPolicyReported { workload, rule } => (workload, None, rule, true),
+            _ => return Err(TetragonError::UnsupportedObservation),
         };
-        let key = group_key(rule, workload, *remote_ip, &event.forensics);
+        let key = group_key(rule, workload, remote_ip, report_only, &event.forensics);
         let target = remote_ip.map_or_else(|| workload.clone(), ActorKey::Ip);
         let now_ms = (self.clock)();
         let policy = self.policy.load_full();

@@ -1,5 +1,6 @@
+use std::borrow::Cow;
+
 const MAX_TAG_SCAN_BYTES: usize = 512;
-const MAX_SUBST_SCAN_BYTES: usize = 256;
 
 const DOM_EVENTS: &[&[u8]] = &[
     b"onload", b"onerror", b"onclick", b"ondblclick", b"onmousedown", b"onmouseup",
@@ -15,12 +16,15 @@ const DOM_EVENTS: &[&[u8]] = &[
     b"onloadeddata", b"onloadedmetadata", b"oninvalid", b"onmessage", b"onpageshow",
 ];
 
-const SUBST_CMDS: &[&[u8]] = &[
-    b"sh", b"bash", b"dash", b"zsh", b"ash", b"ksh", b"cmd.exe", b"powershell",
-    b"powershell.exe", b"pwsh", b"curl", b"wget", b"nc", b"ncat", b"netcat", b"python",
-    b"python3", b"perl", b"php", b"ruby", b"awk", b"whoami", b"id", b"uname", b"cat",
-    b"head", b"tail", b"ls", b"env", b"printenv", b"base64", b"chmod", b"chown", b"rm",
-    b"find", b"grep", b"sed", b"xargs", b"sleep", b"ping", b"nslookup", b"dig", b"socat",
+/// Attributes whose value a browser follows as a URL.
+const URL_ATTRS: &[&[u8]] = &[
+    b"href", b"xlink:href", b"src", b"action", b"formaction", b"data", b"to", b"values",
+];
+
+/// Named character references for the characters of a scheme and of a call.
+const CHAR_REFS: &[(&[u8], u8)] = &[
+    (b"colon;", b':'), (b"Tab;", b'\t'), (b"NewLine;", b'\n'), (b"lpar;", b'('), (b"grave;", b'`'),
+    (b"DiacriticalGrave;", b'`'), (b"equals;", b'='), (b"lsqb;", b'['), (b"lbrack;", b'['),
 ];
 
 /// Pure Sans-IO structural HTML/JS XSS detector (zero regex, 0% FP on prose/math/JSON).
@@ -32,6 +36,8 @@ pub(super) fn detect_syntactic_xss(input: &[u8]) -> Option<&'static str> {
 }
 
 fn scan_html_tags(input: &[u8]) -> Option<&'static str> {
+    // Reading only tags outside the last one read to their real end keeps the scan linear.
+    let mut read_to = 0usize;
     let mut i = 0usize;
     while i < input.len() {
         if input.get(i) != Some(&b'<') { i += 1; continue; }
@@ -39,7 +45,7 @@ fn scan_html_tags(input: &[u8]) -> Option<&'static str> {
         let is_closing = input.get(j) == Some(&b'/');
         if is_closing { j += 1; }
         let start = j;
-        while input.get(j).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'-') { j += 1; }
+        while input.get(j).is_some_and(|c| !c.is_ascii_whitespace() && !matches!(c, b'/' | b'>' | b'<')) { j += 1; }
         let tag = input.get(start..j).unwrap_or(&[]);
         let delim = input.get(j).copied();
         if tag.is_empty()
@@ -52,9 +58,10 @@ fn scan_html_tags(input: &[u8]) -> Option<&'static str> {
         if eq_ci(tag, b"script") { return Some("xss:script_tag"); }
         if !is_closing && eq_ci(tag, b"iframe") { return Some("xss:iframe_tag"); }
         if !is_closing && delim != Some(b'>') {
-            let end = (j + MAX_TAG_SCAN_BYTES).min(input.len());
-            if let Some(fp) = scan_tag_attributes(input.get(j..end).unwrap_or(&[])) {
-                return Some(fp);
+            let end = if j >= read_to { input.len() } else { (j + MAX_TAG_SCAN_BYTES).min(input.len()) };
+            match scan_tag_attributes(input.get(j..end).unwrap_or(&[])) {
+                Err(fp) => return Some(fp),
+                Ok(len) => read_to = read_to.max(j + len),
             }
         }
         i = j;
@@ -62,30 +69,31 @@ fn scan_html_tags(input: &[u8]) -> Option<&'static str> {
     None
 }
 
-fn scan_tag_attributes(slice: &[u8]) -> Option<&'static str> {
+/// Reads attributes the way a browser does: only the closing quote ends a quoted value, and an
+/// `=` where a name is expected starts the name. Returns the length of the attributes, or the
+/// fingerprint of the first dangerous one.
+fn scan_tag_attributes(slice: &[u8]) -> Result<usize, &'static str> {
     let mut i = 0usize;
     while let Some(&b) = slice.get(i) {
         if b == b'>' { break; }
-        if b.is_ascii_whitespace() || matches!(b, b'/' | b'\'' | b'"' | 0x0c) { i += 1; continue; }
+        if b.is_ascii_whitespace() || b == b'/' { i += 1; continue; }
         let start = i;
-        while slice.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(*c, b'-' | b'_' | b':')) {
-            i += 1;
-        }
-        let attr = slice.get(start..i).unwrap_or(&[]);
+        i += 1;
+        while slice.get(i).is_some_and(|c| !c.is_ascii_whitespace() && !matches!(c, b'/' | b'>' | b'=')) { i += 1; }
+        // A quote in a name can close a value of the page around this input: `<b "onerror=…`.
+        let name = slice.get(start..i).unwrap_or(&[]);
+        let attr = name.rsplit(|c| matches!(c, b'\'' | b'"')).next().unwrap_or(name);
         while slice.get(i).is_some_and(u8::is_ascii_whitespace) { i += 1; }
-        if slice.get(i) != Some(&b'=') {
-            if i == start { i += 1; }
-            continue;
-        }
+        if slice.get(i) != Some(&b'=') { continue; }
         if DOM_EVENTS.iter().any(|&ev| eq_ci(attr, ev)) {
-            return Some("xss:event_handler");
+            return Err("xss:event_handler");
         }
         i += 1;
         while slice.get(i).is_some_and(u8::is_ascii_whitespace) { i += 1; }
         let (val_start, val_end) = if let Some(&q) = slice.get(i).filter(|&&c| c == b'\'' || c == b'"') {
             i += 1;
             let s = i;
-            while slice.get(i).is_some_and(|&c| c != q && c != b'>') { i += 1; }
+            while slice.get(i).is_some_and(|&c| c != q) { i += 1; }
             let e = i;
             if slice.get(i) == Some(&q) { i += 1; }
             (s, e)
@@ -94,14 +102,64 @@ fn scan_tag_attributes(slice: &[u8]) -> Option<&'static str> {
             while slice.get(i).is_some_and(|&c| !c.is_ascii_whitespace() && c != b'>') { i += 1; }
             (s, i)
         };
-        if scan_uri_schemes(slice.get(val_start..val_end).unwrap_or(&[])).is_some() {
-            return Some("xss:uri_scheme");
+        let value = decode_char_refs(slice.get(val_start..val_end).unwrap_or(&[]));
+        if is_unlisted_handler(attr, &value) {
+            return Err("xss:event_handler");
+        }
+        if (URL_ATTRS.iter().any(|&a| eq_ci(attr, a)) && starts_with_script_scheme(&value))
+            || scan_uri_schemes(&value).is_some()
+        {
+            return Err("xss:uri_scheme");
         }
     }
-    None
+    Ok(i)
+}
+
+/// An `on…` name outside `DOM_EVENTS` may be plain data (`<device online="true">`), so its value
+/// has to contain what a handler needs to call or assign something.
+fn is_unlisted_handler(attr: &[u8], value: &[u8]) -> bool {
+    attr.len() >= 5
+        && attr.get(..2).is_some_and(|p| eq_ci(p, b"on"))
+        && attr.iter().all(u8::is_ascii_alphabetic)
+        && value.iter().any(|c| matches!(c, b'(' | b'`' | b'=' | b'['))
+}
+
+fn starts_with_script_scheme(value: &[u8]) -> bool {
+    let start = value.iter().position(|&c| c > b' ').unwrap_or(0);
+    [b"javascript:".as_slice(), b"vbscript:"]
+        .iter()
+        .any(|s| match_scheme_ignoring_ctrl(value, start, s).is_some())
+}
+
+/// Decodes the character references that can hide a scheme or a call in an attribute value.
+fn decode_char_refs(value: &[u8]) -> Cow<'_, [u8]> {
+    if !value.contains(&b'&') { return Cow::Borrowed(value); }
+    let mut out = Vec::with_capacity(value.len());
+    let mut rest = value;
+    while let Some((&b, tail)) = rest.split_first() {
+        let (byte, next) = if b == b'&' { char_ref(tail).unwrap_or((b, tail)) } else { (b, tail) };
+        out.push(byte);
+        rest = next;
+    }
+    Cow::Owned(out)
+}
+
+/// Parses the reference after `&` and returns its byte and the remaining input.
+fn char_ref(s: &[u8]) -> Option<(u8, &[u8])> {
+    if let Some(number) = s.strip_prefix(b"#") {
+        let (digits, radix) = match number { [b'x' | b'X', hex @ ..] => (hex, 16), _ => (number, 10) };
+        let len = digits.iter().take_while(|c| char::from(**c).is_digit(radix)).count();
+        let (digits, rest) = digits.split_at_checked(len).filter(|_| len > 0)?;
+        let code = digits.iter().filter_map(|c| char::from(*c).to_digit(radix))
+            .fold(0u32, |acc, d| acc.saturating_mul(radix).saturating_add(d));
+        return Some((u8::try_from(code).ok()?, rest.strip_prefix(b";").unwrap_or(rest)));
+    }
+    CHAR_REFS.iter().find_map(|&(name, byte)| Some((byte, s.strip_prefix(name)?)))
 }
 
 fn scan_uri_schemes(input: &[u8]) -> Option<&'static str> {
+    // End of the text already searched for code, and whether code was found there.
+    let mut searched: Option<(usize, bool)> = None;
     for i in 0..input.len() {
         let Some(&b) = input.get(i) else { break };
         if !matches!(b.to_ascii_lowercase(), b'j' | b'v' | b'd')
@@ -112,10 +170,15 @@ fn scan_uri_schemes(input: &[u8]) -> Option<&'static str> {
         if let Some(after) = match_scheme_ignoring_ctrl(input, i, b"javascript:")
             .or_else(|| match_scheme_ignoring_ctrl(input, i, b"vbscript:"))
         {
-            let rest = input.get(after..).unwrap_or(&[]);
-            if rest.first().is_some_and(|c| !c.is_ascii_whitespace())
-                || rest.iter().any(|&c| matches!(c, b'(' | b'=' | b'/' | b'.' | b';'))
-            {
+            if input.get(after).is_some_and(|c| !c.is_ascii_whitespace()) {
+                return Some("xss:uri_scheme");
+            }
+            // `JavaScript: The Good Parts (2008)` is a title, `javascript: alert(1)` is code.
+            let (end, code) = searched.filter(|s| s.0 > after).unwrap_or_else(|| find_glued_code(input, after));
+            searched = Some((end, code));
+            let quote = i.checked_sub(1).and_then(|p| input.get(p)).filter(|c| matches!(c, b'\'' | b'"'));
+            let closed = quote.is_some_and(|q| input.get(after..end).is_some_and(|t| t.contains(q)));
+            if code && !closed {
                 return Some("xss:uri_scheme");
             }
         }
@@ -124,6 +187,41 @@ fn scan_uri_schemes(input: &[u8]) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// Looks for the first call, index or assignment that touches a name (`alert(`, `a=`) and stops
+/// where text would: at the end of a sentence or line, or at a tag. Returns the position and
+/// whether it is code. Text puts a space before `(`; `&page=2` is the next parameter of a URL.
+fn find_glued_code(input: &[u8], from: usize) -> (usize, bool) {
+    let is_name = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$');
+    let (mut name_start, mut in_backticks, mut in_comment) = (from, false, false);
+    let mut last = b' ';
+    for i in from..input.len() {
+        let Some(&c) = input.get(i) else { break };
+        let prev = i.checked_sub(1).and_then(|p| input.get(p).copied()).unwrap_or(b' ');
+        if is_name(c) {
+            if !is_name(prev) { name_start = i; }
+            last = c;
+            continue;
+        }
+        let next = input.get(i + 1).copied().unwrap_or(b' ');
+        let glued = is_name(prev) || matches!(prev, b')' | b']');
+        let parameter = name_start > 0 && matches!(input.get(name_start - 1), Some(b'&' | b'?'));
+        in_backticks ^= c == b'`';
+        in_comment |= c == b'/' && matches!(next, b'/' | b'*');
+        match c {
+            b'(' | b'[' if glued => return (i, true),
+            b'`' if glued && in_backticks => return (i, true),
+            b'=' if glued && !parameter => return (i, true),
+            // `window. alert(1)` and `0;<newline>alert(1)` go on.
+            b'.' if glued && next.is_ascii_whitespace() && !input.get(i + 2).is_some_and(u8::is_ascii_lowercase) => return (i, false),
+            b'\n' if name_start > from && !in_comment && last != b';' => return (i, false),
+            b'<' if next.is_ascii_alphabetic() || next == b'/' => return (i, false),
+            _ => {}
+        }
+        if !c.is_ascii_whitespace() { last = c; }
+    }
+    (input.len(), false)
 }
 
 fn match_scheme_ignoring_ctrl(input: &[u8], mut i: usize, needle: &[u8]) -> Option<usize> {
@@ -156,122 +254,12 @@ fn scan_js_sink_breakout(input: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// Pure Sans-IO structural shell command injection detector (zero regex, 0% FP on prose/JSON).
-pub(super) fn detect_syntactic_shell(input: &[u8]) -> Option<&'static str> {
-    if input.len() < 4 { return None; }
-    if find_ci_subslice(input, b"${ifs}").is_some()
-        || find_ci_subslice(input, b"$ifs").is_some_and(|p| !input.get(p + 4).is_some_and(u8::is_ascii_alphanumeric))
-    {
-        return Some("shell:ifs_obfuscation");
-    }
-    if scan_delimited_subst(input, b"$(", b')') { return Some("shell:cmd_subst"); }
-    if scan_delimited_subst(input, b"`", b'`') { return Some("shell:backtick_subst"); }
-    if scan_chained_commands(input) { return Some("shell:chained_cmd"); }
-    None
-}
-
-fn scan_delimited_subst(input: &[u8], open: &[u8], close: u8) -> bool {
-    let mut i = 0usize;
-    while i + open.len() < input.len() {
-        if input.get(i..i + open.len()) == Some(open)
-            && !(open == b"$(" && input.get(i + 2) == Some(&b'('))
-        {
-            let start = i + open.len();
-            let end = (start + MAX_SUBST_SCAN_BYTES).min(input.len());
-            if let Some(rel) = input.get(start..end).and_then(|s| s.iter().position(|&b| b == close)) {
-                let inner = trim_hws(input.get(start..start + rel).unwrap_or(&[]));
-                let tok_len = inner
-                    .iter()
-                    .position(|&b| b.is_ascii_whitespace() || matches!(b, b'$' | b';' | b'|' | b'&' | b'>' | b'<'))
-                    .unwrap_or(inner.len());
-                let tok = inner.get(..tok_len).unwrap_or(&[]);
-                if is_exec_path(tok) || SUBST_CMDS.iter().any(|&cmd| eq_ci(tok, cmd)) {
-                    return true;
-                }
-                i = start + rel + 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-fn scan_chained_commands(input: &[u8]) -> bool {
-    let mut i = 0usize;
-    while i < input.len() {
-        let sep_len = match (input.get(i).copied(), input.get(i + 1).copied()) {
-            (Some(b'&'), Some(b'&')) | (Some(b'|'), Some(b'|')) => 2,
-            (Some(b';' | b'|' | b'\n'), _) => 1,
-            _ => 0,
-        };
-        if sep_len == 0 { i += 1; continue; }
-        let rest = trim_hws(input.get(i + sep_len..).unwrap_or(&[]));
-        let tok_len = rest
-            .iter()
-            .position(|&b| b.is_ascii_whitespace() || matches!(b, b';' | b'|' | b'&' | b'\n' | b'\r' | b'>' | b'<' | b'$' | b'`' | b'(' | b')' | b'=' | b':'))
-            .unwrap_or(rest.len());
-        let tok = rest.get(..tok_len).unwrap_or(&[]);
-        if matches_chained_primitive(tok, rest.get(tok_len..).unwrap_or(&[])) {
-            return true;
-        }
-        i += sep_len;
-    }
-    false
-}
-
-fn matches_chained_primitive(tok: &[u8], after: &[u8]) -> bool {
-    if tok.is_empty() || matches!(after.first(), Some(b'=' | b':')) {
-        return false;
-    }
-    if is_exec_path(tok)
-        || [b"cmd.exe".as_slice(), b"powershell", b"powershell.exe", b"pwsh", b"whoami", b"uname", b"ncat", b"netcat"]
-            .iter()
-            .any(|p| eq_ci(tok, p))
-    {
-        return true;
-    }
-    let arg = trim_hws(after);
-    if eq_ci(tok, b"sh") || eq_ci(tok, b"bash") {
-        return arg.is_empty() || matches!(arg.first(), Some(b'-' | b';' | b'|' | b'&' | b'<' | b'>' | b'\n' | b'\r'));
-    }
-    if eq_ci(tok, b"id") {
-        return (after.is_empty() || matches!(after.first(), Some(b' ' | b'\t' | b';' | b'|' | b'&' | b'\n' | b'\r')))
-            && (arg.is_empty() || matches!(arg.first(), Some(b'-' | b';' | b'|' | b'&' | b'>' | b'#' | b'\n' | b'\r')));
-    }
-    if eq_ci(tok, b"cat") {
-        return after.first().is_some_and(u8::is_ascii_whitespace)
-            && (arg.starts_with(b"/etc/") || arg.starts_with(b"/proc/") || arg.starts_with(b"/var/") || arg.starts_with(b"../"));
-    }
-    if tok == b"nc" {
-        return after.first().is_some_and(u8::is_ascii_whitespace)
-            && arg.first().is_some_and(|c| *c == b'-' || c.is_ascii_digit());
-    }
-    if [b"curl".as_slice(), b"wget", b"python", b"python3", b"perl", b"php"].iter().any(|p| eq_ci(tok, p)) {
-        return after.first().is_some_and(u8::is_ascii_whitespace)
-            && !arg.is_empty()
-            && !matches!(arg.first(), Some(b';' | b'|' | b'&'));
-    }
-    false
-}
-
-fn is_exec_path(tok: &[u8]) -> bool {
-    [b"/bin/".as_slice(), b"/sbin/", b"/usr/bin/", b"/usr/sbin/"]
-        .iter()
-        .any(|p| tok.get(..p.len()).is_some_and(|h| eq_ci(h, p)))
-}
-
-fn trim_hws(mut s: &[u8]) -> &[u8] {
-    while matches!(s.first(), Some(b' ' | b'\t')) { s = s.get(1..).unwrap_or(&[]); }
-    s
-}
-
-fn find_ci_subslice(haystack: &[u8], lower_needle: &[u8]) -> Option<usize> {
+pub(super) fn find_ci_subslice(haystack: &[u8], lower_needle: &[u8]) -> Option<usize> {
     if lower_needle.is_empty() || haystack.len() < lower_needle.len() { return None; }
     (0..=haystack.len() - lower_needle.len())
         .find(|&i| haystack.get(i..i + lower_needle.len()).is_some_and(|w| eq_ci(w, lower_needle)))
 }
 
-fn eq_ci(a: &[u8], lower_lit: &[u8]) -> bool {
+pub(super) fn eq_ci(a: &[u8], lower_lit: &[u8]) -> bool {
     a.len() == lower_lit.len() && a.iter().zip(lower_lit).all(|(x, y)| x.to_ascii_lowercase() == *y)
 }

@@ -316,6 +316,28 @@ fn test_os_and_passive_lateral_movement_builtins_and_detector() {
         ("cat /srv/app/README.md", None),
         ("grep ssh /var/log/auth.log", None),
         ("echo mysql status ok", None),
+        // Quoted separators do not start a command...
+        ("grep -E \"ssh|nc\" /var/log/auth.log", None),
+        ("grep 'foo|scp' x", None),
+        ("echo \"a; sudo b\"", None),
+        ("echo a\\; sudo b", None),
+        ("grep 'a|b' x | ssh prod-db-01", Some("ssh_pivot")),
+        // ...unless a shell or wrapper runs the quoted text, or the quotes never close.
+        ("sh -c 'cd /tmp; ssh prod-db-01'", Some("ssh_pivot")),
+        ("/bin/bash -c \"id && sudo -l\"", Some("sudo_enum")),
+        ("sudo sh -c 'nc 10.240.0.12 1'", Some("sudo_enum")),
+        ("env sh -c 'id;nc 10.240.0.12 1'", Some("net_pivot")),
+        ("echo \"$(cd /tmp; ssh prod-db-01)\"", Some("ssh_pivot")),
+        ("echo 'cd /tmp; ssh prod-db-01' | bash", Some("ssh_pivot")),
+        ("echo 'id; nc 10.240.0.12 1' | tee /tmp/x | /bin/sh -s", Some("net_pivot")),
+        ("LC_ALL=C exec bash -c 'id; ssh prod-db-01'", Some("ssh_pivot")),
+        ("find /tmp -exec sh -c 'cd /; ssh prod-db-01' {} +", Some("ssh_pivot")),
+        ("su root -c 'id; nc 10.240.0.12 1'", Some("net_pivot")),
+        ("sh -c 'id; nc 10.240.0.12 1; ssh prod-db-01'", Some("net_pivot")),
+        ("env | grep -E \"ssh|nc\"", None),
+        ("grep 'foo|scp' x; bash run.sh", None),
+        ("grep 'foo|scp' x || bash run.sh", None),
+        ("echo \"x; ssh prod-db-01", Some("ssh_pivot")),
     ] {
         assert_eq!(
             detect_lateral_movement_command(cmd),
@@ -548,4 +570,101 @@ fn test_correlator_classification_multi_layer_and_cross_ip_canary_replay() {
     assert_eq!(asym_campaigns.len(), 1);
     assert_eq!(asym_campaigns[0].severity, "high");
     assert_eq!(asym_campaigns[0].actor_ips, vec!["203.0.113.55".to_owned()]);
+}
+
+const PEER_TAG: &str = "[peer:0011223344556677] ";
+
+#[test]
+fn copies_of_a_ban_and_operator_bans_are_not_a_second_layer() {
+    let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
+    let waf = make_audit(1_000, ip, None, None, "tarpit", "zero_rule_waf:syntactic_sqli:sqli:boolean_tautology:query");
+    let bookkeeping = [
+        ("peer_synced", "peer_sync:0011223344556677:drop_ip"),
+        ("peer_synced", "[peer:0011223344556677] peer_sync:0011223344556677:drop_ip"),
+        ("peer_anti_entropy", "peer_anti_entropy:0011223344556677:tarpit_ip"),
+        ("peer_anti_entropy", "[peer:0011223344556677] peer_anti_entropy:0011223344556677:tarpit_ip"),
+        ("deny_blocked", "operator_ban_cidr:198.51.100.9/32"),
+        ("deny_blocked", "[peer:0011223344556677] operator_ban_cidr:198.51.100.9/32"),
+    ];
+    for (decision, reason) in bookkeeping {
+        let copy = make_audit(2_000, ip, None, None, decision, reason);
+        assert_eq!(correlate_audit_records(&[waf.clone(), copy.clone()]), Vec::new(), "{reason}");
+        assert_eq!(correlate_audit_records(&[copy.clone(), waf.clone()]), Vec::new(), "{reason}");
+        assert_eq!(correlate_audit_records(&[copy]), Vec::new(), "{reason}");
+    }
+
+    // A real two-layer attacker is still reported, without the copies.
+    let mut real = vec![waf, make_audit(1_500, ip, None, None, "serve_decoy", "internal_api:/internal/config")];
+    let expected = correlate_audit_records(&real);
+    real.extend(bookkeeping.map(|(decision, reason)| make_audit(9_000, ip, None, None, decision, reason)));
+    let campaigns = correlate_audit_records(&real);
+    assert_eq!(campaigns, expected);
+    assert_eq!(campaigns.len(), 1);
+    assert_eq!(campaigns[0].event_count, 2);
+    assert_eq!(campaigns[0].layers, vec![KillChainLayer::ZeroRuleWaf, KillChainLayer::InternalApiDecoy]);
+}
+
+#[test]
+fn a_client_cannot_hide_its_event_by_naming_an_operator_ban_in_the_path() {
+    let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
+    let campaigns = correlate_audit_records(&[
+        make_audit(1_000, ip, None, None, "tarpit", "waf_alert:coraza:lfi:930130:/operator_ban_cidr:x"),
+        make_audit(2_000, ip, None, None, "decoy_service", "decoy_service:redis:ping"),
+    ]);
+    assert_eq!(campaigns.len(), 1);
+    assert_eq!(campaigns[0].event_count, 2);
+}
+
+#[test]
+fn text_chosen_by_the_client_does_not_select_the_layer() {
+    let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
+    let waf = (KillChainLayer::ZeroRuleWaf, KillChainStage::Exploitation);
+    let decoy = (KillChainLayer::DecoyService, KillChainStage::CredentialHarvest);
+    let mut wrong = Vec::new();
+    for (reason, expected) in [
+        ("waf_alert:coraza:lfi:930130:/.ssh/id_rsa", waf),
+        ("waf_alert:coraza:lfi:930130:/proc/sys/kernel/hostname", waf),
+        ("waf_alert:coraza:lfi:930130:/decoy_service:x", waf),
+        ("waf_alert:coraza:lfi:930130:/edge_sentinel:x", waf),
+        ("waf_alert:coraza:lfi:930130:/internal_api:x", waf),
+        ("waf_alert:coraza:lfi:930130:/response_dlp:x", waf),
+        ("shadow_waf_alert:coraza:lfi:930130:/.ssh/id_rsa", waf),
+        ("allowlisted_exploit_trap:shell_command", waf),
+        ("decoy_service:redis:get:kernel", decoy),
+        ("decoy_service:redis:get:lateral_movement", decoy),
+        ("internal_api:/internal/config", (KillChainLayer::InternalApiDecoy, KillChainStage::Recon)),
+        ("lateral_movement:ssh_pivot", (KillChainLayer::SshHoneypot, KillChainStage::LateralMovement)),
+        ("kernel_canary_tripped (rule=x binary=/decoy_service:x)", (KillChainLayer::KernelTetragon, KillChainStage::KernelPostExploit)),
+    ] {
+        for text in [reason.to_owned(), format!("{PEER_TAG}{reason}")] {
+            let got = classify_audit_event(&make_audit(1, ip, None, None, "tarpit", &text));
+            if got != expected {
+                wrong.push((text, got));
+            }
+        }
+    }
+    assert_eq!(wrong, Vec::new());
+}
+
+#[test]
+fn scanner_paths_behind_a_waf_are_one_layer_and_do_not_join_strangers() {
+    let ip_a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
+    let ip_b = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55));
+    let rule = Some(CanaryId([0x31; 8]));
+    let kind = Some(CanaryKind::SemanticNonce);
+    let alert = |ts, ip, path: &str| {
+        make_audit(ts, ip, rule, kind, "tarpit", &format!("waf_alert:coraza:lfi:930130:{path}"))
+    };
+    let one_scanner =
+        [alert(1, ip_a, "/.env"), alert(2, ip_a, "/.ssh/id_rsa"), alert(3, ip_a, "/proc/sys/kernel/hostname")];
+    assert_eq!(correlate_audit_records(&one_scanner), Vec::new());
+
+    let two_strangers = [alert(1, ip_a, "/.ssh/id_rsa"), alert(2, ip_b, "/app/Kernel.php")];
+    assert_eq!(correlate_audit_records(&two_strangers), Vec::new());
+
+    let redis = [
+        make_audit(1, ip_a, None, None, "decoy_service", "decoy_service:redis:ping"),
+        make_audit(2, ip_a, None, None, "decoy_service", "decoy_service:redis:get:kernel"),
+    ];
+    assert_eq!(correlate_audit_records(&redis), Vec::new());
 }

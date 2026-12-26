@@ -1,12 +1,11 @@
-use haldir_core::{
-    AuditRecord, CanaryId, CanaryKind, MAX_OFFENSE_DECAY_SECS, RegisteredCanary,
-};
-use rusqlite::{Connection, TransactionBehavior, params};
+use haldir_core::{CanaryId, CanaryKind, MAX_OFFENSE_DECAY_SECS, RegisteredCanary};
+use rusqlite::{Connection, Row, TransactionBehavior, params};
 
 use super::codec::{
-    canary_kind_str, i64_to_u64, read_canary_kind, read_fixed_blob, read_json_col, u64_to_i64,
-    unix_now_ms_i64,
+    canary_kind_str, i64_to_u64, read_canary_kind, read_fixed_blob, u64_to_i64, unix_now_ms_i64,
 };
+use super::ops_releases::op_prune_releases;
+use super::ops_unban::op_prune_unbans;
 use super::{PruneStats, StorageError, StoreCounts};
 
 pub(super) fn op_save_canary(
@@ -39,20 +38,25 @@ pub(super) fn op_save_canary(
 
 pub(super) fn op_load_active_canaries(
     conn: &Connection,
-) -> Result<Vec<RegisteredCanary>, StorageError> {
-    op_load_canaries(conn, false)
+) -> Result<(Vec<RegisteredCanary>, usize), StorageError> {
+    op_load_canaries(conn, false, false)
 }
 
 pub(super) fn op_load_all_canaries(
     conn: &Connection,
-) -> Result<Vec<RegisteredCanary>, StorageError> {
-    op_load_canaries(conn, true)
+    stand_ins: bool,
+) -> Result<(Vec<RegisteredCanary>, usize), StorageError> {
+    op_load_canaries(conn, true, stand_ins)
 }
 
+/// Also returns how many rows cannot be read. With `stand_ins`, such a row that is revoked is
+/// replaced by an empty revoked canary with its id: a token carries only the id, so without an entry
+/// for it the revoked token would count as valid again.
 fn op_load_canaries(
     conn: &Connection,
     include_revoked: bool,
-) -> Result<Vec<RegisteredCanary>, StorageError> {
+    stand_ins: bool,
+) -> Result<(Vec<RegisteredCanary>, usize), StorageError> {
     let sql = if include_revoked {
         "SELECT id, kind, token, secret, scope, revoked, created_at_ms
          FROM canaries
@@ -66,23 +70,44 @@ fn op_load_canaries(
     let mut stmt = conn.prepare_cached(sql)?;
     let mut rows = stmt.query([])?;
     let mut out = Vec::new();
+    let mut unreadable = 0usize;
     while let Some(row) = rows.next()? {
-        let id_raw = read_fixed_blob::<8>(row, 0, "canaries", "id")?;
-        let kind = read_canary_kind(row, 1)?;
-        let revoked_int: i64 = row.get(5)?;
-        let created_i64: i64 = row.get(6)?;
-
-        out.push(RegisteredCanary {
-            id: CanaryId(id_raw),
-            kind,
-            token: row.get(2)?,
-            secret: row.get(3)?,
-            scope: row.get(4)?,
-            revoked: revoked_int != 0,
-            created_at_ms: i64_to_u64("canaries", "created_at_ms", created_i64)?,
-        });
+        let canary = read_canary(row);
+        unreadable += usize::from(canary.is_err());
+        out.extend(canary.ok().or_else(|| stand_ins.then(|| revoked_stand_in(row)).flatten()));
     }
-    Ok(out)
+    Ok((out, unreadable))
+}
+
+fn read_canary(row: &Row<'_>) -> Result<RegisteredCanary, StorageError> {
+    let id_raw = read_fixed_blob::<8>(row, 0, "canaries", "id")?;
+    let kind = read_canary_kind(row, 1)?;
+    let revoked_int: i64 = row.get(5)?;
+    let created_i64: i64 = row.get(6)?;
+
+    Ok(RegisteredCanary {
+        id: CanaryId(id_raw),
+        kind,
+        token: row.get(2)?,
+        secret: row.get(3)?,
+        scope: row.get(4)?,
+        revoked: revoked_int != 0,
+        created_at_ms: i64_to_u64("canaries", "created_at_ms", created_i64)?,
+    })
+}
+
+fn revoked_stand_in(row: &Row<'_>) -> Option<RegisteredCanary> {
+    let id = CanaryId(read_fixed_blob::<8>(row, 0, "canaries", "id").ok()?);
+    let is_revoked = row.get::<_, i64>(5).ok()? != 0;
+    is_revoked.then(|| RegisteredCanary {
+        id,
+        kind: CanaryKind::Route,
+        token: String::new(),
+        secret: None,
+        scope: String::new(),
+        revoked: true,
+        created_at_ms: 0,
+    })
 }
 
 pub(super) fn op_revoke_canary(conn: &Connection, id: CanaryId) -> Result<bool, StorageError> {
@@ -155,6 +180,9 @@ pub(super) fn op_prune_expired(
         stmt.execute([cutoff])? as u64
     };
 
+    op_prune_unbans(&tx, cutoff, unix_now_ms_i64())?;
+    op_prune_releases(&tx, cutoff)?;
+
     // `classifier.offense_decay_secs` may be longer than the retention. Keep each
     // history, one small row per address, for the longest decay a config may ask for.
     let offense_cutoff = cutoff.min(unix_now_ms_i64().saturating_sub(MAX_OFFENSE_DECAY_SECS as i64 * 1_000));
@@ -170,29 +198,6 @@ pub(super) fn op_prune_expired(
         vfs_overlays_deleted,
         canary_trips_deleted,
     })
-}
-
-pub(super) fn op_list_audit_events(
-    conn: &Connection,
-    limit: usize,
-) -> Result<Vec<AuditRecord>, StorageError> {
-    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut stmt = conn.prepare_cached(
-        "SELECT record_json
-         FROM (
-             SELECT id, record_json
-             FROM audit_events
-             ORDER BY id DESC
-             LIMIT ?1
-         )
-         ORDER BY id ASC",
-    )?;
-    let mut rows = stmt.query([limit_i64])?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        out.push(read_json_col(row, 0)?);
-    }
-    Ok(out)
 }
 
 pub(super) fn op_count_rows(conn: &Connection) -> Result<StoreCounts, StorageError> {

@@ -914,3 +914,74 @@ async fn test_doctor_warns_on_wildcard_peer_listen_addr_and_reports_peer_count()
         doc.checks
     );
 }
+
+fn update_options(version: &str, base_url: String, target_bin: &Path) -> UpdateOptions {
+    UpdateOptions {
+        version: version.to_owned(),
+        check_only: false,
+        rollback: false,
+        offline_dir: None,
+        libc: LibcArg::Auto,
+        base_url: Some(base_url),
+        target_bin: Some(target_bin.to_path_buf()),
+        restart_systemd: false,
+        dry_run: false,
+        force: false,
+    }
+}
+
+async fn serve_releases(app: Router) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn a_failing_release_server_is_not_reported_as_an_update() {
+    let dir = TempDir::new().expect("tempdir");
+    let target_bin = dir.path().join("haldir");
+    write_fake_bin(&target_bin, "0.2.5");
+    for (status, expected) in [(StatusCode::SERVICE_UNAVAILABLE, "503"), (StatusCode::OK, "latest release tag")] {
+        let base = serve_releases(Router::new().route("/releases/latest", get(move || async move { status }))).await;
+        let mut opts = update_options("latest", base, &target_bin);
+        opts.check_only = true;
+        let err = run_update(opts).await.expect_err("no release was resolved").to_string();
+        assert!(err.contains(expected), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn a_missing_or_broken_target_is_repaired_and_the_good_backup_kept() {
+    let dir = TempDir::new().expect("tempdir");
+    let (bin_name, archive_name) = current_asset_names();
+    let own = env!("CARGO_PKG_VERSION");
+    let (archive, sums) = build_release_tar_gz(dir.path(), &bin_name, &archive_name, own);
+    let base = serve_releases(Router::new().route(
+        "/releases/download/{tag}/{file}",
+        get(move |AxumPath((_tag, file)): AxumPath<(String, String)>| async move {
+            if file == "SHA256SUMS" { sums.into_bytes() } else { archive }
+        }),
+    ))
+    .await;
+    let runs = |path: &Path| Command::new(path).arg("--version").output().is_ok_and(|out| out.status.success());
+
+    let missing = dir.path().join("missing").join("haldir");
+    let out = run_update(update_options(own, base.clone(), &missing)).await.expect("install");
+    assert_eq!((out.status, out.current_version.as_str()), ("updated", "none"));
+    assert!(runs(&missing), "nothing was installed");
+
+    let broken = dir.path().join("haldir");
+    let backup = dir.path().join("haldir.prev");
+    write_fake_bin(&backup, "0.2.5");
+    write_fake_bin(&broken, own);
+    fs::write(&broken, "#!/bin/sh\nexit 1\n").expect("break the binary");
+    let mut check = update_options(own, base.clone(), &broken);
+    check.check_only = true;
+    assert_eq!(run_update(check).await.expect("check").status, "update_available");
+    let out = run_update(update_options(own, base, &broken)).await.expect("repair");
+    assert_eq!((out.status, out.current_version.as_str()), ("updated", "unknown"));
+    assert!(runs(&broken), "the broken binary is still there");
+    let kept = fs::read_to_string(&backup).expect("backup");
+    assert!(kept.contains("0.2.5"), "the rollback copy was replaced by the broken binary: {kept}");
+}

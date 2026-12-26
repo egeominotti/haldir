@@ -105,21 +105,31 @@ pub(crate) async fn handle_ingest_canary_trip(
         .source
         .unwrap_or_else(|| "external_ingest".to_owned());
 
+    let (status, containment, decision, reason) = if shadow_mode {
+        let reason = format!("shadow_external_canary_ingest:{source}");
+        ("shadow_audit_only", ContainmentState::Monitored, "audit_only", reason)
+    } else {
+        let reason = format!("external_canary_ingest:{source}");
+        ("accepted", ContainmentState::Blocked, "revoke_and_block", reason)
+    };
+
     let mut cmds = Vec::with_capacity(2);
-    cmds.push(EnforcementCommand::new(
-        EnforcementAction::RevokeCredential {
-            canary_id,
-            token_hash,
-        },
-        Some(canary_id),
-        epoch_window,
-        now_ms,
-        ttl_secs,
-    ));
+    if shadow_mode {
+        let action = EnforcementAction::AuditOnly { reason: reason.clone() };
+        cmds.push(EnforcementCommand::new(action, Some(canary_id), now_ms / 60_000, now_ms, 0));
+    } else {
+        cmds.push(EnforcementCommand::new(
+            EnforcementAction::RevokeCredential { canary_id, token_hash },
+            Some(canary_id),
+            epoch_window,
+            now_ms,
+            ttl_secs,
+        ));
+    }
 
     let actor_key = match payload.actor_ip.map(canonical_ip) {
         Some(ip) => {
-            if !ip_allowlisted {
+            if !ip_allowlisted && !shadow_mode {
                 cmds.push(EnforcementCommand::new(
                     EnforcementAction::DropIp { ip, ttl_secs },
                     Some(canary_id),
@@ -142,14 +152,14 @@ pub(crate) async fn handle_ingest_canary_trip(
         timestamp_ms: now_ms,
         actor: actor_key.clone(),
         actor_class: ActorClass::Unknown,
-        containment: ContainmentState::Blocked,
+        containment,
         offense_count: 1,
         canary_id: Some(canary_id),
         canary_kind: Some(payload.kind),
         action: cmds.first().map(|c| c.action.clone()),
-        decision: "revoke_and_block".to_owned(),
+        decision: decision.to_owned(),
         shadow_mode,
-        reason: format!("external_canary_ingest:{source}"),
+        reason,
     };
 
     if let Err(err) = record_direct_enforcement_durable(
@@ -178,7 +188,7 @@ pub(crate) async fn handle_ingest_canary_trip(
     (
         StatusCode::ACCEPTED,
         Json(IngestAcceptedResponse {
-            status: "accepted",
+            status,
             canary_id: encode_hex(&canary_id.0),
             token_hash: encode_hex(&token_hash),
         }),

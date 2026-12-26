@@ -20,6 +20,7 @@ use tracing::warn;
 
 use crate::admin_guard::verify_required_ingest_hmac;
 use crate::audit_log::AuditRequest;
+use crate::header_text::{header_texts, readable_headers};
 use crate::http_guards::{body_read_error_response, read_bounded_body};
 use crate::persist::{
     deterministic_canary_id, evaluate_and_apply, now_unix_ms, record_direct_enforcement_durable,
@@ -29,7 +30,6 @@ use crate::state::{HttpState, RequestContext};
 
 const MAX_WAF_ALERT_BODY_BYTES: usize = 64 * 1024;
 const MAX_AUDIT_URI_BYTES: usize = 128;
-const MAX_EXPLOIT_VALUES_PER_HEADER: usize = 8;
 static TRAP_HEADERS: [HeaderName; 11] = [
     USER_AGENT, REFERER, AUTHORIZATION, COOKIE, ORIGIN, ACCEPT_LANGUAGE,
     HeaderName::from_static("x-api-version"), HeaderName::from_static("x-forwarded-for"),
@@ -159,20 +159,13 @@ pub(crate) fn register_exploit_trap_aws_canaries(
 }
 
 /// Scans `raw_uri` and allowlisted exploit-vector request headers for high-confidence exploit probes.
-/// Caps each header name independently at 8 values so repeated headers cannot blind later headers.
+/// Reads every value of a repeated header, because all of them are forwarded.
 pub(crate) fn detect_exploit_in_headers(
     raw_uri: &str,
     headers: &HeaderMap,
 ) -> Option<(ExploitTrapKind, bool)> {
-    let iter = TRAP_HEADERS.iter().flat_map(|name| {
-        headers
-            .get_all(name)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .take(MAX_EXPLOIT_VALUES_PER_HEADER)
-            .map(|val| (name.as_str(), val))
-    });
-    detect_exploit_with_source_iter(raw_uri, iter)
+    let headers = readable_headers(headers);
+    detect_exploit_with_source_iter(raw_uri, header_texts(&headers, &TRAP_HEADERS))
 }
 
 /// Records the exploit-trap metric and builds the deterministic `SemanticNonce` canary match.
@@ -213,7 +206,7 @@ pub(crate) fn render_exploit_decoy_response(
         DEFAULT_HTTP_BEARER_SCOPE,
     );
     let decoy = render_exploit_decoy_for_path(
-        kind, path, &aws.token, aws_secret, &bearer, &policy.http.allowed_origin,
+        kind, path, &aws.token, aws_secret, &bearer, &policy.http.allowed_origin, now_unix_ms(),
     );
     (StatusCode::OK, [(CONTENT_TYPE, HeaderValue::from_static(decoy.content_type))], decoy.body.as_str().to_owned()).into_response()
 }

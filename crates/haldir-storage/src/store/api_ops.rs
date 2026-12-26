@@ -2,9 +2,11 @@ use std::net::IpAddr;
 
 use haldir_core::{
     AuditRecord, CanaryTripRecord, EnforcementCommand, OffenseRecord, RegisteredCanary,
+    canonicalize_peer_action,
 };
 use ipnet::IpNet;
 
+use super::codec::unix_now_ms_i64;
 use super::{DeadLetterRow, QueuedTrip, SqliteStore, StorageError, StoreMsg};
 
 impl SqliteStore {
@@ -27,23 +29,26 @@ impl SqliteStore {
     }
 
     /// Returns the most recent `limit` offence histories saved with
-    /// [`Self::record_offense_trip_async`].
+    /// [`Self::record_offense_trip_async`]. Rows that cannot be read are left out.
     pub async fn load_offenses_async(&self, limit: usize) -> Result<Vec<OffenseRecord>, StorageError> {
-        self.call_async(|reply| StoreMsg::LoadOffenses { limit, reply }).await
+        Ok(self.load_offense_history_async(limit).await?.0)
     }
 
-    /// Lists all registered canaries (active and revoked), ordered by creation time.
+    /// Lists all registered canaries (active and revoked), ordered by creation time. Rows that
+    /// cannot be read are left out.
     pub fn list_all_canaries(&self) -> Result<Vec<RegisteredCanary>, StorageError> {
-        self.load_all_canaries()
+        Ok(self.list_canaries()?.0)
     }
 
     /// Async counterpart to [`SqliteStore::list_all_canaries`].
     pub async fn list_all_canaries_async(&self) -> Result<Vec<RegisteredCanary>, StorageError> {
-        self.load_all_canaries_async().await
+        let (canaries, _unreadable) =
+            self.call_async(|reply| StoreMsg::LoadAllCanaries { stand_ins: false, reply }).await?;
+        Ok(canaries)
     }
 
     /// Lists up to `limit` most recent active (`pending` or `delivered`, non-expired at `now_ms`)
-    /// enforcement commands in chronological order.
+    /// enforcement commands in chronological order. Rows that cannot be read are left out.
     pub fn list_active_enforcements(
         &self,
         now_ms: u64,
@@ -52,8 +57,10 @@ impl SqliteStore {
         self.call_sync(|reply| StoreMsg::ListActiveEnforcements {
             now_ms,
             limit,
+            keep: |_| true,
             reply,
         })
+        .map(|(cmds, _unreadable)| cmds)
     }
 
     /// Async counterpart to [`SqliteStore::list_active_enforcements`].
@@ -62,36 +69,66 @@ impl SqliteStore {
         now_ms: u64,
         limit: usize,
     ) -> Result<Vec<EnforcementCommand>, StorageError> {
+        Ok(self.load_active_enforcements_async(now_ms, limit).await?.0)
+    }
+
+    /// Like [`Self::list_active_enforcements_async`], with the number of rows left out because this
+    /// version cannot read them.
+    pub async fn load_active_enforcements_async(
+        &self,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<(Vec<EnforcementCommand>, usize), StorageError> {
         self.call_async(|reply| StoreMsg::ListActiveEnforcements {
             now_ms,
             limit,
+            keep: |_| true,
             reply,
         })
         .await
     }
 
-    /// Removes active (`pending` or `delivered`) IP- and session-scoped enforcement rows targeting
-    /// canonical `ip` and clears active containment on matching persisted actor rows. Returns the
+    /// Like [`Self::list_active_enforcements_async`], counting towards `limit` only what may be
+    /// sent to a peer, so that local-only rows cannot take the place of bans.
+    pub async fn list_active_peer_syncable_async(
+        &self,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<EnforcementCommand>, StorageError> {
+        self.call_async(|reply| StoreMsg::ListActiveEnforcements {
+            now_ms,
+            limit,
+            keep: |action| canonicalize_peer_action(action, u64::MAX).is_some(),
+            reply,
+        })
+        .await
+        .map(|(cmds, _unreadable)| cmds)
+    }
+
+    /// Removes active (`pending` or `delivered`) IP-, session- and host-prefix-scoped (/32, /128)
+    /// enforcement rows targeting canonical `ip` and clears active containment on matching persisted actor rows. Returns the
     /// number of removed enforcement rows.
     pub fn unban_ip(&self, ip: IpAddr) -> Result<usize, StorageError> {
-        self.call_sync(|reply| StoreMsg::UnbanIp { ip, reply })
+        self.unban_cidr(IpNet::from(ip))
     }
 
     /// Async counterpart to [`SqliteStore::unban_ip`].
     pub async fn unban_ip_async(&self, ip: IpAddr) -> Result<usize, StorageError> {
-        self.call_async(|reply| StoreMsg::UnbanIp { ip, reply })
-            .await
+        self.unban_cidr_async(IpNet::from(ip)).await
     }
 
     /// Removes active (`pending` or `delivered`) CIDR enforcement rows matching canonical `cidr`.
+    /// A /32 or /128 is one address: see [`SqliteStore::unban_ip`].
+    ///
+    /// Also saves a release for every driver that keeps entries, carried out by the outbox worker.
     pub fn unban_cidr(&self, cidr: IpNet) -> Result<usize, StorageError> {
-        self.call_sync(|reply| StoreMsg::UnbanCidr { cidr, reply })
+        let unbanned_at_ms = now_ms();
+        self.call_sync(|reply| StoreMsg::Unban { target: cidr, unbanned_at_ms, reply })
     }
 
     /// Async counterpart to [`SqliteStore::unban_cidr`].
     pub async fn unban_cidr_async(&self, cidr: IpNet) -> Result<usize, StorageError> {
-        self.call_async(|reply| StoreMsg::UnbanCidr { cidr, reply })
-            .await
+        self.unban_at_async(cidr, now_ms()).await
     }
 
     /// Durably records a real Defender deception LLM invocation for `haldir report` ROI accounting.
@@ -252,4 +289,8 @@ impl SqliteStore {
             total = total.saturating_add(removed);
         }
     }
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(unix_now_ms_i64()).unwrap_or(0)
 }

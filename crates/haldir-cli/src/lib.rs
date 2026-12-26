@@ -15,6 +15,7 @@ pub mod doctor_cmd;
 mod doctor_peers;
 mod doctor_perms;
 mod doctor_sentinel;
+mod doctor_firewall;
 pub mod doctor_tetragon;
 pub mod error;
 pub mod init;
@@ -34,6 +35,7 @@ mod peer_dispatch;
 pub mod peer_pki;
 pub mod peer_revoke;
 pub mod peer_status_cmd;
+mod peer_toml_patch;
 pub mod profiles;
 mod rehydrate;
 pub mod reload;
@@ -48,6 +50,7 @@ pub mod secrets;
 mod secrets_sentinel;
 pub mod stack_detect;
 pub mod status_reload_cmd;
+pub mod stdout;
 pub mod telemetry;
 pub mod tetragon_detect;
 pub mod tetragon_policy;
@@ -76,7 +79,7 @@ pub use cli::{
 pub use doctor_cmd::{DoctorCheck, DoctorReport, format_doctor_report, run_doctor};
 pub use error::CliError;
 pub use init::{InitSummary, run_init, run_init_auto};
-pub use ops_cidr::{ClusterUnbanOutput, ban_cidr_cmd, unban_target_cluster_cmd, unban_target_cmd};
+pub use ops_cidr::{ClusterUnbanOutput, allowlisted_inside_notice, ban_cidr_cmd, unban_target_cluster_cmd, unban_target_cmd};
 pub use ops_cmd::{
     BanListEntry, BansListOutput, RequeueOutput, TestAlertOutput, UnbanOutput, format_bans_table,
     format_dead_letters_table, list_bans_cmd, list_dead_letters_cmd, requeue_dead_letters_cmd,

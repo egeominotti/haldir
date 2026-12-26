@@ -1,0 +1,149 @@
+# promtool test rules deploy/observability/prometheus-alerts.test.yml
+#
+# One sample every 15s, so `x20` covers 5 minutes. A failed scrape makes every series of the target
+# stale at once; `ALERTS` is what Prometheus itself records for a firing alert.
+rule_files:
+  - prometheus-alerts.yml
+
+evaluation_interval: 15s
+
+tests:
+  - name: killed single node raises exactly one alert
+    interval: 15s
+    input_series:
+      - series: 'up{instance="a:9090",job="haldir"}'
+        values: '1x20 0x40'
+      - series: 'haldir_runtime_up{instance="a:9090",job="haldir"}'
+        values: '1x20 stale'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HaldirRuntimeDown",alertstate="firing"}'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HaldirRuntimeDown",alertstate="firing"}'
+        eval_time: 8m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HaldirRuntimeDown",alertstate="firing",instance="a:9090",job="haldir",service="haldir",severity="critical"}'
+            value: 1
+
+  - name: one dead node of two is named
+    interval: 15s
+    input_series:
+      - series: 'up{instance="a:9090",job="haldir"}'
+        values: '1x60'
+      - series: 'haldir_runtime_up{instance="a:9090",job="haldir"}'
+        values: '1x60'
+      - series: 'up{instance="b:9090",job="haldir"}'
+        values: '1x20 0x40'
+      - series: 'haldir_runtime_up{instance="b:9090",job="haldir"}'
+        values: '1x20 stale'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HaldirRuntimeDown",alertstate="firing"}'
+        eval_time: 8m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HaldirRuntimeDown",alertstate="firing",instance="b:9090",job="haldir",service="haldir",severity="critical"}'
+            value: 1
+
+  - name: a single dead node is noticed under any scrape job name
+    interval: 15s
+    input_series:
+      - series: 'up{instance="a:9090",job="edge"}'
+        values: '1x20 0x40'
+      - series: 'haldir_runtime_up{instance="a:9090",job="edge"}'
+        values: '1x20 stale'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HaldirRuntimeDown",alertstate="firing"}'
+        eval_time: 8m
+        exp_samples:
+          - labels: 'ALERTS{alertname="HaldirRuntimeDown",alertstate="firing",service="haldir",severity="critical"}'
+            value: 1
+
+  # Haldir exposes a counter only after its first increment: the series starts at 1, never at 0.
+  - name: the first event of a counter raises its alert, then clears
+    interval: 15s
+    input_series:
+      - series: 'haldir_runtime_up{instance="a:9090",job="haldir"}'
+        values: '1x100'
+      - series: 'haldir_outbox_dead_letter_total{instance="a:9090",job="haldir"}'
+        values: '_x40 1x60'
+      - series: 'haldir_config_reload_failed_total{instance="a:9090",job="haldir"}'
+        values: '_x40 1x60'
+      - series: 'haldir_persist_dropped_total{instance="a:9090",job="haldir"}'
+        values: '_x40 15x60'
+      - series: 'haldir_inline_fail_open_total{instance="a:9090",job="haldir"}'
+        values: '_x40 1x60'
+      - series: 'haldir_tarpit_shed_total{instance="a:9090",job="haldir"}'
+        values: '_x40 60x60'
+      - series: 'haldir_ssh_lateral_movement_total{instance="a:9090",job="haldir",signal="ssh_pivot"}'
+        values: '_x40 1x60'
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing"})'
+        eval_time: 9m45s
+        exp_samples: []
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing"})'
+        eval_time: 12m30s
+        exp_samples:
+          - labels: '{alertname="HaldirConfigReloadFailed"}'
+            value: 1
+          - labels: '{alertname="HaldirInlineFailOpenSpike"}'
+            value: 1
+          - labels: '{alertname="HaldirLateralOrDecoyActivity"}'
+            value: 1
+          - labels: '{alertname="HaldirOutboxDeadLetters"}'
+            value: 1
+          - labels: '{alertname="HaldirPersistBackpressure"}'
+            value: 1
+          - labels: '{alertname="HaldirTarpitBulkheadShedding"}'
+            value: 1
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing"})'
+        eval_time: 16m
+        exp_samples: []
+
+  - name: a new label value is an event even when the metric already exists
+    interval: 15s
+    input_series:
+      - series: 'haldir_runtime_up{instance="a:9090",job="haldir"}'
+        values: '1x100'
+      - series: 'haldir_ssh_lateral_movement_total{instance="a:9090",job="haldir",signal="ssh_pivot"}'
+        values: '4x100'
+      - series: 'haldir_ssh_lateral_movement_total{instance="a:9090",job="haldir",signal="sudo_enum"}'
+        values: '_x40 1x60'
+      - series: 'haldir_decoy_service_events_total{instance="a:9090",job="haldir",service="redis"}'
+        values: '_x80 2x20'
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing"})'
+        eval_time: 9m45s
+        exp_samples: []
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing"})'
+        eval_time: 10m30s
+        exp_samples:
+          - labels: '{alertname="HaldirLateralOrDecoyActivity"}'
+            value: 1
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing"})'
+        eval_time: 17m
+        exp_samples: []
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing"})'
+        eval_time: 20m30s
+        exp_samples:
+          - labels: '{alertname="HaldirLateralOrDecoyActivity"}'
+            value: 1
+
+  # Counters are restored from SQLite, so old events come back with the first scrape after a restart.
+  - name: old events do not alert after ten minutes of downtime or on a new Prometheus
+    interval: 15s
+    input_series:
+      - series: 'haldir_runtime_up{instance="a:9090",job="haldir"}'
+        values: '1x20 stale _x39 1x40'
+      - series: 'haldir_outbox_dead_letter_total{instance="a:9090",job="haldir"}'
+        values: '7x20 stale _x39 7x40'
+      - series: 'haldir_internal_api_decoys_total{instance="a:9090",job="haldir",route="admin_api_users"}'
+        values: '3x20 stale _x39 3x40'
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertname!="HaldirRuntimeDown"})'
+        eval_time: 2m
+        exp_samples: []
+      - expr: 'count by (alertname) (ALERTS{alertname!="HaldirRuntimeDown"})'
+        eval_time: 15m30s
+        exp_samples: []
+      - expr: 'count by (alertname) (ALERTS{alertname!="HaldirRuntimeDown"})'
+        eval_time: 18m
+        exp_samples: []

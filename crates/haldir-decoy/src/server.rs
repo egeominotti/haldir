@@ -3,7 +3,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use haldir_core::{CanaryEngine, HaldirConfig, canonical_ip};
+use haldir_core::{CanaryEngine, HaldirConfig, canonical_ip, ipv6_prefix_cidr_for_ip};
 use haldir_enforce::BanTable;
 use haldir_storage::SqliteStore;
 use thiserror::Error;
@@ -57,6 +57,12 @@ impl ServiceKind {
             Self::Elasticsearch => SERVICE_ELASTICSEARCH,
         }
     }
+}
+
+/// Address that stands for a client in per-client state: the network address of its prefix when
+/// `enforce.ipv6_prefix_ban_len` applies, else the address itself.
+pub(crate) fn network_key(ip: IpAddr, policy: &HaldirConfig) -> IpAddr {
+    ipv6_prefix_cidr_for_ip(ip, policy.enforce.ipv6_prefix_ban_len).map_or(ip, |net| net.network())
 }
 
 struct PerIpCounts {
@@ -225,7 +231,7 @@ async fn run_listener(
                     drop(stream);
                     continue;
                 };
-                let Some(ip_permit) = per_ip.try_acquire(client_ip) else {
+                let Some(ip_permit) = per_ip.try_acquire(network_key(client_ip, &state.policy())) else {
                     metrics::counter!("haldir_decoy_connections_shed_total", "service" => service).increment(1);
                     debug!(service, client_ip = %client_ip, "decoy per-IP connection cap reached; shedding");
                     drop(stream);

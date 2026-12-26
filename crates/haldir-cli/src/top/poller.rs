@@ -164,7 +164,7 @@ pub(crate) fn apply_poll(state: &mut TuiState, result: PollResult) {
             state.store_note = Some(format!("Database not readable ({err}): showing the last rows read"));
         }
         Some(Ok(view)) => {
-            state.store_note = None;
+            state.store_note = view.summary.note();
             state.apply_store_view(Some(view));
         }
         None => state.apply_store_view(None),

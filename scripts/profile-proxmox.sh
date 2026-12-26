@@ -152,9 +152,12 @@ if [ "$DESTROY_ONLY" = "1" ]; then
   exit 0
 fi
 
-if [ "$KEEP_VM" = "0" ]; then
-  trap destroy_vm EXIT
-fi
+TARBALL=""
+on_exit() {
+  [ -z "$TARBALL" ] || rm -f "$TARBALL"
+  [ "$KEEP_VM" != "0" ] || destroy_vm
+}
+trap on_exit EXIT
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="${ROOT_DIR}/tmp/profiles/${LABEL}"
@@ -220,7 +223,7 @@ PROX_EOF
 fi
 
 echo "[proxmox-sandbox] Syncing workspace snapshot (label=${LABEL}) into VM ${VMID}..."
-TARBALL="$(mktemp /tmp/haldir-src-XXXXXX.tar.gz)"
+TARBALL="$(mktemp /tmp/haldir-src.XXXXXX)"
 COPYFILE_DISABLE=1 tar -C "$ROOT_DIR" --exclude='./target' --exclude='./.git' --exclude='./docs-site/node_modules' --exclude='./tmp' -czf "$TARBALL" .
 scp -q -o ConnectTimeout=10 "$TARBALL" "${PROXMOX_HOST}:/tmp/haldir-profile-src.tar.gz"
 rm -f "$TARBALL"

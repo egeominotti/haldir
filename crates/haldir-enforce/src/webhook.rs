@@ -14,7 +14,8 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
 use crate::pq_sign::PqSigningKeyPair;
-use crate::{EnforceError, Enforcer, encode_hex_lower};
+use crate::signing_secrets::RotatingKeys;
+use crate::{EnforceError, Enforcer, OutboundSecrets, encode_hex_lower};
 
 /// HTTP header carrying the HMAC-SHA256 signature (`sha256=<hex>`) over raw body bytes.
 pub const HEADER_SIGNATURE_256: &str = "X-Haldir-Signature-256";
@@ -78,8 +79,7 @@ impl WebhookEnforcerConfig {
 pub struct WebhookEnforcer {
     client: reqwest::Client,
     url: String,
-    webhook_secret: Vec<u8>,
-    ml_dsa_keypair: Option<Arc<PqSigningKeyPair>>,
+    keys: RotatingKeys,
 }
 
 impl fmt::Debug for WebhookEnforcer {
@@ -87,7 +87,7 @@ impl fmt::Debug for WebhookEnforcer {
         f.debug_struct("WebhookEnforcer")
             .field("url", &self.url)
             .field("webhook_secret", &"<redacted>")
-            .field("ml_dsa_keypair", &self.ml_dsa_keypair)
+            .field("ml_dsa_keypair", &self.keys.load().ml_dsa)
             .finish()
     }
 }
@@ -128,14 +128,14 @@ impl WebhookEnforcer {
         Ok(Self {
             client,
             url: parsed.to_string(),
-            webhook_secret: cfg.webhook_secret,
-            ml_dsa_keypair: cfg.ml_dsa_keypair,
+            keys: RotatingKeys::new(cfg.webhook_secret, cfg.ml_dsa_keypair),
         })
     }
 
     async fn send_command(&self, cmd: &EnforcementCommand) -> Result<(), EnforceError> {
         let body = serde_json::to_vec(cmd)?;
-        let sig_256 = compute_hmac_sha256_header(&self.webhook_secret, &body)?;
+        let keys = self.keys.load();
+        let sig_256 = compute_hmac_sha256_header(&keys.hmac, &body)?;
         let idem_key = encode_hex_lower(&cmd.idempotency_key);
 
         let mut req = self
@@ -145,7 +145,7 @@ impl WebhookEnforcer {
             .header(HEADER_SIGNATURE_256, sig_256)
             .header(HEADER_IDEMPOTENCY_KEY, idem_key);
 
-        if let Some(keypair) = &self.ml_dsa_keypair {
+        if let Some(keypair) = &keys.ml_dsa {
             let sig = keypair.sign(&body)?;
             let encoded = URL_SAFE_NO_PAD.encode(sig);
             req = req.header(HEADER_SIGNATURE_ML_DSA_65, encoded);
@@ -155,14 +155,14 @@ impl WebhookEnforcer {
             .body(body)
             .send()
             .await
-            .map_err(|err| EnforceError::Transport(sanitize_secret(&err.to_string(), &self.webhook_secret)))?;
+            .map_err(|err| EnforceError::Transport(sanitize_secret(&err.to_string(), &keys.hmac)))?;
 
         let status = resp.status();
         if status.is_success() {
             return Ok(());
         }
 
-        let preview = read_redacted_error_preview(resp, &self.webhook_secret).await;
+        let preview = read_redacted_error_preview(resp, &keys.hmac).await;
         Err(EnforceError::WebhookStatus {
             status: status.as_u16(),
             body_preview: preview,
@@ -180,6 +180,10 @@ impl Enforcer for WebhookEnforcer {
         cmd: &'a EnforcementCommand,
     ) -> Pin<Box<dyn Future<Output = Result<(), EnforceError>> + Send + 'a>> {
         Box::pin(self.send_command(cmd))
+    }
+
+    fn replace_secrets(&self, secrets: OutboundSecrets<'_>) {
+        self.keys.rotate(secrets.webhook, secrets.ml_dsa);
     }
 }
 

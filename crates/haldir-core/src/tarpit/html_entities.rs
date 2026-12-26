@@ -1,3 +1,5 @@
+use super::html_entity_names::decode_text_entity;
+
 const MAX_NUMERIC_ENTITY_BODY: usize = 16;
 const MAX_SIGNIFICANT_ENTITY_DIGITS: usize = 7;
 
@@ -45,7 +47,9 @@ pub(super) fn decode_html_entities(input: &str) -> String {
             break;
         };
 
-        if let Some((ch, consumed)) = decode_named_entity(after_amp) {
+        if let Some((ch, consumed)) =
+            decode_named_entity(after_amp).or_else(|| decode_text_entity(after_amp))
+        {
             out.push(ch);
             i = i.saturating_add(1).saturating_add(consumed);
             continue;

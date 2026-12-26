@@ -2,6 +2,17 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Whole-Codebase Bug Hunt (on `main` after `v0.3.7`, not released)
+
+- **Scope**: 186 confirmed findings from a review of every crate, the scripts and the deploy files, plus follow-ups found while fixing them. Each fix has a regression test and was reviewed by a second agent. User-visible changes and upgrade notes are in `CHANGELOG.md`.
+- **Containment changes were modelled first**: new `HaldirOutbox.tla` (delivery order) and `HaldirRelease.tla` (how a ban leaves the drivers), unbans in `HaldirSafety.tla`, the per-client share in `HaldirRouter.tla`. The Rust trace exporter has no unban step yet.
+- **Permanent bypass guard**: `no_layer_is_bypassed_by_raw_bytes_repeated_headers_or_conflicting_uris` (`crates/haldir-http/tests/inbound_request_view_real.rs`) sends every layer raw bytes, repeated headers and conflicting URIs in both modes, and the same to harmless requests. **Add a probe for each new inspecting layer.** It found two gaps that the review had missed.
+- **Local gates (macOS)**: invariants, clippy, 1035 workspace tests, installer and ops tests, 13 TLA+ configurations, DST (200 seeds x 1000 ticks), Honeyval. The fuzz targets compile; the fuzzers were not run.
+- **Linux container**: workspace tests, and the real `nft` in its own network namespace: table creation, address, prefix and overlapping bans, unbans, allowlist reload, restore after the table was lost, other tables untouched.
+- **Not run**: the Proxmox matrix `D01..D19`, real XDP, Tetragon, `pf`, Cloudflare and CrowdSec, and hot-path profiling. The WAF now inspects more bytes, so profile before claiming performance numbers.
+- **Partly fixed**: a Tetragon log directory missing at start can still need a restart; two existing databases from a relative `storage.sqlite_path` are only warned about; the calibrated Sentinel threshold is only reported; LLM budgets count a fixed estimate per call.
+- **Known limits**: an IPv6 client counts per address for the inline share unless `enforce.ipv6_prefix_ban_len` is set; Bun reads a part with an unquoted `name=` as a field although Haldir skips it as an image; an upstream that needs more than 15 s to answer after an upload still gets 504; `haldir report --fleet` drops the whole answer of a newer peer that sends an unknown action.
+
 ## Production Survey Corrections (`v0.3.7`)
 
 - **Source**: read-only survey of 7 production servers, replayed as new E2E domain `D19` (`scripts/e2e_suite/domains_production_replay.py`). User-visible changes and upgrade notes are in `CHANGELOG.md` under 0.3.7.

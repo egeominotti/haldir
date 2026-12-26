@@ -7,11 +7,14 @@ use haldir_core::{
     HaldirConfig, KeyRing, Observation, VirtualTimestamp, WafMode, WafRequestView, canonical_ip,
     detect_exploit_with_source, evaluate, inspect_request, inspect_response_leak, normalize_path,
 };
+use haldir_http::is_wp_users_enum_request;
 use haldir_storage::SqliteStore;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Serialize;
 
 use crate::error::CliError;
 use crate::ops_cmd::resolve_sqlite_path_for_config;
+use crate::rehydrate::print_unreadable_canaries;
 use crate::runtime_wiring::now_unix_ms;
 use crate::secrets::{encode_hex_lower, load_keyring_for_config};
 
@@ -103,8 +106,9 @@ pub fn run_check_dry_run_full(
     };
     let canaries = if db_path.is_file() {
         let store = SqliteStore::open(&db_path)?;
-        let rows = store.load_all_canaries()?;
+        let (rows, unreadable) = store.load_canaries()?;
         store.close()?;
+        print_unreadable_canaries(unreadable);
         rows
     } else {
         Vec::new()
@@ -119,6 +123,17 @@ pub fn run_check_dry_run_full(
         );
         let matched = format!("canary:{}:{}:{}", canary_kind_label(m.kind), encode_hex_lower(&m.canary_id.0), m.source);
         return Ok(build_check_out(decision_from_effects(&effects), uri, Some(canonical.as_str()), client_ip, cfg.shadow_mode, Some(matched.clone()), format!("matched {matched}")));
+    }
+
+    if cfg.http.wp_users_decoy
+        && !cfg.shadow_mode
+        && is_wp_users_enum_request(method, canonical.as_str(), query, &header_map(&parsed_headers))
+    {
+        return Ok(build_check_out(
+            "tarpit", uri, Some(canonical.as_str()), client_ip, cfg.shadow_mode,
+            Some("wp_users_decoy".to_owned()),
+            "unauthenticated WordPress user enumeration (http.wp_users_decoy); standalone and inline modes answer with a synthetic user list".to_owned(),
+        ));
     }
 
     if cfg.http.exploit_traps {
@@ -209,6 +224,16 @@ fn parse_cli_headers(raw_headers: &[String]) -> Result<Vec<(String, String)>, Cl
         out.push((key.to_owned(), val.trim().to_owned()));
     }
     Ok(out)
+}
+
+/// Headers that HTTP does not allow are left out: the running server never sees them.
+fn header_map(headers: &[(String, String)]) -> HeaderMap {
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            Some((HeaderName::from_bytes(name.as_bytes()).ok()?, HeaderValue::from_bytes(value.as_bytes()).ok()?))
+        })
+        .collect()
 }
 
 fn split_uri_path_query(raw: &str) -> (&str, Option<&str>) {

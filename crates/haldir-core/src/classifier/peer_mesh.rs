@@ -7,7 +7,8 @@ use crate::actor::canonical_ip;
 use crate::enforcement::{AuditRecord, EnforcementCommand};
 
 use super::peer::{
-    PEER_SYNC_VERSION, PeerSyncEnvelope, canonicalize_peer_action, is_peer_sync_action_permitted,
+    PEER_SYNC_VERSION, PeerSyncEnvelope, bound_peer_ban_lifetime, canonicalize_peer_action,
+    is_peer_sync_action_permitted,
 };
 
 /// Canonical path for federated cluster unban (`POST`).
@@ -157,8 +158,8 @@ pub fn canonicalize_peer_unban_target(target: &PeerUnbanTarget) -> PeerUnbanTarg
 }
 
 /// Pure anti-entropy admission filter validating a peer snapshot envelope against version,
-/// self-origin loop suppression, node revocation, TTL expiry, action allowlist, and receiver
-/// `allowlist_cidrs` (`InvAllowlistProtected`).
+/// self-origin loop suppression, node revocation, creation time and TTL, action allowlist, and
+/// receiver `allowlist_cidrs` (`InvAllowlistProtected`).
 pub fn filter_snapshot_envelope(
     env: &PeerSyncEnvelope,
     self_node_id: &str,
@@ -179,8 +180,9 @@ pub fn filter_snapshot_envelope(
         return None;
     }
     let action = canonicalize_peer_action(&env.action, max_ttl_secs)?;
-    let ttl_secs = env.ttl_secs.clamp(1, max_ttl_secs.max(1));
-    let expires_at_ms = env.created_at_ms.saturating_add(ttl_secs.saturating_mul(1_000));
+    let (created_at_ms, ttl_secs) =
+        bound_peer_ban_lifetime(env.created_at_ms, env.ttl_secs, max_ttl_secs, now_ms)?;
+    let expires_at_ms = created_at_ms.saturating_add(ttl_secs.saturating_mul(1_000));
     if now_ms >= expires_at_ms {
         return None;
     }
@@ -191,7 +193,7 @@ pub fn filter_snapshot_envelope(
     Some(EnforcementCommand {
         idempotency_key,
         action,
-        created_at_ms: env.created_at_ms,
+        created_at_ms,
         ttl_secs,
     })
 }
@@ -244,10 +246,10 @@ mod kani_proofs {
     use crate::enforcement::EnforcementAction;
 
     /// Proves revocation canonicalization (cert serials & node IDs) and anti-entropy snapshot
-    /// admission safety: revoked peers, self-loops, expired bans, node-local actions, and
-    /// allowlisted targets are NEVER admitted.
+    /// admission safety: revoked peers, self-loops, expired and future-dated bans, node-local
+    /// actions, and allowlisted targets are NEVER admitted.
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(34)]
     fn verify_peer_revocation_and_anti_entropy_safety() {
         const LO: &[u8; 16] = b"0123456789abcdef";
         const HI: &[u8; 16] = b"0123456789ABCDEF";
@@ -279,14 +281,18 @@ mod kani_proofs {
         let allowlist = [IpNet::V4(allow_v4)];
         let mk = |origin: &str, action: EnforcementAction, ttl_secs: u64| PeerSyncEnvelope {
             version: PEER_SYNC_VERSION, origin_node_id: origin.to_owned(),
-            idempotency_key_hex: String::new(), action, created_at_ms: 1_000, ttl_secs,
+            idempotency_key_hex: "ab".repeat(32), action, created_at_ms: 1_000, ttl_secs,
         };
         let pub_drop = EnforcementAction::DropIp { ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)), ttl_secs: 600 };
+        // The ban that every case below spoils in one respect is itself admitted.
+        assert!(filter_snapshot_envelope(&mk("goodpeer00000002", pub_drop.clone(), 600), "selfnode00000001", &revoked_nodes, &allowlist, 3600, 2_000).is_some());
         assert!(filter_snapshot_envelope(&mk("deadbeef01234567", pub_drop.clone(), 600), "selfnode00000001", &revoked_nodes, &allowlist, 3600, 2_000).is_none());
         let (o1, o2): (u8, u8) = (kani::any(), kani::any());
         let allow_drop = EnforcementAction::DropIp { ip: IpAddr::V6(Ipv4Addr::new(10, o1, o2, 1).to_ipv6_mapped()), ttl_secs: 600 };
         assert!(filter_snapshot_envelope(&mk("goodpeer00000002", allow_drop, 600), "selfnode00000001", &revoked_nodes, &allowlist, 3600, 2_000).is_none());
-        assert!(filter_snapshot_envelope(&mk("goodpeer00000002", pub_drop, 10), "selfnode00000001", &revoked_nodes, &allowlist, 3600, 11_000).is_none());
+        assert!(filter_snapshot_envelope(&mk("goodpeer00000002", pub_drop.clone(), 10), "selfnode00000001", &revoked_nodes, &allowlist, 3600, 11_000).is_none());
+        let future = PeerSyncEnvelope { created_at_ms: 400_000, ..mk("goodpeer00000002", pub_drop, 600) };
+        assert!(filter_snapshot_envelope(&future, "selfnode00000001", &revoked_nodes, &allowlist, 3600, 2_000).is_none());
         let local_act = EnforcementAction::RevokeCredential { canary_id: CanaryId([1; 8]), token_hash: [2; 32] };
         assert!(filter_snapshot_envelope(&mk("goodpeer00000002", local_act, 600), "selfnode00000001", &revoked_nodes, &allowlist, 3600, 2_000).is_none());
     }

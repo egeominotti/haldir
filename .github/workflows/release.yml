@@ -89,7 +89,12 @@ jobs:
           readelf -h "$BIN" | grep -E 'Type:|Machine:'
           readelf -Wl "$BIN" | grep -E 'GNU_RELRO|GNU_STACK|INTERP' || true
           readelf -Wl "$BIN" | grep -q 'GNU_RELRO'
-          ! readelf -Wl "$BIN" | grep -qE 'GNU_STACK.*RWE'
+          # `! cmd | grep` never stops a step under `bash -e`; refute does. The assignments stop it
+          # when readelf itself fails.
+          refute() { if grep -qE "$1" <<<"$2"; then echo "::error::ELF check failed: found $1" >&2; exit 1; fi; }
+          SEGMENTS="$(readelf -Wl "$BIN")"
+          DYNAMIC="$(readelf -d "$BIN")"
+          refute 'GNU_STACK.*RWE' "$SEGMENTS"
           case "${{ matrix.target }}" in
             *-gnu)
               readelf -h "$BIN" | grep -q 'Type:[[:space:]]*DYN'
@@ -97,15 +102,15 @@ jobs:
               ;;
             x86_64-unknown-linux-musl)
               readelf -h "$BIN" | grep -q 'Type:[[:space:]]*DYN'
-              ! readelf -Wl "$BIN" | grep -q 'INTERP'
-              ! readelf -d "$BIN" | grep -q 'NEEDED'
+              refute 'INTERP' "$SEGMENTS"
+              refute 'NEEDED' "$DYNAMIC"
               ;;
             aarch64-unknown-linux-musl)
               # rustc 1.98 links aarch64-unknown-linux-musl with crt1.o (ET_EXEC);
               # upstream rust-lang/rust@d1b11adef2 enables static-pie (rcrt1.o / ET_DYN) in newer rustc.
               readelf -h "$BIN" | grep -qE 'Type:[[:space:]]*(DYN|EXEC)'
-              ! readelf -Wl "$BIN" | grep -q 'INTERP'
-              ! readelf -d "$BIN" | grep -q 'NEEDED'
+              refute 'INTERP' "$SEGMENTS"
+              refute 'NEEDED' "$DYNAMIC"
               ;;
           esac
           mkdir -p dist/stage
@@ -197,17 +202,22 @@ jobs:
           readelf -h "$SENTINEL_BIN" | grep -E 'Type:|Machine:'
           readelf -Wl "$SENTINEL_BIN" | grep -E 'GNU_RELRO|GNU_STACK|INTERP' || true
           readelf -Wl "$SENTINEL_BIN" | grep -q 'GNU_RELRO'
-          ! readelf -Wl "$SENTINEL_BIN" | grep -qE 'GNU_STACK.*RWE'
+          # `! cmd | grep` never stops a step under `bash -e`; refute does. The assignments stop it
+          # when readelf itself fails.
+          refute() { if grep -qE "$1" <<<"$2"; then echo "::error::ELF check failed: found $1" >&2; exit 1; fi; }
+          SEGMENTS="$(readelf -Wl "$SENTINEL_BIN")"
+          DYNAMIC="$(readelf -d "$SENTINEL_BIN")"
+          refute 'GNU_STACK.*RWE' "$SEGMENTS"
           case "${{ matrix.target }}" in
             x86_64-unknown-linux-musl)
               readelf -h "$SENTINEL_BIN" | grep -q 'Type:[[:space:]]*DYN'
-              ! readelf -Wl "$SENTINEL_BIN" | grep -q 'INTERP'
-              ! readelf -d "$SENTINEL_BIN" | grep -q 'NEEDED'
+              refute 'INTERP' "$SEGMENTS"
+              refute 'NEEDED' "$DYNAMIC"
               ;;
             aarch64-unknown-linux-musl)
               readelf -h "$SENTINEL_BIN" | grep -qE 'Type:[[:space:]]*(DYN|EXEC)'
-              ! readelf -Wl "$SENTINEL_BIN" | grep -q 'INTERP'
-              ! readelf -d "$SENTINEL_BIN" | grep -q 'NEEDED'
+              refute 'INTERP' "$SEGMENTS"
+              refute 'NEEDED' "$DYNAMIC"
               ;;
           esac
           rm -rf dist/stage
@@ -278,17 +288,22 @@ jobs:
           "$TRAIN_BIN" --help >/dev/null
           readelf -h "$TRAIN_BIN" | grep -E 'Type:|Machine:'
           readelf -Wl "$TRAIN_BIN" | grep -q 'GNU_RELRO'
-          ! readelf -Wl "$TRAIN_BIN" | grep -qE 'GNU_STACK.*RWE'
+          # `! cmd | grep` never stops a step under `bash -e`; refute does. The assignments stop it
+          # when readelf itself fails.
+          refute() { if grep -qE "$1" <<<"$2"; then echo "::error::ELF check failed: found $1" >&2; exit 1; fi; }
+          SEGMENTS="$(readelf -Wl "$TRAIN_BIN")"
+          DYNAMIC="$(readelf -d "$TRAIN_BIN")"
+          refute 'GNU_STACK.*RWE' "$SEGMENTS"
           case "${{ matrix.target }}" in
             x86_64-unknown-linux-musl)
               readelf -h "$TRAIN_BIN" | grep -q 'Type:[[:space:]]*DYN'
-              ! readelf -Wl "$TRAIN_BIN" | grep -q 'INTERP'
-              ! readelf -d "$TRAIN_BIN" | grep -q 'NEEDED'
+              refute 'INTERP' "$SEGMENTS"
+              refute 'NEEDED' "$DYNAMIC"
               ;;
             aarch64-unknown-linux-musl)
               readelf -h "$TRAIN_BIN" | grep -qE 'Type:[[:space:]]*(DYN|EXEC)'
-              ! readelf -Wl "$TRAIN_BIN" | grep -q 'INTERP'
-              ! readelf -d "$TRAIN_BIN" | grep -q 'NEEDED'
+              refute 'INTERP' "$SEGMENTS"
+              refute 'NEEDED' "$DYNAMIC"
               ;;
           esac
           rm -rf dist/stage
@@ -357,7 +372,10 @@ jobs:
           readelf -S target/bpfel-unknown-none/release/haldir-ebpf | grep -q '\.maps'
           readelf -S target/bpfel-unknown-none/release/haldir-ebpf | grep -q '\.BTF'
           readelf -S target/bpfel-unknown-none/release/haldir-ebpf | grep -q 'xdp'
-          ! readelf -S target/bpfel-unknown-none/release/haldir-ebpf | grep -q '\.debug_info'
+          if readelf -S target/bpfel-unknown-none/release/haldir-ebpf | grep -q '\.debug_info'; then
+            echo "::error::haldir-ebpf still carries DWARF debug info" >&2
+            exit 1
+          fi
           mkdir -p ../../dist
           cp target/bpfel-unknown-none/release/haldir-ebpf ../../dist/haldir-ebpf.o
 

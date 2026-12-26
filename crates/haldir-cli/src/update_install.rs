@@ -165,8 +165,11 @@ pub(crate) fn atomic_install_binary(
 
     let prev_path = prev_binary_path(target_bin);
     let had_prev = if target_bin.is_file() {
-        fs::copy(target_bin, &prev_path).map_err(|err| CliError::io(&prev_path, err))?;
-        let _ = set_exec_mode(&prev_path);
+        // A target that does not run must not replace the copy `--rollback` needs.
+        if !prev_path.is_file() || run_version_smoke(target_bin).is_ok() {
+            fs::copy(target_bin, &prev_path).map_err(|err| CliError::io(&prev_path, err))?;
+            let _ = set_exec_mode(&prev_path);
+        }
         true
     } else {
         false

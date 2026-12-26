@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 use serde::{Deserialize, Serialize};
 
 const MAX_JA4_LEN: usize = 128;
@@ -42,6 +42,19 @@ pub fn canonical_ip(ip: IpAddr) -> IpAddr {
         },
         IpAddr::V4(v4) => IpAddr::V4(v4),
     }
+}
+
+/// Rewrites a network of IPv4-mapped addresses (`::ffff:10.0.0.0/104`) as the IPv4 network that
+/// addresses from [`canonical_ip`] can match. Any other network is returned as written.
+pub fn canonical_net(net: IpNet) -> IpNet {
+    if let IpNet::V6(v6) = net
+        && let Some(v4_prefix) = v6.prefix_len().checked_sub(96)
+        && let Some(v4) = v6.network().to_ipv4_mapped()
+        && let Ok(v4_net) = Ipv4Net::new(v4, v4_prefix)
+    {
+        return IpNet::V4(v4_net);
+    }
+    net
 }
 
 fn is_trusted_proxy(peer_ip: IpAddr, trusted_proxies: &[IpNet]) -> bool {

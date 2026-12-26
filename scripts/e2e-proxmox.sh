@@ -64,6 +64,13 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# runner.py rejects a mistyped domain too, but only after a VM has been built for it.
+DOMAINS="$(printf '%s' "$DOMAINS" | tr '[:lower:]' '[:upper:]')"
+if [[ ! "$DOMAINS" =~ ^(ALL|(D0[1-9]|D1[0-9])(,(D0[1-9]|D1[0-9]))*)$ ]]; then
+  echo "Invalid --domains '${DOMAINS}' (expected a comma-separated list of D01..D19, or 'all')" >&2
+  exit 2
+fi
+
 destroy_vm() {
   echo "[haldir-e2e] Destroying ephemeral Proxmox VM ${VMID} (--purge)..."
   ssh -o BatchMode=yes -o ConnectTimeout=10 "$PROXMOX_HOST" \
@@ -75,9 +82,12 @@ if [ "$DESTROY_ONLY" = "1" ]; then
   exit 0
 fi
 
-if [ "$KEEP_VM" = "0" ]; then
-  trap destroy_vm EXIT
-fi
+SRC_TAR=""
+on_exit() {
+  [ -z "$SRC_TAR" ] || rm -f "$SRC_TAR"
+  [ "$KEEP_VM" != "0" ] || destroy_vm
+}
+trap on_exit EXIT
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="${ROOT_DIR}/tmp/e2e/${LABEL}"
@@ -129,7 +139,7 @@ tar -C "${ROOT_DIR}/scripts" -czf - e2e_suite | ssh -o BatchMode=yes -o ConnectT
 
 if [ "$LOCAL_SOURCE" = "1" ]; then
   echo "[haldir-e2e] Uploading local workspace snapshot to VM ${VMID} (${VM_IP})..."
-  SRC_TAR="$(mktemp /tmp/haldir-e2e-src-XXXXXX.tar.gz)"
+  SRC_TAR="$(mktemp /tmp/haldir-e2e-src.XXXXXX)"
   COPYFILE_DISABLE=1 tar -C "$ROOT_DIR" --exclude='./target' --exclude='./.git' --exclude='./docs-site/node_modules' --exclude='./tmp' -czf "$SRC_TAR" .
   scp -q -o BatchMode=yes -o ConnectTimeout=10 "$SRC_TAR" "${PROXMOX_HOST}:/tmp/haldir-e2e-src.tar.gz"
   rm -f "$SRC_TAR"

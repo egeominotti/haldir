@@ -1,6 +1,19 @@
 use std::collections::BTreeMap;
 
-use super::LlmTier;
+use super::{LlmTier, RouterLimits};
+use crate::policy::HaldirConfig;
+
+impl RouterLimits {
+    /// The limits for a server set up by `cfg`. Without a tier-2 endpoint no call may be routed there:
+    /// each would fail, and still use up session budget that tier 1 could have answered from.
+    pub fn for_config(cfg: &HaldirConfig) -> Self {
+        let mut limits = Self::from(&cfg.router);
+        if cfg.llm.tier2_endpoint.is_none() {
+            limits.max_concurrent_t2 = 0;
+        }
+        limits
+    }
+}
 
 /// Checked concurrency and session-budget allocation step.
 ///

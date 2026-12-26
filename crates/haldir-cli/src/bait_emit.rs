@@ -121,11 +121,14 @@ class HaldirBaitMiddleware {{\n\
         ),
         BaitFormat::Express => format!(
             "// Express / Connect / NestJS middleware (zero dependencies)\n\
+// The HTML comment needs Express (`res.send`); plain Connect gets the Link header only.\n\
 export function haldirBaitMiddleware(_req, res, next) {{\n\
   res.appendHeader('Link', '{link_value}');\n\
+  if (typeof res.send !== 'function') return next();\n\
   const origSend = res.send.bind(res);\n\
   res.send = (body) => {{\n\
-    const ct = String(res.getHeader('content-type') || '');\n\
+    // Express sets the type of a string body inside the original `send`.\n\
+    const ct = String(res.getHeader('content-type') || (typeof body === 'string' ? 'text/html' : ''));\n\
     if (typeof body === 'string' && ct.includes('text/html')) {{\n\
       return origSend(body.replace('</body>', '\\n{comment}\\n</body>'));\n\
     }}\n\
@@ -146,29 +149,33 @@ export function middleware() {{\n\
 // <div hidden dangerouslySetInnerHTML={{{{ __html: `{comment}` }}}} />\n"
         ),
         BaitFormat::Fastapi => format!(
-            "# FastAPI / Starlette ASGI middleware\n\
-from starlette.middleware.base import BaseHTTPMiddleware\n\
-class HaldirBaitMiddleware(BaseHTTPMiddleware):\n\
-    async def dispatch(self, request, call_next):\n\
-        response = await call_next(request)\n\
-        response.headers.append('Link', '{link_value}')\n\
-        return response\n\
-# Optional HTML footer comment for Jinja2/SSR templates:\n\
-# {comment}\n"
+            r#"# FastAPI / Starlette ASGI middleware
+from starlette.middleware.base import BaseHTTPMiddleware
+class HaldirBaitMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request, call_next):
+        response = await call_next(request)
+        response.headers.append('Link', '{link_value}')
+        return response
+# Optional HTML footer comment for Jinja2/SSR templates:
+# {comment}
+"#
         ),
         BaitFormat::Django => format!(
-            "# Django middleware (add to MIDDLEWARE in settings.py)\n\
-class HaldirBaitMiddleware:\n\
-    def __init__(self, get_response):\n\
-        self.get_response = get_response\n\
-    def __call__(self, request):\n\
-        response = self.get_response(request)\n\
-        link = '{link_value}'\n\
-        existing = response.headers.get('Link')\n\
-        response.headers['Link'] = f'{{existing}}, {{link}}' if existing else link\n\
-        if 'text/html' in response.get('Content-Type', '') and not response.streaming:\n\
-            response.content = response.content.replace(b'</body>', b'\\n{comment}\\n</body>', 1)\n\
-        return response\n"
+            r#"# Django middleware (add to MIDDLEWARE in settings.py)
+class HaldirBaitMiddleware:
+    def __init__(self, get_response):
+        self.get_response = get_response
+    def __call__(self, request):
+        response = self.get_response(request)
+        link = '{link_value}'
+        existing = response.headers.get('Link')
+        response.headers['Link'] = f'{{existing}}, {{link}}' if existing else link
+        if 'text/html' in response.get('Content-Type', '') and not response.streaming:
+            response.content = response.content.replace(b'</body>', b'\n{comment}\n</body>', 1)
+            if response.has_header('Content-Length'):
+                response.headers['Content-Length'] = str(len(response.content))
+        return response
+"#
         ),
         BaitFormat::Go => format!(
             "// Go net/http middleware (works with stdlib, Chi, Gin, Echo)\n\

@@ -281,6 +281,55 @@ async fn test_inline_proxy_transparent_mcp_passthrough() {
     let _ = upstream_shutdown.send(true);
 }
 
+/// Sends `pieces` one per second as a single `Content-Length` upload; returns the answer and its delay.
+async fn paced_upload(addr: SocketAddr, piece: Vec<u8>, pieces: usize) -> (String, Duration) {
+    let started = Instant::now();
+    let (mut rd, mut wr) = TcpStream::connect(addr).await.unwrap().into_split();
+    let head = format!(
+        "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        piece.len() * pieces
+    );
+    let writer = tokio::spawn(async move {
+        wr.write_all(head.as_bytes()).await?;
+        for _ in 0..pieces {
+            wr.write_all(&piece).await?;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        Ok::<_, std::io::Error>(wr)
+    });
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(40), rd.read_to_end(&mut answer)).await;
+    writer.abort();
+    (String::from_utf8_lossy(&answer).into_owned(), started.elapsed())
+}
+
+/// An upload that keeps moving may take longer than the 15 s an upstream has to answer. One that
+/// only trickles may not, or it would hold its inline permit for ever.
+#[tokio::test]
+async fn test_inline_slow_upload_completes_while_a_trickled_one_is_cut() {
+    let upstream = Router::new().route(
+        "/upload",
+        post(|body: axum::body::Bytes| async move { format!("received {}", body.len()) }),
+    );
+    let (up_addr, up_shutdown) = spawn_upstream(upstream).await;
+    let mut policy = base_policy(DeploymentMode::Inline);
+    policy.http.upstream_url = Some(format!("http://{up_addr}"));
+    let (deps, _) = test_deps(Vec::new(), CanaryEngine::new(test_keyring(), Vec::new()), None, None);
+    let (addr, _admin, shutdown) = spawn_haldir(HttpServerConfig::new(policy), deps).await;
+
+    let ((steady, _), (trickled, cut_after)) = tokio::join!(
+        paced_upload(addr, vec![b'u'; 32 * 1024], 17),
+        paced_upload(addr, vec![b'u'; 1], 60),
+    );
+    assert!(steady.starts_with("HTTP/1.1 200"), "a steady 17 s upload was cut: {steady}");
+    assert!(steady.ends_with(&format!("received {}", 17 * 32 * 1024)), "incomplete upload: {steady}");
+    assert!(trickled.starts_with("HTTP/1.1 504"), "a 1 byte/s upload must be cut: {trickled}");
+    assert!(cut_after < Duration::from_secs(20), "a 1 byte/s upload was held for {cut_after:?}");
+
+    let _ = shutdown.send(true);
+    let _ = up_shutdown.send(true);
+}
+
 #[tokio::test]
 async fn test_forward_auth_check_allow_block_tarpit_and_spoof_rejection() {
     let dir = TempDir::new().unwrap();
@@ -884,6 +933,59 @@ async fn test_external_canary_ingest_endpoint() {
     store.close_async().await.unwrap();
 }
 
+/// Shadow mode observes. The other detectors record an audit-only command there; this endpoint
+/// banned the address and revoked the credential, in memory and through every outbound driver.
+#[tokio::test]
+async fn test_external_canary_ingest_in_shadow_mode_only_records() {
+    let dir = TempDir::new().unwrap();
+    let store = SqliteStore::open(&dir.path().join("haldir.db")).unwrap();
+    let mut policy = base_policy(DeploymentMode::ForwardAuth);
+    policy.shadow_mode = true;
+    let (deps, ban_table) = test_deps(
+        Vec::new(),
+        CanaryEngine::new(test_keyring(), Vec::new()),
+        Some(store.clone()),
+        Some(INGEST_SECRET.to_vec()),
+    );
+    let (_main_addr, admin_addr, shutdown) = spawn_haldir(HttpServerConfig::new(policy), deps).await;
+
+    let token = "AKIAEXAMPLESHADOW000";
+    let token_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    let body = serde_json::to_vec(&json!({
+        "kind": "aws_access_key", "token": token, "source": "aws_cloudtrail", "actor_ip": "198.51.100.99"
+    }))
+    .unwrap();
+    let resp = reqwest::Client::new()
+        .post(format!("http://{admin_addr}/_haldir/ingest/canary-trip"))
+        .header("Content-Type", "application/json")
+        .header("X-Haldir-Signature-256", compute_hmac_sha256_header(INGEST_SECRET, &body).unwrap())
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let answer: Value = resp.json().await.unwrap();
+
+    for (ip, credential) in [([198, 51, 100, 99], None), ([203, 0, 113, 250], Some(token_hash))] {
+        let actor = ActorKey::Ip(IpAddr::V4(Ipv4Addr::from(ip)));
+        assert_eq!(ban_table.check(&actor, credential, now_ms()), BanVerdict::Allow, "{ip:?}");
+    }
+    let pending = store.claim_pending_outbox_async(now_ms() + 1000, 10).await.unwrap();
+    assert!(
+        matches!(pending.as_slice(), [row] if matches!(row.action, EnforcementAction::AuditOnly { .. })),
+        "nothing to enforce may be queued: {pending:?}"
+    );
+    // The trip itself is still recorded, with its true decision.
+    let events = store.list_audit_events_async(10).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!((events[0].decision.as_str(), events[0].shadow_mode), ("audit_only", true));
+    assert_eq!(events[0].containment, haldir_core::ContainmentState::Monitored);
+    assert_eq!(answer["status"], "shadow_audit_only");
+
+    let _ = shutdown.send(true);
+    store.close_async().await.unwrap();
+}
+
 #[tokio::test]
 async fn test_vlm_trap_does_not_downgrade_blocked_actor_to_tarpit() {
     let mut policy = base_policy(DeploymentMode::Standalone);
@@ -1401,6 +1503,49 @@ async fn test_tarpit_stream_releases_permit_immediately_on_client_disconnect() {
         "tarpit permit should release immediately on client disconnect instead of waiting 30s"
     );
 
+    let _ = shutdown.send(true);
+}
+
+/// A client that keeps feeding an SSE session it never reads must lose the tarpit permit like one
+/// that stays silent.
+#[tokio::test]
+async fn test_unread_sse_session_releases_its_permit_even_while_it_is_fed() {
+    let mut policy = base_policy(DeploymentMode::Standalone);
+    policy.http.tarpit_permits = 1;
+    policy.http.tarpit_idle_timeout_secs = 1;
+    let (deps, _) = test_deps(Vec::new(), CanaryEngine::new(test_keyring(), Vec::new()), None, None);
+    let (addr, _admin, shutdown) = spawn_haldir(HttpServerConfig::new(policy), deps).await;
+
+    let mut unread = TcpStream::connect(addr).await.unwrap();
+    unread.write_all(b"GET /sse HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.unwrap();
+    let mut head = String::new();
+    while !head.contains("sessionId=") || !head.ends_with("\n\n\r\n") {
+        let mut buf = [0u8; 1024];
+        let n = tokio::time::timeout(Duration::from_secs(2), unread.read(&mut buf))
+            .await
+            .expect("SSE endpoint event")
+            .unwrap();
+        assert!(n > 0, "SSE stream ended early: {head}");
+        head.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    let messages = head.lines().find_map(|l| l.strip_prefix("data:")).map(str::trim).unwrap().to_owned();
+
+    let client = reqwest::Client::new();
+    let big_id = "i".repeat(60_000);
+    for _ in 0..200 {
+        let fed = client
+            .post(format!("http://{addr}{messages}"))
+            .json(&json!({ "jsonrpc": "2.0", "id": big_id, "method": "ping" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fed.status(), StatusCode::OK);
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let second = client.get(format!("http://{addr}/sse")).send().await.unwrap();
+    assert_eq!(second.status(), StatusCode::OK, "the unread session still holds the only tarpit permit");
+    drop(unread);
     let _ = shutdown.send(true);
 }
 

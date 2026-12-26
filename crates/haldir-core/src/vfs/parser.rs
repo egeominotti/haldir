@@ -1,3 +1,4 @@
+use super::path::DEFAULT_HOME;
 use super::{MAX_SHELL_OUTPUT_BYTES, ShellOutput};
 
 /// Appends up to `max_bytes - buf.len()` bytes of `s` onto `buf`, truncating at a valid UTF-8
@@ -53,16 +54,115 @@ pub(super) struct Redirect {
     pub(super) append: bool,
 }
 
+/// Collects the errors of a command that goes on with its other operands after a failing one.
+#[derive(Default)]
+pub(super) struct OperandErrors {
+    stderr: String,
+    failed: bool,
+}
+
+impl OperandErrors {
+    pub(super) fn warn(&mut self, line: &str) {
+        let _ = push_bounded(&mut self.stderr, line, MAX_SHELL_OUTPUT_BYTES);
+    }
+
+    pub(super) fn fail(&mut self, line: &str) {
+        self.warn(line);
+        self.failed = true;
+    }
+
+    pub(super) fn into_output(self) -> ShellOutput {
+        ShellOutput {
+            stdout: String::new(),
+            stderr: self.stderr,
+            exit_code: i32::from(self.failed),
+        }
+    }
+}
+
+/// One word of a command line after quote removal and tilde expansion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Word {
+    pub(super) text: String,
+    /// The word as a filename pattern, with its quoted characters escaped by a backslash. Set only
+    /// if it has an unquoted wildcard.
+    pub(super) pattern: Option<String>,
+}
+
+#[derive(Default)]
+struct WordBuilder {
+    text: String,
+    pattern: String,
+    started: bool,
+    has_wildcard: bool,
+    /// Length of `text` at the first quoting character.
+    quoted_at: Option<usize>,
+}
+
+impl WordBuilder {
+    fn quote(&mut self) {
+        self.started = true;
+        self.quoted_at.get_or_insert(self.text.len());
+    }
+
+    fn push(&mut self, ch: char) {
+        self.started = true;
+        self.has_wildcard |= matches!(ch, '*' | '?' | '[');
+        self.text.push(ch);
+        self.pattern.push(ch);
+    }
+
+    fn push_quoted(&mut self, ch: char) {
+        if matches!(ch, '*' | '?' | '[' | ']' | '-' | '!' | '^' | '\\') {
+            self.pattern.push('\\');
+        }
+        self.text.push(ch);
+        self.pattern.push(ch);
+    }
+
+    /// Ends the word, if one was started. A leading `~` or `~user` becomes a home directory unless
+    /// a part of it is quoted.
+    fn finish(&mut self, home: &str) -> Option<Word> {
+        let mut word = std::mem::take(self);
+        if !word.started {
+            return None;
+        }
+        let user_len = word.text.find('/').unwrap_or(word.text.len());
+        if word.quoted_at.is_none_or(|at| at > user_len) {
+            let directory = match word.text.get(..user_len) {
+                Some("~") => Some(home),
+                Some("~root") => Some("/root"),
+                Some("~deploy") => Some(DEFAULT_HOME),
+                _ => None,
+            };
+            if let Some(directory) = directory {
+                word.text.replace_range(..user_len, directory);
+                word.pattern.replace_range(..user_len, directory);
+            }
+        }
+        Some(Word {
+            text: word.text,
+            pattern: word.has_wildcard.then_some(word.pattern),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ParsedCommand {
-    pub(super) tokens: Vec<String>,
+    pub(super) words: Vec<Word>,
     pub(super) redirect: Option<Redirect>,
 }
 
-pub(super) fn tokenize_command(input: &str) -> Result<ParsedCommand, ()> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_token = false;
+/// Whether a `$` before `next` starts an expansion. Otherwise it is an ordinary character, as in
+/// `grep "^$"`.
+fn starts_expansion(next: Option<&char>) -> bool {
+    next.is_some_and(|c| c.is_alphanumeric() || "_{([*@#?$!-".contains(*c))
+}
+
+/// Splits a simple command into words. `home` is what a leading `~` stands for.
+pub(super) fn tokenize_command(input: &str, home: &str) -> Result<ParsedCommand, ()> {
+    let mut words = Vec::new();
+    let mut current = WordBuilder::default();
     let mut in_single = false;
     let mut in_double = false;
     let mut redirect: Option<Redirect> = None;
@@ -71,24 +171,24 @@ pub(super) fn tokenize_command(input: &str) -> Result<ParsedCommand, ()> {
     let chars: Vec<char> = input.chars().collect();
     let mut idx = 0usize;
 
-    let flush_token = |tokens: &mut Vec<String>,
-                       current: &mut String,
-                       in_token: &mut bool,
+    let flush_token = |words: &mut Vec<Word>,
+                       current: &mut WordBuilder,
                        redirect: &mut Option<Redirect>,
                        expect_redirect_target: &mut Option<bool>|
      -> Result<(), ()> {
-        if !*in_token {
+        let Some(word) = current.finish(home) else {
             return Ok(());
-        }
-        let val = std::mem::take(current);
-        *in_token = false;
+        };
         if let Some(append) = expect_redirect_target.take() {
             if redirect.is_some() {
                 return Err(());
             }
-            *redirect = Some(Redirect { path: val, append });
+            *redirect = Some(Redirect {
+                path: word.text,
+                append,
+            });
         } else {
-            tokens.push(val);
+            words.push(word);
         }
         Ok(())
     };
@@ -98,7 +198,7 @@ pub(super) fn tokenize_command(input: &str) -> Result<ParsedCommand, ()> {
             if ch == '\'' {
                 in_single = false;
             } else {
-                current.push(ch);
+                current.push_quoted(ch);
             }
             idx = idx.saturating_add(1);
             continue;
@@ -107,15 +207,20 @@ pub(super) fn tokenize_command(input: &str) -> Result<ParsedCommand, ()> {
             match ch {
                 '"' => in_double = false,
                 '\\' => {
-                    if let Some(&next) = chars.get(idx.saturating_add(1)) {
-                        current.push(next);
-                        idx = idx.saturating_add(1);
-                    } else {
-                        return Err(());
+                    // Inside double quotes a backslash is dropped only before these characters.
+                    match chars.get(idx.saturating_add(1)) {
+                        Some(&next @ ('$' | '`' | '"' | '\\')) => {
+                            current.push_quoted(next);
+                            idx = idx.saturating_add(1);
+                        }
+                        Some('\n') => idx = idx.saturating_add(1),
+                        Some(_) => current.push_quoted(ch),
+                        None => return Err(()),
                     }
                 }
-                '$' | '`' => return Err(()),
-                other => current.push(other),
+                '`' => return Err(()),
+                '$' if starts_expansion(chars.get(idx.saturating_add(1))) => return Err(()),
+                other => current.push_quoted(other),
             }
             idx = idx.saturating_add(1);
             continue;
@@ -124,25 +229,24 @@ pub(super) fn tokenize_command(input: &str) -> Result<ParsedCommand, ()> {
         match ch {
             ' ' | '\t' => {
                 flush_token(
-                    &mut tokens,
+                    &mut words,
                     &mut current,
-                    &mut in_token,
                     &mut redirect,
                     &mut expect_redirect_target,
                 )?;
             }
             '\'' => {
                 in_single = true;
-                in_token = true;
+                current.quote();
             }
             '"' => {
                 in_double = true;
-                in_token = true;
+                current.quote();
             }
             '\\' => {
                 if let Some(&next) = chars.get(idx.saturating_add(1)) {
-                    current.push(next);
-                    in_token = true;
+                    current.quote();
+                    current.push_quoted(next);
                     idx = idx.saturating_add(1);
                 } else {
                     return Err(());
@@ -150,9 +254,8 @@ pub(super) fn tokenize_command(input: &str) -> Result<ParsedCommand, ()> {
             }
             '>' => {
                 flush_token(
-                    &mut tokens,
+                    &mut words,
                     &mut current,
-                    &mut in_token,
                     &mut redirect,
                     &mut expect_redirect_target,
                 )?;
@@ -165,10 +268,11 @@ pub(super) fn tokenize_command(input: &str) -> Result<ParsedCommand, ()> {
                 }
                 expect_redirect_target = Some(append);
             }
-            '|' | ';' | '&' | '<' | '`' | '$' | '\n' | '\r' => return Err(()),
+            '|' | ';' | '&' | '<' | '`' | '\n' | '\r' => return Err(()),
+            '$' if matches!(chars.get(idx.saturating_add(1)), Some('\'' | '"')) => return Err(()),
+            '$' if starts_expansion(chars.get(idx.saturating_add(1))) => return Err(()),
             other => {
                 current.push(other);
-                in_token = true;
             }
         }
         idx = idx.saturating_add(1);
@@ -178,9 +282,8 @@ pub(super) fn tokenize_command(input: &str) -> Result<ParsedCommand, ()> {
         return Err(());
     }
     flush_token(
-        &mut tokens,
+        &mut words,
         &mut current,
-        &mut in_token,
         &mut redirect,
         &mut expect_redirect_target,
     )?;
@@ -188,5 +291,5 @@ pub(super) fn tokenize_command(input: &str) -> Result<ParsedCommand, ()> {
         return Err(());
     }
 
-    Ok(ParsedCommand { tokens, redirect })
+    Ok(ParsedCommand { words, redirect })
 }

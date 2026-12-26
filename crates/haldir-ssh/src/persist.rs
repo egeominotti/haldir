@@ -17,6 +17,7 @@ use tracing::warn;
 
 use crate::auth_policy::SshAuthPolicy;
 use crate::config::{SshEnvCanaries, now_unix_ms};
+use crate::session_limits::SessionsPerIp;
 
 const MAX_TRACKED_ACTORS: usize = 4096;
 const MIN_SESSION_RETENTION_MS: u64 = 86_400_000;
@@ -55,6 +56,8 @@ pub(crate) struct SshState {
     pub(crate) auth_attempts: Arc<Mutex<HashMap<ActorKey, u32>>>,
     pub(crate) vfs_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) session_permits: Arc<Semaphore>,
+    pub(crate) sessions_per_ip: Arc<SessionsPerIp>,
+    pub(crate) login_grace: Duration,
     pub(crate) tarpit_permits: Arc<Semaphore>,
     pub(crate) tarpit_interval: Duration,
     pub(crate) tarpit_max_lines: usize,

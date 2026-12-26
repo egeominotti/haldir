@@ -126,6 +126,19 @@ pub struct StoreSnapshot {
     pub active_enforcements: usize,
     pub recent_events: Vec<String>,
     pub coordinated_campaigns: Vec<CoordinatedCampaign>,
+    pub unreadable_events: usize,
+}
+
+impl StoreSnapshot {
+    /// Tells the operator that the event list has gaps.
+    pub(crate) fn note(&self) -> Option<String> {
+        (self.unreadable_events > 0).then(|| {
+            format!(
+                "{} saved events left out: this version cannot read them (damaged, or saved by a newer version)",
+                self.unreadable_events
+            )
+        })
+    }
 }
 
 /// Extended store payload used by the interactive `ratatui` dashboard.

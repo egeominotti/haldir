@@ -17,6 +17,7 @@ ebpf = ["dep:aya", "dep:rustix", "haldir-ebpf-common/user"]
 arc-swap = { workspace = true }
 base64 = { workspace = true }
 fips204 = { workspace = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 haldir-core = { path = "../haldir-core" }
 haldir-ebpf-common = { path = "../haldir-ebpf-common" }
 haldir-storage = { path = "../haldir-storage" }
@@ -31,7 +32,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 subtle = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 tracing = { workspace = true }
 webpki-roots = "1.0"
 

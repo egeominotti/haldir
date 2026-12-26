@@ -6,7 +6,7 @@ use haldir_ebpf_common::{BlockEntry, CidrBlockEntry, Ipv6Key, XdpStats};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
 use super::{
-    build_xdp_allowlist_keys, xdp_v4_key_is_allowlisted_normalized,
+    build_xdp_allowlist_keys, expired_xdp_keys, xdp_v4_key_is_allowlisted_normalized,
     xdp_v6_key_is_allowlisted_normalized,
 };
 use crate::EnforceError;
@@ -190,6 +190,40 @@ pub(super) fn purge_allowlisted_cidr_blocklist(
         cidr_v6.remove(&key).map_err(|err| EnforceError::Ebpf(format!("BLOCKLIST_CIDR_V6 purge: {err}")))?;
     }
     Ok(())
+}
+
+/// Removes the prefixes whose ban is over at `now_ns` from the trie called `name`.
+pub(super) fn purge_expired_cidrs<K: aya::Pod>(
+    trie: &mut LpmTrie<MapData, K, CidrBlockEntry>,
+    name: &str,
+    now_ns: u64,
+) -> Result<(), EnforceError> {
+    let mut entries = Vec::new();
+    for entry in trie.iter() {
+        let (key, value) = entry.map_err(|err| EnforceError::Ebpf(format!("{name} scan: {err}")))?;
+        entries.push((key, value.to_block_entry()));
+    }
+    for key in expired_xdp_keys(entries, now_ns) {
+        trie.remove(&key).map_err(|err| EnforceError::Ebpf(format!("{name} expired purge: {err}")))?;
+    }
+    Ok(())
+}
+
+/// Inserts `entry`. A full trie refuses it, unlike the LRU maps: then prefixes whose ban is over
+/// make room, and it is tried once more.
+pub(super) fn insert_cidr<K: aya::Pod>(
+    trie: &mut LpmTrie<MapData, K, CidrBlockEntry>,
+    name: &str,
+    key: &LpmKey<K>,
+    entry: BlockEntry,
+    now_ns: u64,
+) -> Result<(), EnforceError> {
+    let entry = CidrBlockEntry::from_block_entry(entry);
+    if trie.insert(key, &entry, 0).is_ok() {
+        return Ok(());
+    }
+    purge_expired_cidrs(trie, name, now_ns)?;
+    trie.insert(key, &entry, 0).map_err(|err| EnforceError::Ebpf(format!("{name} insert: {err}")))
 }
 
 pub(super) fn monotonic_clock_ns() -> Result<u64, EnforceError> {

@@ -598,6 +598,46 @@ fn test_tetragon_file_sigkill_targets_workload_not_external_ip() {
     )));
 }
 
+/// `ReportKernelPolicy` in `HaldirSafety.tla`: a detect-only policy is recorded and changes
+/// neither the containment of the workload, whatever it is, nor its epoch.
+#[test]
+fn test_detect_only_kernel_policy_reports_and_never_isolates() {
+    let workload = ActorKey::Workload {
+        cluster: "prod".to_owned(),
+        namespace: "shop".to_owned(),
+        pod: "php-0".to_owned(),
+        pod_ip: None,
+    };
+    let report = || Observation::KernelPolicyReported {
+        workload: workload.clone(),
+        rule: "haldir-anti-rce".to_owned(),
+    };
+    let mut isolated = ActorState::new(workload.clone());
+    isolated.containment = ContainmentState::Blocked;
+    isolated.expires_at_ms = 5_000;
+    isolated.offense_count = 1;
+    for shadow in [false, true] {
+        for before in [ActorState::new(workload.clone()), isolated.clone()] {
+            let was_isolated = before.containment == ContainmentState::Blocked;
+            let (after, effects) = evaluate(before.clone(), report(), VirtualTimestamp(1_000), &inline_config(shadow));
+            assert_eq!(after, before);
+            assert_eq!(effects.contains(&CoreEffect::DenyBlocked), was_isolated, "{effects:?}");
+            assert!(matches!(
+                enforcement_actions(&effects)[..],
+                [EnforcementAction::AuditOnly { reason }]
+                    if reason == "kernel_policy_detected:haldir-anti-rce prod/shop/php-0"
+            ), "{effects:?}");
+            assert!(effects.iter().any(|effect| matches!(
+                effect,
+                CoreEffect::EmitAudit(audit) if audit.shadow_mode == shadow && audit.reason == "kernel_canary_tripped"
+            )), "{effects:?}");
+        }
+    }
+    // Once the ban is over, a report does not keep it alive.
+    let (after, _) = evaluate(isolated, report(), VirtualTimestamp(5_000), &inline_config(false));
+    assert_eq!((after.containment, after.offense_count), (ContainmentState::Monitored, 1));
+}
+
 #[test]
 fn test_enforcement_types_serde_and_idempotency_key_canonical() {
     let action_v4 = EnforcementAction::DropIp {
@@ -666,7 +706,9 @@ fn arb_canary_kind() -> impl Strategy<Value = CanaryKind> {
 }
 
 fn arb_observation(workload: ActorKey) -> impl Strategy<Value = Observation> {
+    let reported = workload.clone();
     prop_oneof![
+        Just(Observation::KernelPolicyReported { workload: reported, rule: "fuzz-detect".to_owned() }),
         Just(Observation::NormalRequest),
         Just(Observation::DecoyProbe),
         Just(Observation::HoneypotCheckProbe),
@@ -686,6 +728,7 @@ fn arb_observation(workload: ActorKey) -> impl Strategy<Value = Observation> {
 
 fn arb_non_canary_observation() -> impl Strategy<Value = Observation> {
     prop_oneof![
+        Just(Observation::KernelPolicyReported { workload: ActorKey::Ip(test_ip(99)), rule: "fuzz-detect".to_owned() }),
         Just(Observation::NormalRequest),
         Just(Observation::DecoyProbe),
         Just(Observation::HoneypotCheckProbe),
@@ -894,4 +937,39 @@ fn test_exploit_trap_semantic_canary_preserves_exploit_reason_in_audit() {
         _ => None,
     });
     assert_eq!(shadow_reason, Some("shadow_exploit_trap:ssrf_cloud_metadata"));
+}
+
+fn class_after_steady_probes(classifier_toml: &str) -> ActorClass {
+    let policy = HaldirConfig::from_toml(&format!("[classifier]\n{classifier_toml}\n"))
+        .expect("an existing configuration must keep loading");
+    let mut state = ActorState::new(ActorKey::Ip(test_ip(63)));
+    for i in 0..500u64 {
+        state = evaluate(state, Observation::DecoyProbe, VirtualTimestamp(i * 50), &policy).0;
+    }
+    state.class
+}
+
+#[test]
+fn scanner_is_detected_when_min_events_exceeds_the_observation_window() {
+    for toml in [
+        "",
+        "scanner_min_events = 16",
+        "scanner_min_events = 17",
+        "inter_arrival_window = 4",
+        "scanner_min_events = 4\ninter_arrival_window = 4",
+    ] {
+        assert_eq!(class_after_steady_probes(toml), ActorClass::Scanner, "[classifier] {toml:?}");
+    }
+}
+
+#[test]
+fn scanner_min_events_below_the_window_is_used_as_written() {
+    let policy = HaldirConfig::from_toml("[classifier]\nscanner_min_events = 12\n").expect("config");
+    let mut state = ActorState::new(ActorKey::Ip(test_ip(64)));
+    for i in 0..12u64 {
+        state = evaluate(state, Observation::DecoyProbe, VirtualTimestamp(i * 50), &policy).0;
+        assert_ne!(state.class, ActorClass::Scanner, "11 intervals are below the threshold of 12");
+    }
+    state = evaluate(state, Observation::DecoyProbe, VirtualTimestamp(600), &policy).0;
+    assert_eq!(state.class, ActorClass::Scanner);
 }

@@ -10,6 +10,7 @@ use tracing::warn;
 use crate::cli::ReportFormatArg;
 use crate::config_lookup::load_located_config;
 use crate::error::CliError;
+use crate::ops_cmd::config_with_resolved_database;
 use crate::peer_anti_entropy::build_peer_mesh_client_for_config;
 use crate::report::{ReportOptions, build_forensic_report_with_extra_audits, render_json, render_markdown};
 use crate::secrets::load_secrets_for_config;
@@ -30,7 +31,7 @@ pub async fn run_fleet_report(opts: ReportOptions) -> Result<String, CliError> {
     let mut remote_events: Vec<AuditRecord> = Vec::new();
     let mut peers_included = 0usize;
     if !cfg.enforce.peer_urls.is_empty() {
-        let secrets = load_secrets_for_config(&cfg)?;
+        let secrets = load_secrets_for_config(&config_with_resolved_database(&cfg_path, &cfg))?;
         if let Some(client) = build_peer_mesh_client_for_config(&cfg, &secrets)? {
             for peer_url in client.peer_urls() {
                 match client.fetch_audit(&peer_url).await {
@@ -98,6 +99,7 @@ fn dedup_remote_audits(events: Vec<AuditRecord>) -> Vec<AuditRecord> {
     for ev in events {
         let key = (
             ev.timestamp_ms,
+            ev.actor.clone(),
             ev.decision.clone(),
             ev.reason.clone(),
             ev.canary_id,
@@ -107,4 +109,30 @@ fn dedup_remote_audits(events: Vec<AuditRecord>) -> Vec<AuditRecord> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use haldir_core::{ActorClass, ActorKey, ContainmentState};
+
+    use super::*;
+
+    #[test]
+    fn only_exact_copies_of_a_peer_event_are_dropped() {
+        let event = |last: u8| AuditRecord {
+            timestamp_ms: 1_800_000_000_000,
+            actor: ActorKey::Ip([198, 51, 100, last].into()),
+            actor_class: ActorClass::Scanner,
+            containment: ContainmentState::Blocked,
+            offense_count: 1,
+            canary_id: None,
+            canary_kind: None,
+            action: None,
+            decision: "deny_blocked".to_owned(),
+            shadow_mode: false,
+            reason: "[peer:a1b2] hard_canary_tripped".to_owned(),
+        };
+        let kept = dedup_remote_audits(vec![event(1), event(2), event(1)]);
+        assert_eq!(kept, [event(1), event(2)], "two hosts of one scan are two attackers");
+    }
 }

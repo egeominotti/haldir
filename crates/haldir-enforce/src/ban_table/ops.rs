@@ -3,8 +3,10 @@ use std::net::IpAddr;
 use std::sync::{Arc, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(crate) use haldir_core::canonical_net as canonicalize_net;
 use haldir_core::{ActorKey, EnforcementAction, EnforcementCommand, canonical_ip};
-use ipnet::{IpNet, Ipv4Net};
+use ipnet::IpNet;
+use tracing::warn;
 
 use crate::encode_hex_lower;
 
@@ -17,18 +19,23 @@ pub(crate) fn is_allowlisted(allowlist: &[IpNet], ip: IpAddr) -> bool {
     allowlist.iter().any(|net| net.contains(&canonical))
 }
 
-pub(crate) fn canonicalize_net(net: IpNet) -> IpNet {
-    match net {
-        IpNet::V6(v6) if v6.prefix_len() >= 96 => {
-            if let Some(v4) = v6.network().to_ipv4_mapped()
-                && let Ok(v4_net) = Ipv4Net::new(v4, v6.prefix_len() - 96)
-            {
-                return IpNet::V4(v4_net);
-            }
-            IpNet::V6(v6)
-        }
-        other => other,
+/// Returns `true` if a driver that blocks `net` as a whole must leave it alone: it is allowlisted,
+/// or an allowlisted address lies in it. The ban table and XDP check each address, and still
+/// enforce the ban on the others.
+pub(crate) fn is_prefix_exempt(allowlist: &[IpNet], net: IpNet, driver: &str) -> bool {
+    if allowlist.iter().any(|allowed| allowed.contains(&net)) {
+        return true;
     }
+    let inside = allowlist.iter().find(|allowed| net.contains(*allowed));
+    if let Some(allowed) = inside {
+        warn!(
+            prefix = %net,
+            allowlisted = %allowed,
+            driver,
+            "banned prefix contains an allowlisted address: left out here, enforced by the ban table and XDP only"
+        );
+    }
+    inside.is_some()
 }
 
 fn prune_rule_map<K: Eq + std::hash::Hash + Clone>(
@@ -40,6 +47,12 @@ fn prune_rule_map<K: Eq + std::hash::Hash + Clone>(
     }
     Arc::make_mut(map).retain(|_, entry| entry.is_active(now_ms));
     true
+}
+
+const PRUNE_INTERVAL: u64 = 256;
+
+pub(super) const fn crossed_prune_interval(prev: u64, count: u64) -> bool {
+    count >= PRUNE_INTERVAL - (prev % PRUNE_INTERVAL)
 }
 
 pub(super) fn prune_expired(snapshot: &mut BanSnapshot, now_ms: u64) -> bool {
@@ -131,7 +144,7 @@ pub(super) fn reserve_batch_maps(
     reserve_map(&mut snapshot.revoked_credentials, cred, max_entries);
 }
 
-fn now_unix_ms() -> u64 {
+pub(super) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -149,17 +162,10 @@ pub struct ActiveBanInfo {
 
 impl BanTable {
     /// Atomically removes any IP-level ban and all session-level bans associated with
-    /// canonical `ip`, recording a wall-clock unban tombstone so stale pre-unban directives
-    /// cannot resurrect it. Returns the total number of removed entries.
-    pub fn unban_ip(&self, ip: IpAddr) -> usize {
-        self.unban_ip_at(ip, now_unix_ms())
-    }
-
-    /// Atomically removes any IP-level ban and all session-level bans associated with
     /// canonical `ip` and records a monotonic unban tombstone at `unbanned_at_ms` (bounded at
     /// `max_entries`, evicting the oldest tombstone timestamp if full). Also forgets the offences
     /// of the address (or of its IPv6 prefix). Returns the total number of removed entries.
-    pub fn unban_ip_at(&self, ip: IpAddr, unbanned_at_ms: u64) -> usize {
+    pub(super) fn lift_ip_at(&self, ip: IpAddr, unbanned_at_ms: u64) -> usize {
         self.forget_offenses(IpNet::from(canonical_ip(ip)));
         let _write_guard = self.write_mu.lock().unwrap_or_else(PoisonError::into_inner);
         let canon = canonical_ip(ip);
@@ -208,15 +214,9 @@ impl BanTable {
         removed
     }
 
-    /// Atomically removes a CIDR-level ban (canonicalized & truncated) and records a
-    /// wall-clock unban tombstone so stale pre-unban directives cannot resurrect it.
-    pub fn unban_cidr(&self, cidr: IpNet) -> usize {
-        self.unban_cidr_at(cidr, now_unix_ms())
-    }
-
     /// Atomically removes a CIDR-level ban at `unbanned_at_ms` with monotonic tombstoning and
     /// forgets the offences of every address in `cidr`.
-    pub fn unban_cidr_at(&self, cidr: IpNet, unbanned_at_ms: u64) -> usize {
+    pub(super) fn lift_cidr_at(&self, cidr: IpNet, unbanned_at_ms: u64) -> usize {
         self.forget_offenses(cidr);
         let _write_guard = self.write_mu.lock().unwrap_or_else(PoisonError::into_inner);
         let canon = canonicalize_net(cidr).trunc();

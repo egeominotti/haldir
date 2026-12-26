@@ -17,9 +17,6 @@ KNOWN_PROBE_EXACT = {
     "/.env",
     "/.git/config",
     "/.git/HEAD",
-    "/wp-login.php",
-    "/wp-admin",
-    "/xmlrpc.php",
     "/phpinfo.php",
     "/phpmyadmin",
     "/admin.php",
@@ -31,13 +28,17 @@ KNOWN_PROBE_EXACT = {
 KNOWN_PROBE_PREFIXES = (
     "/.git/",
     "/.env.",
-    "/wp-admin/",
-    "/wp-content/",
-    "/wp-includes/",
     "/cgi-bin/",
     "/phpmyadmin/",
     "/_haldir/",
 )
+
+# Scanners probe these on every site, but on a WordPress site its own editors use them too.
+WORDPRESS_EXACT = {"/wp-login.php", "/wp-admin", "/xmlrpc.php"}
+WORDPRESS_PREFIXES = ("/wp-admin/", "/wp-content/", "/wp-includes/")
+
+# Pages that take a password: excluding one would switch off every WAF check on it.
+LOGIN_SUFFIXES = ("/wp-login.php", "/xmlrpc.php")
 
 
 def normalize_path(raw: str) -> str:
@@ -54,6 +55,9 @@ def normalize_path(raw: str) -> str:
 
 # These kinds are raised by requests to many different paths, so mixed paths are expected.
 PATH_SCAN_KINDS = {"script_probe_flood", "not_found_probe_flood"}
+
+# Any other kind on a WordPress path looks at content, so it may be an editor saving a post.
+WORDPRESS_PROBE_KINDS = PATH_SCAN_KINDS | {"login_brute_force"}
 
 
 def detection_count(rec: dict) -> int:
@@ -74,6 +78,20 @@ def is_known_probe_path(path: str) -> bool:
     if lower in KNOWN_PROBE_EXACT:
         return True
     return any(lower.startswith(prefix) for prefix in KNOWN_PROBE_PREFIXES)
+
+
+def is_wordpress_path(path: str) -> bool:
+    lower = path.lower()
+    return lower in WORDPRESS_EXACT or lower.startswith(WORDPRESS_PREFIXES)
+
+
+def review_kinds(path: str, kinds: Counter) -> Counter:
+    """The detections on one path that an operator has to look at before promoting."""
+    if is_known_probe_path(path):
+        return Counter()
+    if is_wordpress_path(path):
+        return Counter({k: n for k, n in kinds.items() if k not in WORDPRESS_PROBE_KINDS})
+    return kinds
 
 
 def parse_args() -> argparse.Namespace:
@@ -124,7 +142,7 @@ def analyze_stream(lines, burst_threshold: int, top_n: int) -> dict:
     waf_by_fingerprint = Counter()
     waf_by_mode = Counter()
     waf_path_counts = Counter()
-    waf_path_kinds = defaultdict(set)
+    waf_path_kinds = defaultdict(Counter)
     waf_path_ips = defaultdict(set)
     unattributed_path_hits = 0
     unattributed_review_hits = 0
@@ -189,9 +207,9 @@ def analyze_stream(lines, burst_threshold: int, top_n: int) -> dict:
             unattributed_path_hits += count - path_hits
             if kind not in PATH_SCAN_KINDS:
                 unattributed_review_hits += count - path_hits
-            waf_path_kinds[path].add(kind)
+            waf_path_kinds[path][kind] += path_hits
             if isinstance(client_ip, str) and client_ip:
-                waf_path_ips[path].add(client_ip)
+                waf_path_ips[path, kind].add(client_ip)
         elif event == "internal_api_decoy":
             internal_api_decoy_total += 1
             route = str(rec.get("route") or "unknown")
@@ -205,6 +223,9 @@ def analyze_stream(lines, burst_threshold: int, top_n: int) -> dict:
             signal = str(rec.get("signal") or "unknown")
             ssh_lateral_signals[signal] += 1
 
+    def distinct_ips(path: str, kinds) -> int:
+        return len(set().union(*(waf_path_ips[path, kind] for kind in kinds)))
+
     sorted_paths = sorted(
         waf_path_counts.items(),
         key=lambda item: (-item[1], item[0]),
@@ -214,8 +235,8 @@ def analyze_stream(lines, burst_threshold: int, top_n: int) -> dict:
             "path": path,
             "count": count,
             "kinds": sorted(waf_path_kinds[path]),
-            "distinct_ips": len(waf_path_ips[path]),
-            "known_probe": is_known_probe_path(path),
+            "distinct_ips": distinct_ips(path, waf_path_kinds[path]),
+            "known_probe": not review_kinds(path, waf_path_kinds[path]),
         }
         for path, count in sorted_paths[: max(1, top_n)]
     ]
@@ -224,13 +245,15 @@ def analyze_stream(lines, burst_threshold: int, top_n: int) -> dict:
     candidate_exclude_paths = [
         {
             "path": path,
-            "count": count,
-            "kinds": sorted(waf_path_kinds[path]),
-            "distinct_ips": len(waf_path_ips[path]),
+            "count": sum(kinds.values()),
+            "kinds": sorted(kinds),
+            "distinct_ips": distinct_ips(path, kinds),
         }
-        for path, count in sorted_paths
-        if count >= threshold and not is_known_probe_path(path)
+        for path, kinds in ((p, review_kinds(p, waf_path_kinds[p])) for p, _ in sorted_paths)
+        if sum(kinds.values()) >= threshold
     ]
+    wordpress_candidates = [c for c in candidate_exclude_paths if is_wordpress_path(c["path"])]
+    benign_candidates = [c for c in candidate_exclude_paths if not is_wordpress_path(c["path"])]
 
     latest_sandbox = sandbox_statuses[-1] if sandbox_statuses else "not_observed"
     distinct_sandbox = list(dict.fromkeys(sandbox_statuses))
@@ -251,15 +274,27 @@ def analyze_stream(lines, burst_threshold: int, top_n: int) -> dict:
         sandbox_note = "No sandbox_status event found in log slice."
 
     reasons = []
+    if total_events == 0:
+        reasons.append(
+            "No SIEM events in this log slice: nothing was observed. Check the path, log rotation "
+            "and observability.audit_jsonl_path."
+        )
     if error_count > 0:
         reasons.append(f"Observed {error_count} ERROR-level SIEM log event(s).")
     if parse_errors > 0:
         reasons.append(f"Encountered {parse_errors} malformed non-JSON log line(s).")
-    if candidate_exclude_paths:
-        paths_preview = ", ".join(c["path"] for c in candidate_exclude_paths)
+    if benign_candidates:
+        paths_preview = ", ".join(c["path"] for c in benign_candidates)
         reasons.append(
             f"Detected repeated waf_detection burst(s) (>= {threshold} hits) on benign candidate "
             f"path(s): {paths_preview}"
+        )
+    if wordpress_candidates:
+        hits = sum(c["count"] for c in wordpress_candidates)
+        paths_preview = ", ".join(c["path"] for c in wordpress_candidates)
+        reasons.append(
+            f"{hits} waf_detection hit(s) on WordPress path(s): {paths_preview}. If this site runs "
+            "WordPress, check whether they are your own editors."
         )
     if unattributed_review_hits >= threshold:
         reasons.append(
@@ -405,7 +440,9 @@ def render_markdown(report: dict) -> str:
             lines.append(f"  - {reason}")
         if report["candidate_exclude_paths"]:
             candidates = [
-                c["path"] for c in report["candidate_exclude_paths"] if is_literal_path(c["path"])
+                c["path"]
+                for c in report["candidate_exclude_paths"]
+                if is_literal_path(c["path"]) and not c["path"].lower().endswith(LOGIN_SUFFIXES)
             ]
             toml_list = ", ".join(json.dumps(p) for p in candidates)
             lines.append("")

@@ -9,6 +9,7 @@ use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryEngine, CanaryId, CanaryKind, CanaryTripRecord,
     ContainmentState, DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_BEARER_SCOPE, EnforcementAction,
     EnforcementCommand, HaldirConfig, PassiveOnlySanitizer, RegisteredCanary, canonical_ip,
+    drop_action_for_ip, tarpit_action_for_actor,
 };
 use haldir_enforce::{BanTable, BanVerdict};
 use haldir_storage::SqliteStore;
@@ -230,14 +231,14 @@ pub(crate) async fn record_decoy_event(
     let shadow_mode = policy.shadow_mode;
     let should_enforce = enforce_now && !policy.is_allowlisted(canon_ip) && !shadow_mode;
     let (action, containment, cmds) = if should_enforce {
-        let already_seen = state.mark_or_was_seen(canon_ip)
+        let already_seen = state.mark_or_was_seen(crate::server::network_key(canon_ip, &policy))
             || !matches!(state.ban_table.check(&actor, None, now_ms), BanVerdict::Allow);
         let (act, cont, ttl_secs) = if already_seen {
             let ttl = policy.classifier.block_ttl_secs;
-            (EnforcementAction::DropIp { ip: canon_ip, ttl_secs: ttl }, ContainmentState::Blocked, ttl)
+            (drop_action_for_ip(canon_ip, ttl, &policy), ContainmentState::Blocked, ttl)
         } else {
             let ttl = policy.classifier.tarpit_ttl_secs;
-            (EnforcementAction::TarpitIp { actor: actor.clone(), ttl_secs: ttl }, ContainmentState::Tarpitted, ttl)
+            (tarpit_action_for_actor(&actor, ttl, &policy), ContainmentState::Tarpitted, ttl)
         };
         let epoch_window = now_ms / ttl_secs.saturating_mul(1_000).max(60_000);
         let cmd = EnforcementCommand::new(act.clone(), Some(canary_id), epoch_window, now_ms, ttl_secs);

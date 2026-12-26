@@ -1,18 +1,30 @@
+# Name the Prometheus scrape job `haldir`, or change `job="haldir"` below to your job name.
+#
+# Haldir exposes a counter only after its first increment, so the series starts at 1 and
+# `increase()`, which needs two samples, reports nothing for the first event. The
+# `count_over_time(...) < count_over_time(haldir_runtime_up[5m])` half of the rules catches it: the
+# runtime was scraped before the counter existed. Counters restored after a restart return in the
+# same scrape as haldir_runtime_up, so old events do not alert again.
 groups:
   - name: haldir.rules
     rules:
+      # A dead runtime exposes no haldir_runtime_up at all, so the metric itself never stays at 0.
+      # absent() also covers a target that vanished, but cannot name one dead node among several.
       - alert: HaldirRuntimeDown
-        expr: haldir_runtime_up == 0
+        expr: up{job="haldir"} == 0 or on() absent(haldir_runtime_up)
         for: 1m
         labels:
           severity: critical
           service: haldir
         annotations:
-          summary: "Haldir runtime is down ({{ $labels.instance }})"
-          description: "haldir_runtime_up has been 0 for at least 1 minute on {{ $labels.instance }}. Inline/forward-auth checks may fail open or time out."
+          summary: "Haldir runtime is down{{ with $labels.instance }} ({{ . }}){{ end }}"
+          description: "Prometheus has not been able to scrape Haldir for at least 1 minute. Inline/forward-auth checks may fail open or time out."
 
       - alert: HaldirInlineFailOpenSpike
-        expr: increase(haldir_inline_fail_open_total[5m]) > 0
+        expr: >-
+          increase(haldir_inline_fail_open_total[5m]) > 0
+          or (haldir_inline_fail_open_total > 0
+          and count_over_time(haldir_inline_fail_open_total[5m]) < count_over_time(haldir_runtime_up[5m]))
         for: 0m
         labels:
           severity: warning
@@ -22,7 +34,10 @@ groups:
           description: "haldir_inline_fail_open_total increased by {{ $value }} in the last 5m on {{ $labels.instance }}. Check Haldir logs for decision errors or resource pressure."
 
       - alert: HaldirTarpitBulkheadShedding
-        expr: increase(haldir_tarpit_shed_total[5m]) > 50
+        expr: >-
+          increase(haldir_tarpit_shed_total[5m]) > 50
+          or (haldir_tarpit_shed_total > 50
+          and count_over_time(haldir_tarpit_shed_total[5m]) < count_over_time(haldir_runtime_up[5m]))
         for: 2m
         labels:
           severity: warning
@@ -32,7 +47,10 @@ groups:
           description: "haldir_tarpit_shed_total increased by {{ $value }} in the last 5m on {{ $labels.instance }}. Tarpit permits are saturated and returning HTTP 429."
 
       - alert: HaldirPersistBackpressure
-        expr: increase(haldir_persist_dropped_total[5m]) > 0
+        expr: >-
+          increase(haldir_persist_dropped_total[5m]) > 0
+          or (haldir_persist_dropped_total > 0
+          and count_over_time(haldir_persist_dropped_total[5m]) < count_over_time(haldir_runtime_up[5m]))
         for: 1m
         labels:
           severity: warning
@@ -62,7 +80,10 @@ groups:
           description: "haldir_landlock_enforced has been 0 for 5m on {{ $labels.instance }}. Verify Linux kernel >= 5.13 Landlock LSM support."
 
       - alert: HaldirConfigReloadFailed
-        expr: increase(haldir_config_reload_failed_total[5m]) > 0
+        expr: >-
+          increase(haldir_config_reload_failed_total[5m]) > 0
+          or (haldir_config_reload_failed_total > 0
+          and count_over_time(haldir_config_reload_failed_total[5m]) < count_over_time(haldir_runtime_up[5m]))
         for: 0m
         labels:
           severity: warning
@@ -72,7 +93,10 @@ groups:
           description: "A SIGHUP reload failed validation or TLS certificate parsing on {{ $labels.instance }}; the daemon stayed fail-closed on its previous active configuration."
 
       - alert: HaldirOutboxDeadLetters
-        expr: increase(haldir_outbox_dead_letter_total[5m]) > 0
+        expr: >-
+          increase(haldir_outbox_dead_letter_total[5m]) > 0
+          or (haldir_outbox_dead_letter_total > 0
+          and count_over_time(haldir_outbox_dead_letter_total[5m]) < count_over_time(haldir_runtime_up[5m]))
         for: 1m
         labels:
           severity: critical
@@ -92,7 +116,11 @@ groups:
           description: "Zero-Rule WAF detections (SQLi/XSS/Shell/XXE/SSTI/NoSQLi) exceeded 25 in 5m (value: {{ $value }})."
 
       - alert: HaldirLateralOrDecoyActivity
-        expr: (sum(increase(haldir_ssh_lateral_movement_total[5m])) or vector(0)) + (sum(increase(haldir_decoy_service_events_total[5m])) or vector(0)) + (sum(increase(haldir_internal_api_decoys_total[5m])) or vector(0)) > 0
+        expr: >-
+          (sum(increase(haldir_ssh_lateral_movement_total[5m])) or vector(0)) + (sum(increase(haldir_decoy_service_events_total[5m])) or vector(0)) + (sum(increase(haldir_internal_api_decoys_total[5m])) or vector(0)) > 0
+          or sum(haldir_ssh_lateral_movement_total and (count_over_time(haldir_ssh_lateral_movement_total[5m]) < ignoring(signal) group_left() count_over_time(haldir_runtime_up[5m]))) > 0
+          or sum(haldir_decoy_service_events_total and (count_over_time(haldir_decoy_service_events_total[5m]) < ignoring(service) group_left() count_over_time(haldir_runtime_up[5m]))) > 0
+          or sum(haldir_internal_api_decoys_total and (count_over_time(haldir_internal_api_decoys_total[5m]) < ignoring(route) group_left() count_over_time(haldir_runtime_up[5m]))) > 0
         for: 0m
         labels:
           severity: critical

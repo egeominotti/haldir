@@ -1,17 +1,25 @@
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use haldir_cli::{HaldirRuntime, LoadedSecrets, RuntimeOptions};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use haldir_cli::{
+    HaldirRuntime, LoadedSecrets, RuntimeOptions, build_peer_mesh_client_for_config,
+    run_anti_entropy_once,
+};
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord, ContainmentState,
     DeploymentMode, EnforcementAction, EnforcementCommand, HaldirConfig, KeyRing,
     derive_peer_node_id,
 };
 use haldir_enforce::{
-    HEADER_SIGNATURE_256, HEADER_TIMESTAMP, PEER_SYNC_PATH, PEER_SYNC_VERSION, PeerSyncEnvelope,
-    compute_v2_hmac_header,
+    BanTable, BanVerdict, HEADER_SIGNATURE_256, HEADER_SIGNATURE_ML_DSA_65, HEADER_TIMESTAMP,
+    PEER_SYNC_PATH, PEER_SYNC_VERSION, PeerMeshClient, PeerSyncEnvelope, PqSigningKeyPair,
+    compute_v2_hmac_header, verify_hmac_sha256_header, verify_ml_dsa_65,
 };
+use haldir_storage::SqliteStore;
 use ipnet::IpNet;
 use reqwest::StatusCode;
 use tempfile::TempDir;
@@ -742,4 +750,187 @@ async fn test_peer_federation_pq_mtls_init_tls_issue_cert_sighup_and_public_http
 
     rt_a.shutdown().await.expect("shutdown mTLS node A");
     rt_b.shutdown().await.expect("shutdown mTLS node B");
+}
+
+fn drop_ip(ip: &str) -> EnforcementAction {
+    EnforcementAction::DropIp { ip: ip.parse().expect("ip"), ttl_secs: 3600 }
+}
+
+async fn start_node(cfg: HaldirConfig, secrets: LoadedSecrets) -> HaldirRuntime {
+    HaldirRuntime::start(cfg, secrets, RuntimeOptions { quiet: true, install_metrics: false })
+        .await
+        .expect("start node")
+}
+
+/// The puller side of anti-entropy, driven pass by pass against real peers.
+struct Puller {
+    cfg: HaldirConfig,
+    client: PeerMeshClient,
+    table: BanTable,
+    store: SqliteStore,
+}
+
+impl Puller {
+    fn new(db: &Path, peers: &[&HaldirRuntime], secret: &[u8]) -> Self {
+        let urls = peers.iter().map(|rt| format!("http://{}", rt.peer_addr().expect("peer addr"))).collect();
+        let mut cfg = make_node_cfg(db, urls, Vec::new(), false);
+        cfg.enforce.peer_anti_entropy_secs = 1;
+        let client = build_peer_mesh_client_for_config(&cfg, &make_secrets(0xAA, secret))
+            .expect("client")
+            .expect("peers configured");
+        let store = SqliteStore::open(db).expect("store");
+        Self { cfg, client, table: BanTable::new(Vec::new()), store }
+    }
+
+    /// Runs one pass and returns how many bans it says it synced.
+    async fn pass(&self) -> usize {
+        let stats = run_anti_entropy_once(
+            &self.client, &derive_peer_node_id(&[0xAA; 32]), &self.cfg, &self.table, &self.store,
+            &mut HashMap::new(), &mut 0, now_ms(),
+        )
+        .await;
+        assert_eq!(stats.peers_failed, 0, "{stats:?}");
+        stats.bans_synced
+    }
+
+    /// Saved bans, oldest first, and the number of audit records.
+    fn saved(&self) -> (Vec<EnforcementAction>, usize) {
+        let rows = self.store.list_active_enforcements(now_ms(), 100).expect("rows");
+        let audits = self.store.list_audit_events(100).expect("audits").len();
+        (rows.into_iter().map(|c| c.action).collect(), audits)
+    }
+}
+
+/// Every pass fetched the ban again, memory refused it, and the database saved it: the next restart
+/// brought it back, after an audit record per pass that said it had been synced.
+#[tokio::test]
+async fn test_anti_entropy_does_not_save_a_ban_that_was_lifted_here() {
+    let dir = TempDir::new().expect("tempdir");
+    let secret = b"anti-entropy-shared-secret-0123456789".to_vec();
+    let rt_b = start_node(make_node_cfg(&dir.path().join("b.db"), Vec::new(), Vec::new(), false), make_secrets(0xBB, &secret)).await;
+    let rt_c = start_node(make_node_cfg(&dir.path().join("c.db"), Vec::new(), Vec::new(), false), make_secrets(0xCC, &secret)).await;
+    let (lifted, kept): (IpAddr, IpAddr) = ("203.0.113.61".parse().expect("ip"), "203.0.113.62".parse().expect("ip"));
+    enqueue_action(&rt_b, ActorKey::Ip(lifted), drop_ip("203.0.113.61"), 1).await;
+    enqueue_action(&rt_b, ActorKey::Ip(kept), drop_ip("203.0.113.62"), 2).await;
+
+    let a = Puller::new(&dir.path().join("a.db"), &[&rt_b, &rt_c], &secret);
+    assert_eq!(a.pass().await, 2);
+    a.table.unban_ip(lifted);
+    a.store.unban_ip(lifted).expect("unban");
+    let after_unban = a.saved();
+    assert_eq!(after_unban.0, [drop_ip("203.0.113.62")]);
+    for _ in 0..3 {
+        assert_eq!(a.pass().await, 0, "a refused ban was not synced");
+    }
+    assert_eq!(a.saved(), after_unban);
+    assert_eq!(a.table.check(&ActorKey::Ip(lifted), None, now_ms()), BanVerdict::Allow);
+
+    // Another peer bans the address again, later. The older copy that is refused must not hide it.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    enqueue_action(&rt_c, ActorKey::Ip(lifted), drop_ip("203.0.113.61"), 3).await;
+    assert_eq!(a.pass().await, 1);
+    assert_eq!(a.table.check(&ActorKey::Ip(lifted), None, now_ms()), BanVerdict::Drop);
+    assert_eq!(a.saved().0, [drop_ip("203.0.113.62"), drop_ip("203.0.113.61")]);
+
+    rt_b.shutdown().await.expect("stop B");
+    rt_c.shutdown().await.expect("stop C");
+}
+
+/// The local tarpit is newer than the peer's drop, so it wins, and nothing was synced.
+#[tokio::test]
+async fn test_anti_entropy_does_not_record_a_ban_that_a_newer_local_one_overrides() {
+    let dir = TempDir::new().expect("tempdir");
+    let secret = b"anti-entropy-shared-secret-0123456789".to_vec();
+    let rt_b = start_node(make_node_cfg(&dir.path().join("b.db"), Vec::new(), Vec::new(), false), make_secrets(0xBB, &secret)).await;
+    let ip: IpAddr = "203.0.113.63".parse().expect("ip");
+    enqueue_action(&rt_b, ActorKey::Ip(ip), drop_ip("203.0.113.63"), 1).await;
+
+    let a = Puller::new(&dir.path().join("a.db"), &[&rt_b], &secret);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let tarpit = EnforcementAction::TarpitIp { actor: ActorKey::Ip(ip), ttl_secs: 7200 };
+    a.table.apply(&EnforcementCommand::new(tarpit, None, 1, now_ms(), 7200), now_ms());
+    for _ in 0..3 {
+        assert_eq!(a.pass().await, 0);
+    }
+    assert_eq!(a.saved(), (Vec::new(), 0));
+    assert_eq!(a.table.check(&ActorKey::Ip(ip), None, now_ms()), BanVerdict::Tarpit);
+    rt_b.shutdown().await.expect("stop B");
+}
+
+type Delivered = std::sync::Arc<std::sync::Mutex<Vec<(axum::http::HeaderMap, Vec<u8>)>>>;
+
+/// A webhook receiver that keeps what it was sent.
+async fn webhook_receiver() -> (String, Delivered) {
+    let delivered = Delivered::default();
+    let sink = std::sync::Arc::clone(&delivered);
+    let app = axum::Router::new().fallback(axum::routing::post(
+        move |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
+            sink.lock().expect("lock").push((headers, body.to_vec()));
+            axum::http::StatusCode::OK
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}/hook", listener.local_addr().expect("addr"));
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+    (url, delivered)
+}
+
+/// After the shared secret was replaced on every node and each was reloaded, incoming requests
+/// were checked with the new secret and outgoing ones still signed with the old: no peer reached.
+#[tokio::test]
+async fn test_reload_rotates_the_secrets_of_outgoing_requests_too() {
+    let dir = TempDir::new().expect("tempdir");
+    let (url, delivered) = webhook_receiver().await;
+    let keypair = || {
+        use fips204::traits::SerDes as _;
+        let (pk, sk) = fips204::ml_dsa_65::try_keygen().expect("keygen");
+        std::sync::Arc::new(PqSigningKeyPair::from_bytes(&pk.into_bytes(), &sk.into_bytes()).expect("keypair"))
+    };
+    let (old_pair, new_pair) = (keypair(), keypair());
+    let secrets = |node: u8, word: &str, pair: &std::sync::Arc<PqSigningKeyPair>| {
+        let node = [node; 32];
+        LoadedSecrets::from_parts(
+            KeyRing::new(1, node, Vec::new()), node, None,
+            Some(format!("{word}-webhook-secret-0123456789abcdef").into_bytes()), Some(std::sync::Arc::clone(pair)),
+        )
+        .with_peer_secret(Some(format!("{word}-peer-secret-0123456789abcdef").into_bytes()))
+    };
+    let mut cfg_b = make_node_cfg(&dir.path().join("b.db"), Vec::new(), Vec::new(), false);
+    let pk_path = dir.path().join("a-mldsa65.pk");
+    std::fs::write(&pk_path, old_pair.public_key_bytes()).expect("write pk");
+    cfg_b.http.peer_ml_dsa_verify_keys = vec![pk_path.display().to_string()];
+    let rt_b = start_node(cfg_b.clone(), secrets(0xBB, "old", &old_pair)).await;
+    let peer_b = format!("http://{}", rt_b.peer_addr().expect("peer B"));
+    let mut cfg_a = make_node_cfg(&dir.path().join("a.db"), vec![peer_b], Vec::new(), false);
+    cfg_a.enforce.peer_anti_entropy_secs = 1;
+    cfg_a.enforce.webhook_url = Some(url);
+    cfg_a.enforce.webhook_secret_env = Some("HALDIR_WEBHOOK_SECRET".to_owned());
+    let rt_a = start_node(cfg_a.clone(), secrets(0xAA, "old", &old_pair)).await;
+
+    std::fs::write(&pk_path, new_pair.public_key_bytes()).expect("write pk");
+    for (rt, cfg, node) in [(&rt_a, cfg_a, 0xAA), (&rt_b, cfg_b, 0xBB)] {
+        let summary = rt.reload_config(cfg, secrets(node, "new", &new_pair)).await.expect("reload");
+        assert!(summary.restart_required.is_empty(), "{summary:?}");
+    }
+
+    // Pushed: A's ban reaches B. Pulled: B's own ban reaches A, whose client is a separate one.
+    let banned = |rt: &HaldirRuntime, ip: &str| {
+        let actor = ActorKey::Ip(ip.parse().expect("ip"));
+        rt.ban_table().check(&actor, None, now_ms()) == BanVerdict::Drop
+    };
+    enqueue_action(&rt_a, ActorKey::Ip("203.0.113.71".parse().expect("ip")), drop_ip("203.0.113.71"), 1).await;
+    assert!(wait_until(Duration::from_secs(5), || async { banned(&rt_b, "203.0.113.71") }).await, "push failed");
+    enqueue_action(&rt_b, ActorKey::Ip("203.0.113.72".parse().expect("ip")), drop_ip("203.0.113.72"), 2).await;
+    assert!(wait_until(Duration::from_secs(5), || async { banned(&rt_a, "203.0.113.72") }).await, "pull failed");
+
+    assert!(wait_until(Duration::from_secs(5), || async { !delivered.lock().expect("lock").is_empty() }).await);
+    let requests = delivered.lock().expect("lock").clone();
+    for (headers, body) in requests {
+        let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+        assert!(verify_hmac_sha256_header(b"new-webhook-secret-0123456789abcdef", &body, &header(HEADER_SIGNATURE_256)));
+        let sig = URL_SAFE_NO_PAD.decode(header(HEADER_SIGNATURE_ML_DSA_65)).expect("base64");
+        assert!(verify_ml_dsa_65(&new_pair.public_key_bytes(), &body, &sig), "webhook signed with the old key pair");
+    }
+    rt_a.shutdown().await.expect("stop A");
+    rt_b.shutdown().await.expect("stop B");
 }

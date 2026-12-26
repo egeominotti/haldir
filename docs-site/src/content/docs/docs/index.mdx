@@ -97,6 +97,7 @@ sudo haldir update --rollback --restart-systemd
 
 # Air-gapped bundle (archive + SHA256SUMS) with machine-readable JSON output
 sudo haldir update --offline-dir ./bundle --restart-systemd --json
+# install.sh exits 1 with "status":"error" when haldir.service does not come up
 sudo sh install.sh --offline-dir ./bundle --systemd --json
 
 # Pin exact version and verify GitHub Sigstore build provenance via `gh`

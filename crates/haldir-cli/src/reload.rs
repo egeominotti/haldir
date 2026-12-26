@@ -1,10 +1,13 @@
 use std::path::Path;
 
 use haldir_core::{CanaryEngine, HaldirConfig};
+use haldir_enforce::OutboundSecrets;
 use haldir_http::ReloadDiff;
 use tracing::{info, warn};
 
 use crate::error::CliError;
+use crate::ops_cmd::resolve_daemon_sqlite_path;
+use crate::rehydrate::load_canaries;
 use crate::runtime::HaldirRuntime;
 use crate::secrets::{LoadedSecrets, load_secrets_for_config};
 
@@ -37,7 +40,8 @@ async fn load_config_and_secrets(
     let text = tokio::fs::read_to_string(config_path)
         .await
         .map_err(|err| CliError::io(config_path, err))?;
-    let new_cfg = HaldirConfig::from_toml(&text).map_err(|err| CliError::Config(err.to_string()))?;
+    let mut new_cfg = HaldirConfig::from_toml(&text).map_err(|err| CliError::Config(err.to_string()))?;
+    new_cfg.storage.sqlite_path = resolve_daemon_sqlite_path(config_path, &new_cfg);
     let secrets = load_secrets_for_config(&new_cfg)?;
     Ok((new_cfg, secrets))
 }
@@ -47,8 +51,8 @@ pub(crate) async fn reload_config_impl(
     new_cfg: HaldirConfig,
     secrets: LoadedSecrets,
 ) -> Result<ReloadSummary, CliError> {
-    let mut policy_guard = runtime.current_policy.lock().await;
-    match try_commit_reload(runtime, &mut policy_guard, new_cfg, secrets).await {
+    let startup_policy = runtime.startup_policy.lock().await;
+    match try_commit_reload(runtime, &startup_policy, new_cfg, secrets).await {
         Ok(summary) => {
             metrics::counter!("haldir_config_reloads_total").increment(1);
             if !summary.restart_required.is_empty() {
@@ -75,7 +79,7 @@ pub(crate) async fn reload_config_impl(
 
 async fn try_commit_reload(
     runtime: &HaldirRuntime,
-    current_policy: &mut HaldirConfig,
+    startup_policy: &HaldirConfig,
     new_cfg: HaldirConfig,
     secrets: LoadedSecrets,
 ) -> Result<ReloadSummary, CliError> {
@@ -83,7 +87,7 @@ async fn try_commit_reload(
         .validate()
         .map_err(|err| CliError::Config(err.to_string()))?;
 
-    let canaries = runtime.store.load_all_canaries_async().await?;
+    let canaries = load_canaries(&runtime.store).await?;
     let canary_count = canaries.len();
     let engine = CanaryEngine::new(secrets.keyring, canaries);
     let allowlist_count = new_cfg.allowlist_cidrs.len();
@@ -96,7 +100,7 @@ async fn try_commit_reload(
             new_cfg.clone(),
             engine.clone(),
             secrets.ingest_secret,
-            secrets.peer_secret,
+            secrets.peer_secret.clone(),
             secrets.sentinel_secret,
         )?)
     } else {
@@ -114,6 +118,17 @@ async fn try_commit_reload(
     }
 
     runtime.ban_table.replace_allowlist(allowlist.clone());
+    let outbound = OutboundSecrets {
+        peer: secrets.peer_secret.as_deref(),
+        webhook: secrets.webhook_secret.as_deref(),
+        ml_dsa: secrets.ml_dsa_keypair.as_ref(),
+    };
+    for enforcer in &runtime.final_enforcers {
+        enforcer.replace_secrets(outbound);
+    }
+    if let Some(client) = runtime.peer_client.as_ref() {
+        client.replace_secrets(outbound);
+    }
     let enforcers = runtime.final_enforcers.clone();
     tokio::task::spawn_blocking(move || {
         for enforcer in &enforcers {
@@ -122,8 +137,8 @@ async fn try_commit_reload(
     })
     .await
     .map_err(|err| CliError::TaskJoin(err.to_string()))?;
-    let restart_required = collect_restart_required(current_policy, &new_cfg, http_diff.as_ref());
-    *current_policy = new_cfg;
+    let restart_required = collect_restart_required(startup_policy, &new_cfg, http_diff.as_ref());
+    if let Some(notice) = new_cfg.classifier.scanner_threshold_warning() { warn!("{notice}"); }
 
     Ok(ReloadSummary { allowlist_count, canary_count, shadow_mode, restart_required })
 }
@@ -147,6 +162,7 @@ fn collect_restart_required(
         }
     };
     if ssh_requires_restart(&prev.ssh, &next.ssh) { fields.push("ssh"); }
+    if prev.router != next.router { fields.push("router"); }
     if prev.storage != next.storage { fields.push("storage"); }
     if prev.llm != next.llm { fields.push("llm"); }
     if prev.enforce != next.enforce { fields.push("enforce"); }
@@ -242,5 +258,14 @@ mod tests {
         let structural = collect_restart_required(&prev, &next, None);
         assert!(structural.contains(&"ssh"));
         assert!(structural.contains(&"decoy_services"));
+    }
+
+    #[test]
+    fn restart_required_names_the_router_budgets_built_once_at_startup() {
+        let prev = HaldirConfig::default();
+        let mut next = prev.clone();
+        next.router.max_concurrent_llm_tier1 = prev.router.max_concurrent_llm_tier1 + 1;
+        assert_eq!(collect_restart_required(&prev, &next, None), ["router"]);
+        assert_eq!(collect_restart_required(&prev, &next, Some(&ReloadDiff::default())), ["router"]);
     }
 }

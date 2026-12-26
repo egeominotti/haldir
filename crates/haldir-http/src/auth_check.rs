@@ -3,12 +3,10 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use axum::Router;
 use axum::extract::{Extension, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, Version};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
-use haldir_core::{
-    ActorKey, CanaryMatch, CanonicalError, CoreEffect, Observation, normalize_path_cow,
-};
+use haldir_core::{ActorKey, CanaryMatch, CanonicalError, CoreEffect, Observation, normalize_path_cow};
 use haldir_enforce::BanVerdict;
 use tracing::warn;
 
@@ -16,16 +14,20 @@ use crate::admin_guard::admin_security_guard;
 use crate::admin_ops::{handle_healthz, handle_readyz, mount_control_admin_routes};
 use crate::audit_log::{AuditRequest, audit_method};
 use crate::context::{
-    extract_all_credential_hashes, resolve_request_context, scan_headers_iter,
-    split_uri_path_query,
+    extract_all_credential_hashes, resolve_request_context, split_uri_path_query,
 };
 use crate::decisions::count_decision;
-use crate::http_guards::{bad_request_close_response, has_malicious_hop_by_hop_connection};
+use crate::header_text::scan_for_canary;
+use crate::http_guards::{bad_request_close_response, has_dropped_segments, has_malicious_hop_by_hop_connection};
 use crate::persist::{evaluate_and_apply, now_unix_ms};
-use crate::proxy_headers::{has_proxied_check_marker, select_check_method, select_check_raw_uri};
+use crate::proxy_headers::{
+    has_proxied_check_marker, other_check_uris, parse_tarpit_status, select_check_method,
+    select_check_raw_uri,
+};
 use crate::state::{HttpConfigSnapshot, HttpState, PeerInfo};
 use crate::stealth_bait::{attach_stealth_headers, mint_stealth_headers_with_prefix};
 use crate::waf_bridge::{detect_exploit_in_headers, exploit_trap_canary_match};
+use crate::zero_rule_waf::{Counted, maybe_handle_check_waf};
 
 pub(crate) const HEADER_DECISION: &str = "x-haldir-decision";
 pub(crate) const HEADER_ACTION: &str = "x-haldir-action";
@@ -66,7 +68,6 @@ async fn handle_forward_auth_check(
     State(state): State<HttpState>,
     peer_ext: Option<Extension<PeerInfo>>,
     method: Method,
-    version: Version,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
@@ -76,7 +77,14 @@ async fn handle_forward_auth_check(
             tcp_peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             proxy_v2_ip: None,
         });
-    match evaluate_check(&state, peer, &method, &uri, &headers, version == Version::HTTP_10) {
+    let counted = Counted::default();
+    let check = |other_uri| evaluate_check(&state, peer, &method, &uri, &headers, other_uri, &counted);
+    let others = if uri.path() == CHECK_PREFIX { other_check_uris(&headers) } else { Some(Vec::new()) };
+    let Some(others) = others else {
+        return bad_request_close_response("too many different uri headers");
+    };
+    let refused = others.into_iter().filter_map(|other| check(Some(other)).ok()).find(|r| r.status() != StatusCode::OK);
+    match refused.map_or_else(|| check(None), Ok) {
         Ok(resp) => resp,
         Err(reason) => {
             metrics::counter!("haldir_inline_fail_open_total").increment(1);
@@ -86,13 +94,16 @@ async fn handle_forward_auth_check(
     }
 }
 
+/// Checks one request. With `other_uri` it reads that instead of the URI that normally counts, and a clean
+/// result is not reported anywhere, because the regular check of the same request follows.
 fn evaluate_check(
     state: &HttpState,
     peer: PeerInfo,
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
-    is_http10: bool,
+    other_uri: Option<&HeaderValue>,
+    counted: &Counted,
 ) -> Result<Response, &'static str> {
     if has_malicious_hop_by_hop_connection(headers) {
         return Ok(bad_request_close_response("invalid connection header"));
@@ -138,8 +149,8 @@ fn evaluate_check(
         BanVerdict::Allow => {}
     }
 
-    let raw_uri = select_check_raw_uri(suffix_uri, ctx.trusted_peer, uri, headers);
-    let (raw_path, query) = split_uri_path_query(raw_uri);
+    let raw_uri = select_check_raw_uri(suffix_uri, ctx.trusted_peer, uri, headers, other_uri);
+    let (raw_path, query) = split_uri_path_query(&raw_uri);
     let check_method = select_check_method(ctx.trusted_peer, method, headers);
     ctx.method = audit_method(check_method);
     let request = AuditRequest::new(&ctx, raw_path);
@@ -153,13 +164,11 @@ fn evaluate_check(
 
     let snap = state.snapshot();
     let engine = &snap.canary_engine;
-    let canary_match = engine
-        .scan_http_headers_and_uri_iter(&canonical, query, scan_headers_iter(headers))
-        .or_else(|| {
-            path_invalid
-                .then(|| engine.scan_raw_uri_segments(raw_path, query))
-                .flatten()
-        });
+    let canary_match = scan_for_canary(engine, &canonical, query, headers).or_else(|| {
+        path_invalid
+            .then(|| engine.scan_raw_uri_segments(raw_path, query))
+            .flatten()
+    });
     if let Some(canary_match) = canary_match {
         return Ok(decision_from_canary(state, ctx.actor_key, canary_match, tarpit_status, request));
     }
@@ -176,18 +185,24 @@ fn evaluate_check(
     }
     if policy.http.exploit_traps
         && !allowlisted
-        && let Some((kind, from_user_agent)) = detect_exploit_in_headers(raw_uri, headers)
+        && let Some((kind, from_user_agent)) = detect_exploit_in_headers(&raw_uri, headers)
     {
         let enforce_actor = if from_user_agent { ActorKey::Ip(ctx.client_ip) } else { ctx.actor_key };
         let canary_match = exploit_trap_canary_match(state, kind);
         return Ok(decision_from_canary(state, enforce_actor, canary_match, tarpit_status, request));
     }
-    if let Some(resp) = crate::zero_rule_waf::maybe_handle_check_waf(
-        state, &ctx, check_method, raw_path, query, headers, is_http10, tarpit_status,
+    if let Some(resp) = maybe_handle_check_waf(
+        state, &ctx, check_method, raw_path, query, headers, tarpit_status, counted,
     ) {
         return Ok(resp);
     }
 
+    if path_invalid && has_dropped_segments(raw_path) {
+        return Ok((StatusCode::BAD_REQUEST, "invalid path").into_response());
+    }
+    if other_uri.is_some() {
+        return Ok(allow_response());
+    }
     if path_invalid {
         metrics::counter!("haldir_inline_fail_open_total").increment(1);
         warn!(reason = "invalid_path", "forward_auth check failed open after clean scan");
@@ -231,21 +246,6 @@ fn decision_from_canary(
     }
     count_decision("allow");
     allow_response()
-}
-
-fn parse_tarpit_status(query: Option<&str>) -> StatusCode {
-    let Some(q) = query else {
-        return StatusCode::FORBIDDEN;
-    };
-    for pair in q.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == "tarpit_status"
-            && v == "418"
-        {
-            return StatusCode::IM_A_TEAPOT;
-        }
-    }
-    StatusCode::FORBIDDEN
 }
 
 fn allow_response_with_bait(

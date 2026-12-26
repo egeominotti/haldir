@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,6 +25,7 @@ use crate::handler::HaldirSshHandler;
 use crate::host_key::load_or_generate_host_key;
 use crate::persist::{SshReloadHandle, SshState, is_trusted_peer};
 use crate::proxy_io::{PrefixedIo, read_proxy_v2_preamble};
+use crate::session_limits::{SessionsPerIp, counted_client, login_grace_expired};
 use crate::tarpit::serve_slow_banner_tarpit;
 
 const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -49,6 +51,9 @@ impl HaldirSshServer {
             .map_err(|err| SshError::InvalidConfig(err.to_string()))?;
         if cfg.max_sessions == 0 {
             return Err(SshError::InvalidConfig("max_sessions must be > 0".to_owned()));
+        }
+        if cfg.max_sessions_per_ip == 0 || cfg.login_grace.is_zero() {
+            return Err(SshError::InvalidConfig("max_sessions_per_ip and login_grace must be > 0".to_owned()));
         }
         if cfg.tarpit_interval.is_zero() && cfg.tarpit_max_lines == 0 {
             return Err(SshError::InvalidConfig(
@@ -107,10 +112,12 @@ impl HaldirSshServer {
                     .saturating_add(PRE_AUTH_CONN_HEADROOM)
             })
             .max(1);
-        let router_limits = RouterLimits::from(&cfg.policy.router);
+        let router_limits = RouterLimits::for_config(&cfg.policy);
         let auth_policy = SshAuthPolicy::from_config(&cfg.policy.ssh, &deps.node_secret);
         let state = Arc::new(SshState {
             session_permits: Arc::new(Semaphore::new(cfg.max_sessions)),
+            sessions_per_ip: SessionsPerIp::new(cfg.max_sessions_per_ip),
+            login_grace: cfg.login_grace,
             tarpit_permits: Arc::new(Semaphore::new(cfg.policy.ssh.ssh_tarpit_permits)),
             policy: Arc::new(ArcSwap::from_pointee(cfg.policy)),
             auth_policy: Arc::new(ArcSwap::from_pointee(auth_policy)),
@@ -250,13 +257,20 @@ async fn handle_connection(
         return;
     }
 
+    let counted = counted_client(tcp_peer, proxy_v2_ip.map(canonical_ip), &state.policy());
+    let Some(_client_slot) = state.sessions_per_ip.try_acquire(counted) else {
+        metrics::counter!("haldir_ssh_sessions_shed_total").increment(1);
+        debug!(peer = %client_ip, "SSH per-address session cap reached; shedding connection");
+        return;
+    };
     let Ok(_permit) = state.session_permits.clone().try_acquire_owned() else {
         metrics::counter!("haldir_ssh_sessions_shed_total").increment(1);
         debug!(peer = %client_ip, "SSH session bulkhead full; shedding connection");
         return;
     };
 
-    let handler = HaldirSshHandler::new(actor_key, state.clone());
+    let authenticated = Arc::new(AtomicBool::new(false));
+    let handler = HaldirSshHandler::new(actor_key, state.clone(), Arc::clone(&authenticated));
     let max_duration = Duration::from_secs(state.policy().ssh.max_session_duration_secs);
     let session_fut = async {
         match russh::server::start_stream(russh_cfg, io, handler).await {
@@ -277,6 +291,9 @@ async fn handle_connection(
 
     tokio::select! {
         _ = tokio::time::timeout(max_duration, session_fut) => {}
+        () = login_grace_expired(state.login_grace, &authenticated) => {
+            debug!(peer = %client_ip, "no SSH login within the grace time; closing connection");
+        }
         _ = shutdown_rx.changed() => {}
     }
 }

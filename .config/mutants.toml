@@ -6,6 +6,7 @@ examine_globs = [
     "crates/haldir-core/src/canonical.rs",
     "crates/haldir-core/src/canary/stealth.rs",
     "crates/haldir-core/src/correlator.rs",
+    "crates/haldir-core/src/correlator_classify.rs",
     "crates/haldir-core/src/tarpit/sanitizer.rs",
     "crates/haldir-core/src/classifier/**/*.rs",
 ]

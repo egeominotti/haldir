@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::header::{ACCEPT, USER_AGENT};
+use axum::http::header::{ACCEPT, RANGE, USER_AGENT};
 use axum::http::{HeaderMap, HeaderName, Method, Request, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -107,15 +107,17 @@ pub(crate) async fn read_sink_post_body(
 }
 
 /// Captures inbound `Accept`, `User-Agent`, and trusted `X-JA4` before header rewriting when
-/// DLP or inline 404-probe tarpits may emit a `SinkToken` on the response path.
+/// DLP or inline 404-probe tarpits may emit a `SinkToken` on the response path, and `Range` for DLP.
 pub(crate) fn capture_inbound_sink_headers(
     state: &HttpState, ctx: &RequestContext, headers: &HeaderMap,
 ) -> HeaderMap {
     let policy = state.policy();
+    let mut out = HeaderMap::new();
+    // Response DLP has to know whether the client asked for a part of the response.
+    if policy.waf.response_dlp_enabled && let Some(v) = headers.get(RANGE) { out.insert(RANGE, v.clone()); }
     let needed = policy.http.tarpit_sink != TarpitSinkMode::Off
         && (policy.waf.response_dlp_enabled || (policy.waf.enabled && policy.waf.script_probe_threshold > 0));
-    if !needed { return HeaderMap::new(); }
-    let mut out = HeaderMap::with_capacity(3);
+    if !needed { return out; }
     if let Some(v) = headers.get(ACCEPT) { out.insert(ACCEPT, v.clone()); }
     if let Some(v) = headers.get(USER_AGENT) { out.insert(USER_AGENT, v.clone()); }
     if ctx.effective_peer_trusted && let Some(v) = headers.get_all("x-ja4").iter().next_back() {

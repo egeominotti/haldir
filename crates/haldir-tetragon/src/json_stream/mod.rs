@@ -132,7 +132,17 @@ impl JsonStreamIngestor {
     {
         let path = path.as_ref();
         let mut checkpoint = Checkpoint::load(position_file).await;
-        let plan = checkpoint.plan(path, current_unix_ms()).await;
+        let mut trouble = tail::Trouble::default();
+        let plan = loop {
+            match checkpoint.plan(path, current_unix_ms()).await {
+                Ok(plan) => break plan,
+                Err(err) => {
+                    if trouble.wait(&err, path, &mut shutdown).await {
+                        return Ok(IngestStats::default());
+                    }
+                }
+            }
+        };
         tail::follow(path, LineFeed::new(cfg, sink), plan, checkpoint, DEFAULT_POLL_INTERVAL, &mut shutdown).await
     }
 }

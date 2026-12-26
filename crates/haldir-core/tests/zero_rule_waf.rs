@@ -119,6 +119,7 @@ fn waf_opt_in_disabled_and_exclude_paths_with_traversal_defense() {
     assert!(is_path_excluded("/wp-admin/", &excludes));
     assert!(is_path_excluded("/wp-admin", &excludes));
     assert!(is_path_excluded("/healthz", &excludes));
+    assert!(is_path_excluded("/wp-admin/post.php;v=1/a;b", &excludes));
     // Must not match prefix-bleed siblings or traversal-bypass attempts!
     assert!(!is_path_excluded("/wp-admin-evil/post.php", &excludes));
     assert!(!is_path_excluded("/wp-admin/../search", &excludes));

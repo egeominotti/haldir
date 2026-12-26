@@ -1,5 +1,8 @@
 use super::{MAX_VFS_PATH_DEPTH, VfsQuotaError};
 
+/// Home directory of the seeded `deploy` user.
+pub(super) const DEFAULT_HOME: &str = "/home/deploy";
+
 pub(super) fn normalize_vfs_path(cwd: &str, raw: &str) -> Result<String, VfsQuotaError> {
     if raw.is_empty() || raw.as_bytes().contains(&0) {
         return Err(VfsQuotaError::InvalidPath {
@@ -77,32 +80,16 @@ pub(super) fn is_descendant(root: &str, candidate: &str) -> bool {
     }
 }
 
-/// Iterative linear/bounded wildcard matcher supporting `*` and `?` without recursion or regex.
-pub(super) fn glob_match(pattern: &str, text: &str) -> bool {
-    let p = pattern.as_bytes();
-    let t = text.as_bytes();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_idx: Option<usize> = None;
-    let mut match_ti = 0usize;
-
-    while ti < t.len() {
-        if p.get(pi) == Some(&b'*') {
-            star_idx = Some(pi);
-            pi = pi.saturating_add(1);
-            match_ti = ti;
-        } else if p.get(pi) == Some(&b'?') || p.get(pi) == t.get(ti) {
-            pi = pi.saturating_add(1);
-            ti = ti.saturating_add(1);
-        } else if let Some(si) = star_idx {
-            pi = si.saturating_add(1);
-            match_ti = match_ti.saturating_add(1);
-            ti = match_ti;
-        } else {
-            return false;
-        }
-    }
-    while p.get(pi) == Some(&b'*') {
-        pi = pi.saturating_add(1);
-    }
-    pi == p.len()
+/// Names `path`, an entry below `root`, by way of the operand that `root` was typed as.
+pub(super) fn path_below(operand: &str, root: &str, path: &str) -> String {
+    let below = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .trim_start_matches('/');
+    let separator = if operand.is_empty() || operand.ends_with('/') {
+        ""
+    } else {
+        "/"
+    };
+    format!("{operand}{separator}{below}")
 }

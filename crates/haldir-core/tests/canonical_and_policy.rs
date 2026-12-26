@@ -777,3 +777,42 @@ fn storage_row_cap_has_a_default_and_rejects_values_that_would_erase_history() {
     assert_eq!(parse("max_event_rows = 1000").expect("minimum").storage.max_event_rows, 1_000);
     assert!(parse("max_event_rows = 999").is_err());
 }
+
+#[test]
+fn mapped_ipv6_cidrs_in_allowlist_and_trusted_proxies_match_ipv4_clients() {
+    let cfg = HaldirConfig::from_toml(
+        "allowlist_cidrs = [\"::ffff:10.0.0.0/104\"]\ntrusted_proxies = [\"::ffff:10.0.0.0/104\"]\n",
+    )
+    .expect("mapped networks load");
+    let proxy: IpAddr = "10.1.2.3".parse().unwrap();
+    let visitor: IpAddr = "203.0.113.8".parse().unwrap();
+    let resolved = resolve_client_ip(proxy, Some("203.0.113.8"), &cfg.trusted_proxies);
+
+    assert!(cfg.is_allowlisted(proxy), "allowlist: {:?}", cfg.allowlist_cidrs);
+    assert!(cfg.is_allowlisted("::ffff:10.1.2.3".parse().unwrap()));
+    assert!(!cfg.is_allowlisted("203.0.113.5".parse().unwrap()));
+    assert_eq!(resolved, visitor, "trusted_proxies: {:?}", cfg.trusted_proxies);
+}
+
+#[test]
+fn mapped_ipv6_peer_cidrs_are_read_as_the_ipv4_networks_they_name() {
+    let peers = |list: &str| {
+        let text = format!("[http]\npeer_allowed_cidrs = [{list}]\n");
+        let nets = HaldirConfig::from_toml(&text).expect("peer networks load").http.peer_allowed_cidrs;
+        nets.iter().map(ToString::to_string).collect::<Vec<_>>()
+    };
+    assert_eq!(peers("\"::ffff:192.0.2.0/120\", \"::ffff:192.0.2.7/128\""), ["192.0.2.0/24", "192.0.2.7/32"]);
+    let native = ["192.0.2.1/24", "2001:db8::1/64", "::ffff:0.0.0.0/95"];
+    assert_eq!(peers(&native.map(|n| format!("\"{n}\"")).join(", ")), native, "other networks stay as written");
+}
+
+#[test]
+fn native_networks_in_policy_lists_stay_as_written() {
+    let cfg = HaldirConfig::from_toml(
+        "allowlist_cidrs = [\"127.0.0.1/8\", \"2001:db8::1/32\", \"::ffff:0:0/95\"]\ntrusted_proxies = [\"127.0.0.1/8\", \"2001:db8::1/64\"]\n",
+    )
+    .expect("native networks load");
+    let nets = |list: &[&str]| list.iter().map(|n| n.parse::<IpNet>().unwrap()).collect::<Vec<_>>();
+    assert_eq!(cfg.allowlist_cidrs, nets(&["127.0.0.1/8", "2001:db8::1/32", "::ffff:0:0/95"]));
+    assert_eq!(cfg.trusted_proxies, nets(&["127.0.0.1/8", "2001:db8::1/64"]));
+}

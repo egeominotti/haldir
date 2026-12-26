@@ -10,14 +10,14 @@ use haldir_sentinel_proto::arch::WINDOW_LEN;
 use haldir_sentinel_proto::features::{
     RawRequestView, apply_response_status_flags, extract_static_features,
 };
-use haldir_sentinel_proto::window_ring::RingWindow;
-use haldir_sentinel_proto::wire::{SentinelClass, SentinelEventFrame};
+use haldir_sentinel_proto::wire::SentinelEventFrame;
 use serde_json::Value;
 
 use crate::caddy_parse::{
-    classify_attack_window, collect_headers, hash_session, is_confirmed_attack_event,
-    is_filtered_benign_event, parse_ts_ms, should_filter_decision_or_status, strip_port,
+    collect_headers, hash_session, is_confirmed_attack_event, is_filtered_benign_event,
+    parse_ts_ms, should_filter_decision_or_status, strip_port,
 };
+use crate::caddy_session::{SessionBuf, emit_sample};
 use crate::dataset::{DatasetSample, write_hds};
 use crate::error::TrainError;
 
@@ -48,48 +48,6 @@ pub struct ExtractStats {
     pub events_kept: usize,
     pub events_filtered: usize,
     pub windows_emitted: usize,
-}
-
-struct SessionBuf {
-    ring: RingWindow,
-    last_ts_ms: u64,
-    last_emitted_total: u64,
-}
-
-impl SessionBuf {
-    const fn new(ts_ms: u64) -> Self {
-        Self {
-            ring: RingWindow::new(),
-            last_ts_ms: ts_ms,
-            last_emitted_total: 0,
-        }
-    }
-}
-
-fn emit_sample(
-    group_hash: u64,
-    ring: &RingWindow,
-    min_events: usize,
-    mode: ExtractMode,
-) -> Option<DatasetSample> {
-    if ring.len() < min_events {
-        return None;
-    }
-    let (events, summary, len) = ring.materialize();
-    if len < min_events || summary.iter().any(|v| !v.is_finite()) {
-        return None;
-    }
-    let label = match mode {
-        ExtractMode::Benign => SentinelClass::Benign,
-        ExtractMode::Attack => classify_attack_window(ring),
-    };
-    Some(DatasetSample {
-        session_group_hash: group_hash,
-        label,
-        len: len as u8,
-        events,
-        summary,
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -176,24 +134,27 @@ fn process_line(
     let group_hash = hash_session(salt, ip, ua);
     if !sessions.contains_key(&group_hash)
         && sessions.len() >= MAX_ACTIVE_SESSIONS
-        && let Some(&(ev_ts, ev_hash)) = lru.iter().next()
+        && let Some((_, ev_hash)) = lru.pop_first()
+        && let Some(evicted) = sessions.remove(&ev_hash)
+        && opts.max_windows.is_none_or(|cap| out.len() < cap)
+        && let Some(sample) = evicted.last_sample(ev_hash, opts)
     {
-        lru.remove(&(ev_ts, ev_hash));
-        if let Some(evicted) = sessions.remove(&ev_hash)
-            && evicted.ring.total_events() > evicted.last_emitted_total
-            && opts.max_windows.is_none_or(|cap| out.len() < cap)
-            && let Some(sample) = emit_sample(ev_hash, &evicted.ring, opts.min_events, opts.mode)
+        out.push(sample);
+    }
+
+    let entry = sessions.entry(group_hash).or_default();
+    if entry.is_newer_than(ts_ms) {
+        if opts.max_windows.is_none_or(|cap| out.len() < cap)
+            && let Some(sample) = entry.last_sample(group_hash, opts)
         {
             out.push(sample);
         }
+        entry.ring = Default::default();
+        entry.last_emitted_total = 0;
     }
-
-    let entry = sessions
-        .entry(group_hash)
-        .or_insert_with(|| SessionBuf::new(ts_ms));
-    lru.remove(&(entry.last_ts_ms, group_hash));
-    entry.last_ts_ms = ts_ms;
-    lru.insert((ts_ms, group_hash));
+    lru.remove(&(entry.last_touch, group_hash));
+    entry.last_touch = stats.events_kept as u64;
+    lru.insert((entry.last_touch, group_hash));
 
     let mut frame = SentinelEventFrame {
         ts_ms,
@@ -244,7 +205,8 @@ fn stream_reader<R: BufRead>(
     Ok(())
 }
 
-/// Streams plain, `.gz`, or `-` (stdin) Caddy JSON logs into a zero-PII `HDS1` dataset.
+/// Streams plain, `.gz`, or `-` (stdin) Caddy JSON logs into a zero-PII `HDS1` dataset. Give the
+/// oldest log first: a session that goes on in the next one then stays whole.
 pub fn extract_caddy_logs(
     inputs: &[String],
     out_path: &Path,
@@ -284,8 +246,7 @@ pub fn extract_caddy_logs(
             break;
         }
         if let Some(buf) = sessions.remove(&group_hash)
-            && buf.ring.total_events() > buf.last_emitted_total
-            && let Some(sample) = emit_sample(group_hash, &buf.ring, opts.min_events, opts.mode)
+            && let Some(sample) = buf.last_sample(group_hash, opts)
         {
             samples.push(sample);
         }

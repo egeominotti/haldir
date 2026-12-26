@@ -92,6 +92,14 @@ fn build_signed_model_bytes(
     shadow_prob_q16: u16,
     anomaly_mse_q16: u32,
 ) -> (Vec<u8>, Vec<u8>) {
+    build_calibrated_model_bytes(60_292, shadow_prob_q16, anomaly_mse_q16)
+}
+
+fn build_calibrated_model_bytes(
+    tarpit_prob_q16: u16,
+    shadow_prob_q16: u16,
+    anomaly_mse_q16: u32,
+) -> (Vec<u8>, Vec<u8>) {
     let (pk, sk) = ml_dsa_65::try_keygen().expect("keygen");
     let mut rng = Xorshift64(0xCAFE_0123_4567_89AB);
     let owned: Vec<(TensorId, Vec<u8>)> = TENSOR_SPECS
@@ -121,7 +129,7 @@ fn build_signed_model_bytes(
         tensor_count: TENSOR_SPECS.len() as u32,
         payload_len: 0,
         model_id: [0xA1, 0xB2, 0xC3, 0xD4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
-        tarpit_prob_q16: 60_292,
+        tarpit_prob_q16,
         shadow_prob_q16,
         anomaly_mse_q16,
         min_window_events: 6,
@@ -452,6 +460,47 @@ fn test_stale_socket_cleanup_refuses_regular_file_and_symlink() {
     let cfg_link = SentinelServerConfig::new(link.clone(), b"secret-key-at-least-16-bytes".to_vec());
     assert!(run_unix_server(&cfg_link, &model, shutdown).is_err());
     assert!(fs::symlink_metadata(&link).expect("meta").file_type().is_symlink());
+}
+
+/// `haldir` compares verdicts with its own `sentinel.tarpit_threshold`, not with the value signed in
+/// the model, so the sidecar must say when that value is above the default (0.92).
+#[cfg(unix)]
+#[test]
+fn test_sidecar_reports_a_tarpit_threshold_calibrated_above_the_default() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let model_path = dir.path().join("model.hmdl");
+    let pk_path = dir.path().join("model.pk");
+    let secret_path = dir.path().join("sentinel.key");
+    write_mode(&secret_path, b"top-secret-hmac-key-never-log-me", 0o600);
+    for (calibrated_q16, expected) in [
+        (60_292, None),
+        (62_949, Some("sentinel.tarpit_threshold = 0.9606")),
+        (65_535, Some("keep sentinel.mode = \"shadow\"")),
+    ] {
+        let (hmdl, pk) = build_calibrated_model_bytes(calibrated_q16, 49_152, 0);
+        write_mode(&model_path, &hmdl, 0o644);
+        write_mode(&pk_path, &pk, 0o644);
+        let sock_path = dir.path().join(format!("{calibrated_q16}.sock"));
+        let child = Command::new(env!("CARGO_BIN_EXE_haldir-sentinel"))
+            .args(["--socket", sock_path.to_str().expect("utf8")])
+            .args(["--model", model_path.to_str().expect("utf8")])
+            .args(["--model-pk", pk_path.to_str().expect("utf8")])
+            .args(["--secret-file", secret_path.to_str().expect("utf8")])
+            .arg("--no-sandbox")
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sidecar");
+        wait_for_socket(&sock_path, Duration::from_secs(10));
+        let pid = child.id().to_string();
+        assert!(Command::new("kill").args(["-TERM", &pid]).status().expect("SIGTERM").success());
+        let out = child.wait_with_output().expect("wait sidecar");
+        assert!(out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        match expected {
+            Some(advice) => assert!(stderr.contains(advice), "{calibrated_q16}: {stderr}"),
+            None => assert_eq!(stderr, ""),
+        }
+    }
 }
 
 #[cfg(unix)]

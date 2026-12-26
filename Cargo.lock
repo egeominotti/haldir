@@ -1316,6 +1316,7 @@ dependencies = [
  "aya",
  "base64 0.22.1",
  "fips204",
+ "futures-util",
  "haldir-core",
  "haldir-ebpf-common",
  "haldir-storage",

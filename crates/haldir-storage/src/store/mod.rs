@@ -8,12 +8,16 @@ use tokio::sync::oneshot;
 use crate::migrations::apply_migrations;
 
 mod api;
+mod api_counted;
 mod api_ops;
+mod api_outbox;
+mod api_releases;
 mod codec;
 mod files;
 mod msg;
 mod open_existing;
 mod ops_actors;
+mod ops_audit;
 mod ops_canaries;
 mod ops_counters;
 mod ops_offenses;
@@ -21,12 +25,15 @@ mod ops_ops;
 mod ops_outbox;
 mod ops_peer;
 mod ops_prune;
+mod ops_releases;
 mod ops_trips;
+mod ops_unban;
 mod types;
 mod writer;
 pub use ops_counters::MAX_PERSISTED_RUNTIME_COUNTERS;
 pub use types::{
-    DeadLetterRow, OutboxRow, OutboxStatus, PruneStats, SessionRecord, StorageError, StoreCounts,
+    DeadLetterRow, DriverRelease, ENTRY_DRIVERS, OutboxRow, OutboxStatus, PruneStats, ReleaseResult,
+    SessionRecord, StorageError, StoreCounts,
 };
 
 use codec::unix_now_ms_i64;

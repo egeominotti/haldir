@@ -36,7 +36,7 @@ REQUESTED_RUNNER="${HALDIR_TLA_RUNNER:-auto}"
 if [[ $# -gt 0 ]]; then
     SPECS=("$@")
 else
-    SPECS=("HaldirSafety" "HaldirRouter" "HaldirOffense" "HaldirSafetyTrace")
+    SPECS=("HaldirSafety" "HaldirRouter" "HaldirOutbox" "HaldirRelease" "HaldirOffense" "HaldirSafetyTrace")
 fi
 
 # Note: Passing `-deadlock` *disables* deadlock checking.
@@ -523,6 +523,15 @@ for raw_spec in "${SPECS[@]}"; do
     else
         echo "==> Verifying ${spec_name}.tla (config: ${spec_name}.cfg)"
         run_tlc "${TLA_DIR}" "${spec_name}"
+        if [[ "${spec_name}" == "HaldirRouter" ]]; then
+            # Without a tier-2 endpoint the router gets a tier-2 limit of zero.
+            echo "==> Verifying ${spec_name}.tla (config: ${spec_name}Tier1Only.cfg)"
+            run_tlc "${TLA_DIR}" "${spec_name}" "${spec_name}Tier1Only"
+        elif [[ "${spec_name}" == "HaldirRelease" ]]; then
+            # pf is a driver of this host whose entries have no time limit.
+            echo "==> Verifying ${spec_name}.tla (config: ${spec_name}Pf.cfg)"
+            run_tlc "${TLA_DIR}" "${spec_name}" "${spec_name}Pf"
+        fi
     fi
 done
 

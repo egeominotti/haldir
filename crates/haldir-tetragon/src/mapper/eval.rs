@@ -110,12 +110,13 @@ where
         ctx.default_rule.to_owned()
     };
 
+    let observation = if path_match || sigkill_match {
+        Observation::KernelCanaryTripped { workload, remote_ip, rule }
+    } else {
+        Observation::KernelPolicyReported { workload, rule }
+    };
     Some(MappedTetragonEvent {
-        observation: Observation::KernelCanaryTripped {
-            workload,
-            remote_ip,
-            rule,
-        },
+        observation,
         forensics: ctx.forensics.into_owned(ctx.function_name, target),
     })
 }

@@ -18,6 +18,8 @@ use haldir_sentinel::server::{SentinelServerConfig, run_unix_server};
 use haldir_sentinel::workers::parse_workers_arg;
 
 const DEFAULT_SOCKET_PATH: &str = "/run/haldir/sentinel.sock";
+/// The default `sentinel.tarpit_threshold` of `haldir` (0.92), as calibrated in a model header.
+const DEFAULT_TARPIT_PROB_Q16: u16 = 60_292;
 const MAX_SECRET_BYTES: u64 = 4_096;
 const MIN_SECRET_BYTES: usize = 16;
 
@@ -234,6 +236,9 @@ fn run() -> Result<(), (ExitCode, String)> {
         .map_err(|e| (ExitCode::FAILURE, format!("model verification failed: {e}")))?;
     let model = SentinelModel::from_verified(&verified)
         .map_err(|e| (ExitCode::FAILURE, format!("model load failed: {e}")))?;
+    if verified.header().tarpit_prob_q16 > DEFAULT_TARPIT_PROB_Q16 {
+        eprintln!("notice: {}", verified.header().tarpit_threshold_advice());
+    }
 
     let shutdown = Arc::new(AtomicBool::new(false));
     install_shutdown_signals(&shutdown).map_err(|e| (ExitCode::FAILURE, e))?;

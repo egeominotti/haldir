@@ -1,6 +1,5 @@
-use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, Metadata, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -13,6 +12,7 @@ use crate::ops_cmd::resolve_sqlite_path_for_config;
 use crate::peer_bundle::{
     PeerEnrollBundle, decode_enroll_token, render_stealth_nftables, validate_enroll_bundle,
 };
+use crate::peer_toml_patch::{toml_str, toml_str_array, upsert_toml_section};
 
 /// Options for `haldir peer apply`.
 #[derive(Debug, Clone)]
@@ -44,6 +44,9 @@ pub struct PeerApplyOutput {
 /// writes `0600` private keys & `0644` public certs/ML-DSA keys, atomically patches `haldir.toml`
 /// (validating with `HaldirConfig::from_toml` before swap), and optionally emits isolated
 /// `nftables` stealth rules and systemd `30-peer.conf` drop-in.
+///
+/// Everything that can be refused is checked before the first write, so that a refused bundle
+/// leaves an enrolled node with the keys and certificates its peers know.
 pub fn run_peer_apply(opts: &PeerApplyOptions) -> Result<PeerApplyOutput, CliError> {
     let bundle = load_bundle(opts)?;
     let orig_toml = fs::read_to_string(&opts.config_path)
@@ -65,28 +68,20 @@ pub fn run_peer_apply(opts: &PeerApplyOptions) -> Result<PeerApplyOutput, CliErr
             .join("peer-pki")
     });
 
-    fs::create_dir_all(&data_dir).map_err(|err| CliError::io(&data_dir, err))?;
-    fs::create_dir_all(&pki_dir).map_err(|err| CliError::io(&pki_dir, err))?;
-
     let ca_cert_path = pki_dir.join("peer-ca.crt");
     let node_cert_path = pki_dir.join(format!("{}.crt", bundle.node_name));
     let node_key_path = pki_dir.join(format!("{}.key", bundle.node_name));
     let hmac_path = data_dir.join("haldir-peer.key");
 
-    write_atomic_mode(&ca_cert_path, bundle.ca_cert_pem.as_bytes(), 0o644)?;
-    write_atomic_mode(&node_cert_path, bundle.node_cert_pem.as_bytes(), 0o644)?;
-    write_atomic_mode(&node_key_path, bundle.node_key_pem.as_bytes(), 0o600)?;
-    write_atomic_mode(&hmac_path, format!("{}\n", bundle.peer_hmac_key_hex).as_bytes(), 0o600)?;
-
-    let mut ml_dsa_paths = Vec::with_capacity(bundle.peer_ml_dsa_pks.len());
+    let mut ml_dsa_keys = Vec::with_capacity(bundle.peer_ml_dsa_pks.len());
     for entry in &bundle.peer_ml_dsa_pks {
         let raw_pk = STANDARD
             .decode(&entry.pk_b64)
             .map_err(|err| CliError::Config(format!("invalid base64 for {}: {err}", entry.name)))?;
         let pk_path = data_dir.join(format!("peer-{}-mldsa65.pk", entry.name));
-        write_atomic_mode(&pk_path, &raw_pk, 0o644)?;
-        ml_dsa_paths.push(pk_path.display().to_string());
+        ml_dsa_keys.push((pk_path, raw_pk));
     }
+    let ml_dsa_paths: Vec<String> = ml_dsa_keys.iter().map(|(path, _)| path.display().to_string()).collect();
 
     let http_updates = vec![
         ("peer_listen_addr", toml_str(&bundle.listen_addr)?),
@@ -110,26 +105,28 @@ pub fn run_peer_apply(opts: &PeerApplyOptions) -> Result<PeerApplyOutput, CliErr
         .map_err(|err| CliError::Config(format!("patched config failed validation: {err}")))?;
 
     let cfg_mode = existing_file_mode(&opts.config_path).unwrap_or(0o640);
-    write_atomic_mode(&opts.config_path, patched.as_bytes(), cfg_mode)?;
+    let hmac_text = format!("{}\n", bundle.peer_hmac_key_hex);
+    let nft_text = render_stealth_nftables(&bundle)?;
+    let dropin_text =
+        format!("[Service]\nEnvironment=\"HALDIR_PEER_SECRET_FILE={}\"\n", hmac_path.display());
 
-    let nft_path = if let Some(nft_out) = &opts.nft_out {
-        let nft = render_stealth_nftables(&bundle)?;
-        write_atomic_mode(nft_out, nft.as_bytes(), 0o644)?;
-        Some(nft_out.display().to_string())
-    } else {
-        None
-    };
-
-    let systemd_dropin_path = if let Some(dropin_out) = &opts.systemd_dropin_out {
-        let content = format!(
-            "[Service]\nEnvironment=\"HALDIR_PEER_SECRET_FILE={}\"\n",
-            hmac_path.display()
-        );
-        write_atomic_mode(dropin_out, content.as_bytes(), 0o644)?;
-        Some(dropin_out.display().to_string())
-    } else {
-        None
-    };
+    let mut files: Vec<(&Path, &[u8], u32)> = vec![
+        (&ca_cert_path, bundle.ca_cert_pem.as_bytes(), 0o644),
+        (&node_cert_path, bundle.node_cert_pem.as_bytes(), 0o644),
+        (&node_key_path, bundle.node_key_pem.as_bytes(), 0o600),
+        (&hmac_path, hmac_text.as_bytes(), 0o600),
+    ];
+    files.extend(ml_dsa_keys.iter().map(|(path, pk)| (path.as_path(), pk.as_slice(), 0o644)));
+    // The configuration comes after everything it refers to.
+    files.push((&opts.config_path, patched.as_bytes(), cfg_mode));
+    files.extend(opts.nft_out.as_deref().map(|out| (out, nft_text.as_bytes(), 0o644)));
+    files.extend(opts.systemd_dropin_out.as_deref().map(|out| (out, dropin_text.as_bytes(), 0o644)));
+    for (target, ..) in &files {
+        existing_target(target)?;
+    }
+    for (target, bytes, mode) in files {
+        write_atomic_mode(target, bytes, mode)?;
+    }
 
     Ok(PeerApplyOutput {
         node_name: bundle.node_name,
@@ -138,8 +135,8 @@ pub fn run_peer_apply(opts: &PeerApplyOptions) -> Result<PeerApplyOutput, CliErr
         peer_secret_path: hmac_path.display().to_string(),
         peer_urls_count: bundle.peer_urls.len(),
         peer_ml_dsa_keys_count: ml_dsa_paths.len(),
-        nft_path,
-        systemd_dropin_path,
+        nft_path: opts.nft_out.as_ref().map(|path| path.display().to_string()),
+        systemd_dropin_path: opts.systemd_dropin_out.as_ref().map(|path| path.display().to_string()),
     })
 }
 
@@ -161,91 +158,6 @@ fn load_bundle(opts: &PeerApplyOptions) -> Result<PeerEnrollBundle, CliError> {
     }
 }
 
-fn upsert_toml_section(doc: &str, section: &str, updates: &[(&str, String)]) -> String {
-    let header = format!("[{section}]");
-    let lines: Vec<&str> = doc.lines().collect();
-    let Some(sec_idx) = lines.iter().position(|l| l.trim() == header) else {
-        let mut out = doc.to_owned();
-        if !out.ends_with('\n') { out.push('\n'); }
-        let _ = writeln!(out, "\n{header}");
-        for (k, v) in updates { let _ = writeln!(out, "{k} = {v}"); }
-        return out;
-    };
-
-    let mut sec_end = lines.len();
-    for (idx, line) in lines.iter().enumerate().skip(sec_idx + 1) {
-        let t = line.trim();
-        if t.starts_with('[') && t.ends_with(']') && !t.starts_with("[[") {
-            sec_end = idx;
-            break;
-        }
-    }
-
-    let mut applied = vec![false; updates.len()];
-    let mut out_lines: Vec<String> = lines[..=sec_idx].iter().map(|s| (*s).to_owned()).collect();
-    let mut i = sec_idx + 1;
-    while i < sec_end {
-        let trimmed = lines[i].trim();
-        let matched = updates.iter().enumerate().find(|(_, (k, _))| matches_toml_key(trimmed, k));
-        if let Some((u_idx, (k, v))) = matched {
-            if !applied[u_idx] {
-                out_lines.push(format!("{k} = {v}"));
-                applied[u_idx] = true;
-            }
-            let mut depth = bracket_delta(lines[i]);
-            i += 1;
-            while depth > 0 && i < sec_end {
-                depth += bracket_delta(lines[i]);
-                i += 1;
-            }
-        } else {
-            out_lines.push(lines[i].to_owned());
-            i += 1;
-        }
-    }
-
-    let mut trailing_blanks = Vec::new();
-    while out_lines.last().is_some_and(|l| l.trim().is_empty()) && out_lines.len() > sec_idx + 1 {
-        if let Some(blank) = out_lines.pop() { trailing_blanks.push(blank); }
-    }
-    for (idx, (k, v)) in updates.iter().enumerate() {
-        if !applied[idx] { out_lines.push(format!("{k} = {v}")); }
-    }
-    out_lines.extend(trailing_blanks);
-    out_lines.extend(lines[sec_end..].iter().map(|s| (*s).to_owned()));
-    let mut joined = out_lines.join("\n");
-    joined.push('\n');
-    joined
-}
-
-fn matches_toml_key(trimmed: &str, key: &str) -> bool {
-    trimmed.strip_prefix(key).is_some_and(|rest| {
-        let r = rest.trim_start();
-        r.starts_with('=')
-    })
-}
-
-fn bracket_delta(line: &str) -> i32 {
-    let (mut depth, mut in_str, mut esc) = (0i32, false, false);
-    for ch in line.chars() {
-        if in_str {
-            if esc { esc = false; } else if ch == '\\' { esc = true; } else if ch == '"' { in_str = false; }
-            continue;
-        }
-        match ch {
-            '#' => break,
-            '"' => in_str = true,
-            '[' => depth += 1,
-            ']' => depth -= 1,
-            _ => {}
-        }
-    }
-    depth
-}
-
-fn toml_str(val: &str) -> Result<String, CliError> { Ok(serde_json::to_string(val)?) }
-fn toml_str_array(vals: &[String]) -> Result<String, CliError> { Ok(serde_json::to_string(vals)?) }
-
 fn existing_file_mode(path: &Path) -> Option<u32> {
     #[cfg(unix)]
     {
@@ -259,14 +171,24 @@ fn existing_file_mode(path: &Path) -> Option<u32> {
     }
 }
 
-fn write_atomic_mode(target: &Path, bytes: &[u8], mode: u32) -> Result<(), CliError> {
-    let orig_meta = match fs::symlink_metadata(target) {
+/// Metadata of the file that a write to `target` replaces, refusing what a file cannot replace: a
+/// symlink, a directory, or a path that leads through something else than directories.
+fn existing_target(target: &Path) -> Result<Option<Metadata>, CliError> {
+    match fs::symlink_metadata(target) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(CliError::Config(format!("refusing to write through symlink `{}`", target.display())));
+            Err(CliError::Config(format!("refusing to write through symlink `{}`", target.display())))
         }
-        Ok(meta) => Some(meta),
-        Err(_) => None,
-    };
+        Ok(meta) if meta.is_dir() => {
+            Err(CliError::Config(format!("cannot write `{}`: it is a directory", target.display())))
+        }
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(CliError::io(target, err)),
+    }
+}
+
+fn write_atomic_mode(target: &Path, bytes: &[u8], mode: u32) -> Result<(), CliError> {
+    let orig_meta = existing_target(target)?;
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|err| CliError::io(parent, err))?;
     }

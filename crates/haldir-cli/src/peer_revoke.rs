@@ -2,13 +2,17 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 
-use haldir_core::{HaldirConfig, normalize_cert_serial_hex};
+use haldir_core::{HaldirConfig, canonical_net, normalize_cert_serial_hex};
 use haldir_http::inspect_pem_cert_serial_and_days;
 use ipnet::IpNet;
 use serde::Serialize;
 
 use crate::error::CliError;
 use crate::runtime_wiring::now_unix_ms;
+
+/// Written to `peer_allowed_cidrs` when its last entry is removed, because an empty list admits
+/// every address.
+const LOOPBACK_ONLY: [&str; 2] = ["127.0.0.1/32", "::1/128"];
 
 /// Options for `haldir peer revoke` (instant compromised-node revocation in `haldir.toml`).
 #[derive(Debug, Clone)]
@@ -28,6 +32,8 @@ pub struct PeerRevokeOutput {
     pub added_serials: Vec<String>,
     pub added_node_ids: Vec<String>,
     pub removed_cidrs: usize,
+    /// The last entry of `peer_allowed_cidrs` was removed, so only loopback is admitted now.
+    pub allowlist_closed: bool,
     pub removed_urls: usize,
     pub total_revoked_serials: usize,
     pub total_revoked_node_ids: usize,
@@ -92,8 +98,9 @@ pub fn run_peer_revoke(opts: &PeerRevokeOptions) -> Result<PeerRevokeOutput, Cli
         let parsed: IpNet = raw.trim().parse().map_err(|err| {
             CliError::Config(format!("invalid CIDR `{raw}` for --remove-cidr: {err}"))
         })?;
-        cidrs_to_remove.push(parsed.trunc().to_string());
+        cidrs_to_remove.push(canonical_net(parsed).trunc().to_string());
     }
+    let urls_to_remove = opts.remove_urls.iter().map(|raw| parse_url_to_remove(raw)).collect::<Result<Vec<_>, _>>()?;
 
     let raw_toml = fs::read_to_string(&opts.config_path)
         .map_err(|err| CliError::io(&opts.config_path, err))?;
@@ -143,30 +150,31 @@ pub fn run_peer_revoke(opts: &PeerRevokeOptions) -> Result<PeerRevokeOutput, Cli
         .map_or(0, Vec::len);
 
     let mut removed_cidrs = 0usize;
+    let mut allowlist_closed = false;
     if !cidrs_to_remove.is_empty()
         && let Some(arr) = http_tbl.get_mut("peer_allowed_cidrs").and_then(toml::Value::as_array_mut)
     {
         let before = arr.len();
         arr.retain(|v| {
             let Some(s) = v.as_str() else { return true };
-            let norm = s.trim().parse::<IpNet>().map(|n| n.trunc().to_string()).unwrap_or_else(|_| s.trim().to_owned());
+            let norm = s.trim().parse::<IpNet>().map(|n| canonical_net(n).trunc().to_string()).unwrap_or_else(|_| s.trim().to_owned());
             !cidrs_to_remove.contains(&norm)
         });
         removed_cidrs = before.saturating_sub(arr.len());
+        if removed_cidrs > 0 && arr.is_empty() {
+            arr.extend(LOOPBACK_ONLY.map(|net| toml::Value::String(net.to_owned())));
+            allowlist_closed = true;
+        }
     }
 
     let mut removed_urls = 0usize;
-    if !opts.remove_urls.is_empty() {
+    if !urls_to_remove.is_empty() {
         let enforce_tbl = ensure_table(root, "enforce")?;
         if let Some(arr) = enforce_tbl.get_mut("peer_urls").and_then(toml::Value::as_array_mut) {
             let before = arr.len();
             arr.retain(|v| {
                 let Some(s) = v.as_str() else { return true };
-                let s_trim = s.trim().trim_end_matches('/');
-                !opts.remove_urls.iter().any(|u| {
-                    let u_trim = u.trim().trim_end_matches('/');
-                    s_trim == u_trim || s_trim.starts_with(u_trim)
-                })
+                !urls_to_remove.iter().any(|u| url_is_or_is_below(s.trim(), u))
             });
             removed_urls = before.saturating_sub(arr.len());
         }
@@ -185,10 +193,28 @@ pub fn run_peer_revoke(opts: &PeerRevokeOptions) -> Result<PeerRevokeOutput, Cli
         added_serials,
         added_node_ids,
         removed_cidrs,
+        allowlist_closed,
         removed_urls,
         total_revoked_serials,
         total_revoked_node_ids,
     })
+}
+
+/// Checks a `--remove-url` value and strips its trailing slashes. An empty or partial value would
+/// otherwise match peers it was not meant for.
+fn parse_url_to_remove(raw: &str) -> Result<&str, CliError> {
+    let url = raw.trim().trim_end_matches('/');
+    let parsed = reqwest::Url::parse(url).ok();
+    if parsed.is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host()) {
+        return Ok(url);
+    }
+    Err(CliError::Config(format!("invalid URL `{raw}` for --remove-url: expected `http(s)://<host>[:<port>][/<path>]`")))
+}
+
+/// Returns `true` iff `configured` is `removed`, with or without a port, path or query after it.
+/// `https://203.0.113.20` is not below `https://203.0.113.2`.
+fn url_is_or_is_below(configured: &str, removed: &str) -> bool {
+    configured.strip_prefix(removed).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', ':', '?']))
 }
 
 fn ensure_table<'a>(

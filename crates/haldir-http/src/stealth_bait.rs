@@ -1,5 +1,4 @@
 use std::pin::Pin;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -13,7 +12,8 @@ use haldir_core::{
     format_stealth_bait_path, format_stealth_html_comment, format_stealth_link_header,
     polymorphic_time_bucket, stealth_anchor_label, stealth_json_ld_metadata,
 };
-use tokio::sync::OwnedSemaphorePermit;
+
+use crate::inline_permit::{InlinePermit, permit_bound_body};
 
 pub(crate) const HEADER_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 pub const MAX_INLINE_JSON_CANARY_BYTES: usize = 256 * 1024;
@@ -197,37 +197,23 @@ pub(crate) fn inject_html_canary(bait: &PolymorphicWebBait, out_headers: &mut He
     bait.html_suffix_bytes.clone()
 }
 
-/// Injects `"_trace": { "id": token, "ref": stealth_path }` into top-level JSON objects that
+/// Appends `"_trace": { "id": token, "ref": stealth_path }` to top-level JSON objects that
 /// do not already define `_trace`, validated through [`PassiveOnlySanitizer::sanitize`].
 pub(crate) fn inject_json_body_canary(
     buf: &[u8], bait: &PolymorphicCoreBait, allowed_origin: &str,
 ) -> Option<String> {
     let text = std::str::from_utf8(buf).ok()?;
-    let mut val: serde_json::Value = serde_json::from_str(text).ok()?;
-    let serde_json::Value::Object(ref mut map) = val else { return None; };
+    // Parsed to check it only: writing it out again would round numbers and reorder keys.
+    let serde_json::Value::Object(map) = serde_json::from_str(text).ok()? else { return None; };
     if map.contains_key("_trace") {
         return None;
     }
-    map.insert(
-        "_trace".to_owned(),
-        serde_json::json!({ "id": bait.token, "ref": bait.stealth_path }),
-    );
-    let raw = serde_json::to_string(&val).ok()?;
+    let head = text.trim_end().strip_suffix('}')?;
+    let sep = if map.is_empty() { "" } else { "," };
+    let trace = serde_json::json!({ "id": bait.token, "ref": bait.stealth_path });
+    let raw = format!("{head}{sep}\"_trace\":{trace}}}");
     let safe = PassiveOnlySanitizer::sanitize(&raw, allowed_origin).ok()?;
     Some(safe.as_str().to_owned())
-}
-
-pub(crate) struct PermitBoundStream<S> { inner: S, _permit: OwnedSemaphorePermit }
-
-impl<S> PermitBoundStream<S> {
-    pub(crate) fn new(inner: S, permit: OwnedSemaphorePermit) -> Self { Self { inner, _permit: permit } }
-}
-
-impl<S: Stream + Unpin> Stream for PermitBoundStream<S> {
-    type Item = S::Item;
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.inner).poll_next(cx)
-    }
 }
 
 pub(crate) enum BufferOutcome<S> {
@@ -257,7 +243,7 @@ pub(crate) async fn buffer_bounded_stream<S: Stream<Item = Result<Bytes, reqwest
 /// into JSON objects or failing open to the untouched upstream stream/bytes.
 pub(crate) async fn handle_inline_json_canary(
     status: StatusCode, upstream: reqwest::Response, mut out_headers: HeaderMap,
-    bait: PolymorphicCoreBait, allowed_origin: String, permit: OwnedSemaphorePermit,
+    bait: PolymorphicCoreBait, allowed_origin: String, permit: InlinePermit,
 ) -> Response {
     match buffer_bounded_stream(
         Box::pin(upstream.bytes_stream()), MAX_INLINE_JSON_CANARY_BYTES, JSON_CANARY_BUFFER_TIMEOUT,
@@ -282,12 +268,12 @@ pub(crate) async fn handle_inline_json_canary(
 }
 
 pub(crate) fn stream_upstream<S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static>(
-    status: StatusCode, out_headers: HeaderMap, prefix: Option<Bytes>, rest: S, permit: OwnedSemaphorePermit,
+    status: StatusCode, out_headers: HeaderMap, prefix: Option<Bytes>, rest: S, permit: InlinePermit,
 ) -> Response {
     let mapped = rest.map(|res| res.map_err(std::io::Error::other));
     let body = match prefix {
-        Some(buf) if !buf.is_empty() => Body::from_stream(PermitBoundStream::new(Box::pin(futures_util::stream::once(async move { Ok::<Bytes, std::io::Error>(buf) }).chain(mapped)), permit)),
-        _ => Body::from_stream(PermitBoundStream::new(Box::pin(mapped), permit)),
+        Some(buf) if !buf.is_empty() => permit_bound_body(futures_util::stream::once(async move { Ok::<Bytes, std::io::Error>(buf) }).chain(mapped), permit),
+        _ => permit_bound_body(mapped, permit),
     };
     build_response(status, out_headers, body)
 }

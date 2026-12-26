@@ -8,17 +8,17 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use haldir_core::{ActorKey, PassiveOnlySanitizer, stealth_anchor_label};
-use tokio::sync::OwnedSemaphorePermit;
 
+use crate::inline_permit::{InlinePermit, permit_bound_body};
 use crate::internal_api_bait::{is_internal_api_decoy_path, render_internal_api_decoy_with};
 use crate::persist::now_unix_ms;
 use crate::recon_bait::{
     is_graphql_introspection_path, is_recon_bait_path, render_recon_bait_response_with,
 };
-use crate::response_dlp::{inspect_and_finalize_inline_response, is_dlp_inspectable_response};
+use crate::response_dlp::inspect_inline_response;
 use crate::state::{HttpConfigSnapshot, HttpState, RequestContext};
 use crate::stealth_bait::{
-    BufferOutcome, MAX_INLINE_JSON_CANARY_BYTES, PermitBoundStream, PolymorphicCoreBait,
+    BufferOutcome, MAX_INLINE_JSON_CANARY_BYTES, PolymorphicCoreBait,
     attach_stealth_headers, buffer_bounded_stream, build_response, handle_inline_json_canary,
     inject_html_canary, mint_discovery_bait_with, mint_polymorphic_bait, mint_polymorphic_core,
     mint_stealth_headers_with_prefix, stream_upstream,
@@ -143,12 +143,12 @@ struct JsonBodyPlan {
     out_headers: HeaderMap,
     bait: PolymorphicCoreBait,
     allowed_origin: String,
-    permit: OwnedSemaphorePermit,
+    permit: InlinePermit,
 }
 
 enum InlinePlan {
     Done(Response),
-    Robots(reqwest::Response, HeaderMap, OwnedSemaphorePermit),
+    Robots(reqwest::Response, HeaderMap, InlinePermit),
     JsonBody(Box<JsonBodyPlan>),
 }
 
@@ -158,7 +158,7 @@ enum InlinePlan {
 pub(crate) async fn finalize_inline_response(
     state: &HttpState, ctx: &RequestContext, method: &Method, path: &str,
     inbound_headers: &HeaderMap, upstream: reqwest::Response, out_headers: HeaderMap,
-    permit: OwnedSemaphorePermit,
+    permit: InlinePermit,
 ) -> Response {
     let client_ip = ctx.client_ip;
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -166,10 +166,11 @@ pub(crate) async fn finalize_inline_response(
     if let Some(resp) = crate::waf_enforce::maybe_record_inline_404_probe(state, &snap.policy, ctx, method, path, status, inbound_headers) {
         return resp;
     }
+    let upstream = match inspect_inline_response(state, ctx, &snap.policy, status, method, path, inbound_headers, upstream, &out_headers).await {
+        Ok(upstream) => upstream,
+        Err(resp) => return resp,
+    };
     let allowlisted = snap.policy.is_allowlisted(client_ip);
-    if snap.policy.waf.response_dlp_enabled && !allowlisted && !is_mcp_route(path) && is_dlp_inspectable_response(&out_headers) {
-        return inspect_and_finalize_inline_response(state, ctx, &snap, status, method, path, inbound_headers, upstream, out_headers, permit).await;
-    }
     let bait_enabled = snap.policy.http.inject_web_canaries && !allowlisted;
     let plan = if bait_enabled && *method == Method::GET && path == "/robots.txt" {
         InlinePlan::Robots(upstream, out_headers, permit)
@@ -198,7 +199,7 @@ pub(crate) async fn finalize_inline_response(
 fn finalize_inline_sync(
     state: &HttpState, client_ip: IpAddr, snap: &HttpConfigSnapshot, bait_enabled: bool,
     json_body_enabled: bool, status: StatusCode, method: &Method, path: &str,
-    upstream: reqwest::Response, mut out_headers: HeaderMap, permit: OwnedSemaphorePermit,
+    upstream: reqwest::Response, mut out_headers: HeaderMap, permit: InlinePermit,
 ) -> InlinePlan {
     let node_secret = &state.node_secret;
     if bait_enabled
@@ -246,7 +247,7 @@ fn finalize_inline_sync(
             let suffix = inject_html_canary(&bait, &mut out_headers);
             let combined = upstream.bytes_stream().map(|r| r.map_err(std::io::Error::other))
                 .chain(futures_util::stream::once(async move { Ok(suffix) }));
-            return InlinePlan::Done(build_response(status, out_headers, Body::from_stream(PermitBoundStream::new(Box::pin(combined), permit))));
+            return InlinePlan::Done(build_response(status, out_headers, permit_bound_body(combined, permit)));
         }
         let hdr = mint_stealth_headers_with_prefix(node_secret, &snap.canary_engine, &snap.cached_web_bait.bait_prefix, path, now_unix_ms());
         attach_stealth_headers(&mut out_headers, hdr.link_header_value.as_ref(), hdr.request_id_header_value.as_ref());
@@ -267,7 +268,7 @@ fn finalize_inline_sync(
 
 async fn handle_inline_robots(
     state: &HttpState, status: StatusCode, upstream: reqwest::Response,
-    mut out_headers: HeaderMap, permit: OwnedSemaphorePermit,
+    mut out_headers: HeaderMap, permit: InlinePermit,
 ) -> Response {
     if status == StatusCode::NOT_FOUND {
         return build_synthetic_discovery_response(state, DiscoverySurface::RobotsTxt);

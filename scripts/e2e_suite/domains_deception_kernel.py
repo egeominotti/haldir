@@ -122,8 +122,12 @@ def run_d10_landlock_backend_sandbox(runner: SuiteRunner) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             app, uploads, tmp_rw = d / "app", d / "uploads", d / "tmp"
-            for p in (app, uploads, tmp_rw):
-                p.mkdir()
+            rt_dir, rt_uploads = d / "rt", d / "rt" / "var" / "uploads"
+            for p in (app, uploads, tmp_rw, rt_dir / "bin", rt_uploads):
+                p.mkdir(parents=True)
+            tool = rt_dir / "bin" / "tool.sh"
+            tool.write_text("#!/bin/sh\necho TOOL\n")
+            tool.chmod(0o755)
             (app / "index.php").write_text('<?php echo "ok"; ?>')
             worker = d / "worker.py"
             worker.write_text(f"""
@@ -141,7 +145,7 @@ try:
     sys.exit("read /etc/shadow")
 except PermissionError:
     pass
-for dropper in ("{uploads}/drop.sh", "{tmp_rw}/drop.sh"):
+for dropper in ("{uploads}/drop.sh", "{tmp_rw}/drop.sh", "{rt_uploads}/drop.sh"):
     open(dropper, "w").write("#!/bin/sh\\necho PWN\\n")
     os.chmod(dropper, 0o755)
     try:
@@ -149,17 +153,21 @@ for dropper in ("{uploads}/drop.sh", "{tmp_rw}/drop.sh"):
         sys.exit(f"executed RW dropper {{dropper}}")
     except PermissionError:
         pass
+assert subprocess.run(["{tool}"], stdout=subprocess.PIPE, check=True).stdout == b"TOOL\\n"
+assert "tool.sh" in os.listdir("{rt_dir}/bin") and "var" in os.listdir("{rt_dir}")
+subprocess.run(["/bin/echo", "x"], stdout=subprocess.DEVNULL, check=True)
 assert "NoNewPrivs:\\t1" in open("/proc/self/status").read()
 print("LANDLOCK_WX_VERIFIED")
 """)
             cp = run_cmd([
                 HALDIR_BIN, "sandbox",
                 "--ro", str(app), "--ro", str(worker),
-                "--rw", str(uploads), "--rw", str(tmp_rw),
+                "--rw", str(uploads), "--rw", str(tmp_rw), "--rw", str(rt_uploads),
+                "--exec-dir", str(rt_dir),
                 "--strict", "--", "/usr/bin/python3", str(worker),
             ])
             assert "LANDLOCK_WX_VERIFIED" in cp.stdout
-            return "RO app immutable, /etc/shadow denied even as UID 0, RW upload+/tmp W^X execve denied, NoNewPrivs=1"
+            return "RO app immutable, /etc/shadow denied even as UID 0, RW upload+/tmp+upload dir below --exec-dir W^X execve denied, NoNewPrivs=1"
 
     runner.case("D10", "Linux Landlock W^X Backend Sandbox (`haldir sandbox --strict`)", test_landlock_wx_confinement)
 

@@ -5,7 +5,7 @@ use haldir_core::{EnforcementAction, EnforcementCommand, canonical_ip};
 use haldir_ebpf_common::{ACTION_DROP, ACTION_PASS_TO_TARPIT, BlockEntry, Ipv6Key};
 use ipnet::IpNet;
 
-use crate::ban_table::{canonicalize_net, is_allowlisted};
+use crate::ban_table::{BanTable, canonicalize_net, is_allowlisted};
 
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 mod linux_ebpf;
@@ -13,7 +13,9 @@ mod linux_ebpf;
 mod linux_loader;
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 mod linux_maps;
+mod release;
 
+pub use release::xdp_release_keys;
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 pub use linux_ebpf::EbpfXdpEnforcer;
 
@@ -204,6 +206,24 @@ pub fn plan_xdp_update(
             mapped_v6: None,
         }),
     }
+}
+
+/// [`plan_xdp_update`] for what `bans` holds for the target of `cmd` at the moment of delivery,
+/// `cmd.created_at_ms`. The command itself may be old: a map entry it wrote would replace that of a
+/// newer decision. Nothing is written when no ban is in force any more.
+pub fn plan_xdp_update_in_force(
+    cmd: &EnforcementCommand,
+    bans: &BanTable,
+    allowlist: &[IpNet],
+    now_ns: u64,
+) -> Option<XdpMapUpdate> {
+    plan_xdp_update(&bans.in_force(cmd, cmd.created_at_ms)?, allowlist, now_ns)
+}
+
+/// Keys of the `entries` that the XDP program no longer applies at `now_ns`. An LPM trie keeps them
+/// for ever: they fill it up, and hide a wider prefix, which is looked up only without a longer match.
+pub fn expired_xdp_keys<K>(entries: impl IntoIterator<Item = (K, BlockEntry)>, now_ns: u64) -> Vec<K> {
+    entries.into_iter().filter(|(_, entry)| now_ns >= entry.expires_ns).map(|(key, _)| key).collect()
 }
 
 fn plan_xdp_cidr_update(

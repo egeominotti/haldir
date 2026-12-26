@@ -39,9 +39,11 @@ Verified via `./scripts/verify-tla.sh` (Rust-native `everystate v0.4.13` with SH
 
 | Specification | Config | What It Proves |
 | --- | --- | --- |
-| [HaldirSafety.tla](../../formal/tla/HaldirSafety.tla) | [HaldirSafety.cfg](../../formal/tla/HaldirSafety.cfg) | Containment FSM safety, strict allowlist precedence over block/XDP drops, outbox delivery & monotonicity invariants |
-| [HaldirRouter.tla](../../formal/tla/HaldirRouter.tla) | [HaldirRouter.cfg](../../formal/tla/HaldirRouter.cfg) | Bounded concurrency permits, LLM Tier-1/Tier-2 token & concurrency bulkheads, fail-open inline liveness |
-| [HaldirOffense.tla](../../formal/tla/HaldirOffense.tla) | [HaldirOffense.cfg](../../formal/tla/HaldirOffense.cfg) | Repeat offenders: one offence per served ban, longer bans across sessions and restarts, decay, unban clears the history, longer session bans never widen to the whole address |
+| [HaldirSafety.tla](../../formal/tla/HaldirSafety.tla) | [HaldirSafety.cfg](../../formal/tla/HaldirSafety.cfg) | Containment FSM safety, strict allowlist precedence over block/XDP drops, outbox delivery & monotonicity invariants, no kernel entry or undelivered command outlives an unban |
+| [HaldirRouter.tla](../../formal/tla/HaldirRouter.tla) | [HaldirRouter.cfg](../../formal/tla/HaldirRouter.cfg), [HaldirRouterTier1Only.cfg](../../formal/tla/HaldirRouterTier1Only.cfg) | Bounded concurrency permits, the share of the inline permits one client may hold, LLM Tier-1/Tier-2 token & concurrency bulkheads, fail-open inline liveness |
+| [HaldirOutbox.tla](../../formal/tla/HaldirOutbox.tla) | [HaldirOutbox.cfg](../../formal/tla/HaldirOutbox.cfg) | Outbox order: a sink that never answers does not keep new commands from the others, a sink that accepted a command does not get it again, nothing is delivered after its time |
+| [HaldirOffense.tla](../../formal/tla/HaldirOffense.tla) | [HaldirOffense.cfg](../../formal/tla/HaldirOffense.cfg) | Repeat offenders: one offence per served ban, longer bans across sessions and restarts, decay, unban clears the history, longer session bans never widen to the whole address, session bans from before the unban of a prefix never bring its ban back |
+| [HaldirRelease.tla](../../formal/tla/HaldirRelease.tla) | [HaldirRelease.cfg](../../formal/tla/HaldirRelease.cfg), [HaldirReleasePf.cfg](../../formal/tla/HaldirReleasePf.cfg) | How a ban leaves the drivers: an unban is not undone by a command on its way, an entry without a time limit of its own (`pf`, Cloudflare) goes when its ban ends, a second ban in force keeps it, a reboot does not lose the kernel entries |
 | [HaldirSafetyTrace.tla](../../formal/tla/HaldirSafetyTrace.tla) | [HaldirSafetyTrace.cfg](../../formal/tla/HaldirSafetyTrace.cfg) | Code-to-model trace refinement verifying real Rust traces exported by `crates/haldir-sim/examples/export_tla_trace.rs` refine `HaldirSafety.tla` |
 
 ## 4. Kani CBMC Bounded Proofs (21 Harnesses)

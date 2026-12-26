@@ -6,7 +6,7 @@ use haldir_core::{
     ActorClass, ActorKey, AuditRecord, ContainmentState, EnforcementAction, EnforcementCommand,
     HaldirConfig, derive_peer_node_id, filter_snapshot_envelope, is_peer_node_revoked,
 };
-use haldir_enforce::{BanTable, PeerMeshClient, PeerTlsClientConfig};
+use haldir_enforce::{ApplyOutcome, BanTable, PeerMeshClient, PeerTlsClientConfig};
 use haldir_http::HttpReloadHandle;
 use haldir_storage::SqliteStore;
 use tokio::sync::watch;
@@ -61,7 +61,8 @@ pub fn build_peer_mesh_client_for_config(
 }
 
 /// Spawns the autonomous peer anti-entropy catch-up and dead-letter self-healing task inside
-/// [`HaldirRuntime`](crate::HaldirRuntime).
+/// [`HaldirRuntime`](crate::HaldirRuntime). Returns its client, if there is anything to do, so
+/// that a hot-reload can replace the secrets it signs with.
 pub(crate) fn spawn_peer_anti_entropy(
     cfg: &HaldirConfig,
     secrets: &LoadedSecrets,
@@ -70,15 +71,16 @@ pub(crate) fn spawn_peer_anti_entropy(
     http_reload: Option<HttpReloadHandle>,
     shutdown_rx: &watch::Receiver<bool>,
     tasks: &mut Vec<JoinHandle<()>>,
-) -> Result<(), CliError> {
+) -> Result<Option<Arc<PeerMeshClient>>, CliError> {
     let anti_secs = cfg.enforce.peer_anti_entropy_secs;
     let self_heal = cfg.enforce.peer_self_heal_dead_letters;
     if cfg.enforce.peer_urls.is_empty() || (anti_secs == 0 && !self_heal) {
-        return Ok(());
+        return Ok(None);
     }
-    let Some(client) = build_peer_mesh_client_for_config(cfg, secrets)? else {
-        return Ok(());
+    let Some(client) = build_peer_mesh_client_for_config(cfg, secrets)?.map(Arc::new) else {
+        return Ok(None);
     };
+    let reloadable = Arc::clone(&client);
 
     let self_node_id = derive_peer_node_id(&secrets.node_secret);
     let fallback_policy = Arc::new(cfg.clone());
@@ -124,7 +126,7 @@ pub(crate) fn spawn_peer_anti_entropy(
         }
     }));
 
-    Ok(())
+    Ok(Some(reloadable))
 }
 
 /// Runs a single bounded anti-entropy snapshot sync + dead-letter self-healing pass across
@@ -187,10 +189,16 @@ pub async fn run_anti_entropy_once(
                             continue;
                         };
                         let key = action_dedup_key(&cmd.action);
-                        if !seen_this_pass.insert(key) {
+                        if seen_this_pass.contains(&key) {
                             continue;
                         }
-                        ban_table.apply(&cmd, now_ms);
+                        // A ban lifted here, or overridden by a newer rule, is refused on every
+                        // pass: saving it would restore it at the next restart. It is not marked
+                        // as seen either, since another peer may hold a newer one.
+                        if ban_table.apply(&cmd, now_ms) != ApplyOutcome::Applied {
+                            continue;
+                        }
+                        seen_this_pass.insert(key);
                         let audit = build_anti_entropy_audit(&cmd, &snap.origin_node_id, now_ms);
                         if let Err(err) = store.record_peer_sync_durable_async(&cmd, &audit).await {
                             warn!(error = %err, "failed to persist anti-entropy peer ban");

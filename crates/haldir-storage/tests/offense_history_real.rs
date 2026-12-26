@@ -65,6 +65,25 @@ async fn offence_history_survives_reopening_and_ignores_late_writes() {
 }
 
 #[tokio::test]
+async fn a_record_saved_while_the_clock_was_ahead_does_not_freeze_the_history() {
+    const NOW: u64 = 1_766_340_000_000;
+    const YEAR_MS: u64 = 365 * 86_400_000;
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("haldir.db");
+    let store = SqliteStore::open(&path).expect("open");
+    save(&store, offense("198.51.100.7/32", 1, NOW + 4 * YEAR_MS)).await;
+    save(&store, offense("198.51.100.7/32", 2, NOW + 1_000)).await;
+    let latest = offense("198.51.100.7/32", 3, NOW + 9_000);
+    save(&store, latest).await;
+    // Once repaired, the row is again protected from writes that arrive late.
+    save(&store, offense("198.51.100.7/32", 2, NOW + 1_000)).await;
+    store.close().expect("close");
+
+    let store = SqliteStore::open(&path).expect("reopen");
+    assert_eq!(store.load_offenses_async(100).await.expect("load"), vec![latest]);
+}
+
+#[tokio::test]
 async fn unban_and_pruning_delete_exactly_the_matching_history() {
     let dir = TempDir::new().expect("tempdir");
     let path = dir.path().join("haldir.db");

@@ -1,4 +1,5 @@
 use haldir_core::{ActorKey, EnforcementAction};
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -70,6 +71,42 @@ pub struct OutboxRow {
     pub last_error: Option<String>,
     pub created_at_ms: u64,
     pub ttl_secs: u64,
+    /// Names of the drivers that accepted this command on an earlier attempt.
+    #[serde(default)]
+    pub accepted_by: Vec<String>,
+    /// Whether this command was tried before, also when a requeue has set `attempts` back to 0.
+    #[serde(default)]
+    pub retried: bool,
+}
+
+/// Names of the enforcement drivers whose target keeps an entry per banned address or network, which
+/// an unban has to take back. An unban asks all of them, whichever are configured at the moment.
+pub const ENTRY_DRIVERS: [&str; 5] =
+    ["firewall_nftables", "firewall_pf", "ebpf_xdp", "cloudflare_waf_list", "crowdsec_lapi"];
+
+/// Row in `driver_releases`: the entry for `target` has to leave `driver` at `due_ms`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverRelease {
+    pub id: i64,
+    pub driver: String,
+    /// An address as /32 or /128, or a network.
+    pub target: IpNet,
+    pub due_ms: u64,
+    /// The ban was lifted. Otherwise its time is over.
+    pub unban: bool,
+    /// Failed attempts so far, and why the last one failed.
+    pub attempts: u32,
+    pub last_error: Option<String>,
+}
+
+/// What came of a [`DriverRelease`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseResult {
+    /// The driver has no entry any more.
+    Done,
+    /// The entry stays for another ban, which ends at this time.
+    BannedUntil(u64),
+    Failed { retry_at_ms: u64, reason: String },
 }
 
 /// Persisted session metadata used for TTL retention of session-linked VFS overlays.

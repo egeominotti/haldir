@@ -88,3 +88,37 @@ async fn history_survives_a_restart_and_an_offline_unban_clears_it() {
     assert_eq!(attack(&rt, "agent/3").await, 1);
     rt.shutdown().await.expect("stop");
 }
+
+/// The bans of the sessions stay after the unban of their prefix. At a start they are counted again,
+/// and must not bring back what the operator lifted.
+#[tokio::test]
+async fn a_restart_does_not_bring_back_an_unbanned_prefix() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut cfg = config(&dir.path().join("haldir.db"));
+    cfg.classifier.tarpit_ttl_secs = 1_800;
+    cfg.enforce.ipv6_prefix_ban_len = Some(64);
+    let prefix = "2001:db8:0:9::/64".parse().expect("net");
+
+    let rt = start(&cfg).await;
+    let check = format!("http://{}/_haldir/check", rt.check_addr().expect("check addr"));
+    let client = reqwest::Client::new();
+    for n in 1..=3 {
+        let request = client.get(&check).header("X-Forwarded-For", format!("2001:db8:0:9::{n}"));
+        let request = request.header("X-Forwarded-Uri", "/login?id=1%27+OR+%271%27=%271");
+        request.header("User-Agent", "agent/1").send().await.expect("attack");
+    }
+    assert!(rt.ban_table().has_active_cidr_rule(prefix, now_ms()), "three sessions ban the prefix");
+    let admin = rt.admin_addr().expect("admin addr");
+    let unban = client
+        .post(format!("http://{admin}/_haldir/admin/unban"))
+        .header("content-type", "application/json")
+        .body(format!("{{\"cidr\":\"{prefix}\"}}"));
+    assert!(unban.send().await.expect("unban").status().is_success());
+    assert!(!rt.ban_table().has_active_cidr_rule(prefix, now_ms()));
+    rt.shutdown().await.expect("stop");
+
+    let rt = start(&cfg).await;
+    assert!(rt.ban_table().active_session_count_for_cidr(prefix, now_ms()) >= 3, "the sessions stay banned");
+    assert!(!rt.ban_table().has_active_cidr_rule(prefix, now_ms()), "the restart undid the unban");
+    rt.shutdown().await.expect("stop");
+}

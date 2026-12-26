@@ -72,6 +72,40 @@ fn detects_private_key_pem_blocks_even_when_truncated_but_ignores_inline_docs() 
 }
 
 #[test]
+fn pem_placeholders_are_clean_but_never_shield_a_real_key() {
+    const LINE: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj";
+    let placeholder = "<textarea placeholder=\"-----BEGIN PRIVATE KEY-----\\n...\\n-----END PRIVATE KEY-----\"></textarea>";
+    for page in [
+        placeholder.to_owned(),
+        placeholder.replace("\\n", "&#10;"),
+        "<pre>-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA...\n(your key)\n-----END RSA PRIVATE KEY-----</pre>".to_owned(),
+        // The material must lie inside the block, not after it.
+        format!("-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n{LINE}"),
+    ] {
+        assert_eq!(inspect_response_leak(page.as_bytes()), None, "{page}");
+    }
+
+    let key = format!("-----BEGIN PRIVATE KEY-----\n{LINE}\n{LINE}\n-----END PRIVATE KEY-----\n");
+    for page in [
+        format!("{placeholder}{key}"),
+        format!("{placeholder}-----BEGIN PRIVATE KEY-----\n{LINE}"),
+        format!("-----BEGIN PRIVATE KEY----- goes here: {key}"),
+        serde_json::json!({ "key": key }).to_string(),
+        serde_json::json!({ "log": serde_json::json!({ "key": key }).to_string() }).to_string(),
+        // PHP's `json_encode` writes `/` as `\/`.
+        "{\"key\":\"-----BEGIN PRIVATE KEY-----\\nMC4CAQAwBQYDK2VwBCIEI\\/abcdefghijklmnopqrst\\/uvwxyz0123456789ABCD\\n-----END PRIVATE KEY-----\"}".to_owned(),
+        format!("-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,0A1B2C\n\n{LINE}\n-----END RSA PRIVATE KEY-----"),
+        format!("-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\n{LINE}\n-----END PGP PRIVATE KEY BLOCK-----"),
+    ] {
+        assert_eq!(
+            inspect_response_leak(page.as_bytes()).map(|f| f.kind),
+            Some(ResponseLeakKind::PrivateKeyPem),
+            "{page}"
+        );
+    }
+}
+
+#[test]
 fn detects_wp_config_env_aws_and_dsn_secret_dumps() {
     let wp_config = b"<?php\ndefine( 'DB_NAME', 'prod_shop' );\ndefine( 'DB_USER', 'wp_admin' );\ndefine( 'DB_PASSWORD', 'S3cr3t!Pass99' );\ndefine( 'DB_HOST', '127.0.0.1' );\n";
     let f = inspect_response_leak(wp_config).expect("must catch wp-config.php leak");

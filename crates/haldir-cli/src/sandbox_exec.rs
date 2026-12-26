@@ -16,8 +16,11 @@ const DEFAULT_SYSTEM_RO_PATHS: &[&str] = &[
     "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/gai.conf",
     "/etc/localtime", "/etc/passwd", "/etc/group", "/etc/ld.so.cache", "/etc/ld.so.conf",
     "/etc/ld.so.conf.d", "/etc/php", "/etc/alternatives", "/proc/self",
-    "/dev/null", "/dev/zero", "/dev/urandom", "/dev/random",
+    "/dev/urandom", "/dev/random",
 ];
+
+/// Discard/zero devices. Read-only is not enough: `cmd >/dev/null` and `php-fpm` open them for writing.
+const DEFAULT_SYSTEM_RW_DEVICES: &[&str] = &["/dev/null", "/dev/zero"];
 
 /// Configuration options for `haldir sandbox -- <COMMAND> [ARGS...]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,27 +69,33 @@ pub fn build_backend_sandbox_plan(
         push_unique_non_root(&mut rw_paths, p.clone());
     }
 
+    let rw_real: Vec<PathBuf> = rw_paths.iter().map(|p| real_path(p)).collect();
     let mut exec_paths = Vec::new();
+    let mut ro_paths = Vec::new();
     for p in &opts.exec_dirs {
         if is_root_path(p) {
             return Err(CliError::Config(
                 "refusing to grant --exec-dir access to filesystem root `/`".to_owned(),
             ));
         }
-        if !rw_paths.contains(p) {
-            push_unique_non_root(&mut exec_paths, p.clone());
+        let real = real_path(p);
+        if !rw_real.contains(&real) && let Some(rw) = rw_real.iter().find(|rw| real.starts_with(rw)) {
+            return Err(CliError::Config(format!(
+                "--exec-dir `{}` lies inside the writable --rw path `{}`; writable paths never get execute permission",
+                p.display(), rw.display()
+            )));
         }
+        add_exec_dir(p, &rw_real, &mut exec_paths, &mut ro_paths)?;
     }
     if opts.include_default_sys {
         for sys_exec in DEFAULT_SYSTEM_EXEC_DIRS.iter().map(Path::new).filter(|p| p.exists()) {
-            let pb = sys_exec.to_path_buf();
-            if !rw_paths.contains(&pb) {
-                push_unique_non_root(&mut exec_paths, pb);
-            }
+            add_exec_dir(sys_exec, &rw_real, &mut exec_paths, &mut ro_paths)?;
+        }
+        for device in DEFAULT_SYSTEM_RW_DEVICES.iter().map(Path::new).filter(|p| p.exists()) {
+            push_unique_non_root(&mut rw_paths, device.to_path_buf());
         }
     }
 
-    let mut ro_paths = Vec::new();
     for p in &opts.ro_paths {
         if is_root_path(p) {
             return Err(CliError::Config(
@@ -226,6 +235,48 @@ fn enforce_backend_landlock(plan: &BackendSandboxPlan) -> Result<(), CliError> {
             }
         }
     }
+}
+
+/// Landlock grants a right on a file if any rule on the way up from it does. So a directory above a
+/// writable path is replaced by its children, down to that path, and stays readable as a whole.
+fn add_exec_dir(
+    dir: &Path, rw_real: &[PathBuf], exec_paths: &mut Vec<PathBuf>, ro_paths: &mut Vec<PathBuf>,
+) -> Result<(), CliError> {
+    let real = real_path(dir);
+    if rw_real.iter().any(|rw| real.starts_with(rw)) {
+        return Ok(());
+    }
+    if !rw_real.iter().any(|rw| rw.starts_with(&real)) {
+        push_unique_non_root(exec_paths, dir.to_path_buf());
+        return Ok(());
+    }
+    if !ro_paths.iter().any(|ro| dir.starts_with(ro)) {
+        push_unique_non_root(ro_paths, dir.to_path_buf());
+    }
+    let entries = match fs::read_dir(&real) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!(
+                "warning: cannot list `{}`, so nothing in it will be executable; name what is needed with --exec-dir",
+                real.display()
+            );
+            return Ok(());
+        }
+        Err(err) => return Err(CliError::io(&real, err)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|err| CliError::io(&real, err))?;
+        // What a symlink points to is judged by its own location.
+        if !entry.file_type().map_err(|err| CliError::io(entry.path(), err))?.is_symlink() {
+            add_exec_dir(&entry.path(), rw_real, exec_paths, ro_paths)?;
+        }
+    }
+    Ok(())
+}
+
+/// Resolves symlinks, as the kernel does when a rule is added.
+fn real_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn is_root_path(path: &Path) -> bool {

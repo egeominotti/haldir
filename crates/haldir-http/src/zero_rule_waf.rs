@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::time::Duration;
 
 use axum::body::{Body, BodyDataStream, Bytes};
@@ -7,33 +8,43 @@ use axum::response::Response;
 use futures_util::StreamExt;
 use haldir_core::policy::MAX_WAF_INSPECT_POST_BODY_BYTES;
 use haldir_core::{
-    HaldirConfig, WafFinding, WafFindingKind, WafMode, WafRequestView, inspect_request,
+    HaldirConfig, LoginPathClass, WafFinding, WafFindingKind, WafMode, WafRequestView, inspect_request,
     ipv6_prefix_cidr_for_ip, is_clean_static_asset_request, is_path_excluded,
     is_probeable_script_path, is_suspicious_secret_path, script_probe_path_hash,
 };
 
 use crate::auth_check::{block_response, tarpit_response};
 use crate::decisions::count_waf_decision;
+use crate::header_text::{header_text, header_texts, readable_headers};
 use crate::http_guards::{body_read_error_response, drop_close_response};
 use crate::login_attempts::check_login_submission;
 use crate::persist::now_unix_ms;
+use crate::proxy_headers::joined_cookies;
 use crate::state::{HttpState, RequestContext};
 use crate::waf_enforce::{apply_waf_finding, serve_waf_tarpit};
 
-const MAX_WAF_VALUES_PER_HEADER: usize = 8;
 static WAF_INSPECTED_HEADERS: [HeaderName; 7] = [
     USER_AGENT, REFERER, COOKIE, CONTENT_TYPE, ACCEPT, ACCEPT_LANGUAGE, HOST,
 ];
 
-/// Runs opt-in zero-rule WAF inspection for the `/_haldir/check` forward-auth sidecar.
+/// What a request has been counted for. `/_haldir/check` inspects it twice when its two URI headers
+/// differ: every limit must see the request, whichever header names it, but only once.
+#[derive(Default)]
+pub(crate) struct Counted {
+    rate: Cell<bool>,
+    login: Cell<Option<LoginPathClass>>,
+}
+
+/// Runs opt-in zero-rule WAF inspection for the `/_haldir/check` forward-auth sidecar. The HTTP version
+/// is not judged, because it is that of the proxy's subrequest and never the visitor's.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn maybe_handle_check_waf(
     state: &HttpState, ctx: &RequestContext, method: &str, raw_path: &str, query: Option<&str>,
-    headers: &HeaderMap, is_http10: bool, tarpit_status: StatusCode,
+    headers: &HeaderMap, tarpit_status: StatusCode, counted: &Counted,
 ) -> Option<Response> {
     let policy = state.policy();
     let finding = detect_waf_finding(
-        state, &policy, ctx, method, raw_path, query, headers, None, is_http10,
+        state, &policy, ctx, method, raw_path, query, headers, None, false, counted,
     )?;
     let mode = apply_waf_finding(state, &policy, ctx, raw_path, finding);
     count_waf_decision(mode);
@@ -58,7 +69,7 @@ pub(crate) fn maybe_handle_standalone_waf(
 pub(crate) async fn maybe_inspect_inline_request(
     state: &HttpState, ctx: &RequestContext, req: Request<Body>,
 ) -> Result<Request<Body>, Response> {
-    let (inspect_limit, inspect_multipart, skip) = {
+    let (inspect_limit, inspect_multipart, observe_only, skip) = {
         let policy = state.policy();
         let skip = !policy.waf.enabled
             || policy.is_allowlisted(ctx.client_ip)
@@ -66,6 +77,7 @@ pub(crate) async fn maybe_inspect_inline_request(
         (
             policy.waf.inspect_post_body_bytes.min(MAX_WAF_INSPECT_POST_BODY_BYTES),
             policy.waf.inspect_multipart,
+            policy.shadow_mode || policy.waf.mode == WafMode::Detect,
             skip,
         )
     };
@@ -89,7 +101,7 @@ pub(crate) async fn maybe_inspect_inline_request(
 
     let (parts, body) = req.into_parts();
     let (prefix, stream, eof) =
-        peek_body_prefix(body, inspect_limit, state.body_read_timeout).await?;
+        peek_body_prefix(body, inspect_limit, state.body_read_timeout, observe_only).await?;
     let inspected = prefix.get(..prefix.len().min(inspect_limit)).unwrap_or(&prefix);
     let is_http10 = parts.version == Version::HTTP_10;
     if let Some((mode, resp)) = enforce_surface_waf(
@@ -117,7 +129,7 @@ fn enforce_surface_waf(
     let policy = state.policy();
     let raw_path = uri.path();
     let finding = detect_waf_finding(
-        state, &policy, ctx, method, raw_path, uri.query(), headers, body, is_http10,
+        state, &policy, ctx, method, raw_path, uri.query(), headers, body, is_http10, &Counted::default(),
     )?;
     let mode = apply_waf_finding(state, &policy, ctx, raw_path, finding);
     let resp = match mode {
@@ -128,8 +140,10 @@ fn enforce_surface_waf(
     Some((mode, resp))
 }
 
+/// Reads up to `limit` bytes to inspect. A body that takes longer than `timeout` is refused, or, when
+/// the WAF only observes, inspected as far as it arrived and passed on.
 async fn peek_body_prefix(
-    body: Body, limit: usize, timeout: Duration,
+    body: Body, limit: usize, timeout: Duration, observe_only: bool,
 ) -> Result<(Vec<u8>, BodyDataStream, bool), Response> {
     let mut stream = body.into_data_stream();
     let mut prefix = Vec::new();
@@ -140,6 +154,7 @@ async fn peek_body_prefix(
             Ok(Some(Ok(chunk))) => prefix.extend_from_slice(&chunk),
             Ok(Some(Err(_))) => return Err(body_read_error_response(StatusCode::BAD_REQUEST)),
             Ok(None) => { eof = true; break; }
+            Err(_) if observe_only => break,
             Err(_) => return Err(body_read_error_response(StatusCode::REQUEST_TIMEOUT)),
         }
     }
@@ -149,7 +164,7 @@ async fn peek_body_prefix(
 #[allow(clippy::too_many_arguments)]
 fn detect_waf_finding(
     state: &HttpState, policy: &HaldirConfig, ctx: &RequestContext, method: &str, path: &str,
-    query: Option<&str>, headers: &HeaderMap, body: Option<&[u8]>, is_http10: bool,
+    query: Option<&str>, headers: &HeaderMap, body: Option<&[u8]>, is_http10: bool, counted: &Counted,
 ) -> Option<WafFinding> {
     if !policy.waf.enabled
         || policy.is_allowlisted(ctx.client_ip)
@@ -157,29 +172,26 @@ fn detect_waf_finding(
     {
         return None;
     }
+    // Behind a trusted proxy this is the version of the proxy's own request, not the visitor's.
+    let is_http10 = is_http10 && !ctx.effective_peer_trusted;
+    let headers = readable_headers(headers);
+    let joined_cookie = joined_cookies(&headers);
     let mut hdr_vec = Vec::with_capacity(WAF_INSPECTED_HEADERS.len());
-    for name in &WAF_INSPECTED_HEADERS {
-        for val in headers
-            .get_all(name)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .take(MAX_WAF_VALUES_PER_HEADER)
-        {
-            hdr_vec.push((name.as_str(), val));
-        }
-    }
+    hdr_vec.extend(header_texts(&headers, &WAF_INSPECTED_HEADERS));
+    // Several cookie fields reach the backend as one, so an attack must not hide in the seams.
+    hdr_vec.extend(joined_cookie.as_ref().and_then(header_text).map(|val| ("cookie", val)));
     let view = WafRequestView { method, path, query, headers: &hdr_vec, body, is_http10 };
     if let Some(finding) = inspect_request(&policy.waf, &view) {
         return Some(finding);
     }
-    if let Some(finding) = check_login_submission(state, policy, ctx, method, path) {
+    if let Some(finding) = check_login_submission(state, policy, ctx, method, path, &counted.login) {
         return Some(finding);
     }
     if policy.waf.script_probe_threshold > 0 {
         let wp_cookie = headers
             .get_all(COOKIE)
             .iter()
-            .filter_map(|v| v.to_str().ok())
+            .filter_map(header_text)
             .find(|v| {
                 v.as_bytes()
                     .windows(20)
@@ -214,7 +226,10 @@ fn detect_waf_finding(
             }
         }
     }
-    if policy.waf.rate_limit_rpm > 0 && !is_clean_static_asset_request(method, path, query) {
+    if policy.waf.rate_limit_rpm > 0
+        && !is_clean_static_asset_request(method, path, query)
+        && !counted.rate.replace(true)
+    {
         let exceeded = state
             .waf_rate_guard
             .lock()

@@ -3,14 +3,18 @@
 # Monitors high-signal post-exploitation kernel activity and streams structured events
 # to Haldir's `haldir-tetragon` ingestor (`unix:///var/run/tetragon/tetragon.sock` or JSONL):
 #   1. Reads of planted host canary files (`/etc/haldir-canary/`, `/srv/haldir-canary/`)
-#   2. Credential harvesting reads (`/etc/shadow`, `/root/.ssh/`, `/home/*/.ssh/id_`)
+#   2. Credential harvesting reads (`/etc/shadow`, `/root/.ssh/`)
+#      Not watched: keys below /home, which every normal use of ssh, git or scp there reads.
 #   3. High-signal process execution (`security_bprm_check`) for recon/pivot tooling
 #
 # Apply on Kubernetes:   kubectl apply -f deploy/tetragon/haldir-kernel-deception.yaml
 # Apply on bare-metal:   cp deploy/tetragon/haldir-kernel-deception.yaml /etc/tetragon/tetragon.tp.d/
 #
-# Passive by default (no Sigkill). To terminate a process immediately on canary file read,
-# pair with `deploy/tetragon/canary-sigkill.yaml` or add `matchActions: [{ action: Sigkill }]`.
+# Passive by default (no Sigkill): Haldir records these events and isolates the workload only if the
+# file is below one of `tetragon.canary_path_prefixes` (default: the two directories of item 1).
+# To terminate a process immediately on canary file read, pair with
+# `deploy/tetragon/canary-sigkill.yaml` or add `matchActions: [{ action: Sigkill }]`; to isolate the
+# workload whenever that happens, also list the policy in `tetragon.sigkill_policies`.
 apiVersion: cilium.io/v1alpha1
 kind: TracingPolicy
 metadata:
@@ -48,13 +52,18 @@ spec:
         - matchArgs:
             - index: 0
               operator: "Postfix"
+              # The kernel sees the file, not the link to it: on Debian and Ubuntu `nc` is
+              # nc.openbsd or nc.traditional, and `mysql` is mariadb.
               values:
                 - "/nmap"
                 - "/masscan"
                 - "/nc"
+                - "/nc.openbsd"
+                - "/nc.traditional"
                 - "/ncat"
                 - "/socat"
                 - "/hydra"
                 - "/redis-cli"
                 - "/psql"
                 - "/mysql"
+                - "/mariadb"

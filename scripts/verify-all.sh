@@ -10,11 +10,12 @@ echo "==> [1/9] Agent invariants"
 
 echo "==> [2/9] Shell syntax check"
 sh -n scripts/install.sh
-bash -n scripts/check-agent-invariants.sh scripts/test-install.sh scripts/verify-all.sh scripts/verify-tla.sh
+bash -n scripts/check-agent-invariants.sh scripts/test-install.sh scripts/test-ops.sh scripts/verify-all.sh scripts/verify-tla.sh
 echo "PASS: sh -n scripts/install.sh && bash -n bash scripts"
 
-echo "==> [3/9] Installer Zero-Mock loopback tests"
+echo "==> [3/9] Installer Zero-Mock loopback tests and ops tooling tests"
 ./scripts/test-install.sh
+./scripts/test-ops.sh
 
 echo "==> [4/9] Clippy (all targets, -D warnings)"
 cargo clippy --workspace --all-targets -- -D warnings

@@ -51,6 +51,7 @@ SYSTEMD_CONFIG_DIR="/etc/haldir"
 SYSTEMD_CONFIG="/etc/haldir/haldir.toml"
 SYSTEMD_DATA_DIR="/var/lib/haldir"
 SYSTEMD_UNIT="/etc/systemd/system/haldir.service"
+SYSTEMD_NFT_DROPIN="${SYSTEMD_UNIT}.d/40-nftables.conf"
 TMP_DIR=""
 TMP_DEST=""
 SCRIPT_PATH="$0"
@@ -70,6 +71,7 @@ JSON_BINARY=""
 JSON_CHECKSUM="none"
 JSON_ATTESTATION=0
 JSON_ERROR=""
+SERVICE_UNHEALTHY=0
 
 # --- Colors (TTY, NO_COLOR, TERM=dumb aware) ---
 C_RESET=""
@@ -123,9 +125,19 @@ cleanup() {
         rm -rf "$TMP_DIR"
     fi
 }
+# `set -e` also stops on commands that never reach die (a 404, systemctl): --json promises a result.
+on_exit() {
+    exit_code=$?
+    cleanup
+    if [ "$exit_code" -ne 0 ] && [ "$JSON_OUTPUT" -eq 1 ] && [ "$JSON_EMITTED" -eq 0 ]; then
+        JSON_STATUS="error"
+        JSON_ERROR="installer stopped with exit code $exit_code; see stderr"
+        emit_json
+    fi
+}
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
-trap cleanup EXIT
+trap on_exit EXIT
 
 json_escape() {
     printf '%s' "$1" | awk '
@@ -196,6 +208,15 @@ die() {
         JSON_STATUS="error"
         JSON_ERROR="$1"
         emit_json
+    fi
+    exit 1
+}
+
+# In `var="$(f)"` a die inside f writes its JSON into var: pass it on to the real stdout.
+fail_from_sub() {
+    if [ "$JSON_OUTPUT" -eq 1 ] && [ -n "$1" ]; then
+        printf '%s\n' "$1"
+        JSON_EMITTED=1
     fi
     exit 1
 }
@@ -578,6 +599,7 @@ server {
         proxy_set_header X-Original-URI $request_uri;
         proxy_set_header X-Forwarded-Uri $request_uri;
         proxy_set_header X-Forwarded-Method $request_method;
+        proxy_set_header X-Original-Method $request_method;
         proxy_set_header X-Forwarded-Host $host;
         proxy_set_header X-Haldir-Client-IP $remote_addr;
         proxy_set_header X-Real-IP $remote_addr;
@@ -690,6 +712,7 @@ example.internal {
 			header_up X-Original-URI {uri}
 			header_up X-Forwarded-Uri {uri}
 			header_up X-Forwarded-Method {method}
+			header_up X-Original-Method {method}
 			header_up X-Forwarded-Host {host}
 			header_up X-Haldir-Client-IP {client_ip}
 			header_up X-Real-IP {client_ip}
@@ -845,7 +868,8 @@ EOF
 http:
   middlewares:
     # Strip client-supplied hop-by-hop Connection, JA4, and internal Haldir headers
-    # BEFORE forwardAuth runs.
+    # BEFORE forwardAuth runs. Traefik sets only X-Forwarded-Uri/-Method itself, so without the two
+    # X-Original-* lines a visitor could tell Haldir about another request than the one sent to the app.
     haldir-strip-untrusted:
       headers:
         customRequestHeaders:
@@ -854,6 +878,8 @@ http:
           X-Haldir-Client-IP: ""
           X-Haldir-Decision: ""
           X-Haldir-Action: ""
+          X-Original-URI: ""
+          X-Original-Method: ""
     haldir-check:
       forwardAuth:
         address: "http://127.0.0.1:9091/_haldir/check?tarpit_status=418"
@@ -1039,6 +1065,7 @@ EOF
 #lua   end
 #lua   headers["x-original-uri"], headers["x-forwarded-uri"] = { uri }, nil
 #lua   headers["x-forwarded-method"] = { txn.sf:method() }
+#lua   headers["x-original-method"] = { txn.sf:method() }
 #lua   headers["x-forwarded-host"] = { txn.sf:req_hdr("host") }
 #lua   headers["x-forwarded-for"], headers["x-real-ip"] = { src }, { src }
 #lua   headers["x-haldir-client-ip"] = { src }
@@ -1136,6 +1163,7 @@ metadata:
       proxy_set_header X-Forwarded-Uri $request_uri;
       proxy_set_header X-Original-URI $request_uri;
       proxy_set_header X-Forwarded-Method $request_method;
+      proxy_set_header X-Original-Method $request_method;
       proxy_set_header X-Forwarded-Host $host;
       proxy_set_header X-Haldir-Client-IP $remote_addr;
       proxy_set_header X-Real-IP $remote_addr;
@@ -1448,7 +1476,7 @@ verify_checksum() {
     if ! printf '%s\n' "$expected" | grep -Eq '^[0-9a-f]{64}$'; then
         die "malformed SHA-256 digest in SHA256SUMS for '$ARCHIVE_NAME'"
     fi
-    actual="$(compute_sha256 "$archive_path")"
+    actual="$(compute_sha256 "$archive_path")" || fail_from_sub "$actual"
     if [ "$actual" != "$expected" ]; then
         die "SHA-256 mismatch for '$ARCHIVE_NAME' (expected $expected, got $actual)"
     fi
@@ -1544,17 +1572,68 @@ WantedBy=multi-user.target
 EOF
 }
 
+# The service gets a privilege for firewall_backend = "nftables" only. Everything else in the unit
+# stays as it is.
+render_nftables_dropin() {
+    cat <<EOF
+# Written by the Haldir installer for enforce.firewall_backend = "nftables".
+[Service]
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+RestrictAddressFamilies=AF_NETLINK
+# In a user namespace the capability does not reach the firewall of the host.
+PrivateUsers=false
+EOF
+}
+
+# A dry run is the default.
+nftables_backend_active() {
+    [ -r "$1" ] || return 1
+    active="$(awk '
+        /^\[enforce\][[:space:]]*(#.*)?$/ { in_enforce=1; next }
+        /^\[/ { in_enforce=0 }
+        in_enforce {
+            sub(/#.*$/, "")
+            gsub(/[[:space:]"\047]/, "")
+            if ($0 == "firewall_backend=nftables") nft=1
+            if ($0 == "firewall_dry_run=false") live=1
+        }
+        END { if (nft && live) print "1" }
+    ' "$1")"
+    [ -n "$active" ]
+}
+
+sync_nftables_dropin() {
+    if nftables_backend_active "$1"; then
+        install -d -m 0755 "$(dirname "$SYSTEMD_NFT_DROPIN")"
+        render_nftables_dropin > "$SYSTEMD_NFT_DROPIN"
+        chmod 0644 "$SYSTEMD_NFT_DROPIN"
+        step "Firewall" "nftables backend: CAP_NET_ADMIN granted by $SYSTEMD_NFT_DROPIN"
+    else
+        rm -f "$SYSTEMD_NFT_DROPIN"
+    fi
+}
+
+show_rendered_units() {
+    printf '\n# Rendered systemd unit (%s)\n' "$SYSTEMD_UNIT"
+    render_systemd_unit
+    if nftables_backend_active "$SYSTEMD_CONFIG"; then
+        printf '\n# Rendered systemd drop-in (%s)\n' "$SYSTEMD_NFT_DROPIN"
+        render_nftables_dropin
+    fi
+}
+
 parse_admin_metrics_url() {
     cfg_path="$1"
     addr=""
     if [ -n "$cfg_path" ] && [ -f "$cfg_path" ]; then
         addr="$(awk '
-            /^\[http\][[:space:]]*$/ { in_http=1; next }
+            /^\[http\][[:space:]]*(#.*)?$/ { in_http=1; next }
             /^\[/ { in_http=0 }
             in_http && /^[[:space:]]*admin_listen_addr[[:space:]]*=/ {
                 sub(/^[^=]*=/, "")
                 sub(/#.*$/, "")
-                gsub(/[[:space:]"]/, "")
+                gsub(/[[:space:]"\047]/, "")
                 print
                 exit
             }
@@ -1656,30 +1735,69 @@ guard_systemd_existing_keys() {
     done
 }
 
+# Succeeds when the answer contains $2: another service on the same port also answers 200.
+# The listener is local, so an http_proxy from the environment must not carry the request.
 probe_http_ok() {
     probe_url="$1"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsS --connect-timeout 1 --max-time 2 "$probe_url" >/dev/null 2>&1
+        curl -fsS --noproxy '*' --connect-timeout 1 --max-time 2 "$probe_url" 2>/dev/null | grep -qF "$2"
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -T 2 -O /dev/null "$probe_url" >/dev/null 2>&1
+        http_proxy='' wget -q -T 2 -O - "$probe_url" 2>/dev/null | grep -qF "$2"
     else
         return 1
     fi
 }
 
+# An SSH-only configuration has no admin listener, and a host may have neither curl nor wget.
+admin_probe_possible() {
+    command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || return 1
+    http_off="$(awk '
+        /^\[http\][[:space:]]*(#.*)?$/ { in_http=1; next }
+        /^\[/ { in_http=0 }
+        in_http && /^[[:space:]]*enabled[[:space:]]*=[[:space:]]*false/ { print "1"; exit }
+    ' "$1")"
+    [ -z "$http_off" ]
+}
+
+# A crash loop is active between two restarts (RestartSec=3), so one look is not enough.
+unit_stays_active() {
+    attempt=1
+    while [ "$attempt" -le 5 ]; do
+        systemctl is-active --quiet haldir.service || return 1
+        sleep 1
+        attempt=$((attempt + 1))
+    done
+}
+
+# The proxies fail open: an install whose service is down must not look successful to automation.
+service_unhealthy() {
+    SERVICE_UNHEALTHY=1
+    JSON_STATUS="error"
+    JSON_ERROR="$1; see journalctl -u haldir"
+    printf '%sError:%s %s\n' "$C_ERR" "$C_ERR_RESET" "$JSON_ERROR" >&2
+}
+
 check_systemd_health() {
     cfg_path="$1"
+    if ! admin_probe_possible "$cfg_path"; then
+        if unit_stays_active; then
+            step "Systemd" "haldir.service active"
+        else
+            service_unhealthy "haldir.service did not stay active"
+        fi
+        return 0
+    fi
     metrics_url="$(parse_admin_metrics_url "$cfg_path")"
     healthz_url="${metrics_url%/metrics}/healthz"
     active_url=""
     healthy=0
     attempt=1
     while [ "$attempt" -le 5 ]; do
-        if probe_http_ok "$healthz_url"; then
+        if probe_http_ok "$healthz_url" '"status":"ok"'; then
             healthy=1
             active_url="$healthz_url"
             break
-        elif probe_http_ok "$metrics_url"; then
+        elif probe_http_ok "$metrics_url" haldir_runtime_up; then
             healthy=1
             active_url="$metrics_url"
             break
@@ -1690,7 +1808,7 @@ check_systemd_health() {
     if [ "$healthy" -eq 1 ]; then
         step "Systemd" "haldir.service active ($active_url)"
     else
-        warn "haldir.service started but healthcheck did not answer at $healthz_url or $metrics_url after 5 retries"
+        service_unhealthy "haldir.service did not answer at $healthz_url or $metrics_url after 5 attempts"
     fi
 }
 
@@ -1778,6 +1896,7 @@ provision_systemd() {
 
     render_systemd_unit > "$SYSTEMD_UNIT"
     chmod 0644 "$SYSTEMD_UNIT"
+    sync_nftables_dropin "$SYSTEMD_CONFIG"
     systemctl daemon-reload >/dev/null
     systemctl enable --quiet haldir.service >/dev/null
     systemctl restart haldir.service >/dev/null
@@ -1791,8 +1910,11 @@ update_shell_path() {
     fi
     case ":${PATH:-}:" in
         *":${BIN_DIR}:"*)
-            step "PATH" "already contains $BIN_DIR"
-            return 0
+            # An older install in an earlier directory would still be the one that runs.
+            if [ "$(command -v haldir 2>/dev/null)" -ef "$TARGET_BIN" ]; then
+                step "PATH" "already contains $BIN_DIR"
+                return 0
+            fi
             ;;
     esac
     [ -n "${HOME:-}" ] || return 0
@@ -1810,7 +1932,7 @@ update_shell_path() {
             ;;
         fish)
             rc_file="${HOME}/.config/fish/config.fish"
-            line="fish_add_path \"${BIN_DIR}\" # haldir"
+            line="fish_add_path --move \"${BIN_DIR}\" # haldir"
             reload_cmd="source ~/.config/fish/config.fish"
             ;;
         *)
@@ -1821,7 +1943,8 @@ update_shell_path() {
     esac
     rc_dir="$(dirname "$rc_file")"
     mkdir -p "$rc_dir"
-    if [ -f "$rc_file" ] && grep -qF "# haldir" "$rc_file"; then
+    # Later lines win, so only the last one tells which directory is on PATH.
+    if [ -f "$rc_file" ] && [ "$(grep -F "# haldir" "$rc_file" | tail -n 1)" = "$line" ]; then
         step "PATH" "already configured in $rc_file"
     else
         printf '\n%s\n' "$line" >> "$rc_file"
@@ -1969,7 +2092,7 @@ do_uninstall() {
                 systemctl stop haldir.service >/dev/null 2>&1 || true
                 systemctl disable haldir.service >/dev/null 2>&1 || true
             fi
-            rm -f "$SYSTEMD_UNIT"
+            rm -f "$SYSTEMD_UNIT" "$SYSTEMD_NFT_DROPIN"
             if command -v systemctl >/dev/null 2>&1; then
                 systemctl daemon-reload >/dev/null 2>&1 || true
             fi
@@ -2048,6 +2171,7 @@ do_rollback() {
     fi
 
     emit_json
+    [ "$SERVICE_UNHEALTHY" -eq 0 ] || exit 1
 }
 
 do_doctor() {
@@ -2291,7 +2415,7 @@ main() {
     if [ "$DO_FROM_SOURCE" -eq 1 ]; then
         JSON_ACTION="source_install"
         JSON_CHECKSUM="none"
-        REPO_ROOT="$(find_repo_root)"
+        REPO_ROOT="$(find_repo_root)" || fail_from_sub "$REPO_ROOT"
         print_banner "source build"
         step "Target" "${BIN_NAME} (from source)"
         step "Version" "source checkout ($REPO_ROOT)"
@@ -2302,8 +2426,7 @@ main() {
             step "Installed" "[dry-run] would build & install -> $TARGET_BIN"
             handle_dry_run_proxy
             if [ "$DO_SYSTEMD" -eq 1 ] && [ "$JSON_OUTPUT" -eq 0 ]; then
-                printf '\n# Rendered systemd unit (%s)\n' "$SYSTEMD_UNIT"
-                render_systemd_unit
+                show_rendered_units
             fi
             JSON_VERSION="source"
             emit_json
@@ -2359,8 +2482,7 @@ main() {
             step "Installed" "[dry-run] -> $TARGET_BIN"
             handle_dry_run_proxy
             if [ "$DO_SYSTEMD" -eq 1 ] && [ "$JSON_OUTPUT" -eq 0 ]; then
-                printf '\n# Rendered systemd unit (%s)\n' "$SYSTEMD_UNIT"
-                render_systemd_unit
+                show_rendered_units
             fi
             JSON_VERSION="offline"
             JSON_CHECKSUM="dry_run"
@@ -2382,7 +2504,7 @@ main() {
     else
         JSON_ACTION="install"
         validate_base_url
-        NORMALIZED_VER="$(normalize_version "$VERSION")"
+        NORMALIZED_VER="$(normalize_version "$VERSION")" || fail_from_sub "$NORMALIZED_VER"
         print_banner "release install"
         step "Target" "$BIN_NAME"
         if [ "$DRY_RUN" -eq 1 ]; then
@@ -2404,8 +2526,7 @@ main() {
             step "Installed" "[dry-run] -> $TARGET_BIN"
             handle_dry_run_proxy
             if [ "$DO_SYSTEMD" -eq 1 ] && [ "$JSON_OUTPUT" -eq 0 ]; then
-                printf '\n# Rendered systemd unit (%s)\n' "$SYSTEMD_UNIT"
-                render_systemd_unit
+                show_rendered_units
             fi
             JSON_VERSION="$NORMALIZED_VER"
             JSON_CHECKSUM="dry_run"
@@ -2414,7 +2535,7 @@ main() {
             return 0
         fi
 
-        TAG="$(resolve_tag "$NORMALIZED_VER")"
+        TAG="$(resolve_tag "$NORMALIZED_VER")" || fail_from_sub "$TAG"
         VER_NO_V="${TAG#v}"
         step "Version" "$TAG"
         if [ "$DO_SYSTEMD" -eq 1 ] || [ "$PROFILE_EXPLICIT" -eq 1 ]; then
@@ -2459,6 +2580,7 @@ main() {
 
     print_next_steps
     emit_json
+    [ "$SERVICE_UNHEALTHY" -eq 0 ] || exit 1
 }
 
 main

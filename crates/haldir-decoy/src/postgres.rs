@@ -8,6 +8,7 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 
 use crate::persist::{DecoyState, SERVICE_POSTGRES, record_decoy_event, sanitize_decoy_text};
+use crate::postgres_extended::ExtendedQuery;
 use crate::server::{MAX_COMMANDS_PER_SESSION, MAX_LINE_BYTES};
 
 const PG_SSL_REQUEST_CODE: u32 = 80_877_103;
@@ -32,23 +33,30 @@ pub(crate) async fn handle_postgres_connection(
 
     if !write_all_timed(&mut stream, idle_timeout, &build_post_auth_batch(&state)).await { return; }
 
+    let mut extended = ExtendedQuery::default();
     for _ in 0..MAX_COMMANDS_PER_SESSION {
         let Some((tag, payload)) = read_frontend_msg(&mut stream, idle_timeout, &mut shutdown_rx).await else { break; };
         match tag {
             b'X' => break,
-            b'Q' => {
+            b'Q' if !extended.skips_until_sync() => {
                 let query = parse_cstr_lossy(&payload);
-                record_decoy_event(
-                    &state, SERVICE_POSTGRES, client_ip, classify_pg_query(&query),
-                    state.canaries.postgres.canary_id, CanaryKind::AwsAccessKey, false,
-                ).await;
+                record_query(&state, client_ip, &query).await;
                 if !write_all_timed(&mut stream, idle_timeout, &build_query_reply(&state, &query)).await { break; }
             }
             _ => {
-                if !write_all_timed(&mut stream, idle_timeout, &build_ready_for_query()).await { break; }
+                let (reply, new_query) = extended.handle(&state, tag, &payload);
+                if let Some(query) = new_query { record_query(&state, client_ip, &query).await; }
+                if !write_all_timed(&mut stream, idle_timeout, &reply).await { break; }
             }
         }
     }
+}
+
+async fn record_query(state: &DecoyState, client_ip: IpAddr, query: &str) {
+    record_decoy_event(
+        state, SERVICE_POSTGRES, client_ip, classify_pg_query(query),
+        state.canaries.postgres.canary_id, CanaryKind::AwsAccessKey, false,
+    ).await;
 }
 
 async fn read_startup_packet(
@@ -125,7 +133,7 @@ pub(crate) fn classify_pg_query(query: &str) -> &'static str {
     else { "query" }
 }
 
-fn build_query_reply(state: &DecoyState, query: &str) -> Vec<u8> {
+pub(crate) fn build_query_reply(state: &DecoyState, query: &str) -> Vec<u8> {
     let upper = query.trim().to_ascii_uppercase();
     let allowed = &state.policy().http.allowed_origin;
     let creds = &state.canaries.postgres;
@@ -253,11 +261,11 @@ fn build_command_complete(tag: &str) -> Vec<u8> {
     out
 }
 
-fn build_ready_for_query() -> [u8; 6] {
+pub(crate) fn build_ready_for_query() -> [u8; 6] {
     [b'Z', 0, 0, 0, 5, b'I']
 }
 
-fn push_pg_frame(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
+pub(crate) fn push_pg_frame(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
     out.push(tag);
     out.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
     out.extend_from_slice(payload);

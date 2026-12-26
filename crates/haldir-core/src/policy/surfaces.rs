@@ -1,10 +1,16 @@
 use ipnet::IpNet;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::actor::canonical_net;
 use crate::tarpit::{MazeTemplate, TarpitSinkMode};
 
 use super::ConfigError;
 use super::surfaces_validate::{addrs_conflict, validate_tls_pair};
+
+/// Reads networks in the form in which addresses are compared with them, without IPv4-mapped ones.
+fn canonical_nets<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<IpNet>, D::Error> {
+    Ok(Vec::<IpNet>::deserialize(deserializer)?.into_iter().map(canonical_net).collect())
+}
 
 /// HTTP/API/MCP and universal proxy check configuration (`[http]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +21,7 @@ pub struct HttpConfig {
     pub admin_listen_addr: String,
     pub check_listen_addr: Option<String>,
     pub peer_listen_addr: Option<String>,
+    #[serde(deserialize_with = "canonical_nets")]
     pub peer_allowed_cidrs: Vec<IpNet>,
     pub peer_tls_cert_path: Option<String>,
     pub peer_tls_key_path: Option<String>,

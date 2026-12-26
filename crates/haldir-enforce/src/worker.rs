@@ -1,12 +1,14 @@
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use haldir_core::{EnforceConfig, EnforcementCommand};
+use haldir_core::EnforceConfig;
 use haldir_storage::SqliteStore;
 use tokio::sync::watch;
 use tracing::{debug, warn};
 
-use crate::{EnforceError, Enforcer};
+use crate::attempt::{Attempt, LeftOver, acts_on_this_host};
+use crate::release::Driver;
+use crate::{BanTable, EnforceError, Enforcer};
 
 const MAX_ERROR_LEN: usize = 512;
 /// Default per-enforcer execution timeout inside [`OutboxWorker::run_once`].
@@ -73,15 +75,22 @@ pub struct OutboxStats {
     pub claimed: usize,
     pub delivered: usize,
     pub failed: usize,
+    /// Commands that were over, or lifted by an unban, before every enforcer had them.
+    pub expired: usize,
 }
 
 /// Transactional outbox worker draining `enforcement_outbox` from [`SqliteStore`] and
-/// dispatching each command idempotently to all configured [`Enforcer`] drivers.
+/// dispatching each command idempotently to all configured [`Enforcer`] drivers. It also takes the
+/// entries of lifted and ended bans back.
 pub struct OutboxWorker {
-    store: SqliteStore,
-    enforcers: Vec<Arc<dyn Enforcer>>,
-    backoff_cfg: BackoffConfig,
-    enforcer_timeout: Duration,
+    pub(crate) store: SqliteStore,
+    host: Vec<Arc<Driver>>,
+    remote: Vec<Arc<Driver>>,
+    pub(crate) bans: Option<Arc<BanTable>>,
+    pub(crate) restores_kernel: bool,
+    pub(crate) backoff_cfg: BackoffConfig,
+    pub(crate) enforcer_timeout: Duration,
+    left_over: Mutex<LeftOver>,
 }
 
 impl OutboxWorker {
@@ -91,11 +100,19 @@ impl OutboxWorker {
         enforcers: Vec<Arc<dyn Enforcer>>,
         backoff_cfg: BackoffConfig,
     ) -> Self {
+        let (host, remote) = enforcers
+            .into_iter()
+            .map(Driver::new)
+            .partition(|driver| acts_on_this_host(driver.enforcer.as_ref()));
         Self {
             store,
-            enforcers,
+            host,
+            remote,
+            bans: None,
+            restores_kernel: false,
             backoff_cfg,
             enforcer_timeout: DEFAULT_ENFORCER_TIMEOUT,
+            left_over: Mutex::default(),
         }
     }
 
@@ -105,9 +122,31 @@ impl OutboxWorker {
         self
     }
 
+    /// Keeps the entry of a target as long as `bans` has a ban in force for it. With `restore_kernel`,
+    /// [`Self::run_until_shutdown`] also brings the bans in force back to the kernel at its start.
+    pub fn with_ban_table(mut self, bans: Arc<BanTable>, restore_kernel: bool) -> Self {
+        self.bans = Some(bans);
+        self.restores_kernel = restore_kernel;
+        self
+    }
+
+    pub(crate) fn drivers(&self) -> impl Iterator<Item = &Arc<Driver>> {
+        self.host.iter().chain(&self.remote)
+    }
+
     /// Claims up to `batch_limit` pending rows due at or before `now_ms`, dispatches each
     /// command to every configured enforcer without short-circuiting, and acks or nacks rows.
+    /// A retry skips the enforcers that already have the command, and a command that is over is
+    /// acked without running any. Time spent in here counts as if it were added to `now_ms`.
+    ///
+    /// The enforcers of this host get all commands first. The remote ones may use up the time of
+    /// one enforcer; then the rows left are claimed again, together with commands enqueued
+    /// meanwhile. One new command and one retry (which come last) get their turn in any case.
     pub async fn run_once(&self, now_ms: u64) -> Result<OutboxStats, EnforceError> {
+        let started = Instant::now();
+        let clock_ms = || {
+            now_ms.saturating_add(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
+        };
         let rows = self
             .store
             .claim_pending_outbox_async(now_ms, self.backoff_cfg.batch_limit)
@@ -115,95 +154,111 @@ impl OutboxWorker {
 
         let mut stats = OutboxStats {
             claimed: rows.len(),
-            delivered: 0,
-            failed: 0,
+            ..OutboxStats::default()
         };
-
-        for row in rows {
-            let cmd = EnforcementCommand {
-                idempotency_key: row.idempotency_key,
-                action: row.action,
-                created_at_ms: row.created_at_ms,
-                ttl_secs: row.ttl_secs,
-            };
-
-            let mut errors = Vec::new();
-            for enforcer in &self.enforcers {
-                match tokio::time::timeout(self.enforcer_timeout, enforcer.execute(&cmd)).await {
-                    Ok(Ok(())) => {
-                        metrics::counter!(
-                            "haldir_enforcer_deliveries_total",
-                            "enforcer" => enforcer.name(),
-                            "status" => "ok"
-                        )
-                        .increment(1);
-                    }
-                    Ok(Err(err)) => {
-                        metrics::counter!(
-                            "haldir_enforcer_deliveries_total",
-                            "enforcer" => enforcer.name(),
-                            "status" => "error"
-                        )
-                        .increment(1);
-                        errors.push(format!("{}: {err}", enforcer.name()));
-                    }
-                    Err(_) => {
-                        metrics::counter!(
-                            "haldir_enforcer_deliveries_total",
-                            "enforcer" => enforcer.name(),
-                            "status" => "error"
-                        )
-                        .increment(1);
-                        errors.push(format!(
-                            "{}: timed out after {}ms",
-                            enforcer.name(),
-                            self.enforcer_timeout.as_millis()
-                        ));
-                    }
-                }
+        let known = std::mem::take(&mut *self.left_over.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut attempts: Vec<Attempt> = rows.into_iter().map(|row| Attempt::new(row, &known)).collect();
+        for attempt in &mut attempts {
+            if started.elapsed() >= self.enforcer_timeout {
+                break;
             }
-
-            if errors.is_empty() {
-                self.store.ack_outbox_async(row.id).await?;
-                stats.delivered += 1;
-                debug!(row_id = row.id, "outbox enforcement command delivered");
-            } else {
-                let joined = errors.join("; ");
-                let summary: String = joined.chars().take(MAX_ERROR_LEN).collect();
-                let next_attempt_ms = self.backoff_cfg.compute_next_attempt_ms(
-                    now_ms,
-                    row.attempts,
-                    row.idempotency_key,
-                    row.id,
-                );
-                self.store
-                    .nack_outbox_async(
-                        row.id,
-                        next_attempt_ms,
-                        self.backoff_cfg.max_attempts,
-                        &summary,
-                    )
-                    .await?;
-                if row.attempts.saturating_add(1) >= self.backoff_cfg.max_attempts {
-                    metrics::counter!("haldir_outbox_dead_letter_total").increment(1);
-                }
-                stats.failed += 1;
-                warn!(
-                    row_id = row.id,
-                    attempts = row.attempts + 1,
-                    max_attempts = self.backoff_cfg.max_attempts,
-                    next_attempt_ms,
-                    error = %summary,
-                    "outbox enforcement command delivery failed; scheduled retry"
-                );
+            if !attempt.is_over(clock_ms()) {
+                attempt.tell_host(&self.store, &self.host, self.enforcer_timeout, clock_ms).await;
             }
         }
 
+        let remote_started = Instant::now();
+        let (mut new_done, mut retry_done) = (false, false);
+        let mut left_over = LeftOver::new();
+        for attempt in attempts {
+            let had_turn = if attempt.row.retried { &mut retry_done } else { &mut new_done };
+            if std::mem::replace(had_turn, true) && remote_started.elapsed() >= self.enforcer_timeout {
+                left_over.insert((attempt.row.id, attempt.row.created_at_ms), attempt.accepted_by);
+                continue;
+            }
+            self.finish(attempt, clock_ms, &mut stats).await?;
+        }
+        *self.left_over.lock().unwrap_or_else(PoisonError::into_inner) = left_over;
         Ok(stats)
     }
 
+    /// Runs the enforcers that `attempt` still needs, and stores the result.
+    async fn finish(
+        &self,
+        mut attempt: Attempt,
+        clock_ms: impl Fn() -> u64 + Copy,
+        stats: &mut OutboxStats,
+    ) -> Result<(), EnforceError> {
+        if attempt.is_over(clock_ms()) {
+            self.store.ack_claimed_async(&attempt.row).await?;
+            stats.expired += 1;
+            warn!(
+                row_id = attempt.row.id,
+                attempts = attempt.row.attempts,
+                last_error = attempt.row.last_error.as_deref(),
+                "enforcement command ended before every driver had it; not delivered any more"
+            );
+            return Ok(());
+        }
+        attempt.tell_host(&self.store, &self.host, self.enforcer_timeout, clock_ms).await;
+        attempt.tell(&self.store, &self.remote, self.enforcer_timeout, clock_ms).await;
+
+        let Attempt { row, lifted, accepted_by, errors, .. } = attempt;
+        if lifted {
+            stats.expired += 1;
+            debug!(row_id = row.id, "enforcement command lifted by an unban; not delivered any more");
+            return Ok(());
+        }
+        if errors.is_empty() {
+            self.store.ack_claimed_async(&row).await?;
+            stats.delivered += 1;
+            debug!(row_id = row.id, "outbox enforcement command delivered");
+            return Ok(());
+        }
+        let joined = errors.join("; ");
+        let summary: String = joined.chars().take(MAX_ERROR_LEN).collect();
+        let next_attempt_ms = self.backoff_cfg.compute_next_attempt_ms(
+            clock_ms(),
+            row.attempts,
+            row.idempotency_key,
+            row.id,
+        );
+        self.store
+            .nack_claimed_async(
+                &row,
+                next_attempt_ms,
+                self.backoff_cfg.max_attempts,
+                &summary,
+                &accepted_by,
+            )
+            .await?;
+        if row.attempts.saturating_add(1) >= self.backoff_cfg.max_attempts {
+            metrics::counter!("haldir_outbox_dead_letter_total").increment(1);
+        }
+        stats.failed += 1;
+        warn!(
+            row_id = row.id,
+            attempts = row.attempts + 1,
+            max_attempts = self.backoff_cfg.max_attempts,
+            next_attempt_ms,
+            error = %summary,
+            "outbox enforcement command delivery failed; scheduled retry"
+        );
+        Ok(())
+    }
+
     /// Runs continuously until `shutdown_rx` receives `true` or the sender is dropped.
-    pub async fn run_until_shutdown(self, mut shutdown_rx: watch::Receiver<bool>) {
+    pub async fn run_until_shutdown(self, shutdown_rx: watch::Receiver<bool>) {
+        let releases =
+            self.drivers().map(|driver| self.release_until_shutdown(driver, shutdown_rx.clone()));
+        tokio::join!(
+            self.deliver_until_shutdown(shutdown_rx.clone()),
+            futures_util::future::join_all(releases),
+            self.restore_kernel(shutdown_rx.clone()),
+        );
+    }
+
+    async fn deliver_until_shutdown(&self, mut shutdown_rx: watch::Receiver<bool>) {
         loop {
             if *shutdown_rx.borrow() {
                 break;
@@ -223,7 +278,7 @@ impl OutboxWorker {
     }
 }
 
-fn current_unix_ms() -> u64 {
+pub(crate) fn current_unix_ms() -> u64 {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());

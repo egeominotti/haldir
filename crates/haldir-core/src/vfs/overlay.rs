@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::path::{is_descendant, path_depth};
+use super::path::{is_descendant, parent_path, path_depth};
+use super::types::{NO_SUCH_FILE, NOT_A_DIRECTORY};
 use super::{MAX_VFS_INODES, MAX_VFS_PATH_DEPTH, VfsQuotaError, validate_overlay_write};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +150,22 @@ pub(super) fn effective_kind(
     })
 }
 
+/// Why `path`, which does not exist, cannot be reached: one of its parents is a file, or missing.
+pub(super) fn missing_errno(
+    base: &BTreeMap<String, BaseEntry>,
+    overlay: &OverlayState,
+    path: &str,
+) -> &'static str {
+    let mut parent = parent_path(path);
+    while parent != "/" {
+        if effective_kind(base, overlay, parent) == Some(EffectiveKind::File) {
+            return NOT_A_DIRECTORY;
+        }
+        parent = parent_path(parent);
+    }
+    NO_SUCH_FILE
+}
+
 pub(super) fn read_file_in<'a>(
     base: &'a BTreeMap<String, BaseEntry>,
     overlay: &'a OverlayState,
@@ -212,7 +229,8 @@ pub(super) fn remove_recursive(
             all_paths.insert(path.clone());
         }
     }
-    for path in all_paths {
+    // Children first: if the quota stops this halfway, no file is left without its directory.
+    for path in all_paths.into_iter().rev() {
         let in_base = base.contains_key(&path);
         overlay.remove_entry(&path, in_base, path_depth(&path))?;
     }

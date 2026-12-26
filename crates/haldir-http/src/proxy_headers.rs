@@ -1,8 +1,10 @@
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::net::IpAddr;
 
-use axum::http::header::{ACCEPT_ENCODING, FORWARDED, HOST};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Uri};
+use axum::http::header::{ACCEPT_ENCODING, COOKIE, FORWARDED, HOST};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 
 use crate::http_guards::strip_hop_by_hop_headers;
 
@@ -10,9 +12,12 @@ const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
 const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
 const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+/// Each one costs a full check. A chain of proxies that all add their own URI stays far below.
+const MAX_OTHER_CHECK_URIS: usize = 8;
 
 /// Strips hop-by-hop and untrusted forwarding headers, negotiates `identity` for injectable
-/// HTML responses, and writes authoritative `X-Forwarded-For` / `X-Real-IP` headers.
+/// HTML responses, joins `Cookie` fields, and writes authoritative `X-Forwarded-For` / `X-Real-IP`
+/// headers.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_upstream_headers(
     headers: &mut HeaderMap,
@@ -24,15 +29,19 @@ pub(crate) fn prepare_upstream_headers(
     inspect_response_dlp: bool,
     allowlisted: bool,
 ) {
+    // DLP cannot read a compressed body, and what a path ends in says nothing about what answers it.
     let request_identity = !allowlisted
-        && !is_static_asset_path(path)
-        && ((inject_web_canaries && *method == Method::GET) || inspect_response_dlp);
+        && (inspect_response_dlp
+            || (inject_web_canaries && *method == Method::GET && !is_static_asset_path(path)));
     strip_hop_by_hop_headers(headers);
     headers.remove(HOST);
     if !effective_peer_trusted {
         headers.remove(FORWARDED);
         headers.remove(&X_FORWARDED_HOST);
         headers.remove(&X_FORWARDED_PROTO);
+    }
+    if let Some(cookie) = joined_cookies(headers) {
+        headers.insert(COOKIE, cookie);
     }
     if request_identity {
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
@@ -44,6 +53,19 @@ pub(crate) fn prepare_upstream_headers(
         headers.remove(X_FORWARDED_FOR);
         headers.remove(X_REAL_IP);
     }
+}
+
+/// The one `Cookie` value for a request that carries several fields, as HTTP/2 and HTTP/3 clients send
+/// them. An HTTP/1.1 backend expects a single field (RFC 9113, section 8.2.3).
+pub(crate) fn joined_cookies(headers: &HeaderMap) -> Option<HeaderValue> {
+    let mut fields = headers.get_all(COOKIE).iter().map(HeaderValue::as_bytes);
+    let (first, second) = (fields.next()?, fields.next()?);
+    let mut joined = first.to_vec();
+    for field in std::iter::once(second).chain(fields) {
+        joined.extend_from_slice(b"; ");
+        joined.extend_from_slice(field);
+    }
+    HeaderValue::from_bytes(&joined).ok()
 }
 
 fn ip_header_value(ip: IpAddr) -> Option<HeaderValue> {
@@ -81,53 +103,107 @@ pub(crate) fn has_proxied_check_marker(suffix_uri: Option<&str>, headers: &Heade
 
 /// Selects the authoritative request URI for `/_haldir/check`:
 /// 1. Envoy `suffix_uri` (`/_haldir/check/<uri>`) takes strict precedence.
-/// 2. Trusted-proxy `X-Original-URI` (last occurrence) before `X-Forwarded-Uri` (last occurrence).
+/// 2. From a trusted proxy `other`, one of [`other_check_uris`], or else `X-Original-URI` before
+///    `X-Forwarded-Uri`. The last occurrence counts, and an empty value is no value.
 /// 3. Fallback to the request URI itself.
 pub(crate) fn select_check_raw_uri<'a>(
     suffix_uri: Option<&'a str>,
     trusted_peer: bool,
     uri: &'a Uri,
     headers: &'a HeaderMap,
-) -> &'a str {
+    other: Option<&'a HeaderValue>,
+) -> Cow<'a, str> {
     if let Some(suffix) = suffix_uri {
-        return suffix;
+        return Cow::Borrowed(suffix);
     }
-    if trusted_peer {
-        let orig = headers.get_all("x-original-uri").iter().next_back();
-        let chosen = if orig.is_some() {
-            orig
-        } else {
-            headers.get_all("x-forwarded-uri").iter().next_back()
-        };
-        if let Some(val) = chosen.and_then(|v| v.to_str().ok()) {
-            return val;
-        }
+    if trusted_peer && let Some(value) = other.or_else(|| check_uri_headers(headers).next()) {
+        return uri_header_text(value);
     }
-    uri.path_and_query().map_or("/", |pq| pq.as_str())
+    Cow::Borrowed(uri.path_and_query().map_or("/", |pq| pq.as_str()))
 }
 
-/// Selects the authoritative HTTP method for `/_haldir/check`, honoring trusted-proxy
-/// `X-Original-Method` / `X-Forwarded-Method` (last occurrence) before falling back to
-/// the subrequest method itself (since Caddy/Nginx `forward_auth` always issue `GET`).
+/// The different URIs that the headers name besides the one that normally counts, or `None` if there
+/// are too many. A proxy that sets only one of the headers, or adds its own to those already there,
+/// passes on what the visitor wrote, and nothing tells which is which.
+pub(crate) fn other_check_uris(headers: &HeaderMap) -> Option<Vec<&HeaderValue>> {
+    let mut uris = check_uri_headers(headers);
+    let first = uris.next();
+    let mut others = Vec::new();
+    for uri in uris {
+        if Some(uri) != first && !others.contains(&uri) {
+            if others.len() == MAX_OTHER_CHECK_URIS {
+                return None;
+            }
+            others.push(uri);
+        }
+    }
+    Some(others)
+}
+
+fn check_uri_headers(headers: &HeaderMap) -> impl Iterator<Item = &HeaderValue> {
+    ["x-original-uri", "x-forwarded-uri"]
+        .into_iter()
+        .flat_map(|name| headers.get_all(name).iter().rev())
+        .filter(|value| !value.is_empty())
+}
+
+/// The URI in a proxy header. Proxies pass raw bytes on as the visitor sent them; they are written as
+/// `%XX` here, so that they cannot make the whole URI unreadable.
+fn uri_header_text(value: &HeaderValue) -> Cow<'_, str> {
+    if let Ok(text) = value.to_str() {
+        return Cow::Borrowed(text);
+    }
+    let mut text = String::with_capacity(value.len().saturating_add(16));
+    for &byte in value.as_bytes() {
+        if byte.is_ascii() {
+            text.push(char::from(byte));
+        } else {
+            let _ = write!(text, "%{byte:02X}");
+        }
+    }
+    Cow::Owned(text)
+}
+
+/// Selects the visitor's HTTP method for `/_haldir/check` from trusted-proxy `X-Original-Method` /
+/// `X-Forwarded-Method` before falling back to the subrequest method itself (since
+/// Caddy/Nginx `forward_auth` always issue `GET`).
+///
+/// A proxy may set one of the two and pass the other on from the visitor. When they differ, `POST`
+/// wins over other writes and those over reads: a forged header cannot hide a submission.
 pub(crate) fn select_check_method<'a>(
     trusted_peer: bool,
     method: &'a Method,
     headers: &'a HeaderMap,
 ) -> &'a str {
-    if trusted_peer {
-        let orig = headers.get_all("x-original-method").iter().next_back();
-        let chosen = if orig.is_some() {
-            orig
-        } else {
-            headers.get_all("x-forwarded-method").iter().next_back()
-        };
-        if let Some(val) = chosen
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+    if !trusted_peer {
+        return method.as_str();
+    }
+    ["x-original-method", "x-forwarded-method"]
+        .into_iter()
+        .flat_map(|name| headers.get_all(name))
+        .filter_map(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .max_by_key(|value| match value.to_ascii_uppercase().as_str() {
+            "POST" => 2u8,
+            "GET" | "HEAD" | "OPTIONS" => 0,
+            _ => 1,
+        })
+        .unwrap_or_else(|| method.as_str())
+}
+
+/// The status of a tarpit answer: `403`, or `418` when the proxy asks for it (`?tarpit_status=418`).
+pub(crate) fn parse_tarpit_status(query: Option<&str>) -> StatusCode {
+    let Some(q) = query else {
+        return StatusCode::FORBIDDEN;
+    };
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "tarpit_status"
+            && v == "418"
         {
-            return val;
+            return StatusCode::IM_A_TEAPOT;
         }
     }
-    method.as_str()
+    StatusCode::FORBIDDEN
 }

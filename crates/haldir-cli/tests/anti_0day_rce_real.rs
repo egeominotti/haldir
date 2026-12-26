@@ -1,6 +1,8 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use haldir_cli::sandbox_exec::{BackendSandboxOptions, build_backend_sandbox_plan};
+use haldir_cli::sandbox_exec::{
+    BackendSandboxOptions, BackendSandboxPlan, build_backend_sandbox_plan,
+};
 use haldir_cli::tetragon_policy::{
     AntiRcePolicyOptions, TetragonPolicyMode, emit_anti_rce_policy, render_anti_rce_policy,
 };
@@ -156,6 +158,123 @@ fn backend_sandbox_plan_enforces_wx_separation_and_rejects_root_rw() {
         command: Vec::new(),
     });
     assert!(empty_cmd.is_err(), "empty command must be rejected");
+}
+
+fn sandbox_options(rw: &[&Path], exec: &[&Path]) -> BackendSandboxOptions {
+    BackendSandboxOptions {
+        ro_paths: Vec::new(),
+        rw_paths: rw.iter().map(|p| p.to_path_buf()).collect(),
+        exec_dirs: exec.iter().map(|p| p.to_path_buf()).collect(),
+        include_default_sys: false,
+        strict: true,
+        command: vec!["/usr/bin/env".to_owned()],
+    }
+}
+
+/// Landlock grants a right on a file if any rule on the way up from it does. So the plan is W^X only
+/// if no executable entry is, contains, or lies inside a writable path.
+fn assert_no_writable_path_is_executable(plan: &BackendSandboxPlan) {
+    let real = |p: &PathBuf| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+    for rw in plan.rw_paths.iter().map(real) {
+        for exec in plan.exec_paths.iter().map(real) {
+            assert!(
+                !rw.starts_with(&exec) && !exec.starts_with(&rw),
+                "`{}` is writable and executable through the rule on `{}`", rw.display(), exec.display()
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn backend_sandbox_keeps_writable_directories_below_an_exec_dir_non_executable() {
+    let dir = TempDir::new().expect("tempdir");
+    let app = std::fs::canonicalize(dir.path()).expect("canonical").join("app");
+    let (bin, state, uploads) = (app.join("bin"), app.join("var"), app.join("var/uploads"));
+    for d in [&bin, &uploads, &state.join("tools")] {
+        std::fs::create_dir_all(d).expect("mkdir");
+    }
+    std::fs::write(app.join("server"), "#!/bin/sh\n").expect("write server");
+    std::os::unix::fs::symlink(&uploads, app.join("current")).expect("symlink inside app");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir(&outside).expect("mkdir");
+    std::os::unix::fs::symlink(&outside, app.join("shared")).expect("symlink out of app");
+    let link = dir.path().join("uploads-link");
+    std::os::unix::fs::symlink(&uploads, &link).expect("symlink outside app");
+
+    for rw in [&uploads, &link] {
+        let plan = build_backend_sandbox_plan(&sandbox_options(&[rw], &[&app])).expect("plan");
+        assert_no_writable_path_is_executable(&plan);
+        assert_eq!(plan.rw_paths, std::slice::from_ref(rw), "the writable path is kept as the operator wrote it");
+        let mut exec = plan.exec_paths.clone();
+        exec.sort();
+        assert_eq!(exec, [bin.clone(), app.join("server"), state.join("tools")]);
+        assert_eq!(plan.ro_paths, std::slice::from_ref(&app), "everything else below the directory stays readable");
+    }
+
+    // Two writable paths, one of them a single file, and an unrelated directory that stays whole.
+    let plan = build_backend_sandbox_plan(&sandbox_options(
+        &[&uploads, &app.join("server")],
+        &[&app, Path::new("/usr/bin")],
+    ))
+    .expect("plan");
+    assert_no_writable_path_is_executable(&plan);
+    assert!(plan.exec_paths.contains(&bin) && plan.exec_paths.contains(&PathBuf::from("/usr/bin")));
+
+    // The operator asked for both: an executable directory inside a writable one cannot be W^X.
+    let nested = build_backend_sandbox_plan(&sandbox_options(&[&app], &[&bin]));
+    assert!(nested.is_err_and(|e| e.to_string().contains("--exec-dir")), "bin inside a --rw directory");
+    let same = build_backend_sandbox_plan(&sandbox_options(&[&app], &[&app])).expect("same directory");
+    assert!(same.exec_paths.is_empty(), "--rw wins: {:?}", same.exec_paths);
+}
+
+/// A service user may pass through a directory it cannot list. The backend must still start, and what
+/// it can execute there has to be named.
+#[cfg(unix)]
+#[test]
+fn backend_sandbox_starts_below_a_directory_it_cannot_list() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().expect("tempdir");
+    let app = std::fs::canonicalize(dir.path()).expect("canonical").join("app");
+    let (bin, uploads) = (app.join("bin"), app.join("uploads"));
+    for d in [&bin, &uploads] {
+        std::fs::create_dir_all(d).expect("mkdir");
+    }
+    std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o311)).expect("chmod");
+    let plans = [vec![dir.path()], vec![dir.path(), &bin]]
+        .map(|exec| build_backend_sandbox_plan(&sandbox_options(&[&uploads], &exec)));
+    let root = std::fs::read_dir(&app).is_ok();
+    std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let [unnamed, named] = plans.map(|plan| plan.expect("plan"));
+    assert_no_writable_path_is_executable(&unnamed);
+    assert_no_writable_path_is_executable(&named);
+    assert_eq!(unnamed.exec_paths.contains(&bin), root, "{:?}", unnamed.exec_paths);
+    assert!(named.exec_paths.contains(&bin), "{:?}", named.exec_paths);
+}
+
+#[cfg(unix)]
+#[test]
+fn backend_sandbox_default_system_directories_never_cover_a_writable_path() {
+    // `/bin` may be a symlink into `/usr`: the rule then belongs to the target directory.
+    for rw in ["/usr", "/usr/bin", "/usr/lib"] {
+        let mut opts = sandbox_options(&[Path::new(rw)], &[]);
+        opts.include_default_sys = true;
+        let plan = build_backend_sandbox_plan(&opts).expect("plan");
+        assert_no_writable_path_is_executable(&plan);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn backend_sandbox_lets_backends_write_to_dev_null() {
+    let mut opts = sandbox_options(&[], &[]);
+    opts.include_default_sys = true;
+    let plan = build_backend_sandbox_plan(&opts).expect("plan");
+    for device in ["/dev/null", "/dev/zero"].map(PathBuf::from) {
+        assert!(plan.rw_paths.contains(&device), "{} must be writable", device.display());
+        assert!(!plan.ro_paths.contains(&device) && !plan.exec_paths.contains(&device));
+    }
+    assert!(plan.ro_paths.contains(&PathBuf::from("/dev/urandom")));
 }
 
 #[test]
@@ -429,4 +548,28 @@ fn tetragon_anti_rce_closes_openjdk_jspawnhelper_bypass_and_auto_detects_real_ru
         bprm_all.contains("\"CAP_SYS_ADMIN\""),
         "unprivileged python selector in security_bprm_check MUST exclude CAP_SYS_ADMIN root daemons:\n{bprm_all}"
     );
+}
+
+#[test]
+fn bundled_deception_pack_covers_what_it_names() {
+    let yaml = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deploy/tetragon/haldir-kernel-deception.yaml"),
+    )
+    .expect("read deploy/tetragon/haldir-kernel-deception.yaml");
+    let has = |section: &str, value: &str| section.lines().any(|line| line.trim() == format!("- \"{value}\""));
+
+    // The kernel sees the file a link leads to: on Debian and Ubuntu `nc` is `nc.openbsd` or
+    // `nc.traditional`, and `mysql` is `mariadb`.
+    let exec = kprobe_section(&yaml, "security_bprm_check");
+    for tool in ["/nc", "/nc.openbsd", "/nc.traditional", "/ncat", "/mysql", "/mariadb"] {
+        assert!(has(exec, tool), "{tool} is not detected:\n{exec}");
+    }
+
+    let open = kprobe_section(&yaml, "security_file_open");
+    let claim = yaml.lines().find(|line| line.contains("Credential harvesting reads")).expect("header line");
+    let claimed: Vec<&str> = claim.split('`').filter(|part| part.starts_with('/')).collect();
+    assert!(!claimed.is_empty(), "{claim}");
+    for path in claimed {
+        assert!(has(open, path), "the header names {path}, but no selector does:\n{open}");
+    }
 }

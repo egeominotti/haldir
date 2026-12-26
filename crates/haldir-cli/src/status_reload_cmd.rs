@@ -25,6 +25,8 @@ pub struct StatusOutput {
     pub admin_url: String,
     pub landlock_enforced: bool,
     pub active_bans: usize,
+    /// Where `active_bans` comes from: `live_daemon`, `sqlite`, or `unknown` when it means nothing.
+    pub active_bans_source: &'static str,
     pub canaries_active: u64,
     pub outbox_pending: u64,
     pub outbox_dead_letter: u64,
@@ -56,7 +58,8 @@ pub async fn run_status(explicit_config: Option<&Path>) -> Result<StatusOutput, 
         Ok(r) if (200..300).contains(&r.status) => parse_prometheus_metrics(&r.body),
         _ => Default::default(),
     };
-    let active_bans = list_bans_cmd(&cfg_path, &cfg).await.map_or(0, |b| b.count);
+    let (active_bans, active_bans_source) =
+        list_bans_cmd(&cfg_path, &cfg).await.map_or((0, "unknown"), |b| (b.count, b.source));
 
     let db_path = resolve_sqlite_path_for_config(&cfg_path, &cfg);
     let counts = if db_path.is_file() {
@@ -76,6 +79,7 @@ pub async fn run_status(explicit_config: Option<&Path>) -> Result<StatusOutput, 
         admin_url: admin_base,
         landlock_enforced: metrics.landlock_enforced.is_some_and(|v| v > 0.0),
         active_bans,
+        active_bans_source,
         canaries_active: counts.canaries_active,
         outbox_pending: counts.outbox_pending,
         outbox_dead_letter: counts.outbox_dead_letter,
@@ -86,6 +90,15 @@ pub async fn run_status(explicit_config: Option<&Path>) -> Result<StatusOutput, 
     })
 }
 
+/// The ban count as shown to the operator, saying when it is not what the daemon enforces.
+pub(crate) fn active_bans_label(count: usize, source: &str) -> String {
+    match source {
+        "live_daemon" => count.to_string(),
+        "unknown" => source.to_owned(),
+        other => format!("{count} (source={other})"),
+    }
+}
+
 /// Formats `haldir status` output for terminal display.
 pub fn format_status_output(s: &StatusOutput) -> String {
     let mut out = String::new();
@@ -94,7 +107,8 @@ pub fn format_status_output(s: &StatusOutput) -> String {
     let _ = writeln!(out, "  mode:        {} (shadow={})", s.mode, s.shadow_mode);
     let _ = writeln!(out, "  admin:       {}", s.admin_url);
     let _ = writeln!(out, "  landlock:    {}", if s.landlock_enforced { "ENFORCED" } else { "inactive" });
-    let _ = writeln!(out, "  active_bans: {}  canaries_active: {}", s.active_bans, s.canaries_active);
+    let bans = active_bans_label(s.active_bans, s.active_bans_source);
+    let _ = writeln!(out, "  active_bans: {bans}  canaries_active: {}", s.canaries_active);
     let _ = writeln!(
         out,
         "  outbox:      pending={} dead_letter={}",

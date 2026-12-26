@@ -5,6 +5,7 @@ pub mod canary;
 pub mod canonical;
 pub mod classifier;
 pub mod correlator;
+mod correlator_classify;
 pub mod enforcement;
 mod enforcement_de;
 pub mod exploit_traps;
@@ -19,8 +20,8 @@ pub mod vfs;
 pub mod waf;
 
 pub use actor::{
-    ActorKey, canonical_ip, compute_http_fingerprint, resolve_client_ip, resolve_ja4,
-    validate_ja4_trusted,
+    ActorKey, canonical_ip, canonical_net, compute_http_fingerprint, resolve_client_ip,
+    resolve_ja4, validate_ja4_trusted,
 };
 pub use canary::{
     CanaryEngine, CanaryId, CanaryKind, CanaryMatch, DEFAULT_AWS_SCOPE, DEFAULT_HTTP_API_KEY_SCOPE,
@@ -41,7 +42,8 @@ pub use classifier::{
     PEER_AUDIT_PATH, PEER_HEALTH_PATH, PEER_SNAPSHOT_PATH,
     PEER_SYNC_VERSION, PEER_UNBAN_PATH, PeerAuditResponse, PeerHealthResponse,
     PeerSnapshotResponse, PeerSyncEnvelope, PeerUnbanRequest, PeerUnbanTarget, VirtualTimestamp,
-    canonicalize_peer_action, canonicalize_peer_unban_target, derive_peer_node_id,
+    bound_peer_ban_lifetime, canonicalize_cidr, canonicalize_peer_action,
+    canonicalize_peer_unban_target, derive_peer_node_id,
     drop_action_for_ip, evaluate, filter_snapshot_envelope, ipv6_prefix_cidr_for_ip,
     is_peer_cert_serial_revoked, is_peer_node_revoked, is_peer_sync_action_permitted,
     is_private_or_mesh_peer_ip, normalize_cert_serial_hex, tarpit_action_for_actor,
@@ -89,8 +91,8 @@ pub use tarpit::{
 };
 pub use vfs::{
     BuiltinResult, MAX_CHAIN_SEGMENTS, MAX_SHELL_OUTPUT_BYTES, MAX_VFS_FILE_BYTES, MAX_VFS_INODES,
-    MAX_VFS_OVERLAY_BYTES, MAX_VFS_PATH_DEPTH, ShellOutput, VfsDelta, VfsQuotaError, VirtualFs,
-    detect_lateral_movement_command, validate_overlay_write,
+    MAX_VFS_OVERLAY_BYTES, MAX_VFS_PATH_DEPTH, ScanBudget, ShellOutput, VfsDelta, VfsQuotaError,
+    VirtualFs, app_service_status, detect_lateral_movement_command, validate_overlay_write,
 };
 pub use waf::{
     AdaptiveRateGuard, LoginAttemptGuard, LoginPathClass, MAX_LOGIN_TRACKED_IPS,

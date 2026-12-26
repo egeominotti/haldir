@@ -712,6 +712,42 @@ fn test_camouflage_decodes_numeric_html_entities_safely() {
     );
 }
 
+fn title_of(html: &str) -> CamouflageProfile {
+    CamouflageProfile::extract_from_samples(html, None, &[], SHOP_ORIGIN)
+}
+
+fn rendered_page(profile: CamouflageProfile) -> String {
+    let tarpit = CognitiveTarpit::with_camouflage(TEST_SECRET, SHOP_ORIGIN, MazeTemplate::Enterprise, Some(profile));
+    let path = normalize_path("/prodotto/titolo").expect("valid path");
+    tarpit.generate_http_node("title-sess", &path, false).body.as_str().to_owned()
+}
+
+#[test]
+fn test_camouflage_title_named_entities_render_like_the_real_site() {
+    for (raw, title, rendered) in [
+        ("Caf&eacute; Paris", "Café Paris", "<title>Café Paris</title>"),
+        ("&Eacute;cole &raquo; Shop", "École » Shop", "<title>École » Shop</title>"),
+        ("&ldquo;Tom&rdquo; &amp; Co &copy;", "“Tom” & Co ©", "<title>“Tom” &amp; Co ©</title>"),
+        ("A &lt;b&gt; C", "A b C", "<title>A b C</title>"),
+    ] {
+        let profile = title_of(&format!("<title>{raw}</title>"));
+        assert_eq!(profile.site_title, title, "title of {raw:?}");
+        let html = rendered_page(profile);
+        assert!(html.contains(rendered), "{raw:?} must render as {rendered:?}: {html}");
+    }
+}
+
+#[test]
+fn test_camouflage_title_is_decoded_once_from_sample_to_page() {
+    let profile = title_of("<title>Literal &amp;mdash; &amp;eacute; &amp;#8230;</title>");
+    assert_eq!(profile.site_title, "Literal &mdash; &eacute; &#8230;");
+    let html = rendered_page(profile);
+    assert!(
+        html.contains("<title>Literal &amp;mdash; &amp;eacute; &amp;#8230;</title>"),
+        "a stored title is plain text and must not be decoded again: {html}"
+    );
+}
+
 proptest! {
     #[test]
     fn prop_camouflage_never_panics_and_always_passes_sanitizer(raw_html in "\\PC{0,512}") {

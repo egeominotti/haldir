@@ -1354,3 +1354,41 @@ async fn test_row_cap_removes_oldest_history_and_never_bans_or_pending_outbox() 
     assert!(still_pending[0].trip_id.is_some(), "the undelivered command keeps its trip");
     assert_eq!(store.prune_excess_events_async(1_000).await.expect("again"), 0);
 }
+
+/// A peer asks for a bounded number of bans. Rows that no peer may receive are skipped before
+/// counting, or enough of them would leave no room for the bans.
+#[tokio::test]
+async fn test_peer_syncable_listing_counts_only_what_a_peer_may_receive() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = SqliteStore::open(&dir.path().join("syncable.sqlite")).expect("open store");
+    let now_ms = 1_800_000_000_000;
+    let ip = |n: u8| IpAddr::V4(Ipv4Addr::new(198, 51, 100, n));
+    for n in 1..=3 {
+        let (trip, cmd, audit) = sample_trip_and_audit(ip(n), CanaryId([n; 8]), now_ms, 1, 600);
+        store.record_trip_and_enqueue_atomic(&trip, &[cmd], &audit).expect("record ban");
+    }
+    for n in 11..=15 {
+        let (mut trip, _, mut audit) = sample_trip_and_audit(ip(n), CanaryId([n; 8]), now_ms + 1_000, 1, 600);
+        let action = EnforcementAction::RevokeCredential { canary_id: CanaryId([n; 8]), token_hash: [n; 32] };
+        trip.action = action.clone();
+        audit.action = Some(action.clone());
+        let cmd = EnforcementCommand::new(action, Some(CanaryId([n; 8])), 1, now_ms + 1_000, 600);
+        store.record_trip_and_enqueue_atomic(&trip, &[cmd], &audit).expect("record revocation");
+    }
+
+    let syncable = store.list_active_peer_syncable_async(now_ms + 2_000, 3).await.expect("syncable");
+    let mut banned: Vec<IpAddr> = syncable
+        .iter()
+        .filter_map(|c| match c.action {
+            EnforcementAction::DropIp { ip, .. } => Some(ip),
+            _ => None,
+        })
+        .collect();
+    banned.sort();
+    assert_eq!(banned, [ip(1), ip(2), ip(3)]);
+    assert_eq!(syncable.len(), 3);
+
+    // The operator's own listing still shows everything.
+    let all = store.list_active_enforcements_async(now_ms + 2_000, 10).await.expect("all");
+    assert_eq!(all.len(), 8);
+}

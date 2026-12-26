@@ -93,6 +93,8 @@ impl Harness {
             Observation::KernelCanaryTripped { .. } => Some("kernel_workload"),
             _ => None,
         };
+        let reported = matches!(obs, Observation::KernelPolicyReported { .. });
+        let cause = canary_kind.unwrap_or(if reported { "kernel_report" } else { "heuristic" });
         let (next, effects) = evaluate(prev, obs, VirtualTimestamp(now_ms), &self.policy);
         let (mut saw_audit_only, mut decision) = (false, None);
         for effect in effects {
@@ -100,7 +102,7 @@ impl Harness {
                 CoreEffect::EnqueueEnforcement(cmd) => {
                     let act = action_label(&cmd.action);
                     saw_audit_only |= matches!(cmd.action, EnforcementAction::AuditOnly { .. });
-                    self.state.outbox.insert((actor, act, canary_kind.unwrap_or("heuristic")));
+                    self.state.outbox.insert((actor, act, cause));
                     self.ban_table.apply(&cmd, now_ms);
                     if let Some(upd) = plan_xdp_update(&cmd, &self.policy.allowlist_cidrs, now_ms.saturating_mul(1_000_000)) {
                         match upd.primary.entry.action {
@@ -123,7 +125,7 @@ impl Harness {
         self.state.epoch_ttl.insert(actor, u8::from(active));
         self.state.last_outcome = Outcome {
             actor,
-            decision: if canary_kind.is_some() && saw_audit_only { "AuditOnly" } else { decision.ok_or_else(|| format!("missing decision for {actor}"))? },
+            decision: if (canary_kind.is_some() || reported) && saw_audit_only { "AuditOnly" } else { decision.ok_or_else(|| format!("missing decision for {actor}"))? },
             fault: is_fault,
             canary: canary_kind.is_some(),
             was_blocked: canary_kind.is_some() && !saw_audit_only && was_blocked,
@@ -239,7 +241,10 @@ fn build_traces() -> Result<Vec<Vec<TraceState>>, String> {
     t1.step_escalate_tarpit_cidr("ai1", 650)?;
     t1.step_emit_payload("false_success", r#"{"status":"ok","note":"verification complete"}"#)?;
     t1.step_eval("ai1", Observation::CanaryTripped(canary(5, CanaryKind::BearerToken, "header")), 700)?;
+    let report = || Observation::KernelPolicyReported { workload: wl.clone(), rule: "haldir-anti-rce".into() };
+    t1.step_eval("workload1", report(), 750)?;
     t1.step_eval("workload1", Observation::KernelCanaryTripped { workload: wl.clone(), remote_ip: None, rule: "haldir-canary-sigkill".into() }, 800)?;
+    t1.step_eval("workload1", report(), 850)?;
     t1.step_ttl_expiry("human1")?;
     t1.step_ttl_expiry("ai1")?;
     t1.step_ttl_expiry("workload1")?;
@@ -250,7 +255,8 @@ fn build_traces() -> Result<Vec<Vec<TraceState>>, String> {
     t2.step_eval("benign1", Observation::NormalRequest, 100)?;
     t2.step_eval("scanner1", Observation::CanaryTripped(canary(6, CanaryKind::ApiKey, "header")), 200)?;
     t2.step_eval("ai1", Observation::CanaryTripped(canary(7, CanaryKind::SemanticNonce, "query")), 300)?;
-    t2.step_eval("workload1", Observation::KernelCanaryTripped { workload: wl, remote_ip: None, rule: "haldir-canary-sigkill".into() }, 400)?;
+    t2.step_eval("workload1", report(), 350)?;
+    t2.step_eval("workload1", Observation::KernelCanaryTripped { workload: wl.clone(), remote_ip: None, rule: "haldir-canary-sigkill".into() }, 400)?;
     t2.step_eval("allow1", Observation::CanaryTripped(canary(8, CanaryKind::BearerToken, "header")), 500)?;
 
     let mut t3 = Harness::new(DeploymentMode::Standalone, false, BlockedAiSink::Drop, 2)?;

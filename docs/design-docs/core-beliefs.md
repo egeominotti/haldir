@@ -16,7 +16,7 @@ These beliefs synthesize **OpenAI Harness Engineering** discipline with **Haldir
 
 - **Fail-open inline, fail-closed startup**: An inline proxy or forward-auth runtime error must never blackhole legitimate users; a misconfigured node, partial port bind, invalid TOML, or missing secret must refuse to start (and `SIGHUP` reloads must fail closed to the last valid config).
 - **Zero panics, zero userspace `unsafe`**: Production binaries compile with `unsafe_code = "forbid"` and `deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)`. Every fallible path returns a typed `thiserror` error.
-- **Explicit resource bounds**: Every permit pool, per-IP connection table, request body buffer, VFS tree, outbox queue, and LLM token budget has a hard, validated cap.
+- **Explicit resource bounds**: Every permit pool, per-IP connection table, request body buffer, VFS tree, outbox queue, and LLM token budget has a hard, validated cap. LLM budgets count a fixed estimate per call, so they cap the number of calls, not the tokens an endpoint bills.
 
 ## 4. Strictly Passive Legal Boundary
 

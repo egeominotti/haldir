@@ -7,6 +7,7 @@ use super::codec::{
 };
 use super::msg::QueuedTrip;
 use super::ops_offenses::op_save_offense;
+use super::ops_unban::is_overtaken_by_unban;
 
 /// Upper bound on the trips sharing one transaction, so other writers get their turn.
 pub(super) const MAX_TRIP_BATCH: usize = 256;
@@ -58,8 +59,13 @@ fn record_one(batch: &mut Transaction<'_>, item: &QueuedTrip) -> Result<(), Stor
         let created_at_ms = u64_to_i64("enforcement_outbox.created_at_ms", cmd.created_at_ms)?;
         let ttl_secs = u64_to_i64("enforcement_outbox.ttl_secs", cmd.ttl_secs)?;
         let action_json = serde_json::to_string(&cmd.action)?;
+        if is_overtaken_by_unban(batch, &cmd.action, created_at_ms)? {
+            continue;
+        }
         prepared_cmds.push((cmd.idempotency_key, action_json, created_at_ms, ttl_secs));
     }
+
+    let overtaken = prepared_cmds.len() < cmds.len();
 
     let audit_ts = u64_to_i64("audit_events.timestamp_ms", audit.timestamp_ms)?;
     let audit_actor = serialize_actor_key(&canonical_actor_key(&audit.actor))?;
@@ -145,7 +151,10 @@ fn record_one(batch: &mut Transaction<'_>, item: &QueuedTrip) -> Result<(), Stor
         ])?;
     }
 
-    if let Some(record) = offense {
+    // The unban has forgotten the offences as well.
+    if let Some(record) = offense
+        && !overtaken
+    {
         op_save_offense(&tx, record)?;
     }
 

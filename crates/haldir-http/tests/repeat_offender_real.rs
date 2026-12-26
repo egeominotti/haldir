@@ -327,6 +327,26 @@ async fn an_unban_also_gives_back_the_sign_in_allowance() {
     node.stop().await;
 }
 
+/// Sign-ins are counted under the plain IPv4 address, whichever way the operator writes the network.
+#[tokio::test]
+async fn an_unban_of_an_ipv4_mapped_network_gives_back_the_sign_in_allowance() {
+    let mut cfg = slow_policy();
+    cfg.nat_safe_inline_blocking = false;
+    cfg.waf.login_attempt_limit = 2;
+    let node = Node::start(cfg, None);
+    for (ip, cidr) in [("198.51.100.60", "198.51.100.48/28"), ("198.51.100.61", "::ffff:198.51.100.48/124")] {
+        for _ in 0..3 {
+            node.send(ip, "agent/1", "POST", "/login").await;
+        }
+        assert_eq!(node.request(ip, "agent/1", "/").await, StatusCode::FORBIDDEN, "{ip} is banned");
+        // Lift the address ban in the table alone, so only the network unban can clear the counter.
+        node.bans.unban_ip(parse(ip));
+        node.admin_unban(serde_json::json!({ "cidr": cidr })).await;
+        assert_eq!(node.send(ip, "agent/1", "POST", "/login").await, StatusCode::OK, "{cidr}");
+    }
+    node.stop().await;
+}
+
 #[tokio::test]
 async fn an_unban_clears_the_history_in_memory_and_on_disk() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -356,6 +376,8 @@ async fn an_unban_clears_the_history_in_memory_and_on_disk() {
     }
     assert!(node.saved_offenses().await.is_empty());
 
+    // An offence dated in the millisecond of the unban is refused on purpose.
+    tokio::time::sleep(Duration::from_millis(5)).await;
     for ip in ips {
         assert_eq!(node.bans.offense_count(parse(ip), now_ms(), &slow_policy()), 0);
         // A network unban does not lift session bans, so use a session that has none.
@@ -363,6 +385,30 @@ async fn an_unban_clears_the_history_in_memory_and_on_disk() {
         assert_eq!(node.bans.offense_count(parse(ip), now_ms(), &slow_policy()), 1);
     }
     assert_eq!(node.longest_ban_secs(ips[2]), 1_800);
+    node.stop().await;
+}
+
+/// A /32 is one address, so the bans on its sessions go as well.
+#[tokio::test]
+async fn an_unban_by_host_prefix_lifts_session_bans() {
+    let node = Node::start(slow_policy(), None);
+    let peer = peer_client(&node);
+    for (ip, by_peer) in [("198.51.100.60", false), ("198.51.100.61", true)] {
+        let host = format!("{ip}/32");
+        node.request(ip, "agent/1", LOG4SHELL).await;
+        assert_eq!(node.request(ip, "agent/1", "/").await, StatusCode::FORBIDDEN, "{ip}");
+        if by_peer {
+            let target = PeerUnbanTarget::Cidr(host.parse().expect("net"));
+            assert!(peer.push_unban(target, now_ms()).await.iter().all(|r| r.ok), "peer unban");
+        } else {
+            node.admin_unban(serde_json::json!({ "cidr": host })).await;
+        }
+        // A ban made in the same millisecond as the unban counts as older than it.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(node.request(ip, "agent/1", "/").await, StatusCode::OK, "{ip} is still banned");
+        node.request(ip, "agent/1", LOG4SHELL).await;
+        assert_eq!(node.request(ip, "agent/1", "/").await, StatusCode::FORBIDDEN, "{ip}: the trap did not ban");
+    }
     node.stop().await;
 }
 
@@ -405,5 +451,31 @@ async fn ipv6_history_follows_the_configured_prefix() {
     assert_eq!(node.longest_ban_secs("2001:db8:0:1::77"), 3_600);
     assert_eq!(node.longest_ban_secs("2001:db8:0:2::77"), 1_800);
     assert!(!node.bans.has_active_cidr_rule("2001:db8:0:1::/64".parse().expect("net"), now_ms()));
+    node.stop().await;
+}
+
+/// The session bans that led to the ban of a prefix are older than its unban, so they are no reason
+/// to ban it again.
+#[tokio::test]
+async fn sessions_from_before_a_prefix_unban_do_not_ban_the_prefix_again() {
+    let mut cfg = slow_policy();
+    cfg.enforce.ipv6_prefix_ban_len = Some(64);
+    let node = Node::start(cfg, None);
+    let prefix: IpNet = "2001:db8:0:9::/64".parse().expect("net");
+    for n in 1..=3 {
+        node.request(&format!("2001:db8:0:9::{n}"), "agent/1", LOG4SHELL).await;
+    }
+    assert!(node.bans.has_active_cidr_rule(prefix, now_ms()), "three sessions ban the prefix");
+
+    node.admin_unban(serde_json::json!({ "cidr": prefix.to_string() })).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    node.request("2001:db8:0:9::4", "agent/1", LOG4SHELL).await;
+    assert!(!node.bans.has_active_cidr_rule(prefix, now_ms()), "one new session undid the unban");
+    assert_eq!(node.request("2001:db8:0:9::aa", "browser/1", "/").await, StatusCode::OK);
+
+    for n in 5..=6 {
+        node.request(&format!("2001:db8:0:9::{n}"), "agent/1", LOG4SHELL).await;
+    }
+    assert!(node.bans.has_active_cidr_rule(prefix, now_ms()), "three new sessions ban it again");
     node.stop().await;
 }

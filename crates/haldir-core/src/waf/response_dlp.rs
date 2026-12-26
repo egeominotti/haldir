@@ -103,6 +103,9 @@ fn detect_unix_shadow(body: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// Unbroken base64 characters that make a PEM block a real key.
+const MIN_KEY_CHARS: usize = 28;
+
 fn detect_private_key_pem(body: &[u8]) -> Option<&'static str> {
     const HEADERS: &[&[u8]] = &[
         b"-----BEGIN RSA PRIVATE KEY-----",
@@ -113,41 +116,46 @@ fn detect_private_key_pem(body: &[u8]) -> Option<&'static str> {
         b"-----BEGIN ENCRYPTED PRIVATE KEY-----",
         b"-----BEGIN PGP PRIVATE KEY BLOCK-----",
     ];
-    for header in HEADERS {
-        let Some(pos) = find_bytes(body, header) else { continue };
-        let after = body.get(pos.saturating_add(header.len())..).unwrap_or(&[]);
-        if contains_bytes(after, b"-----END ") {
-            return Some("pem_private_key_block");
-        }
-        // Catch truncated PEM key leaks: require newline followed by >= 28 base64 chars.
-        let mut idx = 0usize;
-        let mut saw_nl = false;
-        while let Some(&b) = after.get(idx) {
-            if b == b'\r' || b == b'\n' {
-                saw_nl = true;
-                idx += 1;
-            } else {
-                break;
+    for block in HEADERS.iter().flat_map(|header| after_each(body, header)) {
+        if let Some(end) = find_bytes(block, b"-----END ") {
+            // Forms and manuals show an empty or shortened block; a real line has 64 characters.
+            if has_key_line(block.get(..end).unwrap_or(&[])) {
+                return Some("pem_private_key_block");
             }
-        }
-        if !saw_nl {
-            continue;
-        }
-        let mut b64_chars = 0usize;
-        for &b in after.get(idx..).unwrap_or(&[]) {
-            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=') {
-                b64_chars += 1;
-                if b64_chars >= 28 {
-                    return Some("pem_private_key_truncated");
-                }
-            } else if matches!(b, b'\r' | b'\n' | b' ' | b'\t') {
-                continue;
-            } else {
-                break;
+        } else if matches!(block.first(), Some(b'\r' | b'\n')) {
+            // Catch truncated PEM key leaks: require newline followed by >= 28 base64 chars.
+            let key = block.iter().filter(|b| !matches!(**b, b'\r' | b'\n' | b' ' | b'\t'));
+            if key.take_while(|b| is_key_char(**b)).take(MIN_KEY_CHARS).count() == MIN_KEY_CHARS {
+                return Some("pem_private_key_truncated");
             }
         }
     }
     None
+}
+
+/// The text after each occurrence of `needle`, up to the next one.
+fn after_each<'a>(body: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+    let mut rest = find_bytes(body, needle).and_then(|pos| body.get(pos + needle.len()..));
+    std::iter::from_fn(move || {
+        let block = rest?;
+        let next = find_bytes(block, needle);
+        rest = next.and_then(|pos| block.get(pos + needle.len()..));
+        block.get(..next.unwrap_or(block.len()))
+    })
+}
+
+const fn is_key_char(b: u8) -> bool { b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=') }
+
+fn has_key_line(block: &[u8]) -> bool {
+    let mut run = 0usize;
+    block.iter().enumerate().any(|(i, &b)| {
+        if is_key_char(b) {
+            run += 1;
+        } else if b != b'\\' || block.get(i + 1) != Some(&b'/') {
+            run = 0; // PHP's `json_encode` writes `/` as `\/`; anything else ends the run.
+        }
+        run >= MIN_KEY_CHARS
+    })
 }
 
 fn detect_proc_environ(body: &[u8]) -> Option<&'static str> {

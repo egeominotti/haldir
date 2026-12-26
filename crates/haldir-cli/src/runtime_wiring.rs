@@ -8,6 +8,7 @@ use haldir_enforce::{
     PeerTlsClientConfig, WebhookEnforcer, WebhookEnforcerConfig,
 };
 
+use crate::doctor_firewall::NFT_SETUP_HINT;
 use crate::error::CliError;
 use crate::secrets::{LoadedSecrets, read_env_or_file};
 
@@ -34,13 +35,16 @@ pub async fn wait_for_shutdown_signal() {
     }
 }
 
-pub(crate) fn build_enforcers(
+/// The drivers in the order in which a ban goes to them: the ban table, which the kernel drivers
+/// read, then the kernel, and only then the services that may keep a ban waiting for their timeout.
+pub(crate) async fn build_enforcers(
     cfg: &HaldirConfig,
     secrets: &LoadedSecrets,
     ban_table: &Arc<BanTable>,
 ) -> Result<Vec<Arc<dyn Enforcer>>, CliError> {
     let mut enforcers: Vec<Arc<dyn Enforcer>> =
         vec![Arc::new(LocalBanEnforcer::new(Arc::clone(ban_table)))];
+    let mut remote: Vec<Arc<dyn Enforcer>> = Vec::new();
     let mut has_external = false;
 
     if let Some(url) = cfg.enforce.webhook_url.as_deref() {
@@ -57,18 +61,25 @@ pub(crate) fn build_enforcers(
         if let Some(kp) = secrets.ml_dsa_keypair.as_ref() {
             wh_cfg = wh_cfg.with_shared_ml_dsa_keypair(Arc::clone(kp));
         }
-        enforcers.push(Arc::new(WebhookEnforcer::new(wh_cfg)?));
+        remote.push(Arc::new(WebhookEnforcer::new(wh_cfg)?));
         has_external = true;
     }
 
-    push_optional_sinks(cfg, secrets, &mut enforcers, &mut has_external)?;
+    push_optional_sinks(cfg, secrets, &mut remote, &mut has_external)?;
 
     if cfg.enforce.firewall_backend != FirewallBackend::None {
-        enforcers.push(Arc::new(FirewallCommandEnforcer::new(
+        let firewall = FirewallCommandEnforcer::new(
             cfg.enforce.firewall_backend,
             cfg.allowlist_cidrs.clone(),
             cfg.enforce.firewall_dry_run,
-        )));
+        )
+        .with_ban_table(Arc::clone(ban_table));
+        firewall.prepare().await.map_err(|err| {
+            CliError::Config(format!(
+                "enforce.firewall_backend = \"nftables\": cannot set up the table `inet haldir`: {err}. {NFT_SETUP_HINT}"
+            ))
+        })?;
+        enforcers.push(Arc::new(firewall));
         has_external = true;
     }
 
@@ -81,7 +92,8 @@ pub(crate) fn build_enforcers(
                 cfg.enforce.ebpf_program_path.as_deref().map(std::path::Path::new),
                 &ifaces,
                 cfg.allowlist_cidrs.clone(),
-            )?;
+            )?
+            .with_ban_table(Arc::clone(ban_table));
             enforcers.push(Arc::new(xdp));
             has_external = true;
         }
@@ -93,6 +105,7 @@ pub(crate) fn build_enforcers(
         }
     }
 
+    enforcers.append(&mut remote);
     if cfg.shadow_mode || !has_external {
         enforcers.push(Arc::new(AuditOnlyEnforcer));
     }
@@ -219,4 +232,26 @@ fn require_env_or_file(var_name: &str, field: &str) -> Result<String, CliError> 
 
 pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use haldir_core::KeyRing;
+
+    use super::*;
+
+    /// A remote service that does not answer keeps the drivers after it waiting for its timeout.
+    #[tokio::test]
+    async fn the_kernel_drivers_come_before_the_remote_services() {
+        let cfg = HaldirConfig::from_toml(
+            "[enforce]\nwebhook_url = \"http://127.0.0.1:9/hook\"\nalert_webhook_url = \"http://127.0.0.1:9/alert\"\n\
+             alert_format = \"slack\"\nfirewall_backend = \"nftables\"\nfirewall_dry_run = true\n",
+        )
+        .expect("config");
+        let webhook_secret = Some(vec![7; 32]);
+        let secrets = LoadedSecrets::from_parts(KeyRing::new(1, [1; 32], Vec::new()), [2; 32], None, webhook_secret, None);
+        let enforcers = build_enforcers(&cfg, &secrets, &Arc::new(BanTable::new(Vec::new()))).await.expect("enforcers");
+        let names: Vec<_> = enforcers.iter().map(|enforcer| enforcer.name()).collect();
+        assert_eq!(names, ["local_ban", "firewall_nftables", "webhook", "alert_sink"]);
+    }
 }

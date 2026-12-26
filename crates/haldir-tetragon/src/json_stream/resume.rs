@@ -16,7 +16,7 @@ use super::io::file_identity;
 const MINUTE_MS: u64 = 60_000;
 /// Unread events older than this are not acted upon: the longest ban by default
 /// (`classifier.max_ttl_secs`) would be over.
-const MAX_UNREAD_AGE_MS: u64 = 24 * 60 * MINUTE_MS;
+pub(super) const MAX_UNREAD_AGE_MS: u64 = 24 * 60 * MINUTE_MS;
 /// How far back to read when nothing is known about the last run.
 const UNKNOWN_START_AGE_MS: u64 = 10 * MINUTE_MS;
 /// Tetragon may write an event some time after the moment it gives as its `time`.
@@ -78,8 +78,9 @@ impl Checkpoint {
         }
     }
 
-    /// Opens the log and the rotated files that may hold unread events.
-    pub(super) async fn plan(&mut self, log: &Path, now_ms: u64) -> Plan {
+    /// Opens the log and the rotated files that may hold unread events. Fails if there is a log but
+    /// it cannot be opened: call again then, as without a plan its old events would be acted upon.
+    pub(super) async fn plan(&mut self, log: &Path, now_ms: u64) -> std::io::Result<Plan> {
         let position = &self.position;
         let oldest = now_ms.saturating_sub(MAX_UNREAD_AGE_MS);
         // Never in the future, whatever the clock said in the last run.
@@ -90,13 +91,17 @@ impl Checkpoint {
         };
 
         // The log is opened first: if it is rotated right now it is recognised in the listing.
-        let mut current = File::open(log).await.ok();
+        let mut current = match File::open(log).await {
+            Ok(file) => Some(file),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
         let mut plan = Plan::default();
         if let Some(file) = &mut current
             && position.ends_in(file).await
         {
             plan.current = segment(current, position.offset, oldest);
-            return plan;
+            return Ok(plan);
         }
         let mut rotated = rotated_files(log, current.as_ref()).await;
         let mut resumed = None;
@@ -124,7 +129,7 @@ impl Checkpoint {
         }
         plan.current = segment(current, 0, unread_from);
         self.position.read_until_ms = unread_from;
-        plan
+        Ok(plan)
     }
 
     /// Records that everything written before `now_ms` has been read.
@@ -227,6 +232,26 @@ fn is_rotation_suffix(rest: &str) -> bool {
     rest.strip_prefix(['.', '-', '_']).is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
 }
 
+fn modified_ms(meta: &std::fs::Metadata) -> u64 {
+    let modified = meta.modified().ok().and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+    modified.map_or(0, |at| u64::try_from(at.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// The files that were `log` after the reader left `left` and before `current`, oldest first.
+pub(super) async fn rotated_since(log: &Path, current: &File, left: Option<File>) -> Vec<File> {
+    let mut unread = Vec::new();
+    let Some(left) = left else { return unread };
+    let Ok(left) = left.metadata().await else { return unread };
+    for (modified, file) in rotated_files(log, Some(current)).await {
+        if file.metadata().await.is_ok_and(|meta| file_identity(&meta) == file_identity(&left)) {
+            unread.clear();
+        } else if modified >= modified_ms(&left) {
+            unread.push(file); // Judged by time, as `left` may be gone: compressed or deleted.
+        }
+    }
+    unread
+}
+
 /// The newest [`MAX_ROTATED_FILES`] uncompressed files rotated from `log`, with their modification
 /// times, oldest first.
 async fn rotated_files(log: &Path, current: Option<&File>) -> Vec<(u64, File)> {
@@ -259,9 +284,7 @@ async fn rotated_files(log: &Path, current: Option<&File>) -> Vec<(u64, File)> {
             && meta.is_file()
             && (current_id.is_none() || file_identity(&meta) != current_id)
         {
-            let modified = meta.modified().ok().and_then(|at| at.duration_since(UNIX_EPOCH).ok());
-            let modified_ms = modified.map_or(0, |at| u64::try_from(at.as_millis()).unwrap_or(u64::MAX));
-            found.push((modified_ms, entry.path()));
+            found.push((modified_ms(&meta), entry.path()));
         }
     }
     found.sort();

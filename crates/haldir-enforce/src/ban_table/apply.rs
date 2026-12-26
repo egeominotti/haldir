@@ -10,14 +10,14 @@ use super::{BanSnapshot, BanVerdict, RuleEntry, WorkloadKey};
 
 const REVOKED_CRED_PRUNE_THRESHOLD: usize = 64;
 
-fn is_superseded_by_unban(snapshot: &BanSnapshot, canon_ip: IpAddr, created_at_ms: u64) -> bool {
+pub(super) fn is_superseded_by_unban(snapshot: &BanSnapshot, canon_ip: IpAddr, created_at_ms: u64) -> bool {
     snapshot
         .unbanned_ips
         .get(&canon_ip)
         .is_some_and(|&ts| created_at_ms <= ts)
 }
 
-fn is_cidr_superseded_by_unban(snapshot: &BanSnapshot, canon_cidr: IpNet, created_at_ms: u64) -> bool {
+pub(super) fn is_cidr_superseded_by_unban(snapshot: &BanSnapshot, canon_cidr: IpNet, created_at_ms: u64) -> bool {
     snapshot
         .unbanned_cidrs
         .get(&canon_cidr)

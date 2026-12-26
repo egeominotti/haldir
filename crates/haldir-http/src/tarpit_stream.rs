@@ -205,11 +205,9 @@ pub(crate) fn bounded_sse_stream(
             match recv {
                 Ok(Some(data)) => {
                     let ev_name = first_kind.take().unwrap_or("message");
-                    if out_tx
-                        .send(Ok(Event::default().event(ev_name).data(data)))
-                        .await
-                        .is_err()
-                    {
+                    let send = out_tx.send(Ok(Event::default().event(ev_name).data(data)));
+                    // A client that stops reading must not keep the permit for longer than a silent one.
+                    if !matches!(tokio::time::timeout(idle_timeout, send).await, Ok(Ok(()))) {
                         break;
                     }
                 }

@@ -1,4 +1,5 @@
 use std::net::IpAddr;
+use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
@@ -18,12 +19,14 @@ use crate::admin_guard::{has_json_content_type, verify_admin_read_auth, verify_s
 use crate::http_guards::{body_read_error_response, read_bounded_body};
 use crate::ingest::handle_ingest_canary_trip;
 use crate::peer_sync::handle_ingest_peer_sync;
-use crate::login_attempts::forget_login_attempts;
 use crate::persist::now_unix_ms;
 use crate::state::{HttpState, PeerInfo};
+use crate::unban::lift_bans;
 use crate::waf_bridge::handle_waf_alert;
 
 const MAX_ADMIN_BODY_BYTES: usize = 16 * 1024;
+/// How long an operator waits for the drivers. `haldir unban` gives the daemon a few seconds more.
+const DRIVER_PATIENCE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -105,8 +108,8 @@ pub(crate) async fn handle_admin_bans(
         .into_response()
 }
 
-/// Immediately unbans an IP (and all its session bans) across memory and SQLite
-/// (`POST /_haldir/admin/unban`, control-plane only).
+/// Immediately unbans an IP (and all its session bans) or a prefix across memory, SQLite and the
+/// enforcement drivers (`POST /_haldir/admin/unban`, control-plane only).
 pub(crate) async fn handle_admin_unban(
     State(state): State<HttpState>,
     peer_ext: Option<Extension<PeerInfo>>,
@@ -157,49 +160,30 @@ pub(crate) async fn handle_admin_unban(
             return (StatusCode::BAD_REQUEST, "invalid JSON payload").into_response();
         }
     };
-    let (target_label, unbanned_ip, memory_removed, storage_removed) = match (payload.ip, payload.cidr) {
-        (Some(raw_ip), None) => {
-            let ip = canonical_ip(raw_ip);
-            let mut mem = clear_ip_memory_state(&state, ip);
-            let st = match &state.store {
-                Some(store) => match store.unban_ip_async(ip).await {
-                    Ok(removed) => { mem = mem.saturating_add(clear_ip_memory_state(&state, ip)); removed }
-                    Err(err) => {
-                        warn!(error = %err, %ip, "failed to unban IP in SQLite");
-                        return (StatusCode::INTERNAL_SERVER_ERROR, "failed to persist unban").into_response();
-                    }
-                },
-                None => 0,
-            };
-            (ip.to_string(), Some(ip), mem, st)
-        }
-        (None, Some(cidr)) => {
-            forget_login_attempts(&state, cidr);
-            let mut mem = state.ban_table.unban_cidr(cidr);
-            let st = match &state.store {
-                Some(store) => match store.unban_cidr_async(cidr).await {
-                    Ok(removed) => { mem = mem.saturating_add(state.ban_table.unban_cidr(cidr)); removed }
-                    Err(err) => {
-                        warn!(error = %err, %cidr, "failed to unban CIDR in SQLite");
-                        return (StatusCode::INTERNAL_SERVER_ERROR, "failed to persist unban").into_response();
-                    }
-                },
-                None => 0,
-            };
-            (cidr.trunc().to_string(), None, mem, st)
-        }
+    let (target_label, unbanned_ip, target) = match (payload.ip.map(canonical_ip), payload.cidr) {
+        (Some(ip), None) => (ip.to_string(), Some(ip), IpNet::from(ip)),
+        (None, Some(cidr)) => (cidr.trunc().to_string(), None, cidr),
         _ => {
             return (StatusCode::BAD_REQUEST, "specify exactly one of `ip` or `cidr`").into_response();
         }
     };
+    let unbanned = match lift_bans(&state, target, DRIVER_PATIENCE).await {
+        Ok(unbanned) => unbanned,
+        Err(err) => {
+            warn!(error = %err, target = %target_label, "failed to persist unban in SQLite");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to persist unban").into_response();
+        }
+    };
+    let remaining = state.ban_table.remaining_bans(target, now_unix_ms());
 
     warn!(
         target: "haldir::audit",
         event_kind = "admin_unban",
         client_ip = unbanned_ip.map(tracing::field::display),
         enforcement_target = %target_label,
-        memory_removed,
-        storage_removed,
+        memory_removed = unbanned.memory_removed,
+        storage_removed = unbanned.storage_removed,
+        not_lifted = %unbanned.drivers_not_lifted(),
         "haldir admin unban applied"
     );
 
@@ -208,8 +192,11 @@ pub(crate) async fn handle_admin_unban(
         Json(json!({
             "status": "unbanned",
             "ip": target_label,
-            "memory_removed": memory_removed,
-            "storage_removed": storage_removed,
+            "memory_removed": unbanned.memory_removed,
+            "storage_removed": unbanned.storage_removed,
+            "still_covered_by": remaining.covering.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "bans_inside": remaining.inside,
+            "not_lifted": unbanned.not_lifted,
         })),
     )
         .into_response()
@@ -243,12 +230,4 @@ pub(crate) async fn handle_admin_bait_snippet(
         })),
     )
         .into_response()
-}
-
-fn clear_ip_memory_state(state: &HttpState, ip: IpAddr) -> usize {
-    forget_login_attempts(state, IpNet::from(canonical_ip(ip)));
-    // Strictly acyclic lock order matching `persist.rs`: `actors -> BanTable::write_mu`.
-    let mut guard = state.actors.lock().unwrap_or_else(|e| e.into_inner());
-    guard.retain(|key, _| key.ip() != Some(ip));
-    state.ban_table.unban_ip(ip)
 }

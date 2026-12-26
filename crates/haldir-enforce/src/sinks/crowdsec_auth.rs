@@ -1,4 +1,4 @@
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use serde_json::Value;
 use tokio::sync::{Mutex, RwLock};
@@ -63,16 +63,17 @@ impl CrowdSecAuth {
         }
     }
 
-    pub(super) async fn post_alerts(
+    pub(super) async fn send(
         &self,
         client: &reqwest::Client,
-        alerts_url: &str,
+        method: &Method,
+        url: &str,
         body: Vec<u8>,
     ) -> Result<(), EnforceError> {
         match self {
             Self::ApiKey { api_key, header } => {
                 let resp = client
-                    .post(alerts_url)
+                    .request(method.clone(), url)
                     .header("X-Api-Key", header.clone())
                     .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
                     .body(body)
@@ -111,7 +112,7 @@ impl CrowdSecAuth {
                 };
 
                 let mut resp =
-                    post_alert_bearer(client, alerts_url, body.clone(), &jwt, password).await?;
+                    send_bearer(client, method, url, body.clone(), &jwt, password).await?;
                 if resp.status() == StatusCode::UNAUTHORIZED {
                     jwt = refresh_watcher_token(
                         client,
@@ -123,7 +124,7 @@ impl CrowdSecAuth {
                         Some(&jwt),
                     )
                     .await?;
-                    resp = post_alert_bearer(client, alerts_url, body, &jwt, password).await?;
+                    resp = send_bearer(client, method, url, body, &jwt, password).await?;
                 }
 
                 let status = resp.status();
@@ -233,9 +234,10 @@ async fn read_bounded_login_body(
     Ok(buf)
 }
 
-async fn post_alert_bearer(
+async fn send_bearer(
     client: &reqwest::Client,
-    alerts_url: &str,
+    method: &Method,
+    url: &str,
     body: Vec<u8>,
     jwt: &str,
     password: &str,
@@ -246,7 +248,7 @@ async fn post_alert_bearer(
     bearer.set_sensitive(true);
 
     client
-        .post(alerts_url)
+        .request(method.clone(), url)
         .header(AUTHORIZATION, bearer)
         .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
         .body(body)

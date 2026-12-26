@@ -35,11 +35,11 @@ peer_timeout_ms = 3000                  # per-peer HTTP request timeout (> 0)
 2. **Outbound Driver (`crates/haldir-enforce/src/sinks/peer_sync.rs` — `PeerSyncEnforcer`)**:
    - Implements `Enforcer` inside `OutboxWorker` (automatic exponential retry if a peer is rebooting; zero hot-path latency).
    - Skips `RevokeCredential`, `IsolateWorkload`, `AuditOnly`, and `TarpitIp { Workload }` cleanly (`Ok(())`).
-   - Fans out across all `peer_urls` without short-circuiting so one unreachable peer never blocks delivery to healthy peers.
+   - Fans out to all `peer_urls` at once, without short-circuiting, so unreachable peers never block delivery to healthy peers.
    - Signs every request with `v2` HMAC-SHA256 (`v2\n<unix_secs>\nPOST\n/_haldir/ingest/peer-sync\n<body>`) + `Idempotency-Key`, redirects disabled (`Policy::none()`), secret redacted in `Debug` & error previews.
 3. **Inbound Handler & Dedicated Listener (`crates/haldir-http/src/peer_sync.rs`)**:
-   - Mounted on optional `http.peer_listen_addr` (with `GET /healthz` + `admin_security_guard`) AND on `admin_listen_addr`.
+   - Mounted on optional `http.peer_listen_addr` (with `GET /healthz` + `peer_security_guard`) AND on `admin_listen_addr`.
    - Enforces `application/json`, `<= 16 KiB` body, mandatory `X-Haldir-Timestamp` (±300s), mandatory `v2` HMAC-SHA256 against `peer_secret` (503 if unconfigured).
    - Rejects self-originated `origin_node_id`, disallowed actions, expired TTLs, allowlisted targets (`skipped_allowlisted`), and `shadow_mode` writes (`shadow`).
    - Applies to receiver's `BanTable` immediately and persists atomically to SQLite (`SqliteStore::record_peer_sync_durable_async`) with **`enforcement_outbox.status = 'delivered'`** (so receiver's `OutboxWorker` NEVER re-broadcasts it, while restarts rehydrate it and `haldir unban` clears it!).
-   - Emits `haldir_peer_sync_received_total{status="applied|skipped_allowlisted|ignored_self|ignored_expired|shadow"}` and `haldir_enforcer_deliveries_total{enforcer="peer_sync",status="ok|error"}`.
+   - Emits `haldir_peer_sync_received_total{status="applied|skipped_allowlisted|ignored_self|ignored_expired|ignored_future|ignored_unbanned|shadow"}` and `haldir_enforcer_deliveries_total{enforcer="peer_sync",status="ok|error"}`.

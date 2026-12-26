@@ -135,13 +135,7 @@ pub(crate) async fn serve_http3(
                     conns.spawn(async move {
                         let _conn_permit = conn_permit;
                         let _per_ip_guard = per_ip_guard;
-                        handle_quic_connection(
-                            incoming,
-                            tcp_peer,
-                            router_clone,
-                            header_read_timeout,
-                        )
-                        .await;
+                        handle_quic_connection(incoming, tcp_peer, router_clone, header_read_timeout).await;
                     });
                 }
             }
@@ -178,7 +172,8 @@ async fn handle_quic_connection(
         }
     };
 
-    let mut h3_conn = match h3::server::Connection::new(h3_quinn::Connection::new(conn)).await {
+    let quic = conn.clone();
+    let mut h3_conn = match h3::server::builder().max_field_section_size(64 * 1024).build(h3_quinn::Connection::new(conn)).await {
         Ok(c) => c,
         Err(err) => {
             debug!(peer = %tcp_peer, error = %err, "HTTP/3 connection setup failed");
@@ -191,9 +186,9 @@ async fn handle_quic_connection(
         while req_tasks.try_join_next().is_some() {}
         match h3_conn.accept().await {
             Ok(Some(resolver)) => {
-                let router_clone = router.clone();
+                let (router_clone, quic_clone) = (router.clone(), quic.clone());
                 req_tasks.spawn(async move {
-                    handle_h3_request(resolver, tcp_peer, router_clone, header_read_timeout).await;
+                    handle_h3_request(resolver, tcp_peer, quic_clone, router_clone, header_read_timeout).await;
                 });
             }
             Ok(None) => break,
@@ -203,12 +198,15 @@ async fn handle_quic_connection(
             }
         }
     }
-    while req_tasks.join_next().await.is_some() {}
+    // A request that waits for a quiet upstream does not notice by itself that the client is gone.
+    let finished = async { while req_tasks.join_next().await.is_some() {} };
+    tokio::select! { () = finished => {} _ = quic.closed() => {} }
 }
 
 async fn handle_h3_request(
     resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
     tcp_peer: std::net::IpAddr,
+    quic: quinn::Connection,
     router: Router,
     header_read_timeout: Duration,
 ) {
@@ -228,6 +226,7 @@ async fn handle_h3_request(
         parts.headers.insert(HOST, hv);
     }
     parts.extensions.insert(PeerInfo { tcp_peer, proxy_v2_ip: None });
+    parts.extensions.insert(quic);
 
     let (mut send_stream, mut recv_stream) = stream.split();
     let req_body = if matches!(parts.method, Method::GET | Method::HEAD) {
@@ -263,7 +262,8 @@ async fn handle_h3_request(
                 if send_stream.send_data(bytes).await.is_err() { return; }
             }
             Ok(_) => {}
-            Err(err) => { warn!(peer = %tcp_peer, error = %err, "HTTP/3 response stream error"); return; }
+            // Dropping the stream would end it cleanly, and the cut body would pass for a whole one.
+            Err(err) => { warn!(peer = %tcp_peer, error = %err, "HTTP/3 response stream error"); send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR); return; }
         }
     }
     let _ = send_stream.finish().await;

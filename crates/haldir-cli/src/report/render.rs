@@ -63,6 +63,9 @@ fn write_summary_section(out: &mut String, report: &ForensicReport) {
     let _ = writeln!(out, "| Active Enforcements & Outbox Health | {} active ({} delivered, {} pending, {} dead-letter) |", s.active_enforcements, s.outbox_delivered, s.outbox_pending, s.outbox_dead_letter);
     let _ = writeln!(out, "| Canary Registry | {} active / {} revoked |", s.canaries_active, s.canaries_revoked);
     let _ = writeln!(out, "| Coordinated Kill-Chain Campaigns | {} |", s.coordinated_campaigns);
+    if s.unreadable_events > 0 {
+        let _ = writeln!(out, "| Audit Events Left Out | {} (damaged, or saved by a newer version) |", s.unreadable_events);
+    }
     let _ = writeln!(out, "| Audit Events Analyzed | {} ({} shadow) |\n", s.total_events, s.shadow_events);
 }
 

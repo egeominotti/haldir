@@ -12,6 +12,9 @@ const PEER_NODE_ID_DOMAIN: &[u8] = b"haldir-peer-node-id-v1";
 /// Wire schema version for [`PeerSyncEnvelope`].
 pub const PEER_SYNC_VERSION: u8 = 1;
 
+/// How far a peer's clock may run ahead of the local one, as for `X-Haldir-Timestamp`.
+const MAX_PEER_CLOCK_AHEAD_MS: u64 = 300_000;
+
 /// Signed wire envelope exchanged between federated Haldir peers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +87,23 @@ pub fn canonicalize_peer_action(
     }
 }
 
+/// Bounds the lifetime a peer asks for, so that a ban ends at most `max_ttl_secs` after `now_ms`:
+/// returns the creation time and TTL to store. The sender picks both, and a creation time in the
+/// future would postpone the end of the ban by as much.
+///
+/// Returns `None` when `created_at_ms` is further ahead than a normal clock difference.
+pub fn bound_peer_ban_lifetime(
+    created_at_ms: u64,
+    ttl_secs: u64,
+    max_ttl_secs: u64,
+    now_ms: u64,
+) -> Option<(u64, u64)> {
+    if created_at_ms > now_ms.saturating_add(MAX_PEER_CLOCK_AHEAD_MS) {
+        return None;
+    }
+    Some((created_at_ms.min(now_ms), ttl_secs.clamp(1, max_ttl_secs.max(1))))
+}
+
 /// Returns `true` iff `action` is a valid peer-federated enforcement directive AND does NOT
 /// target or overlap any CIDR in `allowlist` (`InvAllowlistProtected`).
 pub fn is_peer_sync_action_permitted(action: &EnforcementAction, allowlist: &[IpNet]) -> bool {
@@ -128,7 +148,8 @@ pub fn is_private_or_mesh_peer_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn canonicalize_cidr(cidr: IpNet) -> IpNet {
+/// Unwraps an IPv4-mapped IPv6 network (`::ffff:a.b.c.d/96+n`) to IPv4 and clears the host bits.
+pub fn canonicalize_cidr(cidr: IpNet) -> IpNet {
     match cidr {
         IpNet::V6(v6) if v6.prefix_len() >= 96 => {
             if let Some(v4) = v6.network().to_ipv4_mapped()
@@ -214,6 +235,17 @@ mod kani_proofs {
             assert!(ttl_secs >= 1 && ttl_secs <= max_ttl);
         } else {
             assert!(false);
+        }
+
+        // Whatever creation time a peer sends, a ban starts no later than now and lasts no longer
+        // than the local maximum.
+        let (created, now): (u64, u64) = (kani::any(), kani::any());
+        match bound_peer_ban_lifetime(created, ttl, max_ttl, now) {
+            Some((start, bounded_ttl)) => {
+                assert!(start <= now && start <= created);
+                assert!(bounded_ttl >= 1 && bounded_ttl <= max_ttl);
+            }
+            None => assert!(created > now),
         }
 
         // Node-local credential revocations are always rejected.

@@ -33,3 +33,56 @@ email=%3Cciao@negozio.example.it%3E
 {"customer":"O'Brien","item":"l'orologio da tasca d'argento"}
 {"customer":"Lorenzo d'Amico","dimensions":"3 < 5 cm","note":"Consegna 5' -- citofono 2; select gift wrap"}
 {"query":"L'eleganza dell'inverno — sconto 20% su tutte le borse d'or"}
+
+# Support texts, job ads and titles that resemble SQL
+q=Click+%22Settings%22+and+select+%22Privacy%22
+q=open+%22File%22+and+select+Export
+q=members'+and+select+guests
+q=Open+the+app;+select+your+country+from+the+list
+q=Open+the+menu;+select+%22Import%22
+q=Remove+the+cover;+insert+into+slot+A
+q=R%26D;+delete+from+list
+q=%26nbsp;Select+your+size+from+the+list
+q=Log+in;+select+the+invoice+from+the+list,+order+%234471
+q=cpu+benchmark+(2024)
+q=Our+benchmark+(see+below)+shows
+q=Laptop+benchmark(s)
+q=I+need+more+sleep+(8+hours)
+q=diet,+exercise+and+sleep+(at+least+7+hours)
+q=10-20+or+30-40
+q=(2)+or+b+%3D+3
+q=2024-01-15+or+later
+q=5%2B4%5E2%3D21
+
+# ... shell commands
+q=Backend+%7C+Python+developer
+q=Hair+%7C+Curl+cream
+q=Java;+Python+3;+PHP+8
+q=Java;+python+3.12
+q=html;+php+-+5+years;+python+-+3.5+years
+q=Hello,%0APHP+developer+with+5+years
+q=Skills:%0D%0APython+3%0D%0AJava
+q=Order+problem%0AID+%2312345
+q=Name;+ID+-+4455
+q=Fields:%0AID%0AName
+q=SKU+%7C+ID+%7C+Name
+q=Q%26A+php+developers
+q=R+%26+PHP+developer
+url=https://x.test/?a=1%26id%26b=2
+url=https://x.test/?tab=2%26id
+
+# ... or a script URL
+q=JavaScript:+The+Good+Parts.
+q=JavaScript:+The+Definitive+Guide+(7th+edition)
+q=Learn+JavaScript:+closures,+scope;+more
+q=JavaScript:+Node.js+basics
+q=I+love+JavaScript:+really.
+{"html":"&nbsp;Select your size from the list","note":"Click \"Settings\" and select \"Privacy\""}
+{"html":"<p>JavaScript: The Good Parts</p><a href=\"/books\">more</a>","skills":"Java; Python 3; PHP 8"}
+{"xml":"<device online=\"true\" onsale=\"1\">","item":"<item onhold=\"no\" ongoing=\"yes\"/>"}
+
+# ... a Markdown code block in a support ticket
+q=%60%60%60bash%0Anpm+install%0A%60%60%60
+q=Non+parte:%0D%0A%0D%0A%60%60%60python%0D%0Aprint(1)%0D%0A%60%60%60%0D%0AGrazie!
+{"ticket":"Come lo risolvo?\n\n```bash\nnpm run build\n```\n\nGrazie!"}
+{"ticket":"1. Installa:\n   ```bash\n   npm ci\n   ```\n2. Avvia","note":"> ```sh\n> npm ci\n> ```"}

@@ -70,6 +70,8 @@ pub struct ReportSummary {
     pub estimated_attacker_time_wasted_secs: u64,
     pub shadow_events: usize,
     pub coordinated_campaigns: usize,
+    /// Saved events missing here because this version cannot read them.
+    pub unreadable_events: usize,
 }
 
 /// Chronological kill-chain summary for a single tracked actor.
@@ -145,7 +147,7 @@ pub fn build_forensic_report_with_extra_audits(
 ) -> Result<ForensicReport, CliError> {
     let counts = store.count_rows()?;
     let active_cmds = store.list_active_enforcements(now_ms, 100_000)?;
-    let mut audits = store.list_audit_events(opts.limit.min(MAX_REPORT_EVENTS))?;
+    let (mut audits, unreadable_events) = store.load_audit_events(opts.limit.min(MAX_REPORT_EVENTS))?;
     audits.extend(extra_audits);
     let cutoff_ms = (opts.since_hours > 0).then(|| now_ms.saturating_sub(opts.since_hours.saturating_mul(MS_PER_HOUR)));
     let actor_filter = opts.actor_filter.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
@@ -228,7 +230,7 @@ pub fn build_forensic_report_with_extra_audits(
         canaries_revoked: counts.canaries_total.saturating_sub(counts.canaries_active), outbox_pending: counts.outbox_pending,
         outbox_delivered: counts.outbox_delivered, outbox_dead_letter: counts.outbox_dead_letter, defender_llm_calls: counts.llm_calls,
         estimated_attacker_time_wasted_secs: (tarpit_requests_absorbed as u64).saturating_mul(CONSERVATIVE_TARPIT_SECS_PER_HOP), shadow_events,
-        coordinated_campaigns: coordinated_campaigns.len(),
+        coordinated_campaigns: coordinated_campaigns.len(), unreadable_events,
     };
     Ok(ForensicReport { generated_at_ms: now_ms, sqlite_path: sqlite_label.to_owned(), window_hours: opts.since_hours, actor_filter, summary, coordinated_campaigns, timelines })
 }

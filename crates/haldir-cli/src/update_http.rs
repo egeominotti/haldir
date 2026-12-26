@@ -133,8 +133,15 @@ pub(crate) async fn resolve_release_tag(
         return Err(CliError::Config("release redirect resolved to non-HTTPS URL".to_owned()));
     }
     let final_url = resp.url().as_str();
+    if !resp.status().is_success() {
+        return Err(CliError::Config(format!(
+            "failed to resolve latest release: `{final_url}` returned HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
     let tag = final_url.rsplit('/').next().unwrap_or("");
-    normalize_version(tag).map_err(|_| {
+    // `latest` itself passes for a version: the server did not redirect to a release.
+    normalize_version(tag).ok().filter(|tag| tag != "latest").ok_or_else(|| {
         CliError::Config(format!("failed to parse latest release tag from `{final_url}`"))
     })
 }

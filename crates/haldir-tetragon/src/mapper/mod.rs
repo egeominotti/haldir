@@ -17,7 +17,8 @@ use json_types::JsonKprobeArgument;
 pub use forensics::ProcessForensics;
 
 /// Filter matching rules for correlating Tetragon `process_kprobe` and `process_lsm` events
-/// into [`Observation::KernelCanaryTripped`].
+/// into [`Observation::KernelCanaryTripped`], or into [`Observation::KernelPolicyReported`] if
+/// nothing but `detect_policies` matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TetragonFilterConfig {
     pub canary_path_prefixes: Vec<String>,

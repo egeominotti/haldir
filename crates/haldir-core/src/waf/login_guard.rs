@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::IpAddr;
 
@@ -7,6 +8,7 @@ use crate::actor::canonical_ip;
 use crate::canonical::normalize_path_cow;
 use crate::policy::WafConfig;
 
+use super::decode::{STACK_DECODE_BYTES, decode_percent_3pass};
 use super::script_probe::{SCRIPT_EXTENSIONS, has_any_ext_ci};
 
 /// Hard cap on simultaneously tracked clients per [`LoginPathClass`] in [`LoginAttemptGuard`].
@@ -38,8 +40,8 @@ pub fn classify_login_submission(
         return None;
     }
     let base = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
-    let norm = normalize_path_cow(base);
-    let path = norm.as_deref().unwrap_or(base);
+    let norm = normalize_path_cow(base).unwrap_or_else(|_| Cow::Owned(decode_rejected_path(base)));
+    let path = norm.as_ref();
     let listed = |entries: &[String]| entries.iter().any(|e| login_entry_matches(e.trim(), path));
     if listed(&cfg.login_paths) || listed(&cfg.login_extra_paths) {
         Some(LoginPathClass::Enforced)
@@ -48,6 +50,24 @@ pub fn classify_login_submission(
     } else {
         None
     }
+}
+
+/// Best-effort form of a path that `normalize_path_cow` rejects: a server may still route it, with
+/// the invalid part in `PATH_INFO`, or because it is too long. Valid escapes are decoded and dot
+/// segments resolved; the caller ignores the missing leading `/`.
+fn decode_rejected_path(base: &str) -> String {
+    let (mut stack, mut scratch) = ([0u8; STACK_DECODE_BYTES], Vec::new());
+    let bytes = decode_percent_3pass(base.as_bytes(), false, base.len(), &mut stack, &mut scratch);
+    let text = String::from_utf8_lossy(bytes);
+    let mut segments = Vec::new();
+    for segment in text.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => drop(segments.pop()),
+            name => segments.push(name),
+        }
+    }
+    segments.join("/")
 }
 
 /// `/a/b` matches that whole path; a bare name matches the last segment in any directory, with or

@@ -35,6 +35,8 @@ check_listen_addr = "127.0.0.1:9091"
 # Required when mode = "inline":
 # upstream_url = "http://127.0.0.1:3000"
 proxy_protocol_v2 = false
+# Requests and tunnels proxied at once (mode = "inline"). One client address gets at most a quarter;
+# behind a proxy that trusted_proxies does not list, all visitors are one address.
 inline_proxy_permits = 1024
 tarpit_permits = 256
 tarpit_max_body_bytes = 32768
@@ -60,6 +62,7 @@ ssh_tarpit_permits = 128
 max_session_duration_secs = 600
 
 [storage]
+# A relative path is taken next to this file, unless the daemon already has the database in its working directory.
 sqlite_path = "haldir-data/haldir.db"
 busy_timeout_ms = 5000
 retention_days = 30
@@ -101,6 +104,8 @@ max_ttl_secs = 86400
 # following its last ban, or as soon as an operator lifts the ban (1 to 2592000).
 offense_decay_secs = 86400
 scanner_median_interval_ms = 150
+# At most inter_arrival_window: a higher value cannot be reached, so the window is used instead
+# and a warning is logged.
 scanner_min_events = 5
 ai_pause_min_ms = 1500
 ai_burst_max_ms = 200
@@ -112,6 +117,9 @@ nat_escalation_sessions = 3
 [router]
 max_concurrent_llm_tier1 = 4
 max_concurrent_llm_tier2 = 1
+# Budget per session in estimated tokens: each call counts as 512 (SSH) or 256 (HTTP), whatever
+# the endpoint reports, so 8192 allows 16 SSH calls. The real use can be several times higher; one
+# call is limited by llm.max_input_bytes and llm.max_output_tokens.
 max_session_tokens_tier1 = 8192
 max_session_tokens_tier2 = 16384
 tier2_min_turn_depth = 6
@@ -121,18 +129,22 @@ tier2_min_turn_depth = 6
 # webhook_url = "https://siem.example.com/haldir/webhook"
 # webhook_secret_env = "HALDIR_WEBHOOK_SECRET"
 webhook_timeout_ms = 3000
-# Optional Cloudflare WAF IP List connector (token read via *_env or {VAR}_FILE):
+# Optional Cloudflare WAF IP List connector (token read via *_env or {VAR}_FILE). The token must be
+# allowed to read the list as well as edit it: Haldir removes its items when a ban ends or is lifted.
 # cloudflare_account_id = "0123456789abcdef0123456789abcdef"
 # cloudflare_list_id = "fedcba9876543210fedcba9876543210"
 # cloudflare_api_token_env = "HALDIR_CLOUDFLARE_API_TOKEN"
 # cloudflare_api_base_url = "https://api.cloudflare.com/client/v4"
-# Optional CrowdSec LAPI connector (API key read via *_env or {VAR}_FILE):
+# Optional CrowdSec LAPI connector (secret read via *_env or {VAR}_FILE). Use `machine_id:password`
+# from `cscli machines add`: a plain API key is not expected to be allowed to send alerts.
 # crowdsec_lapi_url = "http://127.0.0.1:8080"
 # crowdsec_api_key_env = "HALDIR_CROWDSEC_API_KEY"
 # Optional Slack / Discord / OCSF v1.1 alert sink ("slack" | "discord" | "ocsf"):
 # alert_webhook_url = "https://hooks.example.com/services/CHANGE_ME"
 # alert_format = "ocsf"
-# OS firewall backend: "none" | "nftables" | "pf"
+# OS firewall backend: "none" | "nftables" | "pf". With "nftables" and firewall_dry_run = false Haldir
+# creates the table `inet haldir` at start and needs CAP_NET_ADMIN: after changing this, run the
+# installer with --systemd again (docs/SECURITY.md, section 7).
 firewall_backend = "none"
 firewall_dry_run = true
 # Linux Aya XDP map sync (requires Linux + `--features ebpf`):
@@ -169,9 +181,11 @@ response_dlp_max_bytes = 65536
 enabled = false
 # json_log_path = "/var/run/cilium/tetragon/tetragon.log" # read on from where the last run stopped
 # grpc_endpoint = "unix:///var/run/tetragon/tetragon.sock"
-canary_path_prefixes = ["/etc/haldir-canary"]
+# Opening a file below canary_path_prefixes, or a process killed by one of sigkill_policies, isolates
+# the workload. What detect_policies report is only recorded.
+canary_path_prefixes = ["/etc/haldir-canary", "/srv/haldir-canary"]
 sigkill_policies = ["haldir-canary-sigkill", "haldir-anti-rce-enforce", "haldir-anti-privesc-enforce"]
-detect_policies = ["haldir-kernel-deception", "haldir-anti-rce", "haldir-anti-privesc"]
+detect_policies = ["haldir-kernel-deception", "haldir-anti-rce", "haldir-anti-privesc", "haldir-planted-canaries"]
 
 [observability]
 # "json" | "pretty"

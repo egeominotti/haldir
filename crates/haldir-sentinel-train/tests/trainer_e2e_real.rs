@@ -3,6 +3,7 @@ use std::fs::{self, File};
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -194,6 +195,127 @@ fn test_caddy_extract_plain_and_gzip_strips_pii_and_honors_haldir_decision() {
         assert!((6..=WINDOW_LEN as u8).contains(&s.len));
         // Redacted Cookie: "PRESENT" must set full feature index 16 to Q8_ONE (256).
         assert_eq!(s.events[0][16], Q8_ONE, "Cookie: PRESENT must be recognized");
+    }
+}
+
+/// Extracts benign windows of at least 6 events from `logs`, given in this order.
+fn extract_benign(logs: &[&Path], out: &Path) -> Vec<DatasetSample> {
+    let inputs: Vec<String> = logs.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    let opts = ExtractOptions { min_events: 6, max_windows: None, mode: ExtractMode::Benign };
+    let stats = extract_caddy_logs(&inputs, out, opts).expect("extract caddy logs");
+    assert_eq!(stats.parse_errors, 0);
+    let samples = read_hds(out).expect("read hds");
+    assert_eq!(samples.len(), stats.windows_emitted);
+    samples
+}
+
+fn page_view(ts: f64, ip: &str, uri: &str) -> String {
+    caddy_line(CaddyLine {
+        ts,
+        ip,
+        uri,
+        status: 200,
+        decision: Some("allow"),
+        ua: "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 Chrome/130.0 Safari/537.36",
+        has_cookie: true,
+        referer: Some("https://shop.example.test/shop"),
+    })
+}
+
+#[test]
+fn test_caddy_extract_keeps_rotated_sessions_whatever_the_input_order() {
+    const DAY: f64 = 86_400.0;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (old_log, new_log) = (dir.path().join("requests.log.1"), dir.path().join("requests.log"));
+    let out = dir.path().join("benign.hds");
+
+    // Yesterday: 50 interleaved sessions. Today: more one-hit visitors than the extractor tracks.
+    let mut old = String::new();
+    for hit in 0..40u32 {
+        for session in 0..50u32 {
+            let ts = 1_766_340_000.0 + f64::from(hit * 50 + session) * 0.2;
+            old += &page_view(ts, &format!("198.51.100.{session}"), &format!("/product/{hit}"));
+            old.push('\n');
+        }
+    }
+    let mut new = String::new();
+    for visitor in 0..66_000u32 {
+        let [_, a, b, c] = visitor.to_be_bytes();
+        new += &page_view(1_766_340_000.0 + DAY + f64::from(visitor) * 0.5, &format!("10.{a}.{b}.{c}"), "/");
+        new.push('\n');
+    }
+    fs::write(&old_log, old).expect("write old log");
+    fs::write(&new_log, new).expect("write new log");
+
+    // Newest first. Each session of 40 requests gives a window at the 32nd and one at the end.
+    assert_eq!(extract_benign(&[&new_log, &old_log], &out).len(), 100);
+}
+
+#[test]
+fn test_caddy_extract_never_joins_a_session_across_a_step_back_in_time() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (old_log, new_log) = (dir.path().join("requests.log.1"), dir.path().join("requests.log"));
+    let out = dir.path().join("benign.hds");
+    let pages: Vec<String> = (0..20u32)
+        .map(|i| {
+            // Requests logged a little out of order are still one session.
+            let ts = 1_766_340_000.0 + f64::from(i) * 5.0 - if i == 15 { 5.5 } else { 0.0 };
+            page_view(ts, "198.51.100.42", &format!("/product/{i}"))
+        })
+        .collect();
+    fs::write(&old_log, pages[..10].join("\n")).expect("write old log");
+    fs::write(&new_log, pages[10..].join("\n")).expect("write new log");
+
+    let joined = extract_benign(&[&old_log, &new_log], &out);
+    assert_eq!(joined.iter().map(|s| s.len).collect::<Vec<_>>(), [20]);
+
+    let split = extract_benign(&[&new_log, &old_log], &out);
+    assert_eq!(split.iter().map(|s| s.len).collect::<Vec<_>>(), [10, 10]);
+    assert_eq!(split[0].session_group_hash, split[1].session_group_hash);
+    let older = split.iter().find(|s| s.events[5][0] == s.events[4][0]).expect("evenly spaced half");
+    assert!(older.events[1..10].iter().all(|e| e[0] == older.events[1][0] && e[0] > 0));
+}
+
+#[test]
+fn test_keygen_never_replaces_an_existing_key() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (pk_path, sk_path) = keygen_to_dir(dir.path()).expect("first keygen");
+    let (pk, sk) = (fs::read(&pk_path).expect("pk"), fs::read(&sk_path).expect("sk"));
+
+    let err = keygen_to_dir(dir.path()).expect_err("second keygen must fail").to_string();
+    assert!(err.contains("already exists"), "{err}");
+    assert_eq!(fs::read(&pk_path).expect("pk"), pk);
+    assert_eq!(fs::read(&sk_path).expect("sk"), sk);
+
+    // Half a pair is not replaced or completed either: the two halves would not match.
+    fs::remove_file(&sk_path).expect("move the secret key offline");
+    let err = keygen_to_dir(dir.path()).expect_err("keygen next to a .pk must fail").to_string();
+    assert!(err.contains("already exists"), "{err}");
+    assert_eq!(fs::read(&pk_path).expect("pk"), pk);
+    assert!(!sk_path.exists());
+}
+
+#[test]
+fn test_verify_hmdl_tells_which_tarpit_threshold_to_configure() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (pk_path, sk_path) = keygen_to_dir(dir.path()).expect("keygen");
+    let (quantized, mut metrics) = calibrate_and_quantize(&ModelParams::init_seeded(3), &[]);
+    let model_path = dir.path().join("model.hmdl");
+    for (calibrated_q16, expected) in [
+        (60_292, "sentinel.tarpit_threshold = 0.9200"),
+        (62_949, "sentinel.tarpit_threshold = 0.9606"),
+        (65_535, "keep sentinel.mode = \"shadow\""),
+    ] {
+        metrics.tarpit_prob_q16 = calibrated_q16;
+        write_signed_hmdl(&quantized, &metrics, &sk_path, &model_path, 6, 4, 1_766_340_000).expect("sign");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_haldir-sentinel-train"))
+            .arg("verify-hmdl")
+            .args(["--model", &model_path.to_string_lossy(), "--pk", &pk_path.to_string_lossy()])
+            .output()
+            .expect("run verify-hmdl");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(stdout.contains(expected), "{calibrated_q16}: {stdout}");
     }
 }
 

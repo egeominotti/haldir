@@ -4,7 +4,7 @@ use super::html_entities::decode_html_entities_lenient_lower;
 
 const MAX_ESCAPE_PASSES: usize = 4;
 
-fn hex_nibble(b: u8) -> Option<u8> {
+pub(super) fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
@@ -85,6 +85,53 @@ fn decode_escapes_once(input: &str) -> Option<String> {
     out
 }
 
+/// HTML names for a blank or for URL and shell punctuation, lowercased like the input.
+const BLANK_ENTITIES: [(&str, char); 11] = [
+    ("&tab;", '\t'), ("&newline;", '\n'), ("&period;", '.'), ("&commat;", '@'),
+    ("&percnt;", '%'), ("&lowbar;", '_'), ("&lpar;", '('), ("&num;", '#'), ("&quest;", '?'),
+    ("&lsqb;", '['), ("&lbrack;", '['),
+];
+
+/// What the text at a `\` or `&` stands for if it is a blank, and how many bytes it takes.
+fn blank_at(tail: &str) -> (Option<char>, usize) {
+    match tail.as_bytes() {
+        [b'\\', b't', ..] => (Some('\t'), 2),
+        [b'\\', b'n', ..] => (Some('\n'), 2),
+        [b'\\', b'r', ..] => (Some('\r'), 2),
+        // An escaped backslash: the letter after it is a letter.
+        [b'\\', b'\\', ..] => (None, 2),
+        _ => BLANK_ENTITIES
+            .iter()
+            .find(|(name, _)| tail.starts_with(name))
+            .map_or((None, 1), |&(name, ch)| (Some(ch), name.len())),
+    }
+}
+
+/// Decodes `\t`, `\n`, `\r` and [`BLANK_ENTITIES`]. The result is checked in addition to the text
+/// it came from, so decoding a blank can add a finding but never hide one.
+fn decode_blanks(input: &str) -> Option<String> {
+    let mut out: Option<String> = None;
+    let (mut copied, mut idx) = (0usize, 0usize);
+    while let Some(tail) = input.get(idx..)
+        && let Some(rel) = tail.find(['\\', '&'])
+    {
+        idx = idx.saturating_add(rel);
+        let (decoded, len) = blank_at(tail.get(rel..).unwrap_or(""));
+        let next = idx.saturating_add(len);
+        if let Some(ch) = decoded {
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(input.get(copied..idx).unwrap_or(""));
+            buf.push(ch);
+            copied = next;
+        }
+        idx = next;
+    }
+    if let Some(buf) = out.as_mut() {
+        buf.push_str(input.get(copied..).unwrap_or(""));
+    }
+    out
+}
+
 pub(super) fn check_normalized_views<E>(
     lower: &str,
     mut check: impl FnMut(&str) -> Result<(), E>,
@@ -92,6 +139,13 @@ pub(super) fn check_normalized_views<E>(
     if !lower.contains('\\') && !lower.contains('&') {
         return Ok(());
     }
+    if let Some(blanks) = decode_blanks(lower) {
+        check(&blanks)?;
+    }
+    let mut check = |view: &str| {
+        check(view)?;
+        decode_blanks(view).map_or(Ok(()), |blanks| check(&blanks))
+    };
     let mut current = Cow::Borrowed(lower);
     for _ in 0..MAX_ESCAPE_PASSES {
         let mut pass_changed = false;

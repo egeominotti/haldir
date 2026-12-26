@@ -81,6 +81,26 @@ HALDIR_ADMIN_URL = "https://haldir-admin.internal.example.com"
 ```
 
 Authenticate inbound webhook calls with `cf-webhook-auth: <CLOUDFLARE_BRIDGE_TOKEN>` or `Authorization: Bearer <CLOUDFLARE_BRIDGE_TOKEN>`. The Worker rejects plain `http://` for non-loopback `HALDIR_ADMIN_URL` hosts.
+
+The tunnel or proxy behind `HALDIR_ADMIN_URL` must send `Host: 127.0.0.1:9090` to the admin listener. Haldir accepts only `localhost` or an IP address there, as a guard against DNS rebinding, and answers any other name with `421`:
+
+- **cloudflared:** set `httpHostHeader` on the ingress rule.
+- **Caddy:** `header_up Host {upstream_hostport}`.
+- **nginx:** `proxy_set_header Host 127.0.0.1:9090;`. Neither `$host` nor the name of an `upstream` block is accepted.
+- **Tailscale:** put one of these local proxies between `tailscale serve` and Haldir.
+
+```yaml title="cloudflared config.yml"
+ingress:
+  - hostname: haldir-admin.internal.example.com
+    service: http://127.0.0.1:9090
+    originRequest:
+      httpHostHeader: "127.0.0.1:9090"
+  - service: http_status:404
+```
+
+If the Worker answers `502` with `"upstream_status": 421`, this step is missing.
+
+An event without a client address, such as a Cloudflare test message or an aggregate notification, is answered with `202` `{"status":"ignored"}` and creates no ban. A field that is present but holds no valid address gets a `400`.
   </TabItem>
 </Tabs>
 
@@ -108,10 +128,10 @@ Runs a single-pass `aho-corasick` AVX2/NEON `Teddy` SIMD prefilter (`51` pattern
 | `path_traversal_lfi` | `../etc/passwd`, `/etc/passwd`, `/etc/shadow`, `/proc/self/environ`, `..\windows\win.ini`, `../wp-config.php` | `text/plain` staging configuration file |
 | `ssti_template` | `{{7*7}}`, `${7*7}`, `#{7*7}`, `{{''.__class__`, `{{config.items()}}`, `freemarker.template.utility.Execute` | `text/plain` staging environment variables |
 | `xxe_entity` | `<!ENTITY`, `SYSTEM "file://` | `text/plain` staging environment variables |
-| `webshell_probe` | Known webshell and WP/framework recon paths: `/alfa.php`, `*.php.bak`, `/wp-content/debug.log`, `/wp-content/uploads/wc-logs/*`, `/wp-includes/wlwmanifest.xml`, Spring Actuator (`/actuator/env`, `logfile`, `heapdump`, `jolokia`), Laravel Ignition (`/_ignition/execute-solution`, `laravel.log`, `phpunit`), ASP.NET (`/elmah.axd`), Rails (`/rails/info/properties`) | Format-faithful passive artifact decoy matching the requested extension/path (`text/plain`, JSON) |
-| `secret_file_probe` | Secret, credential, VCS, and backup files. At any depth: `.env` and its variants (`.env.aws`, `.env.production`, `.env~`), anything in `.git`, `.svn`, `.hg`, `.aws`, `.ssh`, `.kube`, `.docker`; `.npmrc`, `.htpasswd`, `.pgpass`, shell histories, `id_rsa`; editor and deployment credentials (`sftp-config.json`, `.vscode/sftp.json`, `.ftpconfig`, `.ftpquota`, `.idea/deployment.xml`); `*.sql` dumps, `wp-config.php.*` backups, `web.config`, `secrets.yaml`, `config.{yaml,yml,toml}`. At the web root only: archives named entirely as a backup (`/backup.zip`, `/db_backup-2026-01-15.tgz`, `/public_html.zip`) | Format-faithful passive artifact decoy matching the requested extension/path (`text/plain`, YAML, TOML, XML) |
+| `webshell_probe` | Known webshell and WP/framework recon paths: `/alfa.php`, `*.php.bak`, `/wp-content/debug.log`, `/wp-content/uploads/wc-logs/*`, `/wp-includes/wlwmanifest.xml`, Spring Actuator (`/actuator/env`, `logfile`, `heapdump`, `jolokia`), Laravel Ignition (`/_ignition/execute-solution`, `laravel.log`, `phpunit`), ASP.NET (`/elmah.axd`), Rails (`/rails/info/properties`). Scripts in static WordPress directories count too, except its own editor script `/wp-includes/js/tinymce/wp-tinymce.php` | Format-faithful passive artifact decoy matching the requested extension/path (`text/plain`, JSON) |
+| `secret_file_probe` | Secret, credential, VCS, and backup files. At any depth: `.env` and its variants (`.env.aws`, `.env.production`, `.env~`), anything in `.git`, `.svn`, `.hg`, `.aws`, `.ssh`, `.kube`, `.docker`; `.npmrc`, `.htpasswd`, `.pgpass`, shell histories, `id_rsa`; editor and deployment credentials (`sftp-config.json`, `.vscode/sftp.json`, `.ftpconfig`, `.ftpquota`, `.idea/deployment.xml`); `*.sql` dumps, `wp-config.php.*` backups, `web.config`, `secrets.yaml`, `config.{yaml,yml,toml}` (except `/admin/config.yml`). At the web root only: archives named entirely as a backup (`/backup.zip`, `/db_backup-2026-01-15.tgz`, `/public_html.zip`) | Format-faithful passive artifact decoy matching the requested extension/path (`text/plain`, YAML, TOML, XML) |
 
-Files that a site might publish on purpose are never trapped on one request: `.env.example`, `.gitignore`, `.htaccess`, `.DS_Store`, `*.bak`, other files in `.vscode/` and `.idea/`, `/www.zip`, and backup archives outside the web root. With `[waf]` enabled they count toward [`waf.script_probe_threshold`](../zero-rule-waf/). Downloads such as `/downloads/backup-guide.zip`, everything ordinary under `/.well-known/`, and files shown by a code forge (`/owner/repo/blob/main/.env`) or synced through Nextcloud (`/remote.php/...`) are ignored.
+Files that a site might publish on purpose are never trapped on one request: `.env.example`, `.gitignore`, `.htaccess`, `.DS_Store`, `*.bak`, other files in `.vscode/` and `.idea/`, `/admin/config.yml` (loaded by the Decap/Netlify CMS admin page), `/www.zip`, and backup archives outside the web root. With `[waf]` enabled they count toward [`waf.script_probe_threshold`](../zero-rule-waf/). Downloads such as `/downloads/backup-guide.zip`, everything ordinary under `/.well-known/`, and files shown by a code forge (`/owner/repo/blob/main/.env`) or synced through Nextcloud (`/remote.php/...`) are ignored.
 
 <Aside type="caution" title="New metric label for secret files">
   Up to v0.3.6, `/.git/config`, `/.env.production`, `*.sql`, and similar probes were reported as `webshell_probe`. They now use `secret_file_probe` in `haldir_exploit_traps_total{kind}` and in the audit reason (`exploit_trap:secret_file_probe`). Totals such as `sum(haldir_exploit_traps_total)` and the bundled alert rules are unaffected, and stored `webshell_probe` events stay readable. If a query of yours selects `kind="webshell_probe"`, change it to `kind=~"webshell_probe|secret_file_probe"` to keep the same coverage.
@@ -136,13 +156,13 @@ Drop confirmed scanners in Linux kernel XDP and isolate Kubernetes pods via Cili
 | Layer | Mechanism | Safety Guarantee |
 | --- | --- | --- |
 | Linux XDP (`aya-ebpf`) | 1-click integrated multi-NIC XDP loader (`ebpf_program_path` + `ebpf_interfaces` / `ebpf_interface`, `DRV_MODE` with automatic `SKB_MODE` fallback; Linux 6.12 verifier-clean `haldir-ebpf.o` bundled in GitHub Releases + `SHA256SUMS` + Sigstore) pinning BTF maps at `/sys/fs/bpf/haldir` (`ALLOWLIST_V4`/`ALLOWLIST_V6` `LpmTrie`, exact `BLOCKLIST_V4`/`V6` `LruHashMap`, CIDR `BLOCKLIST_CIDR_V4`/`V6` `LpmTrie` supporting both `DropCidr` `XDP_DROP` and `TarpitCidr` `PASS_TO_TARPIT`, `PerCpuArray<XdpStats, 1>` packet telemetry exported as `haldir_xdp_packets_total`, 2-tag QinQ VLAN) | Kernel `LpmTrie` allowlists beat exact and CIDR blocklists (`allowlist > exact PASS_TO_TARPIT > CIDR`), proven by 2 Kani harnesses and reconciled on startup & `SIGHUP` |
-| OS Firewall | `enforce.firewall_backend = "nftables" \| "pf"` with `firewall_dry_run` supporting both `DropIp` and `DropCidr` prefix bans (`TarpitIp`/`TarpitCidr` are never L3-dropped) | Allowlist CIDRs never dropped and hot-updated on `SIGHUP` |
-| Cilium Tetragon | `haldir-tetragon` streams `unix:///var/run/tetragon/tetragon.sock` (or TCP) gRPC, tails JSONL (`json_log_path`), and ingests `process_lsm` & `kprobe` events; pair with `haldir canary plant`, `deploy/tetragon/haldir-kernel-deception.yaml`, and `haldir tetragon emit-rce-policy --auto-detect` (`detect` or `enforce` `SIGKILL` against 0-day RCE/fileless `execve`/`execveat`/OpenJDK `jspawnhelper`/privesc) | Matches `canary_path_prefixes`, `sigkill_policies`, and `detect_policies` with `(rule, hook, binary, pid, uid, target)` context, stores repeats of the same trip as one row plus counted summaries, emits `IsolateWorkload`/`DropIp` (or forensic audit in `detect`), and feeds [Multi-Layer Kill-Chain Correlation](../parallel-deception/#parallel-deception) |
+| OS Firewall | `enforce.firewall_backend = "nftables" \| "pf"` with `firewall_dry_run` supporting both `DropIp` and `DropCidr` prefix bans (`TarpitIp`/`TarpitCidr` are never L3-dropped) | Allowlist CIDRs never dropped and hot-updated on `SIGHUP`. A prefix that contains an allowlisted address is left out here, and enforced by the ban table and XDP |
+| Cilium Tetragon | `haldir-tetragon` streams `unix:///var/run/tetragon/tetragon.sock` (or TCP) gRPC, tails JSONL (`json_log_path`), and ingests `process_lsm` & `kprobe` events; pair with `haldir canary plant`, `deploy/tetragon/haldir-kernel-deception.yaml`, and `haldir tetragon emit-rce-policy --auto-detect` (`detect` or `enforce` `SIGKILL` against 0-day RCE/fileless `execve`/`execveat`/OpenJDK `jspawnhelper`/privesc) | Matches `canary_path_prefixes`, `sigkill_policies`, and `detect_policies` with `(rule, hook, binary, pid, uid, target)` context, stores repeats of the same trip as one row plus counted summaries, emits `IsolateWorkload`/`DropIp` for the first two (only a forensic audit for `detect_policies`), and feeds [Multi-Layer Kill-Chain Correlation](../parallel-deception/#parallel-deception) |
 
 ```toml title="haldir.toml"
 [enforce]
 firewall_backend = "nftables"   # "none" | "nftables" | "pf"
-firewall_dry_run = true
+firewall_dry_run = true         # commands are only logged; see below before you change it
 ebpf_enabled = false            # Linux + --features ebpf
 ebpf_pin_path = "/sys/fs/bpf/haldir"
 # ebpf_interfaces = ["eth0", "eth1"]                           # multi-NIC attach (merged with legacy ebpf_interface)
@@ -153,22 +173,39 @@ ebpf_pin_path = "/sys/fs/bpf/haldir"
 enabled = false
 # grpc_endpoint = "unix:///var/run/tetragon/tetragon.sock"     # or "http://127.0.0.1:54321"
 # json_log_path = "/var/run/cilium/tetragon/tetragon.log"
-canary_path_prefixes = ["/etc/haldir-canary"]
+# Opening a file below canary_path_prefixes, or a process killed by one of sigkill_policies, isolates
+# the workload. What detect_policies report is only recorded.
+canary_path_prefixes = ["/etc/haldir-canary", "/srv/haldir-canary"]
 sigkill_policies = ["haldir-canary-sigkill", "haldir-anti-rce-enforce"]
-detect_policies = ["haldir-kernel-deception", "haldir-anti-rce", "haldir-anti-privesc"]
+detect_policies = ["haldir-kernel-deception", "haldir-anti-rce", "haldir-anti-privesc", "haldir-planted-canaries"]
 ```
+
+With `firewall_backend = "nftables"` and `firewall_dry_run = false`, Haldir creates its own table `inet haldir` when it starts, with the sets, a chain on the `input` hook and the drop rules. It never touches other tables, and it does not start if this fails. It needs the `nft` program and `CAP_NET_ADMIN`: run the installer with `--systemd` again after changing the backend, and it adds a systemd drop-in for this backend only. Check with `sudo haldir doctor`. Traffic that the host forwards, such as to published container ports, does not pass the `input` hook, and traffic on the loopback interface is never dropped. Put your own address and your load balancers in `allowlist_cidrs` first: the firewall drops everything a banned address sends, not only its requests to Haldir.
+
+With `firewall_backend = "pf"`, Haldir must run as root and adds addresses to the table `haldir_blocked`. Add the table and a rule that uses it to `pf.conf` yourself:
+
+```text title="/etc/pf.conf"
+table <haldir_blocked> persist
+block drop in quick from <haldir_blocked>
+```
+
+Haldir removes an address from this table when its ban ends or is lifted, so it must be running then; what became due in the meantime is removed when it starts. Bans in force are put back into `nftables`, `pf` and XDP after each start, because a reboot empties them.
+
+With `json_log_path`, start Haldir after Tetragon (`After=tetragon.service` in the systemd unit): the Landlock sandbox can only allow a log directory that exists. If it does not, Haldir warns and allows reading the directory above it instead.
 
 <span id="outbox-sinks" />
 
 ## Outbox Enforcement Sinks
 
-All enforcement commands persist atomically to SQLite WAL and deliver asynchronously with exponential backoff retries.
+All enforcement commands persist atomically to SQLite WAL and deliver asynchronously with exponential backoff retries. A retry goes only to the sinks that have not accepted the command, and a ban that ended in the meantime is not delivered any more. `haldir unban` also removes the entries in Cloudflare and CrowdSec, and in the OS firewall and XDP. Webhook and alert receivers are not told about an unban, and peers only with `--cluster`.
 
 <OutboxSinks />
 
 <Tabs>
   <TabItem label="Cloudflare Lists">
-Pushes confirmed `DropIp` addresses to `POST /accounts/{id}/rules/lists/{list_id}/items` after checking allowlists.
+Pushes confirmed `DropIp` addresses and `DropCidr` prefixes to `POST /accounts/{id}/rules/lists/{list_id}/items` after checking allowlists. List items have no expiry, so Haldir deletes them when the ban is lifted, and at most about a minute after it ends. It only deletes items whose comment begins with `haldir:`.
+
+The API token must be allowed to read the list as well as to edit it (**Account Filter Lists: Read** and **Edit**). Without read access bans still arrive, but they stay on the list, and the log says so.
 
 ```toml title="haldir.toml"
 [enforce]
@@ -179,7 +216,9 @@ cloudflare_api_token_env = "HALDIR_CLOUDFLARE_API_TOKEN"
 ```
   </TabItem>
   <TabItem label="CrowdSec LAPI">
-Publishes confirmed `DropIp` and IP-backed `TarpitIp` bans to `POST /v1/alerts` (`X-Api-Key`, or a Watcher JWT when the secret is `machine_id:password`; scenario `haldir/active-deception`).
+Publishes confirmed `DropIp` and IP-backed `TarpitIp` bans to `POST /v1/alerts` (scenario `haldir/active-deception`). A prefix that contains an allowlisted address is not published, neither here nor to Cloudflare. An unban deletes the decisions of this scenario for the target (`DELETE /v1/decisions`); other decisions for the same address stay.
+
+Use a secret of the form `machine_id:password`, created with `cscli machines add`. CrowdSec is expected to refuse alerts sent with a plain API key (`X-Api-Key`); Haldir still accepts such a key and logs a warning at startup.
 
 ```toml title="haldir.toml"
 [enforce]

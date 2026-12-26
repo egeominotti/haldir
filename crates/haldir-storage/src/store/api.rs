@@ -71,7 +71,8 @@ impl SqliteStore {
         self.record_offense_trip_async(trip, cmds, audit, None).await
     }
 
-    /// Returns pending outbox rows with `next_attempt_ms <= now_ms`, ordered by `id ASC`.
+    /// Returns pending outbox rows with `next_attempt_ms <= now_ms`: those never tried first, then
+    /// the retries, each the longest due first. One place is kept for a retry when any is due.
     pub fn claim_pending_outbox(
         &self,
         now_ms: u64,
@@ -116,11 +117,11 @@ impl SqliteStore {
     /// Marks a pending outbox row as `delivered`. Calling on an already delivered or dead-letter
     /// row is a safe no-op.
     pub fn ack_outbox(&self, id: i64) -> Result<(), StorageError> {
-        self.call_sync(|reply| StoreMsg::AckOutbox { id, reply })
+        self.call_sync(|reply| StoreMsg::AckOutbox { id, created_at_ms: None, reply })
     }
 
     pub async fn ack_outbox_async(&self, id: i64) -> Result<(), StorageError> {
-        self.call_async(|reply| StoreMsg::AckOutbox { id, reply })
+        self.call_async(|reply| StoreMsg::AckOutbox { id, created_at_ms: None, reply })
             .await
     }
 
@@ -136,9 +137,11 @@ impl SqliteStore {
         let err = err.to_owned();
         self.call_sync(|reply| StoreMsg::NackOutbox {
             id,
+            created_at_ms: None,
             next_attempt_ms,
             max_attempts,
             err,
+            accepted_by: Vec::new(),
             reply,
         })
     }
@@ -153,9 +156,11 @@ impl SqliteStore {
         let err = err.to_owned();
         self.call_async(|reply| StoreMsg::NackOutbox {
             id,
+            created_at_ms: None,
             next_attempt_ms,
             max_attempts,
             err,
+            accepted_by: Vec::new(),
             reply,
         })
         .await
@@ -215,22 +220,26 @@ impl SqliteStore {
             .await
     }
 
+    /// Loads the canaries that are not revoked. Rows that cannot be read are left out.
     pub fn load_active_canaries(&self) -> Result<Vec<RegisteredCanary>, StorageError> {
         self.call_sync(|reply| StoreMsg::LoadActiveCanaries { reply })
+            .map(|(canaries, _unreadable)| canaries)
     }
 
     pub async fn load_active_canaries_async(&self) -> Result<Vec<RegisteredCanary>, StorageError> {
         self.call_async(|reply| StoreMsg::LoadActiveCanaries { reply })
             .await
+            .map(|(canaries, _unreadable)| canaries)
     }
 
+    /// Loads all canaries for a `CanaryEngine`. A row that cannot be read is left out, or, if it is
+    /// revoked, replaced by an empty revoked canary with its id, so that it stays revoked.
     pub fn load_all_canaries(&self) -> Result<Vec<RegisteredCanary>, StorageError> {
-        self.call_sync(|reply| StoreMsg::LoadAllCanaries { reply })
+        Ok(self.load_canaries()?.0)
     }
 
     pub async fn load_all_canaries_async(&self) -> Result<Vec<RegisteredCanary>, StorageError> {
-        self.call_async(|reply| StoreMsg::LoadAllCanaries { reply })
-            .await
+        Ok(self.load_canaries_async().await?.0)
     }
 
     /// Marks a canary revoked. Returns `true` if the row existed and transitioned from active
@@ -257,16 +266,16 @@ impl SqliteStore {
             .await
     }
 
+    /// Returns the newest `limit` audit events, oldest first. Rows that cannot be read are left out.
     pub fn list_audit_events(&self, limit: usize) -> Result<Vec<AuditRecord>, StorageError> {
-        self.call_sync(|reply| StoreMsg::ListAuditEvents { limit, reply })
+        Ok(self.load_audit_events(limit)?.0)
     }
 
     pub async fn list_audit_events_async(
         &self,
         limit: usize,
     ) -> Result<Vec<AuditRecord>, StorageError> {
-        self.call_async(|reply| StoreMsg::ListAuditEvents { limit, reply })
-            .await
+        Ok(self.load_audit_events_async(limit).await?.0)
     }
 
     pub fn count_rows(&self) -> Result<StoreCounts, StorageError> {

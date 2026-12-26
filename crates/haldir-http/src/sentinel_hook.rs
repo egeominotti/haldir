@@ -2,12 +2,14 @@
 
 use std::net::IpAddr;
 
+use axum::http::header::COOKIE;
 use axum::http::{HeaderMap, Method, Uri};
 use haldir_core::{
     RawRequestView, SentinelEventFrame, apply_response_status_flags, canonical_ip,
     extract_static_features,
 };
 
+use crate::header_text::header_text;
 use crate::persist::now_unix_ms;
 use crate::sentinel_client::SentinelHandle;
 use crate::state::{HttpConfigSnapshot, HttpState, RequestContext};
@@ -86,7 +88,9 @@ pub(crate) fn build_inline_frame(
                         .and_then(|v| v.to_str().ok())
                 })
                 .flatten()
-        });
+        })
+        // HTTP/2 has no `Host` field. Last, because behind a proxy this can be Haldir's own address.
+        .or_else(|| uri.authority().map(|authority| authority.as_str()));
     let allowed_origin = (!snap.policy.http.allowed_origin.is_empty())
         .then_some(snap.policy.http.allowed_origin.as_str());
     Some(build_frame_with_headers(
@@ -146,11 +150,13 @@ fn build_frame_with_headers(
     let mut stack = [("", ""); STACK_HEADER_CAP];
     let mut stack_len = 0usize;
     let mut overflow: Option<Vec<(&str, &str)>> = None;
+    let mut cookie_seen = false;
     for (name, val) in headers.iter() {
-        let Ok(val_str) = val.to_str() else {
+        // HTTP/2 clients split cookies into several fields; the training logs hold them as one header.
+        if *name == COOKIE && std::mem::replace(&mut cookie_seen, true) {
             continue;
-        };
-        let pair = (name.as_str(), val_str);
+        }
+        let pair = (name.as_str(), header_text(val).unwrap_or("?"));
         if let Some(vec) = overflow.as_mut() {
             vec.push(pair);
         } else if let Some(slot) = stack.get_mut(stack_len) {

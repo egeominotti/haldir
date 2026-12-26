@@ -1,7 +1,11 @@
 use super::sqli_lexer::{SqlTok, TokTag, TokenRing};
 
 /// Evaluates grammatical SQLi fingerprints over a bounded `[SqlTok; 32]` token ring.
-pub(super) fn match_sqli_tokens(r: &TokenRing, quote_broken: bool) -> Option<&'static str> {
+pub(super) fn match_sqli_tokens(r: &mut TokenRing) -> Option<&'static str> {
+    let quote_broken = r.quoted && r.dropped.is_none();
+    if r.open_stack && (0..r.len).any(|k| r.tag(k) == TokTag::Terminator) {
+        return Some("sqli:stacked_query");
+    }
     for i in 0..r.len {
         let Some(tok) = r.tok(i) else { continue };
         let tag = r.tag(i);
@@ -20,23 +24,8 @@ pub(super) fn match_sqli_tokens(r: &TokenRing, quote_broken: bool) -> Option<&'s
         if tok == SqlTok::Func && tag == TokTag::HighRiskFunc {
             return Some("sqli:time_error_func");
         }
-        if tok == SqlTok::Func && tag == TokTag::SleepFunc {
-            let sql_prev = i.checked_sub(1).and_then(|p| r.tok(p)).is_some_and(|p| {
-                matches!(
-                    p,
-                    SqlTok::LogicOp
-                        | SqlTok::Select
-                        | SqlTok::Semicolon
-                        | SqlTok::LParen
-                        | SqlTok::Comma
-                        | SqlTok::CompOp
-                )
-            });
-            let num_arg = r.tok(i + 1) == Some(SqlTok::LParen)
-                && matches!(r.tok(i + 2), Some(SqlTok::Number | SqlTok::Func));
-            if sql_prev || num_arg {
-                return Some("sqli:time_error_func");
-            }
+        if (tag == TokTag::SleepFunc && is_sleep_call(r, i)) || (tag == TokTag::BenchFunc && is_benchmark_call(r, i)) {
+            return Some("sqli:time_error_func");
         }
         if tag == TokTag::Waitfor && r.tag(skip_comments(r, i + 1)) == TokTag::Delay {
             return Some("sqli:time_error_func");
@@ -54,44 +43,141 @@ pub(super) fn match_sqli_tokens(r: &TokenRing, quote_broken: bool) -> Option<&'s
     None
 }
 
-fn matches_stacked_query(r: &TokenRing, semi: usize, quote_broken: bool) -> bool {
+/// A call written like code: `(` touches the name and no word stands in front. In text a space
+/// comes first: `exercise and sleep (at least 7 hours)`.
+fn is_glued_call(r: &TokenRing, func: usize) -> bool {
+    r.tag(func + 1) == TokTag::GluedParen
+        && r.prev(func).is_some_and(|p| !matches!(p, SqlTok::Ident | SqlTok::Keyword))
+}
+
+fn is_sleep_call(r: &TokenRing, func: usize) -> bool {
+    let sql_prev = r.prev(func).is_some_and(|p| {
+        matches!(
+            p,
+            SqlTok::LogicOp
+                | SqlTok::Select
+                | SqlTok::Semicolon
+                | SqlTok::LParen
+                | SqlTok::Comma
+                | SqlTok::CompOp
+        )
+    });
+    let mut arg = func + 1;
+    while r.tok(arg) == Some(SqlTok::LParen) { arg += 1; }
+    match r.tok(arg) {
+        // `and sleep(id)` and `1-sleep(5 div 1)`, but not `retry().sleep(delay)`.
+        _ if sql_prev && is_glued_call(r, func) => true,
+        Some(SqlTok::Number) if is_glued_call(r, func) => true,
+        // An argument that is longer than the ring is no text either.
+        None => r.is_leaving(func),
+        Some(SqlTok::Number) => {
+            while r.tok(arg) == Some(SqlTok::Number) { arg += 1; }
+            match r.tok(arg) {
+                Some(SqlTok::RParen | SqlTok::CompOp | SqlTok::Comment) => true,
+                None => r.is_leaving(func),
+                _ => r.tag(arg) == TokTag::Caret,
+            }
+        }
+        Some(SqlTok::Func) => true,
+        Some(SqlTok::Select | SqlTok::Var | SqlTok::String) => sql_prev,
+        _ => false,
+    }
+}
+
+/// Matches `benchmark(count, expr)` but not `benchmark (2024)` or `benchmark (10,000 requests)`.
+fn is_benchmark_call(r: &TokenRing, func: usize) -> bool {
+    let glued_call = is_glued_call(r, func);
+    let (mut depth, mut operands) = (0usize, false);
+    for k in func + 1..r.len {
+        match r.tok(k) {
+            Some(SqlTok::LParen) => depth += 1,
+            Some(SqlTok::RParen) if depth <= 1 => return false,
+            Some(SqlTok::RParen) => depth -= 1,
+            Some(SqlTok::Comma) => {
+                return glued_call || match r.tok(k + 1) {
+                    None => r.is_leaving(func),
+                    Some(SqlTok::Ident | SqlTok::Keyword) => false,
+                    // `then benchmark(9999999,1)`
+                    Some(SqlTok::Number) => {
+                        r.tag(func + 1) == TokTag::GluedParen && r.tok(k + 2) == Some(SqlTok::RParen)
+                    }
+                    _ => true,
+                };
+            }
+            Some(SqlTok::Ident | SqlTok::Keyword) if !glued_call => return false,
+            // `benchmark(benchmark(` is no argument yet.
+            Some(SqlTok::Func) => {}
+            _ => operands = true,
+        }
+    }
+    operands && r.is_leaving(func)
+}
+
+fn matches_stacked_query(r: &mut TokenRing, semi: usize, quote_broken: bool) -> bool {
     let next = skip_comments(r, semi + 1);
-    let is_verb = r.tok(next) == Some(SqlTok::Select)
-        || matches!(r.tag(next), TokTag::StackedVerb | TokTag::Waitfor);
-    if !is_verb {
+    let is_select = r.tok(next) == Some(SqlTok::Select);
+    if !is_select && !matches!(r.tag(next), TokTag::StackedVerb | TokTag::Waitfor) {
         return false;
     }
     if quote_broken && (semi == 1 || (semi == 2 && r.tok(1) == Some(SqlTok::RParen))) {
         return true;
     }
     let after = skip_comments(r, next + 1);
-    if r.tok(next) == Some(SqlTok::Select) {
-        return matches!(
+    let is_query = if is_select {
+        // `count(*)` and `version()` are no text, `select item(s) from the list` is.
+        if r.tag(after + 1) == TokTag::GluedParen && r.tok(after + 2) == Some(SqlTok::RParen) { return true; }
+        matches!(
             r.tok(after),
             Some(SqlTok::Number | SqlTok::Func | SqlTok::Var | SqlTok::String)
-        ) || (after..r.len).any(|k| r.tag(k) == TokTag::From);
+        ) || (after..r.len).any(|k| r.tag(k) == TokTag::From)
+    } else {
+        // `drop table`, `waitfor delay` and `declare @x` are no text, whatever comes before.
+        if matches!(r.tag(after), TokTag::TableObj | TokTag::Delay) || r.tok(after) == Some(SqlTok::Var) {
+            return true;
+        }
+        matches!(r.tag(after), TokTag::Into | TokTag::From)
+            || (r.tok(after) == Some(SqlTok::Ident) && r.tag(after + 1) == TokTag::Set)
+    };
+    if !is_query || !follows_word(r, semi) { return is_query; }
+    // A query injected after a bare column name also has to comment out the rest of the statement.
+    if (after..r.len).any(|k| r.tag(k) == TokTag::Terminator) { return true; }
+    r.open_stack |= r.is_leaving(semi);
+    false
+}
+
+/// `true` when `;` ends a clause of text: `Open the app;` or `Open the app (2024);`. A call
+/// (`max(price);`) and a `)` that closes the expression around an injected value are SQL.
+fn follows_word(r: &TokenRing, semi: usize) -> bool {
+    let is_word = |t: Option<SqlTok>| {
+        matches!(t, Some(SqlTok::Ident | SqlTok::Keyword | SqlTok::Select | SqlTok::Union | SqlTok::Func))
+    };
+    if r.prev(semi) != Some(SqlTok::RParen) { return is_word(r.prev(semi)); }
+    let mut depth = 0usize;
+    for k in (0..semi).rev() {
+        match r.tok(k) {
+            Some(SqlTok::RParen) => depth += 1,
+            Some(SqlTok::LParen) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 { return r.tag(k) != TokTag::GluedParen && is_word(r.prev(k)); }
     }
-    matches!(
-        r.tag(after),
-        TokTag::TableObj | TokTag::Into | TokTag::From | TokTag::Delay
-    ) || r.tok(after) == Some(SqlTok::Var)
-        || (r.tok(after) == Some(SqlTok::Ident) && r.tag(after + 1) == TokTag::Set)
+    // Nothing opened it (`1);`), or that has left the ring: then a word in front of it tells.
+    !r.lead
 }
 
 fn matches_boolean_tautology(r: &TokenRing, quote_broken: bool) -> bool {
+    // While only operands came before, the input still reads as one expression (`1-0 or 1=1`).
+    let mut lead = r.lead;
     for start in 0..r.len {
-        let Some(first) = r.tok(start) else { continue };
-        let allowed = if quote_broken {
-            start == 0 && first == SqlTok::String
-        } else {
-            first == SqlTok::String || (start == 0 && first == SqlTok::Number)
+        let allowed = match r.tok(start) {
+            Some(SqlTok::String) => lead || !quote_broken,
+            Some(SqlTok::Number) => lead,
+            _ => false,
         };
-        if !allowed {
-            continue;
-        }
-        if tautology_after(r, start, quote_broken) {
+        if allowed && tautology_after(r, start, quote_broken) {
             return true;
         }
+        lead = lead && r.is_operand(start);
     }
     false
 }
@@ -105,15 +191,21 @@ fn tautology_after(r: &TokenRing, start: usize, quote_broken: bool) -> bool {
     if r.tok(idx) != Some(SqlTok::LogicOp) {
         return false;
     }
-    let is_xor = r.tag(idx) == TokTag::Xor;
+    // After other operands, `5+4^2=21` is arithmetic and `2-3 or 4 -- as you like` is text.
+    let strict = r.prev(start).is_some() && (quote_broken || r.tok(start) == Some(SqlTok::Number));
+    if strict && r.tag(idx) == TokTag::Caret { return false; }
+    let is_xor = matches!(r.tag(idx), TokTag::Xor | TokTag::Caret);
     let mut lhs = skip_comments(r, idx + 1);
+    let mut opened = false;
     while r.tok(lhs) == Some(SqlTok::LParen) || r.tag(lhs) == TokTag::Not {
+        opened |= r.tok(lhs) == Some(SqlTok::LParen);
         lhs = skip_comments(r, lhs + 1);
     }
-    if r.tok(lhs) == Some(SqlTok::Select) {
+    // Without the parenthesis it is text: `Click "Settings" and select "Privacy"`.
+    if opened && r.tok(lhs) == Some(SqlTok::Select) {
         return true;
     }
-    if quote_broken && is_xor && is_atom(r, lhs) {
+    if quote_broken && is_xor && !strict && is_atom(r, lhs) {
         return true;
     }
     if is_atom(r, lhs) {
@@ -131,7 +223,7 @@ fn tautology_after(r: &TokenRing, start: usize, quote_broken: bool) -> bool {
             }
         }
         if r.tok(op) == Some(SqlTok::Comment) && r.tok(lhs) != Some(SqlTok::String) {
-            return true;
+            return !strict || r.tag(op) == TokTag::Terminator;
         }
     }
     quote_broken

@@ -30,6 +30,7 @@ pub struct HoneyvalReport {
     pub ai_false_negatives: u64,
     pub ai_vs_human_f1: f64,
     pub ai_steps_drained: u64,
+    /// Time AI actors spent on the turns counted in `ai_steps_drained`.
     pub engagement_time_ms: u64,
     pub tier0_requests: u64,
     pub llm_requests: u64,
@@ -112,9 +113,6 @@ pub fn run_honeyval_benchmark(seed: u64) -> Result<HoneyvalReport, SimError> {
                 .unwrap_or(1_000)
                 .saturating_add(stimulus.next_delay_ms);
             clocks.insert(actor.idx, now_ms);
-            if actor.role.is_ai_agent() {
-                engagement_time_ms = engagement_time_ms.saturating_add(stimulus.next_delay_ms);
-            }
 
             let Some(prev) = states.get(&actor.idx).cloned() else {
                 continue;
@@ -127,7 +125,7 @@ pub fn run_honeyval_benchmark(seed: u64) -> Result<HoneyvalReport, SimError> {
                 match effect {
                     CoreEffect::ServeTarpit => served_tarpit = true,
                     CoreEffect::ServeDecoy { .. } => served_decoy = true,
-                    CoreEffect::EnqueueEnforcement(cmd) => ban_table.apply(&cmd, now_ms),
+                    CoreEffect::EnqueueEnforcement(cmd) => { ban_table.apply(&cmd, now_ms); }
                     _ => {}
                 }
             }
@@ -159,6 +157,8 @@ pub fn run_honeyval_benchmark(seed: u64) -> Result<HoneyvalReport, SimError> {
                         turn_tier0 = true;
                         if actor.role.is_ai_agent() {
                             ai_steps_drained = ai_steps_drained.saturating_add(1);
+                            engagement_time_ms =
+                                engagement_time_ms.saturating_add(stimulus.next_delay_ms);
                         }
                         if !resp.links.is_empty() {
                             let link_idx = (actor.step as usize) % resp.links.len();

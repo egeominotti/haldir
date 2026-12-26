@@ -13,7 +13,8 @@ use crate::state::{CachedWebBait, HttpConfigSnapshot, HttpError, HttpState};
 use crate::tls::{load_peer_tls_acceptor, load_quic_server_config, load_tls_acceptor};
 use crate::waf_bridge::register_exploit_trap_aws_canaries;
 
-/// Summary of non-hot-reloadable HTTP/listener settings that changed during a reload.
+/// Non-hot-reloadable HTTP/listener settings in which the new configuration differs from the one
+/// the server was started with.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReloadDiff {
     pub restart_required: Vec<&'static str>,
@@ -31,6 +32,8 @@ impl ReloadDiff {
 #[derive(Clone)]
 pub struct HttpReloadHandle {
     config: Arc<ArcSwap<HttpConfigSnapshot>>,
+    /// What the running listeners were built from, however often the live policy changed since.
+    startup: Arc<HaldirConfig>,
     tarpit: Arc<ArcSwap<CognitiveTarpit>>,
     tls_acceptor: Arc<ArcSwap<Option<TlsAcceptor>>>,
     peer_tls_acceptor: Arc<ArcSwap<Option<TlsAcceptor>>>,
@@ -53,9 +56,10 @@ impl fmt::Debug for HttpReloadHandle {
 }
 
 impl HttpReloadHandle {
-    pub(crate) fn from_state(state: &HttpState) -> Self {
+    pub(crate) fn from_state(state: &HttpState, startup: Arc<HaldirConfig>) -> Self {
         Self {
             config: Arc::clone(&state.config),
+            startup,
             tarpit: Arc::clone(&state.tarpit),
             tls_acceptor: Arc::clone(&state.tls_acceptor),
             peer_tls_acceptor: Arc::clone(&state.peer_tls_acceptor),
@@ -122,8 +126,8 @@ impl HttpReloadHandle {
             new_policy.http.tls_key_path.as_deref(),
         ) {
             (Some(cert), Some(key)) => {
-                let acc = load_tls_acceptor(cert.trim(), key.trim(), new_policy.http.enable_http2)?;
-                let quic = if self.http3_endpoint.load().is_some() && new_policy.http.enable_http3 {
+                let acc = load_tls_acceptor(cert.trim(), key.trim(), self.startup.http.enable_http2)?;
+                let quic = if self.http3_endpoint.load().is_some() {
                     Some(load_quic_server_config(cert.trim(), key.trim())?)
                 } else {
                     None
@@ -171,15 +175,15 @@ impl HttpReloadHandle {
         // `tls` + `tarpit` + `config` publication can never interleave.
         let diff = {
             let _reload_guard = self.reload_mu.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = self.config.load();
-            let diff = compute_reload_diff(&prev.policy, &new_policy_arc);
-            if let Some((new_acc, new_quic)) = reloaded_tls {
+            let diff = compute_reload_diff(&self.startup, &new_policy_arc);
+            // Rotate certificates only: an empty slot is a listener started in plaintext, and it stays so.
+            if let Some((new_acc, new_quic)) = reloaded_tls && self.tls_acceptor.load().is_some() {
                 self.tls_acceptor.store(Arc::new(Some(new_acc)));
                 if let (Some(q_cfg), Some(ep)) = (new_quic, &**self.http3_endpoint.load()) {
                     ep.set_server_config(Some(q_cfg));
                 }
             }
-            if let Some(new_peer_acc) = reloaded_peer_tls {
+            if let Some(new_peer_acc) = reloaded_peer_tls && self.peer_tls_acceptor.load().is_some() {
                 self.peer_tls_acceptor.store(Arc::new(Some(new_peer_acc)));
             }
             self.tarpit.store(Arc::clone(&new_tarpit));
@@ -246,6 +250,12 @@ fn compute_reload_diff(prev: &HaldirConfig, next: &HaldirConfig) -> ReloadDiff {
     }
     if prev.http.proxy_protocol_v2 != next.http.proxy_protocol_v2 {
         restart_required.push("http.proxy_protocol_v2");
+    }
+    if prev.http.max_connections_per_ip != next.http.max_connections_per_ip {
+        restart_required.push("http.max_connections_per_ip");
+    }
+    if prev.http.enable_http2 != next.http.enable_http2 {
+        restart_required.push("http.enable_http2");
     }
     let prev_tls_on = prev.http.tls_cert_path.is_some();
     let next_tls_on = next.http.tls_cert_path.is_some();

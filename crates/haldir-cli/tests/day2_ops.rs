@@ -681,6 +681,31 @@ fn test_emit_bait_supports_all_thirteen_backend_stacks_with_verifiable_token() {
         }
     }
 
+    // Python blocks are defined by their indentation, and the body must not outgrow its length header.
+    let django = render_bait_snippet(BaitFormat::Django, "tok");
+    for line in [
+        "\nclass HaldirBaitMiddleware:\n    def __init__(self, get_response):\n        self.get_response",
+        "\n    def __call__(self, request):\n        response = self.get_response(request)\n",
+        "not response.streaming:\n            response.content = response.content.replace(b'</body>', b'\\n<!-- v:tok ",
+        "\n            if response.has_header('Content-Length'):\n                response.headers['Content-Length'] = str(len(response.content))\n        return response\n",
+    ] {
+        assert!(django.contains(line), "django middleware lacks {line:?}:\n{django}");
+    }
+    let fastapi = render_bait_snippet(BaitFormat::Fastapi, "tok");
+    assert!(
+        fastapi.contains("(BaseHTTPMiddleware):\n    async def dispatch(self, request, call_next):\n        response = await")
+            && fastapi.contains("\n        return response\n# Optional"),
+        "fastapi middleware is not valid Python:\n{fastapi}"
+    );
+    // Express sets the type inside `res.send`, after the middleware looked at it; plain Connect has
+    // no `res.send` at all.
+    let express = render_bait_snippet(BaitFormat::Express, "tok");
+    assert!(
+        express.contains("res.getHeader('content-type') || (typeof body === 'string' ? 'text/html' : '')")
+            && express.contains("if (typeof res.send !== 'function') return next();"),
+        "{express}"
+    );
+
     // Backward-compatible render_bait_snippet uses neutral default prefix + RFC 8288 Link.
     for fmt in BaitFormat::ALL {
         let default_snip = render_bait_snippet(fmt, "tok_compat");

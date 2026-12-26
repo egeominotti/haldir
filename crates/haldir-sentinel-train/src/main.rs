@@ -126,6 +126,7 @@ fn run(cli: Cli) -> Result<(), TrainError> {
                 hdr.param_count,
                 hdr.payload_len
             );
+            println!("  {}", hdr.tarpit_threshold_advice());
         }
         Command::VerifyHmdl { model, pk } => {
             let hdr = verify_hmdl_file(&model, &pk)?;
@@ -142,6 +143,7 @@ fn run(cli: Cli) -> Result<(), TrainError> {
                 hdr.min_window_events,
                 hdr.eval_stride
             );
+            println!("  {}", hdr.tarpit_threshold_advice());
         }
     }
     Ok(())

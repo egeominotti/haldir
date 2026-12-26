@@ -7,6 +7,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Corrects about 190 defects found by a review of the whole code base. **Haldir could be bypassed:** one byte outside ASCII hid a header value from every check, and with Traefik a visitor could replace the URL that Haldir judged.
+
+### Upgrade notes
+
+- **`firewall_backend = "nftables"` with `firewall_dry_run = false`** never worked, because nothing created its table. Haldir now creates `inet haldir` itself and **does not start** without `nft` and `CAP_NET_ADMIN`. With systemd, run the new installer with `--systemd` (it adds the drop-in `40-nftables.conf`); `haldir update` alone is not enough. Remove a hand-made `inet haldir` table first, and put your own address and your load balancers in `allowlist_cidrs`.
+- **Start with `waf.mode = "detect"`** if your clients send unusual requests. The WAF now reads header values, multipart parts and long inputs that it used to skip, so counts shift and more is contained.
+- **Proxy templates:** generate your proxy configuration again with `install.sh --print-proxy <name>`. The new Traefik, nginx, Kubernetes, Caddy and HAProxy templates overwrite or strip `X-Original-URI` and `X-Forwarded-Uri`. The fix in the daemon also works with the old ones.
+- **Rollback:** the database moves to schema 5 at the first start. The `v0.3.7` daemon runs on it, but its commands that check the version, such as `haldir top`, refuse to open it.
+- **IPv4-mapped networks** (`::ffff:10.0.0.0/104`) in `allowlist_cidrs`, `trusted_proxies` and `http.peer_allowed_cidrs` had no effect and now match IPv4 addresses. Review these lists before upgrading; `::ffff:0:0/96` in `trusted_proxies` trusts `X-Forwarded-For` from everyone.
+- **Inline mode:** one client address holds at most a quarter of `http.inline_proxy_permits`. Visitors behind a proxy that is missing from `trusted_proxies`, or that sends no client address, count as one client. A download that a client pauses for more than 60 seconds is cut.
+- **Scripts around `haldir unban`** must handle a non-zero exit: it is returned while a wider ban or a driver still blocks the target, and when the daemon is stopped while a driver is configured. Upgrade all mesh nodes and the CLI together.
+- **NoSQL operators** `[$in]`, `[$not]` and `[$type]` in query strings are now contained. If your API accepts them (Feathers, Strapi), add its path to `waf.exclude_paths` or set `waf.syntactic_nosqli = false`.
+- **Cloudflare:** the API token must be allowed to read the list as well as edit it. Redeploy the Worker, and check for bans of Cloudflare's own addresses that the old one created.
+- **CrowdSec:** a plain API key logs a warning; use `machine_id:password` from `cscli machines add`.
+- **Observability:** reload `prometheus-alerts.yml` and name the scrape job `haldir`; `HaldirRuntimeDown` could not fire before. Trips of `haldir-anti-privesc-enforce` move to `kind="anti_privesc"`. `haldir_xdp_packets_total` drops once to the true total.
+- **Tetragon:** a policy listed only in `tetragon.detect_policies` no longer isolates a workload; list it in `sigkill_policies` if you relied on that. Copy `haldir-kernel-deception.yaml` and generate `canary plant` policies again. A configuration with its own `detect_policies` or `canary_path_prefixes` must add `haldir-planted-canaries` and `/srv/haldir-canary` itself.
+- **Relative `storage.sqlite_path`** is resolved next to the configuration file. A daemon that already has its database in the working directory keeps it and logs a warning; set an absolute path.
+- **Sentinel:** before `sentinel.mode = "tarpit"`, set `sentinel.tarpit_threshold` to the value that `haldir-sentinel` prints for its model (0.9606 for `sentinel-v4.hmdl`). It is not applied by itself.
+- **Mesh CA:** `peer-ca` and `haldir-peer` are reserved node names. If you ever packed a node called `peer-ca`, its bundle contains the CA key: issue a new CA.
+- **Automation:** `install.sh --systemd` exits 1 when the service does not come up, and `haldir-sentinel-train keygen` refuses to replace keys.
+- Generate `haldir emit-bait` output for Django, FastAPI and Express again.
+
+### Security
+
+- **Request inspection:** every value of a repeated header is read, also with bytes outside ASCII. When the URI or method headers of `/_haldir/check` disagree or are repeated, all of them are checked, and more than nine different URIs get 400. Text behind a `Bearer` token no longer disguises a canary or a revoked credential.
+- **Paths:** requests that the backend would resolve to another path than the one inspected get 400: backslashes and unresolvable `..` in inline mode, and paths that cannot be normalised on `/_haldir/check`, also in shadow mode.
+- **WAF:** padding, nested `$( )`, a single `&`, quoted `>` in tags, HTML character references, repeated JSON keys, odd multipart framing, and base64 or quoted-printable parts no longer hide a payload. `waf.exclude_paths` cannot be left through `..;` or `;/../`.
+- **Response DLP:** MCP, SSE, refused WebSocket upgrades and static-looking paths are inspected. Byte ranges that could hide the start of a leak get 416.
+- **Deception output:** the URL check rejects hosts disguised with userinfo, punctuation, entities or missing slashes, and more URL schemes.
+- **Resource limits:** quarter share and 60-second limit for inline permits, 32 SSH sessions per address, 120 seconds to log in, bounded output of stalled SSH clients, and 4 MiB read per honeypot command line.
+- **Mesh:** a revoked peer is refused on open connections, `peer revoke --remove-cidr` no longer opens the listener to everybody, and a ban dated in the future cannot outlast `max_ttl_secs`.
+- `haldir sandbox` no longer leaves a `--rw` directory executable below a system path.
+
+### Added
+
+- Metrics `haldir_inline_shed_per_ip_total`, `haldir_inline_unread_closed_total`, `haldir_enforcer_releases_total` and `haldir_ssh_stalled_sessions_closed_total`.
+- `haldir doctor` checks the nftables table and drop-in, a relative database path, and scanner thresholds that cannot take effect.
+- `haldir report` counts `unreadable_events`; the unban answer has `not_lifted`, `still_covered_by` and `bans_inside`.
+- Models `HaldirOutbox.tla` and `HaldirRelease.tla`, and a test that sends every inspecting layer raw bytes, repeated headers and conflicting URIs in both deployment modes.
+- The SSH honeypot has `/proc`, `/dev`, redirections, `||`, variables, globs, and working `grep`, `find`, `ls`, `head` and `tail` options.
+
+### Changed
+
+- **An unban reaches every driver:** nftables, pf, XDP, the Cloudflare list and CrowdSec, with retries. Unban times survive a restart, and a ban on its way no longer comes back.
+- `haldir bans list` shows all saved bans, and `haldir status` says where its count comes from.
+- Decoy bans follow `enforce.ipv6_prefix_ban_len`. `POST /_haldir/ingest/canary-trip` respects `shadow_mode`.
+- Campaign counts in reports go down: peer copies and manual network bans are no longer an attack layer.
+
+### Fixed
+
+- **Ban delivery:** a sink that does not answer no longer delays new bans in the ban table, firewall and XDP. Late bans last only for the time left, alerts are not repeated, expired bans leave pf, Cloudflare and XDP, and bans in force return to the kernel after a reboot. A network that contains an allowlisted address is not sent to nftables, pf, Cloudflare or CrowdSec.
+- **False positives:** `Backend | Python developer`, `Java; PHP 8`, `Click "Settings" and select "Privacy"`, Markdown code blocks, SVG and HTML doctypes, the WordPress editor script, Decap CMS, Indonesian browsers, and browsers behind an HTTP/1.0 proxy.
+- **Inline proxy:** long uploads no longer end in 504, broken HTTP/3 responses are reset, refused WebSocket upgrades keep their answer, IPv6 upstreams work, split cookies are joined, and `inject_json_canaries` keeps the original JSON text.
+- **Reload:** turning on HTTP/2 or TLS no longer breaks a running listener. Peer, webhook and ML-DSA keys for outgoing requests are replaced, and settings that need a restart are named until it happens.
+- **Storage:** a row that cannot be read (outbox, canaries, offence history, audit events) is skipped and counted instead of stopping the daemon, an unban or a report.
+- **Tetragon:** the log reader survives a missing or unreadable log and several rotations, and a dead gRPC server is noticed.
+- **SSH and decoys:** no more "blocked by policy" messages, all pasted lines run, root stays root in pipelines, planted SSH keys trip when offered, and the PostgreSQL decoy speaks the extended protocol.
+- **CLI:** `haldir update` repairs a broken binary, `peer apply` changes nothing when it fails, and `canary plant` keeps the permissions of an existing directory.
+- **Release checks** for executable stacks, static linking and eBPF debug data could never fail; now they do.
+
+### Known limits
+
+- If the Tetragon log directory does not exist when Haldir starts, a restart can be needed once it does.
+- LLM budgets count a fixed estimate per call, not the tokens that the endpoint reports.
+- Unbans reach peers only with `--cluster`, and webhook receivers not at all.
+
 ## [0.3.7] - 2026-12-24
 
 Corrects defects found by surveying seven production servers and by replaying them on a Proxmox KVM VM.

@@ -4,15 +4,39 @@ use rusqlite::{Connection, params};
 use super::codec::{i64_to_u64, read_fixed_blob, read_json_col, read_outbox_status, u64_to_i64};
 use super::{OutboxRow, StorageError};
 
+/// What [`decode_outbox_row`] reads.
+pub(super) const OUTBOX_COLUMNS: &str = "id, trip_id, idempotency_key, action_json, status, attempts,
+    next_attempt_ms, last_error, created_at_ms, ttl_secs,
+    CASE WHEN tried_for_ms = created_at_ms THEN accepted_by END,
+    attempts > 0 OR tried_for_ms IS created_at_ms";
+
+/// Commands that were never tried go first: a driver that is down must not keep them waiting
+/// behind its retries, and a requeued dead letter is a retry too. When both are due, one place in
+/// the batch stays with the retries, so a flood of new commands does not hold those up for ever
+/// (`formal/tla/HaldirOutbox.tla`).
 pub(super) fn op_claim_pending_outbox(
     conn: &Connection,
     now_ms: u64,
     limit: usize,
 ) -> Result<Vec<OutboxRow>, StorageError> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
     let now_i64 = u64_to_i64("enforcement_outbox.next_attempt_ms", now_ms)?;
+    let mut out = claim_due(conn, now_i64, limit, false)?;
+    let retries = claim_due(conn, now_i64, limit.saturating_sub(out.len()).max(1), true)?;
+    if limit > 1 && !retries.is_empty() {
+        out.truncate(limit - 1);
+    }
+    out.extend(retries);
+    out.truncate(limit);
+    Ok(out)
+}
+
+/// Claims due rows that were (`retried`) or were never tried before, the longest due first.
+fn claim_due(
+    conn: &Connection,
+    now_i64: i64,
+    limit: usize,
+    retried: bool,
+) -> Result<Vec<OutboxRow>, StorageError> {
     let mut out = Vec::new();
 
     loop {
@@ -24,15 +48,15 @@ pub(super) fn op_claim_pending_outbox(
         let mut poison_pills: Vec<(i64, String)> = Vec::new();
         let mut fetched = 0usize;
         {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, trip_id, idempotency_key, action_json, status, attempts,
-                        next_attempt_ms, last_error, created_at_ms, ttl_secs
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT {OUTBOX_COLUMNS}
                  FROM enforcement_outbox
                  WHERE status = 'pending' AND next_attempt_ms <= ?1
-                 ORDER BY id ASC
-                 LIMIT ?2",
-            )?;
-            let mut rows = stmt.query(params![now_i64, rem_i64])?;
+                       AND (attempts > 0 OR tried_for_ms IS created_at_ms) = ?3
+                 ORDER BY next_attempt_ms, id
+                 LIMIT ?2"
+            ))?;
+            let mut rows = stmt.query(params![now_i64, rem_i64, retried])?;
             while let Some(row) = rows.next()? {
                 fetched += 1;
                 let row_id: i64 = row.get(0)?;
@@ -55,7 +79,7 @@ pub(super) fn op_claim_pending_outbox(
     Ok(out)
 }
 
-fn decode_outbox_row(row: &rusqlite::Row<'_>, id: i64) -> Result<OutboxRow, StorageError> {
+pub(super) fn decode_outbox_row(row: &rusqlite::Row<'_>, id: i64) -> Result<OutboxRow, StorageError> {
     let idempotency_key = read_fixed_blob::<32>(row, 2, "enforcement_outbox", "idempotency_key")?;
     let action: EnforcementAction = read_json_col(row, 3)?;
     let status = read_outbox_status(row, 4)?;
@@ -79,6 +103,12 @@ fn decode_outbox_row(row: &rusqlite::Row<'_>, id: i64) -> Result<OutboxRow, Stor
         last_error: row.get(7)?,
         created_at_ms: i64_to_u64("enforcement_outbox", "created_at_ms", created_i64)?,
         ttl_secs: i64_to_u64("enforcement_outbox", "ttl_secs", ttl_i64)?,
+        // Unreadable means unknown: sending a command twice is better than not at all.
+        accepted_by: row
+            .get::<_, Option<String>>(10)?
+            .and_then(|names| serde_json::from_str(&names).ok())
+            .unwrap_or_default(),
+        retried: row.get(11)?,
     })
 }
 
@@ -100,6 +130,31 @@ fn mark_poison_pills_dead_letter(
     Ok(())
 }
 
+/// Decodes `idempotency_key, action_json, created_at_ms, ttl_secs`. Returns `None` for a command
+/// that is no longer in force at `now_ms`.
+pub(super) fn decode_active(
+    row: &rusqlite::Row<'_>,
+    now_ms: u64,
+) -> Result<Option<EnforcementCommand>, StorageError> {
+    let created_at_ms = i64_to_u64("enforcement_outbox", "created_at_ms", row.get(2)?)?;
+    let ttl_secs = i64_to_u64("enforcement_outbox", "ttl_secs", row.get(3)?)?;
+    let time_active = now_ms < created_at_ms.saturating_add(ttl_secs.saturating_mul(1_000));
+    if ttl_secs > 0 && !time_active {
+        return Ok(None);
+    }
+    let action: EnforcementAction = read_json_col(row, 1)?;
+    let active = time_active
+        || matches!(
+            action,
+            EnforcementAction::RevokeCredential { .. } | EnforcementAction::IsolateWorkload { .. }
+        );
+    if !active {
+        return Ok(None);
+    }
+    let idempotency_key = read_fixed_blob::<32>(row, 0, "enforcement_outbox", "idempotency_key")?;
+    Ok(Some(EnforcementCommand { idempotency_key, action, created_at_ms, ttl_secs }))
+}
+
 pub(super) fn op_list_active_delivered_enforcements(
     conn: &Connection,
     now_ms: u64,
@@ -115,60 +170,60 @@ pub(super) fn op_list_active_delivered_enforcements(
     let mut rows = stmt.query([now_sql])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
-        let created_at_ms = i64_to_u64("enforcement_outbox", "created_at_ms", row.get(2)?)?;
-        let ttl_secs = i64_to_u64("enforcement_outbox", "ttl_secs", row.get(3)?)?;
-        let time_active = now_ms < created_at_ms.saturating_add(ttl_secs.saturating_mul(1_000));
-        if ttl_secs > 0 && !time_active {
-            continue;
+        // A row nobody can read must not hide the others.
+        if let Ok(Some(cmd)) = decode_active(row, now_ms) {
+            out.push(cmd);
         }
-        let action: EnforcementAction = read_json_col(row, 1)?;
-        let active = time_active
-            || matches!(
-                action,
-                EnforcementAction::RevokeCredential { .. }
-                    | EnforcementAction::IsolateWorkload { .. }
-            );
-        if !active {
-            continue;
-        }
-        let idempotency_key =
-            read_fixed_blob::<32>(row, 0, "enforcement_outbox", "idempotency_key")?;
-        out.push(EnforcementCommand {
-            idempotency_key,
-            action,
-            created_at_ms,
-            ttl_secs,
-        });
     }
     Ok(out)
 }
 
-pub(super) fn op_ack_outbox(conn: &Connection, id: i64) -> Result<(), StorageError> {
+/// `created_at_ms` names the command that was carried out. The row may hold a later one by now,
+/// which this says nothing about. `None` stands for whatever the row holds. `tried_for_ms` tells the
+/// ban from one of a peer, which no driver ever got, also when its trip is no longer kept.
+pub(super) fn op_ack_outbox(
+    conn: &Connection,
+    id: i64,
+    created_at_ms: Option<u64>,
+) -> Result<(), StorageError> {
+    let created_i64 = command_time(created_at_ms)?;
     let mut stmt = conn.prepare_cached(
         "UPDATE enforcement_outbox
-         SET status = 'delivered', last_error = NULL
-         WHERE id = ?1 AND status = 'pending'",
+         SET status = 'delivered', last_error = NULL, tried_for_ms = created_at_ms
+         WHERE id = ?1 AND status = 'pending' AND created_at_ms = COALESCE(?2, created_at_ms)",
     )?;
-    stmt.execute([id])?;
+    stmt.execute(params![id, created_i64])?;
     Ok(())
 }
 
+fn command_time(created_at_ms: Option<u64>) -> Result<Option<i64>, StorageError> {
+    created_at_ms.map(|ms| u64_to_i64("enforcement_outbox.created_at_ms", ms)).transpose()
+}
+
+/// `created_at_ms` as for [`op_ack_outbox`]. An empty `accepted_by` leaves the stored names alone.
 pub(super) fn op_nack_outbox(
     conn: &Connection,
     id: i64,
+    created_at_ms: Option<u64>,
     next_attempt_ms: u64,
     max_attempts: u32,
     err: &str,
+    accepted_by: &[String],
 ) -> Result<(), StorageError> {
+    let created_i64 = command_time(created_at_ms)?;
+    let accepted =
+        if accepted_by.is_empty() { None } else { Some(serde_json::to_string(accepted_by)?) };
     let next_i64 = u64_to_i64("enforcement_outbox.next_attempt_ms", next_attempt_ms)?;
     let mut stmt = conn.prepare_cached(
         "UPDATE enforcement_outbox
          SET attempts = attempts + 1,
              next_attempt_ms = ?1,
              last_error = ?2,
-             status = CASE WHEN attempts + 1 >= ?3 THEN 'dead_letter' ELSE 'pending' END
-         WHERE id = ?4 AND status = 'pending'",
+             status = CASE WHEN attempts + 1 >= ?3 THEN 'dead_letter' ELSE 'pending' END,
+             accepted_by = COALESCE(?5, CASE WHEN tried_for_ms = created_at_ms THEN accepted_by END),
+             tried_for_ms = created_at_ms
+         WHERE id = ?4 AND status = 'pending' AND created_at_ms = COALESCE(?6, created_at_ms)",
     )?;
-    stmt.execute(params![next_i64, err, i64::from(max_attempts), id])?;
+    stmt.execute(params![next_i64, err, i64::from(max_attempts), id, accepted, created_i64])?;
     Ok(())
 }

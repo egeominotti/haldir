@@ -65,6 +65,7 @@ pub enum Command {
     Keygen { #[arg(long)] out_dir: PathBuf },
     /// Stream plain, .gz, or '-' (stdin) Caddy JSON logs into a zero-PII .hds dataset.
     ExtractCaddy {
+        /// Log to read; repeat it for each one, oldest first.
         #[arg(long = "log", required = true)]
         logs: Vec<String>,
         #[arg(long)]

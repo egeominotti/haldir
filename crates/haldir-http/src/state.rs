@@ -6,19 +6,19 @@ use std::time::Duration;
 
 use arc_swap::{ArcSwap, Guard};
 use haldir_core::{
-    ActorKey, ActorState, AdaptiveRateGuard, CanaryEngine, CanaryKind, CognitiveTarpit,
-    DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_SEMANTIC_SCOPE, DeploymentMode, HaldirConfig,
-    HttpConfig, LoginAttemptGuard, McpSessionProgress, PassiveOnlySanitizer, RouterState, ScriptProbeGuard,
-    derive_stealth_bait_prefix, format_stealth_bait_path, format_stealth_html_comment,
-    format_stealth_link_header,
+    ActorKey, ActorState, AdaptiveRateGuard, CanaryEngine, CanaryKind, CognitiveTarpit, DEFAULT_HTTP_API_KEY_SCOPE,
+    DEFAULT_HTTP_SEMANTIC_SCOPE, DeploymentMode, HaldirConfig, HttpConfig, LoginAttemptGuard, McpSessionProgress,
+    PassiveOnlySanitizer, RouterState, ScriptProbeGuard, derive_stealth_bait_prefix, format_stealth_bait_path,
+    format_stealth_html_comment, format_stealth_link_header,
 };
-use haldir_enforce::BanTable;
+use haldir_enforce::{BanTable, ReleaseDesk};
 use haldir_llm::DeceptionLlm;
 use haldir_storage::SqliteStore;
 use thiserror::Error;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_rustls::TlsAcceptor;
 
+use crate::inline_permit::InlineBulkhead;
 use crate::persist::deterministic_canary_id;
 use crate::sentinel_client::SentinelHandle;
 use crate::waf_log::WafDetectionLog;
@@ -27,6 +27,7 @@ const DEFAULT_PROXY_V2_TIMEOUT_MS: u64 = 250;
 const DEFAULT_TLS_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_HEADER_READ_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_BODY_READ_TIMEOUT_SECS: u64 = 5;
+const DEFAULT_UNREAD_RESPONSE_TIMEOUT_SECS: u64 = 60;
 /// Half of the SQLite writer queue: a burst of bans leaves room for the outbox and for unbans.
 const DEFAULT_PERSIST_PERMITS: usize = haldir_storage::store::DEFAULT_STORE_QUEUE_CAPACITY / 2;
 const DEFAULT_TARPIT_CHUNK_DELAY_MS: u64 = 250;
@@ -51,8 +52,7 @@ pub enum HttpError {
     #[error("failed to bind listener `{addr}`: {source}")]
     Bind {
         addr: String,
-        #[source]
-        source: std::io::Error,
+        #[source] source: std::io::Error,
     },
     #[error("listener i/o error: {0}")]
     Io(#[from] std::io::Error),
@@ -70,6 +70,8 @@ pub struct HttpServerConfig {
     pub tls_handshake_timeout: Duration,
     pub header_read_timeout: Duration,
     pub body_read_timeout: Duration,
+    /// How long a client may take nothing of an inline response or tunnel before it is ended.
+    pub unread_response_timeout: Duration,
     pub max_connections: Option<usize>,
     pub persist_permits: usize,
     pub tarpit_chunk_delay: Duration,
@@ -78,6 +80,7 @@ pub struct HttpServerConfig {
     pub peer_secret: Option<Vec<u8>>,
     pub sentinel_secret: Option<Vec<u8>>,
     pub landlock_enforced: bool,
+    pub release_desk: Option<ReleaseDesk>,
 }
 
 impl HttpServerConfig {
@@ -89,6 +92,7 @@ impl HttpServerConfig {
             tls_handshake_timeout: Duration::from_secs(DEFAULT_TLS_HANDSHAKE_TIMEOUT_SECS),
             header_read_timeout: Duration::from_secs(DEFAULT_HEADER_READ_TIMEOUT_SECS),
             body_read_timeout: Duration::from_secs(DEFAULT_BODY_READ_TIMEOUT_SECS),
+            unread_response_timeout: Duration::from_secs(DEFAULT_UNREAD_RESPONSE_TIMEOUT_SECS),
             max_connections: None,
             persist_permits: DEFAULT_PERSIST_PERMITS,
             tarpit_chunk_delay: Duration::from_millis(DEFAULT_TARPIT_CHUNK_DELAY_MS),
@@ -97,6 +101,7 @@ impl HttpServerConfig {
             peer_secret: None,
             sentinel_secret: None,
             landlock_enforced: false,
+            release_desk: None,
         }
     }
 
@@ -173,8 +178,9 @@ pub(crate) struct HttpState {
     pub(crate) node_secret: [u8; 32],
     pub(crate) started_at_ms: u64,
     pub(crate) landlock_enforced: bool,
+    pub(crate) release_desk: Option<ReleaseDesk>,
     pub(crate) metrics_renderer: Option<MetricsRenderer>,
-    pub(crate) inline_permits: Arc<Semaphore>,
+    pub(crate) inline_permits: InlineBulkhead,
     pub(crate) tarpit_permits: Arc<Semaphore>,
     pub(crate) persist_permits: Arc<Semaphore>,
     pub(crate) http_client: reqwest::Client,

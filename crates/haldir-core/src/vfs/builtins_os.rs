@@ -1,5 +1,6 @@
 use crate::tarpit::PassiveOnlySanitizer;
 
+use super::builtins_sys::{cmd_hostname, passwordless_sudo};
 use super::parser::{err_output, ok_output};
 use super::{ShellOutput, VirtualFs};
 
@@ -28,14 +29,20 @@ const CREDENTIAL_HARVEST_PATHS: &[&str] = &[
     "id_ed25519",
     "id_rsa",
     ".ssh/config",
+    ".ssh/*",
     "/etc/hosts",
     "/etc/shadow",
 ];
 
+const COMMAND_SEPARATORS: [char; 5] = [';', '|', '&', '\n', '\r'];
+const SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh"];
+/// Commands that run their (possibly quoted) arguments as another command line.
+const COMMAND_RUNNERS: &[&str] = &["eval", "env", "nohup", "xargs", "timeout", "su"];
+
 impl VirtualFs {
     pub(super) fn dispatch_os_builtin(&self, cmd: &str, args: &[String]) -> ShellOutput {
         match cmd {
-            "hostname" => ok_output("prod-app-01\n"),
+            "hostname" => cmd_hostname(args),
             "sudo" => cmd_sudo(args),
             "ss" => cmd_ss(),
             "netstat" => cmd_netstat(),
@@ -55,19 +62,10 @@ impl VirtualFs {
 /// telemetry tag when it invokes pivot tools or reads sensitive internal topology/key files.
 pub fn detect_lateral_movement_command(cmdline: &str) -> Option<&'static str> {
     let mut found_harvest = false;
-    for raw_seg in cmdline.split([';', '|', '&', '\n', '\r']) {
-        let seg = raw_seg.trim();
-        if seg.is_empty() {
-            continue;
-        }
-        let Some(first) = seg
-            .split_ascii_whitespace()
-            .map(|t| t.trim_matches(|c: char| matches!(c, '\'' | '"' | '`')))
-            .find(|t| !t.is_empty())
-        else {
+    for seg in split_commands(cmdline) {
+        let Some(base) = word_basenames(seg).next() else {
             continue;
         };
-        let base = first.rsplit('/').next().unwrap_or(first).to_ascii_lowercase();
         match base.as_str() {
             "ssh" | "scp" => return Some("ssh_pivot"),
             "psql" | "mysql" => return Some("db_pivot"),
@@ -84,11 +82,67 @@ pub fn detect_lateral_movement_command(cmdline: &str) -> Option<&'static str> {
     found_harvest.then_some("credential_harvest")
 }
 
+fn word_basenames(seg: &str) -> impl Iterator<Item = String> {
+    seg.split_ascii_whitespace()
+        .map(|t| t.trim_matches(|c: char| matches!(c, '\'' | '"' | '`')))
+        .filter(|t| !t.is_empty())
+        .map(|t| t.rsplit('/').next().unwrap_or(t).to_ascii_lowercase())
+}
+
+/// Splits a command line at separators outside quotes. Quoted text is split as well where it is
+/// run as a command (named after or piped into a shell, run by a wrapper, command substitution)
+/// or where the quotes never close.
+fn split_commands(cmdline: &str) -> Vec<&str> {
+    let mut segments = Vec::new(); // With the separator that ended each one.
+    let mut start = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in cmdline.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if let Some(open) = quote {
+            quote = (ch != open).then_some(open);
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+        } else if COMMAND_SEPARATORS.contains(&ch) {
+            segments.extend(cmdline.get(start..idx).map(|seg| (seg, ch)));
+            start = idx.saturating_add(1);
+        }
+    }
+    segments.extend(cmdline.get(start..).map(|seg| (seg, ';')));
+    if quote.is_some() {
+        return cmdline.split(COMMAND_SEPARATORS).collect();
+    }
+    let mut commands = Vec::with_capacity(segments.len());
+    let mut feeds_shell = false;
+    for (seg, separator) in segments.into_iter().rev() {
+        let runs_shell = word_basenames(seg).any(|word| SHELLS.contains(&word.as_str()));
+        // An empty part is the middle of `||`, which pipes nothing.
+        let piped = separator == '|' && !seg.trim().is_empty();
+        feeds_shell = runs_shell || (feeds_shell && piped);
+        if feeds_shell
+            || seg.contains("$(")
+            || seg.contains('`')
+            || word_basenames(seg).next().is_some_and(|cmd| COMMAND_RUNNERS.contains(&cmd.as_str()))
+        {
+            commands.extend(seg.rsplit(COMMAND_SEPARATORS));
+        } else {
+            commands.push(seg);
+        }
+    }
+    commands.reverse();
+    commands
+}
+
 fn cmd_sudo(args: &[String]) -> ShellOutput {
     if args.iter().any(|a| matches!(a.as_str(), "-l" | "-ll" | "--list")) {
         ok_output(
             "User deploy may run the following commands on prod-app-01:\n    (root) NOPASSWD: /usr/bin/systemctl status app\n",
         )
+    } else if let Some(status) = passwordless_sudo(args) {
+        ok_output(status)
     } else {
         err_output(
             "sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper\n",
@@ -131,11 +185,11 @@ fn cmd_ip(args: &[String]) -> ShellOutput {
         }
         _ => ok_output(
             "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n\
-    inet 127.0.0.1/8 scope host lo\n\
-       valid_lft forever preferred_lft forever\n\
+\x20   inet 127.0.0.1/8 scope host lo\n\
+\x20      valid_lft forever preferred_lft forever\n\
 2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP group default qlen 1000\n\
-    inet 10.240.0.8/24 brd 10.240.0.255 scope global dynamic eth0\n\
-       valid_lft 86114sec preferred_lft 86114sec\n",
+\x20   inet 10.240.0.8/24 brd 10.240.0.255 scope global dynamic eth0\n\
+\x20      valid_lft 86114sec preferred_lft 86114sec\n",
         ),
     }
 }

@@ -93,6 +93,8 @@ pub(crate) async fn maybe_generate_llm_http_body(
     };
 
     let result = llm.simulate_http(req).await;
+    // Even if the call was refused before it was sent: the turn depth above is derived from these
+    // tokens, and with it the move to tier 2.
     guard.release_now(DEFAULT_ESTIMATED_HTTP_LLM_TOKENS);
 
     match result {

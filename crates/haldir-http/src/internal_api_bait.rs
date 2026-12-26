@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::net::IpAddr;
 
 use axum::Router;
@@ -10,11 +11,12 @@ use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryEngine, CanaryId, CanaryKind, CanaryTripRecord,
     ContainmentState, CoreEffect, DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_BEARER_SCOPE,
     DEFAULT_HTTP_ROUTE_SCOPE, EnforcementAction, Observation, PassiveOnlySanitizer,
+    normalize_path_cow,
 };
 use serde_json::json;
 
 use crate::audit_log::AuditRequest;
-use crate::context::scan_headers_iter;
+use crate::header_text::scan_for_canary;
 use crate::http_guards::drop_close_response;
 use crate::persist::{deterministic_canary_id, evaluate_and_apply, now_unix_ms, sha256_bytes};
 use crate::recon_bait::AWS_CANARY_NAME;
@@ -36,9 +38,10 @@ pub(crate) fn is_internal_api_decoy_path(path: &str) -> bool {
 }
 
 /// Returns `true` for unauthenticated `GET`/`HEAD` requests probing WordPress REST user enumeration
-/// (`/wp-json/wp/v2/users` or `rest_route=/wp/v2/users`). Authenticated admins with `Cookie` or
+/// (`/wp-json/wp/v2/users` or `rest_route=/wp/v2/users`, in any encoding of the query; `path` must
+/// already be canonical). Authenticated admins with `Cookie` or
 /// `Authorization` headers are never matched.
-pub(crate) fn is_wp_users_enum_request(
+pub fn is_wp_users_enum_request(
     method: &str,
     path: &str,
     query: Option<&str>,
@@ -47,24 +50,25 @@ pub(crate) fn is_wp_users_enum_request(
     if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
         return false;
     }
-    let has_cookie = headers
-        .get("cookie")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| !v.trim().is_empty());
-    let has_auth = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| !v.trim().is_empty());
-    if has_cookie || has_auth {
+    let has_value = |name| {
+        headers.get(name).is_some_and(|v: &HeaderValue| !v.as_bytes().trim_ascii().is_empty())
+    };
+    if has_value("cookie") || has_value("authorization") {
         return false;
     }
     let trimmed = path.trim_end_matches('/');
     if trimmed.eq_ignore_ascii_case(WP_REST_USERS_PATH) {
         return true;
     }
-    query.is_some_and(|q| {
-        let lower = q.to_ascii_lowercase();
-        lower.contains("rest_route=/wp/v2/users") || lower.contains("rest_route=%2fwp%2fv2%2fusers")
+    query.is_some_and(|q| q.split('&').any(is_wp_users_rest_route))
+}
+
+/// Normalising the whole `name=value` pair decodes both and adds the leading slash.
+fn is_wp_users_rest_route(pair: &str) -> bool {
+    const ROUTE: &str = "/rest_route=/wp/v2/users";
+    normalize_path_cow(pair).is_ok_and(|p| {
+        p.get(..ROUTE.len()).is_some_and(|head| head.eq_ignore_ascii_case(ROUTE))
+            && matches!(p.as_bytes().get(ROUTE.len()), None | Some(b'/'))
     })
 }
 
@@ -81,8 +85,11 @@ pub(crate) fn maybe_handle_wp_users_decoy(
     if !snap.policy.http.wp_users_decoy
         || snap.policy.shadow_mode
         || snap.policy.is_allowlisted(ctx.client_ip)
-        || !is_wp_users_enum_request(method, uri.path(), uri.query(), headers)
     {
+        return None;
+    }
+    let path = normalize_path_cow(uri.path()).unwrap_or(Cow::Borrowed(uri.path()));
+    if !is_wp_users_enum_request(method, &path, uri.query(), headers) {
         return None;
     }
     Some(render_wp_users_decoy_with(state, &snap, ctx.actor_key.clone(), ctx.client_ip))
@@ -146,9 +153,7 @@ fn handle_internal_api_route(path: &'static str) -> MethodRouter<HttpState> {
                 Ok(ctx) => ctx,
                 Err(resp) => return resp,
             };
-            if let Some(m) = state.canary_engine().scan_http_headers_and_uri_iter(
-                path, uri.query(), scan_headers_iter(&headers),
-            ) {
+            if let Some(m) = scan_for_canary(&state.canary_engine(), path, uri.query(), &headers) {
                 let effects = evaluate_and_apply(
                     &state, ctx.actor_key.clone(), Observation::CanaryTripped(m.clone()), Some(m), AuditRequest::new(&ctx, uri.path()),
                 );

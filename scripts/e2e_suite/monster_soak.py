@@ -132,7 +132,7 @@ def sample_cluster_telemetry(elapsed_s: int) -> dict[str, Any]:
             "WAL=$(stat -c%s /var/lib/haldir/haldir.db-wal 2>/dev/null || echo 0); "
             "M=$(curl -fsS --max-time 2 http://127.0.0.1:9090/metrics 2>/dev/null || true); "
             "PQ=$(printf '%s\n' \"$M\" | awk '/^haldir_peer_sync_pq_verified_total/{s+=$NF}END{print s+0}'); "
-            "DL=$(printf '%s\n' \"$M\" | awk '/^haldir_outbox_dead_letters/{s+=$NF}END{print s+0}'); "
+            "DL=$(printf '%s\n' \"$M\" | awk '/^haldir_outbox_dead_letter_total/{s+=$NF}END{print s+0}'); "
             "LL=$(printf '%s\n' \"$M\" | awk '/^haldir_landlock_enforced/{s+=$NF}END{print s+0}'); "
             "BANS=$(/usr/local/bin/haldir bans list --config /etc/haldir/haldir.toml --json 2>/dev/null | python3 -c 'import sys,json; print(len(json.load(sys.stdin).get(\"bans\",[])))' 2>/dev/null || echo -1); "
             "echo \"$PID $RSS $FDS $WAL $PQ $DL $LL $BANS\"",

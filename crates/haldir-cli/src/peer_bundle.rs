@@ -7,10 +7,12 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use haldir_core::canonical_net;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CliError;
+use crate::peer_pki::validate_node_name;
 
 /// Prefix for compact single-string Post-Quantum mesh enrollment tokens.
 pub const MESH_TOKEN_PREFIX: &str = "haldir-mesh-v1:";
@@ -73,7 +75,7 @@ pub struct PeerPackOutput {
 /// `ML-DSA-65` public keys into a single enrollment bundle or `haldir-mesh-v1:` token.
 /// Never reads or embeds `peer-ca.key`.
 pub fn run_peer_pack(opts: &PeerPackOptions) -> Result<PeerPackOutput, CliError> {
-    let node_name = validate_safe_name(&opts.node_name, "node name")?;
+    let node_name = validate_node_name(&opts.node_name)?;
     let ca_cert_path = opts.pki_dir.join("peer-ca.crt");
     let node_cert_path = opts.pki_dir.join(format!("{node_name}.crt"));
     let node_key_path = opts.pki_dir.join(format!("{node_name}.key"));
@@ -158,7 +160,7 @@ pub fn validate_enroll_bundle(b: &PeerEnrollBundle) -> Result<(), CliError> {
             b.version
         )));
     }
-    let _ = validate_safe_name(&b.node_name, "node_name")?;
+    let _ = validate_node_name(&b.node_name)?;
     b.listen_addr.parse::<SocketAddr>().map_err(|err| {
         CliError::Config(format!("invalid bundle listen_addr `{}`: {err}", b.listen_addr))
     })?;
@@ -178,6 +180,9 @@ pub fn validate_enroll_bundle(b: &PeerEnrollBundle) -> Result<(), CliError> {
     }
     if !b.node_cert_pem.contains("BEGIN CERTIFICATE") || b.node_cert_pem.contains("PRIVATE KEY") {
         return Err(CliError::Config("bundle node_cert_pem must be a public X.509 certificate PEM".to_owned()));
+    }
+    if b.node_cert_pem.trim() == b.ca_cert_pem.trim() {
+        return Err(CliError::Config("bundle node_cert_pem must not be the mesh CA certificate".to_owned()));
     }
     if !b.node_key_pem.contains("PRIVATE KEY") {
         return Err(CliError::Config("bundle node_key_pem must be a PEM private key".to_owned()));
@@ -272,7 +277,7 @@ pub fn render_stealth_nftables(bundle: &PeerEnrollBundle) -> Result<String, CliE
     v4_allow.insert("127.0.0.1/32".to_owned());
     v6_allow.insert("::1/128".to_owned());
     for raw in &bundle.peer_allowed_cidrs {
-        match raw.parse::<IpNet>() {
+        match raw.parse::<IpNet>().map(canonical_net) {
             Ok(IpNet::V4(net)) => { v4_allow.insert(net.to_string()); }
             Ok(IpNet::V6(net)) => { v6_allow.insert(net.to_string()); }
             Err(err) => return Err(CliError::Config(format!("invalid CIDR `{raw}`: {err}"))),

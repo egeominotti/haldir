@@ -29,7 +29,8 @@
 http:
   middlewares:
     # Strip client-supplied hop-by-hop Connection, JA4, and internal Haldir headers
-    # BEFORE forwardAuth runs.
+    # BEFORE forwardAuth runs. Traefik sets only X-Forwarded-Uri/-Method itself, so without the two
+    # X-Original-* lines a visitor could tell Haldir about another request than the one sent to the app.
     haldir-strip-untrusted:
       headers:
         customRequestHeaders:
@@ -38,6 +39,8 @@ http:
           X-Haldir-Client-IP: ""
           X-Haldir-Decision: ""
           X-Haldir-Action: ""
+          X-Original-URI: ""
+          X-Original-Method: ""
     haldir-check:
       forwardAuth:
         address: "http://127.0.0.1:9091/_haldir/check?tarpit_status=418"

@@ -5,6 +5,7 @@
 pub mod augment;
 pub mod caddy_extract;
 mod caddy_parse;
+mod caddy_session;
 mod calibrate;
 pub mod dataset;
 pub mod error;

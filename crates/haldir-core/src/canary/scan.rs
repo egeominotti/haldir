@@ -212,15 +212,15 @@ impl CanaryEngine {
         let rest = trimmed.get(ws_idx..)?.trim();
 
         if scheme.eq_ignore_ascii_case("bearer") {
-            if rest.is_empty() {
-                return None;
-            }
-            if let Some(m) = self.check_stateless(
-                CanaryKind::BearerToken, rest, DEFAULT_HTTP_BEARER_SCOPE, "authorization_bearer",
-            ) {
-                return Some(m);
-            }
-            return self.match_static(CanaryKind::BearerToken, rest, "authorization_bearer");
+            // Many backends split the value at blanks, so text behind the token does not disguise it.
+            let token = rest.split_ascii_whitespace().next()?;
+            let whole = (token.len() < rest.len()).then_some(rest);
+            return std::iter::once(token).chain(whole).find_map(|token| {
+                self.check_stateless(
+                    CanaryKind::BearerToken, token, DEFAULT_HTTP_BEARER_SCOPE, "authorization_bearer",
+                )
+                .or_else(|| self.match_static(CanaryKind::BearerToken, token, "authorization_bearer"))
+            });
         }
 
         if scheme.eq_ignore_ascii_case("aws4-hmac-sha256") {

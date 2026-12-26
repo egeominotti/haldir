@@ -1,7 +1,8 @@
-use haldir_core::{PassiveOnlySanitizer, SafeDeceptionPayload};
+use haldir_core::{PassiveOnlySanitizer, SafeDeceptionPayload, SanitizerViolation};
 use tracing::warn;
 
 pub(crate) const MAX_LINE_BYTES: usize = 4096;
+pub(crate) const SAFE_STDERR_FALLBACK: &str = "bash: Permission denied\n";
 
 pub(crate) struct ShellReply {
     pub(crate) stdout: SafeDeceptionPayload,
@@ -13,6 +14,7 @@ pub(crate) struct ShellReply {
 pub(crate) enum ChainSep {
     Start,
     And,
+    Or,
     Always,
 }
 
@@ -35,6 +37,13 @@ impl PtyLineBuffer {
             had_backspace: false,
             last_was_cr: false,
         }
+    }
+
+    /// Takes what was typed since the last line end, if anything.
+    pub(crate) fn take_line(&mut self) -> Option<(String, bool)> {
+        let had_typos = std::mem::take(&mut self.had_backspace);
+        let line = std::mem::take(&mut self.line_buf);
+        (!line.is_empty()).then_some((line, had_typos))
     }
 
     pub(crate) fn feed(&mut self, bytes: &[u8]) -> PtyInputResult {
@@ -98,11 +107,37 @@ pub(crate) fn sanitize_ssh_text(
     match PassiveOnlySanitizer::sanitize(raw, allowed_origin) {
         Ok(payload) => payload,
         Err(violation) => {
-            metrics::counter!("haldir_ssh_sanitizer_blocked_total").increment(1);
-            warn!(%violation, "blocked unsafe SSH output via PassiveOnlySanitizer");
+            record_blocked(&violation);
             PassiveOnlySanitizer::sanitize(fallback, allowed_origin).unwrap_or_default()
         }
     }
+}
+
+fn record_blocked(violation: &SanitizerViolation) {
+    metrics::counter!("haldir_ssh_sanitizer_blocked_total").increment(1);
+    warn!(%violation, "blocked unsafe SSH output via PassiveOnlySanitizer");
+}
+
+/// Sanitizes error output line by line. A rejected line names a path such as `/etc/shadow`; it
+/// becomes `cat: Permission denied`, because a text that no Linux command prints would give the
+/// honeypot away. One command counts and logs once, however many lines it has.
+pub(crate) fn sanitize_stderr(raw: &str, allowed_origin: &str) -> String {
+    if let Err(violation) = PassiveOnlySanitizer::sanitize(raw, allowed_origin) {
+        record_blocked(&violation);
+    } else {
+        return raw.to_owned();
+    }
+    let passes = |text: &str| PassiveOnlySanitizer::sanitize(text, allowed_origin).is_ok();
+    raw.split_inclusive('\n')
+        .map(|line| {
+            if passes(line) {
+                return line.to_owned();
+            }
+            let command = line.split(':').next().unwrap_or_default();
+            let short = format!("{command}: Permission denied\n");
+            if passes(&short) { short } else { SAFE_STDERR_FALLBACK.to_owned() }
+        })
+        .collect()
 }
 
 pub(crate) fn format_pty_crlf(text: &str) -> String {
@@ -118,87 +153,6 @@ pub(crate) fn format_pty_crlf(text: &str) -> String {
     out
 }
 
-const TIER0_BUILTINS: &[&str] = &[
-    "pwd", "whoami", "id", "uname", "env", "ps", "cd", "ls", "cat", "echo", "mkdir", "touch",
-    "rm", "cp", "mv", "grep", "find", "head", "tail", "wc",
-];
-
-fn split_unquoted_pipes(segment: &str) -> Vec<&str> {
-    let mut stages = Vec::new();
-    let mut start = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-
-    for (idx, ch) in segment.char_indices() {
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if !in_double && ch == '\'' {
-            in_single = true;
-            continue;
-        }
-        if ch == '"' {
-            in_double = !in_double;
-            continue;
-        }
-        if !in_double && ch == '|' {
-            if let Some(stage) = segment.get(start..idx) {
-                stages.push(stage);
-            }
-            start = idx.saturating_add(1);
-        }
-    }
-    if let Some(tail) = segment.get(start..) {
-        stages.push(tail);
-    }
-    stages
-}
-
-fn unknown_command_name(segment: &str) -> &str {
-    let stages = split_unquoted_pipes(segment);
-    if stages.len() > 1 {
-        for stage in &stages {
-            if let Some(cmd) = stage.split_whitespace().next()
-                && !TIER0_BUILTINS.contains(&cmd)
-            {
-                return cmd;
-            }
-        }
-        if let Some(last) = stages.last()
-            && let Some(cmd) = last.split_whitespace().next()
-        {
-            return cmd;
-        }
-    }
-    segment.split_whitespace().next().unwrap_or(segment)
-}
-
-pub(crate) fn deterministic_not_found(segment: &str, allowed_origin: &str) -> ShellReply {
-    let cmd = unknown_command_name(segment);
-    let stderr = sanitize_ssh_text(
-        &format!("bash: {cmd}: command not found\n"),
-        allowed_origin,
-        "bash: command not found\n",
-    );
-    ShellReply {
-        stdout: SafeDeceptionPayload::default(),
-        stderr,
-        exit_code: 127,
-    }
-}
-
 pub(crate) fn command_too_long_reply(allowed_origin: &str) -> ShellReply {
     ShellReply {
         stdout: SafeDeceptionPayload::default(),
@@ -209,11 +163,6 @@ pub(crate) fn command_too_long_reply(allowed_origin: &str) -> ShellReply {
         ),
         exit_code: 126,
     }
-}
-
-pub(crate) fn is_mutating_command(segment: &str) -> bool {
-    let cmd = segment.split_whitespace().next().unwrap_or("");
-    matches!(cmd, "mkdir" | "touch" | "rm" | "cp" | "mv") || segment.contains('>')
 }
 
 pub(crate) fn split_command_chain(cmdline: &str) -> Vec<(ChainSep, String)> {
@@ -258,7 +207,19 @@ pub(crate) fn split_command_chain(cmdline: &str) -> Vec<(ChainSep, String)> {
                 idx += 2;
                 continue;
             }
-            if ch == ';' {
+            if ch == '|' && chars.get(idx + 1) == Some(&'|') {
+                out.push((next_sep, std::mem::take(&mut current)));
+                next_sep = ChainSep::Or;
+                idx += 2;
+                continue;
+            }
+            // A line end acts like `;`, except on a blank line or after `&&`, `||` and `|`.
+            if ch == '\n' && (current.trim().is_empty() || current.trim_end().ends_with('|')) {
+                current.push(' ');
+                idx += 1;
+                continue;
+            }
+            if matches!(ch, ';' | '\n') {
                 out.push((next_sep, std::mem::take(&mut current)));
                 next_sep = ChainSep::Always;
                 idx += 1;

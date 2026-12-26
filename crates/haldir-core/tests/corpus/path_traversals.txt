@@ -25,6 +25,16 @@
 /api/editor/%255c/..
 /api/editor/%25%35%63/..
 
+# Dot and empty segments with `;` parameters, which servlet containers drop before they resolve `..`
+/api/editor/..;/admin
+/api/editor/..;x=1/admin
+/api/editor/%2e%2e;/admin
+/api/editor/..%3b/admin
+/api/editor/..%253b/admin
+/api/editor/..;/x/../y
+/api/editor/;/../admin
+/api/editor/;a=1/%2e%2e/admin
+
 # Encoded NUL bytes and prefix-bleed siblings
 /api/editor/%00/admin
 /%00/wp-admin/

@@ -4,7 +4,7 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
-use crate::actor::canonical_ip;
+use crate::actor::{canonical_ip, canonical_net};
 
 mod decoy;
 mod detection;
@@ -215,8 +215,8 @@ impl From<RawHaldirConfig> for HaldirConfig {
         Self {
             mode: raw.mode,
             shadow_mode,
-            allowlist_cidrs: raw.allowlist_cidrs,
-            trusted_proxies: raw.trusted_proxies,
+            allowlist_cidrs: raw.allowlist_cidrs.into_iter().map(canonical_net).collect(),
+            trusted_proxies: raw.trusted_proxies.into_iter().map(canonical_net).collect(),
             inline_decision_timeout_ms: raw.inline_decision_timeout_ms,
             nat_safe_inline_blocking: raw.nat_safe_inline_blocking,
             heuristic_blocking: raw.heuristic_blocking,

@@ -36,6 +36,25 @@ pub enum VfsQuotaError {
     InvalidOperation { path: String },
 }
 
+pub(super) const NO_SUCH_FILE: &str = "No such file or directory";
+pub(super) const NOT_A_DIRECTORY: &str = "Not a directory";
+pub(super) const IS_A_DIRECTORY: &str = "Is a directory";
+
+impl VfsQuotaError {
+    /// The text a Linux command prints for this failure. Shell output must use it instead of
+    /// `Display`, whose wording exists in no other system and would give the honeypot away.
+    pub(super) const fn errno_text(&self) -> &'static str {
+        match self {
+            Self::InodeLimitExceeded { .. }
+            | Self::FileTooLarge { .. }
+            | Self::OverlayTooLarge { .. } => "Disk quota exceeded",
+            Self::PathDepthExceeded { .. } => "File name too long",
+            Self::InvalidPath { .. } => NO_SUCH_FILE,
+            Self::InvalidOperation { .. } => NOT_A_DIRECTORY,
+        }
+    }
+}
+
 /// Output produced by a Tier 0 deterministic shell builtin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellOutput {

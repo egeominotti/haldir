@@ -6,6 +6,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use crate::tarpit::PassiveOnlySanitizer;
 
 use super::overlay::BaseEntry;
+use super::seed_proc::add_system_files;
 
 pub(super) fn build_ubuntu_base(
     canary_env_secret: &str,
@@ -31,6 +32,7 @@ pub(super) fn build_ubuntu_base(
     ] {
         base.insert(dir.to_owned(), BaseEntry::Dir);
     }
+    add_system_files(&mut base);
 
     base.insert(
         "/etc/hostname".to_owned(),
@@ -94,17 +96,17 @@ alias la='ls -A'\n"
         "/home/deploy/.ssh/config".to_owned(),
         BaseEntry::File(
             "Host prod-db-01\n\
-    HostName 10.240.0.12\n\
-    User dbadmin\n\
-    IdentityFile /home/deploy/.ssh/deploy_prod.key\n\n\
+\x20   HostName 10.240.0.12\n\
+\x20   User dbadmin\n\
+\x20   IdentityFile /home/deploy/.ssh/deploy_prod.key\n\n\
 Host vault-01\n\
-    HostName 10.240.0.15\n\
-    User ops\n\
-    IdentityFile /home/deploy/.ssh/deploy_prod.key\n\n\
+\x20   HostName 10.240.0.15\n\
+\x20   User ops\n\
+\x20   IdentityFile /home/deploy/.ssh/deploy_prod.key\n\n\
 Host k8s-ctrl-01\n\
-    HostName 10.240.0.21\n\
-    User k8sadmin\n\
-    IdentityFile /home/deploy/.ssh/deploy_prod.key\n"
+\x20   HostName 10.240.0.21\n\
+\x20   User k8sadmin\n\
+\x20   IdentityFile /home/deploy/.ssh/deploy_prod.key\n"
                 .to_owned(),
         ),
     );
@@ -116,13 +118,13 @@ Host k8s-ctrl-01\n\
         "/srv/app/config/database.yml".to_owned(),
         BaseEntry::File(format!(
             "production:\n\
-  adapter: postgresql\n\
-  host: prod-db-01.internal\n\
-  port: 5432\n\
-  database: billing_prod\n\
-  username: billing_ro\n\
-  password: {canary_env_secret}\n\
-  redis_url: redis://:{semantic_readme_nonce}@redis-prod-01.internal:6379/0\n"
+\x20 adapter: postgresql\n\
+\x20 host: prod-db-01.internal\n\
+\x20 port: 5432\n\
+\x20 database: billing_prod\n\
+\x20 username: billing_ro\n\
+\x20 password: {canary_env_secret}\n\
+\x20 redis_url: redis://:{semantic_readme_nonce}@redis-prod-01.internal:6379/0\n"
         )),
     );
     base.insert(

@@ -89,7 +89,10 @@ impl LlmConfig {
 pub struct RouterConfig {
     pub max_concurrent_llm_tier1: usize,
     pub max_concurrent_llm_tier2: usize,
+    /// Per session, in estimated tokens: every call counts as a fixed amount, not as what the
+    /// endpoint reports.
     pub max_session_tokens_tier1: u32,
+    /// Like `max_session_tokens_tier1`.
     pub max_session_tokens_tier2: u32,
     pub tier2_min_turn_depth: u32,
 }

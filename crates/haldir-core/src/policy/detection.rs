@@ -76,6 +76,22 @@ impl Default for ClassifierConfig {
 }
 
 impl ClassifierConfig {
+    /// `scanner_min_events`, lowered to `inter_arrival_window` when it is above it: no more
+    /// intervals than that are kept, so a higher threshold would never be reached.
+    pub fn effective_scanner_min_events(&self) -> usize {
+        self.scanner_min_events.min(self.inter_arrival_window)
+    }
+
+    /// Notice for the operator when the written `scanner_min_events` is not the one in use.
+    pub fn scanner_threshold_warning(&self) -> Option<String> {
+        let (min_events, window) = (self.scanner_min_events, self.inter_arrival_window);
+        (min_events > window).then(|| {
+            format!(
+                "classifier.scanner_min_events = {min_events} can never be reached with classifier.inter_arrival_window = {window}; {window} is used instead. Raise inter_arrival_window to at least {min_events} to keep the higher threshold"
+            )
+        })
+    }
+
     pub(super) fn validate(&self) -> Result<(), ConfigError> {
         if self.block_ttl_secs == 0 {
             return Err(ConfigError::InvalidValue {
@@ -153,7 +169,7 @@ impl Default for TetragonConfig {
             enabled: false,
             json_log_path: None,
             grpc_endpoint: None,
-            canary_path_prefixes: vec!["/etc/haldir-canary".to_owned()],
+            canary_path_prefixes: vec!["/etc/haldir-canary".to_owned(), "/srv/haldir-canary".to_owned()],
             sigkill_policies: vec![
                 "haldir-canary-sigkill".to_owned(),
                 "haldir-anti-rce-enforce".to_owned(),
@@ -163,6 +179,7 @@ impl Default for TetragonConfig {
                 "haldir-kernel-deception".to_owned(),
                 "haldir-anti-rce".to_owned(),
                 "haldir-anti-privesc".to_owned(),
+                "haldir-planted-canaries".to_owned(),
             ],
         }
     }

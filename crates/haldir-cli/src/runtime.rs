@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use haldir_core::{CanaryEngine, DeploymentMode, HaldirConfig, LogFormat};
 use haldir_decoy::DecoyReloadHandle;
-use haldir_enforce::{BackoffConfig, BanTable, Enforcer, OutboxWorker};
+use haldir_enforce::{BackoffConfig, BanTable, Enforcer, OutboxWorker, PeerMeshClient};
 use haldir_http::{
     HaldirHttpServer, HttpDeps, HttpReloadHandle, HttpServerConfig, register_standalone_env_canary,
 };
@@ -28,7 +28,7 @@ mod xdp_stats_poller;
 use crate::banner::print_banner;
 use crate::error::CliError;
 use crate::metrics_persist::PersistentMetrics;
-use crate::rehydrate::rehydrate_bans;
+use crate::rehydrate::{load_canaries, rehydrate_bans};
 use crate::reload::{ReloadSummary, reload_config_impl, reload_from_path_impl};
 use crate::runtime_background::{spawn_retention_pruner, spawn_tetragon_ingestors};
 use crate::runtime_wiring::{build_enforcers, now_unix_ms};
@@ -68,7 +68,9 @@ pub struct HaldirRuntime {
     pub(crate) ssh_reload: Option<SshReloadHandle>,
     pub(crate) tetragon_reload: Option<TetragonReloadHandle>,
     pub(crate) decoy_reload: Option<DecoyReloadHandle>,
-    pub(crate) current_policy: Mutex<HaldirConfig>,
+    pub(crate) peer_client: Option<Arc<PeerMeshClient>>,
+    /// The configuration this process was started with; locked while a reload is applied.
+    pub(crate) startup_policy: Mutex<HaldirConfig>,
     config_path: Option<PathBuf>,
     pub(crate) final_enforcers: Vec<Arc<dyn Enforcer>>,
     persistent_metrics: Option<Arc<PersistentMetrics>>,
@@ -86,6 +88,7 @@ impl HaldirRuntime {
     ) -> Result<Self, CliError> {
         cfg.validate()
             .map_err(|err| CliError::Config(err.to_string()))?;
+        if let Some(notice) = cfg.classifier.scanner_threshold_warning() { warn!("{notice}"); }
         let suppress_banner = opts.quiet
             || cfg.observability.log_format == LogFormat::Json
             || !std::io::stdout().is_terminal();
@@ -95,7 +98,7 @@ impl HaldirRuntime {
             Path::new(&cfg.storage.sqlite_path),
             cfg.storage.busy_timeout_ms,
         )?;
-        let existing_canaries = store.load_all_canaries_async().await?;
+        let existing_canaries = load_canaries(&store).await?;
         let mut engine = CanaryEngine::new(secrets.keyring.clone(), existing_canaries);
         let mut probe = CanaryEngine::new(secrets.keyring.clone(), Vec::new());
 
@@ -139,11 +142,14 @@ impl HaldirRuntime {
             None
         };
 
-        let enforcers = build_enforcers(&cfg, &secrets, &ban_table)?;
+        let enforcers = build_enforcers(&cfg, &secrets, &ban_table).await?;
         let mut backoff_cfg = BackoffConfig::from_enforce_config(&cfg.enforce);
         backoff_cfg.poll_interval = Duration::from_millis(
             cfg.enforce.outbox_initial_backoff_ms.clamp(25, 250),
         );
+
+        let worker = OutboxWorker::new(store.clone(), enforcers.clone(), backoff_cfg)
+            .with_ban_table(Arc::clone(&ban_table), !cfg.shadow_mode);
 
         let http_server = if cfg.http.enabled {
             let deps = HttpDeps {
@@ -157,7 +163,8 @@ impl HaldirRuntime {
                 HttpServerConfig::new(cfg.clone())
                     .with_peer_secret(secrets.peer_secret.clone())
                     .with_sentinel_secret(secrets.sentinel_secret.clone())
-                    .with_landlock_enforced(ll_active),
+                    .with_landlock_enforced(ll_active)
+                    .with_release_desk(worker.release_desk()),
                 deps,
             )?)
         } else { None };
@@ -197,12 +204,11 @@ impl HaldirRuntime {
         }
         let (decoy_addrs, decoy_reload) = spawn_decoy_server(decoy_server, &shutdown_rx, &mut tasks);
 
-        let worker = OutboxWorker::new(store.clone(), enforcers.clone(), backoff_cfg);
         tasks.push(tokio::spawn(worker.run_until_shutdown(shutdown_rx.clone())));
         spawn_retention_pruner(&cfg, &store, &shutdown_rx, &mut tasks);
         let tetragon_reload = spawn_tetragon_ingestors(&cfg, &ban_table, &store, &shutdown_rx, &mut tasks);
         spawn_xdp_stats_poller(&enforcers, &shutdown_rx, &mut tasks);
-        crate::peer_anti_entropy::spawn_peer_anti_entropy(
+        let peer_client = crate::peer_anti_entropy::spawn_peer_anti_entropy(
             &cfg, &secrets, &ban_table, &store, http_reload.clone(), &shutdown_rx, &mut tasks,
         )?;
         if let Some(pm) = &persistent_metrics { tasks.push(pm.spawn_flusher(store.clone(), shutdown_rx.clone())); }
@@ -219,8 +225,8 @@ impl HaldirRuntime {
 
         Ok(Self {
             http_addr, http3_addr, admin_addr, check_addr, peer_addr, ssh_addr, decoy_addrs,
-            store, ban_table, canary_engine, http_reload, ssh_reload, tetragon_reload, decoy_reload,
-            current_policy: Mutex::new(cfg), config_path: None,
+            store, ban_table, canary_engine, http_reload, ssh_reload, tetragon_reload, decoy_reload, peer_client,
+            startup_policy: Mutex::new(cfg), config_path: None,
             final_enforcers: enforcers, persistent_metrics, backoff_cfg, shutdown_tx, tasks,
         })
     }

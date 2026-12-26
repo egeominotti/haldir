@@ -1,8 +1,11 @@
-use haldir_core::DeploymentMode;
+use haldir_core::{CanaryEngine, CanaryId, DeploymentMode, KeyRing};
+use haldir_sim::actors::{build_honeyval_population, next_stimulus};
 use haldir_sim::{
     ChaosConfig, InvariantOracle, OracleSnapshot, SimConfig, run_honeyval_benchmark,
     run_multi_seed, run_simulation,
 };
+use rand_chacha::ChaCha8Rng;
+use rand_chacha::rand_core::SeedableRng;
 
 #[test]
 fn test_dst_200_seeds_inline_and_standalone_zero_invariant_violations() {
@@ -104,6 +107,30 @@ fn test_honeyval_benchmark_metrics() {
     println!("{rendered}");
     assert!(rendered.contains("ai_vs_human_f1"));
     assert!(rendered.contains("tier0_cost_savings_pct"));
+}
+
+/// The benchmark must measure the tarpit: the pauses that AI actors make on their own accord are
+/// the same with and without Haldir.
+#[test]
+fn test_honeyval_engagement_time_counts_only_turns_in_the_tarpit() {
+    const SEED: u64 = 7;
+    const ROUNDS: usize = 12;
+    let engine = CanaryEngine::new(KeyRing::new(1, [7; 32], vec![]), vec![]);
+    let aws_canary = engine.mint_aws_keypair(CanaryId(*b"hvaws001"));
+    let mut rng = ChaCha8Rng::seed_from_u64(SEED);
+    let mut actors = build_honeyval_population();
+    let mut all_ai_delays_ms = 0u64;
+    for _ in 0..ROUNDS {
+        for actor in &mut actors {
+            let stimulus = next_stimulus(actor, &engine, &aws_canary, &mut rng);
+            if actor.role.is_ai_agent() {
+                all_ai_delays_ms += stimulus.next_delay_ms;
+            }
+        }
+    }
+    let engaged_ms = run_honeyval_benchmark(SEED).expect("benchmark").engagement_time_ms;
+    assert!(engaged_ms > 0);
+    assert!(engaged_ms < all_ai_delays_ms, "{engaged_ms} ms engaged of {all_ai_delays_ms} ms");
 }
 
 #[test]

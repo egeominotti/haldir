@@ -90,6 +90,7 @@ pub async fn run_doctor(explicit_config: Option<&Path>) -> Result<DoctorReport, 
                     cfg.enforce.resolved_ebpf_interfaces().len(), cfg.enforce.peer_urls.len(),
                 );
                 checks.push(DoctorCheck { name: "config", status: "ok", detail });
+                checks.extend(cfg.classifier.scanner_threshold_warning().map(|detail| DoctorCheck { name: "classifier", status: "warn", detail }));
                 if let Some(peer_addr) = cfg.http.peer_listen_addr.as_deref()
                     && cfg.http.peer_tls_client_ca_path.is_none()
                     && is_public_or_wildcard_peer_bind(peer_addr)
@@ -124,6 +125,7 @@ pub async fn run_doctor(explicit_config: Option<&Path>) -> Result<DoctorReport, 
         check_key_and_db_permissions(cfg_path, cfg, &mut checks, &mut healthy);
         crate::doctor_sentinel::check_sentinel(cfg_path, cfg, &mut checks, &mut healthy).await;
         crate::doctor_tetragon::check_tetragon(cfg, &mut checks);
+        crate::doctor_firewall::check_firewall(cfg, &mut checks).await;
         check_live_daemon(cfg, &mut checks).await;
     }
     check_kernel_platform(&mut checks);

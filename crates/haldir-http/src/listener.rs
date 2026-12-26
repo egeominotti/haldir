@@ -159,7 +159,7 @@ impl HaldirHttpServer {
             startup_policy.sentinel.enabled, startup_policy.sentinel.queue_capacity,
         );
         let state = HttpState {
-            inline_permits: Arc::new(Semaphore::new(startup_policy.http.inline_proxy_permits)),
+            inline_permits: crate::inline_permit::InlineBulkhead::new(startup_policy.http.inline_proxy_permits, cfg.unread_response_timeout),
             tarpit_permits: Arc::new(Semaphore::new(startup_policy.http.tarpit_permits)),
             persist_permits: Arc::new(Semaphore::new(cfg.persist_permits.max(1))),
             config: Arc::new(ArcSwap::from_pointee(config_snapshot)),
@@ -167,11 +167,11 @@ impl HaldirHttpServer {
             upstream_url, upstream_base_path,
             body_read_timeout: cfg.body_read_timeout.max(Duration::from_millis(1)),
             ban_table: deps.ban_table, store: deps.store, llm: deps.llm,
-            llm_router: Arc::new(Mutex::new(RouterState::new(RouterLimits::from(&startup_policy.router)))),
+            llm_router: Arc::new(Mutex::new(RouterState::new(RouterLimits::for_config(&startup_policy)))),
             tls_acceptor: Arc::new(ArcSwap::from_pointee(tls_acceptor)),
             peer_tls_acceptor: Arc::new(ArcSwap::from_pointee(peer_tls_acceptor)),
             http3_endpoint: Arc::new(ArcSwap::from_pointee(None)),
-            node_secret: deps.node_secret, started_at_ms: crate::persist::now_unix_ms(),
+            node_secret: deps.node_secret, started_at_ms: crate::persist::now_unix_ms(), release_desk: cfg.release_desk,
             landlock_enforced: cfg.landlock_enforced, metrics_renderer: deps.metrics_renderer, http_client,
             tarpit: Arc::new(ArcSwap::new(Arc::clone(&startup_tarpit))),
             tarpit_chunk_delay: cfg.tarpit_chunk_delay, tarpit_max_chunks: cfg.tarpit_max_chunks.max(1),
@@ -194,7 +194,7 @@ impl HaldirHttpServer {
     pub fn check_addr(&self) -> Option<SocketAddr> { self.check_addr }
     pub fn peer_addr(&self) -> Option<SocketAddr> { self.peer_addr }
     pub fn http3_addr(&self) -> Option<SocketAddr> { self.http3_bound.as_ref().map(|b| b.local_addr) }
-    pub fn reload_handle(&self) -> HttpReloadHandle { HttpReloadHandle::from_state(&self.state) }
+    pub fn reload_handle(&self) -> HttpReloadHandle { HttpReloadHandle::from_state(&self.state, Arc::clone(&self.startup_policy)) }
 
     #[doc(hidden)]
     pub fn control_admin_router(&self) -> axum::Router {
@@ -205,14 +205,14 @@ impl HaldirHttpServer {
     pub async fn serve(self, shutdown_rx: watch::Receiver<bool>) -> Result<(), HttpError> {
         let startup_socket = std::path::PathBuf::from(&self.startup_policy.sentinel.socket_path);
         spawn_camouflage_probe(
-            self.state.http_client.clone(), self.startup_policy, self.state.node_secret,
+            self.state.http_client.clone(), Arc::clone(&self.startup_policy), self.state.node_secret,
             Arc::clone(&self.state.tarpit), self.startup_tarpit,
         );
         let main_listener = TcpListener::from_std(self.main_listener)?;
         let admin_listener = TcpListener::from_std(self.admin_listener)?;
 
         let (mode, proxy_v2_enabled, max_connections_per_ip, enable_http2) = {
-            let p = self.state.policy();
+            let p = &self.startup_policy;
             (p.mode, p.http.proxy_protocol_v2, p.http.max_connections_per_ip, p.http.enable_http2)
         };
         let base_main_router = match mode {
@@ -228,10 +228,10 @@ impl HaldirHttpServer {
             proxy_v2_enabled, proxy_v2_timeout: self.proxy_v2_read_timeout,
             tls_handshake_timeout: self.tls_handshake_timeout, header_read_timeout: self.header_read_timeout,
             max_connections: self.max_connections, max_connections_per_ip: Some(max_connections_per_ip),
-            enable_http2, enforce_peer_allowlist: false,
+            enable_http2, enforce_peer_allowlist: false, unread_timeout: (mode == DeploymentMode::Inline).then(|| self.state.inline_permits.unread_timeout()),
         };
         let internal_opts = AcceptOptions {
-            proxy_v2_enabled: false, max_connections_per_ip: None, enable_http2: false, ..main_opts
+            proxy_v2_enabled: false, max_connections_per_ip: None, enable_http2: false, unread_timeout: None, ..main_opts
         };
         let tls_slot = Some(Arc::clone(&self.state.tls_acceptor));
         let h3_fut = async {

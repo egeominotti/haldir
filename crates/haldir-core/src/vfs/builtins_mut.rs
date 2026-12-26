@@ -1,9 +1,21 @@
-use super::overlay::{EffectiveKind, effective_kind, ensure_parent_dirs, remove_recursive};
-use super::parser::{err_output, ok_output};
-use super::path::{normalize_vfs_path, parent_path, path_depth};
-use super::{ShellOutput, VirtualFs};
+use super::overlay::{
+    EffectiveKind, effective_kind, ensure_parent_dirs, missing_errno, remove_recursive,
+};
+use super::parser::{OperandErrors, err_output};
+use super::path::{join_child, normalize_vfs_path, parent_path, path_depth};
+use super::{ShellOutput, VfsQuotaError, VirtualFs};
 
 impl VirtualFs {
+    /// Resolves an operand that a command is about to create or replace. Fails with the errno text
+    /// if the directory it belongs to does not exist.
+    pub(super) fn resolve_new(&self, cwd: &str, raw: &str) -> Result<String, &'static str> {
+        let path = normalize_vfs_path(cwd, raw).map_err(|err| err.errno_text())?;
+        match effective_kind(&self.base, &self.overlay, parent_path(&path)) {
+            Some(EffectiveKind::Dir) => Ok(path),
+            _ => Err(missing_errno(&self.base, &self.overlay, &path)),
+        }
+    }
+
     pub(super) fn cmd_mkdir(&mut self, cwd: &str, args: &[String]) -> ShellOutput {
         let mut parents = false;
         let mut targets = Vec::new();
@@ -22,77 +34,72 @@ impl VirtualFs {
             return err_output("mkdir: missing operand\n");
         }
 
-        let mut working = self.overlay.clone();
+        let mut errors = OperandErrors::default();
         for raw in targets {
-            let norm = match normalize_vfs_path(cwd, raw) {
-                Ok(p) => p,
-                Err(err) => return err_output(&format!("mkdir: {err}\n")),
-            };
-            if norm == "/" {
-                continue;
-            }
-            if parents {
-                if let Err(err) = ensure_parent_dirs(&self.base, &mut working, &norm) {
-                    return err_output(&format!("mkdir: {err}\n"));
-                }
-            } else {
-                let parent = parent_path(&norm);
-                if !matches!(
-                    effective_kind(&self.base, &working, parent),
-                    Some(EffectiveKind::Dir)
-                ) {
-                    return err_output(&format!(
-                        "mkdir: cannot create directory '{raw}': No such file or directory\n"
-                    ));
-                }
-            }
-            if let Some(kind) = effective_kind(&self.base, &working, &norm) {
-                if parents && kind == EffectiveKind::Dir {
-                    continue;
-                }
-                return err_output(&format!(
-                    "mkdir: cannot create directory '{raw}': File exists\n"
+            if let Err((name, errno)) = self.make_dir(cwd, raw, parents) {
+                errors.fail(&format!(
+                    "mkdir: cannot create directory '{name}': {errno}\n"
                 ));
             }
-            if let Err(err) = working.insert_dir(norm.clone(), path_depth(&norm)) {
-                return err_output(&format!("mkdir: {err}\n"));
+        }
+        errors.into_output()
+    }
+
+    /// Creates one directory. Fails with the name to report and the errno text.
+    fn make_dir(
+        &mut self,
+        cwd: &str,
+        raw: &str,
+        parents: bool,
+    ) -> Result<(), (String, &'static str)> {
+        let failed = |errno: &'static str| (raw.to_owned(), errno);
+        let path = if parents {
+            let path = normalize_vfs_path(cwd, raw).map_err(|err| failed(err.errno_text()))?;
+            ensure_parent_dirs(&self.base, &mut self.overlay, &path).map_err(|err| match &err {
+                // Name the parent that is a file, relative if the operand was.
+                VfsQuotaError::InvalidOperation { path } => {
+                    let below_cwd = path.strip_prefix(join_child(cwd, "").as_str());
+                    let name = below_cwd.filter(|_| !raw.starts_with('/')).unwrap_or(path);
+                    (name.to_owned(), err.errno_text())
+                }
+                _ => failed(err.errno_text()),
+            })?;
+            path
+        } else {
+            self.resolve_new(cwd, raw).map_err(failed)?
+        };
+        match effective_kind(&self.base, &self.overlay, &path) {
+            Some(EffectiveKind::Dir) if parents => Ok(()),
+            Some(_) => Err(failed("File exists")),
+            None => {
+                let depth = path_depth(&path);
+                self.overlay
+                    .insert_dir(path, depth)
+                    .map_err(|err| failed(err.errno_text()))
             }
         }
-        self.overlay = working;
-        ok_output("")
     }
 
     pub(super) fn cmd_touch(&mut self, cwd: &str, args: &[String]) -> ShellOutput {
         if args.is_empty() {
             return err_output("touch: missing file operand\n");
         }
-        let mut working = self.overlay.clone();
+        let mut errors = OperandErrors::default();
         for raw in args {
-            let norm = match normalize_vfs_path(cwd, raw) {
-                Ok(p) => p,
-                Err(err) => return err_output(&format!("touch: {err}\n")),
-            };
-            if norm == "/" {
-                continue;
-            }
-            if effective_kind(&self.base, &working, &norm).is_some() {
-                continue;
-            }
-            let parent = parent_path(&norm);
-            if !matches!(
-                effective_kind(&self.base, &working, parent),
-                Some(EffectiveKind::Dir)
-            ) {
-                return err_output(&format!(
-                    "touch: cannot touch '{raw}': No such file or directory\n"
-                ));
-            }
-            if let Err(err) = working.write_file(norm.clone(), String::new(), path_depth(&norm)) {
-                return err_output(&format!("touch: {err}\n"));
+            let touched = self.resolve_new(cwd, raw).and_then(|path| {
+                if effective_kind(&self.base, &self.overlay, &path).is_some() {
+                    return Ok(());
+                }
+                let depth = path_depth(&path);
+                self.overlay
+                    .write_file(path, String::new(), depth)
+                    .map_err(|err| err.errno_text())
+            });
+            if let Err(errno) = touched {
+                errors.fail(&format!("touch: cannot touch '{raw}': {errno}\n"));
             }
         }
-        self.overlay = working;
-        ok_output("")
+        errors.into_output()
     }
 
     pub(super) fn cmd_rm(&mut self, cwd: &str, args: &[String]) -> ShellOutput {
@@ -117,34 +124,34 @@ impl VirtualFs {
             return err_output("rm: missing operand\n");
         }
 
-        let mut working = self.overlay.clone();
+        let mut errors = OperandErrors::default();
         for raw in targets {
-            let norm = match normalize_vfs_path(cwd, raw) {
-                Ok(p) => p,
-                Err(err) => return err_output(&format!("rm: {err}\n")),
+            let path = match normalize_vfs_path(cwd, raw) {
+                Ok(path) if path == "/" && recursive => {
+                    errors.fail("rm: it is dangerous to operate recursively on '/'\n");
+                    continue;
+                }
+                Ok(path) => path,
+                Err(VfsQuotaError::InvalidPath { .. }) if force => continue,
+                Err(err) => {
+                    errors.fail(&format!(
+                        "rm: cannot remove '{raw}': {}\n",
+                        err.errno_text()
+                    ));
+                    continue;
+                }
             };
-            if norm == "/" {
-                return err_output("rm: it is dangerous to operate recursively on '/'\n");
-            }
-            match effective_kind(&self.base, &working, &norm) {
-                None => {
-                    if !force {
-                        return err_output(&format!(
-                            "rm: cannot remove '{raw}': No such file or directory\n"
-                        ));
-                    }
-                }
-                Some(EffectiveKind::Dir) if !recursive => {
-                    return err_output(&format!("rm: cannot remove '{raw}': Is a directory\n"));
-                }
-                Some(_) => {
-                    if let Err(err) = remove_recursive(&self.base, &mut working, &norm) {
-                        return err_output(&format!("rm: {err}\n"));
-                    }
-                }
+            let removed = match effective_kind(&self.base, &self.overlay, &path) {
+                None if force => Ok(()),
+                None => Err(missing_errno(&self.base, &self.overlay, &path)),
+                Some(EffectiveKind::Dir) if !recursive => Err("Is a directory"),
+                Some(_) => remove_recursive(&self.base, &mut self.overlay, &path)
+                    .map_err(|err| err.errno_text()),
+            };
+            if let Err(errno) = removed {
+                errors.fail(&format!("rm: cannot remove '{raw}': {errno}\n"));
             }
         }
-        self.overlay = working;
-        ok_output("")
+        errors.into_output()
     }
 }

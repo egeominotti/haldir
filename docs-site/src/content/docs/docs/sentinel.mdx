@@ -86,13 +86,15 @@ mode = "shadow"                              # "shadow" (default, observe-only) 
 socket_path = "/run/haldir/sentinel.sock"
 secret_env = "HALDIR_SENTINEL_SECRET"        # auto-loads *_FILE or <data_dir>/haldir-sentinel.key (mode 0600)
 shadow_threshold = 0.75                      # minimum classifier probability for shadow audit (0.50..=tarpit_threshold)
-tarpit_threshold = 0.92                      # minimum classifier probability for tarpit enforcement (<= 0.999)
+tarpit_threshold = 0.92                      # minimum classifier probability for tarpit enforcement (<= 0.999); not read from the model, see below
 anomaly_enforce = false                      # optional: enforce anomaly-only verdicts in tarpit mode (default false)
 anomaly_mse_threshold = 0.0                  # 0.0 trusts the calibrated .hmdl header threshold
 min_window_events = 6                        # minimum events per window (4..=32)
 tarpit_ttl_secs = 1800
 queue_capacity = 2048                        # bounded non-blocking channel (64..=16384; drops on saturation, +0.00 ms hot path)
 ```
+
+`tarpit_threshold` is the one calibrated value that is not taken from the `.hmdl` header. Before you set `mode = "tarpit"`, raise it to at least the value the model was calibrated for, or sessions that calibration found too uncertain are tarpitted too. `haldir-sentinel` prints that value at startup when it is above the default `0.92`, and `haldir-sentinel-train train` and `verify-hmdl` always print it (`0.9606` for `sentinel-v4.hmdl`). If they say that no threshold meets the false-positive target, stay in `mode = "shadow"`.
 
 Verify IPC permissions, socket writability, live heartbeat, and telemetry:
 
@@ -118,14 +120,16 @@ Train custom models calibrated on **your own production traffic** using the stan
 
 ```bash title="Offline keygen, zero-PII extraction, training & ML-DSA-65 signing"
 # 1. Generate offline FIPS 204 ML-DSA-65 signing keypair (.sk stays mode 0600 on your offline workstation!)
+#    Once only: skip this step when you retrain. It refuses to replace an existing key pair.
 haldir-sentinel-train keygen --out-dir ~/.haldir-sentinel-pki
 
 # 2. Stream Caddy JSON access logs (.log, .gz, or stdin '-') into zero-PII .hds behavioral windows
 #    --mode benign filters non-allow haldir_decision, 403/5xx, probe paths, empty-UA auth POSTs & spoofed-Chrome bots
 #    --mode attack extracts confirmed real attacker sessions (non-allow decisions, 401/403, probes, spoofed-Chrome bots)
+#    Give rotated logs oldest first, so that a session that spans two of them stays whole
 haldir-sentinel-train extract-caddy --mode benign \
-  --log /var/log/caddy/requests.log \
   --log /var/log/caddy/requests.log.1.gz \
+  --log /var/log/caddy/requests.log \
   --out /tmp/benign.hds \
   --min-events 6
 haldir-sentinel-train extract-caddy --mode attack \

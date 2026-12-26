@@ -5,15 +5,16 @@ use rusqlite::Connection;
 use super::ops_actors::{
     op_get_actor, op_load_vfs_overlay, op_save_vfs_overlay, op_upsert_actor, op_upsert_session,
 };
+use super::ops_audit::op_list_audit_events;
 use super::ops_canaries::{
-    op_count_rows, op_list_audit_events, op_load_active_canaries, op_load_all_canaries,
-    op_prune_expired, op_revoke_canary, op_save_canary,
+    op_count_rows, op_load_active_canaries, op_load_all_canaries, op_prune_expired,
+    op_revoke_canary, op_save_canary,
 };
 use super::ops_counters::{op_load_runtime_counters, op_save_runtime_counters};
 use super::ops_offenses::op_load_offenses;
 use super::ops_ops::{
     op_list_active_enforcements, op_list_dead_letter_outbox, op_record_llm_call,
-    op_requeue_dead_letter_outbox, op_requeue_unexpired_dead_letters, op_unban_cidr, op_unban_ip,
+    op_requeue_dead_letter_outbox, op_requeue_unexpired_dead_letters,
 };
 use super::ops_outbox::{
     op_ack_outbox, op_claim_pending_outbox, op_list_active_delivered_enforcements,
@@ -21,7 +22,11 @@ use super::ops_outbox::{
 };
 use super::ops_peer::op_record_peer_sync_durable;
 use super::ops_prune::op_prune_excess_events;
+use super::ops_releases::{
+    op_confirm_command, op_due_releases, op_list_own_bans, op_releases_of, op_settle_releases,
+};
 use super::ops_trips::{MAX_TRIP_BATCH, op_record_trips};
+use super::ops_unban::{op_load_unbans, op_unban};
 use super::{StorageError, StoreMsg};
 
 pub(super) fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<StoreMsg>) {
@@ -64,10 +69,24 @@ pub(super) fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<StoreMsg>) {
             StoreMsg::ListActiveEnforcements {
                 now_ms,
                 limit,
+                keep,
                 reply,
-            } => reply.send(op_list_active_enforcements(&conn, now_ms, limit)),
-            StoreMsg::UnbanIp { ip, reply } => reply.send(op_unban_ip(&mut conn, ip)),
-            StoreMsg::UnbanCidr { cidr, reply } => reply.send(op_unban_cidr(&mut conn, cidr)),
+            } => reply.send(op_list_active_enforcements(&conn, now_ms, limit, keep)),
+            StoreMsg::Unban { target, unbanned_at_ms, reply } => {
+                reply.send(op_unban(&mut conn, target, unbanned_at_ms))
+            }
+            StoreMsg::LoadUnbans { limit, reply } => reply.send(op_load_unbans(&conn, limit)),
+            StoreMsg::ConfirmCommand { id, created_at_ms, release, reply } => {
+                reply.send(op_confirm_command(&mut conn, id, created_at_ms, release))
+            }
+            StoreMsg::DueReleases { driver, now_ms, limit, reply } => {
+                reply.send(op_due_releases(&conn, driver, now_ms, limit))
+            }
+            StoreMsg::ReleasesOf { target, reply } => reply.send(op_releases_of(&conn, target)),
+            StoreMsg::SettleReleases { results, reply } => {
+                reply.send(op_settle_releases(&mut conn, &results))
+            }
+            StoreMsg::ListOwnBans { now_ms, reply } => reply.send(op_list_own_bans(&conn, now_ms)),
             StoreMsg::RecordLlmCall {
                 timestamp_ms,
                 surface,
@@ -92,14 +111,20 @@ pub(super) fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<StoreMsg>) {
             StoreMsg::RequeueUnexpiredDeadLetters { now_ms, reply } => {
                 reply.send(op_requeue_unexpired_dead_letters(&conn, now_ms))
             }
-            StoreMsg::AckOutbox { id, reply } => reply.send(op_ack_outbox(&conn, id)),
+            StoreMsg::AckOutbox { id, created_at_ms, reply } => {
+                reply.send(op_ack_outbox(&conn, id, created_at_ms))
+            }
             StoreMsg::NackOutbox {
                 id,
+                created_at_ms,
                 next_attempt_ms,
                 max_attempts,
                 err,
+                accepted_by,
                 reply,
-            } => reply.send(op_nack_outbox(&conn, id, next_attempt_ms, max_attempts, &err)),
+            } => reply.send(op_nack_outbox(
+                &conn, id, created_at_ms, next_attempt_ms, max_attempts, &err, &accepted_by,
+            )),
             StoreMsg::SaveVfsOverlay {
                 session_id,
                 deltas,
@@ -110,7 +135,9 @@ pub(super) fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<StoreMsg>) {
             }
             StoreMsg::SaveCanary { canary, reply } => reply.send(op_save_canary(&conn, &canary)),
             StoreMsg::LoadActiveCanaries { reply } => reply.send(op_load_active_canaries(&conn)),
-            StoreMsg::LoadAllCanaries { reply } => reply.send(op_load_all_canaries(&conn)),
+            StoreMsg::LoadAllCanaries { stand_ins, reply } => {
+                reply.send(op_load_all_canaries(&conn, stand_ins))
+            }
             StoreMsg::RevokeCanary { id, reply } => reply.send(op_revoke_canary(&conn, id)),
             StoreMsg::PruneExpired { cutoff_ms, reply } => {
                 reply.send(op_prune_expired(&mut conn, cutoff_ms))

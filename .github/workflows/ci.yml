@@ -34,7 +34,7 @@ jobs:
       - name: Check shell script syntax
         run: |
           sh -n scripts/install.sh
-          bash -n scripts/check-agent-invariants.sh scripts/e2e-proxmox.sh scripts/profile-proxmox.sh scripts/run-mutants.sh scripts/shadow-soak-report.sh scripts/test-install.sh scripts/verify-all.sh scripts/verify-tla.sh
+          bash -n scripts/check-agent-invariants.sh scripts/e2e-proxmox.sh scripts/profile-proxmox.sh scripts/run-mutants.sh scripts/shadow-soak-report.sh scripts/test-install.sh scripts/test-ops.sh scripts/verify-all.sh scripts/verify-tla.sh
 
       - name: Install build dependencies
         run: |
@@ -116,6 +116,11 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: ./scripts/test-install.sh
+
+      - name: Ops tooling regression tests (workflows, alert rules, Worker, soak tooling)
+        run: |
+          docker pull -q prom/prometheus:v3.5.0
+          ./scripts/test-ops.sh
 
   formal-tla:
     name: Formal Verification (TLA+ / everystate)

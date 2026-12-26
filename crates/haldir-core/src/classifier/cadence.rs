@@ -89,7 +89,7 @@ fn is_sawtooth_cadence(intervals: &VecDeque<u64>, cfg: &ClassifierConfig) -> boo
 }
 
 fn is_scanner_cadence(intervals: &VecDeque<u64>, cfg: &ClassifierConfig) -> bool {
-    if intervals.len() < cfg.scanner_min_events {
+    if intervals.len() < cfg.effective_scanner_min_events() {
         return false;
     }
 

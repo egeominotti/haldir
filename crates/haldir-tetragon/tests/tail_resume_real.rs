@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use haldir_core::{ActorKey, HaldirConfig, Observation};
@@ -53,6 +53,33 @@ struct StopAtOnce(watch::Sender<bool>);
 impl ObservationSink for StopAtOnce {
     fn handle<'a>(&'a self, _: Observation) -> Pin<Box<dyn Future<Output = Result<(), TetragonError>> + Send + 'a>> {
         self.0.send_replace(true);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Notes the pod of every event, after `on_event` has had its way with the log.
+struct Notes<F> {
+    on_event: F,
+    seen: Mutex<Vec<String>>,
+}
+
+impl<F: Fn(&str) + Send + Sync> Notes<F> {
+    fn new(on_event: F) -> Self {
+        Self { on_event, seen: Mutex::default() }
+    }
+
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().expect("lock").clone()
+    }
+}
+
+impl<F: Fn(&str) + Send + Sync> ObservationSink for Notes<F> {
+    fn handle<'a>(&'a self, obs: Observation) -> Pin<Box<dyn Future<Output = Result<(), TetragonError>> + Send + 'a>> {
+        let Observation::KernelCanaryTripped { workload: ActorKey::Workload { pod, .. }, .. } = obs else {
+            panic!("unexpected {obs:?}");
+        };
+        (self.on_event)(&pod);
+        self.seen.lock().expect("lock").push(pod);
         Box::pin(async { Ok(()) })
     }
 }
@@ -272,4 +299,220 @@ async fn a_rotation_while_running_is_remembered_too() {
     assert_eq!(seen, read(&["a", "b"]));
     host.append(&event("c", 0));
     assert_eq!(host.run("c", false).await, read(&["c"]));
+}
+
+/// A log that grows fast is rotated more than once while a slow sink holds up the reader.
+#[tokio::test]
+async fn rotations_during_a_slow_event_skip_no_file() {
+    let cases = [
+        ("tetragon-2026-01-02T03-04-05.000.log", true),
+        ("tetragon-2026-01-02T03-04-05.000.log", false),
+        // Compressed at once: gone, but read to its end before.
+        ("tetragon.log.1.gz", true),
+        ("tetragon.log.1.gz", false),
+    ];
+    for (first, remember) in cases {
+        for last in ["c", "b"] {
+            let host = Host::new();
+            // Rotated before the reader started. Its event is recent, so only the file tells.
+            let old = "tetragon-2026-01-02T03-03-05.000.log";
+            host.write(old, &event("not-ours", 60));
+            let date_old = |time: SystemTime| {
+                let file = std::fs::File::options().write(true).open(host.path(old)).expect("open");
+                file.set_modified(time).expect("set time");
+            };
+            date_old(SystemTime::now() - Duration::from_secs(3_600));
+            host.write("tetragon.log", &event("a", 5));
+            let (stop, stopped) = watch::channel(false);
+            let sink = Notes::new(|pod: &str| {
+                if pod == "a" {
+                    host.rename(first);
+                    if !first.ends_with(".gz") {
+                        // Same time as `a`, as on file systems that keep whole seconds.
+                        date_old(std::fs::metadata(host.path(first)).and_then(|meta| meta.modified()).expect("time"));
+                    }
+                    host.write("tetragon.log", &event("b", 3));
+                    host.rename("tetragon-2026-01-02T03-05-05.000.log");
+                    host.write("tetragon.log", &event("c", 1));
+                }
+                if pod == last {
+                    stop.send_replace(true);
+                }
+            });
+            let position = remember.then(|| host.path("pos.position"));
+            let cfg = TetragonFilterConfig::default();
+            let run = JsonStreamIngestor::tail_file_resuming(host.path("tetragon.log"), position, &cfg, &sink, stopped);
+            tokio::time::timeout(Duration::from_secs(10), run).await.expect("stopped").expect("reader ok");
+            let expected: &[&str] = if last == "c" { &["a", "b", "c"] } else { &["a", "b"] };
+            assert_eq!(sink.seen(), expected, "{first} {remember}");
+            if remember {
+                // Stopped before `c`, the next run takes it up; otherwise nothing is repeated.
+                host.append(&event("d", 0));
+                let rest: &[&str] = if last == "c" { &["d"] } else { &["c", "d"] };
+                assert_eq!(host.run("d", false).await, read(rest), "{first}");
+            }
+        }
+    }
+}
+
+/// Tetragon starts while the reader still catches up on what was rotated before.
+#[tokio::test]
+async fn rotations_during_the_catch_up_without_a_log_skip_no_file() {
+    let host = Host::new();
+    host.write("tetragon-2026-01-02T03-04-05.000.log", &event("a", 5));
+    let (stop, stopped) = watch::channel(false);
+    let sink = Notes::new(|pod: &str| match pod {
+        "a" => {
+            host.write("tetragon.log", &event("b", 3));
+            host.rename("tetragon-2026-01-02T03-05-05.000.log");
+            host.write("tetragon.log", &event("c", 1));
+        }
+        "c" => drop(stop.send_replace(true)),
+        _ => {}
+    });
+    let cfg = TetragonFilterConfig::default();
+    let run = JsonStreamIngestor::tail_file_resuming(host.path("tetragon.log"), None, &cfg, &sink, stopped);
+    tokio::time::timeout(Duration::from_secs(10), run).await.expect("stopped").expect("reader ok");
+    assert_eq!(sink.seen(), ["a", "b", "c"]);
+}
+
+#[cfg(unix)]
+mod unreadable {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    const A_WHILE: Duration = Duration::from_millis(200);
+
+    fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    /// Root reads everything, so there is nothing to test.
+    fn is_root(host: &Host) -> bool {
+        host.write("probe", "");
+        chmod(&host.path("probe"), 0o000);
+        std::fs::File::open(host.path("probe")).is_ok()
+    }
+
+    /// Rotators create the new file first and hand it to its owner and group afterwards.
+    #[tokio::test]
+    async fn a_new_log_that_is_not_readable_at_once_is_read_later() {
+        let host = Host::new();
+        if is_root(&host) {
+            return;
+        }
+        host.write("tetragon.log", &event("a", 5));
+        let first = host.run("b", false);
+        let rotate = async {
+            while host.pods().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            host.rename("tetragon-2026-01-02T03-04-05.000.log");
+            host.write("new", "");
+            chmod(&host.path("new"), 0o000);
+            std::fs::rename(host.path("new"), host.path("tetragon.log")).expect("rename");
+            tokio::time::sleep(A_WHILE).await;
+            chmod(&host.path("tetragon.log"), 0o640);
+            host.append(&event("b", 0));
+        };
+        let (seen, ()) = tokio::join!(first, rotate);
+        assert_eq!(seen, read(&["a", "b"]));
+    }
+
+    /// Once the permissions are fixed, the history in the log is as old as it was at the start.
+    #[tokio::test]
+    async fn a_log_not_readable_at_start_is_read_later_without_its_old_events() {
+        let host = Host::new();
+        if is_root(&host) {
+            return;
+        }
+        host.write("tetragon.log", &(event("old", 3_600) + &event("new", 5)));
+        chmod(&host.path("tetragon.log"), 0o000);
+        let first = host.run("new", false);
+        let fix = async {
+            tokio::time::sleep(A_WHILE).await;
+            chmod(&host.path("tetragon.log"), 0o640);
+        };
+        let (seen, ()) = tokio::join!(first, fix);
+        assert_eq!(seen, read(&["new"]));
+    }
+
+    /// The same for a log that was created after the start: by the time somebody notices that it
+    /// cannot be read, it may hold days of events.
+    #[tokio::test]
+    async fn a_log_not_readable_for_long_does_not_bring_back_events_of_days_ago() {
+        let host = Host::new();
+        if is_root(&host) {
+            return;
+        }
+        let first = host.run("new", false);
+        let create = async {
+            tokio::time::sleep(A_WHILE).await;
+            host.write("tmp", &(event("stale", 2 * DAY_SECS) + &event("new", 5)));
+            chmod(&host.path("tmp"), 0o000);
+            std::fs::rename(host.path("tmp"), host.path("tetragon.log")).expect("rename");
+            tokio::time::sleep(A_WHILE).await;
+            chmod(&host.path("tetragon.log"), 0o640);
+        };
+        let (seen, ()) = tokio::join!(first, create);
+        assert_eq!(seen, read(&["new"]));
+    }
+
+    /// Not being able to look for the log is no sign that it was rotated, let alone the end.
+    #[tokio::test]
+    async fn a_directory_closed_for_a_while_neither_ends_nor_repeats_the_log() {
+        let host = Host::new();
+        if is_root(&host) {
+            return;
+        }
+        let dir = host.path("logs");
+        let log = dir.join("tetragon.log");
+        std::fs::create_dir(&dir).expect("mkdir");
+        std::fs::write(&log, event("a", 5)).expect("write");
+        let (stop, stopped) = watch::channel(false);
+        let sink = Notes::new(|pod: &str| {
+            if pod == "b" {
+                stop.send_replace(true);
+            }
+        });
+        let cfg = TetragonFilterConfig::default();
+        let run = JsonStreamIngestor::tail_file_resuming(&log, None, &cfg, &sink, stopped);
+        let close = async {
+            while sink.seen().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            chmod(&dir, 0o000);
+            tokio::time::sleep(A_WHILE).await;
+            chmod(&dir, 0o755);
+            std::fs::write(&log, event("a", 5) + &event("b", 0)).expect("write");
+        };
+        let (stats, ()) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, close) })
+            .await
+            .expect("stopped");
+        assert_eq!(sink.seen(), ["a", "b"]);
+        assert_eq!(stats.expect("reader ok").events_seen, 2);
+    }
+
+    /// A stop is still a stop while the log cannot be read.
+    #[tokio::test]
+    async fn waiting_for_an_unreadable_log_ends_at_shutdown() {
+        let host = Host::new();
+        if is_root(&host) {
+            return;
+        }
+        host.write("tetragon.log", "");
+        chmod(&host.path("tetragon.log"), 0o000);
+        let (stop, stopped) = watch::channel(false);
+        let (cfg, sink) = (TetragonFilterConfig::default(), Notes::new(|_: &str| {}));
+        let run = JsonStreamIngestor::tail_file_resuming(host.path("tetragon.log"), None, &cfg, &sink, stopped);
+        let end = async {
+            tokio::time::sleep(A_WHILE).await;
+            stop.send_replace(true);
+        };
+        let (stats, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, end) })
+            .await
+            .expect("stopped");
+        assert_eq!(stats.expect("not an error").events_seen, 0);
+    }
 }

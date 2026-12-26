@@ -13,9 +13,10 @@ use haldir_enforce::BanVerdict;
 use tracing::warn;
 
 use crate::audit_log::AuditRequest;
-use crate::context::{extract_all_credential_hashes, resolve_request_context, scan_headers_iter};
+use crate::context::{extract_all_credential_hashes, resolve_request_context};
 use crate::decisions::count_decision;
 use crate::discovery_bait::finalize_inline_response;
+use crate::header_text::scan_for_canary;
 use crate::http_guards::{
     bad_request_close_response, drop_close_response, has_malicious_hop_by_hop_connection,
     sanitize_bodyless_content_length, strip_hop_by_hop_headers, validate_upstream_base_path,
@@ -24,8 +25,10 @@ use crate::persist::{evaluate_and_apply, now_unix_ms};
 use crate::proxy_headers::prepare_upstream_headers;
 use crate::state::{HttpState, PeerInfo, RequestContext};
 use crate::tarpit_sink::serve_tarpit_sink_from_inline;
+use crate::upload_progress::UploadProgress;
 use crate::vlm_traps::{handle_verify_get, handle_verify_post};
 
+/// Longest wait for the upstream response headers once the request body stops moving.
 const UPSTREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 
 enum InlineDecision {
@@ -122,13 +125,11 @@ fn decide_inline(
         Err(_) => (Cow::Borrowed("/"), true),
     };
     let engine = state.canary_engine();
-    let canary_match = engine
-        .scan_http_headers_and_uri_iter(&canonical, uri.query(), scan_headers_iter(headers))
-        .or_else(|| {
-            path_invalid
-                .then(|| engine.scan_raw_uri_segments(uri.path(), uri.query()))
-                .flatten()
-        });
+    let canary_match = scan_for_canary(&engine, &canonical, uri.query(), headers).or_else(|| {
+        path_invalid
+            .then(|| engine.scan_raw_uri_segments(uri.path(), uri.query()))
+            .flatten()
+    });
     let Some(canary_match) = canary_match else {
         if path_invalid {
             return Err("invalid_path");
@@ -158,9 +159,9 @@ async fn forward_upstream(
     ctx: &RequestContext,
     req: Request<Body>,
 ) -> Response {
-    let Ok(permit) = state.inline_permits.clone().try_acquire_owned() else {
-        metrics::counter!("haldir_inline_shed_total").increment(1);
-        return (StatusCode::SERVICE_UNAVAILABLE, "inline proxy busy").into_response();
+    let permit = match state.inline_permits.try_acquire(&state.policy(), ctx.client_ip, &req) {
+        Ok(permit) => permit,
+        Err(busy) => return busy,
     };
     match state.ban_table.check_with_credentials_fn(
         &ctx.actor_key,
@@ -229,15 +230,14 @@ async fn forward_upstream(
 
     let mut upstream_req = reqwest::Request::new(parts.method.clone(), url);
     *upstream_req.headers_mut() = parts.headers;
+    let upload = UploadProgress::default();
     if !matches!(parts.method, Method::GET | Method::HEAD) {
-        *upstream_req.body_mut() = Some(reqwest::Body::wrap_stream(req_body.into_data_stream()));
+        *upstream_req.body_mut() = Some(upload.track(req_body));
     }
 
-    let mut upstream_resp = match tokio::time::timeout(
-        UPSTREAM_HEADER_TIMEOUT,
-        state.http_client.execute(upstream_req),
-    )
-    .await
+    let mut upstream_resp = match upload
+        .timeout(UPSTREAM_HEADER_TIMEOUT, state.http_client.execute(upstream_req))
+        .await
     {
         Ok(Ok(resp)) => resp,
         Ok(Err(err)) => {

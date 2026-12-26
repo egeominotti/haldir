@@ -8,19 +8,20 @@ use axum::routing::{get, post};
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, ContainmentState, EnforcementAction, EnforcementCommand,
     PEER_AUDIT_PATH, PEER_HEALTH_PATH, PEER_SNAPSHOT_PATH, PEER_UNBAN_PATH,
-    canonicalize_peer_action, derive_peer_node_id, is_peer_node_revoked,
+    bound_peer_ban_lifetime, canonicalize_peer_action, derive_peer_node_id, is_peer_node_revoked,
     is_peer_sync_action_permitted,
 };
 use haldir_enforce::{
-    PEER_SYNC_PATH, PEER_SYNC_VERSION, PeerSyncEnvelope, load_ml_dsa_65_verify_keys,
+    ApplyOutcome, PEER_SYNC_PATH, PEER_SYNC_VERSION, PeerSyncEnvelope, load_ml_dsa_65_verify_keys,
 };
 use serde_json::json;
 use tracing::warn;
 
-use crate::admin_guard::{admin_security_guard, has_json_content_type};
+use crate::admin_guard::has_json_content_type;
 use crate::admin_ops::handle_healthz;
 use crate::http_guards::{body_read_error_response, read_bounded_body};
 use crate::peer_auth::{is_valid_node_id, parse_hex_32, verify_peer_request_auth};
+use crate::peer_guard::peer_security_guard;
 use crate::peer_mesh::{
     handle_peer_audit, handle_peer_health, handle_peer_snapshot, handle_peer_unban,
 };
@@ -38,7 +39,7 @@ pub(crate) fn load_peer_verify_keys(paths: &[String]) -> Result<Vec<Vec<u8>>, Ht
 
 /// Builds the isolated peer-federation listener router (`/peer-sync`, `/peer-unban`,
 /// `/peer-snapshot`, `/peer-health`, `/peer-audit`, and `/healthz`), protected by
-/// `admin_security_guard`, mandatory `v2` HMAC, optional PQ-mTLS, and optional `ML-DSA-65`.
+/// `peer_security_guard`, mandatory `v2` HMAC, optional PQ-mTLS, and optional `ML-DSA-65`.
 pub(crate) fn build_peer_router(state: HttpState) -> Router {
     Router::new()
         .route(PEER_SYNC_PATH, post(handle_ingest_peer_sync))
@@ -47,7 +48,7 @@ pub(crate) fn build_peer_router(state: HttpState) -> Router {
         .route(PEER_HEALTH_PATH, get(handle_peer_health))
         .route(PEER_AUDIT_PATH, get(handle_peer_audit))
         .route("/healthz", get(handle_healthz))
-        .layer(axum::middleware::from_fn(admin_security_guard))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), peer_security_guard))
         .with_state(state)
 }
 
@@ -57,6 +58,8 @@ pub(crate) fn build_peer_router(state: HttpState) -> Router {
 /// - Strict `application/json`, `<= 16 KiB`, mandatory `X-Haldir-Timestamp` (+/- 300s) + `v2` HMAC.
 /// - Rejects self-originated `origin_node_id` and disallowed node-local actions.
 /// - Enforces receiver-local `allowlist_cidrs` (`InvAllowlistProtected`) and `shadow_mode`.
+/// - Never lets a ban outlast `max_ttl_secs` counted from now, whatever `created_at_ms` says.
+/// - Neither applies nor saves a ban that was lifted here after the peer created it.
 /// - Persists durably as `status = 'delivered'` so this node's `OutboxWorker` NEVER re-broadcasts
 ///   received bans back to peers (100% loop-free) while surviving restarts and `haldir unban`.
 pub(crate) async fn handle_ingest_peer_sync(
@@ -121,9 +124,16 @@ pub(crate) async fn handle_ingest_peer_sync(
     let Some(action) = canonicalize_peer_action(&env.action, max_ttl_secs) else {
         return (StatusCode::BAD_REQUEST, "unsupported peer sync action").into_response();
     };
-    let ttl_secs = env.ttl_secs.clamp(1, max_ttl_secs.max(1));
     let now_ms = now_unix_ms();
-    let expires_at_ms = env.created_at_ms.saturating_add(ttl_secs.saturating_mul(1_000));
+    let Some((created_at_ms, ttl_secs)) =
+        bound_peer_ban_lifetime(env.created_at_ms, env.ttl_secs, max_ttl_secs, now_ms)
+    else {
+        metrics::counter!("haldir_peer_sync_received_total", "status" => "ignored_future")
+            .increment(1);
+        warn!(origin_node_id = %env.origin_node_id, created_at_ms = env.created_at_ms, "ignored a peer ban dated in the future");
+        return (StatusCode::OK, Json(json!({ "status": "ignored_future" }))).into_response();
+    };
+    let expires_at_ms = created_at_ms.saturating_add(ttl_secs.saturating_mul(1_000));
     if now_ms >= expires_at_ms {
         metrics::counter!("haldir_peer_sync_received_total", "status" => "ignored_expired")
             .increment(1);
@@ -159,7 +169,7 @@ pub(crate) async fn handle_ingest_peer_sync(
     let cmd = EnforcementCommand {
         idempotency_key,
         action: action.clone(),
-        created_at_ms: env.created_at_ms,
+        created_at_ms,
         ttl_secs,
     };
     let audit = AuditRecord {
@@ -176,7 +186,12 @@ pub(crate) async fn handle_ingest_peer_sync(
         reason: reason.clone(),
     };
 
-    state.ban_table.apply(&cmd, now_ms);
+    // A ban that memory already holds is saved again: the first save may have failed.
+    if state.ban_table.apply(&cmd, now_ms) == ApplyOutcome::LiftedByUnban {
+        metrics::counter!("haldir_peer_sync_received_total", "status" => "ignored_unbanned")
+            .increment(1);
+        return (StatusCode::OK, Json(json!({ "status": "ignored_unbanned" }))).into_response();
+    }
     if let Some(store) = state.store.clone()
         && let Err(err) = store.record_peer_sync_durable_async(&cmd, &audit).await
     {

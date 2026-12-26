@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use crate::cli::CanaryKindArg;
 use crate::error::CliError;
+use crate::rehydrate::print_unreadable_canaries;
 use crate::secrets::{decode_hex_exact, encode_hex_lower, load_keyring_for_config};
 
 /// Structured output emitted by `haldir canary generate`.
@@ -198,8 +199,9 @@ pub fn list_canaries_at(sqlite_path: &Path) -> Result<Vec<ListedCanaryOutput>, C
         )));
     }
     let store = SqliteStore::open(sqlite_path)?;
-    let rows = store.list_all_canaries()?;
+    let (rows, unreadable) = store.list_canaries()?;
     store.close()?;
+    print_unreadable_canaries(unreadable);
     Ok(rows
         .into_iter()
         .map(|c| ListedCanaryOutput {

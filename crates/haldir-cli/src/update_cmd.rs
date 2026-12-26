@@ -63,11 +63,11 @@ pub async fn run_update(opts: UpdateOptions) -> Result<UpdateOutput, CliError> {
         Some(p) => p.clone(),
         None => std::env::current_exe().map_err(|err| CliError::io("current_exe", err))?,
     };
+    // Not the version of this process: a missing or broken target has to be installed again.
     let current_ver = if target_bin.is_file() {
-        run_version_smoke(&target_bin)
-            .unwrap_or_else(|_| format!("haldir {}", env!("CARGO_PKG_VERSION")))
+        run_version_smoke(&target_bin).unwrap_or_else(|_| "unknown".to_owned())
     } else {
-        format!("haldir {}", env!("CARGO_PKG_VERSION"))
+        "none".to_owned()
     };
     let current_semver = current_ver.strip_prefix("haldir ").unwrap_or(&current_ver).to_owned();
     let (bin_name, archive_name) = resolve_platform_asset(opts.libc, opts.offline_dir.as_deref())?;

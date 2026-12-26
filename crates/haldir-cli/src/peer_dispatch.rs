@@ -140,6 +140,9 @@ pub async fn dispatch_peer_action(action: PeerAction) -> Result<(), CliError> {
                     out.added_node_ids.len(), out.total_revoked_node_ids,
                     out.removed_cidrs, out.removed_urls
                 );
+                if out.allowlist_closed {
+                    println!("  no peer network is left: peer_allowed_cidrs now admits this host (loopback) only");
+                }
                 println!("  activate with zero downtime: haldir reload --config {}", out.config_path);
             }
             Ok(())

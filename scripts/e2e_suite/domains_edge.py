@@ -1,6 +1,7 @@
 """E2E Domains D01..D05: CLI/Profiles, Forward-Auth, Modern Protocols, Stealth Canaries, Tarpit/VLM/MCP."""
 from __future__ import annotations
 
+import ast
 import base64
 import http.server
 import json
@@ -80,6 +81,8 @@ def run_d01_cli_and_profiles(runner: SuiteRunner) -> None:
                 for fmt in all_fmts:
                     out = run_cmd([HALDIR_BIN, "emit-bait", "--format", fmt, "--config", str(cfg)]).stdout
                     assert len(out) > 40, f"empty bait for {fmt}"
+                    if fmt in ("fastapi", "django"):
+                        ast.parse(out)
             return f"update --check ok (ver={j['current_version']}->v9.9.9), emit-wp-plugin + 13/13 bait formats verified"
         finally:
             rel_srv.shutdown()

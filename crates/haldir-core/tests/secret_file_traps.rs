@@ -54,6 +54,39 @@ fn secret_dotfiles_and_credential_directories_trap_at_any_depth() {
 }
 
 #[test]
+fn encoded_query_marks_do_not_hide_the_rest_of_the_path() {
+    for path in [
+        "/x%3f/../.env", "/x%23/../.env", "/x%3F/../.git/config", "/x%253f/../.env",
+        "/x%3f%2f..%2f.env", "/x%%33f/../.env", "/x%3f/../.env?a=1", "/a+b/x%3f/../.env",
+        "/.env%3f", "/.env%23x",
+    ] {
+        assert_trap(path);
+    }
+    assert_eq!(trapped("/x%3f/../alfa.php"), Some(ExploitTrapKind::WebshellProbe));
+    for path in [
+        "/faq/what-is-x%3f", "/faq/what%3f/../why%3f", "/c%23/../f%23/intro",
+        "/redirect/https%3A%2F%2Fexample.com%2Fget%3Ffile%3Dreport.sql",
+        "/ok?next=%3f/../.env",
+    ] {
+        assert_eq!(trapped(path), None, "{path}");
+    }
+}
+
+/// Decap (Netlify) CMS loads its settings from `config.yml` beside its admin page.
+#[test]
+fn cms_settings_next_to_the_admin_page_are_counted_but_not_trapped() {
+    for path in ["/admin/config.yml", "/static/admin/config.yml", "/admin/config.yml?v=2"] {
+        assert_only_counted(path);
+    }
+    for path in [
+        "/config.yml", "/api/x/config.yml", "/admin/config.yaml", "/myadmin/config.yml",
+        "/admin/../config.yml", "/admin/.git/config.yml",
+    ] {
+        assert_trap(path);
+    }
+}
+
+#[test]
 fn only_archives_named_entirely_as_backups_at_the_web_root_trap() {
     for path in [
         "/backup.tar.gz", "/backups.rar", "/db_backup.zip", "/site-backup.7z", "/dump.gz",

@@ -28,6 +28,7 @@ struct CapturedRequest {
     path: String,
     authorization: Option<String>,
     x_api_key: Option<String>,
+    user_agent: Option<String>,
     body: Vec<u8>,
 }
 
@@ -49,6 +50,7 @@ fn push_capture(state: &CaptureState, path: String, headers: &HeaderMap, body: &
         path,
         authorization: header_str("authorization"),
         x_api_key: header_str("x-api-key"),
+        user_agent: header_str("user-agent"),
         body: body.to_vec(),
     });
 }
@@ -416,6 +418,7 @@ async fn test_crowdsec_lapi_enforcer_drop_tarpit_and_debug_redaction() {
 
     assert_eq!(captured[0].path, "/v1/alerts");
     assert_eq!(captured[0].x_api_key.as_deref(), Some(api_key));
+    assert_eq!(captured[0].user_agent.as_deref(), Some(concat!("haldir/", env!("CARGO_PKG_VERSION"))));
     let drop_json: Value = serde_json::from_slice(&captured[0].body).expect("drop json");
     let alert0 = &drop_json.as_array().expect("array")[0];
     assert_eq!(alert0["scenario"].as_str(), Some("haldir/active-deception"));
@@ -423,10 +426,13 @@ async fn test_crowdsec_lapi_enforcer_drop_tarpit_and_debug_redaction() {
     assert_eq!(alert0["source"]["value"].as_str(), Some("198.51.100.12"));
     assert_eq!(alert0["capacity"].as_u64(), Some(1));
     assert_eq!(alert0["events_count"].as_u64(), Some(1));
-    assert_eq!(alert0["leaked"].as_bool(), Some(false));
+    // The field LAPI requires; `leaked` is not one of its fields.
+    assert_eq!(alert0["leakspeed"].as_str(), Some("0"));
+    assert!(alert0.get("leaked").is_none());
     assert_eq!(alert0["simulated"].as_bool(), Some(false));
     assert_eq!(alert0["start_at"].as_str(), Some("2023-11-14T22:13:20Z"));
-    assert_eq!(alert0["stop_at"].as_str(), Some("2023-11-14T22:23:20Z"));
+    // LAPI ends the decision at stop_at + duration: at the end of the ban, not one TTL later.
+    assert_eq!(alert0["stop_at"].as_str(), Some("2023-11-14T22:13:20Z"));
     assert_eq!(alert0["decisions"][0]["origin"].as_str(), Some("haldir"));
     assert_eq!(alert0["decisions"][0]["type"].as_str(), Some("ban"));
     assert_eq!(alert0["decisions"][0]["scope"].as_str(), Some("Ip"));
@@ -437,7 +443,38 @@ async fn test_crowdsec_lapi_enforcer_drop_tarpit_and_debug_redaction() {
     let alert1 = &tarpit_json.as_array().expect("array")[0];
     assert_eq!(alert1["source"]["value"].as_str(), Some("2001:db9::7"));
     assert_eq!(alert1["decisions"][0]["duration"].as_str(), Some("300s"));
-    assert_eq!(alert1["stop_at"].as_str(), Some("2023-11-14T22:18:20Z"));
+    assert_eq!(alert1["stop_at"], alert1["start_at"]);
+}
+
+/// Neither service can leave one address out of a prefix, so a prefix with an allowlisted address
+/// in it stays on this node, where every address is checked against the allowlist.
+#[tokio::test]
+async fn a_prefix_around_an_allowlisted_address_is_not_published() {
+    let server = spawn_sink_server(false).await;
+    let base = format!("http://{}", server.addr);
+    let allowlist: Vec<IpNet> =
+        ["2001:db8:1::5/128", "192.0.2.10/32"].iter().map(|net| net.parse().expect("cidr")).collect();
+    let sinks: [Box<dyn Enforcer>; 2] = [
+        Box::new(
+            CloudflareListEnforcer::new("acct", "list", "tok", Some(&format!("{base}/client/v4")))
+                .expect("cloudflare")
+                .with_allowlist(allowlist.clone()),
+        ),
+        Box::new(CrowdSecLapiEnforcer::new(&base, "key").expect("crowdsec").with_allowlist(allowlist)),
+    ];
+    let bans = ["2001:db8:1::/64", "192.0.2.0/24", "::ffff:192.0.2.0/120", "198.51.100.0/24"];
+    for sink in &sinks {
+        for cidr in bans {
+            let action = EnforcementAction::DropCidr { cidr: cidr.parse().expect("cidr"), ttl_secs: 600 };
+            let cmd = EnforcementCommand::new(action, None, 1, 1_700_000_000_000, 600);
+            sink.execute(&cmd).await.expect("skipped or sent");
+        }
+    }
+
+    let bodies: Vec<String> =
+        server.stop().await.iter().map(|req| String::from_utf8_lossy(&req.body).into_owned()).collect();
+    assert_eq!(bodies.len(), 2, "only the prefix without an allowlisted address: {bodies:?}");
+    assert!(bodies.iter().all(|body| body.contains("198.51.100.0/24")), "{bodies:?}");
 }
 
 #[tokio::test]

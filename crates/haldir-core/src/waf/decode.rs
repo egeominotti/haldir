@@ -1,7 +1,6 @@
 pub(super) const STACK_DECODE_BYTES: usize = 512;
 pub(super) const MAX_FIELD_SCAN_BYTES: usize = 8192;
 const MAX_PERCENT_PASSES: usize = 3;
-const MAX_JSON_NODES: usize = 2048;
 
 /// Decodes up to 3 percent-encoding passes (and `+` -> space on pass 1 if enabled) into a
 /// bounded stack or reusable heap buffer. Borrows `raw` zero-copy when no decoding is needed.
@@ -71,51 +70,70 @@ const fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Iteratively visits all object keys and string leaves inside a parsed JSON tree
-/// (bounded to 2048 nodes). `visit_key` runs on every object key before descending.
-pub(super) fn walk_json_keys_and_strings<T, FK, FS>(
-    root: &serde_json::Value,
-    mut visit_key: FK,
-    mut visit_str: FS,
-) -> Option<T>
+/// Visits every string of a JSON text with its escapes decoded, and whether it is an object key.
+///
+/// One linear pass over the literals instead of a parsed tree: it also reads documents that are cut
+/// off or deeply nested, both values of a repeated key, and any number of nodes.
+pub(super) fn visit_json_strings<T, F>(body: &[u8], mut visit: F) -> Option<T>
 where
-    FK: FnMut(&str) -> Option<T>,
-    FS: FnMut(&str) -> Option<T>,
+    F: FnMut(&[u8], bool) -> Option<T>,
 {
-    let mut work = vec![root];
-    let mut visited = 0usize;
-    while let Some(node) = work.pop() {
-        if visited >= MAX_JSON_NODES {
-            break;
-        }
-        visited = visited.saturating_add(1);
-        match node {
-            serde_json::Value::String(s) => {
-                if let Some(found) = visit_str(s) {
-                    return Some(found);
-                }
-            }
-            serde_json::Value::Array(arr) => {
-                for item in arr.iter().rev() {
-                    if work.len() < MAX_JSON_NODES {
-                        work.push(item);
-                    }
-                }
-            }
-            serde_json::Value::Object(map) => {
-                for (key, val) in map {
-                    if let Some(found) = visit_key(key) {
-                        return Some(found);
-                    }
-                    if work.len() < MAX_JSON_NODES {
-                        work.push(val);
-                    }
-                }
-            }
-            _ => {}
+    let mut text = Vec::new();
+    let mut rest = body;
+    while let Some(open) = rest.iter().position(|&b| b == b'"') {
+        rest = decode_json_string(rest.get(open + 1..).unwrap_or(&[]), &mut text);
+        let is_key = rest.trim_ascii_start().first() == Some(&b':');
+        if let Some(found) = visit(&text, is_key) {
+            return Some(found);
         }
     }
     None
+}
+
+/// Decodes the JSON string that starts at `rest` into `text` and returns what follows its closing
+/// quote. Malformed escapes are kept as they are, and a missing closing quote is no error.
+fn decode_json_string<'a>(mut rest: &'a [u8], text: &mut Vec<u8>) -> &'a [u8] {
+    text.clear();
+    while let Some((&b, tail)) = rest.split_first() {
+        rest = tail;
+        if b == b'"' {
+            break;
+        }
+        if b != b'\\' {
+            text.push(b);
+            continue;
+        }
+        let Some((&escape, tail)) = rest.split_first() else { break };
+        if let Some(unit) = json_unicode_escape(rest) {
+            rest = rest.get(5..).unwrap_or(&[]);
+            let low = rest.strip_prefix(b"\\").and_then(json_unicode_escape);
+            let low = low.filter(|l| (0xd800..0xdc00).contains(&unit) && (0xdc00..0xe000).contains(l));
+            if low.is_some() {
+                rest = rest.get(6..).unwrap_or(&[]);
+            }
+            for ch in char::decode_utf16([Some(unit), low].into_iter().flatten()) {
+                let ch = ch.unwrap_or(char::REPLACEMENT_CHARACTER);
+                text.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+            continue;
+        }
+        rest = tail;
+        text.push(match escape {
+            b'n' => b'\n',
+            b't' => b'\t',
+            b'r' => b'\r',
+            b'b' => 0x08,
+            b'f' => 0x0c,
+            other => other,
+        });
+    }
+    rest
+}
+
+/// The UTF-16 unit of the `uXXXX` at the start of `s`.
+fn json_unicode_escape(s: &[u8]) -> Option<u16> {
+    let hex = s.strip_prefix(b"u")?.get(..4)?;
+    hex.iter().try_fold(0u16, |unit, &b| Some((unit << 4) | u16::from(hex_nibble(b)?)))
 }
 
 /// Splits an RFC 6265 `Cookie` header into values while rejoining injected `; ...` fragments
@@ -184,6 +202,16 @@ fn contains_encoded_backslash(raw: &str) -> bool {
         { return true; }
     }
     false
+}
+
+/// Servlet containers drop `;params` from each segment before they resolve dot segments: `..;` goes
+/// up there and `;x` is an empty segment, while elsewhere both are plain names.
+pub(super) fn has_dot_segment_with_params(raw_path: &str) -> bool {
+    let (mut stack, mut scratch) = ([0u8; STACK_DECODE_BYTES], Vec::new());
+    decode_percent_3pass(raw_path.as_bytes(), false, raw_path.len(), &mut stack, &mut scratch)
+        .split(|&b| b == b'/')
+        .filter_map(|seg| seg.iter().position(|&b| b == b';').and_then(|end| seg.get(..end)))
+        .any(|name| matches!(name, b"" | b"." | b".."))
 }
 
 pub(super) fn is_binary_mime(mime: &str) -> bool {

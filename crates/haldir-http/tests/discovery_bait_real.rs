@@ -599,3 +599,82 @@ async fn test_inline_discovery_bait_preserves_upstream_200_and_handles_404_or_ov
     let _ = shut_b.send(true);
     let _ = tx_b.send(true);
 }
+
+/// Response DLP decides whether an answer may leave, not which bait goes with it.
+#[tokio::test]
+async fn test_inline_discovery_bait_is_the_same_with_response_dlp() {
+    let api_doc = "{\"openapi\":\"3.1.0\", \"x-build\":10000000000000000000000}\n";
+    let big_page = format!("<html><body>{}</body></html>", "<p>row</p>\n".repeat(10_000));
+    let big_json = format!("{{\"rows\":\"{}\"}}", "x".repeat(100 * 1024));
+    let (page, rows) = (big_page.clone(), big_json.clone());
+    let app = Router::new()
+        .route("/robots.txt", get(|| async { ([(CONTENT_TYPE, "text/plain")], "User-agent: *\nAllow: /\n") }))
+        .route("/page", get(|| async { ([(CONTENT_TYPE, "text/html")], "<html><body>small</body></html>") }))
+        .route("/big-page", get(move || async move { ([(CONTENT_TYPE, "text/html")], page) }))
+        .route("/big-json", get(move || async move { ([(CONTENT_TYPE, "application/json")], rows) }))
+        .route("/swagger.json", get(move || async move { ([(CONTENT_TYPE, "application/json")], api_doc) }));
+    let (up_addr, up_stop) = spawn_upstream(app).await;
+
+    for dlp in [false, true] {
+        let mut policy = test_policy(DeploymentMode::Inline, Vec::new());
+        policy.http.upstream_url = Some(format!("http://{up_addr}"));
+        policy.http.inject_web_canaries = true;
+        policy.http.inject_json_canaries = true;
+        policy.waf.response_dlp_enabled = dlp;
+        let (deps, _) = test_deps(Vec::new());
+        let (addr, stop) = spawn_haldir(HttpServerConfig::new(policy), deps).await;
+        let client = reqwest::Client::new();
+        let fetch = |path: &'static str| {
+            let req = client.get(format!("http://{addr}{path}")).header("X-Forwarded-For", "198.51.100.30");
+            async move {
+                let resp = req.send().await.expect(path);
+                let (status, headers) = (resp.status(), resp.headers().clone());
+                (status, headers, resp.text().await.expect(path))
+            }
+        };
+        let prefix = format!("{}/", derive_stealth_bait_prefix(&NODE_SECRET, None));
+        let anchor = "aria-hidden=\"true\" tabindex=\"-1\"";
+
+        // The upstream has none of these: decoys.
+        for path in ["/openapi.json", "/admin/api/users", "/sitemap.xml", "/llms.txt", "/.well-known/agent.json"] {
+            let (status, _, _) = fetch(path).await;
+            assert_eq!(status, StatusCode::OK, "dlp={dlp}: no decoy at {path}");
+        }
+        let (_, _, robots) = fetch("/robots.txt").await;
+        assert!(robots.starts_with("User-agent: *\nAllow: /\n"), "dlp={dlp}: {robots}");
+        assert!(robots.contains(&format!("Disallow: {prefix}")), "dlp={dlp}: no bait in robots.txt: {robots}");
+
+        let (_, _, small) = fetch("/page").await;
+        assert!(small.contains(anchor), "dlp={dlp}: no bait in a page: {small}");
+        let (_, _, big) = fetch("/big-page").await;
+        assert!(big.starts_with(&big_page), "dlp={dlp}: the big page was changed");
+        assert!(big[big_page.len()..].contains(anchor), "dlp={dlp}: no bait in a page of {} bytes", big_page.len());
+
+        let (_, _, json) = fetch("/big-json").await;
+        let parsed: Value = serde_json::from_str(&json).expect("valid decorated json");
+        assert!(parsed["_trace"]["ref"].as_str().is_some(), "dlp={dlp}: no `_trace` in {} bytes of JSON", big_json.len());
+
+        // A document the upstream does have at a bait path stays as it is.
+        let (status, headers, doc) = fetch("/swagger.json").await;
+        assert_eq!((status, doc.as_str()), (StatusCode::OK, api_doc), "dlp={dlp}");
+        assert!(extract_describedby_path(&headers).is_none(), "dlp={dlp}");
+        let _ = stop.send(true);
+    }
+    let _ = up_stop.send(true);
+
+    // Bait paths are judged like all others.
+    let leaking = Router::new().route("/robots.txt", get(|| async {
+        ([(CONTENT_TYPE, "text/plain")], "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1::/:/usr/sbin/nologin\n")
+    }));
+    let (up_addr, up_stop) = spawn_upstream(leaking).await;
+    let mut policy = test_policy(DeploymentMode::Inline, Vec::new());
+    policy.http.upstream_url = Some(format!("http://{up_addr}"));
+    policy.http.inject_web_canaries = true;
+    policy.waf.response_dlp_enabled = true;
+    let (deps, _) = test_deps(Vec::new());
+    let (addr, stop) = spawn_haldir(HttpServerConfig::new(policy), deps).await;
+    let leak = reqwest::get(format!("http://{addr}/robots.txt")).await.expect("leaking robots");
+    assert_eq!(leak.status(), StatusCode::BAD_GATEWAY);
+    let _ = stop.send(true);
+    let _ = up_stop.send(true);
+}

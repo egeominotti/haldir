@@ -65,7 +65,7 @@ pub enum TetragonError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct IngestStats {
     pub events_seen: u64,
-    /// Events found in the log at start that were too old to act upon.
+    /// Events found in the log that were too old to act upon.
     pub events_skipped: u64,
     pub observations_emitted: u64,
     pub parse_errors: u64,
@@ -108,7 +108,8 @@ impl<T: ObservationSink + ?Sized> ObservationSink for Arc<T> {
 /// Clock callback returning current unix epoch milliseconds.
 pub type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-/// Evaluates a Tetragon [`Observation::KernelCanaryTripped`] through `haldir-core::evaluate`,
+/// Evaluates a Tetragon [`Observation::KernelCanaryTripped`] (or the
+/// [`Observation::KernelPolicyReported`] of a detect-only policy) through `haldir-core::evaluate`,
 /// persists updated actor state + trip + idempotent outbox command + audit record atomically
 /// into [`SqliteStore`], and then applies emitted commands into [`BanTable`].
 pub async fn process_observation(
@@ -159,9 +160,8 @@ pub(crate) async fn process_and_store(
     } = event;
 
     let (actor_key, rule) = match &obs {
-        Observation::KernelCanaryTripped { workload, rule, .. } => {
-            (workload.clone(), rule.clone())
-        }
+        Observation::KernelCanaryTripped { workload, rule, .. }
+        | Observation::KernelPolicyReported { workload, rule } => (workload.clone(), rule.clone()),
         _ => return Err(TetragonError::UnsupportedObservation),
     };
 
@@ -229,7 +229,9 @@ pub(crate) fn count_trip(rule: &str) {
 }
 
 fn classify_policy_kind(rule: &str) -> &'static str {
-    if rule.contains("anti-rce") || rule.contains("rce") || rule.contains("webshell") {
+    // Word by word: "enforce" contains "rce" too.
+    let mut words = rule.split(|c: char| !c.is_ascii_alphanumeric());
+    if words.any(|word| word.eq_ignore_ascii_case("rce")) || rule.contains("webshell") {
         "anti_rce"
     } else if rule.contains("privesc") || rule.contains("setuid") || rule.contains("ptrace") {
         "anti_privesc"
@@ -255,4 +257,21 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn policy_kinds_are_told_apart_by_whole_words() {
+        for (rule, kind) in [
+            ("haldir-anti-privesc-enforce", "anti_privesc"),
+            ("canary-enforce", "canary"),
+            ("haldir-anti-rce", "anti_rce"),
+            ("haldir-anti-rce-enforce", "anti_rce"),
+            ("custom_rce_block", "anti_rce"),
+            ("resource-limits", "other"),
+        ] {
+            assert_eq!(super::classify_policy_kind(rule), kind, "{rule}");
+        }
+    }
 }

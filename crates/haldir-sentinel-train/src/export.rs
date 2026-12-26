@@ -63,12 +63,21 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), TrainError> 
 }
 
 /// Generates a fresh FIPS 204 `ML-DSA-65` signing keypair (`sentinel-model-mldsa65.{pk,sk}`).
-/// The secret key file is created with mode `0600` on Unix.
+/// The secret key file is created with mode `0600` on Unix. Fails if either file already exists: a
+/// replaced signing key cannot be recovered.
 pub fn keygen_to_dir(out_dir: &Path) -> Result<(PathBuf, PathBuf), TrainError> {
     fs::create_dir_all(out_dir)?;
-    let (pk, sk) = ml_dsa_65::try_keygen().map_err(|e| TrainError::KeyGen(e.to_owned()))?;
     let pk_path = out_dir.join(PK_FILE_NAME);
     let sk_path = out_dir.join(SK_FILE_NAME);
+    for path in [&pk_path, &sk_path] {
+        if fs::symlink_metadata(path).is_ok() {
+            return Err(TrainError::InvalidArg(format!(
+                "{} already exists; choose another --out-dir, or move the old key pair away first",
+                path.display()
+            )));
+        }
+    }
+    let (pk, sk) = ml_dsa_65::try_keygen().map_err(|e| TrainError::KeyGen(e.to_owned()))?;
     write_atomic(&pk_path, &pk.into_bytes(), 0o644)?;
     write_atomic(&sk_path, &sk.into_bytes(), 0o600)?;
     Ok((pk_path, sk_path))

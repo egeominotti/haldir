@@ -42,6 +42,11 @@ fn validate_admin_request_headers(headers: &HeaderMap) -> Result<(), Response> {
         }
     }
 
+    reject_cross_origin(headers)
+}
+
+/// Rejects requests a browser sends on behalf of another site (`Origin`, `Sec-Fetch-Site`).
+pub(crate) fn reject_cross_origin(headers: &HeaderMap) -> Result<(), Response> {
     if headers.contains_key(ORIGIN) {
         return Err(
             (StatusCode::FORBIDDEN, "cross-origin admin request forbidden").into_response(),

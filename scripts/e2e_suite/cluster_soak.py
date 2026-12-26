@@ -378,7 +378,7 @@ def main() -> int:
         total_pq = 0
         for label, ip in node_list:
             m = vm_metrics(ip)
-            dl = int(metric_sum(m, "haldir_outbox_dead_letters"))
+            dl = int(metric_sum(m, "haldir_outbox_dead_letter_total"))
             pq = int(metric_sum(m, "haldir_peer_sync_pq_verified_total"))
             total_pq += pq
             rss, fds = vm_rss_fd(ip)
@@ -480,8 +480,9 @@ def main() -> int:
         before = {}
         for nm, ip in targets:
             m = vm_metrics(ip)
-            before[nm] = (len(vm_bans(ip)), int(metric_sum(m, "haldir_http_decisions_total")))
+            before[nm] = (len(vm_bans(ip)), int(metric_sum(m, "haldir_check_decisions_total")))
             assert before[nm][0] >= 10, f"{nm} expected >=10 bans before restart, got {before[nm][0]}"
+            assert before[nm][1] > 0, f"{nm} reports no decisions before restart; counter survival would prove nothing"
         # Restart all 3 VMs simultaneously!
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
             futs = [pool.submit(ssh_vm, ip, "systemctl restart haldir") for _, ip in targets]
@@ -492,7 +493,7 @@ def main() -> int:
         for nm, ip in targets:
             b_after = len(vm_bans(ip))
             m_after = vm_metrics(ip)
-            d_after = int(metric_sum(m_after, "haldir_http_decisions_total"))
+            d_after = int(metric_sum(m_after, "haldir_check_decisions_total"))
             ll = metric_sum(m_after, "haldir_landlock_enforced")
             b_before, d_before = before[nm]
             assert b_after >= b_before, f"{nm} lost bans on restart! {b_before} -> {b_after}"

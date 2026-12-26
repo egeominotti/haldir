@@ -41,6 +41,7 @@ example.internal {
 			header_up X-Original-URI {uri}
 			header_up X-Forwarded-Uri {uri}
 			header_up X-Forwarded-Method {method}
+			header_up X-Original-Method {method}
 			header_up X-Forwarded-Host {host}
 			header_up X-Haldir-Client-IP {client_ip}
 			header_up X-Real-IP {client_ip}

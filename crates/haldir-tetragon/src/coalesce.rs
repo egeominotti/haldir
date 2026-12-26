@@ -11,7 +11,7 @@ use haldir_core::{ActorKey, AuditRecord, CanaryTripRecord, EnforcementAction, Ha
 
 use crate::ProcessForensics;
 
-/// Distinct (rule, hook, workload, binary, uid, peer) groups tracked at once.
+/// Distinct (rule, hook, workload, binary, uid, peer, report only) groups tracked at once.
 pub(crate) const MAX_GROUPS: usize = 1024;
 /// New pids, and separately new targets, stored one by one per group and window. Separate, so
 /// that workers coming and going cannot use up the room for a target never seen before.
@@ -258,15 +258,17 @@ impl Group {
     }
 }
 
-/// Everything that makes two trips "the same" apart from pid and target.
+/// Everything that makes two trips "the same" apart from pid and target. One policy can both
+/// report and trip a canary (`report_only` or not); the first must never stand in for the second.
 pub(crate) fn group_key(
     rule: &str,
     workload: &ActorKey,
     remote_ip: Option<IpAddr>,
+    report_only: bool,
     forensics: &ProcessForensics,
 ) -> GroupKey {
     let mut hasher = blake3::Hasher::new();
-    let actor = format!("{workload:?}|{remote_ip:?}|{:?}", forensics.uid);
+    let actor = format!("{workload:?}|{remote_ip:?}|{:?}|{report_only}", forensics.uid);
     let (hook, binary) = (forensics.hook.as_deref(), forensics.binary.as_deref());
     for part in [rule, &actor, hook.unwrap_or_default(), binary.unwrap_or_default()] {
         hasher.update(&(part.len() as u64).to_le_bytes());

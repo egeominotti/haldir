@@ -55,7 +55,7 @@ SinkModes == {"drop", "tarpit"}
 AllPayloads == PassivePayloadSet \cup ActivePayloadSet
 
 OutboxCommandSet ==
-    [actor : Actors, action : EnforcementActions, canary : CanaryKinds \cup {"heuristic", "edge_sentinel"}]
+    [actor : Actors, action : EnforcementActions, canary : CanaryKinds \cup {"heuristic", "edge_sentinel", "kernel_report"}]
 
 CanaryRecordSet ==
     [actor : Actors, kind : CanaryKinds]
@@ -102,6 +102,10 @@ Rank(s) ==
  *      PASS_TO_TARPIT lets packets reach the userspace tarpit pool (XDP_PASS)
  *      even if an enclosing CIDR is present in BLOCKLIST_CIDR_V4 / V6.
  *   3. CIDR BLOCKLIST_CIDR_V4 / BLOCKLIST_CIDR_V6 (LpmTrie) is evaluated last.
+ *
+ * An entry whose time is over counts as absent ("NONE"). The kernel finds only the
+ * longest matching prefix, so an expired one would hide a wider prefix that is still
+ * banned: the XDP enforcer removes expired prefixes to keep to this abstraction.
  *)
 XdpEval(a) ==
     IF a \in Allowlist THEN "XDP_PASS"
@@ -290,6 +294,23 @@ TripKernelWorkloadCanary(a) ==
     /\ UNCHANGED <<mode, shadow, blocked_ai_sink, xdp_cidr_blocklist, emitted_payloads>>
 
 (*
+ * A Tetragon policy that only detects (tetragon.detect_policies) also matches
+ * legitimate processes: its events are recorded and never touch containment,
+ * the active epoch or any drop list, whatever mode, shadow and allowlist say.
+ *)
+ReportKernelPolicy(a) ==
+    /\ a \in WorkloadActors
+    /\ outbox' = outbox \cup {[actor |-> a, action |-> "AuditOnly", canary |-> "kernel_report"]}
+    /\ last_outcome' =
+        [actor |-> a,
+         decision |-> "AuditOnly",
+         fault |-> FALSE,
+         canary |-> FALSE,
+         was_blocked |-> FALSE]
+    /\ UNCHANGED <<mode, shadow, blocked_ai_sink, containment, epoch_ttl,
+                   tripped_canary, xdp_blocklist, xdp_cidr_blocklist, emitted_payloads, l3_dropped>>
+
+(*
  * Heuristic scanner signals may ONLY monitor/decoy in inline or forward_auth.
  * Standalone mode (zero legitimate traffic) may escalate scanners to DropIp
  * outside shadow mode.
@@ -399,6 +420,21 @@ XdpStaleRaceInsert(a) ==
                    tripped_canary, outbox, xdp_cidr_blocklist, last_outcome, emitted_payloads, l3_dropped>>
 
 (*
+ * A late or repeated outbox delivery writes the kernel entry once more, long after the
+ * command was issued. It writes what is in force now, not what the command says: a
+ * DropIp retried after the actor was sent to the tarpit must not cut it off there.
+ *)
+XdpLateDelivery(a) ==
+    /\ a \in (Actors \ Allowlist)
+    /\ \E cmd \in outbox : cmd.actor = a /\ cmd.action \in {"DropIp", "TarpitIp"}
+    /\ epoch_ttl[a] > 0
+    /\ containment[a] \in {"Blocked", "Tarpitted"}
+    /\ xdp_blocklist' = [xdp_blocklist EXCEPT ![a] =
+           IF containment[a] = "Blocked" /\ ~IsAiTarpitSink(a) THEN "XDP_DROP" ELSE "PASS_TO_TARPIT"]
+    /\ UNCHANGED <<mode, shadow, blocked_ai_sink, containment, epoch_ttl,
+                   tripped_canary, outbox, xdp_cidr_blocklist, last_outcome, emitted_payloads, l3_dropped>>
+
+(*
  * Simulates a broader CIDR blocklist entry covering either an allowlisted actor
  * or an active tarpitted AI actor (which carries an exact PASS_TO_TARPIT entry).
  * XdpEval must still return XDP_PASS in both cases.
@@ -427,6 +463,22 @@ EscalateTarpitCidr(a) ==
     /\ UNCHANGED <<mode, shadow, blocked_ai_sink, containment, epoch_ttl,
                    tripped_canary, xdp_blocklist, last_outcome, emitted_payloads>>
 
+(*
+ * `haldir unban`, the admin endpoint and a federated peer unban: the ban is lifted in the
+ * ban table, the outbox and every driver, and a new offence starts from zero. The drivers
+ * answer later or not at all; that they are asked until they do is in HaldirRelease.tla.
+ *)
+Unban(a) ==
+    /\ a \in (Actors \ WorkloadActors)
+    /\ containment' = [containment EXCEPT ![a] = "PassThrough"]
+    /\ epoch_ttl' = [epoch_ttl EXCEPT ![a] = 0]
+    /\ tripped_canary' = {c \in tripped_canary : c.actor /= a}
+    /\ outbox' = {cmd \in outbox : cmd.actor /= a \/ cmd.action = "AuditOnly"}
+    /\ xdp_blocklist' = [xdp_blocklist EXCEPT ![a] = "NONE"]
+    /\ xdp_cidr_blocklist' = [xdp_cidr_blocklist EXCEPT ![a] = "NONE"]
+    /\ l3_dropped' = l3_dropped \ {a}
+    /\ UNCHANGED <<mode, shadow, blocked_ai_sink, last_outcome, emitted_payloads>>
+
 EmitTrapPayload(p) ==
     /\ p \in PassivePayloadSet
     /\ p \notin emitted_payloads
@@ -448,12 +500,15 @@ Next ==
     \/ \E a \in Actors : TripSemanticCanary(a)
     \/ \E a \in Actors : TripHardCanary(a)
     \/ \E a \in Actors : TripKernelWorkloadCanary(a)
+    \/ \E a \in Actors : ReportKernelPolicy(a)
     \/ \E a \in Actors : HeuristicScannerProbe(a)
     \/ \E a \in Actors : SentinelVerdict(a)
     \/ \E a \in Actors : TickTtlExpiry(a)
     \/ \E a \in Actors : XdpStaleRaceInsert(a)
+    \/ \E a \in Actors : XdpLateDelivery(a)
     \/ \E a \in Actors : XdpCidrOverlayInsert(a)
     \/ \E a \in Actors : EscalateTarpitCidr(a)
+    \/ \E a \in Actors : Unban(a)
     \/ \E p \in PassivePayloadSet : EmitTrapPayload(p)
 
 Spec == Init /\ [][Next]_vars
@@ -518,6 +573,14 @@ InvSentinelNeverBlocksDirectly ==
         cmd.canary = "edge_sentinel"
         => cmd.action \in {"AuditOnly", "TarpitIp", "TarpitCidr"}
 
+(* A detect-only kernel policy reports; only a kernel canary trip isolates a workload. *)
+InvDetectPolicyNeverIsolates ==
+    /\ \A cmd \in outbox :
+        cmd.canary = "kernel_report" => cmd.action = "AuditOnly"
+    /\ \A a \in WorkloadActors :
+        containment[a] = "Blocked"
+        => \E c \in tripped_canary : c.actor = a /\ c.kind = "kernel_workload"
+
 (* Action property: containment never downgrades within an active TTL epoch. *)
 EpochMonotonicStep ==
     \A a \in Actors :
@@ -525,5 +588,13 @@ EpochMonotonicStep ==
         => Rank(containment'[a]) >= Rank(containment[a])
 
 PropEpochMonotonic == [][EpochMonotonicStep]_vars
+
+(* Action property: a step that ends a running epoch leaves nothing that drops the actor. *)
+EpochEndStep ==
+    \A a \in Actors \ Allowlist :
+        (epoch_ttl[a] > 0 /\ epoch_ttl'[a] = 0)
+        => (a \notin l3_dropped' /\ xdp_blocklist'[a] = "NONE" /\ xdp_cidr_blocklist'[a] = "NONE")
+
+PropNothingOutlivesItsBan == [][EpochEndStep]_vars
 
 =============================================================================

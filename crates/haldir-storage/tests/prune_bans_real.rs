@@ -5,8 +5,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use haldir_core::{
-    ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord, ContainmentState,
-    EnforcementAction, EnforcementCommand,
+    ActorClass, ActorKey, ActorState, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord,
+    ContainmentState, EnforcementAction, EnforcementCommand,
 };
 use haldir_storage::SqliteStore;
 use tempfile::TempDir;
@@ -119,6 +119,67 @@ fn bans_in_force_outlive_retention_and_can_still_be_restored_and_lifted() {
     let cidr = "2001:db8:1::/48".parse().expect("cidr");
     assert_eq!(store.unban_cidr(cidr).expect("unban cidr"), 1);
     assert_eq!(active(&store), in_force[2..], "lifted bans are gone, the rest stay");
+    store.close().expect("close");
+}
+
+#[test]
+fn unreadable_rows_neither_hide_nor_hold_the_readable_bans() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = dir.path().join("mixed.sqlite");
+    let store = SqliteStore::open(&db).expect("open");
+    let cidr = "2001:db8:1::/48".parse().expect("cidr");
+    let bans = [drop_ip(1, 3_600), EnforcementAction::DropCidr { cidr, ttl_secs: 3_600 }, drop_ip(2, 3_600)];
+    for (tag, ban) in (1..).zip(&bans) {
+        enqueue(&store, ban, 0, 3_600, tag);
+    }
+    for row in store.claim_pending_outbox(now_ms(), 100).expect("claim") {
+        store.ack_outbox(row.id).expect("ack");
+    }
+    let mut blocked = ActorState::new(ActorKey::Ip(ip(1)));
+    blocked.containment = ContainmentState::Blocked;
+    store.upsert_actor(&blocked).expect("blocked actor");
+    blocked.key = ActorKey::Ip(ip(9));
+    store.upsert_actor(&blocked).expect("actor to damage");
+
+    // Damaged rows, and one from a newer version, saved before and after the readable ones.
+    let conn = rusqlite::Connection::open(&db).expect("raw sqlite");
+    let damaged = ["{not json", r#"{"type":"future_action","ip":"192.0.2.1"}"#];
+    let mut tag = 100u8;
+    for status in ["delivered", "dead_letter"] {
+        for json in damaged {
+            for ttl in [3_600i64, 0] {
+                let at = i64::try_from(now_ms()).expect("fits");
+                let id = if tag < 104 { i64::from(tag) - 104 } else { i64::from(tag) };
+                conn.execute(
+                    "INSERT INTO enforcement_outbox (id, trip_id, idempotency_key, action_json, status,
+                         attempts, next_attempt_ms, last_error, created_at_ms, ttl_secs)
+                     VALUES (?1, NULL, ?2, ?3, ?4, 1, 0, NULL, ?5, ?6)",
+                    rusqlite::params![id, &[tag; 32][..], json, status, at, ttl],
+                )
+                .expect("insert unreadable");
+                tag += 1;
+            }
+        }
+    }
+    let changed = conn
+        .execute("UPDATE actors SET state_json = '{not json' WHERE actor_key LIKE '%192.0.2.9%'", [])
+        .expect("damage actor");
+    assert_eq!(changed, 1);
+    let rows = || -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM enforcement_outbox", [], |row| row.get(0)).expect("count")
+    };
+    assert_eq!(rows(), 11);
+
+    assert_eq!(active(&store), bans, "every readable ban is listed");
+    let delivered = store.list_active_delivered_enforcements(now_ms()).expect("list delivered");
+    assert_eq!(delivered.into_iter().map(|cmd| cmd.action).collect::<Vec<_>>(), bans);
+
+    assert_eq!(store.unban_ip(ip(1)).expect("unban ip"), 1);
+    let lifted = store.get_actor(&ActorKey::Ip(ip(1))).expect("get actor").expect("actor row");
+    assert_eq!(lifted.containment, ContainmentState::PassThrough);
+    assert_eq!(store.unban_cidr(cidr).expect("unban cidr"), 1);
+    assert_eq!(active(&store), bans[2..], "only the lifted bans are gone");
+    assert_eq!(rows(), 9, "an unban deletes nothing it cannot read");
     store.close().expect("close");
 }
 

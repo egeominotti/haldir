@@ -14,6 +14,8 @@
  *   - `ban`    remaining session ban; `recent` is the part of it that counts for
  *              NAT escalation, i.e. what the ban would last without escalation
  *   - `saved_*` the durable copy, written in the same transaction as the ban
+ *   - `before`  sessions whose ban is older than the last unban of the address or prefix
+ *               as a whole (history variable), `ignored` those the table knows about
  *)
 EXTENDS Naturals, FiniteSets
 
@@ -40,11 +42,15 @@ VARIABLES
     ip_ban,
     saved_count,
     saved_epoch,
-    saved_quiet
+    saved_quiet,
+    before,
+    ignored,
+    saved_ignored
 
 ledger == <<count, epoch, quiet>>
 saved == <<saved_count, saved_epoch, saved_quiet>>
-vars == <<count, epoch, quiet, ban, recent, ip_ban, saved_count, saved_epoch, saved_quiet>>
+lifts == <<before, ignored, saved_ignored>>
+vars == <<count, epoch, quiet, ban, recent, ip_ban, saved_count, saved_epoch, saved_quiet, lifts>>
 
 -----------------------------------------------------------------------------
 (* Helpers *)
@@ -56,6 +62,13 @@ Dec(n) == IF n = 0 THEN 0 ELSE n - 1
 Ttl(n) == Min(BaseTtl * (2 ^ (n - 1)), MaxTtl)
 
 Banned(s) == ban[s] > 0 \/ ip_ban > 0
+
+(* Sessions that count towards a ban of the address: `r` how long each does, `not` who never. *)
+Counting(r, not) == {s \in Sessions \ not : r[s] > 0}
+
+(* A ban made after the unban counts, whatever the session did before. *)
+CountAgain(s) ==
+    /\ before' = before \ {s} /\ ignored' = ignored \ {s} /\ saved_ignored' = saved_ignored \ {s}
 
 (* `quiet` runs from the end of the last ban, so it includes the ban itself. *)
 MaxQuiet == MaxTtl + QuietPeriod
@@ -70,6 +83,9 @@ TypeOK ==
     /\ saved_count \in 0..MaxCount
     /\ saved_epoch \in 0..MaxTtl
     /\ saved_quiet \in 0..MaxQuiet
+    /\ before \subseteq Sessions
+    /\ ignored \subseteq Sessions
+    /\ saved_ignored \subseteq Sessions
 
 Init ==
     /\ count = 0
@@ -81,6 +97,7 @@ Init ==
     /\ saved_count = 0
     /\ saved_epoch = 0
     /\ saved_quiet = 0
+    /\ before = {} /\ ignored = {} /\ saved_ignored = {}
 
 -----------------------------------------------------------------------------
 (* Actions *)
@@ -102,8 +119,9 @@ Offend(s, kept) ==
        /\ quiet' = Max(quiet, ttl + QuietPeriod)
        /\ ban' = [ban EXCEPT ![s] = ttl]
        /\ recent' = nextRecent
-       /\ ip_ban' = IF Cardinality({x \in Sessions : nextRecent[x] > 0}) >= NatThreshold
+       /\ ip_ban' = IF Cardinality(Counting(nextRecent, ignored \ {s})) >= NatThreshold
                     THEN ttl ELSE 0
+    /\ CountAgain(s)
     /\ IF kept
        THEN saved_count' = count' /\ saved_epoch' = epoch' /\ saved_quiet' = quiet'
        ELSE UNCHANGED saved
@@ -123,6 +141,7 @@ Aggravate(s, kept) ==
        /\ ban' = [ban EXCEPT ![s] = Max(ban[s], Ttl(n))]
        /\ recent' = [recent EXCEPT ![s] = BaseTtl]
     /\ UNCHANGED ip_ban
+    /\ CountAgain(s)
     /\ IF kept
        THEN saved_count' = count' /\ saved_epoch' = epoch' /\ saved_quiet' = quiet'
        ELSE UNCHANGED saved
@@ -138,13 +157,23 @@ Tick ==
     /\ saved_epoch' = Dec(saved_epoch)
     /\ saved_quiet' = Dec(saved_quiet)
     /\ saved_count' = IF saved_quiet <= 1 THEN 0 ELSE saved_count
+    /\ before' = Counting(recent', Sessions \ before)
+    /\ ignored' = Counting(recent', Sessions \ ignored)
+    /\ saved_ignored' = Counting(recent', Sessions \ saved_ignored)
 
-(* Bans are rehydrated from the outbox, the history from `offense_history`. *)
+(*
+ * Bans are rehydrated from the outbox, the history from `offense_history`, unban times of
+ * prefixes from `cidr_unbans`. Then the address is banned again if enough of its sessions
+ * count, because the escalation itself may not have been saved.
+ *)
 Restart ==
     /\ count' = saved_count
     /\ epoch' = saved_epoch
     /\ quiet' = saved_quiet
-    /\ UNCHANGED <<ban, recent, ip_ban, saved>>
+    /\ ignored' = saved_ignored
+    /\ ip_ban' = IF ip_ban = 0 /\ Cardinality(Counting(recent, saved_ignored)) >= NatThreshold
+                 THEN BaseTtl ELSE ip_ban
+    /\ UNCHANGED <<ban, recent, saved, before, saved_ignored>>
 
 (* `haldir unban`, the admin endpoint and a federated peer unban are one transition. *)
 Unban ==
@@ -157,6 +186,24 @@ Unban ==
     /\ saved_count' = 0
     /\ saved_epoch' = 0
     /\ saved_quiet' = 0
+    /\ before' = {} /\ ignored' = {} /\ saved_ignored' = {}
+
+(*
+ * An unban of a prefix lifts the ban of the prefix and clears its history. Bans of single
+ * sessions inside it stay, and the operator is told, but they no longer count.
+ *)
+UnbanPrefix ==
+    /\ count' = 0
+    /\ epoch' = 0
+    /\ quiet' = 0
+    /\ ip_ban' = 0
+    /\ saved_count' = 0
+    /\ saved_epoch' = 0
+    /\ saved_quiet' = 0
+    /\ before' = Counting(recent, {})
+    /\ ignored' = Counting(recent, {})
+    /\ saved_ignored' = Counting(recent, {})
+    /\ UNCHANGED <<ban, recent>>
 
 Next ==
     \/ \E s \in Sessions, kept \in BOOLEAN : Offend(s, kept)
@@ -164,6 +211,7 @@ Next ==
     \/ Tick
     \/ Restart
     \/ Unban
+    \/ UnbanPrefix
 
 Spec == Init /\ [][Next]_vars
 
@@ -196,14 +244,15 @@ EscalationStep ==
 PropRepeatOffenderEscalates == [][EscalationStep]_vars
 
 (* Escalation changes how long, never how wide: an address ban still needs
- * NatThreshold sessions banned within one unescalated TTL. *)
+ * NatThreshold sessions banned within one unescalated TTL, all of them since the last
+ * unban of the address: an operator who lifts it does not get it back for old bans. *)
 ScopeStep ==
     (ip_ban = 0 /\ ip_ban' > 0)
-    => Cardinality({s \in Sessions : recent'[s] > 0}) >= NatThreshold
+    => Cardinality(Counting(recent', before')) >= NatThreshold
 PropScopeNeverWidens == [][ScopeStep]_vars
 
 (* After an unban nothing is left, in memory or for the next restart. *)
-UnbanStep == Unban => (ledger' = <<0, 0, 0>> /\ saved' = <<0, 0, 0>>)
+UnbanStep == (Unban \/ UnbanPrefix) => (ledger' = <<0, 0, 0>> /\ saved' = <<0, 0, 0>>)
 PropUnbanForgets == [][UnbanStep]_vars
 
 =============================================================================
