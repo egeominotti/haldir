@@ -2,7 +2,7 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
-## Whole-Codebase Bug Hunt (on `main` after `v0.3.7`, not released)
+## Whole-Codebase Bug Hunt (`v0.3.8`)
 
 - **Scope**: 186 confirmed findings from a review of every crate, the scripts and the deploy files, plus follow-ups found while fixing them. Each fix has a regression test and was reviewed by a second agent. User-visible changes and upgrade notes are in `CHANGELOG.md`.
 - **Containment changes were modelled first**: new `HaldirOutbox.tla` (delivery order) and `HaldirRelease.tla` (how a ban leaves the drivers), unbans in `HaldirSafety.tla`, the per-client share in `HaldirRouter.tla`. The Rust trace exporter has no unban step yet.

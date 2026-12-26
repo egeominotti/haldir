@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-26
+
 Corrects about 190 defects found by a review of the whole code base. **Haldir could be bypassed:** one byte outside ASCII hid a header value from every check, and with Traefik a visitor could replace the URL that Haldir judged.
 
 ### Upgrade notes
