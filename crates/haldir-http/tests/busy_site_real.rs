@@ -26,7 +26,7 @@ const PERMITS: usize = 32;
 /// It has as many workers as Haldir lets requests through. Like those of PHP-FPM, they work on for somebody who has gone.
 struct App { workers: Semaphore, chats_cut: AtomicUsize, connections: AtomicUsize }
 
-/// `/slow/<ms>` takes so long on one worker, `/events` sends one event and then nothing, `/half` the beginning of an
+/// `/slow/<ms>` takes so long on one worker, and `/wait/<ms>` without any. `/events` sends one event and then nothing, `/half` the beginning of an
 /// answer, all else answers at once.
 async fn serve(app: Arc<App>, mut sock: TcpStream) -> std::io::Result<()> {
     app.connections.fetch_add(1, Ordering::Relaxed);
@@ -43,6 +43,7 @@ async fn serve(app: Arc<App>, mut sock: TcpStream) -> std::io::Result<()> {
         let _worker = app.workers.acquire().await.expect("open");
         sleep(Duration::from_millis(ms)).await;
     }
+    if let Some(ms) = path.strip_prefix("/wait/").and_then(|ms| ms.parse().ok()) { sleep(Duration::from_millis(ms)).await; }
     if path == "/half" {
         sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{").await?;
         let _ = sock.read(&mut byte).await;
@@ -390,27 +391,129 @@ async fn the_app_hears_nothing_of_requests_that_are_given_up_at_once() {
 }
 
 /// Somebody asks for slow pages, and gives up after five milliseconds. The places were free again at once, but the app worked on
-/// each of these requests, and visitors waited behind thousands of them.
+/// each of these requests, and visitors waited behind thousands of them. Those that wished for a WebSocket were forgotten at first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn who_gives_up_while_the_app_works_does_not_bring_it_more_and_more() {
-    let site = site_with(|policy| policy.waf.enabled = false).await;
-    let attacked = Arc::clone(&site);
-    let attack = tokio::spawn(async move {
-        loop {
-            let all = futures_util::future::join_all((0..20).map(|_| attacked.get(1, "/slow/100")));
-            let _ = timeout(Duration::from_millis(5), all).await;
+    for kind in ["HTTP/2", "HTTP/1.1", "WebSocket"] {
+        let site = site_with(|policy| policy.waf.enabled = false).await;
+        let mut attack = JoinSet::new();
+        for _ in 0..20 {
+            let site = Arc::clone(&site);
+            attack.spawn(async move {
+                let wish = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+                let head = format!("GET /slow/100 HTTP/1.1\r\nHost: shop\r\nX-Forwarded-For: 10.0.0.1\r\n{}\r\n", if kind == "WebSocket" { wish } else { "" });
+                loop {
+                    if kind == "HTTP/2" {
+                        let _ = timeout(Duration::from_millis(5), site.get(1, "/slow/100")).await;
+                    } else if let Ok(mut sock) = TcpStream::connect(site.addr).await {
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                }
+            });
         }
-    });
-    let mut longest = Duration::ZERO;
-    for n in 0..20 {
-        sleep(Duration::from_millis(100)).await;
-        let began = Instant::now();
-        assert_eq!(site.get(100 + n, "/slow/100").await, StatusCode::OK);
-        longest = longest.max(began.elapsed());
+        let mut longest = Duration::ZERO;
+        for n in 0..20 {
+            sleep(Duration::from_millis(100)).await;
+            let began = Instant::now();
+            assert_eq!(site.get(100 + n, "/slow/100").await, StatusCode::OK, "{kind}");
+            longest = longest.max(began.elapsed());
+        }
+        attack.shutdown().await;
+        let connections = site.app.connections.load(Ordering::Relaxed);
+        println!("{kind}: visitors waited for up to {longest:.1?}, and the app had {connections} connections");
+        // The share of one address is a fourth of the places.
+        assert!(longest < Duration::from_secs(1) && connections < 1_000, "{kind}: {longest:?}, {connections} connections");
     }
-    attack.abort();
-    let connections = site.app.connections.load(Ordering::Relaxed);
-    println!("visitors waited for up to {longest:.1?}, and the app had {connections} connections");
-    // The share of one address is a fourth of the places.
-    assert!(longest < Duration::from_secs(1) && connections < 1_000, "{longest:?}, {connections} connections");
+}
+
+/// Four addresses can have all places. They ask for something slow and give up, or keep it. While the app went on with what they
+/// had given up, nobody else could have those places: of 150 visitors 75 were served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_gives_up_slow_pages_does_not_keep_their_places() {
+    for (waf, gives_up) in [(true, true), (false, true), (true, false)] {
+        let site = site_with(|policy| { policy.http.inline_proxy_permits = 64; policy.waf.enabled = waf; }).await;
+        let mut attack = JoinSet::new();
+        for n in 0..4 {
+            let site = Arc::clone(&site);
+            attack.spawn(async move {
+                loop {
+                    let next = Instant::now() + Duration::from_millis(5_050);
+                    let all = futures_util::future::join_all((0..16).map(|_| site.get(n, "/wait/30000")));
+                    let _ = timeout(Duration::from_millis(if gives_up { 100 } else { 60_000 }), all).await;
+                    tokio::time::sleep_until(next).await;
+                }
+            });
+        }
+        sleep(Duration::from_millis(1_500)).await;
+        let served = successful(10, 10, |n| { let site = Arc::clone(&site); async move { site.get(100 + n, "/").await == StatusCode::OK } }).await;
+        assert!(served >= 98, "waf {waf}, they give up {gives_up}: {served} of 100 visitors");
+    }
+}
+
+/// Nobody attacks. Each page of a small site asks for news, whose answer comes late, and its visitor leaves for the next one.
+/// The places of all those questions stayed taken for five seconds, and pages lost a sixth of their parts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_goes_from_page_to_page_loses_nothing_although_each_asks_for_news() {
+    for (visitors, one_address, stays) in [(40, false, 5_000), (30, false, 3_000), (8, true, 3_000)] {
+        let site = site_with(|policy| { policy.http.inline_proxy_permits = 64; policy.waf.enabled = false; }).await;
+        let mut all = JoinSet::new();
+        for n in 0..visitors {
+            let site = Arc::clone(&site);
+            all.spawn(async move {
+                sleep(Duration::from_millis(stays * n as u64 / visitors as u64)).await;
+                let (mut lost, mut longest, who) = (0, Duration::ZERO, if one_address { 1 } else { n });
+                let until = Instant::now() + Duration::from_secs(15);
+                while Instant::now() < until {
+                    let (began, leaves) = (Instant::now(), Instant::now() + Duration::from_millis(stays));
+                    // They are asked for again as soon as there are some.
+                    let news = async { loop { site.get(who, "/wait/25000").await; sleep(Duration::from_millis(200)).await; } };
+                    let page = async {
+                        let first = site.get(who, "/").await;
+                        let parts = futures_util::future::join_all((0..5).map(|_| site.get(who, "/wait/50"))).await;
+                        let refused = parts.iter().chain([&first]).filter(|status| **status != StatusCode::OK).count();
+                        let took = began.elapsed();
+                        tokio::time::sleep_until(leaves).await;
+                        (refused, took)
+                    };
+                    let (refused, took) = tokio::select! { got = page => got, () = news => unreachable!("they never end") };
+                    (lost, longest) = (lost + refused, longest.max(took));
+                }
+                (lost, longest)
+            });
+        }
+        let all = all.join_all().await;
+        let (lost, longest) = (all.iter().map(|one| one.0).sum::<usize>(), all.iter().map(|one| one.1).max().expect("one"));
+        println!("{visitors} visitors, one address {one_address}: {lost} parts lost, longest page {longest:.1?}");
+        assert!(lost == 0 && longest < Duration::from_secs(1), "{visitors} visitors, one address {one_address}: {lost} parts lost, longest page {longest:.1?}");
+    }
+}
+
+/// Each of some addresses keeps many requests open for something slow, and gives each up a little after it was sent.
+/// Visitors come. Says how many requests the app got in ten seconds, and how many visitors were served.
+async fn slow_things_given_up(addresses: usize, each: usize, gives_up_ms: u64, permits: usize, (theirs, ours): (&'static str, &'static str)) -> (usize, usize) {
+    let site = site_with(|policy| { policy.http.inline_proxy_permits = permits; policy.waf.enabled = false; }).await;
+    let mut attack = JoinSet::new();
+    for n in 0..addresses * each {
+        let site = Arc::clone(&site);
+        attack.spawn(async move {
+            sleep(Duration::from_millis(n as u64 % 100)).await;
+            loop { let _ = timeout(Duration::from_millis(gives_up_ms), site.get(n % addresses, theirs)).await; }
+        });
+    }
+    sleep(Duration::from_millis(1_500)).await;
+    let before = site.app.connections.load(Ordering::Relaxed);
+    let shared = Arc::clone(&site);
+    let served = successful(10, 10, move |n| { let site = Arc::clone(&shared); async move { site.get(100 + n, ours).await == StatusCode::OK } }).await;
+    let app = site.app.connections.load(Ordering::Relaxed) - before;
+    println!("{addresses} addresses x {each}, {theirs} given up after {gives_up_ms} ms, {permits} permits: the app got {app} requests in 10 s, {served} of 100 visitors have {ours}");
+    (app, served)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_few_addresses_bring_the_app_no_more_than_the_permits_each_second() {
+    // The app has a worker for each permit, and could serve 1,067 of these in that time.
+    let (_, served) = slow_things_given_up(8, 40, 150, PERMITS, ("/slow/300", "/slow/100")).await;
+    let (app, _) = slow_things_given_up(16, 40, 150, PERMITS, ("/wait/30000", "/")).await;
+    assert!(served >= 90 && app < 2 * 10 * PERMITS, "{served} visitors, {app} requests");
 }

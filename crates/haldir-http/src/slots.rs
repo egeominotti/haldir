@@ -6,6 +6,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
+use crate::ending::Ending;
+use crate::given_up::GivenUp;
 use crate::places::{Places, Table};
 use crate::queue::Request;
 
@@ -47,14 +49,26 @@ pub(crate) struct Slot {
     client: IpAddr,
     /// Its answer is meant to stay open, and does not count as being busy.
     open: bool,
+    /// See [`crate::given_up`].
+    given_up: Option<u64>,
 }
 
 impl Slot {
-    fn new(places: Places, client: IpAddr) -> Self { Self { places, client, open: false } }
+    pub(crate) fn new(places: Places, client: IpAddr) -> Self { Self { places, client, open: false, given_up: None } }
 
     /// An event stream or a tunnel. Else a visitor with one of these would pass for somebody who never makes a pause.
     pub(crate) fn stays_open(&mut self) {
         if !std::mem::replace(&mut self.open, true) { self.places.lock().visits.ends(self.client); }
+    }
+
+    /// Its client has given up, but the app still works on the request. Says when the slot is needed for somebody else.
+    pub(crate) fn give_up(&mut self) -> Ending {
+        let mut table = self.places.lock();
+        let gone = GivenUp::new(table.next_id(), self.client);
+        self.given_up = Some(gone.id);
+        let needed = gone.needed.clone();
+        table.slots.given_up.push(gone);
+        needed
     }
 }
 
@@ -62,6 +76,8 @@ impl Drop for Slot {
     fn drop(&mut self) {
         let next = {
             let mut table = self.places.lock();
+            // Somebody else has it already.
+            if self.given_up.is_some_and(|id| !table.slots.forget(id)) { return; }
             table.slots.give_back(self.client);
             if !self.open { table.visits.has_got(self.client); }
             table.next_in_line()
@@ -96,6 +112,8 @@ pub(crate) struct Slots {
     handed: usize,
     newcomer: Option<Instant>,
     per_visit: PerVisit,
+    /// Whose clients have given up.
+    pub(crate) given_up: Vec<GivenUp>,
 }
 
 impl Slots {
@@ -131,7 +149,9 @@ impl Slots {
         *self.of.entry(client).or_insert(0) += 1;
     }
 
-    fn give_back(&mut self, client: IpAddr) {
+    pub(crate) fn none_free(&self) -> bool { self.free == 0 }
+
+    pub(crate) fn give_back(&mut self, client: IpAddr) {
         self.free += 1;
         let Some(has) = self.of.get_mut(&client) else { return };
         *has = has.saturating_sub(1);
@@ -171,10 +191,18 @@ impl Table {
     }
 
     /// Takes whoever is next out of the queues, and a slot for it.
-    fn next_in_line(&mut self) -> Option<(IpAddr, Request)> {
+    pub(crate) fn next_in_line(&mut self) -> Option<(IpAddr, Request)> {
         if self.queues.is_empty() || self.slots.free == 0 { return None; }
         let next = self.next_promised().or_else(|| self.first_in_line())?;
         self.take_slot(next.0);
+        Some(next)
+    }
+
+    /// The first request of this client, and a slot for it. If it has none any more, whoever is next.
+    pub(crate) fn first_of_client(&mut self, client: IpAddr) -> Option<(IpAddr, Request)> {
+        let first = self.queues.get(&client).and_then(|queue| queue.keys().next().copied());
+        let Some(next) = first.and_then(|id| self.leave_for_slot(client, id)) else { return self.next_in_line() };
+        self.take_slot(client);
         Some(next)
     }
 

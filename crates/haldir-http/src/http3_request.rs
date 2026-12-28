@@ -93,7 +93,10 @@ impl Http3Conn {
         // All of it has arrived in most cases.
         let first = match (&mut head).now_or_never() {
             Some(first) => Some(first),
-            None => tokio::select! { first = head => Some(first), () = too_long.notified() => None, () = sleep(self.header_read_timeout) => None },
+            None => {
+                let _wants = self.receive.wants();
+                tokio::select! { first = head => Some(first), () = too_long.notified() => None, () = sleep(self.header_read_timeout) => None }
+            }
         };
         let Some(first) = first else {
             // Nothing was done with it, and the client may send it again. An ordinary end would be an error of the connection.
@@ -196,16 +199,23 @@ fn spawn_h3_body_stream(
         let mut wanted = match first { Some(bytes) => body_tx.send(Ok(bytes)).await.is_ok(), None => true };
         while wanted {
             // Without this, a client that never ends its requests would keep each of them after the answer.
+            let wants = window.wants();
             let part = tokio::select! { biased; part = recv_stream.recv_data() => part, () = body_tx.closed() => break };
             match part {
                 Ok(Some(mut chunk)) => {
+                    wants.got_some();
                     let bytes = chunk.copy_to_bytes(chunk.remaining());
                     line.moved(bytes.len());
                     arrived += bytes.len();
                     if arrived >= AN_UPLOAD { window.upload(); }
                     wanted = body_tx.send(Ok(bytes)).await.is_ok();
                 }
-                Ok(None) => return,
+                Ok(None) => {
+                    drop(body_tx);
+                    // Or the client hears that nobody wants its trailers, or the end of the stream if that comes later.
+                    let _ = timeout(LINGER_PAUSE, recv_stream.recv_trailers()).await;
+                    return;
+                }
                 Err(err) => { let _ = body_tx.send(Err(std::io::Error::other(err.to_string()))).await; return; }
             }
         }

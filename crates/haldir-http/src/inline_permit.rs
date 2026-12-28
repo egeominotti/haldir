@@ -97,6 +97,7 @@ impl InlineBulkhead {
         let deadline = Instant::now() + LONGEST_PATIENCE;
         while Instant::now() < deadline {
             tokio::select! { slot = waiting.slot() => return slot, () = sleep(PATIENCE) => {} }
+            self.places.take_back(client, share);
             for _ in 0..waiting.make_way(&Rules::with_crowd(self.client_share)) { counted(true); }
         }
         self.count_share(client, share)

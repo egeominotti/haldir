@@ -59,6 +59,8 @@ impl Places {
         }
         let (id, (ours, slot)) = (table.next_id(), oneshot::channel());
         table.wait(client, id, Request::new(turn, share, size, is_first, ours));
+        drop(table);
+        self.take_back(client, share);
         Some(Come::Waits(Waiting { places: self.clone(), client, id, slot }))
     }
 }

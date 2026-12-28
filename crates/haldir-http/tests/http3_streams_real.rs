@@ -58,6 +58,8 @@ async fn server_process() {
     let limit = std::env::var("HALDIR_TEST_SITE_LIMIT").ok().and_then(|mb| mb.parse::<u64>().ok()).map(|mb| mb << 20);
     let events = Arc::new(AtomicUsize::new(0));
     let (opened, asked) = (Arc::clone(&events), Arc::clone(&events));
+    let slow = Arc::new(AtomicUsize::new(0));
+    let slow_asked = Arc::clone(&slow);
     let app = Router::new()
         .route("/", get(|| async { "ok" }))
         .route("/open", get(move || async move { asked.load(Ordering::Relaxed).to_string() }))
@@ -69,6 +71,8 @@ async fn server_process() {
                 .chain(futures_util::stream::once(async move { let _open = open; std::future::pending::<()>().await; Ok(Bytes::new()) }));
             ([("content-type", "text/event-stream")], Body::from_stream(events))
         }))
+        .route("/slow", get(move || async move { slow.fetch_add(1, Ordering::Relaxed); sleep(Duration::from_millis(100)).await; "slow" }))
+        .route("/slow-pages", get(move || async move { slow_asked.load(Ordering::Relaxed).to_string() }))
         .route("/never-reads", post(|req: Request| async move { let _req = req; sleep(Duration::from_secs(40)).await; "late" }))
         .route("/upload", post(|req: Request| async move {
             let (mut all, mut body) = (0, req.into_body().into_data_stream());
@@ -90,6 +94,8 @@ async fn server_process() {
     policy.http.upstream_url = Some(format!("http://{upstream}"));
     (policy.http.tls_cert_path, policy.http.tls_key_path) = (Some(cert), Some(key));
     policy.http.enable_http3 = true;
+    // Those of 127.0.3.x are not known here.
+    if std::env::var_os("HALDIR_TEST_SITE_STRANGERS").is_some() { (policy.trusted_proxies, policy.allowlist_cidrs) = (Vec::new(), Vec::new()); }
     policy.http.http3_listen_addr = Some("127.0.0.1:0".to_owned());
     let cfg = HttpServerConfig::new(policy).with_memory_limit(limit);
     let deps = HttpDeps {
@@ -112,11 +118,14 @@ struct Site { addr: SocketAddr, tls: rustls::ClientConfig, child: Child, _dir: t
 impl Drop for Site { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
 
 impl Site {
-    fn start(limit_mb: Option<u64>) -> Self {
+    fn start(limit_mb: Option<u64>) -> Self { Self::start_with(limit_mb, false) }
+
+    fn start_with(limit_mb: Option<u64>, strangers: bool) -> Self {
         let dir = tempfile::TempDir::new().expect("dir");
         let mut command = Command::new(std::env::current_exe().expect("exe"));
         command.args(["--exact", "server_process", "--ignored", "--nocapture"]).env("HALDIR_TEST_SITE_DIR", dir.path()).stdin(Stdio::piped()).stdout(Stdio::piped());
         if let Some(limit) = limit_mb { command.env("HALDIR_TEST_SITE_LIMIT", limit.to_string()); }
+        if strangers { command.env("HALDIR_TEST_SITE_STRANGERS", "1"); }
         let mut child = command.spawn().expect("server");
         let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
         let addr = lines.by_ref().find_map(|line| line.expect("line").strip_prefix("ADDR ").map(|addr| addr.parse().expect("addr"))).expect("address");
@@ -589,12 +598,12 @@ async fn one_upload(conn: quinn::Connection, size: usize) -> Result<(), String> 
     if got.contains(&size.to_string()) { Ok(()) } else { Err(got) }
 }
 
-/// Four uploads are on their way, a small request and a large upload wait. The visitor gives up the one that waits.
+/// Four uploads are on their way, a small request and one or two large uploads wait. The visitor may give up those that wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_large_upload_that_waits_leaves_room_for_the_others() {
     let _alone = ONE_AT_A_TIME.lock().await;
     let mut wrong = Vec::new();
-    for (warm, gives_up) in [(false, true), (true, true), (true, false)] {
+    for (warm, larges, gives_up) in [(false, 1, true), (false, 1, false), (true, 1, true), (true, 1, false), (true, 2, false)] {
         let site = Site::start(Some(128));
         let tab = tab(&site, "127.0.0.1", site.addr).await;
         if warm { one_upload(tab.conn.clone(), 200_000).await.expect("alone"); }
@@ -612,11 +621,14 @@ async fn a_large_upload_that_waits_leaves_room_for_the_others() {
         open.push(recv);
         sleep(Duration::from_millis(100)).await;
         // It sends what it may.
-        let (mut large, _answer) = tab.conn.open_bi().await.expect("stream");
-        large.write_all(&head_of(20, "/upload")).await.expect("head");
-        let mut sent = 0;
-        while timeout(Duration::from_millis(500), large.write_all(&data(KIB, KIB))).await.is_ok() { sent += 1; }
-        if gives_up { large.reset(0x10c_u32.into()).expect("reset"); }
+        let (mut sent, mut waiting) = (0, Vec::new());
+        for _ in 0..larges {
+            let (mut large, answer) = tab.conn.open_bi().await.expect("stream");
+            large.write_all(&head_of(20, "/upload")).await.expect("head");
+            while let Ok(Ok(())) = timeout(Duration::from_millis(500), large.write_all(&data(KIB, KIB))).await { sent += 1; }
+            if gives_up { large.reset(0x10c_u32.into()).expect("reset"); }
+            waiting.push((large, answer));
+        }
         sleep(Duration::from_millis(500)).await;
         let began = Instant::now();
         let mut all = tokio::task::JoinSet::new();
@@ -628,8 +640,9 @@ async fn a_large_upload_that_waits_leaves_room_for_the_others() {
         }
         let outcomes = all.join_all().await;
         let good = outcomes.iter().filter(|(good, _)| *good).count();
-        println!("given up {gives_up}, warm {warm}: the one that waits sent {sent} KiB, and {good} of 4 others were done after {:.1?}: {:?}", began.elapsed(), outcomes.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>());
-        if good < 4 { wrong.push((warm, gives_up, good)); }
+        println!("given up {gives_up}, warm {warm}: {larges} that wait sent {sent} KiB, and {good} of 4 others were done after {:.1?}: {:?}", began.elapsed(), outcomes.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>());
+        // They stood still for 7.5 s, until one that waits was refused.
+        if good < 4 || began.elapsed() > Duration::from_secs(4) { wrong.push((warm, larges, gives_up, good)); }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
 }
@@ -708,12 +721,13 @@ async fn one_way_streams_in_very_small_parts_take_little_memory() {
     assert!(held.iter().all(|most| *most < 60), "{held:?} MiB");
 }
 
-/// Four large files and a small request are on their way, and then a fifth file, which has to wait.
+/// Four large files and a small request are on their way, and then more files, which have to wait. Two of these had the whole
+/// window of the connection, and none of the four arrived.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn four_uploads_go_on_while_a_fifth_waits() {
+async fn four_uploads_go_on_while_others_wait() {
     let _alone = ONE_AT_A_TIME.lock().await;
     let mut wrong = Vec::new();
-    for warm in [true, false] {
+    for (warm, wait) in [(true, 1), (true, 2), (true, 4), (false, 1), (false, 2)] {
         let site = Site::start(Some(128));
         let line = far_line(site.addr, Duration::from_millis(20)).await;
         let tab = tab(&site, "127.0.0.1", line).await;
@@ -727,14 +741,83 @@ async fn four_uploads_go_on_while_a_fifth_waits() {
         send.write_all(&head_of(17, "/")).await.expect("small");
         send.finish().expect("end");
         others.spawn(async move { answer(recv).await; });
-        let conn = tab.conn.clone();
-        others.spawn(async move { let _ = one_upload(conn, 3_000_000).await; });
+        for _ in 0..wait { let conn = tab.conn.clone(); others.spawn(async move { let _ = one_upload(conn, 3_000_000).await; }); }
         let began = Instant::now();
         let good = four.join_all().await.into_iter().filter(|done| matches!(done, Ok(Ok(())))).count();
-        println!("four uploads, warm {warm}: {good} done after {:.1?}", began.elapsed());
-        if good < 4 { wrong.push((warm, good)); }
+        println!("four uploads, warm {warm}, {wait} wait: {good} done after {:.1?}", began.elapsed());
+        if good < 4 { wrong.push((warm, wait, good)); }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// Others have more than half of the room, and a visitor sends many photos at once. Those that Haldir has no room for are refused
+/// so that they can be sent again. Of 20, only 11 arrived, and the others were cut after half a minute.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn many_photos_at_once_all_arrive_on_a_full_site() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let site = Site::start(Some(128));
+    let line = far_line(site.addr, Duration::from_millis(20)).await;
+    let mut all_hogs = Vec::new();
+    for n in 1..=3 { all_hogs.push(hogs(&site, &format!("127.0.2.{n}")).await); }
+    let tab = tab(&site, "127.0.0.1", line).await;
+    let mut all = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        let conn = tab.conn.clone();
+        all.spawn(async move {
+            let mut again = 0;
+            loop {
+                match one_upload(conn.clone(), 3_000_000).await {
+                    // `H3_REQUEST_REJECTED`: nothing was done with it. Or this visitor has all the places that one may have.
+                    Err(err) if (err.contains("error 267") || err.contains("busy")) && again < 60 => { again += 1; sleep(Duration::from_millis(500)).await; }
+                    done => return (again, done),
+                }
+            }
+        });
+    }
+    let began = Instant::now();
+    let done = timeout(Duration::from_secs(60), all.join_all()).await.expect("in time");
+    println!("20 photos took {:.1?}, sent again {} times", began.elapsed(), done.iter().map(|(again, _)| again).sum::<usize>());
+    assert!(done.iter().all(|(_, done)| done.is_ok()), "{done:?}");
+}
+
+/// Somebody asks for slow pages, and gives each up after five milliseconds. The app works on all that it hears of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn who_gives_up_slow_pages_does_not_bring_the_app_more_and_more() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let site = Site::start(Some(128));
+    let (stranger, visitor) = (Arc::new(tab(&site, "127.0.0.2", site.addr).await), tab(&site, "127.0.0.1", site.addr).await);
+    let given_up = Arc::new(AtomicUsize::new(0));
+    let mut attack = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        let (stranger, given_up) = (Arc::clone(&stranger), Arc::clone(&given_up));
+        attack.spawn(async move {
+            while let Ok((mut send, mut recv)) = stranger.conn.open_bi().await {
+                let _ = send.write_all(&head_of(17, "/slow")).await;
+                let _ = send.finish();
+                sleep(Duration::from_millis(5)).await;
+                let _ = recv.stop(0x10c_u32.into());
+                given_up.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    }
+    let page = async |path: &str| {
+        let (mut send, recv) = visitor.conn.open_bi().await.expect("stream");
+        send.write_all(&head_of(17, path)).await.expect("head");
+        send.finish().expect("end");
+        timeout(Duration::from_secs(5), answer(recv)).await.expect("in time")
+    };
+    let mut longest = Duration::ZERO;
+    for _ in 0..20 {
+        sleep(Duration::from_millis(100)).await;
+        let began = Instant::now();
+        assert!(page("/slow").await.contains("slow"));
+        longest = longest.max(began.elapsed());
+    }
+    attack.shutdown().await;
+    let (given_up, heard) = (given_up.load(Ordering::Relaxed), page("/slow-pages").await);
+    println!("{given_up} pages given up, the visitor waited for up to {longest:.1?}, and the app heard of {heard}");
+    let heard: usize = heard.chars().rev().take_while(char::is_ascii_digit).collect::<Vec<_>>().into_iter().rev().collect::<String>().parse().expect("number");
+    assert!(given_up > 3_000 && heard < given_up / 3 && longest < Duration::from_secs(1), "{given_up}, {heard}, {longest:?}");
 }
 
 /// A request for `/` with a cookie of 1,000 bytes.
@@ -801,4 +884,31 @@ async fn small_uploads_go_on_while_pictures_wait() {
         if good < 4 { wrong.push((uploaders, good)); }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// Each connection costs 340 KiB if all its requests stay open. TCP has its own, and with every kind of attack over both, 256 MB
+/// were full to the last. Browsers go on over TCP if HTTP/3 refuses them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_memory_limit_bounds_the_connections_too() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let site = Site::start_with(Some(256), true);
+    let mut open = Vec::new();
+    for n in 0..200 {
+        // The first address tries it 40 times.
+        let mut endpoint = quinn::Endpoint::client(format!("127.0.3.{}:0", if n < 40 { 1 } else { n / 4 }).parse().expect("addr")).expect("endpoint");
+        endpoint.set_default_client_config(site.client(|_| {}));
+        match endpoint.connect(site.addr, "127.0.0.1").expect("connect").await {
+            Ok(conn) => open.push((endpoint, conn)),
+            Err(quinn::ConnectionError::ConnectionClosed(_)) => {}
+            Err(err) => panic!("connection {n}: {err}"),
+        }
+        if n == 39 { assert_eq!(open.len(), 12, "one address may have an eighth"); }
+    }
+    assert_eq!(open.len(), 102);
+    // One that ends makes room for another.
+    let (endpoint, conn) = open.swap_remove(0);
+    conn.close(0u32.into(), b"");
+    endpoint.wait_idle().await;
+    let (_endpoint, conn) = site.connect("127.0.4.1", site.addr, site.client(|_| {})).await;
+    assert_eq!(visit(&http3(conn).await, "/", 0).await.as_deref(), Ok("ok"));
 }

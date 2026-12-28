@@ -12,7 +12,7 @@ use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::TlsAcceptor;
 
-use crate::buffers::{LARGEST_WINDOW, LEAST_WINDOW};
+use crate::buffers::{LEAST_WINDOW, STREAM_WINDOW};
 use crate::peer_tls_verify::RevokingClientCertVerifier;
 use crate::state::HttpError;
 
@@ -56,8 +56,7 @@ pub(crate) fn load_quic_server_config(
     transport.max_concurrent_uni_streams(8_u32.into());
     // For the many: `handle_quic_connection` gives more to the first few, and to those whose line can
     // take it. The defaults are 10 MiB to send and, over all streams, 125 MiB to receive.
-    // One upload may not fill the largest receive window of its connection, so that others can go on.
-    transport.receive_window(LEAST_WINDOW.into()).stream_receive_window((LARGEST_WINDOW / 4 * 3).into()).send_window(LEAST_WINDOW.into());
+    transport.receive_window(LEAST_WINDOW.into()).stream_receive_window(STREAM_WINDOW.into()).send_window(LEAST_WINDOW.into());
     // Nobody here reads any, and those of each connection may take more than 1 MiB.
     transport.datagram_receive_buffer_size(None);
     if let Ok(idle) = Duration::from_secs(QUIC_IDLE_TIMEOUT_SECS).try_into() {

@@ -1,3 +1,4 @@
+use std::convert::Infallible;
 use std::fmt::Display;
 use std::time::Duration;
 
@@ -125,9 +126,12 @@ pub(crate) async fn handle_websocket_upgrade(
     };
     *up_req.headers_mut() = out_headers;
 
-    let mut up_resp = match send_upstream_ws_handshake(&state.upstream, &url, up_req).await {
-        Ok(resp) => resp,
-        Err(status) => return (status, "upstream websocket handshake failed").into_response(),
+    let app = state.upstream.clone();
+    let handshake = async move { Ok::<_, Infallible>(send_upstream_ws_handshake(&app, &url, up_req).await) };
+    let mut up_resp = match permit.at_the_app(handshake).await {
+        Ok(Ok(Ok(resp))) => resp,
+        Ok(Ok(Err(status))) => return (status, "upstream websocket handshake failed").into_response(),
+        Err(busy) => return busy,
     };
 
     if up_resp.status() != StatusCode::SWITCHING_PROTOCOLS {

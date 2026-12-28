@@ -90,6 +90,11 @@ sqlite_path = "{d}/data/haldir.db"
                 with socket.create_connection(("127.0.0.1", 13306), timeout=4.0) as s:
                     s.settimeout(4.0)
                     greeting = s.recv(1024)
+                    # The length of the packet and the packet can come one after the other.
+                    while len(greeting) < 4 or len(greeting) < 4 + int.from_bytes(greeting[:3], "little"):
+                        more = s.recv(1024)
+                        assert more, f"MySQL greeting cut: {greeting!r}"
+                        greeting += more
                     assert len(greeting) > 20 and greeting[4] == 10, f"bad MySQL v10 greeting: {greeting[:20]!r}"
                     # Minimal MySQL 4.1 Client Handshake Response (flags + max_pkt + charset + 23 reserved + user\0 + auth_len\0)
                     payload = struct.pack("<IIB", 0x0000A205, 16777216, 45) + (b"\x00" * 23) + b"root\x00\x00"

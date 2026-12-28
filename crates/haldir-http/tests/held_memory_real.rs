@@ -273,17 +273,25 @@ async fn closed_connections_leave_nothing_behind() {
 async fn uploads_that_stop_after_a_fast_start_hold_little() {
     let _alone = ONE_AT_A_TIME.lock().await;
     let site = site(1024).await;
-    let sent = Arc::new(AtomicUsize::new(0));
-    for n in 0..100 {
-        let mut stream = TcpStream::connect(site.addr).await.expect("connect");
-        stream.write_all(post("/stops", n, 1 << 30).as_bytes()).await.expect("send");
-        for _ in 0..19 * 16 { stream.write_all(&[b'x'; 64 * KIB]).await.expect("upload"); }
-        SockRef::from(&stream).set_send_buffer_size(4 * KIB).expect("shrink");
+    let (sent, addr) = (Arc::new(AtomicUsize::new(0)), site.addr);
+    // One after the other took a minute on a busy machine. Then the first ones were ended, and what they sent was thrown away.
+    let mut fast = tokio::task::JoinSet::new();
+    for first in 0..10 {
         let sent = Arc::clone(&sent);
-        tokio::spawn(async move {
-            while let Ok(n) = stream.write(&[b'x'; 16 * KIB]).await { sent.fetch_add(n, Ordering::Relaxed); }
+        fast.spawn(async move {
+            for n in (first..100).step_by(10) {
+                let mut stream = TcpStream::connect(addr).await.expect("connect");
+                stream.write_all(post("/stops", n, 1 << 30).as_bytes()).await.expect("send");
+                for _ in 0..19 * 16 { stream.write_all(&[b'x'; 64 * KIB]).await.expect("upload"); }
+                SockRef::from(&stream).set_send_buffer_size(4 * KIB).expect("shrink");
+                let sent = Arc::clone(&sent);
+                tokio::spawn(async move {
+                    while let Ok(n) = stream.write(&[b'x'; 16 * KIB]).await { sent.fetch_add(n, Ordering::Relaxed); }
+                });
+            }
         });
     }
+    while let Some(done) = fast.join_next().await { done.expect("upload"); }
     let held = settled(&sent).await.saturating_sub(100 * MIB) / MIB;
     assert!(held < 60, "100 stopped uploads hold {held} MiB");
 }

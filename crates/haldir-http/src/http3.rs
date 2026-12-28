@@ -11,6 +11,7 @@ use tokio::task::JoinSet;
 use tracing::debug;
 
 use crate::begin::Begin;
+use crate::buffers::http3_connections_within;
 use crate::conn::AcceptOptions;
 use crate::context::is_trusted_peer;
 use crate::http_guards::PerIpConnLimiter;
@@ -32,6 +33,8 @@ pub(crate) struct BoundHttp3 {
     pub(crate) socket: StdUdpSocket,
     pub(crate) server_config: quinn::ServerConfig,
     pub(crate) local_addr: SocketAddr,
+    /// Beside those over TCP.
+    max_connections: usize,
 }
 
 pub(crate) fn attach_alt_svc(router: Router, h3_port: u16) -> Router {
@@ -55,6 +58,7 @@ pub(crate) fn attach_alt_svc(router: Router, h3_port: u16) -> Router {
 pub(crate) fn bind_http3(
     addr: &str,
     server_config: quinn::ServerConfig,
+    memory_limit: Option<u64>,
 ) -> Result<BoundHttp3, HttpError> {
     let socket = StdUdpSocket::bind(addr).map_err(|source| HttpError::Bind {
         addr: addr.to_owned(),
@@ -66,6 +70,7 @@ pub(crate) fn bind_http3(
         socket,
         server_config,
         local_addr,
+        max_connections: http3_connections_within(memory_limit),
     })
 }
 
@@ -87,7 +92,10 @@ pub(crate) async fn serve_http3(
     )?;
     state.http3_endpoint.store(Arc::new(Some(endpoint.clone())));
 
-    let conn_permits = Arc::new(Semaphore::new(opts.max_connections.max(1)));
+    let max_connections = opts.max_connections.min(bound.max_connections).max(1);
+    // There may be so few that two addresses could take them all.
+    let max_per_ip = opts.max_connections_per_ip.map(|limit| limit.min((max_connections / 8).max(4)));
+    let conn_permits = Arc::new(Semaphore::new(max_connections));
     let per_ip_limiter = Arc::new(PerIpConnLimiter::new());
     let (mut conns, send_room, begin) = (JoinSet::new(), state.send_room.clone(), state.begin.clone());
 
@@ -114,7 +122,7 @@ pub(crate) async fn serve_http3(
                         incoming.refuse();
                         continue;
                     }
-                    let per_ip_guard = if !bypass && let Some(limit) = opts.max_connections_per_ip {
+                    let per_ip_guard = if !bypass && let Some(limit) = max_per_ip {
                         let Some(g) = per_ip_limiter.try_acquire(tcp_peer, limit) else {
                             metrics::counter!("haldir_http_connections_shed_per_ip_total").increment(1);
                             incoming.refuse();

@@ -1,13 +1,14 @@
 //! The send window of an HTTP/3 connection. What is on its way there is in the memory of the service itself.
 
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use crate::buffers::{LARGE_WINDOW, LARGEST_WINDOW, LEAST_WINDOW};
+use crate::buffers::{LARGE_WINDOW, LARGEST_WINDOW, LEAST_WINDOW, STREAM_WINDOW};
 use crate::room::{Room, Share};
 use crate::sending::{QUIET, STEP, SendRoom};
 
@@ -16,6 +17,13 @@ const START: usize = 64 * 1024;
 const STEPS: usize = 15;
 /// How often it is looked whether something was sent.
 const LOOK: Duration = Duration::from_millis(250);
+/// With less than this left of the receive window, those requests that Haldir has begun with may not get the rest of what
+/// they send.
+pub(crate) const LITTLE: u32 = 16 * 1024;
+
+/// `quinn` tells the client that it may send more only once that is an eighth of the window. With less than that left beside
+/// what nobody reads, nothing arrived any more, although there was some of the window left.
+fn leaves_enough(window: u32, unread: u32) -> bool { window.saturating_sub(unread) >= LITTLE.max(window / 4) }
 
 /// It grows with what the line turns out to carry, so a client that takes nothing never gets more.
 pub(crate) struct QuicSendWindow { quic: quinn::Connection, room: SendRoom, steps: Mutex<usize>, has_more: Notify }
@@ -67,14 +75,31 @@ impl Drop for QuicSendWindow {
 
 /// The receive window of an HTTP/3 connection, which is for all of its streams together. It is small until somebody uploads
 /// something. If one upload could fill it, nothing else would arrive as long as the app does not read that.
-pub(crate) struct QuicReceiveWindow { quic: quinn::Connection, room: Room, client: IpAddr, now: Mutex<Receive> }
+pub(crate) struct QuicReceiveWindow {
+    quic: quinn::Connection,
+    room: Room,
+    client: IpAddr,
+    now: Mutex<Receive>,
+    /// How many of the requests that Haldir has begun with want more from the client, and how often they got some.
+    wanting: AtomicUsize,
+    came: AtomicU64,
+}
 
-struct Receive { size: u32, more: Option<Share>, held: u32, told: u32 }
+struct Receive { size: u32, more: Option<Share>, for_unread: Vec<Share>, held: u32, told: u32 }
 
 impl QuicReceiveWindow {
     pub(crate) fn new(quic: quinn::Connection, room: Room, client: IpAddr) -> Self {
-        Self { quic, room, client, now: Mutex::new(Receive { size: LEAST_WINDOW, more: None, held: 0, told: LEAST_WINDOW }) }
+        Self { quic, room, client, now: Mutex::new(Receive { size: LEAST_WINDOW, more: None, for_unread: Vec::new(), held: 0, told: LEAST_WINDOW }), wanting: AtomicUsize::new(0), came: AtomicU64::new(0) }
     }
+
+    /// A request wants more from the client, until this is dropped.
+    pub(crate) fn wants(&self) -> Wants<'_> {
+        self.wanting.fetch_add(1, Ordering::Relaxed);
+        Wants(self)
+    }
+
+    /// How often some of it came, if any request wants more.
+    pub(crate) fn came(&self) -> Option<u64> { (self.wanting.load(Ordering::Relaxed) > 0).then(|| self.came.load(Ordering::Relaxed)) }
 
     fn change(&self, change: impl FnOnce(&mut Receive)) -> u32 {
         let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
@@ -90,11 +115,34 @@ impl QuicReceiveWindow {
             if now.more.is_some() { return; }
             for window in [LARGEST_WINDOW, LARGE_WINDOW] {
                 now.more = usize::try_from(window - LEAST_WINDOW).ok().and_then(|size| self.room.share(self.client, size));
-                if now.more.is_some() { now.size = window; return; }
+                if now.more.is_some() { now.size += window - LEAST_WINDOW; return; }
             }
         });
     }
 
-    /// So many bytes were read, but are kept: the client may not send others for them. Says what is left of the window.
-    pub(crate) fn hold(&self, bytes: usize) -> u32 { self.change(|now| now.held = u32::try_from(bytes).unwrap_or(u32::MAX)) }
+    /// So many bytes were read, but are kept: the client may not send others for them. And nobody reads the rest of so many
+    /// `uploads`, each of which can fill the window of its stream. For these it grows too, if there is room. Says what is
+    /// left for all others if they do: two of them once stopped every other upload of the connection.
+    pub(crate) fn hold(&self, bytes: usize, uploads: usize) -> u32 {
+        let unread = u32::try_from(uploads).unwrap_or(u32::MAX).saturating_mul(STREAM_WINDOW);
+        let window = self.change(|now| {
+            now.held = u32::try_from(bytes).unwrap_or(u32::MAX);
+            while !leaves_enough(now.size.saturating_sub(now.held), unread) {
+                let Some(share) = self.room.share(self.client, STREAM_WINDOW as usize) else { return };
+                now.for_unread.push(share);
+                now.size += STREAM_WINDOW;
+            }
+        });
+        if leaves_enough(window, unread) { window.saturating_sub(unread) } else { 0 }
+    }
+}
+
+pub(crate) struct Wants<'a>(&'a QuicReceiveWindow);
+
+impl Wants<'_> {
+    pub(crate) fn got_some(self) { self.0.came.fetch_add(1, Ordering::Relaxed); }
+}
+
+impl Drop for Wants<'_> {
+    fn drop(&mut self) { self.0.wanting.fetch_sub(1, Ordering::Relaxed); }
 }

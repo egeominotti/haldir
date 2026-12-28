@@ -57,6 +57,8 @@ pub(crate) const HTTP2_UNSENT_PER_STREAM: usize = 32 * 1024;
 pub(crate) const LARGEST_WINDOW: u32 = 1024 * 1024;
 pub(crate) const LARGE_WINDOW: u32 = 256 * 1024;
 pub(crate) const LEAST_WINDOW: u32 = 64 * 1024;
+/// That of one stream over HTTP/3. One upload may not fill the largest window of its connection, so that others can go on.
+pub(crate) const STREAM_WINDOW: u32 = LARGEST_WINDOW / 4 * 3;
 /// For all of them, if the memory of the service has no limit.
 const ALL_WINDOWS: u64 = 64 * 1024 * 1024;
 
@@ -85,6 +87,29 @@ const BESIDES: u64 = 96 * 1024 * 1024;
 /// The part of the memory that the system allows this service which is for open requests: half of it, if that leaves
 /// enough for the rest.
 pub(crate) fn for_requests(memory_limit: u64) -> u64 { (memory_limit / 2).min(memory_limit.saturating_sub(BESIDES)) }
+
+/// The limit of the memory that counts for all of these if there is HTTP/3 too: with it there is a third less for requests, and
+/// half as much with 256 MB or less. What its connections take came on top of all the rest, and with every kind of attack at the
+/// same time, over TCP and over QUIC, the service was killed. Each on its own had left enough. After some time only half of
+/// what it has from the system is in use, and the other half is in pieces.
+pub(crate) fn beside_http3(memory_limit: u64) -> u64 {
+    let less = memory_limit.saturating_sub(BESIDES / 3 * 4) / 2;
+    let rest = (memory_limit / 3).min(less).max(memory_limit / 8).min(for_requests(memory_limit));
+    (2 * rest).max(rest + BESIDES)
+}
+
+/// What one connection over HTTP/3 can cost beside what is counted for its requests. 340 KiB were measured with all of them
+/// open, and 100 KiB while nothing is asked.
+const HTTP3_CONNECTION: u64 = 640 * 1024;
+/// What everything else takes with every kind of attack at the same time.
+const BESIDES_HTTP3: u64 = 192 * 1024 * 1024;
+
+/// How many connections over HTTP/3 may be open at a time: 512 with a limit of 512 MiB, 102 with 256. There were 404 of them,
+/// and the service was killed. Browsers that are refused here go on over TCP, which has its own.
+pub(crate) fn http3_connections_within(memory_limit: Option<u64>) -> usize {
+    let fit = |limit: u64| usize::try_from(limit.saturating_sub(BESIDES_HTTP3) / HTTP3_CONNECTION).ok();
+    memory_limit.and_then(fit).unwrap_or(usize::MAX).max(64)
+}
 
 /// How many requests may be open at a time, of `wanted`.
 pub(crate) fn permits_within(memory_limit: Option<u64>, wanted: usize) -> usize {
@@ -201,6 +226,9 @@ mod tests {
         assert_eq!(permits_within(Some(128 << 20), 1024), 64);
         assert_eq!(permits_within(Some(1 << 20), 1024), 16);
         assert_eq!(permits_within(Some(1 << 20), 4), 4);
+        let with_http3 = [100, 128, 192, 256, 384, 512, 1024].map(|mb| permits_within(Some(beside_http3(mb << 20)), 1024));
+        assert_eq!(with_http3, [16, 32, 64, 128, 256, 341, 682]);
+        assert_eq!([None, Some(128), Some(256), Some(512)].map(|mb| http3_connections_within(mb.map(|mb| mb << 20))), [usize::MAX, 64, 102, 512]);
     }
 }
 

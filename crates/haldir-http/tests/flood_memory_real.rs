@@ -126,7 +126,8 @@ async fn flood(path: &str, mode: DeploymentMode, known: bool) {
     }
     timeout(Duration::from_secs(20), all.join_all()).await.expect("nobody waits for ever");
     done.store(true, Ordering::Relaxed);
-    let most = (watch.join().expect("watch") - before) / MIB;
+    // What another test had may have been given back meanwhile.
+    let most = watch.join().expect("watch").saturating_sub(before) / MIB;
     println!("{path}: {most} MiB, {} KB of answers", answered.load(Ordering::Relaxed) / 1024);
     assert!(answered.load(Ordering::Relaxed) > 100 * 1024, "the flood arrived");
     assert!(most < 130, "{} requests for {path} took {most} MiB", CONNECTIONS * STREAMS as usize);

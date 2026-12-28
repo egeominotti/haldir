@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 
 use crate::begin::Begin;
-use crate::buffers::{FastUploads, LARGEST_WINDOW, Windows, permits_within};
+use crate::buffers::{FastUploads, LARGEST_WINDOW, Windows, beside_http3, permits_within};
 use crate::inline_permit::InlineBulkhead;
 use crate::auth_check::{build_admin_router, build_check_router, build_control_admin_router};
 use crate::camouflage_probe::spawn_camouflage_probe;
@@ -96,8 +96,9 @@ impl HaldirHttpServer {
         );
 
         let http_client = build_probe_client()?;
-        let permits = permits_within(cfg.memory_limit, cfg.policy.http.inline_proxy_permits);
-        let tarpit_permits = permits_within(cfg.memory_limit, cfg.policy.http.tarpit_permits);
+        let memory_limit = cfg.memory_limit.map(|limit| if cfg.policy.http.enable_http3 { beside_http3(limit) } else { limit });
+        let permits = permits_within(memory_limit, cfg.policy.http.inline_proxy_permits);
+        let tarpit_permits = permits_within(memory_limit, cfg.policy.http.tarpit_permits);
         if permits < cfg.policy.http.inline_proxy_permits && cfg.policy.mode == DeploymentMode::Inline {
             tracing::info!(permits, wanted = cfg.policy.http.inline_proxy_permits, memory_limit = cfg.memory_limit,
                 "http.inline_proxy_permits is limited by the memory that this service may use");
@@ -130,7 +131,7 @@ impl HaldirHttpServer {
             Some(q_cfg) => {
                 let h3_addr = cfg.policy.http.http3_listen_addr.as_deref()
                     .map(str::trim).unwrap_or(&cfg.policy.http.listen_addr);
-                Some(bind_http3(h3_addr, q_cfg)?)
+                Some(bind_http3(h3_addr, q_cfg, cfg.memory_limit)?)
             }
             None => None,
         };
@@ -163,7 +164,7 @@ impl HaldirHttpServer {
             startup_policy.sentinel.enabled, startup_policy.sentinel.queue_capacity,
         );
         let state = HttpState {
-            inline_permits, inspect_permits, fast_uploads: FastUploads::new(), send_room: SendRoom::within(cfg.memory_limit), begin: Begin::within(cfg.memory_limit, cfg.unread_response_timeout),
+            inline_permits, inspect_permits, fast_uploads: FastUploads::new(), send_room: SendRoom::within(memory_limit), begin: Begin::within(memory_limit, cfg.unread_response_timeout),
             tarpit_permits: Arc::new(Semaphore::new(tarpit_permits)), trap_bodies: Arc::new(Semaphore::new(TRAP_BODIES)),
             persist_permits: Arc::new(Semaphore::new(cfg.persist_permits.max(1))),
             config: Arc::new(ArcSwap::from_pointee(config_snapshot)),
@@ -190,7 +191,7 @@ impl HaldirHttpServer {
             local_addr, admin_addr, check_addr, peer_addr, proxy_v2_read_timeout: cfg.proxy_v2_read_timeout,
             tls_handshake_timeout: cfg.tls_handshake_timeout.max(Duration::from_millis(1)),
             header_read_timeout: cfg.header_read_timeout.max(Duration::from_millis(1)),
-            idle_timeout: cfg.idle_timeout.max(Duration::from_millis(1)), windows: Windows::within(cfg.memory_limit), max_connections, max_internal_connections,
+            idle_timeout: cfg.idle_timeout.max(Duration::from_millis(1)), windows: Windows::within(memory_limit), max_connections, max_internal_connections,
         })
     }
 
