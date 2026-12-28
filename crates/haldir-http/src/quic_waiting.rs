@@ -90,6 +90,10 @@ impl Waiting {
 
     fn lock(&self) -> MutexGuard<'_, Streams> { self.streams.lock().unwrap_or_else(PoisonError::into_inner) }
 
+    pub(crate) fn is_empty(&self) -> bool { self.lock().all.is_empty() }
+
+    pub(crate) fn add(&self, send: quinn::SendStream, recv: quinn::RecvStream) { self.lock().all.push_back((send, recv, Ahead::default())); }
+
     pub(crate) fn next(&self) -> Option<Stream> {
         let mut streams = self.lock();
         let next = streams.all.pop_front()?;
@@ -145,7 +149,7 @@ impl Waiting {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 
     use super::*;
@@ -155,7 +159,7 @@ mod tests {
     const KIB: usize = 1024;
 
     /// Both ends of a connection over the loopback, and what keeps it open.
-    async fn connection() -> (quinn::Connection, quinn::Connection, [quinn::Endpoint; 2]) {
+    pub(crate) async fn connection() -> (quinn::Connection, quinn::Connection, [quinn::Endpoint; 2]) {
         let dir = tempfile::tempdir().expect("directory");
         let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
         let args = ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1", "-subj", "/CN=site",

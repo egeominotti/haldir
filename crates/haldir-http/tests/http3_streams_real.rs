@@ -394,7 +394,16 @@ async fn bodies_arrive_as_they_were_sent() {
         for (n, size) in [0, 1, 250, 2_047, 2_048, 2_049, 6_143, 16_384, 70_000, 300_000, 3_000_000].into_iter().enumerate() {
             for trailers in [false, true] {
                 let requests = requests.clone();
-                all.spawn(async move { (size, trailers, timeout(Duration::from_secs(60), there_and_back(requests, n, size, trailers)).await) });
+                // Its head may wait behind the large ones for longer than Haldir does. Then it is refused, and sent again.
+                let sent = async move {
+                    loop {
+                        match there_and_back(requests.clone(), n, size, trailers).await {
+                            Err(err) if err == "send: Remote reset: H3_REQUEST_REJECTED" => sleep(Duration::from_millis(100)).await,
+                            done => return done,
+                        }
+                    }
+                };
+                all.spawn(async move { (size, trailers, timeout(Duration::from_secs(60), sent).await) });
             }
         }
         let wrong: Vec<_> = all.join_all().await.into_iter().filter(|(.., done)| !matches!(done, Ok(Ok(())))).collect();
@@ -733,12 +742,13 @@ async fn one_way_streams_in_very_small_parts_take_little_memory() {
 }
 
 /// Four large files and a small request are on their way, and then more files, which have to wait. Two of these had the whole
-/// window of the connection, and none of the four arrived.
+/// window of the connection, and none of the four arrived. Without the small request, the first of those that wait was not
+/// counted, and the four stood still for ever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn four_uploads_go_on_while_others_wait() {
     let _alone = ONE_AT_A_TIME.lock().await;
     let mut wrong = Vec::new();
-    for (warm, wait) in [(true, 1), (true, 2), (true, 4), (false, 1), (false, 2)] {
+    for (warm, small, wait) in [(true, true, 1), (true, true, 2), (true, true, 4), (false, true, 1), (false, true, 2), (true, false, 2), (true, false, 4), (false, false, 5)] {
         let site = Site::start(Some(128));
         let line = far_line(site.addr, Duration::from_millis(20)).await;
         let tab = tab(&site, "127.0.0.1", line).await;
@@ -748,15 +758,17 @@ async fn four_uploads_go_on_while_others_wait() {
         for _ in 0..4 { let conn = tab.conn.clone(); four.spawn(async move { timeout(Duration::from_millis(3_500), one_upload(conn, 3_000_000)).await }); }
         sleep(Duration::from_millis(50)).await;
         let mut others = tokio::task::JoinSet::new();
-        let (mut send, recv) = tab.conn.open_bi().await.expect("stream");
-        send.write_all(&head_of(17, "/")).await.expect("small");
-        send.finish().expect("end");
-        others.spawn(async move { answer(recv).await; });
+        if small {
+            let (mut send, recv) = tab.conn.open_bi().await.expect("stream");
+            send.write_all(&head_of(17, "/")).await.expect("small");
+            send.finish().expect("end");
+            others.spawn(async move { answer(recv).await; });
+        }
         for _ in 0..wait { let conn = tab.conn.clone(); others.spawn(async move { let _ = one_upload(conn, 3_000_000).await; }); }
         let began = Instant::now();
         let good = four.join_all().await.into_iter().filter(|done| matches!(done, Ok(Ok(())))).count();
-        println!("four uploads, warm {warm}, {wait} wait: {good} done after {:.1?}", began.elapsed());
-        if good < 4 { wrong.push((warm, wait, good)); }
+        println!("four uploads, warm {warm}, small {small}, {wait} wait: {good} done after {:.1?}", began.elapsed());
+        if good < 4 { wrong.push((warm, small, wait, good)); }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
 }

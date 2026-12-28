@@ -431,16 +431,14 @@ async fn idle_h2_connections_do_not_lock_new_visitors_out() {
         cfg.idle_timeout = Duration::from_secs(3);
     })
     .await;
-    let mut browsers = Vec::new();
-    for n in 0..73 {
-        let browser = reqwest::Client::builder()
-            .http2_prior_knowledge()
-            .pool_idle_timeout(None)
-            .build()
-            .expect("h2 client");
-        let page = h2_open(&browser, &proxy, &format!("198.51.100.{n}"), "/").await;
+    // Each loads its certificates first. On a slow machine that took so long that the first connections were idle for too long
+    // before the last one was there.
+    let browsers: Vec<_> = (0..73).map(|_| {
+        reqwest::Client::builder().http2_prior_knowledge().pool_idle_timeout(None).build().expect("h2 client")
+    }).collect();
+    for (n, browser) in browsers.iter().enumerate() {
+        let page = h2_open(browser, &proxy, &format!("198.51.100.{n}"), "/").await;
         assert_eq!(page.text().await.expect("page"), "ok");
-        browsers.push(browser);
     }
     assert!(!visitor_is_served(&proxy).await, "the test does not fill the connection cap");
     let deadline = Instant::now() + Duration::from_secs(15);

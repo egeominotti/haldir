@@ -10,7 +10,17 @@ GitHub's runners moved to Ubuntu 26.04 (Linux 7.0), which no test VM had. CI fai
 - `an_upload_gets_a_window_that_fits_a_long_line`: a test defect. `net.ipv4.tcp_rcvbuf_low_rtt` (1 ms by default) keeps the receive buffer small where an answer takes less than that, as over the loopback. With `netem` and 40 ms, or with the setting at 0, the only upload gets its large window.
 - `many_photos_at_once_all_arrive_on_a_full_site`: the client in the test. `quinn` does not wake a writer whose stream is stopped while the windows of the stream and of the connection are both full (`write_source` looks at the limit of the connection first). The photos that Haldir had refused stood still until the connection ended. With the client listening for the stop itself, 48 of 48 runs were right, also with one processor. It had also hidden a small defect of Haldir: the stop of a refused request had the code 0.
 
-`cargo` 1.101 puts programs elsewhere, so `sentinel_sidecar_e2e` asks it for the path. A random case of `haldir_canary_tokens_never_survive` found a token that stayed readable in the audit log; see `looks_like_base64url`.
+A siege with visitors over HTTP/3 (12 visitors, page and ten pictures, 100 ms, all attacks at once) and the suite on four crowded processors found three defects of the product:
+
+- **`quic_entrance.rs`**: the task of `quinn` that empties the only UDP socket was one among all others, and a third of the datagrams were lost (`UdpRcvbufErrors`). It has a thread of its own. With the tasks of the connections there too, eight downloads at once had half the speed (2,700 to 1,500 MB/s; 500 with a thread for each processor).
+- **`quic_next.rs`**: a request was taken out of the queue before there was room to count it. If it was an upload, up to 768 KiB of it filled the window unseen, and the four uploads under way never ended. CI had failed on this once; it took 320 runs on four crowded processors to see it again, and one more to see it nearly always, once the trace had shown the order that matters.
+- **`quic_recv.rs`**: after a part of a head had found no room, the stream was read on, and seemed to end in the middle of a frame, which `h3` takes for an error of the connection.
+
+A connection with more than 4,096 frames of unknown types per second is closed by `h3` (`H3_EXCESSIVE_LOAD`). Its own client sends one with each request, so a load test with one connection meets that limit; browsers do not.
+
+`bodies_arrive_as_they_were_sent` failed once in about 250 runs, with code that says that a request may be sent again: on a line that loses packets, the head of a small request can wait in the client behind the large ones for longer than the 5 s that Haldir gives it. The test sends it again now, as browsers do.
+
+`idle_h2_connections_do_not_lock_new_visitors_out` built its 73 clients one after the other, which took longer than the idle timeout on GitHub's runners. `cargo` 1.101 puts programs elsewhere, so `sentinel_sidecar_e2e` asks it for the path. A random case of `haldir_canary_tokens_never_survive` found a token that stayed readable in the audit log; see `looks_like_base64url`.
 
 ## Corrections After `v0.3.8` (`v0.3.9`)
 

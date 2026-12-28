@@ -15,9 +15,10 @@ use crate::buffers::http3_connections_within;
 use crate::conn::AcceptOptions;
 use crate::context::is_trusted_peer;
 use crate::http_guards::PerIpConnLimiter;
-use crate::http3_request::{Http3Conn, WITHOUT_SHARE};
-use crate::persist::now_unix_ms;
+use crate::http3_request::Http3Conn;
 use crate::line::Line;
+use crate::persist::now_unix_ms;
+use crate::quic_entrance::QuicEntrance;
 use crate::quic_recv::LONGEST_HEAD;
 use crate::quic_streams::Connection;
 use crate::quic_waiting::Waiting;
@@ -84,11 +85,12 @@ pub(crate) async fn serve_http3(
     opts: AcceptOptions,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), HttpError> {
+    let entrance = QuicEntrance::open()?;
     let endpoint = quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
         Some(bound.server_config),
         bound.socket,
-        Arc::new(quinn::TokioRuntime),
+        entrance.runtime(),
     )?;
     state.http3_endpoint.store(Arc::new(Some(endpoint.clone())));
 
@@ -191,7 +193,7 @@ async fn handle_quic_connection(
 
     let receive = Arc::new(QuicReceiveWindow::new(conn.clone(), begin.windows.clone(), network(tcp_peer)));
     let waiting = Waiting::new(conn.clone(), Arc::clone(&receive), begin.windows.clone(), network(tcp_peer));
-    let (streams, mut clients) = Connection::new(conn.clone(), waiting.clone(), begin.requests.clone(), network(tcp_peer));
+    let (streams, mut clients) = Connection::new(conn.clone(), waiting, begin.requests.clone(), network(tcp_peer));
     let (quic, line, window) = (conn.clone(), Line::default(), Arc::new(QuicSendWindow::new(conn.clone(), send_room)));
     let mut h3_conn = match h3::server::builder().max_field_section_size(LONGEST_HEAD as u64).build(streams).await {
         Ok(c) => c,
@@ -201,7 +203,7 @@ async fn handle_quic_connection(
         }
     };
 
-    let this = Http3Conn { tcp_peer, quic: quic.clone(), line, window: Arc::clone(&window), receive, router, begin, without_share: Arc::new(Semaphore::new(WITHOUT_SHARE)), header_read_timeout: opts.header_read_timeout };
+    let this = Http3Conn { tcp_peer, quic: quic.clone(), line, window: Arc::clone(&window), receive, router, begin, header_read_timeout: opts.header_read_timeout };
     let mut stopping = pin!(async { let _ = shutdown_rx.wait_for(|stop| *stop).await; });
     let (mut req_tasks, mut sent) = (JoinSet::new(), 0);
     loop {
@@ -219,9 +221,7 @@ async fn handle_quic_connection(
         match accepted {
             Ok(Ok(Some(resolver))) => {
                 let Some(client) = clients.of(resolver.frame_stream.id()) else { break };
-                // Meanwhile the next ones have room in the window of the connection.
-                let counted = tokio::select! { biased; counted = this.counted() => counted, () = waiting.pack() => break };
-                req_tasks.spawn(this.clone().handle(resolver, client, counted));
+                req_tasks.spawn(this.clone().handle(resolver, client));
             }
             Ok(Ok(None)) => break,
             Ok(Err(err)) => {

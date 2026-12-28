@@ -14,7 +14,7 @@ use bytes::Buf as _;
 use futures_util::{FutureExt as _, StreamExt as _};
 use h3::quic::SendStream as _;
 use h3::server::{RequestResolver, RequestStream};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Notify, mpsc};
 use tokio::time::{sleep, timeout};
 use tokio_stream::wrappers::ReceiverStream;
 use tower::ServiceExt as _;
@@ -24,11 +24,11 @@ use crate::begin::Begin;
 use crate::line::Line;
 use crate::proxy_headers::ReceivedOverTls;
 use crate::quic_activity::QuicActivity;
-use crate::quic_recv::{self, OF_THE_HEAD};
+use crate::quic_next::Counted;
+use crate::quic_recv;
 use crate::quic_streams::{self, Client};
 use crate::quic_window::{QuicReceiveWindow, QuicSendWindow};
 use crate::request_upload::{LINGER, LINGER_PAUSE};
-use crate::room::{Share, network};
 use crate::state::PeerInfo;
 use crate::stream_end::StreamEnd;
 
@@ -39,18 +39,8 @@ const HEADER_PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-conne
 /// As many as fit into a head over HTTP/2, and one more for the name of the site. Each takes 250 bytes of memory, however short it is.
 const MOST_HEADERS: usize = 480;
 
-/// About so much a request takes, also one of which a single byte has arrived. 700 connections had 90,000 of them.
-const ONE_REQUEST: usize = 10 * 1024 + OF_THE_HEAD;
-/// So many requests of a connection need no share of the room that there is for all: with ten thousand open, visitors
-/// have their pages a little later.
-pub(crate) const WITHOUT_SHARE: usize = 4;
 /// From here on a body is taken for an upload, which wants a larger window.
 const AN_UPLOAD: usize = 16 * 1024;
-/// When there may be room again.
-const ROOM_AGAIN: Duration = Duration::from_millis(100);
-
-/// What stands for a request, until this is dropped.
-pub(crate) enum Counted { InTheRoom { _share: Share }, OfTheConnection { _one: OwnedSemaphorePermit } }
 
 type WholeStream = RequestStream<quic_streams::BidiStream<Bytes>, Bytes>;
 type RecvStream = RequestStream<quic_recv::RecvStream, Bytes>;
@@ -66,26 +56,15 @@ pub(crate) struct Http3Conn {
     pub(crate) receive: Arc<QuicReceiveWindow>,
     pub(crate) router: Router,
     pub(crate) begin: Begin,
-    /// See [`WITHOUT_SHARE`].
-    pub(crate) without_share: Arc<Semaphore>,
     pub(crate) header_read_timeout: Duration,
 }
 
 impl Http3Conn {
-    /// Waits until the next request may take memory.
-    pub(crate) async fn counted(&self) -> Arc<Counted> {
-        loop {
-            if let Some(share) = self.begin.requests.share(network(self.tcp_peer), ONE_REQUEST) { return Arc::new(Counted::InTheRoom { _share: share }); }
-            let one = Arc::clone(&self.without_share).acquire_owned();
-            if let Ok(Ok(one)) = timeout(ROOM_AGAIN, one).await { return Arc::new(Counted::OfTheConnection { _one: one }); }
-        }
-    }
-
-    pub(crate) async fn handle(self, resolver: Resolver, client: Client, counted: Arc<Counted>) {
+    pub(crate) async fn handle(self, resolver: Resolver, client: Client) {
         let end = StreamEnd::new(self.begin.unread_timeout);
         // As over HTTP/2, the request ends with the wish for an answer: when somebody leaves a page, its event stream is
         // quiet, and would keep its place for ever.
-        tokio::select! { biased; () = client.gave_up => {}, () = end.clone().within(self.answer(resolver, &client.too_long, end, counted)) => {} }
+        tokio::select! { biased; () = client.gave_up => {}, () = end.clone().within(self.answer(resolver, &client.too_long, end, client.counted)) => {} }
     }
 
     async fn answer(self, mut resolver: Resolver, too_long: &Notify, end: StreamEnd, counted: Arc<Counted>) {

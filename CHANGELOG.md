@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+All but one of the corrections concern HTTP/3, which is off unless `http.enable_http3` is set.
+
 ### Fixed
 
+- **During a heavy attack, most visitors over HTTP/3 did not even get a connection.** For TCP the system takes new connections, however busy Haldir is. For HTTP/3 one task of Haldir takes the packets of everybody, and among those of all requests it had its turn too seldom: the system threw a third of the packets away. That task now has a thread of its own. In a siege from 2,000 addresses, visitors over HTTP/3 completed about 280 visits in a minute instead of about 20; with two processors 167 instead of 16. Without an attack the speed is the same, except on a machine with a single processor, where HTTP/3 carries about 40 % less (420 MB/s in our test).
+- **Uploads over HTTP/3 could stand still for ever on a full site**: with more than four large files at a time from one visitor, one that waited for its turn could take all of the room that the others needed. All that wait are counted now.
+- **A request over HTTP/3 whose headers found no room could end the whole connection** with all other requests on it, instead of being refused alone.
 - **Over HTTP/3, a client that was still sending a request that Haldir refused did not always hear that it may send it again.** The answer said so (`H3_REQUEST_REJECTED`), but the end of the upload had the code 0, which has no meaning in HTTP/3. Both say it now.
 - **One canary token in 51,000 stayed readable in the audit log**, because it looked like words with hyphens. Now it is about one in 400 million, and random tokens of other kinds are also recognised more often. About 10 more ordinary names in 100,000 are replaced by `[redacted]` in the log.
 

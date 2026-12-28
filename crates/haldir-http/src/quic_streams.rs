@@ -14,11 +14,12 @@ use h3::quic::{self, ConnectionErrorIncoming, StreamErrorIncoming, StreamId, Wri
 use quinn::VarInt;
 use tokio::sync::{Notify, mpsc};
 
+use crate::quic_next::{Counted, Next};
 use crate::quic_recv::{Keeps, RecvStream};
 use crate::quic_waiting::{Ahead, Waiting};
 use crate::room::Room;
 
-type Opening<T> = Option<Pin<Box<dyn Future<Output = Result<T, quinn::ConnectionError>> + Send>>>;
+pub(crate) type Opening<T> = Option<Pin<Box<dyn Future<Output = Result<T, quinn::ConnectionError>> + Send>>>;
 
 /// What else there is to know about a request while its head is awaited, or its answer.
 pub(crate) struct Client {
@@ -27,6 +28,7 @@ pub(crate) struct Client {
     pub(crate) too_long: Arc<Notify>,
     /// It no longer wants the answer, or is gone.
     pub(crate) gave_up: Pin<Box<dyn Future<Output = ()> + Send>>,
+    pub(crate) counted: Arc<Counted>,
 }
 
 /// In the order in which `h3` hands out their requests.
@@ -42,22 +44,22 @@ pub(crate) struct Connection {
     room: Room,
     client: IpAddr,
     clients: mpsc::UnboundedSender<Client>,
-    waiting: Waiting,
-    accepting: Opening<(quinn::SendStream, quinn::RecvStream)>,
+    next: Next,
     accepting_uni: Opening<quinn::RecvStream>,
     opening: OpenStreams,
 }
 
 impl Connection {
-    /// Long heads take a share of `room` for `client`. Those in `waiting` come first.
+    /// Requests and long heads take shares of `room` for `client`.
     pub(crate) fn new(quic: quinn::Connection, waiting: Waiting, room: Room, client: IpAddr) -> (Self, Clients) {
         let (clients, receiver) = mpsc::unbounded_channel();
         let opening = OpenStreams { quic: quic.clone(), opening: None };
-        (Self { quic, room, client, clients, waiting, accepting: None, accepting_uni: None, opening }, Clients(receiver))
+        let next = Next::new(quic.clone(), waiting, room.clone(), client);
+        (Self { quic, room, client, clients, next, accepting_uni: None, opening }, Clients(receiver))
     }
 }
 
-fn poll_opening<T, F>(opening: &mut Opening<T>, cx: &mut Context<'_>, begin: impl FnOnce() -> F) -> Poll<Result<T, ConnectionErrorIncoming>>
+pub(crate) fn poll_opening<T, F>(opening: &mut Opening<T>, cx: &mut Context<'_>, begin: impl FnOnce() -> F) -> Poll<Result<T, ConnectionErrorIncoming>>
 where F: Future<Output = Result<T, quinn::ConnectionError>> + Send + 'static {
     let done = ready!(opening.get_or_insert_with(|| Box::pin(begin())).as_mut().poll(cx));
     *opening = None;
@@ -79,18 +81,11 @@ impl<B: Buf> quic::Connection<B> for Connection {
     }
 
     fn poll_accept_bidi(&mut self, cx: &mut Context<'_>) -> Poll<Result<BidiStream<B>, ConnectionErrorIncoming>> {
-        let quic = &self.quic;
-        let (send, recv, ahead) = match self.waiting.next() {
-            Some(first) => first,
-            None => {
-                let (send, recv) = ready!(poll_opening(&mut self.accepting, cx, || { let quic = quic.clone(); async move { quic.accept_bi().await } }))?;
-                (send, recv, Ahead::default())
-            }
-        };
+        let ((send, recv, ahead), counted) = ready!(self.next.poll(cx))?;
         let (too_long, stopped) = (Arc::new(Notify::new()), send.stopped());
         // If all of the answer has arrived, there is nothing left to give up.
         let gave_up = Box::pin(async move { if matches!(stopped.await, Ok(None)) { pending::<()>().await; } });
-        let _ = self.clients.send(Client { id: stream_id(recv.id())?, too_long: Arc::clone(&too_long), gave_up });
+        let _ = self.clients.send(Client { id: stream_id(recv.id())?, too_long: Arc::clone(&too_long), gave_up, counted });
         let keeps = Keeps::heads(self.room.clone(), self.client);
         Poll::Ready(Ok(BidiStream { send: SendStream::new(send)?, recv: RecvStream::new(recv, ahead, keeps, Some(too_long))? }))
     }

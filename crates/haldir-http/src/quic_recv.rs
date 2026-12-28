@@ -69,11 +69,14 @@ pub(crate) struct RecvStream {
     keeps: Keeps,
     /// For a request, until its head is there: hears that there is no room for all of it.
     too_long: Option<Arc<Notify>>,
+    /// A part of the head is lost, because there was no room for it. Without that part, the rest would seem to end too soon, which
+    /// is an error of the whole connection.
+    refused: bool,
 }
 
 impl RecvStream {
     pub(crate) fn new(stream: quinn::RecvStream, ahead: Ahead, keeps: Keeps, too_long: Option<Arc<Notify>>) -> Result<Self, ConnectionErrorIncoming> {
-        Ok(Self { id: stream_id(stream.id())?, stream, ahead, block: BytesMut::new(), next_block: BLOCK, keeps, too_long })
+        Ok(Self { id: stream_id(stream.id())?, stream, ahead, block: BytesMut::new(), next_block: BLOCK, keeps, too_long, refused: false })
     }
 
     pub(crate) fn head_is_there(&mut self) { self.too_long = None; }
@@ -103,12 +106,14 @@ impl quic::RecvStream for RecvStream {
     type Buf = Bytes;
 
     fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Bytes>, StreamErrorIncoming>> {
+        if self.refused { return Poll::Pending; }
         let part = if self.ahead.bytes.is_empty() { ready!(self.poll_read(cx))? } else { std::mem::take(&mut self.ahead.bytes).into() };
         if part.is_empty() { return Poll::Ready(Ok(None)); }
         if self.keeps.has_room_for(&part) { return Poll::Ready(Ok(Some(part))); }
         // Whoever awaits the head ends the stream. After a body, this ends the request, and on the control stream the connection.
         let Some(too_long) = &self.too_long else { return Poll::Ready(Err(StreamErrorIncoming::StreamTerminated { error_code: Code::H3_EXCESSIVE_LOAD.value() })) };
         too_long.notify_one();
+        self.refused = true;
         Poll::Pending
     }
 
@@ -122,5 +127,40 @@ fn read_error(err: quinn::ReadError) -> StreamErrorIncoming {
         quinn::ReadError::Reset(code) => StreamErrorIncoming::StreamTerminated { error_code: code.into_inner() },
         quinn::ReadError::ConnectionLost(err) => StreamErrorIncoming::ConnectionErrorIncoming { connection_error: connection_error(err) },
         other => StreamErrorIncoming::Unknown(Box::new(other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::poll_fn;
+    use std::time::Duration;
+
+    use h3::quic::RecvStream as _;
+    use tokio::time::timeout;
+
+    use crate::quic_waiting::tests::connection;
+
+    use super::*;
+
+    /// On a busy machine all of such a head was there before its request was refused. It was read on without the part that had
+    /// found no room, and seemed to end too soon. That is an error of the connection, and ended all requests on it.
+    #[tokio::test]
+    async fn a_head_that_is_too_long_never_seems_to_end() {
+        let (ours, theirs, _endpoints) = connection().await;
+        let (mut send, _answer) = theirs.open_bi().await.expect("stream");
+        let len = LONGEST_HEAD + 3 * LARGEST_BLOCK;
+        let head = [&[1][..], &(0x8000_0000 | u32::try_from(len).expect("length")).to_be_bytes(), &vec![0; len]].concat();
+        let sending = tokio::spawn(async move { let _ = send.write_all(&head).await; let _ = send.finish(); send });
+        let (_send, recv) = ours.accept_bi().await.expect("stream");
+        let too_long = Arc::new(Notify::new());
+        let keeps = Keeps::heads(Room::of(1 << 20), IpAddr::from([192, 0, 2, 1]));
+        let mut recv = RecvStream::new(recv, Ahead::default(), keeps, Some(Arc::clone(&too_long))).expect("stream");
+        let mut taken = 0;
+        for _ in 0..60 {
+            let Ok(part) = timeout(Duration::from_millis(20), poll_fn(|cx| recv.poll_data(cx))).await else { continue };
+            taken += part.expect("no error").expect("not the end").len();
+        }
+        assert!(timeout(Duration::ZERO, too_long.notified()).await.is_ok() && taken <= LONGEST_HEAD, "{taken} bytes");
+        sending.abort();
     }
 }

@@ -643,6 +643,27 @@ async fn spawn_h3_proxy_with(
     (h3_addr, ca, (dir, tx))
 }
 
+/// Packets are taken from the system however busy Haldir is with requests. Otherwise the system throws them away, and in a siege
+/// most visitors did not get a connection. What answers a packet of an unknown version of QUIC is what takes the packets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_http3_packets_are_taken_while_all_requests_are_busy() {
+    let (addr, _ca, _up) = spawn_h3_proxy(Router::new(), 64, Duration::from_secs(2)).await;
+    let packet = [&[0xC0, 0x0A, 0x0A, 0x0A, 0x0A, 8, 1, 2, 3, 4, 5, 6, 7, 8, 8, 1, 2, 3, 4, 5, 6, 7, 8][..], &[0; 1_200]].concat();
+    let client = std::net::UdpSocket::bind("127.0.0.1:0").expect("socket");
+    client.set_read_timeout(Some(Duration::from_secs(1))).expect("timeout");
+    client.connect(addr).expect("connect");
+    let (busy, all_busy) = std::sync::mpsc::channel();
+    for _ in 0..2 {
+        let busy = busy.clone();
+        tokio::spawn(async move { let _ = busy.send(()); std::thread::sleep(Duration::from_secs(3)); });
+    }
+    for _ in 0..2 { all_busy.recv_timeout(Duration::from_secs(5)).expect("busy"); }
+    client.send(&packet).expect("send");
+    let mut answer = [0; 1_500];
+    let len = client.recv(&mut answer).expect("an answer while nothing else goes on");
+    assert_eq!((answer[0] & 0x80, &answer[1..5]), (0x80, &[0; 4][..]), "the versions that Haldir knows: {:?}", &answer[..len]);
+}
+
 /// Each header takes memory however short it is, and the limit for the whole head is one for its length. Over HTTP/2 the
 /// limit counts 32 bytes for each.
 #[tokio::test]
@@ -1584,8 +1605,11 @@ async fn test_http3_keeps_nothing_of_a_request_that_it_refuses() {
         let mut streams = Vec::new();
         for _ in 0..100 {
             let (mut send, recv) = conn.open_bi().await.expect("stream");
-            send.write_all(&request).await.expect("request");
-            send.finish().expect("finish");
+            // One for which there is no room may be refused before all of it is sent, and could be sent again.
+            match send.write_all(&request).await {
+                Ok(()) => send.finish().expect("finish"),
+                Err(err) => assert_eq!(err, quinn::WriteError::Stopped(0x10B_u32.into())),
+            }
             streams.push((send, recv));
         }
         held.push((endpoint, conn, control, streams));
