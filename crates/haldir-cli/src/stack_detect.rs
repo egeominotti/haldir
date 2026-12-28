@@ -34,7 +34,7 @@ impl DetectedProxy {
 
     /// Returns `true` when Haldir should wire behind an existing front-door proxy.
     pub const fn uses_forward_auth(self) -> bool {
-        !matches!(self, Self::None)
+        !matches!(self, Self::None | Self::Apache)
     }
 }
 
@@ -45,6 +45,8 @@ pub struct StackDiscovery {
     pub profile: InitProfile,
     pub detected_stacks: Vec<String>,
     pub suggested_app_dirs: Vec<String>,
+    /// A PHP site with a script for each page is here, perhaps beside a WordPress.
+    pub script_pages: bool,
     pub forward_auth: bool,
 }
 
@@ -62,7 +64,7 @@ pub fn discover_host_stack_from(root_prefix: &Path, path_dirs: &[PathBuf]) -> St
     let mut stacks = BTreeSet::new();
     let mut app_dirs = BTreeSet::new();
 
-    scan_web_roots(root_prefix, &mut stacks, &mut app_dirs);
+    let script_pages = scan_web_roots(root_prefix, &mut stacks, &mut app_dirs);
     scan_runtime_binaries(root_prefix, path_dirs, &mut stacks);
 
     if proxy == DetectedProxy::K8s
@@ -78,6 +80,7 @@ pub fn discover_host_stack_from(root_prefix: &Path, path_dirs: &[PathBuf]) -> St
         profile,
         detected_stacks: stacks.into_iter().collect(),
         suggested_app_dirs: app_dirs.into_iter().collect(),
+        script_pages,
         forward_auth: proxy.uses_forward_auth(),
     }
 }
@@ -109,8 +112,9 @@ fn detect_proxy_from(root: &Path, path_dirs: &[PathBuf]) -> DetectedProxy {
     }
 }
 
-fn scan_web_roots(root: &Path, stacks: &mut BTreeSet<String>, app_dirs: &mut BTreeSet<String>) {
-    let mut candidate_dirs = Vec::new();
+/// Whether one of them has a script for each page.
+fn scan_web_roots(root: &Path, stacks: &mut BTreeSet<String>, app_dirs: &mut BTreeSet<String>) -> bool {
+    let (mut candidate_dirs, mut script_pages) = (Vec::new(), false);
     for base in ["var/www/html", "var/www", "srv", "opt", "app"] {
         let p = root.join(base);
         if !p.is_dir() {
@@ -128,6 +132,7 @@ fn scan_web_roots(root: &Path, stacks: &mut BTreeSet<String>, app_dirs: &mut BTr
     }
 
     for dir in candidate_dirs {
+        script_pages |= !is_routed_php(&dir) && !dir.parent().is_some_and(is_routed_php) && has_script_pages(&dir);
         if dir.join("wp-config.php").is_file() {
             stacks.insert("wordpress".to_owned());
             let uploads = dir.join("wp-content/uploads");
@@ -166,6 +171,20 @@ fn scan_web_roots(root: &Path, stacks: &mut BTreeSet<String>, app_dirs: &mut BTr
             stacks.insert("go".to_owned());
         }
     }
+    script_pages
+}
+
+/// WordPress and Laravel send every page through one script.
+fn is_routed_php(dir: &Path) -> bool {
+    ["wp-config.php", "wp-login.php", "artisan"].iter().any(|name| dir.join(name).is_file())
+}
+
+fn has_script_pages(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().map(|e| e.path()).any(|p| {
+            p.extension().is_some_and(|e| e == "php") && p.file_name().is_some_and(|n| n != "index.php") && p.is_file()
+        })
+    })
 }
 
 fn scan_runtime_binaries(root: &Path, path_dirs: &[PathBuf], stacks: &mut BTreeSet<String>) {

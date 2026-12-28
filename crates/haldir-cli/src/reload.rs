@@ -54,6 +54,8 @@ pub(crate) async fn reload_config_impl(
     let startup_policy = runtime.startup_policy.lock().await;
     match try_commit_reload(runtime, &startup_policy, new_cfg, secrets).await {
         Ok(summary) => {
+            // Before the counter: `haldir reload` reads both as soon as the counter has risen.
+            metrics::gauge!("haldir_config_restart_required").set(summary.restart_required.len() as f64);
             metrics::counter!("haldir_config_reloads_total").increment(1);
             if !summary.restart_required.is_empty() {
                 warn!(
@@ -137,8 +139,10 @@ async fn try_commit_reload(
     })
     .await
     .map_err(|err| CliError::TaskJoin(err.to_string()))?;
+    // Last, so that the bans it brings back are judged by the new allowlist.
+    runtime.kernel_switch.set(!shadow_mode);
     let restart_required = collect_restart_required(startup_policy, &new_cfg, http_diff.as_ref());
-    if let Some(notice) = new_cfg.classifier.scanner_threshold_warning() { warn!("{notice}"); }
+    for (_, notice) in new_cfg.notices() { warn!("{notice}"); }
 
     Ok(ReloadSummary { allowlist_count, canary_count, shadow_mode, restart_required })
 }
@@ -187,46 +191,6 @@ fn record_reload_failure(err: &CliError, path: Option<&Path>) {
     match path {
         Some(p) => warn!(path = %p.display(), error = %err, "config reload failed; keeping active configuration"),
         None => warn!(error = %err, "config reload failed; keeping active configuration"),
-    }
-}
-
-/// Awaits `SIGINT`/`SIGTERM` while servicing zero-downtime Unix `SIGHUP` config reloads.
-pub async fn run_until_shutdown_with_reload(runtime: &HaldirRuntime, config_path: &Path) {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sighup = signal(SignalKind::hangup())
-            .map_err(|err| warn!(error = %err, "failed to install SIGHUP handler; hot-reload disabled"))
-            .ok();
-        let shutdown = crate::runtime_wiring::wait_for_shutdown_signal();
-        tokio::pin!(shutdown);
-        loop {
-            tokio::select! {
-                () = &mut shutdown => break,
-                received = recv_sighup(&mut sighup) => {
-                    if !received {
-                        sighup = None;
-                        continue;
-                    }
-                    if let Err(err) = runtime.reload_from_path(config_path).await {
-                        warn!(path = %config_path.display(), error = %err, "SIGHUP reload rejected; continuing with active config");
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (runtime, config_path);
-        crate::runtime_wiring::wait_for_shutdown_signal().await;
-    }
-}
-
-#[cfg(unix)]
-async fn recv_sighup(sig: &mut Option<tokio::signal::unix::Signal>) -> bool {
-    match sig.as_mut() {
-        Some(stream) => stream.recv().await.is_some(),
-        None => std::future::pending::<bool>().await,
     }
 }
 

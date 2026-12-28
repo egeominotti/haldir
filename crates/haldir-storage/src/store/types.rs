@@ -1,5 +1,8 @@
+use std::ops::AddAssign;
+
 use haldir_core::{ActorKey, EnforcementAction};
 use ipnet::IpNet;
+use rusqlite::ErrorCode;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -32,6 +35,30 @@ pub enum StorageError {
     QueueFull,
     #[error("internal lock poisoned")]
     LockPoisoned,
+}
+
+impl StorageError {
+    /// Whether the same write may succeed later. Nothing of it was saved: the database was locked, the
+    /// disk full, or the queue of the writer.
+    pub fn is_passing(&self) -> bool {
+        match self {
+            Self::NotCommitted(_) | Self::QueueFull => true,
+            Self::Sqlite(err) => matches!(
+                err.sqlite_error_code(),
+                Some(
+                    ErrorCode::DatabaseBusy
+                        | ErrorCode::DatabaseLocked
+                        | ErrorCode::FileLockingProtocolFailed
+                        | ErrorCode::DiskFull
+                        | ErrorCode::SystemIoFailure
+                        | ErrorCode::CannotOpen
+                        | ErrorCode::ReadOnly
+                        | ErrorCode::OutOfMemory
+                )
+            ),
+            _ => false,
+        }
+    }
 }
 
 /// Lifecycle state of a durable row in `enforcement_outbox`.
@@ -130,6 +157,17 @@ pub struct PruneStats {
     pub actors_deleted: u64,
     pub vfs_overlays_deleted: u64,
     pub canary_trips_deleted: u64,
+}
+
+impl AddAssign for PruneStats {
+    fn add_assign(&mut self, other: Self) {
+        self.outbox_deleted += other.outbox_deleted;
+        self.audit_events_deleted += other.audit_events_deleted;
+        self.sessions_deleted += other.sessions_deleted;
+        self.actors_deleted += other.actors_deleted;
+        self.vfs_overlays_deleted += other.vfs_overlays_deleted;
+        self.canary_trips_deleted += other.canary_trips_deleted;
+    }
 }
 
 /// Snapshot of row counts across persisted tables for diagnostics and verification.

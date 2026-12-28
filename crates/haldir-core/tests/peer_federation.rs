@@ -2,7 +2,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use haldir_core::{
     ActorKey, CanaryId, ConfigError, EnforcementAction, HaldirConfig, PEER_SYNC_VERSION,
-    PeerSyncEnvelope, PeerUnbanTarget, canonicalize_peer_action, canonicalize_peer_unban_target,
+    PeerSyncEnvelope, PeerUnbanTarget, bound_peer_ban_lifetime, canonicalize_cidr, canonicalize_peer_action,
+    canonicalize_peer_unban_target,
     derive_peer_node_id, filter_snapshot_envelope, is_peer_cert_serial_revoked,
     is_peer_node_revoked, is_peer_sync_action_permitted, is_private_or_mesh_peer_ip,
     normalize_cert_serial_hex,
@@ -281,6 +282,17 @@ fn peer_revocation_normalization_and_anti_entropy_snapshot_filter() {
         ttl_secs: 600,
     };
     assert!(filter_snapshot_envelope(&good, "peer000000000001", &[], &allowlist, 3600, 20_000).is_some());
+    for (hex, key) in [
+        ("0123456789abcdef".repeat(4), Some([0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef].repeat(4))),
+        ("FEDCBA9876543210".repeat(4), Some([0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10].repeat(4))),
+        ("0g".repeat(32), None),
+        ("ab".repeat(31), None),
+        ("ab".repeat(33), None),
+    ] {
+        let env = PeerSyncEnvelope { idempotency_key_hex: hex, ..good.clone() };
+        let admitted = filter_snapshot_envelope(&env, "peer000000000001", &[], &allowlist, 3600, 20_000);
+        assert_eq!(admitted.map(|cmd| cmd.idempotency_key.to_vec()), key, "{}", env.idempotency_key_hex);
+    }
     assert!(filter_snapshot_envelope(&good, "peer000000000002", &[], &allowlist, 3600, 20_000).is_none());
     assert!(filter_snapshot_envelope(&good, "peer000000000001", &["PEER000000000002".to_owned()], &allowlist, 3600, 20_000).is_none());
     assert!(filter_snapshot_envelope(&good, "peer000000000001", &[], &allowlist, 3600, 700_000).is_none());
@@ -306,4 +318,51 @@ fn a_snapshot_ban_dated_in_the_future_cannot_outlive_the_local_maximum() {
     // Clocks differ a little between hosts: accepted, but counted from now.
     assert_eq!(admit(now + 60_000).expect("small skew").created_at_ms, now);
     assert_eq!(admit(now - 60_000).expect("past").created_at_ms, now - 60_000);
+}
+
+#[test]
+fn plain_http_is_for_private_networks_to_their_last_address() {
+    for (ip, private) in [
+        ("100.63.255.255", false), ("100.64.0.0", true), ("100.127.255.255", true), ("100.128.0.0", false),
+        ("99.64.0.1", false), ("101.100.0.1", false), ("10.0.0.1", true), ("172.32.0.1", false), ("169.254.1.1", true),
+        ("fbff::1", false), ("fc00::1", true), ("fdff::1", true), ("fe00::1", false), ("fe80::1", true),
+        ("febf::1", true), ("fec0::1", false), ("::1", true), ("::ffff:8.8.8.8", false), ("::ffff:10.0.0.1", true),
+    ] {
+        assert_eq!(is_private_or_mesh_peer_ip(ip.parse().expect("ip")), private, "{ip}");
+    }
+}
+
+#[test]
+fn only_networks_of_mapped_addresses_become_ipv4_and_host_bits_are_cleared() {
+    for (written, read) in [
+        ("::ffff:10.1.2.3/104", "10.0.0.0/8"), ("::ffff:0:0/96", "0.0.0.0/0"), ("::ffff:10.1.2.3/128", "10.1.2.3/32"),
+        ("::ffff:0:0/95", "::fffe:0:0/95"), ("2001:db8::7/120", "2001:db8::/120"), ("2001:db8::7/64", "2001:db8::/64"),
+        ("10.1.2.3/8", "10.0.0.0/8"),
+    ] {
+        let read: IpNet = read.parse().expect("net");
+        assert_eq!(canonicalize_cidr(written.parse().expect("net")), read, "{written}");
+    }
+}
+
+/// The clocks of two nodes differ by up to five minutes; more is a mistake or an attempt to ban longer.
+#[test]
+fn a_peer_ban_from_the_future_is_taken_up_to_five_minutes_ahead() {
+    let now = 1_800_000_000_000;
+    assert_eq!(bound_peer_ban_lifetime(now + 300_000, 60, 3_600, now), Some((now, 60)));
+    assert_eq!(bound_peer_ban_lifetime(now + 300_001, 60, 3_600, now), None);
+    assert_eq!(bound_peer_ban_lifetime(now - 1_000, 7_200, 3_600, now), Some((now - 1_000, 3_600)));
+    assert_eq!(bound_peer_ban_lifetime(now, 0, 0, now), Some((now, 1)));
+}
+
+#[test]
+fn only_the_certificates_and_nodes_on_the_list_are_revoked() {
+    let revoked = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let serials = revoked(&["0x00:AB:12", "not hex"]);
+    for (serial, is_revoked) in [("ab12", true), ("0A:B1:2", true), ("ab13", false), ("ab", false), ("not hex", false), ("", false)] {
+        assert_eq!(is_peer_cert_serial_revoked(serial, &serials), is_revoked, "{serial}");
+    }
+    let nodes = revoked(&["", "  ", " Node-A "]);
+    for (node, is_revoked) in [("node-a", true), (" NODE-A", true), ("node-b", false), ("", false), (" ", false)] {
+        assert_eq!(is_peer_node_revoked(node, &nodes), is_revoked, "{node}");
+    }
 }

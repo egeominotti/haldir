@@ -82,7 +82,7 @@ import json, subprocess, sys
 
 log = sys.argv[1]
 
-def run(events, *extra):
+def run(events, *extra, records=()):
     with open(log, "w", encoding="utf-8") as fh:
         for path, kind, hits in events:
             for i in range(hits):
@@ -90,6 +90,7 @@ def run(events, *extra):
                     "level": "WARN", "event": "waf_detection", "waf_kind": kind, "waf_mode": "detect",
                     "waf_fingerprint": "fp", "client_ip": f"192.0.2.{i % 20}", "path": path, "waf_count": 1,
                 }) + "\n")
+        fh.writelines(json.dumps(rec) + "\n" for rec in records)
     out = subprocess.run(["bash", "scripts/shadow-soak-report.sh", "--log", log, *extra],
                          capture_output=True, text=True, check=True).stdout
     return json.loads(out) if "--json" in extra else out
@@ -120,12 +121,81 @@ scanners = run([
 ], "--json")
 expect("scanners", (scanners["verdict"], candidates(scanners)), ("GO", {}))
 
+# In a shop with a script for each page every customer is a script flood, and hits the limit on another
+# page. No single path stands out, and excluding one would leave the ban on all the others.
+def customers(kind):
+    return [{"level": "WARN", "event": "waf_detection", "waf_kind": kind, "waf_mode": "detect", "waf_count": 1,
+             "waf_fingerprint": "fp", "client_ip": f"192.0.2.{i}", "path": f"/product-{i}.php"} for i in range(20)]
+for kind, setting in ("script_probe_flood", "waf.script_probe_threshold = 0"), ("adaptive_rate_limit", "waf.rate_limit_rpm"):
+    spread = run([], "--json", records=customers(kind))
+    expect(f"{kind} of many customers", (spread["verdict"], candidates(spread)), ("REVIEW", {}))
+    expect(f"{kind} reason", [setting in r and "20 client(s)" in r for r in spread["reasons"]], [True])
+checkout = run([("/checkout.php", "script_probe_flood", 9), ("/cms/save", "syntactic_xss", 5)], "--json")
+expect("script flood on one page", (checkout["verdict"], sorted(candidates(checkout))), ("REVIEW", ["/cms/save"]))
+
 login = [("/wp-login.php", "syntactic_xss", 5), ("/cms/save", "syntactic_xss", 5)]
 expect("login page", sorted(candidates(run(login, "--json"))), ["/cms/save", "/wp-login.php"])
 markdown = run(login)
 expect("login page snippet", 'exclude_paths = ["/cms/save"]' in markdown, True)
+
+# `//xmlrpc.php` is a path and not a host, and one odd path must not end the report.
+odd = run([("//xmlrpc.php", "syntactic_sqli", 4), ("//[x", "syntactic_xss", 4)], "--json")
+expect("odd paths", sorted(candidates(odd)), ["/[x", "/xmlrpc.php"])
+
+# Haldir reads each of these as `/`, which in exclude_paths switches the WAF off for the whole site.
+for whole_site in ("/", "//", "/./", "/%2f", "/shop/..", "/shop/%252e%252e/"):
+    report = run([(whole_site, "syntactic_sqli", 4), ("/cms/save", "syntactic_xss", 5)])
+    expect(f"whole site {whole_site}", "exclude_paths = [\"/cms/save\"]" in report, True)
+    expect(f"whole site {whole_site} is explained", "whole site" in report, True)
+    expect(f"only {whole_site}", "exclude_paths = [" in run([(whole_site, "syntactic_sqli", 4)]), False)
+hidden_login = [("/x/../wp-login.php", "syntactic_xss", 5), ("/x/%2e%2e/xmlrpc.php", "syntactic_xss", 5)]
+expect("login page behind dots", "exclude_paths = [" in run(hidden_login), False)
+
+# Shapes copied from the log of a real `shadow_mode = true` proxy. Each of these is a ban once
+# `shadow_mode` is off, so none of them may hide behind GO.
+def audit(reason, path, hits, **extra):
+    return [{
+        "level": "WARN", "event_kind": "security_audit", "client_ip": f"192.0.2.{i}", "path": path,
+        "containment": "pass_through", "action_kind": "audit_only", "decision": "forward_upstream",
+        "reason": reason, "shadow_mode": True, "target": "haldir::audit", **extra,
+    } for i in range(hits)]
+
+def dlp(path, hits, mode="detect"):
+    return [{
+        "level": "WARN", "event": "response_dlp_triggered", "leak_kind": "app_config_secret",
+        "dlp_mode": mode, "client_ip": "192.0.2.1", "path": path, "shadow_mode": True,
+    }] * hits
+
+for label, records, path, reason in [
+    ("trap", audit("shadow_exploit_trap:structural_sqli", "/search", 3), "/search", "shadow_exploit_trap:structural_sqli"),
+    ("canary", audit("shadow_hard_canary", "/wp-json/wp/v2/users/export", 3), "/wp-json/wp/v2/users/export", "shadow_hard_canary"),
+    ("DLP", dlp("/downloads/x.txt", 3), "/downloads/x.txt", "response_dlp:app_config_secret"),
+    ("WAF bridge", audit("waf_alert:coraza:sqli:942100:/cart", "/cart", 3, containment="monitored"), "/cart", "waf_alert:coraza:sqli:942100"),
+    ("sentinel", audit("edge_sentinel:slow_attack:conf=0.912:anom=0.0100", None, 2, containment="monitored")
+     + audit("edge_sentinel:slow_attack:conf=0.955:anom=0.0200", None, 1, containment="monitored"), "(no path)", "edge_sentinel:slow_attack"),
+]:
+    held = run([], "--json", records=records)
+    expect(f"held back {label}", held["verdict"], "REVIEW")
+    expect(f"held back {label} rows", [(d["path"], d["reason"], d["count"]) for d in held["held_back_decisions"]], [(path, reason, 3)])
+    expect(f"held back {label} reason", [path in r for r in held["reasons"]], [True])
+
+not_held = (
+    audit("allowlisted_semantic_canary", "/search", 9)
+    + audit("waf_alert:coraza:sqli:942100:/cart", "/cart", 9)
+    + audit("semantic_canary_tripped", "/search", 9, action_kind="tarpit_ip", shadow_mode=False)
+    + dlp("/downloads/x.txt", 9, mode="block")
+)
+expect("nothing held back", [run([], "--json", records=not_held)[k] for k in ("verdict", "held_back_decisions")], ["GO", []])
+expect("nothing held back text", "`shadow_mode = false`)" in run([], records=not_held), True)
+
+# What scanners ask every site for does not block a GO, but the text must not call the bans safe.
+scan = audit("shadow_exploit_trap:secret_file_probe", "/api/.env", 50) + audit("shadow_hard_canary", "/.git/config", 50)
+expect("held back scanners", run([], "--json", records=scan)["verdict"], "GO")
+for records in (scan, audit("shadow_exploit_trap:structural_sqli", "/search", 2)):
+    text = run([], records=records)
+    expect("held back GO text", ("**GO:**" in text, "`shadow_mode = false`)" in text, "Held Back" in text), (True, False, True))
 PY
-pass "shadow-soak-report.sh verdicts for empty, WordPress and scanner logs"
+pass "shadow-soak-report.sh verdicts for empty, WordPress, scanner and shadow-mode logs"
 
 # 6. A mistyped domain must not look like a green run, and must fail before a VM is created.
 for domains in D1 D1,D02 "D01 D02" ""; do
@@ -186,5 +256,46 @@ if grep -nF '`--with-secret`' docs-site/src/content/docs/docs/cli.mdx; then
     fail "--with-secret takes a value (true|false)"
 fi
 pass "Worker Host rewrite and --with-secret documentation"
+# In a container the proxy is not on loopback. Untrusted, it makes all visitors one address.
+subnet="$(sed -n 's/^ *- subnet: *"\([^"]*\)".*/\1/p' docker-compose.yml)"
+[[ -n "${subnet}" ]] || fail "docker-compose.yml must pin its subnet, or trusted_proxies cannot name it"
+compose_section="$(awk '/^## /{on=/Docker Compose/} on' docs-site/src/content/docs/docs/index.mdx)"
+trust="trusted_proxies = \[\"127.0.0.1/8\", \"::1/128\", \"${subnet}\"\]"
+grep -q -- "${trust}" docker-compose.yml || fail "the steps in docker-compose.yml do not trust ${subnet}"
+grep -q -- "^${trust}" <<<"${compose_section}" || fail "index.mdx: the Docker overrides do not trust ${subnet}"
+# After a [table] header the key would belong to that table.
+awk '/^trusted_proxies/{ok=!table} /^\[/{table=1} END{exit !ok}' <<<"${compose_section}" || fail "index.mdx: trusted_proxies must come before the first [table]"
+grep -q trusted_proxies deploy/proxies/k8s-ingress.yaml || fail "k8s-ingress.yaml must say that Haldir has to trust the ingress controller"
+pass "container instructions make Haldir trust the proxy in front of it"
+# nginx refuses a directive that is there twice, and the controller then reloads no Ingress of the cluster.
+snippet="$(awk '/configuration-snippet:/{on=1; next} /^    nginx/{on=0} on' deploy/proxies/k8s-ingress.yaml)"
+[[ -n "${snippet}" ]] || fail "k8s-ingress.yaml has no configuration-snippet"
+if grep -nE '^ *(proxy_buffering|proxy_buffers?(_size)?|proxy_request_buffering|proxy_(connect|send|read)_timeout|proxy_http_version|client_max_body_size|proxy_redirect) ' <<<"${snippet}"; then
+    fail "k8s-ingress.yaml: the ingress controller writes this directive itself"
+fi
+if grep -nE '^ *nginx.ingress.kubernetes.io/auth-url:' deploy/proxies/k8s-ingress.yaml; then
+    fail "k8s-ingress.yaml: a check that the controller makes itself cannot fail open"
+fi
+pass "the Kubernetes snippet repeats nothing that the ingress controller writes"
+
+# 9. Operators copy the proxy configs from the website as often as from the installer.
+python3 - docs-site/src/content/docs/docs/proxies.mdx deploy/proxies <<'PY' || fail "proxies.mdx differs from deploy/proxies"
+import difflib, re, sys
+from pathlib import Path
+
+page, originals = Path(sys.argv[1]).read_text(), Path(sys.argv[2])
+blocks = dict(re.findall(r'^```\w+ title="([^"]+)"\n(.*?)^```$', page, re.M | re.S))
+files = {f.name: f for f in originals.iterdir() if "waf-bridge" not in f.name}
+files["ingress.yaml"] = files.pop("k8s-ingress.yaml")
+assert len(files) == 7, sorted(files)
+bad = False
+for title, original in sorted(files.items()):
+    diff = list(difflib.unified_diff(original.read_text().splitlines(), blocks.get(title, "").splitlines(),
+                                     str(original), f"proxies.mdx: {title}", lineterm="", n=0))
+    bad |= bool(diff)
+    print("\n".join(diff[:12]), end="\n" if diff else "")
+sys.exit(bad)
+PY
+pass "the proxy configs on the website are the ones in deploy/proxies"
 
 echo "All scripts/test-ops.sh checks PASSED."

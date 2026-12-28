@@ -1,24 +1,12 @@
 use super::budget::ScanBudget;
-use super::charset::CharSet;
+use super::regex_compile::{Compiler, Inst};
 use super::regex_parse::{Assertion, Node, Syntax, parse_regex};
 
-/// Instructions one compiled pattern may have.
-const MAX_PROGRAM: usize = 4096;
 /// Steps of the pattern matcher that cost as much as looking at one byte.
 const STEPS_PER_UNIT: usize = 2;
 /// Charge for each search for a plain text in a line, on top of the bytes looked at. Otherwise a
 /// file of empty lines would be free, however many patterns there are.
 const SEARCH_COST: usize = 4;
-
-enum Inst {
-    Char(char),
-    Any,
-    Set(CharSet),
-    Assert(Assertion),
-    Jump(usize),
-    Split(usize, usize),
-    Match,
-}
 
 /// Options of `grep` that change what a pattern matches.
 #[derive(Default, Clone, Copy)]
@@ -47,10 +35,12 @@ pub(super) struct Matcher {
 type Thread = (usize, usize);
 
 impl Matcher {
+    /// Compiling is paid for from `budget`, and fails if that runs out.
     pub(super) fn new(
         patterns: &[String],
         syntax: Syntax,
         options: MatchOptions,
+        budget: &mut ScanBudget,
     ) -> Result<Self, &'static str> {
         let nodes: Vec<Node> = patterns
             .iter()
@@ -84,8 +74,7 @@ impl Matcher {
             } else if options.whole_word {
                 whole.push(Node::Assert(Assertion::NoWordAfter));
             }
-            compile(&Node::Concat(whole), &mut matcher.program)?;
-            emit(&mut matcher.program, Inst::Match)?;
+            matcher.program = Compiler::compile(&Node::Concat(whole), budget)?;
             matcher.reached = vec![0; matcher.program.len()];
         }
         Ok(matcher)
@@ -109,8 +98,10 @@ impl Matcher {
             }
             let folded = self.ignore_case.then(|| text.to_ascii_lowercase());
             let text = folded.as_deref().unwrap_or(text);
+            // `find` first reads the whole word, so one that cannot fit in the line is left out.
             let found = literals
                 .iter()
+                .filter(|word| word.len() <= text.len())
                 .filter_map(|word| Some((text.find(word.as_str())?, word.len())));
             let (start, len) = found.min_by_key(|(start, len)| (*start, usize::MAX - len))?;
             let start = from.saturating_add(start);
@@ -229,72 +220,4 @@ fn literal(node: &Node, ignore_case: bool) -> Option<String> {
             _ => None,
         })
         .collect()
-}
-
-fn emit(program: &mut Vec<Inst>, inst: Inst) -> Result<usize, &'static str> {
-    if program.len() >= MAX_PROGRAM {
-        return Err("Regular expression too big");
-    }
-    program.push(inst);
-    Ok(program.len().saturating_sub(1))
-}
-
-/// Lets the split at `at` go on behind it, or skip to the current end of the program.
-fn skip_to_end(program: &mut [Inst], at: usize) {
-    let end = program.len();
-    if let Some(inst) = program.get_mut(at) {
-        *inst = Inst::Split(at.saturating_add(1), end);
-    }
-}
-
-fn compile(node: &Node, program: &mut Vec<Inst>) -> Result<(), &'static str> {
-    match node {
-        Node::Char(ch) => emit(program, Inst::Char(*ch)).map(|_| ()),
-        Node::Any => emit(program, Inst::Any).map(|_| ()),
-        Node::Set(set) => emit(program, Inst::Set(set.clone())).map(|_| ()),
-        Node::Assert(assertion) => emit(program, Inst::Assert(*assertion)).map(|_| ()),
-        Node::Concat(items) => items.iter().try_for_each(|item| compile(item, program)),
-        Node::Alternate(branches) => {
-            let mut ends = Vec::with_capacity(branches.len());
-            for branch in branches {
-                let split = emit(program, Inst::Match)?;
-                compile(branch, program)?;
-                ends.push(emit(program, Inst::Match)?);
-                skip_to_end(program, split);
-            }
-            // The last split leads here if no branch is left: a state that never matches.
-            let dead_end = emit(program, Inst::Set(CharSet::new(false, &[])))?;
-            for end in ends {
-                if let Some(inst) = program.get_mut(end) {
-                    *inst = Inst::Jump(dead_end.saturating_add(1));
-                }
-            }
-            Ok(())
-        }
-        Node::Repeat { node, min, max } => {
-            for _ in 0..*min {
-                let before = program.len();
-                compile(node, program)?;
-                if program.len() == before {
-                    return Ok(());
-                }
-            }
-            let Some(max) = max else {
-                let split = emit(program, Inst::Match)?;
-                compile(node, program)?;
-                emit(program, Inst::Jump(split))?;
-                skip_to_end(program, split);
-                return Ok(());
-            };
-            let mut splits = Vec::new();
-            for _ in *min..*max {
-                splits.push(emit(program, Inst::Match)?);
-                compile(node, program)?;
-            }
-            splits
-                .into_iter()
-                .for_each(|split| skip_to_end(program, split));
-            Ok(())
-        }
-    }
 }

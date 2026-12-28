@@ -55,7 +55,7 @@ pub(crate) async fn run_demo_tui(opts: DemoOptions) -> Result<DemoReport, CliErr
 
     drop(guard);
     if !report.hidden_comment.is_empty() {
-        write_frame(&format_demo_summary(
+        let _ = write_frame(&format_demo_summary(
             &report.hidden_comment,
             report.requests_in,
             report.remaining_fake_links,

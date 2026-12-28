@@ -6,6 +6,7 @@
 //! enforces passive-only output sanitization, and records durable SQLite WAL audit and
 //! enforcement rows for cross-IP kill-chain correlation.
 
+mod closing;
 mod elastic;
 pub mod fuzz_api;
 mod mysql;

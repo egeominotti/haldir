@@ -7,6 +7,7 @@ use haldir_core::{
 use ipnet::IpNet;
 use tokio::sync::oneshot;
 
+use super::ops_prune::PruneStep;
 use super::{
     DeadLetterRow, DriverRelease, OutboxRow, PruneStats, ReleaseResult, SessionRecord, StorageError,
     StoreCounts,
@@ -106,6 +107,12 @@ pub(super) enum StoreMsg {
         results: Vec<(i64, ReleaseResult)>,
         reply: Reply<()>,
     },
+    CorrectFutureDates {
+        now_ms: u64,
+        latest_ms: u64,
+        latest_retry_ms: u64,
+        reply: Reply<usize>,
+    },
     ListOwnBans {
         now_ms: u64,
         reply: Reply<Vec<OutboxRow>>,
@@ -177,7 +184,8 @@ pub(super) enum StoreMsg {
     },
     PruneExpired {
         cutoff_ms: u64,
-        reply: Reply<PruneStats>,
+        step: PruneStep,
+        reply: Reply<(PruneStats, Option<PruneStep>)>,
     },
     PruneExcessEvents {
         max_rows: u64,

@@ -6,9 +6,12 @@ use haldir_core::{
     ipv6_prefix_cidr_for_ip, is_inline_404_probe_path, is_path_excluded,
     script_probe_path_hash, tarpit_action_for_actor,
 };
+use haldir_storage::TripToSave;
 
 use crate::http_guards::drop_close_response;
-use crate::persist::{deterministic_canary_id, maybe_escalate_nat_sessions, now_unix_ms, sha256_bytes};
+use crate::persist::{
+    deterministic_canary_id, maybe_escalate_nat_sessions, now_unix_ms, persist_trip, sha256_bytes,
+};
 use crate::state::{HttpState, RequestContext};
 use crate::tarpit_sink::serve_tarpit_sink_or_maze;
 
@@ -61,7 +64,7 @@ pub(crate) fn apply_waf_finding(
     state.ban_table.apply_batch(&cmds, now_ms);
     maybe_escalate_nat_sessions(state, policy, &ctx.actor_key, Some(canary_id), &mut cmds, now_ms);
 
-    if let Some(store) = state.store.clone() {
+    if state.store.is_some() {
         let reason = format!(
             "zero_rule_waf:{}:{}:{}",
             finding.kind.as_str(),
@@ -92,24 +95,7 @@ pub(crate) fn apply_waf_finding(
             shadow_mode: policy.shadow_mode,
             reason,
         };
-        match state.persist_permits.clone().try_acquire_owned() {
-            Ok(permit) => {
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    if let Err(err) =
-                        store.record_offense_trip_async(&trip, &cmds, &audit, offense.record).await
-                    {
-                        tracing::warn!(error = %err, "failed to persist zero-rule WAF enforcement to SQLite");
-                    }
-                });
-            }
-            Err(_) => {
-                metrics::counter!("haldir_persist_dropped_total").increment(1);
-                tracing::warn!(
-                    "async persistence bulkhead saturated; retaining immediate WAF BanTable enforcement"
-                );
-            }
-        }
+        persist_trip(state, TripToSave { trip, cmds, audit, offense: offense.record });
     }
     effective_mode
 }

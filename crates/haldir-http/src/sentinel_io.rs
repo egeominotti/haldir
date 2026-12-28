@@ -17,10 +17,10 @@ use tokio::sync::{mpsc, watch};
 #[cfg(unix)]
 use tokio::time::{Instant, MissedTickBehavior};
 #[cfg(unix)]
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 #[cfg(unix)]
-use crate::sentinel_client::VerdictHandler;
+use crate::sentinel_client::{SentinelHandle, VerdictHandler};
 
 #[cfg(unix)]
 pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
@@ -29,19 +29,37 @@ pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const FRAME_HEADER_LEN: usize = 4;
 
+/// Why [`pump_connection`] returned.
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PumpEnd {
+    /// The daemon stops, or nobody is left who could send an event.
+    Stop,
+    /// The connection was closed or carried a broken frame.
+    Lost,
+    /// The connection is open, but the sidecar does not answer or does not read: it hangs.
+    Silent,
+}
+
+/// Runs one connection to its end. If `handle` does not count as connected yet, asks for a sign of
+/// life at once and sets it with the first valid reply.
 #[cfg(unix)]
 pub(crate) async fn pump_connection(
     stream: tokio::net::UnixStream,
+    handle: &SentinelHandle,
     rx: &mut mpsc::Receiver<SentinelEventFrame>,
     on_verdict: &VerdictHandler,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> (bool, bool) {
+) -> PumpEnd {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let (mut reader, mut writer) = stream.into_split();
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    heartbeat.tick().await;
+    if handle.is_connected() {
+        heartbeat.tick().await;
+    }
+    let mut awaiting_reply = false;
 
     let mut read_buf = [0u8; VERDICT_FRAME_LEN];
     let mut filled = 0usize;
@@ -53,7 +71,7 @@ pub(crate) async fn pump_connection(
         } else {
             let Some(len) = reply_frame_len(&read_buf[..FRAME_HEADER_LEN]) else {
                 warn!("sentinel sent corrupt frame header; resetting connection");
-                return (false, false);
+                return PumpEnd::Lost;
             };
             len
         };
@@ -63,7 +81,7 @@ pub(crate) async fn pump_connection(
             biased;
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
-                    return (false, true);
+                    return PumpEnd::Stop;
                 }
             }
             () = async {
@@ -73,21 +91,13 @@ pub(crate) async fn pump_connection(
                 }
             } => {
                 warn!("sentinel partial frame stalled; resetting connection");
-                return (false, false);
+                return PumpEnd::Lost;
             }
-            _ = heartbeat.tick() => {
-                let hb: [u8; HEARTBEAT_FRAME_LEN] = SentinelHeartbeatFrame {
-                    ts_ms: crate::persist::now_unix_ms(),
-                }.encode();
-                if !matches!(tokio::time::timeout(IO_TIMEOUT, writer.write_all(&hb)).await, Ok(Ok(()))) {
-                    debug!("sentinel heartbeat write failed; reconnecting");
-                    return (false, false);
-                }
-            }
+            // Before the heartbeat, so that an answer that is already here is never overlooked.
             res = reader.read(&mut read_buf[filled..target]) => match res {
                 Ok(0) => {
                     debug!("sentinel Unix socket closed by peer");
-                    return (false, false);
+                    return PumpEnd::Lost;
                 }
                 Ok(n) => {
                     filled += n;
@@ -98,7 +108,7 @@ pub(crate) async fn pump_connection(
                         && reply_frame_len(&read_buf[..FRAME_HEADER_LEN]).is_none()
                     {
                         warn!("sentinel sent invalid frame header; resetting connection");
-                        return (false, false);
+                        return PumpEnd::Lost;
                     }
                     if filled == target && target > FRAME_HEADER_LEN {
                         let ok = dispatch_reply(&read_buf[..target], on_verdict);
@@ -106,16 +116,37 @@ pub(crate) async fn pump_connection(
                         frame_started = None;
                         if !ok {
                             warn!("sentinel sent malformed frame body; resetting connection");
-                            return (false, false);
+                            return PumpEnd::Lost;
+                        }
+                        awaiting_reply = false;
+                        if !handle.is_connected() {
+                            handle.set_connected(true);
+                            info!("sentinel answers again");
                         }
                     }
                 }
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(err) => {
                     debug!(error = %err, "sentinel Unix socket read error; reconnecting");
-                    return (false, false);
+                    return PumpEnd::Lost;
                 }
             },
+            _ = heartbeat.tick() => {
+                if awaiting_reply {
+                    return PumpEnd::Silent;
+                }
+                let hb: [u8; HEARTBEAT_FRAME_LEN] = SentinelHeartbeatFrame {
+                    ts_ms: crate::persist::now_unix_ms(),
+                }.encode();
+                match tokio::time::timeout(IO_TIMEOUT, writer.write_all(&hb)).await {
+                    Ok(Ok(())) => awaiting_reply = true,
+                    Ok(Err(err)) => {
+                        debug!(error = %err, "sentinel heartbeat write failed; reconnecting");
+                        return PumpEnd::Lost;
+                    }
+                    Err(_) => return PumpEnd::Silent,
+                }
+            }
             maybe_ev = rx.recv() => match maybe_ev {
                 Some(ev) => {
                     let bytes: [u8; EVENT_FRAME_LEN] = ev.encode();
@@ -124,16 +155,16 @@ pub(crate) async fn pump_connection(
                         Ok(Err(err)) => {
                             metrics::counter!("haldir_sentinel_events_dropped_total").increment(1);
                             debug!(error = %err, "sentinel event write failed; reconnecting");
-                            return (false, false);
+                            return PumpEnd::Lost;
                         }
                         Err(_) => {
                             metrics::counter!("haldir_sentinel_events_dropped_total").increment(1);
                             debug!("sentinel event write timed out; reconnecting");
-                            return (false, false);
+                            return PumpEnd::Silent;
                         }
                     }
                 }
-                None => return (true, false),
+                None => return PumpEnd::Stop,
             },
         }
     }

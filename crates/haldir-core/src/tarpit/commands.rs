@@ -147,6 +147,8 @@ fn check_segment_commands(
     let mut saw_python = false;
     let mut saw_python_c = false;
     let mut saw_powershell = false;
+    // Looked for once per segment, however often it names `socat`.
+    let mut runs_program: Option<bool> = None;
 
     for raw_tok in seg
         .split_ascii_whitespace()
@@ -205,7 +207,10 @@ fn check_segment_commands(
             "dash" => saw_shell = Some("dash -i"),
             "ksh" => saw_shell = Some("ksh -i"),
             "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => saw_powershell = true,
-            "socat" if seg.contains("exec:") || seg.contains("system:") => {
+            "socat"
+                if *runs_program
+                    .get_or_insert_with(|| seg.contains("exec:") || seg.contains("system:")) =>
+            {
                 return Err(SanitizerViolation::ReverseShell {
                     pattern: "socat exec",
                 });

@@ -1,5 +1,4 @@
-use std::fs::{self, Metadata, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -11,6 +10,9 @@ use crate::error::CliError;
 use crate::ops_cmd::resolve_sqlite_path_for_config;
 use crate::peer_bundle::{
     PeerEnrollBundle, decode_enroll_token, render_stealth_nftables, validate_enroll_bundle,
+};
+use crate::peer_files::{
+    Owner, StagedFile, create_public_dir, database_owner, existing_file_mode, existing_target, stage_file,
 };
 use crate::peer_toml_patch::{toml_str, toml_str_array, upsert_toml_section};
 
@@ -45,8 +47,9 @@ pub struct PeerApplyOutput {
 /// (validating with `HaldirConfig::from_toml` before swap), and optionally emits isolated
 /// `nftables` stealth rules and systemd `30-peer.conf` drop-in.
 ///
-/// Everything that can be refused is checked before the first write, so that a refused bundle
-/// leaves an enrolled node with the keys and certificates its peers know.
+/// Everything that can be refused is checked before the first write, and no file is replaced until all
+/// of them are written, so that a failure leaves an enrolled node with the keys and certificates its
+/// peers know. The private keys are given to the user of the daemon.
 pub fn run_peer_apply(opts: &PeerApplyOptions) -> Result<PeerApplyOutput, CliError> {
     let bundle = load_bundle(opts)?;
     let orig_toml = fs::read_to_string(&opts.config_path)
@@ -110,23 +113,27 @@ pub fn run_peer_apply(opts: &PeerApplyOptions) -> Result<PeerApplyOutput, CliErr
     let dropin_text =
         format!("[Service]\nEnvironment=\"HALDIR_PEER_SECRET_FILE={}\"\n", hmac_path.display());
 
-    let mut files: Vec<(&Path, &[u8], u32)> = vec![
-        (&ca_cert_path, bundle.ca_cert_pem.as_bytes(), 0o644),
-        (&node_cert_path, bundle.node_cert_pem.as_bytes(), 0o644),
-        (&node_key_path, bundle.node_key_pem.as_bytes(), 0o600),
-        (&hmac_path, hmac_text.as_bytes(), 0o600),
+    let service = database_owner(&db_path);
+    let mut files: Vec<(&Path, &[u8], u32, Option<Owner>)> = vec![
+        (&ca_cert_path, bundle.ca_cert_pem.as_bytes(), 0o644, None),
+        (&node_cert_path, bundle.node_cert_pem.as_bytes(), 0o644, None),
+        (&node_key_path, bundle.node_key_pem.as_bytes(), 0o600, service),
+        (&hmac_path, hmac_text.as_bytes(), 0o600, service),
     ];
-    files.extend(ml_dsa_keys.iter().map(|(path, pk)| (path.as_path(), pk.as_slice(), 0o644)));
+    files.extend(ml_dsa_keys.iter().map(|(path, pk)| (path.as_path(), pk.as_slice(), 0o644, None)));
     // The configuration comes after everything it refers to.
-    files.push((&opts.config_path, patched.as_bytes(), cfg_mode));
-    files.extend(opts.nft_out.as_deref().map(|out| (out, nft_text.as_bytes(), 0o644)));
-    files.extend(opts.systemd_dropin_out.as_deref().map(|out| (out, dropin_text.as_bytes(), 0o644)));
+    files.push((&opts.config_path, patched.as_bytes(), cfg_mode, None));
+    files.extend(opts.nft_out.as_deref().map(|out| (out, nft_text.as_bytes(), 0o644, None)));
+    files.extend(opts.systemd_dropin_out.as_deref().map(|out| (out, dropin_text.as_bytes(), 0o644, None)));
     for (target, ..) in &files {
         existing_target(target)?;
     }
-    for (target, bytes, mode) in files {
-        write_atomic_mode(target, bytes, mode)?;
-    }
+    create_public_dir(&pki_dir)?;
+    let staged = files
+        .into_iter()
+        .map(|(target, bytes, mode, owner)| stage_file(target, bytes, mode, owner))
+        .collect::<Result<Vec<_>, _>>()?;
+    staged.into_iter().try_for_each(StagedFile::commit)?;
 
     Ok(PeerApplyOutput {
         node_name: bundle.node_name,
@@ -156,63 +163,4 @@ fn load_bundle(opts: &PeerApplyOptions) -> Result<PeerEnrollBundle, CliError> {
         }
         (None, Some(tok)) => decode_enroll_token(tok),
     }
-}
-
-fn existing_file_mode(path: &Path) -> Option<u32> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o777)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
-}
-
-/// Metadata of the file that a write to `target` replaces, refusing what a file cannot replace: a
-/// symlink, a directory, or a path that leads through something else than directories.
-fn existing_target(target: &Path) -> Result<Option<Metadata>, CliError> {
-    match fs::symlink_metadata(target) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            Err(CliError::Config(format!("refusing to write through symlink `{}`", target.display())))
-        }
-        Ok(meta) if meta.is_dir() => {
-            Err(CliError::Config(format!("cannot write `{}`: it is a directory", target.display())))
-        }
-        Ok(meta) => Ok(Some(meta)),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(CliError::io(target, err)),
-    }
-}
-
-fn write_atomic_mode(target: &Path, bytes: &[u8], mode: u32) -> Result<(), CliError> {
-    let orig_meta = existing_target(target)?;
-    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|err| CliError::io(parent, err))?;
-    }
-    let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("haldir-peer");
-    let tmp = target.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    let _ = fs::remove_file(&tmp);
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    { use std::os::unix::fs::OpenOptionsExt; opts.mode(mode); }
-    let mut f = opts.open(&tmp).map_err(|err| CliError::io(&tmp, err))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
-        let _ = f.set_permissions(fs::Permissions::from_mode(mode));
-        if let Some(m) = &orig_meta { let _ = chown(&tmp, Some(m.uid()), Some(m.gid())); }
-    }
-    if let Err(err) = f.write_all(bytes).and_then(|()| f.sync_all()) {
-        let _ = fs::remove_file(&tmp);
-        return Err(CliError::io(&tmp, err));
-    }
-    drop(f);
-    fs::rename(&tmp, target).map_err(|err| {
-        let _ = fs::remove_file(&tmp);
-        CliError::io(target, err)
-    })
 }

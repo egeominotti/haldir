@@ -1,9 +1,12 @@
 pub(super) const STACK_DECODE_BYTES: usize = 512;
-pub(super) const MAX_FIELD_SCAN_BYTES: usize = 8192;
+/// How far a query, one cookie or another header value is read, as far as the largest body prefix.
+pub const MAX_FIELD_SCAN_BYTES: usize = 65_536;
 const MAX_PERCENT_PASSES: usize = 3;
 
 /// Decodes up to 3 percent-encoding passes (and `+` -> space on pass 1 if enabled) into a
 /// bounded stack or reusable heap buffer. Borrows `raw` zero-copy when no decoding is needed.
+///
+/// This is only the last form of a value. A scan for payloads needs [`visit_percent_forms`].
 pub(super) fn decode_percent_3pass<'a>(
     raw: &'a [u8],
     plus_as_space: bool,
@@ -15,17 +18,7 @@ pub(super) fn decode_percent_3pass<'a>(
     if !prefix.iter().any(|&b| b == b'%' || (plus_as_space && b == b'+')) {
         return prefix;
     }
-    let buf: &mut [u8] = if prefix.len() <= STACK_DECODE_BYTES {
-        let len = prefix.len();
-        if let Some(dst) = stack.get_mut(..len) {
-            dst.copy_from_slice(prefix);
-        }
-        stack.get_mut(..len).unwrap_or(&mut [])
-    } else {
-        scratch.clear();
-        scratch.extend_from_slice(prefix);
-        scratch.as_mut_slice()
-    };
+    let buf = copy_to_buffer(prefix, stack, scratch);
     let mut len = buf.len();
     for pass in 0..MAX_PERCENT_PASSES {
         let Some(slice) = buf.get_mut(..len) else { break };
@@ -36,6 +29,61 @@ pub(super) fn decode_percent_3pass<'a>(
         }
     }
     buf.get(..len).unwrap_or(&[])
+}
+
+/// Calls `visit` with each form of `raw` that a backend may work on: as sent, and after each of up
+/// to 3 passes of percent-decoding. A `form_encoded` value starts with the first pass, which every
+/// backend does, and which also turns `+` into a space.
+///
+/// The last form alone is not enough: `1%23 union select 2` is `1 % 23 UNION ...` to a database, and
+/// decoded once too often it is a number and a comment.
+pub(super) fn visit_percent_forms<T>(
+    raw: &[u8],
+    form_encoded: bool,
+    max_bytes: usize,
+    stack: &mut [u8; STACK_DECODE_BYTES],
+    scratch: &mut Vec<u8>,
+    mut visit: impl FnMut(&[u8]) -> Option<T>,
+) -> Option<T> {
+    let prefix = raw.get(..raw.len().min(max_bytes)).unwrap_or(raw);
+    if !has_escape(prefix) && !(form_encoded && prefix.contains(&b'+')) {
+        return visit(prefix);
+    }
+    // JSON is often sent as a form by mistake, and read as it is. An encoded form has none of these.
+    let is_encoded_form = form_encoded && !prefix.iter().any(|b| matches!(b, b' ' | b'"' | b'<' | b'>'));
+    if !is_encoded_form && let Some(found) = visit(prefix) {
+        return Some(found);
+    }
+    let buf = copy_to_buffer(prefix, stack, scratch);
+    let mut len = buf.len();
+    for pass in 1..=MAX_PERCENT_PASSES {
+        (len, _) = decode_pass_in_place(buf.get_mut(..len)?, pass == 1 && form_encoded);
+        let form = buf.get(..len)?;
+        let is_last = pass == MAX_PERCENT_PASSES || !has_escape(form);
+        let found = visit(form);
+        if found.is_some() || is_last {
+            return found;
+        }
+    }
+    None
+}
+
+fn has_escape(text: &[u8]) -> bool {
+    text.windows(3).any(|w| matches!(w, [b'%', high, low] if high.is_ascii_hexdigit() && low.is_ascii_hexdigit()))
+}
+
+fn copy_to_buffer<'a>(
+    prefix: &[u8],
+    stack: &'a mut [u8; STACK_DECODE_BYTES],
+    scratch: &'a mut Vec<u8>,
+) -> &'a mut [u8] {
+    if let Some(dst) = stack.get_mut(..prefix.len()) {
+        dst.copy_from_slice(prefix);
+        return dst;
+    }
+    scratch.clear();
+    scratch.extend_from_slice(prefix);
+    scratch.as_mut_slice()
 }
 
 fn decode_pass_in_place(buf: &mut [u8], plus_as_space: bool) -> (usize, bool) {
@@ -172,11 +220,12 @@ where
     if active { visit(cur.as_bytes()) } else { None }
 }
 
+pub(super) fn content_type<'a>(headers: &'a [(&'a str, &'a str)]) -> Option<&'a str> {
+    headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| *v)
+}
+
 pub(super) fn content_type_mime<'a>(headers: &'a [(&'a str, &'a str)]) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        .map(|(_, v)| v.split(';').next().unwrap_or(v).trim())
+    content_type(headers).map(|v| v.split(';').next().unwrap_or(v).trim())
 }
 
 pub(super) fn ends_with_ci(s: &str, suffix: &str) -> bool {
@@ -214,15 +263,17 @@ pub(super) fn has_dot_segment_with_params(raw_path: &str) -> bool {
         .any(|name| matches!(name, b"" | b"." | b".."))
 }
 
-pub(super) fn is_binary_mime(mime: &str) -> bool {
-    let b = mime.as_bytes();
-    let starts_ci = |p: &[u8]| b.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
-    let is_svg = b.windows(3).any(|w| w.eq_ignore_ascii_case(b"svg"));
-    (starts_ci(b"image/") && !is_svg)
-        || starts_ci(b"audio/")
-        || starts_ci(b"video/")
-        || starts_ci(b"font/")
+/// Media types of files, which a backend stores and does not read as text.
+pub fn is_binary_mime(mime: &str) -> bool {
+    let starts_ci = |p: &str| mime.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
+    let is_svg = mime.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"svg"));
+    (starts_ci("image/") && !is_svg)
+        || starts_ci("audio/")
+        || starts_ci("video/")
+        || starts_ci("font/")
         || mime.eq_ignore_ascii_case("application/octet-stream")
+        // A chunk of a resumable upload (tus).
+        || mime.eq_ignore_ascii_case("application/offset+octet-stream")
         || mime.eq_ignore_ascii_case("application/pdf")
         || mime.eq_ignore_ascii_case("application/zip")
         || mime.eq_ignore_ascii_case("application/gzip")

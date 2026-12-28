@@ -17,11 +17,7 @@ fn symbolic_sentinel_policy(
     allow_v6: Ipv6Net,
     allow_v6_host: Ipv6Net,
 ) -> HaldirConfig {
-    let mode = if kani::any::<bool>() {
-        SentinelMode::Shadow
-    } else {
-        SentinelMode::Tarpit
-    };
+    let mode = if kani::any::<bool>() { SentinelMode::Shadow } else { SentinelMode::Tarpit };
     let ipv6_prefix_ban_len = if kani::any::<bool>() {
         None
     } else {
@@ -55,6 +51,7 @@ fn symbolic_sentinel_policy(
             peer_revoked_node_ids: Vec::new(),
             peer_tls_revoked_serials: Vec::new(),
             upstream_url: None,
+            preserve_host: false,
             proxy_protocol_v2: false,
             inline_proxy_permits: 1,
             max_connections_per_ip: 64,

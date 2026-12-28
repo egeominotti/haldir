@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::error::CliError;
+use crate::peer_unsaved::AntiEntropyMemory;
 use crate::runtime_wiring::now_unix_ms;
 use crate::secrets::LoadedSecrets;
 
@@ -94,8 +95,7 @@ pub(crate) fn spawn_peer_anti_entropy(
     });
 
     tasks.push(tokio::spawn(async move {
-        let mut peer_was_down: HashMap<String, bool> = HashMap::new();
-        let mut last_requeue_ms = 0u64;
+        let mut memory = AntiEntropyMemory::default();
 
         tokio::select! {
             () = tokio::time::sleep(INITIAL_BOOT_DELAY) => {}
@@ -108,7 +108,7 @@ pub(crate) fn spawn_peer_anti_entropy(
                 .map_or_else(|| Arc::clone(&fallback_policy), HttpReloadHandle::current_policy);
             let stats = run_anti_entropy_once(
                 &client, &self_node_id, &policy, &ban_table, &store,
-                &mut peer_was_down, &mut last_requeue_ms, now_unix_ms(),
+                &mut memory, now_unix_ms(),
             ).await;
             if stats.bans_synced > 0 || stats.dead_letters_requeued > 0 {
                 info!(
@@ -138,11 +138,11 @@ pub async fn run_anti_entropy_once(
     policy: &HaldirConfig,
     ban_table: &BanTable,
     store: &SqliteStore,
-    peer_was_down: &mut HashMap<String, bool>,
-    last_requeue_ms: &mut u64,
+    memory: &mut AntiEntropyMemory,
     now_ms: u64,
 ) -> AntiEntropyPassStats {
     let mut stats = AntiEntropyPassStats::default();
+    memory.save_rest(ban_table, store, now_ms).await;
     let existing = existing_active_keys(ban_table, now_ms);
     let mut seen_this_pass = existing;
     let pull_snapshots = policy.enforce.peer_anti_entropy_secs > 0;
@@ -162,7 +162,7 @@ pub async fn run_anti_entropy_once(
         match fetched {
             Ok(snap_opt) => {
                 stats.peers_reached += 1;
-                if peer_was_down.insert(peer_url.clone(), false) == Some(true) {
+                if memory.peer_was_down.insert(peer_url.clone(), false) == Some(true) {
                     any_recovered_from_down = true;
                 }
                 if let Some(snap) = snap_opt {
@@ -200,10 +200,7 @@ pub async fn run_anti_entropy_once(
                         }
                         seen_this_pass.insert(key);
                         let audit = build_anti_entropy_audit(&cmd, &snap.origin_node_id, now_ms);
-                        if let Err(err) = store.record_peer_sync_durable_async(&cmd, &audit).await {
-                            warn!(error = %err, "failed to persist anti-entropy peer ban");
-                            continue;
-                        }
+                        if !memory.save(store, cmd, audit).await { continue; }
                         metrics::counter!("haldir_peer_anti_entropy_synced_total").increment(1);
                         stats.bans_synced += 1;
                     }
@@ -211,7 +208,7 @@ pub async fn run_anti_entropy_once(
             }
             Err(err) => {
                 stats.peers_failed += 1;
-                peer_was_down.insert(peer_url.clone(), true);
+                memory.peer_was_down.insert(peer_url.clone(), true);
                 warn!(peer = %peer_url, error = %err, "peer anti-entropy probe failed");
             }
         }
@@ -219,13 +216,13 @@ pub async fn run_anti_entropy_once(
 
     if policy.enforce.peer_self_heal_dead_letters
         && stats.peers_reached > 0
-        && (any_recovered_from_down || now_ms.saturating_sub(*last_requeue_ms) >= requeue_cooldown_ms)
+        && (any_recovered_from_down || now_ms.saturating_sub(memory.last_requeue_ms) >= requeue_cooldown_ms)
         && let Ok(counts) = store.count_rows_async().await
         && counts.outbox_dead_letter > 0
         && let Ok(requeued) = store.requeue_unexpired_dead_letters_async(now_ms).await
         && requeued > 0
     {
-        *last_requeue_ms = now_ms;
+        memory.last_requeue_ms = now_ms;
         stats.dead_letters_requeued = requeued;
         metrics::counter!("haldir_peer_self_heal_requeued_total").increment(requeued as u64);
     }

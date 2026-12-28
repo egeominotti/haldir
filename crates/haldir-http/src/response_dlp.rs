@@ -9,11 +9,12 @@ use haldir_core::policy::MAX_RESPONSE_DLP_MAX_BYTES;
 use haldir_core::{
     ActorClass, AuditRecord, CanaryKind, CanaryTripRecord, ContainmentState, EnforcementCommand,
     HaldirConfig, ResponseLeakFinding, WafMode, drop_action_for_ip, inspect_response_leak,
-    normalize_path, tarpit_action_for_actor,
+    normalize_path, tarpit_action_for_actor, audit_safe_path,
 };
+use haldir_storage::TripToSave;
 
 use crate::discovery_bait::{is_json_content_type, media_type};
-use crate::persist::{deterministic_canary_id, now_unix_ms, sha256_bytes};
+use crate::persist::{deterministic_canary_id, now_unix_ms, persist_trip, sha256_bytes};
 use crate::state::{HttpState, RequestContext};
 use crate::stealth_bait::{BufferOutcome, buffer_bounded_stream};
 use crate::tarpit_sink::serve_tarpit_sink_or_maze;
@@ -83,7 +84,7 @@ pub(crate) async fn inspect_inline_response(
     if is_part && effective_dlp_mode(policy) != WafMode::Detect
         && is_unjudgeable_part(out_headers, range_asked, max_bytes)
     {
-        tracing::debug!(client_ip = %ctx.client_ip, path, "refused a byte range that response DLP cannot judge");
+        tracing::debug!(client_ip = %ctx.client_ip, path = %haldir_core::audit_safe_path(path), "refused a byte range that response DLP cannot judge");
         // Clients answer a 416 by asking for the whole, and that can be judged.
         return Err((StatusCode::RANGE_NOT_SATISFIABLE, [(CACHE_CONTROL, "no-store")]).into_response());
     }
@@ -140,7 +141,7 @@ fn enforce_dlp_finding(
         leak_fingerprint = finding.fingerprint,
         dlp_mode = effective_mode.as_str(),
         client_ip = %ctx.client_ip,
-        path,
+        path = %audit_safe_path(path),
         shadow_mode = policy.shadow_mode,
         "response exfiltration DLP guard triggered"
     );
@@ -175,7 +176,7 @@ fn enforce_dlp_finding(
     let cmd = EnforcementCommand::new(action.clone(), Some(canary_id), epoch_window, now_ms, ttl_secs);
     state.ban_table.apply_batch(std::slice::from_ref(&cmd), now_ms);
 
-    if let Some(store) = state.store.clone() {
+    if state.store.is_some() {
         let reason = format!("response_dlp:{}:{}", finding.kind.as_str(), finding.fingerprint);
         let token_hash = sha256_bytes(format!("{reason}:{}", ctx.client_ip).as_bytes());
         let trip = CanaryTripRecord {
@@ -201,20 +202,7 @@ fn enforce_dlp_finding(
             shadow_mode: policy.shadow_mode,
             reason,
         };
-        match state.persist_permits.clone().try_acquire_owned() {
-            Ok(permit) => {
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    if let Err(err) = store.record_offense_trip_async(&trip, &[cmd], &audit, offense.record).await {
-                        tracing::warn!(error = %err, "failed to persist response DLP enforcement to SQLite");
-                    }
-                });
-            }
-            Err(_) => {
-                metrics::counter!("haldir_persist_dropped_total").increment(1);
-                tracing::warn!("async persistence bulkhead saturated; retaining immediate DLP BanTable enforcement");
-            }
-        }
+        persist_trip(state, TripToSave { trip, cmds: vec![cmd], audit, offense: offense.record });
     }
 
     match effective_mode {

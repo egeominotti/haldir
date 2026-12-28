@@ -452,6 +452,10 @@ fn sandbox_plan_collects_required_paths_and_skips_external_firewall() {
         "missing /sys/fs/bpf in {:?}",
         plan.rw_paths
     );
+    let cpu_list = PathBuf::from("/sys/devices/system/cpu/possible");
+    assert!(plan.ro_paths.contains(&cpu_list), "XDP packet counters cannot be read without {cpu_list:?}: {:?}", plan.ro_paths);
+    let without_xdp = build_sandbox_plan(&HaldirConfig::default(), None);
+    assert!(!without_xdp.ro_paths.contains(&cpu_list), "{:?}", without_xdp.ro_paths);
 
     for expected_ro in [&conf_dir, &tls_live_dir, &tet_log_dir, &ebpf_obj_dir] {
         assert!(

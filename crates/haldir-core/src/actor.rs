@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 use ipnet::{IpNet, Ipv4Net};
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,17 @@ fn is_trusted_proxy(peer_ip: IpAddr, trusted_proxies: &[IpNet]) -> bool {
     trusted_proxies.iter().any(|net| net.contains(&canonical))
 }
 
+/// Reads one address from a header in which a proxy names its client. Some proxies add the port
+/// (`203.0.113.9:50123`, `[2001:db8::9]:50123`) or only the brackets of an IPv6 address.
+pub fn parse_forwarded_ip(raw: &str) -> Option<IpAddr> {
+    let raw = raw.trim();
+    raw.parse::<IpAddr>()
+        .or_else(|_| raw.parse::<SocketAddr>().map(|addr| addr.ip()))
+        .ok()
+        .or_else(|| raw.strip_prefix('[')?.strip_suffix(']')?.parse::<Ipv6Addr>().ok().map(IpAddr::V6))
+        .map(canonical_ip)
+}
+
 /// Resolves the effective client IP from `X-Forwarded-For` only when `peer_ip` belongs
 /// to `trusted_proxies`. Multi-hop lists are walked right-to-left to stop at the first
 /// untrusted hop and prevent left-side spoofing.
@@ -81,14 +92,12 @@ pub fn resolve_client_ip(
 
     let mut last_valid: Option<IpAddr> = None;
     for part in header_value.rsplit(',') {
-        let trimmed = part.trim();
-        if trimmed.is_empty() {
+        if part.trim().is_empty() {
             continue;
         }
-        let Ok(parsed) = trimmed.parse::<IpAddr>() else {
+        let Some(ip) = parse_forwarded_ip(part) else {
             break;
         };
-        let ip = canonical_ip(parsed);
         last_valid = Some(ip);
         if !is_trusted_proxy(ip, trusted_proxies) {
             return ip;

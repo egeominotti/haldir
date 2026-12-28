@@ -1,163 +1,24 @@
-use std::borrow::Cow;
-
-const MAX_TAG_SCAN_BYTES: usize = 512;
-
-const DOM_EVENTS: &[&[u8]] = &[
-    b"onload", b"onerror", b"onclick", b"ondblclick", b"onmousedown", b"onmouseup",
-    b"onmouseover", b"onmousemove", b"onmouseout", b"onmouseenter", b"onmouseleave",
-    b"onkeydown", b"onkeyup", b"onkeypress", b"onfocus", b"onfocusin", b"onfocusout",
-    b"onblur", b"onchange", b"oninput", b"onsubmit", b"onreset", b"onselect", b"onscroll",
-    b"onresize", b"onunload", b"onbeforeunload", b"onhashchange", b"onpopstate", b"ontoggle",
-    b"onbeforetoggle", b"onstart", b"onfinish", b"onbounce", b"onshow", b"onbegin", b"onend",
-    b"onrepeat", b"onanimationstart", b"onanimationend", b"ontransitionend", b"onpointerdown",
-    b"onpointerup", b"onpointerover", b"onpointerenter", b"onpointermove", b"ontouchstart",
-    b"ontouchend", b"ondrag", b"ondragstart", b"ondragover", b"ondrop", b"oncopy", b"oncut",
-    b"onpaste", b"oncontextmenu", b"onwheel", b"onplay", b"onpause", b"onended", b"oncanplay",
-    b"onloadeddata", b"onloadedmetadata", b"oninvalid", b"onmessage", b"onpageshow",
-];
-
-/// Attributes whose value a browser follows as a URL.
-const URL_ATTRS: &[&[u8]] = &[
-    b"href", b"xlink:href", b"src", b"action", b"formaction", b"data", b"to", b"values",
-];
-
-/// Named character references for the characters of a scheme and of a call.
-const CHAR_REFS: &[(&[u8], u8)] = &[
-    (b"colon;", b':'), (b"Tab;", b'\t'), (b"NewLine;", b'\n'), (b"lpar;", b'('), (b"grave;", b'`'),
-    (b"DiacriticalGrave;", b'`'), (b"equals;", b'='), (b"lsqb;", b'['), (b"lbrack;", b'['),
-];
+use super::xss_tags::{scan_attribute_breakout, scan_html_tags};
 
 /// Pure Sans-IO structural HTML/JS XSS detector (zero regex, 0% FP on prose/math/JSON).
 pub(super) fn detect_syntactic_xss(input: &[u8]) -> Option<&'static str> {
     if input.len() < 6 { return None; }
-    scan_html_tags(input)
+    scan_html_tags(input, true)
         .or_else(|| scan_uri_schemes(input))
         .or_else(|| scan_js_sink_breakout(input))
+        .or_else(|| scan_attribute_breakout(input))
 }
 
-fn scan_html_tags(input: &[u8]) -> Option<&'static str> {
-    // Reading only tags outside the last one read to their real end keeps the scan linear.
-    let mut read_to = 0usize;
-    let mut i = 0usize;
-    while i < input.len() {
-        if input.get(i) != Some(&b'<') { i += 1; continue; }
-        let mut j = i + 1;
-        let is_closing = input.get(j) == Some(&b'/');
-        if is_closing { j += 1; }
-        let start = j;
-        while input.get(j).is_some_and(|c| !c.is_ascii_whitespace() && !matches!(c, b'/' | b'>' | b'<')) { j += 1; }
-        let tag = input.get(start..j).unwrap_or(&[]);
-        let delim = input.get(j).copied();
-        if tag.is_empty()
-            || !tag.first().is_some_and(u8::is_ascii_alphabetic)
-            || !matches!(delim, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | 0x0c))
-        {
-            i = j.max(i + 1);
-            continue;
-        }
-        if eq_ci(tag, b"script") { return Some("xss:script_tag"); }
-        if !is_closing && eq_ci(tag, b"iframe") { return Some("xss:iframe_tag"); }
-        if !is_closing && delim != Some(b'>') {
-            let end = if j >= read_to { input.len() } else { (j + MAX_TAG_SCAN_BYTES).min(input.len()) };
-            match scan_tag_attributes(input.get(j..end).unwrap_or(&[])) {
-                Err(fp) => return Some(fp),
-                Ok(len) => read_to = read_to.max(j + len),
-            }
-        }
-        i = j;
-    }
-    None
+/// Like [`detect_syntactic_xss`], for a path. Broken links of the site itself end in
+/// `/javascript:void(0)` or in the `<iframe>` of a video, and no page runs either from there.
+pub(super) fn detect_xss_in_path(input: &[u8]) -> Option<&'static str> {
+    if input.len() < 6 { return None; }
+    scan_html_tags(input, false)
+        .or_else(|| scan_js_sink_breakout(input))
+        .or_else(|| scan_attribute_breakout(input))
 }
 
-/// Reads attributes the way a browser does: only the closing quote ends a quoted value, and an
-/// `=` where a name is expected starts the name. Returns the length of the attributes, or the
-/// fingerprint of the first dangerous one.
-fn scan_tag_attributes(slice: &[u8]) -> Result<usize, &'static str> {
-    let mut i = 0usize;
-    while let Some(&b) = slice.get(i) {
-        if b == b'>' { break; }
-        if b.is_ascii_whitespace() || b == b'/' { i += 1; continue; }
-        let start = i;
-        i += 1;
-        while slice.get(i).is_some_and(|c| !c.is_ascii_whitespace() && !matches!(c, b'/' | b'>' | b'=')) { i += 1; }
-        // A quote in a name can close a value of the page around this input: `<b "onerror=…`.
-        let name = slice.get(start..i).unwrap_or(&[]);
-        let attr = name.rsplit(|c| matches!(c, b'\'' | b'"')).next().unwrap_or(name);
-        while slice.get(i).is_some_and(u8::is_ascii_whitespace) { i += 1; }
-        if slice.get(i) != Some(&b'=') { continue; }
-        if DOM_EVENTS.iter().any(|&ev| eq_ci(attr, ev)) {
-            return Err("xss:event_handler");
-        }
-        i += 1;
-        while slice.get(i).is_some_and(u8::is_ascii_whitespace) { i += 1; }
-        let (val_start, val_end) = if let Some(&q) = slice.get(i).filter(|&&c| c == b'\'' || c == b'"') {
-            i += 1;
-            let s = i;
-            while slice.get(i).is_some_and(|&c| c != q) { i += 1; }
-            let e = i;
-            if slice.get(i) == Some(&q) { i += 1; }
-            (s, e)
-        } else {
-            let s = i;
-            while slice.get(i).is_some_and(|&c| !c.is_ascii_whitespace() && c != b'>') { i += 1; }
-            (s, i)
-        };
-        let value = decode_char_refs(slice.get(val_start..val_end).unwrap_or(&[]));
-        if is_unlisted_handler(attr, &value) {
-            return Err("xss:event_handler");
-        }
-        if (URL_ATTRS.iter().any(|&a| eq_ci(attr, a)) && starts_with_script_scheme(&value))
-            || scan_uri_schemes(&value).is_some()
-        {
-            return Err("xss:uri_scheme");
-        }
-    }
-    Ok(i)
-}
-
-/// An `on…` name outside `DOM_EVENTS` may be plain data (`<device online="true">`), so its value
-/// has to contain what a handler needs to call or assign something.
-fn is_unlisted_handler(attr: &[u8], value: &[u8]) -> bool {
-    attr.len() >= 5
-        && attr.get(..2).is_some_and(|p| eq_ci(p, b"on"))
-        && attr.iter().all(u8::is_ascii_alphabetic)
-        && value.iter().any(|c| matches!(c, b'(' | b'`' | b'=' | b'['))
-}
-
-fn starts_with_script_scheme(value: &[u8]) -> bool {
-    let start = value.iter().position(|&c| c > b' ').unwrap_or(0);
-    [b"javascript:".as_slice(), b"vbscript:"]
-        .iter()
-        .any(|s| match_scheme_ignoring_ctrl(value, start, s).is_some())
-}
-
-/// Decodes the character references that can hide a scheme or a call in an attribute value.
-fn decode_char_refs(value: &[u8]) -> Cow<'_, [u8]> {
-    if !value.contains(&b'&') { return Cow::Borrowed(value); }
-    let mut out = Vec::with_capacity(value.len());
-    let mut rest = value;
-    while let Some((&b, tail)) = rest.split_first() {
-        let (byte, next) = if b == b'&' { char_ref(tail).unwrap_or((b, tail)) } else { (b, tail) };
-        out.push(byte);
-        rest = next;
-    }
-    Cow::Owned(out)
-}
-
-/// Parses the reference after `&` and returns its byte and the remaining input.
-fn char_ref(s: &[u8]) -> Option<(u8, &[u8])> {
-    if let Some(number) = s.strip_prefix(b"#") {
-        let (digits, radix) = match number { [b'x' | b'X', hex @ ..] => (hex, 16), _ => (number, 10) };
-        let len = digits.iter().take_while(|c| char::from(**c).is_digit(radix)).count();
-        let (digits, rest) = digits.split_at_checked(len).filter(|_| len > 0)?;
-        let code = digits.iter().filter_map(|c| char::from(*c).to_digit(radix))
-            .fold(0u32, |acc, d| acc.saturating_mul(radix).saturating_add(d));
-        return Some((u8::try_from(code).ok()?, rest.strip_prefix(b";").unwrap_or(rest)));
-    }
-    CHAR_REFS.iter().find_map(|&(name, byte)| Some((byte, s.strip_prefix(name)?)))
-}
-
-fn scan_uri_schemes(input: &[u8]) -> Option<&'static str> {
+pub(super) fn scan_uri_schemes(input: &[u8]) -> Option<&'static str> {
     // End of the text already searched for code, and whether code was found there.
     let mut searched: Option<(usize, bool)> = None;
     for i in 0..input.len() {
@@ -224,7 +85,7 @@ fn find_glued_code(input: &[u8], from: usize) -> (usize, bool) {
     (input.len(), false)
 }
 
-fn match_scheme_ignoring_ctrl(input: &[u8], mut i: usize, needle: &[u8]) -> Option<usize> {
+pub(super) fn match_scheme_ignoring_ctrl(input: &[u8], mut i: usize, needle: &[u8]) -> Option<usize> {
     let mut n = 0usize;
     while n < needle.len() {
         let &b = input.get(i)?;
@@ -241,17 +102,13 @@ fn scan_js_sink_breakout(input: &[u8]) -> Option<&'static str> {
     if !input.iter().any(|&b| matches!(b, b';' | b'\'' | b'"' | b'<' | b'(' | b'=' | b'+')) {
         return None;
     }
-    for &sink in SINKS {
-        if let Some(pos) = find_ci_subslice(input, sink) {
-            let prev = pos.checked_sub(1).and_then(|p| input.get(p).copied());
-            if prev.is_some_and(|c| c.is_ascii_alphanumeric()) { continue; }
-            if sink == b"eval(" && !matches!(prev, Some(b';' | b'\'' | b'"' | b'(' | b'=' | b'+' | b'-' | b',' | b':')) {
-                continue;
-            }
-            return Some("xss:js_sink");
-        }
-    }
-    None
+    let is_code = |sink: &[u8], pos: usize| match pos.checked_sub(1).and_then(|p| input.get(p)) {
+        _ if !input.get(pos..pos + sink.len()).is_some_and(|w| eq_ci(w, sink)) => false,
+        Some(c) if c.is_ascii_alphanumeric() => false,
+        prev => sink != b"eval(" || matches!(prev, Some(b';' | b'\'' | b'"' | b'(' | b'=' | b'+' | b'-' | b',' | b':')),
+    };
+    let found = SINKS.iter().any(|sink| (0..input.len()).any(|pos| is_code(sink, pos)));
+    found.then_some("xss:js_sink")
 }
 
 pub(super) fn find_ci_subslice(haystack: &[u8], lower_needle: &[u8]) -> Option<usize> {

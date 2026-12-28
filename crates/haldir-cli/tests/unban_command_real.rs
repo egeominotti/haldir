@@ -196,6 +196,24 @@ async fn an_address_inside_a_banned_network_is_not_reported_as_unbanned() {
     assert!(!live.blocked("2001:db8:1:2::5"));
 }
 
+/// `haldir bans ban-cidr` only saves the ban. Until the outbox worker has told the ban table, the
+/// network is not blocked yet, but it will be.
+#[tokio::test]
+async fn a_network_ban_that_is_on_its_way_is_named() {
+    let live = Live::start(&[]).await;
+    let net = "203.0.113.0/24";
+    for round in 0..5 {
+        ban_cidr_cmd(&live.cfg_path, &live.cfg, net.parse().expect("net"), 3_600).expect("ban");
+        let out = live.unban("203.0.113.7").await;
+        assert_eq!((&out["status"], &out["still_covered_by"]), (&json!("not_banned"), &json!([net])), "round {round}");
+        let out = live.unban(net).await;
+        assert_eq!((&out["status"], &out["still_covered_by"]), (&json!("unbanned"), &json!([])), "round {round}");
+        // Longer than the worker waits between two looks: the ban does not arrive after its unban.
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert!(!live.blocked("203.0.113.7"), "round {round}");
+    }
+}
+
 #[tokio::test]
 async fn lifting_the_address_ban_does_not_hide_the_network_ban_above_it() {
     let live = Live::start(&[drop_ip_action(ATTACKER), drop_net_action("198.51.100.0/24")]).await;

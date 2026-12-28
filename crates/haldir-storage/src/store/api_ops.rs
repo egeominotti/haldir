@@ -273,22 +273,6 @@ impl SqliteStore {
         })
         .await
     }
-
-    /// Deletes the oldest `audit_events` and `canary_trips` beyond the newest `max_rows` of each
-    /// table, in short transactions that let other writers in between, and returns how many were
-    /// removed. Bans and undelivered outbox rows (with their trips) are never touched.
-    pub async fn prune_excess_events_async(&self, max_rows: u64) -> Result<u64, StorageError> {
-        let mut total = 0u64;
-        loop {
-            let removed = self
-                .call_async(|reply| StoreMsg::PruneExcessEvents { max_rows, reply })
-                .await?;
-            if removed == 0 {
-                return Ok(total);
-            }
-            total = total.saturating_add(removed);
-        }
-    }
 }
 
 fn now_ms() -> u64 {

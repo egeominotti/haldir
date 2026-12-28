@@ -7,6 +7,7 @@ use std::time::Duration;
 use haldir_core::{ProxyV2Parse, parse_proxy_v2_header};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 
 const MAX_PROXY_V2_BUF: usize = 512;
 
@@ -44,18 +45,32 @@ pub(crate) async fn read_proxy_v2_preamble(
     }
 }
 
+/// The connection of a client, for as long as the session lasts.
 pub(crate) struct PrefixedIo {
     prefix: Vec<u8>,
     pos: usize,
-    inner: TcpStream,
+    inner: Option<TcpStream>,
+    wrote: bool,
+    back: Option<oneshot::Sender<TcpStream>>,
 }
 
 impl PrefixedIo {
-    pub(crate) fn new(prefix: Vec<u8>, inner: TcpStream) -> Self {
-        Self {
-            prefix,
-            pos: 0,
-            inner,
+    /// The second value gets the connection back when the session has ended, if anything was sent on it.
+    pub(crate) fn new(prefix: Vec<u8>, inner: TcpStream) -> (Self, oneshot::Receiver<TcpStream>) {
+        let (back, ended) = oneshot::channel();
+        (Self { prefix, pos: 0, inner: Some(inner), wrote: false, back: Some(back) }, ended)
+    }
+
+    /// The connection is there until `drop`.
+    fn inner(&mut self) -> io::Result<Pin<&mut TcpStream>> {
+        self.inner.as_mut().map(Pin::new).ok_or_else(|| io::ErrorKind::NotConnected.into())
+    }
+}
+
+impl Drop for PrefixedIo {
+    fn drop(&mut self) {
+        if let (true, Some(inner), Some(back)) = (self.wrote, self.inner.take(), self.back.take()) {
+            let _ = back.send(inner);
         }
     }
 }
@@ -73,7 +88,7 @@ impl AsyncRead for PrefixedIo {
             self.pos += to_copy;
             return Poll::Ready(Ok(()));
         }
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        self.inner()?.poll_read(cx, buf)
     }
 }
 
@@ -83,14 +98,15 @@ impl AsyncWrite for PrefixedIo {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        self.wrote = true;
+        self.inner()?.poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        self.inner()?.poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        self.inner()?.poll_shutdown(cx)
     }
 }

@@ -98,6 +98,26 @@ tests:
         eval_time: 16m
         exp_samples: []
 
+  - name: trips that wait for a locked database raise the alert before they are dropped
+    interval: 15s
+    input_series:
+      - series: 'haldir_runtime_up{instance="a:9090",job="haldir"}'
+        values: '1x100'
+      - series: 'haldir_persist_waiting{instance="a:9090",job="haldir"}'
+        values: '0x7 2x1 0x30 3x20 0x40'
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing"})'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing"})'
+        eval_time: 13m
+        exp_samples:
+          - labels: '{alertname="HaldirPersistBackpressure"}'
+            value: 1
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing"})'
+        eval_time: 17m
+        exp_samples: []
+
   - name: a new label value is an event even when the metric already exists
     interval: 15s
     input_series:
@@ -147,3 +167,31 @@ tests:
       - expr: 'count by (alertname) (ALERTS{alertname!="HaldirRuntimeDown"})'
         eval_time: 18m
         exp_samples: []
+
+  # `fw` runs with an nftables backend, which switches Landlock off on purpose. `old` is a Haldir that
+  # does not export the reason yet.
+  - name: a lost sandbox alerts, one that is off for the firewall backend does not
+    interval: 15s
+    input_series:
+      - series: 'haldir_landlock_enforced{instance="ok:9090",job="haldir"}'
+        values: '1x60'
+      - series: 'haldir_landlock_skipped_for_firewall{instance="ok:9090",job="haldir"}'
+        values: '0x60'
+      - series: 'haldir_landlock_enforced{instance="fw:9090",job="haldir"}'
+        values: '0x60'
+      - series: 'haldir_landlock_skipped_for_firewall{instance="fw:9090",job="haldir"}'
+        values: '1x60'
+      - series: 'haldir_landlock_enforced{instance="lost:9090",job="haldir"}'
+        values: '0x60'
+      - series: 'haldir_landlock_skipped_for_firewall{instance="lost:9090",job="haldir"}'
+        values: '0x60'
+      - series: 'haldir_landlock_enforced{instance="old:9090",job="haldir"}'
+        values: '0x60'
+    promql_expr_test:
+      - expr: 'count by (instance) (ALERTS{alertname="HaldirLandlockDisabled",alertstate="firing"})'
+        eval_time: 10m
+        exp_samples:
+          - labels: '{instance="lost:9090"}'
+            value: 1
+          - labels: '{instance="old:9090"}'
+            value: 1

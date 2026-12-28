@@ -1,9 +1,9 @@
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, TransactionBehavior};
 
 use crate::store::StorageError;
 
 /// Latest embedded schema version applied by [`apply_migrations`].
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS actors (
@@ -181,12 +181,19 @@ WHERE bans.target IS NOT NULL
 GROUP BY drivers.name, bans.target;
 "#;
 
+/// Only adds an index. Without it, removing an actor reads all sessions, twice.
+const INDEX_ONLY: u32 = 6;
+const MIGRATION_V6_SQL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_sessions_actor ON sessions (actor_key);
+"#;
+
 const MIGRATIONS: &[(u32, &str)] = &[
     (1, MIGRATION_V1_SQL),
     (2, MIGRATION_V2_SQL),
     (3, MIGRATION_V3_SQL),
     (4, MIGRATION_V4_SQL),
     (5, MIGRATION_V5_SQL),
+    (INDEX_ONLY, MIGRATION_V6_SQL),
 ];
 
 /// Applies all embedded forward-only schema migrations idempotently inside `BEGIN IMMEDIATE`
@@ -200,16 +207,24 @@ pub fn apply_migrations(conn: &mut Connection, applied_at_ms: i64) -> Result<(),
     )?;
 
     for &(version, sql) in MIGRATIONS {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let already_applied: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
             [i64::from(version)],
             |row| row.get(0),
         )?;
         if !already_applied {
-            tx.execute_batch(sql)?;
+            match tx.execute_batch(sql) {
+                // The sessions are damaged. The version before ran on such a database, so the daemon
+                // starts without the index: it has the bans to enforce.
+                Err(err) if version == INDEX_ONLY && err.sqlite_error_code() == Some(ErrorCode::DatabaseCorrupt) => {
+                    tx.rollback()?;
+                    tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                }
+                done => done?,
+            }
             tx.execute(
-                "INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
                 (i64::from(version), applied_at_ms),
             )?;
         }

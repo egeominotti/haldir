@@ -12,6 +12,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
+use crate::closing::close;
 use crate::elastic::handle_elastic_connection;
 use crate::mysql::handle_mysql_connection;
 use crate::persist::{
@@ -214,7 +215,7 @@ async fn run_listener(
                 if changed.is_err() || *shutdown_rx.borrow() { break; }
             }
             accepted = listener.accept() => {
-                let (stream, remote_addr) = match accepted {
+                let (mut stream, remote_addr) = match accepted {
                     Ok(pair) => pair,
                     Err(err) => {
                         warn!(service, error = %err, "decoy TCP accept error");
@@ -243,11 +244,12 @@ async fn run_listener(
                 conns.spawn(async move {
                     let (_g, _ip) = (global_permit, ip_permit);
                     match kind {
-                        ServiceKind::Redis => handle_redis_connection(stream, client_ip, st, idle_timeout, conn_rx).await,
-                        ServiceKind::Mysql => handle_mysql_connection(stream, client_ip, st, idle_timeout, conn_rx).await,
-                        ServiceKind::Postgres => handle_postgres_connection(stream, client_ip, st, idle_timeout, conn_rx).await,
-                        ServiceKind::Elasticsearch => handle_elastic_connection(stream, client_ip, st, idle_timeout, conn_rx).await,
+                        ServiceKind::Redis => handle_redis_connection(&mut stream, client_ip, st, idle_timeout, conn_rx).await,
+                        ServiceKind::Mysql => handle_mysql_connection(&mut stream, client_ip, st, idle_timeout, conn_rx).await,
+                        ServiceKind::Postgres => handle_postgres_connection(&mut stream, client_ip, st, idle_timeout, conn_rx).await,
+                        ServiceKind::Elasticsearch => handle_elastic_connection(&mut stream, client_ip, st, idle_timeout, conn_rx).await,
                     }
+                    close(stream).await;
                 });
             }
         }

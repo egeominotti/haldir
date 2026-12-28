@@ -63,6 +63,21 @@ fn stack_discovery_detects_all_major_proxies_and_application_stacks() {
     assert_eq!(ap.profile, InitProfile::Api);
     assert!(ap.detected_stacks.iter().any(|s| s == "laravel"));
 
+    // WordPress, and Laravel's `public`, answer under addresses without script names.
+    std::fs::write(wp_root.join("var/www/shop/wp-login.php"), "<?php").expect("wp");
+    std::fs::create_dir_all(wp_root.join("var/www/shop/wp-admin")).expect("mkdir");
+    std::fs::write(wp_root.join("var/www/shop/wp-admin/edit.php"), "<?php").expect("wp");
+    std::fs::create_dir_all(ap_root.join("var/www/laravel/public")).expect("mkdir");
+    std::fs::write(ap_root.join("var/www/laravel/public/index.php"), "<?php").expect("laravel");
+    for (root, bin) in [(&wp_root, &wp_bin), (&ap_root, &ap_bin)] {
+        assert!(!discover_host_stack_from(root, std::slice::from_ref(bin)).script_pages, "{root:?}");
+    }
+    // A shop with a script for each page beside them does not.
+    std::fs::create_dir_all(wp_root.join("var/www/old-shop")).expect("mkdir");
+    std::fs::write(wp_root.join("var/www/old-shop/product_info.php"), "<?php").expect("shop");
+    let both = discover_host_stack_from(&wp_root, std::slice::from_ref(&wp_bin));
+    assert_eq!((both.profile, both.script_pages), (InitProfile::Wordpress, true));
+
     // 3. Nginx + Node/Next.js + Python FastAPI/Gunicorn + Java Spring + Ruby Rails
     let poly_root = dir.path().join("poly_root");
     let poly_bin = dir.path().join("poly_bin");
@@ -115,10 +130,13 @@ fn init_auto_generates_production_hardened_config_and_cli_flag_works() {
     assert_eq!(cfg.waf.login_attempt_limit, 150);
     assert!(cfg.waf.response_dlp_enabled, "--auto must enable Response DLP");
     assert_eq!(cfg.enforce.ipv6_prefix_ban_len, Some(64), "--auto must enable IPv6 /64 escalation");
-    assert!(
-        matches!(cfg.mode, DeploymentMode::ForwardAuth | DeploymentMode::Standalone),
-        "mode must be valid"
-    );
+    // What is installed on this machine decides.
+    let mode = match summary.discovered.expect("--auto looks for the proxy").proxy {
+        DetectedProxy::None => DeploymentMode::Standalone,
+        DetectedProxy::Apache => DeploymentMode::Inline,
+        _ => DeploymentMode::ForwardAuth,
+    };
+    assert_eq!(cfg.mode, mode);
 
     // Also verify CLI `haldir init --auto` end-to-end!
     let bin = env!("CARGO_BIN_EXE_haldir");

@@ -55,6 +55,21 @@ pub(crate) fn normalize_version(raw: &str) -> Result<String, CliError> {
     Ok(format!("v{stripped}"))
 }
 
+/// Whether version `a` comes before `b` (`X.Y.Z[-pre]`, compared as in Semantic Versioning, where a
+/// pre-release comes before its release). `false` when one of them is not a version.
+pub(crate) fn is_older_version(a: &str, b: &str) -> bool {
+    let parse = |raw: &str| {
+        let (core, pre) = raw.split_once('-').map_or((raw, None), |(core, pre)| (core, Some(pre)));
+        let core: Vec<u64> = core.split('.').map(str::parse).collect::<Result<_, _>>().ok()?;
+        // Numbers come before words, and a release (no list) after all of its pre-releases.
+        let ids: Option<Vec<_>> = pre.map(|p| {
+            p.split('.').map(|id| id.parse::<u64>().map_or((1, 0, id.to_owned()), |n| (0, n, String::new()))).collect()
+        });
+        (core.len() == 3).then_some((core, ids.is_none(), ids))
+    };
+    matches!((parse(a), parse(b)), (Some(a), Some(b)) if a < b)
+}
+
 pub(crate) fn resolve_platform_asset(
     libc: LibcArg,
     offline_dir: Option<&Path>,

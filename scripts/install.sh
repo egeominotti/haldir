@@ -585,6 +585,19 @@ upstream haldir_tarpit {
     keepalive 32;
 }
 
+# Only a WebSocket may switch protocols, and only with these fixed values. The visitor's own
+# `Connection` could name headers to remove, and another `Upgrade`, such as h2c, would open a tunnel
+# to the app that Haldir does not see.
+map $http_upgrade $haldir_upgrade {
+    default "";
+    ~*^websocket$ websocket;
+}
+
+map $haldir_upgrade $haldir_connection {
+    default "";
+    websocket upgrade;
+}
+
 server {
     listen 80;
     server_name example.internal;
@@ -653,7 +666,8 @@ server {
         error_page 403 = @haldir_denied;
 
         proxy_http_version 1.1;
-        proxy_set_header Connection "";
+        proxy_set_header Upgrade $haldir_upgrade;
+        proxy_set_header Connection $haldir_connection;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -669,7 +683,9 @@ EOF
             ;;
         caddy)
             cat <<'EOF'
-# Haldir universal forward_auth integration for Caddy 2.x
+# Haldir universal forward_auth integration for Caddy 2.10.2+
+# (Older ones do not work with this file: 2.6 to 2.9 crash while loading it. The package of Debian 13
+# is 2.6.2, so install Caddy from its own package repository.)
 # Uses {client_ip} so Caddy honors trusted_proxies (e.g. Cloudflare / LB headers),
 # strips untrusted client headers (including hop-by-hop Connection) inside a literal-order
 # `route` block BEFORE forward_auth, and inspects ALL proxied requests.
@@ -691,10 +707,25 @@ example.internal {
 	@has_haldir_link header Link *
 	@has_haldir_req_id header X-Request-Id *
 
+	# Only a WebSocket may switch protocols, and only with the fixed values set below. The visitor's
+	# own `Connection` could name headers to remove, and another `Upgrade`, such as h2c, would open
+	# a tunnel to the app that Haldir does not see.
+	@haldir_ws {
+		header_regexp Connection (?i)upgrade
+		header_regexp Upgrade (?i)^websocket$
+	}
+	@haldir_not_ws not {
+		header_regexp Connection (?i)upgrade
+		header_regexp Upgrade (?i)^websocket$
+	}
+
 	# `route` preserves literal top-to-bottom order so untrusted client headers
 	# are stripped BEFORE forward_auth executes (default order runs forward_auth first).
 	route {
-		request_header -Connection
+		request_header @haldir_ws Connection Upgrade
+		request_header @haldir_ws Upgrade websocket
+		request_header @haldir_not_ws -Connection
+		request_header @haldir_not_ws -Upgrade
 		request_header -X-Haldir-Client-IP
 		request_header -X-Haldir-Decision
 		request_header -X-Haldir-Action
@@ -757,7 +788,6 @@ example.internal {
 
 		reverse_proxy 127.0.0.1:3000 {
 			flush_interval -1
-			header_up -Connection
 		}
 	}
 
@@ -775,7 +805,6 @@ example.internal {
 		handle @haldir_no_answer {
 			reverse_proxy 127.0.0.1:3000 {
 				flush_interval -1
-				header_up -Connection
 			}
 		}
 	}
@@ -784,7 +813,8 @@ EOF
             ;;
         apache)
             cat <<'EOF'
-# Haldir universal reverse-proxy integration for Apache HTTP Server 2.4.40+
+# Haldir universal reverse-proxy integration for Apache HTTP Server 2.4.47+
+# (2.4.40 to 2.4.46 do not know `upgrade=websocket`: remove it there and do without WebSockets.)
 # Uses standard built-in Apache modules (`mod_proxy`, `mod_proxy_http`, `mod_proxy_balancer`,
 # `mod_lbmethod_byrequests`, `mod_headers`) with ZERO third-party modules required. Strips untrusted client headers (including hop-by-hop
 # Connection, X-JA4, and X-Haldir-*), stamps the authoritative client IP, and forwards traffic
@@ -806,7 +836,8 @@ EOF
     # stuck Haldir for a refused connection and send the request a second time.
     Proxy100Continue Off
 
-    # Strip client-spoofable internal headers and hop-by-hop Connection before Haldir.
+    # Strip client-spoofable internal headers and hop-by-hop Connection before Haldir. For a
+    # WebSocket, `upgrade=websocket` below makes Apache write its own `Connection: Upgrade`.
     RequestHeader unset Connection
     RequestHeader unset X-JA4
     RequestHeader unset X-Haldir-Client-IP
@@ -826,8 +857,8 @@ EOF
     # after `ProxyTimeout`; a request in flight while Haldir stops gets a 502. Do not add
     # `failonstatus` or `failontimeout`: a slow or failing page would then bypass Haldir.
     <Proxy "balancer://haldir">
-        BalancerMember "http://127.0.0.1:8080" connectiontimeout=250ms retry=1 flushpackets=on
-        BalancerMember "http://127.0.0.1:3000" status=+H retry=0 flushpackets=on
+        BalancerMember "http://127.0.0.1:8080" connectiontimeout=250ms retry=1 flushpackets=on upgrade=websocket
+        BalancerMember "http://127.0.0.1:3000" status=+H retry=0 flushpackets=on upgrade=websocket
     </Proxy>
     ProxyPass / balancer://haldir/
     ProxyPassReverse / http://127.0.0.1:8080/
@@ -858,6 +889,8 @@ EOF
 #   routers:
 #     app-router: { rule: "Host(`example.internal`)", entryPoints: [websecure],
 #                   middlewares: [haldir-strip-untrusted], service: haldir-or-app-svc }
+#     (for WebSockets add `app-websocket-router` from below with the middlewares
+#     [haldir-strip-untrusted, haldir-websocket] and the same service)
 #   services:
 #     haldir-or-app-svc: { failover: { service: haldir-inline-svc, fallback: real-app-svc } }
 #     haldir-inline-svc:
@@ -880,6 +913,12 @@ http:
           X-Haldir-Action: ""
           X-Original-URI: ""
           X-Original-Method: ""
+    # Gives a WebSocket its two headers back, with fixed values, after the check.
+    haldir-websocket:
+      headers:
+        customRequestHeaders:
+          Connection: "Upgrade"
+          Upgrade: "websocket"
     haldir-check:
       forwardAuth:
         address: "http://127.0.0.1:9091/_haldir/check?tarpit_status=418"
@@ -905,6 +944,17 @@ http:
         - haldir-strip-untrusted
         - haldir-tarpit-errors
         - haldir-check
+      service: real-app-svc
+    # Same as above, for WebSockets only. Its longer rule makes Traefik try it first.
+    app-websocket-router:
+      rule: "Host(`example.internal`) && HeaderRegexp(`Upgrade`, `(?i)^websocket$`)"
+      entryPoints:
+        - websecure
+      middlewares:
+        - haldir-strip-untrusted
+        - haldir-tarpit-errors
+        - haldir-check
+        - haldir-websocket
       service: real-app-svc
 
   services:
@@ -945,11 +995,14 @@ static_resources:
                 # Append the real downstream TCP address to X-Forwarded-For so clients cannot
                 # spoof XFF. When behind N trusted upstream LBs/CDNs, set xff_num_trusted_hops: N.
                 use_remote_address: true
+                # Let WebSockets through, and no other protocol switch.
+                upgrade_configs:
+                  - upgrade_type: websocket
                 route_config:
                   name: local_route
-                  # Strip hop-by-hop Connection and client-spoofable JA4 / Haldir headers.
+                  # Strip client-spoofable JA4 / Haldir headers. Envoy handles hop-by-hop `Connection`
+                  # itself; removing it here would break WebSockets.
                   request_headers_to_remove:
-                    - connection
                     - x-ja4
                     - x-haldir-client-ip
                     - x-haldir-decision
@@ -958,6 +1011,16 @@ static_resources:
                     - name: backend
                       domains: ["*"]
                       routes:
+                        # A WebSocket gets a fixed `Connection`: the visitor's own could name headers
+                        # that the app should then ignore.
+                        - match:
+                            prefix: "/"
+                            headers:
+                              - { name: upgrade, string_match: { exact: websocket, ignore_case: true } }
+                          route: { cluster: real_app }
+                          request_headers_to_add:
+                            - header: { key: connection, value: Upgrade }
+                              append_action: OVERWRITE_IF_EXISTS_OR_ADD
                         - match: { prefix: "/" }
                           route: { cluster: real_app }
                 http_filters:
@@ -1104,6 +1167,8 @@ defaults
     timeout connect 500ms
     timeout client  30s
     timeout server  30s
+    # For an open WebSocket: without this line it is cut after 30 s without a message.
+    timeout tunnel  1h
 
 frontend http_ingress
     bind *:443 ssl crt /etc/ssl/certs/site.pem
@@ -1135,6 +1200,9 @@ backend real_app
     # With a reused connection that dies, HAProxy tells an HTTP/2 client to send the request again,
     # even a POST the app has already received.
     http-reuse never
+    # The frontend removed `Connection`. A WebSocket needs it, so it gets a fixed value here.
+    http-request set-header Connection Upgrade if { req.hdr(Upgrade) -i websocket }
+    http-request set-header Upgrade websocket if { req.hdr(Upgrade) -i websocket }
     server app1 127.0.0.1:3000 check
 
 backend haldir_tarpit
@@ -1149,38 +1217,39 @@ EOF
 # subrequest response, NEVER client-spoofable request headers) with
 # proxy_intercept_errors off so legitimate upstream 403 responses pass straight through.
 # (ngx_http_auth_request_module accepts only 2xx/401/403 and converts 418 to HTTP 500.)
+#
+# Haldir must trust the ingress controller. Add its pod addresses (its node addresses if it uses
+# hostNetwork) above the first [section] of haldir.toml, for example:
+#   trusted_proxies = ["127.0.0.1/8", "::1/128", "10.244.0.0/16"]
+# Without that, Haldir ignores the headers set below: attacks in the URL pass, all visitors count as
+# one address, and a ban for one of them hits everyone. Whoever is in this range can name any visitor
+# address, so let only the ingress controller reach ports 9091 and 8080 (NetworkPolicy).
+#
+# The controller must see the address of each visitor. By default Kubernetes replaces it with one of the
+# cluster, and the first ban hits everyone. Set this in the Service of the controller:
+#   externalTrafficPolicy: Local
+# If a load balancer in front hides the address, the controller needs `use-proxy-protocol` or
+# `use-forwarded-headers`. Haldir warns in its log when it bans an address of trusted_proxies.
+#
+# The controller refuses this file unless its ConfigMap (`ingress-nginx-controller`) allows snippets:
+#   allow-snippet-annotations: "true"
+#   annotations-risk-level: "Critical"
+# Whoever may create an Ingress can then change the configuration of the controller for the whole cluster.
+# Haldir in front of the app with mode = "inline" needs neither.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: protected-app
   namespace: production
   annotations:
-    nginx.ingress.kubernetes.io/auth-url: "http://haldir-check.haldir.svc.cluster.local:9091/_haldir/check"
-    nginx.ingress.kubernetes.io/auth-method: "GET"
-    nginx.ingress.kubernetes.io/auth-response-headers: "Link,X-Request-Id"
-    nginx.ingress.kubernetes.io/auth-snippet: |
-      proxy_set_header Connection "";
-      proxy_set_header X-Forwarded-Uri $request_uri;
-      proxy_set_header X-Original-URI $request_uri;
-      proxy_set_header X-Forwarded-Method $request_method;
-      proxy_set_header X-Original-Method $request_method;
-      proxy_set_header X-Forwarded-Host $host;
-      proxy_set_header X-Haldir-Client-IP $remote_addr;
-      proxy_set_header X-Real-IP $remote_addr;
-      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-      # Strip client-supplied X-JA4 unless overwritten by a trusted proxy JA4 module.
-      proxy_set_header X-JA4 "";
-      proxy_set_header X-Haldir-Decision "";
-      proxy_set_header X-Haldir-Action "";
-      # Upper bound on what a stopped or stuck Haldir can add to a request.
-      proxy_connect_timeout 50ms;
-      proxy_send_timeout 250ms;
-      proxy_read_timeout 250ms;
-      # Fail open: without these two lines a refused, closed or late check is a 500 for every
-      # visitor. Haldir never answers 5xx on purpose; its 403 (block and tarpit) still denies.
-      proxy_intercept_errors on;
-      error_page 500 502 503 504 = @haldir_no_answer;
+    # Haldir is asked by the snippets, not by `auth-url`. Into a check of its own the controller writes
+    # `proxy_intercept_errors off` (since 1.13.9, 1.14.3 and 1.15.0), and each visitor would get a 500 while
+    # Haldir does not answer. Not to be combined with `auth-url` or the `global-auth-url` of the controller.
+    #
+    # Not in a snippet: nginx refuses a second `proxy_buffering`, and with it all changes in the cluster.
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
     nginx.ingress.kubernetes.io/configuration-snippet: |
+      auth_request /_haldir/check;
       auth_request_set $haldir_action $upstream_http_x_haldir_action;
       auth_request_set $haldir_link $upstream_http_link;
       auth_request_set $haldir_req_id $upstream_http_x_request_id;
@@ -1190,10 +1259,39 @@ metadata:
       proxy_set_header X-Haldir-Client-IP "";
       proxy_set_header X-Haldir-Decision "";
       proxy_set_header X-Haldir-Action "";
-      proxy_buffering off;
       proxy_intercept_errors off;
       error_page 403 = @haldir_denied;
     nginx.ingress.kubernetes.io/server-snippet: |
+      location = /_haldir/check {
+        internal;
+        # With variables, the controller also starts while these Services do not exist.
+        set $haldir_check "http://haldir-check.haldir.svc.cluster.local:9091/_haldir/check";
+        proxy_pass $haldir_check;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header X-Original-URI $request_uri;
+        proxy_set_header X-Forwarded-Uri $request_uri;
+        proxy_set_header X-Forwarded-Method $request_method;
+        proxy_set_header X-Original-Method $request_method;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Haldir-Client-IP $remote_addr;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        # Strip client-supplied X-JA4 unless overwritten by a trusted proxy JA4 module.
+        proxy_set_header X-JA4 "";
+        proxy_set_header X-Haldir-Decision "";
+        proxy_set_header X-Haldir-Action "";
+        # Upper bound on what a stopped or stuck Haldir can add to a request.
+        proxy_connect_timeout 50ms;
+        proxy_send_timeout 250ms;
+        proxy_read_timeout 250ms;
+        # Fail open: without these two lines a refused, closed or late check is a 500 for every
+        # visitor. Haldir never answers 5xx on purpose; its 403 (block and tarpit) still denies.
+        proxy_intercept_errors on;
+        error_page 500 502 503 504 = @haldir_no_answer;
+      }
       location @haldir_no_answer {
         return 204;
       }
@@ -1201,6 +1299,8 @@ metadata:
         if ($haldir_action != "tarpit") {
           return 403 "Forbidden\n";
         }
+        set $haldir_tarpit "http://haldir-tarpit.haldir.svc.cluster.local:8080";
+        proxy_pass $haldir_tarpit;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $host;
@@ -1211,7 +1311,6 @@ metadata:
         proxy_set_header X-Haldir-Decision "";
         proxy_set_header X-Haldir-Action "";
         proxy_buffering off;
-        proxy_pass http://haldir-tarpit.haldir.svc.cluster.local:8080;
       }
 spec:
   ingressClassName: nginx
@@ -1528,12 +1627,15 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+# With exec, a reload right after a restart waits until the program runs (systemd 240; older ones
+# say so in their log and use simple).
+Type=exec
 User=$SYSTEMD_USER
 Group=$SYSTEMD_GROUP
 ExecStart=$TARGET_BIN run --config $SYSTEMD_CONFIG
 ExecReload=/bin/kill -HUP \$MAINPID
-Restart=on-failure
+# Not on-failure: that takes the end by a signal from another program for a wanted one.
+Restart=always
 RestartSec=3
 LimitNOFILE=65536
 UMask=0077
@@ -1564,12 +1666,24 @@ LockPersonality=true
 MemoryDenyWriteExecute=true
 RemoveIPC=true
 CapabilityBoundingSet=
-MemoryMax=256M
+MemoryMax=512M
 TasksMax=256
 
 [Install]
 WantedBy=multi-user.target
 EOF
+}
+
+# What somebody changed in the unit itself is not in the new one, and the service may not start
+# without it, so the old file stays beside it.
+write_systemd_unit() {
+    old_unit="$(cat "$SYSTEMD_UNIT" 2>/dev/null || true)"
+    if [ -n "$old_unit" ] && [ "$old_unit" != "$(render_systemd_unit)" ]; then
+        cp -p "$SYSTEMD_UNIT" "$SYSTEMD_UNIT.prev"
+        warn "Replaced $SYSTEMD_UNIT (old file: $SYSTEMD_UNIT.prev). Changes of your own belong into 'systemctl edit haldir', which the installer leaves alone"
+    fi
+    render_systemd_unit > "$SYSTEMD_UNIT"
+    chmod 0644 "$SYSTEMD_UNIT"
 }
 
 # The service gets a privilege for firewall_backend = "nftables" only. Everything else in the unit
@@ -1611,6 +1725,17 @@ sync_nftables_dropin() {
         step "Firewall" "nftables backend: CAP_NET_ADMIN granted by $SYSTEMD_NFT_DROPIN"
     else
         rm -f "$SYSTEMD_NFT_DROPIN"
+    fi
+}
+
+# The kernel keeps the bans in this table when Haldir stops. Without the service, or with another
+# backend, nothing can lift them any more.
+remove_nftables_table() {
+    nft list table inet haldir >/dev/null 2>&1 || return 0
+    if nft delete table inet haldir 2>/dev/null; then
+        step "Firewall" "removed the nftables table inet haldir and the bans in it"
+    else
+        warn "the kernel still drops banned addresses; end that with: nft delete table inet haldir"
     fi
 }
 
@@ -1837,6 +1962,9 @@ provision_systemd() {
     [ "$TARGET_OS" = "linux" ] || die "--systemd is supported only on Linux"
     [ "$(id -u)" -eq 0 ] || die "--systemd requires root privileges (re-run with sudo)"
     command -v systemctl >/dev/null 2>&1 || die "systemctl not found"
+    # The unit of a masked service is a link to /dev/null, and writing it would change that device.
+    [ "$(readlink "$SYSTEMD_UNIT" 2>/dev/null || true)" != /dev/null ] \
+        || die "haldir.service is masked; run 'systemctl unmask haldir.service' and install again"
 
     ensure_systemd_user
     install -d -m 0700 -o "$SYSTEMD_USER" -g "$SYSTEMD_GROUP" "$SYSTEMD_DATA_DIR"
@@ -1894,12 +2022,12 @@ provision_systemd() {
         write_proxy_snippets "${SYSTEMD_CONFIG_DIR}/proxies" 1
     fi
 
-    render_systemd_unit > "$SYSTEMD_UNIT"
-    chmod 0644 "$SYSTEMD_UNIT"
+    write_systemd_unit
     sync_nftables_dropin "$SYSTEMD_CONFIG"
     systemctl daemon-reload >/dev/null
     systemctl enable --quiet haldir.service >/dev/null
     systemctl restart haldir.service >/dev/null
+    nftables_backend_active "$SYSTEMD_CONFIG" || remove_nftables_table
 
     check_systemd_health "$SYSTEMD_CONFIG"
 }
@@ -1989,7 +2117,12 @@ atomic_install_with_rollback() {
 
     had_prev=0
     if [ -f "$TARGET_BIN" ]; then
-        cp -p "$TARGET_BIN" "$PREV_BIN"
+        # A binary that does not run must not replace the copy `--rollback` needs, nor may the one
+        # that is being installed again: nothing would be left to go back to.
+        if [ ! -f "$PREV_BIN" ] || { [ -n "$("$TARGET_BIN" --version 2>/dev/null || true)" ] \
+            && [ "$(compute_sha256 "$TARGET_BIN")" != "$(compute_sha256 "$staged_bin")" ]; }; then
+            cp -p "$TARGET_BIN" "$PREV_BIN"
+        fi
         had_prev=1
     fi
     if ! mv "$TMP_DEST" "$TARGET_BIN"; then
@@ -2092,7 +2225,8 @@ do_uninstall() {
                 systemctl stop haldir.service >/dev/null 2>&1 || true
                 systemctl disable haldir.service >/dev/null 2>&1 || true
             fi
-            rm -f "$SYSTEMD_UNIT" "$SYSTEMD_NFT_DROPIN"
+            remove_nftables_table
+            rm -f "$SYSTEMD_UNIT" "$SYSTEMD_UNIT.prev" "$SYSTEMD_NFT_DROPIN"
             if command -v systemctl >/dev/null 2>&1; then
                 systemctl daemon-reload >/dev/null 2>&1 || true
             fi
@@ -2106,6 +2240,9 @@ do_uninstall() {
     fi
     rm -f "$TARGET_BIN" "$PREV_BIN"
     step "Uninstall" "removed $TARGET_BIN (and .prev if present)"
+    if [ "$DO_SYSTEMD" -eq 0 ] && grep -qsF "ExecStart=$TARGET_BIN " "$SYSTEMD_UNIT"; then
+        warn "haldir.service is still installed and cannot start without $TARGET_BIN; remove it with: --uninstall --systemd"
+    fi
     emit_json
 }
 

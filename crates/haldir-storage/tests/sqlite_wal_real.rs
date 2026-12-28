@@ -1392,3 +1392,67 @@ async fn test_peer_syncable_listing_counts_only_what_a_peer_may_receive() {
     let all = store.list_active_enforcements_async(now_ms + 2_000, 10).await.expect("all");
     assert_eq!(all.len(), 8);
 }
+
+#[test]
+fn test_vfs_overlays_of_many_clients_stay_bounded() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("overlays.sqlite");
+    let store = SqliteStore::open(&db_path).expect("open store");
+    let deltas: Vec<VfsDelta> = (0..15)
+        .map(|i| VfsDelta::WriteFile { path: format!("/tmp/{i}"), content: "x".repeat(64 * 1024) })
+        .collect();
+    for n in 0..400u16 {
+        let ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, n));
+        let session_id = format!("ssh:{ip}");
+        store.upsert_actor(&ActorState::new(ActorKey::Ip(ip))).expect("actor");
+        store
+            .upsert_session(&SessionRecord {
+                session_id: session_id.clone(),
+                actor: ActorKey::Ip(ip),
+                surface: "ssh".to_owned(),
+                cwd: "/home/deploy".to_owned(),
+                created_at_ms: 1_000,
+                last_active_ms: 1_000,
+                expires_at_ms: 86_401_000,
+            })
+            .expect("session");
+        store.save_vfs_overlay(&session_id, &deltas).expect("overlay");
+    }
+    store.close().expect("close");
+    let size = std::fs::metadata(&db_path).expect("database file").len();
+    assert!(size < 256 * 1024 * 1024, "{size} bytes of honeypot files");
+
+    // The oldest went to make room, the newest is there, and a restart does not lose count.
+    let store = SqliteStore::open(&db_path).expect("reopen store");
+    let last = "ssh:2001:db8::18f";
+    assert!(store.load_vfs_overlay("ssh:2001:db8::").expect("load").is_empty());
+    assert!(store.load_vfs_overlay(last).expect("load") == deltas);
+    for _ in 0..200 {
+        store.save_vfs_overlay(last, &deltas).expect("saving again needs no more room");
+    }
+    let kept = store.count_rows().expect("count").vfs_overlays;
+    assert!((90..=128).contains(&kept), "{kept} overlays of about 1 MB");
+}
+
+/// `sudo haldir canary generate` can be the first to open the database. The service has a user of its own, to
+/// whom the directory belongs, and could not open a file of root. Needs root, as on the Linux test machines.
+#[cfg(unix)]
+#[test]
+fn a_database_made_by_root_belongs_to_the_owner_of_its_directory() {
+    use std::os::unix::fs::{MetadataExt, chown};
+
+    const SERVICE: u32 = 54_321;
+    let dir = tempfile::tempdir().expect("directory");
+    if chown(dir.path(), Some(SERVICE), Some(SERVICE)).is_err() { return; }
+    let path = dir.path().join("haldir.db");
+    let store = SqliteStore::open(&path).expect("open");
+    for name in ["haldir.db", "haldir.db-wal", "haldir.db-shm"] {
+        let meta = std::fs::metadata(dir.path().join(name)).unwrap_or_else(|err| panic!("{name}: {err}"));
+        assert_eq!((meta.uid(), meta.gid(), meta.mode() & 0o777), (SERVICE, SERVICE, 0o600), "{name}");
+    }
+    drop(store);
+    // An existing file keeps its owner.
+    chown(&path, Some(0), Some(0)).expect("chown");
+    drop(SqliteStore::open(&path).expect("open again"));
+    assert_eq!(std::fs::metadata(&path).expect("metadata").uid(), 0);
+}

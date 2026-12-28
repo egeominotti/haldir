@@ -1,4 +1,6 @@
-# Haldir universal forward_auth integration for Caddy 2.x
+# Haldir universal forward_auth integration for Caddy 2.10.2+
+# (Older ones do not work with this file: 2.6 to 2.9 crash while loading it. The package of Debian 13
+# is 2.6.2, so install Caddy from its own package repository.)
 # Uses {client_ip} so Caddy honors trusted_proxies (e.g. Cloudflare / LB headers),
 # strips untrusted client headers (including hop-by-hop Connection) inside a literal-order
 # `route` block BEFORE forward_auth, and inspects ALL proxied requests.
@@ -20,10 +22,25 @@ example.internal {
 	@has_haldir_link header Link *
 	@has_haldir_req_id header X-Request-Id *
 
+	# Only a WebSocket may switch protocols, and only with the fixed values set below. The visitor's
+	# own `Connection` could name headers to remove, and another `Upgrade`, such as h2c, would open
+	# a tunnel to the app that Haldir does not see.
+	@haldir_ws {
+		header_regexp Connection (?i)upgrade
+		header_regexp Upgrade (?i)^websocket$
+	}
+	@haldir_not_ws not {
+		header_regexp Connection (?i)upgrade
+		header_regexp Upgrade (?i)^websocket$
+	}
+
 	# `route` preserves literal top-to-bottom order so untrusted client headers
 	# are stripped BEFORE forward_auth executes (default order runs forward_auth first).
 	route {
-		request_header -Connection
+		request_header @haldir_ws Connection Upgrade
+		request_header @haldir_ws Upgrade websocket
+		request_header @haldir_not_ws -Connection
+		request_header @haldir_not_ws -Upgrade
 		request_header -X-Haldir-Client-IP
 		request_header -X-Haldir-Decision
 		request_header -X-Haldir-Action
@@ -86,7 +103,6 @@ example.internal {
 
 		reverse_proxy 127.0.0.1:3000 {
 			flush_interval -1
-			header_up -Connection
 		}
 	}
 
@@ -104,7 +120,6 @@ example.internal {
 		handle @haldir_no_answer {
 			reverse_proxy 127.0.0.1:3000 {
 				flush_interval -1
-				header_up -Connection
 			}
 		}
 	}

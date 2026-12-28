@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, watch};
 use tracing::debug;
 
 use crate::persist::SshState;
@@ -14,17 +14,18 @@ const SAFE_TARPIT_FALLBACK: &str = "# notice: pre-auth-queue-0000000000000000\r\
 const MIN_UNBOUNDED_TARPIT_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Serves slow RFC 4253 §4.2 pre-banner lines (never prefixed with `SSH-` and carrying zero
-/// product fingerprint) bounded strictly by the isolated `ssh_tarpit_permits` bulkhead.
+/// product fingerprint) bounded strictly by the isolated `ssh_tarpit_permits` bulkhead. Returns the
+/// permit, to be kept until the connection is over.
 pub(crate) async fn serve_slow_banner_tarpit<S: AsyncWrite + Unpin>(
     mut stream: S,
     state: Arc<SshState>,
     mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let Ok(_permit) = state.tarpit_permits.clone().try_acquire_owned() else {
+) -> Option<OwnedSemaphorePermit> {
+    let Ok(permit) = state.tarpit_permits.clone().try_acquire_owned() else {
         metrics::counter!("haldir_ssh_tarpit_shed_total").increment(1);
         debug!("SSH slow-banner tarpit bulkhead full; shedding blocked connection");
         let _ = stream.shutdown().await;
-        return;
+        return None;
     };
 
     metrics::counter!("haldir_ssh_tarpit_sessions_total").increment(1);
@@ -69,4 +70,5 @@ pub(crate) async fn serve_slow_banner_tarpit<S: AsyncWrite + Unpin>(
     }
 
     let _ = stream.shutdown().await;
+    Some(permit)
 }

@@ -34,6 +34,9 @@ admin_listen_addr = "127.0.0.1:9090"
 check_listen_addr = "127.0.0.1:9091"
 # Required when mode = "inline":
 # upstream_url = "http://127.0.0.1:3000"
+# Inline: the app gets the visitor's `Host` instead of the address in upstream_url. Turn it on if the
+# app builds links and redirects from `Host`, compares it with `Origin`, or serves several sites.
+# preserve_host = true
 proxy_protocol_v2 = false
 # Requests and tunnels proxied at once (mode = "inline"). One client address gets at most a quarter;
 # behind a proxy that trusted_proxies does not list, all visitors are one address.
@@ -178,7 +181,7 @@ response_dlp_mode = "block"
 response_dlp_max_bytes = 65536
 
 [tetragon]
-enabled = false
+enabled = false # to enable it, set one of the two sources below as well
 # json_log_path = "/var/run/cilium/tetragon/tetragon.log" # read on from where the last run stopped
 # grpc_endpoint = "unix:///var/run/tetragon/tetragon.sock"
 # Opening a file below canary_path_prefixes, or a process killed by one of sigkill_policies, isolates

@@ -14,7 +14,7 @@ use crate::server::MAX_LINE_BYTES;
 const FALLBACK_ES_JSON: &str = r#"{"status":"ok"}"#;
 
 pub(crate) async fn handle_elastic_connection(
-    mut stream: TcpStream,
+    stream: &mut TcpStream,
     client_ip: IpAddr,
     state: Arc<DecoyState>,
     idle_timeout: Duration,
@@ -27,7 +27,7 @@ pub(crate) async fn handle_elastic_connection(
             }
             None
         }
-        res = tokio::time::timeout(idle_timeout, read_http_head(&mut stream, MAX_LINE_BYTES)) => {
+        res = tokio::time::timeout(idle_timeout, read_http_head(stream, MAX_LINE_BYTES)) => {
             res.ok().and_then(Result::ok).flatten()
         }
     };

@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -469,4 +470,65 @@ fn test_audit_writer_refuses_post_open_and_backup_symlinks() {
     assert_eq!(rot_err.kind(), ErrorKind::InvalidInput);
     assert_eq!(fs::metadata(&victim).expect("meta").permissions().mode() & 0o777, 0o644);
     assert_eq!(fs::read(&victim).expect("read"), b"preserve-me\n");
+}
+
+/// The disk is full in the middle of an event. Its beginning stayed in the file, and the next event
+/// was glued to it.
+#[cfg(unix)]
+#[test]
+fn test_audit_writer_leaves_no_half_event_on_a_full_disk() {
+    const FILE: &str = "HALDIR_TEST_FULL_AUDIT";
+    if let Some(path) = std::env::var_os(FILE) {
+        let mut audit = haldir_cli::RotatingAuditWriter::open(&path, 1 << 20, 1).expect("open");
+        let event = |word: &str| format!("{{\"event\":\"{word}\"}}\n");
+        let long = event(&"x".repeat(300));
+        let fits = (0..100).take_while(|_| audit.write_all(long.as_bytes()).is_ok()).count();
+        assert!((1..100).contains(&fits), "{fits}");
+        let text = || std::fs::read_to_string(&path).expect("read");
+        assert_eq!(text(), long.repeat(fits));
+        // macOS goes on refusing: it looks at the place of the last write, not at the end of the file.
+        if cfg!(target_os = "linux") {
+            audit.write_all(event("short").as_bytes()).expect("there is room for this one");
+            assert_eq!(text(), long.repeat(fits) + &event("short"));
+        }
+        return;
+    }
+    let dir = TempDir::new().expect("tempdir");
+    // The shell limits the size of files, and a write over the limit fails after a part of it.
+    let out = std::process::Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 2; exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().expect("test binary"))
+        .args(["test_audit_writer_leaves_no_half_event_on_a_full_disk", "--exact", "--nocapture"])
+        .env(FILE, dir.path().join("audit.jsonl"))
+        .output()
+        .expect("run the test in a child");
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("1 passed"), "{text}");
+}
+
+/// `chattr +a` lets a log grow and nothing else. The mode is right already, but the daemon wanted to
+/// set it once more, was not allowed to, and did not start.
+#[cfg(unix)]
+#[test]
+fn test_audit_writer_opens_an_append_only_file() {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("audit.jsonl");
+    drop(haldir_cli::RotatingAuditWriter::open(&path, 1 << 20, 1).expect("create"));
+    let flag = |on: bool| {
+        let (program, flag) = match (cfg!(target_os = "macos"), on) {
+            (true, true) => ("chflags", "uappnd"),
+            (true, false) => ("chflags", "nouappnd"),
+            (false, true) => ("chattr", "+a"),
+            (false, false) => ("chattr", "-a"),
+        };
+        std::process::Command::new(program).arg(flag).arg(&path).output().is_ok_and(|out| out.status.success())
+    };
+    if !flag(true) {
+        eprintln!("skipped: this user or file system has no append-only files");
+        return;
+    }
+    let opened = haldir_cli::RotatingAuditWriter::open(&path, 1 << 20, 1).and_then(|mut audit| audit.write_all(b"{}\n"));
+    assert!(flag(false));
+    opened.expect("an append-only log is a log");
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), "{}\n");
 }

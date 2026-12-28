@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -65,6 +66,11 @@ struct Entries {
     down: Mutex<bool>,
     /// Another node that shares the target needs every entry until then.
     shared_until_ms: Mutex<u64>,
+    /// Somebody else removed the table with all entries. Until it is made again nothing works.
+    removed: Mutex<bool>,
+    /// More than 1: it makes so many entries in one step, but not together with those in `refuses`.
+    at_once: AtomicUsize,
+    refuses: Mutex<Option<IpAddr>>,
 }
 
 impl Entries {
@@ -72,7 +78,8 @@ impl Entries {
         assert!(ENTRY_DRIVERS.contains(&name));
         let (events, gate) = (Mutex::default(), Semaphore::new(Semaphore::MAX_PERMITS));
         let (down, shared_until_ms) = (Mutex::new(false), Mutex::new(0));
-        Arc::new(Self { name, lasting, in_kernel, events, gate, down, shared_until_ms })
+        let (removed, at_once, refuses) = (Mutex::new(false), AtomicUsize::new(1), Mutex::new(None));
+        Arc::new(Self { name, lasting, in_kernel, events, gate, down, shared_until_ms, removed, at_once, refuses })
     }
 
     fn events(&self) -> Vec<String> {
@@ -95,6 +102,12 @@ impl Enforcer for Entries {
             self.note(format!("asked to block {ip}"));
             let permit = self.gate.acquire().await;
             permit.map_err(|_| EnforceError::Transport("broken".to_owned()))?.forget();
+            if *self.refuses.lock().expect("lock") == Some(*ip) {
+                return Err(EnforceError::Transport("bad element".to_owned()));
+            }
+            if *self.removed.lock().expect("lock") {
+                return Err(EnforceError::Transport("no such table".to_owned()));
+            }
             self.note(format!("blocks {ip} for {}s", cmd.ttl_secs));
             Ok(())
         })
@@ -120,6 +133,36 @@ impl EntryKeeper for Entries {
 
     fn is_in_kernel(&self) -> bool {
         self.in_kernel
+    }
+
+    fn at_once(&self) -> usize {
+        self.at_once.load(Ordering::SeqCst)
+    }
+
+    fn make_all<'a>(&'a self, cmds: &'a [EnforcementCommand]) -> Answer<'a> {
+        Box::pin(async move {
+            assert!((2..=self.at_once()).contains(&cmds.len()), "{} at once", cmds.len());
+            let hosts: Vec<IpAddr> = cmds.iter().filter_map(|cmd| match cmd.action {
+                EnforcementAction::DropIp { ip, .. } => Some(ip),
+                _ => None,
+            }).collect();
+            if self.refuses.lock().expect("lock").is_some_and(|bad| hosts.contains(&bad)) {
+                self.note(format!("refuses {} at once", hosts.len()));
+                return Err(EnforceError::Transport("bad element".to_owned()));
+            }
+            hosts.iter().for_each(|ip| self.note(format!("blocks {ip} together")));
+            Ok(())
+        })
+    }
+
+    fn remake<'a>(&'a self) -> Answer<'a, bool> {
+        Box::pin(async move {
+            let removed = std::mem::replace(&mut *self.removed.lock().expect("lock"), false);
+            if removed {
+                self.note("makes its table again".to_owned());
+            }
+            Ok(removed)
+        })
     }
 
     fn keeps(&self, cmd: &EnforcementCommand) -> bool {
@@ -444,6 +487,107 @@ async fn a_kernel_driver_that_fails_is_not_asked_for_every_saved_ban() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(nft.events().len(), 5, "{:?}", nft.events());
     node.stop().await;
+}
+
+/// Thousands of bans one by one take minutes. One that the target refuses must not hold up the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_bans_go_back_many_at_once_and_one_by_one_after_a_refusal() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = open(&dir);
+    for n in 1..=9 {
+        enqueue(&store, EnforcementAction::DropIp { ip: host(n), ttl_secs: 3_600 }, wall_ms() - 1_000 + u64::from(n), 3_600);
+    }
+    for row in store.claim_pending_outbox(wall_ms(), 9).expect("claim") {
+        store.ack_claimed(&row).expect("ack");
+    }
+    let bans = table();
+    bans.apply_batch(&store.list_active_enforcements(wall_ms(), 100).expect("saved"), wall_ms());
+    bans.unban_ip_at(host(8), wall_ms());
+    let (nft, xdp) = (Entries::new("firewall_nftables", false, true), Entries::new("ebpf_xdp", false, true));
+    for driver in [&nft, &xdp] {
+        driver.at_once.store(4, Ordering::SeqCst);
+    }
+    *xdp.refuses.lock().expect("lock") = Some(host(3));
+    let node = Running::start(&store, bans, &[&nft, &xdp], true);
+    let blocks = |driver: &Entries| driver.events().iter().filter(|e| e.starts_with("blocks")).count();
+    until("restored", || blocks(&nft) == 8 && blocks(&xdp) == 7).await;
+
+    // The newest first: 9 8 7 6, of which 8 was lifted, then 5 4 3 2, then 1 alone.
+    let together = |driver: &Entries| driver.events().iter().filter(|e| e.ends_with("together")).count();
+    assert_eq!((together(&nft), nft.events().len()), (7, 9), "{:?}", nft.events());
+    assert_eq!(together(&xdp), 3, "{:?}", xdp.events());
+    assert!(xdp.events().contains(&"refuses 4 at once".to_owned()));
+    assert!(!xdp.events().contains(&format!("blocks {} for 3600s", host(3))));
+    node.stop().await;
+}
+
+/// The operator reloads the host firewall. Bans delivered long ago come back, not only the new one.
+/// `edge` is still busy with one of them: its row is not settled, and the kernel had it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bans_come_back_after_somebody_else_emptied_the_kernel() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = open(&dir);
+    let (nft, edge) = (Entries::new("firewall_nftables", false, true), Entries::new("cloudflare_waf_list", true, false));
+    let node = Running::start(&store, table(), &[&nft, &edge], true);
+    let blocked = |n: u8| {
+        let events = nft.events();
+        let since = events.iter().rposition(|e| e == "makes its table again").map_or(0, |at| at + 1);
+        events[since..].iter().any(|e| e.starts_with(&format!("blocks {} ", host(n))))
+    };
+    node.ban(host(1), wall_ms(), 3_600);
+    node.ban(host(2), wall_ms(), 3_600);
+    until("delivered", || edge.events().iter().filter(|e| e.starts_with("blocks")).count() == 2).await;
+    node.unban(host(2), Duration::from_secs(5)).await;
+    edge.gate.forget_permits(Semaphore::MAX_PERMITS);
+    node.ban(host(3), wall_ms(), 3_600);
+    until("told", || blocked(3) && edge.events().last().is_some_and(|e| e.starts_with("asked"))).await;
+
+    *nft.removed.lock().expect("lock") = true;
+    until("brought back", || nft.events().iter().any(|e| e.starts_with("makes")) && blocked(1) && blocked(3)).await;
+    assert!(!blocked(2), "unbanned: {:?}", nft.events());
+    edge.gate.add_permits(10);
+    node.stop().await;
+}
+
+/// A reload can end shadow mode. The bans saved before it go to the kernel then, and are looked after
+/// as if the daemon had been started without it, until another reload begins it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_kernel_is_looked_after_while_shadow_mode_is_off() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = open(&dir);
+    enqueue(&store, EnforcementAction::DropIp { ip: host(1), ttl_secs: 3_600 }, wall_ms(), 3_600);
+    for row in store.claim_pending_outbox(wall_ms(), 1).expect("claim") {
+        store.ack_claimed(&row).expect("ack");
+    }
+    let bans = table();
+    bans.apply_batch(&store.list_active_enforcements(wall_ms(), 100).expect("saved"), wall_ms());
+    let nft = Entries::new("firewall_nftables", false, true);
+    let worker = OutboxWorker::new(store, vec![Arc::clone(&nft) as _], backoff()).with_ban_table(bans, false);
+    let switch = worker.kernel_switch();
+    let (stop, stopped) = watch::channel(false);
+    let task = tokio::spawn(worker.run_until_shutdown(stopped));
+    let blocks = || nft.events().iter().filter(|e| e.starts_with("blocks")).count();
+    let flush = || *nft.removed.lock().expect("lock") = true;
+
+    flush();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(nft.events(), Vec::<String>::new(), "shadow mode");
+    switch.set(true);
+    until("the table and the ban are back", || blocks() == 1).await;
+    assert_eq!(nft.events()[0], "makes its table again");
+    // The same again, as with every other reload.
+    switch.set(true);
+    flush();
+    until("looked after", || blocks() == 2).await;
+
+    switch.set(false);
+    flush();
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert_eq!(blocks(), 2, "shadow mode");
+    switch.set(true);
+    until("on once more", || blocks() == 3).await;
+    stop.send(true).expect("stop");
+    task.await.expect("worker");
 }
 
 /// A reboot empties the kernel. The ban of a peer never was in there.

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use haldir_core::{CanaryEngine, DeploymentMode, HaldirConfig, LogFormat};
 use haldir_decoy::DecoyReloadHandle;
-use haldir_enforce::{BackoffConfig, BanTable, Enforcer, OutboxWorker, PeerMeshClient};
+use haldir_enforce::{BackoffConfig, BanTable, Enforcer, KernelSwitch, OutboxWorker, PeerMeshClient};
 use haldir_http::{
     HaldirHttpServer, HttpDeps, HttpReloadHandle, HttpServerConfig, register_standalone_env_canary,
 };
@@ -31,6 +31,7 @@ use crate::metrics_persist::PersistentMetrics;
 use crate::rehydrate::{load_canaries, rehydrate_bans};
 use crate::reload::{ReloadSummary, reload_config_impl, reload_from_path_impl};
 use crate::runtime_background::{spawn_retention_pruner, spawn_tetragon_ingestors};
+use crate::runtime_shutdown::Vital;
 use crate::runtime_wiring::{build_enforcers, now_unix_ms};
 use crate::secrets::LoadedSecrets;
 use crate::telemetry::build_metrics_renderer;
@@ -38,8 +39,6 @@ use decoy_wiring::{
     DecoyBoundAddrs, bind_decoy_server, register_decoy_service_canaries, spawn_decoy_server,
 };
 use xdp_stats_poller::spawn_xdp_stats_poller;
-
-const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Runtime startup flags controlling banner output and Prometheus recorder installation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,10 +72,12 @@ pub struct HaldirRuntime {
     pub(crate) startup_policy: Mutex<HaldirConfig>,
     config_path: Option<PathBuf>,
     pub(crate) final_enforcers: Vec<Arc<dyn Enforcer>>,
-    persistent_metrics: Option<Arc<PersistentMetrics>>,
-    backoff_cfg: BackoffConfig,
-    shutdown_tx: watch::Sender<bool>,
-    tasks: Vec<JoinHandle<()>>,
+    pub(crate) kernel_switch: KernelSwitch,
+    pub(crate) persistent_metrics: Option<Arc<PersistentMetrics>>,
+    pub(crate) backoff_cfg: BackoffConfig,
+    pub(crate) shutdown_tx: watch::Sender<bool>,
+    pub(crate) vital_ended: watch::Receiver<Option<&'static str>>,
+    pub(crate) tasks: Vec<JoinHandle<()>>,
 }
 
 impl HaldirRuntime {
@@ -88,7 +89,7 @@ impl HaldirRuntime {
     ) -> Result<Self, CliError> {
         cfg.validate()
             .map_err(|err| CliError::Config(err.to_string()))?;
-        if let Some(notice) = cfg.classifier.scanner_threshold_warning() { warn!("{notice}"); }
+        for (_, notice) in cfg.notices() { warn!("{notice}"); }
         let suppress_banner = opts.quiet
             || cfg.observability.log_format == LogFormat::Json
             || !std::io::stdout().is_terminal();
@@ -132,6 +133,7 @@ impl HaldirRuntime {
         if metrics_renderer.is_some() {
             metrics::gauge!("haldir_runtime_up").set(1.0);
             metrics::gauge!("haldir_landlock_enforced").set(crate::sandbox::last_sandbox_enforced_gauge());
+            metrics::gauge!("haldir_landlock_skipped_for_firewall").set(crate::sandbox::last_sandbox_skipped_gauge());
             metrics::counter!("haldir_rehydrated_enforcements_total").increment(rehydrated_count as u64);
         }
 
@@ -150,6 +152,7 @@ impl HaldirRuntime {
 
         let worker = OutboxWorker::new(store.clone(), enforcers.clone(), backoff_cfg)
             .with_ban_table(Arc::clone(&ban_table), !cfg.shadow_mode);
+        let kernel_switch = worker.kernel_switch();
 
         let http_server = if cfg.http.enabled {
             let deps = HttpDeps {
@@ -164,6 +167,7 @@ impl HaldirRuntime {
                     .with_peer_secret(secrets.peer_secret.clone())
                     .with_sentinel_secret(secrets.sentinel_secret.clone())
                     .with_landlock_enforced(ll_active)
+                    .with_memory_limit(crate::memory_limit::memory_limit())
                     .with_release_desk(worker.release_desk()),
                 deps,
             )?)
@@ -174,12 +178,15 @@ impl HaldirRuntime {
                 ban_table: Arc::clone(&ban_table), canary_engine: Arc::clone(&canary_engine),
                 store: Some(store.clone()), llm, node_secret: secrets.node_secret,
             };
-            Some(HaldirSshServer::bind(SshServerConfig::new(cfg.clone()), deps)?)
+            let limits = SshServerConfig::new(cfg.clone()).with_memory_limit(crate::memory_limit::memory_limit());
+            Some(HaldirSshServer::bind(limits, deps)?)
         } else { None };
 
         let decoy_server = bind_decoy_server(&cfg, &ban_table, &canary_engine, &store, secrets.node_secret)?;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ended, vital_ended) = watch::channel(None);
+        let vital = |name| Vital { name, stopping: shutdown_rx.clone(), ended: ended.clone() };
         let mut tasks = Vec::new();
         let http_addr = http_server.as_ref().map(HaldirHttpServer::local_addr);
         let http3_addr = http_server.as_ref().and_then(HaldirHttpServer::http3_addr);
@@ -191,8 +198,9 @@ impl HaldirRuntime {
         let ssh_reload = ssh_server.as_ref().map(HaldirSshServer::reload_handle);
 
         if let Some(server) = http_server {
-            let rx = shutdown_rx.clone();
+            let (rx, vital) = (shutdown_rx.clone(), vital("HTTP server"));
             tasks.push(tokio::spawn(async move {
+                let _vital = vital;
                 if let Err(err) = server.serve(rx).await { warn!(error = %err, "HTTP server exited with error"); }
             }));
         }
@@ -204,7 +212,8 @@ impl HaldirRuntime {
         }
         let (decoy_addrs, decoy_reload) = spawn_decoy_server(decoy_server, &shutdown_rx, &mut tasks);
 
-        tasks.push(tokio::spawn(worker.run_until_shutdown(shutdown_rx.clone())));
+        let (rx, delivery) = (shutdown_rx.clone(), vital("delivery of bans"));
+        tasks.push(tokio::spawn(async move { let _vital = delivery; worker.run_until_shutdown(rx).await; }));
         spawn_retention_pruner(&cfg, &store, &shutdown_rx, &mut tasks);
         let tetragon_reload = spawn_tetragon_ingestors(&cfg, &ban_table, &store, &shutdown_rx, &mut tasks);
         spawn_xdp_stats_poller(&enforcers, &shutdown_rx, &mut tasks);
@@ -227,7 +236,7 @@ impl HaldirRuntime {
             http_addr, http3_addr, admin_addr, check_addr, peer_addr, ssh_addr, decoy_addrs,
             store, ban_table, canary_engine, http_reload, ssh_reload, tetragon_reload, decoy_reload, peer_client,
             startup_policy: Mutex::new(cfg), config_path: None,
-            final_enforcers: enforcers, persistent_metrics, backoff_cfg, shutdown_tx, tasks,
+            final_enforcers: enforcers, kernel_switch, persistent_metrics, backoff_cfg, shutdown_tx, vital_ended, tasks,
         })
     }
 
@@ -257,40 +266,5 @@ impl HaldirRuntime {
 
     pub async fn reload_from_path(&self, config_path: &Path) -> Result<ReloadSummary, CliError> {
         reload_from_path_impl(self, config_path).await
-    }
-
-    /// Signals shutdown, awaits all listeners/workers, drains pending outbox rows once,
-    /// and closes SQLite WAL with a passive checkpoint.
-    pub async fn shutdown(self) -> Result<(), CliError> {
-        metrics::gauge!("haldir_runtime_up").set(0.0);
-        let _ = self.shutdown_tx.send(true);
-        let mut tasks = self.tasks;
-        let joined = tokio::time::timeout(SHUTDOWN_DEADLINE, async {
-            while let Some(task) = tasks.last_mut() {
-                if let Err(err) = task.await {
-                    warn!(error = %err, "background runtime task failed during shutdown");
-                }
-                tasks.pop();
-            }
-        })
-        .await;
-        if joined.is_err() {
-            warn!("shutdown task join deadline exceeded; aborting remaining tasks");
-            for task in &tasks { task.abort(); }
-            let _ = tokio::time::timeout(Duration::from_millis(250), async {
-                for task in tasks { let _ = task.await; }
-            }).await;
-        }
-        let drain_worker = OutboxWorker::new(self.store.clone(), self.final_enforcers, self.backoff_cfg)
-            .with_enforcer_timeout(SHUTDOWN_DEADLINE);
-        match tokio::time::timeout(SHUTDOWN_DEADLINE, drain_worker.run_once(now_unix_ms())).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => warn!(error = %err, "final outbox drain encountered errors"),
-            Err(_) => warn!("final outbox drain timed out during shutdown"),
-        }
-        if let Some(pm) = &self.persistent_metrics { pm.flush(&self.store, now_unix_ms()).await; }
-        self.store.close_async().await?;
-        info!("haldir runtime stopped cleanly");
-        Ok(())
     }
 }

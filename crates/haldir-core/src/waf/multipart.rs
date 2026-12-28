@@ -1,3 +1,5 @@
+mod charset;
+mod inflate;
 mod part;
 mod transfer;
 
@@ -5,14 +7,18 @@ use std::borrow::Cow;
 
 use crate::policy::{MAX_WAF_INSPECT_POST_BODY_BYTES, WafConfig};
 
+use super::binary_body::inspect_text;
 use super::decode::{
-    STACK_DECODE_BYTES, content_type_mime, ends_with_ci, is_binary_mime, visit_json_strings,
+    STACK_DECODE_BYTES, content_type, content_type_mime, ends_with_ci, is_binary_mime,
 };
-use super::xxe_ssti_nosqli::{detect_nosqli_param_key, is_nosql_operator_key};
+use super::json_body::{inspect_json_body, inspect_unlabelled_json};
+use super::xxe_ssti_nosqli::detect_nosqli_param_key;
 use super::{
     MAX_QUERY_PARAMS_INSPECTED, WafFinding, WafFindingKind, WafRequestView,
     inspect_delimited_params, inspect_slice,
 };
+use charset::decoded_texts;
+use inflate::unpacked_bodies;
 use part::{
     DISPOSITION, MultipartPart, find_ci, is_plain_params, parse_part, quoted_params, trim_trailing_crlf,
 };
@@ -35,8 +41,48 @@ pub(super) fn inspect_body(
     let raw = req.body.filter(|b| !b.is_empty())?;
     let limit = cfg.inspect_post_body_bytes.min(MAX_WAF_INSPECT_POST_BODY_BYTES);
     let body = raw.get(..raw.len().min(limit)).unwrap_or(raw);
-    let ct = content_type_mime(req.headers);
+    // Some backends unpack and transcode a body by its labels, and others, like PHP, ignore them.
+    let unpacked = unpacked_bodies(req.headers, body, limit);
+    std::iter::once(body).chain(unpacked.iter().map(Vec::as_slice)).find_map(|body| {
+        inspect_typed_body(cfg, req.headers, body, stack, scratch).or_else(|| {
+            // Each part of a multipart body has a character set of its own.
+            let is_multipart =
+                content_type_mime(req.headers).is_some_and(|m| m.eq_ignore_ascii_case("multipart/form-data"));
+            decoded_texts(if is_multipart { &[] } else { body }, content_type(req.headers).unwrap_or(""))
+                .find_map(|text| inspect_typed_body(cfg, req.headers, text.as_bytes(), stack, scratch))
+        })
+    })
+}
 
+fn inspect_typed_body(
+    cfg: &WafConfig,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    stack: &mut [u8; STACK_DECODE_BYTES],
+    scratch: &mut Vec<u8>,
+) -> Option<WafFinding> {
+    let limit = body.len();
+    let ct = content_type_mime(headers);
+    if ct.is_some_and(|m| m.eq_ignore_ascii_case("multipart/form-data")) {
+        if !cfg.inspect_multipart {
+            return None;
+        }
+        // Without a boundary no part is known to be a file, so all of it is read as text below.
+        if let Some((boundary, is_certain)) = extract_multipart_boundary(headers) {
+            return inspect_multipart_body(cfg, body, boundary, is_certain, limit, stack, scratch);
+        }
+    }
+    if ct.is_some_and(|m| m.eq_ignore_ascii_case("application/json") || ends_with_ci(m, "+json")) {
+        return inspect_json_body(cfg, body, limit, "body", stack, scratch);
+    }
+    if ct.is_some_and(is_binary_mime) {
+        return None;
+    }
+    // Many backends parse JSON whatever the label says (`request.json()`, `json_decode`). Read as
+    // text, its escapes hide a payload.
+    if let Some(found) = inspect_unlabelled_json(cfg, body, stack, scratch) {
+        return Some(found);
+    }
     if ct.is_some_and(|m| m.eq_ignore_ascii_case("application/x-www-form-urlencoded")) {
         let (finding, count) = inspect_delimited_params(cfg, body, limit, "body", stack, scratch);
         if finding.is_some() {
@@ -51,48 +97,7 @@ pub(super) fn inspect_body(
         }
         return None;
     }
-    if ct.is_some_and(|m| m.eq_ignore_ascii_case("multipart/form-data")) {
-        if !cfg.inspect_multipart {
-            return None;
-        }
-        // Without a boundary no part is known to be a file, so all of it is read as text below.
-        if let Some((boundary, is_certain)) = extract_multipart_boundary(req.headers) {
-            return inspect_multipart_body(cfg, body, boundary, is_certain, limit, stack, scratch);
-        }
-    }
-    if ct.is_some_and(|m| m.eq_ignore_ascii_case("application/json") || ends_with_ci(m, "+json")) {
-        return inspect_json_body(cfg, body, limit, "body", stack, scratch);
-    }
-    if ct.is_some_and(is_binary_mime) {
-        return None;
-    }
-    inspect_slice(cfg, body, false, limit, "body", stack, scratch)
-}
-
-fn inspect_json_body(
-    cfg: &WafConfig,
-    body: &[u8],
-    limit: usize,
-    location: &'static str,
-    stack: &mut [u8; STACK_DECODE_BYTES],
-    scratch: &mut Vec<u8>,
-) -> Option<WafFinding> {
-    let found = visit_json_strings(body, |s, is_key| {
-        if !is_key {
-            return inspect_slice(cfg, s, false, limit, location, stack, scratch);
-        }
-        let is_operator = std::str::from_utf8(s).is_ok_and(is_nosql_operator_key);
-        (cfg.syntactic_nosqli && is_operator).then_some(WafFinding {
-            kind: WafFindingKind::SyntacticNosqli,
-            fingerprint: "nosqli:json_operator",
-            location,
-        })
-    });
-    if found.is_some() || serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok() {
-        return found;
-    }
-    // Cut off by `limit`, or only labelled as JSON: a payload may also stand outside the strings.
-    inspect_slice(cfg, body, false, limit, location, stack, scratch)
+    inspect_text(cfg, body, limit, "body", stack, scratch)
 }
 
 fn inspect_multipart_body(
@@ -148,15 +153,36 @@ fn inspect_part_body(
     stack: &mut [u8; STACK_DECODE_BYTES],
     scratch: &mut Vec<u8>,
 ) -> Option<WafFinding> {
+    // For example an XML file in UTF-16, whose zeros look like binary data.
+    let label = part.header_values("content-type").next().unwrap_or("");
+    let decoded = decoded_texts(part.body, label).find_map(|text| {
+        let headers = Cow::Borrowed(part.headers.as_ref());
+        let decoded = MultipartPart { headers, body: text.as_bytes(), is_certain: part.is_certain };
+        inspect_text_part(cfg, &decoded, text.len(), stack, scratch)
+    });
+    decoded.or_else(|| inspect_text_part(cfg, part, limit, stack, scratch))
+}
+
+fn inspect_text_part(
+    cfg: &WafConfig,
+    part: &MultipartPart<'_>,
+    limit: usize,
+    stack: &mut [u8; STACK_DECODE_BYTES],
+    scratch: &mut Vec<u8>,
+) -> Option<WafFinding> {
     if part.is_binary_payload() || part.body.is_empty() {
         return None;
     }
+    let is_upload = part.is_upload();
     if part.content_type().is_some_and(|m| m.eq_ignore_ascii_case("application/json") || ends_with_ci(m, "+json")) {
         let found = inspect_json_body(cfg, part.body, limit, "multipart:body", stack, scratch);
         // The application gets an ordinary field as text, whatever its label says.
-        if found.is_some() || part.is_upload() {
+        if found.is_some() || is_upload {
             return found;
         }
+    }
+    if is_upload {
+        return inspect_text(cfg, part.body, limit, "multipart:body", stack, scratch);
     }
     inspect_slice(cfg, part.body, false, limit, "multipart:body", stack, scratch)
 }
@@ -164,11 +190,7 @@ fn inspect_part_body(
 /// Extracts the `boundary` parameter from a `Content-Type: multipart/form-data; boundary=...` header,
 /// and whether every backend takes the same one (which of two counts depends on the backend).
 fn extract_multipart_boundary<'a>(headers: &'a [(&'a str, &'a str)]) -> Option<(&'a [u8], bool)> {
-    let raw = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        .map(|(_, v)| *v)?;
-    let (mime, params) = raw.split_once(';')?;
+    let (mime, params) = content_type(headers)?.split_once(';')?;
     if !mime.trim().eq_ignore_ascii_case("multipart/form-data") {
         return None;
     }

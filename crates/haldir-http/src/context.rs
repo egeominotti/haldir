@@ -3,7 +3,9 @@ use std::net::IpAddr;
 use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::{HeaderMap, HeaderName};
 use haldir_core::actor::compute_http_fingerprint_iter;
-use haldir_core::{ActorKey, DeploymentMode, canonical_ip, validate_ja4_trusted};
+use haldir_core::{
+    ActorKey, DeploymentMode, HaldirConfig, canonical_ip, ipv6_prefix_cidr_for_ip, parse_forwarded_ip, validate_ja4_trusted,
+};
 use ipnet::IpNet;
 
 use crate::audit_log::audit_method;
@@ -19,6 +21,11 @@ const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 const MAX_CREDS_PER_AUTH_HEADER: usize = 16;
 const MAX_CREDS_PER_API_KEY_HEADER: usize = 16;
 const MAX_CREDS_PER_COOKIE: usize = 32;
+
+/// Whom the requests and connections of `ip` count towards. An IPv6 client is its prefix where bans are per prefix.
+pub(crate) fn client_net(policy: &HaldirConfig, ip: IpAddr) -> IpAddr {
+    ipv6_prefix_cidr_for_ip(ip, policy.enforce.ipv6_prefix_ban_len).map_or(ip, |net| net.network())
+}
 
 pub(crate) fn is_trusted_peer(peer_ip: IpAddr, state: &HttpState) -> bool {
     let canon = canonical_ip(peer_ip);
@@ -151,11 +158,7 @@ fn resolve_trusted_client_ip(
     trusted_proxies: &[IpNet],
 ) -> Option<IpAddr> {
     if let Some(last) = headers.get_all(&X_HALDIR_CLIENT_IP).iter().next_back() {
-        return last
-            .to_str()
-            .ok()
-            .and_then(|s| s.trim().parse::<IpAddr>().ok())
-            .map(canonical_ip);
+        return last.to_str().ok().and_then(parse_forwarded_ip);
     }
 
     let mut xff = headers.get_all(&X_FORWARDED_FOR).iter();
@@ -166,11 +169,9 @@ fn resolve_trusted_client_ip(
                 if part.is_empty() {
                     continue;
                 }
-                let Some(parsed) = std::str::from_utf8(part).ok().and_then(|s| s.parse::<IpAddr>().ok())
-                else {
+                let Some(ip) = std::str::from_utf8(part).ok().and_then(parse_forwarded_ip) else {
                     break 'outer;
                 };
-                let ip = canonical_ip(parsed);
                 last_valid = Some(ip);
                 if !trusted_proxies.iter().any(|net| net.contains(&ip)) {
                     return Some(ip);
@@ -185,8 +186,7 @@ fn resolve_trusted_client_ip(
         .iter()
         .next_back()
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<IpAddr>().ok())
-        .map(canonical_ip)
+        .and_then(parse_forwarded_ip)
 }
 
 pub(crate) fn extract_all_credential_hashes(headers: &HeaderMap) -> Vec<[u8; 32]> {

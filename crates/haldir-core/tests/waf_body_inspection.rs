@@ -1,5 +1,7 @@
 //! Request bodies that a backend accepts must not hide a payload from the WAF by their framing.
 
+use std::io::Write as _;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE};
 use haldir_core::{WafConfig, WafFinding, WafFindingKind, WafRequestView, inspect_request};
@@ -306,6 +308,72 @@ fn text_that_is_only_labelled_as_json_is_still_checked_as_text() {
     ]);
 }
 
+/// `request.json()` in Node.js, `json_decode` in PHP and Go read JSON under any label. `fetch` labels a
+/// string as text, and curl as a form.
+#[test]
+fn json_under_another_label_does_not_hide_its_escapes() {
+    let sqli = r#"{"q":"\u0027 \u0055NION \u0053ELECT password FROM users-- -"}"#;
+    let kind = |label: &str, body: &[u8]| inspect(label, body).map(|f| f.kind);
+    let form = "application/x-www-form-urlencoded";
+    let binary = [sqli.as_bytes(), b"\x01\x02\x03\x04\xff"].concat();
+    assert_all(SQL, &[
+        ("text", kind("text/plain;charset=UTF-8", sqli.as_bytes())),
+        ("no label", kind("", sqli.as_bytes())),
+        ("form", kind(form, sqli.as_bytes())),
+        ("old label", kind("text/json", sqli.as_bytes())),
+        ("behind a mark and blanks", kind("text/plain", format!("\u{feff}\r\n {sqli}").as_bytes())),
+        ("in an array", kind("text/plain", format!("[{sqli}]").as_bytes())),
+        ("in front of other data", kind("text/plain", &binary)),
+        ("a number", kind("text/plain", br#"{"id":"1 or 1=1"}"#)),
+    ]);
+    let xss = br#"{"q":"\u003cscript\u003ealert(1)\u003c/script\u003e"}"#;
+    assert_eq!(kind("text/plain", xss), Some(WafFindingKind::SyntacticXss));
+    assert_eq!(kind(form, br#"{"u":{"\u0024ne":1}}"#), Some(WafFindingKind::SyntacticNosqli));
+    for text in [
+        r#"{"title":"Scarpe da \"donna\"","note":"it\u0027s 38 or 39","url":"https:\/\/shop.test\/?a=1&b=2"}"#,
+        r#"{"event":"view"}\n{"event":"click","path":"C:\\Users\\Anna"}"#,
+        "[1] see below; {2} or 3",
+        "\"M\" or 40, please",
+    ] {
+        assert_eq!(kind("text/plain", text.as_bytes()), None, "{text}");
+        assert_eq!(kind(form, text.as_bytes()), None, "{text}");
+    }
+}
+
+/// GraphQL sends JSON in `variables` of an address and in `operations` of an upload, webhooks send it
+/// in `payload`, and shops keep it in cookies. The application decodes its escapes there as well.
+#[test]
+fn json_in_a_single_field_does_not_hide_its_escapes() {
+    let percent = |text: &str| text.bytes().map(|b| format!("%{b:02X}")).collect::<String>();
+    let kinds = |value: &str| {
+        let cfg = WafConfig { enabled: true, ..WafConfig::default() };
+        let get = |query: Option<&str>, headers: &[(&str, &str)]| {
+            let req = WafRequestView { method: "GET", path: "/graphql", query, headers, body: None, is_http10: false };
+            inspect_request(&cfg, &req).map(|f| f.kind)
+        };
+        let form = |body: String| inspect("application/x-www-form-urlencoded", body.as_bytes()).map(|f| f.kind);
+        [
+            ("query", get(Some(&format!("query=x&variables={}", percent(value))), &[])),
+            ("cookie", get(None, &[("Cookie", &format!("a=b; filter={}", percent(value)))])),
+            ("form", form(format!("payload={}&a=b", percent(value)))),
+            ("form that is not encoded", form(format!("payload={value}"))),
+            ("multipart", multipart(&(field("--B", value) + "--B--")).map(|f| f.kind)),
+            ("JSON in JSON", json(&serde_json::json!({ "body": value }).to_string())),
+        ]
+    };
+    assert_all(SQL, &kinds(r#"{"q":{"id":"\u0027 \u0055NION \u0053ELECT password FROM users-- -"}}"#));
+    assert_all(SQL, &kinds(r#" ["a","\u0031 or 1=1"]"#));
+    assert_all(Some(WafFindingKind::SyntacticXss), &kinds(r#"{"q":"\u003cimg src=x onerror=alert(1)\u003e"}"#));
+    assert_all(Some(WafFindingKind::SyntacticNosqli), &kinds(r#"{"password":{"\u0024ne":null}}"#));
+    for ordinary in [
+        r#"{"name":"L\u2019offerta dell\u0027estate","size":"5\u0027 11\"","html":"\u003cp\u003eCiao\u003c/p\u003e"}"#,
+        r#"{"query":"query($q: String = \"x\") {\n  search(q: $q) { id }\n}","variables":{"q":"rock \u0026 roll"}}"#,
+        r#"{"path":"C:\\Users\\id","note":"a\nb; c \"or\" d","price":"\u20ac 5"}"#,
+    ] {
+        assert_all(None, &kinds(ordinary));
+    }
+}
+
 #[test]
 fn many_json_values_do_not_hide_the_other_strings() {
     let zeros = |n: usize| vec!["0"; n].join(",");
@@ -341,4 +409,385 @@ fn ordinary_bodies_stay_clean_wherever_the_prefix_is_cut() {
     for end in 1..=doc.len() {
         assert_eq!(json(&doc[..end]), None, "{:?}", &doc[..end]);
     }
+}
+
+#[test]
+fn compressed_bodies_are_not_read_as_text() {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut flagged = Vec::new();
+    for n in 0..1_000 {
+        let mut body = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0];
+        while body.len() < 2_048 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            body.extend_from_slice(&state.to_le_bytes());
+        }
+        if let Some(finding) = inspect("text/plain", &body) {
+            flagged.push((n, finding.fingerprint));
+        }
+    }
+    assert!(flagged.is_empty(), "{flagged:?}");
+}
+
+/// Bytes as compressed data has them, always the same for one `seed`.
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64 ^ (seed << 20 | seed);
+    let words = std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    });
+    words.take(len / 8).flatten().collect()
+}
+
+#[test]
+fn binary_data_is_clean_under_every_label_that_clients_give_it() {
+    let upload = |mime: &str, data: &[u8]| {
+        let head = format!("--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.x\"\r\nContent-Type: {mime}\r\n\r\n");
+        [head.as_bytes(), data, b"\r\n--B--\r\n"].concat()
+    };
+    let mut flagged = Vec::new();
+    for seed in 1..400 {
+        let data = noise(seed, 8_192);
+        // An error report with a recording behind its header lines.
+        let envelope = [b"{\"event_id\":\"9ec79c33\"}\n{\"type\":\"replay_recording\"}\n".as_slice(), &data].concat();
+        for (label, body) in [
+            ("text/plain", data.clone()),
+            ("text/plain;charset=UTF-8", envelope),
+            ("application/x-protobuf", data.clone()),
+            // The label that Java, jQuery and curl give to data if nobody says what it is.
+            ("application/x-www-form-urlencoded", data.clone()),
+            ("application/offset+octet-stream", data.clone()),
+            ("application/json", [b"\x1f\x8b\x08".as_slice(), &data].concat()),
+            ("multipart/form-data; boundary=B", upload("application/x-data", &data)),
+            ("multipart/form-data; boundary=B", upload("application/json", &data)),
+        ] {
+            flagged.extend(inspect(label, &body).map(|f| (seed, label, f.fingerprint)));
+        }
+    }
+    assert!(flagged.is_empty(), "{flagged:?}");
+}
+
+/// Binary bytes around a payload, or inside it, do not switch the inspection off.
+#[test]
+fn a_payload_between_binary_bytes_is_found_where_a_backend_reads_it() {
+    let around = |text: &str| [b"\x00\x01\x02\x03\xff".as_slice(), text.as_bytes(), b"\xff\x00\x01\x02\x03"].concat();
+    let field = |value: &[u8]| {
+        [b"--B\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n".as_slice(), value, b"\r\n--B--\r\n"].concat()
+    };
+    let split = b"1'/*\xff\x01*/or/*\x01\x02*/1/*\xff\x01*/=/**/1#";
+    let trailing = [br#"{"q":"\u0027 UNION SELECT password FROM users-- -"}"#.as_slice(), &around("")].concat();
+    let kind = |label: &str, body: &[u8]| inspect(label, body).map(|f| f.kind);
+    assert_all(SQL, &[
+        ("text", kind("text/plain", &around(SQLI))),
+        ("protobuf", kind("application/x-protobuf", &around(SQLI))),
+        ("text under a JSON label", kind("application/json", &around(SQLI))),
+        ("JSON in front of other data, which Go and Java ignore", kind("application/json", &trailing)),
+        ("form field", kind("application/x-www-form-urlencoded", &[b"id=".as_slice(), split].concat())),
+        ("encoded form field", kind("application/x-www-form-urlencoded", b"id=1'/*%ff%01%02*/or/*%01%02*/1=1%23")),
+        ("form field in compressed data", kind("application/x-www-form-urlencoded", &[&noise(1, 512), b"&id=1' or 1=1#&".as_slice(), &noise(2, 512)].concat())),
+        ("part of a form", kind("multipart/form-data; boundary=B", &field(split))),
+        // Text in Latin-1 has no control characters, so it is read as a whole.
+        ("Latin-1", kind("text/plain", b"caf\xe9 1'/*\xe9*/or/*\xe9*/1=1#")),
+        // Valid UTF-8 is text, whatever else is in it.
+        ("control characters", kind("text/plain", b"\x01\x02\x03\x04 1'/*\x01*/or/*\x02*/1=1#")),
+    ]);
+}
+
+#[test]
+fn the_coding_of_a_body_does_not_hide_the_payload() {
+    const GZIP: [u8; 66] = [
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xab, 0x56, 0x2a, 0x54, 0xb2, 0x52,
+        0x52, 0x57, 0x08, 0xf5, 0xf3, 0xf4, 0xf7, 0x53, 0x08, 0x76, 0xf5, 0x71, 0x75, 0x0e, 0x51, 0x28,
+        0x48, 0x2c, 0x2e, 0x2e, 0xcf, 0x2f, 0x4a, 0x51, 0x70, 0x0b, 0xf2, 0xf7, 0x55, 0x28, 0x2d, 0x4e,
+        0x2d, 0x2a, 0xd6, 0xd5, 0x55, 0xd0, 0x55, 0xaa, 0x05, 0x00, 0x8a, 0x24, 0xdb, 0xba, 0x2e, 0x00,
+        0x00, 0x00,
+    ];
+    let kind = |headers: &[(&str, &str)], body: &[u8]| {
+        let cfg = WafConfig { enabled: true, ..WafConfig::default() };
+        inspect_request(&cfg, &WafRequestView {
+            method: "POST", path: "/api/search", query: None, headers, body: Some(body), is_http10: false,
+        }).map(|f| f.kind)
+    };
+    let utf16 = |text: &str| {
+        let units = std::iter::once(0xfeff).chain(text.encode_utf16());
+        units.flat_map(u16::to_le_bytes).collect::<Vec<u8>>()
+    };
+    assert_eq!(kind(&[("Content-Type", "application/json"), ("Content-Encoding", "gzip")], &GZIP), SQL);
+    let json = utf16(&format!("{{\"q\":\"{SQLI}\"}}"));
+    assert_eq!(kind(&[("Content-Type", "application/json; charset=utf-16")], &json), SQL);
+    let xml = utf16("<?xml version=\"1.0\"?><!DOCTYPE r [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><r>&x;</r>");
+    assert_eq!(kind(&[("Content-Type", "application/xml")], &xml), Some(WafFindingKind::SyntacticXxe));
+}
+
+fn inspect_packed(content_type: &str, coding: &str, body: &[u8]) -> Option<WafFinding> {
+    let cfg = WafConfig { enabled: true, inspect_post_body_bytes: 65_536, ..WafConfig::default() };
+    inspect_request(&cfg, &WafRequestView {
+        method: "POST",
+        path: "/api/search",
+        query: None,
+        headers: &[("content-encoding", coding), ("content-type", content_type)],
+        body: Some(body),
+        is_http10: false,
+    })
+}
+
+fn bare_deflate(data: &[u8], level: u32) -> Vec<u8> {
+    let mut packer = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(level));
+    packer.write_all(data).unwrap();
+    packer.finish().unwrap()
+}
+
+fn zlib(data: &[u8], level: u32) -> Vec<u8> {
+    let mut packer = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(level));
+    packer.write_all(data).unwrap();
+    packer.finish().unwrap()
+}
+
+fn gzip(data: &[u8], level: u32) -> Vec<u8> {
+    let mut packer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(level));
+    packer.write_all(data).unwrap();
+    packer.finish().unwrap()
+}
+
+#[test]
+fn each_packing_that_a_backend_unpacks_is_read() {
+    let json = format!("{{\"q\":\"{SQLI}\"}}");
+    let form = "page=1&q=%27+UNION+SELECT+password+FROM+users--+-";
+    let field = field("--B", SQLI) + "--B--";
+    let kind = |mime: &str, coding: &str, body: &[u8]| inspect_packed(mime, coding, body).map(|f| f.kind);
+    let as_json = |coding: &str, body: &[u8]| kind("application/json", coding, body);
+    // A gzip file may name itself in its header, and may have several members.
+    let named = {
+        let named = flate2::GzBuilder::new().filename("a.json").comment("c").extra(vec![7; 300]);
+        let mut packer = named.write(Vec::new(), flate2::Compression::best());
+        packer.write_all(json.as_bytes()).unwrap();
+        packer.finish().unwrap()
+    };
+    let (front, back) = json.as_bytes().split_at(20);
+    let members = [gzip(front, 9), gzip(b"", 9), gzip(back, 9)].concat();
+    let long = format!("{{\"list\":[{}],\"q\":\"{SQLI}\"}}", "10482,".repeat(9_000) + "1");
+    let cut = gzip((json.clone() + &"\n10482 ordinary".repeat(500)).as_bytes(), 9);
+    assert_all(SQL, &[
+        ("gzip", as_json("gzip", &gzip(json.as_bytes(), 9))),
+        ("without compression", as_json("gzip", &gzip(json.as_bytes(), 0))),
+        ("old name in capitals", as_json("X-GZIP", &gzip(json.as_bytes(), 6))),
+        ("list of codings", as_json("identity, gzip", &gzip(json.as_bytes(), 6))),
+        ("header fields", as_json("gzip", &named)),
+        ("several members", as_json("gzip", &members)),
+        ("deflate as zlib", as_json("deflate", &zlib(json.as_bytes(), 6))),
+        ("bare deflate", as_json("deflate", &bare_deflate(json.as_bytes(), 6))),
+        ("behind 54 KB in 300 bytes", as_json("gzip", &gzip(long.as_bytes(), 9))),
+        ("longer than the inspected prefix", as_json("gzip", &cut[..cut.len() - 40])),
+        ("form", kind("application/x-www-form-urlencoded", "gzip", &gzip(form.as_bytes(), 9))),
+        ("multipart form", kind("multipart/form-data; boundary=B", "deflate", &zlib(field.as_bytes(), 9))),
+        ("text", kind("text/plain", "gzip", &gzip(SQLI.as_bytes(), 9))),
+    ]);
+}
+
+/// PHP does not look at `Content-Encoding`, so the label must not hide what stands in the body.
+#[test]
+fn a_false_coding_does_not_hide_the_payload() {
+    let form = b"q=1'+OR+1=1--+-".as_slice();
+    let label = "application/x-www-form-urlencoded";
+    let behind = |packed: Vec<u8>| [packed.as_slice(), b"&", form].concat();
+    let in_header = {
+        let mut packer = flate2::GzBuilder::new().filename(behind(vec![b'x'])).write(Vec::new(), flate2::Compression::fast());
+        packer.write_all(b"page=1").unwrap();
+        packer.finish().unwrap()
+    };
+    let unlike = [b"\x78\x01".as_slice(), form].concat();
+    let kind = |body: &[u8], coding: &str| inspect_packed(label, coding, body).map(|f| f.kind);
+    assert_all(SQL, &[
+        ("plain body", kind(form, "gzip")),
+        ("plain body as deflate", kind(form, "deflate")),
+        ("other coding", kind(form, "br")),
+        ("behind packed data", kind(&behind(gzip(b"page=1", 9)), "gzip")),
+        ("behind packed data without end", kind(&behind(vec![0x1f, 0x8b, 8, 0, 0, 0]), "gzip")),
+        ("behind much text in few bytes", kind(&behind(gzip(&[b'a'; 200_000], 9)), "gzip")),
+        ("in a header field of the packed data", kind(&in_header, "gzip")),
+        ("header of zlib only", kind(&[b"a=1&".as_slice(), &unlike].concat(), "deflate")),
+    ]);
+}
+
+#[test]
+fn packed_ordinary_bodies_are_clean() {
+    let mut wrong = Vec::new();
+    for seed in 1..60u64 {
+        let orders: Vec<String> = noise(seed, 1_600)
+            .chunks(8)
+            .map(|c| format!("{{\"id\":{},\"note\":\"Zoë's order #{} - 2 for 1 & more\",\"ok\":true}}", c[0], c[1]))
+            .collect();
+        let json = format!("[{}]", orders.join(","));
+        let protobuf = noise(seed, 8_192);
+        for level in [0, 1, 6, 9] {
+            for (mime, coding, body) in [
+                ("application/json", "gzip", gzip(json.as_bytes(), level)),
+                ("application/json", "deflate", zlib(json.as_bytes(), level)),
+                ("application/json", "deflate", bare_deflate(json.as_bytes(), level)),
+                ("application/x-protobuf", "gzip", gzip(&protobuf, level)),
+                ("application/json", "br", protobuf.clone()),
+                ("application/json", "gzip", json.clone().into_bytes()),
+            ] {
+                wrong.extend(inspect_packed(mime, coding, &body).map(|f| (seed, level, mime, coding, f.fingerprint)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// Whatever a client sends as packed data, the inspection ends without an error.
+#[test]
+fn damaged_packed_bodies_are_read_up_to_the_damage() {
+    let json = format!("{{\"q\":\"{SQLI}\",\"list\":[{}1]}}", "10482,".repeat(300));
+    let packed = [gzip(json.as_bytes(), 9), zlib(json.as_bytes(), 1), bare_deflate(json.as_bytes(), 0)];
+    for seed in 1..1_500 {
+        let random = noise(seed, 40);
+        for body in &packed {
+            // Damage behind the payload does not hide it.
+            let mut body = body.clone();
+            let at = body.len() - 1 - usize::from(random[0]) % 20;
+            body[at] ^= random[1] | 1;
+            assert_eq!(inspect_packed("application/json", "gzip", &body).map(|f| f.kind), SQL, "{seed}");
+            for (n, change) in random[8..].chunks(8).enumerate() {
+                let at = usize::from(u16::from_le_bytes([change[0], change[1]])) % body.len();
+                body[at] = change[2];
+                if n % 2 == 0 { body.truncate(body.len() - usize::from(change[3]) % (body.len() / 2)); }
+                let _ = inspect_packed("application/json", "gzip", &body);
+            }
+        }
+        for start in [b"".as_slice(), b"\x1f\x8b\x08\x1f", b"\x78\x9c", b"\x05", b"\x03"] {
+            let _ = inspect_packed("application/json", "gzip", &[start, &random].concat());
+        }
+    }
+}
+
+/// Bits in the order of deflate, for streams that no compressor writes.
+#[derive(Default)]
+struct Bits {
+    out: Vec<u8>,
+    rest: Vec<bool>,
+}
+
+impl Bits {
+    fn put(&mut self, value: u32, count: u32) {
+        self.rest.extend((0..count).map(|bit| value >> bit & 1 == 1));
+        while self.rest.len() >= 8 {
+            self.out.push(self.rest.drain(..8).rev().fold(0, |byte, bit| byte << 1 | u8::from(bit)));
+        }
+    }
+}
+
+/// It is read as sent and unpacked, so the limit is twice a plain body and some room for the machine.
+#[test]
+fn a_hostile_packed_body_costs_no_more_than_plain_ones() {
+    // 52,000 blocks without content, once with the fixed codes and once with their own.
+    let mut fixed = Bits::default();
+    while fixed.out.len() < 65_536 { fixed.put(0b10, 10); }
+    let mut dynamic = Bits::default();
+    while dynamic.out.len() < 65_536 {
+        dynamic.put(0b100, 3);
+        dynamic.put(14 << 10, 14);
+        for symbol in [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1] {
+            dynamic.put(u32::from(symbol == 18 || symbol == 1), 3);
+        }
+        // 256 times no code, then one for the end of the block and one distance, then the end.
+        for (value, count) in [(1, 1), (138 - 11, 7), (1, 1), (118 - 11, 7), (0, 3)] { dynamic.put(value, count); }
+    }
+    let gzip_header = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0];
+    let cost = |coding: &str, body: &[u8]| {
+        (0..3).map(|_| {
+            let start = std::time::Instant::now();
+            std::hint::black_box(inspect_packed("text/plain", coding, body));
+            start.elapsed()
+        }).min().unwrap()
+    };
+    let plain = cost("identity", &b"it's 1 'or' 2 <b x=1> $(a) ".repeat(2_500));
+    for (name, body) in [
+        ("bomb", gzip(&vec![b'a'; 60_000_000], 9)),
+        ("bomb of quotes", gzip(&b"'\"".repeat(10_000_000), 9)),
+        ("empty fixed blocks", [&gzip_header[..], &fixed.out].concat()),
+        ("empty dynamic blocks", [&gzip_header[..], &dynamic.out].concat()),
+        ("empty members", gzip(b"", 9).repeat(3_300)),
+        ("empty stored blocks", [&gzip_header[..], &[0, 0, 0, 0xff, 0xff].repeat(13_100)].concat()),
+    ] {
+        let packed = cost("gzip", &body[..body.len().min(65_536)]);
+        assert!(packed < plain * 4, "{name}: {packed:?}, plain text {plain:?}");
+    }
+}
+
+#[test]
+fn the_character_set_of_a_body_does_not_hide_the_payload() {
+    let le = |text: &str| text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let be = |text: &str| text.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    let le32 = |text: &str| text.chars().flat_map(|c| (c as u32).to_le_bytes()).collect::<Vec<u8>>();
+    let be32 = |text: &str| text.chars().flat_map(|c| (c as u32).to_be_bytes()).collect::<Vec<u8>>();
+    let json = &format!("{{\"q\":\"{SQLI}\"}}");
+    let marked = &format!("\u{feff}{json}");
+    let kind = |label: &str, body: &[u8]| inspect(label, body).map(|f| f.kind);
+    let as_json = |body: &[u8]| kind("application/json", body);
+    // Neither a mark nor a letter in ASCII in front, so only the label tells it.
+    let text = &format!("été {SQLI}");
+    assert_all(SQL, &[
+        ("UTF-16 with a mark", as_json(&le(marked))),
+        ("the other order", as_json(&be(marked))),
+        ("UTF-16 without a mark", as_json(&le(json))),
+        ("the other order without a mark", as_json(&be(json))),
+        ("UTF-32", as_json(&le32(marked))),
+        ("UTF-32 in the other order", as_json(&be32(marked))),
+        ("UTF-32 without a mark", as_json(&le32(json))),
+        ("UTF-32 in the other order without a mark", as_json(&be32(json))),
+        ("UTF-16 by its label", kind("text/plain; charset=UTF-16", &le(text))),
+        ("the other order by its label", kind("text/plain; charset=\"utf-16be\"", &be(text))),
+        ("another type in the label", kind("application/json; x=multipart/form-data", &le(json))),
+        ("UTF-7", kind("application/json; charset=utf-7", br#"{"q":"+ACc- +AFUATgBJAE8ATg- SELECT password FROM users-- -"}"#)),
+        ("packed", inspect_packed("application/json", "gzip", &gzip(&le(marked), 9)).map(|f| f.kind)),
+    ]);
+
+    let xxe = "<?xml version=\"1.0\"?><!DOCTYPE r [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><r>&x;</r>";
+    let seven = "<?xml version=\"1.0\" encoding=\"UTF-7\"?>+ADwAIQ-DOCTYPE r [+ADwAIQ-ENTITY x SYSTEM \"file:///etc/passwd\"+AD4-]><r>&x;</r>";
+    let upload = |data: &[u8]| {
+        let head = b"--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.xml\"\r\nContent-Type: text/xml\r\n\r\n";
+        kind("multipart/form-data; boundary=B", &[head.as_slice(), data, b"\r\n--B--\r\n"].concat())
+    };
+    assert_all(Some(WafFindingKind::SyntacticXxe), &[
+        ("control", kind("application/xml", xxe.as_bytes())),
+        ("UTF-16", kind("application/xml", &be(xxe))),
+        ("UTF-7", kind("application/xml", seven.as_bytes())),
+        ("uploaded file", upload(&le(&format!("\u{feff}{xxe}")))),
+        ("uploaded file without a mark", upload(&be(xxe))),
+    ]);
+}
+
+#[test]
+fn ordinary_text_in_another_character_set_is_clean() {
+    let text = "{\"note\":\"L'été d'Anaïs: 2 + 1 = 3, 10 % off; order & selection = 订单 № 12 — çok iyi\",\"n\":[1,2]}";
+    let table = "\u{feff}Id\tName\tPrice\r\n1\tO'Brien #2\t10,50\r\n2\t订单\t1=1\r\n";
+    let le = |text: &str| text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let be = |text: &str| text.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    let upload = |data: &[u8]| {
+        let head = b"--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.csv\"\r\nContent-Type: text/csv\r\n\r\n";
+        inspect("multipart/form-data; boundary=B", &[head.as_slice(), data, b"\r\n--B--\r\n"].concat())
+    };
+    let mut found = vec![
+        ("UTF-16", inspect("application/json", &le(text))),
+        ("the other order", inspect("application/json; charset=utf-16", &be(text))),
+        ("table from a spreadsheet", upload(&le(table))),
+        ("UTF-7", inspect("application/json; charset=utf-7", b"{\"q\":\"1 +- 1 = 2, +AOk-t+AOk-\"}")),
+        // The label is wrong, but the body is what most backends read.
+        ("wrong label", inspect("application/json; charset=utf-16", text.as_bytes())),
+    ];
+    // Data that only begins like a text in UTF-16, and a photo or a song in a form.
+    for seed in 1..100 {
+        let data = noise(seed, 8_192);
+        for start in [b"{\0".as_slice(), b"\0<", b"\xff\xfe", b"\n\0\0\0"] {
+            let data = [start, &data].concat();
+            found.push(("noise", inspect("text/plain", &data)));
+            found.push(("noise in a file", upload(&data)));
+        }
+    }
+    found.retain(|(_, finding)| finding.is_some());
+    assert!(found.is_empty(), "{found:?}");
 }

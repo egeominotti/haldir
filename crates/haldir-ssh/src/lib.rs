@@ -6,7 +6,9 @@
 
 mod auth_policy;
 mod canary_scan;
+mod closing;
 pub mod config;
+mod connection;
 mod handler;
 mod host_key;
 mod lateral;

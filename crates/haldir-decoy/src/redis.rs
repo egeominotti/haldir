@@ -18,7 +18,7 @@ const MAX_REJECTED_INPUT_BYTES: u64 = 64 * 1024;
 const REJECTED_INPUT_LINGER: Duration = Duration::from_millis(500);
 
 pub(crate) async fn handle_redis_connection(
-    mut stream: TcpStream,
+    stream: &mut TcpStream,
     client_ip: IpAddr,
     state: Arc<DecoyState>,
     idle_timeout: Duration,

@@ -299,3 +299,194 @@ fn a_reader_that_closes_the_pipe_early_is_not_an_error() {
         assert!(status.success() && err.is_empty(), "{args:?}: {status}, {err}");
     }
 }
+
+/// The real daemon, ended with the test.
+struct Running(std::process::Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Node {
+    /// Starts the real daemon on this configuration and waits until its SIGHUP handler is installed.
+    async fn run_daemon(&mut self) -> Running {
+        self.cfg.http.listen_addr = "127.0.0.1:0".to_owned();
+        self.cfg.http.check_listen_addr = None;
+        self.cfg.ssh.enabled = false;
+        self.save();
+        let daemon = Command::new(env!("CARGO_BIN_EXE_haldir"))
+            .args(["run", "--quiet", "--config"])
+            .arg(&self.cfg_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start daemon");
+        let daemon = Running(daemon);
+        let healthz = format!("http://{}/healthz", self.cfg.http.admin_listen_addr);
+        let started = std::time::Instant::now();
+        while reqwest::get(&healthz).await.is_err() {
+            assert!(started.elapsed().as_secs() < 20, "daemon did not start");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // The handler is installed shortly after the listeners.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        daemon
+    }
+
+    async fn reload_counters(&self) -> Vec<String> {
+        let url = format!("http://{}/metrics", self.cfg.http.admin_listen_addr);
+        let text = reqwest::get(url).await.expect("metrics").text().await.expect("text");
+        text.lines().filter(|l| l.starts_with("haldir_config_reload")).map(str::to_owned).collect()
+    }
+}
+
+#[tokio::test]
+async fn a_reload_that_the_daemon_refuses_is_not_reported_as_done() {
+    let mut node = Node::new(unused_addr().await);
+    let daemon = node.run_daemon().await;
+    let pid = daemon.0.id().to_string();
+    // The TOML stays valid, but the daemon can no longer load its key: it keeps the old configuration.
+    std::fs::write(node.dir.path().join("data/haldir-node.key"), "").expect("empty the key");
+    let out = node.haldir(&["reload", "--pid", &pid]).await;
+    let counters = node.reload_counters().await;
+    assert_eq!(counters, ["haldir_config_reload_failed_total 1"], "the daemon refused the reload");
+    assert!(!out.status.success(), "reported as done: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(stderr(&out).contains("journalctl -u haldir"), "{}", stderr(&out));
+    assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
+#[tokio::test]
+async fn a_reload_is_reported_as_done_once_the_daemon_has_applied_it() {
+    let mut node = Node::new(unused_addr().await);
+    let daemon = node.run_daemon().await;
+    let pid = daemon.0.id().to_string();
+    for reloads in 1..=2u64 {
+        let out = node.haldir(&["reload", "--json", "--pid", &pid]).await;
+        assert!(out.status.success(), "{}", stderr(&out));
+        let done: Value = serde_json::from_slice(&out.stdout).expect("json");
+        assert_eq!((&done["status"], &done["daemon_healthy"]), (&json!("reloaded"), &json!(true)));
+        assert_eq!(done["restart_required"], json!(0));
+        assert_eq!(node.reload_counters().await, [format!("haldir_config_reloads_total {reloads}")]);
+    }
+
+    // Applied, but the changed router budget is used from the next start on.
+    node.cfg.router.max_concurrent_llm_tier1 += 1;
+    node.save();
+    let out = node.haldir(&["reload", "--pid", &pid]).await;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(text.starts_with("reloaded ") && text.contains("systemctl restart haldir"), "{text}");
+    // Taken back: nothing is waiting for a restart any more.
+    node.cfg.router.max_concurrent_llm_tier1 -= 1;
+    node.save();
+    let out = node.haldir(&["reload", "--json", "--pid", &pid]).await;
+    let done: Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(done["restart_required"], json!(0));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_reload_that_nobody_answers_is_not_reported_as_done() {
+    let node = Node::new(unused_addr().await);
+    // Dies of the signal, as a daemon does that is still starting.
+    let other = Running(Command::new("sleep").arg("60").spawn().expect("sleep"));
+    let out = node.haldir(&["reload", "--pid", &other.0.id().to_string()]).await;
+    assert!(!out.status.success(), "reported as done: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(stderr(&out).contains("unknown"), "{}", stderr(&out));
+}
+
+/// `systemctl show -p MainPID` answers `0` for a service that is down, and a signal to process 0
+/// reaches the script that runs the command, with everything it has started.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_reload_of_process_zero_does_not_hit_the_script_that_asks_for_it() {
+    use std::os::unix::process::CommandExt as _;
+    let node = Node::new(unused_addr().await);
+    let script = "\"$0\" reload --config \"$1\" --pid 0; echo \"exit code $?\"";
+    let mut shell = Command::new("sh");
+    shell.args(["-c", script, env!("CARGO_BIN_EXE_haldir")]).arg(&node.cfg_path).process_group(0);
+    let out = shell.output().expect("sh");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("exit code") && !text.contains("exit code 0"), "{:?} {text}", out.status);
+}
+
+#[test]
+fn top_ends_when_nobody_reads_it_any_more() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let node = Node::new(rt.block_on(unused_addr()));
+    let child = Command::new(env!("CARGO_BIN_EXE_haldir"))
+        .args(["top", "--interval-ms", "100", "--config"])
+        .arg(&node.cfg_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn");
+    let mut child = Running(child);
+    let mut line = String::new();
+    // Dropped at the end of this statement, like `| head -1`.
+    BufReader::new(child.0.stdout.take().expect("stdout")).read_line(&mut line).expect("first line");
+    let mut ended = None;
+    for _ in 0..80 {
+        ended = child.0.try_wait().expect("wait");
+        if ended.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let status = ended.expect("still running 8 s after its reader was gone");
+    assert!(status.success(), "a reader that has enough is not an error: {status}");
+}
+
+#[tokio::test]
+async fn a_fleet_report_names_the_peers_that_did_not_answer() {
+    let peer = unused_addr().await;
+    let mut node = Node::new(unused_addr().await);
+    node.cfg.enforce.peer_urls = vec![format!("http://{peer}")];
+    node.cfg.enforce.peer_secret_env = Some("HALDIR_TEST_UNSET_PEER_SECRET".to_owned());
+    node.save();
+    std::fs::write(node.dir.path().join("data/haldir-peer.key"), "0123456789abcdef0123456789abcdef").expect("peer key");
+    node.save_bans(1);
+    let out = node.haldir(&["report", "--fleet", "--format", "json"]).await;
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains(&peer.to_string()), "nothing says that {peer} is missing: {:?}", stderr(&out));
+    // A saved report has to say it as well.
+    let report: Value = serde_json::from_slice(&out.stdout).expect("stdout stays JSON");
+    let source = report["sqlite_path"].as_str().expect("source");
+    assert!(source.contains("(+0 mesh peer(s), 1 of 1 did not answer: ") && source.contains(&peer.to_string()), "{source}");
+}
+
+/// A daemon that has been replaced on disk goes on running the old program until it is restarted.
+#[tokio::test]
+async fn status_shows_the_version_of_the_daemon_and_not_its_own() {
+    let own = env!("CARGO_PKG_VERSION");
+    let daemon = |metrics: &'static str| {
+        Router::new()
+            .route("/healthz", get(|| async { "{\"status\":\"ok\"}" }))
+            .route("/metrics", get(move || async move { metrics }))
+    };
+    for (metrics, version, first_line) in [
+        ("haldir_runtime_up 1\nhaldir_build_info{version=\"0.3.7\"} 1\n", "haldir 0.3.7", "Haldir v0.3.7 — UP"),
+        ("haldir_runtime_up 1\n", "unknown", "Haldir version unknown — UP"),
+    ] {
+        let node = Node::new(serve(daemon(metrics)).await);
+        let status = run_status(Some(&node.cfg_path)).await.expect("status");
+        let text = format_status_output(&status);
+        assert_eq!(text.lines().next(), Some(first_line), "{text}");
+        assert!(text.contains(&format!("this command is v{own}")), "{text}");
+        assert_eq!(text.contains("systemctl restart haldir"), version != "unknown", "{text}");
+        let json = serde_json::to_value(&status).expect("json");
+        assert_eq!((&json["version"], &json["command_version"]), (&json!(version), &json!(format!("haldir {own}"))));
+    }
+
+    let mut node = Node::new(unused_addr().await);
+    let stopped = run_status(Some(&node.cfg_path)).await.expect("status");
+    assert_eq!((stopped.online, stopped.version.as_str()), (false, "unknown"));
+    let _daemon = node.run_daemon().await;
+    let text = String::from_utf8(node.haldir(&["status"]).await.stdout).expect("text");
+    assert_eq!(text.lines().next(), Some(format!("Haldir v{own} — UP").as_str()), "{text}");
+    assert!(!text.contains("this command is"), "{text}");
+}

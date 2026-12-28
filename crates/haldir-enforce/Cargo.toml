@@ -43,5 +43,6 @@ rustix = { version = "1.1", features = ["time"], optional = true }
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "json", "tokio"] }
 loom = "0.7"
+rusqlite = { workspace = true, features = ["bundled"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

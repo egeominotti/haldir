@@ -231,3 +231,37 @@ fn metrics_count_every_event_of_a_flood() {
     assert_eq!(get("haldir_tetragon_policy_trips_total"), 300);
     assert_eq!(get("haldir_tetragon_trips_coalesced_total"), 299);
 }
+
+/// A backup may hold the write lock for minutes. The address that a kernel event named meanwhile
+/// was not banned at all, neither then nor later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kernel_event_bans_and_is_saved_although_the_database_is_locked() {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("locked.db");
+    let store = SqliteStore::open_with_busy_timeout(&path, 100).expect("sqlite");
+    let bans = Arc::new(BanTable::new(Vec::new()));
+    let sink = CorePipelineSink::new(policy(), Arc::clone(&bans), store.clone());
+    let peer = ActorKey::Ip("198.51.100.77".parse().expect("ip"));
+
+    let lock = rusqlite::Connection::open(&path).expect("second connection");
+    lock.execute_batch("BEGIN IMMEDIATE").expect("lock");
+    for _ in 0..3 {
+        sink.handle_mapped(egress(5)).await.expect("handled");
+    }
+    let enforced = || bans.check(&peer, None, u64::try_from(now().as_millis()).expect("time")) != BanVerdict::Allow;
+    assert!(enforced(), "not in force: {:?}", store.count_rows());
+    lock.execute_batch("COMMIT").expect("unlock");
+
+    let mut saved = (0, 0);
+    for _ in 0..200 {
+        let rows = store.count_rows().expect("counts");
+        saved = (rows.canary_trips, rows.outbox_pending);
+        if saved.0 > 0 { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(saved, (1, 1), "in memory only, and gone after a restart");
+}
+
+fn now() -> std::time::Duration {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock")
+}

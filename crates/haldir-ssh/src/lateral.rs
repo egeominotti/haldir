@@ -2,6 +2,8 @@ use haldir_core::{
     ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord, ContainmentState,
     EnforcementAction, detect_lateral_movement_command,
 };
+use haldir_enforce::save_trip;
+use haldir_storage::TripToSave;
 
 use crate::config::now_unix_ms;
 use crate::persist::{SshState, current_actor_class};
@@ -63,13 +65,6 @@ pub(crate) async fn audit_lateral_movement(
         shadow_mode: state.policy().shadow_mode,
         reason,
     };
-    if let Err(err) = store
-        .record_trip_and_enqueue_atomic_async(&trip, &[], &audit)
-        .await
-    {
-        tracing::warn!(
-            error = %err,
-            "failed to persist SSH lateral-movement audit to SQLite"
-        );
-    }
+    let trip = TripToSave { trip, cmds: Vec::new(), audit, offense: None };
+    let _ = save_trip(&state.ban_table, store, trip, None).await;
 }

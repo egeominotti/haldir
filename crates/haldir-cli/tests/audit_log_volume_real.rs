@@ -1,8 +1,11 @@
 //! Real `haldir` runtime writing a real audit file: what an operator can learn from it, and how
 //! many lines one noisy client may cost.
 
-use std::fs;
-use std::process::Command;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use haldir_cli::{HaldirRuntime, LoadedSecrets, RuntimeOptions, init_tracing};
@@ -166,6 +169,98 @@ async fn audit_log_explains_containment_and_coalesces_repeated_detections() {
         .expect("editor page is a candidate");
     assert_eq!(edit["count"], 4);
     assert_eq!(report["verdict"], "REVIEW");
+}
+
+/// Runs the daemon for a moment and returns what it wrote to stderr about the audit log.
+fn audit_warnings_of_a_daemon(dir: &Path, max_bytes: u64) -> Vec<String> {
+    let at = dir.display();
+    let config = format!(
+        "[http]\nlisten_addr = \"127.0.0.1:0\"\nadmin_listen_addr = \"127.0.0.1:0\"\n\
+         check_listen_addr = \"127.0.0.1:0\"\n[ssh]\nenabled = false\n\
+         [storage]\nsqlite_path = \"{at}/haldir.db\"\n[observability]\n\
+         audit_jsonl_path = \"{at}/audit.jsonl\"\naudit_max_bytes = {max_bytes}\naudit_max_backups = 2\n"
+    );
+    fs::write(dir.join("haldir.toml"), config).expect("config");
+    let stderr = File::create(dir.join("stderr")).expect("stderr");
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_haldir"))
+        .current_dir(dir)
+        .args(["run", "--config", "haldir.toml"])
+        .env("HALDIR_CANARY_SECRET", "11".repeat(32))
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .spawn()
+        .expect("run");
+    let read = || fs::read_to_string(dir.join("stderr")).expect("read stderr");
+    let started = std::time::Instant::now();
+    while !read().contains("haldir runtime started") && started.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    assert!(read().contains("haldir runtime started"), "{}", read());
+    read().lines().filter(|line| line.starts_with("warning: audit log")).map(str::to_owned).collect()
+}
+
+#[test]
+fn an_audit_log_that_cannot_be_rotated_goes_on_and_says_so_once() {
+    let dir = TempDir::new().expect("tempdir");
+    fs::create_dir(dir.path().join("audit.jsonl.1")).expect("in the way of the backup");
+    let old = "{\"message\":\"full since last month\"}\n".repeat(100);
+    fs::write(dir.path().join("audit.jsonl"), &old).expect("old log");
+    let warnings = audit_warnings_of_a_daemon(dir.path(), old.len() as u64);
+    let log = fs::read_to_string(dir.path().join("audit.jsonl")).expect("audit log");
+    assert!(log.contains("haldir runtime started"), "{log}");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("cannot be rotated"), "{warnings:?}");
+}
+
+/// The warning about a log that cannot be rotated goes to stderr. If nobody reads that, the log
+/// itself has to go on.
+#[test]
+fn an_audit_log_goes_on_when_it_cannot_be_rotated_and_nobody_reads_stderr() {
+    const MAX_BYTES: u64 = 300_000; // More than a pipe takes, so stderr is stuck by then.
+    let dir = TempDir::new().expect("tempdir");
+    let at = dir.path().display();
+    fs::create_dir(dir.path().join("audit.jsonl.1")).expect("in the way of the backup");
+    let config = format!(
+        "mode = \"forward_auth\"\ntrusted_proxies = [\"127.0.0.0/8\"]\n[waf]\nenabled = true\nmode = \"detect\"\n\
+         [http]\nlisten_addr = \"127.0.0.1:0\"\nadmin_listen_addr = \"127.0.0.1:0\"\n\
+         check_listen_addr = \"127.0.0.1:0\"\n[ssh]\nenabled = false\n\
+         [storage]\nsqlite_path = \"{at}/haldir.db\"\n[observability]\n\
+         audit_jsonl_path = \"{at}/audit.jsonl\"\naudit_max_bytes = {MAX_BYTES}\naudit_max_backups = 5\n"
+    );
+    fs::write(dir.path().join("haldir.toml"), config).expect("config");
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_haldir"))
+        .current_dir(dir.path())
+        .args(["run", "--config", "haldir.toml"])
+        .env("HALDIR_CANARY_SECRET", "11".repeat(32))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run");
+    let mut stderr = BufReader::new(daemon.stderr.take().expect("stderr"));
+    let started = stderr.by_ref().lines().map_while(Result::ok).find(|line| line.contains("haldir runtime started"));
+    let started: Value = serde_json::from_str(&started.expect("started")).expect("JSON");
+    let addr = started["check_addr"].as_str().expect("check address");
+
+    // From here on nobody reads stderr. Each request is an event of another client.
+    let log = dir.path().join("audit.jsonl");
+    let size = || fs::metadata(&log).expect("audit log").len();
+    for n in 0..3000_u32 {
+        if size() >= MAX_BYTES + 100_000 { break; }
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        let request = format!(
+            "GET /_haldir/check HTTP/1.1\r\nHost: haldir\r\nConnection: close\r\nX-Forwarded-Method: GET\r\n\
+             X-Forwarded-Uri: /edit?body=%3Cscript%3Ealert(1)%3C/script%3E\r\nX-Forwarded-For: 198.18.{}.{}\r\n\r\n",
+            n / 250, n % 250 + 1
+        );
+        stream.write_all(request.as_bytes()).expect("request");
+        let _ = stream.read_to_end(&mut Vec::new());
+    }
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    assert!(size() >= MAX_BYTES + 100_000, "the log ended at {} bytes", size());
 }
 
 /// Logs written by v0.3.6 and older carry no `waf_count`: one line is one detection.

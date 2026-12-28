@@ -121,7 +121,7 @@ async fn execute_plain_crawl(
         &last_node_path,
     );
     render_demo_frame(rig, final_maze, requests_in, use_color, false).await;
-    write_frame(&format_demo_summary(&hidden_comment, requests_in, remaining_fake_links, hits));
+    let _ = write_frame(&format_demo_summary(&hidden_comment, requests_in, remaining_fake_links, hits));
     Ok(DemoReport {
         requests_in,
         remaining_fake_links,
@@ -192,5 +192,5 @@ async fn render_demo_frame(
         maze: Some(maze),
         events,
     };
-    write_frame(&render_dashboard(&state, RenderOptions { use_color, clear_screen }));
+    let _ = write_frame(&render_dashboard(&state, RenderOptions { use_color, clear_screen }));
 }

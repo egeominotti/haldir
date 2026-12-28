@@ -13,6 +13,13 @@ use super::{BanTable, BanVerdict};
 /// The offence history lives next to the bans because every surface shares this table and every
 /// unban goes through it. Its lock is a leaf: nothing else is locked while it is held.
 impl BanTable {
+    /// Whether one more event of `ip` that changes nothing goes to the database: see `event_share.rs`.
+    pub fn may_save_event(&self, ip: IpAddr, now_ms: u64) -> bool {
+        let fits = self.event_shares.take(ip, now_ms);
+        if !fits { metrics::counter!("haldir_events_not_saved_total").increment(1); }
+        fits
+    }
+
     /// Counts a finding against the address of `actor` and returns how long to ban it.
     /// See [`OffenseLedger::escalate`].
     pub fn escalate_offense(

@@ -841,6 +841,54 @@ async fn test_redis_rejected_first_command_is_recorded_and_banned() {
     }
 }
 
+/// A `VACUUM` may hold the write lock longer than the five seconds the store waits for it.
+#[tokio::test]
+async fn test_ban_is_saved_after_the_database_was_locked() {
+    let h = spawn_test_server(base_decoy_config(true, false, false));
+    let lock = rusqlite::Connection::open(h._dir.path().join("decoy.db")).expect("second connection");
+    lock.execute_batch("BEGIN IMMEDIATE").expect("lock");
+
+    let mut stream = TcpStream::connect(h.redis_addr.expect("redis bound")).await.expect("connect");
+    stream.write_all(b"*4\r\n$7\r\nRESTORE\r\n$1\r\nk\r\n$1\r\n0\r\n$4\r\n\x00\xff\xfe\x09\r\n").await.expect("write");
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    let actor = ActorKey::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(h.ban_table.check(&actor, None, now_ms()), BanVerdict::Tarpit);
+    lock.execute_batch("COMMIT").expect("unlock");
+
+    let mut saved = 0;
+    for _ in 0..200 {
+        saved = h.store.count_rows_async().await.expect("counts").outbox_pending;
+        if saved > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(saved, 1, "the ban is gone after a restart");
+    let _ = h.tx.send(true);
+    h.handle.await.expect("shutdown join");
+}
+
+/// Without a packet filter a banned client still reaches the decoys. Each command was a trip and an audit row:
+/// one address filled the disk with 7 MB per second.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_banned_client_cannot_fill_the_database() {
+    let harness = spawn_test_server(base_decoy_config(true, false, false));
+    let addr = harness.redis_addr.expect("redis");
+    for _ in 0..12 {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream.write_all(&b"*1\r\n$4\r\nINFO\r\n".repeat(32)).await.expect("ask");
+        let mut answers = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut answers)).await;
+        assert!(!answers.is_empty(), "the client still sees a server");
+    }
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    assert!(!matches!(harness.ban_table.check(&ActorKey::Ip(ip), None, now_ms()), BanVerdict::Allow));
+    let rows = harness.store.count_rows_async().await.expect("counts").canary_trips;
+    assert!((256..=258).contains(&rows), "384 commands of one client left {rows} rows");
+    let _ = harness.tx.send(true);
+    harness.handle.await.expect("server");
+}
+
 #[tokio::test]
 async fn test_decoy_bans_follow_the_ipv6_prefix() {
     let neighbour = ActorKey::Ip("::2".parse().expect("v6"));
@@ -974,4 +1022,42 @@ fn test_decoy_fuzz_entrypoints_are_panic_free() {
         fuzz_parse_elastic_bytes(s);
         fuzz_parse_postgres_bytes(s);
     }
+}
+
+/// What the system holds for a decoy at `port`: for connections in use, and for those that the decoy has closed.
+#[cfg(target_os = "linux")]
+fn waits(port: u16) -> (Vec<usize>, Vec<usize>) {
+    let (table, port) = (std::fs::read_to_string("/proc/net/tcp").expect("table"), format!(":{port:04X}"));
+    let of = |closed: bool| {
+        let waits = |line: &str| {
+            let field: Vec<&str> = line.split_whitespace().collect();
+            let queue = usize::from_str_radix(field.get(4)?.split(':').next()?, 16).ok()?;
+            (field.get(1)?.ends_with(&port) && (*field.get(9)? == "0") == closed && queue > 1).then_some(queue)
+        };
+        table.lines().skip(1).filter_map(waits).collect()
+    };
+    (of(false), of(true))
+}
+
+/// Linux counts it towards the memory limit of the service, and no limit of the decoys knew of it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_client_that_takes_nothing_leaves_little_in_the_system() {
+    let harness = spawn_test_server(base_decoy_config(true, false, false));
+    let addr = harness.redis_addr.expect("redis");
+    let mut clients = Vec::new();
+    for ask in ["INFO\r\n".repeat(20_000), "INFO\r\n".repeat(60) + "QUIT\r\n"] {
+        for _ in 0..4 {
+            let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+            socket.set_recv_buffer_size(4096).expect("small buffer");
+            let mut client = socket.connect(addr).await.expect("connect");
+            let _ = tokio::time::timeout(Duration::from_millis(300), client.write_all(ask.as_bytes())).await;
+            clients.push(client);
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (open, closed) = waits(addr.port());
+    assert!(open.iter().all(|bytes| *bytes <= 128 * 1024), "bytes on open connections: {open:?}");
+    assert!(closed.is_empty(), "bytes on closed ones: {closed:?}");
+    let _ = harness.tx.send(true);
 }

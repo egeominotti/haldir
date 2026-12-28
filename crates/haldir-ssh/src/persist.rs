@@ -9,15 +9,15 @@ use haldir_core::{
     CoreEffect, EnforcementAction, HaldirConfig, Observation, ReservationId, RouterState,
     VirtualFs, canonical_ip,
 };
-use haldir_enforce::BanTable;
+use haldir_enforce::{BanTable, save_trip};
 use haldir_llm::DeceptionLlm;
-use haldir_storage::{SessionRecord, SqliteStore};
+use haldir_storage::{SessionRecord, SqliteStore, TripToSave};
 use tokio::sync::Semaphore;
 use tracing::warn;
 
 use crate::auth_policy::SshAuthPolicy;
 use crate::config::{SshEnvCanaries, now_unix_ms};
-use crate::session_limits::SessionsPerIp;
+use crate::session_limits::{HeldMemory, SessionsPerIp};
 
 const MAX_TRACKED_ACTORS: usize = 4096;
 const MIN_SESSION_RETENTION_MS: u64 = 86_400_000;
@@ -56,6 +56,7 @@ pub(crate) struct SshState {
     pub(crate) auth_attempts: Arc<Mutex<HashMap<ActorKey, u32>>>,
     pub(crate) vfs_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) session_permits: Arc<Semaphore>,
+    pub(crate) held_memory: Arc<HeldMemory>,
     pub(crate) sessions_per_ip: Arc<SessionsPerIp>,
     pub(crate) login_grace: Duration,
     pub(crate) tarpit_permits: Arc<Semaphore>,
@@ -219,12 +220,6 @@ pub(crate) async fn evaluate_and_apply(
         (next, effects, cmds, audit_opt, offense)
     };
 
-    if let Some(store) = state.store.as_ref()
-        && let Err(err) = store.upsert_actor_async(&next).await
-    {
-        warn!(error = %err, "failed to persist SSH actor state to SQLite");
-    }
-
     if let (Some(store), Some(canary), Some(audit)) =
         (state.store.as_ref(), trip_meta, audit_opt)
     {
@@ -241,9 +236,12 @@ pub(crate) async fn evaluate_and_apply(
             kind: canary.kind, token_hash: canary.token_hash, source: canary.source,
             action, shadow_mode: policy.shadow_mode,
         };
-        if let Err(err) = store.record_offense_trip_async(&trip, &cmds, &audit, offense).await {
-            warn!(error = %err, "failed to persist SSH canary trip to SQLite");
-        }
+        let _ = save_trip(&state.ban_table, store, TripToSave { trip, cmds, audit, offense }, None).await;
+    }
+    if let Some(store) = state.store.as_ref()
+        && let Err(err) = store.upsert_actor_async(&next).await
+    {
+        warn!(error = %err, "failed to persist SSH actor state to SQLite");
     }
     effects
 }

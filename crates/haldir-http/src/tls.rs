@@ -12,11 +12,13 @@ use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::TlsAcceptor;
 
+use crate::buffers::{LARGEST_WINDOW, LEAST_WINDOW};
 use crate::peer_tls_verify::RevokingClientCertVerifier;
 use crate::state::HttpError;
 
 const MAX_TLS_PEM_BYTES: u64 = 1024 * 1024;
-const QUIC_MAX_CONCURRENT_BIDI_STREAMS: u32 = 128;
+/// No less is recommended, and browsers ask for no more at once.
+const QUIC_MAX_CONCURRENT_BIDI_STREAMS: u32 = 100;
 const QUIC_IDLE_TIMEOUT_SECS: u64 = 30;
 
 /// Loads a PEM certificate chain and private key and constructs a TLS 1.3-only
@@ -50,6 +52,14 @@ pub(crate) fn load_quic_server_config(
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
     let mut transport = quinn::TransportConfig::default();
     transport.max_concurrent_bidi_streams(QUIC_MAX_CONCURRENT_BIDI_STREAMS.into());
+    // HTTP/3 needs three. What comes on one waits, with its packets, until somebody looks at it.
+    transport.max_concurrent_uni_streams(8_u32.into());
+    // For the many: `handle_quic_connection` gives more to the first few, and to those whose line can
+    // take it. The defaults are 10 MiB to send and, over all streams, 125 MiB to receive.
+    // One upload may not fill the largest receive window of its connection, so that others can go on.
+    transport.receive_window(LEAST_WINDOW.into()).stream_receive_window((LARGEST_WINDOW / 4 * 3).into()).send_window(LEAST_WINDOW.into());
+    // Nobody here reads any, and those of each connection may take more than 1 MiB.
+    transport.datagram_receive_buffer_size(None);
     if let Ok(idle) = Duration::from_secs(QUIC_IDLE_TIMEOUT_SECS).try_into() {
         transport.max_idle_timeout(Some(idle));
     }
@@ -82,7 +92,13 @@ fn build_rustls_server_config(
     key_path: &str,
     alpn_protocols: Vec<Vec<u8>>,
 ) -> Result<ServerConfig, HttpError> {
-    build_rustls_server_config_with_client_ca(cert_path, key_path, None, &[], alpn_protocols)
+    let mut server_cfg = build_rustls_server_config_with_client_ca(cert_path, key_path, None, &[], alpn_protocols)?;
+    // A visitor who comes back spares the signature, the most expensive part of a new connection. By
+    // default the server remembers the last 256 sessions, two for each connection, so on a site with
+    // more visitors than that hardly any could. Tickets keep the session with the client instead.
+    server_cfg.ticketer = aws_lc_rs::Ticketer::new()
+        .map_err(|err| HttpError::TlsConfig(format!("no key for session tickets: {err}")))?;
+    Ok(server_cfg)
 }
 
 fn build_rustls_server_config_with_client_ca(

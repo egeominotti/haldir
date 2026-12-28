@@ -41,6 +41,8 @@ pub enum CliError {
     DaemonOffline { url: String, reason: String },
     #[error("{0}")]
     Unban(String),
+    #[error("{0}")]
+    Reload(String),
     #[error("simulation error: {0}")]
     Sim(String),
     #[error("serialization error: {0}")]

@@ -75,6 +75,7 @@ pub(crate) fn process_jsonrpc(
     transport_label: &str,
 ) -> Option<Value> {
     let id = req.id?;
+    if !is_short(&id) { return Some(jsonrpc_error(Value::Null, -32600, "Invalid Request")); }
     let result = match req.method.as_str() {
         "initialize" => json!({
             "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -102,6 +103,15 @@ pub(crate) fn process_jsonrpc(
     };
 
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+/// The answer repeats the `id`. JSON-RPC allows a string, a number or null: 64 KiB of `1e15` in a list came back as 240 KiB,
+/// and a single address had two gigabytes of such answers wait for it.
+fn is_short(id: &Value) -> bool {
+    match id {
+        Value::String(text) => text.len() <= 128,
+        other => matches!(other, Value::Number(_) | Value::Null),
+    }
 }
 
 /// MCP calls carry no request line down here: each transport has one fixed `POST` endpoint.

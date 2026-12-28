@@ -1,5 +1,4 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::PathBuf;
 
 use haldir_core::{HaldirConfig, canonical_net, normalize_cert_serial_hex};
@@ -8,6 +7,8 @@ use ipnet::IpNet;
 use serde::Serialize;
 
 use crate::error::CliError;
+use crate::peer_files::{existing_file_mode, stage_file};
+use crate::peer_toml_patch::upsert_toml_section;
 use crate::runtime_wiring::now_unix_ms;
 
 /// Written to `peer_allowed_cidrs` when its last entry is removed, because an empty list admits
@@ -37,6 +38,9 @@ pub struct PeerRevokeOutput {
     pub removed_urls: usize,
     pub total_revoked_serials: usize,
     pub total_revoked_node_ids: usize,
+    /// Copy of the previous file, made when the change could not keep all of its comments.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_copy: Option<String>,
 }
 
 /// Atomically updates `haldir.toml` to revoke a peer's X.509 certificate serial and/or
@@ -106,6 +110,7 @@ pub fn run_peer_revoke(opts: &PeerRevokeOptions) -> Result<PeerRevokeOutput, Cli
         .map_err(|err| CliError::io(&opts.config_path, err))?;
     let mut doc: toml::Value = toml::from_str(&raw_toml)
         .map_err(|err| CliError::Config(format!("invalid TOML `{}`: {err}", opts.config_path.display())))?;
+    let old = doc.clone();
     let root = doc
         .as_table_mut()
         .ok_or_else(|| CliError::Config("haldir.toml root must be a TOML table".to_owned()))?;
@@ -180,13 +185,27 @@ pub fn run_peer_revoke(opts: &PeerRevokeOptions) -> Result<PeerRevokeOutput, Cli
         }
     }
 
-    let rendered = toml::to_string_pretty(&doc)
-        .map_err(|err| CliError::Config(format!("failed to serialize updated haldir.toml: {err}")))?;
+    // `ensure_table` may have added a table that nothing went into.
+    root.retain(|key, table| old.get(key).is_some() || table.as_table().is_none_or(|t| !t.is_empty()));
+
+    let rendered = render(&raw_toml, &old, &doc)?;
     // Fail-closed validation BEFORE touching disk.
     HaldirConfig::from_toml(&rendered)
         .map_err(|err| CliError::Config(format!("revocation produced invalid haldir.toml: {err}")))?;
 
-    write_config_atomic_preserving_owner(&opts.config_path, rendered.as_bytes())?;
+    let mode = existing_file_mode(&opts.config_path).unwrap_or(0o640);
+    let config = stage_file(&opts.config_path, rendered.as_bytes(), mode, None)?;
+    let hashes = |text: &str| text.matches('#').count();
+    let previous_copy = if hashes(&rendered) < hashes(&raw_toml) {
+        let mut name = opts.config_path.clone().into_os_string();
+        name.push(format!(".{}.bak", now_unix_ms()));
+        let copy = PathBuf::from(name);
+        stage_file(&copy, raw_toml.as_bytes(), mode, None)?.commit()?;
+        Some(copy.display().to_string())
+    } else {
+        None
+    };
+    config.commit()?;
 
     Ok(PeerRevokeOutput {
         config_path: opts.config_path.display().to_string(),
@@ -197,6 +216,7 @@ pub fn run_peer_revoke(opts: &PeerRevokeOptions) -> Result<PeerRevokeOutput, Cli
         removed_urls,
         total_revoked_serials,
         total_revoked_node_ids,
+        previous_copy,
     })
 }
 
@@ -241,41 +261,21 @@ fn ensure_string_array<'a>(
         .ok_or_else(|| CliError::Config(format!("`{key}` in haldir.toml must be an array")))
 }
 
-fn write_config_atomic_preserving_owner(target: &std::path::Path, bytes: &[u8]) -> Result<(), CliError> {
-    let orig_meta = match fs::symlink_metadata(target) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(CliError::Config(format!("refusing to write through symlink `{}`", target.display())));
-        }
-        Ok(meta) => Some(meta),
-        Err(_) => None,
-    };
-    let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("haldir.toml");
-    let tmp_path = target.with_file_name(format!(".{name}.{}.revoke.tmp", std::process::id()));
-    let _ = fs::remove_file(&tmp_path);
-    let mut open = OpenOptions::new();
-    open.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mode = orig_meta.as_ref().map_or(0o640, |m| m.permissions().mode() & 0o777);
-        open.mode(mode);
+/// Writes the changed lists into the original text, so that the operator's comments and layout stay.
+/// A layout that cannot be edited like that (dotted keys, inline tables) is written anew: whatever
+/// the file looks like, the revocation takes effect.
+fn render(raw: &str, old: &toml::Value, new: &toml::Value) -> Result<String, CliError> {
+    let mut text = raw.to_owned();
+    for section in ["http", "enforce"] {
+        let Some(keys) = new.get(section).and_then(toml::Value::as_table) else { continue };
+        let updates: Vec<_> = keys
+            .iter()
+            .filter(|(key, value)| old.get(section).and_then(|table| table.get(key.as_str())) != Some(*value))
+            .map(|(key, value)| (key.as_str(), value.to_string()))
+            .collect();
+        if !updates.is_empty() { text = upsert_toml_section(&text, section, &updates); }
     }
-    let mut file = open.open(&tmp_path).map_err(|err| CliError::io(&tmp_path, err))?;
-    if let Some(meta) = &orig_meta {
-        let _ = file.set_permissions(meta.permissions());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, chown};
-            let _ = chown(&tmp_path, Some(meta.uid()), Some(meta.gid()));
-        }
-    }
-    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(CliError::io(&tmp_path, err));
-    }
-    drop(file);
-    fs::rename(&tmp_path, target).map_err(|err| {
-        let _ = fs::remove_file(&tmp_path);
-        CliError::io(target, err)
-    })
+    if toml::from_str::<toml::Value>(&text).is_ok_and(|parsed| parsed == *new) { return Ok(text); }
+    toml::to_string_pretty(new)
+        .map_err(|err| CliError::Config(format!("failed to serialize updated haldir.toml: {err}")))
 }

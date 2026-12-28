@@ -973,3 +973,58 @@ fn scanner_min_events_below_the_window_is_used_as_written() {
     state = evaluate(state, Observation::DecoyProbe, VirtualTimestamp(600), &policy).0;
     assert_eq!(state.class, ActorClass::Scanner);
 }
+
+/// A ban in force answers every request of its actor, in shadow mode too; an address that was
+/// allowlisted meanwhile gets the normal answer at once.
+#[test]
+fn a_ban_in_force_decides_the_answer_unless_the_actor_is_allowlisted() {
+    let ip = test_ip(70);
+    let observations = [
+        Observation::NormalRequest,
+        Observation::BackendFault,
+        Observation::DecoyProbe,
+        Observation::HoneypotCheckProbe,
+        Observation::ShellCommand { has_typos: false, cmd_len: 4 },
+        Observation::CanaryTripped(canary_match(1, CanaryKind::SemanticNonce, "test")),
+        Observation::CanaryTripped(canary_match(2, CanaryKind::Route, "test")),
+        Observation::KernelPolicyReported { workload: ActorKey::Ip(ip), rule: "test".to_owned() },
+        Observation::KernelCanaryTripped { workload: ActorKey::Ip(ip), remote_ip: None, rule: "test".to_owned() },
+    ];
+    for (containment, banned_answer) in
+        [(ContainmentState::Blocked, CoreEffect::DenyBlocked), (ContainmentState::Tarpitted, CoreEffect::ServeTarpit)]
+    {
+        for shadow_mode in [true, false] {
+            for obs in &observations {
+                for allowlisted in [true, false] {
+                    let mut policy = inline_config(shadow_mode);
+                    policy.allowlist_cidrs = if allowlisted { vec![ip.into()] } else { Vec::new() };
+                    let mut state = ActorState::new(ActorKey::Ip(ip));
+                    (state.containment, state.expires_at_ms) = (containment, 100_000);
+                    let (_, effects) = evaluate(state, obs.clone(), VirtualTimestamp(1_000), &policy);
+                    let forwards = effects.contains(&CoreEffect::ForwardUpstream);
+                    let context = format!("{containment:?} shadow={shadow_mode} allowlisted={allowlisted} {obs:?}: {effects:?}");
+                    assert_eq!(forwards, allowlisted, "{context}");
+                    if !allowlisted && matches!(obs, Observation::NormalRequest | Observation::BackendFault) {
+                        assert!(effects.contains(&banned_answer), "{context}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The costly decoy is for people and AI agents with a long command or a suspicion against them.
+#[test]
+fn a_shell_command_gets_the_costly_decoy_only_when_worth_it() {
+    let policy = HaldirConfig { mode: DeploymentMode::Standalone, ..HaldirConfig::default() };
+    for (class, suspicion_score, cmd_len, tier_hint) in [
+        (ActorClass::AiAgent, 0, 31, 0), (ActorClass::AiAgent, 0, 32, 1), (ActorClass::AiAgent, 1, 2, 1),
+        (ActorClass::HumanAttacker, 2, 2, 1), (ActorClass::Scanner, 1, 64, 0),
+    ] {
+        let mut state = ActorState::new(ActorKey::Ip(test_ip(71)));
+        (state.class, state.suspicion_score) = (class, suspicion_score);
+        let obs = Observation::ShellCommand { has_typos: false, cmd_len };
+        let (_, effects) = evaluate(state, obs, VirtualTimestamp(1_000), &policy);
+        assert!(effects.contains(&CoreEffect::ServeDecoy { tier_hint }), "{class:?} {suspicion_score} {cmd_len}: {effects:?}");
+    }
+}

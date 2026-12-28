@@ -668,3 +668,41 @@ fn scanner_paths_behind_a_waf_are_one_layer_and_do_not_join_strangers() {
     ];
     assert_eq!(correlate_audit_records(&redis), Vec::new());
 }
+
+#[test]
+fn a_campaign_is_summed_up_by_who_took_part_and_what_was_touched() {
+    let ip = |last: u8| IpAddr::V4(Ipv4Addr::new(198, 51, 100, last));
+    let stolen = Some(CanaryId([7; 8]));
+    let summary = |records: &[AuditRecord]| {
+        let campaigns = correlate_audit_records(records);
+        assert_eq!(campaigns.len(), 1, "{campaigns:?}");
+        campaigns[0].summary.clone()
+    };
+    let alone = [
+        make_audit(1_000, ip(1), None, Some(CanaryKind::Route), "serve_tarpit", "hard_canary_tripped"),
+        make_audit(2_000, ip(1), None, None, "serve_decoy", "decoy_service:mysql"),
+    ];
+    assert_eq!(
+        summary(&alone),
+        "multi-layer campaign from 198.51.100.1 across 2 layers (http_canary -> decoy_service) (2 events)"
+    );
+    // Four addresses, linked in whichever order they come.
+    let mut together: Vec<AuditRecord> = (1..=4)
+        .map(|n| {
+            let reason = if n % 2 == 0 { "decoy_service:redis" } else { "hard_canary_tripped" };
+            make_audit(1_000 * u64::from(n), ip(n), stolen, Some(CanaryKind::BearerToken), "deny_blocked", reason)
+        })
+        .collect();
+    let expected = "cross-IP coordinated campaign across 4 actors and 2 layers (http_canary -> decoy_service) linked by 1 canary(s) (4 events)";
+    assert_eq!(summary(&together), expected);
+    together.reverse();
+    assert_eq!(summary(&together), expected);
+}
+
+#[test]
+fn a_stage_is_called_the_same_in_text_and_in_json() {
+    use KillChainStage::{CredentialHarvest, Exploitation, KernelPostExploit, LateralMovement, Recon};
+    for stage in [Recon, Exploitation, CredentialHarvest, LateralMovement, KernelPostExploit] {
+        assert_eq!(serde_json::to_value(stage).expect("json"), serde_json::json!(stage.as_str()));
+    }
+}

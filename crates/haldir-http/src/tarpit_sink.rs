@@ -19,17 +19,15 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::context::{
     extract_all_credential_hashes, resolve_fingerprint_hex, resolve_request_context,
 };
-use crate::http_guards::{
-    bad_request_close_response, body_read_error_response, drop_close_response,
-    has_malicious_hop_by_hop_connection, read_bounded_body,
-};
+use crate::http_guards::{bad_request_close_response, drop_close_response, has_malicious_hop_by_hop_connection};
 use crate::internal_api_bait::maybe_handle_wp_users_decoy;
 use crate::persist::now_unix_ms;
 use crate::standalone::maybe_render_tarpitted_exploit_decoy;
 use crate::state::{HttpState, PeerInfo, RequestContext};
+use crate::stream_end::{StreamEnd, end_soon};
 use crate::tarpit_sink_parse::ParsedSubmission;
 use crate::tarpit_stream::{
-    apply_tarpit_headers, jittered_chunk_delay, serve_tarpit_immediate, serve_tarpit_node,
+    apply_tarpit_headers, jittered_chunk_delay, read_body_for_trap, serve_tarpit_immediate, serve_tarpit_node,
     tarpit_shed_response,
 };
 
@@ -101,9 +99,7 @@ pub(crate) async fn read_sink_post_body(
     if *method != Method::POST || state.policy().http.tarpit_sink == TarpitSinkMode::Off {
         return Ok(Bytes::new());
     }
-    read_bounded_body(body, MAX_SINK_BODY_BYTES, state.body_read_timeout)
-        .await
-        .map_err(body_read_error_response)
+    read_body_for_trap(state, body, MAX_SINK_BODY_BYTES).await
 }
 
 /// Captures inbound `Accept`, `User-Agent`, and trusted `X-JA4` before header rewriting when
@@ -262,7 +258,7 @@ fn stream_sink_bytes(
     actor_hex: String,
     path_owned: String,
 ) -> Body {
-    let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(4);
+    let ((tx, rx), end) = (mpsc::channel::<Result<Bytes, Infallible>>(4), StreamEnd::of_this_request());
     tokio::spawn(async move {
         let _permit = permit;
         let _ = tokio::time::timeout(idle_deadline, async move {
@@ -283,6 +279,7 @@ fn stream_sink_bytes(
                 idx += 1;
             }
         }).await;
+        end_soon(end).await;
     });
     Body::from_stream(ReceiverStream::new(rx))
 }

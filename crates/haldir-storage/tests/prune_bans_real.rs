@@ -203,3 +203,14 @@ fn unreadable_rows_do_not_stop_the_prune_and_are_removed_by_age() {
     assert_eq!(stats.outbox_deleted, 2);
     store.close().expect("close");
 }
+
+#[test]
+fn retention_also_removes_old_llm_calls() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = SqliteStore::open(&dir.path().join("llm.sqlite")).expect("open");
+    store.record_llm_call(now_ms() - 40 * DAY_MS, "http", "tier1", 256).expect("old call");
+    store.record_llm_call(now_ms() - DAY_MS, "ssh", "tier1", 256).expect("recent call");
+    store.prune_expired(now_ms() - 30 * DAY_MS).expect("prune");
+    assert_eq!(store.count_rows().expect("counts").llm_calls, 1, "only the recent call stays");
+    store.close().expect("close");
+}

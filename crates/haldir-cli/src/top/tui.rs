@@ -134,7 +134,7 @@ pub(crate) async fn run_live_tui(
     let result = live_loop(&mut guard, &mut state, &mut worker, interval).await;
     drop(guard);
     for outcome in worker.close().await {
-        write_frame(&format!("{outcome}\n"));
+        let _ = write_frame(&format!("{outcome}\n"));
     }
     result
 }

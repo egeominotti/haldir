@@ -22,6 +22,10 @@ pub fn parse_prometheus_metrics(text: &str) -> MetricsSnapshot {
         let add = |slot: &mut u64| *slot = slot.saturating_add(n);
         match name {
             "haldir_runtime_up" => s.runtime_up = Some(value),
+            "haldir_build_info" => s.daemon_version = extract_label(labels, "version").map(str::to_owned),
+            "haldir_config_reloads_total" => add(&mut s.config_reloads),
+            "haldir_config_reload_failed_total" => add(&mut s.config_reload_failures),
+            "haldir_config_restart_required" => s.config_restart_required = Some(n),
             "haldir_rehydrated_enforcements_total" => add(&mut s.rehydrated_enforcements),
             "haldir_check_decisions_total" => match extract_label(labels, "decision") {
                 Some("allow") => add(&mut s.check_allow),

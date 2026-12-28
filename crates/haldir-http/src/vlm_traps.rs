@@ -16,13 +16,11 @@ use subtle::ConstantTimeEq;
 
 use crate::audit_log::AuditRequest;
 use crate::context::{extract_all_credential_hashes, resolve_request_context};
-use crate::http_guards::{
-    bad_request_close_response, body_read_error_response, drop_close_response,
-    has_malicious_hop_by_hop_connection, read_bounded_body,
-};
+use crate::http_guards::{bad_request_close_response, drop_close_response, has_malicious_hop_by_hop_connection};
 use crate::persist::{deterministic_canary_id, evaluate_and_apply, now_unix_ms, sha256_bytes};
 use crate::state::{HttpState, PeerInfo, RequestContext};
 use crate::tarpit_sink::serve_tarpit_sink_or_maze;
+use crate::tarpit_stream::read_body_for_trap;
 use crate::vlm_svg::{TrapKind, expected_answers, render_trap_content};
 
 const MAX_VERIFY_BODY_BYTES: usize = 16 * 1024;
@@ -133,9 +131,9 @@ pub(crate) async fn handle_verify_post(
         Err(resp) => return resp,
     };
 
-    let body = match read_bounded_body(body, MAX_VERIFY_BODY_BYTES, state.body_read_timeout).await {
+    let body = match read_body_for_trap(&state, body, MAX_VERIFY_BODY_BYTES).await {
         Ok(bytes) => bytes,
-        Err(status) => return body_read_error_response(status),
+        Err(resp) => return resp,
     };
     let Some(submission) = parse_submission(&headers, &body) else {
         return (StatusCode::BAD_REQUEST, "invalid verification submission").into_response();

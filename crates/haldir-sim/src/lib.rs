@@ -12,6 +12,7 @@ pub mod config;
 pub mod honeyval;
 pub mod oracle;
 pub mod world;
+mod world_bans;
 mod world_ops;
 mod world_recovery;
 mod world_surface;
@@ -74,6 +75,7 @@ pub fn run_multi_seed(
         max_inline_in_use_observed: 0,
         benign_false_positives: 0,
         allowlist_violations: 0,
+        lost_bans: 0,
         budget_violations: 0,
         bulkhead_violations: 0,
         passive_violations: 0,
@@ -148,6 +150,7 @@ pub fn run_multi_seed(
         summary.allowlist_violations = summary
             .allowlist_violations
             .saturating_add(report.allowlist_violations);
+        summary.lost_bans = summary.lost_bans.saturating_add(report.lost_bans);
         summary.budget_violations = summary
             .budget_violations
             .saturating_add(report.budget_violations);

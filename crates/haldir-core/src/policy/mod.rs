@@ -9,6 +9,7 @@ use crate::actor::{canonical_ip, canonical_net};
 mod decoy;
 mod detection;
 mod enforce;
+mod notices;
 mod observability;
 mod runtime;
 mod sentinel;
@@ -252,8 +253,7 @@ impl<'de> Deserialize<'de> for HaldirConfig {
 impl HaldirConfig {
     /// Parses and validates a [`HaldirConfig`] from a TOML string.
     pub fn from_toml(input: &str) -> Result<Self, ConfigError> {
-        let cfg: Self =
-            toml::from_str(input).map_err(|err| ConfigError::ParseToml(err.to_string()))?;
+        let cfg: Self = toml::from_str(input).map_err(|err| ConfigError::ParseToml(err.to_string()))?;
         cfg.validate()?;
         Ok(cfg)
     }

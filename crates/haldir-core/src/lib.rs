@@ -20,8 +20,8 @@ pub mod vfs;
 pub mod waf;
 
 pub use actor::{
-    ActorKey, canonical_ip, canonical_net, compute_http_fingerprint, resolve_client_ip,
-    resolve_ja4, validate_ja4_trusted,
+    ActorKey, canonical_ip, canonical_net, compute_http_fingerprint, parse_forwarded_ip,
+    resolve_client_ip, resolve_ja4, validate_ja4_trusted,
 };
 pub use canary::{
     CanaryEngine, CanaryId, CanaryKind, CanaryMatch, DEFAULT_AWS_SCOPE, DEFAULT_HTTP_API_KEY_SCOPE,
@@ -95,9 +95,10 @@ pub use vfs::{
     VirtualFs, app_service_status, detect_lateral_movement_command, validate_overlay_write,
 };
 pub use waf::{
-    AdaptiveRateGuard, LoginAttemptGuard, LoginPathClass, MAX_LOGIN_TRACKED_IPS,
-    MAX_RATE_TRACKED_IPS, MAX_SCRIPT_PROBE_IPS, ResponseLeakFinding, ResponseLeakKind,
-    ScriptProbeGuard, WafFinding, WafFindingKind, WafRequestView, classify_login_submission,
-    detect_protocol_anomaly, inspect_request, inspect_response_leak, is_clean_static_asset_request,
-    is_inline_404_probe_path, is_path_excluded, is_probeable_script_path, script_probe_path_hash,
+    AdaptiveRateGuard, LoginAttemptGuard, LoginPathClass, MAX_FIELD_SCAN_BYTES,
+    MAX_LOGIN_TRACKED_IPS, MAX_RATE_TRACKED_IPS, MAX_SCRIPT_PROBE_IPS, ResponseLeakFinding,
+    ResponseLeakKind, ScriptProbeGuard, WafFinding, WafFindingKind, WafRequestView,
+    classify_login_submission, detect_protocol_anomaly, inspect_request, inspect_response_leak,
+    is_binary_mime, is_clean_static_asset_request, is_inline_404_probe_path, is_path_excluded,
+    is_probeable_script_path, script_probe_path_hash,
 };

@@ -462,6 +462,138 @@ fn test_stale_socket_cleanup_refuses_regular_file_and_symlink() {
     assert!(fs::symlink_metadata(&link).expect("meta").file_type().is_symlink());
 }
 
+/// Starts a sidecar in this process and returns it with the switch that stops it.
+#[cfg(unix)]
+fn start_server(
+    sock_path: &Path,
+    model: &Arc<SentinelModel>,
+) -> (thread::JoinHandle<Result<(), haldir_sentinel::server::ServerError>>, Arc<AtomicBool>) {
+    let cfg = SentinelServerConfig::new(sock_path.to_path_buf(), b"second-copy-secret-key-32-bytes!".to_vec());
+    let (model, stop) = (Arc::clone(model), Arc::new(AtomicBool::new(false)));
+    let seen = Arc::clone(&stop);
+    (thread::spawn(move || run_unix_server(&cfg, &model, seen)), stop)
+}
+
+#[cfg(unix)]
+fn assert_echoes(sock_path: &Path, label: &str) {
+    let mut s = UnixStream::connect(sock_path).unwrap_or_else(|e| panic!("{label}: connect: {e}"));
+    s.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    let hb = SentinelHeartbeatFrame { ts_ms: 4_242 };
+    s.write_all(&hb.encode()).expect("send hb");
+    let mut buf = [0u8; HEARTBEAT_FRAME_LEN];
+    s.read_exact(&mut buf).unwrap_or_else(|e| panic!("{label}: read: {e}"));
+    assert_eq!(SentinelHeartbeatFrame::decode(&buf).expect("decode"), hb);
+}
+
+#[cfg(unix)]
+fn small_model() -> Arc<SentinelModel> {
+    let (hmdl_bytes, pk_bytes) = build_signed_model_bytes(16_384, 1);
+    let verified = verify_hmdl_bytes(&hmdl_bytes, &pk_bytes).expect("verify hmdl");
+    Arc::new(SentinelModel::from_verified(&verified).expect("load model"))
+}
+
+#[cfg(unix)]
+#[test]
+fn test_second_sidecar_leaves_the_socket_of_a_running_one_alone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("sentinel.sock");
+    let model = small_model();
+
+    let (a, stop_a) = start_server(&sock_path, &model);
+    wait_for_socket(&sock_path, Duration::from_secs(2));
+    thread::sleep(Duration::from_millis(50));
+    assert_echoes(&sock_path, "before the second copy");
+
+    let (b, stop_b) = start_server(&sock_path, &model);
+    thread::sleep(Duration::from_millis(500));
+    stop_b.store(true, Ordering::Release);
+    let second = b.join().expect("join b");
+    let message = second.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(message.contains("in use"), "a second copy must refuse a socket that is in use: {message:?}");
+    assert_echoes(&sock_path, "after the second copy");
+
+    stop_a.store(true, Ordering::Release);
+    a.join().expect("join a").expect("clean exit");
+    assert!(!sock_path.exists());
+}
+
+/// The socket that a killed sidecar left behind must not keep the next one from starting.
+#[cfg(unix)]
+#[test]
+fn test_sidecar_replaces_the_socket_of_a_dead_one() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("sentinel.sock");
+    drop(std::os::unix::net::UnixListener::bind(&sock_path).expect("bind"));
+    assert!(sock_path.exists(), "std leaves the socket file behind, like a killed process");
+
+    let (server, stop) = start_server(&sock_path, &small_model());
+    thread::sleep(Duration::from_millis(500));
+    assert_echoes(&sock_path, "after the leftover");
+    stop.store(true, Ordering::Release);
+    server.join().expect("join").expect("clean exit");
+    assert!(!sock_path.exists());
+}
+
+/// Somebody removed the socket and another process made its own there: it is not ours to remove.
+#[cfg(unix)]
+#[test]
+fn test_sidecar_removes_only_its_own_socket_when_it_stops() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("sentinel.sock");
+    let model = small_model();
+    let (old, stop_old) = start_server(&sock_path, &model);
+    wait_for_socket(&sock_path, Duration::from_secs(2));
+    thread::sleep(Duration::from_millis(50));
+    fs::remove_file(&sock_path).expect("remove");
+    let (new, stop_new) = start_server(&sock_path, &model);
+    wait_for_socket(&sock_path, Duration::from_secs(2));
+    thread::sleep(Duration::from_millis(50));
+
+    stop_old.store(true, Ordering::Release);
+    old.join().expect("join old").expect("clean exit");
+    assert_echoes(&sock_path, "after the old one stopped");
+    stop_new.store(true, Ordering::Release);
+    new.join().expect("join new").expect("clean exit");
+    assert!(!sock_path.exists());
+}
+
+/// Nobody can connect to a stopped process whose backlog is full, but its socket is not a leftover.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_second_sidecar_neither_waits_for_nor_replaces_a_frozen_one() {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen, socket_with};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("sentinel.sock");
+    let addr = SocketAddrUnix::new(&sock_path).expect("address");
+    let open = || {
+        let flags = SocketFlags::NONBLOCK | SocketFlags::CLOEXEC;
+        socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None).expect("socket")
+    };
+    let frozen = open();
+    bind(&frozen, &addr).expect("bind");
+    listen(&frozen, 1).expect("listen");
+    let mut waiting = Vec::new();
+    loop {
+        let client = open();
+        if connect(&client, &addr).is_err() {
+            break;
+        }
+        waiting.push(client);
+        assert!(waiting.len() < 64, "the backlog never fills");
+    }
+
+    let (server, stop) = start_server(&sock_path, &small_model());
+    thread::sleep(Duration::from_secs(1));
+    let returned = server.is_finished();
+    stop.store(true, Ordering::Release);
+    drop(frozen);
+    let second = server.join().expect("join");
+    assert!(returned, "the second copy waits for the frozen one");
+    assert!(second.is_err_and(|e| e.to_string().contains("in use")));
+    assert!(sock_path.exists());
+}
+
 /// `haldir` compares verdicts with its own `sentinel.tarpit_threshold`, not with the value signed in
 /// the model, so the sidecar must say when that value is above the default (0.92).
 #[cfg(unix)]

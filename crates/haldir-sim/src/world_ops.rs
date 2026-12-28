@@ -1,6 +1,6 @@
 use haldir_core::{
-    ActorClass, ActorState, CanaryTripRecord, CoreEffect, DeploymentMode, EnforcementAction,
-    Observation, evaluate,
+    ActorClass, ActorState, CanaryId, CanaryKind, CanaryMatch, CanaryTripRecord, CoreEffect,
+    DeploymentMode, EnforcementAction, Observation, evaluate,
 };
 
 use crate::actors::{ActorRole, next_stimulus};
@@ -191,9 +191,24 @@ impl SimWorld {
             ));
         }
 
-        if let (Observation::CanaryTripped(canary), Some(audit)) = (obs, last_audit)
+        // As in the daemon, a ban is in force at once and saved with the trip.
+        let now_ms = self.clock.now_ms();
+        self.ban_table.apply_batch(&enqueued_cmds, now_ms);
+        enqueued_cmds.iter().for_each(|cmd| self.standing_bans.note(cmd));
+        if let Some(audit) = last_audit
             && !enqueued_cmds.is_empty()
         {
+            // No surface of the daemon reports a scanner that tripped no canary. Its ban is saved
+            // here like the others, so that it has to survive a restart as well.
+            let canary = match obs {
+                Observation::CanaryTripped(canary) => canary.clone(),
+                _ => CanaryMatch {
+                    canary_id: CanaryId([0; 8]),
+                    kind: CanaryKind::Route,
+                    token_hash: [0; 32],
+                    source: audit.reason.clone(),
+                },
+            };
             let action = enqueued_cmds
                 .first()
                 .map(|c| c.action.clone())
@@ -201,12 +216,12 @@ impl SimWorld {
                     reason: "canary_trip".to_owned(),
                 });
             let trip = CanaryTripRecord {
-                timestamp_ms: self.clock.now_ms(),
+                timestamp_ms: now_ms,
                 actor: actor_key,
                 canary_id: canary.canary_id,
                 kind: canary.kind,
                 token_hash: canary.token_hash,
-                source: canary.source.clone(),
+                source: canary.source,
                 action,
                 shadow_mode: self.policy.shadow_mode,
             };
@@ -220,16 +235,13 @@ impl SimWorld {
                         err.to_string(),
                     )
                 })?;
-            self.report.canary_trips = self.report.canary_trips.saturating_add(1);
+            if matches!(obs, Observation::CanaryTripped(_)) {
+                self.report.canary_trips = self.report.canary_trips.saturating_add(1);
+            }
             self.report.outbox_enqueued = self
                 .report
                 .outbox_enqueued
                 .saturating_add(enqueued_cmds.len() as u64);
-        } else {
-            let now_ms = self.clock.now_ms();
-            for cmd in &enqueued_cmds {
-                self.ban_table.apply(cmd, now_ms);
-            }
         }
         Ok(served_tarpit)
     }

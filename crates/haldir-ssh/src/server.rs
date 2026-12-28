@@ -2,16 +2,14 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use haldir_core::{ActorKey, RouterLimits, RouterState, canonical_ip};
-use haldir_enforce::BanVerdict;
+use haldir_core::{RouterLimits, RouterState};
 use russh::server::Config as RusshServerConfig;
 use russh::{MethodKind, MethodSet, SshId};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
@@ -19,14 +17,12 @@ use tracing::{debug, warn};
 use crate::auth_policy::{MAX_AUTH_TRIES, SshAuthPolicy};
 use crate::config::{
     SshDeps, SshError, SshServerConfig, build_ssh_preferred, derive_ssh_env_canaries,
-    now_unix_ms, register_ssh_env_canaries, ssh_env_aws_id,
+    register_ssh_env_canaries, ssh_env_aws_id,
 };
-use crate::handler::HaldirSshHandler;
+use crate::connection::handle_connection;
 use crate::host_key::load_or_generate_host_key;
-use crate::persist::{SshReloadHandle, SshState, is_trusted_peer};
-use crate::proxy_io::{PrefixedIo, read_proxy_v2_preamble};
-use crate::session_limits::{SessionsPerIp, counted_client, login_grace_expired};
-use crate::tarpit::serve_slow_banner_tarpit;
+use crate::persist::{SshReloadHandle, SshState};
+use crate::session_limits::{HeldMemory, SessionsPerIp, prepare_socket};
 
 const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
@@ -116,6 +112,7 @@ impl HaldirSshServer {
         let auth_policy = SshAuthPolicy::from_config(&cfg.policy.ssh, &deps.node_secret);
         let state = Arc::new(SshState {
             session_permits: Arc::new(Semaphore::new(cfg.max_sessions)),
+            held_memory: HeldMemory::new(cfg.max_shared_bytes),
             sessions_per_ip: SessionsPerIp::new(cfg.max_sessions_per_ip),
             login_grace: cfg.login_grace,
             tarpit_permits: Arc::new(Semaphore::new(cfg.policy.ssh.ssh_tarpit_permits)),
@@ -189,9 +186,7 @@ impl HaldirSshServer {
                         drop(stream);
                         continue;
                     };
-                    if let Err(err) = stream.set_nodelay(true) {
-                        debug!(error = %err, "failed to set TCP_NODELAY on SSH socket");
-                    }
+                    prepare_socket(&stream);
                     let state = Arc::clone(&self.state);
                     let russh_cfg = Arc::clone(&self.russh_config);
                     let conn_shutdown = shutdown_rx.clone();
@@ -218,82 +213,5 @@ impl HaldirSshServer {
         .await;
         conns.abort_all();
         Ok(())
-    }
-}
-
-async fn handle_connection(
-    mut stream: TcpStream,
-    remote_addr: SocketAddr,
-    state: Arc<SshState>,
-    russh_cfg: Arc<RusshServerConfig>,
-    proxy_v2_timeout: Duration,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let tcp_peer = canonical_ip(remote_addr.ip());
-    let (proxy_v2_ip, leftover) = {
-        let policy = state.policy();
-        if policy.ssh.proxy_protocol_v2 && is_trusted_peer(tcp_peer, &policy) {
-            drop(policy);
-            match read_proxy_v2_preamble(&mut stream, proxy_v2_timeout).await {
-                Ok(pair) => pair,
-                Err(reason) => {
-                    metrics::counter!("haldir_ssh_proxy_v2_rejected_total").increment(1);
-                    debug!(peer = %tcp_peer, %reason, "rejected SSH PROXY protocol v2 preamble");
-                    return;
-                }
-            }
-        } else {
-            (None, Vec::new())
-        }
-    };
-
-    let client_ip = proxy_v2_ip.map(canonical_ip).unwrap_or(tcp_peer);
-    let actor_key = ActorKey::Ip(client_ip);
-    let io = PrefixedIo::new(leftover, stream);
-
-    let verdict = state.ban_table.check(&actor_key, None, now_unix_ms());
-    if matches!(verdict, BanVerdict::Drop | BanVerdict::Tarpit) {
-        serve_slow_banner_tarpit(io, state, shutdown_rx).await;
-        return;
-    }
-
-    let counted = counted_client(tcp_peer, proxy_v2_ip.map(canonical_ip), &state.policy());
-    let Some(_client_slot) = state.sessions_per_ip.try_acquire(counted) else {
-        metrics::counter!("haldir_ssh_sessions_shed_total").increment(1);
-        debug!(peer = %client_ip, "SSH per-address session cap reached; shedding connection");
-        return;
-    };
-    let Ok(_permit) = state.session_permits.clone().try_acquire_owned() else {
-        metrics::counter!("haldir_ssh_sessions_shed_total").increment(1);
-        debug!(peer = %client_ip, "SSH session bulkhead full; shedding connection");
-        return;
-    };
-
-    let authenticated = Arc::new(AtomicBool::new(false));
-    let handler = HaldirSshHandler::new(actor_key, state.clone(), Arc::clone(&authenticated));
-    let max_duration = Duration::from_secs(state.policy().ssh.max_session_duration_secs);
-    let session_fut = async {
-        match russh::server::start_stream(russh_cfg, io, handler).await {
-            Ok((_handle, session)) => {
-                if let Err(err) = session.await {
-                    debug!(peer = %client_ip, error = %err, "SSH session closed with error");
-                }
-            }
-            Err(err) => {
-                debug!(peer = %client_ip, error = %err, "SSH handshake failed");
-            }
-        }
-    };
-
-    if *shutdown_rx.borrow() {
-        return;
-    }
-
-    tokio::select! {
-        _ = tokio::time::timeout(max_duration, session_fut) => {}
-        () = login_grace_expired(state.login_grace, &authenticated) => {
-            debug!(peer = %client_ip, "no SSH login within the grace time; closing connection");
-        }
-        _ = shutdown_rx.changed() => {}
     }
 }

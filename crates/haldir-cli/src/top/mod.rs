@@ -171,7 +171,12 @@ async fn run_plain(
             maze: None,
             events,
         };
-        write_frame(&render_dashboard(&state, RenderOptions { use_color, clear_screen }));
+        match write_frame(&render_dashboard(&state, RenderOptions { use_color, clear_screen })) {
+            Ok(()) => {}
+            // The reader has gone (`haldir top | head`), and this error is the only sign of it.
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => break,
+            Err(err) => return Err(CliError::io("stdout", err)),
+        }
         if once {
             break;
         }
@@ -198,8 +203,7 @@ fn is_interactive_tty(once: bool) -> bool {
         && std::env::var("TERM").ok().as_deref() != Some("dumb")
 }
 
-pub(crate) fn write_frame(frame: &str) {
+pub(crate) fn write_frame(frame: &str) -> io::Result<()> {
     let mut out = io::stdout().lock();
-    let _ = out.write_all(frame.as_bytes());
-    let _ = out.flush();
+    out.write_all(frame.as_bytes()).and_then(|()| out.flush())
 }

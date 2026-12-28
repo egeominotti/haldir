@@ -1,17 +1,26 @@
 mod anomaly;
+mod binary_body;
 mod decode;
+mod header_values;
+mod json_body;
 #[cfg(kani)]
 pub mod kani_proofs;
 mod login_guard;
 mod md_fence;
 mod multipart;
+mod nosqli_value;
+mod path_text;
 mod response_dlp;
 mod script_probe;
 mod shell_lexer;
 mod sqli_grammar;
 mod sqli_lexer;
+mod sqli_probes;
+mod sqli_tokens;
+mod static_asset;
 mod template_expr;
 mod xss_shell_lexer;
+mod xss_tags;
 mod xxe_ssti_nosqli;
 
 use serde::{Deserialize, Serialize};
@@ -21,7 +30,6 @@ use crate::policy::WafConfig;
 
 pub use anomaly::{
     AdaptiveRateGuard, MAX_RATE_TRACKED_IPS, detect_protocol_anomaly,
-    is_clean_static_asset_request,
 };
 pub use login_guard::{
     LoginAttemptGuard, LoginPathClass, MAX_LOGIN_TRACKED_IPS, classify_login_submission,
@@ -31,17 +39,15 @@ pub use script_probe::{
     MAX_SCRIPT_PROBE_IPS, ScriptProbeGuard, is_inline_404_probe_path, is_probeable_script_path,
     script_probe_path_hash,
 };
+pub use static_asset::is_clean_static_asset_request;
 
 #[cfg(kani)]
 use decode::has_raw_or_encoded_backslash;
-use decode::{
-    MAX_FIELD_SCAN_BYTES, STACK_DECODE_BYTES, decode_percent_3pass, visit_cookie_values,
-};
+pub use decode::{MAX_FIELD_SCAN_BYTES, is_binary_mime};
+use decode::{STACK_DECODE_BYTES, decode_percent_3pass, visit_percent_forms};
 use multipart::inspect_body;
-use xxe_ssti_nosqli::{
-    detect_nosqli_param_key, detect_syntactic_nosqli_value, detect_syntactic_ssti,
-    detect_syntactic_xxe,
-};
+use nosqli_value::detect_syntactic_nosqli_value;
+use xxe_ssti_nosqli::{detect_nosqli_param_key, detect_syntactic_ssti, detect_syntactic_xxe};
 
 pub(super) const MAX_QUERY_PARAMS_INSPECTED: usize = 64;
 const MAX_DELIMITED_PARAMS_INDIVIDUAL: usize = 256;
@@ -150,41 +156,17 @@ pub fn inspect_request(cfg: &WafConfig, req: &WafRequestView<'_>) -> Option<WafF
         }
     }
 
+    if let Some(f) = path_text::inspect_path(cfg, req.path, &mut stack, &mut scratch) {
+        return Some(f);
+    }
     if let Some(f) = inspect_body(cfg, req, &mut stack, &mut scratch) {
         return Some(f);
     }
-    if let Some(f) = inspect_headers(cfg, req.headers, &mut stack, &mut scratch) {
+    if let Some(f) = header_values::inspect_headers(cfg, req.headers, &mut stack, &mut scratch) {
         return Some(f);
     }
     if cfg.protocol_anomalies {
         return anomaly::detect_protocol_anomaly(req);
-    }
-    None
-}
-
-fn inspect_headers(
-    cfg: &WafConfig,
-    headers: &[(&str, &str)],
-    stack: &mut [u8; STACK_DECODE_BYTES],
-    scratch: &mut Vec<u8>,
-) -> Option<WafFinding> {
-    for &(name, val) in headers {
-        if name.eq_ignore_ascii_case("user-agent") {
-            let ua = shell_lexer::without_locale_field(val);
-            if let Some(f) = inspect_slice(cfg, ua.as_bytes(), false, MAX_FIELD_SCAN_BYTES, "header:user-agent", stack, scratch) {
-                return Some(f);
-            }
-        } else if name.eq_ignore_ascii_case("referer") {
-            if let Some(f) = inspect_slice(cfg, val.as_bytes(), val.contains('?'), MAX_FIELD_SCAN_BYTES, "header:referer", stack, scratch) {
-                return Some(f);
-            }
-        } else if name.eq_ignore_ascii_case("cookie")
-            && let Some(f) = visit_cookie_values(val, |v| {
-                inspect_slice(cfg, v, false, MAX_FIELD_SCAN_BYTES, "header:cookie", stack, scratch)
-            })
-        {
-            return Some(f);
-        }
     }
     None
 }
@@ -227,6 +209,7 @@ fn inspect_kv_segment(
     }
 }
 
+/// Inspects each parameter, and tells how many there are that belong to no list.
 pub(super) fn inspect_delimited_params(
     cfg: &WafConfig,
     raw: &[u8],
@@ -235,61 +218,60 @@ pub(super) fn inspect_delimited_params(
     stack: &mut [u8; STACK_DECODE_BYTES],
     scratch: &mut Vec<u8>,
 ) -> (Option<WafFinding>, usize) {
-    let mut count = 0usize;
+    let (mut count, mut single) = (0usize, 0usize);
     let mut offset = 0usize;
+    let is_binary = binary_body::is_binary(raw);
     for seg in raw.split(|&b| b == b'&') {
         let next_offset = offset.saturating_add(seg.len()).saturating_add(1);
-        if seg.is_empty() {
+        if seg.is_empty() || (is_binary && !binary_body::has_text_name(seg)) {
             offset = next_offset;
             continue;
         }
         count = count.saturating_add(1);
+        let name = seg.split(|&b| b == b'=').next().unwrap_or(seg);
+        single = single.saturating_add(usize::from(!anomaly::is_list_element(name)));
         if count > MAX_DELIMITED_PARAMS_INDIVIDUAL {
             if let Some(tail) = raw.get(offset..)
                 && let Some(f) = inspect_slice(cfg, tail, true, limit, location, stack, scratch)
             {
-                return (Some(f), count);
+                return (Some(f), single);
             }
-            return (None, count);
+            return (None, single);
         }
         if let Some(f) = inspect_kv_segment(cfg, seg, limit, location, stack, scratch) {
-            return (Some(f), count);
+            return (Some(f), single);
         }
         offset = next_offset;
     }
-    (None, count)
+    (None, single)
 }
 
+/// Runs every detector on each form that `raw` can take on its way through a backend.
 pub(super) fn inspect_slice(
     cfg: &WafConfig,
     raw: &[u8],
-    plus_as_space: bool,
+    form_encoded: bool,
     max_bytes: usize,
     location: &'static str,
     stack: &mut [u8; STACK_DECODE_BYTES],
     scratch: &mut Vec<u8>,
 ) -> Option<WafFinding> {
-    let decoded = decode_percent_3pass(raw, plus_as_space, max_bytes, stack, scratch);
-    if decoded.is_empty() {
-        return None;
-    }
-    if cfg.syntactic_sqli && let Some(fp) = sqli_lexer::detect_syntactic_sqli(decoded) {
-        return Some(WafFinding { kind: WafFindingKind::SyntacticSqli, fingerprint: fp, location });
-    }
-    if cfg.syntactic_xss && let Some(fp) = xss_shell_lexer::detect_syntactic_xss(decoded) {
-        return Some(WafFinding { kind: WafFindingKind::SyntacticXss, fingerprint: fp, location });
-    }
-    if cfg.syntactic_shell && let Some(fp) = shell_lexer::detect_syntactic_shell(decoded) {
-        return Some(WafFinding { kind: WafFindingKind::SyntacticShell, fingerprint: fp, location });
-    }
-    if cfg.syntactic_xxe && let Some(fp) = detect_syntactic_xxe(decoded) {
-        return Some(WafFinding { kind: WafFindingKind::SyntacticXxe, fingerprint: fp, location });
-    }
-    if cfg.syntactic_ssti && let Some(fp) = detect_syntactic_ssti(decoded) {
-        return Some(WafFinding { kind: WafFindingKind::SyntacticSsti, fingerprint: fp, location });
-    }
-    if cfg.syntactic_nosqli && let Some(fp) = detect_syntactic_nosqli_value(decoded) {
-        return Some(WafFinding { kind: WafFindingKind::SyntacticNosqli, fingerprint: fp, location });
-    }
-    None
+    visit_percent_forms(raw, form_encoded, max_bytes, stack, scratch, |text| {
+        detect_in_text(cfg, text, location == path_text::LOCATION)
+            .or_else(|| json_body::detect_in_json_value(cfg, text))
+            .map(|(kind, fingerprint)| WafFinding { kind, fingerprint, location })
+    })
+}
+
+fn detect_in_text(cfg: &WafConfig, text: &[u8], in_path: bool) -> Option<(WafFindingKind, &'static str)> {
+    let detect_xss = if in_path { xss_shell_lexer::detect_xss_in_path } else { xss_shell_lexer::detect_syntactic_xss };
+    let run = |enabled: bool, detect: fn(&[u8]) -> Option<&'static str>, kind: WafFindingKind| {
+        if enabled { detect(text).map(|fingerprint| (kind, fingerprint)) } else { None }
+    };
+    run(cfg.syntactic_sqli, sqli_lexer::detect_syntactic_sqli, WafFindingKind::SyntacticSqli)
+        .or_else(|| run(cfg.syntactic_xss, detect_xss, WafFindingKind::SyntacticXss))
+        .or_else(|| run(cfg.syntactic_shell, shell_lexer::detect_syntactic_shell, WafFindingKind::SyntacticShell))
+        .or_else(|| run(cfg.syntactic_xxe, detect_syntactic_xxe, WafFindingKind::SyntacticXxe))
+        .or_else(|| run(cfg.syntactic_ssti, detect_syntactic_ssti, WafFindingKind::SyntacticSsti))
+        .or_else(|| run(cfg.syntactic_nosqli, detect_syntactic_nosqli_value, WafFindingKind::SyntacticNosqli))
 }

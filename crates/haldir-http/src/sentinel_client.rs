@@ -12,10 +12,12 @@ use tokio::task::JoinHandle;
 #[cfg(unix)]
 use tokio::time::Instant;
 #[cfg(unix)]
-use tracing::debug;
+use tracing::{debug, warn};
 
 #[cfg(unix)]
-use crate::sentinel_io::{IO_TIMEOUT, drain_dropped, pump_connection, wait_backoff_or_shutdown};
+use crate::sentinel_io::{
+    IO_TIMEOUT, PumpEnd, drain_dropped, pump_connection, wait_backoff_or_shutdown,
+};
 
 #[cfg(unix)]
 const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
@@ -57,7 +59,8 @@ impl SentinelHandle {
         (handle, rx)
     }
 
-    /// Returns `true` when the background bridge currently holds an active Unix socket session.
+    /// Returns `true` when the background bridge currently holds an active Unix socket session. A
+    /// sidecar that left the last session unanswered has to answer a heartbeat first.
     #[inline]
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
@@ -79,7 +82,7 @@ impl SentinelHandle {
         }
     }
 
-    fn set_connected(&self, connected: bool) {
+    pub(crate) fn set_connected(&self, connected: bool) {
         self.connected.store(connected, Ordering::Release);
         metrics::gauge!("haldir_sentinel_connected").set(if connected { 1.0 } else { 0.0 });
     }
@@ -154,6 +157,8 @@ pub async fn run_sentinel_bridge(
     #[cfg(unix)]
     {
         let mut backoff = INITIAL_BACKOFF;
+        // The kernel completes `connect` for a process that hangs as well.
+        let mut silent = false;
         while !*shutdown_rx.borrow() {
             drain_dropped(&mut rx);
             let stream = match tokio::time::timeout(
@@ -182,15 +187,19 @@ pub async fn run_sentinel_bridge(
             };
 
             let connected_at = Instant::now();
-            handle.set_connected(true);
+            handle.set_connected(!silent);
             debug!(path = %socket_path.display(), "connected to haldir-sentinel Unix socket");
 
-            let (channel_closed, shutdown) =
-                pump_connection(stream, &mut rx, &on_verdict, &mut shutdown_rx).await;
+            let end =
+                pump_connection(stream, &handle, &mut rx, &on_verdict, &mut shutdown_rx).await;
 
+            silent = end == PumpEnd::Silent;
+            if silent && handle.is_connected() {
+                warn!(path = %socket_path.display(), "haldir-sentinel does not answer although its socket is open: no behavioural verdicts until it does, trying again");
+            }
             handle.set_connected(false);
             drain_dropped(&mut rx);
-            if shutdown || channel_closed {
+            if end == PumpEnd::Stop {
                 break;
             }
             if connected_at.elapsed() >= STABLE_CONN_RESET_AFTER {

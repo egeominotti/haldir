@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use crate::cli::PeerAction;
@@ -10,6 +11,7 @@ use crate::peer_pki::{
 };
 use crate::peer_revoke::{PeerRevokeOptions, run_peer_revoke};
 use crate::peer_status_cmd::{format_peer_status_table, run_peer_status};
+use crate::stdout::{print_json, print_text};
 
 /// Dispatches `haldir peer <init-tls|issue-cert|pack|apply|status|revoke>` subcommands.
 pub async fn dispatch_peer_action(action: PeerAction) -> Result<(), CliError> {
@@ -23,15 +25,16 @@ pub async fn dispatch_peer_action(action: PeerAction) -> Result<(), CliError> {
                 out_dir, nodes: specs, days, generate_secret: with_secret, force,
             })?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
+                print_json(&out)?;
             } else {
-                println!("initialized Haldir PQ-TLS/mTLS Mesh CA: {}", out.ca_cert_path);
+                let mut text = format!("initialized Haldir PQ-TLS/mTLS Mesh CA: {}\n", out.ca_cert_path);
                 for n in &out.nodes {
-                    println!("  node {}: {} (SANs: {})", n.name, n.cert_path, n.sans.join(", "));
+                    let _ = writeln!(text, "  node {}: {} (SANs: {})", n.name, n.cert_path, n.sans.join(", "));
                 }
                 if let Some(sec) = &out.peer_secret_path {
-                    println!("  shared HMAC key (0600): {sec}");
+                    let _ = writeln!(text, "  shared HMAC key (0600): {sec}");
                 }
+                print_text(&text)?;
             }
             Ok(())
         }
@@ -40,9 +43,9 @@ pub async fn dispatch_peer_action(action: PeerAction) -> Result<(), CliError> {
                 ca_cert_path: ca_cert, ca_key_path: ca_key, name, sans, out_dir, days, force,
             })?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
+                print_json(&out)?;
             } else {
-                println!("issued peer cert {}: {} (SANs: {})", out.name, out.cert_path, out.sans.join(", "));
+                print_text(&format!("issued peer cert {}: {} (SANs: {})\n", out.name, out.cert_path, out.sans.join(", ")))?;
             }
             Ok(())
         }
@@ -62,15 +65,15 @@ pub async fn dispatch_peer_action(action: PeerAction) -> Result<(), CliError> {
                 force,
             })?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
+                print_json(&out)?;
             } else if let Some(path) = &out.output_path {
-                println!(
-                    "packed PQ-mTLS enrollment bundle for `{}` -> {path} (peers={}, ml_dsa_keys={}, ca_key=EXCLUDED)",
+                print_text(&format!(
+                    "packed PQ-mTLS enrollment bundle for `{}` -> {path} (peers={}, ml_dsa_keys={}, ca_key=EXCLUDED)\n  \
+                     apply on target node: haldir peer apply --bundle {path} --config /etc/haldir/haldir.toml\n",
                     out.node_name, out.peer_urls.len(), out.peer_ml_dsa_count
-                );
-                println!("  apply on target node: haldir peer apply --bundle {path} --config /etc/haldir/haldir.toml");
+                ))?;
             } else if let Some(tok) = &out.token {
-                println!("{tok}");
+                print_text(&format!("{tok}\n"))?;
             }
             Ok(())
         }
@@ -90,27 +93,30 @@ pub async fn dispatch_peer_action(action: PeerAction) -> Result<(), CliError> {
                 systemd_dropin_out,
             })?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
+                print_json(&out)?;
             } else {
-                println!(
-                    "applied PQ-mTLS + ML-DSA-65 mesh config for `{}` -> {} (peers={}, ml_dsa_keys={})",
+                let mut text = format!(
+                    "applied PQ-mTLS + ML-DSA-65 mesh config for `{}` -> {} (peers={}, ml_dsa_keys={})\n",
                     out.node_name, out.config_path, out.peer_urls_count, out.peer_ml_dsa_keys_count
                 );
                 if let Some(nft) = &out.nft_path {
-                    println!("  stealth nftables written: {nft} (apply with: nft -f {nft})");
+                    let _ = writeln!(text, "  stealth nftables written: {nft} (apply with: nft -f {nft})");
                 }
                 if let Some(dropin) = &out.systemd_dropin_path {
-                    println!("  systemd drop-in written: {dropin} (reload: systemctl daemon-reload && haldir reload)");
+                    let _ = writeln!(text, "  systemd drop-in written: {dropin}");
                 }
+                // The peer listener, [enforce] and the drop-in need a new process.
+                text.push_str("  activate with a restart: systemctl daemon-reload && systemctl restart haldir\n");
+                print_text(&text)?;
             }
             Ok(())
         }
         PeerAction::Status { config, json } => {
             let out = run_peer_status(config.as_deref()).await?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
+                print_json(&out)?;
             } else {
-                print!("{}", format_peer_status_table(&out));
+                print_text(&format_peer_status_table(&out))?;
             }
             if !out.healthy {
                 return Err(CliError::Config(
@@ -132,18 +138,25 @@ pub async fn dispatch_peer_action(action: PeerAction) -> Result<(), CliError> {
                 remove_urls,
             })?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
+                print_json(&out)?;
             } else {
-                println!(
-                    "updated `{}`: revoked_serials=+{} (total={}), revoked_node_ids=+{} (total={}), removed_cidrs={}, removed_urls={}",
+                let mut text = format!(
+                    "updated `{}`: revoked_serials=+{} (total={}), revoked_node_ids=+{} (total={}), removed_cidrs={}, removed_urls={}\n",
                     out.config_path, out.added_serials.len(), out.total_revoked_serials,
                     out.added_node_ids.len(), out.total_revoked_node_ids,
                     out.removed_cidrs, out.removed_urls
                 );
                 if out.allowlist_closed {
-                    println!("  no peer network is left: peer_allowed_cidrs now admits this host (loopback) only");
+                    text.push_str("  no peer network is left: peer_allowed_cidrs now admits this host (loopback) only\n");
                 }
-                println!("  activate with zero downtime: haldir reload --config {}", out.config_path);
+                if let Some(copy) = &out.previous_copy {
+                    let _ = writeln!(text, "  some comments could not be kept; the file as it was: {copy}");
+                }
+                let _ = writeln!(text, "  activate with zero downtime: haldir reload --config {}", out.config_path);
+                if out.removed_urls > 0 {
+                    text.push_str("  bans are sent to the removed peer until a restart: systemctl restart haldir\n");
+                }
+                print_text(&text)?;
             }
             Ok(())
         }

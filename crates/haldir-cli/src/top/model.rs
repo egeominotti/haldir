@@ -6,6 +6,10 @@ use serde::Serialize;
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct MetricsSnapshot {
     pub runtime_up: Option<f64>,
+    pub daemon_version: Option<String>,
+    pub config_reloads: u64,
+    pub config_reload_failures: u64,
+    pub config_restart_required: Option<u64>,
     pub rehydrated_enforcements: u64,
     pub check_allow: u64,
     pub check_tarpit: u64,

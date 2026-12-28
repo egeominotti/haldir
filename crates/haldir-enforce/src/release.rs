@@ -27,11 +27,13 @@ pub(crate) struct Driver {
     pub(crate) enforcer: Arc<dyn Enforcer>,
     pub(crate) turn: Mutex<()>,
     asked: Notify,
+    /// It refused something: the place of its entries may be gone.
+    pub(crate) refused: Notify,
 }
 
 impl Driver {
     pub(crate) fn new(enforcer: Arc<dyn Enforcer>) -> Arc<Self> {
-        Arc::new(Self { enforcer, turn: Mutex::new(()), asked: Notify::new() })
+        Arc::new(Self { enforcer, turn: Mutex::new(()), asked: Notify::new(), refused: Notify::new() })
     }
 }
 
@@ -187,6 +189,9 @@ impl OutboxWorker {
             "status" => if released.is_ok() { "ok" } else { "error" }
         )
         .increment(releases.len() as u64);
+        if released.is_err() {
+            driver.refused.notify_one();
+        }
         match &released {
             Ok(_) => debug!(enforcer = name, entries = releases.len(), "entries of ended or lifted bans removed"),
             Err(err) => warn!(

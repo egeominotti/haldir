@@ -62,6 +62,8 @@ printf '%s\n' "${dry_out}" | grep -qF "${ARCHIVE_NAME}" || fail "--dry-run missi
 unit_out="$("${INSTALL_SH}" --dry-run --systemd --version 0.1.0)"
 for key in \
     'ExecReload=/bin/kill -HUP $MAINPID' \
+    'Type=exec' \
+    'Restart=always' \
     'UMask=0077' \
     'NoNewPrivileges=true' \
     'PrivateDevices=true' \
@@ -82,7 +84,7 @@ for key in \
     'RemoveIPC=true' \
     'ReadWritePaths=/var/lib/haldir' \
     'CapabilityBoundingSet=' \
-    'MemoryMax=256M' \
+    'MemoryMax=512M' \
     'TasksMax=256'
 do
     printf '%s\n' "${unit_out}" | grep -qF "${key}" || fail "--dry-run --systemd missing '${key}'"
@@ -469,7 +471,30 @@ if "${INSTALL_SH}" --rollback --bin-dir "${ROLLBACK_BIN_DIR}" >/dev/null 2>&1; t
     fail "expected --rollback with missing .prev to fail"
 fi
 [[ "$("${ROLLBACK_BIN_DIR}/haldir" --version)" == "haldir 0.1.0" ]] || fail "missing-.prev --rollback touched active binary"
-pass "--rollback restored 0.0.9 atomically and failed closed on broken/missing .prev"
+
+# The installer is what one runs when the binary no longer starts. A broken binary must not take the
+# place of the copy that --rollback needs.
+KEEP_BIN_DIR="${TMP_ROOT}/keep-prev-bin"
+mkdir -p "${KEEP_BIN_DIR}"
+printf '#!/bin/sh\necho "haldir 0.0.9"\n' > "${KEEP_BIN_DIR}/haldir.prev"
+chmod 0755 "${KEEP_BIN_DIR}/haldir.prev"
+for broken in 'exit 1' 'exit 0'; do
+    printf '#!/bin/sh\n%s\n' "${broken}" > "${KEEP_BIN_DIR}/haldir"
+    chmod 0755 "${KEEP_BIN_DIR}/haldir"
+    "${INSTALL_SH}" --offline-dir "${OFFLINE_GOOD}" --no-modify-path --bin-dir "${KEEP_BIN_DIR}" >/dev/null
+    [[ "$("${KEEP_BIN_DIR}/haldir" --version)" == "haldir 0.1.0" ]] || fail "a broken binary ('${broken}') was not replaced"
+    [[ "$("${KEEP_BIN_DIR}/haldir.prev" --version)" == "haldir 0.0.9" ]] || fail "a broken binary ('${broken}') replaced the good rollback copy"
+done
+"${INSTALL_SH}" --rollback --bin-dir "${KEEP_BIN_DIR}" >/dev/null
+[[ "$("${KEEP_BIN_DIR}/haldir" --version)" == "haldir 0.0.9" ]] || fail "--rollback after repairing a broken binary did not restore 0.0.9"
+
+# An air-gapped install is repeated to renew the unit, also after `haldir update`. The version from
+# before has to stay in haldir.prev, or there is nothing to go back to.
+for attempt in 1 2; do
+    "${INSTALL_SH}" --offline-dir "${OFFLINE_GOOD}" --no-modify-path --bin-dir "${KEEP_BIN_DIR}" >/dev/null
+    [[ "$("${KEEP_BIN_DIR}/haldir.prev" --version)" == "haldir 0.0.9" ]] || fail "install ${attempt} of the same binary replaced the rollback copy"
+done
+pass "--rollback restored 0.0.9 atomically, failed closed on broken/missing .prev and kept a good .prev"
 
 # 13. --doctor preflight, config validation, and key permission checks.
 DOC_CWD="${TMP_ROOT}/doctor-cwd"
@@ -724,6 +749,9 @@ for token in \
     'proxy_intercept_errors on;' \
     'location @haldir_no_answer' \
     'proxy_set_header X-Original-Method $request_method;' \
+    'map $http_upgrade $haldir_upgrade {' \
+    'proxy_set_header Upgrade $haldir_upgrade;' \
+    'proxy_set_header Connection $haldir_connection;' \
     'return 403'
 do
     printf '%s\n' "${nginx_snip}" | grep -qF -- "${token}" || fail "--print-proxy nginx missing '${token}'"
@@ -733,17 +761,17 @@ if printf '%s\n' "${nginx_snip}" | grep -qF '$http_x_haldir_action'; then
 fi
 
 caddy_snip="$("${INSTALL_SH}" --print-proxy caddy)"
-for token in '@haldir_check' 'forward_auth @haldir_check 127.0.0.1:9091' 'uri /_haldir/check' 'copy_headers Link X-Request-Id' '+Link {http.request.header.Link}' '?X-Request-Id {http.request.header.X-Request-Id}' 'X-Original-URI {uri}' 'header_up X-Original-Method {method}' '{client_ip}' '@tarpit' 'flush_interval -1' '127.0.0.1:8080' '@blocked' '403' 'handle_errors' 'vars haldir_state asking' 'vars haldir_state answered' 'response_header_timeout 250ms'; do
+for token in '@haldir_check' 'forward_auth @haldir_check 127.0.0.1:9091' 'uri /_haldir/check' 'copy_headers Link X-Request-Id' '+Link {http.request.header.Link}' '?X-Request-Id {http.request.header.X-Request-Id}' 'X-Original-URI {uri}' 'header_up X-Original-Method {method}' '{client_ip}' '@tarpit' 'flush_interval -1' '127.0.0.1:8080' '@blocked' '403' 'handle_errors' 'vars haldir_state asking' 'vars haldir_state answered' 'response_header_timeout 250ms' 'request_header @haldir_ws Connection Upgrade' 'request_header @haldir_not_ws -Connection'; do
     printf '%s\n' "${caddy_snip}" | grep -qF -- "${token}" || fail "--print-proxy caddy missing '${token}'"
 done
 
 traefik_snip="$("${INSTALL_SH}" --print-proxy traefik)"
-for token in '127.0.0.1:9091/_haldir/check?tarpit_status=418' 'authResponseHeaders:' '- "Link"' '- "X-Request-Id"' 'haldir-tarpit-svc' '127.0.0.1:8080' 'does NOT fail open' 'X-Original-URI: ""' 'X-Original-Method: ""'; do
+for token in '127.0.0.1:9091/_haldir/check?tarpit_status=418' 'authResponseHeaders:' '- "Link"' '- "X-Request-Id"' 'haldir-tarpit-svc' '127.0.0.1:8080' 'does NOT fail open' 'X-Original-URI: ""' 'X-Original-Method: ""' 'app-websocket-router:' 'Connection: "Upgrade"'; do
     printf '%s\n' "${traefik_snip}" | grep -qF -- "${token}" || fail "--print-proxy traefik missing '${token}'"
 done
 
 envoy_snip="$("${INSTALL_SH}" --print-proxy envoy)"
-for token in 'failure_mode_allow: true' 'envoy.filters.http.ext_authz' 'http://127.0.0.1:9091' 'path_prefix: /_haldir/check' 'allowed_upstream_headers:' 'allowed_client_headers_on_success:' 'exact: link' 'exact: x-request-id' 'port_value: 9091' 'port_value: 8080'; do
+for token in 'failure_mode_allow: true' 'envoy.filters.http.ext_authz' 'http://127.0.0.1:9091' 'path_prefix: /_haldir/check' 'allowed_upstream_headers:' 'allowed_client_headers_on_success:' 'exact: link' 'exact: x-request-id' 'port_value: 9091' 'port_value: 8080' 'upgrade_type: websocket'; do
     printf '%s\n' "${envoy_snip}" | grep -qF -- "${token}" || fail "--print-proxy envoy missing '${token}'"
 done
 if printf '%s\n' "${envoy_snip}" | grep -qE 'allowed_client_headers:|exact:[[:space:]]*x-haldir-(decision|action)'; then
@@ -751,12 +779,12 @@ if printf '%s\n' "${envoy_snip}" | grep -qE 'allowed_client_headers:|exact:[[:sp
 fi
 
 haproxy_snip="$("${INSTALL_SH}" --print-proxy haproxy)"
-for token in '127.0.0.1:9091' '127.0.0.1:8080' 'send-proxy-v2' 'deny_status 403' 'http-response add-header Link' 'http-response set-header X-Request-Id' 'httpclient.retries 0' 'http-reuse never' '#lua core.register_action("haldir_check"' 'headers["x-original-method"] = { txn.sf:method() }'; do
+for token in '127.0.0.1:9091' '127.0.0.1:8080' 'send-proxy-v2' 'deny_status 403' 'http-response add-header Link' 'http-response set-header X-Request-Id' 'httpclient.retries 0' 'http-reuse never' '#lua core.register_action("haldir_check"' 'headers["x-original-method"] = { txn.sf:method() }' 'http-request set-header Connection Upgrade if' 'timeout tunnel  1h'; do
     printf '%s\n' "${haproxy_snip}" | grep -qF -- "${token}" || fail "--print-proxy haproxy missing '${token}'"
 done
 
 k8s_snip="$("${INSTALL_SH}" --print-proxy k8s)"
-for token in ':9091/_haldir/check' 'auth-response-headers: "Link,X-Request-Id"' '$upstream_http_x_haldir_action' '$upstream_http_link' '$upstream_http_x_request_id' 'add_header Link $haldir_link always;' 'add_header X-Request-Id $haldir_req_id always;' 'proxy_buffering off;' ':8080' '@haldir_denied' 'error_page 500 502 503 504 = @haldir_no_answer;' 'location @haldir_no_answer' 'proxy_set_header X-Original-Method $request_method;'; do
+for token in ':9091/_haldir/check' 'auth_request /_haldir/check;' 'internal;' 'nginx.ingress.kubernetes.io/proxy-buffering: "off"' 'proxy_set_header X-Original-URI $request_uri;' 'proxy_set_header X-Haldir-Client-IP $remote_addr;' '$upstream_http_x_haldir_action' '$upstream_http_link' '$upstream_http_x_request_id' 'add_header Link $haldir_link always;' 'add_header X-Request-Id $haldir_req_id always;' 'proxy_buffering off;' ':8080' '@haldir_denied' 'error_page 500 502 503 504 = @haldir_no_answer;' 'location @haldir_no_answer' 'proxy_set_header X-Original-Method $request_method;'; do
     printf '%s\n' "${k8s_snip}" | grep -qF -- "${token}" || fail "--print-proxy k8s missing '${token}'"
 done
 if printf '%s\n' "${k8s_snip}" | grep -qF '$http_x_haldir_action'; then
@@ -764,7 +792,7 @@ if printf '%s\n' "${k8s_snip}" | grep -qF '$http_x_haldir_action'; then
 fi
 
 apache_snip="$("${INSTALL_SH}" --print-proxy apache)"
-for token in 'ProxyPreserveHost On' 'RequestHeader unset Connection' 'RequestHeader unset X-JA4' 'RequestHeader set X-Haldir-Client-IP' 'http://127.0.0.1:8080/' 'flushpackets=on' 'status=+H' 'Proxy100Continue Off'; do
+for token in 'ProxyPreserveHost On' 'RequestHeader unset Connection' 'RequestHeader unset X-JA4' 'RequestHeader set X-Haldir-Client-IP' 'http://127.0.0.1:8080/' 'flushpackets=on' 'status=+H' 'Proxy100Continue Off' 'upgrade=websocket'; do
     printf '%s\n' "${apache_snip}" | grep -qF -- "${token}" || fail "--print-proxy apache missing '${token}'"
 done
 
@@ -995,12 +1023,22 @@ for probe in "check_systemd_health \"${NO_HTTP_CFG}\"" "PATH=\"${NO_CLIENT_PATH}
 done
 pass "a service that does not come up fails --systemd and --rollback with status error and exit code 1"
 
+# `systemctl mask` makes the unit a link to /dev/null. Written through it, the unit gave the device the
+# mode 0644, and no program without root could write to /dev/null any more. The user step ends the run
+# here, so that a missing check cannot harm the machine of the test.
+ln -s /dev/null "${TMP_ROOT}/masked.service"
+masked="$(run_unhealthy "id() { echo 0; }; systemctl() { :; }; ensure_systemd_user() { echo went-on; exit 1; }; TARGET_OS=linux; SYSTEMD_UNIT=\"${TMP_ROOT}/masked.service\"; provision_systemd" 2>&1)" || true
+[[ "${masked}" != *went-on* ]] || fail "--systemd writes the unit of a masked service"
+grep -qF 'systemctl unmask haldir.service' "${TMP_ROOT}/unhealthy.err" || fail "--systemd does not explain a masked service: $(cat "${TMP_ROOT}/unhealthy.err")"
+pass "--systemd refuses a masked service and leaves /dev/null alone"
+
 # 14h. Only the nftables firewall backend gets CAP_NET_ADMIN, from a drop-in that leaves the unit alone.
 NFT_DIR="${TMP_ROOT}/nft-dropin"
 NFT_CONF="${NFT_DIR}/haldir.service.d/40-nftables.conf"
 NFT_VARS="SYSTEMD_UNIT=\"${NFT_DIR}/haldir.service\"; SYSTEMD_NFT_DROPIN=\"${NFT_CONF}\"; SYSTEMD_CONFIG=\"${NFT_DIR}/haldir.toml\"; QUIET=0"
 mkdir -p "${NFT_DIR}"
-nft_run() { sh -eu -c ". \"${INSTALL_LIB}\"; ${NFT_VARS}; $1"; }
+# As root, --uninstall removes the table of Haldir: never the one of the machine that runs this test.
+nft_run() { sh -eu -c ". \"${INSTALL_LIB}\"; ${NFT_VARS}; nft() { return 1; }; $1"; }
 enforce_cfg() { printf '[http]\nenabled = true\n\n[enforce] # drivers\n%b\n[storage]\nsqlite_path = "x"\n' "$1" > "${NFT_DIR}/haldir.toml"; }
 enforce_cfg 'firewall_backend = "nftables" # OS firewall\nfirewall_dry_run = false\n'
 nft_run "sync_nftables_dropin \"${NFT_DIR}/haldir.toml\"" >/dev/null
@@ -1022,6 +1060,48 @@ done
 : > "${NFT_CONF}"
 nft_run "id() { echo 0; }; systemctl() { :; }; DO_SYSTEMD=1; TARGET_BIN=\"${NFT_DIR}/haldir\"; PREV_BIN=\"${NFT_DIR}/haldir.prev\"; do_uninstall" >/dev/null
 [[ ! -e "${NFT_CONF}" ]] || fail "--uninstall --systemd left the nftables drop-in behind"
+
+# The installer replaces the unit. Changes somebody made in it must not be lost without a word.
+UNIT_FILE="${NFT_DIR}/haldir.service"
+first="$(nft_run write_systemd_unit 2>&1)"
+[[ -z "${first}" && ! -e "${UNIT_FILE}.prev" ]] || fail "a first unit was reported as replaced: ${first}"
+cp "${UNIT_FILE}" "${TMP_ROOT}/stock.service"
+sed 's#^ReadWritePaths=.*#& /srv/haldir#' "${UNIT_FILE}" > "${TMP_ROOT}/changed.service"
+cp "${TMP_ROOT}/changed.service" "${UNIT_FILE}"
+# The second run finds the unit it wrote itself, and must not replace the kept file by that.
+for attempt in 1 2; do
+    nft_run write_systemd_unit >"${TMP_ROOT}/unit-${attempt}.out" 2>&1
+    cmp -s "${UNIT_FILE}" "${TMP_ROOT}/stock.service" || fail "run ${attempt} did not write the unit"
+    cmp -s "${UNIT_FILE}.prev" "${TMP_ROOT}/changed.service" || fail "run ${attempt} lost the changes made in the unit"
+done
+grep -qF "${UNIT_FILE}.prev" "${TMP_ROOT}/unit-1.out" || fail "the installer does not name the kept unit"
+[[ ! -s "${TMP_ROOT}/unit-2.out" ]] || fail "an unchanged unit was reported as replaced"
+nft_run "id() { echo 0; }; systemctl() { :; }; DO_SYSTEMD=1; TARGET_BIN=\"${NFT_DIR}/haldir\"; PREV_BIN=\"${NFT_DIR}/haldir.prev\"; do_uninstall" >/dev/null
+[[ ! -e "${UNIT_FILE}" && ! -e "${UNIT_FILE}.prev" ]] || fail "--uninstall --systemd left a unit behind"
+pass "a changed unit is kept beside the new one"
+
+# Bans in the kernel outlive the daemon, and nothing can lift them once it is gone. Real nft, in a network
+# namespace of its own. The namespace makes a table of the host firewall too, which has to stay.
+if unshare -rn nft list tables >/dev/null 2>&1; then
+    cat > "${TMP_ROOT}/uninstall-nft.sh" <<EOS
+. "${INSTALL_LIB}"; ${NFT_VARS}
+nft 'table inet haldir { set blocked_v4 { type ipv4_addr; flags timeout; elements = { 192.0.2.7 timeout 1h }; }; }
+table inet filter { }'
+id() { echo 0; }; systemctl() { :; }
+DO_SYSTEMD=1; TARGET_BIN="${NFT_DIR}/haldir"; PREV_BIN="${NFT_DIR}/haldir.prev"
+do_uninstall >&2
+nft list tables
+EOS
+    tables="$(unshare -rn sh -eu "${TMP_ROOT}/uninstall-nft.sh" 2>"${TMP_ROOT}/uninstall-nft.err")" || fail "uninstall with nft: $(cat "${TMP_ROOT}/uninstall-nft.err")"
+    [[ "${tables}" == "table inet filter" ]] || fail "tables after --uninstall --systemd: ${tables}"
+    pass "--uninstall --systemd takes the bans out of the kernel"
+else
+    echo "SKIP: no nft in a network namespace of its own: bans in the kernel after --uninstall not tested"
+fi
+
+printf 'ExecStart=%s run --config x\n' "${NFT_DIR}/haldir" > "${NFT_DIR}/haldir.service"
+left="$(nft_run "SYSTEMD_UNIT=\"${NFT_DIR}/haldir.service\"; DO_SYSTEMD=0; TARGET_BIN=\"${NFT_DIR}/haldir\"; PREV_BIN=\"${NFT_DIR}/haldir.prev\"; do_uninstall" 2>&1)"
+grep -q 'cannot start without' <<<"${left}" || fail "--uninstall without --systemd says nothing about the service it leaves behind: ${left}"
 pass "CAP_NET_ADMIN only from a drop-in for the nftables backend"
 
 # 15. Real --from-source install into temp --bin-dir (optional skip via HALDIR_TEST_SKIP_SOURCE=1).

@@ -17,11 +17,13 @@ haldir-enforce = { path = "../haldir-enforce" }
 haldir-storage = { path = "../haldir-storage" }
 metrics = { workspace = true }
 serde_json = { workspace = true }
+socket2 = "0.6"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+rusqlite = { workspace = true, features = ["bundled"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

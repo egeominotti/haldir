@@ -1,6 +1,5 @@
 use std::fmt::Write as _;
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 
 use haldir_storage::SqliteStore;
@@ -19,7 +18,10 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusOutput {
     pub online: bool,
+    /// Version of the running daemon, or `unknown` when it is stopped or does not report one.
     pub version: String,
+    /// Version of the program that prints this, which an update replaces while the daemon runs on.
+    pub command_version: String,
     pub mode: String,
     pub shadow_mode: bool,
     pub admin_url: String,
@@ -34,17 +36,6 @@ pub struct StatusOutput {
     pub xdp_drop_total: u64,
     pub http3_requests: u64,
     pub websocket_upgrades: u64,
-}
-
-/// Structured output emitted by `haldir reload`.
-#[derive(Debug, Clone, Serialize)]
-pub struct ReloadCmdOutput {
-    pub status: &'static str,
-    pub config_path: String,
-    pub method: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pid: Option<u32>,
-    pub daemon_healthy: bool,
 }
 
 /// Queries live daemon health/metrics and SQLite WAL counts for a concise one-shot status view.
@@ -73,7 +64,8 @@ pub async fn run_status(explicit_config: Option<&Path>) -> Result<StatusOutput, 
 
     Ok(StatusOutput {
         online,
-        version: format!("haldir {}", env!("CARGO_PKG_VERSION")),
+        version: metrics.daemon_version.map_or_else(|| "unknown".to_owned(), |v| format!("haldir {v}")),
+        command_version: format!("haldir {}", env!("CARGO_PKG_VERSION")),
         mode: cfg.mode.as_str().to_owned(),
         shadow_mode: cfg.shadow_mode,
         admin_url: admin_base,
@@ -102,8 +94,20 @@ pub(crate) fn active_bans_label(count: usize, source: &str) -> String {
 /// Formats `haldir status` output for terminal display.
 pub fn format_status_output(s: &StatusOutput) -> String {
     let mut out = String::new();
-    let ver = s.version.strip_prefix("haldir ").unwrap_or(&s.version);
-    let _ = writeln!(out, "Haldir v{ver} — {}", if s.online { "UP" } else { "OFFLINE" });
+    let own = s.command_version.strip_prefix("haldir ").unwrap_or(&s.command_version);
+    match s.version.strip_prefix("haldir ") {
+        _ if !s.online => { let _ = writeln!(out, "Haldir — OFFLINE"); }
+        None => {
+            let _ = writeln!(out, "Haldir version unknown — UP");
+            let _ = writeln!(out, "  note:        the daemon does not report its version; this command is v{own}");
+        }
+        Some(ver) => {
+            let _ = writeln!(out, "Haldir v{ver} — UP");
+            if ver != own {
+                let _ = writeln!(out, "  warning:     this command is v{own}; after an update the daemon runs the old version until systemctl restart haldir");
+            }
+        }
+    }
     let _ = writeln!(out, "  mode:        {} (shadow={})", s.mode, s.shadow_mode);
     let _ = writeln!(out, "  admin:       {}", s.admin_url);
     let _ = writeln!(out, "  landlock:    {}", if s.landlock_enforced { "ENFORCED" } else { "inactive" });
@@ -120,105 +124,4 @@ pub fn format_status_output(s: &StatusOutput) -> String {
         s.xdp_drop_total, s.http3_requests, s.websocket_upgrades, s.llm_calls_total
     );
     out
-}
-
-/// Pre-validates `haldir.toml` and sends zero-downtime `SIGHUP` to the running Haldir daemon.
-pub async fn run_reload_cmd(
-    explicit_config: Option<&Path>,
-    explicit_pid: Option<u32>,
-) -> Result<ReloadCmdOutput, CliError> {
-    let (cfg_path, cfg) = load_located_config(explicit_config)?;
-
-    let (method, pid) = send_sighup_to_daemon(explicit_pid)?;
-    tokio::time::sleep(Duration::from_millis(150)).await;
-
-    let health_url = format!(
-        "http://{}/healthz",
-        normalize_connect_host(&cfg.http.admin_listen_addr)
-    );
-    let daemon_healthy = http_get(&health_url, "application/json", &[], PROBE_TIMEOUT)
-        .await
-        .is_ok_and(|r| (200..300).contains(&r.status));
-
-    Ok(ReloadCmdOutput {
-        status: "reloaded",
-        config_path: cfg_path.display().to_string(),
-        method,
-        pid,
-        daemon_healthy,
-    })
-}
-
-/// Formats `haldir reload` output for terminal display.
-pub fn format_reload_output(out: &ReloadCmdOutput) -> String {
-    let pid_part = out.pid.map_or_else(String::new, |p| format!(" pid={p}"));
-    format!(
-        "reloaded {} via {}{} (daemon_healthy={})\n",
-        out.config_path, out.method, pid_part, out.daemon_healthy
-    )
-}
-
-fn send_sighup_to_daemon(explicit_pid: Option<u32>) -> Result<(String, Option<u32>), CliError> {
-    #[cfg(unix)]
-    {
-        if let Some(pid) = explicit_pid {
-            send_kill_hup(pid)?;
-            return Ok(("kill -HUP".to_owned(), Some(pid)));
-        }
-        #[cfg(target_os = "linux")]
-        if let Ok(out) = Command::new("systemctl")
-            .args(["show", "-p", "MainPID", "--value", "haldir.service"])
-            .output()
-            && out.status.success()
-        {
-            let pid_str = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if let Ok(pid) = pid_str.parse::<u32>()
-                && pid > 1
-            {
-                let reload = Command::new("systemctl")
-                    .args(["reload", "haldir.service"])
-                    .status()
-                    .map_err(|err| CliError::io("systemctl", err))?;
-                if reload.success() {
-                    return Ok(("systemctl reload haldir.service".to_owned(), Some(pid)));
-                }
-            }
-        }
-        if let Ok(out) = Command::new("pgrep").args(["-f", "haldir run"]).output()
-            && out.status.success()
-        {
-            let my_pid = std::process::id();
-            let pids: Vec<u32> = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .filter_map(|l| l.trim().parse::<u32>().ok())
-                .filter(|&p| p != my_pid)
-                .collect();
-            if let Some(&pid) = pids.first() {
-                send_kill_hup(pid)?;
-                return Ok(("kill -HUP".to_owned(), Some(pid)));
-            }
-        }
-        Err(CliError::Config(
-            "could not locate a running Haldir daemon; pass `--pid <PID>` explicitly".to_owned(),
-        ))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = explicit_pid;
-        Err(CliError::Config("SIGHUP hot-reload requires a Unix platform".to_owned()))
-    }
-}
-
-#[cfg(unix)]
-fn send_kill_hup(pid: u32) -> Result<(), CliError> {
-    let status = Command::new("kill")
-        .args(["-HUP", &pid.to_string()])
-        .status()
-        .map_err(|err| CliError::io("kill", err))?;
-    if !status.success() {
-        return Err(CliError::Config(format!(
-            "failed to send SIGHUP to PID {pid} (check permissions or PID)"
-        )));
-    }
-    Ok(())
 }

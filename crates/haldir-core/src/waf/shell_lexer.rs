@@ -1,9 +1,8 @@
-use std::borrow::Cow;
-
 use super::md_fence::code_block;
 use super::xss_shell_lexer::{eq_ci, find_ci_subslice};
 
 const MAX_SUBST_SCAN_BYTES: usize = 256;
+const MAX_PLATFORM_COMMENT_BYTES: usize = 128;
 
 const SUBST_CMDS: &[&[u8]] = &[
     b"sh", b"bash", b"dash", b"zsh", b"ash", b"ksh", b"cmd.exe", b"powershell",
@@ -28,7 +27,8 @@ pub(super) fn detect_syntactic_shell(input: &[u8]) -> Option<&'static str> {
 }
 
 fn scan_delimited_subst(input: &[u8], open: &[u8], close: u8) -> bool {
-    let mut i = 0usize;
+    // `close_at` is the first `close` from the last opening on, looked up again only behind it.
+    let (mut i, mut close_at) = (0usize, 0usize);
     while i + open.len() < input.len() {
         if close == b'`' && let Some((body, end)) = code_block(input, i) {
             if scan_delimited_subst(body, open, close) { return true; }
@@ -40,13 +40,17 @@ fn scan_delimited_subst(input: &[u8], open: &[u8], close: u8) -> bool {
         {
             let start = i + open.len();
             let window = input.get(start..(start + MAX_SUBST_SCAN_BYTES).min(input.len())).unwrap_or(&[]);
-            let closed = window.iter().position(|&b| b == close);
+            if close_at < start {
+                let rest = input.get(start..).unwrap_or(&[]);
+                close_at = start + rest.iter().position(|&b| b == close).unwrap_or(rest.len());
+            }
+            let closed = Some(close_at - start).filter(|&at| at < window.len());
             // A Markdown fence, or a lone accent or foot mark (`novita\` ruby`), opens no command.
             let before = input.get(..i).and_then(<[u8]>::last);
             let is_text_tick = close == b'`'
                 && (before == Some(&b'`')
                     || (before.is_some_and(u8::is_ascii_alphanumeric) && window.first() == Some(&b' ')
-                        && !input.get(start..).is_some_and(|rest| rest.contains(&close))));
+                        && close_at == input.len()));
             // A long command shows its first word even when the close lies past the window.
             if closed.is_some() || (window.len() == MAX_SUBST_SCAN_BYTES && !is_text_tick) {
                 let inner = trim_hws(window.get(..closed.unwrap_or(window.len())).unwrap_or(&[]));
@@ -87,13 +91,23 @@ fn scan_chained_commands(input: &[u8]) -> bool {
         let tok = rest.get(..tok_len).unwrap_or(&[]);
         let after = rest.get(tok_len..).unwrap_or(&[]);
         // `?a=1&id&b=2` and `bash & powershell` are not commands, `x & bash -i` is.
-        let after_amp = sep_len == 1 && input.get(i) == Some(&b'&');
-        if (!after_amp || is_background_command(tok, trim_hws(after))) && matches_chained_primitive(tok, after) {
+        let after_amp = sep_len == 1 && (input.get(i) == Some(&b'&') || ends_escaped_ampersand(input, i));
+        let is_locale = tok == b"id" && after.first() == Some(&b';') && is_locale_field(input.get(..i).unwrap_or(&[]));
+        if (!after_amp || is_background_command(tok, trim_hws(after)))
+            && !is_locale
+            && matches_chained_primitive(tok, after)
+        {
             return true;
         }
         i += sep_len;
     }
     false
+}
+
+/// `true` for the `;` of `&amp;`, which many links have where a `&` belongs. The `&` in front of it
+/// separates parameters and is gone here.
+fn ends_escaped_ampersand(input: &[u8], semi: usize) -> bool {
+    semi.checked_sub(3).is_some_and(|start| input.get(start..=semi) == Some(b"amp;") && matches!(start.checked_sub(1).and_then(|p| input.get(p)), None | Some(b'&')))
 }
 
 /// A single `&` also joins words and URL parameters, so these names need an argument of a command.
@@ -205,17 +219,21 @@ fn is_command_arg(arg: &[u8], script: bool) -> bool {
     joined || (digit_first && word.len() >= 8)
 }
 
-/// Removes the field `; id;` (Indonesian) that some mobile browsers put in the platform comment of
-/// their User-Agent, where it reads like the `id` command.
-pub(super) fn without_locale_field(ua: &str) -> Cow<'_, str> {
-    if let Some((head, rest)) = ua.split_once('(')
-        && let Some((comment, _)) = rest.split_once(')')
-        && let Some((before, after)) = comment.split_once("; id;")
-    {
-        let tail = ua.get(ua.len() - (rest.len() - comment.len())..).unwrap_or("");
-        return Cow::Owned(format!("{head}({before};{after}{tail}"));
-    }
-    Cow::Borrowed(ua)
+/// Whether an `id` behind `before` is the language (Indonesian) in the platform comment of a User-Agent:
+/// `Mozilla/5.0 (Linux; U; Android 10; id; RMX2185)`. Pages copy it into cookies and forms, so it is not
+/// only a header. No shell runs such a line, because a `(` behind a word is a syntax error in it.
+fn is_locale_field(before: &[u8]) -> bool {
+    let near = before.get(before.len().saturating_sub(MAX_PLATFORM_COMMENT_BYTES)..).unwrap_or(before);
+    let Some(open) = near.iter().rposition(|&b| b == b'(') else { return false };
+    let (head, comment) = near.split_at(open);
+    let product = head.strip_suffix(b" ").and_then(|h| h.rsplit(|b| !is_word_byte(*b)).next());
+    product.is_some_and(|name| name.contains(&b'/'))
+        && comment.iter().skip(1).all(|&b| is_word_byte(b) || matches!(b, b' ' | b';' | b':' | b',' | b'+'))
+        && !comment.split(|&b| b == b';').any(|field| field.trim_ascii() == b"id")
+}
+
+const fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'/' | b'_' | b'-')
 }
 
 fn is_exec_path(tok: &[u8]) -> bool {

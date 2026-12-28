@@ -20,6 +20,8 @@ pub mod doctor_tetragon;
 pub mod error;
 pub mod init;
 mod init_render;
+mod log_queue;
+pub mod memory_limit;
 pub mod metrics_persist;
 pub mod ops_cidr;
 pub mod ops_cmd;
@@ -32,22 +34,27 @@ pub mod peer_apply;
 pub mod peer_bundle;
 mod peer_cli_args;
 mod peer_dispatch;
+mod peer_files;
 pub mod peer_pki;
 pub mod peer_revoke;
 pub mod peer_status_cmd;
 mod peer_toml_patch;
+mod peer_unsaved;
 pub mod profiles;
 mod rehydrate;
 pub mod reload;
+pub mod reload_cmd;
 pub mod report;
 pub mod runtime;
 mod runtime_background;
+mod runtime_shutdown;
 mod runtime_wiring;
 pub mod sandbox;
 pub mod sandbox_exec;
 mod sandbox_landlock;
 pub mod secrets;
 mod secrets_sentinel;
+mod signals;
 pub mod stack_detect;
 pub mod status_reload_cmd;
 pub mod stdout;
@@ -58,6 +65,8 @@ pub mod top;
 pub mod update_cmd;
 mod update_http;
 mod update_install;
+mod watchdog;
+mod update_systemd;
 pub mod wp_plugin;
 
 pub use audit_writer::RotatingAuditWriter;
@@ -99,10 +108,12 @@ pub use peer_pki::{
     parse_node_spec, run_peer_init_tls, run_peer_issue_cert,
 };
 pub use peer_revoke::{PeerRevokeOptions, PeerRevokeOutput, run_peer_revoke};
+pub use peer_unsaved::AntiEntropyMemory;
 pub use peer_status_cmd::{
     PeerFleetStatusOutput, PeerStatusEntry, format_peer_status_table, run_peer_status,
 };
-pub use reload::{ReloadSummary, run_until_shutdown_with_reload};
+pub use reload::ReloadSummary;
+pub use reload_cmd::{ReloadCmdOutput, format_reload_output, run_reload_cmd};
 pub use runtime::{HaldirRuntime, RuntimeOptions};
 pub use runtime_wiring::wait_for_shutdown_signal;
 pub use sandbox::{
@@ -121,11 +132,10 @@ pub use tetragon_policy::{
     AntiRcePolicyOptions, TetragonPolicyMode, emit_anti_rce_policy, render_anti_rce_policy,
     render_anti_rce_policy_with_unprivileged,
 };
+pub use signals::{ReloadSignal, run_until_shutdown_with_reload};
 pub use secrets::{LoadedSecrets, load_keyring_for_config, load_secrets_for_config};
-pub use status_reload_cmd::{
-    ReloadCmdOutput, StatusOutput, format_reload_output, format_status_output, run_reload_cmd,
-    run_status,
-};
-pub use telemetry::{build_audit_json_layer, build_metrics_renderer, init_tracing};
+pub use status_reload_cmd::{StatusOutput, format_status_output, run_status};
+pub use telemetry::{LogOutput, build_metrics_renderer, init_tracing};
 pub use update_cmd::{LibcArg, UpdateOptions, UpdateOutput, format_update_output, run_update};
+pub use watchdog::Watchdog;
 pub use wp_plugin::{derive_wp_semantic_token, emit_wp_plugin, render_wp_mu_plugin};

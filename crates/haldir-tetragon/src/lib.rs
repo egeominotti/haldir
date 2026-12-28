@@ -23,8 +23,8 @@ use haldir_core::{
     ActorState, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord, CoreEffect,
     EnforcementCommand, HaldirConfig, Observation, VirtualTimestamp, evaluate,
 };
-use haldir_enforce::BanTable;
-use haldir_storage::{SqliteStore, StorageError};
+use haldir_enforce::{BanTable, save_trip_later};
+use haldir_storage::{SqliteStore, StorageError, TripToSave};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -115,7 +115,7 @@ pub type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 pub async fn process_observation(
     obs: Observation,
     policy: &HaldirConfig,
-    ban_table: &BanTable,
+    ban_table: &Arc<BanTable>,
     store: &SqliteStore,
     now_ms: u64,
 ) -> Result<Vec<CoreEffect>, TetragonError> {
@@ -138,7 +138,7 @@ pub async fn process_observation(
 pub async fn process_mapped_event(
     event: MappedTetragonEvent,
     policy: &HaldirConfig,
-    ban_table: &BanTable,
+    ban_table: &Arc<BanTable>,
     store: &SqliteStore,
     now_ms: u64,
 ) -> Result<Vec<CoreEffect>, TetragonError> {
@@ -150,7 +150,7 @@ pub async fn process_mapped_event(
 pub(crate) async fn process_and_store(
     event: MappedTetragonEvent,
     policy: &HaldirConfig,
-    ban_table: &BanTable,
+    ban_table: &Arc<BanTable>,
     store: &SqliteStore,
     now_ms: u64,
 ) -> Result<(Vec<CoreEffect>, Option<StoredTrip>), TetragonError> {
@@ -165,9 +165,8 @@ pub(crate) async fn process_and_store(
         _ => return Err(TetragonError::UnsupportedObservation),
     };
 
-    let state = store
-        .get_actor_async(&actor_key)
-        .await?
+    let state = unless_passing(store.get_actor_async(&actor_key).await, "state of the actor not read")?
+        .flatten()
         .unwrap_or_else(|| ActorState::new(actor_key.clone()));
 
     let (next_state, mut effects) = evaluate(state, obs, VirtualTimestamp(now_ms), policy);
@@ -188,7 +187,9 @@ pub(crate) async fn process_and_store(
         }
     }
 
-    store.upsert_actor_async(&next_state).await?;
+    // The ban must not wait for the database: it may be locked for minutes, or the disk full.
+    ban_table.apply_batch(&cmds, now_ms);
+    unless_passing(store.upsert_actor_async(&next_state).await, "state of the actor not saved")?;
 
     let mut stored = None;
     if let Some(audit_record) = audit
@@ -208,17 +209,27 @@ pub(crate) async fn process_and_store(
             action: primary_action,
             shadow_mode: policy.shadow_mode,
         };
-        store
-            .record_trip_and_enqueue_atomic_async(&trip, &cmds, &audit_record)
-            .await?;
+        let saved = store.record_trip_and_enqueue_atomic_async(&trip, &cmds, &audit_record).await;
+        if unless_passing(saved, "kernel trip not saved yet; its ban is in force, trying again")?.is_none() {
+            let trip = TripToSave { trip: trip.clone(), cmds, audit: audit_record.clone(), offense: None };
+            save_trip_later(ban_table, store, trip);
+        }
         stored = Some(StoredTrip { trip, audit: audit_record });
     }
 
-    // Apply in-memory fast-path rules only after durable SQLite persistence succeeds.
-    ban_table.apply_batch(&cmds, now_ms);
-
     count_trip(&rule);
     Ok((effects, stored))
+}
+
+/// `None`, and a warning, after an error that may be over soon.
+fn unless_passing<T>(result: Result<T, StorageError>, trouble: &str) -> Result<Option<T>, StorageError> {
+    match result {
+        Err(err) if err.is_passing() => {
+            tracing::warn!(error = %err, "{trouble}");
+            Ok(None)
+        }
+        done => done.map(Some),
+    }
 }
 
 /// Counts one event, whether or not it gets a row of its own.

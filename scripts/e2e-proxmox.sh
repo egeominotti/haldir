@@ -134,7 +134,8 @@ PROX_EOF
 fi
 
 echo "[haldir-e2e] Uploading suite to VM ${VMID} (${VM_IP})..."
-tar -C "${ROOT_DIR}/scripts" -czf - e2e_suite | ssh -o BatchMode=yes -o ConnectTimeout=10 "$PROXMOX_HOST" \
+# D19 checks the shipped Caddyfile.
+COPYFILE_DISABLE=1 tar -czf - -C "${ROOT_DIR}/scripts" e2e_suite -C "$ROOT_DIR" deploy/proxies | ssh -o BatchMode=yes -o ConnectTimeout=10 "$PROXMOX_HOST" \
   "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@${VM_IP} 'rm -rf /opt/haldir-e2e/e2e_suite && mkdir -p /opt/haldir-e2e && tar -xzf - -C /opt/haldir-e2e'"
 
 if [ "$LOCAL_SOURCE" = "1" ]; then
@@ -233,6 +234,15 @@ else
   else
     echo "[guest] Note: haldir-ebpf.o not found at ${BASE}/haldir-ebpf.o"
   fi
+  # D17 runs the sidecar and its trainer; install.sh installs only `haldir`.
+  curl -fsSL "${BASE}/SHA256SUMS" -o /opt/haldir-e2e/artifacts/SHA256SUMS
+  for name in haldir-sentinel haldir-sentinel-train; do
+    tarball="${name}-linux-x64-musl.tar.gz"
+    curl -fsSL "${BASE}/${tarball}" -o "/opt/haldir-e2e/artifacts/${tarball}"
+    (cd /opt/haldir-e2e/artifacts && grep " [*]\{0,1\}${tarball}\$" SHA256SUMS | sha256sum -c -)
+    tar -xzf "/opt/haldir-e2e/artifacts/${tarball}" -C /opt/haldir-e2e/artifacts "$name"
+    install -m 0755 "/opt/haldir-e2e/artifacts/${name}" "/usr/local/bin/${name}"
+  done
 fi
 
 /usr/local/bin/haldir --version

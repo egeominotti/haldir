@@ -1,12 +1,38 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use haldir_core::{HaldirConfig, ipv6_prefix_cidr_for_ip};
+use socket2::SockRef;
+use tokio::net::TcpStream;
+use tokio::sync::{Semaphore, SemaphorePermit};
+use tracing::debug;
 
 use crate::persist::is_trusted_peer;
+
+/// What one session may hold whatever the others do: the output of an ordinary line or two.
+const FREE_PER_SESSION: usize = 128 * 1024;
+/// Lines that may run at once, however many processors there are. Each has the files of its client in
+/// memory, twice while it saves them.
+const MAX_RUNNING_LINES: usize = 16;
+
+/// What the kernel may hold for a connection in each direction. Linux doubles the value, for its own
+/// bookkeeping.
+const SOCKET_BUFFER: usize = 32 * 1024;
+
+/// Prepares an accepted socket. Left alone, Linux lets a client leave up to 4 MiB of output and 6 MiB
+/// of input in it, and counts that towards the `MemoryMax` of the service.
+pub(crate) fn prepare_socket(stream: &TcpStream) {
+    if let Err(err) = stream.set_nodelay(true) {
+        debug!(error = %err, "failed to set TCP_NODELAY on SSH socket");
+    }
+    let socket = SockRef::from(stream);
+    if let Err(err) = socket.set_send_buffer_size(SOCKET_BUFFER).and(socket.set_recv_buffer_size(SOCKET_BUFFER)) {
+        debug!(error = %err, "failed to bound the buffers of an SSH socket");
+    }
+}
 
 /// The address whose sessions are counted: the client, or its prefix where bans are per prefix.
 /// `None` for a trusted proxy that did not name its client, as it stands for many of them.
@@ -68,5 +94,63 @@ pub(crate) async fn login_grace_expired(grace: Duration, authenticated: &AtomicB
     tokio::time::sleep(grace).await;
     if authenticated.load(Ordering::Relaxed) {
         std::future::pending::<()>().await;
+    }
+}
+
+/// Memory the clients of one server can make it hold. Each session has limits of its own, but there
+/// can be hundreds of them.
+pub(crate) struct HeldMemory {
+    /// What all sessions together hold on top of [`FREE_PER_SESSION`], and the most that may be.
+    shared: AtomicUsize,
+    max_shared: usize,
+    running_lines: Semaphore,
+}
+
+impl HeldMemory {
+    /// A line keeps a runtime worker busy, and there is one for each processor. Half of them stay
+    /// free for the HTTP requests and bans that share the runtime.
+    pub(crate) fn new(max_shared: usize) -> Arc<Self> {
+        let workers = std::thread::available_parallelism().map_or(1, usize::from);
+        let lines = (workers / 2).clamp(1, MAX_RUNNING_LINES);
+        Arc::new(Self { shared: AtomicUsize::new(0), max_shared, running_lines: Semaphore::new(lines) })
+    }
+
+    /// Waits until a line may run, or its output be sanitized. Not to be held while waiting for
+    /// something slow. `None` never happens, as the semaphore is not closed.
+    pub(crate) async fn run_line(&self) -> Option<SemaphorePermit<'_>> {
+        self.running_lines.acquire().await.ok()
+    }
+}
+
+/// What one session takes of the shared memory. Given back when the session ends.
+pub(crate) struct MemoryShare {
+    memory: Arc<HeldMemory>,
+    taken: usize,
+}
+
+impl MemoryShare {
+    pub(crate) fn new(memory: &Arc<HeldMemory>) -> Self {
+        Self { memory: Arc::clone(memory), taken: 0 }
+    }
+
+    /// The session now holds `bytes`. Returns false if there is no room for them.
+    pub(crate) fn hold(&mut self, bytes: usize) -> bool {
+        let wanted = bytes.saturating_sub(FREE_PER_SESSION);
+        let taken = self.taken;
+        let fits = |shared: usize| {
+            let shared = shared.saturating_sub(taken).saturating_add(wanted);
+            (shared <= self.memory.max_shared || wanted <= taken).then_some(shared)
+        };
+        let held = self.memory.shared.fetch_update(Ordering::Relaxed, Ordering::Relaxed, fits).is_ok();
+        if held {
+            self.taken = wanted;
+        }
+        held
+    }
+}
+
+impl Drop for MemoryShare {
+    fn drop(&mut self) {
+        self.hold(0);
     }
 }

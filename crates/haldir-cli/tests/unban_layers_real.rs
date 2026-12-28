@@ -311,3 +311,62 @@ fn bans_in_force_are_back_in_the_firewall_after_a_reboot() {
     assert_eq!(node.blocked_secs("203.0.113.0/24"), None, "an unbanned network came back");
     assert_eq!(received.load(Ordering::SeqCst), 2, "the webhook got the ban again");
 }
+
+/// Shadow mode is how an installation begins, and a reload ends it. From then on the daemon has to do
+/// for the firewall what one does that was started without it.
+#[test]
+fn the_firewall_is_looked_after_as_well_when_a_reload_has_ended_shadow_mode() {
+    const WITH_TABLE: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+input=$([ "$1" = -f ] && cat)
+case "$input" in *"add table"*) : > "$dir/table";; esac
+[ -e "$dir/table" ] || { echo "Error: No such file or directory" >&2; exit 1; }
+[ -z "$input" ] || printf '%s\n' "$input" >> "$dir/ruleset"
+"#;
+    let (earlier, later) = ("198.51.100.0/24", "203.0.113.0/24");
+    let node = Node::new("");
+    fs::write(node.file("bin/nft"), WITH_TABLE).expect("nft");
+    let flush_ruleset = || {
+        fs::remove_file(node.file("bin/table")).expect("a table");
+        fs::remove_file(node.file("bin/ruleset")).expect("entries");
+    };
+    let enforcing = fs::read_to_string(node.file("haldir.toml")).expect("config");
+    let shadow = format!("shadow_mode = true\n{enforcing}");
+    let daemon = node.run();
+    node.ban(earlier);
+    node.until("banned", || node.blocked_secs(earlier).is_some());
+    // The outbox saves a moment later that the ban is delivered. Otherwise it delivers it once more.
+    std::thread::sleep(Duration::from_millis(500));
+    drop(daemon);
+    flush_ruleset();
+
+    fs::write(node.file("haldir.toml"), &shadow).expect("config");
+    let daemon = node.run();
+    // The handler for the signal is there a moment after the line that `run` waits for.
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(node.blocked_secs(earlier), None, "shadow mode leaves the kernel alone");
+    let reload = |config: &str, times: usize| {
+        fs::write(node.file("haldir.toml"), config).expect("config");
+        let pid = daemon.0.id().to_string();
+        assert!(Command::new("kill").args(["-HUP", &pid]).status().expect("kill").success());
+        node.until("reloaded", || {
+            let log = fs::read_to_string(node.file("audit.jsonl")).unwrap_or_default();
+            log.matches("hot-reloaded haldir configuration").count() == times
+        });
+    };
+    reload(&enforcing, 1);
+    node.until("brought back when shadow mode ended", || node.blocked_secs(earlier).is_some());
+
+    node.ban(later);
+    node.until("banned", || node.blocked_secs(later).is_some());
+    flush_ruleset();
+    node.until("brought back after the flush", || {
+        node.file("bin/ruleset").exists() && node.blocked_secs(earlier).is_some() && node.blocked_secs(later).is_some()
+    });
+
+    // And back: without this the daemon would go on blocking in shadow mode.
+    reload(&shadow, 2);
+    flush_ruleset();
+    std::thread::sleep(Duration::from_secs(12));
+    assert!(!node.file("bin/table").exists(), "shadow mode leaves the kernel alone");
+}

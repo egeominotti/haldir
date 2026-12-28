@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::Parser;
 use haldir_cli::config_lookup::load_located_config;
@@ -16,8 +17,8 @@ use haldir_cli::report::{ReportOptions, fleet::run_fleet_report, run_report};
 use haldir_cli::stdout::{print_json, print_text};
 use haldir_cli::top::{TopOptions, run_top};
 use haldir_cli::{
-    BaitFormat, CanaryAction, Cli, CliError, Commands, HaldirRuntime, RuntimeOptions,
-    UpdateOptions, apply_runtime_sandbox, format_canaries_table, format_check_output,
+    BaitFormat, CanaryAction, Cli, CliError, Commands, HaldirRuntime, ReloadSignal, RuntimeOptions,
+    UpdateOptions, Watchdog, apply_runtime_sandbox, format_canaries_table, format_check_output,
     generate_canary, init_tracing, list_canaries, load_secrets_for_config, plant_canaries,
     resolve_sqlite_path_for_config, revoke_canary, run_check_dry_run_full,
     run_until_shutdown_with_reload, test_alert_cmd,
@@ -42,7 +43,11 @@ fn run_with_runtime<T, F: std::future::Future<Output = Result<T, CliError>>>(
         .enable_all()
         .build()
         .map_err(|err| CliError::TaskJoin(format!("failed to build tokio runtime: {err}")))?;
-    rt.block_on(fut)
+    let done = rt.block_on(fut);
+    // Dropping it would wait without limit for a call that does not return, such as one to a name
+    // server or a network disk. Nothing that matters is left to do here.
+    rt.shutdown_timeout(Duration::from_secs(2));
+    done
 }
 
 /// Loads the configuration with a relative database path resolved next to the configuration file.
@@ -66,14 +71,20 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             ))
         }
         Commands::Run { config, quiet } => {
+            let reload = ReloadSignal::install();
             let mut cfg = load_config_file(&config)?;
-            init_tracing(&cfg.observability)?;
+            let log = init_tracing(&cfg.observability)?;
             cfg.storage.sqlite_path = resolve_daemon_sqlite_path(&config, &cfg);
             let secrets = load_secrets_for_config(&cfg)?;
             // Enforce Linux Landlock while single-threaded BEFORE spawning Tokio workers so
             // every runtime and blocking thread inherits the sandbox domain atomically.
+            let _ = haldir_cli::memory_limit::memory_limit();
             let _ = apply_runtime_sandbox(&cfg, Some(&config));
-            run_with_runtime(async move {
+            log.start().map_err(|err| CliError::TaskJoin(format!("failed to start the log thread: {err}")))?;
+            let watched_log = log.clone();
+            let ended = run_with_runtime(async move {
+                let reload = reload.listen();
+                tracing::info!(version = env!("CARGO_PKG_VERSION"), "haldir runtime is starting");
                 let runtime = HaldirRuntime::start(
                     cfg,
                     secrets,
@@ -81,9 +92,13 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
                 )
                 .await?
                 .with_config_path(&config);
-                run_until_shutdown_with_reload(&runtime, &config).await;
-                runtime.shutdown().await
-            })
+                let watchdog = Watchdog::start(&runtime, watched_log)?;
+                let ended = run_until_shutdown_with_reload(&runtime, &config, reload).await;
+                drop(watchdog);
+                runtime.shutdown().await.and(ended)
+            });
+            log.finish();
+            ended
         }
         Commands::Canary { action } => match action {
             CanaryAction::Generate { kind, config, pubkey } => {

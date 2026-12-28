@@ -1071,3 +1071,75 @@ fn test_proc_dev_and_bin_look_like_a_running_system() {
         sh.vfs.overlay_inode_count()
     );
 }
+
+/// How long a line may run that has nothing to do, on this machine and with its present load.
+fn time_limit(plain: std::time::Duration) -> std::time::Duration {
+    plain * 10 + std::time::Duration::from_millis(500)
+}
+
+#[test]
+fn test_find_is_charged_for_removed_entries() {
+    let mut sh = Shell::new();
+    // One entry of a directory that is not empty is enough to know it; an empty one is searched.
+    assert_eq!(sh.ok("find /etc -maxdepth 0 -empty"), "");
+    sh.ok("mkdir /tmp/void");
+    assert_eq!(sh.ok("find /tmp/void -empty"), "/tmp/void\n");
+
+    sh.ok("rm -rf /*");
+    // Removed entries do not count, neither for one search nor for a few in one line.
+    assert_eq!(sh.ok("find / -empty"), "/\n");
+    assert_eq!(sh.ok("find / / / -maxdepth 0 -empty"), "/\n".repeat(3));
+    let mut time = |test: &str| {
+        let line = format!("find {}-maxdepth 0 {}", "/ ".repeat(500), test.repeat(280));
+        assert!(line.len() <= 4096);
+        let started = std::time::Instant::now();
+        sh.run(&line);
+        started.elapsed()
+    };
+    let plain = time("-true ");
+    let empty = time("-empty ");
+    assert!(empty < time_limit(plain), "-empty took {empty:?}, -true took {plain:?}");
+}
+
+#[test]
+fn test_find_exec_is_charged_for_the_patterns_it_compiles() {
+    let mut sh = Shell::new();
+    assert_eq!(sh.ok("find /etc/hostname -exec grep -cE '^.{1,200}$' {} \\;"), "1\n");
+    let mut time = |command: &str| {
+        let line = format!("find {}{command}", "/ ".repeat(200));
+        assert!(line.len() <= 4096);
+        let started = std::time::Instant::now();
+        sh.run(&line);
+        started.elapsed()
+    };
+    let plain = time("-exec grep a /nope \\;");
+    for command in [
+        "-exec grep -E 'a{4000}' /nope \\;".to_owned(),
+        "-exec grep -E '(a{4000}){4000}' /nope \\;".to_owned(),
+        format!("-exec grep -E '({}a){{4000}}' /nope \\;", "()".repeat(1700)),
+    ] {
+        let taken = time(&command);
+        assert!(taken < time_limit(plain), "{:.60} took {taken:?}, plain {plain:?}", command);
+    }
+}
+
+#[test]
+fn test_grep_does_not_search_lines_shorter_than_its_text() {
+    let mut sh = Shell::new();
+    for name in ["a", "b", "c", "d"] {
+        sh.write(&format!("/tmp/{name}"), &"\n".repeat(MAX_VFS_FILE_BYTES - 1));
+    }
+    let mut time = |text: &str| {
+        let started = std::time::Instant::now();
+        assert_eq!(sh.run(&format!("grep '{text}' /tmp/*")).exit_code, 1);
+        started.elapsed()
+    };
+    let plain = time("x");
+    let long = time(&"()".repeat(2000));
+    assert!(long < time_limit(plain), "4000 bytes took {long:?}, one byte {plain:?}");
+
+    // A line that is just long enough is searched.
+    sh.write("/tmp/e", "short\nabcdef\n");
+    assert_eq!(sh.ok("grep abcdef /tmp/e"), "abcdef\n");
+    assert_eq!(sh.run("grep abcdefg /tmp/e").exit_code, 1);
+}

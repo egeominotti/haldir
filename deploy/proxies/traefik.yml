@@ -19,6 +19,8 @@
 #   routers:
 #     app-router: { rule: "Host(`example.internal`)", entryPoints: [websecure],
 #                   middlewares: [haldir-strip-untrusted], service: haldir-or-app-svc }
+#     (for WebSockets add `app-websocket-router` from below with the middlewares
+#     [haldir-strip-untrusted, haldir-websocket] and the same service)
 #   services:
 #     haldir-or-app-svc: { failover: { service: haldir-inline-svc, fallback: real-app-svc } }
 #     haldir-inline-svc:
@@ -41,6 +43,12 @@ http:
           X-Haldir-Action: ""
           X-Original-URI: ""
           X-Original-Method: ""
+    # Gives a WebSocket its two headers back, with fixed values, after the check.
+    haldir-websocket:
+      headers:
+        customRequestHeaders:
+          Connection: "Upgrade"
+          Upgrade: "websocket"
     haldir-check:
       forwardAuth:
         address: "http://127.0.0.1:9091/_haldir/check?tarpit_status=418"
@@ -66,6 +74,17 @@ http:
         - haldir-strip-untrusted
         - haldir-tarpit-errors
         - haldir-check
+      service: real-app-svc
+    # Same as above, for WebSockets only. Its longer rule makes Traefik try it first.
+    app-websocket-router:
+      rule: "Host(`example.internal`) && HeaderRegexp(`Upgrade`, `(?i)^websocket$`)"
+      entryPoints:
+        - websecure
+      middlewares:
+        - haldir-strip-untrusted
+        - haldir-tarpit-errors
+        - haldir-check
+        - haldir-websocket
       service: real-app-svc
 
   services:

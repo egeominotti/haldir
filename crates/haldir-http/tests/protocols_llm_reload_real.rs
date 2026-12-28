@@ -9,7 +9,7 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::{StatusCode, Version};
 use axum::routing::{get, post};
-use bytes::Buf;
+use bytes::{Buf, Bytes};
 use futures_util::StreamExt;
 use haldir_core::{
     ActorKey, CanaryEngine, DeploymentMode, EnforcementAction, EnforcementCommand, HaldirConfig,
@@ -571,7 +571,11 @@ async fn test_http3_and_tls_unread_responses_give_their_permit_back_and_a_quiet_
     let permit_comes_back = |protocol: &'static str| {
         let visitor = || async { send_h3_get(h3_addr, &[&ca], "/").await.expect("visitor").0 };
         async move {
-            assert_eq!(visitor().await, StatusCode::SERVICE_UNAVAILABLE, "{protocol}: no permit is held");
+            // A visitor waits for a permit, and may get the one that comes back.
+            let came = tokio::time::Instant::now();
+            let first = visitor().await;
+            assert!(first != StatusCode::OK || came.elapsed() >= UNREAD_TIMEOUT / 3, "{protocol}: no permit is held, {:?}", came.elapsed());
+            if first == StatusCode::OK { return; }
             let deadline = tokio::time::Instant::now() + UNREAD_TIMEOUT * 6;
             while visitor().await != StatusCode::OK {
                 assert!(tokio::time::Instant::now() < deadline, "{protocol}: the permit stayed with an unread response");
@@ -610,6 +614,17 @@ async fn spawn_h3_proxy(
     permits: usize,
     unread_timeout: Duration,
 ) -> (SocketAddr, Vec<u8>, (TempDir, watch::Sender<bool>)) {
+    spawn_h3_proxy_with(app, |cfg| {
+        cfg.policy.http.inline_proxy_permits = permits;
+        cfg.unread_response_timeout = unread_timeout;
+    })
+    .await
+}
+
+async fn spawn_h3_proxy_with(
+    app: Router,
+    adjust: impl FnOnce(&mut HttpServerConfig),
+) -> (SocketAddr, Vec<u8>, (TempDir, watch::Sender<bool>)) {
     let upstream = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
     let mut policy = inline_policy(&format!("http://{}", upstream.local_addr().expect("up addr")));
     tokio::spawn(async move { let _ = axum::serve(upstream, app).await; });
@@ -619,14 +634,33 @@ async fn spawn_h3_proxy(
     policy.http.tls_key_path = Some(key);
     policy.http.enable_http3 = true;
     policy.http.http3_listen_addr = Some("127.0.0.1:0".to_owned());
-    policy.http.inline_proxy_permits = permits;
     let mut cfg = HttpServerConfig::new(policy);
-    cfg.unread_response_timeout = unread_timeout;
+    adjust(&mut cfg);
     let server = bind_haldir_with(cfg);
     let h3_addr = server.http3_addr().expect("http3 bound");
     let (tx, rx) = watch::channel(false);
     tokio::spawn(async move { let _ = server.serve(rx).await; });
     (h3_addr, ca, (dir, tx))
+}
+
+/// Each header takes memory however short it is, and the limit for the whole head is one for its length. Over HTTP/2 the
+/// limit counts 32 bytes for each.
+#[tokio::test]
+async fn test_http3_refuses_a_request_with_more_headers_than_a_head_may_have() {
+    // Most apps take fewer than Haldir does.
+    let (app, _app) = spawn_raw_upstream("127.0.0.1:0", |_| "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_owned()).await;
+    let (addr, ca, _up) = spawn_h3_proxy_with(Router::new(), |cfg| cfg.policy.http.upstream_url = Some(format!("http://{app}"))).await;
+    let (_endpoint, conn) = connect_quic(addr, &[ca.as_slice()], quinn::TransportConfig::default()).await.expect("quic");
+    let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(conn)).await.expect("h3 client");
+    tokio::spawn(async move { let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await; });
+    // The server adds one for the host.
+    for (headers, expected) in [(479, StatusCode::OK), (480, StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE), (479, StatusCode::OK)] {
+        let mut req = Request::get(format!("https://127.0.0.1:{}/", addr.port()));
+        for n in 0..headers { req = req.header(format!("x{n:x}"), ""); }
+        let mut stream = send_req.send_request(req.body(()).expect("request")).await.expect("send");
+        stream.finish().await.expect("finish");
+        assert_eq!(stream.recv_response().await.expect("answer").status(), expected, "{headers} headers");
+    }
 }
 
 /// A client that goes away gives its permit back, even while the upstream has nothing to send.
@@ -659,13 +693,16 @@ async fn test_http3_client_that_leaves_a_quiet_response_gives_its_permit_back() 
     drive_task.abort();
 }
 
-/// Passes datagrams on between one client and `server`, those to the client no faster than `bytes_per_sec`.
-async fn spawn_slow_line(server: SocketAddr, bytes_per_sec: u32) -> SocketAddr {
+async fn spawn_slow_line(server: SocketAddr, bytes_per_sec: u32) -> SocketAddr { spawn_line(server, bytes_per_sec, Duration::ZERO).await }
+
+/// Passes datagrams on between one client and `server`, those to the client no faster than `bytes_per_sec` and
+/// after `delay`.
+async fn spawn_line(server: SocketAddr, bytes_per_sec: u32, delay: Duration) -> SocketAddr {
     let near = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind near end"));
     let far = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind far end"));
     far.connect(server).await.expect("connect far end");
     let addr = near.local_addr().expect("near addr");
-    let (queue, mut queued) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (queue, mut queued) = tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
     let client = Arc::new(std::sync::OnceLock::new());
     let (near_in, far_out, seen) = (Arc::clone(&near), Arc::clone(&far), Arc::clone(&client));
     tokio::spawn(async move {
@@ -678,13 +715,13 @@ async fn spawn_slow_line(server: SocketAddr, bytes_per_sec: u32) -> SocketAddr {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65_536];
         while let Ok(n) = far.recv(&mut buf).await {
-            if queue.send(buf[..n].to_vec()).is_err() { break; }
+            if queue.send((tokio::time::Instant::now() + delay, buf[..n].to_vec())).is_err() { break; }
         }
     });
     tokio::spawn(async move {
         let mut free_at = tokio::time::Instant::now();
-        while let Some(datagram) = queued.recv().await {
-            free_at = free_at.max(tokio::time::Instant::now());
+        while let Some((due, datagram)) = queued.recv().await {
+            free_at = free_at.max(tokio::time::Instant::now()).max(due);
             free_at += Duration::from_secs(1) * u32::try_from(datagram.len()).expect("length") / bytes_per_sec;
             // Not for every datagram: the timer is too coarse for that.
             if free_at > tokio::time::Instant::now() + Duration::from_millis(5) { tokio::time::sleep_until(free_at).await; }
@@ -727,6 +764,319 @@ async fn test_http3_client_on_a_slow_line_is_not_cut_while_it_reads() {
     }
     while let Some(download) = downloads.join_next().await { download.expect("download"); }
     drive_task.abort();
+}
+
+/// All places are in use, so whoever keeps Haldir waiting makes way for the next visitor. One whose slow line carries
+/// 8 pictures at once does not: each of them stands still for long, but the line does not.
+#[tokio::test]
+async fn test_http3_visitor_on_a_slow_line_does_not_make_way_while_it_moves() {
+    const STREAMS: usize = 8;
+    let app = Router::new().route("/", get(|| async { "ok" })).route("/busy", get(|| async {
+        let parts = futures_util::stream::unfold((), |()| async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Some((Ok::<_, std::io::Error>(vec![b'b'; 4 * 1024]), ()))
+        });
+        axum::body::Body::from_stream(parts)
+    })).route("/endless", get(|| async {
+        let chunks = futures_util::stream::repeat_with(|| Ok::<_, std::io::Error>(vec![b'b'; 64 * 1024]));
+        axum::body::Body::from_stream(chunks)
+    }));
+    let (h3_addr, ca, _up) = spawn_h3_proxy_with(app, |cfg| {
+        cfg.policy.http.inline_proxy_permits = 64;
+        cfg.policy.trusted_proxies = vec!["127.0.0.0/8".parse().expect("cidr")];
+    }).await;
+    let line = spawn_slow_line(h3_addr, 100 * 1024).await;
+    let url = |path: &str| format!("https://127.0.0.1:{}{path}", h3_addr.port());
+    let request = |path: &str, client: String| Request::get(url(path)).header("x-forwarded-for", client).body(()).expect("h3 req");
+    let (_endpoint, near) = connect_quic(h3_addr, &[&ca], quinn::TransportConfig::default()).await.expect("quic");
+    let (mut near_driver, mut near_req) = h3::client::new(h3_quinn::Connection::new(near)).await.expect("h3 client");
+    tokio::spawn(async move { let _ = std::future::poll_fn(|cx| near_driver.poll_close(cx)).await; });
+    // The others go on too. A page for which the app needs long would make way, see `slots.rs`.
+    let mut busy = tokio::task::JoinSet::new();
+    for n in 0..64 - STREAMS {
+        let mut stream = near_req.send_request(request("/busy", format!("203.0.113.{n}"))).await.expect("send request");
+        stream.finish().await.expect("finish request");
+        assert_eq!(stream.recv_response().await.expect("response head").status(), StatusCode::OK);
+        busy.spawn(async move { while stream.recv_data().await.expect("somebody was cut who goes on").is_some() {} });
+    }
+    let (_slow_endpoint, slow) = connect_quic(line, &[&ca], quinn::TransportConfig::default()).await.expect("quic");
+    let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(slow)).await.expect("h3 client");
+    tokio::spawn(async move { let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await; });
+
+    let last_visitor = tokio::time::Instant::now() + Duration::from_secs(7);
+    // Longer than the last visitor waits: a picture that ends would leave a place.
+    let end = last_visitor + Duration::from_secs(2);
+    let mut downloads = tokio::task::JoinSet::new();
+    for n in 0..STREAMS {
+        let mut stream = send_req.send_request(Request::get(url("/endless")).body(()).expect("h3 req")).await.expect("send request");
+        stream.finish().await.expect("finish request");
+        downloads.spawn(async move {
+            let head = tokio::time::timeout_at(end, stream.recv_response()).await;
+            if let Ok(head) = head { assert_eq!(head.expect("response head").status(), StatusCode::OK); }
+            while let Ok(part) = tokio::time::timeout_at(end, stream.recv_data()).await {
+                assert!(part.unwrap_or_else(|err| panic!("picture {n} was cut: {err}")).is_some(), "the endless body ended");
+            }
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    while tokio::time::Instant::now() < last_visitor {
+        let mut stream = near_req.send_request(request("/", "192.0.2.1".to_owned())).await.expect("send request");
+        stream.finish().await.expect("finish request");
+        // The end of a picture that is cut would stand in the queue of the line for seconds.
+        let status = stream.recv_response().await.expect("response head").status();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "somebody was cut for the next visitor");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    while let Some(download) = downloads.join_next().await { download.expect("download"); }
+    assert!(busy.try_join_next().is_none(), "none of the others has ended");
+}
+
+/// On a busy site hundreds of connections are open. A visitor on a long line gets a file as fast all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_http3_download_over_a_long_line_is_fast_while_many_connections_are_open() {
+    const FILE: usize = 4 * 1024 * 1024;
+    let app = Router::new().route("/", get(|| async { "ok" })).route("/file", get(|| async { vec![b'f'; FILE] }));
+    let (h3_addr, ca, _up) = spawn_h3_proxy_with(app, |_| ()).await;
+    let mut open = Vec::new();
+    for _ in 0..260 { open.push(connect_quic(h3_addr, &[&ca], quinn::TransportConfig::default()).await.expect("quic")); }
+
+    let line = spawn_line(h3_addr, 100 * 1024 * 1024, Duration::from_millis(50)).await;
+    let (_endpoint, conn) = connect_quic(line, &[&ca], quinn::TransportConfig::default()).await.expect("quic");
+    let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(conn)).await.expect("h3 client");
+    tokio::spawn(async move { let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await; });
+    let start = std::time::Instant::now();
+    let mut stream = send_req.send_request(Request::get(format!("https://127.0.0.1:{}/file", h3_addr.port())).body(()).expect("h3 req")).await.expect("send request");
+    stream.finish().await.expect("finish request");
+    assert_eq!(stream.recv_response().await.expect("response head").status(), StatusCode::OK);
+    let mut got = 0;
+    while let Some(part) = stream.recv_data().await.expect("part") { got += bytes::Buf::remaining(&part); }
+    let took = start.elapsed();
+    assert_eq!(got, FILE);
+    // 64 KiB for each round trip would take 3.2 s.
+    assert!(took < Duration::from_millis(1800), "{took:?}");
+}
+
+/// The only upload on a connection gets most of the room for uploads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_http3_upload_over_a_long_line_is_fast() {
+    const FILE: usize = 12 * 1024 * 1024;
+    let app = Router::new().route("/up", axum::routing::post(|body: axum::body::Body| async move {
+        let (mut got, mut parts) = (0, body.into_data_stream());
+        while let Some(part) = parts.next().await { got += part.expect("part").len(); }
+        got.to_string()
+    }));
+    let (h3_addr, ca, _up) = spawn_h3_proxy_with(app, |_| ()).await;
+    let line = spawn_line(h3_addr, 100 * 1024 * 1024, Duration::from_millis(100)).await;
+    let (_endpoint, conn) = connect_quic(line, &[&ca], quinn::TransportConfig::default()).await.expect("quic");
+    let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(conn)).await.expect("h3 client");
+    tokio::spawn(async move { let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await; });
+    let start = std::time::Instant::now();
+    let req = Request::post(format!("https://127.0.0.1:{}/up", h3_addr.port())).header("content-type", "image/jpeg").body(()).expect("h3 req");
+    let mut stream = send_req.send_request(req).await.expect("send request");
+    for _ in 0..FILE / (16 * 1024) { stream.send_data(bytes::Bytes::from(vec![b'u'; 16 * 1024])).await.expect("upload"); }
+    stream.finish().await.expect("finish request");
+    let head = stream.recv_response().await.expect("response head");
+    let took = start.elapsed();
+    assert_eq!(head.status(), StatusCode::OK);
+    let mut answer = stream.recv_data().await.expect("answer").expect("answer");
+    assert_eq!(bytes::Buf::copy_to_bytes(&mut answer, FILE.to_string().len()), FILE.to_string());
+    // 256 KiB for each round trip would take 4.8 s.
+    assert!(took < Duration::from_millis(3800), "{took:?}");
+}
+
+/// A client can keep a QUIC connection open for ever with pings. It is kept as long as it is of use.
+#[tokio::test]
+async fn test_http3_connection_in_use_is_kept_and_an_unused_one_is_closed() {
+    const IDLE: Duration = Duration::from_millis(400);
+    const FILE: usize = 3 * 1024 * 1024;
+    let app = Router::new()
+        .route("/quiet", get(|| async {
+            let events = futures_util::stream::iter(["first,", "second"]).then(|event| async move {
+                if event == "second" { tokio::time::sleep(IDLE * 4).await; }
+                Ok::<_, std::io::Error>(event)
+            });
+            axum::body::Body::from_stream(events)
+        }))
+        .route("/file", get(|| async { vec![b'f'; FILE] }));
+    let (h3_addr, ca, _up) = spawn_h3_proxy_with(app, |cfg| cfg.idle_timeout = IDLE).await;
+    // QUIC takes the whole file at once, and the line needs six idle timeouts for it.
+    let line = spawn_slow_line(h3_addr, 1_250_000).await;
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_millis(100)));
+    transport.stream_receive_window((8u32 * 1024 * 1024).into());
+    let (_endpoint, conn) = connect_quic(line, &[&ca], transport).await.expect("quic");
+    let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(conn.clone())).await.expect("h3 client");
+    let drive_task = tokio::spawn(async move { let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await; });
+
+    for (path, length) in [("/quiet", "first,second".len()), ("/file", FILE)] {
+        let req = Request::get(format!("https://127.0.0.1:{}{path}", h3_addr.port())).body(()).expect("h3 req");
+        let mut stream = send_req.send_request(req).await.expect("send request");
+        stream.finish().await.expect("finish request");
+        assert_eq!(stream.recv_response().await.expect("response head").status(), StatusCode::OK);
+        let mut read = 0;
+        while let Some(part) = stream.recv_data().await.unwrap_or_else(|err| panic!("{path} was cut after {read}: {err}")) {
+            read += part.remaining();
+        }
+        assert_eq!(read, length, "{path}");
+    }
+
+    // Two idle timeouts, and then round trips, which take a second each on a line that was just full.
+    tokio::time::timeout(IDLE * 2 + Duration::from_secs(10), conn.closed()).await.expect("an unused connection stays open");
+    drive_task.abort();
+}
+
+/// The app refuses a photo before it has all of it. Chromium shows the answer only once it has sent
+/// everything: told to stop, its page waits for ever. One who pauses is told so in the end.
+#[tokio::test]
+async fn test_http3_answer_before_the_end_of_an_upload_arrives() {
+    const PARTS: usize = 300;
+    let app = Router::new().route("/refuse", axum::routing::post(|| async { (StatusCode::PAYLOAD_TOO_LARGE, "too big") }));
+    let (h3_addr, ca, _up) = spawn_h3_proxy(app, 4, Duration::from_secs(600)).await;
+    let (_endpoint, conn) = connect_quic(h3_addr, &[&ca], quinn::TransportConfig::default()).await.expect("quic");
+    let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(conn)).await.expect("h3 client");
+    let drive_task = tokio::spawn(async move { let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await; });
+    let req = Request::post(format!("https://127.0.0.1:{}/refuse", h3_addr.port())).header("content-length", (PARTS + 1) * 60_000).body(()).expect("h3 req");
+    let (mut upload, mut answer) = send_req.send_request(req).await.expect("send request").split();
+    let part = || Bytes::from(vec![b'p'; 60_000]);
+    for n in 0..PARTS {
+        let sent = tokio::time::timeout(Duration::from_secs(10), upload.send_data(part())).await;
+        sent.expect("nobody reads the rest").unwrap_or_else(|err| panic!("told to stop after {n} parts: {err}"));
+    }
+    assert_eq!(answer.recv_response().await.expect("response head").status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(answer.recv_data().await.expect("body").expect("part").remaining(), "too big".len());
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    upload.send_data(part()).await.expect_err("Haldir reads on for ever");
+    drive_task.abort();
+}
+
+/// A visitor who gets no answer to an order may send it again.
+#[tokio::test]
+async fn test_http3_request_in_flight_is_answered_while_haldir_stops() {
+    const PAGE: usize = 600 * 1024;
+    let app = Router::new().route("/", get(|| async { "ok" })).route("/slow", get(|| async {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        vec![b'p'; PAGE]
+    }));
+    let (h3_addr, ca, (_dir, stop)) = spawn_h3_proxy(app, 4, Duration::from_secs(600)).await;
+    let cas: [&[u8]; 1] = [&ca];
+    // Half a second for the page, which QUIC has taken at once.
+    let line = spawn_slow_line(h3_addr, 1_200_000).await;
+    let (_endpoint, idle) = connect_quic(h3_addr, &cas, quinn::TransportConfig::default()).await.expect("quic");
+    let (answer, ()) = tokio::join!(send_h3_get(line, &cas, "/slow"), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        stop.send(true).expect("haldir is running");
+        let stopped = tokio::time::Instant::now();
+        let late = tokio::time::timeout(Duration::from_millis(500), send_h3_get(h3_addr, &cas, "/")).await;
+        late.expect("a late visitor waits for an answer that never comes").expect_err("a late visitor is refused");
+        tokio::time::timeout(Duration::from_millis(500), idle.closed()).await.expect("an idle connection stays open");
+        assert!(stopped.elapsed() < Duration::from_secs(1));
+    });
+    let (status, body, _) = answer.expect("the request was cut although 2 s are left for it");
+    assert_eq!((status, body.len()), (StatusCode::OK, PAGE));
+}
+
+/// Answers with what it can learn about the site that the visitor asked for.
+async fn spawn_app_that_names_its_site() -> SocketAddr {
+    let app = Router::new().fallback(|headers: axum::http::HeaderMap| async move {
+        let field = |name: &str| {
+            let values: Vec<_> = headers.get_all(name).iter().map(|v| v.to_str().expect("text")).collect();
+            if values.is_empty() { "-".to_owned() } else { values.join("+") }
+        };
+        format!("host={} forwarded={} proto={};", field("host"), field("x-forwarded-host"), field("x-forwarded-proto"))
+    });
+    let upstream = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+    let addr = upstream.local_addr().expect("up addr");
+    tokio::spawn(async move { let _ = axum::serve(upstream, app).await; });
+    addr
+}
+
+/// Sends one request with these header lines and returns the site that the app named.
+async fn ask_for_site<S: AsyncReadExt + AsyncWriteExt + Unpin>(mut stream: S, headers: &str) -> String {
+    let request = format!("GET / HTTP/1.1\r\n{headers}\r\n");
+    stream.write_all(request.as_bytes()).await.expect("send");
+    let mut answer = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), async {
+        while !answer.ends_with(b";") && stream.read_buf(&mut answer).await.is_ok_and(|n| n > 0) {}
+    });
+    read.await.expect("answer");
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    answer.rfind("host=").map_or(answer.clone(), |at| answer[at..].trim_end_matches(';').to_owned())
+}
+
+/// The app must learn which of its sites the visitor asked for, and that the visit is over HTTPS.
+#[tokio::test]
+async fn test_inline_upstream_learns_the_visitors_host_and_scheme() {
+    let up_addr = spawn_app_that_names_its_site().await;
+    let dir = TempDir::new().expect("tempdir");
+    let (cert, key, ca, _) = generate_ca_and_leaf(dir.path(), "host", "host.test");
+    let mut policy = inline_policy(&format!("http://{up_addr}"));
+    policy.trusted_proxies = Vec::new();
+    policy.http.tls_cert_path = Some(cert);
+    policy.http.tls_key_path = Some(key);
+    policy.http.enable_http3 = true;
+    policy.http.http3_listen_addr = Some("127.0.0.1:0".to_owned());
+    let server = bind_haldir(policy);
+    let (addr, h3_addr) = (server.local_addr(), server.http3_addr().expect("http3 bound"));
+    let (_tx, rx) = watch::channel(false);
+    tokio::spawn(async move { let _ = server.serve(rx).await; });
+    let tls = async |alpn: &[u8]| {
+        let connector = TlsConnector::from(Arc::new(build_rustls_client(&[&ca], &[alpn])));
+        let tcp = TcpStream::connect(addr).await.expect("connect");
+        connector.connect(ServerName::try_from("127.0.0.1").expect("name"), tcp).await.expect("tls")
+    };
+
+    let shop_b = format!("host={up_addr} forwarded=shop-b.example proto=https");
+    let plain = "Host: shop-b.example\r\nConnection: close\r\n";
+    let forged = "Host: shop-b.example\r\nX-Forwarded-Host: evil.example\r\nX-Forwarded-Proto: http\r\nConnection: close\r\n";
+    let upgrade = "Host: shop-b.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    for headers in [plain, forged, upgrade] {
+        assert_eq!(ask_for_site(tls(b"http/1.1").await, headers).await, shop_b, "{headers}");
+    }
+
+    let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls(b"h2").await))
+        .await
+        .expect("h2 handshake");
+    tokio::spawn(conn);
+    let req = Request::get("https://shop-b.example/").body(axum::body::Body::empty()).expect("h2 req");
+    let answer = axum::body::Body::new(sender.send_request(req).await.expect("h2 answer").into_body());
+    assert_eq!(axum::body::to_bytes(answer, 1024).await.expect("body"), format!("{shop_b};"), "HTTP/2");
+
+    let (_, answer, _) = send_h3_get(h3_addr, &[&ca], "/").await.expect("h3 answer");
+    assert_eq!(answer, format!("host={up_addr} forwarded=127.0.0.1:{} proto=https;", h3_addr.port()), "HTTP/3");
+}
+
+/// Without TLS of its own, Haldir does not know the scheme. A trusted proxy knows both and is believed.
+/// `Host` is the address of the app, unless `preserve_host` is on.
+#[tokio::test]
+async fn test_inline_upstream_gets_the_host_that_the_configuration_asks_for() {
+    let up_addr = spawn_app_that_names_its_site().await;
+    let site = "Host: shop-b.example:8443\r\nConnection: close\r\n";
+    let from_proxy = "Host: shop-b.example:8443\r\nX-Forwarded-Host: shop-c.example\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n";
+    let upgrade = "Host: shop-b.example:8443\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    for preserve_host in [false, true] {
+        let host = if preserve_host { "shop-b.example:8443".to_owned() } else { up_addr.to_string() };
+        for trusted in [false, true] {
+            let mut policy = inline_policy(&format!("http://{up_addr}"));
+            policy.trusted_proxies = if trusted { vec!["127.0.0.0/8".parse().expect("cidr")] } else { Vec::new() };
+            policy.http.preserve_host = preserve_host;
+            let server = bind_haldir(policy);
+            let addr = server.local_addr();
+            let (_tx, rx) = watch::channel(false);
+            tokio::spawn(async move { let _ = server.serve(rx).await; });
+            let ask = async |headers: &str| ask_for_site(TcpStream::connect(addr).await.expect("connect"), headers).await;
+
+            let own = if trusted { "-" } else { "shop-b.example:8443" };
+            assert_eq!(ask(site).await, format!("host={host} forwarded={own} proto=-"), "trusted={trusted}");
+            assert_eq!(ask(upgrade).await, format!("host={host} forwarded={own} proto=-"), "trusted={trusted}");
+            let (named, proto) = if trusted { ("shop-c.example", "https") } else { (own, "-") };
+            assert_eq!(ask(from_proxy).await, format!("host={host} forwarded={named} proto={proto}"), "trusted={trusted}");
+            if !trusted {
+                // Not a host: the app is not told one.
+                let odd = ask("Host: user@shop-b.example\r\nConnection: close\r\n").await;
+                assert_eq!(odd, format!("host={up_addr} forwarded=- proto=-"));
+            }
+        }
+    }
 }
 
 /// Sends a WebSocket upgrade request and returns the connection with the response head and what came with it.
@@ -1203,4 +1553,47 @@ async fn test_http_deception_llm_wiring_sqlite_accounting_and_zero_llm_fallback(
     let _ = srv_task.await;
     llm_task.abort();
     store.close_async().await.expect("close sqlite");
+}
+
+/// Refused for their many headers, but the client has no room for the answers: each request stayed in memory until then, and
+/// 1,000 of them took 260 MiB.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_http3_keeps_nothing_of_a_request_that_it_refuses() {
+    const HEADERS: usize = 1_700;
+    const CONNECTIONS: usize = 10;
+    let in_use = || {
+        let status = std::fs::read_to_string("/proc/self/status").expect("status");
+        let line = status.lines().find_map(|line| line.strip_prefix("RssAnon:")).expect("line");
+        line.trim().trim_end_matches(" kB").parse::<usize>().expect("number") / 1024
+    };
+    let (addr, ca, _up) = spawn_h3_proxy(Router::new(), 64, Duration::from_secs(2)).await;
+    let varint = |n: usize| ((n as u32) | 0x8000_0000).to_be_bytes().to_vec();
+    let sign = |n: usize| b"abcdefghijklmnopqrstuvwxyz0123456789"[n % 36];
+    let mut fields = vec![0, 0, 0xD1, 0xD7, 0xC1, 0x50, 4, b's', b'h', b'o', b'p'];
+    for n in 0..HEADERS { fields.extend([0x23, sign(n / 1296), sign(n / 36), sign(n), 0]); }
+    let request = [vec![1], varint(fields.len()), fields].concat();
+    let before = in_use();
+    let mut held = Vec::new();
+    for _ in 0..CONNECTIONS {
+        let mut transport = quinn::TransportConfig::default();
+        transport.receive_window(64_u32.into());
+        let (endpoint, conn) = connect_quic(addr, &[ca.as_slice()], transport).await.expect("quic");
+        let mut control = conn.open_uni().await.expect("control");
+        control.write_all(&[0, 4, 0]).await.expect("settings");
+        let mut streams = Vec::new();
+        for _ in 0..100 {
+            let (mut send, recv) = conn.open_bi().await.expect("stream");
+            send.write_all(&request).await.expect("request");
+            send.finish().expect("finish");
+            streams.push((send, recv));
+        }
+        held.push((endpoint, conn, control, streams));
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Other tests of this process may give memory back meanwhile. `http3_heads_real` measures it in a process of its own.
+    let more = in_use().saturating_sub(before);
+    println!("{more} MiB");
+    assert!(held.iter().all(|(_, conn, ..)| conn.close_reason().is_none()), "still open");
+    assert!(more < 100, "{more} MiB for {} refused requests", CONNECTIONS * 100);
 }

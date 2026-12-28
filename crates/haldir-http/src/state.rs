@@ -7,7 +7,7 @@ use std::time::Duration;
 use arc_swap::{ArcSwap, Guard};
 use haldir_core::{
     ActorKey, ActorState, AdaptiveRateGuard, CanaryEngine, CanaryKind, CognitiveTarpit, DEFAULT_HTTP_API_KEY_SCOPE,
-    DEFAULT_HTTP_SEMANTIC_SCOPE, DeploymentMode, HaldirConfig, HttpConfig, LoginAttemptGuard, McpSessionProgress,
+    DEFAULT_HTTP_SEMANTIC_SCOPE, HaldirConfig, HttpConfig, LoginAttemptGuard, McpSessionProgress,
     PassiveOnlySanitizer, RouterState, ScriptProbeGuard, derive_stealth_bait_prefix, format_stealth_bait_path,
     format_stealth_html_comment, format_stealth_link_header,
 };
@@ -18,6 +18,9 @@ use thiserror::Error;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_rustls::TlsAcceptor;
 
+use crate::buffers::FastUploads;
+use crate::sending::SendRoom;
+use crate::upstream::Upstream;
 use crate::inline_permit::InlineBulkhead;
 use crate::persist::deterministic_canary_id;
 use crate::sentinel_client::SentinelHandle;
@@ -28,6 +31,7 @@ const DEFAULT_TLS_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_HEADER_READ_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_BODY_READ_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_UNREAD_RESPONSE_TIMEOUT_SECS: u64 = 60;
+const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 60;
 /// Half of the SQLite writer queue: a burst of bans leaves room for the outbox and for unbans.
 const DEFAULT_PERSIST_PERMITS: usize = haldir_storage::store::DEFAULT_STORE_QUEUE_CAPACITY / 2;
 const DEFAULT_TARPIT_CHUNK_DELAY_MS: u64 = 250;
@@ -72,7 +76,11 @@ pub struct HttpServerConfig {
     pub body_read_timeout: Duration,
     /// How long a client may take nothing of an inline response or tunnel before it is ended.
     pub unread_response_timeout: Duration,
+    /// How long an HTTP/2 or HTTP/3 connection without an open request is kept.
+    pub idle_timeout: Duration,
     pub max_connections: Option<usize>,
+    /// What the system allows this process to use, if that is limited.
+    pub memory_limit: Option<u64>,
     pub persist_permits: usize,
     pub tarpit_chunk_delay: Duration,
     pub tarpit_max_chunks: usize,
@@ -93,7 +101,9 @@ impl HttpServerConfig {
             header_read_timeout: Duration::from_secs(DEFAULT_HEADER_READ_TIMEOUT_SECS),
             body_read_timeout: Duration::from_secs(DEFAULT_BODY_READ_TIMEOUT_SECS),
             unread_response_timeout: Duration::from_secs(DEFAULT_UNREAD_RESPONSE_TIMEOUT_SECS),
+            idle_timeout: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
             max_connections: None,
+            memory_limit: None,
             persist_permits: DEFAULT_PERSIST_PERMITS,
             tarpit_chunk_delay: Duration::from_millis(DEFAULT_TARPIT_CHUNK_DELAY_MS),
             tarpit_max_chunks: DEFAULT_TARPIT_MAX_CHUNKS,
@@ -114,6 +124,11 @@ impl HttpServerConfig {
     /// Attaches the shared BLAKE3 MAC secret authenticating `haldir-sentinel` verdicts.
     pub fn with_sentinel_secret(mut self, sentinel_secret: Option<Vec<u8>>) -> Self {
         self.sentinel_secret = sentinel_secret;
+        self
+    }
+
+    pub fn with_memory_limit(mut self, bytes: Option<u64>) -> Self {
+        self.memory_limit = bytes;
         self
     }
 
@@ -167,6 +182,10 @@ pub(crate) struct HttpState {
     pub(crate) reload_mu: Arc<Mutex<()>>,
     pub(crate) upstream_url: Option<String>,
     pub(crate) upstream_base_path: String,
+    pub(crate) upstream: Upstream,
+    pub(crate) fast_uploads: FastUploads,
+    pub(crate) send_room: SendRoom,
+    pub(crate) begin: crate::begin::Begin,
     pub(crate) body_read_timeout: Duration,
     pub(crate) ban_table: Arc<BanTable>,
     pub(crate) store: Option<SqliteStore>,
@@ -181,7 +200,11 @@ pub(crate) struct HttpState {
     pub(crate) release_desk: Option<ReleaseDesk>,
     pub(crate) metrics_renderer: Option<MetricsRenderer>,
     pub(crate) inline_permits: InlineBulkhead,
+    /// Bodies that are held in memory until they are inspected.
+    pub(crate) inspect_permits: InlineBulkhead,
     pub(crate) tarpit_permits: Arc<Semaphore>,
+    /// For requests to traps, while they wait for their bodies.
+    pub(crate) trap_bodies: Arc<Semaphore>,
     pub(crate) persist_permits: Arc<Semaphore>,
     pub(crate) http_client: reqwest::Client,
     pub(crate) tarpit: Arc<ArcSwap<CognitiveTarpit>>,
@@ -208,37 +231,6 @@ impl HttpState {
     #[inline] pub(crate) fn ingest_secret(&self) -> SnapshotRef<Option<Vec<u8>>> { SnapshotRef { guard: self.config.load(), project: |s| &s.ingest_secret } }
     #[inline] pub(crate) fn peer_secret(&self) -> SnapshotRef<Option<Vec<u8>>> { SnapshotRef { guard: self.config.load(), project: |s| &s.peer_secret } }
     #[inline] pub(crate) fn peer_ml_dsa_verify_keys(&self) -> SnapshotRef<Vec<Vec<u8>>> { SnapshotRef { guard: self.config.load(), project: |s| &s.peer_ml_dsa_verify_keys } }
-}
-
-pub(crate) fn parse_inline_upstream_url(
-    policy: &HaldirConfig,
-) -> Result<Option<(String, String)>, HttpError> {
-    match policy.mode {
-        DeploymentMode::Inline => {
-            let raw = policy.http.upstream_url.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                .ok_or_else(|| HttpError::InvalidConfig(
-                    "http.upstream_url is required when mode = 'inline'".to_owned(),
-                ))?;
-            let parsed = reqwest::Url::parse(raw)
-                .map_err(|err| HttpError::InvalidConfig(format!("invalid http.upstream_url: {err}")))?;
-            if !matches!(parsed.scheme(), "http" | "https") {
-                return Err(HttpError::InvalidConfig(format!("unsupported upstream scheme '{}'", parsed.scheme())));
-            }
-            if parsed.query().is_some()
-                || parsed.fragment().is_some()
-                || !parsed.username().is_empty()
-                || parsed.password().is_some()
-            {
-                return Err(HttpError::InvalidConfig(
-                    "http.upstream_url must not contain query, fragment, or userinfo".to_owned(),
-                ));
-            }
-            let base_url = parsed.to_string().trim_end_matches('/').to_owned();
-            let base_path = parsed.path().trim_end_matches('/').to_owned();
-            Ok(Some((base_url, base_path)))
-        }
-        DeploymentMode::Standalone | DeploymentMode::ForwardAuth => Ok(None),
-    }
 }
 
 pub(crate) struct RequestContext {

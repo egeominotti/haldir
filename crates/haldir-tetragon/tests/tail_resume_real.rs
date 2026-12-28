@@ -272,6 +272,20 @@ async fn unread_events_are_skipped_only_when_a_day_old() {
     assert_eq!(host.run("b", false).await, read(&["hours-old", "b"]));
 }
 
+/// For example on a disk that was not mounted yet when the reader started.
+#[tokio::test]
+async fn a_log_that_appears_late_does_not_bring_back_events_of_days_ago() {
+    let host = Host::new();
+    let first = host.run("new", false);
+    let appear = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        host.write("tmp", &(event("stale", 2 * DAY_SECS) + &event("new", 5)));
+        std::fs::rename(host.path("tmp"), host.path("tetragon.log")).expect("rename");
+    };
+    let (seen, ()) = tokio::join!(first, appear);
+    assert_eq!(seen, read(&["new"]));
+}
+
 #[tokio::test]
 async fn a_crash_and_a_half_written_line_neither_repeat_nor_lose_an_event() {
     let host = Host::new();

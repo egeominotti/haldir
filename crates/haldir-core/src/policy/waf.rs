@@ -123,6 +123,13 @@ impl Default for WafConfig {
 }
 
 impl WafConfig {
+    /// Notice for the operator when `exclude_paths` switches the WAF off for every path.
+    pub fn exclusion_warning(&self) -> Option<String> {
+        let everything = |path: &&String| crate::waf::is_path_excluded("/", std::slice::from_ref(*path));
+        let path = self.exclude_paths.iter().find(everything).filter(|_| self.enabled)?;
+        Some(format!("waf.exclude_paths contains {path:?}, which stands for the whole site: the WAF inspects no request"))
+    }
+
     /// Validates numeric caps and path exclusion entries for `[waf]`.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.inspect_post_body_bytes > MAX_WAF_INSPECT_POST_BODY_BYTES {

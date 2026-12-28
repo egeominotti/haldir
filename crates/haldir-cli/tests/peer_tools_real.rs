@@ -359,3 +359,220 @@ fn a_network_in_ipv4_mapped_form_is_treated_as_the_ipv4_network_it_names() {
     assert!(rules.contains("ip saddr { 127.0.0.1/32, 203.0.113.20/32 } accept"), "{rules}");
     assert!(rules.contains("ip6 saddr { ::1/128 } accept"), "{rules}");
 }
+
+#[cfg(unix)]
+fn haldir(args: &[&str]) -> std::process::Command {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_haldir"));
+    cmd.args(args);
+    cmd
+}
+
+#[cfg(unix)]
+fn owner(path: &Path) -> u32 {
+    use std::os::unix::fs::MetadataExt as _;
+    fs::metadata(path).unwrap_or_else(|err| panic!("{}: {err}", path.display())).uid()
+}
+
+/// `sudo haldir peer apply` left new keys to root, and the daemon, which runs as another user, could
+/// not start any more. Only root can give files away, so this test does nothing for anybody else.
+#[cfg(unix)]
+#[test]
+fn the_service_user_can_read_the_keys_that_root_installs() {
+    use std::os::unix::fs::{PermissionsExt as _, chown};
+    const SERVICE: u32 = 65534;
+    let dir = TempDir::new().expect("tempdir");
+    if owner(dir.path()) != 0 {
+        eprintln!("not root: nothing tested");
+        return;
+    }
+    init_tls(&dir.path().join("pki"), &["node-b"], false).expect("init-tls");
+    let bundle = dir.path().join("bundle.json");
+    pack(&dir.path().join("pki"), "node-b", "127.0.0.1:19092", &bundle).expect("pack");
+    let home = dir.path().join("node");
+    let cfg = node(&home, CONFIG);
+    let data = home.join("data");
+    fs::create_dir(&data).expect("mkdir");
+    chown(&data, Some(SERVICE), Some(SERVICE)).expect("chown");
+    let keys = [data.join("haldir-peer.key"), home.join("peer-pki/node-b.key")];
+    let cfg_arg = cfg.display().to_string();
+    let enrol = format!(
+        "umask 077; exec {} peer apply --bundle {} --config {cfg_arg}",
+        env!("CARGO_BIN_EXE_haldir"),
+        bundle.display()
+    );
+    for round in ["new keys", "keys that an older version left to root"] {
+        let out = std::process::Command::new("sh").args(["-c", &enrol]).output().expect("apply");
+        assert!(out.status.success(), "{round}: {}", String::from_utf8_lossy(&out.stderr));
+        for key in &keys {
+            assert_eq!(owner(key), SERVICE, "{round}: {}", key.display());
+            assert_eq!(fs::metadata(key).expect("key").permissions().mode() & 0o777, 0o600, "{round}");
+        }
+        assert_eq!(owner(&cfg), 0, "the configuration keeps its owner");
+        let pki_mode = fs::metadata(home.join("peer-pki")).expect("pki").permissions().mode() & 0o777;
+        assert_eq!(pki_mode, 0o755, "the service has to get at its key and certificates");
+        for key in &keys {
+            chown(key, Some(0), Some(0)).expect("chown");
+        }
+    }
+    let doctor = haldir(&["doctor", "--config", &cfg_arg]).output().expect("doctor");
+    let text = String::from_utf8_lossy(&doctor.stdout).into_owned();
+    let line = text.lines().find(|line| line.contains("svc_perms")).unwrap_or_else(|| panic!("{text}"));
+    assert!(line.contains("haldir-peer.key") && line.contains("node-b.key"), "{line}");
+    assert!(!doctor.status.success(), "{text}");
+}
+
+/// The new certificate was in place when the next file could not be written: with the old key it is
+/// useless, and the node could not join the mesh after its next restart.
+#[cfg(unix)]
+#[test]
+fn a_write_that_fails_in_the_middle_leaves_an_enrolled_node_as_it_was() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = TempDir::new().expect("tempdir");
+    if owner(dir.path()) == 0 {
+        eprintln!("root may write everywhere: nothing tested");
+        return;
+    }
+    for pki in ["pki-1", "pki-2"] {
+        init_tls(&dir.path().join(pki), &["node-b"], false).expect("init-tls");
+        pack(&dir.path().join(pki), "node-b", "127.0.0.1:19092", &dir.path().join(format!("{pki}.json"))).expect("pack");
+    }
+    let home = dir.path().join("node");
+    let cfg = node(&home, CONFIG);
+    apply(&cfg, &dir.path().join("pki-1.json")).expect("first enrolment");
+    let enrolled = files(&home);
+    let data = home.join("data");
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o555)).expect("chmod");
+    let result = apply(&cfg, &dir.path().join("pki-2.json"));
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).expect("chmod");
+    result.expect_err("the shared key cannot be written");
+    assert_eq!(files(&home), enrolled);
+}
+
+#[test]
+fn a_revoke_keeps_the_comments_of_the_operator() {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("haldir.toml");
+    let text = format!("# 203.0.113.2 is the payment provider, never block it\n{PEERS}# the end\n");
+    fs::write(&path, &text).expect("write");
+    revoke(&path, Some("0a1b2c"), &[], &[]).expect("revoke");
+    let revoked = text.replace(
+        "peer_allowed_cidrs = [\"203.0.113.2/32\"]\n",
+        "peer_allowed_cidrs = [\"203.0.113.2/32\"]\npeer_tls_revoked_serials = [\"A1B2C\"]\n",
+    );
+    assert_eq!(fs::read_to_string(&path).expect("read"), revoked);
+    assert_eq!(files(dir.path()).len(), 1, "no copy is needed when nothing is lost");
+
+    // Once more changes nothing, and other lists change where they are.
+    revoke(&path, Some("0a1b2c"), &[], &[]).expect("revoke");
+    assert_eq!(fs::read_to_string(&path).expect("read"), revoked);
+    revoke(&path, None, &["203.0.113.2/32"], &["https://203.0.113.2"]).expect("revoke");
+    let text = fs::read_to_string(&path).expect("read");
+    assert!(text.starts_with("# 203.0.113.2 is the payment") && text.ends_with("# the end\n"), "{text}");
+    assert_eq!(config(&path).enforce.peer_urls, ["https://203.0.113.20:9092", "https://203.0.113.21:9092"]);
+
+    // A file without the table that is changed gets that table only.
+    fs::write(&path, "# note\n[enforce]\npeer_urls = [\"https://203.0.113.2\", \"https://203.0.113.3\"]\npeer_secret_env = \"S\"\n").expect("write");
+    revoke(&path, None, &[], &["https://203.0.113.2"]).expect("revoke");
+    assert_eq!(
+        fs::read_to_string(&path).expect("read"),
+        "# note\n[enforce]\npeer_urls = [\"https://203.0.113.3\"]\npeer_secret_env = \"S\"\n"
+    );
+}
+
+/// Comments inside a list that is changed, or in a layout that cannot be edited in place, cannot be
+/// kept. The revocation has to succeed all the same, and the old text must not be gone.
+#[test]
+fn a_revoke_that_cannot_keep_a_comment_keeps_a_copy() {
+    let dir = TempDir::new().expect("tempdir");
+    let commented = PEERS.replace("  \"https://203.0.113.20:9092\",", "  \"https://203.0.113.20:9092\", # the second shop");
+    let dotted = "# note\nhttp.peer_listen_addr = \"0.0.0.0:9092\"\nenforce.peer_urls = [\"https://203.0.113.2\"]\nenforce.peer_secret_env = \"S\"\n";
+    for (idx, text) in [commented.as_str(), dotted].into_iter().enumerate() {
+        let home = dir.path().join(idx.to_string());
+        fs::create_dir(&home).expect("mkdir");
+        let path = home.join("haldir.toml");
+        fs::write(&path, text).expect("write");
+        let out = run_peer_revoke(&PeerRevokeOptions {
+            config_path: path.clone(),
+            cert_path: None,
+            serial: Some("0a1b2c".to_owned()),
+            node_id: None,
+            remove_cidrs: Vec::new(),
+            remove_urls: vec!["https://203.0.113.2".to_owned()],
+        })
+        .expect("revoke");
+        let cfg = config(&path);
+        assert_eq!(cfg.http.peer_tls_revoked_serials, ["A1B2C"]);
+        assert!(!cfg.enforce.peer_urls.iter().any(|url| url.contains("203.0.113.2:") || url.ends_with(".2")));
+        let copy = PathBuf::from(out.previous_copy.expect("a copy"));
+        assert_eq!(fs::read_to_string(&copy).expect("copy"), text);
+        assert_eq!(files(&home).len(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |path: &Path| fs::metadata(path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode(&copy), mode(&path), "the configuration may hold secrets");
+        }
+    }
+}
+
+/// `println!` ends the program with an error when nobody reads, although the work is done.
+#[cfg(unix)]
+#[test]
+fn a_reader_that_is_gone_does_not_turn_a_done_revocation_into_an_error() {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("haldir.toml");
+    fs::write(&path, PEERS).expect("write");
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let cfg = path.display().to_string();
+    let args = ["peer", "revoke", "--serial", "0a1b2c", "--remove-url", "https://203.0.113.2", "--config", &cfg];
+    let out = haldir(&args).stdout(writer).output().expect("revoke");
+    assert_eq!(config(&path).http.peer_tls_revoked_serials, ["A1B2C"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reader_that_is_gone_does_not_turn_a_done_init_into_an_error() {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("haldir.toml");
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let (cfg, data) = (path.display().to_string(), dir.path().join("data").display().to_string());
+    let out = haldir(&["init", "--output", &cfg, "--data-dir", &data]).stdout(writer).output().expect("init");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    config(&path);
+}
+
+/// `[enforce]` and the systemd drop-in need a new process. After a mere reload the node goes on
+/// sending to the removed peer, or is not in the mesh.
+#[cfg(unix)]
+#[test]
+fn the_hints_name_the_restart_where_a_reload_is_not_enough() {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("haldir.toml");
+    let cfg = path.display().to_string();
+    for (args, restart) in [
+        (vec!["--serial", "0a1b2c"], false),
+        (vec!["--serial", "0a1b2c", "--remove-url", "https://203.0.113.2"], true),
+    ] {
+        fs::write(&path, PEERS).expect("write");
+        let out = haldir(&["peer", "revoke", "--config", &cfg]).args(&args).output().expect("revoke");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(text.contains(&format!("haldir reload --config {cfg}")), "{text}");
+        assert_eq!(text.contains("systemctl restart haldir"), restart, "{text}");
+    }
+
+    init_tls(&dir.path().join("pki"), &["node-b"], false).expect("init-tls");
+    let bundle = dir.path().join("bundle.json");
+    pack(&dir.path().join("pki"), "node-b", "127.0.0.1:19092", &bundle).expect("pack");
+    let cfg = node(&dir.path().join("node"), CONFIG).display().to_string();
+    let bundle = bundle.display().to_string();
+    let dropin = dir.path().join("30-peer.conf").display().to_string();
+    for extra in [vec![], vec!["--systemd-dropin", dropin.as_str()]] {
+        let out = haldir(&["peer", "apply", "--bundle", &bundle, "--config", &cfg]).args(&extra).output().expect("apply");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(text.contains("systemctl daemon-reload && systemctl restart haldir"), "{text}");
+        assert!(!text.contains("haldir reload"), "{text}");
+    }
+}

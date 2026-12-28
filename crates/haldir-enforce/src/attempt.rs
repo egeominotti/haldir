@@ -12,8 +12,14 @@ use crate::release::Driver;
 use crate::time_left::{at_delivery, ends_ms, is_over};
 use crate::{EnforceError, Enforcer};
 
-/// Who has the commands that the last round had no time for, by row and creation time.
-pub(crate) type LeftOver = HashMap<(i64, u64), Vec<String>>;
+/// What is known of rows that will be claimed again as they are, by row and creation time.
+pub(crate) type LeftOver = HashMap<(i64, u64), Known>;
+
+pub(crate) struct Known {
+    accepted_by: Vec<String>,
+    /// The result of an attempt could not be saved. Otherwise there was no time for one.
+    unsaved: bool,
+}
 
 /// Whether `enforcer` acts on this host, through the ban table or the kernel. Those get a command
 /// before the remote services, which can take their whole timeout to answer.
@@ -48,6 +54,8 @@ pub(crate) struct Attempt {
     pub(crate) row: OutboxRow,
     cmd: EnforcementCommand,
     host_told: bool,
+    /// It was tried before, although the row says nothing of it.
+    pub(crate) unsaved: bool,
     /// The row is gone: its target was unbanned.
     pub(crate) lifted: bool,
     /// Names of the enforcers that have the command, now or from an earlier attempt.
@@ -56,16 +64,23 @@ pub(crate) struct Attempt {
 }
 
 impl Attempt {
-    pub(crate) fn new(row: OutboxRow, left_over: &LeftOver) -> Self {
+    pub(crate) fn new(row: OutboxRow, left_over: &mut LeftOver) -> Self {
         let cmd = EnforcementCommand {
             idempotency_key: row.idempotency_key,
             action: row.action.clone(),
             created_at_ms: row.created_at_ms,
             ttl_secs: row.ttl_secs,
         };
-        let known = left_over.get(&(row.id, row.created_at_ms)).unwrap_or(&row.accepted_by);
-        let accepted_by = known.clone();
-        Self { row, cmd, host_told: false, lifted: false, accepted_by, errors: Vec::new() }
+        let known = left_over.remove(&(row.id, row.created_at_ms));
+        let unsaved = known.as_ref().is_some_and(|known| known.unsaved);
+        let accepted_by = known.map_or_else(|| row.accepted_by.clone(), |known| known.accepted_by);
+        Self { row, cmd, host_told: false, unsaved, lifted: false, accepted_by, errors: Vec::new() }
+    }
+
+    /// Remembers who has the command until the row is claimed again.
+    pub(crate) fn leave(self, unsaved: bool, left_over: &mut LeftOver) {
+        let known = Known { accepted_by: self.accepted_by, unsaved: unsaved || self.unsaved };
+        left_over.insert((self.row.id, self.row.created_at_ms), known);
     }
 
     pub(crate) fn is_over(&self, now_ms: u64) -> bool {
@@ -128,7 +143,10 @@ impl Attempt {
             )
             .increment(1);
             match error {
-                Some(error) => self.errors.push(error),
+                Some(error) => {
+                    driver.refused.notify_one();
+                    self.errors.push(error);
+                }
                 None if !accepted => self.accepted_by.push(name.to_owned()),
                 None => {}
             }

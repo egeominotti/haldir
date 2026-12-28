@@ -6,12 +6,15 @@
 
 mod attempt;
 pub mod ban_table;
+mod clock;
 mod entries;
+mod event_share;
 pub mod firewall;
 mod firewall_nft;
 pub mod pq_sign;
 mod release;
 mod restore;
+mod save;
 mod signing_secrets;
 pub mod sinks;
 mod time_left;
@@ -42,6 +45,8 @@ pub use pq_sign::{
     verify_ml_dsa_65, verify_ml_dsa_65_with_context, verify_peer_ml_dsa_65_header,
 };
 pub use release::{NotLifted, ReleaseDesk};
+pub use restore::KernelSwitch;
+pub use save::{save_trip, save_trip_later};
 pub use signing_secrets::OutboundSecrets;
 pub use sinks::{
     AlertFormat, AlertSinkEnforcer, CloudflareListEnforcer, CrowdSecLapiEnforcer,

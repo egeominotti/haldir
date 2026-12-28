@@ -94,7 +94,89 @@ pub(super) fn op_upsert_session(
     Ok(())
 }
 
-pub(super) fn op_save_vfs_overlay(
+/// Bytes that the stored overlays may take together. The honeypot must not fill the disk that the
+/// bans are written to, however many addresses leave files in it.
+const MAX_OVERLAYS_BYTES: i64 = 128 * 1024 * 1024;
+/// What is kept when there are more, so that not every further save has to look for the oldest.
+const KEPT_OVERLAYS_BYTES: i64 = MAX_OVERLAYS_BYTES / 4 * 3;
+/// Bytes of an overlay as SQL. Unlike `byte_len`, which is stored behind the text, this does not
+/// read the text. The rest stands for the row and its index entry.
+const OVERLAY_SIZE: &str = "(octet_length(deltas_json) + 1024)";
+
+/// Space the stored overlays take. The rows are added up only if it is not known: after a start and
+/// after rows were removed.
+#[derive(Default)]
+pub(super) struct OverlaySpace {
+    used: Option<i64>,
+}
+
+impl OverlaySpace {
+    pub(super) fn save(
+        &mut self,
+        conn: &Connection,
+        session_id: &str,
+        deltas: &[VfsDelta],
+    ) -> Result<(), StorageError> {
+        // Not known any more if one of the steps fails.
+        let known = self.used.take();
+        let replaced = overlay_size(conn, session_id)?;
+        op_save_vfs_overlay(conn, session_id, deltas)?;
+        let used = match known {
+            Some(used) => used
+                .saturating_sub(replaced)
+                .saturating_add(overlay_size(conn, session_id)?),
+            None => used_by_overlays(conn)?,
+        };
+        self.used = Some(used);
+        if used > MAX_OVERLAYS_BYTES {
+            self.used = None;
+            remove_oldest_overlays(conn, session_id)?;
+            self.used = Some(used_by_overlays(conn)?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn forget(&mut self) {
+        self.used = None;
+    }
+}
+
+/// Size of one overlay, `0` if there is none.
+fn overlay_size(conn: &Connection, session_id: &str) -> Result<i64, StorageError> {
+    let sql = format!("SELECT COALESCE(SUM({OVERLAY_SIZE}), 0) FROM vfs_overlays WHERE session_id = ?1");
+    Ok(conn.prepare_cached(&sql)?.query_row([session_id], |row| row.get(0))?)
+}
+
+fn used_by_overlays(conn: &Connection) -> Result<i64, StorageError> {
+    let sql = format!("SELECT COALESCE(SUM({OVERLAY_SIZE}), 0) FROM vfs_overlays");
+    Ok(conn.query_row(&sql, [], |row| row.get(0))?)
+}
+
+/// Removes the overlays that were not saved for the longest time, but not the one of `session_id`.
+/// Its client finds the untouched file system when it comes back.
+fn remove_oldest_overlays(conn: &Connection, session_id: &str) -> Result<(), StorageError> {
+    let sql = format!(
+        "SELECT updated_at_ms, {OVERLAY_SIZE} FROM vfs_overlays ORDER BY updated_at_ms DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    let mut kept = 0i64;
+    while let Some(row) = rows.next()? {
+        kept = kept.saturating_add(row.get(1)?);
+        if kept > KEPT_OVERLAYS_BYTES {
+            let last_removed: i64 = row.get(0)?;
+            drop(rows);
+            conn.execute(
+                "DELETE FROM vfs_overlays WHERE updated_at_ms <= ?1 AND session_id <> ?2",
+                params![last_removed, session_id],
+            )?;
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn op_save_vfs_overlay(
     conn: &Connection,
     session_id: &str,
     deltas: &[VfsDelta],

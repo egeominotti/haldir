@@ -79,6 +79,11 @@ fuzz_target!(|data: &[u8]| {
         assert!(!finding.location.is_empty());
     }
 
+    // The same body as packed data and in another character set.
+    for label in [("content-encoding", "deflate"), ("content-type", "text/plain; charset=utf-7")] {
+        let _ = inspect_request(&cfg, &WafRequestView { method: "POST", headers: &[label], ..view });
+    }
+
     cfg.exclude_paths = exclude_paths;
     if is_path_excluded(path, &cfg.exclude_paths) {
         assert!(inspect_request(&cfg, &view).is_none());

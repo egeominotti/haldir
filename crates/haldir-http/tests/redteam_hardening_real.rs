@@ -1149,7 +1149,7 @@ async fn test_inline_untrusted_headers_upstream_url_validation_and_base_path_esc
     assert_eq!(hdrs.get("x-forwarded-for").and_then(Value::as_str), Some("127.0.0.1"));
     assert_eq!(hdrs.get("x-real-ip").and_then(Value::as_str), Some("127.0.0.1"));
     assert!(!hdrs.contains_key("forwarded"), "Forwarded leaked: {hdrs:?}");
-    assert!(!hdrs.contains_key("x-forwarded-host"), "X-Forwarded-Host leaked: {hdrs:?}");
+    assert_eq!(hdrs.get("x-forwarded-host").and_then(Value::as_str), Some("127.0.0.1"), "X-Forwarded-Host leaked");
     assert!(!hdrs.contains_key("x-forwarded-proto"), "X-Forwarded-Proto leaked: {hdrs:?}");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 

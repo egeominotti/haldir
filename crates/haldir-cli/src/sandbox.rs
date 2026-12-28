@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use haldir_core::{FirewallBackend, HaldirConfig};
 
@@ -10,10 +10,16 @@ use crate::sandbox_landlock::{apply_landlock, prepare_writable_dirs};
 use crate::secrets::{ENV_ML_DSA_PK_FILE, ENV_ML_DSA_SK_FILE, sqlite_data_dir};
 
 static LAST_SANDBOX_ENFORCED: AtomicU8 = AtomicU8::new(0);
+static LAST_SANDBOX_SKIPPED: AtomicBool = AtomicBool::new(false);
 
 /// Returns `1.0` when Linux Landlock confinement is enforced or partially enforced, else `0.0`.
 pub fn last_sandbox_enforced_gauge() -> f64 {
     if LAST_SANDBOX_ENFORCED.load(Ordering::Relaxed) > 0 { 1.0 } else { 0.0 }
+}
+
+/// Returns `1.0` when Landlock is off on purpose because of `enforce.firewall_backend`, else `0.0`.
+pub(crate) fn last_sandbox_skipped_gauge() -> f64 {
+    f64::from(u8::from(LAST_SANDBOX_SKIPPED.load(Ordering::Relaxed)))
 }
 
 const SYSTEM_RO_PATHS: &[&str] = &[
@@ -61,6 +67,8 @@ pub fn build_sandbox_plan(cfg: &HaldirConfig, config_path: Option<&Path>) -> San
             push_path_and_canonical(&mut rw_paths, parent_dir_of(Path::new(pin)));
         }
         push_path_and_canonical(&mut rw_paths, PathBuf::from("/sys/fs/bpf"));
+        // Per-CPU packet counters can only be read by a process that knows the number of CPUs.
+        push_unique(&mut ro_paths, PathBuf::from("/sys/devices/system/cpu/possible"));
     }
 
     if let Some(cfg_path) = config_path {
@@ -107,6 +115,7 @@ pub fn apply_runtime_sandbox(cfg: &HaldirConfig, config_path: Option<&Path>) -> 
         _ => 0,
     };
     LAST_SANDBOX_ENFORCED.store(code, Ordering::Relaxed);
+    LAST_SANDBOX_SKIPPED.store(outcome == SandboxOutcome::SkippedExternalFirewall, Ordering::Relaxed);
     outcome
 }
 

@@ -177,3 +177,35 @@ fn correlator_classifies_response_dlp_as_credential_harvest() {
         (KillChainLayer::ZeroRuleWaf, KillChainStage::CredentialHarvest)
     );
 }
+
+/// One sign alone is a page about the subject, several together are the file itself.
+#[test]
+fn a_leak_needs_all_its_signs_up_to_their_longest_form() {
+    let leaks = |body: &str| inspect_response_leak(format!("{body}\n                ").as_bytes()).is_some();
+    for (body, leak) in [
+        ("x\0PATH=/bin\0y", false),
+        ("x\0PATH=/bin\0USER=www", true),
+        ("define('DB_PASSWORD', 'x');", false),
+        ("DB_PASSWORD and DB_USER and DB_HOST", false),
+        ("define('DB_PASSWORD', 'x'); define('AUTH_KEY', 'y');", true),
+        ("DB_PASSWORD=s3cret", false),
+        ("DB_HOST=db", false),
+        ("DB_HOST=db\nDB_PASSWORD=s3cret", true),
+        ("DB_USER=u\nDB_PASSWORD=s3cret", true),
+        ("DB_USERNAME=u\nDB_PASSWORD=s3cret", true),
+        ("DB_DATABASE=d\nDB_PASSWORD=s3cret", true),
+        ("DATABASE_URL=sqlite\nDB_PASSWORD=s3cret", true),
+        ("DATABASE_URL=postgres://u:s3cret@db/shop", true),
+        ("REDIS_URL=redis://:s3cret@cache", true),
+        ("DATABASE_URL=postgres://db:5432/shop", false),
+        ("DATABASE_URL=postgres://user@db/shop", false),
+        ("DATABASE_URL=postgres://u:abc@db/shop", false),
+        ("uid=1234567890(a) gid=1(b)", true),
+        ("uid=12345678901(a) gid=1(b)", false),
+        ("uid=1(a)", false),
+    ] {
+        assert_eq!(leaks(body), leak, "{body:?}");
+    }
+    let named = |len: usize| format!("uid=1({}) gid=1(b)", "a".repeat(len));
+    assert!(leaks(&named(32)) && !leaks(&named(33)) && !leaks(&named(0)));
+}

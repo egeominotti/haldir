@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use haldir_core::{
     ActorKey, ActorState, CanaryId, CanaryKind, CanaryMatch, ContainmentState, CoreEffect,
-    DeploymentMode, HaldirConfig, Observation, OffenseLedger, VirtualTimestamp, evaluate,
+    DeploymentMode, HaldirConfig, Observation, OffenseLedger, OffenseRecord, VirtualTimestamp, evaluate,
 };
 use ipnet::IpNet;
 use proptest::prelude::*;
@@ -204,5 +204,98 @@ proptest! {
             };
             (alone, tracked) = (next, state);
         }
+    }
+}
+
+#[test]
+fn each_address_has_its_own_history_and_is_counted_once() {
+    let policy = policy();
+    let mut ledger = OffenseLedger::new(16);
+    assert!(ledger.is_empty());
+    let other = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8));
+    for (ip, tracked) in [(IP, 1), (IP, 1), (other, 2)] {
+        ledger.escalate(ip, false, 60, T0, &policy);
+        assert_eq!((ledger.len(), ledger.is_empty()), (tracked, false));
+    }
+    ledger.forget(IpNet::from(IP));
+    assert_eq!((ledger.offense_count(IP, T0, &policy), ledger.offense_count(other, T0, &policy)), (0, 1));
+}
+
+/// The database may hold an older copy of an address than the one already loaded.
+#[test]
+fn restored_records_keep_the_ban_that_ends_last() {
+    let policy = policy();
+    let record = |offense_count, ends_ms| OffenseRecord {
+        network: IpNet::from(IP),
+        offense_count,
+        epoch_until_ms: ends_ms,
+        last_ban_until_ms: ends_ms,
+    };
+    for order in [[record(5, T0 + 9_000), record(2, T0 + 1_000)], [record(2, T0 + 1_000), record(5, T0 + 9_000)]] {
+        let mut ledger = OffenseLedger::new(16);
+        ledger.restore(order);
+        assert_eq!((ledger.len(), ledger.offense_count(IP, T0, &policy)), (1, 5));
+    }
+}
+
+/// An offence ends with its ban, to the millisecond, also when that ban is the longest there is.
+#[test]
+fn a_hit_when_the_ban_ends_is_the_next_offence_and_one_before_is_not() {
+    let policy = policy();
+    let longest = policy.classifier.max_ttl_secs;
+    for (after_ms, offenses) in [(0, 1), (longest * 1_000 - 1, 1), (longest * 1_000, 2)] {
+        let mut ledger = OffenseLedger::new(16);
+        ledger.escalate(IP, false, longest, T0, &policy);
+        let now = VirtualTimestamp(T0 + after_ms);
+        let (next, effects, record) =
+            ledger.evaluate(ActorState::new(session(1)), trip(CanaryKind::Route), now, &policy);
+        assert!(ban_secs(&effects) > 0);
+        assert_eq!((next.offense_count, record.map(|r| r.offense_count)), (offenses, Some(offenses)), "{after_ms}");
+    }
+}
+
+/// A full ledger makes room for an eighth more, from those with the least to lose.
+#[test]
+fn a_full_ledger_forgets_the_lightest_histories_only() {
+    let policy = policy();
+    let ip = |n: u8| IpAddr::V4(Ipv4Addr::new(203, 0, 113, n));
+    // The lightest are neither the first nor the last that came. The ledger has no order of its own,
+    // so one try alone could be luck.
+    let offenses = |n: u8| if (10..14).contains(&n) { 1 } else { 2 + u32::from(n) };
+    for _ in 0..50 {
+        let mut ledger = OffenseLedger::new(32);
+        ledger.restore((0..32).map(|n| OffenseRecord {
+            network: IpNet::from(ip(n)),
+            offense_count: offenses(n),
+            epoch_until_ms: T0 + 1_000,
+            last_ban_until_ms: T0 + 1_000,
+        }));
+        assert_eq!(ledger.len(), 32);
+
+        ledger.escalate(ip(99), false, 60, T0, &policy);
+
+        assert_eq!(ledger.len(), 32 - 4 + 1);
+        for n in 0..32 {
+            let kept = if (10..14).contains(&n) { 0 } else { offenses(n) };
+            assert_eq!(ledger.offense_count(ip(n), T0, &policy), kept, "{n}");
+        }
+    }
+}
+
+/// A tarpit of one session is shorter than the ban of another session of the same address.
+#[test]
+fn a_session_whose_ban_ends_within_the_offence_of_its_address_starts_no_new_one() {
+    let policy = policy();
+    assert!(policy.classifier.tarpit_ttl_secs < policy.classifier.block_ttl_secs);
+    let mut ledger = OffenseLedger::new(16);
+    let mut hit = |state: ActorState, kind: CanaryKind, now_ms: u64| {
+        ledger.evaluate(state, trip(kind), VirtualTimestamp(now_ms), &policy).0
+    };
+    let banned = hit(ActorState::new(session(1)), CanaryKind::Route, T0);
+    let tarpitted = hit(ActorState::new(session(2)), CanaryKind::SemanticNonce, T0 + 1_000);
+    let ends = tarpitted.expires_at_ms;
+    assert!(ends < banned.expires_at_ms);
+    for at in [ends - 1, ends, ends + 1] {
+        assert_eq!(hit(tarpitted.clone(), CanaryKind::SemanticNonce, at).offense_count, 1, "{at}");
     }
 }

@@ -5,14 +5,17 @@ use haldir_core::{
     ipv6_prefix_cidr_for_ip,
 };
 
+use crate::proxy_headers::warn_banned_proxy;
 use crate::state::HttpState;
 
 /// Tarpits a whole IP or IPv6 prefix once `classifier.nat_escalation_sessions` of its sessions are
 /// banned at the same time. Escalated TTLs do not make that threshold easier to reach.
+/// Called after each ban for a request.
 pub(crate) fn maybe_escalate_nat_sessions(
     state: &HttpState, policy: &HaldirConfig, actor_key: &ActorKey,
     canary_id: Option<CanaryId>, cmds: &mut Vec<EnforcementCommand>, now_ms: u64,
 ) {
+    warn_banned_proxy(actor_key.ip(), policy);
     let threshold = policy.classifier.nat_escalation_sessions as usize;
     if !policy.nat_safe_inline_blocking || threshold == 0 || policy.shadow_mode { return; }
     let ActorKey::Session { ip, .. } = actor_key else { return };

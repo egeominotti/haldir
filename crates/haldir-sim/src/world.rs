@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use haldir_core::{
@@ -44,7 +44,7 @@ pub struct SimWorld {
     pub(crate) vfs_sessions: BTreeMap<String, VirtualFs>,
     pub(crate) persisted_actors: BTreeMap<usize, ActorState>,
     pub(crate) persisted_vfs: BTreeMap<String, Vec<VfsDelta>>,
-    pub(crate) delivered_revocations: BTreeSet<[u8; 32]>,
+    pub(crate) standing_bans: crate::world_bans::StandingBans,
     pub(crate) inflight_llm: BTreeMap<u64, ReservationId>,
     pub(crate) next_llm_key: u64,
     pub(crate) permit_epoch: u64,
@@ -127,7 +127,7 @@ impl SimWorld {
             vfs_sessions,
             persisted_actors: BTreeMap::new(),
             persisted_vfs: BTreeMap::new(),
-            delivered_revocations: BTreeSet::new(),
+            standing_bans: Default::default(),
             inflight_llm: BTreeMap::new(),
             next_llm_key: 1,
             permit_epoch: 1,
@@ -250,6 +250,7 @@ impl SimWorld {
         }
         self.report.benign_false_positives = self.oracle.benign_false_positives;
         self.report.allowlist_violations = self.oracle.allowlist_violations;
+        self.report.lost_bans = self.oracle.lost_bans;
         self.report.budget_violations = self.oracle.budget_violations;
         self.report.bulkhead_violations = self.oracle.bulkhead_violations;
         self.report.passive_violations = self.oracle.passive_violations;

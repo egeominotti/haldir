@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use haldir_core::{LogFormat, ObservabilityConfig};
 use haldir_http::MetricsRenderer;
@@ -12,13 +13,41 @@ use tracing_subscriber::{Layer, fmt};
 
 use crate::audit_writer::RotatingAuditWriter;
 use crate::error::CliError;
+use crate::log_queue::LogQueue;
 
 static PROM_HANDLE: OnceLock<Option<PrometheusHandle>> = OnceLock::new();
 
+/// How long the end of the process waits for the last log lines.
+const LAST_LINES: Duration = Duration::from_secs(1);
+
+/// The destinations of the log. Lines are written directly until [`LogOutput::start`].
+#[derive(Clone)]
+pub struct LogOutput(Vec<LogQueue>);
+
+impl LogOutput {
+    /// From here on log lines are written by threads of their own, which inherit the sandbox.
+    pub fn start(&self) -> std::io::Result<()> {
+        self.0.iter().try_for_each(LogQueue::start)?;
+        let output = self.clone();
+        let report = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic| {
+            // The report goes to stderr as well. If that is stuck, it must not keep the process
+            // from ending.
+            if output.finish() { report(panic); }
+        }));
+        Ok(())
+    }
+
+    /// Waits a moment for the lines that are not written yet; `false` if a destination is stuck.
+    pub fn finish(&self) -> bool {
+        // Every destination gets its chance, also behind one that is stuck.
+        let written: Vec<bool> = self.0.iter().map(|queue| queue.flush_within(LAST_LINES)).collect();
+        !written.contains(&false)
+    }
+}
+
 /// Builds the flat SIEM NDJSON layer used for `observability.audit_jsonl_path`.
-pub fn build_audit_json_layer<S>(
-    writer: RotatingAuditWriter,
-) -> impl Layer<S> + Send + Sync + 'static
+fn build_audit_json_layer<S>(writer: LogQueue) -> impl Layer<S> + Send + Sync + 'static
 where
     S: tracing::Subscriber + for<'a> LookupSpan<'a>,
 {
@@ -33,7 +62,7 @@ where
 
 /// Initializes structured flat SIEM JSONL (or pretty) logging and optional rotating
 /// `0600` audit JSONL file output.
-pub fn init_tracing(cfg: &ObservabilityConfig) -> Result<(), CliError> {
+pub fn init_tracing(cfg: &ObservabilityConfig) -> Result<LogOutput, CliError> {
     let filter: Targets = std::env::var("RUST_LOG")
         .ok()
         .and_then(|raw| raw.parse().ok())
@@ -48,10 +77,12 @@ pub fn init_tracing(cfg: &ObservabilityConfig) -> Result<(), CliError> {
         let path = Path::new(path_str);
         let writer = RotatingAuditWriter::open(path, cfg.audit_max_bytes, cfg.audit_max_backups)
             .map_err(|err| CliError::io(path, err))?;
-        Some(writer)
+        Some(LogQueue::new(writer))
     } else {
         None
     };
+    let console = LogQueue::new(std::io::stderr());
+    let output = LogOutput(std::iter::once(console.clone()).chain(file_writer.clone()).collect());
 
     match (cfg.log_format, file_writer) {
         (LogFormat::Json, Some(writer)) => {
@@ -60,7 +91,7 @@ pub fn init_tracing(cfg: &ObservabilityConfig) -> Result<(), CliError> {
                 .flatten_event(true)
                 .with_current_span(false)
                 .with_span_list(false)
-                .with_writer(std::io::stderr);
+                .with_writer(move || console.clone());
             let file_layer = build_audit_json_layer(writer);
             let _ = tracing_subscriber::registry()
                 .with(filter)
@@ -74,14 +105,14 @@ pub fn init_tracing(cfg: &ObservabilityConfig) -> Result<(), CliError> {
                 .flatten_event(true)
                 .with_current_span(false)
                 .with_span_list(false)
-                .with_writer(std::io::stderr);
+                .with_writer(move || console.clone());
             let _ = tracing_subscriber::registry()
                 .with(filter)
                 .with(stderr_layer)
                 .try_init();
         }
         (LogFormat::Pretty, Some(writer)) => {
-            let stderr_layer = fmt::layer().with_writer(std::io::stderr);
+            let stderr_layer = fmt::layer().with_writer(move || console.clone());
             let file_layer = build_audit_json_layer(writer);
             let _ = tracing_subscriber::registry()
                 .with(filter)
@@ -90,7 +121,7 @@ pub fn init_tracing(cfg: &ObservabilityConfig) -> Result<(), CliError> {
                 .try_init();
         }
         (LogFormat::Pretty, None) => {
-            let stderr_layer = fmt::layer().with_writer(std::io::stderr);
+            let stderr_layer = fmt::layer().with_writer(move || console.clone());
             let _ = tracing_subscriber::registry()
                 .with(filter)
                 .with(stderr_layer)
@@ -98,7 +129,7 @@ pub fn init_tracing(cfg: &ObservabilityConfig) -> Result<(), CliError> {
         }
     }
 
-    Ok(())
+    Ok(output)
 }
 
 /// Installs (once per process) the Prometheus recorder and returns a rendering callback
@@ -112,7 +143,11 @@ pub fn build_metrics_renderer(enabled: bool) -> Option<MetricsRenderer> {
         .get_or_init(|| {
             let recorder = PrometheusBuilder::new().build_recorder();
             let handle = recorder.handle();
-            metrics::set_global_recorder(recorder).ok().map(|()| handle)
+            metrics::set_global_recorder(recorder).ok().map(|()| {
+                // The version of the running process, whatever an update has put on disk since.
+                metrics::gauge!("haldir_build_info", "version" => env!("CARGO_PKG_VERSION")).set(1.0);
+                handle
+            })
         })
         .as_ref()
         .map(|existing| {

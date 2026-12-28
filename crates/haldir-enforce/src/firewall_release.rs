@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 
 use haldir_core::{EnforcementCommand, FirewallBackend};
 use ipnet::IpNet;
@@ -69,6 +70,32 @@ impl EntryKeeper for FirewallCommandEnforcer {
         true
     }
 
+    /// The usual configuration of nftables starts with `flush ruleset`, so a reload of the host
+    /// firewall also removes the table of Haldir.
+    fn remake<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<bool, EnforceError>> + Send + 'a>> {
+        Box::pin(self.remake_table())
+    }
+
+    fn leave_alone(&self, shadow_mode: bool) {
+        self.shadow_mode.store(shadow_mode, Ordering::SeqCst);
+    }
+
+    /// Each transaction takes `nft` tens of milliseconds, however small it is.
+    fn at_once(&self) -> usize {
+        if self.backend == FirewallBackend::Nftables && !self.dry_run { 500 } else { 1 }
+    }
+
+    fn make_all<'a>(
+        &'a self,
+        cmds: &'a [EnforcementCommand],
+    ) -> Pin<Box<dyn Future<Output = Result<(), EnforceError>> + Send + 'a>> {
+        Box::pin(self.block_all(cmds))
+    }
+
+    fn targets<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<Vec<IpNet>, EnforceError>> + Send + 'a>> {
+        Box::pin(self.blocked_targets())
+    }
+
     fn keeps(&self, cmd: &EnforcementCommand) -> bool {
         self.target(cmd).is_some()
     }
@@ -85,7 +112,10 @@ impl EntryKeeper for FirewallCommandEnforcer {
             }
             let done = match self.backend {
                 FirewallBackend::None => Ok(()),
-                FirewallBackend::Nftables => self.release_nft(releases).await,
+                FirewallBackend::Nftables => match self.release_nft(releases).await {
+                    Err(_) if self.make_if_gone().await? => self.release_nft(releases).await,
+                    done => done,
+                },
                 FirewallBackend::Pf => match self.run("pfctl", &Self::pf_release_args(releases), None).await {
                     Err(EnforceError::FirewallCommand { reason, .. }) if reason.contains(NO_PF_TABLE) => Ok(()),
                     done => done,

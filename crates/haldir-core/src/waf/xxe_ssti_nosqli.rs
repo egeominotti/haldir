@@ -1,7 +1,9 @@
-use super::template_expr::Expressions;
-use super::xss_shell_lexer::find_ci_subslice;
+use std::ops::Range;
 
-const NOSQL_OPERATORS: &[&[u8]] = &[
+use super::template_expr::Expressions;
+use super::xss_shell_lexer::{eq_ci, find_ci_subslice};
+
+pub(super) const NOSQL_OPERATORS: &[&[u8]] = &[
     b"$ne",
     b"$gt",
     b"$gte",
@@ -73,7 +75,7 @@ pub(super) fn detect_syntactic_xxe(input: &[u8]) -> Option<&'static str> {
     for decl in after_each(input, b"<!entity").map(|tail| until_unquoted(tail, b"<>")) {
         if find_ci_subslice(decl, b"system").is_some()
             || find_ci_subslice(decl, b"public").is_some()
-            || trim_ws(decl).starts_with(b"%")
+            || decl.trim_ascii().starts_with(b"%")
             || XXE_SCHEMES.iter().any(|s| find_ci_subslice(decl, s).is_some())
         {
             return Some("xxe:entity_decl");
@@ -142,7 +144,9 @@ fn names_only_w3c_dtds(external_id: &[u8]) -> bool {
 /// a tight arithmetic probe (`{{7*7}}`, `${7*7}`, `#{7*7}`, `<%= 7*7 %>`) so benign
 /// mustache/template placeholders (`{{user_name}}`, `${order_id}`) never false-positive.
 pub(super) fn detect_syntactic_ssti(input: &[u8]) -> Option<&'static str> {
-    if input.len() < 6 {
+    // Without an opening from `PAIRS` nothing below can match, and looking for gadgets is slow.
+    let is_open = |w: &[u8]| matches!(w, [b'{', b'{' | b'%'] | [b'$' | b'#', b'{'] | [b'<', b'%']);
+    if input.len() < 6 || !input.windows(2).any(is_open) {
         return None;
     }
     const PAIRS: &[(&[u8], &[u8])] = &[
@@ -153,8 +157,13 @@ pub(super) fn detect_syntactic_ssti(input: &[u8]) -> Option<&'static str> {
         (b"<%=", b"%>"),
         (b"<%", b"%>"),
     ];
-    let has_gadget = |e: &[u8]| SSTI_GADGETS.iter().any(|g| find_ci_subslice(e, g).is_some());
-    let mut long = has_gadget(input).then(|| Expressions::new(input));
+    // Expressions overlap, so each gadget is looked up once and not in every expression again.
+    let gadgets = gadgets_in(input);
+    let has_gadget = |from: usize, to: usize| {
+        let inside = gadgets.get(gadgets.partition_point(|g| g.start < from)..).unwrap_or(&[]);
+        inside.iter().take_while(|g| g.start < to).any(|g| g.end <= to)
+    };
+    let mut long = (!gadgets.is_empty()).then(|| Expressions::new(input));
     for &(open, close) in PAIRS {
         let mut i = 0usize;
         while i + open.len() < input.len() {
@@ -164,21 +173,21 @@ pub(super) fn detect_syntactic_ssti(input: &[u8]) -> Option<&'static str> {
             let start = i + rel_open + open.len();
             let rest = input.get(start..).unwrap_or(&[]);
             let found_close = find_subslice(rest, close);
-            let expr = trim_ws(rest.get(..found_close.unwrap_or(rest.len())).unwrap_or(&[]));
-            if long.is_some() && has_gadget(expr) {
+            let expr = rest.get(..found_close.unwrap_or(rest.len())).unwrap_or(&[]).trim_ascii();
+            if has_gadget(start, found_close.map_or(input.len(), |len| start + len)) {
                 return Some("ssti:template_gadget");
             }
             // Without a close here there is none for a later opening either.
             let Some(rel_close) = found_close else { break };
             // ERB and JSP end at the first `%>`, even in a string.
             if close != b"%>" && let Some(long) = &mut long
-                && long.any_past(rest, (open, close), rel_close, has_gadget)
+                && long.any_past(rest, (open, close), rel_close, |e| has_gadget(start + e.start, start + e.end))
             {
                 return Some("ssti:template_gadget");
             }
             // The first opening can be plain text or part of a comment: `{# {{ #}{{7*7}}`.
             let last_open = expr.windows(open.len()).rposition(|w| w == open);
-            let inner = last_open.map_or(expr, |p| trim_ws(expr.get(p + open.len()..).unwrap_or(&[])));
+            let inner = last_open.map_or(expr, |p| expr.get(p + open.len()..).unwrap_or(&[]).trim_ascii());
             if is_tight_template_arith_probe(inner) {
                 return Some("ssti:arith_probe");
             }
@@ -189,6 +198,15 @@ pub(super) fn detect_syntactic_ssti(input: &[u8]) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// The place of each gadget in `input`, in the order of their first bytes.
+fn gadgets_in(input: &[u8]) -> Vec<Range<usize>> {
+    let place = |at: usize, gadget: &[u8]| {
+        let place = at..at + gadget.len();
+        input.get(place.clone()).is_some_and(|text| eq_ci(text, gadget)).then_some(place)
+    };
+    (0..input.len()).flat_map(|at| SSTI_GADGETS.iter().filter_map(move |g| place(at, g))).collect()
 }
 
 /// Checks whether a JSON object key is a MongoDB/NoSQL query/execution operator.
@@ -213,7 +231,7 @@ pub(super) fn detect_nosqli_param_key(decoded_key: &[u8]) -> Option<&'static str
         if b == b'[' {
             open = Some(i + 1);
         } else if b == b']' && let Some(start) = open.take() {
-            let inner = trim_ws(decoded_key.get(start..i).unwrap_or(&[]));
+            let inner = decoded_key.get(start..i).unwrap_or(&[]).trim_ascii();
             // As a JSON key `$type` is ordinary (.NET, AT Protocol), so only parameters count.
             if NOSQL_OPERATORS.contains(&inner) || inner == b"$type" {
                 return Some("nosqli:bracket_operator");
@@ -226,32 +244,6 @@ pub(super) fn detect_nosqli_param_key(decoded_key: &[u8]) -> Option<&'static str
     None
 }
 
-/// Detects inline JSON-encoded NoSQL operator payloads inside string/query values
-/// (e.g. `{"$ne": null}`, `{"$regex": ".*"}`, `{"$where": "sleep(5000)"}`).
-pub(super) fn detect_syntactic_nosqli_value(input: &[u8]) -> Option<&'static str> {
-    if input.len() < 7 || !input.contains(&b'$') || !input.contains(&b'{') {
-        return None;
-    }
-    for &op in NOSQL_OPERATORS {
-        let mut search_from = 0usize;
-        while let Some(rel) = find_subslice(input.get(search_from..).unwrap_or(&[]), op) {
-            let pos = search_from + rel;
-            let before = input.get(..pos).unwrap_or(&[]);
-            let after = input.get(pos + op.len()..).unwrap_or(&[]).trim_ascii_start();
-            let quoted_key = before.last().is_some_and(|&c| c == b'"' || c == b'\'')
-                && after.first().is_some_and(|&c| c == b'"' || c == b'\'')
-                && after.get(1..).unwrap_or(&[]).trim_ascii_start().starts_with(b":");
-            let unquoted_key = before.last().is_some_and(|&c| c == b'{' || c == b',' || c.is_ascii_whitespace())
-                && after.starts_with(b":");
-            if quoted_key || unquoted_key {
-                return Some("nosqli:json_operator");
-            }
-            search_from = pos + op.len();
-        }
-    }
-    None
-}
-
 fn is_tight_template_arith_probe(expr: &[u8]) -> bool {
     if expr.len() < 3 || expr.len() > 24 {
         return false;
@@ -259,8 +251,8 @@ fn is_tight_template_arith_probe(expr: &[u8]) -> bool {
     let Some(op_idx) = expr.iter().position(|&b| b == b'*') else {
         return false;
     };
-    let lhs = trim_ws(expr.get(..op_idx).unwrap_or(&[]));
-    let rhs = trim_ws(expr.get(op_idx + 1..).unwrap_or(&[]));
+    let lhs = expr.get(..op_idx).unwrap_or(&[]).trim_ascii();
+    let rhs = expr.get(op_idx + 1..).unwrap_or(&[]).trim_ascii();
     is_small_num_or_quoted_num(lhs) && is_small_num_or_quoted_num(rhs)
 }
 
@@ -277,16 +269,6 @@ fn is_small_num_or_quoted_num(s: &[u8]) -> bool {
         s
     };
     !inner.is_empty() && inner.iter().all(u8::is_ascii_digit)
-}
-
-fn trim_ws(mut s: &[u8]) -> &[u8] {
-    while s.first().is_some_and(u8::is_ascii_whitespace) {
-        s = s.get(1..).unwrap_or(&[]);
-    }
-    while s.last().is_some_and(u8::is_ascii_whitespace) {
-        s = s.get(..s.len() - 1).unwrap_or(&[]);
-    }
-    s
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {

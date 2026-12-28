@@ -60,9 +60,9 @@ sudo sh install.sh --systemd --auto --peer-bundle ./node-eu.bundle.json
 | --- | --- | --- |
 | `/usr/local/bin/haldir` | `0755` `root:root` | Active binary (previous version kept at `haldir.prev`) |
 | `/etc/haldir/haldir.toml` | `0640` `root:haldir` | Active config (preserved on upgrades) |
-| `/var/lib/haldir/` | `0750` `haldir:haldir` | SQLite WAL DB, audit log, and `0600` private keys (`haldir-node.key`, `haldir-mldsa65.sk`, `ssh_host_ed25519_key`) |
+| `/var/lib/haldir/` | `0700` `haldir:haldir` | SQLite WAL DB, audit log, and `0600` private keys (`haldir-node.key`, `haldir-mldsa65.sk`, `ssh_host_ed25519_key`) |
 | `/etc/haldir/proxies/*.conf` | `0644` `root:haldir` | Hardened reverse-proxy snippet(s) matching installed proxy |
-| `/etc/systemd/system/haldir.service` | `0644` `root:root` | Hardened unit (`1.1 OK`, `RemoveIPC=true`, `ExecReload=/bin/kill -HUP $MAINPID`) |
+| `/etc/systemd/system/haldir.service` | `0644` `root:root` | Hardened unit (`1.1 OK`, `RemoveIPC=true`, `ExecReload=/bin/kill -HUP $MAINPID`). Each `--systemd` run replaces it and keeps a changed one as `haldir.service.prev`: put your own settings into `systemctl edit haldir`, which stays |
 
 <span id="profiles" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
@@ -76,7 +76,7 @@ Select a decoy pack with `--profile` to match `http.maze_template` and seeded SQ
 
 | `--profile` | `http.maze_template` | Seeded Canaries / Behavior |
 | --- | --- | --- |
-| `auto` | *(resolved)* | Detects WordPress (`wp-config.php`), Kubernetes (`kubelet`/`/etc/kubernetes`), or Laravel/Node/Next.js/Python/Java/Ruby/Go/.NET (`api`), else `default`; with `--auto` enables production `forward_auth`, `[waf] mode = "tarpit"`, `response_dlp_enabled = true`, `nat_safe_inline_blocking = true`, and IPv6 `/64` escalation |
+| `auto` | *(resolved)* | Detects WordPress (`wp-config.php`), Kubernetes (`kubelet`/`/etc/kubernetes`), or Laravel/Node/Next.js/Python/Java/Ruby/Go/.NET (`api`), else `default`; with `--auto` enables production `forward_auth` (with Apache `inline`, for an app on `127.0.0.1:3000`; `standalone` without a proxy), `[waf] mode = "tarpit"`, `response_dlp_enabled = true`, `nat_safe_inline_blocking = true`, and IPv6 `/64` escalation |
 | `default` | `enterprise` | Stateless route (`/_internal/canary/...`), AWS keypair, bearer token |
 | `wordpress` | `wordpress` | Nine routes (`/.env`, `/.git/config`, `/wp-config.php.bak`, `/wp-config.php~`, `/wp-admin/backup.sql`, `/wp-content/debug.log`, `/wp-json/wp/v2/users/export`, `/adminer.php`, `/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php`), AWS keypair, SSH pubkey (`11` canaries total); turns on `http.exploit_traps` & `http.wp_users_decoy`. `/xmlrpc.php` is strictly opt-in — add it only when XML-RPC, `X-Pingback`, and `EditURI` are disabled and Jetpack is unused |
 | `api` | `openapi` | `/api/v1/internal/export`, `/graphql/introspect`, `/swagger/internal.json`, `/debug/pprof/heap`, bearer, API key, AWS keypair; turns on `http.exploit_traps` |
@@ -128,6 +128,9 @@ chown -R 65532:65532 ./haldir-data
 Bind container listeners to `0.0.0.0` and point paths to `/var/lib/haldir/...` (`docker-compose.yml` keeps host `:9090`/`:9091` loopback-only):
 
 ```toml title="haldir.toml (container overrides)"
+# Keep this line above the first [section]. The last entry is the subnet that docker-compose.yml pins.
+trusted_proxies = ["127.0.0.1/8", "::1/128", "10.90.91.0/24"]
+
 [http]
 listen_addr = "0.0.0.0:8080"
 admin_listen_addr = "0.0.0.0:9090"
@@ -147,3 +150,12 @@ audit_jsonl_path = "/var/lib/haldir/audit.jsonl"   # read-only rootfs; auto-rota
 ```bash title="2. Build and start hardened container"
 docker compose up -d --build
 ```
+
+<Aside type="caution" title="Haldir in a container must trust the proxy in front of it">
+A reverse proxy on the host reaches the container from the gateway of the Docker network (`10.90.91.1`), not from loopback. If `trusted_proxies` does not contain that address, Haldir ignores the proxy's headers: attacks in the URL are not seen, all visitors count as one address, and a ban for one of them hits everyone. Haldir then logs `a check came from a proxy that is not in trusted_proxies` once a minute.
+
+- If `10.90.91.0/24` is already used in your network, choose another range in `docker-compose.yml` and in `haldir.toml`.
+- A Compose network from before the subnet was pinned keeps its old range until you run `docker compose down` once.
+- Do not publish port `8080` on IPv6, and with rootless Docker or Docker Desktop publish it on `127.0.0.1` only. Visitors who come in that way look like the trusted gateway and could get other visitors banned by sending their address in `X-Forwarded-For`.
+- On Kubernetes, trust the addresses of the ingress controller's pods. See the header of the [Kubernetes config](./proxies/#snippets).
+</Aside>

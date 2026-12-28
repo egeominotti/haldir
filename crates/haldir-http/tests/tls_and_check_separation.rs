@@ -13,7 +13,7 @@ use haldir_http::{HaldirHttpServer, HttpDeps, HttpError, HttpServerConfig};
 use ipnet::IpNet;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, NamedGroup, ProtocolVersion, RootCertStore};
+use rustls::{ClientConfig, HandshakeKind, NamedGroup, ProtocolVersion, RootCertStore};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -491,5 +491,68 @@ async fn test_check_listen_addr_strictly_isolates_data_plane_and_control_plane()
     }
 
     let _ = shutdown_tx.send(true);
+    serve_task.await.expect("join").expect("serve");
+}
+
+/// Each worker of nginx keeps connections for later. They cost little, and no visitor can open one, so the memory limit
+/// of the service does not lower their number.
+#[tokio::test]
+async fn a_small_memory_limit_leaves_the_front_proxy_its_connections() {
+    let mut policy = base_policy(DeploymentMode::ForwardAuth);
+    policy.http.check_listen_addr = Some("127.0.0.1:0".to_owned());
+    (policy.http.inline_proxy_permits, policy.http.tarpit_permits) = (1024, 1);
+    let cfg = HttpServerConfig::new(policy).with_memory_limit(Some(64 << 20));
+    let server = HaldirHttpServer::bind(cfg, test_deps(None)).expect("bind");
+    let check_addr = server.check_addr().expect("check address");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let serve_task = tokio::spawn(server.serve(shutdown_rx));
+
+    let mut kept = Vec::new();
+    for n in 0..150 {
+        let ask = async {
+            let mut conn = TcpStream::connect(check_addr).await?;
+            conn.write_all(b"GET /_haldir/check HTTP/1.1\r\nHost: shop.example\r\nX-Forwarded-For: 203.0.113.5\r\nX-Forwarded-Uri: /\r\n\r\n").await?;
+            let mut head = [0u8; 12];
+            conn.read_exact(&mut head).await?;
+            assert_eq!(&head, b"HTTP/1.1 200");
+            Ok::<_, std::io::Error>(conn)
+        };
+        kept.push(tokio::time::timeout(Duration::from_secs(1), ask).await.unwrap_or_else(|_| panic!("no answer on connection {n}")).expect("answer"));
+    }
+    drop(kept);
+    shutdown_tx.send(true).expect("stop");
+    serve_task.await.expect("join").expect("serve");
+}
+
+/// The server remembered 256 sessions, two for each connection. With more visitors than 128, whoever came back needed a
+/// whole handshake again, with the signature that costs most.
+#[tokio::test]
+async fn every_visitor_who_comes_back_resumes_its_tls_session() {
+    let dir = TempDir::new().expect("tempdir");
+    let (cert_path, key_path, cert_pem) = generate_self_signed_cert(dir.path(), "resume");
+    let (upstream_addr, upstream_tx) = spawn_upstream(Router::new().route("/", get(|| async { "ok" }))).await;
+    let mut policy = base_policy(DeploymentMode::Inline);
+    policy.http.upstream_url = Some(format!("http://{upstream_addr}"));
+    (policy.http.tls_cert_path, policy.http.tls_key_path) = (Some(cert_path), Some(key_path));
+    let server = HaldirHttpServer::bind(HttpServerConfig::new(policy), test_deps(None)).expect("bind TLS server");
+    let site = server.local_addr();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let serve_task = tokio::spawn(server.serve(shutdown_rx));
+
+    let visitors: Vec<_> = (0..200).map(|_| build_tls_connector(&cert_pem)).collect();
+    for expected in [HandshakeKind::Full, HandshakeKind::Resumed] {
+        let mut others = 0;
+        for visitor in &visitors {
+            let tcp = TcpStream::connect(site).await.expect("connect");
+            let mut tls = visitor.connect(ServerName::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST).into()), tcp).await.expect("handshake");
+            others += usize::from(tls.get_ref().1.handshake_kind() != Some(expected));
+            tls.write_all(b"GET / HTTP/1.1\r\nHost: shop\r\nConnection: close\r\n\r\n").await.expect("ask");
+            let mut answer = String::new();
+            tls.read_to_string(&mut answer).await.expect("answer");
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        }
+        assert_eq!(others, 0, "not {expected:?}");
+    }
+    let _ = (shutdown_tx.send(true), upstream_tx.send(true));
     serve_task.await.expect("join").expect("serve");
 }

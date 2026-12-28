@@ -3,38 +3,39 @@
 # subrequest response, NEVER client-spoofable request headers) with
 # proxy_intercept_errors off so legitimate upstream 403 responses pass straight through.
 # (ngx_http_auth_request_module accepts only 2xx/401/403 and converts 418 to HTTP 500.)
+#
+# Haldir must trust the ingress controller. Add its pod addresses (its node addresses if it uses
+# hostNetwork) above the first [section] of haldir.toml, for example:
+#   trusted_proxies = ["127.0.0.1/8", "::1/128", "10.244.0.0/16"]
+# Without that, Haldir ignores the headers set below: attacks in the URL pass, all visitors count as
+# one address, and a ban for one of them hits everyone. Whoever is in this range can name any visitor
+# address, so let only the ingress controller reach ports 9091 and 8080 (NetworkPolicy).
+#
+# The controller must see the address of each visitor. By default Kubernetes replaces it with one of the
+# cluster, and the first ban hits everyone. Set this in the Service of the controller:
+#   externalTrafficPolicy: Local
+# If a load balancer in front hides the address, the controller needs `use-proxy-protocol` or
+# `use-forwarded-headers`. Haldir warns in its log when it bans an address of trusted_proxies.
+#
+# The controller refuses this file unless its ConfigMap (`ingress-nginx-controller`) allows snippets:
+#   allow-snippet-annotations: "true"
+#   annotations-risk-level: "Critical"
+# Whoever may create an Ingress can then change the configuration of the controller for the whole cluster.
+# Haldir in front of the app with mode = "inline" needs neither.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: protected-app
   namespace: production
   annotations:
-    nginx.ingress.kubernetes.io/auth-url: "http://haldir-check.haldir.svc.cluster.local:9091/_haldir/check"
-    nginx.ingress.kubernetes.io/auth-method: "GET"
-    nginx.ingress.kubernetes.io/auth-response-headers: "Link,X-Request-Id"
-    nginx.ingress.kubernetes.io/auth-snippet: |
-      proxy_set_header Connection "";
-      proxy_set_header X-Forwarded-Uri $request_uri;
-      proxy_set_header X-Original-URI $request_uri;
-      proxy_set_header X-Forwarded-Method $request_method;
-      proxy_set_header X-Original-Method $request_method;
-      proxy_set_header X-Forwarded-Host $host;
-      proxy_set_header X-Haldir-Client-IP $remote_addr;
-      proxy_set_header X-Real-IP $remote_addr;
-      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-      # Strip client-supplied X-JA4 unless overwritten by a trusted proxy JA4 module.
-      proxy_set_header X-JA4 "";
-      proxy_set_header X-Haldir-Decision "";
-      proxy_set_header X-Haldir-Action "";
-      # Upper bound on what a stopped or stuck Haldir can add to a request.
-      proxy_connect_timeout 50ms;
-      proxy_send_timeout 250ms;
-      proxy_read_timeout 250ms;
-      # Fail open: without these two lines a refused, closed or late check is a 500 for every
-      # visitor. Haldir never answers 5xx on purpose; its 403 (block and tarpit) still denies.
-      proxy_intercept_errors on;
-      error_page 500 502 503 504 = @haldir_no_answer;
+    # Haldir is asked by the snippets, not by `auth-url`. Into a check of its own the controller writes
+    # `proxy_intercept_errors off` (since 1.13.9, 1.14.3 and 1.15.0), and each visitor would get a 500 while
+    # Haldir does not answer. Not to be combined with `auth-url` or the `global-auth-url` of the controller.
+    #
+    # Not in a snippet: nginx refuses a second `proxy_buffering`, and with it all changes in the cluster.
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
     nginx.ingress.kubernetes.io/configuration-snippet: |
+      auth_request /_haldir/check;
       auth_request_set $haldir_action $upstream_http_x_haldir_action;
       auth_request_set $haldir_link $upstream_http_link;
       auth_request_set $haldir_req_id $upstream_http_x_request_id;
@@ -44,10 +45,39 @@ metadata:
       proxy_set_header X-Haldir-Client-IP "";
       proxy_set_header X-Haldir-Decision "";
       proxy_set_header X-Haldir-Action "";
-      proxy_buffering off;
       proxy_intercept_errors off;
       error_page 403 = @haldir_denied;
     nginx.ingress.kubernetes.io/server-snippet: |
+      location = /_haldir/check {
+        internal;
+        # With variables, the controller also starts while these Services do not exist.
+        set $haldir_check "http://haldir-check.haldir.svc.cluster.local:9091/_haldir/check";
+        proxy_pass $haldir_check;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header X-Original-URI $request_uri;
+        proxy_set_header X-Forwarded-Uri $request_uri;
+        proxy_set_header X-Forwarded-Method $request_method;
+        proxy_set_header X-Original-Method $request_method;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Haldir-Client-IP $remote_addr;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        # Strip client-supplied X-JA4 unless overwritten by a trusted proxy JA4 module.
+        proxy_set_header X-JA4 "";
+        proxy_set_header X-Haldir-Decision "";
+        proxy_set_header X-Haldir-Action "";
+        # Upper bound on what a stopped or stuck Haldir can add to a request.
+        proxy_connect_timeout 50ms;
+        proxy_send_timeout 250ms;
+        proxy_read_timeout 250ms;
+        # Fail open: without these two lines a refused, closed or late check is a 500 for every
+        # visitor. Haldir never answers 5xx on purpose; its 403 (block and tarpit) still denies.
+        proxy_intercept_errors on;
+        error_page 500 502 503 504 = @haldir_no_answer;
+      }
       location @haldir_no_answer {
         return 204;
       }
@@ -55,6 +85,8 @@ metadata:
         if ($haldir_action != "tarpit") {
           return 403 "Forbidden\n";
         }
+        set $haldir_tarpit "http://haldir-tarpit.haldir.svc.cluster.local:8080";
+        proxy_pass $haldir_tarpit;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $host;
@@ -65,7 +97,6 @@ metadata:
         proxy_set_header X-Haldir-Decision "";
         proxy_set_header X-Haldir-Action "";
         proxy_buffering off;
-        proxy_pass http://haldir-tarpit.haldir.svc.cluster.local:8080;
       }
 spec:
   ingressClassName: nginx

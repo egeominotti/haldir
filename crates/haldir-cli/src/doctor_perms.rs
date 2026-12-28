@@ -197,6 +197,9 @@ fn check_service_user_readability(
     ] {
         if let Some(p) = opt { check_path(lbl, Path::new(p), &mut errors); }
     }
+    if !cfg.enforce.peer_urls.is_empty() || cfg.http.peer_listen_addr.is_some() {
+        check_path("peer_secret", &db_path.with_file_name("haldir-peer.key"), &mut errors);
+    }
     for pk in &cfg.http.peer_ml_dsa_verify_keys {
         check_path("peer_ml_dsa_verify_key", Path::new(pk), &mut errors);
     }

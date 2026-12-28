@@ -155,6 +155,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stealth_paths_and_headers_are_written_as_the_scanner_reads_them_back() {
+        assert_eq!(format_stealth_bait_path(" /cdn/meta// ", "tok"), "/cdn/meta/tok");
+        for no_path in ["", "/", "cdn/meta"] {
+            assert_eq!(format_stealth_bait_path(no_path, "tok"), "/assets/v2/manifest/tok");
+        }
+        assert_eq!(format_stealth_link_header("/cdn/tok"), "</cdn/tok>; rel=\"describedby\"");
+        assert_eq!([0, 59_999, 60_000, 180_000].map(polymorphic_time_bucket), [0, 0, 1, 3]);
+        for unusable in ["/", "cdn/meta"] {
+            let prefix = derive_stealth_bait_prefix(&[1; 32], Some(unusable));
+            assert!(STEALTH_BAIT_PREFIXES.contains(&prefix.as_str()), "{unusable}: {prefix}");
+        }
+    }
+
+    /// Nodes that all looked alike could be told by it.
+    #[test]
+    fn nodes_differ_in_every_wording_and_always_carry_the_bait() {
+        use std::collections::BTreeSet;
+        let nodes: Vec<[u8; 32]> = (0..=255).map(|n| [n; 32]).collect();
+        let prefixes: BTreeSet<String> = nodes.iter().map(|s| derive_stealth_bait_prefix(s, None)).collect();
+        assert_eq!(prefixes, STEALTH_BAIT_PREFIXES.iter().map(|p| (*p).to_owned()).collect());
+        let labels: BTreeSet<&str> = nodes.iter().map(stealth_anchor_label).collect();
+        assert_eq!(labels, BTreeSet::from(["manifest", "metadata", "schema", "spec"]));
+        let names: BTreeSet<_> = nodes.iter().map(stealth_json_ld_metadata).collect();
+        let types: BTreeSet<&str> = names.iter().map(|name| name.0).collect();
+        assert_eq!((names.len(), types), (4, BTreeSet::from(["Dataset", "SoftwareApplication", "WebAPI", "WebPage"])));
+
+        let comments: Vec<String> = nodes.iter().map(|s| format_stealth_html_comment(s, "TOK", "/cdn/TOK2")).collect();
+        for comment in &comments {
+            assert!(comment.starts_with("<!-- ") && comment.ends_with(" -->"), "{comment}");
+            assert!(comment.contains(":TOK ") && comment.contains(":/cdn/TOK2 "), "{comment}");
+        }
+        assert_eq!(comments.iter().collect::<BTreeSet<_>>().len(), 4);
+        for name in &names {
+            let nodes_with_it = nodes.iter().filter(|s| stealth_json_ld_metadata(s) == *name).count();
+            assert!(nodes_with_it >= nodes.len() / 8, "{name:?} is too rare: {nodes_with_it}");
+        }
+    }
+
+    #[test]
     fn stealth_helpers_are_deterministic_and_polymorphic() {
         let s1 = [0x11u8; 32];
         let s2 = [0x22u8; 32];

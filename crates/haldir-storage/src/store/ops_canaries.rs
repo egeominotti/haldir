@@ -1,12 +1,8 @@
-use haldir_core::{CanaryId, CanaryKind, MAX_OFFENSE_DECAY_SECS, RegisteredCanary};
-use rusqlite::{Connection, Row, TransactionBehavior, params};
+use haldir_core::{CanaryId, CanaryKind, RegisteredCanary};
+use rusqlite::{Connection, Row, params};
 
-use super::codec::{
-    canary_kind_str, i64_to_u64, read_canary_kind, read_fixed_blob, u64_to_i64, unix_now_ms_i64,
-};
-use super::ops_releases::op_prune_releases;
-use super::ops_unban::op_prune_unbans;
-use super::{PruneStats, StorageError, StoreCounts};
+use super::codec::{canary_kind_str, i64_to_u64, read_canary_kind, read_fixed_blob, u64_to_i64};
+use super::{StorageError, StoreCounts};
 
 pub(super) fn op_save_canary(
     conn: &Connection,
@@ -115,89 +111,6 @@ pub(super) fn op_revoke_canary(conn: &Connection, id: CanaryId) -> Result<bool, 
         conn.prepare_cached("UPDATE canaries SET revoked = 1 WHERE id = ?1 AND revoked = 0")?;
     let changed = stmt.execute([&id.0[..]])?;
     Ok(changed > 0)
-}
-
-pub(super) fn op_prune_expired(
-    conn: &mut Connection,
-    cutoff_ms: u64,
-) -> Result<PruneStats, StorageError> {
-    let cutoff = u64_to_i64("prune_expired.cutoff_ms", cutoff_ms)?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-    let vfs_overlays_deleted = {
-        let mut stmt = tx.prepare_cached(
-            "DELETE FROM vfs_overlays
-             WHERE session_id IN (SELECT session_id FROM sessions WHERE expires_at_ms <= ?1)",
-        )?;
-        stmt.execute([cutoff])? as u64
-    };
-
-    let sessions_deleted = {
-        let mut stmt = tx.prepare_cached("DELETE FROM sessions WHERE expires_at_ms <= ?1")?;
-        stmt.execute([cutoff])? as u64
-    };
-
-    let actors_deleted = {
-        let mut stmt = tx.prepare_cached(
-            "DELETE FROM actors
-             WHERE updated_at_ms <= ?1
-               AND (expires_at_ms = 0 OR expires_at_ms <= ?1)
-               AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.actor_key = actors.actor_key)",
-        )?;
-        stmt.execute([cutoff])? as u64
-    };
-
-    // A ban is restored at boot and lifted by `unban` from its row here, so the row stays for as
-    // long as the ban lasts: `ttl_secs = 0` means without end, except for audit-only commands. An
-    // unreadable row can do neither and goes by age.
-    let outbox_deleted = {
-        let mut stmt = tx.prepare_cached(
-            "DELETE FROM enforcement_outbox
-             WHERE status IN ('delivered', 'dead_letter') AND created_at_ms <= ?1
-               AND CASE
-                   WHEN NOT json_valid(action_json) THEN 1
-                   WHEN ttl_secs > 0 THEN created_at_ms + ttl_secs * 1000 <= ?2
-                   ELSE json_extract(action_json, '$.type') = 'audit_only'
-               END",
-        )?;
-        stmt.execute([cutoff, unix_now_ms_i64()])? as u64
-    };
-
-    let audit_events_deleted = {
-        let mut stmt = tx.prepare_cached("DELETE FROM audit_events WHERE timestamp_ms <= ?1")?;
-        stmt.execute([cutoff])? as u64
-    };
-
-    let canary_trips_deleted = {
-        let mut stmt = tx.prepare_cached(
-            "DELETE FROM canary_trips
-             WHERE timestamp_ms <= ?1
-               AND NOT EXISTS (
-                   SELECT 1 FROM enforcement_outbox o
-                   WHERE o.trip_id = canary_trips.id AND o.status = 'pending'
-               )",
-        )?;
-        stmt.execute([cutoff])? as u64
-    };
-
-    op_prune_unbans(&tx, cutoff, unix_now_ms_i64())?;
-    op_prune_releases(&tx, cutoff)?;
-
-    // `classifier.offense_decay_secs` may be longer than the retention. Keep each
-    // history, one small row per address, for the longest decay a config may ask for.
-    let offense_cutoff = cutoff.min(unix_now_ms_i64().saturating_sub(MAX_OFFENSE_DECAY_SECS as i64 * 1_000));
-    tx.prepare_cached("DELETE FROM offense_history WHERE last_ban_until_ms <= ?1")?
-        .execute([offense_cutoff])?;
-
-    tx.commit()?;
-    Ok(PruneStats {
-        outbox_deleted,
-        audit_events_deleted,
-        sessions_deleted,
-        actors_deleted,
-        vfs_overlays_deleted,
-        canary_trips_deleted,
-    })
 }
 
 pub(super) fn op_count_rows(conn: &Connection) -> Result<StoreCounts, StorageError> {

@@ -21,7 +21,7 @@ use crate::ingest::handle_ingest_canary_trip;
 use crate::peer_sync::handle_ingest_peer_sync;
 use crate::persist::now_unix_ms;
 use crate::state::{HttpState, PeerInfo};
-use crate::unban::lift_bans;
+use crate::unban::{lift_bans, remaining_bans};
 use crate::waf_bridge::handle_waf_alert;
 
 const MAX_ADMIN_BODY_BYTES: usize = 16 * 1024;
@@ -174,7 +174,7 @@ pub(crate) async fn handle_admin_unban(
             return (StatusCode::INTERNAL_SERVER_ERROR, "failed to persist unban").into_response();
         }
     };
-    let remaining = state.ban_table.remaining_bans(target, now_unix_ms());
+    let remaining = remaining_bans(&state, target).await;
 
     warn!(
         target: "haldir::audit",

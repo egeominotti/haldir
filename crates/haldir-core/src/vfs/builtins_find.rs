@@ -8,7 +8,7 @@ use super::metadata::{Metadata, device_numbers};
 use super::overlay::{EffectiveKind, effective_kind, missing_errno};
 use super::parser::{err_output, push_bounded};
 use super::path::{basename, normalize_vfs_path, parent_path, path_below};
-use super::tree::walk;
+use super::tree::steps;
 use super::types::NO_SUCH_FILE;
 use super::{MAX_SHELL_OUTPUT_BYTES, ShellOutput, VirtualFs};
 
@@ -73,14 +73,16 @@ impl VirtualFs {
                 continue;
             };
             let entries =
-                [(root.as_str(), kind)]
+                [(root.as_str(), Some(kind))]
                     .into_iter()
-                    .chain(walk(&self.base, &self.overlay, &root));
+                    .chain(steps(&self.base, &self.overlay, &root));
             for (path, kind) in entries {
                 if run.is_done() || !run.budget.visit(path) {
                     break;
                 }
-                run.entry(&options, raw, &root, path, kind);
+                if let Some(kind) = kind {
+                    run.entry(&options, raw, &root, path, kind);
+                }
             }
         }
         for (command, files) in options.batches.iter().zip(std::mem::take(&mut run.batches)) {
@@ -197,8 +199,8 @@ impl Run<'_> {
                 })
             }
             Expr::Size(count, unit) => count.holds(metadata().size.div_ceil(*unit)),
-            Expr::Empty if is_dir => walk(&self.vfs.base, &self.vfs.overlay, found.path)
-                .next()
+            Expr::Empty if is_dir => steps(&self.vfs.base, &self.vfs.overlay, found.path)
+                .find(|(path, kind)| kind.is_some() || !self.budget.visit(path))
                 .is_none(),
             Expr::Empty => metadata().size == 0 && device_numbers(found.path).is_none(),
             Expr::Owner(id) => id.holds(if metadata().owner == "root" { 0 } else { 1000 }),

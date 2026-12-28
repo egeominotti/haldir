@@ -10,6 +10,9 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 ///
 /// Rotates BEFORE writing a complete JSON event whenever appending it would exceed
 /// `max_bytes` on a non-empty file, ensuring a JSON line is never split mid-record.
+///
+/// A file that cannot be renamed, such as a mount of a single file, does not end the log: it goes
+/// on in the same file. This and lost events are reported once per file on stderr.
 #[derive(Clone)]
 pub struct RotatingAuditWriter(Arc<Mutex<RotatingAuditInner>>);
 
@@ -28,6 +31,9 @@ struct RotatingAuditInner {
     max_bytes: u64,
     max_backups: usize,
     file_id: Option<FileIdentity>,
+    /// What was already said about the current file.
+    said_not_replaced: bool,
+    said_events_missing: bool,
 }
 
 impl RotatingAuditWriter {
@@ -52,6 +58,8 @@ impl RotatingAuditWriter {
             max_bytes,
             max_backups,
             file_id: opened.id,
+            said_not_replaced: false,
+            said_events_missing: false,
         }))))
     }
 }
@@ -62,19 +70,8 @@ impl Write for RotatingAuditWriter {
             return Ok(0);
         }
         let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        inner.reconcile_external_state()?;
-        if inner.current_bytes > 0
-            && inner.current_bytes.saturating_add(buf.len() as u64) > inner.max_bytes
-        {
-            inner.rotate()?;
-        }
-        if let Err(err) = inner.file.write_all(buf) {
-            if let Ok(meta) = inner.file.metadata() {
-                inner.current_bytes = meta.len();
-            }
-            return Err(err);
-        }
-        inner.current_bytes = inner.current_bytes.saturating_add(buf.len() as u64);
+        // The error itself goes nowhere: `tracing_subscriber` drops it.
+        inner.append(buf).inspect_err(|err| inner.events_missing(err))?;
         Ok(buf.len())
     }
 
@@ -85,6 +82,34 @@ impl Write for RotatingAuditWriter {
 }
 
 impl RotatingAuditInner {
+    fn append(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.reconcile_external_state()?;
+        self.make_room(buf.len() as u64)?;
+        let mut rest = buf;
+        while !rest.is_empty() {
+            let err = match self.file.write(rest) {
+                Ok(0) => io::ErrorKind::WriteZero.into(),
+                Ok(written) => {
+                    rest = rest.get(written..).unwrap_or_default();
+                    continue;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => err,
+            };
+            self.take_back(buf.len() - rest.len());
+            return Err(err);
+        }
+        self.current_bytes = self.current_bytes.saturating_add(buf.len() as u64);
+        Ok(())
+    }
+
+    /// Removes the beginning of an event that did not fit on the disk: the next one would be glued to it.
+    fn take_back(&mut self, written: usize) {
+        let Ok(meta) = self.file.metadata() else { return };
+        let before = meta.len().saturating_sub(written as u64);
+        self.current_bytes = if written > 0 && self.file.set_len(before).is_ok() { before } else { meta.len() };
+    }
+
     fn reconcile_external_state(&mut self) -> io::Result<()> {
         match fs::symlink_metadata(&self.path) {
             Ok(meta) => {
@@ -92,20 +117,71 @@ impl RotatingAuditInner {
                     return Err(non_regular_audit_error());
                 }
                 if cfg!(unix) && self.file_id != file_identity(&meta) {
-                    self.reopen(false)?;
-                    return Ok(());
+                    return self.follow_path();
                 }
                 let disk_len = meta.len();
                 if disk_len < self.current_bytes {
                     self.current_bytes = disk_len;
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                self.reopen(false)?;
-            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return self.follow_path(),
             Err(_) => {}
         }
         Ok(())
+    }
+
+    /// Opens the file that is at the path now. While that is not possible, for example because
+    /// logrotate has not created the new one yet, the log goes on in the file that is open.
+    fn follow_path(&mut self) -> io::Result<()> {
+        match self.reopen(false) {
+            Err(err) if err.kind() != io::ErrorKind::InvalidInput => {
+                self.not_replaced(&err);
+                Ok(())
+            }
+            opened_or_refused => opened_or_refused,
+        }
+    }
+
+    /// Rotates if the next `incoming` bytes are too many. If that fails, the log goes on in the
+    /// same file until it has the size that all files together may have, and then starts it anew.
+    fn make_room(&mut self, incoming: u64) -> io::Result<()> {
+        let after = self.current_bytes.saturating_add(incoming);
+        if self.current_bytes == 0 || after <= self.max_bytes {
+            return Ok(());
+        }
+        let Err(err) = self.rotate() else { return Ok(()) };
+        if err.kind() == io::ErrorKind::InvalidInput {
+            return Err(err); // A symlink in place of a backup is refused like one in place of the log.
+        }
+        self.not_replaced(&err);
+        if after > self.max_total_bytes() {
+            self.file.set_len(0)?;
+            self.current_bytes = 0;
+        }
+        Ok(())
+    }
+
+    fn max_total_bytes(&self) -> u64 {
+        self.max_bytes.saturating_mul((self.max_backups as u64).saturating_add(1))
+    }
+
+    fn not_replaced(&mut self, err: &io::Error) {
+        if !std::mem::replace(&mut self.said_not_replaced, true) {
+            let limit = self.max_total_bytes();
+            self.warn(&format!("cannot be rotated or opened again ({err}): the file that is open is used up to {limit} bytes and then emptied"));
+        }
+    }
+
+    fn events_missing(&mut self, err: &io::Error) {
+        if !std::mem::replace(&mut self.said_events_missing, true) {
+            self.warn(&format!("does not take events, they are missing from it: {err}"));
+        }
+    }
+
+    /// Not through `tracing`, which calls this. The thread waits for stderr in place of the log.
+    fn warn(&self, trouble: &str) {
+        let line = format!("warning: audit log `{}` {trouble}\n", self.path.display());
+        let _ = std::thread::Builder::new().spawn(move || io::stderr().write_all(line.as_bytes()));
     }
 
     fn rotate(&mut self) -> io::Result<()> {
@@ -115,7 +191,13 @@ impl RotatingAuditInner {
             self.current_bytes = 0;
             return Ok(());
         }
-        for dst_idx in (2..=self.max_backups).rev() {
+        // Only up to the first free name, or every try that fails would drop one more backup.
+        let is_free = |&idx: &usize| {
+            fs::symlink_metadata(backup_path(&self.path, idx))
+                .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+        };
+        let last = (1..self.max_backups).find(is_free).unwrap_or(self.max_backups);
+        for dst_idx in (2..=last).rev() {
             let src = backup_path(&self.path, dst_idx.saturating_sub(1));
             let dst = backup_path(&self.path, dst_idx);
             rename_if_exists(&src, &dst)?;
@@ -129,6 +211,8 @@ impl RotatingAuditInner {
         self.file = opened.file;
         self.current_bytes = opened.len;
         self.file_id = opened.id;
+        self.said_not_replaced = false;
+        self.said_events_missing = false;
         Ok(())
     }
 }
@@ -142,7 +226,8 @@ fn non_regular_audit_error() -> io::Error {
 
 fn ensure_regular_if_exists(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() || !m.is_file() => Err(non_regular_audit_error()),
+        Ok(m) if m.file_type().is_symlink() => Err(non_regular_audit_error()),
+        Ok(m) if !m.is_file() => Err(io::Error::other(format!("`{}` is not a file", path.display()))),
         Ok(_) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
@@ -170,8 +255,11 @@ fn open_audit_file(path: &Path, truncate_race: bool) -> io::Result<OpenedAuditFi
     {
         return Err(non_regular_audit_error());
     }
+    // Only if it has to be: nobody may do that to an append-only file.
     #[cfg(unix)]
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    if fd_meta.permissions().mode() & 0o7777 != 0o600 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
     if truncate_race {
         file.set_len(0)?;
     }
@@ -209,87 +297,4 @@ fn file_identity(_meta: &fs::Metadata) -> Option<FileIdentity> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::Value;
-    use tempfile::tempdir;
-
-    #[test]
-    fn rotates_backups_preserves_complete_json_lines_and_enforces_0600() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("nested").join("audit.jsonl");
-        let mut writer = RotatingAuditWriter::open(&path, 90, 2).expect("open writer");
-
-        for seq in 0..8u32 {
-            let line = format!("{{\"seq\":{seq},\"event_kind\":\"security_audit\"}}\n");
-            writer.write_all(line.as_bytes()).expect("write line");
-        }
-        writer.flush().expect("flush");
-
-        let b1 = backup_path(&path, 1);
-        let b2 = backup_path(&path, 2);
-        let b3 = backup_path(&path, 3);
-        assert!(path.exists(), "active audit file must exist");
-        assert!(b1.exists(), "backup .1 must exist");
-        assert!(b2.exists(), "backup .2 must exist");
-        assert!(!b3.exists(), "backup .3 must be dropped by max_backups=2");
-
-        let mut seen = Vec::new();
-        for file_path in [&b2, &b1, &path] {
-            #[cfg(unix)]
-            {
-                let mode = fs::metadata(file_path).expect("meta").permissions().mode() & 0o777;
-                assert_eq!(mode, 0o600, "expected 0600 on {}", file_path.display());
-            }
-            let content = fs::read_to_string(file_path).expect("read file");
-            assert!(!content.is_empty());
-            for line in content.lines() {
-                let parsed: Value = serde_json::from_str(line).expect("complete valid JSON line");
-                seen.push(parsed["seq"].as_u64().expect("seq"));
-            }
-        }
-        // Oldest lines dropped, newest retained in strict order with zero split lines.
-        assert_eq!(seen.last().copied(), Some(7));
-        assert!(seen.windows(2).all(|w| w[1] == w[0] + 1));
-        assert!(seen.len() < 8, "oldest records should have been rotated out");
-    }
-
-    #[test]
-    fn zero_backups_truncates_in_place_and_recovers_after_external_unlink() {
-        let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("audit.jsonl");
-        let mut writer = RotatingAuditWriter::open(&path, 50, 0).expect("open writer");
-
-        writer.write_all(b"{\"seq\":1,\"msg\":\"first-line-padding\"}\n").expect("w1");
-        writer.write_all(b"{\"seq\":2,\"msg\":\"second-line-padding\"}\n").expect("w2");
-        assert!(!backup_path(&path, 1).exists());
-        let after_trunc = fs::read_to_string(&path).expect("read");
-        assert_eq!(after_trunc.lines().count(), 1);
-        assert_eq!(serde_json::from_str::<Value>(after_trunc.trim()).expect("json")["seq"], 2);
-
-        fs::remove_file(&path).expect("external unlink");
-        writer.write_all(b"{\"seq\":3,\"msg\":\"after-unlink\"}\n").expect("w3");
-        let recreated = fs::read_to_string(&path).expect("read recreated");
-        assert_eq!(serde_json::from_str::<Value>(recreated.trim()).expect("json")["seq"], 3);
-        #[cfg(unix)]
-        {
-            let mode = fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn refuses_symlink_target_without_touching_permissions_or_contents() {
-        let dir = tempdir().expect("tempdir");
-        let target = dir.path().join("victim.txt");
-        fs::write(&target, b"keep-me\n").expect("write target");
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
-        let link = dir.path().join("audit.jsonl");
-        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
-        let err = RotatingAuditWriter::open(&link, 1024, 2).err().expect("refuse symlink");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(fs::metadata(&target).expect("meta").permissions().mode() & 0o777, 0o644);
-        assert_eq!(fs::read(&target).expect("read"), b"keep-me\n");
-    }
-}
+mod tests;

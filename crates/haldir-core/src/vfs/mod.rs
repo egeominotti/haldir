@@ -24,6 +24,7 @@ mod parser;
 mod path;
 mod pipe;
 mod regex;
+mod regex_compile;
 mod regex_parse;
 mod seed;
 mod seed_proc;

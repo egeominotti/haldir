@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::fmt::Display;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -7,19 +7,14 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode
 use axum::response::{IntoResponse, Response};
 use hyper::client::conn::http1 as client_http1;
 use hyper_util::rt::TokioIo;
-use rustls::crypto::aws_lc_rs;
-use rustls::{ClientConfig, RootCertStore};
-use rustls_pki_types::ServerName;
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
 use tracing::{debug, warn};
 
 use crate::discovery_bait::finalize_inline_response;
 use crate::http_guards::{strip_hop_by_hop_headers, validate_upstream_base_path};
-use crate::proxy_headers::prepare_upstream_headers;
+use crate::proxy_headers::{ReceivedOverTls, VisitedSite, prepare_upstream_headers, visited_host};
 use crate::state::{HttpState, RequestContext};
+use crate::upstream::Upstream;
 
-const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_MAX_SESSION_DURATION: Duration = Duration::from_secs(3600);
 
@@ -54,7 +49,7 @@ pub(crate) async fn handle_websocket_upgrade(
     ctx: &RequestContext,
     mut req: Request<Body>,
 ) -> Response {
-    let permit = match state.inline_permits.try_acquire(&state.policy(), ctx.client_ip, &req) {
+    let mut permit = match state.inline_permits.acquire(&state.policy(), ctx.client_ip, &req).await {
         Ok(permit) => permit,
         Err(busy) => return busy,
     };
@@ -89,9 +84,14 @@ pub(crate) async fn handle_websocket_upgrade(
     let ws_proto = out_headers.get(&SEC_WS_PROTOCOL).cloned();
     let ws_ext = out_headers.get(&SEC_WS_EXTENSIONS).cloned();
 
-    let (inspect_response_dlp, allowlisted) = {
+    let (inspect_response_dlp, allowlisted, preserve_host) = {
         let policy = state.policy();
-        (policy.waf.response_dlp_enabled, policy.is_allowlisted(ctx.client_ip))
+        (policy.waf.response_dlp_enabled, policy.is_allowlisted(ctx.client_ip), policy.http.preserve_host)
+    };
+    let site = VisitedSite {
+        host: visited_host(req.uri(), req.headers()),
+        https: req.extensions().get::<ReceivedOverTls>().is_some(),
+        preserve_host,
     };
     prepare_upstream_headers(
         &mut out_headers,
@@ -102,13 +102,14 @@ pub(crate) async fn handle_websocket_upgrade(
         false,
         inspect_response_dlp,
         allowlisted,
+        site,
     );
     let host_hdr = if (is_tls && port == 443) || (!is_tls && port == 80) {
         host.clone()
     } else {
         format!("{host}:{port}")
     };
-    if let Ok(hv) = HeaderValue::from_str(&host_hdr) {
+    if !out_headers.contains_key(HOST) && let Ok(hv) = HeaderValue::from_str(&host_hdr) {
         out_headers.insert(HOST, hv);
     }
     out_headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
@@ -124,7 +125,7 @@ pub(crate) async fn handle_websocket_upgrade(
     };
     *up_req.headers_mut() = out_headers;
 
-    let mut up_resp = match send_upstream_ws_handshake(&host, port, is_tls, up_req).await {
+    let mut up_resp = match send_upstream_ws_handshake(&state.upstream, &url, up_req).await {
         Ok(resp) => resp,
         Err(status) => return (status, "upstream websocket handshake failed").into_response(),
     };
@@ -158,9 +159,10 @@ pub(crate) async fn handle_websocket_upgrade(
     let upstream_upgrade = hyper::upgrade::on(&mut up_resp);
     metrics::counter!("haldir_websocket_upgrades_total").increment(1);
 
+    permit.place().answer_begins(true);
+    permit.stays_open();
     tokio::spawn(async move {
-        let _permit = permit;
-        let _ = tokio::time::timeout(WS_MAX_SESSION_DURATION, async move {
+        let tunnel = tokio::time::timeout(WS_MAX_SESSION_DURATION, async move {
             let (client_io, upstream_io) = match tokio::try_join!(client_upgrade, upstream_upgrade) {
                 Ok(pair) => pair,
                 Err(err) => {
@@ -173,38 +175,23 @@ pub(crate) async fn handle_websocket_upgrade(
             if let Err(err) = tokio::io::copy_bidirectional(&mut c, &mut u).await {
                 debug!(error = %err, "websocket tunnel closed");
             }
-        })
-        .await;
+        });
+        let _ = permit.unless_reclaimed(tunnel).await;
     });
 
     client_resp
 }
 
 async fn send_upstream_ws_handshake(
-    host: &str,
-    port: u16,
-    is_tls: bool,
-    req: Request<Body>,
+    upstream: &Upstream, url: &reqwest::Url, req: Request<Body>,
 ) -> Result<hyper::Response<hyper::body::Incoming>, StatusCode> {
-    // An IPv6 literal has brackets in a URL and in `Host`, but not as an address or a TLS name.
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    let tcp = tokio::time::timeout(WS_CONNECT_TIMEOUT, TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let _ = tcp.set_nodelay(true);
-
-    if is_tls {
-        let connector = build_pq_tls_connector().map_err(|_| StatusCode::BAD_GATEWAY)?;
-        let server_name = ServerName::try_from(host.to_owned()).map_err(|_| StatusCode::BAD_GATEWAY)?;
-        let tls = tokio::time::timeout(WS_CONNECT_TIMEOUT, connector.connect(server_name, tcp))
-            .await
-            .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        run_h1_upgrade_handshake(TokioIo::new(tls), req).await
-    } else {
-        run_h1_upgrade_handshake(TokioIo::new(tcp), req).await
-    }
+    let app = url.as_str().parse().map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let io = upstream.connect(app).await.map_err(|err| {
+        let timed_out = err.is::<tokio::time::error::Elapsed>();
+        let status = failed("connect")(err);
+        if timed_out { StatusCode::GATEWAY_TIMEOUT } else { status }
+    })?;
+    run_h1_upgrade_handshake(io, req).await
 }
 
 async fn run_h1_upgrade_handshake<I>(
@@ -217,7 +204,7 @@ where
     let (mut sender, conn) = client_http1::Builder::new()
         .handshake(io)
         .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        .map_err(failed("http"))?;
     tokio::spawn(async move {
         if let Err(err) = conn.with_upgrades().await {
             warn!(error = %err, "upstream websocket connection ended");
@@ -226,17 +213,13 @@ where
     tokio::time::timeout(WS_HANDSHAKE_TIMEOUT, sender.send_request(req))
         .await
         .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
-        .map_err(|_| StatusCode::BAD_GATEWAY)
+        .map_err(failed("http"))
 }
 
-fn build_pq_tls_connector() -> Result<TlsConnector, rustls::Error> {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let provider = Arc::new(aws_lc_rs::default_provider());
-    let mut cfg = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(TlsConnector::from(Arc::new(cfg)))
+/// Logs why `step` of the handshake failed: the visitor is only told that it did.
+fn failed<E: Display>(step: &'static str) -> impl FnOnce(E) -> StatusCode {
+    move |err| {
+        warn!(error = %err, step, "upstream websocket handshake failed");
+        StatusCode::BAD_GATEWAY
+    }
 }

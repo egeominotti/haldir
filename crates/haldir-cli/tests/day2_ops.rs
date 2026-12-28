@@ -718,6 +718,19 @@ fn test_emit_bait_supports_all_thirteen_backend_stacks_with_verifiable_token() {
     }
 }
 
+/// nginx inherits `proxy_set_header` and `add_header` only into blocks that have none of their own,
+/// and the snippet has both.
+#[test]
+fn nginx_bait_snippet_says_where_it_belongs_and_what_it_switches_off() {
+    let text = haldir_cli::render_bait_snippet(haldir_cli::BaitFormat::Nginx, "AQAAAAAAAAAAAAAAAAAAAAAA");
+    let intro: String = text.lines().take_while(|line| line.starts_with('#')).collect::<Vec<_>>().join(" ");
+    for part in ["`location`", "`proxy_pass`", "`proxy_set_header`", "`add_header`", "repeat"] {
+        assert!(intro.contains(part), "missing {part}: {intro}");
+    }
+    assert!(!intro.contains("server/location"), "in a `server` block it silently does nothing: {intro}");
+    assert!(!text.contains("sub_filter_types text/html"), "nginx warns about its own default: {text}");
+}
+
 #[test]
 fn test_canary_plant_writes_secure_decoys_persists_sqlite_and_emits_tetragon_policy() {
     use haldir_cli::{CliError, plant_canaries};

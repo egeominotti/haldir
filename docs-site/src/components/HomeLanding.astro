@@ -22,7 +22,7 @@ const INSTALL_MODES = [
   {
     id: 'docker',
     label: 'Docker',
-    cmd: 'haldir init --output ./haldir.toml --data-dir ./haldir-data\nchown -R 65532:65532 ./haldir-data\n# bind the listeners to 0.0.0.0 in haldir.toml (docs: Docker), then:\ndocker compose up -d --build',
+    cmd: 'haldir init --output ./haldir.toml --data-dir ./haldir-data\nchown -R 65532:65532 ./haldir-data\n# in haldir.toml bind the listeners to 0.0.0.0 and set trusted_proxies (docs: Docker), then:\ndocker compose up -d --build',
   },
   {
     id: 'airgapped',
@@ -111,7 +111,7 @@ location / {
         }
         reverse_proxy 127.0.0.1:3000 { flush_interval -1 }
     }
-    # The full file adds timeouts and handle_errors: fail open
+    # The full file adds WebSockets, timeouts and handle_errors: fail open
 }`,
   },
   {
@@ -131,7 +131,7 @@ location / {
     RequestHeader unset X-Haldir-Client-IP
     RequestHeader set X-Haldir-Client-IP "expr=%{REMOTE_ADDR}"
     # The full file adds the app as hot standby: fail open
-    ProxyPass / http://127.0.0.1:8080/ flushpackets=on
+    ProxyPass / http://127.0.0.1:8080/ flushpackets=on upgrade=websocket
     ProxyPassReverse / http://127.0.0.1:8080/
 </VirtualHost>`,
   },

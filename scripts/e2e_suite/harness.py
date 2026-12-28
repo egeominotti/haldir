@@ -407,6 +407,10 @@ class WebSocketEchoServer:
             m = re.search(r"(?i)sec-websocket-key:\s*([^\r\n]+)", req)
             if not m:
                 return
+            # A proxy that dropped one of these two headers has turned the handshake into a plain GET.
+            if not (re.search(r"(?im)^upgrade:\s*websocket\s*$", req) and re.search(r"(?im)^connection:.*\bupgrade\b", req)):
+                conn.sendall(b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
             accept = base64.b64encode(
                 hashlib.sha1((m.group(1).strip() + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
             ).decode()

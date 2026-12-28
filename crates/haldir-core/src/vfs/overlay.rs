@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::path::{is_descendant, parent_path, path_depth};
 use super::types::{NO_SUCH_FILE, NOT_A_DIRECTORY};
-use super::{MAX_VFS_INODES, MAX_VFS_PATH_DEPTH, VfsQuotaError, validate_overlay_write};
+use super::{
+    MAX_VFS_INODES, MAX_VFS_PATH_DEPTH, VfsQuotaError, VirtualFs, validate_overlay_write,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum BaseEntry {
@@ -27,6 +29,13 @@ pub(super) enum EffectiveKind {
 pub(super) struct OverlayState {
     pub(super) entries: BTreeMap<String, OverlayEntry>,
     pub(super) total_bytes: usize,
+}
+
+impl VirtualFs {
+    /// Goes back to the seeded files and frees the memory of the changes.
+    pub fn discard_changes(&mut self) {
+        self.overlay = OverlayState::new();
+    }
 }
 
 impl OverlayState {

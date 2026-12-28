@@ -8,7 +8,7 @@ use super::overlay::{EffectiveKind, effective_kind, missing_errno, read_file_in}
 use super::parser::push_bounded;
 use super::path::{basename, normalize_vfs_path, path_below};
 use super::regex::Matcher;
-use super::tree::walk;
+use super::tree::steps;
 use super::types::IS_A_DIRECTORY;
 use super::{MAX_SHELL_OUTPUT_BYTES, ShellOutput, VirtualFs};
 
@@ -41,7 +41,9 @@ impl VirtualFs {
             Ok(options) => options,
             Err(message) => return usage_error(message),
         };
-        let matcher = match Matcher::new(&options.patterns, options.syntax, options.matching) {
+        let matcher =
+            Matcher::new(&options.patterns, options.syntax, options.matching, budget);
+        let matcher = match matcher {
             Ok(matcher) => matcher,
             Err(problem) => return usage_error(format!("grep: {problem}\n")),
         };
@@ -114,12 +116,12 @@ impl VirtualFs {
             None => return Err(missing_errno(&self.base, &self.overlay, &root)),
         }
         search.show_name = search.options.with_filename.unwrap_or(true);
-        for (path, kind) in walk(&self.base, &self.overlay, &root) {
+        for (path, kind) in steps(&self.base, &self.overlay, &root) {
             if !search.budget.visit(path) {
                 return Ok(ControlFlow::Break(()));
             }
             let label = path_below(raw, &root, path);
-            if kind == EffectiveKind::File
+            if kind == Some(EffectiveKind::File)
                 && device_numbers(path).is_none()
                 && search.selects(&label, raw.len())
                 && let Some(content) = read_file_in(&self.base, &self.overlay, path)

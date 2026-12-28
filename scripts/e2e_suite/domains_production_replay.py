@@ -12,7 +12,9 @@ import time
 from pathlib import Path
 
 from domains_deception_kernel import _ensure_tetragon_running
-from harness import HALDIR_BIN, HaldirDaemon, SuiteRunner, http_req, run_cmd, start_threaded_http_server, wait_until
+from harness import (
+    HALDIR_BIN, HaldirDaemon, SuiteRunner, WebSocketEchoServer, http_req, raw_http, run_cmd, start_threaded_http_server, wait_until,
+)
 
 CHECK_PORT, ADMIN_PORT, TARPIT_PORT = 18791, 19790, 18780
 CADDY_VERSION = "2.11.4"
@@ -174,11 +176,65 @@ def run_d19_production_replay(runner: SuiteRunner) -> None:
                 target.unlink()
         return "found /etc/haldir/haldir.toml from another directory; an explicit wrong path still fails"
 
-    def caddy_template_survives_a_stopped_haldir() -> str:
+    def start_caddy(d: Path, up_port: int) -> subprocess.Popen[bytes]:
+        """Runs a real Caddy on 127.0.0.1:18777 with the shipped Caddyfile in front of `up_port`."""
         caddy = Path("/usr/local/bin/caddy-e2e")
         if not caddy.exists():
             url = f"https://github.com/caddyserver/caddy/releases/download/v{CADDY_VERSION}/caddy_{CADDY_VERSION}_linux_amd64.tar.gz"
             run_cmd(["bash", "-c", f"set -e; t=$(mktemp -d); curl -fsSL {url} | tar -xzf - -C $t caddy; install -m0755 $t/caddy {caddy}; rm -rf $t"], timeout=120)
+        here = Path(__file__).resolve()
+        roots = (Path("/root/haldir-src"), here.parents[1], here.parents[2])
+        tpl = next((r / "deploy/proxies/Caddyfile" for r in roots if (r / "deploy/proxies/Caddyfile").exists()), None)
+        assert tpl is not None, "deploy/proxies/Caddyfile not found"
+        conf = d / "Caddyfile"
+        conf.write_text("{\n\tadmin off\n\tauto_https off\n}\n" + tpl.read_text()
+                        .replace("example.internal {", "http://127.0.0.1:18777 {")
+                        .replace("127.0.0.1:9091", f"127.0.0.1:{CHECK_PORT}")
+                        .replace("127.0.0.1:8080", f"127.0.0.1:{TARPIT_PORT}")
+                        .replace("127.0.0.1:3000", f"127.0.0.1:{up_port}"))
+        run_cmd([str(caddy), "validate", "--adapter", "caddyfile", "--config", str(conf)])
+        with open(d / "caddy.log", "wb") as log:
+            return subprocess.Popen([str(caddy), "run", "--adapter", "caddyfile", "--config", str(conf)], stdout=log, stderr=log,
+                                    env={**os.environ, "HOME": str(d)})
+
+    def caddy_template_passes_websockets() -> str:
+        app = WebSocketEchoServer()
+        proc = None
+
+        def handshake(connection: str = "Upgrade", upgrade: str = "websocket") -> bytes:
+            return raw_http("127.0.0.1", 18777, (
+                f"GET /chat HTTP/1.1\r\nHost: 127.0.0.1:18777\r\nUser-Agent: {BROWSER}\r\nAccept-Language: en\r\n"
+                f"Connection: {connection}\r\nUpgrade: {upgrade}\r\nSec-WebSocket-Version: 13\r\n"
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").encode(), timeout=2).split(b"\r\n")[0]
+
+        def started() -> bool:
+            try:
+                return bool(handshake())
+            except OSError:
+                return False
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                d = Path(td)
+                proc = start_caddy(d, app.port)
+                with HaldirDaemon(_config(d), admin_port=ADMIN_PORT):
+                    assert wait_until(started, timeout=10), "caddy did not start"
+                    seen = {
+                        "haldir up": handshake(),
+                        "Firefox": handshake("keep-alive, Upgrade"),
+                        "h2c": handshake(upgrade="h2c"),
+                    }
+                seen["haldir stopped"] = handshake()
+                assert b" 101 " in seen["haldir up"] and b" 101 " in seen["Firefox"], f"the app's WebSocket is broken: {seen}"
+                assert b" 101 " in seen["haldir stopped"], f"the app's WebSocket is broken while haldir is stopped: {seen}"
+                assert b" 101 " not in seen["h2c"], f"another protocol than WebSocket got a tunnel to the app: {seen}"
+                return f"caddy {CADDY_VERSION}: handshake answered 101 with haldir up and stopped, h2c refused"
+        finally:
+            if proc is not None:
+                proc.terminate()
+                proc.wait(timeout=10)
+            app.close()
+
+    def caddy_template_survives_a_stopped_haldir() -> str:
         hits: list[tuple[str, str, bytes]] = []
         lock = threading.Lock()
 
@@ -201,19 +257,7 @@ def run_d19_production_replay(runner: SuiteRunner) -> None:
         try:
             with tempfile.TemporaryDirectory() as td:
                 d = Path(td)
-                roots = (Path("/root/haldir-src"), Path(__file__).resolve().parents[2])
-                tpl = next((r / "deploy/proxies/Caddyfile" for r in roots if (r / "deploy/proxies/Caddyfile").exists()), None)
-                assert tpl is not None, "deploy/proxies/Caddyfile not found (run with --local-source)"
-                conf = d / "Caddyfile"
-                conf.write_text("{\n\tadmin off\n\tauto_https off\n}\n" + tpl.read_text()
-                                .replace("example.internal {", "http://127.0.0.1:18777 {")
-                                .replace("127.0.0.1:9091", f"127.0.0.1:{CHECK_PORT}")
-                                .replace("127.0.0.1:8080", f"127.0.0.1:{TARPIT_PORT}")
-                                .replace("127.0.0.1:3000", f"127.0.0.1:{up_port}"))
-                run_cmd([str(caddy), "validate", "--adapter", "caddyfile", "--config", str(conf)])
-                with open(d / "caddy.log", "wb") as log:
-                    proc = subprocess.Popen([str(caddy), "run", "--adapter", "caddyfile", "--config", str(conf)], stdout=log, stderr=log,
-                                            env={**os.environ, "HOME": td})
+                proc = start_caddy(d, up_port)
                 base = "http://127.0.0.1:18777"
                 ua = {"User-Agent": BROWSER, "Accept-Language": "en"}
 
@@ -283,4 +327,5 @@ def run_d19_production_replay(runner: SuiteRunner) -> None:
     runner.case("D19", "Audit names the path and coalesces repeated detections", audit_names_the_path_and_stays_small)
     runner.case("D19", "Operator commands find /etc/haldir/haldir.toml", operator_commands_find_the_installed_config)
     runner.case("D19", "Real Caddy keeps the shop up while Haldir is stopped", caddy_template_survives_a_stopped_haldir)
+    runner.case("D19", "Real Caddy passes the app's WebSockets", caddy_template_passes_websockets)
     runner.case("D19", "Tetragon flood from one process stays bounded", tetragon_flood_does_not_fill_the_database)

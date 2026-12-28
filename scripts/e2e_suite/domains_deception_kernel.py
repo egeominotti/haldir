@@ -7,11 +7,12 @@ import socket
 import sqlite3
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 
-from harness import HALDIR_BIN, HaldirDaemon, SuiteRunner, raw_http, run_cmd
+from harness import HALDIR_BIN, HaldirDaemon, SuiteRunner, raw_http, run_cmd, wait_until
 
 
 def run_d09_ssh_and_all_decoy_services(runner: SuiteRunner) -> None:
@@ -450,12 +451,26 @@ def run_d12_xdp_ebpf_veth(runner: SuiteRunner) -> None:
     def test_xdp_attach_maps_and_drop() -> str:
         if not runner.ebpf_obj:
             raise RuntimeError("haldir-ebpf.o artifact missing; cannot verify real kernel XDP")
+        # The peer lives in a namespace of its own: only then do its packets cross the veth.
+        peer_ns = "haldir-e2e-peer"
         run_cmd(["ip", "link", "del", "veth-haldir0"], check=False)
-        run_cmd(["ip", "link", "add", "veth-haldir0", "type", "veth", "peer", "name", "veth-peer0"])
+        run_cmd(["ip", "netns", "del", peer_ns], check=False)
+        run_cmd(["ip", "netns", "add", peer_ns])
+        run_cmd(["ip", "link", "add", "veth-haldir0", "type", "veth", "peer", "name", "veth-peer0", "netns", peer_ns])
         run_cmd(["ip", "addr", "add", "10.222.0.1/24", "dev", "veth-haldir0"])
-        run_cmd(["ip", "addr", "add", "10.222.0.2/24", "dev", "veth-peer0"])
+        run_cmd(["ip", "-n", peer_ns, "addr", "add", "10.222.0.2/24", "dev", "veth-peer0"])
         run_cmd(["ip", "link", "set", "veth-haldir0", "up"])
-        run_cmd(["ip", "link", "set", "veth-peer0", "up"])
+        run_cmd(["ip", "-n", peer_ns, "link", "set", "veth-peer0", "up"])
+
+        def peer_reaches_host() -> bool:
+            # Nothing listens on port 9: a refused connection is an answer, a timeout is a drop.
+            probe = (
+                "import socket\n"
+                "try: socket.create_connection(('10.222.0.1', 9), 2)\n"
+                "except ConnectionRefusedError: pass"
+            )
+            return run_cmd(["ip", "netns", "exec", peer_ns, sys.executable, "-c", probe], check=False).returncode == 0
+
         pin_dir = Path("/sys/fs/bpf/haldir-e2e")
         run_cmd(["rm", "-rf", str(pin_dir)], check=False)
         try:
@@ -487,15 +502,27 @@ ebpf_program_path = "{runner.ebpf_obj}"
                     assert any("BLOCKLIST" in name.upper() or "ALLOWLIST" in name.upper() for name in pinned), f"missing XDP maps: {pinned}"
                     link_info = run_cmd(["ip", "-details", "link", "show", "veth-haldir0"]).stdout
                     assert "xdp" in link_info.lower(), f"XDP program not attached to veth-haldir0:\n{link_info}"
+                    assert wait_until(peer_reaches_host, timeout=10), "the peer cannot reach the host even without a ban"
+
+                    def metric(name: str, *labels: str) -> float:
+                        return sum(v for k, v in daemon.metrics().items() if k.startswith(name + "{") and all(l in k for l in labels))
+
+                    def xdp_deliveries(status: str) -> float:
+                        return metric("haldir_enforcer_deliveries_total", "xdp", f'status="{status}"')
+
                     # Enqueue a real CIDR ban and verify XDP enforcer delivers it cleanly
                     run_cmd([HALDIR_BIN, "bans", "ban-cidr", "10.222.0.2/32", "--ttl-secs", "300", "--config", str(cfg), "--json"])
-                    time.sleep(1.0)
-                    m = daemon.metrics()
-                    xdp_ok = sum(v for k, v in m.items() if "haldir_enforcer_deliveries_total" in k and "xdp" in k and 'status="ok"' in k)
-                    assert xdp_ok >= 1 or daemon.metric_sum("haldir_enforcer_deliveries_total") >= 1
-                    return f"XDP ELF attached on veth-haldir0, pinned maps={pinned}"
+                    wait_until(lambda: xdp_deliveries("ok") + xdp_deliveries("error") >= 1)
+                    assert xdp_deliveries("ok") >= 1 and xdp_deliveries("error") == 0, (
+                        "XDP delivery failed: " + str({k: v for k, v in daemon.metrics().items() if "deliveries" in k})
+                    )
+                    assert not peer_reaches_host(), "the kernel still lets packets of the banned network through"
+                    dropped = lambda: metric("haldir_xdp_packets_total", 'action="drop"')
+                    assert wait_until(lambda: dropped() >= 1), "haldir_xdp_packets_total counts no dropped packet"
+                    return f"XDP ELF attached on veth-haldir0, banned peer dropped ({int(dropped())} packets), pinned maps={pinned}"
         finally:
             run_cmd(["ip", "link", "del", "veth-haldir0"], check=False)
+            run_cmd(["ip", "netns", "del", peer_ns], check=False)
             run_cmd(["rm", "-rf", str(pin_dir)], check=False)
 
-    runner.case("D12", "Kernel eBPF/XDP ELF attach on veth, pinned BPF maps & enforcer sync", test_xdp_attach_maps_and_drop)
+    runner.case("D12", "Kernel eBPF/XDP ELF attach on veth, pinned BPF maps, enforcer sync & real packet drop", test_xdp_attach_maps_and_drop)

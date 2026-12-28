@@ -4,8 +4,7 @@ use haldir_core::{
 };
 
 use super::{
-    OutboxRow, PruneStats, QueuedTrip, SessionRecord, SqliteStore, StorageError, StoreCounts,
-    StoreMsg,
+    OutboxRow, QueuedTrip, SessionRecord, SqliteStore, StorageError, StoreCounts, StoreMsg,
 };
 
 impl SqliteStore {
@@ -250,19 +249,6 @@ impl SqliteStore {
 
     pub async fn revoke_canary_async(&self, id: CanaryId) -> Result<bool, StorageError> {
         self.call_async(|reply| StoreMsg::RevokeCanary { id, reply })
-            .await
-    }
-
-    /// Deletes `delivered`/`dead_letter` outbox rows whose ban is over, `audit_events`, `sessions`
-    /// (and their linked `vfs_overlays`), unreferenced `canary_trips` and offence histories at or
-    /// before `cutoff_ms`. Active `pending` outbox rows and overlays without an expired session
-    /// row are preserved.
-    pub fn prune_expired(&self, cutoff_ms: u64) -> Result<PruneStats, StorageError> {
-        self.call_sync(|reply| StoreMsg::PruneExpired { cutoff_ms, reply })
-    }
-
-    pub async fn prune_expired_async(&self, cutoff_ms: u64) -> Result<PruneStats, StorageError> {
-        self.call_async(|reply| StoreMsg::PruneExpired { cutoff_ms, reply })
             .await
     }
 

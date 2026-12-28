@@ -4,7 +4,7 @@ use haldir_core::TarpitSinkMode;
 
 use crate::error::CliError;
 use crate::profiles::InitProfile;
-use crate::stack_detect::StackDiscovery;
+use crate::stack_detect::{DetectedProxy, StackDiscovery};
 
 pub(crate) fn render_starter_config(
     sqlite_path: &Path,
@@ -19,7 +19,19 @@ pub(crate) fn render_starter_config(
     let profile_comment = profile.config_comment();
     let maze_template = profile.default_maze_template().as_str();
     let auto = discovered.is_some();
-    let mode = if discovered.is_some_and(|d| d.forward_auth) { "forward_auth" } else { "standalone" };
+    // As the files under `deploy/proxies` need it.
+    let proxy = discovered.map_or(DetectedProxy::None, |d| d.proxy);
+    let mode = match proxy {
+        DetectedProxy::None => "standalone",
+        DetectedProxy::Apache => "inline",
+        _ => "forward_auth",
+    };
+    let upstream = if proxy == DetectedProxy::Apache {
+        "\n# The app behind Haldir, as in the shipped configuration for Apache.\nupstream_url = \"http://127.0.0.1:3000\""
+    } else {
+        ""
+    };
+    let proxy_protocol = proxy == DetectedProxy::Haproxy;
     let nat_safe = auto;
     let exploit_traps = auto || profile.default_exploit_traps();
     let wp_users_decoy = profile.default_wp_users_decoy();
@@ -30,9 +42,14 @@ pub(crate) fn render_starter_config(
     }
     .as_str();
     let waf_block = if auto {
-        "\n[waf]\nenabled = true\nmode = \"tarpit\"\nscript_probe_threshold = 6\n# Sign-in POSTs allowed per client in 24 h (0 = off). /xmlrpc.php is only reported by default;\n# to block there too: login_extra_paths = [\"xmlrpc\"]. Not caught: 1-2 attempts from each of many IPs.\n# login_attempt_limit = 150\nresponse_dlp_enabled = true\nresponse_dlp_mode = \"detect\"\n"
+        let script_probes = if discovered.is_some_and(|found| has_a_script_for_each_page(found, profile)) {
+            "# Off: this site can have a script for each page (.php, .jsp), and customers open many of them.\n# If its addresses have no such names, set 6.\nscript_probe_threshold = 0"
+        } else {
+            "script_probe_threshold = 6"
+        };
+        format!("\n[waf]\nenabled = true\nmode = \"tarpit\"\n{script_probes}\n# Sign-in POSTs allowed per client in 24 h (0 = off). /xmlrpc.php is only reported by default;\n# to block there too: login_extra_paths = [\"xmlrpc\"]. Not caught: 1-2 attempts from each of many IPs.\n# login_attempt_limit = 150\nresponse_dlp_enabled = true\nresponse_dlp_mode = \"detect\"\n")
     } else {
-        ""
+        String::new()
     };
     let ipv6_line = if auto { "\nipv6_prefix_ban_len = 64" } else { "" };
 
@@ -53,12 +70,12 @@ blocked_ai_sink = "tarpit"
 
 [http]
 enabled = true
-listen_addr = "127.0.0.1:8080"
+listen_addr = "127.0.0.1:8080"{upstream}
 # Control-plane admin listener (/metrics, /_haldir/ingest/canary-trip).
 admin_listen_addr = "127.0.0.1:9090"
 # Isolated data-plane forward-auth listener (/_haldir/check only).
 check_listen_addr = "127.0.0.1:9091"
-proxy_protocol_v2 = false
+proxy_protocol_v2 = {proxy_protocol}
 inline_proxy_permits = 1024
 tarpit_permits = 256
 tarpit_max_body_bytes = 32768
@@ -113,6 +130,103 @@ audit_jsonl_path = {audit}
     ))
 }
 
+/// WordPress and Laravel answer under addresses without script names, plain PHP and JSP often do not.
+fn has_a_script_for_each_page(found: &StackDiscovery, profile: InitProfile) -> bool {
+    let has = |names: [&str; 2]| found.detected_stacks.iter().any(|s| names.contains(&s.as_str()));
+    found.script_pages || profile != InitProfile::Wordpress && has(["php", "java"]) && !has(["wordpress", "laravel"])
+}
+
 fn toml_string(path: &Path) -> Result<String, CliError> {
     Ok(serde_json::to_string(&path.to_string_lossy())?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+    use std::path::Path;
+
+    use haldir_core::{DeploymentMode, HaldirConfig, ScriptProbeGuard, is_probeable_script_path, script_probe_path_hash};
+
+    use super::render_starter_config;
+    use crate::profiles::InitProfile;
+    use crate::stack_detect::{DetectedProxy, StackDiscovery};
+
+    fn generated(profile: InitProfile, stacks: &[&str]) -> HaldirConfig {
+        generated_for(DetectedProxy::Nginx, profile, stacks)
+    }
+
+    fn generated_for(proxy: DetectedProxy, profile: InitProfile, stacks: &[&str]) -> HaldirConfig {
+        let found = StackDiscovery {
+            proxy,
+            profile,
+            detected_stacks: stacks.iter().map(|s| (*s).to_owned()).collect(),
+            suggested_app_dirs: Vec::new(),
+            script_pages: false,
+            forward_auth: proxy.uses_forward_auth(),
+        };
+        let text = render_starter_config(
+            Path::new("/d/haldir.db"), Path::new("/d/host_key"), Path::new("/d/audit.jsonl"),
+            profile, Some(&found),
+        ).expect("render");
+        HaldirConfig::from_toml(&text).expect("valid config")
+    }
+
+    /// Whether opening these pages one after the other, 15 seconds apart, gets a visitor contained.
+    fn is_contained(cfg: &HaldirConfig, paths: &[&str]) -> bool {
+        let ip: IpAddr = "198.51.100.7".parse().expect("ip");
+        let mut guard = ScriptProbeGuard::new();
+        paths.iter().zip(1_u64..).any(|(path, n)| {
+            is_probeable_script_path(path, None)
+                && guard.check_and_record(ip, script_probe_path_hash(path), n * 15_000, cfg.waf.script_probe_threshold)
+        })
+    }
+
+    /// Each file under `deploy/proxies` names in its head what it needs.
+    #[test]
+    fn the_configuration_fits_the_shipped_file_of_the_proxy() {
+        for proxy in [DetectedProxy::Caddy, DetectedProxy::Nginx, DetectedProxy::Apache, DetectedProxy::Traefik,
+            DetectedProxy::Envoy, DetectedProxy::Haproxy, DetectedProxy::K8s, DetectedProxy::None] {
+            let cfg = generated_for(proxy, InitProfile::Default, &[]);
+            let (mode, app) = match proxy {
+                // Apache sends every visitor through Haldir, who saw a decoy instead of the shop.
+                DetectedProxy::Apache => (DeploymentMode::Inline, Some("http://127.0.0.1:3000")),
+                DetectedProxy::None => (DeploymentMode::Standalone, None),
+                _ => (DeploymentMode::ForwardAuth, None),
+            };
+            assert_eq!((cfg.mode, cfg.http.upstream_url.as_deref()), (mode, app), "{proxy:?}");
+            assert_eq!(cfg.http.proxy_protocol_v2, proxy == DetectedProxy::Haproxy, "{proxy:?}");
+        }
+    }
+
+    #[test]
+    fn a_customer_of_a_plain_php_shop_is_not_a_scanner() {
+        for (stacks, extension) in [(&["php"][..], "php"), (&["nodejs", "php"], "php"), (&["java"], "jsp")] {
+            let cfg = generated(InitProfile::Api, stacks);
+            assert!(cfg.waf.enabled, "{stacks:?}");
+            let order = [
+                "product_info", "shopping_cart", "login", "checkout_shipping", "checkout_payment",
+                "checkout_confirmation",
+            ].map(|page| format!("/{page}.{extension}"));
+            assert!(!is_contained(&cfg, &order.each_ref().map(String::as_str)), "{stacks:?}");
+        }
+    }
+
+    /// Their pages have no script names, so whoever asks for six unknown ones is looking for a way in.
+    #[test]
+    fn a_scanner_is_found_where_pages_are_no_scripts() {
+        let probes = ["/ab1.php", "/x7.php", "/wso2.php", "/up.php", "/min.php", "/zz.php"];
+        for (profile, stacks) in [
+            (InitProfile::Wordpress, &["php"][..]),
+            (InitProfile::Api, &["php", "wordpress"]),
+            (InitProfile::Api, &["laravel", "php"]),
+            (InitProfile::Api, &["nodejs"]),
+            // .NET runs no `.aspx` pages on Linux.
+            (InitProfile::Api, &["dotnet"]),
+            (InitProfile::Default, &[]),
+        ] {
+            let cfg = generated(profile, stacks);
+            assert_eq!(cfg.waf.script_probe_threshold, 6, "{stacks:?}");
+            assert!(is_contained(&cfg, &probes), "{stacks:?}");
+        }
+    }
 }

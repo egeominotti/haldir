@@ -1,6 +1,6 @@
 use std::io::SeekFrom;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -14,6 +14,8 @@ use crate::{IngestStats, ObservationSink, TetragonError};
 
 const READ_CHUNK_BYTES: usize = 8 * 1024;
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+/// How long the log may be missing after it was read: a rotation takes a moment.
+const ROTATION_GAP: Duration = Duration::from_secs(5);
 
 /// Waits out I/O errors, such as missing permissions on a log just created: nothing restarts the
 /// reader if it gives up. Warns once until [`Trouble::over`].
@@ -21,11 +23,15 @@ const RETRY_DELAY: Duration = Duration::from_secs(1);
 pub(super) struct Trouble(bool);
 
 impl Trouble {
-    /// Returns whether to stop.
-    pub(super) async fn wait(&mut self, err: &std::io::Error, path: &Path, shutdown: &mut watch::Receiver<bool>) -> bool {
+    fn report(&mut self, err: &std::io::Error, path: &Path) {
         if !std::mem::replace(&mut self.0, true) {
             warn!(error = %err, log = %path.display(), "Tetragon log not readable: no kernel events from it until it is, trying again");
         }
+    }
+
+    /// Returns whether to stop.
+    pub(super) async fn wait(&mut self, err: &std::io::Error, path: &Path, shutdown: &mut watch::Receiver<bool>) -> bool {
+        self.report(err, path);
         wait_poll_or_shutdown(RETRY_DELAY, shutdown).await
     }
 
@@ -66,6 +72,9 @@ pub(super) async fn follow<S: ObservationSink + ?Sized>(
 
     let mut trouble = Trouble::default();
     let mut open: Option<File> = None;
+    // Since when there is no log although there was one.
+    let mut missing: Option<Instant> = None;
+    let mut found = plan.current.is_some();
     if let Some(segment) = plan.current {
         open = Some(open_segment(segment, &mut feed).await?);
     }
@@ -89,9 +98,13 @@ pub(super) async fn follow<S: ObservationSink + ?Sized>(
                         }
                     }
                     open = Some(file);
+                    (found, missing) = (true, None);
                     feed.restart_at(0);
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if !found || missing.get_or_insert_with(Instant::now).elapsed() >= ROTATION_GAP {
+                        trouble.report(&err, path);
+                    }
                     if wait_poll_or_shutdown(poll_interval, shutdown).await {
                         break;
                     }

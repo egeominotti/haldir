@@ -12,9 +12,9 @@ mod output_budget;
 
 use crate::auth_policy::MAX_AUTH_TRIES;
 use crate::persist::{
-    SshState, actor_session_id, evaluate_and_apply, load_actor_vfs, record_auth_attempt,
-    session_vfs_lock,
+    SshState, actor_session_id, evaluate_and_apply, record_auth_attempt, session_vfs_lock,
 };
+use crate::session_limits::MemoryShare;
 use crate::shell::SessionShell;
 use crate::shell_parse::{MAX_LINE_BYTES, command_too_long_reply};
 
@@ -28,7 +28,6 @@ pub(crate) struct HaldirSshHandler {
     session_id: String,
     state: Arc<SshState>,
     shell: SessionShell,
-    vfs_loaded: bool,
     active_channels: Vec<ChannelId>,
     shells: Vec<ShellChannel>,
     output: OutputBudget,
@@ -52,27 +51,18 @@ impl HaldirSshHandler {
             &state.env_canaries.aws_canary.token,
             &state.env_canaries.semantic_nonce,
         );
+        let memory = MemoryShare::new(&state.held_memory);
         Self {
             actor_key,
             session_id,
             state,
             shell: SessionShell::new(initial_vfs),
-            vfs_loaded: false,
             active_channels: Vec::with_capacity(MAX_CHANNELS_PER_SESSION),
             shells: Vec::new(),
-            output: OutputBudget::default(),
+            output: OutputBudget::new(memory),
             failed_auth_attempts: 0,
             tripped_fingerprints: Vec::new(),
             authenticated,
-        }
-    }
-
-    async fn ensure_vfs_loaded(&mut self) {
-        if !self.vfs_loaded {
-            let vfs_lock = session_vfs_lock(&self.state, &self.session_id);
-            let _guard = vfs_lock.lock().await;
-            self.shell.vfs = load_actor_vfs(&self.state, &self.session_id).await;
-            self.vfs_loaded = true;
         }
     }
 
@@ -131,7 +121,6 @@ impl Handler for HaldirSshHandler {
             return Ok(self.record_auth_rejection("password", user, attempt));
         }
         self.shell.set_username(user);
-        self.ensure_vfs_loaded().await;
         Ok(Auth::Accept)
     }
 
@@ -160,7 +149,6 @@ impl Handler for HaldirSshHandler {
         let fingerprint = key.public_key.fingerprint(HashAlg::Sha256).to_string();
         if self.trip_pubkey_canary(&fingerprint).await {
             self.shell.set_username(user);
-            self.ensure_vfs_loaded().await;
             return Ok(Auth::Accept);
         }
 
@@ -174,7 +162,6 @@ impl Handler for HaldirSshHandler {
             return Ok(self.record_auth_rejection("publickey", user, attempt));
         }
         self.shell.set_username(user);
-        self.ensure_vfs_loaded().await;
         Ok(Auth::Accept)
     }
 
@@ -195,6 +182,10 @@ impl Handler for HaldirSshHandler {
             return Ok(());
         }
         let id = channel.id();
+        if !self.output.open(channel).await {
+            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        }
         if !self.active_channels.contains(&id) {
             self.active_channels.push(id);
         }
@@ -237,7 +228,7 @@ impl Handler for HaldirSshHandler {
 
     async fn shell_request(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
         if !self.may_start_program(channel) { return session.channel_failure(channel); }
-        self.ensure_vfs_loaded().await;
+        self.output.begin(session);
         self.shells.push(ShellChannel::new(channel));
         session.channel_success(channel)?;
         self.emit_prompt(channel, session)
@@ -245,11 +236,11 @@ impl Handler for HaldirSshHandler {
 
     async fn exec_request(&mut self, channel: ChannelId, data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
         if !self.may_start_program(channel) { return session.channel_failure(channel); }
+        self.output.begin(session);
         if data.len() > MAX_LINE_BYTES {
             let reply = command_too_long_reply(&self.state.policy().http.allowed_origin);
             return self.emit_exec_reply(channel, reply, session);
         }
-        self.ensure_vfs_loaded().await;
         let cmdline = String::from_utf8_lossy(data);
         let reply = self.shell.execute_line(&self.state, &self.session_id, &self.actor_key, &cmdline, false).await;
         self.emit_exec_reply(channel, reply, session)
@@ -257,18 +248,22 @@ impl Handler for HaldirSshHandler {
 
     async fn data(&mut self, channel: ChannelId, data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
         let Some(shell) = self.shell_channel(channel) else { return Ok(()); };
-        let echo = shell.feed(data)?;
+        let echo = shell.feed(data);
+        self.output.begin(session);
         self.output.send(channel, None, echo, session)?;
         self.run_waiting_lines(channel, session).await
     }
 
     async fn window_adjusted(&mut self, channel: ChannelId, _new_size: u32, session: &mut Session) -> Result<(), Self::Error> {
+        self.output.window_grew(channel).await;
+        self.output.begin(session);
         self.run_waiting_lines(channel, session).await
     }
 
     async fn channel_eof(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
         let Some(shell) = self.shell_channel(channel) else { return Ok(()); };
-        shell.end_input()?;
+        shell.end_input();
+        self.output.begin(session);
         self.run_waiting_lines(channel, session).await
     }
 }

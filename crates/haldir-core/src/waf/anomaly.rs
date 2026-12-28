@@ -11,71 +11,9 @@ pub const MAX_RATE_TRACKED_IPS: usize = 8192;
 const RATE_WINDOW_MS: u64 = 60_000;
 const MAX_HPP_QUERY_PARAMS: usize = 64;
 const HPP_DUPLICATE_CONFLICT_THRESHOLD: u8 = 5;
-const MAX_STATIC_CACHE_QUERY_BYTES: usize = 64;
-const MAX_STATIC_CACHE_QUERY_PARAMS: usize = 3;
-const STATIC_ASSET_EXTENSIONS: [&str; 21] = [
-    "css", "js", "mjs", "png", "jpg", "jpeg", "webp", "gif", "ico", "avif",
-    "woff", "woff2", "ttf", "eot", "otf", "mp4", "webm", "ogg", "mp3", "svg", "map",
-];
-const SCRIPT_PATH_INFO_EXTENSIONS: [&str; 9] = [
-    ".php", ".phtml", ".phar", ".asp", ".aspx", ".jsp", ".cgi", ".pl", ".py",
-];
-
-/// Returns `true` iff this request is a clean `GET`/`HEAD` static-asset fetch (images,
-/// stylesheets, scripts, fonts) without traversal, executable `PATH_INFO` segments, or
-/// non-cache-buster query payloads. Used solely to exempt browser asset bursts from
-/// [`AdaptiveRateGuard`] while keeping syntactic WAF, canary, and ban checks fully enforced.
-pub fn is_clean_static_asset_request(method: &str, path: &str, query: Option<&str>) -> bool {
-    if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
-        return false;
-    }
-    if path.is_empty()
-        || path.contains("..") || path.contains('\\') || path.contains('\0')
-        || path.contains('?') || path.contains('#')
-        || contains_ascii_ci(path, "%2e") || contains_ascii_ci(path, "%2f")
-        || contains_ascii_ci(path, "%5c") || contains_ascii_ci(path, "%00")
-    {
-        return false;
-    }
-    let Some(last_slash) = path.rfind('/') else { return false };
-    let (dir_part, tail) = path.split_at(last_slash);
-    if dir_part.split('/').any(|seg| SCRIPT_PATH_INFO_EXTENSIONS.iter().any(|e| ends_with_ascii_ci(seg, e))) {
-        return false;
-    }
-    let filename = tail.strip_prefix('/').unwrap_or(tail);
-    let Some((stem, ext)) = filename.rsplit_once('.') else { return false };
-    if stem.is_empty()
-        || SCRIPT_PATH_INFO_EXTENSIONS.iter().any(|s| ends_with_ascii_ci(stem, s))
-        || !STATIC_ASSET_EXTENSIONS.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed))
-    {
-        return false;
-    }
-    query.is_none_or(is_clean_static_cache_query)
-}
-
-fn ends_with_ascii_ci(s: &str, lower_suffix: &str) -> bool {
-    s.len() >= lower_suffix.len()
-        && s.get(s.len() - lower_suffix.len()..).is_some_and(|t| t.eq_ignore_ascii_case(lower_suffix))
-}
-
-fn is_clean_static_cache_query(raw_q: &str) -> bool {
-    let q = raw_q.strip_prefix('?').unwrap_or(raw_q);
-    if q.is_empty() { return true; }
-    if q.len() > MAX_STATIC_CACHE_QUERY_BYTES
-        || !q.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'=' | b'&'))
-    {
-        return false;
-    }
-    let mut count = 0usize;
-    for seg in q.split('&') {
-        count += 1;
-        if seg.is_empty() || count > MAX_STATIC_CACHE_QUERY_PARAMS { return false; }
-    }
-    true
-}
 
 /// Detects high-confidence impossible HTTP/browser protocol contradictions and severe
-/// HTTP Parameter Pollution (0% FP on real Chrome, Firefox, Safari, Googlebot, curl, APIs).
+/// HTTP Parameter Pollution.
 pub fn detect_protocol_anomaly(req: &WafRequestView<'_>) -> Option<WafFinding> {
     let (mut chrome, mut firefox, mut accept_html, mut accept_lang) = (false, false, false, false);
     let (mut seen_host, mut bad_host, mut ctrl_chars) = (false, false, false);
@@ -128,7 +66,8 @@ fn detect_hpp(raw_q: &str) -> Option<WafFinding> {
 
     for seg in q.split('&') {
         if seg.is_empty() { continue; }
-        param_count = param_count.saturating_add(1);
+        let (name, val) = seg.split_once('=').unwrap_or((seg, ""));
+        param_count = param_count.saturating_add(usize::from(!is_list_element(name.as_bytes())));
         if param_count > MAX_HPP_QUERY_PARAMS {
             return Some(WafFinding {
                 kind: WafFindingKind::ProtocolAnomaly,
@@ -136,13 +75,14 @@ fn detect_hpp(raw_q: &str) -> Option<WafFinding> {
                 location: "query",
             });
         }
-        let (name, val) = seg.split_once('=').unwrap_or((seg, ""));
         if name.is_empty() || name.ends_with("[]") || ends_with_encoded_brackets(name) {
             continue;
         }
         if let Some(entry) = slots.get_mut(..used).and_then(|s| s.iter_mut().find(|e| e.0 == name)) {
             entry.2 = entry.2.saturating_add(1);
-            if entry.1 != val { entry.3 = true; }
+            // Shoppers tick several sizes of one filter. An `id` names one thing, and comments hide
+            // the commas with which some servers join the copies.
+            if entry.1 != val && names_one_thing(name) || holds_comment_mark(val) { entry.3 = true; }
             if entry.2 >= HPP_DUPLICATE_CONFLICT_THRESHOLD && entry.3 {
                 return Some(WafFinding {
                     kind: WafFindingKind::ProtocolAnomaly,
@@ -173,7 +113,7 @@ fn has_illegal_header_ctrl(s: &str, allow_tab: bool) -> bool {
     s.bytes().any(|b| (b < 0x20 && !(allow_tab && b == b'\t')) || b == 0x7f)
 }
 
-fn contains_ascii_ci(haystack: &str, lower_needle: &str) -> bool {
+pub(super) fn contains_ascii_ci(haystack: &str, lower_needle: &str) -> bool {
     let (h, n) = (haystack.as_bytes(), lower_needle.as_bytes());
     !n.is_empty()
         && h.len() >= n.len()
@@ -181,6 +121,23 @@ fn contains_ascii_ci(haystack: &str, lower_needle: &str) -> bool {
             h.get(i..i + n.len())
                 .is_some_and(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b))
         })
+}
+
+/// `size[3]` or `item%5B7%5D`: forms of WordPress and others have hundreds of them.
+pub(super) fn is_list_element(name: &[u8]) -> bool {
+    let has = |raw: &[u8], encoded: &[u8]| name.windows(raw.len()).any(|w| w == raw) || name.windows(encoded.len()).any(|w| w.eq_ignore_ascii_case(encoded));
+    has(b"[", b"%5b") && (name.ends_with(b"]") || name.len() >= 3 && name.get(name.len() - 3..).is_some_and(|s| s.eq_ignore_ascii_case(b"%5d")))
+}
+
+fn names_one_thing(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.get(..2).is_some_and(|w| w.eq_ignore_ascii_case(b"id")) && !bytes.get(2).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+}
+
+/// `/*` in front of a comma or `*/` behind it, but not the `*/*` of a list of media types.
+fn holds_comment_mark(value: &str) -> bool {
+    let plain = value.to_ascii_lowercase().replace("%2f", "/").replace("%2a", "*").replace("*/*", "");
+    plain.contains("/*") || plain.contains("*/")
 }
 
 fn ends_with_encoded_brackets(name: &str) -> bool {
@@ -200,6 +157,12 @@ impl RateBucket {
     }
 }
 
+/// Whether a window from `start_ms` is over, or starts in the future because the clock was set back
+/// since then. Parallel requests can be counted slightly out of order, hence the second.
+pub(super) const fn is_window_over(start_ms: u64, now_ms: u64, length_ms: u64) -> bool {
+    now_ms.saturating_sub(start_ms) >= length_ms || start_ms.saturating_sub(now_ms) > 1_000
+}
+
 /// Returns `true` when inserting an untracked canonical IP must evict an existing bucket first.
 pub(super) const fn needs_eviction(tracked_ips: usize, key_present: bool) -> bool {
     !key_present && tracked_ips >= MAX_RATE_TRACKED_IPS
@@ -212,12 +175,11 @@ pub(super) fn record_rate_bucket_hit(bucket: &mut RateBucket, now_ms: u64, limit
     if limit_rpm == 0 {
         return false;
     }
-    let elapsed = now_ms.saturating_sub(bucket.window_start_ms);
-    if elapsed >= RATE_WINDOW_MS.saturating_mul(2) {
+    if is_window_over(bucket.window_start_ms, now_ms, RATE_WINDOW_MS.saturating_mul(2)) {
         bucket.window_start_ms = now_ms;
         bucket.prev_count = 0;
         bucket.curr_count = 0;
-    } else if elapsed >= RATE_WINDOW_MS {
+    } else if now_ms.saturating_sub(bucket.window_start_ms) >= RATE_WINDOW_MS {
         bucket.prev_count = bucket.curr_count;
         bucket.curr_count = 0;
         bucket.window_start_ms = bucket.window_start_ms.saturating_add(RATE_WINDOW_MS);
@@ -266,7 +228,7 @@ impl AdaptiveRateGuard {
     fn evict_for_capacity(&mut self, now_ms: u64) {
         let expire_after = RATE_WINDOW_MS.saturating_mul(2);
         self.buckets
-            .retain(|_, b| now_ms.saturating_sub(b.window_start_ms) < expire_after);
+            .retain(|_, b| !is_window_over(b.window_start_ms, now_ms, expire_after));
         if self.buckets.len() >= MAX_RATE_TRACKED_IPS
             && let Some(oldest_ip) = self
                 .buckets

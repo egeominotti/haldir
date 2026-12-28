@@ -5,10 +5,10 @@ use ipnet::IpNet;
 use proptest::prelude::*;
 
 use haldir_core::actor::{
-    ActorKey, canonical_ip, compute_http_fingerprint, resolve_client_ip, resolve_ja4,
+    ActorKey, canonical_ip, compute_http_fingerprint, parse_forwarded_ip, resolve_client_ip, resolve_ja4,
     validate_ja4_trusted,
 };
-use haldir_core::canonical::{CanonicalError, normalize_path, normalize_path_cow};
+use haldir_core::canonical::{CanonicalError, CanonicalPath, MAX_PATH_BYTES, normalize_path, normalize_path_cow};
 use haldir_core::policy::{BlockedAiSink, DeploymentMode, HaldirConfig};
 use haldir_core::proxy_v2::{ProxyV2Error, ProxyV2Parse, parse_proxy_v2_header};
 
@@ -160,6 +160,32 @@ fn test_normalize_path_rejects_null_byte_and_overlong() {
     ));
     assert_eq!(normalize_path_cow("/a\0/"), Err(CanonicalError::NullByte));
     assert_eq!(normalize_path_cow("/a/%00"), Err(CanonicalError::NullByte));
+}
+
+/// One wrong digit, in either case, would hide a path from the rules.
+#[test]
+fn every_percent_escape_stands_for_its_own_byte() {
+    for ch in (1..=0x7ff).chain(0xffe0..0x1_0010).filter_map(char::from_u32) {
+        let plain = normalize_path(&format!("/a{ch}b"));
+        let mut utf8 = [0u8; 4];
+        let bytes = ch.encode_utf8(&mut utf8).bytes();
+        let lower: String = bytes.clone().map(|b| format!("%{b:02x}")).collect();
+        let upper: String = bytes.map(|b| format!("%{b:02X}")).collect();
+        assert_eq!(normalize_path(&format!("/a{lower}b")), plain, "{lower}");
+        assert_eq!(normalize_path(&format!("/a{upper}b")), plain, "{upper}");
+    }
+}
+
+#[test]
+fn a_canonical_path_reads_as_written_up_to_the_longest_one() {
+    let longest = format!("/{}", "a".repeat(MAX_PATH_BYTES - 1));
+    let path = CanonicalPath::try_from(longest.clone()).expect("allowed length");
+    assert_eq!((path.as_ref(), path.to_string()), (longest.as_str(), longest.clone()));
+    let too_long = CanonicalError::TooLong { len: MAX_PATH_BYTES + 1, max: MAX_PATH_BYTES };
+    assert_eq!(CanonicalPath::try_from(longest + "a"), Err(too_long.clone()));
+    let doubled = |len: usize| format!("//{}", "a".repeat(len - 2));
+    assert_eq!(normalize_path_cow(&doubled(MAX_PATH_BYTES)).expect("allowed length").len(), MAX_PATH_BYTES - 1);
+    assert_eq!(normalize_path_cow(&doubled(MAX_PATH_BYTES + 1)), Err(too_long));
 }
 
 #[test]
@@ -795,6 +821,36 @@ fn mapped_ipv6_cidrs_in_allowlist_and_trusted_proxies_match_ipv4_clients() {
 }
 
 #[test]
+fn forwarded_addresses_are_read_with_a_port_and_brackets() {
+    for (raw, read) in [
+        ("203.0.113.9", Some("203.0.113.9")),
+        (" 203.0.113.9:50123 ", Some("203.0.113.9")),
+        ("2001:db8::9", Some("2001:db8::9")),
+        ("[2001:db8::9]", Some("2001:db8::9")),
+        ("[2001:db8::9]:50123", Some("2001:db8::9")),
+        ("[::ffff:203.0.113.9]:50123", Some("203.0.113.9")),
+        ("", None),
+        ("unknown", None),
+        ("203.0.113.9:", None),
+        ("203.0.113.9:70000", None),
+        ("203.0.113.9:80:80", None),
+        ("203.0.113.9 198.51.100.1", None),
+        ("[203.0.113.9]", None),
+        ("[2001:db8::9", None),
+        ("shop.example:443", None),
+    ] {
+        assert_eq!(parse_forwarded_ip(raw), read.map(|ip| ip.parse().unwrap()), "{raw:?}");
+    }
+
+    let trusted: Vec<IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
+    let resolve = |header| resolve_client_ip("10.0.0.1".parse().unwrap(), Some(header), &trusted).to_string();
+    assert_eq!(resolve("203.0.113.9:50123, 10.0.0.4"), "203.0.113.9");
+    // What a visitor wrote stands further left than the address that the proxy added.
+    assert_eq!(resolve("198.51.100.1:1, 203.0.113.9:50123, 10.0.0.4:443"), "203.0.113.9");
+    assert_eq!(resolve("198.51.100.1, unknown, 10.0.0.4"), "10.0.0.4", "an unreadable hop ends the search");
+}
+
+#[test]
 fn mapped_ipv6_peer_cidrs_are_read_as_the_ipv4_networks_they_name() {
     let peers = |list: &str| {
         let text = format!("[http]\npeer_allowed_cidrs = [{list}]\n");
@@ -815,4 +871,17 @@ fn native_networks_in_policy_lists_stay_as_written() {
     let nets = |list: &[&str]| list.iter().map(|n| n.parse::<IpNet>().unwrap()).collect::<Vec<_>>();
     assert_eq!(cfg.allowlist_cidrs, nets(&["127.0.0.1/8", "2001:db8::1/32", "::ffff:0:0/95"]));
     assert_eq!(cfg.trusted_proxies, nets(&["127.0.0.1/8", "2001:db8::1/64"]));
+}
+
+/// `/` in `exclude_paths` switches the WAF off. That is allowed, but nobody was told.
+#[test]
+fn excluding_the_whole_site_from_the_waf_is_reported() {
+    let notices = |waf: &str| {
+        let cfg = HaldirConfig::from_toml(&format!("[waf]\n{waf}\n")).expect("config");
+        cfg.notices().into_iter().map(|(section, _)| section).collect::<Vec<_>>()
+    };
+    assert_eq!(notices("enabled = true\nexclude_paths = [\"/health\", \"/\"]"), ["waf"]);
+    assert_eq!(notices("enabled = true\nexclude_paths = [\"/a/..\"]"), ["waf"]);
+    assert!(notices("enabled = true\nexclude_paths = [\"/health\", \"/wp-admin/\"]").is_empty());
+    assert!(notices("enabled = false\nexclude_paths = [\"/\"]").is_empty());
 }

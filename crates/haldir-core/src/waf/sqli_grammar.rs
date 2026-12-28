@@ -1,4 +1,5 @@
-use super::sqli_lexer::{SqlTok, TokTag, TokenRing};
+use super::sqli_probes::{asks_with_call, match_probe};
+use super::sqli_tokens::{SqlTok, TokTag, TokenRing};
 
 /// Evaluates grammatical SQLi fingerprints over a bounded `[SqlTok; 32]` token ring.
 pub(super) fn match_sqli_tokens(r: &mut TokenRing) -> Option<&'static str> {
@@ -17,7 +18,7 @@ pub(super) fn match_sqli_tokens(r: &mut TokenRing) -> Option<&'static str> {
             if r.tok(j) == Some(SqlTok::LParen) {
                 j = skip_comments(r, j + 1);
             }
-            if r.tok(j) == Some(SqlTok::Select) {
+            if r.tok(j) == Some(SqlTok::Select) && !is_union_in_text(r, i) {
                 return Some("sqli:union_select");
             }
         }
@@ -36,11 +37,28 @@ pub(super) fn match_sqli_tokens(r: &mut TokenRing) -> Option<&'static str> {
         if tok == SqlTok::Semicolon && matches_stacked_query(r, i, quote_broken) {
             return Some("sqli:stacked_query");
         }
+        if let Some(found) = match_probe(r, i) { return Some(found); }
     }
     if matches_boolean_tautology(r, quote_broken) {
         return Some("sqli:boolean_tautology");
     }
     None
+}
+
+pub(super) fn number_tag(digits: Option<&[u8]>) -> TokTag {
+    match digits {
+        Some([b'1', b'8' | b'9', _, _] | [b'2', b'0', _, _]) => TokTag::Year,
+        _ => TokTag::None,
+    }
+}
+
+/// `European Union Select Committee`: only words from start to end. A database takes no column without
+/// a `from`, and what does without one (a number, a call, a variable) is no word.
+fn is_union_in_text(r: &TokenRing, union: usize) -> bool {
+    let is_word = |k: usize| r.tok(k) == Some(SqlTok::Ident);
+    r.only_words && !r.quoted && r.dropped.is_none() && !r.is_full()
+        && union > 0
+        && (0..r.len).all(|k| k == union || k == union + 1 || is_word(k))
 }
 
 /// A call written like code: `(` touches the name and no word stands in front. In text a space
@@ -68,6 +86,10 @@ fn is_sleep_call(r: &TokenRing, func: usize) -> bool {
         // `and sleep(id)` and `1-sleep(5 div 1)`, but not `retry().sleep(delay)`.
         _ if sql_prev && is_glued_call(r, func) => true,
         Some(SqlTok::Number) if is_glued_call(r, func) => true,
+        // `The Big Sleep (1946)`
+        _ if r.tag(arg) == TokTag::Year && r.tag(func + 1) != TokTag::GluedParen
+            && r.tok(arg + 1) == Some(SqlTok::RParen)
+            && matches!(r.prev(func), None | Some(SqlTok::Ident)) => false,
         // An argument that is longer than the ring is no text either.
         None => r.is_leaving(func),
         Some(SqlTok::Number) => {
@@ -193,7 +215,7 @@ fn tautology_after(r: &TokenRing, start: usize, quote_broken: bool) -> bool {
     }
     // After other operands, `5+4^2=21` is arithmetic and `2-3 or 4 -- as you like` is text.
     let strict = r.prev(start).is_some() && (quote_broken || r.tok(start) == Some(SqlTok::Number));
-    if strict && r.tag(idx) == TokTag::Caret { return false; }
+    if r.tag(idx) == TokTag::Caret && (strict || (quote_broken && !r.caret_joins)) { return false; }
     let is_xor = matches!(r.tag(idx), TokTag::Xor | TokTag::Caret);
     let mut lhs = skip_comments(r, idx + 1);
     let mut opened = false;
@@ -202,15 +224,18 @@ fn tautology_after(r: &TokenRing, start: usize, quote_broken: bool) -> bool {
         lhs = skip_comments(r, lhs + 1);
     }
     // Without the parenthesis it is text: `Click "Settings" and select "Privacy"`.
-    if opened && r.tok(lhs) == Some(SqlTok::Select) {
+    if (opened && r.tok(lhs) == Some(SqlTok::Select)) || asks_with_call(r, lhs) {
         return true;
     }
+    // `2^3=8` is arithmetic as well.
+    if !quote_broken && r.tag(idx) == TokTag::Caret && r.tok(lhs) == Some(SqlTok::Number) { return false; }
     if quote_broken && is_xor && !strict && is_atom(r, lhs) {
         return true;
     }
     if is_atom(r, lhs) {
         let mut op = lhs + 1;
-        while r.tok(op) == Some(SqlTok::RParen) {
+        // `or 2+872-872-1=0+0+0+1`
+        while r.tok(op) == Some(SqlTok::RParen) || (r.tok(lhs) == Some(SqlTok::Number) && r.tok(op) == Some(SqlTok::Number)) {
             op += 1;
         }
         if r.tok(op) == Some(SqlTok::CompOp) {
@@ -223,7 +248,8 @@ fn tautology_after(r: &TokenRing, start: usize, quote_broken: bool) -> bool {
             }
         }
         if r.tok(op) == Some(SqlTok::Comment) && r.tok(lhs) != Some(SqlTok::String) {
-            return !strict || r.tag(op) == TokTag::Terminator;
+            // Behind plain numbers it can be a remark: `3 or 4 -- whichever you have in stock`.
+            return (quote_broken && !strict) || r.tag(op) == TokTag::Terminator;
         }
     }
     quote_broken

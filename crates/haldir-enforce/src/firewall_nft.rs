@@ -60,6 +60,30 @@ pub fn render_nft_bootstrap(allowlist: &[IpNet]) -> String {
 /// Fails unless the chain is there. Changes nothing.
 pub(crate) const LIST_CHAIN: [&str; 5] = ["list", "chain", "inet", "haldir", CHAIN];
 
+/// The table with all entries.
+pub(crate) const LIST_TABLE: [&str; 4] = ["list", "table", "inet", "haldir"];
+
+/// The table without its entries, and with the numbers that the kernel gave to it and its parts.
+pub(crate) const LIST_HANDLE: [&str; 6] = ["-a", "-t", "list", "table", "inet", "haldir"];
+
+/// The number of the table from the output of [`LIST_HANDLE`]. One that is made anew gets another.
+pub(crate) fn listed_handle(listing: &str) -> Option<u64> {
+    let table = listing.lines().find(|line| line.starts_with("table "))?;
+    table.split_once("# handle ")?.1.trim().parse().ok()
+}
+
+/// The targets of the entries in the output of [`LIST_TABLE`]. Haldir gives each of them a timeout,
+/// so those without one are of somebody else.
+pub(crate) fn listed_targets(listing: &str) -> Vec<IpNet> {
+    let sets = listing.split("elements = {").skip(1).filter_map(|rest| rest.split('}').next());
+    let target = |element: &str| {
+        let mut words = element.split_whitespace();
+        let target = words.next().filter(|_| words.next() == Some("timeout"))?;
+        target.parse().ok().or_else(|| target.parse::<IpAddr>().ok().map(IpNet::from))
+    };
+    sets.flat_map(|set| set.split(',')).filter_map(target).collect()
+}
+
 const fn prefix_set(v4: bool) -> &'static str {
     if v4 { "blocked_net_v4" } else { "blocked_net_v6" }
 }
@@ -191,6 +215,41 @@ mod tests {
         let pieces = without_overlap(given);
         assert_eq!(pieces.len(), MAX_PREFIXES);
         assert_eq!(pieces.iter().filter(|(_, ends)| *ends == 500).count(), 20_000);
+    }
+
+    #[test]
+    fn a_listing_tells_which_table_it_is_and_what_haldir_has_blocked_in_it() {
+        // Written by nft 1.1.3.
+        let listing = "table inet haldir { # handle 12
+\tset blocked_v4 { # handle 1
+\t\ttype ipv4_addr
+\t\tflags timeout
+\t\telements = { 192.0.2.1 timeout 1d expires 23h59m39s780ms,
+\t\t\t     192.0.2.99 }
+\t}
+
+\tset blocked_v6 { # handle 2
+\t\ttype ipv6_addr
+\t\tflags timeout
+\t}
+
+\tset blocked_net_v4 { # handle 3
+\t\ttype ipv4_addr
+\t\tflags interval,timeout
+\t\telements = { 198.51.100.0/24 timeout 1d expires 23h59m39s820ms, 203.0.113.7 timeout 50s expires 49s992ms }
+\t}
+
+\tset blocked_net_v6 { # handle 4
+\t\ttype ipv6_addr
+\t\tflags interval,timeout
+\t\telements = { 2001:db8::/33 timeout 1m40s expires 1m39s992ms }
+\t}
+}
+";
+        let blocked = ["192.0.2.1/32", "198.51.100.0/24", "203.0.113.7/32", "2001:db8::/33"];
+        assert_eq!(listed_targets(listing), blocked.map(|net| net.parse::<IpNet>().expect("net")));
+        assert_eq!(listed_handle(listing), Some(12));
+        assert_eq!(listed_handle("table inet haldir {\n\tset blocked_v4 { # handle 1\n"), None);
     }
 
     #[test]

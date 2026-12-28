@@ -336,6 +336,445 @@ async fn test_real_ssh_small_window_client_still_gets_complete_output() {
     pot.stop().await;
 }
 
+/// A TCP relay for one client that counts what the server sends.
+async fn counting_relay(upstream: SocketAddr) -> (SocketAddr, Arc<std::sync::atomic::AtomicU64>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind relay");
+    let addr = listener.local_addr().expect("relay addr");
+    let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counter = Arc::clone(&sent);
+    tokio::spawn(async move {
+        let (client, _) = listener.accept().await.expect("accept");
+        let server = TcpStream::connect(upstream).await.expect("connect upstream");
+        let (mut from_client, mut to_client) = client.into_split();
+        let (mut from_server, mut to_server) = server.into_split();
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut from_client, &mut to_server).await;
+        });
+        let mut buf = vec![0u8; 64 * 1024];
+        while let Ok(n @ 1..) = from_server.read(&mut buf).await {
+            counter.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            if to_client.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+        }
+    });
+    (addr, sent)
+}
+
+#[tokio::test]
+async fn test_real_ssh_tiny_client_packet_size_does_not_multiply_output() {
+    let pot = Honeypot::start(vec![], |_| {});
+    let mut setup = pot.login("deploy").await;
+    let (_, _, code) = exec(&mut setup, &format!("echo {} > /tmp/c", "A".repeat(3800))).await;
+    assert_eq!(code, Some(0));
+
+    let (relay, sent) = counting_relay(pot.addr).await;
+    let cfg = client::Config {
+        maximum_packet_size: 1,
+        window_size: 64 << 20,
+        ..client::Config::default()
+    };
+    let mut session = client::connect(Arc::new(cfg), relay, NoopClient).await.expect("connect");
+    assert!(session.authenticate_password("deploy", "pw").await.expect("auth").success());
+    // Refusing such a channel is a correct answer.
+    let Ok(mut channel) = session.channel_open_session().await else {
+        return pot.stop().await;
+    };
+    let before = sent.load(std::sync::atomic::Ordering::Relaxed);
+    let cmd = format!("cat{}", " /tmp/c".repeat(17));
+    channel.exec(true, cmd.as_bytes()).await.expect("exec");
+    let t = collect(&mut channel, Duration::from_secs(60)).await;
+    let wire = sent.load(std::sync::atomic::Ordering::Relaxed) - before;
+    // A packet for every byte would take 36 bytes or more each, 2.3 MB.
+    assert!(wire < 1 << 20, "{} bytes of output became {wire} bytes", t.stdout.len());
+    pot.stop().await;
+}
+
+#[tokio::test]
+async fn test_real_ssh_shut_window_hides_no_tiny_packet_size() {
+    let pot = Honeypot::start(vec![], |_| {});
+    let mut setup = pot.login("deploy").await;
+    let (_, _, code) = exec(&mut setup, &format!("echo {} > /tmp/c", "A".repeat(3800))).await;
+    assert_eq!(code, Some(0));
+
+    // The window is shut, so nobody can tell what size of packet this client asked for. A small
+    // output waits for it, but not one that could become megabytes of packets.
+    let stalled = pot.login_with_window("deploy", 0).await;
+    let channel = stalled.channel_open_session().await.expect("channel");
+    channel.exec(true, "cat /etc/passwd").await.expect("small exec");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!stalled.is_closed(), "a small output may wait");
+    let channel = stalled.channel_open_session().await.expect("channel");
+    let cmd = format!("cat{}", " /tmp/c".repeat(17));
+    channel.exec(true, cmd.as_bytes()).await.expect("big exec");
+    for _ in 0..100 {
+        if stalled.is_closed() {
+            return pot.stop().await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("64 KiB wait for a client that may want a packet for every byte");
+}
+
+/// A TCP relay that stops handing on what the server sends once the flag is set.
+async fn stalling_relay(upstream: SocketAddr) -> (SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind relay");
+    let addr = listener.local_addr().expect("relay addr");
+    let stalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&stalled);
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let server = TcpStream::connect(upstream).await.expect("connect upstream");
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_server, mut to_server) = server.into_split();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut from_client, &mut to_server).await;
+            });
+            let flag = Arc::clone(&flag);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    let Ok(n @ 1..) = from_server.read(&mut buf).await else { return };
+                    if to_client.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (addr, stalled)
+}
+
+#[tokio::test]
+async fn test_real_ssh_output_nobody_takes_is_bounded_over_all_sessions() {
+    const SESSIONS: usize = 8;
+    let pot = Honeypot::start(vec![], |_| {});
+    let mut other = pot.login("deploy").await;
+    let fill = format!("echo -n '{}' > /tmp/n", "\n".repeat(4000));
+    assert_eq!(exec(&mut other, &fill).await.2, Some(0));
+    let join = format!("cat{} > /tmp/m", " /tmp/n".repeat(16));
+    assert_eq!(exec(&mut other, &join).await.2, Some(0));
+
+    let (relay, stalled) = stalling_relay(pot.addr).await;
+    let cfg = Arc::new(client::Config { window_size: 1 << 28, ..client::Config::default() });
+    let mut shells = Vec::new();
+    for _ in 0..SESSIONS {
+        let mut session = client::connect(Arc::clone(&cfg), relay, NoopClient).await.expect("connect");
+        assert!(session.authenticate_password("deploy", "pw").await.expect("auth").success());
+        let shell = open_shell(&mut session, true).await;
+        shells.push((session, shell));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stalled.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    let mut finished = 0;
+    for (i, (_session, shell)) in shells.iter().enumerate() {
+        let script = format!("{}mkdir /tmp/last{i}\n", "cat /tmp/m\n".repeat(62));
+        shell.data(script.as_bytes()).await.expect("send script");
+        let mut done = false;
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let (listing, _, _) = exec(&mut other, "ls /tmp").await;
+            if listing.lines().any(|l| l == format!("last{i}")) {
+                done = true;
+                break;
+            }
+        }
+        if !done {
+            break;
+        }
+        finished += 1;
+    }
+    // 62 x 64000 newlines leave as 7.9 MB of CRLF per session, and nobody took any of it.
+    assert!(finished < SESSIONS, "{finished} sessions hold about 8 MB each of output nobody took");
+
+    // Another client still gets its output, also with several lines at once.
+    let mut shell = open_shell(&mut other, true).await;
+    shell.data("cat /tmp/n\ncat /tmp/n\nexit\n".as_bytes()).await.expect("send");
+    let t = collect(&mut shell, Duration::from_secs(20)).await;
+    assert!(t.closed && t.stdout.matches("\r\n").count() > 8000, "the other client was cut off");
+
+    // What the stalled sessions held is free again once they are gone.
+    drop(shells);
+    stalled.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut finished = 0;
+    for _ in 0..100 {
+        let mut session = pot.login_with_window("deploy", 1 << 28).await;
+        let mut shell = open_shell(&mut session, true).await;
+        let script = format!("{}exit\n", "cat /tmp/m\n".repeat(60));
+        shell.data(script.as_bytes()).await.expect("send script");
+        let done = collect(&mut shell, Duration::from_secs(60)).await.closed;
+        finished = if done && !session.is_closed() { finished + 1 } else { 0 };
+        if finished == SESSIONS {
+            return pot.stop().await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("sessions that ended still count");
+}
+
+/// A TCP relay for one client. From the first change of the switch on it takes nothing more from the
+/// server, and from the second one on it sends the server bytes of its own, as fast as they go.
+/// The answer of the task: how much of the server's output had reached the relay without being
+/// taken, and how many bytes the server accepted.
+async fn hostile_relay(
+    upstream: SocketAddr,
+    mut switch: watch::Receiver<u8>,
+) -> (SocketAddr, tokio::task::JoinHandle<(usize, usize)>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind relay");
+    let addr = listener.local_addr().expect("relay addr");
+    let task = tokio::spawn(async move {
+        let (client, _) = listener.accept().await.expect("accept");
+        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+        // What waits here is not in the server.
+        socket.set_send_buffer_size(16 * 1024).expect("small send buffer");
+        let server = socket.connect(upstream).await.expect("connect upstream");
+        let (mut from_client, mut to_client) = client.into_split();
+        let (mut from_server, mut to_server) = server.into_split();
+        let mut stalled = switch.clone();
+        let down = tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::io::copy(&mut from_server, &mut to_client) => {}
+                _ = stalled.wait_for(|at| *at >= 1) => {}
+            }
+            (from_server, to_client) // Keeps both ends open.
+        });
+        tokio::select! {
+            _ = tokio::io::copy(&mut from_client, &mut to_server) => {}
+            _ = switch.wait_for(|at| *at >= 2) => {}
+        }
+        let (mut from_server, _to_client) = down.await.expect("down");
+        let mut waiting = vec![0u8; 16 << 20];
+        let arrived = tokio::time::timeout(Duration::from_secs(1), from_server.peek(&mut waiting)).await;
+        let arrived = arrived.map_or(0, |bytes| bytes.expect("peek"));
+        let mut sent = 0;
+        let chunk = [0u8; 16 * 1024];
+        while let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(1), to_server.write(&chunk)).await {
+            sent += n;
+        }
+        (arrived, sent)
+    });
+    (addr, task)
+}
+
+/// Linux counts what waits in sockets towards the memory limit of the service, and lets it grow to
+/// several megabytes for each connection.
+#[tokio::test]
+async fn test_real_ssh_sockets_of_a_stalled_client_hold_little() {
+    const LINES: usize = 100;
+    // More output than the sockets of both ends take together, 6 and 4 MB with the settings of Linux.
+    const LINES_NOT_TAKEN: usize = 300;
+    let pot = Honeypot::start(vec![], |_| {});
+    let mut other = pot.login("deploy").await;
+    let fill = format!("echo -n '{}' > /tmp/a", "a".repeat(3900));
+    assert_eq!(exec(&mut other, &fill).await.2, Some(0));
+    let join = format!("cat{} > /tmp/m", " /tmp/a".repeat(16));
+    assert_eq!(exec(&mut other, &join).await.2, Some(0));
+
+    let (switch, seen) = watch::channel(0u8);
+    let (relay, flooded) = hostile_relay(pot.addr, seen).await;
+    let cfg = client::Config { window_size: 1 << 28, ..client::Config::default() };
+    let mut session = client::connect(Arc::new(cfg), relay, NoopClient).await.expect("connect");
+    assert!(session.authenticate_password("deploy", "pw").await.expect("auth").success());
+    // A fast transfer in both directions first: the buffers grow with it.
+    let upload = session.channel_open_session().await.expect("channel");
+    for _ in 0..256 {
+        upload.data(&[0u8; 32 * 1024][..]).await.expect("upload");
+    }
+    let mut shell = open_shell(&mut session, true).await;
+    // Typed by a task of its own: the client stops when it has to send and nobody takes its messages.
+    let mut input = shell.make_writer();
+    tokio::spawn(async move {
+        for _ in 0..LINES {
+            input.write_all(b"cat /tmp/m\n").await.expect("send");
+        }
+    });
+    let mut taken = 0;
+    while taken < LINES * 62_400 {
+        let msg = tokio::time::timeout(Duration::from_secs(20), shell.wait()).await.expect("output");
+        if let Some(ChannelMsg::Data { data }) = msg {
+            taken += data.len();
+        }
+    }
+
+    // The client stalls. Every line in a packet of its own, so that each is within all limits.
+    switch.send(1).expect("stall");
+    for i in 0..LINES_NOT_TAKEN {
+        shell.data(format!("cat /tmp/m; mkdir /tmp/d{i}\n").as_bytes()).await.expect("send");
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (listing, _, _) = exec(&mut other, "ls /tmp").await;
+    let written = listing.lines().filter(|name| name.starts_with('d')).count() * 62_400;
+    switch.send(2).expect("flood");
+    let (arrived, received) = tokio::time::timeout(Duration::from_secs(30), flooded).await.expect("limit").expect("relay");
+    let held = written.saturating_sub(arrived);
+    // macOS keeps about 500 KiB of input for a buffer of this size. Without the bound it is several MB.
+    let limit = if cfg!(target_os = "linux") { 512 * 1024 } else { 1024 * 1024 };
+    assert!(
+        held < limit && received < limit,
+        "a client that takes nothing left {held} bytes of output and {received} bytes of input in the server"
+    );
+    pot.stop().await;
+}
+
+/// The connections to `port` that the system still has although the server has closed them, by what waits on each.
+#[cfg(target_os = "linux")]
+fn left_behind(port: u16) -> Vec<usize> {
+    let (table, port) = (std::fs::read_to_string("/proc/net/tcp").expect("table"), format!(":{port:04X}"));
+    let waits = |line: &str| {
+        let field: Vec<&str> = line.split_whitespace().collect();
+        let queue = usize::from_str_radix(field.get(4)?.split(':').next()?, 16).ok()?;
+        (field.get(1)?.ends_with(&port) && *field.get(9)? == "0" && queue > 1).then_some(queue)
+    };
+    table.lines().skip(1).filter_map(waits).collect()
+}
+
+/// No limit counts these any more, but the memory of the service holds what the client has not taken.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_real_ssh_ended_sessions_leave_nothing_in_the_system() {
+    let pot = Honeypot::start(vec![], |_| {});
+    let mut other = pot.login("deploy").await;
+    let fill = format!("echo -n '{}' > /tmp/a", "a".repeat(3900));
+    assert_eq!(exec(&mut other, &fill).await.2, Some(0));
+    let join = format!("cat{} > /tmp/m", " /tmp/a".repeat(16));
+    assert_eq!(exec(&mut other, &join).await.2, Some(0));
+    let (relay, stalled) = stalling_relay(pot.addr).await;
+    let mut sessions = Vec::new();
+    for _ in 0..4 {
+        let cfg = client::Config { window_size: 1 << 28, ..client::Config::default() };
+        let mut session = client::connect(Arc::new(cfg), relay, NoopClient).await.expect("connect");
+        assert!(session.authenticate_password("deploy", "pw").await.expect("auth").success());
+        let shell = open_shell(&mut session, true).await;
+        sessions.push((session, shell));
+    }
+    stalled.store(true, std::sync::atomic::Ordering::Relaxed);
+    // Little enough that all of it is in the sockets of both ends, and none in the session.
+    for _ in 0..3 {
+        for (_, shell) in &sessions { shell.data(&b"cat /tmp/m\n"[..]).await.expect("send"); }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The relay tells the server that the clients have gone, and still takes nothing from it.
+    for (session, _) in &sessions {
+        session.disconnect(russh::Disconnect::ByApplication, "", "en").await.expect("say goodbye");
+    }
+    drop(sessions);
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(left_behind(pot.addr.port()), Vec::<usize>::new(), "bytes on connections that nobody counts");
+    pot.stop().await;
+}
+
+/// HTTP takes half of the memory of the service. What the sessions can hold has to fit into the
+/// rest, or both together have the daemon killed.
+#[tokio::test]
+async fn test_real_ssh_sessions_fit_into_the_memory_of_the_service() {
+    let served = async |limit: Option<u64>| {
+        let pot = Honeypot::start(vec![], |cfg| {
+            cfg.policy.ssh.proxy_protocol_v2 = true;
+            cfg.policy.trusted_proxies = vec!["127.0.0.0/8".parse().expect("cidr")];
+            *cfg = cfg.clone().with_memory_limit(limit);
+        });
+        let mut open = Vec::new();
+        for client in 0..80u8 {
+            let mut stream = TcpStream::connect(pot.addr).await.expect("connect");
+            stream.write_all(&proxy_v2_preamble([198, 51, 100, client])).await.expect("preamble");
+            let served = serves_banner(&mut stream).await;
+            open.push((stream, served));
+        }
+        let served = open.iter().filter(|(_, served)| *served).count();
+        pot.stop().await;
+        served
+    };
+    assert_eq!(served(None).await, 80);
+    assert_eq!(served(Some(512 << 20)).await, 70);
+    assert_eq!(served(Some(256 << 20)).await, 35);
+}
+
+#[tokio::test]
+async fn test_real_ssh_waiting_input_is_counted_over_all_shells_of_a_session() {
+    let pot = Honeypot::start(vec![], |_| {});
+    // 200 KB for each shell, whose lines wait because the client does not take their echo.
+    let script = format!("echo {}\n", "A".repeat(4000)).repeat(50);
+    for (shells, may_wait) in [(2, true), (4, false)] {
+        let (relay, stalled) = stalling_relay(pot.addr).await;
+        let cfg = client::Config { window_size: 1024, ..client::Config::default() };
+        let mut session = client::connect(Arc::new(cfg), relay, NoopClient).await.expect("connect");
+        assert!(session.authenticate_password("deploy", "pw").await.expect("auth").success());
+        let mut open = Vec::new();
+        for _ in 0..shells {
+            open.push(open_shell(&mut session, true).await);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        stalled.store(true, std::sync::atomic::Ordering::Relaxed);
+        for shell in &open {
+            let _ = tokio::time::timeout(Duration::from_secs(5), shell.data(script.as_bytes())).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        stalled.store(false, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(!session.is_closed(), may_wait, "{shells} shells with 200 KB of input each");
+    }
+    pot.stop().await;
+}
+
+#[tokio::test]
+async fn test_real_ssh_dropped_output_counts_towards_the_limits_of_a_line() {
+    let pot = Honeypot::start(vec![], |_| {});
+    let mut session = pot.login("deploy").await;
+    // 64 KB that the sanitizer refuses, and as much that it lets through.
+    let fill = format!("echo -n '{}' > /tmp/a", "a".repeat(3900));
+    assert_eq!(exec(&mut session, &fill).await.2, Some(0));
+    let join = format!("cat{} > /tmp/good; cat /tmp/good > /tmp/bad", " /tmp/a".repeat(16));
+    assert_eq!(exec(&mut session, &join).await.2, Some(0));
+    assert_eq!(exec(&mut session, "echo ' https://evil.test/' >> /tmp/bad").await.2, Some(0));
+
+    // Checking it takes time although nothing is printed, so a line cannot have it done 16 times.
+    let line = format!("{}mkdir /tmp/last", "cat /tmp/bad; ".repeat(15));
+    assert_eq!(exec(&mut session, &line).await.0, "");
+    let (listing, _, _) = exec(&mut session, "ls /tmp").await;
+    assert!(!listing.contains("last"), "15 dropped outputs of 64 KB were checked for one line");
+
+    // One of them, or a search that prints a lot, leaves enough for the rest of an ordinary line.
+    let (out, _, _) = exec(&mut session, "cat /tmp/bad; grep -r aaaa / | wc -l; mkdir /tmp/end; ls /tmp").await;
+    assert!(out.lines().any(|line| line == "end"), "{out:?}");
+    pot.stop().await;
+}
+
+#[tokio::test]
+async fn test_real_ssh_big_pastes_and_files_stay_within_the_limits() {
+    let pot = Honeypot::start(vec![], |_| {});
+    let mut session = pot.login_with_window("deploy", 1 << 28).await;
+    let fill = format!("echo -n '{}' > /tmp/n", "\n".repeat(4000));
+    assert_eq!(exec(&mut session, &fill).await.2, Some(0));
+    let join = format!("cat{} > /tmp/m", " /tmp/n".repeat(16));
+    assert_eq!(exec(&mut session, &join).await.2, Some(0));
+
+    // 60 lines whose output is all line ends, which a terminal gets as CRLF.
+    let mut shell = open_shell(&mut session, true).await;
+    let script = format!("{}exit\n", "cat /tmp/m\n".repeat(60));
+    shell.data(script.as_bytes()).await.expect("send script");
+    let t = collect(&mut shell, Duration::from_secs(60)).await;
+    assert!(t.closed, "the shell must reach `exit`");
+    assert!(t.stdout.matches("\r\n").count() >= 60 * 64_000);
+
+    // Files of 1 MB together, written and read again by several sessions.
+    let script: String = (0..15).map(|i| format!("cat /tmp/m > /tmp/f{i}; echo {i} >> /tmp/f{i}\n")).collect();
+    let mut shell = open_shell(&mut session, true).await;
+    shell.data(format!("{script}exit\n").as_bytes()).await.expect("send");
+    assert!(collect(&mut shell, Duration::from_secs(60)).await.closed);
+    let mut other = pot.login("root").await;
+    for i in 0..15 {
+        let (out, err, code) = exec(&mut other, &format!("cat /tmp/f{i}")).await;
+        assert_eq!((err.as_str(), code), ("", Some(0)), "f{i}");
+        assert!(out == format!("{}{i}\n", "\n".repeat(64_000)), "f{i} has {} bytes", out.len());
+    }
+    pot.stop().await;
+}
+
 #[tokio::test]
 async fn test_real_ssh_login_grace_frees_slots_held_without_logging_in() {
     let pot = Honeypot::start(vec![], |cfg| {

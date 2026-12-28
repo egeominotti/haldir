@@ -30,6 +30,7 @@ pub struct OracleSnapshot {
     pub tick: u64,
     pub allowlist_violation: Option<String>,
     pub benign_violation: Option<String>,
+    pub lost_ban: Option<String>,
     pub fail_open_violation: Option<String>,
     pub session_budget_violation: Option<String>,
     pub active_t1: usize,
@@ -51,6 +52,7 @@ pub struct OracleSnapshot {
 pub struct InvariantOracle {
     pub benign_false_positives: u64,
     pub allowlist_violations: u64,
+    pub lost_bans: u64,
     pub budget_violations: u64,
     pub bulkhead_violations: u64,
     pub passive_violations: u64,
@@ -65,6 +67,7 @@ impl InvariantOracle {
         Self {
             benign_false_positives: 0,
             allowlist_violations: 0,
+            lost_bans: 0,
             budget_violations: 0,
             bulkhead_violations: 0,
             passive_violations: 0,
@@ -74,7 +77,8 @@ impl InvariantOracle {
         }
     }
 
-    /// Asserts all continuous safety, fail-open, budget, bulkhead, passive, and coherence rules.
+    /// Asserts all continuous safety, ban, fail-open, budget, bulkhead, passive, and coherence
+    /// rules. The bulkhead rule only covers the permit model of the simulator, not `haldir-http`.
     pub fn check_tick(&mut self, snap: OracleSnapshot) -> Result<(), InvariantViolation> {
         if let Some(detail) = snap.fail_open_violation {
             self.fail_open_violations = self.fail_open_violations.saturating_add(1);
@@ -102,6 +106,10 @@ impl InvariantOracle {
                 "allowlist_protected",
                 detail,
             ));
+        }
+        if let Some(detail) = snap.lost_ban {
+            self.lost_bans = self.lost_bans.saturating_add(1);
+            return Err(InvariantViolation::new(snap.seed, snap.tick, "ban_lost", detail));
         }
         if let Some(detail) = snap.session_budget_violation {
             self.budget_violations = self.budget_violations.saturating_add(1);

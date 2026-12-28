@@ -16,9 +16,9 @@ const MIN_UPLOAD_BYTES_PER_WINDOW: u64 = 8 * 1024;
 pub(crate) struct UploadProgress(Arc<AtomicU64>);
 
 impl UploadProgress {
-    pub(crate) fn track(&self, body: Body) -> reqwest::Body {
+    pub(crate) fn track(&self, body: Body) -> Body {
         let sent = Arc::clone(&self.0);
-        reqwest::Body::wrap_stream(body.into_data_stream().inspect(move |chunk| {
+        Body::from_stream(body.into_data_stream().inspect(move |chunk| {
             if let Ok(bytes) = chunk {
                 sent.fetch_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX), Ordering::Relaxed);
             }
@@ -58,7 +58,7 @@ mod tests {
             (n < 40).then(|| (Ok::<_, std::io::Error>(Bytes::from(vec![0u8; chunk])), n + 1))
         });
         let progress = UploadProgress::default();
-        let sent = Body::new(progress.track(Body::from_stream(chunks)));
+        let sent = progress.track(Body::from_stream(chunks));
         progress
             .timeout(WINDOW, async move {
                 let received = axum::body::to_bytes(sent, usize::MAX).await.expect("body").len();

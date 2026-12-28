@@ -1,8 +1,7 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::fs;
 
 use haldir_core::{
-    ActorKey, CanaryEngine, ContainmentState, EnforcementAction, EnforcementCommand, KeyRing,
-    VirtualFs,
+    CanaryEngine, ContainmentState, EnforcementAction, EnforcementCommand, KeyRing, VirtualFs,
 };
 use haldir_enforce::{BanTable, BanVerdict};
 use haldir_storage::SqliteStore;
@@ -13,6 +12,7 @@ use crate::oracle::{InvariantViolation, OracleSnapshot};
 use crate::world::{MAX_INLINE_PERMITS, MAX_TARPIT_PERMITS, SimWorld};
 
 const MAX_RECOVERY_DRAIN_STEPS: u32 = 100;
+const MAX_REHYDRATED_BANS: usize = 100_000;
 
 impl SimWorld {
     pub(crate) fn handle_outbox_drain(&mut self, tick: u64) -> Result<(), InvariantViolation> {
@@ -43,10 +43,6 @@ impl SimWorld {
                 self.report.outbox_retries = self.report.outbox_retries.saturating_add(1);
                 continue;
             }
-            let revoked_hash = match &row.action {
-                EnforcementAction::RevokeCredential { token_hash, .. } => Some(*token_hash),
-                _ => None,
-            };
             let cmd = EnforcementCommand {
                 idempotency_key: row.idempotency_key,
                 action: row.action,
@@ -57,19 +53,30 @@ impl SimWorld {
             self.store_ref(tick)?
                 .ack_outbox(row.id)
                 .map_err(|err| InvariantViolation::new(self.cfg.seed, tick, "storage_ack_outbox", err.to_string()))?;
-            if let Some(hash) = revoked_hash {
-                self.delivered_revocations.insert(hash);
-            }
             self.report.outbox_delivered = self.report.outbox_delivered.saturating_add(1);
         }
         Ok(())
     }
 
+    /// Closes the store and opens it again. For two seeds of four the daemon is killed: what it
+    /// left is the database with a log that no checkpoint has emptied.
+    fn reopen_store(&mut self, tick: u64) -> Result<SqliteStore, InvariantViolation> {
+        let failed = |err: String| InvariantViolation::new(self.cfg.seed, tick, "restart_reopen_wal", err);
+        if (self.cfg.seed / 2).is_multiple_of(2) {
+            let left = self.db_path.with_file_name(format!("killed-{}.db", self.report.restarts));
+            for suffix in ["", "-wal"] {
+                let [from, to] = [&self.db_path, &left].map(|path| format!("{}{suffix}", path.display()));
+                fs::copy(from, to).map_err(|err| failed(err.to_string()))?;
+            }
+            self.db_path = left;
+        }
+        drop(self.store.take());
+        SqliteStore::open(&self.db_path).map_err(|err| failed(err.to_string()))
+    }
+
     pub(crate) fn handle_restart(&mut self, tick: u64) -> Result<(), InvariantViolation> {
         let now_ms = self.clock.now_ms();
-        drop(self.store.take());
-        let reopened = SqliteStore::open(&self.db_path)
-            .map_err(|err| InvariantViolation::new(self.cfg.seed, tick, "restart_reopen_wal", err.to_string()))?;
+        let reopened = self.reopen_store(tick)?;
         let active_canaries = reopened
             .load_active_canaries()
             .map_err(|err| InvariantViolation::new(self.cfg.seed, tick, "restart_load_canaries", err.to_string()))?;
@@ -79,18 +86,14 @@ impl SimWorld {
         let recovered_vfs = self.reload_persisted_vfs(&reopened, tick)?;
 
         self.ban_table = BanTable::new(self.policy.allowlist_cidrs.clone());
-        let delivered = reopened
-            .list_active_delivered_enforcements(now_ms)
+        // The same query as at the start of the daemon, and nothing else: a ban that it misses is
+        // lost, and the check after this event reports it.
+        let saved = reopened
+            .list_active_enforcements(now_ms, MAX_REHYDRATED_BANS)
             .map_err(|err| InvariantViolation::new(self.cfg.seed, tick, "restart_load_enforcements", err.to_string()))?;
-        let mut rehydrated_revocations = 0u64;
-        for cmd in &delivered {
-            if matches!(cmd.action, EnforcementAction::RevokeCredential { .. }) {
-                rehydrated_revocations = rehydrated_revocations.saturating_add(1);
-            }
-            self.ban_table.apply(cmd, now_ms);
-        }
-        self.rehydrate_ban_table_from_actors(now_ms);
-        self.verify_delivered_revocations(now_ms, tick)?;
+        self.ban_table.apply_batch(&saved, now_ms);
+        let is_revocation = |cmd: &&EnforcementCommand| matches!(cmd.action, EnforcementAction::RevokeCredential { .. });
+        let rehydrated_revocations = saved.iter().filter(is_revocation).count() as u64;
 
         // Advance permit epoch so pre-crash permit release timers cannot underflow live leases.
         self.permit_epoch = self.permit_epoch.saturating_add(1);
@@ -148,40 +151,6 @@ impl SimWorld {
         Ok(recovered)
     }
 
-    fn verify_delivered_revocations(&self, now_ms: u64, tick: u64) -> Result<(), InvariantViolation> {
-        let probe = ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 250)));
-        for &token_hash in &self.delivered_revocations {
-            if self.ban_table.check(&probe, Some(token_hash), now_ms) != BanVerdict::Drop {
-                return Err(InvariantViolation::new(
-                    self.cfg.seed,
-                    tick,
-                    "restart_revocation_lost",
-                    "previously delivered RevokeCredential missing from BanTable after restart",
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn rehydrate_ban_table_from_actors(&self, now_ms: u64) {
-        for state in self.persisted_actors.values() {
-            if now_ms >= state.expires_at_ms {
-                continue;
-            }
-            let remaining_secs = state.expires_at_ms.saturating_sub(now_ms).div_ceil(1_000);
-            let action = match state.containment {
-                ContainmentState::Tarpitted => EnforcementAction::TarpitIp { actor: state.key.clone(), ttl_secs: remaining_secs },
-                ContainmentState::Blocked => {
-                    let Some(ip) = state.key.ip() else { continue };
-                    EnforcementAction::DropIp { ip, ttl_secs: remaining_secs }
-                }
-                _ => continue,
-            };
-            let cmd = EnforcementCommand::new(action, None, u64::from(state.offense_count), now_ms, remaining_secs);
-            self.ban_table.apply(&cmd, now_ms);
-        }
-    }
-
     pub(crate) fn run_recovery_drain(&mut self, tick: u64) -> Result<(), InvariantViolation> {
         self.chaos.clear_outage();
         for _ in 0..MAX_RECOVERY_DRAIN_STEPS {
@@ -237,6 +206,7 @@ impl SimWorld {
             tick,
             allowlist_violation,
             benign_violation,
+            lost_ban: self.standing_bans.find_lost(&self.ban_table, now_ms),
             fail_open_violation: self.pending_fail_open_violation.clone(),
             session_budget_violation,
             active_t1: self.router.active_t1(),

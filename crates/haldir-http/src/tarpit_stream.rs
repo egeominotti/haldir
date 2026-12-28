@@ -12,7 +12,9 @@ use haldir_core::{CanonicalPath, HaldirConfig, MazeTemplate, TarpitSinkMode};
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::http_guards::{body_read_error_response, read_bounded_body};
 use crate::state::HttpState;
+use crate::stream_end::{StreamEnd, end_soon};
 
 const CHUNK_SIZE_BYTES: usize = 64;
 const HEADER_X_ROBOTS_TAG: HeaderName = HeaderName::from_static("x-robots-tag");
@@ -31,12 +33,7 @@ pub(crate) fn serve_tarpit_node(
 ) -> Response {
     let Ok(permit) = state.tarpit_permits.clone().try_acquire_owned() else {
         metrics::counter!("haldir_tarpit_shed_total").increment(1);
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(RETRY_AFTER, HeaderValue::from_static("5"))],
-            "rate limit exceeded",
-        )
-            .into_response();
+        return tarpit_shed_response();
     };
 
     let tarpit = state.tarpit();
@@ -61,7 +58,7 @@ pub(crate) fn serve_tarpit_node(
         policy.http.allowed_origin.clone(),
     );
 
-    let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(4);
+    let ((tx, rx), end) = (mpsc::channel::<Result<Bytes, Infallible>>(4), StreamEnd::of_this_request());
     tokio::spawn(async move {
         let _permit = permit;
         let _ = tokio::time::timeout(idle_deadline, async move {
@@ -91,6 +88,7 @@ pub(crate) fn serve_tarpit_node(
             }
         })
         .await;
+        end_soon(end).await;
     });
 
     let mut resp = Response::new(Body::from_stream(ReceiverStream::new(rx)));
@@ -109,12 +107,7 @@ pub(crate) fn serve_tarpit_immediate(
 ) -> Response {
     let Ok(_permit) = state.tarpit_permits.clone().try_acquire_owned() else {
         metrics::counter!("haldir_tarpit_shed_total").increment(1);
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(RETRY_AFTER, HeaderValue::from_static("5"))],
-            "rate limit exceeded",
-        )
-            .into_response();
+        return tarpit_shed_response();
     };
 
     let tarpit = state.tarpit();
@@ -136,6 +129,17 @@ pub(crate) fn serve_tarpit_immediate(
         server_header,
     );
     resp
+}
+
+/// Reads the body of a request that Haldir answers itself. While one waits for its body, all of it is in memory, so only a
+/// few may wait: 60 connections of one address took 600 MB. They need no place in the tarpit, as an agent with an open
+/// MCP session has one already.
+pub(crate) async fn read_body_for_trap(state: &HttpState, body: Body, max_bytes: usize) -> Result<Bytes, Response> {
+    let Ok(_permit) = state.trap_bodies.try_acquire() else {
+        metrics::counter!("haldir_tarpit_shed_total").increment(1);
+        return Err(tarpit_shed_response());
+    };
+    read_bounded_body(body, max_bytes, state.body_read_timeout).await.map_err(body_read_error_response)
 }
 
 /// Returns a `429 Too Many Requests` response when the shared tarpit/SSE bulkhead is full.
@@ -190,7 +194,7 @@ pub(crate) fn bounded_sse_stream(
     first_event_kind: Option<&'static str>,
     cleanup: McpSessionCleanup,
 ) -> ReceiverStream<Result<Event, Infallible>> {
-    let (out_tx, out_rx) = mpsc::channel::<Result<Event, Infallible>>(16);
+    let ((out_tx, out_rx), end) = (mpsc::channel::<Result<Event, Infallible>>(16), StreamEnd::of_this_request());
     tokio::spawn(async move {
         // Strict LIFO drop order on exit or cancel: `rx` (marks closed) -> `_cleanup` -> `_permit`.
         let _permit = permit;
@@ -214,6 +218,8 @@ pub(crate) fn bounded_sse_stream(
                 Ok(None) | Err(_) => break,
             }
         }
+        drop((out_tx, rx, _cleanup));
+        end_soon(end).await;
     });
     ReceiverStream::new(out_rx)
 }

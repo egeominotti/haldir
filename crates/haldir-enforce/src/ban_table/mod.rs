@@ -7,20 +7,24 @@ use arc_swap::ArcSwap;
 use haldir_core::{ActorKey, EnforcementCommand, OffenseLedger, canonical_ip};
 use ipnet::IpNet;
 
+use crate::event_share::EventShares;
 use crate::{EnforceError, Enforcer};
 
 mod apply;
+mod clock;
 mod in_force;
 mod nat;
 mod offenses;
 mod ops;
 mod outcome;
+mod prefixes;
 mod types;
 mod unban;
 
 pub use {ops::ActiveBanInfo, outcome::ApplyOutcome, unban::RemainingBans};
 pub(crate) use ops::{canonicalize_net, is_allowlisted, is_prefix_exempt};
 use apply::apply_to_snapshot;
+use prefixes::active_cidr_verdict;
 use ops::{crossed_prune_interval, prune_expired, reserve_batch_maps};
 use types::{BanSnapshot, RuleEntry, WorkloadKey, WorkloadKeyRef, WorkloadLookup};
 
@@ -48,6 +52,7 @@ pub struct BanTable {
     state: ArcSwap<BanSnapshot>,
     write_mu: Mutex<u64>,
     offenses: Mutex<OffenseLedger>,
+    event_shares: EventShares,
     max_entries: usize,
 }
 
@@ -76,6 +81,7 @@ impl BanTable {
             state: ArcSwap::from_pointee(snapshot),
             write_mu: Mutex::new(0),
             offenses: Mutex::new(OffenseLedger::new(max_entries)),
+            event_shares: EventShares::default(),
             max_entries: max_entries.max(1),
         }
     }
@@ -269,28 +275,6 @@ impl Enforcer for LocalBanEnforcer {
 
 fn active_verdict(entry: Option<&RuleEntry>, now_ms: u64) -> Option<BanVerdict> {
     entry.and_then(|rule| rule.is_active(now_ms).then_some(rule.verdict))
-}
-
-fn active_cidr_verdict(
-    cidr_rules: &HashMap<IpNet, RuleEntry>,
-    canon_ip: std::net::IpAddr,
-    now_ms: u64,
-) -> Option<BanVerdict> {
-    if cidr_rules.is_empty() {
-        return None;
-    }
-    let mut best: Option<(u8, BanVerdict)> = None;
-    for (net, entry) in cidr_rules {
-        if entry.is_active(now_ms) && net.contains(&canon_ip) {
-            let len = net.prefix_len();
-            if best.is_none_or(|(best_len, best_v)| {
-                len > best_len || (len == best_len && entry.verdict == BanVerdict::Tarpit && best_v != BanVerdict::Tarpit)
-            }) {
-                best = Some((len, entry.verdict));
-            }
-        }
-    }
-    best.map(|(_, verdict)| verdict)
 }
 
 #[cfg(test)]

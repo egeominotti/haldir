@@ -805,3 +805,35 @@ fn test_sanitizer_full_url_checks_keep_benign_text() {
         assert!(started.elapsed().as_secs() < 5, "{unit:?} took {:?}", started.elapsed());
     }
 }
+
+#[test]
+fn test_sanitizer_stays_linear_for_socat_and_open_brackets() {
+    // `socat` is judged by its whole segment, and only by that.
+    let padding = "socat ".repeat(1_000);
+    for (text, passes) in [
+        (format!("exec:/bin/sh {padding}"), false),
+        (format!("{padding} system:/bin/sh"), false),
+        (format!("{padding}; exec: none"), true),
+        (format!("exec: none | {padding}"), true),
+    ] {
+        assert_eq!(PassiveOnlySanitizer::sanitize(&text, TEST_ORIGIN).is_ok(), passes, "{text}");
+    }
+    // A bracketed host ends at its bracket, or at what ends any other host.
+    for (text, passes) in [
+        ("//[2001:db8::1]/x", false),
+        ("//[2001:db8::1", false),
+        ("//[2001:db8::1 ]", false),
+        ("http://[2001:db8::1]:80/x", false),
+        ("//[a]", true),
+        ("//[a b]:1", true),
+        ("//[ ]", true),
+    ] {
+        assert_eq!(PassiveOnlySanitizer::sanitize(text, TEST_ORIGIN).is_ok(), passes, "{text:?}");
+    }
+    for (unit, len) in [("//[", 1_200_000), ("socat ", 400_000)] {
+        let flood = unit.repeat(len / unit.len());
+        let started = std::time::Instant::now();
+        assert!(PassiveOnlySanitizer::sanitize(&flood, TEST_ORIGIN).is_ok(), "{unit:?}");
+        assert!(started.elapsed().as_secs() < 5, "{unit:?} took {:?}", started.elapsed());
+    }
+}

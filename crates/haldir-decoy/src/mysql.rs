@@ -19,18 +19,18 @@ const OK_PAYLOAD: [u8; 7] = [0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00];
 const EOF_PAYLOAD: [u8; 5] = [0xfe, 0x00, 0x00, 0x02, 0x00];
 
 pub(crate) async fn handle_mysql_connection(
-    mut stream: TcpStream,
+    stream: &mut TcpStream,
     client_ip: IpAddr,
     state: Arc<DecoyState>,
     idle_timeout: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let handshake = build_handshake_v10_payload(&state);
-    if !write_timed(&mut stream, idle_timeout, 0, &handshake).await {
+    if !write_timed(stream, idle_timeout, 0, &handshake).await {
         return;
     }
 
-    let Some((hs_seq, _)) = read_timed(&mut stream, idle_timeout, &mut shutdown_rx).await else {
+    let Some((hs_seq, _)) = read_timed(stream, idle_timeout, &mut shutdown_rx).await else {
         return;
     };
     record_decoy_event(
@@ -38,12 +38,12 @@ pub(crate) async fn handle_mysql_connection(
         state.canaries.mysql.canary_id, CanaryKind::AwsAccessKey, true,
     ).await;
 
-    if !write_timed(&mut stream, idle_timeout, hs_seq.wrapping_add(1), &OK_PAYLOAD).await {
+    if !write_timed(stream, idle_timeout, hs_seq.wrapping_add(1), &OK_PAYLOAD).await {
         return;
     }
 
     for _ in 0..MAX_COMMANDS_PER_SESSION {
-        let Some((req_seq, payload)) = read_timed(&mut stream, idle_timeout, &mut shutdown_rx).await else {
+        let Some((req_seq, payload)) = read_timed(stream, idle_timeout, &mut shutdown_rx).await else {
             break;
         };
         let Some(&cmd) = payload.first() else { break };
@@ -51,7 +51,7 @@ pub(crate) async fn handle_mysql_connection(
         match cmd {
             COM_QUIT => break,
             COM_PING => {
-                if !write_timed(&mut stream, idle_timeout, reply_seq, &OK_PAYLOAD).await { break; }
+                if !write_timed(stream, idle_timeout, reply_seq, &OK_PAYLOAD).await { break; }
             }
             COM_QUERY => {
                 let query = String::from_utf8_lossy(payload.get(1..).unwrap_or(&[]));
@@ -62,14 +62,14 @@ pub(crate) async fn handle_mysql_connection(
                 ).await;
                 let packets = build_query_response_packets(&state, &query, reply_seq);
                 if !matches!(
-                    tokio::time::timeout(idle_timeout, write_packet_batch(&mut stream, &packets)).await,
+                    tokio::time::timeout(idle_timeout, write_packet_batch(stream, &packets)).await,
                     Ok(Ok(()))
                 ) {
                     break;
                 }
             }
             _ => {
-                if !write_timed(&mut stream, idle_timeout, reply_seq, &OK_PAYLOAD).await { break; }
+                if !write_timed(stream, idle_timeout, reply_seq, &OK_PAYLOAD).await { break; }
             }
         }
     }

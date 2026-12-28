@@ -55,4 +55,17 @@ impl SqliteStore {
     pub async fn list_own_bans_async(&self, now_ms: u64) -> Result<Vec<OutboxRow>, StorageError> {
         self.call_async(|reply| StoreMsg::ListOwnBans { now_ms, reply }).await
     }
+
+    /// Dates the bans issued after `latest_ms`, while the clock was ahead, to `now_ms`: they last for
+    /// their own time from then on, also in the drivers. What is to be tried again only after
+    /// `latest_retry_ms` is due now. Returns the number of bans.
+    pub async fn correct_future_dates_async(
+        &self,
+        now_ms: u64,
+        latest_ms: u64,
+        latest_retry_ms: u64,
+    ) -> Result<usize, StorageError> {
+        let correct = |reply| StoreMsg::CorrectFutureDates { now_ms, latest_ms, latest_retry_ms, reply };
+        self.call_async(correct).await
+    }
 }

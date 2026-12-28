@@ -18,11 +18,11 @@ use crate::context::{
 };
 use crate::decisions::count_decision;
 use crate::header_text::scan_for_canary;
-use crate::http_guards::{bad_request_close_response, has_dropped_segments, has_malicious_hop_by_hop_connection};
+use crate::http_guards::{bad_request_close_response, has_dropped_segments, has_malicious_hop_by_hop_connection, is_uri_unread};
 use crate::persist::{evaluate_and_apply, now_unix_ms};
 use crate::proxy_headers::{
     has_proxied_check_marker, other_check_uris, parse_tarpit_status, select_check_method,
-    select_check_raw_uri,
+    select_check_raw_uri, warn_untrusted_proxy,
 };
 use crate::state::{HttpConfigSnapshot, HttpState, PeerInfo};
 use crate::stealth_bait::{attach_stealth_headers, mint_stealth_headers_with_prefix};
@@ -114,11 +114,11 @@ fn evaluate_check(
         .and_then(|s| s.strip_prefix(CHECK_PREFIX))
         .filter(|rest| rest.starts_with('/'));
     let mut ctx = resolve_request_context(peer, method.as_str(), headers, state);
-    if ctx.trusted_peer
-        && peer.proxy_v2_ip.is_none()
-        && has_proxied_check_marker(suffix_uri, headers)
-        && !ctx.client_ip_resolved_from_header
-    {
+    let proxied = has_proxied_check_marker(suffix_uri, headers);
+    if proxied && !ctx.trusted_peer {
+        warn_untrusted_proxy(peer.tcp_peer);
+    }
+    if proxied && ctx.trusted_peer && peer.proxy_v2_ip.is_none() && !ctx.client_ip_resolved_from_header {
         return Ok((
             StatusCode::BAD_REQUEST,
             "missing or invalid client ip from trusted proxy",
@@ -197,8 +197,8 @@ fn evaluate_check(
         return Ok(resp);
     }
 
-    if path_invalid && has_dropped_segments(raw_path) {
-        return Ok((StatusCode::BAD_REQUEST, "invalid path").into_response());
+    if (path_invalid && has_dropped_segments(raw_path)) || (!allowlisted && is_uri_unread(policy, &raw_uri)) {
+        return Ok((StatusCode::BAD_REQUEST, "invalid uri").into_response());
     }
     if other_uri.is_some() {
         return Ok(allow_response());

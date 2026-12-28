@@ -20,9 +20,8 @@ use crate::sandbox_exec::{
     BackendSandboxOptions, build_backend_sandbox_plan, exec_backend_sandbox,
     format_backend_sandbox_plan,
 };
-use crate::status_reload_cmd::{
-    format_reload_output, format_status_output, run_reload_cmd, run_status,
-};
+use crate::reload_cmd::{format_reload_output, run_reload_cmd};
+use crate::status_reload_cmd::{format_status_output, run_status};
 use crate::stdout::{print_json, print_text};
 use crate::tetragon_policy::{AntiRcePolicyOptions, emit_anti_rce_policy};
 use crate::update_cmd::{UpdateOptions, format_update_output, run_update};

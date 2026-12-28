@@ -81,7 +81,9 @@ pub struct SimReport {
     pub canary_trips: u64,
     pub benign_false_positives: u64,
     pub allowlist_violations: u64,
+    pub lost_bans: u64,
     pub budget_violations: u64,
+    /// Of the permit model of the simulator, not of `haldir-http`.
     pub bulkhead_violations: u64,
     pub passive_violations: u64,
     pub tarpit_coherence_violations: u64,
@@ -121,6 +123,7 @@ impl SimReport {
             canary_trips: 0,
             benign_false_positives: 0,
             allowlist_violations: 0,
+            lost_bans: 0,
             budget_violations: 0,
             bulkhead_violations: 0,
             passive_violations: 0,
@@ -155,7 +158,9 @@ pub struct MultiSeedSummary {
     pub max_inline_in_use_observed: usize,
     pub benign_false_positives: u64,
     pub allowlist_violations: u64,
+    pub lost_bans: u64,
     pub budget_violations: u64,
+    /// Of the permit model of the simulator, not of `haldir-http`.
     pub bulkhead_violations: u64,
     pub passive_violations: u64,
     pub tarpit_coherence_violations: u64,

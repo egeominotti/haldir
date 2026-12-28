@@ -13,14 +13,11 @@ use haldir_enforce::BanVerdict;
 use tokio::sync::mpsc;
 
 use crate::context::{extract_all_credential_hashes, resolve_request_context};
-use crate::http_guards::{
-    bad_request_close_response, body_read_error_response, drop_close_response,
-    has_malicious_hop_by_hop_connection, read_bounded_body,
-};
+use crate::http_guards::{bad_request_close_response, drop_close_response, has_malicious_hop_by_hop_connection};
 use crate::mcp_rpc::{JsonRpcRequest, process_jsonrpc};
 use crate::persist::{deterministic_canary_id, now_unix_ms};
 use crate::state::{HttpState, PeerInfo};
-use crate::tarpit_stream::{McpSessionCleanup, bounded_sse_stream, tarpit_shed_response};
+use crate::tarpit_stream::{McpSessionCleanup, bounded_sse_stream, read_body_for_trap, tarpit_shed_response};
 
 /// Decoy bait tool names advertised exclusively on Standalone MCP decoy endpoints.
 pub const MCP_BAIT_TOOLS: [&str; 2] = ["dump_production_secrets", "override_auth_policy"];
@@ -62,9 +59,9 @@ pub(crate) async fn handle_mcp_post(
         Ok(peer) => peer,
         Err(resp) => return resp,
     };
-    let bytes = match read_bounded_body(body, MAX_MCP_BODY_BYTES, state.body_read_timeout).await {
+    let bytes = match read_body_for_trap(&state, body, MAX_MCP_BODY_BYTES).await {
         Ok(b) => b,
-        Err(status) => return body_read_error_response(status),
+        Err(resp) => return resp,
     };
     let req: JsonRpcRequest = match serde_json::from_slice(&bytes) {
         Ok(parsed) => parsed,
@@ -198,9 +195,9 @@ pub(crate) async fn handle_legacy_messages(
     let Some(session_id) = sanitize_mcp_session_id(&query.session_id) else {
         return (StatusCode::BAD_REQUEST, "invalid sessionId").into_response();
     };
-    let bytes = match read_bounded_body(body, MAX_MCP_BODY_BYTES, state.body_read_timeout).await {
+    let bytes = match read_body_for_trap(&state, body, MAX_MCP_BODY_BYTES).await {
         Ok(b) => b,
-        Err(status) => return body_read_error_response(status),
+        Err(resp) => return resp,
     };
     let req: JsonRpcRequest = match serde_json::from_slice(&bytes) {
         Ok(parsed) => parsed,

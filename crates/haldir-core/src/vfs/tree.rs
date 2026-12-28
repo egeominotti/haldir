@@ -116,6 +116,16 @@ pub(super) fn walk<'a>(
     overlay: &'a OverlayState,
     root: &str,
 ) -> impl Iterator<Item = (&'a str, EffectiveKind)> + use<'a> {
+    steps(base, overlay, root).filter_map(|(path, kind)| Some((path, kind?)))
+}
+
+/// Like `walk`, but shows the removed entries too, without a kind. There can be as many of them as
+/// of others, so a command that has a budget must pay for them.
+pub(super) fn steps<'a>(
+    base: &'a BTreeMap<String, BaseEntry>,
+    overlay: &'a OverlayState,
+    root: &str,
+) -> impl Iterator<Item = (&'a str, Option<EffectiveKind>)> + use<'a> {
     let prefix = join_child(root, "");
     let range = (Bound::Excluded(prefix.as_str()), Bound::Unbounded);
     let mut base_keys = base
@@ -140,7 +150,7 @@ pub(super) fn walk<'a>(
         }
     })
     .take_while(move |path| path.starts_with(prefix.as_str()))
-    .filter_map(|path| effective_kind(base, overlay, path).map(|kind| (path, kind)))
+    .map(|path| (path, effective_kind(base, overlay, path)))
 }
 
 /// Names and kinds of the entries of `dir`, sorted. Incomplete if `budget` runs out.
@@ -151,9 +161,9 @@ pub(super) fn list_children(
     budget: &mut ScanBudget,
 ) -> Vec<(String, EffectiveKind)> {
     let prefix_len = join_child(dir, "").len();
-    walk(base, overlay, dir)
+    steps(base, overlay, dir)
         .take_while(|(path, _)| budget.visit(path))
-        .filter_map(|(path, kind)| Some((path.get(prefix_len..)?, kind)))
+        .filter_map(|(path, kind)| Some((path.get(prefix_len..)?, kind?)))
         .filter(|(name, _)| !name.contains('/'))
         .map(|(name, kind)| (name.to_owned(), kind))
         .collect()

@@ -51,13 +51,14 @@ groups:
           increase(haldir_persist_dropped_total[5m]) > 0
           or (haldir_persist_dropped_total > 0
           and count_over_time(haldir_persist_dropped_total[5m]) < count_over_time(haldir_runtime_up[5m]))
+          or haldir_persist_waiting > 0
         for: 1m
         labels:
           severity: warning
           service: haldir
         annotations:
-          summary: "Haldir async SQLite persistence backpressure ({{ $labels.instance }})"
-          description: "haldir_persist_dropped_total increased by {{ $value }} in the last 5m on {{ $labels.instance }}. In-memory BanTable enforcement remains active, but audit/outbox persistence is saturated."
+          summary: "Haldir cannot save trips to SQLite ({{ $labels.instance }})"
+          description: "{{ $value }} trips on {{ $labels.instance }} were dropped in the last 5m (haldir_persist_dropped_total) or wait to be saved (haldir_persist_waiting): the database is locked, the disk is full, or there are too many. Their bans are in force in memory only, no firewall has them."
 
       - alert: HaldirWafOrExploitTrapBurst
         expr: (sum(increase(haldir_waf_bridge_alerts_total[5m])) or vector(0)) + (sum(increase(haldir_exploit_traps_total[5m])) or vector(0)) > 10
@@ -69,15 +70,16 @@ groups:
           summary: "Haldir WAF bridge or exploit trap burst detected"
           description: "Combined WAF bridge alerts and high-confidence exploit traps exceeded 10 in the last 5m (value: {{ $value }}). Inspect Haldir audit logs and BanTable status."
 
+      # With an nftables or pf `enforce.firewall_backend` Haldir runs without Landlock on purpose.
       - alert: HaldirLandlockDisabled
-        expr: haldir_landlock_enforced == 0
+        expr: haldir_landlock_enforced == 0 unless haldir_landlock_skipped_for_firewall == 1
         for: 5m
         labels:
           severity: warning
           service: haldir
         annotations:
           summary: "Haldir Landlock kernel self-sandbox is inactive ({{ $labels.instance }})"
-          description: "haldir_landlock_enforced has been 0 for 5m on {{ $labels.instance }}. Verify Linux kernel >= 5.13 Landlock LSM support."
+          description: "haldir_landlock_enforced has been 0 for 5m on {{ $labels.instance }}. Verify Linux kernel >= 5.13 Landlock LSM support and look for sandbox_status in the Haldir log. A Haldir that does not export haldir_landlock_skipped_for_firewall yet also reports 0 with enforce.firewall_backend = nftables or pf, which is expected."
 
       - alert: HaldirConfigReloadFailed
         expr: >-

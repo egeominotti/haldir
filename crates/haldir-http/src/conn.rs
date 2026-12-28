@@ -1,6 +1,6 @@
-use std::cell::RefCell;
-use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::io::ErrorKind;
+use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,22 +8,27 @@ use arc_swap::ArcSwap;
 use axum::Router;
 use haldir_core::{ActorKey, canonical_ip};
 use haldir_enforce::BanVerdict;
-use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use hyper_util::server::conn::auto as hyper_auto;
+use socket2::{SockRef, TcpKeepalive};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
-use tokio_rustls::TlsAcceptor;
-use tower::Service as _;
+use tokio::time::Instant;
+use tokio_rustls::server::TlsStream;
+use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor};
 use tracing::{debug, warn};
 
-use crate::context::is_trusted_peer;
+use crate::buffers::{TLS_UNSENT, Windows};
+use crate::context::{client_net, is_trusted_peer};
+use crate::http_conn::{says_something, serve_http_conn};
 use crate::http_guards::PerIpConnLimiter;
+use crate::leaving::LeavingRoom;
+use crate::places::{Ending, Places, Taken};
 use crate::peer_guard::{is_peer_address_allowed, with_client_cert};
 use crate::persist::now_unix_ms;
-use crate::proxy_io::{PrefixedIo, read_proxy_v2_preamble};
+use crate::proxy_io::PrefixedIo;
+use crate::proxy_v2::named_by;
+use crate::lobby::{AT_ONCE, Lobby, ONE_ROUND_TRIP, TIME_TO_ASK};
+use crate::sending::SendWindow;
 use crate::state::{HttpError, HttpState, PeerInfo};
 
 const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -38,8 +43,24 @@ pub(crate) struct AcceptOptions {
     pub(crate) max_connections: usize,
     pub(crate) max_connections_per_ip: Option<usize>,
     pub(crate) enable_http2: bool,
+    pub(crate) idle_timeout: Duration,
     pub(crate) enforce_peer_allowlist: bool,
     pub(crate) unread_timeout: Option<Duration>,
+    pub(crate) windows: Windows,
+    /// One of them.
+    pub(crate) protocol_window: u32,
+}
+
+pub(crate) fn bind_std_listener(addr: &str) -> Result<StdTcpListener, HttpError> {
+    let listener = StdTcpListener::bind(addr).map_err(|source| HttpError::Bind { addr: addr.to_owned(), source })?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+/// Those who are waiting inside go on meanwhile.
+async fn accept_from(listener: &TcpListener, pause_until: Instant) -> std::io::Result<(TcpStream, SocketAddr)> {
+    if Instant::now() < pause_until { tokio::time::sleep_until(pause_until).await; }
+    listener.accept().await
 }
 
 pub(crate) async fn accept_loop(
@@ -51,8 +72,11 @@ pub(crate) async fn accept_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), HttpError> {
     let conn_permits = Arc::new(Semaphore::new(opts.max_connections.max(1)));
+    let leaving_room = LeavingRoom::beside(opts.max_connections);
     let per_ip_limiter = Arc::new(PerIpConnLimiter::new());
-    let mut conns = JoinSet::new();
+    let seats = Places::default();
+    let mut lobby = Lobby::new(Arc::clone(&conn_permits), seats.clone());
+    let (mut conns, mut pause_until) = (JoinSet::new(), Instant::now());
     if *shutdown_rx.borrow() {
         return Ok(());
     }
@@ -63,12 +87,14 @@ pub(crate) async fn accept_loop(
                     break;
                 }
             }
-            accepted = listener.accept() => {
+            accepted = accept_from(&listener, pause_until), if lobby.has_room() => {
                 let (stream, remote_addr) = match accepted {
                     Ok(pair) => pair,
+                    // Somebody had connected, and was gone again. On macOS a hundred of these a second kept all others out.
+                    Err(err) if matches!(err.kind(), ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::InvalidInput) => continue,
                     Err(err) => {
                         warn!(error = %err, "TCP accept error");
-                        tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                        pause_until = Instant::now() + ACCEPT_ERROR_BACKOFF;
                         continue;
                     }
                 };
@@ -106,38 +132,51 @@ pub(crate) async fn accept_loop(
                 } else {
                     None
                 };
-                let Ok(conn_permit) = Arc::clone(&conn_permits).try_acquire_owned() else {
-                    metrics::counter!("haldir_http_connections_shed_total").increment(1);
-                    debug!(peer = %remote_addr, "HTTP TCP connection cap reached; shedding connection");
-                    drop(per_ip_guard);
-                    drop(stream);
-                    continue;
-                };
-                if let Err(err) = stream.set_nodelay(true) {
-                    debug!(error = %err, "failed to set TCP_NODELAY");
+                // A front proxy keeps connections for later, and a reset would cost it a request.
+                let client = (!bypass_peer_guards).then(|| client_net(&state.policy(), tcp_peer));
+                lobby.enter(client, (stream, remote_addr, per_ip_guard));
+            }
+            next = lobby.next() => {
+                let Some((conn_permit, client, (mut stream, remote_addr, per_ip_guard))) = next else { continue };
+                if let Err(err) = stream.set_nodelay(true).and_then(|()| enable_keepalive(&stream)) {
+                    debug!(error = %err, "failed to set TCP_NODELAY or SO_KEEPALIVE");
                 }
+                let open = opts.max_connections.saturating_sub(conn_permits.available_permits());
+                let opts = AcceptOptions { protocol_window: opts.windows.of_one(open), ..opts };
                 let router_clone = router.clone();
                 let state_clone = state.clone();
                 let tls_clone = tls_acceptor.clone();
                 let per_ip_clone = Arc::clone(&per_ip_limiter);
+                let shutdown_clone = shutdown_rx.clone();
+                let (seats, leaving_room, ending) = (seats.clone(), leaving_room.clone(), Ending::default());
+                // Before the next one is chosen, which depends on who has a seat.
+                let seat = client.map(|client| seats.take(Some(client), ending.clone()));
                 conns.spawn(async move {
-                    let _conn_permit = conn_permit;
                     let _per_ip_guard = per_ip_guard;
-                    handle_connection(
-                        stream,
-                        remote_addr,
-                        router_clone,
-                        state_clone,
-                        tls_clone,
-                        per_ip_clone,
-                        opts,
-                    )
-                    .await;
+                    let peer = canonical_ip(remote_addr.ip());
+                    let named = if opts.proxy_v2_enabled && is_trusted_peer(peer, &state_clone) {
+                        let Some(named) = named_by(peer, &mut stream, opts.proxy_v2_timeout).await else { return };
+                        named
+                    } else { (None, Vec::new()) };
+                    // Each connection of such a proxy belongs to one client, and makes way like its own would.
+                    let stranger = |ip: &IpAddr| !is_trusted_peer(*ip, &state_clone) && !state_clone.policy().is_allowlisted(*ip);
+                    let client = named.0.map(canonical_ip).filter(stranger).map(|ip| client_net(&state_clone.policy(), ip)).or(client);
+                    let seat = seat.unwrap_or_else(|| if client.is_none() { Places::default() } else { seats }.take(client, ending.clone()));
+                    seat.ask_within(TIME_TO_ASK);
+                    let place = seat.place();
+                    let mut served = pin!(handle_connection(
+                        stream, remote_addr, named, router_clone, state_clone, tls_clone, per_ip_clone, opts, seat, shutdown_clone,
+                    ));
+                    tokio::select! { () = served.as_mut() => return, () = ending.wait() => return, () = place.leaving().wait() => {} }
+                    drop(conn_permit);
+                    leaving_room.see_off(served.as_mut(), &place).await;
                 });
             }
         }
     }
 
+    // Refuses new connections, so that a front proxy sends their requests to the app at once.
+    drop((listener, lobby));
     let _ = tokio::time::timeout(GRACEFUL_DRAIN_TIMEOUT, async {
         while conns.join_next().await.is_some() {}
     })
@@ -146,29 +185,37 @@ pub(crate) async fn accept_loop(
     Ok(())
 }
 
+/// Lets the kernel end a quiet connection about two minutes after the other end vanished. A phone that
+/// loses its network says nothing, and while nothing is sent to it, nobody else would notice.
+pub(crate) fn enable_keepalive(stream: &TcpStream) -> std::io::Result<()> {
+    let probes = TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15))
+        .with_retries(4);
+    SockRef::from(stream).set_tcp_keepalive(&probes)
+}
+
+/// A client that only begins with TLS counts as one that says nothing, until its first message is complete.
+async fn accept_tls(acceptor: &TlsAcceptor, io: PrefixedIo, seat: &Taken) -> std::io::Result<TlsStream<PrefixedIo>> {
+    let hello = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io).await?;
+    seat.go_on_within(TIME_TO_ASK, ONE_ROUND_TRIP);
+    hello.into_stream_with(Arc::clone(acceptor.config()), |tls| tls.set_buffer_limit(Some(TLS_UNSENT))).await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     remote_addr: SocketAddr,
+    (proxy_v2_ip, leftover): (Option<IpAddr>, Vec<u8>),
     router: Router,
     state: HttpState,
     tls_acceptor: Option<Arc<ArcSwap<Option<TlsAcceptor>>>>,
     per_ip_limiter: Arc<PerIpConnLimiter>,
     opts: AcceptOptions,
+    seat: Taken,
+    shutdown_rx: watch::Receiver<bool>,
 ) {
     let tcp_peer = canonical_ip(remote_addr.ip());
-    let (proxy_v2_ip, leftover) = if opts.proxy_v2_enabled && is_trusted_peer(tcp_peer, &state) {
-        match read_proxy_v2_preamble(&mut stream, opts.proxy_v2_timeout).await {
-            Ok(pair) => pair,
-            Err(reason) => {
-                metrics::counter!("haldir_proxy_v2_rejected_total").increment(1);
-                debug!(peer = %tcp_peer, %reason, "rejected PROXY protocol v2 preamble");
-                return;
-            }
-        }
-    } else {
-        (None, Vec::new())
-    };
-
     let _pv2_ip_guard = if let Some(ip) = proxy_v2_ip {
         let eff_ip = canonical_ip(ip);
         if !is_trusted_peer(eff_ip, &state) && !state.policy().is_allowlisted(eff_ip) {
@@ -209,10 +256,19 @@ async fn handle_connection(
         tcp_peer,
         proxy_v2_ip,
     };
-    let io = PrefixedIo::new(leftover, stream, opts.unread_timeout);
     let active_tls = tls_acceptor.as_ref().and_then(|slot| (**slot.load()).clone());
+    if active_tls.is_some() && leftover.is_empty() {
+        seat.go_on_within(TIME_TO_ASK, AT_ONCE);
+        if !tokio::time::timeout(opts.tls_handshake_timeout, says_something(&stream)).await.unwrap_or(false) {
+            metrics::counter!("haldir_http_tls_handshake_errors_total").increment(1);
+            debug!(peer = %tcp_peer, "TLS 1.3 handshake never began");
+            return;
+        }
+        seat.next_step();
+    }
+    let io = PrefixedIo::new(leftover, stream, opts.unread_timeout, state.fast_uploads.clone(), SendWindow::new(state.send_room.clone(), seat.place()));
     if let Some(acceptor) = active_tls {
-        let tls_stream = match tokio::time::timeout(opts.tls_handshake_timeout, acceptor.accept(io)).await {
+        let tls_stream = match tokio::time::timeout(opts.tls_handshake_timeout, accept_tls(&acceptor, io, &seat)).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(err)) => {
                 metrics::counter!("haldir_http_tls_handshake_errors_total").increment(1);
@@ -225,75 +281,14 @@ async fn handle_connection(
                 return;
             }
         };
+        seat.go_on_within(TIME_TO_ASK, ONE_ROUND_TRIP);
         let router = if opts.enforce_peer_allowlist {
             with_client_cert(router, tls_stream.get_ref().1.peer_certificates())
         } else {
             router
         };
-        serve_http_conn(TokioIo::new(tls_stream), tcp_peer, peer_info, router, opts).await;
+        serve_http_conn(tls_stream, true, peer_info, (router, state.begin.clone()), opts, seat, shutdown_rx).await;
     } else {
-        serve_http_conn(TokioIo::new(io), tcp_peer, peer_info, router, opts).await;
-    }
-}
-
-struct PeerInjectService {
-    router: RefCell<Router>,
-    fallback: Router,
-    peer_info: PeerInfo,
-}
-
-impl hyper::service::Service<hyper::Request<Incoming>> for PeerInjectService {
-    type Response = axum::response::Response;
-    type Error = Infallible;
-    type Future = axum::routing::future::RouteFuture<Infallible>;
-
-    #[inline]
-    fn call(&self, mut req: hyper::Request<Incoming>) -> Self::Future {
-        req.extensions_mut().insert(self.peer_info);
-        if let Ok(mut app) = self.router.try_borrow_mut() {
-            app.call(req)
-        } else {
-            self.fallback.clone().call(req)
-        }
-    }
-}
-
-async fn serve_http_conn<I>(
-    io: I,
-    tcp_peer: std::net::IpAddr,
-    peer_info: PeerInfo,
-    router: Router,
-    opts: AcceptOptions,
-) where
-    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
-{
-    let fallback = router.clone();
-    let svc = PeerInjectService { router: RefCell::new(router), fallback, peer_info };
-
-    if opts.enable_http2 {
-        let mut builder = hyper_auto::Builder::new(TokioExecutor::new());
-        builder
-            .http1()
-            .timer(TokioTimer::new())
-            .header_read_timeout(opts.header_read_timeout)
-            .keep_alive(true);
-        builder
-            .http2()
-            .timer(TokioTimer::new())
-            .max_concurrent_streams(128)
-            .keep_alive_interval(Some(Duration::from_secs(20)))
-            .keep_alive_timeout(Duration::from_secs(10));
-        if let Err(err) = builder.serve_connection_with_upgrades(io, svc).await {
-            debug!(peer = %tcp_peer, error = %err, "HTTP/1+2 connection closed with error");
-        }
-    } else if let Err(err) = http1::Builder::new()
-        .timer(TokioTimer::new())
-        .header_read_timeout(opts.header_read_timeout)
-        .keep_alive(true)
-        .serve_connection(io, svc)
-        .with_upgrades()
-        .await
-    {
-        debug!(peer = %tcp_peer, error = %err, "HTTP/1 connection closed with error");
+        serve_http_conn(io, false, peer_info, (router, state.begin.clone()), opts, seat, shutdown_rx).await;
     }
 }

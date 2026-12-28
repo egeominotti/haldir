@@ -59,13 +59,25 @@ pub(super) fn precreate_private_db_file(path: &Path) -> Result<(), StorageError>
     {
         use std::os::unix::fs::OpenOptionsExt;
         match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
-            Ok(_) => Ok(()),
+            Ok(file) => { give_to_owner_of_directory(&file, path); Ok(()) }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => check_regular_sqlite_path(path).map(|_| ()),
             Err(e) => Err(StorageError::Io(e)),
         }
     }
     #[cfg(not(unix))]
     Ok(())
+}
+
+/// A command that root runs may come before the first start of the service, which has a user of its own.
+/// SQLite gives the files beside the database the same owner. Where root may not do this, nothing changes.
+#[cfg(unix)]
+fn give_to_owner_of_directory(file: &std::fs::File, path: &Path) {
+    use std::os::unix::fs::{MetadataExt, fchown};
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let (Ok(file_meta), Ok(dir_meta)) = (file.metadata(), std::fs::metadata(dir)) else { return };
+    if file_meta.uid() == 0 && dir_meta.uid() != 0 {
+        let _ = fchown(file, Some(dir_meta.uid()), Some(dir_meta.gid()));
+    }
 }
 
 #[cfg(unix)]

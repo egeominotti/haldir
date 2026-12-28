@@ -4,7 +4,8 @@ use haldir_core::{
     ActorKey, ActorState, AuditRecord, CanaryId, CanaryKind, CanaryMatch, CanaryTripRecord,
     CoreEffect, EnforcementAction, EnforcementCommand, Observation, OffenseRecord,
 };
-use haldir_storage::StorageError;
+use haldir_enforce::save_trip;
+use haldir_storage::{StorageError, TripToSave};
 use sha2::{Digest, Sha256};
 
 use crate::audit_log::{AuditRequest, emit_request_audit_log};
@@ -68,9 +69,7 @@ pub(crate) fn evaluate_and_apply(
         }
     }
 
-    if let (Some(store), Some(canary), Some(audit)) =
-        (state.store.clone(), trip_meta, audit_opt)
-    {
+    if let (Some(canary), Some(audit)) = (trip_meta, audit_opt) {
         let action = cmds
             .iter()
             .find(|c| !matches!(c.action, EnforcementAction::RevokeCredential { .. }))
@@ -89,28 +88,26 @@ pub(crate) fn evaluate_and_apply(
             action,
             shadow_mode: policy.shadow_mode,
         };
-        match state.persist_permits.clone().try_acquire_owned() {
-            Ok(permit) => {
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    if let Err(err) = store
-                        .record_offense_trip_async(&trip, &cmds, &audit, offense)
-                        .await
-                    {
-                        tracing::warn!(error = %err, "failed to persist canary trip to SQLite");
-                    }
-                });
-            }
-            Err(_) => {
-                metrics::counter!("haldir_persist_dropped_total").increment(1);
-                tracing::warn!(
-                    "async persistence bulkhead saturated; retaining immediate BanTable enforcement"
-                );
-            }
-        }
+        persist_trip(state, TripToSave { trip, cmds, audit, offense });
     }
 
     effects
+}
+
+/// Saves a trip in the background, whose bans are in force already. At most `persist_permits` of them
+/// are on their way at once.
+pub(crate) fn persist_trip(state: &HttpState, trip: TripToSave) {
+    let Some(store) = &state.store else { return };
+    match state.persist_permits.clone().try_acquire_owned() {
+        Ok(permit) => drop(save_trip(&state.ban_table, store, trip, Some(permit))),
+        Err(_) => {
+            metrics::counter!("haldir_persist_dropped_total").increment(1);
+            tracing::warn!(
+                source = trip.trip.source,
+                "too many trips wait to be saved; this one is not, its bans end with the next restart"
+            );
+        }
+    }
 }
 
 pub(crate) fn deterministic_canary_id(node_secret: &[u8; 32], domain: &str, name: &str) -> CanaryId {

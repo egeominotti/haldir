@@ -2,14 +2,16 @@ use std::cell::Cell;
 use std::time::Duration;
 
 use axum::body::{Body, BodyDataStream, Bytes};
-use axum::http::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, COOKIE, HOST, REFERER, USER_AGENT};
+use axum::http::header::{
+    ACCEPT, ACCEPT_LANGUAGE, CONTENT_ENCODING, CONTENT_TYPE, COOKIE, HOST, REFERER, USER_AGENT,
+};
 use axum::http::{HeaderMap, HeaderName, Method, Request, StatusCode, Uri, Version};
 use axum::response::Response;
 use futures_util::StreamExt;
 use haldir_core::policy::MAX_WAF_INSPECT_POST_BODY_BYTES;
 use haldir_core::{
     HaldirConfig, LoginPathClass, WafFinding, WafFindingKind, WafMode, WafRequestView, inspect_request,
-    ipv6_prefix_cidr_for_ip, is_clean_static_asset_request, is_path_excluded,
+    ipv6_prefix_cidr_for_ip, is_binary_mime, is_clean_static_asset_request, is_path_excluded,
     is_probeable_script_path, is_suspicious_secret_path, script_probe_path_hash,
 };
 
@@ -19,18 +21,22 @@ use crate::header_text::{header_text, header_texts, readable_headers};
 use crate::http_guards::{body_read_error_response, drop_close_response};
 use crate::login_attempts::check_login_submission;
 use crate::persist::now_unix_ms;
+use crate::places::Place;
 use crate::proxy_headers::joined_cookies;
 use crate::state::{HttpState, RequestContext};
 use crate::waf_enforce::{apply_waf_finding, serve_waf_tarpit};
+use crate::waiting_room::ReadAhead;
 
-static WAF_INSPECTED_HEADERS: [HeaderName; 7] = [
-    USER_AGENT, REFERER, COOKIE, CONTENT_TYPE, ACCEPT, ACCEPT_LANGUAGE, HOST,
+static WAF_INSPECTED_HEADERS: [HeaderName; 8] = [
+    USER_AGENT, REFERER, COOKIE, CONTENT_ENCODING, CONTENT_TYPE, ACCEPT, ACCEPT_LANGUAGE, HOST,
 ];
 
-/// What a request has been counted for. `/_haldir/check` inspects it twice when its two URI headers
-/// differ: every limit must see the request, whichever header names it, but only once.
+/// What a request has been counted for. `/_haldir/check` inspects it once for each URI that its headers
+/// name: every limit must see the request, whichever header names it, but only once. The other headers
+/// are the same each time, so they are read once as well.
 #[derive(Default)]
 pub(crate) struct Counted {
+    headers: Cell<bool>,
     rate: Cell<bool>,
     login: Cell<Option<LoginPathClass>>,
 }
@@ -99,9 +105,16 @@ pub(crate) async fn maybe_inspect_inline_request(
         return Ok(req);
     }
 
-    let (parts, body) = req.into_parts();
-    let (prefix, stream, eof) =
-        peek_body_prefix(body, inspect_limit, state.body_read_timeout, observe_only).await?;
+    let slot = match state.inspect_permits.acquire(&state.policy(), ctx.client_ip, &req).await {
+        Ok(slot) => slot,
+        Err(_) if observe_only => return Ok(req),
+        Err(busy) => return Err(busy),
+    };
+    let (mut parts, body) = req.into_parts();
+    slot.place().wait_for_client();
+    let peek = peek_body_prefix(body, slot.place(), inspect_limit, state.body_read_timeout, observe_only);
+    let (mut prefix, stream, eof) = slot.unless_reclaimed(peek).await??;
+    drop(slot);
     let inspected = prefix.get(..prefix.len().min(inspect_limit)).unwrap_or(&prefix);
     let is_http10 = parts.version == Version::HTTP_10;
     if let Some((mode, resp)) = enforce_surface_waf(
@@ -111,6 +124,8 @@ pub(crate) async fn maybe_inspect_inline_request(
         return Err(resp);
     }
 
+    prefix.shrink_to_fit();
+    parts.extensions.insert(ReadAhead(prefix.len()));
     let body = if eof {
         Body::from(prefix)
     } else {
@@ -141,9 +156,10 @@ fn enforce_surface_waf(
 }
 
 /// Reads up to `limit` bytes to inspect. A body that takes longer than `timeout` is refused, or, when
-/// the WAF only observes, inspected as far as it arrived and passed on.
+/// the WAF only observes, inspected as far as it arrived and passed on. The `place` hears of each part: whoever goes on
+/// does not make way.
 async fn peek_body_prefix(
-    body: Body, limit: usize, timeout: Duration, observe_only: bool,
+    body: Body, place: &Place, limit: usize, timeout: Duration, observe_only: bool,
 ) -> Result<(Vec<u8>, BodyDataStream, bool), Response> {
     let mut stream = body.into_data_stream();
     let mut prefix = Vec::new();
@@ -151,7 +167,11 @@ async fn peek_body_prefix(
     let deadline = tokio::time::Instant::now() + timeout;
     while prefix.len() < limit {
         match tokio::time::timeout_at(deadline, stream.next()).await {
-            Ok(Some(Ok(chunk))) => prefix.extend_from_slice(&chunk),
+            Ok(Some(Ok(chunk))) => {
+                prefix.extend_from_slice(&chunk);
+                place.client_moved(chunk.len());
+                place.wait_for_client();
+            }
             Ok(Some(Err(_))) => return Err(body_read_error_response(StatusCode::BAD_REQUEST)),
             Ok(None) => { eof = true; break; }
             Err(_) if observe_only => break,
@@ -177,9 +197,11 @@ fn detect_waf_finding(
     let headers = readable_headers(headers);
     let joined_cookie = joined_cookies(&headers);
     let mut hdr_vec = Vec::with_capacity(WAF_INSPECTED_HEADERS.len());
-    hdr_vec.extend(header_texts(&headers, &WAF_INSPECTED_HEADERS));
-    // Several cookie fields reach the backend as one, so an attack must not hide in the seams.
-    hdr_vec.extend(joined_cookie.as_ref().and_then(header_text).map(|val| ("cookie", val)));
+    if !counted.headers.replace(true) {
+        hdr_vec.extend(header_texts(&headers, &WAF_INSPECTED_HEADERS));
+        // Several cookie fields reach the backend as one, so an attack must not hide in the seams.
+        hdr_vec.extend(joined_cookie.as_ref().and_then(header_text).map(|val| ("cookie", val)));
+    }
     let view = WafRequestView { method, path, query, headers: &hdr_vec, body, is_http10 };
     if let Some(finding) = inspect_request(&policy.waf, &view) {
         return Some(finding);
@@ -188,17 +210,15 @@ fn detect_waf_finding(
         return Some(finding);
     }
     if policy.waf.script_probe_threshold > 0 {
-        let wp_cookie = headers
-            .get_all(COOKIE)
-            .iter()
-            .filter_map(header_text)
-            .find(|v| {
-                v.as_bytes()
-                    .windows(20)
-                    .any(|w| w.eq_ignore_ascii_case(b"wordpress_logged_in_"))
-            });
+        // Searched only for a script: 60 KB of cookies take 1.7 ms.
+        let wp_cookie = || {
+            headers.get_all(COOKIE).iter().filter_map(header_text).find(|v| {
+                v.as_bytes().windows(20).any(|w| w.eq_ignore_ascii_case(b"wordpress_logged_in_"))
+            })
+        };
         let is_secret_file = is_suspicious_secret_path(path);
-        if is_secret_file || is_probeable_script_path(path, wp_cookie) {
+        let is_script = || is_probeable_script_path(path, None) && is_probeable_script_path(path, wp_cookie());
+        if is_secret_file || is_script() {
             let probe_key =
                 ipv6_prefix_cidr_for_ip(ctx.client_ip, policy.enforce.ipv6_prefix_ban_len)
                     .map_or(ctx.client_ip, |c| c.network());
@@ -254,11 +274,5 @@ fn is_non_inspectable_content_type(headers: &HeaderMap, inspect_multipart: bool)
     if mime.eq_ignore_ascii_case("multipart/form-data") {
         return !inspect_multipart;
     }
-    let starts_ci = |p: &str| mime.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
-    let is_svg = mime.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"svg"));
-    (starts_ci("image/") && !is_svg)
-        || starts_ci("video/") || starts_ci("audio/") || starts_ci("font/")
-        || ["application/octet-stream", "application/pdf", "application/zip", "application/gzip"]
-            .iter()
-            .any(|m| mime.eq_ignore_ascii_case(m))
+    is_binary_mime(mime)
 }

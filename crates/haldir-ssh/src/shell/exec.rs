@@ -82,6 +82,9 @@ impl SessionShell {
         let mut run = LocalRun::default();
         let mut stdin: Option<String> = None;
         for stage in stages {
+            if !budget.may_check_more() {
+                return Some(run);
+            }
             self.run_stage(stage, stdin.as_deref(), allowed_origin, &mut run, budget)?;
             stdin = Some(std::mem::take(&mut run.stdout));
         }
@@ -109,6 +112,7 @@ impl SessionShell {
         // Also after a failure: the other operands may have changed something.
         run.wrote |= runs_one_of(&stage.command, WRITERS);
         // Here, because `2>&1` or a file would carry it on as output, which is dropped if rejected.
+        budget.check(&out.stderr);
         let stderr = sanitize_stderr(&out.stderr, allowed_origin);
         for (sink, text) in [(stage.stdout, out.stdout), (stage.stderr, stderr)] {
             match sink {

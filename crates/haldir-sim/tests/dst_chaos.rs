@@ -17,6 +17,7 @@ fn test_dst_200_seeds_inline_and_standalone_zero_invariant_violations() {
     assert_eq!(summary.standalone_seeds, 100);
     assert_eq!(summary.benign_false_positives, 0);
     assert_eq!(summary.allowlist_violations, 0);
+    assert_eq!(summary.lost_bans, 0);
     assert_eq!(summary.budget_violations, 0);
     assert_eq!(summary.bulkhead_violations, 0);
     assert_eq!(summary.passive_violations, 0);
@@ -144,6 +145,10 @@ fn test_oracle_detects_distinct_invariants() {
     assert_eq!(allow_err.tick, 17);
     assert_eq!(allow_err.invariant, "allowlist_protected");
 
+    let mut lost_snap = clean_snapshot(100, 20);
+    lost_snap.lost_ban = Some("198.51.100.10 is allowed".to_owned());
+    assert_eq!(oracle.check_tick(lost_snap).unwrap_err().invariant, "ban_lost");
+
     let mut budget_snap = clean_snapshot(101, 23);
     budget_snap.session_budget_violation = Some("session=s1 t1=5000/4096".to_owned());
     let budget_err = oracle
@@ -179,6 +184,7 @@ fn clean_snapshot(seed: u64, tick: u64) -> OracleSnapshot {
         tick,
         allowlist_violation: None,
         benign_violation: None,
+        lost_ban: None,
         fail_open_violation: None,
         session_budget_violation: None,
         active_t1: 0,

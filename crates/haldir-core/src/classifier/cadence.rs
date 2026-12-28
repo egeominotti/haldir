@@ -139,3 +139,38 @@ fn sorted_median(sorted: &[u64]) -> Option<u64> {
         Some((a / 2).saturating_add(b / 2).saturating_add((a % 2 + b % 2) / 2))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_median_is_the_middle_or_halfway_between_the_middle_two() {
+        assert_eq!(sorted_median(&[]), None);
+        assert_eq!(sorted_median(&[7]), Some(7));
+        assert_eq!(sorted_median(&[1, 4, 100]), Some(4));
+        assert_eq!(sorted_median(&[10, 20, 31, 400]), Some(25));
+        assert_eq!(sorted_median(&[11, 13]), Some(12));
+        assert_eq!(sorted_median(&[u64::MAX, u64::MAX]), Some(u64::MAX));
+    }
+
+    /// A person who clicks fast once is no scanner, and a slow cron job is no person.
+    #[test]
+    fn only_fast_and_even_is_a_scanner_and_only_slow_and_uneven_a_person() {
+        let cfg = ClassifierConfig::default();
+        let limit = cfg.scanner_median_interval_ms;
+        let verdicts = |intervals: &[u64]| {
+            let intervals = intervals.iter().copied().collect();
+            (is_scanner_cadence(&intervals, &cfg), is_interactive_human_jitter(&intervals, &cfg))
+        };
+        let events = cfg.effective_scanner_min_events();
+        assert_eq!(verdicts(&vec![limit - 1; events]), (true, false), "fast and even");
+        assert_eq!(verdicts(&vec![limit - 1; events - 1]), (false, false), "too few to tell");
+        let mut one_pause = vec![1; events];
+        one_pause.push(limit * 10);
+        assert_eq!(verdicts(&one_pause), (false, false), "fast with a pause");
+        assert_eq!(verdicts(&vec![limit * 2; events]), (false, false), "slow and even");
+        assert_eq!(verdicts(&[limit, limit * 2, limit * 3]), (false, true), "slow and uneven");
+        assert_eq!(verdicts(&[limit, limit * 3]), (false, false), "too few to tell");
+    }
+}

@@ -42,7 +42,11 @@ pub(crate) fn spawn_retention_pruner(
             tokio::select! {
                 () = tokio::time::sleep(interval) => {
                     if *rx.borrow() { break; }
-                    prune_once(&store, now_unix_ms().saturating_sub(retention_ms), max_event_rows, &mut rx).await;
+                    // A large backlog takes many short transactions; a shutdown does not wait for the rest.
+                    tokio::select! {
+                        () = prune_once(&store, now_unix_ms().saturating_sub(retention_ms), max_event_rows) => {}
+                        _ = rx.changed() => {}
+                    }
                 }
                 changed = rx.changed() => { if changed.is_err() || *rx.borrow() { break; } }
             }
@@ -50,12 +54,7 @@ pub(crate) fn spawn_retention_pruner(
     }));
 }
 
-async fn prune_once(
-    store: &SqliteStore,
-    cutoff_ms: u64,
-    max_event_rows: u64,
-    shutdown: &mut watch::Receiver<bool>,
-) {
+async fn prune_once(store: &SqliteStore, cutoff_ms: u64, max_event_rows: u64) {
     match store.prune_expired_async(cutoff_ms).await {
         Ok(stats) => tracing::debug!(?stats, cutoff_ms, "periodic SQLite retention prune completed"),
         Err(err) => warn!(error = %err, "periodic SQLite retention prune failed"),
@@ -63,14 +62,10 @@ async fn prune_once(
     if max_event_rows == 0 {
         return;
     }
-    // A large backlog takes many short transactions; a shutdown does not wait for the rest.
-    tokio::select! {
-        res = store.prune_excess_events_async(max_event_rows) => match res {
-            Ok(0) => {}
-            Ok(removed) => tracing::info!(removed, max_event_rows, "oldest trip and audit rows removed: storage.max_event_rows reached"),
-            Err(err) => warn!(error = %err, "pruning rows beyond storage.max_event_rows failed"),
-        },
-        _ = shutdown.changed() => {}
+    match store.prune_excess_events_async(max_event_rows).await {
+        Ok(0) => {}
+        Ok(removed) => tracing::info!(removed, max_event_rows, "oldest trip and audit rows removed: storage.max_event_rows reached"),
+        Err(err) => warn!(error = %err, "pruning rows beyond storage.max_event_rows failed"),
     }
 }
 
@@ -83,6 +78,9 @@ pub(crate) fn spawn_tetragon_ingestors(
 ) -> Option<TetragonReloadHandle> {
     if !cfg.tetragon.enabled {
         return None;
+    }
+    if let Some(problem) = no_tetragon_source(cfg) {
+        warn!("{problem}");
     }
     let filter_cfg = TetragonFilterConfig::from(&cfg.tetragon);
     let sink = CorePipelineSink::new(cfg.clone(), Arc::clone(ban_table), store.clone());
@@ -111,6 +109,15 @@ pub(crate) fn spawn_tetragon_ingestors(
     }
     tasks.push(tokio::spawn(summarize_until_shutdown(sink, ingestors, shutdown_rx.clone())));
     Some(reload)
+}
+
+/// Says so if kernel detection is enabled but cannot receive anything. Not an error: a node with
+/// such a configuration has to start after an upgrade as before.
+pub(crate) fn no_tetragon_source(cfg: &HaldirConfig) -> Option<&'static str> {
+    let tetragon = &cfg.tetragon;
+    (tetragon.enabled && tetragon.json_log_path.is_none() && tetragon.grpc_endpoint.is_none()).then_some(
+        "Tetragon detection is enabled but receives no kernel events: set tetragon.json_log_path or tetragon.grpc_endpoint",
+    )
 }
 
 /// The file next to the database that remembers how far the Tetragon log was read; none if the

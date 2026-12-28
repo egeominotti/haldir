@@ -13,7 +13,8 @@ use haldir_core::{
     polymorphic_time_bucket, stealth_anchor_label, stealth_json_ld_metadata,
 };
 
-use crate::inline_permit::{InlinePermit, permit_bound_body};
+use crate::bound_body::permit_bound_body;
+use crate::inline_permit::InlinePermit;
 
 pub(crate) const HEADER_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 pub const MAX_INLINE_JSON_CANARY_BYTES: usize = 256 * 1024;
@@ -245,11 +246,9 @@ pub(crate) async fn handle_inline_json_canary(
     status: StatusCode, upstream: reqwest::Response, mut out_headers: HeaderMap,
     bait: PolymorphicCoreBait, allowed_origin: String, permit: InlinePermit,
 ) -> Response {
-    match buffer_bounded_stream(
-        Box::pin(upstream.bytes_stream()), MAX_INLINE_JSON_CANARY_BYTES, JSON_CANARY_BUFFER_TIMEOUT,
-    )
-    .await
-    {
+    let json = buffer_bounded_stream(Box::pin(upstream.bytes_stream()), MAX_INLINE_JSON_CANARY_BYTES, JSON_CANARY_BUFFER_TIMEOUT);
+    let json = match permit.unless_reclaimed(json).await { Ok(json) => json, Err(busy) => return busy };
+    match json {
         BufferOutcome::Passthrough { prefix, rest } => {
             stream_upstream(status, out_headers, Some(Bytes::from(prefix)), rest, permit)
         }
@@ -260,9 +259,9 @@ pub(crate) async fn handle_inline_json_canary(
         BufferOutcome::Complete(buf) => {
             let body = if let Some(decorated) = inject_json_body_canary(&buf, &bait, &allowed_origin) {
                 out_headers.insert(CONTENT_LENGTH, HeaderValue::from(decorated.len()));
-                Body::from(decorated)
-            } else { Body::from(buf) };
-            build_response(status, out_headers, body)
+                Bytes::from(decorated)
+            } else { Bytes::from(buf) };
+            stream_upstream(status, out_headers, Some(body), futures_util::stream::empty(), permit)
         }
     }
 }
@@ -272,8 +271,8 @@ pub(crate) fn stream_upstream<S: Stream<Item = Result<Bytes, reqwest::Error>> + 
 ) -> Response {
     let mapped = rest.map(|res| res.map_err(std::io::Error::other));
     let body = match prefix {
-        Some(buf) if !buf.is_empty() => permit_bound_body(futures_util::stream::once(async move { Ok::<Bytes, std::io::Error>(buf) }).chain(mapped), permit),
-        _ => permit_bound_body(mapped, permit),
+        Some(buf) if !buf.is_empty() => permit_bound_body(futures_util::stream::once(async move { Ok::<Bytes, std::io::Error>(buf) }).chain(mapped), &out_headers, permit),
+        _ => permit_bound_body(mapped, &out_headers, permit),
     };
     build_response(status, out_headers, body)
 }

@@ -23,11 +23,14 @@ static_resources:
                 # Append the real downstream TCP address to X-Forwarded-For so clients cannot
                 # spoof XFF. When behind N trusted upstream LBs/CDNs, set xff_num_trusted_hops: N.
                 use_remote_address: true
+                # Let WebSockets through, and no other protocol switch.
+                upgrade_configs:
+                  - upgrade_type: websocket
                 route_config:
                   name: local_route
-                  # Strip hop-by-hop Connection and client-spoofable JA4 / Haldir headers.
+                  # Strip client-spoofable JA4 / Haldir headers. Envoy handles hop-by-hop `Connection`
+                  # itself; removing it here would break WebSockets.
                   request_headers_to_remove:
-                    - connection
                     - x-ja4
                     - x-haldir-client-ip
                     - x-haldir-decision
@@ -36,6 +39,16 @@ static_resources:
                     - name: backend
                       domains: ["*"]
                       routes:
+                        # A WebSocket gets a fixed `Connection`: the visitor's own could name headers
+                        # that the app should then ignore.
+                        - match:
+                            prefix: "/"
+                            headers:
+                              - { name: upgrade, string_match: { exact: websocket, ignore_case: true } }
+                          route: { cluster: real_app }
+                          request_headers_to_add:
+                            - header: { key: connection, value: Upgrade }
+                              append_action: OVERWRITE_IF_EXISTS_OR_ADD
                         - match: { prefix: "/" }
                           route: { cluster: real_app }
                 http_filters:

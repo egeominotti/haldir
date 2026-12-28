@@ -201,13 +201,13 @@ pub enum Commands {
         /// Optional target binary path to replace (defaults to the running executable).
         #[arg(long)]
         target_bin: Option<PathBuf>,
-        /// On Linux, restart active `haldir.service` after swapping the binary.
+        /// Restart `haldir.service` if it runs the replaced binary, and fail unless it stays up.
         #[arg(long, default_value_t = false)]
         restart_systemd: bool,
         /// Resolve and validate the update plan without replacing the binary.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
-        /// Reinstall even when already on the requested version.
+        /// Reinstall even when already on the requested version, or on a newer one than `latest`.
         #[arg(short, long, default_value_t = false)]
         force: bool,
         /// Emit machine-readable JSON output.
@@ -238,7 +238,8 @@ pub enum Commands {
         #[arg(long)]
         config: Option<PathBuf>,
         /// Explicit daemon PID to signal (auto-detects systemd MainPID or `haldir run` when omitted).
-        #[arg(long)]
+        // To `kill`, 0 is the caller with its whole process group, and larger numbers turn negative.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=0x7fff_ffff))]
         pid: Option<u32>,
         /// Emit machine-readable JSON output.
         #[arg(long, default_value_t = false)]

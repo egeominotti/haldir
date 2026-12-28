@@ -71,6 +71,7 @@ fn symbolic_inline_policy(allow_net: Ipv4Net) -> HaldirConfig {
             peer_revoked_node_ids: Vec::new(),
             peer_tls_revoked_serials: Vec::new(),
             upstream_url: None,
+            preserve_host: false,
             proxy_protocol_v2: false,
             inline_proxy_permits: 1,
             max_connections_per_ip: 64,

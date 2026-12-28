@@ -102,7 +102,7 @@ fn a_requeued_dead_letter_is_still_a_retry() {
     assert!(rows.iter().all(|row| row.attempts == 0));
 }
 
-/// Undoes migration 5, leaving the database a 0.3.7 daemon would have written.
+/// Undoes everything since migration 5, leaving the database a 0.3.7 daemon would have written.
 fn downgrade_to_v4(path: &Path) {
     let raw = rusqlite::Connection::open(path).expect("raw");
     raw.execute_batch(
@@ -110,7 +110,8 @@ fn downgrade_to_v4(path: &Path) {
          ALTER TABLE enforcement_outbox DROP COLUMN tried_for_ms;
          DROP TABLE cidr_unbans;
          DROP TABLE driver_releases;
-         DELETE FROM schema_migrations WHERE version = 5;",
+         DROP INDEX idx_sessions_actor;
+         DELETE FROM schema_migrations WHERE version >= 5;",
     )
     .expect("downgrade");
 }
@@ -135,7 +136,7 @@ fn a_version_4_database_keeps_its_rows_when_it_is_upgraded() {
     let raw = rusqlite::Connection::open(&path).expect("raw");
     let version: u32 =
         raw.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0)).expect("version");
-    assert_eq!((version, SCHEMA_VERSION), (5, 5));
+    assert_eq!((version, SCHEMA_VERSION), (6, 6));
     raw.execute("INSERT INTO cidr_unbans (network, unbanned_at_ms) VALUES ('2001:db8::/64', 1)", [])
         .expect("the unban times have a table");
 }

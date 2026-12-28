@@ -752,3 +752,95 @@ async fn test_bridge_resets_stalled_partial_frame_under_sustained_traffic() {
     let _ = shutdown_tx.send(true);
     serve_task.await.expect("join server").expect("server exit ok");
 }
+
+/// A stopped or hung sidecar still has a listening socket: the kernel completes `connect` and
+/// buffers what the daemon writes. Only a missing heartbeat answer tells it from a healthy one.
+#[tokio::test]
+async fn test_bridge_does_not_report_a_sidecar_that_never_answers_as_connected() {
+    let _guard = gauge_lock().lock().await;
+    let dir = TempDir::new().expect("tempdir");
+    let sock_path = dir.path().join("frozen.sock");
+    // Never accepts, reads or answers, like a process that was stopped.
+    let frozen = UnixListener::bind(&sock_path).expect("bind");
+
+    let (handle, rx) = haldir_http::SentinelHandle::channel(64);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let bridge = haldir_http::spawn_sentinel_bridge(
+        handle.clone(),
+        rx,
+        sock_path,
+        Arc::new(|_: SentinelVerdictFrame| {}),
+        shutdown_rx,
+    );
+
+    assert!(wait_until(Duration::from_secs(3), || handle.is_connected()).await);
+    // The heartbeat of second 15 is still unanswered at the tick of second 30.
+    let noticed = wait_until(Duration::from_secs(40), || !handle.is_connected()).await;
+    assert!(noticed, "a sidecar that answered no heartbeat for 40 s is still reported as connected");
+    // Connecting again proves nothing: the kernel accepts for the stopped process.
+    let back = wait_until(Duration::from_secs(3), || handle.is_connected()).await;
+    assert!(!back, "reported as connected again without an answer");
+
+    // The process runs again: it finds the connection given up and the new one, and answers.
+    let echo = tokio::spawn(async move {
+        loop {
+            let (mut peer, _) = frozen.accept().await.expect("accept");
+            tokio::spawn(async move {
+                let mut hb = [0u8; HEARTBEAT_FRAME_LEN];
+                while peer.read_exact(&mut hb).await.is_ok() {
+                    if peer.write_all(&hb).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let recovered = wait_until(Duration::from_secs(3), || handle.is_connected()).await;
+    assert!(recovered, "the answer to the heartbeat did not bring the connection back");
+
+    let _ = shutdown_tx.send(true);
+    bridge.await.expect("join bridge");
+    echo.abort();
+}
+
+/// With traffic, a stopped sidecar shows earlier: its socket buffer fills and a write times out.
+#[tokio::test]
+async fn test_bridge_wants_an_answer_after_a_write_timed_out() {
+    let _guard = gauge_lock().lock().await;
+    let dir = TempDir::new().expect("tempdir");
+    let sock_path = dir.path().join("full.sock");
+    let _frozen = UnixListener::bind(&sock_path).expect("bind");
+
+    let (handle, rx) = haldir_http::SentinelHandle::channel(4_096);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let bridge = haldir_http::spawn_sentinel_bridge(
+        handle.clone(),
+        rx,
+        sock_path,
+        Arc::new(|_: SentinelVerdictFrame| {}),
+        shutdown_rx,
+    );
+    assert!(wait_until(Duration::from_secs(3), || handle.is_connected()).await);
+
+    let event = SentinelEventFrame {
+        ts_ms: now_ms(),
+        actor_ip: ip_to_mapped_octets("198.51.100.7".parse().expect("ip")),
+        session_fp: [0x22; 16],
+        path_hash: 1,
+        ua_hash: 2,
+        static_features: [0; 24],
+        flags: 0,
+    };
+    let gave_up = wait_until(Duration::from_secs(8), || {
+        for _ in 0..512 {
+            handle.try_emit(event);
+        }
+        !handle.is_connected()
+    })
+    .await;
+    assert!(gave_up, "a full socket buffer must end the connection");
+    let back = wait_until(Duration::from_secs(3), || handle.is_connected()).await;
+    let _ = shutdown_tx.send(true);
+    bridge.await.expect("join bridge");
+    assert!(!back, "reported as connected again without an answer");
+}

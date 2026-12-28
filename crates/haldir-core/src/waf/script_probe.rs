@@ -5,6 +5,8 @@ use crate::actor::canonical_ip;
 use crate::canonical::normalize_path_cow;
 use crate::policy::MAX_WAF_SCRIPT_PROBE_THRESHOLD;
 
+use super::anomaly::is_window_over;
+
 /// Hard cap on simultaneously tracked canonical IPs in [`ScriptProbeGuard`].
 pub const MAX_SCRIPT_PROBE_IPS: usize = 8192;
 
@@ -178,7 +180,7 @@ pub(super) fn record_script_probe_hit(
         return false;
     }
     let eff_threshold = (threshold as usize).clamp(1, MAX_SCRIPT_PROBE_HASHES);
-    if now_ms.saturating_sub(bucket.window_start_ms) >= SCRIPT_PROBE_WINDOW_MS {
+    if is_window_over(bucket.window_start_ms, now_ms, SCRIPT_PROBE_WINDOW_MS) {
         bucket.window_start_ms = now_ms;
         bucket.count = 0;
     }
@@ -239,7 +241,7 @@ impl ScriptProbeGuard {
 
     fn evict_for_capacity(&mut self, now_ms: u64) {
         self.buckets
-            .retain(|_, b| now_ms.saturating_sub(b.window_start_ms) < SCRIPT_PROBE_WINDOW_MS);
+            .retain(|_, b| !is_window_over(b.window_start_ms, now_ms, SCRIPT_PROBE_WINDOW_MS));
         if self.buckets.len() >= MAX_SCRIPT_PROBE_IPS
             && let Some(oldest_ip) = self
                 .buckets

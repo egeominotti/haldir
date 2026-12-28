@@ -20,6 +20,11 @@ const DEFAULT_MAX_SESSIONS_PER_IP: usize = 32;
 const DEFAULT_LOGIN_GRACE_SECS: u64 = 120;
 const DEFAULT_AUTH_REJECTION_DELAY_MS: u64 = 250;
 const DEFAULT_ESTIMATED_LLM_TOKENS: u32 = 512;
+/// What all sessions together may hold on top of a fixed share of each.
+const DEFAULT_MAX_SHARED_BYTES: usize = 32 * 1024 * 1024;
+/// What a session can cost without it, over all layers: its shell and output, the largest packet
+/// `russh` takes, whose buffer it keeps, and the socket.
+const PER_SESSION: usize = 700 * 1024;
 
 pub(crate) const SSH_ENV_AWS_DOMAIN: &str = "ssh-env:aws";
 pub(crate) const SSH_README_SEMANTIC_DOMAIN: &str = "ssh-readme:semantic";
@@ -56,6 +61,8 @@ pub struct SshServerConfig {
     pub max_sessions: usize,
     /// Sessions one client address may hold at once (one prefix with `enforce.ipv6_prefix_ban_len`).
     pub max_sessions_per_ip: usize,
+    /// Output and input that all sessions together may hold on top of a fixed share of each.
+    pub max_shared_bytes: usize,
     /// Time a connection has to log in before its session slot is taken back.
     pub login_grace: Duration,
     pub max_connections: Option<usize>,
@@ -73,11 +80,28 @@ impl SshServerConfig {
             tarpit_max_lines: DEFAULT_TARPIT_MAX_LINES,
             max_sessions: DEFAULT_MAX_SESSIONS,
             max_sessions_per_ip: DEFAULT_MAX_SESSIONS_PER_IP,
+            max_shared_bytes: DEFAULT_MAX_SHARED_BYTES,
             login_grace: Duration::from_secs(DEFAULT_LOGIN_GRACE_SECS),
             max_connections: None,
             auth_rejection_delay: Duration::from_millis(DEFAULT_AUTH_REJECTION_DELAY_MS),
             estimated_llm_tokens: DEFAULT_ESTIMATED_LLM_TOKENS,
         }
+    }
+
+    /// Makes what the sessions can hold fit into an eighth of `bytes`, the memory that the system lets
+    /// this service use. HTTP takes half of it.
+    pub fn with_memory_limit(mut self, bytes: Option<u64>) -> Self {
+        let Some(part) = bytes.and_then(|bytes| usize::try_from(bytes / 8).ok()) else { return self };
+        self.max_shared_bytes = self.max_shared_bytes.min(part / 4);
+        let sessions = (part / 4 * 3 / PER_SESSION).max(8);
+        if sessions < self.max_sessions {
+            tracing::info!(sessions, wanted = self.max_sessions, memory_limit = bytes,
+                "SSH sessions are limited by the memory that this service may use");
+            self.max_sessions = sessions;
+        }
+        // No single address gets all of them.
+        self.max_sessions_per_ip = self.max_sessions_per_ip.min((self.max_sessions / 4).max(1));
+        self
     }
 }
 

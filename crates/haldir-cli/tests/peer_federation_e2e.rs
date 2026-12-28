@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -7,7 +6,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use haldir_cli::{
     HaldirRuntime, LoadedSecrets, RuntimeOptions, build_peer_mesh_client_for_config,
-    run_anti_entropy_once,
+    AntiEntropyMemory, run_anti_entropy_once,
 };
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord, ContainmentState,
@@ -768,6 +767,7 @@ struct Puller {
     client: PeerMeshClient,
     table: BanTable,
     store: SqliteStore,
+    memory: tokio::sync::Mutex<AntiEntropyMemory>,
 }
 
 impl Puller {
@@ -779,14 +779,14 @@ impl Puller {
             .expect("client")
             .expect("peers configured");
         let store = SqliteStore::open(db).expect("store");
-        Self { cfg, client, table: BanTable::new(Vec::new()), store }
+        Self { cfg, client, table: BanTable::new(Vec::new()), store, memory: tokio::sync::Mutex::default() }
     }
 
     /// Runs one pass and returns how many bans it says it synced.
     async fn pass(&self) -> usize {
         let stats = run_anti_entropy_once(
             &self.client, &derive_peer_node_id(&[0xAA; 32]), &self.cfg, &self.table, &self.store,
-            &mut HashMap::new(), &mut 0, now_ms(),
+            &mut *self.memory.lock().await, now_ms(),
         )
         .await;
         assert_eq!(stats.peers_failed, 0, "{stats:?}");
@@ -834,6 +834,32 @@ async fn test_anti_entropy_does_not_save_a_ban_that_was_lifted_here() {
 
     rt_b.shutdown().await.expect("stop B");
     rt_c.shutdown().await.expect("stop C");
+}
+
+/// The database was locked while a ban of a peer came in. Memory had it from then on, so no later
+/// pass saved it, and the next restart lost it.
+#[tokio::test]
+async fn test_anti_entropy_saves_a_ban_that_could_not_be_saved_at_first() {
+    let dir = TempDir::new().expect("tempdir");
+    let secret = b"anti-entropy-shared-secret-0123456789".to_vec();
+    let rt_b = start_node(make_node_cfg(&dir.path().join("b.db"), Vec::new(), Vec::new(), false), make_secrets(0xBB, &secret)).await;
+    let ips = ["203.0.113.64", "203.0.113.65"];
+    for (n, ip) in (1..).zip(ips) {
+        enqueue_action(&rt_b, ActorKey::Ip(ip.parse().expect("ip")), drop_ip(ip), n).await;
+    }
+    let db = dir.path().join("a.db");
+    let mut a = Puller::new(&db, &[&rt_b], &secret);
+    a.store = SqliteStore::open_with_busy_timeout(&db, 50).expect("store");
+    let lock = rusqlite::Connection::open(&db).expect("second connection");
+    lock.execute_batch("BEGIN IMMEDIATE").expect("lock");
+    assert_eq!(a.pass().await, 0, "nothing can be saved");
+    assert_eq!(a.table.check(&ActorKey::Ip(ips[0].parse().expect("ip")), None, now_ms()), BanVerdict::Drop);
+    a.pass().await;
+    a.table.unban_ip(ips[1].parse().expect("ip"));
+    lock.execute_batch("COMMIT").expect("unlock");
+    a.pass().await;
+    assert_eq!(a.saved(), (vec![drop_ip(ips[0])], 1), "once, and not the one that was lifted");
+    rt_b.shutdown().await.expect("stop B");
 }
 
 /// The local tarpit is newer than the peer's drop, so it wins, and nothing was synced.

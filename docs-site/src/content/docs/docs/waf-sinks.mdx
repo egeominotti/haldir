@@ -115,7 +115,7 @@ Enable `http.exploit_traps` to serve canary-seeded passive decoys to unambiguous
 exploit_traps = true
 ```
 
-Runs a single-pass `aho-corasick` AVX2/NEON `Teddy` SIMD prefilter (`51` patterns `<= 64`, `0` heap allocations via stack `[u8; 512]` normalization, `417.8 ns/op` clean latency) across the request URI plus `User-Agent`, `Referer`, `Authorization`, `Cookie`, `Origin`, `Accept-Language`, `X-Api-Version`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Original-URL`, and `X-Requested-With`, over an `8,192`-byte window and 3 percent-decoding passes (`haldir_exploit_traps_total{kind}`).
+Runs a single-pass `aho-corasick` AVX2/NEON `Teddy` SIMD prefilter (`56` patterns `<= 64`, `0` heap allocations via stack `[u8; 512]` normalization, `417.8 ns/op` clean latency) across the request URI plus `User-Agent`, `Referer`, `Authorization`, `Cookie`, `Origin`, `Accept-Language`, `X-Api-Version`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Original-URL`, and `X-Requested-With`, over the first 64 KiB of the URI and of each header (8 KiB of the path for file names) and 3 percent-decoding passes (`haldir_exploit_traps_total{kind}`).
 
 | Metric `kind` | Probe Family | Passive `200 OK` Decoy |
 | --- | --- | --- |
@@ -124,8 +124,8 @@ Runs a single-pass `aho-corasick` AVX2/NEON `Teddy` SIMD prefilter (`51` pattern
 | `shellshock` | `() { :;};`, `() { :; };` | `text/plain` staging environment variables |
 | `php_wrapper` | `php://filter`, `php://input`, `expect://`, `data://text/plain;base64,` | `text/plain` staging environment variables |
 | `structural_sqli` | `pg_sleep(`, `waitfor delay`, `extractvalue(`, `updatexml(`, `benchmark(`, `load_file(`, `into outfile`, `and\|or\|select sleep(`, `wp_users`, or `UNION SELECT` + catalog markers | JSON service-account query rows |
-| `command_injection_gadget` | `Runtime.getRuntime().exec`, `__import__('os').system`, `eval($_POST`, `shell_exec(`, `passthru(`, `subprocess.Popen(`, `T(java.lang.Runtime)` | `text/plain` staging environment variables |
-| `path_traversal_lfi` | `../etc/passwd`, `/etc/passwd`, `/etc/shadow`, `/proc/self/environ`, `..\windows\win.ini`, `../wp-config.php` | `text/plain` staging configuration file |
+| `command_injection_gadget` | `Runtime.getRuntime().exec`, `__import__('os').system`, `eval($_POST`, `shell_exec(`, `passthru(`, `subprocess.Popen(`, `T(java.lang.Runtime)`, ThinkPHP (`\think\app/invokefunction`) | `text/plain` staging environment variables |
+| `path_traversal_lfi` | `../etc/passwd`, `/etc/passwd`, `/etc/shadow`, `/proc/self/environ`, `/windows/win.ini`, `/winnt/win.ini`, `\boot.ini`, `../wp-config.php` | `text/plain` staging configuration file |
 | `ssti_template` | `{{7*7}}`, `${7*7}`, `#{7*7}`, `{{''.__class__`, `{{config.items()}}`, `freemarker.template.utility.Execute` | `text/plain` staging environment variables |
 | `xxe_entity` | `<!ENTITY`, `SYSTEM "file://` | `text/plain` staging environment variables |
 | `webshell_probe` | Known webshell and WP/framework recon paths: `/alfa.php`, `*.php.bak`, `/wp-content/debug.log`, `/wp-content/uploads/wc-logs/*`, `/wp-includes/wlwmanifest.xml`, Spring Actuator (`/actuator/env`, `logfile`, `heapdump`, `jolokia`), Laravel Ignition (`/_ignition/execute-solution`, `laravel.log`, `phpunit`), ASP.NET (`/elmah.axd`), Rails (`/rails/info/properties`). Scripts in static WordPress directories count too, except its own editor script `/wp-includes/js/tinymce/wp-tinymce.php` | Format-faithful passive artifact decoy matching the requested extension/path (`text/plain`, JSON) |
@@ -170,7 +170,7 @@ ebpf_pin_path = "/sys/fs/bpf/haldir"
 # ipv6_prefix_ban_len = 64                                     # optional: escalate native IPv6 drops to /64 DropCidr AND tarpits/NAT escalation to /64 TarpitCidr (16..=128)
 
 [tetragon]
-enabled = false
+enabled = false                  # to enable it, set one of the two sources below as well
 # grpc_endpoint = "unix:///var/run/tetragon/tetragon.sock"     # or "http://127.0.0.1:54321"
 # json_log_path = "/var/run/cilium/tetragon/tetragon.log"
 # Opening a file below canary_path_prefixes, or a process killed by one of sigkill_policies, isolates
@@ -180,7 +180,7 @@ sigkill_policies = ["haldir-canary-sigkill", "haldir-anti-rce-enforce"]
 detect_policies = ["haldir-kernel-deception", "haldir-anti-rce", "haldir-anti-privesc", "haldir-planted-canaries"]
 ```
 
-With `firewall_backend = "nftables"` and `firewall_dry_run = false`, Haldir creates its own table `inet haldir` when it starts, with the sets, a chain on the `input` hook and the drop rules. It never touches other tables, and it does not start if this fails. It needs the `nft` program and `CAP_NET_ADMIN`: run the installer with `--systemd` again after changing the backend, and it adds a systemd drop-in for this backend only. Check with `sudo haldir doctor`. Traffic that the host forwards, such as to published container ports, does not pass the `input` hook, and traffic on the loopback interface is never dropped. Put your own address and your load balancers in `allowlist_cidrs` first: the firewall drops everything a banned address sends, not only its requests to Haldir.
+With `firewall_backend = "nftables"` and `firewall_dry_run = false`, Haldir creates its own table `inet haldir` when it starts, with the sets, a chain on the `input` hook and the drop rules. It never touches other tables, and it does not start if this fails. It needs the `nft` program and `CAP_NET_ADMIN`: run the installer with `--systemd` again after changing the backend, and it adds a systemd drop-in for this backend only. Check with `sudo haldir doctor`. If you save your rules with `nft list ruleset`, leave the table `inet haldir` out of the file: each load would bring back the bans of that day, until Haldir puts it right about 10 seconds later. Traffic that the host forwards, such as to published container ports, does not pass the `input` hook, and traffic on the loopback interface is never dropped. Put your own address and your load balancers in `allowlist_cidrs` first: the firewall drops everything a banned address sends, not only its requests to Haldir.
 
 With `firewall_backend = "pf"`, Haldir must run as root and adds addresses to the table `haldir_blocked`. Add the table and a rule that uses it to `pf.conf` yourself:
 
@@ -189,9 +189,9 @@ table <haldir_blocked> persist
 block drop in quick from <haldir_blocked>
 ```
 
-Haldir removes an address from this table when its ban ends or is lifted, so it must be running then; what became due in the meantime is removed when it starts. Bans in force are put back into `nftables`, `pf` and XDP after each start, because a reboot empties them.
+Haldir removes an address from this table when its ban ends or is lifted, so it must be running then; what became due in the meantime is removed when it starts. Bans in force are put back into `nftables`, `pf` and XDP after each start, because a reboot empties them, and when a reload ends `shadow_mode`.
 
-With `json_log_path`, start Haldir after Tetragon (`After=tetragon.service` in the systemd unit): the Landlock sandbox can only allow a log directory that exists. If it does not, Haldir warns and allows reading the directory above it instead.
+With `json_log_path`, start Haldir after Tetragon (`systemctl edit haldir`, with `[Unit]` and `After=tetragon.service`): the Landlock sandbox can only allow a log directory that exists. If it does not, Haldir warns and allows reading the directory above it instead.
 
 <span id="outbox-sinks" />
 
@@ -246,7 +246,8 @@ sudo haldir peer apply --bundle ./web-eu.bundle.json \
   --config /etc/haldir/haldir.toml \
   --nft-out /etc/haldir/haldir-peer-stealth.nft \
   --install-systemd-dropin
-sudo nft -f /etc/haldir/haldir-peer-stealth.nft && sudo systemctl daemon-reload && sudo haldir reload
+sudo nft -f /etc/haldir/haldir-peer-stealth.nft
+sudo systemctl daemon-reload && sudo systemctl restart haldir         # a reload is not enough to join the mesh
 
 # 3. Enterprise autonomous fleet operations (zero restart!)
 haldir peer status --config /etc/haldir/haldir.toml                  # live RTT, bans, DLQ, Landlock & cert expiry
@@ -313,5 +314,5 @@ outbox_max_backoff_ms = 60000
 log_format = "json"                              # "json" (flat NDJSON, no banner) | "pretty"
 audit_jsonl_path = "/var/lib/haldir/audit.jsonl" # mode 0600
 audit_max_bytes = 52428800                       # default 50 MiB
-audit_max_backups = 5                            # default 5 rotated files
+audit_max_backups = 5                            # default 5 rotated files; Haldir must be able to rename the log, or it empties it at 6 x 50 MiB
 ```

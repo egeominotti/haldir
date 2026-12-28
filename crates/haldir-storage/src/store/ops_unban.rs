@@ -173,7 +173,7 @@ pub(super) fn canonicalize_cidr(cidr: IpNet) -> IpNet {
 }
 
 /// An address and its /32 or /128 are one target.
-fn banned_target(action: &EnforcementAction) -> Option<IpNet> {
+pub(super) fn banned_target(action: &EnforcementAction) -> Option<IpNet> {
     match action {
         EnforcementAction::DropIp { ip, .. } => Some(IpNet::from(canonical_ip(*ip))),
         EnforcementAction::TarpitIp { actor, .. } => actor_address(actor).map(IpNet::from),

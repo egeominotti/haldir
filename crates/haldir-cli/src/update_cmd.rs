@@ -8,15 +8,17 @@ use tempfile::TempDir;
 
 use crate::error::CliError;
 use crate::update_http::{
-    build_http_client, fetch_bytes, normalize_version, resolve_platform_asset,
+    build_http_client, fetch_bytes, is_older_version, normalize_version, resolve_platform_asset,
     resolve_release_tag, validate_base_url,
 };
 use crate::update_install::{
-    atomic_install_binary, maybe_restart_systemd, rollback_binary, run_version_smoke,
-    verify_and_extract_tar_gz, verify_archive_sha256,
+    atomic_install_binary, rollback_binary, run_version_smoke, verify_and_extract_tar_gz,
+    verify_archive_sha256,
 };
+use crate::update_systemd::{ServiceRestart, restart_service};
 
 pub const DEFAULT_RELEASE_BASE: &str = "https://github.com/egeominotti/haldir";
+const WAY_BACK: &str = "; go back with `haldir update --rollback --restart-systemd`";
 
 /// Linux C library artifact selection for `haldir update`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -54,13 +56,17 @@ pub struct UpdateOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     pub systemd_restarted: bool,
+    /// Why a restart that was asked for did not happen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub systemd_note: Option<String>,
     pub dry_run: bool,
 }
 
 /// Executes `haldir update` (`--check`, `--rollback`, `--offline-dir`, or HTTPS release update).
 pub async fn run_update(opts: UpdateOptions) -> Result<UpdateOutput, CliError> {
     let target_bin = match opts.target_bin.as_ref() {
-        Some(p) => p.clone(),
+        // A bare name would be looked up in `PATH` when it is run.
+        Some(p) => std::path::absolute(p).map_err(|err| CliError::io(p, err))?,
         None => std::env::current_exe().map_err(|err| CliError::io("current_exe", err))?,
     };
     // Not the version of this process: a missing or broken target has to be installed again.
@@ -74,10 +80,10 @@ pub async fn run_update(opts: UpdateOptions) -> Result<UpdateOutput, CliError> {
 
     if opts.rollback {
         let restored = rollback_binary(&target_bin, opts.dry_run)?;
-        let restarted = if !opts.dry_run && opts.restart_systemd {
-            maybe_restart_systemd()?
+        let service = if !opts.dry_run && opts.restart_systemd {
+            restart_service(false, "")?
         } else {
-            false
+            ServiceRestart::default()
         };
         return Ok(UpdateOutput {
             action: "rollback",
@@ -88,7 +94,8 @@ pub async fn run_update(opts: UpdateOptions) -> Result<UpdateOutput, CliError> {
             target_asset: archive_name,
             binary_path: target_bin.display().to_string(),
             sha256: None,
-            systemd_restarted: restarted,
+            systemd_restarted: service.restarted,
+            systemd_note: service.note,
             dry_run: opts.dry_run,
         });
     }
@@ -109,7 +116,9 @@ pub async fn run_update(opts: UpdateOptions) -> Result<UpdateOutput, CliError> {
     let client = build_http_client(allow_http)?;
     let tag = resolve_release_tag(&client, &base_url, &normalized_ver, allow_http).await?;
     let target_semver = tag.strip_prefix('v').unwrap_or(&tag).to_owned();
-    let update_available = target_semver != current_semver;
+    // A pre-release or a build of the next version is not replaced by the older latest release.
+    let update_available = target_semver != current_semver
+        && !(normalized_ver == "latest" && is_older_version(&target_semver, &current_semver));
 
     if opts.check_only || (!update_available && !opts.force) || opts.dry_run {
         let (action, status, dry_run) = if opts.check_only {
@@ -118,6 +127,12 @@ pub async fn run_update(opts: UpdateOptions) -> Result<UpdateOutput, CliError> {
             ("update", "up_to_date", opts.dry_run)
         } else {
             ("update", "dry_run", true)
+        };
+        // The file is up to date, which says nothing about the process that was started earlier.
+        let service = if status == "up_to_date" && !dry_run && opts.restart_systemd {
+            restart_service(true, WAY_BACK)?
+        } else {
+            ServiceRestart::default()
         };
         return Ok(UpdateOutput {
             action,
@@ -128,7 +143,8 @@ pub async fn run_update(opts: UpdateOptions) -> Result<UpdateOutput, CliError> {
             target_asset: archive_name,
             binary_path: target_bin.display().to_string(),
             sha256: None,
-            systemd_restarted: false,
+            systemd_restarted: service.restarted,
+            systemd_note: service.note,
             dry_run,
         });
     }
@@ -147,7 +163,7 @@ pub async fn run_update(opts: UpdateOptions) -> Result<UpdateOutput, CliError> {
     let sha256 = verify_archive_sha256(&archive_path, &archive_name, &sums_text)?;
     let staged = verify_and_extract_tar_gz(&archive_path, &bin_name, &tmp.path().join("extract"))?;
     let installed_ver = atomic_install_binary(&staged, &target_bin)?;
-    let restarted = if opts.restart_systemd { maybe_restart_systemd()? } else { false };
+    let service = if opts.restart_systemd { restart_service(false, WAY_BACK)? } else { ServiceRestart::default() };
 
     Ok(UpdateOutput {
         action: "update",
@@ -158,7 +174,8 @@ pub async fn run_update(opts: UpdateOptions) -> Result<UpdateOutput, CliError> {
         target_asset: archive_name,
         binary_path: target_bin.display().to_string(),
         sha256: Some(sha256),
-        systemd_restarted: restarted,
+        systemd_restarted: service.restarted,
+        systemd_note: service.note,
         dry_run: false,
     })
 }
@@ -192,13 +209,14 @@ fn run_offline_update(
             binary_path: target_bin.display().to_string(),
             sha256: Some(sha256),
             systemd_restarted: false,
+            systemd_note: None,
             dry_run: true,
         });
     }
     let tmp = TempDir::new().map_err(|err| CliError::io("tempdir", err))?;
     let staged = verify_and_extract_tar_gz(&archive_path, bin_name, &tmp.path().join("extract"))?;
     let installed_ver = atomic_install_binary(&staged, target_bin)?;
-    let restarted = if opts.restart_systemd { maybe_restart_systemd()? } else { false };
+    let service = if opts.restart_systemd { restart_service(false, WAY_BACK)? } else { ServiceRestart::default() };
     Ok(UpdateOutput {
         action: "offline_update",
         status: "updated",
@@ -208,7 +226,8 @@ fn run_offline_update(
         target_asset: archive_name.to_owned(),
         binary_path: target_bin.display().to_string(),
         sha256: Some(sha256),
-        systemd_restarted: restarted,
+        systemd_restarted: service.restarted,
+        systemd_note: service.note,
         dry_run: false,
     })
 }
@@ -227,6 +246,28 @@ pub fn format_update_output(out: &UpdateOutput) -> String {
     }
     if out.systemd_restarted {
         let _ = writeln!(s, "systemd: restarted haldir.service");
+    } else if let Some(note) = out.systemd_note.as_deref() {
+        let _ = writeln!(s, "systemd: {note}");
     }
     s
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::time::Duration;
+
+    use super::run_version_smoke;
+
+    #[test]
+    fn a_binary_that_is_still_open_for_writing_elsewhere_is_waited_for() {
+        let dir = tempfile::tempdir().expect("directory");
+        let path = dir.path().join("haldir");
+        let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o755).open(&path).expect("file");
+        file.write_all(b"#!/bin/sh\necho haldir 1.2.3\n").expect("write");
+        let writer = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(200)); drop(file); });
+        assert_eq!(run_version_smoke(&path).expect("version"), "haldir 1.2.3");
+        writer.join().expect("writer");
+    }
 }

@@ -106,7 +106,7 @@ curl -s http://127.0.0.1:9090/metrics | grep haldir_sentinel
 
 | Metric | Meaning |
 | --- | --- |
-| `haldir_sentinel_connected` | `1` when Unix socket + heartbeat is healthy, `0` when disconnected (fail-open) |
+| `haldir_sentinel_connected` | `1` when Unix socket + heartbeat is healthy, `0` when disconnected (fail-open) or when the sidecar hangs: it left a heartbeat unanswered (noticed within 30 seconds) or stopped reading. It counts as connected again once it answers |
 | `haldir_sentinel_events_sent_total` | Zero-PII `112 B` feature frames streamed to `haldir-sentinel` |
 | `haldir_sentinel_events_dropped_total` | Frames dropped on bounded queue full (`+0.00 ms` backpressure protection) |
 | `haldir_sentinel_verdicts_total{class,mode}` | Verdicts classified (`stealth_ai`, `evasive_scraper`, `slow_attack`) and applied (`shadow`, `tarpit`) |

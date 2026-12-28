@@ -34,6 +34,7 @@ protox = "0.10"
 tonic-prost-build = "0.14"
 
 [dev-dependencies]
+rusqlite = { workspace = true, features = ["bundled"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["net", "sync"] }

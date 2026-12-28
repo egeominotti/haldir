@@ -1,11 +1,11 @@
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use haldir_core::{AuditRecord, HaldirConfig};
 use haldir_storage::SqliteStore;
-use tracing::warn;
 
 use crate::cli::ReportFormatArg;
 use crate::config_lookup::load_located_config;
@@ -18,6 +18,7 @@ use crate::secrets::load_secrets_for_config;
 /// Generates a fleet-wide forensic report merging local SQLite WAL audit events with
 /// authenticated `GET /_haldir/ingest/peer-audit` streams from all reachable mesh peers so
 /// cross-server stolen canary hops (e.g. `node-A -> node-B`) correlate as `CRITICAL` campaigns.
+/// Peers that did not answer are named on stderr and in the source line of the report.
 pub async fn run_fleet_report(opts: ReportOptions) -> Result<String, CliError> {
     let (cfg_path, cfg) = load_located_config(opts.config_path.as_deref())?;
     let db_path = resolve_db_for_fleet(opts.sqlite_path.as_deref(), &cfg_path, &cfg);
@@ -29,7 +30,7 @@ pub async fn run_fleet_report(opts: ReportOptions) -> Result<String, CliError> {
     }
 
     let mut remote_events: Vec<AuditRecord> = Vec::new();
-    let mut peers_included = 0usize;
+    let (mut peers_included, mut missing) = (0usize, Vec::new());
     if !cfg.enforce.peer_urls.is_empty() {
         let secrets = load_secrets_for_config(&config_with_resolved_database(&cfg_path, &cfg))?;
         if let Some(client) = build_peer_mesh_client_for_config(&cfg, &secrets)? {
@@ -46,7 +47,9 @@ pub async fn run_fleet_report(opts: ReportOptions) -> Result<String, CliError> {
                         }
                     }
                     Err(err) => {
-                        warn!(peer = %peer_url, error = %err, "peer audit fetch failed during --fleet report");
+                        // Not a log event: only the daemon has a log.
+                        let _ = writeln!(std::io::stderr(), "warning: mesh peer {peer_url} is missing from this report: {err}");
+                        missing.push(peer_url);
                     }
                 }
             }
@@ -57,7 +60,12 @@ pub async fn run_fleet_report(opts: ReportOptions) -> Result<String, CliError> {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    let label = format!("{} (+{} mesh peer(s))", db_path.display(), peers_included);
+    let absent = if missing.is_empty() {
+        String::new()
+    } else {
+        format!(", {} of {} did not answer: {}", missing.len(), missing.len() + peers_included, missing.join(", "))
+    };
+    let label = format!("{} (+{peers_included} mesh peer(s){absent})", db_path.display());
     let deduped_remote = dedup_remote_audits(remote_events);
     let report =
         build_forensic_report_with_extra_audits(&store, &label, &opts, now_ms, deduped_remote);

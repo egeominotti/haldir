@@ -13,12 +13,15 @@ use haldir_core::{
     DEFAULT_HTTP_ROUTE_SCOPE, EnforcementAction, Observation, PassiveOnlySanitizer,
     normalize_path_cow,
 };
+use haldir_storage::TripToSave;
 use serde_json::json;
 
 use crate::audit_log::AuditRequest;
 use crate::header_text::scan_for_canary;
 use crate::http_guards::drop_close_response;
-use crate::persist::{deterministic_canary_id, evaluate_and_apply, now_unix_ms, sha256_bytes};
+use crate::persist::{
+    deterministic_canary_id, evaluate_and_apply, now_unix_ms, persist_trip, sha256_bytes,
+};
 use crate::recon_bait::AWS_CANARY_NAME;
 use crate::standalone::guard_or_ctx;
 use crate::state::{HttpConfigSnapshot, HttpState, PeerInfo};
@@ -206,7 +209,6 @@ fn persist_internal_api_audit(
     state: &HttpState, snap: &HttpConfigSnapshot, actor: ActorKey, client_ip: IpAddr, path: &str,
     canary_id: CanaryId,
 ) {
-    let Some(store) = state.store.clone() else { return };
     let now_ms = now_unix_ms();
     let reason = format!("internal_api:{path}");
     let shadow_mode = snap.policy.shadow_mode;
@@ -222,20 +224,7 @@ fn persist_internal_api_audit(
         canary_id: Some(canary_id), canary_kind: Some(CanaryKind::ApiKey),
         action: Some(action), decision: "internal_api_decoy".to_owned(), shadow_mode, reason,
     };
-    match state.persist_permits.clone().try_acquire_owned() {
-        Ok(permit) => {
-            tokio::spawn(async move {
-                let _permit = permit;
-                if let Err(err) = store.record_trip_and_enqueue_atomic_async(&trip, &[], &audit).await {
-                    tracing::warn!(error = %err, "failed to persist internal API decoy audit to SQLite");
-                }
-            });
-        }
-        Err(_) => {
-            metrics::counter!("haldir_persist_dropped_total").increment(1);
-            tracing::warn!("async persistence bulkhead saturated; skipped internal API decoy audit write");
-        }
-    }
+    persist_trip(state, TripToSave { trip, cmds: Vec::new(), audit, offense: None });
 }
 
 fn render_admin_users_json(node_secret: &[u8; 32], engine: &CanaryEngine) -> (CanaryId, String) {

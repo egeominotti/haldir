@@ -6,7 +6,7 @@ use std::{error::Error, fmt, io, path::PathBuf};
 #[cfg(unix)]
 use std::{
     io::{ErrorKind, Read, Write},
-    os::unix::{fs::{FileTypeExt, PermissionsExt}, net::{UnixListener, UnixStream}},
+    os::unix::{fs::{FileTypeExt, MetadataExt, PermissionsExt}, net::{UnixListener, UnixStream}},
     path::Path,
     time::{Duration, Instant},
 };
@@ -29,6 +29,7 @@ const PEER_READ_BUF_LEN: usize = 4_096;
 pub enum ServerError {
     Io(io::Error),
     SocketPathNotSocket(PathBuf),
+    SocketInUse(PathBuf),
     EmptySecret,
     InvalidModelId,
 }
@@ -42,6 +43,7 @@ impl fmt::Display for ServerError {
         match self {
             Self::Io(err) => write!(f, "unix socket i/o error: {err}"),
             Self::SocketPathNotSocket(p) => write!(f, "refusing to overwrite non-socket path {}", p.display()),
+            Self::SocketInUse(p) => write!(f, "{} is in use by a running process, such as haldir-sentinel.service", p.display()),
             Self::EmptySecret => f.write_str("verdict MAC secret must not be empty"),
             Self::InvalidModelId => f.write_str("model header missing 4-byte model_id prefix"),
         }
@@ -54,35 +56,53 @@ impl Error for ServerError {
     }
 }
 
+/// Removes the socket on drop, unless another process has put its own at the path meanwhile.
 #[cfg(unix)]
-pub(crate) struct SocketCleanupGuard(pub(crate) PathBuf);
+pub(crate) struct SocketCleanupGuard { path: PathBuf, dev: u64, ino: u64 }
 
 #[cfg(unix)]
 impl Drop for SocketCleanupGuard {
-    fn drop(&mut self) { let _ = cleanup_stale_socket(&self.0); }
+    fn drop(&mut self) {
+        if std::fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == (self.dev, self.ino)) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
+/// Removes the socket that a killed process left at `path`, never the one of a running process.
 #[cfg(unix)]
 fn cleanup_stale_socket(path: &Path) -> Result<(), ServerError> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if !meta.file_type().is_socket() {
-                return Err(ServerError::SocketPathNotSocket(path.to_path_buf()));
-            }
-            std::fs::remove_file(path)?;
-            Ok(())
-        }
+        Ok(meta) if !meta.file_type().is_socket() => Err(ServerError::SocketPathNotSocket(path.to_path_buf())),
+        Ok(_) if has_listener(path) => Err(ServerError::SocketInUse(path.to_path_buf())),
+        Ok(_) => Ok(std::fs::remove_file(path)?),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
         Err(err) => Err(ServerError::Io(err)),
     }
 }
+
+/// Whether a process listens at `path`. One that hangs lets its backlog fill up, and a blocking
+/// connect would wait for it: hence `EAGAIN`, which also means that there is one.
+#[cfg(target_os = "linux")]
+fn has_listener(path: &Path) -> bool {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
+    let flags = SocketFlags::NONBLOCK | SocketFlags::CLOEXEC;
+    let connected = SocketAddrUnix::new(path).and_then(|addr| {
+        connect(socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None)?, &addr)
+    });
+    matches!(connected, Ok(()) | Err(rustix::io::Errno::AGAIN))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn has_listener(path: &Path) -> bool { UnixStream::connect(path).is_ok() }
 
 /// Binds a non-blocking `0660` Unix socket and arms [`SocketCleanupGuard`] immediately after `bind`.
 #[cfg(unix)]
 pub(crate) fn bind_unix_socket(path: &Path) -> Result<(UnixListener, SocketCleanupGuard), ServerError> {
     cleanup_stale_socket(path)?;
     let listener = UnixListener::bind(path)?;
-    let guard = SocketCleanupGuard(path.to_path_buf());
+    let meta = std::fs::symlink_metadata(path)?;
+    let guard = SocketCleanupGuard { path: path.to_path_buf(), dev: meta.dev(), ino: meta.ino() };
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
     listener.set_nonblocking(true)?;
     Ok((listener, guard))

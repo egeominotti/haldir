@@ -8,11 +8,14 @@ use tracing::{debug, warn};
 
 use crate::attempt::{Attempt, LeftOver, acts_on_this_host};
 use crate::release::Driver;
+use crate::restore::KernelSwitch;
 use crate::{BanTable, EnforceError, Enforcer};
 
 const MAX_ERROR_LEN: usize = 512;
 /// Default per-enforcer execution timeout inside [`OutboxWorker::run_once`].
 pub const DEFAULT_ENFORCER_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest pause while the outbox cannot be read or written, for example because the disk is full.
+const MAX_PAUSE: Duration = Duration::from_secs(5);
 
 /// Retry and polling configuration for [`OutboxWorker`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,7 +90,7 @@ pub struct OutboxWorker {
     host: Vec<Arc<Driver>>,
     remote: Vec<Arc<Driver>>,
     pub(crate) bans: Option<Arc<BanTable>>,
-    pub(crate) restores_kernel: bool,
+    pub(crate) kernel: KernelSwitch,
     pub(crate) backoff_cfg: BackoffConfig,
     pub(crate) enforcer_timeout: Duration,
     left_over: Mutex<LeftOver>,
@@ -109,7 +112,7 @@ impl OutboxWorker {
             host,
             remote,
             bans: None,
-            restores_kernel: false,
+            kernel: KernelSwitch::new(false),
             backoff_cfg,
             enforcer_timeout: DEFAULT_ENFORCER_TIMEOUT,
             left_over: Mutex::default(),
@@ -123,10 +126,11 @@ impl OutboxWorker {
     }
 
     /// Keeps the entry of a target as long as `bans` has a ban in force for it. With `restore_kernel`,
-    /// [`Self::run_until_shutdown`] also brings the bans in force back to the kernel at its start.
+    /// [`Self::run_until_shutdown`] also brings the bans in force back to the kernel, at its start and
+    /// when somebody else has removed them from there. [`Self::kernel_switch`] changes that later.
     pub fn with_ban_table(mut self, bans: Arc<BanTable>, restore_kernel: bool) -> Self {
         self.bans = Some(bans);
-        self.restores_kernel = restore_kernel;
+        self.kernel = KernelSwitch::new(restore_kernel);
         self
     }
 
@@ -140,24 +144,28 @@ impl OutboxWorker {
     /// acked without running any. Time spent in here counts as if it were added to `now_ms`.
     ///
     /// The enforcers of this host get all commands first. The remote ones may use up the time of
-    /// one enforcer; then the rows left are claimed again, together with commands enqueued
-    /// meanwhile. One new command and one retry (which come last) get their turn in any case.
+    /// one enforcer; then the rows left are claimed again, together with as many others as usual.
+    /// One new command and one retry (which come last) get their turn in any case.
+    ///
+    /// A result that cannot be saved does not end the round. The row is claimed again, after the
+    /// others, for those that do not have the command, and the first such error is returned.
     pub async fn run_once(&self, now_ms: u64) -> Result<OutboxStats, EnforceError> {
         let started = Instant::now();
         let clock_ms = || {
             now_ms.saturating_add(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
         };
-        let rows = self
-            .store
-            .claim_pending_outbox_async(now_ms, self.backoff_cfg.batch_limit)
-            .await?;
+        let left_over = || self.left_over.lock().unwrap_or_else(PoisonError::into_inner);
+        let limit = self.backoff_cfg.batch_limit.saturating_add(left_over().len());
+        let rows = self.store.claim_pending_outbox_async(now_ms, limit).await?;
 
-        let mut stats = OutboxStats {
-            claimed: rows.len(),
-            ..OutboxStats::default()
-        };
-        let known = std::mem::take(&mut *self.left_over.lock().unwrap_or_else(PoisonError::into_inner));
-        let mut attempts: Vec<Attempt> = rows.into_iter().map(|row| Attempt::new(row, &known)).collect();
+        let mut stats = OutboxStats { claimed: rows.len(), ..OutboxStats::default() };
+        let mut known = std::mem::take(&mut *left_over());
+        let mut attempts: Vec<Attempt> = rows.into_iter().map(|row| Attempt::new(row, &mut known)).collect();
+        attempts.sort_by_key(|attempt| attempt.unsaved);
+        if stats.claimed < limit {
+            // All that were due are here, so the rows of the others are gone.
+            known.clear();
+        }
         for attempt in &mut attempts {
             if started.elapsed() >= self.enforcer_timeout {
                 break;
@@ -169,23 +177,24 @@ impl OutboxWorker {
 
         let remote_started = Instant::now();
         let (mut new_done, mut retry_done) = (false, false);
-        let mut left_over = LeftOver::new();
-        for attempt in attempts {
+        let mut first_error = None;
+        for mut attempt in attempts {
             let had_turn = if attempt.row.retried { &mut retry_done } else { &mut new_done };
             if std::mem::replace(had_turn, true) && remote_started.elapsed() >= self.enforcer_timeout {
-                left_over.insert((attempt.row.id, attempt.row.created_at_ms), attempt.accepted_by);
-                continue;
+                attempt.leave(false, &mut known);
+            } else if let Err(err) = self.finish(&mut attempt, clock_ms, &mut stats).await {
+                attempt.leave(true, &mut known);
+                first_error.get_or_insert(err);
             }
-            self.finish(attempt, clock_ms, &mut stats).await?;
         }
-        *self.left_over.lock().unwrap_or_else(PoisonError::into_inner) = left_over;
-        Ok(stats)
+        *left_over() = known;
+        first_error.map_or(Ok(stats), Err)
     }
 
     /// Runs the enforcers that `attempt` still needs, and stores the result.
     async fn finish(
         &self,
-        mut attempt: Attempt,
+        attempt: &mut Attempt,
         clock_ms: impl Fn() -> u64 + Copy,
         stats: &mut OutboxStats,
     ) -> Result<(), EnforceError> {
@@ -204,13 +213,13 @@ impl OutboxWorker {
         attempt.tell(&self.store, &self.remote, self.enforcer_timeout, clock_ms).await;
 
         let Attempt { row, lifted, accepted_by, errors, .. } = attempt;
-        if lifted {
+        if *lifted {
             stats.expired += 1;
             debug!(row_id = row.id, "enforcement command lifted by an unban; not delivered any more");
             return Ok(());
         }
         if errors.is_empty() {
-            self.store.ack_claimed_async(&row).await?;
+            self.store.ack_claimed_async(row).await?;
             stats.delivered += 1;
             debug!(row_id = row.id, "outbox enforcement command delivered");
             return Ok(());
@@ -225,11 +234,11 @@ impl OutboxWorker {
         );
         self.store
             .nack_claimed_async(
-                &row,
+                row,
                 next_attempt_ms,
                 self.backoff_cfg.max_attempts,
                 &summary,
-                &accepted_by,
+                accepted_by,
             )
             .await?;
         if row.attempts.saturating_add(1) >= self.backoff_cfg.max_attempts {
@@ -254,20 +263,25 @@ impl OutboxWorker {
         tokio::join!(
             self.deliver_until_shutdown(shutdown_rx.clone()),
             futures_util::future::join_all(releases),
-            self.restore_kernel(shutdown_rx.clone()),
+            self.keep_kernel(shutdown_rx.clone()),
+            self.correct_dates_until_shutdown(shutdown_rx.clone()),
         );
     }
 
     async fn deliver_until_shutdown(&self, mut shutdown_rx: watch::Receiver<bool>) {
+        let mut pause = self.backoff_cfg.poll_interval;
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
-            if let Err(err) = self.run_once(current_unix_ms()).await {
+            let round = self.run_once(current_unix_ms()).await;
+            pause = if round.is_ok() { Duration::ZERO } else { pause.saturating_mul(2).min(MAX_PAUSE) };
+            pause = pause.max(self.backoff_cfg.poll_interval);
+            if let Err(err) = round {
                 warn!(error = %err, "outbox worker iteration failed");
             }
             tokio::select! {
-                () = tokio::time::sleep(self.backoff_cfg.poll_interval) => {}
+                () = tokio::time::sleep(pause) => {}
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         break;

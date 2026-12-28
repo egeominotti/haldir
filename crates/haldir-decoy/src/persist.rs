@@ -11,8 +11,8 @@ use haldir_core::{
     EnforcementCommand, HaldirConfig, PassiveOnlySanitizer, RegisteredCanary, canonical_ip,
     drop_action_for_ip, tarpit_action_for_actor,
 };
-use haldir_enforce::{BanTable, BanVerdict};
-use haldir_storage::SqliteStore;
+use haldir_enforce::{BanTable, BanVerdict, save_trip};
+use haldir_storage::{SqliteStore, TripToSave};
 use tracing::warn;
 
 pub(crate) const SERVICE_REDIS: &str = "redis";
@@ -220,19 +220,16 @@ pub(crate) async fn record_decoy_event(
 
     metrics::counter!("haldir_decoy_service_events_total", "service" => service).increment(1);
     warn!(
-        event = "decoy_service_interaction",
-        service,
-        client_ip = %canon_ip,
-        detail = clean_detail.as_str(),
+        event = "decoy_service_interaction", service, client_ip = %canon_ip, detail = clean_detail.as_str(),
         "network decoy service accessed"
     );
 
     let policy = state.policy();
     let shadow_mode = policy.shadow_mode;
     let should_enforce = enforce_now && !policy.is_allowlisted(canon_ip) && !shadow_mode;
+    let banned = !matches!(state.ban_table.check(&actor, None, now_ms), BanVerdict::Allow);
     let (action, containment, cmds) = if should_enforce {
-        let already_seen = state.mark_or_was_seen(crate::server::network_key(canon_ip, &policy))
-            || !matches!(state.ban_table.check(&actor, None, now_ms), BanVerdict::Allow);
+        let already_seen = state.mark_or_was_seen(crate::server::network_key(canon_ip, &policy)) || banned;
         let (act, cont, ttl_secs) = if already_seen {
             let ttl = policy.classifier.block_ttl_secs;
             (drop_action_for_ip(canon_ip, ttl, &policy), ContainmentState::Blocked, ttl)
@@ -248,9 +245,11 @@ pub(crate) async fn record_decoy_event(
         (EnforcementAction::AuditOnly { reason: reason.clone() }, ContainmentState::Monitored, Vec::new())
     };
 
-    let Some(store) = state.store.as_ref() else {
+    let Some(store) = state.store.as_ref() else { return };
+    // Without a packet filter a banned client still gets here. Its ban is saved already.
+    if should_enforce && banned && !state.ban_table.may_save_event(canon_ip, now_ms) {
         return;
-    };
+    }
     let token_hash = *blake3::hash(format!("{reason}:{canon_ip}").as_bytes()).as_bytes();
     let trip = CanaryTripRecord {
         timestamp_ms: now_ms, actor: actor.clone(), canary_id, kind: canary_kind,
@@ -262,9 +261,8 @@ pub(crate) async fn record_decoy_event(
         canary_kind: Some(canary_kind), action: Some(action),
         decision: "decoy_service".to_owned(), shadow_mode, reason,
     };
-    if let Err(err) = store.record_trip_and_enqueue_atomic_async(&trip, &cmds, &audit).await {
-        warn!(service, error = %err, "failed to persist decoy service audit to SQLite");
-    }
+    let trip = TripToSave { trip, cmds, audit, offense: None };
+    let _ = save_trip(&state.ban_table, store, trip, None).await;
 }
 
 pub(crate) fn sanitize_decoy_text(raw: &str, allowed_origin: &str, fallback: &str) -> String {

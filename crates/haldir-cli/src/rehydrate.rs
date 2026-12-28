@@ -35,7 +35,7 @@ pub(crate) async fn rehydrate_bans(
     cfg: &HaldirConfig,
     now_ms: u64,
 ) -> Result<usize, StorageError> {
-    let (active_cmds, unreadable) =
+    let (mut active_cmds, unreadable) =
         store.load_active_enforcements_async(now_ms, MAX_REHYDRATED_BANS).await?;
     if unreadable > 0 {
         warn!(
@@ -48,6 +48,9 @@ pub(crate) async fn rehydrate_bans(
         Ok(unbans) => ban_table.restore_unbans(unbans),
         Err(err) => warn!(error = %err, "earlier unbans not loaded; old session bans may ban their prefix again"),
     }
+    // As they were issued: one that had to wait for a locked database is saved after later ones, and
+    // the table leaves out a ban that is older than the one it has.
+    active_cmds.sort_by_key(|cmd| cmd.created_at_ms);
     ban_table.apply_batch(&active_cmds, now_ms);
     if cfg.nat_safe_inline_blocking && cfg.classifier.nat_escalation_sessions > 0 {
         ban_table.escalate_rehydrated_recent_sessions(

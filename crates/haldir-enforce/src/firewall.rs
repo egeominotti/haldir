@@ -3,6 +3,7 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -10,14 +11,15 @@ use haldir_core::{EnforcementAction, EnforcementCommand, FirewallBackend, canoni
 use ipnet::IpNet;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use crate::ban_table::{BanTable, canonicalize_net, is_allowlisted, is_prefix_exempt};
-use crate::firewall_nft::{
-    LIST_CHAIN, render_all_prefixes, render_block_address, render_block_prefix, render_nft_bootstrap,
-};
+use crate::firewall_nft::{render_all_prefixes, render_block_address, render_block_prefix};
 use crate::{EnforceError, Enforcer, EntryKeeper};
 
+#[path = "firewall_place.rs"]
+mod place;
 #[path = "firewall_release.rs"]
 mod release;
 
@@ -39,6 +41,11 @@ pub struct FirewallCommandEnforcer {
     bans: Option<Arc<BanTable>>,
     dry_run: bool,
     command_timeout: Duration,
+    /// The table was gone, or replaced. The one that is there now does not have the bans yet.
+    emptied: Arc<AtomicBool>,
+    /// The number of the table that has them. Whoever makes the table or its rules holds the lock.
+    known: Arc<Mutex<Option<u64>>>,
+    shadow_mode: Arc<AtomicBool>,
 }
 
 enum Target {
@@ -56,13 +63,21 @@ impl FirewallCommandEnforcer {
             bans: None,
             dry_run,
             command_timeout: DEFAULT_FIREWALL_COMMAND_TIMEOUT,
+            emptied: Arc::default(),
+            known: Arc::default(),
+            shadow_mode: Arc::default(),
         }
     }
 
     /// Atomically replaces the active allowlist CIDRs checked before firewall execution.
     pub fn replace_allowlist(&self, allowlist: Vec<IpNet>) {
         let normalized: Vec<IpNet> = allowlist.into_iter().map(canonicalize_net).collect();
-        self.allowlist.store(Arc::new(normalized));
+        let now = IpNet::aggregate(&normalized);
+        let before = self.allowlist.swap(Arc::new(normalized));
+        if !before.iter().all(|net| now.iter().any(|allowed| allowed.contains(net))) {
+            // Bans of an address were skipped while it was allowlisted.
+            self.emptied.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Overrides the per-command execution timeout (clamped to >= 1ms).
@@ -153,44 +168,22 @@ impl FirewallCommandEnforcer {
         self.run("nft", &args, Some(render_all_prefixes(v4, all, cmd.created_at_ms))).await
     }
 
-    /// Creates the table, sets, chain and rules of the `nftables` backend. Safe to repeat. The other
-    /// backends and a dry run need nothing.
-    pub async fn prepare(&self) -> Result<(), EnforceError> {
-        if self.backend != FirewallBackend::Nftables || self.dry_run {
-            return Ok(());
-        }
-        let input = render_nft_bootstrap(&self.allowlist.load());
-        self.run("nft", &NFT_ARGS.map(str::to_owned), Some(input)).await
-    }
-
-    /// [`Self::prepare`] for a caller that is not async. In a thread of its own, since a thread of
-    /// the runtime is not allowed to wait for a future.
-    fn prepare_blocking(&self) -> Result<(), EnforceError> {
-        let failed = |reason: String| EnforceError::FirewallCommand { program: "nft", reason };
-        let prepare = || {
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
-            runtime.map_err(|err| failed(err.to_string()))?.block_on(self.prepare())
-        };
-        std::thread::scope(|scope| match std::thread::Builder::new().spawn_scoped(scope, prepare) {
-            Ok(thread) => thread.join().unwrap_or_else(|_| Err(failed("thread failed".to_owned()))),
-            Err(err) => Err(failed(err.to_string())),
-        })
-    }
-
-    /// Fails if `nft` cannot find what [`Self::prepare`] creates. Changes nothing.
-    pub async fn check_prepared(&self) -> Result<(), EnforceError> {
-        if self.backend != FirewallBackend::Nftables {
-            return Ok(());
-        }
-        self.run("nft", &LIST_CHAIN.map(str::to_owned), None).await
-    }
-
     async fn run(
         &self,
         program: &'static str,
         args: &[String],
         input: Option<String>,
     ) -> Result<(), EnforceError> {
+        self.output(program, args, input).await.map(drop)
+    }
+
+    /// [`Self::run`] for a program that says something.
+    async fn output(
+        &self,
+        program: &'static str,
+        args: &[String],
+        input: Option<String>,
+    ) -> Result<String, EnforceError> {
         let failed = |reason: String| EnforceError::FirewallCommand { program, reason };
         let mut command = Command::new(program);
         command
@@ -211,7 +204,7 @@ impl FirewallCommandEnforcer {
             failed(format!("command timed out after {}ms", self.command_timeout.as_millis()))
         })??;
         if output.status.success() {
-            return Ok(());
+            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
         let trimmed = stderr.trim();
@@ -286,9 +279,9 @@ impl Enforcer for FirewallCommandEnforcer {
     fn replace_allowlist(&self, allowlist: &[IpNet]) {
         FirewallCommandEnforcer::replace_allowlist(self, allowlist.to_vec());
         if self.backend == FirewallBackend::Nftables && !self.dry_run
-            && let Err(err) = self.prepare_blocking()
+            && let Err(err) = self.renew_blocking()
         {
-            warn!(error = %err, "the new allowlist did not reach nftables: addresses blocked there stay blocked until their ban ends");
+            warn!(error = %err, "the new allowlist did not reach nftables yet: addresses blocked there stay blocked; trying again");
         }
     }
 }

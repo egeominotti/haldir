@@ -1,79 +1,117 @@
 //! The slots of `http.inline_proxy_permits`: how many of them one client may hold, and how a
 //! response that nobody reads gives its slot back.
 
-use std::io;
 use std::net::IpAddr;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::task::{Context, Poll};
+use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::http::{Request, StatusCode, Version};
 use axum::response::{IntoResponse, Response};
-use futures_util::Stream;
-use haldir_core::{HaldirConfig, ipv6_prefix_cidr_for_ip};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::task::AbortHandle;
-use tokio::time::Instant;
+use haldir_core::HaldirConfig;
+use tokio::sync::oneshot;
+use tokio::time::{Instant, sleep};
 
-use crate::http_guards::{PerIpConnGuard, PerIpConnLimiter};
+use crate::bound_body::Watch;
+use crate::context::client_net;
+use crate::given_up::AtTheApp;
+use crate::http_conn::OpenRequest;
+use crate::line::Line;
+use crate::places::{Ending, Place, Places, Taken};
+use crate::queue::{Come, Rules};
+use crate::quic_activity::QuicActivity;
+use crate::request_upload::until_answered;
+use crate::requests::Counted;
+use crate::slots::Slot;
+use crate::waiting_room::{FOR_EACH_SLOT, room_for};
 
 /// One client may hold at most this fraction of the slots.
 const CLIENT_SHARE_DIVISOR: usize = 4;
-/// Watched bodies are handed on in parts of one default HTTP/2 frame, so that each of many slow
-/// streams on one connection still shows progress.
-const MAX_PART_BYTES: usize = 16 * 1024;
-/// How often a QUIC connection is looked at within one unread timeout.
-const QUIC_CHECKS_PER_TIMEOUT: u32 = 8;
+/// Once half of the slots are taken, a client that keeps Haldir waiting this long loses its slot. A phone
+/// that changes its cell is back before.
+const STANDSTILL: Duration = Duration::from_secs(10);
+/// How long a request waits before that for a slot. On a busy site others are done every moment.
+const PATIENCE: Duration = Duration::from_millis(100);
+/// How long it waits in all: longer than `Rules::long`, so that whoever stands still all the time makes way before.
+const LONGEST_PATIENCE: Duration = Duration::from_millis(2_500);
 
 #[derive(Clone)]
 pub(crate) struct InlineBulkhead {
-    slots: Arc<Semaphore>,
+    permits: usize,
     client_share: usize,
-    held_per_client: PerIpConnLimiter,
     unread_timeout: Duration,
+    places: Places,
 }
 
 impl InlineBulkhead {
     pub(crate) fn new(permits: usize, unread_timeout: Duration) -> Self {
         Self {
-            slots: Arc::new(Semaphore::new(permits)),
+            permits,
             client_share: (permits / CLIENT_SHARE_DIVISOR).max(1),
-            held_per_client: PerIpConnLimiter::new(),
             unread_timeout,
+            places: Places::with_slots(permits),
         }
     }
 
     pub(crate) fn unread_timeout(&self) -> Duration { self.unread_timeout }
+    pub(crate) fn in_use(&self) -> usize { self.places.slots_in_use() }
 
-    /// Takes a slot for a request of `client_ip`, or answers `503` if there is none left or the
-    /// client holds its share. Allowlisted clients have no share; an IPv6 client is its prefix
-    /// where bans are per prefix.
-    pub(crate) fn try_acquire(
+    /// Takes a slot for a request of `client_ip`, or answers `503` if none comes free in time: one of the client's
+    /// own if it holds its share, or else any. Allowlisted clients have no share, and do not make way; an IPv6 client is its
+    /// prefix where bans are per prefix.
+    pub(crate) fn acquire(
         &self, policy: &HaldirConfig, client_ip: IpAddr, req: &Request<Body>,
-    ) -> Result<InlinePermit, Response> {
-        let share = if policy.is_allowlisted(client_ip) {
-            None
-        } else {
-            let client = ipv6_prefix_cidr_for_ip(client_ip, policy.enforce.ipv6_prefix_ban_len)
-                .map_or(client_ip, |net| net.network());
-            let Some(share) = self.held_per_client.try_acquire(client, self.client_share) else {
-                metrics::counter!("haldir_inline_shed_per_ip_total").increment(1);
-                return Err(shed());
-            };
-            Some(share)
-        };
-        let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() else { return Err(shed()) };
+    ) -> impl Future<Output = Result<InlinePermit, Response>> + Send + use<> {
+        let bulkhead = self.clone();
+        let allowlisted = policy.is_allowlisted(client_ip);
+        let client = client_net(policy, client_ip);
+        let (line, size) = (Line::of(req, client_ip), room_for(req.uri(), req.headers(), req.extensions().get()));
         // HTTP/2 and HTTP/3 clients can leave one stream unread while their connection goes on. For
         // HTTP/1.1 and WebSocket it is the connection that stops: see `PrefixedIo`.
         let watched = matches!(req.version(), Version::HTTP_2 | Version::HTTP_3);
         let watch = watched.then(|| Watch {
             timeout: self.unread_timeout,
-            quic: req.extensions().get::<quinn::Connection>().map(QuicActivity::new),
+            quic: req.extensions().get::<quinn::Connection>().map(|conn| QuicActivity::new(conn, line.clone())),
         });
-        Ok(InlinePermit { _slot: slot, _share: share, watch })
+        let (open, ending) = (req.extensions().get::<OpenRequest>().cloned(), req.extensions().get::<Ending>().cloned().unwrap_or_default());
+        async move {
+            let share = if allowlisted { usize::MAX } else { bulkhead.client_share };
+            let count = |how: fn(Arc<Place>) -> Counted| open.as_ref().map(|open| how(open.seat()));
+            let waits = count(Counted::waiting);
+            let slot = bulkhead.take_slot(client, share, size).await.ok_or_else(shed)?;
+            let at_work = count(Counted::at_work);
+            drop(waits);
+            let places = if allowlisted { Places::default() } else { bulkhead.places };
+            let place = places.take_on(line, Some(client), ending);
+            Ok(InlinePermit { slot: Some(slot), _at_work: at_work, open, _upload: None, linger: (!watched).then(Ending::default), place, watch })
+        }
     }
+
+    async fn take_slot(&self, client: IpAddr, share: usize, size: usize) -> Option<Slot> {
+        if self.in_use() >= self.permits / 2 { counted(self.places.reclaim_idle(STANDSTILL)); }
+        let mut waiting = match self.places.queue_up(client, share, self.permits.saturating_mul(FOR_EACH_SLOT), size) {
+            Some(Come::Slot(slot)) => return Some(slot),
+            Some(Come::Waits(waiting)) => waiting,
+            None => return self.count_share(client, share),
+        };
+        let deadline = Instant::now() + LONGEST_PATIENCE;
+        while Instant::now() < deadline {
+            tokio::select! { slot = waiting.slot() => return slot, () = sleep(PATIENCE) => {} }
+            for _ in 0..waiting.make_way(&Rules::with_crowd(self.client_share)) { counted(true); }
+        }
+        self.count_share(client, share)
+    }
+
+    /// Nothing for this request, and that is counted if its client has its share.
+    fn count_share(&self, client: IpAddr, share: usize) -> Option<Slot> {
+        if self.places.lock().slots.of(&client) >= share { metrics::counter!("haldir_inline_shed_per_ip_total").increment(1); }
+        None
+    }
+}
+
+fn counted(reclaimed: bool) -> bool {
+    if reclaimed { metrics::counter!("haldir_inline_reclaimed_total").increment(1); }
+    reclaimed
 }
 
 fn shed() -> Response {
@@ -82,132 +120,56 @@ fn shed() -> Response {
 }
 
 /// Counts a response or tunnel ended because its client took nothing of it for too long.
-pub(crate) fn count_unread_closed() {
-    metrics::counter!("haldir_inline_unread_closed_total").increment(1);
-}
+pub(crate) fn count_unread_closed() { metrics::counter!("haldir_inline_unread_closed_total").increment(1); }
 
-/// One slot of `http.inline_proxy_permits`, and the share of the client it counts towards.
+/// One slot of `http.inline_proxy_permits`.
 pub(crate) struct InlinePermit {
-    _slot: OwnedSemaphorePermit,
-    _share: Option<PerIpConnGuard>,
-    watch: Option<Watch>,
+    /// Before the slot, so that it does not count any more when that is handed on.
+    pub(crate) place: Taken,
+    /// None once the client has given up and the app still works on the request.
+    slot: Option<Slot>,
+    _at_work: Option<Counted>,
+    /// Keeps the connection from counting as idle.
+    pub(crate) open: Option<OpenRequest>,
+    /// Ends the upload when it is dropped.
+    _upload: Option<oneshot::Sender<()>>,
+    /// Ends the wait for the rest of an HTTP/1 upload.
+    linger: Option<Ending>,
+    pub(crate) watch: Option<Watch>,
 }
 
-struct Watch { timeout: Duration, quic: Option<QuicActivity> }
-
-/// When an HTTP/3 connection last sent response data. QUIC takes megabytes for one stream at once and
-/// gives room that comes free to any of its streams. So on a slow line one stream can stand still for
-/// minutes, although the client reads all it is sent.
-struct QuicActivity { conn: quinn::Connection, frames: u64, last_sent: Instant }
-
-impl QuicActivity {
-    fn new(conn: &quinn::Connection) -> Self {
-        Self { conn: conn.clone(), frames: conn.stats().frame_tx.stream, last_sent: Instant::now() }
+impl InlinePermit {
+    /// `body` for as long as this permit is held.
+    pub(crate) fn bind_upload(&mut self, body: Body) -> Body {
+        let (body, answered) = until_answered(body, self.place.place(), self.linger.clone());
+        self._upload = Some(answered);
+        body
     }
 
-    fn last_sent(&mut self) -> Instant {
-        let frames = self.conn.stats().frame_tx.stream;
-        if frames != self.frames {
-            self.frames = frames;
-            self.last_sent = Instant::now();
-        }
-        self.last_sent
+    /// The app did not answer. A visitor who still sends then does not keep the connection.
+    pub(crate) fn give_up(self) {
+        if let Some(linger) = &self.linger { linger.end(); }
     }
-}
 
-/// Streams an upstream body while holding `permit`.
-pub(crate) fn permit_bound_body<S>(stream: S, mut permit: InlinePermit) -> Body
-where
-    S: Stream<Item = io::Result<Bytes>> + Send + 'static,
-{
-    let (stream, watch) = (Box::pin(stream), permit.watch.take());
-    let Some(watch) = watch else {
-        return Body::from_stream(PermitBoundStream { stream, _permit: permit });
-    };
-    let held = Arc::new(Mutex::new(Some(Held {
-        stream, _permit: permit, rest: Bytes::new(), unread_since: Some(Instant::now()),
-    })));
-    let watchdog = tokio::spawn(end_unread(Arc::downgrade(&held), watch)).abort_handle();
-    Body::from_stream(WatchedStream { held, ended: false, watchdog })
-}
+    pub(crate) fn place(&self) -> &Taken { &self.place }
 
-struct PermitBoundStream<S> { stream: Pin<Box<S>>, _permit: InlinePermit }
-
-impl<S: Stream> Stream for PermitBoundStream<S> {
-    type Item = S::Item;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.stream.as_mut().poll_next(cx)
+    /// The app has answered with something that is meant to stay open.
+    pub(crate) fn stays_open(&mut self) {
+        self.place.stay_open();
+        if let Some(slot) = &mut self.slot { slot.stays_open(); }
     }
-}
 
-struct Held<S> {
-    stream: Pin<Box<S>>,
-    _permit: InlinePermit,
-    /// What is left of the last chunk.
-    rest: Bytes,
-    /// Set from when a part is handed over until the transport comes back for the next one. `None`
-    /// while the upstream is awaited, which may take for ever.
-    unread_since: Option<Instant>,
-}
-
-/// A body that [`end_unread`] can take the permit and the upstream connection away from: a stalled
-/// transport does not poll it, so it cannot give up by itself.
-struct WatchedStream<S> { held: Arc<Mutex<Option<Held<S>>>>, ended: bool, watchdog: AbortHandle }
-
-async fn end_unread<S>(held: Weak<Mutex<Option<Held<S>>>>, Watch { timeout, mut quic }: Watch) {
-    let longest_wait = if quic.is_some() { timeout / QUIC_CHECKS_PER_TIMEOUT } else { timeout };
-    let mut wait = longest_wait;
-    loop {
-        tokio::time::sleep(wait).await;
-        let last_sent = quic.as_mut().map(QuicActivity::last_sent);
-        let Some(held) = held.upgrade() else { return };
-        let mut guard = held.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(body) = guard.as_ref() else { return };
-        let unread = body.unread_since.map_or(Duration::ZERO, |since| {
-            last_sent.map_or(since, |sent| sent.max(since)).elapsed()
-        });
-        wait = timeout.saturating_sub(unread).min(longest_wait);
-        if wait.is_zero() {
-            let unread_body = guard.take();
-            drop(guard);
-            drop(unread_body);
-            count_unread_closed();
-            return;
-        }
+    /// Waits for the answer of the app to `sent`, or answers `503` if the slot is needed for somebody else.
+    pub(crate) async fn at_the_app<R: Send + 'static, E: Send + 'static, L: Send + 'static>(
+        &mut self, sent: impl Future<Output = Result<Result<R, E>, L>> + Send + 'static,
+    ) -> Result<Result<Result<R, E>, L>, Response> {
+        let ending = self.place.ending().clone();
+        let answered = AtTheApp::new(sent, &mut self.slot, ending.clone());
+        tokio::select! { done = answered => Ok(done), () = ending.wait() => Err(shed()) }
     }
-}
 
-impl<S> Drop for WatchedStream<S> {
-    fn drop(&mut self) { self.watchdog.abort(); }
-}
-
-impl<S: Stream<Item = io::Result<Bytes>>> Stream for WatchedStream<S> {
-    type Item = io::Result<Bytes>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.ended { return Poll::Ready(None); }
-        let held = Arc::clone(&self.held);
-        let mut guard = held.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(body) = guard.as_mut() else {
-            // Ending here without an error would make the cut response look complete.
-            self.ended = true;
-            return Poll::Ready(Some(Err(io::ErrorKind::TimedOut.into())));
-        };
-        body.unread_since = None;
-        if body.rest.is_empty() {
-            match body.stream.as_mut().poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(Ok(chunk))) => body.rest = chunk,
-                Poll::Ready(end) => {
-                    *guard = None;
-                    self.ended = true;
-                    return Poll::Ready(end);
-                }
-            }
-        }
-        body.unread_since = Some(Instant::now());
-        let len = body.rest.len().min(MAX_PART_BYTES);
-        Poll::Ready(Some(Ok(body.rest.split_to(len))))
+    /// Runs `step` of the request, or answers `503` if the slot is needed for somebody else.
+    pub(crate) async fn unless_reclaimed<T>(&self, step: impl Future<Output = T>) -> Result<T, Response> {
+        tokio::select! { done = step => Ok(done), () = self.place.ending().wait() => Err(shed()) }
     }
 }

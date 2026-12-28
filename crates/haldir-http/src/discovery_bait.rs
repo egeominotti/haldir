@@ -1,7 +1,6 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use axum::body::Body;
 use axum::body::Bytes;
 use axum::http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -9,7 +8,8 @@ use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use haldir_core::{ActorKey, PassiveOnlySanitizer, stealth_anchor_label};
 
-use crate::inline_permit::{InlinePermit, permit_bound_body};
+use crate::bound_body::permit_bound_body;
+use crate::inline_permit::InlinePermit;
 use crate::internal_api_bait::{is_internal_api_decoy_path, render_internal_api_decoy_with};
 use crate::persist::now_unix_ms;
 use crate::recon_bait::{
@@ -148,7 +148,7 @@ struct JsonBodyPlan {
 
 enum InlinePlan {
     Done(Response),
-    Robots(reqwest::Response, HeaderMap, InlinePermit),
+    Robots(Box<(reqwest::Response, HeaderMap, InlinePermit)>),
     JsonBody(Box<JsonBodyPlan>),
 }
 
@@ -166,14 +166,14 @@ pub(crate) async fn finalize_inline_response(
     if let Some(resp) = crate::waf_enforce::maybe_record_inline_404_probe(state, &snap.policy, ctx, method, path, status, inbound_headers) {
         return resp;
     }
-    let upstream = match inspect_inline_response(state, ctx, &snap.policy, status, method, path, inbound_headers, upstream, &out_headers).await {
-        Ok(upstream) => upstream,
-        Err(resp) => return resp,
+    let upstream = match permit.unless_reclaimed(inspect_inline_response(state, ctx, &snap.policy, status, method, path, inbound_headers, upstream, &out_headers)).await {
+        Ok(Ok(upstream)) => upstream,
+        Ok(Err(resp)) | Err(resp) => return resp,
     };
     let allowlisted = snap.policy.is_allowlisted(client_ip);
     let bait_enabled = snap.policy.http.inject_web_canaries && !allowlisted;
     let plan = if bait_enabled && *method == Method::GET && path == "/robots.txt" {
-        InlinePlan::Robots(upstream, out_headers, permit)
+        InlinePlan::Robots(Box::new((upstream, out_headers, permit)))
     } else {
         let json_body_enabled = snap.policy.http.inject_json_canaries && !allowlisted;
         finalize_inline_sync(
@@ -183,7 +183,8 @@ pub(crate) async fn finalize_inline_response(
     };
     match plan {
         InlinePlan::Done(resp) => resp,
-        InlinePlan::Robots(upstream, out_headers, permit) => {
+        InlinePlan::Robots(plan) => {
+            let (upstream, out_headers, permit) = *plan;
             handle_inline_robots(state, status, upstream, out_headers, permit).await
         }
         InlinePlan::JsonBody(plan) => {
@@ -247,7 +248,7 @@ fn finalize_inline_sync(
             let suffix = inject_html_canary(&bait, &mut out_headers);
             let combined = upstream.bytes_stream().map(|r| r.map_err(std::io::Error::other))
                 .chain(futures_util::stream::once(async move { Ok(suffix) }));
-            return InlinePlan::Done(build_response(status, out_headers, permit_bound_body(combined, permit)));
+            let body = permit_bound_body(combined, &out_headers, permit); return InlinePlan::Done(build_response(status, out_headers, body));
         }
         let hdr = mint_stealth_headers_with_prefix(node_secret, &snap.canary_engine, &snap.cached_web_bait.bait_prefix, path, now_unix_ms());
         attach_stealth_headers(&mut out_headers, hdr.link_header_value.as_ref(), hdr.request_id_header_value.as_ref());
@@ -278,10 +279,11 @@ async fn handle_inline_robots(
     {
         return stream_upstream(status, out_headers, None, upstream.bytes_stream(), permit);
     }
-    match buffer_bounded_stream(Box::pin(upstream.bytes_stream()), MAX_INLINE_ROBOTS_BYTES, ROBOTS_BUFFER_TIMEOUT).await {
-        BufferOutcome::Passthrough { prefix, rest } => stream_upstream(status, out_headers, Some(Bytes::from(prefix)), rest, permit),
-        BufferOutcome::StreamErr { prefix, err } => stream_upstream(status, out_headers, Some(Bytes::from(prefix)), futures_util::stream::once(async move { Err(err) }), permit),
-        BufferOutcome::Complete(buf) => {
+    match permit.unless_reclaimed(buffer_bounded_stream(Box::pin(upstream.bytes_stream()), MAX_INLINE_ROBOTS_BYTES, ROBOTS_BUFFER_TIMEOUT)).await {
+        Err(busy) => busy,
+        Ok(BufferOutcome::Passthrough { prefix, rest }) => stream_upstream(status, out_headers, Some(Bytes::from(prefix)), rest, permit),
+        Ok(BufferOutcome::StreamErr { prefix, err }) => stream_upstream(status, out_headers, Some(Bytes::from(prefix)), futures_util::stream::once(async move { Err(err) }), permit),
+        Ok(BufferOutcome::Complete(buf)) => {
             let body = if let Ok(text) = std::str::from_utf8(&buf) {
                 let snap = state.snapshot();
                 let (_token, stealth_path) = mint_discovery_bait_with(
@@ -290,9 +292,9 @@ async fn handle_inline_robots(
                 let augmented = append_robots_disallow(text, &stealth_path);
                 out_headers.insert(CONTENT_LENGTH, HeaderValue::from(augmented.len()));
                 metrics::counter!("haldir_discovery_bait_served_total", "surface" => DiscoverySurface::RobotsTxt.as_str()).increment(1);
-                Body::from(augmented)
-            } else { Body::from(buf) };
-            build_response(status, out_headers, body)
+                Bytes::from(augmented)
+            } else { Bytes::from(buf) };
+            stream_upstream(status, out_headers, Some(body), futures_util::stream::empty(), permit)
         }
     }
 }

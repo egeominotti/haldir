@@ -8,7 +8,7 @@ use axum::http::header::{CONNECTION, CONTENT_LENGTH, TRANSFER_ENCODING};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
-use haldir_core::{CanonicalError, normalize_path_cow};
+use haldir_core::{CanonicalError, HaldirConfig, MAX_FIELD_SCAN_BYTES, WafMode, normalize_path_cow};
 
 const HOP_BY_HOP_HEADERS: [HeaderName; 9] = [
     HeaderName::from_static("connection"),
@@ -184,6 +184,13 @@ pub(crate) fn has_dropped_segments(raw_path: &str) -> bool {
     }
     let mut names = path.split('/').map(|segment| segment.split_once(';').map_or((segment, false), |(n, _)| (n, true)));
     path.contains("///") || names.any(|(name, has_params)| matches!(name, "." | "..") || (has_params && name.is_empty()))
+}
+
+/// Whether the end of `uri` was passed over: no trap and no detector reads further than this. The
+/// inline proxy cannot receive such a URI, and browsers send none.
+pub(crate) fn is_uri_unread(policy: &HaldirConfig, uri: &str) -> bool {
+    let is_inspected = policy.http.exploit_traps || (policy.waf.enabled && policy.waf.mode != WafMode::Detect);
+    is_inspected && !policy.shadow_mode && uri.len() > MAX_FIELD_SCAN_BYTES
 }
 
 /// Reads an HTTP request body with streaming size and total timeout bounds.

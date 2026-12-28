@@ -3,13 +3,13 @@ use std::sync::mpsc;
 use rusqlite::Connection;
 
 use super::ops_actors::{
-    op_get_actor, op_load_vfs_overlay, op_save_vfs_overlay, op_upsert_actor, op_upsert_session,
+    OverlaySpace, op_get_actor, op_load_vfs_overlay, op_upsert_actor, op_upsert_session,
 };
 use super::ops_audit::op_list_audit_events;
 use super::ops_canaries::{
-    op_count_rows, op_load_active_canaries, op_load_all_canaries, op_prune_expired,
-    op_revoke_canary, op_save_canary,
+    op_count_rows, op_load_active_canaries, op_load_all_canaries, op_revoke_canary, op_save_canary,
 };
+use super::ops_clock::op_correct_future_dates;
 use super::ops_counters::{op_load_runtime_counters, op_save_runtime_counters};
 use super::ops_offenses::op_load_offenses;
 use super::ops_ops::{
@@ -21,7 +21,7 @@ use super::ops_outbox::{
     op_nack_outbox,
 };
 use super::ops_peer::op_record_peer_sync_durable;
-use super::ops_prune::op_prune_excess_events;
+use super::ops_prune::{op_prune_excess_events, op_prune_expired};
 use super::ops_releases::{
     op_confirm_command, op_due_releases, op_list_own_bans, op_releases_of, op_settle_releases,
 };
@@ -32,6 +32,7 @@ use super::{StorageError, StoreMsg};
 pub(super) fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<StoreMsg>) {
     // The message that ended a batch of trips, handled next so the queue order is kept.
     let mut deferred = None;
+    let mut overlays = OverlaySpace::default();
     while let Some(msg) = deferred.take().or_else(|| rx.recv().ok()) {
         match msg {
             StoreMsg::UpsertActor { actor, reply } => reply.send(op_upsert_actor(&conn, &actor)),
@@ -86,6 +87,9 @@ pub(super) fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<StoreMsg>) {
             StoreMsg::SettleReleases { results, reply } => {
                 reply.send(op_settle_releases(&mut conn, &results))
             }
+            StoreMsg::CorrectFutureDates { now_ms, latest_ms, latest_retry_ms, reply } => {
+                reply.send(op_correct_future_dates(&mut conn, now_ms, latest_ms, latest_retry_ms))
+            }
             StoreMsg::ListOwnBans { now_ms, reply } => reply.send(op_list_own_bans(&conn, now_ms)),
             StoreMsg::RecordLlmCall {
                 timestamp_ms,
@@ -129,7 +133,7 @@ pub(super) fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<StoreMsg>) {
                 session_id,
                 deltas,
                 reply,
-            } => reply.send(op_save_vfs_overlay(&conn, &session_id, &deltas)),
+            } => reply.send(overlays.save(&conn, &session_id, &deltas)),
             StoreMsg::LoadVfsOverlay { session_id, reply } => {
                 reply.send(op_load_vfs_overlay(&conn, &session_id))
             }
@@ -139,8 +143,9 @@ pub(super) fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<StoreMsg>) {
                 reply.send(op_load_all_canaries(&conn, stand_ins))
             }
             StoreMsg::RevokeCanary { id, reply } => reply.send(op_revoke_canary(&conn, id)),
-            StoreMsg::PruneExpired { cutoff_ms, reply } => {
-                reply.send(op_prune_expired(&mut conn, cutoff_ms))
+            StoreMsg::PruneExpired { cutoff_ms, step, reply } => {
+                overlays.forget();
+                reply.send(op_prune_expired(&mut conn, cutoff_ms, step))
             }
             StoreMsg::PruneExcessEvents { max_rows, reply } => {
                 reply.send(op_prune_excess_events(&mut conn, max_rows))

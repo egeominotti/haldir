@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::error::Error as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
@@ -22,7 +23,8 @@ use crate::http_guards::{
     sanitize_bodyless_content_length, strip_hop_by_hop_headers, validate_upstream_base_path,
 };
 use crate::persist::{evaluate_and_apply, now_unix_ms};
-use crate::proxy_headers::prepare_upstream_headers;
+use crate::proxy_headers::{ReceivedOverTls, VisitedSite, prepare_upstream_headers, visited_host};
+use crate::request_upload::is_empty;
 use crate::state::{HttpState, PeerInfo, RequestContext};
 use crate::tarpit_sink::serve_tarpit_sink_from_inline;
 use crate::upload_progress::UploadProgress;
@@ -159,7 +161,7 @@ async fn forward_upstream(
     ctx: &RequestContext,
     req: Request<Body>,
 ) -> Response {
-    let permit = match state.inline_permits.try_acquire(&state.policy(), ctx.client_ip, &req) {
+    let mut permit = match state.inline_permits.acquire(&state.policy(), ctx.client_ip, &req).await {
         Ok(permit) => permit,
         Err(busy) => return busy,
     };
@@ -184,12 +186,18 @@ async fn forward_upstream(
         return (StatusCode::BAD_GATEWAY, "upstream_url not configured").into_response();
     };
 
-    let (mut parts, req_body) = req.into_parts();
+    let (mut parts, mut req_body) = req.into_parts();
     if let Err(resp) = sanitize_bodyless_content_length(&parts.method, &mut parts.headers) {
         return resp;
     }
     if matches!(parts.method, Method::GET | Method::HEAD) && !req_body.is_end_stream() {
-        return bad_request_close_response("body not allowed on bodyless request");
+        // Its end can be in a later packet than its head. Whoever waits for that has a permit, and is counted.
+        permit.place.wait_for_client();
+        match permit.unless_reclaimed(is_empty(&mut req_body, state.body_read_timeout)).await {
+            Ok(true) => permit.place.client_is_done(),
+            Ok(false) => return bad_request_close_response("body not allowed on bodyless request"),
+            Err(busy) => return busy,
+        }
     }
     let path_and_query = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
     let target = format!("{base}{path_and_query}");
@@ -207,13 +215,19 @@ async fn forward_upstream(
     }
 
     let client_ip = ctx.client_ip;
-    let (inject_any_canaries, inspect_response_dlp, allowlisted) = {
+    let (inject_any_canaries, inspect_response_dlp, allowlisted, preserve_host) = {
         let policy = state.policy();
         (
             policy.http.inject_web_canaries || policy.http.inject_json_canaries,
             policy.waf.response_dlp_enabled,
             policy.is_allowlisted(client_ip),
+            policy.http.preserve_host,
         )
+    };
+    let site = VisitedSite {
+        host: visited_host(&parts.uri, &parts.headers),
+        https: parts.extensions.get::<ReceivedOverTls>().is_some(),
+        preserve_host,
     };
     let inbound_sink_headers = crate::tarpit_sink::capture_inbound_sink_headers(state, ctx, &parts.headers);
     let sentinel_frame = crate::sentinel_hook::build_inline_frame(state, ctx, &parts.method, &parts.uri, &parts.headers);
@@ -226,25 +240,37 @@ async fn forward_upstream(
         inject_any_canaries,
         inspect_response_dlp,
         allowlisted,
+        site,
     );
 
-    let mut upstream_req = reqwest::Request::new(parts.method.clone(), url);
+    let Ok(uri) = url.as_str().parse::<Uri>() else {
+        warn!(path = %audit_safe_path(&target), "upstream request failed");
+        return (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response();
+    };
+    let mut upstream_req = Request::new(Body::empty());
+    *upstream_req.method_mut() = parts.method.clone();
+    *upstream_req.uri_mut() = uri;
     *upstream_req.headers_mut() = parts.headers;
     let upload = UploadProgress::default();
     if !matches!(parts.method, Method::GET | Method::HEAD) {
-        *upstream_req.body_mut() = Some(upload.track(req_body));
+        *upstream_req.body_mut() = upload.track(permit.bind_upload(req_body));
     }
 
-    let mut upstream_resp = match upload
-        .timeout(UPSTREAM_HEADER_TIMEOUT, state.http_client.execute(upstream_req))
-        .await
-    {
+    let app = state.upstream.clone();
+    let sent = async move { upload.timeout(UPSTREAM_HEADER_TIMEOUT, app.send(upstream_req)).await };
+    let answered = match permit.at_the_app(sent).await {
+        Ok(answered) => answered,
+        Err(busy) => return busy,
+    };
+    let mut upstream_resp = match answered {
         Ok(Ok(resp)) => resp,
         Ok(Err(err)) => {
-            warn!(error = %err.without_url(), path = %audit_safe_path(&target), "upstream request failed");
+            permit.give_up();
+            warn!(error = %err, cause = err.source().map(tracing::field::display), path = %audit_safe_path(&target), "upstream request failed");
             return (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response();
         }
         Err(_) => {
+            permit.give_up();
             warn!(path = %audit_safe_path(&target), "upstream response headers timed out");
             return (StatusCode::GATEWAY_TIMEOUT, "upstream timeout").into_response();
         }

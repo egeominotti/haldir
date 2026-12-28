@@ -11,6 +11,7 @@ mod api;
 mod api_counted;
 mod api_ops;
 mod api_outbox;
+mod api_prune;
 mod api_releases;
 mod codec;
 mod files;
@@ -19,6 +20,7 @@ mod open_existing;
 mod ops_actors;
 mod ops_audit;
 mod ops_canaries;
+mod ops_clock;
 mod ops_counters;
 mod ops_offenses;
 mod ops_ops;
@@ -28,9 +30,11 @@ mod ops_prune;
 mod ops_releases;
 mod ops_trips;
 mod ops_unban;
+mod retry;
 mod types;
 mod writer;
 pub use ops_counters::MAX_PERSISTED_RUNTIME_COUNTERS;
+pub use retry::TripToSave;
 pub use types::{
     DeadLetterRow, DriverRelease, ENTRY_DRIVERS, OutboxRow, OutboxStatus, PruneStats, ReleaseResult,
     SessionRecord, StorageError, StoreCounts,
@@ -39,6 +43,7 @@ pub use types::{
 use codec::unix_now_ms_i64;
 use files::{configure_connection, precreate_private_db_file, tighten_sqlite_file_permissions};
 use msg::{QueuedTrip, Reply, StoreMsg};
+use retry::RetryLine;
 use writer::writer_loop;
 
 pub const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5000;
@@ -47,6 +52,7 @@ pub const DEFAULT_STORE_QUEUE_CAPACITY: usize = 4096;
 struct StoreInner {
     tx: Mutex<Option<mpsc::SyncSender<StoreMsg>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    retries: RetryLine,
 }
 
 impl Drop for StoreInner {
@@ -111,6 +117,7 @@ impl SqliteStore {
             inner: Arc::new(StoreInner {
                 tx: Mutex::new(Some(tx)),
                 worker: Mutex::new(Some(worker)),
+                retries: RetryLine::new(),
             }),
         })
     }
@@ -139,9 +146,11 @@ impl SqliteStore {
         result
     }
 
-    /// Async shutdown that stops accepting new commands, drains queued work, awaits the
-    /// passive WAL checkpoint, and joins the writer thread off the Tokio worker pool.
+    /// Async shutdown that gives the trips waiting in [`Self::retry_offense_trip_async`] a last
+    /// attempt, stops accepting new commands, drains queued work, awaits the passive WAL
+    /// checkpoint, and joins the writer thread off the Tokio worker pool.
     pub async fn close_async(&self) -> Result<(), StorageError> {
+        self.inner.retries.finish().await;
         let sender = self.take_sender()?;
         let (reply_tx, reply_rx) = oneshot::channel();
         tokio::task::spawn_blocking(move || {

@@ -208,3 +208,43 @@ pub(super) fn build_audit(
         reason: reason.to_owned(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_probe_gets_the_costly_decoy_only_when_watched_closely_and_worth_it() {
+        let mut state = ActorState::new(ActorKey::Ip([192, 0, 2, 1].into()));
+        let policy = HaldirConfig { mode: DeploymentMode::Standalone, ..HaldirConfig::default() };
+        for (class, containment, tier_hint) in [
+            (ActorClass::HumanAttacker, ContainmentState::DecoyStateful, 1),
+            (ActorClass::AiAgent, ContainmentState::DecoyStateful, 1),
+            (ActorClass::HumanAttacker, ContainmentState::Monitored, 0),
+            (ActorClass::Scanner, ContainmentState::DecoyStateful, 0),
+        ] {
+            (state.class, state.containment) = (class, containment);
+            assert_eq!(non_blocked_probe_response(&state, &policy), CoreEffect::ServeDecoy { tier_hint }, "{class:?}");
+        }
+    }
+
+    #[test]
+    fn monitoring_goes_up_step_by_step_and_never_ends_a_ban() {
+        use ContainmentState::{Blocked, DecoyStateful, Monitored, PassThrough, Tarpitted};
+        let mut state = ActorState::new(ActorKey::Ip([192, 0, 2, 1].into()));
+        for (from, to) in [
+            (PassThrough, Monitored), (Monitored, DecoyStateful), (DecoyStateful, DecoyStateful),
+            (Tarpitted, Tarpitted), (Blocked, Blocked),
+        ] {
+            state.containment = from;
+            escalate_monitoring(&mut state);
+            assert_eq!(state.containment, to, "{from:?}");
+        }
+    }
+
+    #[test]
+    fn audits_of_one_minute_share_a_window() {
+        let windows = [0, 59_999, 60_000, 180_000].map(|ms| audit_epoch_window(VirtualTimestamp(ms)));
+        assert_eq!(windows, [0, 0, 1, 3]);
+    }
+}

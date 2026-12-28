@@ -250,6 +250,25 @@ async fn a_burst_of_new_bans_reaches_the_kernel_before_a_dead_sink_has_had_its_t
     assert_eq!(kernel.0.seen().len(), 51, "told twice");
 }
 
+/// A burst that is larger than a batch. The places in the next batch must not all go to rows that
+/// the kernel has and the dead sink had no time for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_burst_larger_than_a_batch_reaches_the_kernel_while_a_sink_is_dead() {
+    const FAILS_AFTER: Duration = Duration::from_millis(60);
+    let dir = TempDir::new().expect("tempdir");
+    let store = open_store(&dir);
+    for n in 1..=200 {
+        enqueue_drop(&store, n, wall_ms(), 3_600);
+    }
+    let kernel = Arc::new(Kernel::default());
+    let drivers: Vec<Arc<dyn Enforcer>> = vec![Arc::new(Failing { delay: FAILS_AFTER }), Arc::clone(&kernel) as _];
+    let worker = OutboxWorker::new(store, drivers, backoff(10, 60_000, 50)).with_enforcer_timeout(FAILS_AFTER * 3);
+    for _ in 0..4 {
+        worker.run_once(wall_ms()).await.expect("run");
+    }
+    assert_eq!(kernel.0.seen().len(), 200, "each batch has room for 50 that the kernel does not have");
+}
+
 /// The time a batch took counts: a row tried at its end is not due again before the backoff is over.
 #[tokio::test]
 async fn the_backoff_starts_when_the_attempt_ends() {
@@ -331,4 +350,96 @@ async fn a_sink_that_has_the_command_is_not_sent_it_again_because_another_fails(
     assert_eq!(healthy.seen().len(), 1, "repeated after the requeue");
     let row = store.claim_pending_outbox(9_000, 1).expect("claim").remove(0);
     assert_eq!((row.status, row.attempts), (OutboxStatus::Pending, 1));
+}
+
+/// As on a full disk: the outbox can be read, and what came of a delivery cannot be saved.
+fn disk_is_full(dir: &TempDir, full: bool) {
+    let db = rusqlite::Connection::open(dir.path().join("outbox.sqlite")).expect("second connection");
+    db.execute_batch(if full {
+        "CREATE TRIGGER disk_full BEFORE UPDATE ON enforcement_outbox
+         BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END"
+    } else {
+        "DROP TRIGGER disk_full"
+    })
+    .expect("trigger");
+}
+
+/// Four times a second somebody would read about the same ban, for as long as the disk is full, and
+/// never about the ban after it.
+#[tokio::test]
+async fn a_result_that_cannot_be_saved_repeats_no_alert_and_holds_up_no_other_ban() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = open_store(&dir);
+    for n in 1..=5 {
+        enqueue_drop(&store, n, 1_000 + u64::from(n), 3_600);
+    }
+    disk_is_full(&dir, true);
+    let (alerts, kernel) = (Arc::new(Accepting::default()), Arc::new(Kernel::default()));
+    let failing = Arc::new(Failing { delay: Duration::ZERO });
+    let drivers: Vec<Arc<dyn Enforcer>> = vec![failing, Arc::clone(&alerts) as _, Arc::clone(&kernel) as _];
+    // More bans than fit into one batch.
+    let worker = OutboxWorker::new(store.clone(), drivers, backoff(10, 100, 2));
+
+    for round in 0..8 {
+        let err = worker.run_once(2_000 + round * 250).await.expect_err("nothing can be saved").to_string();
+        assert!(err.contains("disk is full"), "{err}");
+    }
+    let told = |sink: &Accepting| {
+        let mut hosts: Vec<IpAddr> = sink.seen().iter().filter_map(|cmd| match cmd.action {
+            EnforcementAction::DropIp { ip, .. } => Some(ip),
+            _ => None,
+        }).collect();
+        hosts.sort();
+        hosts
+    };
+    let each_once: Vec<IpAddr> = (1..=5).map(host).collect();
+    assert_eq!(told(&alerts), each_once);
+    assert_eq!(told(&kernel.0), each_once);
+
+    disk_is_full(&dir, false);
+    for round in 0..4 {
+        worker.run_once(5_000 + round * 250).await.expect("saved again");
+    }
+    assert_eq!((told(&alerts), told(&kernel.0)), (each_once.clone(), each_once));
+    let rows = store.claim_pending_outbox(u64::from(u32::MAX), 10).expect("claim");
+    assert_eq!(rows.len(), 5, "still due for the sink that fails");
+    assert!(rows.iter().all(|row| row.attempts > 0 && row.accepted_by == ["kernel", "accepting"]), "{rows:?}");
+}
+
+/// Without a saved backoff the sink that is down would be asked again with every poll, and each
+/// round leaves a line in a log that may be on the full disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_worker_waits_longer_and_longer_while_nothing_can_be_saved() {
+    struct Counting(Mutex<Vec<Instant>>);
+    impl Enforcer for Counting {
+        fn name(&self) -> &'static str {
+            "counting"
+        }
+        fn execute<'a>(&'a self, _cmd: &'a EnforcementCommand) -> Delivery<'a> {
+            self.0.lock().expect("lock").push(Instant::now());
+            Box::pin(async { Err(EnforceError::Transport("sink is down".to_owned())) })
+        }
+    }
+    let dir = TempDir::new().expect("tempdir");
+    let store = open_store(&dir);
+    enqueue_drop(&store, 1, wall_ms(), 3_600);
+    disk_is_full(&dir, true);
+    let sink = Arc::new(Counting(Mutex::default()));
+    let worker = OutboxWorker::new(store.clone(), vec![Arc::clone(&sink) as _], backoff(1_000, 10, 4));
+    let (stop, stopped) = watch::channel(false);
+    let running = tokio::spawn(worker.run_until_shutdown(stopped));
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let asked = sink.0.lock().expect("lock").len();
+    // 5 ms, 10 ms, 20 ms and so on: 8 rounds in the first 1.3 s.
+    assert!((2..=9).contains(&asked), "asked {asked} times");
+
+    disk_is_full(&dir, false);
+    let freed = Instant::now();
+    let rounds = || sink.0.lock().expect("lock").iter().filter(|at| **at > freed).count();
+    while rounds() < 20 {
+        assert!(freed.elapsed() < Duration::from_secs(20), "{} rounds", rounds());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    stop.send(true).expect("stop");
+    running.await.expect("worker");
 }

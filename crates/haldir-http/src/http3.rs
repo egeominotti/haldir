@@ -1,30 +1,32 @@
 use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::{Body, Bytes};
-use axum::http::header::{CONNECTION, HOST, HeaderName, HeaderValue, TRANSFER_ENCODING, UPGRADE};
-use axum::http::{Method, Request, Response, Version};
-use bytes::Buf as _;
-use futures_util::StreamExt;
 use haldir_core::{ActorKey, canonical_ip};
 use haldir_enforce::BanVerdict;
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
-use tokio_stream::wrappers::ReceiverStream;
-use tower::ServiceExt as _;
-use tracing::{debug, warn};
+use tracing::debug;
 
+use crate::begin::Begin;
+use crate::conn::AcceptOptions;
 use crate::context::is_trusted_peer;
 use crate::http_guards::PerIpConnLimiter;
+use crate::http3_request::{Http3Conn, WITHOUT_SHARE};
 use crate::persist::now_unix_ms;
-use crate::state::{HttpError, HttpState, PeerInfo};
+use crate::line::Line;
+use crate::quic_recv::LONGEST_HEAD;
+use crate::quic_streams::Connection;
+use crate::quic_waiting::Waiting;
+use crate::quic_window::{QuicReceiveWindow, QuicSendWindow};
+use crate::room::network;
+use crate::sending::SendRoom;
+use crate::state::{HttpError, HttpState};
 
 const H3_GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
-const H3_MAX_REQ_BODY_CHUNKS: usize = 8;
-const HEADER_KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
-const HEADER_PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
+const H3_CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
 
 pub(crate) struct BoundHttp3 {
     pub(crate) socket: StdUdpSocket,
@@ -74,9 +76,7 @@ pub(crate) async fn serve_http3(
     bound: BoundHttp3,
     router: Router,
     state: HttpState,
-    header_read_timeout: Duration,
-    max_connections: usize,
-    max_connections_per_ip: Option<usize>,
+    opts: AcceptOptions,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), HttpError> {
     let endpoint = quinn::Endpoint::new(
@@ -87,9 +87,9 @@ pub(crate) async fn serve_http3(
     )?;
     state.http3_endpoint.store(Arc::new(Some(endpoint.clone())));
 
-    let conn_permits = Arc::new(Semaphore::new(max_connections.max(1)));
+    let conn_permits = Arc::new(Semaphore::new(opts.max_connections.max(1)));
     let per_ip_limiter = Arc::new(PerIpConnLimiter::new());
-    let mut conns = JoinSet::new();
+    let (mut conns, send_room, begin) = (JoinSet::new(), state.send_room.clone(), state.begin.clone());
 
     if !*shutdown_rx.borrow() {
         loop {
@@ -114,7 +114,7 @@ pub(crate) async fn serve_http3(
                         incoming.refuse();
                         continue;
                     }
-                    let per_ip_guard = if !bypass && let Some(limit) = max_connections_per_ip {
+                    let per_ip_guard = if !bypass && let Some(limit) = opts.max_connections_per_ip {
                         let Some(g) = per_ip_limiter.try_acquire(tcp_peer, limit) else {
                             metrics::counter!("haldir_http_connections_shed_per_ip_total").increment(1);
                             incoming.refuse();
@@ -131,11 +131,11 @@ pub(crate) async fn serve_http3(
                         continue;
                     };
 
-                    let router_clone = router.clone();
+                    let (router, begin, room, shutdown) = (router.clone(), begin.clone(), send_room.clone(), shutdown_rx.clone());
                     conns.spawn(async move {
                         let _conn_permit = conn_permit;
                         let _per_ip_guard = per_ip_guard;
-                        handle_quic_connection(incoming, tcp_peer, router_clone, header_read_timeout).await;
+                        handle_quic_connection(incoming, tcp_peer, (router, begin), opts, room, shutdown).await;
                     });
                 }
             }
@@ -143,20 +143,29 @@ pub(crate) async fn serve_http3(
     }
 
     state.http3_endpoint.store(Arc::new(None));
-    endpoint.close(0u32.into(), b"shutdown");
     let _ = tokio::time::timeout(H3_GRACEFUL_DRAIN_TIMEOUT, async {
-        while conns.join_next().await.is_some() {}
+        loop {
+            tokio::select! {
+                ended = conns.join_next() => if ended.is_none() { break; },
+                // Without an answer a new client would try for seconds.
+                Some(incoming) = endpoint.accept() => incoming.refuse(),
+            }
+        }
     })
     .await;
+    endpoint.close(0u32.into(), b"shutdown");
     conns.abort_all();
+    let _ = tokio::time::timeout(H3_CLOSE_TIMEOUT, endpoint.wait_idle()).await;
     Ok(())
 }
 
 async fn handle_quic_connection(
     incoming: quinn::Incoming,
     tcp_peer: std::net::IpAddr,
-    router: Router,
-    header_read_timeout: Duration,
+    (router, begin): (Router, Begin),
+    opts: AcceptOptions,
+    send_room: SendRoom,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let conn = match tokio::time::timeout(Duration::from_secs(5), incoming).await {
         Ok(Ok(conn)) => conn,
@@ -172,8 +181,11 @@ async fn handle_quic_connection(
         }
     };
 
-    let quic = conn.clone();
-    let mut h3_conn = match h3::server::builder().max_field_section_size(64 * 1024).build(h3_quinn::Connection::new(conn)).await {
+    let receive = Arc::new(QuicReceiveWindow::new(conn.clone(), begin.windows.clone(), network(tcp_peer)));
+    let waiting = Waiting::new(conn.clone(), Arc::clone(&receive), begin.windows.clone(), network(tcp_peer));
+    let (streams, mut clients) = Connection::new(conn.clone(), waiting.clone(), begin.requests.clone(), network(tcp_peer));
+    let (quic, line, window) = (conn.clone(), Line::default(), Arc::new(QuicSendWindow::new(conn.clone(), send_room)));
+    let mut h3_conn = match h3::server::builder().max_field_section_size(LONGEST_HEAD as u64).build(streams).await {
         Ok(c) => c,
         Err(err) => {
             debug!(peer = %tcp_peer, error = %err, "HTTP/3 connection setup failed");
@@ -181,119 +193,55 @@ async fn handle_quic_connection(
         }
     };
 
-    let mut req_tasks = JoinSet::new();
+    let this = Http3Conn { tcp_peer, quic: quic.clone(), line, window: Arc::clone(&window), receive, router, begin, without_share: Arc::new(Semaphore::new(WITHOUT_SHARE)), header_read_timeout: opts.header_read_timeout };
+    let mut stopping = pin!(async { let _ = shutdown_rx.wait_for(|stop| *stop).await; });
+    let (mut req_tasks, mut sent) = (JoinSet::new(), 0);
     loop {
-        while req_tasks.try_join_next().is_some() {}
-        match h3_conn.accept().await {
-            Ok(Some(resolver)) => {
-                let (router_clone, quic_clone) = (router.clone(), quic.clone());
-                req_tasks.spawn(async move {
-                    handle_h3_request(resolver, tcp_peer, quic_clone, router_clone, header_read_timeout).await;
-                });
+        let accepted = tokio::select! {
+            accepted = tokio::time::timeout(opts.idle_timeout, h3_conn.accept()) => accepted,
+            () = window.unused() => continue,
+            () = &mut stopping => {
+                // Names the request after the last one accepted, so that the client can send that
+                // one and later ones again elsewhere, but not those that the app may have got.
+                let _ = h3_conn.shutdown(1).await;
+                break;
             }
-            Ok(None) => break,
-            Err(err) => {
+        };
+        while req_tasks.try_join_next().is_some() {}
+        match accepted {
+            Ok(Ok(Some(resolver))) => {
+                let Some(client) = clients.of(resolver.frame_stream.id()) else { break };
+                // Meanwhile the next ones have room in the window of the connection.
+                let counted = tokio::select! { biased; counted = this.counted() => counted, () = waiting.pack() => break };
+                req_tasks.spawn(this.clone().handle(resolver, client, counted));
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(err)) => {
                 debug!(peer = %tcp_peer, error = %err, "HTTP/3 accept stream ended");
                 break;
+            }
+            Err(_) => {
+                // The end of an answer can be on its way to a slow client long after its task is done.
+                let sent_before = std::mem::replace(&mut sent, quic.stats().frame_tx.stream);
+                if req_tasks.is_empty() && sent == sent_before { break; }
             }
         }
     }
     // A request that waits for a quiet upstream does not notice by itself that the client is gone.
-    let finished = async { while req_tasks.join_next().await.is_some() {} };
+    let finished = async {
+        while req_tasks.join_next().await.is_some() {}
+        until_sent(&quic).await;
+    };
     tokio::select! { () = finished => {} _ = quic.closed() => {} }
 }
 
-async fn handle_h3_request(
-    resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
-    tcp_peer: std::net::IpAddr,
-    quic: quinn::Connection,
-    router: Router,
-    header_read_timeout: Duration,
-) {
-    let Ok(Ok((req_head, stream))) =
-        tokio::time::timeout(header_read_timeout, resolver.resolve_request()).await
-    else {
-        return;
-    };
-    metrics::counter!("haldir_http3_requests_total").increment(1);
-
-    let (mut parts, ()) = req_head.into_parts();
-    parts.version = Version::HTTP_3;
-    if !parts.headers.contains_key(HOST)
-        && let Some(auth) = parts.uri.authority()
-        && let Ok(hv) = HeaderValue::from_str(auth.as_str())
-    {
-        parts.headers.insert(HOST, hv);
+/// Completes when no response data leaves any more. QUIC takes megabytes at once and sends them as
+/// fast as the client takes them, and what is left when the connection is dropped never arrives.
+async fn until_sent(quic: &quinn::Connection) {
+    let mut sent = quic.stats().frame_tx.stream;
+    loop {
+        tokio::time::sleep((quic.rtt() * 3).max(Duration::from_millis(100))).await;
+        let sent_before = std::mem::replace(&mut sent, quic.stats().frame_tx.stream);
+        if sent == sent_before { return; }
     }
-    parts.extensions.insert(PeerInfo { tcp_peer, proxy_v2_ip: None });
-    parts.extensions.insert(quic);
-
-    let (mut send_stream, mut recv_stream) = stream.split();
-    let req_body = if matches!(parts.method, Method::GET | Method::HEAD) {
-        match tokio::time::timeout(header_read_timeout, recv_stream.recv_data()).await {
-            Ok(Ok(None)) => Body::empty(),
-            Ok(Ok(Some(mut first))) => {
-                let first_bytes = first.copy_to_bytes(first.remaining());
-                spawn_h3_body_stream(Some(first_bytes), recv_stream)
-            }
-            _ => return,
-        }
-    } else {
-        spawn_h3_body_stream(None, recv_stream)
-    };
-    let axum_req = Request::from_parts(parts, req_body);
-
-    let resp = match router.oneshot(axum_req).await {
-        Ok(resp) => resp,
-        Err(err) => match err {},
-    };
-    let (mut resp_parts, resp_body) = resp.into_parts();
-    resp_parts.version = Version::HTTP_3;
-    strip_h3_forbidden_headers(&mut resp_parts.headers);
-    if let Err(err) = send_stream.send_response(Response::from_parts(resp_parts, ())).await {
-        debug!(peer = %tcp_peer, error = %err, "HTTP/3 send_response failed");
-        return;
-    }
-
-    let mut data_stream = resp_body.into_data_stream();
-    while let Some(chunk_res) = data_stream.next().await {
-        match chunk_res {
-            Ok(bytes) if !bytes.is_empty() => {
-                if send_stream.send_data(bytes).await.is_err() { return; }
-            }
-            Ok(_) => {}
-            // Dropping the stream would end it cleanly, and the cut body would pass for a whole one.
-            Err(err) => { warn!(peer = %tcp_peer, error = %err, "HTTP/3 response stream error"); send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR); return; }
-        }
-    }
-    let _ = send_stream.finish().await;
-}
-
-fn spawn_h3_body_stream(
-    first: Option<Bytes>,
-    mut recv_stream: h3::server::RequestStream<h3_quinn::RecvStream, Bytes>,
-) -> Body {
-    let (body_tx, body_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(H3_MAX_REQ_BODY_CHUNKS);
-    tokio::spawn(async move {
-        if let Some(bytes) = first && body_tx.send(Ok(bytes)).await.is_err() { return; }
-        loop {
-            match recv_stream.recv_data().await {
-                Ok(Some(mut chunk)) => {
-                    let bytes = chunk.copy_to_bytes(chunk.remaining());
-                    if body_tx.send(Ok(bytes)).await.is_err() { break; }
-                }
-                Ok(None) => break,
-                Err(err) => { let _ = body_tx.send(Err(std::io::Error::other(err.to_string()))).await; break; }
-            }
-        }
-    });
-    Body::from_stream(ReceiverStream::new(body_rx))
-}
-
-fn strip_h3_forbidden_headers(headers: &mut axum::http::HeaderMap) {
-    headers.remove(CONNECTION);
-    headers.remove(TRANSFER_ENCODING);
-    headers.remove(UPGRADE);
-    headers.remove(&HEADER_KEEP_ALIVE);
-    headers.remove(&HEADER_PROXY_CONNECTION);
 }

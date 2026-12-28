@@ -169,6 +169,30 @@ fn a_closing_delimiter_inside_an_expression_does_not_end_it() {
     }
 }
 
+/// One request may hold 64 KiB, and each of its decodings is read. Openings that overlap must not
+/// make a detector search the text between them once for each.
+#[test]
+fn overlapping_openings_cost_no_more_than_other_text() {
+    let text = "Lorem ipsum dolor sit amet. ".repeat(2_000);
+    let cost = |start: &str, end: &str| {
+        let q = format!(r"q=system( \ %252525{start} {text}{end}");
+        (0..3).map(|_| {
+            let started = std::time::Instant::now();
+            assert_eq!(query(&q), None, "{start:?}");
+            started.elapsed()
+        }).min().unwrap()
+    };
+    let plain = cost("{{ name }}", "");
+    for (start, end) in [
+        // 16 expressions, each of them as long as the text.
+        (format!("{}'}}}}'", "{{ ".repeat(16)), " }}".repeat(17)),
+        (format!("{}'}}'", "${ ".repeat(16)), " }".repeat(17)),
+    ] {
+        let hostile = cost(&start, &end);
+        assert!(hostile < plain * 3, "{start:?}: {hostile:?}, plain text {plain:?}");
+    }
+}
+
 #[test]
 fn padding_does_not_hide_an_attribute_or_a_command() {
     let q = format!("q=<img alt=\"{}\" src=x onerror=alert(1)>", "A".repeat(520));
@@ -273,5 +297,76 @@ proptest! {
         };
         let doc = format!("<r>{}{}{payload}", prefix.concat(), "y".repeat(pad));
         prop_assert_eq!(xml(&doc), Some(WafFindingKind::SyntacticXxe), "{}", doc);
+    }
+}
+
+#[test]
+fn graphql_variables_named_like_operators_are_not_an_injection() {
+    for document in [
+        "query Products($first: Int!, $where: ProductWhereInput) { products(first: $first, where: $where) { id name } }",
+        "query P(\n  $first: Int!\n  $in: [ID!]\n) { products(first: $first, ids: $in) { id } }",
+    ] {
+        let body = serde_json::json!({ "query": document, "variables": { "first": 24 } }).to_string();
+        assert_eq!(post("application/json", body.as_bytes()), None, "{document}");
+    }
+    assert_eq!(query("query=query+P($first:Int!,+$where:W){products(first:$first,where:$where){id}}"), None);
+    // The form this rule is for stays detected.
+    assert_eq!(query("filter={a:1, $where: 'return true'}"), Some(WafFindingKind::SyntacticNosqli));
+}
+
+#[test]
+fn graphql_declarations_are_told_from_operators_wherever_they_stand() {
+    let pad = "x".repeat(200);
+    for document in [
+        // Default values, directives, lists and a line for each variable.
+        "query P($where: W = {status: \"new\", in: [1, 2]}, $in: [ID!]! = [], $not: Boolean) { a }",
+        "query P($regex: String @deprecated $or: [W] $exists: Boolean!) { a }",
+        "query P(\n\t$where: ProductWhereInput\n\t$first: Int\n) { products(where: $where, first: $first) { id } }",
+        "mutation M($in : UpdateInput !) { update(input: {a: [$in], b: 1}) { id } }",
+        "subscription S($where: orders_bool_exp!) { orders(where: $where) { id } }",
+    ] {
+        let body = serde_json::json!({ "query": document, "variables": { "where": { "id": 1 } } }).to_string();
+        assert_eq!(post("application/json", body.as_bytes()), None, "{document}");
+        assert_eq!(post("application/graphql", document.as_bytes()), None, "{document}");
+        // Cut off by the limit, so that the text of the JSON is read as well.
+        let cut = format!("{}{}", body.strip_suffix('}').unwrap(), format_args!(",\"x\":\"{pad}"));
+        assert_eq!(post("application/json", cut.as_bytes()), None, "{cut}");
+        let upload = format!(
+            "--b\r\nContent-Disposition: form-data; name=\"operations\"\r\n\r\n{body}\r\n--b--\r\n"
+        );
+        assert_eq!(post("multipart/form-data; boundary=b", upload.as_bytes()), None, "{upload}");
+    }
+}
+
+/// A round bracket in front of an operator hides it only if it is a declaration in GraphQL.
+#[test]
+fn a_bracket_does_not_hide_an_operator() {
+    for text in [
+        "{a:\"(\", $where: 'return true'}",
+        "{a:\"(\", $where: \"return true\"}",
+        "{a:\"(\", $where: function() { return true; }}",
+        "{a:\"(\", $where: this.a == 1}",
+        "{a:'(', $ne: null}",
+        "{a:'(', $ne: undefined, b:1}",
+        "{a:'(', $gt: 0}",
+        "{a:'(', $gt: ''}",
+        "{a:'(', $exists: true}",
+        "{a:'(', $in: [null, 1]}",
+        "{a:'(', $in: ['a']}",
+        "{a:'(', $not: /x/}",
+        "{a:'(', $not: {$gt: 1}}",
+        "{a:'(', $gt: new Date(0)}",
+        "{a:'(', $gt: ObjectId(0)}",
+        "{a:'(', \"$ne\": x}",
+        "{a:(1), $ne: x}",
+        "{(a:[1), $ne: x}",
+        "(first: {a: 1, $ne: x})",
+        "{$ne: x}",
+    ] {
+        assert_eq!(post("text/plain", text.as_bytes()), Some(WafFindingKind::SyntacticNosqli), "{text}");
+    }
+    // More open brackets than are counted, and closing ones without an opening.
+    for text in ["(".repeat(200) + "{$ne: x}", ")".repeat(200) + "{$ne: x}", "(".repeat(200) + &")".repeat(100) + ", {$ne: 1}"] {
+        assert_eq!(post("text/plain", text.as_bytes()), Some(WafFindingKind::SyntacticNosqli), "{text}");
     }
 }

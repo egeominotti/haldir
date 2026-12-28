@@ -88,10 +88,11 @@ pub fn render_bait_snippet_with(
             "<link rel=\"describedby\" href=\"{stealth_path}\">\n{comment}\n<a href=\"{stealth_path}\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\" style=\"position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden\">{anchor_label}</a>\n"
         ),
         BaitFormat::Nginx => format!(
-            "# Drop into any Nginx server/location block (works for ANY backend without app code)\n\
+            "# Include in the `location` block that has `proxy_pass` (works for ANY backend without app code).\n\
+# This location then ignores every `proxy_set_header` and `add_header` of the `server` and `http`\n\
+# blocks: repeat those lines (Host, X-Forwarded-For, HSTS, CSP, ...) here, next to the include.\n\
 proxy_set_header Accept-Encoding \"\";\n\
 sub_filter_once on;\n\
-sub_filter_types text/html;\n\
 sub_filter '</body>' '{comment}</body>';\n\
 add_header Link '{link_value}' always;\n"
         ),

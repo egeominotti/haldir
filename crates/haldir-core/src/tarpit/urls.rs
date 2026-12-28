@@ -80,20 +80,12 @@ fn is_authority_delim(c: char) -> bool {
 }
 
 pub(super) fn take_authority(input: &str) -> &str {
-    let scan_from = if let Some(rest) = input.strip_prefix('[') {
-        if let Some(close) = rest.find(']') {
-            let inside = rest.get(..close).unwrap_or("");
-            if inside.chars().any(is_authority_delim) {
-                0
-            } else {
-                1usize.saturating_add(close).saturating_add(1)
-            }
-        } else {
-            0
-        }
-    } else {
-        0
-    };
+    // The bracket that closes an address is itself a delimiter: `[::1]` ends behind it.
+    let closed = input.strip_prefix('[').and_then(|rest| {
+        let end = rest.find(is_authority_delim)?;
+        rest.get(end..)?.starts_with(']').then_some(end)
+    });
+    let scan_from = closed.map_or(0, |end| end.saturating_add(2));
     let tail = input.get(scan_from..).unwrap_or("");
     let rel_end = tail.find(is_authority_delim).unwrap_or(tail.len());
     let end = scan_from.saturating_add(rel_end);

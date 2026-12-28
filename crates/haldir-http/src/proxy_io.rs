@@ -1,78 +1,80 @@
-use std::future::Future as _;
+use std::future::Future;
 use std::io::{self, Write as _};
-use std::net::IpAddr;
 use std::os::fd::AsFd as _;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use haldir_core::{ProxyV2Parse, parse_proxy_v2_header};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, Sleep};
 
+use crate::begin::ONE_TURN;
+use crate::buffers::{FastUploads, Upload, bound_unsent};
+use crate::closing::{again, close, is_over, say_last_words};
 use crate::inline_permit::count_unread_closed;
+use crate::line::Line;
+use crate::places::Ending;
+use crate::sending::SendWindow;
 
-const MAX_PROXY_V2_BUF: usize = 512;
 /// How often a peer that takes nothing is looked at within one unread timeout.
 const CHECKS_PER_TIMEOUT: u32 = 8;
-
-pub(crate) async fn read_proxy_v2_preamble(
-    stream: &mut TcpStream,
-    timeout: Duration,
-) -> Result<(Option<IpAddr>, Vec<u8>), &'static str> {
-    let mut buf = Vec::with_capacity(64);
-    let mut tmp = [0u8; 64];
-    let result = tokio::time::timeout(timeout, async {
-        loop {
-            let n = stream.read(&mut tmp).await.map_err(|_| "read_error")?;
-            if n == 0 {
-                return Err("eof_before_header");
-            }
-            if buf.len().saturating_add(n) > MAX_PROXY_V2_BUF {
-                return Err("header_too_large");
-            }
-            buf.extend_from_slice(&tmp[..n]);
-            match parse_proxy_v2_header(&buf) {
-                Ok(ProxyV2Parse::NeedMore(_)) => continue,
-                Ok(ProxyV2Parse::NotProxyV2) => return Ok((None, buf)),
-                Ok(ProxyV2Parse::Parsed { src_ip, consumed }) => {
-                    return Ok((src_ip, buf.split_off(consumed)));
-                }
-                Err(_) => return Err("malformed_header"),
-            }
-        }
-    })
-    .await;
-
-    match result {
-        Ok(inner) => inner,
-        Err(_) => Err("timeout"),
-    }
-}
+/// What was sent since then may still be on its way.
+const JUST_NOW: Duration = Duration::from_secs(2);
 
 pub(crate) struct PrefixedIo {
     prefix: Vec<u8>,
     pos: usize,
     inner: TcpStream,
     unread_timeout: Option<Duration>,
+    upload: Upload,
+    ending: Ending,
+    end: End,
+    sending: SendWindow,
+    line: Line,
     /// Set while a write waits for the peer to make room.
     blocked: Option<Blocked>,
 }
 
 struct Blocked { since: Instant, next_check: Pin<Box<Sleep>> }
 
+/// Nothing more is written, because the other end takes nothing or because that was all.
+enum End { No, GivenUp, Closes(Pin<Box<dyn Future<Output = io::Result<()>> + Send>>) }
+
 impl PrefixedIo {
     /// A write fails, and the connection is reset, once the peer has taken nothing for
     /// `unread_timeout`. A connection on which nothing is sent is left alone.
-    pub(crate) fn new(prefix: Vec<u8>, inner: TcpStream, unread_timeout: Option<Duration>) -> Self {
+    pub(crate) fn new(prefix: Vec<u8>, inner: TcpStream, unread_timeout: Option<Duration>, uploads: FastUploads, sending: SendWindow) -> Self {
+        bound_unsent(&inner);
+        let (ending, line) = (sending.seat().ending().clone(), sending.seat().line().clone());
+        line.count_writes();
         Self {
             prefix,
             pos: 0,
+            upload: Upload::new(uploads, &inner),
             inner,
             unread_timeout,
+            ending,
+            end: End::No,
+            line,
+            sending,
             blocked: None,
         }
+    }
+}
+
+/// A connection that is ended early is reset: a plain close would leave what the peer never took in the
+/// kernel, where nobody counts it, and would end a response without a length like a complete one.
+impl Drop for PrefixedIo {
+    fn drop(&mut self) {
+        if self.unread_timeout.is_none() || is_over(&self.inner) {
+            if self.ending.is_set() { let _ = self.inner.set_zero_linger(); }
+            return;
+        }
+        let just_sent = matches!(self.end, End::No) && !self.ending.is_set() && self.sending.quiet().is_some_and(|quiet| quiet < JUST_NOW);
+        // The reason why TLS failed, or an answer after which `hyper` gave up. The other end should still hear it.
+        let said = just_sent && say_last_words(&self.inner, self.sending.room(), !self.sending.seat().answer.was_cut());
+        if !said { let _ = self.inner.set_zero_linger(); }
     }
 }
 
@@ -80,6 +82,14 @@ impl PrefixedIo {
 /// send buffer is free, and a slow peer can take minutes to read that much.
 fn write_now(stream: &TcpStream, buf: &[u8]) -> io::Result<usize> {
     std::net::TcpStream::from(stream.as_fd().try_clone_to_owned()?).write(buf)
+}
+
+impl PrefixedIo {
+    /// The system took `bytes` of what is for the other end.
+    fn took(&mut self, bytes: usize) {
+        self.line.written(bytes);
+        if self.unread_timeout.is_some() { self.sending.wrote(bytes, &self.inner); }
+    }
 }
 
 impl AsyncRead for PrefixedIo {
@@ -95,7 +105,18 @@ impl AsyncRead for PrefixedIo {
             self.pos += to_copy;
             return Poll::Ready(Ok(()));
         }
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        if self.line.had_its_turn(ONE_TURN) {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.inner).poll_read(cx, buf);
+        let this = &mut *self;
+        let received = buf.filled().len() - before;
+        this.line.moved(received);
+        this.line.has_read(received);
+        this.upload.received(received, &this.inner);
+        read
     }
 }
 
@@ -105,7 +126,10 @@ impl AsyncWrite for PrefixedIo {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let written = Pin::new(&mut self.inner).poll_write(cx, buf);
+        let this = &mut *self;
+        this.upload.answered(buf.len(), &this.inner);
+        let written = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(taken)) = &written { this.took(*taken); }
         let Some(timeout) = self.unread_timeout else { return written };
         if written.is_ready() {
             self.blocked = None;
@@ -118,6 +142,7 @@ impl AsyncWrite for PrefixedIo {
             // progress at every later check.
             if let Ok(taken) = write_now(&self.inner, buf) && taken > 0 {
                 self.blocked = None;
+                self.took(taken);
                 return Poll::Ready(Ok(taken));
             }
             let now = Instant::now();
@@ -129,7 +154,7 @@ impl AsyncWrite for PrefixedIo {
         }
         // A plain close ends a response without a length (HTTP/1.0) like a complete one, and leaves
         // what the peer never took in the kernel.
-        let _ = self.inner.set_zero_linger();
+        self.end = End::GivenUp;
         count_unread_closed();
         Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
     }
@@ -138,60 +163,18 @@ impl AsyncWrite for PrefixedIo {
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+    /// Until the other end has all of it, this counts as a connection.
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let Some(timeout) = this.unread_timeout else { return Pin::new(&mut this.inner).poll_shutdown(cx) };
+        if matches!(this.end, End::No) {
+            this.sending.ends();
+            this.end = End::Closes(Box::pin(close(again(&this.inner)?, timeout)));
+        }
+        if let End::Closes(closes) = &mut this.end { closes.as_mut().poll(cx) } else { Poll::Ready(Ok(())) }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::AsyncWriteExt;
-    use tokio::net::{TcpListener, TcpSocket};
-
-    const TIMEOUT: Duration = Duration::from_millis(800);
-
-    async fn connection() -> (TcpStream, PrefixedIo) {
-        let server = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let client = TcpSocket::new_v4().expect("socket");
-        client.set_recv_buffer_size(32 * 1024).expect("small receive buffer");
-        let client = client.connect(server.local_addr().expect("addr")).await.expect("connect");
-        let (accepted, _) = server.accept().await.expect("accept");
-        (client, PrefixedIo::new(Vec::new(), accepted, Some(TIMEOUT)))
-    }
-
-    #[tokio::test]
-    async fn a_write_fails_only_once_the_peer_takes_nothing() {
-        let (mut client, mut io) = connection().await;
-        let writer = tokio::spawn(async move {
-            loop {
-                if let Err(err) = io.write_all(&[b'x'; 64 * 1024]).await { break err.kind(); }
-            }
-        });
-        let (started, mut part) = (Instant::now(), vec![0u8; 16 * 1024]);
-        // Half a megabyte per timeout. The kernel passes on what was read in steps of up to 256 KiB.
-        while started.elapsed() < TIMEOUT * 4 {
-            client.read_exact(&mut part).await.expect("a peer that goes on reading was cut");
-            tokio::time::sleep(TIMEOUT / 32).await;
-        }
-        assert!(!writer.is_finished(), "gave up while the peer was reading");
-        // Room that the peer made earlier must not count again and again.
-        let given_up = tokio::time::timeout(TIMEOUT * 2, writer).await.expect("gives up").expect("join");
-        assert_eq!(given_up, io::ErrorKind::TimedOut);
-        let mut rest = Vec::new();
-        let end = client.read_to_end(&mut rest).await;
-        assert!(end.is_err(), "the connection must be reset, not closed");
-    }
-
-    #[tokio::test]
-    async fn a_connection_without_a_timeout_or_without_writes_is_left_alone() {
-        let (_client, mut io) = connection().await;
-        io.unread_timeout = None;
-        let blocked = tokio::time::timeout(TIMEOUT * 2, io.write_all(&vec![b'x'; 64 * 1024 * 1024])).await;
-        assert!(blocked.is_err(), "no timeout was asked for");
-
-        let (_client, mut io) = connection().await;
-        let quiet = tokio::time::timeout(TIMEOUT * 2, io.read_u8()).await;
-        assert!(quiet.is_err(), "a quiet connection was ended");
-    }
-}
+#[path = "proxy_io_tests.rs"]
+mod tests;

@@ -48,6 +48,35 @@ pub trait EntryKeeper: Send + Sync {
         Duration::from_secs(1)
     }
 
+    /// Makes the place for the entries again if somebody else removed or replaced it, such as a reload
+    /// of the host firewall, and returns whether it did. Then the entries are gone as well, or old.
+    fn remake<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<bool, EnforceError>> + Send + 'a>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    /// Shadow mode has begun (`true`) or ended. Meanwhile the driver brings no ban to the kernel by
+    /// itself, for example with a new allowlist: when it ends, all of them are brought back.
+    fn leave_alone(&self, _shadow_mode: bool) {}
+
+    /// How many entries [`Self::make_all`] makes in one step. With 1 it is not used.
+    fn at_once(&self) -> usize {
+        1
+    }
+
+    /// Makes the entries of `cmds`, which are in force, in one step: all of them or none.
+    fn make_all<'a>(
+        &'a self,
+        _cmds: &'a [EnforcementCommand],
+    ) -> Pin<Box<dyn Future<Output = Result<(), EnforceError>> + Send + 'a>> {
+        Box::pin(async { Err(EnforceError::Transport("makes one entry at a time".to_owned())) })
+    }
+
+    /// The targets that have an entry. Only for a driver whose place somebody else can fill with old
+    /// ones; others return none.
+    fn targets<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<Vec<IpNet>, EnforceError>> + Send + 'a>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     /// Whether executing `cmd` makes an entry.
     fn keeps(&self, cmd: &EnforcementCommand) -> bool;
 

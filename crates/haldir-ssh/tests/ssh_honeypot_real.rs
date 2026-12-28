@@ -90,15 +90,21 @@ struct TestHarness {
 }
 
 impl TestHarness {
-    fn start(
+    fn start(cfg: SshServerConfig, extra_canaries: Vec<RegisteredCanary>) -> Self {
+        Self::start_with_busy_timeout(cfg, extra_canaries, 5_000)
+    }
+
+    fn start_with_busy_timeout(
         mut cfg: SshServerConfig,
         extra_canaries: Vec<RegisteredCanary>,
+        busy_timeout_ms: u64,
     ) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("haldir.db");
         let host_key_path = dir.path().join("ssh_host_ed25519_key");
         cfg.policy.ssh.host_key_path = host_key_path.to_string_lossy().into_owned();
-        let store = SqliteStore::open(&db_path).expect("open sqlite");
+        let store =
+            SqliteStore::open_with_busy_timeout(&db_path, busy_timeout_ms).expect("open sqlite");
         let ban_table = Arc::new(BanTable::new(cfg.policy.allowlist_cidrs.clone()));
         let canary_engine = Arc::new(test_canary_engine(extra_canaries));
         let deps = SshDeps {
@@ -501,6 +507,57 @@ async fn test_real_ssh_pubkey_canary_and_env_read_triggers_enforcement() {
     );
     let _ = session_d.disconnect(Disconnect::ByApplication, "", "").await;
     harness_d.stop().await;
+}
+
+/// A `VACUUM` may hold the write lock longer than the store waits for it.
+#[tokio::test]
+async fn test_ban_is_saved_after_the_database_was_locked() {
+    let key =
+        PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519).expect("keygen");
+    let canary = RegisteredCanary {
+        id: CanaryId([0x21; 8]),
+        kind: CanaryKind::SshPubKey,
+        token: key.public_key().fingerprint(HashAlg::Sha256).to_string(),
+        secret: None,
+        scope: "ssh:pubkey".to_owned(),
+        revoked: false,
+        created_at_ms: now_unix_ms(),
+    };
+    let mut cfg = SshServerConfig::new(test_policy(PathBuf::from("unused")));
+    cfg.auth_rejection_delay = Duration::from_millis(10);
+    let harness = TestHarness::start_with_busy_timeout(cfg, vec![canary], 100);
+    let (handler, _) = TestClient::new();
+    let mut session = client::connect(
+        client_config_with_kex(&[kex::MLKEM768X25519_SHA256]), harness.addr, handler,
+    )
+    .await
+    .expect("connect");
+    let lock =
+        rusqlite::Connection::open(harness._dir.path().join("haldir.db")).expect("second connection");
+    lock.execute_batch("BEGIN IMMEDIATE").expect("lock");
+    let login = tokio::spawn(async move {
+        let _ = session
+            .authenticate_publickey("deploy", PrivateKeyWithHashAlg::new(Arc::new(key), None))
+            .await;
+    });
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(
+        harness.ban_table.check(&ActorKey::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)), None, now_unix_ms()),
+        BanVerdict::Drop
+    );
+    lock.execute_batch("COMMIT").expect("unlock");
+
+    let mut saved = 0;
+    for _ in 0..200 {
+        saved = harness.store.count_rows_async().await.expect("counts").canary_trips;
+        if saved > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(saved, 1, "the ban is gone after a restart");
+    login.abort();
+    harness.stop().await;
 }
 
 #[tokio::test]

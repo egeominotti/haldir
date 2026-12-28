@@ -204,6 +204,7 @@ fn test_passive_only_sanitizer_rejects_active_hack_back() {
         let safe: SafeDeceptionPayload =
             PassiveOnlySanitizer::sanitize(payload, TEST_ORIGIN).expect("benign payload allowed");
         assert_eq!(safe.as_str(), payload);
+        assert_eq!(safe.to_string(), payload);
     }
 }
 

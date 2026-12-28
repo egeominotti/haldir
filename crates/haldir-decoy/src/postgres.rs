@@ -16,37 +16,37 @@ const PG_PROTOCOL_V3: u32 = 196_608;
 const PG_SERVER_VERSION: &str = "16.4 (Ubuntu 16.4-0ubuntu0.24.04.1)";
 
 pub(crate) async fn handle_postgres_connection(
-    mut stream: TcpStream,
+    stream: &mut TcpStream,
     client_ip: IpAddr,
     state: Arc<DecoyState>,
     idle_timeout: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    if read_startup_packet(&mut stream, idle_timeout, &mut shutdown_rx).await.is_none() { return; }
-    if !write_all_timed(&mut stream, idle_timeout, &build_auth_cleartext_packet()).await { return; }
-    let Some((b'p', _)) = read_frontend_msg(&mut stream, idle_timeout, &mut shutdown_rx).await else { return; };
+    if read_startup_packet(stream, idle_timeout, &mut shutdown_rx).await.is_none() { return; }
+    if !write_all_timed(stream, idle_timeout, &build_auth_cleartext_packet()).await { return; }
+    let Some((b'p', _)) = read_frontend_msg(stream, idle_timeout, &mut shutdown_rx).await else { return; };
 
     record_decoy_event(
         &state, SERVICE_POSTGRES, client_ip, "handshake",
         state.canaries.postgres.canary_id, CanaryKind::AwsAccessKey, true,
     ).await;
 
-    if !write_all_timed(&mut stream, idle_timeout, &build_post_auth_batch(&state)).await { return; }
+    if !write_all_timed(stream, idle_timeout, &build_post_auth_batch(&state)).await { return; }
 
     let mut extended = ExtendedQuery::default();
     for _ in 0..MAX_COMMANDS_PER_SESSION {
-        let Some((tag, payload)) = read_frontend_msg(&mut stream, idle_timeout, &mut shutdown_rx).await else { break; };
+        let Some((tag, payload)) = read_frontend_msg(stream, idle_timeout, &mut shutdown_rx).await else { break; };
         match tag {
             b'X' => break,
             b'Q' if !extended.skips_until_sync() => {
                 let query = parse_cstr_lossy(&payload);
                 record_query(&state, client_ip, &query).await;
-                if !write_all_timed(&mut stream, idle_timeout, &build_query_reply(&state, &query)).await { break; }
+                if !write_all_timed(stream, idle_timeout, &build_query_reply(&state, &query)).await { break; }
             }
             _ => {
                 let (reply, new_query) = extended.handle(&state, tag, &payload);
                 if let Some(query) = new_query { record_query(&state, client_ip, &query).await; }
-                if !write_all_timed(&mut stream, idle_timeout, &reply).await { break; }
+                if !write_all_timed(stream, idle_timeout, &reply).await { break; }
             }
         }
     }

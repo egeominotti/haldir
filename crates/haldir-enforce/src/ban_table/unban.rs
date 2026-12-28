@@ -1,10 +1,11 @@
 use std::net::IpAddr;
 use std::sync::{Arc, PoisonError};
 
-use haldir_core::canonical_ip;
+use haldir_core::{EnforcementAction, EnforcementCommand, canonical_ip};
 use ipnet::IpNet;
 
 use super::BanTable;
+use super::apply::{is_cidr_superseded_by_unban, is_superseded_by_unban};
 use super::ops::{canonicalize_net, is_allowlisted, now_unix_ms};
 
 /// Bans that still apply to an unban target.
@@ -62,6 +63,25 @@ impl BanTable {
             Arc::make_mut(&mut next.unbanned_cidrs).insert(net, unbanned_at_ms);
         }
         self.state.store(Arc::new(next));
+    }
+
+    /// Whether the target of `cmd` was unbanned after the command was issued.
+    pub(crate) fn is_lifted(&self, cmd: &EnforcementCommand) -> bool {
+        let snapshot = self.state.load();
+        match &cmd.action {
+            EnforcementAction::DropIp { ip, .. } => {
+                is_superseded_by_unban(&snapshot, canonical_ip(*ip), cmd.created_at_ms)
+            }
+            EnforcementAction::TarpitIp { actor, .. } => actor
+                .ip()
+                .is_some_and(|ip| is_superseded_by_unban(&snapshot, canonical_ip(ip), cmd.created_at_ms)),
+            EnforcementAction::DropCidr { cidr, .. } | EnforcementAction::TarpitCidr { cidr, .. } => {
+                is_cidr_superseded_by_unban(&snapshot, canonicalize_net(*cidr).trunc(), cmd.created_at_ms)
+            }
+            EnforcementAction::RevokeCredential { .. }
+            | EnforcementAction::IsolateWorkload { .. }
+            | EnforcementAction::AuditOnly { .. } => false,
+        }
     }
 
     /// What keeps blocking `target`, or addresses in it, at `now_ms`. Allowlisted addresses are

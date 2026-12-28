@@ -1,112 +1,26 @@
-use super::{sqli_grammar::match_sqli_tokens, xss_shell_lexer::eq_ci};
-
-const RING_CAP: usize = 32;
-const RING_OVERLAP: usize = 8;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SqlTok {
-    String, Number, Ident, Keyword, Union, Select, LogicOp, CompOp,
-    Comment, Semicolon, LParen, RParen, Func, Comma, Var,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TokTag {
-    None, Xor, Caret, All, StackedVerb, Waitfor, Delay, Into, Outfile,
-    TableObj, From, Set, BoolLit, Not, HighRiskFunc, SleepFunc, BenchFunc, GluedParen, Terminator,
-}
-
-pub(super) struct TokenRing {
-    toks: [SqlTok; RING_CAP],
-    tags: [TokTag; RING_CAP],
-    pub(super) len: usize,
-    /// The scan started inside a quoted value.
-    pub(super) quoted: bool,
-    /// Only operands have left the ring, so the input still reads as one expression.
-    pub(super) lead: bool,
-    /// The token in front of index 0 once the ring has left the start of the input.
-    pub(super) dropped: Option<SqlTok>,
-    /// A stacked query that still lacked its closing comment has left the ring.
-    pub(super) open_stack: bool,
-}
-
-impl TokenRing {
-    const fn new(quoted: bool) -> Self {
-        let (toks, tags) = ([SqlTok::Ident; RING_CAP], [TokTag::None; RING_CAP]);
-        Self { toks, tags, len: 0, quoted, lead: true, dropped: None, open_stack: false }
-    }
-
-    fn push(&mut self, tok: SqlTok, tag: TokTag) {
-        if tok == SqlTok::Comment && self.len > 0 && self.toks.get(self.len - 1) == Some(&SqlTok::Comment) {
-            return;
-        }
-        if let (Some(ts), Some(gs)) = (self.toks.get_mut(self.len), self.tags.get_mut(self.len)) {
-            *ts = tok;
-            *gs = tag;
-            self.len = self.len.saturating_add(1);
-        }
-    }
-
-    fn slide_tail(&mut self) {
-        let start = self.len.saturating_sub(RING_OVERLAP);
-        self.lead = self.lead && (0..start).all(|k| self.is_operand(k));
-        self.dropped = self.prev(start);
-        let kept = self.len.saturating_sub(start);
-        for dst in 0..kept {
-            if let (Some(&t), Some(&g)) = (self.toks.get(start + dst), self.tags.get(start + dst))
-                && let (Some(ts), Some(gs)) = (self.toks.get_mut(dst), self.tags.get_mut(dst))
-            {
-                *ts = t;
-                *gs = g;
-            }
-        }
-        self.len = kept;
-    }
-
-    pub(super) fn tok(&self, idx: usize) -> Option<SqlTok> {
-        if idx < self.len { self.toks.get(idx).copied() } else { None }
-    }
-
-    pub(super) fn tag(&self, idx: usize) -> TokTag {
-        if idx < self.len { self.tags.get(idx).copied().unwrap_or(TokTag::None) } else { TokTag::None }
-    }
-
-    /// The next slide drops `idx`, so a rule about it cannot wait for more tokens.
-    pub(super) const fn is_leaving(&self, idx: usize) -> bool {
-        self.len == RING_CAP && idx < RING_CAP - RING_OVERLAP
-    }
-
-    /// The token before `idx`; `None` only at the start of the input.
-    pub(super) fn prev(&self, idx: usize) -> Option<SqlTok> {
-        idx.checked_sub(1).map_or(self.dropped, |p| self.tok(p))
-    }
-
-    /// Values and what joins them, not words. A comparison counts only after a quote break,
-    /// because `3 < 5 and 7 > 2` is ordinary text.
-    pub(super) fn is_operand(&self, idx: usize) -> bool {
-        match self.tok(idx) {
-            Some(SqlTok::String | SqlTok::Number | SqlTok::Var | SqlTok::LParen | SqlTok::RParen) => true,
-            Some(SqlTok::LogicOp) => self.tag(idx) != TokTag::Caret,
-            Some(SqlTok::CompOp) => self.quoted,
-            _ => false,
-        }
-    }
-}
+use super::sqli_grammar::{match_sqli_tokens, number_tag};
+use super::sqli_probes::{caret_joins_a_value, ends_in_comment, is_asking_call};
+use super::sqli_tokens::{SqlTok, TokTag, TokenRing};
+use super::xss_shell_lexer::eq_ci;
 
 /// Detects high-precision grammatical SQL injection across raw and quote-break parse contexts.
 pub(super) fn detect_syntactic_sqli(input: &[u8]) -> Option<&'static str> {
     if input.len() < 4 { return None; }
+    if ends_in_comment(input) { return Some("sqli:cut_off_query"); }
     scan_context(input, None)
         .or_else(|| input.contains(&b'\'').then(|| scan_context(input, Some(b'\''))).flatten())
         .or_else(|| input.contains(&b'"').then(|| scan_context(input, Some(b'"'))).flatten())
 }
 
 fn scan_context(input: &[u8], initial_quote: Option<u8>) -> Option<&'static str> {
-    let mut ring = TokenRing::new(initial_quote.is_some());
+    let mut ring = TokenRing::new(initial_quote.is_some(), input);
     let (mut i, mut in_mysql_cond) = (0usize, false);
+    let mut last_number: &[u8] = &[];
 
     if let Some(q) = initial_quote {
         i = consume_quoted_body(input, 0, q);
         ring.push(SqlTok::String, TokTag::None);
+        ring.caret_joins = caret_joins_a_value(input.get(i..).unwrap_or(&[]), q);
     }
 
     while i < input.len() {
@@ -133,9 +47,14 @@ fn scan_context(input: &[u8], initial_quote: Option<u8>) -> Option<&'static str>
         } else {
             lex_one(input, i)
         };
+        // In `/Sing%20and%20Like%20It`, read as it was sent, the numbers belong to the encoding.
+        let is_encoded = i.checked_sub(1).and_then(|p| input.get(p)) == Some(&b'%');
+        let word = input.get(i..next_i).filter(|_| !is_encoded).unwrap_or(&[]);
         i = next_i.max(i + 1);
         if let Some(t) = tok {
-            if ring.len == RING_CAP {
+            let tag = if t == SqlTok::Number && ring.compares_a_number() && !word.is_empty() && word == last_number { TokTag::SameNumber } else { tag };
+            if t == SqlTok::Number { last_number = word; }
+            if ring.is_full() {
                 if let Some(fp) = match_sqli_tokens(&mut ring) {
                     return Some(fp);
                 }
@@ -186,7 +105,7 @@ fn lex_one(input: &[u8], i: usize) -> (Option<SqlTok>, TokTag, usize) {
         b'>' if input.get(i + 1) == Some(&b'=') => (Some(SqlTok::CompOp), TokTag::None, i + 2),
         b'<' | b'>' => (Some(SqlTok::CompOp), TokTag::None, i + 1),
         b'@' => lex_var(input, i),
-        b'0'..=b'9' => (Some(SqlTok::Number), TokTag::None, consume_number(input, i)),
+        b'0'..=b'9' => { let j = consume_number(input, i); (Some(SqlTok::Number), number_tag(input.get(i..j)), j) }
         b'a'..=b'z' | b'A'..=b'Z' | b'_' => lex_word(input, i),
         _ => (None, TokTag::None, i + 1),
     }
@@ -209,8 +128,11 @@ fn lex_word(input: &[u8], i: usize) -> (Option<SqlTok>, TokTag, usize) {
     while input.get(j).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(*c, b'_' | b'$')) { j += 1; }
     let word = input.get(i..j).unwrap_or(&[]);
     let (tok, tag) = classify_word(word);
-    if tok != SqlTok::Ident {
+    if tok != SqlTok::Ident || tag != TokTag::None {
         return (Some(tok), tag, j);
+    }
+    if is_database_package(word, input.get(j..).unwrap_or(&[])) {
+        return (Some(SqlTok::Func), TokTag::HighRiskFunc, j);
     }
     let mut k = j;
     while input.get(k).is_some_and(u8::is_ascii_whitespace) { k += 1; }
@@ -224,12 +146,21 @@ fn lex_word(input: &[u8], i: usize) -> (Option<SqlTok>, TokTag, usize) {
             TokTag::SleepFunc
         } else if eq_ci(word, b"benchmark") {
             TokTag::BenchFunc
+        } else if is_asking_call(word) {
+            TokTag::AskingFunc
         } else {
             TokTag::None
         };
         return (Some(SqlTok::Func), ftag, j);
     }
     (Some(tok), tag, j)
+}
+
+/// `dbms_pipe.receive_message(…)` in Oracle and `xp_cmdshell '…'` in SQL Server.
+fn is_database_package(word: &[u8], after: &[u8]) -> bool {
+    let is = |names: &[&[u8]]| names.iter().any(|n| eq_ci(word, n));
+    (after.first() == Some(&b'.') && is(&[b"dbms_pipe", b"dbms_lock", b"dbms_ldap", b"utl_inaddr", b"utl_http"]))
+        || (after.trim_ascii_start().first() == Some(&b'\'') && is(&[b"xp_cmdshell", b"xp_dirtree"]))
 }
 
 fn classify_word(w: &[u8]) -> (SqlTok, TokTag) {
@@ -256,7 +187,14 @@ fn classify_word(w: &[u8]) -> (SqlTok, TokTag) {
     {
         return (SqlTok::Keyword, TokTag::StackedVerb);
     }
-    (SqlTok::Ident, TokTag::None)
+    let tag = match w.len() {
+        2 if eq_ci(w, b"by") => TokTag::By,
+        4 if eq_ci(w, b"case") => TokTag::Case,
+        4 if eq_ci(w, b"when") => TokTag::When,
+        5 if eq_ci(w, b"order") || eq_ci(w, b"group") => TokTag::Order,
+        _ => TokTag::None,
+    };
+    (SqlTok::Ident, tag)
 }
 
 fn consume_quoted_body(input: &[u8], mut i: usize, quote: u8) -> usize {

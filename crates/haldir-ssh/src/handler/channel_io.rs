@@ -1,21 +1,17 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use haldir_core::SafeDeceptionPayload;
 use russh::ChannelId;
 use russh::server::Session;
 
-use super::{HaldirSshHandler, end_stalled_session};
+use super::HaldirSshHandler;
 use crate::shell_parse::{
     PtyLineBuffer, SAFE_STDERR_FALLBACK, ShellReply, format_pty_crlf, sanitize_ssh_text,
 };
 
-/// Input one shell may have waiting: the length of every line plus a fixed cost per line. A full
-/// data packet (32 KiB) of a script fits several times over.
-const MAX_WAITING_INPUT: usize = 512 * 1024;
+/// Cost of a waiting line on top of its length.
 const WAITING_LINE_COST: usize = 32;
-/// Shell output of one callback. `russh` reads no window updates meanwhile, so nothing else limits
-/// a peer that announced a huge window.
-const MAX_OUTPUT_PER_CALLBACK: usize = 4 * 1024 * 1024;
 
 /// A channel running an interactive shell, with the line being typed and those not run yet.
 pub(super) struct ShellChannel {
@@ -33,31 +29,29 @@ impl ShellChannel {
     }
 
     /// Takes input and returns its echo. Nothing is read after Ctrl-D.
-    pub(super) fn feed(&mut self, bytes: &[u8]) -> Result<Vec<u8>, russh::Error> {
+    pub(super) fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         if self.closing {
-            return Ok(Vec::new());
+            return Vec::new();
         }
         let input = self.typed.feed(bytes);
         for line in input.submitted_lines {
-            self.push(line)?;
+            self.push(line);
         }
         self.closing = input.exit_requested;
-        Ok(input.echo)
+        input.echo
     }
 
     /// The input has ended: its last line runs even without a line end.
-    pub(super) fn end_input(&mut self) -> Result<(), russh::Error> {
+    pub(super) fn end_input(&mut self) {
         self.closing = true;
-        self.typed.take_line().map_or(Ok(()), |line| self.push(line))
+        if let Some(line) = self.typed.take_line() {
+            self.push(line);
+        }
     }
 
-    fn push(&mut self, line: (String, bool)) -> Result<(), russh::Error> {
+    fn push(&mut self, line: (String, bool)) {
         self.waiting = self.waiting.saturating_add(line.0.len()).saturating_add(WAITING_LINE_COST);
         self.lines.push_back(line);
-        if self.waiting > MAX_WAITING_INPUT {
-            return Err(end_stalled_session("input"));
-        }
-        Ok(())
     }
 
     fn pop(&mut self) -> Option<(String, bool)> {
@@ -83,7 +77,8 @@ impl HaldirSshHandler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), russh::Error> {
-        let mut emitted = 0usize;
+        let waiting = self.shells.iter().map(|shell| shell.waiting).fold(0, usize::saturating_add);
+        self.output.set_waiting_input(waiting)?;
         while !session.has_pending_data(channel)
             && let Some(shell) = self.shell_channel(channel)
         {
@@ -98,15 +93,11 @@ impl HaldirSshHandler {
                 .shell
                 .execute_line(&self.state, &self.session_id, &self.actor_key, trimmed, had_typos)
                 .await;
-            emitted = emitted
-                .saturating_add(reply.stdout.as_str().len())
-                .saturating_add(reply.stderr.as_str().len());
+            let state = Arc::clone(&self.state);
+            let _running = state.held_memory.run_line().await;
             self.emit_pty_payload(channel, None, &reply.stdout, "", session)?;
             self.emit_pty_payload(channel, Some(1), &reply.stderr, SAFE_STDERR_FALLBACK, session)?;
             self.emit_prompt(channel, session)?;
-            if emitted > MAX_OUTPUT_PER_CALLBACK {
-                return Err(end_stalled_session("output"));
-            }
         }
         Ok(())
     }
@@ -126,6 +117,7 @@ impl HaldirSshHandler {
     pub(super) fn forget_channel(&mut self, channel: ChannelId) {
         self.active_channels.retain(|&id| id != channel);
         self.shells.retain(|shell| shell.id != channel);
+        self.output.close(channel);
     }
 
     pub(super) fn emit_prompt(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), russh::Error> {

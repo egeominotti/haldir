@@ -1,9 +1,10 @@
 use std::fs::{self, File};
-use std::io::Read as _;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use sha2::{Digest, Sha256};
+use tempfile::TempPath;
 
 use crate::error::CliError;
 use crate::secrets::encode_hex_lower;
@@ -152,33 +153,28 @@ pub(crate) fn atomic_install_binary(
     })?;
     fs::create_dir_all(parent).map_err(|err| CliError::io(parent, err))?;
 
-    let tmp_path = parent.join(format!(".haldir.update.tmp.{}", std::process::id()));
-    fs::copy(staged_bin, &tmp_path).map_err(|err| CliError::io(&tmp_path, err))?;
-    set_exec_mode(&tmp_path)?;
-
-    if let Err(err) = run_version_smoke(&tmp_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(CliError::Config(format!(
-            "pre-install smoke check failed for staged binary: {err}"
-        )));
-    }
+    let new_bin = copy_beside(staged_bin, target_bin)?;
+    run_version_smoke(&new_bin).map_err(|err| {
+        CliError::Config(format!("pre-install smoke check failed for staged binary: {err}"))
+    })?;
 
     let prev_path = prev_binary_path(target_bin);
     let had_prev = if target_bin.is_file() {
-        // A target that does not run must not replace the copy `--rollback` needs.
-        if !prev_path.is_file() || run_version_smoke(target_bin).is_ok() {
-            fs::copy(target_bin, &prev_path).map_err(|err| CliError::io(&prev_path, err))?;
-            let _ = set_exec_mode(&prev_path);
+        // A target that does not run must not replace the copy `--rollback` needs, nor may the file
+        // that is about to be installed: a repeated update would leave nothing to go back to.
+        let worth_keeping = || -> Result<bool, CliError> {
+            Ok(run_version_smoke(target_bin).is_ok()
+                && compute_file_sha256(target_bin)? != compute_file_sha256(staged_bin)?)
+        };
+        if !prev_path.is_file() || worth_keeping()? {
+            move_into_place(copy_beside(target_bin, &prev_path)?, &prev_path)?;
         }
         true
     } else {
         false
     };
 
-    if let Err(err) = fs::rename(&tmp_path, target_bin) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(CliError::io(target_bin, err));
-    }
+    move_into_place(new_bin, target_bin)?;
 
     match run_version_smoke(target_bin) {
         Ok(ver) => Ok(ver),
@@ -213,17 +209,38 @@ pub(crate) fn rollback_binary(target_bin: &Path, dry_run: bool) -> Result<String
     if dry_run {
         return Ok(prev_ver);
     }
-    let parent = target_bin.parent().ok_or_else(|| {
-        CliError::Config(format!("target binary `{}` has no parent directory", target_bin.display()))
-    })?;
-    let tmp_path = parent.join(format!(".haldir.rollback.tmp.{}", std::process::id()));
-    fs::copy(&prev_path, &tmp_path).map_err(|err| CliError::io(&tmp_path, err))?;
-    set_exec_mode(&tmp_path)?;
-    if let Err(err) = fs::rename(&tmp_path, target_bin) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(CliError::io(target_bin, err));
-    }
+    move_into_place(copy_beside(&prev_path, target_bin)?, target_bin)?;
     run_version_smoke(target_bin)
+}
+
+/// Copies `source` to a new executable file in the directory of `target`. The data is on disk before
+/// the file gets its name, or a power loss could leave an empty file under it. On every error, and
+/// when it is not moved into place, the copy is removed.
+fn copy_beside(source: &Path, target: &Path) -> Result<TempPath, CliError> {
+    let mut from = File::open(source).map_err(|err| CliError::io(source, err))?;
+    let dir = parent_dir(target);
+    let mut copy = tempfile::Builder::new()
+        .prefix(".haldir.update.")
+        .tempfile_in(dir)
+        .map_err(|err| CliError::io(dir, err))?;
+    io::copy(&mut from, copy.as_file_mut()).map_err(|err| CliError::io(copy.path(), err))?;
+    set_exec_mode(copy.path())?;
+    copy.as_file().sync_all().map_err(|err| CliError::io(copy.path(), err))?;
+    // Closed here: a file that is open for writing cannot be executed.
+    Ok(copy.into_temp_path())
+}
+
+/// Replaces `target` in one step. An interruption leaves the old file or the new one.
+fn move_into_place(copy: TempPath, target: &Path) -> Result<(), CliError> {
+    copy.persist(target).map_err(|err| CliError::io(target, err.error))?;
+    if let Ok(dir) = File::open(parent_dir(target)) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
 }
 
 pub(crate) fn prev_binary_path(target_bin: &Path) -> PathBuf {
@@ -233,10 +250,18 @@ pub(crate) fn prev_binary_path(target_bin: &Path) -> PathBuf {
 }
 
 pub(crate) fn run_version_smoke(bin: &Path) -> Result<String, CliError> {
-    let out = Command::new(bin)
-        .arg("--version")
-        .output()
-        .map_err(|err| CliError::io(bin, err))?;
+    let mut tries = 0;
+    let out = loop {
+        match Command::new(bin).arg("--version").output() {
+            // Written a moment ago: a process that another thread starts holds the file open until it
+            // runs its own program.
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            result => break result.map_err(|err| CliError::io(bin, err))?,
+        }
+    };
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(CliError::Config(format!(
@@ -253,32 +278,6 @@ pub(crate) fn run_version_smoke(bin: &Path) -> Result<String, CliError> {
         )));
     }
     Ok(ver)
-}
-
-pub(crate) fn maybe_restart_systemd() -> Result<bool, CliError> {
-    #[cfg(target_os = "linux")]
-    {
-        let active = Command::new("systemctl")
-            .args(["is-active", "--quiet", "haldir.service"])
-            .status();
-        if !matches!(active, Ok(s) if s.success()) {
-            return Ok(false);
-        }
-        let status = Command::new("systemctl")
-            .args(["restart", "haldir.service"])
-            .status()
-            .map_err(|err| CliError::io("systemctl", err))?;
-        if !status.success() {
-            return Err(CliError::Config(
-                "failed to restart haldir.service (re-run with sudo or restart manually)".to_owned(),
-            ));
-        }
-        Ok(true)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Ok(false)
-    }
 }
 
 fn set_exec_mode(path: &Path) -> Result<(), CliError> {

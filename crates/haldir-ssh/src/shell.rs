@@ -89,6 +89,7 @@ impl SessionShell {
 
         let vfs_lock = session_vfs_lock(state, session_id);
         let _vfs_guard = vfs_lock.lock().await;
+        let mut running = state.held_memory.run_line().await;
         if state.store.is_some() {
             self.vfs = load_actor_vfs(state, session_id).await;
         }
@@ -118,19 +119,25 @@ impl SessionShell {
             let capped = if let Some(run) = self.run_local(segment, &allowed_origin, &mut budget) {
                 dirty |= run.wrote;
                 exit_code = run.exit_code;
+                budget.check(&run.stdout);
+                budget.check(&run.stderr);
                 let safe_out = sanitize_ssh_text(&run.stdout, &allowed_origin, "");
                 let safe_err = sanitize_stderr(&run.stderr, &allowed_origin);
                 !push_capped(&mut stdout, safe_out.as_str(), MAX_SHELL_OUTPUT_BYTES)
                     || !push_capped(&mut stderr, &safe_err, MAX_SHELL_OUTPUT_BYTES)
             } else {
+                // Another line may run while this one waits for the model.
+                drop(running.take());
                 let (reply, llm_dirty) =
                     self.run_llm_or_fallback(state, session_id, actor_key, segment).await;
+                running = state.held_memory.run_line().await;
                 dirty |= llm_dirty;
                 exit_code = reply.exit_code;
                 !push_capped(&mut stdout, reply.stdout.as_str(), MAX_SHELL_OUTPUT_BYTES)
                     || !push_capped(&mut stderr, reply.stderr.as_str(), MAX_SHELL_OUTPUT_BYTES)
             };
             if capped
+                || !budget.may_check_more()
                 || stdout.len() >= MAX_SHELL_OUTPUT_BYTES
                 || stderr.len() >= MAX_SHELL_OUTPUT_BYTES
             {
@@ -140,6 +147,10 @@ impl SessionShell {
 
         if dirty {
             persist_actor_vfs(state, actor_key, session_id, &self.cwd, &self.vfs).await;
+        }
+        if state.store.is_some() {
+            // The next line loads them again; another session may have changed them by then.
+            self.vfs.discard_changes();
         }
 
         ShellReply {

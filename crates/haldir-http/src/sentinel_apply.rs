@@ -5,10 +5,12 @@ use haldir_core::{
     EnforcementCommand, SentinelClass, SentinelVerdictDecision, SentinelVerdictFrame,
     VerdictTrigger, validate_sentinel_verdict, verify_verdict_mac,
 };
+use haldir_storage::TripToSave;
 use tracing::{debug, warn};
 
 use crate::persist::{
-    deterministic_canary_id, emit_audit_log, maybe_escalate_nat_sessions, now_unix_ms, sha256_bytes,
+    deterministic_canary_id, emit_audit_log, maybe_escalate_nat_sessions, now_unix_ms, persist_trip,
+    sha256_bytes,
 };
 use crate::state::HttpState;
 
@@ -113,7 +115,7 @@ pub(crate) fn apply_sentinel_verdict(state: &HttpState, verdict: &SentinelVerdic
                 action,
                 shadow_mode: true,
             };
-            spawn_persist(state, trip, Vec::new(), audit);
+            persist_trip(state, TripToSave { trip, cmds: Vec::new(), audit, offense: None });
         }
         SentinelVerdictDecision::EnforceTarpit {
             action,
@@ -186,37 +188,7 @@ pub(crate) fn apply_sentinel_verdict(state: &HttpState, verdict: &SentinelVerdic
                 action,
                 shadow_mode: snap.policy.shadow_mode,
             };
-            spawn_persist(state, trip, cmds, audit);
-        }
-    }
-}
-
-fn spawn_persist(
-    state: &HttpState,
-    trip: CanaryTripRecord,
-    cmds: Vec<EnforcementCommand>,
-    audit: AuditRecord,
-) {
-    let Some(store) = state.store.clone() else {
-        return;
-    };
-    match state.persist_permits.clone().try_acquire_owned() {
-        Ok(permit) => {
-            tokio::spawn(async move {
-                let _permit = permit;
-                if let Err(err) = store
-                    .record_trip_and_enqueue_atomic_async(&trip, &cmds, &audit)
-                    .await
-                {
-                    warn!(error = %err, "failed to persist sentinel verdict to SQLite");
-                }
-            });
-        }
-        Err(_) => {
-            metrics::counter!("haldir_persist_dropped_total").increment(1);
-            warn!(
-                "async persistence bulkhead saturated; retaining immediate sentinel BanTable state"
-            );
+            persist_trip(state, TripToSave { trip, cmds, audit, offense: None });
         }
     }
 }

@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use haldir_core::HaldirConfig;
 use haldir_enforce::PqSigningKeyPair;
 use haldir_storage::SqliteStore;
 
-use crate::banner::print_banner;
+use crate::banner::HALDIR_BANNER;
 use crate::error::CliError;
 use crate::init_render::render_starter_config;
 use crate::profiles::{InitProfile, build_profile_canaries};
@@ -17,6 +18,7 @@ use crate::secrets::{
     ML_DSA_PK_FILENAME, ML_DSA_SK_FILENAME, NODE_KEY_FILENAME, encode_hex_lower,
 };
 use crate::stack_detect::{DetectedProxy, StackDiscovery, discover_host_stack};
+use crate::stdout::print_text;
 
 /// Result returned by [`run_init`], [`run_init_with_profile`], and [`run_init_auto`].
 #[derive(Debug, Clone)]
@@ -106,24 +108,25 @@ pub fn run_init_auto(
     store.close()?;
     let starter_canaries = seeded.canaries.len();
 
-    print_banner(false);
-    println!("  1. Config & PQ keys written (profile={}): {}", profile.as_str(), output.display());
+    let mut text = HALDIR_BANNER.to_owned();
+    let _ = writeln!(text, "  1. Config & PQ keys written (profile={}): {}", profile.as_str(), output.display());
     if let Some(disc) = discovered.as_ref() {
         let stacks = if disc.detected_stacks.is_empty() {
             "generic".to_owned()
         } else {
             disc.detected_stacks.join(", ")
         };
-        println!("     auto-detected: proxy={} stacks=[{}]", disc.proxy.as_str(), stacks);
+        let _ = writeln!(text, "     auto-detected: proxy={} stacks=[{}]", disc.proxy.as_str(), stacks);
     }
-    println!("  2. Decoys seeded ({starter_canaries}): {}", sqlite_path.display());
+    let _ = writeln!(text, "  2. Decoys seeded ({starter_canaries}): {}", sqlite_path.display());
     for label in &seeded.labels {
-        println!("     - {label}");
+        let _ = writeln!(text, "     - {label}");
     }
-    println!("  3. Start daemon: haldir run --config {}", output.display());
+    let _ = writeln!(text, "  3. Start daemon: haldir run --config {}", output.display());
     if let Some(disc) = discovered.as_ref() && disc.proxy != DetectedProxy::None {
-        println!("     Proxy snippet: install.sh --print-proxy {}", disc.proxy.as_str());
+        let _ = writeln!(text, "     Proxy snippet: install.sh --print-proxy {}", disc.proxy.as_str());
     }
+    print_text(&text)?;
 
     Ok(InitSummary {
         config_path: output.to_path_buf(),

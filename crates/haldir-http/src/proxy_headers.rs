@@ -2,11 +2,17 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::http::header::{ACCEPT_ENCODING, COOKIE, FORWARDED, HOST};
+use axum::http::uri::Authority;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 
+use haldir_core::HaldirConfig;
+use tracing::warn;
+
 use crate::http_guards::strip_hop_by_hop_headers;
+use crate::persist::now_unix_ms;
 
 const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
@@ -15,9 +21,35 @@ const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto
 /// Each one costs a full check. A chain of proxies that all add their own URI stays far below.
 const MAX_OTHER_CHECK_URIS: usize = 8;
 
+/// Marks a request that came to Haldir itself over HTTPS.
+#[derive(Clone, Copy)]
+pub(crate) struct ReceivedOverTls;
+
+/// The site that the visitor asked for.
+pub(crate) struct VisitedSite {
+    pub(crate) host: Option<HeaderValue>,
+    pub(crate) https: bool,
+    /// Whether the app gets `host` as `Host`, and not the address in `http.upstream_url`.
+    pub(crate) preserve_host: bool,
+}
+
+/// The host of a request: the one in its URI (HTTP/2, HTTP/3 and absolute URIs) before `Host`. `None`
+/// if it names none, or nothing that is one.
+pub(crate) fn visited_host(uri: &Uri, headers: &HeaderMap) -> Option<HeaderValue> {
+    let mut fields = headers.get_all(HOST).iter();
+    let host = match (uri.authority(), fields.next(), fields.next()) {
+        (Some(authority), ..) => HeaderValue::from_str(authority.as_str()).ok()?,
+        (None, Some(host), None) => host.clone(),
+        _ => return None,
+    };
+    let valid = Authority::try_from(host.as_bytes()).is_ok_and(|a| !a.host().is_empty() && !a.as_str().contains('@'));
+    valid.then_some(host)
+}
+
 /// Strips hop-by-hop and untrusted forwarding headers, negotiates `identity` for injectable
 /// HTML responses, joins `Cookie` fields, and writes authoritative `X-Forwarded-For` / `X-Real-IP`
-/// headers.
+/// headers. Unless a trusted proxy is in front, which knows better, it also writes `X-Forwarded-Host`
+/// and, for a visit over HTTPS, `X-Forwarded-Proto`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_upstream_headers(
     headers: &mut HeaderMap,
@@ -28,6 +60,7 @@ pub(crate) fn prepare_upstream_headers(
     inject_web_canaries: bool,
     inspect_response_dlp: bool,
     allowlisted: bool,
+    site: VisitedSite,
 ) {
     // DLP cannot read a compressed body, and what a path ends in says nothing about what answers it.
     let request_identity = !allowlisted
@@ -39,6 +72,15 @@ pub(crate) fn prepare_upstream_headers(
         headers.remove(FORWARDED);
         headers.remove(&X_FORWARDED_HOST);
         headers.remove(&X_FORWARDED_PROTO);
+        if let Some(host) = &site.host {
+            headers.insert(X_FORWARDED_HOST, host.clone());
+        }
+        if site.https {
+            headers.insert(X_FORWARDED_PROTO, HeaderValue::from_static("https"));
+        }
+    }
+    if site.preserve_host && let Some(host) = site.host {
+        headers.insert(HOST, host);
     }
     if let Some(cookie) = joined_cookies(headers) {
         headers.insert(COOKIE, cookie);
@@ -99,6 +141,36 @@ pub(crate) fn has_proxied_check_marker(suffix_uri: Option<&str>, headers: &Heade
         || headers.contains_key("x-forwarded-uri")
         || headers.contains_key("x-forwarded-host")
         || headers.contains_key("x-forwarded-method")
+}
+
+/// Says once a minute that a proxy is missing from `trusted_proxies`. Haldir must ignore its headers,
+/// so all its visitors are one address and what they ask for is not seen.
+pub(crate) fn warn_untrusted_proxy(peer: IpAddr) {
+    static LAST_MINUTE: AtomicU64 = AtomicU64::new(0);
+    if is_new_minute(&LAST_MINUTE) {
+        warn!(
+            peer = %peer.to_canonical(),
+            "a check came from a proxy that is not in trusted_proxies: its headers are ignored, no visitor URI is checked and all its visitors share one address. Add the address to trusted_proxies"
+        );
+    }
+}
+
+/// Says once a minute that a ban hits a trusted proxy. The address stands for many visitors, for example
+/// that of a Kubernetes node which rewrites the source of what it passes on. Loopback is no such case.
+pub(crate) fn warn_banned_proxy(banned: Option<IpAddr>, policy: &HaldirConfig) {
+    static LAST_MINUTE: AtomicU64 = AtomicU64::new(0);
+    let Some(ip) = banned.filter(|ip| !ip.is_loopback() && policy.trusted_proxies.iter().any(|net| net.contains(ip))) else { return };
+    if is_new_minute(&LAST_MINUTE) {
+        warn!(
+            client = %ip,
+            "a ban was set for an address of trusted_proxies, which stands for many visitors: it can hit them all. The proxy in front does not see or does not pass on the address of the visitor"
+        );
+    }
+}
+
+fn is_new_minute(last: &AtomicU64) -> bool {
+    let minute = now_unix_ms() / 60_000;
+    last.swap(minute, Ordering::Relaxed) != minute
 }
 
 /// Selects the authoritative request URI for `/_haldir/check`:

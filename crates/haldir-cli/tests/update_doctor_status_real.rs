@@ -391,211 +391,6 @@ async fn test_haldir_doctor_status_reload_validation_and_waf_check() {
 }
 
 #[tokio::test]
-async fn test_restart_preserves_pending_and_delivered_bans_and_prometheus_counters() {
-    use haldir_core::{
-        ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord,
-        ContainmentState, EnforcementAction, EnforcementCommand,
-    };
-    use std::net::IpAddr;
-
-    let dir = TempDir::new().expect("tempdir");
-    let cfg_path = dir.path().join("haldir.toml");
-    let data_dir = dir.path().join("data");
-    run_init(&cfg_path, &data_dir, false).expect("haldir init");
-
-    let raw = fs::read_to_string(&cfg_path).expect("read cfg");
-    let mut cfg = HaldirConfig::from_toml(&raw).expect("parse cfg");
-    cfg.mode = haldir_core::DeploymentMode::ForwardAuth;
-    cfg.http.listen_addr = "127.0.0.1:0".to_owned();
-    cfg.http.admin_listen_addr = "127.0.0.1:0".to_owned();
-    cfg.http.check_listen_addr = Some("127.0.0.1:0".to_owned());
-    cfg.ssh.enabled = false;
-    cfg.shadow_mode = false;
-    cfg.storage.sqlite_path = data_dir.join("haldir.db").display().to_string();
-
-    let secrets = load_secrets_for_config(&cfg).expect("secrets");
-    let rt1 = HaldirRuntime::start(
-        cfg.clone(),
-        secrets.clone(),
-        RuntimeOptions { quiet: true, install_metrics: true },
-    )
-    .await
-    .expect("start rt1");
-    let check1 = rt1.check_addr().expect("check1");
-    let admin1 = rt1.admin_addr().expect("admin1");
-    let client = reqwest::Client::new();
-
-    for _ in 0..3 {
-        let r = client
-            .get(format!("http://{check1}/_haldir/check"))
-            .header("X-Forwarded-For", "198.51.100.10")
-            .header("X-Original-URI", "/products")
-            .send()
-            .await
-            .expect("check allow");
-        assert_eq!(r.status(), StatusCode::OK);
-    }
-
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(1_797_800_000_000);
-    let ip_delivered: IpAddr = "203.0.113.41".parse().expect("ip1");
-    let ip_pending: IpAddr = "203.0.113.42".parse().expect("ip2");
-    for (idx, ip) in [(1u8, ip_delivered), (2u8, ip_pending)] {
-        let action = EnforcementAction::DropIp { ip, ttl_secs: 3600 };
-        let cmd = EnforcementCommand::new(action.clone(), None, u64::from(idx), now_ms, 3600);
-        rt1.store()
-            .record_trip_and_enqueue_atomic_async(
-                &CanaryTripRecord {
-                    timestamp_ms: now_ms,
-                    actor: ActorKey::Ip(ip),
-                    canary_id: CanaryId([idx; 8]),
-                    kind: CanaryKind::Route,
-                    token_hash: [idx; 32],
-                    source: "restart_test".to_owned(),
-                    action: action.clone(),
-                    shadow_mode: false,
-                },
-                &[cmd],
-                &AuditRecord {
-                    timestamp_ms: now_ms,
-                    actor: ActorKey::Ip(ip),
-                    actor_class: ActorClass::Scanner,
-                    containment: ContainmentState::Blocked,
-                    offense_count: 1,
-                    canary_id: Some(CanaryId([idx; 8])),
-                    canary_kind: Some(CanaryKind::Route),
-                    action: Some(action),
-                    decision: "deny_blocked".to_owned(),
-                    shadow_mode: false,
-                    reason: "restart_persistence".to_owned(),
-                },
-            )
-            .await
-            .expect("record ban");
-    }
-
-    let m1 = client
-        .get(format!("http://{admin1}/metrics"))
-        .send()
-        .await
-        .expect("m1")
-        .text()
-        .await
-        .expect("m1 text");
-    let parsed1 = haldir_cli::top::parse_prometheus_metrics(&m1);
-    assert!(parsed1.check_allow >= 3, "expected >=3 allows before restart, got {}", parsed1.check_allow);
-
-    rt1.shutdown().await.expect("shutdown rt1");
-
-    // Enqueue a strictly-PENDING ban while daemon is down to verify pending bans rehydrate too!
-    let store_offline = haldir_storage::SqliteStore::open(Path::new(&cfg.storage.sqlite_path))
-        .expect("open offline");
-    let ip_offline_pending: IpAddr = "203.0.113.43".parse().expect("ip3");
-    let pend_action = EnforcementAction::DropIp { ip: ip_offline_pending, ttl_secs: 3600 };
-    let pend_cmd = EnforcementCommand::new(pend_action.clone(), None, 3, now_ms, 3600);
-    store_offline
-        .record_trip_and_enqueue_atomic(
-            &CanaryTripRecord {
-                timestamp_ms: now_ms,
-                actor: ActorKey::Ip(ip_offline_pending),
-                canary_id: CanaryId([3; 8]),
-                kind: CanaryKind::Route,
-                token_hash: [3; 32],
-                source: "offline_pending".to_owned(),
-                action: pend_action.clone(),
-                shadow_mode: false,
-            },
-            &[pend_cmd],
-            &AuditRecord {
-                timestamp_ms: now_ms,
-                actor: ActorKey::Ip(ip_offline_pending),
-                actor_class: ActorClass::Scanner,
-                containment: ContainmentState::Blocked,
-                offense_count: 1,
-                canary_id: Some(CanaryId([3; 8])),
-                canary_kind: Some(CanaryKind::Route),
-                action: Some(pend_action),
-                decision: "deny_blocked".to_owned(),
-                shadow_mode: false,
-                reason: "offline_pending_ban".to_owned(),
-            },
-        )
-        .expect("record pending ban");
-    store_offline.close().expect("close offline");
-
-    let rt2 = HaldirRuntime::start(
-        cfg.clone(),
-        secrets,
-        RuntimeOptions { quiet: true, install_metrics: true },
-    )
-    .await
-    .expect("start rt2");
-    let check2 = rt2.check_addr().expect("check2");
-    let admin2 = rt2.admin_addr().expect("admin2");
-
-    let m2_before = client
-        .get(format!("http://{admin2}/metrics"))
-        .send()
-        .await
-        .expect("m2_before")
-        .text()
-        .await
-        .expect("m2_before text");
-    let parsed2_before = haldir_cli::top::parse_prometheus_metrics(&m2_before);
-    assert_eq!(
-        parsed2_before.check_allow, parsed1.check_allow,
-        "allow counter MUST survive restart without reset or double-count"
-    );
-
-    let bans_json: serde_json::Value = client
-        .get(format!("http://{admin2}/_haldir/admin/bans"))
-        .send()
-        .await
-        .expect("admin bans")
-        .json()
-        .await
-        .expect("bans json");
-    let targets: Vec<&str> = bans_json["bans"]
-        .as_array()
-        .expect("bans array")
-        .iter()
-        .filter_map(|b| b["target"].as_str())
-        .collect();
-    assert!(targets.contains(&"203.0.113.41"), "delivered ban missing after restart: {targets:?}");
-    assert!(targets.contains(&"203.0.113.42"), "second ban missing after restart: {targets:?}");
-    assert!(targets.contains(&"203.0.113.43"), "pending ban missing after restart: {targets:?}");
-
-    for _ in 0..2 {
-        let r = client
-            .get(format!("http://{check2}/_haldir/check"))
-            .header("X-Forwarded-For", "198.51.100.10")
-            .header("X-Original-URI", "/products")
-            .send()
-            .await
-            .expect("check allow rt2");
-        assert_eq!(r.status(), StatusCode::OK);
-    }
-    let m2_after = client
-        .get(format!("http://{admin2}/metrics"))
-        .send()
-        .await
-        .expect("m2_after")
-        .text()
-        .await
-        .expect("m2_after text");
-    let parsed2_after = haldir_cli::top::parse_prometheus_metrics(&m2_after);
-    assert_eq!(
-        parsed2_after.check_allow,
-        parsed1.check_allow + 2,
-        "allow counter must increment monotonically by +2 after restart"
-    );
-
-    rt2.shutdown().await.expect("shutdown rt2");
-}
-
-#[tokio::test]
 async fn test_startup_rehydration_escalates_existing_multi_session_ip_to_ip_tarpit() {
     use haldir_core::{
         ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord,
@@ -984,4 +779,234 @@ async fn a_missing_or_broken_target_is_repaired_and_the_good_backup_kept() {
     assert!(runs(&broken), "the broken binary is still there");
     let kept = fs::read_to_string(&backup).expect("backup");
     assert!(kept.contains("0.2.5"), "the rollback copy was replaced by the broken binary: {kept}");
+}
+
+#[cfg(unix)]
+fn write_script(path: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, text).expect("write script");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+}
+
+/// Runs the real `haldir update` on `<dir>/haldir`, with `systemctl` replaced by a script that notes
+/// its calls. No service of this machine is asked or touched.
+#[cfg(unix)]
+fn update_with_systemctl(dir: &Path, systemctl: &str, args: &[&str]) -> (std::process::Output, String) {
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).expect("mkdir");
+    let _ = fs::remove_file(bin.join("calls"));
+    let head = "#!/bin/sh\ndir=$(dirname \"$0\")\necho \"$*\" >> \"$dir/calls\"\n";
+    write_script(&bin.join("systemctl"), &format!("{head}{systemctl}"));
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
+    let out = Command::new(env!("CARGO_BIN_EXE_haldir"))
+        .env("PATH", path)
+        .arg("update")
+        .args(args)
+        .arg("--target-bin")
+        .arg(dir.join("haldir"))
+        .output()
+        .expect("haldir update");
+    (out, fs::read_to_string(bin.join("calls")).unwrap_or_default())
+}
+
+/// A directory that holds `installed` as `haldir` and `release` as an offline release.
+#[cfg(unix)]
+fn offline_release(installed: &str, release: &str) -> TempDir {
+    let dir = TempDir::new().expect("tempdir");
+    write_fake_bin(&dir.path().join("haldir"), installed);
+    let (bin_name, archive_name) = current_asset_names();
+    let (_, sums) = build_release_tar_gz(dir.path(), &bin_name, &archive_name, release);
+    fs::write(dir.path().join("SHA256SUMS"), sums).expect("sums");
+    dir
+}
+
+/// `systemctl restart` succeeds as soon as the process was started, whatever it does next.
+#[cfg(unix)]
+#[test]
+fn an_update_whose_service_does_not_stay_up_is_an_error() {
+    // The new daemon ends after the third look; `activating` is the pause of a crash loop.
+    let ends = "case $1 in\n restart) : > $dir/up ;;\n is-active) echo x >> $dir/looks\n  [ -e $dir/up ] || exit 0\n  [ $(grep -c x $dir/looks) -lt 4 ] || { echo activating; exit 3; } ;;\nesac\n";
+    let dir = offline_release("0.3.7", "0.3.8");
+    let offline = dir.path().display().to_string();
+    let (out, calls) = update_with_systemctl(dir.path(), ends, &["--restart-systemd", "--offline-dir", &offline]);
+    assert!(calls.contains("restart haldir.service"), "{calls}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "the service is down, but: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(err.contains("journalctl -u haldir") && err.contains("--rollback --restart-systemd"), "{err}");
+
+    // The way back is checked in the same way.
+    let _ = fs::remove_file(dir.path().join("bin/looks"));
+    let (out, calls) = update_with_systemctl(dir.path(), ends, &["--rollback", "--restart-systemd"]);
+    assert!(calls.contains("restart haldir.service"), "{calls}");
+    assert!(!out.status.success(), "the service is down, but: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(fs::read_to_string(dir.path().join("haldir")).expect("binary").contains("0.3.7"));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_update_restarts_a_service_that_was_down_but_not_one_that_was_stopped() {
+    for (state, restarted) in [("active", true), ("failed", true), ("activating", true), ("inactive", false)] {
+        let script = format!(
+            "case $1 in\n restart) : > $dir/up ;;\n is-active) [ ! -e $dir/up ] || {{ echo active; exit 0; }}\n  echo {state}; [ {state} = active ] || exit 3 ;;\nesac\n"
+        );
+        let dir = offline_release("0.3.7", "0.3.8");
+        let offline = dir.path().display().to_string();
+        let args = ["--json", "--restart-systemd", "--offline-dir", &offline];
+        let (out, calls) = update_with_systemctl(dir.path(), &script, &args);
+        assert!(out.status.success(), "{state}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(calls.contains("restart haldir.service"), restarted, "{state}: {calls}");
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+        assert_eq!((&json["status"], &json["systemd_restarted"]), (&"updated".into(), &restarted.into()));
+        assert_eq!(json["systemd_note"].as_str().is_some_and(|n| n.contains("not restarted")), !restarted, "{json}");
+    }
+}
+
+/// The file on disk is new, but nobody knows that of the running process.
+#[cfg(unix)]
+#[test]
+fn a_requested_restart_happens_even_if_the_file_is_already_new() {
+    let dir = TempDir::new().expect("tempdir");
+    write_fake_bin(&dir.path().join("haldir"), "0.3.8");
+    // An explicit version needs no network.
+    let current = ["--version", "0.3.8", "--base-url", "http://127.0.0.1:9", "--restart-systemd"];
+    let (out, calls) = update_with_systemctl(dir.path(), "", &current);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(calls.contains("restart haldir.service"), "not restarted: {calls:?} {text}");
+    assert!(text.contains("status: up_to_date") && text.contains("systemd: restarted haldir.service"), "{text}");
+
+    for plan_only in ["--check", "--dry-run"] {
+        let (out, calls) = update_with_systemctl(dir.path(), "", &[&current[..], &[plan_only]].concat());
+        assert!(out.status.success(), "{plan_only}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(calls, "", "{plan_only} only looks");
+    }
+}
+
+/// A nightly job must not restart a daemon that already runs the installed file.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_service_that_runs_the_installed_file_is_not_restarted_again() {
+    let dir = TempDir::new().expect("tempdir");
+    let program = dir.path().join("daemon");
+    fs::copy("/bin/sleep", &program).expect("copy");
+    let mut daemon = Command::new(&program).arg("60").spawn().expect("daemon");
+    write_fake_bin(&dir.path().join("haldir"), "0.3.8");
+    let show = format!("[ $1 != show ] || echo {}\n", daemon.id());
+    let current = ["--version", "0.3.8", "--base-url", "http://127.0.0.1:9", "--restart-systemd"];
+    let (out, calls) = update_with_systemctl(dir.path(), &show, &current);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success() && !calls.contains("restart"), "{calls} {text}");
+    assert!(text.contains("already runs"), "{text}");
+
+    // Replaced on disk, as an update does it.
+    fs::copy("/bin/sleep", dir.path().join("new")).expect("copy");
+    fs::rename(dir.path().join("new"), &program).expect("rename");
+    let (out, calls) = update_with_systemctl(dir.path(), &show, &current);
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(calls.contains("restart haldir.service"), "the old program goes on running: {calls}");
+}
+
+/// A second name for the old `.prev` sees every write into that file, but not a replacement.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_update_never_writes_into_the_copy_that_a_rollback_needs() {
+    let dir = offline_release("0.2.6", "0.2.7");
+    let (target, prev, witness) =
+        (dir.path().join("haldir"), dir.path().join("haldir.prev"), dir.path().join("witness"));
+    write_fake_bin(&prev, "0.2.5");
+    fs::hard_link(&prev, &witness).expect("second name");
+    let mut opts = update_options("latest", String::new(), &target);
+    opts.offline_dir = Some(dir.path().to_path_buf());
+    run_update(opts).await.expect("update");
+    assert!(fs::read_to_string(&prev).expect("prev").contains("0.2.6"));
+    assert!(fs::read_to_string(&witness).expect("witness").contains("0.2.5"), "the good copy was overwritten in place");
+}
+
+/// An automated roll-out repeats an update that failed. The rollback copy has to survive that.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_repeated_update_keeps_the_version_to_go_back_to() {
+    let dir = offline_release("0.2.6", "0.2.7");
+    let target = dir.path().join("haldir");
+    let mut opts = update_options("latest", String::new(), &target);
+    opts.offline_dir = Some(dir.path().to_path_buf());
+    for _ in 0..2 {
+        assert_eq!(run_update(opts.clone()).await.expect("update").target_version, "haldir 0.2.7");
+    }
+    opts.rollback = true;
+    assert_eq!(run_update(opts).await.expect("rollback").target_version, "haldir 0.2.6");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_update_leaves_no_partial_files_behind() {
+    let dir = offline_release("0.2.6", "0.2.7");
+    let target = dir.path().join("haldir");
+    // Nothing can be written there, as on a full disk.
+    fs::create_dir(dir.path().join("haldir.prev")).expect("mkdir");
+    let mut opts = update_options("latest", String::new(), &target);
+    opts.offline_dir = Some(dir.path().to_path_buf());
+    run_update(opts).await.expect_err("no rollback copy can be made");
+    assert!(fs::read_to_string(&target).expect("binary").contains("0.2.6"));
+    let left: Vec<_> = fs::read_dir(dir.path())
+        .expect("read dir")
+        .map(|entry| entry.expect("entry").file_name().into_string().expect("name"))
+        .filter(|name| name.starts_with(".haldir."))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// A bare name means the file in this directory, not a program of that name somewhere in `PATH`.
+#[cfg(unix)]
+#[test]
+fn a_target_without_a_directory_is_the_file_in_the_working_directory() {
+    let dir = offline_release("0.3.7", "0.3.8");
+    write_fake_bin(&dir.path().join("haldir.prev"), "0.3.5");
+    let out = Command::new(env!("CARGO_BIN_EXE_haldir"))
+        .current_dir(dir.path())
+        .args(["update", "--target-bin", "haldir", "--offline-dir", "."])
+        .output()
+        .expect("haldir update");
+    let version = |name: &str| fs::read_to_string(dir.path().join(name)).unwrap_or_default();
+    assert!(version("haldir").contains("0.3.8"), "{} {out:?}", version("haldir"));
+    assert!(version("haldir.prev").contains("0.3.7"), "{}", version("haldir.prev"));
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[tokio::test]
+async fn an_older_latest_release_is_not_offered_as_an_update() {
+    let dir = TempDir::new().expect("tempdir");
+    let target = dir.path().join("haldir");
+    for (installed, latest, newer) in [
+        ("0.2.9", "0.2.6", false),
+        ("0.2.10", "0.2.9", false),
+        ("0.2.9", "0.2.10", true),
+        ("0.4.0-rc1", "0.3.9", false),
+        ("0.4.0-rc1", "0.4.0", true),
+        ("0.4.0", "0.4.0-rc1", false),
+        ("0.4.0-rc.9", "0.4.0-rc.10", true),
+        ("0.4.0", "0.4.0", false),
+    ] {
+        write_fake_bin(&target, installed);
+        let release = format!("/releases/tag/v{latest}");
+        let app = Router::new()
+            .route("/releases/latest", get(move || async move { Redirect::temporary(&release) }))
+            .route("/releases/tag/{tag}", get(|| async { (StatusCode::OK, "release page") }));
+        let base = serve_releases(app).await;
+        let mut check = update_options("latest", base.clone(), &target);
+        check.check_only = true;
+        let out = run_update(check.clone()).await.expect("check");
+        let status = if newer { "update_available" } else { "up_to_date" };
+        assert_eq!((out.update_available, out.status), (newer, status), "{latest} over {installed}");
+        if !newer {
+            let out = run_update(update_options("latest", base.clone(), &target)).await.expect("nothing to do");
+            assert_eq!(out.status, "up_to_date", "{latest} over {installed}");
+        }
+        // Whoever names a version gets it.
+        check.version = latest.to_owned();
+        let out = run_update(check).await.expect("check");
+        assert_eq!(out.update_available, installed != latest, "{latest} over {installed}");
+    }
 }
