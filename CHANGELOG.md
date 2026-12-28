@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.9] - 2026-12-28
+
 Corrects defects that attacks and tests on real machines found in 0.3.8. **One address could stop the daemon:** with its 64 allowed connections it made Haldir exceed the memory limit of its own unit. Update as soon as you can.
 
 ### Upgrade notes

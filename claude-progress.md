@@ -2,7 +2,7 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
-## Corrections After `v0.3.8` (unreleased)
+## Corrections After `v0.3.8` (`v0.3.9`)
 
 - **Method**: test on real machines, find the cause, write a failing test, correct, test again. Two rounds by review agents for every crate, then a siege of a daemon with the memory limit of the installer. All user-visible changes are in `CHANGELOG.md` (Unreleased).
 - **What `v0.3.8` does not survive**: one address with 64 downloads that nobody reads (killed for its memory); four addresses that hold all permits; the documented Kubernetes setup, which bans everybody at once; events in shadow mode that fill the disk.
@@ -49,14 +49,14 @@ Repository-local continuity log for autonomous agents and human operators. Updat
 - **Do not set the receive buffer of a connection that is in use.** Linux then drops what no longer has room, and it no longer lets the buffer grow. Over real lines this showed nothing, with a proxy on the same machine 19 of 20 uploads stood still for 0.2 s. Measure over the loopback as well as over a line.
 - **Upgrade and back** (`v0.3.8` -> new -> `v0.3.8` -> new, one database, schema 5 -> 6): bans stay, in SQLite and in `nftables`, and `unban` works with each.
 - **Heavy siege of the final code** (24 kinds of attack over TCP at once from 2,000 addresses, three HTTP/3 floods beside them, 12 customers on a line of 100 ms): no restart at 512 MB in 10 minutes (peak 326 of 537 MB, 622 of 818 pages), nor at 256 MB (154 of 268 MB) and 128 MB (81 of 134 MB) in 5 minutes each. `v0.3.8` restarts 21 times in 2 minutes at 512 MB and serves about 3 % of the pages. At 256 MB and less the service stays up, but most customers get nothing while such a siege lasts.
-- **Seen once and not again**: an event stream in Firefox over HTTP/2 was interrupted once in 13 runs of the browser test, on a busy host, and the browser opened it again. The cause is not known. And on a machine without any processor time to spare, `a_page_is_whole_while_strangers_take_all_connections` failed once: the visitor's connection made way before its other requests had been read, and they were refused with `REFUSED_STREAM`, after which browsers send them again.
+- **Seen once and not again**: an event stream in Firefox over HTTP/2 was interrupted once in 13 runs of the browser test, on a busy host, and the browser opened it again. The cause is not known. And on a machine without any processor time to spare, `a_page_is_whole_while_strangers_take_all_connections` failed once: the visitor's connection made way before its other requests had been read, and they were refused with `REFUSED_STREAM`, after which browsers send them again. `who_goes_from_page_to_page_loses_nothing_although_each_asks_for_news` lost 4 parts once on macOS while other programs used the machine: eight visitors behind one address, refused at once and not after a wait. On Linux it did not happen in 888 cases, 600 of them with 48 busy processes beside them. The cause is not known.
 - **Gates on the final code**: 1,449 tests on macOS, 1,513 on Linux; Kani 19 core proofs and those of `haldir-ebpf-common`; all TLA+ configurations; matrix `D01..D19` 32/32 on Proxmox KVM; Chromium and Firefox over HTTP/1.1, HTTP/2 and HTTP/3. Speed without an attack is not lower than that of `v0.3.8` (three runs in turns: about 50,000 requests per second on kept connections against 38,000 to 46,500, p99 2.3 against 2.7 ms; about 9,000 new TLS connections per second with both).
 - **Clock**: compared every second. A step back of more than five minutes no longer lengthens bans; a smaller one lengthens them by as much. If somebody wrongly sets it back that far for more than 10 s, bans may end early.
 - **cargo and several worktrees with one target directory**: `touch` the sources before building another state, and compare hashes. Otherwise the old binary is tested again.
 - **Say to whom a slot goes that is taken back.** The rule looked at who asked, and the slot went to whoever was next: other attackers. Eight addresses that gave up all the time left 39 to 46 of 100 visitors served, where all were before. It is now for the one who asked (`first_of_client` in `slots.rs`; `a_few_addresses_bring_the_app_no_more_than_the_permits_each_second`). A reviewer found it.
 - **A guess about a library is cheap to test.** One allocation for each datagram in `quinn` looked like the reason for the memory of uploads. A patched copy on a test VM saved 15 MB of 200, so nothing of that is in Haldir.
 
-## Released `v0.3.8` On Real Machines (unreleased corrections)
+## Released `v0.3.8` On Real Machines (corrections in `v0.3.9`)
 
 - **What was tested**: the published `v0.3.8` binaries on Proxmox KVM (Debian 13, Linux `6.12`), not a local build. All VMs were made for the test and removed.
 - **Upgrade `v0.3.7` -> `v0.3.8` -> back -> again** with the installer: bans kept, schema 4 -> 5. `v0.3.7` runs on schema 5.
