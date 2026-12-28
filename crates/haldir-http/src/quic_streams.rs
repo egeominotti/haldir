@@ -194,7 +194,12 @@ impl<B: Buf> quic::SendStream<B> for BidiStream<B> {
 
     fn poll_finish(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> { self.send.poll_finish(cx) }
 
-    fn reset(&mut self, reset_code: u64) { self.send.reset(reset_code); }
+    /// Nobody reads the rest either. A client that is still sending may hear only of that, and without this the reason was 0:
+    /// it did not know that it may send the request again.
+    fn reset(&mut self, reset_code: u64) {
+        self.send.reset(reset_code);
+        quic::RecvStream::stop_sending(&mut self.recv, reset_code);
+    }
 
     fn send_id(&self) -> StreamId { self.send.send_id() }
 }

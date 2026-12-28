@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Over HTTP/3, a client that was still sending a request that Haldir refused did not always hear that it may send it again.** The answer said so (`H3_REQUEST_REJECTED`), but the end of the upload had the code 0, which has no meaning in HTTP/3. Both say it now.
+- **One canary token in 51,000 stayed readable in the audit log**, because it looked like words with hyphens. Now it is about one in 400 million, and random tokens of other kinds are also recognised more often. About 10 more ordinary names in 100,000 are replaced by `[redacted]` in the log.
+
 ## [0.3.9] - 2026-12-28
 
 Corrects defects that attacks and tests on real machines found in 0.3.8. **One address could stop the daemon:** with its 64 allowed connections it made Haldir exceed the memory limit of its own unit. Update as soon as you can.

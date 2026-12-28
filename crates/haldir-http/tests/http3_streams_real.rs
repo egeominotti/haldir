@@ -585,7 +585,10 @@ async fn hogs(site: &Site, from: &str) -> tokio::task::JoinSet<()> {
 /// One upload whose app reads all of it at once.
 async fn one_upload(conn: quinn::Connection, size: usize) -> Result<(), String> {
     let (mut send, recv) = conn.open_bi().await.map_err(|err| err.to_string())?;
-    let sending = async {
+    // `quinn` does not wake a writer whose stream is stopped while the windows of the stream and of the connection are both
+    // full: such a photo stood still until the connection ended, although Haldir had refused it. Browsers have code of their own.
+    let stopped = send.stopped();
+    let writing = async {
         send.write_all(&head_of(20, "/upload")).await.map_err(|err| format!("head: {err}"))?;
         for part in 0..size.div_ceil(16 * KIB) {
             let part = (size - part * 16 * KIB).min(16 * KIB);
@@ -593,8 +596,16 @@ async fn one_upload(conn: quinn::Connection, size: usize) -> Result<(), String> 
         }
         send.finish().map_err(|err| format!("end: {err}"))
     };
+    let sending = async {
+        tokio::select! {
+            biased;
+            sent = writing => sent,
+            Ok(Some(code)) = stopped => Err(format!("part: sending stopped by peer: error {code}")),
+        }
+    };
     let (sent, got) = tokio::join!(sending, answer(recv));
-    sent?;
+    // `H3_NO_ERROR`: there is an answer already, and the rest is not wanted.
+    if let Err(err) = sent && !err.ends_with("error 256") { return Err(err); }
     if got.contains(&size.to_string()) { Ok(()) } else { Err(got) }
 }
 
@@ -778,6 +789,22 @@ async fn many_photos_at_once_all_arrive_on_a_full_site() {
     let done = timeout(Duration::from_secs(60), all.join_all()).await.expect("in time");
     println!("20 photos took {:.1?}, sent again {} times", began.elapsed(), done.iter().map(|(again, _)| again).sum::<usize>());
     assert!(done.iter().all(|(_, done)| done.is_ok()), "{done:?}");
+}
+
+/// The answer said that the request may be sent again, and the end of its upload said 0, which is no reason in HTTP/3. Who was
+/// still sending and heard only of that did not send it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_still_sends_a_request_that_is_refused_hears_that_it_may_be_sent_again() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let site = Site::start(Some(128));
+    let tab = tab(&site, "127.0.0.1", site.addr).await;
+    let (mut send, mut recv) = tab.conn.open_bi().await.expect("stream");
+    send.write_all(&HEAD).await.expect("begin");
+    let both = async { (send.stopped().await.expect("stopped"), recv.read_to_end(1).await) };
+    let (stopped, answer) = timeout(Duration::from_secs(60), both).await.expect("in time");
+    let again = quinn::VarInt::from_u32(0x10b);
+    assert_eq!(stopped, Some(again), "the end of what is sent");
+    assert!(matches!(answer, Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code))) if code == again), "{answer:?}");
 }
 
 /// Somebody asks for slow pages, and gives each up after five milliseconds. The app works on all that it hears of.

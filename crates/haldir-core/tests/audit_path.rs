@@ -14,6 +14,7 @@ fn ordinary_and_probe_paths_stay_readable() {
         "/caff%C3%A8-in-grani", "/getElementById", "*",
         "/wiki/How-To-Bake-20-Cakes-In-An-Old-Oven", "/Products/Summer_Sale_2026_Red_Shoes",
         "/p/samsung-galaxy-s24-ultra-256gb-5g", "/p/iPhone15-Pro-Max-256GB-Blue",
+        "/wiki/460th_Fighter-Interceptor_Squadron", "/wiki/List_of_Bengali_films_of_the_1930s",
     ] {
         assert_eq!(audit_safe_path(path), path);
     }
@@ -40,6 +41,8 @@ fn query_tokens_and_personal_data_are_removed() {
         ("/o/3f2b8c1e-7d4a-4b1c-9e2f-5a6b7c8d9e0f", "/o/[redacted]"),
         ("/t/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln", "/t/[redacted]"),
         ("/invite/aB3xK9mQ", "/invite/[redacted]"),
+        // A canary token that looked like words with hyphens. One in 51,000 did.
+        ("/x/AcfmeOAeolO-Wyb_Bel7-2_UT-nwphiUUg/y", "/x/[redacted]/y"),
         ("/x/AKIAIOSFODNN7EXAMPLE", "/x/[redacted]"),
         ("/a\r\n{\"forged\":1}\u{1b}[31m\u{202e}b", "/a__{\"forged\":1}_[31m_b"),
     ] {

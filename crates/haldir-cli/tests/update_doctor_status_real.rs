@@ -887,7 +887,8 @@ fn a_requested_restart_happens_even_if_the_file_is_already_new() {
 #[test]
 fn a_service_that_runs_the_installed_file_is_not_restarted_again() {
     let dir = TempDir::new().expect("tempdir");
-    let program = dir.path().join("daemon");
+    // Where one program has all of coreutils in it, as on Ubuntu 26.04, it does nothing under another name.
+    let program = dir.path().join("sleep");
     fs::copy("/bin/sleep", &program).expect("copy");
     // Another test that starts a program at this moment has the file open for writing until its own `exec`.
     let mut daemon = (0..100).find_map(|_| match Command::new(&program).arg("60").spawn() {

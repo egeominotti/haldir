@@ -2,6 +2,16 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Corrections After `v0.3.9` (unreleased)
+
+GitHub's runners moved to Ubuntu 26.04 (Linux 7.0), which no test VM had. CI failed there on three tests after the release:
+
+- `a_service_that_runs_the_installed_file_is_not_restarted_again`: a test defect. `sleep` is part of one program with all of coreutils there, which does nothing under another name.
+- `an_upload_gets_a_window_that_fits_a_long_line`: a test defect. `net.ipv4.tcp_rcvbuf_low_rtt` (1 ms by default) keeps the receive buffer small where an answer takes less than that, as over the loopback. With `netem` and 40 ms, or with the setting at 0, the only upload gets its large window.
+- `many_photos_at_once_all_arrive_on_a_full_site`: the client in the test. `quinn` does not wake a writer whose stream is stopped while the windows of the stream and of the connection are both full (`write_source` looks at the limit of the connection first). The photos that Haldir had refused stood still until the connection ended. With the client listening for the stop itself, 48 of 48 runs were right, also with one processor. It had also hidden a small defect of Haldir: the stop of a refused request had the code 0.
+
+`cargo` 1.101 puts programs elsewhere, so `sentinel_sidecar_e2e` asks it for the path. A random case of `haldir_canary_tokens_never_survive` found a token that stayed readable in the audit log; see `looks_like_base64url`.
+
 ## Corrections After `v0.3.8` (`v0.3.9`)
 
 - **Method**: test on real machines, find the cause, write a failing test, correct, test again. Two rounds by review agents for every crate, then a siege of a daemon with the memory limit of the installer. All user-visible changes are in `CHANGELOG.md` (Unreleased).

@@ -239,8 +239,8 @@ mod upload_tests {
     use tokio::net::TcpListener;
 
     /// Reads 32 MiB of an upload that takes `start` for its first part, stops, and tells how much is waiting then:
-    /// so much can be on its way over a long line.
-    async fn under_way(fast: &FastUploads, start: Duration) -> usize {
+    /// so much can be on its way over a long line. And whether Haldir has set a size.
+    async fn under_way(fast: &FastUploads, start: Duration) -> (usize, bool) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let mut visitor = TcpStream::connect(listener.local_addr().expect("addr")).await.expect("connect");
         let (mut socket, _) = listener.accept().await.expect("accept");
@@ -257,20 +257,23 @@ mod upload_tests {
             read += bytes;
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
-        socket.peek(&mut buf).await.expect("peek")
+        (socket.peek(&mut buf).await.expect("peek"), upload.size_is_set)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_upload_gets_a_window_that_fits_a_long_line() {
         const LONG: Duration = Duration::from_millis(40);
         let fast = FastUploads::new();
-        let alone = under_way(&fast, LONG).await;
+        let (alone, limited) = under_way(&fast, LONG).await;
+        // Linux 7.0 has this setting, 6.12 does not: it makes the buffer larger only slowly where an answer takes less than a
+        // millisecond, as here. With a real delay of 40 ms this upload had more than 1 MiB there too.
+        let by_linux = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_rcvbuf_low_rtt").is_ok_and(|least| least.trim() != "0");
         let _whole_lines = Arc::clone(&fast.whole_line).try_acquire_many_owned(6).expect("nobody else");
-        let (one_of_many, near) = (under_way(&fast, LONG).await, under_way(&fast, Duration::ZERO).await);
+        let ((one_of_many, _), (near, _)) = (under_way(&fast, LONG).await, under_way(&fast, Duration::ZERO).await);
         let _large = Arc::clone(&fast.large).try_acquire_many_owned(16).expect("all are given back");
         let _near = Arc::clone(&fast.near).try_acquire_many_owned(8).expect("all are given back");
-        let too_many = [under_way(&fast, LONG).await, under_way(&fast, Duration::ZERO).await];
-        assert!(alone > 1024 * 1024, "{alone} bytes for the only upload");
+        let too_many = [under_way(&fast, LONG).await.0, under_way(&fast, Duration::ZERO).await.0];
+        assert!(!limited && (alone > 1024 * 1024 || by_linux), "{alone} bytes for the only upload, limited by Haldir: {limited}");
         assert!((150 * 1024..=2 * RECEIVE_FAST).contains(&one_of_many), "{one_of_many} bytes for one of many uploads");
         assert!(near <= 2 * RECEIVE_FAST, "{near} bytes on a short line");
         assert!(too_many.iter().all(|bytes| *bytes <= 2 * RECEIVE), "{too_many:?} bytes for one of too many uploads");

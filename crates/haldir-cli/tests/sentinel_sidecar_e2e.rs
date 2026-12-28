@@ -84,18 +84,16 @@ fn sentinel_bin_path() -> &'static Path {
             if !cfg!(debug_assertions) {
                 cmd.arg("--release");
             }
-            let status = cmd.status().expect("spawn cargo build haldir-sentinel");
-            assert!(status.success(), "cargo build -p haldir-sentinel failed: {status}");
-
-            for cand in &candidates {
-                if cand.is_file() {
-                    return cand.clone();
-                }
-            }
-            panic!(
-                "haldir-sentinel binary not found after build; checked: {:?}",
-                candidates
-            );
+            // Where cargo puts it depends on its version, so it is asked.
+            cmd.arg("--message-format=json-render-diagnostics").stderr(Stdio::inherit());
+            let built = cmd.output().expect("spawn cargo build haldir-sentinel");
+            assert!(built.status.success(), "cargo build -p haldir-sentinel failed: {}", built.status);
+            String::from_utf8_lossy(&built.stdout)
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter_map(|message| message["executable"].as_str().map(PathBuf::from))
+                .find(|path| path.file_name().is_some_and(|name| name == bin_name.as_str()))
+                .expect("cargo names the haldir-sentinel binary")
         })
         .as_path()
 }

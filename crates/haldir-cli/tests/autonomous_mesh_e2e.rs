@@ -2,6 +2,7 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use haldir_cli::report::{ReportOptions, fleet::run_fleet_report};
@@ -33,9 +34,15 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Below the ports that systems give to connections that go out: one of those took the port before the daemon had it.
+/// Processes that run at the same time begin at different places.
 fn free_loopback_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-    listener.local_addr().expect("addr").port()
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    (0..10_000)
+        .map(|_| std::process::id().wrapping_mul(97).wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % 10_000)
+        .filter_map(|n| u16::try_from(20_000 + n).ok())
+        .find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .expect("a free port")
 }
 
 async fn wait_until<F, Fut>(timeout: Duration, mut pred: F) -> bool

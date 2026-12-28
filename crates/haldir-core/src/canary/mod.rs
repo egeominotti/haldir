@@ -12,6 +12,7 @@ mod scan_match;
 pub mod stealth;
 mod types;
 
+pub(crate) use crypto::STATELESS_TOKEN_B64_LEN;
 pub use stealth::{
     POLYMORPHIC_BAIT_BUCKET_SECS, STEALTH_BAIT_PREFIXES, derive_polymorphic_canary_id,
     derive_ssh_default_credentials, derive_stealth_bait_prefix, format_stealth_bait_path,
@@ -28,7 +29,7 @@ pub use types::{
 use crypto::{
     AWS_AKIA_DOMAIN, AWS_AKIA_SUFFIX_LEN, AWS_AKIA_TOTAL_LEN, AWS_SECRET_DOMAIN,
     AWS_SECRET_RAW_LEN, BASE32_ALPHABET, STATELESS_DECODE_BUF_LEN, STATELESS_ID_OFFSET,
-    STATELESS_MAC_OFFSET, STATELESS_RAW_LEN, STATELESS_TOKEN_B64_LEN, compute_domain_hmac,
+    STATELESS_MAC_OFFSET, STATELESS_RAW_LEN, compute_domain_hmac,
     compute_stateless_mac, hash_token, mint_stateless_bytes_with_keyring,
 };
 

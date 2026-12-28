@@ -1,6 +1,7 @@
 //! Request paths as an audit log may show them: enough to judge an event, no secrets.
 
 use super::{MAX_DECODE_PASSES, MAX_PATH_BYTES, percent_decode_once};
+use crate::canary::STATELESS_TOKEN_B64_LEN;
 
 /// Longest path [`audit_safe_path`] returns, in bytes.
 pub const MAX_AUDIT_PATH_BYTES: usize = 256;
@@ -120,6 +121,8 @@ fn looks_like_token(word: &[u8]) -> bool {
 
 /// Random base64url mixes upper case, lower case and digits in most neighbouring pairs, also when
 /// `-` and `_` cut it into short words. The capital that starts a word (`Red-Shoes`) is not a mix.
+/// Five in a million random texts of 34 characters have fewer of these pairs than asked for here. What is exactly as long as
+/// a canary token needs only two: of 1.2 billion tokens three stay readable, and 10 more names in 100,000 are hidden.
 fn looks_like_base64url(run: &[u8]) -> bool {
     let class = |b: u8| match b {
         b'0'..=b'9' => 1u8,
@@ -135,5 +138,5 @@ fn looks_like_base64url(run: &[u8]) -> bool {
         }
         (before, last) = (last, current);
     }
-    run.len() >= 20 && mixed.saturating_mul(5) >= run.len()
+    run.len() >= 20 && mixed.saturating_mul(6) >= run.len() || run.len() == STATELESS_TOKEN_B64_LEN && mixed >= 2
 }
