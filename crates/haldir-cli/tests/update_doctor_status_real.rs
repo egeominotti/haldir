@@ -889,7 +889,11 @@ fn a_service_that_runs_the_installed_file_is_not_restarted_again() {
     let dir = TempDir::new().expect("tempdir");
     let program = dir.path().join("daemon");
     fs::copy("/bin/sleep", &program).expect("copy");
-    let mut daemon = Command::new(&program).arg("60").spawn().expect("daemon");
+    // Another test that starts a program at this moment has the file open for writing until its own `exec`.
+    let mut daemon = (0..100).find_map(|_| match Command::new(&program).arg("60").spawn() {
+        Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => { std::thread::sleep(std::time::Duration::from_millis(20)); None }
+        started => Some(started.expect("daemon")),
+    }).expect("daemon");
     write_fake_bin(&dir.path().join("haldir"), "0.3.8");
     let show = format!("[ $1 != show ] || echo {}\n", daemon.id());
     let current = ["--version", "0.3.8", "--base-url", "http://127.0.0.1:9", "--restart-systemd"];
