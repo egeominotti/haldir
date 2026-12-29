@@ -20,6 +20,7 @@ mod sqli_dialect;
 mod sqli_grammar;
 mod sqli_lexer;
 mod sqli_probes;
+mod sqli_shape;
 mod sqli_stacked;
 mod sqli_tokens;
 mod sqli_words;
@@ -37,9 +38,7 @@ use serde::{Deserialize, Serialize};
 use crate::canonical::normalize_path_cow;
 use crate::policy::WafConfig;
 
-pub use anomaly::{
-    AdaptiveRateGuard, MAX_RATE_TRACKED_IPS, detect_protocol_anomaly,
-};
+pub use anomaly::{AdaptiveRateGuard, MAX_RATE_TRACKED_IPS, detect_protocol_anomaly};
 pub use json_body::opens_json;
 pub use login_guard::{
     LoginAttemptGuard, LoginPathClass, MAX_LOGIN_TRACKED_IPS, classify_login_submission,

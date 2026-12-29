@@ -1,6 +1,7 @@
 use super::sqli_dialect::{Conditional, Dialect, Disputed, in_each_dialect};
 use super::sqli_grammar::match_sqli_tokens;
 use super::sqli_probes::{caret_joins_a_value, ends_in_comment, is_asking_call, is_field_name};
+use super::sqli_shape::{cut_off_expression, may_start_number};
 use super::sqli_tokens::{SqlTok, TokTag, TokenRing, number_tag};
 use super::sqli_words::{counts_rows, is_method, qualifier};
 use super::xss_shell_lexer::eq_ci;
@@ -9,12 +10,14 @@ use super::xss_shell_lexer::eq_ci;
 pub(super) fn detect_syntactic_sqli(input: &[u8]) -> Option<&'static str> {
     if input.len() < 4 { return None; }
     if ends_in_comment(input) { return Some("sqli:cut_off_query"); }
+    let (has_single, has_double) = (input.contains(&b'\''), input.contains(&b'"'));
     in_each_dialect(|dialect, met| {
         let scan = |initial_quote| scan_context(input, dialect, met, initial_quote);
         scan(None)
-            .or_else(|| input.contains(&b'\'').then(|| scan(Some(b'\''))).flatten())
-            .or_else(|| input.contains(&b'"').then(|| scan(Some(b'"'))).flatten())
+            .or_else(|| has_single.then(|| scan(Some(b'\''))).flatten())
+            .or_else(|| has_double.then(|| scan(Some(b'"'))).flatten())
     })
+    .or_else(|| (has_single || has_double || may_start_number(input)).then(|| cut_off_expression(input)).flatten())
 }
 
 fn scan_context(input: &[u8], dialect: Dialect, met: &Disputed, initial_quote: Option<u8>) -> Option<&'static str> {
@@ -240,7 +243,7 @@ fn leaves_open(ring: &TokenRing, input: &[u8], string: &[u8], quote: u8) -> bool
 }
 
 /// Where the string goes on behind its closing quote.
-fn closing_quote(input: &[u8], mut i: usize, quote: u8) -> Option<usize> {
+pub(super) fn closing_quote(input: &[u8], mut i: usize, quote: u8) -> Option<usize> {
     while let Some(&c) = input.get(i) {
         if quote == b'"' && c == b'\\' && input.get(i + 1).is_some() { i += 2; continue; }
         if c == quote {
@@ -275,7 +278,7 @@ pub(super) fn find_block_comment_end(input: &[u8], i: usize) -> usize {
     body.windows(2).position(|w| w == b"*/").map_or(input.len(), |p| i + p + 2)
 }
 
-fn skip_to_eol(input: &[u8], mut i: usize) -> usize {
+pub(super) fn skip_to_eol(input: &[u8], mut i: usize) -> usize {
     while let Some(&c) = input.get(i) { i += 1; if c == b'\n' { break; } }
     i
 }

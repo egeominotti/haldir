@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **WAF, Log4Shell in a body:** `${jndi:ldap://…}` was looked for only by the exploit traps, which read the address and the headers. The template detector finds it in bodies and parameters as well, also with nested lookups such as `${${env:X:-j}ndi:…}`.
 - **WAF, XML:** XInclude is found under any prefix, and documents in EBCDIC are read, which libxml2 accepts as well.
 - **WAF, NoSQL:** `$mod`, `$size`, `$jsonSchema`, `$bitsAllClear` and similar operators of MongoDB count as well.
+- **WAF, SQL injection that logs in without a password:** every spelling of a true condition had to be known, and `' or 1==1 -- `, `x' or 1 is not null-- -`, `' or id -- ` or `0 or id in (1,2,3)` passed. Now the shape counts: the input leaves a quote or stands behind a number, a logical operator and any expression follow, and the rest of the query is cut off (also behind `;`, `limit`, `order by` or `group by`). We made 2.25 million variants that work in a real SQLite, PostgreSQL or MariaDB: 0.3.15 let 56 % through, now it is under 4 %. Most of what still passes looks like text; the documentation of the WAF names it. A parameterised query is the only full protection.
 
 ## [0.3.15] - 2026-12-29
 

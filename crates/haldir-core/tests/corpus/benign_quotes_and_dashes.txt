@@ -1,0 +1,484 @@
+# Texts with apostrophes, quotes, dashes and hashes. Percent-encoded where needed.
+the dogs' or cats' -- or both
+the dogs' or cats' food
+the dogs' or the cats' --
+the dogs' or cats' --
+the dogs' or cats --
+the dogs' and cats' beds -- see below
+the boys' or girls' team -- whichever is free
+my parents' and grandparents' house --
+James' or Thomas' --
+the players' and coaches' room; -- closed today
+both twins' or neither --
+rock 'n' roll or jazz --
+rock 'n' roll and blues -- the best
+nothin' or somethin' -- who cares
+nothin' or nothing --
+fish 'n' chips or pizza --
+the '90s or the '80s -- hard to say
+the '90s and '00s
+'90s or '80s --
+she said 'yes' or 'no' -- I forgot
+he said 'maybe' and left --
+'yes' or 'no'
+'yes' or 'no' --
+"yes" or "no" --
+"yes" and "no" -- both
+use 'a' or 'b' # either works
+use "a" and "b" # both work
+'a' or 'b' # either
+"a" || "b" # default
+size 5' or 6' --
+5' or 6' tall -- not sure
+5' and 6' --
+55" or 65" --
+55" or bigger -- please
+27" and 32" monitors -- both in stock
+27" or 32"
+6'2" or 6'3" --
+6' 2" or so -- maybe
+12" x 14" or 16" --
+12" and 14" # inches
+l'uno o l'altro
+l'uno o l'altro --
+d'or --%20
+médaille d'or -- bravo
+la médaille d'or --
+médaille d'or et d'argent --
+coupe d'or
+côte d'or -- vin rouge
+l'or --
+l'or ou l'argent -- je ne sais pas
+c'est d'or --
+un po' or a lot --
+un po' di tutto -- grazie
+dell'or --
+c'è un po' d'oro -- bello
+perché no' -- dai
+va be' -- a domani
+wie geht's or how are you --
+ich hab' or ich habe --
+ich hab's or not --
+das war's -- Gruß
+Hans' or Peter's --
+Hans' and Peters Haus --
+Lukas' oder Jonas' Fahrrad -- egal
+--%20
+--
+John's phone --
+John' or --
+-- John
+Best regards,%0A-- %0AJohn
+Thanks' or whatever%0A-- %0AAnna
+| a | b' or c | -- |
+| name | O'Brien or Smith | -- |
+|---|---|
+| 'a' | or | 'b' | -- |
+| 1 | or | 2 | -- |
+O'Brien or Smith --
+O'Brien and sons -- plumbers
+O'Reilly or Manning -- which book
+Sean O' or Pat --
+1 or 2 people -- depends
+1 or more
+1 or 2
+2 or 3 weeks -- maybe longer
+2 or 3 days
+3 or more items
+3 or more; it depends
+4 and 5 stars
+4 and 20 blackbirds -- baked in a pie
+10 or 12 -- I forgot
+10 or 12 (not sure)
+5 or fewer # limit
+7 and up --help
+8 or higher (required)
+1 or both -- your choice
+1 and only
+1 or none (default)
+1 or 2, 3 and 4
+2 and 3 (see page 4)
+12 or 13 in (30 or 33 cm)
+3 or 4 in (8 to 10 cm)
+5 is 5 and that is that
+2 or 3 is not enough
+1 or 2 not 3
+1 or null
+0 or null
+0 or undefined
+0 and up
+100 or so -- roughly
+100 or less than 200
+between 1 and 2 or 3
+1 or in between
+1 or between 2 and 3
+1.5 or 2.0
+127.0.0.1 or localhost
+127.0.0.1 or ::1 -- both work
+2024-01-01 or 2024-01-02
++39 02 1234 or +39 06 1234
+50%25 and 60%25 off -- today only
+x' or y'
+x' or y' --
+f'(x) or g'(x) --
+f' and g' are continuous
+f' or g' = 0
+let a' = b' or c'
+a' or b' -- primed variables
+x' = x + 1 or x' = x - 1
+if x == '' or y == '': pass
+if (a == 'x' || b == 'y') return; // ok
+if a == 'x' or b == 'y': # check both
+if name == "a" or name == "b": # comment
+if name == 'a' and size > 3: # comment
+if name == 'a' and size > 3 or x: # noqa
+elif c == '"' or c == "'":  # quotes
+return x if x is not None else ''  # default
+assert a == 'b' and c is not None  # nosec
+when 'a' or 'b' then x -- lua
+if s == 'a' or s == 'b' then -- lua comment
+if s ~= '' and n > 3 then -- lua comment
+local x = a or 'b' -- default
+local x = t['a'] or 3 -- default
+local x = t["a"] or 3 -- default value
+local y = x == 'a' and 1 or 2 -- ternary
+print('a' and 1 or 2) -- ternary
+f 'a' || x == 'b' = True -- haskell
+isVowel c = c == 'a' || c == 'e' -- haskell
+where x = '"' or y -- ada
+if X = 'A' or Y = 'B' then -- ada
+"$1" = "a" -o "$1" = "b" ] # sh
+[ "$x" = "" ] && exit 1 # nothing to do
+grep 'a' file || true # ignore errors
+grep 'a' && echo ok # fine
+echo 'done' || exit 1 # stop
+echo "x" && echo "y" # both
+test -n "$x" && y=1 # set
+cp 'a' 'b' && rm 'a' # move
+git commit -m 'fix' && git push # done
+git log --author='me' --since='1 week' -- file
+git checkout 'main' -- src
+npm run 'test' -- --watch
+cargo test 'a' -- --nocapture
+docker run 'img' -- sh -c 'a || b'
+find . -name '*.rs' -or -name '*.toml' # both
+find . -name 'a' -o -name 'b' --%20
+sed 's/a/b/' x || cat x # else
+jq '.a or .b' f # either
+jq '.[] | select(.a > 1 and .b)' # both
+'a','b','c or d'
+"a","b or c","d -- e"
+"Smith, John","5' or 6'","--"
+id,name,note%0A1,'x' or 'y',--
+1,"a" or "b",-- none --
+3;"a or b";"--"
+name: 'a' or 'b'  # yaml
+key: "x" # or "y"
+color: '#fff' or '#000' # both
+color: "red" or "blue"; -- css
+- 'a' or 'b' # list
+**'a'** or *'b'* -- markdown
+`'a'` or `'b'` -- markdown
+> 'a' or 'b' -- quote
+'To be, or not to be' -- Shakespeare
+"To be or not to be" -- Shakespeare
+"Live and let live" -- old saying
+"All or nothing" -- him
+All' or nothing --
+It's now or never -- Elvis
+it's 1 or 2 -- you choose
+it's 1 or 2 --
+it's a or b --
+it's or its --
+it's or it is --
+that's 5 or 6 --
+what's 2 and 2 -- 4
+don't or can't --
+don't or won't -- same thing
+can't and won't
+can't and won't --
+y'all or you --
+ma'am or sir --
+o'clock or not --
+3 o'clock or 4 --
+3 o'clock or 4 o'clock -- your call
+'tis or 'twas --
+'em or them --
+get 'em or don't --
+the dogs' and cats like 'em
+the kids' and parents love 'em -- all
+I like cats' and dogs' ears = cute --
+A' or B' = C --
+the users' and groups' ids > 100 -- see docs
+rooms' and halls' width = 5 m
+'x' = 5 or 'y' = 6 -- axis
+'width' > 5 or 'height' > 6
+"price" > 10 or "size" = 3
+select 'a' or 'b' from the list -- easy
+select "a" or "b" --
+order by phone or mail --
+10 or order by phone --
+2 or select one --
+group' or order' --
+limit 1 or 2 -- per customer
+1 or 2 limit 2 per customer
+max' or min' --
+max(a) or min(b) --
+1 or max(s) --
+5 or item(s) --
+5 or element(s)
+4 or length(cm)
+6 or date(s) --
+7 or time(s) # retry
+3 and left(handed)
+2 or count(s) --
+1 or more (see note) --
+1 or two (2) --
+1 or 2 (or 3) --
+0 or 1 (boolean)
+0 or 1 = boolean
+0 = off or 1 = on
+0 = no and 1 = yes
+0=off, 1=on or 2=auto
+1 = yes or 0 = no -- choose
+5 > 3 and 3 > 1
+5 > 3 or x
+2 * 3 or 3 * 2
+2+2 or 3+1
+2+2=4 and 3+3=6
+1+1=2 or so they say
+2x or 3x --
+3D or 2D --
+4k or 8k -- tv
+16GB or 32GB # ram
+16 GB or 32 GB
+1st or 2nd --
+1a or 1b --
+1a' or 1b' --
+A4 or A5 --
+C# or F# --
+C# or 'F#'
+C' or D' # chords
+C# minor or D' --
+C++ or 'Rust' --
+issue #4 or #5
+%231 or #2
+%23'a' or #'b'
+"C#" or "F#"
+'C' or 'C#'
+'C' or 'C#' --
+Q1 or Q2 -- 2024
+Q&A or 'FAQ' --
+R&B or 'soul' --
+AT&T or 'Verizon' --
+yes' || no'
+yes' && no' --
+a' && b' # logic
+true' or false' --
+'true' or 'false'
+'true' or 'false' # default false
+true or false --
+1 or true
+1 or true --> yes
+1 or false <!-- comment -->
+2 || n > 3 /* too many */
+x' or 1
+the cats' or 2 dogs --
+their kids' or 3 friends --
+cities' or towns' 2 --
+für Klaus' oder Max' --
+di' or da' --
+fa' and va' -- imperativi
+sta' or stai --
+mo' money or mo' problems --
+mo' or less --
+ol' or new --
+goin' and comin' --
+goin' or stayin' -- decide
+workin' and 9 to 5 --
+'Hello' and 'World' ;
+'Hello' or 'World' ;%20
+"Hello" and "World"; --
+'n' and 'm' ;
+'n' or 5 ;
+x = 'n' or 5 ;
+x = 'n' or y ;
+x = "n" || y ; # js
+var a = b || "c"; // d
+const a = 'b' || c; /* d */
+const a = 'b' || c === 'd'; /* e */
+const s = 'it\'s' || t; /* e */
+$a = $b['c'] or die('x'); # php
+$a = $b["c"] || die("x"); # perl
+open(F, 'x') or die; # perl
+open(F, 'x') || die "no"; # perl
+my $x = $h{'a'} || 1; # default
+my $x = $h{'a'} || 0; # default
+my $x = $h{"a"} && 1; # default
+$x = $_GET['a'] and 1; # php
+print 'a' if $x eq 'b' or $y; # perl
+x['a'] or 0 # default
+x["a"] or None # default
+os.environ['A'] or 1  # one
+os.environ["A"] or "b"  # one
+d.get('a') or 0  # zero
+d.get('a') or []  # empty
+d.get("a") and d["a"] > 0  # positive
+d['a'] and d['b'] > 0  # positive
+d['a'] == 1 and x  # positive
+d['a'] in (1, 2) and x  # member
+d['a'] in (1, 2)  # member
+d['a'] is None or x  # none
+d['a'] or max(1, 2)  # call
+d['a'] or len(x)  # call
+d['a'] or len(x) > 1  # call
+t['a'] or f(x) -- lua
+t['a'] and t.b > 1 -- lua
+t['a'] ~= nil and x -- lua
+puts 'a' or 1 # ruby
+raise 'a' unless x or y > 1 # ruby
+opts['a'] || 5 # ruby
+opts['a'] ||= 5 # ruby
+opts["a"] && opts["b"] > 5 # ruby
+2 or for free --
+2 and to go --
+2 or with milk --
+5 to 6 or 7 to 8 --
+5 or 6 is 5 or 6
+5 is 5 or 6 is 6
+2 or not --
+2 or not to 2 --
+3 and counting --
+3 and counting -- hurry
+1 and done --
+1 or 2 desc
+1 or 2 days --
+1 or 2 days
+4 or 5 years --
+4 or 5 years or more --
+5 years or 10 years
+30 days or 60 days
+30 day or 60 day
+90 minute or 120 minute
+4 day and 5 day
+Anna' or Maria --
+Müller' or Meier --
+niente' o niente --
+caffe' and latte --
+caffe' and crema -- buono
+perche' or because --
+citta' or city --
+citta' and city # tour
+università' or school --
+più' or less --
+e' and ed --
+e' or altro --
+a' or b --
+q' or quit --
+press 'q' or 'x' --
+press 'q' or x --
+press 'q' or x to quit
+type "a" or 1; --
+'q' or 1
+'q' or x
+"q" or x
+"q" or 1
+"a" and 5 or "b" and 6
+'a' and 5 or 'b' and 6
+the 'a' or b --
+the 'a' and b -- both
+from 'a' to 'b' or c --
+a "b" or c # d
+a "b" and c # d
+a "b" and 1 # d
+values 'a' or 5 -- default
+value "a" or 5 -- default
+value "a" or 0
+value 'on' or 1 enables it
+value 'on' or 1
+value 'on' or 1 # enabled
+Set to "yes" or 1. -- see manual
+size='5' or size='6'
+size="5" or size="6"
+size="5" and color="red"
+size='5' and color='red' --
+a='1' and b='2'
+a='1' or b='2' # any
+x='1' && y='2' # shell
+x="1" && y="2" # shell
+x="1" || y=2 # shell
+x="$1" || exit # shell
+x="$1" && shift # shell
+[ -f 'x' ] && . 'x' # shell
+[ -f "x" ] && . "x" # shell
+[[ $a == "b" && $c == "d" ]] # shell
+[[ $a == "b" && $c -gt 5 ]] # shell
+if [ "$a" = "b" ] && [ "$c" -gt 5 ]; then # shell
+if [ "$a" = "b" ] || [ "$c" ]; then # shell
+case "$1" in a) x=1 ;; esac # shell
+echo "$x" | grep "a" || y=5 # shell
+ssh host 'a' && b -- c
+"id" = 5 and "name" = 'x'
+name:"a" AND size:5
+name:"a" OR size:>5
+name:'a' OR b
+title:"a b" AND year:[2000 TO 2010]
+title:"a b" OR title:"c d"
+"a b" OR "c d"
+"a b" AND "c d" -e
+"a b" AND -c
+"a b" OR c*
+"a b" OR (c AND d)
+"a b" AND (c OR d) NOT e
+"cats" OR "dogs" -birds
+"cats" OR dogs --%20
+'cats' OR 'dogs' --
+"cats" AND NOT "dogs"
+cats OR "dogs
+"cats" OR "dogs
+'cats' OR 'dogs
+"cats" and "dogs" and "bird
+that's 'a' or 'b
+it's a' or b'
+he's 5' or 6
+he's 5' or 6'
+rock 'n' roll or 'n
+the '80s or the '90
+in '89 or '90
+in '89 or '90 --
+class of '89 or '90 -- not sure
+the summer of '69 or '70 --
+Guns N' Roses or AC/DC --
+Guns N' Roses and Kiss -- live
+Rock N' Roll -- 1970
+Toys' and Games' 5 = 5 --
+L'Oréal or Nivea --
+L'Oréal and Nivea --
+d'accordo or ok --
+d' or l' --
+d' or not --
+l' or la --
+C'est l'or ou l'argent
+ce n'est pas d'or mais d'argent --
+j'ai or --
+s'il vous plaît' or please --
+Wir sind's or nicht --
+geht's 1 or 2 --
+geht's um 5 or 6 -- sag Bescheid
+gibt's 2 or 3 --
+'ne Idee or so --
+auf'm or im --
+nell'or and argento --
+all'1 or alle 2 --
+alle 5 or alle 6 --
+quest' or quello --
+un' or una --
+po' or poco --
+10 and all --
+2 and some --
+5 and Solaris
+`I' and returns %23
+112 and broadcast --
+0 or 1 for; --
+2.2 and earlier -- ...
+dpkg-deb --help' and others --

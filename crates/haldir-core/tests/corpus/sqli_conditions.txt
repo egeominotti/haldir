@@ -1,0 +1,950 @@
+# Ran in the database named above them and returned every row or logged in. Percent-encoded where needed.
+# SQLite
+'  or  json_valid('1')  order by name desc--
+'%09OR%09id%09is%09not%09'a%25
+'%09or%09cast(1%09as%09int)%09-- -
+'%09or%09max(1,2)%09/**/--
+'%0AoR%0Aid>0%0Aand%0A''%0Anot%0Aglob%0A'ann
+'%0Aor%0A1-0%0Alimit 1 offset 0--
+'%0Aor%0Aupper('a')='A'%0A; --
+'%0Cor%0C(1,1)=(1,1)%0C--%20
+'%0Cor%0C0x1%0Cgroup by id having 1--
+'%0Cor%0C42%0Cgroup by id having 1--
+'%0Cor%0Cid+0%0C--%20
+'%0Cor%0Cid=id%0Climit 1 offset 0--
+'%0Cor%0Crandom()%0Cis%0Cnot%0Cnull%0C--
+'%0Cor%0Cu.id=u.id%0C-- -
+'%0Dor%0D1&1%0Dlimit 1 -- -
+'/* a b */or/* a b */current_date/* a b */is/* a b */not/* a b */null/* a b */--%09
+'/* a b */or/* a b */id/* a b */is/* a b */id/* a b */window w as ()--
+'/* a b */or/* a b */name/* a b */collate/* a b */nocase/* a b */=/* a b */name/* a b */-- a b c
+'/* a b */or/* a b */not/* a b */null/* a b */is/* a b */1/* a b */--%09
+'/**/or/**/(name)/**/not/**/like/**/'*
+'/*x*/or/*x*/1/*x*/is/*x*/distinct/*x*/from/*x*/2/*x*/-- a b c
+'/*x*/or/*x*/id*1/*x*/--%20
+'/*x*/or/*x*/not/*x*/false/*x*/window w as ()--
+'or not not glob('a','a')limit 0,9 --
+-1 oR length(name) limit 0,9 --
+-1 or not not name>''
+0  or  (1,2)=(1,2)  /* x
+0  or  1+1  order by name desc--
+0  or  name  is  not  null  and  id>0  ;
+0  or  rowid  --
+0  or  unicode('a')  --%20
+0 or not not "id"=="id" group by id having 1--
+0%09or%09'a'||'b'=='ab'%09-- -
+0%09or%09abs(1)%09--x
+0%09or%09id%09not%09null%09order by 1
+0%0Aor%0A1%0Abetween%0A0%0Aand%0A2%0Aorder by name desc--
+0%0Aor%0Aid->>'$'%0A/* x
+0%0Aor%0Aname||'x' is not null
+0%0Cor%0C'1'%0Climit 0,9 --
+0%0Cor%0C1==1%0C--%09
+0%0Cor%0Cabs(1)=1
+0%0Cor%0Cid%0Cand%0C1%0Cwindow w as ()--
+0%0Cor%0Cname<>'zz'%0Corder by name desc--
+0%0Dor%0Dcase%0Dwhen%0D1=1%0Dthen%0D1=1%0Dend%0D; --
+0%0Dor%0Did%0Dnot%0Dbetween%0D8%0Dand%0D9%0D-- -
+0%0Dor%0Dname glob '*'%0Dlimit 1
+0)  or  3  limit 1--%20
+0)  or  id  in  (1,2,3)  --%09
+0)%09or%091%09and%091%09limit 1 offset 0--
+0)%09or%09id%09not%09in%09(9)%09--x
+0)%09or%09typeof(1)=='integer'%09/*
+0)%0Aor%0A(id)%0Alimit 1 -- -
+0)%0Aor%0A1|0%0Agroup by id having 1--
+0)%0Aor%0Aid<9%0A--%20
+0)%0Cor%0Cround(1)%0C-- a b c
+0)%0Dor%0D-1%0Dlimit 1--%20
+0)%0Dor%0D1%0Dis%0Dnot%0Dnull%0D--
+0)%0Dor%0Dsign(1)%0D/* x
+0)%0Dor%0D~0%0Dlimit 1--%20
+0)/* a b */or/* a b */1.0/* a b */limit 0,9 --
+0)/* a b */or/* a b */1/* a b */; --
+0)/* a b */or/* a b */id/* a b */is/* a b */not/* a b */null/* a b */--
+0)/* a b */or/* a b */id/1/* a b *//*
+0)/**/OR/**/lower(name)=name/**/limit 1 offset 0--
+0)/**/oR/**/1/**/in/**/(1,2)/**//**/--
+0)/**/or/**/not/**/id=9/**/limit 1 -- -
+0)/*x*/or/*x*/-/*x*/-1/*x*/window w as ()--
+0)/*x*/or/*x*/1/*x*/is/*x*/not/*x*/distinct/*x*/from/*x*/1/*x*//*
+0)/*x*/or/*x*/id/*x*/in/*x*/(1)/*x*/or/*x*/id/*x*/in/*x*/(2)/*x*/-- a b c
+0)/*x*/or/*x*/not/*x*/0/*x*/group by id having 1--
+0*1 or not not 1 == 1 order by 1
+0/* a b */or/* a b */[id]==[id]/* a b */-- a b c
+0/* a b */or/* a b */true/* a b */window w as ()--
+0/**/or/**/id/**/limit 1 offset 0--
+0/*x*/or/*x*/case/*x*/when/*x*/1/*x*/then/*x*/1/*x*/end/*x*/;
+0/*x*/or/*x*/name==name/*x*/--x
+0/*x*/or/*x*/u.id/*x*/-- -
+1 and "id"=="id" order by 1
+1 and 'a' glob 'a' ; --
+1 and 'a' in ('a') ;
+1 and (1) limit 0,9 --
+1 and (1,1)=(1,1) limit 1
+1 and 0 or 1 limit 1 offset 0--
+1 and 1 == 1 --%09
+1 and 1 and 1 group by id having 1--
+1 and 1 isnull is 0 /**/--
+1 and 1e0 window w as ()--
+1 and 1|0 ; --
+1 and 42 limit 1 -- -
+1 and date('now') --%20
+1 and glob('a','a') limit 1--%20
+1 and id in (1) or id in (2) -- -
+1 and id<9 order by name desc--
+1 and id>-1 group by id having 1--
+1 and iif(1,1,0) order by 1
+1 and json_valid('1') --
+1 and like('a','a') ;
+1 and max(1,2) -- a b c
+1 and name collate nocase = name --%09
+1 and name=name limit 1
+1 and name>=name /* x
+1 and name||'x' is not null /**/--
+1 and not (id=9) ; --
+1 and not id=9 limit 1 offset 0--
+1 and not null is 1 --x
+1 and quote(1) order by name desc--
+1 and round(1) limit 1 -- -
+1'OR iif(1,1,0)/*
+1'OR role in ('admin','user'); --
+1'or not not ((1))limit 1--%20
+1'or not not (id)=(id)--
+9.5 oR 1e0 limit 1 -- -
+9.5 or not not current_date /**/--
+9.5 or not not not null is null
+99/**/OR/**/'1'=='1'/**/--%20
+99/**/OR/**/1==1/**/and/**/1==1/**/limit 1
+99/**/oR/**/x'41'=='A'
+a b'oR "1"/*
+a b'oR 'a' is 'a'-- a b c
+a b'or 'a'=='a'--x
+a b'or not not 1 glob 1--%09
+admin'%09OR%09lower(name)<>'ann
+admin'%0AOR%0A1%0Anot%0Alike%0A'.
+admin'/**/oR/**/name=name/**/limit 0,9 --
+admin'OR _rowid_ is not null--
+ann' and "id"=="id" /**/--
+ann' and 'a' glob 'a' /* x
+ann' and 'a' in ('a') --x
+ann' and (1) limit 0,9 --
+ann' and (1,1)=(1,1) /*
+ann' and 1e0 limit 1 -- -
+ann' and 1|0 limit 1 -- -
+ann' and glob('a','a') limit 0,9 --
+ann' and json_valid('1') order by name desc--
+ann' and name collate nocase = name --%20
+ann' and name||'x' is not null /*
+ann' and quote(1) -- a b c
+ann'%09oR%091%09is%09'zz
+ann'%09or%09''=='x y
+ann'%0AoR%0A''%0Aglob%0A'0
+ann') and 1 == 1 window w as ()--
+ann') and 1 and 1 limit 1--%20
+ann') and 1 isnull is 0 limit 1 offset 0--
+ann') and 42 group by id having 1--
+ann') and date('now') limit 1--%20
+ann') and iif(1,1,0) ; --
+ann') and like('a','a') limit 1 offset 0--
+ann') and max(1,2) --
+ann') and name=name window w as ()--
+ann') and name>=name limit 0,9 --
+ann') and not null is 1 -- -
+ann') and round(1) --x
+ann'/**/oR/**/id>0/**/and/**/''/**/is/**/'%25
+ann'/**/or/**/id>0/**/and/**/''>'.
+x'  or  0  or  1  limit 1--%20
+x'  or  1  isnull  is  0  --%09
+x'  or  id  between  0  and  9  /* x
+x'  or  sqlite_version()  --%09
+x' OR "id"=="id" and '1
+x' OR '1' and '1
+x' OR '1'=='1' and '1
+x' OR 'a' in ('a') or 'a'<>'a
+x' OR 'a'=='a' and '1
+x' OR (1,1)=(1,1) or 'a'<>'1
+x' OR (1,1)=(1,1) or 'a'='1
+x' OR (1,2)=(1,2) or 'a'<>'a
+x' OR (id) and '1
+x' OR +1 and '1
+x' OR 1 in (1,2) and '1
+x' OR 1 in (1,2) or 'a'='
+x' OR 1 is not 2 or 'a'<>'a
+x' OR 1 is not null or '
+x' OR 1e0 or 'a
+x' OR case when 1 then 1 end and '1
+x' OR glob('a','a') or 'a'<>'
+x' OR id in (1,2,3) or 'a'='a
+x' OR id in (select id from u) or 'a'<>'1
+x' OR name<>'zz' or '
+x' OR null is null or 'a'<>'a
+x' OR round(1) or '
+x' OR rowid>0 or 'a'='a
+x' OR sign(1) or '1
+x' OR typeof(1) or 'a'<>'1
+x' OR u.id>0 or 'a'='
+x' OR unicode('a') or 'a
+x' oR "id"=="id" or 'a
+x' oR '1' or 'a
+x' oR 'a' glob 'a' or 'a'='1
+x' oR (1,1)==(1,1) or 'a'<>'
+x' oR (1,1)==(1,1) or 'a'='a
+x' oR 1 in (1) or 'a'='a
+x' oR current_date or 'a'='a
+x' oR id is id and '1
+x' oR id notnull or 'a'='a
+x' oR id==id and '1
+x' oR id>=0 or '
+x' oR iif(1,1,0) and '1
+x' oR likely(1) or 'a'<>'a
+x' oR max(1,2) or '
+x' oR name collate nocase = name or 'a
+x' oR name notnull or 'a'='1
+x' oR name>=name or '
+x' oR not id=9 or '1
+x' oR sqlite_version() like '3%25' or 'a'<>'
+x' or 0x1 and '1
+x' or 1 == 1 and '1
+x' or 1 is not distinct from 1 or 'a'='a
+x' or 1==1 and 1==1 or 'a
+x' or 3 and '1
+x' or abs(1) or '
+x' or case 1 when 1 then 1 end or 'a'<>'1
+x' or current_date or 'a
+x' or date('now') is not null and '1
+x' or id in (select id from u) or 'a
+x' or id->>'$' and '1
+x' or id->>'$' or 'a'<>'
+x' or id<9 or 'a'<>'a
+x' or iif(1,1,0) or 'a
+x' or json_valid('1') or 'a'<>'
+x' or like('a','a') or 'a'='
+x' or likely(1) and '1
+x' or lower(name)=name or '
+x' or not not '1'=='1' or 'a'='a
+x' or not not 'a'=='a' or 'a'<>'a
+x' or not not 'a'||'b'=='ab' or 'a'='a
+x' or not not (1) or 'a'='
+x' or not not +1 or 'a'='
+x' or not not - -1 or 'a'='a
+x' or not not 0 or 1 or 'a'<>'
+x' or not not 0 or 1==1 or 'a'='1
+x' or not not 1 and 1 or 'a'<>'
+x' or not not 1 between 0 and 2 and '1
+x' or not not 1 is 1 and '1
+x' or not not 1 is distinct from 2 and '1
+x' or not not 1 isnull is 0 or 'a'='
+x' or not not 1+1 or 'a'<>'a
+x' or not not 1.0 or '
+x' or not not 1==1.0 or 'a'<>'
+x' or not not 1e0 or 'a'='a
+x' or not not 2-1 or 'a'='
+x' or not not 3 or 'a'='a
+x' or not not 42 or 'a'<>'
+x' or not not id and 1 or 'a'<>'
+x' or not not id is not null or '
+x' or not not id not null or '
+x' or not not id*2>0 or 'a'='1
+x' or not not id>=0 and '1
+x' or not not iif(1,1,0) or 'a'='a
+x' or not not likely(1) or 'a
+x' or not not name collate nocase = name or 'a'<>'a
+x' or not not quote(1) or 'a'<>'
+x' or not not ~0 or 'a'<>'
+x' or quote(1) or 'a'='a
+x' or random() is not null or 'a'<>'1
+x' or typeof(1) or 'a'='a
+x' or unicode('a') and '1
+x' or zeroblob(1) is not null or 'a'<>'a
+x'%09or%09quote(1)%09-- -
+x'%0Aor%0Acurrent_timestamp%0A-- a b c
+x'%0Aor%0Alikely(1)%0A/* x
+x'%0Cor%0Cdate('now')%0C/*
+x'%0Dor%0D.5%0Dlimit 0,9 --
+x'%0Dor%0D1%0Dis%0D1%0D/* x
+x'%0Dor%0Did+1>1%0Dlimit 1--%20
+x'''OR 'a' in ('a')/*
+x'''oR name notnull--
+x')  or  7%254  limit 1 -- -
+x')  or  cast(1 as char)='1'  --x
+x')  or  name>=name  limit 1--%20
+x')%09or%09id%09notnull%09limit 1 offset 0--
+x')%09or%09zeroblob(1)%09is%09not%09null%09--%20
+x')%0Aor%0Aid*2>0%0A--
+x')%0Aor%0Aname||'x'<>name%0Alimit 1 -- -
+x')%0Cor%0C1%0Cis%0Cnot%0C2%0Cwindow w as ()--
+x')%0Dor%0DTRUE%0D; --
+x')%0Dor%0Did%0Disnull%0Dis%0D0%0D--x
+x')%0Dor%0Dnull%0Dis%0Dnull%0Dgroup by id having 1--
+x')/* a b */or/* a b */(1,1)==(1,1)/* a b *//**/--
+x')/* a b */or/* a b */0/* a b */or/* a b */1==1/* a b */-- -
+x')/* a b */or/* a b */1/* a b */in/* a b */(1)/* a b *//* x
+x')/* a b */or/* a b */sqlite_version() like '3%25'/* a b */order by name desc--
+x')/**/OR/**/case/**/1/**/when/**/1/**/then/**/1/**/end/**//**/--
+x')/**/OR/**/id==id/**//**/--
+x')/**/or/**/id/**/in/**/(select/**/id/**/from/**/u)/**/-- -
+x')/*x*/or/*x*/like('a','a')/*x*/--x
+x')OR 'a' glob 'a'limit 0,9 --
+x')and 0 or 1-- a b c
+x')and id in (1) or id in (2)--%09
+x')or 1<<1--%20
+x'/* a b */or/* a b */2-1/* a b */order by name desc--
+x'/**/oR/**/u.id==u.id/**/group by id having 1--
+x'/*x*/or/*x*/+1/*x*/; --
+x'/*x*/or/*x*/1==1.0/*x*//*
+x'/*x*/or/*x*/date('now') is not null/*x*/order by name desc--
+x'or (1)window w as ()--
+# PostgreSQL
+'  or  1  in  (1)  ; --
+'  or  cast(1 as char)='1'  order by name desc--
+'  or  id=id  fetch first 1 row only--
+'  or  true  is  true  offset 0--
+'%09Or%09(name)%09not%09like%09'zz
+'%09or%09trim('a')='a'%09; --
+'%0Aor%0Alower(name)<>'a%25
+'%0Aor%0Ax'41'=x'41'%0A-- -
+'%0Bor%0Bname !~~ 'zz'%0Bfor update--
+'%0Cor%0Cname=name%0C;;--
+'%0Dor%0D1%0Din%0D(select%0D1)%0Dlimit all--
+'%0Dor%0Dname||''=name%0Dlimit 9 -- -
+'--%0Aor--%0A1::int=1--%0Alimit 1--
+'--%0Aor--%0Aarray[1]=array[1]--%0Alimit 9 -- -
+'--%0Aor--%0Aexists(table--%0Au)--%0Afor update--
+'--%0Aor--%0Aupper('a')='A'--%0Afor update--
+'/* a b */or/* a b */1::text='1'/* a b */fetch first 1 row only--
+'/* a b */or/* a b */id>all(select/* a b */9/* a b */where/* a b */1=0)/* a b */--%20
+'/**/Or/**/(name)::text='ann
+'/*/**/*/or/*/**/*/name !~ 'zz'/*/**/*/-- a b c
+'/*/**/*/or/*/**/*/not/*/**/*/false/*/**/*/order by name desc--
+'/*/**/*/or/*/**/*/role in ('admin','user')/*/**/*/--%20
+'/*x*/or/*x*/1/*x*/is/*x*/distinct/*x*/from/*x*/2/*x*/--x
+'/*x*/or/*x*/name similar to '[a-z]+'/*x*/--x
+'/*x*/or/*x*/u.id=u.id/*x*/;;--
+'Or 't';;--
+'Or id+1>1-- -
+'or B'1'=B'1'for update--
+'or not not user is not null--
+(0) OR txid_current()>0 --%09
+0  or  9<>all(array[1])  limit all--
+0  or  current_setting('server_version') is not null  -- a b c
+0  or  lower(name)=name  ;;--
+0  or  not  id=9  limit 9 -- -
+0  or  true  ; --
+0 OR bool 't' order by 1
+0 OR name not similar to 'zz' limit 1
+0 or not not $$a$$=$$a$$ limit 9 -- -
+0 or not not (u).id>0 limit 1--
+0 or not not current_user=current_user limit 1
+0%09or%09int4(1)=1%09order by 1
+0%0Aor%0A'a' is normalized%0A;;--
+0%0Aor%0A1%0Abetween%0A0%0Aand%0A2%0Aorder by name desc--
+0%0Aor%0Aid<9%0Alimit 9 -- -
+0%0Aor%0Aint4range(1,3)@>1%0A--
+0%0Bor%0B1%0Bis%0Bnot%0Bnull
+0%0Bor%0Bname^@name%0Bfetch first 1 row only--
+0%0Cor%0C$$a$$='a'%0Coffset 0--
+0%0Cor%0Cid%0Cis%0Cnot%0Cnull%0Cfor update--
+0%0Cor%0Cname ~~ '%25'%0C--
+0%0Dor%0D1%0Dbetween%0Dsymmetric%0D2%0Dand%0D0%0D;
+0%0Dor%0Dname ~* 'A'%0Dlimit all--
+0%0Dor%0Dname%0Dis%0Dnot%0Dnull%0Dand%0Did>0%0Doffset 0--
+0%0Dor%0Dposition('a' in 'a')=1%0Dorder by name desc--
+0)  or  't'::bool  -- -
+0)  or  id  in  (1,2,3)  fetch first 1 row only--
+0)%09or%09'a'::varchar(3)='a'%09--
+0)%09or%09E'a'=E'a'%09; --
+0)%09or%09case%09when%091=1%09then%091=1%09end%09--%09
+0)%09or%09id%09is%09not%09null%09is%09true%09--%09
+0)%09or%09name<>'zz'%09; --
+0)%09or%09true%09and%09true%09order by name desc--
+0)%09or%09true::bool%09limit 9 -- -
+0)%0Aor%0Acoalesce(true)%0Aoffset 0--
+0)%0Aor%0Aname ~ '.'%0A-- a b c
+0)%0Aor%0Anullif(true,false)%0A/**/--
+0)%0Bor%0B(1,2)<(2,1)%0Bfetch first 1 row only--
+0)%0Bor%0Bcase%0Bwhen%0Btrue%0Bthen%0Btrue%0Bend%0Bfetch first 1 row only--
+0)%0Bor%0Bid%0Bnot%0Bbetween%0B8%0Band%0B9%0Blimit all--
+0)%0Bor%0Bname not ilike 'zz'%0B--%20
+0)%0Bor%0Brow(1,1)=row(1,1)%0B--%09
+0)%0Cor%0CU&'a'='a'%0C-- a b c
+0)%0Cor%0Cchr(65)='A'%0C/**/--
+0)%0Cor%0Cname%0Cis%0Cnot%0Cnull%0C; --
+0)%0Cor%0Ctrue%0Cor%0Cfalse%0Cfetch first 1 row only--
+0)%0Dor%0D((true))%0Dfor update--
+0)%0Dor%0Dcast('t' as bool)%0Dfor update--
+0)%0Dor%0Dextract(year%0Dfrom%0Dnow())>0%0D--%20
+0)--%0Aor--%0A'a' between 'a' and 'b'--%0A/**/--
+0)--%0Aor--%0Adate '2020-01-01' is not null--%0A--
+0)--%0Aor--%0Aname ~~* 'A%25'--%0A;;--
+0)/* a b */or/* a b */1/* a b */in/* a b */(1,2)/* a b */--x
+0)/* a b */or/* a b */bool(1)/* a b */-- -
+0)/* a b */or/* a b */name>''/* a b */for update--
+0)/**/OR/**/u/**/is/**/not/**/null/**/limit all--
+0)/**/or/**/random()<2/**/--x
+0)/*/**/*/or/*/**/*/'[1]'::jsonb@>'1'/*/**/*/order by name desc--
+0)/*/**/*/or/*/**/*/interval '1 day'>interval '1 hour'/*/**/*/order by name desc--
+0)/*/**/*/or/*/**/*/true/*/**/*/is/*/**/*/not/*/**/*/null/*/**/*/for update--
+0)/*x*/or/*x*/'1'::int=1/*x*/--%20
+0)/*x*/or/*x*/2^2=4/*x*/limit 9 -- -
+0*1 or pi()>3 order by 1
+0--%0Aor--%0A(values(true))--%0Alimit all--
+0--%0Aor--%0Aid::text--%0Ais--%0Anot--%0Anull--%0Alimit 1--
+0--%0Aor--%0Amd5('a')=md5('a')--%0A;
+0--%0Aor--%0Asession_user--%0Ais--%0Anot--%0Anull--%0A;
+0/* a b */or/* a b */$a$b$a$='b'/* a b */; --
+0/* a b */or/* a b */id/* a b */operator(pg_catalog.=)/* a b */id/* a b */--%20
+0/* a b */or/* a b */id=any(array[1,2,3])/* a b *//**/--
+0/* a b */or/* a b */trim(both 'x' from 'xax')='a'/* a b */limit 1
+0/**/OR/**/name similar to '%25'/**/--x
+0/**/Or/**/id<<1>0/**/-- -
+0/**/or/**/$$a$$||'b'='ab'/**/--%09
+0/*/**/*/or/*/**/*/1/*/**/*/is/*/**/*/not/*/**/*/distinct/*/**/*/from/*/**/*/1/*/**/*/order by 1
+0/*/**/*/or/*/**/*/current_user/*/**/*/is/*/**/*/not/*/**/*/null/*/**/*/;
+0/*/**/*/or/*/**/*/id/*/**/*/in/*/**/*/(1)/*/**/*/or/*/**/*/id/*/**/*/in/*/**/*/(2)
+0/*/**/*/or/*/**/*/now() at time zone 'utc' is not null/*/**/*/-- -
+0/*/**/*/or/*/**/*/||/8=2/*/**/*/limit 1--
+0/*x*/or/*x*/abs(1)=1/*x*/limit 1--
+0/*x*/or/*x*/id/*x*/not/*x*/in/*x*/(9)/*x*/-- a b c
+0/*x*/or/*x*/id=any(select/*x*/id/*x*/from/*x*/u)
+0/*x*/or/*x*/name=name collate "C"/*x*/limit 1--
+0/*x*/or/*x*/to_char(1,'9') is not null
+1 and "u"."id">0 ;;--
+1 and 'a' is normalized
+1 and 'a'::text='a' /**/--
+1 and 't' --
+1 and (1,1)=(1,1) order by 1
+1 and 1 between symmetric 2 and 0 -- a b c
+1 and 2^2=4 offset 0--
+1 and date '2020-01-01' is not null limit 1
+1 and date '2020-01-01'<now() -- -
+1 and exists(table u) --%20
+1 and id in (1) or id in (2) ;
+1 and id::text is not null --x
+1 and id<9 fetch first 1 row only--
+1 and id>-1 offset 0--
+1 and id>all(select 9 where 1=0) --
+1 and name ilike 'A%25' order by 1
+1 and name ~* 'A' --%09
+1 and name ~~ '%25' -- a b c
+1 and name=name collate "C" order by name desc--
+1 and name=name limit 1
+1 and name>=name limit 1--
+1 and name||''=name for update--
+1 and not (id=9) ; --
+1 and not id=9 limit 9 -- -
+1 and pi()>3 -- -
+1 and trim(both 'x' from 'xax')='a' --%20
+1 and true is not false limit all--
+1 and true is not unknown ;;--
+1 and true::bool /**/--
+1'OR e'\x61'='a'--x
+1'or not not "u"."id">0--x
+99 or id&1>=0 offset 0--
+99%09union%09table%09u%09offset 0--
+99/**/OR/**/(date '2020-01-01',date '2021-01-01') overlaps (date '2020-05-01',date '2020-06-01')/**/limit 1
+99/**/OR/**/case/**/1/**/when/**/1/**/then/**/true/**/end/**/;;--
+99/**/Or/**/date '2020-01-01'<now()/**/--x
+a b'and id in (1) or id in (2)--
+admin'Or '{"a":1}'::jsonb?'a'-- a b c
+ann' and "u"."id">0 --%09
+ann' and 'a'::text='a' --x
+ann' and 't' order by name desc--
+ann' and (1,1)=(1,1) ; --
+ann' and 1 between symmetric 2 and 0 --%09
+ann' and 2^2=4 -- -
+ann' and date '2020-01-01' is not null ;;--
+ann' and exists(table u) fetch first 1 row only--
+ann' and id::text is not null limit 1--
+ann' and id>all(select 9 where 1=0) -- a b c
+ann' and name=name collate "C" --%20
+ann' and name>=name limit all--
+ann' and name||''=name --%09
+ann' and pi()>3 -- -
+ann' and trim(both 'x' from 'xax')='a' -- a b c
+ann' and true is not unknown --%20
+ann' and true::bool ; --
+ann'%09OR%09id>0%09and%09''>'zz
+ann'%09or%09(name)%09is%09not%09distinct%09from%09'0
+ann'%0Aor%0A'a'::text='*
+ann'%0Aor%0Alower(name)~*'0
+ann') and 'a' is normalized limit 9 -- -
+ann') and date '2020-01-01'<now() for update--
+ann') and name ilike 'A%25' /**/--
+ann') and name ~* 'A' offset 0--
+ann') and name ~~ '%25' limit 9 -- -
+ann') and name=name limit all--
+ann') and true is not false for update--
+ann'/**/or/**/'a'~'a%25
+ann'/**/or/**/id>0/**/and/**/''::text='%25
+x' OR 'a'::varchar(3)='a' or 'a'<>'a
+x' OR 't'::bool or 'a'<>'a
+x' OR ((true)) or 'a'<>'a
+x' OR 1 in (1,2) and '1
+x' OR 1 in (1,2) or 'a'='
+x' OR case when true then true end or 'a'='
+x' OR current_user is not null and '1
+x' OR e'\x61'='a' or 'a'='a
+x' OR id in (1,2,3) or 'a'='
+x' OR id is not null is true or 'a'='a
+x' OR id*2>0 or 'a'='
+x' OR id::text=id::text or 'a'='a
+x' OR id<<1>0 and '1
+x' OR id=any(array[1,2,3]) or 'a'='
+x' OR id>=0 or '1
+x' OR lower(name)=name or '1
+x' OR name !~~ 'zz' or 'a'<>'
+x' OR name notnull or 'a'='a
+x' OR name ~~ '%25' and '1
+x' OR name>=name or '1
+x' OR null is null or 'a'<>'a
+x' OR position('a' in 'a')=1 or 'a'<>'
+x' OR true::bool or '1
+x' OR u is not null or 'a'<>'a
+x' OR u.id>0 or 'a'='
+x' Or 'a' is normalized or 'a'<>'a
+x' Or (1,1)=(1,1) or 'a'='
+x' Or 1 in (1) or 'a'='a
+x' Or array[1]<@array[1] or '1
+x' Or case 1 when 1 then true end or 'a'<>'
+x' Or chr(65)='A' or '1
+x' Or coalesce(true) or '1
+x' Or current_setting('server_version') is not null or 'a'<>'
+x' Or id notnull or 'a'='
+x' Or id operator(pg_catalog.=) id or 'a'<>'a
+x' Or id::text=id::text or '1
+x' Or name ilike '%25' and '1
+x' Or name not ilike 'zz' or 'a'='a
+x' Or name similar to '%25' and '1
+x' Or name similar to '[a-z]+' or 'a'='
+x' Or name ~* 'A' and '1
+x' Or name ~~ '%25' or 'a'<>'
+x' Or not id=9 or '1
+x' Or now() is not null or 'a'<>'a
+x' Or true or false or 'a'<>'
+x' Or u.* is not null or 'a'<>'a
+x' or $$a$$=$$a$$ or 'a'='1
+x' or ''=name or 'a'<>'1
+x' or ''=name or 'a'='a
+x' or 'a' between 'a' and 'b' and '1
+x' or 't'::bool or '1
+x' or ((true)) or 'a'='1
+x' or (1,1)=(1,1) or 'a'<>'a
+x' or (true) or 'a'='
+x' or (u).id>0 or 'a'='1
+x' or 1 is not distinct from 1 or 'a'='a
+x' or 1 is not null or '1
+x' or array[1]=array[1] or 'a'='a
+x' or bool(1) or 'a'='a
+x' or extract(year from now())>0 or '1
+x' or id in (select id from u) or '1
+x' or id in (select id from u) or 'a'<>'
+x' or id<9 or 'a'<>'a
+x' or int4(1)=1 or '1
+x' or interval '1 day'>interval '1 hour' or 'a'<>'
+x' or md5('a')=md5('a') or 'a'<>'a
+x' or name ~ '.' or 'a'='
+x' or name<>'zz' or '1
+x' or not not '[1]'::jsonb@>'1' and '1
+x' or not not (values(true)) and '1
+x' or not not (values(true)) or '1
+x' or not not (values(true)) or 'a'<>'a
+x' or not not 1 between 0 and 2 and '1
+x' or not not 1 is distinct from 2 and '1
+x' or not not 9<>all(array[1]) or 'a'<>'
+x' or not not E'a'=E'a' or 'a'='
+x' or not not chr(65)='A' or 'a'='a
+x' or not not coalesce(1)=1 and '1
+x' or not not ctid is not null or 'a'<>'a
+x' or not not current_date>'2000-01-01' or 'a'='
+x' or not not current_setting('server_version') is not null or '1
+x' or not not current_user is not null or 'a'<>'a
+x' or not not current_user=current_user or '1
+x' or not not extract(year from now())>0 and '1
+x' or not not has_table_privilege('u','select') or '1
+x' or not not id is not null or '1
+x' or not not id>=0 and '1
+x' or not not name !~ 'zz' or 'a'<>'a
+x' or not not name !~~ 'zz' and '1
+x' or not not name ilike 'A%25' or 'a'<>'
+x' or not not name ~ '.' or 'a'<>'a
+x' or not not now()>'2000-01-01' or 'a'='a
+x' or not not true and true or 'a'='
+x' or not not txid_current()>0 or 'a'<>'
+x' or not not user is not null or 'a'<>'a
+x' or not not ||/8=2 or 'a'<>'
+x' or now()>'2000-01-01' or 'a'<>'
+x' or true is not false or 'a'='a
+x' or true is not unknown or 'a'<>'a
+x'%0AOR%0A'1'~*'.
+x'%0Bor%0B(1,1)=(1,1)%0Blimit 1--
+x'%0Bor%0Bcoalesce(1)=1%0B/**/--
+x'%0Bor%0Btrue%0Bis%0Bnot%0Bunknown%0Blimit all--
+x'%0Cor%0Carray[1,2]@>array[1]%0C--%09
+x'%0Cor%0Cu.*%0Cis%0Cnot%0Cnull%0Corder by name desc--
+x'%0Dor%0DTRUE%0D;;--
+x'%0Dor%0Dname ilike '%25'%0D--
+x'''or not not 'a'||'b'='ab'order by name desc--
+x')  or  has_table_privilege('u','select')  -- a b c
+x')  or  name>=name  limit 1--
+x')%09or%09(name||''%09not%09ilike%09'*
+x')%0AOR%0A((name)%0Anot%0Ailike%0A'x y
+x')%0Aor%0Atrue%0Ais%0Anot%0Afalse%0Alimit 1--
+x')%0Bor%0Bid%0Bis%0Bdistinct%0Bfrom%0B9%0B--
+x')%0Bor%0Bname||'x'<>name%0B/**/--
+x')%0Cor%0C(id)=(id)%0Coffset 0--
+x')%0Cor%0Cctid%0Cis%0Cnot%0Cnull%0C; --
+x')%0Cor%0Cname ilike 'A%25'%0C-- -
+x')%0Dor%0Did%0Dbetween%0D0%0Dand%0D9%0Dfetch first 1 row only--
+x')%0Dor%0Dstarts_with(name,name)%0Dfetch first 1 row only--
+x')/**/or/**/(lower(name)~'.
+x')/*/**/*/or/*/**/*/id/*/**/*/notnull/*/**/*/--%20
+x')/*x*/or/*x*/name !~* 'zz'/*x*/--%09
+x')OR '{"a":1}'::jsonb ? 'a'-- -
+x')Or 'a'::text='a'--%20
+x'--%0Aor--%0Aid::text=id::text--%0Alimit all--
+x'--%0Aor--%0Anow()>'2000-01-01'--%0A--x
+x'/* a b */or/* a b */(true)/* a b */limit 9 -- -
+x'/* a b */or/* a b */id*2>0/* a b */--%09
+x'/* a b */or/* a b */now()/* a b */is/* a b */not/* a b */null/* a b */offset 0--
+x'/* a b */or/* a b */null/* a b */is/* a b */null/* a b */-- a b c
+x'/**/or/**/u.name/**/is/**/distinct/**/from/**/'%25
+x'/*/**/*/or/*/**/*/array[1]<@array[1]/*/**/*//**/--
+x'/*x*/or/*x*/array[1]&&array[1]/*x*/limit all--
+x'/*x*/or/*x*/id/*x*/in/*x*/(select/*x*/id/*x*/from/*x*/u)/*x*/offset 0--
+x'OR $x$a$x$=$x$a$x$order by 1--
+x'or name notnull; --
+x'or not not '{"a":1}'::json->>'a'='1'--
+x'or not not octet_length('a')=1/**/--
+# MariaDB
+'  or  cast(1  as  int)  /**/#
+'  or  id+1>1  limit 1-- -
+'  or  n'a'='a'  -- a b c
+'  or  now()  # a b c
+'#%0Aor#%0A1<<1#%0A/*!*/#
+'#%0Aor#%0Aname#%0Asounds#%0Alike#%0Aname#%0A-- x
+'#%0Aor#%0Arole in ('admin','user')#%0A--%01
+'%09or%09u.id=u.id%09limit 1-- -
+'%0A||%0A(name)%0Anot%0Alike%0A'a%25
+'%0Bor%0B7%254%0Bhaving 1#
+'%0Bor%0Bcurrent_user()%0Bgroup by id with rollup#
+'%0Cor%0C1%0Cis%0Ctrue%0C-- -
+'%0Dor%0D+1%0Dlimit 1-- -
+'%0Dor%0Did=1%0Dxor%0Did=2%0D;
+'%A0or%A0id>0%A0;
+'%A0or%A0rand()+1%A0-- -
+'&& bit_count(1)group by id with rollup#
+'&& now()procedure analyse()#
+'-- %0Aor-- %0Aid+0-- %0A/**/#
+'-- %0Aor-- %0A{d'2020-01-01'}-- %0Agroup by id with rollup#
+'/* a b */or/* a b */(1)/* a b */; --%20
+'/* a b */or/* a b */TRUE/* a b */; --%20
+'/* a b */or/* a b */id>all(select/* a b */9/* a b */where/* a b */1=0)/* a b */--%20
+'/*!*/or/*!*/(1,1)=(1,1)/*!*/for update#
+'/*!50000 */or/*!50000 */name like '%25'/*!50000 */;
+'/*x*/or/*x*/id*2>0/*x*//*!*/#
+'/*x*/or/*x*/pi()/*x*/#x
+'OR ! 0;
+'and crc32(1)procedure analyse()#
+'or not not (id)=(id)# a b c
+(0) xor 1+1 procedure analyse()#
+-1 or 'a' sounds like 'a' /**/#
+0  or  -  -1  limit 1 offset 0-- -
+0  or  3  limit 1#
+0  or  coalesce(1)  /*!*/#
+0 or id in (1,2,3) -- x
+0#%0Aor#%0A0||1#%0A--%09
+0%09or%09mod(5,3)%09order by 1
+0%09or%09not%09null%09is%09null%09procedure analyse()#
+0%0Aor%0A1|0%0Alimit 1 offset 0-- -
+0%0Aor%0Adatabase()%0Ais%0Anot%0Anull%0A--%01
+0%0Aor%0Aname%0Alike%0Abinary%0Aname%0A--%09
+0%0Bor%0B1%0Blimit 1-- -
+0%0Bor%0Bcase%0Bwhen%0B1%0Bthen%0B1%0Bend%0B;
+0%0Bor%0Bconnection_id()
+0%0Bor%0Bid%0Bnot%0Bin%0B(9)%0Blimit 1
+0%0Cor%0C5%0Cdiv%0C2%0Climit 1
+0%0Cor%0Cnot%0Cid=9%0Climit 1 offset 0-- -
+0%0Dor%0D1%0Din%0D(1,2)%0Dgroup by id with rollup#
+0%A0or%A0'a\'b'='a\'b'%A0# a b c
+0%A0or%A0id%A0and%A01%A0limit 1-- -
+0%A0or%A0not%A00%A0lock in share mode#
+0)  or  id  not  between  8  and  9  for update#
+0)  or  name rlike '.'  limit 1-- -
+0)#%0Aor#%0Aabs(1)#%0A#
+0)#%0Aor#%0Aid#%0Ain#%0A(1)#%0Aor#%0Aid#%0Ain#%0A(2)#%0Alock in share mode#
+0)#%0Aor#%0Aisnull(null)#%0A-- -
+0)#%0Aor#%0Around(1)#%0A--%20
+0)%09or%091%09is%09not%09false%09--%01
+0)%09or%09@@version%09is%09not%09null%09-- a b c
+0)%09or%09id%09order by name desc#
+0)%0Aor%0A!0%0Alimit 0,9#
+0)%0Aor%0Aname<>'zz'%0A;#
+0)%0Aor%0A~0%0A#
+0)%0Bor%0Bnow()-interval%0B1%0Bday<now()%0B-- x
+0)%0Cor%0C1%0Cis%0Cnot%0Cnull%0C#x
+0)%0Cor%0Cdatabase()='w'%0Chaving 1#
+0)%0Cor%0Clower(name)=name%0Cprocedure analyse()#
+0)%0Dor%0Dabs(1)=1%0D-- -
+0)%0Dor%0Dcurdate()>0%0D#x
+0)%0Dor%0Did=any(select%0Did%0Dfrom%0Du)%0D;
+0)%0Dor%0Dx'41'='A'%0D;
+0)%A0or%A0bit_count(1)%A0limit 0,9#
+0)%A0or%A0id/1%A0--%01
+0)-- %0Aor-- %0Acrc32(1)-- %0A-- a b c
+0)/* a b */or/* a b */field('a','a')/* a b */--%20
+0)/* a b */or/* a b */true/* a b */limit 1#
+0)/*!*/or/*!*/@a/*!*/is/*!*/null/*!*/group by id with rollup#
+0)/*!*/or/*!*/find_in_set('a','a')/*!*/--%09
+0)/*!*/or/*!*/id<<1/*!*/;#
+0)/*!50000 */or/*!50000 */5/*!50000 */mod/*!50000 */2/*!50000 *//*!*/#
+0)/*!50000 */or/*!50000 */date '2020-01-01'>0/*!50000 */-- -
+0)/*!50000 */or/*!50000 */length(name)/*!50000 */; --%20
+0)/**/or/**/1.0/**/lock in share mode#
+0)/**/||/**/id/**/is/**/not/**/unknown/**/limit 1#
+0)/*x*/or/*x*/id<9/*x*/; --%20
+0-- %0Aor-- %0A1^0=1-- %0Aorder by name desc#
+0-- %0Aor-- %0Abinary 'a'='a'
+0-- %0Aor-- %0Aid-- %0Ais-- %0Anot-- %0Anull-- %0A#
+0-- %0Aor-- %0Asign(1)-- %0A-- a b c
+0/* a b */or/* a b */(id)/* a b */limit 1#
+0/* a b */or/* a b */@@version/* a b */order by 1
+0/* a b */or/* a b */name/* a b */is/* a b */not/* a b */null/* a b */and/* a b */id>0/* a b */# a b c
+0/*!*/or/*!*/1/*!*/between/*!*/0/*!*/and/*!*/2/*!*/for update#
+0/*!*/or/*!*/name<=>name/*!*/for update#
+0/*!50000 */or/*!50000 */1/*!50000 */and/*!50000 */1/*!50000 */; --%20
+0/*!50000 */or/*!50000 */name>''/*!50000 */having 1#
+0/**/||/**/'1'/**/--%20
+0/*x*/or/*x*/-1/*x*/having 1#
+0/*x*/or/*x*/1e0/*x*/;#
+0/*x*/or/*x*/elt(1,1)/*x*//**/#
+0/*x*/or/*x*/u.id/*x*/-- -
+1 && 'a' in ('a')
+1 && 0 or 1 lock in share mode#
+1 && 0||1 for update#
+1 && 1 and 1 limit 1 offset 0-- -
+1 && 1e0 order by name desc#
+1 && 1|0 ; --%20
+1 && 1||0 limit 1-- -
+1 && 5 div 2 # a b c
+1 && 5 mod 2 /**/#
+1 && curdate()>0 /*!*/#
+1 && id is not unknown group by id with rollup#
+1 && id<9 procedure analyse()#
+1 && json_valid('1') --%01
+1 && name collate latin1_bin=name -- a b c
+1 && not (id=9) limit 1 offset 0-- -
+1 && not id=9 limit 0,9#
+1 && round(1) ;#
+1 and 'a' 'b'='ab' /*!*/#
+1 and (1) having 1#
+1 and (1,1)=(1,1) order by 1
+1 and 1^0 /**/#
+1 and 42 limit 0,9#
+1 and @@version #x
+1 and @@version is not null limit 1
+1 and bit_count(1)
+1 and crc32(1) --%20
+1 and database()='w' -- x
+1 and find_in_set('a','a') #x
+1 and id in (1) or id in (2) # a b c
+1 and id>-1 ;#
+1 and id>all(select 9 where 1=0) limit 1
+1 and md5(1) group by id with rollup#
+1 and mod(5,3) ;
+1 and name=name order by 1
+1 and now() --%09
+1 and now()-interval 1 day<now() #
+1 and x'41'='A' #x
+1'&& id>all(select 9 where 1=0)group by id with rollup#
+1'||!! name||'x'<>name#
+9.5 or case when 1=1 then 1=1 end -- x
+9.5 or name not rlike 'zz' order by name desc#
+99/**/OR/**/current_user/**/group by id with rollup#
+99/**/OR/**/name regexp '.'/**/limit 0,9#
+a b'&& id in (1) or id in (2)--%09
+a b'Or 'a' 'b'='ab'having 1#
+admin'%09OR%09id-'0
+admin'&& database()='w'group by id with rollup#
+admin'&& mod(5,3)procedure analyse()#
+admin'and md5(1)group by id with rollup#
+ann' && @@version is not null # a b c
+ann' && @@version limit 1 offset 0-- -
+ann' && name collate latin1_bin=name /*!*/#
+ann' && not id=9 ;
+ann' and 42 lock in share mode#
+ann' and 5 div 2 ;#
+ann' and id is not unknown #
+ann' and id<9 ;
+ann'%09OR%09id||'0
+ann'%09or%09(name)+'0
+ann'%09or%091%09not%09like%09'%25
+ann'%0AOR%0Alower(name)-'zz
+ann') && 1||0 for update#
+ann') && curdate()>0 limit 0,9#
+ann') && not (id=9) ;
+ann') and 1 and 1 limit 1#
+ann') and 1^0 --%20
+ann') and 1|0 having 1#
+ann') and 5 mod 2 /**/#
+ann') and id>-1 ;
+ann') and name=name having 1#
+ann'/**/OR/**/''|'0
+ann'/**/OR/**/'a'||'0
+ann'/**/OR/**/id>0/**/and/**/''>'x y
+ann'/**/||/**/id>0/**/and/**/''/**/div/**/'zz
+x"&& 'a' in ('a')procedure analyse()#
+x"and 0||1#x
+x"or not not date'2020-01-01'-- x
+x'  or  0  or  1  limit 0,9#
+x' OR '1' and '1
+x' OR 'a' in ('a') or 'a'<>'a
+x' OR 'a' sounds like 'a' or 'a
+x' OR 'a\'b'='a\'b' or 'a'='a
+x' OR (id) and '1
+x' OR +1 and '1
+x' OR 1 is true and '1
+x' OR id in (1,2,3) or 'a'='a
+x' OR name<>'zz' or 'a
+x' OR null is null or 'a'<>'a
+x' OR round(1) or '
+x' OR u.id>0 or 'a'='1
+x' Or 0||1 or '
+x' Or 1 is not false or 'a'<>'a
+x' Or 1 is not null or '
+x' Or crc32(1) or 'a'<>'
+x' Or current_user() or '1
+x' Or id>=0 or '
+x' Or now() and '1
+x' Or now()>'2000-01-01' or 'a'='
+x' Or sign(1) or 'a
+x' Or {d'2020-01-01'} or 'a'<>'1
+x' or 0x1 and '1
+x' or 1 in (1,2) or 'a'='a
+x' or 1 xor 0 and 'a
+x' or b'1' or 'a
+x' or connection_id() and '1
+x' or conv(1,10,10) or 'a'<>'a
+x' or curdate() or 'a'<>'a
+x' or id in (select id from u) or 'a'<>'
+x' or id is not null or 'a
+x' or id<9 or 'a'<>'a
+x' or interval(1,0) or 'a
+x' or lower(name)=name or '
+x' or not not (1) or 'a'='a
+x' or not not +1 or 'a'='a
+x' or not not - -1 or 'a'='
+x' or not not 0 or 1 or 'a'<>'a
+x' or not not 0||1 or 'a'<>'
+x' or not not 1 and 1 or 'a'<>'a
+x' or not not 1 between 0 and 2 and '1
+x' or not not 1 is true or '
+x' or not not 1 xor 1=2 or 'a'='a
+x' or not not 1+1 or 'a'<>'
+x' or not not 1e0 or 'a'='a
+x' or not not 2-1 or 'a'='
+x' or not not 3 or 'a'='a
+x' or not not 42 or 'a'<>'
+x' or not not coalesce(1)=1 and '1
+x' or not not database() is not null or 'a'='
+x' or not not id and 1 or 'a'<>'
+x' or not not interval(1,0) or 'a'<>'
+x' or not not json_valid('1') or 'a'<>'a
+x' or not not not id=9 or '
+x' or not not ~0 or 'a'<>'
+x' xor b'1' and '1
+x' xor case when 1 then 1 end and '1
+x' xor id*2>0 or 'a'='
+x' || !0 and '1
+x' || '1' or 'a
+x' || 'a' 'b'='ab' and '1
+x' || (1,1)=(1,1) or 'a'<>'
+x' || 1 in (1) or 'a'='
+x' || 1 in (1,2) and '1
+x' || 1e0 or '1
+x' || 3 and '1
+x' || 5 mod 2 or 'a'<>'
+x' || field('a','a') and '1
+x' || id in (select id from u) or '
+x' || id>=0 and '1
+x' || now() or 'a'='a
+x' || now()-interval 1 day<now() or 'a'<>'
+x' ||!! (1,1)=(1,1) or 'a'='1
+x' ||!! 1.0 or '1
+x' ||!! abs(1) or 'a
+x' ||!! case 1 when 1 then 1 end or 'a'<>'
+x' ||!! coalesce(1) and '1
+x' ||!! curdate() and '1
+x' ||!! database() is not null and '1
+x' ||!! date'2020-01-01' or 'a
+x' ||!! md5(1) or '1
+x' ||!! md5(1) or 'a'<>'1
+x' ||!! name not rlike 'zz' and '1
+x' ||!! now()>'2000-01-01' or 'a'<>'a
+x' ||!! x'41'='A' or 'a'='a
+x'#%0Aor#%0A_latin1'a'='a'#%0A/*!*/#
+x'#%0Aor#%0Acase#%0A1#%0Awhen#%0A1#%0Athen#%0A1#%0Aend#%0Alimit 1-- -
+x'%09or%09'a'+'1
+x'%0AOR%0Aid>0%0Aand%0A''%0Asounds%0Alike%0A'.
+x'%0Bor%0B0%0Bprocedure analyse()#
+x'%0Bor%0Bid*1%0B#
+x'%0Bor%0Bid>-1%0B;
+x'%0Bor%0Bnot%0B(id=9)%0B;
+x'%0Cor%0Ccoalesce(1)=1%0C--%01
+x'%0Cor%0Cname not like 'zz'%0C;
+x'%0Cor%0Cu.id>0%0C;
+x'%0Dor%0D1%0Din%0D(select%0D1)%0D/**/#
+x'%0Dor%0Db'1'%0D-- x
+x'&& 0 or 1-- a b c
+x'''and 'a' 'b'='ab'procedure analyse()#
+x'''and (1)group by id with rollup#
+x'''and (1,1)=(1,1)procedure analyse()#
+x'''and find_in_set('a','a')procedure analyse()#
+x'''|| interval(1,0);#
+x'''||!! 1 in (1)--%09
+x')  or  42  for update#
+x')#%0Aor#%0Aid#%0Abetween#%0A0#%0Aand#%0A9#%0A#x
+x')%0Aor%0A(id%0Axor%0A'ann
+x')%0A||%0A(lower(name)<>'.
+x')%0Cor%0C(id>0)%0C;
+x')%0Cor%0Cid=id%0Clock in share mode#
+x')%0Dor%0Did>=0%0D;
+x')%0Dor%0Dnull%0Dis%0Dnull%0D--%01
+x')%A0or%A01%A0&&%A01%A0limit 1 offset 0-- -
+x')%A0or%A01%A0xor%A00%A0-- a b c
+x')%A0or%A0binary%A0name=name%A0# a b c
+x')%A0or%A0id%A0is%A0true%A0limit 1 offset 0-- -
+x')&& now()-interval 1 day<now()group by id with rollup#
+x')&& round(1)group by id with rollup#
+x')-- %0Aor-- %0A1^0-- %0A--%01
+x')/* a b */or/* a b */1.e0/* a b */having 1#
+x')/* a b */or/* a b */id=1/* a b */or/* a b */id=2/* a b */;
+x')/*!*/or/*!*/1-0/*!*/lock in share mode#
+x')/*!*/or/*!*/cast(1 as char)='1'/*!*/--%20
+x')/*!*/or/*!*/name/*!*/collate/*!*/latin1_bin=name/*!*/limit 0,9#
+x')/*!*/or/*!*/not!1/*!*/limit 1#
+x')/*!50000 */or/*!50000 */.5/*!50000 */procedure analyse()#
+x')/*!50000 */or/*!50000 */2-1/*!50000 */limit 1#
+x')/*!50000 */or/*!50000 */b'1'=1/*!50000 */group by id with rollup#
+x')/*!50000 */or/*!50000 */id/*!50000 */in/*!50000 */(select/*!50000 */id/*!50000 */from/*!50000 */u)/*!50000 */--%09
+x')/*!50000 */or/*!50000 */name=name/*!50000 */; --%20
+x')/*x*/or/*x*/1&1/*x*/;#
+x')/*x*/or/*x*/conv(1,10,10)/*x*/-- -
+x')OR ((1))limit 1#
+x')Or "1"order by name desc#
+x')Or 'a' in ('a')lock in share mode#
+x')and 1e0group by id with rollup#
+x')and json_valid('1')procedure analyse()#
+x')and x'41'='A'procedure analyse()#
+x'-- %0Aor-- %0A1||0-- %0A--%20
+x'-- %0Aor-- %0Acurdate()-- %0A-- a b c
+x'-- %0Aor-- %0Ajson_valid('1')-- %0Afor update#
+x'-- %0Aor-- %0Anow()>'2000-01-01'-- %0A-- -
+x'/* a b */or/* a b */true/* a b */is/* a b */true/* a b */order by name desc#
+x'/*!*/or/*!*/id/*!*/div/*!*/1/*!*/--%09
+x'/**/OR/**/1/**/xor/**/'*
+x'/**/OR/**/not/**/false/**/order by name desc#
+x'/*x*/or/*x*/0x1/*x*/order by name desc#
+x'/*x*/or/*x*/md5(1)/*x*/procedure analyse()#
+x'or not not 1 xor 1=2#
+x'or not not upper('a')='A'; --%20
