@@ -21,6 +21,8 @@ jobs:
     permissions:
       contents: read
       actions: read
+      # `gh run watch` reads the annotations of the jobs too.
+      checks: read
     steps:
       - uses: actions/checkout@v7
         with:
