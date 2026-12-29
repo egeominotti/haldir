@@ -716,6 +716,11 @@ async fn test_real_ssh_waiting_input_is_counted_over_all_shells_of_a_session() {
         tokio::time::sleep(Duration::from_secs(1)).await;
         stalled.store(false, std::sync::atomic::Ordering::Relaxed);
         tokio::time::sleep(Duration::from_secs(1)).await;
+        // The server has ended it by now, but the client still has input on its way, and on FreeBSD it takes longer to notice.
+        for _ in 0..100 {
+            if may_wait || session.is_closed() { break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         assert_eq!(!session.is_closed(), may_wait, "{shells} shells with 200 KB of input each");
     }
     pot.stop().await;
