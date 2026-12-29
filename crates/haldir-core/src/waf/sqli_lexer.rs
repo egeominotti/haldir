@@ -1,20 +1,25 @@
-use super::sqli_grammar::{match_sqli_tokens, number_tag};
+use super::sqli_dialect::{Conditional, Dialect, Disputed, in_each_dialect};
+use super::sqli_grammar::match_sqli_tokens;
 use super::sqli_probes::{caret_joins_a_value, ends_in_comment, is_asking_call, is_field_name};
-use super::sqli_tokens::{SqlTok, TokTag, TokenRing};
+use super::sqli_tokens::{SqlTok, TokTag, TokenRing, number_tag};
+use super::sqli_words::{counts_rows, is_method, qualifier};
 use super::xss_shell_lexer::eq_ci;
 
 /// Detects high-precision grammatical SQL injection across raw and quote-break parse contexts.
 pub(super) fn detect_syntactic_sqli(input: &[u8]) -> Option<&'static str> {
     if input.len() < 4 { return None; }
     if ends_in_comment(input) { return Some("sqli:cut_off_query"); }
-    scan_context(input, None)
-        .or_else(|| input.contains(&b'\'').then(|| scan_context(input, Some(b'\''))).flatten())
-        .or_else(|| input.contains(&b'"').then(|| scan_context(input, Some(b'"'))).flatten())
+    in_each_dialect(|dialect, met| {
+        let scan = |initial_quote| scan_context(input, dialect, met, initial_quote);
+        scan(None)
+            .or_else(|| input.contains(&b'\'').then(|| scan(Some(b'\''))).flatten())
+            .or_else(|| input.contains(&b'"').then(|| scan(Some(b'"'))).flatten())
+    })
 }
 
-fn scan_context(input: &[u8], initial_quote: Option<u8>) -> Option<&'static str> {
+fn scan_context(input: &[u8], dialect: Dialect, met: &Disputed, initial_quote: Option<u8>) -> Option<&'static str> {
     let mut ring = TokenRing::new(initial_quote.is_some(), input);
-    let (mut i, mut in_mysql_cond) = (0usize, false);
+    let (mut i, mut in_conditional) = (0usize, false);
     let mut last_number: &[u8] = &[];
 
     if let Some(q) = initial_quote {
@@ -26,22 +31,24 @@ fn scan_context(input: &[u8], initial_quote: Option<u8>) -> Option<&'static str>
     while i < input.len() {
         let Some(&b) = input.get(i) else { break };
         if b.is_ascii_whitespace() { i += 1; continue; }
-        if in_mysql_cond && b == b'*' && input.get(i + 1) == Some(&b'/') {
-            in_mysql_cond = false;
+        if in_conditional && b == b'*' && input.get(i + 1) == Some(&b'/') {
+            in_conditional = false;
             i += 2;
             continue;
         }
         let (tok, tag, next_i) = if b == b'/' && input.get(i + 1) == Some(&b'*') {
-            if input.get(i + 2) == Some(&b'!') {
-                i += 3;
-                while input.get(i).is_some_and(u8::is_ascii_digit) { i += 1; }
-                in_mysql_cond = true;
-                continue;
-            }
-            let end = find_block_comment_end(input, i + 2);
+            let entered = Conditional::at(input, i).map(|comment| dialect.enter(comment, input, met));
+            let end = match entered {
+                Some(Ok(code_at)) => {
+                    (i, in_conditional) = (code_at, true);
+                    continue;
+                }
+                Some(Err(end)) => end,
+                None => find_block_comment_end(input, i + 2),
+            };
             let trailing = input.get(end..).unwrap_or(&[]).iter().all(u8::is_ascii_whitespace);
             (trailing.then_some(SqlTok::Comment), TokTag::Terminator, end)
-        } else if (b == b'-' && input.get(i + 1) == Some(&b'-')) || b == b'#' {
+        } else if dialect.starts_line_comment(input, i, met) {
             let end = skip_to_eol(input, i + 1);
             (Some(SqlTok::Comment), comment_tag(input, i, end), end)
         } else {
@@ -53,6 +60,7 @@ fn scan_context(input: &[u8], initial_quote: Option<u8>) -> Option<&'static str>
         i = next_i.max(i + 1);
         if let Some(t) = tok {
             let tag = if t == SqlTok::Number && ring.compares_a_number() && !word.is_empty() && word == last_number { TokTag::SameNumber } else { tag };
+            let tag = if dialect.has(tag) { tag } else { TokTag::None };
             if t == SqlTok::Number { last_number = word; }
             if ring.is_full() {
                 if let Some(fp) = match_sqli_tokens(&mut ring) {
@@ -70,6 +78,9 @@ fn scan_context(input: &[u8], initial_quote: Option<u8>) -> Option<&'static str>
 /// writes it) from a dash or hash in text (`list -- see below`, `order #4`) and from a line of
 /// its own (`---`, a mail signature).
 fn comment_tag(input: &[u8], start: usize, end: usize) -> TokTag {
+    // Where `--` needs a blank, the comment starts with the last two dashes of `---`, and the text in front of all.
+    let dashes = input.get(..=start).filter(|text| text.ends_with(b"-")).map_or(0, |text| text.iter().rev().take_while(|c| **c == b'-').count());
+    let start = start + 1 - dashes.max(1);
     let before = input.get(..start).unwrap_or(&[]).iter().rev().find(|c| !matches!(c, b' ' | b'\t'));
     let body = input.get(start + 1..end).unwrap_or(&[]);
     let words = body.iter().filter(|c| c.is_ascii_alphanumeric() || !c.is_ascii()).count();
@@ -108,7 +119,11 @@ fn lex_one(input: &[u8], i: usize) -> (Option<SqlTok>, TokTag, usize) {
         b'>' if input.get(i + 1) == Some(&b'=') => (Some(SqlTok::CompOp), TokTag::None, i + 2),
         b'<' | b'>' => (Some(SqlTok::CompOp), TokTag::None, i + 1),
         b'@' => lex_var(input, i),
-        b'0'..=b'9' => { let j = consume_number(input, i); (Some(SqlTok::Number), number_tag(input.get(i..j)), j) }
+        b'0'..=b'9' => {
+            let j = consume_number(input, i);
+            let tag = number_tag(input.get(i..j));
+            (Some(SqlTok::Number), if tag == TokTag::Year && counts_rows(input, i) { TokTag::None } else { tag }, j)
+        }
         b'a'..=b'z' | b'A'..=b'Z' | b'_' => lex_word(input, i),
         _ => (None, TokTag::None, i + 1),
     }
@@ -137,6 +152,7 @@ fn lex_word(input: &[u8], i: usize) -> (Option<SqlTok>, TokTag, usize) {
     if is_database_package(word, input.get(j..).unwrap_or(&[])) {
         return (Some(SqlTok::Func), TokTag::HighRiskFunc, j);
     }
+    let qualifier = qualifier(input, i);
     let mut k = j;
     while input.get(k).is_some_and(u8::is_ascii_whitespace) { k += 1; }
     if input.get(k) == Some(&b'(') {
@@ -145,6 +161,8 @@ fn lex_word(input: &[u8], i: usize) -> (Option<SqlTok>, TokTag, usize) {
             .any(|p| eq_ci(word, p))
         {
             TokTag::HighRiskFunc
+        } else if is_method(word, qualifier) {
+            TokTag::None
         } else if eq_ci(word, b"sleep") {
             TokTag::SleepFunc
         } else if eq_ci(word, b"benchmark") {
@@ -156,7 +174,7 @@ fn lex_word(input: &[u8], i: usize) -> (Option<SqlTok>, TokTag, usize) {
         };
         return (Some(SqlTok::Func), ftag, j);
     }
-    (Some(tok), tag, j)
+    (Some(tok), if qualifier.is_some() { TokTag::Member } else { tag }, j)
 }
 
 /// `dbms_pipe.receive_message(…)` in Oracle and `xp_cmdshell '…'` in SQL Server.
@@ -230,7 +248,7 @@ fn consume_number(input: &[u8], i: usize) -> usize {
     j
 }
 
-fn find_block_comment_end(input: &[u8], i: usize) -> usize {
+pub(super) fn find_block_comment_end(input: &[u8], i: usize) -> usize {
     let body = input.get(i..).unwrap_or(&[]);
     body.windows(2).position(|w| w == b"*/").map_or(input.len(), |p| i + p + 2)
 }

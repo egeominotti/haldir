@@ -1,4 +1,5 @@
 use super::sqli_probes::{asks_with_call, match_probe};
+use super::sqli_stacked::matches_stacked_query;
 use super::sqli_tokens::{SqlTok, TokTag, TokenRing};
 
 /// Evaluates grammatical SQLi fingerprints over a bounded `[SqlTok; 32]` token ring.
@@ -7,20 +8,21 @@ pub(super) fn match_sqli_tokens(r: &mut TokenRing) -> Option<&'static str> {
     if r.open_stack && (0..r.len).any(|k| r.tag(k) == TokTag::Terminator) {
         return Some("sqli:stacked_query");
     }
+    if r.open_union {
+        match r.tok(skip_to_select(r, 0)) {
+            Some(SqlTok::Select) => return Some("sqli:union_select"),
+            next => r.open_union = next.is_none(),
+        }
+    }
     for i in 0..r.len {
         let Some(tok) = r.tok(i) else { continue };
         let tag = r.tag(i);
         if tok == SqlTok::Union {
-            let mut j = skip_comments(r, i + 1);
-            if r.tag(j) == TokTag::All {
-                j = skip_comments(r, j + 1);
-            }
-            if r.tok(j) == Some(SqlTok::LParen) {
-                j = skip_comments(r, j + 1);
-            }
-            if r.tok(j) == Some(SqlTok::Select) && !is_union_in_text(r, i) {
+            let next = skip_to_select(r, i + 1);
+            if r.tok(next) == Some(SqlTok::Select) && !is_union_in_text(r, i) {
                 return Some("sqli:union_select");
             }
+            r.open_union |= r.tok(next).is_none() && r.is_leaving(i);
         }
         if tok == SqlTok::Func && tag == TokTag::HighRiskFunc {
             return Some("sqli:time_error_func");
@@ -45,20 +47,20 @@ pub(super) fn match_sqli_tokens(r: &mut TokenRing) -> Option<&'static str> {
     None
 }
 
-pub(super) fn number_tag(digits: Option<&[u8]>) -> TokTag {
-    match digits {
-        Some([b'1', b'8' | b'9', _, _] | [b'2', b'0', _, _]) => TokTag::Year,
-        _ => TokTag::None,
-    }
-}
-
-/// `European Union Select Committee`: only words from start to end. A database takes no column without
-/// a `from`, and what does without one (a number, a call, a variable) is no word.
+/// `European Union Select Committee 2016`: only words from start to end. A database takes no column without
+/// a `from`, and what does without one (a number, a call, a variable) is no word. A year is part of the title
+/// only behind another word of it.
 fn is_union_in_text(r: &TokenRing, union: usize) -> bool {
     let is_word = |k: usize| r.tok(k) == Some(SqlTok::Ident);
     r.only_words && !r.quoted && r.dropped.is_none() && !r.is_full()
-        && union > 0
-        && (0..r.len).all(|k| k == union || k == union + 1 || is_word(k))
+        && is_word(0)
+        && (0..r.len).all(|k| k == union || k == union + 1 || is_word(k) || (r.tag(k) == TokTag::Year && k > union + 2))
+}
+
+/// What follows `union`: `all` or `distinct`, and any number of parentheses.
+fn skip_to_select(r: &TokenRing, mut i: usize) -> usize {
+    while matches!(r.tok(i), Some(SqlTok::Comment | SqlTok::LParen)) || r.tag(i) == TokTag::All { i += 1; }
+    i
 }
 
 /// A call written like code: `(` touches the name and no word stands in front. In text a space
@@ -135,58 +137,6 @@ fn is_benchmark_call(r: &TokenRing, func: usize) -> bool {
     operands && r.is_leaving(func)
 }
 
-fn matches_stacked_query(r: &mut TokenRing, semi: usize, quote_broken: bool) -> bool {
-    let next = skip_comments(r, semi + 1);
-    let is_select = r.tok(next) == Some(SqlTok::Select);
-    if !is_select && !matches!(r.tag(next), TokTag::StackedVerb | TokTag::Waitfor) {
-        return false;
-    }
-    if quote_broken && (semi == 1 || (semi == 2 && r.tok(1) == Some(SqlTok::RParen))) {
-        return true;
-    }
-    let after = skip_comments(r, next + 1);
-    let is_query = if is_select {
-        // `count(*)` and `version()` are no text, `select item(s) from the list` is.
-        if r.tag(after + 1) == TokTag::GluedParen && r.tok(after + 2) == Some(SqlTok::RParen) { return true; }
-        matches!(
-            r.tok(after),
-            Some(SqlTok::Number | SqlTok::Func | SqlTok::Var | SqlTok::String)
-        ) || (after..r.len).any(|k| r.tag(k) == TokTag::From)
-    } else {
-        // `drop table`, `waitfor delay` and `declare @x` are no text, whatever comes before.
-        if matches!(r.tag(after), TokTag::TableObj | TokTag::Delay) || r.tok(after) == Some(SqlTok::Var) {
-            return true;
-        }
-        matches!(r.tag(after), TokTag::Into | TokTag::From)
-            || (r.tok(after) == Some(SqlTok::Ident) && r.tag(after + 1) == TokTag::Set)
-    };
-    if !is_query || !follows_word(r, semi) { return is_query; }
-    // A query injected after a bare column name also has to comment out the rest of the statement.
-    if (after..r.len).any(|k| r.tag(k) == TokTag::Terminator) { return true; }
-    r.open_stack |= r.is_leaving(semi);
-    false
-}
-
-/// `true` when `;` ends a clause of text: `Open the app;` or `Open the app (2024);`. A call
-/// (`max(price);`) and a `)` that closes the expression around an injected value are SQL.
-fn follows_word(r: &TokenRing, semi: usize) -> bool {
-    let is_word = |t: Option<SqlTok>| {
-        matches!(t, Some(SqlTok::Ident | SqlTok::Keyword | SqlTok::Select | SqlTok::Union | SqlTok::Func))
-    };
-    if r.prev(semi) != Some(SqlTok::RParen) { return is_word(r.prev(semi)); }
-    let mut depth = 0usize;
-    for k in (0..semi).rev() {
-        match r.tok(k) {
-            Some(SqlTok::RParen) => depth += 1,
-            Some(SqlTok::LParen) => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        if depth == 0 { return r.tag(k) != TokTag::GluedParen && is_word(r.prev(k)); }
-    }
-    // Nothing opened it (`1);`), or that has left the ring: then a word in front of it tells.
-    !r.lead
-}
-
 fn matches_boolean_tautology(r: &TokenRing, quote_broken: bool) -> bool {
     // While only operands came before, the input still reads as one expression (`1-0 or 1=1`).
     let mut lead = r.lead;
@@ -256,14 +206,26 @@ fn tautology_after(r: &TokenRing, start: usize, quote_broken: bool) -> bool {
             return (quote_broken && !strict) || r.tag(op) == TokTag::Terminator;
         }
     }
-    quote_broken
-        && r.tok(lhs) == Some(SqlTok::Ident)
-        && r.tok(lhs + 1) == Some(SqlTok::CompOp)
-        && r.tok(lhs + 2) == Some(SqlTok::Ident)
-        && r.tok(lhs + 3) == Some(SqlTok::Comment)
+    quote_broken && compares_a_column(r, lhs, strict)
 }
 
-fn skip_comments(r: &TokenRing, mut i: usize) -> usize {
+/// `admin' or username='admin'-- -` and `x' or u.id>0 limit 1#`: whatever is compared, the rest of the
+/// query is cut off.
+fn compares_a_column(r: &TokenRing, column: usize, strict: bool) -> bool {
+    if r.tok(column) != Some(SqlTok::Ident) { return false; }
+    let mut op = column + 1;
+    while r.tag(op) == TokTag::Member || r.tag(op) == TokTag::Not { op += 1; }
+    if r.tok(op) != Some(SqlTok::CompOp) { return false; }
+    let mut end = skip_comments(r, op + 1);
+    if r.tok(end) == Some(SqlTok::Ident) { return r.tok(end + 1) == Some(SqlTok::Comment); }
+    while r.tok(end) == Some(SqlTok::LParen) { end += 1; }
+    if !is_atom(r, end) { return false; }
+    end += 1;
+    while r.tok(end) == Some(SqlTok::RParen) { end += 1; }
+    (!strict && r.tok(end) == Some(SqlTok::Comment)) || (end..r.len).any(|k| r.tag(k) == TokTag::Terminator)
+}
+
+pub(super) fn skip_comments(r: &TokenRing, mut i: usize) -> usize {
     while r.tok(i) == Some(SqlTok::Comment) {
         i += 1;
     }

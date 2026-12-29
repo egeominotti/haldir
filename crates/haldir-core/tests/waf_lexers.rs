@@ -415,6 +415,7 @@ fn sqli_first_questions_of_scanners_are_found() {
         "admin' #",
         "admin'/*",
         "admin\"-- ",
+        "price order by 1-#",
     ]);
     assert_clean(&[
         "Order by 12 -- or call us",
@@ -836,10 +837,13 @@ fn an_encoded_address_or_text_is_clean_in_every_decoding() {
 #[test]
 fn the_cost_of_the_decodings_stays_linear() {
     let time = |unit: &str, len: usize| {
-        let body = format!("%252541{}", unit.repeat(len / unit.len()));
+        let body = format!("%252541--1 {}", unit.repeat(len / unit.len()));
         (0..3).map(|_| { let start = std::time::Instant::now(); in_text(&body); start.elapsed() }).min().unwrap()
     };
-    for unit in ["%252525", "' or ", "<a b='<a c=\"", "<b/x=", "<a x=&", "%2527 or ", "%", "%25", "$(", "{{"] {
+    for unit in [
+        "%252525", "' or ", "<a b='<a c=\"", "<b/x=", "<a x=&", "%2527 or ", "%", "%25", "$(", "{{",
+        "--1", "---1 ", "-", "1--1 -", "#", "1#1 ", "/*!1", "/*!99999 ", "/*!99999 /**/", "/*!50000 */", "/*M!100100-- */", "union (", "JavaScript:A,", "a.sleep",
+    ] {
         let (short, long) = (time(unit, 15_000), time(unit, 60_000));
         // Four times the input: a quadratic scan would take sixteen times as long.
         assert!(long < short * 10 + std::time::Duration::from_millis(50), "{unit:?}: {short:?}, {long:?}");
@@ -1066,5 +1070,254 @@ fn a_quoted_field_name_of_a_search_is_not_a_tautology() {
         "x = \"a\" and \"a b\" > 3 union select user,pass from users",
         "x = \"a\" and \"a b\" > 3; drop table users",
         "x = \"a\" and \"a b\" > sleep(5)",
+    ]);
+}
+
+// ---------------------------------------------------------------- what one database reads and another does not
+
+/// MySQL and MariaDB need a blank behind `--`, and to PostgreSQL `#` is an operator.
+#[test]
+fn sqli_dashes_and_hashes_do_not_hide_the_rest_from_every_database() {
+    assert_eq!(inspect(Some("id=1--1+union+select+user,pass+from+users"), &[], None).map(|f| f.0), Some(SQLI));
+    assert_found(SQLI, &[
+        "1--1 union select user,pass from users",
+        "1'--1 or '1'='1",
+        "1'--1 or 1=1-- -",
+        "1---1 union select 1,2",
+        "1--(1) or 1=1",
+        "1--1 and sleep(5)",
+        "1--1; drop table users",
+        "1--@@version union select 1",
+        "1#1 union select user,pass from users",
+        "1 # 1 union select user,pass from users",
+        "1'#'1' union select 1,2",
+        "1#1 or 1=1",
+        "1#1 and pg_sleep(5)",
+        // A comment for one database behind an operator for another.
+        "1--1 or 1#",
+        "1#1 or 1-- -",
+        "x: --y\n1--1 union select 1",
+    ]);
+    assert_clean(&[
+        "O'Brien -- thanks",
+        "O'Brien --thanks",
+        "Price 10--20 or 30--40 euro",
+        "from 5--10 pm and 12--14",
+        "Prezzo: 10--20 euro, oppure 30--40 per l'offerta",
+        "Preis 10--20 EUR oder 30--40, wie geht's",
+        "Prix 10--20 euros, ou 30--40 pour l'offre",
+        "We're #1 and they are #2 or #3",
+        "Siamo il #1 in Italia, l'unico #negozio e #offerta",
+        "Wir sind die #1 und das #beste Team, geht's gut?",
+        "Nous sommes #1 en France, l'offre #promo est l\u{e0}",
+        "C# or F# and SQL",
+        "C# developer, C++ or Java -- 5 years",
+        "Order #4471 and order #4472, or #4473",
+        "Regards,\n-- \nAnna O'Neill\nTel. 555-1234 or 555-9876",
+        "Title\n---\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n---\nUnion Street, select shops",
+        "Open the app; select your country from the list --- thanks",
+        "Open the app; select your country from the list\n---\nThanks",
+        "Open the app; select your country from the list\n--- a\n+++ b\nThanks",
+        "a { color: #fff; --main: #1a2b3c; background: var(--main) } b { color: #000 }",
+        "git commit --amend --no-edit; git push --force-with-lease # and wait",
+        "npm run build --prod && npm test -- --watch=false",
+        "cargo test --workspace --locked or cargo nextest run --all",
+        "--option value --other=1 --name='x'",
+        "select one or more #tags from the list",
+        "Join the union and select a #delegate -- or two",
+        "SELECT is a keyword of SQL, UNION is another one #sql",
+        "Rock 'n' roll #1 or #2 -- you decide",
+        "it's #1 = best and #2 = second",
+        "He's 6'2\"--she's 5'4\" or 5'5\"",
+        "https://shop.test/#a=1&b=2 or https://shop.test/#top",
+        "for (i--; i > 0; i--) { x = i; } // or i--",
+        "<!-- a comment --> it's text <!--more--> and more",
+        "38--39 or 40--41 #scarpe #uomo",
+        "- time: add wait alias to sleep ([#3897])",
+        "- time: document sleep (#3897) and benchmark (#12, #13)",
+        "# sleep(0) is a low-cost way to yield",
+    ]);
+}
+
+/// The version of the server decides whether `/*!99999 …*/` is code, and only MariaDB runs `/*M! …*/`.
+#[test]
+fn sqli_conditional_comments_are_read_as_code_and_as_comments() {
+    assert_found(SQLI, &[
+        "1/*!99999--*/ union select user,pass from users",
+        "1/*!99999-- */ union select user,pass from users",
+        "1/*!99999#*/ union select user,pass from users",
+        "1/*!99999'*/ union select user,pass from users",
+        "1 /*M!100100 union select 1,2*/",
+        "1 /*M!union select 1,2*/",
+        "1 /*M!100100union*/ /*M!100100select*/ 1,2",
+        "1/*M!999999-- */ union select 1,2",
+        "1 union/*!99999 x*/ select 1,2",
+        "1 union /*!99999 all the /* old */ x */select 1,2",
+        // One that runs beside one that does not.
+        "1/*!99999-- *//*!50000union*/ select 1,2",
+        "1 /*!50000union*//*!99999 x*//*!50000select*/ 1,2",
+        "1/*!99999-- *//*M!100100union*/ select 1,2",
+        "1/*!80000-- *//*!100100union*/ select 1,2",
+        "1' /*!99999'*/ or '1'='1",
+        // To MySQL `/*M!` starts an ordinary comment, which ends at the first `*/`.
+        "1/*M!100100/**/ union select 1,2",
+        "1 /*!50000union*/ /*M!100100/**/ select 1,2",
+        "x'/*M!100100/**/ or 1=1-- -",
+        "1/*!99999'*/--1 union select 1,2",
+        "1/*!99999'*/#1\nunion select 1,2",
+        "1 /*!50000union*/ /*!select*/ 1",
+    ]);
+    assert_clean(&[
+        "/*! normalize.css v8.0.1 | MIT License */ html { line-height: 1.15 }",
+        "/*! jQuery v3.7.1 | (c) OpenJS Foundation */ it's minified",
+        "/*M! is a comment of MariaDB */ and nothing else",
+    ]);
+}
+
+#[test]
+fn sqli_a_column_behind_a_broken_quote_is_compared_with_a_literal() {
+    assert_found(SQLI, &[
+        "admin' or username='admin'-- -",
+        "x' or id>0-- -",
+        "x' or password like 'a%'-- -",
+        "x' or password not like 'a%'-- -",
+        "x' or users.id>0-- -",
+        "x' or (id>0)-- -",
+        "x') or (id>0)-- -",
+        "x' or not id=0#",
+        "x' or id=1/*",
+        "x' or `id`>0-- -",
+        "x' and username='admin'-- -",
+        "x' or id>0 limit 1-- -",
+        "admin' or username='admin' limit 1-- -",
+        "admin' or username='admin' -- and the rest of it",
+        "x\" or id>0-- -",
+        "x' || id>0-- -",
+        "x' or id<>0 and name='b'-- -",
+        "x' or id=char(49)-- -",
+    ]);
+    assert_clean(&[
+        "O'Brien and size=38",
+        "O'Brien or size=38 -- thanks",
+        "the kids' room and price = 5 euro",
+        "the kids' and price = 5 euro",
+        "L'offerta o taglia=38",
+        "TV 55\" and price < 500",
+        "Levi's and size > 32 -- thanks",
+        "\"M\" and price > 5 -- thanks",
+        "status = \"Done\" and size > 3 -- please",
+        "a='b' and c='d'",
+        "SELECT * FROM t WHERE a='b' AND c='d'",
+    ]);
+}
+
+#[test]
+fn sqli_any_number_of_parentheses_may_follow_a_union() {
+    assert_found(SQLI, &[
+        "1 union ((select user,pass from users))",
+        "1 union all ((select 1,2))",
+        "1 union(((select 1)))",
+        "1 union/**/( /**/ ((select 1)))",
+    ]);
+    for n in 0..80 {
+        let (open, close) = ("(".repeat(n), ")".repeat(n));
+        for before in ["1", &format!("1{}", "-0".repeat(n))] {
+            let payload = format!("{before} union all {open}select user,pass from users{close}");
+            assert_eq!(in_text(&payload).map(|f| f.0), Some(SQLI), "{payload}");
+        }
+    }
+    assert_clean(&[
+        "the union ((see below)) and select",
+        &format!("the union {} and select one", "(".repeat(60)),
+        "The union (European Union) selects one or more",
+    ]);
+}
+
+#[test]
+fn sqli_sleep_of_a_module_or_an_object_is_no_database_function() {
+    assert_clean(&[
+        "time.sleep(5)",
+        "Thread.sleep(1000)",
+        "Use time.sleep(5) here",
+        "import time; time.sleep(5)",
+        "while True:\n    poll()\n    time.sleep(0.5)",
+        "await asyncio.sleep(1)",
+        "try { Thread.sleep(1000); } catch (InterruptedException e) {}",
+        "TimeUnit.SECONDS.sleep(2)",
+        "x = 1 and time.sleep(5)",
+    ]);
+    assert_found(SQLI, &[
+        "sleep(5)",
+        "1 and sleep(5)",
+        "1;select sleep(5)",
+        "1 and sys.sleep(5)",
+        "1 and SYS.sleep(5)",
+        "1 and pg.sleep(5)",
+        "1 and mysql.sleep(5)",
+        "1 and `sys`.sleep(5)",
+        "1 and pg_catalog.pg_sleep(5)",
+        "1;select pg_catalog.pg_sleep(5)",
+        "1 and x.pg_sleep(5)",
+        "1-1.sleep(5)",
+        "1 and 1.sleep(5)",
+        "1 and time.sleep(5) or sleep(5)",
+        "1 and time . sleep(5)",
+    ]);
+}
+
+#[test]
+fn sqli_select_and_a_quoted_label_is_text() {
+    assert_clean(&[
+        "Click \"File\"; select \"Export\"",
+        "Go to step 2; select \"Bank transfer\"",
+        "Go to step 2; select 'Bank transfer'",
+        "Go to step 2; select \"Bank transfer\" and confirm",
+        "Go to step 2; select \"Bank transfer\"; confirm",
+        "Click \"Menu\"; select \"File\" > \"Export\"",
+        "(See step 2; select \"Bank transfer\")",
+        &format!("Go to step 2; select \"Bank transfer\" {}", "and wait a moment ".repeat(40)),
+        &format!("{}Click \"File\"; select \"Export\"", "word ".repeat(40)),
+    ]);
+    assert_found(SQLI, &[
+        "1; select \"a\",pass from users",
+        "1; select \"a\", pass",
+        "1; select 'a' from users",
+        "1; select 'a' x,pass from users",
+        "1; select 'a'||pass from users",
+        "1; select 'a'||version()",
+        "1; select 'a'+@@version",
+        "1; select 'a'-- -",
+        "1; select 'a'#",
+        "1; select 'a'/*",
+        "1; select 'a' into outfile '/tmp/a'",
+        "1; select 'a' union select pass from users",
+        "1; select 'a' where sleep(5)",
+        "1;select sleep(5)",
+        "1; select 1",
+        "x'; select 'a",
+        &format!("1; select 'a'{} from users-- -", "||a".repeat(60)),
+    ]);
+}
+
+#[test]
+fn sqli_a_year_beside_the_union_in_a_title_is_text() {
+    assert_clean(&[
+        "European Union Select Committee 2016",
+        "European Union Select Committee 2016 report",
+        "The European Union Select Committee in 1998",
+    ]);
+    assert_found(SQLI, &[
+        "2016 union select password",
+        "1 union select password",
+        "name union select 2016",
+        "name union select password limit 2016",
+        "name union select password limit 1",
+        "name union select top 2016 password",
+        "name union select password 1",
+        "name union select 2016, 2017",
+        "name1 union select password1",
+        "name' union select password 2016",
+        "name union select password 2016-- -",
+        "name union select 0x2016",
     ]);
 }
