@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::http::header::{CONNECTION, HOST, HeaderName, HeaderValue, TRANSFER_ENCODING, UPGRADE};
-use axum::http::{Method, Request, Response, StatusCode, Version};
+use axum::http::{Request, Response, StatusCode, Version};
 use axum::response::IntoResponse as _;
 use bytes::Buf as _;
 use futures_util::{FutureExt as _, StreamExt as _};
@@ -148,13 +148,13 @@ impl Http3Conn {
         parts.extensions.insert(self.line.clone());
         parts.extensions.insert(ReceivedOverTls);
 
-        let ends = matches!(parts.method, Method::GET | Method::HEAD);
-        // If its end is still to come, who waits for that is counted: see `forward_upstream`.
-        let first = if ends { recv_stream.recv_data().now_or_never() } else { None };
-        let body = match first {
+        // Browsers send the end of a request without a body together with its head. If that of a `GET` is still to come, who
+        // waits for it is counted: see `forward_upstream`.
+        let body = match recv_stream.recv_data().now_or_never() {
             Some(Ok(None)) => Body::empty(),
             Some(Ok(Some(mut first))) => {
                 let first = first.copy_to_bytes(first.remaining());
+                self.line.moved(first.len());
                 spawn_h3_body_stream(Some(first), recv_stream, (self.line.clone(), self.receive.clone()), counted)
             }
             Some(Err(_)) => return None,

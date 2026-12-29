@@ -84,32 +84,33 @@ pub(crate) fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
     }
 }
 
-/// Validates and strips `Content-Length` on bodyless `GET`/`HEAD` requests to prevent
-/// HTTP/1.1 keep-alive request smuggling / desync against upstream pools.
+/// Validates `Content-Length` on requests without a body, which are `GET`, `HEAD` and those that are `empty`, to
+/// prevent HTTP/1.1 keep-alive request smuggling / desync against upstream pools. `GET` and `HEAD` lose it.
 pub(crate) fn sanitize_bodyless_content_length(
     method: &Method,
+    empty: bool,
     headers: &mut HeaderMap,
 ) -> Result<(), Response> {
-    if !matches!(*method, Method::GET | Method::HEAD) {
+    let is_read = matches!(*method, Method::GET | Method::HEAD);
+    if !is_read && !empty {
         return Ok(());
     }
-    if headers.contains_key(TRANSFER_ENCODING) {
+    if is_read && headers.contains_key(TRANSFER_ENCODING) {
         return Err(bad_request_close_response(
             "transfer-encoding not allowed on bodyless request",
         ));
     }
-    let invalid_cl = headers.get_all(CONTENT_LENGTH).iter().any(|val| {
-        val.to_str()
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            != Some(0)
-    });
-    if invalid_cl {
+    let is_zero = |val: &HeaderValue| val.to_str().ok().and_then(|s| s.trim().parse::<usize>().ok()) == Some(0);
+    if !headers.get_all(CONTENT_LENGTH).iter().all(is_zero) {
         return Err(bad_request_close_response(
             "invalid content-length on bodyless request",
         ));
     }
-    headers.remove(CONTENT_LENGTH);
+    let was_named = headers.remove(CONTENT_LENGTH).is_some();
+    // Some servers answer 411 to a method that normally has a body if nothing says that there is none.
+    if !is_read && (was_named || matches!(*method, Method::POST | Method::PUT | Method::PATCH)) {
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+    }
     Ok(())
 }
 

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use bytes::Buf as _;
 use futures_util::{FutureExt as _, StreamExt as _};
 use haldir_core::{CanaryEngine, DeploymentMode, HaldirConfig, KeyRing};
@@ -81,6 +81,11 @@ async fn server_process() {
             };
             UPLOADS.lock().await.push(format!("{ends} {all}"));
             all.to_string()
+        }))
+        .route("/framing", any(|headers: axum::http::HeaderMap, body: Bytes| async move {
+            let of = |name: &str| headers.get(name).and_then(|value| value.to_str().ok()).unwrap_or("none").to_owned();
+            let (chunked, length) = (of("transfer-encoding"), of("content-length"));
+            format!("{chunked} {length} {}", body.len())
         }))
         .route("/echo", post(|req: Request| async move { Body::from_stream(req.into_body().into_data_stream()) }))
         .route("/uploads", get(|| async { UPLOADS.lock().await.join(", ") }));
@@ -950,4 +955,35 @@ async fn the_memory_limit_bounds_the_connections_too() {
     endpoint.wait_idle().await;
     let (_endpoint, conn) = site.connect("127.0.4.1", site.addr, site.client(|_| {})).await;
     assert_eq!(visit(&http3(conn).await, "/", 0).await.as_deref(), Ok("ok"));
+}
+
+/// One request in a single packet, as browsers send those without a body: the status and what the app got.
+async fn framed(conn: &quinn::Connection, method: &str, length: Option<&str>, body: &[u8]) -> (u16, String) {
+    let mut requests = http3(conn.clone()).await;
+    let mut req = axum::http::Request::builder().method(method).uri("https://site/framing");
+    if let Some(length) = length { req = req.header("content-length", length); }
+    let mut stream = requests.send_request(req.body(()).expect("request")).await.expect("send");
+    if !body.is_empty() { stream.send_data(Bytes::copy_from_slice(body)).await.expect("part"); }
+    stream.finish().await.expect("end");
+    let status = stream.recv_response().await.expect("answer").status().as_u16();
+    let mut all = Vec::new();
+    while let Some(mut part) = stream.recv_data().await.expect("body") { all.extend_from_slice(&part.copy_to_bytes(part.remaining())); }
+    (status, String::from_utf8_lossy(&all).into_owned())
+}
+
+/// `OPTIONS` and `DELETE` with `Transfer-Encoding: chunked` get `411` or `400` from some apps.
+#[tokio::test(flavor = "current_thread")]
+async fn a_request_without_a_body_is_not_announced_as_chunked() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let site = Site::start(None);
+    for (method, length) in [("OPTIONS", "none"), ("DELETE", "none"), ("POST", "0"), ("PUT", "0")] {
+        let (_endpoint, conn) = site.connect("127.0.0.1", site.addr, site.client(|_| {})).await;
+        assert_eq!(framed(&conn, method, None, b"").await, (200, format!("none {length} 0")), "{method}");
+        let (_endpoint, conn) = site.connect("127.0.0.1", site.addr, site.client(|_| {})).await;
+        assert_eq!(framed(&conn, method, Some("5"), b"hello").await, (200, "none 5 5".to_owned()), "{method}");
+        // The app would take the next request for the missing body.
+        let (_endpoint, conn) = site.connect("127.0.0.1", site.addr, site.client(|_| {})).await;
+        let (status, got) = framed(&conn, method, Some("5"), b"").await;
+        assert!(status >= 400, "{method} without the body that it announces: {status} {got}");
+    }
 }

@@ -187,10 +187,11 @@ async fn forward_upstream(
     };
 
     let (mut parts, mut req_body) = req.into_parts();
-    if let Err(resp) = sanitize_bodyless_content_length(&parts.method, &mut parts.headers) {
+    let empty = req_body.is_end_stream();
+    if let Err(resp) = sanitize_bodyless_content_length(&parts.method, empty, &mut parts.headers) {
         return resp;
     }
-    if matches!(parts.method, Method::GET | Method::HEAD) && !req_body.is_end_stream() {
+    if matches!(parts.method, Method::GET | Method::HEAD) && !empty {
         // Its end can be in a later packet than its head. Whoever waits for that has a permit, and is counted.
         permit.place.wait_for_client();
         match permit.unless_reclaimed(is_empty(&mut req_body, state.body_read_timeout)).await {
@@ -252,7 +253,8 @@ async fn forward_upstream(
     *upstream_req.uri_mut() = uri;
     *upstream_req.headers_mut() = parts.headers;
     let upload = UploadProgress::default();
-    if !matches!(parts.method, Method::GET | Method::HEAD) {
+    // As a stream even an empty body goes out as `Transfer-Encoding: chunked`, which some apps refuse.
+    if !empty && !matches!(parts.method, Method::GET | Method::HEAD) {
         *upstream_req.body_mut() = upload.track(permit.bind_upload(req_body));
     }
 
