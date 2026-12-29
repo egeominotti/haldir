@@ -313,9 +313,11 @@ async fn slow_pages_for_many_addresses_do_not_keep_a_visitor_out() {
 }
 
 /// The same with uploads that go on slowly. One such client is a visitor on a slow line, but not hundreds with several.
+/// On a busy machine some of them stand still for half a second, and another one gets the place. Then none is old enough
+/// after 10 s, and what tells the crowd is that they have wanted several things for 15.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_uploads_from_many_addresses_do_not_keep_a_visitor_out() {
-    visitors_among("/upload", PERMITS * 2 / 3, 8, Duration::from_secs(12), Duration::from_millis(900)).await;
+    visitors_among("/upload", PERMITS * 2 / 3, 8, Duration::from_secs(16), Duration::from_millis(900)).await;
 }
 
 /// Each request that waits costs memory. Of 1,280 requests 64 have a permit and 512 may wait, eight for each permit; the

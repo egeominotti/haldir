@@ -2,7 +2,7 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
-## Corrections After `v0.3.9` (unreleased)
+## Corrections After `v0.3.9` (`v0.3.10`)
 
 GitHub's runners moved to Ubuntu 26.04 (Linux 7.0), which no test VM had. CI failed there on three tests after the release:
 
@@ -19,6 +19,11 @@ A siege with visitors over HTTP/3 (12 visitors, page and ten pictures, 100 ms, a
 A connection with more than 4,096 frames of unknown types per second is closed by `h3` (`H3_EXCESSIVE_LOAD`). Its own client sends one with each request, so a load test with one connection meets that limit; browsers do not.
 
 `bodies_arrive_as_they_were_sent` failed once in about 250 runs, with code that says that a request may be sent again: on a line that loses packets, the head of a small request can wait in the client behind the large ones for longer than the 5 s that Haldir gives it. The test sends it again now, as browsers do.
+
+Two more tests failed once each on GitHub's four processors, and again on two crowded ones of a VM:
+
+- `slow_uploads_from_many_addresses_do_not_keep_a_visitor_out` looked after 12 s, when a crowd is known by places that are 10 s old. Without processor time the uploads stand still for more than the 500 ms of `SHORT`, take each other's places, and none gets that old. Such a crowd is known after 15 s, by `wants_several`, as intended. The test looks after 16 s; the one with slow pages, whose places cannot change hands, still looks after 12. Smaller parts at shorter intervals were tried first and made it worse (11 failures in 72 runs instead of 2): they cost the processor time that was missing.
+- `test_inline_proxy_benign_passthrough_and_tarpit_bulkhead_isolation` measured a single request, which took 64 ms instead of 50. It takes the fastest of five now, all while the tarpit is full (240 of 240 runs instead of 233).
 
 `idle_h2_connections_do_not_lock_new_visitors_out` built its 73 clients one after the other, which took longer than the idle timeout on GitHub's runners. `cargo` 1.101 puts programs elsewhere, so `sentinel_sidecar_e2e` asks it for the path. A random case of `haldir_canary_tokens_never_survive` found a token that stayed readable in the audit log; see `looks_like_base64url`.
 
