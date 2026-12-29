@@ -123,17 +123,19 @@ pub fn mint_polymorphic_bait(
     }
 }
 
-/// Builds the sanitized HTML suffix containing the node-varied comment, off-screen
+/// Builds the sanitized HTML suffix containing the node-varied comment, hidden off-screen
 /// `aria-hidden="true"` `rel="nofollow"` anchor, and non-URL JSON-LD `PropertyValue` block.
 pub(crate) fn build_stealth_html_suffix(
     node_secret: &[u8; 32], html_comment: &str, stealth_path: &str,
     json_ld_api_key: &str, allowed_origin: &str,
 ) -> Bytes {
     let anchor_label = stealth_anchor_label(node_secret);
+    // A `Content-Security-Policy` can forbid `style` attributes. `hidden` works under every policy, and stands on an element
+    // around the link because sites give their links a `display` of their own, which would undo it.
     let (ld_type, ld_name, ld_prop_name) = stealth_json_ld_metadata(node_secret);
     let base_suffix = format!(
         "\n{html_comment}\n\
-<a href=\"{stealth_path}\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\" style=\"position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden\">{anchor_label}</a>"
+<span hidden><a href=\"{stealth_path}\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\" style=\"position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden\">{anchor_label}</a></span>"
     );
     // Strictly non-URL PropertyValue JSON-LD block (zero crawlable url/sameAs/target fields
     // and zero outbound http(s) references so search crawlers stay 0.00% FP and sanitizer passes).

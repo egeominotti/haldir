@@ -85,7 +85,7 @@ pub fn render_bait_snippet_with(
     match format {
         BaitFormat::Wordpress => render_wp_mu_plugin_with(token, stealth_path, comment),
         BaitFormat::Html => format!(
-            "<link rel=\"describedby\" href=\"{stealth_path}\">\n{comment}\n<a href=\"{stealth_path}\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\" style=\"position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden\">{anchor_label}</a>\n"
+            "<link rel=\"describedby\" href=\"{stealth_path}\">\n{comment}\n<span hidden><a href=\"{stealth_path}\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\" style=\"position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden\">{anchor_label}</a></span>\n"
         ),
         BaitFormat::Nginx => format!(
             "# Include in the `location` block that has `proxy_pass` (works for ANY backend without app code).\n\

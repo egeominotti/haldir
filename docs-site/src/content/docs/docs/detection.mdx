@@ -87,7 +87,7 @@ In `forward_auth`, `/_haldir/check` emits `Link: <<stealth_path>>; rel="describe
 | `/.well-known/agent.json` | Synthesizes agent capability card pointing `endpoints.diagnostics` to `<stealth_prefix>/<token>` (on upstream `404`) | Autonomous agent discovery |
 | `/llms.txt` | Synthesizes markdown service index linking to `<stealth_prefix>/<token>` (on upstream `404`) | LLM documentation crawlers |
 | `/sitemap.xml` | Lists `<stealth_prefix>/<token>` alongside root/API discovery paths (on upstream `404`) | Automated sitemap crawlers |
-| Off-screen HTML anchor | `<a href="<stealth_prefix>/<token>" rel="nofollow" aria-hidden="true" tabindex="-1">` with neutral node-varied label (`manifest`/`schema`/`metadata`/`spec`) at `-9999px` | Headless DOM/accessibility scrapers |
+| Off-screen HTML anchor | `<a href="<stealth_prefix>/<token>" rel="nofollow" aria-hidden="true" tabindex="-1">` with neutral node-varied label (`manifest`/`schema`/`metadata`/`spec`) at `-9999px`, inside a `hidden` element so that it stays out of sight under a strict `Content-Security-Policy` too | Headless DOM/accessibility scrapers |
 | RFC 8288 `Link` & `X-Request-Id` | Appends `Link: <<stealth_prefix>/<token>>; rel="describedby"` (preserving upstream `Link`) and sets `X-Request-Id` when absent | API/agent header parsers |
 | Neutral HTML comment | Node-varied build metadata comment (e.g. `<!-- v:<token> ref:<stealth_prefix>/<token> -->`) with zero fixed phrases | LLM prompt-following agents |
 | Non-URL JSON-LD & JSON `_trace` | Node-varied `<script type="application/ld+json">` (`urn:schema:org:` `PropertyValue`, zero clickable URLs; `0.00%` FP on verified Googlebot benchmark suites) + opt-in `http.inject_json_canaries` `_trace` object | Structured-data & JSON API scrapers |

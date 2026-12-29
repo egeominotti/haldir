@@ -751,3 +751,17 @@ async fn test_inline_html_bait_goes_into_documents_only() {
     let _ = stop.send(true);
     let _ = app_stop.send(true);
 }
+
+/// `style-src 'self'` makes browsers ignore `style` attributes, and nothing else may then show the link.
+#[tokio::test]
+async fn test_inline_html_trap_link_is_hidden_without_its_style() {
+    let (app, app_stop) = app_with_fragments("default-src 'none'; style-src 'self'").await;
+    let (addr, stop) = haldir_with_bait(app).await;
+    let page = reqwest::get(format!("http://{addr}/page")).await.expect("page").text().await.expect("text");
+    let (before, link) = page.split_once("<a href=").expect("the trap link");
+    assert!(before.ends_with("<span hidden>"), "only the style hides the link: {page}");
+    assert!(link.contains("</a></span>"), "{page}");
+    assert_eq!(page.matches("<span").count(), 1, "{page}");
+    let _ = stop.send(true);
+    let _ = app_stop.send(true);
+}
