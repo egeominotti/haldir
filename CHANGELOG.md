@@ -7,13 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.11] - 2026-12-29
+
+Haldir holds out much better against a large attack. In a siege with 24 kinds of attack at once from 2,000 addresses, on four processors with 512 MB, visitors got 97 % of their pages instead of 76 %, in half the time.
+
+### Upgrade notes
+
+- **Nothing to configure.** The database and the unit file stay as they are, and a rollback to 0.3.10 needs no steps.
+- **Memory:** at rest Haldir takes about 1.5 MB more than before. With less than 512 MB (`MemoryMax`, or the limit of a container) a large attack still costs visitors many pages: 256 MB gives too few places for them, and 128 MB hardly any.
+- **If you build Haldir yourself** from another directory than that of the repository, or for ARM, see *Allocator* in `docs/RELIABILITY.md`. For musl, the linker needs `libgcc`, which comes with `gcc`.
+
 ### Added
 
 - **During an attack, whoever costs most waits behind everybody else.** Haldir now measures how much processor time each address uses. When the processors are full, those that use far more than the others have to wait for their turn, and visitors go first. That needs no rule for the kind of attack, and nobody is banned for it. Without an attack nothing changes. If a proxy in front of Haldir is not in `trusted_proxies`, all its visitors count as one address here too. New metrics: `haldir_http_processor_share_per_client`, `haldir_http_processor_wait_seconds`, `haldir_http_turns_put_off_total`.
 
 ### Changed
 
-- **Another allocator on Linux.** During a heavy attack, two fifths of the processor time went to waiting for memory, because the allocator of musl lets only one thread in at a time. Haldir has `jemalloc` built in now, and refuses the huge pages of Linux.
+- **Another allocator on Linux.** During a heavy attack, two fifths of the processor time went to waiting for memory, because the allocator of musl lets only one thread in at a time. Haldir has `jemalloc` built in now, and refuses the huge pages of Linux. Large downloads are also faster: eight at once on four processors had about 3,000 MB/s instead of 800.
 
 ### Fixed
 
