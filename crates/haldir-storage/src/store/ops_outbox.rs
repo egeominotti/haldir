@@ -83,6 +83,34 @@ fn claim_due(
     Ok(out)
 }
 
+/// Commands that were never tried and became due after `after`, the time and row of the last one that is
+/// known: what the drivers of this host can be told while a remote one is waited for. A row that cannot
+/// be read is left to [`claim_due`].
+pub(super) fn op_claim_untried(
+    conn: &Connection,
+    (after_ms, after_row): (u64, i64),
+    now_ms: u64,
+    limit: usize,
+) -> Result<Vec<OutboxRow>, StorageError> {
+    let now_i64 = u64_to_i64("enforcement_outbox.next_attempt_ms", now_ms)?;
+    let after_ms = u64_to_i64("enforcement_outbox.next_attempt_ms", after_ms)?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {OUTBOX_COLUMNS}
+         FROM enforcement_outbox
+         WHERE status = 'pending' AND (next_attempt_ms, id) > (?1, ?2) AND next_attempt_ms <= ?3
+               AND attempts = 0 AND tried_for_ms IS NOT created_at_ms
+         ORDER BY next_attempt_ms, id
+         LIMIT ?4"
+    ))?;
+    let mut rows = stmt.query(params![after_ms, after_row, now_i64, limit])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.extend(decode_outbox_row(row, row.get(0)?).ok());
+    }
+    Ok(out)
+}
+
 pub(super) fn decode_outbox_row(row: &rusqlite::Row<'_>, id: i64) -> Result<OutboxRow, StorageError> {
     let idempotency_key = read_fixed_blob::<32>(row, 2, "enforcement_outbox", "idempotency_key")?;
     let action: EnforcementAction = read_json_col(row, 3)?;
@@ -205,6 +233,8 @@ fn command_time(created_at_ms: Option<u64>) -> Result<Option<i64>, StorageError>
 }
 
 /// `created_at_ms` as for [`op_ack_outbox`]. An empty `accepted_by` leaves the stored names alone.
+/// An attempt that does not `count` only puts the command off.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn op_nack_outbox(
     conn: &Connection,
     id: i64,
@@ -213,6 +243,7 @@ pub(super) fn op_nack_outbox(
     max_attempts: u32,
     err: &str,
     accepted_by: &[String],
+    counts: bool,
 ) -> Result<(), StorageError> {
     let created_i64 = command_time(created_at_ms)?;
     let accepted =
@@ -220,14 +251,15 @@ pub(super) fn op_nack_outbox(
     let next_i64 = u64_to_i64("enforcement_outbox.next_attempt_ms", next_attempt_ms)?;
     let mut stmt = conn.prepare_cached(
         "UPDATE enforcement_outbox
-         SET attempts = attempts + 1,
+         SET attempts = attempts + ?7,
              next_attempt_ms = ?1,
              last_error = ?2,
-             status = CASE WHEN attempts + 1 >= ?3 THEN 'dead_letter' ELSE 'pending' END,
+             status = CASE WHEN ?7 = 1 AND attempts + 1 >= ?3 THEN 'dead_letter' ELSE 'pending' END,
              accepted_by = COALESCE(?5, CASE WHEN tried_for_ms = created_at_ms THEN accepted_by END),
              tried_for_ms = created_at_ms
          WHERE id = ?4 AND status = 'pending' AND created_at_ms = COALESCE(?6, created_at_ms)",
     )?;
-    stmt.execute(params![next_i64, err, i64::from(max_attempts), id, accepted, created_i64])?;
+    let max_i64 = i64::from(max_attempts);
+    stmt.execute(params![next_i64, err, max_i64, id, accepted, created_i64, counts])?;
     Ok(())
 }

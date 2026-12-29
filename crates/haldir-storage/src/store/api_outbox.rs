@@ -32,6 +32,7 @@ impl SqliteStore {
             max_attempts,
             err: err.to_owned(),
             accepted_by: accepted_by.to_vec(),
+            counts: true,
             reply,
         })
     }
@@ -52,8 +53,42 @@ impl SqliteStore {
             max_attempts,
             err: err.to_owned(),
             accepted_by: accepted_by.to_vec(),
+            counts: true,
             reply,
         })
         .await
+    }
+
+    /// As [`SqliteStore::nack_claimed_async`] for a driver that asked to be tried later: that is no
+    /// failed attempt, however often it happens.
+    pub async fn postpone_claimed_async(
+        &self,
+        row: &OutboxRow,
+        next_attempt_ms: u64,
+        reason: &str,
+        accepted_by: &[String],
+    ) -> Result<(), StorageError> {
+        self.call_async(|reply| StoreMsg::NackOutbox {
+            id: row.id,
+            created_at_ms: Some(row.created_at_ms),
+            next_attempt_ms,
+            max_attempts: u32::MAX,
+            err: reason.to_owned(),
+            accepted_by: accepted_by.to_vec(),
+            counts: false,
+            reply,
+        })
+        .await
+    }
+
+    /// Commands that no driver was tried for and that became due after `after`, the due time and the row
+    /// of the last one that is known. They stay as they are.
+    pub async fn claim_untried_async(
+        &self,
+        after: (u64, i64),
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<OutboxRow>, StorageError> {
+        self.call_async(|reply| StoreMsg::ClaimUntried { after, now_ms, limit, reply }).await
     }
 }

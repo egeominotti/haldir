@@ -5,7 +5,7 @@
  * HaldirRouter.tla has one enforcer that is healthy or not and assumes, through
  * WF_vars(DeliverOutbox(c)), that every pending command keeps being tried. What
  * that takes when sinks fail one by one is checked here. Refined by the claim
- * query in haldir-storage (store/ops_outbox.rs) and by OutboxWorker::run_once.
+ * query in haldir-storage (store/ops_outbox.rs) and by OutboxWorker::run_once (round.rs).
  *
  *   - `fresh`     commands never tried, oldest first
  *   - `retries`   commands tried before, longest due first: a failed attempt and
@@ -125,16 +125,22 @@ Tell(c) ==
     /\ called_late' = (called_late \/ (over[c] /\ Todo(c) /= {}))
     /\ UNCHANGED <<over, up, saves>>
 
-(* Rows leave the queue by `fresh2` and `rest`, the queues without `c`. *)
+(*
+ * Rows leave the queue by `fresh2` and `rest`, the queues without `c`. A sink that does not take
+ * the command may also ask to be tried later, because it is busy with something else. Such an
+ * attempt is not counted: the command is `postponed`, not a step nearer to being given up.
+ *)
 Attempt(c, fresh2, rest) ==
+    \E postponed \in BOOLEAN :
     LET done == over[c] \/ Took(c) = Todo(c)
-        last == attempts[c] + 1 >= MaxAttempts
+        last == attempts[c] + 1 >= MaxAttempts /\ ~postponed
     IN
+        /\ postponed => ~done
         /\ saves /\ Tell(c)
         /\ fresh' = fresh2
         /\ retries' = IF done \/ last THEN rest ELSE Append(rest, c)
         /\ dead' = IF ~done /\ last THEN dead \cup {c} ELSE dead
-        /\ attempts' = [attempts EXCEPT ![c] = IF done THEN 0 ELSE @ + 1]
+        /\ attempts' = [attempts EXCEPT ![c] = IF done THEN 0 ELSE IF postponed THEN @ ELSE @ + 1]
 
 (*
  * The result cannot be saved, so the row is claimed again. The worker remembers who has the
@@ -147,8 +153,9 @@ Unsaved(c, fresh2, retries2) ==
 
 (*
  * The drivers of this host get every claimed command before a remote sink is asked
- * about any of them. A remote sink can take its whole timeout for each command, and
- * commands left for the next batch when time is up stay in their queue.
+ * about any of them, and those that are saved later while the remote sinks are waited for. A
+ * remote sink can take its whole timeout for each command, and commands left for the next
+ * batch when time is up stay in their queue.
  *)
 TellHost(c) ==
     /\ c \in Range(fresh) \cup Range(retries)

@@ -61,6 +61,8 @@ pub(crate) struct Attempt {
     /// Names of the enforcers that have the command, now or from an earlier attempt.
     pub(crate) accepted_by: Vec<String>,
     pub(crate) errors: Vec<String>,
+    /// Why a driver asked to be tried later.
+    pub(crate) later: Option<String>,
 }
 
 impl Attempt {
@@ -74,13 +76,17 @@ impl Attempt {
         let known = left_over.remove(&(row.id, row.created_at_ms));
         let unsaved = known.as_ref().is_some_and(|known| known.unsaved);
         let accepted_by = known.map_or_else(|| row.accepted_by.clone(), |known| known.accepted_by);
-        Self { row, cmd, host_told: false, unsaved, lifted: false, accepted_by, errors: Vec::new() }
+        Self { row, cmd, host_told: false, unsaved, lifted: false, accepted_by, errors: Vec::new(), later: None }
+    }
+
+    pub(crate) fn id(&self) -> (i64, u64) {
+        (self.row.id, self.row.created_at_ms)
     }
 
     /// Remembers who has the command until the row is claimed again.
-    pub(crate) fn leave(self, unsaved: bool, left_over: &mut LeftOver) {
-        let known = Known { accepted_by: self.accepted_by, unsaved: unsaved || self.unsaved };
-        left_over.insert((self.row.id, self.row.created_at_ms), known);
+    pub(crate) fn leave(&self, unsaved: bool, left_over: &mut LeftOver) {
+        let known = Known { accepted_by: self.accepted_by.clone(), unsaved: unsaved || self.unsaved };
+        left_over.insert(self.id(), known);
     }
 
     pub(crate) fn is_over(&self, now_ms: u64) -> bool {
@@ -127,29 +133,38 @@ impl Attempt {
                 let anchored = enforcer.anchors_ttl_at_delivery().then(|| at_delivery(&self.cmd, clock_ms()));
                 enforcer.execute(anchored.as_ref().unwrap_or(&self.cmd)).await.map(|()| true)
             };
-            let error = match tokio::time::timeout(timeout, tell).await {
-                Ok(Ok(true)) => None,
+            match tokio::time::timeout(timeout, tell).await {
+                Ok(Ok(true)) => self.note(driver, Ok(())),
                 Ok(Ok(false)) => {
                     self.lifted = true;
                     return;
                 }
-                Ok(Err(err)) => Some(format!("{name}: {err}")),
-                Err(_) => Some(format!("{name}: timed out after {}ms", timeout.as_millis())),
-            };
-            metrics::counter!(
-                "haldir_enforcer_deliveries_total",
-                "enforcer" => name,
-                "status" => if error.is_none() { "ok" } else { "error" }
-            )
-            .increment(1);
-            match error {
-                Some(error) => {
-                    driver.refused.notify_one();
-                    self.errors.push(error);
-                }
-                None if !accepted => self.accepted_by.push(name.to_owned()),
-                None => {}
+                Ok(Err(err)) => self.note(driver, Err(err)),
+                Err(_) => self.note(driver, Err(EnforceError::TimedOut(timeout.as_millis()))),
             }
         }
+    }
+
+    /// Takes down what came of telling `driver`.
+    pub(crate) fn note(&mut self, driver: &Driver, answer: Result<(), EnforceError>) {
+        let name = driver.enforcer.name();
+        let status = match answer {
+            Ok(()) => {
+                if !self.accepted_by.iter().any(|known| known == name) {
+                    self.accepted_by.push(name.to_owned());
+                }
+                "ok"
+            }
+            Err(err @ EnforceError::TryLater(_)) => {
+                self.later = Some(format!("{name}: {err}"));
+                "later"
+            }
+            Err(err) => {
+                driver.refused.notify_one();
+                self.errors.push(format!("{name}: {err}"));
+                "error"
+            }
+        };
+        metrics::counter!("haldir_enforcer_deliveries_total", "enforcer" => name, "status" => status).increment(1);
     }
 }

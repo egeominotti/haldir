@@ -18,7 +18,7 @@ use super::ops_ops::{
     op_requeue_dead_letter_outbox, op_requeue_unexpired_dead_letters,
 };
 use super::ops_outbox::{
-    op_ack_outbox, op_claim_pending_outbox, op_list_active_delivered_enforcements,
+    op_ack_outbox, op_claim_pending_outbox, op_claim_untried, op_list_active_delivered_enforcements,
     op_nack_outbox,
 };
 use super::ops_peer::op_record_peer_sync_durable;
@@ -70,6 +70,9 @@ pub(super) fn writer_loop(
                 limit,
                 reply,
             } => reply.send(op_claim_pending_outbox(&conn, now_ms, limit)),
+            StoreMsg::ClaimUntried { after, now_ms, limit, reply } => {
+                reply.send(op_claim_untried(&conn, after, now_ms, limit))
+            }
             StoreMsg::ListActiveDeliveredEnforcements { now_ms, reply } => {
                 reply.send(op_list_active_delivered_enforcements(&conn, now_ms))
             }
@@ -131,9 +134,10 @@ pub(super) fn writer_loop(
                 max_attempts,
                 err,
                 accepted_by,
+                counts,
                 reply,
             } => reply.send(op_nack_outbox(
-                &conn, id, created_at_ms, next_attempt_ms, max_attempts, &err, &accepted_by,
+                &conn, id, created_at_ms, next_attempt_ms, max_attempts, &err, &accepted_by, counts,
             )),
             StoreMsg::SaveVfsOverlay {
                 session_id,

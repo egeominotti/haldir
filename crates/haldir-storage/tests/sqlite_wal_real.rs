@@ -1324,6 +1324,25 @@ async fn test_repeated_ban_is_saved_and_told_when_the_first_one_ends() {
     assert_eq!((saved_end(third + 180_000), deliver(third + 2 * hour_ms)), (None, vec![]));
 }
 
+/// A driver that asked for time has not failed, however often it asks.
+#[tokio::test]
+async fn test_postponed_command_uses_up_no_attempts() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = SqliteStore::open(&dir.path().join("postpone.sqlite")).expect("open store");
+    let ip = IpAddr::V4(Ipv4Addr::new(119, 156, 99, 158));
+    let (trip, cmd, audit) = sample_trip_and_audit(ip, CanaryId([0x42; 8]), 1_000, 1, 3_600);
+    store.record_trip_and_enqueue_atomic(&trip, &[cmd], &audit).expect("enqueue");
+    for round in 0..50 {
+        let rows = store.claim_pending_outbox(1_000 + round * 10, 10).expect("claim");
+        assert_eq!((rows.len(), rows[0].attempts), (1, 0), "round {round}");
+        assert_eq!(rows[0].retried, round > 0, "it waits with the retries");
+        store.postpone_claimed_async(&rows[0], 1_010 + round * 10, "busy", &["other".to_owned()]).await.expect("postpone");
+    }
+    let row = store.claim_pending_outbox(9_000, 10).expect("claim").remove(0);
+    assert_eq!((row.accepted_by, row.last_error.as_deref()), (vec!["other".to_owned()], Some("busy")));
+    assert_eq!(store.claim_untried_async((0, 0), 9_000, 10).await.expect("untried"), []);
+}
+
 #[test]
 fn test_dead_letter_local_ban_durability_unban_and_unexpired_self_heal_requeue() {
     let dir = TempDir::new().expect("tempdir");

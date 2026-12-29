@@ -3,24 +3,32 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use haldir_core::{EnforcementAction, EnforcementCommand, canonical_ip};
 use ipnet::IpNet;
-use reqwest::header::{CONTENT_TYPE, HeaderValue};
+use reqwest::header::HeaderValue;
+use tokio::time::Instant;
 
 use crate::ban_table::{canonicalize_net, is_allowlisted, is_prefix_exempt};
 use crate::sinks::{build_sink_http_client, effective_ttl_secs, validate_http_url};
-use crate::{EnforceError, Enforcer, EntryKeeper, encode_hex_lower};
+use crate::{EnforceError, Enforcer, EntryKeeper};
 
+#[path = "cloudflare_change.rs"]
+mod change;
 #[path = "cloudflare_release.rs"]
 mod release;
+
+use change::Change;
 
 /// Default Cloudflare REST API v4 base URL.
 pub const DEFAULT_CLOUDFLARE_API_BASE_URL: &str = "https://api.cloudflare.com/client/v4";
 
 /// How the comment of every item begins that Haldir adds. No other item is ever removed.
 const ITEM_MARK: &str = "haldir:";
+/// How long to wait for one change of the list, less than the worker gives to a driver.
+const PATIENCE: Duration = Duration::from_secs(12);
 
 /// Pushes confirmed `DropIp` addresses into a Cloudflare WAF custom IP list, and removes them when
 /// the ban ends or is lifted.
@@ -29,7 +37,9 @@ pub struct CloudflareListEnforcer {
     lists_url: String,
     items_url: String,
     /// The last change of the list that may not be finished yet.
-    operation: Mutex<Option<String>>,
+    last_change: Mutex<Option<Change>>,
+    /// When the next one may be sent.
+    next_change: Mutex<Instant>,
     /// Requests since the last pause, see [`EntryKeeper::pause`].
     requests: AtomicU64,
     account_id: String,
@@ -86,7 +96,8 @@ impl CloudflareListEnforcer {
             client,
             lists_url,
             items_url,
-            operation: Mutex::new(None),
+            last_change: Mutex::new(None),
+            next_change: Mutex::new(Instant::now()),
             requests: AtomicU64::new(0),
             account_id,
             list_id,
@@ -125,25 +136,6 @@ impl CloudflareListEnforcer {
         let ttl = effective_ttl_secs(cmd.ttl_secs, Some(action_ttl));
         (ttl > 0).then_some((target, ttl))
     }
-
-    async fn send_command(&self, cmd: &EnforcementCommand) -> Result<(), EnforceError> {
-        let Some((target, ttl)) = self.target(cmd) else {
-            return Ok(());
-        };
-        let until = (cmd.created_at_ms / 1_000).saturating_add(ttl);
-        let key_prefix = encode_hex_lower(&cmd.idempotency_key[..8]);
-        let payload = serde_json::json!([{
-            "ip": target,
-            "comment": format!("{ITEM_MARK}{key_prefix} ttl={ttl}s until={until}"),
-        }]);
-        let body = serde_json::to_vec(&payload)?;
-
-        let request = self.client.post(&self.items_url);
-        let request = request.header(CONTENT_TYPE, HeaderValue::from_static("application/json")).body(body);
-        let accepted = self.send(request).await?;
-        self.remember_operation(accepted).await;
-        Ok(())
-    }
 }
 
 impl Enforcer for CloudflareListEnforcer {
@@ -155,7 +147,10 @@ impl Enforcer for CloudflareListEnforcer {
         &'a self,
         cmd: &'a EnforcementCommand,
     ) -> Pin<Box<dyn Future<Output = Result<(), EnforceError>> + Send + 'a>> {
-        Box::pin(self.send_command(cmd))
+        Box::pin(async move {
+            let mut answers = self.put_on_list(std::slice::from_ref(cmd), PATIENCE).await;
+            answers.pop().unwrap_or(Ok(()))
+        })
     }
 
     fn entries(&self) -> Option<&dyn EntryKeeper> {

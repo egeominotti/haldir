@@ -15,13 +15,17 @@ use crate::ban_table::canonicalize_net;
 pub struct Release {
     /// An address as /32 or /128, or a network.
     pub target: IpNet,
-    /// An operator lifted the ban. Otherwise its time is over, and what another node added to a
-    /// shared list for a later ban stays.
+    /// Whatever Haldir added has to go: an operator lifted the ban, or the end in the entry is known to
+    /// be wrong. Otherwise the time of the ban is over, and what another node added to a shared list
+    /// for a later ban stays.
     pub unban: bool,
 }
 
 /// Targets whose entry stays for another ban, with the time in milliseconds when that one ends.
 pub type StillBanned = Vec<(IpNet, u64)>;
+
+/// What came of each of several commands.
+pub type Answers<'a> = Pin<Box<dyn Future<Output = Vec<Result<(), EnforceError>>> + Send + 'a>>;
 
 /// What [`OutboxWorker`](crate::OutboxWorker) has to know of a driver to take its entries back
 /// (`formal/tla/HaldirRelease.tla`). Its name must be one of [`haldir_storage::ENTRY_DRIVERS`]:
@@ -69,6 +73,21 @@ pub trait EntryKeeper: Send + Sync {
         _cmds: &'a [EnforcementCommand],
     ) -> Pin<Box<dyn Future<Output = Result<(), EnforceError>> + Send + 'a>> {
         Box::pin(async { Err(EnforceError::Transport("makes one entry at a time".to_owned())) })
+    }
+
+    /// Whether [`Self::tell_all`] is to be used: a remote service that takes many commands in one request.
+    fn takes_many(&self) -> bool {
+        false
+    }
+
+    /// Carries out all of `cmds`, taking no longer than `within`, and returns what came of each, in the
+    /// same order. [`EnforceError::TryLater`] for those there was no time for.
+    fn tell_all<'a>(
+        &'a self,
+        _cmds: &'a [EnforcementCommand],
+        _within: Duration,
+    ) -> Answers<'a> {
+        Box::pin(async { Vec::new() })
     }
 
     /// The targets that have an entry. Only for a driver whose place somebody else can fill with old

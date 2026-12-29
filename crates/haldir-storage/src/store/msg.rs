@@ -68,6 +68,12 @@ pub(super) enum StoreMsg {
         limit: usize,
         reply: Reply<Vec<OutboxRow>>,
     },
+    ClaimUntried {
+        after: (u64, i64),
+        now_ms: u64,
+        limit: usize,
+        reply: Reply<Vec<OutboxRow>>,
+    },
     ListActiveDeliveredEnforcements {
         now_ms: u64,
         reply: Reply<Vec<EnforcementCommand>>,
@@ -156,6 +162,7 @@ pub(super) enum StoreMsg {
         max_attempts: u32,
         err: String,
         accepted_by: Vec<String>,
+        counts: bool,
         reply: Reply<()>,
     },
     SaveVfsOverlay {

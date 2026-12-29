@@ -141,6 +141,7 @@ impl SqliteStore {
             max_attempts,
             err,
             accepted_by: Vec::new(),
+            counts: true,
             reply,
         })
     }
@@ -160,6 +161,7 @@ impl SqliteStore {
             max_attempts,
             err,
             accepted_by: Vec::new(),
+            counts: true,
             reply,
         })
         .await

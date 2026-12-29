@@ -14,6 +14,7 @@ mod firewall_nft;
 pub mod pq_sign;
 mod release;
 mod restore;
+mod round;
 mod save;
 mod signing_secrets;
 pub mod sinks;
@@ -37,7 +38,7 @@ pub use haldir_ebpf_common::XdpStats;
 pub use ban_table::{
     ActiveBanInfo, ApplyOutcome, BanTable, BanVerdict, LocalBanEnforcer, RemainingBans,
 };
-pub use entries::{EntryKeeper, Release, StillBanned};
+pub use entries::{Answers, EntryKeeper, Release, StillBanned};
 pub use firewall::FirewallCommandEnforcer;
 pub use firewall_nft::render_nft_bootstrap;
 pub use pq_sign::{
@@ -82,6 +83,12 @@ pub enum EnforceError {
     FirewallCommand { program: &'static str, reason: String },
     #[error("ebpf map error: {0}")]
     Ebpf(String),
+    /// The target is busy, for example with a change that somebody else has asked for. Neither it nor the
+    /// command is to blame, so [`OutboxWorker`] does not count the attempt.
+    #[error("not possible yet: {0}")]
+    TryLater(String),
+    #[error("timed out after {0}ms")]
+    TimedOut(u128),
     #[error("storage error: {0}")]
     Storage(#[from] StorageError),
 }

@@ -4,22 +4,21 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use haldir_core::EnforcementCommand;
 use ipnet::IpNet;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
-use reqwest::{RequestBuilder, StatusCode, Url};
+use reqwest::header::AUTHORIZATION;
+use reqwest::{Method, RequestBuilder, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use tracing::warn;
+use tokio::time::Instant;
 
-use super::{CloudflareListEnforcer, ITEM_MARK, validate_id_segment};
+use super::{CloudflareListEnforcer, ITEM_MARK, PATIENCE};
 use crate::EnforceError;
 use crate::ban_table::canonicalize_net;
-use crate::entries::{EntryKeeper, Release, StillBanned};
+use crate::entries::{Answers, EntryKeeper, Release, StillBanned};
 use crate::sinks::{read_redacted_error_preview, sanitize_secret};
 use crate::worker::current_unix_ms;
 
@@ -28,17 +27,14 @@ const ITEMS_PER_PAGE: &str = "500";
 const MAX_PAGES: usize = 1_000;
 const ITEMS_PER_DELETE: usize = 1_000;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-/// How long to wait for a change of the list before asking again: at first, and at most.
-const OPERATION_POLL: Duration = Duration::from_millis(250);
-const MAX_OPERATION_POLL: Duration = Duration::from_secs(5);
 /// Cloudflare refuses everything for five minutes after 1,200 requests in five minutes, new bans
 /// included. Removing ended bans, which reads the whole list, takes no more than half of that.
 const MS_PER_REQUEST: u64 = 500;
 const MAX_PAUSE: Duration = Duration::from_secs(60);
 
 #[derive(Deserialize)]
-struct Reply<T> {
-    result: Option<T>,
+pub(super) struct Reply<T> {
+    pub(super) result: Option<T>,
     result_info: Option<ResultInfo>,
 }
 
@@ -59,62 +55,21 @@ struct Item {
     comment: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct Operation {
-    operation_id: Option<String>,
-    status: Option<String>,
-    error: Option<String>,
-}
-
 impl CloudflareListEnforcer {
-    /// The list changes some time after a request for it was accepted. Remembers the operation, so
-    /// that a release does not look for an item that is still on its way.
-    pub(super) async fn remember_operation(&self, accepted: reqwest::Response) {
-        let reply = self.read_json::<Reply<Operation>>(accepted).await.ok();
-        let id = reply.and_then(|reply| reply.result?.operation_id);
-        *self.operation.lock().unwrap_or_else(PoisonError::into_inner) =
-            id.and_then(|id| validate_id_segment(&id, "operation_id").ok());
-    }
-
-    /// Waits for the last change of the list. Returns why it failed, if it did.
-    async fn last_operation_failed(&self) -> Result<Option<String>, EnforceError> {
-        let mut poll = OPERATION_POLL;
-        loop {
-            let id = self.operation.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            let Some(id) = id else { return Ok(None) };
-            let request = self.client.get(format!("{}/bulk_operations/{id}", self.lists_url));
-            let operation = match self.send(request).await {
-                Ok(resp) => self.read_json::<Reply<Operation>>(resp).await?.result,
-                // Finished operations are not kept for ever.
-                Err(EnforceError::WebhookStatus { status, .. }) if status == StatusCode::NOT_FOUND.as_u16() => None,
-                Err(err) => return Err(err),
-            };
-            let status = operation.as_ref().and_then(|op| op.status.as_deref());
-            if matches!(status, Some("pending" | "running")) {
-                tokio::time::sleep(poll).await;
-                poll = poll.saturating_mul(2).min(MAX_OPERATION_POLL);
-                continue;
-            }
-            let failed = status == Some("failed");
-            *self.operation.lock().unwrap_or_else(PoisonError::into_inner) = None;
-            return Ok(failed.then(|| operation.and_then(|op| op.error).unwrap_or_default()));
-        }
-    }
-
     async fn release_items(&self, releases: &[Release]) -> Result<StillBanned, EnforceError> {
+        let until = Instant::now() + PATIENCE;
         // Usually a ban, for which there was no room on the list.
-        if let Some(reason) = self.last_operation_failed().await? {
-            warn!(reason = %sanitize_secret(&reason, &self.api_token), "Cloudflare accepted a change of the list and did not carry it out: the last ban is in force here, but not at Cloudflare");
+        if let Some((_, Err(reason))) = self.finish_change(until).await? {
+            self.warn_of_lost_bans(&reason);
         }
         let targets: HashMap<IpNet, bool> = releases.iter().map(|r| (r.target, r.unban)).collect();
         let (ids, kept) = self.find_items(&targets).await?;
         for ids in ids.chunks(ITEMS_PER_DELETE) {
             let items: Vec<_> = ids.iter().map(|id| serde_json::json!({ "id": id })).collect();
             let body = serde_json::to_vec(&serde_json::json!({ "items": items }))?;
-            let request = self.client.delete(&self.items_url);
-            let request = request.header(CONTENT_TYPE, HeaderValue::from_static("application/json")).body(body);
-            self.remember_operation(self.send(request).await?).await;
-            if let Some(reason) = self.last_operation_failed().await? {
+            let until = Instant::now() + PATIENCE;
+            self.change(Method::DELETE, body, Vec::new(), until).await?;
+            if let Some((_, Err(reason))) = self.finish_change(until).await? {
                 return Err(EnforceError::Transport(format!("Cloudflare did not remove the items: {reason}")));
             }
         }
@@ -169,7 +124,7 @@ impl CloudflareListEnforcer {
         Err(EnforceError::WebhookStatus { status: status.as_u16(), body_preview })
     }
 
-    async fn read_json<T: DeserializeOwned>(&self, mut resp: reqwest::Response) -> Result<T, EnforceError> {
+    pub(super) async fn read_json<T: DeserializeOwned>(&self, mut resp: reqwest::Response) -> Result<T, EnforceError> {
         let failed = |reason: String| EnforceError::Transport(sanitize_secret(&reason, &self.api_token));
         let mut body = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|err| failed(err.to_string()))? {
@@ -207,6 +162,14 @@ impl EntryKeeper for CloudflareListEnforcer {
 
     fn keeps(&self, cmd: &EnforcementCommand) -> bool {
         self.target(cmd).is_some()
+    }
+
+    fn takes_many(&self) -> bool {
+        true
+    }
+
+    fn tell_all<'a>(&'a self, cmds: &'a [EnforcementCommand], within: Duration) -> Answers<'a> {
+        Box::pin(self.put_on_list(cmds, within))
     }
 
     fn release<'a>(

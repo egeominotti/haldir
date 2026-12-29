@@ -8,13 +8,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord, ContainmentState,
-    EnforcementAction, EnforcementCommand,
+    EnforceConfig, EnforcementAction, EnforcementCommand,
 };
 use haldir_enforce::worker::{BackoffConfig, OutboxWorker};
-use haldir_enforce::{EnforceError, Enforcer};
+use haldir_enforce::{EnforceError, Enforcer, PeerSyncEnforcer};
 use haldir_storage::{OutboxStatus, SqliteStore};
 use tempfile::TempDir;
-use tokio::sync::watch;
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
 
 type Delivery<'a> = Pin<Box<dyn Future<Output = Result<(), EnforceError>> + Send + 'a>>;
 
@@ -267,6 +268,70 @@ async fn a_burst_larger_than_a_batch_reaches_the_kernel_while_a_sink_is_dead() {
         worker.run_once(wall_ms()).await.expect("run");
     }
     assert_eq!(kernel.0.seen().len(), 200, "each batch has room for 50 that the kernel does not have");
+}
+
+fn peer(url: String) -> Arc<dyn Enforcer> {
+    let secret = b"outbox-delivery-secret-0123456789".to_vec();
+    Arc::new(PeerSyncEnforcer::new(&[url], secret, "node-a".to_owned(), Duration::from_secs(20)).expect("peer sink"))
+}
+
+/// A remote service that accepts the connection and never answers may take its whole time, again and
+/// again. A new ban must not wait for that, and must not be lost for the service either if the process
+/// is killed meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_ban_reaches_the_kernel_while_a_service_does_not_answer() {
+    let silent = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let silent_url = format!("http://{}", silent.local_addr().expect("addr"));
+    let dir = TempDir::new().expect("tempdir");
+    let store = open_store(&dir);
+    let kernel = Arc::new(Kernel::default());
+    let drivers = vec![peer(silent_url), Arc::clone(&kernel) as Arc<dyn Enforcer>];
+    let default = BackoffConfig::from_enforce_config(&EnforceConfig::default());
+    let worker = OutboxWorker::new(store.clone(), drivers, default).with_enforcer_timeout(Duration::from_secs(4));
+    enqueue_drop(&store, 1, wall_ms(), 3_600);
+    let (_stop, stopped) = watch::channel(false);
+    let running = tokio::spawn(worker.run_until_shutdown(stopped));
+    let has = async |count: usize| {
+        let started = Instant::now();
+        while kernel.0.seen().len() < count {
+            assert!(started.elapsed() < Duration::from_secs(20), "{} of {count}", kernel.0.seen().len());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        started.elapsed()
+    };
+    has(1).await;
+    for n in 2..=8 {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        enqueue_drop(&store, n, wall_ms(), 3_600);
+        let took = has(usize::from(n)).await;
+        assert!(took < Duration::from_secs(1), "ban {n} took {took:?}");
+    }
+    assert_eq!(kernel.0.seen().len(), 8, "told twice");
+    // As if killed: the worker gets no chance to save anything.
+    running.abort();
+    let _ = running.await;
+    store.close().expect("close");
+
+    let (seen, mut received) = mpsc::unbounded_channel();
+    let app = axum::Router::new().fallback(axum::routing::post(move || {
+        let _ = seen.send(());
+        async { axum::http::StatusCode::ACCEPTED }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let healthy_url = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+    let store = open_store(&dir);
+    let kernel = Arc::new(Kernel::default());
+    let drivers = vec![peer(healthy_url), Arc::clone(&kernel) as Arc<dyn Enforcer>];
+    let worker = OutboxWorker::new(store.clone(), drivers, backoff(10, 60_000, 64));
+    let later = wall_ms() + 600_000;
+    while worker.run_once(later).await.expect("run").claimed > 0 {}
+    assert_eq!(store.count_rows().expect("counts").outbox_delivered, 8);
+    let mut told = 0;
+    while received.try_recv().is_ok() {
+        told += 1;
+    }
+    assert_eq!((told, kernel.0.seen().len()), (8, 8));
 }
 
 /// The time a batch took counts: a row tried at its end is not due again before the backoff is over.

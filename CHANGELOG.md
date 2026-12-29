@@ -35,8 +35,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **WAF: the names of fields.** SQL, scripts and commands in the keys of JSON were not found, nor were NoSQL operators behind 256 list fields (`a[]=1&…&user[$ne]=1`) or without a value (`user[$ne]`).
 - **WAF: ordinary text that was blocked:** a table with a column `id` (`| id | integer |`, `name;id;price`), `time.sleep(5)` and `Thread.sleep(1000)` in a post, `Go to step 2; select "Bank transfer"`, `European Union Select Committee 2016`, `JavaScript:ES6`, and templates with `{% import "macros.html" as macros %}`.
 - **`haldir unban --cluster` reported a peer as OK although it still blocked the address** through a wider ban that only the peer has. The peer counts as failed now, with the network to lift. Peers with an older version do not tell yet.
+- **Cloudflare: in a burst most bans were given up after about three minutes,** because Cloudflare makes one change at a time and refuses the others. All bans that are due go into one request now, and the next one waits until Cloudflare has finished. If something else is changing a list of the account, Haldir tries again and gives no ban up for it.
 - **Cloudflare: an address stayed blocked for too long** if it was banned while the clock was ahead, up to the wrong date, or if an unban did not reach Cloudflare and the address was banned again for a shorter time.
+- **`haldir unban --cluster` reported a peer as OK although it still blocked the address** through a wider ban that only the peer has. The peer counts as failed now, with the network to lift. Peers with an older version do not tell yet.
 - **A ban that was repeated while it lasted, as by a second WAF alert, ended too early** in the firewall, in Cloudflare and CrowdSec, and after a restart. All of them follow the later end now.
+- **A new ban reached the firewall and XDP only after up to 15 seconds or more** while a webhook, a peer or another remote service did not answer. It takes less than a second now. Until then the ban was in force for HTTP only.
 
 ## [0.3.14] - 2026-12-29
 
