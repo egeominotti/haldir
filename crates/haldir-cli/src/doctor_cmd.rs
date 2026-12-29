@@ -127,6 +127,7 @@ pub async fn run_doctor(explicit_config: Option<&Path>) -> Result<DoctorReport, 
         crate::doctor_tetragon::check_tetragon(cfg, &mut checks);
         crate::doctor_firewall::check_firewall(cfg, &mut checks).await;
         check_live_daemon(cfg, &mut checks).await;
+        crate::shadow_bans::check_bans_in_shadow_mode(cfg, &mut checks).await;
     }
     check_kernel_platform(&mut checks);
 

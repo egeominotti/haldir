@@ -229,6 +229,7 @@ impl HaldirRuntime {
             decoy_elastic_addr = decoy_addrs.elasticsearch.map(tracing::field::display), decoy_postgres_addr = decoy_addrs.postgres.map(tracing::field::display),
             "haldir runtime started"
         );
+        crate::shadow_bans::warn_of_bans_in_force(&cfg, &ban_table);
 
         Ok(Self {
             http_addr, http3_addr, admin_addr, check_addr, peer_addr, ssh_addr, decoy_addrs,

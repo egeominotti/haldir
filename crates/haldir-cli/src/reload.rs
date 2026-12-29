@@ -7,8 +7,9 @@ use tracing::{info, warn};
 
 use crate::error::CliError;
 use crate::ops_cmd::resolve_daemon_sqlite_path;
-use crate::rehydrate::load_canaries;
+use crate::rehydrate::{apply_saved_bans, load_canaries};
 use crate::runtime::HaldirRuntime;
+use crate::runtime_wiring::now_unix_ms;
 use crate::secrets::{LoadedSecrets, load_secrets_for_config};
 
 /// Structured summary returned after a successful zero-downtime configuration reload.
@@ -120,6 +121,10 @@ async fn try_commit_reload(
     }
 
     runtime.ban_table.replace_allowlist(allowlist.clone());
+    // A start with the longer allowlist has left out the bans of these addresses.
+    if let Err(err) = apply_saved_bans(&runtime.store, &runtime.ban_table, now_unix_ms()).await {
+        warn!(error = %err, "saved bans not read: those of addresses that have left the allowlist may be missing until a restart");
+    }
     let outbound = OutboundSecrets {
         peer: secrets.peer_secret.as_deref(),
         webhook: secrets.webhook_secret.as_deref(),
@@ -150,6 +155,7 @@ async fn try_commit_reload(
         restart_required.push("configuration file");
     }
     for (_, notice) in new_cfg.notices() { warn!("{notice}"); }
+    crate::shadow_bans::warn_of_bans_in_force(&new_cfg, &runtime.ban_table);
 
     Ok(ReloadSummary { allowlist_count, canary_count, shadow_mode, restart_required })
 }

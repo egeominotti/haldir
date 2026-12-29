@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use haldir_core::{HaldirConfig, RegisteredCanary};
+use haldir_core::{EnforcementCommand, HaldirConfig, RegisteredCanary};
 use haldir_enforce::BanTable;
 use haldir_enforce::ban_table::DEFAULT_MAX_BAN_ENTRIES;
 use haldir_http::is_volume_limit_ban;
@@ -65,22 +65,12 @@ pub(crate) async fn rehydrate_bans(
     node_secret: &[u8; 32],
     now_ms: u64,
 ) -> Result<usize, StorageError> {
-    let (mut active_cmds, unreadable) =
-        store.load_active_enforcements_async(now_ms, MAX_REHYDRATED_BANS).await?;
-    if unreadable > 0 {
-        warn!(
-            rows = unreadable,
-            "saved bans not restored: this version cannot read them (damaged, or saved by a newer version)"
-        );
-    }
     // Before the bans: those from before the unban of a prefix must not add up to its ban again.
     match store.load_unbans_async(DEFAULT_MAX_BAN_ENTRIES).await {
         Ok(unbans) => ban_table.restore_unbans(unbans),
         Err(err) => warn!(error = %err, "earlier unbans not loaded; old session bans may ban their prefix again"),
     }
-    // As they were issued: one that had to wait for a locked database is saved after later ones, and
-    // the table leaves out a ban that is older than the one it has.
-    active_cmds.sort_by_key(|cmd| cmd.created_at_ms);
+    let mut active_cmds = load_saved_bans(store, now_ms).await?;
     let total = active_cmds.len();
     // Sessions over a volume limit do not add up to a ban of their address, so they come behind that.
     let volume_bans: Vec<_> = active_cmds.extract_if(.., |cmd| is_volume_limit_ban(node_secret, cmd)).collect();
@@ -107,4 +97,27 @@ pub(crate) async fn rehydrate_bans(
         Err(err) => warn!(error = %err, "offence history not loaded; ban lengths start from the base TTL"),
     }
     Ok(total)
+}
+
+/// Puts the saved bans active at `now_ms` into `ban_table`. The table leaves out those that are
+/// allowlisted, so this is needed again after a reload: it may have ended that. Repeating it changes
+/// nothing.
+pub(crate) async fn apply_saved_bans(store: &SqliteStore, ban_table: &BanTable, now_ms: u64) -> Result<(), StorageError> {
+    ban_table.apply_batch(&load_saved_bans(store, now_ms).await?, now_ms);
+    Ok(())
+}
+
+/// Those active at `now_ms` as they were issued: one that had to wait for a locked database is saved
+/// after later ones, and the table leaves out a ban that is older than the one it has.
+async fn load_saved_bans(store: &SqliteStore, now_ms: u64) -> Result<Vec<EnforcementCommand>, StorageError> {
+    let (mut active_cmds, unreadable) =
+        store.load_active_enforcements_async(now_ms, MAX_REHYDRATED_BANS).await?;
+    if unreadable > 0 {
+        warn!(
+            rows = unreadable,
+            "saved bans not restored: this version cannot read them (damaged, or saved by a newer version)"
+        );
+    }
+    active_cmds.sort_by_key(|cmd| cmd.created_at_ms);
+    Ok(active_cmds)
 }

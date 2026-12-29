@@ -54,6 +54,7 @@ pub mod sandbox_exec;
 mod sandbox_landlock;
 pub mod secrets;
 mod secrets_sentinel;
+mod shadow_bans;
 mod signals;
 pub mod stack_detect;
 pub mod status_reload_cmd;

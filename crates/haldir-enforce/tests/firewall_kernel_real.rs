@@ -324,3 +324,33 @@ async fn a_reload_of_haldir_in_shadow_mode_puts_no_ban_into_the_kernel() {
     assert!([net, address].iter().all(|t| blocked_secs(t).is_some()), "{}", listing());
     node.stop().await;
 }
+
+/// What the operator is told to do so that everybody is let through at once: an allowlist of all
+/// addresses. The kernel has to take it, and the bans count again as soon as it is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_allowlist_of_all_addresses_suspends_the_bans_in_the_kernel() {
+    if !alone_with_an_empty_firewall("an_allowlist_of_all_addresses_suspends_the_bans_in_the_kernel") {
+        return;
+    }
+    let dir = TempDir::new().expect("tempdir");
+    let node = Node::start(dir.path()).await;
+    let targets = ["198.51.100.0/24", "192.0.2.1", "2001:db8::1"];
+    let whole = || targets.iter().all(|t| blocked_secs(t).is_some());
+    for target in targets { node.ban(target, DAY, 0); }
+    until("banned", whole).await;
+
+    let all: Vec<IpNet> = ["0.0.0.0/0", "::/0"].map(|net| net.parse().expect("net")).to_vec();
+    node.bans.replace_allowlist(all.clone());
+    Enforcer::replace_allowlist(node.firewall.as_ref(), &all);
+    let rules = nft(&["list", "chain", "inet", "haldir", "haldir_input"]);
+    let first_drop = rules.find("drop").expect("drop rules");
+    for all in ["ip saddr 0.0.0.0/0 accept", "ip6 saddr ::/0 accept"] {
+        assert!(rules.find(all).is_some_and(|at| at < first_drop), "{rules}");
+    }
+
+    node.bans.replace_allowlist(Vec::new());
+    Enforcer::replace_allowlist(node.firewall.as_ref(), &[]);
+    until("banned again", whole).await;
+    assert!(!listing().contains("saddr 0.0.0.0/0") && !listing().contains("saddr ::/0"), "{}", listing());
+    node.stop().await;
+}

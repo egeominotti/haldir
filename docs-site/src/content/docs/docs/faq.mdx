@@ -38,6 +38,28 @@ A check that fails inside Haldir answers allow and is counted in `haldir_inline_
 
 Yes. Set `shadow_mode = true`: Haldir records what it would have done as `audit_only` events and keeps serving traffic normally. `inline` and `forward_auth` modes default to shadow mode when the key is not set. Watch the result with `haldir top`, then set `shadow_mode = false` and reload with `SIGHUP`.
 
+Shadow mode bans nobody new. Bans that are already in force go on until they end, also in the firewall, and `haldir doctor` and the log say how many there are.
+
+<span id="let-everybody-in" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Haldir blocks real visitors. How do I let everybody in at once?
+
+`shadow_mode = true` is not enough, because it leaves the bans in force as they are. Put this line above the first `[section]` of `haldir.toml`, in place of your own `allowlist_cidrs`, and reload:
+
+```toml title="haldir.toml"
+allowlist_cidrs = ["0.0.0.0/0", "::/0"]
+```
+
+```bash
+haldir reload --config /etc/haldir/haldir.toml   # Docker Compose: docker compose restart haldir
+```
+
+- From then on nobody is blocked by Haldir, `nftables` or XDP. Nobody is inspected either, and the limits for a single visitor do not apply, so keep it only until the cause is found.
+- `pf`, Cloudflare and CrowdSec keep the entries that they already have until the ban ends. Lift those with `haldir unban <address or network>`.
+- No ban is deleted. Once you have put your own `allowlist_cidrs` back and reloaded, those that have not ended count again.
+
+If only a few visitors are concerned, `haldir bans list` and `haldir unban <address or network>` are enough.
+
 ## Which platforms does it run on?
 
 Releases ship static Linux binaries for x64 and ARM64, verified by SHA-256 at install time. There is a Docker Compose setup, an air-gapped install from a local bundle, and a build from source for other systems such as macOS. Linux XDP, nftables and Tetragon enforcement are optional and Linux-only. See [Quickstart & Install](../).
