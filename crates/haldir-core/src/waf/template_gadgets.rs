@@ -20,6 +20,8 @@ const GADGETS: &[&[u8]] = &[
     // Java: SpEL, FreeMarker, Velocity.
     b"t(java.", b"java.lang.runtime", b"processbuilder", b"freemarker.template.utility", b"getruntime(", b"class.forname", b"?new()",
     b"java.io.file(", b"java.util.scanner", b"java.nio.file.", b"getclass()", b"t(system)", b"t(runtime)",
+    // Log4j, which looks up what it logs.
+    b"jndi:", b"${::-",
     // Files that a probe reads.
     b"'/etc/passwd", b"\"/etc/passwd", b"'/proc/self/", b"\"/proc/self/",
 ];
@@ -52,9 +54,28 @@ pub(super) fn gadgets_in(input: &[u8]) -> Vec<Range<usize>> {
             let is_here = |gadget: &&&[u8]| input.get(at..at + gadget.len()).is_some_and(|text| eq_ci(text, gadget));
             places.extend(GADGETS.iter().filter(is_here).map(|gadget| at..at + gadget.len()));
         }
+        if first == b'$' && second == b'{' { places.extend(hidden_letter(input, at)); }
         if matches!(first, b'\'' | b'"') { places.extend(glued_name(input, at)); }
     }
     places
+}
+
+/// A lookup of Log4j that gives one letter, `${lower:j}` or `${env:NONE:-j}`: that is how `jndi` is hidden. A shell
+/// has `${NAME:-j}`, with one colon.
+fn hidden_letter(input: &[u8], at: usize) -> Option<Range<usize>> {
+    let near = input.get(at + 2..)?;
+    let near = near.get(..64).unwrap_or(near);
+    let lookup = near.get(..near.iter().position(|b| *b == b'}')?)?;
+    let colon = lookup.iter().position(|b| *b == b':')?;
+    let (name, value) = lookup.split_at_checked(colon)?;
+    let is_case = eq_ci(name, b"lower") || eq_ci(name, b"upper");
+    let is_letter = match value {
+        [b':', letter] => is_case && letter.is_ascii_alphabetic(),
+        [b':', key @ .., b':', b'-', letter] => letter.is_ascii_alphabetic() && !key.contains(&b'{'),
+        _ => false,
+    };
+    // The place of the letter, so that it also counts for a `${` in front of this one.
+    is_letter.then_some(at + 2..at + 2 + lookup.len())
 }
 
 /// A name in two halves, `'__glob'+'als__'` or `'sys'~'tem'`. Nobody writes one word that way, unless the whole of
