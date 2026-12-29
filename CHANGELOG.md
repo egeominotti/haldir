@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **nginx and Kubernetes: uploads over 1 MB were answered with a 500** unless `client_max_body_size` was set for the whole server. Take over `client_max_body_size 0;` in `location = /_haldir/check` from the new snippet.
 - **Apache: paths with `%2F` were a 404**, and other paths reached the app re-encoded. The snippet has `AllowEncodedSlashes NoDecode` and `nocanon` now.
 - **Envoy: the check did not get the headers `Referer`, `Origin`, `Accept`, `Content-Type` and others**, so attacks in them passed. They are in the snippet's list now.
+- **Cloudflare Worker and the Coraza example sign the time as well.** They signed the body alone, so a recorded request could be sent again at any time. Deploy the Worker again; its settings stay the same.
 - **Cloudflare Worker: events about visitors who were let through (`skip`, `allow`, a solved challenge) led to a tarpit.** They are ignored now.
 - **`systemctl reload haldir` no longer succeeds when nobody knows the result**, except with metrics switched off. `haldir doctor` finds a closed directory anywhere above a certificate, not only the last one.
 - **`haldir canary revoke`, `generate` and `plant` say that a running Haldir needs `haldir reload`.** Until then a revoked canary goes on banning.

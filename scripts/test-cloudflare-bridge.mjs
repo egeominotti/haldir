@@ -28,9 +28,13 @@ const ingest = createServer((req, res) => {
   req.on("data", (chunk) => chunks.push(chunk));
   req.on("end", () => {
     const body = Buffer.concat(chunks);
-    const expected = `sha256=${createHmac("sha256", SECRET).update(body).digest("hex")}`;
+    const time = req.headers["x-haldir-timestamp"] ?? "";
+    const signedText = Buffer.concat([Buffer.from(`v2\n${time}\n${req.method}\n${req.url}\n`), body]);
+    const expected = `sha256=${createHmac("sha256", SECRET).update(signedText).digest("hex")}`;
     const alert = JSON.parse(body.toString("utf8"));
-    const signed = req.headers["x-haldir-signature-256"] === expected;
+    // Without the time, whoever has recorded the request could send it again at any time.
+    const isNow = /^[0-9]+$/.test(time) && Math.abs(Date.now() / 1000 - Number(time)) <= 300;
+    const signed = isNow && req.headers["x-haldir-signature-256"] === expected;
     relayed.push({ path: req.url, signed, alert });
     res.writeHead(signed ? 202 : 401, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ status: "accepted", action: alert.action, client_ip: alert.client_ip }));

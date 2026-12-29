@@ -3,7 +3,8 @@
  *
  * Relays authenticated Cloudflare WAF / Firewall alerts, one JSON object for each request, to Haldir's
  * CONTROL-PLANE admin listener (`POST /_haldir/ingest/waf-alert`) signed with
- * `X-Haldir-Signature-256: sha256=<lowercase-hex>` using Web Crypto HMAC-SHA256.
+ * `X-Haldir-Signature-256: sha256=<lowercase-hex>` using Web Crypto HMAC-SHA256. The time is signed
+ * too (`X-Haldir-Timestamp`), so a recorded request is worth nothing after 5 minutes.
  *
  * Security & Transport Requirements:
  *   - NEVER expose Haldir's control-plane admin listener (127.0.0.1:9090) directly
@@ -115,12 +116,13 @@ export default {
       return jsonResponse(400, { error: "missing or invalid client_ip" });
     }
 
-    const signedBytes = TEXT_ENCODER.encode(JSON.stringify(alertPayload));
-    if (signedBytes.byteLength > MAX_BODY_BYTES) {
+    const alertBytes = TEXT_ENCODER.encode(JSON.stringify(alertPayload));
+    if (alertBytes.byteLength > MAX_BODY_BYTES) {
       return jsonResponse(413, { error: "serialized alert exceeds 64 KiB limit" });
     }
 
-    const signature = await signHmacSha256(ingestSecret, signedBytes);
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const signature = await signRequest(ingestSecret, timestamp, alertBytes);
 
     let upstream;
     try {
@@ -129,9 +131,10 @@ export default {
         redirect: "manual",
         headers: {
           "Content-Type": "application/json",
+          "X-Haldir-Timestamp": timestamp,
           "X-Haldir-Signature-256": signature,
         },
-        body: signedBytes,
+        body: alertBytes,
         signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
       });
     } catch {
@@ -234,7 +237,11 @@ async function timingSafeEqualStrings(a, b) {
   return diff === 0;
 }
 
-async function signHmacSha256(secret, bodyBytes) {
+async function signRequest(secret, timestamp, bodyBytes) {
+  const head = TEXT_ENCODER.encode(`v2\n${timestamp}\nPOST\n${WAF_INGEST_PATH}\n`);
+  const signed = new Uint8Array(head.byteLength + bodyBytes.byteLength);
+  signed.set(head);
+  signed.set(bodyBytes, head.byteLength);
   const key = await crypto.subtle.importKey(
     "raw",
     TEXT_ENCODER.encode(secret),
@@ -242,7 +249,7 @@ async function signHmacSha256(secret, bodyBytes) {
     false,
     ["sign"],
   );
-  const digest = await crypto.subtle.sign("HMAC", key, bodyBytes);
+  const digest = await crypto.subtle.sign("HMAC", key, signed);
   const hex = Array.from(new Uint8Array(digest), (byte) =>
     byte.toString(16).padStart(2, "0"),
   ).join("");
