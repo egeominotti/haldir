@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.17] - 2026-12-29
+
+Update if you use the optional WAF (`[waf] enabled = true`), above all from 0.3.16: that version took some ordinary texts for attacks. Two reviewers who had not written the new rules read them, and found what the tests had not shown.
+
+### Fixed
+
+- **WAF, false alarms of 0.3.16.** File names such as `2024-document.pdf` or `3-location.jpg` counted as script, `1 or more div elements`, `2 or more in select colors`, `1 or 2--maybe` and a Markdown heading under `1 or 2` as SQL, `{name}|{id}`, `(pdf|eps|ps)`, `name;email;pwd` and `\ln x` as shell commands, and `${theme === 'system' ? …}` as a template injection. None of them is reported now, nor are `&lt;id&gt;` and `&lt;pod-name&gt; bash` in HTML, which older versions reported too. No attack of the lists for 0.3.16 is lost.
+- **WAF: one request could take seconds of processor time.** With a text such as `2016$2016$…` each number was compared with everything in front of it. 64 KiB, the most that `waf.inspect_post_body_bytes` allows, took 1.7 s, the default of 8 KiB 27 ms. Now it is 5 ms and 1 ms. 0.3.15 and 0.3.16 are affected.
+- **WAF, attacks that passed:** `${${lower:jndi}:…}`, `timeout 5s cat /etc/passwd` and `sudo -u root …` behind a separator, and SQL behind a leading tab or line break or with a keyword that touches a string (`name ilike'%'`).
+
 ## [0.3.16] - 2026-12-29
 
 This version is about the optional WAF (`[waf] enabled = true`). If you use it, update. It is stricter than before: let it run with `shadow_mode = true` for some days if visitors of your site post shell commands or program code, or name those pages in `exclude_paths`.
