@@ -6,7 +6,7 @@ use haldir_core::{
     AdaptiveRateGuard, ConfigError, HaldirConfig, MAX_RATE_TRACKED_IPS, MAX_SCRIPT_PROBE_IPS,
     ScriptProbeGuard, WafConfig, WafFindingKind, WafMode, WafRequestView, detect_protocol_anomaly,
     inspect_request, is_clean_static_asset_request, is_inline_404_probe_path, is_path_excluded,
-    is_probeable_script_path, script_probe_path_hash,
+    is_probeable_script_path, script_probe_path_hash, script_probe_slot,
 };
 
 fn enabled_waf() -> WafConfig {
@@ -1185,6 +1185,18 @@ fn script_paths_are_told_apart_at_the_edges() {
     }
     for path in ["/env", "/htaccess", "/.bak", "/a.html"] {
         assert!(!is_inline_404_probe_path(path), "{path}");
+    }
+    // A WordPress below a directory counts as one place, whichever of its scripts are asked for.
+    let blog = script_probe_slot("/blog/wp-login.php", None);
+    assert!(blog.is_some());
+    for path in ["/BLOG/wp-admin/edit.php", "/blog//wp-admin/index.php?x=1", "/blog/index.php", "/blog/wp-includes/js/tinymce/wp-tinymce.php"] {
+        assert_eq!(script_probe_slot(path, None), blog, "{path}");
+    }
+    let tool = "/blog/wp-admin/network/tool.php";
+    assert_eq!(script_probe_slot(tool, Some("wordpress_logged_in_1=x")), blog);
+    for (path, cookie) in [(tool, None), ("/shop/wp-login.php", None), ("/blog/a.php", Some("wordpress_logged_in_1=x")), ("/blog/a.php/wp-login.php", None)] {
+        let slot = script_probe_slot(path, cookie);
+        assert!(slot.is_some() && slot != blog, "{path}");
     }
     // FNV-1a of `/a.php`.
     assert_eq!(script_probe_path_hash("/A.php?x#y"), 0x5397_3579_f327_f36b);

@@ -1267,3 +1267,64 @@ async fn shadow_mode_never_contains_secret_file_probes() {
     let _ = shutdown_tx.send(true);
     serve_task.await.expect("join").expect("serve");
 }
+
+/// WordPress in `/blog`, as a site of a network, or by Bedrock in `/wp`.
+#[tokio::test]
+async fn an_editor_of_a_wordpress_below_a_directory_is_no_scanner() {
+    let (deps, _ban_table) = make_deps(Vec::new(), None);
+    let server =
+        HaldirHttpServer::bind(HttpServerConfig::new(secret_file_policy()), deps).expect("bind");
+    let check_addr = server.check_addr().expect("check_addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let serve_task = tokio::spawn(server.serve(shutdown_rx));
+    let client = reqwest::Client::new();
+    let last_status = |ip: &'static str, cookie: &'static str, paths: Vec<String>| {
+        let client = client.clone();
+        async move {
+            let mut last = StatusCode::OK;
+            for path in paths {
+                last = client
+                    .get(format!("http://{check_addr}/_haldir/check?tarpit_status=418"))
+                    .header("X-Forwarded-For", ip)
+                    .header("X-Forwarded-Uri", path)
+                    .header("Cookie", cookie)
+                    .send()
+                    .await
+                    .expect("forward_auth check")
+                    .status();
+            }
+            last
+        }
+    };
+    let below = |dir: &str| {
+        [
+            "wp-login.php", "wp-admin/load-styles.php", "wp-admin/load-scripts.php", "wp-admin/admin-ajax.php",
+            "wp-admin/edit.php", "wp-admin/post-new.php", "wp-admin/post.php", "wp-cron.php", "index.php",
+        ].map(|script| format!("{dir}/{script}")).to_vec()
+    };
+    const SIGNED_IN: &str = "wordpress_logged_in_x=1";
+    assert_eq!(last_status("198.51.100.50", SIGNED_IN, below("/blog")).await, StatusCode::OK);
+    assert_eq!(last_status("198.51.100.51", "a=1", below("/wp")).await, StatusCode::OK);
+    let plugin_pages = (0..8).map(|n| format!("/blog/wp-admin/network/tool-{n}.php")).collect();
+    assert_eq!(last_status("198.51.100.52", SIGNED_IN, plugin_pages).await, StatusCode::OK);
+
+    // Whoever looks for scripts gets no further by naming WordPress around them.
+    for (ip, cookie, pattern) in [
+        ("198.51.100.60", "a=1", "/dir#/wp-login.php"),
+        ("198.51.100.61", "a=1", "/dir#/wp-admin/edit.php"),
+        ("198.51.100.62", SIGNED_IN, "/dir#/wp-admin/edit.php"),
+        ("198.51.100.63", SIGNED_IN, "/shell#.php/wp-admin/edit.php"),
+        ("198.51.100.64", SIGNED_IN, "/shell#.php/wp-login.php"),
+        ("198.51.100.65", SIGNED_IN, "/blog/shell#.php"),
+        ("198.51.100.66", SIGNED_IN, "/blog/wp-admin/../shell#.php"),
+        ("198.51.100.67", "a=1", "/blog/wp-admin/shell#.php"),
+        ("198.51.100.68", SIGNED_IN, "/blog/wp-admin#/shell.php"),
+        ("198.51.100.69", SIGNED_IN, "/blog/x#-wp-login.php"),
+    ] {
+        let paths = (0..6).map(|n| pattern.replace('#', &n.to_string())).collect();
+        assert_eq!(last_status(ip, cookie, paths).await, StatusCode::IM_A_TEAPOT, "{pattern}");
+    }
+
+    let _ = shutdown_tx.send(true);
+    serve_task.await.expect("join").expect("serve");
+}

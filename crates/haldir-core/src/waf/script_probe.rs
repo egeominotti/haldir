@@ -49,29 +49,40 @@ const CORE_WP_ADMIN_SCRIPTS: &[&str] = &[
 /// `.cgi`, etc.) outside authenticated WordPress admin sessions, suitable for distinct-path
 /// scanner enumeration tracking in both `forward_auth` and `inline` deployments.
 pub fn is_probeable_script_path(raw_path: &str, cookie_header: Option<&str>) -> bool {
+    script_probe_slot(raw_path, cookie_header).is_some()
+}
+
+/// What a request for such a script counts as in [`ScriptProbeGuard`], and `None` if it does not count.
+///
+/// A WordPress below a directory (`/blog/wp-admin/edit.php`) counts once, whichever of its own scripts
+/// are asked for: an editor opens many of them in one place, a scanner looks in many places. Exempt, as
+/// at the root, it would be a way in, because `/shell.php/wp-admin/edit.php` runs `shell.php`.
+pub fn script_probe_slot(raw_path: &str, cookie_header: Option<&str>) -> Option<u64> {
     let base = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
     let norm = normalize_path_cow(base);
     let path = norm.as_deref().unwrap_or(base);
     let filename = path.rsplit('/').next().unwrap_or(path);
     if !has_any_ext_ci(filename, SCRIPT_EXTENSIONS) {
-        return false;
+        return None;
     }
-    if CORE_ROOT_SCRIPTS.iter().any(|p| path.eq_ignore_ascii_case(p)) {
-        return false;
+    let directory = match wordpress_directory(path, cookie_header) {
+        Some("") => return None,
+        directory => directory.unwrap_or(path),
+    };
+    Some(script_probe_path_hash(directory))
+}
+
+/// The directory of the WordPress whose own script `path` is, empty at the root. With the cookie of a
+/// signed-in user every script below `/wp-admin/` is one, because plugins add their own.
+fn wordpress_directory<'a>(path: &'a str, cookie_header: Option<&str>) -> Option<&'a str> {
+    if let Some((directory, script)) = split_once_ci(path, "/wp-admin/") {
+        let is_core = !script.contains('/') && CORE_WP_ADMIN_SCRIPTS.iter().any(|s| script.eq_ignore_ascii_case(s));
+        if is_core || cookie_header.is_some_and(has_wp_logged_in_cookie) { return Some(directory); }
     }
-    if let Some(admin_tail) = strip_prefix_ci(path, "/wp-admin/") {
-        if cookie_header.is_some_and(has_wp_logged_in_cookie) {
-            return false;
-        }
-        if !admin_tail.contains('/')
-            && CORE_WP_ADMIN_SCRIPTS
-                .iter()
-                .any(|s| admin_tail.eq_ignore_ascii_case(s))
-        {
-            return false;
-        }
-    }
-    true
+    CORE_ROOT_SCRIPTS.iter().find_map(|script| {
+        let (directory, tail) = path.split_at_checked(path.len().checked_sub(script.len())?)?;
+        tail.eq_ignore_ascii_case(script).then_some(directory)
+    })
 }
 
 /// Returns `true` iff an inline upstream `404 Not Found` on `raw_path` represents a high-signal
@@ -126,13 +137,9 @@ pub(super) fn has_any_ext_ci(filename: &str, exts: &[&str]) -> bool {
     })
 }
 
-fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s.get(..prefix.len()).is_some_and(|h| h.eq_ignore_ascii_case(prefix))
-    {
-        s.get(prefix.len()..)
-    } else {
-        None
-    }
+fn split_once_ci<'a>(s: &'a str, lower_needle: &str) -> Option<(&'a str, &'a str)> {
+    let at = s.as_bytes().windows(lower_needle.len()).position(|w| w.eq_ignore_ascii_case(lower_needle.as_bytes()))?;
+    Some((s.get(..at)?, s.get(at + lower_needle.len()..)?))
 }
 
 fn has_wp_logged_in_cookie(cookie: &str) -> bool {

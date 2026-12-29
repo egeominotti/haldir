@@ -38,7 +38,7 @@ pub use login_guard::{
 pub use response_dlp::{ResponseLeakFinding, ResponseLeakKind, inspect_response_leak};
 pub use script_probe::{
     MAX_SCRIPT_PROBE_IPS, ScriptProbeGuard, is_inline_404_probe_path, is_probeable_script_path,
-    script_probe_path_hash,
+    script_probe_path_hash, script_probe_slot,
 };
 pub use static_asset::is_clean_static_asset_request;
 

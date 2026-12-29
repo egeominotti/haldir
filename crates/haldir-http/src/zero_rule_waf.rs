@@ -12,7 +12,7 @@ use haldir_core::policy::MAX_WAF_INSPECT_POST_BODY_BYTES;
 use haldir_core::{
     HaldirConfig, LoginPathClass, WafFinding, WafFindingKind, WafMode, WafRequestView, inspect_request,
     ipv6_prefix_cidr_for_ip, is_binary_mime, is_clean_static_asset_request, is_path_excluded,
-    is_probeable_script_path, is_suspicious_secret_path, script_probe_path_hash,
+    is_suspicious_secret_path, script_probe_path_hash, script_probe_slot,
 };
 
 use crate::auth_check::{block_response, tarpit_response};
@@ -217,8 +217,12 @@ fn detect_waf_finding(
             })
         };
         let is_secret_file = is_suspicious_secret_path(path);
-        let is_script = || is_probeable_script_path(path, None) && is_probeable_script_path(path, wp_cookie());
-        if is_secret_file || is_script() {
+        let slot = if is_secret_file {
+            Some(script_probe_path_hash(path))
+        } else {
+            script_probe_slot(path, None).and_then(|_| script_probe_slot(path, wp_cookie()))
+        };
+        if let Some(slot) = slot {
             let probe_key =
                 ipv6_prefix_cidr_for_ip(ctx.client_ip, policy.enforce.ipv6_prefix_ban_len)
                     .map_or(ctx.client_ip, |c| c.network());
@@ -229,7 +233,7 @@ fn detect_waf_finding(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .check_and_record(
                     probe_key,
-                    path_hash,
+                    slot,
                     now_unix_ms(),
                     policy.waf.script_probe_threshold,
                 );
