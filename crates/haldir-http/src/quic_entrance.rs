@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use crate::effort::{counted, who_pays};
+use crate::effort::{packets_counted, who_pays};
 use quinn::{AsyncTimer, AsyncUdpSocket, TokioRuntime};
 use tokio::runtime::{Builder, Handle, Runtime};
 
@@ -47,7 +47,7 @@ impl quinn::Runtime for Through {
 
     /// The first task is the one that empties the socket. After that there is one for each connection.
     fn spawn(&self, task: Pin<Box<dyn Future<Output = ()> + Send>>) {
-        if self.taken.swap(true, Ordering::Relaxed) { TokioRuntime.spawn(Box::pin(counted(who_pays(), task))); } else { self.entrance.spawn(task); }
+        if self.taken.swap(true, Ordering::Relaxed) { TokioRuntime.spawn(Box::pin(packets_counted(who_pays(), task))); } else { self.entrance.spawn(task); }
     }
 
     fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {

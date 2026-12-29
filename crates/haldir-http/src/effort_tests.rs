@@ -54,6 +54,28 @@ async fn a_task_that_somebody_starts_goes_on_the_same_account() {
     assert!(account.network.debt().nanos >= 55_000_000);
 }
 
+/// In a siege over the network, visitors over HTTP/3 completed 177 visits in 50 s, and 541 when nobody timed them.
+#[test]
+fn a_visitor_over_http3_has_enough_at_the_lowest_level() {
+    let (visit, begun) = (Duration::from_millis(10), Instant::now());
+    let mut debt = Debt { nanos: 0, at: begun };
+    for second in 0..120 {
+        let now = begun + Duration::from_secs(second);
+        assert_eq!(debt.wait(LEAST, now), None, "after {second} s");
+        debt.add(nanos(visit) / OF_PACKETS, LEAST, now);
+    }
+}
+
+/// Else a flood of them would cost its address nothing.
+#[tokio::test]
+async fn the_packets_of_quic_count_too_but_not_in_full() {
+    let effort = Effort::default();
+    effort.0.level.store(LEAST, Ordering::Relaxed);
+    packets_counted(Some(effort.account(ip(1))), async { work(Duration::from_millis(400)) }).await;
+    let used = effort.account(ip(1)).network.debt().nanos;
+    assert!((nanos(Duration::from_millis(190))..nanos(Duration::from_millis(390))).contains(&used), "{used}");
+}
+
 #[tokio::test]
 async fn a_debt_outlives_the_connection() {
     let effort = Effort::default();

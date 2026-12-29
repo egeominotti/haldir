@@ -24,9 +24,12 @@ use crate::ending::Ending;
 
 /// A network may use so much at once, whatever the level is. A page with ten pictures on a new connection takes about 4 ms.
 const AT_ONCE: Duration = Duration::from_millis(50);
-/// Of a processor, in nanoseconds per second. The level does not fall below: it is about one such page every two seconds. With
-/// five times as much, 400 greedy addresses still had all of four processors.
-const LEAST: u64 = 2_000_000;
+/// Of a processor, in nanoseconds per second. The level does not fall below: it is about one such page every second. With twice
+/// as much, 400 greedy addresses still had all of four processors. With less than half, visitors over HTTP/3 passed for greedy.
+const LEAST: u64 = 5_000_000;
+/// For the packets of a QUIC connection its network pays this part only. Haldir does there what the system does for TCP, where
+/// nobody pays for it. Paid in full, a visitor over HTTP/3 made half as many visits in a siege as without any turns.
+const OF_PACKETS: u64 = 2;
 /// So long may somebody wait until it is noticed that it can go on, and then for a processor. A page takes some dozens of such
 /// steps. A timer alone is up to a millisecond late.
 const LATE: Duration = Duration::from_millis(2);
@@ -233,9 +236,11 @@ impl Drop for Paying<'_> {
 }
 
 /// The account of one task.
-struct Meter { account: Option<Account>, unpaid: u64, pause: Option<Pin<Box<dyn Future<Output = ()> + Send>>>, waits: bool, seat: Option<Seat> }
+struct Meter { account: Option<Account>, unpaid: u64, pause: Option<Pin<Box<dyn Future<Output = ()> + Send>>>, waits: bool, seat: Option<Seat>, part: u64 }
 
 impl Meter {
+    fn new(account: Option<Account>, waits: bool, seat: Option<Seat>, part: u64) -> Self { Self { account, unpaid: 0, pause: None, waits, seat, part } }
+
     fn poll<F: Future>(&mut self, work: Pin<&mut F>, cx: &mut Context<'_>) -> Poll<F::Output> {
         if self.account.is_none() { return work.poll(cx); }
         if self.waits && self.pause.is_none() && let Some(account) = &self.account && account.wait().is_some() {
@@ -254,7 +259,7 @@ impl Meter {
 
     fn settle(&mut self) {
         let used = std::mem::take(&mut self.unpaid);
-        if used > 0 && let Some(account) = &self.account { account.pay(used); }
+        if used > 0 && let Some(account) = &self.account { account.pay(used / self.part); }
     }
 }
 
@@ -262,19 +267,22 @@ impl Drop for Meter {
     fn drop(&mut self) { self.settle(); }
 }
 
-async fn metered<F: Future>(account: Option<Account>, waits: bool, seat: Option<Seat>, work: F) -> F::Output {
-    let (mut work, mut meter) = (pin!(work), Meter { account, unpaid: 0, pause: None, waits, seat });
+async fn metered<F: Future>(mut meter: Meter, work: F) -> F::Output {
+    let mut work = pin!(work);
     poll_fn(|cx| meter.poll(work.as_mut(), cx)).await
 }
 
 /// Runs `work` when it is the turn of this network. Without an account it just runs, as for a proxy with many visitors.
-pub(crate) fn in_turn<F: Future>(account: Option<Account>, work: F) -> impl Future<Output = F::Output> { metered(account, true, None, work) }
+pub(crate) fn in_turn<F: Future>(account: Option<Account>, work: F) -> impl Future<Output = F::Output> { metered(Meter::new(account, true, None, 1), work) }
 
 /// The same for a connection.
-pub(crate) fn in_turn_on<F: Future>(seat: Seat, account: Option<Account>, work: F) -> impl Future<Output = F::Output> { metered(account, true, Some(seat), work) }
+pub(crate) fn in_turn_on<F: Future>(seat: Seat, account: Option<Account>, work: F) -> impl Future<Output = F::Output> { metered(Meter::new(account, true, Some(seat), 1), work) }
 
-/// Only counts it. For what nobody else limits while it waits, such as the packets of a QUIC connection.
-pub(crate) fn counted<F: Future>(account: Option<Account>, work: F) -> impl Future<Output = F::Output> { metered(account, false, None, work) }
+/// Only counts it. For what has to go on, such as a request that takes memory while it waits.
+pub(crate) fn counted<F: Future>(account: Option<Account>, work: F) -> impl Future<Output = F::Output> { metered(Meter::new(account, false, None, 1), work) }
+
+/// The same for the packets of a QUIC connection, see [`OF_PACKETS`].
+pub(crate) fn packets_counted<F: Future>(account: Option<Account>, work: F) -> impl Future<Output = F::Output> { metered(Meter::new(account, false, None, OF_PACKETS), work) }
 
 #[cfg(test)]
 #[path = "effort_tests.rs"]

@@ -9,11 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.11] - 2026-12-29
 
-Haldir holds out much better against a large attack. In a siege with 24 kinds of attack at once from 2,000 addresses, on four processors with 512 MB, visitors got 97 % of their pages instead of 76 %, in half the time.
+Haldir holds out much better against a large attack. In a siege with 24 kinds of attack at once from 2,000 addresses, on four processors with 512 MB, visitors got 97 % of their pages instead of 76 %, in half the time. Attacked over the network from 5,000 addresses, the installed service with its 512 MB gains little (66 % instead of 64 %), because there it runs out of places before processors. With 2 GB it is 92 % instead of 81 %.
 
 ### Upgrade notes
 
 - **Nothing to configure.** The database and the unit file stay as they are, and a rollback to 0.3.10 needs no steps.
+- **Give Haldir more memory if you expect large attacks.** The number of places for visitors follows from the limit of the service. In a drop-in of the unit (`systemctl edit haldir`), `MemoryMax=2G` below `[Service]` gives three times as many with HTTP/3, and twice as many without. Under attack up to 570 MB were in use, so less than 2 GB have to be free.
 - **Memory:** at rest Haldir takes about 1.5 MB more than before. With less than 512 MB (`MemoryMax`, or the limit of a container) a large attack still costs visitors many pages: 256 MB gives too few places for them, and 128 MB hardly any.
 - **If you build Haldir yourself** from another directory than that of the repository, or for ARM, see *Allocator* in `docs/RELIABILITY.md`. For musl, the linker needs `libgcc`, which comes with `gcc`.
 
