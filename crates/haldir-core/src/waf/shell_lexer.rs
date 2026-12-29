@@ -1,3 +1,4 @@
+use super::graphql::Selections;
 use super::md_fence::code_block;
 use super::xss_shell_lexer::{eq_ci, find_ci_subslice};
 
@@ -75,7 +76,7 @@ fn scan_delimited_subst(input: &[u8], open: &[u8], close: u8) -> bool {
 }
 
 fn scan_chained_commands(input: &[u8]) -> bool {
-    let mut i = 0usize;
+    let (mut i, mut selections) = (0usize, Selections::new(input));
     while i < input.len() {
         let sep_len = match (input.get(i).copied(), input.get(i + 1).copied()) {
             (Some(b'&'), Some(b'&')) | (Some(b'|'), Some(b'|')) => 2,
@@ -96,12 +97,18 @@ fn scan_chained_commands(input: &[u8]) -> bool {
         if (!after_amp || is_background_command(tok, trim_hws(after)))
             && !is_locale
             && matches_chained_primitive(tok, after)
+            && !(tok == b"id" && ends_line(after) && input.get(i) == Some(&b'\n') && selections.is_field_line(i))
         {
             return true;
         }
         i += sep_len;
     }
     false
+}
+
+/// Nothing but a comment follows on this line.
+fn ends_line(after: &[u8]) -> bool {
+    matches!(trim_hws(after).first(), None | Some(b'\n' | b'\r' | b'#'))
 }
 
 /// `true` for the `;` of `&amp;`, which many links have where a `&` belongs. The `&` in front of it

@@ -1,6 +1,7 @@
 mod anomaly;
 mod binary_body;
 mod decode;
+mod graphql;
 mod header_values;
 mod json_body;
 #[cfg(kani)]
