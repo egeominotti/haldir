@@ -22,7 +22,7 @@ const HOP_BY_HOP_HEADERS: [HeaderName; 9] = [
     HeaderName::from_static("upgrade"),
 ];
 
-const PROTECTED_CONNECTION_HEADERS: [&[u8]; 13] = [
+const PROTECTED_CONNECTION_HEADERS: [&[u8]; 14] = [
     b"x-forwarded-for",
     b"x-real-ip",
     b"x-haldir-client-ip",
@@ -36,6 +36,8 @@ const PROTECTED_CONNECTION_HEADERS: [&[u8]; 13] = [
     b"authorization",
     b"cookie",
     b"x-api-key",
+    // Without it a backend can read a body in another way than the WAF did.
+    b"content-type",
 ];
 
 /// Returns `true` if any `Connection` header nominates a security-critical header as hop-by-hop.

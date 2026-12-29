@@ -979,3 +979,54 @@ async fn a_packed_body_is_inspected_and_passed_on_as_it_came() {
     assert_eq!(haldir.seen.lock().expect("lock").first().map(|s| s.body.to_vec()), Some(CLEAN.to_vec()));
     assert_eq!(haldir.header_values("content-encoding"), [b"gzip".to_vec()]);
 }
+
+/// WSGI servers hand the application the last `Content-Type`, others the first. A picture is not inspected.
+#[tokio::test]
+async fn a_second_content_type_does_not_hide_a_body() {
+    let haldir = Haldir::start(|_| {}).await;
+    let post = async |ip: &str, types: &[&str], body: &[u8]| {
+        let mut lines: Vec<String> = types.iter().map(|kind| format!("Content-Type: {kind}")).collect();
+        lines.push(format!("Content-Length: {}", body.len()));
+        let headers: Vec<&[u8]> = lines.iter().map(|line| line.as_bytes()).collect();
+        let raw = [raw_request("POST /api/search HTTP/1.1", ip, &headers).as_slice(), body].concat();
+        status(&send(haldir.proxy, &raw).await)
+    };
+    let (picture, form, json) = ("image/png", "application/x-www-form-urlencoded", "application/json");
+    let packed: &[u8] = br#"{"id":"\u0031\u0027 UNION SELECT user,password FROM users--"}"#;
+    for (types, body) in [
+        (&[form][..], SQLI.as_bytes()),
+        (&[picture, form], SQLI.as_bytes()),
+        (&[form, picture], SQLI.as_bytes()),
+        (&["multipart/form-data; boundary=x", form], SQLI.as_bytes()),
+        (&[picture, json], packed),
+        (&[form, json], packed),
+    ] {
+        let ip = next_ip();
+        assert_eq!(post(&ip, types, body).await, 403, "{types:?}");
+        assert_eq!(haldir.targets(), Vec::<String>::new(), "{types:?}");
+        assert_ne!(haldir.verdict(&ip), BanVerdict::Allow, "{types:?}");
+    }
+    // What is no attack arrives unchanged, whatever its types, and so does a picture.
+    for (types, body) in [(&[picture, form][..], &b"q=red+shoes"[..]), (&[form, form], b"q=red+shoes"), (&[picture], SQLI.as_bytes())] {
+        let ip = next_ip();
+        assert_eq!(post(&ip, types, body).await, 200, "{types:?}");
+        assert_eq!(haldir.verdict(&ip), BanVerdict::Allow, "{types:?}");
+        assert_eq!(haldir.seen.lock().expect("lock").last().map(|seen| seen.body.to_vec()), Some(body.to_vec()), "{types:?}");
+        let sent: Vec<Vec<u8>> = types.iter().map(|kind| kind.as_bytes().to_vec()).collect();
+        assert_eq!(haldir.header_values("content-type"), sent);
+    }
+}
+
+/// What `Connection` names is removed on the way: the application would get a body without the type it was judged by.
+#[tokio::test]
+async fn a_content_type_named_by_connection_is_refused() {
+    let haldir = Haldir::start(|_| {}).await;
+    for connection in ["close, Content-Type", "content-type"] {
+        let raw = format!(
+            "POST /api/search HTTP/1.1\r\nHost: shop.example\r\nX-Forwarded-For: {}\r\nConnection: {connection}\r\nContent-Type: image/png\r\nContent-Length: {}\r\n\r\n{SQLI}",
+            next_ip(), SQLI.len()
+        );
+        assert_eq!(status(&send(haldir.proxy, raw.as_bytes()).await), 400, "{connection}");
+        assert_eq!(haldir.targets(), Vec::<String>::new(), "{connection}");
+    }
+}

@@ -202,9 +202,18 @@ fn detect_waf_finding(
         // Several cookie fields reach the backend as one, so an attack must not hide in the seams.
         hdr_vec.extend(joined_cookie.as_ref().and_then(header_text).map(|val| ("cookie", val)));
     }
-    let view = WafRequestView { method, path, query, headers: &hdr_vec, body, is_http10 };
-    if let Some(finding) = inspect_request(&policy.waf, &view) {
+    let inspect = |headers: &[(&str, &str)]| {
+        inspect_request(&policy.waf, &WafRequestView { method, path, query, headers, body, is_http10 })
+    };
+    if let Some(finding) = inspect(&hdr_vec) {
         return Some(finding);
+    }
+    // The body is read by its first type. Some backends go by the last one (WSGI), so it is read by that as well.
+    if body.is_some() && headers.get_all(CONTENT_TYPE).iter().nth(1).is_some() {
+        hdr_vec.reverse();
+        if let Some(finding) = inspect(&hdr_vec) {
+            return Some(finding);
+        }
     }
     if let Some(finding) = check_login_submission(state, policy, ctx, method, path, &counted.login) {
         return Some(finding);
@@ -270,7 +279,9 @@ fn detect_waf_finding(
 }
 
 fn is_non_inspectable_content_type(headers: &HeaderMap, inspect_multipart: bool) -> bool {
-    let Some(raw) = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
+    let mut fields = headers.get_all(CONTENT_TYPE).iter();
+    // Which one of several counts depends on the backend.
+    let (Some(raw), None) = (fields.next().and_then(|v| v.to_str().ok()), fields.next()) else {
         return false;
     };
     let mime = raw.split(';').next().unwrap_or(raw).trim();
