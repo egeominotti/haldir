@@ -27,16 +27,18 @@ const SAFE_PROMPT_FALLBACK: &str = "deploy@prod-app-01:~$ ";
 pub(crate) struct SessionShell {
     pub(crate) vfs: VirtualFs,
     pub(crate) cwd: String,
+    is_unnamed: bool,
     username: String,
     history: Vec<String>,
     turn_depth: u32,
 }
 
 impl SessionShell {
-    pub(crate) fn new(vfs: VirtualFs) -> Self {
+    pub(crate) fn new(vfs: VirtualFs, is_unnamed: bool) -> Self {
         Self {
             vfs,
             cwd: "/home/deploy".to_owned(),
+            is_unnamed,
             username: DEFAULT_USERNAME.to_owned(),
             history: Vec::with_capacity(MAX_HISTORY_ITEMS),
             turn_depth: 0,
@@ -96,10 +98,10 @@ impl SessionShell {
         let canary_match = scan_command_for_canary(&state.canary_engine(), trimmed);
         if let Some(canary_match) = canary_match {
             let obs = Observation::CanaryTripped(canary_match.clone());
-            let _ = evaluate_and_apply(state, actor_key.clone(), obs, Some(canary_match)).await;
+            let _ = evaluate_and_apply(state, actor_key.clone(), self.is_unnamed, obs, Some(canary_match)).await;
         }
         let obs = Observation::ShellCommand { has_typos, cmd_len: trimmed.len() };
-        let _ = evaluate_and_apply(state, actor_key.clone(), obs, None).await;
+        let _ = evaluate_and_apply(state, actor_key.clone(), self.is_unnamed, obs, None).await;
         audit_lateral_movement(state, session_id, actor_key, trimmed).await;
 
         let mut stdout = String::new();

@@ -24,6 +24,8 @@ use crate::redis::handle_redis_connection;
 
 pub(crate) const MAX_LINE_BYTES: usize = 4096;
 pub(crate) const MAX_COMMANDS_PER_SESSION: usize = 32;
+/// How a client begins that wants TLS, such as a browser on its way to an `https://` address.
+pub(crate) const TLS_HANDSHAKE: [u8; 2] = [0x16, 0x03];
 const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 

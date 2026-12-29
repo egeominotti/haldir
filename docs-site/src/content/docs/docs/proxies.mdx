@@ -903,6 +903,8 @@ enable_websocket = true    # inline 101 Switching Protocols tunnel (default true
 proxy_protocol_v2 = true   # optional TCP PROXY v2 for L4 load balancers
 ```
 
+An SSH connection from an address in `trusted_proxies` that names no client is recorded but never banned, because the ban would hit everyone behind that proxy. The log warns once a minute. Let the proxy send PROXY protocol v2 and set `ssh.proxy_protocol_v2 = true`. If attackers can come from such an address directly, list only the proxies themselves instead of a whole network such as `10.0.0.0/8`.
+
 ### Renewing the certificate
 
 The service runs as the user `haldir`, who cannot read `/etc/letsencrypt`. Let certbot copy each new certificate to a place where it can. Certbot runs this script after every renewal:

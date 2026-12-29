@@ -13,6 +13,7 @@ mod mysql;
 mod persist;
 mod postgres;
 mod postgres_extended;
+mod record;
 mod redis;
 mod server;
 

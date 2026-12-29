@@ -7,7 +7,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
-use crate::persist::{DecoyState, SERVICE_MYSQL, record_decoy_event, sanitize_decoy_text};
+use crate::persist::{DecoyState, SERVICE_MYSQL, sanitize_decoy_text};
+use crate::record::record_decoy_event;
 use crate::server::{MAX_COMMANDS_PER_SESSION, MAX_LINE_BYTES};
 
 const MYSQL_SERVER_VERSION: &str = "8.0.36-0ubuntu0.24.04.1";

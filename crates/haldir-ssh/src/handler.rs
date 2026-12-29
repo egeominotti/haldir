@@ -25,6 +25,7 @@ const MAX_CHANNELS_PER_SESSION: usize = 4;
 
 pub(crate) struct HaldirSshHandler {
     actor_key: ActorKey,
+    is_unnamed: bool,
     session_id: String,
     state: Arc<SshState>,
     shell: SessionShell,
@@ -44,8 +45,10 @@ fn end_stalled_session(what: &'static str) -> russh::Error {
 }
 
 impl HaldirSshHandler {
-    /// `authenticated` is set once the peer has logged in.
-    pub(crate) fn new(actor_key: ActorKey, state: Arc<SshState>, authenticated: Arc<AtomicBool>) -> Self {
+    /// `authenticated` is set once the peer has logged in. For `is_unnamed` see [`evaluate_and_apply`].
+    pub(crate) fn new(
+        actor_key: ActorKey, is_unnamed: bool, state: Arc<SshState>, authenticated: Arc<AtomicBool>,
+    ) -> Self {
         let session_id = actor_session_id(&actor_key);
         let initial_vfs = VirtualFs::with_ubuntu_seed(
             &state.env_canaries.aws_canary.token,
@@ -54,9 +57,10 @@ impl HaldirSshHandler {
         let memory = MemoryShare::new(&state.held_memory);
         Self {
             actor_key,
+            is_unnamed,
             session_id,
             state,
-            shell: SessionShell::new(initial_vfs),
+            shell: SessionShell::new(initial_vfs, is_unnamed),
             active_channels: Vec::with_capacity(MAX_CHANNELS_PER_SESSION),
             shells: Vec::new(),
             output: OutputBudget::new(memory),
@@ -97,7 +101,7 @@ impl HaldirSshHandler {
             let vfs_lock = session_vfs_lock(&self.state, &self.session_id);
             let _guard = vfs_lock.lock().await;
             let obs = Observation::CanaryTripped(hit.clone());
-            let _ = evaluate_and_apply(&self.state, self.actor_key.clone(), obs, Some(hit)).await;
+            let _ = evaluate_and_apply(&self.state, self.actor_key.clone(), self.is_unnamed, obs, Some(hit)).await;
         }
         true
     }

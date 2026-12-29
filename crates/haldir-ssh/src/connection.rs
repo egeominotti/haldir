@@ -86,7 +86,7 @@ async fn serve_client(
     };
 
     let authenticated = Arc::new(AtomicBool::new(false));
-    let handler = HaldirSshHandler::new(actor_key, state.clone(), Arc::clone(&authenticated));
+    let handler = HaldirSshHandler::new(actor_key, counted.is_none(), state.clone(), Arc::clone(&authenticated));
     let max_duration = Duration::from_secs(state.policy().ssh.max_session_duration_secs);
     let session_fut = async {
         match russh::server::start_stream(russh_cfg, io, handler).await {

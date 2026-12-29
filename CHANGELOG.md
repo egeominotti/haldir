@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Visitors were banned because a page made their browser load `config.yml`**, as Homer (`/assets/config.yml`) and Decap CMS outside `/admin/` do. In directories such as `assets`, `static`, `public` and `cms` a `config.yml`, `.yaml` or `.toml` counts towards `waf.script_probe_threshold` now, and does not ban on one request. At the web root and elsewhere it still does.
 - **Crawlers were banned for `/wp-includes/wlwmanifest.xml`**, although every page of WordPress before 6.3 links to it. Only the form with a doubled slash that scanners use, such as `//blog/wp-includes/wlwmanifest.xml`, bans now.
 - **Tetragon: an attacker could choose whom Haldir bans.** If an enforcing policy killed an outgoing connection (`emit-rce-policy --mode enforce --deny-egress`), its destination was banned, which could be a payment provider or your own proxy. The connection is still killed. Haldir records it with the destination and bans nobody. If you relied on these bans, block the destination with `haldir bans ban-cidr`.
+- **Decoys: any web page could have its visitors banned from your site** by letting their browsers request `http://your-site:9200/` or `:6379`. What a page can send that way is only recorded now. `curl`, scripts, JSON bodies and Redis commands ban as before.
+- **SSH and decoys: behind a proxy that does not name the client, the proxy itself was banned**, and with it all its visitors. If the address is in `trusted_proxies`, the event is recorded, nobody is banned, and the log says what to configure. That includes loopback, so a test with `ssh localhost` bans nobody any more.
+- **Decoys: a ban that became stronger could be lost at the next restart**, when a client that had been slowed down was blocked after many requests.
 
 ## [0.3.14] - 2026-12-29
 

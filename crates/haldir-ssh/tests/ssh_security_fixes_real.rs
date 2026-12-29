@@ -1104,6 +1104,8 @@ async fn test_real_ssh_default_config_openssh_faithful_pubkey_rejection() {
     let mut policy = HaldirConfig::default();
     assert!(policy.ssh.accepted_credentials.is_empty());
     assert!(!policy.ssh.allow_any_publickey);
+    // The client comes from loopback, and by default a proxy is expected there.
+    policy.trusted_proxies = Vec::new();
     policy.ssh.listen_addr = "127.0.0.1:0".to_owned();
     policy.ssh.host_key_path = dir.path().join("hk_pk").to_string_lossy().into_owned();
     let mut cfg = SshServerConfig::new(policy);

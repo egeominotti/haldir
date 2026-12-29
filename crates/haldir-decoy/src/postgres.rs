@@ -7,8 +7,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
-use crate::persist::{DecoyState, SERVICE_POSTGRES, record_decoy_event, sanitize_decoy_text};
+use crate::persist::{DecoyState, SERVICE_POSTGRES, sanitize_decoy_text};
 use crate::postgres_extended::ExtendedQuery;
+use crate::record::record_decoy_event;
 use crate::server::{MAX_COMMANDS_PER_SESSION, MAX_LINE_BYTES};
 
 const PG_SSL_REQUEST_CODE: u32 = 80_877_103;

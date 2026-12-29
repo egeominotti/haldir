@@ -95,6 +95,11 @@ idle_timeout_secs = 15            # idle session timeout in seconds (default 15)
 
 When `decoy_services.enabled = true`, at least one listener address (`redis_listen_addr`, `mysql_listen_addr`, `postgres_listen_addr`, or `elasticsearch_listen_addr`) must be configured or startup fails closed.
 
+A client that speaks to a decoy is banned, with two exceptions that are only recorded:
+
+- **What a web page can make the browser of its visitor send.** Otherwise a link to `http://your-site:9200/` on any page would ban whoever opens it, and everyone behind the same address. Redis hangs up on HTTP and TLS. Elasticsearch answers simple requests of a browser; `curl`, scripts, JSON bodies, `PUT` and `DELETE` ban as before.
+- **An address in `trusted_proxies`.** The decoys do not learn which client is behind it. The log has a warning then. Forward the ports so that the address of the client is kept, for example with DNAT instead of a proxy.
+
 ### 6. Fake Internal APIs (`/admin/api/users` & `/internal/config`)
 
 Served on standalone `:8080` and as an inline upstream `404` fallback when `http.inject_web_canaries = true` (strictly preserving real upstream `200 OK` endpoints):

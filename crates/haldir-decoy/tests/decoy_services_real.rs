@@ -30,6 +30,8 @@ fn test_keyring() -> KeyRing {
 fn base_decoy_config(redis: bool, mysql: bool, elastic: bool) -> HaldirConfig {
     HaldirConfig {
         shadow_mode: false,
+        // The clients of these tests come from loopback, and by default a proxy is expected there.
+        trusted_proxies: Vec::new(),
         decoy_services: haldir_core::DecoyServicesConfig {
             enabled: true,
             redis_listen_addr: redis.then(|| "127.0.0.1:0".to_owned()),
@@ -1060,4 +1062,175 @@ async fn a_client_that_takes_nothing_leaves_little_in_the_system() {
     assert!(open.iter().all(|bytes| *bytes <= 128 * 1024), "bytes on open connections: {open:?}");
     assert!(closed.is_empty(), "bytes on closed ones: {closed:?}");
     let _ = harness.tx.send(true);
+}
+
+#[derive(Clone, Default)]
+struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    /// Everything this thread logs from now on, until the guard is dropped.
+    fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Self::default();
+        let to = log.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || to.clone()).finish();
+        (log, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// The lines that say what to do about `trusted_proxies`.
+    fn warnings(&self) -> Vec<String> {
+        let text = String::from_utf8(self.0.lock().expect("log").clone()).expect("text");
+        text.lines().filter(|line| line.contains("WARN") && line.contains("trusted_proxies")).map(str::to_owned).collect()
+    }
+}
+
+fn local_verdict(h: &TestHarness) -> BanVerdict {
+    h.ban_table.check(&ActorKey::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)), None, now_ms())
+}
+
+async fn reasons(h: &TestHarness) -> Vec<String> {
+    let audits = h.store.list_audit_events_async(64).await.expect("audits");
+    audits.into_iter().map(|audit| audit.reason).collect()
+}
+
+/// The first bytes of a browser on its way to an `https://` address, with a line feed in the random part.
+const TLS_HELLO: &[u8] = b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03\xa1 \x0a\xff\x20\x0a\x0a\xfe";
+
+const CHROME: &str = "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/143.0.0.0 Safari/537.36\r\n";
+
+#[tokio::test]
+async fn test_a_web_page_cannot_have_its_visitor_banned_by_elasticsearch() {
+    let h = spawn_test_server(base_decoy_config(false, false, true));
+    let addr = h.elastic_addr.expect("elastic bound");
+    let form = "Content-Type: application/x-www-form-urlencoded\r\n";
+    let from_pages = [
+        format!("GET / HTTP/1.1\r\nHost: shop.example:9200\r\n{CHROME}\r\n"),
+        format!("HEAD / HTTP/1.1\r\nHost: shop.example:9200\r\n{CHROME}\r\n"),
+        "GET /_search HTTP/1.1\r\nHost: shop.example:9200\r\nReferer: https://evil.example/\r\n\r\n".to_owned(),
+        "GET /_search HTTP/1.1\r\nHost: shop.example:9200\r\nsec-fetch-mode: no-cors\r\n\r\n".to_owned(),
+        format!("POST /_search HTTP/1.1\r\nHost: shop.example:9200\r\n{CHROME}{form}\r\n"),
+        "POST /_search HTTP/1.1\r\nHost: shop.example:9200\r\nOrigin: null\r\ncontent-type: Text/Plain;charset=UTF-8\r\n\r\n".to_owned(),
+        format!("POST / HTTP/1.1\r\nHost: shop.example:9200\r\n{CHROME}\r\n"),
+        "OPTIONS / HTTP/1.1\r\nHost: shop.example:9200\r\nOrigin: https://evil.example\r\nAccess-Control-Request-Method: PUT\r\n\r\n".to_owned(),
+    ];
+    for _ in 0..3 {
+        for request in &from_pages {
+            let answer = http_request(addr, request).await;
+            assert!(answer.starts_with("HTTP/1.1 "), "{request}: {answer}");
+            assert_eq!(local_verdict(&h), BanVerdict::Allow, "{request}");
+        }
+    }
+    assert_eq!(reasons(&h).await.len(), 3 * from_pages.len(), "each of them is recorded");
+
+    // An address with `https://`.
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    stream.write_all(TLS_HELLO).await.expect("hello");
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer).await;
+    assert!(answer.is_empty(), "{answer:?}");
+    assert_eq!(local_verdict(&h), BanVerdict::Allow);
+    assert!(reasons(&h).await.iter().any(|reason| reason == "decoy_service:elasticsearch:tls_hello"));
+    let _ = h.tx.send(true);
+    h.handle.await.expect("shutdown join");
+}
+
+#[tokio::test]
+async fn test_what_no_web_page_can_send_to_elasticsearch_still_bans() {
+    for request in [
+        "GET / HTTP/1.1\r\nHost: 203.0.113.1:9200\r\nUser-Agent: curl/8.5.0\r\n\r\n".to_owned(),
+        "GET /_cat/indices HTTP/1.1\r\nHost: 203.0.113.1:9200\r\n\r\n".to_owned(),
+        format!("POST /_search HTTP/1.1\r\nHost: x\r\n{CHROME}Content-Type: application/json\r\n\r\n"),
+        format!("PUT /index HTTP/1.1\r\nHost: x\r\n{CHROME}\r\n"),
+        format!("DELETE /index HTTP/1.1\r\nHost: x\r\n{CHROME}\r\n"),
+        "OPTIONS / HTTP/1.1\r\nHost: x\r\nOrigin: https://evil.example\r\n\r\n".to_owned(),
+        // What stands in the body is no header.
+        "POST /_search HTTP/1.1\r\nHost: x\r\n\r\nOrigin: https://evil.example\r\n".to_owned(),
+    ] {
+        let h = spawn_test_server(base_decoy_config(false, false, true));
+        let _ = http_request(h.elastic_addr.expect("elastic bound"), &request).await;
+        assert_eq!(local_verdict(&h), BanVerdict::Tarpit, "{request}");
+        let _ = h.tx.send(true);
+        h.handle.await.expect("shutdown join");
+    }
+}
+
+#[tokio::test]
+async fn test_a_web_page_cannot_have_its_visitor_banned_by_redis() {
+    let h = spawn_test_server(base_decoy_config(true, false, false));
+    let addr = h.redis_addr.expect("redis bound");
+    let get = format!("GET / HTTP/1.1\r\nHost: shop.example:6379\r\n{CHROME}\r\n");
+    let post = "POST / HTTP/1.1\r\nHost: shop.example:6379\r\n\r\nCONFIG GET *\r\nGET aws:credentials\r\n";
+    let sent: [&[u8]; 4] = [get.as_bytes(), post.as_bytes(), b"Host: shop.example:6379\r\n", TLS_HELLO];
+    for payload in sent {
+        let mut stream = TcpStream::connect(addr).await.expect("connect redis");
+        stream.write_all(payload).await.expect("send");
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer).await;
+        assert!(answer.is_empty(), "real Redis hangs up: {:?}", String::from_utf8_lossy(&answer));
+        assert_eq!(local_verdict(&h), BanVerdict::Allow, "{:?}", String::from_utf8_lossy(payload));
+    }
+    assert_eq!(reasons(&h).await, vec!["decoy_service:redis:http_or_tls"; 4]);
+
+    let mut stream = TcpStream::connect(addr).await.expect("connect redis");
+    stream.write_all(b"INFO\r\nQUIT\r\n").await.expect("send");
+    let _ = stream.read_to_end(&mut Vec::new()).await;
+    assert_eq!(local_verdict(&h), BanVerdict::Tarpit, "a client that speaks Redis is banned");
+    let _ = h.tx.send(true);
+    h.handle.await.expect("shutdown join");
+}
+
+#[tokio::test]
+async fn test_a_trusted_proxy_in_front_of_a_decoy_is_not_banned() {
+    let (log, _guard) = Log::start();
+    let mut cfg = base_decoy_config(true, false, false);
+    cfg.trusted_proxies = vec!["127.0.0.0/8".parse().expect("cidr")];
+    let h = spawn_test_server(cfg);
+    for _ in 0..3 {
+        let mut stream = TcpStream::connect(h.redis_addr.expect("redis bound")).await.expect("connect redis");
+        stream.write_all(b"INFO\r\nQUIT\r\n").await.expect("send");
+        let _ = stream.read_to_end(&mut Vec::new()).await;
+        assert_eq!(local_verdict(&h), BanVerdict::Allow);
+    }
+    assert!(reasons(&h).await.iter().any(|reason| reason == "decoy_service:redis:info"));
+    let bans = h.store.claim_pending_outbox_async(now_ms() + 1_000, 16).await.expect("outbox");
+    assert!(bans.is_empty(), "{bans:?}");
+    // Two if a minute began in between.
+    assert!((1..=2).contains(&log.warnings().len()), "{:?}", log.warnings());
+    let _ = h.tx.send(true);
+    h.handle.await.expect("shutdown join");
+}
+
+/// A tarpit that becomes a drop was not saved once the client had used up its share of the database.
+#[tokio::test]
+async fn test_a_stronger_ban_is_saved_whatever_the_client_did_before() {
+    let h = spawn_test_server(base_decoy_config(true, false, false));
+    let ping = async || {
+        let mut stream = TcpStream::connect(h.redis_addr.expect("redis bound")).await.expect("connect redis");
+        stream.write_all(b"PING\r\nQUIT\r\n").await.expect("send");
+        let _ = stream.read_to_end(&mut Vec::new()).await;
+    };
+    ping().await;
+    assert_eq!(local_verdict(&h), BanVerdict::Tarpit);
+    while h.ban_table.may_save_event(IpAddr::V4(Ipv4Addr::LOCALHOST), now_ms()) {}
+    // Of two bans dated in the same millisecond the ban table keeps the tarpit on purpose.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    for _ in 0..3 {
+        ping().await;
+        assert_eq!(local_verdict(&h), BanVerdict::Drop);
+    }
+    let saved = h.store.claim_pending_outbox_async(now_ms() + 1_000, 16).await.expect("outbox");
+    let drops = saved.iter().filter(|cmd| matches!(cmd.action, EnforcementAction::DropIp { .. })).count();
+    assert_eq!(drops, 1, "in memory only, the drop is gone after a restart: {saved:?}");
+    let _ = h.tx.send(true);
+    h.handle.await.expect("shutdown join");
 }

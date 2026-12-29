@@ -65,7 +65,8 @@ fn now_unix_ms() -> u64 {
 }
 
 fn test_policy(host_key_path: PathBuf) -> HaldirConfig {
-    let mut cfg = HaldirConfig::default();
+    // The clients of these tests come from loopback, and by default a proxy is expected there.
+    let mut cfg = HaldirConfig { trusted_proxies: Vec::new(), ..HaldirConfig::default() };
     cfg.ssh.listen_addr = "127.0.0.1:0".to_owned();
     cfg.ssh.host_key_path = host_key_path.to_string_lossy().into_owned();
     cfg.ssh.reject_first_n_auth_attempts = 1;

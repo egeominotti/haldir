@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use haldir_core::{
-    ActorKey, CanaryEngine, CanaryId, CanaryKind, HaldirConfig, KeyRing, RegisteredCanary,
+    ActorKey, CanaryEngine, CanaryId, CanaryKind, EnforcementAction, HaldirConfig, KeyRing, RegisteredCanary,
 };
 use haldir_enforce::{BanTable, BanVerdict};
 use haldir_ssh::{HaldirSshServer, SshDeps, SshServerConfig};
@@ -83,7 +83,8 @@ impl Honeypot {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = SqliteStore::open(&dir.path().join("haldir.db")).expect("open sqlite");
         let ban_table = Arc::new(BanTable::new(vec![]));
-        let mut policy = HaldirConfig::default();
+        // The clients come from loopback, and by default a proxy is expected there.
+        let mut policy = HaldirConfig { trusted_proxies: Vec::new(), ..HaldirConfig::default() };
         policy.ssh.listen_addr = "127.0.0.1:0".to_owned();
         policy.ssh.host_key_path = dir.path().join("host_key").to_string_lossy().into_owned();
         policy.ssh.reject_first_n_auth_attempts = 0;
@@ -1110,5 +1111,77 @@ async fn test_real_ssh_persona_and_host_commands_survive_pipelines() {
     let mut deploy = pot.login("deploy").await;
     let (who, _, _) = exec(&mut deploy, "whoami | cat").await;
     assert_eq!(who, "deploy\n");
+    pot.stop().await;
+}
+
+#[derive(Clone, Default)]
+struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    /// Everything this thread logs from now on, until the guard is dropped.
+    fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Self::default();
+        let to = log.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || to.clone()).finish();
+        (log, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// The lines that say what to do about `trusted_proxies`.
+    fn warnings(&self) -> Vec<String> {
+        let text = String::from_utf8(self.0.lock().expect("log").clone()).expect("text");
+        text.lines().filter(|line| line.contains("WARN") && line.contains("trusted_proxies")).map(str::to_owned).collect()
+    }
+}
+
+/// Without PROXY protocol v2 every visitor of a proxy has its address, so a ban would hit all of them.
+#[tokio::test]
+async fn test_real_ssh_proxy_that_names_no_client_is_recorded_but_not_banned() {
+    let (log, _guard) = Log::start();
+    let planted = PublicKey::new(KeyData::Ed25519(Ed25519PublicKey([0x5Cu8; 32])), "");
+    let pot = Honeypot::start(vec![pubkey_canary(&planted)], |cfg| {
+        cfg.policy.ssh.proxy_protocol_v2 = true;
+        cfg.policy.trusted_proxies = vec!["127.0.0.0/8".parse().expect("cidr")];
+    });
+
+    let mut session = pot.connect(1 << 20).await;
+    let mut signer = PublicHalfOnly::default();
+    let _ = session.authenticate_publickey_with("root", planted.clone(), None, &mut signer).await;
+    assert_eq!((pot.canary_trips().await, pot.verdict()), (1, BanVerdict::Allow), "a canary key");
+
+    let mut session = pot.login("deploy").await;
+    let (env, _, _) = exec(&mut session, "cat /srv/app/.env").await;
+    let stolen = env.lines().find_map(|line| line.strip_prefix("SERVICE_API_SECRET=")).expect("canary").trim();
+    let _ = exec(&mut session, &format!("echo {stolen}")).await;
+    assert_eq!((pot.canary_trips().await, pot.verdict()), (2, BanVerdict::Allow), "a canary in a command");
+
+    let audits = pot.store.list_audit_events_async(16).await.expect("audits");
+    let named = audits.iter().filter(|audit| audit.reason.starts_with("unnamed_client_of_proxy_")).count();
+    assert_eq!(named, 2, "{audits:?}");
+    let queued = pot.store.claim_pending_outbox_async(now_unix_ms() + 1_000, 16).await.expect("outbox");
+    assert!(queued.iter().all(|cmd| matches!(cmd.action, EnforcementAction::AuditOnly { .. })), "{queued:?}");
+    let warnings = log.warnings();
+    // Two if a minute began in between.
+    assert!((1..=2).contains(&warnings.len()) && warnings[0].contains("ssh.proxy_protocol_v2"), "{warnings:?}");
+
+    // The same proxy, now with the address of the client: that one is banned, also if it is one of the proxies.
+    for client in [Ipv4Addr::new(198, 51, 100, 7), Ipv4Addr::new(127, 0, 0, 9)] {
+        let mut stream = TcpStream::connect(pot.addr).await.expect("connect");
+        stream.write_all(&proxy_v2_preamble(client)).await.expect("preamble");
+        let mut session = client::connect_stream(Arc::new(client::Config::default()), stream, NoopClient).await.expect("ssh");
+        let _ = session.authenticate_publickey_with("root", planted.clone(), None, &mut signer).await;
+        assert_eq!(pot.ban_table.check(&ActorKey::Ip(client.into()), None, now_unix_ms()), BanVerdict::Drop, "{client}");
+        assert_eq!(pot.verdict(), BanVerdict::Allow);
+    }
     pot.stop().await;
 }

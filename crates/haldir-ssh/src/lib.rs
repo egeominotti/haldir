@@ -20,6 +20,7 @@ mod shell;
 mod shell_parse;
 mod shell_stage;
 pub mod tarpit;
+mod unnamed_client;
 
 pub use config::{
     SshDeps, SshEnvCanaries, SshError, SshServerConfig, build_ssh_preferred,

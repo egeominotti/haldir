@@ -8,8 +8,9 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufR
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
-use crate::persist::{DecoyState, SERVICE_REDIS, record_decoy_event, sanitize_decoy_text};
-use crate::server::{MAX_COMMANDS_PER_SESSION, MAX_LINE_BYTES};
+use crate::persist::{DecoyState, SERVICE_REDIS, sanitize_decoy_text};
+use crate::record::record_decoy_event;
+use crate::server::{MAX_COMMANDS_PER_SESSION, MAX_LINE_BYTES, TLS_HANDSHAKE};
 
 const MAX_RESP_ARGS: usize = 16;
 /// Input read and dropped after a protocol error (and for how long), so that closing does not reset
@@ -46,6 +47,14 @@ pub(crate) async fn handle_redis_connection(
                         let mut rest = reader.take(MAX_REJECTED_INPUT_BYTES);
                         tokio::io::copy_buf(&mut rest, &mut tokio::io::sink()).await
                     }).await;
+                    break;
+                }
+                // A web page can make the browser of its visitor send this. Real Redis hangs up as well.
+                Ok(Err(err)) if err.kind() == std::io::ErrorKind::Unsupported => {
+                    record_decoy_event(
+                        &state, SERVICE_REDIS, client_ip, "http_or_tls",
+                        state.canaries.redis.canary_id, CanaryKind::AwsAccessKey, false,
+                    ).await;
                     break;
                 }
                 other => other.ok().and_then(Result::ok).flatten(),
@@ -170,8 +179,10 @@ fn resp_array(items: &[&str]) -> String {
 }
 
 async fn read_redis_command<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Result<Option<Vec<String>>> {
+    if reader.fill_buf().await?.starts_with(&TLS_HANDSHAKE) { return Err(from_a_browser()); }
     let Some(first_line) = read_bounded_line(reader, MAX_LINE_BYTES).await? else { return Ok(None); };
     let Some(count_str) = first_line.strip_prefix('*') else {
+        if is_http(&first_line) { return Err(from_a_browser()); }
         return Ok(Some(first_line.split_ascii_whitespace().take(MAX_RESP_ARGS).map(str::to_owned).collect()));
     };
 
@@ -225,6 +236,16 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     }
     while matches!(buf.last(), Some(b'\n' | b'\r')) { buf.pop(); }
     String::from_utf8(buf).map(Some).map_err(|_| invalid_data("non-UTF8 line"))
+}
+
+/// A request line, or a header by which real Redis knows HTTP too.
+fn is_http(line: &str) -> bool {
+    line.split_ascii_whitespace().next_back().is_some_and(|last| last.starts_with("HTTP/1."))
+        || line.get(..5).is_some_and(|name| name.eq_ignore_ascii_case("host:"))
+}
+
+fn from_a_browser() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Unsupported, "HTTP or TLS")
 }
 
 fn invalid_data(msg: &'static str) -> std::io::Error {

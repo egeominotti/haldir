@@ -18,6 +18,7 @@ use tracing::warn;
 use crate::auth_policy::SshAuthPolicy;
 use crate::config::{SshEnvCanaries, now_unix_ms};
 use crate::session_limits::{HeldMemory, SessionsPerIp};
+use crate::unnamed_client;
 
 const MAX_TRACKED_ACTORS: usize = 4096;
 const MIN_SESSION_RETENTION_MS: u64 = 86_400_000;
@@ -177,21 +178,28 @@ fn current_actor_state(state: &SshState, actor_key: &ActorKey) -> ActorState {
         .unwrap_or_else(|| ActorState::new(actor_key.clone()))
 }
 
+/// `is_unnamed`: the actor is a proxy that did not say whom it speaks for, see [`unnamed_client`].
 pub(crate) async fn evaluate_and_apply(
     state: &SshState,
     actor_key: ActorKey,
+    is_unnamed: bool,
     obs: Observation,
     trip_meta: Option<CanaryMatch>,
 ) -> Vec<CoreEffect> {
     let now_ms = now_unix_ms();
-    let policy = state.policy();
+    let configured = state.policy();
+    let without_ban = is_unnamed.then(|| unnamed_client::policy_without_ban(&configured, &actor_key));
+    let policy = without_ban.as_ref().unwrap_or(&configured);
+    if is_unnamed && trip_meta.is_some() {
+        unnamed_client::warn_once_a_minute(&configured, &actor_key, now_ms);
+    }
     let (next, effects, cmds, audit_opt, offense) = {
         let mut guard = state.actors.lock().unwrap_or_else(|e| e.into_inner());
         let prev = guard
             .get(&actor_key)
             .cloned()
             .unwrap_or_else(|| ActorState::new(actor_key.clone()));
-        let (next, effects, offense) = state.ban_table.evaluate_offense(prev, obs, now_ms, &policy);
+        let (next, effects, offense) = state.ban_table.evaluate_offense(prev, obs, now_ms, policy);
         if guard.len() >= MAX_TRACKED_ACTORS
             && !guard.contains_key(&actor_key)
             && let Some(evict_key) = guard
@@ -209,6 +217,7 @@ pub(crate) async fn evaluate_and_apply(
         for effect in &effects {
             match effect {
                 CoreEffect::EnqueueEnforcement(cmd) => cmds.push(cmd.clone()),
+                CoreEffect::EmitAudit(audit) if is_unnamed => audit_opt = Some(unnamed_client::audit(audit)),
                 CoreEffect::EmitAudit(audit) => audit_opt = Some(audit.clone()),
                 _ => {}
             }

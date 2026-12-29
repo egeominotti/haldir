@@ -6,13 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use arc_swap::{ArcSwap, Guard};
 use haldir_core::{
-    ActorClass, ActorKey, AuditRecord, CanaryEngine, CanaryId, CanaryKind, CanaryTripRecord,
-    ContainmentState, DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_BEARER_SCOPE, EnforcementAction,
-    EnforcementCommand, HaldirConfig, PassiveOnlySanitizer, RegisteredCanary, canonical_ip,
-    drop_action_for_ip, tarpit_action_for_actor,
+    CanaryEngine, CanaryId, CanaryKind, DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_BEARER_SCOPE,
+    HaldirConfig, PassiveOnlySanitizer, RegisteredCanary,
 };
-use haldir_enforce::{BanTable, BanVerdict, save_trip};
-use haldir_storage::{SqliteStore, TripToSave};
+use haldir_enforce::BanTable;
+use haldir_storage::SqliteStore;
 use tracing::warn;
 
 pub(crate) const SERVICE_REDIS: &str = "redis";
@@ -56,7 +54,7 @@ pub struct DecoyCanarySet {
 }
 
 /// Lock-free handle for zero-downtime `SIGHUP` hot-reload of decoy policy (`allowlist_cidrs`,
-/// `shadow_mode`, classifier TTLs) and `CanaryEngine`.
+/// `trusted_proxies`, `shadow_mode`, classifier TTLs) and `CanaryEngine`.
 #[derive(Clone)]
 pub struct DecoyReloadHandle {
     policy: Arc<ArcSwap<HaldirConfig>>,
@@ -129,7 +127,7 @@ impl DecoyState {
         self.postgres_pid_seq.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn mark_or_was_seen(&self, ip: IpAddr) -> bool {
+    pub(crate) fn mark_or_was_seen(&self, ip: IpAddr) -> bool {
         let mut guard = self.seen_actors.lock().unwrap_or_else(|e| e.into_inner());
         if guard.contains(&ip) { return true; }
         if guard.len() >= MAX_SEEN_ACTORS && let Some(&evict) = guard.iter().next() { guard.remove(&evict); }
@@ -200,71 +198,6 @@ fn derive_service_canaries(
     ServiceCanaries { canary_id, aws_canary, api_key, bearer_token }
 }
 
-/// Records telemetry, flat SIEM log, optional BanTable enforcement, and atomic SQLite WAL
-/// persistence for a network decoy service interaction.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn record_decoy_event(
-    state: &DecoyState,
-    service: &'static str,
-    client_ip: IpAddr,
-    detail: &str,
-    canary_id: CanaryId,
-    canary_kind: CanaryKind,
-    enforce_now: bool,
-) {
-    let canon_ip = canonical_ip(client_ip);
-    let actor = ActorKey::Ip(canon_ip);
-    let now_ms = now_unix_ms();
-    let clean_detail = sanitize_detail_token(detail);
-    let reason = format!("decoy_service:{service}:{clean_detail}");
-
-    metrics::counter!("haldir_decoy_service_events_total", "service" => service).increment(1);
-    warn!(
-        event = "decoy_service_interaction", service, client_ip = %canon_ip, detail = clean_detail.as_str(),
-        "network decoy service accessed"
-    );
-
-    let policy = state.policy();
-    let shadow_mode = policy.shadow_mode;
-    let should_enforce = enforce_now && !policy.is_allowlisted(canon_ip) && !shadow_mode;
-    let banned = !matches!(state.ban_table.check(&actor, None, now_ms), BanVerdict::Allow);
-    let (action, containment, cmds) = if should_enforce {
-        let already_seen = state.mark_or_was_seen(crate::server::network_key(canon_ip, &policy)) || banned;
-        let (act, cont, ttl_secs) = if already_seen {
-            let ttl = policy.classifier.block_ttl_secs;
-            (drop_action_for_ip(canon_ip, ttl, &policy), ContainmentState::Blocked, ttl)
-        } else {
-            let ttl = policy.classifier.tarpit_ttl_secs;
-            (tarpit_action_for_actor(&actor, ttl, &policy), ContainmentState::Tarpitted, ttl)
-        };
-        let epoch_window = now_ms / ttl_secs.saturating_mul(1_000).max(60_000);
-        let cmd = EnforcementCommand::new(act.clone(), Some(canary_id), epoch_window, now_ms, ttl_secs);
-        state.ban_table.apply_batch(std::slice::from_ref(&cmd), now_ms);
-        (act, cont, vec![cmd])
-    } else {
-        (EnforcementAction::AuditOnly { reason: reason.clone() }, ContainmentState::Monitored, Vec::new())
-    };
-
-    let Some(store) = state.store.as_ref() else { return };
-    // Without a packet filter a banned client still gets here. Its ban is saved already.
-    if should_enforce && banned && !state.ban_table.may_save_event(canon_ip, now_ms) {
-        return;
-    }
-    let token_hash = *blake3::hash(format!("{reason}:{canon_ip}").as_bytes()).as_bytes();
-    let trip = CanaryTripRecord {
-        timestamp_ms: now_ms, actor: actor.clone(), canary_id, kind: canary_kind,
-        token_hash, source: reason.clone(), action: action.clone(), shadow_mode,
-    };
-    let audit = AuditRecord {
-        timestamp_ms: now_ms, actor, actor_class: ActorClass::Unknown, containment,
-        offense_count: u32::from(!cmds.is_empty()), canary_id: Some(canary_id),
-        canary_kind: Some(canary_kind), action: Some(action),
-        decision: "decoy_service".to_owned(), shadow_mode, reason,
-    };
-    let trip = TripToSave { trip, cmds, audit, offense: None };
-    let _ = save_trip(&state.ban_table, store, trip, None).await;
-}
-
 pub(crate) fn sanitize_decoy_text(raw: &str, allowed_origin: &str, fallback: &str) -> String {
     PassiveOnlySanitizer::sanitize(raw, allowed_origin)
         .map(|safe| safe.as_str().to_owned())
@@ -272,15 +205,6 @@ pub(crate) fn sanitize_decoy_text(raw: &str, allowed_origin: &str, fallback: &st
             warn!(error = %err, "decoy payload rejected by passive sanitizer; using static fallback");
             fallback.to_owned()
         })
-}
-
-fn sanitize_detail_token(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.' | '/'))
-        .take(64)
-        .collect();
-    if cleaned.is_empty() { "interaction".to_owned() } else { cleaned }
 }
 
 fn deterministic_canary_id(node_secret: &[u8; 32], domain: &str) -> CanaryId {

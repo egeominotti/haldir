@@ -8,10 +8,20 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
-use crate::persist::{DecoyState, SERVICE_ELASTICSEARCH, record_decoy_event, sanitize_decoy_text};
-use crate::server::MAX_LINE_BYTES;
+use crate::persist::{DecoyState, SERVICE_ELASTICSEARCH, sanitize_decoy_text};
+use crate::record::record_decoy_event;
+use crate::server::{MAX_LINE_BYTES, TLS_HANDSHAKE};
 
 const FALLBACK_ES_JSON: &str = r#"{"status":"ok"}"#;
+
+/// Stands for the method where a client begins with TLS instead of a request.
+const TLS: &str = "TLS";
+
+struct RequestHead {
+    method: String,
+    target: String,
+    any_page_can_send_it: bool,
+}
 
 pub(crate) async fn handle_elastic_connection(
     stream: &mut TcpStream,
@@ -31,7 +41,7 @@ pub(crate) async fn handle_elastic_connection(
             res.ok().and_then(Result::ok).flatten()
         }
     };
-    let Some((method, target)) = req_opt else {
+    let Some(RequestHead { method, target, any_page_can_send_it }) = req_opt else {
         return;
     };
 
@@ -43,10 +53,13 @@ pub(crate) async fn handle_elastic_connection(
         detail,
         state.canaries.elastic.canary_id,
         CanaryKind::AwsAccessKey,
-        true,
+        !any_page_can_send_it,
     )
     .await;
 
+    if method == TLS {
+        return;
+    }
     let wire_body = if method == "HEAD" { "" } else { body.as_str() };
     let response = format!(
         "HTTP/1.1 {status_line}\r\n\
@@ -69,6 +82,9 @@ fn build_elastic_response(
     method: &str,
     target: &str,
 ) -> (&'static str, &'static str, String, &'static str) {
+    if method == TLS {
+        return ("", "", String::new(), "tls_hello");
+    }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let normalized = if path.len() > 1 {
         path.trim_end_matches('/')
@@ -211,7 +227,7 @@ fn derive_elastic_identity(node_secret: &[u8; 32]) -> (String, &'static str) {
 async fn read_http_head(
     stream: &mut TcpStream,
     max_bytes: usize,
-) -> std::io::Result<Option<(String, String)>> {
+) -> std::io::Result<Option<RequestHead>> {
     let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
     loop {
@@ -225,6 +241,9 @@ async fn read_http_head(
         let remaining = max_bytes.saturating_sub(buf.len());
         let to_copy = n.min(remaining);
         buf.extend_from_slice(&chunk[..to_copy]);
+        if buf.starts_with(&TLS_HANDSHAKE) {
+            return Ok(Some(RequestHead { method: TLS.to_owned(), target: String::new(), any_page_can_send_it: true }));
+        }
         if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n") {
             break;
         }
@@ -240,5 +259,32 @@ async fn read_http_head(
     let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
         return Ok(None);
     };
-    Ok(Some((method.to_ascii_uppercase(), target.to_owned())))
+    let method = method.to_ascii_uppercase();
+    let any_page_can_send_it = any_page_can_send(&method, &head);
+    Ok(Some(RequestHead { method, target: target.to_owned(), any_page_can_send_it }))
+}
+
+/// Whether a web page can make the browser of its visitor send this without asking the server first
+/// (CORS): the visitor has done nothing then.
+fn any_page_can_send(method: &str, head: &str) -> bool {
+    const SIMPLE_TYPES: [&str; 3] = ["application/x-www-form-urlencoded", "multipart/form-data", "text/plain"];
+    let headers = || {
+        head.lines().skip(1).take_while(|line| !line.is_empty()).filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.trim()))
+    };
+    let is_browser = headers().any(|(name, value)| match name.as_str() {
+        "user-agent" => value.starts_with("Mozilla/"),
+        "origin" | "referer" => true,
+        other => other.starts_with("sec-fetch-"),
+    });
+    is_browser && match method {
+        "GET" | "HEAD" => true,
+        "POST" => headers().filter(|(name, _)| name == "content-type").all(|(_, value)| {
+            let essence = value.split(';').next().unwrap_or_default().trim();
+            SIMPLE_TYPES.iter().any(|simple| essence.eq_ignore_ascii_case(simple))
+        }),
+        // The question itself, which the browser asks on its own.
+        "OPTIONS" => headers().any(|(name, _)| name == "access-control-request-method"),
+        _ => false,
+    }
 }
