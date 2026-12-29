@@ -28,10 +28,12 @@ pub(super) fn scan_uri_schemes(input: &[u8]) -> Option<&'static str> {
         {
             continue;
         }
-        if let Some(after) = match_scheme_ignoring_ctrl(input, i, b"javascript:")
-            .or_else(|| match_scheme_ignoring_ctrl(input, i, b"vbscript:"))
-        {
+        let javascript = match_scheme_ignoring_ctrl(input, i, b"javascript:");
+        if let Some(after) = javascript.or_else(|| match_scheme_ignoring_ctrl(input, i, b"vbscript:")) {
             if input.get(after).is_some_and(|c| !c.is_ascii_whitespace()) {
+                // Without control characters in the scheme, which no text has.
+                let is_plain = javascript == Some(i + b"javascript:".len());
+                if is_plain && is_topic(input.get(after..).unwrap_or(&[])) { continue; }
                 return Some("xss:uri_scheme");
             }
             // `JavaScript: The Good Parts (2008)` is a title, `javascript: alert(1)` is code.
@@ -48,6 +50,31 @@ pub(super) fn scan_uri_schemes(input: &[u8]) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// `ES6`, `ES6 for beginners` or `ES6, TypeScript` behind `JavaScript:`. As code, a name that starts with a
+/// capital letter gives no text that a page would show, and two names side by side are a syntax error. What
+/// follows on a new line or behind another character can be code.
+fn is_topic(mut text: &[u8]) -> bool {
+    let is_blank = |b: &u8| matches!(b, b' ' | b'\t');
+    loop {
+        let len = text.iter().position(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'.' | b'_')).unwrap_or(text.len());
+        let (name, rest) = text.split_at(len);
+        if !name.first().is_some_and(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) { return false; }
+        let behind = rest.iter().position(|b| !is_blank(b)).map_or(&[][..], |at| rest.get(at..).unwrap_or(&[]));
+        match behind.first() {
+            None | Some(b')' | b'"' | b'\'') => return true,
+            Some(b',' | b';') => {
+                let next = behind.get(1..).unwrap_or(&[]);
+                text = next.get(next.iter().take_while(|b| is_blank(b)).count()..).unwrap_or(&[]);
+            }
+            Some(b) if b.is_ascii_alphabetic() => {
+                let word = behind.split(|b| !b.is_ascii_alphanumeric()).next().unwrap_or(behind);
+                return word != b"in" && word != b"instanceof";
+            }
+            Some(_) => return false,
+        }
+    }
 }
 
 /// Looks for the first call, index or assignment that touches a name (`alert(`, `a=`) and stops

@@ -22,6 +22,7 @@ mod sqli_stacked;
 mod sqli_tokens;
 mod sqli_words;
 mod static_asset;
+mod table_row;
 mod template_expr;
 mod xss_shell_lexer;
 mod xss_tags;

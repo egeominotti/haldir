@@ -192,7 +192,10 @@ pub(super) fn detect_syntactic_ssti(input: &[u8]) -> Option<&'static str> {
                 return Some("ssti:arith_probe");
             }
             let imports_os = |e: &[u8]| e.len() <= MAX_IMPORT_LEN
-                && [b"import".as_slice(), b"os"].iter().all(|w| find_ci_subslice(e, w).is_some());
+                && find_ci_subslice(e, b"import").is_some()
+                // `macros` is no module, `posix` is another name of `os`.
+                && e.split(|b| !b.is_ascii_alphanumeric() && *b != b'_').map(|word| word.strip_prefix(b"_").unwrap_or(word))
+                    .any(|word| eq_ci(word, b"os") || word.get(..5).is_some_and(|w| eq_ci(w, b"posix")));
             if open == b"{%" && (imports_os(expr) || imports_os(inner)) { return Some("ssti:template_gadget"); }
             i = start + rel_close + close.len();
         }

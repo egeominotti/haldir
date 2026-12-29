@@ -1,11 +1,12 @@
 use super::graphql::Selections;
 use super::md_fence::code_block;
+use super::table_row::is_column_name;
 use super::xss_shell_lexer::{eq_ci, find_ci_subslice};
 
 const MAX_SUBST_SCAN_BYTES: usize = 256;
 const MAX_PLATFORM_COMMENT_BYTES: usize = 128;
 
-const SUBST_CMDS: &[&[u8]] = &[
+pub(super) const SUBST_CMDS: &[&[u8]] = &[
     b"sh", b"bash", b"dash", b"zsh", b"ash", b"ksh", b"cmd.exe", b"powershell",
     b"powershell.exe", b"pwsh", b"curl", b"wget", b"nc", b"ncat", b"netcat", b"python",
     b"python3", b"perl", b"php", b"ruby", b"awk", b"whoami", b"id", b"uname", b"cat",
@@ -98,6 +99,7 @@ fn scan_chained_commands(input: &[u8]) -> bool {
             && !is_locale
             && matches_chained_primitive(tok, after)
             && !(tok == b"id" && ends_line(after) && input.get(i) == Some(&b'\n') && selections.is_field_line(i))
+            && !(tok == b"id" && sep_len == 1 && is_column_name(input, input.len() - rest.len()))
         {
             return true;
         }

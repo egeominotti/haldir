@@ -1321,3 +1321,109 @@ fn sqli_a_year_beside_the_union_in_a_title_is_text() {
         "name union select 0x2016",
     ]);
 }
+
+#[test]
+fn xss_a_version_behind_javascript_is_a_title() {
+    assert_clean(&[
+        "JavaScript:ES6",
+        "JavaScript:ES6 for beginners",
+        "Skills: JavaScript:ES6, TypeScript, CSS",
+        "JavaScript:ES6; TypeScript",
+        "Topics (JavaScript:ES6)",
+        "Learn \"JavaScript:ES6\" now",
+        "JavaScript:React",
+        "JavaScript:2024",
+    ]);
+    assert_found(XSS, &[
+        "javascript:alert(1)",
+        "JavaScript:alert(1)",
+        "javascript:alert`1`",
+        "javascript:name",
+        "javascript:Array;name",
+        "javascript:Array,name",
+        "javascript:Array+name",
+        "javascript:Array\nname",
+        "javascript:Array\nalert(1)",
+        "javascript:A\u{b}\nalert (1)",
+        "javascript:Array in name",
+        "javascript:X;alert (1)",
+        "javascript:X/**/;alert(1)",
+        "javascript:X=1;alert(1)",
+        "javascript:0;alert(1)",
+        "javascript:0,alert(1)",
+        "javascript:0?1:alert(1)",
+        "javascript:Function('alert(1)')()",
+        "javascript:Array&NewLine;alert(1)",
+        "javascript:X%0aalert(1)",
+        "JavaScript:ES6 and javascript:alert(1)",
+        "<a href=\"javascript:Function('alert(1)')()\">x</a>",
+        "java\tscript:X;alert(1)",
+        "java\tscript:ES6",
+        "vbscript:MsgBox(1)",
+        // It needs no parentheses for a call.
+        "vbscript:Execute name",
+        "vbscript:MsgBox",
+    ]);
+    let flood = "JavaScript:ES6 a ".repeat(65_536 / 17);
+    let started = std::time::Instant::now();
+    assert_eq!(in_text(&flood), None);
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}
+
+/// `id` is the first column of most tables, and a command between separators.
+#[test]
+fn shell_id_as_a_column_of_a_table_is_not_a_command() {
+    assert_clean(&[
+        "| id | integer |",
+        "| Column | Type |\n|---|---|\n| id | integer |\n| name | text |",
+        "| Column | Type |\r\n| --- | --- |\r\n| id | integer |\r\n",
+        "| Column | Type | Notes |\n|---|---|---|\n| id | integer | Primary key of the table |",
+        "name;id;price",
+        "Name; id; Price",
+        "name;id;price\nScarpe;42;39.90",
+        "name|id|price",
+        "Export:\nid;name;price\n1;Scarpe;39.90",
+        "name;price;id\nScarpe;39.90;42",
+        "prezzo;id;quantit\u{e0}",
+    ]);
+    assert_eq!(inspect(Some("fields=name|id|price"), &[], None), None);
+    assert_eq!(inspect(Some("fields=name%7Cid%7Cprice"), &[], None), None);
+    assert_found(SHELL, &[
+        "x|id",
+        "en|id",
+        "name|id",
+        "name;id",
+        "name;id;",
+        ";id;",
+        "|id|",
+        "| id |",
+        "x;id;ls",
+        "name;id;ls",
+        "name;id;whoami",
+        "name;id;hostname",
+        "| id | ls |",
+        "| id | whoami |",
+        "name;id;rm x",
+        "name;id;touch pwned",
+        "name;id;/bin/sh",
+        "name;id;$x",
+        "name;id;id",
+        "name;id|price;x",
+        "name|id;price",
+        "name||id||price",
+        "name;id;price&reboot",
+        "name;id;price>x",
+        "name;id #;price",
+        "127.0.0.1;id;name",
+        "1;id;2",
+        "x;id;y",
+        "name\nid\nprice",
+        "name;id -u;price",
+        "name;id;price\nx;id",
+        "\"name;id;price\"",
+    ]);
+    let flood = "name;id;price\n".repeat(65_536 / 14);
+    let started = std::time::Instant::now();
+    assert_eq!(in_text(&flood), None);
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}

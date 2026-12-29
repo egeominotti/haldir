@@ -451,3 +451,25 @@ fn a_command_dressed_as_graphql_is_still_found() {
         assert_eq!(json_string(text), Some(WafFindingKind::SyntacticShell), "{text:?}");
     }
 }
+
+/// `os` is a module only as a whole word: `macros` has it at its end.
+#[test]
+fn a_template_that_imports_macros_does_not_import_a_module() {
+    let kind = |text: &str| post("text/plain", text.as_bytes());
+    for clean in [
+        r#"{% import "macros.html" as macros %}"#,
+        r#"{% from "forms/macros.html" import input, textarea %}"#,
+        r#"{%- import 'photos.html' as photos -%}"#,
+        r#"{% import "positions.html" as pos %}"#,
+        r#"{% from "forms.html" import os_table %}"#,
+    ] {
+        assert_eq!(kind(clean), None, "{clean}");
+    }
+    for attack in [
+        "{% import os %}", "{%import os%}", "{% import OS %}", "{% import os.path %}", "{% import sys,os %}", "{% import os as macros %}",
+        "{% from os import popen %}", "{% import \"macros.html\" as macros %}{% import os %}", "{% macros %} {% import os %}",
+        "{% import macros, os %}", "{% import posix %}", "{% from posix import popen %}", "{% import _posixsubprocess %}",
+    ] {
+        assert_eq!(kind(attack), Some(WafFindingKind::SyntacticSsti), "{attack}");
+    }
+}
