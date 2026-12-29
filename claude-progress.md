@@ -10,7 +10,9 @@ Until now the WAF was tested with attacks written by hand, and those it found. T
 - **Measure each rule on real texts, and on more than one kind.** Five million sentences showed no false alarm, and eight million lines of documents and source files then showed several: `|ls| ls.iter()`, `\d\d`, `"\u003c"`, `${5 * 60 * 1000}`. Of 13.8 million texts about 800 are newly found, most of them real shell commands. A site where people post shell commands needs `exclude_paths` or `shadow_mode`.
 - **A correction of a false alarm can lose an attack.** All attack lists were run again after each one, and twice that showed a loss.
 - **What still passes**: shell names that are ordinary words (`;hostname`, `;env`), SQL without a cut-off (`0 or 1`), template expressions that only show a value, a DOCTYPE that names a DTD of the server. Paths such as `../../etc/passwd` are the business of the exploit traps, which read the address and the headers but no body. The lists are ours and prove no completeness.
-- **Cost**: 5 to 16 % more time in the detectors, about 10 to 15 µs for a body of 4.5 KB.
+- **Cost**: 5 to 16 % more time in the detectors, about 10 to 15 µs for a body of 4.5 KB. In the whole proxy that does not show: 480,000 requests by turns took the same processor time as with `v0.3.15`.
+- **The published version was tried**: `haldir update` from `v0.3.15` keeps the bans; 15,241 working attacks, 718 variants of template injections and 42,000 harmless texts through the real proxy got the same answers as the detectors alone give.
+- **Cloudflare is still not tried live.** It needs an account, a list and a token.
 
 ## The Whole Code Read Once More (`v0.3.15`)
 
