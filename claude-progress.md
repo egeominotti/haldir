@@ -2,6 +2,16 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## The WAF Tried With Attacks That Work (`v0.3.16`)
+
+Until now the WAF was tested with attacks written by hand, and those it found. This time thousands of variants were generated, tried in the real engine (bash, Chromium, ten template engines, libxml2, SQLite, PostgreSQL, MariaDB), and only those that worked there were counted. `CHANGELOG.md` has the numbers before and after.
+
+- **A list of spellings loses, the shape wins.** The shell detector reads words the way a shell does (`shell_words.rs`, `shell_run.rs`), the SQL detector looks for an expression that leaves the query (`sqli_shape.rs`), the script detector for code behind the end of a string (`xss_string.rs`).
+- **Measure each rule on real texts, and on more than one kind.** Five million sentences showed no false alarm, and eight million lines of documents and source files then showed several: `|ls| ls.iter()`, `\d\d`, `"\u003c"`, `${5 * 60 * 1000}`. Of 13.8 million texts about 800 are newly found, most of them real shell commands. A site where people post shell commands needs `exclude_paths` or `shadow_mode`.
+- **A correction of a false alarm can lose an attack.** All attack lists were run again after each one, and twice that showed a loss.
+- **What still passes**: shell names that are ordinary words (`;hostname`, `;env`), SQL without a cut-off (`0 or 1`), template expressions that only show a value, a DOCTYPE that names a DTD of the server. Paths such as `../../etc/passwd` are the business of the exploit traps, which read the address and the headers but no body. The lists are ours and prove no completeness.
+- **Cost**: 5 to 16 % more time in the detectors, about 10 to 15 µs for a body of 4.5 KB.
+
 ## The Whole Code Read Once More (`v0.3.15`)
 
 Nine agents read all of the code that is not a test, the installer, the proxy snippets and the release pipeline. About forty defects were found and corrected, each with a test that failed before; `CHANGELOG.md` has them. What was learned:

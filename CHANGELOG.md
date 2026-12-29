@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.16] - 2026-12-29
+
+This version is about the optional WAF (`[waf] enabled = true`). If you use it, update. It is stricter than before: let it run with `shadow_mode = true` for some days if visitors of your site post shell commands or program code, or name those pages in `exclude_paths`.
+
 ### Fixed
 
 - **WAF, injected shell commands:** the detector compared the word behind a separator as it was written, with a short list of names. It now reads a command the way a shell does, so quotes, backslashes, empty variables and wildcards no longer hide a name (`i''d`, `w\hoami`, `/???/c?t /etc/passwd`). It also finds commands that read files under `/etc`, `/proc` and `/root` whatever their name, `ls`, `ps`, `df` and similar ones without an argument, commands behind `sudo`, `nohup` or `timeout`, commands that only cost time (`sleep 5`), and commands put together from variables or piped into a shell. Of 6,494 injected commands that work in a real shell, 0.3.15 let 4,541 through, now 301 pass. Some still pass because they look like the names of fields or parameters: `;hostname`, `;env`, `;command id`, `1&ps`.
