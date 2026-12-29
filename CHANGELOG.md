@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **WAF, injected shell commands:** the detector compared the word behind a separator as it was written, with a short list of names. It now reads a command the way a shell does, so quotes, backslashes, empty variables and wildcards no longer hide a name (`i''d`, `w\hoami`, `/???/c?t /etc/passwd`). It also finds commands that read files under `/etc`, `/proc` and `/root` whatever their name, `ls`, `ps`, `df` and similar ones without an argument, commands behind `sudo`, `nohup` or `timeout`, commands that only cost time (`sleep 5`), and commands put together from variables or piped into a shell. Of 6,494 injected commands that work in a real shell, 0.3.15 let 4,541 through, now 301 pass. Some still pass because they look like the names of fields or parameters: `;hostname`, `;env`, `;command id`, `1&ps`.
+- **WAF, script injected into a string of the page:** `x";alert(1)//`, `'-alert(1)-'`, `1;alert(1)`, `${alert(1)}`, `javascript&colon;alert(1)` and `x onfocus=alert(1) autofocus` need no tag and mostly passed. Of 7,801 injections that run in Chromium, 0.3.15 let 381 through, now none passes. That list is ours, so it does not prove that no other form exists.
 
 ## [0.3.15] - 2026-12-29
 

@@ -69,6 +69,15 @@ pub(super) fn scan_attribute_breakout(input: &[u8]) -> Option<&'static str> {
     })
 }
 
+/// Finds a scheme that starts the input and is written with character references, for the page that puts it
+/// into a link: `javascript&colon;alert(1)`.
+pub(super) fn scan_encoded_scheme(input: &[u8]) -> Option<&'static str> {
+    let start = input.get(..MAX_INNER_VALUE_BYTES).unwrap_or(input);
+    if !start.contains(&b'&') { return None; }
+    let value = decode_char_refs(start);
+    starts_with_script_scheme(&value).then(|| scan_uri_schemes(&value)).flatten()
+}
+
 /// What earlier tags of the same input have read. A tag in a value of another one is read as well,
 /// because the page around the input can close that value first (`<a b="<img src=x onerror=…>`).
 #[derive(Default)]

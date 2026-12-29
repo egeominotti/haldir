@@ -1,12 +1,15 @@
-use super::xss_tags::{scan_attribute_breakout, scan_html_tags};
+use super::xss_string::scan_string_breakout;
+use super::xss_tags::{scan_attribute_breakout, scan_encoded_scheme, scan_html_tags};
 
 /// Pure Sans-IO structural HTML/JS XSS detector (zero regex, 0% FP on prose/math/JSON).
 pub(super) fn detect_syntactic_xss(input: &[u8]) -> Option<&'static str> {
     if input.len() < 6 { return None; }
     scan_html_tags(input, true)
         .or_else(|| scan_uri_schemes(input))
+        .or_else(|| scan_encoded_scheme(input))
         .or_else(|| scan_js_sink_breakout(input))
         .or_else(|| scan_attribute_breakout(input))
+        .or_else(|| scan_string_breakout(input, true))
 }
 
 /// Like [`detect_syntactic_xss`], for a path. Broken links of the site itself end in
@@ -16,6 +19,7 @@ pub(super) fn detect_xss_in_path(input: &[u8]) -> Option<&'static str> {
     scan_html_tags(input, false)
         .or_else(|| scan_js_sink_breakout(input))
         .or_else(|| scan_attribute_breakout(input))
+        .or_else(|| scan_string_breakout(input, false))
 }
 
 pub(super) fn scan_uri_schemes(input: &[u8]) -> Option<&'static str> {
@@ -134,7 +138,9 @@ fn scan_js_sink_breakout(input: &[u8]) -> Option<&'static str> {
         Some(c) if c.is_ascii_alphanumeric() => false,
         prev => sink != b"eval(" || matches!(prev, Some(b';' | b'\'' | b'"' | b'(' | b'=' | b'+' | b'-' | b',' | b':')),
     };
-    let found = SINKS.iter().any(|sink| (0..input.len()).any(|pos| is_code(sink, pos)));
+    // One pass: only `d`, `w`, `f` and `e` start one of them.
+    let is_start = |b: u8| matches!(b | 0x20, b'd' | b'w' | b'f' | b'e');
+    let found = input.iter().enumerate().any(|(pos, &b)| is_start(b) && SINKS.iter().any(|sink| is_code(sink, pos)));
     found.then_some("xss:js_sink")
 }
 
