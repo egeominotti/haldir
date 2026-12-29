@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.10] - 2026-12-29
+
 All but one of the corrections concern HTTP/3, which is off unless `http.enable_http3` is set.
 
 ### Fixed
