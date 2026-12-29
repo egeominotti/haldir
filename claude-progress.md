@@ -13,6 +13,7 @@ The published `v0.3.12` was installed on Proxmox VMs in the environments that no
 
 - **The standard library listens with a queue of 128.** It showed only when 1,000 visitors came at once from another machine: about 240 of them waited a second for their next try. The queue is 4,096 now, or `net.core.somaxconn` if that is lower (128 before Linux 5.4).
 - **A long queue is a trap under siege.** With 4,096 at all times the median page took 4.8 s instead of 0.4 s, because the kernel hands out connections in the order they came. So it is 128 again while all seats are taken, and for 5 s after (`accept_queue.rs`).
+- **Four rounds of the siege in a fixed order still mislead.** They showed the published file far behind a build of the same code. With the order rotated and ten rounds the distance to `v0.3.12` was two points, which chance explains (p = 0.11). The CPU time for a fixed number of requests and handshakes says within minutes whether two files differ: allow the address of the test first, or Haldir bans it.
 - **On FreeBSD `[::]` takes no IPv4** unless `net.inet6.ip6.v6only` is 0, and a full queue answers with a reset. Five tests need the first, the watchdog the second. `haldir update` has no release for that system.
 - **A test with pf switched on fills its table of 100,000 connections**, and then everything fails with "Permission denied".
 
