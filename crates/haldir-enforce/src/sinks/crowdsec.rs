@@ -162,7 +162,8 @@ impl CrowdSecLapiEnforcer {
                 "value": value_str,
             },
             "decisions": [{
-                "origin": "haldir",
+                // `cscli decisions list` of CrowdSec 1.4 hides the decisions of any other origin.
+                "origin": "crowdsec",
                 "type": "ban",
                 "scope": decision_scope,
                 "value": value_str,

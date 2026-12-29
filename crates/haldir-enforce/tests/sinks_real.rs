@@ -433,7 +433,8 @@ async fn test_crowdsec_lapi_enforcer_drop_tarpit_and_debug_redaction() {
     assert_eq!(alert0["start_at"].as_str(), Some("2023-11-14T22:13:20Z"));
     // LAPI ends the decision at stop_at + duration: at the end of the ban, not one TTL later.
     assert_eq!(alert0["stop_at"].as_str(), Some("2023-11-14T22:13:20Z"));
-    assert_eq!(alert0["decisions"][0]["origin"].as_str(), Some("haldir"));
+    // `cscli decisions list` of CrowdSec 1.4, which Debian 12 and 13 have, hides any other origin.
+    assert_eq!(alert0["decisions"][0]["origin"].as_str(), Some("crowdsec"));
     assert_eq!(alert0["decisions"][0]["type"].as_str(), Some("ban"));
     assert_eq!(alert0["decisions"][0]["scope"].as_str(), Some("Ip"));
     assert_eq!(alert0["decisions"][0]["value"].as_str(), Some("198.51.100.12"));
