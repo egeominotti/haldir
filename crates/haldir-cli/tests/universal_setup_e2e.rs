@@ -252,6 +252,9 @@ async fn peer_pack_and_peer_apply_zero_touch_pq_mtls_mesh_never_leaks_ca_key() {
     assert!(nft_b.is_file() && dropin_b.is_file());
     let nft_text = std::fs::read_to_string(&nft_b).expect("read nft");
     assert!(nft_text.contains("table inet haldir_peer_stealth"));
+    // `nft -f` would otherwise add the rules for a new peer behind the `drop` of the file before.
+    let rules: Vec<&str> = nft_text.lines().filter(|line| !line.starts_with('#')).take(3).collect();
+    assert_eq!(rules, ["add table inet haldir_peer_stealth", "delete table inet haldir_peer_stealth", "table inet haldir_peer_stealth {"]);
     assert!(nft_text.contains(&format!("tcp dport {peer_port_b}")));
     assert!(!nft_text.contains("flush ruleset"), "nft stealth rules must NEVER flush host firewall");
     let dropin_text = std::fs::read_to_string(&dropin_b).expect("read dropin");

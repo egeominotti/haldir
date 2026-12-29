@@ -576,3 +576,24 @@ fn the_hints_name_the_restart_where_a_reload_is_not_enough() {
         assert!(!text.contains("haldir reload"), "{text}");
     }
 }
+
+/// The daemon of the unit runs in `/`: a path relative to the directory of the operator would keep it from starting.
+#[cfg(unix)]
+#[test]
+fn a_relative_config_path_leaves_only_absolute_paths_behind() {
+    let dir = TempDir::new().expect("dir");
+    let pki = dir.path().join("pki");
+    init_tls(&pki, &["node-a", "node-b"], false).expect("init");
+    let bundle = dir.path().join("a.json");
+    pack(&pki, "node-a", "127.0.0.1:9443", &bundle).expect("pack");
+    let home = dir.path().join("etc");
+    fs::create_dir_all(&home).expect("dir");
+    fs::write(home.join("haldir.toml"), "[storage]\nsqlite_path = \"haldir.db\"\n").expect("config");
+    let out = haldir(&["peer", "apply", "--config", "haldir.toml", "--bundle"]).arg(&bundle).current_dir(&home).output().expect("run");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let cfg = config(&home.join("haldir.toml"));
+    for path in [&cfg.http.peer_tls_cert_path, &cfg.http.peer_tls_key_path, &cfg.http.peer_tls_client_ca_path, &cfg.enforce.peer_client_key_path] {
+        let path = Path::new(path.as_deref().expect("set"));
+        assert!(path.is_absolute() && path.is_file(), "{}", path.display());
+    }
+}

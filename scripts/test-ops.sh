@@ -267,6 +267,13 @@ grep -q -- "^${trust}" <<<"${compose_section}" || fail "index.mdx: the Docker ov
 awk '/^trusted_proxies/{ok=!table} /^\[/{table=1} END{exit !ok}' <<<"${compose_section}" || fail "index.mdx: trusted_proxies must come before the first [table]"
 grep -q trusted_proxies deploy/proxies/k8s-ingress.yaml || fail "k8s-ingress.yaml must say that Haldir has to trust the ingress controller"
 pass "container instructions make Haldir trust the proxy in front of it"
+# Without it nginx answers an upload over 1 MB with a 500, whatever limit the site has set.
+for conf in nginx.conf k8s-ingress.yaml; do
+    awk '/location = \/_haldir\/check/{on=1} on && /client_max_body_size 0;/{found=1} on && /^ *}/{exit} END{exit !found}' "deploy/proxies/${conf}" \
+        || fail "${conf}: the check needs client_max_body_size 0"
+done
+pass "the check of nginx and Kubernetes accepts uploads of any size"
+
 # nginx refuses a directive that is there twice, and the controller then reloads no Ingress of the cluster.
 snippet="$(awk '/configuration-snippet:/{on=1; next} /^    nginx/{on=0} on' deploy/proxies/k8s-ingress.yaml)"
 [[ -n "${snippet}" ]] || fail "k8s-ingress.yaml has no configuration-snippet"

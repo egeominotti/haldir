@@ -58,18 +58,13 @@ pub fn run_peer_apply(opts: &PeerApplyOptions) -> Result<PeerApplyOutput, CliErr
         .map_err(|err| CliError::Config(format!("existing config invalid: {err}")))?;
 
     let db_path = resolve_sqlite_path_for_config(&opts.config_path, &existing_cfg);
-    let data_dir = db_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    let pki_dir = opts.pki_dir.clone().unwrap_or_else(|| {
-        opts.config_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .join("peer-pki")
-    });
+    // Written into the configuration, which the daemon reads from another working directory.
+    let absolute = |path: &Path| std::path::absolute(path).map_err(|err| CliError::io(path, err));
+    let data_dir = absolute(&db_path)?.parent().unwrap_or_else(|| Path::new("/")).to_path_buf();
+    let pki_dir = match opts.pki_dir.as_deref() {
+        Some(dir) => absolute(dir)?,
+        None => absolute(&opts.config_path)?.with_file_name("peer-pki"),
+    };
 
     let ca_cert_path = pki_dir.join("peer-ca.crt");
     let node_cert_path = pki_dir.join(format!("{}.crt", bundle.node_name));

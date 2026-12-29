@@ -76,6 +76,16 @@ static_resources:
                               - exact: cookie
                               - exact: x-forwarded-for
                               - exact: user-agent
+                              - exact: accept
+                              - exact: accept-language
+                              - exact: content-encoding
+                              - exact: content-type
+                              - exact: origin
+                              - exact: referer
+                              - exact: x-api-version
+                              - exact: x-requested-with
+                              - prefix: sec-ch-ua
+                              - prefix: sec-fetch-
                         authorization_response:
                           allowed_upstream_headers:
                             patterns:

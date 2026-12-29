@@ -24,13 +24,22 @@ pub struct GeneratedCanaryOutput {
     pub secret: Option<String>,
     pub scope: String,
     pub created_at_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
 }
+
+/// A running daemon reads the registered canaries when it starts and when it reloads.
+pub(crate) const WATCHED_AFTER_RELOAD: &str =
+    "a running Haldir recognises a new canary only after `haldir reload`";
+const REVOKED_AFTER_RELOAD: &str =
+    "a running Haldir goes on banning whoever uses this canary until `haldir reload`";
 
 /// Structured output emitted by `haldir canary revoke`.
 #[derive(Debug, Clone, Serialize)]
 pub struct RevokedCanaryOutput {
     pub id_hex: String,
     pub status: &'static str,
+    pub note: &'static str,
 }
 
 /// Secret-free summary row emitted by `haldir canary list`.
@@ -156,6 +165,9 @@ pub fn generate_canary(
         secret: record.secret,
         scope: record.scope,
         created_at_ms: record.created_at_ms,
+        // The other kinds are recognised by their signature.
+        note: matches!(kind, CanaryKindArg::AwsKey | CanaryKindArg::McpTool | CanaryKindArg::SshPubkey)
+            .then_some(WATCHED_AFTER_RELOAD),
     })
 }
 
@@ -181,6 +193,7 @@ pub fn revoke_canary(id_hex: &str, cfg: &HaldirConfig) -> Result<RevokedCanaryOu
     Ok(RevokedCanaryOutput {
         id_hex: encode_hex_lower(&bytes),
         status: "revoked",
+        note: REVOKED_AFTER_RELOAD,
     })
 }
 

@@ -1,7 +1,8 @@
 use haldir_storage::SqliteStore;
 
 pub use crate::ops_unban::UnbanTarget;
-use crate::ops_unban::{DaemonAnswer, ask_daemon, unban_saved};
+use crate::config_lookup::load_located_config;
+use crate::ops_unban::{DaemonAnswer, ask_daemon, kept_without_daemon, unban_saved};
 use crate::runtime_wiring::now_unix_ms;
 
 use super::discovery::DiscoveredConfig;
@@ -20,7 +21,7 @@ pub async fn execute_live_unban(
         DaemonAnswer::Lifted { active, saved, remaining, not_lifted } => {
             (active, saved, remaining.unwrap_or_default(), not_lifted)
         }
-        DaemonAnswer::NotRunning { addr } => return unban_saved_only(store, target, asked_at_ms, &addr).await,
+        DaemonAnswer::NotRunning { addr } => return unban_saved_only(cfg, store, target, asked_at_ms, &addr).await,
     };
     // The daemon already cleaned its own database; this only matters when top reads another one.
     let local = match store {
@@ -47,6 +48,7 @@ pub async fn execute_live_unban(
 }
 
 async fn unban_saved_only(
+    cfg: &DiscoveredConfig,
     store: Option<&SqliteStore>,
     target: UnbanTarget,
     asked_at_ms: u64,
@@ -57,7 +59,15 @@ async fn unban_saved_only(
     };
     match unban_saved(handle, target, asked_at_ms).await {
         Ok(0) => Err(format!("No saved ban on {target}; the daemon is not running at {addr}")),
-        Ok(n) => Ok(format!("Removed {n} saved ban(s) on {target}; the daemon is not running at {addr}")),
+        Ok(n) => {
+            let config = cfg.config_source.as_deref().and_then(|path| load_located_config(Some(path)).ok());
+            let kept = config.map(|(_, config)| kept_without_daemon(&config)).unwrap_or_default();
+            if kept.is_empty() {
+                return Ok(format!("Removed {n} saved ban(s) on {target}; the daemon is not running at {addr}"));
+            }
+            let drivers: Vec<&str> = kept.iter().map(|n| n.driver.as_str()).collect();
+            Err(format!("{target} stays blocked by {} until the daemon starts; removed {n} saved ban(s)", drivers.join(", ")))
+        }
         Err(err) => Err(format!("Unban of {target} failed: {err}")),
     }
 }

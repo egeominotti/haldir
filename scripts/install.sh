@@ -608,6 +608,8 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_pass_request_body off;
+        # Without this, an upload over 1 MB is a 500: nginx applies its own limit to this request too.
+        client_max_body_size 0;
         proxy_set_header Content-Length "";
         proxy_set_header X-Original-URI $request_uri;
         proxy_set_header X-Forwarded-Uri $request_uri;
@@ -831,6 +833,9 @@ EOF
 
     ProxyPreserveHost On
     ProxyRequests Off
+    # With `nocanon` below: the app gets each path as the visitor sent it. By default Apache answers
+    # every path with an encoded slash (`%2F`) with a 404 of its own.
+    AllowEncodedSlashes NoDecode
     ProxyTimeout 30
     # Required for the failover below: with a forwarded `Expect: 100-continue`, Apache would take a
     # stuck Haldir for a refused connection and send the request a second time.
@@ -860,7 +865,7 @@ EOF
         BalancerMember "http://127.0.0.1:8080" connectiontimeout=250ms retry=1 flushpackets=on upgrade=websocket
         BalancerMember "http://127.0.0.1:3000" status=+H retry=0 flushpackets=on upgrade=websocket
     </Proxy>
-    ProxyPass / balancer://haldir/
+    ProxyPass / balancer://haldir/ nocanon
     ProxyPassReverse / http://127.0.0.1:8080/
     ProxyPassReverse / http://127.0.0.1:3000/
 </VirtualHost>
@@ -1048,6 +1053,16 @@ static_resources:
                               - exact: cookie
                               - exact: x-forwarded-for
                               - exact: user-agent
+                              - exact: accept
+                              - exact: accept-language
+                              - exact: content-encoding
+                              - exact: content-type
+                              - exact: origin
+                              - exact: referer
+                              - exact: x-api-version
+                              - exact: x-requested-with
+                              - prefix: sec-ch-ua
+                              - prefix: sec-fetch-
                         authorization_response:
                           allowed_upstream_headers:
                             patterns:
@@ -1270,6 +1285,8 @@ metadata:
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_pass_request_body off;
+        # Without this, an upload over 1 MB is a 500: nginx applies its own limit to this request too.
+        client_max_body_size 0;
         proxy_set_header Content-Length "";
         proxy_set_header X-Original-URI $request_uri;
         proxy_set_header X-Forwarded-Uri $request_uri;

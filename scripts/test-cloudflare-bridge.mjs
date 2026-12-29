@@ -74,6 +74,13 @@ try {
     assert.deepEqual(got.body, { status: "ignored", reason: "no client_ip" });
   }
 
+  // Nor may one about a visitor whom a rule let pass, or who solved the challenge.
+  for (const action of ["allow", "skip", "bypass", "managed_challenge_non_interactive_solved", "jschallenge_solved", "Challenge_Bypassed"]) {
+    const got = await post({ data: { ClientIP: ATTACKER_IP, RuleID: "1", action } });
+    assert.deepEqual([got.relayed, got.status, got.body.status], [[], 202, "ignored"], action);
+    assert.deepEqual((await post({ ClientIP: ATTACKER_IP, Action: action })).relayed, [], action);
+  }
+
   // An address that is present but unusable is the sender's mistake and stays visible as a 400.
   for (const event of [{ client_ip: "not-an-ip" }, { data: { ClientIP: [ATTACKER_IP] } }]) {
     const got = await post(event);

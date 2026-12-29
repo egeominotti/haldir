@@ -100,6 +100,19 @@ async fn with_the_daemon_stopped_the_saved_ban_is_removed_and_the_message_says_s
     assert!(again.is_err(), "nothing was removed, yet: {again:?}");
 }
 
+/// The firewall and the lists elsewhere keep an address until the daemon has told them.
+#[tokio::test]
+async fn with_the_daemon_stopped_the_message_names_what_goes_on_blocking() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = banned_store(&dir);
+    let config = dir.path().join("haldir.toml");
+    std::fs::write(&config, "[enforce]\nfirewall_backend = \"nftables\"\nfirewall_dry_run = false\n").expect("config");
+    let cfg = discover_config(Some(&config), Some(&format!("http://{}/metrics", unused_addr().await)), None);
+    let msg = execute_live_unban(&cfg, Some(&store), ATTACKER.parse().expect("target")).await.expect_err("still blocked");
+    assert!(msg.contains("stays blocked by firewall_nftables"), "{msg}");
+    assert_eq!(active(&store), 0, "the saved ban is gone all the same");
+}
+
 #[tokio::test]
 async fn an_unban_that_removed_nothing_does_not_claim_success() {
     let addr = serve(Router::new().route(

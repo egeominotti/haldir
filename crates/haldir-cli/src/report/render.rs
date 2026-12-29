@@ -24,6 +24,9 @@ pub fn render_markdown(report: &ForensicReport) -> String {
     let _ = writeln!(out, "- **Generated (UTC):** `{generated_utc}`");
     let _ = writeln!(out, "- **SQLite Database:** `{}`", sanitize_inline(&report.sqlite_path));
     let _ = writeln!(out, "- **Window:** {window_label}");
+    if let Some(since_ms) = report.summary.complete_since_ms {
+        let _ = writeln!(out, "- **Incomplete:** only events since `{}` were read; older ones of this window are left out (`--limit`, at most 50000)", format_utc_iso8601(since_ms));
+    }
     let _ = writeln!(out, "- **Actor Filter:** `{}`\n", sanitize_inline(filter_label));
 
     write_summary_section(&mut out, report);

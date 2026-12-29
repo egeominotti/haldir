@@ -1,7 +1,7 @@
 /**
  * Haldir Deceptive WAF Bridge — Cloudflare Worker (zero external dependencies).
  *
- * Relays authenticated Cloudflare WAF / Firewall / Logpush alerts to Haldir's
+ * Relays authenticated Cloudflare WAF / Firewall alerts, one JSON object for each request, to Haldir's
  * CONTROL-PLANE admin listener (`POST /_haldir/ingest/waf-alert`) signed with
  * `X-Haldir-Signature-256: sha256=<lowercase-hex>` using Web Crypto HMAC-SHA256.
  *
@@ -104,6 +104,10 @@ export default {
     const src = isPlainObject(rawEvent.data) ? rawEvent.data : rawEvent;
     if (!hasClientIpField(src) && !hasClientIpField(rawEvent)) {
       return jsonResponse(202, { status: "ignored", reason: "no client_ip" });
+    }
+
+    if (letThrough(src) || letThrough(rawEvent)) {
+      return jsonResponse(202, { status: "ignored", reason: "request was let through" });
     }
 
     const alertPayload = buildWafAlertPayload(rawEvent, env);
@@ -383,6 +387,12 @@ function buildWafAlertPayload(rawEvent, env) {
     action,
     uri,
   };
+}
+
+/** Cloudflare also reports requests that a rule let pass, and visitors who solved a challenge. */
+function letThrough(event) {
+  const action = firstNonEmptyString(event.action, event.Action).toLowerCase();
+  return ["allow", "skip", "bypass"].includes(action) || /(_solved|_bypassed)$/.test(action);
 }
 
 function resolveHaldirAction(explicitHaldirAction, eventAction, defaultAction) {

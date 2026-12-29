@@ -1,3 +1,4 @@
+mod events;
 pub mod fleet;
 pub mod render;
 
@@ -20,7 +21,6 @@ use crate::error::CliError;
 pub use render::{render_json, render_markdown};
 use render::{actor_class_label, canary_kind_label, containment_label, encode_hex, format_active_action, format_actor, format_canary_ref, format_utc_iso8601};
 
-const MAX_REPORT_EVENTS: usize = 50_000;
 const CONSERVATIVE_TARPIT_SECS_PER_HOP: u64 = 3;
 const MS_PER_HOUR: u64 = 3_600_000;
 
@@ -72,6 +72,9 @@ pub struct ReportSummary {
     pub coordinated_campaigns: usize,
     /// Saved events missing here because this version cannot read them.
     pub unreadable_events: usize,
+    /// Set if the report does not reach back to the start of its window: events before this time are left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complete_since_ms: Option<u64>,
 }
 
 /// Chronological kill-chain summary for a single tracked actor.
@@ -147,20 +150,19 @@ pub fn build_forensic_report_with_extra_audits(
 ) -> Result<ForensicReport, CliError> {
     let counts = store.count_rows()?;
     let active_cmds = store.list_active_enforcements(now_ms, 100_000)?;
-    let (mut audits, unreadable_events) = store.load_audit_events(opts.limit.min(MAX_REPORT_EVENTS))?;
-    audits.extend(extra_audits);
     let cutoff_ms = (opts.since_hours > 0).then(|| now_ms.saturating_sub(opts.since_hours.saturating_mul(MS_PER_HOUR)));
     let actor_filter = opts.actor_filter.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
     let filter_lower = actor_filter.as_deref().map(str::to_ascii_lowercase);
-    let raw_audits: Vec<AuditRecord> = audits
-        .into_iter()
-        .filter(|ev| {
-            !cutoff_ms.is_some_and(|c| ev.timestamp_ms < c)
-                && !filter_lower.as_ref().is_some_and(|f| {
-                    !format_actor(&canonical_actor(&ev.actor)).to_ascii_lowercase().contains(f)
-                })
-        })
-        .collect();
+    let matches = |ev: &AuditRecord| {
+        !cutoff_ms.is_some_and(|c| ev.timestamp_ms < c)
+            && !filter_lower.as_ref().is_some_and(|f| {
+                !format_actor(&canonical_actor(&ev.actor)).to_ascii_lowercase().contains(f)
+            })
+    };
+    let is_filtered = cutoff_ms.is_some() || filter_lower.is_some();
+    let saved = events::read_matching(store, counts.audit_events, opts.limit, cutoff_ms, is_filtered, matches)?;
+    let (mut raw_audits, unreadable_events) = (saved.events, saved.unreadable);
+    raw_audits.extend(extra_audits.into_iter().filter(matches));
     let coordinated_campaigns = correlate_audit_records(&raw_audits);
     let (mut total_events, mut shadow_events, mut waf_bridge_events, mut exploit_trap_events) = (0, 0, 0, 0);
     let (mut revoked_ids, mut revoked_untagged, mut buckets) = (HashSet::<CanaryId>::new(), 0usize, HashMap::<ActorKey, ActorBucket>::new());
@@ -230,7 +232,7 @@ pub fn build_forensic_report_with_extra_audits(
         canaries_revoked: counts.canaries_total.saturating_sub(counts.canaries_active), outbox_pending: counts.outbox_pending,
         outbox_delivered: counts.outbox_delivered, outbox_dead_letter: counts.outbox_dead_letter, defender_llm_calls: counts.llm_calls,
         estimated_attacker_time_wasted_secs: (tarpit_requests_absorbed as u64).saturating_mul(CONSERVATIVE_TARPIT_SECS_PER_HOP), shadow_events,
-        coordinated_campaigns: coordinated_campaigns.len(), unreadable_events,
+        coordinated_campaigns: coordinated_campaigns.len(), unreadable_events, complete_since_ms: saved.complete_since_ms,
     };
     Ok(ForensicReport { generated_at_ms: now_ms, sqlite_path: sqlite_label.to_owned(), window_hours: opts.since_hours, actor_filter, summary, coordinated_campaigns, timelines })
 }

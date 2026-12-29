@@ -5,18 +5,43 @@ on:
     tags:
       - "v*"
 
+# The build jobs run code of others (build scripts, actions). Only the job that publishes may write.
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  ready:
+    name: Tag, version and CI agree
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: The tag is the version of the workspace
+        run: |
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml says $version"; exit 1; }
+
+      - name: CI has passed for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main --event push --commit "$GITHUB_SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+          [ -n "$run" ] || { echo "::error::no CI run on main for $GITHUB_SHA"; exit 1; }
+          gh run watch "$run" --repo "$GITHUB_REPOSITORY" --interval 30 --exit-status > /dev/null
+
   build:
     name: Build (${{ matrix.artifact }})
+    needs: ready
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -40,6 +65,8 @@ jobs:
             rustflags: "-C target-feature=+crt-static -C relocation-model=pic -C force-unwind-tables=no -Z unstable-options -C panic=immediate-abort -Z location-detail=none -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--gc-sections,--icf=safe"
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install build dependencies (Linux)
         if: runner.os == 'Linux'
@@ -126,6 +153,7 @@ jobs:
 
   build-sentinel:
     name: Build (${{ matrix.artifact }})
+    needs: ready
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -146,6 +174,8 @@ jobs:
             rustflags: "-C target-feature=+crt-static -C relocation-model=pic -C force-unwind-tables=no -Z unstable-options -C panic=immediate-abort -Z location-detail=none -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--gc-sections,--icf=safe"
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install build dependencies (Linux)
         if: runner.os == 'Linux'
@@ -236,6 +266,7 @@ jobs:
 
   build-sentinel-train:
     name: Build (${{ matrix.artifact }})
+    needs: ready
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -251,6 +282,8 @@ jobs:
             rustflags: "-C target-feature=+crt-static -C relocation-model=pic -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--gc-sections,--icf=safe"
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install build dependencies (Linux)
         if: runner.os == 'Linux'
@@ -320,9 +353,12 @@ jobs:
 
   build-ebpf:
     name: Build (haldir-ebpf.o XDP ELF)
+    needs: ready
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install build dependencies
         run: |
@@ -389,6 +425,10 @@ jobs:
     name: Attest & Publish GitHub Release
     needs: [build, build-ebpf, build-sentinel, build-sentinel-train]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
 

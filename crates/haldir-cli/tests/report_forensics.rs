@@ -657,3 +657,56 @@ fn test_forensic_report_counts_real_defender_llm_calls_from_sqlite() {
     assert!(md.contains("| Defender LLM Cost | 3 calls |"), "unexpected markdown:\n{md}");
     let _ = store.close();
 }
+
+/// After an incident a scan writes thousands of events. What came before it must not be reported as "nothing happened".
+#[test]
+fn a_report_finds_older_events_and_says_how_far_back_it_reaches() {
+    let dir = TempDir::new().expect("dir");
+    let store = SqliteStore::open(&dir.path().join("haldir.db")).expect("store");
+    let save = |ip: &str, at: u64| {
+        let (actor, action) = (ActorKey::Ip(ip.parse().expect("ip")), EnforcementAction::AuditOnly { reason: "probe".to_owned() });
+        let canary_id = CanaryId([7; 8]);
+        let trip = CanaryTripRecord {
+            timestamp_ms: BASE_TS_MS + at,
+            actor: actor.clone(),
+            canary_id,
+            kind: CanaryKind::Route,
+            token_hash: [1; 32],
+            source: "path".to_owned(),
+            action: action.clone(),
+            shadow_mode: false,
+        };
+        let audit = AuditRecord {
+            timestamp_ms: BASE_TS_MS + at,
+            actor,
+            actor_class: ActorClass::Scanner,
+            containment: ContainmentState::Tarpitted,
+            offense_count: 1,
+            canary_id: Some(canary_id),
+            canary_kind: Some(CanaryKind::Route),
+            action: Some(action),
+            decision: "tarpit".to_owned(),
+            shadow_mode: false,
+            reason: "probe".to_owned(),
+        };
+        store.record_trip_and_enqueue_atomic(&trip, &[], &audit).expect("save");
+    };
+    save("203.0.113.9", 0);
+    (1..=20).for_each(|at| save("198.51.100.1", at * 1_000));
+    let report = |actor: Option<&str>, since_hours: u64, limit: usize| {
+        let opts = ReportOptions { actor_filter: actor.map(str::to_owned), since_hours, limit, ..default_opts(None) };
+        build_forensic_report(&store, "db", &opts, BASE_TS_MS + 30_000).expect("report")
+    };
+
+    let found = report(Some("203.0.113.9"), 0, 10);
+    assert_eq!((found.summary.total_events, found.summary.complete_since_ms), (1, None));
+
+    for since_hours in [0, 24] {
+        let cut = report(None, since_hours, 10);
+        assert_eq!((cut.summary.total_events, cut.summary.complete_since_ms), (10, Some(BASE_TS_MS + 11_000)));
+        assert!(render_markdown(&cut).contains("- **Incomplete:** only events since `"));
+    }
+    let whole = report(None, 24, 5_000);
+    assert_eq!((whole.summary.total_events, whole.summary.complete_since_ms), (21, None));
+    assert!(!render_markdown(&whole).contains("Incomplete"));
+}

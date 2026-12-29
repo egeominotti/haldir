@@ -22,8 +22,8 @@ The single `haldir` binary handles initialization, daemon execution, validation,
 | `haldir init` | `--output haldir.toml`, `--data-dir ./haldir-data`, `--profile default\|wordpress\|api\|mcp\|k8s`, `--auto`, `--force` | Generate mode-`0600` keys, starter TOML (or production-hardened auto-discovered config with `--auto`), and SQLite WAL DB |
 | `haldir run` | `--config <path>`, `--quiet` | Start the Haldir HTTP/SSH/enforcement daemon |
 | `haldir validate-config` | `--config <path>` | Parse and validate TOML without binding sockets |
-| `haldir canary generate` | `--kind route\|aws-key\|bearer\|api-key\|mcp-tool\|semantic\|ssh-pubkey`, `--config <path>`, `--pubkey SHA256:<fingerprint>` (required with `--kind ssh-pubkey`, rejected otherwise) | Mint and persist a canary artifact in SQLite |
-| `haldir canary revoke` | `--id <16-hex-id>`, `--config <path>` | Revoke an active canary by its 16-char hex ID |
+| `haldir canary generate` | `--kind route\|aws-key\|bearer\|api-key\|mcp-tool\|semantic\|ssh-pubkey`, `--config <path>`, `--pubkey SHA256:<fingerprint>` (required with `--kind ssh-pubkey`, rejected otherwise) | Mint and persist a canary artifact in SQLite. A running Haldir recognises an `aws-key`, `mcp-tool` or `ssh-pubkey` after `haldir reload`, the others at once |
+| `haldir canary revoke` | `--id <16-hex-id>`, `--config <path>` | Revoke an active canary by its 16-char hex ID. Run `haldir reload` afterwards: until then a running Haldir goes on banning whoever uses it |
 | `haldir canary list` | `--config <path>`, `--json` | List all registered canaries (active and revoked) without leaking secrets |
 | `haldir canary plant` | `--config <path>`, `--dir <path>`, `--tetragon-out <path>`, `--force` | Plant symlink-safe `0600` decoy files (`.env.production.bak`, `database.yml`, `id_ed25519_prod.pub`), register 4 canaries in SQLite WAL, and emit a matching Cilium Tetragon `TracingPolicy` YAML. An existing directory keeps its permissions; `config_hint` in the output says what to change in `haldir.toml` when reads of the decoys would not be reported or their reader not contained |
 | `haldir bans list` | `--config <path>`, `--json` | List active IP, session, and CIDR bans from the live daemon. If none is running, or its answer is unusable (then stderr says so), all bans saved in SQLite WAL are listed; `source` tells which |
@@ -179,7 +179,7 @@ Aggregate SQLite WAL audit events into chronological per-attacker kill chains, e
 
 Haldir's deterministic correlator (`haldir-core::correlator`) links events across all 7 layers (`http_canary`, `zero_rule_waf`, `internal_api_decoy`, `ssh_honeypot`, `decoy_service`, `kernel_tetragon`, `edge_sentinel`) by canonical IP **or shared stolen `canary_id`** — automatically flagging cross-IP stolen canary replay as a `CRITICAL` campaign.
 
-When `--config` and `--sqlite-path` are omitted, `haldir report` auto-discovers `./haldir.toml` then `/etc/haldir/haldir.toml`. `--limit` defaults to `5000` (capped at `50000`).
+When `--config` and `--sqlite-path` are omitted, `haldir report` auto-discovers `./haldir.toml` then `/etc/haldir/haldir.toml`. `--limit` defaults to `5000` (capped at `50000`). With `--actor` or `--since-hours` the newest 50,000 saved events are searched. If older ones are left out, the report says from when on it is complete.
 
 ```bash title="Markdown and JSON forensic reports"
 haldir report --since-hours 24

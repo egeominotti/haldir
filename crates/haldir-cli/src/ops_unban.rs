@@ -222,7 +222,7 @@ async fn finish_unban(
 /// What goes on blocking a target while the daemon is stopped. The unban is saved, and the daemon
 /// carries it out there when it starts. An XDP program that it loads itself is gone with it, one
 /// that something else has attached goes on.
-fn kept_without_daemon(cfg: &HaldirConfig) -> Vec<NotLifted> {
+pub(crate) fn kept_without_daemon(cfg: &HaldirConfig) -> Vec<NotLifted> {
     let enforce = &cfg.enforce;
     let firewall = match enforce.firewall_backend {
         _ if enforce.firewall_dry_run => None,

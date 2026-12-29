@@ -56,6 +56,8 @@ metadata:
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_pass_request_body off;
+        # Without this, an upload over 1 MB is a 500: nginx applies its own limit to this request too.
+        client_max_body_size 0;
         proxy_set_header Content-Length "";
         proxy_set_header X-Original-URI $request_uri;
         proxy_set_header X-Forwarded-Uri $request_uri;

@@ -12,6 +12,7 @@ use haldir_core::{
 use haldir_storage::SqliteStore;
 use serde::Serialize;
 
+use crate::canary_cmd::WATCHED_AFTER_RELOAD;
 use crate::error::CliError;
 use crate::ops_cmd::resolve_sqlite_path_for_config;
 use crate::secrets::load_keyring_for_config;
@@ -46,6 +47,7 @@ pub struct PlantedCanariesOutput {
     /// What to change in haldir.toml so that a read of these files is treated as a tripped canary.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_hint: Option<String>,
+    pub note: &'static str,
 }
 
 /// Plants realistic passive decoy credential files into `dir`, registers their cryptographic
@@ -121,6 +123,7 @@ pub fn plant_canaries(
         tetragon_policy_path,
         tetragon_policy_yaml,
         config_hint,
+        note: WATCHED_AFTER_RELOAD,
     })
 }
 

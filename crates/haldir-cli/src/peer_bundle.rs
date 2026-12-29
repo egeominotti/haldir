@@ -285,6 +285,8 @@ pub fn render_stealth_nftables(bundle: &PeerEnrollBundle) -> Result<String, CliE
     }
     let mut out = String::with_capacity(512);
     out.push_str("# Isolated Haldir PQ-mTLS peer stealth firewall (safe alongside existing host firewalls)\n");
+    // Without this, `nft -f` adds the rules behind the `drop` of a file applied before.
+    out.push_str("add table inet haldir_peer_stealth\ndelete table inet haldir_peer_stealth\n");
     out.push_str("table inet haldir_peer_stealth {\n  chain input {\n    type filter hook input priority -20; policy accept;\n");
     let v4_list: Vec<&str> = v4_allow.iter().map(String::as_str).collect();
     let v6_list: Vec<&str> = v6_allow.iter().map(String::as_str).collect();

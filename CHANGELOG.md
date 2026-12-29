@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The installer keeps a proxy configuration that you have changed.** `--systemd` replaced `/etc/haldir/proxies/*.conf` in each run, also with your names and addresses in it. The new snippet is now beside it as `*.conf.new`.
+- **nginx and Kubernetes: uploads over 1 MB were answered with a 500** unless `client_max_body_size` was set for the whole server. Take over `client_max_body_size 0;` in `location = /_haldir/check` from the new snippet.
+- **Apache: paths with `%2F` were a 404**, and other paths reached the app re-encoded. The snippet has `AllowEncodedSlashes NoDecode` and `nocanon` now.
+- **Envoy: the check did not get the headers `Referer`, `Origin`, `Accept`, `Content-Type` and others**, so attacks in them passed. They are in the snippet's list now.
+- **Cloudflare Worker: events about visitors who were let through (`skip`, `allow`, a solved challenge) led to a tarpit.** They are ignored now.
+- **`systemctl reload haldir` no longer succeeds when nobody knows the result**, except with metrics switched off. `haldir doctor` finds a closed directory anywhere above a certificate, not only the last one.
+- **`haldir canary revoke`, `generate` and `plant` say that a running Haldir needs `haldir reload`.** Until then a revoked canary goes on banning.
+- **`haldir report` finds the events of one address behind thousands of others**, and says from when on it is complete.
+- **`haldir peer apply`:** applying the firewall file again now replaces its rules (a new peer stayed blocked), and a relative `--config` no longer leaves paths that keep the service from starting.
+- **`haldir top`:** an unban while Haldir is stopped names the firewall and the lists that go on blocking.
+
 - **Cloudflare: a ban that was accepted and then not put on the list, for example because it is full, was not reported.** The log has a warning with the reason now. The ban was and is in force on the machine itself.
 
 ## [0.3.14] - 2026-12-29

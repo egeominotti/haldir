@@ -51,7 +51,7 @@ What a visitor gets when Haldir gives no answer, for example during a restart or
 | Apache2 (inline) | Request goes to the app; requests in flight at that moment can get a `502` | **Error after `ProxyTimeout` (`30s`).** Haldir may already have passed the request on, so it cannot be sent again |
 | Traefik (`forwardAuth`) | **`500` for every visitor** | **`500` after `30s`** |
 
-The configs below pass WebSockets on to the app, and no other protocol switch (`Upgrade: h2c`, for example). The opening request is checked like any other; the messages after it are not. Nginx and Apache2 close a WebSocket after 60 seconds without a message, which is their own default (`proxy_read_timeout`, `Timeout`). The Kubernetes config leaves `Connection` to the ingress controller, which passes WebSockets by itself. Its project, `ingress-nginx`, was archived in March 2026 and gets no more security updates.
+The configs below pass WebSockets on to the app, and, except on Kubernetes, no other protocol switch (`Upgrade: h2c`, for example). The opening request is checked like any other; the messages after it are not. Nginx and Apache2 close a WebSocket after 60 seconds without a message, which is their own default (`proxy_read_timeout`, `Timeout`). The Kubernetes config leaves `Connection` and `Upgrade` to the ingress controller, which passes every `Upgrade`. If your app accepts `h2c`, switch that off in the app: after the switch, Haldir no longer sees the requests on that connection. Its project, `ingress-nginx`, was archived in March 2026 and gets no more security updates.
 
 Traefik's `forwardAuth` cannot fail open. Its config describes an alternative with Haldir inline behind a health-checked `failover` service, which limits errors to about two seconds after Haldir stops.
 
@@ -120,6 +120,8 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_pass_request_body off;
+        # Without this, an upload over 1 MB is a 500: nginx applies its own limit to this request too.
+        client_max_body_size 0;
         proxy_set_header Content-Length "";
         proxy_set_header X-Original-URI $request_uri;
         proxy_set_header X-Forwarded-Uri $request_uri;
@@ -343,6 +345,9 @@ example.internal {
 
     ProxyPreserveHost On
     ProxyRequests Off
+    # With `nocanon` below: the app gets each path as the visitor sent it. By default Apache answers
+    # every path with an encoded slash (`%2F`) with a 404 of its own.
+    AllowEncodedSlashes NoDecode
     ProxyTimeout 30
     # Required for the failover below: with a forwarded `Expect: 100-continue`, Apache would take a
     # stuck Haldir for a refused connection and send the request a second time.
@@ -372,7 +377,7 @@ example.internal {
         BalancerMember "http://127.0.0.1:8080" connectiontimeout=250ms retry=1 flushpackets=on upgrade=websocket
         BalancerMember "http://127.0.0.1:3000" status=+H retry=0 flushpackets=on upgrade=websocket
     </Proxy>
-    ProxyPass / balancer://haldir/
+    ProxyPass / balancer://haldir/ nocanon
     ProxyPassReverse / http://127.0.0.1:8080/
     ProxyPassReverse / http://127.0.0.1:3000/
 </VirtualHost>
@@ -560,6 +565,16 @@ static_resources:
                               - exact: cookie
                               - exact: x-forwarded-for
                               - exact: user-agent
+                              - exact: accept
+                              - exact: accept-language
+                              - exact: content-encoding
+                              - exact: content-type
+                              - exact: origin
+                              - exact: referer
+                              - exact: x-api-version
+                              - exact: x-requested-with
+                              - prefix: sec-ch-ua
+                              - prefix: sec-fetch-
                         authorization_response:
                           allowed_upstream_headers:
                             patterns:
@@ -784,6 +799,8 @@ metadata:
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_pass_request_body off;
+        # Without this, an upload over 1 MB is a 500: nginx applies its own limit to this request too.
+        client_max_body_size 0;
         proxy_set_header Content-Length "";
         proxy_set_header X-Original-URI $request_uri;
         proxy_set_header X-Forwarded-Uri $request_uri;
