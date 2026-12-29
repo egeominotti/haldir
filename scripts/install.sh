@@ -1536,7 +1536,7 @@ resolve_tag() {
             eff_url="$(curl -fsSIL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 30 -o /dev/null -w '%{url_effective}' "$latest_url" 2>/dev/null || true)"
         fi
     elif command -v wget >/dev/null 2>&1; then
-        loc_line="$(wget --max-redirect=0 -S --spider "$latest_url" 2>&1 | awk '/^[[:space:]]*[Ll]ocation:/ { print $2 }' | tr -d '\r' | tail -n 1 || true)"
+        loc_line="$(wget --max-redirect=0 -S --spider "$latest_url" 2>&1 | awk '/^[ \t\r]*[Ll]ocation:/ { print $2 }' | tr -d '\r' | tail -n 1 || true)"
         eff_url="$loc_line"
     else
         die "neither 'curl' nor 'wget' found"
@@ -1719,11 +1719,11 @@ EOF
 nftables_backend_active() {
     [ -r "$1" ] || return 1
     active="$(awk '
-        /^\[enforce\][[:space:]]*(#.*)?$/ { in_enforce=1; next }
+        /^\[enforce\][ \t\r]*(#.*)?$/ { in_enforce=1; next }
         /^\[/ { in_enforce=0 }
         in_enforce {
             sub(/#.*$/, "")
-            gsub(/[[:space:]"\047]/, "")
+            gsub(/[ \t\r"\047]/, "")
             if ($0 == "firewall_backend=nftables") nft=1
             if ($0 == "firewall_dry_run=false") live=1
         }
@@ -1768,12 +1768,12 @@ parse_admin_metrics_url() {
     addr=""
     if [ -n "$cfg_path" ] && [ -f "$cfg_path" ]; then
         addr="$(awk '
-            /^\[http\][[:space:]]*(#.*)?$/ { in_http=1; next }
+            /^\[http\][ \t\r]*(#.*)?$/ { in_http=1; next }
             /^\[/ { in_http=0 }
-            in_http && /^[[:space:]]*admin_listen_addr[[:space:]]*=/ {
+            in_http && /^[ \t\r]*admin_listen_addr[ \t\r]*=/ {
                 sub(/^[^=]*=/, "")
                 sub(/#.*$/, "")
-                gsub(/[[:space:]"\047]/, "")
+                gsub(/[ \t\r"\047]/, "")
                 print
                 exit
             }
@@ -1811,13 +1811,13 @@ parse_storage_sqlite_path() {
     sqlite_val=""
     if [ -n "$cfg_path" ] && [ -f "$cfg_path" ]; then
         sqlite_val="$(awk '
-            /^\[storage\][[:space:]]*$/ { in_storage=1; next }
+            /^\[storage\][ \t\r]*$/ { in_storage=1; next }
             /^\[/ { in_storage=0 }
-            in_storage && /^[[:space:]]*sqlite_path[[:space:]]*=/ {
+            in_storage && /^[ \t\r]*sqlite_path[ \t\r]*=/ {
                 sub(/^[^=]*=/, "")
                 sub(/#.*$/, "")
-                gsub(/^[[:space:]]*"|"[[:space:]]*$/, "")
-                gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+                gsub(/^[ \t\r]*"|"[ \t\r]*$/, "")
+                gsub(/^[ \t\r]+|[ \t\r]+$/, "")
                 print
                 exit
             }
@@ -1892,9 +1892,9 @@ probe_http_ok() {
 admin_probe_possible() {
     command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || return 1
     http_off="$(awk '
-        /^\[http\][[:space:]]*(#.*)?$/ { in_http=1; next }
+        /^\[http\][ \t\r]*(#.*)?$/ { in_http=1; next }
         /^\[/ { in_http=0 }
-        in_http && /^[[:space:]]*enabled[[:space:]]*=[[:space:]]*false/ { print "1"; exit }
+        in_http && /^[ \t\r]*enabled[ \t\r]*=[ \t\r]*false/ { print "1"; exit }
     ' "$1")"
     [ -z "$http_off" ]
 }

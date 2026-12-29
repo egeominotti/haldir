@@ -54,6 +54,10 @@ case "$(uname -s):$(uname -m)" in
 esac
 ARCHIVE_NAME="${BIN_NAME}.tar.gz"
 
+# The awk of Debian 10 (mawk 1.3.3) does not know the classes of POSIX: the installer did not see the nftables backend
+# there, and the service, without the privilege for it, did not start.
+if grep -n '\[:[a-z]*:\]' "${INSTALL_SH}"; then fail "a character class that old awks do not know"; fi
+
 # 3. CLI help, dry-run, and dry-run --systemd assertions.
 help_out="$("${INSTALL_SH}" --help)"
 printf '%s\n' "${help_out}" | grep -q 'egeominotti/haldir' || fail "--help missing repo name"
