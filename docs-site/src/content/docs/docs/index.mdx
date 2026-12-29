@@ -151,6 +151,8 @@ audit_jsonl_path = "/var/lib/haldir/audit.jsonl"   # read-only rootfs; auto-rota
 docker compose up -d --build
 ```
 
+After a change to `haldir.toml` run `docker compose restart haldir`. A reload can still see the old file, because the mount of a single file stays on it when an editor or `sed -i` puts a new one in its place. See [Zero-Downtime SIGHUP Reload](./cli/#sighup).
+
 <Aside type="caution" title="Haldir in a container must trust the proxy in front of it">
 A reverse proxy on the host reaches the container from the gateway of the Docker network (`10.90.91.1`), not from loopback. If `trusted_proxies` does not contain that address, Haldir ignores the proxy's headers: attacks in the URL are not seen, all visitors count as one address, and a ban for one of them hits everyone. Haldir then logs `a check came from a proxy that is not in trusted_proxies` once a minute.
 

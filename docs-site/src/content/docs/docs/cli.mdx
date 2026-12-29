@@ -212,6 +212,10 @@ A reload updates HTTP/forward-auth surfaces, TLS certs (TCP + QUIC), `[waf]`, SS
   Invalid TOML, corrupt TLS PEM files, or unreadable secrets abort the reload before mutating any subsystem, keep the running config and active certificates untouched, and increment `haldir_config_reload_failed_total`. Successful reloads increment `haldir_config_reloads_total`.
 </Aside>
 
+<Aside type="caution" title="Docker: restart instead of reload after a change to haldir.toml">
+  `docker-compose.yml` mounts the single file `haldir.toml`, and such a mount stays on the old file when a new one takes its place. `sed -i`, many editors and `haldir peer revoke` do that. After a change run `docker compose restart haldir`; `docker compose up -d` is not enough. A reload that still sees the old file says so in the log and counts it in `haldir_config_restart_required`.
+</Aside>
+
 Ship `deploy/observability/prometheus-alerts.yml` to monitor runtime health, kernel confinement, reloads, and attack bursts:
 
 | Alert Name | Trigger Expression | For | Severity |

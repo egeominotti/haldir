@@ -141,10 +141,27 @@ async fn try_commit_reload(
     .map_err(|err| CliError::TaskJoin(err.to_string()))?;
     // Last, so that the bans it brings back are judged by the new allowlist.
     runtime.kernel_switch.set(!shadow_mode);
-    let restart_required = collect_restart_required(startup_policy, &new_cfg, http_diff.as_ref());
+    let mut restart_required = collect_restart_required(startup_policy, &new_cfg, http_diff.as_ref());
+    if let Some(path) = runtime.config_path().filter(|path| was_replaced(path)) {
+        warn!(
+            path = %path.display(),
+            "the configuration file was replaced, and this mount of it still shows the old one: the new settings are NOT in force; restart the container, for example with `docker compose restart haldir`"
+        );
+        restart_required.push("configuration file");
+    }
     for (_, notice) in new_cfg.notices() { warn!("{notice}"); }
 
     Ok(ReloadSummary { allowlist_count, canary_count, shadow_mode, restart_required })
+}
+
+/// Whether no directory has the file at `path` any more. A mount of a single file, as in
+/// `docker-compose.yml`, stays on it when an editor or `haldir peer revoke` puts a new one in its place.
+/// No reason to refuse the reload: it also brings renewed certificates.
+fn was_replaced(path: &Path) -> bool {
+    #[cfg(unix)]
+    return std::fs::metadata(path).is_ok_and(|file| std::os::unix::fs::MetadataExt::nlink(&file) == 0);
+    #[cfg(not(unix))]
+    return { let _ = path; false };
 }
 
 fn collect_restart_required(

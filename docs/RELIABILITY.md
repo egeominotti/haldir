@@ -64,6 +64,7 @@ Operational runbook defining Haldir's standard verification gates, required runt
 
 ### Journey 3 — Zero-Downtime `SIGHUP` Hot-Reload
 - Sending `SIGHUP` (`systemctl reload haldir`) invokes `HaldirRuntime::reload_from_path`: reads TOML, validates config, loads rotated secrets, reloads SQLite canaries, atomically swaps `ArcSwap<HttpConfigSnapshot>` via serialized `HttpReloadHandle::apply`, and reconciles `allowlist_cidrs` across `BanTable` and enforcers (`Enforcer::replace_allowlist`).
+- **A configuration file that is a mount of its own**, as in `docker-compose.yml`, stays the old one when another file takes its place on the host. The reload is still carried out, since it also brings renewed certificates, but it logs a warning and counts `configuration file` among the settings that need a restart.
 - Invalid TOML, missing secrets, or validation failures **fail closed** (incrementing `haldir_config_reload_failed_total`) while active listeners continue serving the previous valid snapshot without dropping connections.
 
 ### Journey 4 — Graceful Shutdown, Outbox Drain & WAL Checkpoint

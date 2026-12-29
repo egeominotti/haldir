@@ -44,6 +44,8 @@ services:
     #      The reverse proxy on the host reaches the container from an address in it. Without this line
     #      Haldir ignores the proxy's headers: attacks in the URL pass, and a ban for one visitor hits all.
     volumes:
+      # After a change to ./haldir.toml run `docker compose restart haldir`. This mount stays on the old file when
+      # an editor, `sed -i` or `haldir peer revoke` puts a new one in its place, and a reload would read that again.
       - "./haldir.toml:/etc/haldir/haldir.toml:ro"
       - "./haldir-data:/var/lib/haldir"
     restart: unless-stopped
