@@ -42,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A new ban reached the firewall and XDP only after up to 15 seconds or more** while a webhook, a peer or another remote service did not answer. It takes less than a second now. Until then the ban was in force for HTTP only.
 - **A decoy could get into a shared cache in place of a file of your site, for everybody: the traps also look at headers that a cache does not tell answers apart by, such as `Referer`.** Everything that Haldir answers itself has `Cache-Control: no-store` now: decoys, the tarpit, blocks and error pages. Answers of your app keep what the app says. If a CDN or a caching proxy is in front, empty its cache once after the update.
 - **Any website could have its visitors banned from yours, with a hidden form that sends a wrong answer to `/_internal/verify`.** A wrong answer that the browser says comes from another site is recorded and bans nobody.
+- **`waf.rate_limit_rpm` and `http.max_connections_per_ip` counted each IPv6 address for itself, although `enforce.ipv6_prefix_ban_len` was set.** Both count by that prefix now, like the other guards. Nothing changes for IPv4 or without the setting.
 - **A WebSocket was opened for a client that was banned while it waited for a place, and an open one went on for up to an hour after a ban.** The first gets the answer for banned clients, and an open one ends within about 3 s.
 
 ## [0.3.14] - 2026-12-29

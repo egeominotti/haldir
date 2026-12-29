@@ -11,12 +11,13 @@ use futures_util::StreamExt;
 use haldir_core::policy::MAX_WAF_INSPECT_POST_BODY_BYTES;
 use haldir_core::{
     HaldirConfig, LoginPathClass, WafFinding, WafFindingKind, WafMode, WafRequestView, inspect_request,
-    ipv6_prefix_cidr_for_ip, is_clean_static_asset_request, is_path_excluded,
+    is_clean_static_asset_request, is_path_excluded,
     is_suspicious_secret_path, script_probe_path_hash, script_probe_slot,
 };
 
 use crate::auth_check::{block_response, tarpit_response};
 use crate::body_label::Reads;
+use crate::context::client_net;
 use crate::decisions::count_waf_decision;
 use crate::header_text::{header_text, header_texts, readable_headers};
 use crate::http_guards::{body_read_error_response, drop_close_response};
@@ -235,15 +236,12 @@ fn detect_waf_finding(
             script_probe_slot(path, None).and_then(|_| script_probe_slot(path, wp_cookie()))
         };
         if let Some(slot) = slot {
-            let probe_key =
-                ipv6_prefix_cidr_for_ip(ctx.client_ip, policy.enforce.ipv6_prefix_ban_len)
-                    .map_or(ctx.client_ip, |c| c.network());
             let exceeded = state
                 .waf_script_probe_guard
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .check_and_record(
-                    probe_key,
+                    client_net(policy, ctx.client_ip),
                     slot,
                     now_unix_ms(),
                     policy.waf.script_probe_threshold,
@@ -269,7 +267,7 @@ fn detect_waf_finding(
             .waf_rate_guard
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .check_and_record(ctx.client_ip, now_unix_ms(), policy.waf.rate_limit_rpm);
+            .check_and_record(client_net(policy, ctx.client_ip), now_unix_ms(), policy.waf.rate_limit_rpm);
         if exceeded {
             return Some(WafFinding {
                 kind: WafFindingKind::AdaptiveRateLimit,

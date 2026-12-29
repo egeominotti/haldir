@@ -887,6 +887,33 @@ async fn waf_adaptive_rate_guard_exempts_clean_static_assets_but_catches_attacks
     serve_task.await.expect("join").expect("serve");
 }
 
+/// With a /64 there is a new address for every request.
+#[tokio::test]
+async fn the_rate_limit_counts_an_ipv6_client_by_its_ban_prefix() {
+    for (prefix, passes) in [(Some(64), 3), (None, 8)] {
+        let mut policy = base_policy(DeploymentMode::ForwardAuth, Vec::new());
+        policy.http.check_listen_addr = Some("127.0.0.1:0".to_owned());
+        (policy.waf.enabled, policy.waf.mode, policy.waf.rate_limit_rpm) = (true, WafMode::Tarpit, 3);
+        policy.enforce.ipv6_prefix_ban_len = prefix;
+        let (deps, _) = make_deps(Vec::new(), None);
+        let server = HaldirHttpServer::bind(HttpServerConfig::new(policy), deps).expect("bind");
+        let check_addr = server.check_addr().expect("check_addr");
+        let (_shutdown, stopped) = watch::channel(false);
+        tokio::spawn(server.serve(stopped));
+        let client = reqwest::Client::new();
+        let passed = async |ip: String| {
+            let check = client.get(format!("http://{check_addr}/_haldir/check")).header("X-Forwarded-For", ip).header("X-Forwarded-Uri", "/api/catalog");
+            usize::from(check.send().await.expect("check").status() == StatusCode::OK)
+        };
+        let (mut one_network, mut others) = (0, 0);
+        for host in 1..=8 {
+            one_network += passed(format!("2001:db8:cafe:1::{host}")).await;
+            others += passed(format!("2001:db8:cafe:{}::1", 1 + host)).await + passed(format!("198.51.100.{host}")).await;
+        }
+        assert_eq!((one_network, others), (passes, 16), "{prefix:?}");
+    }
+}
+
 #[tokio::test]
 async fn forward_auth_script_probe_flood_catches_random_php_and_ipv6_rotation_with_zero_fp() {
     let mut policy = base_policy(DeploymentMode::ForwardAuth, Vec::new());
