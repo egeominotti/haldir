@@ -84,11 +84,12 @@ pub(super) fn detect_syntactic_xxe(input: &[u8]) -> Option<&'static str> {
     }
     // Any prefix will do, or none, as long as the document names the namespace.
     let is_named = find_ci_subslice(input, b"2001/xinclude").is_some();
-    let names: &[&[u8]] = if is_named { &[b":include", b"<include"] } else { &[b"<xi:include"] };
-    names
-        .iter()
-        .any(|name| after_each(input, name).any(|tail| find_ci_subslice(until_unquoted(tail, b"<>"), b"href").is_some()))
-        .then_some("xxe:xinclude")
+    after_each(input, b"<").any(|tag| {
+        let len = tag.iter().position(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>' | b'<')).unwrap_or(tag.len());
+        let (name, attributes) = tag.split_at(len);
+        let is_include = eq_ci(name, b"xi:include") || (is_named && name.rsplit(|b| *b == b':').next().is_some_and(|local| eq_ci(local, b"include")));
+        is_include && find_ci_subslice(until_unquoted(attributes, b"<>"), b"href").is_some()
+    }).then_some("xxe:xinclude")
 }
 
 /// What follows each occurrence of `lower_needle`, to the end of the input.

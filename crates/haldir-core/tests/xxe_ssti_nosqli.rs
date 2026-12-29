@@ -225,6 +225,7 @@ fn long_text_with_open_delimiters_is_not_a_payload() {
 
 #[test]
 fn nosql_membership_negation_and_type_operators_are_detected() {
+    assert_eq!(post("text/plain", b"macro_rules! mods { ($(mod $mod:ident;)+) => { let got = match $mod::One::$cons(n1) {"), None);
     for q in [
         "password[$in][]=x", "password[$type]=string", "password[$not][$type]=int",
         "password[%24type]=2", "filter={\"$in\":[\"a\"]}", "filter={\"$not\":{\"a\":1}}",

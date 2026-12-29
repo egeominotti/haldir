@@ -35,7 +35,8 @@ fn is_operator_key(input: &[u8], pos: usize, in_round_brackets: bool) -> bool {
     match (pos.checked_sub(1).and_then(|p| input.get(p)), after) {
         (Some(b'"' | b'\''), [b'"' | b'\'', rest @ ..]) => rest.trim_ascii_start().starts_with(b":"),
         (Some(b'{' | b',' | b' ' | b'\t' | b'\n' | b'\r' | 0x0c), [b':', value @ ..]) => {
-            !(in_round_brackets && is_graphql_type(value))
+            // `$mod:ident` is a macro of Rust.
+            !(in_round_brackets && is_graphql_type(value)) && name != b"$mod"
         }
         _ => false,
     }

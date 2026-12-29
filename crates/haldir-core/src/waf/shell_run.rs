@@ -72,7 +72,8 @@ pub(super) fn is_command(before: &[u8], rest: &[u8], place: Place) -> bool {
         if name.iter().any(|b| matches!(b, b'?' | b'*')) || command.is_hidden { return true; }
         name = program;
     }
-    if command.is_hidden && is_known(name) { return true; }
+    // `\d\d` and `\s\s` are parts of a regular expression.
+    if command.is_hidden && is_known(name) && !matches!(name, b"dd" | b"ss") { return true; }
     if command.is_quoted { return false; }
     let mut is_wrapped = false;
     while WRAPPERS.contains(&name) {
@@ -96,7 +97,7 @@ pub(super) fn is_command(before: &[u8], rest: &[u8], place: Place) -> bool {
     let Some(first) = args.next() else {
         return match name {
             b"id" | b"whoami" | b"uname" | b"hostname" | b"env" => is_wrapped || command.is_grouped || command.is_redirected || is_closed_by_quote(&command, rest),
-            b"pwd" => place == Place::Chain && command.end != Some(b')'),
+            b"pwd" => place == Place::Chain && command.end != Some(b')') && !is_one_of_several(before, rest, name),
             b"ls" | b"ps" | b"df" | b"printenv" | b"ifconfig" | b"netstat" => place != Place::Ampersand && !is_one_of_several(before, rest, name),
             _ => false,
         };
@@ -121,7 +122,10 @@ fn is_one_of_several(before: &[u8], rest: &[u8], name: &[u8]) -> bool {
     let pipes = after.iter().take_while(|b| matches!(b, b'|' | b' ')).count();
     let next = after.get(pipes..).unwrap_or(&[]);
     let word = next.iter().take_while(|b| b.is_ascii_alphanumeric()).count();
-    (after.len() != next.len() && before.ends_with(b"|") && !is_known(next.get(..word).unwrap_or(&[]))) || is_in_entities(before, rest)
+    let next = next.get(..word).unwrap_or(&[]);
+    // `.map(|ls| ls.len())` names an argument.
+    let is_argument = || next == name || matches!(before, [.., b'(' | b'{', b'|']);
+    (after.starts_with(b"|") && before.ends_with(b"|") && (!is_known(next) || is_argument())) || is_in_entities(before, rest)
 }
 
 /// `&quot;ls -l&quot;`: the `;` in front belongs to an entity of HTML, and the same one follows.

@@ -113,6 +113,7 @@ fn words_that_are_also_commands_are_text() {
         // HTML, code and documentation.
         "when I type &quot;ls&quot; it says", "the &#39;ifconfig&#39; tool", "<b>a</b>;<i>b</i>", "<li>dev; ps</li>", "<td>name;id</td>", "$(document).ready(f);$(this).hide()",
         "docker run -v $(pwd):/app php", "DIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"", "$a=1;$b=2;$a", "var a=1;$a.b()",
+        ".map(|ls| ls.iter().cloned())", "x.search {|ls| ls.all? {|l| l } }", "|pwd |display name of current/working directory |", "$t =~ /(\\d\\d|\\d):(\\d\\d)|(\\d\\d)/",
         "matches `\\w+\\s\\w+` in", "x; /* comment */", "a; // b", "use a\\id or \\ls", "`id`s and `env`s".trim_start_matches('`'),
     ]);
 }

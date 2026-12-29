@@ -11,7 +11,7 @@ const GADGETS: &[&[u8]] = &[
     b"lipsum.", b"namespace.", b"request.application", b"config.items", b"|attr(", b"_templatereference", b"\\x5f", b"\\u005f", b"\\137",
     b"popen", b"subprocess", b"check_output", b"globals()", b"open('/", b"open(\"/",
     // Ruby: ERB.
-    b"%x(", b"%x[", b"%x{", b"exec '", b"exec \"", b"open('|", b"open(\"|", b"file.read", b"file.open", b"io.read", b"env.to_a", b"send(:", b"send('", b"open3",
+    b"%x(", b"%x[", b"%x{", b"exec '", b"exec \"", b"open('|", b"open(\"|", b"file.read", b"file.open", b"io.read('", b"io.read(\"", b"io.readlines(", b"env.to_a", b"send(:", b"send('", b"open3.",
     // JavaScript: EJS, Nunjucks, Handlebars, Pug.
     b"child_process", b"execsync", b"mainmodule", b".constructor.constructor", b".constructor(", b"['constructor", b"[\"constructor",
     // PHP: Twig, Smarty.
@@ -51,7 +51,12 @@ pub(super) fn gadgets_in(input: &[u8]) -> Vec<Range<usize>> {
         let &[first, second] = pair else { continue };
         let index = pair_index(first, second);
         if STARTS.get(index / 64).is_some_and(|bits| bits >> (index % 64) & 1 == 1) {
-            let is_here = |gadget: &&&[u8]| input.get(at..at + gadget.len()).is_some_and(|text| eq_ci(text, gadget));
+            // `"bundle exec " : ""` ends a string there, `exec "id"` starts one.
+            let starts_string = |end: usize| input.get(end).is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'$'));
+            let is_here = |gadget: &&&[u8]| {
+                let end = at + gadget.len();
+                input.get(at..end).is_some_and(|text| eq_ci(text, gadget)) && (!gadget.starts_with(b"exec ") || starts_string(end))
+            };
             places.extend(GADGETS.iter().filter(is_here).map(|gadget| at..at + gadget.len()));
         }
         if first == b'$' && second == b'{' { places.extend(hidden_letter(input, at)); }
@@ -89,7 +94,11 @@ fn glued_name(input: &[u8], at: usize) -> Option<Range<usize>> {
     let behind = input.get(at + 1..)?;
     let behind = behind.get(skip_blanks(behind)..)?;
     let (is_joined, behind) = match behind.split_first()? {
-        (b'+' | b'~', rest) => (true, rest.get(skip_blanks(rest)..)?),
+        (b'+' | b'~', rest) => {
+            // `'foo' ~ 'bar'` joins two words.
+            let is_tight = input.get(at + 1) == behind.first() && !rest.starts_with(b" ");
+            (is_tight, rest.get(skip_blanks(rest)..)?)
+        }
         _ => (false, behind),
     };
     let next = behind.strip_prefix(&[quote])?.first().filter(|b| is_name(b))?;
@@ -140,7 +149,8 @@ pub(super) fn is_arith_probe(expr: &[u8]) -> bool {
         count += 1;
         numbers += usize::from(is_number);
     }
-    count >= 2 && numbers >= 1
+    // `5 * 60 * 1000` is a time.
+    count >= 2 && numbers >= 1 && (count == 2 || !expr.contains(&b' '))
 }
 
 fn is_number(s: &[u8]) -> bool {

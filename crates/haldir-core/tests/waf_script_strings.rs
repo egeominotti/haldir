@@ -59,7 +59,9 @@ fn quotes_and_code_that_people_write_are_text() {
         "1; prompt delivery", "2 - alert level", "10, confirm", "1. confirm the order\n2. fetch the parcel", "rock 'n' roll, top. 10",
         "port = '/dev/tty'\nprint('ready')", "dir = 'x'\nbusy = True\nprint(\"go\")", "server.prompt('name', () => 1)", "alert('hello')", "if (a == '') alert('empty')",
         "`${location.start.line}:${location.end.line}`", "`Hello ${user.name}, ${confirm.text}`", "price is $5; {alert}", "onclick = handler", "set onload=true, onerror=false",
-        "Q&A: javascript&nbsp;basics", "R&D &#40;alert&#41;",
+        ".replace(\"<\", \"\\\\u003c\")", "assert_width!(\"=\\u{338}\", 1, 2);", "(\"%C3%A9\", \"\\u00e9\", \"utf8\"),", "`:import(${path})`", "The :keyword:`!import` statement", "vmovdqa ${\\eval($i*16)}(%rdx)",
+        "o.on(\"--location=LOCATION\", String,", "`&self[idx..]` to new positions", "format(\"%s=%s\", iv, eval(iv))", "\"// import() chunk loading\"", "tag === \"*\" && document.all) ?",
+        "printf \"%s -> import(%s)\", $class", "`:eval`", "Q&A: javascript&nbsp;basics", "R&D &#40;alert&#41;",
     ] {
         assert!(!is_found(text), "{text:?}");
     }
