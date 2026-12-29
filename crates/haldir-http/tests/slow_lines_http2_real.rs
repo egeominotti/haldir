@@ -56,7 +56,7 @@ async fn slow_line(server: SocketAddr, rate: usize) -> SocketAddr {
                     if to_client.write_all(&buf[..n]).await.is_err() { return; }
                     carried += n;
                     let due = Duration::from_secs_f64(carried as f64 / rate as f64);
-                    if due > began.elapsed() { sleep(due - began.elapsed()).await; }
+                    if due > began.elapsed() { sleep(due.saturating_sub(began.elapsed())).await; }
                 }
             });
         }
