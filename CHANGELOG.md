@@ -7,47 +7,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
+## [0.3.15] - 2026-12-29
 
-- **The installer keeps a proxy configuration that you have changed.** `--systemd` replaced `/etc/haldir/proxies/*.conf` in each run, also with your names and addresses in it. The new snippet is now beside it as `*.conf.new`.
+The whole code was read once more, with the installer, the proxy snippets and the release pipeline. About forty defects are corrected.
+
+### Upgrade notes
+
+- **nginx and Kubernetes:** take over `client_max_body_size 0;` for the check, or uploads over 1 MB fail. The new installer puts the new snippets beside yours as `*.conf.new`.
+- **A CDN or a caching proxy in front:** empty its cache once after the update.
+- **Uploads of JSON files are inspected now**, also with the label of a file. If yours hold commands or SQL on purpose, such as notebooks, add the address of these uploads to `waf.exclude_paths`.
+- **Decoys or SSH behind a proxy in `trusted_proxies`:** nobody is banned until the proxy names the client; the log says what to configure.
+- The database keeps its format, and going back to 0.3.14 keeps the bans.
+
+### Fixed: attacks on Haldir and through it
+
+- **SSH honeypot: one line of an attacker could take gigabytes of memory**, and the proxy and the WAF run in the same process. `find` with very long paths and many `-exec` did it; `ls`, `cp` and filename patterns took less, but also more than they should. All of them count what they take before they take it.
+- **SSH honeypot: names could be of any length and did not count towards the storage of a client.** Now a name has at most 255 bytes and a path 4,096, with the error message of Linux, and path names count. What clients stored before still loads.
+- **A decoy could get into a shared cache in place of a file of your site, for everybody: the traps also look at headers that a cache does not tell answers apart by, such as `Referer`.** Everything that Haldir answers itself has `Cache-Control: no-store` now: decoys, the tarpit, blocks and error pages. Answers of your app keep what the app says. If a CDN or a caching proxy is in front, empty its cache once after the update.
+- **Any website could have its visitors banned from yours, with a hidden form that sends a wrong answer to `/_internal/verify`.** A wrong answer that the browser says comes from another site is recorded and bans nobody.
+- **Tetragon: an attacker could choose whom Haldir bans.** If an enforcing policy killed an outgoing connection (`emit-rce-policy --mode enforce --deny-egress`), its destination was banned, which could be a payment provider or your own proxy. The connection is still killed. Haldir records it with the destination and bans nobody. If you relied on these bans, block the destination with `haldir bans ban-cidr`.
+- **Decoys: any web page could have its visitors banned from your site** by letting their browsers request `http://your-site:9200/` or `:6379`. What a page can send that way is only recorded now. `curl`, scripts, JSON bodies and Redis commands ban as before.
+- **SSH and decoys: behind a proxy that does not name the client, the proxy itself was banned**, and with it all its visitors. If the address is in `trusted_proxies`, the event is recorded, nobody is banned, and the log says what to configure. That includes loopback, so a test with `ssh localhost` bans nobody any more.
+- **WAF: SQL injections that passed.** Databases do not agree on what a comment is, and the WAF read each input in one way only. `1--1 union select …` (MySQL), `1#1 union select …` (PostgreSQL) and `1/*!99999-- */ union select …` got by, and so did MariaDB's `/*M!100100 … */`, `union ((select …))`, `admin' or username='admin'-- -`, `x' or name='x`, whose last string the quote of the app closes, and `1 or id>0-- -`.
+- **WAF: `exclude_paths` could be used to get around it.** With `/wp-admin` in the list, `/index.php/%252e%252e/wp-admin/x` was not inspected, although the app runs `/index.php`. A path with `.` or `..` in it is always inspected now.
+- **WAF: JSON labelled as a picture or a file was not read**, although many apps parse it all the same. A body that starts with `{` or `[` is, so JSON files that are uploaded that way are inspected too. Other uploads are passed on after their first bytes, as before.
+- **WAF: the names of fields.** SQL, scripts and commands in the keys of JSON were not found, nor were NoSQL operators behind 256 list fields (`a[]=1&…&user[$ne]=1`) or without a value (`user[$ne]`).
+- **HTTP/3: connections that waited for their turn on the processors could take up to 100 MiB that nobody counted, enough to have the service killed on a small machine.** They get at most 2 MiB together, and a client that has used too much processor time is refused at once instead of waiting with a place. Browsers go on over TCP.
+- **HTTP/3: packets with forged senders could take all connections.** Once half of them are taken, a new client has to show that it receives what is sent to its address, which costs a visitor one round trip.
+- **During a siege one machine with an IPv6 /64 could take all processors, because each of its addresses had a share of its own.** The processor time of IPv6 clients is counted by /64, or by a wider `enforce.ipv6_prefix_ban_len`.
+- **`waf.rate_limit_rpm` and `http.max_connections_per_ip` counted each IPv6 address for itself, although `enforce.ipv6_prefix_ban_len` was set.** Both count by that prefix now, like the other guards. Nothing changes for IPv4 or without the setting.
+- **A WebSocket was opened for a client that was banned while it waited for a place, and an open one went on for up to an hour after a ban.** The first gets the answer for banned clients, and an open one ends within about 3 s.
+- **Cloudflare Worker and the Coraza example sign the time as well.** They signed the body alone, so a recorded request could be sent again at any time. Deploy the Worker again; its settings stay the same.
+- **Envoy: the check did not get the headers `Referer`, `Origin`, `Accept`, `Content-Type` and others**, so attacks in them passed. They are in the snippet's list now.
+
+### Fixed: visitors who were blocked, and uploads
+
+- **WAF: ordinary text that was blocked:** a table with a column `id` (`| id | integer |`, `name;id;price`), `time.sleep(5)` and `Thread.sleep(1000)` in a post, `Go to step 2; select "Bank transfer"`, `European Union Select Committee 2016`, `JavaScript:ES6`, and templates with `{% import "macros.html" as macros %}`.
+- **Visitors were banned because a page made their browser load `config.yml`**, as Homer (`/assets/config.yml`) and Decap CMS outside `/admin/` do. In directories such as `assets`, `static`, `public` and `cms` a `config.yml`, `.yaml` or `.toml` counts towards `waf.script_probe_threshold` now, and does not ban on one request. At the web root and elsewhere it still does.
+- **Crawlers were banned for `/wp-includes/wlwmanifest.xml`**, although every page of WordPress before 6.3 links to it. Only the form with a doubled slash that scanners use, such as `//blog/wp-includes/wlwmanifest.xml`, bans now.
 - **nginx and Kubernetes: uploads over 1 MB were answered with a 500** unless `client_max_body_size` was set for the whole server. Take over `client_max_body_size 0;` in `location = /_haldir/check` from the new snippet.
 - **Apache: paths with `%2F` were a 404**, and other paths reached the app re-encoded. The snippet has `AllowEncodedSlashes NoDecode` and `nocanon` now.
-- **Envoy: the check did not get the headers `Referer`, `Origin`, `Accept`, `Content-Type` and others**, so attacks in them passed. They are in the snippet's list now.
-- **Cloudflare Worker and the Coraza example sign the time as well.** They signed the body alone, so a recorded request could be sent again at any time. Deploy the Worker again; its settings stay the same.
 - **Cloudflare Worker: events about visitors who were let through (`skip`, `allow`, a solved challenge) led to a tarpit.** They are ignored now.
+
+### Fixed: bans and their delivery
+
+- **Cloudflare: a ban that was accepted and then not put on the list, for example because it is full, was not reported.** The log has a warning with the reason now. The ban was and is in force on the machine itself.
+- **Cloudflare: in a burst most bans were given up after about three minutes,** because Cloudflare makes one change at a time and refuses the others. All bans that are due go into one request now, and the next one waits until Cloudflare has finished. If something else is changing a list of the account, Haldir tries again and gives no ban up for it.
+- **Cloudflare: an address stayed blocked for too long** if it was banned while the clock was ahead, up to the wrong date, or if an unban did not reach Cloudflare and the address was banned again for a shorter time.
+- **A new ban reached the firewall and XDP only after up to 15 seconds or more** while a webhook, a peer or another remote service did not answer. It takes less than a second now. Until then the ban was in force for HTTP only.
+- **A ban that was repeated while it lasted, as by a second WAF alert, ended too early** in the firewall, in Cloudflare and CrowdSec, and after a restart. All of them follow the later end now.
+- **Decoys: a ban that became stronger could be lost at the next restart**, when a client that had been slowed down was blocked after many requests.
+- **`haldir unban --cluster` reported a peer as OK although it still blocked the address** through a wider ban that only the peer has. The peer counts as failed now, with the network to lift. Peers with an older version do not tell yet.
+
+### Fixed: operation
+
+- **The installer keeps a proxy configuration that you have changed.** `--systemd` replaced `/etc/haldir/proxies/*.conf` in each run, also with your names and addresses in it. The new snippet is now beside it as `*.conf.new`.
 - **`systemctl reload haldir` no longer succeeds when nobody knows the result**, except with metrics switched off. `haldir doctor` finds a closed directory anywhere above a certificate, not only the last one.
 - **`haldir canary revoke`, `generate` and `plant` say that a running Haldir needs `haldir reload`.** Until then a revoked canary goes on banning.
 - **`haldir report` finds the events of one address behind thousands of others**, and says from when on it is complete.
 - **`haldir peer apply`:** applying the firewall file again now replaces its rules (a new peer stayed blocked), and a relative `--config` no longer leaves paths that keep the service from starting.
 - **`haldir top`:** an unban while Haldir is stopped names the firewall and the lists that go on blocking.
-
-- **Cloudflare: a ban that was accepted and then not put on the list, for example because it is full, was not reported.** The log has a warning with the reason now. The ban was and is in force on the machine itself.
-- **SSH honeypot: one line of an attacker could take gigabytes of memory**, and the proxy and the WAF run in the same process. `find` with very long paths and many `-exec` did it; `ls`, `cp` and filename patterns took less, but also more than they should. All of them count what they take before they take it.
-- **SSH honeypot: names could be of any length and did not count towards the storage of a client.** Now a name has at most 255 bytes and a path 4,096, with the error message of Linux, and path names count. What clients stored before still loads.
-- **Visitors were banned because a page made their browser load `config.yml`**, as Homer (`/assets/config.yml`) and Decap CMS outside `/admin/` do. In directories such as `assets`, `static`, `public` and `cms` a `config.yml`, `.yaml` or `.toml` counts towards `waf.script_probe_threshold` now, and does not ban on one request. At the web root and elsewhere it still does.
-- **Crawlers were banned for `/wp-includes/wlwmanifest.xml`**, although every page of WordPress before 6.3 links to it. Only the form with a doubled slash that scanners use, such as `//blog/wp-includes/wlwmanifest.xml`, bans now.
-- **Tetragon: an attacker could choose whom Haldir bans.** If an enforcing policy killed an outgoing connection (`emit-rce-policy --mode enforce --deny-egress`), its destination was banned, which could be a payment provider or your own proxy. The connection is still killed. Haldir records it with the destination and bans nobody. If you relied on these bans, block the destination with `haldir bans ban-cidr`.
-- **Decoys: any web page could have its visitors banned from your site** by letting their browsers request `http://your-site:9200/` or `:6379`. What a page can send that way is only recorded now. `curl`, scripts, JSON bodies and Redis commands ban as before.
-- **SSH and decoys: behind a proxy that does not name the client, the proxy itself was banned**, and with it all its visitors. If the address is in `trusted_proxies`, the event is recorded, nobody is banned, and the log says what to configure. That includes loopback, so a test with `ssh localhost` bans nobody any more.
-- **Decoys: a ban that became stronger could be lost at the next restart**, when a client that had been slowed down was blocked after many requests.
-- **WAF: SQL injections that passed.** Databases do not agree on what a comment is, and the WAF read each input in one way only. `1--1 union select …` (MySQL), `1#1 union select …` (PostgreSQL) and `1/*!99999-- */ union select …` got by, and so did MariaDB's `/*M!100100 … */`, `union ((select …))`, `admin' or username='admin'-- -`, `x' or name='x`, whose last string the quote of the app closes, and `1 or id>0-- -`.
-- **WAF: `exclude_paths` could be used to get around it.** With `/wp-admin` in the list, `/index.php/%252e%252e/wp-admin/x` was not inspected, although the app runs `/index.php`. A path with `.` or `..` in it is always inspected now.
-- **WAF: JSON labelled as a picture or a file was not read**, although many apps parse it all the same. A body that starts with `{` or `[` is, so JSON files that are uploaded that way are inspected too. Other uploads are passed on after their first bytes, as before.
-- **WAF: the names of fields.** SQL, scripts and commands in the keys of JSON were not found, nor were NoSQL operators behind 256 list fields (`a[]=1&…&user[$ne]=1`) or without a value (`user[$ne]`).
-- **WAF: ordinary text that was blocked:** a table with a column `id` (`| id | integer |`, `name;id;price`), `time.sleep(5)` and `Thread.sleep(1000)` in a post, `Go to step 2; select "Bank transfer"`, `European Union Select Committee 2016`, `JavaScript:ES6`, and templates with `{% import "macros.html" as macros %}`.
-- **`haldir unban --cluster` reported a peer as OK although it still blocked the address** through a wider ban that only the peer has. The peer counts as failed now, with the network to lift. Peers with an older version do not tell yet.
-- **Cloudflare: in a burst most bans were given up after about three minutes,** because Cloudflare makes one change at a time and refuses the others. All bans that are due go into one request now, and the next one waits until Cloudflare has finished. If something else is changing a list of the account, Haldir tries again and gives no ban up for it.
-- **Cloudflare: an address stayed blocked for too long** if it was banned while the clock was ahead, up to the wrong date, or if an unban did not reach Cloudflare and the address was banned again for a shorter time.
-- **`haldir unban --cluster` reported a peer as OK although it still blocked the address** through a wider ban that only the peer has. The peer counts as failed now, with the network to lift. Peers with an older version do not tell yet.
-- **A ban that was repeated while it lasted, as by a second WAF alert, ended too early** in the firewall, in Cloudflare and CrowdSec, and after a restart. All of them follow the later end now.
-- **A new ban reached the firewall and XDP only after up to 15 seconds or more** while a webhook, a peer or another remote service did not answer. It takes less than a second now. Until then the ban was in force for HTTP only.
-- **A decoy could get into a shared cache in place of a file of your site, for everybody: the traps also look at headers that a cache does not tell answers apart by, such as `Referer`.** Everything that Haldir answers itself has `Cache-Control: no-store` now: decoys, the tarpit, blocks and error pages. Answers of your app keep what the app says. If a CDN or a caching proxy is in front, empty its cache once after the update.
-- **Any website could have its visitors banned from yours, with a hidden form that sends a wrong answer to `/_internal/verify`.** A wrong answer that the browser says comes from another site is recorded and bans nobody.
-- **`waf.rate_limit_rpm` and `http.max_connections_per_ip` counted each IPv6 address for itself, although `enforce.ipv6_prefix_ban_len` was set.** Both count by that prefix now, like the other guards. Nothing changes for IPv4 or without the setting.
-- **During a siege one machine with an IPv6 /64 could take all processors, because each of its addresses had a share of its own.** The processor time of IPv6 clients is counted by /64, or by a wider `enforce.ipv6_prefix_ban_len`.
-- **HTTP/3: connections that waited for their turn on the processors could take up to 100 MiB that nobody counted, enough to have the service killed on a small machine.** They get at most 2 MiB together, and a client that has used too much processor time is refused at once instead of waiting with a place. Browsers go on over TCP.
-- **HTTP/3: packets with forged senders could take all connections.** Once half of them are taken, a new client has to show that it receives what is sent to its address, which costs a visitor one round trip.
-- **A WebSocket was opened for a client that was banned while it waited for a place, and an open one went on for up to an hour after a ban.** The first gets the answer for banned clients, and an open one ends within about 3 s.
 - **The documentation said that all signed `POST`s to the control plane are bound to their time.** They are only with `X-Haldir-Timestamp`. Without it a signature over the body alone is accepted, as before, and a recorded request can be sent again. Send the header to prevent that; the page on WAF sinks shows how.
 
 ## [0.3.14] - 2026-12-29

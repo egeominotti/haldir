@@ -2,7 +2,7 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
-## The Whole Code Read Once More (unreleased)
+## The Whole Code Read Once More (`v0.3.15`)
 
 Nine agents read all of the code that is not a test, the installer, the proxy snippets and the release pipeline. About forty defects were found and corrected, each with a test that failed before; `CHANGELOG.md` has them. What was learned:
 
@@ -13,6 +13,9 @@ Nine agents read all of the code that is not a test, the installer, the proxy sn
 - **Count what a command takes before it takes it.** One line in the fake shell took hundreds of megabytes (`find -exec` with `{}` many times in a word) in the process that also carries the proxy.
 - **Databases do not agree on what a comment is.** One reading of an input is not enough (`sqli_dialect.rs`), but a second one is needed only if the disputed characters are there.
 - **A snippet for a proxy is only tested by that proxy.** Real nginx, Apache and Envoy showed the 500 for uploads over 1 MB, the 404 for `%2F` and the headers that were missing.
+- **Measured**: siege over the network (four rounds in changing order, half of 4 GB) 1,686 of 1,859 pages (91 %), `v0.3.14` 1,659 of 1,856 (89 %), no restart, 567 MB at most. The processor time for a page and for a handshake is the same; a `POST` of 4.5 KB costs perhaps 9 % more. No new false positive in 1.29 million real texts.
+- **The WAF is no proof against SQL injection**: a few boolean forms look like ordinary text or program code and are left alone on purpose. The application has to use prepared statements.
+- **Cloudflare is still not tried live.** The form of its refusal (HTTP 429, code 10040) comes from a report in a forum.
 
 ## The Certificate Nobody Missed (`v0.3.14`)
 
