@@ -2,6 +2,7 @@ use haldir_core::{CanaryId, CanaryKind, RegisteredCanary};
 use rusqlite::{Connection, Row, params};
 
 use super::codec::{canary_kind_str, i64_to_u64, read_canary_kind, read_fixed_blob, u64_to_i64};
+use super::ops_outbox::IS_RENEWAL;
 use super::{StorageError, StoreCounts};
 
 pub(super) fn op_save_canary(
@@ -161,12 +162,12 @@ pub(super) fn op_count_rows(conn: &Connection) -> Result<StoreCounts, StorageErr
     };
 
     let (outbox_pending, outbox_delivered, outbox_dead_letter) = {
-        let mut stmt = conn.prepare_cached(
-            "SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0),
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT COALESCE(SUM(CASE WHEN status = 'pending' AND NOT {IS_RENEWAL} THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN status = 'dead_letter' THEN 1 ELSE 0 END), 0)
-             FROM enforcement_outbox",
-        )?;
+             FROM enforcement_outbox"
+        ))?;
         stmt.query_row([], |row| {
             Ok((
                 row.get::<_, i64>(0)?,

@@ -124,6 +124,9 @@ pub struct DriverRelease {
     pub due_ms: u64,
     /// The ban was lifted. Otherwise its time is over.
     pub unban: bool,
+    /// What the entry says about its own end does not count: it was made while the clock was ahead, or
+    /// for a ban that was lifted since.
+    pub wrong_end: bool,
     /// Failed attempts so far, and why the last one failed.
     pub attempts: u32,
     pub last_error: Option<String>,

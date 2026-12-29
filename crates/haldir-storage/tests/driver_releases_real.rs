@@ -215,6 +215,40 @@ async fn a_claimed_command_is_confirmed_until_it_is_unbanned_and_its_entry_gets_
     assert!(store.confirm_command_async(&rows[1], None).await.expect("confirm"));
 }
 
+/// What an entry says about its own end is wrong after a correction of the clock, and after an unban that
+/// did not reach the driver. A new ban or a delay does not make it right.
+#[tokio::test]
+async fn an_entry_with_a_wrong_end_is_known_as_such_until_it_is_released() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = open(&dir);
+    let target = IpNet::from(ip(1));
+    let ahead = T0 + 30 * 24 * HOUR;
+    trip(&store, &[drop_ip(1)], ahead);
+    let rows = store.claim_pending_outbox(ahead, 10).expect("claim");
+    let driver = ENTRY_DRIVERS[0];
+    assert!(store.confirm_command_async(&rows[0], Some((driver, target, ahead + HOUR))).await.expect("confirm"));
+    assert!(!store.releases_of_async(target).await.expect("releases")[0].wrong_end);
+
+    store.correct_future_dates_async(T0, T0, T0 + HOUR).await.expect("correct");
+    let kinds = async || {
+        let releases = store.releases_of_async(target).await.expect("releases");
+        releases.into_iter().filter(|r| r.driver == driver).map(|r| (r.due_ms, r.unban, r.wrong_end)).collect::<Vec<_>>()
+    };
+    assert_eq!(kinds().await, [(T0 + HOUR, false, true)]);
+    let release = due(&store, driver, T0 + HOUR).await.remove(0);
+    store.settle_releases_async(vec![(release.id, ReleaseResult::BannedUntil(T0 + 2 * HOUR))]).await.expect("settle");
+    assert_eq!(kinds().await, [(T0 + 2 * HOUR, false, true)]);
+
+    // Lifted by an operator, and banned again before the driver knew of it.
+    store.unban_at_async(target, T0 + 10).await.expect("unban");
+    assert_eq!(kinds().await, [(T0 + 10, true, false)]);
+    trip(&store, &[drop_ip(1)], T0 + 20);
+    let rows = store.claim_pending_outbox(T0 + 20, 10).expect("claim");
+    let ends = T0 + 20 + HOUR;
+    assert!(store.confirm_command_async(&rows[0], Some((driver, target, ends))).await.expect("confirm"));
+    assert_eq!(kinds().await, [(ends, false, true)]);
+}
+
 #[tokio::test]
 async fn the_result_of_a_release_does_not_count_for_a_later_one() {
     let dir = TempDir::new().expect("tempdir");

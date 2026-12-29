@@ -29,6 +29,7 @@ mod ops_outbox;
 mod ops_peer;
 mod ops_prune;
 mod ops_releases;
+mod ops_renew;
 mod ops_trips;
 mod ops_unban;
 mod retry;

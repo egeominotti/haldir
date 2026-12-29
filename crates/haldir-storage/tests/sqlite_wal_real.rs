@@ -1269,6 +1269,61 @@ fn test_expired_outbox_idempotency_key_rearms_after_restart_without_losing_activ
     store.close().expect("close store");
 }
 
+/// The ban table lets a repeated ban last for its time from then on. The database ignored it, so the
+/// drivers let the address in at the old end, and so did a restart.
+#[tokio::test]
+async fn test_repeated_ban_is_saved_and_told_when_the_first_one_ends() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = SqliteStore::open(&dir.path().join("renewal.sqlite")).expect("open store");
+    let ip = IpAddr::V4(Ipv4Addr::new(119, 156, 99, 158));
+    let t0 = 1_000_000u64;
+    let hour_ms = 3_600_000;
+    let ban = |at_ms| {
+        let (trip, cmd, audit) = sample_trip_and_audit(ip, CanaryId([0x42; 8]), at_ms, 1, 3_600);
+        store.record_trip_and_enqueue_atomic(&trip, &[cmd], &audit).expect("enqueue");
+    };
+    let saved_end = |now_ms| {
+        let active = store.list_active_enforcements(now_ms, 10).expect("active");
+        assert!(active.len() <= 1, "one ban is listed twice");
+        active.iter().map(|cmd| cmd.created_at_ms + cmd.ttl_secs * 1_000).max()
+    };
+    let deliver = |now_ms| {
+        let rows = store.claim_pending_outbox(now_ms, 10).expect("claim");
+        rows.iter().for_each(|row| store.ack_outbox(row.id).expect("ack"));
+        rows.iter().map(|row| row.created_at_ms).collect::<Vec<_>>()
+    };
+    ban(t0);
+    assert_eq!(deliver(t0), [t0]);
+
+    // Many alerts of one attack: nobody is told, and the last end is saved.
+    for minute in 1..=30 {
+        ban(t0 + minute * 60_000);
+        assert_eq!(deliver(t0 + minute * 60_000), Vec::<u64>::new(), "minute {minute}");
+    }
+    let second = t0 + 30 * 60_000;
+    assert_eq!(saved_end(second), Some(second + hour_ms), "a restart forgets the rest");
+    assert_eq!(store.count_rows().expect("counts").outbox_pending, 0, "nothing is late");
+    assert_eq!(deliver(t0 + hour_ms - 3_000), Vec::<u64>::new());
+    assert_eq!(deliver(t0 + hour_ms - 1_000), [second], "no driver learns of the later end in time");
+
+    // A renewal that waits for the end of a ban is not a retry that a wrong clock has put off.
+    let waits = second + 120_000;
+    ban(waits);
+    assert_eq!(store.correct_future_dates_async(waits, waits + 300_000, waits + 300_000).await.expect("correct"), 0);
+    assert_eq!(deliver(waits), Vec::<u64>::new());
+
+    // It takes in the ones that follow, and the other row has the next one.
+    let third = second + hour_ms / 2;
+    ban(third);
+    assert_eq!((deliver(third), saved_end(third)), (vec![], Some(third + hour_ms)));
+    assert_eq!(deliver(second + hour_ms - 1_000), [third]);
+
+    // An unban lifts both.
+    ban(third + 120_000);
+    store.unban_ip(ip).expect("unban");
+    assert_eq!((saved_end(third + 180_000), deliver(third + 2 * hour_ms)), (None, vec![]));
+}
+
 #[test]
 fn test_dead_letter_local_ban_durability_unban_and_unexpired_self_heal_requeue() {
     let dir = TempDir::new().expect("tempdir");

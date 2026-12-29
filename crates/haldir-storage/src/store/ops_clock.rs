@@ -5,6 +5,8 @@ use haldir_core::EnforcementAction;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::codec::{read_json_col, u64_to_i64};
+use super::ops_outbox::IS_RENEWAL;
+use super::ops_releases::{LIFTED, WRONG_END};
 use super::ops_unban::banned_target;
 use super::{ENTRY_DRIVERS, StorageError};
 
@@ -22,14 +24,14 @@ pub(super) fn op_correct_future_dates(
     let latest_retry = u64_to_i64("enforcement_outbox.next_attempt_ms", latest_retry_ms)?;
     // Nearly always there is nothing to do, and no reason to lock the database.
     let found: bool = conn
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT EXISTS (SELECT 1 FROM enforcement_outbox
                             WHERE status IN ('pending', 'delivered', 'dead_letter') AND created_at_ms > ?1)
                  OR EXISTS (SELECT 1 FROM enforcement_outbox
-                            WHERE status = 'pending' AND next_attempt_ms > ?2)
+                            WHERE status = 'pending' AND next_attempt_ms > ?2 AND NOT {IS_RENEWAL})
                  OR EXISTS (SELECT 1 FROM driver_releases
-                            WHERE (unban = 1 OR attempts > 0) AND due_ms > ?2)",
-        )?
+                            WHERE (unban = {LIFTED} OR attempts > 0) AND due_ms > ?2)"
+        ))?
         .query_row([latest, latest_retry], |row| row.get(0))?;
     if !found {
         return Ok(0);
@@ -42,12 +44,13 @@ pub(super) fn op_correct_future_dates(
              WHERE status IN ('pending', 'delivered', 'dead_letter') AND created_at_ms > ?1
                AND ttl_secs > 0",
         )?;
-        let mut earlier = tx.prepare_cached(
-            "INSERT INTO driver_releases (driver, target, due_ms) VALUES (?1, ?2, ?3)
+        // Whatever says when its ban ends, such as an item of a shared list, says the wrong time.
+        let mut earlier = tx.prepare_cached(&format!(
+            "INSERT INTO driver_releases (driver, target, due_ms, unban) VALUES (?1, ?2, ?3, {WRONG_END})
              ON CONFLICT(driver, target) DO UPDATE SET
-                due_ms = excluded.due_ms, attempts = 0, last_error = NULL
-             WHERE unban = 0 AND due_ms > excluded.due_ms",
-        )?;
+                due_ms = MIN(due_ms, excluded.due_ms), unban = {WRONG_END}, attempts = 0, last_error = NULL
+             WHERE unban <> {LIFTED}"
+        ))?;
         let mut rows = bans.query([latest])?;
         while let Some(row) = rows.next()? {
             // A row nobody can read has made no entry.
@@ -69,14 +72,14 @@ pub(super) fn op_correct_future_dates(
              WHERE status IN ('pending', 'delivered', 'dead_letter') AND created_at_ms > ?1",
         )?
         .execute([latest, now])?;
-    tx.prepare_cached(
+    tx.prepare_cached(&format!(
         "UPDATE enforcement_outbox SET next_attempt_ms = ?2
-         WHERE status = 'pending' AND next_attempt_ms > ?1",
-    )?
+         WHERE status = 'pending' AND next_attempt_ms > ?1 AND NOT {IS_RENEWAL}"
+    ))?
     .execute([latest_retry, now])?;
-    tx.prepare_cached(
-        "UPDATE driver_releases SET due_ms = ?2 WHERE (unban = 1 OR attempts > 0) AND due_ms > ?1",
-    )?
+    tx.prepare_cached(&format!(
+        "UPDATE driver_releases SET due_ms = ?2 WHERE (unban = {LIFTED} OR attempts > 0) AND due_ms > ?1"
+    ))?
     .execute([latest_retry, now])?;
     tx.commit()?;
     Ok(bans)

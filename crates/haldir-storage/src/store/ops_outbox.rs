@@ -10,6 +10,10 @@ pub(super) const OUTBOX_COLUMNS: &str = "id, trip_id, idempotency_key, action_js
     CASE WHEN tried_for_ms = created_at_ms THEN accepted_by END,
     attempts > 0 OR tried_for_ms IS created_at_ms";
 
+/// The renewal of a ban that is still told as it was, see `ops_renew.rs`: due when that one ends.
+pub(super) const IS_RENEWAL: &str = "(status = 'pending' AND attempts = 0 AND tried_for_ms IS NOT created_at_ms
+    AND next_attempt_ms > created_at_ms AND next_attempt_ms < created_at_ms + ttl_secs * 1000)";
+
 /// Commands that were never tried go first: a driver that is down must not keep them waiting
 /// behind its retries, and a requeued dead letter is a retry too. When both are due, one place in
 /// the batch stays with the retries, so a flood of new commands does not hold those up for ever

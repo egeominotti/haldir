@@ -3,6 +3,7 @@ use rusqlite::{Connection, params};
 
 use super::codec::u64_to_i64;
 use super::ops_outbox::decode_active;
+use super::ops_renew::leave_out_renewed;
 use super::{DeadLetterRow, StorageError};
 
 /// Also returns how many rows were left out because they cannot be read. Such a row is damaged, or
@@ -38,6 +39,7 @@ pub(super) fn op_list_active_enforcements(
         }
     }
     out.reverse();
+    leave_out_renewed(&mut out);
     Ok((out, unreadable))
 }
 

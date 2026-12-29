@@ -7,7 +7,8 @@ use super::codec::{
 };
 use super::msg::QueuedTrip;
 use super::ops_offenses::op_save_offense;
-use super::ops_unban::is_overtaken_by_unban;
+use super::ops_renew::{Command, op_save_command};
+use super::ops_unban::{banned_target, is_overtaken_by_unban};
 
 /// Upper bound on the trips sharing one transaction, so other writers get their turn.
 pub(super) const MAX_TRIP_BATCH: usize = 256;
@@ -62,7 +63,8 @@ fn record_one(batch: &mut Transaction<'_>, item: &QueuedTrip) -> Result<(), Stor
         if is_overtaken_by_unban(batch, &cmd.action, created_at_ms)? {
             continue;
         }
-        prepared_cmds.push((cmd.idempotency_key, action_json, created_at_ms, ttl_secs));
+        let bans = banned_target(&cmd.action).is_some();
+        prepared_cmds.push(Command { key: cmd.idempotency_key, action_json, created_at_ms, ttl_secs, bans });
     }
 
     let overtaken = prepared_cmds.len() < cmds.len();
@@ -98,34 +100,8 @@ fn record_one(batch: &mut Transaction<'_>, item: &QueuedTrip) -> Result<(), Stor
     }
     let trip_id = tx.last_insert_rowid();
 
-    {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO enforcement_outbox (
-                trip_id, idempotency_key, action_json, status, attempts,
-                next_attempt_ms, last_error, created_at_ms, ttl_secs
-             ) VALUES (?1, ?2, ?3, 'pending', 0, ?4, NULL, ?4, ?5)
-             ON CONFLICT(idempotency_key) DO UPDATE SET
-                trip_id = excluded.trip_id,
-                action_json = excluded.action_json,
-                status = 'pending',
-                attempts = 0,
-                next_attempt_ms = excluded.next_attempt_ms,
-                last_error = NULL,
-                created_at_ms = excluded.created_at_ms,
-                ttl_secs = excluded.ttl_secs
-             WHERE enforcement_outbox.ttl_secs > 0
-               AND (enforcement_outbox.created_at_ms + enforcement_outbox.ttl_secs * 1000)
-                   <= excluded.created_at_ms",
-        )?;
-        for (idempotency_key, action_json, created_at_ms, ttl_secs) in prepared_cmds {
-            stmt.execute(params![
-                trip_id,
-                &idempotency_key[..],
-                action_json,
-                created_at_ms,
-                ttl_secs,
-            ])?;
-        }
+    for cmd in &prepared_cmds {
+        op_save_command(&tx, trip_id, cmd)?;
     }
 
     {

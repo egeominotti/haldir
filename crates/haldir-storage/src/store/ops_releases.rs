@@ -11,6 +11,13 @@ use super::{DriverRelease, ENTRY_DRIVERS, OutboxRow, ReleaseResult, StorageError
 
 const TABLE: &str = "driver_releases";
 
+/// Values of the column `unban`; 0 is a ban whose time is over. The last one came with version 0.3.15
+/// and needs no new schema: older versions take it for an unban, which removes the entry as well.
+pub(super) const LIFTED: i64 = 1;
+/// The ban is over, and what the entry itself says about its end does not count. Also after an unban
+/// that did not reach the driver before the target was banned again.
+pub(super) const WRONG_END: i64 = 2;
+
 /// Saves a release for each driver that may have an entry for `target`. Replacing the row gives it a
 /// new id: what comes of a release that has already begun does not count for this one.
 pub(super) fn ask_every_driver(conn: &Connection, target: &str, now: i64) -> Result<(), StorageError> {
@@ -41,11 +48,11 @@ pub(super) fn op_confirm_command(
         .is_some();
     if let (true, Some((driver, target, due_ms))) = (saved, release) {
         let due = i64::try_from(due_ms).unwrap_or(i64::MAX);
-        tx.prepare_cached(
+        tx.prepare_cached(&format!(
             "INSERT INTO driver_releases (driver, target, due_ms) VALUES (?1, ?2, ?3)
-             ON CONFLICT(driver, target) DO UPDATE SET
-                due_ms = MAX(due_ms, excluded.due_ms), unban = 0, attempts = 0, last_error = NULL",
-        )?
+             ON CONFLICT(driver, target) DO UPDATE SET due_ms = MAX(due_ms, excluded.due_ms),
+                unban = CASE unban WHEN 0 THEN 0 ELSE {WRONG_END} END, attempts = 0, last_error = NULL"
+        ))?
         .execute(params![driver, canonicalize_cidr(target).to_string(), due])?;
     }
     tx.commit()?;
@@ -111,10 +118,11 @@ pub(super) fn op_settle_releases(
             }
             ReleaseResult::BannedUntil(ends_ms) => {
                 let ends = i64::try_from(*ends_ms).unwrap_or(i64::MAX);
-                tx.prepare_cached(
-                    "UPDATE driver_releases SET due_ms = ?2, unban = 0, attempts = 0, last_error = NULL
-                     WHERE id = ?1",
-                )?
+                tx.prepare_cached(&format!(
+                    "UPDATE driver_releases SET due_ms = ?2, attempts = 0, last_error = NULL,
+                        unban = CASE unban WHEN 0 THEN 0 ELSE {WRONG_END} END
+                     WHERE id = ?1"
+                ))?
                 .execute(params![id, ends])?;
             }
             ReleaseResult::Failed { retry_at_ms, reason } => {
@@ -164,7 +172,7 @@ pub(super) fn op_prune_releases(conn: &Connection, cutoff: i64) -> Result<(), St
 fn decode_release(row: &Row<'_>) -> Result<DriverRelease, StorageError> {
     let corrupt = |column, reason| StorageError::CorruptData { table: TABLE, column, reason };
     let target: String = row.get(2)?;
-    let attempts: i64 = row.get(5)?;
+    let (kind, attempts): (i64, i64) = (row.get(4)?, row.get(5)?);
     Ok(DriverRelease {
         id: row.get(0)?,
         driver: row.get(1)?,
@@ -172,7 +180,8 @@ fn decode_release(row: &Row<'_>) -> Result<DriverRelease, StorageError> {
             target.parse().map_err(|err| corrupt("target", format!("invalid network '{target}': {err}")))?,
         ),
         due_ms: i64_to_u64(TABLE, "due_ms", row.get(3)?)?,
-        unban: row.get(4)?,
+        unban: kind == LIFTED,
+        wrong_end: kind == WRONG_END,
         attempts: u32::try_from(attempts)
             .map_err(|_| corrupt("attempts", format!("out-of-range attempts '{attempts}'")))?,
         last_error: row.get(6)?,

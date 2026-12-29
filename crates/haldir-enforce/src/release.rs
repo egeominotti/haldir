@@ -177,7 +177,7 @@ impl OutboxWorker {
         }
         let name = driver.enforcer.name();
         let releases: Vec<Release> =
-            over.iter().map(|r| Release { target: r.target, unban: r.unban }).collect();
+            over.iter().map(|r| Release { target: r.target, unban: r.unban || r.wrong_end }).collect();
         let timeout = self.enforcer_timeout.saturating_mul(RELEASE_TIMEOUT_FACTOR);
         let released = match tokio::time::timeout(timeout, keeper.release(&releases)).await {
             Ok(released) => released.map_err(|err| err.to_string()),
