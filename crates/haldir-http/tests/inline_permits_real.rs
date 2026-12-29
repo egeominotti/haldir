@@ -9,7 +9,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{StatusCode, Version};
 use futures_util::StreamExt;
-use haldir_core::{CanaryEngine, DeploymentMode, HaldirConfig, KeyRing};
+use haldir_core::{ActorKey, CanaryEngine, DeploymentMode, EnforcementAction, EnforcementCommand, HaldirConfig, KeyRing};
 use haldir_enforce::BanTable;
 use haldir_http::{HaldirHttpServer, HttpDeps, HttpServerConfig};
 use hyper::client::conn::http2;
@@ -84,6 +84,7 @@ struct Proxy {
     addr: SocketAddr,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     upstream: SocketAddr,
+    bans: Arc<BanTable>,
     _stop: watch::Sender<bool>,
 }
 
@@ -111,8 +112,9 @@ async fn spawn_proxy_with(permits: usize, adjust: impl FnOnce(&mut HttpServerCon
     policy.http.inline_proxy_permits = permits;
     let mut cfg = HttpServerConfig::new(policy);
     adjust(&mut cfg);
+    let bans = Arc::new(BanTable::new(cfg.policy.allowlist_cidrs.clone()));
     let deps = HttpDeps {
-        ban_table: Arc::new(BanTable::new(cfg.policy.allowlist_cidrs.clone())),
+        ban_table: Arc::clone(&bans),
         canary_engine: Arc::new(CanaryEngine::new(KeyRing::new(1, [0x7A; 32], Vec::new()), Vec::new())),
         store: None,
         llm: None,
@@ -124,7 +126,7 @@ async fn spawn_proxy_with(permits: usize, adjust: impl FnOnce(&mut HttpServerCon
     let addr = server.local_addr();
     let (stop, stopped) = watch::channel(false);
     tokio::spawn(async move { let _ = server.serve(stopped).await; });
-    Proxy { addr, upstream, _stop: stop }
+    Proxy { addr, upstream, bans, _stop: stop }
 }
 
 /// Sends one HTTP/1.1 request and reads no further than the end of the response head.
@@ -293,6 +295,51 @@ async fn websocket_tunnels_count_towards_the_same_share() {
         assert_eq!(open(&proxy, "198.51.100.1", path).await.1, 503, "{path} went beyond the share");
     }
     assert_eq!(open(&proxy, VISITOR, "/ws/quiet").await.1, 101);
+}
+
+fn ban(proxy: &Proxy, client: &str, tarpit: bool) {
+    let (ip, now) = (client.parse().expect("address"), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_millis() as u64);
+    let action = if tarpit { EnforcementAction::TarpitIp { actor: ActorKey::Ip(ip), ttl_secs: 600 } } else { EnforcementAction::DropIp { ip, ttl_secs: 600 } };
+    proxy.bans.apply(&EnforcementCommand::new(action, None, 1, now, 600), now);
+}
+
+/// Whoever is banned while it waits for a permit got its tunnel nevertheless.
+#[tokio::test]
+async fn who_is_banned_while_it_waits_gets_no_tunnel() {
+    let proxy = spawn_proxy_with_one_permit().await;
+    for (tarpit, expected) in [(false, 403), (true, 200)] {
+        let visitor = async {
+            sleep(Duration::from_millis(200)).await;
+            open(&proxy, VISITOR, "/ws/quiet").await.1
+        };
+        let banned = async {
+            sleep(Duration::from_millis(400)).await;
+            ban(&proxy, VISITOR, tarpit);
+        };
+        // Has the permit for 700 ms.
+        let (_first, status, ()) = tokio::join!(open(&proxy, "198.51.100.1", "/slow"), visitor, banned);
+        assert_eq!(status, expected, "tarpit: {tarpit}");
+        proxy.bans.unban_ip(VISITOR.parse().expect("address"));
+    }
+}
+
+/// A tunnel can last an hour, and nothing in it asks whether its client was banned meanwhile.
+#[tokio::test]
+async fn a_tunnel_ends_soon_after_its_client_was_banned() {
+    let proxy = spawn_proxy(16, NEVER, |cfg| cfg.allowlist_cidrs = vec!["198.51.100.1/32".parse().expect("cidr")]).await;
+    let mut tunnels = Vec::new();
+    for client in ["198.51.100.1", "198.51.100.2", "198.51.100.3", VISITOR] {
+        let (tunnel, status) = open(&proxy, client, "/ws/quiet").await;
+        assert_eq!(status, 101);
+        tunnels.push(tunnel);
+    }
+    for (client, tarpit) in [("198.51.100.1", false), ("198.51.100.2", false), ("198.51.100.3", true)] { ban(&proxy, client, tarpit); }
+    // The app says nothing for 15 s.
+    let mut over = Vec::new();
+    for mut tunnel in tunnels { over.push(tokio::spawn(async move { matches!(timeout(Duration::from_secs(8), tunnel.read(&mut [0u8; 8])).await, Ok(Ok(0) | Err(_))) })); }
+    let mut ended = Vec::new();
+    for tunnel in over { ended.push(tunnel.await.expect("tunnel")); }
+    assert_eq!(ended, [false, true, true, false], "allowlisted, dropped, in the tarpit, not banned");
 }
 
 #[tokio::test]

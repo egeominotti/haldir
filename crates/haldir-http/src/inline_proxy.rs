@@ -15,7 +15,7 @@ use tracing::warn;
 
 use crate::audit_log::AuditRequest;
 use crate::context::{extract_all_credential_hashes, resolve_request_context};
-use crate::decisions::count_decision;
+use crate::decisions::{count_decision, permit_for};
 use crate::discovery_bait::finalize_inline_response;
 use crate::header_text::scan_for_canary;
 use crate::http_guards::{
@@ -91,7 +91,6 @@ async fn handle_inline_proxy(
             if state.policy().http.enable_websocket
                 && crate::ws_proxy::is_websocket_upgrade(req.method(), req.headers())
             {
-                count_decision("allow");
                 crate::sentinel_hook::maybe_emit_inline(&state, &ctx, req.method(), req.uri(), req.headers());
                 return crate::ws_proxy::handle_websocket_upgrade(&state, &ctx, req).await;
             }
@@ -161,27 +160,10 @@ async fn forward_upstream(
     ctx: &RequestContext,
     req: Request<Body>,
 ) -> Response {
-    let mut permit = match state.inline_permits.acquire(&state.policy(), ctx.client_ip, &req).await {
-        Ok(permit) => permit,
-        Err(busy) => return busy,
+    let (req, mut permit) = match permit_for(state, ctx, req).await {
+        Ok(permitted) => permitted,
+        Err(answer) => return answer,
     };
-    match state.ban_table.check_with_credentials_fn(
-        &ctx.actor_key,
-        || extract_all_credential_hashes(req.headers()),
-        now_unix_ms(),
-    ) {
-        BanVerdict::Drop => {
-            drop(permit);
-            count_decision("block");
-            return drop_close_response();
-        }
-        BanVerdict::Tarpit => {
-            drop(permit);
-            count_decision("tarpit");
-            return serve_tarpit_sink_from_inline(state, ctx, req, true).await;
-        }
-        BanVerdict::Allow => count_decision("allow"),
-    }
     let Some(base) = state.upstream_url.as_deref() else {
         return (StatusCode::BAD_GATEWAY, "upstream_url not configured").into_response();
     };
