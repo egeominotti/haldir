@@ -5,8 +5,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::http::StatusCode;
-use axum::http::header::CONTENT_TYPE;
+use axum::http::header::{CONTENT_SECURITY_POLICY, CONTENT_TYPE};
 use axum::routing::get;
+use futures_util::StreamExt as _;
 use haldir_core::{
     ActorKey, CanaryEngine, DeploymentMode, EnforcementAction, EnforcementCommand, HaldirConfig,
     KeyRing, MazeTemplate, PassiveOnlySanitizer, derive_stealth_bait_prefix, stealth_anchor_label,
@@ -677,4 +678,76 @@ async fn test_inline_discovery_bait_is_the_same_with_response_dlp() {
     assert_eq!(leak.status(), StatusCode::BAD_GATEWAY);
     let _ = stop.send(true);
     let _ = up_stop.send(true);
+}
+
+/// An app that answers its own scripts with `text/html`, as PHP does unless it is told otherwise.
+async fn app_with_fragments(csp: &'static str) -> (SocketAddr, watch::Sender<bool>) {
+    let html = move |body: &'static str| move || async move { ([(CONTENT_TYPE, "text/html; charset=UTF-8"), (CONTENT_SECURITY_POLICY, csp)], body) };
+    let app = Router::new()
+        .route("/json", get(html(FRAGMENTS[0])).post(html(FRAGMENTS[0])))
+        .route("/admin-ajax", get(html(FRAGMENTS[1])))
+        .route("/fragment", get(html(FRAGMENTS[2])))
+        .route("/nothing", get(html("")))
+        .route("/page", get(html(DOCUMENTS[0])).post(html(DOCUMENTS[0])))
+        .route("/old-page", get(html(DOCUMENTS[1])))
+        .route("/bom-page", get(html(DOCUMENTS[2])))
+        .route("/slow-page", get(|| async {
+            let parts = futures_util::stream::iter(["\n", " <!DOC", "TYPE html><html>", "<body>slow</body></html>"]).then(|part| async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok::<_, std::io::Error>(axum::body::Bytes::from(part))
+            });
+            ([(CONTENT_TYPE, "text/html")], axum::body::Body::from_stream(parts))
+        }));
+    spawn_upstream(app).await
+}
+
+const FRAGMENTS: [&str; 3] = ["{\"ok\":1}", "0", "<li>one more row</li>"];
+const DOCUMENTS: [&str; 3] =
+    ["<!DOCTYPE html><html><body>shop</body></html>", "\r\n\t <HTML lang=it><body>shop</body></HTML>", "\u{feff}<!doctype html><html></html>"];
+
+async fn haldir_with_bait(app: SocketAddr) -> (SocketAddr, watch::Sender<bool>) {
+    let mut policy = test_policy(DeploymentMode::Inline, Vec::new());
+    policy.http.upstream_url = Some(format!("http://{app}"));
+    policy.http.inject_web_canaries = true;
+    let (deps, _) = test_deps(Vec::new());
+    spawn_haldir(HttpServerConfig::new(policy), deps).await
+}
+
+#[tokio::test]
+async fn test_inline_html_bait_goes_into_documents_only() {
+    let (app, app_stop) = app_with_fragments("default-src 'self'").await;
+    let (addr, stop) = haldir_with_bait(app).await;
+    let client = reqwest::Client::new();
+    let fetch = async |method: &str, path: &str, headers: &[(&str, &str)]| {
+        let mut req = client.request(method.parse().expect("method"), format!("http://{addr}{path}"));
+        for (name, value) in headers { req = req.header(*name, *value); }
+        let answer = req.send().await.expect(path);
+        assert_eq!(answer.status(), StatusCode::OK);
+        let length = answer.content_length();
+        (length, answer.text().await.expect(path))
+    };
+    for (method, path, body) in [
+        ("GET", "/json", FRAGMENTS[0]), ("POST", "/json", FRAGMENTS[0]), ("GET", "/admin-ajax", FRAGMENTS[1]),
+        ("GET", "/fragment", FRAGMENTS[2]), ("GET", "/nothing", ""), ("POST", "/page", DOCUMENTS[0]),
+    ] {
+        assert_eq!(fetch(method, path, &[]).await, (Some(body.len() as u64), body.to_owned()), "{method} {path}");
+    }
+    // A script that loads a whole page to cut a piece out of it.
+    for headers in [[("X-Requested-With", "XMLHttpRequest")], [("Sec-Fetch-Dest", "empty")]] {
+        assert_eq!(fetch("GET", "/page", &headers).await.1, DOCUMENTS[0], "{headers:?}");
+    }
+    // Pages have their bait as before, also for those who do not say what they want it for.
+    for (path, page, headers) in [
+        ("/page", DOCUMENTS[0], &[][..]), ("/old-page", DOCUMENTS[1], &[]),
+        ("/page", DOCUMENTS[0], &[("Sec-Fetch-Dest", "document")]), ("/page", DOCUMENTS[0], &[("Sec-Fetch-Dest", "iframe")]),
+        ("/slow-page", "\n <!DOCTYPE html><html><body>slow</body></html>", &[]),
+    ] {
+        let (_, got) = fetch("GET", path, headers).await;
+        assert!(got.starts_with(page), "{path} was changed: {got}");
+        assert!(got[page.len()..].contains("rel=\"nofollow\"") && got[page.len()..].contains("ld+json"), "{path} has no bait: {got}");
+    }
+    let (_, got) = fetch("GET", "/bom-page", &[]).await;
+    assert!(got.contains("rel=\"nofollow\""), "a page with a byte order mark has no bait: {got}");
+    let _ = stop.send(true);
+    let _ = app_stop.send(true);
 }

@@ -231,6 +231,7 @@ async fn forward_upstream(
         preserve_host,
     };
     let inbound_sink_headers = crate::tarpit_sink::capture_inbound_sink_headers(state, ctx, &parts.headers);
+    let wants_page = crate::page_bait::may_want_page(&parts.method, &parts.headers);
     let sentinel_frame = crate::sentinel_hook::build_inline_frame(state, ctx, &parts.method, &parts.uri, &parts.headers);
     prepare_upstream_headers(
         &mut parts.headers,
@@ -288,6 +289,7 @@ async fn forward_upstream(
         &parts.method,
         parts.uri.path(),
         &inbound_sink_headers,
+        wants_page,
         upstream_resp,
         out_headers,
         permit,

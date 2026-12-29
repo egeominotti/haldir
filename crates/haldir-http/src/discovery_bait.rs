@@ -5,12 +5,11 @@ use axum::body::Bytes;
 use axum::http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use futures_util::StreamExt;
 use haldir_core::{ActorKey, PassiveOnlySanitizer, stealth_anchor_label};
 
-use crate::bound_body::permit_bound_body;
 use crate::inline_permit::InlinePermit;
 use crate::internal_api_bait::{is_internal_api_decoy_path, render_internal_api_decoy_with};
+use crate::page_bait::{HtmlAnswer, finish_html};
 use crate::persist::now_unix_ms;
 use crate::recon_bait::{
     is_graphql_introspection_path, is_recon_bait_path, render_recon_bait_response_with,
@@ -19,8 +18,8 @@ use crate::response_dlp::inspect_inline_response;
 use crate::state::{HttpConfigSnapshot, HttpState, RequestContext};
 use crate::stealth_bait::{
     BufferOutcome, MAX_INLINE_JSON_CANARY_BYTES, PolymorphicCoreBait,
-    attach_stealth_headers, buffer_bounded_stream, build_response, handle_inline_json_canary,
-    inject_html_canary, mint_discovery_bait_with, mint_polymorphic_bait, mint_polymorphic_core,
+    attach_stealth_headers, buffer_bounded_stream, handle_inline_json_canary,
+    mint_discovery_bait_with, mint_polymorphic_bait, mint_polymorphic_core,
     mint_stealth_headers_with_prefix, stream_upstream,
 };
 
@@ -150,6 +149,7 @@ enum InlinePlan {
     Done(Response),
     Robots(Box<(reqwest::Response, HeaderMap, InlinePermit)>),
     JsonBody(Box<JsonBodyPlan>),
+    Html(Box<HtmlAnswer>),
 }
 
 /// Applies non-destructive discovery bait, optional Response DLP guard, and polymorphic HTML/JSON
@@ -157,8 +157,8 @@ enum InlinePlan {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finalize_inline_response(
     state: &HttpState, ctx: &RequestContext, method: &Method, path: &str,
-    inbound_headers: &HeaderMap, upstream: reqwest::Response, out_headers: HeaderMap,
-    permit: InlinePermit,
+    inbound_headers: &HeaderMap, wants_page: bool, upstream: reqwest::Response,
+    out_headers: HeaderMap, permit: InlinePermit,
 ) -> Response {
     let client_ip = ctx.client_ip;
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -178,11 +178,12 @@ pub(crate) async fn finalize_inline_response(
         let json_body_enabled = snap.policy.http.inject_json_canaries && !allowlisted;
         finalize_inline_sync(
             state, client_ip, &snap, bait_enabled, json_body_enabled,
-            status, method, path, upstream, out_headers, permit,
+            status, method, path, wants_page, upstream, out_headers, permit,
         )
     };
     match plan {
         InlinePlan::Done(resp) => resp,
+        InlinePlan::Html(answer) => finish_html(status, *answer).await,
         InlinePlan::Robots(plan) => {
             let (upstream, out_headers, permit) = *plan;
             handle_inline_robots(state, status, upstream, out_headers, permit).await
@@ -199,7 +200,7 @@ pub(crate) async fn finalize_inline_response(
 #[allow(clippy::too_many_arguments)]
 fn finalize_inline_sync(
     state: &HttpState, client_ip: IpAddr, snap: &HttpConfigSnapshot, bait_enabled: bool,
-    json_body_enabled: bool, status: StatusCode, method: &Method, path: &str,
+    json_body_enabled: bool, status: StatusCode, method: &Method, path: &str, wants_page: bool,
     upstream: reqwest::Response, mut out_headers: HeaderMap, permit: InlinePermit,
 ) -> InlinePlan {
     let node_secret = &state.node_secret;
@@ -243,12 +244,9 @@ fn finalize_inline_sync(
     let is_json = !is_html && is_json_content_type(&out_headers);
     let uncompressed = !out_headers.contains_key(CONTENT_ENCODING);
     if is_html && bait_enabled {
-        if uncompressed {
+        if uncompressed && wants_page {
             let bait = mint_polymorphic_bait(node_secret, &snap.canary_engine, &snap.policy.http, path, now_unix_ms());
-            let suffix = inject_html_canary(&bait, &mut out_headers);
-            let combined = upstream.bytes_stream().map(|r| r.map_err(std::io::Error::other))
-                .chain(futures_util::stream::once(async move { Ok(suffix) }));
-            let body = permit_bound_body(combined, &out_headers, permit); return InlinePlan::Done(build_response(status, out_headers, body));
+            return InlinePlan::Html(Box::new(HtmlAnswer { upstream, out_headers, bait, permit }));
         }
         let hdr = mint_stealth_headers_with_prefix(node_secret, &snap.canary_engine, &snap.cached_web_bait.bait_prefix, path, now_unix_ms());
         attach_stealth_headers(&mut out_headers, hdr.link_header_value.as_ref(), hdr.request_id_header_value.as_ref());

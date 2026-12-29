@@ -847,7 +847,7 @@ spec:
 
 ## Universal 13-Stack Bait Injection
 
-In `inline` mode with `http.inject_web_canaries = true`, Haldir negotiates `Accept-Encoding: identity` on local HTML `GET` upstream requests, appends RFC 8288 `Link` + `X-Request-Id`, and injects polymorphic neutral HTML comments, off-screen anchors, and non-URL JSON-LD bait automatically (and optionally `_trace` into JSON object bodies when `http.inject_json_canaries = true`). In `forward_auth` mode, `/_haldir/check` emits `Link: <<stealth_path>>; rel="describedby"` and `X-Request-Id`, and you can emit signed zero-fingerprint HTML/header bait for any backend or proxy (respecting `http.bait_path_prefix`):
+In `inline` mode with `http.inject_web_canaries = true`, Haldir negotiates `Accept-Encoding: identity` on local HTML `GET` upstream requests, appends RFC 8288 `Link` + `X-Request-Id`, and injects polymorphic neutral HTML comments, off-screen anchors, and non-URL JSON-LD bait into whole pages automatically (and optionally `_trace` into JSON object bodies when `http.inject_json_canaries = true`). In `forward_auth` mode, `/_haldir/check` emits `Link: <<stealth_path>>; rel="describedby"` and `X-Request-Id`, and you can emit signed zero-fingerprint HTML/header bait for any backend or proxy (respecting `http.bait_path_prefix`):
 
 ```bash title="Emit passive bait for 13 stacks"
 # Formats: html|nginx|caddy|wordpress|laravel|express|nextjs|fastapi|django|go|spring|aspnet|rails

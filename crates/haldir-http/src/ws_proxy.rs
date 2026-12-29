@@ -11,6 +11,7 @@ use hyper_util::rt::TokioIo;
 use tracing::{debug, warn};
 
 use crate::discovery_bait::finalize_inline_response;
+use crate::page_bait::may_want_page;
 use crate::effort::{in_turn, who_pays};
 use crate::http_guards::{strip_hop_by_hop_headers, validate_upstream_base_path};
 use crate::proxy_headers::{ReceivedOverTls, VisitedSite, prepare_upstream_headers, visited_host};
@@ -142,7 +143,7 @@ pub(crate) async fn handle_websocket_upgrade(
         strip_hop_by_hop_headers(&mut headers);
         let upstream = reqwest::Response::from(up_resp.map(reqwest::Body::wrap));
         return finalize_inline_response(
-            state, ctx, &Method::GET, &raw_path, &sink_headers, upstream, headers, permit,
+            state, ctx, &Method::GET, &raw_path, &sink_headers, may_want_page(&Method::GET, req.headers()), upstream, headers, permit,
         )
         .await;
     }
