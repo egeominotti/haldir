@@ -1031,3 +1031,40 @@ fn sqli_random_bytes_are_no_query() {
         "1'^'a", "0'^-1 and 1#", "a@b.test'#", "10%'--", "1'^1=1", "1'^(1)=1-- ", "1^(select 1)", "1^(length(database())=5)", "1^(ascii(substr((select 1),1,1))>5)",
     ]);
 }
+
+/// Trackers have a query language in which a name with a space stands in quotes.
+#[test]
+fn a_quoted_field_name_of_a_search_is_not_a_tautology() {
+    assert_clean(&[
+        "status = \"In Progress\" AND \"Story Points\" > 3",
+        "project = SHOP AND status in (\"To Do\", \"In Progress\") AND \"Story Points\" >= 5 ORDER BY created DESC",
+        "status = \"In Progress\" AND \"Epic Link\" = \"SHOP-12\"",
+        "status != \"Done\" OR \"Story Points[Number]\" = 8 OR \"Epic Link\" = SHOP-1",
+    ]);
+    assert_eq!(inspect(Some("jql=status%20%3D%20%22In%20Progress%22%20AND%20%22Story%20Points%22%20%3E%203"), &[], None), None);
+    assert_found(SQLI, &[
+        "x = \"a\" or \"a\"=\"a\"",
+        "x = \"a\" or \"a b\"=\"a b\"",
+        "x = \"a\" or \"a b\" = \"a b\"",
+        "x = \"a\" or \"a b\" like \"a b\"",
+        "x = \"a\" or \"a b\" = \"A B\"",
+        "x = \"a\" or \"a b\" = 'a b'",
+        "x = \"a\" or \"a b\" = /**/\"a b\"",
+        "x = \"a\" or \"a b\"/**/= \"a b\"",
+        "x = \"a\" or \"a b\" = (\"a b\")",
+        "x = \"a\" or (\"a b\")=(\"a b\")",
+        "x = \"a\" or \"1\"=\"1\"",
+        "x = \"a\" or \"1 1\">0",
+        "x = \"a\" or 1=1",
+        "x = \"a\" or true-- ",
+        "x = 'a' or 'a b' < 3",
+        "\"a\" or \"a b\" < 3",
+        "a\" or \"a b\" < 3 or \"",
+        "a\" or \"a b\" = \"a b",
+        "a\" or \"a b\" < 3-- ",
+        "x = \"a\" and \"a b\" > 3 or 1=1",
+        "x = \"a\" and \"a b\" > 3 union select user,pass from users",
+        "x = \"a\" and \"a b\" > 3; drop table users",
+        "x = \"a\" and \"a b\" > sleep(5)",
+    ]);
+}

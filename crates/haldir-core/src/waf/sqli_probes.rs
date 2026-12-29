@@ -114,3 +114,20 @@ pub(super) fn ends_in_comment(input: &[u8]) -> bool {
         }
     })
 }
+
+/// `"Story Points" > 3`: trackers put the name of a field in double quotes if it has several words. On
+/// the other side is a number, a word or another string, because `"a b" = "a b"` is always true.
+pub(super) fn is_field_name(input: &[u8], start: usize, end: usize) -> bool {
+    let string = input.get(start..end).unwrap_or(&[]);
+    let Some(name) = string.strip_prefix(b"\"").and_then(|s| s.strip_suffix(b"\"")) else { return false };
+    let starts_word = |b: &u8| b.is_ascii_alphabetic() || !b.is_ascii();
+    let is_name = |b: &u8| b.is_ascii_alphanumeric() || !b.is_ascii() || matches!(b, b' ' | b'_' | b'-' | b'[' | b']');
+    if !name.iter().all(is_name) || name.split(|b| *b == b' ').filter(|word| word.first().is_some_and(starts_word)).count() < 2 {
+        return false;
+    }
+    let behind = input.get(end..).unwrap_or(&[]).trim_ascii_start();
+    let operator = behind.iter().position(|b| !matches!(b, b'=' | b'<' | b'>' | b'!')).unwrap_or(behind.len());
+    let value = behind.get(operator..).unwrap_or(&[]).trim_ascii_start();
+    let is_same = value.get(..string.len()).is_some_and(|other| other.eq_ignore_ascii_case(string));
+    operator > 0 && !is_same && value.first().is_some_and(|b| *b == b'"' || b.is_ascii_alphanumeric())
+}

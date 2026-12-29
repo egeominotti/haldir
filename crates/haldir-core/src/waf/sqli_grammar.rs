@@ -232,7 +232,11 @@ fn tautology_after(r: &TokenRing, start: usize, quote_broken: bool) -> bool {
     if quote_broken && is_xor && !strict && is_atom(r, lhs) {
         return true;
     }
-    if is_atom(r, lhs) {
+    // `status = "In Progress" AND "Story Points" > 3`: a comparison went before, and no quote is broken.
+    let in_search = !quote_broken && !opened && r.tag(lhs) == TokTag::FieldName
+        && r.tok(start) == Some(SqlTok::String)
+        && matches!(r.prev(start), Some(SqlTok::CompOp | SqlTok::Comma | SqlTok::LParen));
+    if is_atom(r, lhs) && !in_search {
         let mut op = lhs + 1;
         // `or 2+872-872-1=0+0+0+1`
         while r.tok(op) == Some(SqlTok::RParen) || (r.tok(lhs) == Some(SqlTok::Number) && r.tok(op) == Some(SqlTok::Number)) {

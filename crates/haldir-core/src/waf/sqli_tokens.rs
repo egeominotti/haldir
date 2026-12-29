@@ -15,6 +15,8 @@ pub(super) enum TokTag {
     TableObj, From, Set, BoolLit, Not, HighRiskFunc, SleepFunc, BenchFunc, GluedParen, Terminator, Year,
     /// A number that equals the one on the other side of the comparison.
     SameNumber,
+    /// A string that reads as the name of a field in a search: `"Story Points" > 3`.
+    FieldName,
     Order, By, Case, When, AskingFunc,
 }
 

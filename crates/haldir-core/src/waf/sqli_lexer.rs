@@ -1,5 +1,5 @@
 use super::sqli_grammar::{match_sqli_tokens, number_tag};
-use super::sqli_probes::{caret_joins_a_value, ends_in_comment, is_asking_call};
+use super::sqli_probes::{caret_joins_a_value, ends_in_comment, is_asking_call, is_field_name};
 use super::sqli_tokens::{SqlTok, TokTag, TokenRing};
 use super::xss_shell_lexer::eq_ci;
 
@@ -82,7 +82,10 @@ fn comment_tag(input: &[u8], start: usize, end: usize) -> TokTag {
 fn lex_one(input: &[u8], i: usize) -> (Option<SqlTok>, TokTag, usize) {
     let Some(&b) = input.get(i) else { return (None, TokTag::None, i) };
     match b {
-        b'\'' | b'"' => (Some(SqlTok::String), TokTag::None, consume_quoted_body(input, i + 1, b)),
+        b'\'' | b'"' => {
+            let j = consume_quoted_body(input, i + 1, b);
+            (Some(SqlTok::String), if is_field_name(input, i, j) { TokTag::FieldName } else { TokTag::None }, j)
+        }
         b'`' => {
             let mut j = i + 1;
             while let Some(&c) = input.get(j) { j += 1; if c == b'`' { break; } }
