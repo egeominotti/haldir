@@ -35,8 +35,8 @@ fn alone_with(test: &str, script: &str) -> Option<PathBuf> {
     None
 }
 
-/// Keeps the arguments and the input of the last call, and counts the calls.
-const KEEP: &str = r#"echo x >> "$dir/calls"; echo "$@" > "$dir/args"; cat > "$dir/input""#;
+/// Keeps the arguments and the input of the last call, and the arguments of all calls.
+const KEEP: &str = r#"echo "$@" >> "$dir/calls"; echo "$@" > "$dir/args"; cat > "$dir/input""#;
 
 fn read(dir: &std::path::Path, name: &str) -> String {
     fs::read_to_string(dir.join(name)).unwrap_or_default()
@@ -137,11 +137,14 @@ async fn pfctl_removes_all_targets_from_the_table_of_haldir_with_one_command() {
     let ip = "::ffff:203.0.113.7".parse().expect("ip");
     let ban = EnforcementCommand::new(EnforcementAction::DropIp { ip, ttl_secs: 60 }, None, 1, now_ms(), 60);
     pf.execute(&ban).await.expect("ban");
-    assert_eq!(read(&dir, "args"), "-t haldir_blocked -T add 203.0.113.7\n");
+    // pf lets connections go on that were open before the ban, whatever its rules say.
+    let calls = read(&dir, "calls");
+    let of_ban: Vec<&str> = calls.lines().skip(1).collect();
+    assert_eq!(of_ban, ["-t haldir_blocked -T add 203.0.113.7", "-k 203.0.113.7"]);
 
     let logs_only = FirewallCommandEnforcer::new(FirewallBackend::Pf, Vec::new(), true);
     release(&logs_only, &["192.0.2.0/24"]).await.expect("dry run");
-    assert_eq!(read(&dir, "calls").lines().count(), 2, "a dry run starts nothing");
+    assert_eq!(read(&dir, "calls"), calls, "a dry run starts nothing");
 }
 
 #[tokio::test]
@@ -155,6 +158,30 @@ async fn pf_without_a_table_blocks_nobody_and_other_errors_are_reported() {
     fs::write(dir.join("says"), "pfctl: /dev/pf: Permission denied\n").expect("says");
     let err = release(&pf, &["203.0.113.7/32"]).await.expect_err("still blocked");
     assert!(err.contains("Permission denied"), "{err}");
+}
+
+/// Without its rule in `pf.conf` pf takes the bans into the table and blocks nobody. The answers are
+/// those of FreeBSD 14.5.
+#[tokio::test]
+async fn pf_that_does_not_block_the_table_is_noticed() {
+    let script = r#"if [ "$2" = info ]; then cat "$dir/info"; else cat "$dir/rules"; fi"#;
+    let Some(dir) = alone_with("pf_that_does_not_block_the_table_is_noticed", script) else { return };
+    let pf = driver(FirewallBackend::Pf);
+    let says = |info: &str, rules: &str| {
+        fs::write(dir.join("info"), format!("Status: {info} for 0 days 00:01:20           Debug: Urgent\n")).expect("info");
+        fs::write(dir.join("rules"), rules).expect("rules");
+    };
+    let pass = "pass all flags S/SA keep state\n";
+    says("Enabled", &format!("block drop in quick from <haldir_blocked> to any\n{pass}"));
+    pf.check_prepared().await.expect("in place");
+    says("Enabled", pass);
+    let err = pf.check_prepared().await.expect_err("no rule").to_string();
+    assert!(err.contains("no rule"), "{err}");
+    says("Enabled", &format!("pass in quick from <haldir_blocked> to any\nblock drop in from ! <haldir_blocked> to any\n{pass}"));
+    pf.check_prepared().await.expect_err("neither rule blocks the table");
+    says("Disabled", "block drop in quick from <haldir_blocked> to any\n");
+    let err = pf.check_prepared().await.expect_err("switched off").to_string();
+    assert!(err.contains("not enabled"), "{err}");
 }
 
 /// Only pf keeps an address until it is told to remove it, and the lists of both are in the kernel.

@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use haldir_core::{EnforcementCommand, FirewallBackend};
 use ipnet::IpNet;
 
-use super::{FirewallCommandEnforcer, NFT_ARGS, Target};
+use super::{FirewallCommandEnforcer, NFT_ARGS, PF_TABLE, Target};
 use crate::EnforceError;
 use crate::firewall_nft::{
     LIST_CHAIN, LIST_HANDLE, LIST_TABLE, listed_handle, listed_targets, render_all_prefixes, render_nft_bootstrap,
@@ -49,12 +49,26 @@ impl FirewallCommandEnforcer {
         Ok(listed_targets(&listing))
     }
 
-    /// Fails if `nft` cannot find what [`Self::prepare`] creates. Changes nothing.
+    /// Whether the kernel drops what is banned: the table of the `nftables` backend is there with its
+    /// chain, or pf is on and has a rule that blocks the table. Needs the same rights as a ban.
     pub async fn check_prepared(&self) -> Result<(), EnforceError> {
-        if self.backend != FirewallBackend::Nftables {
-            return Ok(());
+        match self.backend {
+            FirewallBackend::None => Ok(()),
+            FirewallBackend::Nftables => self.run("nft", &LIST_CHAIN.map(str::to_owned), None).await,
+            FirewallBackend::Pf => {
+                let failed = |reason: &str| EnforceError::FirewallCommand { program: "pfctl", reason: reason.to_owned() };
+                let info = self.output("pfctl", &["-s", "info"].map(str::to_owned), None).await?;
+                if !info.contains("Status: Enabled") {
+                    return Err(failed("pf is not enabled"));
+                }
+                let rules = self.output("pfctl", &["-s", "rules"].map(str::to_owned), None).await?;
+                let from = format!(" from <{PF_TABLE}> ");
+                if rules.lines().any(|rule| rule.starts_with("block ") && rule.contains(&from)) {
+                    return Ok(());
+                }
+                Err(failed("no rule blocks the table haldir_blocked"))
+            }
         }
-        self.run("nft", &LIST_CHAIN.map(str::to_owned), None).await
     }
 
     /// Makes the table again if it is gone, and returns whether it was. The same if another one is in

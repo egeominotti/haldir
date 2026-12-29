@@ -8,7 +8,7 @@ use haldir_enforce::{
     PeerTlsClientConfig, WebhookEnforcer, WebhookEnforcerConfig,
 };
 
-use crate::doctor_firewall::NFT_SETUP_HINT;
+use crate::doctor_firewall::{NFT_SETUP_HINT, PF_SETUP_HINT};
 use crate::error::CliError;
 use crate::secrets::{LoadedSecrets, read_env_or_file};
 
@@ -79,6 +79,11 @@ pub(crate) async fn build_enforcers(
                 "enforce.firewall_backend = \"nftables\": cannot set up the table `inet haldir`: {err}. {NFT_SETUP_HINT}"
             ))
         })?;
+        if cfg.enforce.firewall_backend == FirewallBackend::Pf && !cfg.enforce.firewall_dry_run
+            && let Err(err) = firewall.check_prepared().await
+        {
+            tracing::warn!(error = %err, "pf may not block banned addresses. {PF_SETUP_HINT}");
+        }
         enforcers.push(Arc::new(firewall));
         has_external = true;
     }

@@ -263,7 +263,10 @@ impl Enforcer for FirewallCommandEnforcer {
 
             match input {
                 Some(input) => self.run_nft(&cmd, input).await,
-                None => self.run(program, &args, None).await,
+                None => {
+                    self.run(program, &args, None).await?;
+                    self.end_open_connections(&args).await
+                }
             }
         })
     }

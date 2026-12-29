@@ -25,6 +25,13 @@ impl FirewallCommandEnforcer {
         args
     }
 
+    /// pf does not look at its rules for a connection that it knows, so one that was open before the ban
+    /// would go on. `added` are the arguments of the ban, with the target at the end.
+    pub(super) async fn end_open_connections(&self, added: &[String]) -> Result<(), EnforceError> {
+        let Some(target) = added.last() else { return Ok(()) };
+        self.run("pfctl", &["-k".to_owned(), target.clone()], None).await
+    }
+
     /// The transaction with which `nft` removes `releases`. An address is in the set of addresses, or
     /// as /32 or /128 in the set of prefixes, or in both.
     pub fn nft_release_input(releases: &[Release]) -> String {

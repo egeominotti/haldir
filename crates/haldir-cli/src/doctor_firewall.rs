@@ -14,6 +14,9 @@ const SYSTEMD_UNIT: &str = "/etc/systemd/system/haldir.service";
 /// What the `nftables` backend needs, for the startup error and `haldir doctor`.
 pub(crate) const NFT_SETUP_HINT: &str = "This backend needs the `nft` program and CAP_NET_ADMIN. For the systemd service run the installer again with --systemd: it adds haldir.service.d/40-nftables.conf for this backend only. If you made a table `inet haldir` yourself, remove it first with `nft delete table inet haldir`";
 
+/// The same for `pf`, whose rules Haldir does not write.
+pub(crate) const PF_SETUP_HINT: &str = "This backend needs root, pf switched on, and in pf.conf `table <haldir_blocked> persist` and `block drop in quick from <haldir_blocked>`. A rule inside an anchor is not seen here";
+
 pub(crate) async fn check_firewall(cfg: &HaldirConfig, checks: &mut Vec<DoctorCheck>) {
     let mut add = |status, detail| checks.push(DoctorCheck { name: "firewall", status, detail });
     let e = &cfg.enforce;
@@ -22,8 +25,10 @@ pub(crate) async fn check_firewall(cfg: &HaldirConfig, checks: &mut Vec<DoctorCh
         backend if e.firewall_dry_run => {
             add("ok", format!("{backend:?} dry run: commands are logged and nothing is blocked by the OS firewall"));
         }
-        // `pfctl` answers root only, and Haldir does not write to pf.conf.
-        FirewallBackend::Pf => add("ok", "pf: haldir must run as root, and pf.conf needs `table <haldir_blocked> persist` and `block drop in quick from <haldir_blocked>`".to_owned()),
+        FirewallBackend::Pf => match FirewallCommandEnforcer::new(e.firewall_backend, Vec::new(), false).check_prepared().await {
+            Ok(()) => add("ok", "pf: enabled, with a rule that blocks the table `haldir_blocked`".to_owned()),
+            Err(err) => add("warn", format!("pf: cannot see that it blocks banned addresses (this check needs root): {err}. {PF_SETUP_HINT}")),
+        },
         FirewallBackend::Nftables => {
             let nft = FirewallCommandEnforcer::new(e.firewall_backend, Vec::new(), false);
             match nft.check_prepared().await {
