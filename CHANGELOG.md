@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Update if you use the optional WAF (`[waf] enabled = true`), above all from 0.3.16: that version took some ordinary texts for attacks. Two reviewers who had not written the new rules read them, and found what the tests had not shown.
 
+Addresses that 0.3.16 banned by mistake stay banned until their time is over. `haldir bans list` shows them, `haldir unban <address>` lifts a ban.
+
 ### Fixed
 
 - **WAF, false alarms of 0.3.16.** File names such as `2024-document.pdf` or `3-location.jpg` counted as script, `1 or more div elements`, `2 or more in select colors`, `1 or 2--maybe` and a Markdown heading under `1 or 2` as SQL, `{name}|{id}`, `(pdf|eps|ps)`, `name;email;pwd` and `\ln x` as shell commands, and `${theme === 'system' ? …}` as a template injection. None of them is reported now, nor are `&lt;id&gt;` and `&lt;pod-name&gt; bash` in HTML, which older versions reported too. No attack of the lists for 0.3.16 is lost.
