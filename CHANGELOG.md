@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Cloudflare: a ban that was accepted and then not put on the list, for example because it is full, was not reported.** The log has a warning with the reason now. The ban was and is in force on the machine itself.
 - **SSH honeypot: one line of an attacker could take gigabytes of memory**, and the proxy and the WAF run in the same process. `find` with very long paths and many `-exec` did it; `ls`, `cp` and filename patterns took less, but also more than they should. All of them count what they take before they take it.
 - **SSH honeypot: names could be of any length and did not count towards the storage of a client.** Now a name has at most 255 bytes and a path 4,096, with the error message of Linux, and path names count. What clients stored before still loads.
+- **Visitors were banned because a page made their browser load `config.yml`**, as Homer (`/assets/config.yml`) and Decap CMS outside `/admin/` do. In directories such as `assets`, `static`, `public` and `cms` a `config.yml`, `.yaml` or `.toml` counts towards `waf.script_probe_threshold` now, and does not ban on one request. At the web root and elsewhere it still does.
+- **Crawlers were banned for `/wp-includes/wlwmanifest.xml`**, although every page of WordPress before 6.3 links to it. Only the form with a doubled slash that scanners use, such as `//blog/wp-includes/wlwmanifest.xml`, bans now.
 
 ## [0.3.14] - 2026-12-29
 

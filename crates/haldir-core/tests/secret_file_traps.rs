@@ -72,6 +72,25 @@ fn encoded_query_marks_do_not_hide_the_rest_of_the_path() {
     }
 }
 
+/// Pages make browsers load these: Homer its `assets/config.yml`, Decap CMS the `config.yml` beside
+/// its page, wherever that is.
+#[test]
+fn settings_that_browsers_load_are_counted_but_not_trapped() {
+    for path in [
+        "/assets/config.yml", "/homer/assets/config.yml?t=1", "/cms/config.yml", "/static/config.yaml",
+        "/public/config.toml", "/blog/decap-cms/config.yml", "/dist/config.yml",
+    ] {
+        assert_only_counted(path);
+    }
+    for path in [
+        "/config.yaml", "/config.toml", "/app/config.yml", "/config/config.yml", "/assets/../config.yml",
+        "/assets/x/config.yml", "/my-assets/config.yml", "/assets/secrets.yaml", "/assets/web.config",
+        "/assets/.git/config.yml",
+    ] {
+        assert_trap(path);
+    }
+}
+
 /// Decap (Netlify) CMS loads its settings from `config.yml` beside its admin page.
 #[test]
 fn cms_settings_next_to_the_admin_page_are_counted_but_not_trapped() {
