@@ -64,7 +64,7 @@ All keys live under `[waf]` in `haldir.toml` (strict `deny_unknown_fields`) and 
 | `syntactic_nosqli` | `bool` | `true` | Enable MongoDB/NoSQL operator injection detector |
 | `inspect_multipart` | `bool` | `true` | Inspect `multipart/form-data` text fields and filenames while skipping binary upload parts |
 | `protocol_anomalies` | `bool` | `true` | Enable HTTP/1.0 browser contradiction, spoofed header, and HPP detector |
-| `inspect_post_body_bytes` | `usize` | `8192` | Bounded prefix (`8 KiB` default, hard cap `65536`; `0` disables write-body inspection) |
+| `inspect_post_body_bytes` | `usize` | `8192` | Bounded prefix (`8 KiB` default, hard cap `65536`; `0` disables write-body inspection, as `haldir init --auto` sets it for Apache) |
 | `rate_limit_rpm` | `u32` | `120` | Sliding-window requests per minute per canonical IP (`0` disables `AdaptiveRateGuard`) |
 | `script_probe_threshold` | `u32` | `6` | Distinct non-core script, suspicious secret/backup file, or inline `404` probes in 120s before trapping (`0` disables, for sites with a script for each page; hard max `32`; core CMS scripts & authenticated `/wp-admin/` exempt) |
 | `login_attempt_limit` | `u32` | `150` | Sign-in `POST`s allowed per client in a rolling 24 hours (`0` disables; hard max `10000`) |
@@ -178,6 +178,8 @@ With `mode = "tarpit"` (the default when `[waf]` is enabled):
 <span id="shadow-soak-promotion" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
 ## Shadow-Mode 24h Soak & Promotion
+
+With Apache, `haldir init --auto` and `install.sh --auto` choose `mode = "inline"`, the only one in which Haldir sees request bodies, and turn their inspection off (`inspect_post_body_bytes = 0`): an editor who saves a post with an embedded video or a script would be contained. The rest of the WAF works as behind the other proxies. To have bodies inspected, set `inspect_post_body_bytes = 8192` and soak first.
 
 Before enabling active tarpitting in production, soak `[waf]` for 24 hours in observe-only mode (`waf.mode = "detect"`, or global `shadow_mode = true`) with flat SIEM JSON logging enabled (`observability.audit_jsonl_path`), then run Haldir's zero-dependency promotion analyzer:
 

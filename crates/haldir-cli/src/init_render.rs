@@ -47,7 +47,13 @@ pub(crate) fn render_starter_config(
         } else {
             "script_probe_threshold = 6"
         };
-        format!("\n[waf]\nenabled = true\nmode = \"tarpit\"\n{script_probes}\n# Sign-in POSTs allowed per client in 24 h (0 = off). /xmlrpc.php is only reported by default;\n# to block there too: login_extra_paths = [\"xmlrpc\"]. Not caught: 1-2 attempts from each of many IPs.\n# login_attempt_limit = 150\nresponse_dlp_enabled = true\nresponse_dlp_mode = \"detect\"\n")
+        // The WAF takes a video or a script that an editor saves for an attack.
+        let bodies = if mode == "inline" {
+            "# Off: only behind Apache does Haldir see what visitors and editors send, and a post with an embedded\n# video looks like an attack. To have it checked, set mode = \"detect\" and 8192 here, look for a day at\n# what is reported, put the pages of your editors into exclude_paths, then set mode = \"tarpit\" again.\ninspect_post_body_bytes = 0\n"
+        } else {
+            ""
+        };
+        format!("\n[waf]\nenabled = true\nmode = \"tarpit\"\n{bodies}{script_probes}\n# Sign-in POSTs allowed per client in 24 h (0 = off). /xmlrpc.php is only reported by default;\n# to block there too: login_extra_paths = [\"xmlrpc\"]. Not caught: 1-2 attempts from each of many IPs.\n# login_attempt_limit = 150\nresponse_dlp_enabled = true\nresponse_dlp_mode = \"detect\"\n")
     } else {
         String::new()
     };
@@ -145,7 +151,10 @@ mod tests {
     use std::net::IpAddr;
     use std::path::Path;
 
-    use haldir_core::{DeploymentMode, HaldirConfig, ScriptProbeGuard, is_probeable_script_path, script_probe_path_hash};
+    use haldir_core::{
+        DeploymentMode, HaldirConfig, ScriptProbeGuard, WafMode, WafRequestView, inspect_request, is_probeable_script_path,
+        script_probe_path_hash,
+    };
 
     use super::render_starter_config;
     use crate::profiles::InitProfile;
@@ -195,6 +204,25 @@ mod tests {
             };
             assert_eq!((cfg.mode, cfg.http.upstream_url.as_deref()), (mode, app), "{proxy:?}");
             assert_eq!(cfg.http.proxy_protocol_v2, proxy == DetectedProxy::Haproxy, "{proxy:?}");
+        }
+    }
+
+    /// Behind Apache Haldir sees what an editor saves, behind the other proxies it does not.
+    #[test]
+    fn an_editor_may_save_a_video_behind_any_proxy() {
+        for proxy in [DetectedProxy::Apache, DetectedProxy::Nginx] {
+            let cfg = generated_for(proxy, InitProfile::Wordpress, &["php", "wordpress"]);
+            let post = |query, body: &str| {
+                let body = (cfg.mode == DeploymentMode::Inline).then_some(body.as_bytes());
+                let headers = [("content-type", "application/json")];
+                let req = WafRequestView { method: "POST", path: "/wp-json/wp/v2/posts/12", query, headers: &headers, body, is_http10: false };
+                inspect_request(&cfg.waf, &req).map(|found| found.kind.as_str())
+            };
+            let video = r#"{"content":"<p>Our video</p><iframe src=\"https://www.youtube.com/embed/x\"></iframe>"}"#;
+            assert_eq!(post(None, video), None, "{proxy:?}");
+            // What every proxy shows is still judged, and a scanner still contained.
+            assert_eq!(post(Some("id=1'+or+'1'='1"), "{}"), Some("syntactic_sqli"), "{proxy:?}");
+            assert_eq!((cfg.waf.enabled, cfg.waf.mode), (true, WafMode::Tarpit), "{proxy:?}");
         }
     }
 
