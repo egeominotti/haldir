@@ -44,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Any website could have its visitors banned from yours, with a hidden form that sends a wrong answer to `/_internal/verify`.** A wrong answer that the browser says comes from another site is recorded and bans nobody.
 - **`waf.rate_limit_rpm` and `http.max_connections_per_ip` counted each IPv6 address for itself, although `enforce.ipv6_prefix_ban_len` was set.** Both count by that prefix now, like the other guards. Nothing changes for IPv4 or without the setting.
 - **A WebSocket was opened for a client that was banned while it waited for a place, and an open one went on for up to an hour after a ban.** The first gets the answer for banned clients, and an open one ends within about 3 s.
+- **The documentation said that all signed `POST`s to the control plane are bound to their time.** They are only with `X-Haldir-Timestamp`. Without it a signature over the body alone is accepted, as before, and a recorded request can be sent again. Send the header to prevent that; the page on WAF sinks shows how.
 
 ## [0.3.14] - 2026-12-29
 
