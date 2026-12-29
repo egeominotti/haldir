@@ -2,6 +2,18 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## The Whole Code Read Once More (unreleased)
+
+Nine agents read all of the code that is not a test, the installer, the proxy snippets and the release pipeline. About forty defects were found and corrected, each with a test that failed before; `CHANGELOG.md` has them. What was learned:
+
+- **Compare the limits of a service, not only its fields.** Cloudflare refuses a change of a list while another one of the account is pending. Bans in a burst were tried one by one, and most were given up. All that are due go into one request now, and the next one waits for its end (`sinks/cloudflare_change.rs`). "Busy" is no failed attempt (`HaldirOutbox.tla`: `postponed`).
+- **This host must not wait for a remote service.** While those are asked, `round.rs` goes on telling the drivers of this host what is new.
+- **A repeated ban has two rows that take turns** (`ops_renew.rs`): the drivers were told the first end, and are told of the later one when that comes.
+- **Whoever can choose an address must not lead to a ban of it.** An outgoing connection that Tetragon killed, a page that makes a browser ask for a decoy or for `config.yml`, and a proxy that does not name its client: all of them had others banned. They are recorded.
+- **Count what a command takes before it takes it.** One line in the fake shell took hundreds of megabytes (`find -exec` with `{}` many times in a word) in the process that also carries the proxy.
+- **Databases do not agree on what a comment is.** One reading of an input is not enough (`sqli_dialect.rs`), but a second one is needed only if the disputed characters are there.
+- **A snippet for a proxy is only tested by that proxy.** Real nginx, Apache and Envoy showed the 500 for uploads over 1 MB, the 404 for `%2F` and the headers that were missing.
+
 ## The Certificate Nobody Missed (`v0.3.14`)
 
 A fault injected during the siege (a renewed certificate that the service could not read) showed that the daemon refuses it rightly, but that nobody hears of it: `kill -HUP` in the unit always succeeds, `haldir doctor` only looked for the words `BEGIN CERTIFICATE`, and the documentation used a path of certbot that the service cannot read.
@@ -10,7 +22,7 @@ A fault injected during the siege (a renewed certificate that the service could 
 - **No copy of the private key is kept** for a start with broken files. That was considered and left out: a key that the operator has replaced must not live on somewhere else.
 - **`site_certificate.rs`** has the check of `doctor` and the metric, which is set only after the listeners have taken the files.
 - **ARM64**: the job `rust-arm64` runs the suite on hardware of GitHub (1,580 tests passed). 
-- **Cloudflare is still not tried live**: it needs an account. The four calls were compared with the OpenAPI schema and the documentation of Cloudflare on 2026-12-29 and agree with them. That showed that a ban which Cloudflare accepts and drops later was not reported; it is now (unreleased).
+- **Cloudflare is still not tried live**: it needs an account. The four calls were compared with the OpenAPI schema and the documentation of Cloudflare on 2026-12-29. Their fields agree. That showed that a ban which Cloudflare accepts and drops later was not reported. The first comparison missed that an account may have only one change of a list pending: see the next version.
 - **Siege of the published `v0.3.14`** (four rounds in changing order, half of 4 GB, on a host with other work): 1,578 of 1,788 pages (88 %), `v0.3.13` 1,603 of 1,824 (88 %), no restart.
 
 ## Where It Had Never Run (`v0.3.13`)
