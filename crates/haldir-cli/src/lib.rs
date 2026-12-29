@@ -16,6 +16,7 @@ mod doctor_peers;
 mod doctor_perms;
 mod doctor_sentinel;
 mod doctor_firewall;
+mod doctor_kernel;
 pub mod doctor_tetragon;
 pub mod error;
 pub mod init;

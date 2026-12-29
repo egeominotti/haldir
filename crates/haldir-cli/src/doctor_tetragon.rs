@@ -7,6 +7,7 @@ use std::path::Path;
 use haldir_core::HaldirConfig;
 
 use crate::doctor_cmd::DoctorCheck;
+use crate::doctor_kernel::kernel_version;
 use crate::runtime_background::no_tetragon_source;
 use crate::tetragon_policy::POLICY_REVISION_MARKER;
 
@@ -14,10 +15,7 @@ const POLICY_DIR: &str = "/etc/tetragon/tetragon.tp.d";
 
 /// Returns `Some(true)` on Linux kernels `>= 5.14` supporting modern Tetragon `matchBinaries`.
 pub fn linux_kernel_supports_tetragon_match_binaries(osrelease: &str) -> Option<bool> {
-    let mut parts = osrelease.trim().split('.');
-    let major: u32 = parts.next()?.parse().ok()?;
-    let minor: u32 = parts.next()?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
-    Some((major, minor) >= (5, 14))
+    kernel_version(osrelease).map(|version| version >= (5, 14))
 }
 
 pub(crate) fn check_tetragon(cfg: &HaldirConfig, checks: &mut Vec<DoctorCheck>) {

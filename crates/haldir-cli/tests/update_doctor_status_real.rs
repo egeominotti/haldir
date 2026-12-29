@@ -332,13 +332,17 @@ async fn test_haldir_doctor_status_reload_validation_and_waf_check() {
     assert!(doc_text.starts_with("Haldir Doctor (v"));
 
     // Verify Linux kernel Landlock LSM parsing (Linux 6.1 vs Linux 5.10 without Landlock).
-    use haldir_cli::doctor_cmd::{format_linux_kernel_detail, kernel_lsm_supports_landlock};
+    use haldir_cli::doctor_cmd::{format_linux_kernel_detail, kernel_lsm_supports_landlock, kernel_runs_xdp};
     assert!(kernel_lsm_supports_landlock("lockdown,capability,landlock,yama,apparmor,bpf"));
     assert!(!kernel_lsm_supports_landlock("lockdown,capability,yama,apparmor,tomoyo"));
-    assert!(format_linux_kernel_detail(true, Some(true)).contains("XDP & Landlock supported"));
+    assert!(format_linux_kernel_detail(true, Some(true), true).contains("XDP & Landlock supported"));
     assert!(
-        format_linux_kernel_detail(true, Some(false)).contains("Landlock unavailable on this kernel")
+        format_linux_kernel_detail(true, Some(false), true).contains("Landlock unavailable on this kernel")
     );
+    // Debian 10 refuses the XDP program, Debian 11 takes it.
+    assert!(!kernel_runs_xdp("4.19.0-27-cloud-amd64\n"));
+    assert!(kernel_runs_xdp("5.10.0-46-cloud-amd64\n") && kernel_runs_xdp("6.12.118+deb13-amd64\n"));
+    assert!(!format_linux_kernel_detail(true, Some(false), false).contains("XDP supported"));
 
     // World-writable config file (`0666`) MUST trigger a doctor `files` warning.
     #[cfg(unix)]

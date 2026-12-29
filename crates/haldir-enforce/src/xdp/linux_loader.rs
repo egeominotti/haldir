@@ -59,7 +59,7 @@ pub(super) fn load_and_attach_xdp_many(
         EnforceError::Ebpf(format!("program `{XDP_PROGRAM_NAME}` is not XDP: {err}"))
     })?;
     xdp.load().map_err(|err| {
-        EnforceError::Ebpf(format!("kernel rejected XDP program `{XDP_PROGRAM_NAME}`: {err}"))
+        EnforceError::Ebpf(format!("kernel rejected XDP program `{XDP_PROGRAM_NAME}`, which is made for Linux 5.10 and later: {err}"))
     })?;
 
     let mut attached = Vec::with_capacity(iface_cstrs.len());

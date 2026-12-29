@@ -17,6 +17,7 @@ pub use crate::doctor_perms::{
     ServiceIdentity, can_identity_read_file, can_identity_traverse_dir,
     evaluate_service_file_access, parse_systemd_service_user, resolve_service_identity_from_etc,
 };
+pub use crate::doctor_kernel::{format_linux_kernel_detail, kernel_lsm_supports_landlock, kernel_runs_xdp};
 pub use crate::doctor_tetragon::linux_kernel_supports_tetragon_match_binaries;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -129,7 +130,8 @@ pub async fn run_doctor(explicit_config: Option<&Path>) -> Result<DoctorReport, 
         check_live_daemon(cfg, &mut checks).await;
         crate::shadow_bans::check_bans_in_shadow_mode(cfg, &mut checks).await;
     }
-    check_kernel_platform(&mut checks);
+    let xdp_wanted = parsed_cfg.as_ref().is_some_and(|(_, cfg)| cfg.enforce.ebpf_enabled);
+    crate::doctor_kernel::check_kernel_platform(xdp_wanted, &mut checks);
 
     Ok(DoctorReport {
         healthy,
@@ -249,48 +251,5 @@ async fn check_live_daemon(cfg: &HaldirConfig, checks: &mut Vec<DoctorCheck>) {
                 detail: format!("live daemon not reachable at {health_url}"),
             });
         }
-    }
-}
-
-/// Returns `true` when `/sys/kernel/security/lsm` lists `landlock` as an active LSM.
-pub fn kernel_lsm_supports_landlock(lsm_list: &str) -> bool {
-    lsm_list.split(',').any(|entry| entry.trim() == "landlock")
-}
-
-/// Formats the Linux kernel diagnostic line from `/proc/mounts` BPF status and LSM support.
-pub fn format_linux_kernel_detail(bpf_mounted: bool, landlock_supported: Option<bool>) -> String {
-    match (bpf_mounted, landlock_supported) {
-        (true, Some(true)) => "Linux (/sys/fs/bpf mounted; XDP & Landlock supported)".to_owned(),
-        (true, Some(false)) => {
-            "Linux (/sys/fs/bpf mounted; XDP supported; Landlock unavailable on this kernel)".to_owned()
-        }
-        (true, None) => "Linux (/sys/fs/bpf mounted; XDP supported; Landlock status unreadable)".to_owned(),
-        (false, Some(true)) => {
-            "Linux (/sys/fs/bpf not mounted; XDP map pinning unavailable; Landlock supported)".to_owned()
-        }
-        (false, Some(false)) => {
-            "Linux (/sys/fs/bpf not mounted; XDP map pinning & Landlock unavailable)".to_owned()
-        }
-        (false, None) => "Linux (/sys/fs/bpf not mounted; XDP map pinning unavailable)".to_owned(),
-    }
-}
-
-fn check_kernel_platform(checks: &mut Vec<DoctorCheck>) {
-    #[cfg(target_os = "linux")]
-    {
-        let bpf_mounted = fs::read_to_string("/proc/mounts").is_ok_and(|m| m.contains(" /sys/fs/bpf "));
-        let landlock_supported = fs::read_to_string("/sys/kernel/security/lsm")
-            .ok()
-            .map(|raw| kernel_lsm_supports_landlock(&raw));
-        let detail = format_linux_kernel_detail(bpf_mounted, landlock_supported);
-        checks.push(DoctorCheck { name: "kernel", status: "ok", detail });
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        checks.push(DoctorCheck {
-            name: "kernel",
-            status: "ok",
-            detail: format!("{} {} (userspace mode; Linux required for XDP & Landlock)", std::env::consts::OS, std::env::consts::ARCH),
-        });
     }
 }
