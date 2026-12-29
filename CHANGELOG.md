@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.14] - 2026-12-29
+
+A renewed certificate that Haldir cannot use is noticed at once, instead of when the old one expires or at the next restart.
+
+### Upgrade notes
+
+- **Run the new installer with `--systemd` once** if Haldir ends the TLS connections of your site. `haldir update` does not change the unit, and with the old one `systemctl reload haldir` reports success even if Haldir refuses the certificate.
+- **Certificates of certbot:** the service cannot read `/etc/letsencrypt`, although the documentation used that path. It has a script now that hands each renewed certificate over, see [Renewing the certificate](https://egeominotti.github.io/haldir/docs/proxies/#renewing-the-certificate).
+
+### Fixed
+
+- **`systemctl reload haldir` said nothing when the daemon refused** a new certificate or configuration and went on with the old one. It fails now, so certbot and other scripts notice.
+- **`haldir doctor` reported the certificate of the site as OK although it had expired or did not belong to the key.** It tries the files as the daemon would at its next start, and warns when fewer than ten days are left.
+
+### Added
+
+- The metric `haldir_tls_certificate_expiry_timestamp_seconds`, the end of the certificate in use, and the alert `HaldirTlsCertificateExpires` ten days before.
+- The whole test suite runs on ARM64 hardware for every change. The tests of `haldir update` are left out on systems without a release, such as FreeBSD, where another one checks that the command says so and changes nothing.
+
 ## [0.3.13] - 2026-12-29
 
 Haldir was installed where it had never run before: Debian 10 and 11 with their old kernels, ARM64, FreeBSD with pf, a real CrowdSec, and Docker without root. This release corrects what went wrong there, and lets a sudden crowd in without a wait.

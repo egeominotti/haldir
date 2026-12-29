@@ -2,6 +2,15 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## The Certificate Nobody Missed (`v0.3.14`)
+
+A fault injected during the siege (a renewed certificate that the service could not read) showed that the daemon refuses it rightly, but that nobody hears of it: `kill -HUP` in the unit always succeeds, `haldir doctor` only looked for the words `BEGIN CERTIFICATE`, and the documentation used a path of certbot that the service cannot read.
+
+- **The unit calls `haldir reload`** (`scripts/install.sh`), which waits for the counters of the daemon. systemd passes `MAINPID` to that command only, and with it a daemon without metrics is no failure (`reload_cmd.rs`). An older program with the new unit works as well.
+- **No copy of the private key is kept** for a start with broken files. That was considered and left out: a key that the operator has replaced must not live on somewhere else.
+- **`site_certificate.rs`** has the check of `doctor` and the metric, which is set only after the listeners have taken the files.
+- **ARM64**: the job `rust-arm64` runs the suite on hardware of GitHub (1,580 tests passed). Cloudflare is still not tried live: it needs an account.
+
 ## Where It Had Never Run (`v0.3.13`)
 
 The published `v0.3.12` was installed on Proxmox VMs in the environments that no test had seen: Debian 11 (Linux 5.10) and Debian 10 (4.19, cgroup v1), an emulated ARM64 machine, FreeBSD 14.5 with pf, CrowdSec 1.4.6 and 1.8.3, ordinary and rootless Docker. Most of it worked. What did not:
