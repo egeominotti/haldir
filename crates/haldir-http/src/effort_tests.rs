@@ -72,6 +72,8 @@ async fn who_waits_for_its_turn_keeps_no_seat_that_others_want() {
     effort.account(ip(1)).network.debt().nanos = SECOND;
     effort.0.level.store(LEAST, Ordering::Relaxed);
     assert_eq!((effort.owes(ip(1)), effort.owes(ip(2))), (true, false));
+    effort.account(ip(3)).network.debt().nanos = nanos(AT_ONCE) + LEAST / 4;
+    assert!(effort.account(ip(3)).wait().is_some() && !effort.owes(ip(3)), "it is only a little over");
     let goes = async |last, all: &Arc<Semaphore>| {
         effort.0.level.store(LEAST, Ordering::Relaxed);
         effort.account(ip(1)).network.debt().add(SECOND, LEAST, Instant::now());

@@ -135,10 +135,11 @@ impl Effort {
         Account { shared: Arc::clone(&self.0), network }
     }
 
-    /// Whether this one would have to wait for its turn now.
+    /// Whether this one would have to wait for its turn for longer than it may keep a seat. An office behind one address is often
+    /// a little over the level.
     pub(crate) fn owes(&self, network: IpAddr) -> bool {
         let level = self.0.level();
-        level < self.0.most && self.0.networks().get(&network).is_some_and(|network| network.debt().wait(level, Instant::now()).is_some())
+        level < self.0.most && self.0.networks().get(&network).is_some_and(|network| network.debt().wait(level, Instant::now()).is_some_and(|wait| wait > KEEPS_SEAT))
     }
 }
 

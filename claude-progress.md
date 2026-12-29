@@ -2,6 +2,25 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Turns On The Processors (`v0.3.11`)
+
+All measured on a Proxmox VM: the server on 4 of 28 processors, 24 kinds of attack over TCP at once from 2,000 addresses, three HTTP/3 floods beside them, 16 customers on a line of 100 ms.
+
+- **The allocator** (`.cargo/config.toml`): `jemalloc`, without huge pages. They took a third of the memory under siege, and Linux does not count them where one looks first. It also made ordinary downloads much faster (8 at once: about 800 to about 3,000 MB/s).
+- **Bans in groups** (`together.rs`): one `nft` process for each ban and a pause after every 64 let 1,800 of 2,000 banned attackers through for more than six seconds.
+- **`effort.rs`**: the work for each network is timed, and a level says how much each may use while somebody waits for a processor. At 512 MB, 1,914 of 1,968 pages (97 %) in four rounds instead of 670 of 881 (76 %), twice as many visits over HTTP/3, with less of the processors. At 256 MB, 56 % instead of 52 %, which is within the noise: seats are what is missing there, not processors.
+
+What was learned on the way:
+
+- **Measure what each kind of attack costs, alone, with its share of the addresses.** Two of 24 took nearly all of four processors (`big_post`, `give_up_late`), and most took none.
+- **Only what brings new work may wait.** When requests that had been read waited too, their memory rose to the limit of the service.
+- **Who waits must not keep what others need.** Without giving up its seat, whoever waited for its turn kept visitors out (91 % instead of 97 % at 512 MB).
+- **Whoever is a little over is no attacker.** Sixteen people behind one address got 88 % of their pages when every debt closed the door, and 93 % (1,148 of 1,228) since it takes one of more than half a second. Without turns it was 81 to 87 %, of half as many.
+- **Nobody may wait for nobody.** One address alone, such as a proxy that is not in `trusted_proxies`, had a third of its requests beside another busy program. The test with an attack did not show it, the one of the ordinary speed did.
+- **Whoever regulates waits in the same queue.** Under real load a tick of 50 ms took 180, so the step follows the delay.
+- **A limit of new connections per address in XDP would not have helped here**: attackers opened up to 10 in 6 s, visitors 4.
+- **One round says little.** The same program served 9, 47 and 87 pages at 128 MB. Compare in turns, four rounds at least.
+
 ## Corrections After `v0.3.9` (`v0.3.10`)
 
 GitHub's runners moved to Ubuntu 26.04 (Linux 7.0), which no test VM had. CI failed there on three tests after the release:
