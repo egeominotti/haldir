@@ -169,7 +169,7 @@ pub enum TetragonAction {
         /// Upload or immutable code directory to guard against webshell writes (avoid writable plugin/cache dirs; repeatable).
         #[arg(long = "app-dir")]
         app_dirs: Vec<String>,
-        /// Also add a non-loopback `tcp_connect` reverse-shell egress guard (air-gapped backends only; breaks SMTP/payment/update APIs unless allowlisted).
+        /// Also add a non-loopback `tcp_connect` reverse-shell egress guard (air-gapped backends only; breaks SMTP/payment/update APIs unless allowlisted). Haldir records the destination of a killed connection and does not ban it.
         #[arg(long, default_value_t = false)]
         deny_egress: bool,
         /// Auto-detect live running & installed backend binaries (resolving symlinks + OpenJDK jspawnhelper). Run it while the services are up: shells of a `node` that is not running, or runs under npm/yarn/pnpm/pm2, are only reported.

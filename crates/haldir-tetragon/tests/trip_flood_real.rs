@@ -147,9 +147,10 @@ async fn new_events_in_the_middle_of_a_flood_are_stored_at_once() {
     assert!(audits[0].reason.ends_with("target=/usr/bin/curl)"), "{}", audits[0].reason);
 }
 
-fn egress(pid: u32) -> MappedTetragonEvent {
+/// A connection from outside that the policy ended: it bans the peer.
+fn accepted(pid: u32) -> MappedTetragonEvent {
     map(&format!(
-        r#"{{"node_name":"web-01","process_kprobe":{{"process":{{"binary":"/usr/sbin/php-fpm8.4","pid":{pid},"uid":33}},"function_name":"tcp_connect","args":[{{"sock_arg":{{"daddr":"198.51.100.77"}}}}],"action":"KPROBE_ACTION_SIGKILL","policy_name":"haldir-anti-rce-enforce"}}}}"#
+        r#"{{"node_name":"web-01","process_kprobe":{{"process":{{"binary":"/usr/sbin/php-fpm8.4","pid":{pid},"uid":33}},"function_name":"inet_csk_accept","args":[{{"sock_arg":{{"daddr":"198.51.100.77"}}}}],"action":"KPROBE_ACTION_SIGKILL","policy_name":"haldir-anti-rce-enforce"}}}}"#
     ))
 }
 
@@ -160,20 +161,20 @@ async fn a_repeat_enforces_again_once_the_ban_expired_or_was_lifted() {
     let rig = rig(cfg);
     let peer = ActorKey::Ip("198.51.100.77".parse().expect("ip"));
     let verdict = |at: u64| rig.bans.check(&peer, None, at);
-    rig.sink.handle_mapped(egress(5)).await.expect("first");
+    rig.sink.handle_mapped(accepted(5)).await.expect("first");
     assert_eq!(verdict(T0), BanVerdict::Drop);
 
-    // An operator lifts the ban; the same process connects to the same peer again.
+    // An operator lifts the ban; the same peer connects again.
     rig.bans.unban_ip_at("198.51.100.77".parse().expect("ip"), T0 + 1_000);
     rig.clock.store(T0 + 2_000, Ordering::SeqCst);
-    rig.sink.handle_mapped(egress(5)).await.expect("after unban");
+    rig.sink.handle_mapped(accepted(5)).await.expect("after unban");
     assert_eq!(verdict(T0 + 2_000), BanVerdict::Drop);
 
     // The ban runs out in the middle of the flood.
     let later = T0 + 150_000;
     assert_eq!(verdict(later), BanVerdict::Allow);
     rig.clock.store(later, Ordering::SeqCst);
-    rig.sink.handle_mapped(egress(5)).await.expect("after expiry");
+    rig.sink.handle_mapped(accepted(5)).await.expect("after expiry");
     assert_eq!(verdict(later), BanVerdict::Drop);
 }
 
@@ -184,12 +185,12 @@ async fn a_policy_reload_applies_to_the_next_repeat() {
     let rig = rig(shadow);
     let peer = ActorKey::Ip("198.51.100.77".parse().expect("ip"));
     for _ in 0..20 {
-        rig.sink.handle_mapped(egress(5)).await.expect("shadow");
+        rig.sink.handle_mapped(accepted(5)).await.expect("shadow");
     }
     assert_eq!(rig.store.count_rows().expect("counts").canary_trips, 1);
     assert_eq!(rig.bans.check(&peer, None, T0), BanVerdict::Allow);
     rig.sink.reload_handle().apply(policy());
-    rig.sink.handle_mapped(egress(5)).await.expect("enforcing");
+    rig.sink.handle_mapped(accepted(5)).await.expect("enforcing");
     assert_eq!(rig.bans.check(&peer, None, T0), BanVerdict::Drop);
 }
 
@@ -246,7 +247,7 @@ async fn a_kernel_event_bans_and_is_saved_although_the_database_is_locked() {
     let lock = rusqlite::Connection::open(&path).expect("second connection");
     lock.execute_batch("BEGIN IMMEDIATE").expect("lock");
     for _ in 0..3 {
-        sink.handle_mapped(egress(5)).await.expect("handled");
+        sink.handle_mapped(accepted(5)).await.expect("handled");
     }
     let enforced = || bans.check(&peer, None, u64::try_from(now().as_millis()).expect("time")) != BanVerdict::Allow;
     assert!(enforced(), "not in force: {:?}", store.count_rows());

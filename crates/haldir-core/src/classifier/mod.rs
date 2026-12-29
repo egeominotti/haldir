@@ -150,8 +150,9 @@ pub enum Observation {
         remote_ip: Option<IpAddr>,
         rule: String,
     },
-    /// A kernel policy that only detects has matched, maybe on a legitimate process: recorded,
-    /// never enforced.
+    /// A kernel policy that only detects has matched, maybe on a legitimate process, or the kernel
+    /// has stopped a connection to an address that an attacker may have chosen: recorded, never
+    /// enforced.
     KernelPolicyReported {
         workload: ActorKey,
         rule: String,

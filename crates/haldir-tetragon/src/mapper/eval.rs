@@ -85,20 +85,31 @@ where
         return None;
     }
 
-    let target = args.clone().next().map(|arg| match arg {
+    // Never turn a canary file-prefix match or passive `detect_policies` match into `DropIp`
+    // even if the event carries a `sock_arg`; only enforcing `sigkill_policies` extract `remote_ip`.
+    let peer = if path_match || !sigkill_match {
+        None
+    } else {
+        args.clone().chain(return_arg).find_map(|arg| match arg {
+            NormalizedArg::Sock { daddr } => {
+                extract_remote_peer_ip(ctx.function_name, daddr).map(|ip| (ip, daddr))
+            }
+            NormalizedArg::Path(_) | NormalizedArg::Exec(_) => None,
+        })
+    };
+    // Whoever controls the killed process chose where it connects to: a payment provider, a
+    // customer, the front proxy. The kernel has stopped it, so it is only recorded.
+    let is_named_by_process = contains_ascii_ignore_case(ctx.function_name, b"connect")
+        || (peer.is_some() && !contains_ascii_ignore_case(ctx.function_name, b"accept"));
+    let sigkill_match = sigkill_match && !is_named_by_process;
+
+    let first = args.map(|arg| match arg {
         NormalizedArg::Path(path) | NormalizedArg::Exec(path) => path,
         NormalizedArg::Sock { daddr } => daddr,
     });
-
-    // Never turn a canary file-prefix match or passive `detect_policies` match into `DropIp`
-    // even if the event carries a `sock_arg`; only enforcing `sigkill_policies` extract `remote_ip`.
-    let remote_ip = if path_match || !sigkill_match {
-        None
-    } else {
-        args.chain(return_arg).find_map(|arg| match arg {
-            NormalizedArg::Sock { daddr } => extract_remote_peer_ip(ctx.function_name, daddr),
-            NormalizedArg::Path(_) | NormalizedArg::Exec(_) => None,
-        })
+    let target = match peer {
+        Some((_, daddr)) if is_named_by_process => Some(daddr),
+        _ => first.into_iter().next(),
     };
 
     let workload = build_workload(ctx.cluster_name, ctx.node_name, ctx.pod);
@@ -111,6 +122,7 @@ where
     };
 
     let observation = if path_match || sigkill_match {
+        let remote_ip = peer.map(|(ip, _)| ip);
         Observation::KernelCanaryTripped { workload, remote_ip, rule }
     } else {
         Observation::KernelPolicyReported { workload, rule }

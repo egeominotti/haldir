@@ -1,4 +1,3 @@
-use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use haldir_core::{
@@ -80,7 +79,7 @@ fn detect_policy_maps_non_sigkill_rce_events_safely_without_remote_ip_drop() {
         Observation::KernelPolicyReported { .. }
     ));
 
-    // Enforcing Sigkill policy (`haldir-anti-rce-enforce`) on tcp_connect MUST extract remote_ip for DropIp.
+    // The killed process chose the peer, so an enforcing policy on tcp_connect must not ban it either.
     let enforce_egress = GetEventsResponse {
         node_name: "dmluxury-01".to_owned(),
         event: Some(get_events_response::Event::ProcessKprobe(ProcessKprobe {
@@ -109,12 +108,9 @@ fn detect_policy_maps_non_sigkill_rce_events_safely_without_remote_ip_drop() {
         .expect("enforce policy must match");
     assert!(matches!(
         mapped_enforce.observation,
-        Observation::KernelCanaryTripped {
-            remote_ip: Some(ip),
-            ref rule,
-            ..
-        } if ip == IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)) && rule == "haldir-anti-rce-enforce"
+        Observation::KernelPolicyReported { ref rule, .. } if rule == "haldir-anti-rce-enforce"
     ));
+    assert_eq!(mapped_enforce.forensics.target.as_deref(), Some("198.51.100.99"));
 }
 
 #[tokio::test]
@@ -268,4 +264,21 @@ async fn many_reports_do_not_hide_the_read_of_a_planted_file() {
     assert!(!rig.is_isolated(&workload("host", "web-01")).await);
     rig.feed(&file_open("/etc/haldir-canary/x", "haldir-kernel-deception")).await;
     assert!(rig.is_isolated(&workload("host", "web-01")).await);
+}
+
+#[tokio::test]
+async fn a_killed_outgoing_connection_names_its_destination_in_the_audit_log() {
+    let rig = rig();
+    let line = r#"{"node_name":"web-01","process_kprobe":{"process":{"binary":"/usr/bin/python3","pid":9002,"uid":33},"function_name":"tcp_connect","args":[{"int_arg":3},{"sock_arg":{"saddr":"10.0.0.5","daddr":"198.51.100.99"}}],"action":"KPROBE_ACTION_SIGKILL","policy_name":"haldir-anti-rce-enforce"}}"#;
+    rig.feed(line).await;
+
+    let audits = rig.store.list_audit_events_async(8).await.expect("audits");
+    assert_eq!(audits.len(), 1);
+    assert_ne!(audits[0].containment, ContainmentState::Blocked);
+    for part in ["haldir-anti-rce-enforce", "tcp_connect", "target=198.51.100.99"] {
+        assert!(audits[0].reason.contains(part), "{part}: {}", audits[0].reason);
+    }
+    let destination = ActorKey::Ip("198.51.100.99".parse().expect("ip"));
+    assert_eq!(rig.bans.check(&destination, None, NOW_MS), BanVerdict::Allow);
+    assert_eq!(rig.bans.check(&audits[0].actor, None, NOW_MS), BanVerdict::Allow);
 }

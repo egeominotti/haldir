@@ -187,7 +187,7 @@ async fn test_real_tetragon_json_file_sigkill_correlates_to_workload_isolation()
 }
 
 #[tokio::test]
-async fn test_real_tetragon_network_kprobe_correlates_to_ip_drop() {
+async fn test_an_outgoing_connection_that_was_killed_is_recorded_and_bans_nobody() {
     let (_dir, store) = open_temp_store();
     let ban_table = Arc::new(BanTable::new(Vec::new()));
     let policy = enforcing_policy();
@@ -205,16 +205,20 @@ async fn test_real_tetragon_network_kprobe_correlates_to_ip_drop() {
     let expected_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
     assert!(matches!(
         &obs,
-        Observation::KernelCanaryTripped {
+        Observation::KernelPolicyReported {
             workload: ActorKey::Workload { cluster, namespace, pod, pod_ip: None },
-            remote_ip: Some(ip),
             rule,
         } if cluster == "prod-us"
             && namespace == "prod"
             && pod == "worker-9a"
-            && *ip == expected_ip
             && rule == "haldir-c2-egress"
     ));
+    let workload = ActorKey::Workload {
+        cluster: "prod-us".to_owned(),
+        namespace: "prod".to_owned(),
+        pod: "worker-9a".to_owned(),
+        pod_ip: None,
+    };
 
     process_observation(obs, &policy, &ban_table, &store, NOW_MS)
         .await
@@ -225,13 +229,33 @@ async fn test_real_tetragon_network_kprobe_correlates_to_ip_drop() {
         .await
         .expect("claim outbox");
     assert_eq!(rows.len(), 1);
-    assert!(matches!(
-        rows[0].action,
-        EnforcementAction::DropIp { ip, .. } if ip == expected_ip
-    ));
-    assert_eq!(
-        ban_table.check(&ActorKey::Ip(expected_ip), None, NOW_MS),
-        BanVerdict::Drop
+    assert!(matches!(rows[0].action, EnforcementAction::AuditOnly { .. }), "{:?}", rows[0].action);
+    for actor in [ActorKey::Ip(expected_ip), workload] {
+        assert_eq!(ban_table.check(&actor, None, NOW_MS), BanVerdict::Allow, "{actor:?}");
+    }
+
+    // The same for the other hooks of an outgoing connection, also if they name no peer.
+    let killed = |hook: &str, args: &str| {
+        let line = format!(
+            r#"{{"process_kprobe":{{"function_name":"{hook}","args":[{args}],"action":"KPROBE_ACTION_SIGKILL","policy_name":"haldir-c2-egress"}}}}"#
+        );
+        map_json_event(&line, &cfg).expect("map json").expect("observation")
+    };
+    let sock = r#"{"sock_arg":{"saddr":"10.244.0.12","daddr":"198.51.100.77"}}"#;
+    for (hook, args) in [
+        ("tcp_v4_connect", sock),
+        ("tcp_v6_connect", ""),
+        ("security_socket_connect", r#"{"sock_arg":{"saddr":"10.244.0.12","daddr":"0.0.0.0"}}"#),
+        ("tcp_sendmsg", sock),
+    ] {
+        let obs = killed(hook, args);
+        assert!(matches!(obs, Observation::KernelPolicyReported { .. }), "{hook}: {obs:?}");
+    }
+    // Who connects to a server is known.
+    let accepted = killed("inet_csk_accept", sock);
+    assert!(
+        matches!(accepted, Observation::KernelCanaryTripped { remote_ip: Some(ip), .. } if ip == expected_ip),
+        "{accepted:?}"
     );
     store.close_async().await.expect("close sqlite");
 }
@@ -490,7 +514,7 @@ async fn test_mapper_zero_fp_and_async_reader_edge_cases() {
         })
     ));
 
-    let v6_mapped = r#"{"process_kprobe":{"process":{"pod":{"namespace":"prod","name":"app"}},"function_name":"tcp_connect","args":[{"sock_arg":{"saddr":"10.0.0.5","daddr":"::ffff:198.51.100.77"}}],"action":"KPROBE_ACTION_SIGKILL","policy_name":"net-watch"}}"#;
+    let v6_mapped = r#"{"process_kprobe":{"process":{"pod":{"namespace":"prod","name":"app"}},"function_name":"inet_csk_accept","args":[{"sock_arg":{"saddr":"10.0.0.5","daddr":"::ffff:198.51.100.77"}}],"action":"KPROBE_ACTION_SIGKILL","policy_name":"net-watch"}}"#;
     assert!(matches!(
         map_json_event(v6_mapped, &cfg).expect("v6 mapped"),
         Some(Observation::KernelCanaryTripped {
@@ -1011,7 +1035,7 @@ async fn test_real_tetragon_json_process_lsm_and_forensics() {
     };
     let c2_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88));
     assert_eq!(ban_table.check(&lsm_workload, None, NOW_MS), BanVerdict::Drop);
-    assert_eq!(ban_table.check(&ActorKey::Ip(c2_ip), None, NOW_MS), BanVerdict::Drop);
+    assert_eq!(ban_table.check(&ActorKey::Ip(c2_ip), None, NOW_MS), BanVerdict::Allow);
 
     let audits = store.list_audit_events_async(10).await.expect("list audits");
     assert_eq!(audits.len(), 2);
