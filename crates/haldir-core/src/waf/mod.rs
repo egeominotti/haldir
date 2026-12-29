@@ -26,6 +26,7 @@ mod sqli_words;
 mod static_asset;
 mod table_row;
 mod template_expr;
+mod template_gadgets;
 mod xss_shell_lexer;
 mod xss_string;
 mod xss_tags;

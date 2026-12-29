@@ -228,7 +228,8 @@ fn nosql_membership_negation_and_type_operators_are_detected() {
     for q in [
         "password[$in][]=x", "password[$type]=string", "password[$not][$type]=int",
         "password[%24type]=2", "filter={\"$in\":[\"a\"]}", "filter={\"$not\":{\"a\":1}}",
-        "password[$ne]=x",
+        "password[$ne]=x", "password[$mod][]=1&password[$mod][]=0", "password[$size]=8", "a[$bitsAllClear]=0", "$jsonSchema[type]=object",
+        "filter={\"$mod\":[1,0]}", "a[$all][]=x", "pipeline={\"$lookup\":{\"from\":\"users\"}}",
     ] {
         assert_eq!(query(q), Some(WafFindingKind::SyntacticNosqli), "{q}");
     }

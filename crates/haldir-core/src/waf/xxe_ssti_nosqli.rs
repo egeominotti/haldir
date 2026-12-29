@@ -1,6 +1,5 @@
-use std::ops::Range;
-
 use super::template_expr::Expressions;
+use super::template_gadgets::{asks_for_secrets, gadgets_in, has_directive_gadget, is_arith_probe};
 use super::xss_shell_lexer::{eq_ci, find_ci_subslice};
 
 pub(super) const NOSQL_OPERATORS: &[&[u8]] = &[
@@ -22,35 +21,19 @@ pub(super) const NOSQL_OPERATORS: &[&[u8]] = &[
     b"$nor",
     b"$in",
     b"$not",
+    b"$mod",
+    b"$jsonSchema",
+    b"$bitsAllClear",
+    b"$bitsAllSet",
+    b"$bitsAnyClear",
+    b"$bitsAnySet",
+    b"$lookup",
+    b"$unionWith",
 ];
 
-const SSTI_GADGETS: &[&[u8]] = &[
-    b"__class__",
-    b"__mro__",
-    b"__subclasses__",
-    b"__globals__",
-    b"__builtins__",
-    b"__import__",
-    b"__init__",
-    b"cycler.",
-    b"joiner.",
-    b"lipsum.",
-    b"namespace.",
-    b"request.application",
-    b"config.items",
-    b"_self.env",
-    b"registerundefinedfiltercallback",
-    b"|attr(",
-    b"t(java.",
-    b"java.lang.runtime",
-    b"processbuilder",
-    b"freemarker.template.utility",
-    b"getruntime(",
-    b"class.forname",
-    b"io.popen",
-    b"system(",
-    b"file.read",
-];
+/// Operators that are ordinary keys in JSON (`$type` in .NET and the AT Protocol, `$text`, `$size`), so they
+/// count only in the name of a parameter: `password[$size]=8`.
+const PARAMETER_OPERATORS: &[&[u8]] = &[b"$type", b"$size", b"$all", b"$text", b"$rand", b"$sampleRate", b"$comment", b"$options"];
 
 const XXE_SCHEMES: &[&[u8]] = &[
     b"file://",
@@ -99,8 +82,12 @@ pub(super) fn detect_syntactic_xxe(input: &[u8]) -> Option<&'static str> {
             return Some("xxe:doctype_external");
         }
     }
-    after_each(input, b"<xi:include")
-        .any(|tail| find_ci_subslice(until_unquoted(tail, b"<>"), b"href=").is_some())
+    // Any prefix will do, or none, as long as the document names the namespace.
+    let is_named = find_ci_subslice(input, b"2001/xinclude").is_some();
+    let names: &[&[u8]] = if is_named { &[b":include", b"<include"] } else { &[b"<xi:include"] };
+    names
+        .iter()
+        .any(|name| after_each(input, name).any(|tail| find_ci_subslice(until_unquoted(tail, b"<>"), b"href").is_some()))
         .then_some("xxe:xinclude")
 }
 
@@ -145,7 +132,7 @@ fn names_only_w3c_dtds(external_id: &[u8]) -> bool {
 /// mustache/template placeholders (`{{user_name}}`, `${order_id}`) never false-positive.
 pub(super) fn detect_syntactic_ssti(input: &[u8]) -> Option<&'static str> {
     // Without an opening from `PAIRS` nothing below can match, and looking for gadgets is slow.
-    let is_open = |w: &[u8]| matches!(w, [b'{', b'{' | b'%'] | [b'$' | b'#', b'{'] | [b'<', b'%']);
+    let is_open = |w: &[u8]| matches!(w, [b'{', b'{' | b'%'] | [b'$' | b'#' | b'*', b'{'] | [b'<', b'%' | b'#'] | [b'[', b'#'] | [b'#', b's']);
     if input.len() < 6 || !input.windows(2).any(is_open) {
         return None;
     }
@@ -154,11 +141,13 @@ pub(super) fn detect_syntactic_ssti(input: &[u8]) -> Option<&'static str> {
         (b"{%", b"%}"),
         (b"${", b"}"),
         (b"#{", b"}"),
+        (b"*{", b"}"),
         (b"<%=", b"%>"),
         (b"<%", b"%>"),
     ];
     // Expressions overlap, so each gadget is looked up once and not in every expression again.
     let gadgets = gadgets_in(input);
+    if asks_for_secrets(input) || has_directive_gadget(input, &gadgets) { return Some("ssti:template_gadget"); }
     let has_gadget = |from: usize, to: usize| {
         let inside = gadgets.get(gadgets.partition_point(|g| g.start < from)..).unwrap_or(&[]);
         inside.iter().take_while(|g| g.start < to).any(|g| g.end <= to)
@@ -188,7 +177,7 @@ pub(super) fn detect_syntactic_ssti(input: &[u8]) -> Option<&'static str> {
             // The first opening can be plain text or part of a comment: `{# {{ #}{{7*7}}`.
             let last_open = expr.windows(open.len()).rposition(|w| w == open);
             let inner = last_open.map_or(expr, |p| expr.get(p + open.len()..).unwrap_or(&[]).trim_ascii());
-            if is_tight_template_arith_probe(inner) {
+            if is_arith_probe(inner) {
                 return Some("ssti:arith_probe");
             }
             let imports_os = |e: &[u8]| e.len() <= MAX_IMPORT_LEN
@@ -201,15 +190,6 @@ pub(super) fn detect_syntactic_ssti(input: &[u8]) -> Option<&'static str> {
         }
     }
     None
-}
-
-/// The place of each gadget in `input`, in the order of their first bytes.
-fn gadgets_in(input: &[u8]) -> Vec<Range<usize>> {
-    let place = |at: usize, gadget: &[u8]| {
-        let place = at..at + gadget.len();
-        input.get(place.clone()).is_some_and(|text| eq_ci(text, gadget)).then_some(place)
-    };
-    (0..input.len()).flat_map(|at| SSTI_GADGETS.iter().filter_map(move |g| place(at, g))).collect()
 }
 
 /// Checks whether a JSON object key is a MongoDB/NoSQL query/execution operator.
@@ -235,43 +215,17 @@ pub(super) fn detect_nosqli_param_key(decoded_key: &[u8]) -> Option<&'static str
             open = Some(i + 1);
         } else if b == b']' && let Some(start) = open.take() {
             let inner = decoded_key.get(start..i).unwrap_or(&[]).trim_ascii();
-            // As a JSON key `$type` is ordinary (.NET, AT Protocol), so only parameters count.
-            if NOSQL_OPERATORS.contains(&inner) || inner == b"$type" {
+            if NOSQL_OPERATORS.contains(&inner) || PARAMETER_OPERATORS.contains(&inner) {
                 return Some("nosqli:bracket_operator");
             }
         }
     }
-    if NOSQL_OPERATORS.contains(&decoded_key) {
+    // `$where=…` and `$jsonSchema[type]=…`
+    let name = decoded_key.split(|b| *b == b'[').next().unwrap_or(decoded_key);
+    if NOSQL_OPERATORS.contains(&name) {
         return Some("nosqli:bare_operator");
     }
     None
-}
-
-fn is_tight_template_arith_probe(expr: &[u8]) -> bool {
-    if expr.len() < 3 || expr.len() > 24 {
-        return false;
-    }
-    let Some(op_idx) = expr.iter().position(|&b| b == b'*') else {
-        return false;
-    };
-    let lhs = expr.get(..op_idx).unwrap_or(&[]).trim_ascii();
-    let rhs = expr.get(op_idx + 1..).unwrap_or(&[]).trim_ascii();
-    is_small_num_or_quoted_num(lhs) && is_small_num_or_quoted_num(rhs)
-}
-
-fn is_small_num_or_quoted_num(s: &[u8]) -> bool {
-    if s.is_empty() || s.len() > 8 {
-        return false;
-    }
-    let inner = if s.len() >= 3
-        && ((s.first() == Some(&b'\'') && s.last() == Some(&b'\''))
-            || (s.first() == Some(&b'"') && s.last() == Some(&b'"')))
-    {
-        s.get(1..s.len() - 1).unwrap_or(&[])
-    } else {
-        s
-    };
-    !inner.is_empty() && inner.iter().all(u8::is_ascii_digit)
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
