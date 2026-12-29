@@ -1,0 +1,7 @@
+# The settings of the allocator of `haldir` on Linux, see `docs/RELIABILITY.md`. They are built in: no environment to forget.
+[env]
+# No huge pages, also for what is taken before `main` can refuse them. Few arenas and small caches hold less, and what is free goes back to the system after half a second.
+JEMALLOC_SYS_WITH_MALLOC_CONF = "thp:never,narenas:8,dirty_decay_ms:500,muzzy_decay_ms:0,tcache_max:8192"
+# Kernels for ARM have pages of 4, 16 or 64 KiB. An allocator made for smaller ones than those of the system does not start.
+AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE = "16"
+AARCH64_UNKNOWN_LINUX_MUSL_JEMALLOC_SYS_WITH_LG_PAGE = "16"

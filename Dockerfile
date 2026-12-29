@@ -9,6 +9,7 @@ RUN apt-get update \
 WORKDIR /build
 
 COPY Cargo.toml Cargo.lock ./
+COPY .cargo ./.cargo
 COPY crates ./crates
 
 RUN cargo build --release --locked -p haldir-cli \

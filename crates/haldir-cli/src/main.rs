@@ -25,7 +25,16 @@ use haldir_cli::{
 };
 use haldir_core::{DeploymentMode, HaldirConfig};
 
+/// That of musl has a single lock, and all threads waited for it. Its settings are in `.cargo/config.toml`.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static MEMORY: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 fn main() -> ExitCode {
+    // Linux gives 2 MiB at a time where less was asked for: under siege that was a third of the memory that the service may
+    // have. Older kernels may not know this, and it changes nothing else.
+    #[cfg(target_os = "linux")]
+    let _ = rustix::thread::disable_transparent_huge_pages(true);
     let cli = Cli::parse();
     match dispatch(cli) {
         Ok(()) => ExitCode::SUCCESS,
