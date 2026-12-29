@@ -35,7 +35,7 @@ const TRAP_BODIES: usize = 64;
 /// Multi-listener HTTP/API/MCP server exposing the traffic surface (with optional native PQ-TLS 1.3),
 /// the control-plane admin listener, and an optional isolated data-plane `/_haldir/check` listener.
 pub struct HaldirHttpServer {
-    state: HttpState,
+    pub(crate) state: HttpState,
     startup_policy: Arc<HaldirConfig>,
     startup_tarpit: Arc<CognitiveTarpit>,
     main_listener: StdTcpListener,

@@ -14,7 +14,7 @@ use crate::begin::Begin;
 use crate::buffers::http3_connections_within;
 use crate::conn::AcceptOptions;
 use crate::context::{client_net, is_trusted_peer};
-use crate::effort::{in_turn, who_pays};
+use crate::effort::{KEEPS_SEAT, in_turn, who_pays};
 use crate::http_guards::PerIpConnLimiter;
 use crate::memory_room::Ceiling;
 use crate::http3_request::Http3Conn;
@@ -127,8 +127,21 @@ pub(crate) async fn serve_http3(
                         incoming.refuse();
                         continue;
                     }
+                    let client = client_net(&state.policy(), tcp_peer);
+                    // Whoever is refused goes on over TCP.
+                    if !bypass && begin.effort.owes(network(client)) {
+                        metrics::counter!("haldir_http_connections_shed_total").increment(1);
+                        incoming.refuse();
+                        continue;
+                    }
+                    let (taken, places) = (max_connections - conn_permits.available_permits(), ceiling.now());
+                    // Anybody can write any sender on a packet. This asks whether it is there, which costs a visitor one round trip.
+                    if taken >= places / 2 && !incoming.remote_address_validated() {
+                        let _ = incoming.retry();
+                        continue;
+                    }
                     let per_ip_guard = if !bypass && let Some(limit) = max_per_ip {
-                        let Some(g) = per_ip_limiter.try_acquire(tcp_peer, limit) else {
+                        let Some(g) = per_ip_limiter.try_acquire(client, limit) else {
                             metrics::counter!("haldir_http_connections_shed_per_ip_total").increment(1);
                             incoming.refuse();
                             continue;
@@ -137,9 +150,7 @@ pub(crate) async fn serve_http3(
                     } else {
                         None
                     };
-                    // Whoever is refused goes on over TCP.
-                    let room = max_connections - conn_permits.available_permits() < ceiling.now();
-                    let Some(conn_permit) = room.then(|| Arc::clone(&conn_permits).try_acquire_owned().ok()).flatten() else {
+                    let Some(conn_permit) = (taken < places).then(|| Arc::clone(&conn_permits).try_acquire_owned().ok()).flatten() else {
                         metrics::counter!("haldir_http_connections_shed_total").increment(1);
                         drop(per_ip_guard);
                         incoming.refuse();
@@ -147,11 +158,14 @@ pub(crate) async fn serve_http3(
                     };
 
                     let (router, begin, room, shutdown) = (router.clone(), begin.clone(), send_room.clone(), shutdown_rx.clone());
-                    let account = (!bypass).then(|| begin.effort.account(client_net(&state.policy(), tcp_peer)));
+                    let account = (!bypass).then(|| begin.effort.account(network(client)));
                     conns.spawn(async move {
                         let _conn_permit = conn_permit;
                         let _per_ip_guard = per_ip_guard;
-                        in_turn(account, handle_quic_connection(incoming, tcp_peer, (router, begin), opts, room, shutdown)).await;
+                        // Until then its packets are not counted. Dropping it refuses it.
+                        let accepted = tokio::time::timeout(KEEPS_SEAT, in_turn(account.clone(), async move { incoming.accept() })).await;
+                        let Ok(accepted) = accepted else { return metrics::counter!("haldir_http_connections_shed_total").increment(1) };
+                        in_turn(account, handle_quic_connection(accepted, tcp_peer, (router, begin), opts, room, shutdown)).await;
                     });
                 }
             }
@@ -176,14 +190,14 @@ pub(crate) async fn serve_http3(
 }
 
 async fn handle_quic_connection(
-    incoming: quinn::Incoming,
+    accepted: Result<quinn::Connecting, quinn::ConnectionError>,
     tcp_peer: std::net::IpAddr,
     (router, begin): (Router, Begin),
     opts: AcceptOptions,
     send_room: SendRoom,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let conn = match tokio::time::timeout(Duration::from_secs(5), incoming).await {
+    let conn = match tokio::time::timeout(Duration::from_secs(5), async { accepted?.await }).await {
         Ok(Ok(conn)) => conn,
         Ok(Err(err)) => {
             metrics::counter!("haldir_http_tls_handshake_errors_total").increment(1);
@@ -259,3 +273,7 @@ async fn until_sent(quic: &quinn::Connection) {
         if sent == sent_before { return; }
     }
 }
+
+#[cfg(test)]
+#[path = "http3_tests.rs"]
+mod tests;

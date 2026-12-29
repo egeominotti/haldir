@@ -20,6 +20,13 @@ const MAX_TLS_PEM_BYTES: u64 = 1024 * 1024;
 /// No less is recommended, and browsers ask for no more at once.
 const QUIC_MAX_CONCURRENT_BIDI_STREAMS: u32 = 100;
 const QUIC_IDLE_TIMEOUT_SECS: u64 = 30;
+/// Before a connection is accepted, `quinn` keeps what arrives for it, uncounted: by default 10 MiB, 100 MiB for all, and 65,536
+/// connections. No client may send more than ten packets before it hears something, and lost ones it sends again.
+const QUIC_NOT_ACCEPTED: u64 = 16 * 1024;
+/// The first message of a browser takes two packets, so this is the second one of more visitors than the next number.
+const QUIC_NOT_ACCEPTED_ALL: u64 = 2 * 1024 * 1024;
+/// So many visitors may come at the same moment. Whoever finds no room tries again after a second.
+const QUIC_NOT_ACCEPTED_CONNECTIONS: usize = 1024;
 
 /// Loads a PEM certificate chain and private key and constructs a TLS 1.3-only
 /// [`TlsAcceptor`] backed by `aws-lc-rs` (with hybrid post-quantum `X25519MLKEM768`
@@ -63,6 +70,7 @@ pub(crate) fn load_quic_server_config(
         transport.max_idle_timeout(Some(idle));
     }
     server_cfg.transport_config(Arc::new(transport));
+    server_cfg.incoming_buffer_size(QUIC_NOT_ACCEPTED).incoming_buffer_size_total(QUIC_NOT_ACCEPTED_ALL).max_incoming(QUIC_NOT_ACCEPTED_CONNECTIONS);
     Ok(server_cfg)
 }
 

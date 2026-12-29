@@ -33,6 +33,7 @@ use crate::proxy_io::PrefixedIo;
 use crate::proxy_v2::named_by;
 use crate::memory_room::{Ceiling, Seats};
 use crate::lobby::{AT_ONCE, Lobby, ONE_ROUND_TRIP, TIME_TO_ASK};
+use crate::room::network;
 use crate::sending::SendWindow;
 use crate::state::{HttpError, HttpState, PeerInfo};
 
@@ -108,7 +109,7 @@ pub(crate) async fn accept_loop(
                 let per_ip_guard = if !bypass_peer_guards
                     && let Some(limit) = opts.max_connections_per_ip
                 {
-                    let Some(guard) = per_ip_limiter.try_acquire(tcp_peer, limit) else {
+                    let Some(guard) = per_ip_limiter.try_acquire(client_net(&state.policy(), tcp_peer), limit) else {
                         metrics::counter!("haldir_http_connections_shed_per_ip_total").increment(1);
                         debug!(peer = %tcp_peer, limit, "per-IP TCP connection cap reached; shedding connection");
                         drop(stream);
@@ -120,7 +121,7 @@ pub(crate) async fn accept_loop(
                 };
                 // A front proxy keeps connections for later, and a reset would cost it a request.
                 let client = (!bypass_peer_guards).then(|| client_net(&state.policy(), tcp_peer));
-                if metered && conn_permits.available_permits() == 0 && client.is_some_and(|client| state.begin.effort.owes(client)) {
+                if metered && conn_permits.available_permits() == 0 && client.is_some_and(|client| state.begin.effort.owes(network(client))) {
                     metrics::counter!("haldir_http_connections_shed_total").increment(1);
                     continue;
                 }
@@ -154,7 +155,7 @@ pub(crate) async fn accept_loop(
                     let seat = seat.unwrap_or_else(|| if client.is_none() { Places::default() } else { seats }.take(client, ending.clone()));
                     seat.ask_within(TIME_TO_ASK);
                     let place = seat.place();
-                    let account = client.filter(|_| metered).map(|client| state_clone.begin.effort.account(client));
+                    let account = client.filter(|_| metered).map(|client| state_clone.begin.effort.account(network(client)));
                     let on = Seat { all: seats_left, ending: ending.clone() };
                     let mut served = pin!(in_turn_on(on, account, handle_connection(
                         stream, remote_addr, named, router_clone, state_clone, tls_clone, per_ip_clone, opts, seat, shutdown_clone,
@@ -224,7 +225,7 @@ async fn handle_connection(
                 return;
             }
             if let Some(limit) = opts.max_connections_per_ip {
-                let Some(guard) = per_ip_limiter.try_acquire(eff_ip, limit) else {
+                let Some(guard) = per_ip_limiter.try_acquire(client_net(&state.policy(), eff_ip), limit) else {
                     metrics::counter!("haldir_http_connections_shed_per_ip_total").increment(1);
                     debug!(
                         peer = %eff_ip,

@@ -37,7 +37,7 @@ const TICK: Duration = Duration::from_millis(50);
 /// Nobody waits longer without another look at the level.
 const LONGEST_WAIT: Duration = Duration::from_secs(1);
 /// So long somebody may wait for its turn on a seat that others want.
-const KEEPS_SEAT: Duration = Duration::from_millis(500);
+pub(crate) const KEEPS_SEAT: Duration = Duration::from_millis(500);
 /// What a connection has used is added to the account of its network in parts of this size.
 const PART: Duration = Duration::from_micros(50);
 /// So many networks are remembered after their last connection, at most.

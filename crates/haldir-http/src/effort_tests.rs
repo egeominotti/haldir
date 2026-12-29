@@ -4,6 +4,17 @@ use super::*;
 
 const MOST: u64 = 4 * SECOND;
 
+/// For tests of others, which cannot wait for a siege.
+impl Effort {
+    /// `network` has used so much, and the level is at its lowest.
+    pub(crate) fn owe(&self, network: IpAddr, used: Duration) {
+        self.account(network).network.debt().nanos = nanos(used);
+        self.0.level.store(LEAST, Ordering::Relaxed);
+    }
+
+    pub(crate) fn payers(&self) -> Vec<IpAddr> { self.0.networks().keys().copied().collect() }
+}
+
 fn ip(last: u8) -> IpAddr { IpAddr::from([192, 0, 2, last]) }
 
 /// Uses the processor for so long, in one go.
