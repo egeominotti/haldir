@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.13] - 2026-12-29
+
+Haldir was installed where it had never run before: Debian 10 and 11 with their old kernels, ARM64, FreeBSD with pf, a real CrowdSec, and Docker without root. This release corrects what went wrong there.
+
+### Upgrade notes
+
+- **Debian 10 with `firewall_backend = "nftables"`:** run the new installer with `--systemd` once. The old one did not give the service the right to change the firewall, so it did not start.
+- **pf:** a ban now also ends the connections that the address has open. Haldir warns at the start when pf is switched off or has no rule for the table `haldir_blocked`.
+- **CrowdSec:** new bans have the origin `crowdsec` instead of `haldir`. If you filter by origin, filter by the scenario `haldir/active-deception` instead. Bans from before are still lifted.
+
+### Fixed
+
+- **The installer on Debian 10** did not recognise the `nftables` backend and other settings, because the `awk` there does not know the character classes it used.
+- **pf: an open connection survived the ban** of its address, such as an SSH session. With `nftables` it never did.
+- **`haldir doctor` reported pf as OK without looking**, even when no rule used the table and banned addresses got in.
+- **`haldir doctor` said that XDP is supported on kernels that refuse it.** The program needs Linux 5.10; 4.19 does not load it. The error at the start says so as well.
+- **CrowdSec 1.4, as in Debian 12 and 13, did not list the bans of Haldir** in `cscli decisions list`, although they were in force.
+
+### Documentation
+
+- Rootless Docker: how to give the data folder to the user of the container.
+- FreeBSD: how to build Haldir there and which rule pf needs.
+
 ## [0.3.12] - 2026-12-29
 
 Haldir uses the memory there is. Until now a fixed limit of 512 MB decided how many visitors it could serve at a time, and in a large attack those places ran out while the processors were idle. Attacked over the network from 5,000 addresses, the installed service of 0.3.11 served 64 % of the pages that visitors asked for. With the same 512 MB it is 88 % now, and more than twice as many pages; with half of a machine with 4 GB it is 90 %. Visitors over HTTP/3 completed 43 % more visits with 512 MB. Without an attack the speed is the same. This version also corrects a number of cases in which Haldir banned ordinary visitors or got in the way of the site behind it.
