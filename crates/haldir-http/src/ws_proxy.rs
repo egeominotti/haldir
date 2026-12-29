@@ -11,6 +11,7 @@ use hyper_util::rt::TokioIo;
 use tracing::{debug, warn};
 
 use crate::discovery_bait::finalize_inline_response;
+use crate::invented::OfTheApp;
 use crate::page_bait::may_want_page;
 use crate::effort::{in_turn, who_pays};
 use crate::http_guards::{strip_hop_by_hop_headers, validate_upstream_base_path};
@@ -150,6 +151,7 @@ pub(crate) async fn handle_websocket_upgrade(
 
     let mut client_resp = Response::new(Body::empty());
     *client_resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    client_resp.extensions_mut().insert(OfTheApp);
     client_resp.headers_mut().insert(CONNECTION, HeaderValue::from_static("Upgrade"));
     client_resp.headers_mut().insert(UPGRADE, HeaderValue::from_static("websocket"));
     for cookie in up_resp.headers().get_all(SET_COOKIE) {

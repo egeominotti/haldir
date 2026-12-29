@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`haldir unban --cluster` reported a peer as OK although it still blocked the address** through a wider ban that only the peer has. The peer counts as failed now, with the network to lift. Peers with an older version do not tell yet.
 - **A ban that was repeated while it lasted, as by a second WAF alert, ended too early** in the firewall, in Cloudflare and CrowdSec, and after a restart. All of them follow the later end now.
 - **A new ban reached the firewall and XDP only after up to 15 seconds or more** while a webhook, a peer or another remote service did not answer. It takes less than a second now. Until then the ban was in force for HTTP only.
+- **A decoy could get into a shared cache in place of a file of your site, for everybody: the traps also look at headers that a cache does not tell answers apart by, such as `Referer`.** Everything that Haldir answers itself has `Cache-Control: no-store` now: decoys, the tarpit, blocks and error pages. Answers of your app keep what the app says. If a CDN or a caching proxy is in front, empty its cache once after the update.
 
 ## [0.3.14] - 2026-12-29
 

@@ -21,6 +21,7 @@ use tower::ServiceExt as _;
 use tracing::{debug, warn};
 
 use crate::begin::Begin;
+use crate::invented::keep_from_caches;
 use crate::line::Line;
 use crate::proxy_headers::ReceivedOverTls;
 use crate::quic_activity::QuicActivity;
@@ -104,7 +105,7 @@ impl Http3Conn {
         };
         // Until its client has taken the answer, or all of that is on its way.
         let _counted = counted;
-        let (mut parts, body) = self.begin.unsent.answer(resp, &peer, &self.line).into_parts();
+        let (mut parts, body) = self.begin.unsent.answer(keep_from_caches(resp), &peer, &self.line).into_parts();
         parts.version = Version::HTTP_3;
         strip_h3_forbidden_headers(&mut parts.headers);
 

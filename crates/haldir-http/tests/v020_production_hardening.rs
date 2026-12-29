@@ -384,7 +384,7 @@ async fn test_new_v020_exploit_classes_expanded_headers_guarded_routes_and_steal
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
             resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
-            Some("no-cache, must-revalidate")
+            Some("no-store")
         );
         assert_eq!(
             resp.headers().get("x-robots-tag").and_then(|v| v.to_str().ok()),

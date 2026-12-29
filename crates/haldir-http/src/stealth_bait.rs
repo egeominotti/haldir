@@ -1,7 +1,7 @@
 use std::pin::Pin;
 use std::time::Duration;
 
-use axum::body::{Body, Bytes};
+use axum::body::Bytes;
 use axum::http::header::{CONTENT_LENGTH, LINK};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
@@ -13,6 +13,7 @@ use haldir_core::{
     polymorphic_time_bucket, stealth_anchor_label, stealth_json_ld_metadata,
 };
 
+use crate::invented::OfTheApp;
 use crate::bound_body::permit_bound_body;
 use crate::inline_permit::InlinePermit;
 
@@ -276,8 +277,8 @@ pub(crate) fn stream_upstream<S: Stream<Item = Result<Bytes, reqwest::Error>> + 
         Some(buf) if !buf.is_empty() => permit_bound_body(futures_util::stream::once(async move { Ok::<Bytes, std::io::Error>(buf) }).chain(mapped), &out_headers, permit),
         _ => permit_bound_body(mapped, &out_headers, permit),
     };
-    build_response(status, out_headers, body)
-}
-pub(crate) fn build_response(status: StatusCode, headers: HeaderMap, body: Body) -> Response {
-    let mut resp = Response::new(body); *resp.status_mut() = status; *resp.headers_mut() = headers; resp
+    let mut resp = Response::new(body);
+    (*resp.status_mut(), *resp.headers_mut()) = (status, out_headers);
+    resp.extensions_mut().insert(OfTheApp);
+    resp
 }

@@ -1553,6 +1553,7 @@ async fn test_http_deception_llm_wiring_sqlite_accounting_and_zero_llm_fallback(
         .await
         .expect("tarpit llm get");
     assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r1.headers()["cache-control"], "no-store", "not in place of a page of the site");
     let b1 = r1.text().await.expect("b1");
     assert!(b1.contains("llm-decoy-page-ok"), "expected LLM HTTP deception page, got: {b1}");
     let counts = store.count_rows_async().await.expect("counts");

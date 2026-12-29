@@ -38,6 +38,7 @@ pub mod ingest;
 mod inline_permit;
 pub mod inline_proxy;
 mod internal_api_bait;
+mod invented;
 mod leaving;
 pub mod listener;
 mod line;

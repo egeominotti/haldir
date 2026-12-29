@@ -25,6 +25,7 @@ use tracing::debug;
 use crate::begin::{Begin, in_turns};
 use crate::buffers::{HTTP1_BUFFER, HTTP2_UNSENT_PER_STREAM};
 use crate::conn::AcceptOptions;
+use crate::invented::keep_from_caches;
 use crate::line::Line;
 use crate::places::{Ending, Place, Taken};
 use crate::proxy_headers::ReceivedOverTls;
@@ -103,6 +104,7 @@ impl Future for Answer {
             return Poll::Pending;
         }
         let answer = std::task::ready!(Pin::new(&mut self.answer).poll(cx)).unwrap_or_else(|never| match never {});
+        let answer = keep_from_caches(answer);
         Poll::Ready(Ok(match &self.unsent { Some((room, peer, line)) => room.answer(answer, peer, line), None => answer }))
     }
 }

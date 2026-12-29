@@ -2,7 +2,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::http::header::{CACHE_CONTROL, CONNECTION, CONTENT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, RANGE};
+use axum::http::header::{CONNECTION, CONTENT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{Stream, StreamExt, stream};
@@ -93,7 +93,7 @@ pub(crate) async fn inspect_inline_response(
     if is_part && is_unjudgeable_part(out_headers, range_asked, max_bytes) {
         tracing::debug!(client_ip = %ctx.client_ip, path = %haldir_core::audit_safe_path(path), "refused a byte range that response DLP cannot judge");
         // Clients answer a 416 by asking for the whole, and that can be judged.
-        return Err((StatusCode::RANGE_NOT_SATISFIABLE, [(CACHE_CONTROL, "no-store")]).into_response());
+        return Err(StatusCode::RANGE_NOT_SATISFIABLE.into_response());
     }
 
     let body = match outcome {
@@ -243,7 +243,6 @@ fn enforce_dlp_finding(
                 [
                     (CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8")),
                     (CONNECTION, HeaderValue::from_static("close")),
-                    (CACHE_CONTROL, HeaderValue::from_static("no-store")),
                 ],
                 "upstream response blocked",
             )
