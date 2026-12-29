@@ -2,6 +2,17 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Where It Had Never Run (`v0.3.13`)
+
+The published `v0.3.12` was installed on Proxmox VMs in the environments that no test had seen: Debian 11 (Linux 5.10) and Debian 10 (4.19, cgroup v1), an emulated ARM64 machine, FreeBSD 14.5 with pf, CrowdSec 1.4.6 and 1.8.3, ordinary and rootless Docker. Most of it worked. What did not:
+
+- **mawk 1.3.3 (Debian 10) knows no `[:space:]`**, so the installer did not see the `nftables` backend and the service did not start. `test-install.sh` refuses such classes now.
+- **pf lets open connections go on after a ban**, because it does not look at its rules for a connection it knows. `pfctl -k` ends them.
+- **`haldir doctor` said OK for pf without looking.** Without the rule in `pf.conf` the bans went into a table that blocks nobody. It said "XDP supported" on 4.19, too.
+- **CrowdSec 1.4 hides decisions of an origin it does not know** from `cscli decisions list`. They did block. The origin is `crowdsec` now, the scenario still says `haldir`.
+
+Not tried live: Cloudflare, which needs an account, and ARM on real hardware. Emulation says nothing about its speed.
+
 ## Places Follow The Memory (`v0.3.12`)
 
 - **`memory_room.rs`, `haldir-cli/src/memory_limit.rs`**: how many requests and connections are let in follows from what is left of the memory of the service, of every cgroup above it, and of the machine. The unit has `MemoryMax=50%`. The numbers are in `docs/QUALITY_SCORE.md`.
@@ -21,7 +32,7 @@ Not done, on purpose:
 
 - Shadow mode leaves the bans in force. The log and `haldir doctor` say how to let everybody in.
 - Old `.php` addresses that a site redirects count as probes: Haldir cannot tell them before the app answers. Documented.
-- Not tried live: pf, Cloudflare, CrowdSec, rootless Docker, kernels before 5.17, ARM hardware.
+- Not tried live: Cloudflare, which needs an account. The rest of what was open here is in `v0.3.13`.
 
 ## Turns On The Processors (`v0.3.11`)
 

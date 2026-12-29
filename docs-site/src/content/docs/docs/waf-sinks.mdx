@@ -155,7 +155,7 @@ Drop confirmed scanners in Linux kernel XDP and isolate Kubernetes pods via Cili
 
 | Layer | Mechanism | Safety Guarantee |
 | --- | --- | --- |
-| Linux XDP (`aya-ebpf`) | 1-click integrated multi-NIC XDP loader (`ebpf_program_path` + `ebpf_interfaces` / `ebpf_interface`, `DRV_MODE` with automatic `SKB_MODE` fallback; Linux 6.12 verifier-clean `haldir-ebpf.o` bundled in GitHub Releases + `SHA256SUMS` + Sigstore) pinning BTF maps at `/sys/fs/bpf/haldir` (`ALLOWLIST_V4`/`ALLOWLIST_V6` `LpmTrie`, exact `BLOCKLIST_V4`/`V6` `LruHashMap`, CIDR `BLOCKLIST_CIDR_V4`/`V6` `LpmTrie` supporting both `DropCidr` `XDP_DROP` and `TarpitCidr` `PASS_TO_TARPIT`, `PerCpuArray<XdpStats, 1>` packet telemetry exported as `haldir_xdp_packets_total`, 2-tag QinQ VLAN) | Kernel `LpmTrie` allowlists beat exact and CIDR blocklists (`allowlist > exact PASS_TO_TARPIT > CIDR`), proven by 2 Kani harnesses and reconciled on startup & `SIGHUP` |
+| Linux XDP (`aya-ebpf`) | 1-click integrated multi-NIC XDP loader (`ebpf_program_path` + `ebpf_interfaces` / `ebpf_interface`, `DRV_MODE` with automatic `SKB_MODE` fallback; Linux 5.10 and later, tried on 5.10 and 6.12, x64 and ARM64; 4.19 refuses it; `haldir-ebpf.o` bundled in GitHub Releases + `SHA256SUMS` + Sigstore) pinning BTF maps at `/sys/fs/bpf/haldir` (`ALLOWLIST_V4`/`ALLOWLIST_V6` `LpmTrie`, exact `BLOCKLIST_V4`/`V6` `LruHashMap`, CIDR `BLOCKLIST_CIDR_V4`/`V6` `LpmTrie` supporting both `DropCidr` `XDP_DROP` and `TarpitCidr` `PASS_TO_TARPIT`, `PerCpuArray<XdpStats, 1>` packet telemetry exported as `haldir_xdp_packets_total`, 2-tag QinQ VLAN) | Kernel `LpmTrie` allowlists beat exact and CIDR blocklists (`allowlist > exact PASS_TO_TARPIT > CIDR`), proven by 2 Kani harnesses and reconciled on startup & `SIGHUP` |
 | OS Firewall | `enforce.firewall_backend = "nftables" \| "pf"` with `firewall_dry_run` supporting both `DropIp` and `DropCidr` prefix bans (`TarpitIp`/`TarpitCidr` are never L3-dropped) | Allowlist CIDRs never dropped and hot-updated on `SIGHUP`. A prefix that contains an allowlisted address is left out here, and enforced by the ban table and XDP |
 | Cilium Tetragon | `haldir-tetragon` streams `unix:///var/run/tetragon/tetragon.sock` (or TCP) gRPC, tails JSONL (`json_log_path`), and ingests `process_lsm` & `kprobe` events; pair with `haldir canary plant`, `deploy/tetragon/haldir-kernel-deception.yaml`, and `haldir tetragon emit-rce-policy --auto-detect` (`detect` or `enforce` `SIGKILL` against 0-day RCE/fileless `execve`/`execveat`/OpenJDK `jspawnhelper`/privesc) | Matches `canary_path_prefixes`, `sigkill_policies`, and `detect_policies` with `(rule, hook, binary, pid, uid, target)` context, stores repeats of the same trip as one row plus counted summaries, emits `IsolateWorkload`/`DropIp` for the first two (only a forensic audit for `detect_policies`), and feeds [Multi-Layer Kill-Chain Correlation](../parallel-deception/#parallel-deception) |
 
@@ -189,6 +189,8 @@ table <haldir_blocked> persist
 block drop in quick from <haldir_blocked>
 ```
 
+Keep the rule in the main rules, above any `pass ... quick`, and not inside an anchor. `haldir doctor` and the log warn when pf is switched off or has no such rule. A ban also ends the connections that the address already has open (`pfctl -k`), which pf would let go on. There is no release binary for FreeBSD: build it there with `cargo build --release --locked -p haldir-cli` (`pkg install rust cmake-core gmake llvm perl5`). Tried on FreeBSD 14.5.
+
 Haldir removes an address from this table when its ban ends or is lifted, so it must be running then; what became due in the meantime is removed when it starts. Bans in force are put back into `nftables`, `pf` and XDP after each start, because a reboot empties them, and when a reload ends `shadow_mode`.
 
 With `json_log_path`, start Haldir after Tetragon (`systemctl edit haldir`, with `[Unit]` and `After=tetragon.service`): the Landlock sandbox can only allow a log directory that exists. If it does not, Haldir warns and allows reading the directory above it instead.
@@ -216,7 +218,7 @@ cloudflare_api_token_env = "HALDIR_CLOUDFLARE_API_TOKEN"
 ```
   </TabItem>
   <TabItem label="CrowdSec LAPI">
-Publishes confirmed `DropIp` and IP-backed `TarpitIp` bans to `POST /v1/alerts` (scenario `haldir/active-deception`). A prefix that contains an allowlisted address is not published, neither here nor to Cloudflare. An unban deletes the decisions of this scenario for the target (`DELETE /v1/decisions`); other decisions for the same address stay.
+Publishes confirmed `DropIp` and IP-backed `TarpitIp` bans to `POST /v1/alerts` (scenario `haldir/active-deception`). A prefix that contains an allowlisted address is not published, neither here nor to Cloudflare. An unban deletes the decisions of this scenario for the target (`DELETE /v1/decisions`); other decisions for the same address stay. `cscli decisions list` shows the bans with the reason `haldir/active-deception`. Tried with CrowdSec 1.4.6 (Debian 13) and 1.8.3.
 
 Use a secret of the form `machine_id:password`, created with `cscli machines add`. CrowdSec is expected to refuse alerts sent with a plain API key (`X-Api-Key`); Haldir still accepts such a key and logs a warning at startup.
 
