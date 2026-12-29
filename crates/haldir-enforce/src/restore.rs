@@ -14,7 +14,7 @@ use tracing::{info, warn};
 use crate::entries::{Release, banned_target};
 use crate::release::Driver;
 use crate::worker::current_unix_ms;
-use crate::{EnforceError, EntryKeeper, OutboxWorker};
+use crate::{EnforceError, OutboxWorker};
 
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// How often to look whether the place of the entries is still there: at the latest, and, after the
@@ -170,7 +170,7 @@ impl OutboxWorker {
     ) -> Option<EnforceError> {
         let mut failed = Vec::new();
         let (mut in_a_row, mut last_error) = (0, None);
-        let mut at_once = driver.enforcer.entries().map_or(1, EntryKeeper::at_once).max(1);
+        let mut at_once = driver.at_once();
         while in_a_row < MAX_FAILURES && !*shutdown.borrow() && !left.is_empty() {
             let rows: Vec<OutboxRow> = left.drain(..at_once.min(left.len())).collect();
             match self.restore_entries(driver, &rows).await {
@@ -208,14 +208,7 @@ impl OutboxWorker {
                 cmds.push(cmd);
             }
         }
-        self.in_time(async {
-            match cmds.as_slice() {
-                [] => Ok(()),
-                [cmd] => driver.enforcer.execute(cmd).await,
-                cmds => keeper.make_all(cmds).await,
-            }
-        })
-        .await?;
+        self.in_time(driver.make(keeper, &cmds)).await?;
         Ok(cmds.len())
     }
 
@@ -253,13 +246,7 @@ impl OutboxWorker {
             }
         }
         for cmds in others.chunks(keeper.at_once().max(1)) {
-            self.in_time(async {
-                match cmds {
-                    [cmd] => driver.enforcer.execute(cmd).await,
-                    cmds => keeper.make_all(cmds).await,
-                }
-            })
-            .await?;
+            self.in_time(driver.make(keeper, cmds)).await?;
         }
         for releases in strays.chunks(keeper.batch().max(1)) {
             self.in_time(keeper.release(releases)).await?;
@@ -270,7 +257,7 @@ impl OutboxWorker {
         Ok(())
     }
 
-    async fn in_time<T>(&self, work: impl Future<Output = Result<T, EnforceError>>) -> Result<T, EnforceError> {
+    pub(crate) async fn in_time<T>(&self, work: impl Future<Output = Result<T, EnforceError>>) -> Result<T, EnforceError> {
         tokio::time::timeout(self.enforcer_timeout, work).await.unwrap_or_else(|_| {
             Err(EnforceError::Transport(format!("timed out after {}ms", self.enforcer_timeout.as_millis())))
         })

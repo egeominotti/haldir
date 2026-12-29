@@ -87,7 +87,7 @@ pub struct OutboxStats {
 /// entries of lifted and ended bans back.
 pub struct OutboxWorker {
     pub(crate) store: SqliteStore,
-    host: Vec<Arc<Driver>>,
+    pub(crate) host: Vec<Arc<Driver>>,
     remote: Vec<Arc<Driver>>,
     pub(crate) bans: Option<Arc<BanTable>>,
     pub(crate) kernel: KernelSwitch,
@@ -166,14 +166,7 @@ impl OutboxWorker {
             // All that were due are here, so the rows of the others are gone.
             known.clear();
         }
-        for attempt in &mut attempts {
-            if started.elapsed() >= self.enforcer_timeout {
-                break;
-            }
-            if !attempt.is_over(clock_ms()) {
-                attempt.tell_host(&self.store, &self.host, self.enforcer_timeout, clock_ms).await;
-            }
-        }
+        self.tell_this_host(&mut attempts, started, clock_ms).await;
 
         let remote_started = Instant::now();
         let (mut new_done, mut retry_done) = (false, false);
@@ -275,13 +268,15 @@ impl OutboxWorker {
                 break;
             }
             let round = self.run_once(current_unix_ms()).await;
+            let more = matches!(&round, Ok(stats) if stats.claimed >= self.backoff_cfg.batch_limit.max(1));
             pause = if round.is_ok() { Duration::ZERO } else { pause.saturating_mul(2).min(MAX_PAUSE) };
             pause = pause.max(self.backoff_cfg.poll_interval);
             if let Err(err) = round {
                 warn!(error = %err, "outbox worker iteration failed");
             }
             tokio::select! {
-                () = tokio::time::sleep(pause) => {}
+                // After a full batch there may be more, and each ban that waits is an attacker who still gets in.
+                () = tokio::time::sleep(if more { Duration::ZERO } else { pause }) => {}
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         break;

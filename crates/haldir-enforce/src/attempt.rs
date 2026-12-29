@@ -52,8 +52,8 @@ impl Driver {
 
 pub(crate) struct Attempt {
     pub(crate) row: OutboxRow,
-    cmd: EnforcementCommand,
-    host_told: bool,
+    pub(crate) cmd: EnforcementCommand,
+    pub(crate) host_told: bool,
     /// It was tried before, although the row says nothing of it.
     pub(crate) unsaved: bool,
     /// The row is gone: its target was unbanned.

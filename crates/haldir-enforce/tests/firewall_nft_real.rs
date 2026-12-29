@@ -495,6 +495,50 @@ async fn many_bans_reach_nft_in_one_transaction() {
     assert!(nets[1..].iter().any(|line| line.contains("{ 198.51.100.128/25 timeout 3")), "{nets:?}");
 }
 
+/// The worker started `nft` once for each ban, and paused after each 64 of them. A siege from 2,000 addresses went on for
+/// a minute after all of them had been banned. One that `nft` refuses must not keep the others out of the kernel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_burst_of_bans_reaches_nft_in_a_few_transactions() {
+    let test = "a_burst_of_bans_reaches_nft_in_a_few_transactions";
+    let script = format!(r#"[ "$1" = list ] && exit; input=$(cat); case "$input" in *" 10.9.0.77 "*) exit 1;; esac; printf '%s\n' "$input" | {{ {KEEP}; }}"#);
+    let Some(dir) = alone_with_nft(test, &script) else { return };
+    let now_ms = std::time::UNIX_EPOCH.elapsed().expect("time").as_millis() as u64;
+    let store = SqliteStore::open(&dir.join("haldir.db")).expect("store");
+    let bans = Arc::new(BanTable::new(Vec::new()));
+    for n in 0..500_u16 {
+        let ip = IpAddr::from([10, 9, (n >> 8) as u8, n as u8]);
+        let mut ban = cmd(EnforcementAction::DropIp { ip, ttl_secs: 3_600 }, 3_600);
+        ban.created_at_ms = now_ms;
+        ban.idempotency_key = [(n >> 8) as u8; 32];
+        ban.idempotency_key[0] = n as u8;
+        bans.apply(&ban, now_ms);
+        save(&store, &ban);
+    }
+    let nft = FirewallCommandEnforcer::new(FirewallBackend::Nftables, Vec::new(), false).with_ban_table(Arc::clone(&bans));
+    let backoff = BackoffConfig { max_attempts: 10, initial_backoff_ms: 60_000, max_backoff_ms: 60_000, jitter_ms: 0, batch_limit: 64, poll_interval: Duration::from_millis(250) };
+    let worker = OutboxWorker::new(store, vec![Arc::new(nft)], backoff).with_ban_table(bans, false);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let running = tokio::spawn(worker.run_until_shutdown(stopped));
+    let started = Instant::now();
+    let made = || {
+        let inputs = (0..).map_while(|n| fs::read_to_string(dir.join(format!("input.{n}"))).ok());
+        let mut made: Vec<String> = inputs.flat_map(|input| input.lines().filter_map(|line| Some(line.strip_prefix("add element inet haldir blocked_v4 { ")?.split(' ').next()?.to_owned())).collect::<Vec<_>>()).collect();
+        made.sort_unstable();
+        made.dedup();
+        made
+    };
+    while made().len() < 499 {
+        assert!(started.elapsed() < Duration::from_secs(20), "{} of 499", made().len());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stop.send(true).expect("stop");
+    running.await.expect("worker");
+    let starts: usize = fs::read_to_string(dir.join("count")).expect("count").trim().parse().expect("number");
+    // Eight batches, of which one had to be made one by one.
+    assert!(starts <= 7 + 63, "{starts} transactions for 499 bans");
+    assert!(!made().contains(&"10.9.0.77".to_owned()));
+}
+
 /// The table it made is empty, also if nobody waited for the answer.
 #[tokio::test]
 async fn a_table_made_by_an_nft_that_answers_too_late_is_reported_as_well() {
