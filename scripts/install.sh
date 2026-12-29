@@ -1619,7 +1619,22 @@ verify_tar_entries() {
     EXTRACTED_NAME="$found_entry"
 }
 
+# Half of the memory. In a container (LXC, as on Proxmox) systemd takes that from the host: 32 GB in one that had 1 GB.
+# There /proc/meminfo says what the container has, so half of that is written down, and the service must see that file.
+service_memory() {
+    SERVICE_MEMORY="50%"
+    SERVICE_PROC="pid"
+    systemd-detect-virt --container --quiet 2>/dev/null || return 0
+    SERVICE_MEMORY="512M"
+    SERVICE_PROC="all"
+    has="$(awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null || true)"
+    limit="$(awk '/^[0-9]+$/ { print int($1 / 1048576) }' /sys/fs/cgroup/memory.max 2>/dev/null || true)"
+    if [ -n "$limit" ] && [ "$limit" -lt "${has:-0}" ]; then has="$limit"; fi
+    if [ "${has:-0}" -ge 128 ]; then SERVICE_MEMORY="$((has / 2))M"; fi
+}
+
 render_systemd_unit() {
+    service_memory
     cat <<EOF
 [Unit]
 Description=Haldir Active Deception Perimeter & Anti-AI Honeypot
@@ -1652,7 +1667,7 @@ ProtectControlGroups=true
 ProtectClock=true
 ProtectHostname=true
 ProtectProc=invisible
-ProcSubset=pid
+ProcSubset=$SERVICE_PROC
 PrivateUsers=true
 RestrictSUIDSGID=true
 RestrictNamespaces=true
@@ -1666,7 +1681,7 @@ LockPersonality=true
 MemoryDenyWriteExecute=true
 RemoveIPC=true
 CapabilityBoundingSet=
-MemoryMax=512M
+MemoryMax=$SERVICE_MEMORY
 TasksMax=256
 
 [Install]

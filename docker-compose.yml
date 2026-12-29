@@ -8,7 +8,9 @@ services:
     security_opt:
       - "no-new-privileges:true"
     pids_limit: 128
-    mem_limit: 512m
+    # Haldir takes in more visitors while there is memory, and fewer when it runs short. Compose knows no share of the machine:
+    # set HALDIR_MEMORY to about half of what it has, such as 2g.
+    mem_limit: ${HALDIR_MEMORY:-512m}
     tmpfs:
       - "/tmp:rw,noexec,nosuid,size=16m"
     ports:

@@ -17,6 +17,7 @@ use crate::context::client_net;
 use crate::given_up::AtTheApp;
 use crate::http_conn::OpenRequest;
 use crate::line::Line;
+use crate::memory_room::Ceiling;
 use crate::places::{Ending, Place, Places, Taken};
 use crate::queue::{Come, Rules};
 use crate::quic_activity::QuicActivity;
@@ -37,21 +38,18 @@ const LONGEST_PATIENCE: Duration = Duration::from_millis(2_500);
 
 #[derive(Clone)]
 pub(crate) struct InlineBulkhead {
-    permits: usize,
-    client_share: usize,
+    /// Requests that wait take memory too, so there is no more room for them when there are more slots for a while.
+    waiting_for: usize,
     unread_timeout: Duration,
     places: Places,
 }
 
 impl InlineBulkhead {
-    pub(crate) fn new(permits: usize, unread_timeout: Duration) -> Self {
-        Self {
-            permits,
-            client_share: (permits / CLIENT_SHARE_DIVISOR).max(1),
-            unread_timeout,
-            places: Places::with_slots(permits),
-        }
+    pub(crate) fn new(permits: Ceiling, waiting_for: usize, unread_timeout: Duration) -> Self {
+        Self { waiting_for, unread_timeout, places: Places::with_ceiling(permits) }
     }
+
+    fn client_share(&self) -> usize { (self.places.slots() / CLIENT_SHARE_DIVISOR).max(1) }
 
     pub(crate) fn unread_timeout(&self) -> Duration { self.unread_timeout }
     pub(crate) fn in_use(&self) -> usize { self.places.slots_in_use() }
@@ -75,7 +73,7 @@ impl InlineBulkhead {
         });
         let (open, ending) = (req.extensions().get::<OpenRequest>().cloned(), req.extensions().get::<Ending>().cloned().unwrap_or_default());
         async move {
-            let share = if allowlisted { usize::MAX } else { bulkhead.client_share };
+            let share = if allowlisted { usize::MAX } else { bulkhead.client_share() };
             let count = |how: fn(Arc<Place>) -> Counted| open.as_ref().map(|open| how(open.seat()));
             let waits = count(Counted::waiting);
             let slot = bulkhead.take_slot(client, share, size).await.ok_or_else(shed)?;
@@ -88,8 +86,9 @@ impl InlineBulkhead {
     }
 
     async fn take_slot(&self, client: IpAddr, share: usize, size: usize) -> Option<Slot> {
-        if self.in_use() >= self.permits / 2 { counted(self.places.reclaim_idle(STANDSTILL)); }
-        let mut waiting = match self.places.queue_up(client, share, self.permits.saturating_mul(FOR_EACH_SLOT), size) {
+        let permits = self.places.slots();
+        if self.in_use() >= permits / 2 { counted(self.places.reclaim_idle(STANDSTILL)); }
+        let mut waiting = match self.places.queue_up(client, share, permits.min(self.waiting_for).saturating_mul(FOR_EACH_SLOT), size) {
             Some(Come::Slot(slot)) => return Some(slot),
             Some(Come::Waits(waiting)) => waiting,
             None => return self.count_share(client, share),
@@ -97,8 +96,9 @@ impl InlineBulkhead {
         let deadline = Instant::now() + LONGEST_PATIENCE;
         while Instant::now() < deadline {
             tokio::select! { slot = waiting.slot() => return slot, () = sleep(PATIENCE) => {} }
+            self.places.hand_out();
             self.places.take_back(client, share);
-            for _ in 0..waiting.make_way(&Rules::with_crowd(self.client_share)) { counted(true); }
+            for _ in 0..waiting.make_way(&Rules::with_crowd(self.client_share())) { counted(true); }
         }
         self.count_share(client, share)
     }

@@ -168,6 +168,7 @@ impl HaldirRuntime {
                     .with_sentinel_secret(secrets.sentinel_secret.clone())
                     .with_landlock_enforced(ll_active)
                     .with_memory_limit(crate::memory_limit::memory_limit())
+                    .with_memory_in_use(crate::memory_limit::memory_in_use())
                     .with_release_desk(worker.release_desk()),
                 deps,
             )?)

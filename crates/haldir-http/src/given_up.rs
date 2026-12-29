@@ -57,9 +57,10 @@ impl Table {
     /// one of its own. Else a few addresses that take turns could bring the app any number of requests. For the same reason one that
     /// comes back sooner is only for `client`: whoever was next was often another of these addresses, which had more already.
     fn take_back(&mut self, client: IpAddr, share: usize) -> Option<Whose> {
-        let (slots, has) = (&self.slots, self.slots.of(&client));
+        let has = self.slots.of(&client);
         let own = has >= share;
-        if !own && !slots.none_free() { return None; }
+        if !own && !self.slots.none_free() { return None; }
+        let slots = &self.slots;
         let may = |gone: &GivenUp| {
             if own && gone.client != client { return false; }
             gone.since.elapsed() >= AT_LEAST || slots.of(&gone.client) > has + 1

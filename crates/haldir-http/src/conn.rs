@@ -29,6 +29,7 @@ use crate::peer_guard::{is_peer_address_allowed, with_client_cert};
 use crate::persist::now_unix_ms;
 use crate::proxy_io::PrefixedIo;
 use crate::proxy_v2::named_by;
+use crate::memory_room::{Ceiling, Seats};
 use crate::lobby::{AT_ONCE, Lobby, ONE_ROUND_TRIP, TIME_TO_ASK};
 use crate::sending::SendWindow;
 use crate::state::{HttpError, HttpState, PeerInfo};
@@ -62,7 +63,8 @@ pub(crate) async fn accept_loop(
     let seats = Places::default();
     // Not the listeners inside, which have no limit for one address either.
     let metered = opts.max_connections_per_ip.is_some();
-    let mut lobby = Lobby::new(Arc::clone(&conn_permits), seats.clone());
+    let ceiling = Ceiling::new(opts.few_connections.max(1), opts.max_connections.max(1), state.memory.clone());
+    let mut lobby = Lobby::new(Seats::new(Arc::clone(&conn_permits), ceiling), seats.clone());
     let (mut conns, mut pause_until) = (JoinSet::new(), Instant::now());
     if *shutdown_rx.borrow() {
         return Ok(());

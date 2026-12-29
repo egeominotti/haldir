@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::ending::Ending;
 use crate::given_up::GivenUp;
+use crate::memory_room::Ceiling;
 use crate::places::{Places, Table};
 use crate::queue::Request;
 
@@ -80,10 +81,10 @@ impl Drop for Slot {
             if self.given_up.is_some_and(|id| !table.slots.forget(id)) { return; }
             table.slots.give_back(self.client);
             if !self.open { table.visits.has_got(self.client); }
-            table.next_in_line()
+            table.keep_promise()
         };
-        // If that one is gone, this comes back here.
         if let Some((client, next)) = next { let _ = next.slot.send(Self::new(self.places.clone(), client)); }
+        self.places.hand_out();
     }
 }
 
@@ -96,8 +97,8 @@ struct Line {
 
 #[derive(Default)]
 pub(crate) struct Slots {
-    all: usize,
-    free: usize,
+    in_use: usize,
+    ceiling: Ceiling,
     /// How many each client has, with those that it has not taken up yet.
     of: HashMap<IpAddr, usize>,
     /// The places that were ended for somebody who waits. Their slots are not back yet.
@@ -105,6 +106,8 @@ pub(crate) struct Slots {
     /// For these requests, and since when. They come before the line: some in it have waited longer, but nobody would
     /// go for them.
     promised: VecDeque<(IpAddr, u64, Instant)>,
+    /// How many of the ended places are gone, and their slots come back now.
+    owed: usize,
     /// Of all who wait, and of those who have nothing yet.
     lines: [Line; 2],
     /// How many went to somebody in one of them since the last one for newcomers, and when a client got one that had got
@@ -125,7 +128,7 @@ impl Slots {
     }
 
     /// The client that had this place is gone, and its slot comes free in a moment.
-    pub(crate) fn left(&mut self, place: u64) { self.coming.remove(&place); }
+    pub(crate) fn left(&mut self, place: u64) { self.owed += usize::from(self.coming.remove(&place).is_some()); }
 
     pub(crate) fn of(&self, client: &IpAddr) -> usize { self.of.get(client).copied().unwrap_or(0) }
 
@@ -145,14 +148,14 @@ impl Slots {
     pub(crate) fn one_goes(&mut self) { self.handed = if self.is_for_newcomer() { 0 } else { self.handed + 1 }; }
 
     fn take(&mut self, client: IpAddr) {
-        self.free = self.free.saturating_sub(1);
+        self.in_use += 1;
         *self.of.entry(client).or_insert(0) += 1;
     }
 
-    pub(crate) fn none_free(&self) -> bool { self.free == 0 }
+    pub(crate) fn none_free(&mut self) -> bool { self.in_use >= self.ceiling.now() }
 
     pub(crate) fn give_back(&mut self, client: IpAddr) {
-        self.free += 1;
+        self.in_use = self.in_use.saturating_sub(1);
         let Some(has) = self.of.get_mut(&client) else { return };
         *has = has.saturating_sub(1);
         if *has == 0 { self.of.remove(&client); }
@@ -160,20 +163,32 @@ impl Slots {
 }
 
 impl Places {
-    pub(crate) fn with_slots(all: usize) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_slots(all: usize) -> Self { Self::with_ceiling(Ceiling::fixed(all)) }
+
+    pub(crate) fn with_ceiling(ceiling: Ceiling) -> Self {
         let places = Self::default();
-        places.lock().slots = Slots { all, free: all, ..Slots::default() };
+        places.lock().slots.ceiling = ceiling;
         places
     }
 
-    pub(crate) fn slots_in_use(&self) -> usize {
-        let slots = &self.lock().slots;
-        slots.all.saturating_sub(slots.free)
+    pub(crate) fn slots_in_use(&self) -> usize { self.lock().slots.in_use }
+
+    /// How many there are now.
+    pub(crate) fn slots(&self) -> usize { self.lock().slots.ceiling.now() }
+
+    /// Each free slot goes to whoever is next. There can be several at once when there is memory again.
+    pub(crate) fn hand_out(&self) {
+        loop {
+            let Some((client, next)) = self.lock().next_in_line() else { return };
+            // If that one is gone, the slot comes back, and this is called again.
+            let _ = next.slot.send(Slot::new(self.clone(), client));
+        }
     }
 
     /// A free slot, if `client` has less than `share`. If anybody waits who may have one, there is none.
     pub(crate) fn slot(&self, table: &mut Table, client: IpAddr, share: usize) -> Option<Slot> {
-        if table.slots.free == 0 || table.slots.of(&client) >= share { return None; }
+        if table.slots.none_free() || table.slots.of(&client) >= share { return None; }
         table.take_slot(client);
         Some(Slot::new(self.clone(), client))
     }
@@ -190,9 +205,20 @@ impl Table {
         (slots.promised.iter().map(|(_, id, _)| *id).collect(), slots.coming.len().saturating_sub(slots.promised.len()))
     }
 
+    /// A slot has just come back. If somebody made way for it, it goes to whom it was promised, also when there are fewer slots
+    /// now than are in use. Else one after the other had to go for a request that got nothing.
+    fn keep_promise(&mut self) -> Option<(IpAddr, Request)> {
+        // A promise can have ended before its slot came back.
+        self.slots.owed = self.slots.owed.min(self.slots.promised.len());
+        if self.slots.owed == 0 || !self.slots.none_free() { return None; }
+        let next = self.next_promised()?;
+        self.take_slot(next.0);
+        Some(next)
+    }
+
     /// Takes whoever is next out of the queues, and a slot for it.
     pub(crate) fn next_in_line(&mut self) -> Option<(IpAddr, Request)> {
-        if self.queues.is_empty() || self.slots.free == 0 { return None; }
+        if self.queues.is_empty() || self.slots.none_free() { return None; }
         let next = self.next_promised().or_else(|| self.first_in_line())?;
         self.take_slot(next.0);
         Some(next)
@@ -224,6 +250,7 @@ impl Table {
 
     fn next_promised(&mut self) -> Option<(IpAddr, Request)> {
         while let Some((client, id, _)) = self.slots.promised.pop_front() {
+            self.slots.owed = self.slots.owed.saturating_sub(1).min(self.slots.promised.len());
             if let Some(next) = self.leave_for_slot(client, id) { return Some(next); }
         }
         None

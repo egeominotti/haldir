@@ -22,6 +22,7 @@ use crate::buffers::FastUploads;
 use crate::sending::SendRoom;
 use crate::upstream::Upstream;
 use crate::inline_permit::InlineBulkhead;
+use crate::memory_room::{Memory, MemoryInUse};
 use crate::persist::deterministic_canary_id;
 use crate::sentinel_client::SentinelHandle;
 use crate::waf_log::WafDetectionLog;
@@ -81,6 +82,8 @@ pub struct HttpServerConfig {
     pub max_connections: Option<usize>,
     /// What the system allows this process to use, if that is limited.
     pub memory_limit: Option<u64>,
+    /// Without this there is only room for as many as always fit.
+    pub memory_in_use: Option<MemoryInUse>,
     pub persist_permits: usize,
     pub tarpit_chunk_delay: Duration,
     pub tarpit_max_chunks: usize,
@@ -103,7 +106,7 @@ impl HttpServerConfig {
             unread_response_timeout: Duration::from_secs(DEFAULT_UNREAD_RESPONSE_TIMEOUT_SECS),
             idle_timeout: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
             max_connections: None,
-            memory_limit: None,
+            memory_limit: None, memory_in_use: None,
             persist_permits: DEFAULT_PERSIST_PERMITS,
             tarpit_chunk_delay: Duration::from_millis(DEFAULT_TARPIT_CHUNK_DELAY_MS),
             tarpit_max_chunks: DEFAULT_TARPIT_MAX_CHUNKS,
@@ -131,6 +134,8 @@ impl HttpServerConfig {
         self.memory_limit = bytes;
         self
     }
+
+    pub fn with_memory_in_use(self, memory_in_use: Option<MemoryInUse>) -> Self { Self { memory_in_use, ..self } }
 
     /// Records whether Linux Landlock kernel self-sandboxing is active in this process.
     pub fn with_landlock_enforced(mut self, enforced: bool) -> Self {
@@ -199,6 +204,7 @@ pub(crate) struct HttpState {
     pub(crate) landlock_enforced: bool,
     pub(crate) release_desk: Option<ReleaseDesk>,
     pub(crate) metrics_renderer: Option<MetricsRenderer>,
+    pub(crate) memory: Option<Memory>,
     pub(crate) inline_permits: InlineBulkhead,
     /// Bodies that are held in memory until they are inspected.
     pub(crate) inspect_permits: InlineBulkhead,

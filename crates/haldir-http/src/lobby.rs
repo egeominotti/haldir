@@ -3,15 +3,15 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::time::{Duration, Instant as StdInstant};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::{Instant, timeout};
 
 use crate::crowd::{InLobby, SEVERAL, STAYS};
 use crate::line::TIME_TO_TAKE;
 use crate::making_room::BROWSER;
+use crate::memory_room::Seats;
 use crate::places::Places;
 use crate::queue::{AFTER_ALL, behind};
 use crate::visits::Visits;
@@ -46,7 +46,7 @@ struct Newcomer<T> {
 }
 
 pub(crate) struct Lobby<T> {
-    seats: Arc<Semaphore>,
+    seats: Seats,
     seated: Places,
     waiting: VecDeque<Newcomer<T>>,
     /// Since when seats have been about to come free.
@@ -57,7 +57,7 @@ pub(crate) struct Lobby<T> {
 }
 
 impl<T> Lobby<T> {
-    pub(crate) fn new(seats: Arc<Semaphore>, seated: Places) -> Self { Self { seats, seated, waiting: VecDeque::new(), ended: VecDeque::new(), visits: Visits::default(), nobody_until: None } }
+    pub(crate) fn new(seats: Seats, seated: Places) -> Self { Self { seats, seated, waiting: VecDeque::new(), ended: VecDeque::new(), visits: Visits::default(), nobody_until: None } }
 
     /// One without a `client` comes first, and the connections of nobody else count for it.
     pub(crate) fn enter(&mut self, client: Option<IpAddr>, connection: T) {
@@ -107,9 +107,10 @@ impl<T> Lobby<T> {
             if self.waiting.len() < before { return None; }
             let Some(first) = self.waiting.front() else { return std::future::pending().await };
             let patience = PATIENCE.saturating_sub(first.came.elapsed());
-            let wait = if self.seats.available_permits() > 0 { HANDOVER } else { self.make_room() };
-            let Ok(Ok(seat)) = timeout(wait.min(patience), Arc::clone(&self.seats).acquire_owned()).await else { continue };
+            let wait = if self.seats.any_free() { HANDOVER } else { self.make_room() };
+            let Ok(seat) = timeout(wait.min(patience), self.seats.one()).await else { continue };
             self.ended.pop_front();
+            let Some(seat) = seat else { continue };
             let best = if self.waiting.len() == 1 { 0 } else { self.first() };
             if let Some(newcomer) = self.waiting.remove(best) { return Some((seat, newcomer.client, newcomer.connection)); }
         }
@@ -149,14 +150,19 @@ impl<T> Lobby<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use tokio::sync::Semaphore;
+
     use super::*;
+    use crate::memory_room::Ceiling;
     use crate::places::Ending;
 
     fn client(n: u8) -> Option<IpAddr> { Some(IpAddr::from([203, 0, 113, n])) }
 
     fn full_house() -> (Arc<Semaphore>, Places, Lobby<&'static str>) {
         let (seats, seated) = (Arc::new(Semaphore::new(0)), Places::default());
-        let lobby = Lobby::new(Arc::clone(&seats), seated.clone());
+        let lobby = Lobby::new(Seats::new(Arc::clone(&seats), Ceiling::fixed(0)), seated.clone());
         (seats, seated, lobby)
     }
 

@@ -16,6 +16,7 @@ use crate::conn::AcceptOptions;
 use crate::context::{client_net, is_trusted_peer};
 use crate::effort::{in_turn, who_pays};
 use crate::http_guards::PerIpConnLimiter;
+use crate::memory_room::Ceiling;
 use crate::http3_request::Http3Conn;
 use crate::line::Line;
 use crate::persist::now_unix_ms;
@@ -99,6 +100,7 @@ pub(crate) async fn serve_http3(
     // There may be so few that two addresses could take them all.
     let max_per_ip = opts.max_connections_per_ip.map(|limit| limit.min((max_connections / 8).max(4)));
     let conn_permits = Arc::new(Semaphore::new(max_connections));
+    let mut ceiling = Ceiling::new(opts.few_connections.clamp(1, max_connections), max_connections, state.memory.clone());
     let per_ip_limiter = Arc::new(PerIpConnLimiter::new());
     let (mut conns, send_room, begin) = (JoinSet::new(), state.send_room.clone(), state.begin.clone());
 
@@ -135,7 +137,9 @@ pub(crate) async fn serve_http3(
                     } else {
                         None
                     };
-                    let Ok(conn_permit) = Arc::clone(&conn_permits).try_acquire_owned() else {
+                    // Whoever is refused goes on over TCP.
+                    let room = max_connections - conn_permits.available_permits() < ceiling.now();
+                    let Some(conn_permit) = room.then(|| Arc::clone(&conn_permits).try_acquire_owned().ok()).flatten() else {
                         metrics::counter!("haldir_http_connections_shed_total").increment(1);
                         drop(per_ip_guard);
                         incoming.refuse();

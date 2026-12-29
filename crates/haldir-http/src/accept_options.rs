@@ -10,6 +10,8 @@ pub(crate) struct AcceptOptions {
     pub(crate) proxy_v2_timeout: Duration,
     pub(crate) tls_handshake_timeout: Duration,
     pub(crate) header_read_timeout: Duration,
+    /// So many always fit into the memory, and so many while there is enough of it.
+    pub(crate) few_connections: usize,
     pub(crate) max_connections: usize,
     pub(crate) max_connections_per_ip: Option<usize>,
     pub(crate) enable_http2: bool,

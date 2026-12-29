@@ -117,6 +117,12 @@ pub(crate) fn permits_within(memory_limit: Option<u64>, wanted: usize) -> usize 
     wanted.min(fit.max(16))
 }
 
+/// How many requests fit in at worst, if nothing is left for anything else.
+pub(crate) fn permits_at_worst(memory_limit: Option<u64>, with_http3: bool) -> usize {
+    let besides = if with_http3 { BESIDES_HTTP3 } else { BESIDES };
+    memory_limit.and_then(|limit| usize::try_from(limit.saturating_sub(besides) / PER_REQUEST).ok()).unwrap_or(usize::MAX)
+}
+
 /// What fails here only leaves the defaults of the system.
 pub(crate) fn bound_unsent(socket: &impl AsFd) {
     #[cfg(target_os = "linux")]
@@ -226,6 +232,8 @@ mod tests {
         assert_eq!(permits_within(Some(128 << 20), 1024), 64);
         assert_eq!(permits_within(Some(1 << 20), 1024), 16);
         assert_eq!(permits_within(Some(1 << 20), 4), 4);
+        // 1,024 came at once, twice as many as fit into half of the memory, and 236 of 268 MB were in use.
+        assert_eq!([(256, false), (512, false), (256, true), (512, true)].map(|(mb, http3)| permits_at_worst(Some(mb << 20), http3)), [320, 832, 128, 640]);
         let with_http3 = [100, 128, 192, 256, 384, 512, 1024].map(|mb| permits_within(Some(beside_http3(mb << 20)), 1024));
         assert_eq!(with_http3, [16, 32, 64, 128, 256, 341, 682]);
         assert_eq!([None, Some(128), Some(256), Some(512)].map(|mb| http3_connections_within(mb.map(|mb| mb << 20))), [usize::MAX, 64, 102, 512]);

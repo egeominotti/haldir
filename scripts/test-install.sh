@@ -60,6 +60,12 @@ printf '%s\n' "${help_out}" | grep -q 'egeominotti/haldir' || fail "--help missi
 dry_out="$("${INSTALL_SH}" --dry-run --version 0.1.0 --bin-dir "${TMP_ROOT}/dry")"
 printf '%s\n' "${dry_out}" | grep -qF "${ARCHIVE_NAME}" || fail "--dry-run missing archive name"
 unit_out="$("${INSTALL_SH}" --dry-run --systemd --version 0.1.0)"
+# In a container 50% would be half of the host.
+proc='ProcSubset=pid' memory='MemoryMax=50%'
+if systemd-detect-virt --container --quiet 2>/dev/null; then
+    proc='ProcSubset=all'
+    memory="MemoryMax=$(($(free -m | awk '/^Mem:/ { print $2 }') / 2))M"
+fi
 for key in \
     'ExecReload=/bin/kill -HUP $MAINPID' \
     'Type=exec' \
@@ -72,7 +78,7 @@ for key in \
     'ProtectKernelLogs=true' \
     'ProtectHostname=true' \
     'ProtectProc=invisible' \
-    'ProcSubset=pid' \
+    "${proc}" \
     'PrivateUsers=true' \
     'RestrictNamespaces=true' \
     'RestrictRealtime=true' \
@@ -84,7 +90,7 @@ for key in \
     'RemoveIPC=true' \
     'ReadWritePaths=/var/lib/haldir' \
     'CapabilityBoundingSet=' \
-    'MemoryMax=512M' \
+    "${memory}" \
     'TasksMax=256'
 do
     printf '%s\n' "${unit_out}" | grep -qF "${key}" || fail "--dry-run --systemd missing '${key}'"

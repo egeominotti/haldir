@@ -264,10 +264,10 @@
   {
     "id": "inline-places-under-siege-025",
     "category": "reliability-inline-proxy",
-    "description": "The inline proxy under attack and at full load: places (permits, connections, lobby) with a queue that prefers whoever has least, held memory bounded in the kernel and in Haldir with the number of permits from MemoryMax, makes way only for standing still, holding far more than others or wanting several things at a time for long, never because the app is slow, and nftables and unbans that survive a flushed ruleset.",
+    "description": "The inline proxy under attack and at full load: places (permits, connections, lobby) with a queue that prefers whoever has least, held memory bounded in the kernel and in Haldir with a number of permits that follows the memory of the service and of the machine, makes way only for standing still, holding far more than others or wanting several things at a time for long, never because the app is slow, and nftables and unbans that survive a flushed ruleset.",
     "verification": [
       "./scripts/verify-all.sh",
-      "cargo test -p haldir-http --test busy_site_real --test crowded_out_real --test seats_real --test held_memory_real --test slow_visitors_real --test flood_memory_real --test unread_answers_real --test http3_heads_real --test http3_streams_real --test slow_lines_http2_real --test slow_page_full_site_real --test last_parts_not_taken_real --locked",
+      "cargo test -p haldir-http --test busy_site_real --test crowded_out_real --test seats_real --test held_memory_real --test slow_visitors_real --test flood_memory_real --test unread_answers_real --test http3_heads_real --test http3_streams_real --test slow_lines_http2_real --test slow_page_full_site_real --test last_parts_not_taken_real --test memory_room_real --locked",
       "./scripts/e2e-proxmox.sh --local-source"
     ],
     "passes": true

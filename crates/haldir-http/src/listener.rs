@@ -4,16 +4,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use haldir_core::{
-    AdaptiveRateGuard, CognitiveTarpit, DeploymentMode, HaldirConfig, RouterLimits, RouterState,
-    ScriptProbeGuard,
-};
+use haldir_core::{AdaptiveRateGuard, CognitiveTarpit, DeploymentMode, HaldirConfig, RouterLimits, RouterState, ScriptProbeGuard};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 
 use crate::begin::Begin;
-use crate::buffers::{FastUploads, LARGEST_WINDOW, Windows, beside_http3, permits_within};
+use crate::buffers::{FastUploads, LARGEST_WINDOW, Windows, beside_http3, permits_at_worst, permits_within};
 use crate::inline_permit::InlineBulkhead;
+use crate::memory_room::{Ceiling, Memory, few_and_many};
 use crate::auth_check::{build_admin_router, build_check_router, build_control_admin_router};
 use crate::camouflage_probe::spawn_camouflage_probe;
 use crate::conn::{AcceptOptions, accept_loop, bind_std_listener};
@@ -24,13 +22,13 @@ use crate::reload::{HttpReloadHandle, register_policy_canaries};
 use crate::sentinel_client::{init_sentinel_channel, run_optional_bridge};
 use crate::standalone::build_standalone_router;
 use crate::sending::SendRoom;
-use crate::state::{
-    CachedWebBait, HttpConfigSnapshot, HttpDeps, HttpError, HttpServerConfig, HttpState,
-};
+use crate::state::{CachedWebBait, HttpConfigSnapshot, HttpDeps, HttpError, HttpServerConfig, HttpState};
 use crate::tls::{load_peer_tls_acceptor, load_quic_server_config, load_tls_acceptor};
 use crate::upstream::{Upstream, build_probe_client, parse_inline_upstream_url};
 
 const CONN_CAP_HEADROOM: usize = 64;
+/// When the machine has no more memory, there are only as many places as with a limit of so much.
+const SHORT_OF_MEMORY: u64 = 512 << 20;
 /// So many requests to traps may wait for their bodies.
 const TRAP_BODIES: usize = 64;
 
@@ -54,6 +52,7 @@ pub struct HaldirHttpServer {
     tls_handshake_timeout: Duration,
     header_read_timeout: Duration,
     idle_timeout: Duration,
+    few_connections: usize,
     max_connections: usize,
     windows: Windows,
     max_internal_connections: usize,
@@ -79,9 +78,7 @@ impl HaldirHttpServer {
                 (Some(acc), q)
             }
             (None, None) => (None, None),
-            _ => return Err(HttpError::InvalidConfig(
-                "both http.tls_cert_path and http.tls_key_path must be set together".to_owned(),
-            )),
+            _ => return Err(HttpError::InvalidConfig("both http.tls_cert_path and http.tls_key_path must be set together".to_owned())),
         };
         let (peer_tls_acceptor, (upstream_url, upstream_base_path)) = (
             match (cfg.policy.http.peer_tls_cert_path.as_deref(), cfg.policy.http.peer_tls_key_path.as_deref()) {
@@ -96,14 +93,17 @@ impl HaldirHttpServer {
         );
 
         let http_client = build_probe_client()?;
-        let memory_limit = cfg.memory_limit.map(|limit| if cfg.policy.http.enable_http3 { beside_http3(limit) } else { limit });
-        let permits = permits_within(memory_limit, cfg.policy.http.inline_proxy_permits);
+        let beside = |limit: u64| if cfg.policy.http.enable_http3 { beside_http3(limit) } else { limit };
+        let memory_limit = cfg.memory_limit.map(beside);
+        let memory = Memory::new(cfg.memory_limit, cfg.memory_in_use);
+        let wanted = cfg.policy.http.inline_proxy_permits;
+        let [fit, least] = [memory_limit, Some(beside(SHORT_OF_MEMORY))].map(|limit| permits_within(limit, wanted));
+        let [permits, most] = few_and_many(memory.as_ref(), [fit, least, permits_at_worst(cfg.memory_limit, cfg.policy.http.enable_http3)], wanted);
         let tarpit_permits = permits_within(memory_limit, cfg.policy.http.tarpit_permits);
-        if permits < cfg.policy.http.inline_proxy_permits && cfg.policy.mode == DeploymentMode::Inline {
-            tracing::info!(permits, wanted = cfg.policy.http.inline_proxy_permits, memory_limit = cfg.memory_limit,
-                "http.inline_proxy_permits is limited by the memory that this service may use");
+        if permits < wanted && cfg.policy.mode == DeploymentMode::Inline {
+            tracing::info!(permits, while_there_is_memory = most, wanted, memory_limit = cfg.memory_limit, "http.inline_proxy_permits is limited by the memory that this service may use");
         }
-        let bulkhead = || InlineBulkhead::new(permits, cfg.unread_response_timeout);
+        let bulkhead = || InlineBulkhead::new(Ceiling::new(permits, most, memory.clone()), fit, cfg.unread_response_timeout);
         let (inline_permits, inspect_permits) = (bulkhead(), bulkhead());
         let upstream = Upstream::new(upstream_url.as_deref().is_some_and(|url| url.starts_with("https:")), inline_permits.clone())?;
         let main_listener = bind_std_listener(&cfg.policy.http.listen_addr)?;
@@ -145,7 +145,7 @@ impl HaldirHttpServer {
         let connections = |requests: usize, tarpits: usize| {
             cfg.max_connections.unwrap_or_else(|| requests.saturating_add(tarpits).saturating_add(CONN_CAP_HEADROOM)).max(1)
         };
-        let max_connections = connections(permits, tarpit_permits);
+        let [few_connections, max_connections] = [permits, most].map(|requests| connections(requests, tarpit_permits));
         // A front proxy keeps many for later, and they cost little.
         let max_internal_connections = connections(cfg.policy.http.inline_proxy_permits, cfg.policy.http.tarpit_permits);
         let startup_tarpit = Arc::new(CognitiveTarpit::with_template(
@@ -164,7 +164,7 @@ impl HaldirHttpServer {
             startup_policy.sentinel.enabled, startup_policy.sentinel.queue_capacity,
         );
         let state = HttpState {
-            inline_permits, inspect_permits, fast_uploads: FastUploads::new(), send_room: SendRoom::within(memory_limit), begin: Begin::within(memory_limit, cfg.unread_response_timeout),
+            memory, inline_permits, inspect_permits, fast_uploads: FastUploads::new(), send_room: SendRoom::within(memory_limit), begin: Begin::within(memory_limit, cfg.unread_response_timeout),
             tarpit_permits: Arc::new(Semaphore::new(tarpit_permits)), trap_bodies: Arc::new(Semaphore::new(TRAP_BODIES)),
             persist_permits: Arc::new(Semaphore::new(cfg.persist_permits.max(1))),
             config: Arc::new(ArcSwap::from_pointee(config_snapshot)),
@@ -191,7 +191,7 @@ impl HaldirHttpServer {
             local_addr, admin_addr, check_addr, peer_addr, proxy_v2_read_timeout: cfg.proxy_v2_read_timeout,
             tls_handshake_timeout: cfg.tls_handshake_timeout.max(Duration::from_millis(1)),
             header_read_timeout: cfg.header_read_timeout.max(Duration::from_millis(1)),
-            idle_timeout: cfg.idle_timeout.max(Duration::from_millis(1)), windows: Windows::within(memory_limit), max_connections, max_internal_connections,
+            idle_timeout: cfg.idle_timeout.max(Duration::from_millis(1)), windows: Windows::within(memory_limit), few_connections, max_connections, max_internal_connections,
         })
     }
 
@@ -233,13 +233,13 @@ impl HaldirHttpServer {
         let main_opts = AcceptOptions {
             proxy_v2_enabled, proxy_v2_timeout: self.proxy_v2_read_timeout,
             tls_handshake_timeout: self.tls_handshake_timeout, header_read_timeout: self.header_read_timeout,
-            max_connections: self.max_connections, max_connections_per_ip: Some(max_connections_per_ip),
+            few_connections: self.few_connections, max_connections: self.max_connections, max_connections_per_ip: Some(max_connections_per_ip),
             enable_http2, idle_timeout: self.idle_timeout, enforce_peer_allowlist: false, unread_timeout: (mode == DeploymentMode::Inline).then(|| self.state.inline_permits.unread_timeout()),
             windows: self.windows, protocol_window: LARGEST_WINDOW,
         };
         let internal_opts = AcceptOptions {
             proxy_v2_enabled: false, max_connections_per_ip: None, enable_http2: false, unread_timeout: None,
-            max_connections: self.max_internal_connections, ..main_opts
+            few_connections: self.max_internal_connections, max_connections: self.max_internal_connections, ..main_opts
         };
         let tls_slot = Some(Arc::clone(&self.state.tls_acceptor));
         let h3_fut = async {
