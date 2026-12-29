@@ -45,10 +45,25 @@ fn main() -> ExitCode {
     }
 }
 
+/// Threads for the work of the daemon. Each processor gets one, and on a machine with very many that was more
+/// than the service may start (`TasksMax=256` of the unit, `pids_limit: 128` of `docker-compose.yml`): it
+/// ended at each start. Below half of the smaller limit, so that there is room for the other threads.
+const MAX_WORKERS: usize = 60;
+
+/// `None` leaves it to Tokio, which reads `TOKIO_WORKER_THREADS`: who sets that has a reason.
+fn worker_threads(processors: usize, chosen: bool) -> Option<usize> {
+    (processors > MAX_WORKERS && !chosen).then_some(MAX_WORKERS)
+}
+
 fn run_with_runtime<T, F: std::future::Future<Output = Result<T, CliError>>>(
     fut: F,
 ) -> Result<T, CliError> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    let processors = std::thread::available_parallelism().map_or(1, usize::from);
+    if let Some(workers) = worker_threads(processors, std::env::var_os("TOKIO_WORKER_THREADS").is_some()) {
+        builder.worker_threads(workers);
+    }
+    let rt = builder
         .enable_all()
         .build()
         .map_err(|err| CliError::TaskJoin(format!("failed to build tokio runtime: {err}")))?;
@@ -198,5 +213,19 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
         Commands::Tetragon { action } => dispatch_tetragon(action),
         Commands::Peer { action } => run_with_runtime(dispatch_peer(action)),
         Commands::Sandbox(args) => dispatch_sandbox(args),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn very_many_processors_do_not_get_a_thread_each_unless_the_operator_says_so() {
+        for (processors, chosen, workers) in
+            [(1, false, None), (60, false, None), (61, false, Some(60)), (384, false, Some(60)), (384, true, None)]
+        {
+            assert_eq!(worker_threads(processors, chosen), workers, "{processors} processors, chosen: {chosen}");
+        }
     }
 }

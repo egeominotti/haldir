@@ -143,7 +143,7 @@ impl Site {
         fs::write(self.file("haldir.toml"), self.config(policy)).expect("config");
     }
 
-    fn haldir(&self, args: &[&str]) -> Command {
+    pub fn haldir(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_haldir"));
         // A program in `bin` goes first.
         let path = format!("{}:{}", self.file("bin").display(), std::env::var("PATH").unwrap_or_default());
@@ -158,12 +158,19 @@ impl Site {
 
     /// Starts the daemon with a new log, without waiting for it.
     pub fn launch(&self) -> Daemon {
+        self.launch_as(self.haldir(&["run", "--quiet"]))
+    }
+
+    pub fn launch_as(&self, mut command: Command) -> Daemon {
         let log = fs::File::create(self.file("log")).expect("log");
-        Daemon(self.haldir(&["run", "--quiet"]).stdout(Stdio::null()).stderr(log).spawn().expect("start"))
+        Daemon(command.stdout(Stdio::null()).stderr(log).spawn().expect("start"))
     }
 
     pub fn start(&self) -> Daemon {
-        let mut daemon = self.launch();
+        self.started(self.launch())
+    }
+
+    pub fn started(&self, mut daemon: Daemon) -> Daemon {
         self.until("the daemon runs", || {
             assert!(daemon.0.try_wait().expect("wait").is_none(), "the daemon has ended: {}", self.log());
             self.log().contains("haldir runtime started")
