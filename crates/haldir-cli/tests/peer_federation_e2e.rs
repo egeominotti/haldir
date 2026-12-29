@@ -10,7 +10,7 @@ use haldir_cli::{
 };
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord, ContainmentState,
-    DeploymentMode, EnforcementAction, EnforcementCommand, HaldirConfig, KeyRing,
+    DeploymentMode, EnforcementAction, EnforcementCommand, HaldirConfig, KeyRing, PeerUnbanTarget,
     derive_peer_node_id,
 };
 use haldir_enforce::{
@@ -759,6 +759,32 @@ async fn start_node(cfg: HaldirConfig, secrets: LoadedSecrets) -> HaldirRuntime 
     HaldirRuntime::start(cfg, secrets, RuntimeOptions { quiet: true, install_metrics: false })
         .await
         .expect("start node")
+}
+
+/// A node may have been switched to shadow mode while it had bans. It goes on enforcing those, so an
+/// unban for the whole cluster has to lift them there as well, and may not be reported as done otherwise.
+#[tokio::test]
+async fn test_unban_from_a_peer_lifts_the_ban_of_a_node_in_shadow_mode() {
+    let dir = TempDir::new().expect("tempdir");
+    let secret = b"unban-in-shadow-shared-secret-0123456789".to_vec();
+    let db = dir.path().join("b.db");
+    let rt = start_node(make_node_cfg(&db, Vec::new(), Vec::new(), false), make_secrets(0xBB, &secret)).await;
+    let banned: IpAddr = "203.0.113.71".parse().expect("ip");
+    enqueue_action(&rt, ActorKey::Ip(banned), drop_ip("203.0.113.71"), 1).await;
+    rt.shutdown().await.expect("stop");
+
+    let rt = start_node(make_node_cfg(&db, Vec::new(), Vec::new(), true), make_secrets(0xBB, &secret)).await;
+    let verdict = |rt: &HaldirRuntime| rt.ban_table().check(&ActorKey::Ip(banned), None, now_ms());
+    assert_eq!(verdict(&rt), BanVerdict::Drop, "shadow mode does not end a ban");
+
+    let peers = vec![format!("http://{}", rt.peer_addr().expect("peer addr"))];
+    let cfg = make_node_cfg(&dir.path().join("a.db"), peers, Vec::new(), false);
+    let client = build_peer_mesh_client_for_config(&cfg, &make_secrets(0xAA, &secret)).expect("client").expect("peers");
+    let outcome = client.push_unban(PeerUnbanTarget::Ip(banned), now_ms()).await;
+    assert!(outcome.iter().all(|peer| peer.ok), "{outcome:?}");
+    assert_eq!(verdict(&rt), BanVerdict::Allow, "reported as lifted: {outcome:?}");
+    assert_eq!(rt.store().list_active_enforcements(now_ms(), 10).expect("rows"), [], "it comes back with a restart");
+    rt.shutdown().await.expect("stop");
 }
 
 /// The puller side of anti-entropy, driven pass by pass against real peers.

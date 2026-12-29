@@ -62,10 +62,7 @@ pub(crate) async fn handle_peer_unban(
         return (StatusCode::BAD_REQUEST, "invalid peer unban envelope").into_response();
     }
 
-    let (shadow_mode, revoked_nodes) = {
-        let policy = state.policy();
-        (policy.shadow_mode, policy.http.peer_revoked_node_ids.clone())
-    };
+    let revoked_nodes = state.policy().http.peer_revoked_node_ids.clone();
     if is_peer_node_revoked(&req.origin_node_id, &revoked_nodes) {
         metrics::counter!("haldir_peer_sync_revoked_rejected_total", "layer" => "node_id")
             .increment(1);
@@ -75,10 +72,8 @@ pub(crate) async fn handle_peer_unban(
     if req.origin_node_id.eq_ignore_ascii_case(&self_id) {
         return (StatusCode::OK, Json(json!({ "status": "ignored_self" }))).into_response();
     }
-    if shadow_mode {
-        return (StatusCode::ACCEPTED, Json(json!({ "status": "shadow" }))).into_response();
-    }
 
+    // In shadow mode as well: the bans from before it are still in force.
     let (target_label, target) = match canonicalize_peer_unban_target(&req.target) {
         PeerUnbanTarget::Ip(ip) => (ip.to_string(), IpNet::from(ip)),
         PeerUnbanTarget::Cidr(cidr) => (cidr.to_string(), cidr),
