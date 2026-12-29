@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 use haldir_core::HaldirConfig;
 
 use crate::doctor_cmd::DoctorCheck;
+use crate::doctor_directories::closed_directory_message;
+#[cfg(unix)]
+use crate::doctor_directories::first_closed_directory;
 use crate::ops_cmd::{resolve_sqlite_path_for_config, sqlite_path_beside_config};
 
 /// Non-root POSIX service identity resolved from systemd unit / `/etc/passwd` / `/etc/group`.
@@ -84,11 +87,8 @@ pub fn evaluate_service_file_access(
     parent: Option<(u32, u32, u32)>, svc: &ServiceIdentity,
 ) -> Option<String> {
     if let Some((p_uid, p_gid, p_mode)) = parent && !can_identity_traverse_dir(p_uid, p_gid, p_mode, svc) {
-        let dir_d = path.parent().unwrap_or_else(|| Path::new(".")).display();
-        return Some(format!(
-            "{label} parent directory `{dir_d}` (mode {:04o}, uid={p_uid} gid={p_gid}) is NOT traversable by service user `{}` (uid={} gid={}); SIGHUP reload/restart will fail with EACCES — fix: chown root:{} {dir_d} && chmod 0750 {dir_d}",
-            p_mode & 0o777, svc.username, svc.uid, svc.primary_gid, svc.username
-        ));
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        return Some(closed_directory_message(label, dir, (p_uid, p_gid, p_mode), svc));
     }
     if !can_identity_read_file(file_uid, file_gid, file_mode, svc) {
         let p = path.display();
@@ -181,10 +181,9 @@ fn check_service_user_readability(
     let mut errors = Vec::new();
     let check_path = |label: &str, path: &Path, errors: &mut Vec<String>| {
         let Ok(meta) = fs::metadata(path) else { return };
-        let parent = path.parent().filter(|p| !p.as_os_str().is_empty())
-            .and_then(|p| fs::metadata(p).ok())
-            .map(|m| (m.uid(), m.gid(), m.mode()));
-        if let Some(msg) = evaluate_service_file_access(label, path, meta.uid(), meta.gid(), meta.mode(), parent, &svc) {
+        if let Some((dir, owner)) = first_closed_directory(path, &svc) {
+            errors.push(closed_directory_message(label, &dir, owner, &svc));
+        } else if let Some(msg) = evaluate_service_file_access(label, path, meta.uid(), meta.gid(), meta.mode(), None, &svc) {
             errors.push(msg);
         }
     };

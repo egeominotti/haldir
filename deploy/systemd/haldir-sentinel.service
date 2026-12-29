@@ -1,6 +1,6 @@
 [Unit]
 Description=Haldir Sentinel Edge AI behavioral micro-sidecar
-Documentation=https://github.com/kernelvoid/haldir
+Documentation=https://github.com/egeominotti/haldir
 After=local-fs.target
 Before=haldir.service
 

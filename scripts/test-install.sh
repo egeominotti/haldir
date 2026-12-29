@@ -861,6 +861,14 @@ PROXY_SINGLE_DIR="${TMP_ROOT}/proxy-single"
 [[ -s "${PROXY_SINGLE_DIR}/nginx.conf" ]] || fail "--proxy nginx --proxy-out did not write nginx.conf"
 [[ ! -e "${PROXY_SINGLE_DIR}/caddy.conf" ]] || fail "--proxy nginx --proxy-out unexpectedly wrote caddy.conf"
 
+# An operator's own changes to a snippet survive the next run.
+echo '# our server_name' >> "${PROXY_SINGLE_DIR}/nginx.conf"
+cp "${PROXY_SINGLE_DIR}/nginx.conf" "${TMP_ROOT}/nginx-of-the-operator"
+"${INSTALL_SH}" --dry-run --proxy nginx --proxy-out "${PROXY_SINGLE_DIR}" --version 0.1.0 >/dev/null 2>"${TMP_ROOT}/proxy-kept"
+cmp -s "${PROXY_SINGLE_DIR}/nginx.conf" "${TMP_ROOT}/nginx-of-the-operator" || fail "a second run overwrote a changed proxy snippet"
+cmp -s "${PROXY_SINGLE_DIR}/nginx.conf.new" "${TMP_ROOT}/expected-nginx.conf" || fail "the snippet of the new version is missing"
+grep -qF "Kept ${PROXY_SINGLE_DIR}/nginx.conf" "${TMP_ROOT}/proxy-kept" || fail "nobody was told about the kept snippet"
+
 PROXY_NONE_DIR="${TMP_ROOT}/proxy-none"
 "${INSTALL_SH}" --dry-run --proxy none --proxy-out "${PROXY_NONE_DIR}" --version 0.1.0 >/dev/null
 [[ ! -e "${PROXY_NONE_DIR}/nginx.conf" ]] || fail "--proxy none --proxy-out unexpectedly wrote nginx.conf"

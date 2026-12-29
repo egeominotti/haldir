@@ -1357,6 +1357,11 @@ write_proxy_snippets() {
 
     for p_name in $proxy_list; do
         dest_file="${out_dir%/}/${p_name}.conf"
+        # The file may be in use, with the names and addresses of the site in it.
+        if [ -e "$dest_file" ] && ! render_proxy_snippet "$p_name" | cmp -s - "$dest_file"; then
+            dest_file="${dest_file}.new"
+            warn "Kept ${dest_file%.new}, which differs from the snippet of this version; the snippet is in $dest_file"
+        fi
         render_proxy_snippet "$p_name" > "$dest_file"
         chmod 0644 "$dest_file"
         if [ "$apply_owner" -eq 1 ]; then

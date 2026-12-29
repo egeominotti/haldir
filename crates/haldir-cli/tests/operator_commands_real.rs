@@ -549,3 +549,21 @@ async fn systemd_can_reload_a_daemon_without_metrics() {
     let out = tokio::task::spawn_blocking(move || cmd.output().expect("run haldir")).await.expect("join");
     assert!(out.status.success(), "{}", stderr(&out));
 }
+
+/// The daemon has metrics, but they are not where the file says: that is no reason to call the reload a success.
+#[tokio::test]
+async fn systemd_hears_when_nobody_knows_what_a_daemon_with_metrics_did() {
+    let mut node = Node::new(unused_addr().await);
+    let daemon = node.run_daemon().await;
+    let pid = daemon.0.id().to_string();
+    let text = std::fs::read_to_string(&node.cfg_path).expect("read");
+    let elsewhere = unused_addr().await.to_string();
+    let changed = text.replace(&node.cfg.http.admin_listen_addr, &elsewhere);
+    assert_ne!(changed, text);
+    std::fs::write(&node.cfg_path, changed).expect("write");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_haldir"));
+    cmd.args(["reload", "--pid", &pid, "--config"]).arg(&node.cfg_path).env("MAINPID", &pid);
+    let out = tokio::task::spawn_blocking(move || cmd.output().expect("run haldir")).await.expect("join");
+    assert!(!out.status.success(), "reported as done: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(stderr(&out).contains("it is unknown whether the daemon applied"), "{}", stderr(&out));
+}

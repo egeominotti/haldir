@@ -16,6 +16,8 @@ use crate::top::discovery::normalize_connect_host;
 /// How long the daemon may take: it also brings the new allowlist into the firewall drivers.
 const RELOAD_PATIENCE: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// A busy daemon may miss the first question, and without its counters from before the signal nobody can tell.
+const FIRST_POLLS: usize = 3;
 
 /// Structured output emitted by `haldir reload` when the daemon has applied the configuration.
 #[derive(Debug, Clone, Serialize)]
@@ -41,7 +43,15 @@ pub async fn run_reload_cmd(
     let (cfg_path, cfg) = load_located_config(explicit_config)?;
     let metrics_url =
         format!("http://{}/metrics", normalize_connect_host(&cfg.http.admin_listen_addr));
-    let (online, before, note) = poll_metrics(&metrics_url).await;
+    let metrics_are_on = cfg.http.enabled && cfg.observability.metrics_enabled;
+    let (mut online, mut before, mut note) = poll_metrics(&metrics_url).await;
+    for _ in 1..FIRST_POLLS {
+        if online || !metrics_are_on {
+            break;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+        (online, before, note) = poll_metrics(&metrics_url).await;
+    }
 
     let (method, pid) = send_sighup_to_daemon(explicit_pid)?;
     let answer = if online { wait_for_answer(&metrics_url, &before).await } else { Answer::None(note) };
@@ -59,7 +69,7 @@ pub async fn run_reload_cmd(
             cfg_path.display()
         ))),
         // Without metrics nobody can tell, and the unit of a daemon that is set up that way must not fail for it.
-        Answer::None(_) if !online && called_by_systemd() => Ok(ReloadCmdOutput {
+        Answer::None(_) if !metrics_are_on && called_by_systemd() => Ok(ReloadCmdOutput {
             status: "unknown",
             config_path: cfg_path.display().to_string(),
             method,
