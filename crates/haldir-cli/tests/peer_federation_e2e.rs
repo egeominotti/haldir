@@ -787,6 +787,33 @@ async fn test_unban_from_a_peer_lifts_the_ban_of_a_node_in_shadow_mode() {
     rt.shutdown().await.expect("stop");
 }
 
+/// The peer has a ban of the whole network, and the node where the operator works has not. The address was
+/// reported as lifted there.
+#[tokio::test]
+async fn test_unban_from_a_peer_names_the_wider_ban_that_still_applies_there() {
+    let dir = TempDir::new().expect("tempdir");
+    let secret = b"unban-below-a-network-ban-0123456789abcd".to_vec();
+    let rt = start_node(make_node_cfg(&dir.path().join("b.db"), Vec::new(), Vec::new(), false), make_secrets(0xBB, &secret)).await;
+    let banned: IpAddr = "203.0.113.71".parse().expect("ip");
+    let net: ipnet::IpNet = "203.0.113.0/24".parse().expect("net");
+    enqueue_action(&rt, ActorKey::Ip(banned), drop_ip("203.0.113.71"), 1).await;
+    enqueue_action(&rt, ActorKey::Ip(net.network()), EnforcementAction::DropCidr { cidr: net, ttl_secs: 3_600 }, 2).await;
+    assert!(wait_until(Duration::from_secs(5), || async { rt.ban_table().list_active(now_ms()).len() == 2 }).await);
+    let blocked = |rt: &HaldirRuntime| rt.ban_table().check(&ActorKey::Ip(banned), None, now_ms()) != BanVerdict::Allow;
+
+    let peers = vec![format!("http://{}", rt.peer_addr().expect("peer addr"))];
+    let cfg = make_node_cfg(&dir.path().join("a.db"), peers, Vec::new(), false);
+    let client = build_peer_mesh_client_for_config(&cfg, &make_secrets(0xAA, &secret)).expect("client").expect("peers");
+    let outcome = client.push_unban(PeerUnbanTarget::Ip(banned), now_ms()).await;
+    assert!(blocked(&rt), "a wider ban is lifted only when it is named");
+    assert!(outcome.iter().all(|peer| !peer.ok && peer.detail.contains("203.0.113.0/24")), "{outcome:?}");
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let outcome = client.push_unban(PeerUnbanTarget::Cidr(net), now_ms()).await;
+    assert!(!blocked(&rt) && outcome.iter().all(|peer| peer.ok), "{outcome:?}");
+    rt.shutdown().await.expect("stop");
+}
+
 /// The puller side of anti-entropy, driven pass by pass against real peers.
 struct Puller {
     cfg: HaldirConfig,

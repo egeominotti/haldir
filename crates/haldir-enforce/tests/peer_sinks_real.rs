@@ -18,6 +18,7 @@ use haldir_enforce::{
     BackoffConfig, OutboxWorker, PeerMeshClient, PeerSyncEnforcer, PeerTlsClientConfig,
 };
 use haldir_storage::SqliteStore;
+use serde_json::json;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -114,6 +115,29 @@ async fn cluster_unban_reports_every_peer_in_order_within_one_timeout() {
         .expect("peers are not asked one after the other");
     assert_eq!(outcomes.iter().map(|o| o.peer_url.clone()).collect::<Vec<_>>(), urls);
     assert_eq!(outcomes.iter().map(|o| o.ok).collect::<Vec<_>>(), [false, false, false, false, true]);
+}
+
+/// A peer that has lifted what was asked may still block the address, through a ban that the other nodes
+/// know nothing of. Older versions say nothing about it.
+#[tokio::test]
+async fn a_peer_that_still_blocks_the_target_is_not_reported_as_done() {
+    let answers = [
+        (json!({ "status": "unbanned", "still_covered_by": ["198.51.100.0/24"], "bans_inside": 0 }), false, "198.51.100.0/24"),
+        (json!({ "status": "unbanned", "still_covered_by": [], "bans_inside": 2 }), true, "2 ban"),
+        (json!({ "status": "unbanned", "not_lifted": [] }), true, "HTTP 202"),
+        (json!({ "status": "unbanned", "sent_by_a_later_version": 1 }), true, "HTTP 202"),
+    ];
+    for (answer, ok, detail) in answers {
+        let shown = answer.to_string();
+        let app = Router::new().fallback(post(move || async move { (StatusCode::ACCEPTED, axum::Json(answer)) }));
+        let client = PeerMeshClient::new(
+            &[serve(app).await], SECRET.to_vec(), "node-a".to_owned(), PEER_TIMEOUT, &PeerTlsClientConfig::default(), None,
+        )
+        .expect("mesh client");
+        let outcome = client.push_unban(PeerUnbanTarget::Ip("198.51.100.7".parse().expect("ip")), 1_000).await;
+        assert_eq!(outcome[0].ok, ok, "{shown}: {outcome:?}");
+        assert!(outcome[0].detail.contains(detail), "{shown}: {outcome:?}");
+    }
 }
 
 /// `http://host/n10` starts with `http://host/n1`, so node 10 was asked through node 1.

@@ -110,6 +110,7 @@ pub async fn dispatch_unban(
                 let _ = writeln!(text, "  peer {} -> {result} ({})", p.peer_url, p.detail);
             }
             print_text(&text)?;
+            print_bans_inside(&out.local)?;
         }
         let failed = (out.peers_failed > 0)
             .then(|| format!("cluster unban failed on {} peer(s)", out.peers_failed));
@@ -123,14 +124,18 @@ pub async fn dispatch_unban(
             "{} {} (memory_removed={}, storage_removed={}, live_daemon_notified={})\n",
             out.status, out.ip, out.memory_removed, out.storage_removed, out.live_daemon_notified
         ))?;
-        if out.status == "unbanned" && out.bans_inside > 0 {
-            print_text(&format!(
-                "note: {} ban(s) on addresses or smaller networks inside {} still apply, see `haldir bans list`\n",
-                out.bans_inside, out.ip
-            ))?;
-        }
+        print_bans_inside(&out)?;
     }
     unban_result(&out, None)
+}
+
+/// A network without a ban of its own is an error instead, see [`unban_result`].
+fn print_bans_inside(out: &UnbanOutput) -> Result<(), CliError> {
+    if out.status != "unbanned" || out.bans_inside == 0 { return Ok(()); }
+    print_text(&format!(
+        "note: {} ban(s) on addresses or smaller networks inside {} still apply, see `haldir bans list`\n",
+        out.bans_inside, out.ip
+    ))
 }
 
 /// An unban is a failure as long as something keeps blocking the target, or `peers_failed`.

@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **WAF: JSON labelled as a picture or a file was not read**, although many apps parse it all the same. A body that starts with `{` or `[` is, so JSON files that are uploaded that way are inspected too. Other uploads are passed on after their first bytes, as before.
 - **WAF: the names of fields.** SQL, scripts and commands in the keys of JSON were not found, nor were NoSQL operators behind 256 list fields (`a[]=1&…&user[$ne]=1`) or without a value (`user[$ne]`).
 - **WAF: ordinary text that was blocked:** a table with a column `id` (`| id | integer |`, `name;id;price`), `time.sleep(5)` and `Thread.sleep(1000)` in a post, `Go to step 2; select "Bank transfer"`, `European Union Select Committee 2016`, `JavaScript:ES6`, and templates with `{% import "macros.html" as macros %}`.
+- **`haldir unban --cluster` reported a peer as OK although it still blocked the address** through a wider ban that only the peer has. The peer counts as failed now, with the network to lift. Peers with an older version do not tell yet.
 
 ## [0.3.14] - 2026-12-29
 

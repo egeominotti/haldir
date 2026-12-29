@@ -2,6 +2,7 @@
 
 use futures_util::future::join_all;
 use haldir_core::{PEER_SYNC_VERSION, PEER_UNBAN_PATH, PeerUnbanRequest, PeerUnbanTarget};
+use ipnet::IpNet;
 use serde::Deserialize;
 
 use super::{PeerBaseEndpoint, PeerCallOutcome, PeerMeshClient, read_bounded_bytes};
@@ -9,11 +10,18 @@ use crate::{EnforceError, NotLifted};
 
 const MAX_UNBAN_RESPONSE_BYTES: usize = 64 * 1024;
 
-/// The part of a peer's answer that tells whether its drivers still block the target.
+/// The part of a peer's answer that tells what still blocks the target there. Older versions leave
+/// some of it out.
 #[derive(Default, Deserialize)]
 struct PeerUnbanned {
     #[serde(default)]
     not_lifted: Vec<NotLifted>,
+    /// Wider bans, which this node may know nothing of.
+    #[serde(default)]
+    still_covered_by: Vec<IpNet>,
+    /// Bans on addresses or smaller networks inside.
+    #[serde(default)]
+    bans_inside: usize,
 }
 
 impl PeerMeshClient {
@@ -56,15 +64,20 @@ impl PeerMeshClient {
     /// Returns whether nothing on `peer` blocks the target any more, and what it answered.
     async fn unban_on(&self, peer: &PeerBaseEndpoint, body: &[u8]) -> Result<(bool, String), EnforceError> {
         let resp = self.signed_request(peer, "POST", PEER_UNBAN_PATH, Some(body)).await?;
-        let status = format!("HTTP {}", resp.status().as_u16());
-        // The peer has accepted the unban. Older versions do not say anything about their drivers.
+        let mut detail = format!("HTTP {}", resp.status().as_u16());
+        // The peer has accepted the unban, also if the rest of its answer cannot be read.
         let answer = read_bounded_bytes(resp, MAX_UNBAN_RESPONSE_BYTES).await.unwrap_or_default();
         let unbanned: PeerUnbanned = serde_json::from_slice(&answer).unwrap_or_default();
-        if unbanned.not_lifted.is_empty() {
-            return Ok((true, status));
+        let ok = unbanned.not_lifted.is_empty() && unbanned.still_covered_by.is_empty();
+        let mut add = |what: &str, names: Vec<String>, by: &str| {
+            if !names.is_empty() { detail.push_str(&format!(", {what} {}", names.join(by))); }
+        };
+        add("still blocked by the ban of", unbanned.still_covered_by.iter().map(ToString::to_string).collect(), ", ");
+        let not_lifted = unbanned.not_lifted.iter().map(|failed| format!("{}: {}", failed.driver, failed.reason));
+        add("not lifted yet by", not_lifted.collect(), "; ");
+        if unbanned.bans_inside > 0 {
+            detail.push_str(&format!(", {} ban(s) inside it still apply", unbanned.bans_inside));
         }
-        let failed: Vec<String> =
-            unbanned.not_lifted.iter().map(|f| format!("{}: {}", f.driver, f.reason)).collect();
-        Ok((false, format!("{status}, not lifted yet by {}", failed.join("; "))))
+        Ok((ok, detail))
     }
 }

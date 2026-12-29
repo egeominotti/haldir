@@ -266,10 +266,12 @@ async fn bans_inside_an_unbanned_network_are_mentioned() {
     assert!(!cli.status.success(), "nothing was lifted and an address inside is still blocked");
 
     // Lifting the network ban itself is a success; the narrower ones are kept on purpose.
-    let live = Live::start(&[drop_ip_action(ATTACKER), drop_net_action(net)]).await;
-    let cli = haldir_unban(&live.cfg_path, &[net]).await;
-    let stdout = String::from_utf8_lossy(&cli.stdout);
-    assert!(cli.status.success() && stdout.contains("unbanned") && stdout.contains("1 ban"), "{stdout}");
+    for args in [vec![net], vec![net, "--cluster"]] {
+        let live = Live::start(&[drop_ip_action(ATTACKER), drop_net_action(net)]).await;
+        let cli = haldir_unban(&live.cfg_path, &args).await;
+        let stdout = String::from_utf8_lossy(&cli.stdout);
+        assert!(cli.status.success() && stdout.contains("unbanned") && stdout.contains("1 ban"), "{args:?}: {stdout}");
+    }
 }
 
 #[tokio::test]

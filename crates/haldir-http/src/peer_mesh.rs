@@ -23,7 +23,7 @@ use crate::peer_auth::{is_valid_node_id, verify_peer_request_auth};
 use crate::peer_tls_verify::inspect_pem_cert_serial_and_days;
 use crate::persist::now_unix_ms;
 use crate::state::HttpState;
-use crate::unban::lift_bans;
+use crate::unban::{lift_bans, remaining_bans};
 
 const MAX_PEER_UNBAN_BODY_BYTES: usize = 8 * 1024;
 /// Well below the default `enforce.peer_timeout_ms` of the node that asks.
@@ -86,6 +86,9 @@ pub(crate) async fn handle_peer_unban(
         }
     };
 
+    // The node that asks may know nothing of a wider ban that this one has.
+    let remaining = remaining_bans(&state, target).await;
+
     metrics::counter!("haldir_peer_unban_received_total").increment(1);
     warn!(
         target: "haldir::audit",
@@ -105,6 +108,8 @@ pub(crate) async fn handle_peer_unban(
             "memory_removed": unbanned.memory_removed,
             "storage_removed": unbanned.storage_removed,
             "not_lifted": unbanned.not_lifted,
+            "still_covered_by": remaining.covering.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "bans_inside": remaining.inside,
         })),
     )
         .into_response()
