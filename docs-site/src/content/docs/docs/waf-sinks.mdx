@@ -207,7 +207,7 @@ All enforcement commands persist atomically to SQLite WAL and deliver asynchrono
   <TabItem label="Cloudflare Lists">
 Pushes confirmed `DropIp` addresses and `DropCidr` prefixes to `POST /accounts/{id}/rules/lists/{list_id}/items` after checking allowlists. List items have no expiry, so Haldir deletes them when the ban is lifted, and at most about a minute after it ends. It only deletes items whose comment begins with `haldir:`.
 
-The API token must be allowed to read the list as well as to edit it (**Account Filter Lists: Read** and **Edit**). Without read access bans still arrive, but they stay on the list, and the log says so.
+The API token must be allowed to read the list as well as to edit it (**Account Filter Lists: Read** and **Edit**). Without read access bans still arrive, but they stay on the list, and the log says so. Cloudflare accepts a ban before it looks for room on the list. If there is none, the log says so when the next ban is lifted or ends; the ban is then in force on your machine only.
 
 ```toml title="haldir.toml"
 [enforce]

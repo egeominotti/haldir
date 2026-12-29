@@ -46,3 +46,4 @@ loom = "0.7"
 rusqlite = { workspace = true, features = ["bundled"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }

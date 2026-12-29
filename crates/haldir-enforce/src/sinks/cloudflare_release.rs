@@ -14,6 +14,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::{RequestBuilder, StatusCode, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use tracing::warn;
 
 use super::{CloudflareListEnforcer, ITEM_MARK, validate_id_segment};
 use crate::EnforceError;
@@ -101,7 +102,10 @@ impl CloudflareListEnforcer {
     }
 
     async fn release_items(&self, releases: &[Release]) -> Result<StillBanned, EnforceError> {
-        self.last_operation_failed().await?;
+        // Usually a ban, for which there was no room on the list.
+        if let Some(reason) = self.last_operation_failed().await? {
+            warn!(reason = %sanitize_secret(&reason, &self.api_token), "Cloudflare accepted a change of the list and did not carry it out: the last ban is in force here, but not at Cloudflare");
+        }
         let targets: HashMap<IpNet, bool> = releases.iter().map(|r| (r.target, r.unban)).collect();
         let (ids, kept) = self.find_items(&targets).await?;
         for ids in ids.chunks(ITEMS_PER_DELETE) {

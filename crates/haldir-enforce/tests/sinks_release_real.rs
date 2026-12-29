@@ -72,6 +72,7 @@ struct List {
     deleted: usize,
     page: usize,
     fail_deletes: bool,
+    is_full: bool,
 }
 
 enum Change {
@@ -170,6 +171,10 @@ async fn operation(State(list): State<Shared>, Path(id): Path<String>) -> (Statu
         let result = json!({ "id": id, "status": "failed", "error": "list is locked" });
         return (StatusCode::OK, json!({ "result": result }).to_string());
     }
+    if list.is_full && matches!(change, Change::Add(_)) {
+        let result = json!({ "id": id, "status": "failed", "error": "too many items" });
+        return (StatusCode::OK, json!({ "result": result }).to_string());
+    }
     list.apply(change);
     (StatusCode::OK, json!({ "result": { "id": id, "status": "completed" } }).to_string())
 }
@@ -243,6 +248,34 @@ async fn a_change_that_cloudflare_accepts_and_then_fails_is_an_error() {
     let refused = CloudflareListEnforcer::new("acct", "list", "read-nothing", Some("http://127.0.0.1:9")).expect("sink");
     let err = release(&refused, &[unban("203.0.113.7/32")]).await.expect_err("no answer");
     assert!(!err.contains("read-nothing"), "{err}");
+}
+
+/// Cloudflare accepts a ban before it knows whether there is room for it. Nobody heard of it if there was none.
+#[tokio::test]
+async fn a_ban_that_cloudflare_accepts_and_then_drops_is_reported() {
+    let (list, sink) = cloudflare().await;
+    look(&list).is_full = true;
+    sink.execute(&drop_ip("203.0.113.7", now_ms(), 3_600)).await.expect("accepted");
+    let log = Log::default();
+    let to = log.clone();
+    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || to.clone()).finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    release(sink.as_ref(), &[unban("198.51.100.1/32")]).await.expect("release");
+    drop(guard);
+    let text = String::from_utf8(log.0.lock().expect("lock").clone()).expect("text");
+    assert!(text.contains("WARN") && text.contains("too many items"), "{text}");
+}
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("lock").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
 /// Bans that end one after the other would have the whole list read every second. After too many

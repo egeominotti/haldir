@@ -9,7 +9,9 @@ A fault injected during the siege (a renewed certificate that the service could 
 - **The unit calls `haldir reload`** (`scripts/install.sh`), which waits for the counters of the daemon. systemd passes `MAINPID` to that command only, and with it a daemon without metrics is no failure (`reload_cmd.rs`). An older program with the new unit works as well.
 - **No copy of the private key is kept** for a start with broken files. That was considered and left out: a key that the operator has replaced must not live on somewhere else.
 - **`site_certificate.rs`** has the check of `doctor` and the metric, which is set only after the listeners have taken the files.
-- **ARM64**: the job `rust-arm64` runs the suite on hardware of GitHub (1,580 tests passed). Cloudflare is still not tried live: it needs an account.
+- **ARM64**: the job `rust-arm64` runs the suite on hardware of GitHub (1,580 tests passed). 
+- **Cloudflare is still not tried live**: it needs an account. The four calls were compared with the OpenAPI schema and the documentation of Cloudflare on 2026-12-29 and agree with them. That showed that a ban which Cloudflare accepts and drops later was not reported; it is now (unreleased).
+- **Siege of the published `v0.3.14`** (four rounds in changing order, half of 4 GB, on a host with other work): 1,578 of 1,788 pages (88 %), `v0.3.13` 1,603 of 1,824 (88 %), no restart.
 
 ## Where It Had Never Run (`v0.3.13`)
 

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Cloudflare: a ban that was accepted and then not put on the list, for example because it is full, was not reported.** The log has a warning with the reason now. The ban was and is in force on the machine itself.
+
 ## [0.3.14] - 2026-12-29
 
 A renewed certificate that Haldir cannot use is noticed at once, instead of when the old one expires or at the next restart.
