@@ -22,7 +22,7 @@ No. Maze pages are computed from the request path with `blake3` and `ChaCha8Rng`
 
 ## Will Haldir block Googlebot or real users?
 
-They never touch the bait: Googlebot obeys the `Disallow:` line and people cannot see the comment or the off-screen link. Haldir does not use CAPTCHAs or JavaScript challenges. Any address in `allowlist_cidrs` is exempt from every tarpit and drop. In the recorded Haldir-Bench run, 150 benign requests (including a Googlebot user agent and a shared-NAT case) gave 0 false positives. See [Benchmarks & Proofs](../benchmarks/).
+They never touch the bait: Googlebot obeys the `Disallow:` line and people cannot see the comment or the off-screen link. Haldir does not use CAPTCHAs or JavaScript challenges. Any address in `allowlist_cidrs` is exempt from every tarpit and drop. In the recorded Haldir-Bench run, 150 benign requests (including a Googlebot user agent and a shared-NAT case) gave 0 false positives. One setting to check if your site moved from `.php` or `.aspx` addresses and redirects them: with `[waf]` on, a crawler that asks for six old ones within two minutes is contained, so set [`script_probe_threshold = 0`](../zero-rule-waf/) or exclude them. See [Benchmarks & Proofs](../benchmarks/).
 
 ## Where does Haldir sit in my stack?
 

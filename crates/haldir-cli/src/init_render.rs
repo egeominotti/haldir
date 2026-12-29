@@ -45,7 +45,7 @@ pub(crate) fn render_starter_config(
         let script_probes = if discovered.is_some_and(|found| has_a_script_for_each_page(found, profile)) {
             "# Off: this site can have a script for each page (.php, .jsp), and customers open many of them.\n# If its addresses have no such names, set 6.\nscript_probe_threshold = 0"
         } else {
-            "script_probe_threshold = 6"
+            "# Six scripts (.php, .aspx) from one client in 2 minutes. If old addresses of that kind are redirected\n# here, search engines still ask for them: set 0, or name them, exclude_paths = [\"/about.php\"].\nscript_probe_threshold = 6"
         };
         // The WAF takes a video or a script that an editor saves for an attack.
         let bodies = if mode == "inline" {
