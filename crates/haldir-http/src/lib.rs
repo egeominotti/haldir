@@ -112,3 +112,4 @@ pub use reload::{HttpReloadHandle, ReloadDiff};
 pub use sentinel_client::{SentinelHandle, VerdictHandler, run_sentinel_bridge, spawn_sentinel_bridge};
 pub use standalone::register_standalone_env_canary;
 pub use state::{HttpDeps, HttpError, HttpServerConfig, MetricsRenderer, PeerInfo};
+pub use waf_enforce::is_volume_limit_ban;

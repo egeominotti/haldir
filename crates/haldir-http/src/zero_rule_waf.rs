@@ -24,7 +24,7 @@ use crate::persist::now_unix_ms;
 use crate::places::Place;
 use crate::proxy_headers::joined_cookies;
 use crate::state::{HttpState, RequestContext};
-use crate::waf_enforce::{apply_waf_finding, serve_waf_tarpit};
+use crate::waf_enforce::{RATE_FINGERPRINT, apply_waf_finding, serve_waf_tarpit};
 use crate::waiting_room::ReadAhead;
 
 static WAF_INSPECTED_HEADERS: [HeaderName; 8] = [
@@ -226,7 +226,6 @@ fn detect_waf_finding(
             let probe_key =
                 ipv6_prefix_cidr_for_ip(ctx.client_ip, policy.enforce.ipv6_prefix_ban_len)
                     .map_or(ctx.client_ip, |c| c.network());
-            let path_hash = script_probe_path_hash(path);
             let exceeded = state
                 .waf_script_probe_guard
                 .lock()
@@ -262,7 +261,7 @@ fn detect_waf_finding(
         if exceeded {
             return Some(WafFinding {
                 kind: WafFindingKind::AdaptiveRateLimit,
-                fingerprint: "adaptive_rpm_exceeded",
+                fingerprint: RATE_FINGERPRINT,
                 location: "rate_guard",
             });
         }

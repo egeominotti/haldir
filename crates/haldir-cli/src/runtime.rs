@@ -124,7 +124,7 @@ impl HaldirRuntime {
 
         let ban_table = Arc::new(BanTable::new(cfg.allowlist_cidrs.clone()));
         let now_ms = now_unix_ms();
-        let rehydrated_count = rehydrate_bans(&store, &ban_table, &cfg, now_ms).await?;
+        let rehydrated_count = rehydrate_bans(&store, &ban_table, &cfg, &secrets.node_secret, now_ms).await?;
 
         let saved_counters = store.load_runtime_counters_async().await.unwrap_or_default();
         let persistent_metrics = build_metrics_renderer(cfg.observability.metrics_enabled && opts.install_metrics)

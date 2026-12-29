@@ -496,6 +496,66 @@ enabled = false
     rt.shutdown().await.expect("shutdown rt");
 }
 
+/// A restart must not turn the bans of single sessions over a volume limit into one of the whole office.
+#[tokio::test]
+async fn a_restart_does_not_ban_the_address_of_an_office_over_the_request_limit() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut cfg = HaldirConfig::from_toml(
+        r#"
+mode = "forward_auth"
+shadow_mode = false
+nat_safe_inline_blocking = true
+trusted_proxies = ["127.0.0.1/8"]
+[http]
+enabled = true
+listen_addr = "127.0.0.1:0"
+admin_listen_addr = "127.0.0.1:0"
+check_listen_addr = "127.0.0.1:0"
+[waf]
+enabled = true
+rate_limit_rpm = 2
+[ssh]
+enabled = false
+"#,
+    )
+    .expect("parse cfg");
+    let key_path = dir.path().join("haldir-node.key");
+    fs::write(&key_path, "11".repeat(32)).expect("write key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).expect("chmod key");
+    }
+    cfg.storage.sqlite_path = dir.path().join("office.db").display().to_string();
+    let client = reqwest::Client::new();
+    let ask = |addr: std::net::SocketAddr, browser: String| {
+        client
+            .get(format!("http://{addr}/_haldir/check"))
+            .header("X-Forwarded-For", "198.51.100.78")
+            .header("X-Forwarded-Uri", "/shop/")
+            .header("User-Agent", browser)
+            .send()
+    };
+    let start = || {
+        let secrets = load_secrets_for_config(&cfg).expect("secrets");
+        HaldirRuntime::start(cfg.clone(), secrets, RuntimeOptions { quiet: true, install_metrics: false })
+    };
+
+    let rt = start().await.expect("start rt");
+    let addr = rt.check_addr().expect("check_addr");
+    for n in 0..8 {
+        let status = ask(addr, format!("colleague/{n}")).await.expect("check").status();
+        assert_eq!(status, if n < 2 { StatusCode::OK } else { StatusCode::FORBIDDEN }, "colleague {n}");
+    }
+    rt.shutdown().await.expect("shutdown rt");
+
+    let rt = start().await.expect("start again");
+    let addr = rt.check_addr().expect("check_addr");
+    assert_eq!(ask(addr, "colleague/9".to_owned()).await.expect("check").status(), StatusCode::OK);
+    assert_eq!(ask(addr, "colleague/7".to_owned()).await.expect("check").status(), StatusCode::FORBIDDEN, "still banned");
+    rt.shutdown().await.expect("shutdown rt");
+}
+
 #[tokio::test]
 async fn test_startup_rehydration_escalates_ipv6_multi_session_64_to_tarpit_cidr() {
     use haldir_core::{

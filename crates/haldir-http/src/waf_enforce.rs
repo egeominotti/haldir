@@ -1,21 +1,24 @@
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use haldir_core::{
-    ActorClass, AuditRecord, CanaryKind, CanaryTripRecord, ContainmentState, EnforcementCommand,
-    HaldirConfig, OffenseEscalation, WafFinding, WafFindingKind, WafMode, drop_action_for_ip,
+    ActorClass, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord, ContainmentState, EnforcementCommand,
+    HaldirConfig, OffenseEscalation, WafFinding, WafFindingKind, WafMode, compute_idempotency_key, drop_action_for_ip,
     ipv6_prefix_cidr_for_ip, is_inline_404_probe_path, is_path_excluded,
     script_probe_path_hash, tarpit_action_for_actor,
 };
 use haldir_storage::TripToSave;
 
 use crate::http_guards::drop_close_response;
+use crate::login_attempts::LOGIN_FINGERPRINT;
 use crate::persist::{
     deterministic_canary_id, maybe_escalate_nat_sessions, now_unix_ms, persist_trip, sha256_bytes,
 };
+use crate::proxy_headers::warn_banned_proxy;
 use crate::state::{HttpState, RequestContext};
 use crate::tarpit_sink::serve_tarpit_sink_or_maze;
 
 const WAF_CANARY_DOMAIN: &str = "zero-rule-waf";
+pub(crate) const RATE_FINGERPRINT: &str = "adaptive_rpm_exceeded";
 
 /// Applies a zero-rule WAF finding (metrics, audit log, immediate `BanTable` enforcement,
 /// NAT session/prefix escalation, and bounded async SQLite outbox persistence).
@@ -53,16 +56,18 @@ pub(crate) fn apply_waf_finding(
         }
     };
     let ttl_secs = offense.ttl_secs;
-    let canary_id = deterministic_canary_id(
-        &state.node_secret,
-        WAF_CANARY_DOMAIN,
-        &format!("{}:{}", finding.kind.as_str(), finding.fingerprint),
-    );
-    let epoch_window = now_ms / ttl_secs.saturating_mul(1_000).max(60_000);
+    let canary_id = finding_id(&state.node_secret, finding.kind, finding.fingerprint);
+    let epoch_window = epoch_window(now_ms, ttl_secs);
     let cmd = EnforcementCommand::new(action.clone(), Some(canary_id), epoch_window, now_ms, ttl_secs);
     let mut cmds = vec![cmd];
     state.ban_table.apply_batch(&cmds, now_ms);
-    maybe_escalate_nat_sessions(state, policy, &ctx.actor_key, Some(canary_id), &mut cmds, now_ms);
+    if finding.kind.is_volume_limit() {
+        // The limit counts the whole address, so once it is over, each session is: that they are many
+        // does not make them one attacker.
+        warn_banned_proxy(ctx.actor_key.ip(), policy);
+    } else {
+        maybe_escalate_nat_sessions(state, policy, &ctx.actor_key, Some(canary_id), &mut cmds, now_ms);
+    }
 
     if state.store.is_some() {
         let reason = format!(
@@ -98,6 +103,26 @@ pub(crate) fn apply_waf_finding(
         persist_trip(state, TripToSave { trip, cmds, audit, offense: offense.record });
     }
     effective_mode
+}
+
+fn finding_id(node_secret: &[u8; 32], kind: WafFindingKind, fingerprint: &str) -> CanaryId {
+    deterministic_canary_id(node_secret, WAF_CANARY_DOMAIN, &format!("{}:{fingerprint}", kind.as_str()))
+}
+
+fn epoch_window(now_ms: u64, ttl_secs: u64) -> u64 {
+    now_ms / ttl_secs.saturating_mul(1_000).max(60_000)
+}
+
+/// Whether [`apply_waf_finding`] issued this saved ban for a volume limit. The key of a ban is made
+/// from its reason, so it can be told after a restart as well.
+pub fn is_volume_limit_ban(node_secret: &[u8; 32], ban: &EnforcementCommand) -> bool {
+    let window = epoch_window(ban.created_at_ms, ban.ttl_secs);
+    [(WafFindingKind::AdaptiveRateLimit, RATE_FINGERPRINT), (WafFindingKind::LoginBruteForce, LOGIN_FINGERPRINT)]
+        .into_iter()
+        .any(|(kind, fingerprint)| {
+            let id = finding_id(node_secret, kind, fingerprint);
+            compute_idempotency_key(&ban.action, Some(id), window) == ban.idempotency_key
+        })
 }
 
 pub(crate) fn serve_waf_tarpit(

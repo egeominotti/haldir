@@ -293,6 +293,38 @@ async fn volume_limits_ban_for_the_base_time_every_time() {
     }
 }
 
+/// An office behind one address, over the limit together: whoever goes on is banned, but only that
+/// session, and nobody who comes back when it is quiet again.
+#[tokio::test]
+async fn a_volume_limit_never_bans_a_shared_address() {
+    for (login_limit, rpm, method, uri) in [(2, 0, "POST", "/login"), (0, 2, "GET", "/shop/")] {
+        let mut cfg = slow_policy();
+        cfg.enforce.ipv6_prefix_ban_len = Some(64);
+        cfg.waf.login_attempt_limit = login_limit;
+        cfg.waf.rate_limit_rpm = rpm;
+        let node = Node::start(cfg, None);
+        for ip in ["198.51.100.41", "2001:db8:0:41::1"] {
+            for n in 0..8 {
+                node.send(ip, &format!("colleague/{n}"), method, uri).await;
+            }
+            // Each of them is contained for itself, also one that shows a new name for each request.
+            assert_eq!(node.send(ip, "rotating/1", method, uri).await, StatusCode::FORBIDDEN, "{ip} {uri}");
+            for n in 2..8 {
+                assert_eq!(node.request(ip, &format!("colleague/{n}"), "/a.css").await, StatusCode::FORBIDDEN, "{ip} {uri}");
+            }
+            assert_eq!(node.request(ip, "colleague/9", "/a.css").await, StatusCode::OK, "{ip} {uri}");
+            assert!(!node.bans.has_active_ip_rule(parse(ip), now_ms()), "{ip} {uri}");
+            assert!(!node.bans.has_active_cidr_rule("2001:db8:0:41::/64".parse().expect("net"), now_ms()), "{ip} {uri}");
+        }
+        // An attack still adds up.
+        for n in 0..3 {
+            node.request("198.51.100.42", &format!("attacker/{n}"), SQLI).await;
+        }
+        assert!(node.bans.has_active_ip_rule(parse("198.51.100.42"), now_ms()));
+        node.stop().await;
+    }
+}
+
 /// Otherwise the first sign-in after an unban would bring the ban straight back.
 #[tokio::test]
 async fn an_unban_also_gives_back_the_sign_in_allowance() {

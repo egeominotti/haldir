@@ -1,6 +1,7 @@
 use haldir_core::{HaldirConfig, RegisteredCanary};
 use haldir_enforce::BanTable;
 use haldir_enforce::ban_table::DEFAULT_MAX_BAN_ENTRIES;
+use haldir_http::is_volume_limit_ban;
 use haldir_storage::{SqliteStore, StorageError};
 use tracing::warn;
 
@@ -33,6 +34,7 @@ pub(crate) async fn rehydrate_bans(
     store: &SqliteStore,
     ban_table: &BanTable,
     cfg: &HaldirConfig,
+    node_secret: &[u8; 32],
     now_ms: u64,
 ) -> Result<usize, StorageError> {
     let (mut active_cmds, unreadable) =
@@ -51,6 +53,9 @@ pub(crate) async fn rehydrate_bans(
     // As they were issued: one that had to wait for a locked database is saved after later ones, and
     // the table leaves out a ban that is older than the one it has.
     active_cmds.sort_by_key(|cmd| cmd.created_at_ms);
+    let total = active_cmds.len();
+    // Sessions over a volume limit do not add up to a ban of their address, so they come behind that.
+    let volume_bans: Vec<_> = active_cmds.extract_if(.., |cmd| is_volume_limit_ban(node_secret, cmd)).collect();
     ban_table.apply_batch(&active_cmds, now_ms);
     if cfg.nat_safe_inline_blocking && cfg.classifier.nat_escalation_sessions > 0 {
         ban_table.escalate_rehydrated_recent_sessions(
@@ -60,6 +65,7 @@ pub(crate) async fn rehydrate_bans(
             now_ms,
         );
     }
+    ban_table.apply_batch(&volume_bans, now_ms);
     match store.load_offense_history_async(DEFAULT_MAX_BAN_ENTRIES).await {
         Ok((records, unreadable)) => {
             if unreadable > 0 {
@@ -72,5 +78,5 @@ pub(crate) async fn rehydrate_bans(
         }
         Err(err) => warn!(error = %err, "offence history not loaded; ban lengths start from the base TTL"),
     }
-    Ok(active_cmds.len())
+    Ok(total)
 }

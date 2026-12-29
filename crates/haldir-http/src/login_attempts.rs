@@ -9,7 +9,7 @@ use ipnet::IpNet;
 use crate::persist::now_unix_ms;
 use crate::state::{HttpState, RequestContext};
 
-const LOGIN_FINGERPRINT: &str = "login:attempt_limit_exceeded";
+pub(crate) const LOGIN_FINGERPRINT: &str = "login:attempt_limit_exceeded";
 
 /// Counts a credential submission and returns a finding once the client is over
 /// `waf.login_attempt_limit` for the last 24 hours.
