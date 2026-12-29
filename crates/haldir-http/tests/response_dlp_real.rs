@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
+use axum::body::{Body, Bytes};
 use axum::http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
@@ -464,5 +465,59 @@ async fn inline_response_dlp_refuses_byte_ranges_it_cannot_judge() {
         assert!(reply.contains("daemon:x:1:1:"));
         let _ = stop.send(true);
     }
+    let _ = up_stop.send(true);
+}
+
+/// A page of which each part comes `apart` after the last one.
+async fn page_in_parts(parts: Vec<&'static str>, apart: Duration) -> (SocketAddr, watch::Sender<bool>) {
+    let app = Router::new().route("/page", get(move || {
+        let parts = parts.clone();
+        async move {
+            let stream = futures_util::stream::unfold((parts.into_iter(), true), move |(mut parts, first)| async move {
+                let part = parts.next()?;
+                if !first { tokio::time::sleep(apart).await; }
+                Some((Ok::<_, std::io::Error>(Bytes::from(part)), (parts, false)))
+            });
+            ([(CONTENT_TYPE, "text/html")], Body::from_stream(stream))
+        }
+    }));
+    serve_upstream(app).await
+}
+
+/// When the first part of the page arrived, when its end, and all of it.
+async fn read_page(addr: SocketAddr, ip: &str) -> (Duration, Duration, String) {
+    let began = std::time::Instant::now();
+    let mut answer = reqwest::Client::new().get(format!("http://{addr}/page")).header("X-Forwarded-For", ip).send().await.expect("page");
+    let first = answer.chunk().await.expect("first part").expect("not empty");
+    let (after, mut all) = (began.elapsed(), first.to_vec());
+    while let Some(part) = answer.chunk().await.expect("part") { all.extend_from_slice(&part); }
+    (after, began.elapsed(), String::from_utf8_lossy(&all).into_owned())
+}
+
+/// Streamed pages and chat answers live from their parts coming at once. Who only reports has no reason to hold them back.
+#[tokio::test]
+async fn inline_response_dlp_that_only_reports_delays_nothing() {
+    let parts = vec!["<html><body>shell", "<p>slow part</p>", "<p>slower part</p></body></html>"];
+    let (up_addr, up_stop) = page_in_parts(parts.clone(), Duration::from_millis(1_500)).await;
+    for (mode, shadow) in [(WafMode::Detect, false), (WafMode::Block, true), (WafMode::Tarpit, true)] {
+        let (addr, _bans, stop) = start_proxy(build_inline_cfg(up_addr, mode, shadow, Vec::new()), None).await;
+        let (first, whole, page) = read_page(addr, "198.51.100.120").await;
+        assert!(first < Duration::from_millis(1_000), "{mode:?}, shadow {shadow}: the first part came after {first:?}");
+        assert!(whole >= Duration::from_millis(3_000), "{mode:?}, shadow {shadow}: {whole:?}");
+        assert_eq!(page, parts.concat(), "{mode:?}, shadow {shadow}");
+        let _ = stop.send(true);
+    }
+    let _ = up_stop.send(true);
+}
+
+/// What blocks has to see the leak before the visitor does, however slowly it comes.
+#[tokio::test]
+async fn inline_response_dlp_that_blocks_waits_for_a_leak_in_parts() {
+    let parts = vec!["<html><body>", "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n"];
+    let (up_addr, up_stop) = page_in_parts(parts, Duration::from_millis(1_500)).await;
+    let (addr, bans, stop) = start_proxy(build_inline_cfg(up_addr, WafMode::Block, false, Vec::new()), None).await;
+    let reply = send_http_get(addr, "/page", "198.51.100.121").await;
+    assert_leak_blocked("in parts", &reply, &bans, "198.51.100.121");
+    let _ = stop.send(true);
     let _ = up_stop.send(true);
 }

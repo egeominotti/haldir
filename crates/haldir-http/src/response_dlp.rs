@@ -1,10 +1,11 @@
+use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::http::header::{CACHE_CONTROL, CONNECTION, CONTENT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use futures_util::{StreamExt, stream};
+use futures_util::{Stream, StreamExt, stream};
 use haldir_core::policy::MAX_RESPONSE_DLP_MAX_BYTES;
 use haldir_core::{
     ActorClass, AuditRecord, CanaryKind, CanaryTripRecord, ContainmentState, EnforcementCommand,
@@ -54,7 +55,7 @@ fn is_dlp_inspectable_response(headers: &HeaderMap) -> bool {
 /// Judges an upstream response by up to `waf.response_dlp_max_bytes` of its body before any of it is
 /// delivered. A clean response is handed back whole, to be finished like any other. `Err` is what the
 /// client gets instead of a leak (system files, credentials, private keys, RCE output), or instead of
-/// a part that cannot be judged.
+/// a part that cannot be judged. Where a leak is only reported, nothing waits: see [`Beginning`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn inspect_inline_response(
     state: &HttpState, ctx: &RequestContext, policy: &HaldirConfig, status: StatusCode,
@@ -66,6 +67,14 @@ pub(crate) async fn inspect_inline_response(
         || policy.is_allowlisted(ctx.client_ip) || !is_dlp_inspectable_response(out_headers)
     {
         return Ok(upstream);
+    }
+
+    if effective_dlp_mode(policy) == WafMode::Detect {
+        let beginning = Beginning {
+            seen: Vec::new(), max_bytes, client_ip: ctx.client_ip, path: path.to_owned(), shadow_mode: policy.shadow_mode,
+        };
+        let body = reqwest::Body::wrap_stream(beginning.beside(upstream.bytes_stream()));
+        return Ok(reqwest::Response::from(axum::http::Response::new(body)));
     }
 
     let outcome = buffer_bounded_stream(Box::pin(upstream.bytes_stream()), max_bytes, DLP_BUFFER_TIMEOUT).await;
@@ -81,9 +90,7 @@ pub(crate) async fn inspect_inline_response(
     // Scripts that cut the range out themselves do not all change the status to 206.
     let is_part = status == StatusCode::PARTIAL_CONTENT
         || (range_asked && status.is_success() && out_headers.contains_key(CONTENT_RANGE));
-    if is_part && effective_dlp_mode(policy) != WafMode::Detect
-        && is_unjudgeable_part(out_headers, range_asked, max_bytes)
-    {
+    if is_part && is_unjudgeable_part(out_headers, range_asked, max_bytes) {
         tracing::debug!(client_ip = %ctx.client_ip, path = %haldir_core::audit_safe_path(path), "refused a byte range that response DLP cannot judge");
         // Clients answer a 416 by asking for the whole, and that can be judged.
         return Err((StatusCode::RANGE_NOT_SATISFIABLE, [(CACHE_CONTROL, "no-store")]).into_response());
@@ -126,6 +133,44 @@ fn is_multipart_byteranges(mime: &str) -> bool {
     mime.eq_ignore_ascii_case("multipart/byteranges") || mime.eq_ignore_ascii_case("multipart/x-byteranges")
 }
 
+/// A copy of the first bytes of a response that goes on to the client meanwhile. It is judged once it is long enough, or
+/// when the response is over, also if the client leaves before.
+struct Beginning { seen: Vec<u8>, max_bytes: usize, client_ip: IpAddr, path: String, shadow_mode: bool }
+
+impl Beginning {
+    fn beside<E>(self, body: impl Stream<Item = Result<Bytes, E>>) -> impl Stream<Item = Result<Bytes, E>> {
+        let mut beginning = Some(self);
+        body.inspect(move |part| {
+            if let (Some(copy), Ok(part)) = (beginning.as_mut(), part) {
+                copy.seen.extend_from_slice(part);
+                if copy.seen.len() > copy.max_bytes { beginning = None; }
+            }
+        })
+    }
+}
+
+impl Drop for Beginning {
+    fn drop(&mut self) {
+        if let Some(finding) = inspect_response_leak(&self.seen) {
+            report_dlp_finding(&finding, WafMode::Detect, self.client_ip, &self.path, self.shadow_mode);
+        }
+    }
+}
+
+fn report_dlp_finding(finding: &ResponseLeakFinding, mode: WafMode, client_ip: IpAddr, path: &str, shadow_mode: bool) {
+    tracing::warn!(
+        event = "response_dlp_triggered",
+        leak_kind = finding.kind.as_str(),
+        leak_fingerprint = finding.fingerprint,
+        dlp_mode = mode.as_str(),
+        client_ip = %client_ip,
+        path = %audit_safe_path(path),
+        shadow_mode,
+        "response exfiltration DLP guard triggered"
+    );
+    metrics::counter!("haldir_response_dlp_blocks_total", "kind" => finding.kind.as_str(), "mode" => mode.as_str()).increment(1);
+}
+
 fn effective_dlp_mode(policy: &HaldirConfig) -> WafMode {
     if policy.shadow_mode { WafMode::Detect } else { policy.waf.response_dlp_mode }
 }
@@ -135,22 +180,7 @@ fn enforce_dlp_finding(
     inbound_headers: &HeaderMap, finding: ResponseLeakFinding,
 ) -> Option<Response> {
     let effective_mode = effective_dlp_mode(policy);
-    tracing::warn!(
-        event = "response_dlp_triggered",
-        leak_kind = finding.kind.as_str(),
-        leak_fingerprint = finding.fingerprint,
-        dlp_mode = effective_mode.as_str(),
-        client_ip = %ctx.client_ip,
-        path = %audit_safe_path(path),
-        shadow_mode = policy.shadow_mode,
-        "response exfiltration DLP guard triggered"
-    );
-    metrics::counter!(
-        "haldir_response_dlp_blocks_total",
-        "kind" => finding.kind.as_str(),
-        "mode" => effective_mode.as_str()
-    )
-    .increment(1);
+    report_dlp_finding(&finding, effective_mode, ctx.client_ip, path, policy.shadow_mode);
 
     let now_ms = now_unix_ms();
     let escalate = |base| state.ban_table.escalate_offense(&ctx.actor_key, base, now_ms, policy);

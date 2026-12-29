@@ -76,10 +76,11 @@ All keys live under `[waf]` in `haldir.toml` (strict `deny_unknown_fields`) and 
 | `response_dlp_mode` | `string` | `"block"` | Action on response leak: `"block"` (`502` + ban) \| `"tarpit"` \| `"detect"` |
 | `response_dlp_max_bytes` | `usize` | `65536` | Bounded response prefix inspected (`64 KiB` default, hard cap `262144`) |
 
-Two side effects of `response_dlp_enabled` to know about:
+Three side effects of `response_dlp_enabled` to know about:
 
 - **Responses leave your application uncompressed**, CSS and JavaScript included, because a compressed body cannot be inspected. Compress in the reverse proxy in front of Haldir if bandwidth matters.
 - **Some byte ranges of text responses get `416`.** A `Range` request could otherwise leave out the bytes that give a leak away. Ranges from byte 0 that cover the whole response, or more than `response_dlp_max_bytes`, still work, and so do single ranges of images, video, archives and other binary files. A request for several ranges at once is refused for every file type. With `response_dlp_mode = "detect"` or `shadow_mode = true` no range is refused.
+- **An answer that your app sends in parts starts later.** With `"block"` and `"tarpit"` nothing of a text response goes out until it has been judged: when it is complete, when `response_dlp_max_bytes` have come, or after 5 seconds. This shows with streamed pages, chat output as `text/plain`, and progress output. `text/event-stream` is not inspected and not held back. With `"detect"` or `shadow_mode = true` everything goes out at once, and a leak is reported as soon as `response_dlp_max_bytes` have passed or the response has ended.
 
 ```toml title="haldir.toml (opt-in Zero-Rule WAF + Response DLP)"
 [waf]
