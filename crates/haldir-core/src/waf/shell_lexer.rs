@@ -1,5 +1,6 @@
 use super::graphql::Selections;
 use super::md_fence::code_block;
+use super::shell_run::{Place, is_command, is_piped_into_shell};
 use super::table_row::is_column_name;
 use super::xss_shell_lexer::{eq_ci, find_ci_subslice};
 
@@ -64,6 +65,10 @@ fn scan_delimited_subst(input: &[u8], open: &[u8], close: u8) -> bool {
                 if is_exec_path(tok) || SUBST_CMDS.iter().any(|&cmd| eq_ci(tok, cmd)) {
                     return true;
                 }
+                let place = if close == b')' { Place::Substitution } else { Place::Line };
+                if is_command(&[], inner, place) || (closed.is_some() && is_piped_into_shell(inner)) {
+                    return true;
+                }
                 if let Some(rel) = closed {
                     // `$( )` nests, backticks do not.
                     i = if close == b')' { start } else { start + rel + 1 };
@@ -94,7 +99,7 @@ fn scan_chained_commands(input: &[u8]) -> bool {
         let after = rest.get(tok_len..).unwrap_or(&[]);
         // `?a=1&id&b=2` and `bash & powershell` are not commands, `x & bash -i` is.
         let after_amp = sep_len == 1 && (input.get(i) == Some(&b'&') || ends_escaped_ampersand(input, i));
-        let is_locale = tok == b"id" && after.first() == Some(&b';') && is_locale_field(input.get(..i).unwrap_or(&[]));
+        let is_locale = matches!(tok, b"id" | b"ps") && after.first() == Some(&b';') && is_locale_field(input.get(..i).unwrap_or(&[]));
         if (!after_amp || is_background_command(tok, trim_hws(after)))
             && !is_locale
             && matches_chained_primitive(tok, after)
@@ -103,6 +108,14 @@ fn scan_chained_commands(input: &[u8]) -> bool {
         {
             return true;
         }
+        let before = input.get(..i + sep_len).unwrap_or(&[]);
+        let place = match input.get(i) {
+            // Behind one word (`127.0.0.1`), a second line is no text.
+            Some(b'\n') if before.len() > 64 || before.trim_ascii().iter().any(u8::is_ascii_whitespace) => Place::Line,
+            _ if after_amp => Place::Ampersand,
+            _ => Place::Chain,
+        };
+        if !is_locale && is_command(before, rest, place) { return true; }
         i += sep_len;
     }
     false
@@ -228,7 +241,7 @@ fn is_command_arg(arg: &[u8], script: bool) -> bool {
     joined || (digit_first && word.len() >= 8)
 }
 
-/// Whether an `id` behind `before` is the language (Indonesian) in the platform comment of a User-Agent:
+/// Whether an `id` or `ps` behind `before` is the language (Indonesian, Pashto) in the platform comment of a User-Agent:
 /// `Mozilla/5.0 (Linux; U; Android 10; id; RMX2185)`. Pages copy it into cookies and forms, so it is not
 /// only a header. No shell runs such a line, because a `(` behind a word is a syntax error in it.
 fn is_locale_field(before: &[u8]) -> bool {

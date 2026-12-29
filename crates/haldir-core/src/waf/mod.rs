@@ -14,6 +14,8 @@ mod path_text;
 mod response_dlp;
 mod script_probe;
 mod shell_lexer;
+mod shell_run;
+mod shell_words;
 mod sqli_dialect;
 mod sqli_grammar;
 mod sqli_lexer;
