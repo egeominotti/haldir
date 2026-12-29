@@ -2,6 +2,27 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Places Follow The Memory (`v0.3.12`)
+
+- **`memory_room.rs`, `haldir-cli/src/memory_limit.rs`**: how many requests and connections are let in follows from what is left of the memory of the service, of every cgroup above it, and of the machine. The unit has `MemoryMax=50%`. The numbers are in `docs/QUALITY_SCORE.md`.
+- **Nine agents read the code for what would hurt in production**, others tried to refute each finding: 25 of 27 held. All but the deliberate ones are corrected, each with a test that failed before.
+
+What was learned on the way:
+
+- **A fixed high number kills the service.** 1,024 permits at 512 MB served 92 to 94 % of the pages and were killed by the kernel in three of four rounds.
+- **Count bytes, not a part of the limit.** With 80 % of 2 GB in use there still are 400 MB, and visitors were turned away for nothing.
+- **Memory shows late.** Whoever comes in the same moment is let in before anybody has taken any, so the upper number has to fit at worst.
+- **`ProcSubset=pid` hides `/proc/meminfo`.** The files of the nodes in `/sys` stay readable, but what is available has to be counted as the kernel does: a simple sum was 179 MB too high.
+- **In LXC, `MemoryMax=50%` is half of the host**: 32 GB in a container with 1 GB. `/sys` shows the host there too, only `/proc/meminfo` shows the container.
+- **Two rounds say too little.** The published numbers of `v0.3.11` rested on two, and more rounds gave others. At least four, better six.
+- **A test setup can break the next one.** The siege on one machine and the one over the network share a subnet and the pictures, and an app left running by one test held the port of the next. A round counts only if the attack is really there (1,000 connections and more) and every kind of visit succeeds at times.
+
+Not done, on purpose:
+
+- Shadow mode leaves the bans in force. The log and `haldir doctor` say how to let everybody in.
+- Old `.php` addresses that a site redirects count as probes: Haldir cannot tell them before the app answers. Documented.
+- Not tried live: pf, Cloudflare, CrowdSec, rootless Docker, kernels before 5.17, ARM hardware.
+
 ## Turns On The Processors (`v0.3.11`)
 
 All measured on a Proxmox VM: the server on 4 of 28 processors, 24 kinds of attack over TCP at once from 2,000 addresses, three HTTP/3 floods beside them, 16 customers on a line of 100 ms.
@@ -18,8 +39,8 @@ What was learned on the way:
 - **Whoever is a little over is no attacker.** Sixteen people behind one address got 88 % of their pages when every debt closed the door, and 93 % (1,148 of 1,228) since it takes one of more than half a second. Without turns it was 81 to 87 %, of half as many.
 - **Nobody may wait for nobody.** One address alone, such as a proxy that is not in `trusted_proxies`, had a third of its requests beside another busy program. The test with an attack did not show it, the one of the ordinary speed did.
 - **Whoever regulates waits in the same queue.** Under real load a tick of 50 ms took 180, so the step follows the delay.
-- **A siege on one machine is not enough.** Over the network and with 2 GB, visitors over HTTP/3 made 180 visits where `v0.3.10` had 340, while the test on one machine showed twice as many as before. The level stood at its lowest, 2 ms per second, and a visit over HTTP/3 costs about 10 ms. With those visitors in `allowlist_cidrs`, so that nobody timed them, there were 541. Since then the lowest is 5 ms and the packets of QUIC count half: 523 and 492. Either alone gave 338 and 275. The final program had 477 and 465. With 512 MB it has about 353 where `v0.3.10` had 404: not looked into yet.
-- **At 512 MB places run out before processors.** With 5,000 addresses, the processors were idle for more than half of the time. 512 permits instead of 341 changed nothing (61 to 66 %), 1,024 gave 92 to 94 %, but with a peak of 434 MB of 512 and half of the visits over HTTP/3. So the numbers per memory stay as they are, and the advice is `MemoryMax=2G`.
+- **A siege on one machine is not enough.** Over the network and with 2 GB, visitors over HTTP/3 made 180 visits where `v0.3.10` had 340, while the test on one machine showed twice as many as before. The level stood at its lowest, 2 ms per second, and a visit over HTTP/3 costs about 10 ms. With those visitors in `allowlist_cidrs`, so that nobody timed them, there were 541. Since then the lowest is 5 ms and the packets of QUIC count half: 523 and 492. Either alone gave 338 and 275. The final program had 477 and 465. With 512 MB it had about 353 where `v0.3.10` had 404, in two rounds; in more rounds there was no difference.
+- **At 512 MB places run out before processors.** With 5,000 addresses, the processors were idle for more than half of the time. 512 permits instead of 341 changed nothing (61 to 66 %), 1,024 gave 92 to 94 %, but with a peak of 434 MB of 512 and half of the visits over HTTP/3. So the numbers per memory stayed as they were, until `v0.3.12` made them follow the memory.
 - **Compare the sums of the programs before comparing the programs.** Two variants built in one target directory were the same file: Cargo had not seen the change.
 - **A limit of new connections per address in XDP would not have helped here**: attackers opened up to 10 in 6 s, visitors 4.
 - **One round says little.** The same program served 9, 47 and 87 pages at 128 MB. Compare in turns, four rounds at least.

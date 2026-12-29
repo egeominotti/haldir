@@ -7,14 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.12] - 2026-12-29
+
+Haldir uses the memory there is. Until now a fixed limit of 512 MB decided how many visitors it could serve at a time, and in a large attack those places ran out while the processors were idle. Attacked over the network from 5,000 addresses, the installed service of 0.3.11 served 64 % of the pages that visitors asked for. With the same 512 MB it is 88 % now, and more than twice as many pages; with half of a machine with 4 GB it is 90 %. Visitors over HTTP/3 completed 43 % more visits with 512 MB. Without an attack the speed is the same. This version also corrects a number of cases in which Haldir banned ordinary visitors or got in the way of the site behind it.
+
+### Upgrade notes
+
+- **Run the new installer with `--systemd` once.** `haldir update` does not change the unit file. The new unit has `MemoryMax=50%`, half of the machine, instead of 512 MB. Changes of your own belong into `systemctl edit haldir`; the old file stays beside the new one as `haldir.service.prev`. If you keep the old unit, Haldir uses its 512 MB better than before, but not more. `MemoryMax` is read once at the start.
+- **LXC containers, as on Proxmox:** 50 % would be half of the host there, so the installer writes half of the container's memory as a number. Run it again when you change the size of the container.
+- **Docker:** `HALDIR_MEMORY=2g docker compose up -d` allows more than the 512 MB of the Compose file. After a change of `haldir.toml` use `docker compose restart haldir`: a reload can still see the old file, and now says so.
+- **Behind a proxy that you configured yourself,** make sure that it overwrites or removes `X-Haldir-Client-IP`, `X-Forwarded-For` and `X-Real-IP`, or set the new `http.client_ip_header`. The configurations that come with Haldir do that already.
+- **Shadow mode** bans nobody new, but the bans in force go on, as before. The log and `haldir doctor` say so now, and how to let everybody in at once.
+- **`haldir init --auto` behind Apache** no longer has request bodies inspected, because editors were banned for posts with a video. New installations there do not see attacks in bodies; the generated file says how to turn that on. Existing configurations are not changed.
+- **Before a rollback** to 0.3.11, remove `http.client_ip_header` from the configuration if you have set it. The database stays as it is.
+
+### Added
+
+- **The number of places follows the memory.** While there is memory, Haldir takes in more requests and connections at a time. When its own memory, that of its slice or container, or that of the whole machine runs short, there are fewer, so that your site keeps what it needs. What all of them can take at worst always fits into the limit. The start logs both numbers.
+- **`http.client_ip_header`** names the only header that Haldir believes for the address of a visitor. If the headers of a trusted proxy name different visitors, Haldir says so in the log and counts it in `haldir_client_ip_headers_differ_total`.
+
+### Fixed
+
+- **Visitors who were banned by mistake:**
+  - Queries in GraphQL printed over several lines, as Apollo sends them, were taken for a shell command.
+  - Editors of a WordPress in a subdirectory (`/blog/wp-admin/`, Bedrock, multisite) were taken for scanners.
+  - When an office or a mobile network went over the request or sign-in limit, its whole address was banned, although `nat_safe_inline_blocking` was on, and again after a restart. Now only the sessions that go on are banned.
+  - Forms with more than 64 fields counted as an attack. Up to 256 are fine now, and each one is inspected.
+  - A page of your own named `/server-status` banned its visitors at the first request.
+  - Searches such as `status = "In Progress" AND "Story Points" > 3` were taken for SQL injection.
+- **With a full or read-only disk, Haldir did not start,** and the site behind it stayed down after a restart. It starts now, with the saved bans, and goes back to normal by itself when there is room.
+- **A second `Content-Type` header, or one named in `Connection`, hid a request body from the WAF.**
+- **DELETE, OPTIONS and POST requests without a body reached the app as chunked uploads,** which some servers refuse.
+- **Response DLP that only reports held streamed answers back** for up to 5 s.
+- **`inject_web_canaries` added HTML to fragments and to JSON sent as `text/html`.** It goes into whole pages only. The hidden trap link also stays hidden on sites with a strict Content-Security-Policy.
+- **`haldir unban --cluster`** reported success for nodes in shadow mode, but left the ban in force there.
+- **Bans of addresses taken off the allowlist** did not count again after a reload if the daemon had been started with them on it.
+- **Haldir did not start in a container or unit with a limit of threads on machines with more than about 120 processors.**
+
+### Known limits
+
+- A site that redirects old `.php` or `.aspx` addresses can get visitors with many old links banned, search engines too. Set `waf.script_probe_threshold = 0` there; the documentation says so now.
+
 ## [0.3.11] - 2026-12-29
 
-Haldir holds out much better against a large attack. In a siege with 24 kinds of attack at once from 2,000 addresses, on four processors with 512 MB, visitors got 97 % of their pages instead of 76 %, in half the time. Attacked over the network from 5,000 addresses, the installed service with its 512 MB gains little (69 % instead of 64 %), because there it runs out of places before processors, and visitors over HTTP/3 complete about an eighth fewer visits. With 2 GB it is 88 % instead of 82 %, and over HTTP/3 a third more visits.
+Haldir holds out much better against a large attack. In a siege with 24 kinds of attack at once from 2,000 addresses, on four processors with 512 MB, visitors got 97 % of their pages instead of 76 %, in half the time. Attacked over the network from 5,000 addresses, the installed service with its 512 MB gains nothing (64 to 65 %, as before), because there it runs out of places before processors. With 2 GB it is 93 % instead of 82 %, and over HTTP/3 two fifths more visits. (Corrected with 0.3.12: the first numbers rested on two rounds, these on five and more.)
 
 ### Upgrade notes
 
 - **Nothing to configure.** The database and the unit file stay as they are, and a rollback to 0.3.10 needs no steps.
-- **Give Haldir more memory if you expect large attacks.** The number of places for visitors follows from the limit of the service. In a drop-in of the unit (`systemctl edit haldir`), `MemoryMax=2G` below `[Service]` gives three times as many with HTTP/3, and twice as many without. In our attack Haldir used up to 600 MB of them.
+- **Give Haldir more memory if you expect large attacks,** or update to 0.3.12, which does it by itself. The number of places for visitors follows from the limit of the service. In a drop-in of the unit (`systemctl edit haldir`), `MemoryMax=2G` below `[Service]` gives three times as many with HTTP/3, and twice as many without. In our attack Haldir used up to 600 MB of them.
 - **Memory:** at rest Haldir takes about 1.5 MB more than before. With less than 512 MB (`MemoryMax`, or the limit of a container) a large attack still costs visitors many pages: 256 MB gives too few places for them, and 128 MB hardly any.
 - **If you build Haldir yourself** from another directory than that of the repository, or for ARM, see *Allocator* in `docs/RELIABILITY.md`. For musl, the linker needs `libgcc`, which comes with `gcc`.
 
