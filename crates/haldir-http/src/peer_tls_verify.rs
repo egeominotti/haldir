@@ -147,6 +147,12 @@ pub fn parse_x509_serial_and_not_after_unix(cert_der: &[u8]) -> Option<(String, 
 /// Reads the first certificate in a PEM file and returns `(normalized_serial_hex, days_remaining)`
 /// relative to `now_unix_secs`.
 pub fn inspect_pem_cert_serial_and_days(path: &str, now_unix_secs: i64) -> Option<(String, i64)> {
+    let (serial, not_after) = pem_cert_serial_and_not_after(path)?;
+    Some((serial, (not_after - now_unix_secs).div_euclid(86_400)))
+}
+
+/// The same with the second (Unix time) at which the certificate ends.
+pub fn pem_cert_serial_and_not_after(path: &str) -> Option<(String, i64)> {
     let file = File::open(path).ok()?;
     let mut buf = Vec::new();
     let read = file.take(MAX_CERT_PEM_BYTES + 1).read_to_end(&mut buf).ok()?;
@@ -154,9 +160,7 @@ pub fn inspect_pem_cert_serial_and_days(path: &str, now_unix_secs: i64) -> Optio
         return None;
     }
     let first = CertificateDer::pem_slice_iter(&buf).next()?.ok()?;
-    let (serial, not_after) = parse_x509_serial_and_not_after_unix(first.as_ref())?;
-    let days = (not_after - now_unix_secs).div_euclid(86_400);
-    Some((serial, days))
+    parse_x509_serial_and_not_after_unix(first.as_ref())
 }
 
 fn read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {

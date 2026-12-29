@@ -86,6 +86,11 @@ pub(crate) fn load_peer_tls_acceptor(
     Ok(TlsAcceptor::from(Arc::new(server_cfg)))
 }
 
+/// Whether the listeners could start with these two files: readable, valid, and the key belongs to the certificate.
+pub fn check_certificate_and_key(cert_path: &str, key_path: &str) -> Result<(), HttpError> {
+    build_rustls_server_config(cert_path, key_path, Vec::new()).map(drop)
+}
+
 fn build_rustls_server_config(
     cert_path: &str,
     key_path: &str,

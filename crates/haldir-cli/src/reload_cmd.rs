@@ -58,6 +58,15 @@ pub async fn run_reload_cmd(
             "the daemon refused `{}` and keeps its old configuration; its log has the reason: journalctl -u haldir",
             cfg_path.display()
         ))),
+        // Without metrics nobody can tell, and the unit of a daemon that is set up that way must not fail for it.
+        Answer::None(_) if !online && called_by_systemd() => Ok(ReloadCmdOutput {
+            status: "unknown",
+            config_path: cfg_path.display().to_string(),
+            method,
+            pid,
+            daemon_healthy: false,
+            restart_required: None,
+        }),
         Answer::None(reason) => Err(CliError::Reload(format!(
             "sent SIGHUP ({method}), but it is unknown whether the daemon applied `{}`: {}{}; see journalctl -u haldir",
             cfg_path.display(),
@@ -66,6 +75,9 @@ pub async fn run_reload_cmd(
         ))),
     }
 }
+
+/// systemd names the process to an `ExecReload=` command, and to nobody else.
+fn called_by_systemd() -> bool { std::env::var_os("MAINPID").is_some() }
 
 enum Answer {
     Applied(Box<MetricsSnapshot>),
@@ -110,6 +122,9 @@ pub fn format_reload_output(out: &ReloadCmdOutput) -> String {
             "{n} changed setting(s) take effect after a restart only: systemctl restart haldir (journalctl -u haldir names them)\n"
         ),
     };
+    if out.status == "unknown" {
+        return format!("sent SIGHUP{pid_part}; without metrics only the log tells whether {} is in force\n", out.config_path);
+    }
     format!(
         "reloaded {} via {}{} (daemon_healthy={})\n{restart_part}",
         out.config_path, out.method, pid_part, out.daemon_healthy

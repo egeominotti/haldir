@@ -170,6 +170,7 @@ impl HaldirRuntime {
                 deps,
             )?)
         } else { None };
+        if http_server.is_some() { crate::site_certificate::publish_end_of_certificate(&cfg); }
 
         let ssh_server = if cfg.ssh.enabled {
             let deps = SshDeps {

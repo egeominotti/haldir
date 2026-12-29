@@ -119,7 +119,7 @@ pub async fn run_doctor(explicit_config: Option<&Path>) -> Result<DoctorReport, 
     };
 
     if let Some((cfg_path, cfg)) = parsed_cfg.as_ref() {
-        check_tls_files(cfg, &mut checks, &mut healthy);
+        crate::site_certificate::check_site_certificate(cfg, &mut checks, &mut healthy);
         check_peer_tls_files(cfg, &mut checks, &mut healthy);
         crate::doctor_peers::check_peer_push(cfg, &mut checks);
         crate::peer_status_cmd::check_peer_cert_expiry(cfg, &mut checks, &mut healthy);
@@ -158,28 +158,6 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
         let _ = writeln!(out, "  {badge} {:<10} {}", c.name, c.detail);
     }
     out
-}
-
-fn check_tls_files(cfg: &HaldirConfig, checks: &mut Vec<DoctorCheck>, healthy: &mut bool) {
-    let (Some(cert), Some(key)) = (&cfg.http.tls_cert_path, &cfg.http.tls_key_path) else {
-        return;
-    };
-    let cert_ok = fs::read_to_string(cert).is_ok_and(|s| s.contains("BEGIN CERTIFICATE"));
-    let key_ok = fs::read_to_string(key).is_ok_and(|s| s.contains("PRIVATE KEY"));
-    if cert_ok && key_ok {
-        checks.push(DoctorCheck {
-            name: "tls",
-            status: "ok",
-            detail: format!("PEM readable (cert={cert}, key={key})"),
-        });
-    } else {
-        *healthy = false;
-        checks.push(DoctorCheck {
-            name: "tls",
-            status: "fail",
-            detail: format!("unreadable or invalid PEM (cert_ok={cert_ok}, key_ok={key_ok})"),
-        });
-    }
 }
 
 fn is_public_or_wildcard_peer_bind(addr: &str) -> bool {

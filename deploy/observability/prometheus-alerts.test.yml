@@ -195,3 +195,18 @@ tests:
             value: 1
           - labels: '{instance="old:9090"}'
             value: 1
+
+  - name: a certificate that is not renewed raises one alert ten days before its end
+    interval: 1m
+    input_series:
+      - series: 'haldir_tls_certificate_expiry_timestamp_seconds{instance="a:9090",job="haldir"}'
+        values: '1296000x7500'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="HaldirTlsCertificateExpires",alertstate="firing"}'
+        eval_time: 119h
+        exp_samples: []
+      - expr: 'ALERTS{alertname="HaldirTlsCertificateExpires",alertstate="firing"}'
+        eval_time: 124h
+        exp_samples:
+          - labels: 'ALERTS{alertname="HaldirTlsCertificateExpires",alertstate="firing",instance="a:9090",job="haldir",service="haldir",severity="critical"}'
+            value: 1

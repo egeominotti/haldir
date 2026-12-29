@@ -1648,7 +1648,8 @@ Type=exec
 User=$SYSTEMD_USER
 Group=$SYSTEMD_GROUP
 ExecStart=$TARGET_BIN run --config $SYSTEMD_CONFIG
-ExecReload=/bin/kill -HUP \$MAINPID
+# Not kill: that says nothing when the daemon refuses the new configuration or certificate and keeps the old one.
+ExecReload=$TARGET_BIN reload --config $SYSTEMD_CONFIG --pid \$MAINPID
 # Not on-failure: that takes the end by a signal from another program for a wanted one.
 Restart=always
 RestartSec=3

@@ -877,14 +877,31 @@ enable_http2 = true        # ALPN h2 + cleartext h2c (default true)
 enable_websocket = true    # inline 101 Switching Protocols tunnel (default true)
 # enable_http3 = true      # opt-in QUIC/HTTP/3 (requires tls_cert_path + tls_key_path; zero ring)
 # http3_listen_addr = "0.0.0.0:8443"
-# tls_cert_path = "/etc/letsencrypt/live/example.com/fullchain.pem"  # live-rotated on SIGHUP
-# tls_key_path = "/etc/letsencrypt/live/example.com/privkey.pem"
+# tls_cert_path = "/etc/haldir/tls/fullchain.pem"  # renewed without a restart, see below
+# tls_key_path = "/etc/haldir/tls/privkey.pem"
 # auto_camouflage = true
 # camouflage_probe_url = "https://app.example.com/"
 
 [ssh]
 proxy_protocol_v2 = true   # optional TCP PROXY v2 for L4 load balancers
 ```
+
+### Renewing the certificate
+
+The service runs as the user `haldir`, who cannot read `/etc/letsencrypt`. Let certbot copy each new certificate to a place where it can. Certbot runs this script after every renewal:
+
+```bash title="/etc/letsencrypt/renewal-hooks/deploy/haldir (chmod 755)"
+#!/bin/sh
+set -eu
+# Certbot sets this. To run the script by hand: RENEWED_LINEAGE=/etc/letsencrypt/live/example.com
+install -d -m 0750 -o root -g haldir /etc/haldir/tls
+install -m 0640 -o root -g haldir "$RENEWED_LINEAGE/fullchain.pem" "$RENEWED_LINEAGE/privkey.pem" /etc/haldir/tls/
+systemctl reload haldir
+```
+
+`systemctl reload` fails if Haldir refuses the files, for example because the key belongs to another certificate, and certbot reports that. Haldir then goes on with the old certificate, but it would not start again with the new files, so correct it soon: `sudo haldir doctor` says what is wrong. With a unit installed before v0.3.14 the reload never fails; run the new installer with `--systemd` once.
+
+`haldir_tls_certificate_expiry_timestamp_seconds` is the end of the certificate in use, and the alert `HaldirTlsCertificateExpires` fires ten days before.
 
 <Aside type="caution" title="Declare every proxy in front of an inline Haldir">
 In `inline` mode one client address holds at most a quarter of `http.inline_proxy_permits` (256 of 1024, or of as many as there are now, see below) at a time; requests beyond that get `503`. Clients in `allowlist_cidrs` are exempt. An office or mobile network that reaches you through one address (NAT) counts as one client. If a proxy or load balancer in front of Haldir is missing from `trusted_proxies`, or does not send the visitor's address (`X-Forwarded-For`, `X-Real-IP`, `X-Haldir-Client-IP` or PROXY v2), all your visitors look like one client: they share that quarter, a ban meant for one can hit all of them, and during an attack that fills the processors they get no more of them than a single attacker does. `haldir_inline_shed_per_ip_total` counts the requests refused this way. The address may carry a port (`203.0.113.9:50123`), as Azure Application Gateway writes it.

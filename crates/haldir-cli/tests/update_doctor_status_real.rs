@@ -76,6 +76,7 @@ struct ReleaseFixtures {
 }
 
 #[tokio::test]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), ignore = "there is no release for this system")]
 async fn test_haldir_update_loopback_sha256_rollback_tamper_and_offline() {
     let dir = TempDir::new().expect("tempdir");
     let (bin_name, archive_name) = current_asset_names();
@@ -797,6 +798,7 @@ async fn serve_releases(app: Router) -> String {
 }
 
 #[tokio::test]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), ignore = "there is no release for this system")]
 async fn a_failing_release_server_is_not_reported_as_an_update() {
     let dir = TempDir::new().expect("tempdir");
     let target_bin = dir.path().join("haldir");
@@ -811,6 +813,7 @@ async fn a_failing_release_server_is_not_reported_as_an_update() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), ignore = "there is no release for this system")]
 async fn a_missing_or_broken_target_is_repaired_and_the_good_backup_kept() {
     let dir = TempDir::new().expect("tempdir");
     let (bin_name, archive_name) = current_asset_names();
@@ -887,6 +890,7 @@ fn offline_release(installed: &str, release: &str) -> TempDir {
 /// `systemctl restart` succeeds as soon as the process was started, whatever it does next.
 #[cfg(unix)]
 #[test]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), ignore = "there is no release for this system")]
 fn an_update_whose_service_does_not_stay_up_is_an_error() {
     // The new daemon ends after the third look; `activating` is the pause of a crash loop.
     let ends = "case $1 in\n restart) : > $dir/up ;;\n is-active) echo x >> $dir/looks\n  [ -e $dir/up ] || exit 0\n  [ $(grep -c x $dir/looks) -lt 4 ] || { echo activating; exit 3; } ;;\nesac\n";
@@ -908,6 +912,7 @@ fn an_update_whose_service_does_not_stay_up_is_an_error() {
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), ignore = "there is no release for this system")]
 fn an_update_restarts_a_service_that_was_down_but_not_one_that_was_stopped() {
     for (state, restarted) in [("active", true), ("failed", true), ("activating", true), ("inactive", false)] {
         let script = format!(
@@ -928,6 +933,7 @@ fn an_update_restarts_a_service_that_was_down_but_not_one_that_was_stopped() {
 /// The file on disk is new, but nobody knows that of the running process.
 #[cfg(unix)]
 #[test]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), ignore = "there is no release for this system")]
 fn a_requested_restart_happens_even_if_the_file_is_already_new() {
     let dir = TempDir::new().expect("tempdir");
     write_fake_bin(&dir.path().join("haldir"), "0.3.8");
@@ -980,6 +986,7 @@ fn a_service_that_runs_the_installed_file_is_not_restarted_again() {
 /// A second name for the old `.prev` sees every write into that file, but not a replacement.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), ignore = "there is no release for this system")]
 async fn an_update_never_writes_into_the_copy_that_a_rollback_needs() {
     let dir = offline_release("0.2.6", "0.2.7");
     let (target, prev, witness) =
@@ -996,6 +1003,7 @@ async fn an_update_never_writes_into_the_copy_that_a_rollback_needs() {
 /// An automated roll-out repeats an update that failed. The rollback copy has to survive that.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), ignore = "there is no release for this system")]
 async fn a_repeated_update_keeps_the_version_to_go_back_to() {
     let dir = offline_release("0.2.6", "0.2.7");
     let target = dir.path().join("haldir");
@@ -1010,6 +1018,7 @@ async fn a_repeated_update_keeps_the_version_to_go_back_to() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), ignore = "there is no release for this system")]
 async fn a_failed_update_leaves_no_partial_files_behind() {
     let dir = offline_release("0.2.6", "0.2.7");
     let target = dir.path().join("haldir");
@@ -1030,6 +1039,7 @@ async fn a_failed_update_leaves_no_partial_files_behind() {
 /// A bare name means the file in this directory, not a program of that name somewhere in `PATH`.
 #[cfg(unix)]
 #[test]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), ignore = "there is no release for this system")]
 fn a_target_without_a_directory_is_the_file_in_the_working_directory() {
     let dir = offline_release("0.3.7", "0.3.8");
     write_fake_bin(&dir.path().join("haldir.prev"), "0.3.5");
@@ -1045,6 +1055,7 @@ fn a_target_without_a_directory_is_the_file_in_the_working_directory() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), ignore = "there is no release for this system")]
 async fn an_older_latest_release_is_not_offered_as_an_update() {
     let dir = TempDir::new().expect("tempdir");
     let target = dir.path().join("haldir");
@@ -1078,4 +1089,16 @@ async fn an_older_latest_release_is_not_offered_as_an_update() {
         let out = run_update(check).await.expect("check");
         assert_eq!(out.update_available, installed != latest, "{latest} over {installed}");
     }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[tokio::test]
+async fn a_system_without_releases_is_told_so_and_nothing_is_changed() {
+    let dir = TempDir::new().expect("tempdir");
+    let target = dir.path().join("haldir");
+    write_fake_bin(&target, "0.3.0");
+    let before = fs::read(&target).expect("read");
+    let err = run_update(update_options("0.3.1", "http://127.0.0.1:9".to_owned(), &target)).await.expect_err("no release");
+    assert!(err.to_string().contains("unsupported OS"), "{err}");
+    assert_eq!(fs::read(&target).expect("read"), before);
 }

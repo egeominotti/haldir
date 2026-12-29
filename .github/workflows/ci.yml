@@ -70,6 +70,31 @@ jobs:
           cargo nextest run --workspace --locked --no-fail-fast
           cargo test --doc --workspace --locked
 
+  rust-arm64:
+    name: Rust tests (Linux ARM64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98"
+
+      - name: Install cargo-nextest & mold linker
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,mold
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-workspace-nextest-arm64
+          cache-on-failure: true
+
+      - name: Workspace tests (cargo-nextest)
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+        run: cargo nextest run --workspace --locked --no-fail-fast
+
   dst-honeyval-and-installer:
     name: DST, Honeyval & Installer (Linux x64)
     runs-on: ubuntu-latest

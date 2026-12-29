@@ -13,6 +13,7 @@ mod cli_args;
 pub mod config_lookup;
 pub mod doctor_cmd;
 mod doctor_peers;
+mod site_certificate;
 mod doctor_perms;
 mod doctor_sentinel;
 mod doctor_firewall;

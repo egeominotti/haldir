@@ -195,7 +195,7 @@ Send `SIGHUP` (or run `haldir reload`) to reload policies, TLS certificates, all
 
 ```bash title="Trigger zero-downtime reload"
 haldir reload --config /etc/haldir/haldir.toml
-# or via systemd / kill, which only send the signal and do not report a refused configuration:
+# or via systemd, which reports a refused configuration as well (units installed before v0.3.14 do not):
 sudo systemctl reload haldir
 ```
 
@@ -229,6 +229,7 @@ Ship `deploy/observability/prometheus-alerts.yml` to monitor runtime health, ker
 | `HaldirWafOrExploitTrapBurst` | `(sum(increase(haldir_waf_bridge_alerts_total[5m])) or vector(0)) + (sum(increase(haldir_exploit_traps_total[5m])) or vector(0)) > 10` | `1m` | `warning` |
 | `HaldirLandlockDisabled` | `haldir_landlock_enforced == 0 unless haldir_landlock_skipped_for_firewall == 1` | `5m` | `warning` |
 | `HaldirConfigReloadFailed` | `increase(haldir_config_reload_failed_total[5m]) > 0` | `0m` | `warning` |
+| `HaldirTlsCertificateExpires` | `haldir_tls_certificate_expiry_timestamp_seconds - time() < 10 * 86400` | `1h` | `critical` |
 | `HaldirOutboxDeadLetters` | `increase(haldir_outbox_dead_letter_total[5m]) > 0` | `1m` | `critical` |
 | `HaldirZeroRuleWafBurst` | `sum(increase(haldir_waf_detections_total[5m])) > 25` | `1m` | `warning` |
 | `HaldirLateralOrDecoyActivity` | `ssh_lateral + decoy_service + internal_api_decoys > 0` | `0m` | `critical` |

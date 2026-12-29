@@ -71,7 +71,7 @@ if systemd-detect-virt --container --quiet 2>/dev/null; then
     memory="MemoryMax=$(($(free -m | awk '/^Mem:/ { print $2 }') / 2))M"
 fi
 for key in \
-    'ExecReload=/bin/kill -HUP $MAINPID' \
+    '/haldir reload --config /etc/haldir/haldir.toml --pid $MAINPID' \
     'Type=exec' \
     'Restart=always' \
     'UMask=0077' \

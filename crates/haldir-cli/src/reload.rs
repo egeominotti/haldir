@@ -109,6 +109,7 @@ async fn try_commit_reload(
     } else {
         None
     };
+    if http_diff.is_some() { crate::site_certificate::publish_end_of_certificate(&new_cfg); }
 
     if let Some(ssh_reload) = runtime.ssh_reload.as_ref() {
         ssh_reload.apply(new_cfg.clone(), engine.clone());

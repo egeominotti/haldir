@@ -12,6 +12,7 @@ use std::process::{Command, Output, Stdio};
 use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::get;
+use haldir_cli::peer_pki::{PeerInitTlsOptions, parse_node_spec, run_peer_init_tls};
 use haldir_cli::{
     ban_cidr_cmd, format_status_output, list_bans_cmd, plant_canaries, run_check_dry_run_with_body,
     run_init, run_status,
@@ -489,4 +490,62 @@ async fn status_shows_the_version_of_the_daemon_and_not_its_own() {
     let text = String::from_utf8(node.haldir(&["status"]).await.stdout).expect("text");
     assert_eq!(text.lines().next(), Some(format!("Haldir v{own} — UP").as_str()), "{text}");
     assert!(!text.contains("this command is"), "{text}");
+}
+
+/// `systemctl reload` in the script that renews certificates: it has to fail if the daemon keeps the old one, which
+/// would otherwise expire unnoticed.
+#[tokio::test]
+async fn systemd_hears_that_a_renewed_certificate_was_refused() {
+    let mut node = Node::new(unused_addr().await);
+    let pki = |name: &str| {
+        run_peer_init_tls(&PeerInitTlsOptions {
+            out_dir: node.dir.path().join(name),
+            nodes: vec![parse_node_spec("site=127.0.0.1").expect("node")],
+            days: 90,
+            generate_secret: false,
+            force: true,
+        }).expect("certificates").nodes.remove(0)
+    };
+    let (first, second) = (pki("first"), pki("second"));
+    node.cfg.http.tls_cert_path = Some(first.cert_path.clone());
+    node.cfg.http.tls_key_path = Some(first.key_path.clone());
+    let daemon = node.run_daemon().await;
+    let pid = daemon.0.id().to_string();
+    let reload = async || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_haldir"));
+        cmd.args(["reload", "--pid", &pid, "--config"]).arg(&node.cfg_path).env("MAINPID", &pid);
+        tokio::task::spawn_blocking(move || cmd.output().expect("run haldir")).await.expect("join")
+    };
+    let ends = async || {
+        let text = reqwest::get(format!("http://{}/metrics", node.cfg.http.admin_listen_addr)).await.expect("metrics").text().await.expect("text");
+        text.lines().find_map(|l| l.strip_prefix("haldir_tls_certificate_expiry_timestamp_seconds ")).map(|v| v.parse::<f64>().expect("number"))
+    };
+    let days = (ends().await.expect("known from the start") - now_ms() as f64 / 1_000.0) / 86_400.0;
+    assert!((89.0..=90.1).contains(&days), "{days}");
+
+    // The certificate is new, the key still the old one.
+    std::fs::copy(&second.cert_path, &first.cert_path).expect("copy");
+    let out = reload().await;
+    assert!(!out.status.success(), "reported as done: {}", String::from_utf8_lossy(&out.stdout));
+    let doctor = node.haldir(&["doctor"]).await;
+    let said = String::from_utf8_lossy(&doctor.stdout).into_owned();
+    assert!(said.lines().any(|l| l.contains("[FAIL] tls ")), "{said}");
+
+    std::fs::copy(&second.key_path, &first.key_path).expect("copy");
+    let out = reload().await;
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[tokio::test]
+async fn systemd_can_reload_a_daemon_without_metrics() {
+    let mut node = Node::new(unused_addr().await);
+    node.cfg.observability.metrics_enabled = false;
+    let daemon = node.run_daemon().await;
+    let pid = daemon.0.id().to_string();
+    let by_hand = node.haldir(&["reload", "--pid", &pid]).await;
+    assert!(!by_hand.status.success(), "whoever asks hears that nobody knows");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_haldir"));
+    cmd.args(["reload", "--pid", &pid, "--config"]).arg(&node.cfg_path).env("MAINPID", &pid);
+    let out = tokio::task::spawn_blocking(move || cmd.output().expect("run haldir")).await.expect("join");
+    assert!(out.status.success(), "{}", stderr(&out));
 }
