@@ -58,6 +58,14 @@ async fn serve(app: Arc<App>, mut sock: TcpStream) -> std::io::Result<()> {
     sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await
 }
 
+fn deps(cfg: &HttpServerConfig) -> HttpDeps {
+    HttpDeps {
+        ban_table: Arc::new(BanTable::new(cfg.policy.allowlist_cidrs.clone())),
+        canary_engine: Arc::new(CanaryEngine::new(KeyRing::new(1, [0x7A; 32], Vec::new()), Vec::new())),
+        store: None, llm: None, ingest_secret: None, node_secret: [0x42; 32], metrics_renderer: None,
+    }
+}
+
 /// A site behind a front proxy, whose connections carry the requests of all visitors.
 struct Site { addr: SocketAddr, app: Arc<App>, lines: Vec<SendRequest<Body>>, _stop: watch::Sender<bool> }
 
@@ -84,11 +92,7 @@ async fn site_with(change: impl FnOnce(&mut HaldirConfig)) -> Arc<Site> {
     policy.waf.inspect_post_body_bytes = 64 * 1024;
     change(&mut policy);
     let cfg = HttpServerConfig::new(policy);
-    let deps = HttpDeps {
-        ban_table: Arc::new(BanTable::new(cfg.policy.allowlist_cidrs.clone())),
-        canary_engine: Arc::new(CanaryEngine::new(KeyRing::new(1, [0x7A; 32], Vec::new()), Vec::new())),
-        store: None, llm: None, ingest_secret: None, node_secret: [0x42; 32], metrics_renderer: None,
-    };
+    let deps = deps(&cfg);
     let server = HaldirHttpServer::bind(cfg, deps).expect("bind haldir");
     let addr = server.local_addr();
     let (stop, stopped) = watch::channel(false);
@@ -516,4 +520,27 @@ async fn a_few_addresses_bring_the_app_no_more_than_the_permits_each_second() {
     let (_, served) = slow_things_given_up(8, 40, 150, PERMITS, ("/slow/300", "/slow/100")).await;
     let (app, _) = slow_things_given_up(16, 40, 150, PERMITS, ("/wait/30000", "/")).await;
     assert!(served >= 90 && app < 2 * 10 * PERMITS, "{served} visitors, {app} requests");
+}
+
+/// After a newsletter a thousand visitors come in the same moment. The standard library asks the kernel for a queue of
+/// 128, and whoever finds it full tries again a second later: that was one in three. Other systems allow no longer one.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_crowd_finds_room_before_anybody_is_let_in() {
+    let allowed = std::fs::read_to_string("/proc/sys/net/core/somaxconn").expect("limit of the machine");
+    let crowd = allowed.trim().parse::<usize>().expect("number").min(1000);
+    let mut policy = HaldirConfig { mode: DeploymentMode::Inline, ..HaldirConfig::default() };
+    policy.http.listen_addr = "127.0.0.1:0".to_owned();
+    policy.http.admin_listen_addr = "127.0.0.1:0".to_owned();
+    policy.http.upstream_url = Some("http://127.0.0.1:9".to_owned());
+    let cfg = HttpServerConfig::new(policy);
+    let deps = deps(&cfg);
+    let server = HaldirHttpServer::bind(cfg, deps).expect("bind haldir");
+    let site = server.local_addr();
+    let mut all = JoinSet::new();
+    for _ in 0..crowd {
+        all.spawn(async move { timeout(Duration::from_millis(900), TcpStream::connect(site)).await.ok()?.ok() });
+    }
+    let inside = all.join_all().await.into_iter().flatten().count();
+    assert_eq!(inside, crowd);
 }

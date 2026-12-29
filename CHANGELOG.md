@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.13] - 2026-12-29
 
-Haldir was installed where it had never run before: Debian 10 and 11 with their old kernels, ARM64, FreeBSD with pf, a real CrowdSec, and Docker without root. This release corrects what went wrong there.
+Haldir was installed where it had never run before: Debian 10 and 11 with their old kernels, ARM64, FreeBSD with pf, a real CrowdSec, and Docker without root. This release corrects what went wrong there, and lets a sudden crowd in without a wait.
 
 ### Upgrade notes
 
@@ -19,16 +19,18 @@ Haldir was installed where it had never run before: Debian 10 and 11 with their 
 
 ### Fixed
 
+- **One in four of a thousand visitors who came in the same moment waited a second longer** than needed, because Haldir asked the kernel for a queue of only 128. The slowest one in a hundred now has a page after about 0.16 s instead of 1.08 s.
 - **The installer on Debian 10** did not recognise the `nftables` backend and other settings, because the `awk` there does not know the character classes it used.
 - **pf: an open connection survived the ban** of its address, such as an SSH session. With `nftables` it never did.
 - **`haldir doctor` reported pf as OK without looking**, even when no rule used the table and banned addresses got in.
 - **`haldir doctor` said that XDP is supported on kernels that refuse it.** The program needs Linux 5.10; 4.19 does not load it. The error at the start says so as well.
+- **FreeBSD: a daemon that hangs with a full queue** was taken for a working one, so it was not ended.
 - **CrowdSec 1.4, as in Debian 12 and 13, did not list the bans of Haldir** in `cscli decisions list`, although they were in force.
 
 ### Documentation
 
 - Rootless Docker: how to give the data folder to the user of the container.
-- FreeBSD: how to build Haldir there and which rule pf needs.
+- FreeBSD: how to build Haldir there and which rule pf needs. `haldir update` does not work there, because there is no release for it.
 
 ## [0.3.12] - 2026-12-29
 

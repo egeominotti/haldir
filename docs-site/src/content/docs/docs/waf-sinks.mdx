@@ -189,7 +189,7 @@ table <haldir_blocked> persist
 block drop in quick from <haldir_blocked>
 ```
 
-Keep the rule in the main rules, above any `pass ... quick`, and not inside an anchor. `haldir doctor` and the log warn when pf is switched off or has no such rule. A ban also ends the connections that the address already has open (`pfctl -k`), which pf would let go on. There is no release binary for FreeBSD: build it there with `cargo build --release --locked -p haldir-cli` (`pkg install rust cmake-core gmake llvm perl5`). Tried on FreeBSD 14.5.
+Keep the rule in the main rules, above any `pass ... quick`, and not inside an anchor. `haldir doctor` and the log warn when pf is switched off or has no such rule. A ban also ends the connections that the address already has open (`pfctl -k`), which pf would let go on. There is no release binary for FreeBSD: build it there with `cargo build --release --locked -p haldir-cli` (`pkg install rust cmake-core gmake llvm perl5`). For the same reason `haldir update` does not work there. pf remembers at most 100,000 connections by default and refuses new ones after that, so raise `set limit states` on a busy server. With `listen_addr = "[::]:8080"` only IPv6 visitors get in there, unless you set `sysctl net.inet6.ip6.v6only=0`. The queue for new visitors is `kern.ipc.somaxconn`, 128 by default. Tried on FreeBSD 14.5.
 
 Haldir removes an address from this table when its ban ends or is lifted, so it must be running then; what became due in the meantime is removed when it starts. Bans in force are put back into `nftables`, `pf` and XDP after each start, because a reboot empties them, and when a reload ends `shadow_mode`.
 

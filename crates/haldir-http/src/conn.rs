@@ -35,10 +35,14 @@ use crate::sending::SendWindow;
 use crate::state::{HttpError, HttpState, PeerInfo};
 
 const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Room for those who come in the same moment. Whoever finds none tries again after a second.
+const QUEUE: i32 = 4096;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 pub(crate) fn bind_std_listener(addr: &str) -> Result<StdTcpListener, HttpError> {
     let listener = StdTcpListener::bind(addr).map_err(|source| HttpError::Bind { addr: addr.to_owned(), source })?;
+    // The standard library asks for 128. The kernel takes its own limit if that is lower.
+    SockRef::from(&listener).listen(QUEUE)?;
     listener.set_nonblocking(true)?;
     Ok(listener)
 }

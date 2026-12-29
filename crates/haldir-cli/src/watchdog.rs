@@ -80,6 +80,8 @@ async fn prove(admin: Option<SocketAddr>, proofs: Arc<AtomicU64>, tick: Duration
 async fn serves(addr: SocketAddr, limit: Duration, before: bool) -> bool {
     let mut stream = match tokio::time::timeout(limit, TcpStream::connect(addr)).await {
         Ok(Ok(stream)) => stream,
+        // What FreeBSD says for a full queue, where Linux says nothing.
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionReset => return before,
         Ok(Err(_)) => return true,
         Err(_) => return before,
     };

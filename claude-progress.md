@@ -11,6 +11,10 @@ The published `v0.3.12` was installed on Proxmox VMs in the environments that no
 - **`haldir doctor` said OK for pf without looking.** Without the rule in `pf.conf` the bans went into a table that blocks nobody. It said "XDP supported" on 4.19, too.
 - **CrowdSec 1.4 hides decisions of an origin it does not know** from `cscli decisions list`. They did block. The origin is `crowdsec` now, the scenario still says `haldir`.
 
+- **The standard library listens with a queue of 128.** It showed only when 1,000 visitors came at once from another machine: about 240 of them waited a second for their next try. The queue is 4,096 now, or `net.core.somaxconn` if that is lower (128 before Linux 5.4).
+- **On FreeBSD `[::]` takes no IPv4** unless `net.inet6.ip6.v6only` is 0, and a full queue answers with a reset. Five tests need the first, the watchdog the second. `haldir update` has no release for that system.
+- **A test with pf switched on fills its table of 100,000 connections**, and then everything fails with "Permission denied".
+
 Not tried live: Cloudflare, which needs an account, and ARM on real hardware. Emulation says nothing about its speed.
 
 ## Places Follow The Memory (`v0.3.12`)
