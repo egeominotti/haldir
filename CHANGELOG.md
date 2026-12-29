@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **SSH and decoys: behind a proxy that does not name the client, the proxy itself was banned**, and with it all its visitors. If the address is in `trusted_proxies`, the event is recorded, nobody is banned, and the log says what to configure. That includes loopback, so a test with `ssh localhost` bans nobody any more.
 - **Decoys: a ban that became stronger could be lost at the next restart**, when a client that had been slowed down was blocked after many requests.
 - **WAF: SQL injections that passed.** Databases do not agree on what a comment is, and the WAF read each input in one way only. `1--1 union select …` (MySQL), `1#1 union select …` (PostgreSQL) and `1/*!99999-- */ union select …` got by, and so did MariaDB's `/*M!100100 … */`, `union ((select …))` and `admin' or username='admin'-- -`.
+- **WAF: `exclude_paths` could be used to get around it.** With `/wp-admin` in the list, `/index.php/%252e%252e/wp-admin/x` was not inspected, although the app runs `/index.php`. A path with `.` or `..` in it is always inspected now.
 - **WAF: ordinary text that was blocked:** a table with a column `id` (`| id | integer |`, `name;id;price`), `time.sleep(5)` and `Thread.sleep(1000)` in a post, `Go to step 2; select "Bank transfer"`, `European Union Select Committee 2016`, `JavaScript:ES6`, and templates with `{% import "macros.html" as macros %}`.
 
 ## [0.3.14] - 2026-12-29

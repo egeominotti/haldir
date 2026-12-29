@@ -40,3 +40,18 @@
 /%00/wp-admin/
 /api/editor/%2500/secret
 /api/editor-evil/login
+
+# A dot segment that only some servers resolve, and which leads into the excluded path
+/index.php/%252e%252e/wp-admin/x
+/index.php/%25252e%25252e/wp-admin/x
+/index.php/%2e%2e/wp-admin/x
+/index.php/../wp-admin/x
+/index.php/%2e./wp-admin/x
+/index.php/.%252e/wp-admin/x
+/index.php/%%32%65%%32%65/wp-admin/x
+/index.php/..%2fwp-admin/x
+/index.php%252f..%252fwp-admin/x
+/./wp-admin/x
+/%252e/wp-admin/x
+/index.php/%252e%252e;/wp-admin/x
+/index.php/%2525252e%2525252e/api/editor/x

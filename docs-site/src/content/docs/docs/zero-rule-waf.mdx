@@ -159,6 +159,7 @@ Naive prefix exclusions are trivially bypassed with dot-segments (`/webhooks/../
 - `exclude_paths = ["/webhooks"]` matches `/webhooks` and `/webhooks/stripe`.
 - `/webhooks-admin` does **not** match (segment boundary mismatch).
 - `/webhooks/../api/users?id=1' OR 1=1--` canonicalizes to `/api/users` and is **inspected normally**.
+- A path with a `.` or `..` segment is never excluded, however often it is percent-encoded and wherever it leads: `/index.php/%252e%252e/webhooks/x` is `/webhooks/x` to one server and runs `/index.php` on another.
 - `/webhooks/..;/admin` and `/webhooks/;/../admin` are never excluded: Tomcat, Spring, and other servlet servers drop `;` parameters before they resolve `..`. Ordinary parameters such as `/webhooks/a;v=1` do not matter.
 - Paths failing canonicalization (such as null-byte `%00` attacks) are never excluded.
 - `exclude_paths = ["/"]` matches every path: the WAF then inspects nothing.

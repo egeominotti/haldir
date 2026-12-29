@@ -118,12 +118,12 @@ pub struct WafRequestView<'a> {
     pub is_http10: bool,
 }
 
-/// Returns `true` if `path` (canonicalized to defeat `..` traversal bypasses) matches any
-/// configured prefix in `exclude_paths` on a clean path-segment boundary.
+/// Returns `true` if `path` (canonicalized) matches any configured prefix in `exclude_paths` on a clean
+/// path-segment boundary. A path with a dot segment never does, because servers resolve it differently.
 pub fn is_path_excluded(path: &str, exclude_paths: &[String]) -> bool {
     if exclude_paths.is_empty() { return false; }
     let raw_path = path.split(['?', '#']).next().unwrap_or(path);
-    if decode::has_raw_or_encoded_backslash(raw_path) || decode::has_dot_segment_with_params(raw_path) { return false; }
+    if decode::has_raw_or_encoded_backslash(raw_path) || decode::has_dot_segment(raw_path) { return false; }
     let Ok(norm_path) = normalize_path_cow(raw_path) else { return false; };
     let np = norm_path.as_ref();
     if np.contains('\\') { return false; }

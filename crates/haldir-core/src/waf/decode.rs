@@ -1,3 +1,5 @@
+use crate::canonical::MAX_DECODE_PASSES;
+
 pub(super) const STACK_DECODE_BYTES: usize = 512;
 /// How far a query, one cookie or another header value is read, as far as the largest body prefix.
 pub const MAX_FIELD_SCAN_BYTES: usize = 65_536;
@@ -253,14 +255,32 @@ fn contains_encoded_backslash(raw: &str) -> bool {
     false
 }
 
-/// Servlet containers drop `;params` from each segment before they resolve dot segments: `..;` goes
-/// up there and `;x` is an empty segment, while elsewhere both are plain names.
-pub(super) fn has_dot_segment_with_params(raw_path: &str) -> bool {
+/// Whether a segment of the path is `.` or `..` at any level of decoding. Servers decode it one to several
+/// times before they resolve these, or never, so nobody can tell which path the application gets.
+///
+/// Servlet containers drop `;params` from each segment before that: `..;` goes up there and `;x` is an empty
+/// segment, while elsewhere both are plain names.
+pub(super) fn has_dot_segment(raw_path: &str) -> bool {
+    let is_in = |path: &[u8]| {
+        path.split(|&b| b == b'/').any(|segment| {
+            let end = segment.iter().position(|&b| b == b';');
+            let name = segment.get(..end.unwrap_or(segment.len())).unwrap_or(segment);
+            matches!(name, b"." | b"..") || (end.is_some() && name.is_empty())
+        })
+    };
+    if is_in(raw_path.as_bytes()) { return true; }
+    if !raw_path.contains('%') { return false; }
     let (mut stack, mut scratch) = ([0u8; STACK_DECODE_BYTES], Vec::new());
-    decode_percent_3pass(raw_path.as_bytes(), false, raw_path.len(), &mut stack, &mut scratch)
-        .split(|&b| b == b'/')
-        .filter_map(|seg| seg.iter().position(|&b| b == b';').and_then(|end| seg.get(..end)))
-        .any(|name| matches!(name, b"" | b"." | b".."))
+    let path = copy_to_buffer(raw_path.as_bytes(), &mut stack, &mut scratch);
+    let mut len = path.len();
+    for _ in 0..MAX_DECODE_PASSES {
+        let Some(form) = path.get_mut(..len) else { return false };
+        let (next, changed) = decode_pass_in_place(form, false);
+        len = next;
+        if path.get(..len).is_some_and(is_in) { return true; }
+        if !changed { return false; }
+    }
+    false
 }
 
 /// Media types of files, which a backend stores and does not read as text.
