@@ -20,6 +20,8 @@ pub(super) enum TokTag {
     Order, By, Case, When, AskingFunc,
     /// A word behind another one and a dot: `id` in `users.id`.
     Member,
+    /// `like`, which is a word of texts as well.
+    Like,
 }
 
 pub(super) struct TokenRing {
@@ -38,6 +40,10 @@ pub(super) struct TokenRing {
     pub(super) open_union: bool,
     /// The input is nothing but words and years, without another number, a comma, a parenthesis or a comment.
     pub(super) only_words: bool,
+    /// The last token is a string that lacks its closing quote.
+    pub(super) ends_open: bool,
+    /// The comment at the end is `/* with words */`, as in a program.
+    pub(super) has_remark: bool,
     /// The first `^` behind the quote joins it to a complete value.
     pub(super) caret_joins: bool,
 }
@@ -54,7 +60,7 @@ impl TokenRing {
         let (toks, tags) = ([SqlTok::Ident; RING_CAP], [TokTag::None; RING_CAP]);
         let is_word = |word: &[u8]| word.iter().all(|b| !b.is_ascii() || b.is_ascii_alphabetic()) || number_tag(Some(word)) == TokTag::Year;
         let only_words = input.split(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'.')).all(is_word);
-        Self { toks, tags, len: 0, quoted, lead: true, dropped: None, open_stack: false, open_union: false, only_words, caret_joins: false }
+        Self { toks, tags, len: 0, quoted, lead: true, dropped: None, open_stack: false, open_union: false, only_words, ends_open: false, has_remark: false, caret_joins: false }
     }
 
     pub(super) fn push(&mut self, tok: SqlTok, tag: TokTag) {

@@ -20,10 +20,10 @@ pub(super) fn detect_syntactic_sqli(input: &[u8]) -> Option<&'static str> {
 fn scan_context(input: &[u8], dialect: Dialect, met: &Disputed, initial_quote: Option<u8>) -> Option<&'static str> {
     let mut ring = TokenRing::new(initial_quote.is_some(), input);
     let (mut i, mut in_conditional) = (0usize, false);
-    let mut last_number: &[u8] = &[];
+    let (mut last_number, mut word): (&[u8], &[u8]) = (&[], &[]);
 
     if let Some(q) = initial_quote {
-        i = consume_quoted_body(input, 0, q);
+        i = closing_quote(input, 0, q).unwrap_or(input.len());
         ring.push(SqlTok::String, TokTag::None);
         ring.caret_joins = caret_joins_a_value(input.get(i..).unwrap_or(&[]), q);
     }
@@ -56,7 +56,7 @@ fn scan_context(input: &[u8], dialect: Dialect, met: &Disputed, initial_quote: O
         };
         // In `/Sing%20and%20Like%20It`, read as it was sent, the numbers belong to the encoding.
         let is_encoded = i.checked_sub(1).and_then(|p| input.get(p)) == Some(&b'%');
-        let word = input.get(i..next_i).filter(|_| !is_encoded).unwrap_or(&[]);
+        word = input.get(i..next_i).filter(|_| !is_encoded).unwrap_or(&[]);
         i = next_i.max(i + 1);
         if let Some(t) = tok {
             let tag = if t == SqlTok::Number && ring.compares_a_number() && !word.is_empty() && word == last_number { TokTag::SameNumber } else { tag };
@@ -71,6 +71,7 @@ fn scan_context(input: &[u8], dialect: Dialect, met: &Disputed, initial_quote: O
             ring.push(t, tag);
         }
     }
+    look_at_end(&mut ring, input, word, initial_quote);
     match_sqli_tokens(&mut ring)
 }
 
@@ -87,14 +88,15 @@ fn comment_tag(input: &[u8], start: usize, end: usize) -> TokTag {
     // `users-- wXyZ`: no space in front of the dashes, then one word.
     let tagged = !start.checked_sub(1).and_then(|p| input.get(p)).is_some_and(u8::is_ascii_whitespace)
         && matches!(body, [b'-', b' ' | b'\t', tail @ ..] if !tail.trim_ascii().iter().any(u8::is_ascii_whitespace));
-    if (words <= usize::from(body.starts_with(b"-")) || tagged) && before.is_some_and(|c| *c != b'\n') { TokTag::Terminator } else { TokTag::None }
+    // Behind a `|` stands the cell of a table, because no statement ends there.
+    if (words <= usize::from(body.starts_with(b"-")) || tagged) && before.is_some_and(|c| !matches!(c, b'\n' | b'|')) { TokTag::Terminator } else { TokTag::None }
 }
 
 fn lex_one(input: &[u8], i: usize) -> (Option<SqlTok>, TokTag, usize) {
     let Some(&b) = input.get(i) else { return (None, TokTag::None, i) };
     match b {
         b'\'' | b'"' => {
-            let j = consume_quoted_body(input, i + 1, b);
+            let j = closing_quote(input, i + 1, b).unwrap_or(input.len());
             (Some(SqlTok::String), if is_field_name(input, i, j) { TokTag::FieldName } else { TokTag::None }, j)
         }
         b'`' => {
@@ -189,7 +191,8 @@ fn classify_word(w: &[u8]) -> (SqlTok, TokTag) {
     if eq_ci(w, b"select") { return (SqlTok::Select, TokTag::None); }
     if eq_ci(w, b"and") || eq_ci(w, b"or") { return (SqlTok::LogicOp, TokTag::None); }
     if eq_ci(w, b"xor") { return (SqlTok::LogicOp, TokTag::Xor); }
-    if eq_ci(w, b"like") || eq_ci(w, b"rlike") || eq_ci(w, b"regexp") { return (SqlTok::CompOp, TokTag::None); }
+    if eq_ci(w, b"like") { return (SqlTok::CompOp, TokTag::Like); }
+    if eq_ci(w, b"rlike") || eq_ci(w, b"regexp") { return (SqlTok::CompOp, TokTag::None); }
     if eq_ci(w, b"all") || eq_ci(w, b"distinct") { return (SqlTok::Keyword, TokTag::All); }
     if eq_ci(w, b"waitfor") { return (SqlTok::Keyword, TokTag::Waitfor); }
     if eq_ci(w, b"delay") { return (SqlTok::Keyword, TokTag::Delay); }
@@ -218,16 +221,35 @@ fn classify_word(w: &[u8]) -> (SqlTok, TokTag) {
     (SqlTok::Ident, tag)
 }
 
-fn consume_quoted_body(input: &[u8], mut i: usize, quote: u8) -> usize {
+/// Notes what `last`, the end of the input, says about the whole. Inlined, it slows down the loop over the tokens.
+#[inline(never)]
+fn look_at_end(ring: &mut TokenRing, input: &[u8], last: &[u8], initial_quote: Option<u8>) {
+    ring.ends_open = initial_quote.is_some_and(|quote| last.first() == Some(&quote) && leaves_open(ring, input, last, quote));
+    ring.has_remark = last.starts_with(b"/*") && last.iter().any(u8::is_ascii_alphabetic);
+}
+
+/// Whether the input ends in a value whose closing quote is missing. `the dogs' and cats like 'em` has none, nor
+/// has `$sql .= "' or name='" . $name`, a program in which other quotes enclose the whole.
+fn leaves_open(ring: &TokenRing, input: &[u8], string: &[u8], quote: u8) -> bool {
+    if closing_quote(string, 1, quote).is_some() { return false; }
+    let other = if quote == b'"' { b'\'' } else { b'"' };
+    let value = closing_quote(input, 0, quote).and_then(|end| input.get(..end - 1)).unwrap_or(&[]);
+    if string.get(1) == Some(&other) && value.last() == Some(&other) { return false; }
+    let before = |n: usize| ring.len.checked_sub(n).map(|k| ring.tag(k));
+    before(2) != Some(TokTag::Like) || before(3) == Some(TokTag::Not) || string.iter().any(|b| matches!(b, b'%' | b'_'))
+}
+
+/// Where the string goes on behind its closing quote.
+fn closing_quote(input: &[u8], mut i: usize, quote: u8) -> Option<usize> {
     while let Some(&c) = input.get(i) {
         if quote == b'"' && c == b'\\' && input.get(i + 1).is_some() { i += 2; continue; }
         if c == quote {
             if input.get(i + 1) == Some(&quote) { i += 2; continue; }
-            return i + 1;
+            return Some(i + 1);
         }
         i += 1;
     }
-    i
+    None
 }
 
 fn consume_number(input: &[u8], i: usize) -> usize {

@@ -842,7 +842,7 @@ fn the_cost_of_the_decodings_stays_linear() {
     };
     for unit in [
         "%252525", "' or ", "<a b='<a c=\"", "<b/x=", "<a x=&", "%2527 or ", "%", "%25", "$(", "{{",
-        "--1", "---1 ", "-", "1--1 -", "#", "1#1 ", "/*!1", "/*!99999 ", "/*!99999 /**/", "/*!50000 */", "/*M!100100-- */", "union (", "JavaScript:A,", "a.sleep",
+        "--1", "---1 ", "-", "1--1 -", "#", "1#1 ", "/*!1", "/*!99999 ", "/*!99999 /**/", "/*!50000 */", "/*M!100100-- */", "union (", "JavaScript:A,", "a.sleep", "x' or a='", "a=1 or ", "1 or a=1 and ",
     ] {
         let (short, long) = (time(unit, 15_000), time(unit, 60_000));
         // Four times the input: a quadratic scan would take sixteen times as long.
@@ -1208,6 +1208,115 @@ fn sqli_a_column_behind_a_broken_quote_is_compared_with_a_literal() {
         "status = \"Done\" and size > 3 -- please",
         "a='b' and c='d'",
         "SELECT * FROM t WHERE a='b' AND c='d'",
+    ]);
+}
+
+/// The quote of the application closes the last string, so nothing has to be cut off.
+#[test]
+fn sqli_a_broken_quote_may_leave_its_last_string_open() {
+    assert_found(SQLI, &[
+        "x' or name='x",
+        "admin' or role='admin",
+        "x' or u.id='1",
+        "x\" or name=\"x",
+        "x') or (name='x",
+        "x' || name='x",
+        "x' and name='x",
+        "x' && name='x",
+        "x' or name<>'x",
+        "x' or name!='x",
+        "x' or name>'",
+        "x' or name like '%",
+        "x' or name like 'a%",
+        "x' or name not like 'x",
+        "x' or name regexp '.",
+        "x'/**/or/**/name/**/=/**/'x",
+        "x'or name='x",
+        "x' or -- \nname='x",
+        "x' or not name='x",
+        "x' or `name`='x",
+        "x' or name='a''b",
+        "x' or name='y' or role='x",
+        "x' or id>0 and role='x",
+        "' or name='",
+    ]);
+    assert_clean(&[
+        "it's Tom's or name='Bob'",
+        "it's or name='Bob",
+        "the kids' or name='Bob'",
+        "rock 'n' roll or genre='jazz'",
+        "rock 'n' roll or genre='jazz",
+        "rock 'n' or genre='jazz'",
+        "if (a == 'x' or name == 'y')",
+        "if (a == 'x' or name == 'y",
+        "status='open' or status='new'",
+        "status='open' or status='ne",
+        "'open' or status='new'",
+        "'open' or status='ne",
+        "status=\"open\" or status=\"ne",
+        "the dogs' and cats like 'em",
+        "the dogs' and the cats like 'em all",
+        "The Stones' and Beatles like '60s fans do",
+        "TV 55\" and price < 500 or size=\"L\"",
+        "TV 55\" or name='x",
+        "find . -name '*.rs' && x='y'",
+        "[ \"$x\" = 'a' ] || y='b",
+        "$sql = \"where a='$a' or b='$b'\";",
+        "sql = \"where a='\" + a + \"' or b='\" + b + \"'\"",
+        "<a title='the kids' and class='x'>",
+        // A line of a program that puts a query together.
+        "$sql .= \"' or b='\" . $b;",
+        "    + \"' and id='\" + id",
+        "s += '\" or b=\"' + b",
+        "$sql .= \"' or b='\" . $b . \"'\";",
+        "if x' && y == 'c' then z",
+        "x' and y = y'",
+        "5' and height > 6'",
+    ]);
+}
+
+/// Behind a number there is no quote to break, so only a comment directly behind the comparison tells.
+#[test]
+fn sqli_a_column_behind_a_number_is_compared_and_the_rest_cut_off() {
+    assert_found(SQLI, &[
+        "1 or id>0-- -",
+        "1 or id>0#",
+        "1 or id>0 -- ",
+        "1 or id>0--",
+        "1 or id>0/*",
+        "1) or (id>0-- -",
+        "1) or (id>0)-- -",
+        "1)) or ((id>0#",
+        "1 or users.id>0-- -",
+        "1 or not id=0-- -",
+        "1 or name='admin'-- -",
+        "1 or name like '%'-- -",
+        "1 || id>0-- -",
+        "1 && id>0-- -",
+        "-1 or id>0-- -",
+        "1/**/or/**/id>0-- -",
+        "1 or id>0 and role='admin'-- -",
+        "1 or id=id-- -",
+    ]);
+    assert_clean(&[
+        "price > 10 or id > 0 -- see note",
+        "price > 10 or id > 0 --",
+        "3 or size=38 -- thanks",
+        "3 or size=38 # thanks",
+        "3 or size=38 #red",
+        "1 or 2 or size=38 -- whichever you have",
+        "3 or size=38\n-- \nAnna",
+        "3 or size=38",
+        "foo or bar=1 --verbose",
+        "1 or bar=1 --verbose",
+        "| 1 or n>0 | --- |",
+        "step 1 and x=2 --",
+        "if n == 1 or m == 2: # both",
+        "2^x=8 #",
+        "size 38 or colour=red --",
+        "[ $? -eq 0 ] || x=1 #",
+        "2 || n > 3 /* too many */",
+        "    0 && n > 3) /* never",
     ]);
 }
 

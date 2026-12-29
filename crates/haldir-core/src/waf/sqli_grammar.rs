@@ -206,23 +206,33 @@ fn tautology_after(r: &TokenRing, start: usize, quote_broken: bool) -> bool {
             return (quote_broken && !strict) || r.tag(op) == TokTag::Terminator;
         }
     }
-    quote_broken && compares_a_column(r, lhs, strict)
+    if quote_broken { return cuts_off_after_columns(r, lhs, strict); }
+    r.tok(start) == Some(SqlTok::Number) && r.tag(idx) != TokTag::Caret && !r.has_remark && cuts_off_after_columns(r, lhs, true)
 }
 
 /// `admin' or username='admin'-- -` and `x' or u.id>0 limit 1#`: whatever is compared, the rest of the
-/// query is cut off.
-fn compares_a_column(r: &TokenRing, column: usize, strict: bool) -> bool {
-    if r.tok(column) != Some(SqlTok::Ident) { return false; }
-    let mut op = column + 1;
-    while r.tag(op) == TokTag::Member || r.tag(op) == TokTag::Not { op += 1; }
-    if r.tok(op) != Some(SqlTok::CompOp) { return false; }
-    let mut end = skip_comments(r, op + 1);
-    if r.tok(end) == Some(SqlTok::Ident) { return r.tok(end + 1) == Some(SqlTok::Comment); }
-    while r.tok(end) == Some(SqlTok::LParen) { end += 1; }
-    if !is_atom(r, end) { return false; }
-    end += 1;
-    while r.tok(end) == Some(SqlTok::RParen) { end += 1; }
-    (!strict && r.tok(end) == Some(SqlTok::Comment)) || (end..r.len).any(|k| r.tag(k) == TokTag::Terminator)
+/// query is cut off, or its quote closes the last string: `x' or name='x`. Behind a number (`1 or id>0#`) only
+/// a comment directly behind the comparison tells.
+fn cuts_off_after_columns(r: &TokenRing, mut column: usize, strict: bool) -> bool {
+    loop {
+        while matches!(r.tok(column), Some(SqlTok::LParen | SqlTok::Comment)) || r.tag(column) == TokTag::Not { column += 1; }
+        if r.tok(column) != Some(SqlTok::Ident) { return false; }
+        let mut op = skip_comments(r, column + 1);
+        while matches!(r.tag(op), TokTag::Member | TokTag::Not) { op += 1; }
+        if r.tok(op) != Some(SqlTok::CompOp) { return false; }
+        let mut end = skip_comments(r, op + 1);
+        while r.tok(end) == Some(SqlTok::LParen) { end += 1; }
+        if r.ends_open && end + 1 == r.len { return true; }
+        let is_column = r.tok(end) == Some(SqlTok::Ident);
+        if !is_column && !is_atom(r, end) { return false; }
+        end += 1;
+        while r.tok(end) == Some(SqlTok::RParen) { end += 1; }
+        if r.tag(end) == TokTag::Terminator || (!strict && r.tok(end) == Some(SqlTok::Comment)) { return true; }
+        if r.quoted && !is_column && (end..r.len).any(|k| r.tag(k) == TokTag::Terminator) { return true; }
+        end = skip_comments(r, end);
+        if r.tok(end) != Some(SqlTok::LogicOp) { return false; }
+        column = end + 1;
+    }
 }
 
 pub(super) fn skip_comments(r: &TokenRing, mut i: usize) -> usize {
