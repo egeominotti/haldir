@@ -218,9 +218,9 @@ cloudflare_api_token_env = "HALDIR_CLOUDFLARE_API_TOKEN"
 ```
   </TabItem>
   <TabItem label="CrowdSec LAPI">
-Publishes confirmed `DropIp` and IP-backed `TarpitIp` bans to `POST /v1/alerts` (scenario `haldir/active-deception`). A prefix that contains an allowlisted address is not published, neither here nor to Cloudflare. An unban deletes the decisions of this scenario for the target (`DELETE /v1/decisions`); other decisions for the same address stay. `cscli decisions list` shows the bans with the reason `haldir/active-deception`. Tried with CrowdSec 1.4.6 (Debian 13) and 1.8.3.
+Publishes confirmed `DropIp` and IP-backed `TarpitIp` bans to `POST /v1/alerts` (scenario `haldir/active-deception`). A prefix that contains an allowlisted address is not published, neither here nor to Cloudflare. An unban deletes the decisions of this scenario for the target (`DELETE /v1/decisions`); other decisions for the same address stay. `cscli decisions list` shows the bans with the reason `haldir/active-deception`. Tried with CrowdSec 1.4.6 (Debian 13) and 1.8.3. Version 1.0.9, as in Debian 11, takes the bans, but cannot lift them, because it does not know the filter by scenario.
 
-Use a secret of the form `machine_id:password`, created with `cscli machines add`. CrowdSec is expected to refuse alerts sent with a plain API key (`X-Api-Key`); Haldir still accepts such a key and logs a warning at startup.
+Use a secret of the form `machine_id:password`, created with `cscli machines add`. CrowdSec refuses alerts sent with a plain API key of `cscli bouncers add` (HTTP 401), so no ban arrives; Haldir starts with such a key and logs a warning.
 
 ```toml title="haldir.toml"
 [enforce]
