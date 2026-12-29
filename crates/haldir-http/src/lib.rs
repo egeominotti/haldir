@@ -51,6 +51,7 @@ mod mcp_rpc;
 mod memory_room;
 mod nat_escalation;
 mod on_its_way;
+mod other_site;
 mod page_bait;
 mod peer_auth;
 mod peer_guard;

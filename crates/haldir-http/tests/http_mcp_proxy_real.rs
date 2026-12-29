@@ -846,6 +846,56 @@ async fn test_standalone_vlm_svg_cognitive_trap_catches_illusion_bias() {
     store.close_async().await.unwrap();
 }
 
+/// Any website can copy a challenge and have each of its visitors send a wrong answer to the site of somebody else.
+#[tokio::test]
+async fn test_a_wrong_answer_sent_by_another_website_does_not_ban_its_visitor() {
+    let dir = TempDir::new().unwrap();
+    let store = SqliteStore::open(&dir.path().join("haldir.db")).unwrap();
+    let (deps, ban_table) = test_deps(Vec::new(), CanaryEngine::new(test_keyring(), Vec::new()), Some(store.clone()), None);
+    let (addr, _admin, shutdown) = spawn_haldir(HttpServerConfig::new(base_policy(DeploymentMode::Standalone)), deps).await;
+    let client = reqwest::Client::new();
+    let html = client.get(format!("http://{addr}/_internal/verify?kind=muller_lyer")).send().await.unwrap().text().await.unwrap();
+    let challenge_id = html.split(r#"name="challenge_id" value=""#).nth(1).and_then(|rest| rest.split('"').next()).expect("challenge_id");
+
+    let (own, own_name) = (format!("http://{addr}"), "https://SHOP.example");
+    let cases: [(&[(&str, &str)], bool); 12] = [
+        (&[("Sec-Fetch-Site", "cross-site")], false),
+        (&[("Sec-Fetch-Site", "same-site"), ("Origin", &own)], false),
+        (&[("Origin", "https://evil.example")], false),
+        (&[("Origin", "null")], false),
+        (&[("Origin", "https://127.0.0.1.evil.example")], false),
+        (&[("Origin", &own), ("Origin", "https://evil.example")], false),
+        (&[("Origin", own_name), ("Host", "shop.example.evil.example")], false),
+        (&[], true),
+        (&[("Origin", &own), ("Sec-Fetch-Site", "same-origin")], true),
+        (&[("Origin", own_name), ("Host", "shop.example:443")], true),
+        // A proxy in front that asks for the app by another name.
+        (&[("Origin", own_name), ("Host", "app:3000"), ("X-Forwarded-Host", "shop.example")], true),
+        (&[("Sec-Fetch-Site", "none")], true),
+    ];
+    let mut answers = Vec::new();
+    for (n, (headers, banned)) in cases.into_iter().enumerate() {
+        let ip = Ipv4Addr::new(198, 51, 100, 100 + n as u8);
+        let mut wrong = client.post(format!("http://{addr}/_internal/verify")).header("X-Forwarded-For", ip.to_string())
+            .body(format!("challenge_id={challenge_id}&answer=equal"));
+        for (name, value) in headers { wrong = wrong.header(*name, *value); }
+        let answer = wrong.send().await.unwrap();
+        answers.push((answer.status(), answer.headers()["content-type"].clone()));
+        let verdict = ban_table.check(&ActorKey::Ip(ip.into()), None, now_ms());
+        assert_eq!(verdict, if banned { BanVerdict::Tarpit } else { BanVerdict::Allow }, "{headers:?}");
+    }
+    assert!(answers.iter().all(|answer| *answer == answers[7]), "whoever asks cannot tell: {answers:?}");
+    let mut recorded = 0;
+    for _ in 0..100 {
+        recorded = store.count_rows_async().await.unwrap().canary_trips;
+        if recorded == 12 { break; }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(recorded, 12, "each is recorded");
+    let _ = shutdown.send(true);
+    store.close_async().await.unwrap();
+}
+
 #[tokio::test]
 async fn test_external_canary_ingest_endpoint() {
     let dir = TempDir::new().unwrap();

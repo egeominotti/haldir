@@ -16,6 +16,7 @@ use subtle::ConstantTimeEq;
 
 use crate::audit_log::AuditRequest;
 use crate::context::{extract_all_credential_hashes, resolve_request_context};
+use crate::other_site::{record_only, sent_by_another_site};
 use crate::http_guards::{bad_request_close_response, drop_close_response, has_malicious_hop_by_hop_connection};
 use crate::persist::{deterministic_canary_id, evaluate_and_apply, now_unix_ms, sha256_bytes};
 use crate::state::{HttpState, PeerInfo, RequestContext};
@@ -119,10 +120,12 @@ pub(crate) async fn handle_verify_get(
 ///
 /// Submitting the textbook-illusion-bias answer classifies the actor as `ActorClass::AiAgent`,
 /// applies `EnforcementAction::TarpitIp` into `BanTable` (and `SqliteStore`), and responds with
-/// a validated passive-only cognitive tarpit payload.
+/// a validated passive-only cognitive tarpit payload. If another website had it sent, whoever sent it is a visitor of that
+/// site and is not banned, but gets the same answer.
 pub(crate) async fn handle_verify_post(
     State(state): State<HttpState>,
     peer_ext: Option<Extension<PeerInfo>>,
+    uri: Uri,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
@@ -171,13 +174,14 @@ pub(crate) async fn handle_verify_post(
             token_hash: sha256_bytes(submission.challenge_id.as_bytes()),
             source: format!("vlm_svg:{}", kind.as_str()),
         };
-        let effects = evaluate_and_apply(
-            &state,
-            ctx.actor_key.clone(),
-            Observation::CanaryTripped(canary_match.clone()),
-            Some(canary_match),
-            AuditRequest::new(&ctx, "/_internal/verify"),
-        );
+        let request = AuditRequest::new(&ctx, "/_internal/verify");
+        let effects = if sent_by_another_site(&ctx, &uri, &headers) {
+            record_only(&state, &ctx, canary_match, request);
+            let nothing_else = policy.shadow_mode || policy.is_allowlisted(ctx.client_ip);
+            if nothing_else { Vec::new() } else { vec![CoreEffect::ServeTarpit] }
+        } else {
+            evaluate_and_apply(&state, ctx.actor_key.clone(), Observation::CanaryTripped(canary_match.clone()), Some(canary_match), request)
+        };
         metrics::counter!("haldir_vlm_trap_trips_total").increment(1);
         for effect in effects {
             match effect {
