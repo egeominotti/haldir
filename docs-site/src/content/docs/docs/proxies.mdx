@@ -37,7 +37,7 @@ Forward-auth routing must trust only Haldir's upstream response headers and disa
 <ForwardAuth />
 
 <Aside type="caution" title="Never Read Client Request Headers & Strip Hop-by-Hop Abuse">
-Always capture `$upstream_http_x_haldir_action` (from Haldir's `/_haldir/check` response)—never `$http_x_haldir_action`, which any client can spoof. Strip client-supplied `Connection`, `X-JA4`, and `X-Haldir-*` headers before forwarding (for a WebSocket, set `Connection: Upgrade` yourself), overwrite or strip `X-Original-URI` and `X-Original-Method`, pass authoritative `X-Haldir-Client-IP`, keep `proxy_intercept_errors off` so real upstream `403`s pass through untouched, disable buffering (`proxy_buffering off` / `flush_interval -1`) for streaming tarpits, and bound each check (`50ms` to connect, `250ms` to answer). Forward only standard RFC 8288 `Link` and `X-Request-Id` to clients for zero Haldir wire fingerprints.
+Always capture `$upstream_http_x_haldir_action` (from Haldir's `/_haldir/check` response)—never `$http_x_haldir_action`, which any client can spoof. Strip client-supplied `Connection`, `X-JA4`, and `X-Haldir-*` headers before forwarding (for a WebSocket, set `Connection: Upgrade` yourself), overwrite or strip `X-Original-URI` and `X-Original-Method`, overwrite or remove `X-Haldir-Client-IP`, `X-Forwarded-For` and `X-Real-IP` ([why](#nat-proxy-v2)), keep `proxy_intercept_errors off` so real upstream `403`s pass through untouched, disable buffering (`proxy_buffering off` / `flush_interval -1`) for streaming tarpits, and bound each check (`50ms` to connect, `250ms` to answer). Forward only standard RFC 8288 `Link` and `X-Request-Id` to clients for zero Haldir wire fingerprints.
 </Aside>
 
 Haldir believes these headers only from an address in `trusted_proxies`. The default is loopback, which fits a proxy on the same machine. A proxy on another machine, in a container or in a Kubernetes cluster has to be added. Otherwise attacks in the URL are not seen, all its visitors count as one address, and a ban for one of them hits everyone. Haldir logs `a check came from a proxy that is not in trusted_proxies` once a minute while that is so.
@@ -888,6 +888,23 @@ proxy_protocol_v2 = true   # optional TCP PROXY v2 for L4 load balancers
 
 <Aside type="caution" title="Declare every proxy in front of an inline Haldir">
 In `inline` mode one client address holds at most a quarter of `http.inline_proxy_permits` (256 of 1024, or of as many as there are now, see below) at a time; requests beyond that get `503`. Clients in `allowlist_cidrs` are exempt. An office or mobile network that reaches you through one address (NAT) counts as one client. If a proxy or load balancer in front of Haldir is missing from `trusted_proxies`, or does not send the visitor's address (`X-Forwarded-For`, `X-Real-IP`, `X-Haldir-Client-IP` or PROXY v2), all your visitors look like one client: they share that quarter, a ban meant for one can hit all of them, and during an attack that fills the processors they get no more of them than a single attacker does. `haldir_inline_shed_per_ip_total` counts the requests refused this way. The address may carry a port (`203.0.113.9:50123`), as Azure Application Gateway writes it.
+
+The proxy has to **overwrite or remove all three headers**, not only the one it uses. Haldir believes the first that is there: `X-Haldir-Client-IP`, then `X-Forwarded-For`, then `X-Real-IP`. If your proxy sets only `X-Forwarded-For` and passes on an `X-Haldir-Client-IP` that the visitor wrote, the visitor chooses the address that is banned, allowed and counted: he can get others banned, or use an address from your `allowlist_cidrs`. In nginx:
+
+```nginx
+proxy_set_header X-Haldir-Client-IP $remote_addr;
+proxy_set_header X-Real-IP          $remote_addr;
+proxy_set_header X-Forwarded-For    $proxy_add_x_forwarded_for;  # adds it at the end, from where Haldir reads
+```
+
+A cloud load balancer often cannot remove headers. Then name the one that it writes, and Haldir reads no other, in `inline` and in `forward_auth` mode. A reload is enough:
+
+```toml title="haldir.toml"
+[http]
+client_ip_header = "X-Forwarded-For"   # or "X-Real-IP", "X-Haldir-Client-IP"
+```
+
+Without this setting, Haldir warns in its log at most once a minute when the headers of a trusted proxy name different visitors, and counts these requests in `haldir_client_ip_headers_differ_total`.
 
 A response or WebSocket tunnel of which the client reads nothing for 60 seconds is ended with an error. Streams on which your app is quiet (SSE, long polling) are not timed out.
 

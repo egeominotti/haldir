@@ -25,7 +25,7 @@ pub use observability::ObservabilityConfig;
 pub use runtime::{LlmConfig, RouterConfig};
 pub use sentinel::{SentinelConfig, SentinelMode};
 pub use ssh_storage::{SshConfig, StorageConfig};
-pub use surfaces::HttpConfig;
+pub use surfaces::{CLIENT_IP_HEADERS, HttpConfig};
 pub use waf::{
     DEFAULT_RESPONSE_DLP_MAX_BYTES, DEFAULT_WAF_INSPECT_POST_BODY_BYTES,
     DEFAULT_WAF_RATE_LIMIT_RPM, DEFAULT_WAF_SCRIPT_PROBE_THRESHOLD, MAX_RESPONSE_DLP_MAX_BYTES,

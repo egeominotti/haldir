@@ -168,6 +168,18 @@ pub(crate) fn warn_banned_proxy(banned: Option<IpAddr>, policy: &HaldirConfig) {
     }
 }
 
+/// Counts a request in which a trusted proxy names two different visitors, and says once a minute what that can mean.
+pub(crate) fn warn_client_ip_headers_differ(proxy: IpAddr, believed: &'static str, other: &'static str) {
+    static LAST_MINUTE: AtomicU64 = AtomicU64::new(0);
+    metrics::counter!("haldir_client_ip_headers_differ_total").increment(1);
+    if is_new_minute(&LAST_MINUTE) {
+        warn!(
+            peer = %proxy, believed, other,
+            "a proxy in trusted_proxies sent headers that name different visitors. If it does not write the believed one itself, visitors choose the address that is banned, allowed and counted. Let it overwrite or remove all of X-Haldir-Client-IP, X-Forwarded-For and X-Real-IP, or name the one it writes in http.client_ip_header"
+        );
+    }
+}
+
 fn is_new_minute(last: &AtomicU64) -> bool {
     let minute = now_unix_ms() / 60_000;
     last.swap(minute, Ordering::Relaxed) != minute

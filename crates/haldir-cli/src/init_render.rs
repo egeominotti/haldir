@@ -82,6 +82,10 @@ admin_listen_addr = "127.0.0.1:9090"
 # Isolated data-plane forward-auth listener (/_haldir/check only).
 check_listen_addr = "127.0.0.1:9091"
 proxy_protocol_v2 = {proxy_protocol}
+# The only header to believe for the visitor's address from a proxy in trusted_proxies: "X-Haldir-Client-IP",
+# "X-Forwarded-For" or "X-Real-IP". Unset, the first of these that is there counts, in this order, so the proxy
+# has to overwrite or remove all three. The configurations shipped for each proxy write the one that counts.
+# client_ip_header = "X-Forwarded-For"
 inline_proxy_permits = 1024
 tarpit_permits = 256
 tarpit_max_body_bytes = 32768
@@ -224,6 +228,17 @@ mod tests {
             assert_eq!(post(Some("id=1'+or+'1'='1"), "{}"), Some("syntactic_sqli"), "{proxy:?}");
             assert_eq!((cfg.waf.enabled, cfg.waf.mode), (true, WafMode::Tarpit), "{proxy:?}");
         }
+    }
+
+    /// Nothing changes until somebody takes the `#` away, and then it is a valid setting.
+    #[test]
+    fn the_header_of_the_client_address_is_offered_and_not_set() {
+        let text = render_starter_config(
+            Path::new("/d/haldir.db"), Path::new("/d/host_key"), Path::new("/d/audit.jsonl"), InitProfile::Default, None,
+        ).expect("render");
+        assert_eq!(HaldirConfig::from_toml(&text).expect("valid config").http.client_ip_header, None);
+        let set = HaldirConfig::from_toml(&text.replace("# client_ip_header", "client_ip_header")).expect("valid setting");
+        assert_eq!(set.http.client_ip_header.as_deref(), Some("X-Forwarded-For"));
     }
 
     #[test]

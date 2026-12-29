@@ -1,8 +1,9 @@
 use std::net::IpAddr;
 
 use axum::http::header::{AUTHORIZATION, COOKIE};
-use axum::http::{HeaderMap, HeaderName};
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use haldir_core::actor::compute_http_fingerprint_iter;
+use haldir_core::policy::CLIENT_IP_HEADERS;
 use haldir_core::{
     ActorKey, DeploymentMode, HaldirConfig, canonical_ip, ipv6_prefix_cidr_for_ip, parse_forwarded_ip, validate_ja4_trusted,
 };
@@ -11,12 +12,10 @@ use ipnet::IpNet;
 use crate::audit_log::audit_method;
 use crate::header_text::{header_text, readable_headers};
 use crate::persist::sha256_bytes;
+use crate::proxy_headers::warn_client_ip_headers_differ;
 use crate::state::{HttpState, PeerInfo, RequestContext};
 
 const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
-const X_HALDIR_CLIENT_IP: HeaderName = HeaderName::from_static("x-haldir-client-ip");
-const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
-const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 const MAX_CREDS_PER_AUTH_HEADER: usize = 16;
 const MAX_CREDS_PER_API_KEY_HEADER: usize = 16;
@@ -60,7 +59,7 @@ pub(crate) fn resolve_request_context(
     };
 
     let resolved = if effective_peer_trusted {
-        resolve_trusted_client_ip(headers, &policy.trusted_proxies)
+        resolve_trusted_client_ip(headers, &policy, tcp_peer)
     } else {
         None
     };
@@ -153,40 +152,48 @@ pub(crate) fn resolve_fingerprint_hex(
     String::from_utf8(out.to_vec()).unwrap_or_default()
 }
 
-fn resolve_trusted_client_ip(
-    headers: &HeaderMap,
-    trusted_proxies: &[IpNet],
-) -> Option<IpAddr> {
-    if let Some(last) = headers.get_all(&X_HALDIR_CLIENT_IP).iter().next_back() {
-        return last.to_str().ok().and_then(parse_forwarded_ip);
+/// The visitor as the proxy names him: in `http.client_ip_header`, or else in the first of the headers that is there.
+/// A proxy that sets one of them and passes on the others lets the visitor choose, so it is told when they differ.
+fn resolve_trusted_client_ip(headers: &HeaderMap, policy: &HaldirConfig, proxy: IpAddr) -> Option<IpAddr> {
+    let named_in = |name: &'static str| Some((name, client_named_in(name, headers, &policy.trusted_proxies)?));
+    if let Some(only) = policy.http.client_ip_header.as_deref() {
+        return CLIENT_IP_HEADERS.into_iter().find(|name| name.eq_ignore_ascii_case(only)).and_then(named_in)?.1;
     }
+    let mut named = CLIENT_IP_HEADERS.into_iter().filter_map(named_in);
+    let (believed, client) = named.next()?;
+    if let Some((other, _)) = named.find(|(_, other)| *other != client) {
+        warn_client_ip_headers_differ(proxy, believed, other);
+    }
+    client
+}
 
-    let mut xff = headers.get_all(&X_FORWARDED_FOR).iter();
-    if let Some(last_xff) = xff.next_back() {
-        let mut last_valid: Option<IpAddr> = None;
-        'outer: for value in std::iter::once(last_xff).chain(xff.rev()) {
-            for part in value.as_bytes().rsplit(|&b| b == b',').map(<[u8]>::trim_ascii) {
-                if part.is_empty() {
-                    continue;
-                }
-                let Some(ip) = std::str::from_utf8(part).ok().and_then(parse_forwarded_ip) else {
-                    break 'outer;
-                };
-                last_valid = Some(ip);
-                if !trusted_proxies.iter().any(|net| net.contains(&ip)) {
-                    return Some(ip);
-                }
-            }
+/// Whom this header names. `None` if it is missing, and `Some(None)` if it is there and names nobody.
+fn client_named_in(name: &str, headers: &HeaderMap, trusted_proxies: &[IpNet]) -> Option<Option<IpAddr>> {
+    let mut fields = headers.get_all(name).iter();
+    let last = fields.next_back()?;
+    Some(if name == "x-forwarded-for" {
+        nearest_stranger(std::iter::once(last).chain(fields.rev()), trusted_proxies)
+    } else {
+        last.to_str().ok().and_then(parse_forwarded_ip)
+    })
+}
+
+/// Each proxy adds the address it was called from, so the list is read from its end, past those of trusted proxies.
+fn nearest_stranger<'a>(fields_from_the_last: impl Iterator<Item = &'a HeaderValue>, trusted_proxies: &[IpNet]) -> Option<IpAddr> {
+    let mut last_valid = None;
+    for part in fields_from_the_last.flat_map(|value| value.as_bytes().rsplit(|&b| b == b',')).map(<[u8]>::trim_ascii) {
+        if part.is_empty() {
+            continue;
         }
-        return last_valid;
+        let Some(ip) = std::str::from_utf8(part).ok().and_then(parse_forwarded_ip) else {
+            break;
+        };
+        last_valid = Some(ip);
+        if !trusted_proxies.iter().any(|net| net.contains(&ip)) {
+            break;
+        }
     }
-
-    headers
-        .get_all(&X_REAL_IP)
-        .iter()
-        .next_back()
-        .and_then(|v| v.to_str().ok())
-        .and_then(parse_forwarded_ip)
+    last_valid
 }
 
 pub(crate) fn extract_all_credential_hashes(headers: &HeaderMap) -> Vec<[u8; 32]> {

@@ -1030,3 +1030,34 @@ async fn a_content_type_named_by_connection_is_refused() {
         assert_eq!(haldir.targets(), Vec::<String>::new(), "{connection}");
     }
 }
+
+/// A load balancer that writes one of the headers and passes on what the visitor put into the others.
+#[tokio::test]
+async fn only_the_named_header_says_who_the_visitor_is() {
+    for (named, written) in [("X-Forwarded-For", "X-Forwarded-For"), ("x-real-ip", "X-Real-IP"), ("X-Haldir-Client-IP", "X-Haldir-Client-IP")] {
+        let haldir = Haldir::start(|c| c.policy.http.client_ip_header = Some(named.to_owned())).await;
+        let (visitor, attacker, forged) = (next_ip(), next_ip(), next_ip());
+        let headers = |ip: &str| -> Vec<Vec<u8>> {
+            let others = ["X-Haldir-Client-IP", "X-Forwarded-For", "X-Real-IP"].into_iter().filter(|name| *name != written);
+            others.map(|name| format!("{name}: {forged}")).chain([format!("{written}: {ip}")]).map(String::into_bytes).collect()
+        };
+        let (from_visitor, from_attacker) = (headers(&visitor), headers(&attacker));
+        let (from_visitor, from_attacker): (Vec<&[u8]>, Vec<&[u8]>) =
+            (from_visitor.iter().map(Vec::as_slice).collect(), from_attacker.iter().map(Vec::as_slice).collect());
+
+        assert_eq!(status(&haldir.inline("", "/shop", &from_visitor).await), 200, "{named}");
+        assert_eq!(haldir.header_values("x-forwarded-for"), [visitor.clone().into_bytes()], "{named}");
+        assert_eq!(status(&haldir.inline("", "/s?q=1%27+UNION+SELECT+1,2,3--", &from_attacker).await), 403, "{named}");
+        assert_ne!(haldir.verdict(&attacker), BanVerdict::Allow, "{named}: the attacker is free");
+        assert_eq!(haldir.verdict(&forged), BanVerdict::Allow, "{named}: somebody else was banned");
+
+        let uri: &[u8] = b"X-Original-URI: /shop";
+        assert_eq!(haldir.check("", &[from_visitor.as_slice(), &[uri]].concat()).await, 200, "{named}");
+        assert_eq!(haldir.check("", &[from_attacker.as_slice(), &[uri]].concat()).await, 403, "{named}");
+        // Nobody is named if the proxy did not write its header, whatever the others say.
+        let without = &from_visitor[..2];
+        assert_eq!(haldir.check("", &[without, &[uri]].concat()).await, 400, "{named}");
+        assert_eq!(status(&haldir.inline("", "/shop", without).await), 200, "{named}");
+        assert_eq!(haldir.header_values("x-forwarded-for"), [b"127.0.0.1".to_vec()], "{named}");
+    }
+}

@@ -38,6 +38,10 @@ check_listen_addr = "127.0.0.1:9091"
 # app builds links and redirects from `Host`, compares it with `Origin`, or serves several sites.
 # preserve_host = true
 proxy_protocol_v2 = false
+# The only header to believe for the visitor's address from a proxy in trusted_proxies: "X-Haldir-Client-IP",
+# "X-Forwarded-For" or "X-Real-IP". Unset, the first of these that is there counts, in this order, so the proxy
+# has to overwrite or remove all three. Name the one it writes if it passes on the others from the visitor.
+# client_ip_header = "X-Forwarded-For"
 # Requests and tunnels proxied at once (mode = "inline"). One client address gets at most a quarter;
 # behind a proxy that trusted_proxies does not list, all visitors are one address.
 inline_proxy_permits = 1024

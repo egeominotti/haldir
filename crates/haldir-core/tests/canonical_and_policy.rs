@@ -885,3 +885,17 @@ fn excluding_the_whole_site_from_the_waf_is_reported() {
     assert!(notices("enabled = true\nexclude_paths = [\"/health\", \"/wp-admin/\"]").is_empty());
     assert!(notices("enabled = false\nexclude_paths = [\"/\"]").is_empty());
 }
+
+#[test]
+fn test_client_ip_header_is_one_of_three_or_unset() {
+    assert_eq!(HaldirConfig::default().http.client_ip_header, None);
+    for name in ["X-Haldir-Client-IP", "X-Forwarded-For", "x-real-ip"] {
+        let cfg = HaldirConfig::from_toml(&format!("[http]\nclient_ip_header = \"{name}\"\n")).expect(name);
+        assert_eq!(cfg.http.client_ip_header.as_deref(), Some(name));
+    }
+    // With a misspelt name all visitors would be one.
+    for name in ["", " X-Real-IP", "X-Forwared-For", "Forwarded"] {
+        let err = HaldirConfig::from_toml(&format!("[http]\nclient_ip_header = \"{name}\"\n")).expect_err(name);
+        assert!(err.to_string().contains("http.client_ip_header"), "{name}: {err}");
+    }
+}

@@ -12,6 +12,9 @@ fn canonical_nets<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<IpNe
     Ok(Vec::<IpNet>::deserialize(deserializer)?.into_iter().map(canonical_net).collect())
 }
 
+/// The headers in which a trusted proxy can name the visitor, in the order in which they are believed.
+pub const CLIENT_IP_HEADERS: [&str; 3] = ["x-haldir-client-ip", "x-forwarded-for", "x-real-ip"];
+
 /// HTTP/API/MCP and universal proxy check configuration (`[http]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -32,6 +35,8 @@ pub struct HttpConfig {
     pub upstream_url: Option<String>,
     pub preserve_host: bool,
     pub proxy_protocol_v2: bool,
+    /// The only header in which a trusted proxy names the visitor. Unset, the first of [`CLIENT_IP_HEADERS`] counts.
+    pub client_ip_header: Option<String>,
     pub inline_proxy_permits: usize,
     pub max_connections_per_ip: usize,
     pub tarpit_permits: usize,
@@ -73,6 +78,7 @@ impl Default for HttpConfig {
             upstream_url: None,
             preserve_host: false,
             proxy_protocol_v2: false,
+            client_ip_header: None,
             inline_proxy_permits: 1024,
             max_connections_per_ip: 64,
             tarpit_permits: 256,
@@ -168,6 +174,12 @@ impl HttpConfig {
             return Err(ConfigError::InvalidValue {
                 field: "http.camouflage_probe_url",
                 reason: "must not be empty when set",
+            });
+        }
+        if self.client_ip_header.as_deref().is_some_and(|name| !CLIENT_IP_HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name))) {
+            return Err(ConfigError::InvalidValue {
+                field: "http.client_ip_header",
+                reason: "must be X-Haldir-Client-IP, X-Forwarded-For or X-Real-IP",
             });
         }
         if self.inline_proxy_permits == 0 {

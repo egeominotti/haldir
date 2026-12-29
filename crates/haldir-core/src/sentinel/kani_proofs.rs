@@ -52,7 +52,7 @@ fn symbolic_sentinel_policy(
             peer_tls_revoked_serials: Vec::new(),
             upstream_url: None,
             preserve_host: false,
-            proxy_protocol_v2: false,
+            proxy_protocol_v2: false, client_ip_header: None,
             inline_proxy_permits: 1,
             max_connections_per_ip: 64,
             tarpit_permits: 1,
