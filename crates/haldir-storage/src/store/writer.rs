@@ -2,6 +2,7 @@ use std::sync::mpsc;
 
 use rusqlite::Connection;
 
+use super::no_room::{Hindered, try_again};
 use super::ops_actors::{
     OverlaySpace, op_get_actor, op_load_vfs_overlay, op_upsert_actor, op_upsert_session,
 };
@@ -29,11 +30,16 @@ use super::ops_trips::{MAX_TRIP_BATCH, op_record_trips};
 use super::ops_unban::{op_load_unbans, op_unban};
 use super::{StorageError, StoreMsg};
 
-pub(super) fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<StoreMsg>) {
+pub(super) fn writer_loop(
+    mut conn: Connection,
+    rx: mpsc::Receiver<StoreMsg>,
+    mut hindered: Option<Hindered>,
+) {
     // The message that ended a batch of trips, handled next so the queue order is kept.
     let mut deferred = None;
     let mut overlays = OverlaySpace::default();
     while let Some(msg) = deferred.take().or_else(|| rx.recv().ok()) {
+        try_again(&mut conn, &mut hindered);
         match msg {
             StoreMsg::UpsertActor { actor, reply } => reply.send(op_upsert_actor(&conn, &actor)),
             StoreMsg::GetActor { key, reply } => reply.send(op_get_actor(&conn, &key)),

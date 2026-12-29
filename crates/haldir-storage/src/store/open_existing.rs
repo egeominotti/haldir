@@ -35,12 +35,12 @@ impl SqliteStore {
         }
         configure_connection(&conn, DEFAULT_BUSY_TIMEOUT_MS)?;
         tighten_sqlite_file_permissions(path)?;
-        Self::start(conn, DEFAULT_STORE_QUEUE_CAPACITY)
+        Self::start(conn, DEFAULT_STORE_QUEUE_CAPACITY, None)
     }
 }
 
 /// Highest applied migration, or `0` when the file holds no Haldir schema.
-fn schema_version(conn: &Connection) -> Result<u32, StorageError> {
+pub(super) fn schema_version(conn: &Connection) -> Result<u32, StorageError> {
     let known: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
         [],

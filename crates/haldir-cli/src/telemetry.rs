@@ -1,3 +1,4 @@
+use std::io::ErrorKind::{QuotaExceeded, ReadOnlyFilesystem, StorageFull};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -5,6 +6,7 @@ use std::time::Duration;
 use haldir_core::{LogFormat, ObservabilityConfig};
 use haldir_http::MetricsRenderer;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use tracing::warn;
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
@@ -73,13 +75,15 @@ pub fn init_tracing(cfg: &ObservabilityConfig) -> Result<LogOutput, CliError> {
                 .unwrap_or_else(|_| Targets::new().with_default(LevelFilter::INFO))
         });
 
-    let file_writer = if let Some(path_str) = cfg.audit_jsonl_path.as_deref() {
-        let path = Path::new(path_str);
-        let writer = RotatingAuditWriter::open(path, cfg.audit_max_bytes, cfg.audit_max_backups)
-            .map_err(|err| CliError::io(path, err))?;
-        Some(LogQueue::new(writer))
-    } else {
-        None
+    let audit_path = cfg.audit_jsonl_path.as_deref().map(Path::new);
+    let opened = audit_path.map(|path| {
+        RotatingAuditWriter::open(path, cfg.audit_max_bytes, cfg.audit_max_backups).map_err(|err| (path, err))
+    });
+    let (file_writer, not_opened) = match opened.transpose() {
+        Ok(writer) => (writer.map(LogQueue::new), None),
+        // Not a mistake of the operator, and no reason to keep the site down that is behind this daemon.
+        Err((path, err)) if matches!(err.kind(), ReadOnlyFilesystem | StorageFull | QuotaExceeded) => (None, Some((path, err))),
+        Err((path, err)) => return Err(CliError::io(path, err)),
     };
     let console = LogQueue::new(std::io::stderr());
     let output = LogOutput(std::iter::once(console.clone()).chain(file_writer.clone()).collect());
@@ -129,6 +133,9 @@ pub fn init_tracing(cfg: &ObservabilityConfig) -> Result<LogOutput, CliError> {
         }
     }
 
+    if let Some((path, err)) = not_opened {
+        warn!(path = %path.display(), error = %err, "the disk does not take the audit log: until a restart its events are only on stderr");
+    }
     Ok(output)
 }
 

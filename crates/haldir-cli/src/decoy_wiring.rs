@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::error::CliError;
+use crate::rehydrate::save_canary;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct DecoyBoundAddrs {
@@ -42,7 +43,7 @@ pub(crate) async fn register_decoy_service_canaries(
     ] {
         if !engine.has_canary(canary.id) {
             engine.register_static(canary.clone());
-            store.save_canary_async(canary).await?;
+            save_canary(store, canary).await?;
         }
     }
     Ok(())

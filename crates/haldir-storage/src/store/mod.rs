@@ -16,6 +16,7 @@ mod api_releases;
 mod codec;
 mod files;
 mod msg;
+mod no_room;
 mod open_existing;
 mod ops_actors;
 mod ops_audit;
@@ -43,6 +44,7 @@ pub use types::{
 use codec::unix_now_ms_i64;
 use files::{configure_connection, precreate_private_db_file, tighten_sqlite_file_permissions};
 use msg::{QueuedTrip, Reply, StoreMsg};
+use no_room::Hindered;
 use retry::RetryLine;
 use writer::writer_loop;
 
@@ -92,26 +94,19 @@ impl SqliteStore {
         busy_timeout_ms: u64,
         queue_capacity: usize,
     ) -> Result<Self, StorageError> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        precreate_private_db_file(path)?;
-        let mut conn = Connection::open(path)?;
-        configure_connection(&conn, busy_timeout_ms)?;
-        apply_migrations(&mut conn, unix_now_ms_i64())?;
-        tighten_sqlite_file_permissions(path)?;
-        Self::start(conn, queue_capacity)
+        Self::start(connect(path, busy_timeout_ms)?, queue_capacity, None)
     }
 
     /// Hands an opened connection to a new dedicated writer thread.
-    fn start(conn: Connection, queue_capacity: usize) -> Result<Self, StorageError> {
+    fn start(
+        conn: Connection,
+        queue_capacity: usize,
+        hindered: Option<Hindered>,
+    ) -> Result<Self, StorageError> {
         let (tx, rx) = mpsc::sync_channel::<StoreMsg>(queue_capacity.max(1));
         let worker = thread::Builder::new()
             .name("haldir-sqlite-writer".to_owned())
-            .spawn(move || writer_loop(conn, rx))?;
+            .spawn(move || writer_loop(conn, rx, hindered))?;
 
         Ok(Self {
             inner: Arc::new(StoreInner {
@@ -219,4 +214,18 @@ impl SqliteStore {
         self.try_send_async(build(Reply::Async(reply_tx)))?;
         reply_rx.await.map_err(|_| StorageError::StoreClosed)?
     }
+}
+
+fn connect(path: &Path, busy_timeout_ms: u64) -> Result<Connection, StorageError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    precreate_private_db_file(path)?;
+    let mut conn = Connection::open(path)?;
+    configure_connection(&conn, busy_timeout_ms)?;
+    apply_migrations(&mut conn, unix_now_ms_i64())?;
+    tighten_sqlite_file_permissions(path)?;
+    Ok(conn)
 }

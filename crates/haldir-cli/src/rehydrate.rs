@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use haldir_core::{HaldirConfig, RegisteredCanary};
 use haldir_enforce::BanTable;
 use haldir_enforce::ban_table::DEFAULT_MAX_BAN_ENTRIES;
@@ -6,6 +8,32 @@ use haldir_storage::{SqliteStore, StorageError};
 use tracing::warn;
 
 const MAX_REHYDRATED_BANS: usize = 100_000;
+
+/// Opens the database. One that cannot be written, for example on a full disk, must not keep the site
+/// down that is behind this daemon.
+pub(crate) fn open_store(cfg: &HaldirConfig) -> Result<SqliteStore, StorageError> {
+    let path = &cfg.storage.sqlite_path;
+    let (store, reason) = SqliteStore::open_to_enforce(Path::new(path), cfg.storage.busy_timeout_ms)?;
+    if let Some(err) = reason {
+        warn!(
+            database = %path, error = %err,
+            "the database cannot be written, so the disk is probably full or read-only: the saved bans that can be read are in force, new ones only in memory, and commands such as `haldir unban` cannot use the database; make room, and within a minute all is as usual, without a restart"
+        );
+    }
+    Ok(store)
+}
+
+/// Saves a canary that is made from the secret of the node. If that has to wait, for example for room on
+/// the disk, the next start does it: this one goes on, and the canary works.
+pub(crate) async fn save_canary(store: &SqliteStore, canary: &RegisteredCanary) -> Result<(), StorageError> {
+    match store.save_canary_async(canary).await {
+        Err(err) if err.is_passing() => {
+            warn!(error = %err, "a canary of this node is not saved; the next start tries again");
+            Ok(())
+        }
+        done => done,
+    }
+}
 
 /// Loads the saved canaries for the scanner. One that cannot be read must not stop the daemon.
 pub(crate) async fn load_canaries(store: &SqliteStore) -> Result<Vec<RegisteredCanary>, StorageError> {

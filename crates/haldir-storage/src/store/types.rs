@@ -1,4 +1,5 @@
 use std::ops::AddAssign;
+use std::path::PathBuf;
 
 use haldir_core::{ActorKey, EnforcementAction};
 use ipnet::IpNet;
@@ -29,6 +30,8 @@ pub enum StorageError {
     UnexpectedJournalMode { actual: String },
     #[error("database schema is version {found}, this build needs {expected}; run the matching daemon version first")]
     SchemaMismatch { found: u32, expected: u32 },
+    #[error("the database `{path}` cannot be written, is the disk full or read-only? ({reason})")]
+    NotWritable { path: PathBuf, reason: String },
     #[error("storage writer thread is closed")]
     StoreClosed,
     #[error("storage writer queue is full")]

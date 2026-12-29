@@ -28,7 +28,7 @@ mod xdp_stats_poller;
 use crate::banner::print_banner;
 use crate::error::CliError;
 use crate::metrics_persist::PersistentMetrics;
-use crate::rehydrate::{load_canaries, rehydrate_bans};
+use crate::rehydrate::{load_canaries, open_store, rehydrate_bans, save_canary};
 use crate::reload::{ReloadSummary, reload_config_impl, reload_from_path_impl};
 use crate::runtime_background::{spawn_retention_pruner, spawn_tetragon_ingestors};
 use crate::runtime_shutdown::Vital;
@@ -95,10 +95,7 @@ impl HaldirRuntime {
             || !std::io::stdout().is_terminal();
         print_banner(suppress_banner);
 
-        let store = SqliteStore::open_with_busy_timeout(
-            Path::new(&cfg.storage.sqlite_path),
-            cfg.storage.busy_timeout_ms,
-        )?;
+        let store = open_store(&cfg)?;
         let existing_canaries = load_canaries(&store).await?;
         let mut engine = CanaryEngine::new(secrets.keyring.clone(), existing_canaries);
         let mut probe = CanaryEngine::new(secrets.keyring.clone(), Vec::new());
@@ -109,14 +106,14 @@ impl HaldirRuntime {
             let standalone = register_standalone_env_canary(&mut probe, &secrets.node_secret);
             if !engine.has_canary(standalone.id) {
                 engine.register_static(standalone.clone());
-                store.save_canary_async(&standalone).await?;
+                save_canary(&store, &standalone).await?;
             }
         }
         if cfg.ssh.enabled {
             let ssh_env = register_ssh_env_canaries(&mut probe, &secrets.node_secret);
             if !engine.has_canary(ssh_env.aws_canary.id) {
                 engine.register_static(ssh_env.aws_canary.clone());
-                store.save_canary_async(&ssh_env.aws_canary).await?;
+                save_canary(&store, &ssh_env.aws_canary).await?;
             }
         }
         register_decoy_service_canaries(&cfg, &secrets.node_secret, &mut engine, &mut probe, &store).await?;
