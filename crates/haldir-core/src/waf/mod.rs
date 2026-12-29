@@ -149,7 +149,7 @@ pub fn inspect_request(cfg: &WafConfig, req: &WafRequestView<'_>) -> Option<WafF
     if let Some(raw_q) = req.query {
         let q = raw_q.strip_prefix('?').unwrap_or(raw_q);
         let q = &q[..q.floor_char_boundary(q.len().min(MAX_FIELD_SCAN_BYTES))];
-        let (finding, _count) = inspect_delimited_params(
+        let (finding, _) = inspect_delimited_params(
             cfg, q.as_bytes(), MAX_FIELD_SCAN_BYTES, "query", &mut stack, &mut scratch,
         );
         if let Some(f) = finding {
@@ -210,7 +210,7 @@ fn inspect_kv_segment(
     }
 }
 
-/// Inspects each parameter, and tells how many there are that belong to no list.
+/// Inspects each parameter, and tells whether so many belong to no list that not each is read alone.
 pub(super) fn inspect_delimited_params(
     cfg: &WafConfig,
     raw: &[u8],
@@ -218,7 +218,7 @@ pub(super) fn inspect_delimited_params(
     location: &'static str,
     stack: &mut [u8; STACK_DECODE_BYTES],
     scratch: &mut Vec<u8>,
-) -> (Option<WafFinding>, usize) {
+) -> (Option<WafFinding>, bool) {
     let (mut count, mut single) = (0usize, 0usize);
     let mut offset = 0usize;
     let is_binary = binary_body::is_binary(raw);
@@ -235,16 +235,16 @@ pub(super) fn inspect_delimited_params(
             if let Some(tail) = raw.get(offset..)
                 && let Some(f) = inspect_slice(cfg, tail, true, limit, location, stack, scratch)
             {
-                return (Some(f), single);
+                return (Some(f), false);
             }
-            return (None, single);
+            return (None, single > MAX_QUERY_PARAMS_INSPECTED);
         }
         if let Some(f) = inspect_kv_segment(cfg, seg, limit, location, stack, scratch) {
-            return (Some(f), single);
+            return (Some(f), false);
         }
         offset = next_offset;
     }
-    (None, single)
+    (None, false)
 }
 
 /// Runs every detector on each form that `raw` can take on its way through a backend.

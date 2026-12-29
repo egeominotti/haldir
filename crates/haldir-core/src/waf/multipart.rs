@@ -14,8 +14,7 @@ use super::decode::{
 use super::json_body::{inspect_json_body, inspect_unlabelled_json};
 use super::xxe_ssti_nosqli::detect_nosqli_param_key;
 use super::{
-    MAX_QUERY_PARAMS_INSPECTED, WafFinding, WafFindingKind, WafRequestView,
-    inspect_delimited_params, inspect_slice,
+    WafFinding, WafFindingKind, WafRequestView, inspect_delimited_params, inspect_slice,
 };
 use charset::decoded_texts;
 use inflate::unpacked_bodies;
@@ -84,11 +83,13 @@ fn inspect_typed_body(
         return Some(found);
     }
     if ct.is_some_and(|m| m.eq_ignore_ascii_case("application/x-www-form-urlencoded")) {
-        let (finding, count) = inspect_delimited_params(cfg, body, limit, "body", stack, scratch);
+        let (finding, is_flood) = inspect_delimited_params(cfg, body, limit, "body", stack, scratch);
         if finding.is_some() {
             return finding;
         }
-        if count > MAX_QUERY_PARAMS_INSPECTED && cfg.protocol_anomalies {
+        // An order or a survey has far more fields than an address has parameters. What stands behind
+        // those that are read one by one is read as one text, which hides the names of the fields.
+        if is_flood && cfg.protocol_anomalies {
             return Some(WafFinding {
                 kind: WafFindingKind::ProtocolAnomaly,
                 fingerprint: "proto:hpp_form_flood",

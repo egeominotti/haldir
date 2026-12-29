@@ -216,20 +216,30 @@ fn detects_ampersand_padding_form_flood_suspicious_form_keys_and_multibyte_cooki
         Some(WafFindingKind::SyntacticSqli)
     );
 
-    // 3c. 65 benign form params emit proto:hpp_form_flood when protocol_anomalies=true.
-    let benign_65_form = (0..65).map(|i| format!("f{i}={i}")).collect::<Vec<_>>().join("&");
-    let benign_65_req = WafRequestView {
-        method: "POST",
-        path: "/submit",
-        query: None,
-        headers: &[("Content-Type", "application/x-www-form-urlencoded")],
-        body: Some(benign_65_form.as_bytes()),
-        is_http10: false,
+    // 3c. A form may have as many fields as are read one by one (256). Only what goes beyond is a flood.
+    let numbered = |n: usize| (0..n).map(|i| format!("f{i}={i}")).collect::<Vec<_>>().join("&");
+    let submit = |body: &str| {
+        let req = WafRequestView {
+            method: "POST",
+            path: "/submit",
+            query: None,
+            headers: &[("Content-Type", "application/x-www-form-urlencoded")],
+            body: Some(body.as_bytes()),
+            is_http10: false,
+        };
+        inspect_request(&cfg, &req).map(|f| (f.kind, f.fingerprint, f.location))
     };
-    assert_eq!(
-        inspect_request(&cfg, &benign_65_req).map(|f| (f.kind, f.fingerprint, f.location)),
-        Some((WafFindingKind::ProtocolAnomaly, "proto:hpp_form_flood", "body"))
-    );
+    assert_eq!(submit(&numbered(65)), None);
+    assert_eq!(submit(&numbered(256)), None);
+    let flood = Some((WafFindingKind::ProtocolAnomaly, "proto:hpp_form_flood", "body"));
+    assert_eq!(submit(&numbered(257)), flood);
+    // An operator behind the last field that is read alone does not get by with a few list fields.
+    assert_eq!(submit(&format!("{}&{}&user[$ne]=1", "a[]=1&".repeat(190).trim_end_matches('&'), numbered(66))), flood);
+    // Up to there the whole form is inspected, also behind the 64th field.
+    let hidden = |payload: &str| submit(&format!("{}&{payload}", numbered(200))).map(|f| f.0);
+    assert_eq!(hidden("q=1'+OR+'1'='1"), Some(WafFindingKind::SyntacticSqli));
+    assert_eq!(hidden("q=%3Cscript%3Ealert(1)%3C/script%3E"), Some(WafFindingKind::SyntacticXss));
+    assert_eq!(hidden("user[$ne]=1"), Some(WafFindingKind::SyntacticNosqli));
 
     // 4. Suspicious form keys (XSS and SQLi, raw and percent-encoded).
     for (body, expected) in [
@@ -1176,16 +1186,6 @@ fn script_paths_are_told_apart_at_the_edges() {
         assert!(is_probeable_script_path(path, None), "{path}");
     }
     assert!(!is_probeable_script_path("/.php", None), "an extension without a name");
-    let long = format!("{}; WordPress_Logged_In_1=x", "a=b; c=d".repeat(20));
-    for (cookie, probeable) in [("session=1", true), ("", true), ("wordpress_logged_in_", false), (long.as_str(), false)] {
-        assert_eq!(is_probeable_script_path("/wp-admin/tool.php", Some(cookie)), probeable, "{cookie}");
-    }
-    for path in ["/.env", "/.HTACCESS", "/.htpasswd", "/a.php", "/a.bak", "/.svn/entries", "/.hg/store"] {
-        assert!(is_inline_404_probe_path(path), "{path}");
-    }
-    for path in ["/env", "/htaccess", "/.bak", "/a.html"] {
-        assert!(!is_inline_404_probe_path(path), "{path}");
-    }
     // A WordPress below a directory counts as one place, whichever of its scripts are asked for.
     let blog = script_probe_slot("/blog/wp-login.php", None);
     assert!(blog.is_some());
@@ -1197,6 +1197,16 @@ fn script_paths_are_told_apart_at_the_edges() {
     for (path, cookie) in [(tool, None), ("/shop/wp-login.php", None), ("/blog/a.php", Some("wordpress_logged_in_1=x")), ("/blog/a.php/wp-login.php", None)] {
         let slot = script_probe_slot(path, cookie);
         assert!(slot.is_some() && slot != blog, "{path}");
+    }
+    let long = format!("{}; WordPress_Logged_In_1=x", "a=b; c=d".repeat(20));
+    for (cookie, probeable) in [("session=1", true), ("", true), ("wordpress_logged_in_", false), (long.as_str(), false)] {
+        assert_eq!(is_probeable_script_path("/wp-admin/tool.php", Some(cookie)), probeable, "{cookie}");
+    }
+    for path in ["/.env", "/.HTACCESS", "/.htpasswd", "/a.php", "/a.bak", "/.svn/entries", "/.hg/store"] {
+        assert!(is_inline_404_probe_path(path), "{path}");
+    }
+    for path in ["/env", "/htaccess", "/.bak", "/a.html"] {
+        assert!(!is_inline_404_probe_path(path), "{path}");
     }
     // FNV-1a of `/a.php`.
     assert_eq!(script_probe_path_hash("/A.php?x#y"), 0x5397_3579_f327_f36b);
@@ -1418,7 +1428,9 @@ fn the_fields_of_lists_do_not_count_as_a_flood() {
     };
     for (name, is_flood) in [("menu-item-title[#]", false), ("menu-item-title%5B#%5D", false), ("data[#][name]", false), ("p#", true), ("p[#", true), ("p#]", true)] {
         let fields = fields(name);
-        assert_eq!(form(&fields), is_flood.then_some("proto:hpp_form_flood"), "{name}");
+        // A form has a higher limit: `p#` is also how a cart or a survey numbers its fields.
+        assert_eq!(form(&fields), None, "{name}");
+        assert_eq!(form(&format!("{fields}&{}", fields.replace('p', "q"))), is_flood.then_some("proto:hpp_form_flood"), "{name}");
         let query = inspect_request(&cfg, &get_req("/", Some(&fields), &[])).map(|f| f.fingerprint);
         assert_eq!(query, is_flood.then_some("proto:hpp_param_flood"), "{name}");
     }
