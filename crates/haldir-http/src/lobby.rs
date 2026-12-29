@@ -79,6 +79,9 @@ impl<T> Lobby<T> {
         last.is_some_and(|at| self.drop_one(at))
     }
 
+    /// Somebody waits, and there is no seat.
+    pub(crate) fn is_full(&mut self) -> bool { !self.waiting.is_empty() && !self.seats.any_free() }
+
     fn drop_one(&mut self, at: usize) -> bool {
         metrics::counter!("haldir_http_connections_shed_total").increment(1);
         self.waiting.remove(at).is_some()

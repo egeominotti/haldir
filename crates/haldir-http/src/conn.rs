@@ -1,5 +1,5 @@
 use std::io::ErrorKind;
-use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
+use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +18,8 @@ use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor};
 use tracing::{debug, warn};
 
 pub(crate) use crate::accept_options::AcceptOptions;
+pub(crate) use crate::accept_queue::bind_std_listener;
+use crate::accept_queue::AcceptQueue;
 use crate::buffers::TLS_UNSENT;
 use crate::context::{client_net, is_trusted_peer};
 use crate::effort::{Seat, in_turn_on};
@@ -35,17 +37,7 @@ use crate::sending::SendWindow;
 use crate::state::{HttpError, HttpState, PeerInfo};
 
 const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
-/// Room for those who come in the same moment. Whoever finds none tries again after a second.
-const QUEUE: i32 = 4096;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
-
-pub(crate) fn bind_std_listener(addr: &str) -> Result<StdTcpListener, HttpError> {
-    let listener = StdTcpListener::bind(addr).map_err(|source| HttpError::Bind { addr: addr.to_owned(), source })?;
-    // The standard library asks for 128. The kernel takes its own limit if that is lower.
-    SockRef::from(&listener).listen(QUEUE)?;
-    listener.set_nonblocking(true)?;
-    Ok(listener)
-}
 
 /// Those who are waiting inside go on meanwhile.
 async fn accept_from(listener: &TcpListener, pause_until: Instant) -> std::io::Result<(TcpStream, SocketAddr)> {
@@ -69,11 +61,12 @@ pub(crate) async fn accept_loop(
     let metered = opts.max_connections_per_ip.is_some();
     let ceiling = Ceiling::new(opts.few_connections.max(1), opts.max_connections.max(1), state.memory.clone());
     let mut lobby = Lobby::new(Seats::new(Arc::clone(&conn_permits), ceiling), seats.clone());
-    let (mut conns, mut pause_until) = (JoinSet::new(), Instant::now());
+    let (mut conns, mut pause_until, mut queue) = (JoinSet::new(), Instant::now(), AcceptQueue::default());
     if *shutdown_rx.borrow() {
         return Ok(());
     }
     loop {
+        queue.follow(&listener, lobby.is_full());
         tokio::select! {
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {

@@ -12,6 +12,7 @@ The published `v0.3.12` was installed on Proxmox VMs in the environments that no
 - **CrowdSec 1.4 hides decisions of an origin it does not know** from `cscli decisions list`. They did block. The origin is `crowdsec` now, the scenario still says `haldir`.
 
 - **The standard library listens with a queue of 128.** It showed only when 1,000 visitors came at once from another machine: about 240 of them waited a second for their next try. The queue is 4,096 now, or `net.core.somaxconn` if that is lower (128 before Linux 5.4).
+- **A long queue is a trap under siege.** With 4,096 at all times the median page took 4.8 s instead of 0.4 s, because the kernel hands out connections in the order they came. So it is 128 again while all seats are taken, and for 5 s after (`accept_queue.rs`).
 - **On FreeBSD `[::]` takes no IPv4** unless `net.inet6.ip6.v6only` is 0, and a full queue answers with a reset. Five tests need the first, the watchdog the second. `haldir update` has no release for that system.
 - **A test with pf switched on fills its table of 100,000 connections**, and then everything fails with "Permission denied".
 

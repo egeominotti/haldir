@@ -5,6 +5,7 @@
 //! and bulkhead-isolated cognitive tarpit streaming.
 
 mod accept_options;
+mod accept_queue;
 mod admin_guard;
 pub mod admin_ops;
 mod answers;
