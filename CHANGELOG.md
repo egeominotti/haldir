@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **During an attack, whoever costs most waits behind everybody else.** Haldir now measures how much processor time each address uses. When the processors are full, those that use far more than the others have to wait for their turn, and visitors go first. That needs no rule for the kind of attack, and nobody is banned for it. Without an attack nothing changes. If a proxy in front of Haldir is not in `trusted_proxies`, all its visitors count as one address here too. New metrics: `haldir_http_processor_share_per_client`, `haldir_http_processor_wait_seconds`, `haldir_http_turns_put_off_total`.
+
+### Changed
+
+- **Another allocator on Linux.** During a heavy attack, two fifths of the processor time went to waiting for memory, because the allocator of musl lets only one thread in at a time. Haldir has `jemalloc` built in now, and refuses the huge pages of Linux.
+
+### Fixed
+
+- **With `firewall_backend = "nftables"`, the bans of a large attack reached the kernel too slowly.** Haldir started `nft` once for each ban, one after the other, and paused after every 64. With 2,000 attackers banned at once, the kernel had about 200 of them after 6 seconds, and meanwhile the others still reached Haldir, which had to turn them away itself. Each batch is one transaction now, and the next one follows at once. XDP no longer waits between batches either.
+
 ## [0.3.10] - 2026-12-29
 
 All but one of the corrections concern HTTP/3, which is off unless `http.enable_http3` is set.

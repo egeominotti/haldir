@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Waker};
 use std::time::Duration;
 
+use crate::effort::{Effort, counted, who_pays};
 use crate::line::Line;
 use crate::room::Room;
 use crate::stream_end::StreamEnd;
@@ -44,12 +45,13 @@ pub(crate) struct Begin {
     /// For answers that wait for their clients, and how long that may take.
     pub(crate) unsent: UnsentRoom,
     pub(crate) unread_timeout: Duration,
+    pub(crate) effort: Effort,
 }
 
 impl Begin {
     pub(crate) fn within(memory_limit: Option<u64>, unread_timeout: Duration) -> Self {
         let (requests, unsent) = (Room::within(memory_limit), UnsentRoom::within(memory_limit));
-        Self { not_begun: Arc::default(), requests, windows: Room::for_windows(memory_limit), unsent, unread_timeout }
+        Self { not_begun: Arc::default(), requests, windows: Room::for_windows(memory_limit), unsent, unread_timeout, effort: Effort::default() }
     }
 }
 
@@ -59,12 +61,15 @@ impl Drop for NotBegun {
     fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); }
 }
 
+/// Their connection pays for them, and waits for its turn before it reads more of them. They do not wait themselves: what was
+/// read takes memory until it is answered, and that rose by a third.
 impl<F> hyper::rt::Executor<F> for Begin where F: Future<Output: Send> + Send + 'static {
     fn execute(&self, request: F) {
         let before = self.not_begun.fetch_add(1, Ordering::Relaxed);
         let waits = NotBegun(Arc::clone(&self.not_begun));
         let request = StreamEnd::new(self.unread_timeout).or_end(request);
         if before < MANY {
+            let request = counted(who_pays(), request);
             tokio::spawn(async move { drop(waits); request.await });
             return;
         }
@@ -72,7 +77,7 @@ impl<F> hyper::rt::Executor<F> for Begin where F: Future<Output: Send> + Send + 
         // It begins when it is asked for the second time, if the client has not given up by then. Its own task asks once more,
         // so nobody has to be woken here.
         let mut ask = || request.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending();
-        if ask() && ask() { tokio::spawn(request); }
+        if ask() && ask() { tokio::spawn(counted(who_pays(), request)); }
     }
 }
 

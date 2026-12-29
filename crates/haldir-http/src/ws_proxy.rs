@@ -11,6 +11,7 @@ use hyper_util::rt::TokioIo;
 use tracing::{debug, warn};
 
 use crate::discovery_bait::finalize_inline_response;
+use crate::effort::{in_turn, who_pays};
 use crate::http_guards::{strip_hop_by_hop_headers, validate_upstream_base_path};
 use crate::proxy_headers::{ReceivedOverTls, VisitedSite, prepare_upstream_headers, visited_host};
 use crate::state::{HttpState, RequestContext};
@@ -165,7 +166,7 @@ pub(crate) async fn handle_websocket_upgrade(
 
     permit.place().answer_begins(true);
     permit.stays_open();
-    tokio::spawn(async move {
+    tokio::spawn(in_turn(who_pays(), async move {
         let tunnel = tokio::time::timeout(WS_MAX_SESSION_DURATION, async move {
             let (client_io, upstream_io) = match tokio::try_join!(client_upgrade, upstream_upgrade) {
                 Ok(pair) => pair,
@@ -181,7 +182,7 @@ pub(crate) async fn handle_websocket_upgrade(
             }
         });
         let _ = permit.unless_reclaimed(tunnel).await;
-    });
+    }));
 
     client_resp
 }

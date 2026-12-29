@@ -17,8 +17,10 @@ use tokio_rustls::server::TlsStream;
 use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor};
 use tracing::{debug, warn};
 
-use crate::buffers::{TLS_UNSENT, Windows};
+pub(crate) use crate::accept_options::AcceptOptions;
+use crate::buffers::TLS_UNSENT;
 use crate::context::{client_net, is_trusted_peer};
+use crate::effort::{Seat, in_turn_on};
 use crate::http_conn::{says_something, serve_http_conn};
 use crate::http_guards::PerIpConnLimiter;
 use crate::leaving::LeavingRoom;
@@ -33,23 +35,6 @@ use crate::state::{HttpError, HttpState, PeerInfo};
 
 const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct AcceptOptions {
-    pub(crate) proxy_v2_enabled: bool,
-    pub(crate) proxy_v2_timeout: Duration,
-    pub(crate) tls_handshake_timeout: Duration,
-    pub(crate) header_read_timeout: Duration,
-    pub(crate) max_connections: usize,
-    pub(crate) max_connections_per_ip: Option<usize>,
-    pub(crate) enable_http2: bool,
-    pub(crate) idle_timeout: Duration,
-    pub(crate) enforce_peer_allowlist: bool,
-    pub(crate) unread_timeout: Option<Duration>,
-    pub(crate) windows: Windows,
-    /// One of them.
-    pub(crate) protocol_window: u32,
-}
 
 pub(crate) fn bind_std_listener(addr: &str) -> Result<StdTcpListener, HttpError> {
     let listener = StdTcpListener::bind(addr).map_err(|source| HttpError::Bind { addr: addr.to_owned(), source })?;
@@ -75,6 +60,8 @@ pub(crate) async fn accept_loop(
     let leaving_room = LeavingRoom::beside(opts.max_connections);
     let per_ip_limiter = Arc::new(PerIpConnLimiter::new());
     let seats = Places::default();
+    // Not the listeners inside, which have no limit for one address either.
+    let metered = opts.max_connections_per_ip.is_some();
     let mut lobby = Lobby::new(Arc::clone(&conn_permits), seats.clone());
     let (mut conns, mut pause_until) = (JoinSet::new(), Instant::now());
     if *shutdown_rx.borrow() {
@@ -134,6 +121,10 @@ pub(crate) async fn accept_loop(
                 };
                 // A front proxy keeps connections for later, and a reset would cost it a request.
                 let client = (!bypass_peer_guards).then(|| client_net(&state.policy(), tcp_peer));
+                if metered && conn_permits.available_permits() == 0 && client.is_some_and(|client| state.begin.effort.owes(client)) {
+                    metrics::counter!("haldir_http_connections_shed_total").increment(1);
+                    continue;
+                }
                 lobby.enter(client, (stream, remote_addr, per_ip_guard));
             }
             next = lobby.next() => {
@@ -148,7 +139,7 @@ pub(crate) async fn accept_loop(
                 let tls_clone = tls_acceptor.clone();
                 let per_ip_clone = Arc::clone(&per_ip_limiter);
                 let shutdown_clone = shutdown_rx.clone();
-                let (seats, leaving_room, ending) = (seats.clone(), leaving_room.clone(), Ending::default());
+                let (seats, seats_left, leaving_room, ending) = (seats.clone(), Arc::clone(&conn_permits), leaving_room.clone(), Ending::default());
                 // Before the next one is chosen, which depends on who has a seat.
                 let seat = client.map(|client| seats.take(Some(client), ending.clone()));
                 conns.spawn(async move {
@@ -164,9 +155,11 @@ pub(crate) async fn accept_loop(
                     let seat = seat.unwrap_or_else(|| if client.is_none() { Places::default() } else { seats }.take(client, ending.clone()));
                     seat.ask_within(TIME_TO_ASK);
                     let place = seat.place();
-                    let mut served = pin!(handle_connection(
+                    let account = client.filter(|_| metered).map(|client| state_clone.begin.effort.account(client));
+                    let on = Seat { all: seats_left, ending: ending.clone() };
+                    let mut served = pin!(in_turn_on(on, account, handle_connection(
                         stream, remote_addr, named, router_clone, state_clone, tls_clone, per_ip_clone, opts, seat, shutdown_clone,
-                    ));
+                    )));
                     tokio::select! { () = served.as_mut() => return, () = ending.wait() => return, () = place.leaving().wait() => {} }
                     drop(conn_permit);
                     leaving_room.see_off(served.as_mut(), &place).await;

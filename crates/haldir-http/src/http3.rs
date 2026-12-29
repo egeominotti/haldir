@@ -13,7 +13,8 @@ use tracing::debug;
 use crate::begin::Begin;
 use crate::buffers::http3_connections_within;
 use crate::conn::AcceptOptions;
-use crate::context::is_trusted_peer;
+use crate::context::{client_net, is_trusted_peer};
+use crate::effort::{in_turn, who_pays};
 use crate::http_guards::PerIpConnLimiter;
 use crate::http3_request::Http3Conn;
 use crate::line::Line;
@@ -142,10 +143,11 @@ pub(crate) async fn serve_http3(
                     };
 
                     let (router, begin, room, shutdown) = (router.clone(), begin.clone(), send_room.clone(), shutdown_rx.clone());
+                    let account = (!bypass).then(|| begin.effort.account(client_net(&state.policy(), tcp_peer)));
                     conns.spawn(async move {
                         let _conn_permit = conn_permit;
                         let _per_ip_guard = per_ip_guard;
-                        handle_quic_connection(incoming, tcp_peer, (router, begin), opts, room, shutdown).await;
+                        in_turn(account, handle_quic_connection(incoming, tcp_peer, (router, begin), opts, room, shutdown)).await;
                     });
                 }
             }
@@ -221,7 +223,7 @@ async fn handle_quic_connection(
         match accepted {
             Ok(Ok(Some(resolver))) => {
                 let Some(client) = clients.of(resolver.frame_stream.id()) else { break };
-                req_tasks.spawn(this.clone().handle(resolver, client));
+                req_tasks.spawn(in_turn(who_pays(), this.clone().handle(resolver, client)));
             }
             Ok(Ok(None)) => break,
             Ok(Err(err)) => {
