@@ -126,7 +126,7 @@ fn ends_line(after: &[u8]) -> bool {
     matches!(trim_hws(after).first(), None | Some(b'\n' | b'\r' | b'#'))
 }
 
-/// `true` for the `;` of `&amp;`, which many links have where a `&` belongs. The `&` in front of it
+/// `true` for the `;` of `&lt;`, `&gt;`, `&nbsp;` and `&amp;`, which many links have where a `&` belongs. The `&` in front of it
 /// separates parameters and is gone here.
 fn ends_escaped_ampersand(input: &[u8], semi: usize) -> bool {
     let before = input.get(..=semi).unwrap_or(&[]);

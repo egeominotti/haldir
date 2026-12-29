@@ -954,3 +954,6 @@ x' or name ilike'%25'-- -
 x' or 1 between'0'and'2'-- -
 0 or array[1] <@ array[1]
 0 or id+1; --
+0 or 1%0A-- -
+0 or id>0%0A-- -
+0 or name ilike name

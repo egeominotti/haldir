@@ -73,7 +73,7 @@ pub(super) fn is_command(before: &[u8], rest: &[u8], mut place: Place) -> bool {
         name = program;
     }
     // `;\nc = 2` is a line break of JSON, `;\nc -e /bin/sh` is not.
-    if matches!(rest, [b'\\', b'n' | b'r' | b't', ..]) && !words.clone().next().is_some_and(is_option) {
+    if matches!(rest, [b'\\', b'n' | b'r' | b't', ..]) && !words.clone().next().is_some_and(|word| word.iter().any(u8::is_ascii_alphanumeric)) {
         place = Place::Line;
     } else if command.is_hidden && is_known(name) && !matches!(name, b"dd" | b"ss" | b"ln") {
         // `\d\d` and `\s\s` are parts of a regular expression, `\ln` is a logarithm.
@@ -107,10 +107,10 @@ pub(super) fn is_command(before: &[u8], rest: &[u8], mut place: Place) -> bool {
     let mut args = words.filter(|w| !matches!(w, [b'>', b'/' | b'>', ..]) && !w.starts_with(b"</dev/"));
     let Some(first) = args.next() else {
         // `(pdf|eps|ps)`
-        let is_bracket_of_text = place != Place::Substitution && command.end == Some(b')') && !command.is_grouped;
+        let is_bracket_of_text = command.end == Some(b')') && before.ends_with(b"|") && !before.ends_with(b"||");
         return match name {
             b"id" | b"whoami" | b"uname" | b"hostname" | b"env" => is_wrapped || command.is_grouped || command.is_redirected || is_closed_by_quote(&command, rest),
-            b"pwd" => place == Place::Chain && !is_bracket_of_text && !is_one_of_several(before, rest, name),
+            b"pwd" => place == Place::Chain && command.end != Some(b')') && !is_one_of_several(before, rest, name),
             b"ls" | b"ps" | b"df" | b"printenv" | b"ifconfig" | b"netstat" => place != Place::Ampersand && !is_bracket_of_text && !is_one_of_several(before, rest, name),
             _ => false,
         };
@@ -138,13 +138,15 @@ fn is_one_of_several(before: &[u8], rest: &[u8], name: &[u8]) -> bool {
     let next = next.get(..word).unwrap_or(&[]);
     // `.map(|ls| ls.len())` names an argument.
     let is_argument = || next == name || matches!(before, [.., b'(' | b'{', b'|']);
-    (after.starts_with(b"|") && before.ends_with(b"|") && (!is_known(next) || is_argument())) || ends_list(before) || is_in_entities(before, rest)
+    (after.starts_with(b"|") && before.ends_with(b"|") && (!is_known(next) || is_argument())) || ends_list(before, name) || is_in_entities(before, rest)
 }
 
-/// `pdf|eps|` and `name;email;`: two names, and nothing else between the separators.
-fn ends_list(before: &[u8]) -> bool {
+/// `pdf|eps|` and `name;email;`: two names, and nothing else between the separators. Behind a `;` that is only
+/// enough for `pwd` and `ps`, which are heads of columns.
+fn ends_list(before: &[u8], name: &[u8]) -> bool {
     let Some((separator, names)) = before.split_last().filter(|(separator, _)| matches!(separator, b'|' | b';')) else { return false };
-    let mut names = names.rsplit(|b| b == separator).take(3);
+    if *separator == b';' && !matches!(name, b"pwd" | b"ps") { return false; }
+    let mut names = names.rsplit(|b| b == separator);
     let is_name = |name: &&[u8]| (2..=24).contains(&name.len()) && name.iter().all(|b| b.is_ascii_alphabetic() || *b == b'_') && !is_known(name);
     names.next().is_some_and(|name| is_name(&name)) && names.next().is_some_and(|name| is_name(&name))
 }
@@ -242,5 +244,5 @@ fn is_option_or_path(word: &[u8]) -> bool {
 /// `5`, `0.5` or `10s`.
 fn is_duration(word: &[u8]) -> bool {
     let digits = word.strip_suffix(b"s").unwrap_or(word);
-    !digits.is_empty() && digits.iter().all(|b| b.is_ascii_digit() || *b == b'.')
+    digits.iter().any(u8::is_ascii_digit) && digits.iter().all(|b| b.is_ascii_digit() || *b == b'.')
 }

@@ -71,14 +71,33 @@ pub(super) fn gadgets_in(input: &[u8]) -> Vec<Range<usize>> {
     places
 }
 
-/// `filter('system')` and `set x='system'`, but not `theme == 'system'` or `includes('system')`.
+/// How far back the call is looked for that takes the name of a function.
+const MAX_CALL_BYTES: usize = 64;
+
+/// `filter('system')`, `map(true ? 'system' : '')` and `set x=['system']`, but not `theme == 'system'`,
+/// `includes('system')` or `filter(m => m.role == 'system')`.
 fn is_handed_over(before: &[u8]) -> bool {
-    match before.trim_ascii_end() {
-        [name @ .., b'('] => [b"filter".as_slice(), b"map", b"sort", b"reduce", b"find"].iter().any(|filter| name.trim_ascii_end().ends_with(filter)),
-        [.., b'=' | b'!' | b'<' | b'>', b'='] => false,
-        [.., last] => *last == b'=',
-        [] => false,
+    let near = before.get(before.len().saturating_sub(MAX_CALL_BYTES)..).unwrap_or(before);
+    let end = near.iter().rposition(|b| !matches!(b, b' ' | b'(' | b'[')).map_or(0, |at| at + 1);
+    match near.get(..end).unwrap_or(&[]) {
+        [.., b'=' | b'!' | b'<' | b'>', b'='] => return false,
+        [.., b'='] => return true,
+        _ => {}
     }
+    let mut depth = 0u32;
+    for (at, b) in near.iter().enumerate().rev() {
+        match b {
+            b'>' if at > 0 && near.get(at - 1) == Some(&b'=') => return false,
+            b')' => depth += 1,
+            b'(' if depth > 0 => depth -= 1,
+            b'(' => {
+                let name = near.get(..at).unwrap_or(&[]).trim_ascii_end();
+                if [b"filter".as_slice(), b"map", b"sort", b"reduce", b"find", b"method", b"send", b"send__"].iter().any(|call| name.ends_with(call)) { return true; }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// A lookup of Log4j that gives one letter, `${lower:j}` or `${env:NONE:-j}`: that is how `jndi` is hidden. A shell

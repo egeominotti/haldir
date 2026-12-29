@@ -188,7 +188,7 @@ impl<'a> Expression<'a> {
             if is_misplaced || (eq_ci(word, b"to") && !is_pair) { return false; }
             if is_one_of(word, &[b"select", b"limit", b"by", b"values"]) { self.has_clause = true; }
             self.is_negated = matches!(self.last, Last::Joint(before) if eq_ci(before, b"not"));
-            if let Last::Operand(before) = self.last && is_one_of(word, &[b"is", b"like", b"glob", b"rlike", b"regexp", b"sounds"]) { self.compared = Some(before); }
+            if let Last::Operand(before) = self.last && is_one_of(word, &[b"is", b"like", b"ilike", b"glob", b"rlike", b"regexp", b"sounds"]) { self.compared = Some(before); }
             self.last = Last::Joint(word);
             return true;
         }

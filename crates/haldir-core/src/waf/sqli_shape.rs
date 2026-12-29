@@ -82,7 +82,7 @@ fn follows_number(mut parts: Parts) -> bool {
                 // `or 1--x`, but not `1 or 2--maybe`.
                 let is_tag = cut.is_glued && cut.comment.trim_ascii_end().len() <= 4;
                 // `1 or 2` with a heading or a signature under it.
-                let is_rule = cut.is_own_line && cut.comment.iter().all(|b| *b == b'-' || b.is_ascii_whitespace());
+                let is_rule = cut.is_own_line && !is_no_dash(cut) && cut.comment.iter().all(|b| *b == b'-' || b.is_ascii_whitespace());
                 let is_remark = is_rule || words_in(cut) > usize::from(is_tag);
                 let is_end = expression.has_limit || expression.has_range || is_no_dash(cut);
                 return expression.is_complete() && (expression.is_sure() || (!is_remark && match expression.weight() {

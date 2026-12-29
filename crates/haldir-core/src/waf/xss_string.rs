@@ -16,7 +16,7 @@ const OBJECTS: &[&[u8]] = &[b"document[", b"location=", b"new Image"];
 const MEMBERS: &[&[u8]] = &[
     b"document.cookie", b"document.domain", b"document.write", b"document.location", b"document.body", b"document.title", b"document.forms",
     b"document.get", b"document.create", b"document.documentElement", b"document.query", b"document.all", b"document.URL", b"document.referrer",
-    b"document.scripts", b"document.links", b"document.images", b"document.head", b"document.open", b"document.defaultView", b"document.exec",
+    b"document.child", b"document.first", b"document.last", b"document.scrollingElement", b"document.on", b"document.scripts", b"document.links", b"document.images", b"document.head", b"document.open", b"document.defaultView", b"document.exec",
     b"document.import", b"document.adopt", b"document.add", b"document.append", b"document.replace", b"document.baseURI", b"document.cur",
     b"location.href", b"location.replace", b"location.assign", b"location.reload", b"location.hash", b"location.search", b"location.pathname",
     b"location.host", b"location.origin", b"location.protocol",
@@ -71,8 +71,10 @@ fn behind_operator(rest: &[u8]) -> Option<&[u8]> {
 /// The same behind a number, which many texts start with. `1) confirm, 2) cancel` and `1-confirm` run nothing.
 fn behind_number(rest: &[u8]) -> Option<&[u8]> {
     let code = behind_operator(rest)?;
-    let open = code.iter().position(|b| !matches!(b, b')' | b'}' | b']' | b' ')).and_then(|at| code.get(at..))?;
-    let needs_operator = open.len() < code.len() && matches!(code.first(), Some(b')' | b'}' | b']'));
+    let open = code.iter().position(|b| !matches!(b, b')' | b' ')).and_then(|at| code.get(at..))?;
+    // `1)alert(1)` stands behind an `if`.
+    let is_call = DIALOGS.iter().any(|name| open.strip_prefix(*name).is_some_and(|behind| behind.starts_with(b"(")));
+    let needs_operator = code.starts_with(b")") && !is_call;
     let near = code.get(..MAX_CODE_BYTES).unwrap_or(code);
     ((!needs_operator || behind_operator(open).is_some() || rest.contains(&b'\n')) && near.iter().any(|b| matches!(b, b'(' | b'`' | b'='))).then_some(code)
 }

@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.3.17] - 2026-12-29
+## [0.3.17] - 2026-12-30
 
 Update if you use the optional WAF (`[waf] enabled = true`), above all from 0.3.16: that version took some ordinary texts for attacks. Two reviewers who had not written the new rules read them, and found what the tests had not shown.
 

@@ -43,7 +43,7 @@ fn python_templates() {
 #[test]
 fn ruby_and_javascript_templates() {
     assert_found(&[
-        "<%=%x(id)%>", "<%= %x[id] %>", "<%=exec 'id'%>", "<%=open('|id').read%>", "<%=File.open('/etc/passwd').read%>", "<%= IO.read('/etc/hosts') %>",
+        "<%=%x(id)%>", "<%= %x[id] %>", "<%=exec 'id'%>", "<%= method('system').call('id') %>", "<%= public_send('system','id') %>", "<%=open('|id').read%>", "<%=File.open('/etc/passwd').read%>", "<%= IO.read('/etc/hosts') %>",
         "<%=Kernel.send('sys'+'tem','id')%>", "<%=send(:system,'id')%>", "<%=require 'open3';Open3.capture2('id')%>", "<%=ENV.to_a%>",
         "<%=process.mainModule.require('child_process').execSync('id')%>", "<%- global.process.mainModule.require('child_process') %>",
         "<%=process['mainMo'+'dule']['req'+'uire']('child_process')%>", "{{range.constructor('return process')()}}", "{{range['constr'+'uctor']('return 7*7')()}}",
@@ -55,7 +55,7 @@ fn ruby_and_javascript_templates() {
 fn php_and_java_templates() {
     assert_found(&[
         "{{['id']|filter('system')}}", "{{ ['id']|map('passthru')|join }}", "{{['id','']|sort(\"system\")}}", "{{{'id':'shell_exec'}|map('call_user_func')|join}}",
-        "{{['id']|filter('sys'~'tem')}}", "{{['id']|filter('SYSTEM'|lower)}}", "{%for x in ['id']|filter('exec')%}{%endfor%}",
+        "{{['id']|filter('sys'~'tem')}}", "{{['id']|map(('system'))}}", "{{['id']|map(true?'system':'')}}", "{%set x=['system']%}{{['id']|map(x[0])|join}}", "{{['id']|filter('SYSTEM'|lower)}}", "{%for x in ['id']|filter('exec')%}{%endfor%}",
         "<#assign ex=\"freemarker.template.utility.Execute\"?new()>${ex(\"id\")}", "[#assign ex=\"freemarker.template.utility.Execute\"?new()]${ex(\"id\")}",
         "${(\"freemarker.templ\"+\"ate.utility.Exec\"+\"ute\")?new()(\"id\")}", "${\"\\x0066reemarker.template.utility.Execute\"?new()(\"id\")}",
         "#set($x='')$x.class.forName('java.lang.Runtime').getRuntime().exec('id')", "#set ($s='')#set($r=$s.getClass())$r",
@@ -88,7 +88,7 @@ fn templates_and_code_that_people_write_are_text() {
         "{% for x in items %}{{ x|lower }}{% endfor %}", "{% if user.is_admin %}yes{% endif %}", "${data.constructor.name}(${data.length})", "${java.io.tmpdir}/x",
         "${java.version}", "${PORT:-8}", "${1:-y}", "${env:HOME}", "${env:LEVEL:-info}", "${lower:NAME}", "the jndi: prefix", "rg {{[--passthru|--passthrough]}}", "{{66+99|2^4|6 feet to cm|...}}", "#setup\nimport os\nos.system('aplay x.wav')", "# set the name\nx.__init__()",
         "<%= link_to 'Home', root_path %>", "<% if (a) { %>b<% } %>", "* { margin: 0 }", "*{color:red}", "${process.env.HOME}", "it''s {{ok}}", "a{{b}}'c'+'d'",
-        "{{ 'it''s' }}", "+39 02 {{phone}}", "${theme === 'system' ? 'auto' : theme}", "{% if message['role'] == 'system' %}", "${roles.includes('system')}", "${process.env.TO_ADDRESS}", "{% set foo = 'foo' ~ 'bar' %}", "got #{@io.read(10).inspect}", "#{x ? \"bundle exec \" : \"\"}rbs", "${5 * 60 * 1000} (5 minutes)", "[#assignment] {{x}}",
+        "{{ 'it''s' }}", "+39 02 {{phone}}", "${theme === 'system' ? 'auto' : theme}", "{% if message['role'] == 'system' %}", "${roles.includes('system')}", "${messages.filter(m => m.role !== 'system')}", "${roles.map(r => r.name || 'system')}", "${process.env.TO_ADDRESS}", "{% set foo = 'foo' ~ 'bar' %}", "got #{@io.read(10).inspect}", "#{x ? \"bundle exec \" : \"\"}rbs", "${5 * 60 * 1000} (5 minutes)", "[#assignment] {{x}}",
     ] {
         assert!(!is_found(text), "{text:?}");
     }

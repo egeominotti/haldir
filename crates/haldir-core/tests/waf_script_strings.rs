@@ -22,6 +22,14 @@ fn is_found(text: &str) -> bool {
 
 const CODE: &[&str] = &["alert(1)", "alert`1`", "top.alert(1)", "window[`alert`](1)", "(alert)(1)", "[1].map(alert)", "self.alert(1)", "confirm(1)"];
 
+/// A number ends a statement as well, and the page can hand code over in `window.name`.
+#[test]
+fn code_behind_a_number_and_a_bracket() {
+    let texts = ["1}alert(1);{", "1)alert(1);if(1", "1) alert(1);if(1", "1;a=alert,a(1)", "';document.children[0].innerHTML=name//", "';document.firstElementChild.innerHTML=name//"];
+    let missed: Vec<_> = texts.iter().filter(|text| !is_found(text)).collect();
+    assert!(missed.is_empty(), "not found: {missed:#?}");
+}
+
 #[test]
 fn code_behind_a_string_that_the_input_closes_is_found() {
     let forms = [
