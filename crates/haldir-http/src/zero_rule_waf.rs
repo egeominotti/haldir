@@ -11,11 +11,12 @@ use futures_util::StreamExt;
 use haldir_core::policy::MAX_WAF_INSPECT_POST_BODY_BYTES;
 use haldir_core::{
     HaldirConfig, LoginPathClass, WafFinding, WafFindingKind, WafMode, WafRequestView, inspect_request,
-    ipv6_prefix_cidr_for_ip, is_binary_mime, is_clean_static_asset_request, is_path_excluded,
+    ipv6_prefix_cidr_for_ip, is_clean_static_asset_request, is_path_excluded,
     is_suspicious_secret_path, script_probe_path_hash, script_probe_slot,
 };
 
 use crate::auth_check::{block_response, tarpit_response};
+use crate::body_label::Reads;
 use crate::decisions::count_waf_decision;
 use crate::header_text::{header_text, header_texts, readable_headers};
 use crate::http_guards::{body_read_error_response, drop_close_response};
@@ -91,9 +92,10 @@ pub(crate) async fn maybe_inspect_inline_request(
         return Ok(req);
     }
 
+    let reads = Reads::of(req.headers(), inspect_multipart);
     let needs_body_peek = matches!(req.method(), &Method::POST | &Method::PUT | &Method::PATCH)
         && inspect_limit > 0
-        && !is_non_inspectable_content_type(req.headers(), inspect_multipart);
+        && reads != Reads::Nothing;
     if !needs_body_peek {
         let is_http10 = req.version() == Version::HTTP_10;
         if let Some((mode, resp)) = enforce_surface_waf(
@@ -112,7 +114,7 @@ pub(crate) async fn maybe_inspect_inline_request(
     };
     let (mut parts, body) = req.into_parts();
     slot.place().wait_for_client();
-    let peek = peek_body_prefix(body, slot.place(), inspect_limit, state.body_read_timeout, observe_only);
+    let peek = peek_body_prefix(body, slot.place(), reads, inspect_limit, state.body_read_timeout, observe_only);
     let (mut prefix, stream, eof) = slot.unless_reclaimed(peek).await??;
     drop(slot);
     let inspected = prefix.get(..prefix.len().min(inspect_limit)).unwrap_or(&prefix);
@@ -159,7 +161,7 @@ fn enforce_surface_waf(
 /// the WAF only observes, inspected as far as it arrived and passed on. The `place` hears of each part: whoever goes on
 /// does not make way.
 async fn peek_body_prefix(
-    body: Body, place: &Place, limit: usize, timeout: Duration, observe_only: bool,
+    body: Body, place: &Place, mut reads: Reads, limit: usize, timeout: Duration, observe_only: bool,
 ) -> Result<(Vec<u8>, BodyDataStream, bool), Response> {
     let mut stream = body.into_data_stream();
     let mut prefix = Vec::new();
@@ -171,6 +173,7 @@ async fn peek_body_prefix(
                 prefix.extend_from_slice(&chunk);
                 place.client_moved(chunk.len());
                 place.wait_for_client();
+                if !reads.goes_on(&chunk) { break; }
             }
             Ok(Some(Err(_))) => return Err(body_read_error_response(StatusCode::BAD_REQUEST)),
             Ok(None) => { eof = true; break; }
@@ -276,17 +279,4 @@ fn detect_waf_finding(
         }
     }
     None
-}
-
-fn is_non_inspectable_content_type(headers: &HeaderMap, inspect_multipart: bool) -> bool {
-    let mut fields = headers.get_all(CONTENT_TYPE).iter();
-    // Which one of several counts depends on the backend.
-    let (Some(raw), None) = (fields.next().and_then(|v| v.to_str().ok()), fields.next()) else {
-        return false;
-    };
-    let mime = raw.split(';').next().unwrap_or(raw).trim();
-    if mime.eq_ignore_ascii_case("multipart/form-data") {
-        return !inspect_multipart;
-    }
-    is_binary_mime(mime)
 }

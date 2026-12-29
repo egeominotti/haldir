@@ -25,7 +25,7 @@ pub(super) fn inspect_path(
 }
 
 /// Whether `text` has only characters without which no payload can do.
-fn is_plain(text: &[u8]) -> bool {
+pub(super) fn is_plain(text: &[u8]) -> bool {
     text.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b'~' | b',' | b':' | b'@'))
 }
 

@@ -1328,3 +1328,102 @@ async fn an_editor_of_a_wordpress_below_a_directory_is_no_scanner() {
     let _ = shutdown_tx.send(true);
     serve_task.await.expect("join").expect("serve");
 }
+
+/// Sends the head of a request and each of `parts` after a pause.
+async fn send_in_parts(addr: SocketAddr, head: &str, parts: &[&[u8]]) -> String {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    stream.write_all(head.as_bytes()).await.expect("write head");
+    for part in parts {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Refused requests end the connection.
+        if stream.write_all(part).await.is_err() { break; }
+    }
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut answer)).await;
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// Many apps parse JSON whatever the label says. A file under the same label goes through, whole.
+#[tokio::test]
+async fn inline_waf_reads_json_under_the_label_of_a_picture_and_lets_pictures_pass() {
+    let (upstream_addr, hits, upstream_tx) = spawn_echo_upstream().await;
+    let mut policy = base_policy(DeploymentMode::Inline, Vec::new());
+    policy.http.upstream_url = Some(format!("http://{upstream_addr}"));
+    policy.waf.enabled = true;
+    policy.waf.mode = WafMode::Block;
+    let (deps, _ban_table) = make_deps(Vec::new(), None);
+    let server = HaldirHttpServer::bind(HttpServerConfig::new(policy), deps).expect("bind");
+    let addr = server.local_addr();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let serve_task = tokio::spawn(server.serve(shutdown_rx));
+
+    let head = |ip: &str, label: &str, len: usize| {
+        format!("POST /api/login HTTP/1.1\r\nHost: shop.test\r\nX-Forwarded-For: {ip}\r\nContent-Type: {label}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n")
+    };
+    let attack: &[u8] = br#"{"user":"\u0027 or 1=1-- ","pass":"x"}"#;
+    let (first, rest) = attack.split_at(5);
+    for (n, (label, parts)) in [
+        ("image/png", vec![attack]),
+        ("application/octet-stream", vec![attack]),
+        // Neither blanks in front nor small parts decide too early.
+        ("image/png", vec![b" \r\n".as_slice(), b"\n", first, rest]),
+    ].into_iter().enumerate() {
+        let len = parts.iter().map(|part| part.len()).sum();
+        let answer = send_in_parts(addr, &head(&format!("198.51.100.{}", 61 + n), label, len), &parts).await;
+        assert!(answer.starts_with("HTTP/1.1 403"), "{label} {parts:?}: {answer}");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // A picture, one that begins like JSON, text, and one that is larger than what is inspected.
+    let client = reqwest::Client::new();
+    let noise = |start: &[u8], len: usize| {
+        let mut data = start.to_vec();
+        data.extend((0..len).map(|i| (i * 7 + i / 251) as u8));
+        data
+    };
+    let uploads = [noise(b"\x89PNG\r\n\x1a\n", 200_000), noise(b"{", 200_000), noise(b"[\x00\x01", 20), noise(b"", 100_000), b"' or 1=1-- ".to_vec(), br#"{"name":"L'Aquila"}"#.to_vec(), b"   ".to_vec()];
+    for upload in &uploads {
+        let answer = client.post(format!("http://{addr}/api/upload")).header("X-Forwarded-For", "198.51.100.70").header("Content-Type", "image/png")
+            .body(upload.clone()).send().await.expect("upload");
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert!(answer.bytes().await.expect("echo") == upload.as_slice(), "{} bytes changed", upload.len());
+    }
+    let empty = client.post(format!("http://{addr}/api/upload")).header("X-Forwarded-For", "198.51.100.70").header("Content-Type", "image/png")
+        .send().await.expect("no body");
+    assert_eq!(empty.status(), StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), uploads.len() + 1);
+
+    let _ = shutdown_tx.send(true);
+    let _ = upstream_tx.send(true);
+    serve_task.await.expect("join").expect("serve");
+}
+
+/// A picture is passed on with its first byte, however slowly the rest comes.
+#[tokio::test]
+async fn inline_waf_does_not_hold_back_a_slow_picture() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+    let upstream_addr = upstream.local_addr().expect("addr");
+    let mut policy = base_policy(DeploymentMode::Inline, Vec::new());
+    policy.http.upstream_url = Some(format!("http://{upstream_addr}"));
+    policy.waf.enabled = true;
+    policy.waf.mode = WafMode::Block;
+    let (deps, _ban_table) = make_deps(Vec::new(), None);
+    let server = HaldirHttpServer::bind(HttpServerConfig::new(policy), deps).expect("bind");
+    let addr = server.local_addr();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let serve_task = tokio::spawn(server.serve(shutdown_rx));
+
+    let mut client = TcpStream::connect(addr).await.expect("connect");
+    let head = "PUT /files/a.png HTTP/1.1\r\nHost: shop.test\r\nX-Forwarded-For: 198.51.100.71\r\nContent-Type: image/png\r\nContent-Length: 100000\r\n\r\n";
+    client.write_all(&[head.as_bytes(), b"\x89PNG\r\n\x1a\n"].concat()).await.expect("write");
+    // Nothing more is sent, and the app has the first bytes all the same.
+    let (mut app, _) = tokio::time::timeout(Duration::from_secs(2), upstream.accept()).await.expect("in time").expect("accept");
+    let mut got = Vec::new();
+    while !got.windows(8).any(|w| w == b"\x89PNG\r\n\x1a\n") {
+        let read = tokio::time::timeout(Duration::from_secs(2), app.read_buf(&mut got)).await.expect("in time").expect("read");
+        assert!(read > 0, "the app got only {got:?}");
+    }
+    drop((client, app));
+    let _ = shutdown_tx.send(true);
+    serve_task.await.expect("join").expect("serve");
+}

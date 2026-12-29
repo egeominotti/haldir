@@ -100,5 +100,5 @@ pub use waf::{
     ResponseLeakKind, ScriptProbeGuard, WafFinding, WafFindingKind, WafRequestView,
     classify_login_submission, detect_protocol_anomaly, inspect_request, inspect_response_leak,
     is_binary_mime, is_clean_static_asset_request, is_inline_404_probe_path, is_path_excluded,
-    is_probeable_script_path, script_probe_path_hash, script_probe_slot,
+    is_probeable_script_path, opens_json, script_probe_path_hash, script_probe_slot,
 };

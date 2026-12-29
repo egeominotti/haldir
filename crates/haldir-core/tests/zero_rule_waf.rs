@@ -235,8 +235,11 @@ fn detects_ampersand_padding_form_flood_suspicious_form_keys_and_multibyte_cooki
     assert_eq!(submit(&numbered(256)), None);
     let flood = Some((WafFindingKind::ProtocolAnomaly, "proto:hpp_form_flood", "body"));
     assert_eq!(submit(&numbered(257)), flood);
-    // An operator behind the last field that is read alone does not get by with a few list fields.
-    assert_eq!(submit(&format!("{}&{}&user[$ne]=1", "a[]=1&".repeat(190).trim_end_matches('&'), numbered(66))), flood);
+    // Of the fields behind the last one that is read alone, the names are still read.
+    assert_eq!(
+        submit(&format!("{}&{}&user[$ne]=1", "a[]=1&".repeat(190).trim_end_matches('&'), numbered(66))),
+        Some((WafFindingKind::SyntacticNosqli, "nosqli:bracket_operator", "body"))
+    );
     // Up to there the whole form is inspected, also behind the 64th field.
     let hidden = |payload: &str| submit(&format!("{}&{payload}", numbered(200))).map(|f| f.0);
     assert_eq!(hidden("q=1'+OR+'1'='1"), Some(WafFindingKind::SyntacticSqli));

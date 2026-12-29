@@ -36,6 +36,7 @@ use crate::policy::WafConfig;
 pub use anomaly::{
     AdaptiveRateGuard, MAX_RATE_TRACKED_IPS, detect_protocol_anomaly,
 };
+pub use json_body::opens_json;
 pub use login_guard::{
     LoginAttemptGuard, LoginPathClass, MAX_LOGIN_TRACKED_IPS, classify_login_submission,
 };
@@ -182,6 +183,21 @@ fn is_suspicious_key(k: &[u8]) -> bool {
     })
 }
 
+/// Finds an operator in the name of a parameter, which need not have a value: `user[$ne]`.
+fn inspect_name(
+    cfg: &WafConfig,
+    seg: &[u8],
+    limit: usize,
+    location: &'static str,
+    stack: &mut [u8; STACK_DECODE_BYTES],
+    scratch: &mut Vec<u8>,
+) -> Option<WafFinding> {
+    let name = seg.split(|&b| b == b'=').next().unwrap_or(seg);
+    if !cfg.syntactic_nosqli || !is_suspicious_key(name) { return None; }
+    let fingerprint = detect_nosqli_param_key(decode_percent_3pass(name, true, limit, stack, scratch))?;
+    Some(WafFinding { kind: WafFindingKind::SyntacticNosqli, fingerprint, location })
+}
+
 fn inspect_kv_segment(
     cfg: &WafConfig,
     seg: &[u8],
@@ -190,15 +206,12 @@ fn inspect_kv_segment(
     stack: &mut [u8; STACK_DECODE_BYTES],
     scratch: &mut Vec<u8>,
 ) -> Option<WafFinding> {
+    if let Some(f) = inspect_name(cfg, seg, limit, location, stack, scratch) {
+        return Some(f);
+    }
     if let Some(eq) = seg.iter().position(|&b| b == b'=') {
         let k = seg.get(..eq).unwrap_or(&[]);
         let v = seg.get(eq + 1..).unwrap_or(&[]);
-        if cfg.syntactic_nosqli && is_suspicious_key(k) {
-            let dec_k = decode_percent_3pass(k, true, limit, stack, scratch);
-            if let Some(fp) = detect_nosqli_param_key(dec_k) {
-                return Some(WafFinding { kind: WafFindingKind::SyntacticNosqli, fingerprint: fp, location });
-            }
-        }
         if let Some(f) = inspect_slice(cfg, v, true, limit, location, stack, scratch) {
             return Some(f);
         }
@@ -236,12 +249,13 @@ pub(super) fn inspect_delimited_params(
         let name = seg.split(|&b| b == b'=').next().unwrap_or(seg);
         single = single.saturating_add(usize::from(!anomaly::is_list_element(name)));
         if count > MAX_DELIMITED_PARAMS_INDIVIDUAL {
-            if let Some(tail) = raw.get(offset..)
-                && let Some(f) = inspect_slice(cfg, tail, true, limit, location, stack, scratch)
-            {
-                return (Some(f), false);
-            }
-            return (None, single > MAX_QUERY_PARAMS_INSPECTED);
+            // The rest is read as one text, in which only the names of the fields still count for themselves.
+            let tail = raw.get(offset..).unwrap_or(&[]);
+            let mut fields = tail.split(|&b| b == b'&').filter(|field| !is_binary || binary_body::has_text_name(field));
+            let found = fields.find_map(|field| inspect_name(cfg, field, limit, location, stack, scratch))
+                .or_else(|| inspect_slice(cfg, tail, true, limit, location, stack, scratch));
+            let is_flood = found.is_none() && single > MAX_QUERY_PARAMS_INSPECTED;
+            return (found, is_flood);
         }
         if let Some(f) = inspect_kv_segment(cfg, seg, limit, location, stack, scratch) {
             return (Some(f), false);

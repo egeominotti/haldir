@@ -11,7 +11,7 @@ use super::binary_body::inspect_text;
 use super::decode::{
     STACK_DECODE_BYTES, content_type, content_type_mime, ends_with_ci, is_binary_mime,
 };
-use super::json_body::{inspect_json_body, inspect_unlabelled_json};
+use super::json_body::{inspect_json_body, inspect_mislabelled_json, inspect_unlabelled_json, opens_json};
 use super::xxe_ssti_nosqli::detect_nosqli_param_key;
 use super::{
     WafFinding, WafFindingKind, WafRequestView, inspect_delimited_params, inspect_slice,
@@ -42,6 +42,9 @@ pub(super) fn inspect_body(
     let body = raw.get(..raw.len().min(limit)).unwrap_or(raw);
     // Some backends unpack and transcode a body by its labels, and others, like PHP, ignore them.
     let unpacked = unpacked_bodies(req.headers, body, limit);
+    if unpacked.is_empty() && opens_json(body) == Some(false) && content_type_mime(req.headers).is_some_and(is_binary_mime) {
+        return None;
+    }
     std::iter::once(body).chain(unpacked.iter().map(Vec::as_slice)).find_map(|body| {
         inspect_typed_body(cfg, req.headers, body, stack, scratch).or_else(|| {
             // Each part of a multipart body has a character set of its own.
@@ -75,7 +78,7 @@ fn inspect_typed_body(
         return inspect_json_body(cfg, body, limit, "body", stack, scratch);
     }
     if ct.is_some_and(is_binary_mime) {
-        return None;
+        return inspect_mislabelled_json(cfg, body, stack, scratch);
     }
     // Many backends parse JSON whatever the label says (`request.json()`, `json_decode`). Read as
     // text, its escapes hide a payload.

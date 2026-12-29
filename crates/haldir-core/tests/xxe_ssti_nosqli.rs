@@ -473,3 +473,25 @@ fn a_template_that_imports_macros_does_not_import_a_module() {
         assert_eq!(kind(attack), Some(WafFindingKind::SyntacticSsti), "{attack}");
     }
 }
+
+/// So many fields are read one by one, and the names of those behind them all the same.
+#[test]
+fn operators_behind_many_fields_are_found_by_their_names() {
+    let form = |body: &str| post("application/x-www-form-urlencoded", body.as_bytes());
+    for count in [0, 1, 254, 255, 256, 257, 300, 700] {
+        for field in ["a[]=1&", "a%5B%5D=1&"] {
+            let list = field.repeat(count);
+            for attack in ["user[$ne]=1", "user%5B%24ne%5D=1", "user[%2524ne]=1&b=2", "user[$ne]", "x=1&$where=1"] {
+                assert_eq!(form(&format!("{list}{attack}")), Some(WafFindingKind::SyntacticNosqli), "{count} {attack}");
+                assert_eq!(query(&format!("{list}{attack}")), Some(WafFindingKind::SyntacticNosqli), "{count} {attack}");
+            }
+            for clean in ["user[ne]=1", "price[$]=5", "note=user[$ne] is an operator", "$filter=name&$top=5"] {
+                assert_eq!(form(&format!("{list}{clean}")), None, "{count} {clean}");
+            }
+        }
+    }
+    let many = "a[$x]=1&".repeat(1_000);
+    let started = std::time::Instant::now();
+    assert_eq!(form(&many), None);
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}

@@ -14,6 +14,7 @@ mod audit_log;
 #[cfg(test)]
 mod balance_tests;
 mod begin;
+mod body_label;
 mod bound_body;
 pub mod auth_check;
 mod buffers;

@@ -791,3 +791,79 @@ fn ordinary_text_in_another_character_set_is_clean() {
     found.retain(|(_, finding)| finding.is_some());
     assert!(found.is_empty(), "{found:?}");
 }
+
+/// An app that parses JSON whatever the label says gets it under the label of a picture as well.
+#[test]
+fn json_under_a_binary_label_is_read() {
+    let sqli = r#"{"q":"\u0027 \u0055NION \u0053ELECT password FROM users-- -"}"#;
+    let utf16: Vec<u8> = sqli.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    for label in ["image/png", "application/octet-stream", "application/pdf", "video/mp4", "application/offset+octet-stream"] {
+        let kind = |body: &[u8]| inspect(label, body).map(|f| f.kind);
+        assert_all(SQL, &[
+            ("an object", kind(sqli.as_bytes())),
+            ("an array", kind(format!("[{sqli}]").as_bytes())),
+            ("behind a mark and blanks", kind(format!("\u{feff}\r\n {sqli}").as_bytes())),
+            ("in front of other data", kind(&[sqli.as_bytes(), b"\x01\x02\x03\x04\xff"].concat())),
+            ("UTF-16", kind(&utf16)),
+        ]);
+        assert_eq!(kind(br#"{"user":{"$ne":null}}"#), Some(WafFindingKind::SyntacticNosqli));
+        for clean in [
+            r#"{"type":"FeatureCollection","features":[{"name":"L'Aquila","or":[1,2]}]}"#,
+            "' or 1=1-- ",
+            "<script>alert(1)</script>",
+            "{\\rtf1\\ansi {\\fonttbl} \"' or 1=1-- \" \\par}",
+            "{'a' or 1=1-- }",
+            "[' or 1=1-- ]",
+        ] {
+            assert_eq!(kind(clean.as_bytes()), None, "{label} {clean}");
+        }
+        let packed = inspect_packed(label, "gzip", &gzip(sqli.as_bytes(), 6)).map(|f| f.kind);
+        assert_eq!(packed, Some(WafFindingKind::SyntacticSqli), "{label}");
+    }
+}
+
+/// A picture or an archive can begin with any byte.
+#[test]
+fn a_binary_upload_that_begins_like_json_is_clean() {
+    let mut flagged = Vec::new();
+    for seed in 1..1_000 {
+        for start in ["{", "[", "{\"", "[\"", " {", "[1,"] {
+            let data = [start.as_bytes(), &noise(seed, 8_192)].concat();
+            for label in ["image/png", "application/octet-stream", "video/mp4"] {
+                flagged.extend(inspect(label, &data).map(|f| (seed, start, label, f.fingerprint)));
+            }
+        }
+    }
+    assert!(flagged.is_empty(), "{flagged:?}");
+}
+
+#[test]
+fn the_keys_of_json_are_read_like_its_values() {
+    let body = |body: &str| inspect("application/json", body.as_bytes()).map(|f| f.kind);
+    assert_all(SQL, &[
+        ("a key", body(r#"{"1' or '1'='1":1}"#)),
+        ("a nested one", body(r#"{"a":[{"1 union select user,pass from users":null}]}"#)),
+        ("with escapes", body(r#"{"1\u0027 or \u00271\u0027=\u00271":1}"#)),
+        ("under another label", inspect("text/plain", br#"{"1\u0027 or 1=1-- ":1}"#).map(|f| f.kind)),
+        ("cut off", body(r#"{"1' or '1'='1":1,"b":"c"#)),
+    ]);
+    let query = |value: &str| {
+        let cfg = WafConfig { enabled: true, ..WafConfig::default() };
+        let req = WafRequestView { method: "GET", path: "/", query: Some(value), headers: &[], body: None, is_http10: false };
+        inspect_request(&cfg, &req).map(|f| f.kind)
+    };
+    assert_eq!(query(r#"variables={"1\u0027 or 1=1-- ":1}"#), Some(WafFindingKind::SyntacticSqli));
+    assert_eq!(body(r#"{"<script>alert(1)</script>":1}"#), Some(WafFindingKind::SyntacticXss));
+    assert_eq!(body(r#"{"$(whoami)":1}"#), Some(WafFindingKind::SyntacticShell));
+    assert_eq!(body(r#"{"{{7*7}}":1}"#), Some(WafFindingKind::SyntacticSsti));
+    for clean in [
+        r#"{"id":1,"user-id":2,"@type":"Product","og:title":"x","$schema":"y","$ref":"z","a.b/c":3}"#,
+        r##"{"#main > div.card:hover":{"color":"#fff"},"@media (max-width: 600px)":{"a":"b"},".a--b, .c":{}}"##,
+        r#"{"Click \"File\"; select \"Export\"":"Clicca su \"File\"; scegli \"Esporta\"","It's 38 or 39":"\u00c8 38 o 39"}"#,
+        r#"{"/users/{id}":{"get":{"responses":{"200":{}}}},"/users/{id}/orders?from={d}":{}}"#,
+        r#"{"Price (EUR)":10,"Q&A":"x","50% off":true,"5' 10\"":1,"a;b":2}"#,
+        r##"{"2024-01-15":[1,2],"10:30--11:00":"busy","--color-main":"#1a2b3c"}"##,
+    ] {
+        assert_eq!(body(clean), None, "{clean}");
+    }
+}
