@@ -62,7 +62,7 @@ pub(super) enum Place {
 }
 
 /// Whether `rest`, the text at `place`, starts with a command of an attack.
-pub(super) fn is_command(before: &[u8], rest: &[u8], place: Place) -> bool {
+pub(super) fn is_command(before: &[u8], rest: &[u8], mut place: Place) -> bool {
     if place == Place::Chain && (runs_output(rest) || runs_variable(before, rest)) { return true; }
     if !may_be_command(rest) { return false; }
     let command = Command::read(rest);
@@ -72,13 +72,24 @@ pub(super) fn is_command(before: &[u8], rest: &[u8], place: Place) -> bool {
         if name.iter().any(|b| matches!(b, b'?' | b'*')) || command.is_hidden { return true; }
         name = program;
     }
-    // `\d\d` and `\s\s` are parts of a regular expression.
-    if command.is_hidden && is_known(name) && !matches!(name, b"dd" | b"ss") { return true; }
+    // `;\nc = 2` is a line break of JSON, `;\nc -e /bin/sh` is not.
+    if matches!(rest, [b'\\', b'n' | b'r' | b't', ..]) && !words.clone().next().is_some_and(is_option) {
+        place = Place::Line;
+    } else if command.is_hidden && is_known(name) && !matches!(name, b"dd" | b"ss" | b"ln") {
+        // `\d\d` and `\s\s` are parts of a regular expression, `\ln` is a logarithm.
+        return true;
+    }
     if command.is_quoted { return false; }
     let mut is_wrapped = false;
     while WRAPPERS.contains(&name) {
-        // `timeout -k 1 5 id`, `env A=1 id`
-        let Some(inner) = words.find(|w| !w.starts_with(b"-") && !w.iter().all(u8::is_ascii_digit) && !w.contains(&b'=')) else { break };
+        // `timeout -k 1 5s id`, `env A=1 id`, `sudo -u root id`
+        let mut is_value = false;
+        let inner = words.find(|w| {
+            let is_skipped = is_value || w.starts_with(b"-") || is_duration(w) || w.contains(&b'=');
+            is_value = matches!(*w, b"-u" | b"-g");
+            !is_skipped
+        });
+        let Some(inner) = inner else { break };
         // `command id` and `time id` are also names of fields.
         is_wrapped |= !matches!(name, b"command" | b"time");
         name = inner;
@@ -95,10 +106,12 @@ pub(super) fn is_command(before: &[u8], rest: &[u8], place: Place) -> bool {
     // `id > /tmp/x` is `id`.
     let mut args = words.filter(|w| !matches!(w, [b'>', b'/' | b'>', ..]) && !w.starts_with(b"</dev/"));
     let Some(first) = args.next() else {
+        // `(pdf|eps|ps)`
+        let is_bracket_of_text = place != Place::Substitution && command.end == Some(b')') && !command.is_grouped;
         return match name {
             b"id" | b"whoami" | b"uname" | b"hostname" | b"env" => is_wrapped || command.is_grouped || command.is_redirected || is_closed_by_quote(&command, rest),
-            b"pwd" => place == Place::Chain && command.end != Some(b')') && !is_one_of_several(before, rest, name),
-            b"ls" | b"ps" | b"df" | b"printenv" | b"ifconfig" | b"netstat" => place != Place::Ampersand && !is_one_of_several(before, rest, name),
+            b"pwd" => place == Place::Chain && !is_bracket_of_text && !is_one_of_several(before, rest, name),
+            b"ls" | b"ps" | b"df" | b"printenv" | b"ifconfig" | b"netstat" => place != Place::Ampersand && !is_bracket_of_text && !is_one_of_several(before, rest, name),
             _ => false,
         };
     };
@@ -125,7 +138,15 @@ fn is_one_of_several(before: &[u8], rest: &[u8], name: &[u8]) -> bool {
     let next = next.get(..word).unwrap_or(&[]);
     // `.map(|ls| ls.len())` names an argument.
     let is_argument = || next == name || matches!(before, [.., b'(' | b'{', b'|']);
-    (after.starts_with(b"|") && before.ends_with(b"|") && (!is_known(next) || is_argument())) || is_in_entities(before, rest)
+    (after.starts_with(b"|") && before.ends_with(b"|") && (!is_known(next) || is_argument())) || ends_list(before) || is_in_entities(before, rest)
+}
+
+/// `pdf|eps|` and `name;email;`: two names, and nothing else between the separators.
+fn ends_list(before: &[u8]) -> bool {
+    let Some((separator, names)) = before.split_last().filter(|(separator, _)| matches!(separator, b'|' | b';')) else { return false };
+    let mut names = names.rsplit(|b| b == separator).take(3);
+    let is_name = |name: &&[u8]| (2..=24).contains(&name.len()) && name.iter().all(|b| b.is_ascii_alphabetic() || *b == b'_') && !is_known(name);
+    names.next().is_some_and(|name| is_name(&name)) && names.next().is_some_and(|name| is_name(&name))
 }
 
 /// `&quot;ls -l&quot;`: the `;` in front belongs to an entity of HTML, and the same one follows.

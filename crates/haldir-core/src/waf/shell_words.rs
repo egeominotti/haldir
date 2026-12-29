@@ -66,12 +66,19 @@ impl Command {
                 }
                 (Some(_), _) => command.push(c),
                 (None, b' ' | b'\t') => command.end_word(),
-                (None, b',') if in_braces => command.end_word(),
-                (None, b'}') if in_braces => break,
+                (None, b',') if in_braces => {
+                    command.is_grouped = true;
+                    command.end_word();
+                }
+                (None, b'}') if in_braces => {
+                    // `{id}` is a placeholder: a shell looks for a command of that name.
+                    if !command.is_grouped { command.len = 0; }
+                    break;
+                }
                 (None, b'(') if command.len == 0 => command.is_grouped = true,
                 (None, b'{') if command.len == 0 => {
-                    command.is_grouped = true;
                     in_braces = !matches!(next, Some(b' ' | b'\t'));
+                    command.is_grouped = !in_braces;
                 }
                 (None, b'<' | b'>') => {
                     // `2>&1` and `2>/dev/null` belong together.

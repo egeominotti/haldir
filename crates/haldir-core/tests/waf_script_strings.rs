@@ -61,7 +61,8 @@ fn quotes_and_code_that_people_write_are_text() {
         "`${location.start.line}:${location.end.line}`", "`Hello ${user.name}, ${confirm.text}`", "price is $5; {alert}", "onclick = handler", "set onload=true, onerror=false",
         ".replace(\"<\", \"\\\\u003c\")", "assert_width!(\"=\\u{338}\", 1, 2);", "(\"%C3%A9\", \"\\u00e9\", \"utf8\"),", "`:import(${path})`", "The :keyword:`!import` statement", "vmovdqa ${\\eval($i*16)}(%rdx)",
         "o.on(\"--location=LOCATION\", String,", "`&self[idx..]` to new positions", "format(\"%s=%s\", iv, eval(iv))", "\"// import() chunk loading\"", "tag === \"*\" && document.all) ?",
-        "printf \"%s -> import(%s)\", $class", "`:eval`", "Q&A: javascript&nbsp;basics", "R&D &#40;alert&#41;",
+        "printf \"%s -> import(%s)\", $class", "`:eval`", "2024-document.pdf", "1719403932123-document.pdf", "3-location.jpg", "12 - document (1).pdf", "1) print() shows text on the screen", "1) confirm, 2) cancel",
+        "1-confirm, 2-cancel", "You are a helpful assistant. ${prompt}", "Q&A: javascript&nbsp;basics", "R&D &#40;alert&#41;",
     ] {
         assert!(!is_found(text), "{text:?}");
     }

@@ -482,3 +482,20 @@ po' or poco --
 0 or 1 for; --
 2.2 and earlier -- ...
 dpkg-deb --help' and others --
+# Words that SQL has too, behind a number.
+2 or more in select colors
+1 or 2; select one
+1 or 2 similar to this
+1 or 2 similar to 3
+0 or 1 for all values listed
+1 or more glob patterns
+1 or more div elements
+1 or 2 timestamp columns
+8 or 10 in (20-25)
+1 and 2 in [4]
+Kids' and adults in select stores -- ask us
+# A long dash, a heading of Markdown, an empty signature.
+1 or 2--maybe
+10 or 15--max
+1 or 2%0A---
+5 or 6%0A-- 

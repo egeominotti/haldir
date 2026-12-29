@@ -1,19 +1,10 @@
 //! Follows the parts of an expression, and tells how much of it only stands in code.
 
+use super::Weight;
 use super::parts::Part;
 use crate::waf::sqli_probes::is_asking_call;
 use super::vocabulary::{CODE_JOINTS, CONSTANTS, ENDINGS, FUNCTIONS, JOINT_FUNCTIONS, JOINTS, LAST, LOGIC, OPENERS, STARTS, UNITS, has_wildcard, is_one_of};
 use crate::waf::xss_shell_lexer::eq_ci;
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Weight {
-    /// Nothing but words, as in `id` or `id is id`.
-    Words,
-    /// Numbers, strings and arithmetic, which texts have as well.
-    Values,
-    /// What no text has: `=`, `is null`, `in (1,2)`, `glob`, `length(`.
-    Code,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Last<'a> {
@@ -94,6 +85,7 @@ impl<'a> Expression<'a> {
             Part::Number(text) => {
                 self.weigh(Weight::Values);
                 self.has_limit |= matches!(self.last, Last::Joint(word) if is_one_of(word, &[b"limit", b"offset", b"having"]));
+                if self.is_behind_code() { self.be_sure(); }
                 self.operand(text)
             }
             Part::Text(text) => {
@@ -103,16 +95,17 @@ impl<'a> Expression<'a> {
                 let is_joined = matches!(self.last, Last::Operand(before) if before.last() == text.last() && !text.ends_with(b"$"));
                 let is_compared = match self.last {
                     Last::Symbol(_) => self.compared.is_some(),
-                    Last::Joint(word) if eq_ci(word, b"between") => true,
+                    // `similar to 'a'`
+                    Last::Joint(word) if is_one_of(word, &[b"between", b"to"]) => true,
                     Last::Joint(word) => eq_ci(word, b"like") && (self.is_negated || has_wildcard(text)),
                     _ => false,
                 };
-                if is_compared || text.first() == Some(&b'$') { self.be_sure(); }
+                if is_compared || self.is_behind_code() || text.first() == Some(&b'$') { self.be_sure(); }
                 is_joined || self.operand(text)
             }
             Part::Word(word) => self.word(word),
             Part::Symbol(text) => self.symbol(text),
-            Part::Open { is_glued } => self.open(is_glued),
+            Part::Open { is_glued, is_round } => self.open(is_glued, is_round),
             Part::Close => self.close(),
             Part::Comma => {
                 let is_fine = matches!(self.last, Last::Operand(_)) && (self.depth > 0 || self.has_clause);
@@ -127,6 +120,9 @@ impl<'a> Expression<'a> {
             Part::OpenText(..) | Part::End(_) | Part::Stray => false,
         }
     }
+
+    /// `glob 'a'` and `div 2`, but not the `div elements` of a text.
+    fn is_behind_code(&self) -> bool { matches!(self.last, Last::Joint(word) if is_one_of(word, CODE_JOINTS)) }
 
     fn operand(&mut self, text: &'a [u8]) -> bool {
         let is_fine = !matches!(self.last, Last::Operand(_)) || self.has_clause;
@@ -168,21 +164,24 @@ impl<'a> Expression<'a> {
         }
         let is_code = is_one_of(word, CODE_JOINTS);
         if is_code || is_one_of(word, JOINTS) {
-            if is_code { self.be_sure(); }
             if eq_ci(word, b"case") { self.case = 1; }
             if eq_ci(word, b"when") && self.case == 1 { self.case = 2; }
             let is_behind = |first: &[u8]| matches!(self.last, Last::Joint(before) if eq_ci(before, first));
             let is_pair = (eq_ci(word, b"to") && is_behind(b"similar")) || (eq_ci(word, b"from") && is_behind(b"distinct"));
             // A union without `select`, which the tokens do not show.
-            let is_union = is_one_of(word, &[b"table", b"values"]) && (is_behind(b"union") || is_behind(b"all"));
+            let is_union = is_one_of(word, &[b"table", b"values"]) && (is_behind(b"union") || (self.is_union && (is_behind(b"all") || is_behind(b"distinct"))));
+            let goes_on = is_behind(b"union") && is_one_of(word, &[b"all", b"distinct"]);
             self.has_limit |= (eq_ci(word, b"by") && (is_behind(b"order") || is_behind(b"group"))) || (eq_ci(word, b"share") && is_behind(b"in"));
-            (self.has_logic, self.is_union) = (self.has_logic || is_union, is_union);
-            if is_pair || is_union { self.be_sure(); }
+            (self.has_logic, self.is_union) = (self.has_logic || is_union, is_union || goes_on);
+            if is_union || is_one_of(word, &[b"collate"]) || (is_pair && eq_ci(word, b"from")) { self.be_sure(); }
+            if is_code || is_pair { self.weigh(Weight::Code); }
             if is_pair { self.compared = Some(b"("); }
             self.is_between |= eq_ci(word, b"between");
             let is_misplaced = match self.last {
                 Last::Operand(_) => is_one_of(word, STARTS),
                 Last::Logic => !is_one_of(word, OPENERS),
+                Last::Joint(before) if eq_ci(word, b"select") => !is_one_of(before, &[b"union", b"all", b"distinct"]),
+                Last::Semicolon => eq_ci(word, b"select"),
                 Last::Joint(before) => is_one_of(before, &[b"similar", b"sounds"]) && !is_pair && !eq_ci(word, b"like"),
                 _ => false,
             };
@@ -216,7 +215,7 @@ impl<'a> Expression<'a> {
             if is_prefix { self.weigh(Weight::Values); }
             return is_prefix && self.last != Last::Comma;
         };
-        let operator = if text == b"^@" { text } else { text.get(..(text.len() - unary).max(1)).unwrap_or(text) };
+        let operator = if matches!(text, b"^@" | b"<@" | b"~~" | b"!~" | b"!~~") { text } else { text.get(..(text.len() - unary).max(1)).unwrap_or(text) };
         self.last = Last::Symbol(operator);
         match operator {
             b"||" | b"&&" => {
@@ -233,14 +232,15 @@ impl<'a> Expression<'a> {
                 self.weigh(Weight::Code);
                 self.compared = Some(before);
             }
-            b"+" | b"-" | b"*" | b"/" | b"%" | b"&" | b"|" | b"^" | b"#" | b"->" => {}
+            b"-" | b"/" => self.is_list = false, // `in (20-25)`
+            b"+" | b"*" | b"%" | b"&" | b"|" | b"^" | b"#" | b"->" => {}
             b"<<" | b">>" => self.has_range = true,
             _ => return false,
         }
         true
     }
 
-    fn open(&mut self, is_glued: bool) -> bool {
+    fn open(&mut self, is_glued: bool, is_round: bool) -> bool {
         self.depth += 1;
         match self.last {
             Last::Operand(name) => {
@@ -251,11 +251,11 @@ impl<'a> Expression<'a> {
                 if !is_glued && !is_function { return false; }
             }
             Last::Joint(word) => {
-                self.is_list = eq_ci(word, b"in");
+                self.is_list = is_round && eq_ci(word, b"in");
                 // `window w as ()`
                 self.has_limit |= eq_ci(word, b"as");
                 self.is_call = is_glued && is_one_of(word, JOINT_FUNCTIONS);
-                if is_one_of(word, &[b"array", b"row"]) { self.weigh(Weight::Code); }
+                if is_one_of(word, &[b"array", b"row"]) { self.weigh(Weight::Code); } else if eq_ci(word, b"overlaps") { self.be_sure(); }
                 self.is_open_logic |= is_glued && self.is_union && eq_ci(word, b"values");
             }
             // `(1,2)=(1,2)`

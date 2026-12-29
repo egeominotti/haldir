@@ -10,8 +10,16 @@ const DIALOGS: &[&[u8]] = &[b"alert", b"confirm", b"prompt", b"eval"];
 const CALLS: &[&[u8]] = &[b"import", b"fetch", b"Function", b"setTimeout", b"setInterval", b"atob"];
 
 /// Objects of the page, with what follows them in code.
-const OBJECTS: &[&[u8]] = &[
-    b"document.", b"document[", b"location=", b"location.", b"new Image", b"print()",
+const OBJECTS: &[&[u8]] = &[b"document[", b"location=", b"new Image"];
+
+/// What code uses of the page. `2024-document.pdf` and `3-location.jpg` are files.
+const MEMBERS: &[&[u8]] = &[
+    b"document.cookie", b"document.domain", b"document.write", b"document.location", b"document.body", b"document.title", b"document.forms",
+    b"document.get", b"document.create", b"document.documentElement", b"document.query", b"document.all", b"document.URL", b"document.referrer",
+    b"document.scripts", b"document.links", b"document.images", b"document.head", b"document.open", b"document.defaultView", b"document.exec",
+    b"document.import", b"document.adopt", b"document.add", b"document.append", b"document.replace", b"document.baseURI", b"document.cur",
+    b"location.href", b"location.replace", b"location.assign", b"location.reload", b"location.hash", b"location.search", b"location.pathname",
+    b"location.host", b"location.origin", b"location.protocol",
 ];
 
 /// What may stand in front of a function with a `.` between: `top.alert(1)`, but not `server.prompt('x')`.
@@ -33,7 +41,7 @@ pub(super) fn scan_string_breakout(input: &[u8], in_attribute: bool) -> Option<&
         }))
     });
     let digits = input.iter().take_while(|b| b.is_ascii_digit()).count();
-    if is_left || (digits > 0 && behind_operator(behind(digits)).is_some_and(|code| runs_code(code, false))) {
+    if is_left || (digits > 0 && behind_number(behind(digits)).is_some_and(|code| runs_code(code, false))) {
         return Some("xss:js_string");
     }
     input.windows(2).enumerate().find_map(|(at, pair)| match pair {
@@ -60,6 +68,15 @@ fn behind_operator(rest: &[u8]) -> Option<&[u8]> {
     (is_operator || (rest.first() == Some(&b'\n') && !text.is_empty())).then_some(text)
 }
 
+/// The same behind a number, which many texts start with. `1) confirm, 2) cancel` and `1-confirm` run nothing.
+fn behind_number(rest: &[u8]) -> Option<&[u8]> {
+    let code = behind_operator(rest)?;
+    let open = code.iter().position(|b| !matches!(b, b')' | b'}' | b']' | b' ')).and_then(|at| code.get(at..))?;
+    let needs_operator = open.len() < code.len() && matches!(code.first(), Some(b')' | b'}' | b']'));
+    let near = code.get(..MAX_CODE_BYTES).unwrap_or(code);
+    ((!needs_operator || behind_operator(open).is_some() || rest.contains(&b'\n')) && near.iter().any(|b| matches!(b, b'(' | b'`' | b'='))).then_some(code)
+}
+
 /// Whether `rest` starts with code that calls one of the functions above. The end of the line ends it, and so do
 /// two words side by side. A template of the site itself may read an object, as in `${location.path}`.
 fn runs_code(rest: &[u8], in_template: bool) -> bool {
@@ -71,7 +88,7 @@ fn runs_code(rest: &[u8], in_template: bool) -> bool {
     (0..code.len()).filter(|at| is_global(code.get(..*at).unwrap_or(&[]))).any(|at| {
         let text = code.get(at..).unwrap_or(&[]);
         let next = |name: &[u8]| text.strip_prefix(name).map(|behind| behind.first().copied().unwrap_or(b' '));
-        DIALOGS.iter().any(|name| next(name).is_some_and(|b| b"(`);,]?[}".contains(&b)))
+        DIALOGS.iter().any(|name| next(name).is_some_and(|b| b"(`);,]?[".contains(&b) || (b == b'}' && !in_template)))
             || CALLS.iter().any(|name| match text.strip_prefix(*name).and_then(<[u8]>::split_first) {
                 Some((b'(', rest)) => rest.first() != Some(&b')'),
                 // `Function`alert(1)``, but not `:keyword:`!import` statement`.
@@ -79,7 +96,10 @@ fn runs_code(rest: &[u8], in_template: bool) -> bool {
                 _ => false,
             })
             || (!in_template && (is_indexed(text) || is_escaped_letter(text)))
-            || (!in_template && OBJECTS.iter().any(|name| next(name).is_some_and(|b| !b.is_ascii_whitespace() || name.ends_with(b")"))))
+            || (!in_template && MEMBERS.iter().any(|name| text.starts_with(name)))
+            // `1) print() shows text`
+            || (!in_template && text.strip_prefix(b"print()").is_some_and(|behind| !matches!(behind, [b' ', b, ..] if b.is_ascii_alphabetic())))
+            || (!in_template && OBJECTS.iter().any(|name| next(name).is_some_and(|b| !b.is_ascii_whitespace())))
     })
 }
 

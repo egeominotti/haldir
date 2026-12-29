@@ -948,3 +948,9 @@ x'/*x*/or/*x*/0x1/*x*/order by name desc#
 x'/*x*/or/*x*/md5(1)/*x*/procedure analyse()#
 x'or not not 1 xor 1=2#
 x'or not not upper('a')='A'; --%20
+%090 or 1 is not null-- -
+%0A1 or 1==1
+x' or name ilike'%25'-- -
+x' or 1 between'0'and'2'-- -
+0 or array[1] <@ array[1]
+0 or id+1; --

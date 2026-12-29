@@ -16,8 +16,8 @@ pub(super) enum Part<'a> {
     Word(&'a [u8]),
     /// One or more characters of operators.
     Symbol(&'a [u8]),
-    /// `is_glued` to the word in front.
-    Open { is_glued: bool },
+    /// `is_glued` to the word in front, `is_round` unless it is `[`.
+    Open { is_glued: bool, is_round: bool },
     Close,
     Comma,
     Semicolon,
@@ -32,6 +32,8 @@ pub(super) struct Cut<'a> {
     pub(super) comment: &'a [u8],
     /// No blank stands in front of it.
     pub(super) is_glued: bool,
+    /// The only line break stands in front of it.
+    pub(super) is_own_line: bool,
 }
 
 pub(super) struct Parts<'a> {
@@ -42,7 +44,10 @@ pub(super) struct Parts<'a> {
 }
 
 /// Words that a string may touch: `date'2020-01-01'`, `x'41'`, `_utf8'a'`.
-const STRING_PREFIXES: &[&[u8]] = &[b"x", b"b", b"n", b"e", b"date", b"time", b"timestamp", b"interval", b"like", b"glob", b"is", b"or", b"and", b"not", b"in", b"binary"];
+const STRING_PREFIXES: &[&[u8]] = &[
+    b"x", b"b", b"n", b"e", b"date", b"time", b"timestamp", b"interval", b"like", b"glob", b"is", b"or", b"and", b"not", b"in", b"binary",
+    b"ilike", b"rlike", b"regexp", b"between", b"when", b"then", b"else", b"escape", b"div", b"mod", b"xor", b"to",
+];
 
 /// `1or 1`, `1e0limit 1`
 const BEHIND_A_NUMBER: &[&[u8]] = &[
@@ -91,7 +96,8 @@ impl<'a> Parts<'a> {
             if self.from(self.at).iter().all(u8::is_ascii_whitespace) {
                 let comment = self.slice(comment_at, self.at);
                 self.at = self.input.len();
-                return Some(Cut { comment, is_glued: comment_at == start });
+                let is_own_line = self.slice(start, comment_at).contains(&b'\n') && !self.slice(0, start).contains(&b'\n');
+                return Some(Cut { comment, is_glued: comment_at == start, is_own_line });
             }
         }
     }
@@ -108,7 +114,7 @@ impl<'a> Parts<'a> {
             b'.' if self.input.get(self.at).is_some_and(u8::is_ascii_digit) => self.number(start),
             // `(u).id`
             b'.' => { self.at = start; self.members(start) }
-            b'(' | b'[' => Part::Open { is_glued: before == start },
+            b'(' | b'[' => Part::Open { is_glued: before == start, is_round: b == b'(' },
             b')' | b']' => Part::Close,
             b',' => Part::Comma,
             b';' => Part::Semicolon,

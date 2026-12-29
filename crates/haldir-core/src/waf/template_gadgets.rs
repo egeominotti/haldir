@@ -21,7 +21,7 @@ const GADGETS: &[&[u8]] = &[
     b"t(java.", b"java.lang.runtime", b"processbuilder", b"freemarker.template.utility", b"getruntime(", b"class.forname", b"?new()",
     b"java.io.file(", b"java.util.scanner", b"java.nio.file.", b"getclass()", b"t(system)", b"t(runtime)",
     // Log4j, which looks up what it logs.
-    b"jndi:", b"${::-",
+    b"jndi:", b":jndi}", b":-jndi}", b"${::-",
     // Files that a probe reads.
     b"'/etc/passwd", b"\"/etc/passwd", b"'/proc/self/", b"\"/proc/self/",
 ];
@@ -55,7 +55,13 @@ pub(super) fn gadgets_in(input: &[u8]) -> Vec<Range<usize>> {
             let starts_string = |end: usize| input.get(end).is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'$'));
             let is_here = |gadget: &&&[u8]| {
                 let end = at + gadget.len();
-                input.get(at..end).is_some_and(|text| eq_ci(text, gadget)) && (!gadget.starts_with(b"exec ") || starts_string(end))
+                input.get(at..end).is_some_and(|text| eq_ci(text, gadget)) && match **gadget {
+                    b"exec '" | b"exec \"" => starts_string(end),
+                    // `process.env.TO_ADDRESS`
+                    b"env.to_a" => !input.get(end).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_'),
+                    b"'system'" | b"\"system\"" | b"'exec'" | b"\"exec\"" => is_handed_over(input.get(..at).unwrap_or(&[])),
+                    _ => true,
+                }
             };
             places.extend(GADGETS.iter().filter(is_here).map(|gadget| at..at + gadget.len()));
         }
@@ -63,6 +69,16 @@ pub(super) fn gadgets_in(input: &[u8]) -> Vec<Range<usize>> {
         if matches!(first, b'\'' | b'"') { places.extend(glued_name(input, at)); }
     }
     places
+}
+
+/// `filter('system')` and `set x='system'`, but not `theme == 'system'` or `includes('system')`.
+fn is_handed_over(before: &[u8]) -> bool {
+    match before.trim_ascii_end() {
+        [name @ .., b'('] => [b"filter".as_slice(), b"map", b"sort", b"reduce", b"find"].iter().any(|filter| name.trim_ascii_end().ends_with(filter)),
+        [.., b'=' | b'!' | b'<' | b'>', b'='] => false,
+        [.., last] => *last == b'=',
+        [] => false,
+    }
 }
 
 /// A lookup of Log4j that gives one letter, `${lower:j}` or `${env:NONE:-j}`: that is how `jndi` is hidden. A shell

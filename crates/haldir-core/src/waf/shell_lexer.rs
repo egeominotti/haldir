@@ -129,7 +129,10 @@ fn ends_line(after: &[u8]) -> bool {
 /// `true` for the `;` of `&amp;`, which many links have where a `&` belongs. The `&` in front of it
 /// separates parameters and is gone here.
 fn ends_escaped_ampersand(input: &[u8], semi: usize) -> bool {
-    semi.checked_sub(3).is_some_and(|start| input.get(start..=semi) == Some(b"amp;") && matches!(start.checked_sub(1).and_then(|p| input.get(p)), None | Some(b'&')))
+    let before = input.get(..=semi).unwrap_or(&[]);
+    // `&lt;pwd&gt;` and `run&nbsp;ls` are names in HTML.
+    [b"&lt;".as_slice(), b"&gt;", b"&nbsp;"].iter().any(|entity| before.ends_with(entity))
+        || semi.checked_sub(3).is_some_and(|start| input.get(start..=semi) == Some(b"amp;") && matches!(start.checked_sub(1).and_then(|p| input.get(p)), None | Some(b'&')))
 }
 
 /// A single `&` also joins words and URL parameters, so these names need an argument of a command.

@@ -6,19 +6,30 @@ mod expression;
 mod parts;
 mod vocabulary;
 
-use self::expression::{Expression, Weight};
+use self::expression::Expression;
 use self::parts::{Cut, Part, Parts};
 use super::sqli_dialect::in_each_dialect;
 use super::sqli_lexer::closing_quote;
 
+/// How much of an expression only stands in code.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Weight {
+    /// Nothing but words, as in `id` or `id is id`.
+    Words,
+    /// Numbers, strings and arithmetic, which texts have as well.
+    Values,
+    /// What no text has: `=`, `is null`, `in (1,2)`, `glob`, `length(`.
+    Code,
+}
+
 pub(super) fn may_start_number(input: &[u8]) -> bool {
-    input.first().is_some_and(|b| matches!(b, b'0'..=b'9' | b' ' | b'(' | b'-' | b'+' | b'.'))
+    input.first().is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'0'..=b'9' | b'(' | b'-' | b'+' | b'.'))
 }
 
 /// Reads the input as the end of a string, and as a number.
 #[cold]
 pub(super) fn cut_off_expression(input: &[u8]) -> Option<&'static str> {
-    let starts_number = input.iter().find(|b| !matches!(b, b' ' | b'(' | b'-' | b'+')).is_some_and(|b| b.is_ascii_digit() || *b == b'.');
+    let starts_number = input.iter().find(|b| !(b.is_ascii_whitespace() || matches!(b, b'(' | b'-' | b'+'))).is_some_and(|b| b.is_ascii_digit() || *b == b'.');
     let behind = b"'\"".map(|quote| closing_quote(input, 0, quote).map(|at| (at, quote)));
     in_each_dialect(|dialect, met| {
         let is_found = (starts_number && follows_number(Parts { input, at: 0, dialect, met }))
@@ -68,11 +79,15 @@ fn follows_number(mut parts: Parts) -> bool {
         match parts.next() {
             Part::End(None) => return expression.is_complete() && expression.is_sure(),
             Part::End(Some(cut)) => {
-                let is_remark = words_in(cut) > usize::from(cut.is_glued);
+                // `or 1--x`, but not `1 or 2--maybe`.
+                let is_tag = cut.is_glued && cut.comment.trim_ascii_end().len() <= 4;
+                // `1 or 2` with a heading or a signature under it.
+                let is_rule = cut.is_own_line && cut.comment.iter().all(|b| *b == b'-' || b.is_ascii_whitespace());
+                let is_remark = is_rule || words_in(cut) > usize::from(is_tag);
                 let is_end = expression.has_limit || expression.has_range || is_no_dash(cut);
                 return expression.is_complete() && (expression.is_sure() || (!is_remark && match expression.weight() {
                     Weight::Code => true,
-                    Weight::Values => !expression.has_names || is_end,
+                    Weight::Values => !expression.has_names || is_end || expression.is_statement(),
                     Weight::Words => is_end,
                 }));
             }

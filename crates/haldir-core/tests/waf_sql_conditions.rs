@@ -84,9 +84,10 @@ fn the_cost_of_an_expression_stays_linear() {
         let text = format!("{start}{}", unit.repeat(len / unit.len())).into_bytes();
         (0..3).map(|_| { let begin = std::time::Instant::now(); found(&text); begin.elapsed() }).min().unwrap()
     };
-    for start in ["0 or ", "x' or ", "x\" or "] {
+    // The prefix makes every dialect and both quotes read the text of their own.
+    for start in ["0 or ", "x' or ", "x\" or ", "/*'*//*\"*/--1\n#\n/*!1*/"] {
         for unit in [
-            "1+", "(", "((1))+", "'a'||", "'a\\'b", "'a\\'b' or ", "$a$", "$a", "$$a$$ or ", "`a", "a.", "u.\"a\".", "{d'", "{d'1'} or ", "1 or id in (1,2) or ",
+            "2016$", "a$", "a.", "1+", "(", "((1))+", "'a'||", "'a\\'b", "'a\\'b' or ", "$a$", "$a", "$$a$$ or ", "`a", "a.", "u.\"a\".", "{d'", "{d'1'} or ", "1 or id in (1,2) or ",
             "/**/", "/*!50000 1 or */", "--\n", "#\n1 or ", "operator(", "1 operator(=) ", "case when 1 then ", "x'41' or ", "_a'b' or ", "[1]", "~~", "@@a or ", ";",
         ] {
             let (short, long) = (time(start, unit, 8_000), time(start, unit, 32_000));
