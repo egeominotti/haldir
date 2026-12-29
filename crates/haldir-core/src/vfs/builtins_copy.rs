@@ -7,7 +7,7 @@ use super::parser::{OperandErrors, err_output};
 use super::path::{basename, is_descendant, join_child, normalize_vfs_path, path_below};
 use super::tree::{copy_tree, move_tree, tree_size, walk};
 use super::types::NOT_A_DIRECTORY;
-use super::{ShellOutput, VirtualFs};
+use super::{ShellOutput, VfsQuotaError, VirtualFs};
 
 /// One `cp` or `mv` command while it goes through its sources.
 struct Transfer<'a> {
@@ -95,13 +95,16 @@ impl VirtualFs {
         }
 
         // An invalid destination has no path; creating it fails below with the right error.
-        let target_path = normalize_vfs_path(cwd, target).unwrap_or_default();
+        let target_result = normalize_vfs_path(cwd, target);
+        let invalid = target_result.as_ref().err().map(VfsQuotaError::errno_text);
+        let target_path = target_result.unwrap_or_default();
         let target_kind = effective_kind(&self.base, &self.overlay, &target_path);
         let needs_dir = target_dir.is_some() || sources.len() > 1;
         if needs_dir && target_kind != Some(EffectiveKind::Dir) {
             let errno = match target_kind {
                 Some(_) => NOT_A_DIRECTORY,
-                None => missing_errno(&self.base, &self.overlay, &target_path),
+                None => invalid
+                    .unwrap_or_else(|| missing_errno(&self.base, &self.overlay, &target_path)),
             };
             let what = target_dir.map_or("target", |_| "target directory");
             return err_output(&format!("{prog}: {what} '{target}': {errno}\n"));
@@ -140,6 +143,9 @@ impl VirtualFs {
         let Some(src_kind) = effective_kind(&self.base, &self.overlay, &src) else {
             return Err(cannot_stat(missing_errno(&self.base, &self.overlay, &src)));
         };
+        if !budget.visit(&src) {
+            return Ok(());
+        }
         let is_dir = src_kind == EffectiveKind::Dir;
         let is_move = transfer.is_move;
         if is_dir && !is_move && !transfer.recursive {

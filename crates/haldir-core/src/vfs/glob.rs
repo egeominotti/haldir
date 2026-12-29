@@ -147,11 +147,15 @@ impl VirtualFs {
             let literal = glob.literal();
             let mut next = Vec::new();
             for (typed, dir) in found {
-                // Every segment copies the name typed so far, also an empty one as in `*//`.
+                // Every segment copies the name typed so far, also an empty one as in `*//`, and
+                // once for each name found.
                 if !budget.visit(&typed) {
                     return Vec::new();
                 }
-                let mut add = |name: &str, path: String, kind: EffectiveKind| {
+                let mut add = |name: &str, path: String, kind, budget: &mut ScanBudget| {
+                    if !budget.spend(typed.len().saturating_add(path.len())) {
+                        return;
+                    }
                     if is_last {
                         next.push((format!("{typed}{name}"), path));
                     } else if kind == EffectiveKind::Dir {
@@ -159,12 +163,12 @@ impl VirtualFs {
                     }
                 };
                 match literal.as_deref() {
-                    Some("") => add("", dir, EffectiveKind::Dir),
+                    Some("") => add("", dir, EffectiveKind::Dir, budget),
                     Some(name) => {
                         if let Ok(path) = normalize_vfs_path(&dir, name)
                             && let Some(kind) = effective_kind(&self.base, &self.overlay, &path)
                         {
-                            add(name, path, kind);
+                            add(name, path, kind, budget);
                         }
                     }
                     None => {
@@ -175,7 +179,7 @@ impl VirtualFs {
                             if glob.matches(&name, budget)
                                 && let Ok(path) = normalize_vfs_path(&dir, &name)
                             {
-                                add(&name, path, kind);
+                                add(&name, path, kind, budget);
                             }
                         }
                     }

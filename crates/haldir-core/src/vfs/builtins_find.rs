@@ -5,9 +5,9 @@ use super::builtins_ls::find_ls_line;
 use super::find_expr::Expr;
 use super::find_parse::{FindOptions, FindParser};
 use super::metadata::{Metadata, device_numbers};
-use super::overlay::{EffectiveKind, effective_kind, missing_errno};
+use super::overlay::EffectiveKind;
 use super::parser::{err_output, push_bounded};
-use super::path::{basename, normalize_vfs_path, parent_path, path_below};
+use super::path::{basename, parent_path, path_below};
 use super::tree::steps;
 use super::types::NO_SUCH_FILE;
 use super::{MAX_SHELL_OUTPUT_BYTES, ShellOutput, VirtualFs};
@@ -66,11 +66,12 @@ impl VirtualFs {
                 break;
             }
             run.pruned.clear();
-            let root = normalize_vfs_path(cwd, raw).unwrap_or_default();
-            let Some(kind) = effective_kind(&self.base, &self.overlay, &root) else {
-                let errno = missing_errno(&self.base, &self.overlay, &root);
-                run.fail(&format!("find: '{raw}': {errno}\n"));
-                continue;
+            let (root, kind) = match self.resolve(cwd, raw) {
+                Ok(found) => found,
+                Err(errno) => {
+                    run.fail(&format!("find: '{raw}': {errno}\n"));
+                    continue;
+                }
             };
             let entries =
                 [(root.as_str(), Some(kind))]
@@ -87,8 +88,10 @@ impl VirtualFs {
         }
         for (command, files) in options.batches.iter().zip(std::mem::take(&mut run.batches)) {
             if !files.is_empty() {
-                let command: Vec<String> = command.iter().chain(&files).cloned().collect();
-                run.command(&command);
+                let command: Vec<String> = command.iter().cloned().chain(files).collect();
+                if run.pay(command.iter().map(String::len)) {
+                    run.command(&command);
+                }
             }
         }
         run.out
@@ -97,16 +100,18 @@ impl VirtualFs {
     /// Whether `prog` names a program that is installed, so that starting it is refused rather
     /// than impossible.
     fn is_program(&self, prog: &str) -> bool {
-        ["/usr/bin", "/usr/sbin"].iter().any(|dir| {
-            normalize_vfs_path(dir, prog)
-                .is_ok_and(|path| effective_kind(&self.base, &self.overlay, &path).is_some())
-        })
+        ["/usr/bin", "/usr/sbin"].iter().any(|dir| self.resolve(dir, prog).is_ok())
     }
 }
 
 impl Run<'_> {
     fn is_done(&self) -> bool {
         self.quit || self.budget.is_spent() || self.out.stdout.len() >= MAX_SHELL_OUTPUT_BYTES
+    }
+
+    /// Charges for the words of a command, given their lengths.
+    fn pay(&mut self, words: impl Iterator<Item = usize>) -> bool {
+        self.budget.spend(words.fold(0, |sum, len| sum.saturating_add(len).saturating_add(TEST_COST)))
     }
 
     fn fail(&mut self, line: &str) {
@@ -239,12 +244,21 @@ impl Run<'_> {
                 false
             }
             Expr::ExecBatch(id) => {
-                if let Some(files) = self.batches.get_mut(*id) {
+                if let Some(files) = self.batches.get_mut(*id)
+                    && self.budget.visit(&found.shown)
+                {
                     files.push(found.shown.clone());
                 }
                 true
             }
             Expr::Exec(command) => {
+                // One word can name the file thousands of times.
+                let name = found.shown.len();
+                if !self.pay(command.iter().map(|word| {
+                    word.len().saturating_add(word.matches("{}").count().saturating_mul(name))
+                })) {
+                    return false;
+                }
                 let command: Vec<String> = command
                     .iter()
                     .map(|word| word.replace("{}", &found.shown))
@@ -254,17 +268,11 @@ impl Run<'_> {
         }
     }
 
-    /// Runs a command of `-exec`. Only builtins that change nothing can run; others fail to start.
+    /// Runs a command whose words are paid for. Only builtins that change nothing can start.
     fn command(&mut self, command: &[String]) -> bool {
         let Some((prog, args)) = command.split_first() else {
             return false;
         };
-        let size = command
-            .iter()
-            .map(|word| word.len().saturating_add(TEST_COST));
-        if !self.budget.spend(size.fold(0, usize::saturating_add)) {
-            return false;
-        }
         let name = ["/usr/bin/", "/bin/"]
             .iter()
             .find_map(|dir| prog.strip_prefix(dir))

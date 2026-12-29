@@ -1,4 +1,4 @@
-use super::{MAX_VFS_PATH_DEPTH, VfsQuotaError};
+use super::{MAX_VFS_NAME_BYTES, MAX_VFS_PATH_BYTES, MAX_VFS_PATH_DEPTH, VfsQuotaError};
 
 /// Home directory of the seeded `deploy` user.
 pub(super) const DEFAULT_HOME: &str = "/home/deploy";
@@ -8,6 +8,10 @@ pub(super) fn normalize_vfs_path(cwd: &str, raw: &str) -> Result<String, VfsQuot
         return Err(VfsQuotaError::InvalidPath {
             path: raw.to_owned(),
         });
+    }
+    let too_long = |len, max| Err(VfsQuotaError::NameTooLong { len, max });
+    if raw.len() > MAX_VFS_PATH_BYTES {
+        return too_long(raw.len(), MAX_VFS_PATH_BYTES);
     }
     let combined = if raw.starts_with('/') {
         raw.to_owned()
@@ -23,6 +27,9 @@ pub(super) fn normalize_vfs_path(cwd: &str, raw: &str) -> Result<String, VfsQuot
             "" | "." => continue,
             ".." => {
                 let _ = segments.pop();
+            }
+            other if other.len() > MAX_VFS_NAME_BYTES => {
+                return too_long(other.len(), MAX_VFS_NAME_BYTES);
             }
             other => segments.push(other),
         }

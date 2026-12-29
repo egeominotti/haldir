@@ -253,7 +253,7 @@ pub(crate) async fn load_actor_vfs(state: &SshState, session_id: &str) -> Virtua
     if let Some(store) = state.store.as_ref() {
         match store.load_vfs_overlay_async(session_id).await {
             Ok(deltas) if !deltas.is_empty() => {
-                if let Err(err) = vfs.apply_deltas(&deltas) {
+                if let Err(err) = vfs.restore_overlay(&deltas) {
                     warn!(%session_id, error = %err, "failed to replay persisted VFS overlay");
                 }
             }

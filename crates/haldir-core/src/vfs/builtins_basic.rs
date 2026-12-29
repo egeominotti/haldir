@@ -10,8 +10,9 @@ fn push_out(buf: &mut String, s: &str) -> bool {
 impl VirtualFs {
     pub(super) fn cmd_cd(&self, cwd: &mut String, home: &str, args: &[String]) -> ShellOutput {
         let target_raw = args.first().map_or(home, String::as_str);
-        let Ok(target) = normalize_vfs_path(cwd, target_raw) else {
-            return err_output(&format!("cd: {target_raw}: No such file or directory\n"));
+        let target = match normalize_vfs_path(cwd, target_raw) {
+            Ok(target) => target,
+            Err(err) => return err_output(&format!("cd: {target_raw}: {}\n", err.errno_text())),
         };
         match effective_kind(&self.base, &self.overlay, &target) {
             Some(EffectiveKind::Dir) => {
@@ -35,10 +36,13 @@ impl VirtualFs {
                 let _ = push_out(&mut stdout, stdin.unwrap_or(""));
                 continue;
             }
-            let Ok(norm) = normalize_vfs_path(cwd, raw) else {
-                let _ = push_out(&mut stderr, &format!("cat: {raw}: No such file or directory\n"));
-                exit_code = 1;
-                continue;
+            let norm = match normalize_vfs_path(cwd, raw) {
+                Ok(norm) => norm,
+                Err(err) => {
+                    let _ = push_out(&mut stderr, &format!("cat: {raw}: {}\n", err.errno_text()));
+                    exit_code = 1;
+                    continue;
+                }
             };
             match effective_kind(&self.base, &self.overlay, &norm) {
                 Some(EffectiveKind::File) => {

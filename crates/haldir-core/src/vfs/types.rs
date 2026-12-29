@@ -5,10 +5,14 @@ use thiserror::Error;
 pub const MAX_VFS_INODES: usize = 256;
 /// Maximum byte length of a single file stored in the mutable overlay (64 KiB).
 pub const MAX_VFS_FILE_BYTES: usize = 65_536;
-/// Maximum aggregate byte length across all mutable overlay files (1 MiB).
+/// Maximum aggregate byte length of all mutable overlay files and of the names of new entries (1 MiB).
 pub const MAX_VFS_OVERLAY_BYTES: usize = 1_048_576;
 /// Maximum directory depth allowed for any normalized VFS path.
 pub const MAX_VFS_PATH_DEPTH: usize = 16;
+/// Longest name of one file or directory, as on Linux (`NAME_MAX`).
+pub const MAX_VFS_NAME_BYTES: usize = 255;
+/// Longest path, as on Linux (`PATH_MAX`). No path within the two limits above is longer.
+pub const MAX_VFS_PATH_BYTES: usize = 4096;
 
 /// Serializable mutation record persisted by `haldir-storage` and returned by `haldir-llm`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +34,8 @@ pub enum VfsQuotaError {
     OverlayTooLarge { total: usize, max: usize },
     #[error("path depth quota exceeded: {depth} (max {max})")]
     PathDepthExceeded { depth: usize, max: usize },
+    #[error("name too long: {len} bytes (max {max})")]
+    NameTooLong { len: usize, max: usize },
     #[error("invalid path: {path}")]
     InvalidPath { path: String },
     #[error("invalid operation on path: {path}")]
@@ -48,7 +54,7 @@ impl VfsQuotaError {
             Self::InodeLimitExceeded { .. }
             | Self::FileTooLarge { .. }
             | Self::OverlayTooLarge { .. } => "Disk quota exceeded",
-            Self::PathDepthExceeded { .. } => "File name too long",
+            Self::PathDepthExceeded { .. } | Self::NameTooLong { .. } => "File name too long",
             Self::InvalidPath { .. } => NO_SUCH_FILE,
             Self::InvalidOperation { .. } => NOT_A_DIRECTORY,
         }

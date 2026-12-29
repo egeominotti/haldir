@@ -1,8 +1,8 @@
 use super::budget::ScanBudget;
 use super::metadata::Metadata;
-use super::overlay::{EffectiveKind, effective_kind, missing_errno};
+use super::overlay::EffectiveKind;
 use super::parser::push_bounded;
-use super::path::{normalize_vfs_path, parent_path, path_below};
+use super::path::{parent_path, path_below};
 use super::tree::list_children;
 use super::{MAX_SHELL_OUTPUT_BYTES, ShellOutput, VirtualFs};
 
@@ -112,15 +112,14 @@ impl VirtualFs {
         let mut files = Vec::new();
         let mut dirs = Vec::new();
         for raw in operands {
-            let path = normalize_vfs_path(cwd, raw).unwrap_or_default();
-            match effective_kind(&self.base, &self.overlay, &path) {
-                Some(kind) => {
+            match self.resolve(cwd, raw) {
+                Ok((path, _)) if !budget.visit(&path) => break,
+                Ok((path, kind)) => {
                     let entry = Entry { name: raw.to_owned(), path, kind };
                     let is_listed = kind == EffectiveKind::Dir && !options.directory;
                     if is_listed { dirs.push(entry) } else { files.push(entry) }
                 }
-                None => {
-                    let errno = missing_errno(&self.base, &self.overlay, &path);
+                Err(errno) => {
                     let message = format!("ls: cannot access '{raw}': {errno}\n");
                     let _ = push_bounded(&mut out.stderr, &message, MAX_SHELL_OUTPUT_BYTES);
                     out.exit_code = 2;
@@ -151,7 +150,9 @@ impl VirtualFs {
                 .collect();
             if options.recursive {
                 let below = entries.iter().filter(|entry| entry.kind == EffectiveKind::Dir);
+                // The name of the directory as typed can be longer than its path.
                 let mut below: Vec<Entry> = below
+                    .take_while(|entry| budget.spend(dir.name.len().saturating_add(entry.path.len())))
                     .map(|entry| Entry {
                         name: path_below(&dir.name, &dir.path, &entry.path),
                         path: entry.path.clone(),

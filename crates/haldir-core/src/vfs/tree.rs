@@ -69,7 +69,7 @@ pub(super) fn move_tree(
     src_root: &str,
     dst_root: &str,
 ) -> Result<(), VfsQuotaError> {
-    let saved_bytes = overlay.total_bytes;
+    let saved_bytes = overlay.content_bytes;
     let saved: Vec<(String, Option<OverlayEntry>)> = collect_all_effective(base, overlay, src_root)
         .into_iter()
         .flat_map(|(path, _)| [rebased(&path, src_root, dst_root), path])
@@ -87,7 +87,7 @@ pub(super) fn move_tree(
                 None => overlay.entries.remove(&path),
             };
         }
-        overlay.total_bytes = saved_bytes;
+        overlay.content_bytes = saved_bytes;
     }
     moved
 }

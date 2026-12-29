@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::path::{is_descendant, parent_path, path_depth};
+use super::path::{is_descendant, normalize_vfs_path, parent_path, path_depth};
 use super::types::{NO_SUCH_FILE, NOT_A_DIRECTORY};
 use super::{
     MAX_VFS_INODES, MAX_VFS_PATH_DEPTH, VfsQuotaError, VirtualFs, validate_overlay_write,
@@ -28,7 +28,10 @@ pub(super) enum EffectiveKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct OverlayState {
     pub(super) entries: BTreeMap<String, OverlayEntry>,
-    pub(super) total_bytes: usize,
+    /// Bytes of all files, without the names.
+    pub(super) content_bytes: usize,
+    /// Off while an overlay of an older version is loaded.
+    pub(super) counts_names: bool,
 }
 
 impl VirtualFs {
@@ -36,14 +39,46 @@ impl VirtualFs {
     pub fn discard_changes(&mut self) {
         self.overlay = OverlayState::new();
     }
+
+    /// The path and kind of an operand that has to exist, or the errno text if it does not.
+    pub(super) fn resolve(&self, cwd: &str, raw: &str) -> Result<(String, EffectiveKind), &'static str> {
+        let path = normalize_vfs_path(cwd, raw).map_err(|err| err.errno_text())?;
+        match effective_kind(&self.base, &self.overlay, &path) {
+            Some(kind) => Ok((path, kind)),
+            None => Err(missing_errno(&self.base, &self.overlay, &path)),
+        }
+    }
 }
 
 impl OverlayState {
     pub(super) fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
-            total_bytes: 0,
+            content_bytes: 0,
+            counts_names: true,
         }
+    }
+
+    /// Bytes of the names of all entries but the tombstones, which only the few seeded paths have.
+    pub(super) fn name_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| !matches!(entry, OverlayEntry::Tombstone))
+            .fold(0, |sum, (path, _)| sum.saturating_add(path.len()))
+    }
+
+    /// Checks the quotas for an entry named `path` whose content grows from `old` to `new` bytes.
+    /// Returns the bytes of all files after that.
+    fn admit(&self, path: &str, old: usize, new: usize, depth: usize) -> Result<usize, VfsQuotaError> {
+        let existing = self.entries.get(path);
+        let names = match existing {
+            _ if !self.counts_names => 0,
+            None | Some(OverlayEntry::Tombstone) => self.name_bytes().saturating_add(path.len()),
+            Some(_) => self.name_bytes(),
+        };
+        let used = self.content_bytes.saturating_add(names);
+        validate_overlay_write(self.entries.len(), old, new, used, depth, existing.is_none())
+            .map(|(_inodes, bytes)| bytes.saturating_sub(names))
     }
 
     pub(super) fn insert_dir(&mut self, path: String, depth: usize) -> Result<(), VfsQuotaError> {
@@ -60,21 +95,8 @@ impl OverlayState {
             if matches!(existing, OverlayEntry::Dir) {
                 return Ok(());
             }
-            self.entries.insert(path, OverlayEntry::Dir);
-            return Ok(());
         }
-        let next_inodes =
-            self.entries
-                .len()
-                .checked_add(1)
-                .ok_or(VfsQuotaError::InodeLimitExceeded {
-                    max: MAX_VFS_INODES,
-                })?;
-        if next_inodes > MAX_VFS_INODES {
-            return Err(VfsQuotaError::InodeLimitExceeded {
-                max: MAX_VFS_INODES,
-            });
-        }
+        self.admit(&path, 0, 0, depth)?;
         self.entries.insert(path, OverlayEntry::Dir);
         Ok(())
     }
@@ -85,22 +107,13 @@ impl OverlayState {
         content: String,
         depth: usize,
     ) -> Result<(), VfsQuotaError> {
-        let (old_bytes, is_new_inode) = match self.entries.get(&path) {
-            Some(OverlayEntry::File(old)) => (old.len(), false),
-            Some(OverlayEntry::Tombstone) => (0, false),
+        let old_bytes = match self.entries.get(&path) {
+            Some(OverlayEntry::File(old)) => old.len(),
             Some(OverlayEntry::Dir) => return Err(VfsQuotaError::InvalidOperation { path }),
-            None => (0, true),
+            Some(OverlayEntry::Tombstone) | None => 0,
         };
-        let (_next_inodes, next_bytes) = validate_overlay_write(
-            self.entries.len(),
-            old_bytes,
-            content.len(),
-            self.total_bytes,
-            depth,
-            is_new_inode,
-        )?;
+        self.content_bytes = self.admit(&path, old_bytes, content.len(), depth)?;
         self.entries.insert(path, OverlayEntry::File(content));
-        self.total_bytes = next_bytes;
         Ok(())
     }
 
@@ -119,7 +132,7 @@ impl OverlayState {
         if let Some(prev) = self.entries.remove(path)
             && let OverlayEntry::File(old) = prev
         {
-            self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            self.content_bytes = self.content_bytes.saturating_sub(old.len());
         }
         if exists_in_base {
             let next_inodes =
