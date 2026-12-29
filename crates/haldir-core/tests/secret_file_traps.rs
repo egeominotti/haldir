@@ -111,6 +111,8 @@ fn ambiguous_files_are_counted_but_never_trapped_alone() {
         "/config/prod.env", "/.gitignore", "/.gitconfig", "/.htaccess", "/.DS_Store", "/.bashrc",
         "/.vscode/settings.json", "/.idea/workspace.xml", "/index.html.old", "/app.bak",
         "/wiki/.htpasswd",
+        // Apache's own page, or that of a game or a host which shows the state of its servers.
+        "/server-status", "/en/server-status", "/Server-Status?auto",
     ] {
         assert_only_counted(path);
         assert!(!is_probeable_script_path(path, None));
