@@ -20,10 +20,12 @@ A connection with more than 4,096 frames of unknown types per second is closed b
 
 `bodies_arrive_as_they_were_sent` failed once in about 250 runs, with code that says that a request may be sent again: on a line that loses packets, the head of a small request can wait in the client behind the large ones for longer than the 5 s that Haldir gives it. The test sends it again now, as browsers do.
 
-Two more tests failed once each on GitHub's four processors, and again on two crowded ones of a VM:
+Four more tests failed on GitHub's four processors, or in three suites at once on a VM with half of its processor time taken away:
 
 - `slow_uploads_from_many_addresses_do_not_keep_a_visitor_out` looked after 12 s, when a crowd is known by places that are 10 s old. Without processor time the uploads stand still for more than the 500 ms of `SHORT`, take each other's places, and none gets that old. Such a crowd is known after 15 s, by `wants_several`, as intended. The test looks after 16 s; the one with slow pages, whose places cannot change hands, still looks after 12. Smaller parts at shorter intervals were tried first and made it worse (11 failures in 72 runs instead of 2): they cost the processor time that was missing.
 - `test_inline_proxy_benign_passthrough_and_tarpit_bulkhead_isolation` measured a single request, which took 64 ms instead of 50. It takes the fastest of five now, all while the tarpit is full (240 of 240 runs instead of 233).
+- `metrics_say_why_the_sandbox_is_off`: another test had taken one of the ports between their choice and the start of the daemon (`Address already in use`, twice in 240 runs beside 24,000 connections). The daemon ended, as it should, and the test waited 30 s for it. It starts another one now.
+- `an_upload_gets_a_window_that_fits_a_long_line`: without processor time, Linux had not made the window larger before Haldir set the size, in one of twenty uploads. That upload is slower, and complete. The best of three has to have the large window, and none more than its part (240 of 240 runs instead of 57 of 60).
 
 `idle_h2_connections_do_not_lock_new_visitors_out` built its 73 clients one after the other, which took longer than the idle timeout on GitHub's runners. `cargo` 1.101 puts programs elsewhere, so `sentinel_sidecar_e2e` asks it for the path. A random case of `haldir_canary_tokens_never_survive` found a token that stayed readable in the audit log; see `looks_like_base64url`.
 

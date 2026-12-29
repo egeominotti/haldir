@@ -23,7 +23,16 @@ fn free_addr() -> String {
     TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr").to_string()
 }
 
+/// Another test may take one of the ports before the daemon does. Then the daemon ends, and is started with others.
 async fn landlock_metrics(firewall_backend: &str) -> Vec<String> {
+    for _ in 0..5 {
+        if let Some(metrics) = metrics_of_a_daemon(firewall_backend).await { return metrics; }
+    }
+    panic!("haldir ended five times with firewall_backend = {firewall_backend}");
+}
+
+/// Nothing if it ends before it answers.
+async fn metrics_of_a_daemon(firewall_backend: &str) -> Option<Vec<String>> {
     let dir = TempDir::new().expect("tempdir");
     let config = dir.path().join("haldir.toml");
     let init = Command::new(HALDIR)
@@ -45,7 +54,7 @@ async fn landlock_metrics(firewall_backend: &str) -> Vec<String> {
     assert!(toml.contains(&format!("firewall_backend = \"{firewall_backend}\"")));
     fs::write(&config, toml).expect("write config");
 
-    let _daemon = Daemon(
+    let mut daemon = Daemon(
         Command::new(HALDIR)
             .args(["run", "--quiet", "--config"])
             .arg(&config)
@@ -58,8 +67,9 @@ async fn landlock_metrics(firewall_backend: &str) -> Vec<String> {
     loop {
         if let Ok(resp) = reqwest::get(format!("http://{admin}/metrics")).await {
             let body = resp.text().await.expect("metrics text");
-            return body.lines().filter(|l| l.starts_with("haldir_landlock_")).map(str::to_owned).collect();
+            return Some(body.lines().filter(|l| l.starts_with("haldir_landlock_")).map(str::to_owned).collect());
         }
+        if daemon.0.try_wait().expect("wait").is_some() { return None; }
         assert!(Instant::now() < deadline, "haldir did not start with firewall_backend = {firewall_backend}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
