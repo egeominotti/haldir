@@ -139,7 +139,7 @@ pub(crate) fn build_stealth_html_suffix(
 <span hidden><a href=\"{stealth_path}\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\" style=\"position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden\">{anchor_label}</a></span>"
     );
     // Strictly non-URL PropertyValue JSON-LD block (zero crawlable url/sameAs/target fields
-    // and zero outbound http(s) references so search crawlers stay 0.00% FP and sanitizer passes).
+    // and zero outbound http(s) references so crawlers find no link in it and the sanitizer passes).
     let json_ld = serde_json::json!({
         "@context": { "@vocab": "urn:schema:org:" }, "@type": ld_type, "name": ld_name,
         "additionalProperty": [{ "@type": "PropertyValue", "name": ld_prop_name, "value": json_ld_api_key }]

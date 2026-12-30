@@ -4,7 +4,7 @@ use std::io::Write as _;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use axum::http::header::{ACCEPT_ENCODING, COOKIE, FORWARDED, HOST};
+use axum::http::header::{ACCEPT_ENCODING, COOKIE, FORWARDED, HOST, IF_MODIFIED_SINCE, IF_NONE_MATCH};
 use axum::http::uri::Authority;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 
@@ -87,6 +87,11 @@ pub(crate) fn prepare_upstream_headers(
     }
     if request_identity {
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    }
+    if inject_web_canaries && !allowlisted && path == "/robots.txt" {
+        // The site knows nothing of the rules for the traps: it would tell a crawler without them that its copy is still good.
+        headers.remove(IF_NONE_MATCH);
+        headers.remove(IF_MODIFIED_SINCE);
     }
     if let Some(ip_val) = ip_header_value(client_ip) {
         headers.insert(X_FORWARDED_FOR, ip_val.clone());

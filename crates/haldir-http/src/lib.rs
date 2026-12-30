@@ -77,6 +77,7 @@ mod quic_window;
 mod request_upload;
 mod requests;
 mod response_dlp;
+mod robots_bait;
 mod room;
 mod rules;
 mod same_client;

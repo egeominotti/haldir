@@ -164,7 +164,7 @@ async fn the_app_decides_about_its_own_answers() {
         let (status, said, text) = answer(haldir.get(1, path)).await;
         assert_eq!((status, said.as_deref()), (200, Some(PUBLIC)), "{path}: {text}");
     }
-    assert!(answer(haldir.get(1, "/robots.txt")).await.2.matches("Disallow").count() == 2, "with the bait of Haldir in it");
+    assert!(answer(haldir.get(1, "/robots.txt")).await.2.matches("Disallow").count() == 3, "with the bait of Haldir and the prefix of its traps in it");
     for (path, status) in [("/says-nothing", 200), ("/fails", 500), ("/not-there", 404)] {
         let (got, said, _) = answer(haldir.get(1, path)).await;
         assert_eq!((got, said), (status, None), "{path}");

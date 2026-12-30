@@ -330,7 +330,7 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
     let expected_prefix = format!("{}/", derive_stealth_bait_prefix(&NODE_SECRET, None));
     let expected_label = stealth_anchor_label(&NODE_SECRET);
 
-    // 1. Upstream robots.txt is preserved AND Disallow: <stealth_prefix>/<token> is appended.
+    // 1. Upstream robots.txt is preserved, with Disallow: <stealth_prefix>/<token> and <stealth_prefix>/ in its group.
     let robots = client
         .get(format!("http://{proxy_addr}/robots.txt"))
         .header("X-Forwarded-For", "198.51.100.20")
@@ -339,7 +339,7 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
         .expect("inline /robots.txt");
     assert_eq!(robots.status(), StatusCode::OK);
     let robots_body = robots.text().await.expect("inline robots text");
-    assert!(robots_body.contains("User-agent: *\nAllow: /"), "lost upstream rules: {robots_body}");
+    assert!(robots_body.starts_with("User-agent: *\nDisallow: ") && robots_body.ends_with("\nAllow: /\n"), "lost upstream rules: {robots_body}");
     assert!(extract_disallow_path(&robots_body).starts_with(&expected_prefix));
 
     // 2. Upstream 404 for /.well-known/agent.json, /llms.txt, and /sitemap.xml -> synthetic 200 OK bait.
@@ -642,7 +642,7 @@ async fn test_inline_discovery_bait_is_the_same_with_response_dlp() {
             assert_eq!(status, StatusCode::OK, "dlp={dlp}: no decoy at {path}");
         }
         let (_, _, robots) = fetch("/robots.txt").await;
-        assert!(robots.starts_with("User-agent: *\nAllow: /\n"), "dlp={dlp}: {robots}");
+        assert!(robots.starts_with("User-agent: *\n") && robots.ends_with("\nAllow: /\n"), "dlp={dlp}: {robots}");
         assert!(robots.contains(&format!("Disallow: {prefix}")), "dlp={dlp}: no bait in robots.txt: {robots}");
 
         let (_, _, small) = fetch("/page").await;

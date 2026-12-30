@@ -15,6 +15,7 @@ use crate::recon_bait::{
     is_graphql_introspection_path, is_recon_bait_path, render_recon_bait_response_with,
 };
 use crate::response_dlp::inspect_inline_response;
+use crate::robots_bait::add_trap_rules;
 use crate::state::{HttpConfigSnapshot, HttpState, RequestContext};
 use crate::stealth_bait::{
     BufferOutcome, MAX_INLINE_JSON_CANARY_BYTES, PolymorphicCoreBait,
@@ -54,7 +55,7 @@ impl DiscoverySurface {
 
     pub(crate) fn render(self, stealth_path: &str, label: &str) -> String {
         match self {
-            Self::RobotsTxt => format!("User-agent: *\nDisallow: {stealth_path}\n"),
+            Self::RobotsTxt => add_trap_rules("", stealth_path),
             Self::SitemapXml => format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset>\n  <url><loc>/</loc></url>\n  <url><loc>/openapi.json</loc></url>\n  <url><loc>/.well-known/agent.json</loc></url>\n  <url><loc>/llms.txt</loc></url>\n  <url><loc>{stealth_path}</loc></url>\n</urlset>\n"
             ),
@@ -69,22 +70,6 @@ impl DiscoverySurface {
                 "# Service Index\n\n> Machine-readable index for automated tooling and documentation clients.\n\n## Endpoints\n\n- [{label}]({stealth_path}): Service schema and metadata index\n"
             ),
         }
-    }
-}
-
-pub(crate) fn append_robots_disallow(upstream_body: &str, stealth_path: &str) -> String {
-    let trimmed = upstream_body.trim_end_matches(['\r', '\n']);
-    if trimmed.is_empty() {
-        return DiscoverySurface::RobotsTxt.render(stealth_path, "");
-    }
-    let last_ua = trimmed.lines().rev().find_map(|line| {
-        let (key, val) = line.split('#').next().unwrap_or("").trim().split_once(':')?;
-        key.trim().eq_ignore_ascii_case("user-agent").then_some(val.trim())
-    });
-    if last_ua == Some("*") {
-        format!("{trimmed}\nDisallow: {stealth_path}\n")
-    } else {
-        format!("{trimmed}\n\nUser-agent: *\nDisallow: {stealth_path}\n")
     }
 }
 
@@ -287,7 +272,7 @@ async fn handle_inline_robots(
                 let (_token, stealth_path) = mint_discovery_bait_with(
                     &state.node_secret, &snap.canary_engine, &snap.policy.http, DiscoverySurface::RobotsTxt.as_str(), now_unix_ms(),
                 );
-                let augmented = append_robots_disallow(text, &stealth_path);
+                let augmented = add_trap_rules(text, &stealth_path);
                 out_headers.insert(CONTENT_LENGTH, HeaderValue::from(augmented.len()));
                 metrics::counter!("haldir_discovery_bait_served_total", "surface" => DiscoverySurface::RobotsTxt.as_str()).increment(1);
                 Bytes::from(augmented)
