@@ -5,23 +5,22 @@ use std::time::Duration;
 
 use arc_swap::{ArcSwap, Guard};
 use haldir_core::{
-    ActorClass, ActorKey, ActorState, AuditRecord, CanaryEngine, CanaryMatch, CanaryTripRecord,
-    CoreEffect, EnforcementAction, HaldirConfig, Observation, ReservationId, RouterState,
-    VirtualFs, canonical_ip,
+    ActorClass, ActorKey, ActorState, AuditRecord, CanaryEngine, CanaryId, CanaryMatch,
+    CanaryTripRecord, Company, CoreEffect, EnforcementAction, HaldirConfig, Observation,
+    ReservationId, RouterState, canonical_ip, reader_key_ids,
 };
 use haldir_enforce::{BanTable, save_trip};
 use haldir_llm::DeceptionLlm;
-use haldir_storage::{SessionRecord, SqliteStore, TripToSave};
+use haldir_storage::{SqliteStore, TripToSave};
 use tokio::sync::Semaphore;
 use tracing::warn;
 
 use crate::auth_policy::SshAuthPolicy;
-use crate::config::{SshEnvCanaries, now_unix_ms};
+use crate::config::now_unix_ms;
 use crate::session_limits::{HeldMemory, SessionsPerIp};
 use crate::unnamed_client;
 
-const MAX_TRACKED_ACTORS: usize = 4096;
-const MIN_SESSION_RETENTION_MS: u64 = 86_400_000;
+pub(crate) const MAX_TRACKED_ACTORS: usize = 4096;
 
 /// Lock-free handle for zero-downtime `SIGHUP` hot-reload of SSH policy (`allowlist_cidrs`,
 /// `shadow_mode`, `trusted_proxies`, `ssh.accepted_credentials`, `ssh.allow_any_publickey`)
@@ -49,7 +48,8 @@ pub(crate) struct SshState {
     pub(crate) ban_table: Arc<BanTable>,
     pub(crate) canary_engine: Arc<ArcSwap<CanaryEngine>>,
     pub(crate) node_secret: [u8; 32],
-    pub(crate) env_canaries: SshEnvCanaries,
+    /// Whose machine the shell shows.
+    pub(crate) company: Arc<Company>,
     pub(crate) store: Option<SqliteStore>,
     pub(crate) llm: Option<Arc<dyn DeceptionLlm>>,
     pub(crate) router: Arc<Mutex<RouterState>>,
@@ -139,19 +139,6 @@ pub(crate) fn actor_session_id(actor_key: &ActorKey) -> String {
     }
 }
 
-pub(crate) fn session_vfs_lock(state: &SshState, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let mut guard = state.vfs_locks.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(lock) = guard.get(session_id) {
-        return Arc::clone(lock);
-    }
-    if guard.len() >= MAX_TRACKED_ACTORS {
-        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
-    }
-    let lock = Arc::new(tokio::sync::Mutex::new(()));
-    guard.insert(session_id.to_owned(), Arc::clone(&lock));
-    lock
-}
-
 pub(crate) fn record_auth_attempt(state: &SshState, actor_key: &ActorKey) -> u32 {
     let mut guard = state.auth_attempts.lock().unwrap_or_else(|e| e.into_inner());
     if guard.len() >= MAX_TRACKED_ACTORS
@@ -170,7 +157,7 @@ pub(crate) fn current_actor_class(state: &SshState, actor_key: &ActorKey) -> Act
     guard.get(actor_key).map_or(ActorClass::Unknown, |a| a.class)
 }
 
-fn current_actor_state(state: &SshState, actor_key: &ActorKey) -> ActorState {
+pub(crate) fn current_actor_state(state: &SshState, actor_key: &ActorKey) -> ActorState {
     let guard = state.actors.lock().unwrap_or_else(|e| e.into_inner());
     guard
         .get(actor_key)
@@ -178,13 +165,20 @@ fn current_actor_state(state: &SshState, actor_key: &ActorKey) -> ActorState {
         .unwrap_or_else(|| ActorState::new(actor_key.clone()))
 }
 
+/// The keys that lie in the files of `actor`, for an event of a session that has a shell.
+pub(crate) fn keys_given_to(state: &SshState, actor: &ActorKey) -> Vec<CanaryId> {
+    actor.ip().map_or_else(Vec::new, |ip| reader_key_ids(&state.node_secret, ip).to_vec())
+}
+
 /// `is_unnamed`: the actor is a proxy that did not say whom it speaks for, see [`unnamed_client`].
+/// `given_keys`: see [`keys_given_to`].
 pub(crate) async fn evaluate_and_apply(
     state: &SshState,
     actor_key: ActorKey,
     is_unnamed: bool,
     obs: Observation,
     trip_meta: Option<CanaryMatch>,
+    given_keys: Vec<CanaryId>,
 ) -> Vec<CoreEffect> {
     let now_ms = now_unix_ms();
     let configured = state.policy();
@@ -245,7 +239,7 @@ pub(crate) async fn evaluate_and_apply(
             kind: canary.kind, token_hash: canary.token_hash, source: canary.source,
             action, shadow_mode: policy.shadow_mode,
         };
-        let _ = save_trip(&state.ban_table, store, TripToSave { trip, cmds, audit, offense, request: None, given_keys: Vec::new() }, None).await;
+        let _ = save_trip(&state.ban_table, store, TripToSave { trip, cmds, audit, offense, request: None, given_keys }, None).await;
     }
     if let Some(store) = state.store.as_ref()
         && let Err(err) = store.upsert_actor_async(&next).await
@@ -253,48 +247,4 @@ pub(crate) async fn evaluate_and_apply(
         warn!(error = %err, "failed to persist SSH actor state to SQLite");
     }
     effects
-}
-
-pub(crate) async fn load_actor_vfs(state: &SshState, session_id: &str) -> VirtualFs {
-    let mut vfs = VirtualFs::with_ubuntu_seed(
-        &state.env_canaries.aws_canary.token, &state.env_canaries.semantic_nonce,
-    );
-    if let Some(store) = state.store.as_ref() {
-        match store.load_vfs_overlay_async(session_id).await {
-            Ok(deltas) if !deltas.is_empty() => {
-                if let Err(err) = vfs.restore_overlay(&deltas) {
-                    warn!(%session_id, error = %err, "failed to replay persisted VFS overlay");
-                }
-            }
-            Ok(_) => {}
-            Err(err) => warn!(%session_id, error = %err, "failed to load persisted VFS overlay"),
-        }
-    }
-    vfs
-}
-
-pub(crate) async fn persist_actor_vfs(
-    state: &SshState, actor_key: &ActorKey, session_id: &str, cwd: &str, vfs: &VirtualFs,
-) {
-    let Some(store) = state.store.as_ref() else { return; };
-    let actor_state = current_actor_state(state, actor_key);
-    if let Err(err) = store.upsert_actor_async(&actor_state).await {
-        warn!(%session_id, error = %err, "failed to upsert SSH actor before session save");
-        return;
-    }
-    let now_ms = now_unix_ms();
-    let max_session_ms = state.policy().ssh.max_session_duration_secs.saturating_mul(1000);
-    let session = SessionRecord {
-        session_id: session_id.to_owned(), actor: actor_key.clone(), surface: "ssh".to_owned(),
-        cwd: cwd.to_owned(), created_at_ms: now_ms, last_active_ms: now_ms,
-        expires_at_ms: now_ms.saturating_add(max_session_ms.max(MIN_SESSION_RETENTION_MS)),
-    };
-    if let Err(err) = store.upsert_session_async(&session).await {
-        warn!(%session_id, error = %err, "failed to upsert SSH session record");
-        return;
-    }
-    let deltas = vfs.export_overlay();
-    if let Err(err) = store.save_vfs_overlay_async(session_id, &deltas).await {
-        warn!(%session_id, error = %err, "failed to save SSH VFS overlay");
-    }
 }

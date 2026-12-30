@@ -1,8 +1,5 @@
 use super::{MAX_VFS_NAME_BYTES, MAX_VFS_PATH_BYTES, MAX_VFS_PATH_DEPTH, VfsQuotaError};
 
-/// Home directory of the seeded `deploy` user.
-pub(super) const DEFAULT_HOME: &str = "/home/deploy";
-
 pub(super) fn normalize_vfs_path(cwd: &str, raw: &str) -> Result<String, VfsQuotaError> {
     if raw.is_empty() || raw.as_bytes().contains(&0) {
         return Err(VfsQuotaError::InvalidPath {

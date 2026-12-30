@@ -1,68 +1,75 @@
+use std::sync::Arc;
+
 use haldir_core::{
     ActorKey, LlmTier, MAX_CHAIN_SEGMENTS, MAX_SHELL_OUTPUT_BYTES, Observation,
-    SafeDeceptionPayload, ScanBudget, VirtualFs,
+    SafeDeceptionPayload, ScanBudget, ShellHost, VirtualFs,
 };
 use haldir_llm::{LlmError, ShellSimRequest};
 use tracing::debug;
 
 mod exec;
+mod history;
 
 use crate::canary_scan::scan_command_for_canary;
+use crate::config::now_unix_ms;
 use crate::lateral::audit_lateral_movement;
 use crate::persist::{
-    RouterReservationGuard, SshState, current_actor_class, evaluate_and_apply, load_actor_vfs,
-    persist_actor_vfs, session_vfs_lock,
+    RouterReservationGuard, SshState, current_actor_class, evaluate_and_apply, keys_given_to,
 };
+use crate::session_disk::{load_actor_vfs, persist_actor_vfs, session_vfs_lock};
 use crate::shell_parse::{
     ChainSep, MAX_LINE_BYTES, SAFE_STDERR_FALLBACK, ShellReply, command_too_long_reply,
     push_capped, sanitize_ssh_text, sanitize_stderr, split_command_chain,
 };
-use crate::shell_stage::{command_name, deterministic_not_found};
+use crate::shell_stage::deterministic_not_found;
 
-const DEFAULT_USERNAME: &str = "deploy";
-const MAX_USERNAME_LEN: usize = 32;
-const MAX_HISTORY_ITEMS: usize = 16;
-const SAFE_PROMPT_FALLBACK: &str = "deploy@prod-app-01:~$ ";
+use history::History;
 
 pub(crate) struct SessionShell {
     pub(crate) vfs: VirtualFs,
     pub(crate) cwd: String,
+    host: Arc<ShellHost>,
     is_unnamed: bool,
-    username: String,
-    history: Vec<String>,
+    history: History,
+    /// Of the line that runs, see [`Line`].
+    has_terminal: bool,
+    is_typed: bool,
     turn_depth: u32,
 }
 
+/// One line for the shell, and how it came.
+#[derive(Clone, Copy)]
+pub(crate) struct Line<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) has_typos: bool,
+    pub(crate) has_terminal: bool,
+    /// Typed into a running shell, not given to `ssh` as its command.
+    pub(crate) is_typed: bool,
+}
+
 impl SessionShell {
-    pub(crate) fn new(vfs: VirtualFs, is_unnamed: bool) -> Self {
+    pub(crate) fn new(host: Arc<ShellHost>, is_unnamed: bool) -> Self {
         Self {
-            vfs,
-            cwd: "/home/deploy".to_owned(),
+            vfs: VirtualFs::of_host(Arc::clone(&host), now_unix_ms()),
+            cwd: host.home(),
+            host,
             is_unnamed,
-            username: DEFAULT_USERNAME.to_owned(),
-            history: Vec::with_capacity(MAX_HISTORY_ITEMS),
+            history: History::default(),
+            has_terminal: false,
+            is_typed: false,
             turn_depth: 0,
         }
     }
 
-    pub(crate) fn set_username(&mut self, raw: &str) {
-        self.username = sanitize_username(raw);
-        self.cwd = self.home_dir().to_owned();
-    }
-
-    fn home_dir(&self) -> &'static str {
-        if self.username == "root" { "/root" } else { "/home/deploy" }
-    }
-
     pub(crate) fn prompt(&self, allowed_origin: &str) -> SafeDeceptionPayload {
-        let display_cwd = if self.cwd == self.home_dir() {
-            "~"
-        } else {
-            self.cwd.as_str()
+        let (user, name, home) = (self.host.user(), self.host.name(), self.host.home());
+        let sigil = if user == "root" { '#' } else { '$' };
+        let shown = match self.cwd.strip_prefix(&home) {
+            Some(below) if below.is_empty() || below.starts_with('/') => format!("~{below}"),
+            _ => self.cwd.clone(),
         };
-        let sigil = if self.username == "root" { '#' } else { '$' };
-        let raw = format!("{}@prod-app-01:{display_cwd}{sigil} ", self.username);
-        sanitize_ssh_text(&raw, allowed_origin, SAFE_PROMPT_FALLBACK)
+        let fallback = format!("{user}@{name}:~{sigil} ");
+        sanitize_ssh_text(&format!("{user}@{name}:{shown}{sigil} "), allowed_origin, &fallback)
     }
 
     pub(crate) async fn execute_line(
@@ -70,9 +77,9 @@ impl SessionShell {
         state: &SshState,
         session_id: &str,
         actor_key: &ActorKey,
-        cmdline: &str,
-        has_typos: bool,
+        line: Line<'_>,
     ) -> ShellReply {
+        let cmdline = line.text;
         let allowed_origin = state.policy().http.allowed_origin.clone();
         if cmdline.len() > MAX_LINE_BYTES {
             return command_too_long_reply(&allowed_origin);
@@ -86,22 +93,24 @@ impl SessionShell {
             };
         }
         self.turn_depth = self.turn_depth.saturating_add(1);
-        if self.history.len() >= MAX_HISTORY_ITEMS { self.history.remove(0); }
-        self.history.push(trimmed.to_owned());
+        (self.has_terminal, self.is_typed) = (line.has_terminal, line.is_typed);
+        self.history.push(trimmed, line.is_typed);
 
         let vfs_lock = session_vfs_lock(state, session_id);
         let _vfs_guard = vfs_lock.lock().await;
         let mut running = state.held_memory.run_line().await;
         if state.store.is_some() {
-            self.vfs = load_actor_vfs(state, session_id).await;
+            self.vfs = load_actor_vfs(state, session_id, &self.host).await;
         }
+        self.vfs.set_time(now_unix_ms(), line.has_terminal);
         let canary_match = scan_command_for_canary(&state.canary_engine(), trimmed);
         if let Some(canary_match) = canary_match {
             let obs = Observation::CanaryTripped(canary_match.clone());
-            let _ = evaluate_and_apply(state, actor_key.clone(), self.is_unnamed, obs, Some(canary_match)).await;
+            let given = keys_given_to(state, actor_key);
+            let _ = evaluate_and_apply(state, actor_key.clone(), self.is_unnamed, obs, Some(canary_match), given).await;
         }
-        let obs = Observation::ShellCommand { has_typos, cmd_len: trimmed.len() };
-        let _ = evaluate_and_apply(state, actor_key.clone(), self.is_unnamed, obs, None).await;
+        let obs = Observation::ShellCommand { has_typos: line.has_typos, cmd_len: trimmed.len() };
+        let _ = evaluate_and_apply(state, actor_key.clone(), self.is_unnamed, obs, None, Vec::new()).await;
         audit_lateral_movement(state, session_id, actor_key, trimmed).await;
 
         let mut stdout = String::new();
@@ -195,7 +204,7 @@ impl SessionShell {
             session_id: session_id.to_owned(),
             cwd: self.cwd.clone(),
             command: segment.to_owned(),
-            history: self.history.clone(),
+            history: self.history.last_lines(),
             allowed_origin: allowed_origin.clone(),
         };
         let result = llm.simulate_shell(req).await;
@@ -217,7 +226,7 @@ impl SessionShell {
                 metrics::counter!("haldir_llm_calls_total", "surface" => "ssh", "tier" => tier_label).increment(1);
                 if let Some(st) = state.store.as_ref() {
                     let _ = st.record_llm_call_async(
-                        crate::config::now_unix_ms(), "ssh", tier_label, state.estimated_llm_tokens,
+                        now_unix_ms(), "ssh", tier_label, state.estimated_llm_tokens,
                     ).await;
                 }
                 let mut applied = false;
@@ -235,56 +244,4 @@ impl SessionShell {
             }
         }
     }
-
-    fn execute_persona_builtin(&mut self, segment: &str) -> Option<String> {
-        let mut args = segment.split_whitespace().skip(1);
-        let arg1 = args.next();
-        let arg2 = args.next();
-        match command_name(segment).as_str() {
-            "whoami" => Some(format!("{}\n", self.username)),
-            "id" => Some(self.render_id(arg1)),
-            "env" => Some(self.render_env()),
-            "cd" if self.username == "root"
-                && arg2.is_none()
-                && matches!(arg1, None | Some("~")) =>
-            {
-                self.cwd = "/root".to_owned();
-                Some(String::new())
-            }
-            _ => None,
-        }
-    }
-
-    fn render_env(&self) -> String {
-        format!(
-            "USER={u}\nLOGNAME={u}\nHOME={home}\nPWD={cwd}\nSHELL=/bin/bash\n\
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nLANG=C.UTF-8\n",
-            u = self.username,
-            home = self.home_dir(),
-            cwd = self.cwd,
-        )
-    }
-
-    fn render_id(&self, arg: Option<&str>) -> String {
-        match (arg, self.username == "root") {
-            (Some("-u"), true) => "0\n".to_owned(),
-            (Some("-u"), false) => "1000\n".to_owned(),
-            (Some("-un"), _) => format!("{}\n", self.username),
-            (_, true) => "uid=0(root) gid=0(root) groups=0(root)\n".to_owned(),
-            (_, false) => format!(
-                "uid=1000({u}) gid=1000({u}) groups=1000({u}),27(sudo)\n",
-                u = self.username
-            ),
-        }
-    }
-}
-
-fn sanitize_username(raw: &str) -> String {
-    let valid = !raw.is_empty()
-        && raw.len() <= MAX_USERNAME_LEN
-        && !matches!(raw, "." | "..")
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    if valid { raw.to_owned() } else { DEFAULT_USERNAME.to_owned() }
 }

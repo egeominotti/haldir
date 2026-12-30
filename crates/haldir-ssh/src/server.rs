@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use haldir_core::{RouterLimits, RouterState};
+use haldir_core::{Company, RouterLimits, RouterState};
 use russh::server::Config as RusshServerConfig;
 use russh::{MethodKind, MethodSet, SshId};
 use tokio::net::TcpListener;
@@ -16,8 +16,8 @@ use tracing::{debug, warn};
 
 use crate::auth_policy::{MAX_AUTH_TRIES, SshAuthPolicy};
 use crate::config::{
-    SshDeps, SshError, SshServerConfig, build_ssh_preferred, derive_ssh_env_canaries,
-    register_ssh_env_canaries, ssh_env_aws_id,
+    SshDeps, SshError, SshServerConfig, build_ssh_preferred, register_ssh_env_canaries,
+    ssh_env_aws_id,
 };
 use crate::connection::handle_connection;
 use crate::host_key::load_or_generate_host_key;
@@ -60,9 +60,9 @@ impl HaldirSshServer {
         let host_key = load_or_generate_host_key(Path::new(&cfg.policy.ssh.host_key_path))?;
 
         let aws_id = ssh_env_aws_id(&deps.node_secret);
-        let (canary_engine, env_canaries) = if deps.canary_engine.has_canary(aws_id) {
-            let env_canaries = derive_ssh_env_canaries(&deps.canary_engine, &deps.node_secret);
-            (Arc::clone(&deps.canary_engine), env_canaries)
+        // Older versions planted this key for everybody. Who still has it is recognised.
+        let canary_engine = if deps.canary_engine.has_canary(aws_id) {
+            Arc::clone(&deps.canary_engine)
         } else {
             let mut cloned = (*deps.canary_engine).clone();
             let env_canaries = register_ssh_env_canaries(&mut cloned, &deps.node_secret);
@@ -71,7 +71,7 @@ impl HaldirSshServer {
             {
                 warn!(error = %err, "failed to persist newly registered SSH .env canary");
             }
-            (Arc::new(cloned), env_canaries)
+            Arc::new(cloned)
         };
 
         let methods = MethodSet::from(&[MethodKind::Password, MethodKind::PublicKey][..]);
@@ -121,7 +121,7 @@ impl HaldirSshServer {
             ban_table: deps.ban_table,
             canary_engine: Arc::new(ArcSwap::new(canary_engine)),
             node_secret: deps.node_secret,
-            env_canaries,
+            company: Arc::new(Company::of(&deps.node_secret)),
             store: deps.store,
             llm: deps.llm,
             router: Arc::new(Mutex::new(RouterState::new(router_limits))),

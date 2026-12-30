@@ -114,7 +114,8 @@ pub struct SshDeps {
     pub node_secret: [u8; 32],
 }
 
-/// Deterministic decoy tokens seeded into every SSH session's `/srv/app/.env` and `/srv/app/README.md`.
+/// The tokens that every SSH visitor of a node found in `.env` and `README.md` before each address got
+/// its own. They stay registered, for whoever took them then.
 #[derive(Debug, Clone)]
 pub struct SshEnvCanaries {
     pub aws_canary: RegisteredCanary,
@@ -134,7 +135,7 @@ pub fn register_ssh_env_canaries(
     env_canaries
 }
 
-pub(crate) fn derive_ssh_env_canaries(
+fn derive_ssh_env_canaries(
     engine: &CanaryEngine,
     node_secret: &[u8; 32],
 ) -> SshEnvCanaries {

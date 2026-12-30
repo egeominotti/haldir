@@ -6,7 +6,7 @@ use haldir_enforce::save_trip;
 use haldir_storage::TripToSave;
 
 use crate::config::now_unix_ms;
-use crate::persist::{SshState, current_actor_class};
+use crate::persist::{SshState, current_actor_class, keys_given_to};
 
 /// Detects SSH honeypot lateral-movement or credential-harvest commands, emits flat SIEM
 /// telemetry and Prometheus metrics, and records a durable passive `AuditRecord` in SQLite
@@ -65,6 +65,6 @@ pub(crate) async fn audit_lateral_movement(
         shadow_mode: state.policy().shadow_mode,
         reason,
     };
-    let trip = TripToSave { trip, cmds: Vec::new(), audit, offense: None, request: None, given_keys: Vec::new() };
+    let trip = TripToSave { trip, cmds: Vec::new(), audit, offense: None, request: None, given_keys: keys_given_to(state, actor_key) };
     let _ = save_trip(&state.ban_table, store, trip, None).await;
 }

@@ -651,7 +651,8 @@ fn test_vfs_builtin_persistence_and_quotas() {
     else {
         panic!("head -n 2 pipeline should be handled");
     };
-    assert_eq!(head2.stdout, "APP_ENV=production\nAPP_PORT=8080\n");
+    assert_eq!(head2.stdout.lines().count(), 2);
+    assert!(head2.stdout.ends_with("PORT=8080\n") && head5.stdout.starts_with(&head2.stdout), "{head2:?}");
 
     let BuiltinResult::Handled(tail2) =
         vfs.execute_builtin(&mut cwd, "cat /srv/app/.env | tail -n 2")
@@ -662,7 +663,7 @@ fn test_vfs_builtin_persistence_and_quotas() {
     assert!(tail2.stdout.contains("CANARY_ENV_SECRET_XYZ"));
 
     let BuiltinResult::Handled(grep_env) =
-        vfs.execute_builtin(&mut cwd, "cat /srv/app/.env | grep SERVICE_API_SECRET")
+        vfs.execute_builtin(&mut cwd, "cat /srv/app/.env | grep BILLING_SERVICE_TOKEN")
     else {
         panic!("grep pipeline should be handled");
     };
@@ -674,14 +675,14 @@ fn test_vfs_builtin_persistence_and_quotas() {
     else {
         panic!("wc -l pipeline should be handled");
     };
-    assert_eq!(wc_env.stdout, "4\n");
+    assert_eq!(wc_env.stdout, "9\n");
 
     let BuiltinResult::Handled(cat_pipe) =
         vfs.execute_builtin(&mut cwd, "cat /srv/app/.env | cat")
     else {
         panic!("cat | cat pipeline should be handled");
     };
-    assert_eq!(cat_pipe.stdout, head5.stdout);
+    assert_eq!(Some(cat_pipe.stdout.as_str()), vfs.read_file("/srv/app/.env"));
 
     let BuiltinResult::Handled(quoted_pipe) =
         vfs.execute_builtin(&mut cwd, "echo \"a | b\" | grep b")
@@ -702,7 +703,7 @@ fn test_vfs_builtin_persistence_and_quotas() {
     else {
         panic!("standalone head should be handled");
     };
-    assert_eq!(standalone_head.stdout, "APP_ENV=production\n");
+    assert_eq!(standalone_head.stdout, "DEPLOY_ENV=production\n");
 
     // Unknown and complex commands (>4 stages, ||, unknown stage) escalate to LLM.
     assert_eq!(

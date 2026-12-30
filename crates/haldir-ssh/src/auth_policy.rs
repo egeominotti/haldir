@@ -52,6 +52,11 @@ impl SshAuthPolicy {
         }
     }
 
+    /// The names one can log in with. Those of the default passwords belong to the node.
+    pub(crate) fn accounts(&self) -> Vec<String> {
+        self.credentials.iter().map(|(user, _)| user.clone()).collect()
+    }
+
     /// Constant-time exact match across all configured `(user, password)` pairs without early exit.
     pub(crate) fn is_accepted_password(&self, user: &str, password: &str) -> bool {
         if !is_valid_unix_username(user) || !is_valid_password(password) {

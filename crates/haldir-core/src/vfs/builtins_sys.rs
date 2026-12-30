@@ -1,57 +1,32 @@
 use super::parser::{err_output, ok_output};
-use super::{ShellOutput, VirtualFs};
+use super::{ScanBudget, ShellOutput, VirtualFs};
 
-const HOST_NAME: &str = "prod-app-01";
-pub(super) const KERNEL_RELEASE: &str = "6.8.0-49-generic";
-pub(super) const KERNEL_VERSION: &str =
-    "#49-Ubuntu SMP PREEMPT_DYNAMIC Mon Nov  4 02:06:24 UTC 2024";
-
-/// `uname` fields in output order: option letter, long option, value.
-const UNAME_FIELDS: &[(char, &str, &str)] = &[
-    ('s', "kernel-name", "Linux"),
-    ('n', "nodename", HOST_NAME),
-    ('r', "kernel-release", KERNEL_RELEASE),
-    ('v', "kernel-version", KERNEL_VERSION),
-    ('m', "machine", "x86_64"),
-    ('p', "processor", "x86_64"),
-    ('i', "hardware-platform", "x86_64"),
-    ('o', "operating-system", "GNU/Linux"),
+/// `uname` options in output order: letter and long option.
+const UNAME_FIELDS: &[(char, &str)] = &[
+    ('s', "kernel-name"),
+    ('n', "nodename"),
+    ('r', "kernel-release"),
+    ('v', "kernel-version"),
+    ('m', "machine"),
+    ('p', "processor"),
+    ('i', "hardware-platform"),
+    ('o', "operating-system"),
 ];
 
-/// Matches the process in `ps`, `ss` and `netstat`.
-const APP_SERVICE_STATUS: &str = "\u{25cf} app.service - Core Billing Service\n\
-\x20    Loaded: loaded (/etc/systemd/system/app.service; enabled; preset: enabled)\n\
-\x20    Active: active (running) since Thu 2024-12-19 08:12:09 UTC; 1h 34min ago\n\
-\x20  Main PID: 1088 (billing-svc)\n\
-\x20     Tasks: 9 (limit: 9486)\n\
-\x20    Memory: 34.0M (peak: 41.2M)\n\
-\x20       CPU: 4.213s\n\
-\x20    CGroup: /system.slice/app.service\n\
-\x20            \u{2514}\u{2500}1088 /srv/app/billing-svc --port 8080\n";
-
-/// Output of `systemctl status app`, the command that `sudo -l` and the seeded README name, or
-/// `None` for any other command line. The shell uses it where no LLM answers.
-pub fn app_service_status(cmdline: &str) -> Option<&'static str> {
-    let mut words = cmdline.split_whitespace();
-    let is_systemctl = matches!(words.next(), Some("systemctl" | "/usr/bin/systemctl"));
-    let is_status = is_systemctl && words.next() == Some("status") && words.next() == Some("app");
-    (is_status && words.next().is_none()).then_some(APP_SERVICE_STATUS)
-}
-
-/// The command line that `sudo` runs without a password, if `args` is one.
-pub(super) fn passwordless_sudo(args: &[String]) -> Option<&'static str> {
+/// The command that `sudo` shall run as root, without its own options. `None` if it is for another
+/// user, or if there is none.
+fn command_of_sudo(args: &[String]) -> Option<(&str, &[String])> {
     let mut rest = args;
     while let [first, tail @ ..] = rest {
         rest = match (first.as_str(), tail) {
-            ("-n" | "-S" | "-E" | "-H" | "-nS" | "-Sn" | "--non-interactive" | "--stdin", _) => {
-                tail
-            }
+            ("-n" | "-S" | "-E" | "-H" | "-nS" | "-Sn" | "--non-interactive" | "--stdin", _) => tail,
             ("-u" | "--user", [user, after @ ..]) if user == "root" => after,
             ("-uroot" | "--user=root" | "--", _) => tail,
             _ => break,
         };
     }
-    app_service_status(&rest.join(" "))
+    let (command, args) = rest.split_first()?;
+    (!command.starts_with('-')).then_some((command.as_str(), args))
 }
 
 fn usage_error(prog: &str, problem: &str) -> ShellOutput {
@@ -65,8 +40,8 @@ impl VirtualFs {
         let mut selected = String::new();
         for arg in args {
             if let Some(long) = arg.strip_prefix("--") {
-                match UNAME_FIELDS.iter().find(|(_, name, _)| *name == long) {
-                    Some((letter, ..)) => selected.push(*letter),
+                match UNAME_FIELDS.iter().find(|(_, name)| *name == long) {
+                    Some((letter, _)) => selected.push(*letter),
                     None if long == "all" => selected.push('a'),
                     None => return usage_error("uname", &format!("unrecognized option '{arg}'")),
                 }
@@ -76,7 +51,7 @@ impl VirtualFs {
                 return usage_error("uname", &format!("extra operand '{arg}'"));
             };
             for letter in letters.chars() {
-                if letter != 'a' && !UNAME_FIELDS.iter().any(|(known, ..)| *known == letter) {
+                if letter != 'a' && !UNAME_FIELDS.iter().any(|(known, _)| *known == letter) {
                     return usage_error("uname", &format!("invalid option -- '{letter}'"));
                 }
                 selected.push(letter);
@@ -85,31 +60,77 @@ impl VirtualFs {
         if selected.is_empty() {
             selected.push('s');
         }
-        let values: Vec<&str> = UNAME_FIELDS
+        let host = &self.host;
+        let value = |letter: char| match letter {
+            's' => "Linux".to_owned(),
+            'n' => host.name().to_owned(),
+            'r' => host.kernel.release(),
+            'v' => host.kernel.version(),
+            'o' => "GNU/Linux".to_owned(),
+            _ => "x86_64".to_owned(),
+        };
+        let values: Vec<String> = UNAME_FIELDS
             .iter()
-            .filter(|(letter, ..)| selected.contains(*letter) || selected.contains('a'))
-            .map(|(_, _, value)| *value)
+            .filter(|(letter, _)| selected.contains(*letter) || selected.contains('a'))
+            .map(|(letter, _)| value(*letter))
             .collect();
         ok_output(&format!("{}\n", values.join(" ")))
     }
-}
+    pub(super) fn cmd_hostname(&self, args: &[String]) -> ShellOutput {
+        let c = &self.host.company;
+        let (name, address, zone) = (&c.app.name, c.app.address, &c.zone);
+        ok_output(&match args.first().map(String::as_str) {
+            None | Some("-s" | "--short") => format!("{name}\n"),
+            Some("-f" | "--fqdn" | "--long") => format!("{name}.{zone}\n"),
+            Some("-A" | "--all-fqdns") => format!("{name}.{zone} \n"),
+            Some("-d" | "--domain") => format!("{zone}\n"),
+            Some("-i" | "--ip-address") => format!("{address}\n"),
+            Some("-I" | "--all-ip-addresses") => format!("{address} \n"),
+            Some("-a" | "--alias" | "-y" | "--yp" | "--nis") => "\n".to_owned(),
+            Some(option) if option.starts_with('-') => {
+                let letter = option.trim_start_matches('-').chars().next().unwrap_or('-');
+                return ShellOutput {
+                    exit_code: 255,
+                    ..err_output(&format!("hostname: invalid option -- '{letter}'\n"))
+                };
+            }
+            Some(_) => return err_output("hostname: you must be root to change the host name\n"),
+        })
+    }
 
-pub(super) fn cmd_hostname(args: &[String]) -> ShellOutput {
-    ok_output(&match args.first().map(String::as_str) {
-        None | Some("-s" | "--short") => format!("{HOST_NAME}\n"),
-        Some("-f" | "--fqdn" | "--long") => format!("{HOST_NAME}.internal\n"),
-        Some("-A" | "--all-fqdns") => format!("{HOST_NAME}.internal \n"),
-        Some("-d" | "--domain") => "internal\n".to_owned(),
-        Some("-i" | "--ip-address") => "10.240.0.8\n".to_owned(),
-        Some("-I" | "--all-ip-addresses") => "10.240.0.8 \n".to_owned(),
-        Some("-a" | "--alias" | "-y" | "--yp" | "--nis") => "\n".to_owned(),
-        Some(option) if option.starts_with('-') => {
-            let letter = option.trim_start_matches('-').chars().next().unwrap_or('-');
-            return ShellOutput {
-                exit_code: 255,
-                ..err_output(&format!("hostname: invalid option -- '{letter}'\n"))
+    pub(super) fn cmd_sudo(&self, cwd: &str, args: &[String], budget: &mut ScanBudget) -> ShellOutput {
+        let host = &self.host;
+        let (user, name) = (&host.user, host.name());
+        if args.iter().any(|a| matches!(a.as_str(), "-l" | "-ll" | "--list")) {
+            let may = if host.is_root() {
+                "(ALL : ALL) ALL".to_owned()
+            } else {
+                format!("(root) NOPASSWD: /usr/bin/systemctl status {}", host.app.unit)
             };
+            return ok_output(&format!(
+                "Matching Defaults entries for {user} on {name}:\n\
+\x20   env_reset, mail_badpass, secure_path=/usr/local/sbin\\:/usr/local/bin\\:/usr/sbin\\:/usr/bin\\:/sbin\\:/bin\\:/snap/bin, use_pty\n\n\
+User {user} may run the following commands on {name}:\n    {may}\n"
+            ));
         }
-        Some(_) => return err_output("hostname: you must be root to change the host name\n"),
-    })
+        if let Some((command, args)) = command_of_sudo(args) {
+            let program = command.strip_prefix("/usr/bin/").unwrap_or(command);
+            let is_status = program == "systemctl" && args.first().is_some_and(|arg| arg == "status");
+            if is_status && args.get(1).is_some_and(|unit| *unit == host.app.unit) && args.len() == 2 {
+                return self.cmd_systemctl(args).unwrap_or_else(|| ok_output(""));
+            }
+            // Nobody asks root for a password.
+            if host.is_root() && program != "sudo" {
+                return self.dispatch_pure_builtin(cwd, program, args, None, budget).unwrap_or_else(|| {
+                    err_output(&format!("sudo: {command}: command not found\n"))
+                });
+            }
+        }
+        if args.iter().take_while(|arg| arg.starts_with('-')).any(|arg| matches!(arg.as_str(), "-n" | "--non-interactive")) {
+            return err_output("sudo: a password is required\n");
+        }
+        err_output(
+            "sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper\n",
+        )
+    }
 }

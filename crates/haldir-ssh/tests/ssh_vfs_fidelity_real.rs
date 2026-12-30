@@ -5,13 +5,15 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
-use haldir_core::{CanaryEngine, HaldirConfig, KeyRing};
+use haldir_core::{CanaryEngine, Company, HaldirConfig, KeyRing};
 use haldir_enforce::BanTable;
 use haldir_ssh::{HaldirSshServer, SshDeps, SshServerConfig};
 use haldir_storage::SqliteStore;
 use russh::keys::PublicKeyOrCertificate;
 use russh::{ChannelMsg, Disconnect, Preferred, client, kex};
 use tokio::sync::watch;
+
+const NODE_SECRET: [u8; 32] = [0x7A; 32];
 
 struct NoopClient;
 
@@ -45,7 +47,7 @@ async fn run_as(user: &str, commands: &[&str]) -> Vec<(String, String, Option<u3
         )),
         store: Some(store),
         llm: None,
-        node_secret: [0x7Au8; 32],
+        node_secret: NODE_SECRET,
     };
     let server = HaldirSshServer::bind(cfg, deps).expect("bind ssh");
     let addr = server.local_addr();
@@ -54,7 +56,7 @@ async fn run_as(user: &str, commands: &[&str]) -> Vec<(String, String, Option<u3
 
     let client_cfg = Arc::new(client::Config {
         preferred: Preferred {
-            kex: Cow::Borrowed(&[kex::MLKEM768X25519_SHA256]),
+            kex: Cow::Borrowed(&[kex::SNTRUP761X25519_SHA512_OPENSSH]),
             ..Preferred::default()
         },
         ..client::Config::default()
@@ -127,12 +129,9 @@ async fn test_real_ssh_tilde_is_the_home_of_the_session_user() {
         ],
     )
     .await;
-    assert!(
-        deploy[0]
-            .0
-            .contains("Host prod-db-01\n    HostName 10.240.0.12\n"),
-        "{deploy:?}"
-    );
+    let db = Company::of(&NODE_SECRET).db;
+    let entry = format!("Host {}\n    HostName {}\n", db.name, db.address);
+    assert!(deploy[0].0.contains(&entry), "{deploy:?}");
     assert_eq!(deploy[0], deploy[1]);
     assert_eq!(deploy[2].0, "/home/deploy\n");
 
@@ -152,13 +151,12 @@ async fn test_real_ssh_tilde_is_the_home_of_the_session_user() {
 
 #[tokio::test]
 async fn test_real_ssh_service_status_agrees_with_sudo_without_an_llm() {
+    let listed = run_as("deploy", &["sudo -l"]).await;
+    let (_, unit) = listed[0].0.split_once("/usr/bin/systemctl status ").expect("a unit");
+    let unit = unit.split([',', '\n']).next().expect("its name");
     let results = run_as(
         "deploy",
-        &[
-            "sudo systemctl status app",
-            "systemctl status app",
-            "systemctl status nginx",
-        ],
+        &[&format!("sudo systemctl status {unit}"), &format!("systemctl status {unit}"), "systemctl status nginx"],
     )
     .await;
     assert!(
@@ -166,8 +164,9 @@ async fn test_real_ssh_service_status_agrees_with_sudo_without_an_llm() {
         "{results:?}"
     );
     assert_eq!(results[0].2, Some(0));
-    assert_eq!(results[0], results[1]);
-    assert_eq!(results[2].2, Some(127));
+    assert_eq!(results[0].0, results[1].0);
+    let not_found = "Unit nginx.service could not be found.\n".to_owned();
+    assert_eq!(results[2], (String::new(), not_found, Some(4)));
 }
 
 #[tokio::test]

@@ -97,7 +97,7 @@ pub use tarpit::{
 pub use vfs::{
     BuiltinResult, MAX_CHAIN_SEGMENTS, MAX_SHELL_OUTPUT_BYTES, MAX_VFS_FILE_BYTES, MAX_VFS_INODES,
     MAX_VFS_NAME_BYTES, MAX_VFS_OVERLAY_BYTES, MAX_VFS_PATH_BYTES, MAX_VFS_PATH_DEPTH, ScanBudget, ShellOutput, VfsDelta, VfsQuotaError,
-    VirtualFs, app_service_status, detect_lateral_movement_command, validate_overlay_write,
+    ShellHost, VirtualFs, Visit, detect_lateral_movement_command, validate_overlay_write,
 };
 pub use waf::{
     AdaptiveRateGuard, LoginAttemptGuard, LoginPathClass, MAX_FIELD_SCAN_BYTES,

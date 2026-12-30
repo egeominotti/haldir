@@ -175,9 +175,9 @@ fn test_rich_ubuntu_vfs_files_and_passive_sanitizer() {
         .expect("/srv/app/config/database.yml exists");
     assert!(db_yml.contains("host: prod-db-01.internal"));
     assert!(db_yml.contains("password: CANARY_DB_SECRET_999"));
-    assert!(
-        db_yml.contains("redis_url: redis://:SEMANTIC_NONCE_4242@redis-prod-01.internal:6379/0")
-    );
+    assert!(db_yml.contains("redis://redis-prod-01.internal:6379/"));
+    let readme = vfs.read_file("/srv/app/README.md").expect("/srv/app/README.md exists");
+    assert!(readme.contains("SEMANTIC_NONCE_4242"));
 
     // Every seeded file must pass PassiveOnlySanitizer cleanly.
     for path in [
@@ -237,7 +237,7 @@ fn test_os_and_passive_lateral_movement_builtins_and_detector() {
     assert_eq!(sudo_other.exit_code, 1);
     assert!(sudo_other.stderr.contains("a terminal is required"));
 
-    for net_cmd in ["ss -tulpn", "netstat -antp"] {
+    for net_cmd in ["ss -tanp", "netstat -antp"] {
         let out = run(&mut vfs, &mut cwd, net_cmd);
         assert_eq!(out.exit_code, 0);
         assert!(out.stdout.contains("10.240.0.12:5432"));

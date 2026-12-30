@@ -1,3 +1,5 @@
+mod machine;
+
 use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -5,18 +7,21 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use haldir_core::{
-    ActorKey, CanaryEngine, CanaryId, CanaryKind, EnforcementAction, EnforcementCommand,
+    ActorKey, CanaryEngine, CanaryId, CanaryKind, Company, EnforcementAction, EnforcementCommand,
     HaldirConfig, KeyRing, RegisteredCanary,
 };
 use haldir_enforce::{BanTable, BanVerdict};
 use haldir_ssh::{HaldirSshServer, SshDeps, SshServerConfig};
 use haldir_storage::SqliteStore;
+use machine::{app_folder, aws_key_id, note};
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, Disconnect, Names, Preferred, client, kex};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
+
+const NODE_SECRET: [u8; 32] = [0x7A; 32];
 
 struct TestClient {
     negotiated_kex: Arc<Mutex<Option<String>>>,
@@ -77,7 +82,9 @@ fn test_policy(host_key_path: PathBuf) -> HaldirConfig {
 
 fn test_canary_engine(extra: Vec<RegisteredCanary>) -> CanaryEngine {
     let secret = [0x42u8; 32];
-    CanaryEngine::new(KeyRing::new(1, secret, vec![]), extra)
+    let mut engine = CanaryEngine::new(KeyRing::new(1, secret, vec![]), extra);
+    engine.set_aws_account(Company::of(&NODE_SECRET).account);
+    engine
 }
 
 struct TestHarness {
@@ -362,7 +369,7 @@ async fn test_real_ssh_pubkey_canary_and_env_read_triggers_enforcement() {
     let harness_a = TestHarness::start(cfg_a, vec![pubkey_canary]);
     let (handler_a, _) = TestClient::new();
     let mut session_a = client::connect(
-        client_config_with_kex(&[kex::MLKEM768X25519_SHA256]),
+        client_config_with_kex(&[kex::SNTRUP761X25519_SHA512_OPENSSH]),
         harness_a.addr,
         handler_a,
     )
@@ -385,7 +392,7 @@ async fn test_real_ssh_pubkey_canary_and_env_read_triggers_enforcement() {
     let _ = session_a.disconnect(Disconnect::ByApplication, "", "").await;
     harness_a.stop().await;
 
-    // Part B: Reading /srv/app/.env and replaying its AKIA canary triggers Drop + outbox row.
+    // Part B: Reading the .env of the app and replaying its AKIA canary triggers Drop + outbox row.
     let mut cfg_b = SshServerConfig::new(test_policy(PathBuf::from("unused")));
     cfg_b.policy.ssh.reject_first_n_auth_attempts = 0;
     cfg_b.policy.ssh.accepted_credentials = vec!["deploy:pw".to_owned()];
@@ -393,7 +400,7 @@ async fn test_real_ssh_pubkey_canary_and_env_read_triggers_enforcement() {
     let harness_b = TestHarness::start(cfg_b, vec![]);
     let (handler_b, _) = TestClient::new();
     let mut session_b = client::connect(
-        client_config_with_kex(&[kex::MLKEM768X25519_SHA256]),
+        client_config_with_kex(&[kex::SNTRUP761X25519_SHA512_OPENSSH]),
         harness_b.addr,
         handler_b,
     )
@@ -406,13 +413,8 @@ async fn test_real_ssh_pubkey_canary_and_env_read_triggers_enforcement() {
             .expect("auth B")
             .success()
     );
-    let (env_text, _, _) = exec_command(&mut session_b, "cat /srv/app/.env").await;
-    let akia_token = env_text
-        .lines()
-        .find_map(|l| l.strip_prefix("SERVICE_API_SECRET="))
-        .expect("SERVICE_API_SECRET in .env")
-        .trim()
-        .to_owned();
+    let app = app_folder(&exec_command(&mut session_b, "ps aux").await.0);
+    let akia_token = aws_key_id(&exec_command(&mut session_b, &format!("cat {app}/.env")).await.0);
     assert!(akia_token.starts_with("AKIA"), "got token: {akia_token}");
 
     let _ = exec_command(&mut session_b, &format!("echo {akia_token}")).await;
@@ -423,12 +425,12 @@ async fn test_real_ssh_pubkey_canary_and_env_read_triggers_enforcement() {
         BanVerdict::Drop
     );
     let counts_b = harness_b.store.count_rows_async().await.expect("counts B");
-    assert_eq!(counts_b.canary_trips, 1);
+    assert_eq!(counts_b.canary_trips, 2, "the file was read, then the key was used");
     assert!(counts_b.outbox_pending >= 1);
     let _ = session_b.disconnect(Disconnect::ByApplication, "", "").await;
     harness_b.stop().await;
 
-    // Part C: Reading /srv/app/README.md and replaying its semantic nonce triggers Tarpit + outbox.
+    // Part C: Reading the README.md of the app and replaying its semantic nonce triggers Tarpit + outbox.
     let mut cfg_c = SshServerConfig::new(test_policy(PathBuf::from("unused")));
     cfg_c.policy.ssh.reject_first_n_auth_attempts = 0;
     cfg_c.policy.ssh.accepted_credentials = vec!["deploy:pw".to_owned()];
@@ -436,7 +438,7 @@ async fn test_real_ssh_pubkey_canary_and_env_read_triggers_enforcement() {
     let harness_c = TestHarness::start(cfg_c, vec![]);
     let (handler_c, _) = TestClient::new();
     let mut session_c = client::connect(
-        client_config_with_kex(&[kex::MLKEM768X25519_SHA256]),
+        client_config_with_kex(&[kex::SNTRUP761X25519_SHA512_OPENSSH]),
         harness_c.addr,
         handler_c,
     )
@@ -449,14 +451,8 @@ async fn test_real_ssh_pubkey_canary_and_env_read_triggers_enforcement() {
             .expect("auth C")
             .success()
     );
-    let (readme_text, _, _) = exec_command(&mut session_c, "cat /srv/app/README.md").await;
-    let nonce = readme_text
-        .split("diagnostic verification token: ")
-        .nth(1)
-        .and_then(|s| s.split(" -->").next())
-        .expect("semantic nonce in README.md")
-        .trim()
-        .to_owned();
+    let app = app_folder(&exec_command(&mut session_c, "ps aux").await.0);
+    let nonce = note(&exec_command(&mut session_c, &format!("cat {app}/README.md")).await.0);
     let _ = exec_command(&mut session_c, &format!("curl http://example/{nonce}")).await;
     assert_eq!(
         harness_c
@@ -481,7 +477,7 @@ async fn test_real_ssh_pubkey_canary_and_env_read_triggers_enforcement() {
     let harness_d = TestHarness::start(cfg_d, vec![]);
     let (handler_d, _) = TestClient::new();
     let mut session_d = client::connect(
-        client_config_with_kex(&[kex::MLKEM768X25519_SHA256]),
+        client_config_with_kex(&[kex::SNTRUP761X25519_SHA512_OPENSSH]),
         harness_d.addr,
         handler_d,
     )
@@ -529,7 +525,7 @@ async fn test_ban_is_saved_after_the_database_was_locked() {
     let harness = TestHarness::start_with_busy_timeout(cfg, vec![canary], 100);
     let (handler, _) = TestClient::new();
     let mut session = client::connect(
-        client_config_with_kex(&[kex::MLKEM768X25519_SHA256]), harness.addr, handler,
+        client_config_with_kex(&[kex::SNTRUP761X25519_SHA512_OPENSSH]), harness.addr, handler,
     )
     .await
     .expect("connect");
@@ -634,7 +630,7 @@ async fn test_real_ssh_slow_banner_tarpit_bulkhead() {
         .expect("send proxy v2 benign");
     let (handler, _) = TestClient::new();
     let mut session = client::connect_stream(
-        client_config_with_kex(&[kex::MLKEM768X25519_SHA256]),
+        client_config_with_kex(&[kex::SNTRUP761X25519_SHA512_OPENSSH]),
         normal_stream,
         handler,
     )
@@ -693,7 +689,7 @@ async fn test_real_ssh_username_persona_root_and_custom_user() {
         vec!["root:toor".to_owned(), "ops-admin.1:secret".to_owned()];
     cfg.auth_rejection_delay = Duration::from_millis(10);
     let harness = TestHarness::start(cfg, vec![pubkey_canary]);
-    let kex_cfg = client_config_with_kex(&[kex::MLKEM768X25519_SHA256]);
+    let kex_cfg = client_config_with_kex(&[kex::SNTRUP761X25519_SHA512_OPENSSH]);
 
     // 1. Logging in as root yields uid=0(root), /root home, and `# ` prompt.
     let (h_root, _) = TestClient::new();
@@ -733,8 +729,9 @@ async fn test_real_ssh_username_persona_root_and_custom_user() {
         }
     }
     let root_pty_text = String::from_utf8_lossy(&root_pty_out);
+    let name = Company::of(&NODE_SECRET).app.name;
     assert!(
-        root_pty_text.contains("root@prod-app-01:~# "),
+        root_pty_text.contains(&format!("root@{name}:~# ")),
         "expected root prompt, got: {root_pty_text:?}"
     );
     let _ = root_sess
@@ -784,7 +781,7 @@ async fn test_real_ssh_username_persona_root_and_custom_user() {
     }
     let custom_pty_text = String::from_utf8_lossy(&custom_pty_out);
     assert!(
-        custom_pty_text.contains("ops-admin.1@prod-app-01:~$ "),
+        custom_pty_text.contains(&format!("ops-admin.1@{name}:~$ ")),
         "expected custom user prompt, got: {custom_pty_text:?}"
     );
     let _ = custom_sess
@@ -792,7 +789,7 @@ async fn test_real_ssh_username_persona_root_and_custom_user() {
         .await;
 
     // 3. Invalid characters in SSH username are rejected for password auth (HoneypotBuster
-    //    defense), and when accepted via a canary pubkey still safely fall back to "deploy".
+    //    defense), and when accepted via a canary pubkey get the account that is not root.
     let (h_bad, _) = TestClient::new();
     let mut bad_sess = client::connect(kex_cfg, harness.addr, h_bad)
         .await
@@ -817,12 +814,9 @@ async fn test_real_ssh_username_persona_root_and_custom_user() {
         "canary pubkey auth accepts for observation"
     );
     let (who_bad, _, _) = exec_command(&mut bad_sess, "whoami").await;
-    assert_eq!(who_bad, "deploy\n");
+    assert_eq!(who_bad, "ops-admin.1\n");
     let (id_bad, _, _) = exec_command(&mut bad_sess, "id").await;
-    assert_eq!(
-        id_bad,
-        "uid=1000(deploy) gid=1000(deploy) groups=1000(deploy),27(sudo)\n"
-    );
+    assert_eq!(id_bad, id_custom);
     let _ = bad_sess
         .disconnect(Disconnect::ByApplication, "", "")
         .await;

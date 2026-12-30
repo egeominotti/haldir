@@ -15,6 +15,7 @@ mod lateral;
 mod persist;
 mod proxy_io;
 mod server;
+mod session_disk;
 mod session_limits;
 mod shell;
 mod shell_parse;
