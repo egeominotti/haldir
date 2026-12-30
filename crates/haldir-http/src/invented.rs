@@ -94,24 +94,34 @@ impl Default for Sites {
 
 impl Sites {
     /// A visitor can ask for any name, so there is a fixed number of places.
-    const PLACES: u64 = 256;
+    const PLACES: usize = 256;
     /// Every ten seconds is enough: they change when the operator changes something.
     const PAUSE_MS: u64 = 10_000;
     /// A site that has visitors keeps its place.
     const FORGET_MS: u64 = 60_000;
 
+    /// Each site may have one of four places, so that two of them seldom contend for the same.
+    fn places(&self, site: Site) -> impl Iterator<Item = &ArcSwapOption<Seen>> {
+        site.0.to_le_bytes().into_iter().take(4).filter_map(|at| self.0.get(usize::from(at)))
+    }
+
     /// `answer` as it goes out. One of the app teaches, one of Haldir is dressed.
     pub(crate) fn pass(&self, site: Site, answer: Response, now_ms: u64) -> Response {
-        let Some(place) = usize::try_from(site.0 % Self::PLACES).ok().and_then(|at| self.0.get(at)) else { return answer };
-        let seen = place.load();
-        let own = seen.as_deref().filter(|seen| seen.site == site);
+        let own = self.places(site).map(|place| (place, place.load())).find(|(_, seen)| seen.as_deref().is_some_and(|seen| seen.site == site));
         if answer.extensions().get::<OfTheApp>().is_none() {
-            return match own { Some(own) => dress(answer, &own.headers), None => answer };
+            return match own.as_ref().and_then(|(_, seen)| seen.as_deref()) { Some(own) => dress(answer, &own.headers), None => answer };
         }
-        let before = seen.as_deref().map(|seen| seen.looked_at_ms.load(Ordering::Relaxed));
-        let is_due = before.is_none_or(|before| now_ms.saturating_sub(before) >= if own.is_some() { Self::PAUSE_MS } else { Self::FORGET_MS });
-        let is_first = |before| seen.as_deref().is_none_or(|seen| seen.looked_at_ms.compare_exchange(before, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok());
-        if is_due && is_first(before.unwrap_or_default()) {
+        let pause = if own.is_some() { Self::PAUSE_MS } else { Self::FORGET_MS };
+        let is_due = |seen: Option<&Seen>| seen.is_none_or(|seen| {
+            let before = seen.looked_at_ms.load(Ordering::Relaxed);
+            // Of many answers at once, one teaches.
+            now_ms.saturating_sub(before) >= pause && seen.looked_at_ms.compare_exchange(before, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        });
+        let due = match own {
+            Some((place, seen)) => is_due(seen.as_deref()).then_some(place),
+            None => self.places(site).find(|place| is_due(place.load().as_deref())),
+        };
+        if let Some(place) = due {
             let mut headers = HeaderMap::new();
             for name in OF_THE_SITE { for value in answer.headers().get_all(&name) { headers.append(name.clone(), value.clone()); } }
             place.store(Some(Arc::new(Seen { site, looked_at_ms: AtomicU64::new(now_ms), headers })));
@@ -130,6 +140,16 @@ mod tests {
         let mut answer = [("server", server)].into_response();
         answer.extensions_mut().insert(OfTheApp);
         answer
+    }
+
+    /// Whoever delivers pages for forty customers has all of them behind one node.
+    #[test]
+    fn many_sites_have_a_place_each() {
+        let sites = Sites::default();
+        let names: Vec<String> = (0..40_u32).map(|n| format!("{}.example", blake3::hash(&n.to_le_bytes()).to_hex().get(..9).unwrap_or_default())).collect();
+        for name in &names { sites.pass(Site::named(name.as_bytes()), of_the_app(name), 1_000); }
+        let forgotten: Vec<&String> = names.iter().filter(|name| sites.pass(Site::named(name.as_bytes()), "refused".into_response(), 2_000).headers().get("server").is_none_or(|server| server != name.as_str())).collect();
+        assert!(forgotten.is_empty(), "{forgotten:?}");
     }
 
     #[test]

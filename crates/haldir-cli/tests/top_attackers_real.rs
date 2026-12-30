@@ -135,6 +135,25 @@ async fn a_key_used_by_a_banned_address_joins_too_and_ones_own_key_joins_nobody(
     assert_eq!(rows[0].what, "secret file, then fake access token");
 }
 
+/// Only somebody else who uses the key says something, and the first time they do. A proxy that names no visitor stands for many,
+/// and an event that a decoy was read or taken names a key without its use.
+#[tokio::test]
+async fn a_story_names_each_key_that_changed_hands_once() {
+    let db = db();
+    let used = |ago, by, reason: &str| trip(NOW - ago * MINUTE, by, reason).canary(3, CanaryKind::BearerToken);
+    trip(NOW - 9 * MINUTE, "198.51.100.11", "exploit_trap:secret_file_probe").giving(&[3]).save(&db.store).await;
+    used(8, "198.51.100.11", "planted_key_used_while_banned").save(&db.store).await;
+    for ago in [7, 5, 3] { used(ago, "203.0.113.22", "planted_key_used_while_banned").save(&db.store).await; }
+    used(6, "192.0.2.50", "sealed_archive_taken").save(&db.store).await;
+    used(4, "10.0.0.1", "unnamed_client_of_proxy_hard_canary_tripped").decided("audit_only").save(&db.store).await;
+    let rows = attackers(&db).await;
+    let row = rows.iter().find(|row| row.who == who("203.0.113.22")).expect("who used it");
+    assert_eq!(row.others, [who("198.51.100.11")], "{rows:?}");
+    let told = story(&db, Subject::Attacker(row.who.clone(), row.others.clone())).await;
+    let passed: Vec<_> = told.passed.iter().map(|key| (key.taken_by, key.used_by, key.used_ms)).collect();
+    assert_eq!(passed, [(ip("198.51.100.11"), ip("203.0.113.22"), NOW - 7 * MINUTE)]);
+}
+
 #[tokio::test]
 async fn a_taker_who_is_saved_after_the_use_is_found_with_the_next_read() {
     let db = db();

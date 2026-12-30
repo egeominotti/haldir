@@ -116,6 +116,9 @@ fn the_internal_api_leads_from_the_token_to_the_archive() {
             let wrong = ask(&path, Token::Unknown).expect("locked");
             assert!(wrong.challenge.is_some_and(|challenge| challenge.ends_with("error=\"invalid_token\"")) && wrong.body != locked.body);
         }
+        // An app of the operator may have an address that begins the same.
+        let noun = list.strip_prefix(&root).and_then(|rest| rest.strip_prefix('/')).expect("below the root");
+        for other in [format!("{root}{noun}"), format!("{root}x"), format!("{root}/{noun}x"), format!("{list}/{name}/x")] { assert!(ask(&other, Token::Planted).is_none(), "{other}"); }
         // The name that the refusal gives is the one in the files.
         let env = haldir_core::render_exploit_decoy(haldir_core::ExploitTrapKind::SecretFileProbe, "/.env", &story);
         let named = env.body.as_str().lines().find(|line| line.ends_with(&node.keys.bearer)).and_then(|line| line.split('=').next()).expect("token").to_owned();
