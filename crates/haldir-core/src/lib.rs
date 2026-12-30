@@ -26,7 +26,7 @@ pub use actor::{
 };
 pub use canary::{
     CanaryEngine, CanaryId, CanaryKind, CanaryMatch, DEFAULT_AWS_SCOPE, DEFAULT_HTTP_API_KEY_SCOPE,
-    DEFAULT_HTTP_BEARER_SCOPE, DEFAULT_HTTP_ROUTE_SCOPE, DEFAULT_HTTP_SEMANTIC_SCOPE, KeyRing,
+    DEFAULT_HTTP_BEARER_SCOPE, DEFAULT_HTTP_ROUTE_SCOPE, DEFAULT_HTTP_SEMANTIC_SCOPE, KeyRing, KeySet,
     POLYMORPHIC_BAIT_BUCKET_SECS, ReaderKeys, RegisteredCanary, STEALTH_BAIT_FOLDERS,
     aws_canary_id,
     derive_polymorphic_canary_id, derive_ssh_default_credentials, derive_stealth_bait_prefix,

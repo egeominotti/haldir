@@ -11,7 +11,10 @@ impl Parser<'_> {
     /// A column or a function, with the names of schema and table in front, which say nothing new here.
     pub(super) fn named(&mut self) -> Result<Expr, Fault> {
         let at = self.peek().map_or(0, |word| word.at);
-        let mut name = self.name()?;
+        // `left('abc', 2)`: with a bracket behind them these two begin no join.
+        let is_function = self.peek().is_some_and(|word| word.is("LEFT") || word.is("RIGHT")) && self.words.get(self.at + 1).is_some_and(|word| word.is("("));
+        let mut name = if is_function { self.peek().map(|word| word.text.clone()).unwrap_or_default() } else { self.name()? };
+        self.at += usize::from(is_function);
         while self.eat(".") {
             if self.eat("*") { return Ok(Expr::Star); }
             name = self.name()?;

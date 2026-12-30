@@ -19,7 +19,7 @@ const COMMANDS: &[(&str, usize, usize)] = &[
     ("GETSET", 3, 3), ("HELLO", 1, 99), ("HEXISTS", 3, 3), ("HGET", 3, 3), ("HGETALL", 2, 2), ("HKEYS", 2, 2), ("HLEN", 2, 2),
     ("HMGET", 3, 99), ("HVALS", 2, 2), ("INCR", 2, 2), ("INFO", 1, 99), ("KEYS", 2, 2), ("LASTSAVE", 1, 1), ("LATENCY", 2, 99), ("LLEN", 2, 2),
     ("LRANGE", 4, 4), ("MEMORY", 2, 99), ("MGET", 2, 99), ("MODULE", 2, 99), ("MONITOR", 1, 1), ("MULTI", 1, 1), ("OBJECT", 2, 99),
-    ("PERSIST", 2, 2), ("PING", 1, 2), ("PSUBSCRIBE", 2, 99), ("PTTL", 2, 2), ("PUBLISH", 3, 3), ("QUIT", 1, 99), ("RANDOMKEY", 1, 1),
+    ("PERSIST", 2, 2), ("PEXPIRE", 3, 99), ("PING", 1, 2), ("PSETEX", 4, 4), ("PSUBSCRIBE", 2, 99), ("PTTL", 2, 2), ("PUBLISH", 3, 3), ("QUIT", 1, 99), ("RANDOMKEY", 1, 1),
     ("READONLY", 1, 1), ("REPLICAOF", 3, 3), ("RESTORE", 4, 99), ("ROLE", 1, 1), ("SAVE", 1, 1), ("SCAN", 2, 99), ("SCARD", 2, 2),
     ("SCRIPT", 2, 99), ("SELECT", 2, 2), ("SET", 3, 99), ("SETEX", 4, 4), ("SETNX", 3, 3), ("SLAVEOF", 3, 3), ("SLOWLOG", 2, 99),
     ("SMEMBERS", 2, 2), ("STRLEN", 2, 2), ("SUBSCRIBE", 2, 99), ("TIME", 1, 1), ("TTL", 2, 2), ("TYPE", 2, 2), ("UNLINK", 2, 99),
@@ -32,10 +32,14 @@ const COMMANDS: &[(&str, usize, usize)] = &[
 pub(crate) struct Asked<'a> {
     pub(crate) state: &'a DecoyState,
     pub(crate) entries: Vec<Entry>,
-    pub(crate) now: u64,
+    pub(crate) now_ms: u64,
 }
 
 impl Asked<'_> {
+    pub(crate) fn now(&self) -> u64 {
+        self.now_ms / 1_000
+    }
+
     pub(crate) fn is_old(&self) -> bool {
         version(&self.state.company).is_old
     }
@@ -62,27 +66,60 @@ fn unknown_command(asked: &Asked<'_>, args: &[String]) -> Reply {
     Reply::err(format!("unknown command {open}{:.128}{close}, with args beginning with: {shown}", args[0]))
 }
 
+/// What a client may keep waiting between `MULTI` and `EXEC`, with room for the answers.
+const MAX_QUEUED_BYTES: usize = 256 * 1024;
+/// The longest answers are those about the server. Together they must not be longer than one message may be.
+const LONG_ANSWER: usize = 8 * 1024;
+
+/// Commands between `MULTI` and `EXEC`.
+#[derive(Default)]
+pub(crate) struct Queue {
+    commands: Vec<Vec<String>>,
+    bytes: usize,
+    /// One of them was refused, so nothing will run.
+    failed: bool,
+}
+
+impl Queue {
+    fn push(&mut self, name: &str, args: &[String]) -> Reply {
+        let answer = if matches!(name, "CONFIG" | "INFO" | "KEYS" | "SCAN" | "MGET" | "HGETALL" | "HMGET") { LONG_ANSWER } else { 256 };
+        let more = answer + args.iter().map(|arg| arg.len() + size_of::<String>()).sum::<usize>();
+        if self.bytes + more > MAX_QUEUED_BYTES {
+            self.failed = true;
+            return Reply::Error("OOM command not allowed when used memory > 'maxmemory'.".to_owned());
+        }
+        self.bytes += more;
+        self.commands.push(args.to_vec());
+        Reply::simple("QUEUED")
+    }
+}
+
 /// The answer, and whether the connection ends after it.
 pub(crate) fn answer(asked: &Asked<'_>, session: &mut Session, args: &[String]) -> (Reply, bool) {
     let name = args[0].to_ascii_uppercase();
     let is_known = |known: &str| known == name && !(known == "RESET" && asked.is_old());
-    let Some((_, fewest, most)) = COMMANDS.iter().find(|(known, ..)| is_known(known)) else {
-        return (unknown_command(asked, args), false);
+    let refused = match COMMANDS.iter().find(|(known, ..)| is_known(known)) {
+        None => Some(unknown_command(asked, args)),
+        Some((_, fewest, most)) if args.len() < *fewest || args.len() > *most => Some(wrong_number(&name)),
+        Some(_) => None,
     };
-    if args.len() < *fewest || args.len() > *most { return (wrong_number(&name), false); }
+    if let Some(refused) = refused {
+        if let Some(queue) = &mut session.queue { queue.failed = true; }
+        return (refused, false);
+    }
     if let Some(queue) = &mut session.queue && !matches!(name.as_str(), "EXEC" | "DISCARD" | "MULTI" | "QUIT") {
-        queue.push(args.to_vec());
-        return (Reply::simple("QUEUED"), false);
+        return (queue.push(&name, args), false);
     }
     let reply = match name.as_str() {
         "QUIT" => return (Reply::ok(), true),
         "MULTI" if session.queue.is_some() => Reply::err("MULTI calls can not be nested"),
         "MULTI" => {
-            session.queue = Some(Vec::new());
+            session.queue = Some(Queue::default());
             Reply::ok()
         }
         "EXEC" => match session.queue.take() {
-            Some(queue) => Reply::Array(queue.iter().map(|args| answer(asked, session, args).0).collect()),
+            Some(queue) if queue.failed => Reply::Error("EXECABORT Transaction discarded because of previous errors.".to_owned()),
+            Some(queue) => Reply::Array(queue.commands.iter().map(|args| answer(asked, session, args).0).collect()),
             None => Reply::err("EXEC without MULTI"),
         },
         "DISCARD" => if session.queue.take().is_some() { Reply::ok() } else { Reply::err("DISCARD without MULTI") },
@@ -121,5 +158,5 @@ pub(crate) fn eval(asked: &Asked<'_>, script: &str) -> Reply {
 }
 
 pub(crate) fn saved_at(asked: &Asked<'_>) -> Reply {
-    Reply::Int(last_save(&asked.state.company, asked.now) as i64)
+    Reply::Int(last_save(&asked.state.company, asked.now()) as i64)
 }

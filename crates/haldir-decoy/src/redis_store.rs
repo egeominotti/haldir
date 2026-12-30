@@ -1,7 +1,8 @@
 //! What the fake cache holds for one visitor, and the commands that read and change it.
 
 use crate::redis_data::{Entry, Stored};
-use crate::redis_reply::{Asked, NO_INTEGER, unknown_subcommand};
+use crate::redis_expiry::{end_of, expire};
+use crate::redis_reply::{Asked, NO_INTEGER, Queue, unknown_subcommand, wrong_number};
 use crate::redis_wire::Reply;
 use crate::words::fits;
 
@@ -21,12 +22,12 @@ pub(crate) struct Session {
     pub(crate) db: u8,
     /// Settings that this visitor changed.
     pub(crate) changed: Vec<(String, String)>,
-    own: Vec<Entry>,
-    /// Names of the entries that this visitor deleted.
+    /// What this visitor wrote, and when it runs out.
+    own: Vec<(Entry, Option<u64>)>,
+    /// Names of the entries of the company that this visitor deleted.
     gone: Vec<String>,
     all_gone: bool,
-    /// Commands between `MULTI` and `EXEC`.
-    pub(crate) queue: Option<Vec<Vec<String>>>,
+    pub(crate) queue: Option<Queue>,
 }
 
 impl Session {
@@ -37,22 +38,28 @@ impl Session {
     /// What this visitor finds now, with what they wrote and without what they deleted.
     pub(crate) fn entries(&self, asked: &Asked<'_>) -> Vec<Entry> {
         if self.db != 0 { return Vec::new(); }
-        let own = |name: &str| self.own.iter().any(|entry| entry.name == name);
-        let kept = asked.entries.iter().filter(|entry| !self.all_gone && !self.gone.contains(&entry.name) && !own(&entry.name));
-        kept.chain(&self.own).cloned().collect()
+        let own = |name: &str| self.own.iter().any(|(entry, _)| entry.name == name);
+        let kept = asked.entries.iter().filter(|entry| !self.all_gone && !self.gone.contains(&entry.name) && !own(&entry.name)).cloned();
+        let own = self.own.iter().filter(|(_, end)| end.is_none_or(|end| end > asked.now_ms));
+        kept.chain(own.map(|(entry, end)| Entry { ttl: end.map(|end| end - asked.now_ms), ..entry.clone() })).collect()
     }
 
-    fn remove(&mut self, name: &str) {
-        self.own.retain(|entry| entry.name != name);
-        if self.gone.len() < 4 * MAX_OWN { self.gone.push(name.to_owned()); }
+    fn remove(&mut self, asked: &Asked<'_>, name: &str) {
+        self.own.retain(|(entry, _)| entry.name != name);
+        if asked.entries.iter().any(|entry| entry.name == name) && !self.gone.iter().any(|gone| gone == name) { self.gone.push(name.to_owned()); }
     }
 
     /// Longer values, and more than some, are lost at once, as if the memory of the cache were full.
-    fn write(&mut self, name: &str, value: &str, ttl: Option<u64>) {
-        self.own.retain(|entry| entry.name != name);
-        if name.len() + value.len() > MAX_VALUE { return self.remove(name); }
+    /// `end` is `Some(None)` for a value that has run out already.
+    pub(crate) fn write(&mut self, asked: &Asked<'_>, name: &str, value: Stored, end: Option<Option<u64>>) {
+        self.remove(asked, name);
+        let size = name.len() + match &value {
+            Stored::Text(text) => text.len(),
+            Stored::Hash(fields) => fields.iter().map(|(name, value)| name.len() + value.len()).sum(),
+        };
+        if size > MAX_VALUE || end == Some(None) { return; }
         if self.own.len() == MAX_OWN { self.own.remove(0); }
-        self.own.push(Entry { name: name.to_owned(), value: Stored::Text(value.to_owned()), ttl });
+        self.own.push((Entry { name: name.to_owned(), value, ttl: None }, end.flatten()));
     }
 
     pub(crate) fn flush(&mut self) {
@@ -102,6 +109,8 @@ pub(crate) fn data(asked: &Asked<'_>, session: &mut Session, name: &str, args: &
             None if name.ends_with("LEN") || name.ends_with("CARD") => Reply::Int(0),
             None => Reply::Array(Vec::new()),
         },
+        // Each field needs a value.
+        "HSET" | "HMSET" if args.len() % 2 == 1 => wrong_number(name),
         "HSET" | "HMSET" | "HDEL" if matches!(text, Ok(Some(_))) => Reply::Error(WRONG_TYPE.to_owned()),
         "HMSET" => Reply::ok(),
         "HSET" => Reply::Int(args.len() as i64 / 2 - 1),
@@ -113,7 +122,7 @@ pub(crate) fn data(asked: &Asked<'_>, session: &mut Session, name: &str, args: &
         "KEYS" => Reply::list(entries.iter().filter(|entry| fits(key, &entry.name)).map(|entry| entry.name.clone())),
         "SCAN" => scan(&entries, args),
         "DBSIZE" => Reply::Int(entries.len() as i64),
-        "RANDOMKEY" => entries.get(asked.now as usize % entries.len().max(1)).map_or(Reply::Nil, |entry| Reply::bulk(&entry.name)),
+        "RANDOMKEY" => entries.get(asked.now_ms as usize % entries.len().max(1)).map_or(Reply::Nil, |entry| Reply::bulk(&entry.name)),
         "EXISTS" => Reply::Int(args[1..].iter().filter(|key| entries.iter().any(|entry| entry.name == **key)).count() as i64),
         "TYPE" => Reply::simple(match found.map(|entry| &entry.value) {
             Some(Stored::Text(_)) => "string",
@@ -121,7 +130,7 @@ pub(crate) fn data(asked: &Asked<'_>, session: &mut Session, name: &str, args: &
             None => "none",
         }),
         "TTL" | "PTTL" => Reply::Int(match found {
-            Some(Entry { ttl: Some(left), .. }) => *left as i64 * if name == "TTL" { 1 } else { 1_000 },
+            Some(Entry { ttl: Some(left), .. }) => (if name == "TTL" { (left + 500) / 1_000 } else { *left }) as i64,
             Some(_) => -1,
             None => -2,
         }),
@@ -131,60 +140,65 @@ pub(crate) fn data(asked: &Asked<'_>, session: &mut Session, name: &str, args: &
             let mut deleted = 0;
             for key in &args[1..] {
                 if session.entries(asked).iter().any(|entry| entry.name == *key) {
-                    session.remove(key);
+                    session.remove(asked, key);
                     deleted += 1;
                 }
             }
             Reply::Int(deleted)
         }
-        "EXPIRE" | "PERSIST" => match (found, args.get(2).map(|secs| secs.parse::<i64>())) {
-            (_, Some(Err(_))) => Reply::err(NO_INTEGER),
-            (None, _) => Reply::Int(0),
-            (Some(entry), None) if entry.ttl.is_none() => Reply::Int(0),
-            (Some(entry), secs) => {
-                if let Stored::Text(text) = &entry.value {
-                    session.write(key, text, secs.and_then(Result::ok).and_then(|secs| u64::try_from(secs).ok()));
-                }
+        "EXPIRE" | "PEXPIRE" => expire(asked, session, name, args, found),
+        "PERSIST" => match found {
+            Some(entry) if entry.ttl.is_some() => {
+                session.write(asked, key, entry.value.clone(), None);
                 Reply::Int(1)
             }
+            _ => Reply::Int(0),
         },
-        _ => write(session, name, args, found, text),
+        _ => write(asked, session, name, args, found, text),
     }
 }
 
-fn write(session: &mut Session, name: &str, args: &[String], found: Option<&Entry>, old: Result<Option<&str>, Reply>) -> Reply {
+/// `SET` with its options, of which version 7.0 knows more.
+fn set(asked: &Asked<'_>, session: &mut Session, args: &[String], found: Option<&Entry>, old: Result<Option<&str>, Reply>) -> Result<Reply, Reply> {
+    let syntax = || Reply::err("syntax error");
+    let mut options = args.iter().skip(3);
+    let (mut time, mut keeps, mut only, mut gets) = (None, false, None, false);
+    while let Some(option) = options.next() {
+        let option = option.to_ascii_uppercase();
+        match option.as_str() {
+            "NX" | "XX" if only.as_ref().is_none_or(|known| *known == option) => only = Some(option),
+            "KEEPTTL" if time.is_none() => keeps = true,
+            "GET" if !asked.is_old() => gets = true,
+            "EX" | "PX" | "EXAT" | "PXAT" if time.is_none() && !keeps && !(asked.is_old() && option.ends_with("AT")) => {
+                time = Some((option, options.next().ok_or_else(syntax)?));
+            }
+            _ => return Err(syntax()),
+        }
+    }
+    let end = match time {
+        Some((unit, time)) => Some(end_of(asked, "set", &unit, time)?),
+        None => found.filter(|_| keeps).and_then(|entry| entry.ttl).map(|left| Some(asked.now_ms + left)),
+    };
+    let before = if gets { Some(old?.map_or(Reply::Nil, Reply::bulk)) } else { None };
+    if only.is_some_and(|only| (only == "NX") == found.is_some()) { return Ok(before.unwrap_or(Reply::Nil)); }
+    session.write(asked, &args[1], Stored::Text(args[2].clone()), end);
+    Ok(before.unwrap_or_else(Reply::ok))
+}
+
+fn write(asked: &Asked<'_>, session: &mut Session, name: &str, args: &[String], found: Option<&Entry>, old: Result<Option<&str>, Reply>) -> Reply {
     let key = &args[1];
     match name {
-        "SET" => {
-            let mut options = args[3..].iter().map(|option| option.to_ascii_uppercase());
-            let (mut ttl, mut skip) = (None, false);
-            while let Some(option) = options.next() {
-                match option.as_str() {
-                    "NX" => skip |= found.is_some(),
-                    "XX" => skip |= found.is_none(),
-                    "KEEPTTL" => ttl = found.and_then(|entry| entry.ttl),
-                    "EX" | "PX" => match options.next().map(|time| time.parse::<u64>()) {
-                        Some(Ok(time)) => ttl = Some(if option == "EX" { time } else { time.div_ceil(1_000) }),
-                        Some(Err(_)) => return Reply::err(NO_INTEGER),
-                        None => return Reply::err("syntax error"),
-                    },
-                    _ => return Reply::err("syntax error"),
-                }
-            }
-            if skip { return Reply::Nil; }
-            session.write(key, &args[2], ttl);
-            Reply::ok()
-        }
-        "SETEX" => match args[2].parse::<i64>() {
-            Err(_) => Reply::err(NO_INTEGER),
-            Ok(secs) => {
-                session.write(key, &args[3], u64::try_from(secs).ok());
+        "SET" => set(asked, session, args, found, old).unwrap_or_else(|refused| refused),
+        "SETEX" | "PSETEX" => match end_of(asked, name, if name == "SETEX" { "EX" } else { "PX" }, &args[2]) {
+            Err(refused) => refused,
+            Ok(end) => {
+                session.write(asked, key, Stored::Text(args[3].clone()), Some(end));
                 Reply::ok()
             }
         },
         "SETNX" if found.is_some() => Reply::Int(0),
         "SETNX" => {
-            session.write(key, &args[2], None);
+            session.write(asked, key, Stored::Text(args[2].clone()), None);
             Reply::Int(1)
         }
         _ => {
@@ -205,7 +219,9 @@ fn write(session: &mut Session, name: &str, args: &[String], found: Option<&Entr
                     None => return Reply::err(NO_INTEGER),
                 },
             };
-            session.write(key, &new, found.and_then(|entry| entry.ttl));
+            // `GETSET` forgets the time, the others keep it.
+            let left = found.filter(|_| name != "GETSET").and_then(|entry| entry.ttl);
+            session.write(asked, key, Stored::Text(new), left.map(|left| Some(asked.now_ms + left)));
             reply
         }
     }

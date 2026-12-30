@@ -3,7 +3,7 @@
 use haldir_core::{Company, Moment, ReaderKeys};
 use serde_json::Value;
 
-use crate::elastic_facts::{VERSIONS, Version};
+use crate::elastic_facts::{Version, version};
 use crate::redis_data::{aws_names, database_url};
 use crate::strangers::stranger;
 use crate::words::{BASE64_URL, random, random_id};
@@ -71,7 +71,7 @@ impl<'a> Cluster<'a> {
             };
             (node, format!("{a}.{b}.{c}.{}", 180 + number))
         }).collect();
-        let version = &VERSIONS[company.number("elastic version", 0, VERSIONS.len() as u64) as usize % VERSIONS.len()];
+        let version = version(company);
         let mut cluster = Self { company, version, name: cluster, nodes, indices: Vec::new(), now, keys };
         cluster.indices = cluster.all_indices();
         cluster.indices.sort_by(|a, b| a.name.cmp(&b.name));

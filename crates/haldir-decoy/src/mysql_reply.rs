@@ -6,11 +6,14 @@ use std::time::Duration;
 use haldir_core::ReaderKeys;
 
 use crate::mysql_catalog::Maria;
+use crate::mysql_errors::{Error, classify, error, syntax};
 use crate::mysql_show::{describe, show};
+use crate::mysql_status::Counters;
 use crate::mysql_wire::{Packets, STATUS_IN_TRANSACTION, STATUS_MORE};
 use crate::persist::{DecoyState, now_unix_ms};
+use crate::sql_budget::Budget;
 use crate::sql_data::Data;
-use crate::sql_parse::{Clause, Fault, Parser};
+use crate::sql_parse::{Fault, Parser};
 use crate::sql_run::{Output, Shown, World, run};
 use crate::sql_table::{Kind, text};
 use crate::sql_words::{Sort, Word, words};
@@ -28,33 +31,24 @@ pub(crate) struct Session {
     pub(crate) connection: u32,
     pub(crate) database: Option<String>,
     pub(crate) in_transaction: bool,
+    /// How many it has sent.
+    pub(crate) commands: u64,
     /// The last error, for `SHOW WARNINGS`.
     pub(crate) failed: Option<(u16, String)>,
 }
 
 pub(crate) struct Reply<'p> {
     pub(crate) packets: &'p mut Packets,
+    pub(crate) budget: &'p Budget,
     pub(crate) wait: Duration,
     /// What the event says about the question.
     pub(crate) detail: Option<&'static str>,
 }
 
-/// Code, state and text of an error.
-type Error = (u16, &'static str, String);
-
 enum Done {
-    Rows(Output, Option<String>),
+    Rows(Box<Output>, Option<String>),
     Entered,
     Ok,
-}
-
-pub(crate) fn classify(question: &str) -> &'static str {
-    let upper = question.trim().to_ascii_uppercase();
-    if upper.contains("SHOW DATABASES") { "show_databases" }
-    else if upper.contains("SHOW TABLES") { "show_tables" }
-    else if upper.contains("VERSION") { "select_version" }
-    else if upper.starts_with("SELECT") { "select_query" }
-    else { "query" }
 }
 
 impl Session {
@@ -71,6 +65,7 @@ impl Session {
 
     /// Whether the connection stays open.
     pub(crate) fn command(&mut self, state: &DecoyState, keys: &ReaderKeys, command: u8, rest: &[u8], many: bool, reply: &mut Reply<'_>) -> bool {
+        self.commands += 1;
         if self.in_transaction { reply.packets.status |= STATUS_IN_TRANSACTION; }
         let sent = String::from_utf8_lossy(rest).into_owned();
         let sent = sent.trim_end_matches('\0');
@@ -86,7 +81,7 @@ impl Session {
                 self.questions(state, keys, sent, many, reply);
             }
             0x04 => {
-                let maria = self.maria(state, keys, sent);
+                let maria = self.maria(state, keys, sent, reply.budget);
                 match maria.table(None, sent.split('\0').next().unwrap_or_default(), 0) {
                     Ok(_) => reply.packets.eof(false),
                     Err(fault) => {
@@ -95,11 +90,7 @@ impl Session {
                     }
                 }
             }
-            0x09 => {
-                let up = state.uptime_secs("mysql");
-                let text = format!("Uptime: {up}  Threads: 4  Questions: {}  Slow queries: {}  Opens: 91  Open tables: 74  Queries per second avg: 0.500", up / 2 + 71, up / 90_000);
-                reply.packets.push(text.as_bytes());
-            }
+            0x09 => reply.packets.push(Counters::of(state).line().as_bytes()),
             0x0e | 0x1f => reply.packets.ok(),
             // `max_prepared_stmt_count` is 0 here.
             0x16 => {
@@ -114,9 +105,9 @@ impl Session {
         true
     }
 
-    fn maria<'m>(&'m self, state: &'m DecoyState, keys: &'m ReaderKeys, question: &'m str) -> Maria<'m> {
+    fn maria<'m>(&'m self, state: &'m DecoyState, keys: &'m ReaderKeys, question: &'m str, budget: &'m Budget) -> Maria<'m> {
         let data = Data { company: &state.company, keys, now: now_unix_ms() / 1_000, maria: true };
-        Maria { state, session: self, data, wait: Shared::new(Duration::ZERO), question }
+        Maria { state, session: self, data, wait: Shared::new(Duration::ZERO), question, budget }
     }
 
     fn questions(&mut self, state: &DecoyState, keys: &ReaderKeys, sent: &str, many: bool, reply: &mut Reply<'_>) {
@@ -139,7 +130,10 @@ impl Session {
             match result {
                 Ok(Done::Ok) => reply.packets.ok(),
                 Ok(Done::Entered) => reply.packets.ok_with_database(self.database.as_deref().unwrap_or_default()),
-                Ok(Done::Rows(output, alias)) => reply.packets.rows(&output, alias.as_deref()),
+                Ok(Done::Rows(output, alias)) => {
+                    output.keys.iter().for_each(|keys| reply.budget.show(*keys));
+                    reply.packets.rows(&output, alias.as_deref());
+                }
                 Err((code, state, text)) => {
                     reply.packets.error(code, state, &text);
                     self.failed = Some((code, text));
@@ -160,7 +154,7 @@ impl Session {
         match first.text.to_ascii_uppercase().as_str() {
             _ if first.kind != Sort::Word => Err((1064, "42000", syntax(sent, Some(first.at)))),
             "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" => {
-                let maria = self.maria(state, keys, own);
+                let maria = self.maria(state, keys, own, reply.budget);
                 let old = crate::mysql_catalog::version(&state.company).starts_with("10.5.");
                 let found = ask(&maria, sent, part);
                 reply.wait += maria.wait.get();
@@ -172,7 +166,7 @@ impl Session {
                     if let Fault::NoFunction(name, ..) = &fault && self.database.is_none() { return (1305, "42000", format!("FUNCTION {name} does not exist")); }
                     if let Fault::NoFunction(name, ..) = &fault { return (1305, "42000", format!("FUNCTION {schema}.{name} does not exist")); }
                     error(&fault, sent, old)
-                }).map(|(output, alias)| Done::Rows(output, alias))
+                }).map(|(output, alias)| Done::Rows(output.into(), alias))
             }
             "USE" => match part.get(1) {
                 Some(name) => self.enter(state, &name.text).map(|()| Done::Entered),
@@ -192,7 +186,7 @@ impl Session {
                 let table = if first.is("ANALYZE") { format!("`{schema}`.`{}`", part.last().map_or("", |word| &word.text)) } else { "`mysql`.`plugin`".to_owned() };
                 Err((1142, "42000", format!("INSERT command denied to user '{user}'@'{}' for table {table}", self.host)))
             }
-            "SET" => self.set(state, keys, sent, part, &second),
+            "SET" => self.set(state, &self.maria(state, keys, sent, reply.budget), sent, part, &second),
             "BEGIN" | "START" => {
                 self.in_transaction = true;
                 Ok(Done::Ok)
@@ -212,9 +206,8 @@ impl Session {
         }
     }
 
-    fn set(&self, state: &DecoyState, keys: &ReaderKeys, sent: &str, part: &[Word], second: &str) -> Result<Done, Error> {
+    fn set(&self, state: &DecoyState, maria: &Maria<'_>, sent: &str, part: &[Word], second: &str) -> Result<Done, Error> {
         let needs = |right: &str| Err((1227, "42000", format!("Access denied; you need (at least one of) the {right} privilege(s) for this operation")));
-        let maria = self.maria(state, keys, sent);
         let global = second == "GLOBAL";
         let Some(name) = part.get(if ["GLOBAL", "SESSION", "LOCAL"].contains(&second) { 2 } else { 1 }) else { return Err((1064, "42000", syntax(sent, None))) };
         let setting = name.text.to_ascii_lowercase();
@@ -261,38 +254,7 @@ fn ask(maria: &Maria<'_>, sent: &str, part: &[Word]) -> Result<(Output, Option<S
                 Some(table) => vec![text(1), text("SIMPLE"), Some(table.name), text("ALL"), None, None, None, None, text(output.rows.len().max(1)), text(if select.filter.is_some() { "Using where" } else { "" })],
                 None => vec![text(1), text("SIMPLE"), None, None, None, None, None, None, None, text("No tables used")],
             };
-            Ok((Output { table: None, columns, rows: vec![row] }, None))
-        }
-    }
-}
-
-fn syntax(sent: &str, at: Option<usize>) -> String {
-    let sent = sent.trim_end();
-    let at = at.unwrap_or(sent.len()).min(sent.len());
-    let rest: String = sent.get(at..).unwrap_or_default().chars().take(80).collect();
-    let line = 1 + sent.get(..at).unwrap_or_default().matches('\n').count();
-    format!("You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '{rest}' at line {line}")
-}
-
-fn error(fault: &Fault, sent: &str, old: bool) -> Error {
-    match fault {
-        Fault::Syntax(at) => (1064, "42000", syntax(sent, *at)),
-        Fault::TooHard | Fault::NoNumber(..) => (1969, "70100", "Query execution was interrupted (max_statement_time exceeded)".to_owned()),
-        Fault::NoTables => (1096, "HY000", "No tables used".to_owned()),
-        Fault::NoTable(schema, name, _) => (1146, "42S02", format!("Table '{}.{name}' doesn't exist", schema.as_deref().unwrap_or_default())),
-        Fault::NoColumn(name, _, clause) => {
-            let place = match (clause, old) {
-                (Clause::Select, false) => "SELECT", (Clause::Select, true) => "field list", (Clause::Where, false) => "WHERE", (Clause::Where, true) => "where clause",
-                (Clause::Order, false) => "ORDER BY", (Clause::Order, true) => "order clause",
-            };
-            (1054, "42S22", format!("Unknown column '{name}' in '{place}'"))
-        }
-        Fault::NoFunction(name, ..) => (1305, "42000", format!("FUNCTION {name} does not exist")),
-        Fault::NoVariable(name) => (1193, "HY000", format!("Unknown system variable '{name}'")),
-        Fault::IntoFile => (1227, "42000", "Access denied; you need (at least one of) the FILE privilege(s) for this operation".to_owned()),
-        Fault::Own(code, text) => {
-            let (number, state) = code.split_once(' ').unwrap_or(("1105", "HY000"));
-            (number.parse().unwrap_or(1105), state, text.clone())
+            Ok((Output { columns, rows: vec![row], ..Output::default() }, None))
         }
     }
 }

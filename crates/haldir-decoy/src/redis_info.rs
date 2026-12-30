@@ -2,7 +2,7 @@
 
 use haldir_core::Company;
 
-use crate::persist::{DecoyState, SERVICE_REDIS, now_unix_ms};
+use crate::persist::{DecoyState, SERVICE_REDIS, now_unix_ms, now_unix_us};
 use crate::redis_data::Entry;
 
 const MB: u64 = 1024 * 1024;
@@ -70,7 +70,7 @@ pub(crate) fn info(state: &DecoyState, wanted: &[String], entries: &[Entry]) -> 
     let mut text = numbers(state);
     if !entries.is_empty() {
         let expires = entries.iter().filter(|entry| entry.ttl.is_some()).count();
-        let average = entries.iter().filter_map(|entry| entry.ttl).sum::<u64>() * 1_000 / (expires as u64).max(1);
+        let average = entries.iter().filter_map(|entry| entry.ttl).sum::<u64>() / (expires as u64).max(1);
         text.push_str(&format!("\n# Keyspace\ndb0:keys={},expires={expires},avg_ttl={average}\n", entries.len()));
     } else {
         text.push_str("\n# Keyspace\n");
@@ -101,6 +101,8 @@ fn numbers(state: &DecoyState) -> String {
     let commands = uptime * rate + now_ms % 1_000 * rate / 1_000;
     let connections = uptime / company.number("redis connections", 7, 90) + 1;
     let hits = commands / 10 * company.number("redis hits", 5, 9);
+    // How long a command and its answer are.
+    let (bytes_in, bytes_out) = (company.number("redis bytes in", 38, 120), company.number("redis bytes out", 90, 900));
     let share = |a: u64, b: u64| format!("{:.2}", a as f64 / b.max(1) as f64);
     let percent = |a: u64, b: u64| format!("{:.2}", a as f64 * 100.0 / b.max(1) as f64);
     let version = version(company);
@@ -113,7 +115,7 @@ fn numbers(state: &DecoyState) -> String {
         ("kernel", kernel.to_owned()), ("pid", company.number("redis pid", 420, 990).to_string()),
         ("run_id", company.hex("redis run", 40)), ("replid", company.hex("redis replication", 40)),
         ("uptime", uptime.to_string()), ("days", (uptime / 86_400).to_string()), ("lru", (now & 0x00ff_ffff).to_string()),
-        ("now_usec", (now_ms * 1_000 + now_ms % 997).to_string()),
+        ("now_usec", now_unix_us().to_string()),
         ("clients", (company.number("redis clients", 3, 19) + now / 60 % 3).to_string()),
         ("used", used.to_string()), ("used_human", human(used)), ("rss", rss.to_string()), ("rss_human", human(rss)),
         ("peak", peak.to_string()), ("peak_human", human(peak)), ("peak_perc", percent(used, peak)),
@@ -125,16 +127,16 @@ fn numbers(state: &DecoyState) -> String {
         ("arss_ratio", share(resident, active)), ("arss", (resident - active).to_string()),
         ("over_ratio", share(rss, resident)), ("over", (rss - resident).to_string()),
         ("mem_ratio", share(rss, used)), ("mem_frag", (rss - used).to_string()),
-        ("saved", last_save(company, now).to_string()), ("changes", (now / 30 % 47).to_string()),
+        ("saved", last_save(company, now).to_string()), ("changes", ((now - last_save(company, now)) / company.number("redis changes", 40, 400)).to_string()),
         ("cow", (company.number("redis cow", 90, 700) * 4_096).to_string()),
         ("saves", (uptime / company.number("redis saves", 900, 3_600) + 1).to_string()),
         ("connections", connections.to_string()), ("commands", commands.to_string()),
-        ("ops", (rate + now % 3).to_string()), ("net_in", (commands * 71).to_string()), ("net_out", (commands * 214).to_string()),
-        ("kbps_in", share(rate * 71, 1_024)), ("kbps_out", share(rate * 214, 1_024)),
+        ("ops", (rate + now % 3).to_string()), ("net_in", (commands * bytes_in + connections * 31).to_string()), ("net_out", (commands * bytes_out + connections * 5).to_string()),
+        ("kbps_in", share(rate * bytes_in, 1_024)), ("kbps_out", share(rate * bytes_out, 1_024)),
         ("hits", hits.to_string()), ("misses", (hits / company.number("redis misses", 6, 60)).to_string()),
         ("fork", company.number("redis fork", 190, 900).to_string()),
         ("cpu_sys", cpu("redis system time")), ("cpu_user", cpu("redis user time")),
-        ("expire_ms", (uptime / 40).to_string()), ("reads", (commands + connections).to_string()), ("writes", commands.to_string()),
+        ("expire_ms", (uptime / company.number("redis expiry", 15, 90)).to_string()), ("reads", (commands + connections).to_string()), ("writes", commands.to_string()),
     ] {
         text = text.replace(&format!("@{name}@"), &value);
     }

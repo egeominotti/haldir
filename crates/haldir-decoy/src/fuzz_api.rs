@@ -1,117 +1,121 @@
-//! Pure, panic-free wire-parser fuzz entrypoints for `fuzz/fuzz_targets/fuzz_decoy_*.rs`.
+//! What `fuzz/fuzz_targets/fuzz_decoy_*.rs` call: the code that reads from a connection and answers, without the
+//! connection. Each function returns how many bytes the visitor would get.
 
-use crate::postgres::{classify_pg_query, parse_cstr_lossy};
-use crate::server::MAX_LINE_BYTES;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll, Waker};
 
-const MAX_RESP_ARGS: usize = 16;
+use haldir_core::{CanaryEngine, HaldirConfig, KeyRing};
+use haldir_enforce::BanTable;
 
-/// Fuzzes bounded Redis RESP multibulk and inline framing on arbitrary byte slices.
-pub fn fuzz_parse_redis_bytes(data: &[u8]) -> Option<Vec<String>> {
-    let (first_line, rest) = split_bounded_line(data, MAX_LINE_BYTES)?;
-    let Some(count_str) = first_line.strip_prefix('*') else {
-        return Some(
-            first_line
-                .split_ascii_whitespace()
-                .take(MAX_RESP_ARGS)
-                .map(str::to_owned)
-                .collect(),
-        );
-    };
-    let count: usize = count_str.parse().ok()?;
-    if count == 0 || count > MAX_RESP_ARGS {
-        return None;
+use crate::elastic_http::{Read, read_request};
+use crate::mysql_wire::{Client, Packet, read_packet};
+use crate::persist::{DecoyState, ensure_decoy_canaries};
+use crate::postgres_extended::Extended;
+use crate::postgres_wire::{read_message, read_startup};
+use crate::redis_wire::read_command;
+
+const VISITOR: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
+/// More than this would only repeat itself.
+const MAX_COMMANDS: usize = 64;
+const NOW_MS: u64 = 1_798_632_000_123;
+
+/// A node like any other, without a database of its own.
+fn node() -> &'static DecoyState {
+    static NODE: OnceLock<DecoyState> = OnceLock::new();
+    NODE.get_or_init(|| {
+        let secret = [0x5a; 32];
+        let engine = Arc::new(CanaryEngine::new(KeyRing::new(1, [0x42; 32], Vec::new()), Vec::new()));
+        let (engine, canaries) = ensure_decoy_canaries(&engine, None, &secret);
+        DecoyState::new(Arc::new(HaldirConfig::default()), Arc::new(BanTable::new(Vec::new())), engine, canaries, None, secret)
+    })
+}
+
+/// Bytes in memory never let a reader wait. `None` if it would wait after all.
+fn at_once<T>(reading: impl Future<Output = T>) -> Option<T> {
+    match std::pin::pin!(reading).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(read) => Some(read),
+        Poll::Pending => None,
     }
-    let mut cur = rest;
-    let mut args = Vec::with_capacity(count);
-    for _ in 0..count {
-        let (len_line, after_len) = split_bounded_line(cur, MAX_LINE_BYTES)?;
-        let arg_len: usize = len_line.strip_prefix('$')?.parse().ok()?;
-        if arg_len > MAX_LINE_BYTES || after_len.len() < arg_len.saturating_add(2) {
-            return None;
+}
+
+/// Commands of one connection.
+pub fn fuzz_parse_redis_bytes(mut data: &[u8]) -> usize {
+    let state = node();
+    let session = crate::redis_store::Session::new(7, "192.0.2.7:4711".to_owned(), NOW_MS / 1_000);
+    let mut talk = crate::redis::Talk { session, keys: state.keys_of(VISITOR) };
+    let mut size = 0;
+    for _ in 0..MAX_COMMANDS {
+        let Some(Ok(Some(args))) = at_once(read_command(&mut data)) else { break };
+        if args.is_empty() { continue; }
+        let sending = talk.answer(state, &args, NOW_MS);
+        size += sending.bytes.len();
+        if sending.ends { break; }
+    }
+    size
+}
+
+/// The first packet of a client, and then its commands.
+pub fn fuzz_parse_mysql_bytes(mut data: &[u8]) -> usize {
+    let state = node();
+    let mut client = match at_once(read_packet(&mut &*data)) {
+        Some(Ok(Some(Packet::Of(1, body)))) => {
+            let client = Client::read(&body, crate::mysql_catalog::version(&state.company));
+            data = data.get(4 + body.len()..).unwrap_or_default();
+            client.unwrap_or_default()
         }
-        let body = after_len.get(..arg_len)?;
-        if after_len.get(arg_len..arg_len + 2) != Some(b"\r\n") {
-            return None;
-        }
-        args.push(std::str::from_utf8(body).ok()?.to_owned());
-        cur = after_len.get(arg_len + 2..)?;
-    }
-    Some(args)
-}
-
-/// Fuzzes bounded MySQL v10 packet framing and query classification on arbitrary byte slices.
-pub fn fuzz_parse_mysql_bytes(data: &[u8]) -> Option<(u8, &'static str)> {
-    if data.len() < 4 {
-        return None;
-    }
-    let len = usize::from(data[0]) | (usize::from(data[1]) << 8) | (usize::from(data[2]) << 16);
-    if len > MAX_LINE_BYTES || data.len() < 4usize.saturating_add(len) {
-        return None;
-    }
-    let seq = data[3];
-    let payload = data.get(4..4 + len)?;
-    let (&cmd, body) = payload.split_first()?;
-    let label = if cmd == 0x03 {
-        let q = String::from_utf8_lossy(body);
-        let upper = q.trim().to_ascii_uppercase();
-        if upper.contains("SHOW DATABASES") { "show_databases" }
-        else if upper.contains("SHOW TABLES") { "show_tables" }
-        else if upper.contains("VERSION") { "select_version" }
-        else if upper.starts_with("SELECT") { "select_query" }
-        else { "query" }
-    } else {
-        "cmd"
+        _ => Client::default(),
     };
-    Some((seq, label))
-}
-
-/// Fuzzes bounded Elasticsearch HTTP request-head parsing on arbitrary byte slices.
-pub fn fuzz_parse_elastic_bytes(data: &[u8]) -> Option<(String, String)> {
-    let slice = data.get(..data.len().min(MAX_LINE_BYTES))?;
-    let head = String::from_utf8_lossy(slice);
-    let first_line = head.lines().next()?;
-    let mut parts = first_line.split_ascii_whitespace();
-    let method = parts.next()?.to_ascii_uppercase();
-    let target = parts.next()?.to_owned();
-    Some((method, target))
-}
-
-/// Fuzzes bounded PostgreSQL wire v3 startup and frontend message framing on arbitrary byte slices.
-pub fn fuzz_parse_postgres_bytes(data: &[u8]) -> Option<&'static str> {
-    if data.len() >= 8 {
-        let startup_len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
-        let code = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-        if (8..=MAX_LINE_BYTES).contains(&startup_len) && startup_len <= data.len() {
-            if code == 80_877_103 {
-                return Some("ssl_request");
-            }
-            if code == 196_608 {
-                return Some("startup_v3");
-            }
-        }
-    }
-    if data.len() < 5 {
-        return None;
-    }
-    let tag = data[0];
-    let total = u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize;
-    if !(4..=MAX_LINE_BYTES).contains(&total) || data.len() < 1usize.saturating_add(total) {
-        return None;
-    }
-    let payload = data.get(5..1 + total)?;
-    if tag == b'Q' {
-        let q = parse_cstr_lossy(payload);
-        return Some(classify_pg_query(&q));
-    }
-    Some("msg")
-}
-
-fn split_bounded_line(data: &[u8], max_bytes: usize) -> Option<(&str, &[u8])> {
-    let capped = data.get(..data.len().min(max_bytes))?;
-    let (line_bytes, rest) = match capped.iter().position(|&b| b == b'\n') {
-        Some(nl) => (capped.get(..nl)?, data.get(nl + 1..).unwrap_or(&[])),
-        None => (capped, &[][..]),
+    client.many_questions = true;
+    let session = crate::mysql_reply::Session {
+        user: "root".to_owned(), password: String::new(), host: VISITOR.to_string(), port: 4711, connection: 7, database: Some(state.company.database.clone()), in_transaction: false, commands: 0, failed: None,
     };
-    let trimmed = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
-    Some((std::str::from_utf8(trimmed).ok()?, rest))
+    let mut talk = crate::mysql::Talk { session, client, keys: state.keys_of(VISITOR) };
+    let mut size = 0;
+    for _ in 0..MAX_COMMANDS {
+        let Some(Ok(Some(Packet::Of(number, body)))) = at_once(read_packet(&mut data)) else { break };
+        let sending = talk.answer(state, number, &body);
+        size += sending.bytes.len();
+        if sending.ends { break; }
+    }
+    size
+}
+
+/// The first message of a client, and then its questions in both protocols.
+pub fn fuzz_parse_postgres_bytes(mut data: &[u8]) -> usize {
+    let state = node();
+    if let Some(Ok(Some(hello))) = at_once(read_startup(&mut &*data)) { data = data.get(4 + hello.len()..).unwrap_or_default(); }
+    let session = crate::postgres_reply::Session {
+        user: "postgres".to_owned(), password: "postgres".to_owned(), database: state.company.database.clone(), address: VISITOR, port: 4711, pid: 77, began: NOW_MS / 1_000, settings: Vec::new(), block: b'I',
+    };
+    let mut talk = crate::postgres::Talk { session, extended: Extended::default(), keys: state.keys_of(VISITOR) };
+    let mut size = 0;
+    for _ in 0..MAX_COMMANDS {
+        let Some(Ok(Some((tag, body)))) = at_once(read_message(&mut data)) else { break };
+        let sending = talk.answer(state, tag, &body);
+        size += sending.bytes.len();
+        if sending.ends { break; }
+    }
+    size
+}
+
+/// Requests of one connection.
+pub fn fuzz_parse_elastic_bytes(mut data: &[u8]) -> usize {
+    let state = node();
+    let keys = state.keys_of(VISITOR);
+    let mut size = 0;
+    for _ in 0..MAX_COMMANDS {
+        let mut read = match at_once(read_request(&mut data, 8_192)) {
+            None | Some(Err(_) | Ok(Read::End | Read::Tls)) => break,
+            Some(Ok(read)) => read,
+        };
+        if let Read::TooLong(request) = &mut read {
+            at_once(request.read_rest(&mut data));
+            size += usize::from(request.any_page_can_send_it());
+        }
+        let sending = crate::elastic::respond(state, &keys, &read, NOW_MS / 1_000);
+        size += sending.bytes.len();
+        if sending.ends { break; }
+    }
+    size
 }

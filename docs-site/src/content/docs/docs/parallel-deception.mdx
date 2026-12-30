@@ -109,13 +109,14 @@ When `decoy_services.enabled = true`, at least one listener address (`redis_list
 Each node plays programs of its own: a Redis 6.0 or 7.0, a PostgreSQL 12 or 13, a MariaDB 10.5 or 10.11 on the MySQL port, and an Elasticsearch 7.17 or 8. The version, the hosts, the people, the tables and the rows follow from the node secret, and what a program says about itself was asked from a running server of that version.
 
 - **Logins.** Not every password is right. The first common one that a visitor tries opens MySQL or PostgreSQL and is the only one from then on. The API key that they found in another decoy opens the account of the app, and counts as a stolen key that was used.
-- **Every visitor finds keys of their own**, the same as on the web and over SSH. The saved event names those that an answer showed, so `haldir top` can say who took a key that somebody else uses.
+- **Every visitor finds keys of their own**, the same as on the web and over SSH. The saved event names exactly those that an answer showed and the visitor took, so `haldir top` can say who took a key that somebody else uses.
 - **Nothing can be changed.** PostgreSQL is a hot standby, MariaDB a read-only replica and Elasticsearch has its indices on read-only. Redis keeps a change until the connection ends.
 - **SQL is answered for one table at a time.** A `JOIN`, a `GROUP BY` or a subquery gets the error of a server that gave up on a long query (`40001` in PostgreSQL, `1969` in MariaDB). Whoever sends several of them sees the same error each time, and may wonder.
+- **No question is expensive.** Questions are computed beside the proxy, never in its place, one message for a few milliseconds and with at most about 0.5 MB of answer. A question that wants more gets the error of a long query.
 
 A client that speaks to a decoy is banned, with two exceptions that are only recorded:
 
-- **What a web page can make the browser of its visitor send.** Otherwise a link to `http://your-site:9200/` on any page would ban whoever opens it, and everyone behind the same address. Redis hangs up on HTTP and TLS. Elasticsearch answers simple requests of a browser; `curl`, scripts, JSON bodies, `PUT` and `DELETE` ban as before.
+- **What a web page can make the browser of its visitor send.** Otherwise a link to `http://your-site:9200/` on any page would ban whoever opens it, and everyone behind the same address. Redis hangs up on HTTP and TLS, and MySQL answers them with an error. Elasticsearch answers simple requests of a browser; `curl`, scripts, JSON bodies, `PUT` and `DELETE` ban as before. A request that is too long is judged by the part that was read.
 - **An address in `trusted_proxies`.** The decoys do not learn which client is behind it. The log has a warning then. Forward the ports so that the address of the client is kept, for example with DNAT instead of a proxy.
 
 ### 6. Fake Internal APIs (`/admin/api/users` & `/internal/config`)

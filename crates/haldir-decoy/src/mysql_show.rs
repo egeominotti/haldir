@@ -1,6 +1,10 @@
 //! `SHOW`: the same lists as in `information_schema`, under other names.
 
+use haldir_core::KeySet;
+
 use crate::mysql_catalog::Maria;
+use crate::mysql_status::Counters;
+use crate::sql_budget::Budget;
 use crate::sql_parse::{Expr, Fault, Item, Parser, Select};
 use crate::sql_run::{Output, Shown, Value, World, run};
 use crate::sql_table::{Cell, Column, Kind, Table, text};
@@ -27,6 +31,14 @@ impl World for Only<'_> {
 
     fn function(&self, name: &str, args: &[Value], at: usize) -> Result<Value, Fault> {
         self.maria.function(name, args, at)
+    }
+
+    fn budget(&self) -> &Budget {
+        self.maria.budget
+    }
+
+    fn keys_in(&self, text: &str) -> KeySet {
+        self.maria.keys_in(text)
     }
 }
 
@@ -61,7 +73,7 @@ fn renamed(mut table: Table, names: &[(&str, &str)], keep: impl Fn(&dyn Fn(&str)
 /// A table that stands nowhere else.
 fn made(columns: &[(&str, Kind)], rows: Vec<Vec<Cell>>) -> Output {
     let columns = columns.iter().map(|(name, kind)| crate::sql_run::Shown { name: (*name).to_owned(), source: None, kind: *kind }).collect();
-    Output { table: None, columns, rows }
+    Output { columns, rows, ..Output::default() }
 }
 
 pub(crate) fn show(maria: &Maria<'_>, words: &[Word], parser: &mut Parser<'_>) -> Result<Output, Fault> {
@@ -101,8 +113,13 @@ pub(crate) fn show(maria: &Maria<'_>, words: &[Word], parser: &mut Parser<'_>) -
             those(maria, renamed(lists("TABLES")?, &labels, |cell| text_of(cell("TABLE_SCHEMA")) == database), parser, rest).map(sorted)
         }
         "TABLE" => {
-            let database = maria.session.database.clone().ok_or_else(no_database)?;
             if !rest.first().is_some_and(|word| word.is("STATUS")) { return Err(Fault::Syntax(rest.first().map(|word| word.at))); }
+            let (named, rest) = match rest.get(1..).unwrap_or_default() {
+                [from, name, after @ ..] if from.is("FROM") || from.is("IN") => (Some(name.text.clone()), after),
+                after => (None, after),
+            };
+            let database = named.or_else(|| maria.session.database.clone()).ok_or_else(no_database)?;
+            if !maria.databases().contains(&database) { return Err(Fault::Own("1049 42000", format!("Unknown database '{database}'"))); }
             let labels = [
                 ("Name", "TABLE_NAME"), ("Engine", "ENGINE"), ("Version", "VERSION"), ("Row_format", "ROW_FORMAT"), ("Rows", "TABLE_ROWS"), ("Avg_row_length", "AVG_ROW_LENGTH"), ("Data_length", "DATA_LENGTH"),
                 ("Max_data_length", "MAX_DATA_LENGTH"), ("Index_length", "INDEX_LENGTH"), ("Data_free", "DATA_FREE"), ("Auto_increment", "AUTO_INCREMENT"), ("Create_time", "CREATE_TIME"), ("Update_time", "UPDATE_TIME"),
@@ -110,16 +127,12 @@ pub(crate) fn show(maria: &Maria<'_>, words: &[Word], parser: &mut Parser<'_>) -
             ];
             let mut table = renamed(lists("TABLES")?, &labels, |cell| text_of(cell("TABLE_SCHEMA")) == database);
             table.columns.iter_mut().for_each(|column| column.known = true);
-            those(maria, table, parser, rest.get(1..).unwrap_or_default()).map(sorted)
+            those(maria, table, parser, rest).map(sorted)
         }
         "COLUMNS" | "FIELDS" => describe(maria, names.get(1).copied(), names.first().copied().ok_or(Fault::Syntax(rest.first().map(|word| word.at)))?, full, parser, rest),
         "VARIABLES" => those(maria, renamed(lists("SESSION_VARIABLES")?, &[("Variable_name", "VARIABLE_NAME"), ("Value", "VARIABLE_VALUE")], |_| true), parser, rest),
         "STATUS" => {
-            let up = maria.state.uptime_secs("mysql");
-            let numbers = [
-                ("Aborted_connects", up % 61), ("Com_select", up / 3), ("Connections", maria.session.connection.into()), ("Max_used_connections", 9 + up % 7), ("Open_tables", 74), ("Queries", up / 2 + 71), ("Questions", 3),
-                ("Slow_queries", up / 90_000), ("Threads_cached", 2), ("Threads_connected", 1 + up % 4), ("Threads_created", 11 + up / 70_000), ("Threads_running", 1), ("Uptime", up), ("Uptime_since_flush_status", up),
-            ];
+            let numbers = Counters::of(maria.state).list(maria.state, maria.session, words.iter().take(2).any(|word| word.is("GLOBAL")));
             let columns = vec![Column::new("Variable_name", Kind::Varchar(64)), Column::new("Value", Kind::Varchar(4096))];
             let rows = numbers.iter().map(|(name, value)| vec![text(name), text(value)]).collect();
             // It has some hundred more, but a list that is asked for by name is mostly for these.
@@ -228,5 +241,5 @@ pub(crate) fn no_files(part: &[Word]) -> Option<Output> {
     let from = part.iter().position(|word| word.is("FROM"))?;
     let is_asked = [("INFORMATION_SCHEMA", 1), (".", 2), ("FILES", 3)].iter().all(|(text, at)| part.get(from + at).is_some_and(|word| word.is(text)));
     let columns = part.get(1..from)?.iter().filter(|word| word.kind == Sort::Word && !word.is("DISTINCT"));
-    is_asked.then(|| Output { table: None, columns: columns.map(|word| Shown { name: word.text.clone(), source: None, kind: Kind::Text }).collect(), rows: Vec::new() })
+    is_asked.then(|| Output { columns: columns.map(|word| Shown { name: word.text.clone(), source: None, kind: Kind::Text }).collect(), ..Output::default() })
 }

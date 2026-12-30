@@ -1,0 +1,59 @@
+# What Redis 6.0.16 and 7.0.15 answered, asked on loopback with an empty database: version, commands, answers.
+6.0	SET a b EX 0	-ERR invalid expire time in set|
+6.0	SET a b EX -1	-ERR invalid expire time in set|
+6.0	SET a b PX 0	-ERR invalid expire time in set|
+6.0	SET a b EX x	-ERR value is not an integer or out of range|
+6.0	SETEX a 0 b	-ERR invalid expire time in setex|
+6.0	SETEX a -5 b	-ERR invalid expire time in setex|
+6.0	PSETEX a 0 b	-ERR invalid expire time in psetex|
+6.0	SETEX a 10 b	+OK|
+6.0	SET a b EX 9223372036854775807	+OK|
+6.0	SETEX a 9223372036854775807 b	+OK|
+6.0	SETEX a 99999999999999999999 b	-ERR value is not an integer or out of range|
+6.0	SET a b;EXPIRE a 0;EXISTS a	+OK|:1|:0|
+6.0	SET a b;EXPIRE a -1;GET a	+OK|:1|$-1|
+6.0	SET a b;EXPIRE a 9223372036854775807	+OK|:1|
+6.0	SET a b;PEXPIRE a 9223372036854775807	+OK|:1|
+6.0	SET a b;EXPIRE a x	+OK|-ERR value is not an integer or out of range|
+6.0	SET a b;EXPIRE a 100 NX GT	+OK|-ERR wrong number of arguments for 'expire' command|
+6.0	SET a b;EXPIRE a 100 GT LT	+OK|-ERR wrong number of arguments for 'expire' command|
+6.0	SET a b;EXPIRE a 100 NX XX	+OK|-ERR wrong number of arguments for 'expire' command|
+6.0	SET a b;EXPIRE a 100 FOO	+OK|-ERR wrong number of arguments for 'expire' command|
+6.0	SET a b;EXPIRE a 100 NX;TTL a;EXPIRE a 50 GT;EXPIRE a 50 LT;TTL a;PERSIST a;TTL a	+OK|-ERR wrong number of arguments for 'expire' command|:-1|-ERR wrong number of arguments for 'expire' command|-ERR wrong number of arguments for 'expire' command|:-1|:0|:-1|
+6.0	SET a b EX 100;TTL a;SET a c KEEPTTL;TTL a;SET a c;TTL a	+OK|:100|+OK|:100|+OK|:-1|
+6.0	SET a b PX 1900;TTL a	+OK|:2|
+6.0	EXPIRE nosuch 10	:0|
+6.0	SET a b EXAT 1	-ERR syntax error|
+6.0	SET a b EX 10 PX 10	-ERR syntax error|
+6.0	SET a b NX;SET a c NX;SET a c XX;GET a	+OK|$-1|+OK|$1|c|
+6.0	SET a b GET	-ERR syntax error|
+6.0	SET a b EX	-ERR syntax error|
+7.0	SET a b EX 0	-ERR invalid expire time in 'set' command|
+7.0	SET a b EX -1	-ERR invalid expire time in 'set' command|
+7.0	SET a b PX 0	-ERR invalid expire time in 'set' command|
+7.0	SET a b EX x	-ERR value is not an integer or out of range|
+7.0	SETEX a 0 b	-ERR invalid expire time in 'setex' command|
+7.0	SETEX a -5 b	-ERR invalid expire time in 'setex' command|
+7.0	PSETEX a 0 b	-ERR invalid expire time in 'psetex' command|
+7.0	SETEX a 10 b	+OK|
+7.0	SET a b EX 9223372036854775807	-ERR invalid expire time in 'set' command|
+7.0	SETEX a 9223372036854775807 b	-ERR invalid expire time in 'setex' command|
+7.0	SETEX a 99999999999999999999 b	-ERR value is not an integer or out of range|
+7.0	SET a b;EXPIRE a 0;EXISTS a	+OK|:1|:0|
+7.0	SET a b;EXPIRE a -1;GET a	+OK|:1|$-1|
+7.0	SET a b;EXPIRE a 9223372036854775807	+OK|-ERR invalid expire time in 'expire' command|
+7.0	SET a b;PEXPIRE a 9223372036854775807	+OK|-ERR invalid expire time in 'pexpire' command|
+7.0	SET a b;EXPIRE a x	+OK|-ERR value is not an integer or out of range|
+7.0	SET a b;EXPIRE a 100 NX GT	+OK|-ERR NX and XX, GT or LT options at the same time are not compatible|
+7.0	SET a b;EXPIRE a 100 GT LT	+OK|-ERR GT and LT options at the same time are not compatible|
+7.0	SET a b;EXPIRE a 100 NX XX	+OK|-ERR NX and XX, GT or LT options at the same time are not compatible|
+7.0	SET a b;EXPIRE a 100 FOO	+OK|-ERR Unsupported option FOO|
+7.0	SET a b;EXPIRE a 100 NX;TTL a;EXPIRE a 50 GT;EXPIRE a 50 LT;TTL a;PERSIST a;TTL a	+OK|:1|:100|:0|:1|:50|:1|:-1|
+7.0	SET a b EX 100;TTL a;SET a c KEEPTTL;TTL a;SET a c;TTL a	+OK|:100|+OK|:100|+OK|:-1|
+7.0	SET a b PX 1900;TTL a	+OK|:2|
+7.0	EXPIRE nosuch 10	:0|
+7.0	SET a b EXAT 1	+OK|
+7.0	SET a b EX 10 PX 10	-ERR syntax error|
+7.0	SET a b NX;SET a c NX;SET a c XX;GET a	+OK|$-1|+OK|$1|c|
+7.0	SET a b GET	$-1|
+7.0	SET a b EX	-ERR syntax error|

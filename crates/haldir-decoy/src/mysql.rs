@@ -1,84 +1,95 @@
 //! The fake MariaDB: a copy that only reads, as the reports of many companies have one.
 
-use std::net::IpAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
+use haldir_core::{KeySet, ReaderKeys};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
 
 use crate::logins::{Attempt, Login};
-use crate::mysql_reply::{Reply, Session};
 use crate::mysql_catalog::version;
-use crate::mysql_wire::{Client, NATIVE, Packets, greeting, proves, read_packet};
-use crate::persist::{DecoyState, SERVICE_MYSQL, sanitize_decoy_text};
-use crate::record::{Key, record_decoy_event};
+use crate::mysql_reply::{Reply, Session};
+use crate::mysql_wire::{Client, NATIVE, Packet, Packets, greeting, proves, read_packet};
+use crate::persist::DecoyState;
+use crate::record::Key;
 use crate::server::network_key;
+use crate::sql_budget::Budget;
+use crate::visit::{Sending, Visit, checked};
 
 /// The limit that `max_statement_time` names.
 const TIME_LIMIT: Duration = Duration::from_secs(1);
 
-struct Line<'s> {
-    stream: &'s mut TcpStream,
-    idle_timeout: Duration,
-    shutdown: watch::Receiver<bool>,
+/// Somebody who has logged in.
+pub(crate) struct Talk {
+    pub(crate) session: Session,
+    pub(crate) client: Client,
+    pub(crate) keys: ReaderKeys,
 }
 
-impl Line<'_> {
-    async fn read(&mut self) -> Option<(u8, Vec<u8>)> {
-        tokio::select! {
-            _ = self.shutdown.changed() => None,
-            read = tokio::time::timeout(self.idle_timeout, read_packet(self.stream)) => read.ok()?.ok()?,
-        }
-    }
-
-    async fn write(&mut self, bytes: &[u8]) -> bool {
-        let sent = tokio::time::timeout(self.idle_timeout, async {
-            self.stream.write_all(bytes).await?;
-            self.stream.flush().await
+impl Talk {
+    /// What a command leads to.
+    pub(crate) fn answer(&mut self, state: &DecoyState, number: u8, body: &[u8]) -> Sending {
+        let Some((&command, rest)) = body.split_first() else { return Sending { ends: true, ..Sending::default() } };
+        let budget = Budget::default();
+        let mut packets = Packets::after(number, &self.client);
+        let mut reply = Reply { packets: &mut packets, budget: &budget, wait: Duration::ZERO, detail: None };
+        let ends = !self.session.command(state, &self.keys, command, rest, self.client.many_questions, &mut reply);
+        let (wait, detail) = (reply.wait.min(TIME_LIMIT), reply.detail.map(str::to_owned));
+        let mut bytes = packets.bytes;
+        let keys = checked(state, &self.keys, &bytes).map(|keys| keys.and(budget.shown())).unwrap_or_else(|| {
+            let mut refused = Packets::after(number, &self.client);
+            refused.error(1969, "70100", "Query execution was interrupted (max_statement_time exceeded)");
+            bytes = refused.bytes;
+            KeySet::NONE
         });
-        matches!(sent.await, Ok(Ok(())))
-    }
-
-    async fn wait(&mut self, time: Duration) -> bool {
-        tokio::select! {
-            _ = self.shutdown.changed() => false,
-            () = tokio::time::sleep(time) => true,
-        }
+        bytes.shrink_to_fit();
+        Sending { bytes, wait, detail, keys, ends }
     }
 }
 
-pub(crate) async fn handle_mysql_connection(
-    stream: &mut TcpStream,
-    client_ip: IpAddr,
-    state: Arc<DecoyState>,
-    idle_timeout: Duration,
-    shutdown: watch::Receiver<bool>,
-) {
+async fn read(visit: &mut Visit, stream: &mut TcpStream) -> Option<Packet> {
+    visit.within(read_packet(stream)).await?.ok()?
+}
+
+pub(crate) async fn handle_mysql_connection(stream: &mut TcpStream, mut visit: Visit) {
+    let Some(mut talk) = login(stream, &mut visit).await else { return };
+    for _ in 0..visit.state.commands_per_session() {
+        let Some(Packet::Of(number, body)) = read(&mut visit, stream).await else { return };
+        let answer = visit.compute(move |state| {
+            let sending = talk.answer(state, number, &body);
+            (talk, sending)
+        });
+        let Some((back, sending)) = answer.await else { return };
+        talk = back;
+        if !visit.send(stream, sending, false).await { return; }
+    }
+}
+
+/// Everything up to the first command. `None` if nobody got in.
+async fn login(stream: &mut TcpStream, visit: &mut Visit) -> Option<Talk> {
     let port = stream.peer_addr().map_or(0, |addr| addr.port());
-    let mut line = Line { stream, idle_timeout, shutdown };
+    let state = std::sync::Arc::clone(&visit.state);
     let connection = state.next_mysql_conn_id();
     let salt = salt_of(&state.node_secret, connection);
     let mut hello = Packets::after(u8::MAX, &Client::default());
     hello.push(&greeting(version(&state.company), connection, &salt));
-    if !line.write(&hello.bytes).await { return; }
+    if !visit.write(stream, &hello.bytes).await { return None; }
 
-    let Some((number, body)) = line.read().await else { return };
-    let mut answer = Packets::after(number, &Client::default());
-    if number != 1 {
-        // HTTP, or another protocol.
-        record_decoy_event(&state, SERVICE_MYSQL, client_ip, "handshake", Key::None, true).await;
+    let first = read(visit, stream).await?;
+    let is_from_a_browser = first.is_from_a_browser();
+    let Packet::Of(number @ 1, body) = first else {
+        // Another protocol.
+        visit.record(if is_from_a_browser { "http_or_tls" } else { "handshake" }, Key::None, !is_from_a_browser).await;
         let mut answer = Packets::after(0, &Client::default());
         answer.error(1156, "08S01", "Got packets out of order");
-        line.write(&answer.bytes).await;
-        return;
-    }
+        visit.write(stream, &answer.bytes).await;
+        return None;
+    };
+    let mut answer = Packets::after(number, &Client::default());
     let Some(mut client) = Client::read(&body, version(&state.company)) else {
-        record_decoy_event(&state, SERVICE_MYSQL, client_ip, "handshake", Key::None, true).await;
+        visit.record("handshake", Key::None, true).await;
         answer.error(1043, "08S01", "Bad handshake");
-        line.write(&answer.bytes).await;
-        return;
+        visit.write(stream, &answer.bytes).await;
+        return None;
     };
     let mut last = number;
     if client.plugin.as_deref().is_some_and(|plugin| plugin != NATIVE) {
@@ -88,62 +99,41 @@ pub(crate) async fn handle_mysql_connection(
         body.extend_from_slice(&salt);
         body.push(0);
         answer.push(&body);
-        if !line.write(&answer.bytes).await { return; }
-        let Some((number, proof)) = line.read().await else { return };
+        let proof = if visit.write(stream, &answer.bytes).await { read(visit, stream).await } else { None };
+        let Some(Packet::Of(number, proof)) = proof else {
+            // They have named a user and tried a password, whether they stay or not.
+            visit.record("handshake", Key::None, true).await;
+            return None;
+        };
         (client.proof, last) = (proof, number);
     }
 
-    let keys = state.keys_of(client_ip);
+    let keys = state.keys_of(visit.ip);
     let app = state.company.db_user.as_str();
     let attempt = Attempt {
-        visitor: network_key(client_ip, &state.policy()), service: SERVICE_MYSQL, user: &client.user,
+        visitor: network_key(visit.ip, &state.policy()), service: visit.service, user: &client.user,
         users: &["root", "admin", app], app: (app, &keys.api_key), without_password: true,
     };
     let login = state.logins.check(&attempt, |password| proves(&client.proof, &salt, password));
-    let key = if login == Login::WithKey { Key::Used } else { Key::None };
-    record_decoy_event(&state, SERVICE_MYSQL, client_ip, "handshake", key, true).await;
+    visit.record("handshake", if login == Login::WithKey { Key::Used } else { Key::None }, true).await;
     let mut answer = Packets::after(last, &client);
     let password = match login {
         Login::Refused => {
             let using = if client.proof.is_empty() { "NO" } else { "YES" };
-            answer.error(1045, "28000", &format!("Access denied for user '{:.80}'@'{client_ip}' (using password: {using})", client.user));
-            line.write(&answer.bytes).await;
-            return;
+            answer.error(1045, "28000", &format!("Access denied for user '{:.80}'@'{}' (using password: {using})", client.user, visit.ip));
+            visit.write(stream, &answer.bytes).await;
+            return None;
         }
         Login::Guessed(password) => password,
         Login::WithKey => keys.api_key.clone(),
     };
-    let mut session = Session { user: client.user.clone(), password, host: client_ip.to_string(), port, connection, database: None, in_transaction: false, failed: None };
-    match client.database.as_deref().map(|name| session.enter(&state, name)) {
-        Some(Err((code, state, text))) => {
-            answer.error(code, state, &text);
-            line.write(&answer.bytes).await;
-            return;
-        }
-        _ => answer.ok(),
+    let mut session = Session { user: client.user.clone(), password, host: visit.ip.to_string(), port, connection, database: None, in_transaction: false, commands: 0, failed: None };
+    let entered = client.database.as_deref().map_or(Ok(()), |name| session.enter(&state, name));
+    match &entered {
+        Ok(()) => answer.ok(),
+        Err((code, state, text)) => answer.error(*code, state, text),
     }
-    if !line.write(&answer.bytes).await { return; }
-
-    for _ in 0..state.commands_per_session() {
-        let Some((number, body)) = line.read().await else { return };
-        let Some((&command, rest)) = body.split_first() else { return };
-        let mut answer = Packets::after(number, &client);
-        let mut reply = Reply { packets: &mut answer, wait: Duration::ZERO, detail: None };
-        if !session.command(&state, &keys, command, rest, client.many_questions, &mut reply) { return; }
-        let (wait, detail) = (reply.wait.min(TIME_LIMIT), reply.detail);
-        let text = String::from_utf8_lossy(&answer.bytes).into_owned();
-        // Only what the visitor sent and reads again can be refused here.
-        let allowed = state.policy().http.allowed_origin.clone();
-        if sanitize_decoy_text(&text, &allowed, "").is_empty() && !text.is_empty() {
-            answer = Packets::after(number, &client);
-            answer.error(1969, "70100", "Query execution was interrupted (max_statement_time exceeded)");
-        }
-        if let Some(detail) = detail {
-            record_decoy_event(&state, SERVICE_MYSQL, client_ip, detail, Key::shown_in(&text, &keys), false).await;
-        }
-        if !wait.is_zero() && !line.wait(wait).await { return; }
-        if !line.write(&answer.bytes).await { return; }
-    }
+    (visit.write(stream, &answer.bytes).await && entered.is_ok()).then_some(Talk { session, client, keys })
 }
 
 fn salt_of(node_secret: &[u8; 32], connection: u32) -> [u8; 20] {

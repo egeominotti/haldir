@@ -1,6 +1,6 @@
 use haldir_core::{
     ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord, ContainmentState,
-    EnforcementAction, reader_key_ids,
+    EnforcementAction, KeySet, reader_key_ids,
 };
 use haldir_enforce::save_trip;
 use haldir_storage::TripToSave;
@@ -8,12 +8,11 @@ use haldir_storage::TripToSave;
 use crate::config::now_unix_ms;
 use crate::persist::{SshState, current_actor_class};
 
-/// The numbers of the keys that `shown` marks, see [`haldir_core::ShellHost::keys_in`]. None for a
-/// proxy that stands for many people: a key would lead from each of them to all the others.
-pub(crate) fn key_ids(state: &SshState, actor_key: &ActorKey, is_unnamed: bool, shown: [bool; 3]) -> Vec<CanaryId> {
-    let Some(ip) = actor_key.ip().filter(|_| !is_unnamed) else { return Vec::new() };
-    let ids = reader_key_ids(&state.node_secret, ip);
-    ids.into_iter().zip(shown).filter_map(|(id, is_shown)| is_shown.then_some(id)).collect()
+/// The numbers of the keys that were `shown`. None for a proxy that stands for many people: a key
+/// would lead from each of them to all the others.
+pub(crate) fn key_ids(state: &SshState, actor_key: &ActorKey, is_unnamed: bool, shown: KeySet) -> Vec<CanaryId> {
+    let ip = actor_key.ip().filter(|_| !is_unnamed);
+    ip.map_or_else(Vec::new, |ip| shown.ids(reader_key_ids(&state.node_secret, ip)))
 }
 
 /// Records a command that leads to other machines or shows a key: flat SIEM telemetry, Prometheus

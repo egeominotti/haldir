@@ -37,27 +37,47 @@ pub(crate) fn object(fields: &[(&str, Value)]) -> String {
     format!("{{{}}}", fields.join(","))
 }
 
-/// `*` stands for anything and `?` for one character.
-pub(crate) fn fits(pattern: &str, text: &str) -> bool {
-    let (pattern, text): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
-    let (mut p, mut t, mut star) = (0, 0, None);
-    while t < text.len() {
-        match pattern.get(p) {
-            Some('*') => {
-                star = Some((p, t));
-                p += 1;
-            }
-            Some(c) if *c == '?' || *c == text[t] => (p, t) = (p + 1, t + 1),
-            _ => match star {
-                Some((at, from)) => {
-                    star = Some((at, from + 1));
-                    (p, t) = (at + 1, from + 1);
-                }
-                None => return false,
-            },
-        }
+/// `*` stands for anything and `?` for one character. Read once, it can be held against many names.
+pub(crate) struct Pattern {
+    chars: Vec<char>,
+    /// So many characters a name must have at least.
+    shortest: usize,
+}
+
+impl Pattern {
+    pub(crate) fn of(text: &str) -> Self {
+        let mut chars: Vec<char> = text.chars().collect();
+        // Several stars say no more than one.
+        chars.dedup_by(|a, b| *a == '*' && *b == '*');
+        Self { shortest: chars.iter().filter(|c| **c != '*').count(), chars }
     }
-    pattern[p..].iter().all(|c| *c == '*')
+
+    pub(crate) fn fits(&self, text: &str) -> bool {
+        if text.len() < self.shortest { return false; }
+        let (pattern, text): (&[char], Vec<char>) = (&self.chars, text.chars().collect());
+        let (mut p, mut t, mut star) = (0, 0, None);
+        while t < text.len() {
+            match pattern.get(p) {
+                Some('*') => {
+                    star = Some((p, t));
+                    p += 1;
+                }
+                Some(c) if *c == '?' || *c == text[t] => (p, t) = (p + 1, t + 1),
+                _ => match star {
+                    Some((at, from)) => {
+                        star = Some((at, from + 1));
+                        (p, t) = (at + 1, from + 1);
+                    }
+                    None => return false,
+                },
+            }
+        }
+        pattern[p..].iter().all(|c| *c == '*')
+    }
+}
+
+pub(crate) fn fits(pattern: &str, text: &str) -> bool {
+    Pattern::of(pattern).fits(text)
 }
 
 #[cfg(test)]
@@ -68,7 +88,7 @@ mod tests {
     fn a_pattern_fits_as_in_a_shell() {
         for (pattern, text, fit) in [
             ("*", "", true), ("*", "abc", true), ("a*", "abc", true), ("*c", "abc", true), ("a*b*c", "axxbyyc", true),
-            ("a?c", "abc", true), ("a?c", "ac", false), ("", "a", false), ("abc", "abc", true), ("*b", "abc", false),
+            ("a?c", "abc", true), ("a?c", "ac", false), ("", "a", false), ("abc", "abc", true), ("*b", "abc", false), ("a**c", "abc", true), ("**", "", true), ("??", "\u{e9}\u{e9}", true), ("??", "\u{e9}", false),
         ] {
             assert_eq!(fits(pattern, text), fit, "{pattern} {text}");
         }

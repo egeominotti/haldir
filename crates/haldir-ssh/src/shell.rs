@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use haldir_core::{
-    ActorKey, LlmTier, MAX_CHAIN_SEGMENTS, MAX_SHELL_OUTPUT_BYTES, Observation,
+    ActorKey, KeySet, LlmTier, MAX_CHAIN_SEGMENTS, MAX_SHELL_OUTPUT_BYTES, Observation,
     SafeDeceptionPayload, ScanBudget, ShellHost, VirtualFs, detect_lateral_movement_command,
 };
 use haldir_llm::{LlmError, ShellSimRequest};
@@ -36,7 +36,7 @@ pub(crate) struct SessionShell {
     seat: Option<Seat>,
     history: History,
     /// Which keys have been on the screen, see [`ShellHost::keys_in`].
-    keys_seen: [bool; 3],
+    keys_seen: KeySet,
     /// Of `sudo`, see [`password`].
     asked: Option<Asked>,
     sudo_is_open: bool,
@@ -66,7 +66,7 @@ impl SessionShell {
             host,
             seat,
             history: History::default(),
-            keys_seen: [false; 3],
+            keys_seen: KeySet::NONE,
             asked: None,
             sudo_is_open: false,
             has_terminal: false,
@@ -203,18 +203,10 @@ impl SessionShell {
     /// Saves an event if `line` is one of those that harvest keys or lead elsewhere, or if its output
     /// shows a key for the first time: a pattern opens files whose names nobody typed.
     async fn note_down(&mut self, state: &SshState, session_id: &str, actor_key: &ActorKey, line: &str, reply: &ShellReply) {
-        let typed = self.host.keys_in(line);
-        let (out, err) = (self.host.keys_in(reply.stdout.as_str()), self.host.keys_in(reply.stderr.as_str()));
-        let mut shown = [false; 3];
-        let mut is_new = false;
-        for (at, shown) in shown.iter_mut().enumerate() {
-            let has = |keys: &[bool; 3]| keys.get(at).copied().unwrap_or(false);
-            *shown = !has(&typed) && (has(&out) || has(&err));
-            is_new |= *shown && !has(&self.keys_seen);
-        }
-        for (seen, shown) in self.keys_seen.iter_mut().zip(shown) {
-            *seen |= shown;
-        }
+        let printed = self.host.keys_in(reply.stdout.as_str()).and(self.host.keys_in(reply.stderr.as_str()));
+        let shown = printed.without(self.host.keys_in(line));
+        let is_new = !shown.without(self.keys_seen).is_empty();
+        self.keys_seen = self.keys_seen.and(shown);
         let signal = detect_lateral_movement_command(line).or(is_new.then_some("credential_harvest"));
         if let Some(signal) = signal {
             let given = key_ids(state, actor_key, self.seat.is_none(), shown);

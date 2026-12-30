@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use haldir_core::{Company, Moment, ReaderKeys};
 
+use crate::sql_budget::{LOOKED_UP, MADE_UP};
 use crate::sql_table::{Cell, Column, Kind, Table};
 use crate::strangers::{Stranger, stranger};
 use crate::words::{BASE64_URL, CRYPT, random};
@@ -94,8 +95,16 @@ impl Data<'_> {
         }
     }
 
+    /// What it costs to make up the rows of a table.
+    pub(crate) fn cost(&self, layout: &Layout) -> usize {
+        let span = self.span(layout);
+        LOOKED_UP + (span.end - span.start) as usize * layout.columns.len() * MADE_UP
+    }
+
     pub(crate) fn table(&self, layout: Layout, oid: u32) -> Table {
         let span = self.span(&layout);
+        // Rows that are made up by their number hold no keys.
+        let may_hold_keys = matches!(layout.rows, Rows::Fixed(_));
         let rows = match layout.rows {
             Rows::Fixed(rows) => rows,
             Rows::Growing { every, staff, fills, .. } => span.map(|number| {
@@ -103,7 +112,7 @@ impl Data<'_> {
                 fills.iter().enumerate().map(|(place, fill)| self.cell(*fill, &format!("{} {number} {place}", layout.name), number, at, staff)).collect()
             }).collect(),
         };
-        Table { schema: if self.maria { self.company.database.clone() } else { "public".to_owned() }, name: layout.name, oid, columns: layout.columns, rows, holds: &[] }
+        Table { schema: if self.maria { self.company.database.clone() } else { "public".to_owned() }, name: layout.name, oid, columns: layout.columns, rows, holds: &[], may_hold_keys }
     }
 
     fn cell(&self, fill: Fill, what: &str, number: u64, at: u64, staff: bool) -> Cell {

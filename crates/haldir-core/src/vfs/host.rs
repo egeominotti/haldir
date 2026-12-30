@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use super::kernel::{KERNELS, Kernel};
-use crate::{Company, Machine, Moment, ReaderKeys};
+use crate::{Company, KeySet, Machine, Moment, ReaderKeys};
 
 pub(super) const HOUR: u64 = 3_600;
 pub(super) const DAY: u64 = 24 * HOUR;
@@ -209,11 +209,10 @@ impl ShellHost {
         &self.company.app.name
     }
 
-    /// Which keys of the visitor stand in `text`, as in [`ReaderKeys::found_in`]. The note has the
-    /// number of the second one.
-    pub fn keys_in(&self, text: &str) -> [bool; 3] {
-        let [aws, bearer, api_key] = self.keys.found_in(text);
-        [aws, bearer || text.contains(&self.note), api_key]
+    /// Which keys of the visitor stand in `text`. The note has the number of the bearer token.
+    pub fn keys_in(&self, text: &str) -> KeySet {
+        let shown = self.keys.shown_in(text);
+        if text.contains(&self.note) { shown.and(KeySet::BEARER) } else { shown }
     }
 
     /// Where the app lies, with its `.env` and `README.md`.

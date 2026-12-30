@@ -1,73 +1,67 @@
 //! The fake Elasticsearch.
 
-use std::net::IpAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncWriteExt, BufReader};
+use haldir_core::{KeySet, ReaderKeys};
+use tokio::io::BufReader;
 use tokio::net::TcpStream;
-use tokio::sync::watch;
 
 use crate::elastic_data::Cluster;
-use crate::elastic_facts::Version;
+use crate::elastic_facts::{Version, version};
 use crate::elastic_http::{Read, Request, pretty, read_request};
 use crate::elastic_reply::{Answer, answer};
-use crate::persist::{DecoyState, SERVICE_ELASTICSEARCH, now_unix_ms, sanitize_decoy_text};
-use crate::record::{Key, record_decoy_event};
+use crate::persist::{DecoyState, now_unix_ms, sanitize_decoy_text};
+use crate::record::Key;
+use crate::visit::{Sending, Visit};
 
-pub(crate) async fn handle_elastic_connection(
-    stream: &mut TcpStream,
-    client_ip: IpAddr,
-    state: Arc<DecoyState>,
-    idle_timeout: Duration,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let keys = state.keys_of(client_ip);
+/// How long the rest of a request that is too long may take.
+const REST_LINGER: Duration = Duration::from_millis(500);
+
+/// What a request leads to, whether it is one or not.
+pub(crate) fn respond(state: &DecoyState, keys: &ReaderKeys, read: &Read, now: u64) -> Sending {
+    let cluster = Cluster::of(&state.company, keys, now);
+    let (protocol, reply, detail, is_head, keep_alive) = match read {
+        Read::Request(request) => {
+            let (reply, detail) = reply_to(&cluster, request);
+            (request.protocol.as_str(), reply, detail, request.method == "HEAD", request.keep_alive)
+        }
+        Read::TooLong(request) => (if request.is_line { "HTTP/1.0" } else { "HTTP/1.1" }, Answer::too_long(&cluster, request.is_line), "too_long".to_owned(), false, false),
+        Read::Garbage | Read::Tls | Read::End => ("HTTP/1.0", Answer::illegal("text is empty (possibly HTTP/0.9)"), "not_http".to_owned(), false, false),
+    };
+    let allowed = state.policy().http.allowed_origin.clone();
+    // Only what the visitor sent and reads again can be refused here.
+    let checked = sanitize_decoy_text(&reply.body, &allowed, "");
+    let reply = if checked.len() == reply.body.len() { reply } else { Answer::too_hard(&cluster) };
+    let shown = if is_head { KeySet::NONE } else { keys.shown_in(&reply.body) };
+    let bytes = write_answer(protocol, &reply, cluster.version, is_head).into_bytes();
+    Sending { bytes, detail: Some(detail.to_ascii_lowercase()), keys: shown, ends: !keep_alive, ..Sending::default() }
+}
+
+pub(crate) async fn handle_elastic_connection(stream: &mut TcpStream, mut visit: Visit) {
+    let keys = visit.state.keys_of(visit.ip);
     let (read_half, mut write_half) = stream.split();
     let mut reader = BufReader::new(read_half);
     let mut enforced = false;
-    for _ in 0..state.commands_per_session() {
-        let read = tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() { return; }
-                continue;
+    let max_headers = version(&visit.state.company).max_headers();
+    for _ in 0..visit.state.commands_per_session() {
+        let read = match visit.within(read_request(&mut reader, max_headers)).await {
+            Some(Ok(Read::End) | Err(_)) | None => return,
+            Some(Ok(Read::Tls)) => return visit.record("tls_hello", Key::None, false).await,
+            Some(Ok(Read::TooLong(mut request))) => {
+                let _ = tokio::time::timeout(REST_LINGER, visit.within(request.read_rest(&mut reader))).await;
+                Read::TooLong(request)
             }
-            read = tokio::time::timeout(idle_timeout, read_request(&mut reader)) => read,
+            Some(Ok(read)) => read,
         };
-        let cluster = Cluster::of(&state.company, &keys, now_unix_ms() / 1_000);
-        let (protocol, reply, detail, is_head, any_page_can_send_it, keep_alive) = match read {
-            Ok(Ok(Read::Request(request))) => {
-                let (reply, detail) = reply_to(&cluster, &request);
-                (request.protocol, reply, detail, request.method == "HEAD", request.any_page_can_send_it, request.keep_alive)
-            }
-            Ok(Ok(Read::Tls)) => {
-                record_decoy_event(&state, SERVICE_ELASTICSEARCH, client_ip, "tls_hello", Key::None, false).await;
-                return;
-            }
-            Ok(Ok(Read::Garbage)) => ("HTTP/1.0".to_owned(), Answer::illegal("text is empty (possibly HTTP/0.9)"), "not_http".to_owned(), false, false, false),
-            Ok(Ok(Read::TooLong)) => {
-                let kind = if cluster.version.number == "7.17.9" { "too_long_frame_exception" } else { "too_long_http_line_exception" };
-                let reply = Answer::error("400 Bad Request", kind, "An HTTP line is larger than 4096 bytes.", "");
-                ("HTTP/1.1".to_owned(), reply, "too_long".to_owned(), false, false, false)
-            }
-            Ok(Ok(Read::End) | Err(_)) | Err(_) => return,
+        let any_page_can_send_it = match &read {
+            Read::Request(request) => request.any_page_can_send_it,
+            Read::TooLong(request) => request.any_page_can_send_it(),
+            _ => false,
         };
-        let allowed = state.policy().http.allowed_origin.clone();
-        // Only what the visitor sent and reads again can be refused here.
-        let checked = sanitize_decoy_text(&reply.body, &allowed, "");
-        let reply = if checked.len() == reply.body.len() { reply } else { Answer::too_hard(&cluster) };
-        let key = if is_head { Key::None } else { Key::shown_in(&reply.body, &keys) };
-        record_decoy_event(
-            &state, SERVICE_ELASTICSEARCH, client_ip, &detail.to_ascii_lowercase(), key, !any_page_can_send_it && !enforced,
-        ).await;
+        let keys = keys.clone();
+        let Some(sending) = visit.compute(move |state| respond(state, &keys, &read, now_unix_ms() / 1_000)).await else { return };
+        if !visit.send(&mut write_half, sending, !any_page_can_send_it && !enforced).await { return; }
         enforced |= !any_page_can_send_it;
-
-        let bytes = write_answer(&protocol, &reply, cluster.version, is_head);
-        let sent = tokio::time::timeout(idle_timeout, async {
-            write_half.write_all(bytes.as_bytes()).await?;
-            write_half.flush().await
-        }).await;
-        if !matches!(sent, Ok(Ok(()))) || !keep_alive { return; }
     }
 }
 
@@ -78,7 +72,7 @@ fn reply_to(cluster: &Cluster<'_>, request: &Request) -> (Answer, String) {
         return (Answer::illegal(&reason), "not_http".to_owned());
     }
     let (mut reply, params) = answer(cluster, request);
-    if params.has("pretty") || reply.pretty && params.get("pretty").is_none() { reply.body = pretty(&reply.body); }
+    if reply.is_json && (params.has("pretty") || reply.pretty && params.get("pretty").is_none()) { reply.body = pretty(&reply.body); }
     let path = request.target.split('?').next().unwrap_or_default();
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     let what = match (request.method.as_str(), parts.as_slice()) {

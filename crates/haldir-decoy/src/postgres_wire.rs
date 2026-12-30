@@ -97,19 +97,24 @@ pub(crate) fn head(output: &Output, formats: &[u16]) -> Vec<u8> {
     body
 }
 
-/// `None` if a value has a binary form that is not known here.
-pub(crate) fn row(output: &Output, cells: &[Cell], formats: &[u16]) -> Option<Vec<u8>> {
-    let mut body = (cells.len() as u16).to_be_bytes().to_vec();
+/// Writes one row. `None` if a value has a binary form that is not known here.
+pub(crate) fn push_row(out: &mut Vec<u8>, output: &Output, cells: &[Cell], formats: &[u16]) -> Option<()> {
+    let from = out.len();
+    out.extend_from_slice(&[b'D', 0, 0, 0, 0]);
+    out.extend_from_slice(&(cells.len() as u16).to_be_bytes());
     for (at, cell) in cells.iter().enumerate() {
         let Some(text) = cell else {
-            body.extend_from_slice(&(-1i32).to_be_bytes());
+            out.extend_from_slice(&(-1i32).to_be_bytes());
             continue;
         };
-        let bytes = if is_binary(formats, at) { binary(output.columns.get(at)?.kind, text)? } else { text.clone().into_bytes() };
-        body.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-        body.extend_from_slice(&bytes);
+        let other = if is_binary(formats, at) { Some(binary(output.columns.get(at)?.kind, text)?) } else { None };
+        let bytes = other.as_deref().unwrap_or(text.as_bytes());
+        out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        out.extend_from_slice(bytes);
     }
-    Some(body)
+    let size = (out.len() - from - 1) as u32;
+    out.get_mut(from + 1..from + 5)?.copy_from_slice(&size.to_be_bytes());
+    Some(())
 }
 
 fn binary(kind: Kind, text: &str) -> Option<Vec<u8>> {

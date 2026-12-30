@@ -870,7 +870,7 @@ async fn test_a_stronger_ban_is_saved_whatever_the_client_did_before() {
     };
     ping().await;
     assert_eq!(local_verdict(&h), BanVerdict::Tarpit);
-    while h.ban_table.may_save_event(IpAddr::V4(Ipv4Addr::LOCALHOST), now_ms()) {}
+    while h.ban_table.may_save_event(IpAddr::V4(Ipv4Addr::LOCALHOST), now_ms(), &[]) {}
     // Of two bans dated in the same millisecond the ban table keeps the tarpit on purpose.
     tokio::time::sleep(Duration::from_millis(5)).await;
     for _ in 0..3 {

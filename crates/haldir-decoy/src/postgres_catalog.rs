@@ -3,23 +3,20 @@
 use std::cell::Cell as Shared;
 use std::time::Duration;
 
+use haldir_core::KeySet;
+
 use crate::persist::DecoyState;
-use crate::postgres_facts::{Release, copier};
+use crate::postgres_facts::Release;
 use crate::postgres_reply::Session;
-use crate::postgres_wire::stored;
+use crate::postgres_users::ROLES;
+use crate::sql_budget::{Budget, LISTED, LOOKED_UP};
 use crate::sql_data::{Data, Layout};
 use crate::sql_parse::Fault;
 use crate::sql_run::{Value, World};
 use crate::sql_table::{Cell, Column, Kind, Table, text};
 
 /// The first number that a new object gets.
-const FIRST_OID: u32 = 16_384;
-/// Roles that every server of these versions has.
-const ROLES: [(u32, &str); 8] = [
-    (3373, "pg_monitor"), (3374, "pg_read_all_settings"), (3375, "pg_read_all_stats"), (3377, "pg_stat_scan_tables"),
-    (4569, "pg_read_server_files"), (4570, "pg_write_server_files"), (4571, "pg_execute_server_program"), (4200, "pg_signal_backend"),
-];
-
+pub(crate) const FIRST_OID: u32 = 16_384;
 type Rows = Vec<Vec<(&'static str, Cell)>>;
 
 pub(crate) struct Pg<'a> {
@@ -30,6 +27,14 @@ pub(crate) struct Pg<'a> {
     /// How long the question takes.
     pub(crate) wait: Shared<Duration>,
     pub(crate) question: &'a str,
+    pub(crate) budget: &'a Budget,
+}
+
+/// Where a table was found.
+pub(crate) enum Found {
+    /// A line of the catalog, with the schema.
+    Listed(&'static str, String),
+    Own(u32, Layout),
 }
 
 impl Pg<'_> {
@@ -39,28 +44,6 @@ impl Pg<'_> {
 
     pub(crate) fn flag(on: bool) -> Cell {
         text(if on { "t" } else { "f" })
-    }
-
-    /// Number, name and password of those who may log in.
-    fn users(&self) -> Vec<(u32, String, String)> {
-        let company = self.data.company;
-        let own = |user: &str, other: String| if user == self.session.user { stored(user, &self.session.password) } else { other };
-        let made = |user: &str| format!("md5{}", company.hex(&format!("pg {user}"), 32));
-        let mut all = vec![(10, "postgres".to_owned(), own("postgres", made("postgres")))];
-        all.push((FIRST_OID + 1, company.db_user.clone(), own(&company.db_user, stored(&company.db_user, &self.data.keys.api_key))));
-        if self.session.user == "admin" { all.push((FIRST_OID + 2, "admin".to_owned(), own("admin", String::new()))); }
-        let copier = copier(company);
-        all.push((FIRST_OID + 3, copier.to_owned(), made(copier)));
-        all
-    }
-
-    pub(crate) fn known_user(&self, name: &str) -> bool {
-        ROLES.iter().any(|(_, known)| *known == name) || self.users().iter().any(|(_, known, _)| known == name)
-    }
-
-    pub(crate) fn user_by_oid(&self, oid: u32) -> Option<String> {
-        ROLES.into_iter().find(|(number, _)| *number == oid).map(|(_, name)| name.to_owned())
-            .or_else(|| self.users().into_iter().find(|(number, ..)| *number == oid).map(|(_, name, _)| name))
     }
 
     /// The tables of the company with their numbers. They stand in one database only.
@@ -84,17 +67,6 @@ impl Pg<'_> {
             all.push(("public", layout.name, "r", oid));
         }
         all
-    }
-
-    fn role(&self, oid: u32, name: &str, password: Cell) -> Vec<(&'static str, Cell)> {
-        let on = |on: bool| Self::flag(on);
-        let (root, login) = (name == "postgres" || name == "admin", oid == 10 || oid >= FIRST_OID);
-        let copies = root || self.users().last().is_some_and(|(_, last, _)| last == name);
-        vec![
-            ("oid", text(oid)), ("rolname", text(name)), ("rolsuper", on(root)), ("rolinherit", on(true)), ("rolcreaterole", on(root)), ("rolcreatedb", on(root)), ("rolcanlogin", on(login)), ("rolreplication", on(copies)),
-            ("rolbypassrls", on(root)), ("rolconnlimit", text(-1)), ("rolpassword", password.clone()), ("rolvaliduntil", None), ("rolconfig", None),
-            ("usename", text(name)), ("usesysid", text(oid)), ("usecreatedb", on(root)), ("usesuper", on(root)), ("userepl", on(copies)), ("usebypassrls", on(root)), ("passwd", password), ("valuntil", None), ("useconfig", None),
-        ]
     }
 
     fn processes(&self) -> Rows {
@@ -125,6 +97,16 @@ impl Pg<'_> {
     pub(crate) fn databases(&self) -> Vec<(u32, String)> {
         let last = if self.release.is_12() { 13_464 } else { 13_529 };
         vec![(last + 1, "postgres".to_owned()), (FIRST_OID, self.data.company.database.clone()), (1, "template1".to_owned()), (last, "template0".to_owned())]
+    }
+
+    /// Whether there is such a table, without a look at its rows.
+    pub(crate) fn found(&self, schema: Option<&str>, name: &str, at: usize) -> Result<Found, Fault> {
+        self.budget.work(LOOKED_UP)?;
+        let wanted = schema.unwrap_or("pg_catalog");
+        let line = self.release.catalog().lines().find(|line| line.strip_prefix(wanted).and_then(|rest| rest.strip_prefix(' ')?.strip_prefix(name)).is_some_and(|rest| rest.starts_with(' ')));
+        if let Some(line) = line { return Ok(Found::Listed(line, wanted.to_owned())); }
+        let own = self.own().into_iter().find(|(_, layout)| layout.name == name && schema.is_none_or(|schema| schema == "public"));
+        own.map(|(oid, layout)| Found::Own(oid, layout)).ok_or_else(|| Fault::NoTable(schema.map(str::to_owned), name.to_owned(), at))
     }
 
     fn list(&self, name: &str) -> Option<Rows> {
@@ -170,7 +152,8 @@ impl Pg<'_> {
                 ("self_referencing_column_name", None), ("reference_generation", None), ("user_defined_type_catalog", None), ("user_defined_type_schema", None), ("user_defined_type_name", None),
                 ("is_insertable_into", text(if kind == "r" { "YES" } else { "NO" })), ("is_typed", text("NO")), ("commit_action", None),
             ]).collect(),
-            "columns" => self.columns(),
+            // Of a database that only has the lists of the system, all columns are columns of those.
+            "columns" => Some(self.columns()).filter(|rows| !rows.is_empty())?,
             "pg_settings" => self.release.settings(company).filter(|(name, ..)| self.is_admin() || !SECRET.contains(name))
                 .map(|(name, _, value, unit)| vec![("name", text(name)), ("setting", Some(self.session.setting(name).map_or(value, str::to_owned))), ("unit", unit.map(str::to_owned))]).collect(),
             "pg_stat_activity" => self.processes(),
@@ -226,7 +209,7 @@ pub(crate) const SECRET: [&str; 14] = [
     "config_file", "data_directory", "dynamic_library_path", "external_pid_file", "hba_file", "ident_file", "krb_server_keyfile", "log_directory", "log_filename", "primary_conninfo", "primary_slot_name",
     "session_preload_libraries", "shared_preload_libraries", "unix_socket_directories",
 ];
-const FOR_ADMINS: [&str; 6] = ["pg_authid", "pg_shadow", "pg_hba_file_rules", "pg_file_settings", "pg_largeobject", "pg_statistic"];
+pub(crate) const FOR_ADMINS: [&str; 6] = ["pg_authid", "pg_shadow", "pg_hba_file_rules", "pg_file_settings", "pg_largeobject", "pg_statistic"];
 
 impl World for Pg<'_> {
     fn maria(&self) -> bool {
@@ -234,14 +217,14 @@ impl World for Pg<'_> {
     }
 
     fn table(&self, schema: Option<&str>, name: &str, at: usize) -> Result<Table, Fault> {
-        let wanted = schema.unwrap_or("pg_catalog");
-        let line = self.release.catalog().lines().find(|line| line.strip_prefix(wanted).and_then(|rest| rest.strip_prefix(' ')?.strip_prefix(name)).is_some_and(|rest| rest.starts_with(' ')));
-        let Some(line) = line else {
-            if schema.is_none_or(|schema| schema == "public") && let Some((oid, layout)) = self.own().into_iter().find(|(_, layout)| layout.name == name) {
+        let (line, wanted) = match self.found(schema, name, at)? {
+            Found::Own(oid, layout) => {
+                self.budget.work(self.data.cost(&layout))?;
                 return Ok(self.data.table(layout, oid));
             }
-            return Err(Fault::NoTable(schema.map(str::to_owned), name.to_owned(), at));
+            Found::Listed(line, schema) => (line, schema),
         };
+        self.budget.work(LISTED)?;
         let mut parts = line.split(' ').skip(2);
         let (kind, oid, columns) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
         if FOR_ADMINS.contains(&name) && !self.is_admin() {
@@ -255,7 +238,7 @@ impl World for Pg<'_> {
         if columns.is_empty() { return Err(Fault::TooHard); }
         let holds: &[&str] = if name == "pg_class" { &["pg_namespace", "pg_roles", "pg_user", "pg_authid", "pg_am"] } else { &[] };
         if !holds.is_empty() { columns.extend(["nspname", "rolname", "usename", "amname"].map(|name| Column::new(name, Kind::Name))); }
-        let mut table = Table { schema: wanted.to_owned(), name: name.to_owned(), oid: oid.parse().unwrap_or(0), columns, holds, ..Table::default() };
+        let mut table = Table { schema: wanted, name: name.to_owned(), oid: oid.parse().unwrap_or(0), columns, holds, ..Table::default() };
         // Nobody copies from a copy.
         if matches!(name, "pg_stat_replication" | "pg_largeobject" | "pg_largeobject_metadata" | "pg_replication_slots" | "pg_prepared_xacts" | "pg_cursors") { return Ok(table); }
         let rows = self.list(name).ok_or(Fault::TooHard)?;
@@ -273,5 +256,13 @@ impl World for Pg<'_> {
 
     fn function(&self, name: &str, args: &[Value], at: usize) -> Result<Value, Fault> {
         self.call(name, args, at)
+    }
+
+    fn budget(&self) -> &Budget {
+        self.budget
+    }
+
+    fn keys_in(&self, text: &str) -> KeySet {
+        self.data.keys.shown_in(text)
     }
 }

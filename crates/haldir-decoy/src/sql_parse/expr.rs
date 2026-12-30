@@ -69,15 +69,33 @@ impl Parser<'_> {
         if not { Err(self.syntax()) } else { Ok(left) }
     }
 
+    /// In PostgreSQL `||` binds less than `+`. In MariaDB it is another word for `OR`.
     fn sum(&mut self) -> Result<Expr, Fault> {
+        let mut left = self.sum_of_numbers()?;
+        while !self.maria && self.eat("||") {
+            self.one_more_sign()?;
+            left = Expr::Binary("||", left.into(), self.sum_of_numbers()?.into());
+        }
+        if self.peek().is_some_and(|word| ["[", "->", "^", "|", "&"].iter().any(|sign| word.is(sign))) { return Err(Fault::TooHard); }
+        Ok(left)
+    }
+
+    fn sum_of_numbers(&mut self) -> Result<Expr, Fault> {
+        let mut left = self.product()?;
+        loop {
+            let sign = if self.eat("+") { "+" } else if self.eat("-") { "-" } else { return Ok(left) };
+            self.one_more_sign()?;
+            left = Expr::Binary(sign, left.into(), self.product()?.into());
+        }
+    }
+
+    fn product(&mut self) -> Result<Expr, Fault> {
         let mut left = self.atom()?;
         loop {
-            let sign = if self.eat("+") { "+" } else if self.eat("-") { "-" } else if self.eat("*") { "*" } else if !self.maria && self.eat("||") { "||" } else { break };
+            let sign = if self.eat("*") { "*" } else if self.eat("/") { "/" } else if self.eat("%") || self.maria && self.eat("MOD") { "%" } else if self.maria && self.eat("DIV") { "DIV" } else { return Ok(left) };
             self.one_more_sign()?;
             left = Expr::Binary(sign, left.into(), self.atom()?.into());
         }
-        if self.peek().is_some_and(|word| ["/", "%", "[", "->", "^", "|", "&"].iter().any(|sign| word.is(sign))) { return Err(Fault::TooHard); }
-        Ok(left)
     }
 
     /// The rest of a list after its bracket.
@@ -112,12 +130,13 @@ impl Parser<'_> {
                 self.expect(")")?;
                 inner
             }
-            Sort::Sign if word.text == "-" => {
+            Sort::Sign if word.text == "-" || word.text == "+" => {
                 self.at += 1;
                 self.one_more_sign()?;
-                match self.atom()? {
-                    Expr::Number(number) => Expr::Number(if let Some(positive) = number.strip_prefix('-') { positive.to_owned() } else { format!("-{number}") }),
-                    _ => return Err(Fault::TooHard),
+                match (self.atom()?, word.text == "-") {
+                    (Expr::Number(number), true) => Expr::Number(if let Some(positive) = number.strip_prefix('-') { positive.to_owned() } else { format!("-{number}") }),
+                    (inner, true) => Expr::Binary("-", Expr::Number("0".to_owned()).into(), inner.into()),
+                    (inner, false) => inner,
                 }
             }
             // A variable of the session. Nobody has set it.

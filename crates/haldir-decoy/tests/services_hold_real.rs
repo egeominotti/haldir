@@ -438,12 +438,15 @@ async fn what_programs_ask_is_understood() {
     node.stop().await;
 }
 
-/// A short question can ask for much: texts that double, chains and nests of signs, very wide rows.
+/// A short question can ask for much: texts that double, chains and nests of signs, very wide rows, long lists to compare
+/// with. How long exactly each kind takes is measured in `what_a_visitor_costs_real.rs`, together with every function.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_short_question_costs_little() {
     let node = Node::number(135);
     let nest = |open: &str, inner: &str, close: &str, depth: usize| format!("SELECT {}{inner}{}", open.repeat(depth), close.repeat(depth));
     let long = "a".repeat(1_500);
+    // Both databases have this list, with hundreds of rows in MariaDB.
+    let settings = "information_schema.columns";
     let questions = [
         nest("hex(", &format!("'{long}'"), ")", 22),
         nest("replace(", "'aaaaaaaaaaaaaaaa'", ",'a','aaaaaaaaaaaaaaaa')", 20),
@@ -462,6 +465,9 @@ async fn a_short_question_costs_little() {
         "SELECT sum(9223372036854775807) FROM information_schema.columns".to_owned(),
         format!("SELECT {} FROM information_schema.columns", vec!["@@port"; 190].join(",")),
         format!("SELECT {} FROM information_schema.columns", vec!["'pg_class'::regclass"; 150].join(",")),
+        format!("SELECT count(*) FROM {settings} WHERE {} IN ({})", nest("replace(", "'aaaaaaaaaaaaaaaa'", ",'a','\u{130}\u{130}\u{130}\u{130}\u{130}\u{130}\u{130}\u{130}')", 3).replacen("SELECT ", "", 1), vec!["'a'"; 800].join(",")),
+        format!("SELECT count(*) FROM {settings} WHERE CASE '{long}' {} END", vec!["WHEN 'a' THEN 1"; 140].join(" ")),
+        format!("SELECT count(*) FROM {settings} WHERE '{}' IN ({})", "7".repeat(1_500), vec!["7"; 1_100].join(",")),
     ];
     for question in &questions {
         let start = question.get(..60).unwrap_or(question);

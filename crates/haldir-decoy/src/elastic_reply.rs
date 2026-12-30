@@ -8,7 +8,7 @@ use crate::elastic_data::{Cluster, Index};
 use crate::elastic_facts::cat_list;
 use crate::elastic_http::{Request, decoded};
 use crate::elastic_search::search;
-use crate::words::{fits, object};
+use crate::words::{Pattern, object};
 
 const READ_ONLY: &str = "blocked by: [FORBIDDEN/6/cluster read-only (api)];";
 
@@ -44,10 +44,17 @@ impl Answer {
         Self::error("400 Bad Request", "illegal_argument_exception", reason, "")
     }
 
+    /// For a request whose first line or whose headers are too long.
+    pub(crate) fn too_long(cluster: &Cluster<'_>, is_line: bool) -> Self {
+        let kind = if cluster.version.number == "7.17.9" { "too_long_frame_exception" } else if is_line { "too_long_http_line_exception" } else { "too_long_http_header_exception" };
+        let reason = if is_line { "An HTTP line is larger than 4096 bytes.".to_owned() } else { format!("HTTP header is larger than {} bytes.", cluster.version.max_headers()) };
+        Self::error("400 Bad Request", kind, &reason, "")
+    }
+
     /// What a small cluster says about a question that would take too much memory.
     pub(crate) fn too_hard(cluster: &Cluster<'_>) -> Self {
         let limit = cluster.company.choose("elastic heap", [1_020_054_732u64, 2_040_109_465, 4_080_218_931]);
-        let used = limit + cluster.now % 7_919 * 1_021;
+        let used = limit + (cluster.company.number("elastic too much", 0, 7_919) + cluster.now) % 7_919 * 1_021;
         let reason = format!(
             "[parent] Data too large, data for [<http_request>] would be [{used}/{}], which is larger than the limit of [{limit}/{}], real usage: [{used}/{}], new bytes reserved: [0/0b], usages [eql_sequence=0/0b, fielddata=0/0b, request=0/0b, inflight_requests=0/0b, model_inference=0/0b]",
             human(used), human(limit), human(used)
@@ -93,7 +100,8 @@ fn chosen<'c>(cluster: &'c Cluster<'_>, wanted: &str) -> Result<Vec<&'c Index>, 
         }
         if !name.contains('*') && !cluster.indices.iter().any(|index| index.name == name) { return Err(missing_index(name, "index_or_alias")); }
     }
-    Ok(cluster.indices.iter().filter(|index| wanted.split(',').take(20).any(|name| fits(name, &index.name))).collect())
+    let wanted: Vec<Pattern> = wanted.split(',').take(20).map(Pattern::of).collect();
+    Ok(cluster.indices.iter().filter(|index| wanted.iter().any(|name| name.fits(&index.name))).collect())
 }
 
 fn wrong_method(cluster: &Cluster<'_>, request: &Request, allowed: &[&'static str]) -> Answer {
@@ -154,7 +162,7 @@ fn read(cluster: &Cluster<'_>, request: &Request, path: &[&str], params: &Params
         ["_snapshot"] => Answer::json("{}".to_owned()),
         ["_search", "scroll"] => {
             const REASON: &str = "No search context found for id [";
-            let number = cluster.now % 9_973;
+            let number = cluster.company.number("elastic scroll", 0, 9_973) + cluster.now % 9_973;
             return Err(Answer::error("404 Not Found", "search_context_missing_exception", &format!("{REASON}{number}]"), ""));
         }
         ["_msearch"] if !request.body.ends_with('\n') => return Err(Answer::illegal("The msearch request must be terminated by a newline [\n]")),

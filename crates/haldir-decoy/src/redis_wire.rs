@@ -123,7 +123,11 @@ async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R, too_long: &'static s
     let mut limited = (&mut *reader).take(MAX_LINE_BYTES as u64 + 1);
     limited.read_until(b'\n', &mut line).await?;
     if line.is_empty() { return Ok(None); }
-    if line.len() > MAX_LINE_BYTES { return Err(Bad::Protocol(too_long)); }
+    if line.len() > MAX_LINE_BYTES {
+        // The end, where HTTP names itself, is not here.
+        let is_http = ["GET /", "HEAD /", "POST /", "OPTIONS /"].iter().any(|start| line.starts_with(start.as_bytes()));
+        return Err(if is_http { Bad::Browser } else { Bad::Protocol(too_long) });
+    }
     while matches!(line.last(), Some(b'\n' | b'\r')) { line.pop(); }
     Ok(Some(String::from_utf8_lossy(&line).into_owned()))
 }

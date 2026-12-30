@@ -15,7 +15,7 @@ pub(crate) enum Stored {
 pub(crate) struct Entry {
     pub(crate) name: String,
     pub(crate) value: Stored,
-    /// Seconds that are left.
+    /// Milliseconds that are left.
     pub(crate) ttl: Option<u64>,
 }
 
@@ -34,7 +34,8 @@ pub(crate) fn aws_names(company: &Company, what: &str) -> (&'static str, &'stati
     ])
 }
 
-pub(crate) fn entries(company: &Company, keys: &ReaderKeys, now: u64) -> Vec<Entry> {
+pub(crate) fn entries(company: &Company, keys: &ReaderKeys, now_ms: u64) -> Vec<Entry> {
+    let now = now_ms / 1_000;
     let (name, service) = (&company.name, company.service);
     let sign = company.choose("redis names", [":", ":", "-", ".", "/", "_"]);
     let short = name.get(..3).unwrap_or("app");
@@ -42,7 +43,7 @@ pub(crate) fn entries(company: &Company, keys: &ReaderKeys, now: u64) -> Vec<Ent
     let key = |parts: &[&str]| parts.join(sign);
     let [admin, operator, clerk, helper] = &company.people;
     // Each entry runs out at the same point in time, whoever asks and whenever.
-    let left = |what: &str, every: u64| every - (now + company.number(what, 0, every)) % every;
+    let left = |what: &str, every: u64| every * 1_000 - (now_ms + company.number(what, 0, every) * 1_000) % (every * 1_000);
     // One value as an object of JSON on one node, as a hash on another.
     let value = |what: &str, fields: Vec<(&str, Value)>| {
         if company.number(what, 0, 3) == 0 {
@@ -92,11 +93,11 @@ pub(crate) fn entries(company: &Company, keys: &ReaderKeys, now: u64) -> Vec<Ent
         ]) },
     ];
     // Things without a key in them, as a cache mostly holds.
-    let count = now / 60 * company.number("redis count", 1, 9) % 100_000;
+    let count = (company.number("redis count start", 0, 100_000) + now / 60 * company.number("redis count", 1, 9)) % 100_000;
     let day = Moment::at(now).day();
     let more = [
         Entry { name: key(&[first, "queue", company.choose("redis queue", ["mail", "exports", "invoices", "events"])]), ttl: None, value: Stored::Text((count % 40).to_string()) },
-        Entry { name: key(&[first, "hits", &day]), ttl: Some(86_400 - now % 86_400 + 3_600), value: Stored::Text(count.to_string()) },
+        Entry { name: key(&[first, "hits", &day]), ttl: Some(90_000_000 - now_ms % 86_400_000), value: Stored::Text(count.to_string()) },
         Entry { name: key(&[first, "user", &clerk.login]), ttl: Some(left("redis profile", 3_600)), value: Stored::Text(object(&[("name", clerk.full_name().into()), ("mail", company.mail(clerk).into())])) },
         Entry { name: key(&[first, "lock", company.choose("redis lock", ["cron", "deploy", "sync", "reindex"])]), ttl: Some(left("redis lock", 600)), value: Stored::Text(company.app.name.clone()) },
         Entry { name: key(&[first, "user", &helper.login]), ttl: Some(left("redis helper", 3_600)), value: Stored::Hash(vec![("name".to_owned(), helper.full_name()), ("team".to_owned(), helper.role.to_owned())]) },

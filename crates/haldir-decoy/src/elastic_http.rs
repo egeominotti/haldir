@@ -4,10 +4,11 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 
 use crate::server::{MAX_LINE_BYTES, TLS_HANDSHAKE};
 
-const MAX_HEAD_BYTES: usize = 8 * 1024;
-/// More of a body is read and thrown away, up to a limit where the connection ends.
-const MAX_BODY_BYTES: usize = 8 * 1024;
+/// Longer questions than real programs send. More of a body is read and thrown away, up to a limit where the connection ends.
+const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_IGNORED_BYTES: u64 = 256 * 1024;
+/// So much of a line is enough to know the header.
+const MAX_KEPT_LINE: usize = 256;
 
 pub(crate) struct Request {
     pub(crate) method: String,
@@ -17,6 +18,8 @@ pub(crate) struct Request {
     pub(crate) json: bool,
     pub(crate) content_type: String,
     pub(crate) body: String,
+    /// The body was longer than what is here.
+    pub(crate) is_cut: bool,
     pub(crate) keep_alive: bool,
     pub(crate) any_page_can_send_it: bool,
 }
@@ -26,26 +29,67 @@ pub(crate) enum Read {
     Tls,
     /// Something that is not HTTP.
     Garbage,
-    TooLong,
+    TooLong(Long),
     End,
 }
 
-pub(crate) async fn read_request<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Result<Read> {
+/// The beginning of a request whose first line or whose headers are too long.
+pub(crate) struct Long {
+    /// It is the first line.
+    pub(crate) is_line: bool,
+    head: Vec<u8>,
+    /// The end of the headers was reached.
+    is_whole: bool,
+}
+
+impl Long {
+    /// Reads on, to know who sent this. Whoever sends no end is judged by what is there.
+    pub(crate) async fn read_rest<R: AsyncBufRead + Unpin>(&mut self, reader: &mut R) {
+        let mut rest = reader.take(MAX_IGNORED_BYTES);
+        // What follows of the line that was too long says nothing.
+        let mut is_cut = !self.head.ends_with(b"\n");
+        if is_cut { self.head.push(b'\n'); }
+        let mut line = Vec::new();
+        while let Ok(1..) = (&mut rest).take(MAX_LINE_BYTES as u64).read_until(b'\n', &mut line).await {
+            if !is_cut && (line == b"\r\n" || line == b"\n") { return self.is_whole = true; }
+            let has_end = line.ends_with(b"\n");
+            if !is_cut && self.head.len() < MAX_BODY_BYTES {
+                self.head.extend_from_slice(line.get(..MAX_KEPT_LINE).unwrap_or(line.trim_ascii_end()));
+                self.head.push(b'\n');
+            }
+            is_cut = !has_end;
+            line.clear();
+        }
+    }
+
+    pub(crate) fn any_page_can_send_it(&self) -> bool {
+        let head = String::from_utf8_lossy(&self.head);
+        let method = head.split_ascii_whitespace().next().unwrap_or_default().to_ascii_uppercase();
+        if self.is_whole || headers(&head).any(|(name, _)| name == "user-agent") { return any_page_can_send(&method, &head); }
+        matches!(method.as_str(), "GET" | "HEAD" | "POST" | "OPTIONS")
+    }
+}
+
+/// `max_headers` is the limit of the version, which counts the lines behind the first one.
+pub(crate) async fn read_request<R: AsyncBufRead + Unpin>(reader: &mut R, max_headers: usize) -> std::io::Result<Read> {
     if reader.fill_buf().await?.starts_with(&TLS_HANDSHAKE) { return Ok(Read::Tls); }
-    let mut head = Vec::with_capacity(512);
+    let (mut head, mut limit) = (Vec::with_capacity(512), MAX_LINE_BYTES + 1);
     loop {
         let before = head.len();
-        let room = (MAX_HEAD_BYTES + 1 - before) as u64;
-        let read = (&mut *reader).take(room).read_until(b'\n', &mut head).await?;
-        let line = head.get(before..).unwrap_or_default();
+        let read = (&mut *reader).take((limit + 1 - before) as u64).read_until(b'\n', &mut head).await?;
         if read == 0 {
             if before == 0 { return Ok(Read::End); }
             break;
         }
-        if head.len() > MAX_HEAD_BYTES || before == 0 && read > MAX_LINE_BYTES { return Ok(Read::TooLong); }
+        if head.len() > limit { return Ok(Read::TooLong(Long { is_line: before == 0, head, is_whole: false })); }
+        if before == 0 { limit = head.len() + max_headers; }
+        let line = head.get(before..).unwrap_or_default();
         if line == b"\r\n" || line == b"\n" {
             // Netty passes over empty lines before a request.
-            if before == 0 { head.clear(); continue; }
+            if before == 0 {
+                (head, limit) = (Vec::new(), MAX_LINE_BYTES + 1);
+                continue;
+            }
             break;
         }
     }
@@ -64,15 +108,17 @@ pub(crate) async fn read_request<R: AsyncBufRead + Unpin>(reader: &mut R) -> std
     let mut request = Request {
         any_page_can_send_it: any_page_can_send(&method.to_ascii_uppercase(), &head),
         method: method.to_owned(), target: target.to_owned(), protocol: protocol.to_owned(),
-        json: essence.ends_with("json") || essence.starts_with("application/x-ndjson"), content_type: essence, body: String::new(),
+        json: essence.ends_with("json") || essence.starts_with("application/x-ndjson"), content_type: essence, body: String::new(), is_cut: false,
         keep_alive: if protocol == "HTTP/1.0" { connection == "keep-alive" } else { connection != "close" },
     };
     let mut body = Vec::new();
     if chunked {
         request.keep_alive &= read_chunks(reader, &mut body).await?;
+        request.is_cut = body.len() >= MAX_BODY_BYTES;
     } else {
         // The end of a body that is too long is not looked for, so nothing can follow it.
         request.keep_alive &= size <= MAX_IGNORED_BYTES;
+        request.is_cut = size > MAX_BODY_BYTES as u64;
         (&mut *reader).take(size.min(MAX_BODY_BYTES as u64)).read_to_end(&mut body).await?;
         let mut rest = (&mut *reader).take(size.min(MAX_IGNORED_BYTES).saturating_sub(MAX_BODY_BYTES as u64));
         tokio::io::copy_buf(&mut rest, &mut tokio::io::sink()).await?;

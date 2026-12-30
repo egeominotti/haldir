@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use haldir_core::{CanaryId, Moment, reader_key_ids};
 use visitor_support::mysql::Mysql;
-use visitor_support::phrases::shared;
+use visitor_support::phrases::{shared, shared_numbers};
 use visitor_support::postgres::Postgres;
 use visitor_support::{ANNA, BEN, Node, get, http, http_engine, redis, send};
 
@@ -59,7 +59,23 @@ const REAL: &[(&str, &[&str])] = &[
         "pg_monitor", "pg_read_all_settings", "pg_read_all_stats", "pg_stat_scan_tables", "pg_read_server_files", "pg_write_server_files", "pg_execute_server_program", "pg_signal_backend",
     ]),
     ("its directory", &["/var/lib/postgresql/data"]),
+    ("what MariaDB counts and tells of each table", &[
+        "Aborted_connects", "Com_select", "Max_used_connections", "Open_tables", "Opened_tables", "Slow_queries", "Threads_cached", "Threads_connected", "Threads_created", "Threads_running", "Uptime_since_flush_status",
+        "Avg_row_length", "Data_length", "Max_data_length", "Index_length", "Data_free", "Create_time", "Update_time", "Check_time", "Create_options", "Max_index_length", "Row_format", "Auto_increment",
+    ]),
     ("the time stamp that Beats and Logstash write into every document", &["@timestamp"]),
+];
+
+/// Numbers that stand in the answers of every real server of these versions, or that the question decides.
+const REAL_NUMBERS: &[&str] = &[
+    "active_shards_percent_as_number 100", "ignore_above 256", "value 10000",
+    // The error about an index that is not there, whose name this test has chosen.
+    "length 407", "status 404",
+    // The list of the clients shows the question itself and the address of this visitor.
+    "addr 127", "mem 10", "qbuf 26", "root 127",
+    // How bcrypt begins, sizes of columns as programs choose them, and the main version of all these servers.
+    "2a 10", "bigint 20", "decimal 10", "innodb 10", "int 11", "varchar 120", "varchar 190", "varchar 20", "varchar 24", "varchar 255", "varchar 32", "varchar 64", "varchar 80",
+    "debian 13", "postgresql 13", "server_version 13",
 ];
 
 /// Settings and lists of real servers, as the decoy keeps them.
@@ -90,11 +106,14 @@ async fn first_look(node: &Node) -> [String; 4] {
     let mut tables = maria.version.clone() + "\n";
     for query in [
         "SELECT @@version_comment LIMIT 1", "SELECT VERSION()", "SHOW DATABASES", "SELECT USER()", "SHOW VARIABLES LIKE 'version%'",
-        "SHOW GRANTS", "SELECT user, host FROM mysql.user", "SELECT @@hostname, @@datadir", "SHOW PROCESSLIST",
+        "SHOW GRANTS", "SELECT user, host FROM mysql.user", "SELECT @@hostname, @@datadir", "SHOW PROCESSLIST", "SHOW GLOBAL STATUS LIKE '%'", 
     ] {
         tables += &maria.must(query).await.text();
     }
+    let status = maria.must(&format!("SHOW TABLE STATUS FROM {}", node.company.database)).await.text();
     maria.must(&format!("USE {}", node.company.database)).await;
+    assert_eq!(status, maria.must("SHOW TABLE STATUS").await.text());
+    tables += &status;
     for table in maria.must("SHOW TABLES").await.first() {
         tables += &format!("{table}\n{}", maria.must(&format!("DESCRIBE {table}")).await.text());
         tables += &maria.must(&format!("SELECT * FROM {table}")).await.text();
@@ -130,12 +149,43 @@ async fn what_haldir_made_up_is_not_the_same_on_most_nodes() {
         let kinds: BTreeSet<_> = answers.iter().collect();
         assert_eq!(kinds.len(), nodes.len(), "{service}: two nodes answer the same");
         assert!(!answers.concat().to_ascii_lowercase().contains("haldir"), "{service} names the product");
+        // The clock of Redis is the time, so all of them tell the same one.
+        found.extend(shared_numbers(answers, REAL_NUMBERS, RECORDED).into_iter().filter(|number| !number.starts_with("lru_clock ")).map(|number| format!("{service}, a number: {number}")));
         found.extend(shared(answers, REAL, RECORDED).into_iter().map(|phrase| format!("{service}: {phrase}")));
     }
     assert!(found.is_empty(), "on most nodes, and in no list of what the real program says:\n{}", found.join("\n"));
     for node in nodes {
         node.stop().await;
     }
+}
+
+/// What one number says about another gives a node away too, and so does a clock whose last digits stand still.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_counters_of_redis_follow_the_node() {
+    let mut all: [BTreeSet<u64>; 4] = Default::default();
+    for number in 0..8 {
+        let node = Node::number(number);
+        let info = redis(ANNA, node.redis, "INFO").await;
+        let value = |name: &str| info.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':')?.parse::<u64>().ok()).unwrap_or_else(|| panic!("{name}: {info}"));
+        let commands = value("total_commands_processed").max(1);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("time").as_secs();
+        let elapsed = now - value("rdb_last_save_time");
+        all[0].insert(value("total_net_input_bytes") / commands);
+        all[1].insert(value("total_net_output_bytes") / commands);
+        all[2].insert(value("uptime_in_seconds") * 10 / value("expire_cycle_cpu_milliseconds").max(1));
+        all[3].insert(elapsed * 10 / value("rdb_changes_since_last_save").max(1));
+        node.stop().await;
+    }
+    assert!(all.iter().all(|kinds| kinds.len() >= 6), "{all:?}");
+
+    let node = Node::number(0);
+    let mut ends = BTreeSet::new();
+    for _ in 0..8 {
+        let time = redis(ANNA, node.redis, "TIME").await;
+        ends.insert(time.trim_end().chars().rev().take(3).collect::<String>());
+    }
+    assert!(ends.len() >= 4, "{ends:?}");
+    node.stop().await;
 }
 
 /// `2026-12-30 10:28:05`, `2026-12-30T10:28:05Z`, `2026.12.30` and numbers of milliseconds and seconds.
@@ -241,16 +291,25 @@ async fn an_event_says_which_keys_the_visitor_was_shown() {
         let of = |event: &haldir_storage::SavedEvent| event.record.reason.contains(what);
         all.into_iter().filter(of).map(|event| (event.record.canary_id, event.given_keys)).collect::<Vec<_>>()
     };
-    let _ = loot(&node, BEN).await;
-    let ids = reader_key_ids(&node.secret, IpAddr::V4(BEN));
-    for service in ["redis", "mysql", "postgres", "elasticsearch"] {
+    let stolen = loot(&node, BEN).await;
+    let (keys, ids) = (node.keys_of(BEN), reader_key_ids(&node.secret, IpAddr::V4(BEN)));
+    // The last answer is written down after it was given.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    for (service, stolen) in ["redis", "mysql", "postgres", "elasticsearch"].into_iter().zip(&stolen) {
+        let is_there = [stolen.contains(&keys.aws_key_id) || stolen.contains(&keys.aws_secret), stolen.contains(&keys.bearer), stolen.contains(&keys.api_key)];
+        let mut given: Vec<CanaryId> = ids.iter().zip(is_there).filter(|(_, is_there)| *is_there).map(|(id, _)| *id).collect();
+        given.sort();
         let events = events(&format!(":{service}:")).await;
         let (with, without): (Vec<_>, Vec<_>) = events.into_iter().partition(|(_, keys)| !keys.is_empty());
         assert!(!with.is_empty(), "{service}: nobody was given a key");
+        let mut named = Vec::new();
         for (canary, keys) in with {
-            assert_eq!(keys, ids, "{service}");
-            assert!(canary.is_some_and(|id: CanaryId| ids.contains(&id)), "{service}: {canary:?}");
+            assert!(canary.is_some_and(|id: CanaryId| keys.contains(&id)), "{service}: {canary:?}");
+            named.extend(keys);
         }
+        named.sort();
+        named.dedup();
+        assert_eq!(named, given, "{service}");
         assert!(without.iter().all(|(canary, _)| canary.is_some_and(|id| !ids.contains(&id))), "{service}");
         assert!(service == "elasticsearch" || !without.is_empty(), "{service}: a login or a list of names holds no key");
     }
