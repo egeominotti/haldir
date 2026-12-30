@@ -12,7 +12,7 @@ use ipnet::IpNet;
 use crate::audit_log::audit_method;
 use crate::header_text::{header_text, readable_headers};
 use crate::persist::sha256_bytes;
-use crate::proxy_headers::warn_client_ip_headers_differ;
+use crate::proxy_warnings::warn_client_ip_headers_differ;
 use crate::state::{HttpState, PeerInfo, RequestContext};
 
 const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");

@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+The decoys no longer say that they are Haldir's. Everything they make up follows from the secret of the node, every visitor finds planted keys of their own, and whoever uses them gets a little further each time instead of walking in circles. The ideas came from reading the source of another honeypot with the eyes of an attacker, and then our own.
+
+### Upgrade notes
+
+- **The visual check has another address.** `/_internal/verify` is gone. Each node has a path of its own: `check_path` in the answer of `GET /_haldir/admin/bait-snippet`. If a page of yours links to the old one, change it. A right answer now leads to `/` with `303`.
+- **A planted key that a clean address uses is refused at every path in `standalone` mode** (`403`, and the address is banned). Until now `/` and the discovery files there did not notice it.
+- **A trap link leads into the maze instead of to a `403`.** Whoever follows one may be a careless crawler. A planted key that somebody *uses* is still answered with a ban.
+- **What decoys say has changed**: names, fields of the Goal-Sink answers, `Link` relations, the object in JSON answers and file contents differ per node. If a rule of yours (SIEM, alerting) looks for such a text, let it look for the reason in the event instead.
+- **Traefik:** take over the new lines in `haldir-strip-untrusted` (`customResponseHeaders`), or a refused visitor still sees two headers with Haldir's name. `sh install.sh --print-proxy traefik` prints them.
+- **Refusals of Haldir have no text any more.** The reason is in the log. A proxy that does not name its visitor gets an empty `400`, and Haldir says once a minute what is missing.
+- **SSH:** `ssh_host_ecdsa_key` and `ssh_host_rsa_key` appear beside `host_key_path`; the Ed25519 key stays. A configuration that names a banner keeps it: change `ssh.banner` to `SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.20` by hand. With a memory limit there are fewer SSH sessions at a time (48 instead of 70 with 512 MB), because clients may now ask for compression.
+
+### Added
+
+- **One invented company per node.** The fake `.env`, source maps, OpenAPI and GraphQL answers, internal API, logs, `robots.txt` bait, the maze and the SSH machine speak of the same company with the same people, hosts and versions. Files of real programs have the exact format of those programs, and pages of the maze are what the links to them say.
+- **Planted keys of one's own for each visitor** (for IPv6, each `/64`), in the HTTP and SSH decoys. Nothing is stored for them; the event says which ones were given out (`given_keys`). `haldir top` and `haldir report` join who took a key with who used it, and no longer those who only read the same page.
+- **A way deeper in.** The token in `/.env` opens an internal API, that one a list of database copies, the newest copy is a real `openssl` archive with a PIN of six digits, and in it are keys that say who opened it. Metric: `haldir_decoy_chain_total{step}`.
+- **A planted key used by a banned address is recorded**, once an hour for each address and key (`planted_key_used_while_banned`).
+- **SSH: a machine of its own for each node**, whose uptime, logins, processes, file dates and logs agree with the clock and with each other. `ps`, `systemctl status`, `w` and `last` are new.
+- **SSH: the server is the OpenSSH of its banner**: key exchange, ciphers, MACs and compression in the order of that version (9.6 to 10.x), with RSA, ECDSA and Ed25519 host keys. The tarpit sends random text without a counter.
+
+### Changed
+
+- `haldir top` says "a program that reads the source of a page" where it said "an AI agent": whether a language model drives it cannot be told from one request.
+- `X-Request-Id` is a new number for each request. It carried the same token as the trap link in `Link`, which gave both away.
+
+### Known limits
+
+- The wordings are in the public source, so whoever takes the time can collect them all. The set of paths that suddenly have an answer, the Tetris game and `X-Robots-Tag: noindex, nofollow` in the maze are recognisable too. The documentation says what to turn off.
+- `russh` knows no UMAC, and the classic Diffie-Hellman groups are left out because they cost up to 0.3 s of processor time before a login. A scanner that compares the complete list of an OpenSSH 9.6 finds the difference.
+
 ## [0.3.18] - 2026-12-30
 
 `haldir top` is designed again: it says in words whether you have to do something, who touched a trap and why each one was stopped. And search engines that obey `robots.txt` no longer end in a trap, so update if your site is meant to be found.

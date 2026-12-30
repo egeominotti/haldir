@@ -2,6 +2,20 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Decoys That Hold (unreleased)
+
+Design: `docs/superpowers/specs/2026-12-30-decoys-that-hold-design.md`. Three steps: not recognisable, keys of one's own, a way deeper in.
+
+- **A test looks with the eyes of a visitor who has read the source.** `suspect_real.rs` (HTTP and SSH) starts nodes with different secrets and compares what they say. A sentence that Haldir made up may not stand on more than eight of twelve. What real programs say is listed there with the reason. New decoy text goes through `company.choose("what", [..])` with at least four variants, or the test finds it.
+- **`Story { company, keys, now_ms, origin }` is all that a decoy gets.** It knows no request and no state, so the same visitor reads the same file twice.
+- **A decoy that the sanitizer refuses turns into the fallback page**, silently and on every node. Tests ask for that: a new address in a text (`rel="https://api.w.org/"`) needs an exact entry in `tarpit/namespaces.rs`.
+- **The AWS key id holds the number of the invented account.** A test that makes its own engine calls `set_aws_account(Company::of(&secret).account)`, or its keys differ.
+- **Only `given_keys` joins two addresses.** A key that was planted by hand, or that many can read, joins nobody.
+- **`standalone` did not look for used keys at `/` and the discovery files.** `answer_to_canary` now runs in front of all routes.
+- **Refusals have no body.** A client or a test that recognised one by its text has to read the status.
+- **A test that measures the memory of its process needs a process of its own.** `connections_that_are_not_accepted_yet_take_little_memory` failed two times out of three next to the others, also before this work, and eight out of eight pass now.
+- **Not hidden, and known:** see "Known limits" in `CHANGELOG.md`.
+
 ## `haldir top` Designed Again (`v0.3.18`)
 
 Design: `docs/superpowers/specs/2026-12-30-top-redesign-design.md`. Four tabs of counters became one question at a time: is all well, who touched a trap, why were they stopped.

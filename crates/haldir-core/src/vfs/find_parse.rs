@@ -247,15 +247,14 @@ impl<'a> FindParser<'a> {
                 }
                 Ok(Expr::Constant(true))
             }
-            // `ls` shows the same time for all files, so none is newer than another.
             "-newer" | "-anewer" | "-cnewer" => {
                 let path = normalize_vfs_path(self.cwd, value).unwrap_or_default();
                 match effective_kind(&self.vfs.base, &self.vfs.overlay, &path) {
-                    Some(_) => Ok(Expr::Constant(false)),
+                    Some(_) => Ok(Expr::Newer(self.vfs.changed(&path))),
                     None => Err(format!("'{value}': {NO_SUCH_FILE}")),
                 }
             }
-            _ => Expr::parse_test(name, value),
+            _ => Expr::parse_test(name, value, |user| self.vfs.user_id(user)),
         }
     }
 }

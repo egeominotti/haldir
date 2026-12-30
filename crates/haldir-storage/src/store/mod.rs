@@ -37,7 +37,7 @@ mod ops_unban;
 mod retry;
 mod types;
 mod writer;
-pub use api_history::{HistoryOf, SavedBan, SavedEvent, SavedEvents};
+pub use api_history::{HistoryOf, SavedBan, SavedEvent, SavedEvents, Taker};
 pub use ops_counters::MAX_PERSISTED_RUNTIME_COUNTERS;
 pub use retry::{SavedRequest, TripToSave};
 pub use types::{

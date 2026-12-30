@@ -369,39 +369,35 @@ async fn test_new_v020_exploit_classes_expanded_headers_guarded_routes_and_steal
         let decoy_resp = decoy_req.send().await.expect("decoy response");
         assert_eq!(decoy_resp.status(), StatusCode::OK, "expected 200 decoy for {label}");
         let body = decoy_resp.text().await.expect("decoy body");
-        assert!(body.contains("AKIA"), "missing AKIA canary in decoy for {label}: {body}");
+        // Each gets what it was after, in the format that this has.
+        let wanted = match *label {
+            "lfi" => "root:x:0:0:",
+            "webshell_git" => "[core]",
+            "webshell_alfa" => "<form",
+            "sqli_sleep" => "\"$2y$",
+            _ => "AKIA",
+        };
+        assert!(body.contains(wanted), "{label}: {body}");
     }
 
-    // Guarded standalone routes (/.env, /openapi.json) serve stealth WordPress tarpit maze
-    // for already-tarpitted actors (NOT standalone decoys) and emit stealth headers.
-    for path in ["/.env", "/openapi.json"] {
-        let resp = client
-            .get(format!("http://{local_addr}{path}"))
-            .header("X-Forwarded-For", "198.51.100.30")
-            .send()
-            .await
-            .expect("tarpitted standalone route");
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(
-            resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
-            Some("no-store")
-        );
-        assert_eq!(
-            resp.headers().get("x-robots-tag").and_then(|v| v.to_str().ok()),
-            Some("noindex, nofollow")
-        );
-        assert_eq!(
-            resp.headers().get("link").and_then(|v| v.to_str().ok()),
-            Some("<http://127.0.0.1/wp-json/>; rel=\"https://api.w.org/\"")
-        );
-        assert_eq!(
-            resp.headers().get("x-wp-total").and_then(|v| v.to_str().ok()),
-            Some("42")
-        );
-        let body = resp.text().await.expect("maze body");
-        assert!(body.contains("WordPress"), "expected WordPress maze on {path}, got: {body}");
-        assert!(!body.contains("Platform Operations API"));
-    }
+    // Whoever is in the tarpit finds the file with the keys as before, and at every other address the maze.
+    let env = client.get(format!("http://{local_addr}/.env")).header("X-Forwarded-For", "198.51.100.30").send().await.expect("env");
+    assert_eq!((env.status(), env.headers()["cache-control"].to_str().expect("text")), (StatusCode::OK, "no-store"));
+    assert!(env.text().await.expect("env").contains("AKIA"));
+    let resp = client
+        .get(format!("http://{local_addr}/openapi.json"))
+        .header("X-Forwarded-For", "198.51.100.30")
+        .send()
+        .await
+        .expect("tarpitted standalone route");
+    assert_eq!(resp.status(), StatusCode::OK);
+    for (name, value) in [("cache-control", "no-store"), ("x-robots-tag", "noindex, nofollow")] { assert_eq!(resp.headers()[name], value); }
+    // The front page names its API, as that of every WordPress does.
+    let front = client.get(format!("http://{local_addr}/")).header("X-Forwarded-For", "198.51.100.30").send().await.expect("front page");
+    let link = front.headers()["link"].to_str().expect("text").to_owned();
+    assert!(link.ends_with("/wp-json/>; rel=\"https://api.w.org/\""), "{link}");
+    let body = front.text().await.expect("maze body");
+    assert!(body.contains("content=\"WordPress "), "expected the WordPress of the maze, got: {body}");
 
     // Hard-dropped IP receives 403 Forbidden on /.env, /.git/config, and /openapi.json.
     let dropped_ip: IpAddr = "198.51.100.98".parse().expect("parse ip");
@@ -578,7 +574,7 @@ async fn test_health_probes_admin_ops_isolation_hmac_unban_and_check_schema_ref(
     assert!(!html_comment.contains("build-ref"));
     assert!(!html_comment.to_ascii_lowercase().contains("haldir"));
     assert_eq!(snippet["header_name"], "Link");
-    assert_eq!(snippet["header_value"], haldir_core::format_stealth_link_header(&audit_path));
+    assert_eq!(snippet["header_value"], haldir_core::format_stealth_link_header(haldir_core::stealth_link_rel(&NODE_SECRET), &audit_path));
     assert_eq!(snippet["request_id_header"], "X-Request-Id");
 
     // 4. /_haldir/check attaches polymorphic Link + X-Request-Id for non-allowlisted clients (omitted for allowlist).
@@ -599,7 +595,7 @@ async fn test_health_probes_admin_ops_isolation_hmac_unban_and_check_schema_ref(
         .expect("Link header on /_haldir/check");
     assert!(
         check_link.starts_with(&format!("<{expected_prefix}"))
-            && check_link.ends_with(">; rel=\"describedby\""),
+            && check_link.ends_with(&format!(">; rel=\"{}\"", haldir_core::stealth_link_rel(&NODE_SECRET))),
         "unexpected check Link header: {check_link}"
     );
     assert!(allow_non_listed.headers().contains_key("x-request-id"));
@@ -812,7 +808,7 @@ async fn test_inline_mode_negotiates_identity_for_gzip_backends_and_synthesizes_
         resp.headers()
             .get("link")
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("rel=\"describedby\""))
+            .is_some_and(|v| v.contains(&format!("rel=\"{}\"", haldir_core::stealth_link_rel(&NODE_SECRET))))
     );
     let html = resp.text().await.expect("html body");
     assert!(html.contains("Any Backend App"));

@@ -62,5 +62,5 @@ tikv-jemallocator = "0.8"
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "json", "tokio"] }
 rusqlite = { workspace = true, features = ["bundled"] }
-russh = { workspace = true, default-features = false, features = ["aws-lc-rs", "cipher-aes-gcm", "cipher-aes-ctr", "kex-mlkem", "kex-sntrup", "key-rsa"] }
+russh = { workspace = true, default-features = false, features = ["aws-lc-rs", "cipher-aes-gcm", "cipher-aes-ctr", "flate2", "hash-sha1", "kex-ecdh", "kex-mlkem", "kex-sntrup", "key-ecdsa", "key-rsa"] }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

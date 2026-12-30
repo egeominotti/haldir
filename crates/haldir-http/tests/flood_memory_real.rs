@@ -88,12 +88,15 @@ async fn a_flood_of_small_requests_takes_little_memory() {
     flood("/", DeploymentMode::Inline, false).await;
 }
 
+/// Where this node has the page that asks what a picture shows.
+fn check_path() -> String { haldir_core::decoys::check_path(&haldir_core::Company::of(&[0x42; 32])) }
+
 /// Haldir answers these itself. It read their bodies, and nobody counted who waited for one: 60 connections of a single
 /// address took 625 MiB.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_flood_of_requests_for_traps_takes_little_memory() {
     let _alone = ONE_AT_A_TIME.lock().await;
-    flood("/_internal/verify", DeploymentMode::Inline, false).await;
+    flood(&check_path(), DeploymentMode::Inline, false).await;
     flood("/shop", DeploymentMode::Inline, true).await;
     for path in ["/mcp", "/messages?sessionId=0123456789abcdef", "/shop"] { flood(path, DeploymentMode::Standalone, false).await; }
 }

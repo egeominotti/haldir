@@ -8,8 +8,9 @@ use ipnet::IpNet;
 use super::attackers::Who;
 use super::bans::Banned;
 use super::story::{MAX_STORY_EVENTS, Story, Subject, banned_by, merge, tell};
+use crate::planted_keys::{hand_overs, keys_in, uses};
 
-/// Of more addresses with the same planted credential, a story tells only what led to their bans.
+/// Of more addresses of one attacker, a story tells only what led to their bans.
 const MAX_ADDRESSES: usize = 20;
 
 /// Why somebody is banned, if the database does not know it.
@@ -58,7 +59,9 @@ async fn read(store: &SqliteStore, subject: &Subject) -> Result<Option<Story>, S
         return Ok(None);
     }
     let sole = if let [who] = all[..] { Some(who) } else { None };
-    Ok(Some(tell(&read, &bans, sole)))
+    let used = uses(read.events.iter().map(|event| &event.record));
+    let takers = if used.is_empty() { Vec::new() } else { store.load_takers_async(keys_in(&used)).await? };
+    Ok(Some(Story { passed: hand_overs(&used, takers.iter()), ..tell(&read, &bans, sole) }))
 }
 
 /// The names under which the database has bans that hold somebody: their own, and every network around.

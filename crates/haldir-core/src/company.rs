@@ -165,11 +165,27 @@ impl Company {
 
     /// `len` hexadecimal digits, for a build or a commit.
     pub fn hex(&self, what: &str, len: usize) -> String {
-        let mut bytes = vec![0u8; len.div_ceil(2)];
-        self.seed.stream(what).fill(&mut bytes);
-        let mut text: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let mut text: String = self.bytes(what, len.div_ceil(2)).iter().map(|byte| format!("{byte:02x}")).collect();
         text.truncate(len);
         text
+    }
+
+    /// What looks like the bytes of a key.
+    pub fn bytes(&self, what: &str, len: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; len];
+        self.seed.stream(what).fill(&mut bytes);
+        bytes
+    }
+
+    /// `len` letters and digits, for a password.
+    pub fn word(&self, what: &str, len: usize) -> String {
+        const SIGNS: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        self.bytes(what, len).iter().map(|byte| char::from(SIGNS[usize::from(*byte) % SIGNS.len()])).collect()
+    }
+
+    /// The name as people write it.
+    pub fn title(&self) -> String {
+        capital(&self.name)
     }
 
     /// At most `within_secs` before the current hour began. It moves on with the clock once an hour,
@@ -186,6 +202,12 @@ impl Company {
     pub fn mail(&self, person: &Person) -> String {
         format!("{}@{}", person.login, self.zone)
     }
+}
+
+/// `catalog` as `Catalog`.
+pub(crate) fn capital(word: &str) -> String {
+    let mut letters = word.chars();
+    letters.next().map(|first| first.to_ascii_uppercase()).into_iter().chain(letters).collect()
 }
 
 /// The first three parts of a private /24 network.

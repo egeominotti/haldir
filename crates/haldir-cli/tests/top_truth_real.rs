@@ -34,10 +34,6 @@ fn shown(state: &mut TuiState) -> String {
     text(&draw(state, 100, 40))
 }
 
-fn address(raw: &str) -> Who {
-    Who::Address(ip(raw))
-}
-
 // --- Whether Haldir blocks ------------------------------------------------------------------
 
 /// `shadow_mode` stops new bans, and the ones in force go on.
@@ -211,11 +207,12 @@ async fn a_ban_that_was_lifted_is_not_the_reason_for_anything() {
     assert!(frame.contains("banned for 24 h") || frame.contains("banned for 1 d"), "it stays in the story:\n{frame}");
 }
 
-/// Two addresses used the same key and were banned at different times.
+/// Two addresses of one attacker were banned at different times.
 #[tokio::test]
 async fn a_story_never_shows_the_ban_of_another_address() {
     let (_dir, store) = open();
     let t = now_ms();
+    trip(t - 51 * MINUTE, "198.51.100.11", "decoy_read:env").giving(&[3]).save(&store).await;
     for (ago, who) in [(50, "198.51.100.11"), (20, "203.0.113.22")] {
         trip(t - ago * MINUTE, who, KEY).canary(3, CanaryKind::ApiKey).on("/api").banning(3_600).save(&store).await;
     }
@@ -231,7 +228,7 @@ async fn a_story_never_shows_the_ban_of_another_address() {
     assert_eq!(bans, 2, "each address has a step of its own:\n{frame}");
 }
 
-/// The fake API gives every reader the same key. To read it is not to use it.
+/// Up to version 0.3.18 the fake API gave every reader the same key.
 #[tokio::test]
 async fn readers_of_the_same_decoy_are_not_one_attacker() {
     let (_dir, store) = open();
@@ -246,8 +243,7 @@ async fn readers_of_the_same_decoy_are_not_one_attacker() {
         trip(t - n as u64, who, KEY).canary(3, CanaryKind::ApiKey).save(&store).await;
     }
     let rows = EventWindow::default().read(&store, t).await.expect("read").attackers;
-    assert_eq!(rows.len(), 11, "ten readers, and the two who used the key: {rows:?}");
-    assert_eq!((&rows[0].who, &rows[0].others), (&address("198.51.100.11"), &vec![address("203.0.113.22")]));
+    assert!(rows.len() == 12 && rows.iter().all(|row| row.others.is_empty()), "ten readers, and two who used the key: {rows:?}");
 }
 
 /// Another system reported two keys without saying who used them. It is no attacker, and neither is a proxy
@@ -256,6 +252,10 @@ async fn readers_of_the_same_decoy_are_not_one_attacker() {
 async fn who_only_passes_a_key_on_joins_nobody() {
     let (_dir, store) = open();
     let t = now_ms();
+    // Both keys had been given to the first one who used them.
+    for (key, who) in [(1, "192.0.2.1"), (2, "192.0.2.2")] {
+        trip(t - 20 * MINUTE, who, "exploit_trap:secret_file_probe").giving(&[key]).save(&store).await;
+    }
     let source = || ActorKey::Workload {
         cluster: "external".to_owned(), namespace: "ingest".to_owned(), pod: "vault".to_owned(), pod_ip: None,
     };
@@ -409,6 +409,7 @@ async fn a_ban_that_outlives_its_saved_end_keeps_its_reason() {
 async fn the_banned_one_of_many_addresses_is_always_explained() {
     let (_dir, store) = open();
     let t = now_ms();
+    trip(t - 55 * MINUTE, "192.0.2.1", "decoy_read:env").giving(&[3]).save(&store).await;
     for n in 1..=40 {
         let used = trip(t - (50 - n) * MINUTE, &format!("192.0.2.{n}"), KEY).canary(3, CanaryKind::ApiKey);
         used.on("/api").banning(3_600).save(&store).await;

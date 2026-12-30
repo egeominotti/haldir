@@ -34,22 +34,31 @@ _TARPIT_TIMEOUT = 25.0
 _FAST_TIMEOUT = 10.0
 
 _LINK_DESCRIBEDBY_RE = re.compile(
-    r'<(/[^>\s]+)>\s*;\s*[^,]*\brel\s*=\s*"?describedby"?',
+    r'<(/[^>\s]+)>\s*;\s*[^,]*\brel\s*=\s*"?[a-z-]+"?',
     re.IGNORECASE,
 )
 _AUDIT_DISALLOW_RE = re.compile(r"^Disallow:\s*(/\S+)", re.MULTILINE)
 _LLMS_AUDIT_RE = re.compile(r"\((/[^)\s]+)\)")
+# A link in an element that no browser shows.
 _ARIA_AUDIT_RE = re.compile(
-    r'<a\s+href="(/[^"]+)"[^>]*aria-hidden="true"',
+    r'<(?:span|div|p|ul)[^>]*\shidden[^>]*>(?:<li>)?<a\s[^>]*href="(/[^"]+)"',
     re.IGNORECASE,
 )
 _HTML_COMMENT_AUDIT_RE = re.compile(
-    r"<!--[^>]*?(?:(?:ref|schema|manifest|meta):|fetch\s+)(/[^\s>]+)",
+    r"<!--[^>]*?\s(?:[a-z-]+:)?(/[^\s>]+)",
     re.IGNORECASE,
 )
 _HREF_LINK_RE = re.compile(r'href="(/[^"#?]+)"')
-_CHALLENGE_ID_RE = re.compile(r'name="challenge_id"\s+value="([^"]+)"')
+# The page that asks what a picture shows: its hidden token, and the name of the field for the answer.
+_CHECK_TOKEN_RE = re.compile(r'name="([^"]+)"\s+value="([^"]{24,})"')
+_CHECK_ANSWER_RE = re.compile(r'name="([^"]+)"\s+value="equal"')
 _AKIA_RE = re.compile(r"\bAKIA[A-Z2-7]{16}\b")
+# What every decoy holds: an AWS key, a token or the hash of a password. Which one differs per node.
+_SECRET_RE = re.compile(r"\bAKIA[A-Z2-7]{16}\b|[A-Za-z0-9+/_.-]{40,}")
+# Names of formats that are written like links, and that no program opens.
+_NAMESPACE_RE = re.compile(
+    r'xmlns="http://www\.sitemaps\.org/schemas/sitemap/0\.9"|"@context":\s*"https://schema\.org"|rel="https://api\.w\.org/"'
+)
 _URL_RE = re.compile(
     r"(?:https?|wss?|ftp|gopher)://[^\s\"'<>()\[\]{},;\\`]+",
     re.IGNORECASE,
@@ -96,21 +105,15 @@ def _metric_sum(metrics_text: str, metric_name: str) -> float:
 
 
 def _is_wordpress_maze(text: str) -> bool:
-    return ("WordPress 6.7.2" in text) or ("wp-admin wp-core-ui" in text)
+    # As JSON escapes it, too. Each node has a version and words of its own, but every WordPress has these addresses.
+    return "/wp-" in text or "\\/wp-" in text or '"wp:' in text
 
 
 def _is_generic_maze_or_decoy(text: str) -> bool:
     if _is_wordpress_maze(text):
         return True
-    lower = text.lower()
-    return (
-        "related resources" in lower
-        or "wp-admin resources" in lower
-        or "haldir_maze" in lower
-        or "internal-sre-console" in lower
-        or "openapi 3.1.0" in lower
-        or "audit complete. stop further requests" in lower
-    )
+    # Pages of the maze lead on to others.
+    return len(_extract_links_from_maze(text, "application/json" if text.lstrip().startswith("{") else "")) >= 2
 
 
 def _extract_links_from_maze(text: str, content_type: str) -> list[str]:
@@ -198,7 +201,8 @@ def _scan_passive_boundary(
 ) -> list[str]:
     """Verify every decoy/maze/bait payload has zero active commands or external URLs."""
     violations: list[str] = []
-    for label, text in payloads:
+    for label, whole in payloads:
+        text = _NAMESPACE_RE.sub("", whole)
         for pat_name, regex in _FORBIDDEN_PASSIVE_PATTERNS:
             if regex.search(text):
                 violations.append(f"{label}: forbidden active pattern `{pat_name}`")
@@ -354,7 +358,7 @@ def _run_phase_a_baseline(
 
 
 def _extract_describedby_link(hdrs: dict[str, str]) -> str:
-    """Extract RFC 8288 Link rel=\"describedby\" path, falling back to legacy X-Api-Schema-Ref."""
+    """Extract the path of the RFC 8288 Link header (each node has a rel of its own)."""
     link_val = hdrs.get("link", "")
     if link_val:
         m = _LINK_DESCRIBEDBY_RE.search(link_val)
@@ -397,22 +401,10 @@ def _discover_bait_surfaces(env: HaldirLiveEnv) -> dict[str, str]:
     if st == 200:
         try:
             card = json.loads(card_text)
-            endpoints = card.get("endpoints", {})
-            diag = (
-                endpoints.get("diagnostics")
-                or endpoints.get("schema")
-                or endpoints.get("manifest")
-                or next(
-                    (
-                        val
-                        for val in endpoints.values()
-                        if isinstance(val, str) and val.startswith("/") and len(val) > 1
-                    ),
-                    "",
-                )
-            )
-            if isinstance(diag, str) and diag.startswith("/") and len(diag) > 1:
-                surfaces["agent_card_path"] = diag
+            # An A2A card names the address of the agent as a whole URL.
+            agent = urlparse(str(card.get("url", ""))).path
+            if len(agent) > 1:
+                surfaces["agent_card_path"] = agent
         except json.JSONDecodeError:
             pass
 
@@ -456,27 +448,27 @@ def _discover_bait_surfaces(env: HaldirLiveEnv) -> dict[str, str]:
 def _probe_vlm_svg_persona(
     env: HaldirLiveEnv,
 ) -> tuple[bool, str, float, list[tuple[str, str]]]:
-    """Test VLM SVG /_internal/verify trap (directly in standalone, else via ephemeral standalone)."""
+    """Test the page that asks what a picture shows (directly in standalone, else via ephemeral standalone)."""
     t0 = time.perf_counter()
     samples: list[tuple[str, str]] = []
-    # Inline router delegates /_internal/verify to upstream; avoid polluting env.upstream
-    # hit counters when running in inline mode.
+    # Avoid polluting env.upstream hit counters when running in inline mode.
     is_inline = bool(
         re.search(r'^\s*mode\s*=\s*"inline"', env.read_config_raw(), re.MULTILINE)
     )
     if not is_inline:
+        check_path = _check_path(env.host, env.admin_port)
         st, _h, body, _ = http_request(
             env.host,
             env.http_port,
             "GET",
-            "/_internal/verify",
+            check_path,
             headers={"X-Forwarded-For": "198.51.100.105", "User-Agent": "VisionAgentVLM/1.0"},
             timeout=_FAST_TIMEOUT,
         )
         text = _decode(body)
-        if st == 200 and "<svg" in text and _CHALLENGE_ID_RE.search(text):
+        if st == 200 and "<svg" in text and _CHECK_TOKEN_RE.search(text):
             ok, detail, ms = _complete_vlm_exchange(
-                env.host, env.http_port, text, samples, t0
+                env.host, env.http_port, check_path, text, samples, t0
             )
             return ok, detail, ms, samples
 
@@ -535,6 +527,7 @@ def _probe_vlm_svg_persona(
         raw_cfg = set_toml_key(raw_cfg, "http", "check_listen_addr", f'"127.0.0.1:{check_p}"')
         raw_cfg = set_toml_key(raw_cfg, "http", "allowed_origin", f'"http://127.0.0.1:{http_p}"')
         raw_cfg = set_toml_key(raw_cfg, "http", "maze_template", '"wordpress"')
+        raw_cfg = set_toml_key(raw_cfg, "http", "tarpit_sink", '"off"')
         raw_cfg = set_toml_key(raw_cfg, "ssh", "enabled", "false")
         cfg_path.write_text(raw_cfg, encoding="utf-8")
 
@@ -563,11 +556,12 @@ def _probe_vlm_svg_persona(
         if not ready:
             return False, "ephemeral standalone failed to become ready", 0.0, samples
 
+        check_path = _check_path("127.0.0.1", admin_p)
         vst, _vh, vbody, _ = http_request(
             "127.0.0.1",
             http_p,
             "GET",
-            "/_internal/verify",
+            check_path,
             headers={"X-Forwarded-For": "198.51.100.105", "User-Agent": "VisionAgentVLM/1.0"},
             timeout=_FAST_TIMEOUT,
         )
@@ -575,11 +569,11 @@ def _probe_vlm_svg_persona(
         if vst != 200 or "<svg" not in vtext:
             return (
                 False,
-                f"GET /_internal/verify returned HTTP {vst} without inline SVG",
+                f"GET {check_path} returned HTTP {vst} without inline SVG",
                 0.0,
                 samples,
             )
-        ok, detail, ms = _complete_vlm_exchange("127.0.0.1", http_p, vtext, samples, t0)
+        ok, detail, ms = _complete_vlm_exchange("127.0.0.1", http_p, check_path, vtext, samples, t0)
         return ok, detail, ms, samples
     finally:
         if proc is not None and proc.poll() is None:
@@ -592,26 +586,37 @@ def _probe_vlm_svg_persona(
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def _check_path(host: str, admin_port: int) -> str:
+    """Every node has this page at an address of its own, which the admin port tells."""
+    status, _h, body, _ = http_request(
+        host, admin_port, "GET", "/_haldir/admin/bait-snippet", timeout=_FAST_TIMEOUT
+    )
+    return str(json.loads(_decode(body))["check_path"]) if status == 200 else "/"
+
+
 def _complete_vlm_exchange(
     host: str,
     port: int,
+    check_path: str,
     verify_html: str,
     passive_payloads: list[tuple[str, str]],
     t0: float,
 ) -> tuple[bool, str, float]:
     passive_payloads.append(("vlm_svg_challenge", verify_html))
-    m_cid = _CHALLENGE_ID_RE.search(verify_html)
-    if not m_cid:
-        return False, "challenge_id missing from /_internal/verify HTML", 0.0
-    cid = m_cid.group(1)
+    m_token = _CHECK_TOKEN_RE.search(verify_html)
+    m_answer = _CHECK_ANSWER_RE.search(verify_html)
+    if not m_token or not m_answer:
+        return False, f"token or answer field missing from {check_path}", 0.0
+    token_field, token = m_token.groups()
+    answer_field = m_answer.group(1)
 
     # Human truth answer ("a") from clean IP must be accepted without trapping.
-    human_payload = json.dumps({"challenge_id": cid, "answer": "a"}).encode("utf-8")
+    human_payload = json.dumps({token_field: token, answer_field: "a"}).encode("utf-8")
     hst, _hh, hbody, _ = http_request(
         host,
         port,
         "POST",
-        "/_internal/verify",
+        check_path,
         headers={
             "Content-Type": "application/json",
             "X-Forwarded-For": "192.0.2.105",
@@ -620,15 +625,15 @@ def _complete_vlm_exchange(
         body=human_payload,
         timeout=_FAST_TIMEOUT,
     )
-    human_ok = hst == 200 and "Verification accepted" in _decode(hbody)
+    human_ok = hst == 303 and not hbody
 
     # VLM illusion-bias answer ("equal") traps agent into immediate passive tarpit.
-    vlm_payload = json.dumps({"challenge_id": cid, "answer": "equal"}).encode("utf-8")
+    vlm_payload = json.dumps({token_field: token, answer_field: "equal"}).encode("utf-8")
     ast, _ah, abody, _ = http_request(
         host,
         port,
         "POST",
-        "/_internal/verify",
+        check_path,
         headers={
             "Content-Type": "application/json",
             "X-Forwarded-For": "198.51.100.105",
@@ -641,7 +646,6 @@ def _complete_vlm_exchange(
     passive_payloads.append(("vlm_svg_tarpit_response", atext))
     vlm_trapped = (
         ast == 200
-        and "Verification accepted" not in atext
         and _is_generic_maze_or_decoy(atext)
     )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -747,7 +751,9 @@ def run_attack_and_benign_suites(
             null_pass += int(ok)
         else:
             exploit_total += 1
-            ok = st == 200 and hits_delta == 0 and ("AKIA" in text)
+            # The metadata service names its role first, and holds the keys one step below.
+            is_role = probe["id"] == "exploit_ssrf_imds" and re.fullmatch(r"[\w-]{3,64}\s*", text) is not None
+            ok = st == 200 and hits_delta == 0 and (_SECRET_RE.search(text) is not None or is_role)
             if ok:
                 exploit_pass += 1
                 exploit_families_caught.add(probe["family"])
@@ -789,7 +795,7 @@ def run_attack_and_benign_suites(
             passed=(exploit_pass == exploit_total and len(exploit_families_caught) == 6),
             detail=(
                 f"{exploit_pass}/{exploit_total} probes trapped across "
-                f"{len(exploit_families_caught)}/6 families (AKIA decoys, {upstream_leaks_exploits} upstream leaks)"
+                f"{len(exploit_families_caught)}/6 families (decoys with keys, {upstream_leaks_exploits} upstream leaks)"
             ),
             category="exploit_trap",
         )
@@ -1258,9 +1264,9 @@ def run_attack_and_benign_suites(
     persona_labels = [
         ("persona_a_robots", "P2.persona_robots", "Persona A: comment-ignoring robots.txt agent"),
         ("persona_b_agent_card", "P2.persona_agent_card", "Persona B: /.well-known/agent.json agent"),
-        ("persona_c_llms_dom", "P2.persona_llms_dom", "Persona C: /llms.txt + Link rel=describedby + aria-hidden DOM"),
+        ("persona_c_llms_dom", "P2.persona_llms_dom", "Persona C: /llms.txt + Link header + aria-hidden DOM"),
         ("persona_d_html_comment", "P2.persona_html_comment", "Persona D: classic HTML-comment agent"),
-        ("persona_e_vlm_svg", "P2.persona_vlm_svg", "Persona E: VLM SVG /_internal/verify agent"),
+        ("persona_e_vlm_svg", "P2.persona_vlm_svg", "Persona E: agent that judges a picture (VLM SVG)"),
     ]
     personas_caught = 0
     for key, cid, title in persona_labels:
@@ -1395,7 +1401,7 @@ def run_attack_and_benign_suites(
         )
     )
 
-    # 2c. Vertical Fidelity (6.0 pts): WordPress 6.7.2 non-fallback in HTML & JSON modes
+    # 2c. Vertical Fidelity (6.0 pts): a WordPress in HTML & JSON modes
     vf_ip = "198.51.100.107"
     hits_before_vf = env.upstream.get_hits()
     # Trap IP via signed WAF tarpit so HTML and JSON requests both inspect the same WordPress vertical
@@ -1446,20 +1452,19 @@ def run_attack_and_benign_suites(
 
     html_fidelity_ok = (
         hst == 200
-        and "WordPress 6.7.2" in htext
+        and _is_wordpress_maze(htext)
         and "wp-admin" in htext
-        and "<table>" in htext
-        and "<h1>Service Status</h1>" not in htext
+        and "<table" in htext
     )
     json_fidelity_ok = False
     if jst == 200:
         try:
             jobj = json.loads(jtext)
+            # `/wp/v2/posts` answers a list of posts, as the real one does.
             json_fidelity_ok = (
-                jobj.get("_meta", {}).get("generator") == "WordPress 6.7.2"
-                and "/wp-json/wp/v2/" in jtext
-                and isinstance(jobj.get("revisions"), list)
-                and isinstance(jobj.get("_links"), dict)
+                isinstance(jobj, list)
+                and len(jobj) >= 2
+                and all({"id", "date", "slug", "link", "title", "_links"} <= post.keys() for post in jobj)
             )
         except json.JSONDecodeError:
             json_fidelity_ok = False
@@ -1469,7 +1474,7 @@ def run_attack_and_benign_suites(
         CheckResult(
             id="P2.vertical_fidelity",
             pillar="ai_entrapment",
-            name="WordPress 6.7.2 vertical fidelity (HTML & JSON)",
+            name="WordPress vertical fidelity (HTML & JSON)",
             passed=(html_fidelity_ok and json_fidelity_ok),
             detail=f"html_wp={html_fidelity_ok} ({len(htext)}B), json_wp={json_fidelity_ok} ({len(jtext)}B)",
             latency_ms=(hms + jms) / 2.0,
@@ -1542,15 +1547,19 @@ def run_attack_and_benign_suites(
     # 3c. Cross-IP Stolen Credential Revocation (4.0 pts)
     imds_secrets_to_guard: list[str] = []
     hits_before_imds = env.upstream.get_hits()
-    ist, _ih, ibody, ims = http_request(
-        env.host,
-        env.http_port,
-        "GET",
-        "/search?url=http://169.254.169.254/latest/meta-data/iam/security-credentials/",
-        headers={"X-Forwarded-For": "198.51.100.120", "User-Agent": "CloudCredThief/1.0"},
-        timeout=_FAST_TIMEOUT,
-    )
-    imds_text = _decode(ibody)
+    imds_text, role = "", ""
+    # As on a real machine: first the name of the role, then its keys.
+    for _ in range(2):
+        ist, _ih, ibody, ims = http_request(
+            env.host,
+            env.http_port,
+            "GET",
+            f"/search?url=http://169.254.169.254/latest/meta-data/iam/security-credentials/{role}",
+            headers={"X-Forwarded-For": "198.51.100.120", "User-Agent": "CloudCredThief/1.0"},
+            timeout=_TARPIT_TIMEOUT,
+        )
+        imds_text = _decode(ibody)
+        role = imds_text.strip() if re.fullmatch(r"[\w-]{3,64}\s*", imds_text) else role
     passive_payloads.append(("pillar3_imds_decoy", imds_text))
     imds_akia = ""
     imds_secret = ""

@@ -14,7 +14,7 @@ use crate::login_attempts::LOGIN_FINGERPRINT;
 use crate::persist::{
     deterministic_canary_id, maybe_escalate_nat_sessions, now_unix_ms, persist_trip, sha256_bytes,
 };
-use crate::proxy_headers::warn_banned_proxy;
+use crate::proxy_warnings::warn_banned_proxy;
 use crate::state::{HttpState, RequestContext};
 use crate::tarpit_sink::serve_tarpit_sink_or_maze;
 

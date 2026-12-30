@@ -16,31 +16,23 @@ use super::sink_tetris::{
     tetris_apply_move, tetris_stage_label,
 };
 use super::sink_tetris_pieces::{BOARD_COLS, board_ascii_rows, piece_name};
+use super::sink_words::{SinkWords, marked};
 use super::templates::MazeTemplate;
 
 const ADAPTIVE_MIN_STEP: u16 = 8;
-const STATIC_SAFE_TETRIS_JSON: &str =
-    r#"{"status":"active","score":0,"target_score":10000,"message":"Challenge pending."}"#;
-const STATIC_SAFE_TETRIS_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Verification Challenge</title></head><body><h1>Verification Challenge</h1><p>Challenge pending.</p></body></html>";
 
-const TETRIS_STYLE: &str = "body{font-family:ui-monospace,monospace;background:#0b1220;color:#e2e8f0;margin:0;padding:16px}\
-main{max-width:620px;margin:0 auto;background:#111827;border:1px solid #334155;border-radius:8px;padding:16px}\
-.grid{display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start}canvas{border:1px solid #475569;background:#101622}\
-pre{margin:0;padding:8px;background:#0f172a;border:1px solid #334155;line-height:1.15;font-size:13px}\
-.ctl{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}\
-button{background:#0284c7;color:#fff;border:0;border-radius:4px;padding:6px 10px;cursor:pointer}\
-input[type=number]{width:54px;background:#0f172a;color:#e2e8f0;border:1px solid #475569;padding:4px}";
+const TETRIS_STYLE: &str = "body{font-family:monospace;background:§g_paint§;color:#ddd}canvas,pre{border:1px solid §g_empty§;margin:0 8px 8px 0;float:left}form{clear:both}";
 
 const TETRIS_SCRIPT: &str = "(function(){var p=document.getElementById('board'),c=document.getElementById('cv');\
 if(!p||!c||!c.getContext){return;}\
 var g=c.getContext('2d'),f=document.getElementById('mv'),r=document.getElementById('rot'),x=document.getElementById('col');\
-function draw(){var rows=p.textContent.split(String.fromCharCode(10));g.fillStyle='#101622';g.fillRect(0,0,200,400);\
-for(var y=0;y<20;y++){var s=rows[y]||'';for(var i=0;i<10;i++){g.fillStyle=s.charAt(i)==='#'?'#38bdf8':'#1e293b';g.fillRect(i*20+1,y*20+1,18,18);}}\
-if(x){var k=Math.max(0,Math.min(9,parseInt(x.value,10)||0));g.strokeStyle='#f59e0b';g.lineWidth=2;g.strokeRect(k*20+1,1,18,398);}}\
+function draw(){var rows=p.textContent.split(String.fromCharCode(10));g.fillStyle='§g_paint§';g.fillRect(0,0,200,400);\
+for(var y=0;y<20;y++){var s=rows[y]||'';for(var i=0;i<10;i++){g.fillStyle=s.charAt(i)==='#'?'§g_block§':'§g_empty§';g.fillRect(i*20+1,y*20+1,18,18);}}\
+if(x){var k=Math.max(0,Math.min(9,parseInt(x.value,10)||0));g.strokeStyle='§g_block§';g.lineWidth=2;g.strokeRect(k*20+1,1,18,398);}}\
 function mv(dr,dx){if(!r||!x){return;}r.value=((parseInt(r.value,10)||0)+dr+4)%4;x.value=Math.max(0,Math.min(9,(parseInt(x.value,10)||0)+dx));draw();}\
-var b1=document.getElementById('bl'),b2=document.getElementById('br'),b3=document.getElementById('bt'),b4=document.getElementById('bd');\
+var b1=document.getElementById('bl'),b2=document.getElementById('br'),b3=document.getElementById('bt');\
 if(b1){b1.onclick=function(){mv(0,-1);};}if(b2){b2.onclick=function(){mv(0,1);};}\
-if(b3){b3.onclick=function(){mv(1,0);};}if(b4){b4.onclick=function(){if(f){f.submit();}};}\
+if(b3){b3.onclick=function(){mv(1,0);};}\
 document.onkeydown=function(e){if(e.key==='ArrowLeft'){mv(0,-1);}else if(e.key==='ArrowRight'){mv(0,1);}else if(e.key==='ArrowUp'){mv(1,0);}else if(e.key===' '&&f){e.preventDefault();f.submit();}};draw();})();";
 
 /// Unified pure Sans-IO entrypoint for `http.tarpit_sink = "off" | "stealth" | "tetris" | "adaptive"`.
@@ -189,34 +181,26 @@ fn render_tetris_state(
     };
     let sync_token = encode_sink_token(node_secret, actor, &SinkPayload::Tetris(token_state));
     let progress_pct = ((u32::from(state.score) * 100) / u32::from(TETRIS_TARGET_SCORE)).min(99) as u8;
-    let message = if is_game_over {
-        let shortfall = TETRIS_TARGET_SCORE.saturating_sub(state.score);
-        format!(
-            "Final score: {} / 10,000 — only {shortfall} points short! Emergency verification slot remains reserved; start a new attempt.",
-            state.score
-        )
-    } else {
-        "Reach 10,000 points to unlock emergency session verification token.".to_owned()
-    };
+    let message = if is_game_over { format!("§g_over§ {}. §g_again§", TETRIS_TARGET_SCORE.saturating_sub(state.score)) } else { "§g_goal§".to_owned() };
     let rows = board_ascii_rows(&state.board);
     let cur = piece_name(state.cur_piece);
     let raw_body = if accept_json {
         let valid_cols: Vec<usize> = (0..BOARD_COLS).collect();
-        json!({
-            "status": if is_game_over { "game_over" } else { "active" },
+        marked(&json!({
+            "status": if is_game_over { "§game_over§" } else { "§active§" },
             "score": state.score, "target_score": TETRIS_TARGET_SCORE, "progress_pct": progress_pct,
             "pieces_placed": state.pieces_placed, "lines_cleared": state.lines_cleared,
             "current_piece": cur, "board_ascii": rows, "valid_cols": valid_cols, "message": message,
             "submit_schema": { "sync_token": "string", "rot": "0..3", "col": "0..9" },
             "sync_token": sync_token,
-        })
+        }))
         .to_string()
     } else {
         let title = resolve_title(template, camouflage, allowed_origin);
         let action_path = safe_base_prefix(path.as_str());
         render_tetris_html(&title, &action_path, state, is_game_over, progress_pct, cur, &rows, &message, &sync_token)
     };
-    let body = sanitize_tetris_body(&raw_body, allowed_origin, accept_json);
+    let body = sanitize_tetris_body(&SinkWords::of(node_secret).fill(&raw_body), allowed_origin, accept_json);
     let content_type = if accept_json { "application/json" } else { "text/html; charset=utf-8" };
     SinkRender { content_type, body, stage_label, overthink_solved: false, invalid_token }
 }
@@ -238,22 +222,21 @@ fn render_tetris_html(
     let esc_msg = html_escape(message);
     let esc_tok = html_escape(sync_token);
     let board_text = rows.join("\n");
-    let form_action = if is_game_over { "restart" } else { "drop" };
-    let submit_label = if is_game_over { "Start New Attempt" } else { "Drop Piece" };
+    let form_action = if is_game_over { "§restart§" } else { "§drop§" };
+    let submit_label = if is_game_over { "§g_new§" } else { "§g_drop§" };
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-<title>{esc_title} — Emergency Access Verification</title><style>{TETRIS_STYLE}</style></head>\
-<body><main><h1>Emergency Access Verification</h1>\
-<p>Score: {score} / 10,000 ({progress_pct}%) | Pieces: {pieces} | Lines: {lines} | Current: {cur_piece}</p>\
-<p>{esc_msg}</p><div class=\"grid\"><canvas id=\"cv\" width=\"200\" height=\"400\"></canvas>\
-<pre id=\"board\">{board_text}</pre></div>\
-<div class=\"ctl\"><button type=\"button\" id=\"bl\">Left</button><button type=\"button\" id=\"br\">Right</button>\
-<button type=\"button\" id=\"bt\">Rotate</button><button type=\"button\" id=\"bd\">Hard Drop</button></div>\
-<form id=\"mv\" method=\"post\" action=\"{esc_path}\"><input type=\"hidden\" name=\"sync_token\" value=\"{esc_tok}\">\
-<input type=\"hidden\" name=\"action\" value=\"{form_action}\">\
-<label>Rot <input id=\"rot\" type=\"number\" name=\"rot\" min=\"0\" max=\"3\" value=\"0\"></label>\
-<label>Col <input id=\"col\" type=\"number\" name=\"col\" min=\"0\" max=\"9\" value=\"3\"></label>\
-<button type=\"submit\">{submit_label}</button></form><script>{TETRIS_SCRIPT}</script></main></body></html>",
+<title>{esc_title} - §g_title§</title><style>{TETRIS_STYLE}</style></head>\
+<body><h1>§g_title§</h1>\
+<p>§g_points§ {score} / 10000 ({progress_pct}%), §g_pieces§ {pieces}, §g_lines§ {lines}, §g_now§ {cur_piece}</p>\
+<p>{esc_msg}</p><canvas id=\"cv\" width=\"200\" height=\"400\"></canvas>\
+<pre id=\"board\">{board_text}</pre>\
+<form id=\"mv\" method=\"post\" action=\"{esc_path}\"><input type=\"hidden\" name=\"§sync_token§\" value=\"{esc_tok}\">\
+<input type=\"hidden\" name=\"§action§\" value=\"{form_action}\">\
+<label>§g_turn§ <input id=\"rot\" type=\"number\" name=\"§rot§\" min=\"0\" max=\"3\" value=\"0\"></label>\
+<label>§col§ <input id=\"col\" type=\"number\" name=\"§col§\" min=\"0\" max=\"9\" value=\"3\"></label>\
+<button type=\"button\" id=\"bl\">§g_left§</button><button type=\"button\" id=\"br\">§g_right§</button>\
+<button type=\"button\" id=\"bt\">§g_turn§</button><button type=\"submit\" id=\"bd\">{submit_label}</button></form><script>{TETRIS_SCRIPT}</script></body></html>",
         score = state.score, pieces = state.pieces_placed, lines = state.lines_cleared,
     )
 }
@@ -265,18 +248,17 @@ fn resolve_title(template: MazeTemplate, camouflage: Option<&CamouflageProfile>,
         return clean;
     }
     match template {
-        MazeTemplate::Wordpress => "WordPress Administration",
-        MazeTemplate::OpenApi => "API Gateway Reference",
-        MazeTemplate::Graphql => "GraphQL Gateway",
-        MazeTemplate::Admin => "Operations Console",
-        MazeTemplate::Enterprise => "Enterprise Portal",
+        MazeTemplate::Wordpress => "§title_wordpress§",
+        MazeTemplate::OpenApi => "§title_openapi§",
+        MazeTemplate::Graphql => "§title_graphql§",
+        MazeTemplate::Admin => "§title_admin§",
+        MazeTemplate::Enterprise => "§title_enterprise§",
     }
     .to_owned()
 }
 
 fn sanitize_tetris_body(raw: &str, allowed_origin: &str, accept_json: bool) -> SafeDeceptionPayload {
     PassiveOnlySanitizer::sanitize(raw, allowed_origin).unwrap_or_else(|_| {
-        let fb = if accept_json { STATIC_SAFE_TETRIS_JSON } else { STATIC_SAFE_TETRIS_HTML };
-        PassiveOnlySanitizer::sanitize(fb, "").unwrap_or_default()
+        PassiveOnlySanitizer::sanitize(if accept_json { "{}" } else { "<!doctype html>\n" }, "").unwrap_or_default()
     })
 }

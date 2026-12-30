@@ -8,18 +8,17 @@ use axum::http::header::{CONTENT_TYPE, RETRY_AFTER, SERVER};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
-use haldir_core::{CanonicalPath, HaldirConfig, MazeTemplate, TarpitSinkMode};
+use haldir_core::{CanonicalPath, TarpitSinkMode};
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::http_guards::{body_read_error_response, read_bounded_body};
+use crate::persist::now_unix_ms;
 use crate::state::HttpState;
 use crate::stream_end::{StreamEnd, end_soon};
 
 const CHUNK_SIZE_BYTES: usize = 64;
 const HEADER_X_ROBOTS_TAG: HeaderName = HeaderName::from_static("x-robots-tag");
-const HEADER_LINK: HeaderName = HeaderName::from_static("link");
-const HEADER_X_WP_TOTAL: HeaderName = HeaderName::from_static("x-wp-total");
 
 /// Streams a deterministic passive-only cognitive tarpit response bounded by `tarpit_permits`.
 ///
@@ -29,6 +28,7 @@ pub(crate) fn serve_tarpit_node(
     state: &HttpState,
     session_id: &str,
     path: &CanonicalPath,
+    query: Option<&str>,
     accept_json: bool,
 ) -> Response {
     let Ok(permit) = state.tarpit_permits.clone().try_acquire_owned() else {
@@ -37,10 +37,8 @@ pub(crate) fn serve_tarpit_node(
     };
 
     let tarpit = state.tarpit();
-    let node = tarpit.generate_http_node(session_id, path, accept_json);
-    let camouflage = tarpit.camouflage();
-    let is_camouflaged = camouflage.is_some();
-    let server_header = camouflage.and_then(|c| c.server_header.as_deref());
+    let node = tarpit.page(path, query.unwrap_or_default(), accept_json, now_unix_ms());
+    let server_header = tarpit.camouflage().and_then(|c| c.server_header.as_deref());
     let policy = state.policy();
     let max_bytes = policy.http.tarpit_max_body_bytes;
     let text = node.body.as_str();
@@ -93,7 +91,7 @@ pub(crate) fn serve_tarpit_node(
 
     let mut resp = Response::new(Body::from_stream(ReceiverStream::new(rx)));
     *resp.status_mut() = StatusCode::OK;
-    apply_tarpit_headers(resp.headers_mut(), node.content_type, &policy, is_camouflaged, server_header);
+    apply_tarpit_headers(resp.headers_mut(), node.content_type, server_header, node.headers);
     resp
 }
 
@@ -101,8 +99,8 @@ pub(crate) fn serve_tarpit_node(
 /// for endpoints that must return a complete response immediately, still bounded by `tarpit_permits`.
 pub(crate) fn serve_tarpit_immediate(
     state: &HttpState,
-    session_id: &str,
     path: &CanonicalPath,
+    query: Option<&str>,
     accept_json: bool,
 ) -> Response {
     let Ok(_permit) = state.tarpit_permits.clone().try_acquire_owned() else {
@@ -111,23 +109,15 @@ pub(crate) fn serve_tarpit_immediate(
     };
 
     let tarpit = state.tarpit();
-    let node = tarpit.generate_http_node(session_id, path, accept_json);
-    let camouflage = tarpit.camouflage();
-    let is_camouflaged = camouflage.is_some();
-    let server_header = camouflage.and_then(|c| c.server_header.as_deref());
+    let node = tarpit.page(path, query.unwrap_or_default(), accept_json, now_unix_ms());
+    let server_header = tarpit.camouflage().and_then(|c| c.server_header.as_deref());
     let policy = state.policy();
     let max_bytes = policy.http.tarpit_max_body_bytes;
     let text = node.body.as_str();
     let capped_len = text.floor_char_boundary(text.len().min(max_bytes));
     let body = text.get(..capped_len).unwrap_or_default().to_owned();
     let mut resp = (StatusCode::OK, body).into_response();
-    apply_tarpit_headers(
-        resp.headers_mut(),
-        node.content_type,
-        &policy,
-        is_camouflaged,
-        server_header,
-    );
+    apply_tarpit_headers(resp.headers_mut(), node.content_type, server_header, node.headers);
     resp
 }
 
@@ -142,12 +132,11 @@ pub(crate) async fn read_body_for_trap(state: &HttpState, body: Body, max_bytes:
     read_bounded_body(body, max_bytes, state.body_read_timeout).await.map_err(body_read_error_response)
 }
 
-/// Returns a `429 Too Many Requests` response when the shared tarpit/SSE bulkhead is full.
+/// Returns a `429 Too Many Requests` response, without a text, when the shared tarpit/SSE bulkhead is full.
 pub(crate) fn tarpit_shed_response() -> Response {
     (
         StatusCode::TOO_MANY_REQUESTS,
         [(RETRY_AFTER, HeaderValue::from_static("5"))],
-        "rate limit exceeded",
     )
         .into_response()
 }
@@ -224,30 +213,14 @@ pub(crate) fn bounded_sse_stream(
     ReceiverStream::new(out_rx)
 }
 
-pub(crate) fn apply_tarpit_headers(
-    headers: &mut HeaderMap,
-    content_type: &'static str,
-    policy: &HaldirConfig,
-    is_camouflaged: bool,
-    server_header: Option<&str>,
-) {
+/// `more`: what the program that the page stands for sends with it.
+pub(crate) fn apply_tarpit_headers(headers: &mut HeaderMap, content_type: &'static str, server_header: Option<&str>, more: Vec<(&'static str, String)>) {
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    headers.insert(
-        HEADER_X_ROBOTS_TAG,
-        HeaderValue::from_static("noindex, nofollow"),
-    );
-    if let Some(raw_server) = server_header
-        && let Ok(hv) = HeaderValue::from_str(raw_server)
-    {
-        headers.insert(SERVER, hv);
-    }
-    if !is_camouflaged && policy.http.maze_template == MazeTemplate::Wordpress {
-        let origin = policy.http.allowed_origin.trim_end_matches('/');
-        let link_val = format!("<{origin}/wp-json/>; rel=\"https://api.w.org/\"");
-        if let Ok(hv) = HeaderValue::from_str(&link_val) {
-            headers.insert(HEADER_LINK, hv);
-        }
-        headers.insert(HEADER_X_WP_TOTAL, HeaderValue::from_static("42"));
+    headers.insert(HEADER_X_ROBOTS_TAG, HeaderValue::from_static("noindex, nofollow"));
+    if let Some(Ok(server)) = server_header.map(HeaderValue::from_str) { headers.insert(SERVER, server); }
+    for (name, value) in more {
+        let Ok(value) = HeaderValue::from_str(&value) else { continue };
+        if name == "link" { headers.append(name, value); } else { headers.insert(name, value); }
     }
 }
 

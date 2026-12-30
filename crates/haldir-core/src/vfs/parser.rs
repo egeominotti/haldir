@@ -1,4 +1,4 @@
-use super::path::DEFAULT_HOME;
+use super::host::ShellHost;
 use super::{MAX_SHELL_OUTPUT_BYTES, ShellOutput};
 
 /// Appends up to `max_bytes - buf.len()` bytes of `s` onto `buf`, truncating at a valid UTF-8
@@ -122,7 +122,7 @@ impl WordBuilder {
 
     /// Ends the word, if one was started. A leading `~` or `~user` becomes a home directory unless
     /// a part of it is quoted.
-    fn finish(&mut self, home: &str) -> Option<Word> {
+    fn finish(&mut self, home: &str, host: &ShellHost) -> Option<Word> {
         let mut word = std::mem::take(self);
         if !word.started {
             return None;
@@ -130,14 +130,13 @@ impl WordBuilder {
         let user_len = word.text.find('/').unwrap_or(word.text.len());
         if word.quoted_at.is_none_or(|at| at > user_len) {
             let directory = match word.text.get(..user_len) {
-                Some("~") => Some(home),
-                Some("~root") => Some("/root"),
-                Some("~deploy") => Some(DEFAULT_HOME),
+                Some("~") => Some(home.to_owned()),
+                Some(user) => user.strip_prefix('~').filter(|user| host.uid_of(user).is_some()).map(ShellHost::home_of),
                 _ => None,
             };
             if let Some(directory) = directory {
-                word.text.replace_range(..user_len, directory);
-                word.pattern.replace_range(..user_len, directory);
+                word.text.replace_range(..user_len, &directory);
+                word.pattern.replace_range(..user_len, &directory);
             }
         }
         Some(Word {
@@ -159,8 +158,9 @@ fn starts_expansion(next: Option<&char>) -> bool {
     next.is_some_and(|c| c.is_alphanumeric() || "_{([*@#?$!-".contains(*c))
 }
 
-/// Splits a simple command into words. `home` is what a leading `~` stands for.
-pub(super) fn tokenize_command(input: &str, home: &str) -> Result<ParsedCommand, ()> {
+/// Splits a simple command into words. `home` is what a leading `~` stands for, and `host` knows the
+/// homes of the others.
+pub(super) fn tokenize_command(input: &str, home: &str, host: &ShellHost) -> Result<ParsedCommand, ()> {
     let mut words = Vec::new();
     let mut current = WordBuilder::default();
     let mut in_single = false;
@@ -176,7 +176,7 @@ pub(super) fn tokenize_command(input: &str, home: &str) -> Result<ParsedCommand,
                        redirect: &mut Option<Redirect>,
                        expect_redirect_target: &mut Option<bool>|
      -> Result<(), ()> {
-        let Some(word) = current.finish(home) else {
+        let Some(word) = current.finish(home, host) else {
             return Ok(());
         };
         if let Some(append) = expect_redirect_target.take() {

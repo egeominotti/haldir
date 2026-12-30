@@ -185,12 +185,10 @@ async fn ssh_exec(session: &mut client::Handle<TestSshClient>, cmd: &str) -> Str
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn extract_challenge_id(html: &str) -> String {
-    let marker = "name=\"challenge_id\" value=\"";
-    let start = html.find(marker).expect("challenge_id field") + marker.len();
-    let rest = &html[start..];
-    let end = rest.find('"').expect("challenge_id closing quote");
-    rest[..end].to_owned()
+/// Where this node has the page that asks what a picture shows, and the names of its two fields.
+fn check_page() -> (String, [&'static str; 2]) {
+    let company = haldir_core::Company::of(&NODE_SECRET);
+    (haldir_core::decoys::check_path(&company), haldir_core::decoys::check_fields(&company))
 }
 
 fn extract_akia(env_text: &str) -> String {
@@ -687,7 +685,7 @@ async fn test_e2e_full_attack_chain_ai_human_tetragon_and_restart() {
     );
 
     let vlm_html = client
-        .get(format!("http://{standalone_addr}/_internal/verify"))
+        .get(format!("http://{standalone_addr}{}", check_page().0))
         .header("X-Forwarded-For", "198.51.100.46")
         .send()
         .await
@@ -695,11 +693,12 @@ async fn test_e2e_full_attack_chain_ai_human_tetragon_and_restart() {
         .text()
         .await
         .expect("vlm html");
-    let challenge_id = extract_challenge_id(&vlm_html);
+    let [token, answer] = check_page().1;
+    let sent = vlm_html.split(&format!("name=\"{token}\" value=\"")).nth(1).and_then(|rest| rest.split('"').next()).expect("the token of the page");
     let _ = client
-        .post(format!("http://{standalone_addr}/_internal/verify"))
+        .post(format!("http://{standalone_addr}{}", check_page().0))
         .header("X-Forwarded-For", "198.51.100.46")
-        .json(&json!({ "challenge_id": challenge_id, "answer": "equal" }))
+        .json(&json!({ token: sent, answer: "equal" }))
         .send()
         .await
         .expect("vlm post");
@@ -725,7 +724,8 @@ async fn test_e2e_full_attack_chain_ai_human_tetragon_and_restart() {
     let mut ssh1 = connect_ssh_with_proxy_v2(ssh_addr, Ipv4Addr::new(198, 51, 100, 55)).await;
     ssh_login(&mut ssh1).await;
     let _ = ssh_exec(&mut ssh1, "echo secret > /tmp/note").await;
-    let env_text = ssh_exec(&mut ssh1, "cat /srv/app/.env").await;
+    let dotenv = ssh_exec(&mut ssh1, "find / -name .env").await;
+    let env_text = ssh_exec(&mut ssh1, &format!("cat {}", dotenv.trim())).await;
     let akia = extract_akia(&env_text);
     assert!(akia.starts_with("AKIA"));
     let mut pty_chan = ssh1.channel_open_session().await.expect("open pty channel");
@@ -1281,7 +1281,7 @@ metrics_enabled = true
     // Confirm SSRF probe passes through to upstream while exploit_traps = false.
     let pre_trap = client
         .get(format!(
-            "http://{http_addr}/api/health?u=http://169.254.169.254/latest/meta-data/iam"
+            "http://{http_addr}/api/health?u=http://169.254.169.254/latest/meta-data/iam/security-credentials/"
         ))
         .header("X-Forwarded-For", "198.51.100.60")
         .send()
@@ -1350,7 +1350,7 @@ metrics_enabled = true
     // 2c. exploit_traps = true takes effect immediately on the inline listener.
     let post_trap = client
         .get(format!(
-            "http://{http_addr}/api/health?u=http://169.254.169.254/latest/meta-data/iam"
+            "http://{http_addr}/api/health?u=http://169.254.169.254/latest/meta-data/iam/security-credentials/any-role"
         ))
         .header("X-Forwarded-For", "198.51.100.61")
         .send()

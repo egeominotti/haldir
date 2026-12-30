@@ -222,35 +222,34 @@ pub(crate) async fn read_bounded_body(
         .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
 }
 
+/// A refusal has no text: every node would say the same words, and no site does. `reason` goes to the log.
+pub(crate) fn refuse(status: StatusCode, reason: &'static str) -> Response {
+    tracing::debug!(status = status.as_u16(), reason, "request refused");
+    status.into_response()
+}
+
+fn refuse_and_close(status: StatusCode, reason: &'static str) -> Response {
+    let mut answer = refuse(status, reason);
+    answer.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
+    answer
+}
+
+pub(crate) fn not_found() -> Response { refuse(StatusCode::NOT_FOUND, "nothing here") }
+
 /// Converts a [`read_bounded_body`] status code into a connection-closing HTTP error response.
 pub(crate) fn body_read_error_response(status: StatusCode) -> Response {
-    let msg = match status {
+    refuse_and_close(status, match status {
         StatusCode::REQUEST_TIMEOUT => "request body timed out",
         StatusCode::PAYLOAD_TOO_LARGE => "request body too large",
         _ => "invalid request body",
-    };
-    (status, [(CONNECTION, HeaderValue::from_static("close"))], msg).into_response()
+    })
 }
 
 /// Returns a `403 Forbidden` response with `Connection: close` so keep-alive sockets terminate.
-pub(crate) fn drop_close_response() -> Response {
-    (
-        StatusCode::FORBIDDEN,
-        [(CONNECTION, HeaderValue::from_static("close"))],
-        "forbidden",
-    )
-        .into_response()
-}
+pub(crate) fn drop_close_response() -> Response { refuse_and_close(StatusCode::FORBIDDEN, "banned") }
 
 /// Returns a `400 Bad Request` response with `Connection: close`.
-pub(crate) fn bad_request_close_response(msg: &'static str) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        [(CONNECTION, HeaderValue::from_static("close"))],
-        msg,
-    )
-        .into_response()
-}
+pub(crate) fn bad_request_close_response(reason: &'static str) -> Response { refuse_and_close(StatusCode::BAD_REQUEST, reason) }
 
 /// RAII per-IP concurrent TCP connection limiter preventing single-IP socket pool exhaustion.
 #[derive(Clone, Default)]

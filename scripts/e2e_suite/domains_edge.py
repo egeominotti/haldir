@@ -24,6 +24,7 @@ from harness import (
     run_cmd,
     start_threaded_http_server,
 )
+from node_words import check_path
 
 
 def run_d01_cli_and_profiles(runner: SuiteRunner) -> None:
@@ -360,12 +361,13 @@ sqlite_path = "{d}/data/haldir.db"
                     st, hdrs, body = http_req("http://127.0.0.1:18300/", headers={"X-Forwarded-For": "198.51.100.30"})
                     assert st == 200
                     assert not any("haldir" in k for k in hdrs), f"Haldir header tell leaked: {hdrs}"
-                    assert "link" in hdrs and "describedby" in hdrs["link"], f"missing Link bait: {hdrs}"
+                    assert re.fullmatch(r'</[^>]+>; rel="[a-z-]+"', hdrs.get("link", "")), f"missing Link bait: {hdrs}"
                     assert b"application/ld+json" in body and b"aria-hidden" in body
                     # JSON _trace injection
                     st_j, _, body_j = http_req("http://127.0.0.1:18300/api/items", headers={"X-Forwarded-For": "198.51.100.30"})
                     jj = json.loads(body_j)
-                    assert st_j == 200 and "_trace" in jj and "ref" in jj["_trace"]
+                    bait_target = hdrs["link"].split(">")[0].lstrip("<").rsplit("/", 1)[0]
+                    assert st_j == 200 and bait_target in json.dumps(jj), f"missing JSON bait: {jj}"
                     # robots.txt Disallow augmentation
                     _, _, rtxt = http_req("http://127.0.0.1:18300/robots.txt", headers={"X-Forwarded-For": "198.51.100.30"})
                     assert rtxt.count(b"Disallow:") >= 2
@@ -416,7 +418,7 @@ sqlite_path = "{d}/data/haldir.db"
 """)
             with HaldirDaemon(cfg, admin_port=19400) as daemon:
                 # 1. VLM visual-perceptual SVG trap
-                st_v, _, body_v = http_req("http://127.0.0.1:18400/_internal/verify", headers={"X-Forwarded-For": "198.51.100.40"})
+                st_v, _, body_v = http_req(f"http://127.0.0.1:18400{check_path('http://127.0.0.1:19400')}", headers={"X-Forwarded-For": "198.51.100.40"})
                 assert st_v == 200 and b"<svg" in body_v
 
                 # 2. MCP JSON-RPC tools/list + bait tool call
@@ -460,23 +462,31 @@ sqlite_path = "{d}/data/haldir.db"
                 st_sm, _, b_sm = http_req("http://127.0.0.1:18400/assets/app.js.map", headers={"X-Forwarded-For": "198.51.100.44"})
                 assert st_sm == 200 and b'"version"' in b_sm
 
-                # 5. Cross-IP stolen AKIA replay trips Haldir into Cognitive Tarpit (zero outbound URLs!)
+                # 5. A clean address that uses the stolen key is dropped, at whatever path, and the answer says nothing
                 st_r, _, body_r = http_req(
                     "http://127.0.0.1:18400/",
                     headers={"X-Forwarded-For": "198.51.100.43", "Authorization": f"AWS4-HMAC-SHA256 Credential={akia}/20261221/us-east-1/s3/aws4_request"},
                 )
-                assert st_r == 200
+                assert (st_r, body_r) == (403, b""), f"stolen key: {st_r} {body_r[:120]!r}"
+                # 6. Whoever follows a trap link walks through the maze
+                st_c, _, body_c = http_req("http://127.0.0.1:18400/robots.txt", headers={"X-Forwarded-For": "198.51.100.45"})
+                trap = re.search(rb"(?m)^Disallow:\s*(/\S+)", body_c)
+                assert st_c == 200 and trap is not None, f"robots.txt: {st_c} {body_c[:200]!r}"
+                body_r = b""
+                for path in (trap.group(1).decode(), "/"):
+                    st_r, _, body_r = http_req(f"http://127.0.0.1:18400{path}", headers={"X-Forwarded-For": "198.51.100.45"})
+                    assert st_r == 200, f"{path}: {st_r}"
                 assert b"http://evil" not in body_r and b"curl " not in body_r
                 hrefs = re.findall(rb'href="(/[^"]+)"', body_r)
                 assert len(hrefs) >= 2, f"tarpit maze missing links ({len(body_r)}B)"
                 # Traverse 3 maze hops
                 hop = hrefs[0].decode()
                 for _ in range(3):
-                    st_h, _, bh = http_req(f"http://127.0.0.1:18400{hop}", headers={"X-Forwarded-For": "198.51.100.43"})
+                    st_h, _, bh = http_req(f"http://127.0.0.1:18400{hop}", headers={"X-Forwarded-For": "198.51.100.45"})
                     assert st_h == 200
                     nh = re.findall(rb'href="(/[^"]+)"', bh)
                     if nh:
                         hop = nh[0].decode()
-                return f"VLM SVG ok, MCP tool `{tool_name}` tripped, /internal/config AKIA cross-IP replay trapped across 3 maze hops"
+                return f"VLM SVG ok, MCP tool `{tool_name}` tripped, /internal/config AKIA cross-IP replay dropped, trap link leads through 3 maze hops"
 
     runner.case("D05", "VLM SVG trap, MCP JSON-RPC trap, internal API AKIA cross-IP replay & 3-hop maze", test_deception_surfaces)

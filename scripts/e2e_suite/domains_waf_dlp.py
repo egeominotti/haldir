@@ -112,7 +112,7 @@ rate_limit_rpm = 40
                         "/.env.production",
                         "/wp-content/debug.log",
                         "/wp-content/uploads/wc-logs/fatal.log",
-                        "/wp-includes/wlwmanifest.xml",
+                        "//wp-includes/wlwmanifest.xml",
                         "/.env.old",
                     )):
                         ip = f"198.51.100.{70 + idx}"

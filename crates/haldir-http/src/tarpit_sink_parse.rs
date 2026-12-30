@@ -1,6 +1,6 @@
 use axum::http::HeaderMap;
 use axum::http::header::CONTENT_TYPE;
-use haldir_core::SinkSubmission;
+use haldir_core::{SinkSubmission, SinkWords};
 use serde_json::Value;
 
 const MAX_FORM_FIELD_NAMES: usize = 8;
@@ -18,7 +18,8 @@ pub(super) struct ParsedSubmission {
 }
 
 impl ParsedSubmission {
-    pub(super) fn from_request(query: Option<&str>, headers: &HeaderMap, body: &[u8]) -> Self {
+    /// The names are those of this node: whoever tries the ones in the source of Haldir learns nothing.
+    pub(super) fn from_request(words: &SinkWords, query: Option<&str>, headers: &HeaderMap, body: &[u8]) -> Self {
         let mut out = Self::default();
         if !body.is_empty() {
             let ct = headers
@@ -31,8 +32,9 @@ impl ParsedSubmission {
             if looks_json {
                 if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(body) {
                     for (k, v) in map {
-                        out.record_field_name(&k);
-                        match k.as_str() {
+                        let name = words.field(&k);
+                        out.record_field_name(name, &k);
+                        match name.unwrap_or_default() {
                             "sync_token" => {
                                 if let Some(s) = v.as_str() {
                                     out.sync_token.get_or_insert_with(|| s.to_owned());
@@ -47,11 +49,11 @@ impl ParsedSubmission {
                             }
                             "action" => {
                                 if let Some(s) = v.as_str() {
-                                    out.action.get_or_insert_with(|| s.to_owned());
+                                    out.act(words, s);
                                 }
                             }
                             "sink" => {
-                                if v.as_str() == Some("challenge") {
+                                if v.as_str().is_some_and(|v| words.means(v, "challenge")) {
                                     out.challenge_requested = true;
                                 }
                             }
@@ -62,11 +64,11 @@ impl ParsedSubmission {
                     }
                 }
             } else if let Ok(text) = std::str::from_utf8(body) {
-                out.parse_pairs(text, true);
+                out.parse_pairs(words, text, true);
             }
         }
         if let Some(q) = query {
-            out.parse_pairs(q, false);
+            out.parse_pairs(words, q, false);
         }
         out
     }
@@ -83,16 +85,17 @@ impl ParsedSubmission {
         }
     }
 
-    fn parse_pairs(&mut self, raw: &str, track_fields: bool) {
+    fn parse_pairs(&mut self, words: &SinkWords, raw: &str, track_fields: bool) {
         for pair in raw.split('&') {
             let Some((raw_k, raw_v)) = pair.split_once('=') else {
                 continue;
             };
             let (k, v) = (percent_decode_form(raw_k), percent_decode_form(raw_v));
+            let name = words.field(&k);
             if track_fields {
-                self.record_field_name(&k);
+                self.record_field_name(name, &k);
             }
-            match k.as_str() {
+            match name.unwrap_or_default() {
                 "sync_token" => {
                     self.sync_token.get_or_insert(v);
                 }
@@ -100,9 +103,9 @@ impl ParsedSubmission {
                     self.proof_code.get_or_insert(v);
                 }
                 "action" => {
-                    self.action.get_or_insert(v);
+                    self.act(words, &v);
                 }
-                "sink" if v == "challenge" => self.challenge_requested = true,
+                "sink" if words.means(&v, "challenge") => self.challenge_requested = true,
                 "rot" => self.rot = self.rot.or_else(|| v.trim().parse::<u8>().ok()),
                 "col" => self.col = self.col.or_else(|| v.trim().parse::<i8>().ok()),
                 _ => {}
@@ -110,9 +113,14 @@ impl ParsedSubmission {
         }
     }
 
-    fn record_field_name(&mut self, name: &str) {
-        if name != "sync_token" && self.field_names.len() < MAX_FORM_FIELD_NAMES {
-            self.field_names.push(name.to_owned());
+    fn act(&mut self, words: &SinkWords, word: &str) {
+        let known = ["drop", "restart"].into_iter().find(|name| words.means(word, name));
+        self.action.get_or_insert_with(|| known.unwrap_or(word).to_owned());
+    }
+
+    fn record_field_name(&mut self, name: Option<&str>, sent: &str) {
+        if name != Some("sync_token") && self.field_names.len() < MAX_FORM_FIELD_NAMES {
+            self.field_names.push(sent.to_owned());
         }
     }
 }

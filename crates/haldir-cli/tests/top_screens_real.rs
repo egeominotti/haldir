@@ -328,15 +328,16 @@ async fn an_address_held_by_its_network_asks_about_the_network() {
 async fn of_several_addresses_the_question_names_the_banned_one() {
     let mut site = site().await;
     let t = now_ms();
-    trip(t - 3, "192.0.2.1", "hard_canary_tripped").canary(8, CanaryKind::ApiKey).banning(600).save(&site.store).await;
+    trip(t - 3, "192.0.2.1", "exploit_trap:secret_file_probe").on("/.env").giving(&[8]).banning(600).save(&site.store).await;
     trip(t - 2, "192.0.2.2", "hard_canary_tripped").canary(8, CanaryKind::ApiKey).save(&site.store).await;
     load(&mut site.state, &site.store).await;
     assert!(shown(&mut site.state).contains("192.0.2.2 +1"));
     open_story(&mut site.state, &site.store, KeyCode::Char('u')).await;
     assert_eq!(site.state.question, Some(Question::Lift("192.0.2.1".parse().expect("target"))));
     let frame = shown(&mut site.state);
-    assert!(frame.contains("ALSO      192.0.2.1 (banned") && flowing(&frame).contains("same planted key"), "{frame}");
-    assert!(frame.contains("WHY       192.0.2.1 used a fake API key"), "{frame}");
+    assert!(frame.contains("ALSO      192.0.2.1 (banned") && flowing(&frame).contains("only one of them was given"), "{frame}");
+    assert!(flowing(&frame).contains("192.0.2.1 took a fake API key at") && flowing(&frame).contains("and 192.0.2.2 used it at"), "{frame}");
+    assert!(frame.contains("WHY       192.0.2.1 asked for /.env"), "{frame}");
 }
 
 // --- All bans -------------------------------------------------------------------------------

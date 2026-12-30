@@ -11,6 +11,8 @@ workspace = true
 
 [dependencies]
 arc-swap = { workspace = true }
+aws-lc-rs = "1.20"
+base64 = { workspace = true }
 blake3 = { workspace = true }
 haldir-core = { path = "../haldir-core" }
 haldir-enforce = { path = "../haldir-enforce" }
@@ -19,7 +21,7 @@ haldir-storage = { path = "../haldir-storage" }
 ipnet = { workspace = true }
 metrics = { workspace = true }
 rand_chacha = { workspace = true }
-russh = { workspace = true, default-features = false, features = ["aws-lc-rs", "cipher-aes-gcm", "cipher-aes-ctr", "kex-mlkem", "kex-sntrup", "key-rsa"] }
+russh = { workspace = true, default-features = false, features = ["aws-lc-rs", "cipher-aes-gcm", "cipher-aes-ctr", "flate2", "hash-sha1", "kex-ecdh", "kex-mlkem", "kex-sntrup", "key-ecdsa", "key-rsa"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

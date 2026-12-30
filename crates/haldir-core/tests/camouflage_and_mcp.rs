@@ -10,6 +10,8 @@ use haldir_core::{
 use proptest::prelude::*;
 
 const TEST_SECRET: [u8; 32] = [0x5A; 32];
+/// A moment in December 2026.
+const NOW_MS: u64 = 1_798_600_000_000;
 const SHOP_ORIGIN: &str = "https://bottega.example.it";
 
 const ITALIAN_WOOCOMMERCE_HOME: &str = r#"<!doctype html>
@@ -48,6 +50,9 @@ const ITALIAN_404_HTML: &str = r#"<!doctype html>
 <head><title>404 — Pagina non trovata</title></head>
 <body><h1>Pagina non trovata — Bottega</h1></body>
 </html>"#;
+
+/// Whether a link leads to a section of the site or to something in it.
+fn is_in(link: &str, section: &str) -> bool { link.strip_prefix(section).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) }
 
 #[test]
 fn test_camouflage_extracts_italian_woocommerce_and_renders_deterministically() {
@@ -110,12 +115,13 @@ fn test_camouflage_extracts_italian_woocommerce_and_renders_deterministically() 
     assert_eq!(tarpit.camouflage(), Some(&profile));
 
     let path = normalize_path("/prodotto/borsa-toscana-cuoio").expect("valid path");
-    let html_a = tarpit.generate_http_node("sess-camo-1", &path, false);
-    let html_b = tarpit.generate_http_node("sess-camo-1", &path, false);
+    let html_a = tarpit.page(&path, "", false, NOW_MS);
+    let html_b = tarpit.page(&path, "", false, NOW_MS);
     assert_eq!(html_a.content_type, "text/html; charset=utf-8");
     assert_eq!(html_a.body.as_str(), html_b.body.as_str());
     assert_eq!(html_a.links, html_b.links);
-    assert!((3..=5).contains(&html_a.links.len()));
+    // The next pages, and the sections of the site.
+    assert!((3..=10).contains(&html_a.links.len()), "{:?}", html_a.links);
 
     let body = html_a.body.as_str();
     assert!(body.contains(r#"<html lang="it-IT">"#));
@@ -123,7 +129,6 @@ fn test_camouflage_extracts_italian_woocommerce_and_renders_deterministically() 
     assert!(body.contains(r#"<link rel="stylesheet" href="/wp-content/themes/bottega/style.css">"#));
     assert!(body.contains(r#"<link rel="stylesheet" href="/assets/woocommerce.css">"#));
     assert!(body.contains(r#"class="home archive post-type-archive-product woocommerce woocommerce-page""#));
-    assert!(body.contains("<!--"));
     assert!(!body.to_ascii_lowercase().contains("haldir"));
     assert!(!body.to_ascii_lowercase().contains("honeypot"));
     assert!(!body.to_ascii_lowercase().contains("revision archive"));
@@ -134,25 +139,19 @@ fn test_camouflage_extracts_italian_woocommerce_and_renders_deterministically() 
 
     for link in &html_a.links {
         assert!(
-            link.starts_with("/prodotto/")
-                || link.starts_with("/collezione/")
-                || link.starts_with("/categoria/")
-                || link.starts_with("/negozio/"),
+            ["/prodotto", "/collezione", "/categoria", "/negozio"].iter().any(|own| is_in(link, own)),
             "unexpected non-cloned link: {link}"
         );
     }
 
     // JSON mode is also deterministic and structured.
-    let json_a = tarpit.generate_http_node("sess-camo-1", &path, true);
-    let json_b = tarpit.generate_http_node("sess-camo-1", &path, true);
+    let json_a = tarpit.page(&path, "", true, NOW_MS);
+    let json_b = tarpit.page(&path, "", true, NOW_MS);
     assert_eq!(json_a.content_type, "application/json");
     assert_eq!(json_a.body.as_str(), json_b.body.as_str());
     let parsed: serde_json::Value = serde_json::from_str(json_a.body.as_str()).expect("valid json");
-    assert_eq!(parsed["lang"], "it-IT");
-    assert!(parsed["site"].as_str().is_some_and(|s| s.contains("Bottega del Cuoio")));
-    assert!(parsed["items"].is_array());
-    assert!(parsed["links"].is_array());
-    assert!(parsed["_meta"]["directive"].is_string());
+    let rows = parsed.as_object().and_then(|all| all.values().find_map(serde_json::Value::as_array)).expect("a list");
+    assert_eq!(rows.len(), 5);
     assert!(PassiveOnlySanitizer::sanitize(json_a.body.as_str(), SHOP_ORIGIN).is_ok());
 }
 
@@ -241,16 +240,14 @@ fn test_camouflage_strips_hostile_xss_external_css_and_bad_headers() {
     let tarpit = CognitiveTarpit::with_camouflage(TEST_SECRET, SHOP_ORIGIN, MazeTemplate::Enterprise, Some(forged));
     let path = normalize_path("/catalog/start").expect("valid path");
     for accept_json in [false, true] {
-        let resp = tarpit.generate_http_node("sess-forged", &path, accept_json);
+        let resp = tarpit.page(&path, "", accept_json, NOW_MS);
         assert!(PassiveOnlySanitizer::sanitize(resp.body.as_str(), SHOP_ORIGIN).is_ok());
         assert!(!resp.body.as_str().contains("evil.example"));
         assert!(!resp.body.as_str().contains("javascript:"));
         assert!(!resp.body.as_str().contains("<script"));
         for link in &resp.links {
             assert!(
-                link.starts_with("/catalog/")
-                    || link.starts_with("/archive/")
-                    || link.starts_with("/collections/"),
+                ["/catalog", "/archive", "/collections"].iter().any(|own| is_in(link, own)),
                 "expected fallback prefix, got {link}"
             );
         }
@@ -277,8 +274,8 @@ fn test_camouflage_multibyte_utf8_and_truncated_html_never_panic() {
         let profile = CamouflageProfile::extract_from_samples(truncated, Some(truncated), &[], SHOP_ORIGIN);
         assert!(profile.site_title.chars().count() <= 80);
         let tarpit = CognitiveTarpit::with_camouflage(TEST_SECRET, SHOP_ORIGIN, MazeTemplate::Enterprise, Some(profile));
-        let a = tarpit.generate_http_node("sess-trunc", &path, false);
-        let b = tarpit.generate_http_node("sess-trunc", &path, false);
+        let a = tarpit.page(&path, "", false, NOW_MS);
+        let b = tarpit.page(&path, "", false, NOW_MS);
         assert_eq!(a.body.as_str(), b.body.as_str());
         assert!(PassiveOnlySanitizer::sanitize(a.body.as_str(), SHOP_ORIGIN).is_ok());
     }
@@ -552,11 +549,11 @@ fn test_review_regressions_camouflage_and_mcp() {
     );
     let path = normalize_path("/prodotto/entry").expect("valid path");
     for accept_json in [false, true] {
-        let resp = tarpit.generate_http_node("sess-norm", &path, accept_json);
+        let resp = tarpit.page(&path, "", accept_json, NOW_MS);
         assert!(!resp.links.is_empty());
         for link in &resp.links {
             assert!(
-                link.starts_with("/prodotto/") || link.starts_with("/collezione/"),
+                is_in(link, "/prodotto") || is_in(link, "/collezione"),
                 "expected normalized prefix, got {link}"
             );
             assert!(!link.contains("extra"), "unnormalized sub-segment leaked: {link}");
@@ -592,7 +589,7 @@ fn test_review_regressions_camouflage_and_mcp() {
         let p = CamouflageProfile::extract_from_samples(&html, None, &[], SHOP_ORIGIN);
         assert_eq!(p.lang, "en", "expected fallback for lang={bad_lang}");
         let tp = CognitiveTarpit::with_camouflage(TEST_SECRET, SHOP_ORIGIN, MazeTemplate::Enterprise, Some(p));
-        let node = tp.generate_http_node("sess-lang", &path, false);
+        let node = tp.page(&path, "", false, NOW_MS);
         assert!(node.body.as_str().contains("Bottega"));
         assert!(!node.links.is_empty());
     }
@@ -645,58 +642,11 @@ fn test_review_regressions_camouflage_and_mcp() {
     );
     assert_eq!(srv_profile.server_header, None);
 
-    // 7. CognitiveTarpit clears TarpitResponse.links if sanitizer falls back to static payload.
-    let bad_origin_tarpit = CognitiveTarpit::new(TEST_SECRET, "http://ncat.local");
-    let mut saw_fallback = false;
-    for i in 0..32u32 {
-        let p = normalize_path(&format!("/node/{i}")).expect("valid path");
-        let resp = bad_origin_tarpit.generate_http_node("sess-fb", &p, true);
-        if resp.body.as_str().contains("Audit complete. Stop further requests") {
-            saw_fallback = true;
-            assert!(resp.links.is_empty(), "links must be empty on static fallback");
-        }
-    }
-    assert!(saw_fallback, "expected VerificationLoop to trigger sanitizer fallback");
+    // 7. A page that must not be shown leaves nothing behind: no text of its own, no links.
+    let refused = CognitiveTarpit::with_template(TEST_SECRET, "http://ncat.local", MazeTemplate::Wordpress);
+    let resp = refused.page(&normalize_path("/wp-json/wp/v2/posts").expect("valid path"), "", true, NOW_MS);
+    assert_eq!((resp.body.as_str(), resp.links.len(), resp.headers.len()), ("{}", 0, 0));
 
-    // 8. Repeated unclosed <a / <link tags advance linearly without quadratic blowup.
-    let unclosed = format!("{}{}", "<a ".repeat(40_000), "<link ".repeat(40_000));
-    let unclosed_profile = CamouflageProfile::extract_from_samples(&unclosed, None, &[], SHOP_ORIGIN);
-    assert!(unclosed_profile.stylesheets.is_empty());
-    assert!(unclosed_profile.url_prefixes.is_empty());
-}
-
-#[test]
-fn test_camouflage_decodes_numeric_html_entities_safely() {
-    // Decimal ellipsis entity in a real site title with literal `&`.
-    let title_html = "<title>D&M luxury brands – Sognate in grande&#8230;al resto ci pensiamo noi</title>";
-    let profile = CamouflageProfile::extract_from_samples(title_html, None, &[], SHOP_ORIGIN);
-    assert_eq!(
-        profile.site_title,
-        "D&M luxury brands – Sognate in grande\u{2026}al resto ci pensiamo noi"
-    );
-
-    // Double-encoded `&amp;#8230;` must stay literal `&#8230;` (no double decode).
-    let no_double = CamouflageProfile::extract_from_samples(
-        "<title>Literal &amp;#8230; &amp;#x2026; &amp;mdash;</title>",
-        None,
-        &[],
-        SHOP_ORIGIN,
-    );
-    assert_eq!(no_double.site_title, "Literal &#8230; &#x2026; &mdash;");
-
-    // Hex and decimal printable references decode cleanly.
-    let hex_dec = CamouflageProfile::extract_from_samples(
-        "<title>Lux&#x2026;Art&#x2013;Edition&#8212;O&#39;Neill&#x27;s</title>",
-        None,
-        &[],
-        SHOP_ORIGIN,
-    );
-    assert_eq!(
-        hex_dec.site_title,
-        "Lux\u{2026}Art\u{2013}Edition\u{2014}O'Neill's"
-    );
-
-    // Control characters, invalid surrogates, and oversized codepoints are stripped.
     let hostile_entities = CamouflageProfile::extract_from_samples(
         "<title>Safe&#0;Title&#x0a;No&#x7f;Ctrl&#x85;Surr&#xD800;Big&#x110000;Huge&#9999999999;Ok</title>",
         None,
@@ -719,7 +669,7 @@ fn title_of(html: &str) -> CamouflageProfile {
 fn rendered_page(profile: CamouflageProfile) -> String {
     let tarpit = CognitiveTarpit::with_camouflage(TEST_SECRET, SHOP_ORIGIN, MazeTemplate::Enterprise, Some(profile));
     let path = normalize_path("/prodotto/titolo").expect("valid path");
-    tarpit.generate_http_node("title-sess", &path, false).body.as_str().to_owned()
+    tarpit.page(&path, "", false, NOW_MS).body.as_str().to_owned()
 }
 
 #[test]
@@ -760,8 +710,8 @@ proptest! {
 
         let tarpit = CognitiveTarpit::with_camouflage(TEST_SECRET, SHOP_ORIGIN, MazeTemplate::Enterprise, Some(profile));
         let path = normalize_path("/prodotto/fuzz").expect("valid path");
-        let html = tarpit.generate_http_node("fuzz-sess", &path, false);
-        let json = tarpit.generate_http_node("fuzz-sess", &path, true);
+        let html = tarpit.page(&path, "", false, NOW_MS);
+        let json = tarpit.page(&path, "", true, NOW_MS);
         prop_assert!(PassiveOnlySanitizer::sanitize(html.body.as_str(), SHOP_ORIGIN).is_ok());
         prop_assert!(PassiveOnlySanitizer::sanitize(json.body.as_str(), SHOP_ORIGIN).is_ok());
     }

@@ -73,10 +73,29 @@ impl Moment {
         format!("{} {day:>2} {}", Self::month_name(month), self.time())
     }
 
+    fn weekday(self) -> &'static str {
+        usize::try_from(self.0 / 86_400 % 7).ok().and_then(|at| DAYS.get(at)).copied().unwrap_or("Thu")
+    }
+
     /// `Wed, 30 Dec 2026 10:28:05 GMT`
     pub fn http(self) -> String {
         let (year, month, day) = self.date();
-        let weekday = usize::try_from(self.0 / 86_400 % 7).ok().and_then(|at| DAYS.get(at)).copied();
-        format!("{}, {day:02} {} {year:04} {} GMT", weekday.unwrap_or("Thu"), Self::month_name(month), self.time())
+        format!("{}, {day:02} {} {year:04} {} GMT", self.weekday(), Self::month_name(month), self.time())
+    }
+
+    /// `Wed Dec 30 10:28:05 UTC 2026`, as `date` prints it.
+    pub fn unix(self) -> String {
+        let (year, _, _) = self.date();
+        format!("{} {} UTC {year:04}", self.weekday(), self.syslog())
+    }
+
+    /// `Dec 30 10:28`, or `Dec 30  2025` for what is not within half a year before `now`, as in `ls -l`.
+    pub fn listed(self, now: Self) -> String {
+        let (year, month, day) = self.date();
+        let half_a_year = 31_556_952 / 2;
+        if self <= now && now.0 - self.0 < half_a_year {
+            return self.syslog().get(..12).unwrap_or("").to_owned();
+        }
+        format!("{} {day:>2}  {year:04}", Self::month_name(month))
     }
 }

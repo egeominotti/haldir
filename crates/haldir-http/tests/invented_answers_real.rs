@@ -45,7 +45,7 @@ async fn haldir(mode: DeploymentMode, app: Option<Router>, adjust: impl FnOnce(&
     let (site, check) = (server.local_addr(), server.check_addr().expect("check"));
     let (stop, stopped) = watch::channel(false);
     tokio::spawn(async move { let _ = server.serve(stopped).await; });
-    Haldir { site, check, bans, client: reqwest::Client::new(), _stop: stop }
+    Haldir { site, check, bans, client: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().expect("client"), _stop: stop }
 }
 
 fn app() -> Router {
@@ -108,11 +108,13 @@ async fn no_decoy_gets_into_a_cache_in_place_of_a_file_of_the_app() {
 #[tokio::test]
 async fn no_answer_of_the_challenge_is_kept() {
     let haldir = haldir(DeploymentMode::Inline, Some(app()), |_| {}).await;
-    let page = is_not_kept("the challenge", 200, haldir.get(1, "/_internal/verify?kind=muller_lyer")).await;
-    let id = page.split("name=\"challenge_id\" value=\"").nth(1).and_then(|rest| rest.split('"').next()).expect("id");
-    is_not_kept("a method that it does not have", 405, haldir.ask(1, Method::PUT, "/_internal/verify")).await;
-    for (what, status, answer) in [("no answer", 400, "perhaps"), ("the right answer", 200, "a"), ("the wrong answer", 200, "equal")] {
-        is_not_kept(what, status, haldir.ask(1, Method::POST, "/_internal/verify").body(format!("challenge_id={id}&answer={answer}"))).await;
+    let company = haldir_core::Company::of(&[0x42; 32]);
+    let (path, [token, choice]) = (haldir_core::decoys::check_path(&company), haldir_core::decoys::check_fields(&company));
+    let page = is_not_kept("the challenge", 200, haldir.get(1, &format!("{path}?kind=muller_lyer"))).await;
+    let id = page.split(&format!("name=\"{token}\" value=\"")).nth(1).and_then(|rest| rest.split('"').next()).expect("id");
+    is_not_kept("a method that it does not have", 405, haldir.ask(1, Method::PUT, &path)).await;
+    for (what, status, answer) in [("no answer", 400, "perhaps"), ("the right answer", 303, "a"), ("the wrong answer", 200, "equal")] {
+        is_not_kept(what, status, haldir.ask(1, Method::POST, &path).body(format!("{token}={id}&{choice}={answer}"))).await;
     }
 }
 

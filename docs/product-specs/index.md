@@ -8,7 +8,7 @@ Concise subsystem product specifications and acceptance criteria. Detailed secur
 - **Core Capabilities**:
   - Pure Sans-IO deterministic state machine (`haldir-core::classifier`) with strict allowlist precedence (`allowlist_cidrs`) and `shadow_mode` parity.
   - Zero-LLM deterministic graph (`blake3` + `ChaCha8Rng`) with 5 vertical maze templates (`enterprise`, `wordpress`, `openapi`, `graphql`, `admin`) plus opt-in `auto_camouflage` mirroring upstream branding without SSRF or redirect following.
-  - Multi-surface AI & API decoys: SourceMap v3 (`app.js.map`), non-URL JSON-LD `PropertyValue`, OpenAPI/Swagger/GraphQL introspection, stateful multi-step MCP honeypot (`/mcp`, `/sse`), and VLM SVG traps (`/_internal/verify`).
+  - Multi-surface AI & API decoys: SourceMap v3 (`app.js.map`), non-URL JSON-LD `PropertyValue`, OpenAPI/Swagger/GraphQL introspection, stateful multi-step MCP honeypot (`/mcp`, `/sse`), and VLM SVG traps (a page at an address of its own on each node). All of them speak for one invented company per node (`haldir_core::Company`) and hold keys that only one visitor is given (`ReaderKeys`).
   - Optional Tier-1/Tier-2 OpenAI-compatible LLM escalation (`haldir-llm`) behind strict concurrency/token bulkheads and `PassiveOnlySanitizer`.
 - **Acceptance Criteria**:
   - `SafeDeceptionPayload` constructed exclusively via `PassiveOnlySanitizer::sanitize`.
@@ -19,9 +19,9 @@ Concise subsystem product specifications and acceptance criteria. Detailed secur
 
 - **Goal**: Eliminate static deployment signatures that allow red teams or scanners to identify Haldir before interacting with traps.
 - **Core Capabilities**:
-  - Standard RFC 8288 `Link: <<stealth_path>>; rel="describedby"` (appended without clobbering upstream `Link` headers) and `X-Request-Id` (inserted only when absent); zero custom `X-Haldir-*` or `X-Api-Schema-Ref` tells on public responses.
+  - Standard RFC 8288 `Link: <<stealth_path>>; rel="…"` with one of four relations per node (appended without clobbering upstream `Link` headers) and `X-Request-Id` (a new number for each request, inserted only when absent); zero custom `X-Haldir-*` or `X-Api-Schema-Ref` tells on public responses.
   - Per-node deterministic stealth path prefix selected from `STEALTH_BAIT_PREFIXES` (or explicit `http.bait_path_prefix`), combined with 60-second time-bucketed + path-scoped polymorphic BLAKE3 + stateless HMAC-SHA256 tokens (`crates/haldir-core/src/canary/stealth.rs`).
-  - Node-varied neutral HTML build comments, hidden `aria-hidden="true"` `rel="nofollow"` anchors, and neutral JSON-LD metadata; opt-in JSON body `_trace` injection (`http.inject_json_canaries`, bounded 256 KiB / 5s fail-open buffer).
+  - Node-varied neutral HTML build comments, hidden `aria-hidden="true"` `rel="nofollow"` anchors, and neutral JSON-LD metadata; opt-in injection of a small object into JSON bodies, with names of its own on each node (`http.inject_json_canaries`, bounded 256 KiB / 5s fail-open buffer).
   - Strict 2-credential constant-time SSH authentication (`derive_ssh_default_credentials` or `ssh.accepted_credentials`) rejecting unknown public keys by default (`allow_any_publickey = false`) and emitting zero Haldir wire fingerprints.
 - **Acceptance Criteria**:
   - Zero `haldir` / `_internal/audit` / fixed template fingerprints in public HTTP responses or SSH banners/auth behavior.
@@ -45,7 +45,7 @@ Concise subsystem product specifications and acceptance criteria. Detailed secur
 
 - **Goal**: Extend deception beyond the web perimeter into host filesystems, SSH post-exploitation, internal APIs, and internal TCP services, correlating attacker campaigns across layers and IPs.
 - **Core Capabilities**:
-  - **Fake Ubuntu 24.04 OS VFS & Lateral Movement (`haldir-core::vfs`, `haldir-ssh`)**: Realistic `/etc/hosts`, `/etc/os-release`, `/etc/passwd`, `/var/log/auth.log`, `/home/deploy/.ssh/{config,deploy_prod.key}`, `/srv/app/{.env,config/database.yml,README.md}`, bounded pipelines (`head`/`tail`/`grep`/`wc`/`cat`, 64 KiB cap; 4 stages in the core VFS, 16 in the SSH shell), and passive lateral-movement auditing (`haldir_ssh_lateral_movement_total`).
+  - **Fake Ubuntu 24.04 OS VFS & Lateral Movement (`haldir-core::vfs`, `haldir-ssh`)**: Realistic `/etc/hosts`, `/etc/os-release`, `/etc/passwd`, `/var/log/auth.log`, `~/.ssh/config` with a decoy key, and `.env`, `config/database.yml` and `README.md` of the app, all of them different on every node and with keys of their own for every visitor, bounded pipelines (`head`/`tail`/`grep`/`wc`/`cat`, 64 KiB cap; 4 stages in the core VFS, 16 in the SSH shell), and passive lateral-movement auditing (`haldir_ssh_lateral_movement_total`).
   - **Host File Canaries & Tetragon eBPF Pack (`haldir canary plant`, `deploy/tetragon/haldir-kernel-deception.yaml`)**: Symlink-safe `0600` decoy planting (`.env.production.bak`, `database.yml`, `id_ed25519_prod.pub`), SQLite registration, and generated Cilium Tetragon `TracingPolicy` (`security_file_open` + `security_bprm_check`).
   - **Fake Internal APIs (`crates/haldir-http/src/internal_api_bait.rs`)**: Passive-sanitized `/admin/api/users` and `/internal/config` JSON decoys seeded with live registered/stateless canaries and async SQLite audit persistence.
   - **Network Decoy Services (`[decoy_services]`, `crates/haldir-decoy`)**: Opt-in Redis RESP, MySQL v10, PostgreSQL wire v3, and Elasticsearch HTTP TCP decoy listeners wired to `DecoyServicesConfig`, `DecoyReloadHandle`, 4 `cargo-fuzz` targets, and `KillChainLayer::DecoyService`.

@@ -4,9 +4,11 @@ use crate::enforcement::AuditRecord;
 
 /// Reasons written as `<prefix><details>`. The details can hold text chosen by the client (a
 /// request path, a Redis key), so only the start of the reason selects the layer.
-const PREFIXED_REASONS: [(&str, KillChainLayer, KillChainStage); 8] = [
+const PREFIXED_REASONS: [(&str, KillChainLayer, KillChainStage); 10] = [
     ("decoy_service:", KillChainLayer::DecoyService, KillChainStage::CredentialHarvest),
     ("internal_api:", KillChainLayer::InternalApiDecoy, KillChainStage::Recon),
+    ("decoy_read:", KillChainLayer::InternalApiDecoy, KillChainStage::Recon),
+    ("sealed_archive_taken", KillChainLayer::InternalApiDecoy, KillChainStage::CredentialHarvest),
     ("edge_sentinel:", KillChainLayer::EdgeSentinel, KillChainStage::Recon),
     ("response_dlp:", KillChainLayer::ZeroRuleWaf, KillChainStage::CredentialHarvest),
     ("zero_rule_waf:", KillChainLayer::ZeroRuleWaf, KillChainStage::Exploitation),

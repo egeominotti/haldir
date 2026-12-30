@@ -4,16 +4,14 @@ use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::header::{
-    ACCEPT_LANGUAGE, AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, USER_AGENT,
+    ACCEPT_LANGUAGE, AUTHORIZATION, COOKIE, ORIGIN, REFERER, USER_AGENT,
 };
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderName, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use haldir_core::{
-    ALL_EXPLOIT_TRAP_KINDS, ActorClass, ActorKey, AuditRecord, CanaryEngine, CanaryKind,
-    CanaryMatch, ContainmentState, DEFAULT_HTTP_BEARER_SCOPE, EnforcementAction,
+    ActorClass, ActorKey, AuditRecord, CanaryKind, CanaryMatch, ContainmentState, EnforcementAction,
     EnforcementCommand, ExploitTrapKind, Observation, OffenseEscalation, audit_safe_path, canonical_ip,
-    detect_exploit_with_source_iter, drop_action_for_ip, render_exploit_decoy_for_path,
-    tarpit_action_for_actor,
+    detect_exploit_with_source_iter, drop_action_for_ip, render_exploit_decoy, tarpit_action_for_actor,
 };
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -26,7 +24,8 @@ use crate::persist::{
     deterministic_canary_id, evaluate_and_apply, now_unix_ms, record_direct_enforcement_durable,
     sha256_bytes,
 };
-use crate::state::{HttpState, RequestContext};
+use crate::state::{HttpConfigSnapshot, HttpState, RequestContext};
+use crate::story::{Reader, respond, tell};
 
 const MAX_WAF_ALERT_BODY_BYTES: usize = 64 * 1024;
 const MAX_AUDIT_URI_BYTES: usize = 128;
@@ -141,23 +140,6 @@ pub(crate) async fn handle_waf_alert(
     (StatusCode::ACCEPTED, Json(WafAlertResponse { status: status_label, action: action_label, client_ip: ip.to_string() })).into_response()
 }
 
-/// Registers deterministic AWS `AKIA` keypairs for every exploit-trap class in `engine`
-/// when not already registered (preserving prior revocations loaded from SQLite), so
-/// cross-IP AWS SigV4 replays of harvested decoy keys trip `CanaryKind::AwsAccessKey`.
-pub(crate) fn register_exploit_trap_aws_canaries(
-    engine: &mut CanaryEngine,
-    node_secret: &[u8; 32],
-) {
-    for kind in ALL_EXPLOIT_TRAP_KINDS {
-        let aws_id = deterministic_canary_id(node_secret, "exploit-trap-aws", kind.as_str());
-        if !engine.has_canary(aws_id) {
-            let mut aws = engine.mint_aws_keypair(aws_id);
-            aws.created_at_ms = now_unix_ms();
-            engine.register_static(aws);
-        }
-    }
-}
-
 /// Scans `raw_uri` and allowlisted exploit-vector request headers for high-confidence exploit probes.
 /// Reads every value of a repeated header, because all of them are forwarded.
 pub(crate) fn detect_exploit_in_headers(
@@ -181,34 +163,11 @@ pub(crate) fn exploit_trap_canary_match(state: &HttpState, kind: ExploitTrapKind
     }
 }
 
-/// Renders a passive-sanitized `200 OK` path-aware exploit decoy seeded with live `AKIA` and
-/// per-path stateless `BearerToken` canaries (format-faithful artifacts for matched exploit paths).
+/// The file or the answer that the exploit was after, with the keys of the one who reads it.
 pub(crate) fn render_exploit_decoy_response(
-    state: &HttpState,
-    kind: ExploitTrapKind,
-    path: &str,
+    state: &HttpState, snap: &HttpConfigSnapshot, kind: ExploitTrapKind, reader: &Reader, raw_uri: &str,
 ) -> Response {
-    let snap = state.snapshot();
-    let policy = &snap.policy;
-    let engine = &snap.canary_engine;
-    let trap_tag = kind.as_str();
-    let aws_id = deterministic_canary_id(&state.node_secret, "exploit-trap-aws", trap_tag);
-    let aws = engine.mint_aws_keypair(aws_id);
-    let aws_secret = aws.secret.as_deref().unwrap_or("synthetic-placeholder-secret");
-    let bearer_id = deterministic_canary_id(
-        &state.node_secret,
-        "exploit-trap-bearer",
-        &format!("{trap_tag}:{path}"),
-    );
-    let bearer = engine.mint_stateless(
-        CanaryKind::BearerToken,
-        bearer_id,
-        DEFAULT_HTTP_BEARER_SCOPE,
-    );
-    let decoy = render_exploit_decoy_for_path(
-        kind, path, &aws.token, aws_secret, &bearer, &policy.http.allowed_origin, now_unix_ms(),
-    );
-    (StatusCode::OK, [(CONTENT_TYPE, HeaderValue::from_static(decoy.content_type))], decoy.body.as_str().to_owned()).into_response()
+    respond(tell(state, snap, reader, |story| render_exploit_decoy(kind, raw_uri, story)))
 }
 
 /// Evaluates opt-in high-confidence exploit traps for non-allowlisted inline or standalone traffic.
@@ -239,7 +198,7 @@ pub(crate) fn maybe_handle_exploit_trap(
     if policy.shadow_mode {
         return None;
     }
-    Some(render_exploit_decoy_response(state, kind, uri.path()))
+    Some(render_exploit_decoy_response(state, &state.snapshot(), kind, &Reader::of(state, ctx, uri, headers), raw_uri))
 }
 
 fn classify_waf_action(

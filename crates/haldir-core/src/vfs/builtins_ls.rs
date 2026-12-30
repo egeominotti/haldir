@@ -26,11 +26,9 @@ struct Options {
     human: bool,
     reverse: bool,
     by_size: bool,
+    by_time: bool,
     recursive: bool,
 }
-
-/// Time of the last change shown for every file.
-const CHANGED: &str = "Dec 19 09:45";
 
 struct Entry {
     name: String,
@@ -83,6 +81,7 @@ impl Options {
                     'h' => options.human = true,
                     'r' => options.reverse = true,
                     'S' => options.by_size = true,
+                    't' => options.by_time = true,
                     'R' => options.recursive = true,
                     other if SHORT_OPTIONS.contains(other) => {}
                     other => {
@@ -176,7 +175,7 @@ impl VirtualFs {
 
     fn print_entries(&self, mut entries: Vec<Entry>, options: &Options, total: bool, out: &mut String) {
         entries.sort_by(|a, b| a.name.cmp(&b.name));
-        let mut rows: Vec<(Entry, Metadata)> = entries
+        let mut rows: Vec<(Entry, Metadata<'_>)> = entries
             .into_iter()
             .map(|entry| {
                 let metadata = self.metadata(&entry.path, entry.kind);
@@ -185,6 +184,8 @@ impl VirtualFs {
             .collect();
         if options.by_size {
             rows.sort_by_key(|(_, meta)| std::cmp::Reverse(meta.size));
+        } else if options.by_time {
+            rows.sort_by_cached_key(|(entry, _)| std::cmp::Reverse(self.changed(&entry.path)));
         }
         if options.reverse {
             rows.reverse();
@@ -210,10 +211,10 @@ impl VirtualFs {
                 continue;
             }
             let (mode, links) = mode_and_links(entry.kind, meta);
-            let owner = meta.owner;
+            let (owner, changed) = (meta.owner, self.changed(&entry.path).listed(self.now));
             lines.push(format!(
                 "{mode} {links} {owner:<owner_width$} {owner:<owner_width$} \
-                 {size:>size_width$} {CHANGED} {name}\n"
+                 {size:>size_width$} {changed} {name}\n"
             ));
         }
         for line in lines {
@@ -222,23 +223,24 @@ impl VirtualFs {
             }
         }
     }
-}
-
-/// The line `find -ls` prints for `path`, which is shown as `shown`.
-pub(super) fn find_ls_line(path: &str, shown: &str, kind: EffectiveKind, meta: &Metadata) -> String {
-    let inode = path.bytes().fold(131_072_usize, |sum, b| (sum * 31 + usize::from(b)) % 1_048_573);
-    let blocks = meta.size.div_ceil(4096).saturating_mul(4);
-    let (mode, links) = mode_and_links(kind, meta);
-    let owner = meta.owner;
-    let size = match meta.device.and_then(|numbers| numbers.split_once(", ")) {
-        Some((major, minor)) => format!("{major:>3}, {minor:>3}"),
-        None => meta.size.to_string(),
-    };
-    format!("{inode:>9} {blocks:>6} {mode} {links:>3} {owner:<8} {owner:<8} {size:>8} {CHANGED} {shown}")
+    /// The line `find -ls` prints for `path`, which is shown as `shown`.
+    pub(super) fn find_ls_line(&self, path: &str, shown: &str, kind: EffectiveKind) -> String {
+        let meta = self.metadata(path, kind);
+        let inode = path.bytes().fold(131_072_usize, |sum, b| (sum * 31 + usize::from(b)) % 1_048_573);
+        let blocks = meta.size.div_ceil(4096).saturating_mul(4);
+        let (mode, links) = mode_and_links(kind, &meta);
+        let owner = meta.owner;
+        let size = match meta.device.and_then(|numbers| numbers.split_once(", ")) {
+            Some((major, minor)) => format!("{major:>3}, {minor:>3}"),
+            None => meta.size.to_string(),
+        };
+        let changed = self.changed(path).listed(self.now);
+        format!("{inode:>9} {blocks:>6} {mode} {links:>3} {owner:<8} {owner:<8} {size:>8} {changed} {shown}")
+    }
 }
 
 /// File type and permissions such as `drwxr-xr-x`, and the number of links.
-fn mode_and_links(kind: EffectiveKind, meta: &Metadata) -> (String, usize) {
+fn mode_and_links(kind: EffectiveKind, meta: &Metadata<'_>) -> (String, usize) {
     let (file_type, links) = match kind {
         EffectiveKind::Dir => ('d', 2),
         EffectiveKind::File if meta.device.is_some() => ('c', 1),

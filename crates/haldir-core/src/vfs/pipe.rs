@@ -21,6 +21,12 @@ pub(super) fn is_pipe_safe_builtin(cmd: &str) -> bool {
             | "head"
             | "tail"
             | "wc"
+            | "w"
+            | "who"
+            | "uptime"
+            | "last"
+            | "date"
+            | "systemctl"
     )
 }
 
@@ -92,7 +98,7 @@ impl VirtualFs {
     ) -> BuiltinResult {
         let mut parsed_stages = Vec::with_capacity(stages.len());
         for stage in stages {
-            let Ok(parsed) = tokenize_command(stage, home) else {
+            let Ok(parsed) = tokenize_command(stage, home, &self.host) else {
                 return BuiltinResult::NeedsLlm;
             };
             let Some(cmd) = parsed.words.first() else {

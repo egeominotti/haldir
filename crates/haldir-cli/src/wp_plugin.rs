@@ -3,17 +3,15 @@ use std::path::Path;
 
 use haldir_core::{
     CanaryEngine, CanaryId, CanaryKind, DEFAULT_HTTP_SEMANTIC_SCOPE, HaldirConfig,
-    derive_stealth_bait_prefix, format_stealth_bait_path, format_stealth_html_comment,
-    format_stealth_link_header,
 };
 
+use crate::bait_emit::BaitText;
 use crate::error::CliError;
 use crate::ops_cmd::resolve_sqlite_path_for_config;
 use crate::secrets::load_keyring_for_config;
 
 const WP_CANARY_DOMAIN: &str = "inline-web-canary";
 const WP_CANARY_NAME: &str = "semantic";
-const DEFAULT_STEALTH_PREFIX: &str = "/assets/v2/manifest";
 
 /// Derives the deterministic stateless `SemanticNonce` token and 32-byte node secret
 /// using the exact same keyring and `blake3` domain derivation as `haldir-http`.
@@ -55,20 +53,13 @@ pub fn derive_wp_semantic_token(config_path: &Path, cfg: &HaldirConfig) -> Resul
 /// a neutral HTML metadata comment in `wp_footer` and appends an RFC 8288 `Link` header on
 /// public front-end HTML responses using the neutral default prefix.
 pub fn render_wp_mu_plugin(token: &str) -> String {
-    let stealth_path = format_stealth_bait_path(DEFAULT_STEALTH_PREFIX, token);
-    let comment = format!("<!-- v:{token} ref:{stealth_path} -->");
-    render_wp_mu_plugin_with(token, &stealth_path, &comment)
+    render_wp_mu_plugin_with(&BaitText::example(token))
 }
 
 /// Renders a zero-dependency WordPress `mu-plugin` (`haldir-canary-comment.php`) using
 /// node-derived stealth path and neutral HTML comment framing.
-pub fn render_wp_mu_plugin_with(token: &str, stealth_path: &str, comment: &str) -> String {
-    let link_value = format_stealth_link_header(stealth_path);
-    let html_comment = if comment.is_empty() {
-        format!("<!-- v:{token} ref:{stealth_path} -->")
-    } else {
-        comment.to_owned()
-    };
+pub fn render_wp_mu_plugin_with(bait: &BaitText) -> String {
+    let (link_value, html_comment) = (bait.link_header(), &bait.comment);
     format!(
         r#"<?php
 /**
@@ -133,10 +124,7 @@ pub fn emit_wp_plugin(
     output: Option<&Path>,
 ) -> Result<String, CliError> {
     let (token, node_secret) = derive_wp_semantic_token_and_secret(config_path, cfg)?;
-    let prefix = derive_stealth_bait_prefix(&node_secret, cfg.http.bait_path_prefix.as_deref());
-    let stealth_path = format_stealth_bait_path(&prefix, &token);
-    let comment = format_stealth_html_comment(&node_secret, &token, &stealth_path);
-    let php = render_wp_mu_plugin_with(&token, &stealth_path, &comment);
+    let php = render_wp_mu_plugin_with(&BaitText::of(&node_secret, cfg, &token));
     if let Some(out_path) = output {
         if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|err| CliError::io(parent, err))?;

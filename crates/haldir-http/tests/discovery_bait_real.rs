@@ -11,6 +11,7 @@ use futures_util::StreamExt as _;
 use haldir_core::{
     ActorKey, CanaryEngine, DeploymentMode, EnforcementAction, EnforcementCommand, HaldirConfig,
     KeyRing, MazeTemplate, PassiveOnlySanitizer, derive_stealth_bait_prefix, stealth_anchor_label,
+    stealth_hidden_link, stealth_json_names, stealth_link_rel,
 };
 use haldir_enforce::{BanTable, BanVerdict};
 use haldir_http::{HaldirHttpServer, HttpDeps, HttpServerConfig};
@@ -100,12 +101,23 @@ fn extract_disallow_path(robots_body: &str) -> String {
         .to_owned()
 }
 
-fn extract_describedby_path(headers: &reqwest::header::HeaderMap) -> Option<String> {
+/// Whether an answer is a page of the WordPress that the maze plays.
+fn is_wordpress(body: &str) -> bool { body.contains("content=\"WordPress ") || body.contains("/wp-") || body.contains("\"wp-") }
+
+/// Where the bait link of this node leads.
+fn bait_path(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let end = format!(">; rel=\"{}\"", stealth_link_rel(&NODE_SECRET));
     headers.get_all("link").iter().find_map(|v| {
         let s = v.to_str().ok()?.trim();
-        let inner = s.strip_prefix('<')?.strip_suffix(">; rel=\"describedby\"")?;
-        Some(inner.to_owned())
+        Some(s.strip_prefix('<')?.strip_suffix(end.as_str())?.to_owned())
     })
+}
+
+/// The first address below the bait folder of this node, wherever a page or a document names it.
+fn bait_in(text: &str) -> String {
+    let prefix = format!("{}/", derive_stealth_bait_prefix(&NODE_SECRET, None));
+    let from = &text[text.find(&prefix).unwrap_or_else(|| panic!("no bait in {text}"))..];
+    from[..from.find(['"', '<', ')', ' ', '\n']).unwrap_or(from.len())].to_owned()
 }
 
 #[tokio::test]
@@ -117,7 +129,6 @@ async fn test_standalone_discovery_bait_surfaces_trap_agents_and_spare_clean_cli
     let client = reqwest::Client::new();
 
     let expected_prefix = format!("{}/", derive_stealth_bait_prefix(&NODE_SECRET, None));
-    let expected_label = stealth_anchor_label(&NODE_SECRET);
 
     // 1. Fetch all 4 standalone discovery surfaces as a clean client.
     let robots = client
@@ -150,14 +161,11 @@ async fn test_standalone_discovery_bait_surfaces_trap_agents_and_spare_clean_cli
         Some("application/json")
     );
     let card_text = agent_card.text().await.expect("agent card body");
-    PassiveOnlySanitizer::sanitize(&card_text, "http://127.0.0.1").expect("passive agent.json");
+    PassiveOnlySanitizer::sanitize(&card_text, &format!("http://{addr}")).expect("passive agent.json");
     let card_json: Value = serde_json::from_str(&card_text).expect("valid agent.json");
-    assert_eq!(card_json["name"], "internal-perimeter-gateway");
-    assert_eq!(card_json["capabilities"]["audit"], true);
-    let card_audit = card_json["endpoints"]["diagnostics"]
-        .as_str()
-        .expect("endpoints.diagnostics");
-    assert!(card_audit.starts_with(&expected_prefix), "bad agent.json path: {card_audit}");
+    // What the Agent2Agent protocol wants a card to have.
+    for field in ["name", "description", "url", "version", "capabilities", "skills"] { assert!(!card_json[field].is_null(), "{field}: {card_text}"); }
+    bait_in(&card_text);
 
     let llms = client
         .get(format!("http://{addr}/llms.txt"))
@@ -171,9 +179,10 @@ async fn test_standalone_discovery_bait_surfaces_trap_agents_and_spare_clean_cli
         Some("text/plain; charset=utf-8")
     );
     let llms_body = llms.text().await.expect("llms body");
-    assert!(llms_body.contains(&format!("- [{expected_label}]({expected_prefix}")));
+    assert!(llms_body.starts_with("# "), "{llms_body}");
+    bait_in(&llms_body);
     assert!(!llms_body.contains("Internal Diagnostics"));
-    PassiveOnlySanitizer::sanitize(&llms_body, "http://127.0.0.1").expect("passive llms.txt");
+    PassiveOnlySanitizer::sanitize(&llms_body, &format!("http://{addr}")).expect("passive llms.txt");
 
     let sitemap = client
         .get(format!("http://{addr}/sitemap.xml"))
@@ -188,10 +197,9 @@ async fn test_standalone_discovery_bait_surfaces_trap_agents_and_spare_clean_cli
     );
     let sitemap_body = sitemap.text().await.expect("sitemap body");
     assert!(sitemap_body.contains("<?xml"));
-    assert!(sitemap_body.contains("<urlset>"));
-    assert!(sitemap_body.contains(&format!("<loc>{expected_prefix}")));
-    assert!(!sitemap_body.contains("http://") && !sitemap_body.contains("https://"));
-    PassiveOnlySanitizer::sanitize(&sitemap_body, "http://127.0.0.1").expect("passive sitemap");
+    assert!(sitemap_body.contains("<urlset xmlns="));
+    assert!(sitemap_body.contains(&format!("<loc>http://{addr}{expected_prefix}")), "the protocol wants whole addresses: {sitemap_body}");
+    PassiveOnlySanitizer::sanitize(&sitemap_body, &format!("http://{addr}")).expect("passive sitemap");
 
     // 2. Clean client ignoring Disallow stays unblocked.
     let clean_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
@@ -207,7 +215,7 @@ async fn test_standalone_discovery_bait_surfaces_trap_agents_and_spare_clean_cli
         .expect("agent follows Disallow");
     assert_eq!(trap.status(), StatusCode::OK);
     let trap_body = trap.text().await.expect("trap maze body");
-    assert!(trap_body.contains("WordPress 6.7.2"), "expected vertical maze, got: {trap_body}");
+    assert!(is_wordpress(&trap_body), "expected vertical maze, got: {trap_body}");
     assert_eq!(ban_table.check(&ActorKey::Ip(agent_ip), None, now_ms()), BanVerdict::Tarpit);
 
     // Already-tarpitted agent hitting /robots.txt gets tarpit verdict first (not fresh robots.txt).
@@ -219,7 +227,7 @@ async fn test_standalone_discovery_bait_surfaces_trap_agents_and_spare_clean_cli
         .expect("tarpitted agent /robots.txt");
     assert_eq!(repeat_robots.status(), StatusCode::OK);
     let repeat_body = repeat_robots.text().await.expect("tarpit repeat body");
-    assert!(repeat_body.contains("WordPress 6.7.2"));
+    assert!(is_wordpress(&repeat_body));
     assert!(!repeat_body.contains("User-agent: *"));
 
     // Pre-dropped actor gets 403 Forbidden on discovery routes before bait rendering.
@@ -351,9 +359,7 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
         .expect("inline agent.json");
     assert_eq!(card_resp.status(), StatusCode::OK);
     assert_eq!(card_resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("application/json"));
-    let card_json: Value = card_resp.json().await.expect("parse inline agent.json");
-    let card_audit = card_json["endpoints"]["diagnostics"].as_str().expect("diagnostics").to_owned();
-    assert!(card_audit.starts_with(&expected_prefix));
+    let card_audit = bait_in(&card_resp.text().await.expect("inline agent.json"));
 
     let llms_resp = client
         .get(format!("http://{proxy_addr}/llms.txt"))
@@ -362,7 +368,7 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
         .await
         .expect("inline llms.txt");
     assert_eq!(llms_resp.status(), StatusCode::OK);
-    assert!(llms_resp.text().await.expect("llms").contains(&format!("- [{expected_label}]({expected_prefix}")));
+    bait_in(&llms_resp.text().await.expect("llms"));
 
     let sitemap_resp = client
         .get(format!("http://{proxy_addr}/sitemap.xml"))
@@ -373,7 +379,7 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
     assert_eq!(sitemap_resp.status(), StatusCode::OK);
     assert!(sitemap_resp.text().await.expect("sitemap").contains(&expected_prefix));
 
-    // 3. Upstream 200 OK HTML gets stealth comment + off-screen anchor + Link (describedby) + X-Request-Id.
+    // 3. Upstream 200 OK HTML gets stealth comment + off-screen anchor + the bait link + X-Request-Id.
     let html_resp = client
         .get(format!("http://{proxy_addr}/page"))
         .header("X-Forwarded-For", "198.51.100.20")
@@ -384,17 +390,16 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
     assert!(!html_resp.headers().contains_key("x-api-schema-ref"));
     assert!(!html_resp.headers().contains_key("x-request-trace"));
     assert!(html_resp.headers().contains_key("x-request-id"));
-    let html_schema_ref = extract_describedby_path(html_resp.headers())
-        .expect("Link rel=describedby on HTML");
+    let html_schema_ref = bait_path(html_resp.headers())
+        .expect("the bait link on HTML");
     assert!(html_schema_ref.starts_with(&expected_prefix));
     let html_body = html_resp.text().await.expect("html body");
     assert!(html_body.contains("<!-- ") && html_body.contains(&html_schema_ref));
     assert!(!html_body.contains("haldir-ref"));
     assert!(!html_body.contains("build-ref"));
     assert!(!html_body.contains("Automated audit"));
-    assert!(html_body.contains(&format!(
-        "<a href=\"{html_schema_ref}\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\" style=\"position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden\">{expected_label}</a>"
-    )));
+    let link = stealth_hidden_link(&NODE_SECRET, &html_schema_ref);
+    assert!(html_body.contains(&link) && link.contains(expected_label), "{link} in {html_body}");
 
     // Existing Link and X-Request-Id headers from upstream are NEVER overwritten.
     let custom_ref = client
@@ -410,7 +415,7 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
         .filter_map(|v| v.to_str().ok())
         .collect();
     assert!(link_vals.contains(&"<https://example.test/wp-json/>; rel=\"https://api.w.org/\""));
-    assert!(extract_describedby_path(custom_ref.headers()).is_some());
+    assert!(bait_path(custom_ref.headers()).is_some());
     assert_eq!(
         custom_ref.headers().get("x-request-id").and_then(|v| v.to_str().ok()),
         Some("upstream-req-123")
@@ -427,8 +432,8 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
     assert!(!json_resp.headers().contains_key("x-api-schema-ref"));
     assert!(!json_resp.headers().contains_key("x-request-trace"));
     assert!(json_resp.headers().contains_key("x-request-id"));
-    let json_schema_ref = extract_describedby_path(json_resp.headers())
-        .expect("Link rel=describedby on JSON");
+    let json_schema_ref = bait_path(json_resp.headers())
+        .expect("the bait link on JSON");
     assert!(json_schema_ref.starts_with(&expected_prefix));
     assert_eq!(json_resp.text().await.expect("json body"), json_payload);
 
@@ -508,7 +513,7 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
             .expect("agent trap entry");
         assert_eq!(entry.status(), StatusCode::OK);
         let entry_body = entry.text().await.expect("entry maze body");
-        assert!(entry_body.contains("WordPress 6.7.2"), "expected WordPress maze for {ip}, got: {entry_body}");
+        assert!(is_wordpress(&entry_body), "expected WordPress maze for {ip}, got: {entry_body}");
 
         let next = client
             .get(format!("http://{proxy_addr}{followup}"))
@@ -518,7 +523,7 @@ async fn test_inline_discovery_bait_augment_inject_allowlist_and_wordpress_maze(
             .expect("trapped agent followup");
         assert_eq!(next.status(), StatusCode::OK);
         let next_body = next.text().await.expect("followup maze body");
-        assert!(next_body.contains("WordPress 6.7.2"), "expected continued WordPress maze for {ip}");
+        assert!(is_wordpress(&next_body), "expected continued WordPress maze for {ip}");
     }
     assert_eq!(
         hits.load(Ordering::SeqCst),
@@ -634,7 +639,7 @@ async fn test_inline_discovery_bait_is_the_same_with_response_dlp() {
             }
         };
         let prefix = format!("{}/", derive_stealth_bait_prefix(&NODE_SECRET, None));
-        let anchor = "aria-hidden=\"true\" tabindex=\"-1\"";
+        let anchor = stealth_anchor_label(&NODE_SECRET).to_string();
 
         // The upstream has none of these: decoys.
         for path in ["/openapi.json", "/admin/api/users", "/sitemap.xml", "/llms.txt", "/.well-known/agent.json"] {
@@ -646,19 +651,20 @@ async fn test_inline_discovery_bait_is_the_same_with_response_dlp() {
         assert!(robots.contains(&format!("Disallow: {prefix}")), "dlp={dlp}: no bait in robots.txt: {robots}");
 
         let (_, _, small) = fetch("/page").await;
-        assert!(small.contains(anchor), "dlp={dlp}: no bait in a page: {small}");
+        assert!(small.contains(&anchor), "dlp={dlp}: no bait in a page: {small}");
         let (_, _, big) = fetch("/big-page").await;
         assert!(big.starts_with(&big_page), "dlp={dlp}: the big page was changed");
-        assert!(big[big_page.len()..].contains(anchor), "dlp={dlp}: no bait in a page of {} bytes", big_page.len());
+        assert!(big[big_page.len()..].contains(&anchor), "dlp={dlp}: no bait in a page of {} bytes", big_page.len());
 
         let (_, _, json) = fetch("/big-json").await;
         let parsed: Value = serde_json::from_str(&json).expect("valid decorated json");
-        assert!(parsed["_trace"]["ref"].as_str().is_some(), "dlp={dlp}: no `_trace` in {} bytes of JSON", big_json.len());
+        let [added, _, path] = stealth_json_names(&NODE_SECRET);
+        assert!(parsed[added][path].as_str().is_some(), "dlp={dlp}: no `{added}` in {} bytes of JSON", big_json.len());
 
         // A document the upstream does have at a bait path stays as it is.
         let (status, headers, doc) = fetch("/swagger.json").await;
         assert_eq!((status, doc.as_str()), (StatusCode::OK, api_doc), "dlp={dlp}");
-        assert!(extract_describedby_path(&headers).is_none(), "dlp={dlp}");
+        assert!(bait_path(&headers).is_none(), "dlp={dlp}");
         let _ = stop.send(true);
     }
     let _ = up_stop.send(true);
@@ -758,10 +764,11 @@ async fn test_inline_html_trap_link_is_hidden_without_its_style() {
     let (app, app_stop) = app_with_fragments("default-src 'none'; style-src 'self'").await;
     let (addr, stop) = haldir_with_bait(app).await;
     let page = reqwest::get(format!("http://{addr}/page")).await.expect("page").text().await.expect("text");
-    let (before, link) = page.split_once("<a href=").expect("the trap link");
-    assert!(before.ends_with("<span hidden>"), "only the style hides the link: {page}");
-    assert!(link.contains("</a></span>"), "{page}");
-    assert_eq!(page.matches("<span").count(), 1, "{page}");
+    let link = page.find("<a ").expect("the trap link");
+    let around = &page[page[..link].rfind("\n").expect("a line of its own")..link];
+    assert!(around.split('>').next().is_some_and(|outer| outer.contains(" hidden")), "only the style hides the link: {page}");
+    let outer = around.trim_start_matches(['\n', '<']).split([' ', '>']).next().expect("name");
+    assert_eq!(page[link..].lines().next().map(|line| line.ends_with(&format!("</{outer}>"))), Some(true), "{page}");
     let _ = stop.send(true);
     let _ = app_stop.send(true);
 }

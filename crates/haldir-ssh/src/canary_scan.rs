@@ -32,8 +32,11 @@ pub(crate) fn scan_command_for_canary(engine: &CanaryEngine, cmdline: &str) -> O
                         | '<'
                         | '>'
                         | '`'
+                        | '@'
                 )
         })
+        // `mysql` takes the password in the same word as its option.
+        .map(|tok| tok.strip_prefix("-p").unwrap_or(tok))
         .filter(|tok| tok.len() >= MIN_CANARY_TOKEN_LEN && tok.len() <= MAX_CANARY_TOKEN_LEN)
         .take(MAX_COMMAND_SCAN_TOKENS);
 

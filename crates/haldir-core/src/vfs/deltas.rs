@@ -56,7 +56,9 @@ impl VirtualFs {
 
     /// Loads what [`export_overlay`](Self::export_overlay) wrote for an earlier session. An older
     /// version did not count names towards the quota and accepted names of any length: such an
-    /// overlay is loaded without the entries that no command can name any more.
+    /// overlay is loaded without the entries that no command can name any more. The disk below can
+    /// differ too, after an update of Haldir or of the node: a change that no longer fits it, such
+    /// as a folder where a file is now, is left out, and the others stay.
     pub fn restore_overlay(&mut self, deltas: &[VfsDelta]) -> Result<(), VfsQuotaError> {
         self.overlay = self.applied(deltas, false)?;
         Ok(())
@@ -66,64 +68,45 @@ impl VirtualFs {
         let mut working = self.overlay.clone();
         working.counts_names = strict;
         for delta in deltas {
-            let (VfsDelta::Mkdir { path }
-            | VfsDelta::WriteFile { path, .. }
-            | VfsDelta::Remove { path }) = delta;
-            if !strict
-                && matches!(
-                    normalize_vfs_path("/", path),
-                    Err(VfsQuotaError::NameTooLong { .. })
-                )
-            {
-                continue;
-            }
-            match delta {
-                VfsDelta::Mkdir { path } => {
-                    let norm = normalize_vfs_path("/", path)?;
-                    if norm == "/" {
-                        continue;
-                    }
-                    ensure_parent_dirs(&self.base, &mut working, &norm)?;
-                    if matches!(
-                        effective_kind(&self.base, &working, &norm),
-                        Some(EffectiveKind::File)
-                    ) {
-                        return Err(VfsQuotaError::InvalidOperation { path: norm });
-                    }
-                    working.insert_dir(norm.clone(), path_depth(&norm))?;
-                }
-                VfsDelta::WriteFile { path, content } => {
-                    let norm = normalize_vfs_path("/", path)?;
-                    if norm == "/" {
-                        return Err(VfsQuotaError::InvalidOperation { path: norm });
-                    }
-                    let depth = path_depth(&norm);
-                    // Validate file size before mutating parent directories.
-                    if content.len() > MAX_VFS_FILE_BYTES {
-                        return Err(VfsQuotaError::FileTooLarge {
-                            len: content.len(),
-                            max: MAX_VFS_FILE_BYTES,
-                        });
-                    }
-                    ensure_parent_dirs(&self.base, &mut working, &norm)?;
-                    if matches!(
-                        effective_kind(&self.base, &working, &norm),
-                        Some(EffectiveKind::Dir)
-                    ) {
-                        return Err(VfsQuotaError::InvalidOperation { path: norm });
-                    }
-                    working.write_file(norm, content.clone(), depth)?;
-                }
-                VfsDelta::Remove { path } => {
-                    let norm = normalize_vfs_path("/", path)?;
-                    if norm == "/" {
-                        return Err(VfsQuotaError::InvalidOperation { path: norm });
-                    }
-                    remove_recursive(&self.base, &mut working, &norm)?;
-                }
+            match self.apply(&mut working, delta) {
+                Err(VfsQuotaError::NameTooLong { .. } | VfsQuotaError::InvalidOperation { .. }) if !strict => {}
+                result => result?,
             }
         }
         working.counts_names = true;
         Ok(working)
+    }
+
+    fn apply(&self, working: &mut OverlayState, delta: &VfsDelta) -> Result<(), VfsQuotaError> {
+        let (VfsDelta::Mkdir { path } | VfsDelta::WriteFile { path, .. } | VfsDelta::Remove { path }) = delta;
+        let norm = normalize_vfs_path("/", path)?;
+        let depth = path_depth(&norm);
+        if norm == "/" {
+            return match delta {
+                VfsDelta::Mkdir { .. } => Ok(()),
+                _ => Err(VfsQuotaError::InvalidOperation { path: norm }),
+            };
+        }
+        match delta {
+            VfsDelta::Mkdir { .. } => {
+                ensure_parent_dirs(&self.base, working, &norm)?;
+                if matches!(effective_kind(&self.base, working, &norm), Some(EffectiveKind::File)) {
+                    return Err(VfsQuotaError::InvalidOperation { path: norm });
+                }
+                working.insert_dir(norm, depth)
+            }
+            VfsDelta::WriteFile { content, .. } => {
+                // Validate file size before mutating parent directories.
+                if content.len() > MAX_VFS_FILE_BYTES {
+                    return Err(VfsQuotaError::FileTooLarge { len: content.len(), max: MAX_VFS_FILE_BYTES });
+                }
+                ensure_parent_dirs(&self.base, working, &norm)?;
+                if matches!(effective_kind(&self.base, working, &norm), Some(EffectiveKind::Dir)) {
+                    return Err(VfsQuotaError::InvalidOperation { path: norm });
+                }
+                working.write_file(norm, content.clone(), depth)
+            }
+            VfsDelta::Remove { .. } => remove_recursive(&self.base, working, &norm),
+        }
     }
 }

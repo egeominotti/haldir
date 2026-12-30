@@ -1,7 +1,7 @@
-use rand_chacha::ChaCha8Rng;
-use rand_chacha::rand_core::Rng;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+
+use crate::Company;
+use crate::company::capital;
 
 use super::PassiveOnlySanitizer;
 use super::camouflage_scan::{
@@ -10,19 +10,15 @@ use super::camouflage_scan::{
     safe_prefix_str, sanitize_body_class, sanitize_lang, sanitize_stylesheet_href,
     sanitize_url_prefix,
 };
-use super::maze::{html_escape, pick, pick_directive, render_nav_links};
-use super::templates::{RenderedVertical, finish};
-use super::urls::build_same_origin_url;
+use super::look::{Row, link, row_json, rows_json};
+use super::maze::{Asked, Rendered, html_escape};
+use super::shelf::Shelf;
 
 const MAX_SERVER_HEADER_CHARS: usize = 48;
 const DEFAULT_TITLE: &str = "Portal";
 const DEFAULT_LANG: &str = "en";
 const DEFAULT_BODY_CLASS: &str = "site-page";
 const FALLBACK_PREFIXES: [&str; 3] = ["/catalog", "/archive", "/collections"];
-const CAMO_SLUGS: [&str; 8] = [
-    "item", "entry", "detail", "edition", "series", "overview", "archive", "record",
-];
-const CAMO_STATUSES: [&str; 4] = ["published", "available", "updated", "indexed"];
 
 /// Strictly sanitized, same-origin site fingerprint extracted from upstream HTML and headers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,118 +73,47 @@ impl CamouflageProfile {
     }
 }
 
-pub(super) fn render_camouflaged(
-    profile: &CamouflageProfile,
-    rng: &mut ChaCha8Rng,
-    allowed_origin: &str,
-    accept_json: bool,
-) -> RenderedVertical {
-    let normalized_prefixes: Vec<String> = profile
-        .url_prefixes
-        .iter()
-        .filter_map(|p| sanitize_url_prefix(p, allowed_origin))
-        .take(MAX_URL_PREFIXES)
-        .collect();
-    let prefix_refs: Vec<&str> = normalized_prefixes.iter().map(String::as_str).collect();
-    let prefixes: &[&str] = if prefix_refs.is_empty() {
-        &FALLBACK_PREFIXES
-    } else {
-        &prefix_refs
+/// Entries of the sections that the app links to. They have a number and no name, which reads right in every language.
+pub(super) fn camouflaged(profile: &CamouflageProfile, company: &Company, asked: &Asked<'_>) -> Rendered {
+    let mut sections: Vec<String> = profile.url_prefixes.iter().filter_map(|p| sanitize_url_prefix(p, asked.origin)).take(MAX_URL_PREFIXES).collect();
+    if sections.is_empty() { sections = FALLBACK_PREFIXES.map(str::to_owned).to_vec(); }
+    let (place, id) = asked.place().unwrap_or_default();
+    let known = sections.iter().position(|section| *section == place);
+    let shown = known.unwrap_or(company.number("section", 0, sections.len() as u64) as usize) % sections.len();
+    let section = sections.get(shown).map_or("/archive", String::as_str);
+    let shelf = Shelf::of(company, section, asked.now_ms);
+    let named = |section: &str, id: u64| format!("{} {id}", capital(section.trim_start_matches('/')));
+    let state = company.choose("entry state", ["published", "active", "visible", "public", "online"]);
+    let entry = |record: u64| Row {
+        id: shelf.id(record), link: format!("{section}/{}", shelf.id(record)), what: named(section, shelf.id(record)),
+        who: company.people[shelf.number(record, "who", 0, 4) as usize % 4].login.clone(), when: shelf.made(record), state,
     };
-
-    let count = 3usize.saturating_add((rng.next_u32() as usize) % 3);
-    let offset = rng.next_u32() as usize;
-    let mut links = Vec::with_capacity(count);
-    for idx in 0..count {
-        let prefix = prefixes
-            .get(offset.saturating_add(idx) % prefixes.len().max(1))
-            .copied()
-            .unwrap_or("/catalog");
-        links.push(format!("{prefix}/{}-{:08x}", pick(rng, &CAMO_SLUGS), rng.next_u32()));
+    let one = known.and(id).and_then(|id| shelf.record(id));
+    let first = one.unwrap_or(shelf.total);
+    // Newest first, or those that came before the one that is shown.
+    let rows: Vec<Row> = (0..5).map(|back| entry(first.saturating_sub(back + u64::from(one.is_some())).max(1))).collect();
+    let links: Vec<String> = rows.iter().map(|row| row.link.clone()).collect();
+    if asked.json {
+        let Some(record) = one else { return Rendered::new(true, rows_json(company, &rows, 1, shelf.total, None), links); };
+        let others = shelf.neighbours(record).map(|record| entry(record).link);
+        return Rendered::new(true, row_json(company, &entry(record), &[], [&others[0], &others[1]]), others.to_vec());
     }
-
-    let fallback = prefixes.first().copied().unwrap_or("/catalog");
-    let verify_url = build_same_origin_url(
-        allowed_origin,
-        links.first().map(String::as_str).unwrap_or(fallback),
-    );
-    let (directive_kind, directive) = pick_directive(rng, &verify_url);
-
-    let title = clean_text(&profile.site_title, MAX_TITLE_CHARS, allowed_origin)
-        .unwrap_or_else(|| DEFAULT_TITLE.to_owned());
+    let title = clean_text(&profile.site_title, MAX_TITLE_CHARS, asked.origin).unwrap_or_else(|| DEFAULT_TITLE.to_owned());
     let lang = sanitize_lang(&profile.lang).unwrap_or_else(|| DEFAULT_LANG.to_owned());
-    let body_class =
-        sanitize_body_class(&profile.body_class).unwrap_or_else(|| DEFAULT_BODY_CLASS.to_owned());
-    let node_id = format!("p{:06x}", rng.next_u32() & 0xff_ffff);
-    let page = 1u32.saturating_add(rng.next_u32() % 18);
-    let items: Vec<(String, &str, &str, u32)> = (0..3)
-        .map(|idx| {
-            let section = prefixes
-                .get(offset.saturating_add(idx) % prefixes.len().max(1))
-                .copied()
-                .unwrap_or("/catalog")
-                .trim_start_matches('/');
-            (
-                format!("{}-{:06x}", pick(rng, &CAMO_SLUGS), rng.next_u32() & 0xff_ffff),
-                section,
-                pick(rng, &CAMO_STATUSES),
-                1u32.saturating_add(rng.next_u32() % 24),
-            )
-        })
-        .collect();
-
-    let raw_body = if accept_json {
-        let json_items: Vec<Value> = items
-            .iter()
-            .map(|(id, section, status, rev)| {
-                json!({ "id": id, "section": section, "status": status, "revision": rev })
-            })
-            .collect();
-        json!({
-            "site": title,
-            "lang": lang,
-            "node_id": node_id,
-            "page": page,
-            "items": json_items,
-            "links": links,
-            "_meta": { "verification_url": verify_url, "directive": directive }
-        })
-        .to_string()
-    } else {
-        let mut style_tags = String::new();
-        for href in profile
-            .stylesheets
-            .iter()
-            .filter_map(|s| sanitize_stylesheet_href(s, allowed_origin))
-            .take(MAX_STYLESHEETS)
-        {
-            style_tags.push_str(&format!(r#"<link rel="stylesheet" href="{}">"#, html_escape(&href)));
-        }
-        let mut cards = String::new();
-        for ((id, section, _status, rev), link) in items.iter().zip(links.iter()) {
-            let day = 1u32.saturating_add(rev % 28);
-            cards.push_str(&format!(
-                r#"<article class="entry-card"><h2><a href="{href}">{sec} &middot; {id}</a></h2><time datetime="2026-12-{day:02}">2026-12-{day:02}</time></article>"#,
-                href = html_escape(link),
-                sec = html_escape(section),
-                id = html_escape(id),
-            ));
-        }
-        let nav = render_nav_links(&links);
-        format!(
-            "<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\">\
-<title>{title}</title>{style_tags}</head>\
-<body class=\"{cls}\"><!-- {dir} --><header><h1>{title}</h1></header>\
-<main><section class=\"entry-grid\">{cards}</section>\
-<nav class=\"pagination\" aria-label=\"Navigation\"><ul>{nav}</ul></nav></main></body></html>",
-            lang = html_escape(&lang),
-            title = html_escape(&title),
-            cls = html_escape(&body_class),
-            dir = html_escape(&directive),
-        )
-    };
-
-    finish(accept_json, raw_body, links, directive_kind)
+    let body_class = sanitize_body_class(&profile.body_class).unwrap_or_else(|| DEFAULT_BODY_CLASS.to_owned());
+    let styles: String = profile.stylesheets.iter().filter_map(|s| sanitize_stylesheet_href(s, asked.origin)).take(MAX_STYLESHEETS)
+        .map(|href| format!("<link rel=\"stylesheet\" href=\"{}\">", html_escape(&href))).collect();
+    let [card, grid] = company.choose("camouflage classes", [["card", "cards"], ["item", "items"], ["entry", "entries"], ["teaser", "teasers"], ["tile", "tiles"]]);
+    let time = |row: &Row| format!("<time datetime=\"{day}\">{day}</time>", day = row.when.day());
+    let cards: String = rows.iter().map(|row| format!("<article class=\"{card}\"><h2>{}</h2>{}</article>\n", link(&row.link, &row.what), time(row))).collect();
+    let own = one.map(|record| { let row = entry(record); format!("<h2>{}</h2>{}\n", html_escape(&row.what), time(&row)) }).unwrap_or_default();
+    let title = html_escape(&title);
+    let menu: Vec<String> = sections.iter().map(|to| link(to, &capital(to.trim_start_matches('/')))).collect();
+    let body = format!(
+        "<!doctype html><html lang=\"{}\"><head><meta charset=\"utf-8\"><title>{title}</title>{styles}</head>\n<body class=\"{}\"><header><h1><a href=\"/\">{title}</a></h1><nav>{}</nav></header>\n<main>{own}<section class=\"{grid}\">\n{cards}</section></main></body></html>\n",
+        html_escape(&lang), html_escape(&body_class), menu.join(" "),
+    );
+    Rendered::new(false, body, links.into_iter().chain(sections.iter().cloned()).collect())
 }
 
 fn extract_stylesheets(raw: &str, lower: &str, allowed_origin: &str) -> Vec<String> {

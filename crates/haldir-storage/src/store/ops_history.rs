@@ -3,7 +3,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Params, Row, params};
 use serde::Deserialize;
 
-use super::api_history::{HistoryOf, SavedBan, SavedEvent, SavedEvents};
+use super::api_history::{HistoryOf, SavedBan, SavedEvent, SavedEvents, Taker};
 use super::codec::{i64_to_u64, read_json_col, serialize_actor_key};
 use super::{SavedRequest, StorageError};
 
@@ -111,6 +111,34 @@ pub(super) fn op_load_bans_of(
     }
     found.reverse();
     Ok(found)
+}
+
+/// The newest events in which the keys of a visitor are looked for. That takes a fraction of a second.
+const MAX_SEARCHED: i64 = 200_000;
+
+pub(super) fn op_load_takers(conn: &Connection, keys: &[CanaryId]) -> Result<Vec<Taker>, StorageError> {
+    let mut wanted: Vec<(CanaryId, String)> = keys.iter().map(|key| (*key, format!("\"{:016x}\"", u64::from_be_bytes(key.0)))).collect();
+    let mut takers = Vec::new();
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, record_json FROM audit_events
+         WHERE id > (SELECT COALESCE(MAX(id), 0) FROM audit_events) - ?1 AND instr(record_json, '\"given_keys\"') > 0 ORDER BY id",
+    )?;
+    let mut rows = stmt.query([MAX_SEARCHED])?;
+    while !wanted.is_empty() && let Some(row) = rows.next()? {
+        let Ok(ValueRef::Text(bytes)) = row.get_ref(1) else { continue };
+        let text = std::str::from_utf8(bytes).unwrap_or_default();
+        if !wanted.iter().any(|(_, hex)| text.contains(hex)) { continue; }
+        // The text may also stand in a path that the visitor chose.
+        let Some(event) = read_event(row, 1, row.get(0)?) else { continue };
+        // Behind such a proxy that is anybody.
+        if event.record.reason.starts_with("unnamed_client_of_proxy_") { continue; }
+        for key in event.given_keys {
+            let Some(at) = wanted.iter().position(|(wanted, _)| *wanted == key) else { continue };
+            wanted.swap_remove(at);
+            takers.push(Taker { key, actor: event.record.actor.clone(), at_ms: event.record.timestamp_ms });
+        }
+    }
+    Ok(takers)
 }
 
 /// The start that all keys of one attacker share: a session differs in its fingerprint, and a pod in

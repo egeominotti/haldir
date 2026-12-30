@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 arc-swap = { workspace = true }
+aws-lc-rs = "1.20"
 axum = { workspace = true, features = ["json", "query", "tokio"] }
 blake3 = { workspace = true }
 bytes = "1"

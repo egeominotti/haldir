@@ -23,6 +23,7 @@ use crate::sentinel_client::{init_sentinel_channel, run_optional_bridge};
 use crate::standalone::build_standalone_router;
 use crate::sending::SendRoom;
 use crate::state::{CachedWebBait, HttpConfigSnapshot, HttpDeps, HttpError, HttpServerConfig, HttpState};
+use crate::story::Stage;
 use crate::tls::{load_peer_tls_acceptor, load_quic_server_config, load_tls_acceptor};
 use crate::upstream::{Upstream, build_probe_client, parse_inline_upstream_url};
 
@@ -184,7 +185,7 @@ impl HaldirHttpServer {
             actors: Arc::new(Mutex::new(HashMap::new())), mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
             mcp_progress: Arc::new(Mutex::new(HashMap::new())), waf_rate_guard: Arc::new(Mutex::new(AdaptiveRateGuard::new())),
             waf_script_probe_guard: Arc::new(Mutex::new(ScriptProbeGuard::new())),
-            waf_not_found_probe_guard: Arc::default(), waf_login_guard: Arc::default(), sentinel, waf_log: Arc::default(),
+            waf_not_found_probe_guard: Arc::default(), waf_login_guard: Arc::default(), sentinel, waf_log: Arc::default(), stage: Arc::new(Stage::of(&deps.node_secret)),
         };
         Ok(Self {
             state, startup_policy, startup_tarpit, main_listener, admin_listener, check_listener, peer_listener, http3_bound, sentinel_rx,
@@ -203,9 +204,7 @@ impl HaldirHttpServer {
     pub fn reload_handle(&self) -> HttpReloadHandle { HttpReloadHandle::from_state(&self.state, Arc::clone(&self.startup_policy)) }
 
     #[doc(hidden)]
-    pub fn control_admin_router(&self) -> axum::Router {
-        build_control_admin_router(self.state.clone())
-    }
+    pub fn control_admin_router(&self) -> axum::Router { build_control_admin_router(self.state.clone()) }
 
     /// Serves all configured listeners concurrently until `shutdown_rx` transitions to `true`.
     pub async fn serve(self, shutdown_rx: watch::Receiver<bool>) -> Result<(), HttpError> {

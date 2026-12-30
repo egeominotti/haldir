@@ -68,11 +68,11 @@ const HUMAN_PAGES = {
   '/login': { title: 'Sign in', latency: 'check <1ms', copy: 'Served directly from your real app (:3000).', links: ['/docs', '/pricing'] },
 };
 
-// Files and replies of the decoy filesystem seeded by haldir-core (vfs/seed.rs).
+// Replies of the fake machine of haldir-core (vfs/seed.rs). Names and keys differ on every node.
 const SSH_COMMANDS = [
   { cmd: 'id', out: [{ text: 'uid=1000(deploy) gid=1000(deploy) groups=1000(deploy),27(sudo)' }] },
   { cmd: 'head -n 1 /srv/app/README.md', out: [{ text: '# Core Billing Service' }] },
-  { cmd: 'tail -n 1 /srv/app/.env', out: [{ text: 'SERVICE_API_SECRET=AKIA6TRRCGPKM34O3OGU', tone: 'warn' }] },
+  { cmd: 'grep KEY_ID /srv/app/.env', out: [{ text: 'AWS_ACCESS_KEY_ID=AKIA6TRRCGPKM34O3OGU', tone: 'warn' }] },
 ];
 
 /* ---- Deterministic fake-link generator (same idea as the real maze) ------ */
@@ -485,11 +485,11 @@ function mount(host) {
     setStatus('trapped', 'warn');
     renderStage(stageSvg, {
       aria: 'An SSH client is inside a decoy shell on port 2222. The real host is never reached.',
-      actor: 'SSH CLIENT', actorTone: 'warn', center: 'HALDIR PQ-SSH :2222', centerSub: 'ML-KEM key exchange',
+      actor: 'SSH CLIENT', actorTone: 'warn', center: 'HALDIR PQ-SSH :2222', centerSub: 'post-quantum key exchange',
       real: ['REAL HOST', '0 access, safe'], realTone: 'ink',
       trap: 'decoy', trapTone: 'warn', trapCap: ['DECOY SHELL', 'fake filesystem'], route: 'trap',
     });
-    const lines = [{ text: 'ssh deploy@prod-app-01 -p 2222 (mlkem768x25519)', tone: 'dim' }];
+    const lines = [{ text: 'ssh deploy@prod-app-01 -p 2222 (sntrup761x25519)', tone: 'dim' }];
     for (const item of history.slice(-1)) {
       lines.push({ text: `deploy@prod-app-01:~$ ${item.cmd}` });
       for (const out of item.out) lines.push({ text: out.text, tone: out.tone || 'dim' });
@@ -508,7 +508,7 @@ function mount(host) {
     );
     setMeters([
       { k: 'Real host', v: '0 access, safe', tone: 'ok' },
-      { k: 'Key exchange', v: 'ML-KEM-768', tone: 'ok' },
+      { k: 'Key exchange', v: 'sntrup761 + X25519', tone: 'ok' },
       { k: 'Shell', v: 'decoy VFS', tone: 'warn' },
       { k: 'Canary', v: 'in .env', tone: 'warn' },
     ]);

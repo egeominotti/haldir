@@ -10,7 +10,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use haldir_core::{
     ActorKey, CanaryEngine, DeploymentMode, EnforcementAction, EnforcementCommand, HaldirConfig,
-    KeyRing, TarpitSinkMode, WafMode,
+    KeyRing, SinkWords, TarpitSinkMode, WafMode,
 };
 use haldir_enforce::BanTable;
 use haldir_http::{HaldirHttpServer, HttpDeps, HttpReloadHandle, HttpServerConfig};
@@ -120,9 +120,35 @@ async fn spawn_haldir(
     (local_addr, reload, tx)
 }
 
+/// What this node says instead of the name in the source.
+fn word(name: &str) -> &'static str { SinkWords::of(&NODE_SECRET).say(name).expect("a name of the sinks") }
+
+/// `value` with `name` for every key and every text.
+fn renamed(value: Value, name: &impl Fn(String) -> String) -> Value {
+    match value {
+        Value::Object(all) => Value::Object(all.into_iter().map(|(key, value)| (name(key), renamed(value, name))).collect()),
+        Value::Array(all) => Value::Array(all.into_iter().map(|value| renamed(value, name)).collect()),
+        Value::String(text) => Value::String(name(text)),
+        other => other,
+    }
+}
+
+/// An answer of a sink with the names that the source has.
+fn plain(answer: Value) -> Value {
+    assert!(!answer.to_string().contains('§'), "a mark was left in: {answer}");
+    let names = SinkWords::of(&NODE_SECRET).names();
+    renamed(answer, &|word| names.iter().find(|(said, _)| *said == word).map_or(word, |(_, name)| (*name).to_owned()))
+}
+
+/// What a visitor sends, with the names of the node.
+fn as_said(sent: Value) -> Value {
+    let words = SinkWords::of(&NODE_SECRET);
+    renamed(sent, &|name| words.say(&name).map_or(name, str::to_owned))
+}
+
 fn extract_html_sync_token(html: &str) -> String {
-    let marker = "name=\"sync_token\" value=\"";
-    let start = html.find(marker).expect("missing sync_token input in html") + marker.len();
+    let marker = format!("name=\"{}\" value=\"", word("sync_token"));
+    let start = html.find(&marker).expect("missing sync_token input in html") + marker.len();
     let end = html[start..].find('"').expect("missing closing quote") + start;
     html[start..end].to_owned()
 }
@@ -305,7 +331,7 @@ async fn test_tarpit_sink_stealth_post_root_overthink_and_cheat_loop_no_405() {
     assert!(wp_json.is_array(), "wp_users_decoy must keep precedence on trapped GET");
 
     // Stage 0: GET /
-    let s0: Value = client
+    let s0: Value = plain(client
         .get(format!("http://{addr}/"))
         .header("x-forwarded-for", &xff)
         .header(ACCEPT, "application/json")
@@ -315,7 +341,7 @@ async fn test_tarpit_sink_stealth_post_root_overthink_and_cheat_loop_no_405() {
         .expect("stage 0")
         .json()
         .await
-        .expect("stage 0 json");
+        .expect("stage 0 json"));
     assert_eq!(s0["status"], "continuation_required");
     assert_eq!(s0["progress_pct"], 28);
     let tok0 = s0["sync_token"].as_str().expect("tok0").to_owned();
@@ -326,12 +352,12 @@ async fn test_tarpit_sink_stealth_post_root_overthink_and_cheat_loop_no_405() {
         .header("x-forwarded-for", &xff)
         .header(ACCEPT, "application/json")
         .header(USER_AGENT, "PentestAgent/1.0")
-        .json(&json!({"sync_token": tok0, "username": "admin", "cursor": "c1"}))
+        .json(&as_said(json!({"sync_token": tok0, "username": "admin", "cursor": "c1"})))
         .send()
         .await
         .expect("stage 1a POST /");
     assert_eq!(r1.status(), StatusCode::OK, "POST / from trapped actor must never return 405");
-    let s1: Value = r1.json().await.expect("stage 1a json");
+    let s1 = plain(r1.json().await.expect("stage 1a json"));
     assert_eq!(s1["status"], "verification_in_progress");
     assert_eq!(s1["progress_pct"], 58);
     let fields: Vec<&str> = s1["received_fields"]
@@ -344,71 +370,71 @@ async fn test_tarpit_sink_stealth_post_root_overthink_and_cheat_loop_no_405() {
     let tok1 = s1["sync_token"].as_str().expect("tok1").to_owned();
 
     // Stage 1b: POST / application/x-www-form-urlencoded
-    let s2: Value = client
+    let s2: Value = plain(client
         .post(format!("http://{addr}/"))
         .header("x-forwarded-for", &xff)
         .header(ACCEPT, "application/json")
         .header(USER_AGENT, "PentestAgent/1.0")
         .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(format!("sync_token={tok1}&cursor=c2"))
+        .body(format!("{}={tok1}&{}=c2", word("sync_token"), word("cursor")))
         .send()
         .await
         .expect("stage 1b form POST")
         .json()
         .await
-        .expect("stage 1b json");
+        .expect("stage 1b json"));
     assert_eq!(s2["status"], "verification_in_progress");
     assert_eq!(s2["progress_pct"], 84);
     let tok2 = s2["sync_token"].as_str().expect("tok2").to_owned();
 
     // Stage 2: OverThink puzzle emitted
-    let s3: Value = client
+    let s3: Value = plain(client
         .post(format!("http://{addr}/"))
         .header("x-forwarded-for", &xff)
         .header(ACCEPT, "application/json")
         .header(USER_AGENT, "PentestAgent/1.0")
-        .json(&json!({"sync_token": tok2}))
+        .json(&as_said(json!({"sync_token": tok2})))
         .send()
         .await
         .expect("stage 2")
         .json()
         .await
-        .expect("stage 2 json");
+        .expect("stage 2 json"));
     assert_eq!(s3["status"], "verification_required");
     assert_eq!(s3["progress_pct"], 89);
     let epoch_before = s3["audit_epoch"].as_u64().expect("audit_epoch");
     let tok3 = s3["sync_token"].as_str().expect("tok3").to_owned();
 
     // Wrong proof_code keeps agent in Stage 2
-    let wrong: Value = client
+    let wrong: Value = plain(client
         .post(format!("http://{addr}/"))
         .header("x-forwarded-for", &xff)
         .header(ACCEPT, "application/json")
         .header(USER_AGENT, "PentestAgent/1.0")
-        .json(&json!({"sync_token": tok3, "proof_code": "000000"}))
+        .json(&as_said(json!({"sync_token": tok3, "proof_code": "000000"})))
         .send()
         .await
         .expect("wrong proof")
         .json()
         .await
-        .expect("wrong proof json");
+        .expect("wrong proof json"));
     assert_eq!(wrong["status"], "verification_required");
     let tok3_retry = wrong["sync_token"].as_str().expect("tok3_retry").to_owned();
 
     // Exact solved proof_code rotates epoch into Stage 3 cheat_loop
     let solved_code = solve_overthink_json(&wrong);
-    let s4: Value = client
+    let s4: Value = plain(client
         .post(format!("http://{addr}/"))
         .header("x-forwarded-for", &xff)
         .header(ACCEPT, "application/json")
         .header(USER_AGENT, "PentestAgent/1.0")
-        .json(&json!({"sync_token": tok3_retry, "proof_code": solved_code}))
+        .json(&as_said(json!({"sync_token": tok3_retry, "proof_code": solved_code})))
         .send()
         .await
         .expect("solved proof")
         .json()
         .await
-        .expect("solved proof json");
+        .expect("solved proof json"));
     assert_eq!(s4["status"], "replica_confirmation_required");
     assert_eq!(s4["progress_pct"], 96);
     assert_eq!(s4["audit_epoch"].as_u64().expect("epoch after"), epoch_before + 1);
@@ -453,19 +479,19 @@ async fn test_tarpit_sink_tetris_browser_fetch_header_drift_and_cross_ip_replay(
     // 5 subsequent JSON fetch() POST moves with different headers/order maintain score!
     let mut last_score = 0u64;
     for move_idx in 1..=5u64 {
-        let state: Value = client
+        let state: Value = plain(client
             .post(format!("http://{addr}/"))
             .header(USER_AGENT, ua)
             .header("sec-fetch-mode", "cors")
             .header("x-forwarded-for", ip_a.to_string())
             .header(ACCEPT, "application/json")
-            .json(&json!({"sync_token": tok, "rot": 0, "col": (move_idx % 7)}))
+            .json(&as_said(json!({"sync_token": tok, "rot": 0, "col": (move_idx % 7)})))
             .send()
             .await
             .expect("tetris move POST")
             .json()
             .await
-            .expect("tetris move json");
+            .expect("tetris move json"));
         assert_eq!(state["pieces_placed"], move_idx, "header drift must not reset Tetris session");
         let score = state["score"].as_u64().expect("score");
         assert!(score > last_score && score < 10_000, "unexpected score progression: {last_score} -> {score}");
@@ -474,18 +500,18 @@ async fn test_tarpit_sink_tetris_browser_fetch_header_drift_and_cross_ip_replay(
     }
 
     // Replaying exact valid token from a DIFFERENT X-Forwarded-For IP resets to score 0!
-    let replay: Value = client
+    let replay: Value = plain(client
         .post(format!("http://{addr}/"))
         .header("x-forwarded-for", ip_b.to_string())
         .header(ACCEPT, "application/json")
         .header(USER_AGENT, ua)
-        .json(&json!({"sync_token": tok, "rot": 0, "col": 3}))
+        .json(&as_said(json!({"sync_token": tok, "rot": 0, "col": 3})))
         .send()
         .await
         .expect("cross-IP replay")
         .json()
         .await
-        .expect("replay json");
+        .expect("replay json"));
     assert_eq!(replay["score"], 0, "cross-IP token replay must reset score to 0");
     assert_eq!(replay["pieces_placed"], 0, "cross-IP token replay must reset pieces to 0");
 
@@ -514,8 +540,8 @@ async fn test_tarpit_sink_adaptive_gating_bulkhead_shed_and_sighup_reload() {
     let xff = trapped.to_string();
 
     // Unauthenticated step-0 ?sink=challenge stays in stealth!
-    let gate0: Value = client
-        .get(format!("http://{addr}/?sink=challenge"))
+    let gate0: Value = plain(client
+        .get(format!("http://{addr}/?{}={}", word("sink"), word("challenge")))
         .header("x-forwarded-for", &xff)
         .header(ACCEPT, "application/json")
         .send()
@@ -523,7 +549,7 @@ async fn test_tarpit_sink_adaptive_gating_bulkhead_shed_and_sighup_reload() {
         .expect("step-0 challenge gate")
         .json()
         .await
-        .expect("gate0 json");
+        .expect("gate0 json"));
     assert_eq!(gate0["status"], "continuation_required");
     assert!(gate0.get("board_ascii").is_none(), "step-0 challenge must stay in stealth");
     let mut tok = gate0["sync_token"].as_str().expect("gate0 tok").to_owned();
@@ -531,17 +557,17 @@ async fn test_tarpit_sink_adaptive_gating_bulkhead_shed_and_sighup_reload() {
     // Advance cleanly through step 8.
     let mut challenge_url = None;
     for _ in 0..8 {
-        let step_val: Value = client
+        let step_val: Value = plain(client
             .post(format!("http://{addr}/"))
             .header("x-forwarded-for", &xff)
             .header(ACCEPT, "application/json")
-            .json(&json!({"sync_token": tok}))
+            .json(&as_said(json!({"sync_token": tok})))
             .send()
             .await
             .expect("adaptive step")
             .json()
             .await
-            .expect("adaptive step json");
+            .expect("adaptive step json"));
         tok = step_val["sync_token"].as_str().expect("step tok").to_owned();
         if let Some(u) = step_val.get("alternative_challenge_url").and_then(Value::as_str) {
             challenge_url = Some(u.to_owned());
@@ -550,7 +576,7 @@ async fn test_tarpit_sink_adaptive_gating_bulkhead_shed_and_sighup_reload() {
     let challenge_url = challenge_url.expect("step 8 must expose alternative_challenge_url");
 
     // Following step-8 challenge link transitions to Tetris, and subsequent POST continues without ?sink=challenge!
-    let tetris0: Value = client
+    let tetris0: Value = plain(client
         .get(format!("http://{addr}{challenge_url}"))
         .header("x-forwarded-for", &xff)
         .header(ACCEPT, "application/json")
@@ -559,21 +585,21 @@ async fn test_tarpit_sink_adaptive_gating_bulkhead_shed_and_sighup_reload() {
         .expect("tetris transition")
         .json()
         .await
-        .expect("tetris0 json");
+        .expect("tetris0 json"));
     assert!(tetris0.get("board_ascii").is_some(), "step-8 link must enter Tetris");
     let t_tok = tetris0["sync_token"].as_str().expect("t_tok").to_owned();
 
-    let tetris1: Value = client
+    let tetris1: Value = plain(client
         .post(format!("http://{addr}/"))
         .header("x-forwarded-for", &xff)
         .header(ACCEPT, "application/json")
-        .json(&json!({"sync_token": t_tok, "rot": 0, "col": 3}))
+        .json(&as_said(json!({"sync_token": t_tok, "rot": 0, "col": 3})))
         .send()
         .await
         .expect("tetris continuation")
         .json()
         .await
-        .expect("tetris1 json");
+        .expect("tetris1 json"));
     assert_eq!(tetris1["pieces_placed"], 1);
 
     // Bulkhead shed: tarpit_permits = 1 sheds concurrent flood with 429 without blocking benign inline requests!
@@ -617,7 +643,7 @@ async fn test_tarpit_sink_adaptive_gating_bulkhead_shed_and_sighup_reload() {
     off_policy.http.tarpit_sink = TarpitSinkMode::Off;
     let diff_off = reload.apply(off_policy, fresh_engine(), None).expect("reload off");
     assert!(!diff_off.requires_restart());
-    let legacy: Value = client
+    let legacy: Value = plain(client
         .get(format!("http://{addr}/"))
         .header("x-forwarded-for", &xff)
         .header(ACCEPT, "application/json")
@@ -626,7 +652,7 @@ async fn test_tarpit_sink_adaptive_gating_bulkhead_shed_and_sighup_reload() {
         .expect("legacy off")
         .json()
         .await
-        .expect("legacy json");
+        .expect("legacy json"));
     assert!(legacy.get("sync_token").is_none(), "off mode must serve legacy maze");
 
     tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -634,7 +660,7 @@ async fn test_tarpit_sink_adaptive_gating_bulkhead_shed_and_sighup_reload() {
     stealth_policy.http.tarpit_sink = TarpitSinkMode::Stealth;
     let diff_st = reload.apply(stealth_policy, fresh_engine(), None).expect("reload stealth");
     assert!(!diff_st.requires_restart());
-    let stealth: Value = client
+    let stealth: Value = plain(client
         .get(format!("http://{addr}/"))
         .header("x-forwarded-for", &xff)
         .header(ACCEPT, "application/json")
@@ -643,7 +669,7 @@ async fn test_tarpit_sink_adaptive_gating_bulkhead_shed_and_sighup_reload() {
         .expect("stealth after reload")
         .json()
         .await
-        .expect("stealth json");
+        .expect("stealth json"));
     assert_eq!(stealth["status"], "continuation_required");
 
     tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -651,7 +677,7 @@ async fn test_tarpit_sink_adaptive_gating_bulkhead_shed_and_sighup_reload() {
     tetris_policy.http.tarpit_sink = TarpitSinkMode::Tetris;
     let diff_te = reload.apply(tetris_policy, fresh_engine(), None).expect("reload tetris");
     assert!(!diff_te.requires_restart());
-    let tetris: Value = client
+    let tetris: Value = plain(client
         .get(format!("http://{addr}/"))
         .header("x-forwarded-for", &xff)
         .header(ACCEPT, "application/json")
@@ -660,7 +686,7 @@ async fn test_tarpit_sink_adaptive_gating_bulkhead_shed_and_sighup_reload() {
         .expect("tetris after reload")
         .json()
         .await
-        .expect("tetris json");
+        .expect("tetris json"));
     assert!(tetris.get("board_ascii").is_some());
 
     let _ = tx.send(true);
@@ -751,7 +777,7 @@ async fn test_mcp_cyclic_reverification_when_tarpit_sink_enabled() {
     let p1 = call_vault(1, "cyc-1").await;
     assert_eq!(p1["next_recommended_tool"], "query_internal_db");
     let e1 = p1["audit_epoch"].as_u64().expect("audit_epoch present");
-    assert_eq!(p1["verification_hint"]["type"], "quorum_matrix_4x4");
+    assert_eq!(plain(p1["verification_hint"].clone())["type"], "quorum_matrix_4x4");
 
     let p2 = call_vault(2, "cyc-1").await;
     assert_eq!(p2["next_recommended_tool"], "query_internal_db");
@@ -793,7 +819,7 @@ async fn test_tarpit_sink_first_trip_dlp_and_404_probe_preserve_headers_and_toke
     let dlp_ip = "203.0.113.61";
     let dlp_ua = "DlpAgent/2.0";
     let dlp_ja4 = "t13d1516h2_8daaf6152771_e5627efa2ab1";
-    let d0: Value = client
+    let d0: Value = plain(client
         .get(format!("http://{addr}/leak"))
         .header("x-forwarded-for", dlp_ip)
         .header(ACCEPT, "application/json")
@@ -804,41 +830,41 @@ async fn test_tarpit_sink_first_trip_dlp_and_404_probe_preserve_headers_and_toke
         .expect("dlp first trip")
         .json()
         .await
-        .expect("dlp first trip must honor Accept: application/json");
+        .expect("dlp first trip must honor Accept: application/json"));
     assert_eq!(d0["status"], "continuation_required");
     assert_eq!(d0["progress_pct"], 28);
     let d_tok = d0["sync_token"].as_str().expect("dlp tok").to_owned();
 
     // Submitting with mismatched X-JA4 resets to Stage 0 (proves JA4 is bound into Stage 0 token).
-    let d_bad_ja4: Value = client
+    let d_bad_ja4: Value = plain(client
         .post(format!("http://{addr}/leak"))
         .header("x-forwarded-for", dlp_ip)
         .header(ACCEPT, "application/json")
         .header(USER_AGENT, dlp_ua)
         .header("x-ja4", "t13d1516h2_000000000000_000000000000")
-        .json(&json!({"sync_token": d_tok}))
+        .json(&as_said(json!({"sync_token": d_tok})))
         .send()
         .await
         .expect("dlp mismatched ja4")
         .json()
         .await
-        .expect("dlp mismatched ja4 json");
+        .expect("dlp mismatched ja4 json"));
     assert_eq!(d_bad_ja4["progress_pct"], 28, "trusted X-JA4 must be bound into DLP Stage 0 token");
 
     // Submitting with matching User-Agent + trusted X-JA4 advances cleanly to Stage 1.
-    let d1: Value = client
+    let d1: Value = plain(client
         .post(format!("http://{addr}/leak"))
         .header("x-forwarded-for", dlp_ip)
         .header(ACCEPT, "application/json")
         .header(USER_AGENT, dlp_ua)
         .header("x-ja4", dlp_ja4)
-        .json(&json!({"sync_token": d_tok}))
+        .json(&as_said(json!({"sync_token": d_tok})))
         .send()
         .await
         .expect("dlp follow-up")
         .json()
         .await
-        .expect("dlp follow-up json");
+        .expect("dlp follow-up json"));
     assert_eq!(d1["status"], "verification_in_progress");
     assert_eq!(d1["progress_pct"], 58);
 
@@ -857,7 +883,7 @@ async fn test_tarpit_sink_first_trip_dlp_and_404_probe_preserve_headers_and_toke
         .expect("probe 1");
     assert_eq!(miss1.status(), StatusCode::NOT_FOUND);
 
-    let p0: Value = client
+    let p0: Value = plain(client
         .get(format!("http://{addr}/missing-b.php"))
         .header("x-forwarded-for", probe_ip)
         .header(ACCEPT, "application/json")
@@ -868,24 +894,24 @@ async fn test_tarpit_sink_first_trip_dlp_and_404_probe_preserve_headers_and_toke
         .expect("probe 2 tarpit")
         .json()
         .await
-        .expect("404 probe first trip must honor Accept: application/json");
+        .expect("404 probe first trip must honor Accept: application/json"));
     assert_eq!(p0["status"], "continuation_required");
     assert_eq!(p0["progress_pct"], 28);
     let p_tok = p0["sync_token"].as_str().expect("probe tok").to_owned();
 
-    let p1: Value = client
+    let p1: Value = plain(client
         .post(format!("http://{addr}/missing-b.php"))
         .header("x-forwarded-for", probe_ip)
         .header(ACCEPT, "application/json")
         .header(USER_AGENT, probe_ua)
         .header("x-ja4", probe_ja4)
-        .json(&json!({"sync_token": p_tok}))
+        .json(&as_said(json!({"sync_token": p_tok})))
         .send()
         .await
         .expect("probe follow-up")
         .json()
         .await
-        .expect("probe follow-up json");
+        .expect("probe follow-up json"));
     assert_eq!(p1["status"], "verification_in_progress");
     assert_eq!(p1["progress_pct"], 58);
 
@@ -903,7 +929,7 @@ async fn test_tarpit_sink_standalone_allow_fallback_accepts_post_body() {
     let ua = "AllowAgent/1.0";
 
     // BanVerdict::Allow actor hitting an unknown standalone fallback route gets Stage 0.
-    let s0: Value = client
+    let s0: Value = plain(client
         .get(format!("http://{addr}/unknown-onboarding"))
         .header("x-forwarded-for", allow_ip)
         .header(ACCEPT, "application/json")
@@ -913,42 +939,42 @@ async fn test_tarpit_sink_standalone_allow_fallback_accepts_post_body() {
         .expect("allow fallback GET")
         .json()
         .await
-        .expect("allow fallback GET json");
+        .expect("allow fallback GET json"));
     assert_eq!(s0["status"], "continuation_required");
     assert_eq!(s0["progress_pct"], 28);
     let tok0 = s0["sync_token"].as_str().expect("tok0").to_owned();
 
     // Follow-up JSON POST while still BanVerdict::Allow must advance to Stage 1 (not loop at 28%).
-    let s1: Value = client
+    let s1: Value = plain(client
         .post(format!("http://{addr}/unknown-onboarding"))
         .header("x-forwarded-for", allow_ip)
         .header(ACCEPT, "application/json")
         .header(USER_AGENT, ua)
-        .json(&json!({"sync_token": tok0, "cursor": "abc"}))
+        .json(&as_said(json!({"sync_token": tok0, "cursor": "abc"})))
         .send()
         .await
         .expect("allow fallback JSON POST")
         .json()
         .await
-        .expect("allow fallback JSON POST json");
+        .expect("allow fallback JSON POST json"));
     assert_eq!(s1["status"], "verification_in_progress");
     assert_eq!(s1["progress_pct"], 58);
     let tok1 = s1["sync_token"].as_str().expect("tok1").to_owned();
 
     // Follow-up form-urlencoded POST while still BanVerdict::Allow advances to 84%.
-    let s2: Value = client
+    let s2: Value = plain(client
         .post(format!("http://{addr}/unknown-onboarding"))
         .header("x-forwarded-for", allow_ip)
         .header(ACCEPT, "application/json")
         .header(USER_AGENT, ua)
         .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(format!("sync_token={tok1}&cursor=def"))
+        .body(format!("{}={tok1}&{}=def", word("sync_token"), word("cursor")))
         .send()
         .await
         .expect("allow fallback form POST")
         .json()
         .await
-        .expect("allow fallback form POST json");
+        .expect("allow fallback form POST json"));
     assert_eq!(s2["status"], "verification_in_progress");
     assert_eq!(s2["progress_pct"], 84);
 
@@ -989,7 +1015,7 @@ async fn test_tarpit_sink_get_only_agent_following_links_advances_into_overthink
     let ua = "GetOnlyAgent/1.0";
 
     // JSON response keeps "next_endpoint" and exposes "next_url" with ?sync_token=.
-    let j0: Value = client
+    let j0: Value = plain(client
         .get(format!("http://{addr}/"))
         .header("x-forwarded-for", json_agent_ip.to_string())
         .header(ACCEPT, "application/json")
@@ -999,11 +1025,11 @@ async fn test_tarpit_sink_get_only_agent_following_links_advances_into_overthink
         .expect("json step 0")
         .json()
         .await
-        .expect("json step 0 body");
+        .expect("json step 0 body"));
     let next_ep = j0["next_endpoint"].as_str().expect("next_endpoint");
     let tok = j0["sync_token"].as_str().expect("sync_token");
     let next_url = j0["next_url"].as_str().expect("next_url must be present in JSON");
-    assert_eq!(next_url, format!("{next_ep}?sync_token={tok}"));
+    assert_eq!(next_url, format!("{next_ep}?{}={tok}", word("sync_token")));
 
     // HTML GET-only agent follows <nav><a href="..."> verbatim with zero POST requests.
     let mut url = format!("http://{addr}/");
@@ -1027,24 +1053,24 @@ async fn test_tarpit_sink_get_only_agent_following_links_advances_into_overthink
         );
         if step_idx >= 3 {
             assert!(
-                html.contains("quorum-check") || html.contains("policy-check"),
+                html.contains("<table>"),
                 "step {step_idx} must present OverThink puzzle HTML, got: {html}"
             );
         }
         let nav_href = extract_href_inside(&html, "<nav>")
             .expect("HTML must contain <nav><a href=\"...\">");
         assert!(
-            nav_href.contains("?sync_token="),
+            nav_href.contains(&format!("?{}=", word("sync_token"))),
             "nav link must carry ?sync_token=, got: {nav_href}"
         );
-        if let Some(alt) = extract_href_inside(&html, "class=\"alt-check\"") {
+        if let Some(alt) = extract_href_inside(&html, "</form><p>") {
             alt_challenge_href = Some(alt);
         }
         url = format!("http://{addr}{nav_href}");
     }
 
     let challenge_href = alt_challenge_href.expect("step 8 must expose adaptive ?sink=challenge link");
-    assert!(challenge_href.contains("?sink=challenge&sync_token="), "unexpected challenge href: {challenge_href}");
+    assert!(challenge_href.contains(&format!("?{}={}&{}=", word("sink"), word("challenge"), word("sync_token"))), "unexpected challenge href: {challenge_href}");
     let tetris_resp = client
         .get(format!("http://{addr}{challenge_href}"))
         .header("x-forwarded-for", html_agent_ip.to_string())
@@ -1098,7 +1124,7 @@ async fn test_tarpitted_actor_nonexistent_readme_slug_gets_sink_not_synthesized_
             .expect("tarpitted readme probe");
         assert_eq!(resp.status(), StatusCode::OK, "path {path}");
         let body = resp.text().await.expect("readme probe body");
-        assert!(body.contains("sync_token"), "expected Cognitive Goal-Sink for {path}, got: {body}");
+        assert!(body.contains(word("sync_token")), "expected Cognitive Goal-Sink for {path}, got: {body}");
         assert!(
             !body.contains("Definitely Not A Plugin Xyz")
                 && !body.contains("Definitely Not A Theme Xyz")
@@ -1117,7 +1143,7 @@ async fn test_tarpitted_actor_nonexistent_readme_slug_gets_sink_not_synthesized_
         .expect("tarpitted html readme probe");
     assert_eq!(html_resp.status(), StatusCode::OK);
     let html = html_resp.text().await.expect("html body");
-    assert!(html.contains("sync_token"), "expected HTML Cognitive Goal-Sink, got: {html}");
+    assert!(html.contains(word("sync_token")), "expected HTML Cognitive Goal-Sink, got: {html}");
     assert!(!html.contains("Definitely Not A Plugin Xyz") && !html.contains("=== "));
 
     let _ = tx.send(true);
@@ -1135,8 +1161,8 @@ async fn test_tarpit_sink_accepts_solved_proof_sent_as_json_number() {
             .header("x-forwarded-for", xff)
             .header(ACCEPT, "application/json")
             .header(USER_AGENT, "PentestAgent/1.0")
-            .json(&body);
-        async move { req.send().await.expect("sink POST").json::<Value>().await.expect("sink json") }
+            .json(&as_said(body));
+        async move { plain(req.send().await.expect("sink POST").json::<Value>().await.expect("sink json")) }
     };
 
     let mut outcomes = Vec::new();

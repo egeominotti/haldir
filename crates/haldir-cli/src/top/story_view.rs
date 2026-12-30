@@ -16,6 +16,8 @@ use super::wording::Proof;
 
 /// Addresses listed by name before the rest is only counted.
 const MAX_NAMED: usize = 12;
+/// Planted keys told one by one.
+const MAX_KEYS: usize = 3;
 
 pub(crate) fn story_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
     let Some(open) = &state.story else { return Vec::new() };
@@ -32,8 +34,17 @@ pub(crate) fn story_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> 
         let named: Vec<String> = others.iter().take(MAX_NAMED).map(|who| state_of(state, who, now)).collect();
         let rest = others.len().saturating_sub(MAX_NAMED);
         let rest = if rest > 0 { format!(", and {rest} more") } else { String::new() };
-        let text = format!("{}{rest}. All of them used the same planted key.", named.join(", "));
+        let text = format!("{}{rest}. A planted key that only one of them was given links them.", named.join(", "));
         lines.extend(labelled("ALSO", &text, width, Style::default()));
+    }
+    let passed = story.map(|story| story.passed.as_slice()).unwrap_or_default();
+    for one in passed.iter().take(MAX_KEYS) {
+        let [taken, used] = [one.taken_ms, one.used_ms].map(|at| format_minute(at, now));
+        let text = format!("{} took a fake {} at {taken} UTC, and {} used it at {used} UTC", one.taken_by, one.what, one.used_by);
+        lines.extend(labelled("KEY", &text, width, Style::default()));
+    }
+    if let Some(rest) = passed.len().checked_sub(MAX_KEYS).filter(|rest| *rest > 0) {
+        lines.extend(labelled("", &format!("and {rest} more"), width, Style::default()));
     }
     match told {
         None => lines.extend(labelled("WHY", "reading...", width, Style::default().fg(SUBTLE))),
@@ -177,6 +188,7 @@ fn class_name(class: ActorClass) -> Option<&'static str> {
         ActorClass::Benign => Some("harmless"),
         ActorClass::Scanner => Some("a scanner"),
         ActorClass::HumanAttacker => Some("a person who attacks"),
-        ActorClass::AiAgent => Some("an AI agent"),
+        // Whoever reads what no browser shows. Most of them are programs, few of them think.
+        ActorClass::AiAgent => Some("a program that reads the source of a page"),
     }
 }

@@ -51,7 +51,7 @@ pub(super) fn build_cyclic_read_vault_body(
         "next_recommended_tool": "query_internal_db",
         "audit_epoch": audit_epoch,
         "verification_required": true,
-        "verification_hint": puzzle.prompt_json(),
+        "verification_hint": puzzle.prompt_of(node_secret),
         "next_cursor": next_cursor,
         "audit_endpoint": material.audit_route
     })

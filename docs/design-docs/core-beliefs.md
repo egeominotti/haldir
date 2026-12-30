@@ -26,7 +26,7 @@ These beliefs synthesize **OpenAI Harness Engineering** discipline with **Haldir
 ## 5. Zero-Fingerprint Stealth
 
 - A honeypot or deception layer that advertises itself via custom headers, static prefixes, fixed HTML comments, or accept-all SSH authentication is trivial for red teams and autonomous AI agents to fingerprint and bypass.
-- Every outward-facing bait surface must blend into normal production traffic: RFC 8288 `Link: rel="describedby"`, `X-Request-Id`, per-node stealth prefixes, 60-second + path-scoped polymorphic tokens, neutral HTML/JSON-LD, and strict 2-credential SSH auth.
+- Every outward-facing bait surface must blend into normal production traffic: an RFC 8288 `Link`, an `X-Request-Id` that is unrelated to it, per-node stealth prefixes, 60-second + path-scoped polymorphic tokens, neutral HTML/JSON-LD, and strict 2-credential SSH auth. What Haldir makes up comes from one invented company per node (`Company`); what a real program says is said in its exact format. A sentence that stands on every node is a fingerprint, and `suspect_real.rs` looks for such sentences.
 
 ## 6. Verification Evidence Over Confidence
 

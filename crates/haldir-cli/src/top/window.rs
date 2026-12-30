@@ -1,11 +1,13 @@
 //! The events of the last 24 hours. Only the first read takes them all; later ones add what is new.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use haldir_storage::{SavedEvent, SavedEvents, SqliteStore, StorageError};
+use haldir_core::CanaryId;
+use haldir_storage::{SavedEvent, SavedEvents, SqliteStore, StorageError, Taker};
 
 use super::attackers::{Attacker, group};
+use crate::planted_keys::{HandOver, hand_overs, keys_in, uses};
 
 pub const WINDOW_MS: u64 = 24 * 3_600_000;
 /// Enough for a busy day, and about 40 MB.
@@ -33,6 +35,8 @@ pub struct EventWindow {
     unreadable: Vec<(u64, usize)>,
     grouped_ms: Option<u64>,
     attackers: Arc<Vec<Attacker>>,
+    /// Who took the planted keys that were used. `None` for a key that was given to nobody alone.
+    takers: HashMap<CanaryId, Option<Taker>>,
 }
 
 impl Default for EventWindow {
@@ -51,6 +55,7 @@ impl EventWindow {
             unreadable: Vec::new(),
             grouped_ms: None,
             attackers: Arc::default(),
+            takers: HashMap::new(),
         }
     }
 
@@ -62,11 +67,32 @@ impl EventWindow {
         let due = self.grouped_ms.is_none_or(|at| now_ms.abs_diff(at) >= REGROUP_MS);
         if changed || due {
             self.grouped_ms = Some(now_ms);
-            self.attackers = Arc::new(group(self.events.make_contiguous()));
+            let passed = self.passed(store, now_ms).await?;
+            self.attackers = Arc::new(group(self.events.make_contiguous(), &passed));
         }
         let starts_ms = self.full.then(|| self.events.front().map(|event| event.record.timestamp_ms)).flatten();
         let unreadable = self.unreadable.iter().map(|(_, rows)| rows).sum();
         Ok(WindowRead { attackers: Arc::clone(&self.attackers), starts_ms, unreadable })
+    }
+
+    /// The planted keys that somebody else than their taker used.
+    async fn passed(&mut self, store: &SqliteStore, now_ms: u64) -> Result<Vec<HandOver>, StorageError> {
+        let uses = uses(self.events.iter().map(|event| &event.record));
+        let used = keys_in(&uses);
+        self.takers.retain(|key, _| used.contains(key));
+        let unknown: Vec<CanaryId> = used.into_iter().filter(|key| !self.takers.contains_key(key)).collect();
+        if !unknown.is_empty() {
+            let mut found = store.load_takers_async(unknown.clone()).await?;
+            for key in unknown {
+                let taker = found.iter().position(|taker| taker.key == key).map(|at| found.swap_remove(at));
+                // What led to it may not be saved yet.
+                let is_settled = uses.iter().any(|one| one.key == key && now_ms.saturating_sub(one.at_ms) >= REGROUP_MS);
+                if taker.is_some() || is_settled {
+                    self.takers.insert(key, taker);
+                }
+            }
+        }
+        Ok(hand_overs(&uses, self.takers.values().flatten()))
     }
 
     fn add(&mut self, read: SavedEvents, since: u64, now_ms: u64) {

@@ -1,4 +1,5 @@
 use super::SanitizerViolation;
+use super::namespaces::is_namespace;
 use super::url_tail::{AuthorityTail, value_ends_in_a_domain};
 use super::urls::{
     ParsedOrigin, decoded_host, is_allowed_http_origin, is_url_ignorable_ws, parse_authority,
@@ -166,6 +167,11 @@ fn check_scheme_urls(
             continue;
         };
 
+        if is_namespace(lower, start) {
+            offset = after_colon;
+            continue;
+        }
+
         let strict = STRICT_SCHEMES.contains(&scheme);
         let mut cur = after_colon;
         let mut slash_count = 0usize;
@@ -211,9 +217,7 @@ fn check_scheme_urls(
             continue;
         }
         if has_ws_continued_authority(rest, authority.len()) {
-            return Err(SanitizerViolation::MalformedUrl {
-                url: format!("{scheme}://{authority}"),
-            });
+            return Err(SanitizerViolation::MalformedUrl { url: format!("{scheme}://{authority}") });
         }
 
         let default_port = match scheme {
@@ -228,10 +232,7 @@ fn check_scheme_urls(
                 url: format!("{scheme}://{authority}"),
             });
         };
-        if !matches!(scheme, "http" | "https") {
-            return Err(SanitizerViolation::OutboundExfiltrationUrl { host });
-        }
-        if !is_allowed_http_origin(Some(scheme), &host, port, allowed) {
+        if !matches!(scheme, "http" | "https") || !is_allowed_http_origin(Some(scheme), &host, port, allowed) {
             return Err(SanitizerViolation::OutboundExfiltrationUrl { host });
         }
         check_tail(authority)?;

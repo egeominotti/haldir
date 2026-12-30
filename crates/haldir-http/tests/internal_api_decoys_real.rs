@@ -7,10 +7,11 @@ use axum::Router;
 use axum::http::StatusCode;
 use axum::http::header::CONTENT_TYPE;
 use axum::routing::get;
+use haldir_core::decoys::export_link;
 use haldir_core::{
-    ActorKey, AuditRecord, CanaryEngine, CanaryKind, ContainmentState, DeploymentMode,
-    HaldirConfig, KeyRing, KillChainLayer, KillChainStage, PassiveOnlySanitizer,
-    classify_audit_event, correlate_audit_records,
+    ActorKey, AuditRecord, CanaryEngine, CanaryKind, Company, ContainmentState, DeploymentMode,
+    HaldirConfig, KeyRing, KillChainLayer, KillChainStage, PassiveOnlySanitizer, ReaderKeys,
+    classify_audit_event, correlate_audit_records, derive_stealth_bait_prefix,
 };
 use haldir_enforce::{BanTable, BanVerdict};
 use haldir_http::{HaldirHttpServer, HttpDeps, HttpReloadHandle, HttpServerConfig};
@@ -51,6 +52,21 @@ fn test_policy(mode: DeploymentMode, allowlist: Vec<IpNet>) -> HaldirConfig {
 
 fn fresh_engine() -> CanaryEngine {
     CanaryEngine::new(KeyRing::new(1, CANARY_SECRET, Vec::new()), Vec::new())
+}
+
+/// The keys that a visitor finds in the decoys of this node.
+fn keys_of(reader: IpAddr) -> ReaderKeys {
+    let mut engine = fresh_engine();
+    engine.set_aws_account(Company::of(&NODE_SECRET).account);
+    ReaderKeys::of(&engine, &NODE_SECRET, reader)
+}
+
+/// The bait link of this node, wherever a document names it.
+fn bait_in(text: &str) -> String {
+    let company = Company::of(&NODE_SECRET);
+    let from = [format!("{}/", derive_stealth_bait_prefix(&NODE_SECRET, None)), export_link(&company, "")].iter()
+        .find_map(|start| text.find(start)).map(|at| &text[at..]).unwrap_or_else(|| panic!("no bait in {text}"));
+    from[..from.find('"').expect("the end of a text")].to_owned()
 }
 
 fn test_deps(allowlist: Vec<IpNet>, store: Option<SqliteStore>) -> (HttpDeps, Arc<BanTable>) {
@@ -140,25 +156,12 @@ async fn test_standalone_internal_api_decoys_audit_and_canary_replays() {
     );
     let users_text = users_resp.text().await.expect("users text");
     assert!(!users_text.to_ascii_lowercase().contains("haldir"), "leaked brand: {users_text}");
-    PassiveOnlySanitizer::sanitize(&users_text, "http://127.0.0.1").expect("passive users decoy");
+    PassiveOnlySanitizer::sanitize(&users_text, &format!("http://{addr}")).expect("passive users decoy");
 
-    let users_json: Value = serde_json::from_str(&users_text).expect("valid users json");
-    assert_eq!(users_json["page"], 1);
-    assert_eq!(users_json["total"], 3);
-    let users = users_json["users"].as_array().expect("users array");
-    let usernames: Vec<&str> = users.iter().filter_map(|u| u["username"].as_str()).collect();
-    assert_eq!(usernames, vec!["svc-billing", "ops-deploy", "audit-bot"]);
-    let users_api_key = users[0]["api_key"].as_str().expect("svc-billing api_key").to_owned();
-    let users_bearer = users[1]["service_bearer_token"]
-        .as_str()
-        .expect("ops-deploy service_bearer_token")
-        .to_owned();
-    let users_export_route = users_json["export_endpoint"]
-        .as_str()
-        .expect("export_endpoint")
-        .to_owned();
-    assert_eq!(users[2]["export_route"].as_str(), Some(users_export_route.as_str()));
-    assert!(users_export_route.starts_with("/admin/api/users/export-"));
+    let _: Value = serde_json::from_str(&users_text).expect("valid users json");
+    let ReaderKeys { api_key: users_api_key, bearer: users_bearer, .. } = keys_of(users_ip);
+    assert!(users_text.contains(&users_api_key) && users_text.contains(&users_bearer), "{users_text}");
+    let users_export_route = bait_in(&users_text);
     assert_eq!(ban_table.check(&ActorKey::Ip(users_ip), None, now_ms()), BanVerdict::Allow);
 
     // 2. GET /internal/config serves realistic config JSON with registered AKIA, ApiKey,
@@ -179,36 +182,10 @@ async fn test_standalone_internal_api_decoys_audit_and_canary_replays() {
     assert!(!config_text.to_ascii_lowercase().contains("haldir"), "leaked brand: {config_text}");
     PassiveOnlySanitizer::sanitize(&config_text, "http://127.0.0.1").expect("passive config decoy");
 
-    let config_json: Value = serde_json::from_str(&config_text).expect("valid config json");
-    let akia = config_json["cloud"]["aws_access_key_id"]
-        .as_str()
-        .expect("aws_access_key_id")
-        .to_owned();
-    let aws_secret = config_json["cloud"]["aws_secret_access_key"]
-        .as_str()
-        .expect("aws_secret_access_key");
-    assert!(akia.starts_with("AKIA") && akia.len() == 20, "bad akia: {akia}");
-    assert!(!aws_secret.is_empty());
-    let config_api_key = config_json["auth"]["internal_api_key"]
-        .as_str()
-        .expect("internal_api_key")
-        .to_owned();
-    let config_bearer = config_json["auth"]["service_bearer_token"]
-        .as_str()
-        .expect("service_bearer_token")
-        .to_owned();
-    assert_eq!(
-        config_json["infrastructure"]["database"]["endpoint"].as_str(),
-        Some("prod-db-01.internal:5432")
-    );
-    assert_eq!(
-        config_json["infrastructure"]["cache"]["endpoint"].as_str(),
-        Some("redis-prod-01.internal:6379")
-    );
-    assert_eq!(
-        config_json["infrastructure"]["secrets_manager"]["endpoint"].as_str(),
-        Some("vault-01.internal:8200")
-    );
+    let _: Value = serde_json::from_str(&config_text).expect("valid config json");
+    let ReaderKeys { aws_key_id: akia, aws_secret, api_key: config_api_key, bearer: config_bearer } = keys_of(config_ip);
+    assert!([&akia, &aws_secret, &config_api_key, &config_bearer].iter().all(|key| config_text.contains(key.as_str())), "{config_text}");
+    assert!(![&users_api_key, &users_bearer].iter().any(|key| config_text.contains(key.as_str())), "every reader gets keys of their own");
     assert_eq!(ban_table.check(&ActorKey::Ip(config_ip), None, now_ms()), BanVerdict::Allow);
 
     // 3. Durable SQLite audit rows persisted asynchronously with exact KillChainCorrelator fields
@@ -293,7 +270,7 @@ async fn test_standalone_internal_api_decoys_audit_and_canary_replays() {
         .expect("follow users export route");
     assert_eq!(
         ban_table.check(&ActorKey::Ip("203.0.113.43".parse().expect("ip")), None, now_ms()),
-        BanVerdict::Drop
+        BanVerdict::Tarpit
     );
 
     // Hot-reload with a brand-new CanaryEngine BEFORE the first SigV4 replay proves reload
@@ -438,11 +415,9 @@ async fn test_inline_internal_api_404_decoy_vs_real_200_passthrough() {
     let cfg_text = cfg_resp.text().await.expect("cfg decoy text");
     assert!(!cfg_text.to_ascii_lowercase().contains("haldir"));
     PassiveOnlySanitizer::sanitize(&cfg_text, "http://127.0.0.1").expect("passive inline config");
-    let cfg_json: Value = serde_json::from_str(&cfg_text).expect("cfg json");
-    let akia = cfg_json["cloud"]["aws_access_key_id"].as_str().expect("akia").to_owned();
-    let api_key = cfg_json["auth"]["internal_api_key"].as_str().expect("api_key").to_owned();
-    let bearer = cfg_json["auth"]["service_bearer_token"].as_str().expect("bearer").to_owned();
-    assert_eq!(cfg_json["infrastructure"]["database"]["endpoint"], "prod-db-01.internal:5432");
+    let _: Value = serde_json::from_str(&cfg_text).expect("cfg json");
+    let ReaderKeys { aws_key_id: akia, api_key, bearer, .. } = keys_of(decoy_ip);
+    assert!([&akia, &api_key, &bearer].iter().all(|key| cfg_text.contains(key.as_str())), "{cfg_text}");
 
     let audits_a = wait_for_audit_events(&store_a, |evs| {
         evs.iter().any(|e| e.reason == "internal_api:/internal/config")
@@ -501,7 +476,7 @@ async fn test_inline_internal_api_404_decoy_vs_real_200_passthrough() {
     let mut disabled_policy = policy_b.clone();
     disabled_policy.http.inject_web_canaries = false;
 
-    let (deps_b, _) = test_deps(Vec::new(), Some(store_b.clone()));
+    let (deps_b, ban_table_b) = test_deps(Vec::new(), Some(store_b.clone()));
     let (proxy_b, _admin_b, reload_b, shut_b) =
         spawn_haldir(HttpServerConfig::new(policy_b), deps_b).await;
 
@@ -513,9 +488,7 @@ async fn test_inline_internal_api_404_decoy_vs_real_200_passthrough() {
         .await
         .expect("GET 404 decoy /admin/api/users");
     assert_eq!(users_decoy.status(), StatusCode::OK);
-    let users_json: Value = users_decoy.json().await.expect("inline users decoy json");
-    let export_route = users_json["export_endpoint"].as_str().expect("export_endpoint").to_owned();
-    assert!(export_route.starts_with("/admin/api/users/export-"));
+    let export_route = bait_in(&users_decoy.text().await.expect("inline users decoy"));
 
     let audits_b = wait_for_audit_events(&store_b, |evs| {
         evs.iter().any(|e| e.reason == "internal_api:/admin/api/users")
@@ -534,7 +507,9 @@ async fn test_inline_internal_api_404_decoy_vs_real_200_passthrough() {
         .send()
         .await
         .expect("inline follow export route");
-    assert_eq!(route_trap.status(), StatusCode::FORBIDDEN);
+    // The tarpit, where that API wants the token that other decoys hold.
+    assert_eq!(route_trap.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(ban_table_b.check(&ActorKey::Ip("203.0.113.64".parse().expect("ip")), None, now_ms()), BanVerdict::Tarpit);
 
     // Turning off inject_web_canaries disables inline 404 decoys cleanly.
     reload_b
@@ -602,12 +577,14 @@ async fn test_wp_users_decoy_traps_unauthenticated_webfetch_and_allows_authentic
     let arr: Value = serde_json::from_str(&decoy_text).expect("valid wp users json array");
     let users = arr.as_array().expect("json array");
     assert!(users.len() >= 2);
-    assert_eq!(users[0]["slug"], "editorial");
-    assert_eq!(users[1]["slug"], "catalog");
+    // Authors of the invented company, by the token in their address and as WordPress writes them.
+    for user in users {
+        assert!(user["name"].as_str().is_some_and(|name| name.contains(' ')) && user["slug"].as_str().is_some_and(|slug| !slug.is_empty()), "{user}");
+        assert_eq!(user["link"], format!("http://{proxy_in}/author/{}/", user["slug"].as_str().expect("slug")));
+    }
+    assert!(!decoy_text.replace("\\/", "").contains('/'), "PHP writes slashes like this: {decoy_text}");
     let canary_link = users[0]["link"].as_str().expect("user link").to_owned();
-    let canary_link_b = users[1]["link"].as_str().expect("user 1 link").to_owned();
-    assert!(canary_link.contains("/author/editorial/"), "unexpected link: {canary_link}");
-    assert!(canary_link_b.contains("/author/catalog/"), "unexpected link_b: {canary_link_b}");
+    assert_ne!(users[0]["link"], users[1]["link"]);
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
 
     // Following the embedded author canary link from ANY IP immediately trips & bans.

@@ -7,11 +7,10 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::camouflage_probe::spawn_camouflage_probe;
 use crate::peer_sync::load_peer_verify_keys;
-use crate::recon_bait::register_recon_and_mcp_canaries;
+use crate::recon_bait::register_mcp_canaries;
 use crate::standalone::register_standalone_env_canary;
 use crate::state::{CachedWebBait, HttpConfigSnapshot, HttpError, HttpState};
 use crate::tls::{load_peer_tls_acceptor, load_quic_server_config, load_tls_acceptor};
-use crate::waf_bridge::register_exploit_trap_aws_canaries;
 
 /// Non-hot-reloadable HTTP/listener settings in which the new configuration differs from the one
 /// the server was started with.
@@ -203,8 +202,8 @@ impl HttpReloadHandle {
     }
 }
 
-/// Sets the invented AWS account and registers all deterministic static canaries implied by `policy` (standalone `/.env`,
-/// SourceMap/MCP `AKIA` keys, and exploit-trap `AKIA` keys) while preserving prior revocations.
+/// Sets the invented AWS account, by which every key that a decoy gives away is known, and registers the AWS keys that older
+/// versions wrote into `/.env` and into the MCP decoys, while preserving prior revocations.
 pub(crate) fn register_policy_canaries(
     policy: &HaldirConfig,
     engine: &mut CanaryEngine,
@@ -219,10 +218,7 @@ pub(crate) fn register_policy_canaries(
         let _ = register_standalone_env_canary(engine, node_secret);
     }
     if standalone_like || policy.http.inject_web_canaries {
-        register_recon_and_mcp_canaries(engine, node_secret);
-    }
-    if policy.http.exploit_traps {
-        register_exploit_trap_aws_canaries(engine, node_secret);
+        register_mcp_canaries(engine, node_secret);
     }
 }
 

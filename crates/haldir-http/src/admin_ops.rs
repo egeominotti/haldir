@@ -228,6 +228,7 @@ pub(crate) async fn handle_admin_bait_snippet(
             "header_name": "Link",
             "header_value": bait.link_header.as_str(),
             "request_id_header": "X-Request-Id",
+            "check_path": state.stage.check_path.as_str(),
         })),
     )
         .into_response()

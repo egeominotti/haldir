@@ -1,15 +1,8 @@
 use super::CanaryId;
+use crate::decoys::{Object, list};
 
-/// Neutral, indistinguishable web path prefixes selected per node when
-/// `http.bait_path_prefix` is unset (zero fixed `/_internal/audit/` fingerprint).
-pub const STEALTH_BAIT_PREFIXES: [&str; 6] = [
-    "/assets/v2/manifest",
-    "/api/v1/schema",
-    "/static/chunks/ref",
-    "/cdn/meta",
-    "/res/v2/spec",
-    "/media/meta",
-];
+/// Folders in which sites keep what their build made. The bait lies in one of them, below a hash of the node.
+pub const STEALTH_BAIT_FOLDERS: [&str; 6] = ["/assets", "/static", "/cdn", "/res", "/media", "/build"];
 
 /// Time bucket width (seconds) for polymorphic stateless web canary rotation.
 pub const POLYMORPHIC_BAIT_BUCKET_SECS: u64 = 60;
@@ -48,13 +41,12 @@ pub fn derive_stealth_bait_prefix(
             return trimmed.to_owned();
         }
     }
-    let digest = blake3::keyed_hash(node_secret, b"haldir-stealth-prefix-v1");
-    let idx = usize::from(digest.as_bytes()[0]) % STEALTH_BAIT_PREFIXES.len();
-    STEALTH_BAIT_PREFIXES
-        .get(idx)
-        .copied()
-        .unwrap_or(STEALTH_BAIT_PREFIXES[0])
-        .to_owned()
+    let digest = blake3::keyed_hash(node_secret, b"haldir-stealth-prefix-v2");
+    let [folder, len, hash @ ..] = digest.as_bytes();
+    let hash: String = hash.iter().take(5).map(|byte| format!("{byte:02x}")).collect();
+    let folder = STEALTH_BAIT_FOLDERS[usize::from(*folder) % STEALTH_BAIT_FOLDERS.len()];
+    // As long as the tools of the web cut their hashes.
+    format!("{folder}/{}", hash.get(..6 + usize::from(len % 5)).unwrap_or(&hash))
 }
 
 /// Formats a stealth canary path `<prefix>/<token>` with normalized single slash separation.
@@ -67,9 +59,62 @@ pub fn format_stealth_bait_path(prefix: &str, token: &str) -> String {
     }
 }
 
-/// Formats a standard RFC 8288 `Link` header value (`<<stealth_path>>; rel="describedby"`).
-pub fn format_stealth_link_header(stealth_path: &str) -> String {
-    format!("<{stealth_path}>; rel=\"describedby\"")
+/// How the `Link` header says that the bait belongs to the page: registered relations that no browser follows.
+pub fn stealth_link_rel(node_secret: &[u8; 32]) -> &'static str {
+    let digest = blake3::keyed_hash(node_secret, b"haldir-stealth-rel-v1");
+    ["describedby", "service-desc", "service-doc", "service-meta"][usize::from(digest.as_bytes()[0] % 4)]
+}
+
+/// A `Link` header (RFC 8288) to the bait.
+pub fn format_stealth_link_header(rel: &str, stealth_path: &str) -> String {
+    format!("<{stealth_path}>; rel=\"{rel}\"")
+}
+
+/// Name of the member that is added to JSON objects, and of the token and the path in it.
+pub fn stealth_json_names(node_secret: &[u8; 32]) -> [&'static str; 3] {
+    let digest = blake3::keyed_hash(node_secret, b"haldir-stealth-json-v1");
+    let [outer, inner, ..] = digest.as_bytes();
+    let [id, path] = [["id", "ref"], ["token", "href"], ["key", "path"], ["rev", "src"]][usize::from(inner % 4)];
+    [["_trace", "_debug", "_build", "_schema"][usize::from(outer % 4)], id, path]
+}
+
+/// Ways to keep a link away from the eyes, as guides to accessible pages recommend them.
+pub fn stealth_hidden_style(node_secret: &[u8; 32]) -> &'static str {
+    let digest = blake3::keyed_hash(node_secret, b"haldir-stealth-style-v1");
+    [
+        "position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden",
+        "position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip:rect(0,0,0,0)",
+        "display:none",
+        "position:absolute;top:-10000px;height:1px;width:1px;overflow:hidden",
+        "visibility:hidden;position:absolute;clip-path:inset(50%)",
+    ][usize::from(digest.as_bytes()[0] % 5)]
+}
+
+/// The bait link of a page. `hidden` works under every `Content-Security-Policy`, which can forbid `style` attributes, and stands on
+/// an element around the link because sites give their links a `display` of their own, which would undo it.
+pub fn stealth_hidden_link(node_secret: &[u8; 32], stealth_path: &str) -> String {
+    let (label, style) = (stealth_anchor_label(node_secret), stealth_hidden_style(node_secret));
+    let digest = blake3::keyed_hash(node_secret, b"haldir-stealth-element-v1");
+    match digest.as_bytes()[0] % 4 {
+        0 => format!("<span hidden><a href=\"{stealth_path}\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\" style=\"{style}\">{label}</a></span>"),
+        1 => format!("<div aria-hidden=\"true\" hidden><a tabindex=\"-1\" rel=\"nofollow\" href=\"{stealth_path}\">{label}</a></div>"),
+        2 => format!("<p hidden style=\"{style}\"><a rel=\"nofollow\" tabindex=\"-1\" aria-hidden=\"true\" href=\"{stealth_path}\">{label}</a></p>"),
+        _ => format!("<ul hidden aria-hidden=\"true\"><li><a href=\"{stealth_path}\" tabindex=\"-1\" rel=\"nofollow\">{label}</a></li></ul>"),
+    }
+}
+
+/// The JSON-LD of a page with the key in it, in one of the ways that schema.org has for it.
+pub fn stealth_json_ld(node_secret: &[u8; 32], key: &str) -> String {
+    let (kind, name, key_name) = stealth_json_ld_metadata(node_secret);
+    let digest = blake3::keyed_hash(node_secret, b"haldir-stealth-jsonld-shape-v1");
+    let block = Object::new().with("@context", "https://schema.org").with("@type", kind).with("name", name);
+    let value = || Object::new().with("@type", "PropertyValue");
+    match digest.as_bytes()[0] % 4 {
+        0 => block.raw("additionalProperty", &list([value().with("name", key_name).with("value", key).end()])),
+        1 => block.raw("identifier", &value().with("propertyID", key_name).with("value", key).end()),
+        2 => block.with("identifier", format!("{key_name}:{key}")),
+        _ => block.with("description", format!("{key_name} {key}")),
+    }.end()
 }
 
 /// Computes the 60-second polymorphic rotation bucket from a Unix millisecond timestamp.
@@ -125,14 +170,14 @@ pub fn stealth_anchor_label(node_secret: &[u8; 32]) -> &'static str {
     }
 }
 
-/// Renders a node-varied neutral JSON-LD property name (zero fixed `"Telemetry Schema"` fingerprint).
+/// Type and name of the JSON-LD block, and what its key is called. None of these types is one that search engines check.
 pub fn stealth_json_ld_metadata(node_secret: &[u8; 32]) -> (&'static str, &'static str, &'static str) {
     let digest = blake3::keyed_hash(node_secret, b"haldir-stealth-jsonld-v1");
     match digest.as_bytes()[0] % 4 {
-        0 => ("WebPage", "Asset Manifest", "buildId"),
-        1 => ("SoftwareApplication", "Client Bundle", "releaseKey"),
-        2 => ("Dataset", "Schema Index", "x-api-key"),
-        _ => ("WebAPI", "API Specification", "apiKey"),
+        0 => ("WebPage", "Page", "apiKey"),
+        1 => ("CreativeWork", "Content", "access-key"),
+        2 => ("WebPageElement", "Client", "x-api-key"),
+        _ => ("WebAPI", "Public API", "api_key"),
     }
 }
 
@@ -160,11 +205,11 @@ mod tests {
         for no_path in ["", "/", "cdn/meta"] {
             assert_eq!(format_stealth_bait_path(no_path, "tok"), "/assets/v2/manifest/tok");
         }
-        assert_eq!(format_stealth_link_header("/cdn/tok"), "</cdn/tok>; rel=\"describedby\"");
+        assert_eq!(format_stealth_link_header("service-doc", "/cdn/tok"), "</cdn/tok>; rel=\"service-doc\"");
         assert_eq!([0, 59_999, 60_000, 180_000].map(polymorphic_time_bucket), [0, 0, 1, 3]);
         for unusable in ["/", "cdn/meta"] {
             let prefix = derive_stealth_bait_prefix(&[1; 32], Some(unusable));
-            assert!(STEALTH_BAIT_PREFIXES.contains(&prefix.as_str()), "{unusable}: {prefix}");
+            assert_eq!(prefix, derive_stealth_bait_prefix(&[1; 32], None), "{unusable}");
         }
     }
 
@@ -174,12 +219,30 @@ mod tests {
         use std::collections::BTreeSet;
         let nodes: Vec<[u8; 32]> = (0..=255).map(|n| [n; 32]).collect();
         let prefixes: BTreeSet<String> = nodes.iter().map(|s| derive_stealth_bait_prefix(s, None)).collect();
-        assert_eq!(prefixes, STEALTH_BAIT_PREFIXES.iter().map(|p| (*p).to_owned()).collect());
+        assert_eq!(prefixes.len(), nodes.len());
+        for prefix in &prefixes {
+            let (folder, hash) = prefix.rsplit_once('/').expect("folder and hash");
+            assert!(STEALTH_BAIT_FOLDERS.contains(&folder) && (6..=10).contains(&hash.len()) && hash.bytes().all(|c| c.is_ascii_hexdigit()), "{prefix}");
+        }
+        let different = |of: &dyn Fn(&[u8; 32]) -> String| nodes.iter().map(of).collect::<BTreeSet<_>>().len();
+        assert_eq!(different(&|node| stealth_link_rel(node).to_owned()), 4);
+        assert_eq!(different(&|node| stealth_json_names(node).join(" ")), 16);
+        assert_eq!(different(&|node| stealth_hidden_style(node).to_owned()), 5);
+        for node in &nodes {
+            let link = stealth_hidden_link(node, "/cdn/TOK2");
+            assert!(link.split('>').next().is_some_and(|outer| outer.contains(" hidden") && !outer.contains("href")), "{link}");
+            assert!([" href=\"/cdn/TOK2\"", " rel=\"nofollow\"", " tabindex=\"-1\"", "aria-hidden=\"true\""].iter().all(|part| link.contains(part)), "{link}");
+            let block: serde_json::Value = serde_json::from_str(&stealth_json_ld(node, "KEY9")).expect("JSON-LD");
+            assert!(block["@context"] == "https://schema.org" && block.to_string().contains("KEY9"), "{block}");
+        }
+        let without_names = |text: String| text.split('"').step_by(2).collect::<String>();
+        assert!(different(&|node| without_names(stealth_hidden_link(node, "/x"))) >= 8);
+        assert_eq!(different(&|node| without_names(stealth_json_ld(node, "k"))), 3);
         let labels: BTreeSet<&str> = nodes.iter().map(stealth_anchor_label).collect();
         assert_eq!(labels, BTreeSet::from(["manifest", "metadata", "schema", "spec"]));
         let names: BTreeSet<_> = nodes.iter().map(stealth_json_ld_metadata).collect();
         let types: BTreeSet<&str> = names.iter().map(|name| name.0).collect();
-        assert_eq!((names.len(), types), (4, BTreeSet::from(["Dataset", "SoftwareApplication", "WebAPI", "WebPage"])));
+        assert_eq!((names.len(), types), (4, BTreeSet::from(["CreativeWork", "WebAPI", "WebPage", "WebPageElement"])));
 
         let comments: Vec<String> = nodes.iter().map(|s| format_stealth_html_comment(s, "TOK", "/cdn/TOK2")).collect();
         for comment in &comments {
@@ -198,7 +261,6 @@ mod tests {
         let s1 = [0x11u8; 32];
         let s2 = [0x22u8; 32];
         let p1 = derive_stealth_bait_prefix(&s1, None);
-        assert!(STEALTH_BAIT_PREFIXES.contains(&p1.as_str()));
         assert!(!p1.contains("_internal"));
         assert!(!p1.to_ascii_lowercase().contains("haldir"));
         assert_eq!(derive_stealth_bait_prefix(&s1, Some("/custom/meta/")), "/custom/meta");

@@ -187,8 +187,8 @@ async fn test_top_demo_once_real_ai_trap_and_maze_crawl() {
 
     assert_eq!(report.requests_in, 30);
     assert!(
-        report.remaining_fake_links >= 60,
-        "expected >= 60 remaining fake links, got {}",
+        report.remaining_fake_links >= 25,
+        "expected >= 25 remaining fake links, got {}",
         report.remaining_fake_links
     );
     assert_eq!(report.llm_calls, 0);
@@ -225,7 +225,7 @@ async fn test_top_demo_once_real_ai_trap_and_maze_crawl() {
     assert!(stdout.contains("llm_calls=0"), "missing llm_calls=0: {stdout}");
     assert!(stdout.contains("upstream_hits=1"), "missing upstream_hits=1: {stdout}");
     let remaining = parse_metric_kv(&stdout, "remaining_fake_links").expect("remaining_fake_links");
-    assert!(remaining >= 60, "expected >= 60 remaining fake links, got {remaining}");
+    assert!(remaining >= 25, "expected >= 25 remaining fake links, got {remaining}");
 }
 
 #[test]

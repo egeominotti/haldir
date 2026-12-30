@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 
 use super::ops_prune::PruneStep;
 use super::{
-    DeadLetterRow, DriverRelease, HistoryOf, OutboxRow, PruneStats, ReleaseResult, SavedBan, SavedEvents, SavedRequest,
+    DeadLetterRow, DriverRelease, HistoryOf, OutboxRow, PruneStats, ReleaseResult, SavedBan, SavedEvents, SavedRequest, Taker,
     SessionRecord, StorageError, StoreCounts,
 };
 
@@ -219,6 +219,10 @@ pub(super) enum StoreMsg {
         targets: Vec<String>,
         limit: usize,
         reply: Reply<Vec<SavedBan>>,
+    },
+    LoadTakers {
+        keys: Vec<CanaryId>,
+        reply: Reply<Vec<Taker>>,
     },
     CountEndedBans {
         from_ms: u64,

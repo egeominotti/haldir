@@ -114,11 +114,14 @@ async fn attack(from: SocketAddr, site: SocketAddr, requests: Arc<Vec<u8>>) {
 const PAGE: (DeploymentMode, &str, &str) = (DeploymentMode::Inline, "GET", "/page");
 const LIST: (DeploymentMode, &str, &str) = (DeploymentMode::Inline, "GET", "/list");
 const ROBOTS: (DeploymentMode, &str, &str) = (DeploymentMode::Inline, "GET", "/robots.txt");
-const VERIFY: (DeploymentMode, &str, &str) = (DeploymentMode::Inline, "GET", "/_internal/verify");
+const VERIFY: (DeploymentMode, &str, &str) = (DeploymentMode::Inline, "GET", "{check}");
 const TRAP: (DeploymentMode, &str, &str) = (DeploymentMode::Standalone, "GET", "/wiki/page");
 const MCP: (DeploymentMode, &str, &str) = (DeploymentMode::Standalone, "POST", "/mcp");
 const MCP_FORWARD: (DeploymentMode, &str, &str) = (DeploymentMode::ForwardAuth, "POST", "/mcp");
 const TARGETS: [(DeploymentMode, &str, &str); 7] = [PAGE, LIST, ROBOTS, VERIFY, TRAP, MCP, MCP_FORWARD];
+
+/// Where this node has the page that asks what a picture shows.
+fn check_path() -> String { haldir_core::decoys::check_path(&haldir_core::Company::of(&[0x42; 32])) }
 
 fn body_of(target: (DeploymentMode, &str, &str), long_id: bool) -> Vec<u8> {
     match (target.1, long_id) {
@@ -136,7 +139,7 @@ async fn one_case() {
     let mut next = || case.next().expect("part");
     let (target, long_id, window, addresses, seconds) = (TARGETS[next()], next() == 1, next(), next(), next());
     let (site, _stop) = site(target.0, Duration::from_secs(60)).await;
-    let requests = Arc::new(requests(window as u8, target.1, target.2, &[], &body_of(target, long_id)));
+    let requests = Arc::new(requests(window as u8, target.1, &target.2.replace("{check}", &check_path()), &[], &body_of(target, long_id)));
     let before = in_use();
     for n in 0..addresses * CONNECTIONS {
         tokio::spawn(attack(SocketAddr::from(([127, 0, 0, 2 + (n / CONNECTIONS) as u8], 0)), site, Arc::clone(&requests)));
@@ -195,7 +198,7 @@ async fn an_answer_that_nobody_takes_is_ended() {
         let (site, _stop) = site(target.0, Duration::from_secs(1)).await;
         for window in [0, 1] {
             ENDED.store(0, Ordering::Relaxed);
-            let requests = requests(window, target.1, target.2, &[], &body_of(target, false));
+            let requests = requests(window, target.1, &target.2.replace("{check}", &check_path()), &[], &body_of(target, false));
             let client = tokio::spawn(attack(SocketAddr::from(([127, 0, 0, 200], 0)), site, Arc::new(requests)));
             let began = Instant::now();
             // Without a place the answer is a short one, and that has to end as well.

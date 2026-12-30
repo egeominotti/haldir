@@ -111,7 +111,7 @@ proptest! {
         let prefix = derive_stealth_bait_prefix(&node_secret, None);
         let bait_path = format_stealth_bait_path(&prefix, &token);
         let html_comment = format_stealth_html_comment(&node_secret, &token, &bait_path);
-        let link_header = format_stealth_link_header(&bait_path);
+        let link_header = format_stealth_link_header(haldir_core::stealth_link_rel(&node_secret), &bait_path);
         let anchor_label = stealth_anchor_label(&node_secret);
         let (ld_type, ld_name, ld_prop) = stealth_json_ld_metadata(&node_secret);
         let ssh_creds = derive_ssh_default_credentials(&node_secret);

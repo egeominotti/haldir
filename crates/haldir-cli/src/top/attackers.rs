@@ -4,12 +4,13 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
 
-use haldir_core::{ActorKey, AuditRecord, CanaryId, CanaryKind, canonical_ip};
+use haldir_core::{ActorKey, AuditRecord, canonical_ip};
 use haldir_storage::SavedEvent;
 use serde::Serialize;
 
 use super::sanitize::clean_text;
 use super::wording::{bare_code, describe};
+use crate::planted_keys::HandOver;
 
 /// Different contacts counted for the summary of one row.
 const MAX_KINDS: usize = 64;
@@ -49,7 +50,7 @@ impl fmt::Display for Who {
 pub struct Attacker {
     /// The address that touched a trap last.
     pub who: Who,
-    /// More addresses that used the same planted credential.
+    /// More addresses of the same attacker: one took a planted key, the others used it.
     pub others: Vec<Who>,
     pub contacts: usize,
     pub first_ms: u64,
@@ -99,9 +100,10 @@ struct Row {
     kinds: Vec<String>,
 }
 
-/// Groups events, oldest first, into attackers, the latest first.
-pub fn group(events: &[SavedEvent]) -> Vec<Attacker> {
-    let same = same_credential(events);
+/// Groups events, oldest first, into attackers, the latest first. `passed` are the planted keys that went from one address to
+/// another one.
+pub fn group(events: &[SavedEvent], passed: &[HandOver]) -> Vec<Attacker> {
+    let same = same_attacker(passed);
     let mut rows: Vec<Row> = Vec::new();
     let mut of_who: HashMap<Who, usize> = HashMap::new();
     let mut seen: HashSet<Who> = HashSet::new();
@@ -135,6 +137,13 @@ pub fn group(events: &[SavedEvent]) -> Vec<Attacker> {
             row.addresses.push(who);
         }
     }
+    // Somebody may have taken a key long before these events.
+    for taker in passed.iter().map(|one| Who::Address(one.taken_by)) {
+        let row = of_who.get(same.get(&taker).unwrap_or(&taker)).and_then(|at| rows.get_mut(*at));
+        if let Some(row) = row.filter(|_| seen.insert(taker.clone())) {
+            row.addresses.insert(0, taker);
+        }
+    }
     let mut attackers: Vec<Attacker> = rows.into_iter().filter_map(|row| attacker(row, events)).collect();
     attackers.sort_by(|a, b| b.last_ms.cmp(&a.last_ms).then_with(|| a.who.cmp(&b.who)));
     attackers
@@ -163,20 +172,13 @@ fn summary(kinds: &[String]) -> String {
     }
 }
 
-/// For each address that used a planted credential after another one did, the one that stands for all.
-/// Reading a decoy that holds the credential is not using it: every reader gets the same one.
-fn same_credential(events: &[SavedEvent]) -> HashMap<Who, Who> {
-    let mut first_user: HashMap<CanaryId, Who> = HashMap::new();
+/// For each address that is one attacker with another one, the address that stands for all.
+fn same_attacker(passed: &[HandOver]) -> HashMap<Who, Who> {
     let mut heads: HashMap<Who, Who> = HashMap::new();
-    for event in events.iter().map(|event| &event.record).filter(|event| used_credential(event)) {
-        let Some(credential) = event.canary_id else { continue };
-        // A pod stands for the system that reported the key, if that did not say who used it.
-        let who @ Who::Address(_) = Who::of(&event.actor) else { continue };
-        let who = head_of(&heads, who);
-        let first = first_user.entry(credential).or_insert_with(|| who.clone()).clone();
-        let head = head_of(&heads, first);
-        if head != who {
-            heads.insert(who, head);
+    for one in passed {
+        let [taker, user] = [one.taken_by, one.used_by].map(|ip| head_of(&heads, Who::Address(ip)));
+        if taker != user {
+            heads.insert(user, taker);
         }
     }
     heads.keys().map(|who| (who.clone(), head_of(&heads, who.clone()))).collect()
@@ -187,14 +189,4 @@ fn head_of(heads: &HashMap<Who, Who>, mut who: Who) -> Who {
         who = head.clone();
     }
     who
-}
-
-fn used_credential(event: &AuditRecord) -> bool {
-    use CanaryKind::{ApiKey, AwsAccessKey, BearerToken, SshPubKey};
-    let code = bare_code(&event.reason);
-    // Many visitors come through a proxy that does not say who they are.
-    is_contact(event)
-        && !event.reason.starts_with("unnamed_client_of_proxy_")
-        && matches!(event.canary_kind, Some(ApiKey | AwsAccessKey | BearerToken | SshPubKey))
-        && (matches!(code, "hard_canary_tripped" | "hard_canary") || code.starts_with("external_canary_ingest"))
 }

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, Version};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use haldir_core::HaldirConfig;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep};
@@ -16,6 +16,7 @@ use crate::bound_body::Watch;
 use crate::context::client_net;
 use crate::given_up::AtTheApp;
 use crate::http_conn::OpenRequest;
+use crate::http_guards::refuse;
 use crate::line::Line;
 use crate::memory_room::Ceiling;
 use crate::places::{Ending, Place, Places, Taken};
@@ -117,7 +118,7 @@ fn counted(reclaimed: bool) -> bool {
 
 fn shed() -> Response {
     metrics::counter!("haldir_inline_shed_total").increment(1);
-    (StatusCode::SERVICE_UNAVAILABLE, "inline proxy busy").into_response()
+    refuse(StatusCode::SERVICE_UNAVAILABLE, "inline proxy busy")
 }
 
 /// Counts a response or tunnel ended because its client took nothing of it for too long.

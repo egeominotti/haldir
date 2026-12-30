@@ -137,7 +137,7 @@ async fn test_siem_flat_json_rotation_http_audit_unban_and_enforcer() {
         .send()
         .await
         .expect("canary request");
-    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(resp.status().as_u16(), 403);
     // Subsequent request from the same IP is immediately blocked by BanTable.
     let blocked_resp = client
         .get(format!("http://{http_addr}/"))

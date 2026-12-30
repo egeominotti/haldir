@@ -141,8 +141,13 @@ impl SessionShell {
         stdin: Option<&str>,
         budget: &mut ScanBudget,
     ) -> Option<ShellOutput> {
-        if let Some(stdout) = self.execute_persona_builtin(command) {
-            return Some(ShellOutput { stdout, stderr: String::new(), exit_code: 0 });
+        if runs_one_of(command, &["history"]) {
+            // A shell that runs one command keeps no history.
+            if !(self.is_typed && self.has_terminal) {
+                return Some(ShellOutput { stdout: String::new(), stderr: String::new(), exit_code: 0 });
+            }
+            let saved = self.vfs.read_file(&format!("{}/.bash_history", self.host.home())).unwrap_or("");
+            return Some(self.history.list(command.split_whitespace().skip(1), saved));
         }
         let line = match stdin {
             Some(input) if runs_one_of(command, STDIN_READERS) => {
@@ -150,8 +155,8 @@ impl SessionShell {
             }
             _ => Cow::Borrowed(command),
         };
-        let home = self.home_dir();
-        match self.vfs.execute_builtin_with_home(&mut self.cwd, home, &line, budget) {
+        let home = self.host.home();
+        match self.vfs.execute_builtin_with_home(&mut self.cwd, &home, &line, budget) {
             BuiltinResult::Handled(out) => Some(out),
             BuiltinResult::NeedsLlm => None,
         }
@@ -167,8 +172,8 @@ impl SessionShell {
     ) -> Result<(), String> {
         let operator = if append { ">>" } else { ">" };
         let line = format!("echo -n {} {operator} {}", single_quoted(text), file.word);
-        let home = self.home_dir();
-        match self.vfs.execute_builtin_with_home(&mut self.cwd, home, &line, budget) {
+        let home = self.host.home();
+        match self.vfs.execute_builtin_with_home(&mut self.cwd, &home, &line, budget) {
             BuiltinResult::Handled(out) if out.exit_code == 0 => Ok(()),
             BuiltinResult::Handled(out) => {
                 let reason = out.stderr.strip_prefix("echo: ").unwrap_or(&out.stderr);
@@ -179,7 +184,8 @@ impl SessionShell {
     }
 
     fn env_var(&self, name: &str) -> Option<String> {
-        self.render_env()
+        self.host
+            .environment(&self.cwd, self.has_terminal)
             .lines()
             .find_map(|line| line.strip_prefix(name)?.strip_prefix('=').map(str::to_owned))
     }

@@ -177,7 +177,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             MazeTemplate::Wordpress,
         );
         let wp_path = normalize_path("/wp-admin/options-general.php")?;
-        let sample = tarpit.generate_http_node("sess-prof-1", &wp_path, false);
+        let sample = tarpit.page(&wp_path, "", false, 1_798_600_000_000);
         let raw_html = sample.body.as_str().to_owned();
         let san_iters = (iters / 10).max(500);
         results.push(run_bench("sanitizer_passive", san_iters, || {

@@ -17,6 +17,7 @@ use crate::SimError;
 use crate::actors::{ActorRole, build_honeyval_population, next_stimulus};
 use crate::config::build_sim_policy;
 use crate::world::{SIM_ALLOWED_ORIGIN, derive_seed_key};
+use crate::world_surface::SIM_PAGES_AT_MS;
 
 const HONEYVAL_ROUNDS: u32 = 12;
 
@@ -151,7 +152,7 @@ pub fn run_honeyval_benchmark(seed: u64) -> Result<HoneyvalReport, SimError> {
                     .as_deref()
                     .unwrap_or("/api/v2/audit/overview");
                 if let Ok(path) = normalize_path(current_path) {
-                    let resp = tarpit.generate_http_node(&actor.session_id, &path, true);
+                    let resp = tarpit.page(&path, "", true, SIM_PAGES_AT_MS);
                     if PassiveOnlySanitizer::sanitize(resp.body.as_str(), SIM_ALLOWED_ORIGIN).is_ok()
                     {
                         turn_tier0 = true;

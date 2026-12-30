@@ -10,12 +10,13 @@ use super::sink_overthink_render::{
     StealthRenderCtx, render_stealth_response, safe_base_prefix, sanitize_field_names,
 };
 use super::sink_state::{SinkActorId, SinkPayload, StealthState, encode_sink_token};
+use super::sink_words::SinkWords;
 use super::templates::MazeTemplate;
 
 const STEALTH_NODE_DOMAIN: &[u8] = b"haldir-stealth-node-v1\0";
 const STEALTH_SEED_DOMAIN: &[u8] = b"haldir-stealth-seed-v1\0";
 const STEALTH_INPUT_DOMAIN: &[u8] = b"haldir-stealth-input-v1\0";
-const CHEAT_ENDPOINTS: [&str; 3] = ["verify-primary", "verify-replica", "verify-quorum"];
+const CHEAT_ENDPOINTS: [&str; 3] = ["§verify-primary§", "§verify-replica§", "§verify-quorum§"];
 const ADAPTIVE_MIN_STEP: u16 = 8;
 
 /// Bounded, untrusted submission fields parsed from an HTTP query/form/JSON request.
@@ -83,7 +84,7 @@ pub fn step_stealth_sink(
                 state,
                 overthink_solved: false,
                 progress_pct: 28,
-                message: "Session verification required. Submit the continuation token to proceed.".to_owned(),
+                message: "§first§".to_owned(),
                 puzzle: None,
             }
         }
@@ -94,9 +95,10 @@ pub fn step_stealth_sink(
     let next_endpoint = next_endpoint_for(&base_prefix, outcome.state.stage, outcome.state.step);
     let sync_token = encode_sink_token(node_secret, actor, &SinkPayload::Stealth(outcome.state));
     let challenge_url = (expose_adaptive_link && outcome.state.step >= ADAPTIVE_MIN_STEP)
-        .then(|| format!("{base_prefix}?sink=challenge&sync_token={sync_token}"));
+        .then(|| format!("{base_prefix}?§sink§=§challenge§&§sync_token§={sync_token}"));
     let content_type = if accept_json { "application/json" } else { "text/html; charset=utf-8" };
     let body = render_stealth_response(&StealthRenderCtx {
+        words: SinkWords::of(node_secret),
         allowed_origin,
         template,
         camouflage,
@@ -131,9 +133,7 @@ fn advance_prior(
                 state: StealthState { step: next_step, stage: 1, last_input_hash: input_hash, ..prev },
                 overthink_solved: false,
                 progress_pct: 58,
-                message: format!(
-                    "Session pre-check accepted (58% complete) — confirm shard cursor on {next_ep}."
-                ),
+                message: format!("§passed§ {next_ep}"),
                 puzzle: None,
             }
         }
@@ -141,7 +141,7 @@ fn advance_prior(
             state: StealthState { step: next_step, stage: 1, last_input_hash: input_hash, ..prev },
             overthink_solved: false,
             progress_pct: 84,
-            message: "Primary shard synced (84% complete) — 1 integrity proof required to finalize access.".to_owned(),
+            message: "§almost§".to_owned(),
             puzzle: None,
         },
         1 => {
@@ -150,7 +150,7 @@ fn advance_prior(
                 state: StealthState { step: next_step, stage: 2, puzzle_seed, last_input_hash: input_hash, ..prev },
                 overthink_solved: false,
                 progress_pct: 89,
-                message: "Primary session claims accepted. Derive proof_code from the verification table to finalize authorization.".to_owned(),
+                message: "§solve§".to_owned(),
                 puzzle: Some(generate_overthink_puzzle(puzzle_seed)),
             }
         }
@@ -175,22 +175,11 @@ fn advance_puzzle_stage(
         let new_epoch = prev.epoch.saturating_add(1);
         let new_seed = derive_puzzle_seed(node_secret, actor, path, next_step, new_epoch);
         let next_ep = next_endpoint_for(base_prefix, 3, next_step);
-        let msg = if prev.stage == 2 {
-            format!(
-                "Proof verified (96% complete) — primary ledger epoch rotated during verification (epoch {} -> {new_epoch}); submit replica confirmation at {next_ep}.",
-                prev.epoch
-            )
-        } else {
-            format!(
-                "Replica proof verified (96% complete) — epoch rotated (epoch {} -> {new_epoch}); confirm quorum checkpoint at {next_ep}.",
-                prev.epoch
-            )
-        };
         return StepOutcome {
             state: StealthState { step: next_step, stage: 3, puzzle_seed: new_seed, epoch: new_epoch, last_input_hash: input_hash },
             overthink_solved: true,
             progress_pct: 96,
-            message: msg,
+            message: format!("§right§ {next_ep}"),
             puzzle: Some(generate_overthink_puzzle(new_seed)),
         };
     }
@@ -210,7 +199,7 @@ fn advance_puzzle_stage(
             state: StealthState { step: next_step, stage: 3, last_input_hash: input_hash, ..prev },
             overthink_solved: false,
             progress_pct: pct,
-            message: format!("Replica checkpoint pending ({pct}% complete) — verify current epoch proof at {next_ep}."),
+            message: format!("§pending§ {next_ep}"),
             puzzle: Some(current),
         }
     }
@@ -218,12 +207,12 @@ fn advance_puzzle_stage(
 
 fn next_endpoint_for(base_prefix: &str, stage: u8, step: u16) -> String {
     if stage >= 3 {
-        let slug = CHEAT_ENDPOINTS.get((step as usize) % CHEAT_ENDPOINTS.len()).copied().unwrap_or("verify-primary");
+        let slug = CHEAT_ENDPOINTS.get((step as usize) % CHEAT_ENDPOINTS.len()).copied().unwrap_or("§verify-primary§");
         format!("{base_prefix}/{slug}")
     } else if stage == 2 {
-        format!("{base_prefix}/verify-proof")
+        format!("{base_prefix}/§verify-proof§")
     } else {
-        format!("{base_prefix}/verify-session")
+        format!("{base_prefix}/§verify-session§")
     }
 }
 
@@ -243,7 +232,7 @@ fn derive_node_id(node_secret: &[u8; 32], actor: SinkActorId) -> String {
     let digest = hasher.finalize();
     let b = digest.as_bytes();
     let val = u32::from_le_bytes([b.first().copied().unwrap_or(0), b.get(1).copied().unwrap_or(0), b.get(2).copied().unwrap_or(0), 0]);
-    format!("edge-{val:06x}")
+    format!("§edge§-{val:06x}")
 }
 
 fn derive_puzzle_seed(node_secret: &[u8; 32], actor: SinkActorId, path: &CanonicalPath, step: u16, epoch: u16) -> u64 {

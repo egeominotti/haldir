@@ -733,6 +733,8 @@ class HaldirLiveEnv:
         text = set_toml_key(text, "http", "inject_web_canaries", "true")
         text = set_toml_key(text, "http", "exploit_traps", "true")
         text = set_toml_key(text, "http", "maze_template", '"wordpress"')
+        # These checks walk through the maze. The Goal-Sink, which the profile turns on, answers in its place.
+        text = set_toml_key(text, "http", "tarpit_sink", '"off"')
 
         # SSH honeypot listener
         text = set_toml_key(text, "ssh", "listen_addr", f'"{self.host}:{self.ssh_port}"')

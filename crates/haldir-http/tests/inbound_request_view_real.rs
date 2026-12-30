@@ -478,7 +478,7 @@ async fn the_wp_users_decoy_sees_the_route_wordpress_sees() {
     ];
     for uri in spellings {
         let answer = haldir.inline(&next_ip(), uri, &[]).await;
-        assert!(answer.contains("editorial"), "{uri}: {answer}");
+        assert!(answer.contains("\\/author\\/"), "{uri}: {answer}");
         assert_eq!(haldir.targets(), Vec::<String>::new(), "{uri}");
         let header = format!("X-Original-URI: {uri}");
         assert_eq!(haldir.check(&next_ip(), &[header.as_bytes()]).await, 403, "{uri}");
