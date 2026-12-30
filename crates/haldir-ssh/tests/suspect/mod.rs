@@ -1,17 +1,20 @@
 //! A node on loopback, and a visitor who only has what the network gives him.
+#![allow(dead_code)]
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use haldir_core::{CanaryEngine, Company, HaldirConfig, KeyRing, derive_ssh_default_credentials};
+use haldir_core::{
+    CanaryEngine, CanaryId, CanaryKind, Company, HaldirConfig, KeyRing, RegisteredCanary, derive_ssh_default_credentials,
+};
 use haldir_enforce::BanTable;
 use haldir_ssh::{HaldirSshServer, SshDeps, SshServerConfig};
-use haldir_storage::SqliteStore;
-use russh::keys::{PublicKey, PublicKeyOrCertificate};
-use russh::{ChannelMsg, client};
+use haldir_storage::{SavedEvent, SqliteStore};
+use russh::keys::{Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::{ChannelMsg, Names, client};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -41,6 +44,22 @@ impl client::Handler for HostKey {
     }
 }
 
+/// Tells when a key exchange is done.
+pub struct Exchanges(pub tokio::sync::mpsc::Sender<()>);
+
+impl client::Handler for Exchanges {
+    type Error = russh::Error;
+
+    async fn check_server_key(&mut self, _key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+
+    async fn kex_done(&mut self, _secret: Option<&[u8]>, _names: &Names, _session: &mut client::Session) -> Result<(), Self::Error> {
+        let _ = self.0.send(()).await;
+        Ok(())
+    }
+}
+
 pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_secs()
 }
@@ -54,6 +73,8 @@ pub struct Node {
     pub addr: SocketAddr,
     pub store: SqliteStore,
     pub ban_table: Arc<BanTable>,
+    /// A key that was left somewhere for a thief.
+    pub planted: Arc<PrivateKey>,
     dir: TempDir,
     tx: watch::Sender<bool>,
     task: tokio::task::JoinHandle<Result<(), haldir_ssh::SshError>>,
@@ -79,7 +100,17 @@ impl Node {
         if let Some(banner) = banner {
             policy.ssh.banner = banner.to_owned();
         }
-        let mut engine = CanaryEngine::new(KeyRing::new(1, secret, vec![]), Vec::new());
+        let planted = PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519).expect("key");
+        let canary = RegisteredCanary {
+            id: CanaryId([number; 8]),
+            kind: CanaryKind::SshPubKey,
+            token: planted.public_key().fingerprint(HashAlg::Sha256).to_string(),
+            secret: None,
+            scope: "ssh:pubkey".to_owned(),
+            revoked: false,
+            created_at_ms: now_secs() * 1_000,
+        };
+        let mut engine = CanaryEngine::new(KeyRing::new(1, secret, vec![]), vec![canary]);
         engine.set_aws_account(Company::of(&secret).account);
         let mut cfg = SshServerConfig::new(policy);
         cfg.auth_rejection_delay = Duration::from_millis(5);
@@ -95,7 +126,7 @@ impl Node {
         let addr = server.local_addr();
         let (tx, rx) = watch::channel(false);
         let task = tokio::spawn(server.serve(rx));
-        Self { secret, addr, store, ban_table, dir, tx, task }
+        Self { secret, addr, store, ban_table, planted: Arc::new(planted), dir, tx, task }
     }
 
     /// The name and the password of the account that is not `root`.
@@ -119,11 +150,29 @@ impl Node {
         stream
     }
 
-    pub async fn login(&self, visitor: Ipv4Addr, (user, password): (String, String)) -> Visitor {
-        let stream = self.connect(visitor).await;
+    pub async fn login(&self, visitor: Ipv4Addr, login: (String, String)) -> Visitor {
+        self.log_in_on(self.connect(visitor).await, login).await
+    }
+
+    /// The visitor that the server takes for a user with a password, on a connection of his own.
+    pub async fn log_in_on(&self, stream: TcpStream, (user, password): (String, String)) -> Visitor {
         let mut session = client::connect_stream(Arc::new(client::Config::default()), stream, AnyHostKey).await.expect("ssh");
         assert!(session.authenticate_password(user.clone(), password).await.expect("auth").success(), "{user}");
         Visitor { session, user }
+    }
+
+    /// Logs in with the planted key.
+    pub async fn login_as_thief(&self, visitor: Ipv4Addr) -> Visitor {
+        let stream = self.connect(visitor).await;
+        let mut session = client::connect_stream(Arc::new(client::Config::default()), stream, AnyHostKey).await.expect("ssh");
+        let key = PrivateKeyWithHashAlg::new(Arc::clone(&self.planted), None);
+        assert!(session.authenticate_publickey("deploy", key).await.expect("auth").success());
+        Visitor { session, user: "deploy".to_owned() }
+    }
+
+    /// What the node has noted down, oldest first.
+    pub async fn events(&self) -> Vec<SavedEvent> {
+        self.store.load_events_async(None, 0, 100).await.expect("events").events
     }
 
     /// Returns the folder with its keys and its database.
@@ -209,6 +258,18 @@ pub async fn offered(mut stream: TcpStream) -> BTreeMap<&'static str, Vec<String
         rest = &rest[4 + size..];
     }
     lists
+}
+
+/// What a node offers when the RSA key of its first start is made, which happens in the background.
+pub async fn offered_with_rsa(node: &Node, visitor: Ipv4Addr) -> BTreeMap<&'static str, Vec<String>> {
+    let started = Instant::now();
+    loop {
+        let lists = offered(node.connect(visitor).await).await;
+        if lists["host key"].len() == 4 || started.elapsed() > Duration::from_secs(60) {
+            return lists;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Runs of digits read the same on every node.

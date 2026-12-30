@@ -84,6 +84,13 @@ opt-level = 3
 [profile.release.package.haldir-sentinel]
 opt-level = 3
 
+# A client makes the SSH honeypot sign with its RSA key before it has logged in.
+[profile.release.package.rsa]
+opt-level = 3
+
+[profile.release.package.crypto-bigint]
+opt-level = 3
+
 [profile.profiling]
 inherits = "release"
 opt-level = 3

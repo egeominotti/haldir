@@ -7,7 +7,6 @@ mod suspect;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use haldir_core::{
     CanaryEngine, CanaryKind, EnforcementAction, EnforcementCommand, HaldirConfig, KeyRing, reader_key_ids,
@@ -16,7 +15,7 @@ use haldir_ssh::register_ssh_env_canaries;
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PrivateKey, PublicKey};
 use russh::{Preferred, client};
-use suspect::{HostKey, Node, Visitor, iso, masked, month, now_secs, offered, secs};
+use suspect::{HostKey, Node, Visitor, iso, masked, month, now_secs, offered, offered_with_rsa, secs};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 const NODES: u8 = 8;
@@ -347,10 +346,9 @@ async fn every_visitor_takes_keys_of_his_own() {
     let password = taken[0][1].iter().next().expect("a password").clone();
     let mut thief = node.login(Ipv4Addr::new(198, 51, 100, 99), node.service_login()).await;
     let _ = thief.run(&format!("psql postgres://app:{password}@10.0.0.1/x")).await;
-    let events = node.store.load_events_async(None, 0, 100).await.expect("events").events;
-    let of_first: Vec<_> = events.iter().filter(|event| event.record.actor.ip() == Some(first)).collect();
-    assert!(!of_first.is_empty(), "whoever reads the files leaves an event");
-    assert!(of_first.iter().all(|event| event.given_keys == given), "{of_first:?}");
+    let events = node.events().await;
+    let of_first = events.iter().filter(|event| event.record.actor.ip() == Some(first)).flat_map(|event| &event.given_keys);
+    assert_eq!(of_first.collect::<BTreeSet<_>>(), given.iter().collect(), "whoever reads the files leaves an event");
     let used = events.iter().find(|event| event.record.canary_id.is_some_and(|id| given.contains(&id)));
     assert_eq!(used.and_then(|event| event.record.actor.ip()), Some("198.51.100.99".parse().expect("address")));
     node.stop().await;
@@ -372,18 +370,6 @@ const GCM_FIRST: &str = "chacha20-poly1305@openssh.com,aes128-gcm@openssh.com,ae
 const MACS: &str = "hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha1-etm@openssh.com,hmac-sha2-256,hmac-sha2-512,hmac-sha1";
 const HOST_KEYS: &str = "rsa-sha2-512,rsa-sha2-256,ecdsa-sha2-nistp256,ssh-ed25519";
 
-/// What a node offers when the RSA key of its first start is made, which happens in the background.
-async fn offered_with_rsa(node: &Node) -> BTreeMap<&'static str, Vec<String>> {
-    let started = Instant::now();
-    loop {
-        let lists = offered(node.connect(VISITOR).await).await;
-        if lists["host key"].len() == 4 || started.elapsed() > Duration::from_secs(60) {
-            return lists;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
 /// `myproposal.h` and `servconf.c` of each version, without what `russh` lacks (umac) and without the
 /// groups of Diffie-Hellman, whose cost before a login is too high.
 #[tokio::test]
@@ -397,7 +383,7 @@ async fn the_algorithms_are_those_of_the_version_in_the_banner() {
         (Some("SSH-2.0-OpenSSH_10.7"), KEX_107, GCM_FIRST),
     ] {
         let node = Node::start(5, banner);
-        let lists = offered_with_rsa(&node).await;
+        let lists = offered_with_rsa(&node, VISITOR).await;
         let of = |name: &str| lists[name].join(",");
         assert_eq!(of("kex"), kex, "{banner:?}");
         assert_eq!(of("host key"), HOST_KEYS, "{banner:?}");
@@ -428,7 +414,7 @@ async fn a_node_keeps_its_host_keys() {
     let read = || paths.clone().map(|path| std::fs::read(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display())));
 
     let node = Node::start_in(dir, &paths[0], 4, None);
-    assert_eq!(offered_with_rsa(&node).await["host key"].join(","), HOST_KEYS);
+    assert_eq!(offered_with_rsa(&node, VISITOR).await["host key"].join(","), HOST_KEYS);
     let kept = read();
     for path in &paths {
         let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(path).expect("metadata").permissions());
@@ -481,7 +467,7 @@ async fn keys_taken_from_an_older_version_are_still_known() {
     ] {
         let mut thief = node.login(visitor, node.service_login()).await;
         let _ = thief.run(&format!("echo {token}")).await;
-        let events = node.store.load_events_async(None, 0, 100).await.expect("events").events;
+        let events = node.events().await;
         let of_thief = events.iter().map(|event| &event.record).find(|event| event.actor.ip() == Some(IpAddr::V4(visitor)));
         assert_eq!(of_thief.and_then(|event| event.canary_kind), Some(kind));
     }
