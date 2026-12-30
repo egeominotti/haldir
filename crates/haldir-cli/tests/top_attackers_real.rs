@@ -217,6 +217,8 @@ async fn the_window_adds_new_events_forgets_old_ones_and_says_when_it_is_full() 
     }
     let full = window.read(&db.store, NOW + 2 * MINUTE).await.expect("read");
     assert_eq!((names(&full).len(), full.starts_ms), (3, Some(NOW + 5)));
+    let fresh = EventWindow::with_limit(3).read(&db.store, NOW + 2 * MINUTE).await.expect("read");
+    assert_eq!((names(&fresh).len(), fresh.starts_ms), (3, Some(NOW + 5)), "full from the first read on");
 }
 
 #[test]
