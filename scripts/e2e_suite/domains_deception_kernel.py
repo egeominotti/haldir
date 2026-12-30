@@ -291,11 +291,14 @@ grpc_endpoint = "unix:///var/run/tetragon/tetragon.sock"
 
                     time.sleep(1.5)
                     con = sqlite3.connect(str(d / "data/haldir.db"))
-                    c2_rows = con.execute("SELECT id FROM enforcement_outbox WHERE action_json LIKE '%203.0.113.99%'").fetchall()
+                    told = con.execute("SELECT record_json FROM audit_events WHERE record_json LIKE '%target=203.0.113.99%'").fetchall()
+                    banned = con.execute("SELECT id FROM enforcement_outbox WHERE action_json LIKE '%203.0.113.99%'").fetchall()
                     con.close()
-                    assert len(c2_rows) >= 1, "reverse-shell C2 IP 203.0.113.99 not auto-banned in outbox!"
+                    # Whoever controls the worker chooses the destination, which could be a payment provider.
+                    assert told, "the destination 203.0.113.99 of the killed connection is in no event"
+                    assert not banned, "an attacker could choose whom Haldir bans"
                     run_cmd(["tetra", "tracingpolicy", "delete", "haldir-anti-rce-enforce"], check=False)
-                    return f"detect trips={det_trips}, 6/6 exploits kernel SIGKILL (-9), benign 0% FP, C2 203.0.113.99 auto-banned"
+                    return f"detect trips={det_trips}, 6/6 exploits kernel SIGKILL (-9), benign 0% FP, destination recorded and not banned"
         finally:
             dummy.kill()
             dummy.wait()

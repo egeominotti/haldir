@@ -12,12 +12,14 @@ from typing import Any
 
 from harness import http_req
 
-_WORDS = Path(__file__).resolve().parents[2] / "crates/haldir-core/src/tarpit/sink_words.rs"
+_WORDS = "crates/haldir-core/src/tarpit/sink_words.rs"
 
 
 def _columns() -> list[dict[str, str]]:
     """For each of the ways to name the fields of the sink: the word of the node -> the name that Haldir uses inside."""
-    table = _WORDS.read_text(encoding="utf-8").split("const FIELDS", 1)[1].split("];\n", 1)[0]
+    source = next((above / _WORDS for above in Path(__file__).resolve().parents if (above / _WORDS).exists()), None)
+    assert source is not None, f"{_WORDS} not found: the script that uploads the suite has to send it too"
+    table = source.read_text(encoding="utf-8").split("const FIELDS", 1)[1].split("];\n", 1)[0]
     rows = [re.findall(r'"([^"]*)"', line) for line in table.splitlines() if line.strip().startswith('["')]
     assert len(rows) > 30 and all(len(row) == 5 for row in rows), "the table of words looks different now"
     return [{row[at]: row[0] for row in rows} for at in range(1, 5)]

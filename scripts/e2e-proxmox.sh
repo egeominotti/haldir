@@ -134,8 +134,8 @@ PROX_EOF
 fi
 
 echo "[haldir-e2e] Uploading suite to VM ${VMID} (${VM_IP})..."
-# D19 checks the shipped Caddyfile.
-COPYFILE_DISABLE=1 tar -czf - -C "${ROOT_DIR}/scripts" e2e_suite -C "$ROOT_DIR" deploy/proxies | ssh -o BatchMode=yes -o ConnectTimeout=10 "$PROXMOX_HOST" \
+# D19 checks the shipped Caddyfile, and D16 reads the words of a node from the source.
+COPYFILE_DISABLE=1 tar -czf - -C "${ROOT_DIR}/scripts" e2e_suite -C "$ROOT_DIR" deploy/proxies crates/haldir-core/src/tarpit/sink_words.rs | ssh -o BatchMode=yes -o ConnectTimeout=10 "$PROXMOX_HOST" \
   "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@${VM_IP} 'rm -rf /opt/haldir-e2e/e2e_suite && mkdir -p /opt/haldir-e2e && tar -xzf - -C /opt/haldir-e2e'"
 
 if [ "$LOCAL_SOURCE" = "1" ]; then

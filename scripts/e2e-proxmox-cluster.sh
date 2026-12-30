@@ -97,10 +97,10 @@ done
 PROX_PROV
 
 echo "[haldir-cluster] Uploading E2E + 6-VM cluster soak suite to Proxmox host & node1..."
-tar -C "${ROOT_DIR}/scripts" -czf - e2e_suite | ssh -o BatchMode=yes -o ConnectTimeout=10 "$PROXMOX_HOST" \
+tar -czf - -C "${ROOT_DIR}/scripts" e2e_suite -C "$ROOT_DIR" crates/haldir-core/src/tarpit/sink_words.rs | ssh -o BatchMode=yes -o ConnectTimeout=10 "$PROXMOX_HOST" \
   "rm -rf /tmp/haldir-cluster-run && mkdir -p /tmp/haldir-cluster-run/out && tar -xzf - -C /tmp/haldir-cluster-run && \
    ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@192.168.8.231 'mkdir -p /opt/haldir-e2e' && \
-   tar -C /tmp/haldir-cluster-run -czf - e2e_suite | ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@192.168.8.231 'tar -xzf - -C /opt/haldir-e2e'"
+   tar -C /tmp/haldir-cluster-run -czf - e2e_suite crates | ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@192.168.8.231 'tar -xzf - -C /opt/haldir-e2e'"
 
 echo "[haldir-cluster] Installing Haldir ${VERSION} + prerequisites on Proxmox host & all 6 VMs in parallel..."
 ssh -o BatchMode=yes -o ConnectTimeout=10 "$PROXMOX_HOST" \
