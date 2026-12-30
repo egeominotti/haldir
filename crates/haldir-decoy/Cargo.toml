@@ -15,8 +15,11 @@ blake3 = { workspace = true }
 haldir-core = { path = "../haldir-core" }
 haldir-enforce = { path = "../haldir-enforce" }
 haldir-storage = { path = "../haldir-storage" }
+md-5 = { workspace = true }
 metrics = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+sha1 = { workspace = true }
 socket2 = "0.6"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }

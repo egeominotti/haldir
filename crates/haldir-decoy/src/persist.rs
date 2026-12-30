@@ -6,12 +6,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use arc_swap::{ArcSwap, Guard};
 use haldir_core::{
-    CanaryEngine, CanaryId, CanaryKind, DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_BEARER_SCOPE,
-    HaldirConfig, PassiveOnlySanitizer, RegisteredCanary,
+    CanaryEngine, CanaryId, CanaryKind, Company, DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_BEARER_SCOPE,
+    HaldirConfig, PassiveOnlySanitizer, ReaderKeys, RegisteredCanary,
 };
 use haldir_enforce::BanTable;
 use haldir_storage::SqliteStore;
 use tracing::warn;
+
+use crate::logins::Logins;
 
 pub(crate) const SERVICE_REDIS: &str = "redis";
 pub(crate) const SERVICE_MYSQL: &str = "mysql";
@@ -25,11 +27,9 @@ const ELASTIC_CANARY_DOMAIN: &str = "decoy-elastic";
 const FALLBACK_AWS_SECRET: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
 const MAX_SEEN_ACTORS: usize = 4096;
 
-/// Deterministic tracked canary credentials seeded into a single network decoy service.
-///
-/// The static AWS `AKIA` keypair and stateless `ApiKey` / `BearerToken` tokens share one
-/// deterministic `canary_id` per service so replaying ANY harvested credential from another IP
-/// correlates directly with the originating decoy service audit record.
+/// The keys that a service gave to everybody up to version 0.3.18. Nobody is given them any more, each
+/// visitor gets [`ReaderKeys`] of their own, but whoever took them then may still use them. All keys of a
+/// service share one `canary_id`, which also stands for an event in which no key was shown.
 #[derive(Debug, Clone)]
 pub struct ServiceCanaries {
     pub canary_id: CanaryId,
@@ -53,16 +53,30 @@ pub struct DecoyCanarySet {
     pub elastic: ServiceCanaries,
 }
 
+impl DecoyCanarySet {
+    /// The number that stands for a service, whoever its visitor is.
+    pub(crate) fn id_of(&self, service: &str) -> CanaryId {
+        match service {
+            SERVICE_REDIS => self.redis.canary_id,
+            SERVICE_MYSQL => self.mysql.canary_id,
+            SERVICE_POSTGRES => self.postgres.canary_id,
+            _ => self.elastic.canary_id,
+        }
+    }
+}
+
 /// Lock-free handle for zero-downtime `SIGHUP` hot-reload of decoy policy (`allowlist_cidrs`,
 /// `trusted_proxies`, `shadow_mode`, classifier TTLs) and `CanaryEngine`.
 #[derive(Clone)]
 pub struct DecoyReloadHandle {
     policy: Arc<ArcSwap<HaldirConfig>>,
     canary_engine: Arc<ArcSwap<CanaryEngine>>,
+    account: u64,
 }
 
 impl DecoyReloadHandle {
-    pub fn apply(&self, new_policy: HaldirConfig, new_canaries: CanaryEngine) {
+    pub fn apply(&self, new_policy: HaldirConfig, mut new_canaries: CanaryEngine) {
+        new_canaries.set_aws_account(self.account);
         self.policy.store(Arc::new(new_policy));
         self.canary_engine.store(Arc::new(new_canaries));
     }
@@ -75,6 +89,10 @@ pub(crate) struct DecoyState {
     pub(crate) canaries: DecoyCanarySet,
     pub(crate) store: Option<SqliteStore>,
     pub(crate) node_secret: [u8; 32],
+    pub(crate) company: Company,
+    /// When the server that is played here started, long before Haldir did.
+    up_since_secs: u64,
+    pub(crate) logins: Logins,
     mysql_conn_seq: AtomicU32,
     postgres_pid_seq: AtomicU32,
     seen_actors: Mutex<HashSet<IpAddr>>,
@@ -94,7 +112,12 @@ impl DecoyState {
         let raw_seed = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         let initial_conn_id = 100u32.saturating_add(raw_seed % 65_536);
         let initial_pg_pid = 1000u32.saturating_add(u32::from_le_bytes([b[4], b[5], b[6], b[7]]) % 30_000);
+        let company = Company::of(&node_secret);
+        let up_for = company.number("uptime of the services", 9 * 86_400, 120 * 86_400);
         Self {
+            up_since_secs: (now_unix_ms() / 1_000).saturating_sub(up_for),
+            company,
+            logins: Logins::default(),
             policy: Arc::new(ArcSwap::new(policy)),
             ban_table,
             canary_engine: Arc::new(ArcSwap::new(canary_engine)),
@@ -116,7 +139,24 @@ impl DecoyState {
         DecoyReloadHandle {
             policy: Arc::clone(&self.policy),
             canary_engine: Arc::clone(&self.canary_engine),
+            account: self.company.account,
         }
+    }
+
+    /// The keys that this visitor finds in every service, and with HTTP and SSH too.
+    pub(crate) fn keys_of(&self, visitor: IpAddr) -> ReaderKeys {
+        ReaderKeys::of(&self.canary_engine.load(), &self.node_secret, visitor)
+    }
+
+    /// The real programs answer as long as somebody asks. A limit that is the same everywhere would name Haldir.
+    pub(crate) fn commands_per_session(&self) -> usize {
+        self.company.number("commands per session", 90, 260) as usize
+    }
+
+    /// Seconds that a service has been running. Each one started at another time.
+    pub(crate) fn uptime_secs(&self, service: &str) -> u64 {
+        let later = self.company.number(service, 5, 8 * 86_400);
+        (now_unix_ms() / 1_000).saturating_sub(self.up_since_secs + later)
     }
 
     pub(crate) fn next_mysql_conn_id(&self) -> u32 {
@@ -136,8 +176,7 @@ impl DecoyState {
     }
 }
 
-/// Derives and registers deterministic AWS `AKIA` keypairs for `"decoy-redis"`, `"decoy-mysql"`,
-/// `"decoy-postgres"`, and `"decoy-elastic"` in `engine`, plus companion `ApiKey`/`BearerToken`.
+/// Registers the AWS keys that older versions gave to everybody, so that they are still recognised.
 pub fn register_decoy_canaries(engine: &mut CanaryEngine, node_secret: &[u8; 32]) -> DecoyCanarySet {
     let set = derive_decoy_canaries(engine, node_secret);
     for canary in [
@@ -151,16 +190,9 @@ pub fn register_decoy_canaries(engine: &mut CanaryEngine, node_secret: &[u8; 32]
 pub(crate) fn ensure_decoy_canaries(
     engine: &Arc<CanaryEngine>, store: Option<&SqliteStore>, node_secret: &[u8; 32],
 ) -> (Arc<CanaryEngine>, DecoyCanarySet) {
-    let ids = [
-        deterministic_canary_id(node_secret, REDIS_CANARY_DOMAIN),
-        deterministic_canary_id(node_secret, MYSQL_CANARY_DOMAIN),
-        deterministic_canary_id(node_secret, POSTGRES_CANARY_DOMAIN),
-        deterministic_canary_id(node_secret, ELASTIC_CANARY_DOMAIN),
-    ];
-    if ids.iter().all(|&id| engine.has_canary(id)) {
-        return (Arc::clone(engine), derive_decoy_canaries(engine, node_secret));
-    }
     let mut cloned = (**engine).clone();
+    // The keys of a visitor carry the number of the invented account and are known by it.
+    cloned.set_aws_account(Company::of(node_secret).account);
     let set = derive_decoy_canaries(&cloned, node_secret);
     for canary in [
         &set.redis.aws_canary, &set.mysql.aws_canary, &set.postgres.aws_canary, &set.elastic.aws_canary,
