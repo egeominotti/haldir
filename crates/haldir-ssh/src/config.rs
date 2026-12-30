@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -9,7 +8,6 @@ use haldir_core::{
 use haldir_enforce::BanTable;
 use haldir_llm::DeceptionLlm;
 use haldir_storage::SqliteStore;
-use russh::{Preferred, kex};
 use thiserror::Error;
 
 const DEFAULT_PROXY_V2_TIMEOUT_MS: u64 = 250;
@@ -23,8 +21,8 @@ const DEFAULT_ESTIMATED_LLM_TOKENS: u32 = 512;
 /// What all sessions together may hold on top of a fixed share of each.
 const DEFAULT_MAX_SHARED_BYTES: usize = 32 * 1024 * 1024;
 /// What a session can cost without it, over all layers: its shell and output, the largest packet
-/// `russh` takes, whose buffer it keeps, and the socket.
-const PER_SESSION: usize = 700 * 1024;
+/// `russh` takes, whose buffer it keeps and a second time unpacked, the state of zlib, and the socket.
+const PER_SESSION: usize = 1024 * 1024;
 
 pub(crate) const SSH_ENV_AWS_DOMAIN: &str = "ssh-env:aws";
 pub(crate) const SSH_README_SEMANTIC_DOMAIN: &str = "ssh-readme:semantic";
@@ -158,27 +156,6 @@ fn derive_ssh_env_canaries(
 
 pub(crate) fn ssh_env_aws_id(node_secret: &[u8; 32]) -> CanaryId {
     deterministic_canary_id(node_secret, SSH_ENV_AWS_DOMAIN)
-}
-
-/// Builds a `russh::Preferred` profile prioritizing hybrid post-quantum KEX algorithms
-/// (`mlkem768x25519-sha256`, `sntrup761x25519-sha512`) ahead of classical `curve25519-sha256`.
-pub fn build_ssh_preferred() -> Preferred {
-    let defaults = Preferred::default();
-    let mut kex_list = vec![
-        kex::MLKEM768X25519_SHA256,
-        kex::SNTRUP761X25519_SHA512_OPENSSH,
-        kex::SNTRUP761X25519_SHA512,
-        kex::CURVE25519,
-    ];
-    for algo in defaults.kex.iter() {
-        if !kex_list.contains(algo) {
-            kex_list.push(*algo);
-        }
-    }
-    Preferred {
-        kex: Cow::Owned(kex_list),
-        ..defaults
-    }
 }
 
 fn deterministic_canary_id(node_secret: &[u8; 32], domain: &str) -> CanaryId {

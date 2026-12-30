@@ -100,7 +100,7 @@ allowed_origin = "http://127.0.0.1:8080"
 [ssh]
 enabled = true
 listen_addr = "127.0.0.1:2222"
-banner = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13"
+banner = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.20"
 host_key_path = {host_key}
 proxy_protocol_v2 = false
 reject_first_n_auth_attempts = 1

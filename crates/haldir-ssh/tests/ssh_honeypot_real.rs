@@ -235,7 +235,7 @@ async fn test_real_ssh_auth_realism_and_vfs_persistence() {
         key_bytes_first
     );
 
-    // First session: ML-KEM hybrid KEX, first password rejected, second succeeds.
+    // First session: the hybrid KEX of OpenSSH 9.6, first password rejected, second succeeds.
     let (handler1, kex1) = TestClient::new();
     let client_cfg = client_config_with_kex(&[
         kex::MLKEM768X25519_SHA256,
@@ -247,7 +247,7 @@ async fn test_real_ssh_auth_realism_and_vfs_persistence() {
         .expect("connect session1");
     assert_eq!(
         kex1.lock().expect("kex lock").as_deref(),
-        Some("mlkem768x25519-sha256")
+        Some("sntrup761x25519-sha512@openssh.com")
     );
 
     let first_auth = session1

@@ -693,8 +693,8 @@ async fn test_real_ssh_sessions_fit_into_the_memory_of_the_service() {
         served
     };
     assert_eq!(served(None).await, 80);
-    assert_eq!(served(Some(512 << 20)).await, 70);
-    assert_eq!(served(Some(256 << 20)).await, 35);
+    assert_eq!(served(Some(512 << 20)).await, 48);
+    assert_eq!(served(Some(256 << 20)).await, 24);
 }
 
 #[tokio::test]

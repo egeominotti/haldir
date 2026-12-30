@@ -4,6 +4,7 @@
 //! canary-driven enforcement, optional `PROXY protocol v2` preamble decoding, and
 //! bulkhead-isolated RFC 4253 slow-banner tarpit.
 
+mod algorithms;
 mod auth_policy;
 mod canary_scan;
 mod closing;
@@ -23,9 +24,9 @@ mod shell_stage;
 pub mod tarpit;
 mod unnamed_client;
 
+pub use algorithms::build_ssh_preferred;
 pub use config::{
-    SshDeps, SshEnvCanaries, SshError, SshServerConfig, build_ssh_preferred,
-    register_ssh_env_canaries,
+    SshDeps, SshEnvCanaries, SshError, SshServerConfig, register_ssh_env_canaries,
 };
 pub use persist::SshReloadHandle;
 pub use server::HaldirSshServer;

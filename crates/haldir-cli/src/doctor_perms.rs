@@ -116,6 +116,8 @@ pub(crate) fn check_key_and_db_permissions(
         data_dir.join("haldir-peer.key"),
         data_dir.join("haldir-mldsa65.sk"),
         data_dir.join("ssh_host_ed25519_key"),
+        data_dir.join("ssh_host_ecdsa_key"),
+        data_dir.join("ssh_host_rsa_key"),
         db_path.clone(),
         PathBuf::from(format!("{}-wal", db_path.display())),
         PathBuf::from(format!("{}-shm", db_path.display())),
