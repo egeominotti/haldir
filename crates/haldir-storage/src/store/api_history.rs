@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+
 use haldir_core::AuditRecord;
 use ipnet::IpNet;
 
@@ -23,6 +25,16 @@ pub struct SavedEvents {
     pub last_id: Option<i64>,
 }
 
+/// Whose events [`SqliteStore::load_events_of_async`] reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryOf {
+    /// The address and all its sessions.
+    Address(IpAddr),
+    /// The events that led to the ban of the network.
+    Network(IpNet),
+    Pod { cluster: String, namespace: String, pod: String },
+}
+
 /// What `haldir top` tells of the attackers.
 impl SqliteStore {
     /// The newest `limit` events since `since_ms`. With `after`, only those saved after that row.
@@ -35,10 +47,9 @@ impl SqliteStore {
         self.call_async(|reply| StoreMsg::LoadEvents { after, since_ms, limit, reply }).await
     }
 
-    /// The newest `limit` events of an address and its sessions. Of a network, those that led to its
-    /// ban.
-    pub async fn load_events_of_async(&self, target: IpNet, limit: usize) -> Result<SavedEvents, StorageError> {
-        self.call_async(|reply| StoreMsg::LoadEventsOf { target, limit, reply }).await
+    /// The newest `limit` events of one attacker, however old.
+    pub async fn load_events_of_async(&self, whose: HistoryOf, limit: usize) -> Result<SavedEvents, StorageError> {
+        self.call_async(|reply| StoreMsg::LoadEventsOf { whose, limit, reply }).await
     }
 
     /// How many addresses and networks had their last saved ban end after `from_ms`, up to `to_ms`.

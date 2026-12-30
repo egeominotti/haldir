@@ -167,8 +167,8 @@ pub(super) fn writer_loop(
             StoreMsg::LoadEvents { after, since_ms, limit, reply } => {
                 reply.send(op_load_events(&conn, after, since_ms, limit))
             }
-            StoreMsg::LoadEventsOf { target, limit, reply } => {
-                reply.send(op_load_events_of(&conn, target, limit))
+            StoreMsg::LoadEventsOf { whose, limit, reply } => {
+                reply.send(op_load_events_of(&conn, whose, limit))
             }
             StoreMsg::CountEndedBans { from_ms, to_ms, reply } => {
                 reply.send(op_count_ended_bans(&conn, from_ms, to_ms))

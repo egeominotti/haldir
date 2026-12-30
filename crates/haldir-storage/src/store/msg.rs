@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 
 use super::ops_prune::PruneStep;
 use super::{
-    DeadLetterRow, DriverRelease, OutboxRow, PruneStats, ReleaseResult, SavedEvents, SavedRequest,
+    DeadLetterRow, DriverRelease, HistoryOf, OutboxRow, PruneStats, ReleaseResult, SavedEvents, SavedRequest,
     SessionRecord, StorageError, StoreCounts,
 };
 
@@ -210,7 +210,7 @@ pub(super) enum StoreMsg {
         reply: Reply<SavedEvents>,
     },
     LoadEventsOf {
-        target: IpNet,
+        whose: HistoryOf,
         limit: usize,
         reply: Reply<SavedEvents>,
     },

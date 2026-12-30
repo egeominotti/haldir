@@ -1,10 +1,9 @@
 use haldir_core::{ActorKey, AuditRecord, canonical_ip};
-use ipnet::IpNet;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Params, Row, params};
 use serde::Deserialize;
 
-use super::api_history::{SavedEvent, SavedEvents};
+use super::api_history::{HistoryOf, SavedEvent, SavedEvents};
 use super::codec::serialize_actor_key;
 use super::{SavedRequest, StorageError};
 
@@ -37,35 +36,48 @@ pub(super) fn op_load_events(
 
 pub(super) fn op_load_events_of(
     conn: &Connection,
-    target: IpNet,
+    whose: HistoryOf,
     limit: usize,
 ) -> Result<SavedEvents, StorageError> {
-    if target.prefix_len() < target.max_prefix_len() {
-        return collect(
-            conn,
-            "SELECT DISTINCT e.id, e.record_json
-             FROM enforcement_outbox AS bans
-             JOIN canary_trips AS trips ON trips.id = bans.trip_id
-             JOIN audit_events AS e ON e.actor_key = trips.actor_key AND e.timestamp_ms = trips.timestamp_ms
-             WHERE json_valid(bans.action_json) AND json_extract(bans.action_json, '$.cidr') = ?1
-             ORDER BY e.timestamp_ms DESC, e.id DESC",
-            [target.trunc().to_string()],
-            limit,
-        );
-    }
-    let ip = canonical_ip(target.addr());
-    let own = serialize_actor_key(&ActorKey::Ip(ip))?;
-    let session = serialize_actor_key(&ActorKey::Session { ip, fingerprint: [0; 16] })?;
-    // Up to the fingerprint, every session of the address has the same key.
-    let sessions = session.split_once("\"fingerprint\"").map_or(session.as_str(), |(before, _)| before);
+    let (own, several) = match whose {
+        HistoryOf::Network(net) => {
+            return collect(
+                conn,
+                "SELECT DISTINCT e.id, e.record_json
+                 FROM enforcement_outbox AS bans
+                 JOIN canary_trips AS trips ON trips.id = bans.trip_id
+                 JOIN audit_events AS e ON e.actor_key = trips.actor_key AND e.timestamp_ms = trips.timestamp_ms
+                 WHERE json_valid(bans.action_json) AND json_extract(bans.action_json, '$.cidr') = ?1
+                 ORDER BY e.timestamp_ms DESC, e.id DESC",
+                [net.trunc().to_string()],
+                limit,
+            );
+        }
+        HistoryOf::Address(ip) => {
+            let ip = canonical_ip(ip);
+            let session = serialize_actor_key(&ActorKey::Session { ip, fingerprint: [0; 16] })?;
+            (serialize_actor_key(&ActorKey::Ip(ip))?, up_to(&session, "\"fingerprint\""))
+        }
+        HistoryOf::Pod { cluster, namespace, pod } => {
+            let key = serialize_actor_key(&ActorKey::Workload { cluster, namespace, pod, pod_ip: None })?;
+            let several = up_to(&key, "\"pod_ip\"");
+            (key, several)
+        }
+    };
     collect(
         conn,
         "SELECT id, record_json FROM audit_events
          WHERE actor_key = ?1 OR (actor_key >= ?2 AND actor_key < ?2 || char(1114111))
          ORDER BY timestamp_ms DESC, id DESC",
-        params![own, sessions],
+        params![own, several],
         limit,
     )
+}
+
+/// The start that all keys of one attacker share: a session differs in its fingerprint, and a pod in
+/// its address, which changes with every restart.
+fn up_to(key: &str, field: &str) -> String {
+    key.split_once(field).map_or(key, |(before, _)| before).to_owned()
 }
 
 fn collect(

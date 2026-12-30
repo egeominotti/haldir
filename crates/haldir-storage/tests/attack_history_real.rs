@@ -7,7 +7,7 @@ use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord, ContainmentState, EnforcementAction,
     EnforcementCommand,
 };
-use haldir_storage::{SavedRequest, SqliteStore, TripToSave};
+use haldir_storage::{HistoryOf, SavedRequest, SqliteStore, TripToSave};
 use rusqlite::Connection;
 use tempfile::TempDir;
 
@@ -138,10 +138,27 @@ async fn the_history_of_an_address_has_its_sessions_and_nobody_else() {
     let paths = |events: &[haldir_storage::SavedEvent]| -> Vec<String> {
         events.iter().filter_map(|ev| ev.request.as_ref().map(|r| r.path.clone())).collect()
     };
-    let all = db.store.load_events_of_async(ip("203.0.113.7").into(), 100).await.expect("read");
+    let all = db.store.load_events_of_async(HistoryOf::Address(ip("203.0.113.7")), 100).await.expect("read");
     assert_eq!(paths(&all.events), ["/old", "/session"], "older than a day too, oldest first");
-    let one = db.store.load_events_of_async(ip("203.0.113.7").into(), 1).await.expect("read");
+    let one = db.store.load_events_of_async(HistoryOf::Address(ip("203.0.113.7")), 1).await.expect("read");
     assert_eq!((paths(&one.events), one.more), (vec!["/session".to_owned()], true));
+}
+
+#[tokio::test]
+async fn the_history_of_a_pod_goes_on_after_a_restart() {
+    let db = Db::open();
+    let pod = |name: &str, pod_ip: Option<&str>| ActorKey::Workload {
+        cluster: "c1".to_owned(),
+        namespace: "shop".to_owned(),
+        pod: name.to_owned(),
+        pod_ip: pod_ip.map(ip),
+    };
+    let audit = || EnforcementAction::AuditOnly { reason: "seen".to_owned() };
+    db.save(trip(NOW - 3, pod("web", None), audit(), None)).await;
+    db.save(trip(NOW - 2, pod("web", Some("10.0.0.9")), audit(), None)).await;
+    db.save(trip(NOW - 1, pod("web-2", None), audit(), None)).await;
+    let whose = HistoryOf::Pod { cluster: "c1".to_owned(), namespace: "shop".to_owned(), pod: "web".to_owned() };
+    assert_eq!(db.store.load_events_of_async(whose, 100).await.expect("read").events.len(), 2);
 }
 
 /// A network is banned because of one of its addresses, and the operator has to see which.
@@ -152,7 +169,7 @@ async fn the_history_of_a_banned_network_is_what_led_to_the_ban() {
     let from = ActorKey::Ip(ip("2001:db8:7::1234"));
     db.save(trip(NOW - 50, from, EnforcementAction::DropCidr { cidr, ttl_secs: 3_600 }, Some("/wp-login.php"))).await;
     db.save(seen(NOW - 40, "2001:db8:8::1", Some("/other-network"))).await;
-    let read = db.store.load_events_of_async(cidr, 100).await.expect("read");
+    let read = db.store.load_events_of_async(HistoryOf::Network(cidr), 100).await.expect("read");
     assert_eq!(read.events.len(), 1);
     assert_eq!(read.events[0].record.actor.ip(), Some(ip("2001:db8:7::1234")));
 }
