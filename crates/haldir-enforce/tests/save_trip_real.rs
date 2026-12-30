@@ -89,6 +89,7 @@ impl Rig {
                 last_ban_until_ms: at_ms + ttl_secs * 1_000,
                 epoch_until_ms: at_ms + ttl_secs * 1_000,
             }),
+            request: None,
         }
     }
 

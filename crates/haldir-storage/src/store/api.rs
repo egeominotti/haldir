@@ -57,7 +57,7 @@ impl SqliteStore {
         let cmds = cmds.to_vec();
         let audit = Box::new(audit.clone());
         self.call_sync(|reply| {
-            StoreMsg::RecordTripAtomic(QueuedTrip { trip, cmds, audit, offense: None, reply })
+            StoreMsg::RecordTripAtomic(QueuedTrip { trip, cmds, audit, offense: None, request: None, reply })
         })
     }
 

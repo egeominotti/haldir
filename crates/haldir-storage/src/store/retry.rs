@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use haldir_core::{AuditRecord, CanaryTripRecord, EnforcementCommand, OffenseRecord};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Semaphore, watch};
 use tokio::time::{Instant, timeout_at};
 
@@ -16,13 +17,25 @@ const MAX_PAUSE: Duration = Duration::from_secs(30);
 /// How long closing the store waits for the last attempts.
 const LAST_ATTEMPTS: Duration = Duration::from_secs(6);
 
-/// The arguments of [`SqliteStore::record_offense_trip_async`].
+/// A trip with everything that is saved with it, see [`SqliteStore::record_trip_async`].
 #[derive(Debug, Clone)]
 pub struct TripToSave {
     pub trip: CanaryTripRecord,
     pub cmds: Vec<EnforcementCommand>,
     pub audit: AuditRecord,
     pub offense: Option<OffenseRecord>,
+    /// The HTTP request behind the trip, if there is one.
+    pub request: Option<SavedRequest>,
+}
+
+/// Method and path of a request, without anything secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedRequest {
+    /// Not known if another system reported the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// As [`haldir_core::audit_safe_path`] returns it.
+    pub path: String,
 }
 
 /// The trips that wait, in the order in which they came. One of them tries for all, so the writer
@@ -61,7 +74,7 @@ impl RetryLine {
 }
 
 impl SqliteStore {
-    /// Saves a trip that [`Self::record_offense_trip_async`] could not save for a reason that
+    /// Saves a trip that [`Self::record_trip_async`] could not save for a reason that
     /// [passes](StorageError::is_passing), as soon as it can be saved. Gives up at `deadline`, when
     /// the store closes, or if too many wait. `is_lifted` tells of a command whether an unban has
     /// overtaken it, also one that could not be saved: such a command is left out.
@@ -93,7 +106,7 @@ impl SqliteStore {
                 // The unban has forgotten the offences as well.
                 trip.offense = None;
             }
-            match self.record_offense_trip_async(&trip.trip, &trip.cmds, &trip.audit, trip.offense).await {
+            match self.record_trip_async(&trip).await {
                 Err(err) if err.is_passing() => {
                     let pause = FIRST_PAUSE.saturating_mul(1 << turn.failures.min(5)).min(MAX_PAUSE);
                     turn.failures = turn.failures.saturating_add(1);

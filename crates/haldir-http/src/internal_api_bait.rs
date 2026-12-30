@@ -224,7 +224,8 @@ fn persist_internal_api_audit(
         canary_id: Some(canary_id), canary_kind: Some(CanaryKind::ApiKey),
         action: Some(action), decision: "internal_api_decoy".to_owned(), shadow_mode, reason,
     };
-    persist_trip(state, TripToSave { trip, cmds: Vec::new(), audit, offense: None });
+    let request = Some(AuditRequest::reported(path).to_save());
+    persist_trip(state, TripToSave { trip, cmds: Vec::new(), audit, offense: None, request });
 }
 
 fn render_admin_users_json(node_secret: &[u8; 32], engine: &CanaryEngine) -> (CanaryId, String) {

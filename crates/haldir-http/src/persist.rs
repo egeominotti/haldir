@@ -88,7 +88,7 @@ pub(crate) fn evaluate_and_apply(
             action,
             shadow_mode: policy.shadow_mode,
         };
-        persist_trip(state, TripToSave { trip, cmds, audit, offense });
+        persist_trip(state, TripToSave { trip, cmds, audit, offense, request: Some(request.to_save()) });
     }
 
     effects
@@ -129,8 +129,8 @@ pub(crate) async fn record_direct_enforcement_durable(
     kind: CanaryKind,
     token_hash: [u8; 32],
     source: &str,
-    cmds: Vec<EnforcementCommand>,
-    audit: AuditRecord,
+    mut cmds: Vec<EnforcementCommand>,
+    mut audit: AuditRecord,
     request: Option<AuditRequest<'_>>,
     offense: Option<OffenseRecord>,
 ) -> Result<(), StorageError> {
@@ -148,7 +148,10 @@ pub(crate) async fn record_direct_enforcement_durable(
             &audit,
             shadow_mode,
         );
-        store.record_offense_trip_async(&trip, &cmds, &audit, offense).await?;
+        let request = request.map(|request| request.to_save());
+        let saved = TripToSave { trip, cmds, audit, offense, request };
+        store.record_trip_async(&saved).await?;
+        (cmds, audit) = (saved.cmds, saved.audit);
     }
     state.ban_table.apply_batch(&cmds, now_ms);
     emit_request_audit_log(&audit, request);

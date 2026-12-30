@@ -211,7 +211,7 @@ pub(crate) async fn process_and_store(
         };
         let saved = store.record_trip_and_enqueue_atomic_async(&trip, &cmds, &audit_record).await;
         if unless_passing(saved, "kernel trip not saved yet; its ban is in force, trying again")?.is_none() {
-            let trip = TripToSave { trip: trip.clone(), cmds, audit: audit_record.clone(), offense: None };
+            let trip = TripToSave { trip: trip.clone(), cmds, audit: audit_record.clone(), offense: None, request: None };
             save_trip_later(ban_table, store, trip);
         }
         stored = Some(StoredTrip { trip, audit: audit_record });

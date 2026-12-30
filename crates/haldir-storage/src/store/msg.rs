@@ -9,8 +9,8 @@ use tokio::sync::oneshot;
 
 use super::ops_prune::PruneStep;
 use super::{
-    DeadLetterRow, DriverRelease, OutboxRow, PruneStats, ReleaseResult, SessionRecord, StorageError,
-    StoreCounts,
+    DeadLetterRow, DriverRelease, OutboxRow, PruneStats, ReleaseResult, SavedRequest, SessionRecord,
+    StorageError, StoreCounts,
 };
 
 pub(super) enum Reply<T> {
@@ -37,6 +37,7 @@ pub(super) struct QueuedTrip {
     pub(super) cmds: Vec<EnforcementCommand>,
     pub(super) audit: Box<AuditRecord>,
     pub(super) offense: Option<OffenseRecord>,
+    pub(super) request: Option<SavedRequest>,
     pub(super) reply: Reply<()>,
 }
 

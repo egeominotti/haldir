@@ -39,7 +39,7 @@ pub fn save_trip(
     let (bans, store) = (Arc::clone(bans), store.clone());
     tokio::spawn(async move {
         let _permit = permit;
-        let saved = store.record_offense_trip_async(&trip.trip, &trip.cmds, &trip.audit, trip.offense).await;
+        let saved = store.record_trip_async(&trip).await;
         let _ = tried.send(());
         let source = trip.trip.source.clone();
         let saved = match saved {

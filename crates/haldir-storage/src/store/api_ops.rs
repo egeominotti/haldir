@@ -7,7 +7,7 @@ use haldir_core::{
 use ipnet::IpNet;
 
 use super::codec::unix_now_ms_i64;
-use super::{DeadLetterRow, QueuedTrip, SqliteStore, StorageError, StoreMsg};
+use super::{DeadLetterRow, QueuedTrip, SqliteStore, StorageError, StoreMsg, TripToSave};
 
 impl SqliteStore {
     /// Like [`Self::record_trip_and_enqueue_atomic`], saving in the same transaction the offence
@@ -19,11 +19,21 @@ impl SqliteStore {
         audit: &AuditRecord,
         offense: Option<OffenseRecord>,
     ) -> Result<(), StorageError> {
-        let trip = Box::new(trip.clone());
-        let cmds = cmds.to_vec();
-        let audit = Box::new(audit.clone());
+        let (trip, cmds, audit) = (trip.clone(), cmds.to_vec(), audit.clone());
+        self.queue_trip(TripToSave { trip, cmds, audit, offense, request: None }).await
+    }
+
+    /// [`Self::record_offense_trip_async`] with the request behind the trip, which goes into the JSON
+    /// of the event. Versions that do not know it ignore it there.
+    pub async fn record_trip_async(&self, saved: &TripToSave) -> Result<(), StorageError> {
+        self.queue_trip(saved.clone()).await
+    }
+
+    async fn queue_trip(&self, saved: TripToSave) -> Result<(), StorageError> {
+        let TripToSave { trip, cmds, audit, offense, request } = saved;
+        let (trip, audit) = (Box::new(trip), Box::new(audit));
         self.call_async(|reply| {
-            StoreMsg::RecordTripAtomic(QueuedTrip { trip, cmds, audit, offense, reply })
+            StoreMsg::RecordTripAtomic(QueuedTrip { trip, cmds, audit, offense, request, reply })
         })
         .await
     }

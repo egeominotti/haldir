@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use haldir_core::{
     ActorKey, AuditRecord, CanaryKind, EnforcementAction, audit_safe_path, canonical_ip,
 };
+use haldir_storage::SavedRequest;
 
 use crate::state::RequestContext;
 
@@ -21,8 +22,13 @@ impl<'a> AuditRequest<'a> {
         Self { method: Some(method), raw_path }
     }
 
-    /// Request reported by another system, which does not tell the method.
+    /// Request of which the method is not known, such as one that another system reported.
     pub(crate) const fn reported(uri: &'a str) -> Self { Self { method: None, raw_path: uri } }
+
+    /// What is saved with the event: the method and the path as the log shows them.
+    pub(crate) fn to_save(self) -> SavedRequest {
+        SavedRequest { method: self.method.map(str::to_owned), path: audit_safe_path(self.raw_path) }
+    }
 }
 
 /// Maps an untrusted method to a fixed name, so that it can be kept and logged without a copy.

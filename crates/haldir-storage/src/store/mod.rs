@@ -36,7 +36,7 @@ mod retry;
 mod types;
 mod writer;
 pub use ops_counters::MAX_PERSISTED_RUNTIME_COUNTERS;
-pub use retry::TripToSave;
+pub use retry::{SavedRequest, TripToSave};
 pub use types::{
     DeadLetterRow, DriverRelease, ENTRY_DRIVERS, OutboxRow, OutboxStatus, PruneStats, ReleaseResult,
     SessionRecord, StorageError, StoreCounts,

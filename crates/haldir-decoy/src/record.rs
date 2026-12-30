@@ -80,7 +80,7 @@ pub(crate) async fn record_decoy_event(
         canary_kind: Some(canary_kind), action: Some(action),
         decision: "decoy_service".to_owned(), shadow_mode, reason,
     };
-    let trip = TripToSave { trip, cmds, audit, offense: None };
+    let trip = TripToSave { trip, cmds, audit, offense: None, request: None };
     let _ = save_trip(&state.ban_table, store, trip, None).await;
 }
 

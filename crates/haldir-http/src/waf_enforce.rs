@@ -8,6 +8,7 @@ use haldir_core::{
 };
 use haldir_storage::TripToSave;
 
+use crate::audit_log::AuditRequest;
 use crate::http_guards::drop_close_response;
 use crate::login_attempts::LOGIN_FINGERPRINT;
 use crate::persist::{
@@ -100,7 +101,7 @@ pub(crate) fn apply_waf_finding(
             shadow_mode: policy.shadow_mode,
             reason,
         };
-        persist_trip(state, TripToSave { trip, cmds, audit, offense: offense.record });
+        persist_trip(state, TripToSave { trip, cmds, audit, offense: offense.record, request: Some(AuditRequest::new(ctx, path).to_save()) });
     }
     effective_mode
 }

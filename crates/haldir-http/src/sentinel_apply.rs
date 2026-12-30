@@ -115,7 +115,7 @@ pub(crate) fn apply_sentinel_verdict(state: &HttpState, verdict: &SentinelVerdic
                 action,
                 shadow_mode: true,
             };
-            persist_trip(state, TripToSave { trip, cmds: Vec::new(), audit, offense: None });
+            persist_trip(state, TripToSave { trip, cmds: Vec::new(), audit, offense: None, request: None });
         }
         SentinelVerdictDecision::EnforceTarpit {
             action,
@@ -188,7 +188,7 @@ pub(crate) fn apply_sentinel_verdict(state: &HttpState, verdict: &SentinelVerdic
                 action,
                 shadow_mode: snap.policy.shadow_mode,
             };
-            persist_trip(state, TripToSave { trip, cmds, audit, offense: None });
+            persist_trip(state, TripToSave { trip, cmds, audit, offense: None, request: None });
         }
     }
 }

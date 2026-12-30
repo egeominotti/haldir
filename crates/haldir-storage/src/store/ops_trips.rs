@@ -1,6 +1,8 @@
+use haldir_core::AuditRecord;
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use serde::Serialize;
 
-use super::StorageError;
+use super::{SavedRequest, StorageError};
 use super::codec::{
     actor_class_str, canary_kind_str, canonical_actor_key, containment_str, serialize_actor_key,
     u64_to_i64,
@@ -49,7 +51,7 @@ fn abort(batch: impl IntoIterator<Item = QueuedTrip>, err: &rusqlite::Error) {
 /// Writes one trip, its enforcement commands, its audit event and the offence history of the
 /// address, or nothing at all.
 fn record_one(batch: &mut Transaction<'_>, item: &QueuedTrip) -> Result<(), StorageError> {
-    let QueuedTrip { trip, cmds, audit, offense, .. } = item;
+    let QueuedTrip { trip, cmds, audit, offense, request, .. } = item;
     // Prepare and validate all fields before the first write.
     let trip_ts = u64_to_i64("canary_trips.timestamp_ms", trip.timestamp_ms)?;
     let trip_actor = serialize_actor_key(&canonical_actor_key(&trip.actor))?;
@@ -78,7 +80,7 @@ fn record_one(batch: &mut Transaction<'_>, item: &QueuedTrip) -> Result<(), Stor
         .as_ref()
         .map(serde_json::to_string)
         .transpose()?;
-    let audit_record_json = serde_json::to_string(audit)?;
+    let audit_record_json = event_json(audit, request.as_ref())?;
 
     let tx = batch.savepoint()?;
     {
@@ -136,4 +138,20 @@ fn record_one(batch: &mut Transaction<'_>, item: &QueuedTrip) -> Result<(), Stor
 
     tx.commit()?;
     Ok(())
+}
+
+/// The event as `audit_events.record_json` holds it. The request stands next to the fields of the
+/// event, so that a version without it still reads the row.
+fn event_json(audit: &AuditRecord, request: Option<&SavedRequest>) -> Result<String, StorageError> {
+    #[derive(Serialize)]
+    struct Event<'a> {
+        #[serde(flatten)]
+        audit: &'a AuditRecord,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request: Option<&'a SavedRequest>,
+    }
+    Ok(match request {
+        Some(_) => serde_json::to_string(&Event { audit, request })?,
+        None => serde_json::to_string(audit)?,
+    })
 }

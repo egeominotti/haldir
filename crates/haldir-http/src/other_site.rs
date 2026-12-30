@@ -46,5 +46,5 @@ pub(crate) fn record_only(state: &HttpState, ctx: &RequestContext, canary: Canar
         timestamp_ms, actor: ctx.actor_key.clone(), canary_id: canary.canary_id, kind: canary.kind, token_hash: canary.token_hash,
         source: canary.source, action, shadow_mode,
     };
-    persist_trip(state, TripToSave { trip, cmds: Vec::new(), audit, offense: None });
+    persist_trip(state, TripToSave { trip, cmds: Vec::new(), audit, offense: None, request: Some(request.to_save()) });
 }

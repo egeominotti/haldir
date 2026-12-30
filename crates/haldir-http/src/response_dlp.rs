@@ -14,6 +14,7 @@ use haldir_core::{
 };
 use haldir_storage::TripToSave;
 
+use crate::audit_log::AuditRequest;
 use crate::discovery_bait::{is_json_content_type, media_type};
 use crate::persist::{deterministic_canary_id, now_unix_ms, persist_trip, sha256_bytes};
 use crate::state::{HttpState, RequestContext};
@@ -232,7 +233,7 @@ fn enforce_dlp_finding(
             shadow_mode: policy.shadow_mode,
             reason,
         };
-        persist_trip(state, TripToSave { trip, cmds: vec![cmd], audit, offense: offense.record });
+        persist_trip(state, TripToSave { trip, cmds: vec![cmd], audit, offense: offense.record, request: Some(AuditRequest::new(ctx, path).to_save()) });
     }
 
     match effective_mode {

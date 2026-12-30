@@ -245,7 +245,7 @@ pub(crate) async fn evaluate_and_apply(
             kind: canary.kind, token_hash: canary.token_hash, source: canary.source,
             action, shadow_mode: policy.shadow_mode,
         };
-        let _ = save_trip(&state.ban_table, store, TripToSave { trip, cmds, audit, offense }, None).await;
+        let _ = save_trip(&state.ban_table, store, TripToSave { trip, cmds, audit, offense, request: None }, None).await;
     }
     if let Some(store) = state.store.as_ref()
         && let Err(err) = store.upsert_actor_async(&next).await
