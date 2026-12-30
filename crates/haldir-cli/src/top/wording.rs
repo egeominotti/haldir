@@ -92,6 +92,9 @@ pub fn describe(event: &AuditRecord, path: Option<&str>) -> Said {
             format!("used a fake {} that stands only in the encrypted copy of the invented database, so somebody has opened it", event.canary_kind.map_or("token", key_name)),
             Proof::Trap,
         ),
+        "decoy_read" if first == "in_tarpit" => {
+            said(path.unwrap_or("decoy"), format!("read a decoy with fake keys{on} while it was in the tarpit"), Proof::Pattern)
+        }
         "decoy_read" => said(
             path.unwrap_or("decoy"),
             format!("read a decoy with fake keys{on}. Nothing was blocked for that"),
