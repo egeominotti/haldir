@@ -21,7 +21,6 @@ use crate::error::CliError;
 pub use render::{render_json, render_markdown};
 use render::{actor_class_label, canary_kind_label, containment_label, encode_hex, format_active_action, format_actor, format_canary_ref, format_utc_iso8601};
 
-const CONSERVATIVE_TARPIT_SECS_PER_HOP: u64 = 3;
 const MS_PER_HOUR: u64 = 3_600_000;
 
 /// Options controlling forensic timeline aggregation and report rendering.
@@ -67,7 +66,6 @@ pub struct ReportSummary {
     pub outbox_delivered: u64,
     pub outbox_dead_letter: u64,
     pub defender_llm_calls: u64,
-    pub estimated_attacker_time_wasted_secs: u64,
     pub shadow_events: usize,
     pub coordinated_campaigns: usize,
     /// Saved events missing here because this version cannot read them.
@@ -231,8 +229,7 @@ pub fn build_forensic_report_with_extra_audits(
         exploit_trap_events, active_enforcements, canaries_active: counts.canaries_active,
         canaries_revoked: counts.canaries_total.saturating_sub(counts.canaries_active), outbox_pending: counts.outbox_pending,
         outbox_delivered: counts.outbox_delivered, outbox_dead_letter: counts.outbox_dead_letter, defender_llm_calls: counts.llm_calls,
-        estimated_attacker_time_wasted_secs: (tarpit_requests_absorbed as u64).saturating_mul(CONSERVATIVE_TARPIT_SECS_PER_HOP), shadow_events,
-        coordinated_campaigns: coordinated_campaigns.len(), unreadable_events, complete_since_ms: saved.complete_since_ms,
+        shadow_events, coordinated_campaigns: coordinated_campaigns.len(), unreadable_events, complete_since_ms: saved.complete_since_ms,
     };
     Ok(ForensicReport { generated_at_ms: now_ms, sqlite_path: sqlite_label.to_owned(), window_hours: opts.since_hours, actor_filter, summary, coordinated_campaigns, timelines })
 }

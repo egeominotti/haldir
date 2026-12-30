@@ -296,7 +296,6 @@ fn test_forensic_report_aggregation_roi_ordering_and_rendering() {
     assert_eq!(report.summary.human_attackers_contained, 1);
     // 1 semantic canary serve_tarpit + 5 maze hops + 1 WAF tarpit = 7 tarpit requests absorbed.
     assert_eq!(report.summary.tarpit_requests_absorbed, 7);
-    assert_eq!(report.summary.estimated_attacker_time_wasted_secs, 21);
     assert_eq!(report.summary.credentials_revoked, 1);
     assert_eq!(report.summary.waf_bridge_events, 1);
     assert_eq!(report.summary.defender_llm_calls, 0);
@@ -356,6 +355,10 @@ fn test_forensic_report_aggregation_roi_ordering_and_rendering() {
     assert_eq!(parsed["summary"]["credentials_revoked"], 1);
     assert_eq!(parsed["summary"]["waf_bridge_events"], 1);
     assert!(!json.contains(RAW_AWS_SECRET), "raw AWS secret leaked into JSON!");
+    // Nobody measures how long an attacker was kept busy, so no output may give a figure for it.
+    for text in [&md, &json] {
+        assert!(!text.to_lowercase().replace('_', " ").contains("time wasted"), "a guess in the report:\n{text}");
+    }
     assert!(!json.contains(RAW_AWS_TOKEN), "raw AWS token leaked into JSON!");
 
     let _ = store.close();
@@ -631,7 +634,6 @@ fn test_forensic_report_deny_blocked_with_tarpit_action_counts_zero_tarpit_steps
     assert_eq!(report.timelines.len(), 1);
     assert_eq!(report.timelines[0].tarpit_steps, 0);
     assert_eq!(report.summary.tarpit_requests_absorbed, 0);
-    assert_eq!(report.summary.estimated_attacker_time_wasted_secs, 0);
 
     let _ = store.close();
 }

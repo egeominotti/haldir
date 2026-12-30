@@ -44,11 +44,6 @@ pub fn render_json(report: &ForensicReport) -> Result<String, CliError> {
 
 fn write_summary_section(out: &mut String, report: &ForensicReport) {
     let s = &report.summary;
-    let wasted = format!(
-        "{} ({}s conservative)",
-        format_duration(s.estimated_attacker_time_wasted_secs),
-        s.estimated_attacker_time_wasted_secs
-    );
     let llm_cost = if s.defender_llm_calls == 0 {
         "0 calls (Tier-0)".to_owned()
     } else {
@@ -59,7 +54,6 @@ fn write_summary_section(out: &mut String, report: &ForensicReport) {
     let _ = writeln!(out, "| Unique Actors Contained / Observed | {} ({} AI agents, {} scanners, {} human attackers) |", s.unique_actors, s.ai_agents_trapped, s.scanners_contained, s.human_attackers_contained);
     let _ = writeln!(out, "| AI Agents Trapped | {} |", s.ai_agents_trapped);
     let _ = writeln!(out, "| Tarpit Requests Absorbed | {} |", s.tarpit_requests_absorbed);
-    let _ = writeln!(out, "| Estimated Attacker Time Wasted | {wasted} |");
     let _ = writeln!(out, "| Defender LLM Cost | {llm_cost} |");
     let _ = writeln!(out, "| Stolen Credentials Revoked | {} |", s.credentials_revoked);
     let _ = writeln!(out, "| WAF Bridge / Exploit Traps | {} WAF / {} exploit |", s.waf_bridge_events, s.exploit_trap_events);
