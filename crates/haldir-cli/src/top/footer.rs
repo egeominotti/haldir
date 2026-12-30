@@ -74,7 +74,6 @@ fn shortcuts(state: &TuiState) -> Vec<Shortcut> {
             key("/", "search", Do::Search, 6),
             key("b", "bans", Do::Bans, 7),
             key("t", "totals", Do::Totals, 5),
-            key("u", "lift a ban", Do::Lift, 4),
         ],
         View::Bans => vec![
             key("Enter", "why", Do::Open, 9),
@@ -82,15 +81,20 @@ fn shortcuts(state: &TuiState) -> Vec<Shortcut> {
             key("/", "search", Do::Search, 6),
             key("Esc", "back", Do::Back, 8),
         ],
-        View::Story => vec![key("u", "lift the ban", Do::Lift, 9), key("Esc", "back", Do::Back, 8)],
+        View::Story if state.open_subject().is_some_and(|subject| state.liftable(&subject).is_ok()) => {
+            vec![key("u", "lift the ban", Do::Lift, 9), key("Esc", "back", Do::Back, 8)]
+        }
         View::Totals => vec![key("Esc", "back", Do::Back, 8), key("e", "export", Do::Export, 4)],
-        View::Help => vec![key("Esc", "back", Do::Back, 8)],
+        View::Story | View::Help => vec![key("Esc", "back", Do::Back, 8)],
     };
+    if state.view() == View::Home && !state.is_demo {
+        items.push(key("u", "lift a ban", Do::Lift, 4));
+    }
     if state.counts.is_some_and(|counts| counts.outbox_dead_letter > 0) {
         items.push(key("x", "send again", Do::Resend, 8));
     }
     if state.is_demo && state.demo_done {
-        items.push(key("r", "play again", Do::Refresh, 3));
+        items.push(key("r", "play again", Do::Refresh, 8));
     }
     if state.view() == View::Home || state.paused {
         items.push(key("Space", if state.paused { "go on" } else { "pause" }, Do::Pause, if state.paused { 8 } else { 1 }));

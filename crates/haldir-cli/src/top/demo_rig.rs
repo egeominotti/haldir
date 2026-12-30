@@ -70,6 +70,7 @@ impl DemoRig {
         cfg.http.admin_listen_addr = "127.0.0.1:0".to_owned();
         cfg.http.upstream_url = Some(format!("http://{upstream_addr}"));
         cfg.http.inject_web_canaries = true;
+        cfg.http.exploit_traps = true;
         cfg.http.allowed_origin = "http://127.0.0.1".to_owned();
         cfg.ssh.enabled = false;
         cfg.llm.enabled = false;

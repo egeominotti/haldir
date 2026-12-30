@@ -158,7 +158,7 @@ fn a_few_unchecked_requests_are_no_news_and_many_are() {
 // --- Who touched a trap ---------------------------------------------------------------------
 
 #[tokio::test]
-async fn the_first_screen_has_one_row_for_each_attacker_with_what_when_and_state() {
+async fn the_first_screen_has_one_row_for_each_attacker_with_what_and_state() {
     let mut site = site().await;
     let frame = shown(&mut site.state);
     let line = |needle: &str| frame.lines().find(|line| line.contains(needle)).unwrap_or_default().to_owned();
@@ -245,6 +245,7 @@ async fn an_old_event_says_that_its_path_was_not_recorded() {
     open_story(&mut site.state, &site.store, KeyCode::Enter).await;
     let frame = shown(&mut site.state);
     assert!(frame.contains("198.51.100.4 · not banned") && frame.contains("path not recorded"), "{frame}");
+    assert!(!frame.contains("lift the ban"), "there is none:\n{frame}");
 }
 
 // --- Lifting a ban --------------------------------------------------------------------------
@@ -439,5 +440,9 @@ fn the_demo_lifts_no_ban_and_plays_again_only_when_it_is_over() {
     assert!(shown(&mut state).contains("In the demo no ban can be lifted"));
     assert_eq!(press(&mut state, KeyCode::Char('r')), KeyOutcome::Continue);
     state.demo_done = true;
+    press(&mut state, KeyCode::Esc);
+    state.toast = None;
+    let footer = row(&draw(&mut state, 80, 24), 23);
+    assert!(footer.contains("r play again") && !footer.contains("lift a ban"), "{footer}");
     assert_eq!(press(&mut state, KeyCode::Char('r')), KeyOutcome::ReplayDemo);
 }

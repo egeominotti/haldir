@@ -82,7 +82,7 @@ fn requests(state: &TuiState, width: usize) -> Vec<Line<'static>> {
     lines.extend(row("refused", &m.check_block.to_string(), width));
     let trend = &state.trend;
     let now = if state.online { format!("{:.1}", trend.per_second) } else { "?".to_owned() };
-    lines.extend(row(&format!("each second now, {:.1} at most since you opened this", trend.peak), &now, width));
+    lines.extend(row(&format!("a second right now (the most since you opened this: {:.1})", trend.peak), &now, width));
     if trend.samples.len() > 1 {
         lines.push(Line::from(format!("{:14}{}", "", graph(trend, width.saturating_sub(16)))));
         if trend.samples.contains(&None) {
