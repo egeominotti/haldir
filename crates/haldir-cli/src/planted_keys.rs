@@ -50,7 +50,9 @@ pub fn hand_overs<'a>(uses: &[KeyUse], takers: impl Iterator<Item = &'a Taker> +
     let passed = uses.iter().filter_map(|one| {
         let taker = takers.clone().find(|taker| taker.key == one.key)?;
         let taken_by = canonical_ip(taker.actor.ip()?);
-        (taken_by != one.by).then(|| HandOver { what: key_name(one.kind), taken_by, taken_ms: taker.at_ms, used_by: one.by, used_ms: one.at_ms })
+        // Each reader has keys of their own, so it was them. The event that says so can be a later one, and nobody uses a key first.
+        let taken_ms = taker.at_ms.min(one.at_ms);
+        (taken_by != one.by).then(|| HandOver { what: key_name(one.kind), taken_by, taken_ms, used_by: one.by, used_ms: one.at_ms })
     });
     passed.collect()
 }

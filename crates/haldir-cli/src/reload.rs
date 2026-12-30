@@ -93,7 +93,9 @@ async fn try_commit_reload(
 
     let canaries = load_canaries(&runtime.store).await?;
     let canary_count = canaries.len();
-    let engine = CanaryEngine::new(secrets.keyring, canaries);
+    // SSH and the invented services get this engine as it is, so it has to know the keys that they give away.
+    let mut engine = CanaryEngine::new(secrets.keyring, canaries);
+    haldir_http::know_given_aws_keys(&mut engine, &secrets.node_secret);
     let allowlist_count = new_cfg.allowlist_cidrs.len();
     let shadow_mode = new_cfg.shadow_mode;
     let allowlist = new_cfg.allowlist_cidrs.clone();

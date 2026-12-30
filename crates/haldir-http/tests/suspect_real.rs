@@ -35,7 +35,7 @@ fn is_real(surface: &str, phrase: &str) -> bool {
         (".map", &["sourceRoot", "sourcesContent", "static/js/main.chunk.js"]),
         ("raph", &["NON_NULL", "OBJECT", "SCALAR", "__schema", "deprecationReason", "enumValues", "inputFields", "isDeprecated", "mutationType", "ofType", "possibleTypes", "queryType", "subscriptionType"]),
         ("OpenApi", &["operationId"]),
-        ("ordpress", &["wp-", "WordPress", "home blog", "Next Page", "December ", "EditURI", "comment_status", "date_gmt", "featured_media", "modified_gmt", "ping_status"]),
+        ("ordpress", &["wp-", "https://api.w.org/", "WordPress", "home blog", "Next Page", "December ", "EditURI", "comment_status", "date_gmt", "featured_media", "modified_gmt", "ping_status"]),
         ("wp/v2/users", &["targetHints", "wp-json"]),
     ];
     /// The same for the files that a scanner asks for: what Spring, Rails, Kubernetes, Debian, .NET and WordPress write by themselves.

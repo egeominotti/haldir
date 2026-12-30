@@ -18,7 +18,7 @@ use crate::conn::{AcceptOptions, accept_loop, bind_std_listener};
 use crate::http3::{BoundHttp3, attach_alt_svc, bind_http3, serve_http3};
 use crate::inline_proxy::build_inline_router;
 use crate::peer_sync::{build_peer_router, load_peer_verify_keys};
-use crate::reload::{HttpReloadHandle, register_policy_canaries};
+use crate::reload::{HttpReloadHandle, know_given_aws_keys};
 use crate::sentinel_client::{init_sentinel_channel, run_optional_bridge};
 use crate::standalone::build_standalone_router;
 use crate::sending::SendRoom;
@@ -139,7 +139,7 @@ impl HaldirHttpServer {
 
         let canary_engine = {
             let mut cloned = (*deps.canary_engine).clone();
-            register_policy_canaries(&cfg.policy, &mut cloned, &deps.node_secret);
+            know_given_aws_keys(&mut cloned, &deps.node_secret);
             Arc::new(cloned)
         };
 

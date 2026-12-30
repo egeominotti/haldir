@@ -173,11 +173,30 @@ async fn check_reports_the_wordpress_users_decoy() {
     for header in ["Cookie: wordpress_logged_in_1=editor", "authorization: Basic ZWRpdG9yOnB3"] {
         assert_eq!(check(&node.cfg, "GET", users, &[header.to_owned()]).decision, "allow", "{header}");
     }
+    // A theme that shows its authors has the browser ask for them. No visitor may get invented ones for that.
+    assert_eq!(check(&node.cfg, "GET", users, &["Sec-Fetch-Site: same-origin".to_owned()]).decision, "allow");
+    for other in ["cross-site", "none", "same-site"] { assert_eq!(check(&node.cfg, "GET", users, &[format!("Sec-Fetch-Site: {other}")]).decision, "tarpit", "{other}"); }
     let shadow = HaldirConfig { shadow_mode: true, ..node.cfg.clone() };
     assert_eq!(check(&shadow, "GET", users, &[]).decision, "allow");
     let mut off = node.cfg.clone();
     off.http.wp_users_decoy = false;
     assert_eq!(check(&off, "GET", users, &[]).decision, "allow");
+}
+
+/// What the daemon knows, `haldir check` knows as well.
+#[tokio::test]
+async fn check_knows_the_keys_that_a_decoy_gives_away() {
+    let mut node = Node::new(unused_addr().await);
+    (node.cfg.shadow_mode, node.cfg.http.exploit_traps, node.cfg.http.inject_web_canaries) = (false, true, true);
+    let secret = std::fs::read_to_string(node.dir.path().join("data/haldir-node.key")).expect("node key");
+    let secret: [u8; 32] = std::array::from_fn(|at| u8::from_str_radix(&secret.trim()[2 * at..2 * at + 2], 16).expect("hex"));
+    let mut engine = haldir_core::CanaryEngine::new(haldir_core::KeyRing::new(1, secret, Vec::new()), Vec::new());
+    engine.set_aws_account(haldir_core::Company::of(&secret).account);
+    let keys = haldir_core::ReaderKeys::of(&engine, &secret, ip("203.0.113.9"));
+    for header in [format!("Authorization: AWS4-HMAC-SHA256 Credential={}/20261230/us-east-1/s3/aws4_request", keys.aws_key_id), format!("X-Api-Key: {}", keys.api_key)] {
+        let out = run_check_dry_run_with_body(&node.cfg_path, &node.cfg, "GET", "/", std::slice::from_ref(&header), None, None).expect("check");
+        assert_eq!(out.decision, "block", "{header}: {}", out.detail);
+    }
 }
 
 #[cfg(unix)]

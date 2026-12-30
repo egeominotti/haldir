@@ -9,22 +9,24 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Uri};
 use axum::response::Response;
 use axum::routing::{MethodRouter, get};
 use haldir_core::decoys::{Links, Page, rest_headers};
-use haldir_core::{ActorKey, CanaryId, CanaryKind, CanaryMatch, normalize_path_cow, reader_key_ids};
+use haldir_core::{ActorKey, CanaryId, CanaryKind, CanaryMatch, normalize_path_cow, reader_bytes, reader_key_ids};
 
 use crate::audit_log::AuditRequest;
 use crate::http_guards::not_found;
 use crate::note::note;
-use crate::persist::{deterministic_canary_id, sha256_bytes};
+use crate::persist::{deterministic_canary_id, now_unix_ms, sha256_bytes};
 use crate::standalone::guard_or_ctx;
 use crate::state::{HttpConfigSnapshot, HttpState, PeerInfo, RequestContext};
 use crate::story::{Reader, page, trap_link};
 use crate::tarpit_stream::apply_tarpit_headers;
+use crate::trapped::taking_id;
 
 pub(crate) const INTERNAL_API_USERS_PATH: &str = "/admin/api/users";
 pub(crate) const INTERNAL_API_CONFIG_PATH: &str = "/internal/config";
 pub(crate) const WP_REST_USERS_PATH: &str = "/wp-json/wp/v2/users";
 const WP_REST_USERS_DOMAIN: &str = "wp-rest-users";
 const X_WP_NONCE: HeaderName = HeaderName::from_static("x-wp-nonce");
+const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 
 pub(crate) fn is_internal_api_decoy_path(path: &str) -> bool {
     matches!(path, INTERNAL_API_USERS_PATH | INTERNAL_API_CONFIG_PATH)
@@ -32,8 +34,8 @@ pub(crate) fn is_internal_api_decoy_path(path: &str) -> bool {
 
 /// Returns `true` for `GET`/`HEAD` requests of somebody who is not logged in and probes the WordPress REST user list
 /// (`/wp-json/wp/v2/users` or `rest_route=/wp/v2/users`, in any encoding of the query; `path` must
-/// already be canonical). A login cookie of WordPress, a nonce or an `Authorization` header is left to the site: any other
-/// cookie would only tell the visitor that the answer depends on it.
+/// already be canonical). A login cookie of WordPress, a nonce, an `Authorization` header or a page of the site itself that asks is left to the site: any
+/// other cookie would only tell the visitor that the answer depends on it.
 pub fn is_wp_users_enum_request(
     method: &str,
     path: &str,
@@ -44,6 +46,9 @@ pub fn is_wp_users_enum_request(
         return false;
     }
     let has_value = |name: HeaderName| headers.get(name).is_some_and(|v: &HeaderValue| !v.as_bytes().trim_ascii().is_empty());
+    // A theme or a headless front end has the browser ask for the authors, whoever visits. Anybody can write the header, but a page
+    // that shows its visitors invented people is worse than a list that WordPress gives away anyhow.
+    if headers.get(SEC_FETCH_SITE).is_some_and(|site| site.as_bytes().trim_ascii() == b"same-origin") { return false; }
     if has_value(AUTHORIZATION) || has_value(X_WP_NONCE) || headers.get_all(COOKIE).iter().any(is_wp_login) {
         return false;
     }
@@ -97,7 +102,7 @@ pub(crate) fn maybe_handle_wp_users_decoy(
     apply_tarpit_headers(answer.headers_mut(), "application/json; charset=UTF-8", None, rest_headers(&reader.origin(&snap), 2, 1));
     tracing::warn!(event = "wp_users_decoy", route = WP_REST_USERS_PATH, client_ip = %ctx.client_ip, "unauthenticated WP REST users recon intercepted");
     metrics::counter!("haldir_internal_api_decoys_total", "route" => "wp_rest_users").increment(1);
-    note_list_read(state, ctx.actor_key.clone(), ctx, WP_REST_USERS_PATH, ids[0], Vec::new());
+    note_list_read(state, ctx.actor_key.clone(), ctx, WP_REST_USERS_PATH, taking_id(state, ctx, WP_REST_USERS_DOMAIN), Vec::new());
     Some(answer)
 }
 
@@ -127,7 +132,7 @@ fn handle_internal_api_route(path: &'static str) -> MethodRouter<HttpState> {
 }
 
 /// The staff list or the settings of the invented company, as `/admin/api/users` and `/internal/config` would give them away.
-/// Every request is recorded, because it is one step of a chain that the correlator puts together.
+/// It is recorded, because it is one step of a chain that the correlator puts together.
 pub(crate) fn render_internal_api_decoy(
     state: &HttpState, snap: &HttpConfigSnapshot, ctx: &RequestContext, reader: &Reader, path: &str,
 ) -> Option<Response> {
@@ -144,7 +149,9 @@ pub(crate) fn render_internal_api_decoy(
     Some(page(state, snap, reader, what, path, &Links { trap: &trap, ..Links::default() }))
 }
 
+/// Once an hour for each reader and list.
 fn note_list_read(state: &HttpState, actor: ActorKey, ctx: &RequestContext, path: &str, canary_id: CanaryId, given: Vec<CanaryId>) {
+    if !state.stage.seldom.is_due(&[b"list read", &reader_bytes(ctx.client_ip), path.as_bytes()], now_unix_ms()) { return; }
     let reason = format!("internal_api:{path}");
     let token_hash = sha256_bytes(format!("{reason}:{}", ctx.client_ip).as_bytes());
     let canary = CanaryMatch { canary_id, kind: CanaryKind::ApiKey, token_hash, source: reason.clone() };

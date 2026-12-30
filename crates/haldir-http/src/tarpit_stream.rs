@@ -26,6 +26,7 @@ const HEADER_X_ROBOTS_TAG: HeaderName = HeaderName::from_static("x-robots-tag");
 /// touching `inline_proxy_permits`. The permit stays held until the stream finishes or drops.
 pub(crate) fn serve_tarpit_node(
     state: &HttpState,
+    origin: &str,
     session_id: &str,
     path: &CanonicalPath,
     query: Option<&str>,
@@ -37,7 +38,7 @@ pub(crate) fn serve_tarpit_node(
     };
 
     let tarpit = state.tarpit();
-    let node = tarpit.page(path, query.unwrap_or_default(), accept_json, now_unix_ms());
+    let node = tarpit.page_on(origin, path, query.unwrap_or_default(), accept_json, now_unix_ms());
     let server_header = tarpit.camouflage().and_then(|c| c.server_header.as_deref());
     let policy = state.policy();
     let max_bytes = policy.http.tarpit_max_body_bytes;
@@ -53,7 +54,7 @@ pub(crate) fn serve_tarpit_node(
         state.llm.clone(),
         Arc::clone(&state.llm_router),
         state.store.clone(),
-        policy.http.allowed_origin.clone(),
+        origin.to_owned(),
     );
 
     let ((tx, rx), end) = (mpsc::channel::<Result<Bytes, Infallible>>(4), StreamEnd::of_this_request());
@@ -99,6 +100,7 @@ pub(crate) fn serve_tarpit_node(
 /// for endpoints that must return a complete response immediately, still bounded by `tarpit_permits`.
 pub(crate) fn serve_tarpit_immediate(
     state: &HttpState,
+    origin: &str,
     path: &CanonicalPath,
     query: Option<&str>,
     accept_json: bool,
@@ -109,7 +111,7 @@ pub(crate) fn serve_tarpit_immediate(
     };
 
     let tarpit = state.tarpit();
-    let node = tarpit.page(path, query.unwrap_or_default(), accept_json, now_unix_ms());
+    let node = tarpit.page_on(origin, path, query.unwrap_or_default(), accept_json, now_unix_ms());
     let server_header = tarpit.camouflage().and_then(|c| c.server_header.as_deref());
     let policy = state.policy();
     let max_bytes = policy.http.tarpit_max_body_bytes;

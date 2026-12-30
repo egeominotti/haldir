@@ -163,12 +163,40 @@ fn logs_end_today_and_run_forwards() {
         let laravel = node.file("/storage/logs/laravel.log");
         let times: Vec<&str> = laravel.lines().filter_map(|line| line.strip_prefix('[')?.get(..19)).filter(|time| time.starts_with("20")).collect();
         assert_eq!(times.len(), 5, "{laravel}");
-        assert!(times.is_sorted() && times[4] <= "2027-03-01 09:00:00" && times[4] >= "2027-03-01 08:00:00", "{times:?}");
+        assert!(times.is_sorted() && times[4] < "2027-03-01 09:17:42" && times[4] > "2027-03-01 08:47:42", "{times:?}");
         assert!(times[0] > "2027-02-28 00:00:00", "{times:?}");
         // The next day the same file has the entries of that day, and seconds later it has not changed.
         let later = |ms: u64| node.at(NOW_MS + ms, ExploitTrapKind::SecretFileProbe, "/storage/logs/laravel.log").body.as_str().to_owned();
         assert_eq!(later(1_000), laravel);
-        assert!(later(86_400_000).contains("2027-03-02 08:"), "{}", later(86_400_000));
+        assert!(["2027-03-02 08:", "2027-03-02 09:"].iter().any(|hour| later(86_400_000).contains(hour)), "{}", later(86_400_000));
+    }
+}
+
+/// Every date that an answer writes down.
+fn dates(text: &str) -> Vec<String> {
+    let day = |at: usize| text.get(at..at + 10).filter(|day| day.bytes().enumerate().all(|(n, b)| if n == 4 || n == 7 { b == b'-' } else { b.is_ascii_digit() }));
+    (0..text.len()).filter_map(|at| day(at).map(|_| text[at..].chars().take_while(|c| c.is_ascii_digit() || " -:TZ".contains(*c)).collect())).collect()
+}
+
+/// Whoever comes back after an hour finds the accounts as old as before. Dates that all moved on with the clock gave the node away.
+#[test]
+fn accounts_are_made_once_and_the_newest_last() {
+    for n in 0..NODES {
+        let node = node(n);
+        let read = |ms: u64, kind, uri: &str| node.at(NOW_MS + ms, kind, uri).body.as_str().to_owned();
+        for (kind, uri) in [(ExploitTrapKind::SecretFileProbe, "/backup.sql"), (ExploitTrapKind::StructuralSqli, "/list?id=1")] {
+            let accounts = |ms: u64| {
+                let text = read(ms, kind, uri);
+                dates(text.split("-- Dump completed").next().expect("text"))
+            };
+            let first = accounts(0);
+            for hours in [1, 24, 24 * 400] { assert_eq!(accounts(hours * 3_600_000), first, "{uri} after {hours} hours"); }
+            let made: Vec<&String> = first.iter().take(node.company.people.len()).collect();
+            assert!(made.is_sorted(), "a higher number for a newer account: {made:?}");
+        }
+        let cloned = |ms: u64| read(ms, ExploitTrapKind::SecretFileProbe, "/.git/logs/HEAD").lines().next().expect("line").to_owned();
+        assert_eq!(cloned(0), cloned(3_600_000));
+        assert_eq!(read(0, ExploitTrapKind::SecretFileProbe, "/rails/info/properties"), read(3_600_000, ExploitTrapKind::SecretFileProbe, "/rails/info/properties"));
     }
 }
 

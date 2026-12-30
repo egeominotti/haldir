@@ -2,13 +2,12 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
-use haldir_core::{CanaryEngine, CognitiveTarpit, Company, DeploymentMode, HaldirConfig};
+use haldir_core::{ALL_EXPLOIT_TRAP_KINDS, CanaryEngine, CognitiveTarpit, Company, HaldirConfig};
 use tokio_rustls::TlsAcceptor;
 
 use crate::camouflage_probe::spawn_camouflage_probe;
 use crate::peer_sync::load_peer_verify_keys;
-use crate::recon_bait::register_mcp_canaries;
-use crate::standalone::register_standalone_env_canary;
+use crate::persist::deterministic_canary_id;
 use crate::state::{CachedWebBait, HttpConfigSnapshot, HttpError, HttpState};
 use crate::tls::{load_peer_tls_acceptor, load_quic_server_config, load_tls_acceptor};
 
@@ -150,7 +149,7 @@ impl HttpReloadHandle {
         };
 
         let reloaded_peer_keys = load_peer_verify_keys(&new_policy.http.peer_ml_dsa_verify_keys)?;
-        register_policy_canaries(&new_policy, &mut canary_engine, &self.node_secret);
+        know_given_aws_keys(&mut canary_engine, &self.node_secret);
 
         let new_web_bait =
             CachedWebBait::new(&self.node_secret, &canary_engine, &new_policy.http);
@@ -202,23 +201,18 @@ impl HttpReloadHandle {
     }
 }
 
-/// Sets the invented AWS account, by which every key that a decoy gives away is known, and registers the AWS keys that older
-/// versions wrote into `/.env` and into the MCP decoys, while preserving prior revocations.
-pub(crate) fn register_policy_canaries(
-    policy: &HaldirConfig,
-    engine: &mut CanaryEngine,
-    node_secret: &[u8; 32],
-) {
+/// Names of the AWS keys that versions up to 0.3.18 gave to everybody, each kept only in memory: `/.env`, source maps, MCP and
+/// `/internal/config`. Another one belonged to each kind of exploit.
+const OLD_AWS_KEYS: [&str; 4] = ["standalone-env", "recon-sourcemap", "mcp-stateful", "internal-api-config"];
+
+/// Makes `engine` know every AWS key that a decoy of this node gives away or ever gave away: it sets the invented account, which
+/// tells those of today, and registers the old ones. A key that is revoked stays so.
+pub fn know_given_aws_keys(engine: &mut CanaryEngine, node_secret: &[u8; 32]) {
     engine.set_aws_account(Company::of(node_secret).account);
-    let standalone_like = matches!(
-        policy.mode,
-        DeploymentMode::Standalone | DeploymentMode::ForwardAuth
-    );
-    if standalone_like {
-        let _ = register_standalone_env_canary(engine, node_secret);
-    }
-    if standalone_like || policy.http.inject_web_canaries {
-        register_mcp_canaries(engine, node_secret);
+    let of_exploits = ALL_EXPLOIT_TRAP_KINDS.iter().map(|kind| ("exploit-trap-aws", kind.as_str()));
+    for (domain, name) in OLD_AWS_KEYS.map(|domain| (domain, "aws")).into_iter().chain(of_exploits) {
+        let id = deterministic_canary_id(node_secret, domain, name);
+        if !engine.has_canary(id) { engine.register_static(engine.mint_aws_keypair(id)); }
     }
 }
 

@@ -82,10 +82,36 @@ fn choices_are_spread_evenly_and_numbers_stay_in_range() {
 #[test]
 fn dates_follow_the_clock_and_lie_in_the_past() {
     let company = Company::of(&[9; 32]);
-    let at = company.earlier("login", NOW_MS, 86_400);
-    assert!(at.secs() < NOW_MS / 1_000 && at.secs() + 86_400 + 3_600 > NOW_MS / 1_000, "{}", at.iso());
-    assert_eq!(at, company.earlier("login", NOW_MS + 60_000, 86_400), "a minute later it is still the same");
-    assert!(company.earlier("login", NOW_MS + 7_200_000, 86_400) > at, "two hours later it has moved on");
+    let what = ["login", "dump", "pull", "deploy"];
+    let at = |hours: u64| what.map(|what| company.earlier(what, NOW_MS + hours * 3_600_000, 86_400));
+    for hours in 0..72 {
+        let now = NOW_MS / 1_000 + hours * 3_600;
+        assert!(at(hours).iter().all(|at| at.secs() < now && at.secs() + 86_400 > now), "{hours}: {:?}", at(hours));
+    }
+    // Things happen one after the other. If all of them moved on with the clock, two visits an hour apart would show that the
+    // dates are worked out.
+    let mut moved = [0; 4];
+    for hours in 0..72 {
+        let (before, after) = (at(hours), at(hours + 1));
+        for ((moved, before), after) in moved.iter_mut().zip(before).zip(after) {
+            assert!(after >= before, "nothing un-happens");
+            *moved += usize::from(after != before);
+        }
+    }
+    assert!(moved.iter().all(|moved| (4..=8).contains(moved)), "each about twice a day: {moved:?}");
+    assert_ne!(at(0)[0], company.earlier("login", 0, 86_400));
+}
+
+/// When an account was made does not change.
+#[test]
+fn what_happened_long_ago_stays_where_it_is() {
+    for company in nodes() {
+        let at = company.since("account", NOW_MS);
+        for years in 0..4 { assert_eq!(company.since("account", NOW_MS + years * 31_536_000_000), at); }
+        assert!((2021..=2025).contains(&at.day()[..4].parse::<u32>().expect("year")), "{}", at.iso());
+        assert_ne!(at, company.since("another", NOW_MS));
+        assert!(company.since("account", 1_000_000).secs() <= 1_000, "a clock that is wrong brings no date in the future");
+    }
 }
 
 #[test]

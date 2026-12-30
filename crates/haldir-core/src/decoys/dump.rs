@@ -7,8 +7,11 @@ fn hash(story: &Story<'_>, person: &Person) -> String {
     format!("$2y$10${}", story.company.word(&format!("hash {}", person.login), 53))
 }
 
-fn created(story: &Story<'_>, person: &Person) -> crate::Moment {
-    story.earlier(&format!("created {}", person.login), 60_000_000)
+/// When each of the accounts was made. A higher number is a newer one.
+fn created(story: &Story<'_>) -> Vec<crate::Moment> {
+    let mut made: Vec<_> = story.company.people.iter().map(|person| story.since(&format!("created {}", person.login))).collect();
+    made.sort_unstable();
+    made
 }
 
 pub(super) fn sql(story: &Story<'_>) -> String {
@@ -17,8 +20,8 @@ pub(super) fn sql(story: &Story<'_>) -> String {
     let done = story.earlier("dump", 80_000).sql();
     let table = company.choose("user table", ["users", "accounts", "members", "staff"]);
     let tokens = company.choose("token table", ["api_tokens", "service_tokens", "integrations", "oauth_clients"]);
-    let rows: Vec<String> = people.iter().enumerate().map(|(at, person)| {
-        format!("({},'{}','{}','{}','{}','{}')", at + 1, person.login, company.mail(person), hash(story, person), person.role, created(story, person).sql())
+    let rows: Vec<String> = people.iter().zip(created(story)).enumerate().map(|(at, (person, made))| {
+        format!("({},'{}','{}','{}','{}','{}')", at + 1, person.login, company.mail(person), hash(story, person), person.role, made.sql())
     }).collect();
     let secrets = [(company.service, &keys.bearer), ("s3", &keys.aws_secret)];
     let secrets: Vec<String> = secrets.iter().enumerate().map(|(at, (name, secret))| {
@@ -49,11 +52,11 @@ pub(super) fn sql(story: &Story<'_>) -> String {
 pub(super) fn rows(story: &Story<'_>) -> String {
     let (company, keys) = (story.company, story.keys);
     let layout = company.number("rows layout", 0, 4);
-    let mut rows: Vec<String> = company.people.iter().enumerate().map(|(at, person)| {
+    let mut rows: Vec<String> = company.people.iter().zip(created(story)).enumerate().map(|(at, (person, made))| {
         let row = Object::new().with("id", at + 1);
         match layout {
             0 => row.with("login", &person.login).with("password", hash(story, person)).with("role", person.role).end(),
-            1 => row.with("email", company.mail(person)).with("pass_hash", hash(story, person)).with("since", created(story, person).day()).end(),
+            1 => row.with("email", company.mail(person)).with("pass_hash", hash(story, person)).with("since", made.day()).end(),
             2 => row.with("name", person.full_name()).with("user", &person.login).with("pw", hash(story, person)).end(),
             _ => row.with("username", &person.login).with("mail", company.mail(person)).with("hash", hash(story, person)).end(),
         }
@@ -61,7 +64,7 @@ pub(super) fn rows(story: &Story<'_>) -> String {
     let service = Object::new().with("id", rows.len() + 1);
     rows.push(match layout {
         0 => service.with("login", &company.db_user).with("password", &keys.bearer).with("role", "service").end(),
-        1 => service.with("email", format!("{}@{}", company.service, company.zone)).with("pass_hash", &keys.bearer).with("since", story.earlier("service row", 9_000_000).day()).end(),
+        1 => service.with("email", format!("{}@{}", company.service, company.zone)).with("pass_hash", &keys.bearer).with("since", story.since("service row").day()).end(),
         2 => service.with("name", &keys.aws_key_id).with("user", &company.bucket).with("pw", &keys.aws_secret).end(),
         _ => service.with("username", company.service).with("mail", "").with("hash", &keys.bearer).end(),
     });

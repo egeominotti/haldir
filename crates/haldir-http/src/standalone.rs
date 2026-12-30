@@ -8,13 +8,13 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri, Version};
 use axum::response::Response;
 use axum::routing::{MethodRouter, get, post};
 use haldir_core::decoys::{Links, Page};
-use haldir_core::{CanaryEngine, CoreEffect, ExploitTrapKind, Observation, RegisteredCanary, normalize_path_cow};
+use haldir_core::{CoreEffect, ExploitTrapKind, Observation, normalize_path_cow};
 use haldir_enforce::BanVerdict;
 
 use crate::audit_log::AuditRequest;
 use crate::context::{extract_all_credential_hashes, resolve_request_context};
 use crate::discovery_bait::{DiscoverySurface, build_synthetic_discovery_response};
-use crate::header_text::scan_for_canary;
+use crate::header_text::scan_request;
 use crate::http_guards::{
     bad_request_close_response, drop_close_response, has_malicious_hop_by_hop_connection, refuse,
 };
@@ -23,7 +23,7 @@ use crate::mcp::{
     handle_legacy_messages, handle_legacy_sse, handle_mcp_delete, handle_mcp_get, handle_mcp_post,
 };
 use crate::note::{note_banned_request, note_decoy_read};
-use crate::persist::{deterministic_canary_id, evaluate_and_apply, now_unix_ms};
+use crate::persist::{evaluate_and_apply, now_unix_ms};
 use crate::recon_bait::mount_standalone_recon_routes;
 use crate::state::{HttpState, PeerInfo, RequestContext};
 use crate::stealth_bait::{attach_stealth_headers, mint_polymorphic_bait};
@@ -92,24 +92,6 @@ async fn handle_root(
         resp.headers_mut(), bait.link_header_value.as_ref(), bait.request_id_header_value.as_ref(),
     );
     resp
-}
-
-pub(crate) const STANDALONE_ENV_DOMAIN: &str = "standalone-env";
-pub(crate) const STANDALONE_ENV_NAME: &str = "aws";
-
-/// Derives and registers the deterministic standalone `/.env` AWS decoy keypair in `engine`
-/// only when not already registered (preserving prior revocations loaded from SQLite).
-pub fn register_standalone_env_canary(
-    engine: &mut CanaryEngine,
-    node_secret: &[u8; 32],
-) -> RegisteredCanary {
-    let canary_id = deterministic_canary_id(node_secret, STANDALONE_ENV_DOMAIN, STANDALONE_ENV_NAME);
-    let mut aws = engine.mint_aws_keypair(canary_id);
-    aws.created_at_ms = now_unix_ms();
-    if !engine.has_canary(canary_id) {
-        engine.register_static(aws.clone());
-    }
-    aws
 }
 
 /// Files that nobody gives away. With `http.exploit_traps` off no trap has caught who asks for them, and they get them all the same.
@@ -217,9 +199,9 @@ pub(crate) fn guard_or_ctx(
 }
 
 /// Whoever brings a planted key or follows a trap link gets the answer for that, whatever the address.
-fn answer_to_canary(state: &HttpState, ctx: &RequestContext, method: &Method, uri: &Uri, headers: &HeaderMap) -> Option<Response> {
+pub(crate) fn answer_to_canary(state: &HttpState, ctx: &RequestContext, method: &Method, uri: &Uri, headers: &HeaderMap) -> Option<Response> {
     let path = normalize_path_cow(uri.path()).unwrap_or(Cow::Borrowed("/"));
-    let found = scan_for_canary(&state.canary_engine(), &path, uri.query(), headers)?;
+    let found = scan_request(state, &state.snapshot(), &path, uri.query(), headers)?;
     let effects = evaluate_and_apply(state, ctx.actor_key.clone(), Observation::CanaryTripped(found.clone()), Some(found), AuditRequest::new(ctx, uri.path()));
     effects.into_iter().find_map(|effect| match effect {
         CoreEffect::DenyBlocked => Some(drop_close_response()),

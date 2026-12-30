@@ -351,3 +351,29 @@ fn the_visit_line_counts_only_what_is_new() {
     let long = since(3 * WINDOW_MS, Some(1)).text(&rows);
     assert!(long.contains("In the last 24 h: 2 attackers; since then 1 ban ended"), "{long}");
 }
+
+/// The tools of a developer ask for the source map of a script, and a monitor for `/openapi.json`. That is no attack.
+#[tokio::test]
+async fn who_only_read_a_decoy_is_no_attacker_until_the_key_is_used() {
+    let db = db();
+    trip(NOW - 9 * MINUTE, "198.51.100.11", "decoy_read:sourcemap").decided("decoy_served").on("/assets/app.js.map").giving(&[3]).save(&db.store).await;
+    trip(NOW - 8 * MINUTE, "198.51.100.12", "decoy_read:openapi").decided("decoy_served").on("/openapi.json").giving(&[4]).save(&db.store).await;
+    trip(NOW - 7 * MINUTE, "198.51.100.12", "exploit_trap:secret_file_probe").on("/.env").giving(&[4]).save(&db.store).await;
+    let rows = attackers(&db).await;
+    assert_eq!(rows.iter().map(|row| (&row.who, row.contacts)).collect::<Vec<_>>(), [(&who("198.51.100.12"), 2)]);
+    trip(NOW - MINUTE, "203.0.113.22", "hard_canary_tripped").canary(3, CanaryKind::ApiKey).save(&db.store).await;
+    let rows = attackers(&db).await;
+    assert_eq!((rows.len(), &rows[0].others), (2, &vec![who("198.51.100.11")]), "{rows:?}");
+}
+
+/// Only the event that is saved says when a key was taken, and it can be a later one. Nobody uses a key before it is taken.
+#[tokio::test]
+async fn no_key_is_taken_after_its_use() {
+    let db = db();
+    trip(NOW - 5 * MINUTE, "203.0.113.22", "hard_canary_tripped").canary(3, CanaryKind::ApiKey).save(&db.store).await;
+    trip(NOW - MINUTE, "198.51.100.11", "exploit_trap:secret_file_probe").on("/.env").giving(&[3]).save(&db.store).await;
+    let rows = attackers(&db).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let told = story(&db, Subject::Attacker(rows[0].who.clone(), rows[0].others.clone())).await;
+    assert_eq!(told.passed.iter().map(|key| (key.taken_ms, key.used_ms)).collect::<Vec<_>>(), [(NOW - 5 * MINUTE, NOW - 5 * MINUTE)]);
+}

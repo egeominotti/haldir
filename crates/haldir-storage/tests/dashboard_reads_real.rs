@@ -85,6 +85,7 @@ fn every_label_of_the_real_scanner_counts_as_a_canary_hit() {
             fixed(1, CanaryKind::Route, "/backup/dump.sql"),
             fixed(2, CanaryKind::AwsAccessKey, "AKIAIOSFODNN7EXAMPLE"),
             fixed(3, CanaryKind::SshPubKey, "SHA256:abc"),
+            fixed(4, CanaryKind::ApiKey, "build-key"),
         ],
     );
     let mint = |kind, scope| engine.mint_stateless(kind, CanaryId([9; 8]), scope);
@@ -103,7 +104,10 @@ fn every_label_of_the_real_scanner_counts_as_a_canary_hit() {
         scan("/", None, ("authorization", &format!("Bearer {bearer}"))),
         scan("/", None, ("authorization", sigv4)),
         scan("/", None, ("x-api-key", &key)),
+        // `deploy:build-key`, as curl and git send a name and a password.
+        scan("/", None, ("authorization", "Basic ZGVwbG95OmJ1aWxkLWtleQ==")),
     ];
+    for name in ["x-auth-token", "api-key", "x-access-token", "private-token", "x-vault-token"] { hits.push(scan("/", None, (name, &key))); }
     hits.push(engine.match_ssh_pubkey("SHA256:abc").expect("ssh key"));
 
     let dir = TempDir::new().expect("tempdir");
@@ -112,7 +116,7 @@ fn every_label_of_the_real_scanner_counts_as_a_canary_hit() {
         record(&store, hit.kind, &hit.source);
     }
     let counts = store.count_rows().expect("counts");
-    assert_eq!(counts.canary_trips, 7);
+    assert_eq!(counts.canary_trips, 13);
     assert_eq!(counts.canary_trips_metered, 0, "a scanner label is unknown: {hits:?}");
     assert_eq!(counts.canary_trips_html, 1);
     store.close().expect("close");

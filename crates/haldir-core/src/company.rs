@@ -188,11 +188,19 @@ impl Company {
         capital(&self.name)
     }
 
-    /// At most `within_secs` before the current hour began. It moves on with the clock once an hour,
-    /// so that requests seconds apart read the same.
+    /// When something that happens again and again has happened last, which is less than `within_secs` ago. It stays the same
+    /// until it happens again.
     pub fn earlier(&self, what: &str, now_ms: u64, within_secs: u64) -> Moment {
-        let hour = now_ms / 3_600_000 * 3_600;
-        Moment::at(hour.saturating_sub(self.number(what, 1, within_secs.max(2))))
+        let (now, turn) = (now_ms / 1_000, (within_secs / 2).max(1));
+        let in_turn = |n: u64| n.saturating_mul(turn).saturating_add(self.number(&format!("{what} {n}"), 0, turn));
+        let this = now / turn;
+        let at = Some(in_turn(this)).filter(|at| *at < now).unwrap_or_else(|| in_turn(this.saturating_sub(1)));
+        Moment::at(at.min(now.saturating_sub(1)))
+    }
+
+    /// When something has happened once, long ago: from 2021 to 2025, and always the same.
+    pub fn since(&self, what: &str, now_ms: u64) -> Moment {
+        Moment::at(self.number(what, 1_609_459_200, 1_767_225_600).min(now_ms / 1_000))
     }
 
     pub fn fqdn(&self, machine: &Machine) -> String {

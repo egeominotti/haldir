@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use haldir_core::{CanaryEngine, Company, DeploymentMode, HaldirConfig, LogFormat};
+use haldir_core::{CanaryEngine, Company, HaldirConfig, LogFormat};
 use haldir_decoy::DecoyReloadHandle;
 use haldir_enforce::{BackoffConfig, BanTable, Enforcer, KernelSwitch, OutboxWorker, PeerMeshClient};
 use haldir_http::{
-    HaldirHttpServer, HttpDeps, HttpReloadHandle, HttpServerConfig, register_standalone_env_canary,
+    HaldirHttpServer, HttpDeps, HttpReloadHandle, HttpServerConfig, know_given_aws_keys,
 };
 use haldir_llm::{DeceptionLlm, LlmBackendConfig, OpenAiCompatLlm};
 use haldir_ssh::{
@@ -99,19 +99,9 @@ impl HaldirRuntime {
         let existing_canaries = load_canaries(&store).await?;
         let mut engine = CanaryEngine::new(secrets.keyring.clone(), existing_canaries);
         let mut probe = CanaryEngine::new(secrets.keyring.clone(), Vec::new());
-        let account = Company::of(&secrets.node_secret).account;
-        engine.set_aws_account(account);
-        probe.set_aws_account(account);
+        know_given_aws_keys(&mut engine, &secrets.node_secret);
+        probe.set_aws_account(Company::of(&secrets.node_secret).account);
 
-        if cfg.http.enabled
-            && matches!(cfg.mode, DeploymentMode::Standalone | DeploymentMode::ForwardAuth)
-        {
-            let standalone = register_standalone_env_canary(&mut probe, &secrets.node_secret);
-            if !engine.has_canary(standalone.id) {
-                engine.register_static(standalone.clone());
-                save_canary(&store, &standalone).await?;
-            }
-        }
         if cfg.ssh.enabled {
             let ssh_env = register_ssh_env_canaries(&mut probe, &secrets.node_secret);
             if !engine.has_canary(ssh_env.aws_canary.id) {

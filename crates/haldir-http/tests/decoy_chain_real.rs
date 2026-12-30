@@ -8,8 +8,8 @@ use std::io::Write as _;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use haldir_core::decoys::{api_root, archive_pin};
-use haldir_core::{CanaryId, DeploymentMode, ReaderKeys, archive_key_ids, reader_key_ids};
+use haldir_core::decoys::{api_root, archive_pin, check_path};
+use haldir_core::{CanaryId, DeploymentMode, HaldirConfig, ReaderKeys, archive_key_ids, reader_key_ids};
 use haldir_storage::SqliteStore;
 use rusqlite::Connection;
 use serde_json::Value;
@@ -175,4 +175,142 @@ async fn behind_a_proxy_the_use_of_a_key_is_seen_too() {
     assert_eq!(used["request"]["path"], "/account", "{used}");
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(history.events().len(), 2, "{:#?}", history.events());
+}
+
+/// The proxy hands the request that caused the ban on to the pages for banned visitors. It is still one use of the key.
+#[tokio::test]
+async fn a_request_that_goes_through_the_check_and_on_is_told_once() {
+    let (history, store) = History::new();
+    let node = node_with(5, DeploymentMode::ForwardAuth, serve_app().await, Some(store), |cfg| cfg.blocked_ai_sink = haldir_core::BlockedAiSink::Tarpit).await;
+    let (client, check) = (client(), node.check.expect("check listener"));
+    let keys = ReaderKeys::of(&node.engine, &node.secret, [198, 51, 100, 80].into());
+    let robot = "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.2; +https://openai.com/gptbot)";
+    let ask = |url: String| client.get(url).header("X-Forwarded-For", "198.51.100.81").header("X-Forwarded-Method", "GET").header("X-Forwarded-Uri", "/account").header("User-Agent", robot).bearer_auth(&keys.bearer);
+    for _ in 0..2 {
+        send(ask(format!("http://{check}/_haldir/check"))).await;
+        send(ask(format!("http://{}/account", node.site))).await;
+    }
+    history.event("the use", has_reason("hard_canary_tripped")).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(history.events().len(), 1, "{:#?}", history.events());
+}
+
+/// The visual check has a page of its own, and somebody who brings a planted key there is no less a thief.
+#[tokio::test]
+async fn a_planted_key_counts_at_the_visual_check_as_well() {
+    let (app, client) = (serve_app().await, client());
+    for mode in [DeploymentMode::Inline, DeploymentMode::Standalone] {
+        let (history, store) = History::new();
+        let node = node_with(6, mode, app, Some(store), |_| {}).await;
+        // A key that was used is banned as well, whoever brings it next.
+        let [keys, others] = [60, 61].map(|reader| ReaderKeys::of(&node.engine, &node.secret, [198, 51, 100, reader].into()));
+        let path = check_path(&node.company);
+        for (visitor, request) in [
+            (62, node.get(&client, 62, &path).bearer_auth(&keys.bearer)),
+            (63, node.get(&client, 63, &format!("{path}?api_key={}", keys.api_key))),
+            (64, client.post(format!("http://{}{path}", node.site)).header("X-Forwarded-For", "198.51.100.64").header("X-Api-Key", &others.api_key).body("a=b")),
+        ] {
+            let answer = send(request).await;
+            assert_eq!((answer.status, answer.body.as_str()), (403, ""), "{mode:?} {visitor}");
+            let event = history.event("the use", |event| event["reason"] == "hard_canary_tripped" && event["actor"].to_string().contains(&format!("198.51.100.{visitor}"))).await;
+            // The end of the path looks like a key, and is masked like one.
+            let folder = &path[..=path.rfind('/').expect("folder")];
+            assert!(event["request"]["path"].as_str().is_some_and(|saved| saved.starts_with(folder)), "{event}");
+        }
+    }
+}
+
+/// The sentence with which a library refuses a query names the library.
+#[tokio::test]
+async fn an_odd_query_does_not_get_the_words_of_a_library() {
+    let node = node(6, DeploymentMode::Inline, serve_app().await, |_| {}).await;
+    let path = check_path(&node.company);
+    for query in ["kind=a&kind=b", "nonce=%zz", "kind=%ff", "&&=", "kind"] {
+        let answer = send(node.get(&client(), 1, &format!("{path}?{query}"))).await;
+        assert!(answer.status == 200 && answer.body.contains("<svg"), "{query}: {} {}", answer.status, answer.body);
+    }
+}
+
+/// Every address of an IPv6 network belongs to one reader, who has 2^64 of them.
+#[tokio::test]
+async fn a_whole_network_leaves_one_line_for_each_decoy() {
+    let (app, client) = (serve_app().await, client());
+    let (history, store) = History::new();
+    let node = node_with(6, DeploymentMode::Standalone, app, Some(store), |_| {}).await;
+    for path in ["/openapi.json", "/admin/api/users", "/wp-json/wp/v2/users"] {
+        for n in 1..=20 {
+            let answer = send(client.get(format!("http://{}{path}", node.site)).header("X-Forwarded-For", format!("2001:db8:7::{n:x}"))).await;
+            assert_eq!(answer.status, 200);
+        }
+    }
+    history.event("the last one", has_reason("internal_api:/wp-json")).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let reasons: Vec<String> = history.events().iter().map(|event| event["reason"].as_str().expect("reason").to_owned()).collect();
+    assert_eq!(reasons, ["decoy_read:openapi", "internal_api:/admin/api/users", "internal_api:/wp-json/wp/v2/users"]);
+}
+
+/// The ban may come from another node or from an older version, and says nothing about the keys that this visitor reads now.
+#[tokio::test]
+async fn who_reads_keys_in_the_tarpit_is_known_when_they_are_used() {
+    let (app, client) = (serve_app().await, client());
+    let (history, store) = History::new();
+    let node = node_with(6, DeploymentMode::Inline, app, Some(store), |_| {}).await;
+    node.tarpit(90);
+    let keys = ReaderKeys::of(&node.engine, &node.secret, [198, 51, 100, 90].into());
+    for path in ["/.env", "/.env", "/config.yml"] { assert_eq!(send(node.get(&client, 90, path)).await.status, 200); }
+    assert!(send(node.get(&client, 90, "/.env")).await.body.contains(&keys.bearer));
+    let read = history.event("the reading", |event| !event["given_keys"].is_null()).await;
+    let ids = reader_key_ids(&node.secret, [198, 51, 100, 90].into()).map(|id| id.0.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
+    assert_eq!(read["given_keys"], serde_json::json!(ids), "{read}");
+    assert!(read["actor"].to_string().contains("198.51.100.90") && read["reason"].as_str().is_some_and(|reason| reason.starts_with("decoy_read")), "{read}");
+    // Who is caught by the same request has the keys in the event of the ban.
+    send(node.get(&client, 91, "/.env")).await;
+    for _ in 0..2 { send(node.get(&client, 91, "/.env")).await; }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let with_keys = |visitor: &str| history.events().iter().filter(|event| !event["given_keys"].is_null() && event["actor"].to_string().contains(visitor)).count();
+    assert_eq!((with_keys("198.51.100.90"), with_keys("198.51.100.91")), (1, 1), "{:#?}", history.events());
+}
+
+/// The copy of the database and the authors of the blog are the same for everybody.
+#[tokio::test]
+async fn what_everybody_finds_joins_no_strangers() {
+    let (app, client) = (serve_app().await, client());
+    let (history, store) = History::new();
+    let node = node_with(3, DeploymentMode::Inline, app, Some(store.clone()), |_| {}).await;
+    // One of them downloads the copy, and somebody who has had it for a month uses a key from it.
+    let (root, keys) = (api_root(&node.company), ReaderKeys::of(&node.engine, &node.secret, [198, 51, 100, 50].into()));
+    send(node.get(&client, 50, "/.env")).await;
+    let index = send(node.get(&client, 50, &root)).await;
+    let list_at = texts(&json(&index.body)).into_iter().find_map(|text| text.find(&root).map(|at| text[at..].to_owned())).expect("list");
+    let listed = send(node.get(&client, 50, &list_at).bearer_auth(&keys.bearer)).await;
+    let name = texts(&json(&listed.body)).into_iter().find(|text| text.ends_with(".enc") || text.ends_with(".aes")).expect("a file");
+    assert_eq!(node.get(&client, 50, &format!("{list_at}/{name}")).bearer_auth(&keys.bearer).send().await.expect("archive").status(), 200);
+    let inside = ReaderKeys::of_the_archive(&node.engine, &node.secret);
+    send(node.get(&client, 70, "/").bearer_auth(&inside.bearer)).await;
+    // One reads the authors, and somebody else follows a link that a search engine knows.
+    let authors = send(node.get(&client, 51, "/wp-json/wp/v2/users")).await;
+    let slug = json(&authors.body)[0]["slug"].as_str().expect("slug").to_owned();
+    send(node.get(&client, 71, &format!("/author/{slug}/"))).await;
+    for visitor in [70, 71] { history.event("the use", |event| event["actor"].to_string().contains(&format!("198.51.100.{visitor}"))).await; }
+    history.event("the download", has_reason("sealed_archive_taken")).await;
+    let events = store.load_audit_events_async(100).await.expect("events").0;
+    for campaign in haldir_core::correlate_audit_records(&events) { assert_eq!(campaign.actor_ips.len(), 1, "{campaign:#?}"); }
+}
+
+/// Nobody who left `http.allowed_origin` as it was has a site at that address.
+#[tokio::test]
+async fn the_maze_speaks_of_the_site_that_was_asked() {
+    for sink in [haldir_core::TarpitSinkMode::Off, haldir_core::TarpitSinkMode::Stealth] {
+        let node = node(3, DeploymentMode::Inline, serve_app().await, |cfg| {
+            cfg.http.allowed_origin = HaldirConfig::default().http.allowed_origin;
+            (cfg.http.maze_template, cfg.http.tarpit_sink) = (haldir_core::MazeTemplate::Wordpress, sink);
+        }).await;
+        node.tarpit(20);
+        for path in ["/", "/wp-json/wp/v2/posts", "/2026/11/some-post/", "/wp-admin/"] {
+            let page = send(node.get(&client(), 20, path).header("Host", "shop.example")).await;
+            let all = format!("{:?}\n{}", page.headers, page.body);
+            assert!(page.status == 200 && !all.contains("127.0.0.1") && !all.contains("localhost"), "{sink:?} {path}: {all}");
+            if sink == haldir_core::TarpitSinkMode::Off && path == "/" { assert!(all.contains("http://shop.example/"), "{all}"); }
+        }
+    }
 }

@@ -33,7 +33,7 @@ pub use canary::{
     aws_canary_id,
     derive_polymorphic_canary_id, derive_ssh_default_credentials, derive_stealth_bait_prefix,
     format_stealth_bait_path, format_stealth_html_comment, format_stealth_link_header,
-    archive_key_ids, polymorphic_time_bucket, reader_key_ids, stealth_anchor_label, stealth_hidden_link, stealth_hidden_style, stealth_json_ld, stealth_json_ld_metadata, stealth_json_names, stealth_link_rel,
+    archive_key_ids, is_outdated_bait, polymorphic_time_bucket, reader_bytes, reader_key_ids, stealth_anchor_label, stealth_hidden_link, stealth_hidden_style, stealth_json_ld, stealth_json_ld_metadata, stealth_json_names, stealth_link_rel,
 };
 pub use canonical::{
     AUDIT_PATH_REDACTED, CanonicalError, CanonicalPath, MAX_AUDIT_PATH_BYTES, MAX_DECODE_PASSES,

@@ -50,6 +50,17 @@ pub fn derive_stealth_bait_prefix(
     format!("{folder}/{}", hash.get(..6 + usize::from(len % 5)).unwrap_or(&hash))
 }
 
+/// Where versions up to 0.3.18 put the bait: in one of these on every node.
+const OLD_BAIT_PREFIXES: [&str; 6] = ["/assets/v2/manifest", "/api/v1/schema", "/static/chunks/ref", "/cdn/meta", "/res/v2/spec", "/media/meta"];
+
+/// Whether `path` leads to the bait of an older version, which now lies under `prefix`. The `robots.txt` of today does not tell
+/// crawlers to keep away from there, so nobody may be trapped by it. To name both folders would show how old the node is.
+pub fn is_outdated_bait(node_secret: &[u8; 32], prefix: &str, path: &str) -> bool {
+    let choice = usize::from(blake3::keyed_hash(node_secret, b"haldir-stealth-prefix-v1").as_bytes()[0]);
+    let old = OLD_BAIT_PREFIXES[choice % OLD_BAIT_PREFIXES.len()];
+    old != prefix && path.strip_prefix(old).is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Formats a stealth canary path `<prefix>/<token>` with normalized single slash separation.
 pub fn format_stealth_bait_path(prefix: &str, token: &str) -> String {
     let clean = prefix.trim().trim_end_matches('/');

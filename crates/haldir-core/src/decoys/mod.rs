@@ -66,6 +66,10 @@ impl Story<'_> {
         self.company.earlier(what, self.now_ms, within_secs)
     }
 
+    pub(crate) fn since(&self, what: &str) -> Moment {
+        self.company.since(what, self.now_ms)
+    }
+
     /// The database of the app: `mysql` or `postgres`.
     pub(crate) fn uses_mysql(&self) -> bool {
         self.company.choose("database engine", [true, false])

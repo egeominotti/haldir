@@ -3,16 +3,15 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Extension, Query, State};
+use axum::extract::{Extension, State};
 use axum::http::header::{CONTENT_TYPE, LOCATION};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, get};
 use haldir_core::decoys::check_fields;
 use haldir_core::{CanaryKind, CanaryMatch, CoreEffect, Observation, PassiveOnlySanitizer};
 use haldir_enforce::BanVerdict;
 use hmac::{Hmac, KeyInit, Mac};
-use serde::Deserialize;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
@@ -22,6 +21,7 @@ use crate::other_site::{record_only, sent_by_another_site};
 use crate::http_guards::{bad_request_close_response, drop_close_response, has_malicious_hop_by_hop_connection, refuse};
 use crate::note::note_banned_request;
 use crate::persist::{deterministic_canary_id, evaluate_and_apply, now_unix_ms, sha256_bytes};
+use crate::standalone::answer_to_canary;
 use crate::state::{HttpState, PeerInfo, RequestContext};
 use crate::tarpit_sink::serve_tarpit_sink_or_maze;
 use crate::tarpit_stream::read_body_for_trap;
@@ -29,14 +29,6 @@ use crate::vlm_svg::{TrapKind, Words, expected_answers, render_trap_content};
 
 const MAX_VERIFY_BODY_BYTES: usize = 16 * 1024;
 static NEXT_CHALLENGE_NONCE: AtomicU64 = AtomicU64::new(1);
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct VerifyQuery {
-    #[serde(default)]
-    kind: Option<String>,
-    #[serde(default)]
-    nonce: Option<String>,
-}
 
 /// The routes of the visual check. Its path is another one on every node, see [`haldir_core::decoys::check_path`].
 pub(crate) fn check_route() -> MethodRouter<HttpState> {
@@ -51,7 +43,8 @@ struct VerifySubmission {
 fn guard_verify_request(
     state: &HttpState,
     peer_ext: Option<Extension<PeerInfo>>,
-    method: &str,
+    method: &Method,
+    uri: &Uri,
     headers: &HeaderMap,
 ) -> Result<RequestContext, Response> {
     if has_malicious_hop_by_hop_connection(headers) {
@@ -61,16 +54,11 @@ fn guard_verify_request(
         tcp_peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         proxy_v2_ip: None,
     });
-    let ctx = resolve_request_context(peer, method, headers, state);
-    if state.ban_table.check_with_credentials_fn(
-        &ctx.actor_key,
-        || extract_all_credential_hashes(headers),
-        now_unix_ms(),
-    ) == BanVerdict::Drop
-    {
-        note_banned_request(state, &ctx, &Uri::from_static("/"), headers);
-        return Err(drop_close_response());
-    }
+    let ctx = resolve_request_context(peer, method.as_str(), headers, state);
+    let verdict = state.ban_table.check_with_credentials_fn(&ctx.actor_key, || extract_all_credential_hashes(headers), now_unix_ms());
+    if verdict == BanVerdict::Allow { return answer_to_canary(state, &ctx, method, uri, headers).map_or(Ok(ctx), Err); }
+    note_banned_request(state, &ctx, uri, headers);
+    if verdict == BanVerdict::Drop { return Err(drop_close_response()); }
     Ok(ctx)
 }
 
@@ -81,21 +69,18 @@ fn guard_verify_request(
 pub(crate) async fn handle_verify_get(
     State(state): State<HttpState>,
     peer_ext: Option<Extension<PeerInfo>>,
+    uri: Uri,
     headers: HeaderMap,
-    Query(query): Query<VerifyQuery>,
 ) -> Response {
     let page_path = state.stage.check_path.as_str();
-    if let Err(resp) = guard_verify_request(&state, peer_ext, "GET", &headers) {
+    if let Err(resp) = guard_verify_request(&state, peer_ext, &Method::GET, &uri, &headers) {
         return resp;
     }
-    let kind = query
-        .kind
-        .as_deref()
-        .map(TrapKind::parse)
-        .unwrap_or(TrapKind::MullerLyer);
-    let nonce = query
-        .nonce
+    let asked = |name: &str| uri.query().unwrap_or_default().split('&').find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='));
+    let kind = asked("kind").map_or(TrapKind::MullerLyer, TrapKind::parse);
+    let nonce = asked("nonce")
         .filter(|s| !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map(str::to_owned)
         .unwrap_or_else(|| format!("{:08x}", NEXT_CHALLENGE_NONCE.fetch_add(1, Ordering::Relaxed)));
     let challenge_id = sign_challenge_id(&state.node_secret, kind, &nonce);
 
@@ -135,7 +120,7 @@ pub(crate) async fn handle_verify_post(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let ctx = match guard_verify_request(&state, peer_ext, "POST", &headers) {
+    let ctx = match guard_verify_request(&state, peer_ext, &Method::POST, &uri, &headers) {
         Ok(ctx) => ctx,
         Err(resp) => return resp,
     };

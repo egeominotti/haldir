@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::audit_log::{AuditRequest, emit_request_audit_log};
 pub(crate) use crate::nat_escalation::maybe_escalate_nat_sessions;
-use crate::note::ARCHIVE_OPENED;
+use crate::note::{ARCHIVE_OPENED, is_told};
 use crate::state::HttpState;
 
 pub(crate) use crate::audit_log::emit_audit_log;
@@ -116,6 +116,7 @@ pub(crate) fn persist_trip(state: &HttpState, mut trip: TripToSave) {
     if trip.given_keys.is_empty() {
         trip.given_keys = keys_given_after(&state.node_secret, &trip.trip.action, &trip.trip.actor);
     }
+    is_told(state, &trip);
     match state.persist_permits.clone().try_acquire_owned() {
         Ok(permit) => drop(save_trip(&state.ban_table, store, trip, Some(permit))),
         Err(_) => {

@@ -19,12 +19,12 @@ mod types;
 
 pub(crate) use crypto::STATELESS_TOKEN_B64_LEN;
 pub use aws::aws_canary_id;
-pub use reader::{ReaderKeys, archive_key_ids, reader_key_ids};
+pub use reader::{ReaderKeys, archive_key_ids, reader_bytes, reader_key_ids};
 pub use stealth::{
     POLYMORPHIC_BAIT_BUCKET_SECS, STEALTH_BAIT_FOLDERS, derive_polymorphic_canary_id,
     derive_ssh_default_credentials, derive_stealth_bait_prefix, format_stealth_bait_path,
     format_stealth_html_comment, format_stealth_link_header, polymorphic_time_bucket,
-    stealth_anchor_label, stealth_hidden_link, stealth_hidden_style, stealth_json_ld, stealth_json_ld_metadata, stealth_json_names, stealth_link_rel,
+    stealth_anchor_label, is_outdated_bait, stealth_hidden_link, stealth_hidden_style, stealth_json_ld, stealth_json_ld_metadata, stealth_json_names, stealth_link_rel,
 };
 
 pub use types::{
