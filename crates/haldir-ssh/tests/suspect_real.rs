@@ -9,7 +9,9 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use haldir_core::{CanaryEngine, CanaryKind, EnforcementAction, EnforcementCommand, KeyRing, reader_key_ids};
+use haldir_core::{
+    CanaryEngine, CanaryKind, EnforcementAction, EnforcementCommand, HaldirConfig, KeyRing, reader_key_ids,
+};
 use haldir_ssh::register_ssh_env_canaries;
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PrivateKey, PublicKey};
@@ -259,7 +261,8 @@ async fn the_dates_of_a_node_fit_together() {
         }
         let log = v.run("cat /var/log/auth.log").await;
         let times: Vec<u64> = log.lines().map(|line| iso(&line[..19])).collect();
-        assert!(times.len() > 3 && times.is_sorted(), "{log}");
+        // It begins anew every Sunday, so early on that day only his own login is in it.
+        assert!(times.len() >= 3 && times.is_sorted(), "{log}");
         assert!(times.iter().all(|at| (installed..=now + 1).contains(at)), "{log}");
         let me = log.lines().rfind(|line| line.contains("Accepted ")).expect("a login");
         assert!(me.contains(&format!("for {} from {VISITOR} port ", v.user)), "his own login is the last one: {me}");
@@ -483,6 +486,17 @@ async fn keys_taken_from_an_older_version_are_still_known() {
         assert_eq!(of_thief.and_then(|event| event.canary_kind), Some(kind));
     }
     node.stop().await;
+}
+
+/// Nobody who looks after a server still runs the first release of 2024.
+#[test]
+fn the_default_banner_is_that_of_a_patched_server() {
+    let banner = HaldirConfig::default().ssh.banner;
+    assert!(banner.starts_with("SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13."), "{banner}");
+    for file in ["haldir.example.toml", "crates/haldir-cli/src/init_render.rs"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(file);
+        assert!(std::fs::read_to_string(path).expect(file).contains(&format!("banner = \"{banner}\"")), "{file}");
+    }
 }
 
 /// Lines that a blocked visitor reads instead of a banner.
