@@ -235,7 +235,7 @@ fn test_os_and_passive_lateral_movement_builtins_and_detector() {
 
     let sudo_other = run(&mut vfs, &mut cwd, "sudo id");
     assert_eq!(sudo_other.exit_code, 1);
-    assert!(sudo_other.stderr.contains("a terminal is required"));
+    assert!(sudo_other.stderr.ends_with("sudo: a password is required\n"));
 
     for net_cmd in ["ss -tanp", "netstat -antp"] {
         let out = run(&mut vfs, &mut cwd, net_cmd);

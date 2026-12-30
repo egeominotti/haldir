@@ -212,7 +212,8 @@ fn variable_name(text: &str) -> Option<(&str, &str)> {
 
 /// Reply for a segment that nothing could run. `command not found` is said only of commands the
 /// shell does not have: an existing one used with unsupported syntax fails without a message.
-pub(crate) fn deterministic_not_found(segment: &str, allowed_origin: &str) -> ShellReply {
+/// `speaker` is how the shell names itself.
+pub(crate) fn deterministic_not_found(segment: &str, speaker: &str, allowed_origin: &str) -> ShellReply {
     let unknown = split_unquoted_pipes(segment)
         .into_iter()
         .map(|text| match parse_stage(text) {
@@ -228,9 +229,9 @@ pub(crate) fn deterministic_not_found(segment: &str, allowed_origin: &str) -> Sh
     if let Some((command, sink)) = unknown {
         reply.exit_code = 127;
         let text = sanitize_ssh_text(
-            &format!("bash: {}: command not found\n", command_name(&command)),
+            &format!("{speaker}: {}: command not found\n", command_name(&command)),
             allowed_origin,
-            "bash: command not found\n",
+            &format!("{speaker}: command not found\n"),
         );
         match sink {
             Sink::Stdout => reply.stdout = text,

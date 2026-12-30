@@ -113,7 +113,7 @@ impl SessionShell {
         run.wrote |= runs_one_of(&stage.command, WRITERS);
         // Here, because `2>&1` or a file would carry it on as output, which is dropped if rejected.
         budget.check(&out.stderr);
-        let stderr = sanitize_stderr(&out.stderr, allowed_origin);
+        let stderr = sanitize_stderr(&self.signed(&out.stderr), allowed_origin);
         for (sink, text) in [(stage.stdout, out.stdout), (stage.stderr, stderr)] {
             match sink {
                 Sink::Stdout => {
@@ -177,9 +177,24 @@ impl SessionShell {
             BuiltinResult::Handled(out) if out.exit_code == 0 => Ok(()),
             BuiltinResult::Handled(out) => {
                 let reason = out.stderr.strip_prefix("echo: ").unwrap_or(&out.stderr);
-                Err(format!("bash: {}", reason.strip_prefix("bash: ").unwrap_or(reason)))
+                Err(format!("{}: {}", self.speaker(), reason.strip_prefix("bash: ").unwrap_or(reason)))
             }
-            BuiltinResult::NeedsLlm => Err(format!("bash: {}: ambiguous redirect\n", file.word)),
+            BuiltinResult::NeedsLlm => Err(format!("{}: {}: ambiguous redirect\n", self.speaker(), file.word)),
+        }
+    }
+
+    /// How bash names itself in an error: a login shell with a dash, and with the number of the line
+    /// if it was given a command.
+    pub(super) const fn speaker(&self) -> &'static str {
+        if self.is_typed { "-bash" } else { "bash: line 1" }
+    }
+
+    /// The errors of a builtin of bash, `cd` or `history`, and of a redirection begin with its name.
+    fn signed<'a>(&self, errors: &'a str) -> Cow<'a, str> {
+        match errors.strip_prefix("bash: ") {
+            Some(error) => Cow::Owned(format!("{}: {error}", self.speaker())),
+            None if errors.starts_with("cd: ") => Cow::Owned(format!("{}: {errors}", self.speaker())),
+            None => Cow::Borrowed(errors),
         }
     }
 

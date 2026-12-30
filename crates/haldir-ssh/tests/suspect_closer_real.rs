@@ -11,7 +11,7 @@ use std::time::Duration;
 use haldir_core::{CanaryId, reader_key_ids};
 use russh::keys::{Algorithm, HashAlg};
 use russh::{Preferred, client};
-use suspect::{Exchanges, Node, offered_with_rsa};
+use suspect::{Exchanges, Node, offered_with_rsa, type_until};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
@@ -206,5 +206,77 @@ async fn the_other_window_is_idle_since_its_last_line() {
     assert!(idle().await >= 3.0);
     first.type_in(&["id"]).await;
     assert!(idle().await <= 1.0);
+    node.stop().await;
+}
+
+/// bash names itself after how it was started, and the line if it was given a command.
+#[tokio::test]
+async fn an_error_begins_as_that_shell_writes_it() {
+    let node = Node::start(8, None);
+    let mut visitor = node.login(VISITOR, node.service_login()).await;
+    for (line, error) in [
+        ("cd /nope", "cd: /nope: No such file or directory"),
+        ("boguscmd", "boguscmd: command not found"),
+        ("boguscmd 2>&1", "boguscmd: command not found"),
+        ("echo x > /nope/x", "/nope/x: No such file or directory"),
+        ("echo x > /nope/x 2>&1", "/nope/x: No such file or directory"),
+        ("ls > /nope/x", "/nope/x: No such file or directory"),
+        ("ls | boguscmd", "boguscmd: command not found"),
+        ("cd /root 2>/tmp/e; cat /tmp/e", "cd: /root: Permission denied"),
+    ] {
+        assert_eq!(visitor.run(line).await, format!("bash: line 1: {error}\n"), "{line}");
+        let screen = visitor.type_in(&[line]).await;
+        assert!(screen.contains(&format!("\n-bash: {error}\n")), "{line}: {screen}");
+    }
+    // Others name themselves.
+    assert_eq!(visitor.run("cat /nope").await, "cat: /nope: No such file or directory\n");
+    node.stop().await;
+}
+
+/// `sudo` asks in a terminal, and a password is not shown.
+#[tokio::test]
+async fn sudo_asks_for_the_password_in_a_terminal() {
+    let node = Node::start(9, None);
+    let (user, password) = node.service_login();
+    let mut visitor = node.login(VISITOR, (user.clone(), password.clone())).await;
+    let host = visitor.run("hostname").await.trim().to_owned();
+    let mut window = visitor.open_terminal().await;
+    let (ask, prompt) = (format!("[sudo] password for {user}: "), format!("{user}@{host}:~$ "));
+
+    assert_eq!(type_until(&mut window, "sudo cat /etc/hosts\r", &ask).await, format!("sudo cat /etc/hosts\n{ask}"));
+    assert_eq!(type_until(&mut window, "guess1\r", &ask).await, format!("\nSorry, try again.\n{ask}"));
+    assert_eq!(type_until(&mut window, "guess2\r", &ask).await, format!("\nSorry, try again.\n{ask}"));
+    assert_eq!(type_until(&mut window, "guess3\r", &prompt).await, format!("\nsudo: 3 incorrect password attempts\n{prompt}"));
+
+    type_until(&mut window, "sudo id\r", &ask).await;
+    assert_eq!(type_until(&mut window, "\x03", &prompt).await, format!("\nsudo: a password is required\n{prompt}"));
+    type_until(&mut window, "sudo id\r", &ask).await;
+    let refused = format!("Sorry, user {user} is not allowed to execute '/usr/bin/id' as root on {host}.\n{prompt}");
+    assert_eq!(type_until(&mut window, &format!("{password}\r"), &prompt).await, format!("\n{refused}"));
+    // It asks only once in a while.
+    assert_eq!(type_until(&mut window, "sudo id\r", &prompt).await, format!("sudo id\n{refused}"));
+
+    // What needs no password is not asked for, and no password is a line of the history.
+    let history = type_until(&mut window, "sudo -l > /dev/null; history 9\r", &prompt).await;
+    assert!(!history.contains(&password) && !history.contains("guess") && !history.contains("sudo] password"), "{history}");
+    assert!(visitor.run("sudo id").await.starts_with("sudo: a terminal is required to read the password"));
+    node.stop().await;
+}
+
+/// He tries a password that he has found, and that is worth as much as anywhere else.
+#[tokio::test]
+async fn a_planted_password_counts_when_sudo_asks() {
+    let node = Node::start(10, None);
+    let mut visitor = node.login(VISITOR, node.service_login()).await;
+    let app = visitor.app_folder().await;
+    let found = visitor.run(&format!("grep password {app}/config/database.yml")).await;
+    let found = found.trim().rsplit(' ').next().expect("a password").trim_matches('"').to_owned();
+    let mut window = visitor.open_terminal().await;
+    let before = node.events().await.len();
+    type_until(&mut window, "sudo su -\r", ": ").await;
+    type_until(&mut window, &format!("{found}\r"), ": ").await;
+    let events = node.events().await;
+    // One for `sudo`, and one for the password.
+    assert_eq!(events.len(), before + 2, "{found}: {events:?}");
     node.stop().await;
 }

@@ -243,6 +243,22 @@ impl Visitor {
     }
 }
 
+/// Types `text` and returns what appears until the screen ends with `end`.
+pub async fn type_until(channel: &mut russh::Channel<client::Msg>, text: &str, end: &str) -> String {
+    channel.data(text.as_bytes()).await.expect("type");
+    let mut screen = String::new();
+    let shown = tokio::time::timeout(Duration::from_secs(10), async {
+        while !screen.ends_with(end) {
+            match channel.wait().await.expect("an open channel") {
+                ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => screen.push_str(std::str::from_utf8(&data).expect("text")),
+                _ => {}
+            }
+        }
+    });
+    assert!(shown.await.is_ok(), "no {end:?} after {text:?}, but {screen:?}");
+    screen.replace("\r\n", "\n")
+}
+
 /// Each name list of the first packet of the server, by its place in RFC 4253 section 7.1.
 pub async fn offered(mut stream: TcpStream) -> BTreeMap<&'static str, Vec<String>> {
     stream.write_all(b"SSH-2.0-OpenSSH_9.6\r\n").await.expect("banner");

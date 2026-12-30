@@ -1034,7 +1034,7 @@ fn test_sudo_runs_the_command_that_sudo_l_grants() {
         let out = sh.run(cmd);
         assert_eq!((out.exit_code, out.stdout.as_str()), (1, ""), "`{cmd}`");
         assert!(
-            out.stderr.contains("a terminal is required"),
+            out.stderr.ends_with("sudo: a password is required\n"),
             "`{cmd}`: {}",
             out.stderr
         );

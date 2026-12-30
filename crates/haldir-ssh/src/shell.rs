@@ -9,6 +9,7 @@ use tracing::debug;
 
 mod exec;
 mod history;
+mod password;
 
 use crate::canary_scan::scan_command_for_canary;
 use crate::config::now_unix_ms;
@@ -25,6 +26,7 @@ use crate::shell_parse::{
 use crate::shell_stage::deterministic_not_found;
 
 use history::History;
+pub(crate) use password::Asked;
 
 pub(crate) struct SessionShell {
     pub(crate) vfs: VirtualFs,
@@ -35,6 +37,9 @@ pub(crate) struct SessionShell {
     history: History,
     /// Which keys have been on the screen, see [`ShellHost::keys_in`].
     keys_seen: [bool; 3],
+    /// Of `sudo`, see [`password`].
+    asked: Option<Asked>,
+    sudo_is_open: bool,
     /// Of the line that runs, see [`Line`].
     has_terminal: bool,
     is_typed: bool,
@@ -62,6 +67,8 @@ impl SessionShell {
             seat,
             history: History::default(),
             keys_seen: [false; 3],
+            asked: None,
+            sudo_is_open: false,
             has_terminal: false,
             is_typed: false,
             turn_depth: 0,
@@ -132,7 +139,13 @@ impl SessionShell {
         let mut dirty = false;
         let mut budget = ScanBudget::new();
 
-        for (sep, seg) in split_command_chain(trimmed).into_iter().take(MAX_CHAIN_SEGMENTS) {
+        let mut chain = split_command_chain(trimmed);
+        if chain.len() == 1 && let Some(first) = self.begin_sudo(trimmed) {
+            (stdout, stderr) = first;
+            exit_code = 1;
+            chain.clear();
+        }
+        for (sep, seg) in chain.into_iter().take(MAX_CHAIN_SEGMENTS) {
             if (sep == ChainSep::And && exit_code != 0) || (sep == ChainSep::Or && exit_code == 0) {
                 continue;
             }
@@ -218,7 +231,7 @@ impl SessionShell {
     ) -> (ShellReply, bool) {
         let allowed_origin = state.policy().http.allowed_origin.clone();
         let Some(llm) = state.llm.as_ref() else {
-            return (deterministic_not_found(segment, &allowed_origin), false);
+            return (deterministic_not_found(segment, self.speaker(), &allowed_origin), false);
         };
 
         let actor_class = current_actor_class(state, actor_key);
@@ -233,7 +246,7 @@ impl SessionShell {
             )
         };
         let (LlmTier::Tier1Local | LlmTier::Tier2Deep, Some(res_id)) = (tier, reservation) else {
-            return (deterministic_not_found(segment, &allowed_origin), false);
+            return (deterministic_not_found(segment, self.speaker(), &allowed_origin), false);
         };
 
         let guard = RouterReservationGuard::new(&state.router, res_id, state.estimated_llm_tokens);
@@ -278,7 +291,7 @@ impl SessionShell {
             }
             Err(err) => {
                 debug!(error = %err, "SSH LLM simulation failed; degrading to Tier 0");
-                (deterministic_not_found(segment, &allowed_origin), false)
+                (deterministic_not_found(segment, self.speaker(), &allowed_origin), false)
             }
         }
     }
