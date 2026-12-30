@@ -1,4 +1,5 @@
 use super::CanaryId;
+use super::stealth_marks::{Mark, mark};
 use crate::decoys::{Object, list};
 
 /// Folders in which sites keep what their build made. The bait lies in one of them, below a hash of the node.
@@ -41,10 +42,10 @@ pub fn derive_stealth_bait_prefix(
             return trimmed.to_owned();
         }
     }
-    let digest = blake3::keyed_hash(node_secret, b"haldir-stealth-prefix-v2");
-    let [folder, len, hash @ ..] = digest.as_bytes();
+    let digest = mark(node_secret, Mark::Prefix);
+    let [folder, len, hash @ ..] = digest;
     let hash: String = hash.iter().take(5).map(|byte| format!("{byte:02x}")).collect();
-    let folder = STEALTH_BAIT_FOLDERS[usize::from(*folder) % STEALTH_BAIT_FOLDERS.len()];
+    let folder = STEALTH_BAIT_FOLDERS[usize::from(folder) % STEALTH_BAIT_FOLDERS.len()];
     // As long as the tools of the web cut their hashes.
     format!("{folder}/{}", hash.get(..6 + usize::from(len % 5)).unwrap_or(&hash))
 }
@@ -61,8 +62,8 @@ pub fn format_stealth_bait_path(prefix: &str, token: &str) -> String {
 
 /// How the `Link` header says that the bait belongs to the page: registered relations that no browser follows.
 pub fn stealth_link_rel(node_secret: &[u8; 32]) -> &'static str {
-    let digest = blake3::keyed_hash(node_secret, b"haldir-stealth-rel-v1");
-    ["describedby", "service-desc", "service-doc", "service-meta"][usize::from(digest.as_bytes()[0] % 4)]
+    let digest = mark(node_secret, Mark::Rel);
+    ["describedby", "service-desc", "service-doc", "service-meta"][usize::from(digest[0] % 4)]
 }
 
 /// A `Link` header (RFC 8288) to the bait.
@@ -72,30 +73,30 @@ pub fn format_stealth_link_header(rel: &str, stealth_path: &str) -> String {
 
 /// Name of the member that is added to JSON objects, and of the token and the path in it.
 pub fn stealth_json_names(node_secret: &[u8; 32]) -> [&'static str; 3] {
-    let digest = blake3::keyed_hash(node_secret, b"haldir-stealth-json-v1");
-    let [outer, inner, ..] = digest.as_bytes();
+    let digest = mark(node_secret, Mark::Json);
+    let [outer, inner, ..] = digest;
     let [id, path] = [["id", "ref"], ["token", "href"], ["key", "path"], ["rev", "src"]][usize::from(inner % 4)];
     [["_trace", "_debug", "_build", "_schema"][usize::from(outer % 4)], id, path]
 }
 
 /// Ways to keep a link away from the eyes, as guides to accessible pages recommend them.
 pub fn stealth_hidden_style(node_secret: &[u8; 32]) -> &'static str {
-    let digest = blake3::keyed_hash(node_secret, b"haldir-stealth-style-v1");
+    let digest = mark(node_secret, Mark::Style);
     [
         "position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden",
         "position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip:rect(0,0,0,0)",
         "display:none",
         "position:absolute;top:-10000px;height:1px;width:1px;overflow:hidden",
         "visibility:hidden;position:absolute;clip-path:inset(50%)",
-    ][usize::from(digest.as_bytes()[0] % 5)]
+    ][usize::from(digest[0] % 5)]
 }
 
 /// The bait link of a page. `hidden` works under every `Content-Security-Policy`, which can forbid `style` attributes, and stands on
 /// an element around the link because sites give their links a `display` of their own, which would undo it.
 pub fn stealth_hidden_link(node_secret: &[u8; 32], stealth_path: &str) -> String {
     let (label, style) = (stealth_anchor_label(node_secret), stealth_hidden_style(node_secret));
-    let digest = blake3::keyed_hash(node_secret, b"haldir-stealth-element-v1");
-    match digest.as_bytes()[0] % 4 {
+    let digest = mark(node_secret, Mark::Element);
+    match digest[0] % 4 {
         0 => format!("<span hidden><a href=\"{stealth_path}\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\" style=\"{style}\">{label}</a></span>"),
         1 => format!("<div aria-hidden=\"true\" hidden><a tabindex=\"-1\" rel=\"nofollow\" href=\"{stealth_path}\">{label}</a></div>"),
         2 => format!("<p hidden style=\"{style}\"><a rel=\"nofollow\" tabindex=\"-1\" aria-hidden=\"true\" href=\"{stealth_path}\">{label}</a></p>"),
@@ -106,10 +107,10 @@ pub fn stealth_hidden_link(node_secret: &[u8; 32], stealth_path: &str) -> String
 /// The JSON-LD of a page with the key in it, in one of the ways that schema.org has for it.
 pub fn stealth_json_ld(node_secret: &[u8; 32], key: &str) -> String {
     let (kind, name, key_name) = stealth_json_ld_metadata(node_secret);
-    let digest = blake3::keyed_hash(node_secret, b"haldir-stealth-jsonld-shape-v1");
+    let digest = mark(node_secret, Mark::JsonLdShape);
     let block = Object::new().with("@context", "https://schema.org").with("@type", kind).with("name", name);
     let value = || Object::new().with("@type", "PropertyValue");
-    match digest.as_bytes()[0] % 4 {
+    match digest[0] % 4 {
         0 => block.raw("additionalProperty", &list([value().with("name", key_name).with("value", key).end()])),
         1 => block.raw("identifier", &value().with("propertyID", key_name).with("value", key).end()),
         2 => block.with("identifier", format!("{key_name}:{key}")),
@@ -150,8 +151,8 @@ pub fn format_stealth_html_comment(
     token: &str,
     stealth_path: &str,
 ) -> String {
-    let digest = blake3::keyed_hash(node_secret, b"haldir-stealth-comment-v1");
-    match digest.as_bytes()[0] % 4 {
+    let digest = mark(node_secret, Mark::Comment);
+    match digest[0] % 4 {
         0 => format!("<!-- v:{token} ref:{stealth_path} -->"),
         1 => format!("<!-- rev:{token} schema:{stealth_path} -->"),
         2 => format!("<!-- manifest:{stealth_path} id:{token} -->"),
@@ -161,8 +162,8 @@ pub fn format_stealth_html_comment(
 
 /// Renders a node-varied neutral hidden-anchor label (zero fixed `"internal diagnostics"` string).
 pub fn stealth_anchor_label(node_secret: &[u8; 32]) -> &'static str {
-    let digest = blake3::keyed_hash(node_secret, b"haldir-stealth-anchor-v1");
-    match digest.as_bytes()[0] % 4 {
+    let digest = mark(node_secret, Mark::Anchor);
+    match digest[0] % 4 {
         0 => "manifest",
         1 => "schema",
         2 => "metadata",
@@ -172,8 +173,8 @@ pub fn stealth_anchor_label(node_secret: &[u8; 32]) -> &'static str {
 
 /// Type and name of the JSON-LD block, and what its key is called. None of these types is one that search engines check.
 pub fn stealth_json_ld_metadata(node_secret: &[u8; 32]) -> (&'static str, &'static str, &'static str) {
-    let digest = blake3::keyed_hash(node_secret, b"haldir-stealth-jsonld-v1");
-    match digest.as_bytes()[0] % 4 {
+    let digest = mark(node_secret, Mark::JsonLd);
+    match digest[0] % 4 {
         0 => ("WebPage", "Page", "apiKey"),
         1 => ("CreativeWork", "Content", "access-key"),
         2 => ("WebPageElement", "Client", "x-api-key"),

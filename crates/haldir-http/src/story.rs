@@ -1,5 +1,6 @@
 //! Tells a visitor about the invented company of this node, with keys that are theirs alone.
 
+use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
@@ -51,20 +52,21 @@ impl Stage {
 #[derive(Clone)]
 pub(crate) struct Reader {
     pub(crate) ip: IpAddr,
-    /// `None` if the configuration names it.
-    origin: Option<String>,
+    /// The host that they asked for, and whether over HTTPS. `None` if the configuration names the site.
+    site: Option<(HeaderValue, bool)>,
 }
 
 impl Reader {
     pub(crate) fn of(state: &HttpState, ctx: &RequestContext, uri: &Uri, headers: &HeaderMap) -> Self {
         // Nobody who left `http.allowed_origin` as it was has a site there. In a decoy it would give the node away.
         let is_named = !is_loopback(&state.policy().http.allowed_origin);
-        let origin = if is_named { None } else { visited_origin(state, ctx, uri, headers) };
-        Self { ip: ctx.client_ip, origin }
+        let site = if is_named { None } else { visited_site(state, ctx, uri, headers) };
+        Self { ip: ctx.client_ip, site }
     }
 
-    pub(crate) fn origin<'a>(&'a self, snap: &'a HttpConfigSnapshot) -> &'a str {
-        self.origin.as_deref().unwrap_or(&snap.policy.http.allowed_origin)
+    pub(crate) fn origin<'a>(&self, snap: &'a HttpConfigSnapshot) -> Cow<'a, str> {
+        let visited = self.site.as_ref().and_then(|(host, https)| Some((host.to_str().ok()?, https)));
+        visited.map_or(Cow::Borrowed(snap.policy.http.allowed_origin.as_str()), |(host, https)| Cow::Owned(format!("{}://{host}", if *https { "https" } else { "http" })))
     }
 }
 
@@ -73,18 +75,17 @@ fn is_loopback(origin: &str) -> bool {
     ["127.0.0.1", "localhost", "[::1]"].iter().any(|own| host.strip_prefix(own).is_some_and(|rest| matches!(rest.bytes().next(), None | Some(b':' | b'/'))))
 }
 
-fn visited_origin(state: &HttpState, ctx: &RequestContext, uri: &Uri, headers: &HeaderMap) -> Option<String> {
-    let host = visited_host(uri, headers)?;
-    let host = host.to_str().ok().filter(|host| host.len() <= 253 && host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b)))?;
+fn visited_site(state: &HttpState, ctx: &RequestContext, uri: &Uri, headers: &HeaderMap) -> Option<(HeaderValue, bool)> {
+    let host = visited_host(uri, headers).filter(|host| host.len() <= 253 && host.as_bytes().iter().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(b)))?;
     let told = headers.get("x-forwarded-proto").filter(|_| ctx.effective_peer_trusted).and_then(|v| v.to_str().ok());
     let https = told.map_or_else(|| state.tls_acceptor.load().is_some(), |proto| proto.eq_ignore_ascii_case("https"));
-    Some(format!("{}://{host}", if https { "https" } else { "http" }))
+    Some((host, https))
 }
 
 /// Has a decoy written for `reader`.
 pub(crate) fn tell<T>(state: &HttpState, snap: &HttpConfigSnapshot, reader: &Reader, write: impl FnOnce(&Story<'_>) -> T) -> T {
     let keys = ReaderKeys::of(&snap.canary_engine, &state.node_secret, reader.ip);
-    write(&Story { company: &state.stage.company, keys: &keys, now_ms: now_unix_ms(), origin: reader.origin(snap) })
+    write(&Story { company: &state.stage.company, keys: &keys, now_ms: now_unix_ms(), origin: &reader.origin(snap) })
 }
 
 /// A path of the internal API that only decoys name, another one for each `place` where it is written. Whoever follows it comes

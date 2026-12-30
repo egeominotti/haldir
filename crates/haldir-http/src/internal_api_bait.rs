@@ -94,7 +94,7 @@ pub(crate) fn maybe_handle_wp_users_decoy(
     let reader = Reader::of(state, ctx, uri, headers);
     let links = Links { authors: [&authors[0], &authors[1]], ..Links::default() };
     let mut answer = page(state, &snap, &reader, Page::WordpressUsers, &path, &links);
-    apply_tarpit_headers(answer.headers_mut(), "application/json; charset=UTF-8", None, rest_headers(reader.origin(&snap), 2, 1));
+    apply_tarpit_headers(answer.headers_mut(), "application/json; charset=UTF-8", None, rest_headers(&reader.origin(&snap), 2, 1));
     tracing::warn!(event = "wp_users_decoy", route = WP_REST_USERS_PATH, client_ip = %ctx.client_ip, "unauthenticated WP REST users recon intercepted");
     metrics::counter!("haldir_internal_api_decoys_total", "route" => "wp_rest_users").increment(1);
     note_list_read(state, ctx.actor_key.clone(), ctx, WP_REST_USERS_PATH, ids[0], Vec::new());

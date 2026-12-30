@@ -14,6 +14,7 @@ mod scan_match;
 mod slug;
 mod token;
 pub mod stealth;
+mod stealth_marks;
 mod types;
 
 pub(crate) use crypto::STATELESS_TOKEN_B64_LEN;
