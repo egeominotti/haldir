@@ -1,5 +1,5 @@
 use super::VirtualFs;
-use super::overlay::{EffectiveKind, read_file_in};
+use super::overlay::{Change, EffectiveKind, OverlayEntry, read_file_in};
 use super::path::{basename, join_child, parent_path};
 use super::seed_proc::{PROGRAMS, program_date};
 use crate::Moment;
@@ -83,15 +83,23 @@ impl VirtualFs {
         }
     }
 
-    /// When a file or folder changed the last time. What the visitor changed carries the time of his
-    /// login, because the time of each change is not stored.
+    /// When a file or folder changed the last time. A folder of the seed goes by what is new in it or
+    /// gone; to write into a file that was there changes only the file.
     pub(super) fn changed(&self, path: &str) -> Moment {
         let host = &self.host;
         let entries = &self.overlay.entries;
         let below = join_child(path, "");
-        let holds_change = entries.range(below.clone()..).take_while(|(key, _)| key.starts_with(&below)).any(|(key, _)| parent_path(key) == path);
-        if entries.contains_key(path) || holds_change {
-            return host.login;
+        if let Some(change) = entries.get(path) {
+            return change.at.min(self.now);
+        }
+        let is_new = |key: &str, change: &Change| !matches!(change.entry, OverlayEntry::File(_)) || !self.base.contains_key(key);
+        let inside = entries
+            .range(below.clone()..)
+            .take_while(|(key, _)| key.starts_with(&below))
+            .filter(|(key, change)| parent_path(key) == path && is_new(key, change))
+            .map(|(_, change)| change.at);
+        if let Some(at) = inside.max() {
+            return at.min(self.now);
         }
         let within = |dir: &str| path == dir || is_in(path, dir);
         let name = basename(path);

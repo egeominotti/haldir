@@ -13,6 +13,7 @@ impl VirtualFs {
     /// Moves the clock of the machine on. The time of the login stays.
     pub fn set_time(&mut self, now_ms: u64, has_terminal: bool) {
         self.now = Moment::at(now_ms / 1_000).max(self.host.login);
+        self.overlay.now = self.now;
         self.has_terminal = has_terminal;
         self.sessions = self.host.sessions(&self.others, self.now, has_terminal);
         let (host, now) = (&self.host, self.now);

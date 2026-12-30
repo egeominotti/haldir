@@ -93,7 +93,7 @@ impl VirtualFs {
     pub fn of_host(host: Arc<ShellHost>, now_ms: u64) -> Self {
         let mut vfs = Self {
             base: build_ubuntu_base(&host),
-            overlay: OverlayState::new(),
+            overlay: OverlayState::new(host.login),
             now: host.login,
             log_written: host.login,
             host,

@@ -229,9 +229,13 @@ impl VirtualFs {
         if !budget.spend(tree_size(&self.base, &self.overlay, &src)) {
             return Ok(());
         }
+        let changed = self.changed(&src);
         let transfer_tree = if is_move { move_tree } else { copy_tree };
         transfer_tree(&self.base, &mut self.overlay, &src, &dst)
             .map_err(|err| failed(err.errno_text()))?;
+        if is_move {
+            self.overlay.date(&dst, changed);
+        }
         transfer.created.insert(dst);
         Ok(())
     }

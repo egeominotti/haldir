@@ -1,6 +1,7 @@
 use super::access::READ;
 use super::overlay::{
-    EffectiveKind, effective_kind, ensure_parent_dirs, missing_errno, remove_recursive,
+    EffectiveKind, effective_kind, ensure_parent_dirs, missing_errno, read_file_in,
+    remove_recursive,
 };
 use super::parser::{OperandErrors, err_output};
 use super::path::{join_child, normalize_vfs_path, parent_path, path_depth};
@@ -95,13 +96,18 @@ impl VirtualFs {
         let mut errors = OperandErrors::default();
         for raw in args {
             let touched = self.resolve_new(cwd, raw).and_then(|path| {
-                if effective_kind(&self.base, &self.overlay, &path).is_some() {
-                    return Ok(());
-                }
+                let content = match effective_kind(&self.base, &self.overlay, &path) {
+                    Some(_) if self.overlay.entries.contains_key(&path) => {
+                        self.overlay.date(&path, self.now);
+                        return Ok(());
+                    }
+                    // Of the seed only a file of the visitor himself. The others are not his to change.
+                    Some(kind) if kind == EffectiveKind::Dir || self.permissions(&path, kind).1 != self.host.user => return Ok(()),
+                    Some(_) => read_file_in(&self.base, &self.overlay, &path).unwrap_or("").to_owned(),
+                    None => String::new(),
+                };
                 let depth = path_depth(&path);
-                self.overlay
-                    .write_file(path, String::new(), depth)
-                    .map_err(|err| err.errno_text())
+                self.overlay.write_file(path, content, depth).map_err(|err| err.errno_text())
             });
             if let Err(errno) = touched {
                 errors.fail(&format!("touch: cannot touch '{raw}': {errno}\n"));

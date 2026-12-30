@@ -561,3 +561,46 @@ fn everybody_has_a_terminal_of_his_own() {
     }
     assert!(met > 0, "no two sessions at once on any node");
 }
+
+/// A file has the time of its last change, not that of the login, also for a later session.
+#[test]
+fn a_changed_file_has_the_time_of_the_change() {
+    let mut sh = Session::on(&host(1, "ubuntu", NOW), NOW);
+    let at = |sh: &mut Session, minutes: u64, line: &str| {
+        sh.vfs.set_time((NOW + minutes * 60) * 1_000, true);
+        sh.run(line)
+    };
+    let listed = |minutes: u64| format!(" {} ", Moment::at(NOW + minutes * 60).listed(Moment::at(NOW + 9_000)));
+    at(&mut sh, 10, "mkdir /tmp/work");
+    at(&mut sh, 20, "echo a > /tmp/work/a");
+    at(&mut sh, 21, "echo a > /tmp/work/b");
+    at(&mut sh, 30, "echo b >> /tmp/work/a");
+    at(&mut sh, 40, "touch /tmp/work/b ~/.bashrc");
+    at(&mut sh, 50, "echo c > /tmp/work/c");
+    at(&mut sh, 60, "mv /tmp/work/c /tmp/c");
+    at(&mut sh, 70, "rm /etc/hostname");
+    let check = |sh: &mut Session| {
+        for (path, minutes) in [("/tmp/work/a", 30), ("/tmp/work/b", 40), ("/home/ubuntu/.bashrc", 40), ("/tmp/c", 50), ("/tmp/work", 60), ("/etc", 70)] {
+            let line = sh.run(&format!("ls -ld {path}"));
+            assert!(line.contains(&listed(minutes)), "{path}: {line}, not {}", listed(minutes));
+        }
+        // To write into a file does not change its folder.
+        assert!(!sh.run("ls -ld /home/ubuntu").contains(&listed(40)));
+    };
+    at(&mut sh, 80, "pwd");
+    check(&mut sh);
+    assert_eq!(sh.run("find /tmp/work/a -mmin +49 -mmin -51"), "/tmp/work/a\n");
+
+    let stored = serde_json::to_string(&sh.vfs.export_overlay()).unwrap();
+    let mut later = Session::on(&host(1, "ubuntu", NOW + 7_000), NOW + 7_000);
+    later.vfs.restore_overlay(&serde_json::from_str::<Vec<VfsDelta>>(&stored).unwrap()).unwrap();
+    later.vfs.set_time((NOW + 7_010) * 1_000, true);
+    check(&mut later);
+
+    // An older version has not stored any times.
+    let mut deltas = sh.vfs.export_overlay();
+    deltas.retain(|delta| !matches!(delta, VfsDelta::Times { .. }));
+    let mut later = Session::on(&host(1, "ubuntu", NOW + 7_000), NOW + 7_000);
+    later.vfs.restore_overlay(&deltas).unwrap();
+    assert!(later.run("ls -l /tmp/c").contains(&format!(" {} ", Moment::at(NOW + 7_000).listed(Moment::at(NOW + 7_000)))));
+}

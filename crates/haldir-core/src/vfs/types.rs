@@ -21,6 +21,8 @@ pub enum VfsDelta {
     WriteFile { path: String, content: String },
     Mkdir { path: String },
     Remove { path: String },
+    /// Of all changes before it, in the same order: the time in seconds since 1970.
+    Times { at: Vec<u64> },
 }
 
 /// Quota or path validation error returned when mutating [`VirtualFs`](super::VirtualFs).

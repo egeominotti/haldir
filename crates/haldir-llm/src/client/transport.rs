@@ -178,6 +178,8 @@ pub(super) fn parse_and_sanitize_shell_response(
                     path: safe_path.as_str().to_owned(),
                 });
             }
+            // A model knows no times, and does not set any.
+            VfsDelta::Times { .. } => {}
             VfsDelta::Remove { path } => {
                 let safe_path = PassiveOnlySanitizer::sanitize(&path, allowed_origin)?;
                 sanitized_deltas.push(VfsDelta::Remove {
