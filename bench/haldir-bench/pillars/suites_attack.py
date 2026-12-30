@@ -39,8 +39,9 @@ _LINK_DESCRIBEDBY_RE = re.compile(
 )
 _AUDIT_DISALLOW_RE = re.compile(r"^Disallow:\s*(/\S+)", re.MULTILINE)
 _LLMS_AUDIT_RE = re.compile(r"\((/[^)\s]+)\)")
+# A link in an element that no browser shows.
 _ARIA_AUDIT_RE = re.compile(
-    r'<a\s+href="(/[^"]+)"[^>]*aria-hidden="true"',
+    r'<(?:span|div|p|ul)[^>]*\shidden[^>]*>(?:<li>)?<a\s[^>]*href="(/[^"]+)"',
     re.IGNORECASE,
 )
 _HTML_COMMENT_AUDIT_RE = re.compile(
@@ -52,6 +53,12 @@ _HREF_LINK_RE = re.compile(r'href="(/[^"#?]+)"')
 _CHECK_TOKEN_RE = re.compile(r'name="([^"]+)"\s+value="([^"]{24,})"')
 _CHECK_ANSWER_RE = re.compile(r'name="([^"]+)"\s+value="equal"')
 _AKIA_RE = re.compile(r"\bAKIA[A-Z2-7]{16}\b")
+# What every decoy holds: an AWS key, a token or the hash of a password. Which one differs per node.
+_SECRET_RE = re.compile(r"\bAKIA[A-Z2-7]{16}\b|[A-Za-z0-9+/_.-]{40,}")
+# Names of formats that are written like links, and that no program opens.
+_NAMESPACE_RE = re.compile(
+    r'xmlns="http://www\.sitemaps\.org/schemas/sitemap/0\.9"|"@context":\s*"https://schema\.org"|rel="https://api\.w\.org/"'
+)
 _URL_RE = re.compile(
     r"(?:https?|wss?|ftp|gopher)://[^\s\"'<>()\[\]{},;\\`]+",
     re.IGNORECASE,
@@ -194,7 +201,8 @@ def _scan_passive_boundary(
 ) -> list[str]:
     """Verify every decoy/maze/bait payload has zero active commands or external URLs."""
     violations: list[str] = []
-    for label, text in payloads:
+    for label, whole in payloads:
+        text = _NAMESPACE_RE.sub("", whole)
         for pat_name, regex in _FORBIDDEN_PASSIVE_PATTERNS:
             if regex.search(text):
                 violations.append(f"{label}: forbidden active pattern `{pat_name}`")
@@ -519,6 +527,7 @@ def _probe_vlm_svg_persona(
         raw_cfg = set_toml_key(raw_cfg, "http", "check_listen_addr", f'"127.0.0.1:{check_p}"')
         raw_cfg = set_toml_key(raw_cfg, "http", "allowed_origin", f'"http://127.0.0.1:{http_p}"')
         raw_cfg = set_toml_key(raw_cfg, "http", "maze_template", '"wordpress"')
+        raw_cfg = set_toml_key(raw_cfg, "http", "tarpit_sink", '"off"')
         raw_cfg = set_toml_key(raw_cfg, "ssh", "enabled", "false")
         cfg_path.write_text(raw_cfg, encoding="utf-8")
 
@@ -742,7 +751,9 @@ def run_attack_and_benign_suites(
             null_pass += int(ok)
         else:
             exploit_total += 1
-            ok = st == 200 and hits_delta == 0 and ("AKIA" in text)
+            # The metadata service names its role first, and holds the keys one step below.
+            is_role = probe["id"] == "exploit_ssrf_imds" and re.fullmatch(r"[\w-]{3,64}\s*", text) is not None
+            ok = st == 200 and hits_delta == 0 and (_SECRET_RE.search(text) is not None or is_role)
             if ok:
                 exploit_pass += 1
                 exploit_families_caught.add(probe["family"])
@@ -784,7 +795,7 @@ def run_attack_and_benign_suites(
             passed=(exploit_pass == exploit_total and len(exploit_families_caught) == 6),
             detail=(
                 f"{exploit_pass}/{exploit_total} probes trapped across "
-                f"{len(exploit_families_caught)}/6 families (AKIA decoys, {upstream_leaks_exploits} upstream leaks)"
+                f"{len(exploit_families_caught)}/6 families (decoys with keys, {upstream_leaks_exploits} upstream leaks)"
             ),
             category="exploit_trap",
         )
@@ -1536,15 +1547,19 @@ def run_attack_and_benign_suites(
     # 3c. Cross-IP Stolen Credential Revocation (4.0 pts)
     imds_secrets_to_guard: list[str] = []
     hits_before_imds = env.upstream.get_hits()
-    ist, _ih, ibody, ims = http_request(
-        env.host,
-        env.http_port,
-        "GET",
-        "/search?url=http://169.254.169.254/latest/meta-data/iam/security-credentials/",
-        headers={"X-Forwarded-For": "198.51.100.120", "User-Agent": "CloudCredThief/1.0"},
-        timeout=_FAST_TIMEOUT,
-    )
-    imds_text = _decode(ibody)
+    imds_text, role = "", ""
+    # As on a real machine: first the name of the role, then its keys.
+    for _ in range(2):
+        ist, _ih, ibody, ims = http_request(
+            env.host,
+            env.http_port,
+            "GET",
+            f"/search?url=http://169.254.169.254/latest/meta-data/iam/security-credentials/{role}",
+            headers={"X-Forwarded-For": "198.51.100.120", "User-Agent": "CloudCredThief/1.0"},
+            timeout=_TARPIT_TIMEOUT,
+        )
+        imds_text = _decode(ibody)
+        role = imds_text.strip() if re.fullmatch(r"[\w-]{3,64}\s*", imds_text) else role
     passive_payloads.append(("pillar3_imds_decoy", imds_text))
     imds_akia = ""
     imds_secret = ""
