@@ -24,8 +24,8 @@ pub(crate) const SOURCEMAP_PATHS: [&str; 3] = [
     "/assets/app.js.map",
 ];
 
-pub(crate) const MCP_STATEFUL_DOMAIN: &str = "mcp-stateful";
-pub(crate) const AWS_CANARY_NAME: &str = "aws";
+const MCP_STATEFUL_DOMAIN: &str = "mcp-stateful";
+const AWS_CANARY_NAME: &str = "aws";
 
 pub(crate) fn is_graphql_introspection_path(path: &str) -> bool {
     path == "/graphql"
@@ -45,7 +45,7 @@ pub(crate) fn is_recon_bait_path(path: &str) -> bool {
     recon_page(path).is_some() || is_internal_api_decoy_path(path)
 }
 
-/// Registers the AWS key of the MCP decoys when it is not already present (preserving SQLite revocations).
+/// Registers the AWS key that the MCP decoys of older versions gave to everybody, so that whoever took it is still known.
 pub(crate) fn register_mcp_canaries(engine: &mut CanaryEngine, node_secret: &[u8; 32]) {
     let canary_id = deterministic_canary_id(node_secret, MCP_STATEFUL_DOMAIN, AWS_CANARY_NAME);
     if !engine.has_canary(canary_id) {

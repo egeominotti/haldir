@@ -8,6 +8,7 @@ mod dump;
 mod env;
 mod json;
 mod logs;
+pub mod mcp;
 mod metadata;
 mod page;
 mod pages;

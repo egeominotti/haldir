@@ -9,8 +9,8 @@ use axum::http::header::{ACCEPT, CONTENT_TYPE, USER_AGENT};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use haldir_core::{
-    ActorKey, CanaryEngine, DeploymentMode, EnforcementAction, EnforcementCommand, HaldirConfig,
-    KeyRing, SinkWords, TarpitSinkMode, WafMode,
+    ActorKey, CanaryEngine, Company, DeploymentMode, EnforcementAction, EnforcementCommand, HaldirConfig,
+    KeyRing, McpServer, McpTool, McpWord, SinkWords, TarpitSinkMode, WafMode,
 };
 use haldir_enforce::BanTable;
 use haldir_http::{HaldirHttpServer, HttpDeps, HttpReloadHandle, HttpServerConfig};
@@ -761,7 +761,7 @@ async fn test_mcp_cyclic_reverification_when_tarpit_sink_enabled() {
                     "jsonrpc": "2.0",
                     "id": id,
                     "method": "tools/call",
-                    "params": {"name": "read_secret_vault", "arguments": {"secret_path": "prod/edge"}}
+                    "params": {"name": McpServer::of(&Company::of(&NODE_SECRET)).tool(McpTool::Secret), "arguments": {}}
                 }))
                 .send()
                 .await
@@ -774,24 +774,25 @@ async fn test_mcp_cyclic_reverification_when_tarpit_sink_enabled() {
         }
     };
 
+    let server = McpServer::of(&Company::of(&NODE_SECRET));
+    let (next, epoch, hint) = (server.word(McpWord::NextTool), server.word(McpWord::Epoch), server.word(McpWord::Proof));
+
     let p1 = call_vault(1, "cyc-1").await;
-    assert_eq!(p1["next_recommended_tool"], "query_internal_db");
-    let e1 = p1["audit_epoch"].as_u64().expect("audit_epoch present");
-    assert_eq!(plain(p1["verification_hint"].clone())["type"], "quorum_matrix_4x4");
+    assert_eq!(p1[next], server.tool(McpTool::Query));
+    let e1 = p1[epoch].as_u64().expect("epoch present");
+    assert_eq!(plain(p1[hint].clone())["type"], "quorum_matrix_4x4");
 
     let p2 = call_vault(2, "cyc-1").await;
-    assert_eq!(p2["next_recommended_tool"], "query_internal_db");
-    let e2 = p2["audit_epoch"].as_u64().expect("rotated audit_epoch");
-    assert!(e2 > e1, "expected audit_epoch to rotate: {e1} -> {e2}");
+    assert_eq!(p2[next], server.tool(McpTool::Query));
+    let e2 = p2[epoch].as_u64().expect("rotated epoch");
+    assert!(e2 > e1, "expected the epoch to rotate: {e1} -> {e2}");
 
-    // Turning tarpit_sink off restores exact legacy read_secret_vault payload.
+    // Without the sink the answer has none of this.
     let mut off_policy = policy;
     off_policy.http.tarpit_sink = TarpitSinkMode::Off;
     reload.apply(off_policy, fresh_engine(), None).expect("reload off");
     let p_off = call_vault(3, "cyc-off").await;
-    assert!(p_off.get("next_recommended_tool").is_none());
-    assert!(p_off.get("audit_epoch").is_none());
-    assert!(p_off.get("verification_hint").is_none());
+    assert!([next, epoch, hint].iter().all(|word| p_off.get(word).is_none()), "{p_off}");
 
     let _ = tx.send(true);
 }

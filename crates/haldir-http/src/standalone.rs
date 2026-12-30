@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri, Version};
 use axum::response::Response;
 use axum::routing::{MethodRouter, get, post};
 use haldir_core::decoys::{Links, Page};
-use haldir_core::{CanaryEngine, CoreEffect, ExploitTrapKind, Observation, RegisteredCanary, normalize_path_cow};
+use haldir_core::{CoreEffect, ExploitTrapKind, Observation, normalize_path_cow};
 use haldir_enforce::BanVerdict;
 
 use crate::audit_log::AuditRequest;
@@ -23,7 +23,7 @@ use crate::mcp::{
     handle_legacy_messages, handle_legacy_sse, handle_mcp_delete, handle_mcp_get, handle_mcp_post,
 };
 use crate::note::{note_banned_request, note_decoy_read};
-use crate::persist::{deterministic_canary_id, evaluate_and_apply, now_unix_ms};
+use crate::persist::{evaluate_and_apply, now_unix_ms};
 use crate::recon_bait::mount_standalone_recon_routes;
 use crate::state::{HttpState, PeerInfo, RequestContext};
 use crate::stealth_bait::{attach_stealth_headers, mint_polymorphic_bait};
@@ -92,24 +92,6 @@ async fn handle_root(
         resp.headers_mut(), bait.link_header_value.as_ref(), bait.request_id_header_value.as_ref(),
     );
     resp
-}
-
-pub(crate) const STANDALONE_ENV_DOMAIN: &str = "standalone-env";
-pub(crate) const STANDALONE_ENV_NAME: &str = "aws";
-
-/// Derives and registers the deterministic standalone `/.env` AWS decoy keypair in `engine`
-/// only when not already registered (preserving prior revocations loaded from SQLite).
-pub fn register_standalone_env_canary(
-    engine: &mut CanaryEngine,
-    node_secret: &[u8; 32],
-) -> RegisteredCanary {
-    let canary_id = deterministic_canary_id(node_secret, STANDALONE_ENV_DOMAIN, STANDALONE_ENV_NAME);
-    let mut aws = engine.mint_aws_keypair(canary_id);
-    aws.created_at_ms = now_unix_ms();
-    if !engine.has_canary(canary_id) {
-        engine.register_static(aws.clone());
-    }
-    aws
 }
 
 /// Files that nobody gives away. With `http.exploit_traps` off no trap has caught who asks for them, and they get them all the same.

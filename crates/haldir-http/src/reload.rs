@@ -8,7 +8,6 @@ use tokio_rustls::TlsAcceptor;
 use crate::camouflage_probe::spawn_camouflage_probe;
 use crate::peer_sync::load_peer_verify_keys;
 use crate::recon_bait::register_mcp_canaries;
-use crate::standalone::register_standalone_env_canary;
 use crate::state::{CachedWebBait, HttpConfigSnapshot, HttpError, HttpState};
 use crate::tls::{load_peer_tls_acceptor, load_quic_server_config, load_tls_acceptor};
 
@@ -202,8 +201,8 @@ impl HttpReloadHandle {
     }
 }
 
-/// Sets the invented AWS account, by which every key that a decoy gives away is known, and registers the AWS keys that older
-/// versions wrote into `/.env` and into the MCP decoys, while preserving prior revocations.
+/// Sets the invented AWS account, by which every key that a decoy gives away is known, and registers the AWS key that the MCP
+/// decoys of older versions gave to everybody, while preserving prior revocations. The one in their `/.env` is in the database.
 pub(crate) fn register_policy_canaries(
     policy: &HaldirConfig,
     engine: &mut CanaryEngine,
@@ -214,9 +213,6 @@ pub(crate) fn register_policy_canaries(
         policy.mode,
         DeploymentMode::Standalone | DeploymentMode::ForwardAuth
     );
-    if standalone_like {
-        let _ = register_standalone_env_canary(engine, node_secret);
-    }
     if standalone_like || policy.http.inject_web_canaries {
         register_mcp_canaries(engine, node_secret);
     }
