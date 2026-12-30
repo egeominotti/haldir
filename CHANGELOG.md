@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Crawlers that obey `robots.txt` could end in a trap.** Haldir forbade only one trap path there. The links in pages, in the `Link` header, in `sitemap.xml`, `llms.txt` and `agent.json` lead to other ones, which the file allowed. A crawler for which the site has a group of its own (`User-agent: Googlebot`) did not see even that one rule. Every group now has `Disallow: <prefix>/`, which covers all traps of the node, in front of the rules of the site, which stay as they are. The one trap path stays in the file as bait for those who go where it tells them not to.
+- **A crawler with an older copy of `robots.txt`** was told by the site that the copy is still good, and never got the rules. Haldir always sends the whole file now.
+
+### Changed
+
+- **`http.bait_path_prefix`: crawlers are kept out of everything below it now.** If you set it to a path under which your site has real pages or files (`/assets`, for example), choose another one before you update, or search engines will not see them any more. Without the setting there is nothing to do.
+- **In `forward_auth` mode Haldir does not see `robots.txt`**, so you add the rule yourself: see "Anti-Filter Discovery Bait" in the documentation.
+
+### Removed
+
+- **`haldir report`: "Estimated Attacker Time Wasted"** and `estimated_attacker_time_wasted_secs` in the JSON output. It was the number of requests in the maze times three seconds, not a measurement.
+
+### Documentation
+
+- The documentation no longer promises "0.00% false positives". What was measured is 0 blocked of 150 benign requests from a script, which fits a true rate of up to about 2 % and says little about your site. The benchmark page explains that.
+- The papers behind the Cognitive Goal-Sink were read again. The figures now say what they were measured on, `142.4×` is `4.3–20.3×` in the current version of its paper, and two conclusions that the papers do not support are corrected. None of the figures measures Haldir.
+- `SECURITY.md` names `0.3.x` as the supported series instead of `0.1.x`.
+
 ## [0.3.17] - 2026-12-30
 
 Update if you use the optional WAF (`[waf] enabled = true`), above all from 0.3.16: that version took some ordinary texts for attacks. Two reviewers who had not written the new rules read them, and found what the tests had not shown.

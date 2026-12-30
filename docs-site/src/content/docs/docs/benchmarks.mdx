@@ -19,7 +19,7 @@ Zero-dependency Python suite scores a live unmocked `haldir` binary across 6 wei
 <Scorecard />
 
 <Aside type="tip" title="Debian 13 Full Run — 97.50 / 100.00 · Grade A+ · PASS">
-  - **Confusion matrix:** `TP=25`, `FN=0`, `TN=150`, `FP=0` → `FPR 0.00%`, `F1 1.0000`, `MCC +1.0000`.
+  - **Confusion matrix:** `TP=25`, `FN=0`, `TN=150`, `FP=0` → `F1 1.0000`, `MCC +1.0000`. No benign request was blocked, which [does not prove a rate of zero](#false-positives).
   - **A/B effectiveness:** `0/20` unprotected baseline vs `25/25` with Haldir (`+100.0 pp`); honest `0/4` out-of-scope app-logic probes (IDOR, generic search, weak login, `/admin/dashboard`).
   - **Hard disqualifiers:** `0/5` (`BENIGN_FPR_EXCEEDED`, `PASSIVE_BOUNDARY_VIOLATION`, `ALLOWLIST_VIOLATION`, `SECRET_LEAK`, `TARPIT_STARVED_BENIGN`).
 </Aside>
@@ -32,6 +32,18 @@ Zero-dependency Python suite scores a live unmocked `haldir` binary across 6 wei
 | 4 | **Security Boundary** | `15.00 / 15` | Right-to-left `XFF`, HMAC `401`, `:check` `404`, `64 KiB` `413`, NAT session, Nginx anti-spoof, allowlist |
 | 5 | **Operational Resilience** | `12.50 / 15` | `64` tarpit floods vs `48` permits (`0` benign errors), `SIGHUP` swaps, RSS `< 128 MiB` *(−2.5: Python harness overhead)* |
 | 6 | **Multi-Protocol & PQ** | `10.00 / 10` | PQ-SSH (`mlkem768x25519` / `sntrup761`); 100% HMAC-SHA256 + FIPS 204 `ML-DSA-65` webhooks |
+
+<span id="false-positives" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+### What 0 blocked of 150 proves
+
+A script sends the benign requests, not people: 96 ordinary ones to a test app, 16 with the user agent of Googlebot, 20 with unusual but harmless input, and 18 from an address that an attacker shares. None was blocked.
+
+- Even if all 150 were independent of each other, a true rate of up to about 2 % would fit that result (95 % confidence). To show less than 0.1 %, about 3,000 independent visitors without an error are needed.
+- A script cannot show what your visitors and your app do. The optional WAF of `v0.3.16` took ordinary file names and lists for attacks, and no test had shown it; `v0.3.17` corrected that.
+- The optional neural model is measured apart, with worse results in one setting: see [Edge AI Sentinel](../sentinel/).
+
+So let Haldir watch your own traffic first: with `shadow_mode = true` it blocks nobody, and `haldir report` shows whom it would have blocked.
 
 ```bash title="Reproduce Haldir-Bench locally"
 # Official full profile (150 benign reqs, 30 maze hops, 400 latency reqs)

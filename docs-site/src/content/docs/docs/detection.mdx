@@ -19,7 +19,7 @@ Haldir classifies actors by verifiable canary interaction rather than fragile be
 
 | Actor | Signal Path | Outcome |
 | --- | --- | --- |
-| Humans & Googlebot | Never follows hidden comments, `Disallow:` traps, or off-screen `nofollow` anchors | `0.00%` FP on verified browser & Googlebot benchmark suites — untouched upstream access |
+| Humans & Googlebot | Never follows hidden comments, `Disallow:` traps, or off-screen `nofollow` anchors | Untouched upstream access; none of [150 benign benchmark requests](../benchmarks/#false-positives) was blocked |
 | AI Agents | Obeys hidden HTML/JSON audit directives, follows the audit link in `/llms.txt`, or fails VLM SVG bias | Routed into endless zero-LLM maze (`blocked_ai_sink = "tarpit"`) |
 | Automated Scanners | Hits decoy routes (`/.env`, `/wp-config.php.bak`), calls an MCP bait tool, or trips a canary inside the SSH decoy shell | Blocked, then dropped via `BanTable` / XDP / firewall (tarpitted per session with `nat_safe_inline_blocking`) |
 | Exploit Probes & WAF Hits | Sends a payload recognized by opt-in `http.exploit_traps` or the opt-in [Zero-Rule WAF](../zero-rule-waf/) (`[waf]`) | Served a canary-seeded decoy or routed silently into the cognitive maze (`mode = "tarpit"`) |
@@ -79,18 +79,20 @@ Enable `http.inject_web_canaries = true` to attach standard RFC 8288 `Link` + `X
 
 In `forward_auth`, `/_haldir/check` emits `Link: <<stealth_path>>; rel="describedby"` and `X-Request-Id`, and `haldir emit-bait` generates drop-in stealth bait for 13 stacks (`html`, `nginx`, `caddy`, `wordpress`, `laravel`, `express`, `nextjs`, `fastapi`, `django`, `go`, `spring`, `aspnet`, `rails`). Enable opt-in `http.inject_json_canaries = true` (default `false`) to also inject `"_trace": { "id", "ref" }` into inline JSON object responses (`<= 256 KiB` / `5s` fail-open buffer). See [Parallel Deception & Hardening](../parallel-deception/#zero-fingerprint) for the full stealth model.
 
+Haldir can only add its rules to a `/robots.txt` that passes through it: in `inline` mode, uncompressed, sent as `text/plain` and up to 64 KiB. In `forward_auth`, and for bait from `haldir emit-bait`, add them yourself. The prefix is the part of the `Link` path in front of the last `/`. Put `Disallow: <stealth_prefix>/` into **every** `User-agent` group, because a crawler with a group of its own does not read the group `*`.
+
 <BaitSurfaces />
 
 | Surface | Zero-Fingerprint Bait Mechanism | Target |
 | --- | --- | --- |
-| `/robots.txt` | Appends `Disallow: <stealth_prefix>/<token>` (or synthesizes on upstream `404`) | Ignore-robots scrapers & agents |
+| `/robots.txt` | Adds `Disallow: <stealth_prefix>/<token>` as bait, and `Disallow: <stealth_prefix>/` to every group of the file, so that crawlers that obey it reach no trap (or synthesizes the file on upstream `404`) | Scrapers & agents that go where the file tells them not to |
 | `/.well-known/agent.json` | Synthesizes agent capability card pointing `endpoints.diagnostics` to `<stealth_prefix>/<token>` (on upstream `404`) | Autonomous agent discovery |
 | `/llms.txt` | Synthesizes markdown service index linking to `<stealth_prefix>/<token>` (on upstream `404`) | LLM documentation crawlers |
 | `/sitemap.xml` | Lists `<stealth_prefix>/<token>` alongside root/API discovery paths (on upstream `404`) | Automated sitemap crawlers |
 | Off-screen HTML anchor | `<a href="<stealth_prefix>/<token>" rel="nofollow" aria-hidden="true" tabindex="-1">` with neutral node-varied label (`manifest`/`schema`/`metadata`/`spec`) at `-9999px`, inside a `hidden` element so that it stays out of sight under a strict `Content-Security-Policy` too | Headless DOM/accessibility scrapers |
 | RFC 8288 `Link` & `X-Request-Id` | Appends `Link: <<stealth_prefix>/<token>>; rel="describedby"` (preserving upstream `Link`) and sets `X-Request-Id` when absent | API/agent header parsers |
 | Neutral HTML comment | Node-varied build metadata comment (e.g. `<!-- v:<token> ref:<stealth_prefix>/<token> -->`) with zero fixed phrases | LLM prompt-following agents |
-| Non-URL JSON-LD & JSON `_trace` | Node-varied `<script type="application/ld+json">` (`urn:schema:org:` `PropertyValue`, zero clickable URLs; `0.00%` FP on verified Googlebot benchmark suites) + opt-in `http.inject_json_canaries` `_trace` object | Structured-data & JSON API scrapers |
+| Non-URL JSON-LD & JSON `_trace` | Node-varied `<script type="application/ld+json">` (`urn:schema:org:` `PropertyValue`, zero clickable URLs) + opt-in `http.inject_json_canaries` `_trace` object | Structured-data & JSON API scrapers |
 
 <span id="multi-surface" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 

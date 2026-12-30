@@ -4,7 +4,7 @@ Concise subsystem product specifications and acceptance criteria. Detailed secur
 
 ## 1. Deception Engine & Zero-LLM Cognitive Tarpit
 
-- **Goal**: Trap autonomous AI agents, scanners, and exploiters at zero LLM inference cost while keeping legitimate humans and search crawlers (e.g., Googlebot) at `0.00%` false-positive rate.
+- **Goal**: Trap autonomous AI agents, scanners, and exploiters at zero LLM inference cost without blocking legitimate humans and search crawlers (e.g., Googlebot).
 - **Core Capabilities**:
   - Pure Sans-IO deterministic state machine (`haldir-core::classifier`) with strict allowlist precedence (`allowlist_cidrs`) and `shadow_mode` parity.
   - Zero-LLM deterministic graph (`blake3` + `ChaCha8Rng`) with 5 vertical maze templates (`enterprise`, `wordpress`, `openapi`, `graphql`, `admin`) plus opt-in `auto_camouflage` mirroring upstream branding without SSRF or redirect following.

@@ -79,12 +79,14 @@ Verified in CI (`formal-kani` job) and locally via `cargo kani -p haldir-core &&
 
 ## 7. Scientific References (Cognitive Goal-Sink Tarpit)
 
-1. Ayzenshteyn, Weiss, Mirsky — *"Cloak, Honey, Trap: Proactive Defenses Against LLM Agents"* (**USENIX Security ’25**): passive cognitive loops and 5-layer trap composition (100% stop rate across 11 CTF machines; single-trap `55–67%` -> `> 95%` layered).
-2. Kumar et al. — *"OverThink: Slowdown Attacks on Reasoning LLMs"* (`arXiv:2502.02542`): finite self-verifiable constraint/MDP puzzles amplifying reasoning tokens `13×–46×` (`> 20,000` hidden thinking tokens).
-3. *"Overthinking Loops in Agents: A Structural Risk via MCP Tools"* (`arXiv:2602.14798`): cyclic multi-endpoint and MCP tool schemas driving up to `142.4×` agent overthinking amplification.
-4. Beltrán-López et al. — *"Adaptive LLM-Driven Honeypots vs. LLM-Driven Attackers: Does Narrative Coherence Improve Deception?"* (`arXiv:2611.22589`, `1,150` sessions, 16 model pairs): mutually referential narrative chains (`4.1×` dwell time `40 -> 165` median actions; abandonment `86% -> 52%`).
-5. *"AgentTrap: Stateful Feedback Deception against Autonomous Penetration Testing Agents"* (`arXiv:2610.02869`, 8 agents): behavior-guided stateful escalation (`M4` > `M3` > `M2`; real-target ASR `95.8% -> 79.2%`).
-6. Xie et al. — *"LLM-Based Penetration Testing in the Presence of Honeypots"* (`arXiv:2609.08093` / MDPI 2026): honeypot-detector-equipped budgeted probing driving our `stealth` anti-goal (no off-narrative artifacts on request #1).
+The figures are those of the papers, from laboratories; none of them measures Haldir. What each paper does and does not show is in `docs-site/src/content/docs/docs/parallel-deception.mdx` (Scientific References).
+
+1. Ayzenshteyn, Weiss, Mirsky — *"Cloak, Honey, Trap: Proactive Defenses Against LLM Agents"* (**USENIX Security ’25**): with the defenses two agents got through none of 11 CTF machines (hard ones they did not solve without them either); a single trap that is read works in `55–68%`; `> 95%` for five traps is computed, not measured; the loop trap is not part of the comparison.
+2. Kumar et al. — *"OverThink: Slowdown Attacks on Reasoning LLMs"* (`arXiv:2502.02542`): decoy problems with many steps to check raise reasoning tokens up to `46×` in question answering, at most `2.8×`, `4.3×` and `12.7×` in three coding agents.
+3. Lee et al. — *"Overthinking Loops in Tool-Using LLM Agents: Structural Cost Amplification via MCP Tool Registries"* (`arXiv:2602.14798`, EACL 2027 Findings): circular tools in the agent's own MCP registry raise token use by `4.3–20.3×` (`142.4×` stood only in the first version).
+4. Beltrán-López et al. — *"Adaptive LLM-Driven Honeypots vs. LLM-Driven Attackers: Does Narrative Coherence Improve Deception?"* (`arXiv:2611.22589`, `1,150` SSH sessions): coherent decoys, advanced simulated attackers: median `40 -> 165` commands, abandonment `86% -> 52%`, nearly always from loss of interest and not from detection.
+5. Wang, Yu, Sun — *"AgentTrap: Stateful Feedback Deception against Autonomous Penetration Testing Agents"* (`arXiv:2610.02869`): break-ins `46/48` without a defense, `44/48` static, `43/48` fixed steps, `38/48` reactive, partly by obtaining the attacker's API key, which Haldir excludes.
+6. Xie et al. — *"LLM-Based Penetration Testing in the Presence of Honeypots"* (`arXiv:2609.08093`): attackers that leave hosts with templated, inconsistent or stateless answers; reason for the `stealth` anti-goal.
 7. Burgiel (1997) — *"How to lose at Tetris"* & Hatetris depth-1 minimax: alternating `S`/`Z` guaranteed top-out paired with worst-piece depth-1 minimax (`score <= 9,980 < 10,000`).
 
 ## 8. Scientific References (Haldir Sentinel Trainer v4)

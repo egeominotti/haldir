@@ -2,6 +2,17 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## What the Documentation Claimed, and `robots.txt` (Unreleased)
+
+The papers that the project cites and about 200 more were read to find out what is missing. Before anything new, what was wrong is corrected. `CHANGELOG.md` has the list.
+
+- **`robots.txt` forbade one trap and allowed the others.** Tokens change per page and minute, so a rule for one path protects nobody. `robots_bait.rs` puts the prefix of all traps into every group. The lines stand in front of the first rule of a group, never between two names: with `User-agent: a`, `Crawl-delay: 1`, `User-agent: b`, `Disallow: /x`, a line behind the first name would take the rule of the site away from `a`.
+- **Checked with the parsers of Google (`google/robotstxt`) and Python 3.13**, five site files, three crawlers, four traps: the published `v0.3.17` let them into all of them, now Google's parser allows none and no rule of the site changes. One case remains with Python: it ends a group at `Crawl-delay`, so in the file above `a` has no rule at all, neither ours nor the one of the site.
+- **A copy that a crawler already has** was confirmed by the site (`304`), which knows nothing of these rules. The question is taken out of the request for this one file.
+- **`forward_auth` and `emit-bait` remain manual**: Haldir does not see the file there. The documentation says what to add.
+- **Zero errors in 150 requests is no rate of zero** (up to about 2 %). Put the number of trials next to every rate. Benign requests from a script are not visitors: the real rate has not been measured.
+- **Read a paper before citing it, and its current version.** Four of six did not say what the documentation said of them.
+
 ## The New WAF Rules Read by Others (`v0.3.17`)
 
 `v0.3.16` was published after every measurement was green. Two reviewers who had not written the rules then read them and found 18 points, among them false alarms on file names (`2024-document.pdf`) and a scan (since `v0.3.15`) whose time grew with the square of the input (`2016$` repeated: 1.7 s for 64 KiB).

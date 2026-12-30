@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| `0.1.x` | Yes |
-| `< 0.1.0` | No |
+| `0.3.x` | Yes, in the latest release |
+| `< 0.3.0` | No |
 
 ## Reporting a Vulnerability
 
@@ -38,7 +38,7 @@ Prebuilt release artifacts (`SHA256SUMS` and Sigstore build provenance attestati
 1. Download and inspect the pinned release tag before running any installer:
 
 ```bash
-TAG=v0.1.0
+TAG=v0.3.17   # the release that you install
 curl -fsSLO "https://github.com/egeominotti/haldir/releases/download/${TAG}/install.sh"
 less install.sh
 sh install.sh --version "$TAG" --verify-attestation
