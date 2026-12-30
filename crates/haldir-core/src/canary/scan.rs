@@ -39,6 +39,10 @@ impl CanaryEngine {
             return Some(m);
         }
 
+        if let Some(author) = self.scan_author(canonical_path) {
+            return Some(author);
+        }
+
         let mut semantic_match: Option<CanaryMatch> = None;
 
         if canonical_path.len() >= STATELESS_TOKEN_B64_LEN {
@@ -65,6 +69,10 @@ impl CanaryEngine {
                 self.match_credential(value.trim(), "x_api_key")
             } else if name.eq_ignore_ascii_case("x-auth-token") {
                 self.match_credential(value.trim(), "x_auth_token")
+            } else if name.eq_ignore_ascii_case("api-key") {
+                self.match_credential(value.trim(), "api_key")
+            } else if name.eq_ignore_ascii_case("x-access-token") {
+                self.match_credential(value.trim(), "x_access_token")
             } else if name.eq_ignore_ascii_case("private-token") {
                 self.match_credential(value.trim(), "private_token")
             } else if name.eq_ignore_ascii_case("x-vault-token") {

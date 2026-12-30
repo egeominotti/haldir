@@ -9,7 +9,7 @@ use haldir_core::{
     ActorKey, ActorState, AdaptiveRateGuard, CanaryEngine, CanaryKind, CognitiveTarpit, DEFAULT_HTTP_API_KEY_SCOPE,
     DEFAULT_HTTP_SEMANTIC_SCOPE, HaldirConfig, HttpConfig, LoginAttemptGuard, McpSessionProgress,
     PassiveOnlySanitizer, RouterState, ScriptProbeGuard, derive_stealth_bait_prefix, format_stealth_bait_path,
-    format_stealth_html_comment, format_stealth_link_header,
+    format_stealth_html_comment, format_stealth_link_header, stealth_link_rel,
 };
 use haldir_enforce::{BanTable, ReleaseDesk};
 use haldir_llm::DeceptionLlm;
@@ -25,6 +25,7 @@ use crate::inline_permit::InlineBulkhead;
 use crate::memory_room::{Memory, MemoryInUse};
 use crate::persist::deterministic_canary_id;
 use crate::sentinel_client::SentinelHandle;
+use crate::story::Stage;
 use crate::waf_log::WafDetectionLog;
 
 const DEFAULT_PROXY_V2_TIMEOUT_MS: u64 = 250;
@@ -55,10 +56,7 @@ pub enum HttpError {
     #[error("invalid HTTP server configuration: {0}")]
     InvalidConfig(String),
     #[error("failed to bind listener `{addr}`: {source}")]
-    Bind {
-        addr: String,
-        #[source] source: std::io::Error,
-    },
+    Bind { addr: String, #[source] source: std::io::Error },
     #[error("listener i/o error: {0}")]
     Io(#[from] std::io::Error),
     #[error("failed to build upstream HTTP client: {0}")]
@@ -226,6 +224,7 @@ pub(crate) struct HttpState {
     pub(crate) waf_login_guard: Arc<Mutex<LoginAttemptGuard>>,
     pub(crate) sentinel: Option<SentinelHandle>,
     pub(crate) waf_log: Arc<WafDetectionLog>,
+    pub(crate) stage: Arc<Stage>,
 }
 
 impl HttpState {
@@ -259,6 +258,7 @@ pub(crate) struct CachedWebBait {
     pub(crate) html_comment: String,
     pub(crate) json_ld_api_key: String,
     pub(crate) link_header: String,
+    pub(crate) link_rel: &'static str,
 }
 
 impl CachedWebBait {
@@ -286,13 +286,14 @@ impl CachedWebBait {
         let html_comment = PassiveOnlySanitizer::sanitize(&raw_comment, &http_cfg.allowed_origin)
             .map(|safe| safe.as_str().to_owned())
             .unwrap_or_default();
-        let link_header = format_stealth_link_header(&audit_path);
+        let link_header = format_stealth_link_header(stealth_link_rel(node_secret), &audit_path);
         Self {
             bait_prefix,
             audit_path,
             html_comment,
             json_ld_api_key,
             link_header,
+            link_rel: stealth_link_rel(node_secret),
         }
     }
 }

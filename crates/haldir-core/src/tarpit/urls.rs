@@ -229,17 +229,3 @@ pub(super) fn is_allowed_http_origin(
         }
     })
 }
-
-pub(super) fn build_same_origin_url(allowed_origin: &str, path: &str) -> String {
-    let trimmed = allowed_origin.trim().trim_end_matches('/');
-    if let Some(origin) = parse_origin(trimmed)
-        && let Some(scheme) = origin.scheme
-    {
-        let port_suffix = match (scheme.as_str(), origin.port) {
-            ("http", Some(80)) | ("https", Some(443)) | (_, None) => String::new(),
-            (_, Some(p)) => format!(":{p}"),
-        };
-        return format!("{scheme}://{}{port_suffix}{path}", origin.host);
-    }
-    path.to_owned()
-}

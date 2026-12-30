@@ -4,7 +4,7 @@ use std::path::Path;
 use clap::ValueEnum;
 use haldir_core::{
     HaldirConfig, derive_stealth_bait_prefix, format_stealth_bait_path,
-    format_stealth_html_comment, format_stealth_link_header, stealth_anchor_label,
+    format_stealth_html_comment, format_stealth_link_header, stealth_anchor_label, stealth_hidden_style, stealth_link_rel,
 };
 
 use crate::error::CliError;
@@ -16,7 +16,7 @@ const DEFAULT_ANCHOR_LABEL: &str = "manifest";
 /// Target backend stack / proxy format for `haldir emit-bait`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum BaitFormat {
-    /// Raw HTML `<link rel="describedby">`, neutral comment, and off-screen aria-hidden anchor.
+    /// Raw HTML `<link>`, neutral comment, and off-screen aria-hidden anchor.
     Html,
     /// Nginx `sub_filter` + `add_header Link` drop-in (works for ANY backend without app code).
     Nginx,
@@ -63,29 +63,44 @@ impl BaitFormat {
     ];
 }
 
+/// How the bait of a node reads. The daemon uses the same words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaitText { pub path: String, pub comment: String, pub label: &'static str, pub rel: &'static str, pub style: &'static str }
+
+impl BaitText {
+    pub fn of(node_secret: &[u8; 32], cfg: &HaldirConfig, token: &str) -> Self {
+        let path = format_stealth_bait_path(&derive_stealth_bait_prefix(node_secret, cfg.http.bait_path_prefix.as_deref()), token);
+        Self {
+            comment: format_stealth_html_comment(node_secret, token, &path), path,
+            label: stealth_anchor_label(node_secret), rel: stealth_link_rel(node_secret), style: stealth_hidden_style(node_secret),
+        }
+    }
+
+    /// For an example that belongs to no node.
+    pub fn example(token: &str) -> Self {
+        let path = format_stealth_bait_path(DEFAULT_STEALTH_PREFIX, token);
+        Self { comment: format!("<!-- v:{token} ref:{path} -->"), path, label: DEFAULT_ANCHOR_LABEL, rel: "describedby", style: "display:none" }
+    }
+
+    pub fn link_header(&self) -> String { format_stealth_link_header(self.rel, &self.path) }
+}
+
 /// Renders a strictly passive, zero-dependency canary bait snippet for `format` using `token`
 /// and neutral default stealth framing.
 pub fn render_bait_snippet(format: BaitFormat, token: &str) -> String {
-    let stealth_path = format_stealth_bait_path(DEFAULT_STEALTH_PREFIX, token);
-    let comment = format!("<!-- v:{token} ref:{stealth_path} -->");
-    render_bait_snippet_with(format, token, &stealth_path, &comment, DEFAULT_ANCHOR_LABEL)
+    render_bait_snippet_with(format, &BaitText::example(token))
 }
 
 /// Renders a strictly passive, zero-dependency canary bait snippet for `format` using
 /// node-derived stealth path, neutral HTML comment, and off-screen anchor label.
-pub fn render_bait_snippet_with(
-    format: BaitFormat,
-    token: &str,
-    stealth_path: &str,
-    comment: &str,
-    anchor_label: &str,
-) -> String {
-    let link_value = format_stealth_link_header(stealth_path);
+pub fn render_bait_snippet_with(format: BaitFormat, bait: &BaitText) -> String {
+    let BaitText { path: stealth_path, comment, label: anchor_label, rel, style } = bait;
+    let link_value = bait.link_header();
     let link_escaped = link_value.replace('"', "\\\"");
     match format {
-        BaitFormat::Wordpress => render_wp_mu_plugin_with(token, stealth_path, comment),
+        BaitFormat::Wordpress => render_wp_mu_plugin_with(bait),
         BaitFormat::Html => format!(
-            "<link rel=\"describedby\" href=\"{stealth_path}\">\n{comment}\n<span hidden><a href=\"{stealth_path}\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\" style=\"position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden\">{anchor_label}</a></span>\n"
+            "<link rel=\"{rel}\" href=\"{stealth_path}\">\n{comment}\n<span hidden><a href=\"{stealth_path}\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\" style=\"{style}\">{anchor_label}</a></span>\n"
         ),
         BaitFormat::Nginx => format!(
             "# Include in the `location` block that has `proxy_pass` (works for ANY backend without app code).\n\
@@ -239,12 +254,7 @@ pub fn emit_bait(
     output: Option<&Path>,
 ) -> Result<String, CliError> {
     let (token, node_secret) = derive_wp_semantic_token_and_secret(config_path, cfg)?;
-    let prefix = derive_stealth_bait_prefix(&node_secret, cfg.http.bait_path_prefix.as_deref());
-    let stealth_path = format_stealth_bait_path(&prefix, &token);
-    let comment = format_stealth_html_comment(&node_secret, &token, &stealth_path);
-    let anchor_label = stealth_anchor_label(&node_secret);
-    let rendered =
-        render_bait_snippet_with(format, &token, &stealth_path, &comment, anchor_label);
+    let rendered = render_bait_snippet_with(format, &BaitText::of(&node_secret, cfg, &token));
     if let Some(out_path) = output {
         if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|err| CliError::io(parent, err))?;

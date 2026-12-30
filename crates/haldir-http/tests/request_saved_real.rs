@@ -108,8 +108,10 @@ async fn a_hidden_link_is_saved_without_its_token() {
     let trap = link.split(['<', '>']).nth(1).expect("path").to_owned();
     site.ask("50.0.0.2", "GET", &trap).await;
     let events = site.saved(1).await;
-    let (prefix, token) = trap.rsplit_once('/').expect("token");
-    assert_eq!(request_of(&events[0]), serde_json::json!({"method": "GET", "path": format!("{prefix}/[redacted]")}), "{}", events[0]);
+    let (folder, token) = (trap.split('/').nth(1).expect("folder"), trap.rsplit('/').next().expect("token"));
+    // The hash of the folder may look like a token as well.
+    let saved = request_of(&events[0])["path"].as_str().expect("path").to_owned();
+    assert!(saved.starts_with(&format!("/{folder}/")) && saved.ends_with("/[redacted]"), "{}", events[0]);
     assert!(!events[0].contains(token), "{}", events[0]);
 }
 

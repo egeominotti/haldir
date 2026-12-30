@@ -80,6 +80,11 @@ pub struct CoordinatedCampaign {
 /// shared canonical IP or shared cryptographic `canary_id` (cross-IP stolen canary replay).
 /// Ban copies received from peers and bans typed by an operator are left out.
 pub fn correlate_audit_records(records: &[AuditRecord]) -> Vec<CoordinatedCampaign> {
+    correlate_linked_records(records, &[])
+}
+
+/// `links` are pairs of addresses that belong together, because one took a planted key and the other one used it.
+pub fn correlate_linked_records(records: &[AuditRecord], links: &[(IpAddr, IpAddr)]) -> Vec<CoordinatedCampaign> {
     if records.is_empty() {
         return Vec::new();
     }
@@ -88,6 +93,7 @@ pub fn correlate_audit_records(records: &[AuditRecord]) -> Vec<CoordinatedCampai
     let mut dsu = DisjointSet::new(records.len());
     let mut ip_first: HashMap<IpAddr, usize> = HashMap::new();
     let mut canary_hits: HashMap<CanaryId, (KillChainLayer, bool, Vec<usize>)> = HashMap::new();
+    let mut readers: HashMap<CanaryId, BTreeSet<IpAddr>> = HashMap::new();
 
     for (idx, ev) in records.iter().enumerate().filter(|(_, ev)| is_detection(ev)) {
         if let Some(ip) = ev.actor.ip().map(canonical_ip) {
@@ -102,10 +108,19 @@ pub fn correlate_audit_records(records: &[AuditRecord]) -> Vec<CoordinatedCampai
                 entry.1 = true;
             }
             entry.2.push(idx);
+            if matches!(layer, KillChainLayer::InternalApiDecoy | KillChainLayer::DecoyService) {
+                readers.entry(id).or_default().extend(ev.actor.ip().map(canonical_ip));
+            }
         }
     }
-    for (_, multi_layer, idxs) in canary_hits.into_values() {
+    for (from, to) in links {
+        if let (Some(&a), Some(&b)) = (ip_first.get(&canonical_ip(*from)), ip_first.get(&canonical_ip(*to))) { dsu.union(a, b); }
+    }
+    for (id, (_, multi_layer, idxs)) in canary_hits {
+        // A decoy that gives the same key to everybody says nothing about who used it.
+        let is_shared = readers.get(&id).is_some_and(|readers| readers.len() > 1);
         if multi_layer
+            && !is_shared
             && let Some(&first) = idxs.first()
         {
             for &other in idxs.iter().skip(1) {

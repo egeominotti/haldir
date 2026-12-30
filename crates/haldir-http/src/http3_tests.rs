@@ -157,10 +157,23 @@ async fn a_visitor_whose_first_message_takes_many_packets_gets_in() {
     assert!(size > 100, "{size}");
 }
 
-/// Of 100 connections that nobody has accepted yet, each got 2 MiB that quinn kept, up to 100 MiB for all.
+/// Of 100 connections that nobody has accepted yet, each got 2 MiB that quinn kept, up to 100 MiB for all. The other tests of
+/// this program take memory as well, so this runs in a process of its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn connections_that_are_not_accepted_yet_take_little_memory() {
+    let out = std::process::Command::new(std::env::current_exe().expect("this program"))
+        .args(["--exact", "http3::tests::memory_of_connections_that_wait", "--nocapture"]).env("WAITING_CONNECTIONS", "1").output().expect("run");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let held: Option<usize> = text.lines().find_map(|line| line.split("held ").nth(1)?.strip_suffix(" MiB")?.parse().ok());
+    assert!(held.is_some_and(|held| held < 16), "{text}{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// What the test above starts.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn connections_that_are_not_accepted_yet_take_little_memory() {
+async fn memory_of_connections_that_wait() {
+    if std::env::var_os("WAITING_CONNECTIONS").is_none() { return; }
     let in_use = || {
         let status = std::fs::read_to_string("/proc/self/status").expect("status");
         let line = status.lines().find_map(|line| line.strip_prefix("RssAnon:")).expect("line");
@@ -182,7 +195,8 @@ async fn connections_that_are_not_accepted_yet_take_little_memory() {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     let more = in_use().saturating_sub(before);
-    assert!(more < 16, "{more} MiB for {} connections", waiting.len());
+    assert_eq!(waiting.len(), 100);
+    println!("\nheld {more} MiB");
 }
 
 /// Anybody can write any sender on a packet. Such a connection keeps its place until the handshake is given up.

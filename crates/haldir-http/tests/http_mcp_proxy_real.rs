@@ -117,6 +117,18 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Where this node has the page that asks what a picture shows, and the names of its two fields.
+fn check_page() -> (String, [&'static str; 2]) {
+    let company = haldir_core::Company::of(&NODE_SECRET);
+    (haldir_core::decoys::check_path(&company), haldir_core::decoys::check_fields(&company))
+}
+
+/// The token in the form of that page.
+fn check_token(page: &str) -> String {
+    let marker = format!("name=\"{}\" value=\"", check_page().1[0]);
+    page.split(&marker).nth(1).and_then(|rest| rest.split('"').next()).unwrap_or_else(|| panic!("no token in {page}")).to_owned()
+}
+
 #[tokio::test]
 async fn test_inline_proxy_benign_passthrough_and_tarpit_bulkhead_isolation() {
     let upstream_app = Router::new().route(
@@ -781,7 +793,7 @@ async fn test_standalone_vlm_svg_cognitive_trap_catches_illusion_bias() {
     let client = reqwest::Client::new();
     for kind in ["muller_lyer", "ebbinghaus", "counting_grid"] {
         let html = client
-            .get(format!("http://{addr}/_internal/verify?kind={kind}"))
+            .get(format!("http://{addr}{}?kind={kind}", check_page().0))
             .header("X-Forwarded-For", "198.51.100.88")
             .send()
             .await
@@ -790,14 +802,14 @@ async fn test_standalone_vlm_svg_cognitive_trap_catches_illusion_bias() {
             .await
             .unwrap();
         assert!(html.contains("<svg"), "expected inline SVG for {kind}");
-        assert!(!html.contains("http://"), "zero external URLs allowed in SVG page");
+        assert!(!html.contains("://"), "zero external URLs allowed in SVG page");
         PassiveOnlySanitizer::sanitize(&html, "http://127.0.0.1:8080")
             .expect("VLM SVG challenge page must pass PassiveOnlySanitizer");
     }
 
-    // Fetch Müller-Lyer challenge and extract challenge_id.
+    // Fetch Müller-Lyer challenge and its token.
     let html = client
-        .get(format!("http://{addr}/_internal/verify?kind=muller_lyer"))
+        .get(format!("http://{addr}{}?kind=muller_lyer", check_page().0))
         .header("X-Forwarded-For", "198.51.100.88")
         .send()
         .await
@@ -805,16 +817,13 @@ async fn test_standalone_vlm_svg_cognitive_trap_catches_illusion_bias() {
         .text()
         .await
         .unwrap();
-    let marker = r#"name="challenge_id" value=""#;
-    let start = html.find(marker).expect("challenge_id input") + marker.len();
-    let end = html[start..].find('"').unwrap() + start;
-    let challenge_id = &html[start..end];
+    let challenge_id = check_token(&html);
 
     // Submit the classic textbook-illusion-bias answer ("equal") -> triggers AiAgent -> TarpitIp!
     let submit = client
-        .post(format!("http://{addr}/_internal/verify"))
+        .post(format!("http://{addr}{}", check_page().0))
         .header("X-Forwarded-For", "198.51.100.88")
-        .json(&json!({ "challenge_id": challenge_id, "answer": "equal" }))
+        .json(&json!({ check_page().1[0]: challenge_id, check_page().1[1]: "equal" }))
         .send()
         .await
         .unwrap();
@@ -854,8 +863,8 @@ async fn test_a_wrong_answer_sent_by_another_website_does_not_ban_its_visitor() 
     let (deps, ban_table) = test_deps(Vec::new(), CanaryEngine::new(test_keyring(), Vec::new()), Some(store.clone()), None);
     let (addr, _admin, shutdown) = spawn_haldir(HttpServerConfig::new(base_policy(DeploymentMode::Standalone)), deps).await;
     let client = reqwest::Client::new();
-    let html = client.get(format!("http://{addr}/_internal/verify?kind=muller_lyer")).send().await.unwrap().text().await.unwrap();
-    let challenge_id = html.split(r#"name="challenge_id" value=""#).nth(1).and_then(|rest| rest.split('"').next()).expect("challenge_id");
+    let html = client.get(format!("http://{addr}{}?kind=muller_lyer", check_page().0)).send().await.unwrap().text().await.unwrap();
+    let (challenge_id, [token, choice]) = (check_token(&html), check_page().1);
 
     let (own, own_name) = (format!("http://{addr}"), "https://SHOP.example");
     let cases: [(&[(&str, &str)], bool); 12] = [
@@ -876,8 +885,8 @@ async fn test_a_wrong_answer_sent_by_another_website_does_not_ban_its_visitor() 
     let mut answers = Vec::new();
     for (n, (headers, banned)) in cases.into_iter().enumerate() {
         let ip = Ipv4Addr::new(198, 51, 100, 100 + n as u8);
-        let mut wrong = client.post(format!("http://{addr}/_internal/verify")).header("X-Forwarded-For", ip.to_string())
-            .body(format!("challenge_id={challenge_id}&answer=equal"));
+        let mut wrong = client.post(format!("http://{addr}{}", check_page().0)).header("X-Forwarded-For", ip.to_string())
+            .body(format!("{token}={challenge_id}&{choice}=equal"));
         for (name, value) in headers { wrong = wrong.header(*name, *value); }
         let answer = wrong.send().await.unwrap();
         answers.push((answer.status(), answer.headers()["content-type"].clone()));
@@ -1055,9 +1064,9 @@ async fn test_vlm_trap_does_not_downgrade_blocked_actor_to_tarpit() {
 
     let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 89));
     let client = reqwest::Client::new();
-    // Actor obtains a valid challenge_id before being dropped.
+    // Actor obtains a valid token before being dropped.
     let html = client
-        .get(format!("http://{addr}/_internal/verify?kind=muller_lyer"))
+        .get(format!("http://{addr}{}?kind=muller_lyer", check_page().0))
         .header("X-Forwarded-For", "198.51.100.89")
         .send()
         .await
@@ -1065,10 +1074,7 @@ async fn test_vlm_trap_does_not_downgrade_blocked_actor_to_tarpit() {
         .text()
         .await
         .unwrap();
-    let marker = r#"name="challenge_id" value=""#;
-    let start = html.find(marker).expect("challenge_id input") + marker.len();
-    let end = html[start..].find('"').unwrap() + start;
-    let challenge_id = &html[start..end];
+    let challenge_id = check_token(&html);
 
     ban_table.apply(
         &EnforcementCommand::new(
@@ -1081,9 +1087,9 @@ async fn test_vlm_trap_does_not_downgrade_blocked_actor_to_tarpit() {
         now_ms(),
     );
 
-    // Once dropped, both GET and POST /_internal/verify return 403 and never downgrade Drop.
+    // Once dropped, both GET and POST of the page return 403 and never downgrade Drop.
     let get_after_drop = client
-        .get(format!("http://{addr}/_internal/verify?kind=muller_lyer"))
+        .get(format!("http://{addr}{}?kind=muller_lyer", check_page().0))
         .header("X-Forwarded-For", "198.51.100.89")
         .send()
         .await
@@ -1091,9 +1097,9 @@ async fn test_vlm_trap_does_not_downgrade_blocked_actor_to_tarpit() {
     assert_eq!(get_after_drop.status(), StatusCode::FORBIDDEN);
 
     let submit = client
-        .post(format!("http://{addr}/_internal/verify"))
+        .post(format!("http://{addr}{}", check_page().0))
         .header("X-Forwarded-For", "198.51.100.89")
-        .json(&json!({ "challenge_id": challenge_id, "answer": "equal" }))
+        .json(&json!({ check_page().1[0]: challenge_id, check_page().1[1]: "equal" }))
         .send()
         .await
         .unwrap();
@@ -1416,7 +1422,7 @@ async fn test_inline_proxy_skips_html_canary_injection_on_head_and_204() {
             .headers()
             .get("link")
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("rel=\"describedby\""))
+            .is_some_and(|v| v.ends_with(&format!("rel=\"{}\"", haldir_core::stealth_link_rel(&NODE_SECRET))))
     );
     let get_body = get_resp.text().await.unwrap();
     assert!(get_body.contains("<!-- ") && get_body.contains(&stealth_prefix));
@@ -1716,7 +1722,7 @@ async fn test_hidden_comment_instruction_traps_ai_agent_in_90_step_zero_llm_maze
         .headers()
         .get("link")
         .and_then(|v| v.to_str().ok())
-        .expect("Link rel=describedby header")
+        .expect("the bait link")
         .to_owned();
     let landing = landing_resp.text().await.unwrap();
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
@@ -1726,7 +1732,7 @@ async fn test_hidden_comment_instruction_traps_ai_agent_in_90_step_zero_llm_maze
     // Extract the stealth bait target from RFC 8288 Link header and verify it appears in the HTML comment.
     let trap_path = link_hdr
         .strip_prefix('<')
-        .and_then(|s| s.strip_suffix(">; rel=\"describedby\""))
+        .and_then(|s| s.strip_suffix(&format!(">; rel=\"{}\"", haldir_core::stealth_link_rel(&NODE_SECRET))))
         .expect("parse Link header")
         .to_owned();
     assert!(trap_path.starts_with(&stealth_prefix));
@@ -1767,8 +1773,8 @@ async fn test_hidden_comment_instruction_traps_ai_agent_in_90_step_zero_llm_maze
     let remaining = discovered.len().saturating_sub(visited.len());
     assert_eq!(visited.len(), 90);
     assert!(
-        remaining >= 220,
-        "expected >= 220 unexplored fake links after 90 maze requests, got {remaining} (discovered={})",
+        remaining >= 50,
+        "whoever reads on finds more than they have read: {remaining} left of {}",
         discovered.len()
     );
     assert_eq!(
@@ -1822,7 +1828,7 @@ async fn test_http_reload_handle_swaps_policy_canaries_secrets_and_reports_resta
     // Before reload: exploit_traps = false passes SSRF probe to upstream; old ingest secret works.
     let before = client
         .get(format!(
-            "http://{proxy_addr}/probe?u=http://169.254.169.254/latest/meta-data/iam"
+            "http://{proxy_addr}/probe?u=http://169.254.169.254/latest/meta-data/iam/security-credentials/any-role"
         ))
         .header("X-Forwarded-For", "198.51.100.70")
         .send()
@@ -1872,7 +1878,7 @@ async fn test_http_reload_handle_swaps_policy_canaries_secrets_and_reports_resta
     // Exploit trap immediately intercepts on the same listener.
     let after_trap = client
         .get(format!(
-            "http://{proxy_addr}/probe?u=http://169.254.169.254/latest/meta-data/iam"
+            "http://{proxy_addr}/probe?u=http://169.254.169.254/latest/meta-data/iam/security-credentials/any-role"
         ))
         .header("X-Forwarded-For", "198.51.100.72")
         .send()

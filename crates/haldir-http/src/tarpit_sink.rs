@@ -9,7 +9,7 @@ use axum::http::{HeaderMap, HeaderName, Method, Request, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use haldir_core::{
-    TarpitSinkMode, derive_sink_actor_id, evaluate_tarpit_sink, normalize_path,
+    SinkWords, TarpitSinkMode, derive_sink_actor_id, evaluate_tarpit_sink, normalize_path,
     validate_ja4_trusted,
 };
 use haldir_enforce::BanVerdict;
@@ -20,9 +20,8 @@ use crate::context::{
     extract_all_credential_hashes, resolve_fingerprint_hex, resolve_request_context,
 };
 use crate::http_guards::{bad_request_close_response, drop_close_response, has_malicious_hop_by_hop_connection};
-use crate::internal_api_bait::maybe_handle_wp_users_decoy;
+use crate::note::note_banned_request;
 use crate::persist::now_unix_ms;
-use crate::standalone::maybe_render_tarpitted_exploit_decoy;
 use crate::state::{HttpState, PeerInfo, RequestContext};
 use crate::stream_end::{StreamEnd, end_soon};
 use crate::tarpit_sink_parse::ParsedSubmission;
@@ -30,6 +29,7 @@ use crate::tarpit_stream::{
     apply_tarpit_headers, jittered_chunk_delay, read_body_for_trap, serve_tarpit_immediate, serve_tarpit_node,
     tarpit_shed_response,
 };
+use crate::trapped::decoy_for_trapped;
 
 pub(crate) const MAX_SINK_BODY_BYTES: usize = 4_096;
 const STREAM_CHUNK_BYTES: usize = 64;
@@ -42,7 +42,8 @@ pub(crate) async fn tarpit_sink_standalone_middleware(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    if matches!(path, "/mcp" | "/sse" | "/messages" | "/_internal/verify")
+    if matches!(path, "/mcp" | "/sse" | "/messages")
+        || path == state.stage.check_path
         || state.policy().http.tarpit_sink == TarpitSinkMode::Off
     {
         return next.run(req).await;
@@ -61,20 +62,13 @@ pub(crate) async fn tarpit_sink_standalone_middleware(
         now_unix_ms(),
     ) {
         BanVerdict::Allow => next.run(req).await,
-        BanVerdict::Drop => drop_close_response(),
+        BanVerdict::Drop => {
+            note_banned_request(&state, &ctx, req.uri(), req.headers());
+            drop_close_response()
+        }
         BanVerdict::Tarpit => {
-            if matches!(*req.method(), Method::GET | Method::HEAD) {
-                if let Some(resp) = maybe_handle_wp_users_decoy(
-                    &state, &ctx, req.method().as_str(), req.uri(), req.headers(),
-                ) {
-                    return resp;
-                }
-                if let Some(resp) =
-                    maybe_render_tarpitted_exploit_decoy(&state, &ctx, req.uri(), req.headers())
-                {
-                    return resp;
-                }
-            }
+            note_banned_request(&state, &ctx, req.uri(), req.headers());
+            if let Some(decoy) = decoy_for_trapped(&state, &ctx, req.method().as_str(), req.uri(), req.headers()) { return decoy; }
             if *req.method() == Method::POST {
                 let (parts, body) = req.into_parts();
                 let bytes = match read_sink_post_body(&state, &parts.method, body).await {
@@ -173,12 +167,9 @@ fn serve_tarpit_sink_for_method(
         return drop_close_response();
     };
     if mode == TarpitSinkMode::Off {
+        if immediate { return serve_tarpit_immediate(state, &canonical, uri.query(), accept_json); }
         let sid = resolve_fingerprint_hex(ctx, method, headers);
-        return if immediate {
-            serve_tarpit_immediate(state, &sid, &canonical, accept_json)
-        } else {
-            serve_tarpit_node(state, &sid, &canonical, accept_json)
-        };
+        return serve_tarpit_node(state, &sid, &canonical, uri.query(), accept_json);
     }
 
     let Ok(permit) = state.tarpit_permits.clone().try_acquire_owned() else {
@@ -198,10 +189,9 @@ fn serve_tarpit_sink_for_method(
         None
     };
     let actor = derive_sink_actor_id(ctx.client_ip, ua, trusted_ja4);
-    let parsed = ParsedSubmission::from_request(uri.query(), headers, body_bytes);
+    let parsed = ParsedSubmission::from_request(&SinkWords::of(&state.node_secret), uri.query(), headers, body_bytes);
     let tarpit = state.tarpit();
     let camouflage = tarpit.camouflage();
-    let is_camouflaged = camouflage.is_some();
     let server_header = camouflage.and_then(|c| c.server_header.as_deref());
     let Some(render) = evaluate_tarpit_sink(
         mode, &state.node_secret, actor, &canonical, &policy.http.allowed_origin,
@@ -209,7 +199,7 @@ fn serve_tarpit_sink_for_method(
     ) else {
         drop(permit);
         let sid = resolve_fingerprint_hex(ctx, method, headers);
-        return serve_tarpit_node(state, &sid, &canonical, accept_json);
+        return serve_tarpit_node(state, &sid, &canonical, uri.query(), accept_json);
     };
 
     metrics::counter!(
@@ -245,7 +235,7 @@ fn serve_tarpit_sink_for_method(
         *r.status_mut() = StatusCode::OK;
         r
     };
-    apply_tarpit_headers(resp.headers_mut(), render.content_type, &policy, is_camouflaged, server_header);
+    apply_tarpit_headers(resp.headers_mut(), render.content_type, server_header, Vec::new());
     resp
 }
 

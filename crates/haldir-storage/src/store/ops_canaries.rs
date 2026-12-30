@@ -144,7 +144,8 @@ pub(super) fn op_count_rows(conn: &Connection) -> Result<StoreCounts, StorageErr
         let mut stmt = conn.prepare_cached(
             "SELECT COUNT(*), COALESCE(SUM(kind = ?1), 0)
              FROM canary_trips
-             WHERE source IN ('path', 'query', 'cookie', 'x_api_key', 'authorization_bearer',
+             WHERE source IN ('path', 'query', 'cookie', 'x_api_key', 'x_auth_token', 'api_key',
+                              'x_access_token', 'private_token', 'x_vault_token', 'authorization_bearer',
                               'authorization_sigv4', 'ssh_command', 'ssh_pubkey')",
         )?;
         stmt.query_row([canary_kind_str(CanaryKind::SemanticNonce)], |row| {

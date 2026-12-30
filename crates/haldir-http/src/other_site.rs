@@ -3,11 +3,10 @@
 use axum::http::header::ORIGIN;
 use axum::http::uri::Authority;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Uri};
-use haldir_core::{ActorClass, AuditRecord, CanaryMatch, CanaryTripRecord, ContainmentState, EnforcementAction};
-use haldir_storage::TripToSave;
+use haldir_core::CanaryMatch;
 
-use crate::audit_log::{AuditRequest, emit_request_audit_log};
-use crate::persist::{now_unix_ms, persist_trip};
+use crate::audit_log::AuditRequest;
+use crate::note::note;
 use crate::proxy_headers::visited_host;
 use crate::state::{HttpState, RequestContext};
 
@@ -35,16 +34,5 @@ fn host_of(value: &HeaderValue) -> Option<String> {
 
 /// Records a trip that says nothing about whoever sent the request, and so has no consequences for it.
 pub(crate) fn record_only(state: &HttpState, ctx: &RequestContext, canary: CanaryMatch, request: AuditRequest<'_>) {
-    let (timestamp_ms, shadow_mode, reason) = (now_unix_ms(), state.policy().shadow_mode, "semantic_canary_from_another_site".to_owned());
-    let action = EnforcementAction::AuditOnly { reason: reason.clone() };
-    let audit = AuditRecord {
-        timestamp_ms, actor: ctx.actor_key.clone(), actor_class: ActorClass::Unknown, containment: ContainmentState::Monitored, offense_count: 0,
-        canary_id: Some(canary.canary_id), canary_kind: Some(canary.kind), action: Some(action.clone()), decision: "audit_only".to_owned(), shadow_mode, reason,
-    };
-    emit_request_audit_log(&audit, Some(request));
-    let trip = CanaryTripRecord {
-        timestamp_ms, actor: ctx.actor_key.clone(), canary_id: canary.canary_id, kind: canary.kind, token_hash: canary.token_hash,
-        source: canary.source, action, shadow_mode,
-    };
-    persist_trip(state, TripToSave { trip, cmds: Vec::new(), audit, offense: None, request: Some(request.to_save()), given_keys: Vec::new() });
+    note(state, ctx.actor_key.clone(), canary, "semantic_canary_from_another_site", "audit_only", request, Vec::new());
 }

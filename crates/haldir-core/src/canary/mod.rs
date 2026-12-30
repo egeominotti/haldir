@@ -2,7 +2,6 @@ use std::collections::HashMap;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use subtle::ConstantTimeEq;
 
 mod aws;
 mod crypto;
@@ -12,17 +11,19 @@ mod reader;
 mod scan;
 mod scan_credentials;
 mod scan_match;
+mod slug;
+mod token;
 pub mod stealth;
 mod types;
 
 pub(crate) use crypto::STATELESS_TOKEN_B64_LEN;
 pub use aws::aws_canary_id;
-pub use reader::{ReaderKeys, reader_key_ids};
+pub use reader::{ReaderKeys, archive_key_ids, reader_key_ids};
 pub use stealth::{
-    POLYMORPHIC_BAIT_BUCKET_SECS, STEALTH_BAIT_PREFIXES, derive_polymorphic_canary_id,
+    POLYMORPHIC_BAIT_BUCKET_SECS, STEALTH_BAIT_FOLDERS, derive_polymorphic_canary_id,
     derive_ssh_default_credentials, derive_stealth_bait_prefix, format_stealth_bait_path,
     format_stealth_html_comment, format_stealth_link_header, polymorphic_time_bucket,
-    stealth_anchor_label, stealth_json_ld_metadata,
+    stealth_anchor_label, stealth_hidden_link, stealth_hidden_style, stealth_json_ld, stealth_json_ld_metadata, stealth_json_names, stealth_link_rel,
 };
 
 pub use types::{
@@ -32,9 +33,9 @@ pub use types::{
 };
 
 use crypto::{
-    STATELESS_DECODE_BUF_LEN, STATELESS_ID_OFFSET, STATELESS_MAC_OFFSET, STATELESS_RAW_LEN,
-    compute_stateless_mac, hash_token, mint_stateless_bytes_with_keyring,
+    STATELESS_DECODE_BUF_LEN, STATELESS_ID_OFFSET, STATELESS_MAC_OFFSET, STATELESS_RAW_LEN, hash_token,
 };
+use token::Candidate;
 
 const fn kind_index(kind: CanaryKind) -> usize {
     match kind {
@@ -82,9 +83,9 @@ impl CanaryEngine {
     }
 
     /// Mints a stateless 34-character URL-safe base64 token encoding:
-    /// `key_version (1B) || canary_id (8B) || truncated HMAC-SHA256 (16B)`.
+    /// `key_version (1B) || canary_id (8B) || truncated HMAC-SHA256 (16B)`, the first two hidden with the key.
     pub fn mint_stateless(&self, kind: CanaryKind, canary_id: CanaryId, scope: &str) -> String {
-        mint_stateless_with_keyring(&self.keyring, kind, canary_id, scope)
+        self.mint_stateless_bytes(kind, canary_id, scope).map(|token| token.iter().copied().map(char::from).collect()).unwrap_or_default()
     }
 
     /// Mints a stateless 34-byte URL-safe base64 token into a stack array (zero heap alloc).
@@ -94,7 +95,7 @@ impl CanaryEngine {
         id: CanaryId,
         scope: &str,
     ) -> Option<[u8; 34]> {
-        mint_stateless_bytes_with_keyring(&self.keyring, kind, id, scope)
+        token::mint(&self.keyring, kind, id, scope)
     }
 
     /// Verifies a stateless canary token in constant time using `subtle::ConstantTimeEq`.
@@ -104,7 +105,7 @@ impl CanaryEngine {
         token: &str,
         scope: &str,
     ) -> Option<CanaryId> {
-        let canary_id = verify_stateless_with_keyring(&self.keyring, expected_kind, token, scope)?;
+        let canary_id = Candidate::read(&self.keyring, token)?.verify(expected_kind, scope)?;
         if self.static_by_id.get(&canary_id).is_some_and(|c| c.revoked) {
             return None;
         }
@@ -215,39 +216,4 @@ pub(super) fn parse_stateless_frame_bytes(
     let id_bytes: [u8; 8] = id_slice.try_into().ok()?;
     let mac_bytes: [u8; crypto::STATELESS_MAC_LEN] = mac_slice.try_into().ok()?;
     Some((version, CanaryId(id_bytes), mac_bytes))
-}
-
-pub(super) fn parse_stateless_frame(
-    token: &str,
-) -> Option<(u8, CanaryId, [u8; crypto::STATELESS_MAC_LEN])> {
-    parse_stateless_frame_bytes(token.as_bytes())
-}
-
-pub(super) fn mint_stateless_with_keyring(
-    keyring: &KeyRing,
-    kind: CanaryKind,
-    canary_id: CanaryId,
-    scope: &str,
-) -> String {
-    let Some(bytes) = mint_stateless_bytes_with_keyring(keyring, kind, canary_id, scope) else {
-        return String::new();
-    };
-    String::from_utf8(bytes.to_vec()).unwrap_or_default()
-}
-
-pub(super) fn verify_stateless_with_keyring(
-    keyring: &KeyRing,
-    expected_kind: CanaryKind,
-    token: &str,
-    scope: &str,
-) -> Option<CanaryId> {
-    let (version, canary_id, provided_mac) = parse_stateless_frame(token)?;
-    let secret = keyring.secret_for_version(version)?;
-    let expected_mac = compute_stateless_mac(secret, version, expected_kind, canary_id, scope)?;
-
-    if bool::from(provided_mac.ct_eq(&expected_mac)) {
-        Some(canary_id)
-    } else {
-        None
-    }
 }

@@ -6,8 +6,10 @@ use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use haldir_core::{CanaryEngine, CanaryMatch};
 
-static CANARY_HEADERS: [HeaderName; 3] =
-    [AUTHORIZATION, HeaderName::from_static("x-api-key"), COOKIE];
+static CANARY_HEADERS: [HeaderName; 8] = [
+    AUTHORIZATION, HeaderName::from_static("x-api-key"), COOKIE, HeaderName::from_static("x-auth-token"), HeaderName::from_static("api-key"),
+    HeaderName::from_static("x-access-token"), HeaderName::from_static("private-token"), HeaderName::from_static("x-vault-token"),
+];
 
 /// A header value as text, or `None` when it is not UTF-8. See [`readable_headers`] for those.
 pub(crate) fn header_text(value: &HeaderValue) -> Option<&str> {

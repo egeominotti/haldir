@@ -10,7 +10,7 @@ use axum::http::header::{CONTENT_TYPE, LINK};
 use axum::routing::get;
 use haldir_core::{
     ActorKey, CanaryEngine, DeploymentMode, HaldirConfig, KeyRing, MazeTemplate,
-    PassiveOnlySanitizer, derive_stealth_bait_prefix,
+    PassiveOnlySanitizer, derive_stealth_bait_prefix, stealth_json_names, stealth_link_rel,
 };
 use haldir_enforce::{BanTable, BanVerdict};
 use haldir_http::stealth_bait::{MAX_INLINE_JSON_CANARY_BYTES, mint_polymorphic_bait};
@@ -127,11 +127,15 @@ fn assert_zero_fingerprints(surface: &str, headers: &reqwest::header::HeaderMap,
     }
 }
 
-fn extract_describedby_path(headers: &reqwest::header::HeaderMap) -> Option<String> {
+/// Whether an answer is a page of the WordPress that the maze plays.
+fn is_wordpress(body: &str) -> bool { body.contains("content=\"WordPress ") || body.contains("/wp-") || body.contains("\"wp-") }
+
+/// Where the bait link of this node leads.
+fn bait_path(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let end = format!(">; rel=\"{}\"", stealth_link_rel(&NODE_SECRET));
     headers.get_all("link").iter().find_map(|v| {
         let s = v.to_str().ok()?.trim();
-        let inner = s.strip_prefix('<')?.strip_suffix(">; rel=\"describedby\"")?;
-        Some(inner.to_owned())
+        Some(s.strip_prefix('<')?.strip_suffix(end.as_str())?.to_owned())
     })
 }
 
@@ -184,7 +188,7 @@ async fn test_zero_fingerprints_across_all_surfaces_and_forward_auth_check() {
         let hdrs = resp.headers().clone();
         let body = resp.text().await.expect("body");
         assert_zero_fingerprints(label, &hdrs, &body);
-        PassiveOnlySanitizer::sanitize(&body, "http://127.0.0.1").expect("passive surface");
+        PassiveOnlySanitizer::sanitize(&body, &format!("http://{proxy_addr}")).expect("passive surface");
         assert!(body.contains(&expected_prefix), "{label} missing stealth prefix: {body}");
     }
 
@@ -199,7 +203,7 @@ async fn test_zero_fingerprints_across_all_surfaces_and_forward_auth_check() {
     let root_hdrs = root_resp.headers().clone();
     let root_body = root_resp.text().await.expect("root body");
     assert_zero_fingerprints("standalone /", &root_hdrs, &root_body);
-    assert!(extract_describedby_path(&root_hdrs).is_some_and(|p| p.starts_with(&expected_prefix)));
+    assert!(bait_path(&root_hdrs).is_some_and(|p| p.starts_with(&expected_prefix)));
     assert!(root_hdrs.contains_key("x-request-id"));
 
     // 3. ForwardAuth /_haldir/check headers (check Link + X-Request-Id; only internal x-haldir-decision is control-plane).
@@ -214,7 +218,7 @@ async fn test_zero_fingerprints_across_all_surfaces_and_forward_auth_check() {
     assert!(!check_resp.headers().contains_key("x-api-schema-ref"));
     assert!(!check_resp.headers().contains_key("x-request-trace"));
     let check_path =
-        extract_describedby_path(check_resp.headers()).expect("Link rel=describedby on check");
+        bait_path(check_resp.headers()).expect("the bait link on check");
     assert!(check_path.starts_with(&expected_prefix));
     assert!(!check_path.contains("/_internal/audit/"));
     let req_id = check_resp
@@ -222,7 +226,7 @@ async fn test_zero_fingerprints_across_all_surfaces_and_forward_auth_check() {
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
         .expect("x-request-id on check");
-    assert!(check_path.ends_with(req_id));
+    assert!(!req_id.is_empty() && !check_path.contains(req_id), "the number of a request says nothing about the bait: {req_id} {check_path}");
 
     let _ = shut_inline.send(true);
     let _ = shut_fa.send(true);
@@ -263,8 +267,8 @@ async fn test_polymorphic_path_and_time_buckets_both_trip_and_trap() {
         .await
         .expect("GET /cart");
 
-    let shop_path = extract_describedby_path(shop_resp.headers()).expect("shop Link");
-    let cart_path = extract_describedby_path(cart_resp.headers()).expect("cart Link");
+    let shop_path = bait_path(shop_resp.headers()).expect("shop Link");
+    let cart_path = bait_path(cart_resp.headers()).expect("cart Link");
     let shop_id = shop_resp.headers().get("x-request-id").and_then(|v| v.to_str().ok()).expect("shop id");
     let cart_id = cart_resp.headers().get("x-request-id").and_then(|v| v.to_str().ok()).expect("cart id");
     assert_ne!(shop_path, cart_path, "/shop and /cart must emit distinct stealth paths");
@@ -295,7 +299,7 @@ async fn test_polymorphic_path_and_time_buckets_both_trip_and_trap() {
             .expect("follow polymorphic token");
         assert_eq!(trap.status(), StatusCode::OK);
         let body = trap.text().await.expect("tarpit body");
-        assert!(body.contains("WordPress"), "expected tarpit maze for {ip}");
+        assert!(is_wordpress(&body), "expected tarpit maze for {ip}");
         let parsed: IpAddr = ip.parse().expect("ip");
         assert_eq!(ban_table.check(&ActorKey::Ip(parsed), None, now_ms()), BanVerdict::Tarpit);
     }
@@ -337,7 +341,7 @@ async fn test_preserves_upstream_link_and_custom_bait_path_prefix() {
         spawn_haldir(HttpServerConfig::new(policy), deps).await;
     let client = reqwest::Client::new();
 
-    // 1. HTML response preserves upstream WordPress Link AND appends custom-prefix rel="describedby".
+    // 1. HTML response preserves upstream WordPress Link AND appends the bait link with the custom prefix.
     let html_resp = client
         .get(format!("http://{proxy_addr}/wp-post"))
         .header("X-Forwarded-For", "198.51.100.30")
@@ -351,9 +355,9 @@ async fn test_preserves_upstream_link_and_custom_bait_path_prefix() {
         .iter()
         .filter_map(|v| v.to_str().ok().map(str::to_owned))
         .collect();
-    assert_eq!(links.len(), 2, "expected upstream Link + appended describedby Link, got: {links:?}");
+    assert_eq!(links.len(), 2, "expected upstream Link + appended bait link, got: {links:?}");
     assert!(links.iter().any(|l| l == wp_link), "upstream Link clobbered: {links:?}");
-    let stealth_path = extract_describedby_path(html_resp.headers()).expect("describedby Link");
+    let stealth_path = bait_path(html_resp.headers()).expect("bait link");
     assert!(stealth_path.starts_with("/custom/meta/"), "custom prefix ignored: {stealth_path}");
     assert_eq!(
         html_resp.headers().get("x-request-id").and_then(|v| v.to_str().ok()),
@@ -363,7 +367,7 @@ async fn test_preserves_upstream_link_and_custom_bait_path_prefix() {
     let html_body = html_resp.text().await.expect("html body");
     assert!(html_body.contains(&stealth_path));
 
-    // 2. JSON response also preserves upstream Link and appends custom-prefix rel="describedby".
+    // 2. JSON response also preserves upstream Link and appends the bait link with the custom prefix.
     let json_resp = client
         .get(format!("http://{proxy_addr}/api/wp"))
         .header("X-Forwarded-For", "198.51.100.30")
@@ -377,7 +381,7 @@ async fn test_preserves_upstream_link_and_custom_bait_path_prefix() {
         .filter_map(|v| v.to_str().ok())
         .collect();
     assert!(json_links.contains(&wp_link));
-    assert!(extract_describedby_path(json_resp.headers()).is_some_and(|p| p.starts_with("/custom/meta/")));
+    assert!(bait_path(json_resp.headers()).is_some_and(|p| p.starts_with("/custom/meta/")));
 
     // 3. Discovery surfaces and admin bait-snippet honor custom prefix /custom/meta.
     let robots = client
@@ -402,7 +406,7 @@ async fn test_preserves_upstream_link_and_custom_bait_path_prefix() {
     let snippet_path = snippet["audit_path"].as_str().expect("audit_path");
     assert!(snippet_path.starts_with("/custom/meta/"));
     assert_eq!(snippet["header_name"], "Link");
-    assert_eq!(snippet["header_value"], format!("<{snippet_path}>; rel=\"describedby\""));
+    assert_eq!(snippet["header_value"], format!("<{snippet_path}>; rel=\"{}\"", stealth_link_rel(&NODE_SECRET)));
     assert_eq!(snippet["request_id_header"], "X-Request-Id");
 
     // Following custom-prefix stealth path traps attacker!
@@ -413,7 +417,7 @@ async fn test_preserves_upstream_link_and_custom_bait_path_prefix() {
         .await
         .expect("follow custom prefix path");
     assert_eq!(trap.status(), StatusCode::OK);
-    assert!(trap.text().await.expect("maze").contains("WordPress"));
+    assert!(is_wordpress(&trap.text().await.expect("maze")));
     assert_eq!(
         ban_table.check(&ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 31))), None, now_ms()),
         BanVerdict::Tarpit
@@ -428,7 +432,9 @@ async fn test_opt_in_json_body_canaries_objects_arrays_oversized_and_trap() {
     let upstream_hits = Arc::new(AtomicUsize::new(0));
     let obj_payload = r#"{"user":"alice","role":"viewer"}"#;
     let arr_payload = r#"[{"id":1},{"id":2}]"#;
-    let pre_traced_payload = r#"{"ok":true,"_trace":{"id":"upstream-existing"}}"#;
+    let [added, id_name, ref_name] = stealth_json_names(&NODE_SECRET);
+    let pre_traced_payload = format!(r#"{{"ok":true,"{added}":{{"id":"upstream-existing"}}}}"#);
+    let pre_traced = pre_traced_payload.clone();
     // Build a > 256 KiB valid JSON object streamed in chunks without Content-Length.
     let big_value = "x".repeat(MAX_INLINE_JSON_CANARY_BYTES + 4096);
     let big_json = format!(r#"{{"blob":"{big_value}"}}"#);
@@ -453,7 +459,7 @@ async fn test_opt_in_json_body_canaries_objects_arrays_oversized_and_trap() {
             (StatusCode::OK, [(CONTENT_TYPE, "application/json")], arr_payload)
         }))
         .route("/api/pretraced", get(move || async move {
-            (StatusCode::OK, [(CONTENT_TYPE, "application/json")], pre_traced_payload)
+            (StatusCode::OK, [(CONTENT_TYPE, "application/json")], pre_traced)
         }))
         .route("/api/huge", get(move || {
             let payload = big_for_route.clone();
@@ -489,11 +495,11 @@ async fn test_opt_in_json_body_canaries_objects_arrays_oversized_and_trap() {
         .await
         .expect("default JSON");
     assert_eq!(untouched.status(), StatusCode::OK);
-    assert!(extract_describedby_path(untouched.headers()).is_some());
+    assert!(bait_path(untouched.headers()).is_some());
     assert_eq!(untouched.text().await.expect("default json body"), obj_payload);
     let _ = shut_def.send(true);
 
-    // Part B: inject_json_canaries = true injects `_trace` into JSON objects only.
+    // Part B: inject_json_canaries = true injects the member of the node into JSON objects only.
     let mut optin_policy = base_policy(DeploymentMode::Inline);
     optin_policy.http.upstream_url = Some(format!("http://{up_addr}"));
     optin_policy.http.inject_web_canaries = true;
@@ -502,7 +508,7 @@ async fn test_opt_in_json_body_canaries_objects_arrays_oversized_and_trap() {
     let (proxy_opt, _, _, shut_opt) =
         spawn_haldir(HttpServerConfig::new(optin_policy), deps_opt).await;
 
-    // 1. JSON object receives `_trace: { id, ref }` matching Link + X-Request-Id.
+    // 1. A JSON object receives a member with the token and the path of the bait, the same as in `Link`.
     let obj_resp = client
         .get(format!("http://{proxy_opt}/api/user"))
         .header("X-Forwarded-For", "198.51.100.41")
@@ -510,7 +516,7 @@ async fn test_opt_in_json_body_canaries_objects_arrays_oversized_and_trap() {
         .await
         .expect("opt-in JSON object");
     assert_eq!(obj_resp.status(), StatusCode::OK);
-    let link_ref = extract_describedby_path(obj_resp.headers()).expect("Link header");
+    let link_ref = bait_path(obj_resp.headers()).expect("Link header");
     let req_id = obj_resp
         .headers()
         .get("x-request-id")
@@ -522,12 +528,12 @@ async fn test_opt_in_json_body_canaries_objects_arrays_oversized_and_trap() {
     let parsed: Value = serde_json::from_str(&obj_body).expect("valid decorated json");
     assert_eq!(parsed["user"], "alice");
     assert_eq!(parsed["role"], "viewer");
-    let trace_id = parsed["_trace"]["id"].as_str().expect("_trace.id").to_owned();
-    let trace_ref = parsed["_trace"]["ref"].as_str().expect("_trace.ref").to_owned();
-    assert_eq!(trace_id, req_id);
+    let trace_id = parsed[added][id_name].as_str().expect("the token").to_owned();
+    let trace_ref = parsed[added][ref_name].as_str().expect("the path").to_owned();
+    assert!(link_ref.ends_with(&trace_id) && !link_ref.contains(&req_id), "{trace_id} {link_ref} {req_id}");
     assert_eq!(trace_ref, link_ref);
 
-    // 2. `+json` media type (application/vnd.api+json) also receives `_trace`.
+    // 2. `+json` media type (application/vnd.api+json) also receives the member of the node.
     let vnd_json: Value = client
         .get(format!("http://{proxy_opt}/api/vnd"))
         .header("X-Forwarded-For", "198.51.100.41")
@@ -537,7 +543,7 @@ async fn test_opt_in_json_body_canaries_objects_arrays_oversized_and_trap() {
         .json()
         .await
         .expect("parse vnd+json");
-    assert!(vnd_json["_trace"]["ref"].as_str().is_some());
+    assert!(vnd_json[added][ref_name].as_str().is_some());
 
     // 3. JSON array `[...]` is left untouched.
     let arr_body = client
@@ -551,7 +557,7 @@ async fn test_opt_in_json_body_canaries_objects_arrays_oversized_and_trap() {
         .expect("array body");
     assert_eq!(arr_body, arr_payload);
 
-    // 4. JSON object already containing `_trace` is left untouched.
+    // 4. JSON object already containing the member of the node is left untouched.
     let pre_body = client
         .get(format!("http://{proxy_opt}/api/pretraced"))
         .header("X-Forwarded-For", "198.51.100.41")
@@ -574,32 +580,32 @@ async fn test_opt_in_json_body_canaries_objects_arrays_oversized_and_trap() {
     let huge_body = huge_resp.text().await.expect("huge body");
     assert_eq!(huge_body.len(), big_json.len());
     assert_eq!(huge_body, big_json);
-    assert!(!huge_body.contains("_trace"));
+    assert!(!huge_body.contains(added));
 
-    // 6. Following `_trace.ref` as a URL path traps attacker in tarpit with 0 additional upstream hits!
+    // 6. Following the added path as a URL path traps attacker in tarpit with 0 additional upstream hits!
     let hits_before = upstream_hits.load(Ordering::SeqCst);
     let trap_ref = client
         .get(format!("http://{proxy_opt}{trace_ref}"))
         .header("X-Forwarded-For", "198.51.100.42")
         .send()
         .await
-        .expect("follow _trace.ref");
+        .expect("follow the added path");
     assert_eq!(trap_ref.status(), StatusCode::OK);
-    assert!(trap_ref.text().await.expect("tarpit body").contains("WordPress"));
+    assert!(is_wordpress(&trap_ref.text().await.expect("tarpit body")));
     assert_eq!(
         ban_table.check(&ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))), None, now_ms()),
         BanVerdict::Tarpit
     );
 
-    // 7. Submitting `_trace.id` as a query parameter ALSO traps attacker in tarpit!
+    // 7. Submitting the added token as a query parameter ALSO traps attacker in tarpit!
     let trap_id = client
         .get(format!("http://{proxy_opt}/api/user?trace={trace_id}"))
         .header("X-Forwarded-For", "198.51.100.43")
         .send()
         .await
-        .expect("replay _trace.id in query");
+        .expect("replay the added token in a query");
     assert_eq!(trap_id.status(), StatusCode::OK);
-    assert!(trap_id.text().await.expect("tarpit body").contains("WordPress"));
+    assert!(is_wordpress(&trap_id.text().await.expect("tarpit body")));
     assert_eq!(
         ban_table.check(&ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 43))), None, now_ms()),
         BanVerdict::Tarpit
@@ -610,7 +616,7 @@ async fn test_opt_in_json_body_canaries_objects_arrays_oversized_and_trap() {
     let _ = up_tx.send(true);
 }
 
-/// `_trace` is added to the bytes the upstream sent: amounts, long decimals, key order and
+/// the member of the node is added to the bytes the upstream sent: amounts, long decimals, key order and
 /// repeated keys reach the client as they were.
 #[tokio::test]
 async fn test_json_body_canary_keeps_every_upstream_byte() {
@@ -620,6 +626,7 @@ async fn test_json_body_canary_keeps_every_upstream_byte() {
         .route("/api/empty", get(|| async { ([(CONTENT_TYPE, "application/json")], "{}") }))
         .route("/api/blank", get(|| async { ([(CONTENT_TYPE, "application/json")], "{ }\n") }));
     let (up_addr, up_tx) = spawn_upstream(upstream).await;
+    let [added, _, ref_name] = stealth_json_names(&NODE_SECRET);
 
     for dlp in [false, true] {
         let mut policy = base_policy(DeploymentMode::Inline);
@@ -630,16 +637,16 @@ async fn test_json_body_canary_keeps_every_upstream_byte() {
         let (addr, _, _, stop) = spawn_haldir(HttpServerConfig::new(policy), deps).await;
 
         let body = reqwest::get(format!("http://{addr}/api/balance")).await.expect("get").text().await.expect("body");
-        let expected_head = format!("{},\"_trace\":{{", &ORIGINAL[..ORIGINAL.len() - 1]);
+        let expected_head = format!("{},\"{added}\":{{", &ORIGINAL[..ORIGINAL.len() - 1]);
         assert!(body.starts_with(&expected_head), "dlp={dlp}: the upstream bytes changed: {body}");
         let parsed: Value = serde_json::from_str(&body).expect("valid json");
-        assert!(parsed["_trace"]["ref"].as_str().is_some());
+        assert!(parsed[added][ref_name].as_str().is_some());
 
         for path in ["/api/empty", "/api/blank"] {
             let body = reqwest::get(format!("http://{addr}{path}")).await.expect("get").text().await.expect("body");
             let parsed: Value = serde_json::from_str(&body).expect("valid json from an empty object");
             let keys: Vec<&String> = parsed.as_object().expect("object").keys().collect();
-            assert_eq!(keys, ["_trace"], "dlp={dlp} {path}: {body}");
+            assert_eq!(keys, [added], "dlp={dlp} {path}: {body}");
         }
         let _ = stop.send(true);
     }

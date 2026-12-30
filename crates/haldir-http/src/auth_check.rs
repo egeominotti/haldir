@@ -18,14 +18,15 @@ use crate::context::{
 };
 use crate::decisions::count_decision;
 use crate::header_text::scan_for_canary;
-use crate::http_guards::{bad_request_close_response, has_dropped_segments, has_malicious_hop_by_hop_connection, is_uri_unread};
+use crate::http_guards::{bad_request_close_response, has_dropped_segments, has_malicious_hop_by_hop_connection, is_uri_unread, refuse};
+use crate::note::note_banned_key;
 use crate::persist::{evaluate_and_apply, now_unix_ms};
 use crate::proxy_headers::{
     has_proxied_check_marker, other_check_uris, parse_tarpit_status, select_check_method,
     select_check_raw_uri, warn_untrusted_proxy,
 };
-use crate::state::{HttpConfigSnapshot, HttpState, PeerInfo};
-use crate::stealth_bait::{attach_stealth_headers, mint_stealth_headers_with_prefix};
+use crate::state::{HttpConfigSnapshot, HttpState, PeerInfo, RequestContext};
+use crate::stealth_bait::{attach_stealth_headers, mint_stealth_headers};
 use crate::waf_bridge::{detect_exploit_in_headers, exploit_trap_canary_match};
 use crate::zero_rule_waf::{Counted, maybe_handle_check_waf};
 
@@ -140,10 +141,12 @@ fn evaluate_check(
     ) {
         BanVerdict::Drop => {
             count_decision("block");
+            note_banned_check(state, &ctx, suffix_uri, uri, headers, other_uri);
             return Ok(block_response());
         }
         BanVerdict::Tarpit => {
             count_decision("tarpit");
+            note_banned_check(state, &ctx, suffix_uri, uri, headers, other_uri);
             return Ok(tarpit_response(tarpit_status));
         }
         BanVerdict::Allow => {}
@@ -157,7 +160,7 @@ fn evaluate_check(
     let (canonical, path_invalid) = match normalize_path_cow(raw_path) {
         Ok(canonical) => (canonical, false),
         Err(CanonicalError::NullByte) => {
-            return Ok((StatusCode::BAD_REQUEST, "invalid path").into_response());
+            return Ok(refuse(StatusCode::BAD_REQUEST, "invalid path"));
         }
         Err(_) => (Cow::Borrowed("/"), true),
     };
@@ -198,7 +201,7 @@ fn evaluate_check(
     }
 
     if (path_invalid && has_dropped_segments(raw_path)) || (!allowlisted && is_uri_unread(policy, &raw_uri)) {
-        return Ok((StatusCode::BAD_REQUEST, "invalid uri").into_response());
+        return Ok(refuse(StatusCode::BAD_REQUEST, "invalid uri"));
     }
     if other_uri.is_some() {
         return Ok(allow_response());
@@ -215,6 +218,13 @@ fn evaluate_check(
     Ok(allow_response_with_bait(
         &state.node_secret, &snap, canonical.as_ref(), now_ms, policy.http.inject_web_canaries && !allowlisted,
     ))
+}
+
+/// The visitor is banned already. A planted key that they use is written down, and nothing else.
+fn note_banned_check(state: &HttpState, ctx: &RequestContext, suffix_uri: Option<&str>, uri: &Uri, headers: &HeaderMap, other_uri: Option<&HeaderValue>) {
+    let raw_uri = select_check_raw_uri(suffix_uri, ctx.trusted_peer, uri, headers, other_uri);
+    let (path, query) = split_uri_path_query(&raw_uri);
+    note_banned_key(state, ctx, query, path, headers);
 }
 
 fn decision_from_canary(
@@ -257,34 +267,20 @@ fn allow_response_with_bait(
 ) -> Response {
     let mut resp = allow_response();
     if attach_bait {
-        let bait = mint_stealth_headers_with_prefix(
-            node_secret, &snap.canary_engine, &snap.cached_web_bait.bait_prefix, path, now_ms,
+        let bait = mint_stealth_headers(
+            node_secret, &snap.canary_engine, &snap.cached_web_bait, path, now_ms,
         );
-        attach_stealth_headers(
-            resp.headers_mut(),
-            bait.link_header_value.as_ref(),
-            bait.request_id_header_value.as_ref(),
-        );
+        attach_stealth_headers(resp.headers_mut(), bait.link_header_value.as_ref(), bait.request_id_header_value.as_ref());
     }
     resp
 }
 
 pub(crate) fn allow_response() -> Response {
-    (
-        StatusCode::OK,
-        [(HEADER_DECISION, HeaderValue::from_static("allow"))],
-        "",
-    )
-        .into_response()
+    (StatusCode::OK, [(HEADER_DECISION, HeaderValue::from_static("allow"))]).into_response()
 }
 
 pub(crate) fn block_response() -> Response {
-    (
-        StatusCode::FORBIDDEN,
-        [(HEADER_DECISION, HeaderValue::from_static("block"))],
-        "forbidden",
-    )
-        .into_response()
+    (StatusCode::FORBIDDEN, [(HEADER_DECISION, HeaderValue::from_static("block"))]).into_response()
 }
 
 pub(crate) fn tarpit_response(status: StatusCode) -> Response {
@@ -294,7 +290,6 @@ pub(crate) fn tarpit_response(status: StatusCode) -> Response {
             (HEADER_DECISION, HeaderValue::from_static("tarpit")),
             (HEADER_ACTION, HeaderValue::from_static("tarpit")),
         ],
-        "tarpit",
     )
         .into_response()
 }

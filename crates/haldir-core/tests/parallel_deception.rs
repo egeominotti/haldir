@@ -5,7 +5,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, BuiltinResult, CanaryId, CanaryKind, ConfigError,
     ContainmentState, DecoyServicesConfig, HaldirConfig, KillChainLayer, KillChainStage,
-    PassiveOnlySanitizer, VirtualFs, classify_audit_event, correlate_audit_records,
+    PassiveOnlySanitizer, VirtualFs, classify_audit_event, correlate_audit_records, correlate_linked_records,
     detect_lateral_movement_command,
 };
 
@@ -689,7 +689,7 @@ fn a_campaign_is_summed_up_by_who_took_part_and_what_was_touched() {
     // Four addresses, linked in whichever order they come.
     let mut together: Vec<AuditRecord> = (1..=4)
         .map(|n| {
-            let reason = if n % 2 == 0 { "decoy_service:redis" } else { "hard_canary_tripped" };
+            let reason = if n == 2 { "decoy_service:redis" } else { "hard_canary_tripped" };
             make_audit(1_000 * u64::from(n), ip(n), stolen, Some(CanaryKind::BearerToken), "deny_blocked", reason)
         })
         .collect();
@@ -697,6 +697,24 @@ fn a_campaign_is_summed_up_by_who_took_part_and_what_was_touched() {
     assert_eq!(summary(&together), expected);
     together.reverse();
     assert_eq!(summary(&together), expected);
+    // Two readers of the same key: everybody gets it there, so it says nothing about who used it.
+    together.push(make_audit(9_000, ip(5), stolen, Some(CanaryKind::BearerToken), "decoy_service", "decoy_service:redis"));
+    assert_eq!(correlate_audit_records(&together), Vec::new());
+}
+
+/// Who takes a key and who uses it leave events with different canaries.
+#[test]
+fn a_key_that_went_from_one_address_to_another_links_them() {
+    let ip = |last: u8| IpAddr::V4(Ipv4Addr::new(198, 51, 100, last));
+    let events = [
+        make_audit(1_000, ip(1), Some(CanaryId([1; 8])), Some(CanaryKind::SemanticNonce), "serve_tarpit", "exploit_trap:secret_file_probe"),
+        make_audit(2_000, ip(2), Some(CanaryId([2; 8])), Some(CanaryKind::BearerToken), "deny_blocked", "hard_canary_tripped"),
+        make_audit(3_000, ip(3), None, Some(CanaryKind::Route), "serve_tarpit", "hard_canary_tripped"),
+    ];
+    assert_eq!(correlate_audit_records(&events), Vec::new());
+    let mapped: IpAddr = "::ffff:198.51.100.2".parse().expect("ip");
+    let [campaign] = &correlate_linked_records(&events, &[(ip(1), mapped), (ip(3), ip(77))])[..] else { panic!("one campaign") };
+    assert_eq!((campaign.severity.as_str(), &campaign.actor_ips[..]), ("critical", &["198.51.100.1".to_owned(), "198.51.100.2".to_owned()][..]));
 }
 
 #[test]

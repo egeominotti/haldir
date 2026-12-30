@@ -71,9 +71,9 @@ async fn one_attacker_is_one_row_whatever_the_number_of_events_and_sessions() {
 
 /// The strongest sign of one attacker behind several addresses.
 #[tokio::test]
-async fn addresses_that_used_the_same_planted_key_are_one_row() {
+async fn who_took_a_key_and_who_used_it_are_one_row() {
     let db = db();
-    trip(NOW - 3 * MINUTE, "198.51.100.11", "hard_canary_tripped").canary(3, CanaryKind::ApiKey).save(&db.store).await;
+    trip(NOW - 3 * MINUTE, "198.51.100.11", "exploit_trap:secret_file_probe").on("/.env").giving(&[2, 3, 4]).save(&db.store).await;
     trip(NOW - 2 * MINUTE, "203.0.113.22", "shadow_hard_canary").canary(3, CanaryKind::ApiKey).save(&db.store).await;
     trip(NOW - MINUTE, "192.0.2.1", "decoy_probe").canary(4, CanaryKind::Route).save(&db.store).await;
     let rows = attackers(&db).await;
@@ -84,6 +84,65 @@ async fn addresses_that_used_the_same_planted_key_are_one_row() {
     let told = story(&db, Subject::Attacker(rows[1].who.clone(), rows[1].others.clone())).await;
     let steps: Vec<_> = told.steps.iter().map(|step| step.text.as_str()).collect();
     assert!(steps[0].starts_with("198.51.100.11 ") && steps[1].starts_with("203.0.113.22 "), "{steps:?}");
+    let [key] = &told.passed[..] else { panic!("one key: {:?}", told.passed) };
+    assert_eq!((key.taken_by, key.used_by, key.what), (ip("198.51.100.11"), ip("203.0.113.22"), "API key"));
+    assert_eq!((key.taken_ms, key.used_ms), (NOW - 3 * MINUTE, NOW - 2 * MINUTE));
+}
+
+/// They may have found it in the same published file.
+#[tokio::test]
+async fn a_key_that_was_planted_for_everybody_joins_nobody() {
+    let db = db();
+    for address in ["198.51.100.11", "203.0.113.22"] {
+        trip(NOW - MINUTE, address, "hard_canary_tripped").canary(3, CanaryKind::BearerToken).save(&db.store).await;
+    }
+    let rows = attackers(&db).await;
+    assert!(rows.len() == 2 && rows.iter().all(|row| row.others.is_empty()), "{rows:?}");
+}
+
+/// Keys are sold and used much later.
+#[tokio::test]
+async fn a_key_that_was_taken_last_week_still_names_its_taker() {
+    let db = db();
+    let taken = NOW - 7 * 24 * 60 * MINUTE;
+    trip(taken, "198.51.100.11", "decoy_read:env").on("/actuator/env").giving(&[3]).save(&db.store).await;
+    // Reading again does not change who had it first, and neither does a visitor who writes its number into a path.
+    trip(taken + MINUTE, "198.51.100.11", "decoy_read:env").giving(&[3]).save(&db.store).await;
+    trip(taken - MINUTE, "192.0.2.9", "decoy_read:env").on("/\"0303030303030303\"").giving(&[9]).save(&db.store).await;
+    let mut hidden = trip(taken - MINUTE, "10.0.0.1", "unnamed_client_of_proxy_decoy_read:env").giving(&[3]);
+    hidden.decision = "audit_only".to_owned();
+    hidden.save(&db.store).await;
+    for (ago, who) in [(9, "203.0.113.22"), (5, "192.0.2.1")] {
+        trip(NOW - ago * MINUTE, who, "hard_canary_tripped").canary(3, CanaryKind::AwsAccessKey).save(&db.store).await;
+    }
+    let rows = attackers(&db).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!((&rows[0].who, &rows[0].others), (&who("192.0.2.1"), &vec![who("198.51.100.11"), who("203.0.113.22")]));
+    let told = story(&db, Subject::Attacker(rows[0].who.clone(), rows[0].others.clone())).await;
+    assert_eq!(told.passed.iter().map(|key| (key.taken_ms, key.used_by)).collect::<Vec<_>>(), [(taken, ip("203.0.113.22")), (taken, ip("192.0.2.1"))]);
+}
+
+/// Somebody who is banned already, and who gets a new address for that, is found by the use as well.
+#[tokio::test]
+async fn a_key_used_by_a_banned_address_joins_too_and_ones_own_key_joins_nobody() {
+    let db = db();
+    trip(NOW - 9 * MINUTE, "198.51.100.11", "exploit_trap:secret_file_probe").giving(&[3]).save(&db.store).await;
+    trip(NOW - 8 * MINUTE, "198.51.100.11", "planted_key_used_while_banned").canary(3, CanaryKind::BearerToken).save(&db.store).await;
+    assert!(attackers(&db).await[0].others.is_empty());
+    trip(NOW - 7 * MINUTE, "203.0.113.22", "planted_key_used_while_banned").canary(3, CanaryKind::BearerToken).save(&db.store).await;
+    let rows = attackers(&db).await;
+    assert_eq!((rows.len(), &rows[0].who, &rows[0].others), (1, &who("203.0.113.22"), &vec![who("198.51.100.11")]));
+    assert_eq!(rows[0].what, "secret file, then fake access token");
+}
+
+#[tokio::test]
+async fn a_taker_who_is_saved_after_the_use_is_found_with_the_next_read() {
+    let db = db();
+    let mut window = EventWindow::default();
+    trip(NOW - 2, "203.0.113.22", "hard_canary_tripped").canary(3, CanaryKind::ApiKey).save(&db.store).await;
+    assert!(window.read(&db.store, NOW).await.expect("read").attackers[0].others.is_empty());
+    trip(NOW - 5, "198.51.100.11", "exploit_trap:secret_file_probe").giving(&[3]).save(&db.store).await;
+    assert_eq!(window.read(&db.store, NOW + 1).await.expect("read").attackers[0].others.len(), 1);
 }
 
 /// Two strangers who only ask for the same trap page share nothing.

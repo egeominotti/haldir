@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 
-use haldir_core::{AuditRecord, CanaryId, EnforcementAction};
+use haldir_core::{ActorKey, AuditRecord, CanaryId, EnforcementAction};
 
 use super::{SavedRequest, SqliteStore, StorageError, StoreMsg};
 
@@ -40,6 +40,14 @@ pub struct SavedBan {
     pub event: Option<SavedEvent>,
 }
 
+/// The first visitor who was given a planted key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Taker {
+    pub key: CanaryId,
+    pub actor: ActorKey,
+    pub at_ms: u64,
+}
+
 /// Whose events [`SqliteStore::load_events_of_async`] reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HistoryOf {
@@ -69,6 +77,16 @@ impl SqliteStore {
     /// network (`203.0.113.0/24`) or a pod (`cluster/namespace/pod`). An unban deletes the bans before it.
     pub async fn load_bans_of_async(&self, targets: Vec<String>, limit: usize) -> Result<Vec<SavedBan>, StorageError> {
         self.call_async(|reply| StoreMsg::LoadBansOf { targets, limit, reply }).await
+    }
+
+    /// Who was given each of `keys` first. Keys that no saved event names are left out: they were planted for everybody.
+    pub async fn load_takers_async(&self, keys: Vec<CanaryId>) -> Result<Vec<Taker>, StorageError> {
+        self.call_async(|reply| StoreMsg::LoadTakers { keys, reply }).await
+    }
+
+    /// [`Self::load_takers_async`] for a program that has nothing else to do.
+    pub fn load_takers(&self, keys: Vec<CanaryId>) -> Result<Vec<Taker>, StorageError> {
+        self.call_sync(|reply| StoreMsg::LoadTakers { keys, reply })
     }
 
     /// How many addresses and networks had their last saved ban end after `from_ms`, up to `to_ms`.

@@ -51,6 +51,8 @@ pub struct Trip {
     pub shadow: bool,
     /// What the daemon ordered besides, or for an action without a time of its own.
     pub orders: Vec<(EnforcementAction, u64)>,
+    /// The planted keys that the visitor finds from then on.
+    pub given: Vec<CanaryId>,
 }
 
 /// An address that only looked at a trap.
@@ -66,6 +68,7 @@ pub fn trip(at: u64, actor: &str, reason: &str) -> Trip {
         decision: "tarpit".to_owned(),
         shadow: false,
         orders: Vec::new(),
+        given: Vec::new(),
     }
 }
 
@@ -98,6 +101,11 @@ impl Trip {
 
     pub fn canary(mut self, id: u8, kind: CanaryKind) -> Self {
         (self.canary, self.kind) = (CanaryId([id; 8]), kind);
+        self
+    }
+
+    pub fn giving(mut self, ids: &[u8]) -> Self {
+        self.given = ids.iter().map(|id| CanaryId([*id; 8])).collect();
         self
     }
 
@@ -145,7 +153,7 @@ impl Trip {
             audit: self.audit(),
             offense: None,
             request: self.path.clone().map(|path| SavedRequest { method: Some("GET".to_owned()), path }),
-            given_keys: Vec::new(),
+            given_keys: self.given,
         };
         store.record_trip_async(&to_save).await.expect("record trip");
     }

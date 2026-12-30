@@ -11,6 +11,7 @@ use super::bans::{Banned, Hold};
 use super::sanitize::clean_text;
 use super::timefmt::format_span;
 use super::wording::{Proof, describe};
+use crate::planted_keys::HandOver;
 
 /// Events read for one story.
 pub const MAX_STORY_EVENTS: usize = 500;
@@ -23,7 +24,7 @@ const SAME_TIME_MS: u64 = 5_000;
 /// Whom a story is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Subject {
-    /// An attacker, with more addresses that used the same planted credential.
+    /// An attacker, with more addresses of theirs.
     Attacker(Who, Vec<Who>),
     Network(IpNet),
     /// A ban that names neither, such as the one of a fake credential.
@@ -86,6 +87,8 @@ pub struct Story {
     pub steps: Vec<Step>,
     /// Older events exist, which are not part of `steps`.
     pub more: bool,
+    /// The planted keys that link several addresses.
+    pub passed: Vec<HandOver>,
 }
 
 impl Story {
@@ -123,6 +126,7 @@ pub fn tell(read: &SavedEvents, saved: &[SavedBan], sole: Option<&Who>) -> Story
         contacts: 0,
         steps: Vec::new(),
         more: read.more,
+        passed: Vec::new(),
     };
     let mut running: HashMap<Banned, (u64, String)> = HashMap::new();
     for event in &read.events {

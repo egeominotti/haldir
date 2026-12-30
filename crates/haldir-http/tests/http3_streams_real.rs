@@ -574,7 +574,17 @@ async fn tab(site: &Site, from: &str, to: SocketAddr) -> Tab {
 
 /// What the answer to a whole request is, without its frames.
 async fn answer(mut recv: quinn::RecvStream) -> String {
-    match recv.read_to_end(1 << 20).await { Ok(all) => String::from_utf8_lossy(&all).chars().filter(char::is_ascii_graphic).collect(), Err(err) => format!("{err}") }
+    match recv.read_to_end(1 << 20).await {
+        Ok(all) => format!("{}{}", if is_503(&all) { "busy " } else { "" }, String::from_utf8_lossy(&all).chars().filter(char::is_ascii_graphic).collect::<String>()),
+        Err(err) => format!("{err}"),
+    }
+}
+
+/// A refusal has no text. `:status 503` is number 28 of the table that every HTTP/3 has, and the first field of the head: after
+/// the type of the frame, its length in one or two bytes, and the two bytes with which a head begins.
+fn is_503(answer: &[u8]) -> bool {
+    let Some([1, len, ..]) = answer.get(..2) else { return false };
+    answer.get(if len >> 6 == 0 { 4 } else { 5 }) == Some(&(0xc0 | 28))
 }
 
 /// Requests from `from` whose heads never end, as many as its address may have, and new ones for those that are refused.

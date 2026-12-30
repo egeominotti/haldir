@@ -219,7 +219,7 @@ fn test_emit_wp_plugin_mints_verifiable_stateless_semantic_token() {
     assert_eq!(token.len(), 34, "stateless semantic token must be 34 base64url chars");
     let prefix = derive_stealth_bait_prefix(&node_secret, cfg.http.bait_path_prefix.as_deref());
     let stealth_uri = format_stealth_bait_path(&prefix, &token);
-    let expected_link = format!("header( 'Link: {}', false );", format_stealth_link_header(&stealth_uri));
+    let expected_link = format!("header( 'Link: {}', false );", format_stealth_link_header(haldir_core::stealth_link_rel(&node_secret), &stealth_uri));
     let expected_comment = format_stealth_html_comment(&node_secret, &token, &stealth_uri);
 
     for expected in [
@@ -616,6 +616,7 @@ fn test_emit_bait_supports_all_thirteen_backend_stacks_with_verifiable_token() {
     let expected_path = format_stealth_bait_path(&prefix, &token);
     let expected_comment = format_stealth_html_comment(&node_secret, &token, &expected_path);
     let expected_anchor = stealth_anchor_label(&node_secret);
+    let rel = haldir_core::stealth_link_rel(&node_secret);
 
     let bin = env!("CARGO_BIN_EXE_haldir");
     for fmt in [
@@ -653,13 +654,14 @@ fn test_emit_bait_supports_all_thirteen_backend_stacks_with_verifiable_token() {
             "emit-bait --format {fmt} missing neutral comment {expected_comment}: {text}"
         );
         assert!(
-            text.contains("describedby"),
-            "emit-bait --format {fmt} missing RFC 8288 rel=\"describedby\": {text}"
+            text.contains(rel),
+            "emit-bait --format {fmt} missing the relation of the node, {rel}: {text}"
         );
         if fmt == "html" {
             assert!(
-                text.contains("<link rel=\"describedby\"") && text.contains(expected_anchor),
-                "emit-bait --format html missing <link rel=\"describedby\"> or anchor label: {text}"
+                text.contains(&format!("<link rel=\"{rel}\"")) && text.contains(expected_anchor)
+                    && text.contains(haldir_core::stealth_hidden_style(&node_secret)),
+                "emit-bait --format html missing the link, the anchor label or the style of the node: {text}"
             );
         } else {
             assert!(

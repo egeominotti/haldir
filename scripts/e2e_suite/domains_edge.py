@@ -24,6 +24,7 @@ from harness import (
     run_cmd,
     start_threaded_http_server,
 )
+from node_words import check_path
 
 
 def run_d01_cli_and_profiles(runner: SuiteRunner) -> None:
@@ -360,12 +361,13 @@ sqlite_path = "{d}/data/haldir.db"
                     st, hdrs, body = http_req("http://127.0.0.1:18300/", headers={"X-Forwarded-For": "198.51.100.30"})
                     assert st == 200
                     assert not any("haldir" in k for k in hdrs), f"Haldir header tell leaked: {hdrs}"
-                    assert "link" in hdrs and "describedby" in hdrs["link"], f"missing Link bait: {hdrs}"
+                    assert re.fullmatch(r'</[^>]+>; rel="[a-z-]+"', hdrs.get("link", "")), f"missing Link bait: {hdrs}"
                     assert b"application/ld+json" in body and b"aria-hidden" in body
                     # JSON _trace injection
                     st_j, _, body_j = http_req("http://127.0.0.1:18300/api/items", headers={"X-Forwarded-For": "198.51.100.30"})
                     jj = json.loads(body_j)
-                    assert st_j == 200 and "_trace" in jj and "ref" in jj["_trace"]
+                    bait_target = hdrs["link"].split(">")[0].lstrip("<").rsplit("/", 1)[0]
+                    assert st_j == 200 and bait_target in json.dumps(jj), f"missing JSON bait: {jj}"
                     # robots.txt Disallow augmentation
                     _, _, rtxt = http_req("http://127.0.0.1:18300/robots.txt", headers={"X-Forwarded-For": "198.51.100.30"})
                     assert rtxt.count(b"Disallow:") >= 2
@@ -416,7 +418,7 @@ sqlite_path = "{d}/data/haldir.db"
 """)
             with HaldirDaemon(cfg, admin_port=19400) as daemon:
                 # 1. VLM visual-perceptual SVG trap
-                st_v, _, body_v = http_req("http://127.0.0.1:18400/_internal/verify", headers={"X-Forwarded-For": "198.51.100.40"})
+                st_v, _, body_v = http_req(f"http://127.0.0.1:18400{check_path('http://127.0.0.1:19400')}", headers={"X-Forwarded-For": "198.51.100.40"})
                 assert st_v == 200 and b"<svg" in body_v
 
                 # 2. MCP JSON-RPC tools/list + bait tool call

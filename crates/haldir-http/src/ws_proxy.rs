@@ -6,7 +6,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::header::{CONNECTION, HOST, SET_COOKIE, UPGRADE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use haldir_core::ActorKey;
 use haldir_enforce::{BanTable, BanVerdict};
 use hyper::client::conn::http1 as client_http1;
@@ -20,7 +20,7 @@ use crate::invented::OfTheApp;
 use crate::page_bait::may_want_page;
 use crate::persist::now_unix_ms;
 use crate::effort::{in_turn, who_pays};
-use crate::http_guards::{strip_hop_by_hop_headers, validate_upstream_base_path};
+use crate::http_guards::{refuse, strip_hop_by_hop_headers, validate_upstream_base_path};
 use crate::proxy_headers::{ReceivedOverTls, VisitedSite, prepare_upstream_headers, visited_host};
 use crate::state::{HttpState, RequestContext};
 use crate::upstream::Upstream;
@@ -67,14 +67,14 @@ pub(crate) async fn handle_websocket_upgrade(
         Err(answer) => return answer,
     };
     let Some(base) = state.upstream_url.as_deref() else {
-        return (StatusCode::BAD_GATEWAY, "upstream_url not configured").into_response();
+        return refuse(StatusCode::BAD_GATEWAY, "upstream_url not configured");
     };
 
     let path_and_query = req.uri().path_and_query().map_or("/", |pq| pq.as_str()).to_owned();
     let raw_path = req.uri().path().to_owned();
     let target = format!("{base}{path_and_query}");
     let Ok(url) = reqwest::Url::parse(&target) else {
-        return (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response();
+        return refuse(StatusCode::BAD_GATEWAY, "upstream unavailable");
     };
     if let Err(resp) =
         validate_upstream_base_path(&state.upstream_base_path, &path_and_query, &raw_path, url.path())
@@ -82,7 +82,7 @@ pub(crate) async fn handle_websocket_upgrade(
         return resp;
     }
     let Some(host) = url.host_str().map(str::to_owned) else {
-        return (StatusCode::BAD_GATEWAY, "upstream host missing").into_response();
+        return refuse(StatusCode::BAD_GATEWAY, "upstream host missing");
     };
     let is_tls = url.scheme() == "https";
     let port = url.port_or_known_default().unwrap_or(if is_tls { 443 } else { 80 });
@@ -134,7 +134,7 @@ pub(crate) async fn handle_websocket_upgrade(
 
     let mut up_req = match Request::builder().method(Method::GET).uri(&upstream_pq).body(Body::empty()) {
         Ok(r) => r,
-        Err(_) => return (StatusCode::BAD_GATEWAY, "upstream request build error").into_response(),
+        Err(_) => return refuse(StatusCode::BAD_GATEWAY, "upstream request build error"),
     };
     *up_req.headers_mut() = out_headers;
 
@@ -142,18 +142,19 @@ pub(crate) async fn handle_websocket_upgrade(
     let handshake = async move { Ok::<_, Infallible>(send_upstream_ws_handshake(&app, &url, up_req).await) };
     let mut up_resp = match permit.at_the_app(handshake).await {
         Ok(Ok(Ok(resp))) => resp,
-        Ok(Ok(Err(status))) => return (status, "upstream websocket handshake failed").into_response(),
+        Ok(Ok(Err(status))) => return refuse(status, "upstream websocket handshake failed"),
         Err(busy) => return busy,
     };
 
     if up_resp.status() != StatusCode::SWITCHING_PROTOCOLS {
         // An ordinary answer, so it is judged and finished like the one to any other GET.
+        let reader = crate::story::Reader::of(state, ctx, req.uri(), req.headers());
         let sink_headers = crate::tarpit_sink::capture_inbound_sink_headers(state, ctx, req.headers());
         let mut headers = std::mem::take(up_resp.headers_mut());
         strip_hop_by_hop_headers(&mut headers);
         let upstream = reqwest::Response::from(up_resp.map(reqwest::Body::wrap));
         return finalize_inline_response(
-            state, ctx, &Method::GET, &raw_path, &sink_headers, may_want_page(&Method::GET, req.headers()), upstream, headers, permit,
+            state, ctx, &reader, &Method::GET, &raw_path, &sink_headers, may_want_page(&Method::GET, req.headers()), upstream, headers, permit,
         )
         .await;
     }

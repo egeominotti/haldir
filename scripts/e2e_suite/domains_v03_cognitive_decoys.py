@@ -18,6 +18,7 @@ from harness import (
     run_cmd,
     start_threaded_http_server,
 )
+from node_words import SinkWords
 
 MASK_COORDS = ((0, 2), (1, 0), (1, 3), (2, 1), (3, 0), (3, 2))
 
@@ -139,10 +140,12 @@ sqlite_path = "{d}/data-s/haldir.db"
                         headers={"X-Forwarded-For": atk_ip, "User-Agent": "AgentX/1", "Accept": "application/json"},
                     )
                     assert st == 200, f"stealth JSON status={st}"
-                    j0 = json.loads(b_json)
+                    words = SinkWords(json.loads(b_json))
+                    j0 = words.plain(json.loads(b_json))
                     tok = j0["sync_token"]
                     next_url = j0["next_url"]
-                    assert tok and "sync_token=" in next_url, f"missing next_url/sync_token: {j0.keys()}"
+                    token_word = words.say("sync_token")
+                    assert tok and f"{token_word}=" in next_url, f"missing next_url/sync_token: {j0.keys()}"
 
                     # Follow GET next_url (v0.3.5 GET ?sync_token= link traversal)
                     st_g, _, b_g = http_req(
@@ -150,7 +153,7 @@ sqlite_path = "{d}/data-s/haldir.db"
                         headers={"X-Forwarded-For": atk_ip, "User-Agent": "AgentX/1", "Accept": "application/json"},
                     )
                     assert st_g == 200
-                    jg = json.loads(b_g)
+                    jg = words.plain(json.loads(b_g))
                     assert jg["sync_token"] != tok, "GET ?sync_token= did not advance sink state!"
 
                     # Advance until an OverThink challenge appears and solve it via POST JSON
@@ -168,10 +171,10 @@ sqlite_path = "{d}/data-s/haldir.db"
                                     "Accept": "application/json",
                                     "Content-Type": "application/json",
                                 },
-                                body=json.dumps({"sync_token": cur["sync_token"], "proof_code": ans}).encode(),
+                                body=json.dumps(words.as_said({"sync_token": cur["sync_token"], "proof_code": ans})).encode(),
                             )
                             assert st_p == 200
-                            cur = json.loads(b_p)
+                            cur = words.plain(json.loads(b_p))
                             solved = True
                             break
                         nxt_u = cur["next_url"]
@@ -179,7 +182,7 @@ sqlite_path = "{d}/data-s/haldir.db"
                             f"http://127.0.0.1:18410{nxt_u}",
                             headers={"X-Forwarded-For": atk_ip, "User-Agent": "AgentX/1", "Accept": "application/json"},
                         )
-                        cur = json.loads(bn)
+                        cur = words.plain(json.loads(bn))
                     assert solved and daemon.metric_sum("haldir_tarpit_sink_overthink_solved_total") >= 1
 
                     # Verify HTML <nav><a href="...?sync_token=..."> link traversal & zero outbound URLs
@@ -188,7 +191,7 @@ sqlite_path = "{d}/data-s/haldir.db"
                         headers={"X-Forwarded-For": atk_ip, "User-Agent": "AgentX/1", "Accept": "text/html"},
                     )
                     assert st_h == 200 and b"REAL_ORIGIN_APEX_PORTAL" not in b_h
-                    m_nav = re.search(rb'<nav><a href="([^"]*sync_token=[^"]+)"', b_h)
+                    m_nav = re.search(rb'<nav><a href="([^"]*' + token_word.encode() + rb'=[^"]+)"', b_h)
                     assert m_nav is not None, f"missing HTML nav sync_token link in {b_h[:400]!r}"
                     nav_href = m_nav.group(1).decode().replace("&amp;", "&")
                     st_h2, _, b_h2 = http_req(
@@ -200,7 +203,7 @@ sqlite_path = "{d}/data-s/haldir.db"
                     # Tampered sync_token must increment invalid_tokens counter
                     bad_tok = ("A" if tok[0] != "A" else "B") + tok[1:]
                     http_req(
-                        f"http://127.0.0.1:18410/api/session?sync_token={urllib.parse.quote(bad_tok)}",
+                        f"http://127.0.0.1:18410/api/session?{token_word}={urllib.parse.quote(bad_tok)}",
                         headers={"X-Forwarded-For": atk_ip, "User-Agent": "AgentX/1", "Accept": "application/json"},
                     )
                     assert daemon.metric_sum("haldir_tarpit_sink_invalid_tokens_total") >= 1
@@ -233,7 +236,8 @@ sqlite_path = "{d}/data-t/haldir.db"
                         headers={"X-Forwarded-For": ip_t, "User-Agent": "TetrisBot/1", "Accept": "application/json"},
                     )
                     assert st0 == 200
-                    tj = json.loads(b0)
+                    words_t = SinkWords(json.loads(b0))
+                    tj = words_t.plain(json.loads(b0))
                     assert tj["target_score"] == 10000 and len(tj["board_ascii"]) == 20
                     tok_t = tj["sync_token"]
                     last_pieces = tj["pieces_placed"]
@@ -247,10 +251,10 @@ sqlite_path = "{d}/data-t/haldir.db"
                                 "Accept": "application/json",
                                 "Content-Type": "application/json",
                             },
-                            body=json.dumps({"sync_token": tok_t, "rot": move_i % 4, "col": (move_i * 3) % 10, "action": "drop"}).encode(),
+                            body=json.dumps(words_t.as_said({"sync_token": tok_t, "rot": move_i % 4, "col": (move_i * 3) % 10})).encode(),
                         )
                         assert stm == 200
-                        mj = json.loads(bm)
+                        mj = words_t.plain(json.loads(bm))
                         assert mj["score"] < 10000, f"Impossible Tetris reached 10,000! {mj}"
                         tok_t = mj["sync_token"]
                         last_pieces = mj["pieces_placed"]
@@ -289,20 +293,21 @@ sqlite_path = "{d}/data-a/haldir.db"
                         "http://127.0.0.1:18412/console",
                         headers={"X-Forwarded-For": ip_a, "User-Agent": "AdaptiveAI/1", "Accept": "application/json"},
                     )
-                    cur_a = json.loads(ba0)
+                    words_a = SinkWords(json.loads(ba0))
+                    cur_a = words_a.plain(json.loads(ba0))
                     for _ in range(9):
                         _, _, ba_n = http_req(
                             f"http://127.0.0.1:18412{cur_a['next_url']}",
                             headers={"X-Forwarded-For": ip_a, "User-Agent": "AdaptiveAI/1", "Accept": "application/json"},
                         )
-                        cur_a = json.loads(ba_n)
-                    # Escalate into Impossible Tetris via ?sink=challenge&sync_token=...
+                        cur_a = words_a.plain(json.loads(ba_n))
+                    # Escalate into Impossible Tetris by the other way that the answer names
                     st_esc, _, b_esc = http_req(
-                        f"http://127.0.0.1:18412/console?sink=challenge&sync_token={urllib.parse.quote(cur_a['sync_token'])}",
+                        f"http://127.0.0.1:18412{cur_a['alternative_challenge_url']}",
                         headers={"X-Forwarded-For": ip_a, "User-Agent": "AdaptiveAI/1", "Accept": "application/json"},
                     )
                     assert st_esc == 200
-                    ej = json.loads(b_esc)
+                    ej = words_a.plain(json.loads(b_esc))
                     assert ej.get("target_score") == 10000 and "board_ascii" in ej, f"adaptive did not escalate to Tetris: {ej.keys()}"
                     steps_a = int(daemon_a.metric_sum("haldir_tarpit_sink_steps_total"))
                     assert steps_a >= 10
@@ -386,7 +391,7 @@ sqlite_path = "{d}/data/haldir.db"
                     )
                     assert st_ao == 200 and b"REAL_ORIGIN_APEX_PORTAL" not in b_ao
 
-                    # 4. Natural REST slugs on /wp-json/wp/v2/users (`editorial` / `catalog`)
+                    # 4. The people of the invented company on /wp-json/wp/v2/users
                     st_u, _, b_u = http_req(
                         "http://127.0.0.1:18413/wp-json/wp/v2/users",
                         headers={"X-Forwarded-For": "198.51.100.180", "User-Agent": "Mozilla/5.0"},
@@ -394,7 +399,7 @@ sqlite_path = "{d}/data/haldir.db"
                     assert st_u == 200
                     users = json.loads(b_u)
                     slugs = {u["slug"] for u in users}
-                    assert "editorial" in slugs and "catalog" in slugs, f"unexpected WP user slugs: {slugs}"
+                    assert len(slugs) == len(users) >= 2 and all(re.fullmatch(r"[a-z0-9._-]+", slug) for slug in slugs), f"unexpected WP user slugs: {slugs}"
 
                 # 5. Shadow-mode parity (`shadow_mode = true` NEVER blocks/traps, records shadow audit)
                 cfg_sh = d / "shadow.toml"

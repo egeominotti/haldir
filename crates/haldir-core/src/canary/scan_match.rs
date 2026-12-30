@@ -1,5 +1,6 @@
-use super::crypto::{ParsedStateless, ct_eq_bytes, hash_token};
-use super::{CanaryEngine, CanaryKind, CanaryMatch, parse_stateless_frame};
+use super::crypto::{ct_eq_bytes, hash_token};
+use super::token::Candidate;
+use super::{CanaryEngine, CanaryKind, CanaryMatch};
 
 impl CanaryEngine {
     /// Matches an SSH public-key SHA-256 fingerprint (e.g. `SHA256:...`) against active
@@ -21,32 +22,24 @@ impl CanaryEngine {
         self.match_static(CanaryKind::McpBaitTool, candidate, "mcp_bait_tool")
     }
 
-    pub(super) fn parse_stateless(&self, candidate: &str) -> Option<ParsedStateless<'_>> {
-        let (version, canary_id, provided_mac) = parse_stateless_frame(candidate)?;
-        let secret = self.keyring.secret_for_version(version)?;
-        Some(ParsedStateless {
-            version,
-            canary_id,
-            provided_mac,
-            secret,
-        })
+    pub(super) fn parse_stateless(&self, candidate: &str) -> Option<Candidate<'_>> {
+        Candidate::read(&self.keyring, candidate)
     }
 
     pub(super) fn check_parsed_stateless(
         &self,
-        parsed: &ParsedStateless<'_>,
+        parsed: &Candidate<'_>,
         expected_kind: CanaryKind,
         candidate: &str,
         scope: &str,
         source: &str,
     ) -> Option<CanaryMatch> {
-        if !parsed.verify_mac(expected_kind, scope)
-            || self.static_by_id.get(&parsed.canary_id).is_some_and(|c| c.revoked)
-        {
+        let canary_id = parsed.verify(expected_kind, scope)?;
+        if self.static_by_id.get(&canary_id).is_some_and(|c| c.revoked) {
             return None;
         }
         Some(CanaryMatch {
-            canary_id: parsed.canary_id,
+            canary_id,
             kind: expected_kind,
             token_hash: hash_token(candidate),
             source: source.to_owned(),

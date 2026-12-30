@@ -78,6 +78,25 @@ pub fn describe(event: &AuditRecord, path: Option<&str>) -> Said {
             Proof::Unknown,
         ),
         "hard_canary_tripped" | "hard_canary" => planted(event.canary_kind, path),
+        "planted_key_used_while_banned" => {
+            let used = planted(event.canary_kind, path);
+            Said { sentence: format!("{} while it was banned", used.sentence), ..used }
+        }
+        "sealed_archive_taken" => said(
+            "fake database copy",
+            "downloaded the encrypted copy of a database that Haldir invented",
+            Proof::Trap,
+        ),
+        "sealed_archive_opened" => said(
+            "opened the fake copy",
+            format!("used a fake {} that stands only in the encrypted copy of the invented database, so somebody has opened it", event.canary_kind.map_or("token", key_name)),
+            Proof::Trap,
+        ),
+        "decoy_read" => said(
+            path.unwrap_or("decoy"),
+            format!("read a decoy with fake keys{on}. Nothing was blocked for that"),
+            Proof::Pattern,
+        ),
         "external_canary_ingest" => {
             said("planted key", format!("used a planted key, as {first} reported"), Proof::Trap)
         }
@@ -144,14 +163,21 @@ fn planted(kind: Option<CanaryKind>, path: Option<&str>) -> Said {
             format!("asked for {}, which exists only as a trap", path.unwrap_or("a page")),
             Proof::Trap,
         ),
-        Some(CanaryKind::BearerToken) => key("access token"),
-        Some(CanaryKind::ApiKey) => key("API key"),
-        Some(CanaryKind::AwsAccessKey) => key("AWS key"),
-        Some(CanaryKind::SshPubKey) => key("SSH key"),
         Some(CanaryKind::McpBaitTool) => {
             said("bait tool", "called a tool that exists only to catch AI agents", Proof::Trap)
         }
-        Some(CanaryKind::SemanticNonce) | None => key("token"),
+        kind => key(kind.map_or("token", key_name)),
+    }
+}
+
+/// What a planted key pretends to be.
+pub(crate) const fn key_name(kind: CanaryKind) -> &'static str {
+    match kind {
+        CanaryKind::BearerToken => "access token",
+        CanaryKind::ApiKey => "API key",
+        CanaryKind::AwsAccessKey => "AWS key",
+        CanaryKind::SshPubKey => "SSH key",
+        _ => "token",
     }
 }
 

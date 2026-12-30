@@ -108,6 +108,11 @@ impl KeyRing {
         }
     }
 
+    /// Every key that still counts, the one of today first.
+    pub(super) fn keys(&self) -> impl Iterator<Item = (u8, &[u8; 32])> {
+        std::iter::once((self.active_version, &self.active_secret)).chain(self.previous.iter().map(|(version, secret)| (*version, secret)))
+    }
+
     pub(super) fn secret_for_version(&self, version: u8) -> Option<&[u8; 32]> {
         if version == self.active_version {
             return Some(&self.active_secret);

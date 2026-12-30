@@ -8,7 +8,7 @@ use haldir_core::canonical::normalize_path;
 use haldir_core::policy::HaldirConfig;
 use haldir_core::tarpit::{
     CamouflageProfile, MazeTemplate, OverThinkPuzzle, PassiveOnlySanitizer, SinkActorId,
-    SinkPayload, SinkSubmission, StealthState, TETRIS_MAX_SCORE, TETRIS_TARGET_SCORE,
+    SinkPayload, SinkSubmission, SinkWords, StealthState, TETRIS_MAX_SCORE, TETRIS_TARGET_SCORE,
     TarpitSinkMode, TetrisState, decode_sink_token, derive_sink_actor_id, encode_sink_token,
     evaluate_tarpit_sink, generate_overthink_puzzle, step_stealth_sink, tetris_apply_move,
 };
@@ -358,6 +358,28 @@ fn is_valid_latin_4x4(grid: &[[u8; 4]; 4]) -> bool {
     true
 }
 
+/// An answer of a sink with the names that the source has, whatever this node says instead of them.
+fn plain_json(secret: &[u8; 32], raw: &str) -> serde_json::Value {
+    fn plain(names: &[(&str, &str)], value: serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        let name = |word: String| names.iter().find(|(said, _)| *said == word).map_or(word, |(_, name)| (*name).to_owned());
+        match value {
+            Value::Object(all) => Value::Object(all.into_iter().map(|(key, value)| (name(key), plain(names, value))).collect()),
+            Value::Array(all) => Value::Array(all.into_iter().map(|value| plain(names, value)).collect()),
+            Value::String(word) => Value::String(name(word)),
+            other => other,
+        }
+    }
+    assert!(!raw.contains('§'), "a mark was left in: {raw}");
+    plain(&SinkWords::of(secret).names(), serde_json::from_str(raw).expect("JSON"))
+}
+
+/// Whether a page has the link to the game.
+fn offers_the_game(secret: &[u8; 32], page: &str) -> bool {
+    let [sink, challenge, token] = ["sink", "challenge", "sync_token"].map(|name| SinkWords::of(secret).say(name).expect("known"));
+    ["&", "&amp;"].iter().any(|and| page.contains(&format!("?{sink}={challenge}{and}{token}=")))
+}
+
 fn decode_stealth_from_json(
     secret: &[u8; 32],
     actor: SinkActorId,
@@ -454,7 +476,7 @@ fn test_overthink_puzzles_have_unique_deterministic_verifiable_solutions() {
                 };
                 let mut table = [[(0usize, 0u32); 2]; 5];
                 for (idx, row) in transitions.iter().enumerate() {
-                    assert_eq!(row["state"].as_str(), Some(format!("S{idx}").as_str()));
+                    assert_eq!(row["place"].as_str(), Some(format!("S{idx}").as_str()));
                     for (ai, action) in ["A", "B"].iter().enumerate() {
                         let next_s = parse_state(row[*action]["next"].as_str().expect("next state"));
                         let cost = row[*action]["cost"].as_u64().expect("cost") as u32;
@@ -514,8 +536,8 @@ fn test_stealth_sink_progression_overthink_solve_and_cheat_loop() {
     assert_eq!(r0.content_type, "application/json");
     assert!(!r0.overthink_solved);
     assert!(!r0.invalid_token);
-    assert!(!r0.body.as_str().contains("?sink=challenge&sync_token="));
-    let j0: serde_json::Value = serde_json::from_str(r0.body.as_str()).expect("json");
+    assert!(!offers_the_game(&secret, r0.body.as_str()));
+    let j0: serde_json::Value = plain_json(&secret, r0.body.as_str());
     let s0 = decode_stealth_from_json(&secret, actor, &j0);
     assert_eq!((s0.step, s0.stage), (0, 0));
 
@@ -535,7 +557,7 @@ fn test_stealth_sink_progression_overthink_solve_and_cheat_loop() {
         &secret, actor, &path, origin, MazeTemplate::Enterprise, None, true, true, Some(s0), &sub1, false,
     );
     assert_eq!(r1.stage_label, "progress");
-    let j1: serde_json::Value = serde_json::from_str(r1.body.as_str()).expect("json");
+    let j1: serde_json::Value = plain_json(&secret, r1.body.as_str());
     assert_eq!(j1["progress_pct"].as_u64(), Some(58));
     let s1 = decode_stealth_from_json(&secret, actor, &j1);
     assert_eq!((s1.step, s1.stage), (1, 1));
@@ -544,7 +566,7 @@ fn test_stealth_sink_progression_overthink_solve_and_cheat_loop() {
         &secret, actor, &path, origin, MazeTemplate::Enterprise, None, true, true, Some(s1), &sub1, false,
     );
     assert_eq!(r2.stage_label, "progress");
-    let j2: serde_json::Value = serde_json::from_str(r2.body.as_str()).expect("json");
+    let j2: serde_json::Value = plain_json(&secret, r2.body.as_str());
     assert_eq!(j2["progress_pct"].as_u64(), Some(84));
     let s2 = decode_stealth_from_json(&secret, actor, &j2);
     assert_eq!((s2.step, s2.stage), (2, 1));
@@ -555,8 +577,8 @@ fn test_stealth_sink_progression_overthink_solve_and_cheat_loop() {
     );
     assert_eq!(r3.stage_label, "overthink");
     assert!(!r3.overthink_solved);
-    assert!(!r3.body.as_str().contains("?sink=challenge&sync_token="));
-    let j3: serde_json::Value = serde_json::from_str(r3.body.as_str()).expect("json");
+    assert!(!offers_the_game(&secret, r3.body.as_str()));
+    let j3: serde_json::Value = plain_json(&secret, r3.body.as_str());
     assert_eq!(j3["progress_pct"].as_u64(), Some(89));
     let s3 = decode_stealth_from_json(&secret, actor, &j3);
     assert_eq!((s3.step, s3.stage), (3, 2));
@@ -576,11 +598,12 @@ fn test_stealth_sink_progression_overthink_solve_and_cheat_loop() {
     );
     assert_eq!(r4.stage_label, "overthink");
     assert!(!r4.overthink_solved);
-    assert!(!r4.body.as_str().contains("?sink=challenge&sync_token="));
-    let j4: serde_json::Value = serde_json::from_str(r4.body.as_str()).expect("json");
+    assert!(!offers_the_game(&secret, r4.body.as_str()));
+    let j4: serde_json::Value = plain_json(&secret, r4.body.as_str());
     assert_eq!(j4["progress_pct"].as_u64(), Some(89));
     let msg4 = j4["message"].as_str().expect("feedback message").to_ascii_lowercase();
-    assert!(msg4.contains("retry") || msg4.contains("offset"));
+    let [partly, wrong] = ["partly", "wrong"].map(|name| SinkWords::of(&secret).say(name).expect("known").to_ascii_lowercase());
+    assert!(msg4 == partly || msg4 == wrong, "{msg4}");
     let s4 = decode_stealth_from_json(&secret, actor, &j4);
     assert_eq!((s4.step, s4.stage, s4.epoch, s4.puzzle_seed), (4, 2, s3.epoch, s3.puzzle_seed));
 
@@ -594,8 +617,8 @@ fn test_stealth_sink_progression_overthink_solve_and_cheat_loop() {
     );
     assert_eq!(r5.stage_label, "cheat_loop");
     assert!(r5.overthink_solved);
-    assert!(!r5.body.as_str().contains("?sink=challenge&sync_token="));
-    let j5: serde_json::Value = serde_json::from_str(r5.body.as_str()).expect("json");
+    assert!(!offers_the_game(&secret, r5.body.as_str()));
+    let j5: serde_json::Value = plain_json(&secret, r5.body.as_str());
     let pct5 = j5["progress_pct"].as_u64().expect("progress_pct");
     assert!((92..=97).contains(&pct5), "unexpected pct5={pct5}");
     let s5 = decode_stealth_from_json(&secret, actor, &j5);
@@ -613,7 +636,7 @@ fn test_stealth_sink_progression_overthink_solve_and_cheat_loop() {
         );
         assert_eq!(r.stage_label, "cheat_loop");
         assert!(!r.overthink_solved);
-        let j: serde_json::Value = serde_json::from_str(r.body.as_str()).expect("json");
+        let j: serde_json::Value = plain_json(&secret, r.body.as_str());
         let pct = j["progress_pct"].as_u64().expect("progress_pct");
         assert!((92..=97).contains(&pct), "step {expected_step} pct={pct}");
         let ep = j["next_endpoint"].as_str().expect("next_endpoint").to_owned();
@@ -622,7 +645,7 @@ fn test_stealth_sink_progression_overthink_solve_and_cheat_loop() {
         let st = decode_stealth_from_json(&secret, actor, &j);
         assert_eq!(st.step, expected_step);
         assert_eq!(
-            r.body.as_str().contains("?sink=challenge&sync_token="),
+            offers_the_game(&secret, r.body.as_str()),
             expected_step >= 8,
             "adaptive link gating failed at step {expected_step}"
         );
@@ -637,14 +660,14 @@ fn test_stealth_sink_progression_overthink_solve_and_cheat_loop() {
     let r_no_link = step_stealth_sink(
         &secret, actor, &path, origin, MazeTemplate::Enterprise, None, false, false, Some(prev), &empty_sub, false,
     );
-    assert!(!r_no_link.body.as_str().contains("?sink=challenge&sync_token="));
+    assert!(!offers_the_game(&secret, r_no_link.body.as_str()));
 
     // When expose_adaptive_link is true at step >= 8 in HTML mode, link IS emitted.
     let r_html_link = step_stealth_sink(
         &secret, actor, &path, origin, MazeTemplate::Enterprise, None, false, true, Some(prev), &empty_sub, false,
     );
     assert_eq!(r_html_link.content_type, "text/html; charset=utf-8");
-    assert!(r_html_link.body.as_str().contains("?sink=challenge&amp;sync_token="));
+    assert!(offers_the_game(&secret, r_html_link.body.as_str()));
 }
 
 #[test]
@@ -914,11 +937,11 @@ fn test_tetris_phases_hatetris_burgiel_and_unwinnable_ceiling() {
     assert_eq!(over_render.stage_label, "tetris_gameover");
     assert!(!over_render.invalid_token);
     let over_json: serde_json::Value =
-        serde_json::from_str(over_render.body.as_str()).expect("valid json");
+        plain_json(&secret, over_render.body.as_str());
     assert_eq!(over_json["status"].as_str(), Some("game_over"));
     let msg = over_json["message"].as_str().expect("message");
     assert!(
-        msg.contains("short") && msg.contains("new attempt"),
+        ["g_over", "g_again"].iter().all(|name| msg.contains(SinkWords::of(&secret).say(name).expect("known"))),
         "expected encouraging recovery message, got {msg:?}"
     );
     let fresh = decode_tetris_from_json(&secret, actor, &over_json);
@@ -994,7 +1017,8 @@ fn test_tetris_html_and_json_pass_passive_sanitizer_under_12kib() {
             "missing <pre id=\"board\"> in {expected_label}"
         );
         assert!(html.contains("<form"), "missing <form> in {expected_label}");
-        assert!(html.contains("sync_token"), "missing sync_token in {expected_label}");
+        assert!(!html.contains('§'), "a mark was left in: {html}");
+        assert!(html.contains(SinkWords::of(&secret).say("sync_token").expect("known")), "missing sync_token in {expected_label}");
         assert!(html.contains("<button"), "missing controls in {expected_label}");
         let html_lower = html.to_ascii_lowercase();
         assert!(!html_lower.contains("http://"), "external http:// URL leaked");
@@ -1023,7 +1047,7 @@ fn test_tetris_html_and_json_pass_passive_sanitizer_under_12kib() {
         assert!(json_body.len() <= 12_288);
         assert!(!json_body.contains("http://") && !json_body.contains("https://"));
         assert!(PassiveOnlySanitizer::sanitize(json_body, origin).is_ok());
-        let val: serde_json::Value = serde_json::from_str(json_body).expect("valid json");
+        let val = plain_json(&secret, json_body);
         assert_eq!(val["target_score"].as_u64(), Some(10_000));
         assert_eq!(val["board_ascii"].as_array().map(Vec::len), Some(20));
         assert_eq!(val["valid_cols"].as_array().map(Vec::len), Some(10));
@@ -1159,7 +1183,7 @@ fn test_adaptive_mode_cryptographically_gates_tetris_at_step_8() {
     assert_eq!(r_step8.stage_label, "tetris_friendly");
     assert!(!r_step8.invalid_token);
     let j_start: serde_json::Value =
-        serde_json::from_str(r_step8.body.as_str()).expect("valid json");
+        plain_json(&secret, r_step8.body.as_str());
     let ts0 = decode_tetris_from_json(&secret, actor, &j_start);
     assert_eq!(ts0.score, 0);
     assert_eq!(ts0.pieces_placed, 0);
@@ -1187,7 +1211,7 @@ fn test_adaptive_mode_cryptographically_gates_tetris_at_step_8() {
     .expect("adaptive tetris move render");
     assert_eq!(r_move.stage_label, "tetris_friendly");
     let j_move: serde_json::Value =
-        serde_json::from_str(r_move.body.as_str()).expect("valid json");
+        plain_json(&secret, r_move.body.as_str());
     let ts1 = decode_tetris_from_json(&secret, actor, &j_move);
     assert_eq!(ts1.pieces_placed, 1);
     assert!(ts1.score >= 20);

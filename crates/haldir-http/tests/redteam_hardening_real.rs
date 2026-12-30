@@ -155,6 +155,18 @@ fn parse_raw_http_json_body(raw_http: &str) -> Value {
     serde_json::from_str(&decoded).expect("parse chunked JSON body")
 }
 
+/// Where this node has the page that asks what a picture shows, and the names of its two fields.
+fn check_page() -> (String, [&'static str; 2]) {
+    let company = haldir_core::Company::of(&NODE_SECRET);
+    (haldir_core::decoys::check_path(&company), haldir_core::decoys::check_fields(&company))
+}
+
+/// The token in the form of that page.
+fn check_token(page: &str) -> String {
+    let marker = format!("name=\"{}\" value=\"", check_page().1[0]);
+    page.split(&marker).nth(1).and_then(|rest| rest.split('"').next()).unwrap_or_else(|| panic!("no token in {page}")).to_owned()
+}
+
 #[tokio::test]
 async fn test_inline_get_head_content_length_smuggling_and_dynamic_connection_stripping() {
     let (upstream_addr, hits, up_tx) = spawn_echo_upstream().await;
@@ -519,8 +531,8 @@ async fn test_per_ip_connection_cap_early_drop_and_slow_post_body_timeout() {
     .await;
     assert!(recovered.starts_with("HTTP/1.1 200 OK"), "got: {recovered}");
 
-    // Part B: Slow-POST stalled body times out cleanly with 408 + Connection: close on /_internal/verify & /mcp.
-    for path in ["/_internal/verify", "/mcp"] {
+    // Part B: Slow-POST stalled body times out cleanly with 408 + Connection: close on the check page & /mcp.
+    for path in [check_page().0.as_str(), "/mcp"] {
         let mut slow_post = TcpStream::connect(v4_addr).await.expect("slow post connect");
         let req = format!(
             "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{\"partial\":"
@@ -538,10 +550,10 @@ async fn test_per_ip_connection_cap_early_drop_and_slow_post_body_timeout() {
         assert!(header_ci_contains(&resp, "connection", "close"));
     }
 
-    // Oversized body (> 16 KiB) on POST /_internal/verify immediately returns 413 Payload Too Large.
+    // Oversized body (> 16 KiB) on POST the check page immediately returns 413 Payload Too Large.
     let oversize = send_raw_http(
         v4_addr,
-        b"POST /_internal/verify HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 32768\r\nConnection: close\r\n\r\n",
+        format!("POST {} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 32768\r\nConnection: close\r\n\r\n", check_page().0).as_bytes(),
     )
     .await;
     assert!(
@@ -795,7 +807,7 @@ async fn test_keep_alive_post_ban_closure_and_tarpit_immediate_body_cap() {
     // 4. Verify serve_tarpit_immediate truncates body to tarpit_max_body_bytes = 256 (UTF-8 safe).
     let client = reqwest::Client::new();
     let verify_html = client
-        .get(format!("http://{proxy_addr}/_internal/verify?kind=muller_lyer"))
+        .get(format!("http://{proxy_addr}{}?kind=muller_lyer", check_page().0))
         .header("X-Forwarded-For", "198.51.100.89")
         .send()
         .await
@@ -803,14 +815,11 @@ async fn test_keep_alive_post_ban_closure_and_tarpit_immediate_body_cap() {
         .text()
         .await
         .expect("html");
-    let marker = r#"name="challenge_id" value=""#;
-    let start = verify_html.find(marker).expect("challenge_id") + marker.len();
-    let end = verify_html[start..].find('"').expect("quote") + start;
-    let challenge_id = &verify_html[start..end];
+    let challenge_id = check_token(&verify_html);
     let verify_resp = client
-        .post(format!("http://{proxy_addr}/_internal/verify"))
+        .post(format!("http://{proxy_addr}{}", check_page().0))
         .header("X-Forwarded-For", "198.51.100.89")
-        .json(&json!({ "challenge_id": challenge_id, "answer": "equal" }))
+        .json(&json!({ check_page().1[0]: challenge_id, check_page().1[1]: "equal" }))
         .send()
         .await
         .expect("post verify");
@@ -1794,12 +1803,12 @@ async fn test_wave_b_l1_verify_get_guards_drop_and_malicious_connection() {
         // 1. Dropped IP -> 403 Forbidden + Connection: close.
         let dropped = send_raw_http(
             addr,
-            b"GET /_internal/verify HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-For: 198.51.100.70\r\nConnection: keep-alive\r\n\r\n",
+            format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-For: 198.51.100.70\r\nConnection: keep-alive\r\n\r\n", check_page().0).as_bytes(),
         )
         .await;
         assert!(
             dropped.starts_with("HTTP/1.1 403 Forbidden"),
-            "{label}: expected 403 for dropped IP on GET /_internal/verify, got: {dropped}"
+            "{label}: expected 403 for dropped IP on GET the check page, got: {dropped}"
         );
         assert!(
             header_ci_contains(&dropped, "connection", "close"),
@@ -1809,12 +1818,12 @@ async fn test_wave_b_l1_verify_get_guards_drop_and_malicious_connection() {
         // 2. Malicious Connection: X-Forwarded-For -> 400 Bad Request + Connection: close.
         let bad_conn = send_raw_http(
             addr,
-            b"GET /_internal/verify HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-For: 198.51.100.71\r\nConnection: X-Forwarded-For\r\n\r\n",
+            format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-For: 198.51.100.71\r\nConnection: X-Forwarded-For\r\n\r\n", check_page().0).as_bytes(),
         )
         .await;
         assert!(
             bad_conn.starts_with("HTTP/1.1 400 Bad Request"),
-            "{label}: expected 400 for malicious Connection on GET /_internal/verify, got: {bad_conn}"
+            "{label}: expected 400 for malicious Connection on GET the check page, got: {bad_conn}"
         );
         assert!(
             header_ci_contains(&bad_conn, "connection", "close"),
@@ -1824,7 +1833,7 @@ async fn test_wave_b_l1_verify_get_guards_drop_and_malicious_connection() {
         // 3. Clean IP -> 200 OK SVG verification page.
         let clean = send_raw_http(
             addr,
-            b"GET /_internal/verify HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-For: 198.51.100.71\r\nConnection: close\r\n\r\n",
+            format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-For: 198.51.100.71\r\nConnection: close\r\n\r\n", check_page().0).as_bytes(),
         )
         .await;
         assert!(
@@ -2119,7 +2128,7 @@ async fn test_wave2_concurrent_reload_atomic_snapshot_and_admin_unban_ordering()
             if let Some(link) = hdr {
                 let path = link
                     .strip_prefix('<')
-                    .and_then(|s| s.strip_suffix(">; rel=\"describedby\""))
+                    .and_then(|s| s.strip_suffix(&format!(">; rel=\"{}\"", haldir_core::stealth_link_rel(&NODE_SECRET))))
                     .expect("parse stealth Link header");
                 assert!(
                     verifier_a.scan_http_headers_and_uri_iter(path, None, []).is_some()

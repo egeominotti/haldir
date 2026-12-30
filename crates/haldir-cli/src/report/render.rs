@@ -6,6 +6,7 @@ use haldir_core::{
 };
 
 use crate::error::CliError;
+use crate::planted_keys::HandOver;
 
 use super::{ActorTimeline, ForensicReport, TimelineStep};
 
@@ -31,6 +32,7 @@ pub fn render_markdown(report: &ForensicReport) -> String {
 
     write_summary_section(&mut out, report);
     write_campaigns_section(&mut out, &report.coordinated_campaigns);
+    write_passed_keys_section(&mut out, &report.passed_keys);
     write_timelines_section(&mut out, &report.timelines);
     out
 }
@@ -90,6 +92,19 @@ fn write_campaigns_section(out: &mut String, campaigns: &[CoordinatedCampaign]) 
         let _ = writeln!(out, "- **Linked Canaries:** {}", join_sanitized(&c.linked_canary_ids));
         let _ = writeln!(out, "- **Summary:** {}\n", sanitize_inline(&c.summary));
     }
+}
+
+/// Nothing if there are none: most reports have none.
+fn write_passed_keys_section(out: &mut String, passed: &[HandOver]) {
+    if passed.is_empty() { return; }
+    let _ = writeln!(out, "## Planted Keys Used By Somebody Else\n\nHaldir gives each reader of a decoy keys of their own, so these addresses belong together.\n");
+    for one in passed {
+        let _ = writeln!(
+            out, "- `{}` took a fake {} at `{}`, and `{}` used it at `{}`",
+            one.taken_by, one.what, format_utc_iso8601(one.taken_ms), one.used_by, format_utc_iso8601(one.used_ms)
+        );
+    }
+    let _ = writeln!(out);
 }
 
 fn write_timelines_section(out: &mut String, timelines: &[ActorTimeline]) {

@@ -9,7 +9,7 @@ use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord, ContainmentState,
     EnforcementAction, EnforcementCommand, RegisteredCanary,
 };
-use haldir_storage::SqliteStore;
+use haldir_storage::{SqliteStore, TripToSave};
 use tempfile::TempDir;
 
 const BASE_TS_MS: u64 = 1_760_000_000_000;
@@ -711,4 +711,51 @@ fn a_report_finds_older_events_and_says_how_far_back_it_reaches() {
     let whole = report(None, 24, 5_000);
     assert_eq!((whole.summary.total_events, whole.summary.complete_since_ms), (21, None));
     assert!(!render_markdown(&whole).contains("Incomplete"));
+}
+
+/// One took keys from a decoy last week, somebody else used one of them today.
+#[test]
+fn the_report_says_who_took_a_key_and_who_used_it() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = SqliteStore::open(&dir.path().join("haldir.db")).expect("open");
+    let (taken, used) = (BASE_TS_MS - 7 * 24 * 3_600_000, BASE_TS_MS - 60_000);
+    let runtime = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+    for (at, who, key, reason, given) in [
+        (taken, "198.51.100.11", 9, "exploit_trap:secret_file_probe", vec![3, 4]),
+        (used, "203.0.113.22", 3, "hard_canary_tripped", Vec::new()),
+        (used - 1, "203.0.113.22", 9, "zero_rule_waf:syntactic_xss:a:b", Vec::new()),
+        // Planted by hand, and given to nobody.
+        (used, "192.0.2.1", 5, "hard_canary_tripped", Vec::new()),
+        (used, "192.0.2.2", 5, "hard_canary_tripped", Vec::new()),
+    ] {
+        let actor = ActorKey::Ip(who.parse().expect("ip"));
+        let action = EnforcementAction::AuditOnly { reason: reason.to_owned() };
+        let (canary_id, kind) = (CanaryId([key; 8]), CanaryKind::BearerToken);
+        let trip = CanaryTripRecord {
+            timestamp_ms: at, actor: actor.clone(), canary_id, kind, token_hash: [key; 32], source: "path".to_owned(), action: action.clone(), shadow_mode: false,
+        };
+        let audit = AuditRecord {
+            timestamp_ms: at, actor, actor_class: ActorClass::Unknown, containment: ContainmentState::Blocked, offense_count: 1, canary_id: Some(canary_id),
+            canary_kind: Some(kind), action: Some(action), decision: "deny_blocked".to_owned(), shadow_mode: false, reason: reason.to_owned(),
+        };
+        let given_keys = given.into_iter().map(|id| CanaryId([id; 8])).collect();
+        runtime.block_on(store.record_trip_async(&TripToSave { trip, cmds: Vec::new(), audit, offense: None, request: None, given_keys })).expect("save");
+    }
+    let about = |filter: Option<&str>, since_hours| {
+        let opts = ReportOptions { actor_filter: filter.map(str::to_owned), since_hours, ..default_opts(None) };
+        build_forensic_report(&store, "haldir.db", &opts, BASE_TS_MS).expect("report")
+    };
+    let told = "- `198.51.100.11` took a fake access token at `2025-10-02T08:53:20Z`, and `203.0.113.22` used it at `2025-10-09T08:52:20Z`";
+    for (filter, since_hours) in [(None, 0), (None, 24), (Some("198.51.100.11"), 0), (Some("203.0.113.22"), 24)] {
+        let report = about(filter, since_hours);
+        assert_eq!(report.passed_keys.len(), 1, "{filter:?} {:?}", report.passed_keys);
+        let text = render_markdown(&report);
+        assert!(text.contains(told), "{text}");
+        assert!(render_json(&report).expect("json").contains("\"taken_by\": \"198.51.100.11\""));
+    }
+    let nobody = render_markdown(&about(Some("192.0.2."), 0));
+    assert!(!nobody.contains("Used By Somebody Else"), "{nobody}");
+    let whole = about(None, 0);
+    let [campaign] = &whole.coordinated_campaigns[..] else { panic!("one campaign: {:?}", whole.coordinated_campaigns) };
+    assert_eq!(campaign.actor_ips, ["198.51.100.11", "203.0.113.22"]);
 }

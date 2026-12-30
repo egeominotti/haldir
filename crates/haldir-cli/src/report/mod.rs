@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, ContainmentState, CoordinatedCampaign,
-    EnforcementAction, EnforcementCommand, HaldirConfig, canonical_ip, correlate_audit_records,
+    EnforcementAction, EnforcementCommand, HaldirConfig, canonical_ip, correlate_linked_records,
 };
 use haldir_storage::SqliteStore;
 use serde::Serialize;
@@ -44,6 +44,8 @@ pub struct ForensicReport {
     pub actor_filter: Option<String>,
     pub summary: ReportSummary,
     pub coordinated_campaigns: Vec<CoordinatedCampaign>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub passed_keys: Vec<crate::planted_keys::HandOver>,
     pub timelines: Vec<ActorTimeline>,
 }
 
@@ -161,7 +163,9 @@ pub fn build_forensic_report_with_extra_audits(
     let saved = events::read_matching(store, counts.audit_events, opts.limit, cutoff_ms, is_filtered, matches)?;
     let (mut raw_audits, unreadable_events) = (saved.events, saved.unreadable);
     raw_audits.extend(extra_audits.into_iter().filter(matches));
-    let coordinated_campaigns = correlate_audit_records(&raw_audits);
+    let passed_keys = events::passed_keys(store, &saved.uses, cutoff_ms, filter_lower.as_deref())?;
+    let links: Vec<_> = passed_keys.iter().map(|one| (one.taken_by, one.used_by)).collect();
+    let coordinated_campaigns = correlate_linked_records(&raw_audits, &links);
     let (mut total_events, mut shadow_events, mut waf_bridge_events, mut exploit_trap_events) = (0, 0, 0, 0);
     let (mut revoked_ids, mut revoked_untagged, mut buckets) = (HashSet::<CanaryId>::new(), 0usize, HashMap::<ActorKey, ActorBucket>::new());
 
@@ -231,7 +235,7 @@ pub fn build_forensic_report_with_extra_audits(
         outbox_delivered: counts.outbox_delivered, outbox_dead_letter: counts.outbox_dead_letter, defender_llm_calls: counts.llm_calls,
         shadow_events, coordinated_campaigns: coordinated_campaigns.len(), unreadable_events, complete_since_ms: saved.complete_since_ms,
     };
-    Ok(ForensicReport { generated_at_ms: now_ms, sqlite_path: sqlite_label.to_owned(), window_hours: opts.since_hours, actor_filter, summary, coordinated_campaigns, timelines })
+    Ok(ForensicReport { generated_at_ms: now_ms, sqlite_path: sqlite_label.to_owned(), window_hours: opts.since_hours, actor_filter, summary, coordinated_campaigns, passed_keys, timelines })
 }
 
 fn resolve_sqlite_path(explicit_sqlite: Option<&Path>, explicit_config: Option<&Path>) -> Result<PathBuf, CliError> {

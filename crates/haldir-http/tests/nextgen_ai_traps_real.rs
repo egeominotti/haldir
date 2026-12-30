@@ -7,10 +7,11 @@ use axum::Router;
 use axum::http::StatusCode;
 use axum::http::header::{CONTENT_TYPE, SERVER};
 use axum::routing::{get, post};
+use haldir_core::decoys::export_link;
 use haldir_core::{
-    ActorKey, CanaryEngine, DeploymentMode, EnforcementAction, EnforcementCommand, HaldirConfig,
+    ActorKey, CanaryEngine, Company, DeploymentMode, EnforcementAction, EnforcementCommand, HaldirConfig,
     KeyRing, MCP_BAIT_TOOL_NAMES, MCP_DECOY_PROMPTS, MCP_DECOY_RESOURCES, MazeTemplate,
-    PassiveOnlySanitizer,
+    PassiveOnlySanitizer, ReaderKeys, derive_stealth_bait_prefix, stealth_json_ld,
 };
 use haldir_enforce::{BanTable, BanVerdict};
 use haldir_http::{HaldirHttpServer, HttpDeps, HttpReloadHandle, HttpServerConfig};
@@ -98,23 +99,36 @@ async fn spawn_haldir(
     (local_addr, admin_addr, reload, tx)
 }
 
-fn extract_quoted_field(haystack: &str, key: &str) -> String {
-    let marker = format!(r#"{key}: ""#);
-    let start = haystack.find(&marker).expect("missing field marker") + marker.len();
-    let end = haystack[start..].find('"').expect("missing closing quote") + start;
-    haystack[start..end].to_owned()
+/// The keys that a visitor finds in the decoys of this node.
+fn keys_of(reader: [u8; 4]) -> ReaderKeys {
+    let mut engine = fresh_engine();
+    engine.set_aws_account(Company::of(&NODE_SECRET).account);
+    ReaderKeys::of(&engine, &NODE_SECRET, IpAddr::from(reader))
 }
 
-fn extract_json_ld_block(html: &str) -> Value {
+/// The bait link of this node, wherever a page or a document names it.
+fn bait_in(text: &str) -> String {
+    let company = Company::of(&NODE_SECRET);
+    let from = [format!("{}/", derive_stealth_bait_prefix(&NODE_SECRET, None)), export_link(&company, "")].iter()
+        .find_map(|start| text.find(start)).map(|at| &text[at..]).unwrap_or_else(|| panic!("no bait in {text}"));
+    from[..from.find(|c: char| !(c.is_ascii_alphanumeric() || "/-_.".contains(c))).unwrap_or(from.len())].trim_end_matches('.').to_owned()
+}
+
+/// Whether an answer is a page of the WordPress that the maze plays.
+fn is_wordpress(body: &str) -> bool { body.contains("content=\"WordPress ") || body.contains("/wp-") || body.contains("\"wp-") }
+
+/// The JSON-LD of a page, and the key that is in it in the way of this node.
+fn json_ld_key(html: &str) -> String {
     let start_tag = r#"<script type="application/ld+json">"#;
     let start = html.find(start_tag).expect("missing json-ld script tag") + start_tag.len();
     let end = html[start..].find("</script>").expect("missing closing script tag") + start;
     let raw = &html[start..end];
-    assert!(
-        !raw.contains("http://") && !raw.contains("https://"),
-        "JSON-LD must contain zero external/crawlable URLs: {raw}"
-    );
-    serde_json::from_str(raw).expect("valid JSON-LD payload")
+    let block: Value = serde_json::from_str(raw).expect("valid JSON-LD");
+    assert_eq!(block["@context"], "https://schema.org");
+    assert!(!raw.replace("https://schema.org", "").contains("://"), "nothing in it that a crawler would follow: {raw}");
+    let block = stealth_json_ld(&NODE_SECRET, "@@");
+    let (before, after) = block.split_once("@@").expect("a place for the key");
+    raw.strip_prefix(before).and_then(|rest| rest.strip_suffix(after)).unwrap_or_else(|| panic!("{raw} is not {block}")).to_owned()
 }
 
 #[tokio::test]
@@ -216,15 +230,13 @@ async fn test_sourcemap_inline_404_decoy_cross_ip_sigv4_replay_reload_and_200_pa
         Some("application/json")
     );
     let decoy_text = decoy_resp.text().await.expect("sourcemap text");
-    PassiveOnlySanitizer::sanitize(&decoy_text, "http://127.0.0.1").expect("passive sourcemap");
+    PassiveOnlySanitizer::sanitize(&decoy_text, &format!("http://{proxy_addr}")).expect("passive sourcemap");
     let map_json: Value = serde_json::from_str(&decoy_text).expect("valid sourcemap json");
     assert_eq!(map_json["version"], 3);
-    let runtime_src = map_json["sourcesContent"][0].as_str().expect("sourcesContent[0]");
-    let akia = extract_quoted_field(runtime_src, "awsAccessKeyId");
-    let bearer = extract_quoted_field(runtime_src, "serviceBearerToken");
-    let export_path = extract_quoted_field(runtime_src, "internalExportPath");
-    assert!(akia.starts_with("AKIA") && akia.len() == 20, "bad akia: {akia}");
-    assert!(export_path.starts_with("/api/v2/internal/export-"));
+    let sources: Vec<&str> = map_json["sourcesContent"].as_array().expect("sources").iter().filter_map(Value::as_str).collect();
+    let (settings, export_path) = (sources[0], bait_in(sources[1]));
+    let ReaderKeys { aws_key_id: akia, aws_secret, bearer, .. } = keys_of([198, 51, 100, 11]);
+    assert!([&akia, &aws_secret, &bearer].iter().all(|key| settings.contains(key.as_str())), "{settings}");
 
     // 5. Cross-IP AWS SigV4 replay, Bearer replay, and Route follow-up all block with 0 upstream hits.
     let sigv4 = format!(
@@ -258,7 +270,9 @@ async fn test_sourcemap_inline_404_decoy_cross_ip_sigv4_replay_reload_and_200_pa
         .send()
         .await
         .expect("route followup");
-    assert_eq!(route_followup.status(), StatusCode::FORBIDDEN);
+    // A link may have been followed by a crawler: the tarpit, where that API wants a token, and not the door.
+    assert_eq!(route_followup.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(ban_table.check(&ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 12))), None, now_ms()), BanVerdict::Tarpit);
     assert_eq!(private_hits.load(Ordering::SeqCst), 0);
 
     // 6. SIGHUP hot-reload with a brand-new CanaryEngine re-registers SourceMap AKIA cleanly.
@@ -313,7 +327,7 @@ async fn test_inline_html_json_ld_api_key_non_url_and_cross_ip_replay() {
         spawn_haldir(HttpServerConfig::new(policy), deps).await;
     let client = reqwest::Client::new();
 
-    // 1. HTML response contains valid non-URL JSON-LD PropertyValue with ApiKey canary.
+    // 1. The page has JSON-LD without a link, with a planted API key in it.
     let html = client
         .get(format!("http://{proxy_addr}/page"))
         .header("X-Forwarded-For", "198.51.100.20")
@@ -323,17 +337,8 @@ async fn test_inline_html_json_ld_api_key_non_url_and_cross_ip_replay() {
         .text()
         .await
         .expect("html body");
-    PassiveOnlySanitizer::sanitize(&html, "http://127.0.0.1").expect("passive injected html");
-    let json_ld = extract_json_ld_block(&html);
-    let (expected_type, expected_name, expected_prop) =
-        haldir_core::stealth_json_ld_metadata(&NODE_SECRET);
-    assert_eq!(json_ld["@type"], expected_type);
-    assert_eq!(json_ld["name"], expected_name);
-    assert!(json_ld.get("url").is_none() && json_ld.get("sameAs").is_none());
-    let prop = &json_ld["additionalProperty"][0];
-    assert_eq!(prop["@type"], "PropertyValue");
-    assert_eq!(prop["name"], expected_prop);
-    let api_key = prop["value"].as_str().expect("api key string").to_owned();
+    PassiveOnlySanitizer::sanitize(&html, &format!("http://{proxy_addr}")).expect("passive injected html");
+    let api_key = json_ld_key(&html);
     assert!(!api_key.is_empty());
 
     // Admin bait-snippet exposes a live stealth json_ld_api_key (distinct from polymorphic per-path key).
@@ -414,23 +419,17 @@ async fn test_graphql_and_openapi_standalone_and_inline_404_vs_200_passthrough()
         .expect("POST /graphql standalone");
     assert_eq!(gql_resp.status(), StatusCode::OK);
     let gql_text = gql_resp.text().await.expect("graphql body");
-    PassiveOnlySanitizer::sanitize(&gql_text, "http://127.0.0.1").expect("passive graphql");
+    PassiveOnlySanitizer::sanitize(&gql_text, &format!("http://{standalone_addr}")).expect("passive graphql");
     let gql_json: Value = serde_json::from_str(&gql_text).expect("graphql json");
     assert_eq!(gql_json["data"]["__schema"]["queryType"]["name"], "Query");
     let gql_types = gql_json["data"]["__schema"]["types"].as_array().expect("types array");
-    let creds_type = gql_types
-        .iter()
-        .find(|t| t["name"] == "InternalCredentials")
-        .expect("InternalCredentials type");
-    let gql_route = creds_type["fields"]
-        .as_array()
-        .expect("fields")
-        .iter()
-        .find(|f| f["name"] == "exportEndpoint")
-        .and_then(|f| f["description"].as_str())
-        .expect("exportEndpoint route")
-        .to_owned();
-    assert!(gql_route.starts_with("/api/v2/internal/export-"));
+    // As tools need it: every type that a field names is there.
+    for name in gql_types.iter().filter_map(|kind| kind["fields"].as_array()).flatten().filter_map(|field| field["type"]["name"].as_str()) {
+        assert!(gql_types.iter().any(|kind| kind["name"] == name), "{name} is missing: {gql_text}");
+    }
+    let gql_route = bait_in(&gql_text);
+    let keys = keys_of([198, 51, 100, 30]);
+    assert!(gql_text.contains(&keys.api_key), "{gql_text}");
 
     let openapi_resp = client
         .get(format!("http://{standalone_addr}/openapi.json"))
@@ -440,19 +439,12 @@ async fn test_graphql_and_openapi_standalone_and_inline_404_vs_200_passthrough()
         .expect("GET /openapi.json standalone");
     assert_eq!(openapi_resp.status(), StatusCode::OK);
     let openapi_text = openapi_resp.text().await.expect("openapi text");
-    PassiveOnlySanitizer::sanitize(&openapi_text, "http://127.0.0.1").expect("passive openapi");
+    PassiveOnlySanitizer::sanitize(&openapi_text, &format!("http://{standalone_addr}")).expect("passive openapi");
     let openapi_json: Value = serde_json::from_str(&openapi_text).expect("openapi json");
-    let openapi_route = openapi_json["paths"]
-        .as_object()
-        .expect("paths object")
-        .keys()
-        .find(|k| k.starts_with("/internal/export-"))
-        .expect("openapi canary route")
-        .to_owned();
-    let openapi_api_key = openapi_json["info"]["x-internal-staging-key"]
-        .as_str()
-        .expect("openapi x-internal-staging-key")
-        .to_owned();
+    let openapi_route = bait_in(&openapi_text);
+    assert!(openapi_json["paths"][&openapi_route].is_object(), "{openapi_text}");
+    let openapi_api_key = keys.api_key;
+    assert!(openapi_text.contains(&openapi_api_key) && openapi_text.contains(&keys.bearer), "{openapi_text}");
 
     // Following seeded GraphQL & OpenAPI routes traps callers in BanTable.
     for (ip, trap_path) in [("198.51.100.31", gql_route.as_str()), ("198.51.100.32", openapi_route.as_str())] {
@@ -464,12 +456,12 @@ async fn test_graphql_and_openapi_standalone_and_inline_404_vs_200_passthrough()
             .expect("follow seeded route");
         assert_eq!(
             ban_table_s.check(&ActorKey::Ip(ip.parse().expect("ip")), None, now_ms()),
-            BanVerdict::Drop,
-            "expected BanVerdict::Drop after following {trap_path}"
+            BanVerdict::Tarpit,
+            "after following {trap_path}"
         );
     }
 
-    // Replaying OpenAPI x-internal-staging-key via X-Api-Key traps caller in BanTable.
+    // Using the API key of the OpenAPI file via X-Api-Key traps caller in BanTable.
     let _ = client
         .get(format!("http://{standalone_addr}/api/probe"))
         .header("X-Forwarded-For", "198.51.100.33")
@@ -482,10 +474,10 @@ async fn test_graphql_and_openapi_standalone_and_inline_404_vs_200_passthrough()
         BanVerdict::Drop
     );
 
-    // Already-dropped actor hitting POST /graphql or GET /swagger.json gets 403 immediately.
+    // An actor that is locked out, asking for POST /graphql or GET /swagger.json gets 403 immediately.
     let dropped_gql = client
         .post(format!("http://{standalone_addr}/graphql"))
-        .header("X-Forwarded-For", "198.51.100.31")
+        .header("X-Forwarded-For", "198.51.100.33")
         .json(&json!({ "query": "{ __typename }" }))
         .send()
         .await
@@ -499,7 +491,7 @@ async fn test_graphql_and_openapi_standalone_and_inline_404_vs_200_passthrough()
     let mut policy_404 = test_policy(DeploymentMode::Inline, Vec::new());
     policy_404.http.upstream_url = Some(format!("http://{up_404_addr}"));
     policy_404.http.inject_web_canaries = true;
-    let (deps_404, _) = test_deps(Vec::new(), None);
+    let (deps_404, ban_table_404) = test_deps(Vec::new(), None);
     let (proxy_404, _, _, shut_404) =
         spawn_haldir(HttpServerConfig::new(policy_404), deps_404).await;
 
@@ -511,25 +503,18 @@ async fn test_graphql_and_openapi_standalone_and_inline_404_vs_200_passthrough()
         .await
         .expect("inline 404 POST /graphql");
     assert_eq!(inline_gql.status(), StatusCode::OK);
-    let inline_gql_json: Value = inline_gql.json().await.expect("inline graphql json");
+    let inline_gql_text = inline_gql.text().await.expect("inline graphql");
+    let inline_gql_json: Value = serde_json::from_str(&inline_gql_text).expect("inline graphql json");
     assert_eq!(inline_gql_json["data"]["__schema"]["queryType"]["name"], "Query");
-    let inline_route = inline_gql_json["data"]["__schema"]["types"]
-        .as_array()
-        .expect("types")
-        .iter()
-        .find(|t| t["name"] == "InternalCredentials")
-        .and_then(|t| t["fields"].as_array())
-        .and_then(|fs| fs.iter().find(|f| f["name"] == "exportEndpoint"))
-        .and_then(|f| f["description"].as_str())
-        .expect("inline graphql route")
-        .to_owned();
+    let inline_route = bait_in(&inline_gql_text);
     let inline_trap = client
         .get(format!("http://{proxy_404}{inline_route}"))
         .header("X-Forwarded-For", "198.51.100.36")
         .send()
         .await
         .expect("inline follow graphql route");
-    assert_eq!(inline_trap.status(), StatusCode::FORBIDDEN);
+    assert_eq!(inline_trap.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(ban_table_404.check(&ActorKey::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 36))), None, now_ms()), BanVerdict::Tarpit);
     let _ = shut_404.send(true);
     let _ = up_404_tx.send(true);
 
@@ -1015,7 +1000,7 @@ async fn test_auto_camouflage_italian_woocommerce_and_fail_open_on_closed_upstre
         .await
         .expect("reverted tarpit");
     assert!(reverted.headers().get(SERVER).is_none());
-    assert!(reverted.text().await.expect("reverted body").contains("WordPress 6.7.2"));
+    assert!(is_wordpress(&reverted.text().await.expect("reverted body")));
 
     let _ = shutdown.send(true);
     let _ = woo_tx.send(true);
@@ -1054,7 +1039,7 @@ async fn test_auto_camouflage_italian_woocommerce_and_fail_open_on_closed_upstre
     assert_eq!(fo_resp.status(), StatusCode::OK);
     let fo_body = fo_resp.text().await.expect("fail-open body");
     assert!(
-        fo_body.contains("WordPress 6.7.2"),
+        is_wordpress(&fo_body),
         "expected fail-open fallback to WordPress maze, got: {fo_body}"
     );
 
@@ -1109,7 +1094,7 @@ async fn test_auto_camouflage_italian_woocommerce_and_fail_open_on_closed_upstre
         .await
         .expect("redirect body");
     assert_eq!(redirect_hits.load(Ordering::SeqCst), 0, "Policy::none() must never follow redirects");
-    assert!(redir_body.contains("WordPress 6.7.2"));
+    assert!(is_wordpress(&redir_body));
     assert!(!redir_body.contains("Should Never Follow"));
 
     let _ = shut_r.send(true);
@@ -1258,10 +1243,9 @@ async fn test_forward_auth_isolated_check_catches_json_ld_bearer_akia_and_route_
         .json()
         .await
         .expect("sourcemap json");
-    let runtime_src = map_json["sourcesContent"][0].as_str().expect("sourcesContent[0]");
-    let sm_akia = extract_quoted_field(runtime_src, "awsAccessKeyId");
-    let sm_bearer = extract_quoted_field(runtime_src, "serviceBearerToken");
-    let sm_route = extract_quoted_field(runtime_src, "internalExportPath");
+    let map_text = map_json.to_string();
+    let (ReaderKeys { aws_key_id: sm_akia, bearer: sm_bearer, .. }, sm_route) = (keys_of([198, 51, 100, 90]), bait_in(&map_text));
+    assert!(map_text.contains(&sm_akia) && map_text.contains(&sm_bearer), "{map_text}");
 
     let mcp_call: Value = client
         .post(format!("http://{local_addr}/mcp"))
@@ -1308,8 +1292,8 @@ async fn test_forward_auth_isolated_check_catches_json_ld_bearer_akia_and_route_
         assert_eq!(resp.status(), StatusCode::FORBIDDEN, "expected 403 for {label}");
         assert_eq!(
             resp.headers().get("x-haldir-decision").and_then(|v| v.to_str().ok()),
-            Some("block"),
-            "expected block decision for {label}"
+            Some(if label == "sourcemap_route" { "tarpit" } else { "block" }),
+            "{label}"
         );
     }
 
@@ -1349,19 +1333,17 @@ async fn test_camouflage_skips_json_root_and_gates_wordpress_headers() {
     );
     tokio::time::sleep(Duration::from_millis(80)).await;
     let wp_resp = client
-        .get(format!("http://{addr_j}/wp-login.php"))
+        .get(format!("http://{addr_j}/wp-json/wp/v2/posts"))
         .header("X-Forwarded-For", "198.51.100.78")
         .send()
         .await
         .expect("json root fallback tarpit");
     assert_eq!(wp_resp.status(), StatusCode::OK);
     assert!(wp_resp.headers().get("link").is_some(), "expected WordPress Link header when uncamouflaged");
-    assert_eq!(
-        wp_resp.headers().get("x-wp-total").and_then(|v| v.to_str().ok()),
-        Some("42")
-    );
+    let total: u64 = wp_resp.headers()["x-wp-total"].to_str().expect("text").parse().expect("number");
+    assert!(total > 10, "{total}");
     assert!(wp_resp.headers().get(SERVER).is_none());
-    assert!(wp_resp.text().await.expect("wp body").contains("WordPress 6.7.2"));
+    assert!(is_wordpress(&wp_resp.text().await.expect("wp body")));
     let _ = shut_j.send(true);
     let _ = json_tx.send(true);
 
@@ -1426,16 +1408,13 @@ async fn test_camouflage_skips_json_root_and_gates_wordpress_headers() {
         .apply(revert_policy, fresh_engine(), None)
         .expect("reload revert");
     let reverted = client
-        .get(format!("http://{addr_c}/articoli/test"))
+        .get(format!("http://{addr_c}/wp-json/wp/v2/posts"))
         .header("X-Forwarded-For", "198.51.100.78")
         .send()
         .await
         .expect("reverted wp headers");
     assert!(reverted.headers().contains_key("link"));
-    assert_eq!(
-        reverted.headers().get("x-wp-total").and_then(|v| v.to_str().ok()),
-        Some("42")
-    );
+    assert!(reverted.headers().contains_key("x-wp-total"));
     assert!(reverted.headers().get(SERVER).is_none());
 
     let _ = shut_c.send(true);

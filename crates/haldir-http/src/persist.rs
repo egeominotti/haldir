@@ -2,7 +2,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use haldir_core::{
     ActorKey, ActorState, AuditRecord, CanaryId, CanaryKind, CanaryMatch, CanaryTripRecord,
-    CoreEffect, EnforcementAction, EnforcementCommand, Observation, OffenseRecord, reader_key_ids,
+    CoreEffect, EnforcementAction, EnforcementCommand, Observation, OffenseRecord, archive_key_ids, reader_key_ids,
 };
 use haldir_enforce::save_trip;
 use haldir_storage::{StorageError, TripToSave};
@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::audit_log::{AuditRequest, emit_request_audit_log};
 pub(crate) use crate::nat_escalation::maybe_escalate_nat_sessions;
+use crate::note::ARCHIVE_OPENED;
 use crate::state::HttpState;
 
 pub(crate) use crate::audit_log::emit_audit_log;
@@ -31,7 +32,10 @@ pub(crate) fn evaluate_and_apply(
             .get(&actor_key)
             .cloned()
             .unwrap_or_else(|| ActorState::new(actor_key.clone()));
-        let (next, effects, offense) = state.ban_table.evaluate_offense(prev, obs, now_ms, &policy);
+        let (next, mut effects, offense) = state.ban_table.evaluate_offense(prev, obs, now_ms, &policy);
+        if trip_meta.as_ref().is_some_and(|trip| archive_key_ids(&state.node_secret).contains(&trip.canary_id)) {
+            name_opened_archive(&mut effects);
+        }
         if guard.len() >= MAX_TRACKED_ACTORS
             && !guard.contains_key(&actor_key)
             && let Some(evict_key) = guard
@@ -92,6 +96,17 @@ pub(crate) fn evaluate_and_apply(
     }
 
     effects
+}
+
+/// The key stands nowhere but in the encrypted copy of the invented database. The ban is that of any planted key.
+fn name_opened_archive(effects: &mut [CoreEffect]) {
+    for effect in effects {
+        if let CoreEffect::EmitAudit(audit) = effect
+            && let Some(before) = audit.reason.strip_suffix("hard_canary_tripped").or_else(|| audit.reason.strip_suffix("hard_canary"))
+        {
+            audit.reason = format!("{before}{ARCHIVE_OPENED}");
+        }
+    }
 }
 
 /// Saves a trip in the background, whose bans are in force already. At most `persist_permits` of them

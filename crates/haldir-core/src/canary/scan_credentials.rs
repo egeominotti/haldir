@@ -5,7 +5,8 @@ use base64::Engine as _;
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 
-use super::crypto::{ParsedStateless, STATELESS_TOKEN_B64_LEN, extract_sigv4_access_key, hash_token};
+use super::token::Candidate;
+use super::crypto::{STATELESS_TOKEN_B64_LEN, extract_sigv4_access_key, hash_token};
 use super::{
     CanaryEngine, CanaryKind, CanaryMatch, DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_BEARER_SCOPE,
     DEFAULT_HTTP_SEMANTIC_SCOPE,
@@ -28,7 +29,7 @@ impl CanaryEngine {
     }
 
     pub(super) fn match_parsed_credential(
-        &self, parsed: Option<&ParsedStateless<'_>>, candidate: &str, source: &str,
+        &self, parsed: Option<&Candidate<'_>>, candidate: &str, source: &str,
     ) -> Option<CanaryMatch> {
         if candidate.is_empty() {
             return None;

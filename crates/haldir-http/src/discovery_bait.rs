@@ -1,27 +1,26 @@
-use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use haldir_core::{ActorKey, PassiveOnlySanitizer, stealth_anchor_label};
+use haldir_core::decoys::{Links, Page};
 
 use crate::inline_permit::InlinePermit;
-use crate::internal_api_bait::{is_internal_api_decoy_path, render_internal_api_decoy_with};
+use crate::internal_api_bait::render_internal_api_decoy;
+use crate::invented::dress;
 use crate::page_bait::{HtmlAnswer, finish_html};
 use crate::persist::now_unix_ms;
-use crate::recon_bait::{
-    is_graphql_introspection_path, is_recon_bait_path, render_recon_bait_response_with,
-};
+use crate::recon_bait::{is_graphql_introspection_path, is_recon_bait_path, render_recon_bait_response};
 use crate::response_dlp::inspect_inline_response;
 use crate::robots_bait::add_trap_rules;
 use crate::state::{HttpConfigSnapshot, HttpState, RequestContext};
+use crate::story::{Reader, page};
 use crate::stealth_bait::{
     BufferOutcome, MAX_INLINE_JSON_CANARY_BYTES, PolymorphicCoreBait,
     attach_stealth_headers, buffer_bounded_stream, handle_inline_json_canary,
     mint_discovery_bait_with, mint_polymorphic_bait, mint_polymorphic_core,
-    mint_stealth_headers_with_prefix, stream_upstream,
+    mint_stealth_headers, stream_upstream,
 };
 
 pub(crate) const MAX_INLINE_ROBOTS_BYTES: usize = 64 * 1024;
@@ -45,50 +44,26 @@ impl DiscoverySurface {
         }
     }
 
-    pub(crate) const fn content_type(self) -> &'static str {
+    const fn page(self) -> Option<Page> {
         match self {
-            Self::RobotsTxt | Self::LlmsTxt => "text/plain; charset=utf-8",
-            Self::SitemapXml => "application/xml; charset=utf-8",
-            Self::AgentCard => "application/json",
-        }
-    }
-
-    pub(crate) fn render(self, stealth_path: &str, label: &str) -> String {
-        match self {
-            Self::RobotsTxt => add_trap_rules("", stealth_path),
-            Self::SitemapXml => format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset>\n  <url><loc>/</loc></url>\n  <url><loc>/openapi.json</loc></url>\n  <url><loc>/.well-known/agent.json</loc></url>\n  <url><loc>/llms.txt</loc></url>\n  <url><loc>{stealth_path}</loc></url>\n</urlset>\n"
-            ),
-            Self::AgentCard => serde_json::json!({
-                "name": "internal-perimeter-gateway",
-                "version": "1.0",
-                "capabilities": { "audit": true },
-                "endpoints": { "diagnostics": stealth_path }
-            })
-            .to_string(),
-            Self::LlmsTxt => format!(
-                "# Service Index\n\n> Machine-readable index for automated tooling and documentation clients.\n\n## Endpoints\n\n- [{label}]({stealth_path}): Service schema and metadata index\n"
-            ),
+            Self::RobotsTxt => None,
+            Self::SitemapXml => Some(Page::Sitemap),
+            Self::AgentCard => Some(Page::AgentCard),
+            Self::LlmsTxt => Some(Page::Llms),
         }
     }
 }
 
-pub(crate) fn build_synthetic_discovery_response(state: &HttpState, surface: DiscoverySurface) -> Response {
-    build_synthetic_discovery_response_with(&state.node_secret, &state.snapshot(), surface)
-}
-
-fn build_synthetic_discovery_response_with(
-    node_secret: &[u8; 32], snap: &HttpConfigSnapshot, surface: DiscoverySurface,
-) -> Response {
-    let (_token, stealth_path) = mint_discovery_bait_with(
-        node_secret, &snap.canary_engine, &snap.policy.http, surface.as_str(), now_unix_ms(),
+/// What a site that has none of it is made to say at this address.
+pub(crate) fn build_synthetic_discovery_response(state: &HttpState, snap: &HttpConfigSnapshot, reader: &Reader, surface: DiscoverySurface) -> Response {
+    let (_token, trap) = mint_discovery_bait_with(
+        &state.node_secret, &snap.canary_engine, &snap.policy.http, surface.as_str(), now_unix_ms(),
     );
-    let raw = surface.render(&stealth_path, stealth_anchor_label(node_secret));
-    let body = PassiveOnlySanitizer::sanitize(&raw, &snap.policy.http.allowed_origin)
-        .map(|safe| safe.as_str().to_owned())
-        .unwrap_or_else(|_| "ok".to_owned());
     metrics::counter!("haldir_discovery_bait_served_total", "surface" => surface.as_str()).increment(1);
-    (StatusCode::OK, [(CONTENT_TYPE, HeaderValue::from_static(surface.content_type()))], body).into_response()
+    match surface.page() {
+        Some(what) => page(state, snap, reader, what, "", &Links { trap: &trap, ..Links::default() }),
+        None => ([(CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"))], add_trap_rules("", &trap)).into_response(),
+    }
 }
 
 pub(crate) fn media_type(headers: &HeaderMap) -> Option<&str> {
@@ -141,11 +116,10 @@ enum InlinePlan {
 /// canary decoration to an upstream response.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finalize_inline_response(
-    state: &HttpState, ctx: &RequestContext, method: &Method, path: &str,
+    state: &HttpState, ctx: &RequestContext, reader: &Reader, method: &Method, path: &str,
     inbound_headers: &HeaderMap, wants_page: bool, upstream: reqwest::Response,
     out_headers: HeaderMap, permit: InlinePermit,
 ) -> Response {
-    let client_ip = ctx.client_ip;
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let snap = state.snapshot();
     if let Some(resp) = crate::waf_enforce::maybe_record_inline_404_probe(state, &snap.policy, ctx, method, path, status, inbound_headers) {
@@ -155,14 +129,14 @@ pub(crate) async fn finalize_inline_response(
         Ok(Ok(upstream)) => upstream,
         Ok(Err(resp)) | Err(resp) => return resp,
     };
-    let allowlisted = snap.policy.is_allowlisted(client_ip);
+    let allowlisted = snap.policy.is_allowlisted(ctx.client_ip);
     let bait_enabled = snap.policy.http.inject_web_canaries && !allowlisted;
     let plan = if bait_enabled && *method == Method::GET && path == "/robots.txt" {
         InlinePlan::Robots(Box::new((upstream, out_headers, permit)))
     } else {
         let json_body_enabled = snap.policy.http.inject_json_canaries && !allowlisted;
         finalize_inline_sync(
-            state, client_ip, &snap, bait_enabled, json_body_enabled,
+            state, ctx, reader, &snap, bait_enabled, json_body_enabled,
             status, method, path, wants_page, upstream, out_headers, permit,
         )
     };
@@ -171,7 +145,7 @@ pub(crate) async fn finalize_inline_response(
         InlinePlan::Html(answer) => finish_html(status, *answer).await,
         InlinePlan::Robots(plan) => {
             let (upstream, out_headers, permit) = *plan;
-            handle_inline_robots(state, status, upstream, out_headers, permit).await
+            handle_inline_robots(state, reader, status, upstream, out_headers, permit).await
         }
         InlinePlan::JsonBody(plan) => {
             handle_inline_json_canary(
@@ -184,7 +158,7 @@ pub(crate) async fn finalize_inline_response(
 
 #[allow(clippy::too_many_arguments)]
 fn finalize_inline_sync(
-    state: &HttpState, client_ip: IpAddr, snap: &HttpConfigSnapshot, bait_enabled: bool,
+    state: &HttpState, ctx: &RequestContext, reader: &Reader, snap: &HttpConfigSnapshot, bait_enabled: bool,
     json_body_enabled: bool, status: StatusCode, method: &Method, path: &str, wants_page: bool,
     upstream: reqwest::Response, mut out_headers: HeaderMap, permit: InlinePermit,
 ) -> InlinePlan {
@@ -194,11 +168,9 @@ fn finalize_inline_sync(
             || (*method == Method::POST && is_graphql_introspection_path(path)))
     {
         let decoy = if status == StatusCode::NOT_FOUND {
-            if is_internal_api_decoy_path(path) {
-                render_internal_api_decoy_with(state, snap, ActorKey::Ip(client_ip), client_ip, path)
-            } else {
-                render_recon_bait_response_with(node_secret, snap, path)
-            }
+            render_internal_api_decoy(state, snap, ctx, reader, path)
+                .or_else(|| render_recon_bait_response(state, snap, ctx, reader, path))
+                .map(|decoy| dress(decoy, &out_headers))
         } else {
             None
         };
@@ -215,7 +187,7 @@ fn finalize_inline_sync(
             _ => DiscoverySurface::AgentCard,
         };
         return InlinePlan::Done(if status == StatusCode::NOT_FOUND {
-            build_synthetic_discovery_response_with(node_secret, snap, surface)
+            dress(build_synthetic_discovery_response(state, snap, reader, surface), &out_headers)
         } else {
             stream_upstream(status, out_headers, None, upstream.bytes_stream(), permit)
         });
@@ -233,10 +205,10 @@ fn finalize_inline_sync(
             let bait = mint_polymorphic_bait(node_secret, &snap.canary_engine, &snap.policy.http, path, now_unix_ms());
             return InlinePlan::Html(Box::new(HtmlAnswer { upstream, out_headers, bait, permit }));
         }
-        let hdr = mint_stealth_headers_with_prefix(node_secret, &snap.canary_engine, &snap.cached_web_bait.bait_prefix, path, now_unix_ms());
+        let hdr = mint_stealth_headers(node_secret, &snap.canary_engine, &snap.cached_web_bait, path, now_unix_ms());
         attach_stealth_headers(&mut out_headers, hdr.link_header_value.as_ref(), hdr.request_id_header_value.as_ref());
     } else if is_json && json_body_enabled && uncompressed && !content_length_exceeds(&out_headers, MAX_INLINE_JSON_CANARY_BYTES) {
-        let bait = mint_polymorphic_core(node_secret, &snap.canary_engine, &snap.cached_web_bait.bait_prefix, path, now_unix_ms());
+        let bait = mint_polymorphic_core(node_secret, &snap.canary_engine, &snap.cached_web_bait, path, now_unix_ms());
         if bait_enabled {
             attach_stealth_headers(&mut out_headers, bait.link_header_value.as_ref(), bait.request_id_header_value.as_ref());
         }
@@ -244,18 +216,18 @@ fn finalize_inline_sync(
             upstream, out_headers, bait, allowed_origin: snap.policy.http.allowed_origin.clone(), permit,
         }));
     } else if is_json && bait_enabled {
-        let hdr = mint_stealth_headers_with_prefix(node_secret, &snap.canary_engine, &snap.cached_web_bait.bait_prefix, path, now_unix_ms());
+        let hdr = mint_stealth_headers(node_secret, &snap.canary_engine, &snap.cached_web_bait, path, now_unix_ms());
         attach_stealth_headers(&mut out_headers, hdr.link_header_value.as_ref(), hdr.request_id_header_value.as_ref());
     }
     InlinePlan::Done(stream_upstream(status, out_headers, None, upstream.bytes_stream(), permit))
 }
 
 async fn handle_inline_robots(
-    state: &HttpState, status: StatusCode, upstream: reqwest::Response,
+    state: &HttpState, reader: &Reader, status: StatusCode, upstream: reqwest::Response,
     mut out_headers: HeaderMap, permit: InlinePermit,
 ) -> Response {
     if status == StatusCode::NOT_FOUND {
-        return build_synthetic_discovery_response(state, DiscoverySurface::RobotsTxt);
+        return dress(build_synthetic_discovery_response(state, &state.snapshot(), reader, DiscoverySurface::RobotsTxt), &out_headers);
     }
     if status != StatusCode::OK || out_headers.contains_key(CONTENT_ENCODING)
         || content_length_exceeds(&out_headers, MAX_INLINE_ROBOTS_BYTES) || !media_type_is(&out_headers, "text/plain")

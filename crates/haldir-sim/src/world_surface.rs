@@ -6,6 +6,9 @@ use crate::clock::SimEvent;
 use crate::oracle::InvariantViolation;
 use crate::world::{MAX_TARPIT_PERMITS, SIM_ALLOWED_ORIGIN, SimWorld};
 
+/// The clock of the pages stands still, so that a page read twice is the same.
+pub(crate) const SIM_PAGES_AT_MS: u64 = 1_798_600_000_000;
+
 impl SimWorld {
     pub(crate) fn execute_vfs_step(
         &mut self,
@@ -105,7 +108,7 @@ impl SimWorld {
         let canonical = normalize_path(path_raw).map_err(|err| {
             InvariantViolation::new(self.cfg.seed, tick, "tarpit_path", err.to_string())
         })?;
-        let resp = self.tarpit.generate_http_node(&session_id, &canonical, true);
+        let resp = self.tarpit.page(&canonical, "", true, SIM_PAGES_AT_MS);
         if let Err(err) = PassiveOnlySanitizer::sanitize(resp.body.as_str(), SIM_ALLOWED_ORIGIN) {
             self.pending_passive_violation = Some(format!(
                 "session={session_id} tarpit body rejected: {err}"

@@ -7,8 +7,7 @@ use axum::Router;
 use axum::body::{Body, HttpBody as _};
 use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
-use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::response::Response;
 use haldir_core::{CanonicalError, CoreEffect, Observation, audit_safe_path, normalize_path_cow};
 use haldir_enforce::BanVerdict;
 use tracing::warn;
@@ -20,15 +19,18 @@ use crate::discovery_bait::finalize_inline_response;
 use crate::header_text::scan_for_canary;
 use crate::http_guards::{
     bad_request_close_response, drop_close_response, has_malicious_hop_by_hop_connection,
-    sanitize_bodyless_content_length, strip_hop_by_hop_headers, validate_upstream_base_path,
+    refuse, sanitize_bodyless_content_length, strip_hop_by_hop_headers, validate_upstream_base_path,
 };
+use crate::note::note_banned_request;
 use crate::persist::{evaluate_and_apply, now_unix_ms};
 use crate::proxy_headers::{ReceivedOverTls, VisitedSite, prepare_upstream_headers, visited_host};
 use crate::request_upload::is_empty;
 use crate::state::{HttpState, PeerInfo, RequestContext};
+use crate::story::Reader;
 use crate::tarpit_sink::serve_tarpit_sink_from_inline;
+use crate::trapped::decoy_for_trapped;
 use crate::upload_progress::UploadProgress;
-use crate::vlm_traps::{handle_verify_get, handle_verify_post};
+use crate::vlm_traps::check_route;
 
 /// Longest wait for the upstream response headers once the request body stops moving.
 const UPSTREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
@@ -42,8 +44,12 @@ enum InlineDecision {
 
 /// Builds the fail-open streaming inline reverse-proxy router with bulkhead isolation.
 pub(crate) fn build_inline_router(state: HttpState) -> Router {
+    // The answers of the visual check do not come from the app either, and need its headers as well.
+    let check = check_route().layer(axum::middleware::map_response_with_state(state.clone(), |State(state): State<HttpState>, answer: Response| async move {
+        state.stage.site.pass(answer, now_unix_ms())
+    }));
     Router::new()
-        .route("/_internal/verify", get(handle_verify_get).post(handle_verify_post))
+        .route(&state.stage.check_path, check)
         .fallback(handle_inline_proxy)
         .with_state(state)
 }
@@ -53,12 +59,17 @@ async fn handle_inline_proxy(
     peer_ext: Option<Extension<PeerInfo>>,
     req: Request<Body>,
 ) -> Response {
+    let answer = answer_inline(&state, peer_ext, req).await;
+    state.stage.site.pass(answer, now_unix_ms())
+}
+
+async fn answer_inline(state: &HttpState, peer_ext: Option<Extension<PeerInfo>>, req: Request<Body>) -> Response {
     let peer = peer_ext.map(|e| e.0).unwrap_or(PeerInfo {
         tcp_peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         proxy_v2_ip: None,
     });
-    let ctx = resolve_request_context(peer, req.method().as_str(), req.headers(), &state);
-    let decision = match decide_inline(&state, &ctx, req.uri(), req.headers()) {
+    let ctx = resolve_request_context(peer, req.method().as_str(), req.headers(), state);
+    let decision = match decide_inline(state, &ctx, req.uri(), req.headers()) {
         Ok(d) => d,
         Err(reason) => {
             metrics::counter!("haldir_inline_fail_open_total").increment(1);
@@ -71,30 +82,34 @@ async fn handle_inline_proxy(
         InlineDecision::BadRequest(msg) => bad_request_close_response(msg),
         InlineDecision::Block => {
             count_decision("block");
+            note_banned_request(state, &ctx, req.uri(), req.headers());
             drop_close_response()
         }
         InlineDecision::Tarpit { read_body } => {
             count_decision("tarpit");
-            serve_tarpit_sink_from_inline(&state, &ctx, req, read_body).await
+            // What led here just now is in the history already.
+            if read_body { note_banned_request(state, &ctx, req.uri(), req.headers()); }
+            if let Some(decoy) = decoy_for_trapped(state, &ctx, req.method().as_str(), req.uri(), req.headers()) { return decoy; }
+            serve_tarpit_sink_from_inline(state, &ctx, req, read_body).await
         }
         InlineDecision::Forward => {
-            let bait = crate::internal_api_bait::maybe_handle_wp_users_decoy(&state, &ctx, req.method().as_str(), req.uri(), req.headers())
-                .or_else(|| crate::waf_bridge::maybe_handle_exploit_trap(&state, &ctx, req.uri(), req.headers()));
+            let bait = crate::internal_api_bait::maybe_handle_wp_users_decoy(state, &ctx, req.method().as_str(), req.uri(), req.headers())
+                .or_else(|| crate::waf_bridge::maybe_handle_exploit_trap(state, &ctx, req.uri(), req.headers()));
             if let Some(resp) = bait {
                 count_decision("tarpit");
                 return resp;
             }
-            let req = match crate::zero_rule_waf::maybe_inspect_inline_request(&state, &ctx, req).await {
+            let req = match crate::zero_rule_waf::maybe_inspect_inline_request(state, &ctx, req).await {
                 Ok(req) => req,
                 Err(resp) => return resp,
             };
             if state.policy().http.enable_websocket
                 && crate::ws_proxy::is_websocket_upgrade(req.method(), req.headers())
             {
-                crate::sentinel_hook::maybe_emit_inline(&state, &ctx, req.method(), req.uri(), req.headers());
-                return crate::ws_proxy::handle_websocket_upgrade(&state, &ctx, req).await;
+                crate::sentinel_hook::maybe_emit_inline(state, &ctx, req.method(), req.uri(), req.headers());
+                return crate::ws_proxy::handle_websocket_upgrade(state, &ctx, req).await;
             }
-            forward_upstream(&state, &ctx, req).await
+            forward_upstream(state, &ctx, req).await
         }
     }
 }
@@ -165,7 +180,7 @@ async fn forward_upstream(
         Err(answer) => return answer,
     };
     let Some(base) = state.upstream_url.as_deref() else {
-        return (StatusCode::BAD_GATEWAY, "upstream_url not configured").into_response();
+        return refuse(StatusCode::BAD_GATEWAY, "upstream_url not configured");
     };
 
     let (mut parts, mut req_body) = req.into_parts();
@@ -186,7 +201,7 @@ async fn forward_upstream(
     let target = format!("{base}{path_and_query}");
     let Ok(url) = reqwest::Url::parse(&target) else {
         warn!(path = %audit_safe_path(&target), "upstream request failed");
-        return (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response();
+        return refuse(StatusCode::BAD_GATEWAY, "upstream unavailable");
     };
     if let Err(resp) = validate_upstream_base_path(
         &state.upstream_base_path,
@@ -213,6 +228,7 @@ async fn forward_upstream(
         preserve_host,
     };
     let inbound_sink_headers = crate::tarpit_sink::capture_inbound_sink_headers(state, ctx, &parts.headers);
+    let reader = Reader::of(state, ctx, &parts.uri, &parts.headers);
     let wants_page = crate::page_bait::may_want_page(&parts.method, &parts.headers);
     let sentinel_frame = crate::sentinel_hook::build_inline_frame(state, ctx, &parts.method, &parts.uri, &parts.headers);
     prepare_upstream_headers(
@@ -229,7 +245,7 @@ async fn forward_upstream(
 
     let Ok(uri) = url.as_str().parse::<Uri>() else {
         warn!(path = %audit_safe_path(&target), "upstream request failed");
-        return (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response();
+        return refuse(StatusCode::BAD_GATEWAY, "upstream unavailable");
     };
     let mut upstream_req = Request::new(Body::empty());
     *upstream_req.method_mut() = parts.method.clone();
@@ -252,12 +268,12 @@ async fn forward_upstream(
         Ok(Err(err)) => {
             permit.give_up();
             warn!(error = %err, cause = err.source().map(tracing::field::display), path = %audit_safe_path(&target), "upstream request failed");
-            return (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response();
+            return refuse(StatusCode::BAD_GATEWAY, "upstream unavailable");
         }
         Err(_) => {
             permit.give_up();
             warn!(path = %audit_safe_path(&target), "upstream response headers timed out");
-            return (StatusCode::GATEWAY_TIMEOUT, "upstream timeout").into_response();
+            return refuse(StatusCode::GATEWAY_TIMEOUT, "upstream timeout");
         }
     };
 
@@ -268,6 +284,7 @@ async fn forward_upstream(
     finalize_inline_response(
         state,
         ctx,
+        &reader,
         &parts.method,
         parts.uri.path(),
         &inbound_sink_headers,

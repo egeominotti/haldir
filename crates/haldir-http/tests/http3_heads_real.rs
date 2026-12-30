@@ -183,13 +183,16 @@ async fn streams_of_which_one_byte_came_are_few_at_a_time() {
     assert!(held < 160, "{held} MiB for four addresses and this client");
 }
 
+/// Where this node has the page that asks what a picture shows.
+fn check_path() -> String { haldir_core::decoys::check_path(&haldir_core::Company::of(&[0x42; 32])) }
+
 /// The request was no longer counted when its answer was made. 90,000 answers were too much for a limit of 512 MB.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn answers_of_which_nobody_takes_more_than_the_beginning() {
     let _alone = ONE_AT_A_TIME.lock().await;
     let site = site().await;
     let answered = AtomicUsize::new(0);
-    hold(&site, 60, "answers with 64 bytes taken", head_of("/_internal/verify"), Some((64, &answered))).await;
+    hold(&site, 60, "answers with 64 bytes taken", head_of(&check_path()), Some((64, &answered))).await;
     // A quarter of 32 MiB for one address, 18 KiB for each, and 4 more for each connection.
     let answered = answered.into_inner();
     assert!((400..900).contains(&answered), "{answered} answers of 6,000 were begun for one address");

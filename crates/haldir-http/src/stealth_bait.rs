@@ -10,12 +10,14 @@ use haldir_core::{
     CanaryEngine, CanaryKind, DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_SEMANTIC_SCOPE, HttpConfig,
     PassiveOnlySanitizer, derive_polymorphic_canary_id, derive_stealth_bait_prefix,
     format_stealth_bait_path, format_stealth_html_comment, format_stealth_link_header,
-    polymorphic_time_bucket, stealth_anchor_label, stealth_json_ld_metadata,
+    polymorphic_time_bucket, stealth_hidden_link, stealth_json_ld, stealth_json_names, stealth_link_rel,
 };
 
 use crate::invented::OfTheApp;
 use crate::bound_body::permit_bound_body;
 use crate::inline_permit::InlinePermit;
+use crate::request_id::request_id;
+use crate::state::CachedWebBait;
 
 pub(crate) const HEADER_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 pub const MAX_INLINE_JSON_CANARY_BYTES: usize = 256 * 1024;
@@ -40,58 +42,46 @@ pub struct StealthHeaderBait {
 pub(crate) struct PolymorphicCoreBait {
     pub(crate) token: String, pub(crate) stealth_path: String,
     pub(crate) link_header_value: Option<HeaderValue>, pub(crate) request_id_header_value: Option<HeaderValue>,
+    pub(crate) json_names: [&'static str; 3],
 }
 
-fn write_link_header_bytes(dst: &mut [u8], eff: &[u8], token: &[u8], suffix: &[u8]) {
-    let (p_end, t_start) = (1 + eff.len(), 2 + eff.len());
-    let t_end = t_start + token.len();
-    if let Some(b) = dst.first_mut() { *b = b'<'; }
-    if let Some(s) = dst.get_mut(1..p_end) { s.copy_from_slice(eff); }
-    if let Some(b) = dst.get_mut(p_end) { *b = b'/'; }
-    if let Some(s) = dst.get_mut(t_start..t_end) { s.copy_from_slice(token); }
-    if let Some(s) = dst.get_mut(t_end..t_end + suffix.len()) { s.copy_from_slice(suffix); }
-}
-
-fn build_link_header_value(prefix: &str, token: &[u8]) -> Option<HeaderValue> {
-    const SUFFIX: &[u8] = b">; rel=\"describedby\"";
+fn build_link_header_value(prefix: &str, rel: &str, token: &[u8]) -> Option<HeaderValue> {
     let clean = prefix.trim().trim_end_matches('/');
-    let eff = if clean.is_empty() || !clean.starts_with('/') { b"/assets/v2/manifest".as_slice() } else { clean.as_bytes() };
-    let total = 2usize.checked_add(eff.len())?.checked_add(token.len())?.checked_add(SUFFIX.len())?;
-    let mut stack = [0u8; 256];
-    if total <= stack.len() {
-        write_link_header_bytes(&mut stack, eff, token, SUFFIX);
-        return HeaderValue::from_bytes(stack.get(..total)?).ok();
+    let folder = if clean.is_empty() || !clean.starts_with('/') { "/assets/v2/manifest" } else { clean };
+    let parts: [&[u8]; 7] = [b"<", folder.as_bytes(), b"/", token, b">; rel=\"", rel.as_bytes(), b"\""];
+    let (mut stack, mut at) = ([0u8; 256], 0);
+    for part in parts {
+        let Some(room) = stack.get_mut(at..at + part.len()) else { return HeaderValue::from_bytes(&parts.concat()).ok() };
+        room.copy_from_slice(part);
+        at += part.len();
     }
-    let mut buf = vec![0u8; total];
-    write_link_header_bytes(&mut buf, eff, token, SUFFIX);
-    HeaderValue::from_bytes(&buf).ok()
+    HeaderValue::from_bytes(stack.get(..at)?).ok()
 }
 
-/// Mints only `Link` and `X-Request-Id` stealth headers using a precomputed `prefix` (zero HTML/sanitizer).
-pub fn mint_stealth_headers_with_prefix(
-    node_secret: &[u8; 32], engine: &CanaryEngine, prefix: &str, path: &str, now_ms: u64,
+/// Mints only the `Link` and `X-Request-Id` headers, with the folder and the relation that `web` has ready.
+pub(crate) fn mint_stealth_headers(
+    node_secret: &[u8; 32], engine: &CanaryEngine, web: &CachedWebBait, path: &str, now_ms: u64,
 ) -> StealthHeaderBait {
     let sem_id = derive_polymorphic_canary_id(node_secret, "web-bait-poly", path, polymorphic_time_bucket(now_ms));
     let Some(tb) = engine.mint_stateless_bytes(CanaryKind::SemanticNonce, sem_id, DEFAULT_HTTP_SEMANTIC_SCOPE) else {
         return StealthHeaderBait { link_header_value: None, request_id_header_value: None };
     };
     StealthHeaderBait {
-        link_header_value: build_link_header_value(prefix, &tb),
-        request_id_header_value: HeaderValue::from_bytes(&tb).ok(),
+        link_header_value: build_link_header_value(&web.bait_prefix, web.link_rel, &tb),
+        request_id_header_value: request_id(node_secret),
     }
 }
 
 /// Mints polymorphic `token`, `stealth_path`, and header values without HTML/JSON-LD suffix generation.
 pub(crate) fn mint_polymorphic_core(
-    node_secret: &[u8; 32], engine: &CanaryEngine, prefix: &str, path: &str, now_ms: u64,
+    node_secret: &[u8; 32], engine: &CanaryEngine, web: &CachedWebBait, path: &str, now_ms: u64,
 ) -> PolymorphicCoreBait {
     let sem_id = derive_polymorphic_canary_id(node_secret, "web-bait-poly", path, polymorphic_time_bucket(now_ms));
     let token = engine.mint_stateless_bytes(CanaryKind::SemanticNonce, sem_id, DEFAULT_HTTP_SEMANTIC_SCOPE)
         .and_then(|b| std::str::from_utf8(&b).ok().map(str::to_owned)).unwrap_or_default();
-    let stealth_path = format_stealth_bait_path(prefix, &token);
-    let link_header_value = build_link_header_value(prefix, token.as_bytes());
-    let request_id_header_value = HeaderValue::from_bytes(token.as_bytes()).ok();
-    PolymorphicCoreBait { token, stealth_path, link_header_value, request_id_header_value }
+    let stealth_path = format_stealth_bait_path(&web.bait_prefix, &token);
+    let link_header_value = build_link_header_value(&web.bait_prefix, web.link_rel, token.as_bytes());
+    PolymorphicCoreBait { token, stealth_path, link_header_value, request_id_header_value: request_id(node_secret), json_names: stealth_json_names(node_secret) }
 }
 
 /// Mints a time-bucketed (60s), path-scoped polymorphic web-bait bundle using strictly
@@ -112,8 +102,8 @@ pub fn mint_polymorphic_bait(
         engine.mint_stateless(CanaryKind::ApiKey, api_id, DEFAULT_HTTP_API_KEY_SCOPE);
     let prefix = derive_stealth_bait_prefix(node_secret, http_cfg.bait_path_prefix.as_deref());
     let stealth_path = format_stealth_bait_path(&prefix, &token);
-    let link_header_value = HeaderValue::from_str(&format_stealth_link_header(&stealth_path)).ok();
-    let request_id_header_value = HeaderValue::from_str(&token).ok();
+    let link_header_value = HeaderValue::from_str(&format_stealth_link_header(stealth_link_rel(node_secret), &stealth_path)).ok();
+    let request_id_header_value = request_id(node_secret);
     let html_comment = format_stealth_html_comment(node_secret, &token, &stealth_path);
     let html_suffix_bytes = build_stealth_html_suffix(
         node_secret, &html_comment, &stealth_path, &json_ld_api_key, &http_cfg.allowed_origin,
@@ -124,26 +114,14 @@ pub fn mint_polymorphic_bait(
     }
 }
 
-/// Builds the sanitized HTML suffix containing the node-varied comment, hidden off-screen
-/// `aria-hidden="true"` `rel="nofollow"` anchor, and non-URL JSON-LD `PropertyValue` block.
+/// Builds the sanitized HTML suffix with the comment, the hidden link and the JSON-LD of the node.
 pub(crate) fn build_stealth_html_suffix(
     node_secret: &[u8; 32], html_comment: &str, stealth_path: &str,
     json_ld_api_key: &str, allowed_origin: &str,
 ) -> Bytes {
-    let anchor_label = stealth_anchor_label(node_secret);
-    // A `Content-Security-Policy` can forbid `style` attributes. `hidden` works under every policy, and stands on an element
-    // around the link because sites give their links a `display` of their own, which would undo it.
-    let (ld_type, ld_name, ld_prop_name) = stealth_json_ld_metadata(node_secret);
-    let base_suffix = format!(
-        "\n{html_comment}\n\
-<span hidden><a href=\"{stealth_path}\" rel=\"nofollow\" aria-hidden=\"true\" tabindex=\"-1\" style=\"position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden\">{anchor_label}</a></span>"
-    );
-    // Strictly non-URL PropertyValue JSON-LD block (zero crawlable url/sameAs/target fields
-    // and zero outbound http(s) references so crawlers find no link in it and the sanitizer passes).
-    let json_ld = serde_json::json!({
-        "@context": { "@vocab": "urn:schema:org:" }, "@type": ld_type, "name": ld_name,
-        "additionalProperty": [{ "@type": "PropertyValue", "name": ld_prop_name, "value": json_ld_api_key }]
-    }).to_string();
+    let base_suffix = format!("\n{html_comment}\n{}", stealth_hidden_link(node_secret, stealth_path));
+    // Without a link in it that a crawler could follow: the name of the vocabulary is none, see `tarpit::namespaces`.
+    let json_ld = stealth_json_ld(node_secret, json_ld_api_key);
     let raw_suffix =
         format!("{base_suffix}\n<script type=\"application/ld+json\">{json_ld}</script>");
     let sanitized = PassiveOnlySanitizer::sanitize(&raw_suffix, allowed_origin)
@@ -167,7 +145,7 @@ pub(crate) fn mint_discovery_bait_with(
     (token, stealth_path)
 }
 
-/// Appends RFC 8288 `Link: <<stealth_path>>; rel="describedby"` without overwriting existing
+/// Appends the RFC 8288 `Link` to the bait without overwriting existing
 /// upstream `Link` headers (e.g., WordPress `rel="https://api.w.org/"`).
 pub(crate) fn append_stealth_link_header(headers: &mut HeaderMap, link_hv: Option<&HeaderValue>) {
     let Some(hv) = link_hv else { return; };
@@ -176,7 +154,7 @@ pub(crate) fn append_stealth_link_header(headers: &mut HeaderMap, link_hv: Optio
     }
 }
 
-/// Inserts `X-Request-Id` with the polymorphic `SemanticNonce` only when absent.
+/// Inserts `X-Request-Id` only when absent.
 pub(crate) fn insert_request_id_if_absent(headers: &mut HeaderMap, req_id_hv: Option<&HeaderValue>) {
     if !headers.contains_key(&HEADER_REQUEST_ID) && let Some(hv) = req_id_hv {
         headers.insert(HEADER_REQUEST_ID, hv.clone());
@@ -201,21 +179,22 @@ pub(crate) fn inject_html_canary(bait: &PolymorphicWebBait, out_headers: &mut He
     bait.html_suffix_bytes.clone()
 }
 
-/// Appends `"_trace": { "id": token, "ref": stealth_path }` to top-level JSON objects that
-/// do not already define `_trace`, validated through [`PassiveOnlySanitizer::sanitize`].
+/// Appends an object with the token and the path of the bait to top-level JSON objects that do not already have a member of that
+/// name. How it and its members are called depends on the node. Validated through [`PassiveOnlySanitizer::sanitize`].
 pub(crate) fn inject_json_body_canary(
     buf: &[u8], bait: &PolymorphicCoreBait, allowed_origin: &str,
 ) -> Option<String> {
     let text = std::str::from_utf8(buf).ok()?;
     // Parsed to check it only: writing it out again would round numbers and reorder keys.
     let serde_json::Value::Object(map) = serde_json::from_str(text).ok()? else { return None; };
-    if map.contains_key("_trace") {
+    let [name, id, path] = bait.json_names;
+    if map.contains_key(name) {
         return None;
     }
     let head = text.trim_end().strip_suffix('}')?;
     let sep = if map.is_empty() { "" } else { "," };
-    let trace = serde_json::json!({ "id": bait.token, "ref": bait.stealth_path });
-    let raw = format!("{head}{sep}\"_trace\":{trace}}}");
+    let trace = serde_json::json!({ id: bait.token, path: bait.stealth_path });
+    let raw = format!("{head}{sep}\"{name}\":{trace}}}");
     let safe = PassiveOnlySanitizer::sanitize(&raw, allowed_origin).ok()?;
     Some(safe.as_str().to_owned())
 }
@@ -243,7 +222,7 @@ pub(crate) async fn buffer_bounded_stream<S: Stream<Item = Result<Bytes, reqwest
     }
 }
 
-/// Buffers up to `MAX_INLINE_JSON_CANARY_BYTES` (256 KiB) with a 5s timeout, injecting `_trace`
+/// Buffers up to `MAX_INLINE_JSON_CANARY_BYTES` (256 KiB) with a 5s timeout, injecting the bait
 /// into JSON objects or failing open to the untouched upstream stream/bytes.
 pub(crate) async fn handle_inline_json_canary(
     status: StatusCode, upstream: reqwest::Response, mut out_headers: HeaderMap,
