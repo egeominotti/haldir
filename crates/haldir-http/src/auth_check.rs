@@ -23,8 +23,9 @@ use crate::note::note_banned_key;
 use crate::persist::{evaluate_and_apply, now_unix_ms};
 use crate::proxy_headers::{
     has_proxied_check_marker, other_check_uris, parse_tarpit_status, select_check_method,
-    select_check_raw_uri, warn_untrusted_proxy,
+    select_check_raw_uri,
 };
+use crate::proxy_warnings::{warn_unnamed_client, warn_untrusted_proxy};
 use crate::state::{HttpConfigSnapshot, HttpState, PeerInfo, RequestContext};
 use crate::stealth_bait::{attach_stealth_headers, mint_stealth_headers};
 use crate::waf_bridge::{detect_exploit_in_headers, exploit_trap_canary_match};
@@ -120,11 +121,8 @@ fn evaluate_check(
         warn_untrusted_proxy(peer.tcp_peer);
     }
     if proxied && ctx.trusted_peer && peer.proxy_v2_ip.is_none() && !ctx.client_ip_resolved_from_header {
-        return Ok((
-            StatusCode::BAD_REQUEST,
-            "missing or invalid client ip from trusted proxy",
-        )
-            .into_response());
+        warn_unnamed_client(peer.tcp_peer);
+        return Ok(refuse(StatusCode::BAD_REQUEST, "missing or invalid client ip from trusted proxy"));
     }
     let now_ms = now_unix_ms();
     let tarpit_status = if suffix_uri.is_none() {

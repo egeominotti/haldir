@@ -20,7 +20,7 @@ Haldir is open source, so everything that is the same on every node is a list wi
 
 **One invented company for each node** (`haldir-core/src/company.rs`). Name, people, hosts, addresses, AWS account, region, service, versions and wordings follow from the node secret. All decoys take what they say from there, so they confirm each other, and two nodes do not match. No brand, no real person, only private addresses and names below `.internal`, `.lan` and the like.
 
-**A test that looks with the eyes of a suspicious visitor** (`haldir-http/tests/suspect_real.rs`, and one each in `haldir-ssh` and `haldir-decoy`). It starts several nodes with different secrets in front of the same app and compares their answers. A sentence that Haldir made up must not stand on more than half of them. What is allowed to be the same is what real software says too, in a short list with the reason for each entry.
+**A test that looks with the eyes of a suspicious visitor** (`haldir-http/tests/suspect_real.rs`, and one each in `haldir-ssh` and `haldir-decoy`). It starts several nodes with different secrets in front of the same app and compares their answers. A sentence that Haldir made up must not stand on more than eight of twelve nodes. What is allowed to be the same is what real software says too, in a short list with the reason for each entry.
 
 Rules that follow:
 

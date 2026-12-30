@@ -325,7 +325,7 @@ async fn test_hop_by_hop_connection_abuse_x_haldir_client_ip_and_stripped_ip_fai
         }
         let resp = req.send().await.expect("stripped ip check");
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        assert!(resp.text().await.expect("body").contains("missing or invalid client ip"));
+        assert_eq!(resp.text().await.expect("body"), "", "a proxy may pass this on to the visitor");
     }
 
     // 4. Direct loopback health/manual probe to /_haldir/check with NO proxied markers still returns 200 allow.
@@ -1264,10 +1264,7 @@ async fn test_wave_b_h2_empty_and_malformed_forwarding_headers_fail_closed() {
             resp.starts_with("HTTP/1.1 400 Bad Request"),
             "{label}: expected 400, got: {resp}"
         );
-        assert!(
-            resp.contains("missing or invalid client ip"),
-            "{label}: unexpected body: {resp}"
-        );
+        assert!(resp.ends_with("\r\n\r\n"), "{label}: a proxy may pass this on to the visitor: {resp}");
     }
 
     let _ = shut_tx.send(true);

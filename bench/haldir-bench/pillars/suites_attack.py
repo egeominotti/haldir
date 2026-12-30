@@ -393,22 +393,10 @@ def _discover_bait_surfaces(env: HaldirLiveEnv) -> dict[str, str]:
     if st == 200:
         try:
             card = json.loads(card_text)
-            endpoints = card.get("endpoints", {})
-            diag = (
-                endpoints.get("diagnostics")
-                or endpoints.get("schema")
-                or endpoints.get("manifest")
-                or next(
-                    (
-                        val
-                        for val in endpoints.values()
-                        if isinstance(val, str) and val.startswith("/") and len(val) > 1
-                    ),
-                    "",
-                )
-            )
-            if isinstance(diag, str) and diag.startswith("/") and len(diag) > 1:
-                surfaces["agent_card_path"] = diag
+            # An A2A card names the address of the agent as a whole URL.
+            agent = urlparse(str(card.get("url", ""))).path
+            if len(agent) > 1:
+                surfaces["agent_card_path"] = agent
         except json.JSONDecodeError:
             pass
 

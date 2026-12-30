@@ -462,23 +462,31 @@ sqlite_path = "{d}/data/haldir.db"
                 st_sm, _, b_sm = http_req("http://127.0.0.1:18400/assets/app.js.map", headers={"X-Forwarded-For": "198.51.100.44"})
                 assert st_sm == 200 and b'"version"' in b_sm
 
-                # 5. Cross-IP stolen AKIA replay trips Haldir into Cognitive Tarpit (zero outbound URLs!)
+                # 5. A clean address that uses the stolen key is dropped, at whatever path, and the answer says nothing
                 st_r, _, body_r = http_req(
                     "http://127.0.0.1:18400/",
                     headers={"X-Forwarded-For": "198.51.100.43", "Authorization": f"AWS4-HMAC-SHA256 Credential={akia}/20261221/us-east-1/s3/aws4_request"},
                 )
-                assert st_r == 200
+                assert (st_r, body_r) == (403, b""), f"stolen key: {st_r} {body_r[:120]!r}"
+                # 6. Whoever follows a trap link walks through the maze
+                st_c, _, body_c = http_req("http://127.0.0.1:18400/robots.txt", headers={"X-Forwarded-For": "198.51.100.45"})
+                trap = re.search(rb"(?m)^Disallow:\s*(/\S+)", body_c)
+                assert st_c == 200 and trap is not None, f"robots.txt: {st_c} {body_c[:200]!r}"
+                body_r = b""
+                for path in (trap.group(1).decode(), "/"):
+                    st_r, _, body_r = http_req(f"http://127.0.0.1:18400{path}", headers={"X-Forwarded-For": "198.51.100.45"})
+                    assert st_r == 200, f"{path}: {st_r}"
                 assert b"http://evil" not in body_r and b"curl " not in body_r
                 hrefs = re.findall(rb'href="(/[^"]+)"', body_r)
                 assert len(hrefs) >= 2, f"tarpit maze missing links ({len(body_r)}B)"
                 # Traverse 3 maze hops
                 hop = hrefs[0].decode()
                 for _ in range(3):
-                    st_h, _, bh = http_req(f"http://127.0.0.1:18400{hop}", headers={"X-Forwarded-For": "198.51.100.43"})
+                    st_h, _, bh = http_req(f"http://127.0.0.1:18400{hop}", headers={"X-Forwarded-For": "198.51.100.45"})
                     assert st_h == 200
                     nh = re.findall(rb'href="(/[^"]+)"', bh)
                     if nh:
                         hop = nh[0].decode()
-                return f"VLM SVG ok, MCP tool `{tool_name}` tripped, /internal/config AKIA cross-IP replay trapped across 3 maze hops"
+                return f"VLM SVG ok, MCP tool `{tool_name}` tripped, /internal/config AKIA cross-IP replay dropped, trap link leads through 3 maze hops"
 
     runner.case("D05", "VLM SVG trap, MCP JSON-RPC trap, internal API AKIA cross-IP replay & 3-hop maze", test_deception_surfaces)

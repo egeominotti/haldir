@@ -5,7 +5,7 @@ use haldir_core::{
     ipv6_prefix_cidr_for_ip,
 };
 
-use crate::proxy_headers::warn_banned_proxy;
+use crate::proxy_warnings::warn_banned_proxy;
 use crate::state::HttpState;
 
 /// Tarpits a whole IP or IPv6 prefix once `classifier.nat_escalation_sessions` of its sessions are

@@ -32,6 +32,8 @@ Central registry of Haldir's architectural design documents, formal verification
 | [2026-12-22-sentinel-train-v4-scientific.md](../superpowers/plans/2026-12-22-sentinel-train-v4-scientific.md) | Implementation plan for Haldir Sentinel Trainer v4 scientific upgrades (Tasks 1–4) | Completed (branch) |
 | [2026-12-22-v035-stack-agnostic-hardening-design.md](../superpowers/specs/2026-12-22-v035-stack-agnostic-hardening-design.md) | `v0.3.5` stack-agnostic red-team hardening: native IPv6 `/128` immediate lock, GET-navigable `?sync_token=` Goal-Sink links, format-faithful artifact decoys, anti-oracle uniform routing, natural REST slugs, and stack-agnostic constitution | Implemented (`feat/v035-stack-agnostic-hardening`) |
 | [2026-12-22-v035-stack-agnostic-hardening.md](../superpowers/plans/2026-12-22-v035-stack-agnostic-hardening.md) | Implementation plan for `v0.3.5` stack-agnostic red-team hardening (`b4425f5`, `a033bce`, `60fff12`, Task 3 docs) | Completed (`feat/v035-stack-agnostic-hardening`) |
+| [2026-12-30-top-redesign-design.md](../superpowers/specs/2026-12-30-top-redesign-design.md) | `haldir top` designed again: one row for each attacker, the story with the evidence, plain words | Completed (`v0.3.18`) |
+| [2026-12-30-decoys-that-hold-design.md](../superpowers/specs/2026-12-30-decoys-that-hold-design.md) | Decoys that hold: one invented company per node, planted keys of one's own for each visitor, a way deeper in that ends with an encrypted archive | Completed (unreleased) |
 
 ## 3. Formal TLA+ Specifications (`formal/tla/`)
 

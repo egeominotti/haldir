@@ -348,14 +348,14 @@ sqlite_path = "{d}/data/haldir.db"
                     artifact_checks = [
                         ("/wp-content/debug.log", b"PHP Warning:", "198.51.100.170"),
                         ("/storage/logs/laravel.log", b"production.ERROR:", "198.51.100.171"),
-                        ("/actuator/logfile", b"S3ArchiveClient", "198.51.100.172"),
+                        ("/actuator/logfile", b"TomcatWebServer", "198.51.100.172"),
                         ("/actuator/env", b"propertySources", "198.51.100.173"),
-                        ("/rails/info/properties", b"rails_version", "198.51.100.174"),
+                        ("/rails/info/properties", b"Rails version", "198.51.100.174"),
                         ("/.git/config", b"[core]", "198.51.100.175"),
                         ("/.aws/credentials", b"aws_access_key_id", "198.51.100.176"),
                         ("/web.config", b"<configuration>", "198.51.100.177"),
-                        ("/config.yaml", b"access_key_id:", "198.51.100.178"),
-                        ("/config.toml", b"aws_access_key_id =", "198.51.100.179"),
+                        ("/config.yaml", b"AKIA", "198.51.100.178"),
+                        ("/config.toml", b"AKIA", "198.51.100.179"),
                     ]
                     for path, marker, ip in artifact_checks:
                         st, _, body = http_req(

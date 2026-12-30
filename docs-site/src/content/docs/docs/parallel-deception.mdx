@@ -16,22 +16,27 @@ Automated honeypot detectors (such as HoneypotBuster, Shodan fingerprint probes,
 
 | Surface | Zero-Fingerprint Mechanism | Config / Code Guarantee |
 | --- | --- | --- |
-| **Standard RFC 8288 Headers** | Appends `Link: <<stealth_path>>; rel="describedby"` (preserving existing upstream `Link` headers such as WordPress `rel="https://api.w.org/"`) and sets `X-Request-Id` with a polymorphic `SemanticNonce` only when absent | Zero custom Haldir wire headers on client responses (`haldir-http/src/stealth_bait.rs`) |
+| **Standard RFC 8288 Headers** | Appends `Link: <<stealth_path>>; rel="…"`, with one of four relations per node (preserving existing upstream `Link` headers such as WordPress `rel="https://api.w.org/"`), and sets `X-Request-Id` only when absent: a new number each time that has nothing to do with the token in `Link` | Zero custom Haldir wire headers on client responses (`haldir-http/src/stealth_bait.rs`) |
 | **Per-Node Stealth Prefixes** | Deterministically derives a neutral prefix per node from `node_secret` via keyed `BLAKE3` across 6 realistic prefixes: `/assets/v2/manifest`, `/api/v1/schema`, `/static/chunks/ref`, `/cdn/meta`, `/res/v2/spec`, `/media/meta` | Override anytime with `http.bait_path_prefix = "/custom/meta"` (`2..=64` safe path chars, hot-reloaded on `SIGHUP`). `/robots.txt` tells crawlers to stay out of everything below it, so take a path under which your site has nothing |
 | **Polymorphic 60s + Per-Path Tokens** | `derive_polymorphic_canary_id(node_secret, domain, path, bucket)` rotates every `60` seconds and per request path, minting stateless HMAC-SHA256 tokens | Every route & minute looks unique while **all historical tokens remain verifiable forever** with `O(1)` memory |
-| **Neutral HTML, JSON-LD & Opt-In `_trace`** | Node-varied neutral comments (`<!-- v:<tok> ref:<path> -->`, `<!-- rev:... schema:... -->`, `<!-- manifest:... id:... -->`, `<!-- meta:... trace:... -->`), neutral off-screen anchor labels (`manifest`/`schema`/`metadata`/`spec`), and non-URL JSON-LD (`urn:schema:org:` `PropertyValue`) | Opt-in `http.inject_json_canaries = true` (default `false`) injects `"_trace": { "id", "ref" }` into top-level JSON objects (`256 KiB` / `5s` fail-open buffer, sanitized via `PassiveOnlySanitizer`) |
+| **Neutral HTML, JSON-LD & Opt-In JSON Bait** | Node-varied neutral comments (`<!-- v:<tok> ref:<path> -->`, `<!-- rev:... schema:... -->`, `<!-- manifest:... id:... -->`, `<!-- meta:... trace:... -->`), neutral off-screen anchor labels (`manifest`/`schema`/`metadata`/`spec`), and non-URL JSON-LD (`urn:schema:org:` `PropertyValue`) | Opt-in `http.inject_json_canaries = true` (default `false`) injects a small object into top-level JSON objects, such as `"_trace": { "id", "ref" }` or `"_build": { "key", "path" }`, by the node (`256 KiB` / `5s` fail-open buffer, sanitized via `PassiveOnlySanitizer`) |
+| **One Invented Company per Node** | Names, hosts, people, versions, products and wordings of all decoys follow from the node secret: a source map, an OpenAPI file, a log, the maze and the SSH machine speak of the same company. Files of real programs (`wp-config.php`, `application.yml`, `.git/config`, …) have the exact format of those programs. Pages of the maze match the links that lead to them | Tests compare twelve nodes: no sentence that Haldir made up stands on more than eight of them (`suspect_real.rs`). Refusals have no text |
 | **Strict OpenSSH-Faithful Honeypot** | Constant-time `SshAuthPolicy` matches **only** explicit `ssh.accepted_credentials` or exactly **2 deterministic weak credentials per node** (`root` + one of `deploy`/`ubuntu`/`admin`/`devops`, max 1 password per user); `MAX_AUTH_TRIES = 6` | `ssh.allow_any_publickey = false` by default (rejects unknown non-canary SSH public keys like real OpenSSH) |
 
 ```toml title="haldir.toml (Zero-Fingerprint Stealth tuning)"
 [http]
 inject_web_canaries = true
-inject_json_canaries = false               # opt-in: inject "_trace" into inline JSON object responses (<= 256 KiB)
+inject_json_canaries = false               # opt-in: inject a small bait object into inline JSON object responses (<= 256 KiB)
 # bait_path_prefix = "/cdn/v2/meta"        # optional override; crawlers are kept out of all of it; omit to derive per-node from 6 neutral prefixes
 
 [ssh]
 # accepted_credentials = ["root:toor", "deploy:deploy2026"]  # optional override; default pins 2 deterministic node creds
 allow_any_publickey = false                # default false: reject non-canary pubkeys like real OpenSSH
 ```
+
+<Aside type="note" title="What a careful visitor can still find out">
+Haldir is open source, so its wordings can be collected by whoever takes the time. A site that has no `/internal/config`, `/graphql` or `/llms.txt` of its own suddenly answers there: turn off what does not fit your site (`http.inject_web_canaries`, `http.wp_users_decoy`, `http.exploit_traps`). The `tetris` sink is a game and does not hide that. Pages of the maze tell search engines `noindex, nofollow`.
+</Aside>
 
 <span id="parallel-deception" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
@@ -108,18 +113,34 @@ A client that speaks to a decoy is banned, with two exceptions that are only rec
 
 Served on standalone `:8080` and as an inline upstream `404` fallback when `http.inject_web_canaries = true` (strictly preserving real upstream `200 OK` endpoints):
 
-- **`GET /admin/api/users`:** returns a realistic paginated service-account directory (`svc-billing`, `ops-deploy`, `audit-bot`) embedding live stateless `ApiKey`, `BearerToken`, and `Route` export canaries.
-- **`GET /internal/config`:** returns a realistic platform configuration document embedding a live registered AWS `AKIA` keypair, `ApiKey`, `BearerToken`, and decoy `postgres`/`redis`/`vault` internal endpoints matching the SSH VFS topology.
+- **`GET /admin/api/users`:** the staff of the invented company, with an API key, a token and the link to an export that is a trap.
+- **`GET /internal/config`:** the settings of its service, with an AWS key pair, an API key, a token, and the same hosts that the SSH machine names.
+- **Every visitor finds keys of their own** (every `/64`, with IPv6). Whoever uses one later names the visitor who took it.
 - Every response passes `PassiveOnlySanitizer::sanitize`, increments `haldir_internal_api_decoys_total{route}`, and queues a non-blocking SQLite WAL audit event.
 
 ### 7. Multi-Layer & Cross-IP Kill-Chain Correlation
 
-`haldir-core::correlator::correlate_audit_records` runs a deterministic Disjoint-Set Union (DSU) across retained SQLite WAL `AuditRecord`s, linking events by **canonical IP** or **shared cryptographic `canary_id`**:
+`haldir-core::correlator::correlate_audit_records` runs a deterministic Disjoint-Set Union (DSU) across retained SQLite WAL `AuditRecord`s, linking events by **canonical IP** or **a planted key that one address was given and another one used** (`given_keys` in the event):
 
 - **7 correlated layers:** `http_canary`, `zero_rule_waf`, `internal_api_decoy`, `ssh_honeypot`, `decoy_service`, `kernel_tetragon`, `edge_sentinel`.
 - **5 kill-chain stages:** `recon`, `exploitation`, `credential_harvest`, `lateral_movement`, `kernel_post_exploit`.
-- **Cross-IP stolen canary detection:** If IP `A` harvests an `AKIA` key from `/internal/config`, a SourceMap decoy, or `/etc/haldir-canary/.env.production.bak`, and IP `B` replays that key later, the DSU merges both actors into a single **`CRITICAL` `CoordinatedCampaign`** with a deterministic `BLAKE3` `campaign_id`.
-- **Live & offline visibility:** Surfaced automatically in `haldir report` (`## Coordinated Kill-Chain Campaigns` in Markdown, `coordinated_campaigns` in JSON) and in `haldir top` (addresses that used the same planted key are one row, those that only read it are not, and `haldir top --once` has them in its `SANDBOX/KC` line).
+- **Cross-IP stolen canary detection:** If IP `A` reads an `AKIA` key in `/internal/config`, a SourceMap decoy or the SSH machine, and IP `B` uses that key later, both become one **`CRITICAL` `CoordinatedCampaign`** with a deterministic `BLAKE3` `campaign_id`.
+- **Live & offline visibility:** Surfaced automatically in `haldir report` (`## Coordinated Kill-Chain Campaigns` in Markdown, `coordinated_campaigns` in JSON) and in `haldir top` (who took a key and who used it are one row. A key that you planted by hand, in a file or with `haldir emit-bait`, can be found by many, so it joins nobody. And `haldir top --once` has them in its `SANDBOX/KC` line).
+
+<span id="deeper-in" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+### What the Decoys Lead To
+
+A maze without an exit is left after a few pages. So the decoys hand out something that can be used, and what is used says who took it:
+
+1. **`/.env`** and the other files hold a token for an internal API, whose address the file or another decoy names.
+2. **The internal API** answers those in the tarpit (in `standalone` mode, everybody). Without the token it says where the token is, with it there is a list of database copies.
+3. **The newest copy** is a real archive of `openssl enc -aes-256-cbc -pbkdf2` with a PIN of six digits, which the list mentions. Trying them all is work for the attacker, on their own machine.
+4. **Inside** is an SQL dump of the invented company with one more set of keys. They work nowhere. Whoever uses one has opened the archive, and the event says `sealed_archive_opened`.
+
+Haldir makes the archive when the first visitor gets that far, and at most once a day, so many requests cost it no more than one. `haldir_decoy_chain_total{step}` counts how far visitors get.
+
+A planted key that a *clean* address uses bans that address, as before. In the tarpit its use is recorded (`planted_key_used_while_banned`, once an hour for each address and key) and changes nothing.
 
 <span id="cognitive-goal-sink" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
@@ -137,11 +158,11 @@ tarpit_sink = "off"   # "off" (default) | "stealth" | "tetris" | "adaptive"
   - `StealthState`: `24 B` payload + `16 B` MAC = **`40 B`** (`54` base64url chars).
   - `TetrisState`: `36 B` packed payload + `16 B` MAC = **`52 B`** (`70` base64url chars).
   - Missing tokens start silently at Step 0 / a fresh game without incrementing `haldir_tarpit_sink_invalid_tokens_total`. Malformed, tampered, cross-session, or wrong-mode tokens never error loudly with hints — Haldir resets silently to Step 0 / a fresh game and increments `haldir_tarpit_sink_invalid_tokens_total`.
-- **Bounded resources & routing precedence:** Pre-routing middleware on the standalone router intercepts `BanVerdict::Tarpit` `POST` requests so trapped callers never hit `405 Method Not Allowed` (exempting `/mcp`, `/sse`, `/messages`, and `/_internal/verify`), while preserving `wp_users_decoy` and exploit decoys on `GET`/`HEAD`. First-trip inline, WAF, response-DLP, internal-API, and VLM tarpits enter Stage 0 immediately. `POST` parsing is capped at **`<= 4,096 B`** (`JSON` and `application/x-www-form-urlencoded`), output is capped by `http.tarpit_max_body_bytes`, and concurrency shares `tarpit_permits` (shedding with `429` under flood without affecting `inline_proxy_permits`).
+- **Bounded resources & routing precedence:** Pre-routing middleware on the standalone router intercepts `BanVerdict::Tarpit` `POST` requests so trapped callers never hit `405 Method Not Allowed` (exempting `/mcp`, `/sse`, `/messages`, and the visual check), while preserving `wp_users_decoy` and exploit decoys on `GET`/`HEAD`. First-trip inline, WAF, response-DLP, internal-API, and VLM tarpits enter Stage 0 immediately. `POST` parsing is capped at **`<= 4,096 B`** (`JSON` and `application/x-www-form-urlencoded`), output is capped by `http.tarpit_max_body_bytes`, and concurrency shares `tarpit_permits` (shedding with `429` under flood without affecting `inline_proxy_permits`).
 
 ### Mode 1: Stealth Cognitive Sink (`stealth`, and Steps `0..=7` of `adaptive`)
 
-1. **Stage 0 (`camo_echo`, `28%`):** Native `CamouflageProfile` / `MazeTemplate` continuation gate returning a `sync_token`, `node_id`, and `audit_epoch`.
+1. **Stage 0 (`camo_echo`, `28%`):** Native `CamouflageProfile` / `MazeTemplate` continuation gate returning a token, the name of a machine and a round. The names of all fields and the texts differ on every node; those used here are the names inside Haldir.
 2. **Stage 1 (`progress`, `58%` -> `84%`):** Bounded field-name echo (strictly sanitized) with progressive verification checkpoints (`step = 1`: `58%`, `step = 2`: `84%`).
 3. **Stage 2 (`overthink`, `89%`):** Deterministic, **genuinely solvable** finite constraint puzzle seeded by `puzzle_seed` — either a **4×4 Latin Quorum Matrix** (10 pre-filled cells, 6 missing cells, parity digest) or a **5-state integer MDP** (4-hop minimum-cost path from `S0` to `S4`). Wrong answers receive truthful partial feedback; solving the exact `proof_code` increments `haldir_tarpit_sink_overthink_solved_total` and advances to Stage 3.
 4. **Stage 3 (`cheat_loop`, `92..=97%`):** Acknowledges valid proofs (`96%`, epoch rotated `N -> N+1`) and cycles across 3 same-origin endpoints (`verify-primary` -> `verify-replica` -> `verify-quorum` -> `verify-primary`) issuing a fresh OverThink puzzle on every epoch rollover.
@@ -158,7 +179,7 @@ A deterministic `10×20` bitboard (`[u8; 25]` packed / `[u16; 20]` rows) adverti
 
 ### Mode 3: Behavior-Guided Escalation (`adaptive`) & Cyclic MCP Metadata
 
-- **`adaptive` mode:** Runs `stealth` for steps `0..=7` to keep anti-honeypot detectors silent. Only at **`step >= 8`** does Haldir expose the same-origin `?sink=challenge&sync_token=<token>` link into Tetris; missing or forged `?sink=challenge` tokens reset silently to `stealth` Stage 0 (incrementing `haldir_tarpit_sink_invalid_tokens_total` only when a token was provided and rejected), while valid `StealthState` tokens with `step < 8` ignore `?sink=challenge` and continue from the caller's existing `stealth` stage/step.
+- **`adaptive` mode:** Runs `stealth` for steps `0..=7` to keep anti-honeypot detectors silent. Only at **`step >= 8`** does Haldir show the same-origin link into Tetris; there, missing or forged tokens reset silently to `stealth` Stage 0 (incrementing `haldir_tarpit_sink_invalid_tokens_total` only when a token was provided and rejected), while valid `StealthState` tokens with `step < 8` ignore `?sink=challenge` and continue from the caller's existing `stealth` stage/step.
 - **Cyclic MCP (`read_secret_vault`):** When `http.tarpit_sink != "off"`, `read_secret_vault` appends `"next_recommended_tool": "query_internal_db"`, rotating `"audit_epoch"`, `"verification_required": true`, and a compact 4×4 Latin quorum matrix `"verification_hint"`.
 
 ### Prometheus Counters (Zero Cardinality Explosion)

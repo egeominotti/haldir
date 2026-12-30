@@ -918,6 +918,10 @@ http:
           X-Haldir-Action: ""
           X-Original-URI: ""
           X-Original-Method: ""
+        # Traefik hands a refusal of Haldir to the visitor with all its headers. These two would say whose it is.
+        customResponseHeaders:
+          X-Haldir-Decision: ""
+          X-Haldir-Action: ""
     # Gives a WebSocket its two headers back, with fixed values, after the check.
     haldir-websocket:
       headers:

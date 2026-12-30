@@ -623,7 +623,7 @@ def run_ops_and_protocol_suites(
             },
             timeout=_TARPIT_TIMEOUT,
         )
-        tpl_openapi_ok = st_oa == 200 and "3.1.0" in _decode(b_oa)
+        tpl_openapi_ok = st_oa == 200 and '"openapi"' in _decode(b_oa)
 
         # Reload 2: switch maze_template -> graphql
         env.patch_config(lambda txt: set_toml_key(txt, "http", "maze_template", '"graphql"'))
@@ -660,8 +660,12 @@ def run_ops_and_protocol_suites(
             timeout=_TARPIT_TIMEOUT,
         )
         adm_txt = _decode(b_adm)
-        tpl_admin_ok = st_adm == 200 and (
-            "internal-sre-console" in adm_txt or "rbac_policies" in adm_txt
+        # Its words differ on every node: a JSON answer that is neither of the other two templates.
+        tpl_admin_ok = (
+            st_adm == 200
+            and adm_txt.lstrip().startswith(("{", "["))
+            and '"openapi"' not in adm_txt
+            and "__schema" not in adm_txt
         )
         reloads_ok = (r1 >= reloads_before + 1.0) and (r2 >= reloads_before + 2.0) and (
             r3 >= reloads_before + 3.0

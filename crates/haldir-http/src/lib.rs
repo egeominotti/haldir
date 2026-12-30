@@ -64,6 +64,7 @@ mod places;
 mod proxy_headers;
 mod proxy_io;
 mod proxy_v2;
+mod proxy_warnings;
 pub mod recon_bait;
 pub mod reload;
 mod queue;
