@@ -164,4 +164,4 @@ Architectural trade-offs against hosted mazes, client proof-of-work gates, Marko
 | **Cloudflare AI Labyrinth** | Proprietary SaaS | HTTP maze | Haldir is self-hosted Apache-2.0 across any proxy plus MCP, VLM, PQ-SSH, XDP, and Tetragon |
 | **Anubis** | Self-hosted JS PoW | HTTP gate | Haldir adds zero browser PoW latency; humans and Googlebot pass untouched while traps divert bots |
 | **Nepenthes / iocaine** | Self-hosted Markov | HTTP tarpit | Haldir adds cryptographic canaries, NAT-safe forward-auth, WAF bridge, multi-protocol traps, and formal proofs |
-| **Cowrie** | Python daemon | SSH / Telnet | Haldir ships one Rust binary covering HTTP/MCP/VLM and PQ-SSH (`mlkem768x25519`), plus a separate `haldir-ebpf.o` for Linux XDP |
+| **Cowrie** | Python daemon | SSH / Telnet | Haldir ships one Rust binary covering HTTP/MCP/VLM and PQ-SSH (`sntrup761x25519`, `mlkem768x25519`), plus a separate `haldir-ebpf.o` for Linux XDP |

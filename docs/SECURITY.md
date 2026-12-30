@@ -59,7 +59,8 @@ Configured in [crates/haldir-core/src/policy/waf.rs](../crates/haldir-core/src/p
 ## 4. Parallel Deception Layer
 
 - **Fake Ubuntu 24.04 OS VFS & Lateral Movement (`crates/haldir-core/src/vfs/seed.rs`, `crates/haldir-ssh/src/lateral.rs`)**:
-  - Realistic decoy filesystem (`/etc/hosts`, `/etc/os-release`, `/etc/passwd`, `/var/log/auth.log`, `/home/deploy/.ssh/{config,deploy_prod.key}`, `/srv/app/{.env,config/database.yml,README.md}`) with bounded Unix pipelines, `&&`/`||`/`;` chains, output redirections and persona variables such as `$HOME` in the SSH shell (`MAX_SHELL_OUTPUT_BYTES = 64 KiB`, `MAX_CHAIN_SEGMENTS = 16`, which also limits pipeline stages).
+  - Realistic decoy filesystem (`/etc/hosts`, `/etc/os-release`, `/etc/passwd`, `/var/log/auth.log`, `~/.ssh/config` with a decoy key, and `.env`, `config/database.yml` and `README.md` of the app) with bounded Unix pipelines, `&&`/`||`/`;` chains, output redirections and persona variables such as `$HOME` in the SSH shell (`MAX_SHELL_OUTPUT_BYTES = 64 KiB`, `MAX_CHAIN_SEGMENTS = 16`, which also limits pipeline stages).
+  - Names, addresses, versions and dates follow from the node secret and the clock (`vfs/host.rs`), so that no made-up line is the same on all nodes (`crates/haldir-ssh/tests/suspect_real.rs`). The planted keys follow from the address of the visitor (`ReaderKeys`), so that a used key names who took it.
   - Passively audits lateral-movement and credential-harvest commands (`haldir_ssh_lateral_movement_total`) into SQLite without breaking the interactive session.
   - Also seeds `/proc/{cpuinfo,meminfo,version,uptime,loadavg,mounts,1/cgroup,self/status}`, common device nodes and program names in `/bin` and `/usr/bin` (`seed_proc.rs`), consistent with `uname`, `ps` and `ls -l`. All VFS commands of one typed line together read at most 4 MiB (`ScanBudget`, `MAX_COMMAND_SCAN_BYTES`); that includes what `find -exec` and the like put together, counted before the memory is taken. A command expands filename patterns to at most 512 names, and `grep` matches without backtracking.
   - Names have at most 255 bytes and paths 4,096, as on Linux. What a client writes is limited to 1 MiB, 256 files and directories and 64 KiB per file; path names count towards the 1 MiB. An overlay stored by an older version still loads.
@@ -96,7 +97,7 @@ Configured in [crates/haldir-core/src/policy/waf.rs](../crates/haldir-core/src/p
 
 - **TLS 1.3 & QUIC/HTTP/3**: `tokio-rustls` + `quinn` (`rustls-aws-lc-rs`) + `aws-lc-rs` (`X25519MLKEM768` hybrid key exchange; ALPN `h2`/`http/1.1` on TCP and `h3` on QUIC/UDP; live `SIGHUP` cert rotation; `tonic` `tls-aws-lc`).
 - **Signatures**: `fips204` (`ML-DSA-65`) + HMAC-SHA256 for outbound SIEM webhooks **and** peer-to-peer federation (`X-Haldir-Signature-ML-DSA-65`, domain-separated `haldir-peer-sync-v1`, enforced via `http.peer_ml_dsa_verify_keys`).
-- **SSH Honeypot**: `russh` negotiating `mlkem768x25519-sha256` / `sntrup761x25519-sha512`.
+- **SSH Honeypot**: `russh` offering the list of the OpenSSH version in `ssh.banner`, with a hybrid post-quantum method first: `sntrup761x25519-sha512@openssh.com` for 9.6 (the default) to 9.8, together with `mlkem768x25519-sha256` from 9.9 on.
 - **Policy Enforcement**: `ring` is explicitly banned in [deny.toml](../deny.toml) and `./scripts/check-agent-invariants.sh` Invariant #7.
 
 ## 7. Kernel Confinement, Supply Chain & Fuzzing

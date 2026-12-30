@@ -59,6 +59,6 @@ gh attestation verify <haldir-archive.tar.gz> --repo egeominotti/haldir
 - [ ] **Run as non-root with minimal privileges**:
   - **Container (`docker-compose.yml` / `Dockerfile`)**: Distroless `USER 65532:65532`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, and loopback-only host bindings for `9090` and `9091`.
   - **Linux `systemd` (`install.sh --systemd`)**: Dedicated `haldir` system user with hardened `haldir.service` (`1.1 OK` exposure score verified on Debian 13 `systemd` 257 and Ubuntu 24.04 `systemd` 255).
-- [ ] **Protect keys and keep secrets out of TOML**: Keep `haldir-node.key`, `haldir-mldsa65.sk`, and `ssh_host_ed25519_key` at mode `0600` (and `haldir.toml` at `0640`). Configure all secrets via `*_env` or `{VAR}_FILE` environment variables rather than literal TOML values.
+- [ ] **Protect keys and keep secrets out of TOML**: Keep `haldir-node.key`, `haldir-mldsa65.sk`, and `ssh_host_{ed25519,ecdsa,rsa}_key` at mode `0600` (and `haldir.toml` at `0640`). Configure all secrets via `*_env` or `{VAR}_FILE` environment variables rather than literal TOML values.
 - [ ] **Configure `allowlist_cidrs` and `trusted_proxies`**: Explicitly include internal networks, healthcheck probes, and management CIDRs in `allowlist_cidrs`, and restrict `trusted_proxies` to your actual reverse-proxy peers.
 - [ ] **Stage rollouts in shadow mode**: Start with `shadow_mode = true` (default for `inline` and `forward_auth`), `firewall_dry_run = true`, and `nat_safe_inline_blocking = true` on shared-NAT deployments before enabling active enforcement.
