@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
 
-use haldir_core::{ActorKey, AuditRecord, canonical_ip, correlate_audit_records};
+use haldir_core::{ActorKey, AuditRecord, CanaryId, CanaryKind, canonical_ip};
 use haldir_storage::SavedEvent;
 use serde::Serialize;
 
@@ -26,10 +26,12 @@ impl Who {
     pub fn of(actor: &ActorKey) -> Self {
         match actor {
             ActorKey::Ip(ip) | ActorKey::Session { ip, .. } => Self::Address(canonical_ip(*ip)),
-            ActorKey::Workload { cluster, namespace, pod, .. } => {
-                Self::Pod(clean_text(&format!("{cluster}/{namespace}/{pod}")).into_owned())
-            }
+            ActorKey::Workload { cluster, namespace, pod, .. } => Self::pod(cluster, namespace, pod),
         }
+    }
+
+    pub(crate) fn pod(cluster: &str, namespace: &str, pod: &str) -> Self {
+        Self::Pod(clean_text(&format!("{cluster}/{namespace}/{pod}")).into_owned())
     }
 }
 
@@ -161,20 +163,38 @@ fn summary(kinds: &[String]) -> String {
     }
 }
 
-/// For each address that shares a planted credential with others, the one that stands for all.
+/// For each address that used a planted credential after another one did, the one that stands for all.
+/// Reading a decoy that holds the credential is not using it: every reader gets the same one.
 fn same_credential(events: &[SavedEvent]) -> HashMap<Who, Who> {
-    // Linking takes a credential seen on two surfaces, so a second address is the least it needs.
-    let mut addresses = events.iter().filter_map(|event| event.record.actor.ip()).map(canonical_ip);
-    let first = addresses.next();
-    if addresses.all(|ip| Some(ip) == first) {
-        return HashMap::new();
+    let mut first_user: HashMap<CanaryId, Who> = HashMap::new();
+    let mut heads: HashMap<Who, Who> = HashMap::new();
+    for event in events.iter().map(|event| &event.record).filter(|event| used_credential(event)) {
+        let Some(credential) = event.canary_id else { continue };
+        // A pod stands for the system that reported the key, if that did not say who used it.
+        let who @ Who::Address(_) = Who::of(&event.actor) else { continue };
+        let who = head_of(&heads, who);
+        let first = first_user.entry(credential).or_insert_with(|| who.clone()).clone();
+        let head = head_of(&heads, first);
+        if head != who {
+            heads.insert(who, head);
+        }
     }
-    let records: Vec<AuditRecord> = events.iter().map(|event| event.record.clone()).collect();
-    let mut heads = HashMap::new();
-    for campaign in correlate_audit_records(&records).iter().filter(|campaign| campaign.actor_ips.len() > 1) {
-        let mut group = campaign.actor_ips.iter().filter_map(|ip| ip.parse().ok()).map(Who::Address);
-        let Some(head) = group.next() else { continue };
-        heads.extend(group.map(|other| (other, head.clone())));
+    heads.keys().map(|who| (who.clone(), head_of(&heads, who.clone()))).collect()
+}
+
+fn head_of(heads: &HashMap<Who, Who>, mut who: Who) -> Who {
+    while let Some(head) = heads.get(&who) {
+        who = head.clone();
     }
-    heads
+    who
+}
+
+fn used_credential(event: &AuditRecord) -> bool {
+    use CanaryKind::{ApiKey, AwsAccessKey, BearerToken, SshPubKey};
+    let code = bare_code(&event.reason);
+    // Many visitors come through a proxy that does not say who they are.
+    is_contact(event)
+        && !event.reason.starts_with("unnamed_client_of_proxy_")
+        && matches!(event.canary_kind, Some(ApiKey | AwsAccessKey | BearerToken | SshPubKey))
+        && (matches!(code, "hard_canary_tripped" | "hard_canary") || code.starts_with("external_canary_ingest"))
 }

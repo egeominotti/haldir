@@ -120,7 +120,7 @@ The control-plane admin listener (`http.admin_listen_addr`, default `127.0.0.1:9
 | --- | --- |
 | `GET /healthz` | Process liveness probe (`200 OK`) for systemd, load balancers, and Kubernetes `livenessProbe` |
 | `GET /readyz` | Readiness probe for `readinessProbe`: answers `200` with `{"status":"ready"}` once the listener is serving; it runs no dependency checks |
-| `GET /_haldir/admin/bans` | JSON list of currently active in-memory bans |
+| `GET /_haldir/admin/bans` | JSON list of currently active in-memory bans. `allowlisted: true` marks one that the allowlist overrules |
 | `POST /_haldir/admin/unban` | Immediate live unban (`{"ip":"..."}` or `{"cidr":"2001:db8::/64"}`, signed with `X-Haldir-Signature-256` when `HALDIR_INGEST_SECRET` is set). The answer lists wider network bans that still apply (`still_covered_by`), counts the bans left inside a network (`bans_inside`), and names the drivers that did not lift the ban within 5 seconds (`not_lifted`, a list of `{"driver","reason"}`) |
 | `GET /_haldir/admin/bait-snippet` | The live web-bait snippet, for proxy header injection or HTML templates |
 
@@ -138,8 +138,8 @@ grpc_endpoint = "unix:///var/run/tetragon/tetragon.sock"
 
 `haldir top` is made for a short look a few times a day. The first screen answers three questions in words: is all well, what changed since your last visit, and who touched a trap.
 
-- **The first line** says whether you have to do something. Red means yes: the daemon does not answer (with the time of its last answer), or your firewall or a service did not take a ban. Yellow means that something is worth knowing, such as a database that cannot be read, and says how to fix it. With `shadow_mode` it says `WATCHING ONLY`.
-- **One row for each attacker** of the last 24 hours, with what they touched, how often, and what happens to them now. Addresses that used the same planted key are one row. If there were more than 50,000 events in that time, the screen says so.
+- **The first line** says whether you have to do something. Red means yes: the daemon does not answer (with the time of its last answer), or your firewall or a service did not take a ban. Yellow means that something is worth knowing, such as a database that cannot be read, and says how to fix it. With `shadow_mode` it says `WATCHING ONLY`, and how many bans from before go on. Bans of addresses on your allowlist do not count there, and the list shows them as `let in by your allowlist`. Whether Haldir blocks is asked from the daemon (`haldir_shadow_mode`), not read from the file, which may have changed since.
+- **One row for each attacker** of the last 24 hours, with what they touched, how often, and what happens to them now. Addresses that used the same planted key are one row; those that only read a decoy with a key in it are not. If there were more than 50,000 events in that time, the screen says so.
 - **`Enter` opens the story** of an attacker: why they were stopped, how strong the evidence is, the request that led to the ban, and what else they did. For events from before the update it says `path not recorded`.
 - **Lifting a ban** (`u`) asks below the story, so you decide with the evidence in view. Only `y` lifts it; `Enter`, `n` and `Esc` keep it.
 - **If the daemon is silent**, the last data stays on screen and is marked as old, and the keyboard keeps working. If it refuses or does not answer an unban, the saved ban is left alone and the error is shown. A driver that did not lift the ban is named. If no daemon is running, the saved ban is removed and the drivers follow when it starts. If you quit right after confirming, `haldir top` waits for the answer and prints it.

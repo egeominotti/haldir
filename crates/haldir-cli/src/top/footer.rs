@@ -6,6 +6,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::attackers::Who;
+use super::bans::Hold;
 use super::health::count;
 use super::look::{CRIT, FG, OK, SUBTLE, WARN, bold, cells, fit, marked, width_of, wrap};
 use super::mouse::FooterAction;
@@ -133,7 +134,9 @@ fn question_text(state: &TuiState) -> Option<String> {
         Question::Lift(target @ UnbanTarget::Ip(ip)) => {
             let network = state.ban_index.around(ip, state.clock_ms());
             let rest = network.map(|(net, _)| format!(" The ban on its network {net} stays.")).unwrap_or_default();
-            format!("Lift the ban on {target}? The address can use your site again at once.{rest}")
+            let own = state.ban_index.own(&Who::Address(ip), state.clock_ms());
+            let then = effect(own, "The address can use your site again at once.");
+            format!("Lift the ban on {target}? {then}{rest}")
         }
         Question::Lift(target @ UnbanTarget::Cidr(net)) => {
             let everybody = state.known_attackers().iter().flat_map(|a| std::iter::once(&a.who).chain(&a.others));
@@ -143,13 +146,23 @@ fn question_text(state: &TuiState) -> Option<String> {
                 IpNet::V6(_) => String::new(),
             };
             let known = count(known, "attacker", "attackers");
-            format!("Lift the ban on the whole network {target} ({size}{known} in the last 24 h)? All can use your site again at once.")
+            let then = effect(state.ban_index.network(net, state.clock_ms()), "All can use your site again at once.");
+            format!("Lift the ban on the whole network {target} ({size}{known} in the last 24 h)? {then}")
         }
         Question::Resend(n) => format!(
             "Send {} again to your firewall and services?",
             count(n, "message that was not delivered", "messages that were not delivered")
         ),
     })
+}
+
+fn effect(hold: Option<Hold>, at_once: &'static str) -> &'static str {
+    match hold {
+        Some(hold) if hold.let_in => {
+            "Your allowlist lets it in already, but the ban counts again if you take it off that list."
+        }
+        _ => at_once,
+    }
 }
 
 /// Lines above the footer that the question takes.

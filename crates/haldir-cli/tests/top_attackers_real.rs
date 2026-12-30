@@ -73,8 +73,8 @@ async fn one_attacker_is_one_row_whatever_the_number_of_events_and_sessions() {
 #[tokio::test]
 async fn addresses_that_used_the_same_planted_key_are_one_row() {
     let db = db();
-    trip(NOW - 3 * MINUTE, "198.51.100.11", "internal_api:/admin/api/users").canary(3, CanaryKind::ApiKey).save(&db.store).await;
-    trip(NOW - 2 * MINUTE, "203.0.113.22", "lateral_movement:ssh_pivot").canary(3, CanaryKind::SshPubKey).save(&db.store).await;
+    trip(NOW - 3 * MINUTE, "198.51.100.11", "hard_canary_tripped").canary(3, CanaryKind::ApiKey).save(&db.store).await;
+    trip(NOW - 2 * MINUTE, "203.0.113.22", "shadow_hard_canary").canary(3, CanaryKind::ApiKey).save(&db.store).await;
     trip(NOW - MINUTE, "192.0.2.1", "decoy_probe").canary(4, CanaryKind::Route).save(&db.store).await;
     let rows = attackers(&db).await;
     assert_eq!(rows.len(), 2, "{rows:?}");
@@ -126,9 +126,10 @@ async fn the_story_names_the_request_that_led_to_the_ban() {
     trip(NOW - 3 * MINUTE, "203.0.113.7", "decoy_probe").on("/wp-login.php").save(&db.store).await;
 
     let told = story(&db, alone("203.0.113.7")).await;
-    let why = told.why.expect("a reason");
+    let [ban] = &told.bans[..] else { panic!("one ban: {:?}", told.bans) };
+    let why = ban.why.as_ref().expect("a reason");
     assert_eq!((why.request.as_deref(), why.code.as_str()), (Some("GET /.env"), "exploit_trap:secret_file_probe"));
-    assert_eq!((why.banned, why.at_ms, &why.proof), (true, NOW - 4 * MINUTE, &Proof::Pattern));
+    assert_eq!((why.at_ms, &why.proof), (NOW - 4 * MINUTE, &Proof::Pattern));
     let steps: Vec<_> = told.steps.iter().map(|step| (step.by_haldir, step.text.as_str())).collect();
     assert_eq!(steps, [
         (false, "opened a hidden link that no page shows to people"),
@@ -156,7 +157,7 @@ async fn equal_steps_are_one_step_with_a_count_and_a_renewed_ban_is_no_new_step(
 async fn an_event_without_a_request_says_so() {
     let db = db();
     trip(NOW - 1, "203.0.113.7", "hard_canary_tripped").banning(60).save(&db.store).await;
-    assert_eq!(story(&db, alone("203.0.113.7")).await.why.expect("why").request, None);
+    assert_eq!(story(&db, alone("203.0.113.7")).await.last.expect("event").request, None);
 }
 
 #[tokio::test]

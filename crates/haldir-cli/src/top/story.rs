@@ -1,16 +1,24 @@
 //! What one attacker did, why they are banned, and how sure that is.
 
-use haldir_core::{ActorClass, AuditRecord, EnforcementAction};
-use haldir_storage::{SavedEvent, SavedEvents};
+use std::collections::HashMap;
+
+use haldir_core::{ActorClass, EnforcementAction, canonical_ip};
+use haldir_storage::{SavedBan, SavedEvent, SavedEvents};
 use ipnet::IpNet;
 
 use super::attackers::{LetGo, Who, is_contact};
+use super::bans::{Banned, Hold};
 use super::sanitize::clean_text;
 use super::timefmt::format_span;
 use super::wording::{Proof, describe};
 
 /// Events read for one story.
 pub const MAX_STORY_EVENTS: usize = 500;
+/// The daemon lets a ban last from the latest request on, and saves the new end only if it is a minute
+/// later or more.
+const SAME_END_MS: u64 = 65_000;
+/// How much earlier than its ban the clock of another node may date an event.
+const SAME_TIME_MS: u64 = 5_000;
 
 /// Whom a story is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +51,7 @@ pub struct Step {
     pub by_haldir: bool,
 }
 
-/// The event that explains the ban, or the latest one if there is no ban.
+/// An event as the reason for something.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Why {
     pub sentence: String,
@@ -52,14 +60,26 @@ pub struct Why {
     pub request: Option<String>,
     pub code: String,
     pub at_ms: u64,
-    /// It banned somebody, so the ban started then.
-    pub banned: bool,
     pub let_go: Option<LetGo>,
+}
+
+/// A ban that nobody lifted, over or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ban {
+    pub on: Banned,
+    pub at_ms: u64,
+    /// `u64::MAX` for a ban without an end.
+    pub until_ms: u64,
+    /// `None` if no saved event led to it.
+    pub why: Option<Why>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Story {
-    pub why: Option<Why>,
+    /// The latest event.
+    pub last: Option<Why>,
+    /// Oldest first.
+    pub bans: Vec<Ban>,
     pub class: ActorClass,
     pub offenses: u32,
     pub contacts: usize,
@@ -68,53 +88,124 @@ pub struct Story {
     pub more: bool,
 }
 
-/// Tells the story of `read`, oldest first. `several` adds the address to each step.
-pub fn tell(read: &SavedEvents, several: bool) -> Story {
+impl Story {
+    /// The ban behind `hold`, and when it started. The start is not known if the ban goes on from an
+    /// earlier one, or if a longer one that is not saved holds as well.
+    pub fn cause(&self, on: &Banned, hold: Hold, now_ms: u64) -> Option<(&Ban, Option<u64>)> {
+        let of_this = || self.bans.iter().filter(|ban| ban.on == *on);
+        let off = |ban: &&Ban| ban.until_ms.abs_diff(hold.end_ms());
+        if let Some(ban) = of_this().filter(|ban| off(ban) <= SAME_END_MS).min_by_key(off) {
+            let known = ban.why.is_some() && is_fresh(on, ban.at_ms, &self.bans);
+            return Some((ban, known.then_some(ban.at_ms)));
+        }
+        // What a pod does while it is isolated makes the isolation longer, and that is not saved.
+        let may_run = |ban: &&Ban| match on {
+            Banned::Who(Who::Pod(_)) => ban.until_ms.saturating_add(ban.until_ms.saturating_sub(ban.at_ms)) > now_ms,
+            _ => ban.until_ms > now_ms,
+        };
+        of_this().rfind(may_run).map(|ban| (ban, None))
+    }
+}
+
+/// Whether nothing held the target already when the ban began.
+fn is_fresh(on: &Banned, at_ms: u64, all: &[Ban]) -> bool {
+    !all.iter().any(|other| other.on == *on && other.at_ms < at_ms && other.until_ms > at_ms)
+}
+
+/// Tells the story of `read`, oldest first. `sole` is the only one it is about: everybody else is named.
+/// `saved` are the bans of these attackers and of the networks around them.
+pub fn tell(read: &SavedEvents, saved: &[SavedBan], sole: Option<&Who>) -> Story {
     let mut story = Story {
-        why: None,
+        last: None,
+        bans: saved.iter().filter_map(|ban| ban_from(ban, read, sole)).collect(),
         class: ActorClass::Unknown,
         offenses: 0,
         contacts: 0,
         steps: Vec::new(),
         more: read.more,
     };
-    let (mut banned_until, mut last_ban) = (0u64, None);
+    let mut running: HashMap<Banned, (u64, String)> = HashMap::new();
     for event in &read.events {
         let record = &event.record;
+        let at_ms = record.timestamp_ms;
         if record.actor_class != ActorClass::Unknown {
             story.class = record.actor_class;
         }
         story.offenses = story.offenses.max(record.offense_count);
-        let contact = is_contact(record);
-        story.contacts += usize::from(contact);
-        let said = describe(record, event.request.as_ref().map(|r| r.path.as_str()));
-        let who = if several { format!("{} ", Who::of(&record.actor)) } else { String::new() };
-        push(&mut story.steps, record.timestamp_ms, format!("{who}{}", said.sentence), false);
+        story.contacts += usize::from(is_contact(record));
+        let why = why_of(event, sole);
+        push(&mut story.steps, at_ms, why.sentence.clone(), false);
+        story.last = Some(why);
 
-        let ban = ban_of(record);
-        if let Some((text, secs)) = &ban {
-            let until = if *secs == 0 { u64::MAX } else { record.timestamp_ms.saturating_add(secs.saturating_mul(1_000)) };
-            // Repeating the attack renews the ban; only what changes for the attacker is a step.
-            if banned_until <= record.timestamp_ms || last_ban.as_ref() != Some(text) {
-                push(&mut story.steps, record.timestamp_ms, format!("{who}{text}"), true);
+        let actor = Who::of(&record.actor);
+        let caused: Vec<&SavedBan> =
+            saved.iter().filter(|ban| ban.event.as_ref().is_some_and(|cause| cause.id == event.id)).collect();
+        // The event names one ban. Haldir may have ordered more, such as one of the whole network.
+        let ordered = record.action.iter().chain(caused.iter().map(|ban| &ban.action)).filter_map(ban_of);
+        let mut told: Vec<Banned> = Vec::new();
+        for (on, text, secs) in ordered {
+            if told.contains(&on) {
+                continue;
             }
-            banned_until = banned_until.max(until);
-            last_ban = Some(text.clone());
-        }
-        let explains = ban.is_some() || !story.why.as_ref().is_some_and(|why| why.banned);
-        if explains {
-            story.why = Some(Why {
-                sentence: format!("{who}{}", said.sentence),
-                proof: said.proof,
-                request: event.request.as_ref().map(request_line),
-                code: clean_text(&record.reason).into_owned(),
-                at_ms: record.timestamp_ms,
-                banned: ban.is_some(),
-                let_go: LetGo::of(record),
+            let saved = caused.iter().find(|ban| banned_by(&ban.action).as_ref() == Some(&on));
+            // What the kernel reports of an isolated pod says "isolate" again, and orders nothing.
+            let until_ms = saved.map(|ban| ban.until_ms).or_else(|| Some(end_of(at_ms, secs?)));
+            let goes_on = running.get(&on).is_some_and(|(until, was)| {
+                *was == text && until_ms.is_none_or(|_| *until > at_ms)
             });
+            // Repeating the attack renews the ban; only what changes for the attacker is a step.
+            if !goes_on || saved.is_some_and(|ban| is_fresh(&on, ban.at_ms, &story.bans)) {
+                let name = match &on {
+                    Banned::Who(who) if *who != actor => format!("{who} "),
+                    _ => prefix(&actor, sole),
+                };
+                push(&mut story.steps, at_ms, format!("{name}{text}"), true);
+            }
+            let before = running.get(&on).map_or(0, |(until, _)| *until);
+            running.insert(on.clone(), (before.max(until_ms.unwrap_or(0)), text));
+            told.push(on);
         }
     }
     story
+}
+
+/// The ban of another node has no event of ours behind it, but one that says where it came from.
+fn ban_from(saved: &SavedBan, read: &SavedEvents, sole: Option<&Who>) -> Option<Ban> {
+    let (on, ..) = ban_of(&saved.action)?;
+    let shared = || {
+        read.events.iter().find(|event| {
+            let record = &event.record;
+            !is_contact(record)
+                && record.timestamp_ms.saturating_add(SAME_TIME_MS) >= saved.at_ms
+                && record.action.as_ref().and_then(ban_of).is_some_and(|(banned, ..)| banned == on)
+        })
+    };
+    let shared = if saved.event.is_none() { shared() } else { None };
+    // The other node may have banned long before this one heard of it.
+    let at_ms = shared.map_or(saved.at_ms, |event| event.record.timestamp_ms.max(saved.at_ms));
+    let why = saved.event.as_ref().or(shared).map(|event| why_of(event, sole));
+    Some(Ban { on, at_ms, until_ms: saved.until_ms, why })
+}
+
+fn why_of(event: &SavedEvent, sole: Option<&Who>) -> Why {
+    let record = &event.record;
+    let said = describe(record, event.request.as_ref().map(|request| request.path.as_str()));
+    Why {
+        sentence: format!("{}{}", prefix(&Who::of(&record.actor), sole), said.sentence),
+        proof: said.proof,
+        request: event.request.as_ref().map(request_line),
+        code: clean_text(&record.reason).into_owned(),
+        at_ms: record.timestamp_ms,
+        let_go: LetGo::of(record),
+    }
+}
+
+fn prefix(who: &Who, sole: Option<&Who>) -> String {
+    if sole == Some(who) { String::new() } else { format!("{who} ") }
+}
+
+fn end_of(at_ms: u64, secs: u64) -> u64 {
+    if secs == 0 { u64::MAX } else { at_ms.saturating_add(secs.saturating_mul(1_000)) }
 }
 
 /// Joins the events of several addresses, oldest first.
@@ -126,6 +217,7 @@ pub fn merge(reads: Vec<SavedEvents>) -> SavedEvents {
         all.events.extend(read.events);
     }
     all.events.sort_by_key(|event: &SavedEvent| (event.record.timestamp_ms, event.id));
+    all.events.dedup_by_key(|event| event.id);
     all
 }
 
@@ -147,23 +239,35 @@ fn push(steps: &mut Vec<Step>, at_ms: u64, text: String, by_haldir: bool) {
     }
 }
 
-/// What an event did to the attacker, and for how many seconds (0: until an operator lifts it).
-fn ban_of(event: &AuditRecord) -> Option<(String, u64)> {
+pub(crate) fn banned_by(action: &EnforcementAction) -> Option<Banned> {
+    ban_of(action).map(|(on, ..)| on)
+}
+
+/// Whom an action bans, in which words, and for how many seconds: 0 until an operator lifts it, `None` if
+/// the action does not say.
+fn ban_of(action: &EnforcementAction) -> Option<(Banned, String, Option<u64>)> {
     let lasts = |secs: u64| {
         if secs == 0 { "until it is lifted".to_owned() } else { format!("for {}", format_span(secs * 1_000)) }
     };
-    match event.action.as_ref()? {
-        EnforcementAction::DropIp { ttl_secs, .. } => Some((format!("banned {}", lasts(*ttl_secs)), *ttl_secs)),
-        EnforcementAction::DropCidr { cidr, ttl_secs } => {
-            Some((format!("banned {}, with the network {cidr}", lasts(*ttl_secs)), *ttl_secs))
+    Some(match action {
+        EnforcementAction::DropIp { ip, ttl_secs } => {
+            let on = Banned::Who(Who::Address(canonical_ip(*ip)));
+            (on, format!("banned {}", lasts(*ttl_secs)), Some(*ttl_secs))
         }
-        EnforcementAction::TarpitIp { ttl_secs, .. } => {
-            Some((format!("sent to fake pages {}", lasts(*ttl_secs)), *ttl_secs))
+        EnforcementAction::DropCidr { cidr, ttl_secs } => {
+            let text = format!("banned {}, with the network {cidr}", lasts(*ttl_secs));
+            (Banned::Network(cidr.trunc()), text, Some(*ttl_secs))
+        }
+        EnforcementAction::TarpitIp { actor, ttl_secs } => {
+            (Banned::Who(Who::of(actor)), format!("sent to fake pages {}", lasts(*ttl_secs)), Some(*ttl_secs))
         }
         EnforcementAction::TarpitCidr { cidr, ttl_secs } => {
-            Some((format!("sent to fake pages {}, with the network {cidr}", lasts(*ttl_secs)), *ttl_secs))
+            let text = format!("sent to fake pages {}, with the network {cidr}", lasts(*ttl_secs));
+            (Banned::Network(cidr.trunc()), text, Some(*ttl_secs))
         }
-        EnforcementAction::IsolateWorkload { .. } => Some(("isolated by the network policy".to_owned(), 0)),
-        EnforcementAction::RevokeCredential { .. } | EnforcementAction::AuditOnly { .. } => None,
-    }
+        EnforcementAction::IsolateWorkload { cluster, namespace, pod, .. } => {
+            (Banned::Who(Who::pod(cluster, namespace, pod)), "isolated by the network policy".to_owned(), None)
+        }
+        EnforcementAction::RevokeCredential { .. } | EnforcementAction::AuditOnly { .. } => return None,
+    })
 }

@@ -29,7 +29,8 @@ pub struct EventWindow {
     events: VecDeque<SavedEvent>,
     last_id: Option<i64>,
     full: bool,
-    unreadable: usize,
+    /// How many rows of each read, and when the newest of them was saved.
+    unreadable: Vec<(u64, usize)>,
     grouped_ms: Option<u64>,
     attackers: Arc<Vec<Attacker>>,
 }
@@ -47,7 +48,7 @@ impl EventWindow {
             events: VecDeque::new(),
             last_id: None,
             full: false,
-            unreadable: 0,
+            unreadable: Vec::new(),
             grouped_ms: None,
             attackers: Arc::default(),
         }
@@ -57,17 +58,18 @@ impl EventWindow {
         let since = now_ms.saturating_sub(WINDOW_MS);
         let read = store.load_events_async(self.last_id, since, self.limit).await?;
         let changed = !read.events.is_empty();
-        self.add(read, since);
+        self.add(read, since, now_ms);
         let due = self.grouped_ms.is_none_or(|at| now_ms.abs_diff(at) >= REGROUP_MS);
         if changed || due {
             self.grouped_ms = Some(now_ms);
             self.attackers = Arc::new(group(self.events.make_contiguous()));
         }
         let starts_ms = self.full.then(|| self.events.front().map(|event| event.record.timestamp_ms)).flatten();
-        Ok(WindowRead { attackers: Arc::clone(&self.attackers), starts_ms, unreadable: self.unreadable })
+        let unreadable = self.unreadable.iter().map(|(_, rows)| rows).sum();
+        Ok(WindowRead { attackers: Arc::clone(&self.attackers), starts_ms, unreadable })
     }
 
-    fn add(&mut self, read: SavedEvents, since: u64) {
+    fn add(&mut self, read: SavedEvents, since: u64, now_ms: u64) {
         // Rows older than the window are gone for good, so it is complete again once they are.
         let before = self.events.len();
         self.events.retain(|event| event.record.timestamp_ms >= since);
@@ -75,7 +77,10 @@ impl EventWindow {
             self.full = false;
         }
         self.last_id = self.last_id.max(read.last_id);
-        self.unreadable = self.unreadable.saturating_add(read.unreadable);
+        if read.unreadable > 0 {
+            self.unreadable.push((read.unreadable_ms.unwrap_or(now_ms), read.unreadable));
+        }
+        self.unreadable.retain(|(saved_ms, _)| *saved_ms >= since);
         self.full |= read.more;
         self.events.extend(read.events);
         while self.events.len() > self.limit {

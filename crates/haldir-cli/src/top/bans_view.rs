@@ -17,7 +17,10 @@ pub(crate) fn render_bans(frame: &mut Frame<'_>, area: Rect, state: &mut TuiStat
     let width = usize::from(area.width);
     let (total, shown) = (state.bans.len(), state.shown_bans().len());
     let count = if shown < total { format!("{shown} of {total}") } else { total.to_string() };
-    let right = if state.bans_live && state.online {
+    let let_in = state.bans.iter().filter(|ban| ban.allowlisted).count();
+    let right = if let_in > 0 {
+        format!("{count} bans, {let_in} overruled by your allowlist ")
+    } else if state.bans_live && state.online {
         format!("{count} in force ")
     } else if state.bans_live {
         format!("{count}, as of {} UTC ", format_minute(state.last_answer_ms.unwrap_or(0), state.clock_ms()))
@@ -47,8 +50,9 @@ pub(crate) fn render_bans(frame: &mut Frame<'_>, area: Rect, state: &mut TuiStat
         .unwrap_or_default()
         .iter()
         .map(|ban| {
-            let hold = Hold { tarpit: ban.is_tarpit(), until_ms: ban.expires_at_ms };
+            let hold = Hold::of(ban);
             let state = match ban.action.as_str() {
+                _ if hold.let_in => hold.text(now),
                 "revoke_cred" => "revoked".to_owned(),
                 "isolate_pod" => "isolated".to_owned(),
                 _ => hold.text(now),

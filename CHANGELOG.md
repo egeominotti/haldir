@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **The request behind a ban is saved.** Until now the database said that an address had touched a trap, but not with which request. The method and the path are saved with the event now, as the log shows them: without tokens and without the query. The database stays at schema 6, and older versions read it as before, so a rollback needs nothing.
+- **Metric `haldir_shadow_mode`:** `1` while Haldir only watches, `0` when it blocks. It follows a reload, so you see what the daemon does and not what the file says.
+- **`GET /_haldir/admin/bans`: `allowlisted`.** `true` for a ban that blocks nobody at the moment, because the address or network is on the allowlist.
 
 ### Fixed
 

@@ -14,7 +14,7 @@ use super::timefmt::{format_elapsed, format_event_time};
 const MAX_SAVED_BANS: usize = 100_000;
 /// Events among which `--once` looks for attackers seen on several surfaces.
 const MAX_AUDIT_EVENTS: usize = 60;
-const SHADOW_LABEL: &str = " (shadow)";
+pub(crate) const SHADOW_LABEL: &str = " (shadow)";
 pub(crate) const DEFAULT_METRICS_URL: &str = "http://127.0.0.1:9090/metrics";
 
 /// Resolved telemetry target after CLI overrides and optional `haldir.toml` auto-discovery.
@@ -179,6 +179,7 @@ fn format_ban_row(cmd: &EnforcementCommand, now_ms: u64) -> BanRow {
         status,
         created: format_event_time(cmd.created_at_ms, now_ms),
         expires_at_ms,
+        allowlisted: false,
     }
 }
 

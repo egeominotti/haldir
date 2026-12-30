@@ -16,6 +16,9 @@ pub(crate) fn apply_poll(state: &mut TuiState, result: PollResult) -> bool {
     if result.online {
         state.last_answer_ms = Some(result.sampled_at_ms);
         state.metrics = result.metrics;
+        // The daemon knows best: the file may have changed since it was loaded, or be the one of another
+        // daemon. Versions up to 0.3.17 do not say it, and then nobody claims that they block.
+        state.watching_only = state.metrics.shadow_mode.or(state.watching_only.filter(|watching| *watching));
         state.trend.record(state.total_decisions(), result.sampled_at_ms);
     } else {
         state.trend.gap();
@@ -25,6 +28,7 @@ pub(crate) fn apply_poll(state: &mut TuiState, result: PollResult) -> bool {
     match result.saved {
         Some(Ok(saved)) => {
             state.database = Database::Open;
+            state.listed_ms = Some(result.sampled_at_ms);
             (state.counts, state.last_failure) = (Some(saved.counts), saved.last_failure);
             (state.window_starts_ms, state.unreadable) = (saved.window.starts_ms, saved.window.unreadable);
             let attackers = saved.window.attackers;
@@ -51,8 +55,8 @@ pub(crate) fn apply_poll(state: &mut TuiState, result: PollResult) -> bool {
                 None => "These are the last ones read",
             };
             state.bans_note = Some(format!("Haldir did not say which bans are in force ({reason}). {shown}."));
-            if let Some(bans) = saved_bans {
-                state.apply_bans(bans, false);
+            if let Some((bans, index)) = saved_bans {
+                state.apply_indexed_bans(bans, index, false);
             }
         }
     }

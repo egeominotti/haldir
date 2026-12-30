@@ -10,6 +10,8 @@ pub struct MetricsSnapshot {
     pub config_reloads: u64,
     pub config_reload_failures: u64,
     pub config_restart_required: Option<u64>,
+    /// Whether the daemon only watches. Versions up to 0.3.17 do not say it.
+    pub shadow_mode: Option<bool>,
     pub rehydrated_enforcements: u64,
     pub check_allow: u64,
     pub check_tarpit: u64,
@@ -104,6 +106,8 @@ pub struct BanRow {
     pub created: String,
     /// 0 for a ban without an end.
     pub expires_at_ms: u64,
+    /// The allowlist overrules it, so it blocks nobody now. Daemons up to 0.3.17 do not say it.
+    pub allowlisted: bool,
 }
 
 impl BanRow {

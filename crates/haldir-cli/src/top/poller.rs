@@ -21,7 +21,7 @@ pub(crate) struct Saved {
     pub(crate) counts: StoreCounts,
     pub(crate) last_failure: Option<String>,
     /// Read only if the daemon did not say which bans it enforces.
-    pub(crate) bans: Option<Vec<BanRow>>,
+    pub(crate) bans: Option<(Vec<BanRow>, BanIndex)>,
 }
 
 /// Everything one refresh read, applied to the screen in a single step.
@@ -37,12 +37,12 @@ pub(crate) struct PollResult {
 pub(crate) enum Finished {
     Poll(Box<PollResult>),
     Action(Result<String, String>),
-    Story(Subject, Result<Story, String>),
+    Story(Subject, Box<Result<Story, String>>),
     EndedBans(u64),
 }
 
 enum Answer {
-    Story(Subject, Result<Story, String>),
+    Story(Subject, Box<Result<Story, String>>),
     EndedBans(Option<u64>),
 }
 
@@ -107,7 +107,7 @@ impl Worker {
         let store = self.store.clone();
         self.reads.spawn(async move {
             let told = read_story(store.as_ref(), &subject).await;
-            Answer::Story(subject, told)
+            Answer::Story(subject, Box::new(told))
         });
     }
 
@@ -186,11 +186,14 @@ pub(crate) async fn poll_once(
         Some(store) => Some(read_saved(store, &mut *window.lock().await, sampled_at_ms, live_bans.is_err()).await),
         None => None,
     };
-    let live_bans = live_bans.map(|bans| {
-        let index = BanIndex::new(&bans);
-        (bans, index)
-    });
+    let live_bans = live_bans.map(with_index);
     PollResult { online, metrics, error_note, sampled_at_ms, live_bans, saved }
+}
+
+/// There can be 100,000 bans, so the interface loop does not do this.
+fn with_index(bans: Vec<BanRow>) -> (Vec<BanRow>, BanIndex) {
+    let index = BanIndex::new(&bans);
+    (bans, index)
 }
 
 async fn read_saved(
@@ -204,7 +207,7 @@ async fn read_saved(
         0 => None,
         _ => store.list_dead_letter_outbox_async(1).await?.pop().and_then(|row| row.last_error),
     };
-    let bans = if with_bans { Some(read_saved_bans(store).await?) } else { None };
+    let bans = if with_bans { Some(with_index(read_saved_bans(store).await?)) } else { None };
     let window = window.read(store, now_ms).await?;
     Ok(Saved { window, counts, last_failure, bans })
 }

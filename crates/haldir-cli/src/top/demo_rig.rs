@@ -83,6 +83,7 @@ impl DemoRig {
         let metrics_renderer = build_metrics_renderer(true);
         if metrics_renderer.is_some() {
             metrics::gauge!("haldir_runtime_up").set(1.0);
+            metrics::gauge!("haldir_shadow_mode").set(0.0);
         }
         let deps = HttpDeps {
             ban_table: Arc::new(BanTable::new(Vec::new())),

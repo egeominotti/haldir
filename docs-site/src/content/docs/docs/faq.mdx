@@ -36,7 +36,7 @@ A check that fails inside Haldir answers allow and is counted in `haldir_inline_
 
 ## Can I try it without blocking anyone?
 
-Yes. Set `shadow_mode = true`: Haldir records what it would have done as `audit_only` events and keeps serving traffic normally. `inline` and `forward_auth` modes default to shadow mode when the key is not set. Watch the result with `haldir top`, which says `WATCHING ONLY` as long as nobody is stopped, then set `shadow_mode = false` and reload with `SIGHUP`.
+Yes. Set `shadow_mode = true`: Haldir records what it would have done as `audit_only` events and keeps serving traffic normally. `inline` and `forward_auth` modes default to shadow mode when the key is not set. Watch the result with `haldir top`, which says `WATCHING ONLY` as long as nobody new is stopped (bans from before go on until they end), then set `shadow_mode = false` and reload with `SIGHUP`.
 
 Shadow mode bans nobody new. Bans that are already in force go on until they end, also in the firewall, and `haldir doctor` and the log say how many there are.
 

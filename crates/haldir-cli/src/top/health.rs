@@ -49,6 +49,9 @@ pub struct Vitals {
     pub source: String,
     /// `None` if no configuration was found, so nobody knows.
     pub watching_only: Option<bool>,
+    /// Bans of addresses and networks in force. They go on when `watching_only` begins.
+    pub bans: usize,
+    pub revoked_keys: usize,
     pub database: Database,
     /// Messages for the firewall or a service that were given up, and why the last one failed.
     pub undelivered: u64,
@@ -117,7 +120,7 @@ pub fn assess(v: &Vitals) -> Vec<Notice> {
         out.push(notice(
             Level::Look,
             "WATCHING ONLY",
-            "Nobody is blocked. Set shadow_mode = false in haldir.toml to block.",
+            format!("{} Set shadow_mode = false in haldir.toml to block.", still_blocked(v)),
         ));
     }
     if out.is_empty() {
@@ -129,6 +132,17 @@ pub fn assess(v: &Vitals) -> Vec<Notice> {
     }
     out.sort_by_key(|notice| notice.level);
     out
+}
+
+fn still_blocked(v: &Vitals) -> String {
+    let parts = [(v.bans, "ban", "bans"), (v.revoked_keys, "revoked key", "revoked keys")];
+    let parts: Vec<String> =
+        parts.into_iter().filter(|(n, ..)| *n > 0).map(|(n, one, more)| count(n as u64, one, more)).collect();
+    if parts.is_empty() {
+        return "Nobody is blocked.".to_owned();
+    }
+    let verb = if v.bans + v.revoked_keys == 1 { "goes" } else { "go" };
+    format!("Nobody new is blocked, but {} {verb} on until the end (press b).", parts.join(" and "))
 }
 
 fn silent(v: &Vitals) -> Notice {
@@ -147,7 +161,7 @@ fn silent(v: &Vitals) -> Notice {
 fn database(state: &Database) -> Option<Notice> {
     let (title, why) = match state {
         Database::Open => return None,
-        Database::Unknown => ("NO DATABASE", "Name it with --config or --sqlite".to_owned()),
+        Database::Unknown => ("NO DATABASE", "Name it with --config or --sqlite-path".to_owned()),
         Database::NotOpened(why) => ("DATABASE NOT OPENED", why.clone()),
         Database::Failed(why) => ("DATABASE NOT READABLE", why.clone()),
     };

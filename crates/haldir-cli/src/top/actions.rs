@@ -4,6 +4,7 @@ use haldir_core::canonical_ip;
 use haldir_storage::SqliteStore;
 
 use super::attackers::Who;
+use super::bans::{Banned, Hold};
 use super::client::now_unix_ms;
 use super::health::count;
 use super::state::TuiState;
@@ -50,31 +51,35 @@ pub(crate) async fn execute_requeue_dead_letters(store: Option<&SqliteStore>) ->
 }
 
 impl TuiState {
-    /// The one ban that `u` lifts: the address's own, otherwise the one of its network. Of several
-    /// addresses, the first that is banned.
-    pub fn liftable(&self, subject: &Subject) -> Result<UnbanTarget, String> {
+    /// The one ban that a story is about and that `u` lifts: the address's own, otherwise the one of
+    /// its network. Of several addresses, the first that is banned.
+    pub(crate) fn held(&self, subject: &Subject) -> Option<(Banned, Hold)> {
         let now = self.clock_ms();
         match subject {
-            Subject::Network(net) => Ok(UnbanTarget::Cidr(*net)),
-            Subject::Other(_) | Subject::Attacker(Who::Pod(_), _) => {
+            Subject::Other(_) => None,
+            Subject::Network(net) => self.ban_index.network(*net, now).map(|hold| (Banned::Network(*net), hold)),
+            Subject::Attacker(who, others) => {
+                let all = || std::iter::once(who).chain(others);
+                let own = |who: &Who| self.ban_index.own(who, now).map(|hold| (Banned::Who(who.clone()), hold));
+                let around = |who: &Who| match who {
+                    Who::Address(ip) => self.ban_index.around(*ip, now),
+                    Who::Pod(_) => None,
+                };
+                all().find_map(own).or_else(|| {
+                    all().find_map(around).map(|(net, hold)| (Banned::Network(net), hold))
+                })
+            }
+        }
+    }
+
+    pub fn liftable(&self, subject: &Subject) -> Result<UnbanTarget, String> {
+        match (self.held(subject), subject) {
+            (Some((Banned::Who(Who::Address(ip)), _)), _) => Ok(UnbanTarget::Ip(ip)),
+            (Some((Banned::Network(net), _)), _) => Ok(UnbanTarget::Cidr(net)),
+            (Some(_), _) | (None, Subject::Other(_) | Subject::Attacker(Who::Pod(_), _)) => {
                 Err("Only the bans of addresses and networks can be lifted here".to_owned())
             }
-            Subject::Attacker(who, others) => {
-                let addresses = || {
-                    std::iter::once(who).chain(others).filter_map(|who| match who {
-                        Who::Address(ip) => Some((who, *ip)),
-                        Who::Pod(_) => None,
-                    })
-                };
-                let own = addresses().find(|(who, _)| self.ban_index.own(who, now).is_some());
-                if let Some((_, ip)) = own {
-                    return Ok(UnbanTarget::Ip(ip));
-                }
-                addresses()
-                    .find_map(|(_, ip)| self.ban_index.around(ip, now))
-                    .map(|(net, _)| UnbanTarget::Cidr(net))
-                    .ok_or_else(|| format!("{who} is not banned"))
-            }
+            (None, _) => Err(format!("{} is not banned", subject.name())),
         }
     }
 }

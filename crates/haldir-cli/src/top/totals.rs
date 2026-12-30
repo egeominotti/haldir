@@ -251,7 +251,7 @@ fn source(state: &TuiState, width: usize) -> Vec<Line<'static>> {
     let on = |value: Option<f64>| value.map(|v| if v > 0.0 { "yes" } else { "no" }.to_owned());
     let mut facts: Vec<(&str, Option<String>)> = vec![
         ("version", m.daemon_version.clone()),
-        ("mode", Some(state.mode_label.clone())),
+        ("mode", Some(state.mode())),
         ("asked at", Some(state.source_label.clone())),
         ("checks at", state.check_addr.clone()),
         ("database", state.sqlite_label.clone()),

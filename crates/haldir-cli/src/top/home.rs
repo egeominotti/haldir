@@ -98,12 +98,12 @@ fn nobody(state: &TuiState, total: usize) -> String {
 
 fn cells_of(state: &TuiState, attacker: &Attacker, now_ms: u64) -> Cells {
     let all = std::iter::once(&attacker.who).chain(&attacker.others);
-    let hold = all.filter_map(|who| state.ban_index.on(who, now_ms)).max_by_key(|hold| match hold.until_ms {
-        0 => u64::MAX,
-        until => until,
-    });
+    // A ban of the network does not say which addresses in it are let in, but the last contact does.
+    let let_in = attacker.let_go == Some(LetGo::Allowlisted);
+    let hold_of = |who| if let_in { state.ban_index.own(who, now_ms) } else { state.ban_index.on(who, now_ms) };
+    let hold = all.filter_map(hold_of).max_by_key(|hold| (!hold.let_in, hold.end_ms()));
     let (text, short, warn) = match (hold, attacker.let_go) {
-        (Some(hold), _) => (hold.text(now_ms), if hold.tarpit { "in fake pages" } else { "banned" }, false),
+        (Some(hold), _) => (hold.text(now_ms), hold.word(), false),
         (None, Some(LetGo::WatchingOnly)) => ("only watched".to_owned(), "only watched", true),
         (None, Some(LetGo::Allowlisted)) => ("on the allowlist".to_owned(), "allowlist", false),
         (None, None) => ("not banned".to_owned(), "not banned", false),

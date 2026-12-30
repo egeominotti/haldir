@@ -271,5 +271,16 @@
       "./scripts/e2e-proxmox.sh --local-source"
     ],
     "passes": true
+  },
+  {
+    "id": "top-one-row-per-attacker-026",
+    "category": "operator-interface",
+    "description": "`haldir top` answers in words whether all is well, who touched a trap and why each one was stopped: one row for each attacker of 24 hours, the story with the evidence and the saved request, a ban that only `y` lifts, a silent daemon or an unreadable database said on the first line, and the same `--once` output for scripts.",
+    "verification": [
+      "./scripts/verify-all.sh",
+      "cargo test -p haldir-cli --lib --test top_words --test top_attackers_real --test top_screens_real --test top_truth_real --test top_tui_regressions --test top_live_real --test top_and_profiles --locked",
+      "cargo test -p haldir-http --test request_saved_real --locked"
+    ],
+    "passes": false
   }
 ]

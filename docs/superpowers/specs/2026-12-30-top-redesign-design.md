@@ -44,7 +44,7 @@ The design follows studies of security operators and of alarm displays (Endsley 
 | Bans not delivered to the firewall or a service | red, `x` tries again |
 | Database not readable | yellow: reasons and history are missing, and how to get them |
 | Restart needed, trips not saved, requests let through unchecked | yellow, with what to do |
-| `shadow_mode` | `WATCHING ONLY`, nobody is blocked |
+| `shadow_mode` (as the daemon says, not the file) | `WATCHING ONLY`, nobody new is blocked, and how many bans go on |
 
 ## Code
 

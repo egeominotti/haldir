@@ -22,6 +22,8 @@ struct AdminBanEntry {
     target: String,
     verdict: String,
     expires_at_ms: u64,
+    #[serde(default)]
+    allowlisted: bool,
 }
 
 /// Reads the bans the daemon is enforcing right now (`GET /_haldir/admin/bans`).
@@ -61,5 +63,6 @@ fn ban_row(index: usize, entry: AdminBanEntry, now_ms: u64) -> BanRow {
         status,
         created: "LIVE RAM".to_owned(),
         expires_at_ms: entry.expires_at_ms,
+        allowlisted: entry.allowlisted,
     }
 }

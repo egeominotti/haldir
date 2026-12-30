@@ -6,6 +6,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use super::attackers::Attacker;
+use super::client::now_unix_ms;
 use super::health::count;
 use super::timefmt::format_span;
 use super::window::WINDOW_MS;
@@ -26,12 +27,16 @@ pub fn last_visit(dir: &Path, daemon: &str) -> Option<u64> {
     read(&dir.join(FILE)).get(daemon).copied()
 }
 
-/// Saves the time of this visit. The file is replaced as a whole and readable only by its owner; a
+/// Saves the time of this visit, unless a later one is known. The file is replaced as a whole and readable only by its owner; a
 /// link in its place is replaced, never followed.
 pub fn save_visit(dir: &Path, daemon: &str, at_ms: u64) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     let path = dir.join(FILE);
     let mut visits = read(&path);
+    let later = visits.get(daemon).is_some_and(|saved| (at_ms..=now_unix_ms()).contains(saved));
+    if later {
+        return Ok(());
+    }
     visits.insert(daemon.to_owned(), at_ms);
     while visits.len() > MAX_DAEMONS {
         let Some(oldest) = visits.iter().min_by_key(|(_, at)| **at).map(|(name, _)| name.clone()) else { break };

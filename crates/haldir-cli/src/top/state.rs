@@ -6,6 +6,7 @@ use super::attackers::{Attacker, Who};
 use super::bans::{BanIndex, Banned};
 pub use super::model::{BanRow, DashboardState, MazeProgress, MetricsSnapshot, StoreSnapshot, StoreView};
 use super::cursor::Cursor;
+use super::discovery::SHADOW_LABEL;
 use super::health::{Database, Vitals};
 use super::mouse::UiHitboxes;
 use super::story::{Story, Subject};
@@ -59,9 +60,11 @@ pub struct TuiState {
     pub check_addr: Option<String>,
     pub sqlite_label: Option<String>,
     pub config_source: Option<String>,
-    /// `None` if there is no configuration to read it from.
+    /// `None` if neither the daemon nor a configuration says it.
     pub watching_only: Option<bool>,
     pub last_updated_ms: u64,
+    /// When the list of attackers was read last.
+    pub listed_ms: Option<u64>,
     /// Interface clock; keeps running while polling is paused.
     pub now_ms: u64,
     pub error_note: Option<String>,
@@ -116,6 +119,7 @@ impl TuiState {
             config_source: None,
             watching_only: None,
             last_updated_ms: opened_ms,
+            listed_ms: None,
             now_ms: opened_ms,
             error_note: None,
             startup_notes: Vec::new(),
@@ -159,8 +163,16 @@ impl TuiState {
     }
 
     /// What the first lines are decided from.
+    /// The mode as the daemon says it, which the file on disk may contradict until it is reloaded.
+    pub(crate) fn mode(&self) -> String {
+        let base = self.mode_label.strip_suffix(SHADOW_LABEL).unwrap_or(&self.mode_label);
+        format!("{base}{}", if self.watching_only == Some(true) { SHADOW_LABEL } else { "" })
+    }
+
     pub fn vitals(&self) -> Vitals {
         let counts = self.counts.unwrap_or_default();
+        let watching = self.watching_only == Some(true);
+        let (bans, revoked_keys) = if watching { self.ban_index.in_force(self.clock_ms()) } else { (0, 0) };
         Vitals {
             connecting: self.connecting,
             online: self.online,
@@ -168,6 +180,8 @@ impl TuiState {
             last_answer_ms: self.last_answer_ms,
             source: self.source_label.clone(),
             watching_only: self.watching_only,
+            bans,
+            revoked_keys,
             database: self.database.clone(),
             undelivered: counts.outbox_dead_letter,
             last_failure: self.last_failure.clone(),

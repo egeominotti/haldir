@@ -12,6 +12,7 @@ use haldir_storage::StorageError;
 use super::apply::apply_poll;
 use super::discover_config;
 use super::health::Database;
+use super::metrics_parse::parse_prometheus_metrics;
 use super::poller::{Finished, PollResult, Saved, Worker};
 use super::state::{BanRow, MetricsSnapshot, TuiState};
 
@@ -81,6 +82,36 @@ fn the_ban_note_never_names_a_list_that_is_not_on_screen() {
     state.apply_bans(vec![BanRow { target: "198.51.100.7".to_owned(), ..BanRow::default() }], true);
     apply_poll(&mut state, failed(Some(Err(StorageError::StoreClosed))));
     assert!(state.bans_note.unwrap_or_default().contains("the last ones read"));
+}
+
+/// The file said something else, or belongs to another daemon.
+#[test]
+fn only_the_daemon_can_say_that_it_blocks() {
+    let mut state = TuiState::new_live(String::new(), String::new(), 0);
+    let said = |shadow_mode: &str| PollResult {
+        metrics: parse_prometheus_metrics(shadow_mode),
+        ..failed(None)
+    };
+    for (file, daemon, shown) in [
+        (Some(false), "haldir_shadow_mode 1\n", Some(true)),
+        (Some(true), "haldir_shadow_mode 0\n", Some(false)),
+        (Some(false), "haldir_runtime_up 1\n", None),
+        (Some(true), "haldir_runtime_up 1\n", Some(true)),
+    ] {
+        state.watching_only = file;
+        apply_poll(&mut state, said(daemon));
+        assert_eq!(state.watching_only, shown, "file {file:?}, daemon {daemon:?}");
+    }
+}
+
+/// What came while the list could not be read was not seen, and is new at the next visit.
+#[test]
+fn a_visit_ends_with_the_last_list_and_not_with_the_last_poll() {
+    let mut state = TuiState::new_live(String::new(), String::new(), 0);
+    let saved = Saved { window: Default::default(), counts: Default::default(), last_failure: None, bans: None };
+    apply_poll(&mut state, PollResult { sampled_at_ms: 5, ..failed(Some(Ok(saved))) });
+    apply_poll(&mut state, PollResult { sampled_at_ms: 9, ..failed(Some(Err(StorageError::StoreClosed))) });
+    assert_eq!((state.last_updated_ms, state.listed_ms), (9, Some(5)));
 }
 
 #[test]

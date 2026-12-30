@@ -49,6 +49,8 @@ pub struct Trip {
     pub action: EnforcementAction,
     pub decision: String,
     pub shadow: bool,
+    /// What the daemon ordered besides, or for an action without a time of its own.
+    pub orders: Vec<(EnforcementAction, u64)>,
 }
 
 /// An address that only looked at a trap.
@@ -63,10 +65,21 @@ pub fn trip(at: u64, actor: &str, reason: &str) -> Trip {
         action: EnforcementAction::AuditOnly { reason: reason.to_owned() },
         decision: "tarpit".to_owned(),
         shadow: false,
+        orders: Vec::new(),
     }
 }
 
 impl Trip {
+    pub fn by(mut self, actor: ActorKey) -> Self {
+        self.actor = actor;
+        self
+    }
+
+    pub fn ordering(mut self, action: EnforcementAction, ttl_secs: u64) -> Self {
+        self.orders.push((action, ttl_secs));
+        self
+    }
+
     pub fn on(mut self, path: &str) -> Self {
         self.path = Some(path.to_owned());
         self
@@ -112,7 +125,9 @@ impl Trip {
             | EnforcementAction::TarpitCidr { ttl_secs, .. } => Some(*ttl_secs),
             _ => None,
         };
-        let cmds = ttl_secs.map(|ttl| EnforcementCommand::new(self.action.clone(), None, self.at, self.at, ttl));
+        let own = ttl_secs.map(|ttl| (self.action.clone(), ttl));
+        let cmds = own.into_iter().chain(self.orders.clone());
+        let cmds = cmds.map(|(action, ttl)| EnforcementCommand::new(action, None, self.at, self.at, ttl));
         // The scanner of planted tokens names the place; every other surface names itself.
         let source = if self.reason.ends_with("canary_tripped") { "path" } else { self.reason.as_str() };
         let to_save = TripToSave {
@@ -126,7 +141,7 @@ impl Trip {
                 action: self.action.clone(),
                 shadow_mode: self.shadow,
             },
-            cmds: cmds.into_iter().collect(),
+            cmds: cmds.collect(),
             audit: self.audit(),
             offense: None,
             request: self.path.clone().map(|path| SavedRequest { method: Some("GET".to_owned()), path }),
@@ -215,6 +230,7 @@ pub fn ban(action: &str, target: &str) -> BanRow {
         status: "active (29m50s)".to_owned(),
         created: "LIVE RAM".to_owned(),
         expires_at_ms: now_ms() + 1_790_000,
+        allowlisted: false,
     }
 }
 

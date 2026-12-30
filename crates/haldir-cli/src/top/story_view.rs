@@ -5,11 +5,12 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use super::attackers::{LetGo, Who};
-use super::bans::Hold;
+use super::bans::{Banned, Hold};
 use super::look::{FG, SUBTLE, WARN, bold, labelled, wrap};
 use super::sanitize::clean_text;
 use super::state::TuiState;
 use super::story::{Step, Story, Subject, Why};
+use super::teller::UNEXPLAINED;
 use super::timefmt::{format_event_time, format_minute, format_span};
 use super::wording::Proof;
 
@@ -20,8 +21,11 @@ pub(crate) fn story_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> 
     let Some(open) = &state.story else { return Vec::new() };
     let now = state.clock_ms();
     let told = open.told.as_ref();
-    let why = told.and_then(|told| told.as_ref().ok()).and_then(|story| story.why.as_ref());
-    let mut lines = title(state, &open.subject, why, now, width);
+    let held = state.held(&open.subject);
+    let story = told.and_then(|told| told.as_ref().ok());
+    let cause = held.as_ref().zip(story).and_then(|((on, hold), story)| story.cause(on, *hold, now));
+    let since = held.as_ref().zip(cause).and_then(|((on, _), (_, since))| Some((on, since?)));
+    let mut lines = title(state, &open.subject, since, now, width);
     if let Subject::Attacker(_, others) = &open.subject
         && !others.is_empty()
     {
@@ -34,7 +38,13 @@ pub(crate) fn story_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> 
     match told {
         None => lines.extend(labelled("WHY", "reading...", width, Style::default().fg(SUBTLE))),
         Some(Err(why)) => lines.extend(labelled("WHY", why, width, Style::default().fg(WARN))),
-        Some(Ok(story)) => lines.extend(told_lines(story, now, width)),
+        Some(Ok(story)) => {
+            let why = cause.and_then(|(ban, _)| ban.why.as_ref());
+            if held.is_some() && why.is_none() {
+                lines.extend(labelled("WHY", UNEXPLAINED, width, Style::default().fg(WARN)));
+            }
+            lines.extend(told_lines(story, why, now, width));
+        }
     }
     lines
 }
@@ -46,10 +56,22 @@ fn state_of(state: &TuiState, who: &Who, now_ms: u64) -> String {
     }
 }
 
-/// Who it is about and until when they are banned.
-fn title(state: &TuiState, subject: &Subject, why: Option<&Why>, now: u64, width: usize) -> Vec<Line<'static>> {
+/// Who it is about and until when they are banned. `since` is the start of the ban of somebody, who
+/// may be another one of several addresses.
+fn title(
+    state: &TuiState,
+    subject: &Subject,
+    since: Option<(&Banned, u64)>,
+    now: u64,
+    width: usize,
+) -> Vec<Line<'static>> {
     let index = &state.ban_index;
-    let since = why.filter(|why| why.banned).map(|why| why.at_ms);
+    let since = |on: &Banned| since.filter(|(banned, _)| *banned == on).map(|(_, at)| at);
+    let own_since = match subject {
+        Subject::Attacker(who, _) => since(&Banned::Who(who.clone())),
+        Subject::Network(net) => since(&Banned::Network(*net)),
+        Subject::Other(_) => None,
+    };
     let (own, network) = match subject {
         Subject::Attacker(who @ Who::Address(ip), _) => (index.own(who, now), index.around(*ip, now)),
         Subject::Attacker(who, _) => (index.own(who, now), None),
@@ -61,12 +83,12 @@ fn title(state: &TuiState, subject: &Subject, why: Option<&Why>, now: u64, width
     };
     let mut parts = vec![format!(" {}", clean_text(&subject.name()))];
     match (own, network) {
-        (Some(hold), _) => parts.push(until(hold, since, now)),
+        (Some(hold), _) => parts.push(until(hold, own_since, now)),
         (None, None) => parts.push("not banned".to_owned()),
         (None, Some(_)) => {}
     }
     if let Some((net, hold)) = network {
-        parts.push(format!("its network {net} is {}", until(hold, None, now)));
+        parts.push(format!("its network {net} is {}", until(hold, since(&Banned::Network(net)), now)));
     }
     wrapped(&parts.join(" · "), width)
 }
@@ -78,7 +100,12 @@ fn wrapped(text: &str, width: usize) -> Vec<Line<'static>> {
 
 /// `banned from 13:32 to 14:32 UTC (52 min left)`.
 fn until(hold: Hold, since_ms: Option<u64>, now_ms: u64) -> String {
-    let state = if hold.tarpit { "held in fake pages" } else { "banned" };
+    let state = match (hold.let_in, hold.tarpit) {
+        (true, false) => "let in by your allowlist; without it banned",
+        (true, true) => "let in by your allowlist; without it held in fake pages",
+        (false, true) => "held in fake pages",
+        (false, false) => "banned",
+    };
     let from = since_ms.map(|at| format!(" from {}", format_minute(at, now_ms))).unwrap_or_default();
     match hold.until_ms {
         0 => format!("{state}{from} until somebody lifts the ban"),
@@ -90,11 +117,12 @@ fn until(hold: Hold, since_ms: Option<u64>, now_ms: u64) -> String {
     }
 }
 
-fn told_lines(story: &Story, now_ms: u64, width: usize) -> Vec<Line<'static>> {
+/// `why` is the reason for the ban, if somebody is banned.
+fn told_lines(story: &Story, why: Option<&Why>, now_ms: u64, width: usize) -> Vec<Line<'static>> {
     let plain = Style::default();
     let mut lines = Vec::new();
-    if let Some(why) = &story.why {
-        let label = if why.banned { "WHY" } else { "LAST" };
+    let label = if why.is_some() { "WHY" } else { "LAST" };
+    if let Some(why) = why.or(story.last.as_ref()) {
         lines.extend(labelled(label, &why.sentence, width, bold(FG)));
         match why.let_go {
             Some(LetGo::WatchingOnly) => {

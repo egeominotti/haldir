@@ -14,7 +14,7 @@ use super::timefmt::format_full_time;
 #[derive(Serialize)]
 struct SnapshotExport<'a> {
     exported_at_ms: u64,
-    mode: &'a str,
+    mode: String,
     online: bool,
     is_demo: bool,
     source: &'a str,
@@ -36,7 +36,7 @@ pub fn export_snapshot_json(state: &TuiState, dir: &Path) -> Result<PathBuf, Cli
     let path = dir.join(format!("haldir-snapshot-{ts}.json"));
     let payload = SnapshotExport {
         exported_at_ms: ts,
-        mode: state.mode_label.as_str(),
+        mode: state.mode(),
         online: state.online,
         is_demo: state.is_demo,
         source: state.source_label.as_str(),

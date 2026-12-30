@@ -139,9 +139,9 @@ pub(crate) async fn run_live_tui(
     for outcome in worker.close().await {
         let _ = write_frame(&format!("{outcome}\n"));
     }
-    // Only what was on screen counts as seen: not a visit without the list, and not what came later.
-    if let (Some(dir), Some(_)) = (&visits_dir, &state.attackers)
-        && let Err(err) = visits::save_visit(dir, &state.source_label, state.last_updated_ms)
+    // Only what was on screen counts as seen: not what came while the list could not be read.
+    if let (Some(dir), Some(listed_ms)) = (&visits_dir, state.listed_ms)
+        && let Err(err) = visits::save_visit(dir, &state.source_label, listed_ms)
     {
         let _ = write_frame(&format!("The time of this visit was not saved in {}: {err}\n", dir.display()));
     }
@@ -188,7 +188,7 @@ async fn live_loop(
                 dirty = true;
             }
             Some(Finished::Story(subject, told)) => {
-                state.apply_story(&subject, told);
+                state.apply_story(&subject, *told);
                 dirty = true;
             }
             Some(Finished::EndedBans(ended)) => {

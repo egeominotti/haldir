@@ -26,6 +26,7 @@ pub fn parse_prometheus_metrics(text: &str) -> MetricsSnapshot {
             "haldir_config_reloads_total" => add(&mut s.config_reloads),
             "haldir_config_reload_failed_total" => add(&mut s.config_reload_failures),
             "haldir_config_restart_required" => s.config_restart_required = Some(n),
+            "haldir_shadow_mode" => s.shadow_mode = Some(n > 0),
             "haldir_rehydrated_enforcements_total" => add(&mut s.rehydrated_enforcements),
             "haldir_check_decisions_total" => match extract_label(labels, "decision") {
                 Some("allow") => add(&mut s.check_allow),

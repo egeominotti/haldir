@@ -13,6 +13,13 @@ Design: `docs/superpowers/specs/2026-12-30-top-redesign-design.md`. Four tabs of
 - **`--once` is what scripts read** and stays byte for byte the same; compare it with the version before when `top/` changes.
 - **The request behind a trip** goes into `audit_events.record_json` (`request`), so the schema stays 6. Peers do not get it.
 - **Planted mistakes in the code** (eleven, one at a time) showed one case without a test: a window that is full from the first read on.
+- **A review by somebody else found 12 more**, after 161 tests and the planted mistakes were green, and two reviews of the corrections another 9 and 6. Nearly all were sentences that are false in some case: "nobody is blocked" while old bans went on, a lifted ban shown as the reason, the ban of one address told as that of another, five readers of the same decoy shown as one attacker. A test asks whether a sentence appears; ask also when it would be a lie. `top_truth_real.rs` has these cases.
+- **Why somebody is banned is read from the outbox, not guessed from events.** Its rows say whom Haldir banned, until when and because of which trip. An unban deletes them, a peer's ban has no trip, and an escalation to a whole network or a ban by the kernel is there too, although the event names somebody else. Four corrections became one with this.
+- **Saved ends are earlier than real ones.** The ban table lets a ban last from the latest request on, and the outbox gets the new end only if it is a minute later or more; for an isolated pod never. Compare the two with that in mind.
+- **The event of `/_haldir/ingest/canary-trip` says `revoke_credential`**, although the address is banned too: a SIEM reads that field (`siem_logging.rs`). The outbox has the ban.
+- **After planting mistakes on the VM, `touch` the sources.** `tar` restores the old time of a file, and cargo goes on with the build that has the mistake.
+- **What the daemon does is asked from the daemon** (`haldir_shadow_mode`), never concluded from the file on disk.
+- **To read a decoy is not to use its key.** Everybody who opens the same fake page gets the same key. `haldir report` still joins such readers into one campaign (`correlate_audit_records`), and so does the `SANDBOX/KC` line of `--once`.
 - **Open:** whether people understand the first screen in ten seconds has not been tried with anybody who did not build it.
 
 ## What the Documentation Claimed, and `robots.txt` (Unreleased)

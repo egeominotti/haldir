@@ -115,7 +115,7 @@ Served on standalone `:8080` and as an inline upstream `404` fallback when `http
 - **7 correlated layers:** `http_canary`, `zero_rule_waf`, `internal_api_decoy`, `ssh_honeypot`, `decoy_service`, `kernel_tetragon`, `edge_sentinel`.
 - **5 kill-chain stages:** `recon`, `exploitation`, `credential_harvest`, `lateral_movement`, `kernel_post_exploit`.
 - **Cross-IP stolen canary detection:** If IP `A` harvests an `AKIA` key from `/internal/config`, a SourceMap decoy, or `/etc/haldir-canary/.env.production.bak`, and IP `B` replays that key later, the DSU merges both actors into a single **`CRITICAL` `CoordinatedCampaign`** with a deterministic `BLAKE3` `campaign_id`.
-- **Live & offline visibility:** Surfaced automatically in `haldir report` (`## Coordinated Kill-Chain Campaigns` in Markdown, `coordinated_campaigns` in JSON) and in `haldir top` (addresses that used the same planted key are one row, and `haldir top --once` has them in its `SANDBOX/KC` line).
+- **Live & offline visibility:** Surfaced automatically in `haldir report` (`## Coordinated Kill-Chain Campaigns` in Markdown, `coordinated_campaigns` in JSON) and in `haldir top` (addresses that used the same planted key are one row, those that only read it are not, and `haldir top --once` has them in its `SANDBOX/KC` line).
 
 <span id="cognitive-goal-sink" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
