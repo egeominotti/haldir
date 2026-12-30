@@ -1,7 +1,9 @@
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use haldir_core::{ProxyV2Parse, parse_proxy_v2_header};
@@ -10,6 +12,13 @@ use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 
 const MAX_PROXY_V2_BUF: usize = 512;
+
+/// What the server says to a client that has not logged in. The first key exchange and six refused
+/// passwords or keys take 4 KiB of it, and each further exchange 2 to 3 KiB if the RSA key signs it.
+/// That costs the server 3 ms and the client next to nothing, so he gets four to seven of them.
+/// OpenSSH sets no limit, but no client that means to log in asks for new keys again and again.
+/// `russh` tells nobody that it signs. Here it shows, as the client can make no answer shorter.
+const MAX_OUTPUT_BEFORE_LOGIN: usize = 16 * 1024;
 
 pub(crate) async fn read_proxy_v2_preamble(
     stream: &mut TcpStream,
@@ -52,13 +61,21 @@ pub(crate) struct PrefixedIo {
     inner: Option<TcpStream>,
     wrote: bool,
     back: Option<oneshot::Sender<TcpStream>>,
+    /// Bytes the client still gets before he has logged in, and whether he has.
+    before_login: Option<(usize, Arc<AtomicBool>)>,
 }
 
 impl PrefixedIo {
     /// The second value gets the connection back when the session has ended, if anything was sent on it.
     pub(crate) fn new(prefix: Vec<u8>, inner: TcpStream) -> (Self, oneshot::Receiver<TcpStream>) {
         let (back, ended) = oneshot::channel();
-        (Self { prefix, pos: 0, inner: Some(inner), wrote: false, back: Some(back) }, ended)
+        (Self { prefix, pos: 0, inner: Some(inner), wrote: false, back: Some(back), before_login: None }, ended)
+    }
+
+    /// Hangs up on a client who makes the server say more than [`MAX_OUTPUT_BEFORE_LOGIN`] before
+    /// `authenticated` is set.
+    pub(crate) fn limit_before_login(&mut self, authenticated: Arc<AtomicBool>) {
+        self.before_login = Some((MAX_OUTPUT_BEFORE_LOGIN, authenticated));
     }
 
     /// The connection is there until `drop`.
@@ -99,7 +116,18 @@ impl AsyncWrite for PrefixedIo {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         self.wrote = true;
-        self.inner()?.poll_write(cx, buf)
+        if self.before_login.as_ref().is_some_and(|(_, authenticated)| authenticated.load(Ordering::Relaxed)) {
+            self.before_login = None;
+        }
+        if self.before_login.as_ref().is_some_and(|(left, _)| buf.len() > *left) {
+            metrics::counter!("haldir_ssh_pre_auth_output_exceeded_total").increment(1);
+            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+        }
+        let written = ready!(self.inner()?.poll_write(cx, buf))?;
+        if let Some((left, _)) = self.before_login.as_mut() {
+            *left = left.saturating_sub(written);
+        }
+        Poll::Ready(Ok(written))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

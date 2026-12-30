@@ -25,9 +25,11 @@ pub(super) const PROGRAMS: &[(&str, usize, u64)] = &[
     ("cat", 39_384, COREUTILS),
     ("cp", 141_848, COREUTILS),
     ("date", 109_064, COREUTILS),
+    ("df", 89_168, COREUTILS),
     ("echo", 35_208, COREUTILS),
     ("env", 48_072, COREUTILS),
     ("find", 204_264, 1_712_591_848),
+    ("free", 27_008, PROCPS),
     ("grep", 186_824, 1_712_591_919),
     ("head", 43_528, COREUTILS),
     ("hostname", 22_760, 1_712_591_941),
@@ -64,7 +66,7 @@ pub(super) fn program_date(built: u64, updated: Moment) -> Moment {
 /// Adds the directories, programs, devices and `/proc` files of a running system. Together with
 /// the rest of the seed they stay around half of the inode limit, because `rm -rf /*` needs one
 /// overlay inode for each.
-pub(super) fn add_system_files(base: &mut BTreeMap<String, BaseEntry>, host: &ShellHost, now: Moment) {
+pub(super) fn add_system_files(base: &mut BTreeMap<String, BaseEntry>, host: &ShellHost) {
     for dir in [
         "/bin", "/boot", "/dev/pts", "/dev/shm", "/lib", "/lib64", "/media", "/mnt", "/opt", "/proc/1", "/proc/self",
         "/run", "/sbin", "/srv", "/sys", "/usr/lib", "/usr/local", "/usr/sbin",
@@ -88,8 +90,6 @@ pub(super) fn add_system_files(base: &mut BTreeMap<String, BaseEntry>, host: &Sh
     for (name, content) in [
         ("cpuinfo", cpuinfo(host)),
         ("version", host.kernel.banner()),
-        ("uptime", uptime(host, now)),
-        ("loadavg", loadavg(host, now)),
         ("1/cgroup", "0::/init.scope\n".to_owned()),
         (
             "meminfo",
@@ -117,7 +117,6 @@ cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate,memory
                 memory / 5,
             ),
         ),
-        ("self/status", own_status(host, now)),
     ] {
         add(format!("/proc/{name}"), content);
     }
@@ -149,19 +148,21 @@ pub(super) fn uptime(host: &ShellHost, now: Moment) -> String {
     format!("{up}.{part:02} {idle}.{:02}\n", (part * 7 + 31) % 100)
 }
 
-pub(super) fn loadavg(host: &ShellHost, now: Moment) -> String {
+/// `pid` is the last number that was given out.
+pub(super) fn loadavg(host: &ShellHost, now: Moment, pid: u64) -> String {
     let [one, five, fifteen] = host.load(now).map(|load| format!("{}.{:02}", load / 100, load % 100));
     let tasks = host.company.number("tasks", 160, 290);
-    format!("{one} {five} {fifteen} 1/{tasks} {}\n", host.pid_at(now) + 9)
+    format!("{one} {five} {fifteen} 1/{tasks} {pid}\n")
 }
 
-fn own_status(host: &ShellHost, now: Moment) -> String {
+pub(super) fn own_status(host: &ShellHost, pid: u64, parent: u64) -> String {
     let id = host.uid_of(&host.user).unwrap_or(0);
-    let (pid, shell) = (host.pid_at(now) + 9, host.shell_pid());
-    let groups = if id == 0 { "0".to_owned() } else { format!("27 {id}") };
+    let mut groups: Vec<usize> = host.groups_of(&host.user).into_iter().map(|(id, _)| id).collect();
+    groups.sort_unstable();
+    let groups: String = groups.iter().map(|id| format!("{id} ")).collect();
     let umask = if id == 0 { "0022" } else { "0002" };
     format!(
-        "Name:\tcat\nUmask:\t{umask}\nState:\tR (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{shell}\nTracerPid:\t0\n\
+        "Name:\tcat\nUmask:\t{umask}\nState:\tR (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{parent}\nTracerPid:\t0\n\
 Uid:\t{id}\t{id}\t{id}\t{id}\nGid:\t{id}\t{id}\t{id}\t{id}\nGroups:\t{groups}\nThreads:\t1\nSeccomp:\t0\n"
     )
 }

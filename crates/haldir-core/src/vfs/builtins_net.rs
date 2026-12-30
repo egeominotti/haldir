@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv6Addr};
 
 use super::host::ShellHost;
+use super::logins::Session;
 use super::parser::ok_output;
 use super::{ShellOutput, VirtualFs};
 
@@ -38,7 +39,7 @@ impl ShellHost {
         Ipv6Addr::new(0xfe80, 0, 0, 0, b, c << 8 | 0xff, 0xfe00 | d, e << 8 | f)
     }
 
-    fn sockets(&self) -> Vec<Socket> {
+    fn sockets<'a>(&self, sessions: impl Iterator<Item = &'a Session>) -> Vec<Socket> {
         let c = &self.company;
         let own = c.app.address.to_string();
         let any = |port: &str| ("0.0.0.0".to_owned(), port.to_owned());
@@ -66,13 +67,14 @@ impl ShellHost {
             let local = to(&own, c.number(&format!("local port {port} {}", self.app.started.secs()), 32_768, 60_999));
             all.push(socket("tcp", "ESTAB", 0, local, to(&machine.address, port), app(fd), self.owner()));
         }
-        let [monitor, session, _] = self.session_pids();
-        let from = match self.address {
-            IpAddr::V4(ip) => ip.to_string(),
-            IpAddr::V6(ip) => format!("[{ip}]"),
-        };
-        let held_by = vec![("sshd".to_owned(), session, 4), ("sshd".to_owned(), monitor, 4)];
-        all.push(socket("tcp", "ESTAB", 0, to(&own, 22), (from, self.port.to_string()), held_by, "root"));
+        for session in sessions {
+            let from = match session.from {
+                IpAddr::V4(ip) => ip.to_string(),
+                IpAddr::V6(ip) => format!("[{ip}]"),
+            };
+            let held_by = vec![("sshd".to_owned(), session.pids()[0], 4), ("sshd".to_owned(), session.pid, 4)];
+            all.push(socket("tcp", "ESTAB", 0, to(&own, 22), (from, session.port.to_string()), held_by, "root"));
+        }
         all.push(socket("tcp", "LISTEN", 128, everywhere, nowhere, process("sshd", sshd, 4), "root"));
         all
     }
@@ -116,7 +118,7 @@ impl VirtualFs {
 
     pub(super) fn cmd_ss(&self, args: &[String]) -> ShellOutput {
         let wanted = Wanted::of(args);
-        let sockets: Vec<Socket> = self.host.sockets().into_iter().filter(|socket| wanted.takes(socket)).collect();
+        let sockets: Vec<Socket> = self.host.sockets(self.present()).into_iter().filter(|socket| wanted.takes(socket)).collect();
         let both = wanted.tcp && wanted.udp;
         let heading = ["Netid", "State", "Recv-Q", "Send-Q", "Local Address", "Port", "Peer Address", "Port", "Process"];
         let mut rows = vec![heading.map(str::to_owned)];
@@ -155,7 +157,7 @@ impl VirtualFs {
         };
         let mut out = format!("Active Internet connections ({what})\nProto Recv-Q Send-Q Local Address           Foreign Address         State      ");
         out.push_str(if wanted.processes { " PID/Program name    \n" } else { "\n" });
-        for socket in self.host.sockets().iter().filter(|socket| wanted.takes(socket)) {
+        for socket in self.host.sockets(self.present()).iter().filter(|socket| wanted.takes(socket)) {
             let state = match socket.state {
                 "ESTAB" => "ESTABLISHED",
                 "LISTEN" => "LISTEN",

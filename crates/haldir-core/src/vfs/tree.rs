@@ -3,7 +3,7 @@ use std::ops::Bound;
 
 use super::budget::ScanBudget;
 use super::overlay::{
-    BaseEntry, EffectiveKind, OverlayEntry, OverlayState, effective_kind, read_file_in,
+    BaseEntry, Change, EffectiveKind, OverlayState, effective_kind, read_file_in,
     remove_recursive,
 };
 use super::path::{join_child, path_depth};
@@ -70,7 +70,7 @@ pub(super) fn move_tree(
     dst_root: &str,
 ) -> Result<(), VfsQuotaError> {
     let saved_bytes = overlay.content_bytes;
-    let saved: Vec<(String, Option<OverlayEntry>)> = collect_all_effective(base, overlay, src_root)
+    let saved: Vec<(String, Option<Change>)> = collect_all_effective(base, overlay, src_root)
         .into_iter()
         .flat_map(|(path, _)| [rebased(&path, src_root, dst_root), path])
         .map(|path| {

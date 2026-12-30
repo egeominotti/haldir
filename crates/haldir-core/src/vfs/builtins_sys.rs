@@ -1,4 +1,6 @@
-use super::parser::{err_output, ok_output};
+use super::parser::{err_output, ok_output, tokenize_command};
+use super::pipe::split_pipeline;
+use super::seed_proc::PROGRAMS;
 use super::{ScanBudget, ShellOutput, VirtualFs};
 
 /// `uname` options in output order: letter and long option.
@@ -27,6 +29,13 @@ fn command_of_sudo(args: &[String]) -> Option<(&str, &[String])> {
     }
     let (command, args) = rest.split_first()?;
     (!command.starts_with('-')).then_some((command.as_str(), args))
+}
+
+const NO_QUESTIONS: &[&str] = &["-n", "--non-interactive"];
+
+/// Whether one of `options` stands before the command.
+fn has_option(args: &[String], options: &[&str]) -> bool {
+    args.iter().take_while(|arg| arg.starts_with('-')).any(|arg| options.contains(&arg.as_str()))
 }
 
 fn usage_error(prog: &str, problem: &str) -> ShellOutput {
@@ -101,7 +110,7 @@ impl VirtualFs {
     pub(super) fn cmd_sudo(&self, cwd: &str, args: &[String], budget: &mut ScanBudget) -> ShellOutput {
         let host = &self.host;
         let (user, name) = (&host.user, host.name());
-        if args.iter().any(|a| matches!(a.as_str(), "-l" | "-ll" | "--list")) {
+        if has_option(args, &["-l", "-ll", "--list"]) {
             let may = if host.is_root() {
                 "(ALL : ALL) ALL".to_owned()
             } else {
@@ -113,12 +122,11 @@ impl VirtualFs {
 User {user} may run the following commands on {name}:\n    {may}\n"
             ));
         }
+        if let Some(args) = self.granted(args) {
+            return self.cmd_systemctl(args).unwrap_or_else(|| ok_output(""));
+        }
         if let Some((command, args)) = command_of_sudo(args) {
             let program = command.strip_prefix("/usr/bin/").unwrap_or(command);
-            let is_status = program == "systemctl" && args.first().is_some_and(|arg| arg == "status");
-            if is_status && args.get(1).is_some_and(|unit| *unit == host.app.unit) && args.len() == 2 {
-                return self.cmd_systemctl(args).unwrap_or_else(|| ok_output(""));
-            }
             // Nobody asks root for a password.
             if host.is_root() && program != "sudo" {
                 return self.dispatch_pure_builtin(cwd, program, args, None, budget).unwrap_or_else(|| {
@@ -126,11 +134,53 @@ User {user} may run the following commands on {name}:\n    {may}\n"
                 });
             }
         }
-        if args.iter().take_while(|arg| arg.starts_with('-')).any(|arg| matches!(arg.as_str(), "-n" | "--non-interactive")) {
+        if has_option(args, NO_QUESTIONS) {
             return err_output("sudo: a password is required\n");
+        }
+        // Whoever types in a terminal is asked by the session, see `sudo_asks`. Here nobody answers.
+        if self.has_terminal {
+            return err_output(&format!("[sudo] password for {user}: \nsudo: no password was provided\nsudo: a password is required\n"));
         }
         err_output(
             "sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper\n",
         )
+    }
+
+    /// The arguments of `systemctl` if this is the one command for which `sudo` asks nobody.
+    fn granted<'a>(&self, args: &'a [String]) -> Option<&'a [String]> {
+        let (command, args) = command_of_sudo(args)?;
+        let [action, unit] = args else { return None };
+        let is_status = matches!(command, "systemctl" | "/usr/bin/systemctl") && action == "status";
+        (is_status && *unit == self.host.app.unit).then_some(args)
+    }
+
+    /// Whether `line` is one command with `sudo` that needs a password.
+    pub fn sudo_asks(&self, line: &str) -> bool {
+        !self.host.is_root()
+            && self.sudo_args(line).is_some_and(|args| {
+                !has_option(&args, &["-l", "-ll", "--list"]) && !has_option(&args, NO_QUESTIONS) && self.granted(&args).is_none()
+            })
+    }
+
+    fn sudo_args(&self, line: &str) -> Option<Vec<String>> {
+        if split_pipeline(line).ok()?.len() != 1 {
+            return None;
+        }
+        let parsed = tokenize_command(line, &self.host.home(), &self.host).ok()?;
+        let mut words = parsed.words.into_iter().map(|word| word.text);
+        (parsed.redirect.is_none() && words.next()? == "sudo").then(|| words.collect())
+    }
+
+    /// What `sudo` says to `line` after the right password: only root may do more than `sudo -l` shows.
+    pub fn sudo_refusal(&self, line: &str) -> String {
+        let args = self.sudo_args(line).unwrap_or_default();
+        let (command, args) = command_of_sudo(&args).unwrap_or(("/bin/bash", &[]));
+        let name = command.rsplit('/').next().unwrap_or(command);
+        if name != "su" && !PROGRAMS.iter().any(|(program, ..)| *program == name) {
+            return format!("sudo: {command}: command not found\n");
+        }
+        let path = if command.contains('/') { command.to_owned() } else { format!("/usr/bin/{name}") };
+        let shown = std::iter::once(path.as_str()).chain(args.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
+        format!("Sorry, user {} is not allowed to execute '{shown}' as root on {}.\n", self.host.user, self.host.name())
     }
 }

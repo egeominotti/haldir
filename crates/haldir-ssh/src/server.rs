@@ -136,6 +136,7 @@ impl HaldirSshServer {
             session_permits: Arc::new(Semaphore::new(cfg.max_sessions)),
             held_memory: HeldMemory::new(cfg.max_shared_bytes),
             sessions_per_ip: SessionsPerIp::new(cfg.max_sessions_per_ip),
+            logins: Arc::default(),
             login_grace: cfg.login_grace,
             tarpit_permits: Arc::new(Semaphore::new(cfg.policy.ssh.ssh_tarpit_permits)),
             policy: Arc::new(ArcSwap::from_pointee(cfg.policy)),

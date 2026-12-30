@@ -1,26 +1,31 @@
 use haldir_core::{
     ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord, ContainmentState,
-    EnforcementAction, detect_lateral_movement_command,
+    EnforcementAction, reader_key_ids,
 };
 use haldir_enforce::save_trip;
 use haldir_storage::TripToSave;
 
 use crate::config::now_unix_ms;
-use crate::persist::{SshState, current_actor_class, keys_given_to};
+use crate::persist::{SshState, current_actor_class};
 
-/// Detects SSH honeypot lateral-movement or credential-harvest commands, emits flat SIEM
-/// telemetry and Prometheus metrics, and records a durable passive `AuditRecord` in SQLite
-/// without terminating the interactive deception session.
+/// The numbers of the keys that `shown` marks, see [`haldir_core::ShellHost::keys_in`]. None for a
+/// proxy that stands for many people: a key would lead from each of them to all the others.
+pub(crate) fn key_ids(state: &SshState, actor_key: &ActorKey, is_unnamed: bool, shown: [bool; 3]) -> Vec<CanaryId> {
+    let Some(ip) = actor_key.ip().filter(|_| !is_unnamed) else { return Vec::new() };
+    let ids = reader_key_ids(&state.node_secret, ip);
+    ids.into_iter().zip(shown).filter_map(|(id, is_shown)| is_shown.then_some(id)).collect()
+}
+
+/// Records a command that leads to other machines or shows a key: flat SIEM telemetry, Prometheus
+/// metrics and a durable passive `AuditRecord` in SQLite, without terminating the interactive
+/// deception session. `given_keys`: those that stand on the screen of the visitor.
 pub(crate) async fn audit_lateral_movement(
     state: &SshState,
     session_id: &str,
     actor_key: &ActorKey,
-    cmdline: &str,
+    signal: &'static str,
+    given_keys: Vec<CanaryId>,
 ) {
-    let Some(signal) = detect_lateral_movement_command(cmdline) else {
-        return;
-    };
-
     let actor = actor_key
         .ip()
         .map_or_else(|| session_id.to_owned(), |ip| ip.to_string());
@@ -65,6 +70,6 @@ pub(crate) async fn audit_lateral_movement(
         shadow_mode: state.policy().shadow_mode,
         reason,
     };
-    let trip = TripToSave { trip, cmds: Vec::new(), audit, offense: None, request: None, given_keys: keys_given_to(state, actor_key) };
+    let trip = TripToSave { trip, cmds: Vec::new(), audit, offense: None, request: None, given_keys };
     let _ = save_trip(&state.ban_table, store, trip, None).await;
 }

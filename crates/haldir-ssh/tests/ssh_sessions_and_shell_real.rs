@@ -1033,7 +1033,7 @@ async fn test_real_ssh_redirects_and_variables_reach_the_builtins() {
         ("cat /tmp/ids", "uid=0(root) gid=0(root) groups=0(root)\nroot\n", "", 0),
         ("cat /nope > /tmp/both 2>&1", "", "", 1),
         ("cat /tmp/both", "cat: /nope: No such file or directory\n", "", 0),
-        ("ls / > /nope/out", "", "bash: /nope/out: No such file or directory\n", 1),
+        ("ls / > /nope/out", "", "bash: line 1: /nope/out: No such file or directory\n", 1),
         ("echo 2 >/tmp/two; cat /tmp/two", "2\n", "", 0),
         ("echo 'a > b' \"2>&1\"", "a > b 2>&1\n", "", 0),
         ("cat /nope 2>/dev/null | wc -l", "0\n", "", 0),
@@ -1041,10 +1041,6 @@ async fn test_real_ssh_redirects_and_variables_reach_the_builtins() {
         ("cat /tmp/ids | cat > /tmp/copy; tail -n 1 /tmp/copy", "root\n", "", 0),
         (r#"echo "it's \"q\" a|b > c; d" | cat > /tmp/q; cat /tmp/q"#, "it's \"q\" a|b > c; d\n", "", 0),
         ("ss -tlnp 2>/dev/null | grep -i nothing-here", "", "", 1),
-        // Error text sent to stdout or a file is made safe line by line as well, not dropped.
-        ("cat /etc/shadow 2>&1", "cat: Permission denied\n", "", 1),
-        ("ls /etc/hosts /etc/shadow 2>&1", "/etc/hosts\nls: Permission denied\n", "", 2),
-        ("cat /etc/shadow 2>/tmp/e; cat /tmp/e", "cat: Permission denied\n", "", 0),
         // Several lines in one exec request run one after the other.
         ("hostname\nwhoami\r\nls /nope 2>/dev/null\n", &format!("{hostname}root\n"), "", 2),
         ("whoami\nhostname", &format!("root\n{hostname}"), "", 0),
@@ -1060,13 +1056,24 @@ async fn test_real_ssh_redirects_and_variables_reach_the_builtins() {
         // Syntax the shell cannot run is never blamed on a command that exists.
         ("cat < /etc/hosts", "", "", 1),
         ("echo $(id)", "", "", 1),
-        ("boguscmd", "", "bash: boguscmd: command not found\n", 127),
+        ("boguscmd", "", "bash: line 1: boguscmd: command not found\n", 127),
         ("boguscmd 2>/dev/null", "", "", 127),
-        ("boguscmd 2>&1", "bash: boguscmd: command not found\n", "", 127),
-        ("cat /etc/hosts | boguscmd", "", "bash: boguscmd: command not found\n", 127),
+        ("boguscmd 2>&1", "bash: line 1: boguscmd: command not found\n", "", 127),
+        ("cat /etc/hosts | boguscmd", "", "bash: line 1: boguscmd: command not found\n", 127),
     ] {
         let got = exec(&mut session, cmd).await;
         assert_eq!(got, (out.to_owned(), err.to_owned(), Some(code)), "`{cmd}`");
+    }
+    // Error text sent to stdout or a file is made safe line by line as well, not dropped.
+    let mut session = pot.login("deploy").await;
+    for (cmd, out, code) in [
+        ("cat /etc/shadow 2>&1", "cat: Permission denied\n", 1),
+        ("ls /etc/hosts /etc/shadow 2>&1", "/etc/hosts\nls: Permission denied\n", 2),
+        ("cat /etc/shadow 2>/tmp/e; cat /tmp/e", "cat: Permission denied\n", 0),
+        ("cat /root/.bashrc 2>&1; cd /root 2>&1; pwd", "cat: /root/.bashrc: Permission denied\nbash: line 1: cd: /root: Permission denied\n/home/deploy\n", 0),
+        ("cd /etc; cat shadow 2>&1", "cat: shadow: Permission denied\n", 1),
+    ] {
+        assert_eq!(exec(&mut session, cmd).await, (out.to_owned(), String::new(), Some(code)), "`{cmd}`");
     }
     pot.stop().await;
 }

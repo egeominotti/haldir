@@ -97,14 +97,15 @@ const HOST_KEYS: &[Algorithm] = &[
 const COMPRESSION: &[compression::Name] = &[compression::NONE, compression::ZLIB_LEGACY];
 
 /// The offer that fits the version which `banner` names. A banner of something else, or of a version
-/// nobody looked up here, gets the methods of today with those that resist quantum computers first.
+/// nobody looked up here, gets that of 10.0, whose first methods resist quantum computers. The
+/// defaults of `russh` would unpack `zlib` for a client that has not logged in, and offer `ssh-rsa`.
 pub fn build_ssh_preferred(banner: &str) -> Preferred {
     let (kex, cipher) = match openssh_version(banner) {
         Some((9, 6..=8)) => (KEX_9_6, CIPHERS_9_6),
         Some((9, 9)) => (KEX_9_9, CIPHERS_9_6),
         Some((10, 0..=6)) => (KEX_10_0, CIPHERS_10_0),
         Some((10, _)) => (KEX_10_7, CIPHERS_10_0),
-        _ => return of_no_version(),
+        _ => (KEX_10_0, CIPHERS_10_0),
     };
     Preferred {
         kex: Cow::Borrowed(kex),
@@ -114,19 +115,6 @@ pub fn build_ssh_preferred(banner: &str) -> Preferred {
         compression: Cow::Borrowed(COMPRESSION),
         ..Preferred::default()
     }
-}
-
-fn of_no_version() -> Preferred {
-    let defaults = Preferred::default();
-    let mut kex = vec![
-        kex::MLKEM768X25519_SHA256,
-        kex::SNTRUP761X25519_SHA512_OPENSSH,
-        kex::SNTRUP761X25519_SHA512,
-        kex::CURVE25519,
-    ];
-    let others: Vec<kex::Name> = defaults.kex.iter().filter(|name| !kex.contains(name)).copied().collect();
-    kex.extend(others);
-    Preferred { kex: Cow::Owned(kex), ..defaults }
 }
 
 /// `9` and `6` of `SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.20`.
@@ -162,6 +150,9 @@ mod tests {
             let offer = build_ssh_preferred(banner);
             assert_eq!(offer.kex.first(), Some(&kex::MLKEM768X25519_SHA256), "{banner}");
             assert!(offer.kex.contains(&kex::CURVE25519), "{banner}");
+            // Plain `zlib` would unpack what somebody sends who has not logged in.
+            assert_eq!(offer.compression.as_ref(), COMPRESSION, "{banner}");
+            assert_eq!(offer.key.as_ref(), HOST_KEYS, "{banner}");
         }
     }
 }

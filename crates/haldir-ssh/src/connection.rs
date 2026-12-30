@@ -59,7 +59,7 @@ pub(crate) async fn handle_connection(
 type Held = (Option<ClientSlot>, Option<OwnedSemaphorePermit>);
 
 async fn serve_client(
-    io: PrefixedIo,
+    mut io: PrefixedIo,
     peer: SocketAddr,
     proxied: Option<IpAddr>,
     state: Arc<SshState>,
@@ -88,6 +88,7 @@ async fn serve_client(
     };
 
     let authenticated = Arc::new(AtomicBool::new(false));
+    io.limit_before_login(Arc::clone(&authenticated));
     let handler = HaldirSshHandler::new(actor_key, peer.port(), counted.is_none(), state.clone(), Arc::clone(&authenticated));
     let max_duration = Duration::from_secs(state.policy().ssh.max_session_duration_secs);
     let session_fut = async {

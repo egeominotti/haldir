@@ -668,7 +668,7 @@ async fn test_real_ssh_tier0_pipeline_and_unknown_pipe_command_name() {
     let (_, unknown_err, unknown_code) =
         exec_cmd(&mut session, &format!("cat {app}/.env | boguscmd")).await;
     assert_eq!(unknown_code, Some(127));
-    assert_eq!(unknown_err, "bash: boguscmd: command not found\n");
+    assert_eq!(unknown_err, "bash: line 1: boguscmd: command not found\n");
 
     let _ = session.disconnect(Disconnect::ByApplication, "", "").await;
     let _ = tx.send(true);

@@ -1,9 +1,11 @@
 //! Regression tests for shell behaviour an attacker can compare with a real Ubuntu host. Expected
 //! texts were taken from GNU coreutils, grep, findutils and bash.
 
+use std::sync::Arc;
+
 use haldir_core::{
-    BuiltinResult, MAX_VFS_FILE_BYTES, MAX_VFS_INODES, PassiveOnlySanitizer, ScanBudget,
-    ShellOutput, VfsDelta, VirtualFs, detect_lateral_movement_command,
+    BuiltinResult, Company, MAX_VFS_FILE_BYTES, MAX_VFS_INODES, PassiveOnlySanitizer, ReaderKeys, ScanBudget,
+    ShellHost, ShellOutput, VfsDelta, VirtualFs, Visit, detect_lateral_movement_command,
 };
 
 struct Shell {
@@ -17,6 +19,23 @@ impl Shell {
             vfs: VirtualFs::with_ubuntu_seed("CANARY_DB_SECRET_999", "SEMANTIC_NONCE_4242"),
             cwd: "/home/deploy".to_owned(),
         }
+    }
+
+    /// `root` on another machine, for lines that go through the whole disk.
+    fn as_root() -> Self {
+        let secret = || "CANARY".to_owned();
+        let host = ShellHost::new(Visit {
+            company: Arc::new(Company::of(&[0; 32])),
+            keys: ReaderKeys { aws_key_id: secret(), aws_secret: secret(), bearer: secret(), api_key: secret() },
+            note: "note".to_owned(),
+            user: "root".to_owned(),
+            accounts: vec!["root".to_owned()],
+            address: "203.0.113.7".parse().expect("an address"),
+            port: 40_112,
+            key: None,
+            since_ms: 1_798_655_280_000,
+        });
+        Self { cwd: host.home(), vfs: VirtualFs::of_host(Arc::new(host), 1_798_655_285_000) }
     }
 
     fn run(&mut self, cmd: &str) -> ShellOutput {
@@ -341,13 +360,13 @@ fn test_unquoted_tilde_expands_to_a_home_directory() {
     );
     sh.ok("cd ~/.ssh");
     assert_eq!(sh.cwd, "/home/deploy/.ssh");
-    sh.ok("cd ~root");
-    assert_eq!(sh.cwd, "/root");
+    assert_eq!(sh.run("cd ~root").stderr, "cd: /root: Permission denied\n");
+    assert_eq!(sh.cwd, "/home/deploy/.ssh");
     sh.ok("cd");
     assert_eq!(sh.cwd, "/home/deploy");
     assert_eq!(
-        sh.ok("echo ~ ~/x ~/'y z' '~/x' \"~\" \\~ a~ ~\"/x\" ~nobody"),
-        "/home/deploy /home/deploy/x /home/deploy/y z ~/x ~ ~ a~ ~/x ~nobody\n"
+        sh.ok("echo ~ ~/x ~/'y z' '~/x' \"~\" \\~ a~ ~\"/x\" ~nobody ~somebody"),
+        "/home/deploy /home/deploy/x /home/deploy/y z ~/x ~ ~ a~ ~/x /nonexistent ~somebody\n"
     );
     assert_eq!(sh.ok("echo ~/x | cat"), "/home/deploy/x\n");
 }
@@ -360,7 +379,7 @@ fn test_find_applies_predicates_and_prints_start_relative_paths() {
         "find / -perm -u=s -type f",
         "find / -perm /6000",
     ] {
-        let suid = sh.ok(cmd);
+        let suid = Shell::as_root().ok(cmd);
         assert!(
             suid.lines().all(|p| p.ends_with("/sudo")),
             "`{cmd}` listed {suid}"
@@ -369,7 +388,7 @@ fn test_find_applies_predicates_and_prints_start_relative_paths() {
     sh.ok("mkdir /tmp/dir");
     sh.ok("touch /tmp/dir/empty.TXT");
     for (cmd, stdout) in [
-        ("find / -iname readme.md", "/srv/app/README.md\n"),
+        ("find /srv /home -iname readme.md", "/srv/app/README.md\n"),
         ("find . -name .bashrc", "./.bashrc\n"),
         ("find -name .bashrc", "./.bashrc\n"),
         ("find /tmp /etc -name passwd", "/etc/passwd\n"),
@@ -411,13 +430,13 @@ fn test_find_applies_predicates_and_prints_start_relative_paths() {
     ] {
         assert_eq!(sh.ok(cmd), stdout, "`{cmd}`");
     }
-    assert_eq!(sh.ok("find /etc / -type f -print -quit").lines().count(), 1);
+    assert_eq!(sh.ok("find /etc /srv -type f -print -quit").lines().count(), 1);
     assert_eq!(
         sh.ok("find /etc -exec echo {} + -quit"),
         "/etc\n",
         "files collected for `-exec +` are still handled"
     );
-    let listed = sh.ok("find / -name .ssh -ls");
+    let listed = sh.ok("find /home -name .ssh -ls");
     let columns: Vec<&str> = listed.split_whitespace().collect();
     assert_eq!(
         columns[1..6],
@@ -606,7 +625,7 @@ fn test_one_command_line_reads_a_bounded_amount() {
     assert_eq!(dirs.ok(&format!("echo {slashes}")), format!("{slashes}\n"));
 
     // One full search of a full overlay completes, and repeated operands are still repeated.
-    assert_eq!(passes(&sh.ok("grep -r needle /")), 1);
+    assert_eq!(passes(&sh.run("grep -r needle /").stdout), 1);
     assert_eq!(
         sh.ok("grep -h root /etc/passwd /etc/passwd")
             .lines()
@@ -1015,7 +1034,7 @@ fn test_sudo_runs_the_command_that_sudo_l_grants() {
         let out = sh.run(cmd);
         assert_eq!((out.exit_code, out.stdout.as_str()), (1, ""), "`{cmd}`");
         assert!(
-            out.stderr.contains("a terminal is required"),
+            out.stderr.ends_with("sudo: a password is required\n"),
             "`{cmd}`: {}",
             out.stderr
         );
@@ -1061,6 +1080,7 @@ fn test_proc_dev_and_bin_look_like_a_running_system() {
     assert_eq!(sh.vfs.overlay_inode_count(), 0);
 
     // Every seeded file passes the passive-only check...
+    let mut sh = Shell::as_root();
     for path in sh.ok("find / -type f").lines() {
         let content = sh
             .vfs
@@ -1068,11 +1088,11 @@ fn test_proc_dev_and_bin_look_like_a_running_system() {
             .unwrap_or_else(|| panic!("{path} is listed but missing"));
         PassiveOnlySanitizer::sanitize(content, "").unwrap_or_else(|e| panic!("{path}: {e}"));
     }
-    // ...and removing all of them takes less than half of the overlay.
+    // ...and removing all of them leaves room in the overlay.
     sh.ok("rm -rf /*");
     assert_eq!(sh.ok("ls -A /"), "");
     assert!(
-        sh.vfs.overlay_inode_count() < MAX_VFS_INODES / 2,
+        sh.vfs.overlay_inode_count() + 100 < MAX_VFS_INODES,
         "{}",
         sh.vfs.overlay_inode_count()
     );
@@ -1091,6 +1111,7 @@ fn test_find_is_charged_for_removed_entries() {
     sh.ok("mkdir /tmp/void");
     assert_eq!(sh.ok("find /tmp/void -empty"), "/tmp/void\n");
 
+    let mut sh = Shell::as_root();
     sh.ok("rm -rf /*");
     // Removed entries do not count, neither for one search nor for a few in one line.
     assert_eq!(sh.ok("find / -empty"), "/\n");

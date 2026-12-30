@@ -461,7 +461,7 @@ async fn test_real_ssh_pubkey_canary_and_env_read_triggers_enforcement() {
         BanVerdict::Tarpit
     );
     let counts_c = harness_c.store.count_rows_async().await.expect("counts C");
-    assert_eq!(counts_c.canary_trips, 1);
+    assert_eq!(counts_c.canary_trips, 2, "the note was read, then it was repeated");
     assert!(counts_c.outbox_pending >= 1);
     let _ = session_c.disconnect(Disconnect::ByApplication, "", "").await;
     harness_c.stop().await;
@@ -755,7 +755,7 @@ async fn test_real_ssh_username_persona_root_and_custom_user() {
     let (id_custom, _, _) = exec_command(&mut custom_sess, "id").await;
     assert_eq!(
         id_custom,
-        "uid=1000(ops-admin.1) gid=1000(ops-admin.1) groups=1000(ops-admin.1),27(sudo)\n"
+        "uid=1000(ops-admin.1) gid=1000(ops-admin.1) groups=1000(ops-admin.1),4(adm),27(sudo)\n"
     );
 
     let mut custom_pty = custom_sess

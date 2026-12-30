@@ -27,6 +27,12 @@ impl ReaderKeys {
         Self::with_ids(engine, archive_key_ids(node_secret))
     }
 
+    /// Which of them stand in `text`, in the order of [`reader_key_ids`].
+    pub fn found_in(&self, text: &str) -> [bool; 3] {
+        let holds = |key: &str| !key.is_empty() && text.contains(key);
+        [holds(&self.aws_key_id) || holds(&self.aws_secret), holds(&self.bearer), holds(&self.api_key)]
+    }
+
     fn with_ids(engine: &CanaryEngine, [aws, bearer, api_key]: [CanaryId; 3]) -> Self {
         let aws = engine.mint_aws_keypair(aws);
         Self {

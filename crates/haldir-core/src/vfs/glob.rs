@@ -1,3 +1,4 @@
+use super::access::{ENTER, PASSWORDS, READ};
 use super::budget::ScanBudget;
 use super::charset::CharSet;
 use super::overlay::{EffectiveKind, effective_kind};
@@ -162,7 +163,9 @@ impl VirtualFs {
                         next.push((format!("{typed}{name}/"), path));
                     }
                 };
+                let needed = if literal.is_some() { ENTER } else { READ };
                 match literal.as_deref() {
+                    _ if !self.may(&dir, EffectiveKind::Dir, needed) => {}
                     Some("") => add("", dir, EffectiveKind::Dir, budget),
                     Some(name) => {
                         if let Ok(path) = normalize_vfs_path(&dir, name)
@@ -178,6 +181,7 @@ impl VirtualFs {
                             }
                             if glob.matches(&name, budget)
                                 && let Ok(path) = normalize_vfs_path(&dir, &name)
+                                && (path != PASSWORDS || segment.starts_with('s'))
                             {
                                 add(&name, path, kind, budget);
                             }

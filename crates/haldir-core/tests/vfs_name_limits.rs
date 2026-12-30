@@ -85,6 +85,7 @@ fn test_names_count_towards_the_quota() {
             VfsDelta::Mkdir { path } => path.len(),
             VfsDelta::WriteFile { path, content } => path.len() + content.len(),
             VfsDelta::Remove { path } => panic!("nothing removed {path}"),
+            VfsDelta::Times { .. } => 0,
         })
         .sum();
     assert!(held <= MAX_VFS_OVERLAY_BYTES, "{held} bytes held");

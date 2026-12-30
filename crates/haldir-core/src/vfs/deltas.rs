@@ -4,6 +4,16 @@ use super::overlay::{
 };
 use super::path::{normalize_vfs_path, path_depth};
 use super::{MAX_VFS_FILE_BYTES, VfsDelta, VfsQuotaError, VirtualFs};
+use crate::Moment;
+
+impl VfsDelta {
+    fn path(&self) -> Option<&str> {
+        match self {
+            Self::Mkdir { path } | Self::WriteFile { path, .. } | Self::Remove { path } => Some(path),
+            Self::Times { .. } => None,
+        }
+    }
+}
 
 impl VirtualFs {
     /// Exports the mutable overlay as a deterministic replayable sequence of [`VfsDelta`] records.
@@ -12,8 +22,8 @@ impl VirtualFs {
         let mut mkdirs = Vec::new();
         let mut writes = Vec::new();
 
-        for (path, entry) in &self.overlay.entries {
-            match entry {
+        for (path, change) in &self.overlay.entries {
+            match &change.entry {
                 OverlayEntry::Tombstone => removes.push(VfsDelta::Remove { path: path.clone() }),
                 OverlayEntry::Dir => {
                     if matches!(self.base.get(path), Some(BaseEntry::File(_))) {
@@ -43,6 +53,8 @@ impl VirtualFs {
         deltas.extend(removes);
         deltas.extend(mkdirs.into_iter().map(|(_, path)| VfsDelta::Mkdir { path }));
         deltas.extend(writes);
+        let at = deltas.iter().filter_map(VfsDelta::path).filter_map(|path| self.overlay.entries.get(path)).map(|change| change.at.secs()).collect();
+        deltas.push(VfsDelta::Times { at });
         deltas
     }
 
@@ -60,7 +72,11 @@ impl VirtualFs {
     /// differ too, after an update of Haldir or of the node: a change that no longer fits it, such
     /// as a folder where a file is now, is left out, and the others stay.
     pub fn restore_overlay(&mut self, deltas: &[VfsDelta]) -> Result<(), VfsQuotaError> {
-        self.overlay = self.applied(deltas, false)?;
+        // What has no time of its own is from an older version.
+        self.overlay.now = self.host.login;
+        let restored = self.applied(deltas, false);
+        self.overlay.now = self.now;
+        self.overlay = OverlayState { now: self.now, ..restored? };
         Ok(())
     }
 
@@ -74,11 +90,18 @@ impl VirtualFs {
             }
         }
         working.counts_names = true;
+        if let Some(VfsDelta::Times { at }) = deltas.last() {
+            for (path, at) in deltas.iter().filter_map(VfsDelta::path).zip(at) {
+                if let Ok(path) = normalize_vfs_path("/", path) {
+                    working.date(&path, Moment::at(*at));
+                }
+            }
+        }
         Ok(working)
     }
 
     fn apply(&self, working: &mut OverlayState, delta: &VfsDelta) -> Result<(), VfsQuotaError> {
-        let (VfsDelta::Mkdir { path } | VfsDelta::WriteFile { path, .. } | VfsDelta::Remove { path }) = delta;
+        let Some(path) = delta.path() else { return Ok(()) };
         let norm = normalize_vfs_path("/", path)?;
         let depth = path_depth(&norm);
         if norm == "/" {
@@ -107,6 +130,7 @@ impl VirtualFs {
                 working.write_file(norm, content.clone(), depth)
             }
             VfsDelta::Remove { .. } => remove_recursive(&self.base, working, &norm),
+            VfsDelta::Times { .. } => Ok(()),
         }
     }
 }

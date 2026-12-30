@@ -28,6 +28,9 @@ pub(crate) struct PtyLineBuffer {
     line_buf: String,
     had_backspace: bool,
     last_was_cr: bool,
+    /// For a password: nothing of it is shown, and Ctrl-C and Ctrl-D are for the program that asks.
+    /// It gets them as a line.
+    pub(crate) is_hidden: bool,
 }
 
 impl PtyLineBuffer {
@@ -36,6 +39,7 @@ impl PtyLineBuffer {
             line_buf: String::new(),
             had_backspace: false,
             last_was_cr: false,
+            is_hidden: false,
         }
     }
 
@@ -59,6 +63,11 @@ impl PtyLineBuffer {
             self.last_was_cr = false;
 
             match byte {
+                0x03 | 0x04 if self.is_hidden => {
+                    self.line_buf.clear();
+                    echo.extend_from_slice(b"\r\n");
+                    submitted_lines.push((char::from(byte).to_string(), false));
+                }
                 b'\r' | b'\n' => {
                     self.last_was_cr = byte == b'\r';
                     echo.extend_from_slice(b"\r\n");
@@ -69,7 +78,9 @@ impl PtyLineBuffer {
                 0x08 | 0x7f => {
                     if self.line_buf.pop().is_some() {
                         self.had_backspace = true;
-                        echo.extend_from_slice(b"\x08 \x08");
+                        if !self.is_hidden {
+                            echo.extend_from_slice(b"\x08 \x08");
+                        }
                     }
                 }
                 0x03 => {
@@ -83,7 +94,9 @@ impl PtyLineBuffer {
                 }
                 0x20..=0x7e if self.line_buf.len() < MAX_LINE_BYTES => {
                     self.line_buf.push(char::from(byte));
-                    echo.push(byte);
+                    if !self.is_hidden {
+                        echo.push(byte);
+                    }
                 }
                 _ => {}
             }

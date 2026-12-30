@@ -6,7 +6,7 @@ use russh::ChannelId;
 use russh::server::Session;
 
 use super::HaldirSshHandler;
-use crate::shell::Line;
+use crate::shell::{Asked, Line};
 use crate::shell_parse::{
     PtyLineBuffer, SAFE_STDERR_FALLBACK, ShellReply, format_pty_crlf, sanitize_ssh_text,
 };
@@ -22,11 +22,13 @@ pub(super) struct ShellChannel {
     waiting: usize,
     /// The client sent EOF or Ctrl-D: end the shell after the last waiting line.
     closing: bool,
+    /// The next line is a password.
+    asked: Option<Asked>,
 }
 
 impl ShellChannel {
     pub(super) fn new(id: ChannelId) -> Self {
-        Self { id, typed: PtyLineBuffer::new(), lines: VecDeque::new(), waiting: 0, closing: false }
+        Self { id, typed: PtyLineBuffer::new(), lines: VecDeque::new(), waiting: 0, closing: false, asked: None }
     }
 
     /// Takes input and returns its echo. Nothing is read after Ctrl-D.
@@ -53,6 +55,13 @@ impl ShellChannel {
     fn push(&mut self, line: (String, bool)) {
         self.waiting = self.waiting.saturating_add(line.0.len()).saturating_add(WAITING_LINE_COST);
         self.lines.push_back(line);
+    }
+
+    /// Whether the next line is a password for `asked`.
+    fn expect_password(&mut self, asked: Option<Asked>) -> bool {
+        self.typed.is_hidden = asked.is_some();
+        self.asked = asked;
+        self.typed.is_hidden
     }
 
     fn pop(&mut self) -> Option<(String, bool)> {
@@ -86,19 +95,29 @@ impl HaldirSshHandler {
             let Some((line, had_typos)) = shell.pop() else {
                 return if shell.closing { self.end_shell(channel, session) } else { Ok(()) };
             };
+            let asked = shell.asked.take();
             let trimmed = line.trim();
-            if matches!(trimmed, "exit" | "logout") {
+            if asked.is_none() && matches!(trimmed, "exit" | "logout") {
                 return self.end_shell(channel, session);
             }
             let has_terminal = self.terminals.contains(&channel);
-            let line = Line { text: trimmed, has_typos: had_typos, has_terminal, is_typed: true };
             let Some(shell) = self.shell.as_mut() else { return Ok(()) };
-            let reply = shell.execute_line(&self.state, &self.session_id, &self.actor_key, line).await;
+            let reply = if let Some(asked) = asked {
+                let typed = Some(line.as_str()).filter(|line| !matches!(*line, "\x03" | "\x04"));
+                shell.check_password(&self.state, &self.actor_key, asked, typed).await
+            } else {
+                let line = Line { text: trimmed, has_typos: had_typos, has_terminal, is_typed: true };
+                shell.execute_line(&self.state, &self.session_id, &self.actor_key, line).await
+            };
+            let asked = shell.take_asked();
+            let asks = self.shell_channel(channel).is_some_and(|shell| shell.expect_password(asked));
             let state = Arc::clone(&self.state);
             let _running = state.held_memory.run_line().await;
             self.emit_pty_payload(channel, None, &reply.stdout, "", session)?;
             self.emit_pty_payload(channel, Some(1), &reply.stderr, SAFE_STDERR_FALLBACK, session)?;
-            self.emit_prompt(channel, session)?;
+            if !asks {
+                self.emit_prompt(channel, session)?;
+            }
         }
         Ok(())
     }

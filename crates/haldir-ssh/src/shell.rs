@@ -2,21 +2,23 @@ use std::sync::Arc;
 
 use haldir_core::{
     ActorKey, LlmTier, MAX_CHAIN_SEGMENTS, MAX_SHELL_OUTPUT_BYTES, Observation,
-    SafeDeceptionPayload, ScanBudget, ShellHost, VirtualFs,
+    SafeDeceptionPayload, ScanBudget, ShellHost, VirtualFs, detect_lateral_movement_command,
 };
 use haldir_llm::{LlmError, ShellSimRequest};
 use tracing::debug;
 
 mod exec;
 mod history;
+mod password;
 
 use crate::canary_scan::scan_command_for_canary;
 use crate::config::now_unix_ms;
-use crate::lateral::audit_lateral_movement;
+use crate::lateral::{audit_lateral_movement, key_ids};
+use crate::logins::Seat;
 use crate::persist::{
-    RouterReservationGuard, SshState, current_actor_class, evaluate_and_apply, keys_given_to,
+    RouterReservationGuard, SshState, current_actor_class, evaluate_and_apply,
 };
-use crate::session_disk::{load_actor_vfs, persist_actor_vfs, session_vfs_lock};
+use crate::session_disk::{load_changes, persist_actor_vfs, session_vfs_lock};
 use crate::shell_parse::{
     ChainSep, MAX_LINE_BYTES, SAFE_STDERR_FALLBACK, ShellReply, command_too_long_reply,
     push_capped, sanitize_ssh_text, sanitize_stderr, split_command_chain,
@@ -24,13 +26,20 @@ use crate::shell_parse::{
 use crate::shell_stage::deterministic_not_found;
 
 use history::History;
+pub(crate) use password::Asked;
 
 pub(crate) struct SessionShell {
     pub(crate) vfs: VirtualFs,
     pub(crate) cwd: String,
     host: Arc<ShellHost>,
-    is_unnamed: bool,
+    /// None for an unnamed client, whose other connections can be those of other people.
+    seat: Option<Seat>,
     history: History,
+    /// Which keys have been on the screen, see [`ShellHost::keys_in`].
+    keys_seen: [bool; 3],
+    /// Of `sudo`, see [`password`].
+    asked: Option<Asked>,
+    sudo_is_open: bool,
     /// Of the line that runs, see [`Line`].
     has_terminal: bool,
     is_typed: bool,
@@ -48,16 +57,27 @@ pub(crate) struct Line<'a> {
 }
 
 impl SessionShell {
-    pub(crate) fn new(host: Arc<ShellHost>, is_unnamed: bool) -> Self {
+    pub(crate) fn new(host: Arc<ShellHost>, seat: Option<Seat>) -> Self {
+        let mut vfs = VirtualFs::of_host(Arc::clone(&host), now_unix_ms());
+        vfs.rest();
         Self {
-            vfs: VirtualFs::of_host(Arc::clone(&host), now_unix_ms()),
+            vfs,
             cwd: host.home(),
             host,
-            is_unnamed,
+            seat,
             history: History::default(),
+            keys_seen: [false; 3],
+            asked: None,
+            sudo_is_open: false,
             has_terminal: false,
             is_typed: false,
             turn_depth: 0,
+        }
+    }
+
+    pub(crate) fn open_terminal(&self) {
+        if let Some(seat) = &self.seat {
+            seat.open_terminal();
         }
     }
 
@@ -99,19 +119,19 @@ impl SessionShell {
         let vfs_lock = session_vfs_lock(state, session_id);
         let _vfs_guard = vfs_lock.lock().await;
         let mut running = state.held_memory.run_line().await;
-        if state.store.is_some() {
-            self.vfs = load_actor_vfs(state, session_id, &self.host).await;
+        load_changes(state, session_id, &mut self.vfs).await;
+        let now_ms = now_unix_ms();
+        if let Some(seat) = &self.seat {
+            self.vfs.set_other_logins(seat.others(now_ms));
         }
-        self.vfs.set_time(now_unix_ms(), line.has_terminal);
+        self.vfs.set_time(now_ms, line.has_terminal);
         let canary_match = scan_command_for_canary(&state.canary_engine(), trimmed);
         if let Some(canary_match) = canary_match {
             let obs = Observation::CanaryTripped(canary_match.clone());
-            let given = keys_given_to(state, actor_key);
-            let _ = evaluate_and_apply(state, actor_key.clone(), self.is_unnamed, obs, Some(canary_match), given).await;
+            let _ = evaluate_and_apply(state, actor_key.clone(), self.seat.is_none(), obs, Some(canary_match)).await;
         }
         let obs = Observation::ShellCommand { has_typos: line.has_typos, cmd_len: trimmed.len() };
-        let _ = evaluate_and_apply(state, actor_key.clone(), self.is_unnamed, obs, None, Vec::new()).await;
-        audit_lateral_movement(state, session_id, actor_key, trimmed).await;
+        let _ = evaluate_and_apply(state, actor_key.clone(), self.seat.is_none(), obs, None).await;
 
         let mut stdout = String::new();
         let mut stderr = String::new();
@@ -119,7 +139,13 @@ impl SessionShell {
         let mut dirty = false;
         let mut budget = ScanBudget::new();
 
-        for (sep, seg) in split_command_chain(trimmed).into_iter().take(MAX_CHAIN_SEGMENTS) {
+        let mut chain = split_command_chain(trimmed);
+        if chain.len() == 1 && let Some(first) = self.begin_sudo(trimmed) {
+            (stdout, stderr) = first;
+            exit_code = 1;
+            chain.clear();
+        }
+        for (sep, seg) in chain.into_iter().take(MAX_CHAIN_SEGMENTS) {
             if (sep == ChainSep::And && exit_code != 0) || (sep == ChainSep::Or && exit_code == 0) {
                 continue;
             }
@@ -163,11 +189,36 @@ impl SessionShell {
             // The next line loads them again; another session may have changed them by then.
             self.vfs.discard_changes();
         }
+        self.vfs.rest();
 
-        ShellReply {
+        let reply = ShellReply {
             stdout: sanitize_ssh_text(&stdout, &allowed_origin, ""),
             stderr: sanitize_ssh_text(&stderr, &allowed_origin, SAFE_STDERR_FALLBACK),
             exit_code,
+        };
+        self.note_down(state, session_id, actor_key, trimmed, &reply).await;
+        reply
+    }
+
+    /// Saves an event if `line` is one of those that harvest keys or lead elsewhere, or if its output
+    /// shows a key for the first time: a pattern opens files whose names nobody typed.
+    async fn note_down(&mut self, state: &SshState, session_id: &str, actor_key: &ActorKey, line: &str, reply: &ShellReply) {
+        let typed = self.host.keys_in(line);
+        let (out, err) = (self.host.keys_in(reply.stdout.as_str()), self.host.keys_in(reply.stderr.as_str()));
+        let mut shown = [false; 3];
+        let mut is_new = false;
+        for (at, shown) in shown.iter_mut().enumerate() {
+            let has = |keys: &[bool; 3]| keys.get(at).copied().unwrap_or(false);
+            *shown = !has(&typed) && (has(&out) || has(&err));
+            is_new |= *shown && !has(&self.keys_seen);
+        }
+        for (seen, shown) in self.keys_seen.iter_mut().zip(shown) {
+            *seen |= shown;
+        }
+        let signal = detect_lateral_movement_command(line).or(is_new.then_some("credential_harvest"));
+        if let Some(signal) = signal {
+            let given = key_ids(state, actor_key, self.seat.is_none(), shown);
+            audit_lateral_movement(state, session_id, actor_key, signal, given).await;
         }
     }
 
@@ -180,7 +231,7 @@ impl SessionShell {
     ) -> (ShellReply, bool) {
         let allowed_origin = state.policy().http.allowed_origin.clone();
         let Some(llm) = state.llm.as_ref() else {
-            return (deterministic_not_found(segment, &allowed_origin), false);
+            return (deterministic_not_found(segment, self.speaker(), &allowed_origin), false);
         };
 
         let actor_class = current_actor_class(state, actor_key);
@@ -195,7 +246,7 @@ impl SessionShell {
             )
         };
         let (LlmTier::Tier1Local | LlmTier::Tier2Deep, Some(res_id)) = (tier, reservation) else {
-            return (deterministic_not_found(segment, &allowed_origin), false);
+            return (deterministic_not_found(segment, self.speaker(), &allowed_origin), false);
         };
 
         let guard = RouterReservationGuard::new(&state.router, res_id, state.estimated_llm_tokens);
@@ -240,7 +291,7 @@ impl SessionShell {
             }
             Err(err) => {
                 debug!(error = %err, "SSH LLM simulation failed; degrading to Tier 0");
-                (deterministic_not_found(segment, &allowed_origin), false)
+                (deterministic_not_found(segment, self.speaker(), &allowed_origin), false)
             }
         }
     }

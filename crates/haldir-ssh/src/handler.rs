@@ -75,7 +75,8 @@ impl HaldirSshHandler {
     /// Opens the shell of `user`, who used the key with this name and fingerprint, or a password.
     fn log_in(&mut self, user: &str, key: Option<String>) -> Auth {
         let host = host_after_login(&self.state, &self.actor_key, self.port, user, key);
-        self.shell = Some(SessionShell::new(host, self.is_unnamed));
+        let seat = (!self.is_unnamed).then(|| self.state.logins.enter(&self.actor_key, &host));
+        self.shell = Some(SessionShell::new(host, seat));
         Auth::Accept
     }
 
@@ -110,7 +111,7 @@ impl HaldirSshHandler {
             let vfs_lock = session_vfs_lock(&self.state, &self.session_id);
             let _guard = vfs_lock.lock().await;
             let obs = Observation::CanaryTripped(hit.clone());
-            let _ = evaluate_and_apply(&self.state, self.actor_key.clone(), self.is_unnamed, obs, Some(hit), Vec::new()).await;
+            let _ = evaluate_and_apply(&self.state, self.actor_key.clone(), self.is_unnamed, obs, Some(hit)).await;
         }
         true
     }
@@ -226,6 +227,7 @@ impl Handler for HaldirSshHandler {
     ) -> Result<(), Self::Error> {
         if self.active_channels.contains(&channel) && !self.terminals.contains(&channel) {
             self.terminals.push(channel);
+            if let Some(shell) = &self.shell { shell.open_terminal(); }
         }
         session.channel_success(channel)
     }

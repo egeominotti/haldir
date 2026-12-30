@@ -1,14 +1,15 @@
 use std::collections::BTreeSet;
 
+use super::access::READ;
 use super::budget::ScanBudget;
 use super::find_expr::Expr;
 use super::find_parse::{FindOptions, FindParser};
-use super::metadata::{Metadata, device_numbers};
+use super::metadata::device_numbers;
 use super::overlay::EffectiveKind;
 use super::parser::{err_output, ok_output, push_bounded};
 use super::path::{basename, parent_path, path_below};
 use super::tree::steps;
-use super::types::NO_SUCH_FILE;
+use super::types::{NO_SUCH_FILE, PERMISSION_DENIED};
 use super::{MAX_SHELL_OUTPUT_BYTES, ShellOutput, VirtualFs};
 
 /// Cost of one test, on top of what it looks at, and of one that asks for a time.
@@ -72,7 +73,7 @@ impl VirtualFs {
             let entries =
                 [(root.as_str(), Some(kind))]
                     .into_iter()
-                    .chain(steps(&self.base, &self.overlay, &root));
+                    .chain(self.visible(&root));
             for (path, kind) in entries {
                 if run.is_done() || !run.budget.visit(path) {
                     break;
@@ -172,6 +173,10 @@ impl Run<'_> {
         if self.matches(&options.expr, &found) && !options.has_action && !self.quit {
             self.print(&found.shown, '\n');
         }
+        let is_opened = kind == EffectiveKind::Dir && depth < options.max_depth && !self.quit;
+        if is_opened && !self.pruned.contains(path) && !self.vfs.may(path, kind, READ) {
+            self.fail(&format!("find: '{}': {PERMISSION_DENIED}\n", found.shown));
+        }
     }
 
     fn matches(&mut self, expr: &Expr, found: &Found<'_>) -> bool {
@@ -211,11 +216,7 @@ impl Run<'_> {
             Expr::PermExact(mode) => metadata().mode == *mode,
             Expr::PermAll(mode) => metadata().mode & mode == *mode,
             Expr::PermAny(mode) => *mode == 0 || metadata().mode & mode != 0,
-            Expr::Access(bit) => {
-                let Metadata { mode, owner, .. } = metadata();
-                let shift = if owner == self.vfs.host.user { 6 } else { 0 };
-                (mode >> shift) & bit != 0
-            }
+            Expr::Access(bit) => self.vfs.may(found.path, found.kind, *bit),
             Expr::Prune => {
                 self.pruned.insert(found.path.to_owned());
                 true

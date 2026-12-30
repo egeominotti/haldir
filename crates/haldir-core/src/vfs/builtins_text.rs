@@ -1,7 +1,6 @@
 use super::budget::ScanBudget;
-use super::overlay::{EffectiveKind, effective_kind, missing_errno, read_file_in};
+use super::overlay::{EffectiveKind, read_file_in};
 use super::parser::{err_output, ok_output, push_bounded};
-use super::path::normalize_vfs_path;
 use super::text_slice::SliceOptions;
 use super::types::IS_A_DIRECTORY;
 use super::{MAX_SHELL_OUTPUT_BYTES, ShellOutput, VirtualFs};
@@ -173,11 +172,10 @@ fn read_vfs_file<'a>(
         (_, "open") => format!("{prog}: cannot open '{raw}' for reading: {errno}\n"),
         _ => format!("{prog}: error reading '{raw}': {errno}\n"),
     };
-    let norm = normalize_vfs_path(cwd, raw).map_err(|err| problem("open", err.errno_text()))?;
-    match effective_kind(&vfs.base, &vfs.overlay, &norm) {
-        Some(EffectiveKind::File) => Ok(read_file_in(&vfs.base, &vfs.overlay, &norm).unwrap_or("")),
-        Some(EffectiveKind::Dir) => Err(problem("read", IS_A_DIRECTORY)),
-        None => Err(problem("open", missing_errno(&vfs.base, &vfs.overlay, &norm))),
+    match vfs.open(cwd, raw) {
+        Ok((path, EffectiveKind::File)) => Ok(read_file_in(&vfs.base, &vfs.overlay, &path).unwrap_or("")),
+        Ok(_) => Err(problem("read", IS_A_DIRECTORY)),
+        Err(errno) => Err(problem("open", errno)),
     }
 }
 
