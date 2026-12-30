@@ -39,18 +39,22 @@ allow_any_publickey = false                # default false: reject non-canary pu
 
 When an attacker probes beyond the HTTP perimeter, Haldir surrounds them with seven synchronized passive deception layers that feed a single SQLite WAL audit log and kill-chain correlator.
 
-### 1. Fake Ubuntu 24.04.1 LTS VFS OS
+### 1. Fake Ubuntu 24.04 LTS machine
 
-Authenticated PQ-SSH sessions (`russh` with `mlkem768x25519` / `sntrup761`) land inside an isolated, per-session virtual filesystem (`haldir-core::vfs`) seeded as `prod-app-01` running **Ubuntu 24.04.1 LTS**:
+Authenticated SSH sessions (`russh`, with a post-quantum key exchange) land inside an isolated, per-session virtual filesystem (`haldir-core::vfs`) that looks like an application server running **Ubuntu 24.04 LTS**:
 
-- **Realistic OS files:** `/etc/os-release`, `/etc/hostname`, `/etc/hosts` (mapping `prod-db-01.internal`, `vault-01.internal`, `k8s-ctrl-01.internal`, `redis-prod-01.internal`), `/etc/passwd`, `/var/log/auth.log`, `/home/deploy/.ssh/config`, `/home/deploy/.ssh/deploy_prod.key` (canary-fingerprinted decoy key), `/srv/app/.env`, `/srv/app/config/database.yml`, and `/srv/app/README.md`.
-- **Realistic OS builtins & bounded pipelines:** `sudo` (`sudo -l`), `ss`, `netstat`, `ip` (`addr`/`route`/`neigh`), `hostname`, plus 4-stage Unix pipelines (`head`, `tail`, `grep`, `wc`, `cat`, `ls`, `find`, …) strictly capped at `MAX_SHELL_OUTPUT_BYTES = 64 KiB` and `MAX_CHAIN_SEGMENTS = 16` so single-command OOM DoS is impossible.
+- **A machine of its own for each node:** host names, addresses, the service and its folder, the database, people, the kernel, the SSH key file and the dates all follow from the node secret. No line that Haldir made up is the same everywhere, so a text copied from one node does not find the others.
+- **One clock:** `uptime`, `ps`, `systemctl status`, `last`, `ls -l`, `/proc` and `/var/log/auth.log` tell the same story, which began in the past and goes on with the real time. `whoami`, `id`, `sudo -l`, the prompt and the home folder follow the user who logged in.
+- **Keys of one's own for each visitor:** the AWS key pair, the database password and the service token in `.env` and `config/database.yml` are given to one address only (for IPv6, to one `/64`). Whoever uses one later, over SSH or HTTP, names the visitor who took it.
+- **Realistic OS files:** `/etc/os-release`, `/etc/hostname`, `/etc/hosts` (a database, a vault, a cluster and a cache), `/etc/passwd`, `/var/log/auth.log`, `~/.ssh/config` with a decoy key, and `.env`, `config/database.yml` and `README.md` in the folder of the app.
+- **Realistic OS builtins & bounded pipelines:** `sudo` (`sudo -l`), `ps`, `systemctl status`, `w`, `last`, `ss`, `netstat`, `ip` (`addr`/`route`/`neigh`), `hostname`, plus 4-stage Unix pipelines (`head`, `tail`, `grep`, `wc`, `cat`, `ls`, `find`, …) strictly capped at `MAX_SHELL_OUTPUT_BYTES = 64 KiB` and `MAX_CHAIN_SEGMENTS = 16` so single-command OOM DoS is impossible.
+- **The server behind the banner:** key exchange, ciphers, MACs and compression are those of the OpenSSH version that `ssh.banner` names, in its order (9.6 to 10.x; for another banner a list of today). OpenSSH 9.6, the default, offers `sntrup761x25519-sha512@openssh.com` first; `mlkem768x25519-sha256` came with 9.9. Two groups of names are missing: `russh` has no UMAC, and the classic Diffie-Hellman groups are left out because they cost much CPU time before a login. The node has an RSA, an ECDSA and an Ed25519 host key, like every server after `ssh-keygen -A`.
 
 ### 2. Passive SSH Lateral-Movement Interceptor
 
-When an intruder attempts to pivot from `prod-app-01` to the internal hosts listed in `/etc/hosts` or `~/.ssh/config`, Haldir answers passively with authentic error messages — never opening real outbound sockets — while logging high-signal telemetry:
+When an intruder attempts to pivot to the internal hosts listed in `/etc/hosts` or `~/.ssh/config`, Haldir answers passively with authentic error messages — never opening real outbound sockets — while logging high-signal telemetry:
 
-- Intercepts `ssh`, `scp`, `psql`, `mysql`, `redis-cli`, `nc`, `sudo`, and sensitive credential file reads (`database.yml`, `deploy_prod.key`, `.ssh/config`, `/etc/hosts`, `/etc/shadow`).
+- Intercepts `ssh`, `scp`, `psql`, `mysql`, `redis-cli`, `nc`, `sudo`, and sensitive credential file reads (`.env`, `database.yml`, the SSH key, `.ssh/config`, `/etc/hosts`, `/etc/shadow`).
 - Increments `haldir_ssh_lateral_movement_total{signal}` (`ssh_pivot`, `db_pivot`, `redis_pivot`, `net_pivot`, `sudo_enum`, `credential_harvest`) and writes durable passive `AuditRecord` rows into SQLite WAL without prematurely terminating the interactive session.
 
 ### 3. Host Filesystem Canary Planter (`haldir canary plant`)

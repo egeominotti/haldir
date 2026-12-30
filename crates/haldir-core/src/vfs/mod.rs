@@ -1,4 +1,7 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::Moment;
 
 mod budget;
 mod builtins_basic;
@@ -7,18 +10,24 @@ mod builtins_echo;
 mod builtins_find;
 mod builtins_ls;
 mod builtins_mut;
+mod builtins_net;
 mod builtins_os;
+mod builtins_ps;
 mod builtins_search;
 mod builtins_sys;
+mod builtins_systemctl;
 mod builtins_text;
+mod builtins_who;
 mod charset;
 mod deltas;
 mod find_expr;
 mod find_parse;
 mod glob;
 mod grep_options;
+mod host;
 #[cfg(kani)]
 pub mod kani_proofs;
+mod kernel;
 mod metadata;
 mod overlay;
 mod parser;
@@ -28,6 +37,8 @@ mod regex;
 mod regex_compile;
 mod regex_parse;
 mod seed;
+mod seed_key;
+mod seed_log;
 mod seed_proc;
 mod text_slice;
 mod tree;
@@ -35,7 +46,7 @@ mod types;
 
 pub use budget::ScanBudget;
 pub use builtins_os::detect_lateral_movement_command;
-pub use builtins_sys::app_service_status;
+pub use host::{ShellHost, Visit};
 pub use types::{
     BuiltinResult, MAX_VFS_FILE_BYTES, MAX_VFS_INODES, MAX_VFS_NAME_BYTES, MAX_VFS_OVERLAY_BYTES,
     MAX_VFS_PATH_BYTES, MAX_VFS_PATH_DEPTH, ShellOutput, VfsDelta, VfsQuotaError, validate_overlay_write,
@@ -46,26 +57,55 @@ pub const MAX_SHELL_OUTPUT_BYTES: usize = 64 * 1024;
 /// Maximum chained shell command segments permitted per input line across VFS/SSH shells.
 pub const MAX_CHAIN_SEGMENTS: usize = 16;
 
+use host::SAMPLE_NOW;
 use overlay::{BaseEntry, OverlayState, read_file_in};
-use parser::{ok_output, tokenize_command, truncate_utf8_in_place};
-use path::{DEFAULT_HOME, normalize_vfs_path, path_depth};
+use parser::{err_output, ok_output, tokenize_command, truncate_utf8_in_place};
+use path::{normalize_vfs_path, path_depth};
 use pipe::split_pipeline;
 use seed::build_ubuntu_base;
+use seed_proc::{loadavg, uptime};
 
 /// Copy-on-Write stateful virtual filesystem supporting realistic Ubuntu/Debian deception sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtualFs {
     pub(in crate::vfs) base: BTreeMap<String, BaseEntry>,
     pub(in crate::vfs) overlay: OverlayState,
+    pub(in crate::vfs) host: Arc<ShellHost>,
+    now: Moment,
+    has_terminal: bool,
 }
 
+/// What a command costs whose output is put together from many parts, as if it had read that much.
+const REPORT_COST: usize = 4_096;
+
 impl VirtualFs {
-    /// Seeds a read-only Ubuntu 24.04 LTS base tree embedding `canary_env_secret` in
-    /// `/srv/app/.env` and `semantic_readme_nonce` in `/srv/app/README.md`.
-    pub fn with_ubuntu_seed(canary_env_secret: &str, semantic_readme_nonce: &str) -> Self {
+    /// The disk of `host` as a session finds it at `now_ms`.
+    pub fn of_host(host: Arc<ShellHost>, now_ms: u64) -> Self {
+        let now = Moment::at(now_ms / 1_000).max(host.login);
         Self {
-            base: build_ubuntu_base(canary_env_secret, semantic_readme_nonce),
+            base: build_ubuntu_base(&host, now),
             overlay: OverlayState::new(),
+            host,
+            now,
+            has_terminal: false,
+        }
+    }
+
+    /// A fixed sample of an Ubuntu 24.04 machine, for tests and the simulator. It carries
+    /// `canary_env_secret` in `/srv/app/.env` and `semantic_readme_nonce` in `/srv/app/README.md`.
+    pub fn with_ubuntu_seed(canary_env_secret: &str, semantic_readme_nonce: &str) -> Self {
+        let host = Arc::new(ShellHost::sample(canary_env_secret, semantic_readme_nonce));
+        let mut vfs = Self::of_host(host, SAMPLE_NOW.secs() * 1_000);
+        vfs.has_terminal = true;
+        vfs
+    }
+
+    /// Moves the clock of the machine on. The time of the login stays.
+    pub fn set_time(&mut self, now_ms: u64, has_terminal: bool) {
+        self.now = Moment::at(now_ms / 1_000).max(self.host.login);
+        self.has_terminal = has_terminal;
+        for (path, content) in [("/proc/uptime", uptime(&self.host, self.now)), ("/proc/loadavg", loadavg(&self.host, self.now))] {
+            self.base.insert(path.to_owned(), BaseEntry::File(content));
         }
     }
 
@@ -95,7 +135,8 @@ impl VirtualFs {
 
     /// Evaluates a shell command line using deterministic Tier 0 builtins without executing OS commands.
     pub fn execute_builtin(&mut self, cwd: &mut String, cmdline: &str) -> BuiltinResult {
-        self.execute_builtin_with_home(cwd, DEFAULT_HOME, cmdline, &mut ScanBudget::new())
+        let home = self.host.home();
+        self.execute_builtin_with_home(cwd, &home, cmdline, &mut ScanBudget::new())
     }
 
     /// Like [`execute_builtin`](Self::execute_builtin) for a session user whose home directory,
@@ -107,7 +148,7 @@ impl VirtualFs {
         cmdline: &str,
         budget: &mut ScanBudget,
     ) -> BuiltinResult {
-        let safe_cwd = normalize_vfs_path("/", cwd).unwrap_or_else(|_| DEFAULT_HOME.to_owned());
+        let safe_cwd = normalize_vfs_path("/", cwd).unwrap_or_else(|_| home.to_owned());
         if *cwd != safe_cwd {
             *cwd = safe_cwd;
         }
@@ -124,7 +165,7 @@ impl VirtualFs {
             return self.execute_pipeline(cwd, home, &stages, budget);
         }
 
-        let Ok(parsed) = tokenize_command(trimmed, home) else {
+        let Ok(parsed) = tokenize_command(trimmed, home, &self.host) else {
             return BuiltinResult::NeedsLlm;
         };
         let words = self.expand_words(cwd, &parsed.words, budget);
@@ -168,22 +209,22 @@ impl VirtualFs {
         stdin: Option<&str>,
         budget: &mut ScanBudget,
     ) -> Option<ShellOutput> {
+        if matches!(cmd, "w" | "who" | "uptime" | "last" | "ps" | "ss" | "netstat" | "systemctl") && !budget.spend(REPORT_COST) {
+            return Some(ok_output(""));
+        }
         let out = match cmd {
             "pwd" => ok_output(&format!("{cwd}\n")),
-            "whoami" => ok_output("deploy\n"),
-            "id" => ok_output("uid=1000(deploy) gid=1000(deploy) groups=1000(deploy),27(sudo)\n"),
+            "whoami" => ok_output(&format!("{}\n", self.host.user)),
+            "id" => self.cmd_id(args),
             "uname" => self.cmd_uname(args),
-            "env" => ok_output(&format!(
-                "USER=deploy\nLOGNAME=deploy\nHOME=/home/deploy\nPWD={cwd}\nSHELL=/bin/bash\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nLANG=C.UTF-8\n"
-            )),
-            "ps" => ok_output(
-                "USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND\n\
-root           1  0.0  0.1  21420  9216 ?        Ss   08:11   0:01 /sbin/init\n\
-root         612  0.0  0.1  15428  8192 ?        Ss   08:12   0:00 sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups\n\
-deploy      1088  0.0  0.4 184220 34816 ?        Ssl  08:12   0:04 /srv/app/billing-svc --port 8080\n\
-deploy      2190  0.0  0.0   9216  4096 pts/0    Ss   09:44   0:00 -bash\n\
-deploy      2241  0.0  0.0  11392  3968 pts/0    R+   09:46   0:00 ps aux\n",
-            ),
+            "env" => ok_output(&(self.host.environment(cwd, self.has_terminal) + "_=/usr/bin/env\n")),
+            "w" => self.cmd_w(args),
+            "who" => self.cmd_who(args),
+            "uptime" => self.cmd_uptime(args),
+            "last" => self.cmd_last(),
+            "date" => return self.cmd_date(args),
+            "ps" => self.cmd_ps(args),
+            "systemctl" => return self.cmd_systemctl(args),
             "ls" => self.cmd_ls(cwd, args, budget),
             "cat" => self.cmd_cat(cwd, args, stdin),
             "echo" => ok_output(&builtins_echo::render_echo(args)),
@@ -192,8 +233,17 @@ deploy      2241  0.0  0.0  11392  3968 pts/0    R+   09:46   0:00 ps aux\n",
             "head" => self.cmd_head(cwd, args, stdin, budget),
             "tail" => self.cmd_tail(cwd, args, stdin, budget),
             "wc" => self.cmd_wc(cwd, args, stdin, budget),
-            "hostname" | "sudo" | "ss" | "netstat" | "ip" | "ssh" | "scp" | "psql" | "mysql"
-            | "redis-cli" | "nc" => self.dispatch_os_builtin(cmd, args),
+            "hostname" => self.cmd_hostname(args),
+            "sudo" => self.cmd_sudo(cwd, args, budget),
+            "ss" => self.cmd_ss(args),
+            "netstat" => self.cmd_netstat(args),
+            "ip" => self.cmd_ip(args),
+            "ssh" => self.cmd_ssh(args),
+            "scp" => self.cmd_scp(args),
+            "psql" => self.cmd_psql(args),
+            "mysql" => self.cmd_mysql(args),
+            "redis-cli" => err_output("NOAUTH Authentication required.\n"),
+            "nc" => self.cmd_nc(args),
             _ => return None,
         };
         Some(out)

@@ -48,7 +48,8 @@ pub(crate) async fn handle_connection(
 
     let proxied = proxy_v2_ip.map(canonical_ip);
     let (io, ended) = PrefixedIo::new(leftover, stream);
-    let _held = serve_client(io, tcp_peer, proxied, state, russh_cfg, shutdown_rx).await;
+    let peer = SocketAddr::new(tcp_peer, remote_addr.port());
+    let _held = serve_client(io, peer, proxied, state, russh_cfg, shutdown_rx).await;
     if let Ok(stream) = ended.await {
         close(stream).await;
     }
@@ -59,12 +60,13 @@ type Held = (Option<ClientSlot>, Option<OwnedSemaphorePermit>);
 
 async fn serve_client(
     io: PrefixedIo,
-    tcp_peer: IpAddr,
+    peer: SocketAddr,
     proxied: Option<IpAddr>,
     state: Arc<SshState>,
     russh_cfg: Arc<RusshServerConfig>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Held {
+    let tcp_peer = peer.ip();
     let client_ip = proxied.unwrap_or(tcp_peer);
     let actor_key = ActorKey::Ip(client_ip);
 
@@ -86,7 +88,7 @@ async fn serve_client(
     };
 
     let authenticated = Arc::new(AtomicBool::new(false));
-    let handler = HaldirSshHandler::new(actor_key, counted.is_none(), state.clone(), Arc::clone(&authenticated));
+    let handler = HaldirSshHandler::new(actor_key, peer.port(), counted.is_none(), state.clone(), Arc::clone(&authenticated));
     let max_duration = Duration::from_secs(state.policy().ssh.max_session_duration_secs);
     let session_fut = async {
         match russh::server::start_stream(russh_cfg, io, handler).await {

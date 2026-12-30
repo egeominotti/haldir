@@ -1,19 +1,19 @@
 use std::collections::BTreeSet;
 
 use super::budget::ScanBudget;
-use super::builtins_ls::find_ls_line;
 use super::find_expr::Expr;
 use super::find_parse::{FindOptions, FindParser};
 use super::metadata::{Metadata, device_numbers};
 use super::overlay::EffectiveKind;
-use super::parser::{err_output, push_bounded};
+use super::parser::{err_output, ok_output, push_bounded};
 use super::path::{basename, parent_path, path_below};
 use super::tree::steps;
 use super::types::NO_SUCH_FILE;
 use super::{MAX_SHELL_OUTPUT_BYTES, ShellOutput, VirtualFs};
 
-/// Cost of one test, on top of what it looks at.
+/// Cost of one test, on top of what it looks at, and of one that asks for a time.
 const TEST_COST: usize = 16;
+const TIME_COST: usize = 256;
 
 /// One `find` command while it goes through the tree.
 struct Run<'a> {
@@ -52,11 +52,7 @@ impl VirtualFs {
             vfs: self,
             cwd,
             budget,
-            out: ShellOutput {
-                stdout: String::new(),
-                stderr: String::new(),
-                exit_code: 0,
-            },
+            out: ok_output(""),
             batches: vec![Vec::new(); options.batches.len()],
             pruned: BTreeSet::new(),
             quit: false,
@@ -179,7 +175,8 @@ impl Run<'_> {
     }
 
     fn matches(&mut self, expr: &Expr, found: &Found<'_>) -> bool {
-        if self.quit || !self.budget.spend(TEST_COST) {
+        let cost = if matches!(expr, Expr::Age(..) | Expr::Newer(_)) { TIME_COST } else { TEST_COST };
+        if self.quit || !self.budget.spend(cost) {
             return false;
         }
         let metadata = || self.vfs.metadata(found.path, found.kind);
@@ -208,13 +205,15 @@ impl Run<'_> {
                 .find(|(path, kind)| kind.is_some() || !self.budget.visit(path))
                 .is_none(),
             Expr::Empty => metadata().size == 0 && device_numbers(found.path).is_none(),
-            Expr::Owner(id) => id.holds(if metadata().owner == "root" { 0 } else { 1000 }),
+            Expr::Owner(id) => id.holds(self.vfs.host.uid_of(metadata().owner).unwrap_or(0)),
+            Expr::Age(count, unit, round_up) => count.holds(self.vfs.age(found.path, *unit, *round_up)),
+            Expr::Newer(than) => self.vfs.changed(found.path) > *than,
             Expr::PermExact(mode) => metadata().mode == *mode,
             Expr::PermAll(mode) => metadata().mode & mode == *mode,
             Expr::PermAny(mode) => *mode == 0 || metadata().mode & mode != 0,
             Expr::Access(bit) => {
                 let Metadata { mode, owner, .. } = metadata();
-                let shift = if owner == "root" { 0 } else { 6 };
+                let shift = if owner == self.vfs.host.user { 6 } else { 0 };
                 (mode >> shift) & bit != 0
             }
             Expr::Prune => {
@@ -226,7 +225,7 @@ impl Run<'_> {
                 true
             }
             Expr::List => {
-                let line = find_ls_line(found.path, &found.shown, found.kind, &metadata());
+                let line = self.vfs.find_ls_line(found.path, &found.shown, found.kind);
                 self.print(&line, '\n');
                 true
             }

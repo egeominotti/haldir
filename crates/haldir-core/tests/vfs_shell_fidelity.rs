@@ -166,14 +166,14 @@ fn test_grep_honours_its_options_and_patterns() {
     assert!(sshd.contains("/usr/sbin/sshd"), "{sshd}");
 
     let others = sh.ok("grep -v root /etc/passwd");
-    assert_eq!(others.lines().count(), 4);
+    assert_eq!(others.lines().count(), 25);
     assert!(others.lines().all(|l| !l.starts_with("root:")));
 
     let root = "root:x:0:0:root:/root:/bin/bash\n";
-    let deploy = "deploy:x:1000:1000:Deploy User:/home/deploy:/bin/bash\n";
+    let deploy = "deploy:x:1000:1000:,,,:/home/deploy:/bin/bash\n";
     for (cmd, stdout) in [
         ("grep -c root /etc/passwd", "1\n"),
-        ("grep -vc root /etc/passwd", "4\n"),
+        ("grep -vc root /etc/passwd", "25\n"),
         ("grep -q root /etc/passwd", ""),
         ("grep -qc root /etc/passwd", ""),
         ("grep -A0 -m1 -C1 root /etc/passwd", root),
@@ -203,7 +203,7 @@ fn test_grep_honours_its_options_and_patterns() {
             "grep -E '^(root|deploy):.*bash$' /etc/passwd",
             &format!("{root}{deploy}"),
         ),
-        ("grep -oE '[0-9]{4}:' /etc/passwd", "5534:\n1000:\n1000:\n"),
+        ("grep -oE '^d.*[0-9]{4}:' /etc/passwd", "deploy:x:1000:1000:\n"),
         ("grep -on 'o[a-z]*' /etc/hostname", "1:od\n"),
         ("grep -x prod.app.01 /etc/hostname", "prod-app-01\n"),
         (
@@ -219,7 +219,7 @@ fn test_grep_honours_its_options_and_patterns() {
         ),
         (
             "grep -B1 -H www /etc/passwd",
-            "/etc/passwd-daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n\
+            "/etc/passwd-proxy:x:13:13:proxy:/bin:/usr/sbin/nologin\n\
              /etc/passwd:www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\n",
         ),
         (
@@ -246,8 +246,8 @@ fn test_grep_honours_its_options_and_patterns() {
     );
 
     sh.cwd = "/srv/app".to_owned();
-    assert_eq!(sh.ok("grep -rl billing_prod ."), "./config/database.yml\n");
-    assert_eq!(sh.ok("grep -rl billing_prod"), "config/database.yml\n");
+    assert_eq!(sh.ok("grep -rl billing_prod ."), "./.env\n./config/database.yml\n");
+    assert_eq!(sh.ok("grep -rl billing_prod"), ".env\nconfig/database.yml\n");
 
     // Lines of a program file are not printed, unless they are asked for as text.
     for (cmd, stdout) in [
@@ -377,7 +377,12 @@ fn test_find_applies_predicates_and_prints_start_relative_paths() {
         ("find /tmp /tmp/dir -prune", "/tmp\n/tmp/dir\n"),
         ("find /tmp -type d", "/tmp\n/tmp/dir\n"),
         ("find /tmp -type f -empty", "/tmp/dir/empty.TXT\n"),
-        ("find /etc -newer /etc/passwd", ""),
+        (
+            "find /tmp /etc/hostname -newer /etc/hostname",
+            "/tmp\n/tmp/dir\n/tmp/dir/empty.TXT\n",
+        ),
+        ("find /tmp/dir /etc/hostname -mmin -10", "/tmp/dir\n/tmp/dir/empty.TXT\n"),
+        ("find /tmp/dir /etc/hostname -mtime +1", "/etc/hostname\n"),
         ("find /etc -name host* ! -name '*s'", "/etc/hostname\n"),
         (
             "find /etc -name hosts -o -name hostname",
@@ -392,11 +397,11 @@ fn test_find_applies_predicates_and_prints_start_relative_paths() {
             "/srv/app/config/database.yml\n",
         ),
         ("find /etc -name passwd -size -1k", ""),
-        ("find /etc -name passwd -size 1 -user root", "/etc/passwd\n"),
+        ("find /etc -name passwd -size 3 -user root", "/etc/passwd\n"),
         ("find /etc -maxdepth 1 -name passwd -writable", ""),
         (
             "find /home -name '.b*' -user deploy -print",
-            "/home/deploy/.bashrc\n",
+            "/home/deploy/.bash_history\n/home/deploy/.bashrc\n",
         ),
         ("find /etc -name hostname -exec cat {} \\;", "prod-app-01\n"),
         (
@@ -830,16 +835,16 @@ fn test_uname_and_hostname_print_the_selected_fields() {
 #[test]
 fn test_ls_honours_flags_and_shows_plausible_owners() {
     let mut sh = Shell::new();
-    assert_eq!(sh.ok("ls -A /home/deploy"), ".bashrc\n.ssh\n");
-    assert_eq!(sh.ok("ls -a /home/deploy"), ".\n..\n.bashrc\n.ssh\n");
-    assert_eq!(sh.ok("ls -a -A /home/deploy"), ".bashrc\n.ssh\n");
+    assert_eq!(sh.ok("ls -A /home/deploy"), ".bash_history\n.bashrc\n.ssh\n");
+    assert_eq!(sh.ok("ls -a /home/deploy"), ".\n..\n.bash_history\n.bashrc\n.ssh\n");
+    assert_eq!(sh.ok("ls -a -A /home/deploy"), ".bash_history\n.bashrc\n.ssh\n");
     assert_eq!(sh.ok("ls -d .ssh"), ".ssh\n");
     assert_eq!(sh.ok("ls --all --color=auto -d /etc"), "/etc\n");
-    assert_eq!(sh.ok("ls -r /srv/app"), "config\nREADME.md\n");
+    assert_eq!(sh.ok("ls -r /srv/app"), "config\nbilling-svc\nREADME.md\n");
 
     let root = sh.ok("ls -ld /root");
     assert!(
-        root.starts_with("drwxr-xr-x ") && root.ends_with(" /root\n"),
+        root.starts_with("drwx------ ") && root.ends_with(" /root\n"),
         "{root}"
     );
     assert_eq!(root.lines().count(), 1);
@@ -874,7 +879,7 @@ fn test_ls_honours_flags_and_shows_plausible_owners() {
     );
     let tree = sh.ok("ls -R /srv");
     assert!(
-        tree.starts_with("/srv:\napp\n\n/srv/app:\nREADME.md\nconfig\n\n/srv/app/config:\n"),
+        tree.starts_with("/srv:\napp\n\n/srv/app:\nREADME.md\nbilling-svc\nconfig\n\n/srv/app/config:\n"),
         "{tree}"
     );
     for (cmd, stderr) in [
@@ -900,28 +905,29 @@ fn test_head_and_tail_read_signed_counts_and_common_flags() {
     let mut sh = Shell::new();
     let passwd = sh.vfs.read_file("/etc/passwd").expect("seeded").to_owned();
     let lines: Vec<&str> = passwd.split_inclusive('\n').collect();
+    let last = lines[lines.len() - 1];
     for (cmd, stdout) in [
         ("tail -n +2 /etc/passwd", lines[1..].concat()),
         ("tail -n+2 /etc/passwd", lines[1..].concat()),
         ("tail -n +0 /etc/passwd", passwd.clone()),
-        ("tail -n 2 /etc/passwd", lines[3..].concat()),
-        ("tail -n -2 /etc/passwd", lines[3..].concat()),
-        ("tail -2 /etc/passwd", lines[3..].concat()),
+        ("tail -n 2 /etc/passwd", lines[lines.len() - 2..].concat()),
+        ("tail -n -2 /etc/passwd", lines[lines.len() - 2..].concat()),
+        ("tail -2 /etc/passwd", lines[lines.len() - 2..].concat()),
         ("tail -c 5 /etc/passwd", "bash\n".to_owned()),
         ("tail -c +230 /etc/passwd", passwd[229..].to_owned()),
-        ("tail --lines=1 /etc/passwd", lines[4].to_owned()),
-        ("tail -1f /etc/passwd", lines[4].to_owned()),
+        ("tail --lines=1 /etc/passwd", last.to_owned()),
+        ("tail -1f /etc/passwd", last.to_owned()),
         ("tail -v -n 0 /etc/passwd", String::new()),
-        ("tail -fn1 /etc/passwd", lines[4].to_owned()),
+        ("tail -fn1 /etc/passwd", last.to_owned()),
         ("head -n 2 /etc/passwd", lines[..2].concat()),
         ("head -n +2 /etc/passwd", lines[..2].concat()),
-        ("head -n -1 /etc/passwd", lines[..4].concat()),
+        ("head -n -1 /etc/passwd", lines[..lines.len() - 1].concat()),
         ("head -c 4 /etc/passwd", "root".to_owned()),
         (
             "head -c -229 /etc/passwd",
             passwd[..passwd.len() - 229].to_owned(),
         ),
-        ("head --bytes=1K /etc/passwd", passwd.clone()),
+        ("head --bytes=1K /etc/passwd", passwd[..1024].to_owned()),
         (
             "head -qn1 /etc/passwd /etc/hostname",
             format!("{}prod-app-01\n", lines[0]),

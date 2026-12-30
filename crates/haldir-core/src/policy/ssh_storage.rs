@@ -26,7 +26,7 @@ impl Default for SshConfig {
         Self {
             enabled: true,
             listen_addr: "0.0.0.0:2222".to_owned(),
-            banner: "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13".to_owned(),
+            banner: "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.20".to_owned(),
             host_key_path: "data/ssh_host_ed25519_key".to_owned(),
             proxy_protocol_v2: false,
             reject_first_n_auth_attempts: 1,

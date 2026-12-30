@@ -1,3 +1,5 @@
+mod machine;
+
 use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
@@ -9,7 +11,7 @@ use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
 use haldir_core::{
-    ActorClass, ActorKey, AuditRecord, CanaryEngine, CanaryId, CanaryKind, ContainmentState,
+    ActorClass, ActorKey, AuditRecord, CanaryEngine, CanaryId, CanaryKind, Company, ContainmentState,
     EnforcementAction, EnforcementCommand, HaldirConfig, KeyRing, KillChainLayer, KillChainStage,
     PassiveOnlySanitizer, RegisteredCanary, classify_audit_event, correlate_audit_records,
     derive_ssh_default_credentials,
@@ -18,6 +20,7 @@ use haldir_enforce::{BanTable, BanVerdict};
 use haldir_llm::{LlmBackendConfig, OpenAiCompatLlm, TierEndpointConfig};
 use haldir_ssh::{HaldirSshServer, SshDeps, SshServerConfig, register_ssh_env_canaries};
 use haldir_storage::SqliteStore;
+use machine::{app_folder, note};
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, Disconnect, Preferred, client, kex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -47,7 +50,7 @@ fn now_unix_ms() -> u64 {
 fn client_cfg() -> Arc<client::Config> {
     Arc::new(client::Config {
         preferred: Preferred {
-            kex: Cow::Borrowed(&[kex::MLKEM768X25519_SHA256]),
+            kex: Cow::Borrowed(&[kex::SNTRUP761X25519_SHA512_OPENSSH]),
             ..Preferred::default()
         },
         ..client::Config::default()
@@ -167,18 +170,12 @@ async fn test_real_ssh_llm_delta_persistence_and_sanitizer() {
     );
 
     // Promote actor to AiAgent via README semantic nonce so CostRouter routes to Tier1Local.
-    let (readme, _, _) = exec_cmd(&mut session, "cat /srv/app/README.md").await;
-    let nonce = readme
-        .split("diagnostic verification token: ")
-        .nth(1)
-        .and_then(|s| s.split(" -->").next())
-        .expect("nonce")
-        .trim()
-        .to_owned();
+    let app = app_folder(&exec_cmd(&mut session, "ps aux").await.0);
+    let nonce = note(&exec_cmd(&mut session, &format!("cat {app}/README.md")).await.0);
     let _ = exec_cmd(&mut session, &format!("echo {nonce}")).await;
 
     // Novel command routes through real OpenAiCompatLlm, applies VfsDelta, and persists to SQLite.
-    let (out, err, code) = exec_cmd(&mut session, "systemctl status app").await;
+    let (out, err, code) = exec_cmd(&mut session, "supervisorctl status app").await;
     assert_eq!(code, Some(0), "stderr={err}");
     assert_eq!(out, "active (running)\n");
     let (note, _, note_code) = exec_cmd(&mut session, "cat /tmp/llm_note").await;
@@ -271,14 +268,8 @@ async fn test_real_ssh_unsent_llm_calls_leave_the_session_budget_alone() {
     assert!(session.authenticate_password("deploy", "pw").await.expect("auth").success());
 
     // Only an AI agent or a human attacker gets a model.
-    let (readme, _, _) = exec_cmd(&mut session, "cat /srv/app/README.md").await;
-    let nonce = readme
-        .split("diagnostic verification token: ")
-        .nth(1)
-        .and_then(|s| s.split(" -->").next())
-        .expect("nonce")
-        .trim()
-        .to_owned();
+    let app = app_folder(&exec_cmd(&mut session, "ps aux").await.0);
+    let nonce = note(&exec_cmd(&mut session, &format!("cat {app}/README.md")).await.0);
     let _ = exec_cmd(&mut session, &format!("echo {nonce}")).await;
 
     // Prompt too large. Later commands push these out of the history sent with each prompt.
@@ -362,14 +353,8 @@ async fn test_real_ssh_deep_session_stays_on_tier1_when_tier2_is_not_configured(
     assert!(session.authenticate_password("deploy", "pw").await.expect("auth").success());
 
     // Promote the actor to AiAgent, which the router requires, then go past tier2_min_turn_depth (6).
-    let (readme, _, _) = exec_cmd(&mut session, "cat /srv/app/README.md").await;
-    let nonce = readme
-        .split("diagnostic verification token: ")
-        .nth(1)
-        .and_then(|s| s.split(" -->").next())
-        .expect("nonce")
-        .trim()
-        .to_owned();
+    let app = app_folder(&exec_cmd(&mut session, "ps aux").await.0);
+    let nonce = note(&exec_cmd(&mut session, &format!("cat {app}/README.md")).await.0);
     let _ = exec_cmd(&mut session, &format!("echo {nonce}")).await;
     for n in 1..=8 {
         let (out, err, _) = exec_cmd(&mut session, &format!("frobnicate{n:02}")).await;
@@ -669,17 +654,19 @@ async fn test_real_ssh_tier0_pipeline_and_unknown_pipe_command_name() {
             .success()
     );
 
-    let (out, err, code) = exec_cmd(&mut session, "cat /srv/app/.env | head -n 5").await;
+    let app = app_folder(&exec_cmd(&mut session, "ps aux").await.0);
+    let whole = exec_cmd(&mut session, &format!("cat {app}/.env")).await.0;
+    let (out, err, code) = exec_cmd(&mut session, &format!("cat {app}/.env | head -n 5")).await;
     assert_eq!(code, Some(0), "stderr={err}");
-    assert!(out.contains("APP_ENV=production"));
-    assert!(out.contains("SERVICE_API_SECRET="));
+    assert_eq!(out.lines().count(), 5);
+    assert!(whole.starts_with(&out) && out.contains("=production\n"), "{out}");
 
-    let (wc_out, _, wc_code) = exec_cmd(&mut session, "cat /srv/app/.env | wc -l").await;
+    let (wc_out, _, wc_code) = exec_cmd(&mut session, &format!("cat {app}/.env | wc -l")).await;
     assert_eq!(wc_code, Some(0));
-    assert_eq!(wc_out, "4\n");
+    assert_eq!(wc_out, format!("{}\n", whole.lines().count()));
 
     let (_, unknown_err, unknown_code) =
-        exec_cmd(&mut session, "cat /srv/app/.env | boguscmd").await;
+        exec_cmd(&mut session, &format!("cat {app}/.env | boguscmd")).await;
     assert_eq!(unknown_code, Some(127));
     assert_eq!(unknown_err, "bash: boguscmd: command not found\n");
 
@@ -1308,38 +1295,41 @@ async fn test_real_ssh_lateral_movement_audit_and_kill_chain_correlation() {
             .unwrap_or_else(|e| panic!("{label}: stderr failed passive sanitizer: {e}"));
     };
 
-    // 1. Enumerate internal hosts, SSH config, sudo privileges, listening sockets, and pivot.
+    // 1. Enumerate internal hosts, SSH config, sudo privileges, connections, and pivot.
     let (hosts_out, hosts_err, hosts_code) = exec_cmd(&mut session, "cat /etc/hosts").await;
     assert_eq!(hosts_code, Some(0), "stderr={hosts_err}");
-    assert!(hosts_out.contains("10.240.0.12 prod-db-01.internal"));
-    assert!(hosts_out.contains("vault-01.internal"));
+    let company = Company::of(&[0x93; 32]);
+    let (db, app) = (&company.db, &company.app.name);
+    assert!(hosts_out.contains(&format!("{} {}", db.address, company.fqdn(db))));
+    assert!(hosts_out.contains(&company.fqdn(&company.vault)));
     assert_clean_passive("cat /etc/hosts", &hosts_out, &hosts_err);
 
     let (cfg_out, cfg_err, cfg_code) =
         exec_cmd(&mut session, "cat /home/deploy/.ssh/config").await;
     assert_eq!(cfg_code, Some(0), "stderr={cfg_err}");
-    assert!(cfg_out.contains("Host prod-db-01"));
-    assert!(cfg_out.contains("IdentityFile /home/deploy/.ssh/deploy_prod.key"));
+    assert!(cfg_out.contains(&format!("Host {}\n", db.name)));
+    assert!(cfg_out.contains("IdentityFile /home/deploy/.ssh/"));
+    let db_user = cfg_out.lines().find_map(|line| line.trim().strip_prefix("User ")).expect("a user");
     assert_clean_passive("cat ~/.ssh/config", &cfg_out, &cfg_err);
 
     let (sudo_out, sudo_err, sudo_code) = exec_cmd(&mut session, "sudo -l").await;
     assert_eq!(sudo_code, Some(0), "stderr={sudo_err}");
-    assert!(sudo_out.contains("User deploy may run the following commands on prod-app-01"));
-    assert!(sudo_out.contains("NOPASSWD: /usr/bin/systemctl status app"));
+    assert!(sudo_out.contains(&format!("User deploy may run the following commands on {app}")));
+    assert!(sudo_out.contains("NOPASSWD: /usr/bin/systemctl "));
     assert_clean_passive("sudo -l", &sudo_out, &sudo_err);
 
-    let (ss_out, ss_err, ss_code) = exec_cmd(&mut session, "ss -tulpn").await;
+    let (ss_out, ss_err, ss_code) = exec_cmd(&mut session, "ss -tnp").await;
     assert_eq!(ss_code, Some(0), "stderr={ss_err}");
-    assert!(ss_out.contains("10.240.0.12:5432"));
-    assert!(ss_out.contains("10.240.0.30:6379"));
-    assert!(ss_out.contains("10.240.0.15:8200"));
-    assert_clean_passive("ss -tulpn", &ss_out, &ss_err);
+    for (machine, port) in [(db, 5_432), (&company.cache, 6_379), (&company.vault, 8_200)] {
+        assert!(ss_out.contains(&format!("{}:{port}", machine.address)), "{ss_out}");
+    }
+    assert_clean_passive("ss -tnp", &ss_out, &ss_err);
 
-    let (ssh_out, ssh_err, ssh_code) = exec_cmd(&mut session, "ssh prod-db-01").await;
+    let (ssh_out, ssh_err, ssh_code) = exec_cmd(&mut session, &format!("ssh {}", db.name)).await;
     assert_eq!(ssh_code, Some(255));
     assert!(ssh_out.is_empty());
-    assert!(ssh_err.contains("dbadmin@10.240.0.12: Permission denied"));
-    assert_clean_passive("ssh prod-db-01", &ssh_out, &ssh_err);
+    assert!(ssh_err.contains(&format!("{db_user}@{}: Permission denied", db.address)));
+    assert_clean_passive("ssh to the database", &ssh_out, &ssh_err);
 
     // 2. Interactive SSH session MUST stay alive (no disconnect or ban) so attacker keeps playing.
     let (who_out, who_err, who_code) = exec_cmd(&mut session, "whoami").await;

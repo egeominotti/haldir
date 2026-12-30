@@ -1,12 +1,14 @@
 //! Real `russh` client sessions against a loopback `HaldirSshServer`: resource limits, public-key
 //! probes, channel lifecycle and shell behaviour that would otherwise give the honeypot away.
 
+mod machine;
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use haldir_core::{
-    ActorKey, CanaryEngine, CanaryId, CanaryKind, EnforcementAction, HaldirConfig, KeyRing, RegisteredCanary,
+    ActorKey, CanaryEngine, CanaryId, CanaryKind, Company, EnforcementAction, HaldirConfig, KeyRing, RegisteredCanary,
 };
 use haldir_enforce::{BanTable, BanVerdict};
 use haldir_ssh::{HaldirSshServer, SshDeps, SshServerConfig};
@@ -20,6 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
+const NODE_SECRET: [u8; 32] = [0x7A; 32];
 const LOCALHOST: ActorKey = ActorKey::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
 
 struct NoopClient;
@@ -92,17 +95,16 @@ impl Honeypot {
         let mut cfg = SshServerConfig::new(policy);
         cfg.auth_rejection_delay = Duration::from_millis(5);
         tune(&mut cfg);
+        let mut engine = CanaryEngine::new(KeyRing::new(1, [0x42u8; 32], vec![]), canaries);
+        engine.set_aws_account(Company::of(&NODE_SECRET).account);
         let server = HaldirSshServer::bind(
             cfg,
             SshDeps {
                 ban_table: Arc::clone(&ban_table),
-                canary_engine: Arc::new(CanaryEngine::new(
-                    KeyRing::new(1, [0x42u8; 32], vec![]),
-                    canaries,
-                )),
+                canary_engine: Arc::new(engine),
                 store: Some(store.clone()),
                 llm: None,
-                node_secret: [0x7Au8; 32],
+                node_secret: NODE_SECRET,
             },
         )
         .expect("bind ssh");
@@ -691,8 +693,8 @@ async fn test_real_ssh_sessions_fit_into_the_memory_of_the_service() {
         served
     };
     assert_eq!(served(None).await, 80);
-    assert_eq!(served(Some(512 << 20)).await, 70);
-    assert_eq!(served(Some(256 << 20)).await, 35);
+    assert_eq!(served(Some(512 << 20)).await, 48);
+    assert_eq!(served(Some(256 << 20)).await, 24);
 }
 
 #[tokio::test]
@@ -952,14 +954,18 @@ async fn test_real_ssh_every_pasted_line_runs() {
     assert_eq!(t.stdout.matches("AAAA").count(), 60 * 17 * 3800 / 4);
 
     // A stolen token on line 20 is still seen.
-    let (env, _, _) = exec(&mut session, "cat /srv/app/.env").await;
-    let token = env.lines().find_map(|l| l.strip_prefix("SERVICE_API_SECRET=")).expect("token");
+    let token = steal_key(&mut session).await;
     let mut shell = open_shell(&mut session, true).await;
     let script = format!("{}echo {token}\nexit\n", "pwd\n".repeat(19));
     shell.data(script.as_bytes()).await.expect("send token");
     assert!(collect(&mut shell, Duration::from_secs(5)).await.closed);
-    assert_eq!(pot.canary_trips().await, 1);
+    assert_eq!(pot.canary_trips().await, 2, "the file was read, then the key was used");
     pot.stop().await;
+}
+
+async fn steal_key(session: &mut client::Handle<NoopClient>) -> String {
+    let app = machine::app_folder(&exec(session, "ps aux").await.0);
+    machine::aws_key_id(&exec(session, &format!("cat {app}/.env")).await.0)
 }
 
 // ---- Shell behaviour -------------------------------------------------------------------------
@@ -1040,8 +1046,8 @@ async fn test_real_ssh_redirects_and_variables_reach_the_builtins() {
         ("ls /etc/hosts /etc/shadow 2>&1", "/etc/hosts\nls: Permission denied\n", "", 2),
         ("cat /etc/shadow 2>/tmp/e; cat /tmp/e", "cat: Permission denied\n", "", 0),
         // Several lines in one exec request run one after the other.
-        ("hostname\nwhoami\r\nls /nope 2>/dev/null\n", "prod-app-01\nroot\n", "", 2),
-        ("whoami\nhostname", "root\nprod-app-01\n", "", 0),
+        ("hostname\nwhoami\r\nls /nope 2>/dev/null\n", &format!("{hostname}root\n"), "", 2),
+        ("whoami\nhostname", &format!("root\n{hostname}"), "", 0),
         ("echo 'a\nb'", "a\nb\n", "", 0),
         ("cd /nope 2>/dev/null &&\necho a\n\nwhoami |\nwc -l | cat\necho c", "1\nc\n", "", 0),
         // Each redirection copies the overlay, so one command may only have a few.
@@ -1057,7 +1063,7 @@ async fn test_real_ssh_redirects_and_variables_reach_the_builtins() {
         ("boguscmd", "", "bash: boguscmd: command not found\n", 127),
         ("boguscmd 2>/dev/null", "", "", 127),
         ("boguscmd 2>&1", "bash: boguscmd: command not found\n", "", 127),
-        ("cat /srv/app/.env | boguscmd", "", "bash: boguscmd: command not found\n", 127),
+        ("cat /etc/hosts | boguscmd", "", "bash: boguscmd: command not found\n", 127),
     ] {
         let got = exec(&mut session, cmd).await;
         assert_eq!(got, (out.to_owned(), err.to_owned(), Some(code)), "`{cmd}`");
@@ -1094,8 +1100,9 @@ async fn test_real_ssh_persona_and_host_commands_survive_pipelines() {
         ("id | head -1", "uid=0(root) gid=0(root) groups=0(root)\n"),
         ("env | grep USER", "USER=root\n"),
         ("cat /etc/hosts | whoami", "root\n"),
-        ("hostname | cat", "prod-app-01\n"),
-        ("ss -tlnp | grep :22 | wc -l", "1\n"),
+        ("hostname | cat", &format!("{}\n", Company::of(&NODE_SECRET).app.name)),
+        // One for IPv4 and one for IPv6.
+        ("ss -tlnp | grep :22 | wc -l", "2\n"),
         ("ls / | cat | cat | cat | cat | grep etc", "etc\n"),
         ("cd /tmp | cat; pwd", "/root\n"),
         // Quoting a command name, a common way around filters, does not change who runs it.
@@ -1160,10 +1167,9 @@ async fn test_real_ssh_proxy_that_names_no_client_is_recorded_but_not_banned() {
     assert_eq!((pot.canary_trips().await, pot.verdict()), (1, BanVerdict::Allow), "a canary key");
 
     let mut session = pot.login("deploy").await;
-    let (env, _, _) = exec(&mut session, "cat /srv/app/.env").await;
-    let stolen = env.lines().find_map(|line| line.strip_prefix("SERVICE_API_SECRET=")).expect("canary").trim();
+    let stolen = steal_key(&mut session).await;
     let _ = exec(&mut session, &format!("echo {stolen}")).await;
-    assert_eq!((pot.canary_trips().await, pot.verdict()), (2, BanVerdict::Allow), "a canary in a command");
+    assert_eq!((pot.canary_trips().await, pot.verdict()), (3, BanVerdict::Allow), "a file with keys, and one of them in a command");
 
     let audits = pot.store.list_audit_events_async(16).await.expect("audits");
     let named = audits.iter().filter(|audit| audit.reason.starts_with("unnamed_client_of_proxy_")).count();

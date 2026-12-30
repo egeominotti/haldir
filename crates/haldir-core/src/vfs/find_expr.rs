@@ -1,13 +1,5 @@
 use super::glob::Glob;
-
-/// Accounts of the seeded `/etc/passwd`.
-const USERS: &[(&str, usize)] = &[
-    ("root", 0),
-    ("daemon", 1),
-    ("www-data", 33),
-    ("sshd", 105),
-    ("deploy", 1000),
-];
+use crate::Moment;
 
 /// A number as `find` takes it: `+n` means more than n, `-n` less than n.
 #[derive(Clone, Copy)]
@@ -54,6 +46,9 @@ pub(super) enum Expr {
     Size(Count, usize),
     Empty,
     Owner(Count),
+    /// Age in these units of seconds, and whether a part of a unit counts as a whole one.
+    Age(Count, u64, bool),
+    Newer(Moment),
     PermExact(u16),
     /// All of these bits are set.
     PermAll(u16),
@@ -73,8 +68,9 @@ pub(super) enum Expr {
 }
 
 impl Expr {
-    /// Reads a test that has a value. Fails with the message for a value it does not accept.
-    pub(super) fn parse_test(name: &str, value: &str) -> Result<Self, String> {
+    /// Reads a test that has a value, on a machine where `uid_of` knows the users. Fails with the
+    /// message for a value it does not accept.
+    pub(super) fn parse_test(name: &str, value: &str, uid_of: impl Fn(&str) -> Option<usize>) -> Result<Self, String> {
         let pattern = |fold: bool| {
             Glob::new(&if fold {
                 value.to_lowercase()
@@ -133,10 +129,7 @@ impl Expr {
                 }
             }
             "-user" | "-group" => {
-                let id = USERS
-                    .iter()
-                    .find(|(user, _)| *user == value)
-                    .map(|(_, id)| *id);
+                let id = uid_of(value);
                 let number = value.parse().ok().filter(|_| !value.starts_with('+'));
                 let Some(id) = id.or(number) else {
                     let what = if name == "-user" {
@@ -155,11 +148,12 @@ impl Expr {
                 Count::parse(value)
                     .ok_or_else(|| format!("non-numeric argument to {name}: '{value}'"))?,
             ),
-            // `ls` shows the same recent time for all files.
             _ => {
                 let age = Count::parse(value)
                     .ok_or_else(|| format!("invalid argument `{value}' to `{name}'"))?;
-                Self::Constant(age.holds(0))
+                let in_minutes = name.ends_with("min");
+                // Five seconds are less than one minute, but more than none.
+                Self::Age(age, if in_minutes { 60 } else { 86_400 }, in_minutes && age.sign != Some('-'))
             }
         })
     }

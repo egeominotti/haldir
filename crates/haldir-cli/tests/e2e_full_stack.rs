@@ -724,7 +724,8 @@ async fn test_e2e_full_attack_chain_ai_human_tetragon_and_restart() {
     let mut ssh1 = connect_ssh_with_proxy_v2(ssh_addr, Ipv4Addr::new(198, 51, 100, 55)).await;
     ssh_login(&mut ssh1).await;
     let _ = ssh_exec(&mut ssh1, "echo secret > /tmp/note").await;
-    let env_text = ssh_exec(&mut ssh1, "cat /srv/app/.env").await;
+    let dotenv = ssh_exec(&mut ssh1, "find / -name .env").await;
+    let env_text = ssh_exec(&mut ssh1, &format!("cat {}", dotenv.trim())).await;
     let akia = extract_akia(&env_text);
     assert!(akia.starts_with("AKIA"));
     let mut pty_chan = ssh1.channel_open_session().await.expect("open pty channel");

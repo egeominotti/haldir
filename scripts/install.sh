@@ -1984,6 +1984,8 @@ harden_systemd_data_dir() {
         "${data_dir%/}/haldir-peer.key" \
         "${data_dir%/}/haldir-mldsa65.sk" \
         "${data_dir%/}/ssh_host_ed25519_key" \
+        "${data_dir%/}/ssh_host_ecdsa_key" \
+        "${data_dir%/}/ssh_host_rsa_key" \
         "${data_dir%/}/haldir.db" \
         "${data_dir%/}/haldir.db-wal" \
         "${data_dir%/}/haldir.db-shm" \
@@ -2443,7 +2445,7 @@ do_doctor() {
     if [ -n "$doctor_data_dir" ] && [ -d "$doctor_data_dir" ]; then
         keys_checked=0
         keys_insecure=0
-        for secret_file in haldir-node.key haldir-mldsa65.sk ssh_host_ed25519_key; do
+        for secret_file in haldir-node.key haldir-mldsa65.sk ssh_host_ed25519_key ssh_host_ecdsa_key ssh_host_rsa_key; do
             key_path="${doctor_data_dir%/}/${secret_file}"
             if [ -e "$key_path" ]; then
                 keys_checked=$((keys_checked + 1))

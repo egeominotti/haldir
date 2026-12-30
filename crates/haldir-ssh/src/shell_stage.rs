@@ -1,12 +1,13 @@
-use haldir_core::{MAX_SHELL_OUTPUT_BYTES, SafeDeceptionPayload, app_service_status};
+use haldir_core::{MAX_SHELL_OUTPUT_BYTES, SafeDeceptionPayload};
 
 use crate::shell_parse::{ShellReply, sanitize_ssh_text};
 
-/// Commands the shell answers itself: `haldir-core` builtins and the session's own identity.
+/// Commands the shell answers itself: `haldir-core` builtins and the lines of the session.
 const LOCAL_COMMANDS: &[&str] = &[
     "pwd", "whoami", "id", "uname", "env", "ps", "cd", "ls", "cat", "echo", "mkdir", "touch",
     "rm", "cp", "mv", "grep", "find", "head", "tail", "wc", "hostname", "sudo", "ss", "netstat",
-    "ip", "ssh", "scp", "psql", "mysql", "redis-cli", "nc",
+    "ip", "ssh", "scp", "psql", "mysql", "redis-cli", "nc", "w", "who", "uptime", "last", "date",
+    "systemctl", "history",
 ];
 
 /// Where one output stream of a command goes.
@@ -212,11 +213,6 @@ fn variable_name(text: &str) -> Option<(&str, &str)> {
 /// Reply for a segment that nothing could run. `command not found` is said only of commands the
 /// shell does not have: an existing one used with unsupported syntax fails without a message.
 pub(crate) fn deterministic_not_found(segment: &str, allowed_origin: &str) -> ShellReply {
-    // The seeded README and `sudo -l` name this command, so it needs an answer without an LLM.
-    if let Some(status) = app_service_status(segment) {
-        let stdout = sanitize_ssh_text(status, allowed_origin, "");
-        return ShellReply { stdout, stderr: SafeDeceptionPayload::default(), exit_code: 0 };
-    }
     let unknown = split_unquoted_pipes(segment)
         .into_iter()
         .map(|text| match parse_stage(text) {

@@ -6,6 +6,7 @@ use russh::ChannelId;
 use russh::server::Session;
 
 use super::HaldirSshHandler;
+use crate::shell::Line;
 use crate::shell_parse::{
     PtyLineBuffer, SAFE_STDERR_FALLBACK, ShellReply, format_pty_crlf, sanitize_ssh_text,
 };
@@ -89,10 +90,10 @@ impl HaldirSshHandler {
             if matches!(trimmed, "exit" | "logout") {
                 return self.end_shell(channel, session);
             }
-            let reply = self
-                .shell
-                .execute_line(&self.state, &self.session_id, &self.actor_key, trimmed, had_typos)
-                .await;
+            let has_terminal = self.terminals.contains(&channel);
+            let line = Line { text: trimmed, has_typos: had_typos, has_terminal, is_typed: true };
+            let Some(shell) = self.shell.as_mut() else { return Ok(()) };
+            let reply = shell.execute_line(&self.state, &self.session_id, &self.actor_key, line).await;
             let state = Arc::clone(&self.state);
             let _running = state.held_memory.run_line().await;
             self.emit_pty_payload(channel, None, &reply.stdout, "", session)?;
@@ -117,11 +118,13 @@ impl HaldirSshHandler {
     pub(super) fn forget_channel(&mut self, channel: ChannelId) {
         self.active_channels.retain(|&id| id != channel);
         self.shells.retain(|shell| shell.id != channel);
+        self.terminals.retain(|&id| id != channel);
         self.output.close(channel);
     }
 
     pub(super) fn emit_prompt(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), russh::Error> {
-        let prompt = self.shell.prompt(&self.state.policy().http.allowed_origin);
+        let Some(shell) = self.shell.as_ref() else { return Ok(()) };
+        let prompt = shell.prompt(&self.state.policy().http.allowed_origin);
         self.output.send(channel, None, prompt.as_str().as_bytes().to_vec(), session)
     }
 

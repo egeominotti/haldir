@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use haldir_core::{RouterLimits, RouterState};
+use haldir_core::{Company, RouterLimits, RouterState, SshConfig};
+use russh::keys::PrivateKey;
 use russh::server::Config as RusshServerConfig;
 use russh::{MethodKind, MethodSet, SshId};
 use tokio::net::TcpListener;
@@ -14,13 +15,11 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
+use crate::algorithms::build_ssh_preferred;
 use crate::auth_policy::{MAX_AUTH_TRIES, SshAuthPolicy};
-use crate::config::{
-    SshDeps, SshError, SshServerConfig, build_ssh_preferred, derive_ssh_env_canaries,
-    register_ssh_env_canaries, ssh_env_aws_id,
-};
+use crate::config::{SshDeps, SshError, SshServerConfig, register_ssh_env_canaries, ssh_env_aws_id};
 use crate::connection::handle_connection;
-use crate::host_key::load_or_generate_host_key;
+use crate::host_key::{OtherHostKeys, load_or_generate_host_key};
 use crate::persist::{SshReloadHandle, SshState};
 use crate::session_limits::{HeldMemory, SessionsPerIp, prepare_socket};
 
@@ -28,10 +27,29 @@ const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const PRE_AUTH_CONN_HEADROOM: usize = 64;
 
+/// What a connection is offered: the banner, the methods of its version, and these host keys.
+fn russh_config(ssh: &SshConfig, auth_rejection_delay: Duration, keys: Vec<PrivateKey>) -> RusshServerConfig {
+    RusshServerConfig {
+        server_id: SshId::Standard(Cow::Owned(ssh.banner.clone())),
+        methods: MethodSet::from(&[MethodKind::Password, MethodKind::PublicKey][..]),
+        auth_rejection_time: auth_rejection_delay,
+        auth_rejection_time_initial: Some(Duration::ZERO),
+        keys,
+        preferred: build_ssh_preferred(&ssh.banner),
+        inactivity_timeout: Some(Duration::from_secs(ssh.max_session_duration_secs)),
+        window_size: 256 * 1024,
+        maximum_packet_size: 32 * 1024,
+        channel_buffer_size: 16,
+        max_auth_attempts: MAX_AUTH_TRIES as usize,
+        nodelay: true,
+        ..RusshServerConfig::default()
+    }
+}
+
 /// Stateful post-quantum SSH honeypot and slow-banner tarpit listener.
 pub struct HaldirSshServer {
     state: Arc<SshState>,
-    russh_config: Arc<RusshServerConfig>,
+    russh_config: Arc<ArcSwap<RusshServerConfig>>,
     listener: StdTcpListener,
     local_addr: SocketAddr,
     proxy_v2_read_timeout: Duration,
@@ -39,7 +57,7 @@ pub struct HaldirSshServer {
 }
 
 impl HaldirSshServer {
-    /// Validates configuration, loads or generates the persistent Ed25519 host key,
+    /// Validates configuration, loads or generates the persistent host keys,
     /// registers SSH `.env`/`README.md` canaries, and binds the TCP listener.
     pub fn bind(cfg: SshServerConfig, deps: SshDeps) -> Result<Self, SshError> {
         cfg.policy
@@ -57,12 +75,20 @@ impl HaldirSshServer {
             ));
         }
 
-        let host_key = load_or_generate_host_key(Path::new(&cfg.policy.ssh.host_key_path))?;
+        let host_key_path = Path::new(&cfg.policy.ssh.host_key_path);
+        let host_key = load_or_generate_host_key(host_key_path)?;
+        let others = OtherHostKeys::beside(host_key_path, &host_key.algorithm());
+        let mut host_keys = others.at_once();
+        host_keys.push(host_key);
+        let ssh = cfg.policy.ssh.clone();
+        let auth_rejection_delay = cfg.auth_rejection_delay;
+        let offer = move |keys| Arc::new(russh_config(&ssh, auth_rejection_delay, keys));
+        let russh_config = Arc::new(ArcSwap::new(offer(host_keys.clone())));
 
         let aws_id = ssh_env_aws_id(&deps.node_secret);
-        let (canary_engine, env_canaries) = if deps.canary_engine.has_canary(aws_id) {
-            let env_canaries = derive_ssh_env_canaries(&deps.canary_engine, &deps.node_secret);
-            (Arc::clone(&deps.canary_engine), env_canaries)
+        // Older versions planted this key for everybody. Who still has it is recognised.
+        let canary_engine = if deps.canary_engine.has_canary(aws_id) {
+            Arc::clone(&deps.canary_engine)
         } else {
             let mut cloned = (*deps.canary_engine).clone();
             let env_canaries = register_ssh_env_canaries(&mut cloned, &deps.node_secret);
@@ -71,24 +97,7 @@ impl HaldirSshServer {
             {
                 warn!(error = %err, "failed to persist newly registered SSH .env canary");
             }
-            (Arc::new(cloned), env_canaries)
-        };
-
-        let methods = MethodSet::from(&[MethodKind::Password, MethodKind::PublicKey][..]);
-        let russh_config = RusshServerConfig {
-            server_id: SshId::Standard(Cow::Owned(cfg.policy.ssh.banner.clone())),
-            methods,
-            auth_rejection_time: cfg.auth_rejection_delay,
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            keys: vec![host_key],
-            preferred: build_ssh_preferred(),
-            inactivity_timeout: Some(Duration::from_secs(cfg.policy.ssh.max_session_duration_secs)),
-            window_size: 256 * 1024,
-            maximum_packet_size: 32 * 1024,
-            channel_buffer_size: 16,
-            max_auth_attempts: MAX_AUTH_TRIES as usize,
-            nodelay: true,
-            ..RusshServerConfig::default()
+            Arc::new(cloned)
         };
 
         let listener = StdTcpListener::bind(&cfg.policy.ssh.listen_addr).map_err(|source| {
@@ -99,6 +108,19 @@ impl HaldirSshServer {
         })?;
         listener.set_nonblocking(true)?;
         let local_addr = listener.local_addr()?;
+        if others.lacks_rsa() {
+            // Connections before that see a server without an RSA key, once in the life of a node.
+            let offered = Arc::clone(&russh_config);
+            let make = move || {
+                if let Some(rsa) = others.make_rsa() {
+                    host_keys.push(rsa);
+                    offered.store(offer(host_keys));
+                }
+            };
+            if let Err(err) = std::thread::Builder::new().name("ssh-rsa-key".to_owned()).spawn(make) {
+                warn!(error = %err, "SSH runs without an RSA host key until the next start");
+            }
+        }
 
         let max_connections = cfg
             .max_connections
@@ -121,7 +143,7 @@ impl HaldirSshServer {
             ban_table: deps.ban_table,
             canary_engine: Arc::new(ArcSwap::new(canary_engine)),
             node_secret: deps.node_secret,
-            env_canaries,
+            company: Arc::new(Company::of(&deps.node_secret)),
             store: deps.store,
             llm: deps.llm,
             router: Arc::new(Mutex::new(RouterState::new(router_limits))),
@@ -135,7 +157,7 @@ impl HaldirSshServer {
 
         Ok(Self {
             state,
-            russh_config: Arc::new(russh_config),
+            russh_config,
             listener,
             local_addr,
             proxy_v2_read_timeout: cfg.proxy_v2_read_timeout,
@@ -188,7 +210,7 @@ impl HaldirSshServer {
                     };
                     prepare_socket(&stream);
                     let state = Arc::clone(&self.state);
-                    let russh_cfg = Arc::clone(&self.russh_config);
+                    let russh_cfg = self.russh_config.load_full();
                     let conn_shutdown = shutdown_rx.clone();
                     let proxy_timeout = self.proxy_v2_read_timeout;
                     conns.spawn(async move {
