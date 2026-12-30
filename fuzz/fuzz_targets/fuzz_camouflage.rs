@@ -32,10 +32,13 @@ fuzz_target!(|data: &[u8]| {
         Some(profile),
     );
 
+    let (candidate_path, query) = candidate_path.split_once('?').unwrap_or((candidate_path, ""));
+    let now_ms = u64::from_le_bytes(std::array::from_fn(|i| data.get(i).copied().unwrap_or(0)));
     if let Ok(path) = normalize_path(candidate_path).or_else(|_| normalize_path("/catalog/item")) {
-        let html = tarpit.generate_http_node("fuzz-session", &path, false);
-        let json = tarpit.generate_http_node("fuzz-session", &path, true);
-        assert!(!html.content_type.is_empty());
-        assert!(!json.content_type.is_empty());
+        for now_ms in [now_ms, now_ms % 4_102_444_800_000] {
+            for is_json in [false, true] {
+                assert!(!tarpit.page(&path, query, is_json, now_ms).content_type.is_empty());
+            }
+        }
     }
 });

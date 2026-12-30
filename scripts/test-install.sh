@@ -60,9 +60,9 @@ if grep -n '\[:[a-z]*:\]' "${INSTALL_SH}"; then fail "a character class that old
 
 # 3. CLI help, dry-run, and dry-run --systemd assertions.
 help_out="$("${INSTALL_SH}" --help)"
-printf '%s\n' "${help_out}" | grep -q 'egeominotti/haldir' || fail "--help missing repo name"
+grep -q 'egeominotti/haldir' <<<"${help_out}" || fail "--help missing repo name"
 dry_out="$("${INSTALL_SH}" --dry-run --version 0.1.0 --bin-dir "${TMP_ROOT}/dry")"
-printf '%s\n' "${dry_out}" | grep -qF "${ARCHIVE_NAME}" || fail "--dry-run missing archive name"
+grep -qF "${ARCHIVE_NAME}" <<<"${dry_out}" || fail "--dry-run missing archive name"
 unit_out="$("${INSTALL_SH}" --dry-run --systemd --version 0.1.0)"
 # In a container 50% would be half of the host.
 proc='ProcSubset=pid' memory='MemoryMax=50%'
@@ -97,7 +97,7 @@ for key in \
     "${memory}" \
     'TasksMax=256'
 do
-    printf '%s\n' "${unit_out}" | grep -qF "${key}" || fail "--dry-run --systemd missing '${key}'"
+    grep -qF "${key}" <<<"${unit_out}" || fail "--dry-run --systemd missing '${key}'"
 done
 pass "--help, --dry-run, and --dry-run --systemd hardening keys"
 
@@ -244,7 +244,7 @@ grep -qF "# haldir" "${FAKE_HOME}/.zshrc" || fail "expected # haldir entry in .z
 # Idempotent second run reports Already up to date and does not duplicate .zshrc line.
 out_idemp="$(HOME="${FAKE_HOME}" SHELL="/bin/zsh" HALDIR_DOWNLOAD_BASE="${BASE_URL}" \
     "${INSTALL_SH}" --version 0.1.0 --bin-dir "${TEST_BIN_DIR}")"
-printf '%s\n' "${out_idemp}" | grep -q "Already up to date" || fail "expected 'Already up to date' on second run"
+grep -q "Already up to date" <<<"${out_idemp}" || fail "expected 'Already up to date' on second run"
 [[ "$(grep -c '# haldir' "${FAKE_HOME}/.zshrc")" -eq 1 ]] || fail "duplicate # haldir entries in .zshrc"
 
 # Installing into another directory has to reach PATH too, and so has switching back.
@@ -308,7 +308,7 @@ mkdir -p "${EXACT_BIN_DIR}"
 printf '#!/bin/sh\necho "haldir 0.1.0-beta.1"\n' > "${EXACT_BIN_DIR}/haldir"
 chmod 0755 "${EXACT_BIN_DIR}/haldir"
 out_exact="$(HALDIR_DOWNLOAD_BASE="${BASE_URL}" "${INSTALL_SH}" --version 0.1.0 --no-modify-path --bin-dir "${EXACT_BIN_DIR}")"
-if printf '%s\n' "${out_exact}" | grep -q "Already up to date"; then
+if grep -q "Already up to date" <<<"${out_exact}"; then
     fail "substring match falsely treated 'haldir 0.1.0-beta.1' as up to date for 0.1.0"
 fi
 [[ "$("${EXACT_BIN_DIR}/haldir" --version)" == "haldir 0.1.0" ]] || fail "expected upgrade from 0.1.0-beta.1 to 0.1.0"
@@ -349,24 +349,24 @@ pass "systemd existing-key safety guard and POSIX glibc loader check"
 
 # 10. --profile & --libc validation, --help completeness, and updated Next steps.
 for flag in '--auto' '--peer-bundle' '--profile' '--libc' '--proxy' '--print-proxy' '--proxy-out' '--offline-dir' '--rollback' '--doctor' '--json' 'HALDIR_PROFILE' 'HALDIR_LIBC' 'HALDIR_PROXY' 'HALDIR_OFFLINE_DIR'; do
-    printf '%s\n' "${help_out}" | grep -qF -- "${flag}" || fail "--help missing '${flag}'"
+    grep -qF -- "${flag}" <<<"${help_out}" || fail "--help missing '${flag}'"
 done
 if [[ "$(uname -s)" == "Linux" ]]; then
     libc_glibc="$("${INSTALL_SH}" --dry-run --libc glibc --version 0.1.0 --bin-dir "${TMP_ROOT}/dry-glibc")"
-    printf '%s\n' "${libc_glibc}" | grep -qF "${BIN_NAME%-musl}.tar.gz" || fail "--libc glibc did not select glibc archive"
+    grep -qF "${BIN_NAME%-musl}.tar.gz" <<<"${libc_glibc}" || fail "--libc glibc did not select glibc archive"
     libc_musl="$("${INSTALL_SH}" --dry-run --libc musl --version 0.1.0 --bin-dir "${TMP_ROOT}/dry-musl")"
-    printf '%s\n' "${libc_musl}" | grep -qF "${BIN_NAME}.tar.gz" || fail "--libc musl did not select static musl archive"
+    grep -qF "${BIN_NAME}.tar.gz" <<<"${libc_musl}" || fail "--libc musl did not select static musl archive"
     if "${INSTALL_SH}" --dry-run --libc bogus --version 0.1.0 >/dev/null 2>&1; then
         fail "expected invalid --libc bogus to fail"
     fi
 fi
 for prof in default wordpress api mcp k8s; do
     prof_out="$("${INSTALL_SH}" --dry-run --profile "${prof}" --version 0.1.0 --bin-dir "${TMP_ROOT}/dry-prof-${prof}")"
-    printf '%s\n' "${prof_out}" | grep -qF "Profile" || fail "--dry-run --profile ${prof} missing Profile line"
-    printf '%s\n' "${prof_out}" | grep -qF "${prof}" || fail "--dry-run --profile ${prof} missing '${prof}'"
+    grep -qF "Profile" <<<"${prof_out}" || fail "--dry-run --profile ${prof} missing Profile line"
+    grep -qF "${prof}" <<<"${prof_out}" || fail "--dry-run --profile ${prof} missing '${prof}'"
 done
 env_prof_out="$(HALDIR_PROFILE="mcp" "${INSTALL_SH}" --dry-run --version 0.1.0 --bin-dir "${TMP_ROOT}/dry-prof-env")"
-printf '%s\n' "${env_prof_out}" | grep -qF "mcp" || fail "HALDIR_PROFILE=mcp missing from --dry-run output"
+grep -qF "mcp" <<<"${env_prof_out}" || fail "HALDIR_PROFILE=mcp missing from --dry-run output"
 if "${INSTALL_SH}" --dry-run --profile bogus --version 0.1.0 >/dev/null 2>&1; then
     fail "expected invalid --profile bogus to fail"
 fi
@@ -382,9 +382,9 @@ for expected_step in \
     'haldir top' \
     'haldir report'
 do
-    printf '%s\n' "${next_out}" | grep -qF "${expected_step}" || fail "Next steps missing '${expected_step}'"
+    grep -qF "${expected_step}" <<<"${next_out}" || fail "Next steps missing '${expected_step}'"
 done
-if printf '%s\n' "${next_out}" | grep -qF 'haldir sim --seeds 100'; then
+if grep -qF 'haldir sim --seeds 100' <<<"${next_out}"; then
     fail "Next steps still contains stale 'haldir sim --seeds 100'"
 fi
 pass "--profile validation (default/wordpress/api/mcp/k8s + reject bogus) and updated Next steps"
@@ -550,7 +550,7 @@ grep -qF "Insecure key permissions" "${TMP_ROOT}/doc-warn.err" || fail "--doctor
 
 chmod 0600 "${DOC_DATA}/haldir-node.key"
 doc_ok_out="$(cd "${DOC_CWD}" && "${INSTALL_SH}" --doctor --bin-dir "${DOC_BIN}" --config "${DOC_GOOD_CFG}" 2>"${TMP_ROOT}/doc-clean.err")"
-printf '%s\n' "${doc_ok_out}" | grep -qF "mode-0600 safe" || fail "--doctor did not confirm mode-0600 safe key"
+grep -qF "mode-0600 safe" <<<"${doc_ok_out}" || fail "--doctor did not confirm mode-0600 safe key"
 if grep -qF "Insecure key permissions" "${TMP_ROOT}/doc-clean.err"; then
     fail "--doctor falsely warned on mode 0600 key"
 fi
@@ -689,8 +689,8 @@ pass "--json verified for install, offline-dir, rollback, doctor (ok+err), dry-r
 
 # 14b. --profile auto resolution + --dry-run --profile auto.
 auto_dry_out="$("${INSTALL_SH}" --dry-run --profile auto --version 0.1.0 --bin-dir "${TMP_ROOT}/dry-prof-auto")"
-printf '%s\n' "${auto_dry_out}" | grep -qF "Profile" || fail "--dry-run --profile auto missing Profile line"
-printf '%s\n' "${auto_dry_out}" | grep -qF "(auto-detected)" || fail "--dry-run --profile auto missing '(auto-detected)'"
+grep -qF "Profile" <<<"${auto_dry_out}" || fail "--dry-run --profile auto missing Profile line"
+grep -qF "(auto-detected)" <<<"${auto_dry_out}" || fail "--dry-run --profile auto missing '(auto-detected)'"
 
 auto_json="$(HALDIR_PROFILE="auto" "${INSTALL_SH}" --dry-run --version 0.1.0 --bin-dir "${TMP_ROOT}/dry-prof-auto-json" --json)"
 python3 - "${auto_json}" <<'PY'
@@ -764,46 +764,46 @@ for token in \
     'proxy_set_header Connection $haldir_connection;' \
     'return 403'
 do
-    printf '%s\n' "${nginx_snip}" | grep -qF -- "${token}" || fail "--print-proxy nginx missing '${token}'"
+    grep -qF -- "${token}" <<<"${nginx_snip}" || fail "--print-proxy nginx missing '${token}'"
 done
-if printf '%s\n' "${nginx_snip}" | grep -qF '$http_x_haldir_action'; then
+if grep -qF '$http_x_haldir_action' <<<"${nginx_snip}"; then
     fail "--print-proxy nginx must NEVER reference client-spoofable \$http_x_haldir_action"
 fi
 
 caddy_snip="$("${INSTALL_SH}" --print-proxy caddy)"
 for token in '@haldir_check' 'forward_auth @haldir_check 127.0.0.1:9091' 'uri /_haldir/check' 'copy_headers Link X-Request-Id' '+Link {http.request.header.Link}' '?X-Request-Id {http.request.header.X-Request-Id}' 'X-Original-URI {uri}' 'header_up X-Original-Method {method}' '{client_ip}' '@tarpit' 'flush_interval -1' '127.0.0.1:8080' '@blocked' '403' 'handle_errors' 'vars haldir_state asking' 'vars haldir_state answered' 'response_header_timeout 250ms' 'request_header @haldir_ws Connection Upgrade' 'request_header @haldir_not_ws -Connection'; do
-    printf '%s\n' "${caddy_snip}" | grep -qF -- "${token}" || fail "--print-proxy caddy missing '${token}'"
+    grep -qF -- "${token}" <<<"${caddy_snip}" || fail "--print-proxy caddy missing '${token}'"
 done
 
 traefik_snip="$("${INSTALL_SH}" --print-proxy traefik)"
 for token in '127.0.0.1:9091/_haldir/check?tarpit_status=418' 'authResponseHeaders:' '- "Link"' '- "X-Request-Id"' 'haldir-tarpit-svc' '127.0.0.1:8080' 'does NOT fail open' 'X-Original-URI: ""' 'X-Original-Method: ""' 'app-websocket-router:' 'Connection: "Upgrade"'; do
-    printf '%s\n' "${traefik_snip}" | grep -qF -- "${token}" || fail "--print-proxy traefik missing '${token}'"
+    grep -qF -- "${token}" <<<"${traefik_snip}" || fail "--print-proxy traefik missing '${token}'"
 done
 
 envoy_snip="$("${INSTALL_SH}" --print-proxy envoy)"
 for token in 'failure_mode_allow: true' 'envoy.filters.http.ext_authz' 'http://127.0.0.1:9091' 'path_prefix: /_haldir/check' 'allowed_upstream_headers:' 'allowed_client_headers_on_success:' 'exact: link' 'exact: x-request-id' 'port_value: 9091' 'port_value: 8080' 'upgrade_type: websocket'; do
-    printf '%s\n' "${envoy_snip}" | grep -qF -- "${token}" || fail "--print-proxy envoy missing '${token}'"
+    grep -qF -- "${token}" <<<"${envoy_snip}" || fail "--print-proxy envoy missing '${token}'"
 done
-if printf '%s\n' "${envoy_snip}" | grep -qE 'allowed_client_headers:|exact:[[:space:]]*x-haldir-(decision|action)'; then
+if grep -qE 'allowed_client_headers:|exact:[[:space:]]*x-haldir-(decision|action)' <<<"${envoy_snip}"; then
     fail "--print-proxy envoy must NEVER expose x-haldir-* headers via allowed_client_headers"
 fi
 
 haproxy_snip="$("${INSTALL_SH}" --print-proxy haproxy)"
 for token in '127.0.0.1:9091' '127.0.0.1:8080' 'send-proxy-v2' 'deny_status 403' 'http-response add-header Link' 'http-response set-header X-Request-Id' 'httpclient.retries 0' 'http-reuse never' '#lua core.register_action("haldir_check"' 'headers["x-original-method"] = { txn.sf:method() }' 'http-request set-header Connection Upgrade if' 'timeout tunnel  1h'; do
-    printf '%s\n' "${haproxy_snip}" | grep -qF -- "${token}" || fail "--print-proxy haproxy missing '${token}'"
+    grep -qF -- "${token}" <<<"${haproxy_snip}" || fail "--print-proxy haproxy missing '${token}'"
 done
 
 k8s_snip="$("${INSTALL_SH}" --print-proxy k8s)"
 for token in ':9091/_haldir/check' 'auth_request /_haldir/check;' 'internal;' 'nginx.ingress.kubernetes.io/proxy-buffering: "off"' 'proxy_set_header X-Original-URI $request_uri;' 'proxy_set_header X-Haldir-Client-IP $remote_addr;' '$upstream_http_x_haldir_action' '$upstream_http_link' '$upstream_http_x_request_id' 'add_header Link $haldir_link always;' 'add_header X-Request-Id $haldir_req_id always;' 'proxy_buffering off;' ':8080' '@haldir_denied' 'error_page 500 502 503 504 = @haldir_no_answer;' 'location @haldir_no_answer' 'proxy_set_header X-Original-Method $request_method;'; do
-    printf '%s\n' "${k8s_snip}" | grep -qF -- "${token}" || fail "--print-proxy k8s missing '${token}'"
+    grep -qF -- "${token}" <<<"${k8s_snip}" || fail "--print-proxy k8s missing '${token}'"
 done
-if printf '%s\n' "${k8s_snip}" | grep -qF '$http_x_haldir_action'; then
+if grep -qF '$http_x_haldir_action' <<<"${k8s_snip}"; then
     fail "--print-proxy k8s must NEVER reference client-spoofable \$http_x_haldir_action"
 fi
 
 apache_snip="$("${INSTALL_SH}" --print-proxy apache)"
 for token in 'ProxyPreserveHost On' 'RequestHeader unset Connection' 'RequestHeader unset X-JA4' 'RequestHeader set X-Haldir-Client-IP' 'http://127.0.0.1:8080/' 'flushpackets=on' 'status=+H' 'Proxy100Continue Off' 'upgrade=websocket'; do
-    printf '%s\n' "${apache_snip}" | grep -qF -- "${token}" || fail "--print-proxy apache missing '${token}'"
+    grep -qF -- "${token}" <<<"${apache_snip}" || fail "--print-proxy apache missing '${token}'"
 done
 
 for pair in \
@@ -839,7 +839,7 @@ pass "--print-proxy verified for all 7 proxies (nginx/caddy/apache/traefik/envoy
 # 14d. --proxy all --proxy-out <tmpdir> (dry-run + offline), single/none, and detect_proxy().
 PROXY_ALL_DIR="${TMP_ROOT}/proxy-all-dry"
 proxy_all_out="$("${INSTALL_SH}" --dry-run --proxy all --proxy-out "${PROXY_ALL_DIR}" --version 0.1.0)"
-printf '%s\n' "${proxy_all_out}" | grep -qF "7 snippets" || fail "--proxy all --proxy-out missing '7 snippets' step"
+grep -qF "7 snippets" <<<"${proxy_all_out}" || fail "--proxy all --proxy-out missing '7 snippets' step"
 for pname in nginx caddy apache traefik envoy haproxy k8s; do
     pfile="${PROXY_ALL_DIR}/${pname}.conf"
     [[ -s "${pfile}" ]] || fail "missing or empty proxy snippet '${pfile}'"
@@ -911,7 +911,7 @@ PY
 
 in_path_out="$(PATH="${PATH_HINT_BIN}:${PATH}" HOME="${PATH_HINT_HOME}" HALDIR_DOWNLOAD_BASE="${BASE_URL}" \
     "${INSTALL_SH}" --version 0.1.0 --no-modify-path --bin-dir "${PATH_HINT_BIN}")"
-if printf '%s\n' "${in_path_out}" | grep -qF 'export PATH='; then
+if grep -qF 'export PATH=' <<<"${in_path_out}"; then
     fail "Next steps printed export PATH= even though BIN_DIR was already in PATH"
 fi
 
@@ -923,7 +923,7 @@ for token in \
     'haldir top' \
     'haldir report'
 do
-    printf '%s\n' "${systemd_next}" | grep -qF -- "${token}" || fail "--systemd Next steps missing '${token}'"
+    grep -qF -- "${token}" <<<"${systemd_next}" || fail "--systemd Next steps missing '${token}'"
 done
 pass "Zero-friction PATH hint (immediate haldir top --demo) and --systemd proxy Next steps UX"
 
@@ -979,21 +979,21 @@ admin_listen_addr = "127.0.0.1:${HEALTH_PORT}"
 EOF
 
 healthz_out="$(sh -eu -c ". \"${INSTALL_LIB}\"; QUIET=0; check_systemd_health \"${HEALTH_CFG}\"")"
-printf '%s\n' "${healthz_out}" | grep -qF "/healthz)" || fail "check_systemd_health did not prefer /healthz: ${healthz_out}"
+grep -qF "/healthz)" <<<"${healthz_out}" || fail "check_systemd_health did not prefer /healthz: ${healthz_out}"
 
 # A failed probe fails the install, so a proxy setting or other valid TOML must not cause one.
 printf "[http] # control plane\nadmin_listen_addr = '127.0.0.1:%s'\n" "${HEALTH_PORT}" > "${TMP_ROOT}/health-literal.toml"
 literal_out="$(http_proxy="http://127.0.0.1:1" sh -eu -c ". \"${INSTALL_LIB}\"; QUIET=0; sleep() { :; }; check_systemd_health \"${TMP_ROOT}/health-literal.toml\"" 2>&1)"
-printf '%s\n' "${literal_out}" | grep -qF "/healthz)" || fail "healthy service reported as down: ${literal_out}"
+grep -qF "/healthz)" <<<"${literal_out}" || fail "healthy service reported as down: ${literal_out}"
 
 printf 'metrics_only' > "${HEALTH_MODE_FILE}"
 metrics_fb_out="$(sh -eu -c ". \"${INSTALL_LIB}\"; QUIET=0; check_systemd_health \"${HEALTH_CFG}\"")"
-printf '%s\n' "${metrics_fb_out}" | grep -qF "/metrics)" || fail "check_systemd_health did not fall back to /metrics: ${metrics_fb_out}"
+grep -qF "/metrics)" <<<"${metrics_fb_out}" || fail "check_systemd_health did not fall back to /metrics: ${metrics_fb_out}"
 
 # Prometheus listens on 9090 by default: its 200 answers must not pass for a running Haldir.
 printf 'foreign' > "${HEALTH_MODE_FILE}"
 foreign_out="$(sh -eu -c ". \"${INSTALL_LIB}\"; QUIET=0; sleep() { :; }; check_systemd_health \"${HEALTH_CFG}\"" 2>&1)"
-if printf '%s\n' "${foreign_out}" | grep -qF "haldir.service active"; then
+if grep -qF "haldir.service active" <<<"${foreign_out}"; then
     fail "check_systemd_health accepted another service on the admin port: ${foreign_out}"
 fi
 kill "${HEALTH_PID}" 2>/dev/null || true
@@ -1064,8 +1064,8 @@ for key in 'AmbientCapabilities=CAP_NET_ADMIN' 'CapabilityBoundingSet=CAP_NET_AD
     grep -qxF "${key}" "${NFT_CONF}" || fail "nftables drop-in misses '${key}'"
 done
 rendered="$(nft_run "show_rendered_units")"
-printf '%s\n' "${rendered}" | grep -qF "Rendered systemd drop-in (${NFT_CONF})" || fail "--dry-run hides the nftables drop-in"
-if printf '%s\n' "${unit_out}" | grep -q 'CAP_NET_ADMIN\|AF_NETLINK'; then
+grep -qF "Rendered systemd drop-in (${NFT_CONF})" <<<"${rendered}" || fail "--dry-run hides the nftables drop-in"
+if grep -q 'CAP_NET_ADMIN\|AF_NETLINK' <<<"${unit_out}"; then
     fail "the default unit grants more than before"
 fi
 for other in '' 'firewall_backend = "none"\n' 'firewall_backend = "nftables"\n' 'firewall_backend = "nftables"\nfirewall_dry_run = true\n' '# firewall_backend = "nftables"\nfirewall_dry_run = false\n' '[other]\nfirewall_backend = "nftables"\nfirewall_dry_run = false\n'; do

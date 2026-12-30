@@ -23,6 +23,8 @@ Design: `docs/superpowers/specs/2026-12-30-decoys-that-hold-design.md`. Three st
 - **What a client may cost before it logs in is a limit of its own.** `russh` tells nobody that it signs, so the stream counts what the server says (`proxy_io.rs`).
 - **Decoys share the runtime with the website.** A question to a fake database that computed for 11 s stopped the proxy as well, and 574 bytes took 519 MB. A review found both, after 1,900 green tests: every loop and every allocation that a stranger can enlarge needs a limit that is checked first, and a test with the worst input of each function.
 - **A failing end-to-end domain is first run against the last release.** `D11` failed there too: it still expected a ban for the destination of a killed connection, which had been removed on purpose.
+- **Code that nothing compiles rots.** Two fuzz targets called functions that were gone. CI compiles all of them now, and the first run of a repaired one found a subtraction that a clock of 1970 broke.
+- **`printf … | grep -q` with `pipefail` fails now and then**, because `grep` leaves first. The scripts use `grep -q … <<<"$text"`.
 - **Not hidden, and known:** see "Known limits" in `CHANGELOG.md`.
 
 ## `haldir top` Designed Again (`v0.3.18`)

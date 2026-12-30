@@ -226,3 +226,14 @@ fn no_file_is_the_same_on_two_nodes() {
         assert_eq!(texts.len(), usize::from(NODES), "{file}");
     }
 }
+
+/// A machine without a battery for its clock starts in 1970.
+#[test]
+fn a_clock_that_is_wrong_stops_no_answer() {
+    for n in 0..NODES {
+        for now_ms in [0, 1_000, 90_000_000, 40 * 86_400_000, u64::MAX / 1_000, u64::MAX] {
+            for uri in FILES { assert!(!node(n).at(now_ms, ExploitTrapKind::SecretFileProbe, uri).body.as_str().is_empty(), "{uri} at {now_ms}"); }
+            for kind in ALL_EXPLOIT_TRAP_KINDS { assert!(!node(n).at(now_ms, kind, "/x?id=1").body.as_str().is_empty(), "{kind:?} at {now_ms}"); }
+        }
+    }
+}

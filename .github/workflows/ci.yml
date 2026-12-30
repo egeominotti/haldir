@@ -334,6 +334,11 @@ jobs:
           print(f"Verified {len(bins)} fuzz targets: {bins}")
           '
 
+      - name: Compile the fuzz targets
+        run: |
+          cp Cargo.lock fuzz/Cargo.lock
+          cargo check --manifest-path fuzz/Cargo.toml --bins
+
   mutation-testing:
     name: Mutation Testing (Diff-Scoped)
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'

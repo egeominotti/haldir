@@ -14,7 +14,7 @@ pub(super) fn git(lower: &str, story: &Story<'_>) -> String {
         let (zero, first, second) = ("0".repeat(40), company.hex("first commit", 40), company.hex("second commit", 40));
         let (cloned, pulled) = (story.since("clone").secs(), story.earlier("pull", 90_000).secs());
         let who = |at: usize| format!("{} <{}>", company.people[at].full_name(), company.mail(&company.people[at]));
-        return format!("{zero} {first} {} {} +0000\tclone: from {remote}\n{first} {second} {} {pulled} +0000\tpull: Fast-forward\n", who(0), cloned.min(pulled - 1), who(1));
+        return format!("{zero} {first} {} {} +0000\tclone: from {remote}\n{first} {second} {} {pulled} +0000\tpull: Fast-forward\n", who(0), cloned.min(pulled.saturating_sub(1)), who(1));
     }
     // A pipeline that fetches with a token leaves it in the header that `git` adds to its requests.
     let header = match company.number("git token", 0, 3) {

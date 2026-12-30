@@ -44,6 +44,7 @@ The decoys no longer say that they are Haldir's. Everything they make up follows
 - A decoy has the headers of the site that was asked for, if several are behind one Haldir, and none of those that tell a cache or a web server what to do.
 - A planted key counts at the visual check and at the MCP server as well.
 - `X-Request-Id` is a new number for each request. It carried the same token as the trap link in `Link`, which gave both away.
+- The program is 2 MB larger (12.9 MiB, static build) and takes about 2 MB more memory at rest. An ordinary request costs about 4 % more processor time (12 turns against 0.3.18 on a virtual machine: 51,800 instead of 53,800 pages per second).
 
 ### Known limits
 
