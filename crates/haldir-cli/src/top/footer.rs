@@ -87,8 +87,11 @@ fn shortcuts(state: &TuiState) -> Vec<Shortcut> {
         View::Totals => vec![key("Esc", "back", Do::Back, 8), key("e", "export", Do::Export, 4)],
         View::Story | View::Help => vec![key("Esc", "back", Do::Back, 8)],
     };
-    if state.view() == View::Home && !state.is_demo {
+    if state.view() == View::Home {
         items.push(key("u", "lift a ban", Do::Lift, 4));
+    }
+    if state.is_demo {
+        items.retain(|item| item.action != Do::Lift);
     }
     if state.counts.is_some_and(|counts| counts.outbox_dead_letter > 0) {
         items.push(key("x", "send again", Do::Resend, 8));

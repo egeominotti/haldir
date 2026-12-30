@@ -435,9 +435,16 @@ fn the_demo_lifts_no_ban_and_plays_again_only_when_it_is_over() {
     state.demo_line = Some("Demo: 198.51.100.77 reads fake pages".to_owned());
     assert!(shown(&mut state).contains("Demo: 198.51.100.77 reads fake pages"));
     keys(&mut state, "b");
+    let footer = row(&draw(&mut state, 80, 24), 23);
+    assert!(footer.contains("Enter why") && !footer.contains("lift the ban"), "{footer}");
     press(&mut state, KeyCode::Char('u'));
     assert_eq!(state.question, None);
     assert!(shown(&mut state).contains("In the demo no ban can be lifted"));
+    state.toast = None;
+    press(&mut state, KeyCode::Enter);
+    let footer = row(&draw(&mut state, 80, 24), 23);
+    assert!(footer.contains("Esc back") && !footer.contains("lift the ban"), "{footer}");
+    press(&mut state, KeyCode::Esc);
     assert_eq!(press(&mut state, KeyCode::Char('r')), KeyOutcome::Continue);
     state.demo_done = true;
     press(&mut state, KeyCode::Esc);
