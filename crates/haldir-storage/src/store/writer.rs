@@ -12,6 +12,7 @@ use super::ops_canaries::{
 };
 use super::ops_clock::op_correct_future_dates;
 use super::ops_counters::{op_load_runtime_counters, op_save_runtime_counters};
+use super::ops_history::{op_count_ended_bans, op_load_events, op_load_events_of};
 use super::ops_offenses::op_load_offenses;
 use super::ops_ops::{
     op_list_active_enforcements, op_list_dead_letter_outbox, op_record_llm_call,
@@ -162,6 +163,15 @@ pub(super) fn writer_loop(
             }
             StoreMsg::ListAuditEvents { limit, reply } => {
                 reply.send(op_list_audit_events(&conn, limit))
+            }
+            StoreMsg::LoadEvents { after, since_ms, limit, reply } => {
+                reply.send(op_load_events(&conn, after, since_ms, limit))
+            }
+            StoreMsg::LoadEventsOf { target, limit, reply } => {
+                reply.send(op_load_events_of(&conn, target, limit))
+            }
+            StoreMsg::CountEndedBans { from_ms, to_ms, reply } => {
+                reply.send(op_count_ended_bans(&conn, from_ms, to_ms))
             }
             StoreMsg::CountRows { reply } => reply.send(op_count_rows(&conn)),
             StoreMsg::BusyTimeoutMs { reply } => {

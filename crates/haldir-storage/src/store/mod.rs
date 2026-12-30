@@ -9,6 +9,7 @@ use crate::migrations::apply_migrations;
 
 mod api;
 mod api_counted;
+mod api_history;
 mod api_ops;
 mod api_outbox;
 mod api_prune;
@@ -23,6 +24,7 @@ mod ops_audit;
 mod ops_canaries;
 mod ops_clock;
 mod ops_counters;
+mod ops_history;
 mod ops_offenses;
 mod ops_ops;
 mod ops_outbox;
@@ -35,6 +37,7 @@ mod ops_unban;
 mod retry;
 mod types;
 mod writer;
+pub use api_history::{SavedEvent, SavedEvents};
 pub use ops_counters::MAX_PERSISTED_RUNTIME_COUNTERS;
 pub use retry::{SavedRequest, TripToSave};
 pub use types::{

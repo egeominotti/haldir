@@ -9,8 +9,8 @@ use tokio::sync::oneshot;
 
 use super::ops_prune::PruneStep;
 use super::{
-    DeadLetterRow, DriverRelease, OutboxRow, PruneStats, ReleaseResult, SavedRequest, SessionRecord,
-    StorageError, StoreCounts,
+    DeadLetterRow, DriverRelease, OutboxRow, PruneStats, ReleaseResult, SavedEvents, SavedRequest,
+    SessionRecord, StorageError, StoreCounts,
 };
 
 pub(super) enum Reply<T> {
@@ -202,6 +202,22 @@ pub(super) enum StoreMsg {
     ListAuditEvents {
         limit: usize,
         reply: Reply<(Vec<AuditRecord>, usize)>,
+    },
+    LoadEvents {
+        after: Option<i64>,
+        since_ms: u64,
+        limit: usize,
+        reply: Reply<SavedEvents>,
+    },
+    LoadEventsOf {
+        target: IpNet,
+        limit: usize,
+        reply: Reply<SavedEvents>,
+    },
+    CountEndedBans {
+        from_ms: u64,
+        to_ms: u64,
+        reply: Reply<u64>,
     },
     CountRows {
         reply: Reply<StoreCounts>,
