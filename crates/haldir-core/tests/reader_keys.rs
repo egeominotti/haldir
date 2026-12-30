@@ -119,3 +119,23 @@ fn what_is_not_ours_stays_unknown() {
     let long = format!("Basic {}", "QUFB".repeat(4_000));
     assert_eq!(found(&engine, "/", &[("Authorization", long)]), None);
 }
+
+#[test]
+fn a_text_shows_only_the_keys_that_stand_in_it() {
+    let engine = engine();
+    let keys = ReaderKeys::of(&engine, &NODE, ip("198.51.100.20"));
+    let ids = reader_key_ids(&NODE, ip("198.51.100.20"));
+    let [aws, bearer, api_key] = ids;
+    for (text, given, first) in [
+        (String::new(), vec![], None),
+        (format!("id={}", keys.aws_key_id), vec![aws], Some(CanaryKind::AwsAccessKey)),
+        (keys.aws_secret.clone(), vec![aws], Some(CanaryKind::AwsAccessKey)),
+        (format!("{} {}", keys.api_key, keys.bearer), vec![bearer, api_key], Some(CanaryKind::BearerToken)),
+        (keys.api_key[1..].to_owned(), vec![], None),
+    ] {
+        let shown = keys.shown_in(&text);
+        assert_eq!((shown.ids(ids), shown.first(), shown.is_empty()), (given.clone(), first, given.is_empty()), "{text}");
+    }
+    let both = keys.shown_in(&keys.aws_secret).and(keys.shown_in(&keys.api_key));
+    assert_eq!(both.ids(ids), [aws, api_key]);
+}

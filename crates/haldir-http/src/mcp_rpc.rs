@@ -75,13 +75,6 @@ fn is_short(id: &Value) -> bool {
     }
 }
 
-/// Which keys of this visitor are in the answer.
-fn shown_in(text: &str, keys: &ReaderKeys, ids: [CanaryId; 3]) -> Vec<CanaryId> {
-    let has = |key: &String| text.contains(key.as_str());
-    let shown = [has(&keys.aws_key_id) || has(&keys.aws_secret), has(&keys.bearer), has(&keys.api_key)];
-    ids.into_iter().zip(shown).filter_map(|(id, shown)| shown.then_some(id)).collect()
-}
-
 fn text_item(text: &str) -> Object {
     Object::new().with("type", "text").with("text", text)
 }
@@ -134,8 +127,9 @@ impl Caller<'_> {
         })
     }
 
+    /// Which keys of this visitor are in the answer.
     fn shown(&self, text: &str, keys: &ReaderKeys) -> Vec<CanaryId> {
-        shown_in(text, keys, reader_key_ids(&self.state.node_secret, self.reader.ip))
+        keys.shown_in(text).ids(reader_key_ids(&self.state.node_secret, self.reader.ip))
     }
 
     fn bait(&self, domain: &str, name: &str, source: String) -> CanaryMatch {

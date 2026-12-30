@@ -38,6 +38,42 @@ impl ReaderKeys {
     }
 }
 
+/// Some of the three keys of a reader.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeySet(u8);
+
+impl KeySet {
+    pub const NONE: Self = Self(0);
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[must_use]
+    pub fn and(self, others: Self) -> Self {
+        Self(self.0 | others.0)
+    }
+
+    /// The numbers of these keys, out of what [`reader_key_ids`] gives.
+    pub fn ids(self, all: [CanaryId; 3]) -> Vec<CanaryId> {
+        all.into_iter().enumerate().filter(|(at, _)| self.0 & (1 << at) != 0).map(|(_, id)| id).collect()
+    }
+
+    /// The key that an attacker can do the most with.
+    pub fn first(self) -> Option<CanaryKind> {
+        [CanaryKind::AwsAccessKey, CanaryKind::BearerToken, CanaryKind::ApiKey].into_iter().enumerate().find(|(at, _)| self.0 & (1 << at) != 0).map(|(_, kind)| kind)
+    }
+}
+
+impl ReaderKeys {
+    /// Which of these keys a text shows. Each half of the AWS key counts, for both lead to it.
+    pub fn shown_in(&self, text: &str) -> KeySet {
+        let has = |key: &str| !key.is_empty() && text.contains(key);
+        let shown = [has(&self.aws_key_id) || has(&self.aws_secret), has(&self.bearer), has(&self.api_key)];
+        KeySet(shown.iter().enumerate().fold(0, |set, (at, shown)| set | u8::from(*shown) << at))
+    }
+}
+
 /// Ids of the AWS key, the bearer token and the API key of a reader.
 pub fn reader_key_ids(node_secret: &[u8; 32], reader: IpAddr) -> [CanaryId; 3] {
     key_ids(node_secret, &reader_bytes(reader))
