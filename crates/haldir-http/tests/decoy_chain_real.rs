@@ -248,8 +248,9 @@ async fn a_planted_key_counts_at_the_mcp_server_as_well() {
 #[tokio::test]
 async fn an_odd_query_does_not_get_the_words_of_a_library() {
     let alone = node(6, DeploymentMode::Standalone, serve_app().await, |_| {}).await;
-    for query in ["", "?", "?sessionId", "?sessionId=a&sessionId=b", "?sessionId=%zz", "?session=a"] {
-        let answer = send(client().post(format!("http://{}/messages{query}", alone.site)).header("X-Forwarded-For", "198.51.100.1").body("{}")).await;
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    for query in ["", "?", "?sessionId", "?sessionId=", "?sessionId=%zz", "?session=a", "?a", "?a&b=%ff"] {
+        let answer = send(client().post(format!("http://{}/messages{query}", alone.site)).header("X-Forwarded-For", "198.51.100.1").body(ping)).await;
         assert_eq!((answer.status, answer.body.as_str()), (400, ""), "{query}");
     }
     let node = node(6, DeploymentMode::Inline, serve_app().await, |_| {}).await;
@@ -316,11 +317,12 @@ async fn what_everybody_finds_joins_no_strangers() {
     assert_eq!(node.get(&client, 50, &format!("{list_at}/{name}")).bearer_auth(&keys.bearer).send().await.expect("archive").status(), 200);
     let inside = ReaderKeys::of_the_archive(&node.engine, &node.secret);
     send(node.get(&client, 70, "/").bearer_auth(&inside.bearer)).await;
-    // One reads the authors, and somebody else follows a link that a search engine knows.
+    // Two read the authors, and somebody else follows a link that a search engine knows.
+    send(node.get(&client, 52, "/wp-json/wp/v2/users")).await;
     let authors = send(node.get(&client, 51, "/wp-json/wp/v2/users")).await;
     let slug = json(&authors.body)[0]["slug"].as_str().expect("slug").to_owned();
     send(node.get(&client, 71, &format!("/author/{slug}/"))).await;
-    for visitor in [70, 71] { history.event("the use", |event| event["actor"].to_string().contains(&format!("198.51.100.{visitor}"))).await; }
+    for visitor in [51, 52, 70, 71] { history.event("the use", |event| event["actor"].to_string().contains(&format!("198.51.100.{visitor}"))).await; }
     history.event("the download", has_reason("sealed_archive_taken")).await;
     let events = store.load_audit_events_async(100).await.expect("events").0;
     for campaign in haldir_core::correlate_audit_records(&events) { assert_eq!(campaign.actor_ips.len(), 1, "{campaign:#?}"); }

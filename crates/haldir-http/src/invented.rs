@@ -159,10 +159,12 @@ mod tests {
         let server = |name: &str, now_ms: u64| sites.pass(site(name), "refused".into_response(), now_ms).headers().get("server").map(|value| value.to_str().expect("text").to_owned());
         let shop = "shop.example";
         sites.pass(site(shop), of_the_app("nginx"), 1_000);
-        for second in 0..120u64 {
-            for n in 0..50 { sites.pass(site(&format!("n{second}-{n}.example")), of_the_app("other"), 1_000 + second * 1_000); }
-            sites.pass(site(shop), of_the_app("nginx"), 1_000 + second * 1_000);
-            assert_eq!(server("SHOP.example", 1_000 + second * 1_000).as_deref(), Some("nginx"), "{second}");
+        for second in 1..120u64 {
+            let now_ms = 1_000 + second * 1_000;
+            for n in 0..50 { sites.pass(site(&format!("n{second}-{n}.example")), of_the_app("other"), now_ms); }
+            assert_eq!(server("SHOP.example", now_ms).as_deref(), Some("nginx"), "{second}");
+            // The shop has few visitors.
+            if second % 30 == 0 { sites.pass(site(shop), of_the_app("nginx"), now_ms); }
         }
         assert_eq!(sites.0.len(), 256);
         // What the operator changes is seen after a moment.
