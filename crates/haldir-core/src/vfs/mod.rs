@@ -20,6 +20,7 @@ mod builtins_systemctl;
 mod builtins_text;
 mod builtins_who;
 mod charset;
+mod clock;
 mod deltas;
 mod find_expr;
 mod find_parse;
@@ -29,6 +30,7 @@ mod host;
 #[cfg(kani)]
 pub mod kani_proofs;
 mod kernel;
+mod logins;
 mod metadata;
 mod overlay;
 mod parser;
@@ -49,6 +51,7 @@ mod types;
 pub use budget::ScanBudget;
 pub use builtins_os::detect_lateral_movement_command;
 pub use host::{ShellHost, Visit};
+pub use logins::Login;
 pub use types::{
     BuiltinResult, MAX_VFS_FILE_BYTES, MAX_VFS_INODES, MAX_VFS_NAME_BYTES, MAX_VFS_OVERLAY_BYTES,
     MAX_VFS_PATH_BYTES, MAX_VFS_PATH_DEPTH, ShellOutput, VfsDelta, VfsQuotaError, validate_overlay_write,
@@ -60,12 +63,12 @@ pub const MAX_SHELL_OUTPUT_BYTES: usize = 64 * 1024;
 pub const MAX_CHAIN_SEGMENTS: usize = 16;
 
 use host::SAMPLE_NOW;
+use logins::Session;
 use overlay::{BaseEntry, OverlayState, read_file_in};
 use parser::{err_output, ok_output, tokenize_command, truncate_utf8_in_place};
 use path::{normalize_vfs_path, path_depth};
 use pipe::split_pipeline;
 use seed::build_ubuntu_base;
-use seed_proc::{loadavg, uptime};
 
 /// Copy-on-Write stateful virtual filesystem supporting realistic Ubuntu/Debian deception sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +78,11 @@ pub struct VirtualFs {
     pub(in crate::vfs) host: Arc<ShellHost>,
     now: Moment,
     has_terminal: bool,
+    others: Vec<Login>,
+    /// All sessions until `now`, see [`ShellHost::sessions`].
+    sessions: Vec<Session>,
+    /// When the last line was added to the login log.
+    log_written: Moment,
 }
 
 /// What a command costs whose output is put together from many parts, as if it had read that much.
@@ -83,14 +91,18 @@ const REPORT_COST: usize = 4_096;
 impl VirtualFs {
     /// The disk of `host` as a session finds it at `now_ms`.
     pub fn of_host(host: Arc<ShellHost>, now_ms: u64) -> Self {
-        let now = Moment::at(now_ms / 1_000).max(host.login);
-        Self {
-            base: build_ubuntu_base(&host, now),
+        let mut vfs = Self {
+            base: build_ubuntu_base(&host),
             overlay: OverlayState::new(),
+            now: host.login,
+            log_written: host.login,
             host,
-            now,
             has_terminal: false,
-        }
+            others: Vec::new(),
+            sessions: Vec::new(),
+        };
+        vfs.set_time(now_ms, false);
+        vfs
     }
 
     /// A fixed sample of an Ubuntu 24.04 machine, for tests and the simulator. It carries
@@ -98,17 +110,8 @@ impl VirtualFs {
     pub fn with_ubuntu_seed(canary_env_secret: &str, semantic_readme_nonce: &str) -> Self {
         let host = Arc::new(ShellHost::sample(canary_env_secret, semantic_readme_nonce));
         let mut vfs = Self::of_host(host, SAMPLE_NOW.secs() * 1_000);
-        vfs.has_terminal = true;
+        vfs.set_time(SAMPLE_NOW.secs() * 1_000, true);
         vfs
-    }
-
-    /// Moves the clock of the machine on. The time of the login stays.
-    pub fn set_time(&mut self, now_ms: u64, has_terminal: bool) {
-        self.now = Moment::at(now_ms / 1_000).max(self.host.login);
-        self.has_terminal = has_terminal;
-        for (path, content) in [("/proc/uptime", uptime(&self.host, self.now)), ("/proc/loadavg", loadavg(&self.host, self.now))] {
-            self.base.insert(path.to_owned(), BaseEntry::File(content));
-        }
     }
 
     pub fn overlay_inode_count(&self) -> usize {
@@ -219,11 +222,11 @@ impl VirtualFs {
             "whoami" => ok_output(&format!("{}\n", self.host.user)),
             "id" => self.cmd_id(args),
             "uname" => self.cmd_uname(args),
-            "env" => ok_output(&(self.host.environment(cwd, self.has_terminal) + "_=/usr/bin/env\n")),
+            "env" => ok_output(&(self.environment(cwd) + "_=/usr/bin/env\n")),
             "w" => self.cmd_w(args),
             "who" => self.cmd_who(args),
             "uptime" => self.cmd_uptime(args),
-            "last" => self.cmd_last(),
+            "last" => self.cmd_last(args),
             "date" => return self.cmd_date(args),
             "ps" => self.cmd_ps(args),
             "systemctl" => return self.cmd_systemctl(args),

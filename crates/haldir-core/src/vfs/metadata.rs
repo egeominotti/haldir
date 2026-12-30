@@ -1,5 +1,5 @@
 use super::VirtualFs;
-use super::overlay::{BaseEntry, EffectiveKind, read_file_in};
+use super::overlay::{EffectiveKind, read_file_in};
 use super::path::{basename, join_child, parent_path};
 use super::seed_proc::{PROGRAMS, program_date};
 use crate::Moment;
@@ -100,9 +100,9 @@ impl VirtualFs {
             _ if within("/proc") => self.now,
             _ if within("/dev") || within("/run") || within("/sys") => host.boot,
             "tmp" | "log" => host.last_time(path, 1).max(host.boot),
-            "auth.log" => host.login,
+            "auth.log" => self.log_written,
             "hostname" | "home" | "media" | "mnt" | "srv" | "opt" => host.installed,
-            ".bash_history" => host.earlier_sessions().first().map_or(host.installed, |session| session.start.after(session.minutes * 60)),
+            ".bash_history" => self.sessions.iter().filter(|session| session.from != host.address).filter_map(|session| session.end).max().unwrap_or(host.installed),
             "config" | "README.md" | "app" if within(&host.app.folder) => host.deployed,
             _ if name == host.app.program => host.deployed.before(94),
             _ if path == host.app.folder => host.deployed,
@@ -118,12 +118,5 @@ impl VirtualFs {
     pub(super) fn age(&self, path: &str, unit: u64, round_up: bool) -> usize {
         let age = self.now.secs().saturating_sub(self.changed(path).secs());
         usize::try_from(if round_up { age.div_ceil(unit) } else { age / unit }).unwrap_or(usize::MAX)
-    }
-
-    /// The id of a user, also of one that nobody can log in as.
-    pub(super) fn user_id(&self, name: &str) -> Option<usize> {
-        let BaseEntry::File(passwd) = self.base.get("/etc/passwd")? else { return None };
-        let line = passwd.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(":x:"))?;
-        line.split(':').next()?.parse().ok()
     }
 }

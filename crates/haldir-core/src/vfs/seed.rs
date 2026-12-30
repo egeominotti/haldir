@@ -1,20 +1,19 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use super::access::PASSWORDS;
 use super::host::ShellHost;
 use super::overlay::BaseEntry;
 use super::path::parent_path;
 use super::seed_key::openssh_private_key;
-use super::seed_log::{auth_log, bash_history};
+use super::seed_log::bash_history;
 use super::seed_proc::{ELF_HEADER, add_system_files};
-use super::access::PASSWORDS;
 use super::seed_users::{passwd, shadow};
-use crate::Moment;
 
-/// Everything that lies on the disk of `host` at `now`.
-pub(super) fn build_ubuntu_base(host: &ShellHost, now: Moment) -> BTreeMap<String, BaseEntry> {
+/// Everything that lies on the disk of `host`, but for the files that `set_time` writes.
+pub(super) fn build_ubuntu_base(host: &ShellHost) -> BTreeMap<String, BaseEntry> {
     let mut base = BTreeMap::new();
-    add_system_files(&mut base, host, now);
+    add_system_files(&mut base, host);
     let config = format!("{}/config", host.app.folder);
     for dir in ["/etc", "/var/log", "/tmp", "/root", "/usr/bin", &config] {
         add_dir(&mut base, dir);
@@ -34,7 +33,6 @@ VERSION=\"24.04.{point} LTS (Noble Numbat)\"\nVERSION_CODENAME=noble\nID=ubuntu\
     );
     file("/etc/passwd".to_owned(), passwd(host));
     file(PASSWORDS.to_owned(), shadow(host));
-    file("/var/log/auth.log".to_owned(), auth_log(host));
 
     let folder = &host.app.folder;
     file(format!("{folder}/{}", host.app.program), ELF_HEADER.to_owned());

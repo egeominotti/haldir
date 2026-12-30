@@ -1,6 +1,7 @@
 //! Who may open what. Every program asks here, so that `cat` and `cd` agree with `ls -l`.
 
 use super::VirtualFs;
+use super::clock::LOGIN_LOG;
 use super::metadata::{SHARED_DIRS, device_numbers, is_binary, is_in, is_in_proc};
 use super::overlay::EffectiveKind;
 use super::path::{basename, parent_path};
@@ -23,7 +24,7 @@ impl VirtualFs {
     pub(super) fn permissions(&self, path: &str, kind: EffectiveKind) -> (u16, &str, &str) {
         let is_dir = kind == EffectiveKind::Dir;
         let mode = match (is_dir, basename(path)) {
-            _ if path == "/var/log/auth.log" => return (0o640, "syslog", LOG_READERS),
+            _ if path == LOGIN_LOG => return (0o640, "syslog", LOG_READERS),
             _ if path == PASSWORDS => return (0o640, "root", "shadow"),
             (true, _) if SHARED_DIRS.contains(&path) => 0o1777,
             (true, _) if is_in_proc(path) => 0o555,

@@ -17,6 +17,7 @@ use tracing::warn;
 
 use crate::auth_policy::SshAuthPolicy;
 use crate::config::now_unix_ms;
+use crate::logins::Logins;
 use crate::session_limits::{HeldMemory, SessionsPerIp};
 use crate::unnamed_client;
 
@@ -59,6 +60,7 @@ pub(crate) struct SshState {
     pub(crate) session_permits: Arc<Semaphore>,
     pub(crate) held_memory: Arc<HeldMemory>,
     pub(crate) sessions_per_ip: Arc<SessionsPerIp>,
+    pub(crate) logins: Arc<Logins>,
     pub(crate) login_grace: Duration,
     pub(crate) tarpit_permits: Arc<Semaphore>,
     pub(crate) tarpit_interval: Duration,

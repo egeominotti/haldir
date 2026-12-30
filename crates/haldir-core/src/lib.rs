@@ -96,7 +96,7 @@ pub use tarpit::{
     tetris_apply_move,
 };
 pub use vfs::{
-    BuiltinResult, MAX_CHAIN_SEGMENTS, MAX_SHELL_OUTPUT_BYTES, MAX_VFS_FILE_BYTES, MAX_VFS_INODES,
+    BuiltinResult, Login, MAX_CHAIN_SEGMENTS, MAX_SHELL_OUTPUT_BYTES, MAX_VFS_FILE_BYTES, MAX_VFS_INODES,
     MAX_VFS_NAME_BYTES, MAX_VFS_OVERLAY_BYTES, MAX_VFS_PATH_BYTES, MAX_VFS_PATH_DEPTH, ScanBudget, ShellOutput, VfsDelta, VfsQuotaError,
     ShellHost, VirtualFs, Visit, detect_lateral_movement_command, validate_overlay_write,
 };

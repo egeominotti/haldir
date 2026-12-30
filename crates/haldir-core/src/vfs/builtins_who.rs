@@ -2,7 +2,8 @@
 
 use std::fmt::Write as _;
 
-use super::host::{DAY, HOUR, ShellHost};
+use super::host::{DAY, HOUR};
+use super::logins::month_of;
 use super::parser::{err_output, ok_output};
 use super::{ShellOutput, VirtualFs};
 use crate::Moment;
@@ -62,7 +63,9 @@ impl VirtualFs {
         };
         let hours = if hours > 0 { format!("{hours:>2}:{minutes:02}, ") } else { format!("{minutes} min, ") };
         let [one, five, fifteen] = self.host.load(self.now).map(|load| format!("{}.{:02}", load / 100, load % 100));
-        format!(" {} up {days}{hours} 1 user,  load average: {one}, {five}, {fifteen}\n", self.now.time())
+        let users = self.present().count();
+        let s = if users == 1 { "" } else { "s" };
+        format!(" {} up {days}{hours} {users} user{s},  load average: {one}, {five}, {fifteen}\n", self.now.time())
     }
 
     pub(super) fn cmd_uptime(&self, args: &[String]) -> ShellOutput {
@@ -83,60 +86,73 @@ impl VirtualFs {
         }
     }
 
-    /// This session is the only one. `w` asks systemd, which knows a session without a terminal too.
+    /// `w` asks systemd, which knows a session without a terminal too.
     pub(super) fn cmd_w(&self, args: &[String]) -> ShellOutput {
-        let host = &self.host;
         let mut out = String::new();
         if !args.iter().any(|arg| matches!(arg.as_str(), "-h" | "--no-header")) {
             out = self.uptime_line() + "USER     TTY      FROM             LOGIN@   IDLE   JCPU   PCPU  WHAT\n";
         }
-        let address = host.address.to_string();
-        let (user, from) = (short(&host.user, 8), short(&address, 16));
-        let since = minute(host.login);
-        let _ = if self.has_terminal {
-            writeln!(out, "{user:<8} pts/0    {from:<16} {since}    0.00s  0.03s  0.00s w")
-        } else {
-            writeln!(out, "{user:<8}          {from:<16} {since}           0.00s  0.02s sshd: {} [priv]", host.user)
-        };
+        for session in self.present() {
+            let address = session.from.to_string();
+            let (user, from, since) = (short(&session.user, 8), short(&address, 16), minute(session.start));
+            let _ = if let Some(terminal) = session.terminal_name() {
+                let (idle, used, what) = if session.is_own { (0, "0.00s", "w") } else { (self.now.secs().saturating_sub(session.active.secs()), "0.03s", "-bash") };
+                writeln!(out, "{user:<8} {terminal:<8} {from:<16} {since}  {}  0.03s  {used} {what}", idle_column(idle))
+            } else {
+                writeln!(out, "{user:<8}          {from:<16} {since}           0.00s  0.02s sshd: {} [priv]", session.user)
+            };
+        }
         ok_output(&out)
     }
 
     /// Reads `utmp`, which has only the sessions with a terminal.
     pub(super) fn cmd_who(&self, args: &[String]) -> ShellOutput {
-        let host = &self.host;
         if args.iter().any(|arg| matches!(arg.as_str(), "-b" | "--boot")) {
-            let boot = host.boot;
+            let boot = self.host.boot;
             return ok_output(&format!("         system boot  {} {}\n", boot.day(), minute(boot)));
         }
-        if !self.has_terminal {
-            return ok_output("");
+        let mut out = String::new();
+        for session in self.present() {
+            if let Some(terminal) = session.terminal_name() {
+                let _ = writeln!(out, "{:<8} {terminal:<12} {} {} ({})", session.user, session.start.day(), minute(session.start), session.from);
+            }
         }
-        let at = host.login;
-        ok_output(&format!("{:<8} pts/0        {} {} ({})\n", host.user, at.day(), minute(at), host.address))
+        ok_output(&out)
     }
 
-    pub(super) fn cmd_last(&self) -> ShellOutput {
-        let host = &self.host;
-        let sessions = host.earlier_sessions();
-        let mut lines = Vec::new();
-        if self.has_terminal {
-            let line = format!("{}   still logged in", last_line(&host.user, "pts/0", &host.address.to_string(), host.login));
-            lines.push((host.login, line));
+    pub(super) fn cmd_last(&self, args: &[String]) -> ShellOutput {
+        let (host, month) = (&self.host, month_of(self.now));
+        let mut most = usize::MAX;
+        let mut wanted = Vec::new();
+        let mut args = args.iter().map(String::as_str);
+        while let Some(arg) = args.next() {
+            let count = if matches!(arg, "-n" | "--limit") { args.next() } else { arg.strip_prefix("-n").or_else(|| arg.strip_prefix('-')) };
+            match count {
+                Some(count) => most = count.parse().unwrap_or(most),
+                None => wanted.push(arg),
+            }
         }
-        for session in &sessions {
-            let end = session.start.after(session.minutes * 60);
-            let line = last_line(host.owner(), "pts/0", &session.from.to_string(), session.start);
-            let length = format!("({:02}:{:02})", session.minutes / 60, session.minutes % 60);
-            lines.push((session.start, format!("{line} - {}  {length}", minute(end))));
+        // Time, user, terminal, and the line.
+        let mut lines: Vec<(Moment, &str, String, String)> = Vec::new();
+        for session in self.sessions.iter().filter(|session| session.start >= month) {
+            let Some(terminal) = session.terminal_name() else { continue };
+            let end = session.end.map_or("  still logged in".to_owned(), |end| {
+                let minutes = (end.secs() - session.start.secs()) / 60;
+                format!("- {}  ({:02}:{:02})", minute(end), minutes / 60, minutes % 60)
+            });
+            let line = format!("{} {end}", last_line(&session.user, &terminal, &session.from.to_string(), session.start));
+            lines.push((session.start, &session.user, terminal, line));
         }
-        // The file begins anew with the month.
-        let begin = sessions.last().map_or(host.login, |session| session.start);
-        if host.boot >= begin {
+        if host.boot >= month {
             let line = format!("{}   still running", last_line("reboot", "system boot", &host.kernel.release(), host.boot));
-            lines.push((host.boot, line));
+            lines.push((host.boot, "reboot", "system boot".to_owned(), line));
         }
-        lines.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-        let mut out: String = lines.iter().map(|(_, line)| format!("{line}\n")).collect();
+        // Newest first, also of those that begin in the same second.
+        lines.reverse();
+        lines.sort_by_key(|line| std::cmp::Reverse(line.0));
+        let begin = lines.last().map_or(month, |line| line.0);
+        lines.retain(|(_, user, terminal, _)| wanted.is_empty() || wanted.contains(user) || wanted.contains(&terminal.as_str()));
+        let mut out: String = lines.iter().take(most).map(|(.., line)| format!("{line}\n")).collect();
         let [day, year] = [begin.unix().get(..19), begin.unix().get(24..)].map(|part| part.unwrap_or("").to_owned());
         let _ = write!(out, "\nwtmp begins {day} {year}\n");
         ok_output(&out)
@@ -199,14 +215,12 @@ fn short(text: &str, width: usize) -> &str {
     text.get(..width).unwrap_or(text)
 }
 
-impl ShellHost {
-    /// `sshd` for this login, its unprivileged half, and the shell.
-    pub(super) fn session_pids(&self) -> [u64; 3] {
-        let first = self.pid_at(self.login);
-        [first, first + 58, first + 59]
-    }
-
-    pub(super) fn shell_pid(&self) -> u64 {
-        self.session_pids()[2]
+/// How long nobody has typed, in seven columns as `w` writes it.
+fn idle_column(secs: u64) -> String {
+    let (hours, minutes) = (secs / HOUR, secs / 60);
+    match secs {
+        0..=60 => format!("{secs:>3}.00s"),
+        61..3_600 => format!("{minutes:>3}:{:02} ", secs % 60),
+        _ => format!("{hours:>3}:{:02}m", minutes % 60),
     }
 }

@@ -1,105 +1,58 @@
 //! What earlier sessions have left on the fake machine: the login log and the history of the shell.
 
 use std::fmt::Write as _;
-use std::net::Ipv4Addr;
 
-use super::host::{DAY, ShellHost};
+use super::host::{HOUR, ShellHost};
+use super::logins::{Session, week_of};
 use crate::Moment;
 
-/// An earlier login of somebody who works on the machine.
-pub(super) struct Session {
-    pub(super) start: Moment,
-    pub(super) minutes: u64,
-    pub(super) from: Ipv4Addr,
-}
-
-impl ShellHost {
-    /// The last logins before this one, newest first. All of them use the account of the app.
-    pub(super) fn earlier_sessions(&self) -> Vec<Session> {
-        let mut sessions: Vec<Session> = ["login a", "login b", "login c", "login d"]
-            .iter()
-            .map(|what| {
-                let every = self.company.number(&format!("{what} every"), 3, 12);
-                let minutes = self.company.number(&format!("{what} for"), 3, 95);
-                let last = self.last_time(what, every);
-                // One that would still go on is not there yet.
-                let is_over = last.after(minutes * 60 + 180) < self.login;
-                let start = if is_over { last } else { last.before(every * DAY) };
-                let [a, b, c, _] = self.company.app.address.octets();
-                let from = Ipv4Addr::new(a, b, c, self.company.choose(what, [201, 202, 214, 230]));
-                Session { start, minutes, from }
-            })
-            .collect();
-        sessions.sort_by_key(|session| std::cmp::Reverse(session.start));
-        sessions
-    }
-
-    /// Of the person who used a session: type and fingerprint of the key.
-    fn key_of(&self, session: &Session) -> String {
-        let digest = blake3::hash(format!("{}{}", self.company.name, session.from).as_bytes());
-        let text = base64::Engine::encode(&base64::engine::general_purpose::STANDARD_NO_PAD, digest.as_bytes());
-        format!("ED25519 SHA256:{text}")
-    }
-}
-
-/// `/var/log/auth.log` as rsyslog of Ubuntu 24.04 writes it. It begins anew every Sunday.
-pub(super) fn auth_log(host: &ShellHost) -> String {
+/// `/var/log/auth.log` as rsyslog of Ubuntu 24.04 writes it until `now`, and the time of its last
+/// line. A line that was there stays as it was, whoever looks and whenever.
+pub(super) fn auth_log(host: &ShellHost, sessions: &[Session], now: Moment) -> (String, Moment) {
     let c = &host.company;
-    let (login, unit, folder) = (host.login, &host.app.unit, &host.app.folder);
-    // 1970-01-04 was a Sunday.
-    let begin = Moment::at((login.secs() / DAY).saturating_sub(3) / 7 * 7 * DAY + 3 * DAY);
+    let begin = week_of(now);
     let mut lines: Vec<(Moment, String)> = Vec::new();
     let (sshd, logind) = (host.sshd_pid(), host.service_pid("/usr/lib/systemd/systemd-logind"));
     lines.push((host.boot.after(12), format!("sshd[{sshd}]: Server listening on 0.0.0.0 port 22.")));
     lines.push((host.boot.after(12), format!("sshd[{sshd}]: Server listening on :: port 22.")));
-    // The hourly job of cron, at minute 17.
-    for hour in 0..=6 {
-        let at = Moment::at(login.secs() / 3_600 * 3_600 + 17 * 60 + 1).before(hour * 3_600);
-        let cron = format!("CRON[{}]: pam_unix(cron:session): session", host.pid_at(at));
-        lines.push((at, format!("{cron} opened for user root(uid=0) by root(uid=0)")));
-        lines.push((at, format!("{cron} closed for user root")));
+    // The hourly job of cron, at minute 17, but not while the machine started again.
+    for hour in begin.secs() / HOUR..=now.secs() / HOUR {
+        let at = Moment::at(hour * HOUR + 17 * 60 + 1);
+        if !(host.boot.before(60)..host.boot.after(60)).contains(&at) {
+            let cron = format!("CRON[{}]: pam_unix(cron:session): session", host.numbered(at, 2));
+            lines.push((at, format!("{cron} opened for user root(uid=0) by root(uid=0)")));
+            lines.push((at, format!("{cron} closed for user root")));
+        }
     }
-    let owner = host.owner();
-    let mut opened = |at: Moment, user: &str, how: &str| {
+    for Session { user, from, port, key, start, end, terminal, pid, number, .. } in sessions {
         let uid = host.uid_of(user).unwrap_or(0);
-        let pid = host.pid_at(at);
-        lines.push((at, format!("sshd[{pid}]: Accepted {how}")));
-        lines.push((at, format!("sshd[{pid}]: pam_unix(sshd:session): session opened for user {user}(uid={uid}) by {user}(uid=0)")));
-        lines.push((at, format!("systemd-logind[{logind}]: New session {} of user {user}.", session_number(host, at))));
-    };
-    let sessions = host.earlier_sessions();
-    for session in &sessions {
-        let port = c.number(&session.start.iso(), 40_000, 65_000);
-        let how = format!("publickey for {owner} from {} port {port} ssh2: {}", session.from, host.key_of(session));
-        opened(session.start, owner, &how);
+        let (method, key) = key.as_ref().map_or(("password", String::new()), |key| ("publickey", format!(": {key}")));
+        lines.push((*start, format!("sshd[{pid}]: Accepted {method} for {user} from {from} port {port} ssh2{key}")));
+        lines.push((*start, format!("sshd[{pid}]: pam_unix(sshd:session): session opened for user {user}(uid={uid}) by {user}(uid=0)")));
+        lines.push((*start, format!("systemd-logind[{logind}]: New session {number} of user {user}.")));
+        // Of the visitor it is not kept what he did.
+        if *from != host.address && let Some(terminal) = terminal {
+            let used = start.after(c.number(&format!("sudo {}", start.secs()), 20, 170));
+            let (folder, unit) = (&host.app.folder, &host.app.unit);
+            let sudo = format!("sudo: {user:>8} : TTY=pts/{terminal} ; PWD={folder} ; USER=root ; COMMAND=/usr/bin/systemctl status {unit}");
+            lines.push((used, sudo));
+        }
+        if let Some(end) = end {
+            lines.push((*end, format!("sshd[{pid}]: pam_unix(sshd:session): session closed for user {user}")));
+        }
     }
-    let (user, from, port) = (&host.user, host.address, host.port);
-    match &host.key {
-        Some(key) => opened(login, user, &format!("publickey for {user} from {from} port {port} ssh2: {key}")),
-        None => opened(login, user, &format!("password for {user} from {from} port {port} ssh2")),
-    }
-    for session in &sessions {
-        let end = session.start.after(session.minutes * 60);
-        let used = session.start.after((session.minutes * 30).min(140));
-        let sudo = format!("sudo: {owner:>8} : TTY=pts/0 ; PWD={folder} ; USER=root ; COMMAND=/usr/bin/systemctl status {unit}");
-        lines.push((used, sudo));
-        let pid = host.pid_at(session.start);
-        lines.push((end, format!("sshd[{pid}]: pam_unix(sshd:session): session closed for user {owner}")));
-    }
-    lines.retain(|(at, _)| (begin..=login).contains(at));
+    lines.retain(|(at, _)| (begin..=now).contains(at));
     // Stable, so that lines of the same second stay in their order.
     lines.sort_by_key(|(at, _)| *at);
     let mut text = String::with_capacity(lines.len() * 128);
-    for (number, (at, line)) in lines.iter().enumerate() {
-        let micros = number as u64 * 17_239 + c.number(&at.iso(), 0, 90_000);
+    let (mut second, mut place) = (begin, 0);
+    for (at, line) in &lines {
+        place = if *at == second { place + 1 } else { 0 };
+        second = *at;
+        let micros = (place * 17_239 + c.number(&at.iso(), 0, 90_000)).min(999_999);
         let _ = writeln!(text, "{}T{}.{micros:06}+00:00 {} {line}", at.day(), at.time(), c.app.name);
     }
-    text
-}
-
-/// systemd counts the sessions since the boot, those of cron too.
-pub(super) fn session_number(host: &ShellHost, at: Moment) -> u64 {
-    at.secs().saturating_sub(host.boot.secs()) / 3_600 + 2
+    (text, second)
 }
 
 pub(super) fn bash_history(host: &ShellHost, user: &str) -> String {

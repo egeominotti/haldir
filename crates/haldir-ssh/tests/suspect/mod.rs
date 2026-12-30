@@ -223,6 +223,21 @@ impl Visitor {
         String::from_utf8(out).expect("text").replace("\r\n", "\n")
     }
 
+    /// A second window that stays open until the channel is dropped.
+    pub async fn open_terminal(&mut self) -> russh::Channel<client::Msg> {
+        let mut channel = self.session.channel_open_session().await.expect("channel");
+        channel.request_pty(true, "xterm", 80, 24, 0, 0, &[]).await.expect("pty");
+        channel.request_shell(true).await.expect("shell");
+        while !matches!(channel.wait().await.expect("a prompt"), ChannelMsg::Data { .. }) {}
+        channel
+    }
+
+    /// Ends the connection.
+    pub async fn leave(self) {
+        self.session.disconnect(russh::Disconnect::ByApplication, "", "en").await.expect("disconnect");
+        let _ = self.session.await;
+    }
+
     pub async fn app_folder(&mut self) -> String {
         app_folder(&self.run("ps aux").await)
     }

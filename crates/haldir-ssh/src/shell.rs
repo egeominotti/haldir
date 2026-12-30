@@ -13,10 +13,11 @@ mod history;
 use crate::canary_scan::scan_command_for_canary;
 use crate::config::now_unix_ms;
 use crate::lateral::{audit_lateral_movement, key_ids};
+use crate::logins::Seat;
 use crate::persist::{
     RouterReservationGuard, SshState, current_actor_class, evaluate_and_apply,
 };
-use crate::session_disk::{load_actor_vfs, persist_actor_vfs, session_vfs_lock};
+use crate::session_disk::{load_changes, persist_actor_vfs, session_vfs_lock};
 use crate::shell_parse::{
     ChainSep, MAX_LINE_BYTES, SAFE_STDERR_FALLBACK, ShellReply, command_too_long_reply,
     push_capped, sanitize_ssh_text, sanitize_stderr, split_command_chain,
@@ -29,7 +30,8 @@ pub(crate) struct SessionShell {
     pub(crate) vfs: VirtualFs,
     pub(crate) cwd: String,
     host: Arc<ShellHost>,
-    is_unnamed: bool,
+    /// None for an unnamed client, whose other connections can be those of other people.
+    seat: Option<Seat>,
     history: History,
     /// Which keys have been on the screen, see [`ShellHost::keys_in`].
     keys_seen: [bool; 3],
@@ -50,17 +52,25 @@ pub(crate) struct Line<'a> {
 }
 
 impl SessionShell {
-    pub(crate) fn new(host: Arc<ShellHost>, is_unnamed: bool) -> Self {
+    pub(crate) fn new(host: Arc<ShellHost>, seat: Option<Seat>) -> Self {
+        let mut vfs = VirtualFs::of_host(Arc::clone(&host), now_unix_ms());
+        vfs.rest();
         Self {
-            vfs: VirtualFs::of_host(Arc::clone(&host), now_unix_ms()),
+            vfs,
             cwd: host.home(),
             host,
-            is_unnamed,
+            seat,
             history: History::default(),
             keys_seen: [false; 3],
             has_terminal: false,
             is_typed: false,
             turn_depth: 0,
+        }
+    }
+
+    pub(crate) fn open_terminal(&self) {
+        if let Some(seat) = &self.seat {
+            seat.open_terminal();
         }
     }
 
@@ -102,17 +112,19 @@ impl SessionShell {
         let vfs_lock = session_vfs_lock(state, session_id);
         let _vfs_guard = vfs_lock.lock().await;
         let mut running = state.held_memory.run_line().await;
-        if state.store.is_some() {
-            self.vfs = load_actor_vfs(state, session_id, &self.host).await;
+        load_changes(state, session_id, &mut self.vfs).await;
+        let now_ms = now_unix_ms();
+        if let Some(seat) = &self.seat {
+            self.vfs.set_other_logins(seat.others(now_ms));
         }
-        self.vfs.set_time(now_unix_ms(), line.has_terminal);
+        self.vfs.set_time(now_ms, line.has_terminal);
         let canary_match = scan_command_for_canary(&state.canary_engine(), trimmed);
         if let Some(canary_match) = canary_match {
             let obs = Observation::CanaryTripped(canary_match.clone());
-            let _ = evaluate_and_apply(state, actor_key.clone(), self.is_unnamed, obs, Some(canary_match)).await;
+            let _ = evaluate_and_apply(state, actor_key.clone(), self.seat.is_none(), obs, Some(canary_match)).await;
         }
         let obs = Observation::ShellCommand { has_typos: line.has_typos, cmd_len: trimmed.len() };
-        let _ = evaluate_and_apply(state, actor_key.clone(), self.is_unnamed, obs, None).await;
+        let _ = evaluate_and_apply(state, actor_key.clone(), self.seat.is_none(), obs, None).await;
 
         let mut stdout = String::new();
         let mut stderr = String::new();
@@ -164,6 +176,7 @@ impl SessionShell {
             // The next line loads them again; another session may have changed them by then.
             self.vfs.discard_changes();
         }
+        self.vfs.rest();
 
         let reply = ShellReply {
             stdout: sanitize_ssh_text(&stdout, &allowed_origin, ""),
@@ -191,7 +204,7 @@ impl SessionShell {
         }
         let signal = detect_lateral_movement_command(line).or(is_new.then_some("credential_harvest"));
         if let Some(signal) = signal {
-            let given = key_ids(state, actor_key, self.is_unnamed, shown);
+            let given = key_ids(state, actor_key, self.seat.is_none(), shown);
             audit_lateral_movement(state, session_id, actor_key, signal, given).await;
         }
     }

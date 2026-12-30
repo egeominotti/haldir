@@ -13,6 +13,7 @@ mod connection;
 mod handler;
 mod host_key;
 mod lateral;
+mod logins;
 mod persist;
 mod proxy_io;
 mod server;

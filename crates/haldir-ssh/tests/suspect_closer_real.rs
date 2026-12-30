@@ -135,3 +135,76 @@ async fn a_thief_is_given_keys_when_he_reads_them() {
     assert_eq!(events[1].given_keys, reader_key_ids(&node.secret, IpAddr::V4(VISITOR)));
     node.stop().await;
 }
+
+/// Two windows of one person are two sessions on the machine, and each shows the other.
+#[tokio::test]
+async fn a_visitor_finds_his_other_sessions() {
+    let node = Node::start(5, None);
+    let mut first = node.login(VISITOR, node.service_login()).await;
+    let window = first.open_terminal().await;
+    let mut second = node.login(VISITOR, node.service_login()).await;
+    let own = |text: &str| text.lines().filter(|line| line.contains(&VISITOR.to_string())).map(str::to_owned).collect::<Vec<_>>();
+
+    let who = own(&second.type_in(&["who"]).await);
+    assert!(who.len() == 2 && who[0].contains(" pts/0 ") && who[1].contains(" pts/1 "), "{who:?}");
+    assert!(second.type_in(&["echo $SSH_TTY"]).await.contains("\n/dev/pts/1\n"));
+    let w = second.type_in(&["w"]).await;
+    assert!(own(&w)[0].ends_with(" -bash") && own(&w)[1].ends_with(" w"), "{w}");
+    let last = own(&second.type_in(&["last"]).await);
+    assert!(last.len() == 2 && last.iter().all(|line| line.ends_with("still logged in")), "{last:?}");
+    // A command without a terminal is no line in `who`, but a session.
+    let mut third = node.login(VISITOR, node.service_login()).await;
+    assert_eq!(own(&third.run("who").await).len(), 2);
+    assert_eq!(own(&third.run("w").await).len(), 3);
+    third.leave().await;
+
+    // Nobody else sees them.
+    let mut stranger = node.login(Ipv4Addr::new(198, 51, 100, 24), node.service_login()).await;
+    assert!(own(&stranger.run("w; last; ss -tn; cat /var/log/auth.log").await).is_empty());
+
+    drop(window);
+    first.leave().await;
+    let started = std::time::Instant::now();
+    let last = loop {
+        let last = own(&second.type_in(&["last"]).await);
+        if last.iter().any(|line| line.contains(" - ")) || started.elapsed() > Duration::from_secs(5) {
+            break last;
+        }
+    };
+    assert!(last[0].contains(" pts/1 ") && last[0].ends_with("still logged in"), "{last:?}");
+    assert!(last[1].contains(" pts/0 ") && last[1].contains(" - "), "{last:?}");
+    let log = second.run("cat /var/log/auth.log").await;
+    assert_eq!(own(&log).len(), 3, "{log}");
+    node.stop().await;
+}
+
+/// The people behind a proxy that names nobody do not see each other.
+#[tokio::test]
+async fn sessions_through_a_proxy_that_names_nobody_stay_apart() {
+    let node = Node::start(6, None);
+    let mut first = node.log_in_on(TcpStream::connect(node.addr).await.expect("connect"), node.service_login()).await;
+    let _window = first.open_terminal().await;
+    let mut second = node.log_in_on(TcpStream::connect(node.addr).await.expect("connect"), node.service_login()).await;
+    let who = second.type_in(&["who"]).await;
+    assert_eq!(who.matches("(127.0.0.1)").count(), 1, "{who}");
+    node.stop().await;
+}
+
+/// `w` in one window says when he typed something in the other one.
+#[tokio::test]
+async fn the_other_window_is_idle_since_its_last_line() {
+    let node = Node::start(7, None);
+    let mut first = node.login(VISITOR, node.service_login()).await;
+    let _window = first.open_terminal().await;
+    let mut second = node.login(VISITOR, node.service_login()).await;
+    let mut idle = async || {
+        let w = second.type_in(&["w -h"]).await;
+        let row = w.lines().find(|line| line.ends_with(" -bash")).unwrap_or_else(|| panic!("{w}")).to_owned();
+        row.split_whitespace().nth(4).expect("a time").trim_end_matches('s').parse::<f64>().expect("seconds")
+    };
+    tokio::time::sleep(Duration::from_millis(3_100)).await;
+    assert!(idle().await >= 3.0);
+    first.type_in(&["id"]).await;
+    assert!(idle().await <= 1.0);
+    node.stop().await;
+}

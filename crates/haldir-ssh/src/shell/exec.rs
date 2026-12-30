@@ -184,8 +184,8 @@ impl SessionShell {
     }
 
     fn env_var(&self, name: &str) -> Option<String> {
-        self.host
-            .environment(&self.cwd, self.has_terminal)
+        self.vfs
+            .environment(&self.cwd)
             .lines()
             .find_map(|line| line.strip_prefix(name)?.strip_prefix('=').map(str::to_owned))
     }

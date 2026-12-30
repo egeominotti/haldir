@@ -254,7 +254,7 @@ impl<'a> FindParser<'a> {
                     None => Err(format!("'{value}': {NO_SUCH_FILE}")),
                 }
             }
-            _ => Expr::parse_test(name, value, |user| self.vfs.user_id(user)),
+            _ => Expr::parse_test(name, value, |user| self.vfs.host.uid_of(user)),
         }
     }
 }

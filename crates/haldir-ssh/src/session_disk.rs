@@ -51,21 +51,18 @@ pub(crate) fn session_vfs_lock(state: &SshState, session_id: &str) -> Arc<tokio:
     lock
 }
 
-/// The disk of `host` with what earlier lines and sessions of the actor have changed.
-pub(crate) async fn load_actor_vfs(state: &SshState, session_id: &str, host: &Arc<ShellHost>) -> VirtualFs {
-    let mut vfs = VirtualFs::of_host(Arc::clone(host), now_unix_ms());
-    if let Some(store) = state.store.as_ref() {
-        match store.load_vfs_overlay_async(session_id).await {
-            Ok(deltas) if !deltas.is_empty() => {
-                if let Err(err) = vfs.restore_overlay(&deltas) {
-                    warn!(%session_id, error = %err, "failed to replay persisted VFS overlay");
-                }
+/// Puts what earlier lines and sessions of the actor have changed on the disk of a session.
+pub(crate) async fn load_changes(state: &SshState, session_id: &str, vfs: &mut VirtualFs) {
+    let Some(store) = state.store.as_ref() else { return };
+    vfs.discard_changes();
+    match store.load_vfs_overlay_async(session_id).await {
+        Ok(deltas) => {
+            if let Err(err) = vfs.restore_overlay(&deltas) {
+                warn!(%session_id, error = %err, "failed to replay persisted VFS overlay");
             }
-            Ok(_) => {}
-            Err(err) => warn!(%session_id, error = %err, "failed to load persisted VFS overlay"),
         }
+        Err(err) => warn!(%session_id, error = %err, "failed to load persisted VFS overlay"),
     }
-    vfs
 }
 
 pub(crate) async fn persist_actor_vfs(

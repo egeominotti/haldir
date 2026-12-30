@@ -43,6 +43,8 @@ pub struct ShellHost {
     pub(super) port: u16,
     pub(super) key: Option<String>,
     pub(super) login: Moment,
+    /// The same in milliseconds: two connections can begin in one second.
+    pub(super) since_ms: u64,
     pub(super) boot: Moment,
     pub(super) installed: Moment,
     pub(super) deployed: Moment,
@@ -90,9 +92,11 @@ impl ShellHost {
             accounts.push(user.clone());
         }
         let login = Moment::at(since_ms / 1_000);
-        let boot = last_time(&company, "boot", login, company.number("days between boots", 40, 90));
+        // Not within the last hour, or a visitor would find the numbers of processes in disorder.
+        let settled = login.before(HOUR);
+        let boot = last_time(&company, "boot", settled, company.number("days between boots", 40, 90));
         let installed = Moment::at(FIRST_INSTALLATION + company.number("installed", 0, 480 * DAY)).min(boot.before(30 * DAY));
-        let deployed = last_time(&company, "deploy", login, company.number("days between deploys", 9, 30))
+        let deployed = last_time(&company, "deploy", settled, company.number("days between deploys", 9, 30))
             .max(installed.after(DAY));
         let started = boot.after(company.number("app start", 9, 25)).max(deployed.after(40)).min(login);
         let mut host = Self {
@@ -113,9 +117,9 @@ impl ShellHost {
                 4 => format!("{}-prod.pem", company.service),
                 _ => "id_deploy".to_owned(),
             },
-            company, keys, note, user, accounts, address, port, key, login, boot, installed, deployed,
+            company, keys, note, user, accounts, address, port, key, login, since_ms, boot, installed, deployed,
         };
-        host.app.pid = host.pid_at(started);
+        host.app.pid = host.numbered(started, 1);
         host
     }
 
@@ -225,11 +229,11 @@ impl ShellHost {
     }
 
     /// Variables of a session in `cwd`.
-    pub fn environment(&self, cwd: &str, has_terminal: bool) -> String {
+    pub(super) fn environment(&self, cwd: &str, terminal: Option<String>) -> String {
         let (user, home) = (&self.user, self.home());
         let uid = self.uid_of(user).unwrap_or(0);
         let (from, port, to) = (self.address, self.port, self.company.app.address);
-        let terminal = if has_terminal { "SSH_TTY=/dev/pts/0\nTERM=xterm-256color\n" } else { "" };
+        let terminal = terminal.map_or(String::new(), |name| format!("SSH_TTY=/dev/{name}\nTERM=xterm-256color\n"));
         format!(
             "SHELL=/bin/bash\nPWD={cwd}\nLOGNAME={user}\nXDG_SESSION_TYPE=tty\nHOME={home}\n\
 LANG=C.UTF-8\nSSH_CONNECTION={from} {port} {to} 22\nXDG_SESSION_CLASS=user\nUSER={user}\nSHLVL=1\n{terminal}\

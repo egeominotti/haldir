@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use haldir_core::{
-    BuiltinResult, Company, MAX_VFS_INODES, Moment, PassiveOnlySanitizer, ReaderKeys, ShellHost,
+    BuiltinResult, Company, Login, MAX_VFS_INODES, Moment, PassiveOnlySanitizer, ReaderKeys, ShellHost,
     VfsDelta, VirtualFs, Visit, detect_lateral_movement_command,
 };
 
@@ -378,4 +378,186 @@ fn a_wrong_clock_does_not_stop_the_server() {
             }
         }
     }
+}
+
+/// Two processes never have one number, and a program has a higher one than the shell that started it.
+#[test]
+fn every_process_has_a_number_of_its_own() {
+    for node in 0..60 {
+        for hours in (0..900).step_by(29) {
+            let at = NOW + hours * HOUR;
+            let mut sh = Session::on(&host(node, "ubuntu", at), at + hours % 3 * 40);
+            let listed = sh.run("ps -ef");
+            let rows: Vec<Vec<&str>> = listed.lines().skip(1).map(|line| line.split_whitespace().collect()).collect();
+            let mut pids: Vec<u64> = rows.iter().map(|row| row[1].parse().unwrap()).collect();
+            let count = pids.len();
+            pids.dedup();
+            assert_eq!(pids.len(), count, "node {node} at {at}:\n{listed}");
+
+            let status = sh.run("cat /proc/self/status");
+            let number = |name: &str| status.lines().find_map(|line| line.strip_prefix(name)).unwrap().trim().parse::<u64>().unwrap();
+            // Somebody else can be there, on another terminal.
+            let own = rows.last().unwrap()[5];
+            let shell = rows.iter().find(|row| row[5] == own && row.last() == Some(&"-bash")).unwrap();
+            assert_eq!(number("PPid:").to_string(), shell[1], "{listed}");
+            assert!(number("Pid:") > number("PPid:"), "{status}");
+            let load = sh.run("cat /proc/loadavg");
+            assert_eq!(load.trim().rsplit(' ').next().unwrap(), number("Pid:").to_string());
+        }
+    }
+}
+
+/// A command given to `ssh` has no shell above it, and no terminal.
+#[test]
+fn the_status_of_a_command_names_who_started_it() {
+    let mut sh = Session::on(&host(3, "ubuntu", NOW), NOW);
+    sh.vfs.set_time(NOW * 1_000, false);
+    let listed = sh.run("ps -ef");
+    let parent = listed.lines().find(|line| line.ends_with("ubuntu@notty")).unwrap().split_whitespace().nth(1).unwrap();
+    assert!(sh.run("grep PPid /proc/self/status").ends_with(&format!("\t{parent}\n")), "{listed}");
+}
+
+/// Another login of the visitor of [`host`], some seconds before or after `NOW`.
+fn login(since: i64, until: Option<i64>, has_terminal: bool) -> Login {
+    let at = |secs: i64| NOW.saturating_add_signed(secs) * 1_000;
+    let port = 41_000 + u16::try_from(since.rem_euclid(1_000)).unwrap();
+    Login {
+        user: "ubuntu".to_owned(), address: IpAddr::from([203, 0, 113, 9]), port, key: None,
+        since_ms: at(since), until_ms: until.map(at), active_ms: at(since + 7), has_terminal,
+    }
+}
+
+/// The visitor sees himself when he looks from a second window, and what he did a moment ago.
+#[test]
+fn the_other_sessions_of_a_visitor_are_on_the_machine_too() {
+    // A node and a day on which nobody else is there.
+    let mut sh = Session::on(&host(2, "ubuntu", NOW), NOW);
+    assert_eq!(sh.run("who").lines().count(), 1);
+    sh.vfs.set_other_logins(vec![login(-900, Some(-840), true), login(-300, None, true), login(-200, None, false), login(100, None, true)]);
+    sh.vfs.set_time((NOW + 160) * 1_000, true);
+
+    let who = sh.run("who");
+    let clock = |secs: i64| Moment::at(NOW.saturating_add_signed(secs)).sql()[..16].to_owned();
+    let row = |terminal, secs| format!("ubuntu   pts/{terminal}        {} (203.0.113.9)\n", clock(secs));
+    assert_eq!(who, row(0, -300) + &row(1, 0) + &row(2, 100));
+    let w = sh.run("w");
+    assert!(w.contains(",  4 users,  load average"), "{w}");
+    let rows: Vec<Vec<&str>> = w.lines().skip(2).map(|line| line.split_whitespace().collect()).collect();
+    assert_eq!(rows.len(), 4, "{w}");
+    assert_eq!((rows[0][1], rows[0][4], rows[0][7]), ("pts/0", "7:33", "-bash"), "{w}");
+    assert_eq!((rows[2][1], rows[2][4], rows[2][7]), ("pts/1", "0.00s", "w"), "{w}");
+    assert_eq!((rows[3][1], rows[3][4], rows[3][7]), ("pts/2", "53.00s", "-bash"), "{w}");
+    assert!(sh.run("uptime").contains(",  4 users,  load"));
+    assert!(sh.run("env").contains("\nSSH_TTY=/dev/pts/1\n"));
+
+    let last = sh.run("last");
+    let shown: Vec<&str> = last.lines().take(4).collect();
+    for (line, (terminal, end)) in shown.iter().zip([(2, "still logged in"), (1, "still logged in"), (0, "still logged in"), (0, "(00:01)")]) {
+        assert!(line.starts_with(&format!("ubuntu   pts/{terminal}  ")) && line.ends_with(end), "{last}");
+    }
+
+    let ps = sh.run("ps -ef");
+    let count = |what: &str| ps.lines().filter(|line| line.ends_with(what)).count();
+    assert_eq!((count("sshd: ubuntu [priv]"), count("sshd: ubuntu@notty"), count(" -bash"), count("sshd: ubuntu@pts/2")), (4, 1, 3, 1), "{ps}");
+    assert_eq!(count("/usr/lib/systemd/systemd --user"), 1, "{ps}");
+    let mut pids: Vec<&str> = ps.lines().map(|line| line.split_whitespace().nth(1).unwrap()).collect();
+    pids.sort_unstable();
+    assert!(pids.windows(2).all(|pair| pair[0] != pair[1]), "{ps}");
+    let own = ps.lines().last().unwrap();
+    assert!(own.contains(" pts/1 ") && own.ends_with("ps -ef"), "{ps}");
+    assert_eq!(sh.run("ss -tn").matches("203.0.113.9:").count(), 4);
+
+    let log = sh.run("cat /var/log/auth.log");
+    assert_eq!(log.matches(" from 203.0.113.9 port ").count(), 5, "{log}");
+    assert!(log.lines().any(|line| line.starts_with(&clock(-840).replace(' ', "T")) && line.ends_with("session closed for user ubuntu")), "{log}");
+    assert_eq!(sh.run("find /var/log/auth.log -mmin -2"), "/var/log/auth.log\n");
+}
+
+/// Who is there keeps his terminal when somebody comes within the same second.
+#[test]
+fn the_first_one_has_the_first_terminal() {
+    let mut sh = Session::on(&host(2, "ubuntu", NOW), NOW);
+    let mut next = login(0, None, true);
+    next.since_ms += 400;
+    next.port = 1_030;
+    next.until_ms = Some(NOW * 1_000 + 800);
+    sh.vfs.set_other_logins(vec![next]);
+    sh.vfs.set_time(NOW * 1_000 + 900, true);
+    assert!(sh.run("w").contains("pts/0    203.0.113.9      18:28    0.00s  0.03s  0.00s w\n"));
+    let last = sh.run("last");
+    assert!(last.starts_with("ubuntu   pts/1 ") && last.lines().nth(1).unwrap().starts_with("ubuntu   pts/0 "), "{last}");
+    // Nor does it change when the first one of two leaves.
+    let mut first = login(-3, Some(0), true);
+    first.until_ms = first.until_ms.map(|ms| ms + 700);
+    sh.vfs.set_other_logins(vec![first]);
+    sh.vfs.set_time(NOW * 1_000 + 900, true);
+    assert!(sh.run("who").starts_with("ubuntu   pts/1 "));
+}
+
+/// What a visitor has read he reads again at the next login, with more below it.
+#[test]
+fn a_line_of_the_log_never_changes() {
+    for node in 0..40 {
+        let read = |at: u64| {
+            let mut sh = Session::on(&host(node, "ubuntu", at), at + 5);
+            (sh.run("cat /var/log/auth.log"), sh.run("last"), sh.run("uptime -s"))
+        };
+        // Wednesday evening, and the days until the file begins anew.
+        let (mut log, mut last, mut boot) = read(NOW);
+        let mut login = NOW;
+        for hours in [1, 5, 14, 23, 28] {
+            let (next_log, next_last, next_boot) = read(NOW + hours * HOUR);
+            // All but the login itself, which is over the next time.
+            let old = |log: &str| log.lines().filter(|line| parse(line) < login).map(str::to_owned).collect::<Vec<_>>();
+            if boot == next_boot {
+                assert_eq!(old(&log), old(&next_log), "node {node}, {hours} hours later");
+                for line in last.lines().filter(|line| line.ends_with(')')) {
+                    assert!(next_last.lines().any(|next| next == line), "node {node}, {hours} hours later: {line}\n{next_last}");
+                }
+            }
+            (log, last, boot, login) = (next_log, next_last, next_boot, NOW + hours * HOUR);
+        }
+        // The cron job of every hour since Sunday, but not while the machine was off.
+        assert!(log.matches("CRON[").count() > 100, "node {node}:\n{log}");
+        let micros: Vec<&str> = log.lines().map(|line| line.split(['.', '+']).nth(1).unwrap()).collect();
+        assert!(micros.iter().all(|part| part.len() == 6));
+        let stamps: Vec<&str> = log.lines().map(|line| line.split(' ').next().unwrap()).collect();
+        assert!(stamps.windows(2).all(|pair| pair[0] < pair[1]), "node {node}:\n{log}");
+    }
+}
+
+/// Two people who are there at the same time have two terminals, and nobody comes at the same
+/// minute every time.
+#[test]
+fn everybody_has_a_terminal_of_his_own() {
+    let mut met = 0;
+    for node in 0..60 {
+        let mut sh = Session::on(&host(node, "ubuntu", NOW), NOW + 5);
+        let last = sh.run("last");
+        let day = |line: &str| line.get(43..49).unwrap().to_owned();
+        let clock = |text: &str| text[..2].parse::<u64>().unwrap() * 60 + text[3..5].parse::<u64>().unwrap();
+        let rows: Vec<(String, String, u64, u64)> = last
+            .lines()
+            .filter(|line| line.contains(" - ") && line.ends_with(')'))
+            .map(|line| {
+                let start = clock(&line[50..55]);
+                let long = line.rsplit_once('(').unwrap().1;
+                (line[9..14].to_owned(), day(line), start, start + clock(long))
+            })
+            .collect();
+        for (at, a) in rows.iter().enumerate() {
+            for b in &rows[at + 1..] {
+                if a.1 == b.1 && a.2 < b.3 && b.2 < a.3 {
+                    met += 1;
+                    assert_ne!(a.0, b.0, "node {node}:\n{last}");
+                }
+            }
+        }
+        let mut starts: Vec<u64> = rows.iter().map(|row| row.2).collect();
+        let count = starts.len();
+        starts.sort_unstable();
+        starts.dedup();
+        assert!(starts.len() * 10 >= count * 8, "node {node}:\n{last}");
+    }
+    assert!(met > 0, "no two sessions at once on any node");
 }

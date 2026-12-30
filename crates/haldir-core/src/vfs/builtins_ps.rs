@@ -15,7 +15,7 @@ struct Process<'a> {
     /// Of memory in KiB: virtual and resident.
     size: u64,
     resident: u64,
-    terminal: &'static str,
+    terminal: String,
     state: &'static str,
     start: Moment,
     /// Seconds of CPU time.
@@ -83,14 +83,14 @@ impl VirtualFs {
         let up_days = self.now.secs().saturating_sub(host.boot.secs()) / DAY + 1;
         let mut all = Vec::with_capacity(40);
         let init = Process {
-            user: "root", pid: 1, parent: 0, size: 22_712, resident: 13_440, terminal: "?", state: "Ss", start: host.boot,
+            user: "root", pid: 1, parent: 0, size: 22_712, resident: 13_440, terminal: "?".to_owned(), state: "Ss", start: host.boot,
             used: 2 + up_days * 3, command: "/sbin/init".to_owned(),
         };
         all.push(init);
         for (at, (name, state)) in THREADS.iter().enumerate() {
             let pid = at as u64 + 2 + if at > 6 { 7 } else { 0 };
             all.push(Process {
-                user: "root", pid, parent: if pid == 2 { 0 } else { 2 }, size: 0, resident: 0, terminal: "?", state,
+                user: "root", pid, parent: if pid == 2 { 0 } else { 2 }, size: 0, resident: 0, terminal: "?".to_owned(), state,
                 start: host.boot, used: if *name == "rcu_preempt" { up_days * 7 } else { 0 }, command: format!("[{name}]"),
             });
         }
@@ -99,37 +99,38 @@ impl VirtualFs {
             let terminal = if state.ends_with('+') { "tty1" } else { "?" };
             let resident = resident + 128 * host.company.number(command, 0, 9);
             all.push(Process {
-                user, pid: host.service_pid(command), parent: 1, size: *size, resident, terminal, state,
+                user, pid: host.service_pid(command), parent: 1, size: *size, resident, terminal: terminal.to_owned(), state,
                 start: host.boot.after(*after),
                 used: up_days * per_day, command: (*command).to_owned(),
             });
         }
         let (resident, size) = host.app_size();
         all.push(Process {
-            user: host.owner(), pid: host.app.pid, parent: 1, size, resident, terminal: "?", state: "Ssl",
+            user: host.owner(), pid: host.app.pid, parent: 1, size, resident, terminal: "?".to_owned(), state: "Ssl",
             start: host.app.started, used: host.app_time(self.now), command: host.app_command(),
         });
 
-        let user = host.user.as_str();
-        let [monitor, session, shell] = host.session_pids();
-        let terminal = if self.has_terminal { "pts/0" } else { "?" };
-        let place = if self.has_terminal { "pts/0" } else { "notty" };
-        let own = |user, pid, parent, sizes: (u64, u64), terminal, state, start, command: String| Process {
-            user, pid, parent, size: sizes.0, resident: sizes.1, terminal, state, start, used: 0, command,
+        let own = |user, pid, parent, sizes: (u64, u64), terminal: &str, state, start, command: String| Process {
+            user, pid, parent, size: sizes.0, resident: sizes.1, terminal: terminal.to_owned(), state, start, used: 0, command,
         };
-        let login = host.login;
-        all.push(own("root", monitor, sshd, (14_732, 10_112), "?", "Ss", login, format!("sshd: {user} [priv]")));
-        all.push(own(user, monitor + 12, 1, (20_148, 11_264), "?", "Ss", login, "/usr/lib/systemd/systemd --user".to_owned()));
-        all.push(own(user, monitor + 13, monitor + 12, (21_148, 3_520), "?", "S", login, "(sd-pam)".to_owned()));
-        all.push(own(user, session, monitor, (14_992, 6_940), "?", "S", login, format!("sshd: {user}@{place}")));
-        if self.has_terminal {
-            all.push(own(user, shell, session, (8_648, 5_504), terminal, "Ss", login, "-bash".to_owned()));
+        for session in self.present() {
+            let (user, monitor, start, terminal) = (session.user.as_str(), session.pid, session.start, session.terminal_name());
+            let [half, shell] = session.pids();
+            all.push(own("root", monitor, sshd, (14_732, 10_112), "?", "Ss", start, format!("sshd: {user} [priv]")));
+            all.push(own(user, half, monitor, (14_992, 6_940), "?", "S", start, format!("sshd: {user}@{}", terminal.as_deref().unwrap_or("notty"))));
+            if let Some(terminal) = terminal {
+                // Another shell waits for its next line in the foreground.
+                all.push(own(user, shell, half, (8_648, 5_504), &terminal, if session.is_own { "Ss" } else { "Ss+" }, start, "-bash".to_owned()));
+            }
+            let (manager, start) = session.manager;
+            if all.iter().all(|process| process.pid != manager) {
+                all.push(own(user, manager, 1, (20_148, 11_264), "?", "Ss", start, "/usr/lib/systemd/systemd --user".to_owned()));
+                all.push(own(user, manager + 3, manager, (21_148, 3_520), "?", "S", start, "(sd-pam)".to_owned()));
+            }
         }
-        let parent = if self.has_terminal { shell } else { session };
+        let (pid, parent) = self.next_pid();
         let state = if self.has_terminal { "R+" } else { "Rs" };
-        // A command has a higher number than the shell it was typed in.
-        let pid = host.pid_at(self.now).max(shell) + 9;
-        all.push(own(user, pid, parent, (12_308, 5_248), terminal, state, self.now, typed.to_owned()));
+        all.push(own(&host.user, pid, parent, (12_308, 5_248), &self.own_terminal(), state, self.now, typed.to_owned()));
         all.sort_by_key(|process| process.pid);
         all
     }
@@ -142,7 +143,7 @@ impl VirtualFs {
         let now = self.now;
         let (full, by_user) = (has('f') && !has('x'), has('u') && !args.iter().any(|arg| arg == "-u"));
         let everything = has('e') || has('A') || has('a') || has('x');
-        let own = if self.has_terminal { "pts/0" } else { "?" };
+        let own = self.own_terminal();
         let shown = all.iter().filter(|p| everything || (p.user == self.host.user && p.terminal == own));
         let mut out = String::with_capacity(4_096);
         out.push_str(match (by_user, full) {

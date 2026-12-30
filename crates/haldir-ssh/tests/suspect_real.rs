@@ -226,9 +226,9 @@ async fn the_dates_of_a_node_fit_together() {
         let days = uptime.split(" up ").nth(1).and_then(|rest| rest.split(" day").next()?.parse::<u64>().ok()).unwrap_or(0);
         assert_eq!(days, (now - boot) / 86_400, "{uptime}");
         assert_eq!(v.run("w").await.lines().next().map(masked), Some(masked(&uptime)));
-        let load = v.run("cat /proc/loadavg").await;
-        let load = load.split(' ').next().expect("load");
-        assert!(uptime.contains(&format!("load average: {load},")), "{uptime} {load}");
+        // On one line, because the load changes with the minute.
+        let load = v.run("cat /proc/loadavg; uptime").await;
+        assert!(load.contains(&format!("load average: {},", load.split(' ').next().expect("load"))), "{load}");
 
         let version = v.run("uname -v").await;
         let built = dated(version.trim());
