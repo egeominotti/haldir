@@ -145,6 +145,7 @@ impl Trip {
             audit: self.audit(),
             offense: None,
             request: self.path.clone().map(|path| SavedRequest { method: Some("GET".to_owned()), path }),
+            given_keys: Vec::new(),
         };
         store.record_trip_async(&to_save).await.expect("record trip");
     }

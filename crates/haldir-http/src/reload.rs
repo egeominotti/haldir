@@ -2,7 +2,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
-use haldir_core::{CanaryEngine, CognitiveTarpit, DeploymentMode, HaldirConfig};
+use haldir_core::{CanaryEngine, CognitiveTarpit, Company, DeploymentMode, HaldirConfig};
 use tokio_rustls::TlsAcceptor;
 
 use crate::camouflage_probe::spawn_camouflage_probe;
@@ -203,13 +203,14 @@ impl HttpReloadHandle {
     }
 }
 
-/// Registers all deterministic static canaries implied by `policy` (standalone `/.env`,
+/// Sets the invented AWS account and registers all deterministic static canaries implied by `policy` (standalone `/.env`,
 /// SourceMap/MCP `AKIA` keys, and exploit-trap `AKIA` keys) while preserving prior revocations.
 pub(crate) fn register_policy_canaries(
     policy: &HaldirConfig,
     engine: &mut CanaryEngine,
     node_secret: &[u8; 32],
 ) {
+    engine.set_aws_account(Company::of(node_secret).account);
     let standalone_like = matches!(
         policy.mode,
         DeploymentMode::Standalone | DeploymentMode::ForwardAuth

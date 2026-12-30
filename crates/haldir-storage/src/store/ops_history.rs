@@ -1,4 +1,4 @@
-use haldir_core::{ActorKey, AuditRecord, EnforcementAction, canonical_ip};
+use haldir_core::{ActorKey, AuditRecord, CanaryId, EnforcementAction, canonical_ip};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Params, Row, params};
 use serde::Deserialize;
@@ -151,14 +151,25 @@ fn collect(
 
 fn read_event(row: &Row<'_>, column: usize, id: i64) -> Option<SavedEvent> {
     #[derive(Deserialize)]
-    struct Behind {
+    struct Request {
         request: SavedRequest,
+    }
+    #[derive(Deserialize)]
+    struct Keys {
+        given_keys: Vec<String>,
     }
     let Ok(ValueRef::Text(bytes)) = row.get_ref(column) else { return None };
     let text = std::str::from_utf8(bytes).ok()?;
     let record: AuditRecord = serde_json::from_str(text).ok()?;
-    let request = text.contains("\"request\":").then(|| serde_json::from_str::<Behind>(text).ok()).flatten();
-    Some(SavedEvent { id, record, request: request.map(|behind| behind.request) })
+    let request = text.contains("\"request\":").then(|| serde_json::from_str::<Request>(text).ok()).flatten();
+    let keys = text.contains("\"given_keys\":").then(|| serde_json::from_str::<Keys>(text).ok()).flatten();
+    let read = |hex: String| Some(CanaryId(u64::from_str_radix(&hex, 16).ok()?.to_be_bytes()));
+    Some(SavedEvent {
+        id,
+        record,
+        request: request.map(|behind| behind.request),
+        given_keys: keys.map(|behind| behind.given_keys.into_iter().filter_map(read).collect()).unwrap_or_default(),
+    })
 }
 
 /// A ban that was renewed, or that a later one followed, ends with the last of them.

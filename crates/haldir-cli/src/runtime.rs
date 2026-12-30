@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use haldir_core::{CanaryEngine, DeploymentMode, HaldirConfig, LogFormat};
+use haldir_core::{CanaryEngine, Company, DeploymentMode, HaldirConfig, LogFormat};
 use haldir_decoy::DecoyReloadHandle;
 use haldir_enforce::{BackoffConfig, BanTable, Enforcer, KernelSwitch, OutboxWorker, PeerMeshClient};
 use haldir_http::{
@@ -99,6 +99,9 @@ impl HaldirRuntime {
         let existing_canaries = load_canaries(&store).await?;
         let mut engine = CanaryEngine::new(secrets.keyring.clone(), existing_canaries);
         let mut probe = CanaryEngine::new(secrets.keyring.clone(), Vec::new());
+        let account = Company::of(&secrets.node_secret).account;
+        engine.set_aws_account(account);
+        probe.set_aws_account(account);
 
         if cfg.http.enabled
             && matches!(cfg.mode, DeploymentMode::Standalone | DeploymentMode::ForwardAuth)

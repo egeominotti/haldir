@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use haldir_core::{AuditRecord, CanaryTripRecord, EnforcementCommand, OffenseRecord};
+use haldir_core::{AuditRecord, CanaryId, CanaryTripRecord, EnforcementCommand, OffenseRecord};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Semaphore, watch};
 use tokio::time::{Instant, timeout_at};
@@ -26,6 +26,8 @@ pub struct TripToSave {
     pub offense: Option<OffenseRecord>,
     /// The HTTP request behind the trip, if there is one.
     pub request: Option<SavedRequest>,
+    /// The planted keys that this visitor finds in the decoys, see [`haldir_core::reader_key_ids`].
+    pub given_keys: Vec<CanaryId>,
 }
 
 /// Method and path of a request, without anything secret.

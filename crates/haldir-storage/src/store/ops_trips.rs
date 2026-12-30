@@ -1,4 +1,4 @@
-use haldir_core::AuditRecord;
+use haldir_core::{AuditRecord, CanaryId};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 
@@ -51,7 +51,7 @@ fn abort(batch: impl IntoIterator<Item = QueuedTrip>, err: &rusqlite::Error) {
 /// Writes one trip, its enforcement commands, its audit event and the offence history of the
 /// address, or nothing at all.
 fn record_one(batch: &mut Transaction<'_>, item: &QueuedTrip) -> Result<(), StorageError> {
-    let QueuedTrip { trip, cmds, audit, offense, request, .. } = item;
+    let QueuedTrip { trip, cmds, audit, offense, request, given_keys, .. } = item;
     // Prepare and validate all fields before the first write.
     let trip_ts = u64_to_i64("canary_trips.timestamp_ms", trip.timestamp_ms)?;
     let trip_actor = serialize_actor_key(&canonical_actor_key(&trip.actor))?;
@@ -80,7 +80,7 @@ fn record_one(batch: &mut Transaction<'_>, item: &QueuedTrip) -> Result<(), Stor
         .as_ref()
         .map(serde_json::to_string)
         .transpose()?;
-    let audit_record_json = event_json(audit, request.as_ref())?;
+    let audit_record_json = event_json(audit, request.as_ref(), given_keys)?;
 
     let tx = batch.savepoint()?;
     {
@@ -140,18 +140,23 @@ fn record_one(batch: &mut Transaction<'_>, item: &QueuedTrip) -> Result<(), Stor
     Ok(())
 }
 
-/// The event as `audit_events.record_json` holds it. The request stands next to the fields of the
-/// event, so that a version without it still reads the row.
-fn event_json(audit: &AuditRecord, request: Option<&SavedRequest>) -> Result<String, StorageError> {
+/// The event as `audit_events.record_json` holds it. The request and the given keys stand next to the
+/// fields of the event, so that a version without them still reads the row.
+fn event_json(
+    audit: &AuditRecord, request: Option<&SavedRequest>, given_keys: &[CanaryId],
+) -> Result<String, StorageError> {
     #[derive(Serialize)]
     struct Event<'a> {
         #[serde(flatten)]
         audit: &'a AuditRecord,
         #[serde(skip_serializing_if = "Option::is_none")]
         request: Option<&'a SavedRequest>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        given_keys: Vec<String>,
     }
-    Ok(match request {
-        Some(_) => serde_json::to_string(&Event { audit, request })?,
-        None => serde_json::to_string(audit)?,
-    })
+    if request.is_none() && given_keys.is_empty() {
+        return Ok(serde_json::to_string(audit)?);
+    }
+    let given_keys = given_keys.iter().map(|id| format!("{:016x}", u64::from_be_bytes(id.0))).collect();
+    Ok(serde_json::to_string(&Event { audit, request, given_keys })?)
 }

@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 
-use haldir_core::{AuditRecord, EnforcementAction};
+use haldir_core::{AuditRecord, CanaryId, EnforcementAction};
 
 use super::{SavedRequest, SqliteStore, StorageError, StoreMsg};
 
@@ -10,6 +10,8 @@ pub struct SavedEvent {
     pub id: i64,
     pub record: AuditRecord,
     pub request: Option<SavedRequest>,
+    /// The planted keys that the visitor was given after this event.
+    pub given_keys: Vec<CanaryId>,
 }
 
 /// Events that one of the loaders below found, oldest first.

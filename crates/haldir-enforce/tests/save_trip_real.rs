@@ -90,6 +90,7 @@ impl Rig {
                 epoch_until_ms: at_ms + ttl_secs * 1_000,
             }),
             request: None,
+            given_keys: Vec::new(),
         }
     }
 

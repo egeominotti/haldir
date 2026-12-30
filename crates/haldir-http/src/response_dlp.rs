@@ -233,7 +233,7 @@ fn enforce_dlp_finding(
             shadow_mode: policy.shadow_mode,
             reason,
         };
-        persist_trip(state, TripToSave { trip, cmds: vec![cmd], audit, offense: offense.record, request: Some(AuditRequest::new(ctx, path).to_save()) });
+        persist_trip(state, TripToSave { trip, cmds: vec![cmd], audit, offense: offense.record, request: Some(AuditRequest::new(ctx, path).to_save()), given_keys: Vec::new() });
     }
 
     match effective_mode {

@@ -11,7 +11,7 @@ use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryEngine, CanaryId, CanaryKind, CanaryTripRecord,
     ContainmentState, CoreEffect, DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_BEARER_SCOPE,
     DEFAULT_HTTP_ROUTE_SCOPE, EnforcementAction, Observation, PassiveOnlySanitizer,
-    normalize_path_cow,
+    normalize_path_cow, reader_key_ids,
 };
 use haldir_storage::TripToSave;
 use serde_json::json;
@@ -225,7 +225,8 @@ fn persist_internal_api_audit(
         action: Some(action), decision: "internal_api_decoy".to_owned(), shadow_mode, reason,
     };
     let request = Some(AuditRequest::reported(path).to_save());
-    persist_trip(state, TripToSave { trip, cmds: Vec::new(), audit, offense: None, request });
+    let given_keys = reader_key_ids(&state.node_secret, client_ip).to_vec();
+    persist_trip(state, TripToSave { trip, cmds: Vec::new(), audit, offense: None, request, given_keys });
 }
 
 fn render_admin_users_json(node_secret: &[u8; 32], engine: &CanaryEngine) -> (CanaryId, String) {

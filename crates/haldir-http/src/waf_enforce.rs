@@ -101,7 +101,7 @@ pub(crate) fn apply_waf_finding(
             shadow_mode: policy.shadow_mode,
             reason,
         };
-        persist_trip(state, TripToSave { trip, cmds, audit, offense: offense.record, request: Some(AuditRequest::new(ctx, path).to_save()) });
+        persist_trip(state, TripToSave { trip, cmds, audit, offense: offense.record, request: Some(AuditRequest::new(ctx, path).to_save()), given_keys: Vec::new() });
     }
     effective_mode
 }

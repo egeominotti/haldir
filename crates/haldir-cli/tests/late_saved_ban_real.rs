@@ -35,7 +35,7 @@ async fn ban(bans: &Arc<BanTable>, store: &SqliteStore, ttl_secs: u64) {
         offense_count: 1, canary_id: None, canary_kind: None, action: Some(action),
         decision: "deny_blocked".to_owned(), shadow_mode: false, reason: "hard_canary_tripped".to_owned(),
     };
-    let trip = TripToSave { trip, cmds: vec![cmd], audit, offense: None, request: None };
+    let trip = TripToSave { trip, cmds: vec![cmd], audit, offense: None, request: None, given_keys: Vec::new() };
     save_trip(bans, store, trip, None).await.expect("the first attempt was made");
 }
 

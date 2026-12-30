@@ -20,7 +20,7 @@ impl SqliteStore {
         offense: Option<OffenseRecord>,
     ) -> Result<(), StorageError> {
         let (trip, cmds, audit) = (trip.clone(), cmds.to_vec(), audit.clone());
-        self.queue_trip(TripToSave { trip, cmds, audit, offense, request: None }).await
+        self.queue_trip(TripToSave { trip, cmds, audit, offense, request: None, given_keys: Vec::new() }).await
     }
 
     /// [`Self::record_offense_trip_async`] with the request behind the trip, which goes into the JSON
@@ -30,10 +30,10 @@ impl SqliteStore {
     }
 
     async fn queue_trip(&self, saved: TripToSave) -> Result<(), StorageError> {
-        let TripToSave { trip, cmds, audit, offense, request } = saved;
+        let TripToSave { trip, cmds, audit, offense, request, given_keys } = saved;
         let (trip, audit) = (Box::new(trip), Box::new(audit));
         self.call_async(|reply| {
-            StoreMsg::RecordTripAtomic(QueuedTrip { trip, cmds, audit, offense, request, reply })
+            StoreMsg::RecordTripAtomic(QueuedTrip { trip, cmds, audit, offense, request, given_keys, reply })
         })
         .await
     }

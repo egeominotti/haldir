@@ -1,18 +1,23 @@
 use std::collections::HashMap;
 
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use subtle::ConstantTimeEq;
 
+mod aws;
 mod crypto;
 #[cfg(kani)]
 mod kani_proofs;
+mod reader;
 mod scan;
+mod scan_credentials;
 mod scan_match;
 pub mod stealth;
 mod types;
 
 pub(crate) use crypto::STATELESS_TOKEN_B64_LEN;
+pub use aws::aws_canary_id;
+pub use reader::{ReaderKeys, reader_key_ids};
 pub use stealth::{
     POLYMORPHIC_BAIT_BUCKET_SECS, STEALTH_BAIT_PREFIXES, derive_polymorphic_canary_id,
     derive_ssh_default_credentials, derive_stealth_bait_prefix, format_stealth_bait_path,
@@ -27,9 +32,7 @@ pub use types::{
 };
 
 use crypto::{
-    AWS_AKIA_DOMAIN, AWS_AKIA_SUFFIX_LEN, AWS_AKIA_TOTAL_LEN, AWS_SECRET_DOMAIN,
-    AWS_SECRET_RAW_LEN, BASE32_ALPHABET, STATELESS_DECODE_BUF_LEN, STATELESS_ID_OFFSET,
-    STATELESS_MAC_OFFSET, STATELESS_RAW_LEN, compute_domain_hmac,
+    STATELESS_DECODE_BUF_LEN, STATELESS_ID_OFFSET, STATELESS_MAC_OFFSET, STATELESS_RAW_LEN,
     compute_stateless_mac, hash_token, mint_stateless_bytes_with_keyring,
 };
 
@@ -57,6 +60,8 @@ pub struct CanaryEngine {
     /// Active (non-revoked) static canary counts indexed by [`kind_index`] so hot-path
     /// lookups skip SHA-256 hashing whenever no static canary of that kind is registered.
     static_kind_counts: [usize; 8],
+    /// Number of the invented AWS account, see [`Self::set_aws_account`].
+    aws_account: Option<u64>,
 }
 
 impl CanaryEngine {
@@ -68,6 +73,7 @@ impl CanaryEngine {
             static_by_id: HashMap::with_capacity(capacity),
             static_index: HashMap::with_capacity(capacity),
             static_kind_counts: [0; 8],
+            aws_account: None,
         };
         for canary in static_canaries {
             engine.register_static(canary);
@@ -103,47 +109,6 @@ impl CanaryEngine {
             return None;
         }
         Some(canary_id)
-    }
-
-    /// Deterministically derives a realistic 20-char AWS access key (`AKIA` + 16 Base32 chars)
-    /// and a 40-char HMAC-derived secret access key from the active keyring secret.
-    ///
-    /// `created_at_ms` is initialized to `0` to keep `haldir-core` pure Sans-IO; callers
-    /// stamp the persistence timestamp before storing in SQLite.
-    pub fn mint_aws_keypair(&self, canary_id: CanaryId) -> RegisteredCanary {
-        let version = self.keyring.active_version;
-        let id_digest =
-            compute_domain_hmac(&self.keyring.active_secret, AWS_AKIA_DOMAIN, version, canary_id)
-                .unwrap_or([0u8; 32]);
-        let secret_digest = compute_domain_hmac(
-            &self.keyring.active_secret,
-            AWS_SECRET_DOMAIN,
-            version,
-            canary_id,
-        )
-        .unwrap_or([0u8; 32]);
-
-        let mut access_key_id = String::with_capacity(AWS_AKIA_TOTAL_LEN);
-        access_key_id.push_str("AKIA");
-        for &byte in id_digest.iter().take(AWS_AKIA_SUFFIX_LEN) {
-            let idx = usize::from(byte & 0x1F);
-            if let Some(&ch) = BASE32_ALPHABET.get(idx) {
-                access_key_id.push(char::from(ch));
-            }
-        }
-
-        let secret_slice = secret_digest.get(..AWS_SECRET_RAW_LEN).unwrap_or(&[]);
-        let secret_access_key = STANDARD_NO_PAD.encode(secret_slice);
-
-        RegisteredCanary {
-            id: canary_id,
-            kind: CanaryKind::AwsAccessKey,
-            token: access_key_id,
-            secret: Some(secret_access_key),
-            scope: DEFAULT_AWS_SCOPE.to_owned(),
-            revoked: false,
-            created_at_ms: 0,
-        }
     }
 
     /// Inserts or updates a static canary entry in the in-memory lookup table.

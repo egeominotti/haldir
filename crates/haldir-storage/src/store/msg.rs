@@ -38,6 +38,7 @@ pub(super) struct QueuedTrip {
     pub(super) audit: Box<AuditRecord>,
     pub(super) offense: Option<OffenseRecord>,
     pub(super) request: Option<SavedRequest>,
+    pub(super) given_keys: Vec<CanaryId>,
     pub(super) reply: Reply<()>,
 }
 

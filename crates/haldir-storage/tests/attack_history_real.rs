@@ -49,6 +49,7 @@ fn trip(at: u64, actor: ActorKey, action: EnforcementAction, path: Option<&str>)
         },
         offense: None,
         request: path.map(|path| SavedRequest { method: Some("GET".to_owned()), path: path.to_owned() }),
+        given_keys: Vec::new(),
     }
 }
 
@@ -98,6 +99,29 @@ async fn events_come_with_their_request_and_only_the_new_ones_come_again() {
     let next = db.store.load_events_async(Some(last), NOW - DAY, 100).await.expect("read");
     assert_eq!(next.events.len(), 1);
     assert_eq!(next.events[0].record.actor.ip(), Some(ip("203.0.113.4")));
+}
+
+/// The keys lead from whoever uses one to whoever took it.
+#[tokio::test]
+async fn an_event_says_which_planted_keys_the_visitor_was_given() {
+    let db = Db::open();
+    let keys = vec![CanaryId(*b"aws\x01\x02\x03\x04\x05"), CanaryId([0xfe; 8]), CanaryId([0; 8])];
+    for request in [None, Some("/.env")] {
+        db.save(TripToSave { given_keys: keys.clone(), ..seen(NOW - 20, "203.0.113.2", request) }).await;
+    }
+    db.save(seen(NOW - 10, "203.0.113.3", Some("/"))).await;
+    let read = db.store.load_events_async(None, NOW - DAY, 100).await.expect("read").events;
+    assert_eq!(read.iter().map(|event| event.given_keys.len()).collect::<Vec<_>>(), [3, 3, 0]);
+    assert_eq!(read[0].given_keys, keys);
+    assert_eq!((&read[0].request, read[1].request.as_ref().map(|r| r.path.as_str())), (&None, Some("/.env")));
+    // What a version without the field reads, after a rollback.
+    let old = db.store.list_audit_events(9).expect("an older version reads it");
+    assert_eq!(old.len(), 3);
+    // Damage costs only the keys, and never the event.
+    db.sql("UPDATE audit_events SET record_json = replace(record_json, '\"fefefefefefefefe\"', '7') WHERE id = 2;");
+    let read = db.store.load_events_async(None, NOW - DAY, 100).await.expect("read");
+    assert_eq!((read.unreadable, read.events[1].given_keys.len()), (0, 0));
+    assert!(read.events[1].request.is_some());
 }
 
 #[tokio::test]

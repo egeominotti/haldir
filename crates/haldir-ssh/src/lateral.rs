@@ -65,6 +65,6 @@ pub(crate) async fn audit_lateral_movement(
         shadow_mode: state.policy().shadow_mode,
         reason,
     };
-    let trip = TripToSave { trip, cmds: Vec::new(), audit, offense: None, request: None };
+    let trip = TripToSave { trip, cmds: Vec::new(), audit, offense: None, request: None, given_keys: Vec::new() };
     let _ = save_trip(&state.ban_table, store, trip, None).await;
 }

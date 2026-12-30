@@ -1,9 +1,8 @@
 use crate::canonical::CanonicalPath;
 
-use super::crypto::{STATELESS_TOKEN_B64_LEN, extract_sigv4_access_key, hash_token};
+use super::crypto::{AWS_AKIA_TOTAL_LEN, STATELESS_TOKEN_B64_LEN};
 use super::{
-    CanaryEngine, CanaryKind, CanaryMatch, DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_BEARER_SCOPE,
-    DEFAULT_HTTP_ROUTE_SCOPE, DEFAULT_HTTP_SEMANTIC_SCOPE,
+    CanaryEngine, CanaryKind, CanaryMatch, DEFAULT_HTTP_ROUTE_SCOPE, DEFAULT_HTTP_SEMANTIC_SCOPE,
 };
 
 const MAX_RAW_URI_SEGMENTS: usize = 128;
@@ -40,9 +39,6 @@ impl CanaryEngine {
             return Some(m);
         }
 
-        let has_static_api_key = self.has_active_static(CanaryKind::ApiKey);
-        let has_static_bearer = self.has_active_static(CanaryKind::BearerToken);
-        let has_static_aws = self.has_active_static(CanaryKind::AwsAccessKey);
         let mut semantic_match: Option<CanaryMatch> = None;
 
         if canonical_path.len() >= STATELESS_TOKEN_B64_LEN {
@@ -54,39 +50,30 @@ impl CanaryEngine {
         }
 
         if let Some(q) = raw_query
-            && (has_static_api_key || q.len() >= STATELESS_TOKEN_B64_LEN)
+            && (q.len() >= STATELESS_TOKEN_B64_LEN || self.has_static_credential())
             && let Some(m) = self.scan_query_pairs(q.split('&'), &mut semantic_match)
         {
             return Some(m);
         }
 
         for (name, value) in headers {
-            if name.eq_ignore_ascii_case("authorization") {
-                if let Some(m) =
-                    self.scan_authorization_header(value, has_static_bearer, has_static_aws)
-                {
-                    return Some(m);
-                }
+            let hit = if name.eq_ignore_ascii_case("authorization") {
+                self.scan_authorization_header(value)
+            } else if name.eq_ignore_ascii_case("cookie") {
+                self.scan_cookie_header(value, &mut semantic_match)
             } else if name.eq_ignore_ascii_case("x-api-key") {
-                let candidate = value.trim();
-                if candidate.is_empty() {
-                    continue;
-                }
-                if let Some(m) = self.check_stateless(
-                    CanaryKind::ApiKey, candidate, DEFAULT_HTTP_API_KEY_SCOPE, "x_api_key",
-                ) {
-                    return Some(m);
-                }
-                if let Some(m) = self.match_static(CanaryKind::ApiKey, candidate, "x_api_key") {
-                    return Some(m);
-                }
-            } else if name.eq_ignore_ascii_case("cookie")
-                && (has_static_bearer || has_static_api_key || value.len() >= STATELESS_TOKEN_B64_LEN)
-                && let Some(m) = self.scan_cookie_header(
-                    value, has_static_bearer, has_static_api_key, &mut semantic_match,
-                )
-            {
-                return Some(m);
+                self.match_credential(value.trim(), "x_api_key")
+            } else if name.eq_ignore_ascii_case("x-auth-token") {
+                self.match_credential(value.trim(), "x_auth_token")
+            } else if name.eq_ignore_ascii_case("private-token") {
+                self.match_credential(value.trim(), "private_token")
+            } else if name.eq_ignore_ascii_case("x-vault-token") {
+                self.match_credential(value.trim(), "x_vault_token")
+            } else {
+                None
+            };
+            if hit.is_some() {
+                return hit;
             }
         }
 
@@ -140,19 +127,18 @@ impl CanaryEngine {
         semantic_match: &mut Option<CanaryMatch>,
     ) -> Option<CanaryMatch> {
         for pair in pairs {
-            let value = pair.split_once('=').map_or(pair, |(_, v)| v).trim();
+            let (name, value) = pair.split_once('=').unwrap_or(("", pair));
+            let value = value.trim();
             if value.is_empty() {
                 continue;
             }
-            let parsed = self.parse_stateless(value);
-            if let Some(p) = parsed.as_ref()
-                && let Some(m) = self.check_parsed_stateless(
-                    p, CanaryKind::ApiKey, value, DEFAULT_HTTP_API_KEY_SCOPE, "query",
-                )
+            if name.eq_ignore_ascii_case("x-amz-credential")
+                && let Some(m) = value.get(..AWS_AKIA_TOTAL_LEN).and_then(|key| self.match_aws(key, "query"))
             {
                 return Some(m);
             }
-            if let Some(m) = self.match_static(CanaryKind::ApiKey, value, "query") {
+            let parsed = self.parse_stateless(value);
+            if let Some(m) = self.match_parsed_credential(parsed.as_ref(), value, "query") {
                 return Some(m);
             }
             if semantic_match.is_none()
@@ -193,103 +179,6 @@ impl CanaryEngine {
             *semantic_match = self.check_parsed_stateless(
                 &parsed, CanaryKind::SemanticNonce, candidate, DEFAULT_HTTP_SEMANTIC_SCOPE, "path",
             );
-        }
-        None
-    }
-
-    fn scan_authorization_header(
-        &self,
-        value: &str,
-        has_static_bearer: bool,
-        has_static_aws: bool,
-    ) -> Option<CanaryMatch> {
-        if !has_static_bearer && !has_static_aws && value.len() < 7 + STATELESS_TOKEN_B64_LEN {
-            return None;
-        }
-        let trimmed = value.trim();
-        let ws_idx = trimmed.as_bytes().iter().position(u8::is_ascii_whitespace)?;
-        let scheme = trimmed.get(..ws_idx)?;
-        let rest = trimmed.get(ws_idx..)?.trim();
-
-        if scheme.eq_ignore_ascii_case("bearer") {
-            // Many backends split the value at blanks, so text behind the token does not disguise it.
-            let token = rest.split_ascii_whitespace().next()?;
-            let whole = (token.len() < rest.len()).then_some(rest);
-            return std::iter::once(token).chain(whole).find_map(|token| {
-                self.check_stateless(
-                    CanaryKind::BearerToken, token, DEFAULT_HTTP_BEARER_SCOPE, "authorization_bearer",
-                )
-                .or_else(|| self.match_static(CanaryKind::BearerToken, token, "authorization_bearer"))
-            });
-        }
-
-        if scheme.eq_ignore_ascii_case("aws4-hmac-sha256") {
-            if !has_static_aws {
-                return None;
-            }
-            let access_key = extract_sigv4_access_key(rest)?;
-            return self.match_static(CanaryKind::AwsAccessKey, access_key, "authorization_sigv4");
-        }
-
-        None
-    }
-
-    fn scan_cookie_header(
-        &self,
-        value: &str,
-        has_static_bearer: bool,
-        has_static_api_key: bool,
-        semantic_match: &mut Option<CanaryMatch>,
-    ) -> Option<CanaryMatch> {
-        for pair in value.split(';') {
-            let Some((_, raw_val)) = pair.split_once('=') else {
-                continue;
-            };
-            let trimmed = raw_val.trim();
-            let candidate = trimmed
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(trimmed);
-            if candidate.is_empty() {
-                continue;
-            }
-            let parsed = self.parse_stateless(candidate);
-            if let Some(p) = parsed.as_ref() {
-                if let Some(m) = self.check_parsed_stateless(
-                    p, CanaryKind::BearerToken, candidate, DEFAULT_HTTP_BEARER_SCOPE, "cookie",
-                ) {
-                    return Some(m);
-                }
-                if let Some(m) = self.check_parsed_stateless(
-                    p, CanaryKind::ApiKey, candidate, DEFAULT_HTTP_API_KEY_SCOPE, "cookie",
-                ) {
-                    return Some(m);
-                }
-            }
-            if has_static_bearer || has_static_api_key {
-                let digest = hash_token(candidate);
-                if has_static_bearer
-                    && let Some(m) = self.match_static_with_hash(
-                        CanaryKind::BearerToken, candidate, digest, "cookie",
-                    )
-                {
-                    return Some(m);
-                }
-                if has_static_api_key
-                    && let Some(m) = self.match_static_with_hash(
-                        CanaryKind::ApiKey, candidate, digest, "cookie",
-                    )
-                {
-                    return Some(m);
-                }
-            }
-            if semantic_match.is_none()
-                && let Some(p) = parsed.as_ref()
-            {
-                *semantic_match = self.check_parsed_stateless(
-                    p, CanaryKind::SemanticNonce, candidate, DEFAULT_HTTP_SEMANTIC_SCOPE, "cookie",
-                );
-            }
         }
         None
     }

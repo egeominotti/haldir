@@ -4,6 +4,7 @@ pub mod actor;
 pub mod canary;
 pub mod canonical;
 pub mod classifier;
+mod company;
 pub mod correlator;
 mod correlator_classify;
 pub mod enforcement;
@@ -11,6 +12,7 @@ mod enforcement_de;
 pub mod exploit_traps;
 pub mod mcp_trap;
 mod mcp_trap_cyclic;
+mod moment;
 pub mod policy;
 pub mod proxy_v2;
 pub mod router;
@@ -26,10 +28,11 @@ pub use actor::{
 pub use canary::{
     CanaryEngine, CanaryId, CanaryKind, CanaryMatch, DEFAULT_AWS_SCOPE, DEFAULT_HTTP_API_KEY_SCOPE,
     DEFAULT_HTTP_BEARER_SCOPE, DEFAULT_HTTP_ROUTE_SCOPE, DEFAULT_HTTP_SEMANTIC_SCOPE, KeyRing,
-    POLYMORPHIC_BAIT_BUCKET_SECS, RegisteredCanary, STEALTH_BAIT_PREFIXES,
+    POLYMORPHIC_BAIT_BUCKET_SECS, ReaderKeys, RegisteredCanary, STEALTH_BAIT_PREFIXES,
+    aws_canary_id,
     derive_polymorphic_canary_id, derive_ssh_default_credentials, derive_stealth_bait_prefix,
     format_stealth_bait_path, format_stealth_html_comment, format_stealth_link_header,
-    polymorphic_time_bucket, stealth_anchor_label, stealth_json_ld_metadata,
+    polymorphic_time_bucket, reader_key_ids, stealth_anchor_label, stealth_json_ld_metadata,
 };
 pub use canonical::{
     AUDIT_PATH_REDACTED, CanonicalError, CanonicalPath, MAX_AUDIT_PATH_BYTES, MAX_DECODE_PASSES,
@@ -48,6 +51,7 @@ pub use classifier::{
     is_peer_cert_serial_revoked, is_peer_node_revoked, is_peer_sync_action_permitted,
     is_private_or_mesh_peer_ip, normalize_cert_serial_hex, tarpit_action_for_actor,
 };
+pub use company::{Company, Machine, Person};
 pub use correlator::{
     CoordinatedCampaign, KillChainLayer, KillChainStage, classify_audit_event,
     correlate_audit_records,
@@ -66,6 +70,7 @@ pub use mcp_trap::{
     mcp_prompt_definitions_json, mcp_resource_definitions_json, mcp_tool_definitions_json,
     render_mcp_prompt_get, render_mcp_resource_read,
 };
+pub use moment::Moment;
 pub use policy::{
     BlockedAiSink, CanaryConfig, ClassifierConfig, ConfigError, DecoyServicesConfig, MAX_OFFENSE_DECAY_SECS,
     DeploymentMode, EnforceConfig, FirewallBackend, HaldirConfig, HttpConfig, LlmConfig, LogFormat,

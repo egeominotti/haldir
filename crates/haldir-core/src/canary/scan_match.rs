@@ -53,17 +53,6 @@ impl CanaryEngine {
         })
     }
 
-    pub(super) fn check_stateless(
-        &self,
-        expected_kind: CanaryKind,
-        candidate: &str,
-        scope: &str,
-        source: &str,
-    ) -> Option<CanaryMatch> {
-        let parsed = self.parse_stateless(candidate)?;
-        self.check_parsed_stateless(&parsed, expected_kind, candidate, scope, source)
-    }
-
     pub(super) fn match_static(
         &self,
         expected_kind: CanaryKind,

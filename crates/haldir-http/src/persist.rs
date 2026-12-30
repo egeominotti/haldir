@@ -2,7 +2,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use haldir_core::{
     ActorKey, ActorState, AuditRecord, CanaryId, CanaryKind, CanaryMatch, CanaryTripRecord,
-    CoreEffect, EnforcementAction, EnforcementCommand, Observation, OffenseRecord,
+    CoreEffect, EnforcementAction, EnforcementCommand, Observation, OffenseRecord, reader_key_ids,
 };
 use haldir_enforce::save_trip;
 use haldir_storage::{StorageError, TripToSave};
@@ -88,7 +88,7 @@ pub(crate) fn evaluate_and_apply(
             action,
             shadow_mode: policy.shadow_mode,
         };
-        persist_trip(state, TripToSave { trip, cmds, audit, offense, request: Some(request.to_save()) });
+        persist_trip(state, TripToSave { trip, cmds, audit, offense, request: Some(request.to_save()), given_keys: Vec::new() });
     }
 
     effects
@@ -96,8 +96,11 @@ pub(crate) fn evaluate_and_apply(
 
 /// Saves a trip in the background, whose bans are in force already. At most `persist_permits` of them
 /// are on their way at once.
-pub(crate) fn persist_trip(state: &HttpState, trip: TripToSave) {
+pub(crate) fn persist_trip(state: &HttpState, mut trip: TripToSave) {
     let Some(store) = &state.store else { return };
+    if trip.given_keys.is_empty() {
+        trip.given_keys = keys_given_after(&state.node_secret, &trip.trip.action, &trip.trip.actor);
+    }
     match state.persist_permits.clone().try_acquire_owned() {
         Ok(permit) => drop(save_trip(&state.ban_table, store, trip, Some(permit))),
         Err(_) => {
@@ -108,6 +111,13 @@ pub(crate) fn persist_trip(state: &HttpState, trip: TripToSave) {
             );
         }
     }
+}
+
+/// The planted keys that this visitor finds from now on, because the decoys are in the tarpit.
+fn keys_given_after(node_secret: &[u8; 32], action: &EnforcementAction, actor: &ActorKey) -> Vec<CanaryId> {
+    let in_tarpit = matches!(action, EnforcementAction::TarpitIp { .. } | EnforcementAction::TarpitCidr { .. });
+    let reader = actor.ip().filter(|_| in_tarpit);
+    reader.map(|ip| reader_key_ids(node_secret, ip).to_vec()).unwrap_or_default()
 }
 
 pub(crate) fn deterministic_canary_id(node_secret: &[u8; 32], domain: &str, name: &str) -> CanaryId {
@@ -150,7 +160,8 @@ pub(crate) async fn record_direct_enforcement_durable(
             shadow_mode,
         );
         let request = request.map(|request| request.to_save());
-        let saved = TripToSave { trip, cmds, audit, offense, request };
+        let given_keys = keys_given_after(&state.node_secret, &trip.action, &trip.actor);
+        let saved = TripToSave { trip, cmds, audit, offense, request, given_keys };
         store.record_trip_async(&saved).await?;
         (cmds, audit) = (saved.cmds, saved.audit);
     }
