@@ -1,9 +1,9 @@
 ---
 title: CLI, TUI & SIGHUP
-description: 'Every Haldir command: init, run, update, doctor, status, reload, canaries & canary plant, CIDR bans, mouse + keyboard haldir top with XDP/H3/WS/LLM/WAF/campaign panels, kill-chain reports, flat NDJSON SIEM logging, zero-downtime SIGHUP TLS reload, and secret handling.'
+description: 'Every Haldir command: init, run, update, doctor, status, reload, canaries & canary plant, CIDR bans, haldir top with one row for each attacker, kill-chain reports, flat NDJSON SIEM logging, zero-downtime SIGHUP TLS reload, and secret handling.'
 head:
   - tag: title
-    content: 'Haldir CLI, the haldir top dashboard and SIGHUP reload'
+    content: 'Haldir CLI, the live screen haldir top and SIGHUP reload'
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -47,7 +47,7 @@ The single `haldir` binary handles initialization, daemon execution, validation,
 | `haldir test-alert` | `--config <path>` | Send a synthetic connectivity test to the configured Slack/Discord/OCSF webhook |
 | `haldir emit-bait` | `--format html\|nginx\|caddy\|wordpress\|laravel\|express\|nextjs\|fastapi\|django\|go\|spring\|aspnet\|rails`, `--config <path>`, `--output <path>` | Generate a passive AI-agent canary bait snippet for any backend stack or proxy |
 | `haldir emit-wp-plugin` | `--config <path>`, `--output <path>` | Shorthand alias for `haldir emit-bait --format wordpress` (`haldir-canary-comment.php`) |
-| `haldir top` | `--config`, `--metrics-url`, `--sqlite-path`, `--interval-ms 1000`, `--once`, `--demo`, `--demo-steps 90` | Live 4-tab SOC TUI, snapshot mode, or zero-LLM demo |
+| `haldir top` | `--config`, `--metrics-url`, `--sqlite-path`, `--interval-ms 1000`, `--once`, `--demo`, `--demo-steps 90` | Live screen with one row for each attacker, one frame for scripts (`--once`), or a demo without any LLM (`--demo`) |
 | `haldir report` | `--config`, `--sqlite-path`, `--actor`, `--format markdown\|json`, `--since-hours 0`, `--limit 5000`, `--fleet`, `--output` | Generate per-attacker kill-chain and SOC ROI report (add `--fleet` to merge authenticated peer audit streams for cross-server `CRITICAL` campaign correlation; a peer that does not answer is named on stderr and in the report, whose exit code stays 0) |
 | `haldir sim` | `--seeds <n>`, `--ticks <n>`, `--seed 1`, `--mode standalone\|inline` | Run deterministic fault-injected simulation testing (DST). Fails, among others, if a ban or a revoked credential is lost, also when the simulated node is stopped or killed and starts again |
 | `haldir eval` | `--seed 1` | Run deterministic Honeyval adversarial deception benchmark |
@@ -134,42 +134,43 @@ grpc_endpoint = "unix:///var/run/tetragon/tetragon.sock"
 
 <span id="top" />
 
-## Interactive SOC TUI (`haldir top`)
+## Live screen (`haldir top`)
 
-Monitor live decisions, active bans, trap counters, and maze hops in a **mouse + keyboard** `ratatui` terminal UI: white and gray, with green, yellow, and red reserved for operational status.
+`haldir top` is made for a short look a few times a day. The first screen answers three questions in words: is all well, what changed since your last visit, and who touched a trap.
 
-Four tabs: **`1 Overview`** (newest-first live event stream, `TRAPS HIT` KPI card with `z-waf`/`dlp`/`decoy`/`api`/`ssh` counters persisted across restarts via SQLite Schema V3 `runtime_counters`, plus live **`CAMPAIGNS:`** coordinated kill-chain alert banner whenever multi-layer or cross-IP campaigns are detected), **`2 Active Bans`** (live in-memory RAM sync via `GET /_haldir/admin/bans` with `[LIVE RAM]` badge, IP/session/`DropCidr`/`TarpitCidr` bans, and SQLite WAL fallback retaining both `pending` and `delivered` unexpired bans, with a line that says why the live list is not available), **`3 Traps & Canaries`** (12 trap surfaces including `Zero-Rule WAF` `SQLi`/`XSS`/`Shell`/`XXE`/`SSTI`/`NoSQLi`/`Proto`/`Rate`/`DLP`, `Edge Sentinel` live connection/events/verdicts row, `Internal APIs`, `Decoy TCP` `Redis`/`MySQL`/`ES`/`PG`, `XDP drop/pass (v4/v6)`, `H3 / WS / LLM (H/S)`, `SSH Lateral / Campaigns`, `Kernel Sandbox` `Landlock: ENFORCED`, Cilium Tetragon counters, per-signature SIMD exploit traps, and Enforcer OK/Err breakdown), and **`4 Live Maze`**. `haldir top --once` also outputs `DECEPTION`, `PROTO/XDP`, `SENTINEL`, and `SANDBOX/KC` summary rows.
+- **The first line** says whether you have to do something. Red means yes: the daemon does not answer (with the time of its last answer), or your firewall or a service did not take a ban. Yellow means that something is worth knowing, such as a database that cannot be read, and says how to fix it. With `shadow_mode` it says `WATCHING ONLY`.
+- **One row for each attacker** of the last 24 hours, with what they touched, how often, and what happens to them now. Addresses that used the same planted key are one row. If there were more than 50,000 events in that time, the screen says so.
+- **`Enter` opens the story** of an attacker: why they were stopped, how strong the evidence is, the request that led to the ban, and what else they did. For events from before the update it says `path not recorded`.
+- **Lifting a ban** (`u`) asks below the story, so you decide with the evidence in view. Only `y` lifts it; `Enter`, `n` and `Esc` keep it.
+- **If the daemon is silent**, the last data stays on screen and is marked as old, and the keyboard keeps working. If it refuses or does not answer an unban, the saved ban is left alone and the error is shown. A driver that did not lift the ban is named. If no daemon is running, the saved ban is removed and the drivers follow when it starts. If you quit right after confirming, `haldir top` waits for the answer and prints it.
+- **Terminals:** 80 × 24 characters are enough, light and dark backgrounds work, and with `NO_COLOR` nothing is lost, because words carry the meaning. All times are UTC.
+- **Mouse:** a click selects a row, a double click opens its story, the wheel scrolls, and the keys at the bottom can be clicked.
 
-- **Counters:** each trap hit is counted once, and `req/s` counts requests that received a verdict (`haldir_check_decisions_total`, in `inline` mode too). `rehyd` is the number of bans restored at startup; those are not requests.
-- **Selection:** the cursor stays on the event or ban you selected while new ones arrive, and the Inspector keeps showing the record you opened. Press `g` to follow the newest event again.
-- **Time:** all times are UTC. Events from another day also show month and day.
-- **Slow or stopped daemon:** the keyboard keeps working while a request is waiting. If you quit right after confirming an unban, `haldir top` waits for the answer and prints it.
-- **Mouse support:** click tabs, single-click rows, double-click or right-click any row to open the Forensic Kill-Chain Inspector, mouse-wheel scroll, click modal buttons or outside modals to dismiss, and click footer shortcuts directly.
-
-| Key | Action |
+| Key | What it does |
 | --- | --- |
-| `1`–`4` / `Tab` / `Shift-Tab` | Jump directly to a tab or cycle forward/backward (also `←`/`→`, `h`/`l`) |
-| `↑`/`↓` or `j`/`k` | Move cursor row, or scroll the side panel in Traps (`PgUp`/`PgDn` jumps 10; `g`/`G` jumps to top/end) |
-| `/` | Open case-insensitive live search across audit events and active bans |
-| `f` | Cycle quick filter (`All`, `Tarpit`, `Block`, `WAF`, `Shadow`; in Active Bans only `All`, `Tarpit`, `Block`) |
-| `c` | Clear active search query and quick filter |
-| `Enter` | Open Forensic Kill-Chain Inspector modal for the selected event or ban |
-| `u` | Unban the selected IP, session, or network live via `POST /_haldir/admin/unban` + SQLite WAL (`[y/N]` modal; also `[u: Unban]` in Inspector). If the daemon refuses or does not answer, the saved ban is left alone and the error is shown; a driver that did not lift the ban is named; if no daemon is running, the saved ban is removed and the drivers follow when it starts |
-| `x` | Requeue dead-letter outbox rows live (in Traps tab, with confirmation modal) |
-| `e` | Export mode-`0600` JSON snapshot (`haldir-snapshot-<unix_ms>.json`): all active bans, and the events that match the current filter |
-| `Space` | Pause or resume live polling |
-| `r` | Trigger immediate refresh (live), or replay the demo once it has finished (`--demo`) |
-| `?` | Toggle full help modal overlay |
-| `Esc` | Close the open window, or clear search and filter; it never quits |
-| `q` / `Ctrl-C` | Exit cleanly (`q` closes the open window first) |
+| `Enter` | Open the story of the selected attacker or ban |
+| `↑`/`↓` or `j`/`k` | Move (`PgUp`/`PgDn` by ten, `g`/`G` to the ends) |
+| `/` | Search addresses and what they touched; `Esc` ends the search |
+| `b` | All bans in force, also older than a day, of networks and from other nodes |
+| `t` | Totals since the daemon started: requests, traps, recognised attacks, all notes, and where the data comes from |
+| `u` | Lift a ban, after a question |
+| `x` | Send again what your firewall or a service did not take, after a question |
+| `e` | Export bans, attackers and counters to `haldir-snapshot-<unix_ms>.json`, which only you can read (mode `0600`) |
+| `Space` | Pause and go on |
+| `r` | Refresh now; in the demo, play it again once it is over |
+| `Esc` | One step back; it never quits |
+| `?` | Help |
+| `q` / `Ctrl-C` | Quit |
 
-```bash title="Interactive, scriptable, and self-contained demo modes"
+`new` marks attackers who came after your last visit. The time of that visit is kept in `$XDG_STATE_HOME/haldir/top-visits.json`, or `~/.local/state/haldir/top-visits.json`. Nothing else is stored, and without a place to store it the mark is missing.
+
+```bash title="Live, for scripts, and as a demo"
 haldir top --config /etc/haldir/haldir.toml
 haldir top --once --metrics-url http://127.0.0.1:9090/metrics
 haldir top --demo --demo-steps 90
 ```
 
-`haldir top --once` prints one frame and exits with a non-zero status when the daemon does not answer, so scripts can test it. A `--config` file that cannot be read or parsed, or a `--sqlite-path` that cannot be opened, is an error. `haldir top` never creates or migrates a database.
+`haldir top --once` prints one frame and exits with a non-zero status when the daemon does not answer, so scripts can test it. It also has the counters in detail: `DECEPTION`, `PROTO/XDP`, `SENTINEL` and `SANDBOX/KC`. A `--config` file that cannot be read or parsed, or a `--sqlite-path` that cannot be opened, is an error. `haldir top` never creates or migrates a database.
 
 <span id="report" />
 

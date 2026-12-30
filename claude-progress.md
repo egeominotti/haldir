@@ -2,6 +2,19 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## `haldir top` Designed Again (Unreleased)
+
+Design: `docs/superpowers/specs/2026-12-30-top-redesign-design.md`. Four tabs of counters became one question at a time: is all well, who touched a trap, why were they stopped.
+
+- **The screens show the state, the logic stands apart.** `window` reads events, `attackers` groups them, `wording` has the sentences, `health` the first line, `story` the evidence. None of them needs a terminal, so a test asks them directly. `apply` is the only place where a poll changes the screen.
+- **Grouping never runs in the interface loop.** The poll task reads only new rows and hands over a finished list (`Arc<Vec<Attacker>>`; the same `Arc` means nothing new). With 500,000 events the first list takes 0.11 s, one more event 27 ms.
+- **An action keeps the target that was on screen when it was asked**, and a story keeps its attacker whatever the list does. A dangerous question is never answered by the key that opened it: `Enter` means no.
+- **A poll without an answer is a gap, not a zero.** The graph and the rate say so.
+- **`--once` is what scripts read** and stays byte for byte the same; compare it with the version before when `top/` changes.
+- **The request behind a trip** goes into `audit_events.record_json` (`request`), so the schema stays 6. Peers do not get it.
+- **Planted mistakes in the code** (eleven, one at a time) showed one case without a test: a window that is full from the first read on.
+- **Open:** whether people understand the first screen in ten seconds has not been tried with anybody who did not build it.
+
 ## What the Documentation Claimed, and `robots.txt` (Unreleased)
 
 The papers that the project cites and about 200 more were read to find out what is missing. Before anything new, what was wrong is corrected. `CHANGELOG.md` has the list.

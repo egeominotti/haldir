@@ -50,7 +50,7 @@ const ROUTE_DECOY = [
 /* ---- Scenario data ------------------------------------------------------- */
 const TRAP_PATH = '/assets/v2/manifest/9f3c7a2e';
 
-// 90 requests in, as `haldir top --demo` ends: runs leave about 270 links queued.
+// 90 requests in, as `haldir top --demo` ends: runs leave about 270 links to follow.
 const MAZE_START = {
   hops: 90,
   queued: 272,

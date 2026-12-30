@@ -187,7 +187,7 @@ With `mode = "tarpit"` (the default when `[waf]` is enabled):
 
 - **Silent diversion:** matched attackers are inserted into the lock-free `BanTable` with `EnforcementAction::TarpitIp` (respecting `nat_safe_inline_blocking`) and served Haldir's deterministic zero-LLM cognitive maze (or `x-haldir-action: tarpit` in `forward_auth`) instead of a `403` error oracle.
 - **Zero upstream load, zero defender LLM spend:** every follow-up request from that attacker is absorbed inside the maze while legitimate traffic passes untouched.
-- **Seamless SIEM & kill-chain telemetry:** detections populate the `Zero-Rule WAF` breakdown (`SQLi`, `XSS`, `Shell`, `Proto`, `Rate`, `Login`) in `haldir top` (Tab 3) and correlate automatically with SSH, Internal API, and Tetragon events in `haldir report`.
+- **Seamless SIEM & kill-chain telemetry:** detections are counted by kind in `haldir top` (press `t`) and correlate automatically with SSH, Internal API, and Tetragon events in `haldir report`.
 - **Switch to hard drop anytime:** set `mode = "block"` to issue `EnforcementAction::DropIp` (TCP `Connection: close` plus OS firewall / Linux XDP / Cloudflare / CrowdSec outbox sinks) and reload with `SIGHUP`.
 
 <span id="shadow-soak-promotion" style={{ display: 'block', scrollMarginTop: '5rem' }} />

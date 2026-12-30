@@ -115,7 +115,7 @@ Served on standalone `:8080` and as an inline upstream `404` fallback when `http
 - **7 correlated layers:** `http_canary`, `zero_rule_waf`, `internal_api_decoy`, `ssh_honeypot`, `decoy_service`, `kernel_tetragon`, `edge_sentinel`.
 - **5 kill-chain stages:** `recon`, `exploitation`, `credential_harvest`, `lateral_movement`, `kernel_post_exploit`.
 - **Cross-IP stolen canary detection:** If IP `A` harvests an `AKIA` key from `/internal/config`, a SourceMap decoy, or `/etc/haldir-canary/.env.production.bak`, and IP `B` replays that key later, the DSU merges both actors into a single **`CRITICAL` `CoordinatedCampaign`** with a deterministic `BLAKE3` `campaign_id`.
-- **Live & offline visibility:** Surfaced automatically in `haldir report` (`## Coordinated Kill-Chain Campaigns` in Markdown, `coordinated_campaigns` in JSON) and in `haldir top` (Overview `CAMPAIGNS:` alert banner, Tab 3 `SSH Lateral / Campaigns`, and `haldir top --once` `SANDBOX/KC` line).
+- **Live & offline visibility:** Surfaced automatically in `haldir report` (`## Coordinated Kill-Chain Campaigns` in Markdown, `coordinated_campaigns` in JSON) and in `haldir top` (addresses that used the same planted key are one row, and `haldir top --once` has them in its `SANDBOX/KC` line).
 
 <span id="cognitive-goal-sink" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
@@ -194,7 +194,7 @@ On Linux (`>= 5.13`), `haldir run` applies pure-Rust **Landlock `ABI::V5`** file
 - **Minimal read-write allowlist:** SQLite DB directory, `audit_jsonl_path` parent directory, SSH host-key directory, Tetragon Unix socket (when enabled), and `/sys/fs/bpf` (when Linux XDP is enabled) — all with `AccessFs::Execute` stripped.
 - **Minimal read-only allowlist:** `haldir.toml` directory, TLS cert/key, Tetragon JSON log, `ebpf_program_path`, parent directories of any `*_FILE` secrets, and minimal OS resolver/CA paths (`/etc/ssl`, `/etc/resolv.conf`, `/etc/hosts`, `/dev/null`, `/dev/urandom`, …); with Linux XDP also `/sys/devices/system/cpu/possible`, which reading the per-CPU packet counters needs.
 - **Zero `/tmp` dependency for SQLite:** `haldir-storage` sets `PRAGMA temp_store = MEMORY` so SQLite never writes temporary files outside the Landlock-permitted data directory.
-- **Observable & safe fail-open:** exports `haldir_landlock_enforced` (`1` when enforced or partially enforced, `0` otherwise, shown as `Landlock: ENFORCED` in `haldir top`). Automatically skipped only when external CLI firewall execution (`nftables`/`pf`) is enabled (`haldir_landlock_skipped_for_firewall` is then `1`), and falls back gracefully on older kernels without Landlock.
+- **Observable & safe fail-open:** exports `haldir_landlock_enforced` (`1` when enforced or partially enforced, `0` otherwise, shown as `Landlock: ENFORCED` in `haldir top --once`). Automatically skipped only when external CLI firewall execution (`nftables`/`pf`) is enabled (`haldir_landlock_skipped_for_firewall` is then `1`), and falls back gracefully on older kernels without Landlock.
 - **Backend W^X Confinement (`haldir sandbox -- <CMD>`):** wrap any backend runtime (`php-fpm`, `node`, `python`, `java`, `go`, `ruby`) inside pure-Rust Linux Landlock `ABI::V5` W^X separation (`--ro` code, `--rw` no-exec uploads/`/tmp`, root `/` rejected in `--rw`) plus inherited `PR_SET_NO_NEW_PRIVS` blocking `setuid(0)` escalation via safe `CommandExt::exec`.
 
 ### ELF Binary Hardening & Signed Supply Chain

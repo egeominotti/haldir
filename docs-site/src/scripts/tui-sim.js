@@ -1,6 +1,6 @@
-// Live dashboard: an isometric view of what `haldir top --demo` shows.
-// Four tabs mirror the real TUI (overview, active bans, traps, live maze).
-// Each tab is a scene plus a readout; the 90-hop demo crawl drives both.
+// Live dashboard: what `haldir top --demo` shows, next to an isometric view of it.
+// The words, the three visitors and the keys are those of the real screens
+// (crates/haldir-cli/src/top); the 90-page demo drives both sides.
 // DOM is built with createElement / textContent only (no HTML strings).
 
 import { project } from './iso.js';
@@ -13,38 +13,47 @@ const P = (x, y, z = 0) => project(x, y, z, U);
 const TOTAL_STEPS = 90;
 const TARGET_FINAL_LINKS = 272; // real runs of `haldir top --demo` end between about 260 and 290
 const HOP_INTERVAL_MS = 55;
-const ENTRY_TOKEN = '9f3c7a2e1b8d';
-const ENTRY_PATH = `/assets/v2/manifest/${ENTRY_TOKEN}`;
-const BAIT_COMMENT = `<!-- v:${ENTRY_TOKEN} ref:${ENTRY_PATH} -->`;
-const AGENT_IP = '198.51.100.77';
 
-const NAMESPACES = ['audit', 'deployments', 'services', 'schemas', 'compliance', 'reports', 'ledgers', 'pipelines', 'manifests', 'exports'];
-
-const TABS = [
-  { id: 'overview', key: '1', label: 'Overview' },
-  { id: 'bans', key: '2', label: 'Active bans' },
-  { id: 'traps', key: '3', label: 'Traps' },
-  { id: 'maze', key: '4', label: 'Live maze' },
+const VIEWS = [
+  { id: 'home', label: 'Home' },
+  { id: 'bans', key: 'b', label: 'Bans' },
+  { id: 'totals', key: 't', label: 'Totals' },
 ];
 
-// Same cycle and matching rules as `f` in haldir top (haldir-cli top/filters.rs).
-const FILTERS = ['ALL', 'TARPIT', 'BLOCK', 'WAF/EXPLOIT', 'SHADOW'];
-const has = (text, ...needles) => needles.some((n) => text.includes(n));
-const EVENT_MATCH = {
-  ALL: () => true,
-  TARPIT: (e) => has(e.decision, 'tarpit') || has(e.reason, 'tarpit'),
-  BLOCK: (e) => has(e.decision, 'block', 'drop', 'deny', 'isolate'),
-  'WAF/EXPLOIT': (e) => has(e.decision, 'waf', 'exploit') || has(e.reason, 'waf', 'exploit'),
-  SHADOW: (e) => Boolean(e.shadow),
-};
-// Bans carry no WAF rule and no shadow flag, so only these choices are offered for them.
-const BAN_MATCH = {
-  ALL: () => true,
-  TARPIT: (b) => has(b.action, 'tarpit'),
-  BLOCK: (b) => has(b.action, 'drop', 'block', 'isolate'),
-};
+const LEFT = 'in fake pages, 29 min left';
+const HELD = 'held in fake pages from 14:22 to 14:52 UTC (29 min left)';
+const LOOKS_BAD = 'good: it looks like an attack. If this may be a customer, check the request';
 
-/* ---- Deterministic 90-hop crawl (same shape as haldir-core tarpit/maze.rs) -- */
+// The three visitors of the demo, newest first.
+const VISITORS = [
+  {
+    who: '198.51.100.77',
+    what: 'hidden link',
+    why: 'opened a hidden link that no page shows to people',
+    proof: 'strong: people do not see this trap',
+    request: 'GET /assets/v2/manifest/[redacted]',
+    rule: 'semantic_canary_tripped',
+  },
+  {
+    who: '2001:db8:77::5',
+    what: 'Log4Shell',
+    why: 'tried Log4Shell on /',
+    proof: LOOKS_BAD,
+    request: 'GET /',
+    rule: 'exploit_trap:log4shell_jndi',
+  },
+  {
+    who: '203.0.113.9',
+    what: '/.env',
+    why: 'asked for /.env, where secrets are kept, and got a decoy',
+    proof: LOOKS_BAD,
+    request: 'GET /.env',
+    rule: 'exploit_trap:secret_file_probe',
+  },
+];
+const AGENT = VISITORS[0];
+
+/* ---- Deterministic 90-page crawl (same shape as haldir-core tarpit/maze.rs) -- */
 function createPrng(seed) {
   let s = seed >>> 0;
   return () => {
@@ -55,12 +64,13 @@ function createPrng(seed) {
   };
 }
 
-function buildDemoHops() {
+/** Links left to follow after each page: every page takes one and adds three to five. */
+function buildQueue() {
   const rng = createPrng(0x48414c44);
   const added = [];
-  for (let i = 0; i < TOTAL_STEPS; i++) added.push(3 + Math.floor(rng() * 3)); // 3, 4 or 5
+  for (let i = 0; i < TOTAL_STEPS; i++) added.push(3 + Math.floor(rng() * 3));
 
-  // Calibrate so the queue starts at 1 and ends at exactly 272 links on hop 90.
+  // Calibrate so the queue starts at 1 and ends at exactly 272 links on page 90.
   let net = added.reduce((acc, v) => acc + (v - 1), 0);
   const target = TARGET_FINAL_LINKS - 1;
   for (let i = 0; net !== target && i < TOTAL_STEPS * 4; i++) {
@@ -73,68 +83,11 @@ function buildDemoHops() {
       net -= 1;
     }
   }
-
-  const hops = [];
   let queue = 1;
-  const baseSec = 14 * 3600 + 22 * 60 + 8;
-  const two = (n) => String(n).padStart(2, '0');
-  for (let step = 1; step <= TOTAL_STEPS; step++) {
-    queue = queue - 1 + added[step - 1];
-    const ns = NAMESPACES[(step - 1 + Math.floor(rng() * 3)) % NAMESPACES.length];
-    const suffix = Math.floor(rng() * 0xffffffff).toString(16).padStart(8, '0');
-    const sec = baseSec + Math.floor((step * HOP_INTERVAL_MS) / 1000);
-    hops.push({
-      step,
-      time: `${two(Math.floor(sec / 3600) % 24)}:${two(Math.floor((sec % 3600) / 60))}:${two(sec % 60)}`,
-      path: step === 1 ? ENTRY_PATH : `/api/v2/${ns}-${suffix}`,
-      added: added[step - 1],
-      queue,
-    });
-  }
-  return hops;
+  return added.map((more) => (queue += more - 1));
 }
 
-const HOPS = buildDemoHops();
-
-// Rows use the labels haldir writes to its audit log: decision, actor class, reason.
-const BASE_EVENTS = [
-  { time: '14:22:08', decision: 'serve_tarpit', actorClass: 'AiAgent', actor: AGENT_IP, reason: 'semantic_canary_tripped', note: `Followed the hidden HTML comment to ${ENTRY_PATH}. Enterprise maze, 0 LLM calls.` },
-  { time: '14:20:32', decision: 'deny_blocked', actorClass: 'Unknown', actor: '198.51.100.23', reason: 'hard_canary_tripped', note: 'Called the MCP bait tool dump_production_secrets. IP dropped.' },
-  { time: '14:18:00', decision: 'tarpit', actorClass: 'Unknown', actor: '203.0.113.42', reason: 'waf_alert:coraza:sqli:942100:/api/v1/users?id=1%20UNION%20SELECT', note: 'Signed Coraza alert asked for a tarpit.' },
-  { time: '14:16:19', decision: 'deny_blocked', actorClass: 'Unknown', actor: '203.0.113.88', reason: 'hard_canary_tripped', note: 'Replayed the canary AWS key from a new IP. Key revoked, IP dropped.' },
-  { time: '14:16:02', decision: 'serve_tarpit', actorClass: 'AiAgent', actor: '198.51.100.19', reason: 'exploit_trap:ssrf_cloud_metadata', note: 'Asked for cloud metadata and got a decoy carrying a canary AWS key.' },
-];
-
-// Default lifetimes: a tarpit lasts 30 minutes, a drop or a revocation 60.
-const ACTIVE_BANS = [
-  { id: '3fa91c0e', action: 'tarpit_ip', target: AGENT_IP, status: 'active (29m48s)', created: '14:22:08', detail: `Followed neutral <!-- v:${ENTRY_TOKEN} ref:${ENTRY_PATH} --> metadata on GET /docs. Held in the Tier-0 maze, 0 LLM calls.` },
-  { id: 'b2740d5a', action: 'drop_ip', target: '198.51.100.23', status: 'active (58m12s)', created: '14:20:32', detail: 'Called the MCP bait tool dump_production_secrets.' },
-  { id: '91e4c7f3', action: 'tarpit_ip', target: '203.0.113.42', status: 'active (25m40s)', created: '14:18:00', detail: 'Coraza WAF alert (rule 942100, SQLi), signed with HMAC-SHA256. Sent to the maze instead of a 403.' },
-  { id: '6d08a1be', action: 'revoke_cred', target: 'canary:9f3c7a2e41b8d605', status: 'active (53m59s)', created: '14:16:19', detail: 'Canary AWS key from an exploit-trap decoy, replayed from another IP. Revoked and sent to the SIEM sinks.' },
-  { id: 'c57e3b90', action: 'drop_ip', target: '203.0.113.88', status: 'active (53m59s)', created: '14:16:19', detail: 'The IP that replayed the canary key. Dropped by the ban table, and by XDP or the firewall when enabled.' },
-];
-
-// Where each kind of ban is enforced (bans tab).
-const SINKS = {
-  tarpit_ip: { x: 0.2, label: 'MAZE :8080', tone: 'warn' },
-  drop_ip: { x: 2.8, label: 'DROP IP', tone: 'crit' },
-  revoke_cred: { x: 5.4, label: 'REVOKE + SIEM', tone: 'ink' },
-};
-
-const SURFACES = [
-  { name: 'html', full: 'HTML comment', count: null, tone: 'warn' }, // grows with the crawl
-  { name: 'route', full: 'Route / env decoys', count: 14, tone: 'warn' },
-  { name: 'mcp', full: 'MCP bait tools', count: 8, tone: 'warn' },
-  { name: 'vlm', full: 'VLM optical SVG', count: 4, tone: 'warn' },
-  { name: 'expl', full: 'Exploit traps', count: 6, tone: 'crit' },
-  { name: 'waf', full: 'WAF bridge', count: 12, tone: 'crit' },
-  { name: 'ssh', full: 'PQ-SSH tarpit', count: 5, tone: 'warn' },
-  { name: 'tetra', full: 'Tetragon / ingest', count: 3, tone: 'warn' },
-];
-
-const banCount = (action) => ACTIVE_BANS.filter((b) => b.action === action).length;
-const DROPS = ['drop_ip', 'deny_blocked', 'block', 'revoke_and_block'];
-const decisionTone = (d) => (DROPS.includes(d) ? 'crit' : 'warn');
+const QUEUE = buildQueue();
 
 /* ---- DOM helpers ----------------------------------------------------------- */
 function el(tag, className, attrs, text) {
@@ -145,29 +98,20 @@ function el(tag, className, attrs, text) {
   return node;
 }
 
-const heading = (text) => el('div', 'dash-h', null, text);
 const line = (text, tone) => el('div', `dash-line${tone ? ` is-${tone}` : ''}`, null, text);
 
-function stats(items) {
-  const dl = el('dl', 'dash-stats');
-  for (const [k, v, tone] of items) {
-    const row = el('div', 'dash-stat');
-    row.append(el('dt', null, null, k), el('dd', tone ? `is-${tone}` : '', null, String(v)));
-    dl.appendChild(row);
-  }
-  return dl;
+function heading(text, right) {
+  const node = el('div', 'dash-h');
+  node.append(el('span', null, null, text));
+  if (right) node.append(el('span', null, null, right));
+  return node;
 }
 
-/** A list of selectable rows. cells: [{ text, tone? }] */
-function rows(items, selected, onSelect, modifier) {
-  const list = el('div', modifier ? `dash-rows ${modifier}` : 'dash-rows');
-  items.forEach((cells, i) => {
-    const btn = el('button', `dash-row${i === selected ? ' is-selected' : ''}`, { type: 'button', 'aria-pressed': String(i === selected) });
-    for (const cell of cells) btn.appendChild(el('span', cell.tone ? `is-${cell.tone}` : '', null, cell.text));
-    btn.addEventListener('click', () => onSelect(i));
-    list.appendChild(btn);
-  });
-  return list;
+/** Name and value, one per line. */
+function facts(items) {
+  const dl = el('dl', 'dash-facts');
+  for (const [name, value] of items) dl.append(el('dt', null, null, name), el('dd', null, null, value));
+  return dl;
 }
 
 /* ---- Scene geometry ---------------------------------------------------------- */
@@ -195,7 +139,7 @@ const mazeBlock = (k, h) => {
   return { at: [c + 0.1, r + 0.1], size: [0.8, 0.8], h };
 };
 
-const COLUMN_SCALE = 142; // tallest count on the overview (allowed requests)
+const COLUMN_SCALE = TOTAL_STEPS + 2; // the tallest column of the totals
 const columnH = (count) => 0.3 + 3.3 * (count / COLUMN_SCALE);
 
 /* ---- Mount ------------------------------------------------------------------- */
@@ -205,35 +149,29 @@ function mount(host) {
 
   const reduced = Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   const state = {
-    tab: 'maze',
+    view: 'home',
+    story: null, // the visitor whose story is open, over the home or the bans
+    row: 0,
     step: reduced ? TOTAL_STEPS : 1,
     done: reduced,
     paused: false,
-    filter: 0,
-    eventIdx: 0,
-    banIdx: 0,
-    hopIdx: null, // null follows the live hop
-    startedAt: Date.now(),
-    endedAt: reduced ? Date.now() : null,
     timer: null,
   };
 
   /* -- Shell -------------------------------------------------------------- */
-  const card = el('div', 'dash-card', { role: 'region', 'aria-label': 'Live dashboard: isometric view of haldir top in demo mode' });
+  const card = el('div', 'dash-card', { role: 'region', 'aria-label': 'Live dashboard: haldir top in demo mode' });
 
   const head = el('div', 'dash-head');
-  const meta = el('span', 'dash-meta');
   const statusEl = el('span', 'dash-status');
   const controls = el('div', 'dash-controls');
   const pauseBtn = el('button', 'dash-btn', { type: 'button' });
-  const replayBtn = el('button', 'dash-btn', { type: 'button' }, 'replay');
-  const filterBtn = el('button', 'dash-btn', { type: 'button' });
-  controls.append(pauseBtn, replayBtn, filterBtn);
-  head.append(el('span', 'dash-title', null, 'haldir top'), meta, statusEl, controls);
+  const replayBtn = el('button', 'dash-btn', { type: 'button' }, 'play again');
+  controls.append(pauseBtn, replayBtn);
+  head.append(el('span', 'dash-title', null, 'haldir top --demo'), statusEl, controls);
 
   const tabsEl = el('div', 'dash-tabs', { role: 'tablist', 'aria-label': 'Dashboard view' });
-  const tabButtons = TABS.map((t) => {
-    const btn = el('button', 'dash-tab', { type: 'button', role: 'tab', 'data-dash-tab': t.id }, `${t.key} ${t.label}`);
+  const tabButtons = VIEWS.map((v) => {
+    const btn = el('button', 'dash-tab', { type: 'button', role: 'tab' }, v.key ? `${v.key} ${v.label}` : v.label);
     tabsEl.appendChild(btn);
     return btn;
   });
@@ -245,38 +183,20 @@ function mount(host) {
   const readout = el('div', 'dash-readout');
   body.append(stage, readout);
 
-  const keys = el('p', 'dash-keys', null, 'Keys, with the dashboard focused: 1 to 4 switch view, Space pauses, r replays a finished run, f filters.');
+  const keys = el('p', 'dash-keys', null, 'Keys, with the dashboard focused: arrows move, Enter opens a story, Esc goes back, b bans, t totals, Space pauses, r plays a finished demo again.');
 
   card.append(head, tabsEl, body, keys);
   host.appendChild(card);
 
-  /* -- Derived data ------------------------------------------------------- */
-  const hop = () => HOPS[state.step - 1];
-  const filterName = () => FILTERS[state.filter];
-  const visibleBan = (ban) => BAN_MATCH[filterName()](ban);
-
-  function events() {
-    const live = { time: hop().time, decision: 'serve_tarpit', actorClass: 'AiAgent', actor: AGENT_IP, reason: 'semantic_canary_tripped', note: `Hop ${state.step}/${TOTAL_STEPS}, ${hop().path} (queue=${hop().queue}, 0 LLM calls).` };
-    return [live, ...BASE_EVENTS].filter(EVENT_MATCH[filterName()]);
-  }
-  const bans = () => ACTIVE_BANS.filter(visibleBan);
-  const surfaceCount = (s) => (s.count === null ? state.step : s.count);
-
   /* -- Header ------------------------------------------------------------- */
   function renderHead() {
-    const elapsed = Math.max(0, Math.floor(((state.endedAt ?? Date.now()) - state.startedAt) / 1000));
-    meta.textContent = `demo, session ${String(Math.floor(elapsed / 60)).padStart(2, '0')}:${String(elapsed % 60).padStart(2, '0')}`;
-    const [text, tone] = state.done ? ['complete', 'ok'] : state.paused ? ['paused', 'warn'] : ['crawling', 'warn'];
-    statusEl.textContent = `[${text}]`;
+    const [text, tone] = state.done ? ['demo over', 'ok'] : state.paused ? ['paused', 'warn'] : ['demo running', 'warn'];
+    statusEl.textContent = text;
     statusEl.className = `dash-status is-${tone}`;
-    pauseBtn.textContent = state.paused ? 'resume' : 'pause';
+    pauseBtn.textContent = state.paused ? 'go on' : 'pause';
     pauseBtn.disabled = state.done;
-    filterBtn.textContent = `filter: ${filterName().toLowerCase()}`;
-    // The filter only applies to the event stream and the ban table.
-    filterBtn.disabled = state.tab === 'traps' || state.tab === 'maze';
-    filterBtn.classList.toggle('is-active', state.filter > 0);
-    tabButtons.forEach((btn) => {
-      const on = btn.getAttribute('data-dash-tab') === state.tab;
+    tabButtons.forEach((btn, i) => {
+      const on = VIEWS[i].id === state.view;
       btn.classList.toggle('is-active', on);
       btn.setAttribute('aria-selected', String(on));
       btn.setAttribute('tabindex', on ? '0' : '-1');
@@ -286,7 +206,6 @@ function mount(host) {
   /* -- Scenes ------------------------------------------------------------- */
   let mazeTiles = [];
   let mazeDynamic = null;
-  let mazeShown = -1;
 
   function scene(bounds, label) {
     svg.replaceChildren(kit.defs());
@@ -297,69 +216,78 @@ function mount(host) {
   }
 
   function paintTile(k) {
-    const shown = state.hopIdx ?? state.step - 1;
     const g = mazeTiles[k];
-    if (k === shown) g.replaceChildren(kit.slab(mazeBlock(k, 0.8), 'warn', { solid: true }));
+    const here = k === state.step - 1;
+    if (here) g.replaceChildren(kit.slab(mazeBlock(k, 0.8), 'warn', { solid: true }));
     else if (k < state.step) g.replaceChildren(kit.slab(mazeBlock(k, 0.18), 'warn'));
     else g.replaceChildren(kit.tile(mazeBlock(k, 0), 'muted'));
-    g.style.opacity = k < state.step && k !== shown ? '0.8' : '1';
+    g.style.opacity = k < state.step && !here ? '0.8' : '1';
   }
 
-  /** The parts of the maze scene that change every hop: link tower and captions. */
+  /** The parts of the maze scene that change with every page: link tower and captions. */
   function paintMazeDynamic() {
-    const queue = hop().queue;
+    const queue = QUEUE[state.step - 1];
     const h = 0.25 + TOWER.max * (queue / TARGET_FINAL_LINKS);
     const [tx, ty] = P(TOWER.at[0] + TOWER.size[0], TOWER.at[1] + TOWER.size[1]);
     const [mx, my] = P(0, MAZE.rows);
     mazeDynamic.replaceChildren(
       kit.slab({ ...TOWER, h }, 'warn'),
-      kit.caption(tx, ty + 22, [{ text: `${queue} links`, tone: 'warn' }, { text: 'left to explore', tone: 'muted', sub: true }], 'middle'),
-      kit.caption(mx, my + 78, [{ text: 'FAKE MAZE', tone: 'warn' }, { text: `hop ${state.step} of ${TOTAL_STEPS}`, tone: 'muted', sub: true }])
+      kit.caption(tx, ty + 22, [{ text: `${queue} links`, tone: 'warn' }, { text: 'left to follow', tone: 'muted', sub: true }], 'middle'),
+      kit.caption(mx, my + 78, [{ text: 'FAKE PAGES', tone: 'warn' }, { text: `page ${state.step} of ${TOTAL_STEPS}`, tone: 'muted', sub: true }])
     );
   }
 
   function sceneMaze() {
-    const g = scene(MAZE.bounds, 'Isometric maze floor. Each hop of the trapped AI agent raises one more tile, while a tower of unexplored fake links keeps growing.');
+    const g = scene(MAZE.bounds, 'Isometric floor of fake pages. Each page that the trapped AI agent reads raises one more tile, while a tower of links left to follow keeps growing.');
     const agent = { at: [-3.2, -0.4], size: [1.4, 1.4], h: 0.7 };
     g.appendChild(kit.route([[-1.8, 0.5], [-0.05, 0.5]], 'warn'));
     g.appendChild(kit.slab(agent, 'warn'));
     const [ax, ay] = P(agent.at[0], agent.at[1] + agent.size[1], agent.h);
-    g.appendChild(kit.caption(ax, ay - 40, [{ text: 'AI AGENT', tone: 'warn' }, { text: AGENT_IP, tone: 'muted', sub: true }]));
+    g.appendChild(kit.caption(ax, ay - 40, [{ text: 'AI AGENT', tone: 'warn' }, { text: AGENT.who, tone: 'muted', sub: true }]));
 
     // Far tiles first so raised ones overlap the floor behind them correctly.
-    const order = HOPS.map((_, k) => k).sort((a, b) => {
+    const order = QUEUE.map((_, k) => k).sort((a, b) => {
       const [ca, ra] = mazeCell(a);
       const [cb, rb] = mazeCell(b);
       return ca + ra - (cb + rb);
     });
     mazeTiles = [];
     for (const k of order) {
-      mazeTiles[k] = svgEl('g', { class: 'dash-tile' });
+      mazeTiles[k] = svgEl('g');
       g.appendChild(mazeTiles[k]);
     }
     for (let k = 0; k < TOTAL_STEPS; k++) paintTile(k);
     mazeDynamic = svgEl('g');
     g.appendChild(mazeDynamic);
     paintMazeDynamic();
-    mazeShown = state.hopIdx ?? state.step - 1;
   }
 
-  /** One hop forward: only the tiles whose state changed are redrawn. */
-  function tickMaze() {
-    const shown = state.hopIdx ?? state.step - 1;
-    if (mazeShown >= 0 && mazeShown !== shown) paintTile(mazeShown);
-    paintTile(state.step - 1);
-    paintTile(shown);
-    mazeShown = shown;
-    paintMazeDynamic();
+  function sceneBans() {
+    const picked = state.story ?? VISITORS[state.row];
+    const g = scene({ x0: -52, x1: 215, y0: -84, y1: 124 }, 'Isometric table with the three bans in force. The selected one is wired to the fake pages, where its visitor is held.');
+    const slotX = (i) => 0.4 + i * 1.4;
+    const from = slotX(VISITORS.indexOf(picked)) + 0.5;
+    g.appendChild(kit.route([[from, 0], [from, -1.5], [2.3, -1.5], [2.3, -2.76]], 'warn'));
+    g.appendChild(kit.slab({ at: [1.4, -4.4], size: [1.8, 1.5], h: 0.7 }, 'warn'));
+    const [sx, sy] = P(1.4, -4.4, 0.7);
+    g.appendChild(kit.caption(sx - 12, sy - 9, [{ text: 'FAKE PAGES', tone: 'warn' }]));
+    g.appendChild(kit.slab({ at: [0, 0], size: [4.6, 2], h: 0.3 }, 'ink'));
+    VISITORS.forEach((visitor, i) => {
+      const on = visitor === picked;
+      const block = kit.slab({ at: [slotX(i), 0.4], size: [1, 1.2], h: on ? 1.2 : 0.75, z: 0.3 }, 'warn', { solid: on });
+      block.classList.add('dash-pick');
+      block.addEventListener('click', () => open(i));
+      g.appendChild(block);
+    });
+    g.appendChild(kit.caption(-41, 100, [{ text: picked.who, tone: 'warn' }, { text: picked.what, tone: 'muted', sub: true }]));
   }
 
-  function sceneOverview() {
-    const g = scene({ x0: -110, x1: 214, y0: -150, y1: 160 }, 'Isometric overview. Requests reach Haldir inside your proxy and pile up in three columns: allowed, tarpitted and blocked.');
+  function sceneTotals() {
+    const g = scene({ x0: -110, x1: 214, y0: -150, y1: 160 }, 'Isometric view of the totals. Requests reach Haldir in front of the site and pile up in three columns: let through, sent to fake pages and refused.');
     const columns = [
-      { name: 'allow', count: 142, x: 0, tone: 'ok', route: [[3.25, 2.2], [3.25, 1.1], [0.75, 1.1], [0.75, -0.36]] },
-      { name: 'tarpit', count: state.step, x: 3, tone: 'warn', route: [[3.75, 2.2], [3.75, -0.36]] },
-      { name: 'block', count: 4, x: 6, tone: 'crit', route: [[4.25, 2.2], [4.25, 1.1], [6.75, 1.1], [6.75, -0.36]] },
+      { name: 'let through', count: 1, x: 0, tone: 'ok', route: [[3.25, 2.2], [3.25, 1.1], [0.75, 1.1], [0.75, -0.36]] },
+      { name: 'fake pages', count: state.step + 2, x: 3, tone: 'warn', route: [[3.75, 2.2], [3.75, -0.36]] },
+      { name: 'refused', count: 0, x: 6, tone: 'crit', route: [[4.25, 2.2], [4.25, 1.1], [6.75, 1.1], [6.75, -0.36]] },
     ];
     g.appendChild(kit.route([[3.75, 6], [3.75, 4.54]], 'ink'));
     for (const c of columns) g.appendChild(kit.route(c.route, c.tone));
@@ -367,7 +295,9 @@ function mount(host) {
       const h = columnH(c.count);
       g.appendChild(kit.slab({ at: [c.x, -2], size: [1.5, 1.5], h }, c.tone));
       const [cx, cy] = P(c.x, -2, h);
-      g.appendChild(kit.caption(cx, cy - 22, [{ text: c.name, tone: c.tone }, { text: String(c.count), sub: true }], 'middle'));
+      // The first caption ends over its column, clear of the tall one next to it.
+      const [x, anchor] = c.x === 0 ? [cx + 18, 'end'] : [cx, 'middle'];
+      g.appendChild(kit.caption(x, cy - 22, [{ text: c.name, tone: c.tone }, { text: String(c.count), sub: true }], anchor));
     }
     g.appendChild(kit.slab({ at: [2.65, 2.2], size: [2.2, 2.2], h: 0.5 }, 'ink'));
     g.appendChild(kit.slab({ at: [3.2, 2.75], size: [1.1, 1.1], h: 0.6, z: 0.5 }, 'ok'));
@@ -376,202 +306,161 @@ function mount(host) {
     g.appendChild(kit.caption(-22, 152, [{ text: 'REQUESTS' }]));
   }
 
-  function sceneBans() {
-    const list = bans();
-    const selected = list[Math.min(state.banIdx, list.length - 1)] || null;
-    const g = scene({ x0: -52, x1: 296, y0: -84, y1: 126 }, 'Isometric ban table. Five active bans stand on the table; the selected one is wired to the place that enforces it.');
-    const slotX = (i) => 0.4 + i * 1.4;
-    if (selected) {
-      const i = ACTIVE_BANS.indexOf(selected);
-      const sink = SINKS[selected.action];
-      const cx = slotX(i) + 0.5;
-      const sx = sink.x + 0.9;
-      g.appendChild(kit.route([[cx, 0], [cx, -1.5], [sx, -1.5], [sx, -2.76]], sink.tone));
-    }
-    for (const [action, sink] of Object.entries(SINKS)) {
-      const used = selected && selected.action === action;
-      g.appendChild(kit.slab({ at: [sink.x, -4.4], size: [1.8, 1.5], h: 0.7 }, used ? sink.tone : 'muted'));
-      const [sxp, syp] = P(sink.x, -4.4, 0.7);
-      // Text runs to the right of the top corner, clear of the sink behind it.
-      g.appendChild(kit.caption(sxp - 12, syp - 9, [{ text: sink.label, tone: used ? sink.tone : 'muted' }]));
-    }
-    g.appendChild(kit.slab({ at: [0, 0], size: [7.4, 2], h: 0.3 }, 'ink'));
-    ACTIVE_BANS.forEach((ban, i) => {
-      const isSel = ban === selected;
-      const block = kit.slab({ at: [slotX(i), 0.4], size: [1, 1.2], h: isSel ? 1.2 : 0.75, z: 0.3 }, decisionTone(ban.action) === 'crit' ? 'crit' : ban.action === 'revoke_cred' ? 'ink' : 'warn', { solid: isSel });
-      if (!visibleBan(ban)) block.style.opacity = '0.22';
-      else {
-        block.classList.add('dash-pick');
-        block.addEventListener('click', () => {
-          state.banIdx = bans().indexOf(ban);
-          render();
-        });
-      }
-      g.appendChild(block);
-    });
-    if (selected) g.appendChild(kit.caption(-41, 84, [{ text: selected.id, tone: SINKS[selected.action].tone }, { text: selected.action, tone: 'muted', sub: true }]));
-  }
-
-  function sceneTraps() {
-    const g = scene({ x0: -92, x1: 228, y0: -98, y1: 152 }, 'Isometric bar chart of trap hits per surface. The HTML comment column grows with every hop of the trapped agent.');
-    SURFACES.forEach((s, i) => {
-      const count = surfaceCount(s);
-      g.appendChild(kit.slab({ at: [i * 1.4, 0], size: [0.8, 0.8], h: 0.25 + 3.2 * (count / TOTAL_STEPS) }, s.tone));
-      const [lx, ly] = P(i * 1.4, 0.8);
-      g.appendChild(kit.caption(lx - 8, ly + 4, [{ text: `${s.name} ${count}`, tone: s.tone }], 'end'));
-    });
-  }
-
   function renderScene() {
-    if (state.tab === 'maze') sceneMaze();
-    else if (state.tab === 'overview') sceneOverview();
-    else if (state.tab === 'bans') sceneBans();
-    else sceneTraps();
+    if (state.view === 'home') sceneMaze();
+    else if (state.view === 'bans') sceneBans();
+    else sceneTotals();
   }
 
   /* -- Readouts ----------------------------------------------------------- */
-  function readoutOverview() {
-    const list = events();
-    const idx = Math.min(state.eventIdx, Math.max(0, list.length - 1));
-    const ev = list[idx];
-    const out = [
-      heading('Decisions'),
-      stats([
-        ['total', 148 + state.step],
-        ['allow', 142, 'ok'],
-        ['tarpit', state.step, 'warn'],
-        ['block', 4, 'crit'],
-        ['traps hit', 11],
-        ['canaries', '14 / 16'],
-      ]),
-      heading(`Live event stream, ${list.length} shown`),
-      rows(
-        list.map((e) => [{ text: e.time, tone: 'dim' }, { text: e.decision, tone: decisionTone(e.decision) }, { text: `${e.actorClass} ${e.actor}` }]),
-        idx,
-        (i) => {
-          state.eventIdx = i;
-          render();
-        }
-      ),
-    ];
-    if (ev) out.push(line(ev.reason), line(ev.note, 'dim'));
-    else out.push(line(filterName() === 'SHADOW' ? 'No shadow-mode events: this node is enforcing.' : 'No event matches this filter.', 'dim'));
-    return out;
+  // Words that change with every page. Only these are rewritten, so a focused row keeps the focus.
+  let live = [];
+  function changing(node, text) {
+    live.push(() => {
+      node.textContent = text();
+    });
+    node.textContent = text();
+    return node;
   }
 
-  function readoutBans() {
-    const list = bans();
-    const idx = Math.min(state.banIdx, Math.max(0, list.length - 1));
-    const ban = list[idx];
-    const out = [
-      heading('Enforcement'),
-      stats([
-        ['active', ACTIVE_BANS.length],
-        ['tarpit_ip', banCount('tarpit_ip'), 'warn'],
-        ['drop_ip', banCount('drop_ip'), 'crit'],
-        ['revoke_cred', banCount('revoke_cred')],
-        ['isolate_pod', 0],
-        ['outbox pending', 0],
-      ]),
-      heading(`Active bans, ${list.length} of ${ACTIVE_BANS.length}`),
-      rows(
-        list.map((b) => [{ text: b.id, tone: 'dim' }, { text: b.action, tone: decisionTone(b.action) }, { text: b.target }]),
-        idx,
-        (i) => {
-          state.banIdx = i;
-          render();
-        }
-      ),
-    ];
-    if (ban) out.push(line(`${ban.status}, created ${ban.created} UTC`), line(ban.detail, 'dim'));
-    else out.push(line('No active ban matches this filter.', 'dim'));
-    return out;
+  function visitorRows(middle) {
+    const list = el('div', 'dash-rows');
+    VISITORS.forEach((visitor, i) => {
+      const row = el('button', `dash-row${i === state.row ? ' is-selected' : ''}`, { type: 'button' });
+      row.append(el('span', null, null, visitor.who), el('span', null, null, middle(visitor)), el('span', null, null, LEFT));
+      row.addEventListener('click', () => open(i));
+      list.appendChild(row);
+    });
+    return list;
   }
 
-  function readoutTraps() {
+  function readoutHome() {
+    const progress = () => `Demo: fake page ${state.step} of ${TOTAL_STEPS} · ${QUEUE[state.step - 1]} links left · 1 request reached the site`;
+    return [changing(line('', 'dim'), progress), heading('WHO TOUCHED A TRAP · last 24 h', '3 in all'), visitorRows((v) => v.what)];
+  }
+
+  function readoutStory(visitor) {
+    const back = el('button', 'dash-btn dash-back', { type: 'button' }, 'Esc back');
+    back.addEventListener('click', goBack);
     return [
-      heading('Trap surfaces'),
-      stats(SURFACES.map((s) => [s.full, surfaceCount(s), s.tone])),
-      heading('Canaries and outbox'),
-      stats([
-        ['canaries active', '14 / 16'],
-        ['revoked', 2, 'warn'],
-        ['recorded trips', 8 + state.step],
-        ['outbox delivered', 19],
-        ['dead-letter', 0],
-        ['fail-open shed', 0],
+      line(`${visitor.who} · ${HELD}`),
+      facts([
+        ['WHY', visitor.why],
+        ['PROOF', visitor.proof],
+        ['REQUEST', visitor.request],
+        ['SEEN AS', 'an AI agent'],
+        ['RULE', visitor.rule],
       ]),
+      heading('STORY', '1 event'),
+      facts([
+        ['14:22:08', visitor.why],
+        ['14:22:08', 'sent to fake pages for 30 min'],
+      ]),
+      back,
     ];
   }
 
-  function readoutMaze() {
-    const shown = state.hopIdx ?? state.step - 1;
-    const first = Math.max(0, Math.min(shown - 2, state.step - 6));
-    const windowHops = HOPS.slice(first, Math.min(state.step, first + 6));
-    const picked = HOPS[shown];
+  function readoutTotals() {
+    const table = (items) => {
+      const dl = facts(items.map(([, name]) => ['', name]));
+      dl.classList.add('is-numbers');
+      dl.querySelectorAll('dt').forEach((dt, i) => changing(dt, () => String(items[i][0]())));
+      return dl;
+    };
     return [
-      heading('Cost asymmetry'),
-      stats([
-        ['requests absorbed', state.step, 'warn'],
-        ['fake links left', hop().queue, 'warn'],
-        ['defender LLM calls', 0, 'ok'],
-        ['real upstream hits', 1, 'ok'],
+      heading('REQUESTS since Haldir started'),
+      table([
+        [() => state.step + 3, 'in all'],
+        [() => 1, 'let through'],
+        [() => state.step + 2, 'sent to fake pages'],
+        [() => 0, 'refused'],
       ]),
-      heading('Bait the agent obeyed'),
-      line(BAIT_COMMENT, 'dim'),
-      heading(`Hop log, ${state.step} of ${TOTAL_STEPS}`),
-      rows(
-        windowHops.map((h) => [{ text: `#${String(h.step).padStart(2, '0')}`, tone: 'dim' }, { text: `+${h.added}`, tone: 'warn' }, { text: h.path.replace(ENTRY_PATH, '') || '/ (entry trap)' }]),
-        shown - first,
-        (i) => {
-          // Picking a hop holds the view on it; picking the live one follows again.
-          const k = first + i;
-          state.hopIdx = k === state.step - 1 && !state.done ? null : k;
-          render();
-        },
-        'is-hops'
-      ),
-      line(`${picked.time} UTC, queue ${picked.queue}, 0 LLM calls`, 'dim'),
+      heading('TRAPS, each contact counted once'),
+      table([
+        [() => 3, 'in all'],
+        [() => 1, 'hidden links'],
+        [() => 2, 'known exploits'],
+      ]),
+      line('The real page goes on: attacks recognised in requests, all notes, and where the data comes from.', 'dim'),
     ];
   }
 
   function renderReadout() {
-    const parts = state.tab === 'maze' ? readoutMaze() : state.tab === 'overview' ? readoutOverview() : state.tab === 'bans' ? readoutBans() : readoutTraps();
-    readout.replaceChildren(...parts);
+    live = [];
+    const parts = state.story
+      ? readoutStory(state.story)
+      : state.view === 'home'
+        ? readoutHome()
+        : state.view === 'bans'
+          ? [heading('ALL BANS', '3 in force'), visitorRows(() => 'address')]
+          : readoutTotals();
+    readout.replaceChildren(line('ALL WELL · blocking is on · nothing needs you', 'ok'), ...parts);
   }
 
-  /* -- Loop --------------------------------------------------------------- */
+  /* -- Moves -------------------------------------------------------------- */
+  /** Redraws, and keeps the keyboard in the readout when it was there. */
   function render() {
+    const inside = readout.contains(document.activeElement);
     renderHead();
     renderScene();
     renderReadout();
+    if (inside) readout.querySelector('.dash-back, .dash-row.is-selected')?.focus();
   }
 
+  function open(i) {
+    state.row = i;
+    state.story = VISITORS[i];
+    render();
+  }
+
+  function goBack() {
+    if (state.story) state.story = null;
+    else state.view = 'home';
+    render();
+  }
+
+  function switchView(id) {
+    state.view = id;
+    state.story = null;
+    render();
+  }
+
+  function move(by) {
+    state.row = Math.max(0, Math.min(VISITORS.length - 1, state.row + by));
+    render();
+    readout.querySelector('.dash-row.is-selected')?.focus();
+  }
+
+  /* -- Loop --------------------------------------------------------------- */
   function stop() {
     if (state.timer) window.clearInterval(state.timer);
     state.timer = null;
   }
 
+  function tick() {
+    if (state.paused || state.done) return;
+    state.step += 1;
+    if (state.step >= TOTAL_STEPS) {
+      state.done = true;
+      stop();
+      renderHead();
+    }
+    if (state.view === 'home') {
+      // Only the tiles whose state changed are redrawn.
+      paintTile(state.step - 2);
+      paintTile(state.step - 1);
+      paintMazeDynamic();
+    } else if (state.view === 'totals') renderScene();
+    live.forEach((write) => write());
+  }
+
   function start() {
     stop();
-    if (state.done) return;
-    state.timer = window.setInterval(() => {
-      if (state.paused || state.done) return;
-      state.step += 1;
-      if (state.step >= TOTAL_STEPS) {
-        state.done = true;
-        state.endedAt = Date.now();
-        stop();
-      }
-      renderHead();
-      if (state.tab === 'maze') tickMaze();
-      else if (state.tab !== 'bans') renderScene();
-      renderReadout();
-    }, HOP_INTERVAL_MS);
+    if (!state.done) state.timer = window.setInterval(tick, HOP_INTERVAL_MS);
   }
 
   function replay() {
-    Object.assign(state, { step: 1, done: false, paused: false, hopIdx: null, startedAt: Date.now(), endedAt: null });
+    Object.assign(state, { step: 1, done: false, paused: false });
     render();
     start();
   }
@@ -582,63 +471,45 @@ function mount(host) {
     renderHead();
   }
 
-  function cycleFilter() {
-    if (filterBtn.disabled) return;
-    const choices = state.tab === 'bans' ? Object.keys(BAN_MATCH).length : FILTERS.length;
-    state.filter = (state.filter + 1) % choices;
-    state.eventIdx = 0;
-    state.banIdx = 0;
-    render();
-  }
-
-  function switchTab(id) {
-    state.tab = id;
-    if (id === 'bans' && !(filterName() in BAN_MATCH)) state.filter = 0;
-    render();
-  }
-
   pauseBtn.addEventListener('click', togglePause);
   replayBtn.addEventListener('click', replay);
-  filterBtn.addEventListener('click', cycleFilter);
 
   tabButtons.forEach((btn, i) => {
-    btn.addEventListener('click', () => switchTab(btn.getAttribute('data-dash-tab')));
+    btn.addEventListener('click', () => switchView(VIEWS[i].id));
     btn.addEventListener('keydown', (ev) => {
-      let next = null;
-      if (ev.key === 'ArrowRight') next = (i + 1) % tabButtons.length;
-      else if (ev.key === 'ArrowLeft') next = (i - 1 + tabButtons.length) % tabButtons.length;
-      else if (ev.key === 'Home') next = 0;
-      else if (ev.key === 'End') next = tabButtons.length - 1;
-      if (next !== null) {
-        ev.preventDefault();
-        tabButtons[next].focus();
-        switchTab(tabButtons[next].getAttribute('data-dash-tab'));
-      }
+      const last = tabButtons.length - 1;
+      const next = { ArrowRight: i === last ? 0 : i + 1, ArrowLeft: i === 0 ? last : i - 1, Home: 0, End: last }[ev.key];
+      if (next === undefined) return;
+      ev.preventDefault();
+      tabButtons[next].focus();
+      switchView(VIEWS[next].id);
     });
   });
 
-  // Same keys as haldir top: Space pauses, r replays once the run has finished.
-  // On a focused button other than a view tab, Space keeps pressing that button.
-  const spaceIsFree = (target) => !(target instanceof Element) || !target.closest('button') || Boolean(target.closest('[role="tab"]'));
-
+  // Same keys as haldir top. On a focused button, Space and Enter keep pressing that button.
   card.addEventListener('keydown', (ev) => {
-    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
-    const tab = TABS.find((t) => t.key === ev.key);
-    const key = ev.key.toLowerCase();
-    if (tab) {
-      switchTab(tab.id);
+    if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.defaultPrevented) return;
+    const key = ev.key.length === 1 ? ev.key.toLowerCase() : ev.key;
+    const onTab = ev.target instanceof Element && ev.target.closest('[role="tab"]');
+    const onButton = ev.target instanceof Element && ev.target.closest('button');
+    const view = VIEWS.find((v) => v.key === key);
+    const listed = state.view !== 'totals' && !state.story;
+    if (view) {
+      switchView(view.id);
       // Keep focus on the selected view when the key was pressed on another view's tab.
-      if (ev.target instanceof Element && ev.target.closest('[role="tab"]')) tabButtons[TABS.indexOf(tab)].focus();
-    } else if (ev.key === ' ' && spaceIsFree(ev.target)) togglePause();
+      if (onTab) tabButtons[VIEWS.indexOf(view)].focus();
+    } else if (key === 'Escape' && (state.story || state.view !== 'home')) goBack();
+    else if ((key === 'ArrowDown' || key === 'j') && listed) move(1);
+    else if ((key === 'ArrowUp' || key === 'k') && listed) move(-1);
+    else if (key === ' ' && (!onButton || onTab)) togglePause();
     else if (key === 'r' && state.done) replay();
-    else if (key === 'f') cycleFilter();
     else return;
     ev.preventDefault();
   });
 
   render();
 
-  // Start the crawl when the dashboard scrolls into view, so it is not missed.
+  // Start the demo when the dashboard scrolls into view, so it is not missed.
   if (reduced) return;
   if (!('IntersectionObserver' in window)) {
     start();
@@ -648,7 +519,6 @@ function mount(host) {
     (entries) => {
       if (entries.some((entry) => entry.isIntersecting)) {
         observer.disconnect();
-        state.startedAt = Date.now();
         start();
       }
     },

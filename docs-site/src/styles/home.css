@@ -962,10 +962,6 @@
   color: var(--term-muted);
 }
 
-.dash-meta {
-  color: var(--term-muted);
-}
-
 .dash-status {
   font-weight: 700;
 }
@@ -1020,14 +1016,9 @@
   cursor: default;
 }
 
-.dash-btn.is-active:not(:hover) {
-  border-color: var(--term-warn);
-  color: var(--term-warn);
-}
-
 .dash-tabs {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   border-bottom: 1px solid var(--term-line);
 }
 
@@ -1097,6 +1088,9 @@
 }
 
 .dash-h {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.7rem;
   margin-top: 0.4rem;
   padding-bottom: 0.2rem;
   border-bottom: 1px solid var(--term-line);
@@ -1108,23 +1102,38 @@
   margin-top: 0;
 }
 
-.dash-stats {
+/* Name and value, one per line */
+.dash-facts {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 0.35rem 0.9rem;
+  grid-template-columns: 4.9rem minmax(0, 1fr);
+  gap: 0.15rem 0.7rem;
   margin: 0;
 }
 
-.dash-stat dt {
+.dash-facts dt {
   margin: 0;
-  font-size: 0.7rem;
   font-weight: 400;
   color: var(--term-muted);
 }
 
-.dash-stat dd {
+.dash-facts dd {
   margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.dash-facts.is-numbers {
+  grid-template-columns: 2.4rem minmax(0, 1fr);
+}
+
+.dash-facts.is-numbers dt {
   font-weight: 700;
+  color: var(--term-ink);
+  text-align: end;
+}
+
+.dash-back {
+  align-self: flex-start;
+  margin-top: 0.3rem;
 }
 
 .dash-rows {
@@ -1134,7 +1143,7 @@
 
 .dash-row {
   display: grid;
-  grid-template-columns: 4.9rem 6rem minmax(0, 1fr);
+  grid-template-columns: 7.4rem 5.8rem minmax(0, 1fr);
   column-gap: 0.7rem;
   padding: 0.18rem 0.4rem;
   border: 0;
@@ -1143,13 +1152,14 @@
   white-space: nowrap;
 }
 
-.dash-rows.is-hops .dash-row {
-  grid-template-columns: 2rem 1.6rem minmax(0, 1fr);
-}
-
 .dash-row > span {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* What happens to the visitor is never cut */
+.dash-row > span:last-child {
+  white-space: normal;
 }
 
 .dash-row:hover {
@@ -1880,24 +1890,8 @@
     font-size: 13px;
   }
 
-  .dash-tabs {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .dash-tab:nth-child(2n) {
-    border-inline-end: 0;
-  }
-
-  .dash-tab:nth-child(-n + 2) {
-    border-bottom: 1px solid var(--term-line);
-  }
-
-  .dash-stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
   .dash-row {
-    grid-template-columns: 4.6rem 5.6rem minmax(0, 1fr);
+    grid-template-columns: 7.2rem 5.2rem minmax(0, 1fr);
     column-gap: 0.5rem;
   }
 

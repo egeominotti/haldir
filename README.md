@@ -12,7 +12,7 @@ Self-hosted Rust active-deception proxy and perimeter honeypot (`HTTP`, `MCP`, `
 
 **[Documentation →](https://egeominotti.github.io/haldir/)** · **[Releases](https://github.com/egeominotti/haldir/releases/latest)** · **[Benchmarks & Proofs](https://egeominotti.github.io/haldir/#benchmarks)** · **[Security](SECURITY.md)**
 
-![Haldir live demo — AI agent trapped in zero-LLM maze](assets/haldir-demo.gif)
+![haldir top --demo: who touched a trap, why each one was stopped, all bans and the totals](assets/haldir-demo.gif)
 
 ## Strictly Stack-Agnostic
 
@@ -55,7 +55,7 @@ Docker Compose (`read_only`, non-root `USER 65532`) and `--from-source` instruct
 ## Daily Commands
 
 ```bash
-haldir top                       # mouse + keyboard SOC TUI (/, f, Enter inspect, u unban, e export)
+haldir top                       # is all well, who touched a trap, and why (Enter story, u lift a ban, b all bans, ? help)
 haldir status                    # one-shot daemon health, Landlock, active bans, outbox, XDP & H3/WS/LLM summary
 haldir doctor                    # preflight checks: config, non-root service perms, TLS PEM, 0600 keys, kernel Landlock/XDP, live daemon
 haldir update                    # self-update via verified SHA-256 release (`--check`, `--rollback`, `--offline-dir`)

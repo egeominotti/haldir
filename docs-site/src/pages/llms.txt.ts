@@ -36,7 +36,7 @@ ${docs.map((entry) => `- [${entry.data.title}](${url(markdownPath(entry.id))}): 
 ## Optional
 
 - [Full documentation in one file](${url('llms-full.txt')}): every docs page above, concatenated as Markdown
-- [Home page](${url()}): interactive honeypot and a live view of the \`haldir top\` dashboard
+- [Home page](${url()}): interactive honeypot and a live view of \`haldir top\`
 - [Source code](${REPO_URL}): Rust workspace, TLA+ models, Kani proofs, benchmark suite
 - [Releases](${RELEASES_URL}): static binaries, \`install.sh\` and \`SHA256SUMS\`
 - [README](${REPO_URL}/blob/main/README.md): project overview

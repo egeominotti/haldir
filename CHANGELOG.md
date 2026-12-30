@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The request behind a ban is saved.** Until now the database said that an address had touched a trap, but not with which request. The method and the path are saved with the event now, as the log shows them: without tokens and without the query. The database stays at schema 6, and older versions read it as before, so a rollback needs nothing.
+
 ### Fixed
 
 - **Crawlers that obey `robots.txt` could end in a trap.** Haldir forbade only one trap path there. The links in pages, in the `Link` header, in `sitemap.xml`, `llms.txt` and `agent.json` lead to other ones, which the file allowed. A crawler for which the site has a group of its own (`User-agent: Googlebot`) did not see even that one rule. Every group now has `Disallow: <prefix>/`, which covers all traps of the node, in front of the rules of the site, which stay as they are. The one trap path stays in the file as bait for those who go where it tells them not to.
@@ -14,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`haldir top` is new.** It had four tabs full of counters. Now the first line says in words whether you have to do something, and below it stands one row for each attacker of the last 24 hours. `Enter` opens the story: why they were stopped, how strong the evidence is, and the request that led to the ban. `b` shows all bans, `t` the totals, `u` lifts a ban, `?` explains the rest. The keys `1` to `4`, `Tab`, `f` and `c` are gone.
+- **`haldir top`: `Enter` keeps a ban.** Only `y` lifts it, and the question stands below the evidence instead of covering it.
+- **`haldir top`: export (`e`).** `attackers` replaces `filter` and `filtered_events`, and each ban has `expires_at_ms`.
+- **`haldir top` remembers your last visit**, to mark who is new. The time is kept in `~/.local/state/haldir/top-visits.json` (or below `$XDG_STATE_HOME`), nothing else is.
+- `haldir top --once` prints the same as before, with the same exit codes. `--demo` uses the new screens.
 - **`http.bait_path_prefix`: crawlers are kept out of everything below it now.** If you set it to a path under which your site has real pages or files (`/assets`, for example), choose another one before you update, or search engines will not see them any more. Without the setting there is nothing to do.
 - **In `forward_auth` mode Haldir does not see `robots.txt`**, so you add the rule yourself: see "Anti-Filter Discovery Bait" in the documentation.
 
