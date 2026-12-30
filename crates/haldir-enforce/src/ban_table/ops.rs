@@ -158,6 +158,8 @@ pub struct ActiveBanInfo {
     pub target: String,
     pub verdict: String,
     pub expires_at_ms: u64,
+    /// The allowlist overrules it: it counts for nobody as long as it stands there.
+    pub allowlisted: bool,
 }
 
 impl BanTable {
@@ -249,23 +251,29 @@ impl BanTable {
     pub fn list_active(&self, now_ms: u64) -> Vec<ActiveBanInfo> {
         let snapshot = self.state.load();
         let mut out = Vec::new();
-        let push = |out: &mut Vec<ActiveBanInfo>, kind: &str, target: String, verdict: &str, expires_at_ms: u64| {
-            out.push(ActiveBanInfo { kind: kind.to_owned(), target, verdict: verdict.to_owned(), expires_at_ms });
+        let let_in = |net: IpNet| snapshot.allowlist.iter().any(|allowed| allowed.contains(&net));
+        let mut push = |kind: &str, target: String, verdict: &str, expires_at_ms: u64, allowlisted: bool| {
+            let (kind, verdict) = (kind.to_owned(), verdict.to_owned());
+            out.push(ActiveBanInfo { kind, target, verdict, expires_at_ms, allowlisted });
         };
         for (ip, e) in snapshot.ip_rules.iter().filter(|(_, e)| e.is_active(now_ms)) {
-            push(&mut out, "ip", ip.to_string(), verdict_label(e.verdict), e.expires_at_ms);
+            push("ip", ip.to_string(), verdict_label(e.verdict), e.expires_at_ms, let_in(IpNet::from(*ip)));
         }
         for (cidr, e) in snapshot.cidr_rules.iter().filter(|(_, e)| e.is_active(now_ms)) {
-            push(&mut out, "cidr", cidr.to_string(), verdict_label(e.verdict), e.expires_at_ms);
+            push("cidr", cidr.to_string(), verdict_label(e.verdict), e.expires_at_ms, let_in(*cidr));
         }
         for ((ip, fp), e) in snapshot.session_rules.iter().filter(|(_, e)| e.is_active(now_ms)) {
-            push(&mut out, "session", format!("{ip} (session:{})", encode_hex_lower(&fp[..4])), verdict_label(e.verdict), e.expires_at_ms);
+            let target = format!("{ip} (session:{})", encode_hex_lower(&fp[..4]));
+            push("session", target, verdict_label(e.verdict), e.expires_at_ms, let_in(IpNet::from(*ip)));
         }
         for (w, e) in snapshot.workload_rules.iter().filter(|(_, e)| e.is_active(now_ms)) {
-            push(&mut out, "workload", format!("{}/{}/{}", w.cluster, w.namespace, w.pod), verdict_label(e.verdict), e.expires_at_ms);
+            let target = format!("{}/{}/{}", w.cluster, w.namespace, w.pod);
+            push("workload", target, verdict_label(e.verdict), e.expires_at_ms, false);
         }
+        // The allowlist comes first, so a key counts as long as one address is not on it.
+        let everybody = ["0.0.0.0/0", "::/0"].iter().all(|all| all.parse().is_ok_and(let_in));
         for (tok, &exp) in snapshot.revoked_credentials.iter().filter(|&(_, &exp)| now_ms < exp) {
-            push(&mut out, "credential", encode_hex_lower(tok), "drop", exp);
+            push("credential", encode_hex_lower(tok), "drop", exp, everybody);
         }
         out.sort_by(|a, b| a.expires_at_ms.cmp(&b.expires_at_ms).then_with(|| a.kind.cmp(&b.kind)).then_with(|| a.target.cmp(&b.target)));
         out

@@ -6,5 +6,5 @@ pub mod store;
 pub use migrations::{SCHEMA_VERSION, apply_migrations};
 pub use store::{
     DeadLetterRow, DriverRelease, ENTRY_DRIVERS, HistoryOf, OutboxRow, OutboxStatus, PruneStats, ReleaseResult,
-    SavedEvent, SavedEvents, SavedRequest, SessionRecord, SqliteStore, StorageError, StoreCounts, TripToSave,
+    SavedBan, SavedEvent, SavedEvents, SavedRequest, SessionRecord, SqliteStore, StorageError, StoreCounts, TripToSave,
 };

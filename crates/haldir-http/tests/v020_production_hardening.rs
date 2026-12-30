@@ -647,7 +647,7 @@ async fn test_health_probes_admin_ops_isolation_hmac_unban_and_check_schema_ref(
     assert_eq!(bans_before["count"], 1);
     let bans_arr = bans_before["bans"].as_array().expect("bans array");
     assert!(bans_arr[0]["target"].as_str().expect("target").contains("198.51.100.80"));
-    assert_eq!(bans_arr[0]["verdict"], "tarpit");
+    assert_eq!((&bans_arr[0]["verdict"], &bans_arr[0]["allowlisted"]), (&json!("tarpit"), &json!(false)));
 
     // 6. POST /_haldir/admin/unban enforces HMAC & deny_unknown_fields, then unbans memory + SQLite.
     let unban_body = serde_json::to_vec(&json!({ "ip": "198.51.100.80" })).expect("unban body");

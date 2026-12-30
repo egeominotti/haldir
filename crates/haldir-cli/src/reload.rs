@@ -57,6 +57,7 @@ pub(crate) async fn reload_config_impl(
         Ok(summary) => {
             // Before the counter: `haldir reload` reads both as soon as the counter has risen.
             metrics::gauge!("haldir_config_restart_required").set(summary.restart_required.len() as f64);
+            metrics::gauge!("haldir_shadow_mode").set(f64::from(summary.shadow_mode));
             metrics::counter!("haldir_config_reloads_total").increment(1);
             if !summary.restart_required.is_empty() {
                 warn!(

@@ -95,6 +95,7 @@ pub(crate) async fn handle_admin_bans(
                 "target": info.target,
                 "verdict": info.verdict,
                 "expires_at_ms": info.expires_at_ms,
+                "allowlisted": info.allowlisted,
             })
         })
         .collect();

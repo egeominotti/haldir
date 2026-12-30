@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use haldir_core::{AuditRecord, CanaryEngine, DeploymentMode, HaldirConfig, KeyRing, WafMode};
-use haldir_enforce::BanTable;
+use haldir_enforce::{BanTable, HEADER_SIGNATURE_256, compute_hmac_sha256_header};
 use haldir_http::{HaldirHttpServer, HttpDeps, HttpServerConfig};
 use haldir_storage::SqliteStore;
 use rusqlite::Connection;
@@ -12,9 +12,12 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tokio::sync::watch;
 
+const SECRET: &[u8] = b"ingest-secret-of-the-test-0123456789";
+
 struct Site {
     dir: TempDir,
     url: String,
+    admin: String,
     client: reqwest::Client,
     _shutdown: watch::Sender<bool>,
 }
@@ -41,15 +44,16 @@ fn site(change: impl FnOnce(&mut HaldirConfig)) -> Site {
         canary_engine: Arc::new(CanaryEngine::new(KeyRing::new(1, [0x5B; 32], Vec::new()), Vec::new())),
         store: Some(store),
         llm: None,
-        ingest_secret: None,
+        ingest_secret: Some(SECRET.to_vec()),
         node_secret: [0x33; 32],
         metrics_renderer: None,
     };
     let server = HaldirHttpServer::bind(HttpServerConfig::new(policy), deps).expect("bind");
     let url = format!("http://{}/_haldir/check", server.check_addr().expect("check addr"));
+    let admin = format!("http://{}", server.admin_addr());
     let (shutdown, stop) = watch::channel(false);
     tokio::spawn(server.serve(stop));
-    Site { dir, url, client: reqwest::Client::new(), _shutdown: shutdown }
+    Site { dir, url, admin, client: reqwest::Client::new(), _shutdown: shutdown }
 }
 
 impl Site {
@@ -117,4 +121,32 @@ async fn in_shadow_mode_the_request_is_saved_too() {
     site.ask("50.0.0.3", "HEAD", link.split(['<', '>']).nth(1).expect("path")).await;
     let events = site.saved(1).await;
     assert_eq!(request_of(&events[0])["method"], "HEAD", "{}", events[0]);
+}
+
+/// Another system reports that somebody used a planted key. The event keeps saying "revoked", which is
+/// what a SIEM reads, and the ban of the address leads to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ban_after_a_reported_key_leads_to_the_report() {
+    let site = site(|_| {});
+    let body = br#"{"kind":"api_key","token":"planted-elsewhere","source":"vault","actor_ip":"50.0.0.4"}"#;
+    let answer = site
+        .client
+        .post(format!("{}/_haldir/ingest/canary-trip", site.admin))
+        .header("Content-Type", "application/json")
+        .header(HEADER_SIGNATURE_256, compute_hmac_sha256_header(SECRET, body).expect("hmac"))
+        .body(body.to_vec())
+        .send()
+        .await
+        .expect("ingest");
+    assert_eq!(answer.status(), 202);
+    let event: AuditRecord = serde_json::from_str(&site.saved(1).await[0]).expect("event");
+    assert_eq!(event.action.map(|action| action.action_kind()), Some("revoke_credential"));
+    let store = SqliteStore::open(&site.dir.path().join("haldir.db")).expect("second store");
+    let [ban] = &store.load_bans_of_async(vec!["50.0.0.4".to_owned()], 9).await.expect("bans")[..] else {
+        panic!("one ban")
+    };
+    assert_eq!(ban.event.as_ref().map(|event| event.record.reason.as_str()), Some("external_canary_ingest:vault"));
+    let sql = Connection::open(site.dir.path().join("haldir.db")).expect("open");
+    let apart = "SELECT COUNT(*) FROM canary_trips JOIN audit_events USING (actor_key, timestamp_ms)";
+    assert_eq!(sql.query_row(apart, [], |row| row.get::<_, i64>(0)).expect("count"), 1, "one time for both");
 }

@@ -79,6 +79,23 @@ fn ban_table_cidr_precedence_tombstone_and_list_active() {
     assert!(active.iter().any(|b| b.kind == "cidr" && b.target == "2001:db8:abcd:1234::/64"));
     assert!(active.iter().any(|b| b.kind == "cidr" && b.target == "198.51.100.0/24"));
 
+    // The allowlist lifts no ban. It says of each whether it still counts. A key counts for all addresses.
+    let revoke = EnforcementAction::RevokeCredential { canary_id: haldir_core::CanaryId([4; 8]), token_hash: [4; 32] };
+    table.apply(&EnforcementCommand::new(revoke, None, 1, 11_000, 600), 11_000);
+    let let_in = |allowlist: &[&str]| {
+        table.replace_allowlist(allowlist.iter().map(|net| net.parse().expect("net")).collect());
+        let active = table.list_active(11_500);
+        let mut let_in: Vec<String> = active.iter().filter(|ban| ban.allowlisted).map(|ban| ban.target.clone()).collect();
+        let_in.sort();
+        (active.len(), let_in)
+    };
+    let (all, before) = let_in(&[]);
+    assert!(all >= 3 && before.is_empty(), "{all} {before:?}");
+    assert_eq!(let_in(&["2001:db8:abcd:1234::77/128"]), (all, vec!["2001:db8:abcd:1234::77".to_owned()]));
+    assert_eq!(let_in(&["::/0"]).1.len(), all - 2, "IPv4 addresses can still use the key, and one network is IPv4");
+    assert_eq!(let_in(&["0.0.0.0/0", "::/0"]).1.len(), all);
+    table.replace_allowlist(vec![allow_v6, allow_v4]);
+
     // Unban CIDR removes active rule and installs tombstone blocking stale replays.
     assert_eq!(table.unban_cidr_at(cidr_v6, 12_000), 1);
     assert_eq!(table.check(&ActorKey::Ip(attacker_v6), None, 12_500), BanVerdict::Allow);

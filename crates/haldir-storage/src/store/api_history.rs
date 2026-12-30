@@ -1,7 +1,6 @@
 use std::net::IpAddr;
 
-use haldir_core::AuditRecord;
-use ipnet::IpNet;
+use haldir_core::{AuditRecord, EnforcementAction};
 
 use super::{SavedRequest, SqliteStore, StorageError, StoreMsg};
 
@@ -19,10 +18,24 @@ pub struct SavedEvents {
     pub events: Vec<SavedEvent>,
     /// Rows left out because this version cannot read them.
     pub unreadable: usize,
+    /// When the newest of these rows was saved, if it says so.
+    pub unreadable_ms: Option<u64>,
     /// There are older ones, which did not fit.
     pub more: bool,
     /// The newest row read, also if it was unreadable. The next read goes on from here.
     pub last_id: Option<i64>,
+}
+
+/// A ban that Haldir ordered and that nobody lifted, over or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedBan {
+    pub action: EnforcementAction,
+    pub at_ms: u64,
+    /// `u64::MAX` for a ban without an end.
+    pub until_ms: u64,
+    /// What led to it, whoever did it: the kernel reports a pod and bans the address it talked to.
+    /// `None` for the ban of another node, and if the event is no longer kept.
+    pub event: Option<SavedEvent>,
 }
 
 /// Whose events [`SqliteStore::load_events_of_async`] reads.
@@ -30,8 +43,6 @@ pub struct SavedEvents {
 pub enum HistoryOf {
     /// The address and all its sessions.
     Address(IpAddr),
-    /// The events that led to the ban of the network.
-    Network(IpNet),
     Pod { cluster: String, namespace: String, pod: String },
 }
 
@@ -50,6 +61,12 @@ impl SqliteStore {
     /// The newest `limit` events of one attacker, however old.
     pub async fn load_events_of_async(&self, whose: HistoryOf, limit: usize) -> Result<SavedEvents, StorageError> {
         self.call_async(|reply| StoreMsg::LoadEventsOf { whose, limit, reply }).await
+    }
+
+    /// The newest `limit` bans of `targets`, oldest first. A target is an address (`203.0.113.7`), a
+    /// network (`203.0.113.0/24`) or a pod (`cluster/namespace/pod`). An unban deletes the bans before it.
+    pub async fn load_bans_of_async(&self, targets: Vec<String>, limit: usize) -> Result<Vec<SavedBan>, StorageError> {
+        self.call_async(|reply| StoreMsg::LoadBansOf { targets, limit, reply }).await
     }
 
     /// How many addresses and networks had their last saved ban end after `from_ms`, up to `to_ms`.

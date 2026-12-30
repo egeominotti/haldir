@@ -7,7 +7,7 @@ use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord, ContainmentState, EnforcementAction,
     EnforcementCommand,
 };
-use haldir_storage::{HistoryOf, SavedRequest, SqliteStore, TripToSave};
+use haldir_storage::{HistoryOf, SavedBan, SavedRequest, SqliteStore, TripToSave};
 use rusqlite::Connection;
 use tempfile::TempDir;
 
@@ -161,17 +161,84 @@ async fn the_history_of_a_pod_goes_on_after_a_restart() {
     assert_eq!(db.store.load_events_of_async(whose, 100).await.expect("read").events.len(), 2);
 }
 
+async fn bans_of(db: &Db, targets: &[&str]) -> Vec<SavedBan> {
+    let targets = targets.iter().map(|target| (*target).to_owned()).collect();
+    db.store.load_bans_of_async(targets, 100).await.expect("read")
+}
+
 /// A network is banned because of one of its addresses, and the operator has to see which.
 #[tokio::test]
-async fn the_history_of_a_banned_network_is_what_led_to_the_ban() {
+async fn the_ban_of_a_network_comes_with_what_led_to_it() {
     let db = Db::open();
     let cidr = "2001:db8:7::/64".parse().expect("cidr");
     let from = ActorKey::Ip(ip("2001:db8:7::1234"));
     db.save(trip(NOW - 50, from, EnforcementAction::DropCidr { cidr, ttl_secs: 3_600 }, Some("/wp-login.php"))).await;
     db.save(seen(NOW - 40, "2001:db8:8::1", Some("/other-network"))).await;
-    let read = db.store.load_events_of_async(HistoryOf::Network(cidr), 100).await.expect("read");
-    assert_eq!(read.events.len(), 1);
-    assert_eq!(read.events[0].record.actor.ip(), Some(ip("2001:db8:7::1234")));
+    let [ban] = &bans_of(&db, &["2001:db8:7::/64", "2001:db8:8::1"]).await[..] else { panic!("one ban") };
+    assert_eq!((ban.at_ms, ban.until_ms), (NOW - 50, NOW - 50 + 3_600_000));
+    let event = ban.event.as_ref().expect("the event");
+    assert_eq!(event.record.actor.ip(), Some(ip("2001:db8:7::1234")));
+    assert_eq!(event.request.as_ref().map(|request| request.path.as_str()), Some("/wp-login.php"));
+}
+
+/// All that Haldir ordered for one event, for whomever, and nothing that was lifted since.
+#[tokio::test]
+async fn the_bans_of_somebody_are_found_whatever_they_look_like() {
+    let db = Db::open();
+    // An unban also deletes what claims to be from the future, so this needs the real time.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_millis() as u64;
+    let (from, pod) = (ip("203.0.113.7"), "c1/shop/web");
+    let workload = ActorKey::Workload {
+        cluster: "c1".to_owned(), namespace: "shop".to_owned(), pod: "web".to_owned(), pod_ip: Some(ip("10.0.0.9")),
+    };
+    let isolate = EnforcementAction::IsolateWorkload {
+        cluster: "c1".to_owned(), namespace: "shop".to_owned(), pod: "web".to_owned(), pod_ip: None,
+    };
+    let session = ActorKey::Session { ip: from, fingerprint: [9; 16] };
+    let pages = |actor: &ActorKey| EnforcementAction::TarpitIp { actor: actor.clone(), ttl_secs: 3_600 };
+    db.save(trip(now - 50, ActorKey::Ip(from), EnforcementAction::DropIp { ip: from, ttl_secs: 3_600 }, None)).await;
+    db.save(trip(now - 40, session.clone(), pages(&session), None)).await;
+    db.save(trip(now - 30, ActorKey::Ip(from), pages(&ActorKey::Ip(from)), None)).await;
+    db.save(trip(now - 20, workload.clone(), isolate, None)).await;
+    db.save(trip(now - 10, workload.clone(), pages(&workload), None)).await;
+    db.save(seen(now - 5, "203.0.113.7", None)).await;
+    let times = |bans: Vec<SavedBan>| bans.iter().map(|ban| now - ban.at_ms).collect::<Vec<_>>();
+    assert_eq!(times(bans_of(&db, &["203.0.113.7", "203.0.113.0/24"]).await), [50, 40, 30], "oldest first");
+    assert_eq!(times(bans_of(&db, &[pod]).await), [20, 10]);
+    assert_eq!(times(db.store.load_bans_of_async(vec![pod.to_owned()], 1).await.expect("read")), [10], "the newest");
+
+    db.store.unban_at_async("203.0.113.7/32".parse().expect("net"), now - 35).await.expect("unban");
+    assert_eq!(times(bans_of(&db, &["203.0.113.7"]).await), [30]);
+}
+
+/// Versions up to 0.3.17 read the clock once for the trip and once for the event.
+#[tokio::test]
+async fn a_ban_finds_the_nearest_event_of_its_trip() {
+    let db = Db::open();
+    let from = ip("203.0.113.7");
+    db.save(seen(NOW - 300, "203.0.113.7", Some("/earlier"))).await;
+    let mut late = trip(NOW, ActorKey::Ip(from), EnforcementAction::DropIp { ip: from, ttl_secs: 60 }, Some("/.env"));
+    late.audit.timestamp_ms = NOW - 3;
+    db.save(late).await;
+    let [ban] = &bans_of(&db, &["203.0.113.7"]).await[..] else { panic!("one ban") };
+    let request = ban.event.as_ref().and_then(|event| event.request.as_ref());
+    assert_eq!(request.map(|request| request.path.as_str()), Some("/.env"));
+}
+
+/// A row whose ban is over is used again. If another node does it, the old trip has nothing to do with it.
+#[tokio::test]
+async fn the_ban_of_another_node_does_not_borrow_an_event() {
+    let db = Db::open();
+    let from = ip("203.0.113.7");
+    let action = EnforcementAction::DropIp { ip: from, ttl_secs: 3_600 };
+    let first = trip(NOW - DAY, ActorKey::Ip(from), action, Some("/.env"));
+    let again = EnforcementCommand { created_at_ms: NOW - 10, ..first.cmds[0].clone() };
+    db.save(first).await;
+    assert!(bans_of(&db, &["203.0.113.7"]).await[0].event.is_some());
+    let audit = seen(NOW - 10, "203.0.113.7", None).audit;
+    db.store.record_peer_sync_durable_async(&again, &audit).await.expect("save");
+    let [ban] = &bans_of(&db, &["203.0.113.7"]).await[..] else { panic!("one ban") };
+    assert_eq!((ban.at_ms, &ban.event), (NOW - 10, &None));
 }
 
 #[tokio::test]
@@ -189,5 +256,13 @@ async fn bans_that_ended_are_counted_once_and_not_if_renewed() {
     db.save(ban(NOW - 6 * hour, 4)).await;
     db.save(ban(NOW - 4 * hour, 4)).await; // two bans of one address
     db.save(seen(NOW - 5 * hour, "203.0.113.5", None)).await; // never banned
+    // Fake pages first, as a session, then banned: one address, and still in force.
+    let from = ip("203.0.113.6");
+    let session = ActorKey::Session { ip: from, fingerprint: [1; 16] };
+    for actor in [session, ActorKey::Ip(from)] {
+        let pages = EnforcementAction::TarpitIp { actor: actor.clone(), ttl_secs: 1_800 };
+        db.save(trip(NOW - 2 * hour, actor, pages, None)).await;
+    }
+    db.save(ban(NOW - hour / 2, 6)).await;
     assert_eq!(db.store.count_ended_bans_async(NOW - 9 * hour, NOW).await.expect("count"), 2);
 }

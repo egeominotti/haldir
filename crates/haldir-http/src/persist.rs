@@ -137,8 +137,9 @@ pub(crate) async fn record_direct_enforcement_durable(
     let now_ms = now_unix_ms();
     let shadow_mode = state.policy().shadow_mode;
     if let Some(store) = state.store.clone() {
+        // The trip leads from the ban to its event, and both have to name the same time.
         let trip = build_trip_record(
-            now_ms,
+            audit.timestamp_ms,
             actor_key,
             canary_id,
             kind,

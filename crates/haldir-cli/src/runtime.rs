@@ -129,6 +129,7 @@ impl HaldirRuntime {
         let metrics_renderer = persistent_metrics.as_ref().map(|pm| pm.renderer());
         if metrics_renderer.is_some() {
             metrics::gauge!("haldir_runtime_up").set(1.0);
+            metrics::gauge!("haldir_shadow_mode").set(f64::from(cfg.shadow_mode));
             metrics::gauge!("haldir_landlock_enforced").set(crate::sandbox::last_sandbox_enforced_gauge());
             metrics::gauge!("haldir_landlock_skipped_for_firewall").set(crate::sandbox::last_sandbox_skipped_gauge());
             metrics::counter!("haldir_rehydrated_enforcements_total").increment(rehydrated_count as u64);
