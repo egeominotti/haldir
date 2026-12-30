@@ -361,7 +361,7 @@ async fn others_are_served_while_somebody_asks_what_is_hard() {
 
 /// One message of a client may not make an answer that fills the memory either.
 #[tokio::test(flavor = "multi_thread")]
-async fn no_answer_is_longer_than_a_megabyte() {
+async fn no_answer_is_longer_than_half_a_megabyte() {
     let _alone = alone().await;
     let node = Node::number(142);
     let mut pg = Postgres::login(ANNA, node.postgres, "postgres", "postgres", "postgres").await.expect("login");
@@ -373,8 +373,44 @@ async fn no_answer_is_longer_than_a_megabyte() {
         sizes.push(size);
     }
     println!("COST one message made {sizes:?} bytes");
-    assert!(sizes.iter().all(|size| *size <= 1_100_000), "{sizes:?} bytes");
+    assert!(sizes.iter().all(|size| *size <= 600_000), "{sizes:?} bytes");
     assert!(sizes[1] > 100_000, "the first questions are answered: {sizes:?} bytes");
+    node.stop().await;
+}
+
+/// Here everything runs in one thread. If the question ran there too, no clock would tick until it is answered.
+#[tokio::test]
+async fn questions_are_not_computed_where_everybody_is_served() {
+    let _alone = alone().await;
+    let node = Node::number(145);
+    let mut maria = Mysql::login(ANNA, node.mysql, "root", "").await.expect("login");
+    // The hardest one that is answered. After a refusal there is a second of silence, as after a real one.
+    let mut question = String::new();
+    for items in (1..=14).rev().map(|step| step * 40) {
+        question = format!("SELECT count(*) FROM information_schema.global_variables WHERE variable_value IN ({})", vec!["'\u{130}'"; items].join(","));
+        if maria.ask(&question).await.is_ok() { break; }
+    }
+    let mut tries = Vec::new();
+    for _ in 0..6 {
+        let began = Instant::now();
+        let mut longest = Duration::ZERO;
+        let took = {
+            let asking = maria.must(&question);
+            tokio::pin!(asking);
+            loop {
+                let before = Instant::now();
+                tokio::select! {
+                    biased;
+                    _ = &mut asking => { longest = longest.max(before.elapsed()); break began.elapsed(); }
+                    () = tokio::time::sleep(Duration::from_millis(1)) => longest = longest.max(before.elapsed()),
+                }
+            }
+        };
+        tries.push((longest, took));
+    }
+    // The clock ticks every two milliseconds. One try is enough: the machine may have had something else to do in the others.
+    println!("COST longest silence and time for one question: {tries:?}");
+    assert!(tries.iter().any(|(longest, took)| *longest * 5 < *took * 4), "{tries:?}");
     node.stop().await;
 }
 
