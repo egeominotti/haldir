@@ -15,15 +15,15 @@ pub(super) const DEVICES: &[(&str, &str)] = &[
 ];
 
 /// World-writable directories. They belong to root, what is in them to the user.
-const SHARED_DIRS: &[&str] = &["/tmp", "/dev/shm"];
+pub(super) const SHARED_DIRS: &[&str] = &["/tmp", "/dev/shm"];
 const BINARY_DIRS: &[&str] = &["/bin", "/sbin", "/usr/bin", "/usr/sbin"];
 
 /// What `ls` and `find` report about a file besides its name.
 pub(super) struct Metadata<'a> {
     /// Permission bits, including set-user-ID, set-group-ID and sticky.
     pub(super) mode: u16,
-    /// Owning user; the group has the same name.
     pub(super) owner: &'a str,
+    pub(super) group: &'a str,
     pub(super) size: usize,
     /// Major and minor number if this is a device.
     pub(super) device: Option<&'static str>,
@@ -37,10 +37,18 @@ pub(super) fn device_numbers(path: &str) -> Option<&'static str> {
 }
 
 fn program_at(path: &str) -> Option<&'static (&'static str, usize, u64)> {
-    BINARY_DIRS.contains(&parent_path(path)).then(|| PROGRAMS.iter().find(|(name, ..)| *name == basename(path)))?
+    is_binary(path).then(|| PROGRAMS.iter().find(|(name, ..)| *name == basename(path)))?
 }
 
-fn is_in(path: &str, dir: &str) -> bool {
+pub(super) fn is_binary(path: &str) -> bool {
+    BINARY_DIRS.contains(&parent_path(path))
+}
+
+pub(super) fn is_in_proc(path: &str) -> bool {
+    path == "/proc" || is_in(path, "/proc")
+}
+
+pub(super) fn is_in(path: &str, dir: &str) -> bool {
     path.strip_prefix(dir)
         .is_some_and(|rest| rest.starts_with('/'))
 }
@@ -48,29 +56,11 @@ fn is_in(path: &str, dir: &str) -> bool {
 impl VirtualFs {
     pub(super) fn metadata(&self, path: &str, kind: EffectiveKind) -> Metadata<'_> {
         let is_dir = kind == EffectiveKind::Dir;
-        let device = device_numbers(path);
-        let in_proc = path == "/proc" || is_in(path, "/proc");
-        let is_binary = !is_dir && BINARY_DIRS.contains(&parent_path(path));
+        let (mode, owner, group) = self.permissions(path, kind);
+        let is_binary = !is_dir && is_binary(path);
         let program = program_at(path).filter(|_| !is_dir);
         let is_seeded = !self.overlay.entries.contains_key(path);
-        let mode = match (is_dir, basename(path)) {
-            (true, _) if SHARED_DIRS.contains(&path) => 0o1777,
-            (true, _) if in_proc => 0o555,
-            (true, ".ssh" | "root") => 0o700,
-            (true, _) if parent_path(path) == "/home" => 0o750,
-            (true, _) => 0o755,
-            (false, _) if device.is_some() => 0o666,
-            (false, _) if in_proc => 0o444,
-            (false, "sudo") if is_binary => 0o4755,
-            (false, _) if is_binary => 0o755,
-            (false, name) if is_seeded && name == self.host.app.program => 0o755,
-            (false, ".bash_history") => 0o600,
-            (false, name) if basename(parent_path(path)) == ".ssh" && !name.ends_with(".pub") => {
-                0o600
-            }
-            (false, _) => 0o644,
-        };
-        let size = if in_proc {
+        let size = if is_in_proc(path) {
             0
         } else if is_dir {
             4096
@@ -86,21 +76,11 @@ impl VirtualFs {
         };
         Metadata {
             mode,
-            owner: self.owner_of(path),
+            owner,
+            group,
             size,
-            device,
+            device: device_numbers(path),
         }
-    }
-    fn owner_of(&self, path: &str) -> &str {
-        let host = &self.host;
-        if let Some(home) = path.strip_prefix("/home/") {
-            let name = home.split('/').next().unwrap_or(home);
-            return host.accounts.iter().find(|user| *user == name).map_or("root", String::as_str);
-        }
-        if path == host.app.folder || is_in(path, &host.app.folder) {
-            return host.owner();
-        }
-        if SHARED_DIRS.iter().any(|dir| is_in(path, dir)) { &host.user } else { "root" }
     }
 
     /// When a file or folder changed the last time. What the visitor changed carries the time of his

@@ -1,15 +1,15 @@
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
 
+use super::access::READ;
 use super::budget::ScanBudget;
 use super::grep_options::GrepOptions;
 use super::metadata::device_numbers;
-use super::overlay::{EffectiveKind, effective_kind, missing_errno, read_file_in};
+use super::overlay::{EffectiveKind, read_file_in};
 use super::parser::push_bounded;
-use super::path::{basename, normalize_vfs_path, path_below};
+use super::path::{basename, path_below};
 use super::regex::Matcher;
-use super::tree::steps;
-use super::types::IS_A_DIRECTORY;
+use super::types::{IS_A_DIRECTORY, PERMISSION_DENIED};
 use super::{MAX_SHELL_OUTPUT_BYTES, ShellOutput, VirtualFs};
 
 /// One `grep` command while it goes through its files.
@@ -21,7 +21,9 @@ struct Search<'a, 'b> {
     matched: bool,
     /// Whether a line was printed before, which `--` separates from the next group of lines.
     printed: bool,
+    had_error: bool,
     stdout: String,
+    stderr: String,
 }
 
 impl VirtualFs {
@@ -59,10 +61,10 @@ impl VirtualFs {
             budget,
             matched: false,
             printed: false,
+            had_error: false,
             stdout: String::new(),
+            stderr: String::new(),
         };
-        let mut stderr = String::new();
-        let mut had_error = false;
         for raw in operands {
             let searched = if raw == "-" {
                 search.file("(standard input)", stdin.unwrap_or(""))
@@ -70,11 +72,7 @@ impl VirtualFs {
                 match self.grep_operand(cwd, raw, &mut search) {
                     Ok(searched) => searched,
                     Err(errno) => {
-                        had_error = true;
-                        if !search.options.no_messages {
-                            let line = format!("grep: {raw}: {errno}\n");
-                            let _ = push_bounded(&mut stderr, &line, MAX_SHELL_OUTPUT_BYTES);
-                        }
+                        search.fail(raw, errno);
                         ControlFlow::Continue(())
                     }
                 }
@@ -83,14 +81,14 @@ impl VirtualFs {
                 break;
             }
         }
-        let exit_code = match (search.matched, had_error) {
+        let exit_code = match (search.matched, search.had_error) {
             (true, _) if search.options.quiet => 0,
             (_, true) => 2,
             (matched, false) => i32::from(!matched),
         };
         ShellOutput {
             stdout: search.stdout,
-            stderr,
+            stderr: search.stderr,
             exit_code,
         }
     }
@@ -104,23 +102,26 @@ impl VirtualFs {
     ) -> Result<ControlFlow<()>, &'static str> {
         let is_cwd =
             raw.is_empty() && search.options.recursive && search.options.operands.is_empty();
-        let root = normalize_vfs_path(cwd, if is_cwd { "." } else { raw })
-            .map_err(|err| err.errno_text())?;
-        match effective_kind(&self.base, &self.overlay, &root) {
-            Some(EffectiveKind::File) => {
+        let (root, kind) = self.open(cwd, if is_cwd { "." } else { raw })?;
+        match kind {
+            EffectiveKind::File => {
                 let content = read_file_in(&self.base, &self.overlay, &root).unwrap_or("");
                 return Ok(search.file(raw, content));
             }
-            Some(EffectiveKind::Dir) if search.options.recursive => {}
-            Some(EffectiveKind::Dir) => return Err(IS_A_DIRECTORY),
-            None => return Err(missing_errno(&self.base, &self.overlay, &root)),
+            EffectiveKind::Dir if search.options.recursive => {}
+            EffectiveKind::Dir => return Err(IS_A_DIRECTORY),
         }
         search.show_name = search.options.with_filename.unwrap_or(true);
-        for (path, kind) in steps(&self.base, &self.overlay, &root) {
+        for (path, kind) in self.visible(&root) {
             if !search.budget.visit(path) {
                 return Ok(ControlFlow::Break(()));
             }
             let label = path_below(raw, &root, path);
+            let is_open = kind.is_none_or(|kind| self.may(path, kind, READ));
+            if !is_open && (kind == Some(EffectiveKind::Dir) || search.selects(&label, raw.len())) {
+                search.fail(&label, PERMISSION_DENIED);
+                continue;
+            }
             if kind == Some(EffectiveKind::File)
                 && device_numbers(path).is_none()
                 && search.selects(&label, raw.len())
@@ -135,6 +136,14 @@ impl VirtualFs {
 }
 
 impl Search<'_, '_> {
+    /// Names a file or folder that cannot be read.
+    fn fail(&mut self, name: &str, errno: &str) {
+        self.had_error = true;
+        if !self.options.no_messages {
+            let _ = push_bounded(&mut self.stderr, &format!("grep: {name}: {errno}\n"), MAX_SHELL_OUTPUT_BYTES);
+        }
+    }
+
     /// Applies `--include`, `--exclude` and `--exclude-dir` to a file found below an operand whose
     /// name takes the first `operand_len` bytes of `label`.
     fn selects(&mut self, label: &str, operand_len: usize) -> bool {

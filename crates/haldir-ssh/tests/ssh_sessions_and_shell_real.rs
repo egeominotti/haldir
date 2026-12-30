@@ -1041,10 +1041,6 @@ async fn test_real_ssh_redirects_and_variables_reach_the_builtins() {
         ("cat /tmp/ids | cat > /tmp/copy; tail -n 1 /tmp/copy", "root\n", "", 0),
         (r#"echo "it's \"q\" a|b > c; d" | cat > /tmp/q; cat /tmp/q"#, "it's \"q\" a|b > c; d\n", "", 0),
         ("ss -tlnp 2>/dev/null | grep -i nothing-here", "", "", 1),
-        // Error text sent to stdout or a file is made safe line by line as well, not dropped.
-        ("cat /etc/shadow 2>&1", "cat: Permission denied\n", "", 1),
-        ("ls /etc/hosts /etc/shadow 2>&1", "/etc/hosts\nls: Permission denied\n", "", 2),
-        ("cat /etc/shadow 2>/tmp/e; cat /tmp/e", "cat: Permission denied\n", "", 0),
         // Several lines in one exec request run one after the other.
         ("hostname\nwhoami\r\nls /nope 2>/dev/null\n", &format!("{hostname}root\n"), "", 2),
         ("whoami\nhostname", &format!("root\n{hostname}"), "", 0),
@@ -1067,6 +1063,17 @@ async fn test_real_ssh_redirects_and_variables_reach_the_builtins() {
     ] {
         let got = exec(&mut session, cmd).await;
         assert_eq!(got, (out.to_owned(), err.to_owned(), Some(code)), "`{cmd}`");
+    }
+    // Error text sent to stdout or a file is made safe line by line as well, not dropped.
+    let mut session = pot.login("deploy").await;
+    for (cmd, out, code) in [
+        ("cat /etc/shadow 2>&1", "cat: Permission denied\n", 1),
+        ("ls /etc/hosts /etc/shadow 2>&1", "/etc/hosts\nls: Permission denied\n", 2),
+        ("cat /etc/shadow 2>/tmp/e; cat /tmp/e", "cat: Permission denied\n", 0),
+        ("cat /root/.bashrc 2>&1; cd /root 2>&1; pwd", "cat: /root/.bashrc: Permission denied\ncd: /root: Permission denied\n/home/deploy\n", 0),
+        ("cd /etc; cat shadow 2>&1", "cat: shadow: Permission denied\n", 1),
+    ] {
+        assert_eq!(exec(&mut session, cmd).await, (out.to_owned(), String::new(), Some(code)), "`{cmd}`");
     }
     pot.stop().await;
 }

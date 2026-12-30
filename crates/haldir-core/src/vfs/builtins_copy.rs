@@ -1,12 +1,13 @@
 use std::collections::BTreeSet;
 
+use super::access::READ;
 use super::budget::ScanBudget;
 use super::metadata::device_numbers;
 use super::overlay::{EffectiveKind, effective_kind, missing_errno};
 use super::parser::{OperandErrors, err_output};
 use super::path::{basename, is_descendant, join_child, normalize_vfs_path, path_below};
 use super::tree::{copy_tree, move_tree, tree_size, walk};
-use super::types::NOT_A_DIRECTORY;
+use super::types::{NOT_A_DIRECTORY, PERMISSION_DENIED};
 use super::{ShellOutput, VfsQuotaError, VirtualFs};
 
 /// One `cp` or `mv` command while it goes through its sources.
@@ -139,10 +140,7 @@ impl VirtualFs {
         budget: &mut ScanBudget,
     ) -> Result<(), String> {
         let cannot_stat = |errno: &str| format!("cannot stat '{raw}': {errno}");
-        let src = normalize_vfs_path(cwd, raw).map_err(|err| cannot_stat(err.errno_text()))?;
-        let Some(src_kind) = effective_kind(&self.base, &self.overlay, &src) else {
-            return Err(cannot_stat(missing_errno(&self.base, &self.overlay, &src)));
-        };
+        let (src, src_kind) = self.resolve(cwd, raw).map_err(cannot_stat)?;
         if !budget.visit(&src) {
             return Ok(());
         }
@@ -171,6 +169,13 @@ impl VirtualFs {
             (false, true) => format!("cannot create directory '{shown}': {errno}"),
             (false, false) => format!("cannot create regular file '{shown}': {errno}"),
         };
+        if !self.may(&src, src_kind, READ) {
+            return Err(match (is_move, is_dir) {
+                (true, _) => failed(PERMISSION_DENIED),
+                (false, true) => format!("cannot access '{raw}': {PERMISSION_DENIED}"),
+                (false, false) => format!("cannot open '{raw}' for reading: {PERMISSION_DENIED}"),
+            });
+        }
         if src == dst {
             return Err(format!("'{raw}' and '{shown}' are the same file"));
         }
@@ -215,7 +220,7 @@ impl VirtualFs {
         }
         if device_numbers(&dst).is_some() {
             return if is_move {
-                Err(failed("Permission denied"))
+                Err(failed(PERMISSION_DENIED))
             } else {
                 Ok(())
             };

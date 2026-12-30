@@ -45,6 +45,7 @@ pub enum VfsQuotaError {
 pub(super) const NO_SUCH_FILE: &str = "No such file or directory";
 pub(super) const NOT_A_DIRECTORY: &str = "Not a directory";
 pub(super) const IS_A_DIRECTORY: &str = "Is a directory";
+pub(super) const PERMISSION_DENIED: &str = "Permission denied";
 
 impl VfsQuotaError {
     /// The text a Linux command prints for this failure. Shell output must use it instead of

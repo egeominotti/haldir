@@ -37,15 +37,17 @@ impl VirtualFs {
             return err_output(&format!("id: '{name}': no such user\n"));
         };
         let has = |letter| letters.contains(letter);
-        ok_output(&match (has('u') || has('g'), has('G'), has('n')) {
-            (true, _, true) => format!("{name}\n"),
-            (true, _, false) => format!("{id}\n"),
-            (_, true, true) if id == 0 => "root\n".to_owned(),
-            (_, true, true) => format!("{name} sudo\n"),
-            (_, true, false) if id == 0 => "0\n".to_owned(),
-            (_, true, false) => format!("{id} 27\n"),
-            _ if id == 0 => "uid=0(root) gid=0(root) groups=0(root)\n".to_owned(),
-            _ => format!("uid={id}({name}) gid={id}({name}) groups={id}({name}),27(sudo)\n"),
+        let groups = host.groups_of(name);
+        let (group, group_name) = groups.first().cloned().unwrap_or_default();
+        let list = |show: fn(&(usize, String)) -> String, separator| groups.iter().map(show).collect::<Vec<_>>().join(separator);
+        ok_output(&match (has('u'), has('g'), has('G'), has('n')) {
+            (true, _, _, true) => format!("{name}\n"),
+            (true, ..) => format!("{id}\n"),
+            (_, true, _, true) => format!("{group_name}\n"),
+            (_, true, ..) => format!("{group}\n"),
+            (_, _, true, true) => list(|(_, name)| name.clone(), " ") + "\n",
+            (_, _, true, false) => list(|(id, _)| id.to_string(), " ") + "\n",
+            _ => format!("uid={id}({name}) gid={group}({group_name}) groups={}\n", list(|(id, name)| format!("{id}({name})"), ",")),
         })
     }
 

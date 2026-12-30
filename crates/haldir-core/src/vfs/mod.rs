@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::Moment;
 
+mod access;
 mod budget;
 mod builtins_basic;
 mod builtins_copy;
@@ -40,6 +41,7 @@ mod seed;
 mod seed_key;
 mod seed_log;
 mod seed_proc;
+mod seed_users;
 mod text_slice;
 mod tree;
 mod types;

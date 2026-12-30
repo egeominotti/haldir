@@ -7,36 +7,9 @@ use super::path::parent_path;
 use super::seed_key::openssh_private_key;
 use super::seed_log::{auth_log, bash_history};
 use super::seed_proc::{ELF_HEADER, add_system_files};
+use super::access::PASSWORDS;
+use super::seed_users::{passwd, shadow};
 use crate::Moment;
-
-/// Accounts that every Ubuntu 24.04 has: name, user and group id, full name, home, shell.
-const SYSTEM_ACCOUNTS: &str = "\
-root:x:0:0:root:/root:/bin/bash
-daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
-bin:x:2:2:bin:/bin:/usr/sbin/nologin
-sys:x:3:3:sys:/dev:/usr/sbin/nologin
-sync:x:4:65534:sync:/bin:/bin/sync
-games:x:5:60:games:/usr/games:/usr/sbin/nologin
-man:x:6:12:man:/var/cache/man:/usr/sbin/nologin
-lp:x:7:7:lp:/var/spool/lpd:/usr/sbin/nologin
-mail:x:8:8:mail:/var/mail:/usr/sbin/nologin
-news:x:9:9:news:/var/spool/news:/usr/sbin/nologin
-uucp:x:10:10:uucp:/var/spool/uucp:/usr/sbin/nologin
-proxy:x:13:13:proxy:/bin:/usr/sbin/nologin
-www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin
-backup:x:34:34:backup:/var/backups:/usr/sbin/nologin
-list:x:38:38:Mailing List Manager:/var/list:/usr/sbin/nologin
-irc:x:39:39:ircd:/run/ircd:/usr/sbin/nologin
-_apt:x:42:65534::/nonexistent:/usr/sbin/nologin
-nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin
-systemd-network:x:998:998:systemd Network Management:/:/usr/sbin/nologin
-systemd-timesync:x:996:996:systemd Time Synchronization:/:/usr/sbin/nologin
-messagebus:x:101:101::/nonexistent:/usr/sbin/nologin
-systemd-resolve:x:992:992:systemd Resolver:/:/usr/sbin/nologin
-polkitd:x:991:991:User for polkitd:/:/usr/sbin/nologin
-syslog:x:102:102::/nonexistent:/usr/sbin/nologin
-sshd:x:105:65534::/run/sshd:/usr/sbin/nologin
-";
 
 /// Everything that lies on the disk of `host` at `now`.
 pub(super) fn build_ubuntu_base(host: &ShellHost, now: Moment) -> BTreeMap<String, BaseEntry> {
@@ -59,13 +32,8 @@ pub(super) fn build_ubuntu_base(host: &ShellHost, now: Moment) -> BTreeMap<Strin
 VERSION=\"24.04.{point} LTS (Noble Numbat)\"\nVERSION_CODENAME=noble\nID=ubuntu\nID_LIKE=debian\n"
         ),
     );
-    let mut passwd = SYSTEM_ACCOUNTS.to_owned();
-    for (at, name) in host.accounts.iter().enumerate() {
-        let id = at + 1_000;
-        let full_name = if name == "ubuntu" { "Ubuntu" } else { ",,," };
-        let _ = writeln!(passwd, "{name}:x:{id}:{id}:{full_name}:/home/{name}:/bin/bash");
-    }
-    file("/etc/passwd".to_owned(), passwd);
+    file("/etc/passwd".to_owned(), passwd(host));
+    file(PASSWORDS.to_owned(), shadow(host));
     file("/var/log/auth.log".to_owned(), auth_log(host));
 
     let folder = &host.app.folder;

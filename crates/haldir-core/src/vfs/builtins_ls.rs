@@ -1,9 +1,11 @@
+use super::access::{PASSWORDS, READ};
 use super::budget::ScanBudget;
 use super::metadata::Metadata;
 use super::overlay::EffectiveKind;
 use super::parser::push_bounded;
 use super::path::{parent_path, path_below};
 use super::tree::list_children;
+use super::types::PERMISSION_DENIED;
 use super::{MAX_SHELL_OUTPUT_BYTES, ShellOutput, VirtualFs};
 
 /// Short options of GNU ls. Those without a field in [`Options`] change nothing here.
@@ -111,7 +113,12 @@ impl VirtualFs {
         let mut files = Vec::new();
         let mut dirs = Vec::new();
         for raw in operands {
-            match self.resolve(cwd, raw) {
+            let found = match self.resolve(cwd, raw) {
+                // An error loses only its path on the way out, a list would be held back as a whole.
+                Ok(_) if raw.ends_with(PASSWORDS) => Err(PERMISSION_DENIED),
+                found => found,
+            };
+            match found {
                 Ok((path, _)) if !budget.visit(&path) => break,
                 Ok((path, kind)) => {
                     let entry = Entry { name: raw.to_owned(), path, kind };
@@ -136,6 +143,12 @@ impl VirtualFs {
         while let Some(dir) = dirs.pop() {
             if budget.is_spent() || out.stdout.len() >= MAX_SHELL_OUTPUT_BYTES {
                 break;
+            }
+            if !self.may(&dir.path, dir.kind, READ) {
+                let message = format!("ls: cannot open directory '{}': {PERMISSION_DENIED}\n", dir.name);
+                let _ = push_bounded(&mut out.stderr, &message, MAX_SHELL_OUTPUT_BYTES);
+                out.exit_code = 2;
+                continue;
             }
             if with_headers {
                 let gap = if out.stdout.is_empty() { "" } else { "\n" };
@@ -204,6 +217,7 @@ impl VirtualFs {
             .collect();
         let size_width = sizes.iter().map(String::len).max().unwrap_or(0);
         let owner_width = rows.iter().map(|(_, meta)| meta.owner.len()).max().unwrap_or(0);
+        let group_width = rows.iter().map(|(_, meta)| meta.group.len()).max().unwrap_or(0);
         for ((entry, meta), size) in rows.iter().zip(&sizes) {
             let name = &entry.name;
             if !options.long {
@@ -211,9 +225,9 @@ impl VirtualFs {
                 continue;
             }
             let (mode, links) = mode_and_links(entry.kind, meta);
-            let (owner, changed) = (meta.owner, self.changed(&entry.path).listed(self.now));
+            let (owner, group, changed) = (meta.owner, meta.group, self.changed(&entry.path).listed(self.now));
             lines.push(format!(
-                "{mode} {links} {owner:<owner_width$} {owner:<owner_width$} \
+                "{mode} {links} {owner:<owner_width$} {group:<group_width$} \
                  {size:>size_width$} {changed} {name}\n"
             ));
         }
@@ -229,13 +243,13 @@ impl VirtualFs {
         let inode = path.bytes().fold(131_072_usize, |sum, b| (sum * 31 + usize::from(b)) % 1_048_573);
         let blocks = meta.size.div_ceil(4096).saturating_mul(4);
         let (mode, links) = mode_and_links(kind, &meta);
-        let owner = meta.owner;
+        let (owner, group) = (meta.owner, meta.group);
         let size = match meta.device.and_then(|numbers| numbers.split_once(", ")) {
             Some((major, minor)) => format!("{major:>3}, {minor:>3}"),
             None => meta.size.to_string(),
         };
         let changed = self.changed(path).listed(self.now);
-        format!("{inode:>9} {blocks:>6} {mode} {links:>3} {owner:<8} {owner:<8} {size:>8} {changed} {shown}")
+        format!("{inode:>9} {blocks:>6} {mode} {links:>3} {owner:<8} {group:<8} {size:>8} {changed} {shown}")
     }
 }
 

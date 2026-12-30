@@ -158,7 +158,9 @@ pub(super) fn loadavg(host: &ShellHost, now: Moment) -> String {
 fn own_status(host: &ShellHost, now: Moment) -> String {
     let id = host.uid_of(&host.user).unwrap_or(0);
     let (pid, shell) = (host.pid_at(now) + 9, host.shell_pid());
-    let groups = if id == 0 { "0".to_owned() } else { format!("27 {id}") };
+    let mut groups: Vec<usize> = host.groups_of(&host.user).into_iter().map(|(id, _)| id).collect();
+    groups.sort_unstable();
+    let groups: String = groups.iter().map(|id| format!("{id} ")).collect();
     let umask = if id == 0 { "0022" } else { "0002" };
     format!(
         "Name:\tcat\nUmask:\t{umask}\nState:\tR (running)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{shell}\nTracerPid:\t0\n\

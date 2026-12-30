@@ -755,7 +755,7 @@ async fn test_real_ssh_username_persona_root_and_custom_user() {
     let (id_custom, _, _) = exec_command(&mut custom_sess, "id").await;
     assert_eq!(
         id_custom,
-        "uid=1000(ops-admin.1) gid=1000(ops-admin.1) groups=1000(ops-admin.1),27(sudo)\n"
+        "uid=1000(ops-admin.1) gid=1000(ops-admin.1) groups=1000(ops-admin.1),4(adm),27(sudo)\n"
     );
 
     let mut custom_pty = custom_sess

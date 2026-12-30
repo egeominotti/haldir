@@ -15,19 +15,26 @@ const DAY: u64 = 24 * HOUR;
 const NOW: u64 = 1_798_655_285;
 
 fn host(node: u8, user: &str, at: u64) -> Arc<ShellHost> {
+    host_with(node, user, &["ubuntu", "root"], at)
+}
+
+fn host_with(node: u8, user: &str, accounts: &[&str], at: u64) -> Arc<ShellHost> {
     let key = |what: &str| format!("{what}-of-this-visitor");
     Arc::new(ShellHost::new(Visit {
         company: Arc::new(Company::of(&[node; 32])),
         keys: ReaderKeys { aws_key_id: key("id"), aws_secret: key("aws"), bearer: key("token"), api_key: key("password") },
         note: "note-of-this-visitor".to_owned(),
         user: user.to_owned(),
-        accounts: vec!["ubuntu".to_owned(), "root".to_owned()],
+        accounts: accounts.iter().map(|name| (*name).to_owned()).collect(),
         address: IpAddr::from([203, 0, 113, 9]),
         port: 40_112,
         key: None,
         since_ms: at * 1_000,
     }))
 }
+
+/// What `find /` says to everybody but root.
+const CLOSED: &str = "find: '/root': Permission denied\n";
 
 struct Session {
     vfs: VirtualFs,
@@ -108,9 +115,9 @@ fn no_file_is_younger_than_the_moment_or_older_than_the_machine() {
             let at = NOW + days * 11 * HOUR;
             let mut sh = Session::on(&host(node, "ubuntu", at), at + 5);
             sh.run("touch /tmp/new");
-            assert_eq!(sh.run("find / -mmin -0"), "", "a file of the future");
+            assert_eq!(sh.run("find / -mmin -0"), CLOSED, "a file of the future");
             let oldest = sh.run("find / -mtime +1200");
-            assert!(oldest.is_empty(), "older than Ubuntu 24.04: {oldest}");
+            assert_eq!(oldest, CLOSED, "older than Ubuntu 24.04: {oldest}");
             let since_login = sh.run("find /tmp /home /var/log/auth.log /etc -mmin -1");
             assert_eq!(since_login, "/tmp\n/tmp/new\n/var/log/auth.log\n");
             assert_eq!(sh.run("find /tmp/new -newer /etc/passwd"), "/tmp/new\n");
@@ -143,7 +150,7 @@ fn the_shell_is_that_of_the_user() {
     let host = host(3, "ubuntu", NOW);
     let mut sh = Session::on(&host, NOW);
     assert_eq!(sh.run("whoami"), "ubuntu\n");
-    assert_eq!(sh.run("id"), "uid=1000(ubuntu) gid=1000(ubuntu) groups=1000(ubuntu),27(sudo)\n");
+    assert_eq!(sh.run("id"), "uid=1000(ubuntu) gid=1000(ubuntu) groups=1000(ubuntu),4(adm),27(sudo)\n");
     assert_eq!(sh.run("cd"), "");
     assert_eq!(sh.run("pwd"), "/home/ubuntu\n");
     assert!(sh.run("env").contains("\nHOME=/home/ubuntu\n"));
@@ -159,6 +166,86 @@ fn the_shell_is_that_of_the_user() {
     sh.run("touch /root/mine");
     assert!(sh.run("ls -l /root/mine").contains(" root root "));
     assert!(sh.run("ls -l /home").contains(" ubuntu ubuntu "), "the app belongs to the service user");
+}
+
+/// What `ls -l` says about a file holds for every program.
+#[test]
+fn nobody_but_root_looks_into_what_belongs_to_root() {
+    for node in 0..8 {
+        let mut sh = Session::on(&host(node, "ubuntu", NOW), NOW);
+        assert!(sh.run("ls -ld /root").starts_with("drwx------ "));
+        // The sanitizer holds the whole path back, so it is in no list. Its name alone passes.
+        assert!(sh.run("ls -l /etc").contains("\n-rw-r----- 1 root shadow "));
+        assert!(!sh.run("find /etc").contains("shadow") && !sh.run("echo /etc/*").contains("shadow"));
+        for (line, answer) in [
+            ("ls /root", "ls: cannot open directory '/root': Permission denied\n"),
+            ("ls -l /root/x", "ls: cannot access '/root/x': Permission denied\n"),
+            ("cd /root", "cd: /root: Permission denied\n"),
+            ("cat /root", "cat: /root: Permission denied\n"),
+            ("cat /root/.bashrc", "cat: /root/.bashrc: Permission denied\n"),
+            ("cat /root/*", "cat: /root/*: Permission denied\n"),
+            ("cat /etc/shadow", "cat: /etc/shadow: Permission denied\n"),
+            ("ls -l /etc/shadow", "ls: cannot access '/etc/shadow': Permission denied\n"),
+            ("cat /etc/shado*", "cat: /etc/shadow: Permission denied\n"),
+            ("head -1 /etc/shadow", "head: cannot open '/etc/shadow' for reading: Permission denied\n"),
+            ("wc -l /etc/shadow", "wc: /etc/shadow: Permission denied\n"),
+            ("grep root /etc/shadow", "grep: /etc/shadow: Permission denied\n"),
+            ("grep -r '^root:.y' /etc /root", "grep: /root: Permission denied\n"),
+            ("find /root", "/root\nfind: '/root': Permission denied\n"),
+            ("find / -maxdepth 1 -name root", "/root\n"),
+            ("find / -name root", "/root\nfind: '/root': Permission denied\n"),
+            ("cp /etc/shadow /tmp/x", "cp: cannot open '/etc/shadow' for reading: Permission denied\n"),
+            ("cp -r /root /tmp/x", "cp: cannot access '/root': Permission denied\n"),
+            ("mv /etc/shadow /tmp/x", "mv: cannot move '/etc/shadow' to '/tmp/x': Permission denied\n"),
+            ("rm -rf /root", "rm: cannot remove '/root': Permission denied\n"),
+            ("rm /etc/shadow", "rm: cannot remove '/etc/shadow': Permission denied\n"),
+            ("touch /root/x", "touch: cannot touch '/root/x': Permission denied\n"),
+            ("mkdir -p /root/x", "mkdir: cannot create directory '/root/x': Permission denied\n"),
+            ("echo x >> /etc/shadow", "bash: /etc/shadow: Permission denied\n"),
+            ("ls /tmp", ""),
+            ("pwd", "/home/ubuntu\n"),
+        ] {
+            assert_eq!(sh.run(line), answer, "{line}");
+        }
+        assert!(!sh.run("ls -R /").contains("/root:"));
+
+        let mut root = Session::on(&host(node, "root", NOW), NOW);
+        assert!(root.run("ls -la /root").contains(" .bash_history\n"));
+        let shadow = root.run("cat /etc/shadow");
+        let names = |text: &str| text.lines().map(|line| line.split(':').next().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(names(&shadow), names(&root.run("cat /etc/passwd")));
+        assert!(shadow.lines().all(|line| line.split(':').count() == 9), "{shadow}");
+        // `yescrypt`, as Ubuntu stores a password: 22 and 43 characters.
+        let of_root: Vec<&str> = shadow.lines().next().unwrap().split(['$', ':']).collect();
+        assert_eq!((of_root[2], of_root[3], of_root[4].len(), of_root[5].len()), ("y", "j9T", 22, 43), "{shadow}");
+        let other = Session::on(&host(node + 1, "root", NOW), NOW).run("cat /etc/shadow");
+        assert_ne!(other.lines().next(), shadow.lines().next());
+    }
+}
+
+/// The log belongs to who writes it, and to those who may read logs.
+#[test]
+fn the_login_log_has_the_permissions_of_ubuntu() {
+    let mut sh = Session::on(&host(1, "ubuntu", NOW), NOW);
+    assert!(sh.run("ls -l /var/log/auth.log").starts_with("-rw-r----- 1 syslog adm "));
+    assert!(sh.run("find /var/log/auth.log -ls").contains(" -rw-r-----   1 syslog   adm "));
+    assert!(sh.run("tail -1 /var/log/auth.log").contains("ubuntu"));
+    assert!(sh.run("cat /proc/self/status").contains("\nGroups:\t4 27 1000 \n"));
+}
+
+/// Somebody can let a visitor in as `backup`, which every Ubuntu has already.
+#[test]
+fn an_account_of_the_system_is_there_once() {
+    let mut sh = Session::on(&host_with(1, "backup", &["backup", "ubuntu"], NOW), NOW);
+    let passwd = sh.run("cat /etc/passwd");
+    let mut names: Vec<&str> = passwd.lines().filter_map(|line| line.split(':').next()).collect();
+    names.sort_unstable();
+    assert!(names.windows(2).all(|pair| pair[0] != pair[1]), "{passwd}");
+    assert!(passwd.contains("\nbackup:x:34:34:backup:/home/backup:/bin/bash\n") && passwd.contains("\nubuntu:x:1000:1000:"), "{passwd}");
+    assert_eq!(sh.run("id"), "uid=34(backup) gid=34(backup) groups=34(backup),4(adm),27(sudo)\n");
+    assert_eq!(sh.run("id ubuntu"), "uid=1000(ubuntu) gid=1000(ubuntu) groups=1000(ubuntu),4(adm),27(sudo)\n");
+    assert_eq!(sh.run("id www-data"), "uid=33(www-data) gid=33(www-data) groups=33(www-data)\n");
+    assert_eq!(sh.run("find /home -maxdepth 1 -user backup"), "/home/backup\n");
 }
 
 /// `sudo` lets the service user ask for one unit, which `ps` and `ss` show too.
@@ -268,7 +355,7 @@ fn nothing_on_the_disk_is_held_back_by_the_sanitizer() {
     for node in 0..60 {
         for user in ["ubuntu", "root"] {
             let mut sh = Session::on(&host(node, user, NOW), NOW);
-            for path in sh.run("find / -type f").lines() {
+            for path in sh.run("find / -type f").lines().chain(["/etc/shadow"]) {
                 if let Some(content) = sh.vfs.read_file(path) {
                     PassiveOnlySanitizer::sanitize(content, "").unwrap_or_else(|why| panic!("{node} {path}: {why}\n{content}"));
                 }

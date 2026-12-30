@@ -131,7 +131,7 @@ impl WordBuilder {
         if word.quoted_at.is_none_or(|at| at > user_len) {
             let directory = match word.text.get(..user_len) {
                 Some("~") => Some(home.to_owned()),
-                Some(user) => user.strip_prefix('~').filter(|user| host.uid_of(user).is_some()).map(ShellHost::home_of),
+                Some(user) => user.strip_prefix('~').and_then(|user| host.known_home(user)),
                 _ => None,
             };
             if let Some(directory) = directory {

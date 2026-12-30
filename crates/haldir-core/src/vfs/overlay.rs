@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::path::{is_descendant, normalize_vfs_path, parent_path, path_depth};
-use super::types::{NO_SUCH_FILE, NOT_A_DIRECTORY};
+use super::types::{NO_SUCH_FILE, NOT_A_DIRECTORY, PERMISSION_DENIED};
 use super::{
     MAX_VFS_INODES, MAX_VFS_PATH_DEPTH, VfsQuotaError, VirtualFs, validate_overlay_write,
 };
@@ -40,10 +40,12 @@ impl VirtualFs {
         self.overlay = OverlayState::new();
     }
 
-    /// The path and kind of an operand that has to exist, or the errno text if it does not.
+    /// The path and kind of an operand that has to exist, or the errno text if it does not or a folder
+    /// above it is closed.
     pub(super) fn resolve(&self, cwd: &str, raw: &str) -> Result<(String, EffectiveKind), &'static str> {
         let path = normalize_vfs_path(cwd, raw).map_err(|err| err.errno_text())?;
         match effective_kind(&self.base, &self.overlay, &path) {
+            _ if !self.reaches(&path) => Err(PERMISSION_DENIED),
             Some(kind) => Ok((path, kind)),
             None => Err(missing_errno(&self.base, &self.overlay, &path)),
         }

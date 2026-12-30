@@ -1,16 +1,21 @@
+use super::access::READ;
 use super::overlay::{
     EffectiveKind, effective_kind, ensure_parent_dirs, missing_errno, remove_recursive,
 };
 use super::parser::{OperandErrors, err_output};
 use super::path::{join_child, normalize_vfs_path, parent_path, path_depth};
+use super::types::PERMISSION_DENIED;
 use super::{ShellOutput, VfsQuotaError, VirtualFs};
 
 impl VirtualFs {
     /// Resolves an operand that a command is about to create or replace. Fails with the errno text
-    /// if the directory it belongs to does not exist.
+    /// if the directory it belongs to does not exist, or if the visitor cannot even read what is there.
     pub(super) fn resolve_new(&self, cwd: &str, raw: &str) -> Result<String, &'static str> {
         let path = normalize_vfs_path(cwd, raw).map_err(|err| err.errno_text())?;
+        let is_closed = |kind| !self.may(&path, kind, READ);
         match effective_kind(&self.base, &self.overlay, parent_path(&path)) {
+            _ if !self.reaches(&path) => Err(PERMISSION_DENIED),
+            _ if effective_kind(&self.base, &self.overlay, &path).is_some_and(is_closed) => Err(PERMISSION_DENIED),
             Some(EffectiveKind::Dir) => Ok(path),
             _ => Err(missing_errno(&self.base, &self.overlay, &path)),
         }
@@ -55,6 +60,9 @@ impl VirtualFs {
         let failed = |errno: &'static str| (raw.to_owned(), errno);
         let path = if parents {
             let path = normalize_vfs_path(cwd, raw).map_err(|err| failed(err.errno_text()))?;
+            if !self.reaches(&path) {
+                return Err(failed(PERMISSION_DENIED));
+            }
             ensure_parent_dirs(&self.base, &mut self.overlay, &path).map_err(|err| match &err {
                 // Name the parent that is a file, relative if the operand was.
                 VfsQuotaError::InvalidOperation { path } => {
@@ -142,6 +150,8 @@ impl VirtualFs {
                 }
             };
             let removed = match effective_kind(&self.base, &self.overlay, &path) {
+                _ if !self.reaches(&path) => Err(PERMISSION_DENIED),
+                Some(kind) if !self.may(&path, kind, READ) => Err(PERMISSION_DENIED),
                 None if force => Ok(()),
                 None => Err(missing_errno(&self.base, &self.overlay, &path)),
                 Some(EffectiveKind::Dir) if !recursive => Err("Is a directory"),

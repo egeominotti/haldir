@@ -37,7 +37,7 @@ pub struct ShellHost {
     pub(super) keys: ReaderKeys,
     pub(super) note: String,
     pub(super) user: String,
-    /// All but `root`, with the user ids from 1000 on.
+    /// All that one can log in with but `root`.
     pub(super) accounts: Vec<String>,
     pub(super) address: IpAddr,
     pub(super) port: u16,
@@ -215,13 +215,6 @@ impl ShellHost {
     /// Where the app lies, with its `.env` and `README.md`.
     pub fn app_folder(&self) -> &str {
         &self.app.folder
-    }
-
-    pub(super) fn uid_of(&self, user: &str) -> Option<usize> {
-        if user == "root" {
-            return Some(0);
-        }
-        self.accounts.iter().position(|name| name == user).map(|at| at + 1_000)
     }
 
     /// The other machines, with the login name that is known for each.
