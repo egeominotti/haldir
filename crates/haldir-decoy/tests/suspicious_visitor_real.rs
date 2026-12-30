@@ -31,7 +31,7 @@ const REAL: &[(&str, &[&str])] = &[
     ("the lists of _cat", &[
         "epoch timestamp cluster status node.total node.data shards pri relo init unassign pending_tasks max_task_wait_time active_shards_percent", "unassign.pri",
         "ip heap.percent ram.percent cpu load_1m load_5m load_15m node.role master name", "index shard prirep state docs store ip node",
-        "0kb 0 0kb", "0mb 0 0mb", "2026-12-30T10:28:05.123Z 1", "0 2026-12-30T10:28:05Z",
+        "2026-12-30T10:28:05.123Z 1", "0 2026-12-30T10:28:05Z",
     ]),
     ("the mapping that it makes for every text", &["ignore_above"]),
     ("the system of a server and names of rules of Redis", &["os:Linux 6.1.0-18-amd64 x86_64", "maxmemory_policy:allkeys-lru", "db0:keys=5,expires=1,avg_ttl=0", "used_memory_human:1.00M", "maxmemory_human:1.00G"]),

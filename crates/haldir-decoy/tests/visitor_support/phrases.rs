@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Numbers become `0`, long words with numbers in them `*`.
+/// Numbers become `0`, with the unit of a size too: whether it is `kb` or `mb` changes with the hour. Long words with
+/// numbers in them become `*`.
 fn masked(word: &str) -> String {
     let digits = word.bytes().filter(u8::is_ascii_digit).count();
     if word.len() >= 16 && digits > 0 {
@@ -16,7 +17,7 @@ fn masked(word: &str) -> String {
             c => out.push(c.to_ascii_lowercase()),
         }
     }
-    out
+    if ["0b", "0kb", "0mb", "0gb"].contains(&out.as_str()) { "0".to_owned() } else { out }
 }
 
 /// Whole phrases of two words and more, and every three words in a row, so that a fixed text around
@@ -72,4 +73,6 @@ fn a_fixed_text_is_found_whatever_name_stands_in_it() {
     assert_eq!(shared(&nodes, &[("a reason", &["Billing service account."])], &[]), Vec::<String>::new());
     assert_eq!(shared(&nodes, &[], &["x\nthe billing service account 1\ny"]), Vec::<String>::new());
     assert_eq!(shared(&["one two".to_owned(), "three four".to_owned()], &[], &[]), Vec::<String>::new());
+    let shards = ["STARTED 812 40kb", "STARTED 9120 3mb", "STARTED 77 5mb"].map(str::to_owned);
+    assert_eq!(shared(&shards, &[], &[]), Vec::<String>::new(), "a size is a number");
 }
