@@ -2,17 +2,17 @@ use std::net::IpAddr;
 
 use haldir_core::canonical_ip;
 use haldir_storage::SqliteStore;
-use ipnet::IpNet;
 
+use super::attackers::Who;
 use super::client::now_unix_ms;
-use super::filters::InspectTarget;
+use super::health::count;
 use super::state::TuiState;
-use super::toast::ToastKind;
+use super::story::Subject;
 
 pub use super::live_bans::poll_live_bans;
 pub use super::unban::{UnbanTarget, execute_live_unban};
 
-/// Extracts an IPv4 or IPv6 address from TUI actor/target strings such as
+/// Extracts an IPv4 or IPv6 address from actor/target strings such as
 /// `"203.0.113.42"`, `"sess:203.0.113.42:85142c"`, `"203.0.113.42 (session:85142c)"`,
 /// or `"sess:2001:db8::1:abcd12"`.
 pub fn extract_ip_from_target(raw: &str) -> Option<IpAddr> {
@@ -37,58 +37,44 @@ pub fn extract_ip_from_target(raw: &str) -> Option<IpAddr> {
     None
 }
 
-/// Requeues all dead-letter enforcement outbox rows in SQLite WAL for immediate retry.
+/// Gives the messages for the firewall and the services that were given up another try.
 pub(crate) async fn execute_requeue_dead_letters(store: Option<&SqliteStore>) -> Result<String, String> {
     let Some(handle) = store else {
-        return Err("No SQLite DB connected for requeue".to_owned());
+        return Err("No database is open, so nothing can be sent again".to_owned());
     };
-    let count = handle
+    let sent = handle
         .requeue_dead_letter_outbox_async(now_unix_ms())
         .await
-        .map_err(|e| format!("Requeue failed: {e}"))?;
-    Ok(format!("Requeued {count} dead-letter row(s)"))
+        .map_err(|e| format!("Not sent again: {e}"))?;
+    Ok(format!("Haldir sends {} again", count(sent as u64, "message", "messages")))
 }
 
 impl TuiState {
-    pub fn selected_actor_ip(&self) -> Option<IpAddr> {
-        match self.action_target()? {
-            InspectTarget::Event(ev) => extract_ip_from_target(&ev.actor),
-            InspectTarget::Ban(ban) => extract_ip_from_target(&ban.target),
-        }
-    }
-
-    /// Address or network the current record would unban, if it has one.
-    pub fn selected_unban_target(&self) -> Option<UnbanTarget> {
-        if let Some(ip) = self.selected_actor_ip() {
-            return Some(UnbanTarget::Ip(ip));
-        }
-        match self.action_target()? {
-            InspectTarget::Ban(ban) => {
-                ban.target.trim().parse::<IpNet>().ok().map(|net| UnbanTarget::Cidr(net.trunc()))
+    /// The one ban that `u` lifts: the address's own, otherwise the one of its network. Of several
+    /// addresses, the first that is banned.
+    pub fn liftable(&self, subject: &Subject) -> Result<UnbanTarget, String> {
+        let now = self.clock_ms();
+        match subject {
+            Subject::Network(net) => Ok(UnbanTarget::Cidr(*net)),
+            Subject::Other(_) | Subject::Attacker(Who::Pod(_), _) => {
+                Err("Only the bans of addresses and networks can be lifted here".to_owned())
             }
-            InspectTarget::Event(_) => None,
-        }
-    }
-
-    pub fn request_unban_selected(&mut self) {
-        if self.is_demo {
-            self.set_toast(ToastKind::Refused, "Unban unavailable in --demo mode");
-        } else if let Some(target) = self.selected_unban_target() {
-            self.confirm_unban = Some(target);
-        } else if self.action_target().is_some() {
-            self.set_toast(ToastKind::Refused, "Only address and network bans can be lifted here");
-        } else {
-            self.set_toast(ToastKind::Refused, "Select an event or a ban first");
-        }
-    }
-
-    pub fn request_requeue_dead_letters(&mut self) {
-        if self.is_demo {
-            self.set_toast(ToastKind::Refused, "Requeue unavailable in --demo mode");
-        } else if self.store.as_ref().is_some_and(|s| s.counts.outbox_dead_letter > 0) {
-            self.confirm_requeue = true;
-        } else {
-            self.set_toast(ToastKind::Refused, "No dead-letter outbox rows to requeue");
+            Subject::Attacker(who, others) => {
+                let addresses = || {
+                    std::iter::once(who).chain(others).filter_map(|who| match who {
+                        Who::Address(ip) => Some((who, *ip)),
+                        Who::Pod(_) => None,
+                    })
+                };
+                let own = addresses().find(|(who, _)| self.ban_index.own(who, now).is_some());
+                if let Some((_, ip)) = own {
+                    return Ok(UnbanTarget::Ip(ip));
+                }
+                addresses()
+                    .find_map(|(_, ip)| self.ban_index.around(ip, now))
+                    .map(|(net, _)| UnbanTarget::Cidr(net))
+                    .ok_or_else(|| format!("{who} is not banned"))
+            }
         }
     }
 }

@@ -107,7 +107,9 @@ async fn an_unreadable_audit_event_does_not_break_top_and_report() {
 
     let store = SqliteStore::open(&db).expect("open");
     let view = view(&store).await;
-    assert_eq!(view.event_rows.iter().map(|row| row.reason.as_str()).collect::<Vec<_>>(), ["canary:route:one"]);
+    assert!(matches!(&view.summary.recent_events[..], [one] if one.ends_with("canary:route:one")), "{:?}", view.summary);
+    let window = haldir_cli::top::window::EventWindow::default().read(&store, now_ms()).await.expect("window");
+    assert_eq!((window.attackers.len(), window.unreadable), (1, 1));
     let opts = ReportOptions {
         config_path: None, sqlite_path: None, actor_filter: None, format: ReportFormatArg::Markdown,
         since_hours: 0, limit: 100, output: None,

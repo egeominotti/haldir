@@ -1,204 +1,241 @@
-use std::collections::VecDeque;
+use std::sync::Arc;
 
-use haldir_core::CoordinatedCampaign;
+use haldir_storage::StoreCounts;
 
-pub use super::active_tab::ActiveTab;
-use super::filters::EventFilter;
-pub use super::model::{
-    BanRow, DashboardState, EventRow, MazeProgress, MetricsSnapshot, StoreSnapshot, StoreView,
-};
+use super::attackers::{Attacker, Who};
+use super::bans::{BanIndex, Banned};
+pub use super::model::{BanRow, DashboardState, MazeProgress, MetricsSnapshot, StoreSnapshot, StoreView};
+use super::cursor::Cursor;
+use super::health::{Database, Vitals};
 use super::mouse::UiHitboxes;
-use super::selection::{InspectedRecord, ListView};
+use super::story::{Story, Subject};
 use super::toast::Toast;
+use super::trend::Trend;
 use super::unban::UnbanTarget;
+use super::visits::SinceVisit;
 
-pub const SPARKLINE_CAPACITY: usize = 60;
-pub const HOP_LOG_CAPACITY: usize = 96;
-pub const MAX_AUDIT_EVENTS: usize = 60;
+/// What fills the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Home,
+    Bans,
+    Story,
+    Totals,
+    Help,
+}
 
-/// Complete mutable UI state rendered by the interactive `ratatui` dashboard.
+/// Something that happens only after `y`. Every other key, `Enter` included, means no.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Question {
+    Lift(UnbanTarget),
+    Resend(u64),
+}
+
+/// The story on screen. It stays with the attacker it was opened for, whatever the lists do.
+#[derive(Debug, Clone)]
+pub struct OpenStory {
+    pub subject: Subject,
+    /// `None` until it is read.
+    pub told: Option<Result<Story, String>>,
+}
+
+/// Complete state of the interactive screens.
 #[derive(Debug, Clone)]
 pub struct TuiState {
-    pub tab: ActiveTab,
+    /// Where `Esc` leads back to, the current view last. The first is always [`View::Home`].
+    pub(crate) views: Vec<View>,
+    pub question: Option<Question>,
+    pub story: Option<OpenStory>,
     pub online: bool,
-    /// No poll has finished yet, so neither "live" nor "offline" is known.
+    /// No poll has finished yet, so nobody knows whether the daemon runs.
     pub connecting: bool,
+    pub last_answer_ms: Option<u64>,
     pub is_demo: bool,
     pub demo_done: bool,
+    pub demo_line: Option<String>,
     pub paused: bool,
-    pub show_help: bool,
-    pub show_detail: bool,
-    pub inspected: Option<InspectedRecord>,
-    pub confirm_unban: Option<UnbanTarget>,
-    pub confirm_requeue: bool,
-    pub bans_live_ram: bool,
     pub mode_label: String,
     pub source_label: String,
     pub check_addr: Option<String>,
     pub sqlite_label: Option<String>,
     pub config_source: Option<String>,
-    pub interval_ms: u64,
-    pub started_at_ms: u64,
+    /// `None` if there is no configuration to read it from.
+    pub watching_only: Option<bool>,
     pub last_updated_ms: u64,
     /// Interface clock; keeps running while polling is paused.
     pub now_ms: u64,
     pub error_note: Option<String>,
-    /// Problems found at startup, for example an unusable configuration file or database.
+    /// Problems found at startup, for example an unusable configuration file.
     pub startup_notes: Vec<String>,
-    /// Why the ban list or the database rows on screen are not the live ones.
+    /// Why the bans on screen are not the ones the daemon enforces.
     pub bans_note: Option<String>,
-    pub store_note: Option<String>,
+    pub database: Database,
     pub metrics: MetricsSnapshot,
-    pub store: Option<StoreSnapshot>,
+    pub counts: Option<StoreCounts>,
+    /// Why the last message that was given up could not be delivered.
+    pub last_failure: Option<String>,
+    /// `None` until the events were read once.
+    pub attackers: Option<Arc<Vec<Attacker>>>,
+    pub window_starts_ms: Option<u64>,
+    pub unreadable: usize,
+    pub since: SinceVisit,
     pub bans: Vec<BanRow>,
-    pub events: Vec<EventRow>,
-    pub campaigns: Vec<CoordinatedCampaign>,
-    pub maze: Option<MazeProgress>,
-    pub demo_tarpit_hits: u64,
-    pub demo_html_trap_hits: u64,
-    pub demo_hop_log: VecDeque<String>,
-    pub sparkline: VecDeque<u64>,
-    pub sparkline_title: String,
-    pub prev_activity: Option<u64>,
-    pub prev_sample_ms: Option<u64>,
-    pub current_rps: f64,
-    pub peak_rps: f64,
-    pub filter: EventFilter,
+    pub ban_index: BanIndex,
+    pub bans_live: bool,
+    pub trend: Trend,
     pub search_query: String,
     pub search_editing: bool,
     pub toast: Option<Toast>,
-    pub event_scroll: usize,
-    pub ban_selected: usize,
-    pub hop_scroll: usize,
-    pub event_view: ListView,
-    pub ban_view: ListView,
-    pub hop_view: ListView,
-    /// First visible line of the Traps side panel, and how far it can go.
-    pub traps_scroll: usize,
-    pub traps_max_scroll: usize,
+    pub home_cursor: Cursor,
+    pub bans_cursor: Cursor,
+    /// First visible line of a view without rows, and how far it can go.
+    pub scroll: usize,
+    pub scroll_max: usize,
     pub hitboxes: UiHitboxes,
+    /// Off with `NO_COLOR`. Nothing is told by colour alone.
+    pub color: bool,
 }
 
 impl TuiState {
-    pub fn new_live(
-        source_label: String,
-        mode_label: String,
-        interval_ms: u64,
-        started_at_ms: u64,
-    ) -> Self {
+    pub fn new_live(source_label: String, mode_label: String, opened_ms: u64) -> Self {
         Self {
-            tab: ActiveTab::Overview,
+            views: vec![View::Home],
+            question: None,
+            story: None,
             online: false,
             connecting: false,
+            last_answer_ms: None,
             is_demo: false,
             demo_done: false,
+            demo_line: None,
             paused: false,
-            show_help: false,
-            show_detail: false,
-            inspected: None,
-            confirm_unban: None,
-            confirm_requeue: false,
-            bans_live_ram: false,
             mode_label,
             source_label,
             check_addr: None,
             sqlite_label: None,
             config_source: None,
-            interval_ms,
-            started_at_ms,
-            last_updated_ms: started_at_ms,
-            now_ms: started_at_ms,
+            watching_only: None,
+            last_updated_ms: opened_ms,
+            now_ms: opened_ms,
             error_note: None,
             startup_notes: Vec::new(),
             bans_note: None,
-            store_note: None,
+            database: Database::Open,
             metrics: MetricsSnapshot::default(),
-            store: None,
+            counts: None,
+            last_failure: None,
+            attackers: None,
+            window_starts_ms: None,
+            unreadable: 0,
+            since: SinceVisit { last_ms: None, opened_ms, ended: None },
             bans: Vec::new(),
-            events: Vec::new(),
-            campaigns: Vec::new(),
-            maze: None,
-            demo_tarpit_hits: 0,
-            demo_html_trap_hits: 0,
-            demo_hop_log: VecDeque::new(),
-            sparkline: VecDeque::with_capacity(SPARKLINE_CAPACITY),
-            sparkline_title: "REQUESTS PER POLL".to_owned(),
-            prev_activity: None,
-            prev_sample_ms: None,
-            current_rps: 0.0,
-            peak_rps: 0.0,
-            filter: EventFilter::All,
+            ban_index: BanIndex::default(),
+            bans_live: false,
+            trend: Trend::default(),
             search_query: String::new(),
             search_editing: false,
             toast: None,
-            event_scroll: 0,
-            ban_selected: 0,
-            hop_scroll: 0,
-            event_view: ListView::default(),
-            ban_view: ListView::default(),
-            hop_view: ListView::default(),
-            traps_scroll: 0,
-            traps_max_scroll: 0,
+            home_cursor: Cursor::default(),
+            bans_cursor: Cursor::default(),
+            scroll: 0,
+            scroll_max: 0,
             hitboxes: UiHitboxes::default(),
+            color: true,
         }
     }
 
-    pub fn new_demo(source_label: String, interval_ms: u64, started_at_ms: u64) -> Self {
-        let mut s =
-            Self::new_live(source_label, "demo/zero-LLM".to_owned(), interval_ms, started_at_ms);
-        s.tab = ActiveTab::Maze;
-        s.online = true;
-        s.is_demo = true;
-        s.sparkline_title = "UNEXPLORED FAKE LINKS (maze growth per hop)".to_owned();
-        s
+    pub fn new_demo(source_label: String, opened_ms: u64) -> Self {
+        let mut state = Self::new_live(source_label, "demo".to_owned(), opened_ms);
+        (state.online, state.is_demo, state.watching_only) = (true, true, Some(false));
+        state
     }
 
-    pub fn push_hop(&mut self, entry: String) {
-        if self.demo_hop_log.len() >= HOP_LOG_CAPACITY {
-            let _ = self.demo_hop_log.pop_front();
+    pub fn view(&self) -> View {
+        self.views.last().copied().unwrap_or(View::Home)
+    }
+
+    pub(crate) fn known_attackers(&self) -> &[Attacker] {
+        self.attackers.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    /// What the first lines are decided from.
+    pub fn vitals(&self) -> Vitals {
+        let counts = self.counts.unwrap_or_default();
+        Vitals {
+            connecting: self.connecting,
+            online: self.online,
+            why_offline: self.error_note.clone(),
+            last_answer_ms: self.last_answer_ms,
+            source: self.source_label.clone(),
+            watching_only: self.watching_only,
+            database: self.database.clone(),
+            undelivered: counts.outbox_dead_letter,
+            last_failure: self.last_failure.clone(),
+            restart_required: self.metrics.config_restart_required.is_some_and(|n| n > 0),
+            unsaved: self.metrics.persist_dropped,
+            unchecked: self.metrics.inline_fail_open,
+            requests: self.total_decisions(),
+            bans_note: self.bans_note.clone(),
+            unreadable: self.unreadable,
+            startup_notes: self.startup_notes.clone(),
         }
-        self.demo_hop_log.push_back(entry);
     }
 
-    pub fn apply_store_view(&mut self, view: Option<StoreView>) {
-        let marks = self.mark_selection();
-        match view {
-            Some(v) => {
-                self.campaigns = v.coordinated_campaigns;
-                self.events = v.event_rows;
-                if !self.bans_live_ram {
-                    self.bans = v.ban_rows;
-                }
-                self.store = Some(StoreSnapshot { active_enforcements: self.bans.len(), ..v.summary });
+    /// Replaces the first list. The cursor stays on its attacker.
+    pub fn apply_attackers(&mut self, attackers: Arc<Vec<Attacker>>) {
+        let chosen = self.home_cursor.is_chosen().then(|| self.selected_attacker().map(|a| a.who.clone())).flatten();
+        self.attackers = Some(attackers);
+        if let Some(who) = chosen {
+            let rows = self.shown_attackers();
+            // Gone from the window: the cursor stays where it is, on the neighbour.
+            let at = rows.iter().position(|a| a.is(&who));
+            self.home_cursor.follow(at);
+        }
+        self.clamp_cursors();
+    }
+
+    /// Replaces the bans. The cursor stays on its ban.
+    pub fn apply_bans(&mut self, bans: Vec<BanRow>, live: bool) {
+        let index = BanIndex::new(&bans);
+        self.apply_indexed_bans(bans, index, live);
+    }
+
+    pub(crate) fn apply_indexed_bans(&mut self, bans: Vec<BanRow>, index: BanIndex, live: bool) {
+        let chosen = self.bans_cursor.is_chosen().then(|| self.selected_ban().cloned()).flatten();
+        (self.bans, self.ban_index, self.bans_live) = (bans, index, live);
+        if let Some(old) = chosen {
+            let rows = self.shown_bans();
+            let same = |ban: &&BanRow| ban.action == old.action && ban.target == old.target;
+            let at = rows.iter().position(|ban| same(ban) && ban.id == old.id);
+            let at = at.or_else(|| rows.iter().position(same));
+            self.bans_cursor.follow(at);
+        }
+        self.clamp_cursors();
+    }
+
+    /// Whom the story on screen is about, if one is.
+    pub(crate) fn open_subject(&self) -> Option<Subject> {
+        let open = self.story.as_ref().filter(|_| self.views.contains(&View::Story))?;
+        Some(open.subject.clone())
+    }
+
+    /// Shows a story that was read, unless the operator has moved on to another one.
+    pub fn apply_story(&mut self, subject: &Subject, told: Result<Story, String>) {
+        if let Some(open) = self.story.as_mut().filter(|open| open.subject == *subject) {
+            open.told = Some(told);
+        }
+    }
+
+    pub(crate) fn subject_of_ban(&self, ban: &BanRow) -> Subject {
+        match ban.banned() {
+            Banned::Who(who) => {
+                let row = self.known_attackers().iter().find(|attacker| attacker.is(&who));
+                let all = row.map(|row| std::iter::once(&row.who).chain(&row.others)).into_iter().flatten();
+                let others: Vec<Who> = all.filter(|other| **other != who).cloned().collect();
+                Subject::Attacker(who, others)
             }
-            None => {
-                self.campaigns.clear();
-                self.events.clear();
-                if !self.bans_live_ram {
-                    self.bans.clear();
-                }
-                self.store = None;
-            }
+            Banned::Network(net) => Subject::Network(net),
+            Banned::Credential => Subject::Other(ban.target.clone()),
         }
-        self.restore_selection(marks);
-    }
-
-    /// Shows the bans the daemon enforces in memory instead of the saved ones.
-    pub fn apply_live_bans(&mut self, bans: Vec<BanRow>) {
-        let marks = self.mark_selection();
-        self.bans_live_ram = true;
-        self.bans = bans;
-        self.restore_selection(marks);
-    }
-
-    pub fn any_modal_open(&self) -> bool {
-        self.show_help || self.show_detail || self.confirm_unban.is_some() || self.confirm_requeue
-    }
-
-    pub fn close_all_modals(&mut self) {
-        self.show_help = false;
-        self.close_inspector();
-        self.confirm_unban = None;
-        self.confirm_requeue = false;
     }
 }

@@ -1,37 +1,44 @@
 pub mod actions;
-mod active_tab;
+mod apply;
+pub mod attackers;
+pub mod bans;
+mod bans_view;
 pub mod client;
-mod counters;
+mod cursor;
 pub mod demo;
 mod demo_rig;
 mod demo_tui;
 pub mod discovery;
-pub mod filters;
+mod export;
 mod footer;
-mod header;
+pub mod health;
+mod help;
+mod home;
 pub mod input;
-mod kpi_cards;
 pub(crate) mod live_bans;
+mod look;
 mod metrics_parse;
-pub mod modals;
-mod modals_confirm;
 pub mod model;
 pub mod mouse;
 pub mod plain;
 mod poller;
+#[cfg(test)]
+mod poller_tests;
 mod sanitize;
-mod selection;
 pub mod state;
-mod tab_bans;
-mod tab_maze;
-mod tabs_detail;
-mod tabs_primary;
-mod timefmt;
+pub mod story;
+mod story_view;
+pub mod teller;
+pub mod timefmt;
 mod toast;
-mod traps_panel;
+mod totals;
+mod trend;
 mod tui;
 pub mod ui;
 mod unban;
+pub mod visits;
+pub mod window;
+pub mod wording;
 
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
@@ -45,21 +52,20 @@ use crate::runtime_wiring::wait_for_shutdown_signal;
 pub use actions::{UnbanTarget, extract_ip_from_target};
 pub use demo::{DemoOptions, DemoReport, run_demo};
 pub use discovery::{DiscoveredConfig, discover_config, read_store_view};
-pub use filters::EventFilter;
+pub use export::export_snapshot_json;
 pub use input::KeyOutcome;
-pub use modals::export_snapshot_json;
 pub use mouse::{FooterAction, UiHitboxes};
 pub use plain::{RenderOptions, parse_prometheus_metrics, render_dashboard, should_use_color};
 pub use state::{
-    ActiveTab, BanRow, DashboardState, EventRow, MazeProgress, MetricsSnapshot, StoreSnapshot,
-    StoreView, TuiState,
+    BanRow, DashboardState, MazeProgress, MetricsSnapshot, OpenStory, Question, StoreSnapshot,
+    StoreView, TuiState, View,
 };
-pub use selection::InspectedRecord;
 pub use toast::{Toast, ToastKind};
 pub use ui::render_root;
 
 use client::poll_metrics;
 use demo_tui::run_demo_tui;
+use health::Database;
 use tui::run_live_tui;
 
 /// Configuration options for the `haldir top` subcommand.
@@ -106,14 +112,22 @@ pub async fn run_top(opts: TopOptions) -> Result<(), CliError> {
         }
         notes.push(format!("{problem}; using default addresses"));
     }
+    let mut database = Database::Unknown;
     let store = match cfg.sqlite_path.as_deref() {
         Some(path) => match SqliteStore::open_existing(path) {
-            Ok(store) => Some(store),
+            Ok(store) => {
+                database = Database::Open;
+                Some(store)
+            }
             Err(err) if opts.sqlite_path.is_some() => {
                 return Err(CliError::Config(format!("cannot open {}: {err}", path.display())));
             }
             Err(err) => {
-                notes.push(format!("Database {} not opened: {err}", path.display()));
+                if interactive {
+                    database = Database::NotOpened(format!("{}: {err}", path.display()));
+                } else {
+                    notes.push(format!("Database {} not opened: {err}", path.display()));
+                }
                 None
             }
         },
@@ -121,7 +135,7 @@ pub async fn run_top(opts: TopOptions) -> Result<(), CliError> {
     };
     let interval = Duration::from_millis(opts.interval_ms.max(100));
     if interactive {
-        run_live_tui(cfg, store, interval, notes).await
+        run_live_tui(cfg, store, interval, database, notes).await
     } else {
         run_plain(&cfg, store, interval, opts.once, &notes).await
     }

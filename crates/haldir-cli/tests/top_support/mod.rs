@@ -5,12 +5,15 @@ use std::net::IpAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use haldir_cli::top::story::Subject;
+use haldir_cli::top::teller::read_story;
+use haldir_cli::top::window::EventWindow;
 use haldir_cli::top::{BanRow, KeyOutcome, StoreView, TuiState, read_store_view, render_root};
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord, ContainmentState,
     EnforcementAction, EnforcementCommand,
 };
-use haldir_storage::SqliteStore;
+use haldir_storage::{SavedRequest, SqliteStore, TripToSave};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -27,11 +30,109 @@ pub fn live_state() -> TuiState {
     let mut state = TuiState::new_live(
         "http://127.0.0.1:9090/metrics".to_owned(),
         "forward_auth".to_owned(),
-        1000,
         now_ms(),
     );
     state.online = true;
+    state.last_answer_ms = Some(state.now_ms);
+    state.watching_only = Some(false);
     state
+}
+
+/// One saved event. [`Trip::save`] writes it exactly like the daemon's own surfaces do.
+pub struct Trip {
+    pub at: u64,
+    pub actor: ActorKey,
+    pub kind: CanaryKind,
+    pub canary: CanaryId,
+    pub reason: String,
+    pub path: Option<String>,
+    pub action: EnforcementAction,
+    pub decision: String,
+    pub shadow: bool,
+}
+
+/// An address that only looked at a trap.
+pub fn trip(at: u64, actor: &str, reason: &str) -> Trip {
+    Trip {
+        at,
+        actor: ActorKey::Ip(ip(actor)),
+        kind: CanaryKind::Route,
+        canary: CanaryId([7; 8]),
+        reason: reason.to_owned(),
+        path: None,
+        action: EnforcementAction::AuditOnly { reason: reason.to_owned() },
+        decision: "tarpit".to_owned(),
+        shadow: false,
+    }
+}
+
+impl Trip {
+    pub fn on(mut self, path: &str) -> Self {
+        self.path = Some(path.to_owned());
+        self
+    }
+
+    pub fn doing(mut self, action: EnforcementAction) -> Self {
+        self.action = action;
+        self
+    }
+
+    /// Bans the address for so many seconds.
+    pub fn banning(self, ttl_secs: u64) -> Self {
+        let ip = self.actor.ip().expect("an address");
+        self.doing(EnforcementAction::DropIp { ip, ttl_secs })
+    }
+
+    pub fn canary(mut self, id: u8, kind: CanaryKind) -> Self {
+        (self.canary, self.kind) = (CanaryId([id; 8]), kind);
+        self
+    }
+
+    pub fn audit(&self) -> AuditRecord {
+        AuditRecord {
+            timestamp_ms: self.at,
+            actor: self.actor.clone(),
+            actor_class: ActorClass::Unknown,
+            containment: ContainmentState::Tarpitted,
+            offense_count: 1,
+            canary_id: Some(self.canary),
+            canary_kind: Some(self.kind),
+            action: Some(self.action.clone()),
+            decision: self.decision.clone(),
+            shadow_mode: self.shadow,
+            reason: self.reason.clone(),
+        }
+    }
+
+    pub async fn save(self, store: &SqliteStore) {
+        let ttl_secs = match &self.action {
+            EnforcementAction::DropIp { ttl_secs, .. }
+            | EnforcementAction::DropCidr { ttl_secs, .. }
+            | EnforcementAction::TarpitIp { ttl_secs, .. }
+            | EnforcementAction::TarpitCidr { ttl_secs, .. } => Some(*ttl_secs),
+            _ => None,
+        };
+        let cmds = ttl_secs.map(|ttl| EnforcementCommand::new(self.action.clone(), None, self.at, self.at, ttl));
+        // The scanner of planted tokens names the place; every other surface names itself.
+        let source = if self.reason.ends_with("canary_tripped") { "path" } else { self.reason.as_str() };
+        let to_save = TripToSave {
+            trip: CanaryTripRecord {
+                timestamp_ms: self.at,
+                actor: self.actor.clone(),
+                canary_id: self.canary,
+                kind: self.kind,
+                token_hash: [9; 32],
+                source: source.to_owned(),
+                action: self.action.clone(),
+                shadow_mode: self.shadow,
+            },
+            cmds: cmds.into_iter().collect(),
+            audit: self.audit(),
+            offense: None,
+            request: self.path.clone().map(|path| SavedRequest { method: Some("GET".to_owned()), path }),
+        };
+        store.record_trip_async(&to_save).await.expect("record trip");
+    }
 }
 
 /// Persists one trip plus its audit row exactly like the daemon's own surfaces do.
@@ -71,21 +172,39 @@ pub fn record_trip(
     store.record_trip_and_enqueue_atomic(&trip, cmds, &audit).expect("record trip");
 }
 
-pub fn record_waf(store: &SqliteStore, ts: u64, actor: &str) {
-    record_trip(
-        store, ts, actor, CanaryKind::SemanticNonce,
-        "zero_rule_waf:syntactic_sqli", "zero_rule_waf:syntactic_sqli:union:query", &[],
-    );
-}
-
 pub fn drop_ip(actor: &str, ts: u64) -> EnforcementCommand {
     EnforcementCommand::new(
         EnforcementAction::DropIp { ip: ip(actor), ttl_secs: 3_600 }, None, ts, ts, 3_600,
     )
 }
 
+pub async fn record_waf(store: &SqliteStore, ts: u64, actor: &str) {
+    trip(ts, actor, "zero_rule_waf:syntactic_sqli:union:query").on("/search").save(store).await;
+}
+
 pub async fn view(store: &SqliteStore) -> StoreView {
     read_store_view(store).await.expect("store view")
+}
+
+/// Reads the database the way a poll does.
+pub async fn load(state: &mut TuiState, store: &SqliteStore) {
+    let read = EventWindow::default().read(store, now_ms()).await.expect("events");
+    state.apply_attackers(read.attackers);
+    let view = view(store).await;
+    state.counts = Some(view.summary.counts);
+    state.apply_bans(view.ban_rows, false);
+}
+
+/// Presses a key that opens a story, and reads the story as the interface does.
+pub async fn open_story(state: &mut TuiState, store: &SqliteStore, key: KeyCode) -> Subject {
+    let KeyOutcome::ReadStory(subject) = press(state, key) else { panic!("{key:?} opened no story") };
+    let told = read_story(Some(store), &subject).await;
+    state.apply_story(&subject, told);
+    subject
+}
+
+pub fn selected(state: &TuiState) -> String {
+    state.selected_attacker().map(|attacker| attacker.who.to_string()).unwrap_or_default()
 }
 
 pub fn ban(action: &str, target: &str) -> BanRow {
@@ -95,6 +214,7 @@ pub fn ban(action: &str, target: &str) -> BanRow {
         target: target.to_owned(),
         status: "active (29m50s)".to_owned(),
         created: "LIVE RAM".to_owned(),
+        expires_at_ms: now_ms() + 1_790_000,
     }
 }
 
@@ -111,6 +231,11 @@ pub fn text(buf: &Buffer) -> String {
         out.push('\n');
     }
     out
+}
+
+/// The text without the breaks at the end of the lines.
+pub fn flowing(frame: &str) -> String {
+    frame.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub fn row(buf: &Buffer, y: u16) -> String {

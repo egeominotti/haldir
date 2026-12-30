@@ -3,18 +3,24 @@ use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use tokio::sync::Mutex;
+
 use crate::error::CliError;
 use crate::runtime_wiring::wait_for_shutdown_signal;
 
-use super::client::{http_get, now_unix_ms, poll_metrics};
+use super::apply::apply_poll;
+use super::client::{http_get, now_unix_ms};
 use super::demo::{
-    DEFAULT_DEMO_STEPS, DEMO_AGENT_IP, DEMO_TIMEOUT, DemoOptions, DemoReport, DemoRig, build_maze,
+    DEFAULT_DEMO_STEPS, DEMO_AGENT_IP, DEMO_TIMEOUT, DemoOptions, DemoReport, DemoRig,
     extract_hidden_audit_trap, extract_href_paths, format_demo_summary,
 };
-use super::discovery::read_store_view;
+use super::discovery::DiscoveredConfig;
 use super::input::KeyOutcome;
+use super::poller::poll_once;
 use super::state::TuiState;
-use super::tui::{TerminalGuard, UI_TICK, drain_key_events, handle_export_snapshot};
+use super::teller::read_story;
+use super::tui::{TerminalGuard, UI_TICK, drain_key_events, handle_export_snapshot, use_colors};
+use super::window::EventWindow;
 use super::write_frame;
 
 const DEFAULT_DEMO_HOP_MS: u64 = 35;
@@ -22,8 +28,8 @@ const DEFAULT_DEMO_HOP_MS: u64 = 35;
 /// The one shutdown listener of the session, shared by its loops so no signal is missed.
 type Shutdown = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// Launches the interactive `ratatui` demo on `[4] Live Maze`, animates the real
-/// 90-hop crawl, and holds for inspection/replay until the user exits cleanly.
+/// Runs a real attacker against a real Haldir on the loopback interface and shows it on the normal
+/// screens. They stay open for a look around or a replay until the user quits.
 pub(crate) async fn run_demo_tui(opts: DemoOptions) -> Result<DemoReport, CliError> {
     let target_steps = if opts.steps == 0 { DEFAULT_DEMO_STEPS } else { opts.steps };
     let hop_ms = if opts.interval_ms == 1000 {
@@ -40,15 +46,11 @@ pub(crate) async fn run_demo_tui(opts: DemoOptions) -> Result<DemoReport, CliErr
             rig = DemoRig::start() => rig?,
         };
         let metrics_url = format!("http://{}/metrics", rig.admin_addr);
-        let mut state = TuiState::new_demo(metrics_url.clone(), hop_ms, now_unix_ms());
-        state.sqlite_label = Some("in-memory temp WAL".to_owned());
-
-        let (report, quit_now, replay_now) =
-            run_single_session(&mut guard, &rig, &mut state, &mut shutdown, target_steps, hop_ms)
-                .await?;
+        let mut session = Session::new(&rig, &metrics_url, target_steps);
+        let result = session.run(&mut guard, &mut shutdown, hop_ms).await;
         rig.shutdown().await;
-
-        if quit_now || !replay_now {
+        let (report, replay) = result?;
+        if !replay {
             break report;
         }
     };
@@ -65,153 +67,165 @@ pub(crate) async fn run_demo_tui(opts: DemoOptions) -> Result<DemoReport, CliErr
     Ok(report)
 }
 
-async fn run_single_session(
-    guard: &mut TerminalGuard,
-    rig: &DemoRig,
-    state: &mut TuiState,
-    shutdown: &mut Shutdown,
+/// One run of the attacker, from the hidden link to the end.
+struct Session<'a> {
+    rig: &'a DemoRig,
+    cfg: DiscoveredConfig,
+    window: Mutex<EventWindow>,
+    state: TuiState,
     target_steps: usize,
-    hop_ms: u64,
-) -> Result<(DemoReport, bool, bool), CliError> {
-    let hdr = [("X-Forwarded-For", DEMO_AGENT_IP)];
-    let metrics_url = state.source_label.clone();
-    let docs =
-        http_get(&format!("http://{}/docs", rig.http_addr), "text/html", &hdr, DEMO_TIMEOUT).await?;
-    if docs.status != 200 {
-        return Err(CliError::Sim(format!("demo GET /docs returned HTTP {}", docs.status)));
-    }
-    let (hidden_comment, entry_trap_path) = extract_hidden_audit_trap(&docs.body)
-        .ok_or_else(|| CliError::Sim("hidden HTML canary comment missing from /docs".to_owned()))?;
+    pages: usize,
+    frontier: VecDeque<String>,
+    seen: HashSet<String>,
+}
 
-    let mut frontier = VecDeque::from([entry_trap_path.clone()]);
-    let mut seen = HashSet::from([entry_trap_path.clone()]);
-    let (mut requests_in, mut last_node_path) = (0usize, entry_trap_path.clone());
-    let mut quit_now = false;
-    let delay = Duration::from_millis(hop_ms);
+enum Next {
+    GoOn,
+    Quit,
+    Replay,
+}
 
-    state.demo_html_trap_hits = 1;
-    state.maze = Some(build_maze(
-        0,
-        target_steps,
-        frontier.len(),
-        rig.upstream_hits.load(Ordering::Relaxed),
-        &hidden_comment,
-        &entry_trap_path,
-        &last_node_path,
-    ));
-    guard.draw(state)?;
-
-    while requests_in < target_steps {
-        let ticked = state.tick(now_unix_ms());
-        let (outcome, any_input) = drain_key_events(state);
-        match outcome {
-            KeyOutcome::Quit => {
-                quit_now = true;
-                break;
-            }
-            KeyOutcome::ExportSnapshot => handle_export_snapshot(state),
-            _ => {}
-        }
-        if state.paused {
-            if ticked || any_input {
-                guard.draw(state)?;
-            }
-            tokio::select! {
-                () = tokio::time::sleep(UI_TICK) => {}
-                () = shutdown.as_mut() => { quit_now = true; break; }
-            }
-            continue;
-        }
-        let Some(path) = frontier.pop_front() else { break };
-        let resp = http_get(&format!("http://{}{path}", rig.http_addr), "text/html", &hdr, DEMO_TIMEOUT).await?;
-        if resp.status != 200 {
-            return Err(CliError::Sim(format!("maze hop '{path}' returned HTTP {}", resp.status)));
-        }
-        requests_in = requests_in.saturating_add(1);
-        let mut added = 0usize;
-        for link in extract_href_paths(&resp.body) {
-            if seen.insert(link.clone()) {
-                frontier.push_back(link);
-                added = added.saturating_add(1);
-            }
-        }
-        last_node_path = path.clone();
-        state.demo_tarpit_hits = requests_in as u64;
-        state.last_updated_ms = now_unix_ms();
-        state.push_hop(format!("#{requests_in:02} {path}  (+{added} links, queue={})", frontier.len()));
-        state.push_sparkline(frontier.len() as u64);
-        state.maze = Some(build_maze(
-            requests_in,
+impl<'a> Session<'a> {
+    fn new(rig: &'a DemoRig, metrics_url: &str, target_steps: usize) -> Self {
+        let mut state = TuiState::new_demo(metrics_url.to_owned(), now_unix_ms());
+        state.color = use_colors();
+        state.sqlite_label = Some("temporary, deleted at the end".to_owned());
+        let cfg = DiscoveredConfig {
+            metrics_url: metrics_url.to_owned(),
+            sqlite_path: None,
+            check_listen_addr: None,
+            mode_label: "demo".to_owned(),
+            config_source: None,
+            ingest_secret_env: None,
+            problem: None,
+        };
+        Self {
+            rig,
+            cfg,
+            window: Mutex::default(),
+            state,
             target_steps,
-            frontier.len(),
-            rig.upstream_hits.load(Ordering::Relaxed),
-            &hidden_comment,
-            &entry_trap_path,
-            &last_node_path,
-        ));
-        if requests_in == 1 || requests_in % 5 == 0 || requests_in == target_steps {
-            refresh_demo_telemetry(state, rig, &metrics_url).await;
+            pages: 0,
+            frontier: VecDeque::new(),
+            seen: HashSet::new(),
         }
-        guard.draw(state)?;
+    }
 
-        if requests_in < target_steps {
-            tokio::select! {
-                () = tokio::time::sleep(delay) => {}
-                () = shutdown.as_mut() => { quit_now = true; break; }
+    /// Plays the attack and waits for the user. The flag says whether to play it again.
+    async fn run(
+        &mut self,
+        guard: &mut TerminalGuard,
+        shutdown: &mut Shutdown,
+        hop_ms: u64,
+    ) -> Result<(DemoReport, bool), CliError> {
+        let docs = self.get("/docs").await?;
+        let (hidden_comment, entry_trap_path) = extract_hidden_audit_trap(&docs)
+            .ok_or_else(|| CliError::Sim("hidden HTML canary comment missing from /docs".to_owned()))?;
+        self.seen.insert(entry_trap_path.clone());
+        self.frontier.push_back(entry_trap_path.clone());
+        let mut last_node_path = entry_trap_path.clone();
+        self.refresh().await;
+        guard.draw(&mut self.state)?;
+
+        let mut next = Next::GoOn;
+        while self.pages < self.target_steps && matches!(next, Next::GoOn) {
+            if self.state.paused {
+                next = self.wait(guard, shutdown, UI_TICK).await?;
+                continue;
             }
+            let Some(path) = self.frontier.pop_front() else { break };
+            let page = self.get(&path).await?;
+            self.pages += 1;
+            for link in extract_href_paths(&page) {
+                if self.seen.insert(link.clone()) {
+                    self.frontier.push_back(link);
+                }
+            }
+            last_node_path = path;
+            if self.pages == 1 || self.pages.is_multiple_of(5) {
+                self.refresh().await;
+            }
+            self.state.demo_line = Some(self.progress());
+            guard.draw(&mut self.state)?;
+            next = self.wait(guard, shutdown, Duration::from_millis(hop_ms)).await?;
         }
+
+        self.state.demo_done = true;
+        self.state.paused = false;
+        self.refresh().await;
+        guard.draw(&mut self.state)?;
+        while matches!(next, Next::GoOn) {
+            next = self.wait(guard, shutdown, UI_TICK).await?;
+        }
+        let report = DemoReport {
+            requests_in: self.pages,
+            remaining_fake_links: self.frontier.len(),
+            llm_calls: self.state.llm_calls(),
+            upstream_hits: self.rig.upstream_hits.load(Ordering::Relaxed),
+            hidden_comment,
+            entry_trap_path,
+            last_node_path,
+        };
+        Ok((report, matches!(next, Next::Replay)))
     }
 
-    refresh_demo_telemetry(state, rig, &metrics_url).await;
-    state.demo_done = true;
-    state.paused = false;
-    state.hop_scroll = state.demo_hop_log.len().saturating_sub(1);
-    let report = DemoReport {
-        requests_in,
-        remaining_fake_links: frontier.len(),
-        llm_calls: 0,
-        upstream_hits: rig.upstream_hits.load(Ordering::Relaxed),
-        hidden_comment,
-        entry_trap_path,
-        last_node_path,
-    };
-    if quit_now {
-        return Ok((report, true, false));
+    async fn get(&self, path: &str) -> Result<String, CliError> {
+        let hdr = [("X-Forwarded-For", DEMO_AGENT_IP)];
+        let url = format!("http://{}{path}", self.rig.http_addr);
+        let resp = http_get(&url, "text/html", &hdr, DEMO_TIMEOUT).await?;
+        if resp.status != 200 {
+            return Err(CliError::Sim(format!("demo GET {path} returned HTTP {}", resp.status)));
+        }
+        Ok(resp.body)
     }
 
-    guard.draw(state)?;
-    let mut replay_now = false;
-    loop {
+    fn progress(&self) -> String {
+        let reached = self.rig.upstream_hits.load(Ordering::Relaxed);
+        let (doing, pages) = (if self.state.demo_done { "read" } else { "reads" }, self.pages);
+        format!(
+            "Demo: {DEMO_AGENT_IP} {doing} fake pages, {pages} of {}. More links to follow: {}. Requests that reached the site: {reached}",
+            self.target_steps,
+            self.frontier.len(),
+        )
+    }
+
+    async fn refresh(&mut self) {
+        let result = poll_once(&self.cfg, Some(&self.rig.store), &self.window).await;
+        if apply_poll(&mut self.state, result)
+            && let Some(subject) = self.state.open_subject()
+        {
+            let told = read_story(Some(&self.rig.store), &subject).await;
+            self.state.apply_story(&subject, told);
+        }
+        self.state.demo_line = Some(self.progress());
+    }
+
+    /// Answers keys for `time`, and longer than that only while a frame is drawn.
+    async fn wait(
+        &mut self,
+        guard: &mut TerminalGuard,
+        shutdown: &mut Shutdown,
+        time: Duration,
+    ) -> Result<Next, CliError> {
         tokio::select! {
-            () = tokio::time::sleep(UI_TICK) => {}
-            () = shutdown.as_mut() => { quit_now = true; break; }
+            () = tokio::time::sleep(time) => {}
+            () = shutdown.as_mut() => return Ok(Next::Quit),
         }
-        let ticked = state.tick(now_unix_ms());
-        let (outcome, any_input) = drain_key_events(state);
+        let ticked = self.state.tick(now_unix_ms());
+        let (outcome, any_input) = drain_key_events(&mut self.state);
         match outcome {
-            KeyOutcome::Quit => {
-                quit_now = true;
-                break;
+            KeyOutcome::Quit => return Ok(Next::Quit),
+            KeyOutcome::ReplayDemo => return Ok(Next::Replay),
+            KeyOutcome::ExportSnapshot => handle_export_snapshot(&mut self.state),
+            KeyOutcome::ReadStory(subject) => {
+                let told = read_story(Some(&self.rig.store), &subject).await;
+                self.state.apply_story(&subject, told);
             }
-            KeyOutcome::ReplayDemo => {
-                replay_now = true;
-                break;
-            }
-            KeyOutcome::ExportSnapshot => handle_export_snapshot(state),
             _ => {}
         }
         if ticked || any_input {
-            guard.draw(state)?;
+            guard.draw(&mut self.state)?;
         }
+        Ok(Next::GoOn)
     }
-    Ok((report, quit_now, replay_now))
-}
-
-async fn refresh_demo_telemetry(state: &mut TuiState, rig: &DemoRig, metrics_url: &str) {
-    let (online, metrics, _) = poll_metrics(metrics_url).await;
-    if online {
-        state.metrics = metrics;
-    }
-    let view = read_store_view(&rig.store).await;
-    state.apply_store_view(view.ok());
 }

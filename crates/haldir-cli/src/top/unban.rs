@@ -37,12 +37,12 @@ pub async fn execute_live_unban(
     }
     if active == 0 && saved == 0 {
         return Err(match target {
-            UnbanTarget::Ip(_) => format!("No active ban on {target}; a network ban may cover it (tab 2)"),
+            UnbanTarget::Ip(_) => format!("No active ban on {target}; a network ban may cover it (press b)"),
             UnbanTarget::Cidr(_) => format!("No active ban on {target}"),
         });
     }
     if let Some(net) = remaining.covering.first() {
-        return Err(format!("{target} is still blocked by the ban on {net} (tab 2); its own ban was lifted"));
+        return Err(format!("{target} is still blocked by the ban on {net} (press b); its own ban was lifted"));
     }
     Ok(format!("Unbanned {target} (active {active}, saved {saved})"))
 }

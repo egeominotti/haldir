@@ -8,10 +8,13 @@ use haldir_storage::{SqliteStore, StorageError};
 use crate::config_lookup::find_config;
 
 use super::client::now_unix_ms;
+use super::model::{BanRow, StoreSnapshot, StoreView};
 use super::timefmt::{format_elapsed, format_event_time};
-use super::state::{BanRow, EventRow, MAX_AUDIT_EVENTS, StoreSnapshot, StoreView};
 
 const MAX_SAVED_BANS: usize = 100_000;
+/// Events among which `--once` looks for attackers seen on several surfaces.
+const MAX_AUDIT_EVENTS: usize = 60;
+const SHADOW_LABEL: &str = " (shadow)";
 pub(crate) const DEFAULT_METRICS_URL: &str = "http://127.0.0.1:9090/metrics";
 
 /// Resolved telemetry target after CLI overrides and optional `haldir.toml` auto-discovery.
@@ -28,6 +31,11 @@ pub struct DiscoveredConfig {
 }
 
 impl DiscoveredConfig {
+    /// Whether the configuration only watches. `None` if there is none, so nobody knows.
+    pub fn watching_only(&self) -> Option<bool> {
+        self.config_source.as_ref().map(|_| self.mode_label.ends_with(SHADOW_LABEL))
+    }
+
     /// Returns the `http://host:port` base URL derived from `metrics_url` for admin API calls.
     pub fn admin_base_url(&self) -> String {
         let trimmed = self.metrics_url.trim();
@@ -69,7 +77,7 @@ pub fn discover_config(
             DeploymentMode::ForwardAuth => "forward_auth",
         };
         let mode_label = if cfg.shadow_mode {
-            format!("{mode_base} (shadow)")
+            format!("{mode_base}{SHADOW_LABEL}")
         } else {
             mode_base.to_owned()
         };
@@ -115,26 +123,10 @@ pub(crate) fn normalize_connect_host(addr: &str) -> String {
     }
 }
 
-/// Reads table counts, active delivered bans, and recent audit events from SQLite WAL.
+/// Reads what one frame of `--once` shows: table counts, bans in force, and the newest events.
 pub async fn read_store_view(store: &SqliteStore) -> Result<StoreView, StorageError> {
-    read_store(store, true).await
-}
-
-/// [`read_store_view`] without the ban list, for when the daemon already supplied the live one.
-pub(crate) async fn read_store_without_bans(store: &SqliteStore) -> Result<StoreView, StorageError> {
-    read_store(store, false).await
-}
-
-async fn read_store(store: &SqliteStore, with_bans: bool) -> Result<StoreView, StorageError> {
     let counts = store.count_rows_async().await?;
-    let now_ms = now_unix_ms();
-    let enforcements = if with_bans {
-        store.list_active_enforcements_async(now_ms, MAX_SAVED_BANS).await?
-    } else {
-        Vec::new()
-    };
-    let ban_rows: Vec<BanRow> =
-        enforcements.iter().rev().map(|cmd| format_ban_row(cmd, now_ms)).collect();
+    let ban_rows = read_saved_bans(store).await?;
     let (mut audits, unreadable_events) = store.load_audit_events_async(MAX_AUDIT_EVENTS).await?;
     let coordinated_campaigns = haldir_core::correlate_audit_records(&audits);
     audits.reverse();
@@ -143,30 +135,17 @@ async fn read_store(store: &SqliteStore, with_bans: bool) -> Result<StoreView, S
         .take(6)
         .map(|ev| format!("[{}] {:?} {:?} {}", ev.decision, ev.actor_class, ev.actor, ev.reason))
         .collect();
-    let event_rows: Vec<EventRow> = audits
-        .into_iter()
-        .map(|ev| EventRow {
-            timestamp_ms: ev.timestamp_ms,
-            time: format_event_time(ev.timestamp_ms, now_ms),
-            decision: ev.decision,
-            actor_class: format!("{:?}", ev.actor_class),
-            actor: format_actor(&ev.actor),
-            reason: ev.reason,
-            shadow_mode: ev.shadow_mode,
-        })
-        .collect();
-    Ok(StoreView {
-        summary: StoreSnapshot {
-            counts,
-            active_enforcements: ban_rows.len(),
-            recent_events,
-            coordinated_campaigns: coordinated_campaigns.clone(),
-            unreadable_events,
-        },
-        ban_rows,
-        event_rows,
-        coordinated_campaigns,
-    })
+    let active_enforcements = ban_rows.len();
+    let summary =
+        StoreSnapshot { counts, active_enforcements, recent_events, coordinated_campaigns, unreadable_events };
+    Ok(StoreView { summary, ban_rows })
+}
+
+/// The bans the daemon would restore if it started now, the latest first.
+pub(crate) async fn read_saved_bans(store: &SqliteStore) -> Result<Vec<BanRow>, StorageError> {
+    let now_ms = now_unix_ms();
+    let saved = store.list_active_enforcements_async(now_ms, MAX_SAVED_BANS).await?;
+    Ok(saved.iter().rev().map(|cmd| format_ban_row(cmd, now_ms)).collect())
 }
 
 fn format_ban_row(cmd: &EnforcementCommand, now_ms: u64) -> BanRow {
@@ -184,12 +163,14 @@ fn format_ban_row(cmd: &EnforcementCommand, now_ms: u64) -> BanRow {
         }
         EnforcementAction::AuditOnly { reason } => ("audit_only", reason.clone()),
     };
-    let status = if cmd.ttl_secs == 0 {
+    let expires_at_ms = match cmd.ttl_secs {
+        0 => 0,
+        secs => cmd.created_at_ms.saturating_add(secs.saturating_mul(1_000)),
+    };
+    let status = if expires_at_ms == 0 {
         "permanent".to_owned()
     } else {
-        let expires_ms = cmd.created_at_ms.saturating_add(cmd.ttl_secs.saturating_mul(1_000));
-        let rem_secs = expires_ms.saturating_sub(now_ms) / 1_000;
-        format!("active ({})", format_elapsed(rem_secs))
+        format!("active ({})", format_elapsed(expires_at_ms.saturating_sub(now_ms) / 1_000))
     };
     BanRow {
         id,
@@ -197,6 +178,7 @@ fn format_ban_row(cmd: &EnforcementCommand, now_ms: u64) -> BanRow {
         target,
         status,
         created: format_event_time(cmd.created_at_ms, now_ms),
+        expires_at_ms,
     }
 }
 

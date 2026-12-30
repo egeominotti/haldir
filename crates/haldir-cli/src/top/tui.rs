@@ -16,14 +16,17 @@ use ratatui::backend::CrosstermBackend;
 use crate::error::CliError;
 use crate::runtime_wiring::wait_for_shutdown_signal;
 
+use super::apply::apply_poll;
 use super::client::now_unix_ms;
 use super::discovery::DiscoveredConfig;
 use super::input::KeyOutcome;
-use super::modals::export_snapshot_json;
-use super::poller::{Finished, Worker, apply_poll};
+use super::export::export_snapshot_json;
+use super::health::Database;
+use super::poller::{Finished, Worker};
 use super::state::TuiState;
 use super::toast::ToastKind;
 use super::ui::render_root;
+use super::visits;
 use super::write_frame;
 
 pub(crate) const UI_TICK: Duration = Duration::from_millis(40);
@@ -95,9 +98,10 @@ pub(crate) fn drain_key_events(state: &mut TuiState) -> (KeyOutcome, bool) {
             Err(_) => break,
         };
         match next {
-            KeyOutcome::Quit | KeyOutcome::ConfirmUnban(_) | KeyOutcome::ConfirmRequeue => {
-                return (next, true);
-            }
+            KeyOutcome::Quit
+            | KeyOutcome::ReadStory(_)
+            | KeyOutcome::ConfirmUnban(_)
+            | KeyOutcome::ConfirmRequeue => return (next, true),
             KeyOutcome::ReplayDemo => outcome = KeyOutcome::ReplayDemo,
             KeyOutcome::ExportSnapshot => outcome = KeyOutcome::ExportSnapshot,
             KeyOutcome::Refresh if outcome == KeyOutcome::Continue => {
@@ -109,25 +113,24 @@ pub(crate) fn drain_key_events(state: &mut TuiState) -> (KeyOutcome, bool) {
     (outcome, any)
 }
 
-/// Runs the interactive live-polling `ratatui` dashboard until quit or shutdown signal.
+/// Runs the interactive screens until quit or shutdown signal.
 pub(crate) async fn run_live_tui(
     cfg: DiscoveredConfig,
     store: Option<SqliteStore>,
     interval: Duration,
+    database: Database,
     startup_notes: Vec<String>,
 ) -> Result<(), CliError> {
-    let interval_ms = u64::try_from(interval.as_millis()).unwrap_or(1000);
-    let mut state = TuiState::new_live(
-        cfg.metrics_url.clone(),
-        cfg.mode_label.clone(),
-        interval_ms,
-        now_unix_ms(),
-    );
-    state.connecting = true;
+    let mut state = TuiState::new_live(cfg.metrics_url.clone(), cfg.mode_label.clone(), now_unix_ms());
+    (state.connecting, state.color) = (true, use_colors());
+    (state.database, state.watching_only) = (database, cfg.watching_only());
     state.startup_notes = startup_notes;
     state.check_addr = cfg.check_listen_addr.clone();
     state.sqlite_label = cfg.sqlite_path.as_ref().map(|p| p.display().to_string());
     state.config_source = cfg.config_source.as_ref().map(|p| p.display().to_string());
+
+    let visits_dir = visits::default_dir();
+    state.since.last_ms = visits_dir.as_ref().and_then(|dir| visits::last_visit(dir, &cfg.metrics_url));
 
     let mut guard = TerminalGuard::enter()?;
     let mut worker = Worker::new(cfg, store);
@@ -135,6 +138,12 @@ pub(crate) async fn run_live_tui(
     drop(guard);
     for outcome in worker.close().await {
         let _ = write_frame(&format!("{outcome}\n"));
+    }
+    // Only what was on screen counts as seen: not a visit without the list, and not what came later.
+    if let (Some(dir), Some(_)) = (&visits_dir, &state.attackers)
+        && let Err(err) = visits::save_visit(dir, &state.source_label, state.last_updated_ms)
+    {
+        let _ = write_frame(&format!("The time of this visit was not saved in {}: {err}\n", dir.display()));
     }
     result
 }
@@ -151,6 +160,7 @@ async fn live_loop(
     let mut last_poll = Instant::now();
     // Paused screens change only when the operator asks for it.
     let mut refresh_wanted = false;
+    let (mut story_outdated, mut ended_asked) = (false, false);
     guard.draw(state)?;
 
     loop {
@@ -163,7 +173,11 @@ async fn live_loop(
         match finished {
             Some(Finished::Poll(result)) if !state.paused || refresh_wanted => {
                 refresh_wanted = false;
-                apply_poll(state, *result);
+                story_outdated |= apply_poll(state, *result);
+                if let (Some(last), Some(_), false) = (state.since.last_ms, &state.attackers, ended_asked) {
+                    ended_asked = true;
+                    worker.count_ended_bans(last, state.since.opened_ms);
+                }
                 // Clicks are resolved against the last frame, so draw before reading any.
                 guard.draw(state)?;
             }
@@ -171,6 +185,14 @@ async fn live_loop(
             Some(Finished::Action(outcome)) => {
                 state.report_outcome(outcome);
                 refresh_wanted = true;
+                dirty = true;
+            }
+            Some(Finished::Story(subject, told)) => {
+                state.apply_story(&subject, told);
+                dirty = true;
+            }
+            Some(Finished::EndedBans(ended)) => {
+                state.since.ended = Some(ended);
                 dirty = true;
             }
             None => {}
@@ -182,11 +204,11 @@ async fn live_loop(
             KeyOutcome::Quit => return Ok(()),
             KeyOutcome::ExportSnapshot => handle_export_snapshot(state),
             KeyOutcome::ConfirmUnban(target) => {
-                state.set_toast(ToastKind::Info, format!("Unbanning {target}..."));
+                state.set_toast(ToastKind::Info, format!("Lifting the ban on {target}..."));
                 worker.unban(target);
             }
             KeyOutcome::ConfirmRequeue => {
-                state.set_toast(ToastKind::Info, "Requeueing...");
+                state.set_toast(ToastKind::Info, "Sending again...");
                 worker.requeue_dead_letters();
             }
             KeyOutcome::Refresh => {
@@ -194,7 +216,17 @@ async fn live_loop(
                 worker.poll();
                 last_poll = Instant::now();
             }
+            KeyOutcome::ReadStory(subject) => {
+                story_outdated = false;
+                worker.read_story(subject);
+            }
             KeyOutcome::Continue | KeyOutcome::ReplayDemo => {}
+        }
+        if story_outdated && !worker.is_reading() {
+            story_outdated = false;
+            if let Some(subject) = state.open_subject() {
+                worker.read_story(subject);
+            }
         }
         if !state.paused && !worker.is_polling() && last_poll.elapsed() >= interval {
             worker.poll();
@@ -204,6 +236,11 @@ async fn live_loop(
             guard.draw(state)?;
         }
     }
+}
+
+/// `NO_COLOR` counts only if it is not empty (https://no-color.org).
+pub(crate) fn use_colors() -> bool {
+    std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
 }
 
 pub(crate) fn handle_export_snapshot(state: &mut TuiState) {

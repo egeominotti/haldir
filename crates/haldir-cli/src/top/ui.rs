@@ -1,219 +1,139 @@
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, ListItem, Paragraph};
+use ratatui::widgets::{Block, Paragraph};
 
-use super::footer::render_footer;
-use super::header::{render_header, render_tab_bar};
-use super::modals::{render_confirm_modal, render_detail_modal, render_help_modal};
+use super::bans_view::render_bans;
+use super::footer::{question_height, render_footer, render_question};
+use super::health::{Level, Notice, assess};
+use super::help::help_lines;
+use super::home::render_home;
+use super::look::{CRIT, FG, OK, SUBTLE, WARN, base_style, bold, cells, two_ends, width_of, wrap};
 use super::sanitize::clean_text;
-use super::state::{ActiveTab, EventRow, TuiState};
-use super::tab_bans::render_bans;
-use super::tab_maze::render_maze;
-use super::tabs_detail::render_traps;
-use super::tabs_primary::render_overview;
+use super::state::{TuiState, View};
+use super::story_view::story_lines;
+use super::timefmt::format_clock_hms;
+use super::totals::totals_lines;
 
-pub(crate) const BRAND: Color = Color::White;
-pub(crate) const SUBTLE: Color = Color::Gray;
-pub(crate) const MUTED: Color = Color::DarkGray;
-pub(crate) const FG: Color = Color::White;
-pub(crate) const DEMO: Color = Color::White;
-pub(crate) const OK: Color = Color::Green;
-pub(crate) const WARN: Color = Color::Yellow;
-pub(crate) const CRIT: Color = Color::Red;
+const MIN_WIDTH: u16 = 20;
+const MIN_HEIGHT: u16 = 8;
 
-pub(crate) const OFFLINE_HINT: &str =
-    "start with 'haldir run --config haldir.toml' or try 'haldir top --demo'";
-
-/// Renders the full interactive `haldir top` layout onto a `ratatui` frame.
+/// Draws one frame: what is the matter, the view, and what can be done.
 pub fn render_root(frame: &mut Frame<'_>, state: &mut TuiState) {
     state.hitboxes.reset_frame();
     let area = frame.area();
-    // Own background and text colour: on a light terminal the default ones hide white text.
     frame.render_widget(Block::default().style(base_style()), area);
-    if area.width < 20 || area.height < 8 {
-        let msg = Paragraph::new("Terminal too small (min 20x8). Resize or press q.")
-            .style(Style::default().fg(WARN));
-        frame.render_widget(msg, area);
-        return;
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        let text = "Terminal too small (min 20x8). Resize or press q.";
+        frame.render_widget(Paragraph::new(text).style(Style::default().fg(WARN)), area);
+    } else {
+        render_views(frame, area, state);
     }
+    if !state.color {
+        for cell in &mut frame.buffer_mut().content {
+            (cell.fg, cell.bg) = (Color::Reset, Color::Reset);
+        }
+    }
+}
 
-    let chunks = Layout::vertical([
-        Constraint::Length(3),
+fn render_views(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
+    let width = usize::from(area.width);
+    let head = head_lines(state, width, usize::from(area.height / 3));
+    let [head_area, _, body, question, footer] = Layout::vertical([
+        Constraint::Length(cells(head.len())),
         Constraint::Length(1),
-        Constraint::Min(4),
+        Constraint::Min(1),
+        Constraint::Length(question_height(state, width)),
         Constraint::Length(1),
     ])
-    .split(area);
-
-    let [header_area, tab_area, body_area, footer_area] =
-        [chunks[0], chunks[1], chunks[2], chunks[3]];
-
-    render_header(frame, header_area, state);
-    render_tab_bar(frame, tab_area, state);
-
-    match state.tab {
-        ActiveTab::Overview => render_overview(frame, body_area, state),
-        ActiveTab::Bans => render_bans(frame, body_area, state),
-        ActiveTab::Traps => render_traps(frame, body_area, state),
-        ActiveTab::Maze => render_maze(frame, body_area, state),
+    .areas(area);
+    frame.render_widget(Paragraph::new(head), head_area);
+    match state.view() {
+        View::Home => render_home(frame, body, state),
+        View::Bans => render_bans(frame, body, state),
+        View::Story => render_text(frame, body, state, story_lines(state, width)),
+        View::Totals => render_text(frame, body, state, totals_lines(state, width)),
+        View::Help => render_text(frame, body, state, help_lines(width)),
     }
-
-    render_footer(frame, footer_area, state);
-    if state.confirm_unban.is_some() || state.confirm_requeue {
-        render_confirm_modal(frame, area, state);
-    } else if state.show_help {
-        render_help_modal(frame, area, state);
-    } else if state.show_detail {
-        render_detail_modal(frame, area, state);
-    }
-}
-
-pub(crate) fn base_style() -> Style {
-    Style::default().fg(FG).bg(Color::Black)
-}
-
-/// First title that fits a box of `width` columns, longest first.
-pub(crate) fn fit_title(width: u16, titles: &[String]) -> String {
-    let room = usize::from(width).saturating_sub(7);
-    let fitting = titles.iter().find(|t| t.chars().count() <= room);
-    fitting.or(titles.last()).cloned().unwrap_or_default()
-}
-
-fn title_line(title: &str, border_color: Color) -> Line<'_> {
-    let is_alert = border_color == CRIT || border_color == WARN || border_color == OK;
-    let title_color = if is_alert { border_color } else { BRAND };
-    Line::from(vec![
-        Span::styled(" // ", Style::default().fg(SUBTLE)),
-        Span::styled(title, Style::default().fg(title_color).add_modifier(Modifier::BOLD)),
-        Span::raw(" "),
-    ])
-}
-
-pub(crate) fn card_block(title: &str, border_color: Color) -> Block<'_> {
-    Block::default().borders(Borders::ALL).border_type(BorderType::Plain)
-        .border_style(Style::default().fg(border_color)).title(title_line(title, border_color))
-}
-
-pub(crate) fn double_block(title: &str, border_color: Color) -> Block<'_> {
-    Block::default().borders(Borders::ALL).border_type(BorderType::Double)
-        .border_style(Style::default().fg(border_color)).title(title_line(title, border_color))
-}
-
-pub(crate) fn hero_line(value: &str, unit: &str, color: Color) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(value.to_owned(), Style::default().fg(color).add_modifier(Modifier::BOLD)),
-        Span::styled(format!(" {unit}"), Style::default().fg(MUTED)),
-    ])
-}
-
-/// Two labelled counters on one line of `width` columns. When they do not fit, the numbers are
-/// shortened (`12.3k`) and then the labels, so a digit is never cut off.
-pub(crate) fn kv_line(width: u16, left: (&str, u64, Color), right: (&str, u64, Color)) -> Line<'static> {
-    let room = usize::from(width);
-    let short = |label: &str| label.chars().take(3).collect::<String>();
-    let (exact, compact) = ([left.1.to_string(), right.1.to_string()], [compact_num(left.1), compact_num(right.1)]);
-    let full = [left.0.to_owned(), right.0.to_owned()];
-    let choices = [(&full, &exact), (&full, &compact), (&[short(left.0), short(right.0)], &compact)];
-    let size = |(l, n): (&[String; 2], &[String; 2])| {
-        l.iter().chain(n).map(|s| s.chars().count()).sum::<usize>() + 3
-    };
-    let (labels, nums) = choices.into_iter().find(|c| size(*c) <= room).unwrap_or(choices[2]);
-    let first = labels[0].chars().count() + 1 + nums[0].chars().count();
-    // Columns line up at ten cells whenever that leaves room for the second counter.
-    let gap = if size((labels, nums)) + 10usize.saturating_sub(first + 1) <= room {
-        10usize.saturating_sub(first).max(1)
+    if state.question.is_some() {
+        render_question(frame, question, footer, state);
     } else {
-        1
+        render_footer(frame, footer, state);
+    }
+}
+
+/// The state in words, the most urgent first, and the time of day.
+fn head_lines(state: &TuiState, width: usize, room: usize) -> Vec<Line<'static>> {
+    let paused = if state.paused { "PAUSED · " } else { "" };
+    let clock = format!("{paused}{} UTC ", format_clock_hms(state.clock_ms()));
+    let notices = assess(&state.vitals());
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (n, notice) in notices.iter().enumerate() {
+        let corner = if n == 0 { clock.as_str() } else { "" };
+        let block = notice_lines(notice, corner, width);
+        // The first one is always there. What does not fit is counted, never dropped in silence.
+        if n > 0 && lines.len() + block.len() + usize::from(n + 1 < notices.len()) > room.max(3) {
+            let more = format!(" {} more on the totals page (t)", notices.len() - n);
+            lines.push(Line::from(Span::styled(more, Style::default().fg(WARN))));
+            break;
+        }
+        lines.extend(block);
+    }
+    if state.view() == View::Home
+        && let Some(text) = visit_text(state)
+    {
+        lines.push(Line::from(Span::styled(super::look::fit(&format!(" {text}"), width), Style::default().fg(SUBTLE))));
+    }
+    lines
+}
+
+fn visit_text(state: &TuiState) -> Option<String> {
+    if state.is_demo {
+        return state.demo_line.clone();
+    }
+    state.attackers.as_ref().map(|attackers| state.since.text(attackers))
+}
+
+/// `TITLE · advice` with `corner` at the right end, on more lines if it has to be.
+pub(crate) fn notice_lines(notice: &Notice, corner: &str, width: usize) -> Vec<Line<'static>> {
+    let color = match notice.level {
+        Level::Act => CRIT,
+        Level::Look => WARN,
+        Level::Good => OK,
     };
-    let value = |n: &str, c: Color| Span::styled(n.to_owned(), Style::default().fg(c).add_modifier(Modifier::BOLD));
-    let label = |l: &str| Span::styled(format!("{l}:"), Style::default().fg(SUBTLE));
-    Line::from(vec![
-        label(&labels[0]),
-        value(&nums[0], left.2),
-        Span::raw(" ".repeat(gap)),
-        label(&labels[1]),
-        value(&nums[1], right.2),
-    ])
-}
-
-/// At most four characters up to 999 billion: `9999`, `12k`, `1.2M`.
-pub(crate) fn compact_num(n: u64) -> String {
-    if n < 10_000 {
-        return n.to_string();
+    let (title, advice) = (clean_text(&notice.title), clean_text(&notice.advice));
+    let first = format!(" {title}");
+    let one_line = format!(" · {advice}");
+    if width_of(&first) + width_of(&one_line) + width_of(corner) < width {
+        let room = width - width_of(&first) - width_of(corner);
+        let rest = super::look::pad(&one_line, room);
+        return vec![Line::from(vec![
+            Span::styled(first, bold(color)),
+            Span::styled(rest, Style::default().fg(FG)),
+            Span::styled(corner.to_owned(), Style::default().fg(SUBTLE)),
+        ])];
     }
-    let (unit, suffix) = match n {
-        0..1_000_000 => (1_000, "k"),
-        1_000_000..1_000_000_000 => (1_000_000, "M"),
-        _ => (1_000_000_000, "G"),
-    };
-    let whole = n / unit;
-    if whole < 10 {
-        format!("{whole}.{}{suffix}", n % unit / (unit / 10))
-    } else {
-        format!("{whole}{suffix}")
+    let (left, right) = two_ends(&first, corner, width);
+    let mut lines =
+        vec![Line::from(vec![Span::styled(left, bold(color)), Span::styled(right, Style::default().fg(SUBTLE))])];
+    lines.extend(wrap(&advice, width.saturating_sub(2)).into_iter().map(|part| Line::from(format!(" {part}"))));
+    lines
+}
+
+/// Draws a view without rows from its scroll position on, and says if there is more.
+fn render_text(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState, lines: Vec<Line<'static>>) {
+    let height = usize::from(area.height);
+    state.scroll_max = lines.len().saturating_sub(height);
+    state.scroll = state.scroll.min(state.scroll_max);
+    let below = state.scroll_max - state.scroll;
+    let mut shown: Vec<Line<'static>> = lines.into_iter().skip(state.scroll).take(height).collect();
+    if below > 0
+        && height > 1
+        && let Some(last) = shown.last_mut()
+    {
+        // The line under the note counts as well: it is not visible either.
+        *last = Line::from(Span::styled(format!(" ↓ {} more lines", below + 1), Style::default().fg(SUBTLE)));
     }
-}
-
-pub(crate) fn stat_line(label: &str, value: &str, color: Color) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(format!("  {label:<24} "), Style::default().fg(SUBTLE)),
-        Span::styled(value.to_owned(), Style::default().fg(color).add_modifier(Modifier::BOLD)),
-    ])
-}
-
-/// Rows of a list to draw: `(selected, start, end)`. The list scrolls only when the cursor would
-/// leave it, so a clicked row stays under the pointer.
-pub(crate) fn viewport_window(
-    total: usize, cursor: usize, height: usize, previous_start: usize,
-) -> (usize, usize, usize) {
-    let height = height.max(1);
-    let selected = cursor.min(total.saturating_sub(1));
-    let lowest = selected.saturating_add(1).saturating_sub(height);
-    let start = previous_start.min(total.saturating_sub(height)).clamp(lowest, selected);
-    (selected, start, start.saturating_add(height).min(total))
-}
-
-pub(crate) fn event_list_item(ev: &EventRow, selected: bool) -> ListItem<'_> {
-    let prefix = if selected { "▸ " } else { "  " };
-    let shadow = if ev.shadow_mode { " [shadow]" } else { "" };
-    if selected {
-        let inv = Style::default().fg(Color::Black).bg(BRAND).add_modifier(Modifier::BOLD);
-        let inv_plain = Style::default().fg(Color::Black).bg(BRAND);
-        return ListItem::new(Line::from(vec![
-            Span::styled(prefix, inv),
-            Span::styled(format!("{} ", ev.time), inv_plain),
-            Span::styled(format!("[{}]{shadow} ", ev.decision), inv),
-            Span::styled(format!("{} ", ev.actor_class), inv),
-            Span::styled(format!("{} ", clean_text(&ev.actor)), inv_plain),
-            Span::styled(clean_text(&ev.reason), inv_plain),
-        ]))
-        .style(inv_plain);
-    }
-    let color = decision_color(&ev.decision);
-    ListItem::new(Line::from(vec![
-        Span::styled(prefix, Style::default().fg(MUTED)),
-        Span::styled(format!("{} ", ev.time), Style::default().fg(MUTED)),
-        Span::styled(
-            format!("[{}]{shadow} ", ev.decision),
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(format!("{} ", ev.actor_class), Style::default().fg(BRAND)),
-        Span::styled(format!("{} ", clean_text(&ev.actor)), Style::default().fg(FG)),
-        Span::styled(clean_text(&ev.reason), Style::default().fg(SUBTLE)),
-    ]))
-}
-
-pub(crate) fn decision_color(decision: &str) -> Color {
-    let d = decision.to_ascii_lowercase();
-    if d.contains("drop") || d.contains("block") || d.contains("isolate") {
-        CRIT
-    } else if d.contains("revoke") || d.contains("audit") || d.contains("waf") {
-        WARN
-    } else if d.contains("allow") || d.contains("pass") {
-        OK
-    } else {
-        BRAND
-    }
+    frame.render_widget(Paragraph::new(shown), area);
 }

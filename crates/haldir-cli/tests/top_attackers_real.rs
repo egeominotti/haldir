@@ -1,0 +1,291 @@
+#![deny(unsafe_code)]
+//! Who touched a trap and what happened then, read from a real database.
+
+mod top_support;
+
+use haldir_cli::top::attackers::{Attacker, LetGo, Who};
+use haldir_cli::top::bans::BanIndex;
+use haldir_cli::top::story::{MAX_STORY_EVENTS, Story, Subject};
+use haldir_cli::top::teller::read_story;
+use haldir_cli::top::visits::{SinceVisit, last_visit, save_visit};
+use haldir_cli::top::window::{EventWindow, WINDOW_MS};
+use haldir_cli::top::wording::Proof;
+use haldir_core::{ActorKey, CanaryKind, EnforcementAction};
+use haldir_storage::SqliteStore;
+use tempfile::TempDir;
+use top_support::*;
+
+/// Noon, so that times a few hours apart are on the same day.
+const NOW: u64 = 1_800_014_400_000;
+const MINUTE: u64 = 60_000;
+
+struct Db {
+    _dir: TempDir,
+    store: SqliteStore,
+}
+
+fn db() -> Db {
+    let dir = TempDir::new().expect("tempdir");
+    let store = SqliteStore::open(&dir.path().join("haldir.db")).expect("open");
+    Db { _dir: dir, store }
+}
+
+async fn attackers(db: &Db) -> Vec<Attacker> {
+    EventWindow::default().read(&db.store, NOW).await.expect("read").attackers.to_vec()
+}
+
+fn who(address: &str) -> Who {
+    Who::Address(ip(address))
+}
+
+async fn story(db: &Db, subject: Subject) -> Story {
+    read_story(Some(&db.store), &subject).await.expect("story")
+}
+
+fn alone(address: &str) -> Subject {
+    Subject::Attacker(who(address), Vec::new())
+}
+
+fn session(address: &str, n: u8) -> ActorKey {
+    ActorKey::Session { ip: ip(address), fingerprint: [n; 16] }
+}
+
+#[tokio::test]
+async fn one_attacker_is_one_row_whatever_the_number_of_events_and_sessions() {
+    let db = db();
+    trip(NOW - 9 * MINUTE, "203.0.113.7", "semantic_canary_tripped").save(&db.store).await;
+    for n in 0..5u8 {
+        let mut one = trip(NOW - 8 * MINUTE + u64::from(n), "203.0.113.7", "exploit_trap:secret_file_probe").on("/.env");
+        one.actor = session("203.0.113.7", n);
+        one.save(&db.store).await;
+    }
+    trip(NOW - MINUTE, "198.51.100.4", "zero_rule_waf:syntactic_xss:a:b").save(&db.store).await;
+
+    let rows = attackers(&db).await;
+    let seen: Vec<_> = rows.iter().map(|row| (row.who.to_string(), row.contacts, row.what.as_str())).collect();
+    assert_eq!(seen, [
+        ("198.51.100.4".to_owned(), 1, "script injection (XSS)"),
+        ("203.0.113.7".to_owned(), 6, "hidden link, then /.env"),
+    ]);
+}
+
+/// The strongest sign of one attacker behind several addresses.
+#[tokio::test]
+async fn addresses_that_used_the_same_planted_key_are_one_row() {
+    let db = db();
+    trip(NOW - 3 * MINUTE, "198.51.100.11", "internal_api:/admin/api/users").canary(3, CanaryKind::ApiKey).save(&db.store).await;
+    trip(NOW - 2 * MINUTE, "203.0.113.22", "lateral_movement:ssh_pivot").canary(3, CanaryKind::SshPubKey).save(&db.store).await;
+    trip(NOW - MINUTE, "192.0.2.1", "decoy_probe").canary(4, CanaryKind::Route).save(&db.store).await;
+    let rows = attackers(&db).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!((&rows[1].who, &rows[1].others), (&who("203.0.113.22"), &vec![who("198.51.100.11")]));
+    assert_eq!(rows[1].contacts, 2);
+
+    let told = story(&db, Subject::Attacker(rows[1].who.clone(), rows[1].others.clone())).await;
+    let steps: Vec<_> = told.steps.iter().map(|step| step.text.as_str()).collect();
+    assert!(steps[0].starts_with("198.51.100.11 ") && steps[1].starts_with("203.0.113.22 "), "{steps:?}");
+}
+
+/// Two strangers who only ask for the same trap page share nothing.
+#[tokio::test]
+async fn the_same_trap_page_does_not_join_strangers() {
+    let db = db();
+    for address in ["198.51.100.11", "203.0.113.22"] {
+        trip(NOW - MINUTE, address, "hard_canary_tripped").on("/backup.zip").save(&db.store).await;
+    }
+    assert_eq!(attackers(&db).await.len(), 2);
+}
+
+#[tokio::test]
+async fn copies_from_other_nodes_and_bans_of_operators_are_no_attackers() {
+    let db = db();
+    let mut copy = trip(NOW - 2, "203.0.113.7", "peer_sync:node-b");
+    copy.decision = "peer_synced".to_owned();
+    copy.save(&db.store).await;
+    trip(NOW - 1, "203.0.113.8", "operator_ban_cidr:api").save(&db.store).await;
+    assert_eq!(attackers(&db).await, []);
+}
+
+#[tokio::test]
+async fn shadow_mode_and_the_allowlist_are_told_apart_from_a_ban() {
+    let db = db();
+    let mut watched = trip(NOW - 2, "203.0.113.7", "shadow_decoy_probe");
+    watched.shadow = true;
+    watched.save(&db.store).await;
+    trip(NOW - 1, "203.0.113.8", "allowlisted_decoy_probe").save(&db.store).await;
+    let let_go: Vec<_> = attackers(&db).await.iter().map(|row| row.let_go).collect();
+    assert_eq!(let_go, [Some(LetGo::Allowlisted), Some(LetGo::WatchingOnly)]);
+}
+
+#[tokio::test]
+async fn the_story_names_the_request_that_led_to_the_ban() {
+    let db = db();
+    trip(NOW - 5 * MINUTE, "203.0.113.7", "semantic_canary_tripped").on("/assets/v2/x").save(&db.store).await;
+    trip(NOW - 4 * MINUTE, "203.0.113.7", "exploit_trap:secret_file_probe").on("/.env").banning(3_600).save(&db.store).await;
+    // Later contacts without a new ban are not the reason for it.
+    trip(NOW - 3 * MINUTE, "203.0.113.7", "decoy_probe").on("/wp-login.php").save(&db.store).await;
+
+    let told = story(&db, alone("203.0.113.7")).await;
+    let why = told.why.expect("a reason");
+    assert_eq!((why.request.as_deref(), why.code.as_str()), (Some("GET /.env"), "exploit_trap:secret_file_probe"));
+    assert_eq!((why.banned, why.at_ms, &why.proof), (true, NOW - 4 * MINUTE, &Proof::Pattern));
+    let steps: Vec<_> = told.steps.iter().map(|step| (step.by_haldir, step.text.as_str())).collect();
+    assert_eq!(steps, [
+        (false, "opened a hidden link that no page shows to people"),
+        (false, "asked for /.env, where secrets are kept, and got a decoy"),
+        (true, "banned for 1 h"),
+        (false, "asked for a decoy page on /wp-login.php"),
+    ]);
+}
+
+#[tokio::test]
+async fn equal_steps_are_one_step_with_a_count_and_a_renewed_ban_is_no_new_step() {
+    let db = db();
+    for n in 0..40 {
+        trip(NOW - 40 * 1_000 + n * 1_000, "203.0.113.7", "decoy_probe").on("/a").banning(3_600).save(&db.store).await;
+    }
+    let told = story(&db, alone("203.0.113.7")).await;
+    assert_eq!(told.contacts, 40);
+    assert_eq!(told.steps.iter().filter(|step| step.by_haldir).count(), 1, "{:?}", told.steps);
+    assert!(told.steps.len() <= 3, "{:?}", told.steps);
+    assert_eq!(told.steps.iter().filter(|step| !step.by_haldir).map(|step| step.times).sum::<usize>(), 40);
+}
+
+/// Rows of older versions have no request.
+#[tokio::test]
+async fn an_event_without_a_request_says_so() {
+    let db = db();
+    trip(NOW - 1, "203.0.113.7", "hard_canary_tripped").banning(60).save(&db.store).await;
+    assert_eq!(story(&db, alone("203.0.113.7")).await.why.expect("why").request, None);
+}
+
+#[tokio::test]
+async fn a_banned_network_tells_who_caused_the_ban() {
+    let db = db();
+    let cidr = "203.0.113.0/24".parse().expect("net");
+    trip(NOW - 2, "203.0.113.7", "scanner_heuristic_drop")
+        .doing(EnforcementAction::DropCidr { cidr, ttl_secs: 600 })
+        .save(&db.store)
+        .await;
+    trip(NOW - 1, "203.0.113.99", "decoy_probe").save(&db.store).await;
+    let told = story(&db, Subject::Network(cidr)).await;
+    assert_eq!(told.contacts, 1, "{:?}", told.steps);
+    assert!(told.steps[0].text.starts_with("203.0.113.7 "), "{:?}", told.steps);
+}
+
+#[tokio::test]
+async fn a_ban_without_events_says_where_it_may_come_from() {
+    let db = db();
+    let why = read_story(Some(&db.store), &alone("203.0.113.7")).await.expect_err("no story");
+    assert!(why.contains("another node"), "{why}");
+    let why = read_story(None, &alone("203.0.113.7")).await.expect_err("no database");
+    assert!(why.contains("No database"), "{why}");
+}
+
+#[tokio::test]
+async fn a_very_long_story_is_cut_and_says_so() {
+    let db = db();
+    let total = MAX_STORY_EVENTS as u64 + 5;
+    for n in 0..total {
+        trip(NOW - total + n, "203.0.113.7", "decoy_probe").on(&format!("/{n}")).save(&db.store).await;
+    }
+    let told = story(&db, alone("203.0.113.7")).await;
+    assert!(told.more);
+    assert_eq!(told.contacts, MAX_STORY_EVENTS);
+}
+
+#[tokio::test]
+async fn the_window_adds_new_events_forgets_old_ones_and_says_when_it_is_full() {
+    let db = db();
+    trip(NOW - WINDOW_MS - 1, "192.0.2.1", "decoy_probe").save(&db.store).await;
+    trip(NOW - WINDOW_MS + MINUTE, "192.0.2.2", "decoy_probe").save(&db.store).await;
+    let mut window = EventWindow::with_limit(3);
+    let names = |read: &haldir_cli::top::window::WindowRead| -> Vec<String> {
+        read.attackers.iter().map(|row| row.who.to_string()).collect()
+    };
+    let first = window.read(&db.store, NOW).await.expect("read");
+    assert_eq!(names(&first), ["192.0.2.2"], "older than a day");
+    let same = window.read(&db.store, NOW + 1).await.expect("read");
+    assert!(std::sync::Arc::ptr_eq(&first.attackers, &same.attackers), "nothing new, nothing to do");
+
+    trip(NOW, "192.0.2.3", "decoy_probe").save(&db.store).await;
+    let later = window.read(&db.store, NOW + 2 * MINUTE).await.expect("read");
+    assert_eq!((names(&later), later.starts_ms), (vec!["192.0.2.3".to_owned()], None));
+
+    for n in 4..8 {
+        trip(NOW + n, &format!("192.0.2.{n}"), "decoy_probe").save(&db.store).await;
+    }
+    let full = window.read(&db.store, NOW + 2 * MINUTE).await.expect("read");
+    assert_eq!((names(&full).len(), full.starts_ms), (3, Some(NOW + 5)));
+}
+
+#[test]
+fn an_address_is_banned_with_its_network_too() {
+    let now = now_ms();
+    let index = BanIndex::new(&[ban("drop_ip", "203.0.113.7"), ban("tarpit_cidr", "2001:db8:1::/48"), ban("drop_cidr", "10.1.0.0/16")]);
+    assert!(index.own(&who("203.0.113.7"), now).is_some());
+    assert!(index.on(&who("203.0.113.8"), now).is_none());
+    assert!(index.on(&who("2001:db8:1::9"), now).is_some_and(|hold| hold.tarpit));
+    assert_eq!(index.around(ip("10.1.2.3"), now).map(|(net, _)| net.to_string()).as_deref(), Some("10.1.0.0/16"));
+    assert!(index.on(&who("10.1.2.3"), now + 3_600_000).is_none(), "a ban that has ended is no ban");
+}
+
+/// One address can have a ban of its own and one for each session.
+#[test]
+fn the_ban_that_lasts_longest_counts() {
+    let mut short = ban("tarpit_ip", "203.0.113.7 (session:85142c)");
+    short.expires_at_ms = now_ms() + 60_000;
+    let forever = haldir_cli::top::BanRow { expires_at_ms: 0, ..ban("drop_ip", "203.0.113.7") };
+    for rows in [[short.clone(), forever.clone()], [forever, short]] {
+        let hold = BanIndex::new(&rows).own(&who("203.0.113.7"), now_ms()).expect("banned");
+        assert_eq!((hold.until_ms, hold.tarpit), (0, false));
+    }
+}
+
+#[test]
+fn the_last_visit_is_remembered_for_each_daemon() {
+    let dir = TempDir::new().expect("tempdir");
+    let state = dir.path().join("state/haldir");
+    assert_eq!(last_visit(&state, "a"), None);
+    save_visit(&state, "a", 5).expect("save");
+    save_visit(&state, "b", 7).expect("save");
+    save_visit(&state, "a", 9).expect("save");
+    assert_eq!((last_visit(&state, "a"), last_visit(&state, "b")), (Some(9), Some(7)));
+    std::fs::write(state.join("top-visits.json"), "{ broken").expect("write");
+    assert_eq!(last_visit(&state, "a"), None, "a damaged file is a first visit");
+    save_visit(&state, "a", 11).expect("save again");
+    assert_eq!(last_visit(&state, "a"), Some(11));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_visit_is_private_and_never_written_through_a_link() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().expect("tempdir");
+    let victim = dir.path().join("victim");
+    std::fs::write(&victim, "precious").expect("victim");
+    std::os::unix::fs::symlink(&victim, dir.path().join("top-visits.json")).expect("link");
+    save_visit(dir.path(), "a", 5).expect("save");
+    assert_eq!(std::fs::read_to_string(&victim).expect("read"), "precious");
+    let mode = std::fs::symlink_metadata(dir.path().join("top-visits.json")).expect("file").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn the_visit_line_counts_only_what_is_new() {
+    let row = |last_ms| Attacker {
+        who: who("203.0.113.7"),
+        others: Vec::new(),
+        contacts: 1,
+        first_ms: 0,
+        last_ms,
+        what: String::new(),
+        let_go: None,
+    };
+    let rows = [row(NOW - MINUTE), row(NOW - 20 * MINUTE)];
+    let since = |ago, ended| SinceVisit { last_ms: Some(NOW - ago), opened_ms: NOW, ended };
+    assert_eq!(since(10 * MINUTE, Some(2)).text(&rows), "Since your last visit (10 min ago): 1 attacker, 2 bans ended");
+    assert_eq!(since(0, None).text(&rows), "Since your last visit (0 s ago): no attackers");
+    let long = since(3 * WINDOW_MS, Some(1)).text(&rows);
+    assert!(long.contains("In the last 24 h: 2 attackers; since then 1 ban ended"), "{long}");
+}

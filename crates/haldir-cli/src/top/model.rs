@@ -94,7 +94,7 @@ pub struct MetricsSnapshot {
     pub exploit_by_kind: Vec<(String, u64)>,
 }
 
-/// One active delivered enforcement row formatted for the Active Bans table.
+/// One ban in force, from the daemon or from the database.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct BanRow {
     pub id: String,
@@ -102,6 +102,8 @@ pub struct BanRow {
     pub target: String,
     pub status: String,
     pub created: String,
+    /// 0 for a ban without an end.
+    pub expires_at_ms: u64,
 }
 
 impl BanRow {
@@ -109,18 +111,6 @@ impl BanRow {
     pub fn is_tarpit(&self) -> bool {
         self.action.starts_with("tarpit")
     }
-}
-
-/// One structured audit event formatted for the scrollable Live Event Stream.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub struct EventRow {
-    pub timestamp_ms: u64,
-    pub time: String,
-    pub decision: String,
-    pub actor_class: String,
-    pub actor: String,
-    pub reason: String,
-    pub shadow_mode: bool,
 }
 
 /// Optional snapshot queried from Haldir's SQLite WAL database.
@@ -145,13 +135,11 @@ impl StoreSnapshot {
     }
 }
 
-/// Extended store payload used by the interactive `ratatui` dashboard.
+/// The snapshot of `--once` and the saved bans it counted.
 #[derive(Debug, Clone, Default)]
 pub struct StoreView {
     pub summary: StoreSnapshot,
     pub ban_rows: Vec<BanRow>,
-    pub event_rows: Vec<EventRow>,
-    pub coordinated_campaigns: Vec<CoordinatedCampaign>,
 }
 
 /// Progress telemetry for the self-contained deterministic zero-LLM maze demo.

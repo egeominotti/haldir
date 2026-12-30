@@ -60,5 +60,6 @@ fn ban_row(index: usize, entry: AdminBanEntry, now_ms: u64) -> BanRow {
         target: entry.target,
         status,
         created: "LIVE RAM".to_owned(),
+        expires_at_ms: entry.expires_at_ms,
     }
 }

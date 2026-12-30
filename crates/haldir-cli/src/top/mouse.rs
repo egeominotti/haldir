@@ -1,232 +1,121 @@
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 
 use super::input::KeyOutcome;
-use super::state::{ActiveTab, TuiState};
+use super::state::{TuiState, View};
 
 const DOUBLE_CLICK_MS: u64 = 450;
 const WHEEL_SCROLL_STEP: isize = 3;
 
-/// Clickable footer shortcut target tracked during each frame render.
+/// What a shortcut at the bottom of the screen does when it is clicked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FooterAction {
+    Open,
+    Back,
     Search,
-    Filter,
-    Inspect,
-    Unban,
-    Requeue,
+    Bans,
+    Totals,
+    Lift,
+    Resend,
     Export,
     Pause,
+    Refresh,
     Help,
     Quit,
 }
 
-/// Exact rendered widget hit-boxes captured during [`super::ui::render_root`]
-/// so mouse clicks and wheel events align pixel-for-pixel with the current terminal size.
+/// Where the last frame drew what can be clicked.
 #[derive(Debug, Clone, Default)]
 pub struct UiHitboxes {
-    pub tab_rects: Vec<(ActiveTab, Rect)>,
     pub list_rect: Option<Rect>,
     pub list_start_idx: usize,
-    pub modal_rect: Option<Rect>,
-    pub modal_primary_btn: Option<Rect>,
-    pub modal_secondary_btn: Option<Rect>,
+    pub yes_btn: Option<Rect>,
+    pub no_btn: Option<Rect>,
     pub footer_buttons: Vec<(Rect, FooterAction)>,
-    pub last_click: Option<(u16, u16, u64)>,
+    /// Line and time of the last click on a row, to tell a double click.
+    pub last_click: Option<(u16, u64)>,
 }
 
 impl UiHitboxes {
-    /// Clears transient per-frame geometry while preserving `last_click` for double-click detection.
     pub fn reset_frame(&mut self) {
-        self.tab_rects.clear();
-        self.list_rect = None;
-        self.list_start_idx = 0;
-        self.modal_rect = None;
-        self.modal_primary_btn = None;
-        self.modal_secondary_btn = None;
-        self.footer_buttons.clear();
+        *self = Self { last_click: self.last_click, ..Self::default() };
     }
 }
 
-pub(crate) fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
-    col >= rect.x
-        && col < rect.x.saturating_add(rect.width)
-        && row >= rect.y
-        && row < rect.y.saturating_add(rect.height)
+fn hit(rect: Option<Rect>, at: Position) -> bool {
+    rect.is_some_and(|rect| rect.contains(at))
 }
 
 impl TuiState {
-    /// Handles terminal mouse clicks (tabs, rows, double-click/right-click inspect,
-    /// modal buttons, footer shortcuts) and scroll-wheel navigation.
     pub fn handle_mouse(&mut self, mouse: MouseEvent, now_ms: u64) -> KeyOutcome {
-        let (col, row) = (mouse.column, mouse.row);
+        let at = Position::new(mouse.column, mouse.row);
         match mouse.kind {
-            MouseEventKind::ScrollUp => {
-                if !self.any_modal_open() {
-                    self.scroll_active(-WHEEL_SCROLL_STEP);
-                }
-                KeyOutcome::Continue
-            }
-            MouseEventKind::ScrollDown => {
-                if !self.any_modal_open() {
-                    self.scroll_active(WHEEL_SCROLL_STEP);
-                }
-                KeyOutcome::Continue
-            }
-            MouseEventKind::Down(MouseButton::Left) => self.handle_left_click(col, row, now_ms),
-            MouseEventKind::Down(MouseButton::Right) => self.handle_right_click(col, row),
+            MouseEventKind::ScrollUp => self.move_by(-WHEEL_SCROLL_STEP),
+            MouseEventKind::ScrollDown => self.move_by(WHEEL_SCROLL_STEP),
+            MouseEventKind::Down(MouseButton::Left) => return self.left_click(at, now_ms),
+            MouseEventKind::Down(MouseButton::Right) => return self.right_click(at),
+            _ => {}
+        }
+        KeyOutcome::Continue
+    }
+
+    fn row_at(&self, at: Position) -> Option<usize> {
+        let list = self.hitboxes.list_rect.filter(|list| list.contains(at))?;
+        Some(self.hitboxes.list_start_idx.saturating_add(usize::from(at.y.saturating_sub(list.y))))
+    }
+
+    fn right_click(&mut self, at: Position) -> KeyOutcome {
+        if self.question.is_some() {
+            return self.answer(false);
+        }
+        match self.row_at(at) {
+            Some(row) if self.pin(row) => self.open_story(),
             _ => KeyOutcome::Continue,
         }
     }
 
-    fn handle_left_click(&mut self, col: u16, row: u16, now_ms: u64) -> KeyOutcome {
-        if self.any_modal_open() {
-            return self.handle_modal_click(col, row);
+    fn left_click(&mut self, at: Position, now_ms: u64) -> KeyOutcome {
+        let last_click = self.hitboxes.last_click.take();
+        if self.question.is_some() {
+            if hit(self.hitboxes.yes_btn, at) {
+                return self.answer(true);
+            }
+            // The story behind stays readable: a click there is no answer.
+            return if hit(self.hitboxes.no_btn, at) { self.answer(false) } else { KeyOutcome::Continue };
         }
-
-        if let Some((_, tab)) = self
-            .hitboxes
-            .tab_rects
-            .iter()
-            .find(|(_, rect)| rect_contains(*rect, col, row))
-            .map(|(t, r)| (*r, *t))
-        {
-            self.set_tab(tab);
-            self.search_editing = false;
-            self.hitboxes.last_click = None;
-            return KeyOutcome::Continue;
+        let button = self.hitboxes.footer_buttons.iter().find(|(rect, _)| rect.contains(at));
+        if let Some((_, action)) = button {
+            return self.apply_footer_action(*action);
         }
-
-        if let Some(action) = self
-            .hitboxes
-            .footer_buttons
-            .iter()
-            .find(|(rect, _)| rect_contains(*rect, col, row))
-            .map(|(_, act)| *act)
-        {
-            self.hitboxes.last_click = None;
-            return self.apply_footer_action(action);
-        }
-
-        if let Some(list_rect) = self.hitboxes.list_rect
-            && rect_contains(list_rect, col, row)
-        {
-            let rel_row = usize::from(row.saturating_sub(list_rect.y));
-            let target_idx = self.hitboxes.list_start_idx.saturating_add(rel_row);
-            let is_double = self.hitboxes.last_click.is_some_and(|(_, prev_row, prev_ms)| {
-                prev_row == row && now_ms.saturating_sub(prev_ms) <= DOUBLE_CLICK_MS
-            });
-            self.hitboxes.last_click = Some((col, row, now_ms));
+        if let Some(row) = self.row_at(at) {
+            self.hitboxes.last_click = Some((at.y, now_ms));
+            let double = last_click
+                .is_some_and(|(line, clicked)| line == at.y && now_ms.saturating_sub(clicked) <= DOUBLE_CLICK_MS);
             // The second click must land on the row the first one highlighted.
-            let same_record = self.active_pos() == target_idx;
-            if self.pin_row(target_idx) && is_double && same_record {
-                self.open_inspector();
+            let same_record = self.active_row() == row;
+            if self.pin(row) && double && same_record {
+                return self.open_story();
             }
-            return KeyOutcome::Continue;
-        }
-
-        self.hitboxes.last_click = None;
-        KeyOutcome::Continue
-    }
-
-    fn handle_right_click(&mut self, col: u16, row: u16) -> KeyOutcome {
-        if self.any_modal_open() {
-            self.close_all_modals();
-            return KeyOutcome::Continue;
-        }
-        if let Some(list_rect) = self.hitboxes.list_rect
-            && rect_contains(list_rect, col, row)
-        {
-            let rel_row = usize::from(row.saturating_sub(list_rect.y));
-            let target_idx = self.hitboxes.list_start_idx.saturating_add(rel_row);
-            if self.pin_row(target_idx) {
-                self.open_inspector();
-            }
-        }
-        KeyOutcome::Continue
-    }
-
-    fn handle_modal_click(&mut self, col: u16, row: u16) -> KeyOutcome {
-        let hit_primary = self
-            .hitboxes
-            .modal_primary_btn
-            .is_some_and(|r| rect_contains(r, col, row));
-        let hit_secondary = self
-            .hitboxes
-            .modal_secondary_btn
-            .is_some_and(|r| rect_contains(r, col, row));
-        let inside_modal = self
-            .hitboxes
-            .modal_rect
-            .is_some_and(|r| rect_contains(r, col, row));
-
-        if let Some(target) = self.confirm_unban {
-            if hit_primary {
-                self.confirm_unban = None;
-                return KeyOutcome::ConfirmUnban(target);
-            }
-            if hit_secondary || !inside_modal {
-                self.confirm_unban = None;
-            }
-            return KeyOutcome::Continue;
-        }
-        if self.confirm_requeue {
-            if hit_primary {
-                self.confirm_requeue = false;
-                return KeyOutcome::ConfirmRequeue;
-            }
-            if hit_secondary || !inside_modal {
-                self.confirm_requeue = false;
-            }
-            return KeyOutcome::Continue;
-        }
-        if self.show_detail {
-            if hit_primary {
-                self.request_unban_selected();
-                self.close_inspector();
-            } else if hit_secondary || !inside_modal {
-                self.close_inspector();
-            }
-            return KeyOutcome::Continue;
-        }
-        if self.show_help && (hit_secondary || !inside_modal) {
-            self.show_help = false;
         }
         KeyOutcome::Continue
     }
 
     fn apply_footer_action(&mut self, action: FooterAction) -> KeyOutcome {
         match action {
-            FooterAction::Search => {
-                self.start_search();
-                KeyOutcome::Continue
-            }
-            FooterAction::Filter => {
-                self.cycle_filter();
-                KeyOutcome::Continue
-            }
-            FooterAction::Inspect => {
-                self.open_inspector();
-                KeyOutcome::Continue
-            }
-            FooterAction::Unban => {
-                self.request_unban_selected();
-                KeyOutcome::Continue
-            }
-            FooterAction::Requeue => {
-                self.request_requeue_dead_letters();
-                KeyOutcome::Continue
-            }
-            FooterAction::Export => KeyOutcome::ExportSnapshot,
-            FooterAction::Pause => {
-                self.paused = !self.paused;
-                KeyOutcome::Continue
-            }
-            FooterAction::Help => {
-                self.show_help = true;
-                KeyOutcome::Continue
-            }
-            FooterAction::Quit => KeyOutcome::Quit,
+            FooterAction::Open => return self.open_story(),
+            FooterAction::Lift => return self.ask_lift(),
+            FooterAction::Export => return KeyOutcome::ExportSnapshot,
+            FooterAction::Quit => return KeyOutcome::Quit,
+            FooterAction::Refresh if self.is_demo => return KeyOutcome::ReplayDemo,
+            FooterAction::Refresh => return KeyOutcome::Refresh,
+            FooterAction::Back => self.back(),
+            FooterAction::Search => self.start_search(),
+            FooterAction::Bans => self.toggle(View::Bans),
+            FooterAction::Totals => self.toggle(View::Totals),
+            FooterAction::Resend => self.ask_resend(),
+            FooterAction::Pause => self.paused = !self.paused,
+            FooterAction::Help => self.toggle(View::Help),
         }
+        KeyOutcome::Continue
     }
 }

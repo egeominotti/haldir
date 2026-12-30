@@ -14,7 +14,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use haldir_cli::top::actions::{execute_live_unban, poll_live_bans};
 use haldir_cli::top::{DiscoveredConfig, discover_config};
-use haldir_core::{CanaryKind, EnforcementAction, EnforcementCommand};
+use haldir_core::EnforcementAction;
 use haldir_storage::SqliteStore;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -52,10 +52,9 @@ fn target_cfg(addr: SocketAddr) -> DiscoveredConfig {
     discover_config(None, Some(&format!("http://{addr}/metrics")), None)
 }
 
-fn banned_store(dir: &TempDir) -> SqliteStore {
+async fn banned_store(dir: &TempDir) -> SqliteStore {
     let store = SqliteStore::open(&dir.path().join("haldir.db")).expect("open");
-    let t = now_ms();
-    record_trip(&store, t, ATTACKER, CanaryKind::Route, "path", "canary:route:path", &[drop_ip(ATTACKER, t)]);
+    trip(now_ms(), ATTACKER, "hard_canary_tripped").banning(3_600).save(&store).await;
     store
 }
 
@@ -66,7 +65,7 @@ fn active(store: &SqliteStore) -> usize {
 #[tokio::test]
 async fn a_refused_unban_leaves_the_saved_ban_in_place() {
     let dir = TempDir::new().expect("tempdir");
-    let store = banned_store(&dir);
+    let store = banned_store(&dir).await;
     let addr = serve(Router::new().route(
         "/_haldir/admin/unban",
         post(|| async { (StatusCode::UNAUTHORIZED, "invalid webhook signature") }),
@@ -81,7 +80,7 @@ async fn a_refused_unban_leaves_the_saved_ban_in_place() {
 #[tokio::test]
 async fn an_unanswered_unban_is_a_failure_and_changes_nothing() {
     let dir = TempDir::new().expect("tempdir");
-    let store = banned_store(&dir);
+    let store = banned_store(&dir).await;
     let addr = serve_silence().await;
     let res = execute_live_unban(&target_cfg(addr), Some(&store), ATTACKER.parse().expect("target")).await;
     assert!(res.is_err(), "no answer reported as success: {res:?}");
@@ -91,7 +90,7 @@ async fn an_unanswered_unban_is_a_failure_and_changes_nothing() {
 #[tokio::test]
 async fn with_the_daemon_stopped_the_saved_ban_is_removed_and_the_message_says_so() {
     let dir = TempDir::new().expect("tempdir");
-    let store = banned_store(&dir);
+    let store = banned_store(&dir).await;
     let cfg = target_cfg(unused_addr().await);
     let msg = execute_live_unban(&cfg, Some(&store), ATTACKER.parse().expect("target")).await.expect("offline unban");
     assert!(msg.to_lowercase().contains("daemon is not running"), "{msg}");
@@ -104,7 +103,7 @@ async fn with_the_daemon_stopped_the_saved_ban_is_removed_and_the_message_says_s
 #[tokio::test]
 async fn with_the_daemon_stopped_the_message_names_what_goes_on_blocking() {
     let dir = TempDir::new().expect("tempdir");
-    let store = banned_store(&dir);
+    let store = banned_store(&dir).await;
     let config = dir.path().join("haldir.toml");
     std::fs::write(&config, "[enforce]\nfirewall_backend = \"nftables\"\nfirewall_dry_run = false\n").expect("config");
     let cfg = discover_config(Some(&config), Some(&format!("http://{}/metrics", unused_addr().await)), None);
@@ -151,12 +150,9 @@ async fn cidr_bans_are_unbanned_by_prefix() {
     .await;
     let dir = TempDir::new().expect("tempdir");
     let store = SqliteStore::open(&dir.path().join("haldir.db")).expect("open");
-    let t = now_ms();
     let cidr = "2001:db8:cafe:1::/64";
-    let cmd = EnforcementCommand::new(
-        EnforcementAction::TarpitCidr { cidr: cidr.parse().expect("cidr"), ttl_secs: 3_600 }, None, 1, t, 3_600,
-    );
-    record_trip(&store, t, ATTACKER, CanaryKind::Route, "path", "canary:route:path", &[cmd]);
+    let hold = EnforcementAction::TarpitCidr { cidr: cidr.parse().expect("cidr"), ttl_secs: 3_600 };
+    trip(now_ms(), ATTACKER, "hard_canary_tripped").doing(hold).save(&store).await;
     let msg = execute_live_unban(&target_cfg(addr), Some(&store), cidr.parse().expect("target")).await.expect("unban");
     assert!(msg.contains(cidr), "{msg}");
     assert_eq!(*seen.lock().expect("lock"), format!(r#"{{"cidr":"{cidr}"}}"#));
