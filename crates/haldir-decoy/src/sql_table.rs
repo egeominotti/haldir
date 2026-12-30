@@ -25,8 +25,11 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
+    /// A number that is not exact, under its number in PostgreSQL.
+    pub(crate) const DOUBLE: Self = Self::Other(701);
+
     pub(crate) fn is_number(self) -> bool {
-        matches!(self, Self::Serial | Self::Int | Self::Long | Self::Wide | Self::Money | Self::Oid)
+        matches!(self, Self::Serial | Self::Int | Self::Long | Self::Wide | Self::Money | Self::Oid | Self::DOUBLE)
     }
 
     pub(crate) fn of_maria(text: &str) -> Self {
@@ -117,6 +120,8 @@ pub(crate) struct Table {
     pub(crate) rows: Vec<Vec<Cell>>,
     /// Tables whose columns are among those of this one, so that a join with them changes nothing.
     pub(crate) holds: &'static [&'static str],
+    /// Keys of the visitor may stand in it.
+    pub(crate) may_hold_keys: bool,
 }
 
 impl Table {

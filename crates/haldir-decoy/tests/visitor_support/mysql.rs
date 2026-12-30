@@ -78,12 +78,21 @@ pub fn read_greeting(greeting: &[u8]) -> (String, Vec<u8>) {
 
 impl Mysql {
     pub async fn login(from: Ipv4Addr, to: SocketAddr, user: &str, password: &str) -> Result<Self, String> {
+        Self::login_for(from, to, user, password, false).await
+    }
+
+    pub fn into_stream(self) -> TcpStream {
+        self.stream
+    }
+
+    /// `many` asks for the right to send several questions in one packet.
+    pub async fn login_for(from: Ipv4Addr, to: SocketAddr, user: &str, password: &str, many: bool) -> Result<Self, String> {
         let mut stream = connect(from, to).await;
         let (_, greeting) = read_packet(&mut stream).await.expect("greeting");
         let (version, salt) = read_greeting(&greeting);
         let proof = scramble(password, &salt);
         // LONG_PASSWORD, PROTOCOL_41, TRANSACTIONS, SECURE_CONNECTION, PLUGIN_AUTH
-        let mut hello = 0x0008_a201u32.to_le_bytes().to_vec();
+        let mut hello = (0x0008_a201u32 | u32::from(many) << 16).to_le_bytes().to_vec();
         hello.extend_from_slice(&[0, 0, 0, 1, 45]);
         hello.extend_from_slice(&[0; 23]);
         hello.extend_from_slice(user.as_bytes());

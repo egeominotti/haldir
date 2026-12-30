@@ -106,6 +106,8 @@ impl Postgres {
             match tag {
                 b'T' => table.columns = columns(&body),
                 b'D' => table.rows.push(cells(&body)),
+                // A line of `COPY ... TO STDOUT`.
+                b'd' => table.rows.push(String::from_utf8_lossy(&body).trim_end().split('\t').map(|cell| Some(cell.to_owned())).collect()),
                 b'E' => failed = Some(error(&body)),
                 b'Z' => return failed.map_or(Ok(table), Err),
                 _ => {}

@@ -1,11 +1,12 @@
 //! Commands about the server and the connection.
 
+use crate::persist::now_unix_us;
 use crate::persist::sanitize_decoy_text;
 use crate::redis_info::{settings, version};
 use crate::redis_reply::{Asked, NO_INTEGER, eval, saved_at, unknown_subcommand, wrong_number};
 use crate::redis_store::Session;
 use crate::redis_wire::Reply;
-use crate::words::fits;
+use crate::words::Pattern;
 
 const NO_PASSWORD: &str = "AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?";
 const PROTECTED: [&str; 3] = ["dir", "dbfilename", "logfile"];
@@ -44,7 +45,7 @@ pub(crate) fn server(asked: &Asked<'_>, session: &mut Session, name: &str, args:
             Reply::ok()
         }
         "SAVE" => {
-            let dir = session.setting(asked, "dir");
+            let dir = session.settings(asked).find(|(name, _)| *name == "dir").map(|(_, value)| value).unwrap_or_default();
             // The error has no text in this version either.
             if FOLDERS.iter().position(|known| *known == dir).is_some_and(|at| at >= WRITABLE) { Reply::Error("ERR".to_owned()) } else { Reply::ok() }
         }
@@ -52,7 +53,10 @@ pub(crate) fn server(asked: &Asked<'_>, session: &mut Session, name: &str, args:
         "BGSAVE" => Reply::simple("Background saving started"),
         "BGREWRITEAOF" => Reply::simple("Background append only file rewriting started"),
         "LASTSAVE" => saved_at(asked),
-        "TIME" => Reply::list([asked.now.to_string(), (asked.now * 7_919 % 1_000_000).to_string()]),
+        "TIME" => {
+            let now = now_unix_us();
+            Reply::list([(now / 1_000_000).to_string(), (now % 1_000_000).to_string()])
+        }
         "SLAVEOF" | "REPLICAOF" => match args[2].parse::<i64>() {
             _ if sub == "NO" && args[2].eq_ignore_ascii_case("one") => Reply::ok(),
             Ok(_) => Reply::ok(),
@@ -146,7 +150,7 @@ pub(crate) fn hello(asked: &Asked<'_>, session: &mut Session, args: &[String]) -
                 2
             }
             ("SETNAME", [name, ..]) => {
-                session.name.clone_from(name);
+                if let Some(refused) = session.rename(name) { return refused; }
                 1
             }
             _ => return Reply::err(format!("Syntax error in HELLO option '{option:.128}'")),
@@ -162,9 +166,19 @@ pub(crate) fn hello(asked: &Asked<'_>, session: &mut Session, args: &[String]) -
 }
 
 impl Session {
-    fn setting(&self, asked: &Asked<'_>, name: &str) -> String {
-        let changed = self.changed.iter().rev().find(|(known, _)| known == name).map(|(_, value)| value.clone());
-        changed.or_else(|| settings(&asked.state.company).find(|(known, _)| *known == name).map(|(_, value)| value)).unwrap_or_default()
+    /// All settings, with what this visitor changed.
+    fn settings<'s>(&'s self, asked: &Asked<'s>) -> impl Iterator<Item = (&'static str, String)> + 's {
+        settings(&asked.state.company).map(|(name, value)| {
+            let changed = self.changed.iter().rev().find(|(known, _)| known == name).map(|(_, value)| value.clone());
+            (name, changed.unwrap_or(value))
+        })
+    }
+
+    /// Gives the connection a name, or says why not.
+    fn rename(&mut self, name: &str) -> Option<Reply> {
+        if name.contains(|c: char| !('!'..='~').contains(&c)) { return Some(Reply::err("Client names cannot contain spaces, newlines or special characters.")); }
+        self.name = name.chars().take(64).collect();
+        None
     }
 }
 
@@ -173,9 +187,9 @@ pub(crate) fn config(asked: &Asked<'_>, session: &mut Session, args: &[String]) 
     let sub = args[1].to_ascii_uppercase();
     match (sub.as_str(), &args[2..]) {
         ("GET", patterns) if patterns.len() == 1 || (!old && !patterns.is_empty()) => {
-            let patterns: Vec<String> = patterns.iter().map(|pattern| pattern.to_ascii_lowercase()).collect();
-            let found = settings(&asked.state.company).filter(|(name, _)| patterns.iter().any(|pattern| fits(pattern, name)));
-            Reply::Map(found.map(|(name, _)| (Reply::bulk(name), Reply::bulk(session.setting(asked, name)))).collect())
+            let patterns: Vec<Pattern> = patterns.iter().map(|pattern| Pattern::of(&pattern.to_ascii_lowercase())).collect();
+            let found = session.settings(asked).filter(|(name, _)| patterns.iter().any(|pattern| pattern.fits(name)));
+            Reply::Map(found.map(|(name, value)| (Reply::bulk(name), Reply::bulk(value))).collect())
         }
         ("SET", [name, value]) => set(asked, session, &name.to_ascii_lowercase(), value),
         ("GET" | "SET", _) if !old => Reply::err(format!("wrong number of arguments for 'config|{}' command", sub.to_ascii_lowercase())),
@@ -217,7 +231,7 @@ pub(crate) fn client(asked: &Asked<'_>, session: &mut Session, args: &[String]) 
     let old = asked.is_old();
     let line = |command: &str| {
         let Session { id, address, name, db, .. } = &*session;
-        let age = asked.now.saturating_sub(session.began);
+        let age = asked.now().saturating_sub(session.began);
         let name = sanitize_decoy_text(name, "", "");
         if old {
             format!("id={id} addr={address} fd=9 name={name} age={age} idle=0 flags=N db={db} sub=0 psub=0 multi=-1 qbuf=26 qbuf-free=32742 argv-mem=10 obl=0 oll=0 omem=0 tot-mem=61466 events=r cmd=client user=default\n")
@@ -232,13 +246,7 @@ pub(crate) fn client(asked: &Asked<'_>, session: &mut Session, args: &[String]) 
         ("ID", []) => Reply::Int(session.id as i64),
         ("GETNAME", []) if session.name.is_empty() => Reply::Nil,
         ("GETNAME", []) => Reply::bulk(&session.name),
-        ("SETNAME", [name]) if name.contains(|c: char| !('!'..='~').contains(&c)) => {
-            Reply::err("Client names cannot contain spaces, newlines or special characters.")
-        }
-        ("SETNAME", [name]) => {
-            session.name = name.chars().take(64).collect();
-            Reply::ok()
-        }
+        ("SETNAME", [name]) => session.rename(name).unwrap_or_else(Reply::ok),
         ("KILL", [address]) if !address.is_empty() => Reply::err("No such client"),
         ("REPLY", [_]) => Reply::ok(),
         ("NO-EVICT", [_]) if !old => Reply::ok(),

@@ -2,7 +2,7 @@ use std::net::IpAddr;
 use std::sync::{MutexGuard, PoisonError};
 
 use haldir_core::{
-    ActorKey, ActorState, CoreEffect, HaldirConfig, Observation, OffenseEscalation, OffenseLedger,
+    ActorKey, ActorState, CanaryId, CoreEffect, HaldirConfig, Observation, OffenseEscalation, OffenseLedger,
     OffenseRecord, VirtualTimestamp,
 };
 use ipnet::IpNet;
@@ -14,8 +14,9 @@ use super::{BanTable, BanVerdict};
 /// unban goes through it. Its lock is a leaf: nothing else is locked while it is held.
 impl BanTable {
     /// Whether one more event of `ip` that changes nothing goes to the database: see `event_share.rs`.
-    pub fn may_save_event(&self, ip: IpAddr, now_ms: u64) -> bool {
-        let fits = self.event_shares.take(ip, now_ms);
+    /// `given_keys` are those that it was shown.
+    pub fn may_save_event(&self, ip: IpAddr, now_ms: u64, given_keys: &[CanaryId]) -> bool {
+        let fits = self.event_shares.take(ip, now_ms, given_keys);
         if !fits { metrics::counter!("haldir_events_not_saved_total").increment(1); }
         fits
     }

@@ -11,6 +11,7 @@ use haldir_core::{
 };
 use haldir_enforce::BanTable;
 use haldir_storage::SqliteStore;
+use tokio::sync::Semaphore;
 use tracing::warn;
 
 use crate::logins::Logins;
@@ -93,6 +94,8 @@ pub(crate) struct DecoyState {
     /// When the server that is played here started, long before Haldir did.
     up_since_secs: u64,
     pub(crate) logins: Logins,
+    /// Answers that are computed at the same time. The rest of the machine is for the visitors of the website.
+    pub(crate) computing: Arc<Semaphore>,
     mysql_conn_seq: AtomicU32,
     postgres_pid_seq: AtomicU32,
     seen_actors: Mutex<HashSet<IpAddr>>,
@@ -118,6 +121,7 @@ impl DecoyState {
             up_since_secs: (now_unix_ms() / 1_000).saturating_sub(up_for),
             company,
             logins: Logins::default(),
+            computing: Arc::new(Semaphore::new((std::thread::available_parallelism().map_or(1, usize::from) / 4).clamp(1, 2))),
             policy: Arc::new(ArcSwap::new(policy)),
             ban_table,
             canary_engine: Arc::new(ArcSwap::new(canary_engine)),
@@ -251,4 +255,9 @@ pub(crate) fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+/// Finer, for programs that tell the time so.
+pub(crate) fn now_unix_us() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_micros() as u64)
 }

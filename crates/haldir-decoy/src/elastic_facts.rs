@@ -1,6 +1,8 @@
 //! What the released versions of Elasticsearch say about themselves. Commit, date and Lucene version are
 //! those in the manifests of the packages on Maven Central; the rest was asked of servers of each version.
 
+use haldir_core::Company;
+
 pub(crate) struct Version {
     pub(crate) number: &'static str,
     pub(crate) hash: &'static str,
@@ -22,12 +24,17 @@ impl Version {
         if self.is_7() { ("6.8.0", "6.0.0-beta1") } else { ("7.17.0", "7.0.0") }
     }
 
+    /// How long the headers of a request may be, in bytes.
+    pub(crate) fn max_headers(&self) -> usize {
+        if self.is_7() { 8_192 } else { 16_384 }
+    }
+
     pub(crate) fn roles(&self) -> &'static str {
         if self.is_7() { "cdfhimrstw" } else { "cdfhilmrstw" }
     }
 }
 
-pub(crate) const VERSIONS: [Version; 6] = [
+const VERSIONS: [Version; 6] = [
     Version {
         number: "7.17.9", hash: "ef48222227ee6b9e70e502f0f0daa52435ee634d", date: "2023-01-31T05:34:43.305517834Z",
         lucene: "8.11.1", index: "7170999", counts_primaries: false,
@@ -53,6 +60,11 @@ pub(crate) const VERSIONS: [Version; 6] = [
         lucene: "9.12.2", index: "8536000", counts_primaries: true,
     },
 ];
+
+/// The version that this node names.
+pub(crate) fn version(company: &Company) -> &'static Version {
+    &VERSIONS[company.number("elastic version", 0, VERSIONS.len() as u64) as usize % VERSIONS.len()]
+}
 
 /// The answer to `/_cat`. Versions 8.13 to 8.17 forget a line break in it.
 pub(crate) fn cat_list(version: &Version) -> String {

@@ -3,9 +3,9 @@
 use sha1::{Digest as _, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::server::MAX_LINE_BYTES;
-use crate::sql_run::{Output, Shown};
-use crate::sql_table::{Column, Kind};
+use crate::mysql_columns::{Content, definition};
+use crate::server::{MAX_LINE_BYTES, TLS_HANDSHAKE};
+use crate::sql_run::Output;
 
 pub(crate) const NATIVE: &str = "mysql_native_password";
 pub(crate) const STATUS_IN_TRANSACTION: u16 = 1;
@@ -25,19 +25,33 @@ const CLIENT_NO_EOF: u32 = 1 << 24;
 const MORE_ABOUT_COLUMNS: u32 = 1 << 3;
 const COLUMNS_ONCE: u32 = 1 << 4;
 
-/// Number and content of a packet. `None` at the end and for one that is too long.
-pub(crate) async fn read_packet<R: AsyncRead + Unpin>(reader: &mut R) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+pub(crate) enum Packet {
+    /// Number and content.
+    Of(u8, Vec<u8>),
+    /// Its first bytes, which name another protocol if it is none of MySQL.
+    TooLong([u8; 4]),
+}
+
+impl Packet {
+    /// The beginning of HTTP or TLS. A web page can make the browser of its visitor send this.
+    pub(crate) fn is_from_a_browser(&self) -> bool {
+        matches!(self, Self::TooLong(head) if head.starts_with(&TLS_HANDSHAKE) || [b"GET ", b"POST", b"HEAD", b"OPTI"].contains(&head))
+    }
+}
+
+/// `None` at the end.
+pub(crate) async fn read_packet<R: AsyncRead + Unpin>(reader: &mut R) -> std::io::Result<Option<Packet>> {
     let mut head = [0u8; 4];
     if let Err(err) = reader.read_exact(&mut head).await {
         return if err.kind() == std::io::ErrorKind::UnexpectedEof { Ok(None) } else { Err(err) };
     }
     let [a, b, c, number] = head;
     let size = u32::from_le_bytes([a, b, c, 0]) as usize;
-    // The first bytes of another protocol say an odd number. Nobody waits for the rest of it.
-    if size > MAX_LINE_BYTES { return Ok(Some((number, Vec::new()))); }
+    // Nobody waits for the rest of it.
+    if size > MAX_LINE_BYTES { return Ok(Some(Packet::TooLong(head))); }
     let mut body = vec![0u8; size];
     reader.read_exact(&mut body).await?;
-    Ok(Some((number, body)))
+    Ok(Some(Packet::Of(number, body)))
 }
 
 /// The packets of one answer.
@@ -50,7 +64,7 @@ pub(crate) struct Packets {
     pub(crate) status: u16,
 }
 
-fn put(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn put(out: &mut Vec<u8>, bytes: &[u8]) {
     match bytes.len() {
         size @ 0..=250 => out.push(size as u8),
         size @ 251..=0xffff => {
@@ -128,67 +142,14 @@ impl Packets {
         let count = output.columns.len() as u8;
         if self.more & COLUMNS_ONCE != 0 { self.push(&[count, 1]) } else { self.push(&[count]) }
         for (at, shown) in output.columns.iter().enumerate() {
-            let longest = output.rows.iter().filter_map(|row| row.get(at)?.as_ref()).map(|text| text.chars().count()).max().unwrap_or(0);
-            self.push(&definition(output, shown, alias, longest, self.more & MORE_ABOUT_COLUMNS != 0));
+            let content = Content::of(output, at);
+            self.push(&definition(output, shown, alias, content, self.more & MORE_ABOUT_COLUMNS != 0));
         }
         if !self.without_eof {
             let [low, high] = (self.status | if output.table.is_some() { 0x20 } else { 0 }).to_le_bytes();
             self.push(&[0xfe, 0, 0, low, high]);
         }
     }
-}
-
-fn definition(output: &Output, shown: &Shown, alias: Option<&str>, longest: usize, more: bool) -> Vec<u8> {
-    const NOT_NULL: u16 = 1;
-    const KEY: u16 = 2;
-    const BLOB: u16 = 0x10;
-    const UNSIGNED: u16 = 0x20;
-    const BINARY: u16 = 0x80;
-    const NO_DEFAULT: u16 = 0x1000;
-    const PART_OF_KEY: u16 = 0x4000;
-    let column = shown.source.and_then(|at| output.table.as_ref()?.columns.get(at));
-    let table = output.table.as_ref().filter(|_| column.is_some());
-    let mut body = Vec::with_capacity(64);
-    put(&mut body, b"def");
-    put(&mut body, table.map_or("", |table| &table.schema).as_bytes());
-    put(&mut body, table.map_or("", |table| alias.unwrap_or(&table.name)).as_bytes());
-    put(&mut body, table.map_or("", |table| &table.name).as_bytes());
-    put(&mut body, shown.name.as_bytes());
-    put(&mut body, column.map_or("", |column| &column.name).as_bytes());
-    let digits = longest.max(1) as u32;
-    let (kind, size, mut flags, decimals) = match (shown.kind, column.is_some()) {
-        (Kind::Serial, true) => (8, 20, 0x200 | UNSIGNED, 0),
-        (Kind::Serial | Kind::Long, _) => (8, if column.is_some() { 20 } else { 21 }, 0, 0),
-        (Kind::Wide, _) => (8, 21, UNSIGNED, 0),
-        (Kind::Money, _) => (0xf6, if column.is_some() { 12 } else { digits }, 0, 2),
-        (Kind::Flag, _) => (1, 1, 0, 0),
-        (Kind::Time, _) => (0x0c, 19, BINARY, 0),
-        (Kind::Null, _) => (6, 0, BINARY, 0),
-        (Kind::Text, true) => (0xfc, 262_140, BLOB, 0),
-        (Kind::Varchar(length), true) => (0xfd, u32::from(length) * 4, 0, 0),
-        (Kind::Text | Kind::Varchar(_) | Kind::Name | Kind::Other(_), _) => (0xfd, digits * 4, 0, 39),
-        _ => (3, if column.is_some() { 11 } else { digits }, 0, 0),
-    };
-    let is_text = matches!(kind, 0xfc | 0xfd);
-    match column {
-        Some(Column { nullable, key, kind, .. }) => {
-            if !nullable { flags |= NOT_NULL | NO_DEFAULT; }
-            if *key { flags |= KEY | PART_OF_KEY; }
-            // A number that counts up needs no default.
-            if *kind == Kind::Serial { flags &= !NO_DEFAULT; }
-        }
-        None if !is_text => flags |= BINARY | if output.rows.iter().all(|row| row.iter().all(Option::is_some)) { NOT_NULL } else { 0 },
-        None => {}
-    }
-    // Nothing special about any of them.
-    if more { body.push(0); }
-    body.push(0x0c);
-    body.extend_from_slice(&if is_text { 0x2du16 } else { 0x3f }.to_le_bytes());
-    body.extend_from_slice(&size.to_le_bytes());
-    body.push(kind);
-    body.extend_from_slice(&flags.to_le_bytes());
-    body.extend_from_slice(&[decimals, 0, 0]);
-    body
 }
 
 /// What the client says about itself.

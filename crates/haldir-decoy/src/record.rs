@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord, ContainmentState,
-    EnforcementAction, EnforcementCommand, ReaderKeys, canonical_ip, drop_action_for_ip, reader_key_ids,
+    EnforcementAction, EnforcementCommand, KeySet, canonical_ip, drop_action_for_ip, reader_key_ids,
     tarpit_action_for_actor,
 };
 use haldir_enforce::{BanVerdict, save_trip};
@@ -19,35 +19,24 @@ use crate::persist::{DecoyState, now_unix_ms};
 pub(crate) enum Key {
     /// The visitor has seen none. The event carries the number that stands for the service.
     None,
-    /// The visitor was shown their keys, this one among them.
-    Shown(CanaryKind),
+    /// The visitor was given these.
+    Shown(KeySet),
     /// The visitor used their API key as a password.
     Used,
 }
 
 impl Key {
-    /// Looks into the answer itself, so that an event never says more or less than the visitor saw.
-    pub(crate) fn shown_in(answer: &str, keys: &ReaderKeys) -> Self {
-        if answer.contains(&keys.aws_key_id) || answer.contains(&keys.aws_secret) {
-            Self::Shown(CanaryKind::AwsAccessKey)
-        } else if answer.contains(&keys.bearer) {
-            Self::Shown(CanaryKind::BearerToken)
-        } else if answer.contains(&keys.api_key) {
-            Self::Shown(CanaryKind::ApiKey)
-        } else {
-            Self::None
-        }
-    }
-
-    /// Number and kind of the key, and the numbers of all keys that this visitor now has.
+    /// Number and kind of the key that the event is about, and the numbers of all keys that the visitor got with it.
     fn of(self, state: &DecoyState, service: &str, visitor: IpAddr) -> (CanaryId, CanaryKind, Vec<CanaryId>) {
         let ids = reader_key_ids(&state.node_secret, visitor);
         let [aws, bearer, api_key] = ids;
+        let nothing = (state.canaries.id_of(service), CanaryKind::AwsAccessKey, Vec::new());
         match self {
-            Self::None => (state.canaries.id_of(service), CanaryKind::AwsAccessKey, Vec::new()),
-            Self::Shown(CanaryKind::ApiKey) => (api_key, CanaryKind::ApiKey, ids.to_vec()),
-            Self::Shown(CanaryKind::BearerToken) => (bearer, CanaryKind::BearerToken, ids.to_vec()),
-            Self::Shown(_) => (aws, CanaryKind::AwsAccessKey, ids.to_vec()),
+            Self::None => nothing,
+            Self::Shown(keys) => keys.first().map_or(nothing, |kind| {
+                let id = match kind { CanaryKind::ApiKey => api_key, CanaryKind::BearerToken => bearer, _ => aws };
+                (id, kind, keys.ids(ids))
+            }),
             Self::Used => (api_key, CanaryKind::ApiKey, Vec::new()),
         }
     }
@@ -105,7 +94,7 @@ pub(crate) async fn record_decoy_event(
     // Without a packet filter a banned client still gets here. Its ban is saved already, unless it has
     // just become a stronger one.
     let is_saved = before != BanVerdict::Allow && state.ban_table.check(&actor, None, now_ms) == before;
-    if should_enforce && is_saved && !state.ban_table.may_save_event(canon_ip, now_ms) {
+    if should_enforce && is_saved && !state.ban_table.may_save_event(canon_ip, now_ms, &given_keys) {
         return;
     }
     let token_hash = *blake3::hash(format!("{reason}:{canon_ip}").as_bytes()).as_bytes();

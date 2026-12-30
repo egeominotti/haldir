@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use haldir_core::{CanaryEngine, DecoyServicesConfig, HaldirConfig, KeyRing};
+use haldir_decoy::fuzz_api::{fuzz_parse_elastic_bytes, fuzz_parse_mysql_bytes, fuzz_parse_postgres_bytes, fuzz_parse_redis_bytes};
 use haldir_decoy::{DecoyDeps, HaldirDecoyServer};
 use haldir_enforce::BanTable;
 use haldir_storage::SqliteStore;
@@ -222,4 +223,62 @@ fn prop_decoy_tcp_parsers_survive_arbitrary_malformed_bytes_without_brand_leak()
         let _ = tx.send(true);
         server_handle.await.expect("decoy server graceful shutdown");
     });
+}
+
+/// Parts of questions that are understood. Random bytes would not get beyond the first word.
+const WORDS: &[&str] = &[
+    "SELECT", "SELECT", "SELECT", "*", "FROM", "WHERE", "ORDER BY", "DESC", "LIMIT", "OFFSET", "DISTINCT", "AS", "AND", "OR", "NOT", "IN (", "BETWEEN", "LIKE", "IS NULL", "CASE", "WHEN", "THEN", "ELSE", "END",
+    "(", ")", ")", ",", ",", ";", "=", "<>", "<", ">=", "+", "-", "*", "/", "%", "DIV", "MOD", "||", "::", "::int", "::text", ".", "~", "1", "0", "-1", "2.5", "9223372036854775807", "99999999999999999999", "'a'", "''", "'%'", "'5'",
+    "'\u{130}\u{df}'", "NULL", "TRUE", "@@version", "@@wsrep_on", "@x", "name", "setting", "table_name", "user", "x",
+    "information_schema.tables", "information_schema.columns", "information_schema.global_variables", "mysql.user", "pg_settings", "pg_class", "pg_database", "pg_shadow", "pg_roles", "dual",
+    "concat(", "replace(", "repeat(", "substr(", "left(", "right(", "hex(", "reverse(", "lower(", "length(", "md5(", "count(*)", "count(", "max(", "min(", "sum(", "group_concat(", "string_agg(", "array_agg(", "array_to_string(",
+    "coalesce(", "if(", "cast(", "extractvalue(", "sleep(", "pg_sleep(", "benchmark(", "current_setting(", "pg_get_userbyid(", "pg_size_pretty(", "to_regclass(", "abs(", "lpad(", "version()", "database()", "now()",
+    "SHOW", "TABLES", "DATABASES", "VARIABLES", "STATUS", "GLOBAL", "TABLE STATUS", "PROCESSLIST", "DESCRIBE", "USE", "SET", "TABLE", "COPY", "TO STDOUT", "BEGIN", "COMMIT", "ROLLBACK", "EXPLAIN", "PREPARE", "GROUP BY", "UNION", "JOIN", "ON",
+];
+const COMMANDS: &[&str] = &[
+    "GET", "SET", "SETEX", "PSETEX", "GETSET", "EXPIRE", "PEXPIRE", "TTL", "PERSIST", "HSET", "HMSET", "HGETALL", "HMGET", "KEYS", "SCAN", "CONFIG", "CLIENT", "HELLO", "INFO", "MULTI", "EXEC", "DISCARD", "INCR", "APPEND", "MGET", "DEL",
+    "RENAME", "TYPE", "SELECT", "AUTH", "SLAVEOF", "DEBUG", "MEMORY", "OBJECT", "ACL", "LIST", "REWRITE", "RESETSTAT", "EX", "PX", "NX", "XX", "GT", "LT", "KEEPTTL", "MATCH", "COUNT", "a", "b", "*", "?*", "[a-z]*", "[^", "\\", "0", "1", "-1", "3",
+    "9223372036854775807", "\"a b\"", "\"", "\r\n", "\r\n", "\r\n", "\r\n", "\r\n",
+];
+const REQUESTS: &[&str] = &[
+    "GET ", "POST ", "HEAD ", "PUT ", "/", "/_search", "/_cat/indices", "/_cat/nodes", "/_mapping", "/_cluster/health", "?", "&", "size=5", "from=2", "q=level:error", "sort=@timestamp:desc", "format=json", "v", "pretty", "h=index", "=", ",", "%41", "%",
+    " HTTP/1.1\r\n", " HTTP/1.0\r\n", "Host: a\r\n", "User-Agent: Mozilla/5.0\r\n", "Content-Type: application/json\r\n", "Content-Length: 30\r\n", "Transfer-Encoding: chunked\r\n", "\r\n", "\r\n",
+    "{\"query\":", "{\"match\":{\"message\":\"a\"}}", "{\"bool\":{\"should\":[", "{\"match_all\":{}}", "]}}", "}", "\"size\":", "5", "a\r\n", "0\r\n",
+];
+
+fn some_of(words: &'static [&'static str], between: &'static str) -> impl Strategy<Value = String> {
+    prop::collection::vec(prop::sample::select(words), 1..40).prop_map(move |words| words.join(between))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 2_000, ..ProptestConfig::default() })]
+
+    /// The code behind the connection, as `fuzz/` calls it: whatever is asked, there is an answer, and never a long one.
+    #[test]
+    fn questions_made_of_real_words_are_answered(question in some_of(WORDS, " "), commands in some_of(COMMANDS, " "), request in some_of(REQUESTS, "")) {
+        const LONGEST: usize = 600_000;
+        let mut mysql = (question.len() as u32 + 1).to_le_bytes()[..3].to_vec();
+        mysql.extend_from_slice(&[0, 3]);
+        mysql.extend_from_slice(question.as_bytes());
+        let size = fuzz_parse_mysql_bytes(&mysql);
+        prop_assert!((1..LONGEST).contains(&size), "MariaDB, {} bytes: {}", size, question);
+
+        let mut postgres = b"\0\0\0\x08\0\x03\0\0Q".to_vec();
+        postgres.extend_from_slice(&(question.len() as u32 + 5).to_be_bytes());
+        postgres.extend_from_slice(question.as_bytes());
+        postgres.push(0);
+        let size = fuzz_parse_postgres_bytes(&postgres);
+        prop_assert!((1..LONGEST).contains(&size), "PostgreSQL, {} bytes: {}", size, question);
+
+        prop_assert!(fuzz_parse_redis_bytes(commands.as_bytes()) < 8 * LONGEST, "Redis: {}", commands);
+        prop_assert!(fuzz_parse_elastic_bytes(request.as_bytes()) < 8 * LONGEST, "Elasticsearch: {}", request);
+    }
+
+    #[test]
+    fn any_bytes_are_read(data in prop::collection::vec(any::<u8>(), 0..600)) {
+        fuzz_parse_redis_bytes(&data);
+        fuzz_parse_mysql_bytes(&data);
+        fuzz_parse_postgres_bytes(&data);
+        fuzz_parse_elastic_bytes(&data);
+    }
 }

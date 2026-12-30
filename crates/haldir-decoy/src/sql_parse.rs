@@ -57,6 +57,13 @@ pub(crate) struct Select {
     pub(crate) offset: usize,
 }
 
+impl Select {
+    /// `SELECT *`, still without a table.
+    pub(crate) fn all() -> Self {
+        Self { items: vec![Item { expr: Expr::Star, alias: None, text: "*".to_owned() }], ..Self::default() }
+    }
+}
+
 /// The part of a question in which something is wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Clause {

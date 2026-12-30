@@ -9,9 +9,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use haldir_core::{CanaryEngine, Company, DecoyServicesConfig, HaldirConfig, KeyRing, ReaderKeys};
+use haldir_core::{ActorKey, CanaryEngine, CanaryId, Company, DecoyServicesConfig, HaldirConfig, KeyRing, ReaderKeys};
 use haldir_decoy::{DecoyDeps, DecoyReloadHandle, HaldirDecoyServer};
-use haldir_enforce::BanTable;
+use haldir_enforce::{BanTable, BanVerdict};
 use haldir_storage::SqliteStore;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -27,6 +27,7 @@ pub struct Node {
     pub secret: [u8; 32],
     pub company: Company,
     pub store: SqliteStore,
+    pub bans: Arc<BanTable>,
     pub redis: SocketAddr,
     pub mysql: SocketAddr,
     pub postgres: SocketAddr,
@@ -56,11 +57,20 @@ impl Node {
 
     /// Nobody is banned here, because the visitors of these tests come back.
     pub fn start(secret: [u8; 32]) -> Self {
+        Self::with(secret, &["127.0.0.0/8"])
+    }
+
+    /// A node that bans, as in production.
+    pub fn that_bans(number: u8) -> Self {
+        Self::with(*blake3::hash(&[number]).as_bytes(), &[])
+    }
+
+    fn with(secret: [u8; 32], allowlist: &[&str]) -> Self {
         let any = || Some("127.0.0.1:0".to_owned());
         let config = HaldirConfig {
             shadow_mode: false,
             trusted_proxies: Vec::new(),
-            allowlist_cidrs: vec!["127.0.0.0/8".parse().expect("network")],
+            allowlist_cidrs: allowlist.iter().map(|network| network.parse().expect("network")).collect(),
             decoy_services: DecoyServicesConfig {
                 enabled: true,
                 redis_listen_addr: any(),
@@ -75,8 +85,9 @@ impl Node {
         };
         let dir = TempDir::new().expect("directory");
         let store = SqliteStore::open(&dir.path().join("decoy.db")).expect("store");
+        let bans = Arc::new(BanTable::new(config.allowlist_cidrs.clone()));
         let deps = DecoyDeps {
-            ban_table: Arc::new(BanTable::new(config.allowlist_cidrs.clone())),
+            ban_table: Arc::clone(&bans),
             canary_engine: Arc::new(CanaryEngine::new(keyring(), Vec::new())),
             store: Some(store.clone()),
             node_secret: secret,
@@ -88,11 +99,33 @@ impl Node {
         let reload = server.reload_handle();
         let (tx, rx) = watch::channel(false);
         let task = tokio::spawn(async move { server.serve(rx).await.expect("serve") });
-        Self { secret, company: Company::of(&secret), store, redis, mysql, postgres, elastic, reload, config, tx, task, dir }
+        Self { secret, company: Company::of(&secret), store, bans, redis, mysql, postgres, elastic, reload, config, tx, task, dir }
     }
 
     pub fn keys_of(&self, visitor: Ipv4Addr) -> ReaderKeys {
         ReaderKeys::of(&http_engine(&self.secret), &self.secret, IpAddr::V4(visitor))
+    }
+
+    pub fn is_banned(&self, visitor: Ipv4Addr) -> bool {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("time").as_millis() as u64;
+        self.bans.check(&ActorKey::Ip(IpAddr::V4(visitor)), None, now) != BanVerdict::Allow
+    }
+
+    /// Reason and given keys of the events of a visitor, the newest first.
+    pub async fn events(&self, visitor: Ipv4Addr) -> Vec<(String, Vec<CanaryId>)> {
+        let all = self.store.load_events_async(None, 0, 500).await.expect("events").events;
+        all.into_iter().rev().filter(|event| event.record.actor == ActorKey::Ip(IpAddr::V4(visitor))).map(|event| (event.record.reason.to_string(), event.given_keys)).collect()
+    }
+
+    /// The events, as soon as there are so many. An answer is with the visitor before it is written down.
+    pub async fn events_after(&self, visitor: Ipv4Addr, count: usize) -> Vec<(String, Vec<CanaryId>)> {
+        let end = tokio::time::Instant::now() + PATIENCE;
+        loop {
+            let events = self.events(visitor).await;
+            if events.len() >= count { return events; }
+            assert!(tokio::time::Instant::now() < end, "only {events:?} of {count}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     pub async fn stop(self) {

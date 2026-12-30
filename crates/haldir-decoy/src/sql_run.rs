@@ -2,6 +2,9 @@
 
 use std::cmp::Ordering;
 
+use haldir_core::KeySet;
+
+use crate::sql_budget::Budget;
 use crate::sql_parse::{Clause, Expr, Fault, Item, Select};
 use crate::sql_table::{Cell, Column, Kind, Table};
 
@@ -15,26 +18,35 @@ pub(crate) trait World {
     fn variable(&self, name: &str) -> Option<Value>;
     /// A function of single values. `at` is its place in the question.
     fn function(&self, name: &str, args: &[Value], at: usize) -> Result<Value, Fault>;
+    /// What this message may still cost.
+    fn budget(&self) -> &Budget;
+    fn keys_in(&self, text: &str) -> KeySet;
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Value {
     pub(crate) text: Cell,
     pub(crate) kind: Kind,
+    /// Keys of the visitor that this was made of.
+    pub(crate) keys: KeySet,
 }
 
 impl Value {
+    pub(crate) fn of(text: Cell, kind: Kind) -> Self {
+        Self { text, kind, keys: KeySet::NONE }
+    }
+
     pub(crate) fn new(text: impl ToString, kind: Kind) -> Self {
-        Self { text: Some(text.to_string()), kind }
+        Self::of(Some(text.to_string()), kind)
     }
 
     pub(crate) fn null(kind: Kind) -> Self {
-        Self { text: None, kind }
+        Self::of(None, kind)
     }
 
     pub(crate) fn flag(on: Option<bool>, maria: bool) -> Self {
         let text = on.map(|on| match (maria, on) { (true, true) => "1", (true, false) => "0", (false, true) => "t", (false, false) => "f" }.to_owned());
-        Self { text, kind: if maria { Kind::Int } else { Kind::Flag } }
+        Self::of(text, if maria { Kind::Int } else { Kind::Flag })
     }
 
     fn is_true(&self) -> Option<bool> {
@@ -46,7 +58,8 @@ impl Value {
 /// The number at the beginning of a text, as MariaDB reads it.
 pub(crate) fn number(text: &str) -> f64 {
     let end = text.char_indices().find(|(at, c)| !(c.is_ascii_digit() || *c == '.' || *at == 0 && *c == '-')).map_or(text.len(), |(at, _)| at);
-    text.get(..end).and_then(|digits| digits.parse().ok()).unwrap_or(0.0)
+    // More digits than this are beyond every number.
+    text.get(..end.min(400)).and_then(|digits| digits.parse().ok()).unwrap_or(0.0)
 }
 
 pub(crate) struct Shown {
@@ -61,6 +74,8 @@ pub(crate) struct Output {
     pub(crate) table: Option<Table>,
     pub(crate) columns: Vec<Shown>,
     pub(crate) rows: Vec<Vec<Cell>>,
+    /// The keys in each row, or nothing if there are none in any.
+    pub(crate) keys: Vec<KeySet>,
 }
 
 /// One row, or all rows for a question that counts them.
@@ -72,8 +87,8 @@ enum On<'r> {
 
 struct Run<'w> {
     world: &'w dyn World,
-    work: std::cell::Cell<usize>,
     columns: &'w [Column],
+    may_hold_keys: bool,
 }
 
 pub(crate) fn run(world: &dyn World, select: &Select) -> Result<Output, Fault> {
@@ -89,7 +104,7 @@ pub(crate) fn run(world: &dyn World, select: &Select) -> Result<Output, Fault> {
         }
     }
     let rows = table.as_mut().map_or_else(|| vec![Vec::new()], |table| std::mem::take(&mut table.rows));
-    let run = Run { world, work: std::cell::Cell::new(0), columns: table.as_ref().map_or(&[], |table| &table.columns) };
+    let run = Run { world, columns: table.as_ref().map_or(&[], |table| &table.columns), may_hold_keys: table.as_ref().is_some_and(|table| table.may_hold_keys) };
 
     let mut items: Vec<(Item, Option<usize>)> = Vec::new();
     for item in &select.items {
@@ -128,14 +143,16 @@ pub(crate) fn run(world: &dyn World, select: &Select) -> Result<Output, Fault> {
     }).collect();
     for (expr, _) in &order { run.check(expr, Clause::Order)?; }
     if !order.is_empty() && !counts {
-        let mut keyed = Vec::with_capacity(kept.len());
+        let (mut keyed, mut bytes) = (Vec::with_capacity(kept.len()), 0);
         for row in kept {
-            let keys = order.iter().map(|(expr, _)| run.value(expr, On::Row(&row))).collect::<Result<Vec<_>, _>>()?;
+            let keys = order.iter().map(|(expr, _)| run.value(expr, On::Row(&row)).map(Side::of)).collect::<Result<Vec<_>, _>>()?;
+            bytes += keys.iter().map(|key| key.text().len()).sum::<usize>();
             keyed.push((keys, row));
         }
+        run.worked(cost_of_order(keyed.len() * order.len(), bytes))?;
         keyed.sort_by(|(a, _), (b, _)| {
             a.iter().zip(b).zip(&order).map(|((a, b), (_, down))| {
-                let order = run.order(a, b);
+                let order = a.cmp(b, world.maria());
                 if *down { order.reverse() } else { order }
             }).find(|order| order.is_ne()).unwrap_or(Ordering::Equal)
         });
@@ -143,22 +160,30 @@ pub(crate) fn run(world: &dyn World, select: &Select) -> Result<Output, Fault> {
     }
 
     let project = |on: On<'_>| items.iter().map(|(item, _)| run.value(&item.expr, on)).collect::<Result<Vec<_>, _>>();
-    let mut found = if counts { vec![project(On::All(&kept))?] } else { kept.iter().map(|row| project(On::Row(row))).collect::<Result<Vec<_>, _>>()? };
+    let (offset, limit) = (select.offset, select.limit.unwrap_or(usize::MAX));
+    let mut found = if counts { vec![project(On::All(&kept))?] } else {
+        // Rows that nobody gets are not computed, unless it has to be known which of them are the same.
+        let (skip, take) = if select.distinct { (0, usize::MAX) } else { (offset, limit) };
+        kept.iter().skip(skip).take(take).map(|row| project(On::Row(row))).collect::<Result<Vec<_>, _>>()?
+    };
+    // `LIMIT 0` takes the rows away, not the kinds of their columns.
+    let kinds = found.first().map(|row| row.iter().map(|value| value.kind).collect::<Vec<_>>());
     if select.distinct {
         let mut seen = std::collections::HashSet::new();
         found.retain(|row| seen.insert(row.iter().map(|value| value.text.clone()).collect::<Vec<_>>()));
     }
+    if select.distinct || counts { found = found.into_iter().skip(offset).take(limit).collect(); }
+    let size: usize = found.iter().flatten().map(|value| 8 + value.text.as_ref().map_or(0, String::len)).sum();
+    world.budget().answer(size)?;
     let empty: Vec<Cell> = vec![None; run.columns.len()];
-    let kinds = match found.first() {
-        Some(row) => row.iter().map(|value| value.kind).collect(),
-        None => items.iter().map(|(item, _)| run.value(&item.expr, On::Row(&empty)).map_or(Kind::Text, |value| value.kind)).collect::<Vec<_>>(),
-    };
+    let kinds = kinds.unwrap_or_else(|| items.iter().map(|(item, _)| run.value(&item.expr, On::Row(&empty)).map_or(Kind::Text, |value| value.kind)).collect());
     let columns = items.iter().zip(kinds).map(|((item, source), kind)| {
         let name = item.alias.clone().unwrap_or_else(|| if world.maria() { name_in_maria(item) } else { name_in_postgres(&item.expr).to_owned() });
         Shown { name, source: *source, kind: source.and_then(|at| run.columns.get(at)).map_or(kind, |column| column.kind) }
     }).collect();
-    let rows = found.into_iter().skip(select.offset).take(select.limit.unwrap_or(usize::MAX)).map(|row| row.into_iter().map(|value| value.text).collect()).collect();
-    Ok(Output { table, columns, rows })
+    let keys = if run.may_hold_keys { found.iter().map(|row| row.iter().fold(KeySet::NONE, |keys, value| keys.and(value.keys))).collect() } else { Vec::new() };
+    let rows = found.into_iter().map(|row| row.into_iter().map(|value| value.text).collect()).collect();
+    Ok(Output { table, columns, rows, keys })
 }
 
 fn name_in_maria(item: &Item) -> String {
@@ -206,5 +231,10 @@ fn has_aggregate(expr: &Expr) -> bool {
     }
 }
 
+mod compare;
+mod numbers;
 mod patterns;
 mod values;
+
+use compare::{Side, cost_of_order};
+pub(crate) use numbers::computed;

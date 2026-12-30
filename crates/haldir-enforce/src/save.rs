@@ -32,7 +32,7 @@ pub fn save_trip(
     permit: Option<OwnedSemaphorePermit>,
 ) -> oneshot::Receiver<()> {
     let (tried, first_attempt) = oneshot::channel();
-    if mere_event_of(bans, &trip).is_some_and(|ip| !bans.may_save_event(ip, current_unix_ms())) {
+    if mere_event_of(bans, &trip).is_some_and(|ip| !bans.may_save_event(ip, current_unix_ms(), &trip.given_keys)) {
         let _ = tried.send(());
         return first_attempt;
     }

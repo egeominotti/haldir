@@ -22,6 +22,7 @@ use crate::persist::{
 };
 use crate::postgres::handle_postgres_connection;
 use crate::redis::handle_redis_connection;
+use crate::visit::Visit;
 
 pub(crate) const MAX_LINE_BYTES: usize = 4096;
 /// Answers that a client does not take wait in the system, which counts them towards the memory of the service.
@@ -247,15 +248,15 @@ async fn run_listener(
                 let _ = stream.set_nodelay(true);
                 let _ = SockRef::from(&stream).set_send_buffer_size(MAX_UNSENT_BYTES);
 
-                let (st, conn_rx) = (Arc::clone(&state), shutdown_rx.clone());
+                let visit = Visit { state: Arc::clone(&state), ip: client_ip, service, idle_timeout, shutdown: shutdown_rx.clone() };
                 conns.spawn(async move {
                     let (_g, _ip) = (global_permit, ip_permit);
                     let session = async {
                         match kind {
-                            ServiceKind::Redis => handle_redis_connection(&mut stream, client_ip, st, idle_timeout, conn_rx).await,
-                            ServiceKind::Mysql => handle_mysql_connection(&mut stream, client_ip, st, idle_timeout, conn_rx).await,
-                            ServiceKind::Postgres => handle_postgres_connection(&mut stream, client_ip, st, idle_timeout, conn_rx).await,
-                            ServiceKind::Elasticsearch => handle_elastic_connection(&mut stream, client_ip, st, idle_timeout, conn_rx).await,
+                            ServiceKind::Redis => handle_redis_connection(&mut stream, visit).await,
+                            ServiceKind::Mysql => handle_mysql_connection(&mut stream, visit).await,
+                            ServiceKind::Postgres => handle_postgres_connection(&mut stream, visit).await,
+                            ServiceKind::Elasticsearch => handle_elastic_connection(&mut stream, visit).await,
                         }
                     };
                     let _ = tokio::time::timeout(idle_timeout.saturating_mul(SESSION_IDLE_TIMES), session).await;

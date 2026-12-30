@@ -66,6 +66,23 @@ pub fn shared(answers: &[String], real: &[(&str, &[&str])], recorded: &[&str]) -
         .collect()
 }
 
+/// Each number of two digits and more with the word before it. Years say nothing.
+fn numbers(text: &str) -> BTreeSet<String> {
+    text.lines().flat_map(|line| {
+        let words: Vec<&str> = line.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|word| !word.is_empty()).collect();
+        words.windows(2).filter(|pair| pair[1].len() > 1 && pair[1].bytes().all(|byte| byte.is_ascii_digit()) && !(pair[1].len() == 4 && pair[1].starts_with("20")) && pair[0].contains(|c: char| c.is_alphabetic()))
+            .map(|pair| pair.join(" ").to_lowercase()).collect::<Vec<_>>()
+    }).collect()
+}
+
+/// Numbers that more than half of the nodes tell, without those of the real programs.
+pub fn shared_numbers(answers: &[String], real: &[&str], recorded: &[&str]) -> Vec<String> {
+    let known: BTreeSet<String> = recorded.iter().flat_map(|text| numbers(text)).chain(real.iter().map(|text| (*text).to_owned())).collect();
+    let mut nodes: BTreeMap<String, usize> = BTreeMap::new();
+    for number in answers.iter().flat_map(|answer| numbers(answer)) { *nodes.entry(number).or_default() += 1; }
+    nodes.into_iter().filter(|(number, count)| count * 2 > answers.len() && !known.contains(number)).map(|(number, _)| number).collect()
+}
+
 #[test]
 fn a_fixed_text_is_found_whatever_name_stands_in_it() {
     let nodes = ["alden", "corris", "marvik", "selnor"].map(|name| format!("\"{name} billing service account\" 2026-01-0{}", name.len()));
@@ -75,4 +92,11 @@ fn a_fixed_text_is_found_whatever_name_stands_in_it() {
     assert_eq!(shared(&["one two".to_owned(), "three four".to_owned()], &[], &[]), Vec::<String>::new());
     let shards = ["STARTED 812 40kb", "STARTED 9120 3mb", "STARTED 77 5mb"].map(str::to_owned);
     assert_eq!(shared(&shards, &[], &[]), Vec::<String>::new(), "a size is a number");
+}
+
+#[test]
+fn a_fixed_number_is_found() {
+    let nodes = [12, 13, 14].map(|own| format!("Opens: 91  Open tables: {own}\nport 3306"));
+    assert_eq!(shared_numbers(&nodes, &["port 3306"], &[]), ["opens 91"]);
+    assert_eq!(shared_numbers(&nodes, &[], &["port=3306\nopens 91"]), Vec::<String>::new());
 }

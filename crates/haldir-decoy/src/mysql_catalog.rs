@@ -3,23 +3,21 @@
 use std::cell::Cell as Shared;
 use std::time::Duration;
 
-use haldir_core::{Company, Moment};
+use haldir_core::{Company, KeySet, Moment};
 
 use crate::mysql_reply::Session;
 use crate::mysql_wire::stored;
 use crate::persist::DecoyState;
+use crate::sql_budget::{Budget, LISTED};
 use crate::sql_data::Data;
-use crate::sql_functions::{common, is_there};
 use crate::sql_parse::Fault;
-use crate::sql_run::{Value, World, number};
+use crate::sql_run::{Value, World};
 use crate::sql_table::{Cell, Column, Kind, Table, text};
 
 /// Settings and lists of the packages of Debian 11 and 12, read from servers of these versions.
 fn is_10_5(company: &Company) -> bool {
     company.number("maria version", 0, 2) == 0
 }
-
-const FUNCTIONS: &str = include_str!("facts/maria_functions.txt");
 
 pub(crate) fn version(company: &Company) -> &'static str {
     if is_10_5(company) { "10.5.23-MariaDB-0+deb11u1" } else { "10.11.19-MariaDB-0+deb12u1" }
@@ -40,6 +38,7 @@ pub(crate) struct Maria<'a> {
     /// How long the question takes.
     pub(crate) wait: Shared<Duration>,
     pub(crate) question: &'a str,
+    pub(crate) budget: &'a Budget,
 }
 
 impl Maria<'_> {
@@ -90,8 +89,10 @@ impl Maria<'_> {
         ];
         let mut all = Vec::new();
         if self.is_admin() {
-            all.push(row(5, "system user", String::new(), None, "Slave_IO", up, "Waiting for master to send event", None));
-            all.push(row(6, "system user", String::new(), None, "Slave_SQL", up % 173, "Slave has read all relay log; waiting for more updates", None));
+            // It began to copy when it started, so these are among its first connections.
+            let first = self.data.company.number("maria copying", 4, 12);
+            all.push(row(first, "system user", String::new(), None, "Slave_IO", up, "Waiting for master to send event", None));
+            all.push(row(first + 1, "system user", String::new(), None, "Slave_SQL", up % 173, "Slave has read all relay log; waiting for more updates", None));
         }
         all.push(row(session.connection.into(), &session.user, format!("{}:{}", session.host, session.port), session.database.clone(), "Query", 0, "Filling schema table", text(self.question)));
         all
@@ -211,6 +212,7 @@ impl World for Maria<'_> {
         let missing = || Fault::NoTable(Some(schema.to_owned()), name.to_owned(), at);
         if schema == self.data.company.database {
             let layout = self.data.layouts().into_iter().find(|layout| layout.name == name).ok_or_else(missing)?;
+            self.budget.work(self.data.cost(&layout))?;
             return Ok(self.data.table(layout, 0));
         }
         let lists = schema.eq_ignore_ascii_case("information_schema");
@@ -219,6 +221,7 @@ impl World for Maria<'_> {
             return Err(Fault::Own("1142 42000", format!("SELECT command denied to user '{}'@'{}' for table `mysql`.`{name}`", self.session.user, self.session.host)));
         }
         let (schema, wanted) = if lists { ("information_schema", name.to_uppercase()) } else { ("mysql", name.to_owned()) };
+        self.budget.work(LISTED)?;
         if lists && matches!(wanted.as_str(), "GLOBAL_VARIABLES" | "SESSION_VARIABLES") { return Ok(self.values()); }
         let mut lines = catalog(self.data.company).lines().skip_while(|line| !line.starts_with(&format!("T\t{schema}\t{wanted}\t")));
         if lines.next().is_none() {
@@ -252,41 +255,14 @@ impl World for Maria<'_> {
     }
 
     fn function(&self, name: &str, args: &[Value], at: usize) -> Result<Value, Fault> {
-        let session = self.session;
-        let words = |text: String| Ok(Value::new(text, Kind::Text));
-        let first = args.first().and_then(|arg| arg.text.as_deref());
-        match (name, args.len()) {
-            ("version", 0) => words(version(self.data.company).to_owned()),
-            ("database" | "schema", 0) => Ok(Value { text: session.database.clone(), kind: Kind::Text }),
-            ("user" | "session_user" | "system_user", 0) => words(format!("{}@{}", session.user, session.host)),
-            ("current_user", 0) => words(format!("{}@%", session.user)),
-            ("connection_id", 0) => Ok(Value::new(session.connection, Kind::Int)),
-            ("now" | "current_timestamp" | "sysdate" | "localtime", 0) => Ok(Value::new(Moment::at(self.data.now).sql(), Kind::Time)),
-            ("curdate" | "current_date", 0) => words(Moment::at(self.data.now).day()),
-            ("curtime" | "current_time", 0) => words(Moment::at(self.data.now).time()),
-            ("unix_timestamp", 0) => Ok(Value::new(self.data.now, Kind::Long)),
-            ("found_rows", 0) => Ok(Value::new(1, Kind::Long)),
-            ("row_count", 0) => Ok(Value::new(-1, Kind::Long)),
-            ("last_insert_id", 0) => Ok(Value::new(0, Kind::Long)),
-            ("load_file", 1) => Ok(Value::null(Kind::Text)),
-            ("password", 1) => words(stored(first.unwrap_or_default())),
-            ("sleep", 1) => {
-                let time = Duration::try_from_secs_f64(number(first.unwrap_or("0")).max(0.0)).unwrap_or(Duration::MAX);
-                self.wait.set(self.wait.get().saturating_add(time));
-                if self.wait.get() >= Duration::from_secs(1) { Err(Fault::TooHard) } else { Ok(Value::new(0, Kind::Int)) }
-            }
-            // It works at most as long as a question may take.
-            ("benchmark", 2) => if number(first.unwrap_or("0")) > 500_000.0 { Err(Fault::TooHard) } else { Ok(Value::new(0, Kind::Int)) },
-            // The error shows what an attacker asked for.
-            ("extractvalue", 2) | ("updatexml", 3) => {
-                let path: String = args.get(1).and_then(|arg| arg.text.as_deref()).unwrap_or_default().chars().take(32).collect();
-                Err(Fault::Own("1105 HY000", format!("XPATH syntax error: '{path}'")))
-            }
-            _ => match common(name, args, true) {
-                Some(found) => found,
-                None if is_there(FUNCTIONS, name, if version(self.data.company).starts_with("10.5.") { "10.5" } else { "10.11" }) => Err(Fault::TooHard),
-                None => Err(Fault::NoFunction(name.to_owned(), at, Vec::new())),
-            },
-        }
+        self.call(name, args, at)
+    }
+
+    fn budget(&self) -> &Budget {
+        self.budget
+    }
+
+    fn keys_in(&self, text: &str) -> KeySet {
+        self.data.keys.shown_in(text)
     }
 }

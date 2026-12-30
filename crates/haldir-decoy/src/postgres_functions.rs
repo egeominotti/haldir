@@ -4,11 +4,11 @@ use std::time::Duration;
 
 use haldir_core::Moment;
 
-use crate::postgres_catalog::{Pg, SECRET};
+use crate::postgres_catalog::{FOR_ADMINS as ADMIN_TABLES, Pg, SECRET};
 use crate::sql_data::moment;
-use crate::sql_functions::{common, is_there};
+use crate::sql_functions::{common, is_there, replaced};
 use crate::sql_parse::Fault;
-use crate::sql_run::{Value, World, number};
+use crate::sql_run::{Value, number};
 use crate::sql_table::{Cell, Kind};
 
 /// Functions that only a superuser may call.
@@ -114,7 +114,7 @@ impl Pg<'_> {
                 }
             }
             ("set_config", 3) => match self.setting(first.unwrap_or_default()) {
-                Some(_) => Ok(Value { text: args.get(1).and_then(|arg| arg.text.clone()), kind: Kind::Text }),
+                Some(_) => Ok(Value::of(args.get(1).and_then(|arg| arg.text.clone()), Kind::Text)),
                 None => Err(Fault::NoVariable(first.unwrap_or_default().to_owned())),
             },
             ("pg_sleep", 1) => {
@@ -153,7 +153,11 @@ impl Pg<'_> {
             ("pg_encoding_to_char", 1) => Ok(Self::name(match first { Some("6") => "UTF8", Some("0") => "SQL_ASCII", Some("8") => "LATIN1", _ => "" })),
             ("pg_table_is_visible" | "pg_type_is_visible" | "pg_function_is_visible", 1) => Ok(Value::flag(Some(true), false)),
             ("has_database_privilege" | "has_schema_privilege" | "has_table_privilege", 2 | 3) => {
-                if name == "has_table_privilege" { self.table(None, args.get(args.len() - 2).and_then(|arg| arg.text.as_deref()).unwrap_or_default(), at)?; }
+                let about = args.get(args.len() - 2).and_then(|arg| arg.text.as_deref()).unwrap_or_default();
+                if name == "has_table_privilege" {
+                    self.found(None, about, at)?;
+                    if ADMIN_TABLES.contains(&about) && !self.is_admin() { return Ok(Value::flag(Some(false), false)); }
+                }
                 let writes = args.last().and_then(|arg| arg.text.as_deref()).is_some_and(|right| right.eq_ignore_ascii_case("create"));
                 Ok(Value::flag(Some(self.is_admin() || !writes), false))
             }
@@ -163,12 +167,13 @@ impl Pg<'_> {
             }
             ("quote_literal", 1) => words(format!("'{}'", first.unwrap_or_default().replace('\'', "''"))),
             ("to_regclass", 1) => {
-                let there: Cell = self.table(None, first.unwrap_or_default(), at).is_ok().then(|| first.map(str::to_owned)).flatten();
-                Ok(Value { text: there, kind: Kind::Other(2205) })
+                let there: Cell = first.filter(|name| self.found(None, name, at).is_ok()).map(str::to_owned);
+                Ok(Value::of(there, Kind::Other(2205)))
             }
             ("array_to_string", 2 | 3) => {
                 let sign = args.get(1).and_then(|arg| arg.text.clone()).unwrap_or_default();
-                Ok(first.map_or(Value::null(Kind::Text), |list| Value::new(list.trim_start_matches('{').trim_end_matches('}').replace(',', &sign), Kind::Text)))
+                let Some(list) = first else { return Ok(Value::null(Kind::Text)) };
+                words(replaced(list.trim_start_matches('{').trim_end_matches('}'), ",", &sign).ok_or(Fault::TooHard)?)
             }
             ("array_length", 2) => Ok(first.map_or(Value::null(Kind::Int), |list| Value::new(1 + list.matches(',').count(), Kind::Int))),
             ("obj_description" | "shobj_description" | "col_description", 1 | 2) => Ok(Value::null(Kind::Text)),

@@ -7,8 +7,11 @@ use crate::elastic_http::Request;
 use crate::elastic_reply::{Answer, Params, shards_of};
 use crate::words::{object, random};
 
-/// A word that a document must hold, in one field or anywhere.
+/// A word in small letters that a document must hold, in one field or anywhere.
 type Word = (Option<String>, String);
+
+/// Each of them is looked for in every document.
+const MAX_WORDS: usize = 64;
 
 struct Wanted {
     size: u64,
@@ -31,7 +34,10 @@ pub(crate) fn search(cluster: &Cluster<'_>, indices: &[&Index], request: &Reques
     let (total, mut hits): (u64, Vec<(&Index, Document)>) = if wanted.words.is_empty() && wanted.sort.is_none() {
         (indices.iter().map(|index| index.docs).sum(), candidates.skip(wanted.from as usize).take(wanted.size as usize).map(read).collect())
     } else {
-        let mut found: Vec<_> = candidates.map(read).filter(|(_, (_, fields))| wanted.words.iter().all(|group| group.iter().any(|word| holds(fields, word)))).collect();
+        let mut found: Vec<_> = candidates.map(read).filter(|(_, (_, fields))| {
+            let texts = texts(fields);
+            wanted.words.iter().all(|group| group.iter().any(|word| holds(&texts, word)))
+        }).collect();
         let total = if wanted.words.is_empty() { indices.iter().map(|index| index.docs).sum() } else { found.len() as u64 };
         if let Some((field, down)) = &wanted.sort {
             found.sort_by(|(_, (_, a)), (_, (_, b))| {
@@ -77,12 +83,20 @@ fn compare(a: Option<&Value>, b: Option<&Value>) -> std::cmp::Ordering {
     }
 }
 
-fn holds(fields: &[(&'static str, Value)], (field, word): &Word) -> bool {
-    let word = word.trim_matches('*').to_lowercase();
-    fields.iter().filter(|(name, _)| field.as_deref().is_none_or(|field| field.trim_end_matches(".keyword") == *name)).any(|(_, value)| match value {
-        Value::String(text) => text.to_lowercase().contains(&word),
-        other => format!("{other}") == word,
-    })
+/// The fields of a document in small letters. Only texts are searched for a part of them.
+fn texts(fields: &[(&'static str, Value)]) -> Vec<(&'static str, bool, String)> {
+    fields.iter().map(|(name, value)| match value {
+        Value::String(text) => (*name, true, text.to_lowercase()),
+        other => (*name, false, other.to_string()),
+    }).collect()
+}
+
+fn holds(texts: &[(&'static str, bool, String)], (field, word): &Word) -> bool {
+    texts.iter().filter(|(name, ..)| field.as_deref().is_none_or(|field| field == *name)).any(|(_, is_text, text)| if *is_text { text.contains(word) } else { text == word })
+}
+
+fn word(field: Option<&str>, word: &str) -> Word {
+    (field.map(|field| field.trim_end_matches(".keyword").to_owned()), word.trim_matches('*').to_lowercase())
 }
 
 fn wanted(cluster: &Cluster<'_>, request: &Request, params: &Params) -> Result<Wanted, Answer> {
@@ -101,6 +115,7 @@ fn wanted(cluster: &Cluster<'_>, request: &Request, params: &Params) -> Result<W
             }
         },
     };
+    if request.is_cut { return Err(Answer::too_hard(cluster)); }
     if !request.body.trim().is_empty() {
         let body: Value = serde_json::from_str(&request.body).map_err(|err| no_json(cluster, &request.body, err.column()))?;
         for (name, place) in [("size", &mut wanted.size), ("from", &mut wanted.from)] {
@@ -121,6 +136,12 @@ fn wanted(cluster: &Cluster<'_>, request: &Request, params: &Params) -> Result<W
     if let Some(size) = number("size")? { wanted.size = size; }
     if let Some(from) = number("from")? { wanted.from = from; }
     if let Some(query) = params.get("q") { read_words(query, &mut wanted.words); }
+    // The same word again finds nothing new.
+    for group in &mut wanted.words {
+        let mut seen = std::collections::HashSet::new();
+        group.retain(|word| seen.insert(word.clone()));
+    }
+    if wanted.words.iter().map(Vec::len).sum::<usize>() > MAX_WORDS { return Err(Answer::too_hard(cluster)); }
     if let Some(sort) = params.get("sort") {
         let first = sort.split(',').next().unwrap_or_default();
         let (field, order) = first.split_once(':').unwrap_or((first, "asc"));
@@ -136,12 +157,10 @@ fn negative(name: &str, number: i64) -> Answer {
 
 /// Words with `field:` in front or without. One that fits is enough, as with the real one.
 fn read_words(text: &str, groups: &mut Vec<Vec<Word>>) {
-    let words: Vec<Word> = text.split_whitespace().filter(|word| !matches!(*word, "AND" | "OR" | "NOT" | "*" | "*:*")).take(16).map(|word| {
-        let word = word.trim_matches(['(', ')', '+']);
-        match word.split_once(':') {
-            Some((field, word)) => (Some(field.to_owned()), word.trim_matches('"').to_owned()),
-            None => (None, word.trim_matches('"').to_owned()),
-        }
+    let words: Vec<Word> = text.split_whitespace().filter(|word| !matches!(*word, "AND" | "OR" | "NOT" | "*" | "*:*")).map(|text| {
+        let text = text.trim_matches(['(', ')', '+']);
+        let (field, text) = text.split_once(':').map_or((None, text), |(field, text)| (Some(field), text));
+        word(field, text.trim_matches('"'))
     }).collect();
     if !words.is_empty() { groups.push(words); }
 }
@@ -150,23 +169,24 @@ fn read_words(text: &str, groups: &mut Vec<Vec<Word>>) {
 fn read_query(query: &Value, depth: u8, groups: &mut Vec<Vec<Word>>) -> Option<()> {
     if depth > 4 { return None; }
     let text = |value: &Value| value.as_str().map(str::to_owned).or_else(|| value.is_number().then(|| value.to_string()));
-    for (kind, inner) in query.as_object()?.iter().take(8) {
+    for (kind, inner) in query.as_object()?.iter() {
         match kind.as_str() {
             "match_all" => {}
             "match" | "match_phrase" | "term" | "wildcard" | "prefix" => {
                 let (field, value) = inner.as_object()?.iter().next()?;
                 let value = value.get("query").or_else(|| value.get("value")).unwrap_or(value);
-                groups.push(vec![(Some(field.clone()), text(value)?)]);
+                groups.push(vec![word(Some(field), &text(value)?)]);
             }
             "query_string" | "simple_query_string" | "multi_match" => read_words(inner.get("query")?.as_str()?, groups),
             "bool" => for (clause, parts) in inner.as_object()? {
                 let parts = parts.as_array().map_or(std::slice::from_ref(parts), Vec::as_slice);
                 match clause.as_str() {
-                    "must" | "filter" => parts.iter().take(8).try_for_each(|part| read_query(part, depth + 1, groups))?,
+                    "must" | "filter" => parts.iter().try_for_each(|part| read_query(part, depth + 1, groups))?,
                     "should" => {
                         let mut any = Vec::new();
-                        parts.iter().take(8).try_for_each(|part| read_query(part, depth + 1, &mut any))?;
-                        groups.push(any.into_iter().flatten().collect());
+                        parts.iter().try_for_each(|part| read_query(part, depth + 1, &mut any))?;
+                        // `match_all` among them fits everything.
+                        if !any.is_empty() { groups.push(any.into_iter().flatten().collect()); }
                     }
                     _ => return None,
                 }

@@ -10,12 +10,18 @@ use crate::postgres_facts::{Error, release};
 use crate::postgres_reply::{Done, Session};
 use crate::postgres_wire::{head, oid_of, push, split_text};
 use crate::server::MAX_LINE_BYTES;
+use crate::sql_budget::Budget;
 use crate::sql_table::Kind;
 use crate::sql_words::{Sort, Word, words};
 
 const MAX_REMEMBERED: usize = 32;
 /// A value may stand in many places of a question. With all of them it is at most so long.
 const MAX_FILLED_BYTES: usize = 4 * MAX_LINE_BYTES;
+/// All questions that one client has prepared and filled in.
+const MAX_HELD_BYTES: usize = 128 * 1024;
+
+/// Who is asked, by whom, and what the answer may cost.
+type On<'o> = (&'o DecoyState, &'o ReaderKeys, &'o Budget);
 
 /// An error and the question that it is about.
 type Failed = Box<(Error, String)>;
@@ -71,7 +77,12 @@ impl Extended {
         self.failed = true;
     }
 
-    pub(crate) fn handle(&mut self, state: &DecoyState, keys: &ReaderKeys, session: &mut Session, tag: u8, body: &[u8]) -> Reply {
+    fn held(&self) -> usize {
+        self.statements.iter().map(|(name, statement)| name.len() + statement.question.len() + 4 * statement.types.len()).sum::<usize>()
+            + self.portals.iter().map(|(name, portal)| name.len() + portal.question.len() + 2 * portal.formats.len()).sum::<usize>()
+    }
+
+    pub(crate) fn handle(&mut self, state: &DecoyState, keys: &ReaderKeys, session: &mut Session, tag: u8, body: &[u8], budget: &Budget) -> Reply {
         let mut reply = Reply::default();
         if tag == b'S' {
             self.failed = false;
@@ -80,10 +91,10 @@ impl Extended {
         }
         if self.failed { return reply; }
         let result = match tag {
-            b'P' => self.parse(state, keys, session, body, &mut reply),
+            b'P' => self.parse((state, keys, budget), session, body, &mut reply),
             b'B' => self.bind(session, body, &mut reply),
-            b'D' => self.describe(state, keys, session, body, &mut reply),
-            b'E' => self.execute(state, keys, session, body, &mut reply),
+            b'D' => self.describe((state, keys, budget), session, body, &mut reply),
+            b'E' => self.execute((state, keys, budget), session, body, &mut reply),
             b'C' => {
                 let (name, _) = split_text(body.get(1..).unwrap_or_default());
                 if body.first() == Some(&b'S') { self.statements.remove(&name); } else { self.portals.remove(&name); }
@@ -101,7 +112,7 @@ impl Extended {
         reply
     }
 
-    fn parse(&mut self, state: &DecoyState, keys: &ReaderKeys, session: &mut Session, body: &[u8], reply: &mut Reply) -> Result<(), Failed> {
+    fn parse(&mut self, on: On<'_>, session: &mut Session, body: &[u8], reply: &mut Reply) -> Result<(), Failed> {
         let (name, rest) = split_text(body);
         let (question, mut rest) = split_text(rest);
         reply.question = Some(question.clone());
@@ -111,11 +122,11 @@ impl Extended {
         let parts = all.split(|word| word.is(";")).filter(|part| !part.is_empty()).count();
         if parts > 1 { return Err(failed(Error::new("42601", "multiple", "cannot insert multiple commands into a prepared statement"))); }
         if !name.is_empty() && self.statements.contains_key(&name) { return Err(failed(Error::new("42P05", "prepared_twice", format!("prepared statement \"{name}\" already exists")))); }
-        if self.statements.len() >= MAX_REMEMBERED { return Err(failed(Error::too_hard())); }
         let statement = Statement { question: question.clone(), types };
+        if self.statements.len() >= MAX_REMEMBERED || self.held() + question.len() > MAX_HELD_BYTES { return Err(failed(Error::too_hard())); }
         // Names that do not exist are found now, everything else when it runs.
         if session.block == b'E' && !ends_block(&all) { return Err(failed(aborted("aborted_parse"))); }
-        let tried = filled(&statement, None).and_then(|question| shape(state, keys, session, &question));
+        let tried = filled(&statement, None).and_then(|question| shape(on, session, &question));
         if let Err(error) = tried && error.code.starts_with("42") && error.code != "42501" { return Err(failed(error)); }
         self.statements.insert(name, statement);
         push(&mut reply.bytes, b'1', b"");
@@ -136,13 +147,14 @@ impl Extended {
             return Err(failed(Error::new("08P01", "parameters", format!("bind message supplies {} parameters, but prepared statement \"{name}\" requires {wanted}", values.len()))));
         }
         let formats = numbers::<2>(&mut rest).unwrap_or_default().into_iter().map(|format| u16::from_be_bytes(*format)).collect();
-        if self.portals.len() >= MAX_REMEMBERED { self.portals.clear(); }
-        self.portals.insert(portal, Portal { question: filled(statement, Some(&values)).map_err(failed)?, formats, sent: 0 });
+        let question = filled(statement, Some(&values)).map_err(failed)?;
+        if self.portals.len() >= MAX_REMEMBERED || self.held() + question.len() > MAX_HELD_BYTES { self.portals.clear(); }
+        self.portals.insert(portal, Portal { question, formats, sent: 0 });
         push(&mut reply.bytes, b'2', b"");
         Ok(())
     }
 
-    fn describe(&self, state: &DecoyState, keys: &ReaderKeys, session: &mut Session, body: &[u8], reply: &mut Reply) -> Result<(), Failed> {
+    fn describe(&self, on: On<'_>, session: &mut Session, body: &[u8], reply: &mut Reply) -> Result<(), Failed> {
         let failed = |error: Error| Failed::new((error, String::new()));
         let (name, _) = split_text(body.get(1..).unwrap_or_default());
         let (question, formats) = if body.first() == Some(&b'S') {
@@ -160,20 +172,21 @@ impl Extended {
             let portal = self.portals.get(&name).ok_or_else(|| failed(Error::new("34000", "portal_described", format!("portal \"{name}\" does not exist"))))?;
             (portal.question.clone(), portal.formats.as_slice())
         };
-        match shape(state, keys, session, &question) {
+        match shape(on, session, &question) {
             Ok(Some(Done::Rows(output, _))) => push(&mut reply.bytes, b'T', &head(&output, formats)),
             _ => push(&mut reply.bytes, b'n', b""),
         }
         Ok(())
     }
 
-    fn execute(&mut self, state: &DecoyState, keys: &ReaderKeys, session: &mut Session, body: &[u8], reply: &mut Reply) -> Result<(), Failed> {
+    fn execute(&mut self, on: On<'_>, session: &mut Session, body: &[u8], reply: &mut Reply) -> Result<(), Failed> {
+        let (state, keys, budget) = on;
         let (name, rest) = split_text(body);
         let limit = rest.first_chunk::<4>().map_or(0, |limit| u32::from_be_bytes(*limit)) as usize;
         let Some(portal) = self.portals.get_mut(&name) else { return Err(Failed::new((Error::new("34000", "portal", format!("portal \"{name}\" does not exist")), String::new()))) };
         let all = words(&portal.question, false);
         let part: Vec<Word> = all.into_iter().filter(|word| !word.is(";")).collect();
-        let answer = session.answer(state, keys, &portal.question, &part);
+        let answer = session.answer(state, keys, &portal.question, &part, budget);
         reply.wait = answer.wait;
         for warning in &answer.warnings { push(&mut reply.bytes, b'N', &warning.fields(release(&state.company), &portal.question, true)); }
         let failed = |error: Error| Failed::new((error, portal.question.clone()));
@@ -183,12 +196,13 @@ impl Extended {
             let left = output.rows.len().saturating_sub(portal.sent);
             let rows = output.rows.drain(..).skip(portal.sent);
             output.rows = if limit > 0 { rows.take(limit).collect() } else { rows.collect() };
+            output.keys = output.keys.drain(..).skip(portal.sent).take(output.rows.len()).collect();
             // The server does not look whether there is one more.
             more = limit > 0 && left >= limit;
             portal.sent += output.rows.len();
         }
         let before = reply.bytes.len();
-        session.write(&mut reply.bytes, &done, &portal.formats, false).ok_or_else(Error::too_hard).map_err(|error| Failed::new((error, portal.question.clone())))?;
+        session.write(&mut reply.bytes, &done, &portal.formats, false, budget).ok_or_else(Error::too_hard).map_err(|error| Failed::new((error, portal.question.clone())))?;
         if more && let Some(end) = reply.bytes.get(before..).and_then(last_message) {
             reply.bytes.truncate(before + end);
             push(&mut reply.bytes, b's', b"");
@@ -216,10 +230,10 @@ fn ends_block(question: &[Word]) -> bool {
 }
 
 /// What a question would answer. Only those that change nothing are tried.
-fn shape(state: &DecoyState, keys: &ReaderKeys, session: &mut Session, question: &str) -> Result<Option<Done>, Error> {
+fn shape((state, keys, budget): On<'_>, session: &mut Session, question: &str) -> Result<Option<Done>, Error> {
     let part: Vec<Word> = words(question, false).into_iter().filter(|word| !word.is(";")).collect();
     let Some(first) = part.first() else { return Ok(None) };
-    if ["SELECT", "TABLE", "SHOW", "EXPLAIN"].iter().any(|known| first.is(known)) { return session.answer(state, keys, question, &part).end.map(Some); }
+    if ["SELECT", "TABLE", "SHOW", "EXPLAIN"].iter().any(|known| first.is(known)) { return session.answer(state, keys, question, &part, budget).end.map(Some); }
     if crate::postgres_reply::is_command(&first.text) { return Ok(None); }
     Err(Error::of(crate::sql_parse::Fault::Syntax(Some(first.at)), question))
 }

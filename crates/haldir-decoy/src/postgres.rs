@@ -1,127 +1,87 @@
 //! The fake PostgreSQL: a hot standby, which answers questions and changes nothing.
 
-use std::net::IpAddr;
-use std::sync::Arc;
-use std::time::Duration;
-
-use tokio::io::AsyncWriteExt;
+use haldir_core::{KeySet, ReaderKeys};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
 
 use crate::logins::{Attempt, Login};
-use crate::persist::{DecoyState, SERVICE_POSTGRES, now_unix_ms, sanitize_decoy_text};
+use crate::persist::{DecoyState, now_unix_ms};
 use crate::postgres_extended::Extended;
 use crate::postgres_facts::{Error, release};
 use crate::postgres_reply::Session;
 use crate::postgres_wire::{proves, push, read_message, read_startup, setting, split_text};
-use crate::record::{Key, record_decoy_event};
+use crate::record::Key;
 use crate::server::network_key;
+use crate::sql_budget::Budget;
+use crate::visit::{Sending, Visit, checked};
 
 const PROTOCOL_3: u32 = 196_608;
 const SSL_REQUEST: u32 = 80_877_103;
 const GSS_REQUEST: u32 = 80_877_104;
 const CANCEL_REQUEST: u32 = 80_877_102;
 
-struct Line<'s> {
-    stream: &'s mut TcpStream,
-    idle_timeout: Duration,
-    shutdown: watch::Receiver<bool>,
+/// Somebody who has logged in.
+pub(crate) struct Talk {
+    pub(crate) session: Session,
+    pub(crate) extended: Extended,
+    pub(crate) keys: ReaderKeys,
 }
 
-impl Line<'_> {
-    /// `None` when the connection is over.
-    async fn startup(&mut self) -> Option<Vec<u8>> {
-        tokio::select! {
-            _ = self.shutdown.changed() => None,
-            read = tokio::time::timeout(self.idle_timeout, read_startup(self.stream)) => read.ok()?.ok()?,
-        }
-    }
-
-    async fn read(&mut self) -> Option<(u8, Vec<u8>)> {
-        tokio::select! {
-            _ = self.shutdown.changed() => None,
-            read = tokio::time::timeout(self.idle_timeout, read_message(self.stream)) => read.ok()?.ok()?,
-        }
-    }
-
-    async fn write(&mut self, bytes: &[u8]) -> bool {
-        if bytes.is_empty() { return true; }
-        let sent = tokio::time::timeout(self.idle_timeout, async {
-            self.stream.write_all(bytes).await?;
-            self.stream.flush().await
-        });
-        matches!(sent.await, Ok(Ok(())))
-    }
-
-    async fn wait(&mut self, time: Duration) -> bool {
-        if time.is_zero() { return true; }
-        tokio::select! {
-            _ = self.shutdown.changed() => false,
-            () = tokio::time::sleep(time) => true,
-        }
-    }
-}
-
-pub(crate) async fn handle_postgres_connection(
-    stream: &mut TcpStream,
-    client_ip: IpAddr,
-    state: Arc<DecoyState>,
-    idle_timeout: Duration,
-    shutdown: watch::Receiver<bool>,
-) {
-    let port = stream.peer_addr().map_or(0, |addr| addr.port());
-    let mut line = Line { stream, idle_timeout, shutdown };
-    let Some(mut session) = login(&mut line, client_ip, port, &state).await else { return };
-
-    let keys = state.keys_of(client_ip);
-    let release = release(&state.company);
-    let mut extended = Extended::default();
-    for _ in 0..state.commands_per_session() {
-        let Some((tag, body)) = line.read().await else { return };
-        let (bytes, wait, question) = match tag {
-            b'X' => return,
-            b'Q' if extended.has_failed() => continue,
+impl Talk {
+    /// What a message leads to.
+    pub(crate) fn answer(&mut self, state: &DecoyState, tag: u8, body: &[u8]) -> Sending {
+        let budget = Budget::default();
+        let (mut bytes, wait, question) = match tag {
+            b'X' => return Sending { ends: true, ..Sending::default() },
+            b'Q' if self.extended.has_failed() => return Sending::default(),
             b'Q' => {
-                let question = parse_cstr_lossy(&body);
-                let (bytes, wait) = session.simple(&state, &keys, &question);
+                let question = parse_cstr_lossy(body);
+                let (bytes, wait) = self.session.simple(state, &self.keys, &question, &budget);
                 (bytes, wait, Some(question))
             }
             b'P' | b'B' | b'D' | b'E' | b'C' | b'S' | b'H' | b'd' | b'c' | b'f' | b'F' => {
-                let reply = extended.handle(&state, &keys, &mut session, tag, &body);
+                let reply = self.extended.handle(state, &self.keys, &mut self.session, tag, body, &budget);
                 (reply.bytes, reply.wait, reply.question)
             }
             other => {
                 let error = Error::fatal("08P01", "frontend", format!("invalid frontend message type {other}"));
                 let mut bytes = Vec::new();
-                push(&mut bytes, b'E', &error.fields(release, "", false));
-                line.write(&bytes).await;
-                return;
+                push(&mut bytes, b'E', &error.fields(release(&state.company), "", false));
+                return Sending { bytes, ends: true, ..Sending::default() };
             }
         };
-        let text = String::from_utf8_lossy(&bytes);
-        // Only what the visitor sent and reads again can be refused here.
-        let allowed = state.policy().http.allowed_origin.clone();
-        let bytes = if sanitize_decoy_text(&text, &allowed, "").is_empty() && !text.is_empty() {
-            let mut bytes = Vec::new();
-            session.fail(&mut bytes, release, &Error::too_hard(), "");
-            if tag == b'Q' { push(&mut bytes, b'Z', &[session.block]); } else { extended.fail(); }
-            bytes
-        } else {
-            bytes.clone()
-        };
-        let shown = Key::shown_in(&String::from_utf8_lossy(&bytes), &keys);
-        if let Some(question) = question {
-            record_decoy_event(&state, SERVICE_POSTGRES, client_ip, classify_pg_query(&question), shown, false).await;
-        } else if !matches!(shown, Key::None) {
-            // A prepared question shows its rows later.
-            record_decoy_event(&state, SERVICE_POSTGRES, client_ip, "select_query", shown, false).await;
-        }
-        if !line.wait(wait).await || !line.write(&bytes).await { return; }
+        let keys = checked(state, &self.keys, &bytes).map(|keys| keys.and(budget.shown())).unwrap_or_else(|| {
+            bytes = Vec::new();
+            self.session.fail(&mut bytes, release(&state.company), &Error::too_hard(), "");
+            if tag == b'Q' { push(&mut bytes, b'Z', &[self.session.block]); } else { self.extended.fail(); }
+            KeySet::NONE
+        });
+        bytes.shrink_to_fit();
+        Sending { bytes, wait, detail: question.map(|question| classify_pg_query(&question).to_owned()), keys, ends: false }
+    }
+}
+
+async fn read(visit: &mut Visit, stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+    visit.within(read_message(stream)).await?.ok()?
+}
+
+pub(crate) async fn handle_postgres_connection(stream: &mut TcpStream, mut visit: Visit) {
+    let Some(mut talk) = login(stream, &mut visit).await else { return };
+    for _ in 0..visit.state.commands_per_session() {
+        let Some((tag, body)) = read(&mut visit, stream).await else { return };
+        let answer = visit.compute(move |state| {
+            let sending = talk.answer(state, tag, &body);
+            (talk, sending)
+        });
+        let Some((back, sending)) = answer.await else { return };
+        talk = back;
+        if !visit.send(stream, sending, false).await { return; }
     }
 }
 
 /// Everything up to the first question. `None` if nobody got in.
-async fn login(line: &mut Line<'_>, client_ip: IpAddr, port: u16, state: &DecoyState) -> Option<Session> {
+async fn login(stream: &mut TcpStream, visit: &mut Visit) -> Option<Talk> {
+    let port = stream.peer_addr().map_or(0, |addr| addr.port());
+    let state = std::sync::Arc::clone(&visit.state);
     let release = release(&state.company);
     let refuse = |error: Error| {
         let mut bytes = Vec::new();
@@ -131,17 +91,17 @@ async fn login(line: &mut Line<'_>, client_ip: IpAddr, port: u16, state: &DecoyS
     // It says no to TLS and to Kerberos, and then hears the real first message.
     let mut asked = 0;
     let (number, body) = loop {
-        let body = line.startup().await?;
+        let body = visit.within(read_startup(stream)).await?.ok()??;
         let (number, rest) = body.split_first_chunk::<4>().map(|(number, rest)| (u32::from_be_bytes(*number), rest.to_vec()))?;
         let no = match number { SSL_REQUEST => b"N", GSS_REQUEST => b"G", _ => break (number, rest) };
         asked += 1;
-        if asked > 2 || !line.write(no).await { return None; }
+        if asked > 2 || !visit.write(stream, no).await { return None; }
     };
     if number == CANCEL_REQUEST { return None; }
     if number >> 16 != 3 {
         // Version 2 has errors of another form, so nothing is said to it.
         if number >> 16 != 2 {
-            line.write(&refuse(Error::fatal("0A000", "protocol", format!("unsupported frontend protocol {}.{}: server supports 2.0 to 3.0", number >> 16, number & 0xffff)))).await;
+            visit.write(stream, &refuse(Error::fatal("0A000", "protocol", format!("unsupported frontend protocol {}.{}: server supports 2.0 to 3.0", number >> 16, number & 0xffff)))).await;
         }
         return None;
     }
@@ -163,7 +123,7 @@ async fn login(line: &mut Line<'_>, client_ip: IpAddr, port: u16, state: &DecoyS
         }
     }
     if user.is_empty() {
-        line.write(&refuse(Error::fatal("28000", "no_user", "no PostgreSQL user name specified in startup packet"))).await;
+        visit.write(stream, &refuse(Error::fatal("28000", "no_user", "no PostgreSQL user name specified in startup packet"))).await;
         return None;
     }
     if database.is_empty() { database.clone_from(&user); }
@@ -173,30 +133,29 @@ async fn login(line: &mut Line<'_>, client_ip: IpAddr, port: u16, state: &DecoyS
     let [a, b, c, d, cancel @ ..] = *digest.as_bytes();
     let salt = [a, b, c, d];
     push(&mut hello, b'R', &[0, 0, 0, 5, a, b, c, d]);
-    if !line.write(&hello).await { return None; }
-    let (tag, proof) = line.read().await?;
+    if !visit.write(stream, &hello).await { return None; }
+    let (tag, proof) = read(visit, stream).await?;
     if tag != b'p' { return None; }
 
-    let keys = state.keys_of(client_ip);
+    let keys = state.keys_of(visit.ip);
     let app = state.company.db_user.as_str();
     let attempt = Attempt {
-        visitor: network_key(client_ip, &state.policy()), service: SERVICE_POSTGRES, user: &user,
+        visitor: network_key(visit.ip, &state.policy()), service: visit.service, user: &user,
         users: &["postgres", "admin", app], app: (app, &keys.api_key), without_password: false,
     };
     let proof = parse_cstr_lossy(&proof);
     let login = state.logins.check(&attempt, |password| proves(&proof, &user, salt, password));
-    let key = if login == Login::WithKey { Key::Used } else { Key::None };
-    record_decoy_event(state, SERVICE_POSTGRES, client_ip, "handshake", key, true).await;
+    visit.record("handshake", if login == Login::WithKey { Key::Used } else { Key::None }, true).await;
     let password = match login {
         Login::Refused => {
-            line.write(&refuse(Error::fatal("28P01", "auth_failed", format!("password authentication failed for user \"{user:.63}\"")))).await;
+            visit.write(stream, &refuse(Error::fatal("28P01", "auth_failed", format!("password authentication failed for user \"{user:.63}\"")))).await;
             return None;
         }
         Login::Guessed(password) => password,
         Login::WithKey => keys.api_key.clone(),
     };
     if ![state.company.database.as_str(), "postgres", "template1"].contains(&database.as_str()) {
-        line.write(&refuse(Error::fatal("3D000", "no_database", format!("database \"{database:.63}\" does not exist")))).await;
+        visit.write(stream, &refuse(Error::fatal("3D000", "no_database", format!("database \"{database:.63}\" does not exist")))).await;
         return None;
     }
 
@@ -214,8 +173,9 @@ async fn login(line: &mut Line<'_>, client_ip: IpAddr, port: u16, state: &DecoyS
     cancel_key.extend(cancel.iter().take(4));
     push(&mut welcome, b'K', &cancel_key);
     push(&mut welcome, b'Z', b"I");
-    if !line.write(&welcome).await { return None; }
-    Some(Session { user, password, database, address: client_ip, port, pid, began: now_unix_ms() / 1_000, settings, block: b'I' })
+    if !visit.write(stream, &welcome).await { return None; }
+    let session = Session { user, password, database, address: visit.ip, port, pid, began: now_unix_ms() / 1_000, settings, block: b'I' };
+    Some(Talk { session, extended: Extended::default(), keys })
 }
 
 pub(crate) fn classify_pg_query(query: &str) -> &'static str {

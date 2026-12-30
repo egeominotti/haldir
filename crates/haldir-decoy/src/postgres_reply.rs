@@ -9,10 +9,11 @@ use haldir_core::ReaderKeys;
 use crate::persist::{DecoyState, now_unix_ms};
 use crate::postgres_catalog::Pg;
 use crate::postgres_facts::{Error, Release, patience, release};
-use crate::postgres_wire::{head, push, row, setting};
+use crate::postgres_wire::{head, push, push_row, setting};
+use crate::sql_budget::Budget;
 use crate::sql_data::Data;
-use crate::sql_parse::{Fault, Parser};
-use crate::sql_run::{Output, Shown, World, run};
+use crate::sql_parse::{Fault, Parser, Select};
+use crate::sql_run::{Output, Shown, run};
 use crate::sql_table::{Kind, text};
 use crate::sql_words::{Sort, Word, words};
 
@@ -58,7 +59,7 @@ fn tag(name: impl Into<String>) -> Result<Done, Error> {
 
 /// One column and one row.
 fn single(name: &str, value: String) -> Output {
-    Output { table: None, columns: vec![Shown { name: name.to_owned(), source: None, kind: Kind::Text }], rows: vec![vec![Some(value)]] }
+    Output { columns: vec![Shown { name: name.to_owned(), source: None, kind: Kind::Text }], rows: vec![vec![Some(value)]], ..Output::default() }
 }
 
 impl Session {
@@ -67,7 +68,7 @@ impl Session {
     }
 
     /// Answers all questions of a simple query.
-    pub(crate) fn simple(&mut self, state: &DecoyState, keys: &ReaderKeys, sent: &str) -> (Vec<u8>, Duration) {
+    pub(crate) fn simple(&mut self, state: &DecoyState, keys: &ReaderKeys, sent: &str, budget: &Budget) -> (Vec<u8>, Duration) {
         let release = release(&state.company);
         let (mut out, mut waited) = (Vec::new(), Duration::ZERO);
         let all = words(sent, false);
@@ -81,10 +82,10 @@ impl Session {
             return (out, waited);
         }
         for part in parts.iter().take(MAX_QUESTIONS) {
-            let answer = self.answer(state, keys, sent, part);
+            let answer = self.answer(state, keys, sent, part, budget);
             waited = waited.saturating_add(answer.wait);
             for warning in &answer.warnings { push(&mut out, b'N', &warning.fields(release, sent, true)); }
-            let end = answer.end.and_then(|done| self.write(&mut out, &done, &[], true).ok_or_else(Error::too_hard));
+            let end = answer.end.and_then(|done| self.write(&mut out, &done, &[], true, budget).ok_or_else(Error::too_hard));
             if let Err(error) = end {
                 self.fail(&mut out, release, &error, sent);
                 break;
@@ -100,7 +101,8 @@ impl Session {
     }
 
     /// Writes what a question led to. `None` if a value has no form that the client asked for.
-    pub(crate) fn write(&self, out: &mut Vec<u8>, done: &Done, formats: &[u16], with_head: bool) -> Option<()> {
+    pub(crate) fn write(&self, out: &mut Vec<u8>, done: &Done, formats: &[u16], with_head: bool, budget: &Budget) -> Option<()> {
+        if let Done::Rows(output, _) | Done::Copy(output) = done { output.keys.iter().for_each(|keys| budget.show(*keys)); }
         match done {
             Done::Nothing => push(out, b'I', b""),
             Done::Tag(name, settings) => {
@@ -108,10 +110,13 @@ impl Session {
                 push(out, b'C', format!("{name}\0").as_bytes());
             }
             Done::Rows(output, name) => {
-                let rows = output.rows.iter().map(|cells| row(output, cells, formats)).collect::<Option<Vec<_>>>()?;
+                let before = out.len();
                 if with_head { push(out, b'T', &head(output, formats)); }
-                for row in &rows { push(out, b'D', row); }
-                let count = if *name == "SELECT" { format!("SELECT {}\0", rows.len()) } else { format!("{name}\0") };
+                if output.rows.iter().try_for_each(|cells| push_row(out, output, cells, formats)).is_none() {
+                    out.truncate(before);
+                    return None;
+                }
+                let count = if *name == "SELECT" { format!("SELECT {}\0", output.rows.len()) } else { format!("{name}\0") };
                 push(out, b'C', count.as_bytes());
             }
             Done::Copy(output) => {
@@ -130,7 +135,7 @@ impl Session {
         Some(())
     }
 
-    pub(crate) fn answer(&mut self, state: &DecoyState, keys: &ReaderKeys, sent: &str, part: &[Word]) -> Answer {
+    pub(crate) fn answer(&mut self, state: &DecoyState, keys: &ReaderKeys, sent: &str, part: &[Word], budget: &Budget) -> Answer {
         let company = &state.company;
         let mut answer = Answer { warnings: Vec::new(), end: Ok(Done::Nothing), wait: Duration::ZERO };
         let Some(first) = part.first() else { return answer };
@@ -141,7 +146,7 @@ impl Session {
         }
         if self.transaction(&command, part, &mut answer) { return answer; }
         let pg = Pg {
-            state, session: self, release: release(company), wait: Shared::new(Duration::ZERO), question: sent,
+            state, session: self, release: release(company), wait: Shared::new(Duration::ZERO), question: sent, budget,
             data: Data { company, keys, now: now_unix_ms() / 1_000, maria: false },
         };
         answer.end = pg.command(&command, sent, part);
@@ -211,12 +216,9 @@ impl Pg<'_> {
             [select] if select.is("SELECT") => Ok(Output { rows: vec![Vec::new()], ..Output::default() }),
             [table, ..] if table.is("TABLE") => {
                 parser.expect("TABLE")?;
-                let at = part.get(1).map_or(sent.len(), |word| word.at);
+                let table_at = part.get(1).map_or(sent.len(), |word| word.at);
                 let (schema, name) = parser.table_name()?;
-                let mut table = self.table(schema.as_deref(), &name, at)?;
-                let rows = std::mem::take(&mut table.rows);
-                let columns = table.columns.iter().enumerate().map(|(at, column)| Shown { name: column.name.clone(), source: Some(at), kind: column.kind }).collect();
-                Ok(Output { table: Some(table), columns, rows })
+                run(self, &Select { schema, table: Some(name), table_at, ..Select::all() })
             }
             _ => run(self, &parser.select()?),
         }
