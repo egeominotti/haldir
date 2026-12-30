@@ -5,7 +5,7 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.19] - 2026-12-31
 
 The decoys no longer say that they are Haldir's. Everything they make up follows from the secret of the node, every visitor finds planted keys of their own, and whoever uses them gets a little further each time instead of walking in circles. The ideas came from reading the source of another honeypot with the eyes of an attacker, and then our own.
 

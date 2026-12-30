@@ -2,7 +2,7 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
-## Decoys That Hold (unreleased)
+## Decoys That Hold (`v0.3.19`)
 
 Design: `docs/superpowers/specs/2026-12-30-decoys-that-hold-design.md`. Three steps: not recognisable, keys of one's own, a way deeper in.
 
