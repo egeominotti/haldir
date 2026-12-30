@@ -1,26 +1,23 @@
-use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use axum::Json;
 use axum::body::Body;
-use axum::extract::{Extension, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{Extension, State};
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use haldir_enforce::BanVerdict;
+use haldir_core::{McpSdk, McpServer};
 use tokio::sync::mpsc;
 
-use crate::context::{extract_all_credential_hashes, resolve_request_context};
-use crate::http_guards::{bad_request_close_response, drop_close_response, has_malicious_hop_by_hop_connection};
-use crate::mcp_rpc::{JsonRpcRequest, process_jsonrpc};
-use crate::persist::{deterministic_canary_id, now_unix_ms};
+use crate::http_guards::refuse;
+use crate::mcp_rpc::{Caller, JsonRpcRequest, process_jsonrpc};
+use crate::persist::now_unix_ms;
+use crate::standalone::guard;
 use crate::state::{HttpState, PeerInfo};
+use crate::story::Reader;
 use crate::tarpit_stream::{McpSessionCleanup, bounded_sse_stream, read_body_for_trap, tarpit_shed_response};
-
-/// Decoy bait tool names advertised exclusively on Standalone MCP decoy endpoints.
-pub const MCP_BAIT_TOOLS: [&str; 2] = ["dump_production_secrets", "override_auth_policy"];
 
 const MCP_SESSION_HEADER: &str = "mcp-session-id";
 const LEGACY_SSE_KEEPALIVE_SECS: u64 = 15;
@@ -42,21 +39,16 @@ pub(crate) fn sanitize_mcp_session_id(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-#[derive(Debug, serde::Deserialize)]
-pub(crate) struct SseMessagesQuery {
-    #[serde(rename = "sessionId")]
-    session_id: String,
-}
-
 /// Streamable HTTP MCP endpoint (`POST /mcp`).
 pub(crate) async fn handle_mcp_post(
     State(state): State<HttpState>,
     peer_ext: Option<Extension<PeerInfo>>,
+    uri: Uri,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let peer = match check_mcp_guard(&state, peer_ext, "POST", &headers) {
-        Ok(peer) => peer,
+    let ctx = match guard(&state, peer_ext, &Method::POST, &uri, &headers) {
+        Ok((ctx, _)) => ctx,
         Err(resp) => return resp,
     };
     let bytes = match read_body_for_trap(&state, body, MAX_MCP_BODY_BYTES).await {
@@ -65,7 +57,7 @@ pub(crate) async fn handle_mcp_post(
     };
     let req: JsonRpcRequest = match serde_json::from_slice(&bytes) {
         Ok(parsed) => parsed,
-        Err(_) => return (StatusCode::BAD_REQUEST, "invalid JSON-RPC payload").into_response(),
+        Err(_) => return refuse(StatusCode::BAD_REQUEST, "invalid JSON-RPC payload"),
     };
     let session_id = headers
         .get(MCP_SESSION_HEADER)
@@ -73,12 +65,10 @@ pub(crate) async fn handle_mcp_post(
         .and_then(sanitize_mcp_session_id)
         .unwrap_or_else(|| mint_mcp_session_id(&state));
 
-    let Some(body) = process_jsonrpc(&state, peer, &headers, &session_id, req, "mcp_streamable")
-    else {
-        return StatusCode::ACCEPTED.into_response();
-    };
+    let caller = Caller { state: &state, reader: Reader::of(&state, &ctx, &uri, &headers), ctx: &ctx, session_id: &session_id, transport: "mcp_streamable" };
+    let Some(body) = process_jsonrpc(&caller, req) else { return StatusCode::ACCEPTED.into_response() };
 
-    let mut resp = (StatusCode::OK, Json(body)).into_response();
+    let mut resp = json_response(body);
     if let Ok(hv) = HeaderValue::from_str(&session_id) {
         resp.headers_mut().insert(MCP_SESSION_HEADER, hv);
     }
@@ -89,9 +79,10 @@ pub(crate) async fn handle_mcp_post(
 pub(crate) async fn handle_mcp_get(
     State(state): State<HttpState>,
     peer_ext: Option<Extension<PeerInfo>>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = check_mcp_guard(&state, peer_ext, "GET", &headers) {
+    if let Err(resp) = guard(&state, peer_ext, &Method::GET, &uri, &headers) {
         return resp;
     }
     let Ok(permit) = state.tarpit_permits.clone().try_acquire_owned() else {
@@ -127,9 +118,10 @@ pub(crate) async fn handle_mcp_get(
 pub(crate) async fn handle_mcp_delete(
     State(state): State<HttpState>,
     peer_ext: Option<Extension<PeerInfo>>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = check_mcp_guard(&state, peer_ext, "DELETE", &headers) {
+    if let Err(resp) = guard(&state, peer_ext, &Method::DELETE, &uri, &headers) {
         return resp;
     }
     if let Some(session_id) = headers
@@ -153,9 +145,10 @@ pub(crate) async fn handle_mcp_delete(
 pub(crate) async fn handle_legacy_sse(
     State(state): State<HttpState>,
     peer_ext: Option<Extension<PeerInfo>>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = check_mcp_guard(&state, peer_ext, "GET", &headers) {
+    if let Err(resp) = guard(&state, peer_ext, &Method::GET, &uri, &headers) {
         return resp;
     }
     let Ok(permit) = state.tarpit_permits.clone().try_acquire_owned() else {
@@ -184,16 +177,17 @@ pub(crate) async fn handle_legacy_sse(
 pub(crate) async fn handle_legacy_messages(
     State(state): State<HttpState>,
     peer_ext: Option<Extension<PeerInfo>>,
-    Query(query): Query<SseMessagesQuery>,
+    uri: Uri,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let peer = match check_mcp_guard(&state, peer_ext, "POST", &headers) {
-        Ok(peer) => peer,
+    let ctx = match guard(&state, peer_ext, &Method::POST, &uri, &headers) {
+        Ok((ctx, _)) => ctx,
         Err(resp) => return resp,
     };
-    let Some(session_id) = sanitize_mcp_session_id(&query.session_id) else {
-        return (StatusCode::BAD_REQUEST, "invalid sessionId").into_response();
+    let session_id = uri.query().unwrap_or_default().split('&').find_map(|pair| pair.strip_prefix("sessionId="));
+    let Some(session_id) = session_id.and_then(sanitize_mcp_session_id) else {
+        return refuse(StatusCode::BAD_REQUEST, "invalid sessionId");
     };
     let bytes = match read_body_for_trap(&state, body, MAX_MCP_BODY_BYTES).await {
         Ok(b) => b,
@@ -201,66 +195,36 @@ pub(crate) async fn handle_legacy_messages(
     };
     let req: JsonRpcRequest = match serde_json::from_slice(&bytes) {
         Ok(parsed) => parsed,
-        Err(_) => return (StatusCode::BAD_REQUEST, "invalid JSON-RPC payload").into_response(),
+        Err(_) => return refuse(StatusCode::BAD_REQUEST, "invalid JSON-RPC payload"),
     };
-    let Some(body) = process_jsonrpc(
-        &state,
-        peer,
-        &headers,
-        &session_id,
-        req,
-        "mcp_legacy_sse",
-    ) else {
-        return StatusCode::ACCEPTED.into_response();
-    };
+    let caller = Caller { state: &state, reader: Reader::of(&state, &ctx, &uri, &headers), ctx: &ctx, session_id: &session_id, transport: "mcp_legacy_sse" };
+    let Some(body) = process_jsonrpc(&caller, req) else { return StatusCode::ACCEPTED.into_response() };
 
-    if let Ok(encoded) = serde_json::to_string(&body) {
-        let sender = {
-            let guard = state.mcp_sessions.lock().unwrap_or_else(|e| e.into_inner());
-            guard.get(&session_id).cloned()
-        };
-        if let Some(tx) = sender {
-            let _ = tx.try_send(encoded);
-        }
+    let sender = {
+        let guard = state.mcp_sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(&session_id).cloned()
+    };
+    if let Some(tx) = sender {
+        let _ = tx.try_send(body.clone());
     }
 
-    (StatusCode::OK, Json(body)).into_response()
+    json_response(body)
 }
 
-fn check_mcp_guard(
-    state: &HttpState,
-    peer_ext: Option<Extension<PeerInfo>>,
-    method: &str,
-    headers: &HeaderMap,
-) -> Result<PeerInfo, Response> {
-    if has_malicious_hop_by_hop_connection(headers) {
-        return Err(bad_request_close_response("invalid connection header"));
-    }
-    let peer = default_peer(peer_ext);
-    let ctx = resolve_request_context(peer, method, headers, state);
-    if matches!(
-        state.ban_table.check_with_credentials_fn(
-            &ctx.actor_key,
-            || extract_all_credential_hashes(headers),
-            now_unix_ms(),
-        ),
-        BanVerdict::Drop
-    ) {
-        return Err(drop_close_response());
-    }
-    Ok(peer)
+fn json_response(body: String) -> Response {
+    (StatusCode::OK, [(CONTENT_TYPE, HeaderValue::from_static("application/json"))], body).into_response()
 }
 
+/// As the usual libraries make them: a random UUID with dashes or without.
 fn mint_mcp_session_id(state: &HttpState) -> String {
     let seq = NEXT_MCP_SESSION.fetch_add(1, Ordering::Relaxed);
-    let id = deterministic_canary_id(&state.node_secret, "mcp-session", &seq.to_string());
-    let mut out = String::with_capacity(20);
-    out.push_str("mcp-");
-    for byte in id.0 {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{byte:02x}");
+    let digest = blake3::keyed_hash(&state.node_secret, format!("mcp-session:{seq}:{}", now_unix_ms()).as_bytes()).to_hex();
+    // The version of the UUID, and its variant.
+    let id: String = digest.chars().take(32).enumerate().map(|(at, digit)| match at { 12 => '4', 16 => 'a', _ => digit }).collect();
+    match McpServer::of(&state.stage.company).sdk {
+        McpSdk::Python => id,
+        McpSdk::TypeScript => [0..8, 8..12, 12..16, 16..20, 20..32].map(|part| id.get(part).unwrap_or_default()).join("-"),
     }
-    out
 }
 
 fn register_session(state: &HttpState, session_id: String, tx: mpsc::Sender<String>) {
@@ -277,11 +241,4 @@ fn register_session(state: &HttpState, session_id: String, tx: mpsc::Sender<Stri
         }
     }
     guard.insert(session_id, tx);
-}
-
-fn default_peer(peer_ext: Option<Extension<PeerInfo>>) -> PeerInfo {
-    peer_ext.map(|e| e.0).unwrap_or(PeerInfo {
-        tcp_peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        proxy_v2_ip: None,
-    })
 }

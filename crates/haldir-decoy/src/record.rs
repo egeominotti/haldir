@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord, ContainmentState,
-    EnforcementAction, EnforcementCommand, canonical_ip, drop_action_for_ip, tarpit_action_for_actor,
+    EnforcementAction, EnforcementCommand, ReaderKeys, canonical_ip, drop_action_for_ip, reader_key_ids,
+    tarpit_action_for_actor,
 };
 use haldir_enforce::{BanVerdict, save_trip};
 use haldir_storage::TripToSave;
@@ -13,19 +14,57 @@ use tracing::warn;
 
 use crate::persist::{DecoyState, now_unix_ms};
 
+/// Which key an event is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Key {
+    /// The visitor has seen none. The event carries the number that stands for the service.
+    None,
+    /// The visitor was shown their keys, this one among them.
+    Shown(CanaryKind),
+    /// The visitor used their API key as a password.
+    Used,
+}
+
+impl Key {
+    /// Looks into the answer itself, so that an event never says more or less than the visitor saw.
+    pub(crate) fn shown_in(answer: &str, keys: &ReaderKeys) -> Self {
+        if answer.contains(&keys.aws_key_id) || answer.contains(&keys.aws_secret) {
+            Self::Shown(CanaryKind::AwsAccessKey)
+        } else if answer.contains(&keys.bearer) {
+            Self::Shown(CanaryKind::BearerToken)
+        } else if answer.contains(&keys.api_key) {
+            Self::Shown(CanaryKind::ApiKey)
+        } else {
+            Self::None
+        }
+    }
+
+    /// Number and kind of the key, and the numbers of all keys that this visitor now has.
+    fn of(self, state: &DecoyState, service: &str, visitor: IpAddr) -> (CanaryId, CanaryKind, Vec<CanaryId>) {
+        let ids = reader_key_ids(&state.node_secret, visitor);
+        let [aws, bearer, api_key] = ids;
+        match self {
+            Self::None => (state.canaries.id_of(service), CanaryKind::AwsAccessKey, Vec::new()),
+            Self::Shown(CanaryKind::ApiKey) => (api_key, CanaryKind::ApiKey, ids.to_vec()),
+            Self::Shown(CanaryKind::BearerToken) => (bearer, CanaryKind::BearerToken, ids.to_vec()),
+            Self::Shown(_) => (aws, CanaryKind::AwsAccessKey, ids.to_vec()),
+            Self::Used => (api_key, CanaryKind::ApiKey, Vec::new()),
+        }
+    }
+}
+
 /// Records telemetry, flat SIEM log, optional BanTable enforcement, and atomic SQLite WAL
 /// persistence for a network decoy service interaction.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_decoy_event(
     state: &DecoyState,
     service: &'static str,
     client_ip: IpAddr,
     detail: &str,
-    canary_id: CanaryId,
-    canary_kind: CanaryKind,
+    key: Key,
     enforce_now: bool,
 ) {
     let canon_ip = canonical_ip(client_ip);
+    let (canary_id, canary_kind, given_keys) = key.of(state, service, canon_ip);
     let actor = ActorKey::Ip(canon_ip);
     let now_ms = now_unix_ms();
     let clean_detail = sanitize_detail_token(detail);
@@ -80,7 +119,7 @@ pub(crate) async fn record_decoy_event(
         canary_kind: Some(canary_kind), action: Some(action),
         decision: "decoy_service".to_owned(), shadow_mode, reason,
     };
-    let trip = TripToSave { trip, cmds, audit, offense: None, request: None, given_keys: Vec::new() };
+    let trip = TripToSave { trip, cmds, audit, offense: None, request: None, given_keys };
     let _ = save_trip(&state.ban_table, store, trip, None).await;
 }
 

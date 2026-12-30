@@ -1,5 +1,4 @@
 use std::fmt::Write as _;
-use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::body::{Body, Bytes};
@@ -10,19 +9,16 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, get};
 use haldir_core::decoys::check_fields;
 use haldir_core::{CanaryKind, CanaryMatch, CoreEffect, Observation, PassiveOnlySanitizer};
-use haldir_enforce::BanVerdict;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
 use crate::audit_log::AuditRequest;
-use crate::context::{extract_all_credential_hashes, resolve_request_context};
 use crate::other_site::{record_only, sent_by_another_site};
-use crate::http_guards::{bad_request_close_response, drop_close_response, has_malicious_hop_by_hop_connection, refuse};
-use crate::note::note_banned_request;
-use crate::persist::{deterministic_canary_id, evaluate_and_apply, now_unix_ms, sha256_bytes};
-use crate::standalone::answer_to_canary;
-use crate::state::{HttpState, PeerInfo, RequestContext};
+use crate::http_guards::{drop_close_response, refuse};
+use crate::persist::{deterministic_canary_id, evaluate_and_apply, sha256_bytes};
+use crate::standalone::guard;
+use crate::state::{HttpState, PeerInfo};
 use crate::tarpit_sink::serve_tarpit_sink_or_maze;
 use crate::tarpit_stream::read_body_for_trap;
 use crate::vlm_svg::{TrapKind, Words, expected_answers, render_trap_content};
@@ -40,28 +36,6 @@ struct VerifySubmission {
     answer: String,
 }
 
-fn guard_verify_request(
-    state: &HttpState,
-    peer_ext: Option<Extension<PeerInfo>>,
-    method: &Method,
-    uri: &Uri,
-    headers: &HeaderMap,
-) -> Result<RequestContext, Response> {
-    if has_malicious_hop_by_hop_connection(headers) {
-        return Err(bad_request_close_response("invalid connection header"));
-    }
-    let peer = peer_ext.map(|e| e.0).unwrap_or(PeerInfo {
-        tcp_peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        proxy_v2_ip: None,
-    });
-    let ctx = resolve_request_context(peer, method.as_str(), headers, state);
-    let verdict = state.ban_table.check_with_credentials_fn(&ctx.actor_key, || extract_all_credential_hashes(headers), now_unix_ms());
-    if verdict == BanVerdict::Allow { return answer_to_canary(state, &ctx, method, uri, headers).map_or(Ok(ctx), Err); }
-    note_banned_request(state, &ctx, uri, headers);
-    if verdict == BanVerdict::Drop { return Err(drop_close_response()); }
-    Ok(ctx)
-}
-
 /// Renders a procedural inline `<svg>` visual-perceptual cognitive challenge.
 ///
 /// Uses zero external images and omits `xmlns="http://..."` so the full HTML5 document passes
@@ -73,7 +47,7 @@ pub(crate) async fn handle_verify_get(
     headers: HeaderMap,
 ) -> Response {
     let page_path = state.stage.check_path.as_str();
-    if let Err(resp) = guard_verify_request(&state, peer_ext, &Method::GET, &uri, &headers) {
+    if let Err(resp) = guard(&state, peer_ext, &Method::GET, &uri, &headers) {
         return resp;
     }
     let asked = |name: &str| uri.query().unwrap_or_default().split('&').find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='));
@@ -120,8 +94,8 @@ pub(crate) async fn handle_verify_post(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let ctx = match guard_verify_request(&state, peer_ext, &Method::POST, &uri, &headers) {
-        Ok(ctx) => ctx,
+    let ctx = match guard(&state, peer_ext, &Method::POST, &uri, &headers) {
+        Ok((ctx, _)) => ctx,
         Err(resp) => return resp,
     };
 

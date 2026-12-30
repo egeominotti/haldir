@@ -22,9 +22,6 @@ pub(crate) const SOURCEMAP_PATHS: [&str; 3] = [
     "/assets/app.js.map",
 ];
 
-pub(crate) const MCP_STATEFUL_DOMAIN: &str = "mcp-stateful";
-pub(crate) const AWS_CANARY_NAME: &str = "aws";
-
 pub(crate) fn is_graphql_introspection_path(path: &str) -> bool {
     path == "/graphql"
 }

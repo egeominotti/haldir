@@ -6,6 +6,7 @@ use std::time::Duration;
 use haldir_core::{CanaryEngine, HaldirConfig, canonical_ip, ipv6_prefix_cidr_for_ip};
 use haldir_enforce::BanTable;
 use haldir_storage::SqliteStore;
+use socket2::SockRef;
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
@@ -23,7 +24,10 @@ use crate::postgres::handle_postgres_connection;
 use crate::redis::handle_redis_connection;
 
 pub(crate) const MAX_LINE_BYTES: usize = 4096;
-pub(crate) const MAX_COMMANDS_PER_SESSION: usize = 32;
+/// Answers that a client does not take wait in the system, which counts them towards the memory of the service.
+const MAX_UNSENT_BYTES: usize = 48 * 1024;
+/// A session ends after so many times the idle timeout, however often the client says something.
+const SESSION_IDLE_TIMES: u32 = 32;
 /// How a client begins that wants TLS, such as a browser on its way to an `https://` address.
 pub(crate) const TLS_HANDSHAKE: [u8; 2] = [0x16, 0x03];
 const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -241,16 +245,20 @@ async fn run_listener(
                     continue;
                 };
                 let _ = stream.set_nodelay(true);
+                let _ = SockRef::from(&stream).set_send_buffer_size(MAX_UNSENT_BYTES);
 
                 let (st, conn_rx) = (Arc::clone(&state), shutdown_rx.clone());
                 conns.spawn(async move {
                     let (_g, _ip) = (global_permit, ip_permit);
-                    match kind {
-                        ServiceKind::Redis => handle_redis_connection(&mut stream, client_ip, st, idle_timeout, conn_rx).await,
-                        ServiceKind::Mysql => handle_mysql_connection(&mut stream, client_ip, st, idle_timeout, conn_rx).await,
-                        ServiceKind::Postgres => handle_postgres_connection(&mut stream, client_ip, st, idle_timeout, conn_rx).await,
-                        ServiceKind::Elasticsearch => handle_elastic_connection(&mut stream, client_ip, st, idle_timeout, conn_rx).await,
-                    }
+                    let session = async {
+                        match kind {
+                            ServiceKind::Redis => handle_redis_connection(&mut stream, client_ip, st, idle_timeout, conn_rx).await,
+                            ServiceKind::Mysql => handle_mysql_connection(&mut stream, client_ip, st, idle_timeout, conn_rx).await,
+                            ServiceKind::Postgres => handle_postgres_connection(&mut stream, client_ip, st, idle_timeout, conn_rx).await,
+                            ServiceKind::Elasticsearch => handle_elastic_connection(&mut stream, client_ip, st, idle_timeout, conn_rx).await,
+                        }
+                    };
+                    let _ = tokio::time::timeout(idle_timeout.saturating_mul(SESSION_IDLE_TIMES), session).await;
                     close(stream).await;
                 });
             }

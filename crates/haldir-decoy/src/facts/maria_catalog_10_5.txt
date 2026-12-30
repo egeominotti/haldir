@@ -1,0 +1,291 @@
+T	information_schema	ALL_PLUGINS	SYSTEM VIEW	Aria	-
+T	information_schema	APPLICABLE_ROLES	SYSTEM VIEW	MEMORY	-
+T	information_schema	CHARACTER_SETS	SYSTEM VIEW	MEMORY	-
+T	information_schema	CHECK_CONSTRAINTS	SYSTEM VIEW	Aria	-
+T	information_schema	COLLATIONS	SYSTEM VIEW	MEMORY	-
+T	information_schema	COLLATION_CHARACTER_SET_APPLICABILITY	SYSTEM VIEW	MEMORY	-
+T	information_schema	COLUMNS	SYSTEM VIEW	Aria	-
+C	TABLE_CATALOG	varchar(512)	NO		NULL	
+C	TABLE_SCHEMA	varchar(64)	NO		NULL	
+C	TABLE_NAME	varchar(64)	NO		NULL	
+C	COLUMN_NAME	varchar(64)	NO		NULL	
+C	ORDINAL_POSITION	bigint(21) unsigned	NO		NULL	
+C	COLUMN_DEFAULT	longtext	YES		NULL	
+C	IS_NULLABLE	varchar(3)	NO		NULL	
+C	DATA_TYPE	varchar(64)	NO		NULL	
+C	CHARACTER_MAXIMUM_LENGTH	bigint(21) unsigned	YES		NULL	
+C	CHARACTER_OCTET_LENGTH	bigint(21) unsigned	YES		NULL	
+C	NUMERIC_PRECISION	bigint(21) unsigned	YES		NULL	
+C	NUMERIC_SCALE	bigint(21) unsigned	YES		NULL	
+C	DATETIME_PRECISION	bigint(21) unsigned	YES		NULL	
+C	CHARACTER_SET_NAME	varchar(32)	YES		NULL	
+C	COLLATION_NAME	varchar(32)	YES		NULL	
+C	COLUMN_TYPE	longtext	NO		NULL	
+C	COLUMN_KEY	varchar(3)	NO		NULL	
+C	EXTRA	varchar(80)	NO		NULL	
+C	PRIVILEGES	varchar(80)	NO		NULL	
+C	COLUMN_COMMENT	varchar(1024)	NO		NULL	
+C	IS_GENERATED	varchar(6)	NO		NULL	
+C	GENERATION_EXPRESSION	longtext	YES		NULL	
+T	information_schema	COLUMN_PRIVILEGES	SYSTEM VIEW	MEMORY	-
+T	information_schema	ENABLED_ROLES	SYSTEM VIEW	MEMORY	-
+T	information_schema	ENGINES	SYSTEM VIEW	MEMORY	-
+C	ENGINE	varchar(64)	NO		NULL	
+C	SUPPORT	varchar(8)	NO		NULL	
+C	COMMENT	varchar(160)	NO		NULL	
+C	TRANSACTIONS	varchar(3)	YES		NULL	
+C	XA	varchar(3)	YES		NULL	
+C	SAVEPOINTS	varchar(3)	YES		NULL	
+T	information_schema	EVENTS	SYSTEM VIEW	Aria	-
+T	information_schema	FILES	SYSTEM VIEW	MEMORY	-
+T	information_schema	GLOBAL_STATUS	SYSTEM VIEW	MEMORY	-
+T	information_schema	GLOBAL_VARIABLES	SYSTEM VIEW	MEMORY	-
+T	information_schema	KEYWORDS	SYSTEM VIEW	MEMORY	-
+T	information_schema	KEY_CACHES	SYSTEM VIEW	MEMORY	-
+T	information_schema	KEY_COLUMN_USAGE	SYSTEM VIEW	MEMORY	-
+T	information_schema	OPTIMIZER_TRACE	SYSTEM VIEW	Aria	-
+T	information_schema	PARAMETERS	SYSTEM VIEW	Aria	-
+T	information_schema	PARTITIONS	SYSTEM VIEW	Aria	-
+T	information_schema	PLUGINS	SYSTEM VIEW	Aria	-
+C	PLUGIN_NAME	varchar(64)	NO		NULL	
+C	PLUGIN_VERSION	varchar(20)	NO		NULL	
+C	PLUGIN_STATUS	varchar(16)	NO		NULL	
+C	PLUGIN_TYPE	varchar(80)	NO		NULL	
+C	PLUGIN_TYPE_VERSION	varchar(20)	NO		NULL	
+C	PLUGIN_LIBRARY	varchar(64)	YES		NULL	
+C	PLUGIN_LIBRARY_VERSION	varchar(20)	YES		NULL	
+C	PLUGIN_AUTHOR	varchar(64)	YES		NULL	
+C	PLUGIN_DESCRIPTION	longtext	YES		NULL	
+C	PLUGIN_LICENSE	varchar(80)	NO		NULL	
+C	LOAD_OPTION	varchar(64)	NO		NULL	
+C	PLUGIN_MATURITY	varchar(12)	NO		NULL	
+C	PLUGIN_AUTH_VERSION	varchar(80)	YES		NULL	
+T	information_schema	PROCESSLIST	SYSTEM VIEW	Aria	-
+C	ID	bigint(4)	NO		NULL	
+C	USER	varchar(128)	NO		NULL	
+C	HOST	varchar(64)	NO		NULL	
+C	DB	varchar(64)	YES		NULL	
+C	COMMAND	varchar(16)	NO		NULL	
+C	TIME	int(7)	NO		NULL	
+C	STATE	varchar(64)	YES		NULL	
+C	INFO	longtext	YES		NULL	
+C	TIME_MS	decimal(22,3)	NO		NULL	
+C	STAGE	tinyint(2)	NO		NULL	
+C	MAX_STAGE	tinyint(2)	NO		NULL	
+C	PROGRESS	decimal(7,3)	NO		NULL	
+C	MEMORY_USED	bigint(7)	NO		NULL	
+C	MAX_MEMORY_USED	bigint(7)	NO		NULL	
+C	EXAMINED_ROWS	int(7)	NO		NULL	
+C	QUERY_ID	bigint(4)	NO		NULL	
+C	INFO_BINARY	blob	YES		NULL	
+C	TID	bigint(4)	NO		NULL	
+T	information_schema	PROFILING	SYSTEM VIEW	MEMORY	-
+T	information_schema	REFERENTIAL_CONSTRAINTS	SYSTEM VIEW	MEMORY	-
+T	information_schema	ROUTINES	SYSTEM VIEW	Aria	-
+T	information_schema	SCHEMATA	SYSTEM VIEW	MEMORY	-
+C	CATALOG_NAME	varchar(512)	NO		NULL	
+C	SCHEMA_NAME	varchar(64)	NO		NULL	
+C	DEFAULT_CHARACTER_SET_NAME	varchar(32)	NO		NULL	
+C	DEFAULT_COLLATION_NAME	varchar(32)	NO		NULL	
+C	SQL_PATH	varchar(512)	YES		NULL	
+C	SCHEMA_COMMENT	varchar(1024)	NO		NULL	
+T	information_schema	SCHEMA_PRIVILEGES	SYSTEM VIEW	MEMORY	-
+T	information_schema	SESSION_STATUS	SYSTEM VIEW	MEMORY	-
+T	information_schema	SESSION_VARIABLES	SYSTEM VIEW	MEMORY	-
+T	information_schema	STATISTICS	SYSTEM VIEW	MEMORY	-
+C	TABLE_CATALOG	varchar(512)	NO		NULL	
+C	TABLE_SCHEMA	varchar(64)	NO		NULL	
+C	TABLE_NAME	varchar(64)	NO		NULL	
+C	NON_UNIQUE	bigint(1)	NO		NULL	
+C	INDEX_SCHEMA	varchar(64)	NO		NULL	
+C	INDEX_NAME	varchar(64)	NO		NULL	
+C	SEQ_IN_INDEX	bigint(2)	NO		NULL	
+C	COLUMN_NAME	varchar(64)	NO		NULL	
+C	COLLATION	varchar(1)	YES		NULL	
+C	CARDINALITY	bigint(21)	YES		NULL	
+C	SUB_PART	bigint(3)	YES		NULL	
+C	PACKED	varchar(10)	YES		NULL	
+C	NULLABLE	varchar(3)	NO		NULL	
+C	INDEX_TYPE	varchar(16)	NO		NULL	
+C	COMMENT	varchar(16)	YES		NULL	
+C	INDEX_COMMENT	varchar(1024)	NO		NULL	
+T	information_schema	SQL_FUNCTIONS	SYSTEM VIEW	MEMORY	-
+T	information_schema	SYSTEM_VARIABLES	SYSTEM VIEW	Aria	-
+T	information_schema	TABLES	SYSTEM VIEW	MEMORY	-
+C	TABLE_CATALOG	varchar(512)	NO		NULL	
+C	TABLE_SCHEMA	varchar(64)	NO		NULL	
+C	TABLE_NAME	varchar(64)	NO		NULL	
+C	TABLE_TYPE	varchar(64)	NO		NULL	
+C	ENGINE	varchar(64)	YES		NULL	
+C	VERSION	bigint(21) unsigned	YES		NULL	
+C	ROW_FORMAT	varchar(10)	YES		NULL	
+C	TABLE_ROWS	bigint(21) unsigned	YES		NULL	
+C	AVG_ROW_LENGTH	bigint(21) unsigned	YES		NULL	
+C	DATA_LENGTH	bigint(21) unsigned	YES		NULL	
+C	MAX_DATA_LENGTH	bigint(21) unsigned	YES		NULL	
+C	INDEX_LENGTH	bigint(21) unsigned	YES		NULL	
+C	DATA_FREE	bigint(21) unsigned	YES		NULL	
+C	AUTO_INCREMENT	bigint(21) unsigned	YES		NULL	
+C	CREATE_TIME	datetime	YES		NULL	
+C	UPDATE_TIME	datetime	YES		NULL	
+C	CHECK_TIME	datetime	YES		NULL	
+C	TABLE_COLLATION	varchar(32)	YES		NULL	
+C	CHECKSUM	bigint(21) unsigned	YES		NULL	
+C	CREATE_OPTIONS	varchar(2048)	YES		NULL	
+C	TABLE_COMMENT	varchar(2048)	NO		NULL	
+C	MAX_INDEX_LENGTH	bigint(21) unsigned	YES		NULL	
+C	TEMPORARY	varchar(1)	YES		NULL	
+T	information_schema	TABLESPACES	SYSTEM VIEW	MEMORY	-
+T	information_schema	TABLE_CONSTRAINTS	SYSTEM VIEW	MEMORY	-
+T	information_schema	TABLE_PRIVILEGES	SYSTEM VIEW	MEMORY	-
+T	information_schema	TRIGGERS	SYSTEM VIEW	Aria	-
+T	information_schema	USER_PRIVILEGES	SYSTEM VIEW	MEMORY	-
+C	GRANTEE	varchar(190)	NO		NULL	
+C	TABLE_CATALOG	varchar(512)	NO		NULL	
+C	PRIVILEGE_TYPE	varchar(64)	NO		NULL	
+C	IS_GRANTABLE	varchar(3)	NO		NULL	
+T	information_schema	VIEWS	SYSTEM VIEW	Aria	-
+T	information_schema	CLIENT_STATISTICS	SYSTEM VIEW	MEMORY	-
+T	information_schema	INDEX_STATISTICS	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_SYS_DATAFILES	SYSTEM VIEW	MEMORY	-
+T	information_schema	GEOMETRY_COLUMNS	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_SYS_TABLESTATS	SYSTEM VIEW	MEMORY	-
+T	information_schema	SPATIAL_REF_SYS	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_BUFFER_PAGE	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_TRX	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_CMP_PER_INDEX	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_METRICS	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_LOCK_WAITS	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_CMP	SYSTEM VIEW	MEMORY	-
+T	information_schema	THREAD_POOL_WAITS	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_CMP_RESET	SYSTEM VIEW	MEMORY	-
+T	information_schema	THREAD_POOL_QUEUES	SYSTEM VIEW	MEMORY	-
+T	information_schema	TABLE_STATISTICS	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_SYS_FIELDS	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_BUFFER_PAGE_LRU	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_LOCKS	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_FT_INDEX_TABLE	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_CMPMEM	SYSTEM VIEW	MEMORY	-
+T	information_schema	THREAD_POOL_GROUPS	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_CMP_PER_INDEX_RESET	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_SYS_FOREIGN_COLS	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_FT_INDEX_CACHE	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_BUFFER_POOL_STATS	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_FT_BEING_DELETED	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_SYS_FOREIGN	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_CMPMEM_RESET	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_FT_DEFAULT_STOPWORD	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_SYS_TABLES	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_SYS_COLUMNS	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_FT_CONFIG	SYSTEM VIEW	MEMORY	-
+T	information_schema	USER_STATISTICS	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_SYS_TABLESPACES	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_SYS_VIRTUAL	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_SYS_INDEXES	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_SYS_SEMAPHORE_WAITS	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_MUTEXES	SYSTEM VIEW	MEMORY	-
+T	information_schema	user_variables	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_TABLESPACES_ENCRYPTION	SYSTEM VIEW	MEMORY	-
+T	information_schema	INNODB_FT_DELETED	SYSTEM VIEW	MEMORY	-
+T	information_schema	THREAD_POOL_STATS	SYSTEM VIEW	MEMORY	-
+T	mysql	gtid_slave_pos	BASE TABLE	InnoDB	0
+T	mysql	index_stats	BASE TABLE	Aria	0
+T	mysql	column_stats	BASE TABLE	Aria	0
+T	mysql	table_stats	BASE TABLE	Aria	0
+T	mysql	proxies_priv	BASE TABLE	Aria	4
+T	mysql	transaction_registry	BASE TABLE	InnoDB	0
+T	mysql	innodb_index_stats	BASE TABLE	InnoDB	13
+T	mysql	innodb_table_stats	BASE TABLE	InnoDB	4
+T	mysql	event	BASE TABLE	Aria	0
+T	mysql	slow_log	BASE TABLE	CSV	2
+T	mysql	general_log	BASE TABLE	CSV	2
+T	mysql	procs_priv	BASE TABLE	Aria	0
+T	mysql	proc	BASE TABLE	Aria	0
+T	mysql	time_zone_leap_second	BASE TABLE	Aria	0
+T	mysql	time_zone_transition_type	BASE TABLE	Aria	0
+T	mysql	time_zone_transition	BASE TABLE	Aria	0
+T	mysql	time_zone	BASE TABLE	Aria	0
+T	mysql	time_zone_name	BASE TABLE	Aria	0
+T	mysql	help_keyword	BASE TABLE	Aria	0
+T	mysql	help_relation	BASE TABLE	Aria	0
+T	mysql	help_category	BASE TABLE	Aria	0
+T	mysql	help_topic	BASE TABLE	Aria	0
+T	mysql	columns_priv	BASE TABLE	Aria	0
+T	mysql	tables_priv	BASE TABLE	Aria	1
+T	mysql	servers	BASE TABLE	Aria	0
+T	mysql	plugin	BASE TABLE	Aria	0
+T	mysql	func	BASE TABLE	Aria	0
+T	mysql	roles_mapping	BASE TABLE	Aria	0
+T	mysql	user	VIEW	-	-
+C	Host	char(60)	NO			
+C	User	char(80)	NO			
+C	Password	longtext	YES		NULL	
+C	Select_priv	varchar(1)	YES		NULL	
+C	Insert_priv	varchar(1)	YES		NULL	
+C	Update_priv	varchar(1)	YES		NULL	
+C	Delete_priv	varchar(1)	YES		NULL	
+C	Create_priv	varchar(1)	YES		NULL	
+C	Drop_priv	varchar(1)	YES		NULL	
+C	Reload_priv	varchar(1)	YES		NULL	
+C	Shutdown_priv	varchar(1)	YES		NULL	
+C	Process_priv	varchar(1)	YES		NULL	
+C	File_priv	varchar(1)	YES		NULL	
+C	Grant_priv	varchar(1)	YES		NULL	
+C	References_priv	varchar(1)	YES		NULL	
+C	Index_priv	varchar(1)	YES		NULL	
+C	Alter_priv	varchar(1)	YES		NULL	
+C	Show_db_priv	varchar(1)	YES		NULL	
+C	Super_priv	varchar(1)	YES		NULL	
+C	Create_tmp_table_priv	varchar(1)	YES		NULL	
+C	Lock_tables_priv	varchar(1)	YES		NULL	
+C	Execute_priv	varchar(1)	YES		NULL	
+C	Repl_slave_priv	varchar(1)	YES		NULL	
+C	Repl_client_priv	varchar(1)	YES		NULL	
+C	Create_view_priv	varchar(1)	YES		NULL	
+C	Show_view_priv	varchar(1)	YES		NULL	
+C	Create_routine_priv	varchar(1)	YES		NULL	
+C	Alter_routine_priv	varchar(1)	YES		NULL	
+C	Create_user_priv	varchar(1)	YES		NULL	
+C	Event_priv	varchar(1)	YES		NULL	
+C	Trigger_priv	varchar(1)	YES		NULL	
+C	Create_tablespace_priv	varchar(1)	YES		NULL	
+C	Delete_history_priv	varchar(1)	YES		NULL	
+C	ssl_type	varchar(9)	YES		NULL	
+C	ssl_cipher	longtext	NO			
+C	x509_issuer	longtext	NO			
+C	x509_subject	longtext	NO			
+C	max_questions	bigint(20) unsigned	NO		0	
+C	max_updates	bigint(20) unsigned	NO		0	
+C	max_connections	bigint(20) unsigned	NO		0	
+C	max_user_connections	bigint(21)	NO		0	
+C	plugin	longtext	NO			
+C	authentication_string	longtext	NO			
+C	password_expired	varchar(1)	NO			
+C	is_role	varchar(1)	YES		NULL	
+C	default_role	longtext	NO			
+C	max_statement_time	decimal(12,6)	NO		0.000000	
+T	mysql	global_priv	BASE TABLE	Aria	8
+T	mysql	db	BASE TABLE	Aria	0
+C	Host	char(60)	NO	PRI		
+C	Db	char(64)	NO	PRI		
+C	User	char(80)	NO	PRI		
+C	Select_priv	enum('N','Y')	NO		N	
+C	Insert_priv	enum('N','Y')	NO		N	
+C	Update_priv	enum('N','Y')	NO		N	
+C	Delete_priv	enum('N','Y')	NO		N	
+C	Create_priv	enum('N','Y')	NO		N	
+C	Drop_priv	enum('N','Y')	NO		N	
+C	Grant_priv	enum('N','Y')	NO		N	
+C	References_priv	enum('N','Y')	NO		N	
+C	Index_priv	enum('N','Y')	NO		N	
+C	Alter_priv	enum('N','Y')	NO		N	
+C	Create_tmp_table_priv	enum('N','Y')	NO		N	
+C	Lock_tables_priv	enum('N','Y')	NO		N	
+C	Create_view_priv	enum('N','Y')	NO		N	
+C	Show_view_priv	enum('N','Y')	NO		N	
+C	Create_routine_priv	enum('N','Y')	NO		N	
+C	Alter_routine_priv	enum('N','Y')	NO		N	
+C	Execute_priv	enum('N','Y')	NO		N	
+C	Event_priv	enum('N','Y')	NO		N	
+C	Trigger_priv	enum('N','Y')	NO		N	
+C	Delete_history_priv	enum('N','Y')	NO		N	

@@ -1,6 +1,7 @@
 //! Rows of a database: as a dump, and as what an injected query brings back.
 
 use super::{Object, Story, list};
+use crate::Company;
 use crate::company::Person;
 
 fn hash(story: &Story<'_>, person: &Person) -> String {
@@ -8,18 +9,25 @@ fn hash(story: &Story<'_>, person: &Person) -> String {
 }
 
 /// When each of the accounts was made. A higher number is a newer one.
-fn created(story: &Story<'_>) -> Vec<crate::Moment> {
+pub(super) fn created(story: &Story<'_>) -> Vec<crate::Moment> {
     let mut made: Vec<_> = story.company.people.iter().map(|person| story.since(&format!("created {}", person.login))).collect();
     made.sort_unstable();
     made
+}
+
+/// The people who may log in, and the tokens of the services.
+pub(super) fn tables(company: &Company) -> [&'static str; 2] {
+    [
+        company.choose("user table", ["users", "accounts", "members", "staff"]),
+        company.choose("token table", ["api_tokens", "service_tokens", "integrations", "oauth_clients"]),
+    ]
 }
 
 pub(super) fn sql(story: &Story<'_>) -> String {
     let (company, keys) = (story.company, story.keys);
     let (people, database) = (&company.people, &company.database);
     let done = story.earlier("dump", 80_000).sql();
-    let table = company.choose("user table", ["users", "accounts", "members", "staff"]);
-    let tokens = company.choose("token table", ["api_tokens", "service_tokens", "integrations", "oauth_clients"]);
+    let [table, tokens] = tables(company);
     let rows: Vec<String> = people.iter().zip(created(story)).enumerate().map(|(at, (person, made))| {
         format!("({},'{}','{}','{}','{}','{}')", at + 1, person.login, company.mail(person), hash(story, person), person.role, made.sql())
     }).collect();

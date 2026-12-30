@@ -24,6 +24,18 @@ pub(crate) fn evaluate_and_apply(
     trip_meta: Option<CanaryMatch>,
     request: AuditRequest<'_>,
 ) -> Vec<CoreEffect> {
+    evaluate_and_apply_showing(state, actor_key, obs, trip_meta, request, Vec::new())
+}
+
+/// The same for a visitor whose answer holds the planted keys `given_keys`.
+pub(crate) fn evaluate_and_apply_showing(
+    state: &HttpState,
+    actor_key: ActorKey,
+    obs: Observation,
+    trip_meta: Option<CanaryMatch>,
+    request: AuditRequest<'_>,
+    given_keys: Vec<CanaryId>,
+) -> Vec<CoreEffect> {
     let now_ms = now_unix_ms();
     let policy = state.policy();
     let (effects, cmds, audit_opt, offense) = {
@@ -92,7 +104,7 @@ pub(crate) fn evaluate_and_apply(
             action,
             shadow_mode: policy.shadow_mode,
         };
-        persist_trip(state, TripToSave { trip, cmds, audit, offense, request: Some(request.to_save()), given_keys: Vec::new() });
+        persist_trip(state, TripToSave { trip, cmds, audit, offense, request: Some(request.to_save()), given_keys });
     }
 
     effects
@@ -113,8 +125,8 @@ fn name_opened_archive(effects: &mut [CoreEffect]) {
 /// are on their way at once.
 pub(crate) fn persist_trip(state: &HttpState, mut trip: TripToSave) {
     let Some(store) = &state.store else { return };
-    if trip.given_keys.is_empty() {
-        trip.given_keys = keys_given_after(&state.node_secret, &trip.trip.action, &trip.trip.actor);
+    for key in keys_given_after(&state.node_secret, &trip.trip.action, &trip.trip.actor) {
+        if !trip.given_keys.contains(&key) { trip.given_keys.push(key); }
     }
     is_told(state, &trip);
     match state.persist_permits.clone().try_acquire_owned() {

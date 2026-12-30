@@ -118,7 +118,6 @@ pub mod zero_rule_waf;
 
 pub use internal_api_bait::is_wp_users_enum_request;
 pub use listener::HaldirHttpServer;
-pub use mcp::MCP_BAIT_TOOLS;
 pub use memory_room::MemoryInUse;
 pub use peer_tls_verify::{inspect_pem_cert_serial_and_days, pem_cert_serial_and_not_after, parse_x509_serial_and_not_after_unix};
 pub use reload::{HttpReloadHandle, ReloadDiff, know_given_aws_keys};

@@ -1,131 +1,277 @@
+//! The part of the protocol in which a client prepares a question, fills in values and asks for some rows at a time.
+
 use std::collections::HashMap;
+use std::time::Duration;
+
+use haldir_core::ReaderKeys;
 
 use crate::persist::DecoyState;
-use crate::postgres::{build_query_reply, build_ready_for_query, parse_cstr_lossy, push_pg_frame};
+use crate::postgres_facts::{Error, release};
+use crate::postgres_reply::{Done, Session};
+use crate::postgres_wire::{head, oid_of, push, split_text};
+use crate::server::MAX_LINE_BYTES;
+use crate::sql_table::Kind;
+use crate::sql_words::{Sort, Word, words};
 
-/// Extended query protocol of one PostgreSQL decoy session (Parse, Bind, Describe, Execute,
-/// Close, Flush, Sync), answered from the same result sets as a simple query. Its state is bounded
-/// by the caller's limits on messages per session and bytes per message.
+const MAX_REMEMBERED: usize = 32;
+/// A value may stand in many places of a question. With all of them it is at most so long.
+const MAX_FILLED_BYTES: usize = 4 * MAX_LINE_BYTES;
+
+/// An error and the question that it is about.
+type Failed = Box<(Error, String)>;
+
+#[derive(Clone)]
+struct Statement {
+    question: String,
+    /// Numbers of the types of the values, as far as the client has said them.
+    types: Vec<u32>,
+}
+
+struct Portal {
+    question: String,
+    formats: Vec<u16>,
+    /// So many rows are with the client already.
+    sent: usize,
+}
+
 #[derive(Default)]
-pub(crate) struct ExtendedQuery {
-    statements: HashMap<String, String>,
-    portals: HashMap<String, String>,
-    skip_until_sync: bool,
+pub(crate) struct Extended {
+    statements: HashMap<String, Statement>,
+    portals: HashMap<String, Portal>,
+    /// After an error everything up to the next `Sync` is passed over.
+    failed: bool,
 }
 
-impl ExtendedQuery {
-    /// After an error, PostgreSQL drops every message up to the next Sync.
-    pub(crate) fn skips_until_sync(&self) -> bool {
-        self.skip_until_sync
+/// One answer: what to send, how long to wait before and which question was new.
+#[derive(Default)]
+pub(crate) struct Reply {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) wait: Duration,
+    pub(crate) question: Option<String>,
+}
+
+fn numbers<'b, const N: usize>(rest: &mut &'b [u8]) -> Option<Vec<&'b [u8; N]>> {
+    let (count, mut after) = rest.split_first_chunk::<2>()?;
+    let mut all = Vec::new();
+    for _ in 0..u16::from_be_bytes(*count) {
+        let (number, more) = after.split_first_chunk::<N>()?;
+        all.push(number);
+        after = more;
+    }
+    *rest = after;
+    Some(all)
+}
+
+impl Extended {
+    pub(crate) fn has_failed(&self) -> bool {
+        self.failed
     }
 
-    /// Returns the reply to one frontend message, and the query text if it prepared a new one.
-    pub(crate) fn handle(&mut self, state: &DecoyState, tag: u8, payload: &[u8]) -> (Vec<u8>, Option<String>) {
+    pub(crate) fn fail(&mut self) {
+        self.failed = true;
+    }
+
+    pub(crate) fn handle(&mut self, state: &DecoyState, keys: &ReaderKeys, session: &mut Session, tag: u8, body: &[u8]) -> Reply {
+        let mut reply = Reply::default();
         if tag == b'S' {
-            self.skip_until_sync = false;
-            return (build_ready_for_query().to_vec(), None);
+            self.failed = false;
+            push(&mut reply.bytes, b'Z', &[session.block]);
+            return reply;
         }
-        if self.skip_until_sync {
-            return (Vec::new(), None);
-        }
-        let mut out = Vec::new();
-        match tag {
-            b'P' => {
-                let (name, rest) = split_cstr(payload);
-                let query = parse_cstr_lossy(rest);
-                self.statements.insert(name, query.clone());
-                push_pg_frame(&mut out, b'1', b"");
-                return (out, Some(query));
-            }
-            b'B' => {
-                let (portal, rest) = split_cstr(payload);
-                match self.statements.get(&split_cstr(rest).0) {
-                    Some(query) => {
-                        self.portals.insert(portal, query.clone());
-                        push_pg_frame(&mut out, b'2', b"");
-                    }
-                    None => self.fail(&mut out, "26000", "prepared statement does not exist"),
-                }
-            }
-            b'D' => {
-                let (kind, name) = split_target(payload);
-                let known = if kind == b'S' { &self.statements } else { &self.portals };
-                match known.get(&name) {
-                    Some(query) => {
-                        if kind == b'S' {
-                            push_pg_frame(&mut out, b't', &parameter_types(query));
-                        }
-                        let reply = build_query_reply(state, query);
-                        match frames(&reply).find(|(tag, _)| *tag == b'T') {
-                            Some((_, frame)) => out.extend_from_slice(frame),
-                            None => push_pg_frame(&mut out, b'n', b""),
-                        }
-                    }
-                    None if kind == b'S' => self.fail(&mut out, "26000", "prepared statement does not exist"),
-                    None => self.fail(&mut out, "34000", "portal does not exist"),
-                }
-            }
-            b'E' => match self.portals.get(&split_cstr(payload).0) {
-                Some(query) => {
-                    let reply = build_query_reply(state, query);
-                    for (_, frame) in frames(&reply).filter(|(tag, _)| matches!(tag, b'D' | b'C')) {
-                        out.extend_from_slice(frame);
-                    }
-                }
-                None => self.fail(&mut out, "34000", "portal does not exist"),
-            },
+        if self.failed { return reply; }
+        let result = match tag {
+            b'P' => self.parse(state, keys, session, body, &mut reply),
+            b'B' => self.bind(session, body, &mut reply),
+            b'D' => self.describe(state, keys, session, body, &mut reply),
+            b'E' => self.execute(state, keys, session, body, &mut reply),
             b'C' => {
-                let (kind, name) = split_target(payload);
-                if kind == b'S' { self.statements.remove(&name) } else { self.portals.remove(&name) };
-                push_pg_frame(&mut out, b'3', b"");
+                let (name, _) = split_text(body.get(1..).unwrap_or_default());
+                if body.first() == Some(&b'S') { self.statements.remove(&name); } else { self.portals.remove(&name); }
+                push(&mut reply.bytes, b'3', b"");
+                Ok(())
             }
-            // Flush, and COPY data outside of a COPY, get no answer.
-            b'H' | b'd' | b'c' | b'f' => {}
-            _ => self.fail(&mut out, "08P01", "invalid frontend message type"),
+            // Flush, and rows for a COPY that is over.
+            _ => Ok(()),
+        };
+        if let Err(failed) = result {
+            let (error, question) = *failed;
+            self.failed = true;
+            session.fail(&mut reply.bytes, release(&state.company), &error, &question);
         }
-        (out, None)
+        reply
     }
 
-    fn fail(&mut self, out: &mut Vec<u8>, code: &str, message: &str) {
-        self.skip_until_sync = true;
-        push_pg_frame(out, b'E', format!("SERROR\0VERROR\0C{code}\0M{message}\0\0").as_bytes());
+    fn parse(&mut self, state: &DecoyState, keys: &ReaderKeys, session: &mut Session, body: &[u8], reply: &mut Reply) -> Result<(), Failed> {
+        let (name, rest) = split_text(body);
+        let (question, mut rest) = split_text(rest);
+        reply.question = Some(question.clone());
+        let failed = |error: Error| Failed::new((error, question.clone()));
+        let types = numbers::<4>(&mut rest).unwrap_or_default().into_iter().map(|oid| u32::from_be_bytes(*oid)).collect();
+        let all = words(&question, false);
+        let parts = all.split(|word| word.is(";")).filter(|part| !part.is_empty()).count();
+        if parts > 1 { return Err(failed(Error::new("42601", "multiple", "cannot insert multiple commands into a prepared statement"))); }
+        if !name.is_empty() && self.statements.contains_key(&name) { return Err(failed(Error::new("42P05", "prepared_twice", format!("prepared statement \"{name}\" already exists")))); }
+        if self.statements.len() >= MAX_REMEMBERED { return Err(failed(Error::too_hard())); }
+        let statement = Statement { question: question.clone(), types };
+        // Names that do not exist are found now, everything else when it runs.
+        if session.block == b'E' && !ends_block(&all) { return Err(failed(aborted("aborted_parse"))); }
+        let tried = filled(&statement, None).and_then(|question| shape(state, keys, session, &question));
+        if let Err(error) = tried && error.code.starts_with("42") && error.code != "42501" { return Err(failed(error)); }
+        self.statements.insert(name, statement);
+        push(&mut reply.bytes, b'1', b"");
+        Ok(())
+    }
+
+    fn bind(&mut self, session: &Session, body: &[u8], reply: &mut Reply) -> Result<(), Failed> {
+        let failed = |error: Error| Failed::new((error, String::new()));
+        let (portal, rest) = split_text(body);
+        let (name, mut rest) = split_text(rest);
+        let missing = if name.is_empty() { Error::new("26000", "unnamed", "unnamed prepared statement does not exist") } else { Error::new("26000", "prepared", format!("prepared statement \"{name}\" does not exist")) };
+        let statement = self.statements.get(&name).ok_or_else(|| failed(missing))?;
+        if session.block == b'E' && !ends_block(&words(&statement.question, false)) { return Err(failed(aborted("aborted_bind"))); }
+        let formats: Vec<u16> = numbers::<2>(&mut rest).unwrap_or_default().into_iter().map(|format| u16::from_be_bytes(*format)).collect();
+        let values = values(statement, &formats, &mut rest).ok_or_else(|| failed(Error::too_hard()))?;
+        let wanted = parameters(&statement.question);
+        if values.len() != wanted {
+            return Err(failed(Error::new("08P01", "parameters", format!("bind message supplies {} parameters, but prepared statement \"{name}\" requires {wanted}", values.len()))));
+        }
+        let formats = numbers::<2>(&mut rest).unwrap_or_default().into_iter().map(|format| u16::from_be_bytes(*format)).collect();
+        if self.portals.len() >= MAX_REMEMBERED { self.portals.clear(); }
+        self.portals.insert(portal, Portal { question: filled(statement, Some(&values)).map_err(failed)?, formats, sent: 0 });
+        push(&mut reply.bytes, b'2', b"");
+        Ok(())
+    }
+
+    fn describe(&self, state: &DecoyState, keys: &ReaderKeys, session: &mut Session, body: &[u8], reply: &mut Reply) -> Result<(), Failed> {
+        let failed = |error: Error| Failed::new((error, String::new()));
+        let (name, _) = split_text(body.get(1..).unwrap_or_default());
+        let (question, formats) = if body.first() == Some(&b'S') {
+            let statement = self.statements.get(&name).ok_or_else(|| failed(Error::new("26000", "prepared", format!("prepared statement \"{name}\" does not exist"))))?;
+            if session.block == b'E' { return Err(failed(aborted("aborted_describe"))); }
+            let count = parameters(&statement.question);
+            let mut types = (count as u16).to_be_bytes().to_vec();
+            for at in 0..count {
+                let said = statement.types.get(at).copied().filter(|oid| *oid != 0);
+                types.extend_from_slice(&said.unwrap_or(oid_of(Kind::Text)).to_be_bytes());
+            }
+            push(&mut reply.bytes, b't', &types);
+            (filled(statement, None).map_err(failed)?, &[][..])
+        } else {
+            let portal = self.portals.get(&name).ok_or_else(|| failed(Error::new("34000", "portal_described", format!("portal \"{name}\" does not exist"))))?;
+            (portal.question.clone(), portal.formats.as_slice())
+        };
+        match shape(state, keys, session, &question) {
+            Ok(Some(Done::Rows(output, _))) => push(&mut reply.bytes, b'T', &head(&output, formats)),
+            _ => push(&mut reply.bytes, b'n', b""),
+        }
+        Ok(())
+    }
+
+    fn execute(&mut self, state: &DecoyState, keys: &ReaderKeys, session: &mut Session, body: &[u8], reply: &mut Reply) -> Result<(), Failed> {
+        let (name, rest) = split_text(body);
+        let limit = rest.first_chunk::<4>().map_or(0, |limit| u32::from_be_bytes(*limit)) as usize;
+        let Some(portal) = self.portals.get_mut(&name) else { return Err(Failed::new((Error::new("34000", "portal", format!("portal \"{name}\" does not exist")), String::new()))) };
+        let all = words(&portal.question, false);
+        let part: Vec<Word> = all.into_iter().filter(|word| !word.is(";")).collect();
+        let answer = session.answer(state, keys, &portal.question, &part);
+        reply.wait = answer.wait;
+        for warning in &answer.warnings { push(&mut reply.bytes, b'N', &warning.fields(release(&state.company), &portal.question, true)); }
+        let failed = |error: Error| Failed::new((error, portal.question.clone()));
+        let mut done = answer.end.map_err(failed)?;
+        let mut more = false;
+        if let Done::Rows(output, _) = &mut done {
+            let left = output.rows.len().saturating_sub(portal.sent);
+            let rows = output.rows.drain(..).skip(portal.sent);
+            output.rows = if limit > 0 { rows.take(limit).collect() } else { rows.collect() };
+            // The server does not look whether there is one more.
+            more = limit > 0 && left >= limit;
+            portal.sent += output.rows.len();
+        }
+        let before = reply.bytes.len();
+        session.write(&mut reply.bytes, &done, &portal.formats, false).ok_or_else(Error::too_hard).map_err(|error| Failed::new((error, portal.question.clone())))?;
+        if more && let Some(end) = reply.bytes.get(before..).and_then(last_message) {
+            reply.bytes.truncate(before + end);
+            push(&mut reply.bytes, b's', b"");
+        }
+        Ok(())
     }
 }
 
-/// ParameterDescription body: one `text` parameter for each `$n` up to the highest in the query.
-fn parameter_types(query: &str) -> Vec<u8> {
-    let count = query
-        .split('$')
-        .skip(1)
-        .filter_map(|rest| rest.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u16>().ok())
-        .filter(|&n| usize::from(n) <= query.len())
-        .max()
-        .unwrap_or(0);
-    let mut body = count.to_be_bytes().to_vec();
-    for _ in 0..count {
-        body.extend_from_slice(&25u32.to_be_bytes()); // TEXTOID
+/// Where the last message begins.
+fn last_message(bytes: &[u8]) -> Option<usize> {
+    let (mut at, mut last) = (0, None);
+    while let Some([_, size @ ..]) = bytes.get(at..).and_then(|rest| rest.first_chunk::<5>()) {
+        last = Some(at);
+        at += 1 + u32::from_be_bytes(*size) as usize;
     }
-    body
+    last
 }
 
-/// Splits a backend reply into its `(tag, whole frame)` parts.
-fn frames(reply: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
-    let mut rest = reply;
-    std::iter::from_fn(move || {
-        let &[tag, a, b, c, d, ..] = rest else { return None };
-        let len = usize::try_from(u32::from_be_bytes([a, b, c, d])).ok()?;
-        let (frame, tail) = rest.split_at_checked(len.checked_add(1)?)?;
-        rest = tail;
-        Some((tag, frame))
-    })
+fn aborted(place: &'static str) -> Error {
+    Error::new("25P02", place, "current transaction is aborted, commands ignored until end of transaction block")
 }
 
-fn split_target(payload: &[u8]) -> (u8, String) {
-    payload.split_first().map_or((b'S', String::new()), |(&kind, name)| (kind, split_cstr(name).0))
+fn ends_block(question: &[Word]) -> bool {
+    question.first().is_some_and(|word| ["ROLLBACK", "ABORT", "COMMIT", "END"].iter().any(|end| word.is(end)))
 }
 
-fn split_cstr(payload: &[u8]) -> (String, &[u8]) {
-    let end = payload.iter().position(|&b| b == 0).unwrap_or(payload.len());
-    let rest = payload.get(end.saturating_add(1)..).unwrap_or(&[]);
-    (parse_cstr_lossy(payload), rest)
+/// What a question would answer. Only those that change nothing are tried.
+fn shape(state: &DecoyState, keys: &ReaderKeys, session: &mut Session, question: &str) -> Result<Option<Done>, Error> {
+    let part: Vec<Word> = words(question, false).into_iter().filter(|word| !word.is(";")).collect();
+    let Some(first) = part.first() else { return Ok(None) };
+    if ["SELECT", "TABLE", "SHOW", "EXPLAIN"].iter().any(|known| first.is(known)) { return session.answer(state, keys, question, &part).end.map(Some); }
+    if crate::postgres_reply::is_command(&first.text) { return Ok(None); }
+    Err(Error::of(crate::sql_parse::Fault::Syntax(Some(first.at)), question))
+}
+
+fn is_parameter(word: &Word) -> Option<usize> {
+    word.text.strip_prefix('$').filter(|_| word.kind == Sort::Word)?.parse().ok()
+}
+
+/// So many values the question wants. The longest question has room for some hundred.
+fn parameters(question: &str) -> usize {
+    words(question, false).iter().filter_map(is_parameter).max().unwrap_or(0).min(1_000)
+}
+
+/// The question with its values, or with `NULL` where they are not known yet.
+fn filled(statement: &Statement, values: Option<&[Option<String>]>) -> Result<String, Error> {
+    let mut out = String::new();
+    let mut from = 0;
+    for word in words(&statement.question, false) {
+        let Some(number) = is_parameter(&word) else { continue };
+        out += statement.question.get(from..word.at).unwrap_or_default();
+        match values.and_then(|values| values.get(number.checked_sub(1)?)?.as_ref()) {
+            Some(value) => out += &format!("'{}'", value.replace('\'', "''")),
+            None => out += "NULL",
+        }
+        if out.len() > MAX_FILLED_BYTES { return Err(Error::too_hard()); }
+        from = word.end;
+    }
+    Ok(out + statement.question.get(from..).unwrap_or_default())
+}
+
+/// The values of a `Bind` message as texts.
+fn values(statement: &Statement, formats: &[u16], rest: &mut &[u8]) -> Option<Vec<Option<String>>> {
+    let (count, after) = rest.split_first_chunk::<2>()?;
+    *rest = after;
+    let mut all = Vec::new();
+    for at in 0..usize::from(u16::from_be_bytes(*count)) {
+        let (size, after) = rest.split_first_chunk::<4>()?;
+        *rest = after;
+        let Ok(size) = usize::try_from(i32::from_be_bytes(*size)) else {
+            all.push(None);
+            continue;
+        };
+        let (value, after) = rest.split_at_checked(size)?;
+        *rest = after;
+        let is_binary = match formats { [one] => *one == 1, many => many.get(at) == Some(&1) };
+        all.push(Some(match (is_binary, statement.types.get(at), value) {
+            (true, Some(16), [on]) => if *on == 0 { "f" } else { "t" }.to_owned(),
+            (true, Some(21), [a, b]) => i16::from_be_bytes([*a, *b]).to_string(),
+            (true, Some(23), [a, b, c, d]) => i32::from_be_bytes([*a, *b, *c, *d]).to_string(),
+            (true, Some(20), value) => i64::from_be_bytes(value.try_into().ok()?).to_string(),
+            _ => String::from_utf8_lossy(value).into_owned(),
+        }));
+    }
+    Some(all)
 }

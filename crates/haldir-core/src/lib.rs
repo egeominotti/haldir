@@ -11,8 +11,6 @@ pub mod decoys;
 pub mod enforcement;
 mod enforcement_de;
 pub mod exploit_traps;
-pub mod mcp_trap;
-mod mcp_trap_cyclic;
 mod moment;
 pub mod policy;
 pub mod proxy_v2;
@@ -64,13 +62,10 @@ pub use exploit_traps::{
     ALL_EXPLOIT_TRAP_KINDS, ExploitDecoyResponse, ExploitTrapKind, detect_exploit_with_source,
     detect_exploit_with_source_iter, detect_high_confidence_exploit, is_suspicious_secret_path,
 };
-pub use decoys::{Story, render_exploit_decoy};
-pub use mcp_trap::{
-    MCP_BAIT_TOOL_NAMES, MCP_DECOY_PROMPTS, MCP_DECOY_RESOURCES, McpCanaryMaterial,
-    McpSessionProgress, McpTrapOutput, advance_mcp_tool_call, advance_mcp_tool_call_with_sink,
-    mcp_prompt_definitions_json, mcp_resource_definitions_json, mcp_tool_definitions_json,
-    render_mcp_prompt_get, render_mcp_resource_read,
+pub use decoys::mcp::{
+    MCP_BAIT_TOOL_NAMES, MCP_DECOY_RESOURCES, McpAnswer, McpCall, McpSdk, McpServer, McpSessionProgress, McpThing, McpTool, McpWord,
 };
+pub use decoys::{Story, render_exploit_decoy};
 pub use moment::Moment;
 pub use policy::{
     BlockedAiSink, CanaryConfig, ClassifierConfig, ConfigError, DecoyServicesConfig, MAX_OFFENSE_DECAY_SECS,

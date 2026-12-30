@@ -8,6 +8,7 @@ use std::io::Write as _;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use axum::http::Method;
 use haldir_core::decoys::{api_root, archive_pin, check_path};
 use haldir_core::{CanaryId, DeploymentMode, HaldirConfig, ReaderKeys, archive_key_ids, reader_key_ids};
 use haldir_storage::SqliteStore;
@@ -220,9 +221,37 @@ async fn a_planted_key_counts_at_the_visual_check_as_well() {
     }
 }
 
+/// The same at the invented MCP server, whose event stream would otherwise be open to them.
+#[tokio::test]
+async fn a_planted_key_counts_at_the_mcp_server_as_well() {
+    let client = client();
+    let (history, store) = History::new();
+    let node = node_with(6, DeploymentMode::Standalone, serve_app().await, Some(store), |_| {}).await;
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let asked = [(Method::POST, "/mcp"), (Method::GET, "/mcp"), (Method::DELETE, "/mcp"), (Method::GET, "/sse"), (Method::POST, "/messages?sessionId=a1")];
+    for (at, (method, path)) in (0..).zip(asked) {
+        let keys = ReaderKeys::of(&node.engine, &node.secret, [198, 51, 100, 60 + at].into());
+        let ask = |last: u8| client.request(method.clone(), format!("http://{}{path}", node.site)).header("X-Forwarded-For", format!("198.51.100.{last}")).body(ping);
+        let answer = tokio::time::timeout(Duration::from_secs(5), send(ask(70 + at).bearer_auth(&keys.bearer))).await.expect("no stream");
+        assert_eq!((answer.status, answer.body.as_str()), (403, ""), "{method} {path}");
+        let visitor = format!("198.51.100.{}", 70 + at);
+        history.event("the use", |event| event["reason"] == "hard_canary_tripped" && event["actor"].to_string().contains(&visitor)).await;
+        // Who is banned already uses one more.
+        node.drop(80 + at);
+        assert_eq!(send(ask(80 + at).header("X-Api-Key", &keys.api_key)).await.status, 403);
+        let visitor = format!("198.51.100.{}", 80 + at);
+        history.event("the use while banned", |event| event["reason"] == "planted_key_used_while_banned" && event["actor"].to_string().contains(&visitor)).await;
+    }
+}
+
 /// The sentence with which a library refuses a query names the library.
 #[tokio::test]
 async fn an_odd_query_does_not_get_the_words_of_a_library() {
+    let alone = node(6, DeploymentMode::Standalone, serve_app().await, |_| {}).await;
+    for query in ["", "?", "?sessionId", "?sessionId=a&sessionId=b", "?sessionId=%zz", "?session=a"] {
+        let answer = send(client().post(format!("http://{}/messages{query}", alone.site)).header("X-Forwarded-For", "198.51.100.1").body("{}")).await;
+        assert_eq!((answer.status, answer.body.as_str()), (400, ""), "{query}");
+    }
     let node = node(6, DeploymentMode::Inline, serve_app().await, |_| {}).await;
     let path = check_path(&node.company);
     for query in ["kind=a&kind=b", "nonce=%zz", "kind=%ff", "&&=", "kind"] {

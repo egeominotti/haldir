@@ -1,0 +1,194 @@
+pg_catalog pg_default_acl r 826
+pg_catalog pg_pltemplate r 1136
+pg_catalog pg_tablespace r 1213 oid:26,spcname:19,spcowner:26,spcacl:1034,spcoptions:1009
+pg_catalog pg_shdepend r 1214
+pg_catalog pg_type r 1247
+pg_catalog pg_attribute r 1249
+pg_catalog pg_proc r 1255
+pg_catalog pg_class r 1259 oid:26,relname:19,relnamespace:26,reltype:26,reloftype:26,relowner:26,relam:26,relfilenode:26,reltablespace:26,relpages:23,reltuples:700,relallvisible:23,reltoastrelid:26,relhasindex:16,relisshared:16,relpersistence:18,relkind:18,relnatts:21,relchecks:21,relhasrules:16,relhastriggers:16,relhassubclass:16,relrowsecurity:16,relforcerowsecurity:16,relispopulated:16,relreplident:18,relispartition:16,relrewrite:26,relfrozenxid:28,relminmxid:28,relacl:1034,reloptions:1009,relpartbound:194
+pg_catalog pg_authid r 1260 oid:26,rolname:19,rolsuper:16,rolinherit:16,rolcreaterole:16,rolcreatedb:16,rolcanlogin:16,rolreplication:16,rolbypassrls:16,rolconnlimit:23,rolpassword:25,rolvaliduntil:1184
+pg_catalog pg_auth_members r 1261
+pg_catalog pg_database r 1262 oid:26,datname:19,datdba:26,encoding:23,datcollate:19,datctype:19,datistemplate:16,datallowconn:16,datconnlimit:23,datlastsysoid:26,datfrozenxid:28,datminmxid:28,dattablespace:26,datacl:1034
+pg_catalog pg_foreign_server r 1417
+pg_catalog pg_user_mapping r 1418
+pg_catalog pg_sequence r 2224
+pg_catalog pg_foreign_data_wrapper r 2328
+pg_catalog pg_shdescription r 2396
+pg_catalog pg_aggregate r 2600
+pg_catalog pg_am r 2601
+pg_catalog pg_amop r 2602
+pg_catalog pg_amproc r 2603
+pg_catalog pg_attrdef r 2604
+pg_catalog pg_cast r 2605
+pg_catalog pg_constraint r 2606
+pg_catalog pg_conversion r 2607
+pg_catalog pg_depend r 2608
+pg_catalog pg_description r 2609
+pg_catalog pg_index r 2610
+pg_catalog pg_inherits r 2611
+pg_catalog pg_language r 2612 oid:26,lanname:19,lanowner:26,lanispl:16,lanpltrusted:16,lanplcallfoid:26,laninline:26,lanvalidator:26,lanacl:1034
+pg_catalog pg_largeobject r 2613
+pg_catalog pg_namespace r 2615 oid:26,nspname:19,nspowner:26,nspacl:1034
+pg_catalog pg_opclass r 2616
+pg_catalog pg_operator r 2617
+pg_catalog pg_rewrite r 2618
+pg_catalog pg_statistic r 2619
+pg_catalog pg_trigger r 2620
+pg_catalog pg_opfamily r 2753
+pg_catalog pg_db_role_setting r 2964
+pg_catalog pg_largeobject_metadata r 2995
+pg_catalog pg_extension r 3079 oid:26,extname:19,extowner:26,extnamespace:26,extrelocatable:16,extversion:25,extconfig:1028,extcondition:1009
+pg_catalog pg_foreign_table r 3118
+pg_catalog pg_policy r 3256
+pg_catalog pg_partitioned_table r 3350
+pg_catalog pg_statistic_ext r 3381
+pg_catalog pg_init_privs r 3394
+pg_catalog pg_statistic_ext_data r 3429
+pg_catalog pg_collation r 3456
+pg_catalog pg_event_trigger r 3466
+pg_catalog pg_enum r 3501
+pg_catalog pg_range r 3541
+pg_catalog pg_transform r 3576
+pg_catalog pg_shseclabel r 3592
+pg_catalog pg_seclabel r 3596
+pg_catalog pg_ts_dict r 3600
+pg_catalog pg_ts_parser r 3601
+pg_catalog pg_ts_config r 3602
+pg_catalog pg_ts_config_map r 3603
+pg_catalog pg_ts_template r 3764
+pg_catalog pg_replication_origin r 6000
+pg_catalog pg_subscription r 6100
+pg_catalog pg_subscription_rel r 6102
+pg_catalog pg_publication r 6104
+pg_catalog pg_publication_rel r 6106
+pg_catalog pg_roles v 12089 rolname:19,rolsuper:16,rolinherit:16,rolcreaterole:16,rolcreatedb:16,rolcanlogin:16,rolreplication:16,rolconnlimit:23,rolpassword:25,rolvaliduntil:1184,rolbypassrls:16,rolconfig:1009,oid:26
+pg_catalog pg_shadow v 12093 usename:19,usesysid:26,usecreatedb:16,usesuper:16,userepl:16,usebypassrls:16,passwd:25,valuntil:1184,useconfig:1009
+pg_catalog pg_group v 12097 groname:19,grosysid:26,grolist:1028
+pg_catalog pg_user v 12100 usename:19,usesysid:26,usecreatedb:16,usesuper:16,userepl:16,usebypassrls:16,passwd:25,valuntil:1184,useconfig:1009
+pg_catalog pg_policies v 12103
+pg_catalog pg_rules v 12107
+pg_catalog pg_views v 12111 schemaname:19,viewname:19,viewowner:19,definition:25
+pg_catalog pg_tables v 12115 schemaname:19,tablename:19,tableowner:19,tablespace:19,hasindexes:16,hasrules:16,hastriggers:16,rowsecurity:16
+pg_catalog pg_matviews v 12119
+pg_catalog pg_indexes v 12123
+pg_catalog pg_sequences v 12127
+pg_catalog pg_stats v 12131
+pg_catalog pg_stats_ext v 12135
+pg_catalog pg_publication_tables v 12139
+pg_catalog pg_locks v 12143
+pg_catalog pg_cursors v 12146
+pg_catalog pg_available_extensions v 12149
+pg_catalog pg_available_extension_versions v 12152
+pg_catalog pg_prepared_xacts v 12155
+pg_catalog pg_prepared_statements v 12159
+pg_catalog pg_seclabels v 12162
+pg_catalog pg_settings v 12166 name:25,setting:25,unit:25,category:25,short_desc:25,extra_desc:25,context:25,vartype:25,source:25,min_val:25,max_val:25,enumvals:1009,boot_val:25,reset_val:25,sourcefile:25,sourceline:23,pending_restart:16
+pg_catalog pg_file_settings v 12171
+pg_catalog pg_hba_file_rules v 12174
+pg_catalog pg_timezone_abbrevs v 12177
+pg_catalog pg_timezone_names v 12180
+pg_catalog pg_config v 12183
+pg_catalog pg_stat_all_tables v 12186
+pg_catalog pg_stat_xact_all_tables v 12190
+pg_catalog pg_stat_sys_tables v 12194
+pg_catalog pg_stat_xact_sys_tables v 12198
+pg_catalog pg_stat_user_tables v 12201
+pg_catalog pg_stat_xact_user_tables v 12205
+pg_catalog pg_statio_all_tables v 12208
+pg_catalog pg_statio_sys_tables v 12212
+pg_catalog pg_statio_user_tables v 12215
+pg_catalog pg_stat_all_indexes v 12218
+pg_catalog pg_stat_sys_indexes v 12222
+pg_catalog pg_stat_user_indexes v 12225
+pg_catalog pg_statio_all_indexes v 12228
+pg_catalog pg_statio_sys_indexes v 12232
+pg_catalog pg_statio_user_indexes v 12235
+pg_catalog pg_statio_all_sequences v 12238
+pg_catalog pg_statio_sys_sequences v 12242
+pg_catalog pg_statio_user_sequences v 12245
+pg_catalog pg_stat_activity v 12248 datid:26,datname:19,pid:23,usesysid:26,usename:19,application_name:25,client_addr:869,client_hostname:25,client_port:23,backend_start:1184,xact_start:1184,query_start:1184,state_change:1184,wait_event_type:25,wait_event:25,state:25,backend_xid:28,backend_xmin:28,query:25,backend_type:25
+pg_catalog pg_stat_replication v 12252 pid:23,usesysid:26,usename:19,application_name:25,client_addr:869,client_hostname:25,client_port:23,backend_start:1184,backend_xmin:28,state:25,sent_lsn:3220,write_lsn:3220,flush_lsn:3220,replay_lsn:3220,write_lag:1186,flush_lag:1186,replay_lag:1186,sync_priority:23,sync_state:25,reply_time:1184
+pg_catalog pg_stat_wal_receiver v 12256 pid:23,status:25,receive_start_lsn:3220,receive_start_tli:23,received_lsn:3220,received_tli:23,last_msg_send_time:1184,last_msg_receipt_time:1184,latest_end_lsn:3220,latest_end_time:1184,slot_name:25,sender_host:25,sender_port:23,conninfo:25
+pg_catalog pg_stat_subscription v 12259
+pg_catalog pg_stat_ssl v 12262
+pg_catalog pg_stat_gssapi v 12265
+pg_catalog pg_replication_slots v 12268
+pg_catalog pg_stat_database v 12272
+pg_catalog pg_stat_database_conflicts v 12276
+pg_catalog pg_stat_user_functions v 12279
+pg_catalog pg_stat_xact_user_functions v 12283
+pg_catalog pg_stat_archiver v 12287
+pg_catalog pg_stat_bgwriter v 12290
+pg_catalog pg_stat_progress_vacuum v 12293
+pg_catalog pg_stat_progress_cluster v 12297
+pg_catalog pg_stat_progress_create_index v 12301
+pg_catalog pg_user_mappings v 12305
+pg_catalog pg_replication_origin_status v 12309
+information_schema information_schema_catalog_name v 13199
+information_schema applicable_roles v 13207
+information_schema administrable_role_authorizations v 13211
+information_schema attributes v 13214
+information_schema character_sets v 13218
+information_schema check_constraint_routine_usage v 13222
+information_schema check_constraints v 13226
+information_schema collations v 13230
+information_schema collation_character_set_applicability v 13234
+information_schema column_column_usage v 13238
+information_schema column_domain_usage v 13242
+information_schema column_privileges v 13246
+information_schema column_udt_usage v 13250
+information_schema columns v 13254 table_catalog:19,table_schema:19,table_name:19,column_name:19,ordinal_position:23,column_default:1043,is_nullable:1043:7,data_type:1043,character_maximum_length:23,character_octet_length:23,numeric_precision:23,numeric_precision_radix:23,numeric_scale:23,datetime_precision:23,interval_type:1043,interval_precision:23,character_set_catalog:19,character_set_schema:19,character_set_name:19,collation_catalog:19,collation_schema:19,collation_name:19,domain_catalog:19,domain_schema:19,domain_name:19,udt_catalog:19,udt_schema:19,udt_name:19,scope_catalog:19,scope_schema:19,scope_name:19,maximum_cardinality:23,dtd_identifier:19,is_self_referencing:1043:7,is_identity:1043:7,identity_generation:1043,identity_start:1043,identity_increment:1043,identity_maximum:1043,identity_minimum:1043,identity_cycle:1043:7,is_generated:1043,generation_expression:1043,is_updatable:1043:7
+information_schema constraint_column_usage v 13258
+information_schema constraint_table_usage v 13262
+information_schema domain_constraints v 13266
+information_schema domain_udt_usage v 13270
+information_schema domains v 13274
+information_schema enabled_roles v 13278
+information_schema key_column_usage v 13281
+information_schema parameters v 13285
+information_schema referential_constraints v 13289
+information_schema role_column_grants v 13293
+information_schema routine_privileges v 13296
+information_schema role_routine_grants v 13300
+information_schema routines v 13303
+information_schema schemata v 13307 catalog_name:19,schema_name:19,schema_owner:19,default_character_set_catalog:19,default_character_set_schema:19,default_character_set_name:19,sql_path:1043
+information_schema sequences v 13310
+information_schema sql_features r 13314
+information_schema sql_implementation_info r 13319
+information_schema sql_languages r 13324
+information_schema sql_packages r 13329
+information_schema sql_parts r 13334
+information_schema sql_sizing r 13339
+information_schema sql_sizing_profiles r 13344
+information_schema table_constraints v 13349
+information_schema table_privileges v 13353 grantor:19,grantee:19,table_catalog:19,table_schema:19,table_name:19,privilege_type:1043,is_grantable:1043:7,with_hierarchy:1043:7
+information_schema role_table_grants v 13357 grantor:19,grantee:19,table_catalog:19,table_schema:19,table_name:19,privilege_type:1043,is_grantable:1043:7,with_hierarchy:1043:7
+information_schema tables v 13360 table_catalog:19,table_schema:19,table_name:19,table_type:1043,self_referencing_column_name:19,reference_generation:1043,user_defined_type_catalog:19,user_defined_type_schema:19,user_defined_type_name:19,is_insertable_into:1043:7,is_typed:1043:7,commit_action:1043
+information_schema transforms v 13364
+information_schema triggered_update_columns v 13368
+information_schema triggers v 13372
+information_schema udt_privileges v 13376
+information_schema role_udt_grants v 13380
+information_schema usage_privileges v 13383
+information_schema role_usage_grants v 13387
+information_schema user_defined_types v 13390
+information_schema view_column_usage v 13394
+information_schema view_routine_usage v 13398
+information_schema view_table_usage v 13402
+information_schema views v 13406
+information_schema data_type_privileges v 13410
+information_schema element_types v 13414
+information_schema _pg_foreign_table_columns v 13418
+information_schema column_options v 13422
+information_schema _pg_foreign_data_wrappers v 13425
+information_schema foreign_data_wrapper_options v 13428
+information_schema foreign_data_wrappers v 13431
+information_schema _pg_foreign_servers v 13434
+information_schema foreign_server_options v 13438
+information_schema foreign_servers v 13441
+information_schema _pg_foreign_tables v 13444
+information_schema foreign_table_options v 13448
+information_schema foreign_tables v 13451
+information_schema _pg_user_mappings v 13454
+information_schema user_mapping_options v 13458
+information_schema user_mappings v 13462
