@@ -954,7 +954,7 @@ async fn test_revoked_env_canaries_stay_revoked_across_restart() {
     .expect("start rt1");
 
     let active = rt1.store().load_active_canaries_async().await.expect("load active");
-    assert_eq!(active.len(), 2, "expected standalone + SSH .env canaries persisted");
+    assert_eq!(active.len(), 1, "expected the SSH .env canary persisted");
     for canary in &active {
         assert!(rt1.store().revoke_canary_async(canary.id).await.expect("revoke"));
     }
@@ -973,7 +973,7 @@ async fn test_revoked_env_canaries_stay_revoked_across_restart() {
     let active_after = rt2.store().load_active_canaries_async().await.expect("load active 2");
     assert!(
         active_after.is_empty(),
-        "revoked standalone/SSH .env canaries must stay revoked across restart"
+        "a revoked SSH .env canary must stay revoked across restart"
     );
     rt2.shutdown().await.expect("shutdown rt2");
 }
