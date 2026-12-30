@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use haldir_core::{BuiltinResult, MAX_CHAIN_SEGMENTS, MAX_SHELL_OUTPUT_BYTES, ScanBudget, ShellOutput};
 
 use super::SessionShell;
-use crate::shell_parse::{push_capped, sanitize_stderr};
+use crate::shell_parse::{MAX_LINE_BYTES, push_capped, sanitize_stderr};
 use crate::shell_stage::{
     RedirectFile, Sink, Stage, expand_variables, is_local_command, parse_stage, runs_one_of,
     split_unquoted_pipes,
@@ -51,7 +51,8 @@ impl SessionShell {
         if texts.len() > MAX_CHAIN_SEGMENTS {
             return None;
         }
-        let stages = texts.into_iter().map(parse_stage).collect::<Option<Vec<Stage>>>()?;
+        let texts: Vec<Cow<'_, str>> = texts.into_iter().map(|text| self.without_alias(text)).collect();
+        let stages = texts.iter().map(|text| parse_stage(text)).collect::<Option<Vec<Stage>>>()?;
         if stages.iter().map(|stage| stage.files.len()).sum::<usize>() > MAX_REDIRECT_FILES {
             return None;
         }
@@ -180,6 +181,26 @@ impl SessionShell {
                 Err(format!("{}: {}", self.speaker(), reason.strip_prefix("bash: ").unwrap_or(reason)))
             }
             BuiltinResult::NeedsLlm => Err(format!("{}: {}: ambiguous redirect\n", self.speaker(), file.word)),
+        }
+    }
+
+    /// Puts in what an alias of `~/.bashrc` stands for, such as `ll`. Only a shell in which somebody
+    /// types has them.
+    fn without_alias<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let (word, rest) = text.trim_start().split_once(' ').unwrap_or((text.trim(), ""));
+        if word.is_empty() || !self.is_typed {
+            return Cow::Borrowed(text);
+        }
+        // Read for every command, so a visitor who makes it long goes without.
+        let file = self.vfs.read_file(&format!("{}/.bashrc", self.host.home())).unwrap_or("");
+        let value = file.get(..file.len().min(MAX_LINE_BYTES)).unwrap_or("").lines().find_map(|line| {
+            line.strip_prefix("alias ")?.strip_prefix(word)?.strip_prefix("='")?.strip_suffix('\'')
+        });
+        match value {
+            Some(value) if value.len() + rest.len() < MAX_LINE_BYTES && !value.contains(['|', ';', '&', '<', '>', '$', '`']) => {
+                Cow::Owned(format!("{value} {rest}"))
+            }
+            _ => Cow::Borrowed(text),
         }
     }
 

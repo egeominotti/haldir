@@ -7,7 +7,7 @@ const LOCAL_COMMANDS: &[&str] = &[
     "pwd", "whoami", "id", "uname", "env", "ps", "cd", "ls", "cat", "echo", "mkdir", "touch",
     "rm", "cp", "mv", "grep", "find", "head", "tail", "wc", "hostname", "sudo", "ss", "netstat",
     "ip", "ssh", "scp", "psql", "mysql", "redis-cli", "nc", "w", "who", "uptime", "last", "date",
-    "systemctl", "history",
+    "systemctl", "history", "df", "free",
 ];
 
 /// Where one output stream of a command goes.

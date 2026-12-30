@@ -7,6 +7,7 @@ mod access;
 mod budget;
 mod builtins_basic;
 mod builtins_copy;
+mod builtins_date;
 mod builtins_echo;
 mod builtins_find;
 mod builtins_ls;
@@ -18,6 +19,8 @@ mod builtins_search;
 mod builtins_sys;
 mod builtins_systemctl;
 mod builtins_text;
+mod builtins_units;
+mod builtins_usage;
 mod builtins_who;
 mod charset;
 mod clock;
@@ -77,6 +80,7 @@ pub struct VirtualFs {
     pub(in crate::vfs) overlay: OverlayState,
     pub(in crate::vfs) host: Arc<ShellHost>,
     now: Moment,
+    now_ms: u64,
     has_terminal: bool,
     others: Vec<Login>,
     /// All sessions until `now`, see [`ShellHost::sessions`].
@@ -95,6 +99,7 @@ impl VirtualFs {
             base: build_ubuntu_base(&host),
             overlay: OverlayState::new(host.login),
             now: host.login,
+            now_ms,
             log_written: host.login,
             host,
             has_terminal: false,
@@ -214,7 +219,7 @@ impl VirtualFs {
         stdin: Option<&str>,
         budget: &mut ScanBudget,
     ) -> Option<ShellOutput> {
-        if matches!(cmd, "w" | "who" | "uptime" | "last" | "ps" | "ss" | "netstat" | "systemctl") && !budget.spend(REPORT_COST) {
+        if matches!(cmd, "w" | "who" | "uptime" | "last" | "ps" | "ss" | "netstat" | "systemctl" | "df" | "free") && !budget.spend(REPORT_COST) {
             return Some(ok_output(""));
         }
         let out = match cmd {
@@ -228,6 +233,8 @@ impl VirtualFs {
             "uptime" => self.cmd_uptime(args),
             "last" => self.cmd_last(args),
             "date" => return self.cmd_date(args),
+            "df" => return self.cmd_df(cwd, args),
+            "free" => return self.cmd_free(args),
             "ps" => self.cmd_ps(args),
             "systemctl" => return self.cmd_systemctl(args),
             "ls" => self.cmd_ls(cwd, args, budget),

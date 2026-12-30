@@ -604,3 +604,102 @@ fn a_changed_file_has_the_time_of_the_change() {
     later.vfs.restore_overlay(&deltas).unwrap();
     assert!(later.run("ls -l /tmp/c").contains(&format!(" {} ", Moment::at(NOW + 7_000).listed(Moment::at(NOW + 7_000)))));
 }
+
+/// `systemctl` lists what `ps` shows, and knows each unit of its list.
+#[test]
+fn systemctl_lists_the_units_that_run() {
+    for node in 0..8 {
+        let mut sh = Session::on(&host(node, "ubuntu", NOW), NOW);
+        let list = sh.run("systemctl list-units --type=service --state=running");
+        assert!(list.starts_with("  UNIT  "), "{list}");
+        let units: Vec<&str> = list.lines().skip(1).take_while(|line| !line.is_empty()).map(|line| line.split_whitespace().next().unwrap()).collect();
+        assert!(units.windows(2).all(|pair| pair[0] < pair[1]), "{list}");
+        assert!(list.ends_with(&format!("\n\n{} loaded units listed.\n", units.len())), "{list}");
+        let ps = sh.run("ps aux");
+        for unit in &units {
+            assert_eq!(sh.run(&format!("systemctl is-active {unit}")), "active\n", "{unit}");
+            let status = sh.run(&format!("systemctl status {unit}"));
+            let command = status.lines().last().unwrap().split_once(' ').unwrap().1.trim_start_matches([' ', '\u{2514}', '\u{2500}']);
+            let command = command.split_once(' ').unwrap().1.trim_matches('"').trim();
+            assert!(ps.contains(command), "{unit}: {command}\n{ps}");
+        }
+        let app = sh.run("sudo -l").trim_end().rsplit(' ').next().unwrap().to_owned();
+        assert!(units.contains(&format!("{app}.service").as_str()), "{list}");
+
+        // Everything, with sockets, folders and sessions.
+        let all = sh.run("systemctl");
+        assert_eq!(all, sh.run("systemctl list-units"));
+        for part in ["ssh.socket ", "-.mount ", "multi-user.target ", "session-", "user@1000.service ", "To show all installed unit files use"] {
+            assert!(all.contains(part), "{part}: {all}");
+        }
+        let count = all.lines().skip(1).take_while(|line| !line.is_empty()).count();
+        assert!(all.contains(&format!("\n{count} loaded units listed. Pass --all")), "{all}");
+        assert_eq!(sh.run("systemctl --failed"), "  UNIT LOAD ACTIVE SUB DESCRIPTION\n\n0 loaded units listed.\n");
+        assert_eq!(sh.run("systemctl is-system-running"), "running\n");
+    }
+}
+
+#[test]
+fn date_knows_the_usual_letters() {
+    let mut sh = Session::on(&host(1, "ubuntu", NOW), NOW);
+    for (format, shown) in [
+        ("%A, %d %B %Y", "Wednesday, 30 December 2026"), ("%e|%j|%u|%w|%C", "30|364|3|3|20"), ("%I:%M %p", "06:28 PM"),
+        ("%l|%k|%P", " 6|18|pm"), ("%c", "Wed Dec 30 18:28:05 2026"), ("%x %X", "12/30/26 18:28:05"), ("%D %r", "12/30/26 06:28:05 PM"),
+        ("a%nb%tc", "a\nb\tc"), ("%s", "1798655285"),
+    ] {
+        assert_eq!(sh.run(&format!("date '+{format}'")), format!("{shown}\n"), "{format}");
+    }
+    for (at, number) in [(1_830_297_600, "001"), (1_835_395_200, "060"), (1_835_481_600, "061"), (1_861_833_600, "366")] {
+        assert_eq!(Session::on(&host(1, "ubuntu", at), at).run("date +%j"), format!("{number}\n"));
+    }
+    let night = NOW / DAY * DAY + 60;
+    let mut sh = Session::on(&host(1, "ubuntu", night), night);
+    assert_eq!(sh.run("date '+%I %l %k %p'"), "12 12  0 AM\n");
+    sh.vfs.set_time(night * 1_000 + 250, true);
+    let nanos = sh.run("date +%N");
+    assert!(nanos.len() == 10 && nanos.starts_with("250"), "{nanos}");
+}
+
+/// `df` and `free` say in other words what stands in `/proc`.
+#[test]
+fn the_sizes_of_the_machine_are_those_in_proc() {
+    for node in 0..40 {
+        let mut sh = Session::on(&host(node, "ubuntu", NOW), NOW);
+        let memory = sh.run("cat /proc/meminfo");
+        let kib = |name: &str| memory.lines().find_map(|line| line.strip_prefix(name)).unwrap().split_whitespace().next().unwrap().parse::<u64>().unwrap();
+        let numbers = |text: &str| text.split_whitespace().filter_map(|word| word.parse::<u64>().ok()).collect::<Vec<_>>();
+        let free = sh.run("free");
+        assert!(free.starts_with("               total        used        free      shared  buff/cache   available\nMem:    "), "{free}");
+        let [total, used, unused, _shared, cache, available] = numbers(free.lines().nth(1).unwrap())[..] else { panic!("{free}") };
+        assert_eq!((total, unused, available), (kib("MemTotal:"), kib("MemFree:"), kib("MemAvailable:")));
+        assert_eq!((used, cache), (total - available, kib("Buffers:") + kib("Cached:")));
+        assert_eq!(free.lines().nth(2).unwrap(), "Swap:              0           0           0");
+        assert_eq!(numbers(sh.run("free -m").lines().nth(1).unwrap())[0], total / 1_024);
+        assert!(sh.run("free -h").lines().nth(1).unwrap().contains("Gi "));
+
+        let mounts = sh.run("cat /proc/mounts");
+        let table = sh.run("df");
+        let rows: Vec<Vec<&str>> = table.lines().skip(1).map(|line| line.split_whitespace().collect()).collect();
+        assert!(rows.iter().any(|row| row[5] == "/" && row[0].starts_with("/dev/")), "{table}");
+        for row in &rows {
+            let mount = mounts.lines().find(|line| line.split(' ').nth(1) == Some(row[5])).unwrap();
+            assert_eq!(mount.split(' ').next().unwrap(), row[0]);
+            let [size, used, left] = [1, 2, 3].map(|at| row[at].parse::<u64>().unwrap());
+            assert!(used + left <= size && left > 0, "{table}");
+            // Without a size it is half of the memory.
+            if row[5] == "/dev/shm" {
+                assert_eq!(size, total / 2, "{table}");
+            }
+            if let Some((_, rest)) = mount.split_once(",size=") {
+                assert_eq!(rest.split('k').next().unwrap(), row[1]);
+            }
+        }
+        let human = sh.run("df -h");
+        assert!(human.starts_with("Filesystem      Size  Used Avail Use% Mounted on\n"), "{human}");
+        assert_eq!(human.lines().count(), rows.len() + 1);
+        let root = human.lines().find(|line| line.ends_with(" /")).unwrap();
+        assert_eq!(sh.run("df -h /home"), format!("Filesystem      Size  Used Avail Use% Mounted on\n{root}\n"));
+        // The home of the visitor takes less than what is used.
+        assert!(root.split_whitespace().nth(1).unwrap().ends_with('G'), "{human}");
+    }
+}

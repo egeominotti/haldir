@@ -280,3 +280,28 @@ async fn a_planted_password_counts_when_sudo_asks() {
     assert_eq!(events.len(), before + 2, "{found}: {events:?}");
     node.stop().await;
 }
+
+/// Whoever works on a machine leaves a history of commands that it has.
+#[tokio::test]
+async fn the_machine_knows_the_commands_of_its_history() {
+    for number in 20..32 {
+        let node = Node::start(number, None);
+        for login in [node.service_login(), node.root_login()] {
+            let mut visitor = node.login(VISITOR, login).await;
+            let history = visitor.run("cat ~/.bash_history").await;
+            assert!(history.lines().count() >= 8, "{history}");
+            for line in history.lines().filter(|line| !matches!(*line, "exit" | "logout")) {
+                let shown = visitor.type_in(&[line]).await;
+                assert!(!shown.contains("not found") && !shown.contains("Permission denied\n"), "node {number}: {line}: {shown}");
+            }
+            let bashrc = visitor.run("cat ~/.bashrc").await;
+            let typed = visitor.type_in(&["cd", "ll", "la"]).await;
+            assert!(bashrc.contains("alias ll='ls -al'") && typed.contains(" .bash_history\n") && !typed.contains("not found"), "{typed}");
+            for alias in bashrc.lines().filter_map(|line| line.strip_prefix("alias ")).filter_map(|alias| alias.split_once('=')) {
+                let shown = visitor.type_in(&[alias.1.trim_matches('\'')]).await;
+                assert!(!shown.contains("not found"), "node {number}: {alias:?}: {shown}");
+            }
+        }
+        node.stop().await;
+    }
+}

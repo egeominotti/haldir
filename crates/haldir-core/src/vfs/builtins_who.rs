@@ -1,4 +1,4 @@
-//! Commands about users and times: `whoami`, `id`, `w`, `who`, `uptime`, `last`, `date`.
+//! Commands about users and times: `whoami`, `id`, `w`, `who`, `uptime`, `last`.
 
 use std::fmt::Write as _;
 
@@ -156,53 +156,6 @@ impl VirtualFs {
         let [day, year] = [begin.unix().get(..19), begin.unix().get(24..)].map(|part| part.unwrap_or("").to_owned());
         let _ = write!(out, "\nwtmp begins {day} {year}\n");
         ok_output(&out)
-    }
-
-    /// `None` for what only a real `date` can do, such as reading a date.
-    pub(super) fn cmd_date(&self, args: &[String]) -> Option<ShellOutput> {
-        let now = self.now;
-        let args: Vec<&str> = args.iter().map(String::as_str).filter(|arg| !matches!(*arg, "-u" | "--utc")).collect();
-        let format = match args.as_slice() {
-            [] => return Some(ok_output(&format!("{}\n", now.unix()))),
-            ["-R" | "--rfc-email"] => "%a, %d %b %Y %H:%M:%S %z",
-            ["-I"] => "%F",
-            ["-Is" | "-Iseconds"] => "%FT%T%:z",
-            [format] => format.strip_prefix('+')?,
-            _ => return None,
-        };
-        let (day, time, unix) = (now.day(), now.time(), now.unix());
-        let part = |text: &str, from: usize, to: usize| text.get(from..to).unwrap_or("").to_owned();
-        let mut out = String::new();
-        let mut rest = format;
-        while let Some((before, after)) = rest.split_once('%') {
-            out.push_str(before);
-            let mut taken = 1;
-            out.push_str(&match after.chars().next()? {
-                'Y' => part(&day, 0, 4),
-                'y' => part(&day, 2, 4),
-                'm' => part(&day, 5, 7),
-                'd' => part(&day, 8, 10),
-                'F' => day.clone(),
-                'T' => time.clone(),
-                'R' => part(&time, 0, 5),
-                'H' => part(&time, 0, 2),
-                'M' => part(&time, 3, 5),
-                'S' => part(&time, 6, 8),
-                'a' => part(&unix, 0, 3),
-                'b' | 'h' => part(&unix, 4, 7),
-                's' => now.secs().to_string(),
-                'Z' => "UTC".to_owned(),
-                'z' => "+0000".to_owned(),
-                ':' if after.starts_with(":z") => {
-                    taken = 2;
-                    "+00:00".to_owned()
-                }
-                '%' => "%".to_owned(),
-                _ => return None,
-            });
-            rest = after.get(taken..)?;
-        }
-        Some(ok_output(&format!("{out}{rest}\n")))
     }
 }
 

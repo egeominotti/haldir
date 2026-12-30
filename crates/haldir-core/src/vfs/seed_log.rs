@@ -55,6 +55,7 @@ pub(super) fn auth_log(host: &ShellHost, sessions: &[Session], now: Moment) -> (
     (text, second)
 }
 
+/// Only commands that this machine answers: a history of programs that it does not have is a bad one.
 pub(super) fn bash_history(host: &ShellHost, user: &str) -> String {
     let (c, app) = (&host.company, &host.app);
     let (folder, unit) = (&app.folder, &app.unit);
@@ -62,31 +63,30 @@ pub(super) fn bash_history(host: &ShellHost, user: &str) -> String {
     let sudo = if user == "root" { "" } else { "sudo " };
     let mut lines = vec![
         format!("cd {folder}"),
-        c.choose("history 1", ["ls -la", "ll", "ls", "git status", "git log --oneline | head"]).to_owned(),
+        c.choose("history 1", ["ls -la", "ll", "ls", "ls -l config", "pwd"]).to_owned(),
         format!("{sudo}systemctl status {unit}"),
     ];
     let mut more = vec![
         format!("ssh {db}"),
-        format!("{sudo}journalctl -u {unit} -n {}", c.choose("journal lines", [50, 100, 200, 300])),
+        format!("systemctl list-units --type=service | grep {}", c.service),
         format!("psql -h {} -U {} {}", c.fqdn(&c.db), c.db_user, c.database),
         format!("redis-cli -h {cache} ping"),
-        format!("vi config/database.yml && {sudo}systemctl restart {unit}"),
+        format!("cat {folder}/config/database.yml"),
         format!("tail -n {} /var/log/auth.log", c.number("tail lines", 20, 90)),
-        format!("curl -sI localhost:{} | head -1", app.port),
+        format!("nc -zv {db} 5432"),
         format!("scp {}:/tmp/{}.sql.gz /tmp/", db, c.database),
-        format!("du -sh {folder}"),
-        format!("{sudo}apt list --upgradable | wc -l"),
+        format!("df -h {folder}"),
+        "last | head".to_owned(),
         format!("ps aux | grep {}", app.program),
         format!("ss -tlnp | grep {}", app.port),
-        format!("ping -c 3 {}", c.cache.name),
-        format!("dig +short {}", c.fqdn(&c.vault)),
-        format!("less {folder}/README.md"),
+        format!("grep {} /etc/hosts", c.cache.name),
+        format!("cat {folder}/README.md"),
         format!("ls -la {folder}/config"),
-        format!("{sudo}systemctl daemon-reload"),
+        "date".to_owned(),
         format!("ssh {}", c.cluster.name),
         format!("grep {} /etc/hosts", c.vault.name),
-        "git pull --ff-only".to_owned(),
-        "git diff HEAD~1 --stat".to_owned(),
+        "ip a".to_owned(),
+        format!("find {folder} -mtime -{}", c.number("find days", 2, 15)),
     ];
     for turn in 0..6 {
         let at = c.number(&format!("history line {turn}"), 0, more.len() as u64) as usize;

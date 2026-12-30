@@ -66,9 +66,9 @@ fn add_home(base: &mut BTreeMap<String, BaseEntry>, host: &ShellHost, user: &str
     let last_line = match host.company.number("bashrc", 0, 3) {
         0 => format!("alias app='cd {folder}'\n"),
         1 => format!("export {}_HOME={folder}\n", host.company.service.to_uppercase()),
-        _ => format!("alias logs='journalctl -u {} -f'\n", host.app.unit),
+        _ => format!("alias status='systemctl status {}'\n", host.app.unit),
     };
-    file(".bashrc", format!("alias ll='ls -alF'\nalias la='ls -A'\nexport EDITOR={editor}\n{last_line}"));
+    file(".bashrc", format!("alias ll='ls -al'\nalias la='ls -A'\nexport EDITOR={editor}\n{last_line}"));
     file(".bash_history", bash_history(host, user));
     // The keys to the other machines belong to the account that everybody works with.
     if user == host.owner() {
