@@ -8,6 +8,7 @@ mod dump;
 mod env;
 mod json;
 mod logs;
+pub mod mcp;
 mod metadata;
 mod page;
 mod pages;
@@ -64,6 +65,10 @@ impl Story<'_> {
 
     pub(crate) fn earlier(&self, what: &str, within_secs: u64) -> Moment {
         self.company.earlier(what, self.now_ms, within_secs)
+    }
+
+    pub(crate) fn since(&self, what: &str) -> Moment {
+        self.company.since(what, self.now_ms)
     }
 
     /// The database of the app: `mysql` or `postgres`.

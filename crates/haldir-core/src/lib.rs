@@ -11,8 +11,6 @@ pub mod decoys;
 pub mod enforcement;
 mod enforcement_de;
 pub mod exploit_traps;
-pub mod mcp_trap;
-mod mcp_trap_cyclic;
 mod moment;
 pub mod policy;
 pub mod proxy_v2;
@@ -33,7 +31,7 @@ pub use canary::{
     aws_canary_id,
     derive_polymorphic_canary_id, derive_ssh_default_credentials, derive_stealth_bait_prefix,
     format_stealth_bait_path, format_stealth_html_comment, format_stealth_link_header,
-    archive_key_ids, polymorphic_time_bucket, reader_key_ids, stealth_anchor_label, stealth_hidden_link, stealth_hidden_style, stealth_json_ld, stealth_json_ld_metadata, stealth_json_names, stealth_link_rel,
+    archive_key_ids, is_outdated_bait, polymorphic_time_bucket, reader_bytes, reader_key_ids, stealth_anchor_label, stealth_hidden_link, stealth_hidden_style, stealth_json_ld, stealth_json_ld_metadata, stealth_json_names, stealth_link_rel,
 };
 pub use canonical::{
     AUDIT_PATH_REDACTED, CanonicalError, CanonicalPath, MAX_AUDIT_PATH_BYTES, MAX_DECODE_PASSES,
@@ -64,13 +62,10 @@ pub use exploit_traps::{
     ALL_EXPLOIT_TRAP_KINDS, ExploitDecoyResponse, ExploitTrapKind, detect_exploit_with_source,
     detect_exploit_with_source_iter, detect_high_confidence_exploit, is_suspicious_secret_path,
 };
-pub use decoys::{Story, render_exploit_decoy};
-pub use mcp_trap::{
-    MCP_BAIT_TOOL_NAMES, MCP_DECOY_PROMPTS, MCP_DECOY_RESOURCES, McpCanaryMaterial,
-    McpSessionProgress, McpTrapOutput, advance_mcp_tool_call, advance_mcp_tool_call_with_sink,
-    mcp_prompt_definitions_json, mcp_resource_definitions_json, mcp_tool_definitions_json,
-    render_mcp_prompt_get, render_mcp_resource_read,
+pub use decoys::mcp::{
+    MCP_BAIT_TOOL_NAMES, MCP_DECOY_RESOURCES, McpAnswer, McpCall, McpSdk, McpServer, McpSessionProgress, McpThing, McpTool, McpWord,
 };
+pub use decoys::{Story, render_exploit_decoy};
 pub use moment::Moment;
 pub use policy::{
     BlockedAiSink, CanaryConfig, ClassifierConfig, ConfigError, DecoyServicesConfig, MAX_OFFENSE_DECAY_SECS,

@@ -64,8 +64,8 @@ fn key_ids(node_secret: &[u8; 32], reader: &[u8]) -> [CanaryId; 3] {
     [aws_canary_id(node_secret, reader), id(b"bearer\0"), id(b"api key\0")]
 }
 
-/// One visitor with IPv6 has a whole /64 and can take another address of it for each request.
-fn reader_bytes(reader: IpAddr) -> [u8; 16] {
+/// What tells one reader from another. One visitor with IPv6 has a whole /64 and can take another address of it for each request.
+pub fn reader_bytes(reader: IpAddr) -> [u8; 16] {
     match canonical_ip(reader) {
         IpAddr::V4(ip) => ip.to_ipv6_mapped().octets(),
         IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() >> 64 << 64).octets(),

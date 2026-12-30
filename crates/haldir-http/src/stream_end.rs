@@ -138,7 +138,8 @@ mod tests {
             let last = async { this().last_part_is_on(&line); pending::<()>().await };
             let carries = async { while began.elapsed() < busy { line.moved(PROGRESS); sleep(SOON / 10).await; } pending::<()>().await };
             tokio::select! { () = StreamEnd::new(SOON).or_end(last) => {} () = carries => {} }
-            let took = began.elapsed() + Duration::from_millis(5);
+            // It may have carried for the last time one step before `busy` was over, and clocks count whole milliseconds.
+            let took = began.elapsed() + SOON / 10 + Duration::from_millis(3);
             assert!((longest..longest + 8 * SOON).contains(&took), "{busy:?}: {took:?}");
         }
     }

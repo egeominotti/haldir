@@ -7,6 +7,7 @@ use axum::Router;
 use axum::body::{Body, HttpBody as _};
 use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
+use axum::middleware::Next;
 use axum::response::Response;
 use haldir_core::{CanonicalError, CoreEffect, Observation, audit_safe_path, normalize_path_cow};
 use haldir_enforce::BanVerdict;
@@ -16,11 +17,12 @@ use crate::audit_log::AuditRequest;
 use crate::context::{extract_all_credential_hashes, resolve_request_context};
 use crate::decisions::{count_decision, permit_for};
 use crate::discovery_bait::finalize_inline_response;
-use crate::header_text::scan_for_canary;
+use crate::header_text::scan_request;
 use crate::http_guards::{
     bad_request_close_response, drop_close_response, has_malicious_hop_by_hop_connection,
     refuse, sanitize_bodyless_content_length, strip_hop_by_hop_headers, validate_upstream_base_path,
 };
+use crate::invented::Site;
 use crate::note::note_banned_request;
 use crate::persist::{evaluate_and_apply, now_unix_ms};
 use crate::proxy_headers::{ReceivedOverTls, VisitedSite, prepare_upstream_headers, visited_host};
@@ -45,8 +47,9 @@ enum InlineDecision {
 /// Builds the fail-open streaming inline reverse-proxy router with bulkhead isolation.
 pub(crate) fn build_inline_router(state: HttpState) -> Router {
     // The answers of the visual check do not come from the app either, and need its headers as well.
-    let check = check_route().layer(axum::middleware::map_response_with_state(state.clone(), |State(state): State<HttpState>, answer: Response| async move {
-        state.stage.site.pass(answer, now_unix_ms())
+    let check = check_route().layer(axum::middleware::from_fn_with_state(state.clone(), |State(state): State<HttpState>, req: Request<Body>, next: Next| async move {
+        let site = Site::of(&state, &req);
+        state.stage.sites.pass(site, next.run(req).await, now_unix_ms())
     }));
     Router::new()
         .route(&state.stage.check_path, check)
@@ -59,8 +62,8 @@ async fn handle_inline_proxy(
     peer_ext: Option<Extension<PeerInfo>>,
     req: Request<Body>,
 ) -> Response {
-    let answer = answer_inline(&state, peer_ext, req).await;
-    state.stage.site.pass(answer, now_unix_ms())
+    let site = Site::of(&state, &req);
+    state.stage.sites.pass(site, answer_inline(&state, peer_ext, req).await, now_unix_ms())
 }
 
 async fn answer_inline(state: &HttpState, peer_ext: Option<Extension<PeerInfo>>, req: Request<Body>) -> Response {
@@ -140,10 +143,10 @@ fn decide_inline(
         Err(CanonicalError::NullByte) => return Ok(InlineDecision::BadRequest("invalid path")),
         Err(_) => (Cow::Borrowed("/"), true),
     };
-    let engine = state.canary_engine();
-    let canary_match = scan_for_canary(&engine, &canonical, uri.query(), headers).or_else(|| {
+    let snap = state.snapshot();
+    let canary_match = scan_request(state, &snap, &canonical, uri.query(), headers).or_else(|| {
         path_invalid
-            .then(|| engine.scan_raw_uri_segments(uri.path(), uri.query()))
+            .then(|| snap.canary_engine.scan_raw_uri_segments(uri.path(), uri.query()))
             .flatten()
     });
     let Some(canary_match) = canary_match else {

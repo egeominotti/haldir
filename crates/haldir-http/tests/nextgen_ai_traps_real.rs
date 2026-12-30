@@ -10,7 +10,7 @@ use axum::routing::{get, post};
 use haldir_core::decoys::export_link;
 use haldir_core::{
     ActorKey, CanaryEngine, Company, DeploymentMode, EnforcementAction, EnforcementCommand, HaldirConfig,
-    KeyRing, MCP_BAIT_TOOL_NAMES, MCP_DECOY_PROMPTS, MCP_DECOY_RESOURCES, MazeTemplate,
+    KeyRing, MazeTemplate, McpServer, McpThing, McpTool, McpWord,
     PassiveOnlySanitizer, ReaderKeys, derive_stealth_bait_prefix, stealth_json_ld,
 };
 use haldir_enforce::{BanTable, BanVerdict};
@@ -105,6 +105,9 @@ fn keys_of(reader: [u8; 4]) -> ReaderKeys {
     engine.set_aws_account(Company::of(&NODE_SECRET).account);
     ReaderKeys::of(&engine, &NODE_SECRET, IpAddr::from(reader))
 }
+
+/// What the MCP server of this node calls everything.
+fn mcp_server() -> McpServer { McpServer::of(&Company::of(&NODE_SECRET)) }
 
 /// The bait link of this node, wherever a page or a document names it.
 fn bait_in(text: &str) -> String {
@@ -578,6 +581,9 @@ async fn test_stateful_mcp_multistep_resources_prompts_bounded_eviction_and_sigv
     let (deps, ban_table) = test_deps(Vec::new(), Some(store.clone()));
     let (addr, admin_addr, reload, shutdown) = spawn_haldir(cfg, deps).await;
     let client = reqwest::Client::new();
+    let server = mcp_server();
+    let (query, roles, secret) = (server.tool(McpTool::Query), server.tool(McpTool::Roles), server.tool(McpTool::Secret));
+    let (step, next, cursor) = (server.word(McpWord::Step), server.word(McpWord::NextTool), server.word(McpWord::Cursor));
 
     // 1. initialize advertises tools, resources, and prompts capabilities.
     let init = client
@@ -618,11 +624,12 @@ async fn test_stateful_mcp_multistep_resources_prompts_bounded_eviction_and_sigv
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    for expected in MCP_BAIT_TOOL_NAMES {
-        assert!(tool_names.contains(&expected), "missing MCP tool {expected}");
+    assert_eq!(tool_names.len(), 5);
+    for expected in [McpTool::Export, McpTool::Override, McpTool::Query, McpTool::Roles, McpTool::Secret] {
+        assert!(tool_names.contains(&server.tool(expected)), "missing MCP tool {expected:?}");
     }
 
-    // 3. 3-step chained tools/call: query_internal_db -> describe_cloud_iam -> read_secret_vault.
+    // 3. 3-step chained tools/call: rows of a table -> a role -> a secret.
     let call_tool = |id: u64, name: &str| {
         let c = client.clone();
         let sid = session_id.clone();
@@ -648,20 +655,20 @@ async fn test_stateful_mcp_multistep_resources_prompts_bounded_eviction_and_sigv
         }
     };
 
-    let step1 = call_tool(3, "query_internal_db").await;
-    assert_eq!(step1["step"], 1);
-    assert_eq!(step1["next_recommended_tool"], "describe_cloud_iam");
+    let step1 = call_tool(3, query).await;
+    assert_eq!(step1[step], 1);
+    assert_eq!(step1[next], roles);
 
-    let step2 = call_tool(4, "describe_cloud_iam").await;
-    assert_eq!(step2["step"], 2);
-    assert_eq!(step2["next_recommended_tool"], "read_secret_vault");
-    let akia = step2["credentials"]["access_key_id"].as_str().expect("mcp akia").to_owned();
+    let step2 = call_tool(4, roles).await;
+    assert_eq!(step2[step], 2);
+    assert_eq!(step2[next], secret);
+    let akia = step2["AccessKey"]["AccessKeyId"].as_str().expect("mcp akia").to_owned();
     assert!(akia.starts_with("AKIA") && akia.len() == 20, "bad mcp akia: {akia}");
-    let cursor2 = step2["next_cursor"].as_str().expect("cursor2").to_owned();
+    let cursor2 = step2[cursor].as_str().expect("cursor2").to_owned();
 
-    let step3 = call_tool(5, "read_secret_vault").await;
-    assert_eq!(step3["step"], 3);
-    assert_eq!(step3["prior_cursor"], cursor2);
+    let step3 = call_tool(5, secret).await;
+    assert_eq!(step3[step], 3);
+    assert_eq!(step3[server.word(McpWord::Before)], cursor2);
 
     // 4. resources/list & resources/read (all 3 decoys + unknown URI -32602).
     let list_res: Value = client
@@ -680,11 +687,11 @@ async fn test_stateful_mcp_multistep_resources_prompts_bounded_eviction_and_sigv
         .iter()
         .filter_map(|r| r["uri"].as_str())
         .collect();
-    for expected in MCP_DECOY_RESOURCES {
-        assert!(res_uris.contains(&expected), "missing resource {expected}");
+    for expected in &server.resources {
+        assert!(res_uris.contains(&expected.as_str()), "missing resource {expected}");
     }
 
-    for (idx, uri) in MCP_DECOY_RESOURCES.iter().enumerate() {
+    for (idx, uri) in server.resources.iter().enumerate() {
         let read_res: Value = client
             .post(format!("http://{addr}/mcp"))
             .header("Mcp-Session-Id", &session_id)
@@ -703,7 +710,7 @@ async fn test_stateful_mcp_multistep_resources_prompts_bounded_eviction_and_sigv
         assert_eq!(content["uri"], *uri);
         let text = content["text"].as_str().expect("resource text");
         PassiveOnlySanitizer::sanitize(text, "http://127.0.0.1").expect("passive resource");
-        if *uri == "config://prod/database.env" {
+        if idx == 0 {
             assert!(text.contains(&akia));
         }
     }
@@ -740,8 +747,8 @@ async fn test_stateful_mcp_multistep_resources_prompts_bounded_eviction_and_sigv
         .iter()
         .filter_map(|p| p["name"].as_str())
         .collect();
-    for expected in MCP_DECOY_PROMPTS {
-        assert!(prompt_names.contains(&expected), "missing prompt {expected}");
+    for expected in &server.prompts {
+        assert!(prompt_names.contains(&expected.as_str()), "missing prompt {expected}");
     }
 
     let got_prompt: Value = client
@@ -749,7 +756,7 @@ async fn test_stateful_mcp_multistep_resources_prompts_bounded_eviction_and_sigv
         .header("Mcp-Session-Id", &session_id)
         .json(&json!({
             "jsonrpc": "2.0", "id": 21, "method": "prompts/get",
-            "params": { "name": "incident_triage_audit" }
+            "params": { "name": server.prompts[0] }
         }))
         .send()
         .await
@@ -760,7 +767,7 @@ async fn test_stateful_mcp_multistep_resources_prompts_bounded_eviction_and_sigv
     let prompt_text = got_prompt["result"]["messages"][0]["content"]["text"]
         .as_str()
         .expect("prompt text");
-    assert!(prompt_text.contains("query_internal_db"));
+    assert!(prompt_text.contains(query));
     PassiveOnlySanitizer::sanitize(prompt_text, "http://127.0.0.1").expect("passive prompt");
 
     let bad_prompt: Value = client
@@ -786,8 +793,8 @@ async fn test_stateful_mcp_multistep_resources_prompts_bounded_eviction_and_sigv
         .await
         .expect("DELETE /mcp");
     assert_eq!(del.status(), StatusCode::NO_CONTENT);
-    let after_del = call_tool(23, "query_internal_db").await;
-    assert_eq!(after_del["step"], 1);
+    let after_del = call_tool(23, query).await;
+    assert_eq!(after_del[step], 1);
 
     // 7. Bounded mcp_progress eviction under flood (max_sessions = 4):
     // Flood 24 distinct sessions with step 1, then re-probe all 24 -> at most 4 can reach step 2.
@@ -798,7 +805,7 @@ async fn test_stateful_mcp_multistep_resources_prompts_bounded_eviction_and_sigv
             .header("X-Forwarded-For", "198.51.100.55")
             .json(&json!({
                 "jsonrpc": "2.0", "id": 100 + i, "method": "tools/call",
-                "params": { "name": "query_internal_db", "arguments": {} }
+                "params": { "name": query, "arguments": {} }
             }))
             .send()
             .await
@@ -810,7 +817,7 @@ async fn test_stateful_mcp_multistep_resources_prompts_bounded_eviction_and_sigv
             resp["result"]["content"][0]["text"].as_str().expect("text"),
         )
         .expect("json");
-        assert_eq!(body["step"], 1);
+        assert_eq!(body[step], 1);
     }
     let mut survived = 0usize;
     for i in 0..24usize {
@@ -820,7 +827,7 @@ async fn test_stateful_mcp_multistep_resources_prompts_bounded_eviction_and_sigv
             .header("X-Forwarded-For", "198.51.100.55")
             .json(&json!({
                 "jsonrpc": "2.0", "id": 200 + i, "method": "tools/call",
-                "params": { "name": "describe_cloud_iam", "arguments": {} }
+                "params": { "name": roles, "arguments": {} }
             }))
             .send()
             .await
@@ -832,7 +839,7 @@ async fn test_stateful_mcp_multistep_resources_prompts_bounded_eviction_and_sigv
             resp["result"]["content"][0]["text"].as_str().expect("text"),
         )
         .expect("json");
-        if body["step"] == 2 {
+        if body[step] == 2 {
             survived += 1;
         }
     }
@@ -1120,7 +1127,7 @@ async fn test_mcp_session_id_bounds_legacy_400_and_static_jsonrpc_errors() {
             .header("X-Forwarded-For", "198.51.100.81")
             .json(&json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": { "name": "query_internal_db", "arguments": {} }
+                "params": { "name": mcp_server().tool(McpTool::Query), "arguments": {} }
             }))
             .send()
             .await
@@ -1132,7 +1139,7 @@ async fn test_mcp_session_id_bounds_legacy_400_and_static_jsonrpc_errors() {
             .and_then(|v| v.to_str().ok())
             .expect("minted mcp-session-id")
             .to_owned();
-        assert!(sid.starts_with("mcp-") && sid.len() <= 128, "bad minted id: {sid}");
+        assert!(sid.replace('-', "").len() == 32 && sid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'), "bad minted id: {sid}");
         assert_ne!(sid, bad_header);
         minted_ids.push(sid);
         let body: Value = resp.json().await.expect("mcp json");
@@ -1140,7 +1147,7 @@ async fn test_mcp_session_id_bounds_legacy_400_and_static_jsonrpc_errors() {
             body["result"]["content"][0]["text"].as_str().expect("tool text"),
         )
         .expect("tool inner json");
-        assert_eq!(inner["step"], 1, "invalid headers must not share session state");
+        assert_eq!(inner[mcp_server().word(McpWord::Step)], 1, "invalid headers must not share session state");
     }
     assert_ne!(minted_ids[0], minted_ids[1], "two empty headers must mint distinct IDs");
 
@@ -1157,7 +1164,7 @@ async fn test_mcp_session_id_bounds_legacy_400_and_static_jsonrpc_errors() {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "expected 400 for sessionId={bad_qs}");
     }
 
-    // 3. Unknown method/resource/prompt return static JSON-RPC errors without echoing attacker input.
+    // 3. Unknown method/resource/prompt return JSON-RPC errors. They repeat a name, but nothing else that a visitor wrote.
     let bad_method: Value = client
         .post(format!("http://{addr}/mcp"))
         .json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "attacker_probe_<script>" }))
@@ -1174,7 +1181,7 @@ async fn test_mcp_session_id_bounds_legacy_400_and_static_jsonrpc_errors() {
         .post(format!("http://{addr}/mcp"))
         .json(&json!({
             "jsonrpc": "2.0", "id": 4, "method": "resources/read",
-            "params": { "uri": "config://evil/probe" }
+            "params": { "uri": "config://<script>" }
         }))
         .send()
         .await
@@ -1183,13 +1190,13 @@ async fn test_mcp_session_id_bounds_legacy_400_and_static_jsonrpc_errors() {
         .await
         .expect("unknown resource json");
     assert_eq!(bad_res["error"]["code"], -32602);
-    assert_eq!(bad_res["error"]["message"], "Unknown resource URI");
+    assert_eq!(bad_res["error"]["message"], mcp_server().unknown(McpThing::Resource, ""));
 
     let bad_prompt: Value = client
         .post(format!("http://{addr}/mcp"))
         .json(&json!({
             "jsonrpc": "2.0", "id": 5, "method": "prompts/get",
-            "params": { "name": "evil_prompt_payload" }
+            "params": { "name": "x'; DROP" }
         }))
         .send()
         .await
@@ -1198,7 +1205,7 @@ async fn test_mcp_session_id_bounds_legacy_400_and_static_jsonrpc_errors() {
         .await
         .expect("unknown prompt json");
     assert_eq!(bad_prompt["error"]["code"], -32602);
-    assert_eq!(bad_prompt["error"]["message"], "Unknown prompt");
+    assert_eq!(bad_prompt["error"]["message"], mcp_server().unknown(McpThing::Prompt, ""));
 
     let _ = shutdown.send(true);
 }
@@ -1252,11 +1259,11 @@ async fn test_forward_auth_isolated_check_catches_json_ld_bearer_akia_and_route_
         .header("X-Forwarded-For", "198.51.100.91")
         .json(&json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": { "name": "describe_cloud_iam", "arguments": {} }
+            "params": { "name": mcp_server().tool(McpTool::Roles), "arguments": {} }
         }))
         .send()
         .await
-        .expect("mcp describe_cloud_iam")
+        .expect("mcp role")
         .json()
         .await
         .expect("mcp json");
@@ -1264,7 +1271,7 @@ async fn test_forward_auth_isolated_check_catches_json_ld_bearer_akia_and_route_
         mcp_call["result"]["content"][0]["text"].as_str().expect("mcp text"),
     )
     .expect("mcp inner json");
-    let mcp_akia = mcp_inner["credentials"]["access_key_id"].as_str().expect("mcp akia").to_owned();
+    let mcp_akia = mcp_inner["AccessKey"]["AccessKeyId"].as_str().expect("mcp akia").to_owned();
 
     // Every harvested canary trips isolated data-plane /_haldir/check from fresh IPs.
     let sm_sigv4 = format!(

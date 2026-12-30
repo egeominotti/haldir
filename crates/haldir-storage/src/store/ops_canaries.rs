@@ -146,7 +146,7 @@ pub(super) fn op_count_rows(conn: &Connection) -> Result<StoreCounts, StorageErr
              FROM canary_trips
              WHERE source IN ('path', 'query', 'cookie', 'x_api_key', 'x_auth_token', 'api_key',
                               'x_access_token', 'private_token', 'x_vault_token', 'authorization_bearer',
-                              'authorization_sigv4', 'ssh_command', 'ssh_pubkey')",
+                              'authorization_basic', 'authorization_sigv4', 'ssh_command', 'ssh_pubkey')",
         )?;
         stmt.query_row([canary_kind_str(CanaryKind::SemanticNonce)], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))

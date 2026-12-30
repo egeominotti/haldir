@@ -23,6 +23,7 @@ use crate::http_guards::{bad_request_close_response, drop_close_response, has_ma
 use crate::note::note_banned_request;
 use crate::persist::now_unix_ms;
 use crate::state::{HttpState, PeerInfo, RequestContext};
+use crate::story::Reader;
 use crate::stream_end::{StreamEnd, end_soon};
 use crate::tarpit_sink_parse::ParsedSubmission;
 use crate::tarpit_stream::{
@@ -166,10 +167,13 @@ fn serve_tarpit_sink_for_method(
     let Ok(canonical) = normalize_path(uri.path()).or_else(|_| normalize_path("/")) else {
         return drop_close_response();
     };
+    let snap = state.snapshot();
+    let reader = Reader::of(state, ctx, uri, headers);
+    let origin = reader.origin(&snap);
     if mode == TarpitSinkMode::Off {
-        if immediate { return serve_tarpit_immediate(state, &canonical, uri.query(), accept_json); }
+        if immediate { return serve_tarpit_immediate(state, &origin, &canonical, uri.query(), accept_json); }
         let sid = resolve_fingerprint_hex(ctx, method, headers);
-        return serve_tarpit_node(state, &sid, &canonical, uri.query(), accept_json);
+        return serve_tarpit_node(state, &origin, &sid, &canonical, uri.query(), accept_json);
     }
 
     let Ok(permit) = state.tarpit_permits.clone().try_acquire_owned() else {
@@ -194,12 +198,12 @@ fn serve_tarpit_sink_for_method(
     let camouflage = tarpit.camouflage();
     let server_header = camouflage.and_then(|c| c.server_header.as_deref());
     let Some(render) = evaluate_tarpit_sink(
-        mode, &state.node_secret, actor, &canonical, &policy.http.allowed_origin,
+        mode, &state.node_secret, actor, &canonical, &origin,
         policy.http.maze_template, camouflage, accept_json, &parsed.as_submission(),
     ) else {
         drop(permit);
         let sid = resolve_fingerprint_hex(ctx, method, headers);
-        return serve_tarpit_node(state, &sid, &canonical, uri.query(), accept_json);
+        return serve_tarpit_node(state, &origin, &sid, &canonical, uri.query(), accept_json);
     };
 
     metrics::counter!(

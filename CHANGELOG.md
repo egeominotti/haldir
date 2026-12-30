@@ -18,6 +18,11 @@ The decoys no longer say that they are Haldir's. Everything they make up follows
 - **Traefik:** take over the new lines in `haldir-strip-untrusted` (`customResponseHeaders`), or a refused visitor still sees two headers with Haldir's name. `sh install.sh --print-proxy traefik` prints them.
 - **Refusals of Haldir have no text any more.** The reason is in the log. A proxy that does not name its visitor gets an empty `400`, and Haldir says once a minute what is missing.
 - **SSH:** `ssh_host_ecdsa_key` and `ssh_host_rsa_key` appear beside `host_key_path`; the Ed25519 key stays. A configuration that names a banner keeps it: change `ssh.banner` to `SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.20` by hand. With a memory limit there are fewer SSH sessions at a time (48 instead of 70 with 512 MB), because clients may now ask for compression.
+- **The trap folder of each node has moved** (now for example `/static/3f9ac1/`). If you put bait into your pages by hand, with `haldir emit-bait` or the WordPress snippet, print it again. Trap links of older versions trap nobody any more, because `robots.txt` no longer tells crawlers to keep away from them. To keep the old folder, name it in `http.bait_path_prefix`; a crawler may use its copy of `robots.txt` for up to a day.
+- **Planted keys of older versions stay known**, and files of `haldir canary plant` stay valid. The other way round it is not so: after going back to 0.3.18, that version does not know the keys, trap links and snippets that this one gave out.
+- **The WordPress user list** (`http.wp_users_decoy`) is left to your site if a page of the site itself asks for it (`Sec-Fetch-Site: same-origin`), or if a nonce, an `Authorization` header or the login cookie of WordPress comes with the request. Until now any cookie was enough.
+- **New events.** Who reads a decoy with keys leaves a line in the history once an hour for each reader (reason `decoy_read:<what>`, decision `decoy_served`), without being banned for it. `haldir report` and your SIEM see it; `haldir top` lists the address only when it does something more, or when its key is used.
+- **Database decoys** (`[decoy_services]`): the MySQL one says it is MariaDB, and no longer lets everybody in at the first attempt. Elasticsearch keeps connections open. A session ends after 90 to 260 commands, depending on the node.
 
 ### Added
 
@@ -25,17 +30,23 @@ The decoys no longer say that they are Haldir's. Everything they make up follows
 - **Planted keys of one's own for each visitor** (for IPv6, each `/64`), in the HTTP and SSH decoys. Nothing is stored for them; the event says which ones were given out (`given_keys`). `haldir top` and `haldir report` join who took a key with who used it, and no longer those who only read the same page.
 - **A way deeper in.** The token in `/.env` opens an internal API, that one a list of database copies, the newest copy is a real `openssl` archive with a PIN of six digits, and in it are keys that say who opened it. Metric: `haldir_decoy_chain_total{step}`.
 - **A planted key used by a banned address is recorded**, once an hour for each address and key (`planted_key_used_while_banned`).
+- **Databases that answer like the version they name**: Redis 6.0 or 7.0, PostgreSQL 12 or 13, MariaDB 10.5 or 10.11 and Elasticsearch 7.17 or 8, with the tables and rows of the invented company, simple queries, the error texts of the real programs, and writes refused as on a read-only replica. The first common password that somebody tries opens the door, and from then on only that one.
+- **An MCP server for each node**, with names, tools and documents of its own, whose answers follow the arguments. The old tool names are still traps.
+- **`haldir canary plant` writes files of the invented company** of the node, with AWS keys of its account.
 - **SSH: a machine of its own for each node**, whose uptime, logins, processes, file dates and logs agree with the clock and with each other. `ps`, `systemctl status`, `w` and `last` are new.
 - **SSH: the server is the OpenSSH of its banner**: key exchange, ciphers, MACs and compression in the order of that version (9.6 to 10.x), with RSA, ECDSA and Ed25519 host keys. The tarpit sends random text without a counter.
 
 ### Changed
 
 - `haldir top` says "a program that reads the source of a page" where it said "an AI agent": whether a language model drives it cannot be told from one request.
+- A decoy has the headers of the site that was asked for, if several are behind one Haldir, and none of those that tell a cache or a web server what to do.
+- A planted key counts at the visual check and at the MCP server as well.
 - `X-Request-Id` is a new number for each request. It carried the same token as the trap link in `Link`, which gave both away.
 
 ### Known limits
 
 - The wordings are in the public source, so whoever takes the time can collect them all. The set of paths that suddenly have an answer, the Tetris game and `X-Robots-Tag: noindex, nofollow` in the maze are recognisable too. The documentation says what to turn off.
+- The databases answer a session with several `JOIN`s, `GROUP BY` or `pg_dump` with an error of a replica each time. Whoever tries long enough notices.
 - `russh` knows no UMAC, and the classic Diffie-Hellman groups are left out because they cost up to 0.3 s of processor time before a login. A scanner that compares the complete list of an OpenSSH 9.6 finds the difference.
 
 ## [0.3.18] - 2026-12-30

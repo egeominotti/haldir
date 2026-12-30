@@ -147,6 +147,51 @@ async fn nothing_of_a_standalone_decoy_is_kept() {
     is_not_kept("a full tarpit", 429, haldir.get(22, "/another/page")).await;
 }
 
+/// Networks that deliver files listen to these before `Cache-Control`, and web servers do what some others say. A decoy takes over
+/// the headers of the 404 in whose place it stands.
+#[tokio::test]
+async fn no_header_for_a_cache_or_a_web_server_gets_onto_a_decoy() {
+    const OF_THE_404: [(&str, &str); 12] = [
+        ("cdn-cache-control", "max-age=600"), ("cloudflare-cdn-cache-control", "max-age=600"), ("surrogate-control", "max-age=600"), ("surrogate-key", "missing"),
+        ("cache-tag", "missing"), ("x-accel-expires", "600"), ("x-accel-redirect", "/404.html"), ("x-sendfile", "/srv/404.html"),
+        ("digest", "sha-256=AAAA"), ("repr-digest", "sha-256=:AAAA:"), ("content-digest", "sha-256=:AAAA:"), ("content-md5", "AAAA"),
+    ];
+    let missing = Router::new().fallback(|| async {
+        let mut answer = axum::response::IntoResponse::into_response((StatusCode::NOT_FOUND, "missing"));
+        for (name, value) in OF_THE_404.into_iter().chain([("x-served-by", "web-3")]) { answer.headers_mut().insert(name, value.parse().expect("value")); }
+        answer
+    });
+    let haldir = haldir(DeploymentMode::Inline, Some(missing), |_| {}).await;
+    for (n, path) in ["/openapi.json", "/assets/app.js.map", "/llms.txt"].iter().enumerate() {
+        let answer = haldir.get(1 + n as u8, path).send().await.expect("decoy");
+        assert_eq!((answer.status(), &answer.headers()["x-served-by"]), (StatusCode::OK, &"web-3".parse().expect("value")), "{path}");
+        let taken: Vec<_> = OF_THE_404.iter().filter(|(name, _)| answer.headers().contains_key(*name)).collect();
+        assert!(taken.is_empty(), "{path}: {taken:?}");
+    }
+}
+
+/// Several sites may be behind one Haldir, and what one of them demands of browsers is not said in the name of another.
+#[tokio::test]
+async fn an_answer_of_haldir_has_the_headers_of_the_site_that_was_asked() {
+    let two = Router::new().fallback(|headers: axum::http::HeaderMap| async move {
+        let is_shop = headers.get("x-forwarded-host").or_else(|| headers.get("host")).is_some_and(|host| host.as_bytes().starts_with(b"shop."));
+        let own = if is_shop { [("server", "nginx"), ("strict-transport-security", "max-age=63072000; includeSubDomains")] } else { [("server", "Apache"), ("x-powered-by", "PHP/8.3")] };
+        (own, "a page")
+    });
+    // The name comes with the request, or from the proxy in front, which may ask for the app by a name of its own.
+    for (name, preserve) in [("Host", true), ("X-Forwarded-Host", false)] {
+        let haldir = haldir(DeploymentMode::Inline, Some(two.clone()), |cfg| cfg.http.preserve_host = preserve).await;
+        for host in ["shop.example", "blog.example"] { haldir.get(1, "/").header(name, host).send().await.expect("page"); }
+        haldir.drop(2);
+        for (host, server, hsts) in [("shop.example", Some("nginx"), true), ("blog.example", Some("Apache"), false), ("else.example", None, false)] {
+            let refused = haldir.get(2, "/").header(name, host).send().await.expect("refusal");
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+            let has = |name: &str| refused.headers().get(name).map(|value| value.to_str().expect("text").to_owned());
+            assert_eq!((has("server").as_deref(), has("strict-transport-security").is_some()), (server, hsts), "{name}: {host}");
+        }
+    }
+}
+
 /// Some proxies hand the refusal of `/_haldir/check` on to the visitor.
 #[tokio::test]
 async fn no_refusal_of_the_check_is_kept() {

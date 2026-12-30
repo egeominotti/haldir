@@ -43,6 +43,7 @@ pub mod peer_revoke;
 pub mod peer_status_cmd;
 mod peer_toml_patch;
 mod peer_unsaved;
+mod planted_files;
 pub mod planted_keys;
 pub mod profiles;
 mod rehydrate;

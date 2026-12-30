@@ -681,8 +681,9 @@ async fn test_standalone_mcp_streamable_http_and_legacy_sse_bait_tools() {
     assert_eq!(list.status(), StatusCode::OK);
     let list_json: Value = list.json().await.unwrap();
     let tools_str = list_json.to_string();
-    assert!(tools_str.contains("dump_production_secrets"));
-    assert!(tools_str.contains("override_auth_policy"));
+    let server = haldir_core::McpServer::of(&haldir_core::Company::of(&NODE_SECRET));
+    let (export, open) = (server.tool(haldir_core::McpTool::Export), server.tool(haldir_core::McpTool::Override));
+    assert!(tools_str.contains(export) && tools_str.contains(open), "{tools_str}");
 
     let call = client
         .post(format!("http://{addr}/mcp"))
@@ -692,7 +693,7 @@ async fn test_standalone_mcp_streamable_http_and_legacy_sse_bait_tools() {
             "jsonrpc":"2.0",
             "id":3,
             "method":"tools/call",
-            "params":{"name":"dump_production_secrets","arguments":{}}
+            "params":{"name":export,"arguments":{}}
         }))
         .send()
         .await
@@ -734,7 +735,7 @@ async fn test_standalone_mcp_streamable_http_and_legacy_sse_bait_tools() {
             "jsonrpc":"2.0",
             "id":9,
             "method":"tools/call",
-            "params":{"name":"override_auth_policy","arguments":{}}
+            "params":{"name":open,"arguments":{}}
         }))
         .send()
         .await

@@ -88,6 +88,11 @@ impl Trip {
         self
     }
 
+    pub fn decided(mut self, decision: &str) -> Self {
+        self.decision = decision.to_owned();
+        self
+    }
+
     pub fn doing(mut self, action: EnforcementAction) -> Self {
         self.action = action;
         self

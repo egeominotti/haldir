@@ -31,7 +31,7 @@ const VISITORS = [
     what: 'hidden link',
     why: 'opened a hidden link that no page shows to people',
     proof: 'strong: people do not see this trap',
-    request: 'GET /assets/v2/manifest/[redacted]',
+    request: 'GET /static/3f9ac1/[redacted]',
     rule: 'semantic_canary_tripped',
   },
   {

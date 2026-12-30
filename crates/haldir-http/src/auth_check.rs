@@ -17,7 +17,7 @@ use crate::context::{
     extract_all_credential_hashes, resolve_request_context, split_uri_path_query,
 };
 use crate::decisions::count_decision;
-use crate::header_text::scan_for_canary;
+use crate::header_text::scan_request;
 use crate::http_guards::{bad_request_close_response, has_dropped_segments, has_malicious_hop_by_hop_connection, is_uri_unread, refuse};
 use crate::note::note_banned_key;
 use crate::persist::{evaluate_and_apply, now_unix_ms};
@@ -165,7 +165,7 @@ fn evaluate_check(
 
     let snap = state.snapshot();
     let engine = &snap.canary_engine;
-    let canary_match = scan_for_canary(engine, &canonical, query, headers).or_else(|| {
+    let canary_match = scan_request(state, &snap, &canonical, query, headers).or_else(|| {
         path_invalid
             .then(|| engine.scan_raw_uri_segments(raw_path, query))
             .flatten()

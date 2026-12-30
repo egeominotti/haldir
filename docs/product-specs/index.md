@@ -8,7 +8,7 @@ Concise subsystem product specifications and acceptance criteria. Detailed secur
 - **Core Capabilities**:
   - Pure Sans-IO deterministic state machine (`haldir-core::classifier`) with strict allowlist precedence (`allowlist_cidrs`) and `shadow_mode` parity.
   - Zero-LLM deterministic graph (`blake3` + `ChaCha8Rng`) with 5 vertical maze templates (`enterprise`, `wordpress`, `openapi`, `graphql`, `admin`) plus opt-in `auto_camouflage` mirroring upstream branding without SSRF or redirect following.
-  - Multi-surface AI & API decoys: SourceMap v3 (`app.js.map`), non-URL JSON-LD `PropertyValue`, OpenAPI/Swagger/GraphQL introspection, stateful multi-step MCP honeypot (`/mcp`, `/sse`), and VLM SVG traps (a page at an address of its own on each node). All of them speak for one invented company per node (`haldir_core::Company`) and hold keys that only one visitor is given (`ReaderKeys`).
+  - Multi-surface AI & API decoys: SourceMap v3 (`app.js.map`), schema.org JSON-LD without links, OpenAPI/Swagger/GraphQL introspection, stateful multi-step MCP honeypot (`/mcp`, `/sse`), and VLM SVG traps (a page at an address of its own on each node). All of them speak for one invented company per node (`haldir_core::Company`) and hold keys that only one visitor is given (`ReaderKeys`).
   - Optional Tier-1/Tier-2 OpenAI-compatible LLM escalation (`haldir-llm`) behind strict concurrency/token bulkheads and `PassiveOnlySanitizer`.
 - **Acceptance Criteria**:
   - `SafeDeceptionPayload` constructed exclusively via `PassiveOnlySanitizer::sanitize`.
@@ -20,7 +20,7 @@ Concise subsystem product specifications and acceptance criteria. Detailed secur
 - **Goal**: Eliminate static deployment signatures that allow red teams or scanners to identify Haldir before interacting with traps.
 - **Core Capabilities**:
   - Standard RFC 8288 `Link: <<stealth_path>>; rel="…"` with one of four relations per node (appended without clobbering upstream `Link` headers) and `X-Request-Id` (a new number for each request, inserted only when absent); zero custom `X-Haldir-*` or `X-Api-Schema-Ref` tells on public responses.
-  - Per-node deterministic stealth path prefix selected from `STEALTH_BAIT_PREFIXES` (or explicit `http.bait_path_prefix`), combined with 60-second time-bucketed + path-scoped polymorphic BLAKE3 + stateless HMAC-SHA256 tokens (`crates/haldir-core/src/canary/stealth.rs`).
+  - Per-node deterministic stealth path prefix made of one of the `STEALTH_BAIT_FOLDERS` and a hash (or explicit `http.bait_path_prefix`), combined with 60-second time-bucketed + path-scoped polymorphic BLAKE3 + stateless HMAC-SHA256 tokens (`crates/haldir-core/src/canary/stealth.rs`).
   - Node-varied neutral HTML build comments, hidden `aria-hidden="true"` `rel="nofollow"` anchors, and neutral JSON-LD metadata; opt-in injection of a small object into JSON bodies, with names of its own on each node (`http.inject_json_canaries`, bounded 256 KiB / 5s fail-open buffer).
   - Strict 2-credential constant-time SSH authentication (`derive_ssh_default_credentials` or `ssh.accepted_credentials`) rejecting unknown public keys by default (`allow_any_publickey = false`) and emitting zero Haldir wire fingerprints.
 - **Acceptance Criteria**:

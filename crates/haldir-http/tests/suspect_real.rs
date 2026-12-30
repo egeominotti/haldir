@@ -35,7 +35,7 @@ fn is_real(surface: &str, phrase: &str) -> bool {
         (".map", &["sourceRoot", "sourcesContent", "static/js/main.chunk.js"]),
         ("raph", &["NON_NULL", "OBJECT", "SCALAR", "__schema", "deprecationReason", "enumValues", "inputFields", "isDeprecated", "mutationType", "ofType", "possibleTypes", "queryType", "subscriptionType"]),
         ("OpenApi", &["operationId"]),
-        ("ordpress", &["wp-", "WordPress", "home blog", "Next Page", "December ", "EditURI", "comment_status", "date_gmt", "featured_media", "modified_gmt", "ping_status"]),
+        ("ordpress", &["wp-", "https://api.w.org/", "WordPress", "home blog", "Next Page", "EditURI", "comment_status", "date_gmt", "featured_media", "modified_gmt", "ping_status"]),
         ("wp/v2/users", &["targetHints", "wp-json"]),
     ];
     /// The same for the files that a scanner asks for: what Spring, Rails, Kubernetes, Debian, .NET and WordPress write by themselves.
@@ -48,8 +48,9 @@ fn is_real(surface: &str, phrase: &str) -> bool {
         ("/etc/passwd", &[":/usr/sbin/nologin", "sync:x:0:0:sync:/bin:/bin/sync", "root:x:0:0:root:/root:/bin/bash", ":/home/*:/bin/bash"]),
         ("/web.config", &["onfiguration", "onnectionString", "system.web", "?xml version", "AWSAccessKey", "AWSRegion", "AWSSecretKey", "System.Data.SqlClient", "User Id", "add key", "add name", "compilation debug", "targetFramework", "providerName"]),
         ("/wp-config.php", &["$table_prefix", "define( '", "defined( 'ABSPATH' )", "require_once ABSPATH . 'wp-settings.php'"]),
-        ("/debug.log", &["-Dec-0 0:0:0 UTC", "PHP Warning: Undefined array key"]),
+        ("/debug.log", &["-0 0:0:0 UTC", "PHP Warning: Undefined array key"]),
     ];
+    const MONTHS: [&str; 12] = ["January ", "February ", "March ", "April ", "May ", "June ", "July ", "August ", "September ", "October ", "November ", "December "];
     const OPENAPI: [&str; 3] = ["operationId", "securitySchemes", "apiKey"];
     const FILES: [&str; 26] = [
         // Written by `git init` and `git clone`.
@@ -59,6 +60,7 @@ fn is_real(surface: &str, phrase: &str) -> bool {
         "AccessKeyId", "SecretAccessKey", "LastUpdated", "AWS-HMAC", "BEGIN", "END",
         "!DOCTYPE html", "doctype html", "Expiration", "Success", "Token", "Code",
     ];
+    if surface.contains("ordpress") && MONTHS.iter().any(|month| phrase.starts_with(month)) { return true; }
     if surface.starts_with("inline /") || surface.starts_with("standalone /") {
         return FILES.iter().any(|name| phrase.contains(name)) || is_markup(phrase) || PROGRAMS.iter().any(|(on, names)| surface.contains(on) && names.iter().any(|name| phrase.contains(name)));
     }

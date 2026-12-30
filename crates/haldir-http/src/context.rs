@@ -35,6 +35,11 @@ pub(crate) fn is_trusted_peer(peer_ip: IpAddr, state: &HttpState) -> bool {
         .any(|net| net.contains(&canon))
 }
 
+/// Whether what the sender of a request says in its headers about the visitor is believed.
+pub(crate) fn is_told_by_proxy(peer: PeerInfo, state: &HttpState) -> bool {
+    is_trusted_peer(peer.tcp_peer, state) && peer.proxy_v2_ip.is_none_or(|ip| is_trusted_peer(ip, state))
+}
+
 pub(crate) fn resolve_request_context(
     peer: PeerInfo,
     method: &str,

@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use haldir_core::decoys::{Links, Page, api_root, check_path, export_link, render_page};
 use haldir_core::{CanaryKind, Company, DEFAULT_HTTP_SEMANTIC_SCOPE, ExploitDecoyResponse, ReaderKeys, Story};
 
-use crate::invented::SiteHeaders;
+use crate::invented::Sites;
 use crate::persist::{deterministic_canary_id, now_unix_ms};
 use crate::proxy_headers::visited_host;
 use crate::sealed_archive::SealedArchive;
@@ -25,14 +25,14 @@ pub(crate) struct Stage {
     /// Where the internal API begins that the decoys name.
     pub(crate) api_root: String,
     pub(crate) seldom: Seldom,
-    pub(crate) site: SiteHeaders,
+    pub(crate) sites: Sites,
     archive: Mutex<Option<Arc<SealedArchive>>>,
 }
 
 impl Stage {
     pub(crate) fn of(node_secret: &[u8; 32]) -> Self {
         let company = Company::of(node_secret);
-        Self { check_path: check_path(&company), api_root: api_root(&company), company, seldom: Seldom::default(), site: SiteHeaders::default(), archive: Mutex::new(None) }
+        Self { check_path: check_path(&company), api_root: api_root(&company), company, seldom: Seldom::default(), sites: Sites::default(), archive: Mutex::new(None) }
     }
 
     /// The newest copy of the invented database. It is encrypted when the first visitor gets that far and when a newer one is

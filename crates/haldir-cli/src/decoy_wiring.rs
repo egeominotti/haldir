@@ -170,11 +170,12 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&reply), "+PONG\r\n+OK\r\n");
 
         let mut es = TcpStream::connect(elastic_addr).await.expect("connect elastic");
-        es.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.expect("write es");
+        es.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.expect("write es");
         let mut es_reply = Vec::new();
         es.read_to_end(&mut es_reply).await.expect("read es");
         let es_text = String::from_utf8_lossy(&es_reply);
-        assert!(es_text.contains("8.13.2"));
+        // Which version it plays follows from the node secret.
+        assert!(es_text.contains("\"lucene_version\"") && es_text.contains("You Know, for Search"), "{es_text}");
         assert!(!es_text.to_ascii_lowercase().contains("haldir"));
 
         rt.shutdown().await.expect("shutdown runtime");

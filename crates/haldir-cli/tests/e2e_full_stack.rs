@@ -954,7 +954,7 @@ async fn test_revoked_env_canaries_stay_revoked_across_restart() {
     .expect("start rt1");
 
     let active = rt1.store().load_active_canaries_async().await.expect("load active");
-    assert_eq!(active.len(), 2, "expected standalone + SSH .env canaries persisted");
+    assert_eq!(active.len(), 1, "expected the SSH .env canary persisted");
     for canary in &active {
         assert!(rt1.store().revoke_canary_async(canary.id).await.expect("revoke"));
     }
@@ -973,7 +973,7 @@ async fn test_revoked_env_canaries_stay_revoked_across_restart() {
     let active_after = rt2.store().load_active_canaries_async().await.expect("load active 2");
     assert!(
         active_after.is_empty(),
-        "revoked standalone/SSH .env canaries must stay revoked across restart"
+        "a revoked SSH .env canary must stay revoked across restart"
     );
     rt2.shutdown().await.expect("shutdown rt2");
 }
@@ -1563,4 +1563,29 @@ metrics_enabled = true
         .expect("join wait")
         .expect("wait child");
     assert!(status.success(), "expected clean SIGTERM exit, got {status:?}");
+}
+
+/// Every renewal of a certificate reloads the configuration.
+#[tokio::test]
+async fn after_a_reload_the_shell_shows_the_same_keys_and_they_are_known() {
+    let dir = TempDir::new().expect("tempdir");
+    let nowhere: SocketAddr = "127.0.0.1:9".parse().expect("addr");
+    let mut cfg = build_inline_config(&dir, nowhere, nowhere, nowhere, &dir.path().join("none.log"));
+    (cfg.llm.enabled, cfg.tetragon.enabled, cfg.enforce.webhook_url) = (false, false, None);
+    let secrets = || LoadedSecrets::from_parts(KeyRing::new(1, CANARY_SECRET, Vec::new()), NODE_SECRET, None, None, None);
+    let runtime = HaldirRuntime::start(cfg.clone(), secrets(), RuntimeOptions { quiet: true, install_metrics: false }).await.expect("start");
+    let (ssh, site) = (runtime.ssh_addr().expect("ssh"), runtime.http_addr().expect("http"));
+    let key = async || {
+        let mut session = connect_ssh_with_proxy_v2(ssh, Ipv4Addr::new(203, 0, 113, 40)).await;
+        ssh_login(&mut session).await;
+        let all = ssh_exec(&mut session, "find / -name .env -type f -exec cat {} +").await;
+        all.lines().find_map(|line| line.strip_prefix("AWS_ACCESS_KEY_ID=")).unwrap_or_else(|| panic!("no key in {all}")).trim().to_owned()
+    };
+    let before = key().await;
+    runtime.reload_config(cfg, secrets()).await.expect("reload");
+    assert_eq!(key().await, before);
+    let signed = format!("AWS4-HMAC-SHA256 Credential={before}/20261230/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00");
+    let used = reqwest::Client::new().get(format!("http://{site}/")).header("X-Forwarded-For", "203.0.113.41").header("Authorization", signed);
+    assert_eq!(used.send().await.expect("answer").status(), 403);
+    runtime.shutdown().await.expect("stop");
 }

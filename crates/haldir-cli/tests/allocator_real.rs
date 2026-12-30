@@ -67,6 +67,6 @@ fn the_memory_of_the_daemon_is_not_in_huge_pages() {
     let memory = (0..5).find_map(|_| memory_of_a_daemon()).expect("haldir ended five times");
     if let Some(enabled) = memory.lines().find_map(|line| line.strip_prefix("THP_enabled:")) { assert_eq!(enabled.trim(), "0"); }
     let huge = memory.lines().filter_map(|line| line.strip_prefix("AnonHugePages:")?.trim().strip_suffix(" kB")?.parse::<u64>().ok());
-    // The tables of the allocator, which it takes before `main`, may be in two.
-    assert!(huge.sum::<u64>() <= 4096, "{memory}");
+    // The tables of the allocator, which it takes before `main`, are in two, and in three if the kernel happens to put them so.
+    assert!(huge.sum::<u64>() <= 3 * 2048, "{memory}");
 }

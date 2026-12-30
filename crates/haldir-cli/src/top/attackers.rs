@@ -91,8 +91,16 @@ pub(crate) fn is_contact(event: &AuditRecord) -> bool {
         && !bare_code(&event.reason).starts_with("operator_ban_cidr")
 }
 
+/// A clean visitor read a decoy at an address that programs ask for on any site, like `/openapi.json`. Only what becomes of the
+/// keys in it says something about them.
+fn is_mere_reading(event: &AuditRecord) -> bool {
+    event.decision == "decoy_served" && bare_code(&event.reason).starts_with("decoy_read:")
+}
+
 struct Row {
     contacts: usize,
+    /// Whether they did more than read a decoy that is no secret.
+    is_attack: bool,
     first_ms: u64,
     last_ms: u64,
     last: usize,
@@ -113,6 +121,7 @@ pub fn group(events: &[SavedEvent], passed: &[HandOver]) -> Vec<Attacker> {
         let at = *of_who.entry(head.clone()).or_insert_with(|| {
             rows.push(Row {
                 contacts: 0,
+                is_attack: false,
                 first_ms: u64::MAX,
                 last_ms: 0,
                 last: index,
@@ -123,6 +132,7 @@ pub fn group(events: &[SavedEvent], passed: &[HandOver]) -> Vec<Attacker> {
         });
         let Some(row) = rows.get_mut(at) else { continue };
         row.contacts += 1;
+        row.is_attack |= !is_mere_reading(&event.record);
         row.first_ms = row.first_ms.min(event.record.timestamp_ms);
         if event.record.timestamp_ms >= row.last_ms {
             (row.last_ms, row.last) = (event.record.timestamp_ms, index);
@@ -144,7 +154,7 @@ pub fn group(events: &[SavedEvent], passed: &[HandOver]) -> Vec<Attacker> {
             row.addresses.insert(0, taker);
         }
     }
-    let mut attackers: Vec<Attacker> = rows.into_iter().filter_map(|row| attacker(row, events)).collect();
+    let mut attackers: Vec<Attacker> = rows.into_iter().filter(|row| row.is_attack).filter_map(|row| attacker(row, events)).collect();
     attackers.sort_by(|a, b| b.last_ms.cmp(&a.last_ms).then_with(|| a.who.cmp(&b.who)));
     attackers
 }

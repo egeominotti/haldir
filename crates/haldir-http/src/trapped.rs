@@ -4,13 +4,13 @@ use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use haldir_core::decoys::{ApiAnswer, Step, Token, internal_api as api_answer};
-use haldir_core::{CanaryKind, CanaryMatch, ExploitTrapKind, TarpitSinkMode, archive_key_ids, normalize_path_cow};
+use haldir_core::{CanaryId, CanaryKind, CanaryMatch, ExploitTrapKind, TarpitSinkMode, normalize_path_cow, reader_bytes};
 
 use crate::audit_log::AuditRequest;
 use crate::header_text::scan_for_canary;
 use crate::internal_api_bait::maybe_handle_wp_users_decoy;
-use crate::note::{ARCHIVE_TAKEN, is_key, note};
-use crate::persist::{now_unix_ms, sha256_bytes};
+use crate::note::{ARCHIVE_TAKEN, is_key, note, note_trapped_read};
+use crate::persist::{deterministic_canary_id, now_unix_ms, sha256_bytes};
 use crate::state::{HttpConfigSnapshot, HttpState, RequestContext};
 use crate::story::{Reader, tell};
 use crate::waf_bridge::{detect_exploit_in_headers, render_exploit_decoy_response};
@@ -40,6 +40,7 @@ fn exploit_decoy(state: &HttpState, ctx: &RequestContext, method: &str, uri: &Ur
     let kind = detect_exploit_in_headers(raw_uri, headers).map(|(kind, _)| kind).or_else(|| of_a_plugin.then_some(ExploitTrapKind::SecretFileProbe))?;
     // The sink has pages of its own for these, and forms that are sent with POST.
     if policy.http.tarpit_sink != TarpitSinkMode::Off && (is_text || !matches!(method, "GET" | "HEAD")) { return None; }
+    note_trapped_read(state, ctx, uri.path());
     Some(render_exploit_decoy_response(state, &snap, kind, &Reader::of(state, ctx, uri, headers), raw_uri))
 }
 
@@ -73,10 +74,14 @@ fn token_of(snap: &HttpConfigSnapshot, headers: &HeaderMap) -> Token {
 }
 
 fn note_archive_taken(state: &HttpState, ctx: &RequestContext, path: &str) {
-    let ip = ctx.client_ip.to_string();
-    if !state.stage.seldom.is_due(&[b"archive", ip.as_bytes()], now_unix_ms()) { return; }
-    let [_, bearer, _] = archive_key_ids(&state.node_secret);
-    let token_hash = sha256_bytes(format!("{ARCHIVE_TAKEN}:{ip}").as_bytes());
-    let canary = CanaryMatch { canary_id: bearer, kind: CanaryKind::BearerToken, token_hash, source: ARCHIVE_TAKEN.to_owned() };
+    if !state.stage.seldom.is_due(&[b"archive", &reader_bytes(ctx.client_ip)], now_unix_ms()) { return; }
+    let token_hash = sha256_bytes(format!("{ARCHIVE_TAKEN}:{}", ctx.client_ip).as_bytes());
+    let canary = CanaryMatch { canary_id: taking_id(state, ctx, ARCHIVE_TAKEN), kind: CanaryKind::BearerToken, token_hash, source: ARCHIVE_TAKEN.to_owned() };
     note(state, ctx.actor_key.clone(), canary, ARCHIVE_TAKEN, "audit_only", AuditRequest::new(ctx, path), Vec::new());
+}
+
+/// Id for somebody who took something that is the same for everybody. With the id of the thing itself, all who took it and all who
+/// use what is in it would be one attacker.
+pub(crate) fn taking_id(state: &HttpState, ctx: &RequestContext, what: &str) -> CanaryId {
+    deterministic_canary_id(&state.node_secret, what, &format!("{:x}", u128::from_be_bytes(reader_bytes(ctx.client_ip))))
 }

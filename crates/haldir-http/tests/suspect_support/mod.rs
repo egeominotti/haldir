@@ -68,6 +68,11 @@ pub async fn node(n: usize, mode: DeploymentMode, app: SocketAddr, adjust: impl 
 }
 
 pub async fn node_with(n: usize, mode: DeploymentMode, app: SocketAddr, store: Option<haldir_storage::SqliteStore>, adjust: impl FnOnce(&mut HaldirConfig)) -> Node {
+    node_of([secret(n), secret(n + 100)], mode, app, store, adjust).await
+}
+
+/// `secrets` are the one of the node and the one of its keys. In production they are the same.
+pub async fn node_of([node_secret, keys]: [[u8; 32]; 2], mode: DeploymentMode, app: SocketAddr, store: Option<haldir_storage::SqliteStore>, adjust: impl FnOnce(&mut HaldirConfig)) -> Node {
     let mut policy = HaldirConfig { mode, shadow_mode: false, trusted_proxies: vec!["127.0.0.0/8".parse().expect("cidr")], ..HaldirConfig::default() };
     policy.http.listen_addr = "127.0.0.1:0".to_owned();
     policy.http.admin_listen_addr = "127.0.0.1:0".to_owned();
@@ -78,9 +83,9 @@ pub async fn node_with(n: usize, mode: DeploymentMode, app: SocketAddr, store: O
     (policy.http.inject_web_canaries, policy.http.inject_json_canaries) = (true, true);
     adjust(&mut policy);
     let bans = Arc::new(BanTable::new(Vec::new()));
-    let engine = Arc::new(CanaryEngine::new(KeyRing::new(1, secret(n + 100), Vec::new()), Vec::new()));
+    let engine = Arc::new(CanaryEngine::new(KeyRing::new(1, keys, Vec::new()), Vec::new()));
     let deps = HttpDeps {
-        ban_table: Arc::clone(&bans), canary_engine: Arc::clone(&engine), store, llm: None, ingest_secret: None, node_secret: secret(n), metrics_renderer: None,
+        ban_table: Arc::clone(&bans), canary_engine: Arc::clone(&engine), store, llm: None, ingest_secret: None, node_secret, metrics_renderer: None,
     };
     let mut cfg = HttpServerConfig::new(policy);
     cfg.tarpit_chunk_delay = Duration::ZERO;
@@ -88,7 +93,7 @@ pub async fn node_with(n: usize, mode: DeploymentMode, app: SocketAddr, store: O
     let (site, check) = (server.local_addr(), server.check_addr());
     let (stop, stopped) = watch::channel(false);
     tokio::spawn(async move { let _ = server.serve(stopped).await; });
-    Node { secret: secret(n), site, check, bans, company: Company::of(&secret(n)), engine, _stop: stop }
+    Node { secret: node_secret, site, check, bans, company: Company::of(&node_secret), engine, _stop: stop }
 }
 
 pub async fn nodes(mode: DeploymentMode, app: SocketAddr, adjust: impl Fn(&mut HaldirConfig)) -> Vec<Node> {

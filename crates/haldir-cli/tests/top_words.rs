@@ -54,10 +54,15 @@ fn every_other_reason_has_words() {
         "edge_sentinel:stealth_ai_agent:conf=0.91", "lateral_movement:ssh_pivot", "kernel_canary_tripped",
         "scanner_heuristic_drop", "decoy_probe", "honeypot_check_probe", "decoy_probe_active_containment",
         "honeypot_check_probe_active_containment", "peer_sync:node-b", "peer_anti_entropy:node-b",
+        "planted_key_used_while_banned", "sealed_archive_taken", "sealed_archive_opened", "decoy_read:openapi", "decoy_read:in_tarpit",
     ] {
         assert!(is_words(&say(reason, None)), "{reason}: {:?}", say(reason, None));
     }
     assert!(!say("operator_ban_cidr:api", None).sentence.contains('_'));
+    // Who reads a decoy in the tarpit was stopped before.
+    let read = |what: &str| say(&format!("decoy_read:{what}"), Some("/.env")).sentence;
+    assert!(read("openapi").contains("Nothing was blocked for that") && read("in_tarpit").contains("tarpit"));
+    assert!(!read("in_tarpit").contains("Nothing was blocked"), "{}", read("in_tarpit"));
     // A page of another site sent the visitor, who did nothing.
     assert_eq!(say("semantic_canary_from_another_site", None).proof, Proof::Unknown);
 }

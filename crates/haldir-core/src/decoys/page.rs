@@ -17,7 +17,7 @@ pub(super) fn webshell(story: &Story<'_>) -> String {
 pub(super) fn rails(story: &Story<'_>) -> String {
     let company = story.company;
     let (rails, ruby) = company.choose("rails version", [("7.1.5", "3.2.6"), ("7.2.2", "3.3.6"), ("8.0.1", "3.3.6"), ("7.0.8", "3.1.6")]);
-    let schema = story.earlier("schema", 9_000_000);
+    let schema = story.since("schema");
     let schema = format!("{}{}", schema.day().replace('-', ""), schema.time().replace(':', ""));
     let root = company.choose("rails root", ["/srv/{}/current", "/var/www/{}/current", "/home/deploy/{}/current", "/app", "/opt/{}"]).replace("{}", company.service);
     let adapter = if story.uses_mysql() { "mysql2" } else { "postgresql" };

@@ -5,9 +5,9 @@ use std::path::Path;
 use haldir_core::{
     ActorKey, ActorState, CanaryEngine, CanaryId, CanaryKind, CanaryMatch, CoreEffect,
     HaldirConfig, KeyRing, Observation, VirtualTimestamp, WafMode, WafRequestView, canonical_ip,
-    detect_exploit_with_source, evaluate, inspect_request, inspect_response_leak, normalize_path,
+    derive_stealth_bait_prefix, detect_exploit_with_source, evaluate, inspect_request, inspect_response_leak, is_outdated_bait, normalize_path,
 };
-use haldir_http::is_wp_users_enum_request;
+use haldir_http::{is_wp_users_enum_request, know_given_aws_keys};
 use haldir_storage::SqliteStore;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Serialize;
@@ -97,11 +97,9 @@ pub fn run_check_dry_run_full(
     let db_path = resolve_sqlite_path_for_config(config_path, cfg);
     let mut resolved_cfg = cfg.clone();
     resolved_cfg.storage.sqlite_path = db_path.to_string_lossy().into_owned();
-    let keyring = match load_keyring_for_config(&resolved_cfg) {
-        Ok((kr, _)) => kr,
-        Err(CliError::Secret(_)) => {
-            KeyRing::new(cfg.canary.active_key_version, [0u8; 32], Vec::new())
-        }
+    let (keyring, node_secret) = match load_keyring_for_config(&resolved_cfg) {
+        Ok(found) => found,
+        Err(CliError::Secret(_)) => (KeyRing::new(cfg.canary.active_key_version, [0u8; 32], Vec::new()), [0u8; 32]),
         Err(err) => return Err(err),
     };
     let canaries = if db_path.is_file() {
@@ -113,10 +111,13 @@ pub fn run_check_dry_run_full(
     } else {
         Vec::new()
     };
-    let engine = CanaryEngine::new(keyring, canaries);
+    let mut engine = CanaryEngine::new(keyring, canaries);
+    know_given_aws_keys(&mut engine, &node_secret);
     let now_ms = now_unix_ms();
+    let bait_prefix = derive_stealth_bait_prefix(&node_secret, cfg.http.bait_path_prefix.as_deref());
+    let is_gone = |found: &CanaryMatch| found.kind == CanaryKind::SemanticNonce && is_outdated_bait(&node_secret, &bait_prefix, canonical.as_str());
 
-    if let Some(m) = engine.scan_http_headers_and_uri(&canonical, query, &parsed_headers) {
+    if let Some(m) = engine.scan_http_headers_and_uri(&canonical, query, &parsed_headers).filter(|found| !is_gone(found)) {
         let (_, effects) = evaluate(
             ActorState::new(ActorKey::Ip(client_ip)), Observation::CanaryTripped(m.clone()),
             VirtualTimestamp(now_ms), cfg,

@@ -105,7 +105,12 @@ impl CognitiveTarpit {
 
     /// The page at `path?query`, as it is at `now_ms`.
     pub fn page(&self, path: &CanonicalPath, query: &str, accept_json: bool, now_ms: u64) -> TarpitResponse {
-        let asked = Asked { path: path.as_str(), query, json: accept_json, now_ms, origin: self.allowed_origin.trim_end_matches('/') };
+        self.page_on(&self.allowed_origin, path, query, accept_json, now_ms)
+    }
+
+    /// The same on the site `origin`, for a node that does not know its site before somebody asks for it.
+    pub fn page_on(&self, origin: &str, path: &CanonicalPath, query: &str, accept_json: bool, now_ms: u64) -> TarpitResponse {
+        let asked = Asked { path: path.as_str(), query, json: accept_json, now_ms, origin: origin.trim_end_matches('/') };
         let company = &self.company;
         let page = if let Some(asset) = asset(asked.path) {
             asset
@@ -120,7 +125,7 @@ impl CognitiveTarpit {
                 MazeTemplate::Wordpress => wordpress::page(company, &asked),
             }
         };
-        match PassiveOnlySanitizer::sanitize(&page.body, &self.allowed_origin) {
+        match PassiveOnlySanitizer::sanitize(&page.body, origin) {
             Ok(body) => TarpitResponse { content_type: page.content_type, body, links: page.links, headers: page.headers },
             Err(_) => {
                 let empty = if accept_json { "{}" } else { "<!doctype html>\n" };

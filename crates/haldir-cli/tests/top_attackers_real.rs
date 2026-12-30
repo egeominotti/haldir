@@ -135,6 +135,25 @@ async fn a_key_used_by_a_banned_address_joins_too_and_ones_own_key_joins_nobody(
     assert_eq!(rows[0].what, "secret file, then fake access token");
 }
 
+/// Only somebody else who uses the key says something, and the first time they do. A proxy that names no visitor stands for many,
+/// and an event that a decoy was read or taken names a key without its use.
+#[tokio::test]
+async fn a_story_names_each_key_that_changed_hands_once() {
+    let db = db();
+    let used = |ago, by, reason: &str| trip(NOW - ago * MINUTE, by, reason).canary(3, CanaryKind::BearerToken);
+    trip(NOW - 9 * MINUTE, "198.51.100.11", "exploit_trap:secret_file_probe").giving(&[3]).save(&db.store).await;
+    used(8, "198.51.100.11", "planted_key_used_while_banned").save(&db.store).await;
+    for ago in [7, 5, 3] { used(ago, "203.0.113.22", "planted_key_used_while_banned").save(&db.store).await; }
+    used(6, "192.0.2.50", "sealed_archive_taken").save(&db.store).await;
+    used(4, "10.0.0.1", "unnamed_client_of_proxy_hard_canary_tripped").decided("audit_only").save(&db.store).await;
+    let rows = attackers(&db).await;
+    let row = rows.iter().find(|row| row.who == who("203.0.113.22")).expect("who used it");
+    assert_eq!(row.others, [who("198.51.100.11")], "{rows:?}");
+    let told = story(&db, Subject::Attacker(row.who.clone(), row.others.clone())).await;
+    let passed: Vec<_> = told.passed.iter().map(|key| (key.taken_by, key.used_by, key.used_ms)).collect();
+    assert_eq!(passed, [(ip("198.51.100.11"), ip("203.0.113.22"), NOW - 7 * MINUTE)]);
+}
+
 #[tokio::test]
 async fn a_taker_who_is_saved_after_the_use_is_found_with_the_next_read() {
     let db = db();
@@ -350,4 +369,30 @@ fn the_visit_line_counts_only_what_is_new() {
     assert_eq!(since(0, None).text(&rows), "Since your last visit (0 s ago): no attackers");
     let long = since(3 * WINDOW_MS, Some(1)).text(&rows);
     assert!(long.contains("In the last 24 h: 2 attackers; since then 1 ban ended"), "{long}");
+}
+
+/// The tools of a developer ask for the source map of a script, and a monitor for `/openapi.json`. That is no attack.
+#[tokio::test]
+async fn who_only_read_a_decoy_is_no_attacker_until_the_key_is_used() {
+    let db = db();
+    trip(NOW - 9 * MINUTE, "198.51.100.11", "decoy_read:sourcemap").decided("decoy_served").on("/assets/app.js.map").giving(&[3]).save(&db.store).await;
+    trip(NOW - 8 * MINUTE, "198.51.100.12", "decoy_read:openapi").decided("decoy_served").on("/openapi.json").giving(&[4]).save(&db.store).await;
+    trip(NOW - 7 * MINUTE, "198.51.100.12", "exploit_trap:secret_file_probe").on("/.env").giving(&[4]).save(&db.store).await;
+    let rows = attackers(&db).await;
+    assert_eq!(rows.iter().map(|row| (&row.who, row.contacts)).collect::<Vec<_>>(), [(&who("198.51.100.12"), 2)]);
+    trip(NOW - MINUTE, "203.0.113.22", "hard_canary_tripped").canary(3, CanaryKind::ApiKey).save(&db.store).await;
+    let rows = attackers(&db).await;
+    assert_eq!((rows.len(), &rows[0].others), (2, &vec![who("198.51.100.11")]), "{rows:?}");
+}
+
+/// Only the event that is saved says when a key was taken, and it can be a later one. Nobody uses a key before it is taken.
+#[tokio::test]
+async fn no_key_is_taken_after_its_use() {
+    let db = db();
+    trip(NOW - 5 * MINUTE, "203.0.113.22", "hard_canary_tripped").canary(3, CanaryKind::ApiKey).save(&db.store).await;
+    trip(NOW - MINUTE, "198.51.100.11", "exploit_trap:secret_file_probe").on("/.env").giving(&[3]).save(&db.store).await;
+    let rows = attackers(&db).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let told = story(&db, Subject::Attacker(rows[0].who.clone(), rows[0].others.clone())).await;
+    assert_eq!(told.passed.iter().map(|key| (key.taken_ms, key.used_ms)).collect::<Vec<_>>(), [(NOW - 5 * MINUTE, NOW - 5 * MINUTE)]);
 }
