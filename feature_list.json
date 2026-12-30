@@ -282,5 +282,18 @@
       "cargo test -p haldir-http --test request_saved_real --locked"
     ],
     "passes": false
+  },
+  {
+    "id": "decoys-that-differ-per-node-027",
+    "category": "deception",
+    "description": "Decoys that nobody can tell to be Haldir's by comparing two nodes with each other or with the source: one invented company per node behind the HTTP, SSH, database and MCP decoys, planted keys of one's own for each visitor whose use is recorded from banned addresses too and joined with who took them, and a way deeper in from the key in /.env over an internal API to an encrypted copy of the database with one more key in it.",
+    "verification": [
+      "./scripts/verify-all.sh",
+      "cargo test -p haldir-core --test company --test reader_keys --test decoys --test decoy_pages --test maze --test mcp_server --locked",
+      "cargo test -p haldir-http --test suspect_real --test decoy_chain_real --test older_version_real --test invented_answers_real --test mcp_visitor_real --locked",
+      "cargo test -p haldir-ssh --locked",
+      "cargo test -p haldir-decoy --locked"
+    ],
+    "passes": false
   }
 ]

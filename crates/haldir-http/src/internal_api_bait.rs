@@ -34,8 +34,8 @@ pub(crate) fn is_internal_api_decoy_path(path: &str) -> bool {
 
 /// Returns `true` for `GET`/`HEAD` requests of somebody who is not logged in and probes the WordPress REST user list
 /// (`/wp-json/wp/v2/users` or `rest_route=/wp/v2/users`, in any encoding of the query; `path` must
-/// already be canonical). A login cookie of WordPress, a nonce, an `Authorization` header or a page of the site itself that asks is left to the site: any
-/// other cookie would only tell the visitor that the answer depends on it.
+/// already be canonical). What a page of the site itself asks for, and what comes with a login cookie of WordPress, a nonce or an
+/// `Authorization` header, is left to the site: any other cookie would only tell the visitor that the answer depends on it.
 pub fn is_wp_users_enum_request(
     method: &str,
     path: &str,

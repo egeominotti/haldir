@@ -14,6 +14,11 @@ Design: `docs/superpowers/specs/2026-12-30-decoys-that-hold-design.md`. Three st
 - **`standalone` did not look for used keys at `/` and the discovery files.** `answer_to_canary` now runs in front of all routes.
 - **Refusals have no body.** A client or a test that recognised one by its text has to read the status.
 - **A test that measures the memory of its process needs a process of its own.** `connections_that_are_not_accepted_yet_take_little_memory` failed two times out of three next to the others, also before this work, and eight out of eight pass now.
+- **An upgrade is part of the design.** What a node gave away before (trap links, keys) is still out there. `older_version_real.rs` holds a link and four keys that the released v0.3.18 made, so the test cannot agree with a mistake of ours.
+- **A new folder for traps needs the old ones to stop being traps.** `robots.txt` names only the new one, and a search engine that knows an old link would be banned (`is_outdated_bait`).
+- **Everything that dresses or judges by address must ask which site and which network.** Several sites are behind one Haldir (`Sites`, 256 places), and one visitor with IPv6 has a /64 (`reader_bytes`).
+- **One entrance for every surface.** The visual check, the MCP server and `standalone` had three copies of the same check, and only one of them looked for planted keys. `standalone::guard` is the only one now.
+- **Texts in a test that hold a month break on the first of the next one.** Run the comparisons with a shifted clock (`faketime`) before a release.
 - **Not hidden, and known:** see "Known limits" in `CHANGELOG.md`.
 
 ## `haldir top` Designed Again (`v0.3.18`)
