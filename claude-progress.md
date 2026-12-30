@@ -19,6 +19,10 @@ Design: `docs/superpowers/specs/2026-12-30-decoys-that-hold-design.md`. Three st
 - **Everything that dresses or judges by address must ask which site and which network.** Several sites are behind one Haldir (`Sites`, 256 places), and one visitor with IPv6 has a /64 (`reader_bytes`).
 - **One entrance for every surface.** The visual check, the MCP server and `standalone` had three copies of the same check, and only one of them looked for planted keys. `standalone::guard` is the only one now.
 - **Texts in a test that hold a month break on the first of the next one.** Run the comparisons with a shifted clock (`faketime`) before a release.
+- **A machine that is made up needs one source for each fact.** `who`, `last`, `ps`, `ss`, `auth.log` and `systemctl` had a list of logins each and contradicted each other; now all read `vfs/logins.rs`. The same for permissions (`vfs/access.rs`).
+- **What a client may cost before it logs in is a limit of its own.** `russh` tells nobody that it signs, so the stream counts what the server says (`proxy_io.rs`).
+- **Decoys share the runtime with the website.** A question to a fake database that computed for 11 s stopped the proxy as well, and 574 bytes took 519 MB. A review found both, after 1,900 green tests: every loop and every allocation that a stranger can enlarge needs a limit that is checked first, and a test with the worst input of each function.
+- **A failing end-to-end domain is first run against the last release.** `D11` failed there too: it still expected a ban for the destination of a killed connection, which had been removed on purpose.
 - **Not hidden, and known:** see "Known limits" in `CHANGELOG.md`.
 
 ## `haldir top` Designed Again (`v0.3.18`)
