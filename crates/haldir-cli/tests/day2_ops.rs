@@ -772,16 +772,17 @@ fn test_canary_plant_writes_secure_decoys_persists_sqlite_and_emits_tetragon_pol
     let env_txt = std::fs::read_to_string(&env_file).expect("read .env.production.bak");
     assert!(env_txt.contains("AWS_ACCESS_KEY_ID=AKIA"));
     assert!(env_txt.contains("AWS_SECRET_ACCESS_KEY="));
-    assert!(env_txt.contains("API_KEY="));
-    assert!(env_txt.contains("SERVICE_BEARER_TOKEN="));
+    let (_, node_secret) = load_keyring_for_config(&cfg).expect("load keyring");
+    let company = haldir_core::Company::of(&node_secret);
+    assert!(env_txt.contains("_API_KEY="));
 
     let db_txt = std::fs::read_to_string(&db_yml).expect("read database.yml");
-    assert!(db_txt.contains("prod-db-01.internal:5432"));
-    assert!(db_txt.contains("redis-prod-01.internal:6379"));
+    assert!(db_txt.contains(&company.fqdn(&company.db)));
+    assert!(db_txt.contains(&format!("{}:6379", company.fqdn(&company.cache))));
 
     let pub_txt = std::fs::read_to_string(&ssh_pub).expect("read id_ed25519_prod.pub");
     assert!(pub_txt.starts_with("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5"));
-    assert!(pub_txt.trim_end().ends_with("deploy@prod-app-01"));
+    assert!(pub_txt.trim_end().ends_with(&format!("{}@{}", company.people[0].login, company.app.name)));
 
     // Verify OpenSSH key parses cleanly in russh AND its SHA-256 fingerprint trips CanaryEngine.
     let parsed_pk = PublicKey::from_openssh(pub_txt.trim()).expect("valid openssh ed25519 key");

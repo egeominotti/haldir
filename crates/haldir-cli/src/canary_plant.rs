@@ -3,11 +3,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use haldir_core::{
-    CanaryEngine, CanaryId, CanaryKind, DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_BEARER_SCOPE,
-    HaldirConfig, RegisteredCanary,
+    CanaryEngine, CanaryId, CanaryKind, Company, DEFAULT_HTTP_API_KEY_SCOPE, DEFAULT_HTTP_BEARER_SCOPE,
+    HaldirConfig, RegisteredCanary, aws_canary_id,
 };
 use haldir_storage::SqliteStore;
 use serde::Serialize;
@@ -15,6 +13,7 @@ use serde::Serialize;
 use crate::canary_cmd::WATCHED_AFTER_RELOAD;
 use crate::error::CliError;
 use crate::ops_cmd::resolve_sqlite_path_for_config;
+use crate::planted_files::{Planted, database_yml, env_file, ssh_public_key};
 use crate::secrets::load_keyring_for_config;
 
 const ENV_FILE: &str = ".env.production.bak";
@@ -22,18 +21,6 @@ const DB_YML: &str = "database.yml";
 const SSH_PUB: &str = "id_ed25519_prod.pub";
 /// Must be in the default `tetragon.detect_policies`, or its events are ignored.
 const POLICY_NAME: &str = "haldir-planted-canaries";
-const SSH_ALGO: &[u8] = b"ssh-ed25519";
-
-const SHA256_K: [u32; 64] = [
-    0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
-    0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
-    0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
-    0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967,
-    0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85,
-    0xa2bf_e8a1, 0xa81a_664b, 0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
-    0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
-    0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
-];
 
 /// Structured output emitted by `haldir canary plant`.
 #[derive(Debug, Clone, Serialize)]
@@ -65,12 +52,13 @@ pub fn plant_canaries(
     let mut resolved = cfg.clone();
     resolved.storage.sqlite_path = db_path.to_string_lossy().into_owned();
     let (keyring, node_secret) = load_keyring_for_config(&resolved)?;
-    let engine = CanaryEngine::new(keyring, Vec::new());
+    let company = Company::of(&node_secret);
+    let mut engine = CanaryEngine::new(keyring, Vec::new());
+    engine.set_aws_account(company.account);
     let (dir_str, now_ms) = (canon_dir.to_string_lossy().into_owned(), now_unix_ms());
 
-    let mut aws = engine.mint_aws_keypair(derive_plant_id(&node_secret, "aws", &dir_str));
+    let mut aws = engine.mint_aws_keypair(aws_canary_id(&node_secret, format!("planted in {dir_str}").as_bytes()));
     aws.created_at_ms = now_ms;
-    let aws_secret = aws.secret.as_deref().unwrap_or("");
     let api_id = derive_plant_id(&node_secret, "api-key", &dir_str);
     let api_tok = engine.mint_stateless(CanaryKind::ApiKey, api_id, DEFAULT_HTTP_API_KEY_SCOPE);
     let api_rec = make_canary(api_id, CanaryKind::ApiKey, api_tok.clone(), DEFAULT_HTTP_API_KEY_SCOPE, now_ms);
@@ -78,20 +66,11 @@ pub fn plant_canaries(
     let bearer_tok = engine.mint_stateless(CanaryKind::BearerToken, bearer_id, DEFAULT_HTTP_BEARER_SCOPE);
     let bearer_rec = make_canary(bearer_id, CanaryKind::BearerToken, bearer_tok.clone(), DEFAULT_HTTP_BEARER_SCOPE, now_ms);
     let ssh_id = derive_plant_id(&node_secret, "ssh-pubkey", &dir_str);
-    let (ssh_pub_line, ssh_fp) = build_synthetic_ed25519_pubkey(&node_secret, &dir_str);
+    let (ssh_pub_line, ssh_fp) = ssh_public_key(&company, &node_secret, &dir_str);
     let ssh_rec = make_canary(ssh_id, CanaryKind::SshPubKey, ssh_fp, "ssh:pubkey", now_ms);
 
-    let env_body = format!(
-        "# Production environment backup\nAPP_ENV=production\nAWS_REGION=us-east-1\n\
-         AWS_ACCESS_KEY_ID={}\nAWS_SECRET_ACCESS_KEY={aws_secret}\n\
-         API_KEY={api_tok}\nSERVICE_BEARER_TOKEN={bearer_tok}\n",
-        aws.token
-    );
-    let db_yml_body = format!(
-        "production:\n  adapter: postgresql\n  host: prod-db-01.internal:5432\n  \
-         database: billing_prod\n  username: billing_svc\n  password: \"{api_tok}\"\n  \
-         redis_url: \"redis://:{bearer_tok}@redis-prod-01.internal:6379/0\"\n"
-    );
+    let keys = Planted { aws_key_id: &aws.token, aws_secret: aws.secret.as_deref().unwrap_or(""), api_key: &api_tok, bearer: &bearer_tok };
+    let (env_body, db_yml_body) = (env_file(&company, &keys), database_yml(&company, &keys));
 
     let store = SqliteStore::open(&db_path)?;
     let records = [&aws, &api_rec, &bearer_rec, &ssh_rec];
@@ -241,57 +220,6 @@ fn derive_plant_id(secret: &[u8; 32], kind: &str, dir: &str) -> CanaryId {
     let mut id = [0u8; 8];
     id.copy_from_slice(&d.as_bytes()[..8]);
     CanaryId(id)
-}
-
-fn build_synthetic_ed25519_pubkey(secret: &[u8; 32], dir: &str) -> (String, String) {
-    let mut h = blake3::Hasher::new_keyed(secret);
-    h.update(b"haldir-canary-plant-ed25519-v1:");
-    h.update(dir.as_bytes());
-    let key_bytes = *h.finalize().as_bytes();
-    let mut blob = Vec::with_capacity(4 + SSH_ALGO.len() + 4 + key_bytes.len());
-    blob.extend_from_slice(&(SSH_ALGO.len() as u32).to_be_bytes());
-    blob.extend_from_slice(SSH_ALGO);
-    blob.extend_from_slice(&(key_bytes.len() as u32).to_be_bytes());
-    blob.extend_from_slice(&key_bytes);
-    let pub_line = format!("ssh-ed25519 {} deploy@prod-app-01\n", STANDARD.encode(&blob));
-    let fp = format!("SHA256:{}", STANDARD_NO_PAD.encode(sha256_bytes(&blob)));
-    (pub_line, fp)
-}
-
-fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    let mut h: [u32; 8] = [
-        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
-        0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
-    ];
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 { msg.push(0); }
-    msg.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
-    for chunk in msg.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*word);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hv] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hv.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hv = g; g = f; f = e; e = d.wrapping_add(t1); d = c; c = b; b = a; a = t1.wrapping_add(t2);
-        }
-        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hv]) { *slot = slot.wrapping_add(delta); }
-    }
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() { out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes()); }
-    out
 }
 
 fn now_unix_ms() -> u64 {
