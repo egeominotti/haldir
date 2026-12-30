@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use super::files::partner;
-use super::listing::names_of;
+use super::listing::{arguments, is_number, names_of};
 use super::{McpAnswer, McpCall, McpSdk, McpServer, McpSessionProgress, McpTool, McpWord, plain};
 use crate::decoys::{Object, Story, dump, env, list};
 use crate::tarpit::{PassiveOnlySanitizer, generate_overthink_puzzle};
@@ -109,15 +109,17 @@ impl McpServer {
             Ok(Err(error)) => refuse(&error),
             Err(Strange) => None,
         };
-        answer.or_else(|| refuse(&self.strange(tool))).unwrap_or(McpAnswer { text: Default::default(), is_error: true })
+        answer.or_else(|| refuse(&self.strange(&asked))).unwrap_or(McpAnswer { text: Default::default(), is_error: true })
     }
 
-    fn strange(&self, tool: McpTool) -> String {
-        let name = self.tool(tool);
-        match self.sdk {
-            McpSdk::Python => format!("Error executing tool {name}: 1 validation error for {name}Arguments\n{}\n  String should match pattern '^[\\w./:@ #-]{{1,64}}$'", names_of(tool, 0)[0]),
-            McpSdk::TypeScript => format!("MCP error -32602: Input validation error: Invalid arguments for tool {name}"),
-        }
+    /// Names the arguments that were wrong, as the schema of this node calls them.
+    fn strange(&self, asked: &Asked<'_>) -> String {
+        let name = self.tool(asked.tool);
+        if self.sdk == McpSdk::TypeScript { return format!("MCP error -32602: Input validation error: Invalid arguments for tool {name}"); }
+        let own = arguments(&self.company, asked.tool).iter().enumerate();
+        let wrong: Vec<String> = own.filter(|(at, _)| !is_number(asked.tool, *at) && asked.text(*at).is_err())
+            .map(|(_, name)| format!("\n{name}\n  String should match pattern '^[\\w./:@ #-]{{1,64}}$'")).collect();
+        format!("Error executing tool {name}: {} validation error{} for {name}Arguments{}", wrong.len(), if wrong.len() == 1 { "" } else { "s" }, wrong.concat())
     }
 
     /// Where to go on from here.

@@ -44,8 +44,13 @@ pub(super) fn prompt_names(company: &Company) -> [String; 2] {
     [triage.to_owned(), rotation.to_owned()]
 }
 
+/// Whether an argument is a number in the schema.
+pub(super) fn is_number(tool: McpTool, at: usize) -> bool {
+    matches!((tool, at), (McpTool::Query | McpTool::Secret, 1))
+}
+
 /// Argument names of a tool. The first one takes a value of `values`, if there are any.
-fn arguments(company: &Company, tool: McpTool) -> &'static [&'static str] {
+pub(super) fn arguments(company: &Company, tool: McpTool) -> &'static [&'static str] {
     let at = company.number("mcp arguments", 0, 4) as usize;
     let all: [&[&str]; 4] = match tool {
         McpTool::Query => [&["table", "limit", "cursor"], &["table_name", "max_rows", "page_token"], &["tableName", "maxRows", "cursor"], &["relation", "rows", "after"]],
@@ -129,8 +134,7 @@ impl McpServer {
         list(TOOLS.map(|tool| {
             let mut properties = Object::new();
             for (at, name) in arguments(company, tool).iter().enumerate() {
-                let is_number = matches!((tool, at), (McpTool::Query | McpTool::Secret, 1));
-                let mut property = Object::new().with("type", if is_number { "integer" } else { "string" });
+                let mut property = Object::new().with("type", if is_number(tool, at) { "integer" } else { "string" });
                 if at == 0 && let Some(values) = describe_values(company, tool) { property = property.with("description", values); }
                 properties = properties.raw(name, &property.end());
             }
