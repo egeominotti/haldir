@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.18] - 2026-12-30
+
+`haldir top` is designed again: it says in words whether you have to do something, who touched a trap and why each one was stopped. And search engines that obey `robots.txt` no longer end in a trap, so update if your site is meant to be found.
+
+### Upgrade notes
+
+- **`http.bait_path_prefix`: crawlers are kept out of everything below it now.** If you set it to a path under which your site has real pages or files (`/assets`, for example), choose another one before you update, or search engines will not see them any more. Without the setting there is nothing to do.
+- **In `forward_auth` mode Haldir does not see `robots.txt`**, so you add the rule yourself: see "Anti-Filter Discovery Bait" in the documentation.
+- **`haldir top` has other keys, and its export (`e`) has other fields.** `haldir top --once`, which scripts read, prints the same as before.
+- **`haldir report --format json` has one field less:** `estimated_attacker_time_wasted_secs`.
+
 ### Added
 
 - **The request behind a ban is saved.** Until now the database said that an address had touched a trap, but not with which request. The method and the path are saved with the event now, as the log shows them: without tokens and without the query. The database stays at schema 6, and older versions read it as before, so a rollback needs nothing.
@@ -25,8 +36,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`haldir top`: export (`e`).** `attackers` replaces `filter` and `filtered_events`, and each ban has `expires_at_ms`.
 - **`haldir top` remembers your last visit**, to mark who is new. The time is kept in `~/.local/state/haldir/top-visits.json` (or below `$XDG_STATE_HOME`), nothing else is.
 - `haldir top --once` prints the same as before, with the same exit codes. `--demo` uses the new screens.
-- **`http.bait_path_prefix`: crawlers are kept out of everything below it now.** If you set it to a path under which your site has real pages or files (`/assets`, for example), choose another one before you update, or search engines will not see them any more. Without the setting there is nothing to do.
-- **In `forward_auth` mode Haldir does not see `robots.txt`**, so you add the rule yourself: see "Anti-Filter Discovery Bait" in the documentation.
 
 ### Removed
 

@@ -2,7 +2,7 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
-## `haldir top` Designed Again (Unreleased)
+## `haldir top` Designed Again (`v0.3.18`)
 
 Design: `docs/superpowers/specs/2026-12-30-top-redesign-design.md`. Four tabs of counters became one question at a time: is all well, who touched a trap, why were they stopped.
 
@@ -22,7 +22,7 @@ Design: `docs/superpowers/specs/2026-12-30-top-redesign-design.md`. Four tabs of
 - **To read a decoy is not to use its key.** Everybody who opens the same fake page gets the same key. `haldir report` still joins such readers into one campaign (`correlate_audit_records`), and so does the `SANDBOX/KC` line of `--once`.
 - **Open:** whether people understand the first screen in ten seconds has not been tried with anybody who did not build it.
 
-## What the Documentation Claimed, and `robots.txt` (Unreleased)
+## What the Documentation Claimed, and `robots.txt` (`v0.3.18`)
 
 The papers that the project cites and about 200 more were read to find out what is missing. Before anything new, what was wrong is corrected. `CHANGELOG.md` has the list.
 
