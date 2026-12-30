@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use arc_swap::{ArcSwap, Guard};
 use haldir_core::{
-    ActorClass, ActorKey, ActorState, AuditRecord, CanaryEngine, CanaryId, CanaryMatch,
+    ActorClass, ActorKey, ActorState, AuditRecord, CanaryEngine, CanaryMatch,
     CanaryTripRecord, Company, CoreEffect, EnforcementAction, HaldirConfig, Observation,
-    ReservationId, RouterState, canonical_ip, reader_key_ids,
+    ReservationId, RouterState, canonical_ip,
 };
 use haldir_enforce::{BanTable, save_trip};
 use haldir_llm::DeceptionLlm;
@@ -165,20 +165,13 @@ pub(crate) fn current_actor_state(state: &SshState, actor_key: &ActorKey) -> Act
         .unwrap_or_else(|| ActorState::new(actor_key.clone()))
 }
 
-/// The keys that lie in the files of `actor`, for an event of a session that has a shell.
-pub(crate) fn keys_given_to(state: &SshState, actor: &ActorKey) -> Vec<CanaryId> {
-    actor.ip().map_or_else(Vec::new, |ip| reader_key_ids(&state.node_secret, ip).to_vec())
-}
-
 /// `is_unnamed`: the actor is a proxy that did not say whom it speaks for, see [`unnamed_client`].
-/// `given_keys`: see [`keys_given_to`].
 pub(crate) async fn evaluate_and_apply(
     state: &SshState,
     actor_key: ActorKey,
     is_unnamed: bool,
     obs: Observation,
     trip_meta: Option<CanaryMatch>,
-    given_keys: Vec<CanaryId>,
 ) -> Vec<CoreEffect> {
     let now_ms = now_unix_ms();
     let configured = state.policy();
@@ -239,7 +232,9 @@ pub(crate) async fn evaluate_and_apply(
             kind: canary.kind, token_hash: canary.token_hash, source: canary.source,
             action, shadow_mode: policy.shadow_mode,
         };
-        let _ = save_trip(&state.ban_table, store, TripToSave { trip, cmds, audit, offense, request: None, given_keys }, None).await;
+        // What he reads afterwards has an event of its own.
+        let trip = TripToSave { trip, cmds, audit, offense, request: None, given_keys: Vec::new() };
+        let _ = save_trip(&state.ban_table, store, trip, None).await;
     }
     if let Some(store) = state.store.as_ref()
         && let Err(err) = store.upsert_actor_async(&next).await

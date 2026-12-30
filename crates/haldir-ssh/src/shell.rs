@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use haldir_core::{
     ActorKey, LlmTier, MAX_CHAIN_SEGMENTS, MAX_SHELL_OUTPUT_BYTES, Observation,
-    SafeDeceptionPayload, ScanBudget, ShellHost, VirtualFs,
+    SafeDeceptionPayload, ScanBudget, ShellHost, VirtualFs, detect_lateral_movement_command,
 };
 use haldir_llm::{LlmError, ShellSimRequest};
 use tracing::debug;
@@ -12,9 +12,9 @@ mod history;
 
 use crate::canary_scan::scan_command_for_canary;
 use crate::config::now_unix_ms;
-use crate::lateral::audit_lateral_movement;
+use crate::lateral::{audit_lateral_movement, key_ids};
 use crate::persist::{
-    RouterReservationGuard, SshState, current_actor_class, evaluate_and_apply, keys_given_to,
+    RouterReservationGuard, SshState, current_actor_class, evaluate_and_apply,
 };
 use crate::session_disk::{load_actor_vfs, persist_actor_vfs, session_vfs_lock};
 use crate::shell_parse::{
@@ -31,6 +31,8 @@ pub(crate) struct SessionShell {
     host: Arc<ShellHost>,
     is_unnamed: bool,
     history: History,
+    /// Which keys have been on the screen, see [`ShellHost::keys_in`].
+    keys_seen: [bool; 3],
     /// Of the line that runs, see [`Line`].
     has_terminal: bool,
     is_typed: bool,
@@ -55,6 +57,7 @@ impl SessionShell {
             host,
             is_unnamed,
             history: History::default(),
+            keys_seen: [false; 3],
             has_terminal: false,
             is_typed: false,
             turn_depth: 0,
@@ -106,12 +109,10 @@ impl SessionShell {
         let canary_match = scan_command_for_canary(&state.canary_engine(), trimmed);
         if let Some(canary_match) = canary_match {
             let obs = Observation::CanaryTripped(canary_match.clone());
-            let given = keys_given_to(state, actor_key);
-            let _ = evaluate_and_apply(state, actor_key.clone(), self.is_unnamed, obs, Some(canary_match), given).await;
+            let _ = evaluate_and_apply(state, actor_key.clone(), self.is_unnamed, obs, Some(canary_match)).await;
         }
         let obs = Observation::ShellCommand { has_typos: line.has_typos, cmd_len: trimmed.len() };
-        let _ = evaluate_and_apply(state, actor_key.clone(), self.is_unnamed, obs, None, Vec::new()).await;
-        audit_lateral_movement(state, session_id, actor_key, trimmed).await;
+        let _ = evaluate_and_apply(state, actor_key.clone(), self.is_unnamed, obs, None).await;
 
         let mut stdout = String::new();
         let mut stderr = String::new();
@@ -164,10 +165,34 @@ impl SessionShell {
             self.vfs.discard_changes();
         }
 
-        ShellReply {
+        let reply = ShellReply {
             stdout: sanitize_ssh_text(&stdout, &allowed_origin, ""),
             stderr: sanitize_ssh_text(&stderr, &allowed_origin, SAFE_STDERR_FALLBACK),
             exit_code,
+        };
+        self.note_down(state, session_id, actor_key, trimmed, &reply).await;
+        reply
+    }
+
+    /// Saves an event if `line` is one of those that harvest keys or lead elsewhere, or if its output
+    /// shows a key for the first time: a pattern opens files whose names nobody typed.
+    async fn note_down(&mut self, state: &SshState, session_id: &str, actor_key: &ActorKey, line: &str, reply: &ShellReply) {
+        let typed = self.host.keys_in(line);
+        let (out, err) = (self.host.keys_in(reply.stdout.as_str()), self.host.keys_in(reply.stderr.as_str()));
+        let mut shown = [false; 3];
+        let mut is_new = false;
+        for (at, shown) in shown.iter_mut().enumerate() {
+            let has = |keys: &[bool; 3]| keys.get(at).copied().unwrap_or(false);
+            *shown = !has(&typed) && (has(&out) || has(&err));
+            is_new |= *shown && !has(&self.keys_seen);
+        }
+        for (seen, shown) in self.keys_seen.iter_mut().zip(shown) {
+            *seen |= shown;
+        }
+        let signal = detect_lateral_movement_command(line).or(is_new.then_some("credential_harvest"));
+        if let Some(signal) = signal {
+            let given = key_ids(state, actor_key, self.is_unnamed, shown);
+            audit_lateral_movement(state, session_id, actor_key, signal, given).await;
         }
     }
 

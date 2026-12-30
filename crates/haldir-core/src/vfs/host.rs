@@ -205,6 +205,13 @@ impl ShellHost {
         &self.company.app.name
     }
 
+    /// Which keys of the visitor stand in `text`, as in [`ReaderKeys::found_in`]. The note has the
+    /// number of the second one.
+    pub fn keys_in(&self, text: &str) -> [bool; 3] {
+        let [aws, bearer, api_key] = self.keys.found_in(text);
+        [aws, bearer || text.contains(&self.note), api_key]
+    }
+
     /// Where the app lies, with its `.env` and `README.md`.
     pub fn app_folder(&self) -> &str {
         &self.app.folder

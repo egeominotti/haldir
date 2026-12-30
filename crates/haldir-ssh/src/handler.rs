@@ -110,7 +110,7 @@ impl HaldirSshHandler {
             let vfs_lock = session_vfs_lock(&self.state, &self.session_id);
             let _guard = vfs_lock.lock().await;
             let obs = Observation::CanaryTripped(hit.clone());
-            let _ = evaluate_and_apply(&self.state, self.actor_key.clone(), self.is_unnamed, obs, Some(hit), Vec::new()).await;
+            let _ = evaluate_and_apply(&self.state, self.actor_key.clone(), self.is_unnamed, obs, Some(hit)).await;
         }
         true
     }
