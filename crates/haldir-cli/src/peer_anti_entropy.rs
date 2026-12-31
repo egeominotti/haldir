@@ -214,17 +214,33 @@ pub async fn run_anti_entropy_once(
         }
     }
 
-    if policy.enforce.peer_self_heal_dead_letters
-        && stats.peers_reached > 0
-        && (any_recovered_from_down || now_ms.saturating_sub(memory.last_requeue_ms) >= requeue_cooldown_ms)
-        && let Ok(counts) = store.count_rows_async().await
-        && counts.outbox_dead_letter > 0
-        && let Ok(requeued) = store.requeue_unexpired_dead_letters_async(now_ms).await
-        && requeued > 0
-    {
-        memory.last_requeue_ms = now_ms;
-        stats.dead_letters_requeued = requeued;
-        metrics::counter!("haldir_peer_self_heal_requeued_total").increment(requeued as u64);
+    if any_recovered_from_down {
+        memory.recovery_pending = true;
+    }
+    if policy.enforce.peer_self_heal_dead_letters && stats.peers_reached > 0 {
+        let boot_requeue = !memory.boot_requeue_checked && memory.last_requeue_ms == 0;
+        let recovery_due = memory.recovery_pending
+            && (memory.last_requeue_ms == 0
+                || now_ms.saturating_sub(memory.last_requeue_ms) >= requeue_cooldown_ms);
+        if boot_requeue || recovery_due {
+            let requeued = match store.count_rows_async().await {
+                Ok(c) if c.outbox_dead_letter == 0 => Ok(0),
+                Ok(_) => store.requeue_unexpired_dead_letters_async(now_ms).await,
+                Err(err) => Err(err),
+            };
+            match requeued {
+                Ok(n) => {
+                    memory.boot_requeue_checked = true;
+                    memory.recovery_pending = false;
+                    if n > 0 {
+                        memory.last_requeue_ms = now_ms.max(1);
+                        stats.dead_letters_requeued = n;
+                        metrics::counter!("haldir_peer_self_heal_requeued_total").increment(n as u64);
+                    }
+                }
+                Err(err) => warn!(error = %err, "peer dead-letter self-heal query failed; retrying"),
+            }
+        }
     }
 
     stats

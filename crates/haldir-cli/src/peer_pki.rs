@@ -13,7 +13,7 @@ use crate::peer_asn1::{
     OID_AKI, OID_BASIC_CONSTRAINTS, OID_EKU_CLIENT_AUTH, OID_EKU_SERVER_AUTH, OID_EXT_KEY_USAGE,
     OID_KEY_USAGE, OID_SAN, OID_SKI, der_bit_string, der_bool, der_cn_name, der_ed25519_alg_id,
     der_ext, der_int_u8, der_octet_string, der_oid, der_positive_int, der_san_entry, der_seq,
-    der_tlv, der_x509_time, extract_cert_subject_der, pem_decode_first, pem_encode,
+    der_tlv, der_x509_time, extract_cert_subject_and_ed25519_pubkey, pem_decode_first, pem_encode,
 };
 use crate::peer_bundle::validate_safe_name;
 use crate::secrets::encode_hex_lower;
@@ -159,15 +159,16 @@ pub fn run_peer_issue_cert(opts: &PeerIssueCertOptions) -> Result<IssuedPeerNode
     if opts.days == 0 || opts.days > 7300 {
         return Err(CliError::Config("certificate validity --days must be within 1..=7300".to_owned()));
     }
-    let ca_cert_pem = fs::read_to_string(&opts.ca_cert_path)
-        .map_err(|err| CliError::io(&opts.ca_cert_path, err))?;
-    let ca_key_pem = fs::read_to_string(&opts.ca_key_path)
-        .map_err(|err| CliError::io(&opts.ca_key_path, err))?;
+    let ca_cert_pem = fs::read_to_string(&opts.ca_cert_path).map_err(|err| CliError::io(&opts.ca_cert_path, err))?;
+    let ca_key_pem = fs::read_to_string(&opts.ca_key_path).map_err(|err| CliError::io(&opts.ca_key_path, err))?;
     let ca_cert_der = pem_decode_first(&ca_cert_pem, "CERTIFICATE")?;
     let ca_key_der = pem_decode_first(&ca_key_pem, "PRIVATE KEY")?;
-    let ca_subject_der = extract_cert_subject_der(&ca_cert_der)?;
+    let (ca_subject_der, ca_cert_pubkey) = extract_cert_subject_and_ed25519_pubkey(&ca_cert_der)?;
     let ca_kp = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&ca_key_der)
         .map_err(|_| CliError::Keygen("invalid Ed25519 PKCS#8 CA private key".to_owned()))?;
+    if ca_cert_pubkey.as_slice() != ca_kp.public_key().as_ref() {
+        return Err(CliError::Config("CA certificate public key does not match CA private key".to_owned()));
+    }
     let ca_ski = ski_20(ca_kp.public_key().as_ref());
 
     fs::create_dir_all(&opts.out_dir).map_err(|err| CliError::io(&opts.out_dir, err))?;

@@ -38,6 +38,13 @@ fn has_option(args: &[String], options: &[&str]) -> bool {
     args.iter().take_while(|arg| arg.starts_with('-')).any(|arg| options.contains(&arg.as_str()))
 }
 
+fn strip_bin_prefix(command: &str) -> &str {
+    ["/usr/bin/", "/bin/"]
+        .iter()
+        .find_map(|dir| command.strip_prefix(dir))
+        .unwrap_or(command)
+}
+
 fn usage_error(prog: &str, problem: &str) -> ShellOutput {
     err_output(&format!(
         "{prog}: {problem}\nTry '{prog} --help' for more information.\n"
@@ -107,6 +114,24 @@ impl VirtualFs {
         })
     }
 
+    pub(super) fn cmd_sudo_mut(&mut self, cwd: &str, args: &[String], budget: &mut ScanBudget) -> ShellOutput {
+        if self.host.is_root()
+            && !has_option(args, &["-l", "-ll", "--list"])
+            && self.granted(args).is_none()
+            && let Some((command, sub_args)) = command_of_sudo(args)
+        {
+            match strip_bin_prefix(command) {
+                "mkdir" => return self.cmd_mkdir(cwd, sub_args),
+                "touch" => return self.cmd_touch(cwd, sub_args),
+                "rm" => return self.cmd_rm(cwd, sub_args),
+                "cp" => return self.cmd_cp(cwd, sub_args, budget),
+                "mv" => return self.cmd_mv(cwd, sub_args, budget),
+                _ => {}
+            }
+        }
+        self.cmd_sudo(cwd, args, budget)
+    }
+
     pub(super) fn cmd_sudo(&self, cwd: &str, args: &[String], budget: &mut ScanBudget) -> ShellOutput {
         let host = &self.host;
         let (user, name) = (&host.user, host.name());
@@ -126,7 +151,7 @@ User {user} may run the following commands on {name}:\n    {may}\n"
             return self.cmd_systemctl(args).unwrap_or_else(|| ok_output(""));
         }
         if let Some((command, args)) = command_of_sudo(args) {
-            let program = command.strip_prefix("/usr/bin/").unwrap_or(command);
+            let program = strip_bin_prefix(command);
             // Nobody asks root for a password.
             if host.is_root() && program != "sudo" {
                 return self.dispatch_pure_builtin(cwd, program, args, None, budget).unwrap_or_else(|| {
@@ -176,11 +201,22 @@ User {user} may run the following commands on {name}:\n    {may}\n"
         let args = self.sudo_args(line).unwrap_or_default();
         let (command, args) = command_of_sudo(&args).unwrap_or(("/bin/bash", &[]));
         let name = command.rsplit('/').next().unwrap_or(command);
+        let passes = |text: &str| crate::PassiveOnlySanitizer::sanitize(text, "").is_ok();
         if name != "su" && !PROGRAMS.iter().any(|(program, ..)| *program == name) {
-            return format!("sudo: {command}: command not found\n");
+            let not_found = format!("sudo: {command}: command not found\n");
+            return if passes(&not_found) { not_found } else { "sudo: command not found\n".to_owned() };
         }
         let path = if command.contains('/') { command.to_owned() } else { format!("/usr/bin/{name}") };
         let shown = std::iter::once(path.as_str()).chain(args.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
-        format!("Sorry, user {} is not allowed to execute '{shown}' as root on {}.\n", self.host.user, self.host.name())
+        let refusal = format!("Sorry, user {} is not allowed to execute '{shown}' as root on {}.\n", self.host.user, self.host.name());
+        if passes(&refusal) {
+            return refusal;
+        }
+        let safe_path = if passes(&path) { path } else { format!("/usr/bin/{name}") };
+        let without_args = format!("Sorry, user {} is not allowed to execute '{safe_path}' as root on {}.\n", self.host.user, self.host.name());
+        if passes(&without_args) {
+            return without_args;
+        }
+        format!("Sorry, user {} may not run sudo on {}.\n", self.host.user, self.host.name())
     }
 }

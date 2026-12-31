@@ -135,6 +135,7 @@ InvDetectPolicyNeverIsolates == Safety!InvDetectPolicyNeverIsolates
 (* True transition refinement: every step satisfies Safety!Next \/ UNCHANGED. *)
 PropRefines == [][Safety!Next \/ UNCHANGED safety_vars]_safety_vars
 PropEpochMonotonic == Safety!PropEpochMonotonic
+PropNothingOutlivesItsBan == Safety!PropNothingOutlivesItsBan
 PropTraceCompletes == <>(idx = Len(RustTraces[trace_id]))
 
 =============================================================================

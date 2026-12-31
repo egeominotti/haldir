@@ -45,7 +45,7 @@ impl StorageError {
     /// disk full, or the queue of the writer.
     pub fn is_passing(&self) -> bool {
         match self {
-            Self::NotCommitted(_) | Self::QueueFull => true,
+            Self::NotCommitted(_) | Self::QueueFull | Self::NotWritable { .. } => true,
             Self::Sqlite(err) => matches!(
                 err.sqlite_error_code(),
                 Some(

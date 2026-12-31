@@ -19,7 +19,7 @@ impl Data<'_> {
         let varchar = Kind::Varchar(255);
         let id = || (Column::new("id", Kind::Serial), Fill::Number);
         let people = |name: &str, columns| self.growing(name, self.number("people every", 11 * DAY, 70 * DAY), 30, true, columns);
-        let day = self.now - self.now % DAY - DAY * self.number("migrated", 30, 380) + self.number("migrated at", 25_000, 65_000);
+        let day = self.now.saturating_sub(self.now % DAY).saturating_sub(DAY * self.number("migrated", 30, 380)) + self.number("migrated at", 25_000, 65_000);
         let stamp = Moment::at(day).sql().replace(['-', ':', ' '], "");
         let own = self.choose("own migration", ["add_region", "split_name", "drop_legacy", "add_index", "rename_state", "backfill_totals"]);
         match self.number("framework", 0, 5) {
@@ -39,7 +39,7 @@ impl Data<'_> {
                     id(), (Column::new("email", varchar), Fill::Mail), (Column::new("encrypted_password", varchar), Fill::Hash("$2a$12$")),
                     (Column::new("sign_in_count", Kind::Int), Fill::Between(1, 900)), (Column::new("created_at", Kind::Time), Fill::When), (Column::new("updated_at", Kind::Time), Fill::Changed),
                 ]),
-                self.fixed("schema_migrations", vec![Column::new("version", varchar)], vec![vec![Some(Moment::at(day - 90 * DAY).sql().replace(['-', ':', ' '], ""))], vec![Some(stamp)]]),
+                self.fixed("schema_migrations", vec![Column::new("version", varchar)], vec![vec![Some(Moment::at(day.saturating_sub(90 * DAY)).sql().replace(['-', ':', ' '], ""))], vec![Some(stamp)]]),
             ],
             2 => {
                 let columns = [
@@ -52,13 +52,13 @@ impl Data<'_> {
                 ];
                 vec![
                     self.staff(),
-                    self.fixed("flyway_schema_history", columns.map(|(name, kind)| Column::new(name, kind)).to_vec(), vec![row(1, "init", day - 120 * DAY), row(2, own, day)]),
+                    self.fixed("flyway_schema_history", columns.map(|(name, kind)| Column::new(name, kind)).to_vec(), vec![row(1, "init", day.saturating_sub(120 * DAY)), row(2, own, day)]),
                 ]
             }
             3 => vec![
                 self.staff(),
                 self.fixed("knex_migrations", vec![Column::new("id", Kind::Int), nullable("name", varchar), nullable("batch", Kind::Int), nullable("migration_time", Kind::Time)], vec![
-                    vec![text(1), Some(format!("{}_init.js", Moment::at(day - 60 * DAY).sql().replace(['-', ':', ' '], ""))), text(1), self.time(day - 59 * DAY, "first")],
+                    vec![text(1), Some(format!("{}_init.js", Moment::at(day.saturating_sub(60 * DAY)).sql().replace(['-', ':', ' '], ""))), text(1), self.time(day.saturating_sub(59 * DAY), "first")],
                     vec![text(2), Some(format!("{stamp}_{own}.js")), text(2), self.time(day + 7_000, "second")],
                 ]),
                 self.fixed("knex_migrations_lock", vec![Column::new("index", Kind::Int), nullable("is_locked", Kind::Int)], vec![vec![text(1), text(0)]]),
@@ -87,7 +87,7 @@ impl Data<'_> {
         let (aws_id, aws_secret) = aws_names(company, what);
         let changed = self.choose("changed", ["changed", "updated", "rotated", "last_rotated", "modified"]);
         let at = |number: u64| {
-            let then = self.now - self.now % DAY - DAY * self.number(&format!("changed {number}"), 20, 400) + self.number(&format!("changed at {number}"), 25_000, 70_000);
+            let then = self.now.saturating_sub(self.now % DAY).saturating_sub(DAY * self.number(&format!("changed {number}"), 20, 400)) + self.number(&format!("changed at {number}"), 25_000, 70_000);
             self.time(then, &format!("key {number}"))
         };
         let storage = self.choose("storage", ["s3", "aws", "backup", "archive", "storage"]);

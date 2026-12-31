@@ -252,7 +252,7 @@ for next_dir in "${TMP_ROOT}/install-bin-2" "${TEST_BIN_DIR}"; do
     HOME="${FAKE_HOME}" SHELL="/bin/zsh" HALDIR_DOWNLOAD_BASE="${BASE_URL}" \
         "${INSTALL_SH}" --version 0.1.0 --bin-dir "${next_dir}" >/dev/null
     last_line="$(grep -F '# haldir' "${FAKE_HOME}/.zshrc" | tail -n 1)"
-    [[ "${last_line}" == "export PATH=\"${next_dir}:\$PATH\" # haldir" ]] \
+    [[ "${last_line}" == "export PATH='${next_dir}':\"\$PATH\" # haldir" ]] \
         || fail "install into ${next_dir} left PATH at: ${last_line}"
 done
 # A new shell has both directories on PATH: the one installed last has to win, and only once.
@@ -260,10 +260,51 @@ for attempt in 1 2; do
     HOME="${FAKE_HOME}" SHELL="/bin/zsh" HALDIR_DOWNLOAD_BASE="${BASE_URL}" PATH="${TEST_BIN_DIR}:${TMP_ROOT}/install-bin-2:${PATH}" \
         "${INSTALL_SH}" --version 0.1.0 --bin-dir "${TMP_ROOT}/install-bin-2" >/dev/null
 done
-[[ "$(grep -F '# haldir' "${FAKE_HOME}/.zshrc" | tail -n 1)" == *"${TMP_ROOT}/install-bin-2:"* ]] \
+[[ "$(grep -F '# haldir' "${FAKE_HOME}/.zshrc" | tail -n 1)" == *"'${TMP_ROOT}/install-bin-2':"* ]] \
     || fail "an older haldir earlier on PATH still shadows the new install"
 [[ "$(grep -c '# haldir' "${FAKE_HOME}/.zshrc")" -eq 4 ]] || fail "repeated install duplicated the PATH line"
-pass "loopback --version 0.1.0 install, idempotency, and .zshrc PATH update for every directory"
+
+# 6b. AUDIT-07: safe quoting for special chars, trailing-slash dedup, and control-char rejection.
+SLASH_HOME="${TMP_ROOT}/home-slash"
+SLASH_BIN="${TMP_ROOT}/slash-bin"
+mkdir -p "${SLASH_HOME}"
+HOME="${SLASH_HOME}" SHELL="/bin/zsh" HALDIR_DOWNLOAD_BASE="${BASE_URL}" \
+    "${INSTALL_SH}" --version 0.1.0 --bin-dir "${SLASH_BIN}" >/dev/null
+HOME="${SLASH_HOME}" SHELL="/bin/zsh" HALDIR_DOWNLOAD_BASE="${BASE_URL}" \
+    "${INSTALL_SH}" --version 0.1.0 --bin-dir "${SLASH_BIN}/" >/dev/null
+[[ "$(grep -c '# haldir' "${SLASH_HOME}/.zshrc")" -eq 1 ]] || fail "trailing slash duplicated # haldir entry in .zshrc"
+[[ "$(grep -F '# haldir' "${SLASH_HOME}/.zshrc")" == "export PATH='${SLASH_BIN}':\"\$PATH\" # haldir" ]] \
+    || fail "trailing slash leaked into .zshrc PATH entry"
+SLASH_HOME2="${TMP_ROOT}/home-slash-in-path"
+mkdir -p "${SLASH_HOME2}"
+HOME="${SLASH_HOME2}" SHELL="/bin/zsh" PATH="${SLASH_BIN}/:${PATH}" HALDIR_DOWNLOAD_BASE="${BASE_URL}" \
+    "${INSTALL_SH}" --version 0.1.0 --bin-dir "${SLASH_BIN}/" >/dev/null
+[[ ! -f "${SLASH_HOME2}/.zshrc" ]] || fail "expected canonical PATH check to recognize trailing-slash BIN_DIR already on PATH"
+
+QUOTE_HOME="${TMP_ROOT}/home-quote"
+PWN_MARKER="${TMP_ROOT}/pwn-should-not-exist"
+QUOTE_BIN="${TMP_ROOT}/dir 'a\"b\$(touch ${PWN_MARKER})\`touch ${PWN_MARKER}\`\\x"
+mkdir -p "${QUOTE_HOME}"
+HOME="${QUOTE_HOME}" SHELL="/bin/sh" HALDIR_DOWNLOAD_BASE="${BASE_URL}" \
+    "${INSTALL_SH}" --version 0.1.0 --bin-dir "${QUOTE_BIN}" >/dev/null
+HOME="${QUOTE_HOME}" SHELL="/usr/bin/fish" HALDIR_DOWNLOAD_BASE="${BASE_URL}" \
+    "${INSTALL_SH}" --version 0.1.0 --bin-dir "${QUOTE_BIN}" >/dev/null
+sourced_path="$(sh -eu -c ". \"${QUOTE_HOME}/.profile\"; printf '%s' \"\$PATH\"")"
+[[ ! -e "${PWN_MARKER}" ]] || fail "sourcing .profile executed injected shell command from BIN_DIR!"
+[[ "${sourced_path}" == "${QUOTE_BIN}:"* ]] || fail "sourced .profile PATH did not preserve literal BIN_DIR: ${sourced_path}"
+fish_line="$(grep -F '# haldir' "${QUOTE_HOME}/.config/fish/config.fish" | tail -n 1)"
+[[ "${fish_line}" == *'\"'* && "${fish_line}" == *'\$('* && "${fish_line}" == *'\\x'* ]] \
+    || fail "config.fish did not escape quote/dollar/backslash properly: ${fish_line}"
+
+NL_HOME="${TMP_ROOT}/home-nl"
+mkdir -p "${NL_HOME}"
+NL_BIN="$(printf '%s/bad\ndir' "${TMP_ROOT}")"
+if HOME="${NL_HOME}" SHELL="/bin/sh" HALDIR_DOWNLOAD_BASE="${BASE_URL}" \
+    "${INSTALL_SH}" --version 0.1.0 --bin-dir "${NL_BIN}" >/dev/null 2>"${TMP_ROOT}/nl-bin.err"; then
+    fail "expected newline in --bin-dir to be rejected by update_shell_path"
+fi
+grep -qF "control or newline" "${TMP_ROOT}/nl-bin.err" || fail "unexpected control-char error: $(cat "${TMP_ROOT}/nl-bin.err")"
+pass "loopback --version 0.1.0 install, idempotency, safe quoting, trailing-slash dedup, and control-char rejection"
 
 # latest redirect + --no-modify-path.
 FAKE_HOME2="${TMP_ROOT}/home2"
@@ -488,7 +529,7 @@ KEEP_BIN_DIR="${TMP_ROOT}/keep-prev-bin"
 mkdir -p "${KEEP_BIN_DIR}"
 printf '#!/bin/sh\necho "haldir 0.0.9"\n' > "${KEEP_BIN_DIR}/haldir.prev"
 chmod 0755 "${KEEP_BIN_DIR}/haldir.prev"
-for broken in 'exit 1' 'exit 0'; do
+for broken in 'exit 1' 'exit 0' 'echo "haldir broken"; exit 1'; do
     printf '#!/bin/sh\n%s\n' "${broken}" > "${KEEP_BIN_DIR}/haldir"
     chmod 0755 "${KEEP_BIN_DIR}/haldir"
     "${INSTALL_SH}" --offline-dir "${OFFLINE_GOOD}" --no-modify-path --bin-dir "${KEEP_BIN_DIR}" >/dev/null
@@ -554,6 +595,35 @@ grep -qF "mode-0600 safe" <<<"${doc_ok_out}" || fail "--doctor did not confirm m
 if grep -qF "Insecure key permissions" "${TMP_ROOT}/doc-clean.err"; then
     fail "--doctor falsely warned on mode 0600 key"
 fi
+
+# AUDIT-08: [storage] # comment + single-quoted sqlite_path, 0700 key rejection, peer/sentinel key audit, and metrics probe.
+DOC_SINGLE_CFG="${TMP_ROOT}/doctor-single-quote.toml"
+cat > "${DOC_SINGLE_CFG}" <<EOF
+mode = "standalone"
+
+[storage] # inline comment
+sqlite_path = '${DOC_DATA}/haldir.db'
+EOF
+chmod 0700 "${DOC_DATA}/haldir-node.key"
+(cd "${DOC_CWD}" && "${INSTALL_SH}" --doctor --bin-dir "${DOC_BIN}" --config "${DOC_SINGLE_CFG}" >/dev/null 2>"${TMP_ROOT}/doc-0700.err")
+grep -qF "Insecure key permissions" "${TMP_ROOT}/doc-0700.err" || fail "--doctor did not warn on mode 0700 key or failed to parse single-quoted sqlite_path"
+chmod 0600 "${DOC_DATA}/haldir-node.key"
+
+touch "${DOC_DATA}/haldir-peer.key" "${DOC_DATA}/haldir-sentinel.key"
+chmod 0644 "${DOC_DATA}/haldir-peer.key" "${DOC_DATA}/haldir-sentinel.key"
+(cd "${DOC_CWD}" && "${INSTALL_SH}" --doctor --bin-dir "${DOC_BIN}" --config "${DOC_SINGLE_CFG}" >/dev/null 2>"${TMP_ROOT}/doc-extra-keys.err")
+grep -qF "haldir-peer.key" "${TMP_ROOT}/doc-extra-keys.err" || fail "--doctor did not audit haldir-peer.key"
+grep -qF "haldir-sentinel.key" "${TMP_ROOT}/doc-extra-keys.err" || fail "--doctor did not audit haldir-sentinel.key"
+chmod 0600 "${DOC_DATA}/haldir-peer.key"
+chmod 0640 "${DOC_DATA}/haldir-sentinel.key"
+(cd "${DOC_CWD}" && "${INSTALL_SH}" --doctor --bin-dir "${DOC_BIN}" --config "${DOC_SINGLE_CFG}" >/dev/null 2>"${TMP_ROOT}/doc-extra-clean.err")
+if grep -qF "Insecure key permissions" "${TMP_ROOT}/doc-extra-clean.err"; then
+    fail "--doctor falsely warned on 0600 haldir-peer.key / 0640 haldir-sentinel.key: $(cat "${TMP_ROOT}/doc-extra-clean.err")"
+fi
+chmod 0700 "${DOC_DATA}/haldir-sentinel.key"
+(cd "${DOC_CWD}" && "${INSTALL_SH}" --doctor --bin-dir "${DOC_BIN}" --config "${DOC_SINGLE_CFG}" >/dev/null 2>"${TMP_ROOT}/doc-sentinel-0700.err")
+grep -qF "haldir-sentinel.key" "${TMP_ROOT}/doc-sentinel-0700.err" || fail "--doctor did not reject mode 0700 haldir-sentinel.key"
+chmod 0600 "${DOC_DATA}/haldir-sentinel.key"
 
 if (cd "${DOC_CWD}" && "${INSTALL_SH}" --doctor --bin-dir "${DOC_BIN}" --config "${DOC_BAD_CFG}" >/dev/null 2>&1); then
     fail "expected --doctor with invalid config to exit 1"
@@ -687,10 +757,13 @@ assert_json_error "download answered with 404" "installer stopped with exit code
     env HALDIR_DOWNLOAD_BASE="${BASE_URL}" "${INSTALL_SH}" --version 9.9.9
 pass "--json verified for install, offline-dir, rollback, doctor (ok+err), dry-run, uninstall, escaping, and failures"
 
-# 14b. --profile auto resolution + --dry-run --profile auto.
+# 14b. --profile auto resolution + --dry-run --profile auto / --auto --dry-run.
 auto_dry_out="$("${INSTALL_SH}" --dry-run --profile auto --version 0.1.0 --bin-dir "${TMP_ROOT}/dry-prof-auto")"
 grep -qF "Profile" <<<"${auto_dry_out}" || fail "--dry-run --profile auto missing Profile line"
 grep -qF "(auto-detected)" <<<"${auto_dry_out}" || fail "--dry-run --profile auto missing '(auto-detected)'"
+auto_flag_dry_out="$(env -u HALDIR_PROFILE "${INSTALL_SH}" --auto --dry-run --version 0.1.0 --bin-dir "${TMP_ROOT}/dry-auto-flag")"
+grep -qF "Profile" <<<"${auto_flag_dry_out}" || fail "--auto --dry-run missing Profile step"
+grep -qF "(auto-detected)" <<<"${auto_flag_dry_out}" || fail "--auto --dry-run missing '(auto-detected)'"
 
 auto_json="$(HALDIR_PROFILE="auto" "${INSTALL_SH}" --dry-run --version 0.1.0 --bin-dir "${TMP_ROOT}/dry-prof-auto-json" --json)"
 python3 - "${auto_json}" <<'PY'
@@ -776,9 +849,12 @@ for token in '@haldir_check' 'forward_auth @haldir_check 127.0.0.1:9091' 'uri /_
 done
 
 traefik_snip="$("${INSTALL_SH}" --print-proxy traefik)"
-for token in '127.0.0.1:9091/_haldir/check?tarpit_status=418' 'authResponseHeaders:' '- "Link"' '- "X-Request-Id"' 'haldir-tarpit-svc' '127.0.0.1:8080' 'does NOT fail open' 'X-Original-URI: ""' 'X-Original-Method: ""' 'app-websocket-router:' 'Connection: "Upgrade"'; do
+for token in '127.0.0.1:9091/_haldir/check?tarpit_status=418' 'authResponseHeaders:' '- "X-Request-Id"' 'haldir-tarpit-svc' '127.0.0.1:8080' 'does NOT fail open' 'X-Real-IP: ""' 'X-Original-URI: ""' 'X-Original-Method: ""' 'app-websocket-router:' 'Connection: "Upgrade"'; do
     grep -qF -- "${token}" <<<"${traefik_snip}" || fail "--print-proxy traefik missing '${token}'"
 done
+if grep -qF -- '- "Link"' <<<"${traefik_snip}"; then
+    fail "--print-proxy traefik must not copy Link via forwardAuth.authResponseHeaders"
+fi
 
 envoy_snip="$("${INSTALL_SH}" --print-proxy envoy)"
 for token in 'failure_mode_allow: true' 'envoy.filters.http.ext_authz' 'http://127.0.0.1:9091' 'path_prefix: /_haldir/check' 'allowed_upstream_headers:' 'allowed_client_headers_on_success:' 'exact: link' 'exact: x-request-id' 'port_value: 9091' 'port_value: 8080' 'upgrade_type: websocket'; do
@@ -789,7 +865,7 @@ if grep -qE 'allowed_client_headers:|exact:[[:space:]]*x-haldir-(decision|action
 fi
 
 haproxy_snip="$("${INSTALL_SH}" --print-proxy haproxy)"
-for token in '127.0.0.1:9091' '127.0.0.1:8080' 'send-proxy-v2' 'deny_status 403' 'http-response add-header Link' 'http-response set-header X-Request-Id' 'httpclient.retries 0' 'http-reuse never' '#lua core.register_action("haldir_check"' 'headers["x-original-method"] = { txn.sf:method() }' 'http-request set-header Connection Upgrade if' 'timeout tunnel  1h'; do
+for token in '127.0.0.1:9091' '127.0.0.1:8080' 'send-proxy-v2 check check-send-proxy' 'deny_status 403' 'http-response add-header Link' 'http-response set-header X-Request-Id' 'httpclient.retries 0' 'http-reuse never' '#lua core.register_action("haldir_check"' 'headers["x-original-method"] = { txn.sf:method() }' 'http-request set-header Connection Upgrade if' 'timeout tunnel  1h'; do
     grep -qF -- "${token}" <<<"${haproxy_snip}" || fail "--print-proxy haproxy missing '${token}'"
 done
 
@@ -873,19 +949,73 @@ PROXY_NONE_DIR="${TMP_ROOT}/proxy-none"
 "${INSTALL_SH}" --dry-run --proxy none --proxy-out "${PROXY_NONE_DIR}" --version 0.1.0 >/dev/null
 [[ ! -e "${PROXY_NONE_DIR}/nginx.conf" ]] || fail "--proxy none --proxy-out unexpectedly wrote nginx.conf"
 
-for pair in "nginx:nginx" "caddy:caddy" "apache2:apache" "httpd:apache" "traefik:traefik" "haproxy:haproxy" "envoy:envoy" "kubectl:k8s"; do
+for pair in "nginx:nginx" "caddy:caddy" "apache2:apache" "httpd:apache" "traefik:traefik" "haproxy:haproxy" "envoy:envoy" "kubectl:k8s" "kubelet:k8s"; do
     cmd_name="${pair%%:*}"
     exp_proxy="${pair##*:}"
     stub_dir="${TMP_ROOT}/stub-${cmd_name}"
     mkdir -p "${stub_dir}"
     printf '#!/bin/sh\nexit 0\n' > "${stub_dir}/${cmd_name}"
     chmod 0755 "${stub_dir}/${cmd_name}"
-    got_proxy="$(sh -eu -c ". \"${INSTALL_LIB}\"; PATH=\"${stub_dir}\"; detect_proxy")"
+    got_proxy="$(sh -eu -c ". \"${INSTALL_LIB}\"; PATH=\"${stub_dir}\"; HALDIR_DETECT_ROOT=\"${DETECT_EMPTY}\"; detect_proxy")"
     [[ "${got_proxy}" == "${exp_proxy}" ]] || fail "detect_proxy with '${cmd_name}' returned '${got_proxy}', expected '${exp_proxy}'"
 done
-got_none="$(sh -eu -c ". \"${INSTALL_LIB}\"; PATH=\"${DETECT_EMPTY}\"; detect_proxy")"
+# AUDIT-06: caddy precedes nginx (matching stack_detect.rs), and config files/dirs detect proxies when PATH is empty.
+stub_both="${TMP_ROOT}/stub-caddy-nginx"
+mkdir -p "${stub_both}"
+for c in caddy nginx; do
+    printf '#!/bin/sh\nexit 0\n' > "${stub_both}/${c}"
+    chmod 0755 "${stub_both}/${c}"
+done
+got_prec="$(sh -eu -c ". \"${INSTALL_LIB}\"; PATH=\"${stub_both}\"; HALDIR_DETECT_ROOT=\"${DETECT_EMPTY}\"; detect_proxy")"
+[[ "${got_prec}" == "caddy" ]] || fail "detect_proxy with both caddy and nginx returned '${got_prec}', expected 'caddy'"
+
+for pair in \
+    "etc/caddy/Caddyfile:file:caddy" \
+    "etc/nginx/nginx.conf:file:nginx" \
+    "etc/apache2/apache2.conf:file:apache" \
+    "etc/httpd/conf/httpd.conf:file:apache" \
+    "etc/traefik:dir:traefik" \
+    "etc/haproxy/haproxy.cfg:file:haproxy" \
+    "etc/envoy:dir:envoy" \
+    "etc/kubernetes:dir:k8s"
+do
+    rel_path="${pair%%:*}"
+    rest="${pair#*:}"
+    kind="${rest%%:*}"
+    exp_proxy="${rest##*:}"
+    cfg_root="${TMP_ROOT}/detect-proxy-${exp_proxy}-$(echo "${rel_path}" | tr '/.' '__')"
+    if [[ "${kind}" == "dir" ]]; then
+        mkdir -p "${cfg_root}/${rel_path}"
+    else
+        mkdir -p "$(dirname "${cfg_root}/${rel_path}")"
+        : > "${cfg_root}/${rel_path}"
+    fi
+    got_cfg_proxy="$(sh -eu -c ". \"${INSTALL_LIB}\"; PATH=\"${DETECT_EMPTY}\"; HALDIR_DETECT_ROOT=\"${cfg_root}\"; detect_proxy")"
+    [[ "${got_cfg_proxy}" == "${exp_proxy}" ]] || fail "detect_proxy with '${rel_path}' returned '${got_cfg_proxy}', expected '${exp_proxy}'"
+done
+got_none="$(sh -eu -c ". \"${INSTALL_LIB}\"; PATH=\"${DETECT_EMPTY}\"; HALDIR_DETECT_ROOT=\"${DETECT_EMPTY}\"; detect_proxy")"
 [[ "${got_none}" == "none" ]] || fail "detect_proxy with empty PATH returned '${got_none}', expected 'none'"
-pass "--proxy all --proxy-out wrote all 6 verified snippets + detect_proxy() verified for all 6 proxies & none"
+
+# AUDIT-06: provision_systemd with --auto omits --profile unless explicitly set.
+AUTO_INIT_DIR="${TMP_ROOT}/auto-init-test"
+mkdir -p "${AUTO_INIT_DIR}/bin" "${AUTO_INIT_DIR}/etc" "${AUTO_INIT_DIR}/data"
+cat > "${AUTO_INIT_DIR}/bin/haldir" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" > "${HALDIR_RECORD_ARGS}"
+exit 0
+EOF
+chmod 0755 "${AUTO_INIT_DIR}/bin/haldir"
+AUTO_STUBS="id() { echo 0; }; systemctl() { :; }; ensure_systemd_user() { :; }; chown() { :; }; chmod() { :; }; install() { :; }; write_proxy_snippets() { :; }; write_systemd_unit() { :; }; sync_nftables_dropin() { :; }; remove_nftables_table() { :; }; check_systemd_health() { :; }; TARGET_OS=linux; TARGET_BIN=\"${AUTO_INIT_DIR}/bin/haldir\"; SYSTEMD_CONFIG_DIR=\"${AUTO_INIT_DIR}/etc\"; SYSTEMD_CONFIG=\"${AUTO_INIT_DIR}/etc/haldir.toml\"; SYSTEMD_DATA_DIR=\"${AUTO_INIT_DIR}/data\"; SYSTEMD_UNIT=\"${AUTO_INIT_DIR}/haldir.service\""
+HALDIR_RECORD_ARGS="${AUTO_INIT_DIR}/args-auto" sh -eu -c ". \"${INSTALL_LIB}\"; ${AUTO_STUBS}; provision_systemd" sh --auto --systemd --bin-dir "${AUTO_INIT_DIR}/bin" >/dev/null
+auto_args="$(cat "${AUTO_INIT_DIR}/args-auto")"
+if grep -q -- '--profile' <<<"${auto_args}"; then
+    fail "provision_systemd --auto passed --profile unexpectedly: ${auto_args}"
+fi
+grep -q -- 'init --auto ' <<<"${auto_args}" || fail "provision_systemd --auto missed 'init --auto': ${auto_args}"
+HALDIR_RECORD_ARGS="${AUTO_INIT_DIR}/args-explicit" sh -eu -c ". \"${INSTALL_LIB}\"; ${AUTO_STUBS}; provision_systemd" sh --auto --profile wordpress --systemd --bin-dir "${AUTO_INIT_DIR}/bin" >/dev/null
+explicit_args="$(cat "${AUTO_INIT_DIR}/args-explicit")"
+grep -q -- '--profile wordpress' <<<"${explicit_args}" || fail "provision_systemd --auto --profile wordpress did not pass --profile: ${explicit_args}"
+pass "--proxy all --proxy-out, detect_proxy() parity with stack_detect.rs, and --auto init --profile omission"
 
 # 14e. Zero-friction PATH hint and --systemd Next-Steps UX.
 PATH_HINT_HOME="${TMP_ROOT}/path-hint-home"
@@ -996,10 +1126,22 @@ foreign_out="$(sh -eu -c ". \"${INSTALL_LIB}\"; QUIET=0; sleep() { :; }; check_s
 if grep -qF "haldir.service active" <<<"${foreign_out}"; then
     fail "check_systemd_health accepted another service on the admin port: ${foreign_out}"
 fi
+# AUDIT-08: --doctor metrics probe uses probe_http_ok (--noproxy + haldir_runtime_up check).
+DOC_METRICS_CFG="${TMP_ROOT}/doctor-metrics.toml"
+cat > "${DOC_METRICS_CFG}" <<EOF
+mode = "standalone"
+[http]
+admin_listen_addr = "127.0.0.1:${HEALTH_PORT}"
+EOF
+doc_foreign_out="$(http_proxy="http://127.0.0.1:1" "${INSTALL_SH}" --doctor --bin-dir "${DOC_BIN}" --config "${DOC_METRICS_CFG}")"
+grep -qF "not reachable" <<<"${doc_foreign_out}" || fail "--doctor accepted foreign 200 service on metrics port: ${doc_foreign_out}"
+printf 'metrics_only' > "${HEALTH_MODE_FILE}"
+doc_real_out="$(http_proxy="http://127.0.0.1:1" "${INSTALL_SH}" --doctor --bin-dir "${DOC_BIN}" --config "${DOC_METRICS_CFG}")"
+grep -qF "reachable (http://127.0.0.1:${HEALTH_PORT}/metrics)" <<<"${doc_real_out}" || fail "--doctor failed metrics probe with http_proxy set: ${doc_real_out}"
 kill "${HEALTH_PID}" 2>/dev/null || true
 wait "${HEALTH_PID}" 2>/dev/null || true
 HEALTH_PID=""
-pass "check_systemd_health probes /healthz first with /metrics fallback"
+pass "check_systemd_health and --doctor probe /healthz & /metrics with haldir_runtime_up body check and proxy bypass"
 
 # 14g. A service that never answers is a failed install: JSON status, stderr and exit code all say so.
 # Only the parts that need root and systemd are replaced; the health probe and main are the real ones.
@@ -1121,6 +1263,52 @@ printf 'ExecStart=%s run --config x\n' "${NFT_DIR}/haldir" > "${NFT_DIR}/haldir.
 left="$(nft_run "SYSTEMD_UNIT=\"${NFT_DIR}/haldir.service\"; DO_SYSTEMD=0; TARGET_BIN=\"${NFT_DIR}/haldir\"; PREV_BIN=\"${NFT_DIR}/haldir.prev\"; do_uninstall" 2>&1)"
 grep -q 'cannot start without' <<<"${left}" || fail "--uninstall without --systemd says nothing about the service it leaves behind: ${left}"
 pass "CAP_NET_ADMIN only from a drop-in for the nftables backend"
+
+# 14i. AUDIT-05 (macOS fail-fast without HALDIR_DOWNLOAD_BASE) & AUDIT-12 (BusyBox wget detection).
+STUB_DARWIN="${TMP_ROOT}/stub-darwin"
+mkdir -p "${STUB_DARWIN}"
+cat > "${STUB_DARWIN}/uname" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+    -s) echo Darwin ;;
+    -m) echo arm64 ;;
+    *) /usr/bin/uname "$@" ;;
+esac
+EOF
+chmod 0755 "${STUB_DARWIN}/uname"
+if env -u HALDIR_DOWNLOAD_BASE PATH="${STUB_DARWIN}:${PATH}" \
+    "${INSTALL_SH}" --no-modify-path --bin-dir "${TMP_ROOT}/darwin-fail-bin" >/dev/null 2>"${TMP_ROOT}/darwin-fail.err"; then
+    fail "expected Darwin release download without HALDIR_DOWNLOAD_BASE to fail fast"
+fi
+grep -qF -- "--from-source" "${TMP_ROOT}/darwin-fail.err" || fail "Darwin fail-fast error did not suggest --from-source: $(cat "${TMP_ROOT}/darwin-fail.err")"
+darwin_json_rc=0
+darwin_json="$(env -u HALDIR_DOWNLOAD_BASE PATH="${STUB_DARWIN}:${PATH}" \
+    "${INSTALL_SH}" --no-modify-path --bin-dir "${TMP_ROOT}/darwin-fail-bin" --json 2>/dev/null)" || darwin_json_rc=$?
+[[ "${darwin_json_rc}" -ne 0 ]] || fail "expected Darwin --json fail-fast to exit non-zero"
+assert_json_payload "darwin fail-fast --json" "${darwin_json}" "status=error" "prefix:error:prebuilt GitHub Releases target Linux only"
+
+STUB_BB="${TMP_ROOT}/stub-busybox-wget"
+mkdir -p "${STUB_BB}"
+for tool in grep awk tr tail; do
+    ln -s "$(command -v "${tool}")" "${STUB_BB}/${tool}"
+done
+cat > "${STUB_BB}/wget" <<'EOF'
+#!/bin/sh
+echo "BusyBox v1.36.1 multi-call binary." >&2
+exit 1
+EOF
+chmod 0755 "${STUB_BB}/wget"
+if sh -eu -c ". \"${INSTALL_LIB}\"; PATH=\"${STUB_BB}\"; ALLOW_HTTP=0; fetch_file https://example.invalid/a \"${TMP_ROOT}/bb.out\"" >/dev/null 2>"${TMP_ROOT}/bb-fetch.err"; then
+    fail "expected BusyBox wget fetch_file to fail cleanly"
+fi
+grep -qF "curl or GNU wget is required for HTTPS-only release downloads" "${TMP_ROOT}/bb-fetch.err" \
+    || fail "unexpected BusyBox wget fetch_file error: $(cat "${TMP_ROOT}/bb-fetch.err")"
+if sh -eu -c ". \"${INSTALL_LIB}\"; PATH=\"${STUB_BB}\"; ALLOW_HTTP=0; resolve_tag latest" >/dev/null 2>"${TMP_ROOT}/bb-tag.err"; then
+    fail "expected BusyBox wget resolve_tag to fail cleanly"
+fi
+grep -qF "curl or GNU wget is required for HTTPS-only release downloads" "${TMP_ROOT}/bb-tag.err" \
+    || fail "unexpected BusyBox wget resolve_tag error: $(cat "${TMP_ROOT}/bb-tag.err")"
+pass "Darwin fail-fast on default GitHub Releases and BusyBox wget rejection verified"
 
 # 15. Real --from-source install into temp --bin-dir (optional skip via HALDIR_TEST_SKIP_SOURCE=1).
 if [[ "${HALDIR_TEST_SKIP_SOURCE:-0}" != "1" ]]; then

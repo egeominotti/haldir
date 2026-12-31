@@ -44,38 +44,53 @@ fn value(sign: u8) -> Option<u8> {
     ALPHABET.iter().position(|&known| known == sign).and_then(|at| u8::try_from(at).ok())
 }
 
-/// A token as one key of the ring reads it.
-struct Reading<'a> { version: u8, id: CanaryId, secret: &'a [u8; 32] }
-
 /// A text that may be a token. Its MAC has not been looked at.
 pub(super) struct Candidate<'a> {
+    keyring: &'a KeyRing,
+    first: u8,
+    hidden: CanaryId,
     mac: [u8; STATELESS_MAC_LEN],
-    /// In the form of today and in the old one. By chance a token can look like both.
-    readings: [Option<Reading<'a>>; 2],
+    last_spare: u8,
 }
 
 impl<'a> Candidate<'a> {
     pub(super) fn read(keyring: &'a KeyRing, text: &str) -> Option<Self> {
         let token: &[u8; STATELESS_TOKEN_B64_LEN] = text.as_bytes().try_into().ok()?;
         let last = value(*token.last()?)?;
+        let last_spare = last & SPARE;
         let mut whole = *token;
         *whole.last_mut()? = *ALPHABET.get(usize::from(last & !SPARE))?;
         let (first, hidden, mac) = parse_stateless_frame_bytes(&whole)?;
-        let today = keyring.keys().find_map(|(version, secret)| {
+        let matches_new = keyring.keys().any(|(version, secret)| {
             let (head, spare) = mask(secret, &mac);
-            let (found, id) = turn(head, first, hidden);
-            (found == version && spare == last & SPARE).then_some(Reading { version, id, secret })
+            let (found, _) = turn(head, first, hidden);
+            found == version && spare == last_spare
         });
-        let old = if last & SPARE == 0 { keyring.secret_for_version(first) } else { None };
-        let old = old.map(|secret| Reading { version: first, id: hidden, secret });
-        (today.is_some() || old.is_some()).then_some(Self { mac, readings: [today, old] })
+        let matches_old = last_spare == 0 && keyring.secret_for_version(first).is_some();
+        (matches_new || matches_old).then_some(Self { keyring, first, hidden, mac, last_spare })
     }
 
     /// The id, if the token was minted for this kind and this scope.
     pub(super) fn verify(&self, kind: CanaryKind, scope: &str) -> Option<CanaryId> {
-        self.readings.iter().flatten().find_map(|Reading { version, id, secret }| {
-            let mac = compute_stateless_mac(secret, *version, kind, *id, scope)?;
-            bool::from(self.mac.ct_eq(&mac)).then_some(*id)
-        })
+        for (version, secret) in self.keyring.keys() {
+            let (head, spare) = mask(secret, &self.mac);
+            let (found, id) = turn(head, self.first, self.hidden);
+            if found == version
+                && spare == self.last_spare
+                && let Some(mac) = compute_stateless_mac(secret, version, kind, id, scope)
+                && bool::from(self.mac.ct_eq(&mac))
+            {
+                return Some(id);
+            }
+        }
+        if self.last_spare == 0
+            && let Some(secret) = self.keyring.secret_for_version(self.first)
+            && let Some(mac) =
+                compute_stateless_mac(secret, self.first, kind, self.hidden, scope)
+            && bool::from(self.mac.ct_eq(&mac))
+        {
+            return Some(self.hidden);
+        }
+        None
     }
 }

@@ -239,3 +239,49 @@ pub(super) enum StoreMsg {
         reply: Reply<()>,
     },
 }
+
+impl StoreMsg {
+    pub(super) fn fail(self, err: StorageError) {
+        match self {
+            Self::UpsertActor { reply, .. }
+            | Self::UpsertSession { reply, .. }
+            | Self::RecordPeerSyncDurable { reply, .. }
+            | Self::SettleReleases { reply, .. }
+            | Self::RecordLlmCall { reply, .. }
+            | Self::SaveRuntimeCounters { reply, .. }
+            | Self::AckOutbox { reply, .. }
+            | Self::NackOutbox { reply, .. }
+            | Self::SaveVfsOverlay { reply, .. }
+            | Self::SaveCanary { reply, .. }
+            | Self::Shutdown { reply } => reply.send(Err(err)),
+            Self::RecordTripAtomic(first) => first.reply.send(Err(err)),
+            Self::GetActor { reply, .. } => reply.send(Err(err)),
+            Self::LoadOffenses { reply, .. } => reply.send(Err(err)),
+            Self::ClaimPendingOutbox { reply, .. }
+            | Self::ClaimUntried { reply, .. }
+            | Self::ListOwnBans { reply, .. } => reply.send(Err(err)),
+            Self::ListActiveDeliveredEnforcements { reply, .. } => reply.send(Err(err)),
+            Self::ListActiveEnforcements { reply, .. } => reply.send(Err(err)),
+            Self::Unban { reply, .. }
+            | Self::CorrectFutureDates { reply, .. }
+            | Self::RequeueDeadLetterOutbox { reply, .. }
+            | Self::RequeueUnexpiredDeadLetters { reply, .. } => reply.send(Err(err)),
+            Self::LoadUnbans { reply, .. } => reply.send(Err(err)),
+            Self::ConfirmCommand { reply, .. } | Self::RevokeCanary { reply, .. } => reply.send(Err(err)),
+            Self::DueReleases { reply, .. } | Self::ReleasesOf { reply, .. } => reply.send(Err(err)),
+            Self::LoadRuntimeCounters { reply } => reply.send(Err(err)),
+            Self::ListDeadLetterOutbox { reply, .. } => reply.send(Err(err)),
+            Self::LoadVfsOverlay { reply, .. } => reply.send(Err(err)),
+            Self::LoadActiveCanaries { reply } | Self::LoadAllCanaries { reply, .. } => reply.send(Err(err)),
+            Self::PruneExpired { reply, .. } => reply.send(Err(err)),
+            Self::PruneExcessEvents { reply, .. }
+            | Self::CountEndedBans { reply, .. }
+            | Self::BusyTimeoutMs { reply } => reply.send(Err(err)),
+            Self::ListAuditEvents { reply, .. } => reply.send(Err(err)),
+            Self::LoadEvents { reply, .. } | Self::LoadEventsOf { reply, .. } => reply.send(Err(err)),
+            Self::LoadBansOf { reply, .. } => reply.send(Err(err)),
+            Self::LoadTakers { reply, .. } => reply.send(Err(err)),
+            Self::CountRows { reply } => reply.send(Err(err)),
+        }
+    }
+}

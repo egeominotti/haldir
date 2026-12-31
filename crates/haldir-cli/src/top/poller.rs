@@ -8,7 +8,7 @@ use super::actions::execute_requeue_dead_letters;
 use super::bans::BanIndex;
 use super::client::{now_unix_ms, poll_metrics};
 use super::discovery::{DiscoveredConfig, read_saved_bans};
-use super::live_bans::poll_live_bans;
+use super::live_bans::poll_live_bans_with_secret;
 use super::state::{BanRow, MetricsSnapshot};
 use super::story::{Story, Subject};
 use super::teller::read_story;
@@ -178,7 +178,7 @@ pub(crate) async fn poll_once(
     let (online, metrics, error_note) = poll_metrics(&cfg.metrics_url).await;
     let sampled_at_ms = now_unix_ms();
     let live_bans = if online {
-        poll_live_bans(&cfg.admin_base_url(), sampled_at_ms).await
+        poll_live_bans_with_secret(&cfg.admin_base_url(), cfg.ingest_secret_env.as_deref(), sampled_at_ms).await
     } else {
         Err("the daemon does not answer".to_owned())
     };

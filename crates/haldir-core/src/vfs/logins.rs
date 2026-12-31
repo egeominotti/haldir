@@ -58,7 +58,10 @@ impl Session {
 
 /// The day on which the login log begins anew, a Sunday as 1970-01-04.
 pub(super) fn week_of(now: Moment) -> Moment {
-    Moment::at((now.secs() / DAY).saturating_sub(3) / 7 * 7 * DAY + 3 * DAY)
+    if now.secs() < 3 * DAY {
+        return Moment::at(0);
+    }
+    Moment::at((now.secs() / DAY - 3) / 7 * 7 * DAY + 3 * DAY)
 }
 
 /// The first day of the month, on which the file behind `last` begins anew.
@@ -106,7 +109,7 @@ impl ShellHost {
                     port: u16::try_from(part("port", 40_000, 60_999)).unwrap_or(40_000),
                     key: Some(self.key_of(address)),
                     start,
-                    ms: (start.secs() * 1_000, end.secs() * 1_000),
+                    ms: (start.secs().saturating_mul(1_000), end.secs().saturating_mul(1_000)),
                     end: Some(end).filter(|end| *end <= now),
                     active: start.after(part("last line", 0, end.secs() - start.secs())).min(now),
                     terminal: Some(0),
@@ -128,13 +131,14 @@ impl ShellHost {
     pub(super) fn sessions(&self, others: &[Login], now: Moment, has_terminal: bool) -> Vec<Session> {
         // Everybody comes once within 13 days, so that there always is a last one.
         let shown = week_of(now).min(month_of(now)).before(13 * DAY);
-        let mut all = self.colleagues(shown.min(self.boot), now);
+        let mut all = self.colleagues(shown.min(self.boot).max(now.before(180 * DAY)), now);
         let secs = |ms: u64| Moment::at(ms / 1_000);
         for login in others.iter().filter(|login| (self.boot..=now).contains(&secs(login.since_ms))) {
             let start = secs(login.since_ms);
+            let until_ms = login.until_ms.map(|ms| ms.max(login.since_ms));
             all.push(Session {
                 user: login.user.clone(), from: login.address, port: login.port, key: login.key.clone(),
-                start, ms: (login.since_ms, login.until_ms.unwrap_or(u64::MAX)), end: login.until_ms.map(secs).filter(|end| *end <= now), active: secs(login.active_ms).clamp(start, now.max(start)),
+                start, ms: (login.since_ms, until_ms.unwrap_or(u64::MAX)), end: until_ms.map(secs).filter(|end| *end <= now).map(|end| end.max(start)), active: secs(login.active_ms).clamp(start, now.max(start)),
                 terminal: login.has_terminal.then_some(0),
                 is_own: false, number: 0, pid: 0, manager: (0, start),
             });

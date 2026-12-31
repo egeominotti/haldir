@@ -2,6 +2,17 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Production Hardening Audit (`v0.3.20`)
+
+Ten parallel read-only audit agents inspected all 15 Rust crates, deploy templates, scripts, fuzz targets, TLA+ models, and workflows; nine parallel TDD fix agents closed every confirmed finding; and three independent adversarial second-pass reviewers audited the full diff and caught 16 more edge cases before release. All user-visible changes are in `CHANGELOG.md`.
+
+- **Raw HTTP request targets can carry `#` past reverse proxies.** Stripping `#...` in `split_uri_path_query` let `forward_auth` bypass WAF, query canaries, and `wp_users_decoy`. Inspect the exact raw target (both origin-form and `http://host#...`).
+- **Second-pass adversarial review of our own fixes paid off immediately.** It caught: `ops_peer.rs` leaving stale non-NULL `trip_id` on `ON CONFLICT DO UPDATE`; cross-token bash quote splices (`'import s'ocket`); JSON comment newline smuggling; MySQL 5-digit `/*!100001=1*/` vs MariaDB 6-digit conditional comments; `..%5c` in `is_file_browser_path`; `//...\n` comments in `javascript:` URIs; Linux `umask(0o117)` thread-race breaking concurrent `mkdir`; `step_delayed_tail` O(N^2) on 1-byte delayed chunks; unthrottled initial checkpoint write retries in Tetragon; `pages.yml` missing `pages: read` on `build`; and copying multicall `/bin/sleep` in a Linux CI test.
+- **Process-wide `umask` on Linux needs a mutex, an RAII drop guard, and `0o007` (not `0o117`).** Stripping owner `+x` breaks concurrent `mkdir`/`tempdir` on parallel threads; `umask(0o007)` prevents any world-access window while `set_permissions(0o660)` removes unused execute bits.
+- **WebSocket upgrades finish `hyper`'s HTTP/1.1 connection future at `101`.** Connection permits, `max_connections_per_ip`, PROXY v2 guards, and graceful shutdown must move into `ConnGuards` kept alive by `OpenRequest`, and `AppSocket`'s write-discard workaround must stay off for WebSocket tunnels.
+- **Every `await` on untrusted QUIC/HTTP3 framing needs a timeout.** Both `h3::server::builder().build()` (`initial_max_streams_uni = 0`) and QPACK `HeaderTooLong` `head.resolve()` (`initial_max_stream_data_bidi_local = 0`) could hang indefinitely while keeping connection slots pinned.
+- **Every `fetch_update` call was replaced with equivalent `compare_exchange_weak` CAS loops** so `cargo clippy --workspace --all-targets -- -D warnings` passes with zero warnings on both MSRV Rust `1.98` (CI) and Rust `1.101+`.
+
 ## Decoys That Hold (`v0.3.19`)
 
 Design: `docs/superpowers/specs/2026-12-30-decoys-that-hold-design.md`. Three steps: not recognisable, keys of one's own, a way deeper in.

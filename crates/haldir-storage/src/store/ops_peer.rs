@@ -43,6 +43,9 @@ pub(super) fn op_record_peer_sync_durable(
                 next_attempt_ms, last_error, created_at_ms, ttl_secs
              ) VALUES (NULL, ?1, ?2, 'delivered', 0, ?3, NULL, ?3, ?4)
              ON CONFLICT(idempotency_key) DO UPDATE SET
+                trip_id = NULL,
+                tried_for_ms = NULL,
+                accepted_by = NULL,
                 action_json = excluded.action_json,
                 status = 'delivered',
                 attempts = 0,

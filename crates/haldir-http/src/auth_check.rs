@@ -45,14 +45,14 @@ pub(crate) fn build_control_admin_router(state: HttpState) -> Router {
     let base = Router::new()
         .route("/healthz", get(handle_healthz))
         .route("/readyz", get(handle_readyz));
-    mount_control_admin_routes(base)
+    mount_control_admin_routes(base, &state)
         .layer(axum::middleware::from_fn(admin_security_guard))
         .with_state(state)
 }
 
 /// Builds the combined backward-compat admin/sidecar router used when `http.check_listen_addr` is unset.
 pub(crate) fn build_admin_router(state: HttpState) -> Router {
-    let control = mount_control_admin_routes(Router::new())
+    let control = mount_control_admin_routes(Router::new(), &state)
         .route_layer(axum::middleware::from_fn(admin_security_guard));
     check_routes().merge(control).with_state(state)
 }
@@ -186,7 +186,11 @@ fn evaluate_check(
     }
     if policy.http.exploit_traps
         && !allowlisted
-        && let Some((kind, from_user_agent)) = detect_exploit_in_headers(&raw_uri, headers)
+        && let Some((kind, from_user_agent)) = detect_exploit_in_headers(&raw_uri, headers).or_else(|| {
+            (!path_invalid && raw_path.contains('#'))
+                .then(|| detect_exploit_in_headers(canonical.as_ref(), headers))
+                .flatten()
+        })
     {
         let enforce_actor = if from_user_agent { ActorKey::Ip(ctx.client_ip) } else { ctx.actor_key };
         let canary_match = exploit_trap_canary_match(state, kind);

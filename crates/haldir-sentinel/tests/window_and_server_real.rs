@@ -1046,3 +1046,110 @@ fn test_multi_worker_parity_and_heartbeat_barrier_ordering() {
     }
     assert_eq!(collected[0], collected[1], "workers=4 verdicts must match workers=1 bit-for-bit");
 }
+
+#[test]
+fn test_server_config_debug_redacts_secret() {
+    let secret = b"top-secret-verdict-hmac-key-2026".to_vec();
+    let cfg = SentinelServerConfig::new(std::path::PathBuf::from("/tmp/sentinel.sock"), secret);
+    let compact = format!("{cfg:?}");
+    let pretty = format!("{cfg:#?}");
+    for rendered in [&compact, &pretty] {
+        assert!(rendered.contains("<redacted>"), "Debug must redact secret: {rendered}");
+        assert!(!rendered.contains("116, 111, 112"), "Debug leaked raw secret bytes: {rendered}");
+        assert!(!rendered.contains("top-secret"), "Debug leaked raw secret text: {rendered}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cleanup_stale_socket_preserves_datagram_and_inaccessible_live_sockets() {
+    use std::os::unix::net::{UnixDatagram, UnixListener};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let model = small_model();
+    let shutdown = Arc::new(AtomicBool::new(true));
+
+    // 1. Live SOCK_DGRAM socket (connect with SOCK_STREAM yields EPROTOTYPE) must NOT be unlinked.
+    let dgram_path = dir.path().join("other-dgram.sock");
+    let _dgram = UnixDatagram::bind(&dgram_path).expect("bind dgram");
+    let cfg_dgram = SentinelServerConfig::new(dgram_path.clone(), b"secret-key-at-least-16-bytes".to_vec());
+    let err_dgram = run_unix_server(&cfg_dgram, &model, Arc::clone(&shutdown))
+        .expect_err("must refuse live datagram socket")
+        .to_string();
+    assert!(err_dgram.contains("in use"), "expected SocketInUse, got: {err_dgram}");
+    assert!(dgram_path.exists(), "must not unlink live datagram socket");
+
+    // 2. Live SOCK_STREAM socket with 0000 permissions (EACCES for non-root) must NOT be unlinked.
+    let locked_path = dir.path().join("locked-stream.sock");
+    let _locked = UnixListener::bind(&locked_path).expect("bind locked");
+    fs::set_permissions(&locked_path, fs::Permissions::from_mode(0o000)).expect("chmod 0000");
+    let cfg_locked = SentinelServerConfig::new(locked_path.clone(), b"secret-key-at-least-16-bytes".to_vec());
+    let err_locked = run_unix_server(&cfg_locked, &model, shutdown)
+        .expect_err("must refuse inaccessible live stream socket")
+        .to_string();
+    assert!(err_locked.contains("in use"), "expected SocketInUse, got: {err_locked}");
+    assert!(locked_path.exists(), "must not unlink inaccessible live stream socket");
+    let _ = fs::set_permissions(&locked_path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_concurrent_socket_binds_preserve_0660_mode_and_directory_umask() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let model = small_model();
+
+    let mut servers = Vec::new();
+    for i in 0..6usize {
+        let sock = dir.path().join(format!("concurrent-{i}.sock"));
+        let (handle, stop) = start_server(&sock, &model);
+        servers.push((sock, handle, stop));
+    }
+
+    let dir_root = dir.path().to_path_buf();
+    let dir_workers: Vec<_> = (0..2usize)
+        .map(|worker| {
+            let root = dir_root.clone();
+            thread::spawn(move || {
+                for step in 0..25usize {
+                    let sub = root.join(format!("mk-{worker}-{step}"));
+                    fs::create_dir(&sub).expect("concurrent create_dir");
+                    fs::write(sub.join("probe"), b"ok").expect("write inside newly created dir");
+                    let tmp = tempfile::tempdir_in(&root).expect("concurrent tempdir_in");
+                    fs::write(tmp.path().join("ok"), b"1").expect("write inside tempdir");
+                }
+            })
+        })
+        .collect();
+
+    for (sock, _, _) in &servers {
+        wait_for_socket(sock, Duration::from_secs(3));
+        assert_echoes(sock, "concurrent bind");
+        let mode = fs::symlink_metadata(sock).expect("sock meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o660, "socket {} mode must be 0660, got {mode:o}", sock.display());
+    }
+    for worker in dir_workers {
+        worker.join().expect("dir worker");
+    }
+    for (sock, handle, stop) in servers {
+        stop.store(true, Ordering::Release);
+        handle.join().expect("join").expect("clean exit");
+        assert!(!sock.exists());
+    }
+
+    // A failed bind (missing parent directory) must restore umask cleanly via RAII guard.
+    let bad_sock = dir.path().join("missing-parent/sentinel.sock");
+    let bad_cfg = SentinelServerConfig::new(bad_sock, b"secret-key-at-least-16-bytes".to_vec());
+    assert!(run_unix_server(&bad_cfg, &model, Arc::new(AtomicBool::new(true))).is_err());
+
+    let after_dir = dir.path().join("after-failed-bind");
+    fs::create_dir(&after_dir).expect("create_dir after failed bind");
+    fs::write(after_dir.join("ok"), b"ok").expect("write inside dir after failed bind");
+    let after_sock = after_dir.join("ok.sock");
+    let (handle, stop) = start_server(&after_sock, &model);
+    wait_for_socket(&after_sock, Duration::from_secs(3));
+    assert_echoes(&after_sock, "after failed bind");
+    let mode = fs::symlink_metadata(&after_sock).expect("meta").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o660, "socket after failed bind must be 0660, got {mode:o}");
+    stop.store(true, Ordering::Release);
+    handle.join().expect("join").expect("clean exit");
+}

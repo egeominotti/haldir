@@ -426,6 +426,7 @@ http:
           Connection: ""
           X-JA4: ""
           X-Haldir-Client-IP: ""
+          X-Real-IP: ""
           X-Haldir-Decision: ""
           X-Haldir-Action: ""
           X-Original-URI: ""
@@ -446,8 +447,10 @@ http:
         # Keep false unless EntryPoint forwardedHeaders.trustedIPs is explicitly locked
         # to a trusted upstream LB/CDN; otherwise clients can spoof X-Forwarded-* headers.
         trustForwardHeader: false
+        # Traefik copies authResponseHeaders onto the upstream request, not the client response.
+        # Keep X-Request-Id for backend request tracing; omit Link (use `mode = "inline"` failover
+        # above or `haldir emit-bait` if you want visitor responses to carry decoy Link headers).
         authResponseHeaders:
-          - "Link"
           - "X-Request-Id"
     haldir-tarpit-errors:
       errors:
@@ -738,7 +741,7 @@ backend real_app
 
 backend haldir_tarpit
     # Forward true client IP via binary PROXY protocol v2
-    server tarpit1 127.0.0.1:8080 send-proxy-v2 check
+    server tarpit1 127.0.0.1:8080 send-proxy-v2 check check-send-proxy
 ```
 
 The Lua action is included in the file as `#lua` comment lines. Extract it with the `sed` command shown there; HAProxy does not start until `/etc/haproxy/haldir_check.lua` exists.

@@ -55,11 +55,13 @@ pub fn build_sandbox_plan(cfg: &HaldirConfig, config_path: Option<&Path>) -> San
     if cfg.tetragon.enabled
         && let Some(sock) = cfg.tetragon.grpc_endpoint.as_deref().and_then(strip_unix_scheme)
     {
+        warn_if_socket_parent_missing("tetragon", Path::new(sock));
         push_parent_and_canonical_target(&mut rw_paths, Path::new(sock));
     }
     if cfg.sentinel.enabled
         && let Some(sock) = non_empty(Some(cfg.sentinel.socket_path.as_str()))
     {
+        warn_if_socket_parent_missing("sentinel", Path::new(sock));
         push_parent_and_canonical_target(&mut rw_paths, Path::new(sock));
     }
     if cfg.enforce.ebpf_enabled {
@@ -230,6 +232,19 @@ fn push_parent_and_canonical_target(list: &mut Vec<PathBuf>, file_path: &Path) {
     }
     if let Ok(canon) = fs::canonicalize(file_path) {
         push_canonical_parent_or_dir(list, canon);
+    }
+}
+
+/// Landlock cannot add a rule for a runtime socket directory that does not exist yet.
+fn warn_if_socket_parent_missing(sidecar: &str, sock: &Path) {
+    let parent = parent_dir_of(sock);
+    if !is_root_path(&parent) && !parent.exists() {
+        tracing::warn!(
+            sidecar,
+            missing = %parent.display(),
+            socket = %sock.display(),
+            "sidecar Unix socket directory does not exist yet: Landlock cannot grant access to a not-yet-created runtime directory; restart Haldir after the sidecar starts"
+        );
     }
 }
 

@@ -188,6 +188,7 @@ impl VirtualFs {
         }
 
         if parsed.redirect.is_none()
+            && cmd != "sudo"
             && let Some(mut out) = self.dispatch_pure_builtin(cwd, cmd, args, None, budget)
         {
             truncate_utf8_in_place(&mut out.stdout, MAX_SHELL_OUTPUT_BYTES);
@@ -203,6 +204,7 @@ impl VirtualFs {
             "rm" => self.cmd_rm(cwd, args),
             "cp" => self.cmd_cp(cwd, args, budget),
             "mv" => self.cmd_mv(cwd, args, budget),
+            "sudo" if parsed.redirect.is_none() => self.cmd_sudo_mut(cwd, args, budget),
             _ => return BuiltinResult::NeedsLlm,
         };
         truncate_utf8_in_place(&mut out.stdout, MAX_SHELL_OUTPUT_BYTES);
@@ -219,7 +221,7 @@ impl VirtualFs {
         stdin: Option<&str>,
         budget: &mut ScanBudget,
     ) -> Option<ShellOutput> {
-        if matches!(cmd, "w" | "who" | "uptime" | "last" | "ps" | "ss" | "netstat" | "systemctl" | "df" | "free") && !budget.spend(REPORT_COST) {
+        if matches!(cmd, "w" | "who" | "uptime" | "last" | "ps" | "ss" | "netstat" | "systemctl" | "df" | "free" | "date") && !budget.spend(REPORT_COST) {
             return Some(ok_output(""));
         }
         let out = match cmd {
@@ -232,7 +234,7 @@ impl VirtualFs {
             "who" => self.cmd_who(args),
             "uptime" => self.cmd_uptime(args),
             "last" => self.cmd_last(args),
-            "date" => return self.cmd_date(args),
+            "date" => return self.cmd_date(args, budget),
             "df" => return self.cmd_df(cwd, args),
             "free" => return self.cmd_free(args),
             "ps" => self.cmd_ps(args),

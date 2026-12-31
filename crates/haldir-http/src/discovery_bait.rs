@@ -20,7 +20,7 @@ use crate::stealth_bait::{
     BufferOutcome, MAX_INLINE_JSON_CANARY_BYTES, PolymorphicCoreBait,
     attach_stealth_headers, buffer_bounded_stream, handle_inline_json_canary,
     mint_discovery_bait_with, mint_polymorphic_bait, mint_polymorphic_core,
-    mint_stealth_headers, stream_upstream,
+    mint_stealth_headers, stream_upstream, strip_body_validators,
 };
 
 pub(crate) const MAX_INLINE_ROBOTS_BYTES: usize = 64 * 1024;
@@ -246,6 +246,7 @@ async fn handle_inline_robots(
                 );
                 let augmented = add_trap_rules(text, &stealth_path);
                 out_headers.insert(CONTENT_LENGTH, HeaderValue::from(augmented.len()));
+                strip_body_validators(&mut out_headers);
                 metrics::counter!("haldir_discovery_bait_served_total", "surface" => DiscoverySurface::RobotsTxt.as_str()).increment(1);
                 Bytes::from(augmented)
             } else { Bytes::from(buf) };

@@ -220,10 +220,15 @@ fn decode_numeric_entity_lenient(after_amp: &str) -> Option<(Option<char>, usize
         .saturating_add(usize::from(is_hex))
         .saturating_add(total_digits)
         .saturating_add(usize::from(has_semi));
-    Some((filter_safe_entity_char(code), consumed))
+    Some((filter_safe_entity_char_lenient(code), consumed))
 }
 
 fn filter_safe_entity_char(code: Option<u32>) -> Option<char> {
     code.and_then(char::from_u32)
         .filter(|&ch| ch >= ' ' && ch != '\x7f' && !ch.is_control())
+}
+
+fn filter_safe_entity_char_lenient(code: Option<u32>) -> Option<char> {
+    code.and_then(char::from_u32)
+        .filter(|&ch| matches!(ch, '\t' | '\n' | '\r') || (ch >= ' ' && ch != '\x7f' && !ch.is_control()))
 }

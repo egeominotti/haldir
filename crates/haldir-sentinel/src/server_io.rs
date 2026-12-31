@@ -1,10 +1,10 @@
 //! Unix Domain Socket binding, cleanup guard, Linux `SO_PEERCRED`, non-blocking peer I/O, and poll.
 
-#[cfg(unix)]
-use std::collections::VecDeque;
 use std::{error::Error, fmt, io, path::PathBuf};
 #[cfg(unix)]
 use std::{
+    collections::VecDeque,
+    fs::Permissions,
     io::{ErrorKind, Read, Write},
     os::unix::{fs::{FileTypeExt, MetadataExt, PermissionsExt}, net::{UnixListener, UnixStream}},
     path::Path,
@@ -13,8 +13,7 @@ use std::{
 
 #[cfg(unix)]
 use haldir_sentinel_proto::wire::{
-    EVENT_FRAME_LEN, FRAME_KIND_EVENT, FRAME_KIND_HEARTBEAT, HEARTBEAT_FRAME_LEN, WIRE_MAGIC,
-    WIRE_VERSION,
+    EVENT_FRAME_LEN, FRAME_KIND_EVENT, FRAME_KIND_HEARTBEAT, HEARTBEAT_FRAME_LEN, WIRE_MAGIC, WIRE_VERSION,
 };
 
 #[cfg(unix)]
@@ -81,8 +80,8 @@ fn cleanup_stale_socket(path: &Path) -> Result<(), ServerError> {
     }
 }
 
-/// Whether a process listens at `path`. One that hangs lets its backlog fill up, and a blocking
-/// connect would wait for it: hence `EAGAIN`, which also means that there is one.
+/// Whether a process listens at `path`. Only `ECONNREFUSED` / `ENOENT` prove a stale socket;
+/// `EAGAIN`, `EACCES`, `EPERM`, `EPROTOTYPE`, etc. are treated as live so we never unlink them.
 #[cfg(target_os = "linux")]
 fn has_listener(path: &Path) -> bool {
     use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
@@ -90,20 +89,38 @@ fn has_listener(path: &Path) -> bool {
     let connected = SocketAddrUnix::new(path).and_then(|addr| {
         connect(socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None)?, &addr)
     });
-    matches!(connected, Ok(()) | Err(rustix::io::Errno::AGAIN))
+    !matches!(connected, Err(rustix::io::Errno::CONNREFUSED | rustix::io::Errno::NOENT))
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn has_listener(path: &Path) -> bool { UnixStream::connect(path).is_ok() }
+fn has_listener(path: &Path) -> bool {
+    !matches!(UnixStream::connect(path), Err(ref e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound))
+}
+
+#[cfg(target_os = "linux")]
+static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(target_os = "linux")]
+struct UmaskGuard(rustix::fs::Mode);
+#[cfg(target_os = "linux")]
+impl Drop for UmaskGuard {
+    fn drop(&mut self) { let _ = rustix::process::umask(self.0); }
+}
 
 /// Binds a non-blocking `0660` Unix socket and arms [`SocketCleanupGuard`] immediately after `bind`.
 #[cfg(unix)]
 pub(crate) fn bind_unix_socket(path: &Path) -> Result<(UnixListener, SocketCleanupGuard), ServerError> {
     cleanup_stale_socket(path)?;
+    #[cfg(target_os = "linux")]
+    let listener = {
+        let _lock = UMASK_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _umask = UmaskGuard(rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o007)));
+        UnixListener::bind(path)?
+    };
+    #[cfg(all(unix, not(target_os = "linux")))]
     let listener = UnixListener::bind(path)?;
     let meta = std::fs::symlink_metadata(path)?;
     let guard = SocketCleanupGuard { path: path.to_path_buf(), dev: meta.dev(), ino: meta.ino() };
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+    std::fs::set_permissions(path, Permissions::from_mode(0o660))?;
     listener.set_nonblocking(true)?;
     Ok((listener, guard))
 }
@@ -205,9 +222,7 @@ impl PeerSlot {
                     let start = self.rd_pos;
                     self.rd_pos += target;
                     if self.rd_pos == self.rd_len {
-                        self.rd_pos = 0;
-                        self.rd_len = 0;
-                        self.frame_started = None;
+                        (self.rd_pos, self.rd_len, self.frame_started) = (0, 0, None);
                     } else {
                         self.frame_started = Some(now);
                     }
@@ -266,10 +281,7 @@ pub(crate) fn wait_for_io<'a>(
         if want_write { flags |= PollFlags::OUT; }
         if !flags.is_empty() { fds.push(PollFd::new(stream, flags)); }
     }
-    let ts = Timespec {
-        tv_sec: timeout.as_secs().min(i64::MAX as u64) as _,
-        tv_nsec: timeout.subsec_nanos() as _,
-    };
+    let ts = Timespec { tv_sec: timeout.as_secs().min(i64::MAX as u64) as _, tv_nsec: timeout.subsec_nanos() as _ };
     let _ = poll(&mut fds, Some(&ts));
 }
 
@@ -280,10 +292,6 @@ pub(crate) fn wait_for_io<'a>(
     _wake_rx: Option<&UnixStream>,
     timeout: Duration,
 ) {
-    let cap = if peers.into_iter().next().is_some() {
-        timeout.min(Duration::from_millis(2))
-    } else {
-        timeout
-    };
+    let cap = if peers.into_iter().next().is_some() { timeout.min(Duration::from_millis(2)) } else { timeout };
     std::thread::sleep(cap);
 }

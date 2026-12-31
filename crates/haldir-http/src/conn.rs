@@ -10,7 +10,7 @@ use haldir_core::{ActorKey, canonical_ip};
 use haldir_enforce::BanVerdict;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_rustls::server::TlsStream;
@@ -23,7 +23,7 @@ use crate::accept_queue::AcceptQueue;
 use crate::buffers::TLS_UNSENT;
 use crate::context::{client_net, is_trusted_peer};
 use crate::effort::{Seat, in_turn_on};
-use crate::http_conn::{says_something, serve_http_conn};
+use crate::http_conn::{ConnGuards, says_something, serve_http_conn};
 use crate::http_guards::PerIpConnLimiter;
 use crate::leaving::LeavingRoom;
 use crate::places::{Ending, Places, Taken};
@@ -62,7 +62,7 @@ pub(crate) async fn accept_loop(
     let metered = opts.max_connections_per_ip.is_some();
     let ceiling = Ceiling::new(opts.few_connections.max(1), opts.max_connections.max(1), state.memory.clone());
     let mut lobby = Lobby::new(Seats::new(Arc::clone(&conn_permits), ceiling), seats.clone());
-    let (mut conns, mut pause_until, mut queue) = (JoinSet::new(), Instant::now(), AcceptQueue::default());
+    let (mut conns, mut pause_until, mut queue, (drain_tx, mut drain_rx)) = (JoinSet::new(), Instant::now(), AcceptQueue::default(), mpsc::channel::<()>(1));
     if *shutdown_rx.borrow() {
         return Ok(());
     }
@@ -140,10 +140,11 @@ pub(crate) async fn accept_loop(
                 let per_ip_clone = Arc::clone(&per_ip_limiter);
                 let shutdown_clone = shutdown_rx.clone();
                 let (seats, seats_left, leaving_room, ending) = (seats.clone(), Arc::clone(&conn_permits), leaving_room.clone(), Ending::default());
+                let drain = drain_tx.clone();
                 // Before the next one is chosen, which depends on who has a seat.
                 let seat = client.map(|client| seats.take(Some(client), ending.clone()));
                 conns.spawn(async move {
-                    let _per_ip_guard = per_ip_guard;
+                    let guards = Arc::new(ConnGuards::new(conn_permit, per_ip_guard, drain));
                     let peer = canonical_ip(remote_addr.ip());
                     let named = if opts.proxy_v2_enabled && is_trusted_peer(peer, &state_clone) {
                         let Some(named) = named_by(peer, &mut stream, opts.proxy_v2_timeout).await else { return };
@@ -158,10 +159,14 @@ pub(crate) async fn accept_loop(
                     let account = client.filter(|_| metered).map(|client| state_clone.begin.effort.account(network(client)));
                     let on = Seat { all: seats_left, ending: ending.clone() };
                     let mut served = pin!(in_turn_on(on, account, handle_connection(
-                        stream, remote_addr, named, router_clone, state_clone, tls_clone, per_ip_clone, opts, seat, shutdown_clone,
+                        stream, remote_addr, named, router_clone, state_clone, tls_clone, per_ip_clone, opts, seat, Arc::clone(&guards), shutdown_clone,
                     )));
-                    tokio::select! { () = served.as_mut() => return, () = ending.wait() => return, () = place.leaving().wait() => {} }
-                    drop(conn_permit);
+                    tokio::select! {
+                        () = served.as_mut() => return,
+                        () = ending.wait() => { guards.release_seat_permit(); return; }
+                        () = place.leaving().wait() => {}
+                    }
+                    guards.release_seat_permit();
                     leaving_room.see_off(served.as_mut(), &place).await;
                 });
             }
@@ -169,9 +174,10 @@ pub(crate) async fn accept_loop(
     }
 
     // Refuses new connections, so that a front proxy sends their requests to the app at once.
-    drop((listener, lobby));
+    drop((listener, lobby, drain_tx));
     let _ = tokio::time::timeout(GRACEFUL_DRAIN_TIMEOUT, async {
         while conns.join_next().await.is_some() {}
+        let _ = drain_rx.recv().await;
     })
     .await;
     conns.abort_all();
@@ -206,10 +212,11 @@ async fn handle_connection(
     per_ip_limiter: Arc<PerIpConnLimiter>,
     opts: AcceptOptions,
     seat: Taken,
+    guards: Arc<ConnGuards>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
     let tcp_peer = canonical_ip(remote_addr.ip());
-    let _pv2_ip_guard = if let Some(ip) = proxy_v2_ip {
+    if let Some(ip) = proxy_v2_ip {
         let eff_ip = canonical_ip(ip);
         if !is_trusted_peer(eff_ip, &state) && !state.policy().is_allowlisted(eff_ip) {
             if state
@@ -234,16 +241,10 @@ async fn handle_connection(
                     );
                     return;
                 };
-                Some(guard)
-            } else {
-                None
+                guards.set_pv2_guard(guard);
             }
-        } else {
-            None
         }
-    } else {
-        None
-    };
+    }
 
     let peer_info = PeerInfo {
         tcp_peer,
@@ -280,8 +281,8 @@ async fn handle_connection(
         } else {
             router
         };
-        serve_http_conn(tls_stream, true, peer_info, (router, state.begin.clone()), opts, seat, shutdown_rx).await;
+        serve_http_conn(tls_stream, true, peer_info, (router, state.begin.clone()), opts, (seat, guards), shutdown_rx).await;
     } else {
-        serve_http_conn(io, false, peer_info, (router, state.begin.clone()), opts, seat, shutdown_rx).await;
+        serve_http_conn(io, false, peer_info, (router, state.begin.clone()), opts, (seat, guards), shutdown_rx).await;
     }
 }

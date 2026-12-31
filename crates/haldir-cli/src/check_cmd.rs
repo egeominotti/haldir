@@ -117,7 +117,17 @@ pub fn run_check_dry_run_full(
     let bait_prefix = derive_stealth_bait_prefix(&node_secret, cfg.http.bait_path_prefix.as_deref());
     let is_gone = |found: &CanaryMatch| found.kind == CanaryKind::SemanticNonce && is_outdated_bait(&node_secret, &bait_prefix, canonical.as_str());
 
-    if let Some(m) = engine.scan_http_headers_and_uri(&canonical, query, &parsed_headers).filter(|found| !is_gone(found)) {
+    let found = engine
+        .scan_http_headers_and_uri(&canonical, query, &parsed_headers)
+        .and_then(|m| {
+            if is_gone(&m) {
+                let root = normalize_path("/").ok()?;
+                engine.scan_http_headers_and_uri(&root, query, &parsed_headers)
+            } else {
+                Some(m)
+            }
+        });
+    if let Some(m) = found {
         let (_, effects) = evaluate(
             ActorState::new(ActorKey::Ip(client_ip)), Observation::CanaryTripped(m.clone()),
             VirtualTimestamp(now_ms), cfg,

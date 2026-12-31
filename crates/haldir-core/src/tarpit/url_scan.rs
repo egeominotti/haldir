@@ -3,7 +3,7 @@ use super::namespaces::is_namespace;
 use super::url_tail::{AuthorityTail, value_ends_in_a_domain};
 use super::urls::{
     ParsedOrigin, decoded_host, is_allowed_http_origin, is_url_ignorable_ws, parse_authority,
-    refresh_close, take_authority, take_slashless_authority, value_authority, value_close,
+    refresh_close, relative_value_authority, take_authority, take_slashless_authority, value_close,
 };
 
 /// Schemes that only programs like `curl` open: one to three slashes right after the colon. The
@@ -73,9 +73,7 @@ fn has_ws_continued_authority(rest: &str, authority_len: usize) -> bool {
 }
 
 fn looks_like_protocol_relative_authority(authority: &str) -> bool {
-    let Some(&first) = authority.as_bytes().first() else {
-        return false;
-    };
+    let Some(&first) = authority.as_bytes().first() else { return false; };
     if !(first.is_ascii_lowercase()
         || first.is_ascii_digit()
         || matches!(first, b'[' | b'_' | b'-')
@@ -105,10 +103,10 @@ fn looks_like_protocol_relative_authority(authority: &str) -> bool {
     if (7..=10).contains(&authority.len()) && authority.bytes().all(|b| b.is_ascii_digit()) {
         return true;
     }
-    // Octal IPv4 host (e.g. `//030614662001/x`).
+    // Octal IPv4 host (e.g. `//030614662001/x`, `//0000030614662001/x`).
     if authority.starts_with('0')
-        && (8..=12).contains(&authority.len())
         && authority.bytes().all(|b| (b'0'..=b'7').contains(&b))
+        && (7..=11).contains(&authority.trim_start_matches('0').len())
     {
         return true;
     }
@@ -228,9 +226,7 @@ fn check_scheme_urls(
             _ => None,
         };
         let Some((host, port)) = parse_authority(authority, default_port) else {
-            return Err(SanitizerViolation::MalformedUrl {
-                url: format!("{scheme}://{authority}"),
-            });
+            return Err(SanitizerViolation::MalformedUrl { url: format!("{scheme}://{authority}") });
         };
         if !matches!(scheme, "http" | "https") || !is_allowed_http_origin(Some(scheme), &host, port, allowed) {
             return Err(SanitizerViolation::OutboundExfiltrationUrl { host });
@@ -281,7 +277,9 @@ fn check_protocol_relative_urls(
             let ws_continued = has_ws_continued_authority(rest, authority.len());
             check_relative_authority(authority, ws_continued, allowed)?;
         }
-        for value in closes.into_iter().flatten().map(|close| value_authority(rest, close)) {
+        for (idx, close) in closes.into_iter().enumerate() {
+            let Some(close) = close else { continue };
+            let value = relative_value_authority(bytes, start, rest, close, idx == 1);
             if value_names_a_host(&value) || value_ends_in_a_domain(&value) {
                 check_relative_authority(&value, false, allowed)?;
             }

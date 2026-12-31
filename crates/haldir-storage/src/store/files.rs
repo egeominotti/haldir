@@ -5,17 +5,17 @@ use rusqlite::Connection;
 use super::StorageError;
 
 pub(super) fn configure_connection(conn: &Connection, busy_timeout_ms: u64) -> Result<(), StorageError> {
+    let timeout_ms = busy_timeout_ms.clamp(1, i32::MAX as u64);
+    conn.busy_timeout(std::time::Duration::from_millis(timeout_ms))?;
     let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
     if !mode.eq_ignore_ascii_case("wal") && !mode.eq_ignore_ascii_case("memory") {
         return Err(StorageError::UnexpectedJournalMode { actual: mode });
     }
-    let timeout_ms = busy_timeout_ms.clamp(1, i32::MAX as u64);
-    conn.execute_batch(&format!(
+    conn.execute_batch(
         "PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
-         PRAGMA temp_store = MEMORY;
-         PRAGMA busy_timeout = {timeout_ms};"
-    ))?;
+         PRAGMA temp_store = MEMORY;",
+    )?;
     Ok(())
 }
 

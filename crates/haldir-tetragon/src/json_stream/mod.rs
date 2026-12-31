@@ -10,6 +10,7 @@ use crate::{IngestStats, ObservationSink, TetragonError, TetragonFilterConfig};
 
 mod event_time;
 mod io;
+mod position_io;
 mod resume;
 mod tail;
 

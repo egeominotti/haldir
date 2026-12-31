@@ -149,7 +149,7 @@ location / {
       forwardAuth:
         address: "http://127.0.0.1:9091/_haldir/check?tarpit_status=418"
         trustForwardHeader: false
-        authResponseHeaders: ["Link", "X-Request-Id"]
+        authResponseHeaders: ["X-Request-Id"]
     haldir-tarpit-errors:
       errors:
         status: ["418"]
@@ -190,7 +190,7 @@ location / {
     default_backend real_app
 
 backend haldir_tarpit
-    server tarpit1 127.0.0.1:8080 send-proxy-v2 check`,
+    server tarpit1 127.0.0.1:8080 send-proxy-v2 check check-send-proxy`,
   },
   {
     id: 'k8s',
@@ -234,7 +234,7 @@ backend haldir_tarpit
             target="_blank"
             rel="noopener noreferrer"
           >
-            <span class="hm-pill-badge">v0.3.19</span>
+            <span class="hm-pill-badge">v0.3.20</span>
             <span>Static Linux &middot; Apache-2.0 &rarr;</span>
           </a>
 
@@ -629,7 +629,7 @@ backend haldir_tarpit
       </div>
 
       <div class="hm-footer-bottom">
-        <span>[&gt;] HALDIR v0.3.19 &middot; APACHE-2.0</span>
+        <span>[&gt;] HALDIR v0.3.20 &middot; APACHE-2.0</span>
         <span>SELF-HOSTED DECEPTION PROXY</span>
       </div>
     </div>

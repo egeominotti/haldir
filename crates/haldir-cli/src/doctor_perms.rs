@@ -4,10 +4,12 @@ use std::path::{Path, PathBuf};
 use haldir_core::HaldirConfig;
 
 use crate::doctor_cmd::DoctorCheck;
-use crate::doctor_directories::closed_directory_message;
+use crate::doctor_directories::{closed_directory_message, ssh_host_key_paths};
 #[cfg(unix)]
-use crate::doctor_directories::first_closed_directory;
+use crate::doctor_directories::{discover_target_service_identity, first_closed_directory, has_access_list};
 use crate::ops_cmd::{resolve_sqlite_path_for_config, sqlite_path_beside_config};
+#[cfg(unix)]
+use crate::secrets::{ENV_ML_DSA_SK_FILE, ML_DSA_SK_FILENAME, NODE_KEY_FILENAME};
 
 /// Non-root POSIX service identity resolved from systemd unit / `/etc/passwd` / `/etc/group`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,13 +117,15 @@ pub(crate) fn check_key_and_db_permissions(
         data_dir.join("haldir-node.key"),
         data_dir.join("haldir-peer.key"),
         data_dir.join("haldir-mldsa65.sk"),
-        data_dir.join("ssh_host_ed25519_key"),
-        data_dir.join("ssh_host_ecdsa_key"),
-        data_dir.join("ssh_host_rsa_key"),
         db_path.clone(),
         PathBuf::from(format!("{}-wal", db_path.display())),
         PathBuf::from(format!("{}-shm", db_path.display())),
     ];
+    if cfg.ssh.enabled {
+        for p in ssh_host_key_paths(cfg) {
+            if !targets.contains(&p) { targets.push(p); }
+        }
+    }
     if let Some(k) = cfg.http.peer_tls_key_path.as_deref() { targets.push(PathBuf::from(k)); }
     if let Some(k) = cfg.enforce.peer_client_key_path.as_deref() {
         let p = PathBuf::from(k);
@@ -185,11 +189,26 @@ fn check_service_user_readability(
         let Ok(meta) = fs::metadata(path) else { return };
         if let Some((dir, owner)) = first_closed_directory(path, &svc) {
             errors.push(closed_directory_message(label, &dir, owner, &svc));
-        } else if let Some(msg) = evaluate_service_file_access(label, path, meta.uid(), meta.gid(), meta.mode(), None, &svc) {
+        } else if !has_access_list(path)
+            && let Some(msg) = evaluate_service_file_access(label, path, meta.uid(), meta.gid(), meta.mode(), None, &svc)
+        {
             errors.push(msg);
         }
     };
     check_path("config", cfg_path, &mut errors);
+    let secret_var = cfg.canary.secret_env.trim();
+    if std::env::var_os(secret_var).is_none() && std::env::var_os(format!("{secret_var}_FILE")).is_none() {
+        check_path("node_key", &db_path.with_file_name(NODE_KEY_FILENAME), &mut errors);
+    }
+    let ml_dsa_sk = std::env::var(ENV_ML_DSA_SK_FILE)
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| db_path.with_file_name(ML_DSA_SK_FILENAME));
+    check_path("ml_dsa_sk", &ml_dsa_sk, &mut errors);
+    if cfg.ssh.enabled {
+        for key in ssh_host_key_paths(cfg) { check_path("ssh_host_key", &key, &mut errors); }
+    }
     for (lbl, opt) in [
         ("tls_cert", cfg.http.tls_cert_path.as_deref()), ("tls_key", cfg.http.tls_key_path.as_deref()),
         ("peer_tls_cert", cfg.http.peer_tls_cert_path.as_deref()), ("peer_tls_key", cfg.http.peer_tls_key_path.as_deref()),
@@ -210,11 +229,15 @@ fn check_service_user_readability(
         }
         let sock = Path::new(&cfg.sentinel.socket_path);
         if let Ok(meta) = fs::metadata(sock) {
-            let parent = sock.parent().filter(|p| !p.as_os_str().is_empty())
-                .and_then(|p| fs::metadata(p).ok()).map(|m| (m.uid(), m.gid(), m.mode()));
-            if let Some(msg) = crate::doctor_sentinel::evaluate_service_socket_access(
-                "sentinel_socket", sock, meta.uid(), meta.gid(), meta.mode(), parent, &svc,
-            ) { errors.push(msg); }
+            if let Some((dir, owner)) = first_closed_directory(sock, &svc) {
+                errors.push(closed_directory_message("sentinel_socket", &dir, owner, &svc));
+            } else if !has_access_list(sock)
+                && let Some(msg) = crate::doctor_sentinel::evaluate_service_socket_access(
+                    "sentinel_socket", sock, meta.uid(), meta.gid(), meta.mode(), None, &svc,
+                )
+            {
+                errors.push(msg);
+            }
         }
     }
     if errors.is_empty() {
@@ -226,42 +249,6 @@ fn check_service_user_readability(
         *healthy = false;
         checks.push(DoctorCheck { name: "svc_perms", status: "fail", detail: errors.join("; ") });
     }
-}
-
-#[cfg(unix)]
-fn discover_target_service_identity(cfg_path: &Path, db_path: &Path, cfg_uid: u32) -> Option<ServiceIdentity> {
-    use std::os::unix::fs::MetadataExt;
-    let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
-    let group = fs::read_to_string("/etc/group").unwrap_or_default();
-    let cfg_str = cfg_path.to_string_lossy();
-    let is_sys_cfg = cfg_path == Path::new("/etc/haldir/haldir.toml");
-    for unit_path in [
-        "/etc/systemd/system/haldir.service",
-        "/lib/systemd/system/haldir.service",
-        "/usr/lib/systemd/system/haldir.service",
-    ] {
-        if let Ok(unit) = fs::read_to_string(unit_path)
-            && (is_sys_cfg || unit.contains(cfg_str.as_ref()))
-            && let Some(user) = parse_systemd_service_user(&unit)
-            && user != "root"
-            && let Some(svc) = resolve_service_identity_from_etc(&user, &passwd, &group)
-            && svc.uid != 0
-        {
-            return Some(svc);
-        }
-    }
-    let db_meta = fs::metadata(db_path).ok().or_else(|| db_path.parent().and_then(|p| fs::metadata(p).ok()))?;
-    let db_uid = db_meta.uid();
-    if db_uid == 0 || db_uid == cfg_uid { return None; }
-    passwd.lines().find_map(|line| {
-        let mut p = line.split(':');
-        let name = p.next()?.trim();
-        let _pw = p.next()?;
-        (p.next()?.trim().parse::<u32>().ok()? == db_uid)
-            .then(|| resolve_service_identity_from_etc(name, &passwd, &group))?
-    }).or_else(|| Some(ServiceIdentity {
-        username: format!("uid:{db_uid}"), uid: db_uid, primary_gid: db_meta.gid(), supplementary_gids: Vec::new(),
-    }))
 }
 
 #[cfg(not(unix))]

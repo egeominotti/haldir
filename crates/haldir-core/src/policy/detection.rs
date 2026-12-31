@@ -184,3 +184,32 @@ impl Default for TetragonConfig {
         }
     }
 }
+
+impl TetragonConfig {
+    pub(super) fn validate(&self) -> Result<(), ConfigError> {
+        for prefix in &self.canary_path_prefixes {
+            if !prefix.starts_with('/')
+                || prefix.contains('\0')
+                || !has_non_empty_lexical_segments(prefix)
+            {
+                return Err(ConfigError::InvalidValue {
+                    field: "tetragon.canary_path_prefixes",
+                    reason: "each entry must be a non-root absolute path starting with '/'",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn has_non_empty_lexical_segments(prefix: &str) -> bool {
+    let mut depth = 0usize;
+    for seg in prefix.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => depth = depth.saturating_sub(1),
+            _ => depth = depth.saturating_add(1),
+        }
+    }
+    depth > 0
+}

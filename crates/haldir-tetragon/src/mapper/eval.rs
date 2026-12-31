@@ -207,10 +207,13 @@ fn normalize_lexical_path_cow(raw: &str) -> Cow<'_, str> {
 fn matches_any_prefix(path: &str, prefixes: &[String]) -> bool {
     let norm_path = normalize_lexical_path_cow(path);
     prefixes.iter().any(|prefix| {
-        if prefix.is_empty() {
+        if prefix.is_empty() || !prefix.starts_with('/') {
             return false;
         }
         let norm_prefix = normalize_lexical_path_cow(prefix);
+        if norm_prefix.is_empty() {
+            return false;
+        }
         let require_dir_child = prefix.ends_with('/') && norm_prefix != "/";
         if require_dir_child {
             return norm_path
@@ -284,7 +287,10 @@ mod tests {
         assert!(matches_any_prefix("/opt/secret/sub", &prefixes));
         assert!(!matches_any_prefix("/opt/secret2", &prefixes));
         let rel_dir = vec!["./".to_owned()];
-        assert!(matches_any_prefix("/any", &rel_dir));
+        assert!(!matches_any_prefix("/any", &rel_dir));
+        assert!(!matches_any_prefix("/etc/passwd", &rel_dir));
         assert!(!matches_any_prefix("rel", &rel_dir));
+        assert!(!matches_any_prefix("/etc/passwd", &[".".to_owned()]));
+        assert!(!matches_any_prefix("/etc/passwd", &["etc/passwd".to_owned()]));
     }
 }

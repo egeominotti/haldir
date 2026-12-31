@@ -107,8 +107,15 @@ impl Line {
     pub(crate) fn written(&self, bytes: usize) {
         self.moved(bytes);
         self.0.written.add(bytes);
-        let less = |unwritten: usize| Some(unwritten.saturating_sub(bytes));
-        let _ = self.0.unwritten.fetch_update(Ordering::AcqRel, Ordering::Acquire, less);
+        let mut cur = self.0.unwritten.load(Ordering::Acquire);
+        while let Err(next) = self.0.unwritten.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(bytes),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            cur = next;
+        }
         self.0.room.wake();
     }
 

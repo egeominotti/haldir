@@ -131,11 +131,7 @@ pub fn describe(event: &AuditRecord, path: Option<&str>) -> Said {
             said(&format!("{class}, by its timing"), format!("behaved like {class}{sure}"), Proof::Estimate)
         }
         "lateral_movement" => said("moves in the shell", lateral(first), Proof::Trap),
-        "kernel_canary_tripped" | "kernel_canary" => said(
-            "watched file",
-            "ran a program that touched a file under watch in the kernel",
-            Proof::Trap,
-        ),
+        "kernel_canary_tripped" | "kernel_canary" => super::wording_kernel::describe_kernel(event, code),
         "scanner_heuristic_drop" => {
             said("scan of decoys", "asked for many decoy pages in a short time", Proof::Pattern)
         }

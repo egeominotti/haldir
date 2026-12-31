@@ -32,7 +32,17 @@ pub struct HandOver {
 
 /// One for each key and address, the first use of all first.
 pub fn uses<'a>(events: impl Iterator<Item = &'a AuditRecord>) -> Vec<KeyUse> {
-    let mut found: Vec<KeyUse> = events.filter_map(use_of).collect();
+    dedup_uses(events.filter_map(use_of).collect())
+}
+
+/// Combines two sets of key uses (e.g. local SQLite + federated peer audits), keeping the
+/// earliest use per `(key, address)`.
+pub fn merge_uses(mut a: Vec<KeyUse>, b: Vec<KeyUse>) -> Vec<KeyUse> {
+    a.extend(b);
+    dedup_uses(a)
+}
+
+fn dedup_uses(mut found: Vec<KeyUse>) -> Vec<KeyUse> {
     found.sort_by_key(|one| (one.key.0, one.by, one.at_ms));
     found.dedup_by_key(|one| (one.key, one.by));
     found.sort_by_key(|one| one.at_ms);
@@ -65,11 +75,22 @@ fn use_of(event: &AuditRecord) -> Option<KeyUse> {
         || code.starts_with("external_canary_ingest");
     // Many visitors come through a proxy that does not say who they are, and a pod stands for the system that reported a key
     // without saying who used it.
-    let is_known = is_contact(event) && !event.reason.starts_with("unnamed_client_of_proxy_");
+    let is_known = is_contact(event) && !is_unnamed_proxy_client(&event.reason);
     let kind = event.canary_kind.filter(|kind| matches!(kind, ApiKey | AwsAccessKey | BearerToken | SshPubKey))?;
     let by = match &event.actor {
         haldir_core::ActorKey::Workload { .. } => return None,
         known => canonical_ip(known.ip()?),
     };
     (is_use && is_known).then_some(KeyUse { key: event.canary_id?, kind, by, at_ms: event.timestamp_ms })
+}
+
+fn is_unnamed_proxy_client(reason: &str) -> bool {
+    let mut s = reason
+        .strip_prefix("[peer:")
+        .and_then(|rest| rest.split_once("] "))
+        .map_or(reason, |(_, own)| own);
+    while let Some(rest) = s.strip_prefix("shadow_").or_else(|| s.strip_prefix("allowlisted_")) {
+        s = rest;
+    }
+    s.starts_with("unnamed_client_of_proxy_")
 }

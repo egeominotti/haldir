@@ -51,8 +51,11 @@ impl OutboxWorker {
         };
         attempts.sort_by_key(|attempt| attempt.unsaved);
         self.tell_this_host(&mut attempts, started, clock_ms).await;
-        attempts.iter().for_each(|attempt| attempt.leave(false, &mut self.known()));
-        let told = attempts.iter().map(Attempt::id).collect();
+        let told = {
+            let mut known = self.known();
+            attempts.iter().for_each(|attempt| attempt.leave(false, &mut known));
+            known.keys().copied().collect()
+        };
 
         let finished = Notify::new();
         let rest = async {

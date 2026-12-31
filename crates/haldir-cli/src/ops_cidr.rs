@@ -3,7 +3,7 @@ use std::path::Path;
 
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, CanaryTripRecord, ContainmentState,
-    EnforcementAction, EnforcementCommand, HaldirConfig, PeerUnbanTarget,
+    EnforcementAction, EnforcementCommand, HaldirConfig, PeerUnbanTarget, canonical_ip,
     canonical_net,
 };
 use haldir_enforce::PeerCallOutcome;
@@ -39,9 +39,9 @@ pub async fn unban_target_cluster_cmd(
 ) -> Result<ClusterUnbanOutput, CliError> {
     let trimmed = target.trim();
     let parsed_target = if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        PeerUnbanTarget::Ip(ip)
+        PeerUnbanTarget::Ip(canonical_ip(ip))
     } else if let Ok(cidr) = trimmed.parse::<IpNet>() {
-        PeerUnbanTarget::Cidr(cidr.trunc())
+        PeerUnbanTarget::Cidr(canonical_net(cidr).trunc())
     } else {
         return Err(CliError::Config(format!(
             "invalid unban target `{target}`: expected IPv4/IPv6 address or CIDR prefix"
@@ -114,10 +114,8 @@ pub fn ban_cidr_cmd(
     if ttl_secs == 0 {
         return Err(CliError::Config("ttl_secs must be greater than 0".to_owned()));
     }
-    let canon = cidr.trunc();
-    if cfg.is_allowlisted(canon.network()) && cfg.allowlist_cidrs.iter().any(|allow| {
-        allow.contains(&canon.network()) && allow.prefix_len() <= canon.prefix_len()
-    }) {
+    let canon = canonical_net(cidr).trunc();
+    if cfg.allowlist_cidrs.iter().any(|allow| canonical_net(*allow).trunc().contains(&canon)) {
         return Err(CliError::Config(format!(
             "CIDR `{canon}` is covered by allowlist_cidrs and cannot be banned"
         )));

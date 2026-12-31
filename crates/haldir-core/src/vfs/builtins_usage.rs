@@ -21,26 +21,26 @@ type Row = (String, String, [String; 3], String, String);
 
 /// A size as `df -h` writes it, which rounds up.
 fn rounded_up(kib: u64) -> String {
-    let mut unit = 1;
+    let mut unit = 1u64;
     for letter in ['K', 'M', 'G'] {
-        if kib < unit * 1_024 {
-            let tenths = (kib * 10).div_ceil(unit);
+        if kib < unit.saturating_mul(1_024) {
+            let tenths = kib.saturating_mul(10).div_ceil(unit);
             return match tenths {
                 0 => "0".to_owned(),
                 1..100 if unit > 1 => format!("{}.{}{letter}", tenths / 10, tenths % 10),
                 _ => format!("{}{letter}", kib.div_ceil(unit)),
             };
         }
-        unit *= 1_024;
+        unit = unit.saturating_mul(1_024);
     }
     format!("{}T", kib.div_ceil(unit))
 }
 
 /// A size as `free -h` writes it, with at most three digits.
 fn short_size(kib: u64) -> String {
-    let mut unit = 1;
+    let mut unit = 1u64;
     for letter in ["Ki", "Mi", "Gi"] {
-        let tenths = (kib * 10 + unit / 2) / unit;
+        let tenths = kib.saturating_mul(10).saturating_add(unit / 2) / unit;
         if kib == 0 {
             break;
         } else if tenths < 100 {
@@ -48,7 +48,7 @@ fn short_size(kib: u64) -> String {
         } else if kib / unit < 1_000 {
             return format!("{}{letter}", kib / unit);
         }
-        unit *= 1_024;
+        unit = unit.saturating_mul(1_024);
     }
     if kib == 0 { "0B".to_owned() } else { format!("{}Ti", kib / unit) }
 }
@@ -84,7 +84,7 @@ impl VirtualFs {
             };
             // A disk keeps a part for root.
             let kept = if kind == "ext4" { size / 100 * 4 } else { 0 };
-            volumes.push(Volume { device, kind, folder, size, used, left: size.saturating_sub(used + kept) });
+            volumes.push(Volume { device, kind, folder, size, used, left: size.saturating_sub(used.saturating_add(kept)) });
         }
         volumes
     }
@@ -132,7 +132,7 @@ impl VirtualFs {
         let show = |kib: u64| if is_human { rounded_up(kib) } else { kib.to_string() };
         let mut rows: Vec<Row> = vec![("Filesystem".to_owned(), "Type".to_owned(), head.map(str::to_owned), "Use%".to_owned(), "Mounted on".to_owned())];
         rows.extend(volumes.into_iter().map(|volume| {
-            let share = (volume.used * 100).div_ceil((volume.used + volume.left).max(1));
+            let share = volume.used.saturating_mul(100).div_ceil(volume.used.saturating_add(volume.left).max(1));
             (volume.device, volume.kind, [volume.size, volume.used, volume.left].map(show), format!("{share}%"), volume.folder)
         }));
         let widest = |least: usize, of: &dyn Fn(&Row) -> usize| rows.iter().map(of).max().unwrap_or(0).max(least);
@@ -152,7 +152,7 @@ impl VirtualFs {
         for arg in args {
             show = match arg.as_str() {
                 "-h" | "--human" => short_size,
-                "-b" | "--bytes" => |kib| (kib * 1_024).to_string(),
+                "-b" | "--bytes" => |kib| kib.saturating_mul(1_024).to_string(),
                 "-k" | "--kibi" => |kib| kib.to_string(),
                 "-m" | "--mebi" => |kib| (kib / 1_024).to_string(),
                 "-g" | "--gibi" => |kib| (kib / 1_048_576).to_string(),
@@ -162,7 +162,7 @@ impl VirtualFs {
         let text = self.proc_file("/proc/meminfo");
         let kib = |name: &str| text.lines().find_map(|line| line.strip_prefix(name)?.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0);
         let (total, available) = (kib("MemTotal:"), kib("MemAvailable:"));
-        let memory = [total, total.saturating_sub(available), kib("MemFree:"), self.used_by_run(), kib("Buffers:") + kib("Cached:"), available];
+        let memory = [total, total.saturating_sub(available), kib("MemFree:"), self.used_by_run(), kib("Buffers:").saturating_add(kib("Cached:")), available];
         let mut out = "               total        used        free      shared  buff/cache   available\n".to_owned();
         for (name, sizes) in [("Mem:", &memory[..]), ("Swap:", &[0, 0, 0][..])] {
             let sizes: String = sizes.iter().map(|kib| format!("{:>12}", show(*kib))).collect();

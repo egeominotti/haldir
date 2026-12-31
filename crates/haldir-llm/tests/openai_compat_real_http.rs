@@ -679,3 +679,33 @@ async fn test_api_key_trimmed_header_validated_and_scrubbed_from_transport_error
         other => panic!("expected LlmError::Transport, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn test_stalled_response_body_maps_to_timeout_not_transport() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.expect("accept");
+        let mut req_buf = [0u8; 1024];
+        let _ = sock.read(&mut req_buf).await;
+        let partial = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"id\"\r\n";
+        let _ = sock.write_all(partial).await;
+        let _ = sock.flush().await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+
+    let mut cfg = base_config(format!("http://{addr}"));
+    cfg.tier1.as_mut().expect("tier1").timeout = Duration::from_millis(120);
+    let client = OpenAiCompatLlm::new(cfg).expect("build client");
+    let err = client
+        .simulate_shell(sample_shell_req(LlmTier::Tier1Local, "slow-body"))
+        .await
+        .expect_err("stalled chunked response body must time out");
+    assert!(
+        matches!(err, LlmError::Timeout { .. }),
+        "expected LlmError::Timeout for mid-body stall, got {err:?}"
+    );
+    server.abort();
+}

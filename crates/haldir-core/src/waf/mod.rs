@@ -12,6 +12,7 @@ mod multipart;
 mod nosqli_value;
 mod path_text;
 mod response_dlp;
+mod response_dlp_pem;
 mod script_probe;
 mod shell_lexer;
 mod shell_run;
@@ -127,7 +128,7 @@ pub struct WafRequestView<'a> {
 pub fn is_path_excluded(path: &str, exclude_paths: &[String]) -> bool {
     if exclude_paths.is_empty() { return false; }
     let raw_path = path.split(['?', '#']).next().unwrap_or(path);
-    if decode::has_raw_or_encoded_backslash(raw_path) || decode::has_dot_segment(raw_path) { return false; }
+    if decode::has_raw_or_encoded_backslash(raw_path) || decode::has_dot_segment(raw_path) || decode::has_encoded_slash(raw_path) { return false; }
     let Ok(norm_path) = normalize_path_cow(raw_path) else { return false; };
     let np = norm_path.as_ref();
     if np.contains('\\') { return false; }

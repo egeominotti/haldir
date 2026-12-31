@@ -1,6 +1,8 @@
 //! `haldir reload`: sends SIGHUP and reports what the daemon made of it.
 
 use std::path::Path;
+#[cfg(any(target_os = "linux", test))]
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -53,7 +55,7 @@ pub async fn run_reload_cmd(
         (online, before, note) = poll_metrics(&metrics_url).await;
     }
 
-    let (method, pid) = send_sighup_to_daemon(explicit_pid)?;
+    let (method, pid) = send_sighup_to_daemon(&cfg_path, explicit_pid)?;
     let answer = if online { wait_for_answer(&metrics_url, &before).await } else { Answer::None(note) };
     match answer {
         Answer::Applied(now) => Ok(ReloadCmdOutput {
@@ -141,7 +143,49 @@ pub fn format_reload_output(out: &ReloadCmdOutput) -> String {
     )
 }
 
-fn send_sighup_to_daemon(explicit_pid: Option<u32>) -> Result<(String, Option<u32>), CliError> {
+#[cfg(any(target_os = "linux", test))]
+const DEFAULT_SYSTEMD_CONFIG: &str = "/etc/haldir/haldir.toml";
+
+/// Extracts `--config <path>` / `--config=<path>` / `-c <path>` from systemd `ExecStart` text.
+#[cfg(any(target_os = "linux", test))]
+fn extract_service_config_path(exec_start: &str) -> Option<PathBuf> {
+    let tokens: Vec<&str> = exec_start
+        .split_whitespace()
+        .map(|tok| tok.trim_matches([';', '"', '\'']))
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    for (idx, tok) in tokens.iter().enumerate() {
+        if let Some(val) = tok.strip_prefix("--config=").or_else(|| tok.strip_prefix("-c="))
+            && !val.is_empty()
+        {
+            return Some(PathBuf::from(val));
+        }
+        if matches!(*tok, "--config" | "-c")
+            && let Some(next) = tokens.get(idx + 1)
+            && !next.is_empty()
+        {
+            return Some(PathBuf::from(next));
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn canonical_or_abs(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Returns `true` when `haldir.service` runs with `cfg_path` (or defaults to `/etc/haldir/haldir.toml`).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn service_matches_config(cfg_path: &Path, exec_start: &str) -> bool {
+    let svc_cfg = extract_service_config_path(exec_start)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_SYSTEMD_CONFIG));
+    canonical_or_abs(cfg_path) == canonical_or_abs(&svc_cfg)
+}
+
+fn send_sighup_to_daemon(cfg_path: &Path, explicit_pid: Option<u32>) -> Result<(String, Option<u32>), CliError> {
     #[cfg(unix)]
     {
         if let Some(pid) = explicit_pid {
@@ -155,18 +199,33 @@ fn send_sighup_to_daemon(explicit_pid: Option<u32>) -> Result<(String, Option<u3
             && out.status.success()
         {
             let pid_str = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            let exec_start = Command::new("systemctl")
+                .args(["show", "-p", "ExecStart", "--value", "haldir.service"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
             if let Ok(pid) = pid_str.parse::<u32>()
                 && pid > 1
+                && service_matches_config(cfg_path, &exec_start)
             {
                 let reload = Command::new("systemctl")
                     .args(["reload", "haldir.service"])
-                    .status()
+                    .output()
                     .map_err(|err| CliError::io("systemctl", err))?;
-                if reload.success() {
+                if reload.status.success() {
                     return Ok(("systemctl reload haldir.service".to_owned(), Some(pid)));
                 }
+                let stderr = String::from_utf8_lossy(&reload.stderr).trim().to_owned();
+                let detail = if stderr.is_empty() { String::new() } else { format!(": {stderr}") };
+                return Err(CliError::Reload(format!(
+                    "systemctl reload haldir.service failed (exit {:?}){detail}",
+                    reload.status.code()
+                )));
             }
         }
+        let _ = cfg_path;
         // Anchored: SIGHUP would end a shell that only has `haldir run` somewhere in its arguments.
         if let Ok(out) = Command::new("pgrep").args(["-f", "^([^ ]*/)?haldir run"]).output()
             && out.status.success()
@@ -188,7 +247,7 @@ fn send_sighup_to_daemon(explicit_pid: Option<u32>) -> Result<(String, Option<u3
     }
     #[cfg(not(unix))]
     {
-        let _ = explicit_pid;
+        let _ = (cfg_path, explicit_pid);
         Err(CliError::Config("SIGHUP hot-reload requires a Unix platform".to_owned()))
     }
 }
@@ -205,4 +264,24 @@ fn send_kill_hup(pid: u32) -> Result<(), CliError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_matches_config_checks_exec_start_config_argument() {
+        let default_exec = "{ path=/usr/local/bin/haldir ; argv[]=/usr/local/bin/haldir run --config /etc/haldir/haldir.toml ; }";
+        assert!(service_matches_config(Path::new("/etc/haldir/haldir.toml"), default_exec));
+        assert!(!service_matches_config(Path::new("/tmp/staging/haldir.toml"), default_exec));
+
+        let custom_exec = "{ path=/usr/local/bin/haldir ; argv[]=/usr/local/bin/haldir run --config=/opt/haldir/staging.toml ; }";
+        assert!(service_matches_config(Path::new("/opt/haldir/staging.toml"), custom_exec));
+        assert!(!service_matches_config(Path::new("/etc/haldir/haldir.toml"), custom_exec));
+
+        let implicit_exec = "/usr/local/bin/haldir run";
+        assert!(service_matches_config(Path::new("/etc/haldir/haldir.toml"), implicit_exec));
+        assert!(!service_matches_config(Path::new("/tmp/other.toml"), implicit_exec));
+    }
 }

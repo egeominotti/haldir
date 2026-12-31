@@ -97,7 +97,8 @@ impl ShellHost {
         let boot = last_time(&company, "boot", settled, company.number("days between boots", 40, 90));
         let installed = Moment::at(FIRST_INSTALLATION + company.number("installed", 0, 480 * DAY)).min(boot.before(30 * DAY));
         let deployed = last_time(&company, "deploy", settled, company.number("days between deploys", 9, 30))
-            .max(installed.after(DAY));
+            .max(installed.after(DAY))
+            .min(login);
         let started = boot.after(company.number("app start", 9, 25)).max(deployed.after(40)).min(login);
         let mut host = Self {
             kernel: Kernel::of(&company, boot),
@@ -181,7 +182,10 @@ impl ShellHost {
         let per_hour = self.company.number("processes per hour", 90, 700);
         let first = self.company.number("first process", 780, 1_250);
         // Above this the kernel begins again at 300.
-        (first + up * per_hour / HOUR) % 4_194_304
+        let grown = (up / HOUR)
+            .saturating_mul(per_hour)
+            .saturating_add((up % HOUR).saturating_mul(per_hour) / HOUR);
+        first.saturating_add(grown) % 4_194_304
     }
 
     pub(super) fn is_root(&self) -> bool {

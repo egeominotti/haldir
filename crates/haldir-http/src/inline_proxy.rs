@@ -107,7 +107,7 @@ async fn answer_inline(state: &HttpState, peer_ext: Option<Extension<PeerInfo>>,
                 Err(resp) => return resp,
             };
             if state.policy().http.enable_websocket
-                && crate::ws_proxy::is_websocket_upgrade(req.method(), req.headers())
+                && crate::ws_proxy::is_websocket_upgrade(req.version(), req.method(), req.headers())
             {
                 crate::sentinel_hook::maybe_emit_inline(state, &ctx, req.method(), req.uri(), req.headers());
                 return crate::ws_proxy::handle_websocket_upgrade(state, &ctx, req).await;
@@ -230,7 +230,7 @@ async fn forward_upstream(
         https: parts.extensions.get::<ReceivedOverTls>().is_some(),
         preserve_host,
     };
-    let inbound_sink_headers = crate::tarpit_sink::capture_inbound_sink_headers(state, ctx, &parts.headers);
+    let inbound_sink_headers = crate::tarpit_sink::capture_inbound_sink_headers(state, ctx, &parts.uri, &parts.headers);
     let reader = Reader::of(state, ctx, &parts.uri, &parts.headers);
     let wants_page = crate::page_bait::may_want_page(&parts.method, &parts.headers);
     let sentinel_frame = crate::sentinel_hook::build_inline_frame(state, ctx, &parts.method, &parts.uri, &parts.headers);

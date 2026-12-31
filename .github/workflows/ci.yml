@@ -266,9 +266,13 @@ jobs:
         run: |
           if [ ! -x "$HOME/.cargo/bin/bpf-linker" ]; then
             mkdir -p "$HOME/.cargo/bin"
-            curl -fsSL https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
-              | tar --zstd -xf - -C "$HOME/.cargo/bin" bpf-linker
+            tmp="$(mktemp "${RUNNER_TEMP:-/tmp}/bpf-linker.XXXXXX")"
+            trap 'rm -f "$tmp"' EXIT
+            curl -fsSL -o "$tmp" https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst
+            printf '0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410  %s\n' "$tmp" | sha256sum -c -
+            tar --zstd -xf "$tmp" -C "$HOME/.cargo/bin" bpf-linker
             chmod 0755 "$HOME/.cargo/bin/bpf-linker"
+            rm -f "$tmp"
           fi
           bpf-linker --version
 

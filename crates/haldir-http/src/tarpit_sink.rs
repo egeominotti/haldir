@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::header::{ACCEPT, RANGE, USER_AGENT};
+use axum::http::header::{ACCEPT, HOST, RANGE, USER_AGENT};
 use axum::http::{HeaderMap, HeaderName, Method, Request, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -22,6 +22,7 @@ use crate::context::{
 use crate::http_guards::{bad_request_close_response, drop_close_response, has_malicious_hop_by_hop_connection};
 use crate::note::note_banned_request;
 use crate::persist::now_unix_ms;
+use crate::proxy_headers::visited_host;
 use crate::state::{HttpState, PeerInfo, RequestContext};
 use crate::story::Reader;
 use crate::stream_end::{StreamEnd, end_soon};
@@ -34,6 +35,8 @@ use crate::trapped::decoy_for_trapped;
 
 pub(crate) const MAX_SINK_BODY_BYTES: usize = 4_096;
 const STREAM_CHUNK_BYTES: usize = 64;
+const REQUEST_RANGE: HeaderName = HeaderName::from_static("request-range");
+const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 
 /// Pre-routing standalone interceptor routing `BanVerdict::Tarpit` requests into the
 /// Cognitive Goal-Sink BEFORE Axum route/method matching (preventing `405` on `POST /`).
@@ -97,19 +100,27 @@ pub(crate) async fn read_sink_post_body(
     read_body_for_trap(state, body, MAX_SINK_BODY_BYTES).await
 }
 
-/// Captures inbound `Accept`, `User-Agent`, and trusted `X-JA4` before header rewriting when
-/// DLP or inline 404-probe tarpits may emit a `SinkToken` on the response path, and `Range` for DLP.
+/// Captures inbound headers before upstream rewriting for response-path DLP and 404-flood tarpits.
 pub(crate) fn capture_inbound_sink_headers(
-    state: &HttpState, ctx: &RequestContext, headers: &HeaderMap,
+    state: &HttpState, ctx: &RequestContext, uri: &Uri, headers: &HeaderMap,
 ) -> HeaderMap {
     let policy = state.policy();
     let mut out = HeaderMap::new();
     // Response DLP has to know whether the client asked for a part of the response.
-    if policy.waf.response_dlp_enabled && let Some(v) = headers.get(RANGE) { out.insert(RANGE, v.clone()); }
-    let needed = policy.http.tarpit_sink != TarpitSinkMode::Off
-        && (policy.waf.response_dlp_enabled || (policy.waf.enabled && policy.waf.script_probe_threshold > 0));
-    if !needed { return out; }
+    if policy.waf.response_dlp_enabled {
+        if let Some(v) = headers.get(RANGE) { out.insert(RANGE, v.clone()); }
+        if let Some(v) = headers.get(&REQUEST_RANGE) { out.insert(REQUEST_RANGE, v.clone()); }
+    }
+    let may_tarpit = policy.waf.response_dlp_enabled
+        || (policy.waf.enabled && policy.waf.script_probe_threshold > 0);
+    if !may_tarpit { return out; }
     if let Some(v) = headers.get(ACCEPT) { out.insert(ACCEPT, v.clone()); }
+    if let Some(v) = visited_host(uri, headers) { out.insert(HOST, v); }
+    if ctx.effective_peer_trusted
+        && let Some(v) = headers.get_all(&X_FORWARDED_PROTO).iter().next_back()
+    {
+        out.insert(X_FORWARDED_PROTO, v.clone());
+    }
     if let Some(v) = headers.get(USER_AGENT) { out.insert(USER_AGENT, v.clone()); }
     if ctx.effective_peer_trusted && let Some(v) = headers.get_all("x-ja4").iter().next_back() {
         out.insert(HeaderName::from_static("x-ja4"), v.clone());

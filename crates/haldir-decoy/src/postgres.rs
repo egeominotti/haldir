@@ -4,7 +4,7 @@ use haldir_core::{KeySet, ReaderKeys};
 use tokio::net::TcpStream;
 
 use crate::logins::{Attempt, Login};
-use crate::persist::{DecoyState, now_unix_ms};
+use crate::persist::{DecoyState, now_unix_ms, sanitize_decoy_text};
 use crate::postgres_extended::Extended;
 use crate::postgres_facts::{Error, release};
 use crate::postgres_reply::Session;
@@ -108,6 +108,7 @@ async fn login(stream: &mut TcpStream, visit: &mut Visit) -> Option<Talk> {
     let mut hello = Vec::new();
     // Of a later version it knows no more than 3.0, and says so.
     if number != PROTOCOL_3 { push(&mut hello, b'v', &[0, 3, 0, 0, 0, 0, 0, 0]); }
+    let allowed = state.policy().http.allowed_origin.clone();
     let mut rest = body.as_slice();
     let (mut user, mut database, mut settings) = (String::new(), String::new(), Vec::new());
     while !rest.is_empty() && settings.len() < 8 {
@@ -118,7 +119,7 @@ async fn login(stream: &mut TcpStream, visit: &mut Visit) -> Option<Talk> {
             "" => break,
             "user" => user = value,
             "database" => database = value,
-            "application_name" => settings.push(("application_name".to_owned(), value)),
+            "application_name" => settings.push(("application_name".to_owned(), sanitize_decoy_text(&value, &allowed, ""))),
             _ => {}
         }
     }
@@ -148,14 +149,24 @@ async fn login(stream: &mut TcpStream, visit: &mut Visit) -> Option<Talk> {
     visit.record("handshake", if login == Login::WithKey { Key::Used } else { Key::None }, true).await;
     let password = match login {
         Login::Refused => {
-            visit.write(stream, &refuse(Error::fatal("28P01", "auth_failed", format!("password authentication failed for user \"{user:.63}\"")))).await;
+            let msg = sanitize_decoy_text(
+                &format!("password authentication failed for user \"{user:.63}\""),
+                &allowed,
+                "password authentication failed",
+            );
+            visit.write(stream, &refuse(Error::fatal("28P01", "auth_failed", msg))).await;
             return None;
         }
         Login::Guessed(password) => password,
         Login::WithKey => keys.api_key.clone(),
     };
     if ![state.company.database.as_str(), "postgres", "template1"].contains(&database.as_str()) {
-        visit.write(stream, &refuse(Error::fatal("3D000", "no_database", format!("database \"{database:.63}\" does not exist")))).await;
+        let msg = sanitize_decoy_text(
+            &format!("database \"{database:.63}\" does not exist"),
+            &allowed,
+            "database does not exist",
+        );
+        visit.write(stream, &refuse(Error::fatal("3D000", "no_database", msg))).await;
         return None;
     }
 
@@ -173,6 +184,10 @@ async fn login(stream: &mut TcpStream, visit: &mut Visit) -> Option<Talk> {
     cancel_key.extend(cancel.iter().take(4));
     push(&mut welcome, b'K', &cancel_key);
     push(&mut welcome, b'Z', b"I");
+    if checked(&state, &keys, &welcome).is_none() {
+        visit.write(stream, &refuse(Error::too_hard())).await;
+        return None;
+    }
     if !visit.write(stream, &welcome).await { return None; }
     let session = Session { user, password, database, address: visit.ip, port, pid, began: now_unix_ms() / 1_000, settings, block: b'I' };
     Some(Talk { session, extended: Extended::default(), keys })

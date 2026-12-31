@@ -88,9 +88,9 @@ impl<'a> Cluster<'a> {
         };
         // What people search is built anew each night, with what came in since.
         let nightly = |name: String, size: u64, daily: u64, holds| {
-            let built = self.now - (self.now + company.number(&name, 0, DAY)) % DAY;
+            let built = self.now.saturating_sub((self.now + company.number(&name, 0, DAY)) % DAY);
             let days = company.number("elastic days before", 250, 900) + (built / DAY).saturating_sub(20_400);
-            index(name, days * daily, size, built, holds, built - days * DAY, DAY * 1_000 / daily)
+            index(name, days * daily, size, built, holds, built.saturating_sub(days * DAY), DAY * 1_000 / daily)
         };
         let customers = company.choose("elastic customers", ["customers", "crm-contacts", "users", "members", "clients", "subscribers"]);
         let orders = match company.number("elastic orders", 0, 4) {
@@ -106,7 +106,7 @@ impl<'a> Cluster<'a> {
             3 => "connectors".to_owned(),
             _ => format!("{}-credentials", company.service),
         };
-        let old = self.now - self.now % DAY - DAY * company.number("elastic secrets built", 60, 500) + company.number("elastic secrets hour", 25_000, 65_000);
+        let old = self.now.saturating_sub(self.now % DAY).saturating_sub(DAY * company.number("elastic secrets built", 60, 500)) + company.number("elastic secrets hour", 25_000, 65_000);
         let count = 4 + company.number("elastic secret count", 0, 3);
         let mut all = vec![
             nightly(customers.to_owned(), company.number("elastic customer bytes", 290, 560), company.number("elastic customers a day", 3, 60), Holds::Customers),
@@ -121,7 +121,7 @@ impl<'a> Cluster<'a> {
         };
         let per_day = company.number("elastic log lines", 9_000, 260_000);
         for ago in 0..company.number("elastic log days", 1, 6) {
-            let midnight = self.now - self.now % DAY - ago * DAY;
+            let midnight = self.now.saturating_sub(self.now % DAY).saturating_sub(ago * DAY);
             let name = format!("{logs}-{}", Moment::at(midnight).day().replace('-', "."));
             // No two days are the same, and the index of today grows once a minute.
             let whole = per_day * company.number(&format!("{name} lines"), 7_600, 12_400) / 10_000;

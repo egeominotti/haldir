@@ -956,31 +956,56 @@ fn a_requested_restart_happens_even_if_the_file_is_already_new() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_service_that_runs_the_installed_file_is_not_restarted_again() {
+    let spawn_idle = |bin: &Path| {
+        (0..100)
+            .find_map(|_| {
+                match Command::new(bin)
+                    .args(["top", "--metrics-url", "http://127.0.0.1:9/metrics", "--interval-ms", "60000"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        None
+                    }
+                    started => Some(started.expect("daemon")),
+                }
+            })
+            .expect("daemon")
+    };
     let dir = TempDir::new().expect("tempdir");
-    // Where one program has all of coreutils in it, as on Ubuntu 26.04, it does nothing under another name.
-    let program = dir.path().join("sleep");
-    fs::copy("/bin/sleep", &program).expect("copy");
-    // Another test that starts a program at this moment has the file open for writing until its own `exec`.
-    let mut daemon = (0..100).find_map(|_| match Command::new(&program).arg("60").spawn() {
-        Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => { std::thread::sleep(std::time::Duration::from_millis(20)); None }
-        started => Some(started.expect("daemon")),
-    }).expect("daemon");
-    write_fake_bin(&dir.path().join("haldir"), "0.3.8");
+    let program = dir.path().join("haldir");
+    fs::copy(env!("CARGO_BIN_EXE_haldir"), &program).expect("copy");
+    let mut daemon = spawn_idle(&program);
     let show = format!("[ $1 != show ] || echo {}\n", daemon.id());
-    let current = ["--version", "0.3.8", "--base-url", "http://127.0.0.1:9", "--restart-systemd"];
+    let ver = env!("CARGO_PKG_VERSION");
+    let current = ["--version", ver, "--base-url", "http://127.0.0.1:9", "--restart-systemd"];
     let (out, calls) = update_with_systemctl(dir.path(), &show, &current);
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(out.status.success() && !calls.contains("restart"), "{calls} {text}");
     assert!(text.contains("already runs"), "{text}");
 
     // Replaced on disk, as an update does it.
-    fs::copy("/bin/sleep", dir.path().join("new")).expect("copy");
+    fs::copy(env!("CARGO_BIN_EXE_haldir"), dir.path().join("new")).expect("copy");
     fs::rename(dir.path().join("new"), &program).expect("rename");
     let (out, calls) = update_with_systemctl(dir.path(), &show, &current);
     let _ = daemon.kill();
     let _ = daemon.wait();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(calls.contains("restart haldir.service"), "the old program goes on running: {calls}");
+
+    // When haldir.service executes a different binary than --target-bin, never restart it.
+    let other_bin = dir.path().join("other-haldir");
+    fs::copy(env!("CARGO_BIN_EXE_haldir"), &other_bin).expect("copy other haldir");
+    let mut other = spawn_idle(&other_bin);
+    let show_other = format!("[ $1 != show ] || echo {}\n", other.id());
+    let (out, calls) = update_with_systemctl(dir.path(), &show_other, &current);
+    let _ = other.kill();
+    let _ = other.wait();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success() && !calls.contains("restart"), "{calls} {text}");
+    assert!(text.contains("not restarted"), "{text}");
 }
 
 /// A second name for the old `.prev` sees every write into that file, but not a replacement.

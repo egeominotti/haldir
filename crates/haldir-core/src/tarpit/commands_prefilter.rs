@@ -101,6 +101,70 @@ pub(super) fn scan_mask(_lower: &str) -> u8 {
     ALL_FLAGS
 }
 
+fn is_cmd_sep(b: u8) -> bool {
+    matches!(b, b'\n' | b'\r' | b';' | b'|' | b'&')
+}
+
+fn strip_token_quote_pairs_once(input: &str) -> Option<String> {
+    if !input.as_bytes().iter().any(|&b| b == b'\'' || b == b'"') {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut seg_start = 0usize;
+
+    while seg_start < bytes.len() {
+        while bytes.get(seg_start).copied().is_some_and(is_cmd_sep) {
+            seg_start = seg_start.saturating_add(1);
+        }
+        let mut seg_end = seg_start;
+        while bytes.get(seg_end).copied().is_some_and(|b| !is_cmd_sep(b)) {
+            seg_end = seg_end.saturating_add(1);
+        }
+        if seg_start == seg_end {
+            break;
+        }
+        let mut i = seg_start;
+        while i < seg_end {
+            let Some(&b) = bytes.get(i) else { break };
+            if matches!(b, b'\'' | b'"')
+                && let Some(tail) = bytes.get(i.saturating_add(1)..seg_end)
+                && let Some(rel_close) = tail.iter().position(|&c| c == b)
+            {
+                let close = i.saturating_add(1).saturating_add(rel_close);
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                if let Some(span) = input.get(copied..i) {
+                    buf.push_str(span);
+                }
+                if let Some(inner) = input.get(i.saturating_add(1)..close) {
+                    buf.push_str(inner);
+                }
+                i = close.saturating_add(1);
+                copied = i;
+                continue;
+            }
+            i = i.saturating_add(1);
+        }
+        seg_start = seg_end;
+    }
+
+    if let Some(buf) = out.as_mut()
+        && let Some(tail) = input.get(copied..)
+    {
+        buf.push_str(tail);
+    }
+    out
+}
+
+/// Strips up to two layers of balanced `'`/`"` quote pairs within each command segment
+/// (`b''ash` -> `bash`, `'import s'ocket` -> `import socket`, `"b''ash"` -> `bash`) while leaving
+/// unpaired apostrophes (`it's`, `don't`) untouched. Returns `None` when nothing changes.
+pub(super) fn strip_token_quote_pairs(input: &str) -> Option<String> {
+    let first = strip_token_quote_pairs_once(input)?;
+    Some(strip_token_quote_pairs_once(&first).unwrap_or(first))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::commands::{check_forbidden_patterns, check_forbidden_patterns_with_mask};

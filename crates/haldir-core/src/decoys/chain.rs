@@ -134,7 +134,10 @@ fn copies(archive: Archive<'_>, story: &Story<'_>) -> String {
     let mut rows = vec![entry(archive.name, archive.len as u64, archive.made, true)];
     for back in 1..4 {
         let made = archive.made.before(back * day);
-        rows.push(entry(&archive_name(company, made), archive.len as u64 - back * company.number("archive grows", 1, 9) * 16, made, false));
+        let size = (archive.len as u64)
+            .saturating_sub(back * company.number("archive grows", 1, 9) * 16)
+            .max(16);
+        rows.push(entry(&archive_name(company, made), size, made, false));
     }
     let rows = list(rows);
     match layout {

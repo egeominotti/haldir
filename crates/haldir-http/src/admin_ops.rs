@@ -18,6 +18,7 @@ use tracing::warn;
 use crate::admin_guard::{has_json_content_type, verify_admin_read_auth, verify_signed_post_hmac};
 use crate::http_guards::{body_read_error_response, read_bounded_body};
 use crate::ingest::handle_ingest_canary_trip;
+use crate::peer_guard::is_peer_address_allowed;
 use crate::peer_sync::handle_ingest_peer_sync;
 use crate::persist::now_unix_ms;
 use crate::state::{HttpState, PeerInfo};
@@ -38,15 +39,40 @@ struct UnbanRequest {
 }
 
 /// Attaches control-plane ingest, admin ops, and `/metrics` routes onto `router`.
-pub(crate) fn mount_control_admin_routes(router: Router<HttpState>) -> Router<HttpState> {
-    router
+///
+/// Omits `POST /_haldir/ingest/peer-sync` whenever dedicated `http.peer_listen_addr` is configured
+/// so peer traffic cannot bypass PQ-mTLS, `peer_allowed_cidrs`, or serial revocation via plaintext admin.
+pub(crate) fn mount_control_admin_routes(
+    router: Router<HttpState>,
+    state: &HttpState,
+) -> Router<HttpState> {
+    let router = router
         .route("/_haldir/ingest/canary-trip", post(handle_ingest_canary_trip))
         .route("/_haldir/ingest/waf-alert", post(handle_waf_alert))
-        .route("/_haldir/ingest/peer-sync", post(handle_ingest_peer_sync))
         .route("/_haldir/admin/bans", get(handle_admin_bans))
         .route("/_haldir/admin/unban", post(handle_admin_unban))
         .route("/_haldir/admin/bait-snippet", get(handle_admin_bait_snippet))
-        .route("/metrics", get(handle_metrics))
+        .route("/metrics", get(handle_metrics));
+    if state.snapshot().policy.http.peer_listen_addr.is_none() {
+        router.route("/_haldir/ingest/peer-sync", post(handle_admin_peer_sync))
+    } else {
+        router
+    }
+}
+
+async fn handle_admin_peer_sync(
+    State(state): State<HttpState>,
+    peer_ext: Option<Extension<PeerInfo>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let peer = peer_ext.map(|ext| canonical_ip(ext.0.tcp_peer));
+    if peer.is_some_and(|ip| !is_peer_address_allowed(&state.policy().http, ip)) {
+        metrics::counter!("haldir_peer_sync_revoked_rejected_total", "layer" => "connection")
+            .increment(1);
+        return (StatusCode::FORBIDDEN, "peer is revoked").into_response();
+    }
+    handle_ingest_peer_sync(State(state), headers, body).await
 }
 
 async fn handle_metrics(State(state): State<HttpState>) -> Response {

@@ -207,8 +207,11 @@ pub(crate) fn pem_decode_first(pem_text: &str, expected_label: &str) -> Result<V
         .map_err(|err| CliError::Config(format!("invalid base64 in PEM `{expected_label}`: {err}")))
 }
 
-/// Extracts the verbatim DER-encoded `subject` Name TLV from an X.509 v3 certificate DER blob.
-pub(crate) fn extract_cert_subject_der(cert_der: &[u8]) -> Result<Vec<u8>, CliError> {
+/// Extracts the verbatim DER-encoded `subject` Name TLV and raw 32-byte Ed25519 public key
+/// from an X.509 v3 certificate DER blob's SubjectPublicKeyInfo.
+pub(crate) fn extract_cert_subject_and_ed25519_pubkey(
+    cert_der: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), CliError> {
     let (cert_tag, cert_body, _) = read_tlv(cert_der)?;
     if cert_tag != 0x30 {
         return Err(CliError::Config("invalid X.509 certificate outer SEQUENCE".to_owned()));
@@ -229,7 +232,28 @@ pub(crate) fn extract_cert_subject_der(cert_der: &[u8]) -> Result<Vec<u8>, CliEr
     }
     let (_, _, after_subject) = read_tlv(tbs)?;
     let subject_len = tbs.len().saturating_sub(after_subject.len());
-    Ok(tbs[..subject_len].to_vec())
+    let subject_der = tbs[..subject_len].to_vec();
+
+    let (spki_tag, spki_body, _) = read_tlv(after_subject)?;
+    if spki_tag != 0x30 {
+        return Err(CliError::Config("invalid X.509 SubjectPublicKeyInfo SEQUENCE".to_owned()));
+    }
+    let (alg_tag, alg_body, after_alg) = read_tlv(spki_body)?;
+    if alg_tag != 0x30 {
+        return Err(CliError::Config("invalid X.509 SPKI AlgorithmIdentifier".to_owned()));
+    }
+    let (oid_tag, oid_bytes, _) = read_tlv(alg_body)?;
+    if oid_tag != 0x06 || oid_bytes != OID_ED25519 {
+        return Err(CliError::Config("CA certificate public key is not Ed25519".to_owned()));
+    }
+    let (bits_tag, bits_body, _) = read_tlv(after_alg)?;
+    let Some((&unused_bits, pubkey)) = bits_body.split_first() else {
+        return Err(CliError::Config("empty X.509 subjectPublicKey BIT STRING".to_owned()));
+    };
+    if bits_tag != 0x03 || unused_bits != 0 || pubkey.len() != 32 {
+        return Err(CliError::Config("invalid Ed25519 public key in CA certificate".to_owned()));
+    }
+    Ok((subject_der, pubkey.to_vec()))
 }
 
 fn read_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), CliError> {

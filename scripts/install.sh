@@ -298,7 +298,6 @@ while [ $# -gt 0 ]; do
             DO_AUTO=1
             if [ "$PROFILE_EXPLICIT" -eq 0 ]; then
                 PROFILE="auto"
-                PROFILE_EXPLICIT=1
             fi
             if [ "$PROXY_EXPLICIT" -eq 0 ]; then
                 PROXY_MODE="auto"
@@ -514,19 +513,23 @@ validate_proxy_name() {
 }
 
 detect_proxy() {
-    if command -v nginx >/dev/null 2>&1; then
-        printf '%s\n' "nginx"
-    elif command -v caddy >/dev/null 2>&1; then
+    detect_root="${HALDIR_DETECT_ROOT:-}"
+    if command -v caddy >/dev/null 2>&1 || [ -f "${detect_root}/etc/caddy/Caddyfile" ]; then
         printf '%s\n' "caddy"
-    elif command -v apache2 >/dev/null 2>&1 || command -v httpd >/dev/null 2>&1; then
+    elif command -v nginx >/dev/null 2>&1 || [ -f "${detect_root}/etc/nginx/nginx.conf" ]; then
+        printf '%s\n' "nginx"
+    elif command -v apache2 >/dev/null 2>&1 || command -v httpd >/dev/null 2>&1 \
+        || [ -f "${detect_root}/etc/apache2/apache2.conf" ] \
+        || [ -f "${detect_root}/etc/httpd/conf/httpd.conf" ]; then
         printf '%s\n' "apache"
-    elif command -v traefik >/dev/null 2>&1; then
+    elif command -v traefik >/dev/null 2>&1 || [ -d "${detect_root}/etc/traefik" ]; then
         printf '%s\n' "traefik"
-    elif command -v haproxy >/dev/null 2>&1; then
+    elif command -v haproxy >/dev/null 2>&1 || [ -f "${detect_root}/etc/haproxy/haproxy.cfg" ]; then
         printf '%s\n' "haproxy"
-    elif command -v envoy >/dev/null 2>&1; then
+    elif command -v envoy >/dev/null 2>&1 || [ -d "${detect_root}/etc/envoy" ]; then
         printf '%s\n' "envoy"
-    elif command -v kubectl >/dev/null 2>&1; then
+    elif command -v kubectl >/dev/null 2>&1 || command -v kubelet >/dev/null 2>&1 \
+        || [ -d "${detect_root}/etc/kubernetes" ]; then
         printf '%s\n' "k8s"
     else
         printf '%s\n' "none"
@@ -914,6 +917,7 @@ http:
           Connection: ""
           X-JA4: ""
           X-Haldir-Client-IP: ""
+          X-Real-IP: ""
           X-Haldir-Decision: ""
           X-Haldir-Action: ""
           X-Original-URI: ""
@@ -934,8 +938,10 @@ http:
         # Keep false unless EntryPoint forwardedHeaders.trustedIPs is explicitly locked
         # to a trusted upstream LB/CDN; otherwise clients can spoof X-Forwarded-* headers.
         trustForwardHeader: false
+        # Traefik copies authResponseHeaders onto the upstream request, not the client response.
+        # Keep X-Request-Id for backend request tracing; omit Link (use `mode = "inline"` failover
+        # above or `haldir emit-bait` if you want visitor responses to carry decoy Link headers).
         authResponseHeaders:
-          - "Link"
           - "X-Request-Id"
     haldir-tarpit-errors:
       errors:
@@ -1226,7 +1232,7 @@ backend real_app
 
 backend haldir_tarpit
     # Forward true client IP via binary PROXY protocol v2
-    server tarpit1 127.0.0.1:8080 send-proxy-v2 check
+    server tarpit1 127.0.0.1:8080 send-proxy-v2 check check-send-proxy
 EOF
             ;;
         k8s)
@@ -1527,6 +1533,10 @@ detect_platform() {
     ARCHIVE_NAME="${BIN_NAME}.tar.gz"
 }
 
+is_gnu_wget() {
+    command -v wget >/dev/null 2>&1 && wget --version 2>&1 | grep -qi 'GNU Wget'
+}
+
 fetch_file() {
     url="$1"
     dest="$2"
@@ -1539,8 +1549,10 @@ fetch_file() {
     elif command -v wget >/dev/null 2>&1; then
         if [ "$ALLOW_HTTP" -eq 1 ]; then
             wget -q -T 120 -O "$dest" "$url"
-        else
+        elif is_gnu_wget; then
             wget -q --https-only -T 120 -O "$dest" "$url"
+        else
+            die "curl or GNU wget is required for HTTPS-only release downloads"
         fi
     else
         die "neither 'curl' nor 'wget' found"
@@ -1562,7 +1574,14 @@ resolve_tag() {
             eff_url="$(curl -fsSIL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 30 -o /dev/null -w '%{url_effective}' "$latest_url" 2>/dev/null || true)"
         fi
     elif command -v wget >/dev/null 2>&1; then
-        loc_line="$(wget --max-redirect=0 -S --spider "$latest_url" 2>&1 | awk '/^[ \t\r]*[Ll]ocation:/ { print $2 }' | tr -d '\r' | tail -n 1 || true)"
+        if ! is_gnu_wget; then
+            die "curl or GNU wget is required for HTTPS-only release downloads"
+        fi
+        if [ "$ALLOW_HTTP" -eq 1 ]; then
+            loc_line="$(wget --max-redirect=0 -S --spider "$latest_url" 2>&1 | awk '/^[ \t\r]*[Ll]ocation:/ { print $2 }' | tr -d '\r' | tail -n 1 || true)"
+        else
+            loc_line="$(wget --https-only --max-redirect=0 -S --spider "$latest_url" 2>&1 | awk '/^[ \t\r]*[Ll]ocation:/ { print $2 }' | tr -d '\r' | tail -n 1 || true)"
+        fi
         eff_url="$loc_line"
     else
         die "neither 'curl' nor 'wget' found"
@@ -1838,13 +1857,16 @@ parse_storage_sqlite_path() {
     sqlite_val=""
     if [ -n "$cfg_path" ] && [ -f "$cfg_path" ]; then
         sqlite_val="$(awk '
-            /^\[storage\][ \t\r]*$/ { in_storage=1; next }
+            /^\[storage\][ \t\r]*(#.*)?$/ { in_storage=1; next }
             /^\[/ { in_storage=0 }
             in_storage && /^[ \t\r]*sqlite_path[ \t\r]*=/ {
                 sub(/^[^=]*=/, "")
                 sub(/#.*$/, "")
-                gsub(/^[ \t\r]*"|"[ \t\r]*$/, "")
                 gsub(/^[ \t\r]+|[ \t\r]+$/, "")
+                if ((substr($0, 1, 1) == "\"" && substr($0, length($0), 1) == "\"") ||
+                    (substr($0, 1, 1) == "\047" && substr($0, length($0), 1) == "\047")) {
+                    $0 = substr($0, 2, length($0) - 2)
+                }
                 print
                 exit
             }
@@ -2016,11 +2038,21 @@ provision_systemd() {
 
     if [ ! -f "$SYSTEMD_CONFIG" ]; then
         guard_systemd_existing_keys "$SYSTEMD_DATA_DIR"
-        # Pass --profile, optional --auto, and --data-dir so haldir init writes /var/lib/haldir/{haldir.db,ssh_host_ed25519_key,haldir-node.key,haldir-mldsa65.{pk,sk},audit.jsonl}
-        if [ "$DO_AUTO" -eq 1 ] && [ "$FORCE" -eq 1 ]; then
-            "$TARGET_BIN" init --auto --profile "$PROFILE" --output "$SYSTEMD_CONFIG" --data-dir "$SYSTEMD_DATA_DIR" --force >/dev/null
+        # Pass optional --auto, --profile (only when explicitly chosen so `haldir init --auto`
+        # uses full host stack discovery), and --data-dir so haldir init writes
+        # /var/lib/haldir/{haldir.db,ssh_host_ed25519_key,haldir-node.key,haldir-mldsa65.{pk,sk},audit.jsonl}
+        if [ "$DO_AUTO" -eq 1 ] && { [ "$PROFILE_EXPLICIT" -eq 0 ] || [ "$PROFILE_AUTO" -eq 1 ]; }; then
+            if [ "$FORCE" -eq 1 ]; then
+                "$TARGET_BIN" init --auto --output "$SYSTEMD_CONFIG" --data-dir "$SYSTEMD_DATA_DIR" --force >/dev/null
+            else
+                "$TARGET_BIN" init --auto --output "$SYSTEMD_CONFIG" --data-dir "$SYSTEMD_DATA_DIR" >/dev/null
+            fi
         elif [ "$DO_AUTO" -eq 1 ]; then
-            "$TARGET_BIN" init --auto --profile "$PROFILE" --output "$SYSTEMD_CONFIG" --data-dir "$SYSTEMD_DATA_DIR" >/dev/null
+            if [ "$FORCE" -eq 1 ]; then
+                "$TARGET_BIN" init --auto --profile "$PROFILE" --output "$SYSTEMD_CONFIG" --data-dir "$SYSTEMD_DATA_DIR" --force >/dev/null
+            else
+                "$TARGET_BIN" init --auto --profile "$PROFILE" --output "$SYSTEMD_CONFIG" --data-dir "$SYSTEMD_DATA_DIR" >/dev/null
+            fi
         elif [ "$FORCE" -eq 1 ]; then
             "$TARGET_BIN" init --profile "$PROFILE" --output "$SYSTEMD_CONFIG" --data-dir "$SYSTEMD_DATA_DIR" --force >/dev/null
         else
@@ -2076,40 +2108,103 @@ provision_systemd() {
     check_systemd_health "$SYSTEMD_CONFIG"
 }
 
+sh_single_quote_escape() {
+    printf '%s' "$1" | awk '
+        BEGIN { ORS = "" }
+        {
+            n = length($0)
+            for (i = 1; i <= n; i++) {
+                c = substr($0, i, 1)
+                if (c == "\047") {
+                    printf "\047\\\047\047"
+                } else {
+                    printf "%s", c
+                }
+            }
+        }
+    '
+}
+
+fish_double_quote_escape() {
+    printf '%s' "$1" | awk '
+        BEGIN { ORS = "" }
+        {
+            n = length($0)
+            for (i = 1; i <= n; i++) {
+                c = substr($0, i, 1)
+                if (c == "\\" || c == "\"" || c == "$") {
+                    printf "\\%s", c
+                } else {
+                    printf "%s", c
+                }
+            }
+        }
+    '
+}
+
+canonical_file_path() {
+    p="$1"
+    [ -e "$p" ] || return 1
+    d="$(dirname "$p")"
+    b="$(basename "$p")"
+    phys_d="$(cd "$d" 2>/dev/null && pwd -P)" || return 1
+    printf '%s/%s\n' "${phys_d%/}" "$b"
+}
+
 update_shell_path() {
     if [ "$DO_SYSTEMD" -eq 1 ] || [ "$NO_MODIFY_PATH" -eq 1 ]; then
         return 0
     fi
+    bin_dir_sanitized="$(printf '%sx' "$BIN_DIR" | LC_ALL=C tr -d '\001-\037\177')"
+    if [ "$bin_dir_sanitized" != "${BIN_DIR}x" ]; then
+        die "refusing to modify shell PATH: --bin-dir contains control or newline characters"
+    fi
+    bin_dir_clean="$BIN_DIR"
+    while [ "$bin_dir_clean" != "/" ]; do
+        case "$bin_dir_clean" in
+            */) bin_dir_clean="${bin_dir_clean%/}" ;;
+            *) break ;;
+        esac
+    done
     case ":${PATH:-}:" in
-        *":${BIN_DIR}:"*)
+        *":${bin_dir_clean}:"*|*":${bin_dir_clean}/:"*)
             # An older install in an earlier directory would still be the one that runs.
-            if [ "$(command -v haldir 2>/dev/null)" -ef "$TARGET_BIN" ]; then
-                step "PATH" "already contains $BIN_DIR"
-                return 0
-            fi
+            found_bin="$(command -v haldir 2>/dev/null || true)"
+            case "$found_bin" in
+                /*)
+                    found_canon="$(canonical_file_path "$found_bin" || true)"
+                    target_canon="$(canonical_file_path "$TARGET_BIN" || true)"
+                    if [ -n "$found_canon" ] && [ "$found_canon" = "$target_canon" ]; then
+                        step "PATH" "already contains $bin_dir_clean"
+                        return 0
+                    fi
+                    ;;
+            esac
             ;;
     esac
     [ -n "${HOME:-}" ] || return 0
     shell_name="$(basename "${SHELL:-sh}")"
+    sh_quoted="$(sh_single_quote_escape "$bin_dir_clean")"
     case "$shell_name" in
         zsh)
             rc_file="${HOME}/.zshrc"
-            line="export PATH=\"${BIN_DIR}:\$PATH\" # haldir"
+            line="export PATH='${sh_quoted}':\"\$PATH\" # haldir"
             reload_cmd="source ~/.zshrc"
             ;;
         bash)
             rc_file="${HOME}/.bashrc"
-            line="export PATH=\"${BIN_DIR}:\$PATH\" # haldir"
+            line="export PATH='${sh_quoted}':\"\$PATH\" # haldir"
             reload_cmd="source ~/.bashrc"
             ;;
         fish)
             rc_file="${HOME}/.config/fish/config.fish"
-            line="fish_add_path --move \"${BIN_DIR}\" # haldir"
+            fish_escaped="$(fish_double_quote_escape "$bin_dir_clean")"
+            line="fish_add_path --move \"${fish_escaped}\" # haldir"
             reload_cmd="source ~/.config/fish/config.fish"
             ;;
         *)
             rc_file="${HOME}/.profile"
-            line="export PATH=\"${BIN_DIR}:\$PATH\" # haldir"
+            line="export PATH='${sh_quoted}':\"\$PATH\" # haldir"
             reload_cmd=". ~/.profile"
             ;;
     esac
@@ -2163,8 +2258,10 @@ atomic_install_with_rollback() {
     if [ -f "$TARGET_BIN" ]; then
         # A binary that does not run must not replace the copy `--rollback` needs, nor may the one
         # that is being installed again: nothing would be left to go back to.
-        if [ ! -f "$PREV_BIN" ] || { [ -n "$("$TARGET_BIN" --version 2>/dev/null || true)" ] \
-            && [ "$(compute_sha256 "$TARGET_BIN")" != "$(compute_sha256 "$staged_bin")" ]; }; then
+        if [ ! -f "$PREV_BIN" ]; then
+            cp -p "$TARGET_BIN" "$PREV_BIN"
+        elif cur_target_ver="$("$TARGET_BIN" --version 2>/dev/null)" && [ -n "$cur_target_ver" ] \
+            && ! cmp -s "$TARGET_BIN" "$staged_bin"; then
             cp -p "$TARGET_BIN" "$PREV_BIN"
         fi
         had_prev=1
@@ -2449,13 +2546,19 @@ do_doctor() {
     if [ -n "$doctor_data_dir" ] && [ -d "$doctor_data_dir" ]; then
         keys_checked=0
         keys_insecure=0
-        for secret_file in haldir-node.key haldir-mldsa65.sk ssh_host_ed25519_key ssh_host_ecdsa_key ssh_host_rsa_key; do
+        for secret_file in haldir-node.key haldir-peer.key haldir-sentinel.key haldir-mldsa65.sk ssh_host_ed25519_key ssh_host_ecdsa_key ssh_host_rsa_key; do
             key_path="${doctor_data_dir%/}/${secret_file}"
             if [ -e "$key_path" ]; then
                 keys_checked=$((keys_checked + 1))
                 mode_str="$(ls -ld "$key_path" 2>/dev/null | awk '{ print $1 }')"
+                owner_exec="$(printf '%s\n' "$mode_str" | awk '{ print substr($1, 4, 1) }')"
                 group_other="$(printf '%s\n' "$mode_str" | awk '{ print substr($1, 5, 6) }')"
-                if [ "$group_other" != "------" ]; then
+                if [ "$secret_file" = "haldir-sentinel.key" ]; then
+                    if { [ "$group_other" != "------" ] && [ "$group_other" != "r-----" ]; } || [ "$owner_exec" != "-" ]; then
+                        keys_insecure=$((keys_insecure + 1))
+                        warn "Insecure key permissions on $key_path ($mode_str); run: chmod 0600 $key_path (or 0640 for shared haldir-sentinel group)"
+                    fi
+                elif [ "$group_other" != "------" ] || [ "$owner_exec" != "-" ]; then
                     keys_insecure=$((keys_insecure + 1))
                     warn "Insecure key permissions on $key_path ($mode_str); run: chmod 0600 $key_path"
                 fi
@@ -2509,17 +2612,7 @@ do_doctor() {
     fi
 
     metrics_url="$(parse_admin_metrics_url "$found_cfg")"
-    metrics_up=0
-    if command -v curl >/dev/null 2>&1; then
-        if curl -fsS --connect-timeout 1 --max-time 2 "$metrics_url" >/dev/null 2>&1; then
-            metrics_up=1
-        fi
-    elif command -v wget >/dev/null 2>&1; then
-        if wget -q -T 2 -O /dev/null "$metrics_url" >/dev/null 2>&1; then
-            metrics_up=1
-        fi
-    fi
-    if [ "$metrics_up" -eq 1 ]; then
+    if probe_http_ok "$metrics_url" haldir_runtime_up; then
         step "Metrics" "reachable ($metrics_url)"
     else
         step "Metrics" "not reachable ($metrics_url)"
@@ -2600,7 +2693,7 @@ main() {
         print_banner "source build"
         step "Target" "${BIN_NAME} (from source)"
         step "Version" "source checkout ($REPO_ROOT)"
-        if [ "$DO_SYSTEMD" -eq 1 ] || [ "$PROFILE_EXPLICIT" -eq 1 ]; then
+        if [ "$DO_SYSTEMD" -eq 1 ] || [ "$PROFILE_EXPLICIT" -eq 1 ] || [ "$DO_AUTO" -eq 1 ]; then
             step "Profile" "$(profile_display)"
         fi
         if [ "$DRY_RUN" -eq 1 ]; then
@@ -2654,7 +2747,7 @@ main() {
         print_banner "offline install"
         step "Target" "$BIN_NAME"
         step "OfflineDir" "$OFFLINE_DIR"
-        if [ "$DO_SYSTEMD" -eq 1 ] || [ "$PROFILE_EXPLICIT" -eq 1 ]; then
+        if [ "$DO_SYSTEMD" -eq 1 ] || [ "$PROFILE_EXPLICIT" -eq 1 ] || [ "$DO_AUTO" -eq 1 ]; then
             step "Profile" "$(profile_display)"
         fi
         if [ "$DRY_RUN" -eq 1 ]; then
@@ -2699,7 +2792,7 @@ main() {
                 sums_url="${DOWNLOAD_BASE%/}/releases/download/${NORMALIZED_VER}/SHA256SUMS"
             fi
             step "Version" "$tag_display"
-            if [ "$DO_SYSTEMD" -eq 1 ] || [ "$PROFILE_EXPLICIT" -eq 1 ]; then
+            if [ "$DO_SYSTEMD" -eq 1 ] || [ "$PROFILE_EXPLICIT" -eq 1 ] || [ "$DO_AUTO" -eq 1 ]; then
                 step "Profile" "$(profile_display)"
             fi
             step "Download" "$archive_url"
@@ -2716,10 +2809,14 @@ main() {
             return 0
         fi
 
+        if [ "$TARGET_OS" = "darwin" ] && [ -z "${HALDIR_DOWNLOAD_BASE:-}" ]; then
+            die "prebuilt GitHub Releases target Linux only (no macOS binary is published); on macOS re-run with --from-source or install via 'cargo install --locked --git https://github.com/${REPO}.git haldir-cli'"
+        fi
+
         TAG="$(resolve_tag "$NORMALIZED_VER")" || fail_from_sub "$TAG"
         VER_NO_V="${TAG#v}"
         step "Version" "$TAG"
-        if [ "$DO_SYSTEMD" -eq 1 ] || [ "$PROFILE_EXPLICIT" -eq 1 ]; then
+        if [ "$DO_SYSTEMD" -eq 1 ] || [ "$PROFILE_EXPLICIT" -eq 1 ] || [ "$DO_AUTO" -eq 1 ]; then
             step "Profile" "$(profile_display)"
         fi
 

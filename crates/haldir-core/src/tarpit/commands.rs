@@ -102,22 +102,10 @@ fn check_all_command_segments(haystack: &str) -> Result<(), SanitizerViolation> 
     let mut idx = 0usize;
 
     while let Some(&b) = bytes.get(idx) {
-        let sep_len = if matches!(b, b'\n' | b'\r' | b';') {
-            Some(1)
-        } else if b == b'|' {
-            if bytes.get(idx.saturating_add(1)) == Some(&b'|') {
-                Some(2)
-            } else {
-                Some(1)
-            }
-        } else if b == b'&' {
-            if bytes.get(idx.saturating_add(1)) == Some(&b'&') {
-                Some(2)
-            } else {
-                Some(1)
-            }
-        } else {
-            None
+        let sep_len = match b {
+            b'\n' | b'\r' | b';' => Some(1),
+            b'|' | b'&' => Some(if bytes.get(idx.saturating_add(1)) == Some(&b) { 2 } else { 1 }),
+            _ => None,
         };
         if let Some(len) = sep_len {
             let next_start = idx.saturating_add(len);
@@ -242,6 +230,14 @@ fn contains_env_pipe(haystack: &str) -> bool {
 }
 
 pub(super) fn check_forbidden_patterns(lower: &str) -> Result<(), SanitizerViolation> {
+    check_forbidden_direct(lower)?;
+    if let Some(unquoted) = commands_prefilter::strip_token_quote_pairs(lower) {
+        check_forbidden_direct(&unquoted)?;
+    }
+    Ok(())
+}
+
+fn check_forbidden_direct(lower: &str) -> Result<(), SanitizerViolation> {
     let mask = commands_prefilter::scan_mask(lower);
     if mask == 0 {
         return Ok(());

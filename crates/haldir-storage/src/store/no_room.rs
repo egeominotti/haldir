@@ -12,7 +12,8 @@ use super::{DEFAULT_STORE_QUEUE_CAPACITY, SqliteStore, StorageError, connect, un
 use crate::migrations::{SCHEMA_VERSION, apply_migrations};
 
 const TRY_AGAIN_AFTER: Duration = Duration::from_secs(10);
-const REOPEN_PAUSE: Duration = Duration::from_secs(1);
+const REOPEN_PAUSE: Duration = Duration::from_millis(100);
+const MAX_REOPEN_ATTEMPTS: usize = 2;
 
 impl SqliteStore {
     /// [`Self::open_with_busy_timeout`] for the daemon. If the database can be read but not written, it
@@ -28,6 +29,7 @@ impl SqliteStore {
             path: path.to_path_buf(),
             busy_timeout_ms,
             next_try: Instant::now() + TRY_AGAIN_AFTER,
+            unavailable_reason: None,
         });
         Ok((Self::start(conn, DEFAULT_STORE_QUEUE_CAPACITY, hindered)?, reason))
     }
@@ -38,27 +40,53 @@ pub(super) struct Hindered {
     path: PathBuf,
     busy_timeout_ms: u64,
     next_try: Instant,
+    unavailable_reason: Option<String>,
+}
+
+impl Hindered {
+    pub(super) fn unavailable_error(&self) -> StorageError {
+        StorageError::NotWritable {
+            path: self.path.clone(),
+            reason: self
+                .unavailable_reason
+                .clone()
+                .unwrap_or_else(|| "database connection temporarily unavailable".to_owned()),
+        }
+    }
 }
 
 /// Opens the database of `conn` again if it is time to, and as usual if there is room by now.
-pub(super) fn try_again(conn: &mut Connection, hindered: &mut Option<Hindered>) {
-    let Some(place) = hindered.as_mut().filter(|place| Instant::now() >= place.next_try) else { return };
-    let Ok(nothing) = Connection::open_in_memory() else { return };
-    // First, since it keeps everybody else out, this process too.
-    drop(std::mem::replace(conn, nothing));
-    loop {
-        // Another process may have been faster. It does not keep the database for long.
-        let Ok((again, reason)) = connect_as_far_as_possible(&place.path, place.busy_timeout_ms) else {
-            std::thread::sleep(REOPEN_PAUSE);
-            continue;
-        };
-        *conn = again;
-        place.next_try = Instant::now() + TRY_AGAIN_AFTER;
-        if reason.is_none() {
-            *hindered = None;
-        }
+/// Reopen retries are strictly bounded so the writer thread never deadlocks and remains responsive
+/// to shutdown even if the database disappears or becomes inaccessible.
+pub(super) fn try_again(conn: &mut Option<Connection>, hindered: &mut Option<Hindered>) {
+    let Some(place) = hindered.as_mut().filter(|place| Instant::now() >= place.next_try) else {
         return;
+    };
+    // First, since an exclusive connection keeps everybody else out, this process too.
+    drop(conn.take());
+    let mut last_err = None;
+    for attempt in 0..MAX_REOPEN_ATTEMPTS {
+        // Another process may have been faster. It does not keep the database for long.
+        match connect_as_far_as_possible(&place.path, place.busy_timeout_ms) {
+            Ok((again, reason)) => {
+                *conn = Some(again);
+                place.next_try = Instant::now() + TRY_AGAIN_AFTER;
+                place.unavailable_reason = None;
+                if reason.is_none() {
+                    *hindered = None;
+                }
+                return;
+            }
+            Err(err) => {
+                last_err = Some(err.to_string());
+                if attempt + 1 < MAX_REOPEN_ATTEMPTS {
+                    std::thread::sleep(REOPEN_PAUSE);
+                }
+            }
+        }
     }
+    place.next_try = Instant::now() + TRY_AGAIN_AFTER;
+    place.unavailable_reason = last_err;
 }
 
 /// The best connection there is, and why it is not the usual one.
@@ -117,4 +145,84 @@ fn connect_to_read(path: &Path, _busy_timeout_ms: u64) -> Result<Connection, Sto
     }
     conn.execute_batch("PRAGMA temp_store = MEMORY;")?;
     Ok(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::msg::{Reply, StoreMsg};
+    use crate::store::writer::writer_loop;
+    use std::sync::mpsc;
+
+    #[test]
+    fn try_again_bounds_retries_marks_unavailable_and_recovers() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let missing = dir.path().join("nonexistent_dir").join("haldir.sqlite");
+        // Pointing at a path whose parent cannot be created fails connect_as_far_as_possible.
+        std::fs::write(dir.path().join("nonexistent_dir"), b"blocker").expect("file");
+        let mut conn = Some(Connection::open_in_memory().expect("mem"));
+        let mut hindered = Some(Hindered {
+            path: missing.clone(),
+            busy_timeout_ms: 50,
+            next_try: Instant::now() - Duration::from_secs(1),
+            unavailable_reason: None,
+        });
+
+        let started = Instant::now();
+        try_again(&mut conn, &mut hindered);
+        assert!(started.elapsed() < Duration::from_secs(2), "try_again must bound retries");
+        assert!(conn.is_none(), "connection must be marked unavailable");
+        let place = hindered.as_ref().expect("stays hindered");
+        assert!(place.next_try > Instant::now());
+        assert!(matches!(place.unavailable_error(), StorageError::NotWritable { .. }));
+
+        // Restore a valid writable path and advance retry deadline -> recovers cleanly.
+        std::fs::remove_file(dir.path().join("nonexistent_dir")).expect("rm blocker");
+        hindered.as_mut().expect("hindered").next_try = Instant::now() - Duration::from_secs(1);
+        try_again(&mut conn, &mut hindered);
+        assert!(conn.is_some(), "recovered connection");
+        assert!(hindered.is_none(), "cleared hindered state after writable reopen");
+    }
+
+    #[test]
+    fn writer_loop_shutdown_skips_try_again_and_unavailable_ops_return_not_writable() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").expect("blocker");
+        let bad_path = blocker.join("haldir.sqlite");
+
+        // 1. Shutdown with overdue Hindered must skip try_again and complete immediately.
+        let (tx, rx) = mpsc::sync_channel(8);
+        let hindered = Some(Hindered {
+            path: bad_path.clone(),
+            busy_timeout_ms: 50,
+            next_try: Instant::now() - Duration::from_secs(1),
+            unavailable_reason: None,
+        });
+        let conn = Connection::open_in_memory().expect("mem");
+        let handle = std::thread::spawn(move || writer_loop(conn, rx, hindered));
+        let (rtx, rrx) = mpsc::channel();
+        tx.send(StoreMsg::Shutdown { reply: Reply::Sync(rtx) }).expect("send");
+        assert!(rrx.recv_timeout(Duration::from_secs(1)).expect("shutdown").is_ok());
+        handle.join().expect("join");
+
+        // 2. Normal op fails with NotWritable after bounded reopen, then Shutdown succeeds.
+        let (tx, rx) = mpsc::sync_channel(8);
+        let hindered = Some(Hindered {
+            path: bad_path,
+            busy_timeout_ms: 50,
+            next_try: Instant::now() - Duration::from_secs(1),
+            unavailable_reason: None,
+        });
+        let conn = Connection::open_in_memory().expect("mem");
+        let handle = std::thread::spawn(move || writer_loop(conn, rx, hindered));
+        let (ctx, crx) = mpsc::channel();
+        tx.send(StoreMsg::CountRows { reply: Reply::Sync(ctx) }).expect("send");
+        let res = crx.recv_timeout(Duration::from_secs(2)).expect("count_rows");
+        assert!(matches!(res, Err(StorageError::NotWritable { .. })), "got {res:?}");
+        let (stx, srx) = mpsc::channel();
+        tx.send(StoreMsg::Shutdown { reply: Reply::Sync(stx) }).expect("send shutdown");
+        assert!(srx.recv_timeout(Duration::from_secs(1)).expect("shutdown").is_ok());
+        handle.join().expect("join");
+    }
 }

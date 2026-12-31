@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::convert::Infallible;
 use std::pin::{Pin, pin};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::conn::auto as hyper_auto;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use tokio::time::Instant;
 use tower::Service as _;
 use tracing::debug;
@@ -25,6 +25,7 @@ use tracing::debug;
 use crate::begin::{Begin, in_turns};
 use crate::buffers::{HTTP1_BUFFER, HTTP2_UNSENT_PER_STREAM};
 use crate::conn::AcceptOptions;
+use crate::http_guards::PerIpConnGuard;
 use crate::invented::keep_from_caches;
 use crate::line::Line;
 use crate::places::{Ending, Place, Taken};
@@ -32,16 +33,42 @@ use crate::proxy_headers::ReceivedOverTls;
 use crate::state::PeerInfo;
 use crate::unsent::UnsentRoom;
 
+/// Connection permits kept alive across HTTP/1.1 protocol upgrades (e.g. WebSocket)
+/// until both the HTTP connection and any upgraded tunnel have ended.
+pub(crate) struct ConnGuards {
+    seat_permit: Mutex<Option<OwnedSemaphorePermit>>,
+    _per_ip_guard: Option<PerIpConnGuard>,
+    pv2_ip_guard: OnceLock<PerIpConnGuard>,
+    _drain: mpsc::Sender<()>,
+}
+
+impl ConnGuards {
+    pub(crate) fn new(seat_permit: OwnedSemaphorePermit, per_ip_guard: Option<PerIpConnGuard>, drain: mpsc::Sender<()>) -> Self {
+        Self { seat_permit: Mutex::new(Some(seat_permit)), _per_ip_guard: per_ip_guard, pv2_ip_guard: OnceLock::new(), _drain: drain }
+    }
+
+    pub(crate) fn set_pv2_guard(&self, guard: PerIpConnGuard) { let _ = self.pv2_ip_guard.set(guard); }
+
+    pub(crate) fn release_seat_permit(&self) {
+        let permit = self.seat_permit.lock().unwrap_or_else(PoisonError::into_inner).take();
+        drop(permit);
+    }
+}
+
 /// Whether requests are open on a connection, and since when there are none.
 #[derive(Clone)]
-struct ConnUse(Arc<Mutex<Use>>);
+struct ConnUse(Arc<ConnState>);
+
+struct ConnState { usage: Mutex<Use>, _guards: Arc<ConnGuards>, shutdown_rx: watch::Receiver<bool> }
 
 struct Use { open: usize, unused_since: Instant, seat: Taken }
 
 impl ConnUse {
-    fn new(seat: Taken) -> Self { Self(Arc::new(Mutex::new(Use { open: 0, unused_since: Instant::now(), seat }))) }
+    fn new(seat: Taken, guards: Arc<ConnGuards>, shutdown_rx: watch::Receiver<bool>) -> Self {
+        Self(Arc::new(ConnState { usage: Mutex::new(Use { open: 0, unused_since: Instant::now(), seat }), _guards: guards, shutdown_rx }))
+    }
 
-    fn lock(&self) -> MutexGuard<'_, Use> { self.0.lock().unwrap_or_else(PoisonError::into_inner) }
+    fn lock(&self) -> MutexGuard<'_, Use> { self.0.usage.lock().unwrap_or_else(PoisonError::into_inner) }
 
     fn open(&self) -> OpenRequest {
         let mut conn = self.lock();
@@ -70,6 +97,9 @@ pub(crate) struct OpenRequest(ConnUse);
 impl OpenRequest {
     /// The seat of its connection.
     pub(crate) fn seat(&self) -> Arc<Place> { self.0.lock().seat.place() }
+
+    /// Shutdown signal of its listener.
+    pub(crate) fn shutdown_rx(&self) -> watch::Receiver<bool> { self.0.0.shutdown_rx.clone() }
 }
 
 impl Clone for OpenRequest {
@@ -158,15 +188,15 @@ const GIVEN_UP_AT_ONCE: usize = 20;
 const GIVEN_UP_BEHIND_A_PROXY: usize = 4096;
 
 pub(crate) async fn serve_http_conn<I>(
-    io: I, tls: bool, peer_info: PeerInfo, (router, begin): (Router, Begin), opts: AcceptOptions, seat: Taken,
-    mut shutdown_rx: watch::Receiver<bool>,
+    io: I, tls: bool, peer_info: PeerInfo, (router, begin): (Router, Begin), opts: AcceptOptions,
+    (seat, guards): (Taken, Arc<ConnGuards>), mut shutdown_rx: watch::Receiver<bool>,
 ) where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let peer = peer_info.tcp_peer;
     let given_up = if seat.client().is_some() { GIVEN_UP_AT_ONCE } else { GIVEN_UP_BEHIND_A_PROXY };
     let (ending, leaving, line) = (seat.ending().clone(), seat.leaving().clone(), seat.line().clone());
-    let conn_use = ConnUse::new(seat);
+    let conn_use = ConnUse::new(seat, guards, shutdown_rx.clone());
     let svc = PeerInjectService {
         unsent: begin.unsent.clone(), fallback: router.clone(), router: RefCell::new(router), peer_info, tls,
         conn_use: conn_use.clone(), ending, leaving: leaving.clone(), line: line.clone(),

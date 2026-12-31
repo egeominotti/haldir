@@ -1,25 +1,23 @@
+mod creds;
+
 use std::net::IpAddr;
 
-use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use haldir_core::actor::compute_http_fingerprint_iter;
 use haldir_core::policy::CLIENT_IP_HEADERS;
 use haldir_core::{
-    ActorKey, DeploymentMode, HaldirConfig, canonical_ip, ipv6_prefix_cidr_for_ip, parse_forwarded_ip, validate_ja4_trusted,
+    ActorKey, DeploymentMode, HaldirConfig, canonical_ip, ipv6_prefix_cidr_for_ip,
+    parse_forwarded_ip, validate_ja4_trusted,
 };
 use ipnet::IpNet;
 
 use crate::audit_log::audit_method;
-use crate::header_text::{header_text, readable_headers};
-use crate::persist::sha256_bytes;
 use crate::proxy_warnings::warn_client_ip_headers_differ;
 use crate::state::{HttpState, PeerInfo, RequestContext};
 
-const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
+pub(crate) use creds::extract_all_credential_hashes;
+
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-const MAX_CREDS_PER_AUTH_HEADER: usize = 16;
-const MAX_CREDS_PER_API_KEY_HEADER: usize = 16;
-const MAX_CREDS_PER_COOKIE: usize = 32;
 
 /// Whom the requests and connections of `ip` count towards. An IPv6 client is its prefix where bans are per prefix.
 pub(crate) fn client_net(policy: &HaldirConfig, ip: IpAddr) -> IpAddr {
@@ -37,7 +35,8 @@ pub(crate) fn is_trusted_peer(peer_ip: IpAddr, state: &HttpState) -> bool {
 
 /// Whether what the sender of a request says in its headers about the visitor is believed.
 pub(crate) fn is_told_by_proxy(peer: PeerInfo, state: &HttpState) -> bool {
-    is_trusted_peer(peer.tcp_peer, state) && peer.proxy_v2_ip.is_none_or(|ip| is_trusted_peer(ip, state))
+    is_trusted_peer(peer.tcp_peer, state)
+        && peer.proxy_v2_ip.is_none_or(|ip| is_trusted_peer(ip, state))
 }
 
 pub(crate) fn resolve_request_context(
@@ -201,86 +200,26 @@ fn nearest_stranger<'a>(fields_from_the_last: impl Iterator<Item = &'a HeaderVal
     last_valid
 }
 
-pub(crate) fn extract_all_credential_hashes(headers: &HeaderMap) -> Vec<[u8; 32]> {
-    let headers = readable_headers(headers);
-    let mut hashes = Vec::new();
-    for auth in headers
-        .get_all(AUTHORIZATION)
-        .iter()
-        .filter_map(header_text)
-        .take(MAX_CREDS_PER_AUTH_HEADER)
-    {
-        let trimmed = auth.trim();
-        if let Some((scheme, rest)) = trimmed.split_once(char::is_whitespace) {
-            let rest = rest.trim();
-            if scheme.eq_ignore_ascii_case("bearer") && !rest.is_empty() {
-                hashes.push(sha256_bytes(rest.as_bytes()));
-                // Many backends split the value at blanks and use the first word.
-                if let Some(token) = rest.split_ascii_whitespace().next().filter(|token| token.len() < rest.len()) {
-                    hashes.push(sha256_bytes(token.as_bytes()));
-                }
-            } else if scheme.eq_ignore_ascii_case("aws4-hmac-sha256") {
-                for part in rest.split(',') {
-                    if let Some((k, v)) = part.split_once('=')
-                        && k.trim().eq_ignore_ascii_case("Credential")
-                        && let Some(akia) = v.trim().split('/').next()
-                        && !akia.is_empty()
-                    {
-                        hashes.push(sha256_bytes(akia.as_bytes()));
-                        break;
-                    }
-                }
-            }
-        }
+/// Splits a raw HTTP request target into `(raw_path, optional_raw_query)` without discarding `#...`
+/// fragments, so forward-auth inspection matches the exact raw URI forwarded to backends.
+pub(crate) fn split_uri_path_query(raw: &str) -> (&str, Option<&str>) {
+    let trimmed = strip_http_origin(raw);
+    match trimmed.split_once('?') {
+        Some((p, q)) => (if p.is_empty() { "/" } else { p }, Some(q)),
+        None => (if trimmed.is_empty() { "/" } else { trimmed }, None),
     }
-    for api_key in headers
-        .get_all(&X_API_KEY)
-        .iter()
-        .filter_map(header_text)
-        .take(MAX_CREDS_PER_API_KEY_HEADER)
-    {
-        let trimmed = api_key.trim();
-        if !trimmed.is_empty() {
-            hashes.push(sha256_bytes(trimmed.as_bytes()));
-        }
-    }
-    let mut cookie_count = 0usize;
-    'cookies: for cookie_hdr in headers.get_all(COOKIE).iter().filter_map(header_text) {
-        for pair in cookie_hdr.split(';') {
-            if cookie_count >= MAX_CREDS_PER_COOKIE {
-                break 'cookies;
-            }
-            let Some((_, raw_val)) = pair.split_once('=') else {
-                continue;
-            };
-            let trimmed = raw_val.trim();
-            let candidate = trimmed
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(trimmed);
-            if !candidate.is_empty() {
-                hashes.push(sha256_bytes(candidate.as_bytes()));
-                cookie_count += 1;
-            }
-        }
-    }
-    hashes
 }
 
-pub(crate) fn split_uri_path_query(raw: &str) -> (&str, Option<&str>) {
-    let trimmed = if let Some(after_scheme) = raw
-        .strip_prefix("http://")
-        .or_else(|| raw.strip_prefix("https://"))
-    {
-        after_scheme
-            .find('/')
-            .map_or("/", |idx| &after_scheme[idx..])
+fn strip_http_origin(raw: &str) -> &str {
+    let after_scheme = if raw.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
+        raw.get(7..)
+    } else if raw.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+        raw.get(8..)
     } else {
-        raw
+        None
     };
-    let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
-    match no_frag.split_once('?') {
-        Some((p, q)) => (if p.is_empty() { "/" } else { p }, Some(q)),
-        None => (if no_frag.is_empty() { "/" } else { no_frag }, None),
+    match after_scheme {
+        Some(rest) => rest.find(['/', '?', '#']).and_then(|idx| rest.get(idx..)).unwrap_or("/"),
+        None => raw,
     }
 }

@@ -23,8 +23,9 @@ services:
       # If only a reverse proxy on this host needs it, use "127.0.0.1:8080:8080". Always do that with
       # rootless Docker or Docker Desktop, where every visitor looks like the gateway.
       - "0.0.0.0:8080:8080"
-      # Stateful SSH deception & slow-tarpit listener.
-      - "2222:2222"
+      # Stateful SSH deception & slow-tarpit listener. IPv4 only, for the same reason as port 8080:
+      # Docker SNATs IPv6 visitors behind its bridge gateway (10.90.91.1), which step 4 trusts.
+      - "0.0.0.0:2222:2222"
     # Health / readiness probes:
     #   This image uses gcr.io/distroless/cc-debian12:nonroot (no shell/curl inside the container),
     #   so Docker Compose `healthcheck:` is intentionally omitted to preserve distroless startup.

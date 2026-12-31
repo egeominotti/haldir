@@ -87,10 +87,7 @@ pub enum ConfigError {
     #[error("failed to parse TOML configuration: {0}")]
     ParseToml(String),
     #[error("invalid configuration value for `{field}`: {reason}")]
-    InvalidValue {
-        field: &'static str,
-        reason: &'static str,
-    },
+    InvalidValue { field: &'static str, reason: &'static str },
 }
 
 fn default_trusted_proxies() -> Vec<IpNet> {
@@ -279,6 +276,7 @@ impl HaldirConfig {
         self.canary.validate()?;
         self.classifier.validate()?;
         self.enforce.validate()?;
+        self.tetragon.validate()?;
         self.observability.validate()?;
         self.waf.validate()?;
         self.decoy_services.validate()?;

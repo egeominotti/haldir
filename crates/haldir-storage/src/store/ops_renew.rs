@@ -52,9 +52,11 @@ pub(super) fn op_save_command(conn: &Connection, trip_id: i64, cmd: &Command) ->
             last_error = NULL,
             created_at_ms = excluded.created_at_ms,
             ttl_secs = excluded.ttl_secs
-         WHERE enforcement_outbox.ttl_secs > 0
-           AND (enforcement_outbox.created_at_ms + enforcement_outbox.ttl_secs * 1000)
-               <= excluded.created_at_ms",
+         WHERE (enforcement_outbox.ttl_secs > 0
+                AND (enforcement_outbox.created_at_ms + enforcement_outbox.ttl_secs * 1000)
+                    <= excluded.created_at_ms)
+            OR (enforcement_outbox.trip_id IS NULL
+                AND enforcement_outbox.tried_for_ms IS NOT enforcement_outbox.created_at_ms)",
     )?;
     stmt.execute(params![trip_id, &cmd.key[..], cmd.action_json, cmd.created_at_ms, cmd.ttl_secs])?;
     Ok(())
@@ -127,7 +129,9 @@ fn read(conn: &Connection, key: [u8; 32]) -> Result<Option<Saved>, StorageError>
     let mut stmt = conn.prepare_cached(
         "SELECT CASE WHEN ttl_secs > 0 THEN created_at_ms + ttl_secs * 1000 ELSE 9223372036854775807 END,
                 status = 'pending' AND attempts = 0 AND tried_for_ms IS NOT created_at_ms
-         FROM enforcement_outbox WHERE idempotency_key = ?1",
+         FROM enforcement_outbox
+         WHERE idempotency_key = ?1
+           AND (trip_id IS NOT NULL OR tried_for_ms = created_at_ms)",
     )?;
     let saved = |row: &rusqlite::Row<'_>| Ok(Saved { key, ends_ms: row.get(0)?, waits: row.get(1)? });
     Ok(stmt.query_row([&key[..]], saved).optional()?)

@@ -14,17 +14,19 @@ use tokio::net::TcpStream;
 /// there. So what the app no longer takes is thrown away, and the reading tells how it ended.
 pub(crate) struct AppSocket {
     stream: TokioIo<TcpStream>,
+    discard_on_close: bool,
     is_closed: bool,
 }
 
 impl AppSocket {
-    pub(crate) const fn new(stream: TokioIo<TcpStream>) -> Self {
-        Self { stream, is_closed: false }
+    pub(crate) const fn new(stream: TokioIo<TcpStream>, discard_on_close: bool) -> Self {
+        Self { stream, discard_on_close, is_closed: false }
     }
 
     /// `done`, or `all` bytes as written if the app has closed the connection.
     fn or_discard(&mut self, done: Poll<io::Result<usize>>, all: usize) -> Poll<io::Result<usize>> {
-        if let Poll::Ready(Err(err)) = &done
+        if self.discard_on_close
+            && let Poll::Ready(Err(err)) = &done
             && matches!(err.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset)
         {
             self.is_closed = true;

@@ -1,7 +1,7 @@
 //! The highlighted row of each list, and which rows a search leaves.
 
 use super::attackers::Attacker;
-use super::bans::Banned;
+use super::bans::{Banned, Hold};
 use super::state::{BanRow, TuiState, View};
 
 /// Maximum length (in Unicode scalar values) accepted in the interactive `/` search bar.
@@ -71,8 +71,11 @@ impl TuiState {
     }
 
     pub fn shown_bans(&self) -> Vec<&BanRow> {
-        let matches =
-            |ban: &&BanRow| self.search_query.is_empty() || self.wanted(&ban.target) || self.wanted(ban.kind());
+        let now = self.clock_ms();
+        let matches = |ban: &&BanRow| {
+            !Hold::of(ban).is_over(now)
+                && (self.search_query.is_empty() || self.wanted(&ban.target) || self.wanted(ban.kind()))
+        };
         self.bans.iter().filter(matches).collect()
     }
 

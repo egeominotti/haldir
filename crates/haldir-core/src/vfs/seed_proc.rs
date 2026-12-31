@@ -144,7 +144,10 @@ const fn whole_pages(kib: u64) -> u64 {
 pub(super) fn uptime(host: &ShellHost, now: Moment) -> String {
     let up = now.secs().saturating_sub(host.boot.secs());
     let part = host.company.number(&now.iso(), 0, 100);
-    let idle = up * host.cpus * host.company.number("idle", 953, 996) / 1_000;
+    let factor = host.cpus.saturating_mul(host.company.number("idle", 953, 996));
+    let idle = (up / 1_000)
+        .saturating_mul(factor)
+        .saturating_add((up % 1_000).saturating_mul(factor) / 1_000);
     format!("{up}.{part:02} {idle}.{:02}\n", (part * 7 + 31) % 100)
 }
 

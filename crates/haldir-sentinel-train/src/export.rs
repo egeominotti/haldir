@@ -3,7 +3,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use fips204::ml_dsa_65::{self, PK_LEN, PrivateKey, PublicKey, SIG_LEN, SK_LEN};
@@ -23,8 +23,11 @@ const SIG_MSG_LEN: usize = HMDL_SIG_DOMAIN.len() + HMDL_HEADER_LEN;
 pub const PK_FILE_NAME: &str = "sentinel-model-mldsa65.pk";
 pub const SK_FILE_NAME: &str = "sentinel-model-mldsa65.sk";
 
-fn check_regular_file(path: &Path, reject_world_writable: bool) -> Result<fs::Metadata, TrainError> {
-    let meta = fs::symlink_metadata(path)?;
+fn invalid_key(path: &Path, reason: impl Into<String>) -> TrainError {
+    TrainError::InvalidKey { path: path.to_path_buf(), reason: reason.into() }
+}
+
+fn check_metadata(path: &Path, meta: &fs::Metadata) -> Result<(), TrainError> {
     if meta.file_type().is_symlink() {
         return Err(TrainError::SymlinkRejected(path.to_path_buf()));
     }
@@ -32,10 +35,23 @@ fn check_regular_file(path: &Path, reject_world_writable: bool) -> Result<fs::Me
         return Err(TrainError::NotRegularFile(path.to_path_buf()));
     }
     #[cfg(unix)]
-    if reject_world_writable && (meta.permissions().mode() & 0o002 != 0) {
+    if meta.permissions().mode() & 0o002 != 0 {
         return Err(TrainError::WorldWritable(path.to_path_buf()));
     }
-    Ok(meta)
+    Ok(())
+}
+
+fn open_checked_regular(path: &Path) -> Result<(File, fs::Metadata), TrainError> {
+    let pre = fs::symlink_metadata(path)?;
+    check_metadata(path, &pre)?;
+    let file = File::open(path)?;
+    let post = file.metadata()?;
+    check_metadata(path, &post)?;
+    #[cfg(unix)]
+    if pre.dev() != post.dev() || pre.ino() != post.ino() {
+        return Err(TrainError::FileChangedDuringRead(path.to_path_buf()));
+    }
+    Ok((file, post))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), TrainError> {
@@ -44,22 +60,35 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), TrainError> 
     {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).map_err(|e| TrainError::Rng(e.to_string()))?;
+    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let name = format!(".{base}.{}.{:016x}.tmp", std::process::id(), u64::from_ne_bytes(rnd));
+    let tmp = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(name),
+        _ => PathBuf::from(name),
+    };
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     opts.mode(mode);
     #[cfg(not(unix))]
     let _ = mode;
     let mut file = opts.open(&tmp)?;
-    file.write_all(bytes)?;
-    file.flush()?;
-    file.sync_all()?;
-    #[cfg(unix)]
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
-    drop(file);
-    fs::rename(&tmp, path)?;
-    Ok(())
+    let res: Result<(), TrainError> = (|| {
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// Generates a fresh FIPS 204 `ML-DSA-65` signing keypair (`sentinel-model-mldsa65.{pk,sk}`).
@@ -108,23 +137,21 @@ pub fn validate_sk_file(path: &Path) -> Result<(), TrainError> {
 }
 
 fn read_sk_file(path: &Path) -> Result<PrivateKey, TrainError> {
-    let meta = check_regular_file(path, true)?;
+    let (file, meta) = open_checked_regular(path)?;
+    #[cfg(unix)]
+    if meta.permissions().mode() & 0o007 != 0 {
+        return Err(invalid_key(path, "secret key must not be world-accessible (mode & 0o007 != 0)"));
+    }
     if meta.len() != SK_LEN as u64 {
-        return Err(TrainError::InvalidKey {
-            path: path.to_path_buf(),
-            reason: format!("expected {SK_LEN} bytes, got {}", meta.len()),
-        });
+        return Err(invalid_key(path, format!("expected {SK_LEN} bytes, got {}", meta.len())));
     }
     let mut buf = Vec::with_capacity(SK_LEN + 1);
-    File::open(path)?.take((SK_LEN + 1) as u64).read_to_end(&mut buf)?;
-    let arr: [u8; SK_LEN] = buf.as_slice().try_into().map_err(|_| TrainError::InvalidKey {
-        path: path.to_path_buf(),
-        reason: format!("expected {SK_LEN} bytes, got {}", buf.len()),
-    })?;
-    PrivateKey::try_from_bytes(arr).map_err(|e| TrainError::InvalidKey {
-        path: path.to_path_buf(),
-        reason: e.to_owned(),
-    })
+    file.take((SK_LEN + 1) as u64).read_to_end(&mut buf)?;
+    let arr: [u8; SK_LEN] = buf
+        .as_slice()
+        .try_into()
+        .map_err(|_| invalid_key(path, format!("expected {SK_LEN} bytes, got {}", buf.len())))?;
+    PrivateKey::try_from_bytes(arr).map_err(|e| invalid_key(path, e))
 }
 
 fn is_scale_tensor(id: TensorId) -> bool {
@@ -206,30 +233,24 @@ pub fn write_signed_hmdl(
 
 /// Fail-closed verifier for `.hmdl` v1 artifacts using raw 1,952-byte `ML-DSA-65` `.pk`.
 pub fn verify_hmdl_file(model_path: &Path, pk_path: &Path) -> Result<HmdlHeader, TrainError> {
-    let pk_meta = check_regular_file(pk_path, true)?;
+    let (pk_file, pk_meta) = open_checked_regular(pk_path)?;
     if pk_meta.len() != PK_LEN as u64 {
-        return Err(TrainError::InvalidKey {
-            path: pk_path.to_path_buf(),
-            reason: format!("expected {PK_LEN} bytes, got {}", pk_meta.len()),
-        });
+        return Err(invalid_key(pk_path, format!("expected {PK_LEN} bytes, got {}", pk_meta.len())));
     }
     let mut pk_buf = Vec::with_capacity(PK_LEN + 1);
-    File::open(pk_path)?.take((PK_LEN + 1) as u64).read_to_end(&mut pk_buf)?;
-    let pk_arr: [u8; PK_LEN] = pk_buf.as_slice().try_into().map_err(|_| TrainError::InvalidKey {
-        path: pk_path.to_path_buf(),
-        reason: format!("expected {PK_LEN} bytes, got {}", pk_buf.len()),
-    })?;
-    let pk = PublicKey::try_from_bytes(pk_arr).map_err(|e| TrainError::InvalidKey {
-        path: pk_path.to_path_buf(),
-        reason: e.to_owned(),
-    })?;
+    pk_file.take((PK_LEN + 1) as u64).read_to_end(&mut pk_buf)?;
+    let pk_arr: [u8; PK_LEN] = pk_buf
+        .as_slice()
+        .try_into()
+        .map_err(|_| invalid_key(pk_path, format!("expected {PK_LEN} bytes, got {}", pk_buf.len())))?;
+    let pk = PublicKey::try_from_bytes(pk_arr).map_err(|e| invalid_key(pk_path, e))?;
 
-    let m_meta = check_regular_file(model_path, true)?;
+    let (m_file, m_meta) = open_checked_regular(model_path)?;
     if m_meta.len() > MAX_HMDL_BYTES as u64 {
         return Err(TrainError::ModelTooLarge);
     }
     let mut bytes = Vec::with_capacity(usize::try_from(m_meta.len()).unwrap_or(0));
-    File::open(model_path)?
+    m_file
         .take((MAX_HMDL_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_HMDL_BYTES {

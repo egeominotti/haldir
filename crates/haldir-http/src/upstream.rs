@@ -97,16 +97,18 @@ impl Upstream {
         tcp.set_keepalive_retries(Some(3));
         #[cfg(target_os = "linux")]
         tcp.set_tcp_user_timeout(Some(Duration::from_secs(30)));
-        let connector = AppConnector(
-            HttpsConnectorBuilder::new().with_tls_config(tls_config(https)?).https_or_http().enable_http1()
-                .wrap_connector(BoundedTcp { tcp, slots }),
+        let tls = tls_config(https)?;
+        let wrap = |tcp, slots, discard_on_close| AppConnector(
+            HttpsConnectorBuilder::new().with_tls_config(tls.clone()).https_or_http().enable_http1()
+                .wrap_connector(BoundedTcp { tcp, slots, discard_on_close }),
         );
         let client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(POOL_IDLE_TIMEOUT)
             .pool_max_idle_per_host(64)
             .http1_max_buf_size(HTTP1_APP_BUFFER)
-            .build(connector.clone());
+            .build(wrap(tcp.clone(), slots.clone(), true));
+        let connector = wrap(tcp, slots, false);
         Ok(Self { connector, client })
     }
 
@@ -154,7 +156,7 @@ impl Service<Uri> for AppConnector {
 
 /// Connects with buffers of a fixed size: see [`crate::buffers`].
 #[derive(Clone)]
-struct BoundedTcp { tcp: HttpConnector, slots: InlineBulkhead }
+struct BoundedTcp { tcp: HttpConnector, slots: InlineBulkhead, discard_on_close: bool }
 
 impl Service<Uri> for BoundedTcp {
     type Response = AppSocket;
@@ -165,11 +167,12 @@ impl Service<Uri> for BoundedTcp {
 
     fn call(&mut self, app: Uri) -> Self::Future {
         let mut tcp = self.tcp.clone();
+        let discard_on_close = self.discard_on_close;
         tcp.set_recv_buffer_size(Some(receive_from_app(self.slots.in_use())));
         Box::pin(async move {
             let stream = tcp.call(app).await?;
             bound_unsent(stream.inner());
-            Ok(AppSocket::new(stream))
+            Ok(AppSocket::new(stream, discard_on_close))
         })
     }
 }

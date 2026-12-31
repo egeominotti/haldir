@@ -126,8 +126,12 @@ impl Extended {
         if self.statements.len() >= MAX_REMEMBERED || self.held() + question.len() > MAX_HELD_BYTES { return Err(failed(Error::too_hard())); }
         // Names that do not exist are found now, everything else when it runs.
         if session.block == b'E' && !ends_block(&all) { return Err(failed(aborted("aborted_parse"))); }
-        let tried = filled(&statement, None).and_then(|question| shape(on, session, &question));
-        if let Err(error) = tried && error.code.starts_with("42") && error.code != "42501" { return Err(failed(error)); }
+        let scratch = Budget::default();
+        let tried = filled(&statement, None).and_then(|question| shape((on.0, on.1, &scratch), session, &question));
+        if let Err(error) = tried && error.code.starts_with("42") && error.code != "42501" {
+            on.2.show(scratch.shown());
+            return Err(failed(error));
+        }
         self.statements.insert(name, statement);
         push(&mut reply.bytes, b'1', b"");
         Ok(())
@@ -172,7 +176,8 @@ impl Extended {
             let portal = self.portals.get(&name).ok_or_else(|| failed(Error::new("34000", "portal_described", format!("portal \"{name}\" does not exist"))))?;
             (portal.question.clone(), portal.formats.as_slice())
         };
-        match shape(on, session, &question) {
+        let scratch = Budget::default();
+        match shape((on.0, on.1, &scratch), session, &question) {
             Ok(Some(Done::Rows(output, _))) => push(&mut reply.bytes, b'T', &head(&output, formats)),
             _ => push(&mut reply.bytes, b'n', b""),
         }

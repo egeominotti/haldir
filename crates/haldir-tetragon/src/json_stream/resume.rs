@@ -4,14 +4,15 @@
 //! copy made by `copytruncate`, and is not fooled by a new file that got a recycled inode.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tracing::warn;
 
 use super::io::file_identity;
+use super::position_io::{Position, read_position, rotated_files, write_position_atomic};
+pub(super) use super::position_io::rotated_since;
 
 const MINUTE_MS: u64 = 60_000;
 /// Unread events older than this are not acted upon: the longest ban by default
@@ -23,20 +24,16 @@ const UNKNOWN_START_AGE_MS: u64 = 10 * MINUTE_MS;
 const LATE_WRITE_MS: u64 = MINUTE_MS;
 
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
+/// Persist advancing `read_until_ms` periodically even when no new log lines arrive.
+const READ_UNTIL_FLUSH_MS: u64 = 10_000;
 const TAIL_BYTES: u64 = 512;
-const MAX_RECORD_BYTES: u64 = 1_024;
-const MAX_ROTATED_FILES: usize = 16;
-const COMPRESSED: [&str; 4] = [".gz", ".zst", ".xz", ".bz2"];
 
-/// Content of the position file.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct Position {
-    /// End of the last complete line read; 0 if no line has been read yet.
+struct SavedState {
+    at: Instant,
     offset: u64,
-    /// Hash of the up to [`TAIL_BYTES`] bytes before `offset`.
     tail: String,
-    /// Everything written before this moment has been read.
     read_until_ms: u64,
+    file_id: Option<(u64, u64)>,
 }
 
 /// An open log file and what to read of it.
@@ -59,7 +56,8 @@ pub(super) struct Checkpoint {
     path: Option<PathBuf>,
     position: Position,
     known: bool,
-    saved: Option<(Instant, u64)>,
+    saved: Option<SavedState>,
+    dirty_file: bool,
     failing: bool,
 }
 
@@ -74,6 +72,7 @@ impl Checkpoint {
             known: loaded.is_some(),
             position: loaded.unwrap_or_default(),
             saved: None,
+            dirty_file: false,
             failing: false,
         }
     }
@@ -137,6 +136,12 @@ impl Checkpoint {
         self.position.read_until_ms = now_ms;
     }
 
+    /// Marks that the reader switched to a new or truncated log file so the next complete line
+    /// updates the tail hash even if it lands at the previous byte offset.
+    pub(super) const fn file_changed(&mut self) {
+        self.dirty_file = true;
+    }
+
     /// Saves that `file` was read up to `line_end`, at most once per [`SAVE_INTERVAL`] unless
     /// `force`d. `read_pos` is where reading continues. As long as no line of a new file has been
     /// read, the position stays in the previous one, which is then found among the rotated files.
@@ -144,13 +149,26 @@ impl Checkpoint {
         if self.path.is_none() {
             return;
         }
-        if !force && let Some((at, offset)) = self.saved {
-            let unchanged = line_end == 0 || line_end == offset;
-            if unchanged || at.elapsed() < SAVE_INTERVAL {
-                return;
+        let file_id = file.metadata().await.ok().as_ref().and_then(file_identity);
+        let (pos_changed, read_until_stale) = match &self.saved {
+            None => (line_end > 0, self.position.read_until_ms > 0),
+            Some(saved) => {
+                let pos = line_end > 0
+                    && (self.dirty_file || line_end != saved.offset || file_id != saved.file_id);
+                let read_until = self.position.read_until_ms > saved.read_until_ms
+                    && (saved.read_until_ms == 0
+                        || self.position.read_until_ms.saturating_sub(saved.read_until_ms)
+                            >= READ_UNTIL_FLUSH_MS);
+                (pos, read_until)
             }
+        };
+        if !force
+            && let Some(saved) = &self.saved
+            && ((!pos_changed && !read_until_stale) || saved.at.elapsed() < SAVE_INTERVAL)
+        {
+            return;
         }
-        if line_end > 0 {
+        if line_end > 0 && (force || pos_changed || self.saved.is_none()) {
             let tail = tail_hash(file, line_end).await;
             if file.seek(SeekFrom::Start(read_pos)).await.is_err() {
                 return;
@@ -159,24 +177,45 @@ impl Checkpoint {
             if let Some(tail) = tail {
                 self.position.offset = line_end;
                 self.position.tail = tail;
+                self.dirty_file = false;
             }
         }
-        self.write().await;
-        self.saved = Some((Instant::now(), line_end));
+        let needs_write = force
+            || self.saved.as_ref().is_none_or(|saved| {
+                saved.offset != self.position.offset
+                    || saved.tail != self.position.tail
+                    || saved.read_until_ms != self.position.read_until_ms
+            });
+        if needs_write {
+            self.write().await;
+            if self.failing {
+                if let Some(saved) = &mut self.saved {
+                    saved.at = Instant::now();
+                } else {
+                    self.saved = Some(SavedState {
+                        at: Instant::now(),
+                        offset: 0,
+                        tail: String::new(),
+                        read_until_ms: 0,
+                        file_id: None,
+                    });
+                }
+                return;
+            }
+        }
+        self.saved = Some(SavedState {
+            at: Instant::now(),
+            offset: self.position.offset,
+            tail: self.position.tail.clone(),
+            read_until_ms: self.position.read_until_ms,
+            file_id,
+        });
     }
 
     /// Writes the position as it is.
     pub(super) async fn write(&mut self) {
         let Some(path) = &self.path else { return };
-        // Replaced as a whole and not synced: after a power loss an unreadable file is ignored.
-        let tmp = path.with_extension("tmp");
-        let result = match serde_json::to_vec(&self.position) {
-            Ok(json) => match tokio::fs::write(&tmp, json).await {
-                Ok(()) => tokio::fs::rename(&tmp, path).await,
-                Err(err) => Err(err),
-            },
-            Err(err) => Err(err.into()),
-        };
+        let result = write_position_atomic(path, &self.position).await;
         if let Err(err) = &result
             && !self.failing
         {
@@ -197,27 +236,6 @@ fn segment(file: Option<File>, offset: u64, not_before_ms: u64) -> Option<Segmen
     file.map(|file| Segment { file, offset, not_before_ms })
 }
 
-async fn read_position(path: &Path) -> Option<Position> {
-    let file = match File::open(path).await {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(err) => {
-            warn!(error = %err, path = %path.display(), "Tetragon log position not readable, reading recent events only");
-            return None;
-        }
-    };
-    let mut raw = Vec::new();
-    let read = file.take(MAX_RECORD_BYTES).read_to_end(&mut raw).await;
-    let parsed = read.map_err(serde_json::Error::io).and_then(|_| serde_json::from_slice(&raw));
-    match parsed {
-        Ok(position) => Some(position),
-        Err(err) => {
-            warn!(error = %err, path = %path.display(), "Tetragon log position damaged, reading recent events only");
-            None
-        }
-    }
-}
-
 /// Hash of the bytes in front of `end`, or `None` if the file is shorter. Moves the read position.
 async fn tail_hash(file: &mut File, end: u64) -> Option<String> {
     let len = end.min(TAIL_BYTES);
@@ -225,76 +243,4 @@ async fn tail_hash(file: &mut File, end: u64) -> Option<String> {
     file.seek(SeekFrom::Start(end - len)).await.ok()?;
     file.read_exact(&mut tail).await.ok()?;
     Some(blake3::hash(&tail).to_hex().to_string())
-}
-
-/// `.1`, `-20260102`, `-2026-01-02T03-04-05.000.log`; not `-operator.log`, which is another log.
-fn is_rotation_suffix(rest: &str) -> bool {
-    rest.strip_prefix(['.', '-', '_']).is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
-}
-
-fn modified_ms(meta: &std::fs::Metadata) -> u64 {
-    let modified = meta.modified().ok().and_then(|at| at.duration_since(UNIX_EPOCH).ok());
-    modified.map_or(0, |at| u64::try_from(at.as_millis()).unwrap_or(u64::MAX))
-}
-
-/// The files that were `log` after the reader left `left` and before `current`, oldest first.
-pub(super) async fn rotated_since(log: &Path, current: &File, left: Option<File>) -> Vec<File> {
-    let mut unread = Vec::new();
-    let Some(left) = left else { return unread };
-    let Ok(left) = left.metadata().await else { return unread };
-    for (modified, file) in rotated_files(log, Some(current)).await {
-        if file.metadata().await.is_ok_and(|meta| file_identity(&meta) == file_identity(&left)) {
-            unread.clear();
-        } else if modified >= modified_ms(&left) {
-            unread.push(file); // Judged by time, as `left` may be gone: compressed or deleted.
-        }
-    }
-    unread
-}
-
-/// The newest [`MAX_ROTATED_FILES`] uncompressed files rotated from `log`, with their modification
-/// times, oldest first.
-async fn rotated_files(log: &Path, current: Option<&File>) -> Vec<(u64, File)> {
-    let (Some(dir), Some(name)) = (log.parent(), log.file_name().and_then(|n| n.to_str())) else {
-        return Vec::new();
-    };
-    let stem = log.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
-    let current_id = match current {
-        Some(file) => file.metadata().await.ok().as_ref().and_then(file_identity),
-        None => None,
-    };
-    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-    let mut entries = match tokio::fs::read_dir(dir).await {
-        Ok(entries) => entries,
-        Err(err) => {
-            warn!(error = %err, dir = %dir.display(), "cannot look for rotated Tetragon logs");
-            return Vec::new();
-        }
-    };
-    let mut found = Vec::new();
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let file_name = entry.file_name();
-        let is_rotated = file_name.to_str().is_some_and(|other| {
-            [name, stem].iter().any(|base| other.strip_prefix(base).is_some_and(is_rotation_suffix))
-                && !COMPRESSED.iter().any(|ext| other.ends_with(ext))
-        });
-        // `DirEntry::metadata` does not follow symbolic links.
-        if is_rotated
-            && let Ok(meta) = entry.metadata().await
-            && meta.is_file()
-            && (current_id.is_none() || file_identity(&meta) != current_id)
-        {
-            found.push((modified_ms(&meta), entry.path()));
-        }
-    }
-    found.sort();
-    let excess = found.len().saturating_sub(MAX_ROTATED_FILES);
-    let mut files = Vec::new();
-    for (modified_ms, path) in found.drain(..).skip(excess) {
-        match File::open(&path).await {
-            Ok(file) => files.push((modified_ms, file)),
-            Err(err) => warn!(error = %err, path = %path.display(), "cannot read rotated Tetragon log"),
-        }
-    }
-    files
 }

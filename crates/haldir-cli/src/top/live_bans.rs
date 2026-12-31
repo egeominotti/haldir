@@ -2,6 +2,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::admin_auth::sign_admin_request;
+
 use super::client::http_get_up_to;
 use super::model::BanRow;
 use super::timefmt::format_elapsed;
@@ -28,9 +30,22 @@ struct AdminBanEntry {
 
 /// Reads the bans the daemon is enforcing right now (`GET /_haldir/admin/bans`).
 pub async fn poll_live_bans(admin_base_url: &str, now_ms: u64) -> Result<Vec<BanRow>, String> {
-    let url = format!("{}/_haldir/admin/bans", admin_base_url.trim_end_matches('/'));
+    poll_live_bans_with_secret(admin_base_url, None, now_ms).await
+}
+
+/// Reads live bans from `GET /_haldir/admin/bans`, attaching timestamp-bound `v2` HMAC-SHA256
+/// headers when `secret_env` resolves via environment or `*_FILE`.
+pub async fn poll_live_bans_with_secret(
+    admin_base_url: &str,
+    secret_env: Option<&str>,
+    now_ms: u64,
+) -> Result<Vec<BanRow>, String> {
+    let path = "/_haldir/admin/bans";
+    let url = format!("{}{path}", admin_base_url.trim_end_matches('/'));
+    let auth = sign_admin_request(secret_env, "GET", path, b"");
+    let headers = auth.as_pairs();
     let resp =
-        http_get_up_to(&url, "application/json", &[], LIVE_BANS_TIMEOUT, MAX_LIVE_BANS_BYTES)
+        http_get_up_to(&url, "application/json", &headers, LIVE_BANS_TIMEOUT, MAX_LIVE_BANS_BYTES)
             .await
             .map_err(|err| err.to_string())?;
     if !(200..300).contains(&resp.status) {

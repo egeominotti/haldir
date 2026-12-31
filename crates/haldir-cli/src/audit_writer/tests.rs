@@ -1,3 +1,6 @@
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
 use super::*;
 use serde_json::Value;
 use tempfile::tempdir;
@@ -170,4 +173,51 @@ fn a_symlink_put_in_place_of_the_open_log_is_refused() {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
     assert_eq!(fs::read(&victim).expect("read"), b"keep-me\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_reopen_after_rotation_never_truncates_rotated_backup_1() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("audit.jsonl");
+    let b1 = backup_path(&path, 1);
+    let mut writer = RotatingAuditWriter::open(&path, 60, 1).expect("open writer");
+    let first = line(1);
+    writer.write_all(first.as_bytes()).expect("write 1");
+
+    // Simulate rename(audit.jsonl -> audit.jsonl.1) succeeding while reopen(true) failed.
+    fs::rename(&path, &b1).expect("rename to .1");
+    {
+        let mut inner = writer.0.lock().expect("lock");
+        inner.holding_rotated_backup = true;
+    }
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).expect("chmod 0500");
+    if File::create(dir.path().join("probe")).is_ok() {
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+        return; // root bypasses 0500
+    }
+
+    // Writing more than max_total_bytes must error rather than truncating audit.jsonl.1.
+    let big = format!("{{\"seq\":2,\"pad\":\"{}\"}}\n", "x".repeat(200));
+    assert!(writer.write_all(big.as_bytes()).is_err(), "reopen must fail while dir is 0500");
+    assert_eq!(fs::read_to_string(&b1).expect("read .1"), first, "rotated backup .1 must remain intact");
+
+    // Once the directory is writable again, the next write cleanly reopens audit.jsonl.
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let third = line(3);
+    writer.write_all(third.as_bytes()).expect("recover after reopen");
+    assert_eq!(fs::read_to_string(&b1).expect("read .1"), first, "backup .1 must stay untouched");
+    assert_eq!(fs::read_to_string(&path).expect("read active"), third);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_open_clears_o_nonblock_after_opening_regular_file() {
+    use rustix::fs::{OFlags, fcntl_getfl};
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("audit.jsonl");
+    let writer = RotatingAuditWriter::open(&path, 1024, 1).expect("open");
+    let inner = writer.0.lock().expect("lock");
+    let flags = fcntl_getfl(&inner.file).expect("fcntl_getfl");
+    assert!(!flags.contains(OFlags::NONBLOCK), "O_NONBLOCK must be cleared on regular audit fd");
 }

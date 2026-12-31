@@ -295,5 +295,24 @@
       "cargo test -p haldir-decoy --locked"
     ],
     "passes": true
+  },
+  {
+    "id": "production-audit-hardening-028",
+    "category": "production-hardening",
+    "description": "Full multi-agent v0.3.20 production audit and second-pass adversarial review closing ForwardAuth # truncation bypass, PassiveOnlySanitizer/WAF/exploit_traps escapes, WebSocket & HTTP/3 DoS/framing/permit bugs, SQLite/Outbox/BanTable durability & peer-sync races, VFS/decoy/SSH/Tetragon/Sentinel/CLI/top/installer/proxy/CI hardening, and HaldirSafetyTrace PropNothingOutlivesItsBan + Unban/SentinelVerdict refinement.",
+    "verification": [
+      "./scripts/check-agent-invariants.sh",
+      "cargo clippy --workspace --all-targets --locked -- -D warnings",
+      "./scripts/verify-tla.sh",
+      "./scripts/test-ops.sh",
+      "HALDIR_TEST_SKIP_SOURCE=1 ./scripts/test-install.sh",
+      "cargo check --manifest-path fuzz/Cargo.toml --bins",
+      "cargo test -p haldir-core -p haldir-storage -p haldir-enforce -p haldir-ssh -p haldir-llm -p haldir-tetragon -p haldir-sentinel -p haldir-sentinel-proto -p haldir-sentinel-train -p haldir-sim -p haldir-ebpf-common -p haldir-cli --locked",
+      "cargo test -p haldir-http --test audit_v0320_proxy_protocols --test audit_v0320_http_traps_mesh --locked",
+      "cargo test -p haldir-decoy --lib --test audit_v0320_decoy --locked",
+      "cargo run --release --locked -p haldir-cli -- sim --seeds 200 --ticks 1000",
+      "cargo run --release --locked -p haldir-cli -- eval"
+    ],
+    "passes": true
   }
 ]

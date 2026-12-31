@@ -42,7 +42,7 @@ impl Trouble {
 }
 
 enum Polled {
-    Read,
+    Read { truncated: bool },
     End { replaced: bool },
 }
 
@@ -100,6 +100,7 @@ pub(super) async fn follow<S: ObservationSink + ?Sized>(
                     open = Some(file);
                     (found, missing) = (true, None);
                     feed.restart_at(0);
+                    checkpoint.file_changed();
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     if !found || missing.get_or_insert_with(Instant::now).elapsed() >= ROTATION_GAP {
@@ -120,7 +121,10 @@ pub(super) async fn follow<S: ObservationSink + ?Sized>(
 
         let before_read = current_unix_ms();
         let replaced = match poll(file, path, &mut feed, &mut chunk).await {
-            Ok(Polled::Read) => {
+            Ok(Polled::Read { truncated }) => {
+                if truncated {
+                    checkpoint.file_changed();
+                }
                 checkpoint.save(file, feed.line_end, feed.offset, false).await;
                 continue;
             }
@@ -184,12 +188,12 @@ async fn poll<S: ObservationSink + ?Sized>(
     let n = file.read(chunk).await?;
     if n > 0 {
         feed.feed(&chunk[..n]).await;
-        return Ok(Polled::Read);
+        return Ok(Polled::Read { truncated: false });
     }
     if file.metadata().await?.len() < feed.offset {
         file.seek(SeekFrom::Start(0)).await?;
         feed.restart_at(0);
-        return Ok(Polled::Read);
+        return Ok(Polled::Read { truncated: true });
     }
     Ok(Polled::End { replaced: is_replaced(file, path).await? })
 }

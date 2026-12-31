@@ -16,7 +16,8 @@ use haldir_sentinel_proto::features::{
 use haldir_sentinel_proto::wire::SentinelClass;
 use haldir_sentinel_train::caddy_extract::{ExtractMode, ExtractOptions, extract_caddy_logs};
 use haldir_sentinel_train::dataset::{DatasetSample, read_hds, split_grouped, write_hds};
-use haldir_sentinel_train::export::{keygen_to_dir, verify_hmdl_file, write_signed_hmdl};
+use haldir_sentinel_train::error::TrainError;
+use haldir_sentinel_train::export::{keygen_to_dir, validate_sk_file, verify_hmdl_file, write_signed_hmdl};
 use haldir_sentinel_train::nn_bwd::backward_sample;
 use haldir_sentinel_train::nn_fwd::{forward_sample, forward_sample_loss};
 use haldir_sentinel_train::nn_params::ModelParams;
@@ -729,4 +730,114 @@ fn test_sim_covers_modern_benign_and_attack_profiles() {
     assert!(has_card_testing, "missing WooCommerce card-testing attack");
     assert!(has_ua_mismatch_attack, "missing spoofed-UA coherence-mismatch attack");
     assert!(has_status_4xx_attack, "missing post-response 4xx attack windows");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_write_atomic_ignores_predictable_tmp_symlink_and_cleans_up_on_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let decoy = dir.path().join("decoy.txt");
+    fs::write(&decoy, b"untouched-decoy").expect("write decoy");
+    let predictable_tmp = dir.path().join("sentinel-model-mldsa65.tmp");
+    std::os::unix::fs::symlink(&decoy, &predictable_tmp).expect("symlink predictable tmp");
+
+    let (pk_path, sk_path) = keygen_to_dir(dir.path()).expect("keygen must ignore predictable .tmp");
+    assert_eq!(
+        fs::read(&decoy).expect("read decoy"),
+        b"untouched-decoy",
+        "write_atomic followed predictable .tmp symlink and leaked key material"
+    );
+    assert!(
+        fs::symlink_metadata(&predictable_tmp)
+            .expect("predictable tmp meta")
+            .file_type()
+            .is_symlink(),
+        "predictable .tmp symlink must remain untouched"
+    );
+    let sk_meta = fs::symlink_metadata(&sk_path).expect("sk meta");
+    assert!(sk_meta.file_type().is_file(), "sk must be a regular file, not a symlink");
+    assert_eq!(sk_meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read(&pk_path).expect("pk").len(), 1952);
+    assert_eq!(fs::read(&sk_path).expect("sk").len(), 4032);
+
+    // Rename error (target path is an existing directory) must clean up its unique temp file.
+    let (quantized, metrics) = calibrate_and_quantize(&ModelParams::init_seeded(5), &[]);
+    let out_dir_conflict = dir.path().join("blocked.hmdl");
+    fs::create_dir(&out_dir_conflict).expect("create conflicting dir");
+    assert!(
+        write_signed_hmdl(&quantized, &metrics, &sk_path, &out_dir_conflict, 6, 4, 1_766_340_000)
+            .is_err(),
+        "writing model onto an existing directory must fail"
+    );
+    let leftovers: Vec<_> = fs::read_dir(dir.path())
+        .expect("read dir")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp") && name != "sentinel-model-mldsa65.tmp")
+        .collect();
+    assert!(leftovers.is_empty(), "leftover temp files after rename error: {leftovers:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_read_sk_file_rejects_world_accessible_keys() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_, sk_path) = keygen_to_dir(dir.path()).expect("keygen");
+    validate_sk_file(&sk_path).expect("0600 sk must validate");
+
+    let (quantized, metrics) = calibrate_and_quantize(&ModelParams::init_seeded(9), &[]);
+    let model_path = dir.path().join("model.hmdl");
+    for bad_mode in [0o644, 0o604, 0o601] {
+        fs::set_permissions(&sk_path, fs::Permissions::from_mode(bad_mode)).expect("chmod bad");
+        let err = validate_sk_file(&sk_path)
+            .expect_err(&format!("mode {bad_mode:04o} sk must be rejected"));
+        assert!(
+            matches!(err, TrainError::InvalidKey { .. }),
+            "expected InvalidKey for mode {bad_mode:04o}, got {err:?}"
+        );
+        let sign_err = write_signed_hmdl(&quantized, &metrics, &sk_path, &model_path, 6, 4, 1_766_340_000)
+            .expect_err(&format!("signing with mode {bad_mode:04o} sk must fail"));
+        assert!(matches!(sign_err, TrainError::InvalidKey { .. }));
+    }
+
+    fs::set_permissions(&sk_path, fs::Permissions::from_mode(0o600)).expect("restore 0600");
+    validate_sk_file(&sk_path).expect("restored 0600 sk must validate");
+}
+
+#[test]
+fn test_caddy_extract_counts_invalid_utf8_lines_as_parse_errors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log_path = dir.path().join("mixed-utf8.jsonl");
+    let out_path = dir.path().join("benign.hds");
+
+    let mut raw = Vec::new();
+    for i in 0..4u32 {
+        let line = page_view(1_766_340_000.0 + f64::from(i) * 2.0, "198.51.100.12", &format!("/p/{i}"));
+        raw.extend_from_slice(line.as_bytes());
+        raw.push(b'\n');
+    }
+    raw.extend_from_slice(b"{\"ts\": 1766340010.0, \"bad\": \"\xff\xfe\"}\n");
+    for i in 4..8u32 {
+        let line = page_view(1_766_340_000.0 + f64::from(i) * 2.0, "198.51.100.12", &format!("/p/{i}"));
+        raw.extend_from_slice(line.as_bytes());
+        raw.push(b'\n');
+    }
+    raw.extend_from_slice(b"\x80\x81not-utf8-trailing-line");
+    fs::write(&log_path, &raw).expect("write raw log");
+
+    let stats = extract_caddy_logs(
+        &[log_path.to_string_lossy().into_owned()],
+        &out_path,
+        ExtractOptions {
+            min_events: 6,
+            max_windows: None,
+            mode: ExtractMode::Benign,
+        },
+    )
+    .expect("invalid UTF-8 lines must be counted as parse errors, not abort extraction");
+
+    assert_eq!(stats.lines_read, 10);
+    assert_eq!(stats.parse_errors, 2);
+    assert_eq!(stats.events_kept, 8);
+    assert_eq!(stats.windows_emitted, 1);
 }

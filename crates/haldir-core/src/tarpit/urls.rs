@@ -161,14 +161,47 @@ pub(super) fn refresh_close(before: &str) -> Option<char> {
     open.chars().next_back().filter(|c| matches!(c, '"' | '\'') && open.len() < delay.len())
 }
 
-/// The authority a URL parser reads in a value closed by `close`. [`take_authority`] stops at more
-/// punctuation, which is right for running text only. A quoted value may hold tabs and line breaks,
-/// which are dropped; an unquoted one ends there. Empty when a space follows the slashes: that is
-/// a comment in quoted source code.
-pub(super) fn value_authority(rest: &str, close: char) -> String {
-    if rest.starts_with(' ') {
-        return String::new();
+fn is_json_string_before(bytes: &[u8], start: usize) -> bool {
+    let Some(before) = bytes.get(..start) else { return false };
+    let trimmed = before.trim_ascii_end();
+    let Some((&open, head)) = trimmed.split_last() else { return false };
+    open == b'"' && head.trim_ascii_end().last() == Some(&b':')
+}
+
+/// Whether `rest` after `//` in a JSON `:"..."` string is a multi-line source-code comment
+/// carrying an email address (e.g. `{"content":"// Author: ops@corp.example\n..."}`),
+/// rather than a protocol-relative URL with space-prefixed userinfo (`// @evil.test/exfil`).
+fn is_json_source_comment(rest: &str, authority: &str) -> bool {
+    let Some((userinfo, _)) = authority.rsplit_once('@') else { return true };
+    if !userinfo.trim().contains(' ') { return false; }
+    let (bytes, mut idx) = (rest.as_bytes(), 0usize);
+    let brk_end = loop {
+        match bytes.get(idx) {
+            Some(b'\n' | b'\r') => break idx.saturating_add(1),
+            Some(b'\\') if matches!(bytes.get(idx.saturating_add(1)), Some(b'n' | b'r')) => {
+                break idx.saturating_add(2);
+            }
+            Some(b'"' | b'/' | b'\\' | b'?' | b'#') | None => return false,
+            Some(_) => idx = idx.saturating_add(1),
+        }
+    };
+    let first_line = rest.get(..idx).unwrap_or("");
+    if !first_line.contains('@') || first_line.trim() != authority.trim() { return false; }
+    let mut next = brk_end;
+    while let Some(&b) = bytes.get(next) {
+        if matches!(b, b'\n' | b'\r' | b'\t') { next = next.saturating_add(1); }
+        else if b == b'\\' && matches!(bytes.get(next.saturating_add(1)), Some(b'n' | b'r' | b't')) {
+            next = next.saturating_add(2);
+        } else { break; }
     }
+    let after = rest.get(next..).unwrap_or("").trim_start_matches(' ');
+    !after.is_empty()
+        && !after.starts_with(['"', '?', '#'])
+        && (!after.starts_with('/') || after.starts_with("//"))
+        && (!after.starts_with('\\') || after.starts_with("\\\""))
+}
+
+fn scan_value_authority(rest: &str, close: char) -> String {
     let quoted = matches!(close, '"' | '\'');
     let authority: String = rest
         .chars()
@@ -180,6 +213,40 @@ pub(super) fn value_authority(rest: &str, close: char) -> String {
         })
         .collect();
     authority.trim_end().to_owned()
+}
+
+/// The authority a URL parser reads in a value closed by `close`. [`take_authority`] stops at more
+/// punctuation, which is right for running text only. A quoted value may hold tabs and line breaks,
+/// which are dropped; an unquoted one ends there. Empty when a space follows the slashes without
+/// `@` userinfo: that is a comment in quoted source code.
+pub(super) fn value_authority(rest: &str, close: char) -> String {
+    let authority = scan_value_authority(rest, close);
+    if rest.starts_with(' ') && !authority.contains('@') {
+        return String::new();
+    }
+    authority
+}
+
+/// Like [`value_authority`] for protocol-relative `//` inside a quoted/assigned value, keeping
+/// multi-line JSON source comments with prose email addresses benign while rejecting space-prefixed
+/// userinfo URLs such as `<a href="// @evil.test/exfil">` and `{"u":"// x@evil.test/exfil"}`.
+pub(super) fn relative_value_authority(
+    bytes: &[u8],
+    start: usize,
+    rest: &str,
+    close: char,
+    is_refresh: bool,
+) -> String {
+    let authority = scan_value_authority(rest, close);
+    if rest.starts_with(' ')
+        && (!authority.contains('@')
+            || (!is_refresh
+                && is_json_string_before(bytes, start)
+                && is_json_source_comment(rest, &authority)))
+    {
+        return String::new();
+    }
+    authority
 }
 
 pub(super) fn parse_origin(raw: &str) -> Option<ParsedOrigin> {

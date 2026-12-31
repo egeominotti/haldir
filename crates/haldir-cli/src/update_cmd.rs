@@ -8,8 +8,9 @@ use tempfile::TempDir;
 
 use crate::error::CliError;
 use crate::update_http::{
-    build_http_client, fetch_bytes, is_older_version, normalize_version, resolve_platform_asset,
-    resolve_release_tag, validate_base_url,
+    MAX_DOWNLOAD_BYTES, MAX_SUMS_BYTES, build_http_client, check_default_release_platform,
+    fetch_bytes, is_older_version, normalize_version, resolve_platform_asset, resolve_release_tag,
+    validate_base_url,
 };
 use crate::update_install::{
     atomic_install_binary, rollback_binary, run_version_smoke, verify_and_extract_tar_gz,
@@ -81,7 +82,7 @@ pub async fn run_update(opts: UpdateOptions) -> Result<UpdateOutput, CliError> {
     if opts.rollback {
         let restored = rollback_binary(&target_bin, opts.dry_run)?;
         let service = if !opts.dry_run && opts.restart_systemd {
-            restart_service(false, "")?
+            restart_service(&target_bin, false, "")?
         } else {
             ServiceRestart::default()
         };
@@ -112,6 +113,7 @@ pub async fn run_update(opts: UpdateOptions) -> Result<UpdateOutput, CliError> {
         .or_else(|| std::env::var("HALDIR_DOWNLOAD_BASE").ok().filter(|v| !v.trim().is_empty()))
         .unwrap_or_else(|| DEFAULT_RELEASE_BASE.to_owned());
     let (base_url, allow_http) = validate_base_url(&raw_base)?;
+    check_default_release_platform(std::env::consts::OS, &base_url, DEFAULT_RELEASE_BASE)?;
     let normalized_ver = normalize_version(&opts.version)?;
     let client = build_http_client(allow_http)?;
     let tag = resolve_release_tag(&client, &base_url, &normalized_ver, allow_http).await?;
@@ -130,7 +132,7 @@ pub async fn run_update(opts: UpdateOptions) -> Result<UpdateOutput, CliError> {
         };
         // The file is up to date, which says nothing about the process that was started earlier.
         let service = if status == "up_to_date" && !dry_run && opts.restart_systemd {
-            restart_service(true, WAY_BACK)?
+            restart_service(&target_bin, true, WAY_BACK)?
         } else {
             ServiceRestart::default()
         };
@@ -154,16 +156,16 @@ pub async fn run_update(opts: UpdateOptions) -> Result<UpdateOutput, CliError> {
     let sums_url = format!("{base_url}/releases/download/{tag}/SHA256SUMS");
     let archive_path = tmp.path().join(&archive_name);
 
-    let archive_bytes = fetch_bytes(&client, &archive_url).await?;
+    let archive_bytes = fetch_bytes(&client, &archive_url, MAX_DOWNLOAD_BYTES).await?;
     fs::write(&archive_path, &archive_bytes).map_err(|err| CliError::io(&archive_path, err))?;
-    let sums_bytes = fetch_bytes(&client, &sums_url).await?;
+    let sums_bytes = fetch_bytes(&client, &sums_url, MAX_SUMS_BYTES).await?;
     let sums_text = String::from_utf8(sums_bytes)
         .map_err(|_| CliError::Config("SHA256SUMS is not valid UTF-8".to_owned()))?;
 
     let sha256 = verify_archive_sha256(&archive_path, &archive_name, &sums_text)?;
     let staged = verify_and_extract_tar_gz(&archive_path, &bin_name, &tmp.path().join("extract"))?;
     let installed_ver = atomic_install_binary(&staged, &target_bin)?;
-    let service = if opts.restart_systemd { restart_service(false, WAY_BACK)? } else { ServiceRestart::default() };
+    let service = if opts.restart_systemd { restart_service(&target_bin, false, WAY_BACK)? } else { ServiceRestart::default() };
 
     Ok(UpdateOutput {
         action: "update",
@@ -216,7 +218,7 @@ fn run_offline_update(
     let tmp = TempDir::new().map_err(|err| CliError::io("tempdir", err))?;
     let staged = verify_and_extract_tar_gz(&archive_path, bin_name, &tmp.path().join("extract"))?;
     let installed_ver = atomic_install_binary(&staged, target_bin)?;
-    let service = if opts.restart_systemd { restart_service(false, WAY_BACK)? } else { ServiceRestart::default() };
+    let service = if opts.restart_systemd { restart_service(target_bin, false, WAY_BACK)? } else { ServiceRestart::default() };
     Ok(UpdateOutput {
         action: "offline_update",
         status: "updated",

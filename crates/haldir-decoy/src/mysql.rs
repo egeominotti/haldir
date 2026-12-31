@@ -9,7 +9,7 @@ use crate::logins::{Attempt, Login};
 use crate::mysql_catalog::version;
 use crate::mysql_reply::{Reply, Session};
 use crate::mysql_wire::{Client, NATIVE, Packet, Packets, greeting, proves, read_packet};
-use crate::persist::DecoyState;
+use crate::persist::{DecoyState, sanitize_decoy_text};
 use crate::record::Key;
 use crate::server::network_key;
 use crate::sql_budget::Budget;
@@ -116,11 +116,15 @@ async fn login(stream: &mut TcpStream, visit: &mut Visit) -> Option<Talk> {
     };
     let login = state.logins.check(&attempt, |password| proves(&client.proof, &salt, password));
     visit.record("handshake", if login == Login::WithKey { Key::Used } else { Key::None }, true).await;
+    let allowed = state.policy().http.allowed_origin.clone();
     let mut answer = Packets::after(last, &client);
     let password = match login {
         Login::Refused => {
             let using = if client.proof.is_empty() { "NO" } else { "YES" };
-            answer.error(1045, "28000", &format!("Access denied for user '{:.80}'@'{}' (using password: {using})", client.user, visit.ip));
+            let raw = format!("Access denied for user '{:.80}'@'{}' (using password: {using})", client.user, visit.ip);
+            let fallback = format!("Access denied for user ''@'{}' (using password: {using})", visit.ip);
+            let msg = sanitize_decoy_text(&raw, &allowed, &fallback);
+            answer.error(1045, "28000", &msg);
             visit.write(stream, &answer.bytes).await;
             return None;
         }
@@ -131,7 +135,11 @@ async fn login(stream: &mut TcpStream, visit: &mut Visit) -> Option<Talk> {
     let entered = client.database.as_deref().map_or(Ok(()), |name| session.enter(&state, name));
     match &entered {
         Ok(()) => answer.ok(),
-        Err((code, state, text)) => answer.error(*code, state, text),
+        Err((code, sql_state, text)) => {
+            let fallback = if *code == 1049 { "Unknown database ''" } else { "Access denied" };
+            let msg = sanitize_decoy_text(text, &allowed, fallback);
+            answer.error(*code, sql_state, &msg);
+        }
     }
     (visit.write(stream, &answer.bytes).await && entered.is_ok()).then_some(Talk { session, client, keys })
 }

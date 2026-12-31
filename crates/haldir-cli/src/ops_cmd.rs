@@ -7,6 +7,7 @@ use haldir_storage::{DeadLetterRow, SqliteStore};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::admin_auth::sign_admin_request;
 use crate::error::CliError;
 use crate::ops_format::command_to_ban_entry;
 use crate::runtime_wiring::{build_alert_sink_enforcer, now_unix_ms};
@@ -154,12 +155,10 @@ pub async fn list_bans_cmd(
     config_path: &Path,
     cfg: &HaldirConfig,
 ) -> Result<BansListOutput, CliError> {
-    let url = format!(
-        "http://{}/_haldir/admin/bans",
-        normalize_connect_host(&cfg.http.admin_listen_addr)
-    );
-    let answer =
-        http_get_up_to(&url, "application/json", &[], LIVE_BANS_TIMEOUT, MAX_LIVE_BANS_BYTES).await;
+    let url = format!("http://{}/_haldir/admin/bans", normalize_connect_host(&cfg.http.admin_listen_addr));
+    let auth = sign_admin_request(Some(&cfg.canary.ingest_secret_env), "GET", "/_haldir/admin/bans", b"");
+    let headers = auth.as_pairs();
+    let answer = http_get_up_to(&url, "application/json", &headers, LIVE_BANS_TIMEOUT, MAX_LIVE_BANS_BYTES).await;
     let unusable = match answer {
         Ok(resp) if (200..300).contains(&resp.status) => {
             match serde_json::from_str::<LiveBansResponse>(&resp.body) {

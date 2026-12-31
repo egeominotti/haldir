@@ -3,14 +3,14 @@ use std::net::IpAddr;
 use haldir_core::canonical_ip;
 use haldir_storage::SqliteStore;
 
-use super::attackers::Who;
+use super::attackers::{LetGo, Who};
 use super::bans::{Banned, Hold};
 use super::client::now_unix_ms;
 use super::health::count;
 use super::state::TuiState;
 use super::story::Subject;
 
-pub use super::live_bans::poll_live_bans;
+pub use super::live_bans::{poll_live_bans, poll_live_bans_with_secret};
 pub use super::unban::{UnbanTarget, execute_live_unban};
 
 /// Extracts an IPv4 or IPv6 address from actor/target strings such as
@@ -51,6 +51,25 @@ pub(crate) async fn execute_requeue_dead_letters(store: Option<&SqliteStore>) ->
 }
 
 impl TuiState {
+    /// Whether the latest contact of `subject` was let through by the allowlist, so a covering
+    /// network ban does not hold this address.
+    pub(crate) fn is_subject_allowlisted(&self, subject: &Subject) -> bool {
+        let Subject::Attacker(who, _) = subject else { return false };
+        let story_let_in = self
+            .story
+            .as_ref()
+            .filter(|open| open.subject == *subject)
+            .and_then(|open| open.told.as_ref())
+            .and_then(|told| told.as_ref().ok())
+            .and_then(|story| story.last.as_ref())
+            .is_some_and(|why| why.let_go == Some(LetGo::Allowlisted));
+        story_let_in
+            || self
+                .known_attackers()
+                .iter()
+                .any(|a| a.who == *who && a.let_go == Some(LetGo::Allowlisted))
+    }
+
     /// The one ban that a story is about and that `u` lifts: the address's own, otherwise the one of
     /// its network. Of several addresses, the first that is banned.
     pub(crate) fn held(&self, subject: &Subject) -> Option<(Banned, Hold)> {
@@ -61,13 +80,17 @@ impl TuiState {
             Subject::Attacker(who, others) => {
                 let all = || std::iter::once(who).chain(others);
                 let own = |who: &Who| self.ban_index.own(who, now).map(|hold| (Banned::Who(who.clone()), hold));
+                if let Some(found) = all().find_map(own) {
+                    return Some(found);
+                }
+                if self.is_subject_allowlisted(subject) {
+                    return None;
+                }
                 let around = |who: &Who| match who {
                     Who::Address(ip) => self.ban_index.around(*ip, now),
                     Who::Pod(_) => None,
                 };
-                all().find_map(own).or_else(|| {
-                    all().find_map(around).map(|(net, hold)| (Banned::Network(net), hold))
-                })
+                all().find_map(around).map(|(net, hold)| (Banned::Network(net), hold))
             }
         }
     }

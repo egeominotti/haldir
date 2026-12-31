@@ -2,13 +2,13 @@
 
 use std::borrow::Cow;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use haldir_core::decoys::{Links, Page, api_root, check_path, export_link, render_page};
-use haldir_core::{CanaryKind, Company, DEFAULT_HTTP_SEMANTIC_SCOPE, ExploitDecoyResponse, ReaderKeys, Story};
+use haldir_core::{CanaryEngine, CanaryKind, Company, DEFAULT_HTTP_SEMANTIC_SCOPE, ExploitDecoyResponse, ReaderKeys, Story};
 
 use crate::invented::Sites;
 use crate::persist::{deterministic_canary_id, now_unix_ms};
@@ -16,6 +16,12 @@ use crate::proxy_headers::visited_host;
 use crate::sealed_archive::SealedArchive;
 use crate::seldom::Seldom;
 use crate::state::{HttpConfigSnapshot, HttpState, RequestContext};
+
+struct CachedArchive {
+    engine: Weak<CanaryEngine>,
+    engine_key: usize,
+    archive: Arc<SealedArchive>,
+}
 
 /// What all decoys of a node share. It follows from the node secret, so it outlives a change of the configuration.
 pub(crate) struct Stage {
@@ -26,7 +32,7 @@ pub(crate) struct Stage {
     pub(crate) api_root: String,
     pub(crate) seldom: Seldom,
     pub(crate) sites: Sites,
-    archive: Mutex<Option<Arc<SealedArchive>>>,
+    archive: Mutex<Option<CachedArchive>>,
 }
 
 impl Stage {
@@ -36,15 +42,23 @@ impl Stage {
     }
 
     /// The newest copy of the invented database. It is encrypted when the first visitor gets that far and when a newer one is
-    /// due, which is once a day at most: that takes milliseconds, and nobody can ask for it more often.
+    /// due, which is once a day at most (or immediately upon canary key rotation): that takes milliseconds, and nobody can ask for it more often.
     pub(crate) fn archive(&self, state: &HttpState, snap: &HttpConfigSnapshot, now_ms: u64) -> Option<Arc<SealedArchive>> {
         let mut kept = self.archive.lock().unwrap_or_else(|e| e.into_inner());
         let made = haldir_core::decoys::archive_made(&self.company, now_ms);
-        if kept.as_ref().is_none_or(|kept| kept.made != made) {
+        let engine_key = Arc::as_ptr(&snap.canary_engine) as usize;
+        if kept.as_ref().is_none_or(|c| {
+            c.engine_key != engine_key || c.engine.strong_count() == 0 || c.archive.made != made
+        }) {
             let origin = &snap.policy.http.allowed_origin;
-            *kept = SealedArchive::seal(&self.company, &snap.canary_engine, &state.node_secret, origin, now_ms).map(Arc::new);
+            *kept = SealedArchive::seal(&self.company, &snap.canary_engine, &state.node_secret, origin, now_ms)
+                .map(|arc| CachedArchive {
+                    engine: Arc::downgrade(&snap.canary_engine),
+                    engine_key,
+                    archive: Arc::new(arc),
+                });
         }
-        kept.clone()
+        kept.as_ref().map(|c| Arc::clone(&c.archive))
     }
 }
 

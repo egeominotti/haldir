@@ -79,14 +79,57 @@ fn behind_number(rest: &[u8]) -> Option<&[u8]> {
     ((!needs_operator || behind_operator(open).is_some() || rest.contains(&b'\n')) && near.iter().any(|b| matches!(b, b'(' | b'`' | b'='))).then_some(code)
 }
 
-/// Whether `rest` starts with code that calls one of the functions above. The end of the line ends it, and so do
-/// two words side by side. A template of the site itself may read an object, as in `${location.path}`.
+/// JavaScript keywords that may legally precede whitespace and an identifier or expression.
+const JS_KEYWORDS: &[&[u8]] = &[
+    b"new", b"void", b"throw", b"typeof", b"delete", b"await", b"yield", b"return",
+    b"var", b"let", b"const", b"async", b"function", b"else", b"do",
+];
+
+fn ends_with_js_keyword(before: &[u8]) -> bool {
+    JS_KEYWORDS.iter().any(|kw| {
+        before
+            .strip_suffix(*kw)
+            .is_some_and(|head| head.last().is_none_or(|b| !is_name(*b)))
+    })
+}
+
+/// Returns the code-like prefix of `near`: stops at a newline unless preceded by a JS operator,
+/// delimiter, or JS keyword, and stops at two space-separated words unless the first is a JS keyword.
+fn code_prefix(near: &[u8]) -> &[u8] {
+    let mut last_non_ws: Option<u8> = None;
+    let mut word_end = 0usize;
+    for (i, &b) in near.iter().enumerate() {
+        if b == b'\n' {
+            let continues = last_non_ws.is_none_or(|prev| {
+                b";,-+*/%|&?:^=!<>(){}[]~".contains(&prev)
+                    || ends_with_js_keyword(near.get(..word_end).unwrap_or(&[]))
+            });
+            if !continues {
+                return near.get(..i).unwrap_or(near);
+            }
+            continue;
+        }
+        if b == b' '
+            && i > 0
+            && near.get(i - 1).is_some_and(|prev| is_name(*prev))
+            && near.get(i + 1).is_some_and(u8::is_ascii_alphabetic)
+            && !ends_with_js_keyword(near.get(..i).unwrap_or(&[]))
+        {
+            return near.get(..i).unwrap_or(near);
+        }
+        if !matches!(b, b' ' | b'\t' | b'\r') {
+            last_non_ws = Some(b);
+            word_end = i + 1;
+        }
+    }
+    near
+}
+
+/// Whether `rest` starts with code that calls one of the functions above. A template of the site
+/// itself may read an object, as in `${location.path}`.
 fn runs_code(rest: &[u8], in_template: bool) -> bool {
     let near = rest.get(..MAX_CODE_BYTES).unwrap_or(rest).trim_ascii_start();
-    let line = near.split(|b| *b == b'\n').next().unwrap_or(near);
-    let are_words = |w: &[u8]| matches!(w, [a, b' ', b] if is_name(*a) && b.is_ascii_alphabetic());
-    let len = line.windows(3).enumerate().position(|(at, w)| are_words(w) && !line.get(..at + 1).is_some_and(|code| code.ends_with(b"new")));
-    let code = line.get(..len.map_or(line.len(), |at| at + 1)).unwrap_or(line);
+    let code = code_prefix(near);
     (0..code.len()).filter(|at| is_global(code.get(..*at).unwrap_or(&[]))).any(|at| {
         let text = code.get(at..).unwrap_or(&[]);
         let next = |name: &[u8]| text.strip_prefix(name).map(|behind| behind.first().copied().unwrap_or(b' '));

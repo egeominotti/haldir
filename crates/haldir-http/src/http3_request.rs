@@ -91,7 +91,18 @@ impl Http3Conn {
     }
 
     async fn serve<E>(self, head: impl Future<Output = Result<(Request<()>, WholeStream), E>>, end: StreamEnd, counted: Arc<Counted>) {
-        let Ok((req_head, stream)) = head.await else { return };
+        let (req_head, stream) = match tokio::select! {
+            biased;
+            res = timeout(self.header_read_timeout, head) => res,
+            () = end.over() => return,
+        } {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(_)) => return,
+            Err(_) => {
+                debug!(peer = %self.tcp_peer, "HTTP/3 request head resolution timed out");
+                return;
+            }
+        };
         metrics::counter!("haldir_http3_requests_total").increment(1);
         let (mut send_stream, recv_stream) = stream.split();
         let peer = PeerInfo { tcp_peer: self.tcp_peer, proxy_v2_ip: None };

@@ -5,6 +5,7 @@ use haldir_core::HaldirConfig;
 use haldir_enforce::BanTable;
 use tracing::warn;
 
+use crate::admin_auth::sign_admin_request;
 use crate::doctor_cmd::DoctorCheck;
 use crate::runtime_wiring::now_unix_ms;
 use crate::top::client::http_get_up_to;
@@ -30,8 +31,23 @@ pub(crate) async fn check_bans_in_shadow_mode(cfg: &HaldirConfig, checks: &mut V
     if !may_surprise(cfg) {
         return;
     }
-    let url = format!("http://{}/_haldir/admin/bans", normalize_connect_host(&cfg.http.admin_listen_addr));
-    let Ok(answer) = http_get_up_to(&url, "application/json", &[], LIVE_BANS_TIMEOUT, MAX_LIVE_BANS_BYTES).await else { return };
+    let path = "/_haldir/admin/bans";
+    let url = format!("http://{}{path}", normalize_connect_host(&cfg.http.admin_listen_addr));
+    let auth = sign_admin_request(Some(&cfg.canary.ingest_secret_env), "GET", path, b"");
+    let headers = auth.as_pairs();
+    let Ok(answer) = http_get_up_to(&url, "application/json", &headers, LIVE_BANS_TIMEOUT, MAX_LIVE_BANS_BYTES).await else { return };
+    if !(200..300).contains(&answer.status) {
+        let hint = match (answer.status, auth.unsigned_because) {
+            (401 | 403, Some(why)) => format!(" ({why})"),
+            _ => String::new(),
+        };
+        checks.push(DoctorCheck {
+            name: "shadow",
+            status: "warn",
+            detail: format!("could not check live bans at `{url}` (HTTP {}{hint}): {WHAT_TO_DO}", answer.status),
+        });
+        return;
+    }
     let listed = serde_json::from_str::<serde_json::Value>(&answer.body).unwrap_or_default();
     let bans = listed["bans"].as_array().map_or(0, Vec::len);
     if bans > 0 {

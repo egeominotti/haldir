@@ -49,3 +49,19 @@ fn text_runs(body: &[u8]) -> impl Iterator<Item = &[u8]> {
 pub(super) const fn is_control(b: u8) -> bool {
     b < b' ' && !matches!(b, b'\t'..=b'\r' | 0x1b)
 }
+
+/// Media types of files, which a backend stores and does not read as text.
+pub fn is_binary_mime(mime: &str) -> bool {
+    let starts_ci = |p: &str| mime.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
+    let is_svg = mime.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"svg"));
+    (starts_ci("image/") && !is_svg)
+        || starts_ci("audio/")
+        || starts_ci("video/")
+        || starts_ci("font/")
+        || mime.eq_ignore_ascii_case("application/octet-stream")
+        // A chunk of a resumable upload (tus).
+        || mime.eq_ignore_ascii_case("application/offset+octet-stream")
+        || mime.eq_ignore_ascii_case("application/pdf")
+        || mime.eq_ignore_ascii_case("application/zip")
+        || mime.eq_ignore_ascii_case("application/gzip")
+}

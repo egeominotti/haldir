@@ -111,7 +111,9 @@ pub(super) fn op_requeue_unexpired_dead_letters(
              next_attempt_ms = ?1,
              last_error = NULL
          WHERE status = 'dead_letter'
-           AND (ttl_secs <= 0 OR created_at_ms < 0 OR created_at_ms + ttl_secs * 1000 > ?1)",
+           AND (ttl_secs <= 0 OR created_at_ms < 0 OR created_at_ms + ttl_secs * 1000 > ?1)
+           AND (last_error IS NULL OR last_error NOT LIKE 'corrupt outbox row:%')
+           AND (accepted_by IS NULL OR accepted_by NOT LIKE '%\"peer_sync\"%')",
     )?;
     let updated = stmt.execute([now_i64])?;
     Ok(updated)

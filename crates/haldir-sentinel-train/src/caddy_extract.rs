@@ -189,12 +189,17 @@ fn stream_reader<R: BufRead>(
     out: &mut Vec<DatasetSample>,
     stats: &mut ExtractStats,
 ) -> Result<(), TrainError> {
-    let mut line = String::new();
+    let mut buf = Vec::new();
     while opts.max_windows.is_none_or(|cap| out.len() < cap) {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
             break;
         }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            stats.lines_read += 1;
+            stats.parse_errors += 1;
+            continue;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;

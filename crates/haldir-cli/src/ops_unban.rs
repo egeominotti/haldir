@@ -4,18 +4,16 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use haldir_core::{FirewallBackend, HaldirConfig, canonical_ip};
-use haldir_enforce::{
-    BanTable, HEADER_SIGNATURE_256, NotLifted, RemainingBans, compute_hmac_sha256_header,
-};
+use haldir_core::{FirewallBackend, HaldirConfig, canonical_ip, canonical_net};
+use haldir_enforce::{BanTable, NotLifted, RemainingBans};
 use haldir_storage::{SqliteStore, StorageError};
 use ipnet::IpNet;
 use serde::Deserialize;
 
+use crate::admin_auth::sign_admin_request;
 use crate::error::CliError;
 use crate::ops_cmd::{UnbanOutput, open_sqlite_if_exists, resolve_sqlite_path_for_config};
 use crate::runtime_wiring::now_unix_ms;
-use crate::secrets::read_env_or_file;
 use crate::top::client::http_post;
 use crate::top::discovery::normalize_connect_host;
 
@@ -59,7 +57,7 @@ impl FromStr for UnbanTarget {
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.parse::<IpNet>() {
-            Ok(net) => Ok(Self::Cidr(net.trunc())),
+            Ok(net) => Ok(Self::Cidr(canonical_net(net).trunc())),
             Err(_) => raw.parse::<IpAddr>().map(|ip| Self::Ip(canonical_ip(ip))),
         }
     }
@@ -92,17 +90,15 @@ pub(crate) async fn ask_daemon(
     secret_env: Option<&str>,
     target: UnbanTarget,
 ) -> Result<DaemonAnswer, String> {
-    let url = format!("{}/_haldir/admin/unban", admin_base_url.trim_end_matches('/'));
+    let path = "/_haldir/admin/unban";
+    let url = format!("{}{path}", admin_base_url.trim_end_matches('/'));
     let payload = match target {
         UnbanTarget::Ip(ip) => serde_json::json!({ "ip": ip.to_string() }),
         UnbanTarget::Cidr(net) => serde_json::json!({ "cidr": net.to_string() }),
     };
     let body = serde_json::to_vec(&payload).map_err(|e| format!("Unban not sent: {e}"))?;
-    let (signature, unsigned_because) = sign(secret_env, &body);
-    let headers: Vec<(&str, &str)> =
-        signature.iter().map(|sig| (HEADER_SIGNATURE_256, sig.as_str())).collect();
-
-    let resp = match http_post(&url, "application/json", &headers, &body, UNBAN_TIMEOUT).await {
+    let auth = sign_admin_request(secret_env, "POST", path, &body);
+    let resp = match http_post(&url, "application/json", &auth.as_pairs(), &body, UNBAN_TIMEOUT).await {
         Ok(resp) => resp,
         Err(CliError::Connect { addr, source })
             if source.kind() == std::io::ErrorKind::ConnectionRefused =>
@@ -112,7 +108,7 @@ pub(crate) async fn ask_daemon(
         Err(err) => return Err(format!("Unban of {target} not confirmed, the daemon may still apply it: {err}")),
     };
     if !(200..300).contains(&resp.status) {
-        let hint = match (resp.status, unsigned_because) {
+        let hint = match (resp.status, auth.unsigned_because.as_deref()) {
             (401 | 403, Some(why)) => format!(" ({why})"),
             _ => String::new(),
         };
@@ -155,7 +151,7 @@ pub async fn unban_cidr_cmd(
     cfg: &HaldirConfig,
     cidr: IpNet,
 ) -> Result<UnbanOutput, CliError> {
-    unban_cmd(config_path, cfg, UnbanTarget::Cidr(cidr.trunc())).await
+    unban_cmd(config_path, cfg, UnbanTarget::Cidr(canonical_net(cidr).trunc())).await
 }
 
 /// Lifts the bans on `target` in the live daemon and its drivers, then in SQLite WAL. If the daemon refuses or
@@ -254,19 +250,4 @@ async fn saved_bans_remaining(
     let table = BanTable::with_max_entries(cfg.allowlist_cidrs.clone(), usize::MAX);
     table.apply_batch(&saved, now_ms);
     Ok(table.remaining_bans(target.network(), now_ms))
-}
-
-/// Signature for the request, or the reason why it is sent without one.
-fn sign(secret_env: Option<&str>, body: &[u8]) -> (Option<String>, Option<String>) {
-    let Some(env_name) = secret_env else {
-        return (None, Some("pass --config so the request can be signed".to_owned()));
-    };
-    match read_env_or_file(env_name) {
-        Ok(Some(secret)) => match compute_hmac_sha256_header(secret.as_bytes(), body) {
-            Ok(sig) => (Some(sig), None),
-            Err(err) => (None, Some(format!("cannot sign with {env_name}: {err}"))),
-        },
-        Ok(None) => (None, Some(format!("set {env_name} to sign the request"))),
-        Err(err) => (None, Some(err.to_string())),
-    }
 }

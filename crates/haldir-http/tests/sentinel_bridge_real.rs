@@ -87,9 +87,15 @@ impl GaugeFn for AtomicGauge {
 }
 impl AtomicGauge {
     fn update(&self, f: impl Fn(f64) -> f64) {
-        let _ = self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
-            Some(f(f64::from_bits(bits as u64)).to_bits() as i64)
-        });
+        let mut cur = self.0.load(Ordering::Relaxed);
+        while let Err(next) = self.0.compare_exchange_weak(
+            cur,
+            f(f64::from_bits(cur as u64)).to_bits() as i64,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = next;
+        }
     }
 }
 

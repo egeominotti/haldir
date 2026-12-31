@@ -54,11 +54,12 @@ pub(crate) async fn peer_security_guard(State(state): State<HttpState>, req: Req
 }
 
 fn is_shut_out(http: &HttpConfig, peer: Option<IpAddr>, serial: Option<&PeerCertSerial>) -> bool {
+    let missing_required_cert = http.peer_tls_client_ca_path.is_some() && serial.is_none();
     let revoked = &http.peer_tls_revoked_serials;
     let cert_revoked = !revoked.is_empty()
         && serial.is_some_and(|PeerCertSerial(serial)| {
             // As in the handshake, an unreadable serial cannot be cleared of revocation.
             serial.as_deref().is_none_or(|serial| is_peer_cert_serial_revoked(serial, revoked))
         });
-    cert_revoked || peer.is_some_and(|ip| !is_peer_address_allowed(http, ip))
+    missing_required_cert || cert_revoked || peer.is_some_and(|ip| !is_peer_address_allowed(http, ip))
 }

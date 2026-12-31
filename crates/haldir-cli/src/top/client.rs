@@ -201,7 +201,13 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, CliError> {
     let body_bytes = if is_chunked {
         decode_chunked(raw_body)?
     } else if let Some(len) = content_length {
-        raw_body.get(..len.min(raw_body.len())).unwrap_or(raw_body).to_vec()
+        if raw_body.len() < len {
+            return Err(CliError::Sim(format!(
+                "truncated HTTP response body: expected {len} bytes, got {}",
+                raw_body.len()
+            )));
+        }
+        raw_body.get(..len).unwrap_or(raw_body).to_vec()
     } else {
         raw_body.to_vec()
     };
@@ -212,7 +218,7 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, CliError> {
 }
 
 fn decode_chunked(input: &[u8]) -> Result<Vec<u8>, CliError> {
-    let (mut out, mut pos) = (Vec::new(), 0usize);
+    let (mut out, mut pos, mut saw_zero_chunk) = (Vec::new(), 0usize, false);
     while pos < input.len() {
         let rest = input.get(pos..).unwrap_or(&[]);
         let rel_crlf = find_subslice(rest, b"\r\n")
@@ -223,13 +229,22 @@ fn decode_chunked(input: &[u8]) -> Result<Vec<u8>, CliError> {
             .map_err(|_| CliError::Sim("invalid HTTP chunk size".to_owned()))?;
         pos = pos.saturating_add(rel_crlf).saturating_add(2);
         if size == 0 {
+            saw_zero_chunk = true;
             break;
         }
         let end = pos.checked_add(size).ok_or_else(|| CliError::Sim("chunk overflow".to_owned()))?;
         out.extend_from_slice(
             input.get(pos..end).ok_or_else(|| CliError::Sim("truncated chunk payload".to_owned()))?,
         );
+        if input.get(end..end.saturating_add(2)) != Some(b"\r\n") {
+            return Err(CliError::Sim("truncated HTTP chunk trailer".to_owned()));
+        }
         pos = end.saturating_add(2);
+    }
+    if !saw_zero_chunk {
+        return Err(CliError::Sim(
+            "truncated chunked HTTP response: missing terminating 0 chunk".to_owned(),
+        ));
     }
     Ok(out)
 }

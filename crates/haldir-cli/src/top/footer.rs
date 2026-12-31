@@ -132,11 +132,25 @@ fn toast_span(state: &TuiState, width: usize) -> Option<Span<'static>> {
 fn question_text(state: &TuiState) -> Option<String> {
     Some(match state.question? {
         Question::Lift(target @ UnbanTarget::Ip(ip)) => {
-            let network = state.ban_index.around(ip, state.clock_ms());
-            let rest = network.map(|(net, _)| format!(" The ban on its network {net} stays.")).unwrap_or_default();
-            let own = state.ban_index.own(&Who::Address(ip), state.clock_ms());
-            let then = effect(own, "The address can use your site again at once.");
-            format!("Lift the ban on {target}? {then}{rest}")
+            let now = state.clock_ms();
+            let network = state.ban_index.around(ip, now);
+            let own = state.ban_index.own(&Who::Address(ip), now);
+            if let Some((net, hold)) = network.filter(|(_, hold)| !hold.let_in) {
+                let then = match own {
+                    Some(own_hold) if own_hold.let_in => format!(
+                        "Your allowlist lets it in already, and the ban on its network {net} stays (press b to lift it too)."
+                    ),
+                    _ => format!(
+                        "The ban on its network {net} stays, so the address stays {} until that network ban is lifted too (press b).",
+                        if hold.tarpit { "in fake pages" } else { "blocked" }
+                    ),
+                };
+                format!("Lift the ban on {target}? {then}")
+            } else {
+                let rest = network.map(|(net, _)| format!(" The ban on its network {net} stays.")).unwrap_or_default();
+                let then = effect(own, "The address can use your site again at once.");
+                format!("Lift the ban on {target}? {then}{rest}")
+            }
         }
         Question::Lift(target @ UnbanTarget::Cidr(net)) => {
             let everybody = state.known_attackers().iter().flat_map(|a| std::iter::once(&a.who).chain(&a.others));

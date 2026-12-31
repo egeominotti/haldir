@@ -34,6 +34,9 @@ fn decode_escape_at(bytes: &[u8], idx: usize) -> Option<(char, usize)> {
         return is_safe_decoded_ascii(ch).then_some((ch.to_ascii_lowercase(), 4));
     }
     if *next == b'u' {
+        if bytes.get(idx.saturating_add(2)) == Some(&b'{') {
+            return decode_braced_unicode_escape(bytes, idx);
+        }
         let (n0, n1, n2, n3) = (
             hex_nibble(*bytes.get(idx.saturating_add(2))?)?,
             hex_nibble(*bytes.get(idx.saturating_add(3))?)?,
@@ -46,6 +49,28 @@ fn decode_escape_at(bytes: &[u8], idx: usize) -> Option<(char, usize)> {
         return is_safe_decoded_ascii(ch).then_some((ch.to_ascii_lowercase(), 6));
     }
     None
+}
+
+fn decode_braced_unicode_escape(bytes: &[u8], idx: usize) -> Option<(char, usize)> {
+    let start = idx.saturating_add(3);
+    let tail = bytes.get(start..)?;
+    let hex_len = tail.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+    if hex_len == 0 || tail.get(hex_len) != Some(&b'}') {
+        return None;
+    }
+    let hex = tail.get(..hex_len)?;
+    let zeros = hex.iter().take_while(|&&b| b == b'0').count();
+    let sig = hex.get(zeros..)?;
+    if sig.len() > 6 {
+        return None;
+    }
+    let mut code = 0u32;
+    for &b in sig {
+        code = (code << 4) | u32::from(hex_nibble(b)?);
+    }
+    let ch = char::from_u32(code)?;
+    let consumed = 3usize.saturating_add(hex_len).saturating_add(1);
+    is_safe_decoded_ascii(ch).then_some((ch.to_ascii_lowercase(), consumed))
 }
 
 fn decode_escapes_once(input: &str) -> Option<String> {
@@ -86,10 +111,11 @@ fn decode_escapes_once(input: &str) -> Option<String> {
 }
 
 /// HTML names for a blank or for URL and shell punctuation, lowercased like the input.
-const BLANK_ENTITIES: [(&str, char); 11] = [
+const BLANK_ENTITIES: [(&str, char); 15] = [
     ("&tab;", '\t'), ("&newline;", '\n'), ("&period;", '.'), ("&commat;", '@'),
-    ("&percnt;", '%'), ("&lowbar;", '_'), ("&lpar;", '('), ("&num;", '#'), ("&quest;", '?'),
-    ("&lsqb;", '['), ("&lbrack;", '['),
+    ("&percnt;", '%'), ("&lowbar;", '_'), ("&underbar;", '_'), ("&lpar;", '('),
+    ("&num;", '#'), ("&quest;", '?'), ("&lsqb;", '['), ("&lbrack;", '['),
+    ("&vert;", '|'), ("&verbar;", '|'), ("&verticalline;", '|'),
 ];
 
 /// What the text at a `\` or `&` stands for if it is a blank, and how many bytes it takes.
@@ -100,10 +126,11 @@ fn blank_at(tail: &str) -> (Option<char>, usize) {
         [b'\\', b'r', ..] => (Some('\r'), 2),
         // An escaped backslash: the letter after it is a letter.
         [b'\\', b'\\', ..] => (None, 2),
-        _ => BLANK_ENTITIES
+        [b'&', ..] => BLANK_ENTITIES
             .iter()
             .find(|(name, _)| tail.starts_with(name))
             .map_or((None, 1), |&(name, ch)| (Some(ch), name.len())),
+        _ => (None, 1),
     }
 }
 

@@ -137,7 +137,7 @@ impl VirtualFs {
         for session in self.sessions.iter().filter(|session| session.start >= month) {
             let Some(terminal) = session.terminal_name() else { continue };
             let end = session.end.map_or("  still logged in".to_owned(), |end| {
-                let minutes = (end.secs() - session.start.secs()) / 60;
+                let minutes = end.secs().saturating_sub(session.start.secs()) / 60;
                 format!("- {}  ({:02}:{:02})", minute(end), minutes / 60, minutes % 60)
             });
             let line = format!("{} {end}", last_line(&session.user, &terminal, &session.from.to_string(), session.start));

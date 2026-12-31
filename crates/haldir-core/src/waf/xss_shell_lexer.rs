@@ -34,10 +34,13 @@ pub(super) fn scan_uri_schemes(input: &[u8]) -> Option<&'static str> {
         }
         let javascript = match_scheme_ignoring_ctrl(input, i, b"javascript:");
         if let Some(after) = javascript.or_else(|| match_scheme_ignoring_ctrl(input, i, b"vbscript:")) {
+            let expected_len = if javascript.is_some() { b"javascript:".len() } else { b"vbscript:".len() };
+            if after != i + expected_len {
+                // Control characters inside the scheme (`java\tscript:`) never appear in benign text.
+                return Some("xss:uri_scheme");
+            }
             if input.get(after).is_some_and(|c| !c.is_ascii_whitespace()) {
-                // Without control characters in the scheme, which no text has.
-                let is_plain = javascript == Some(i + b"javascript:".len());
-                if is_plain && is_topic(input.get(after..).unwrap_or(&[])) { continue; }
+                if javascript.is_some() && is_topic(input.get(after..).unwrap_or(&[])) { continue; }
                 return Some("xss:uri_scheme");
             }
             // `JavaScript: The Good Parts (2008)` is a title, `javascript: alert(1)` is code.
@@ -87,31 +90,83 @@ fn is_topic(mut text: &[u8]) -> bool {
 fn find_glued_code(input: &[u8], from: usize) -> (usize, bool) {
     let is_name = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$');
     let (mut name_start, mut in_backticks, mut in_comment) = (from, false, false);
-    let mut last = b' ';
-    for i in from..input.len() {
+    let (mut last, mut after_comment, mut saw_two_words) = (b' ', false, false);
+    let mut i = from;
+    while i < input.len() {
         let Some(&c) = input.get(i) else { break };
         let prev = i.checked_sub(1).and_then(|p| input.get(p).copied()).unwrap_or(b' ');
+        let next = input.get(i + 1).copied().unwrap_or(b' ');
+        // Skip JS block comments (`alert/*x*/(1)`): preserve `last` so the call/index stays glued.
+        if c == b'/' && next == b'*' {
+            in_comment = true;
+            after_comment = true;
+            let rest = input.get(i + 2..).unwrap_or(&[]);
+            match rest.windows(2).position(|w| w == b"*/") {
+                Some(end) => {
+                    i += 2 + end + 2;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        // Skip JS line comments (`alert//x\n(1)`): preserve `last` and `saw_two_words`.
+        if c == b'/' && next == b'/' && prev != b':' {
+            in_comment = true;
+            after_comment = true;
+            let rest = input.get(i + 2..).unwrap_or(&[]);
+            match rest.iter().position(|&b| b == b'\n') {
+                Some(end) => {
+                    i += 2 + end + 1;
+                    continue;
+                }
+                None => break,
+            }
+        }
         if is_name(c) {
-            if !is_name(prev) { name_start = i; }
+            if !is_name(prev) {
+                if prev.is_ascii_whitespace() && is_name(last) {
+                    let prev_word = input.get(name_start..i).unwrap_or(&[]).trim_ascii_end();
+                    if !matches!(
+                        prev_word,
+                        b"var" | b"let" | b"const" | b"void" | b"return" | b"throw" | b"new" | b"typeof" | b"delete" | b"await"
+                    ) {
+                        saw_two_words = true;
+                    }
+                }
+                name_start = i;
+            }
             last = c;
+            after_comment = false;
+            i += 1;
             continue;
         }
-        let next = input.get(i + 1).copied().unwrap_or(b' ');
-        let glued = is_name(prev) || matches!(prev, b')' | b']');
+        let glued = is_name(prev)
+            || matches!(prev, b')' | b']')
+            || (after_comment && (is_name(last) || matches!(last, b')' | b']')));
         let parameter = name_start > 0 && matches!(input.get(name_start - 1), Some(b'&' | b'?'));
         in_backticks ^= c == b'`';
-        in_comment |= c == b'/' && matches!(next, b'/' | b'*');
+        let spaced_assign = !saw_two_words
+            && is_name(last)
+            && !matches!(next, b'=' | b'>')
+            && !matches!(prev, b'=' | b'!' | b'<' | b'>');
         match c {
             b'(' | b'[' if glued => return (i, true),
             b'`' if glued && in_backticks => return (i, true),
-            b'=' if glued && !parameter => return (i, true),
+            b'=' if (glued || spaced_assign) && !parameter => return (i, true),
             // `window. alert(1)` and `0;<newline>alert(1)` go on.
             b'.' if glued && next.is_ascii_whitespace() && !input.get(i + 2).is_some_and(u8::is_ascii_lowercase) => return (i, false),
             b'\n' if name_start > from && !in_comment && last != b';' => return (i, false),
             b'<' if next.is_ascii_alphabetic() || next == b'/' => return (i, false),
             _ => {}
         }
-        if !c.is_ascii_whitespace() { last = c; }
+        if matches!(c, b';' | b',' | b':') {
+            saw_two_words = false;
+        }
+        if !c.is_ascii_whitespace() {
+            last = c;
+            after_comment = false;
+        }
+        i += 1;
     }
     (input.len(), false)
 }

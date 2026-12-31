@@ -61,7 +61,7 @@ fn human(bytes: u64) -> String {
 /// When the data was saved last: at some minute of the last hours.
 pub(crate) fn last_save(company: &Company, now: u64) -> u64 {
     let every = company.number("redis saves", 900, 3_600);
-    now - (now + company.number("redis save offset", 0, every)) % every
+    now.saturating_sub((now + company.number("redis save offset", 0, every)) % every)
 }
 
 /// The sections that somebody asked for, all of them if they named none.
@@ -127,7 +127,7 @@ fn numbers(state: &DecoyState) -> String {
         ("arss_ratio", share(resident, active)), ("arss", (resident - active).to_string()),
         ("over_ratio", share(rss, resident)), ("over", (rss - resident).to_string()),
         ("mem_ratio", share(rss, used)), ("mem_frag", (rss - used).to_string()),
-        ("saved", last_save(company, now).to_string()), ("changes", ((now - last_save(company, now)) / company.number("redis changes", 40, 400)).to_string()),
+        ("saved", last_save(company, now).to_string()), ("changes", (now.saturating_sub(last_save(company, now)) / company.number("redis changes", 40, 400)).to_string()),
         ("cow", (company.number("redis cow", 90, 700) * 4_096).to_string()),
         ("saves", (uptime / company.number("redis saves", 900, 3_600) + 1).to_string()),
         ("connections", connections.to_string()), ("commands", commands.to_string()),

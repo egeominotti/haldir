@@ -54,7 +54,7 @@ pub(crate) fn serve_tarpit_node(
         state.llm.clone(),
         Arc::clone(&state.llm_router),
         state.store.clone(),
-        origin.to_owned(),
+        policy.http.allowed_origin.clone(),
     );
 
     let ((tx, rx), end) = (mpsc::channel::<Result<Bytes, Infallible>>(4), StreamEnd::of_this_request());

@@ -30,10 +30,12 @@ enum Runs {
 #[derive(Clone, Copy)]
 pub(super) struct Conditional {
     is_mariadb: bool,
-    /// 0 if it has none.
+    /// MySQL 5-digit version (or 6-digit for `/*M!`), 0 if it has none.
     version: u32,
-    /// Where its content starts.
+    /// Where its content starts for MySQL (or `/*M!`).
     code_at: usize,
+    /// MariaDB 6-digit `(version, code_at)` when `/*!` has 6+ digits starting with `10`..=`12`.
+    mariadb_6: Option<(u32, usize)>,
 }
 
 /// Every line comment that any database knows, and the code of every MySQL.
@@ -86,16 +88,20 @@ impl Dialect {
 
     /// Where the content of a conditional comment starts if the server runs it, or else where the comment ends.
     pub(super) fn enter(self, comment: Conditional, input: &[u8], met: &Disputed) -> Result<usize, usize> {
-        let version = if comment.is_mariadb { 0 } else { comment.version };
-        met.newest.set(met.newest.get().max(Some(version)));
+        let (version, code_at) = match (self.conditional, comment.mariadb_6) {
+            (Runs::MariaDb, Some(maria)) => maria,
+            _ => (comment.version, comment.code_at),
+        };
+        let newest = if comment.is_mariadb { 0 } else { comment.version };
+        met.newest.set(met.newest.get().max(Some(newest)));
         let runs = match self.conditional {
             Runs::None => false,
-            Runs::Below(version) => !comment.is_mariadb && comment.version < version,
-            Runs::MariaDb => comment.is_mariadb || !matches!(comment.version, 50_700..=99_999),
+            Runs::Below(limit) => !comment.is_mariadb && version < limit,
+            Runs::MariaDb => comment.is_mariadb || !matches!(version, 50_700..=99_999),
         };
-        if runs { return Ok(comment.code_at); }
+        if runs { return Ok(code_at); }
         let is_ordinary = matches!(self.conditional, Runs::None) || comment.is_mariadb;
-        Err(if is_ordinary { find_block_comment_end(input, comment.code_at) } else { comment.end(input) })
+        Err(if is_ordinary { find_block_comment_end(input, code_at) } else { Conditional::end(input, code_at) })
     }
 
     /// PostgreSQL has `pg_sleep` and no `sleep`, but changelogs have `add an alias to sleep (#3897)`.
@@ -113,14 +119,35 @@ impl Conditional {
         };
         let digits = input.get(digits_at..)?.iter().take_while(|b| b.is_ascii_digit());
         let count = digits.clone().count();
-        // Five digits or six. With fewer it is no version.
-        let version = if count < 5 { 0 } else { digits.take(6).fold(0, |version, b| version * 10 + u32::from(b - b'0')) };
-        Some(Self { is_mariadb, version, code_at: digits_at + count })
+        let parse = |len: usize| {
+            digits
+                .clone()
+                .take(len)
+                .fold(0u32, |version, b| version * 10 + u32::from(b - b'0'))
+        };
+        // Five digits for MySQL (`/*!`), six for `/*M!` (or MariaDB `/*!10..12`). Fewer is no version.
+        let version_len = if count < 5 {
+            0
+        } else if is_mariadb && count >= 6 {
+            6
+        } else {
+            5
+        };
+        let mariadb_6 = (!is_mariadb
+            && count >= 6
+            && matches!(input.get(digits_at..digits_at + 2), Some(b"10" | b"11" | b"12")))
+        .then(|| (parse(6), digits_at + 6));
+        Some(Self {
+            is_mariadb,
+            version: parse(version_len),
+            code_at: digits_at + version_len,
+            mariadb_6,
+        })
     }
 
     /// The end for a MySQL that is too old for it. Ordinary comments may stand in it.
-    fn end(self, input: &[u8]) -> usize {
-        let mut i = self.code_at;
+    fn end(input: &[u8], code_at: usize) -> usize {
+        let mut i = code_at;
         loop {
             match input.get(i..) {
                 Some([b'*', b'/', ..]) => return i + 2,

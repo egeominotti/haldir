@@ -22,7 +22,7 @@ use crate::line::Line;
 use crate::persist::now_unix_ms;
 use crate::quic_entrance::QuicEntrance;
 use crate::quic_recv::LONGEST_HEAD;
-use crate::quic_streams::Connection;
+use crate::quic_streams::{Connection, var_int};
 use crate::quic_waiting::Waiting;
 use crate::quic_window::{QuicReceiveWindow, QuicSendWindow};
 use crate::room::network;
@@ -215,16 +215,29 @@ async fn handle_quic_connection(
     let waiting = Waiting::new(conn.clone(), Arc::clone(&receive), begin.windows.clone(), network(tcp_peer));
     let (streams, mut clients) = Connection::new(conn.clone(), waiting, begin.requests.clone(), network(tcp_peer));
     let (quic, line, window) = (conn.clone(), Line::default(), Arc::new(QuicSendWindow::new(conn.clone(), send_room)));
-    let mut h3_conn = match h3::server::builder().max_field_section_size(LONGEST_HEAD as u64).build(streams).await {
-        Ok(c) => c,
-        Err(err) => {
-            debug!(peer = %tcp_peer, error = %err, "HTTP/3 connection setup failed");
+    let mut stopping = pin!(async { let _ = shutdown_rx.wait_for(|stop| *stop).await; });
+    let mut builder = h3::server::builder();
+    builder.max_field_section_size(LONGEST_HEAD as u64);
+    let mut h3_conn = tokio::select! {
+        built = tokio::time::timeout(opts.header_read_timeout, builder.build(streams)) => match built {
+            Ok(Ok(c)) => c,
+            Ok(Err(err)) => {
+                debug!(peer = %tcp_peer, error = %err, "HTTP/3 connection setup failed");
+                return;
+            }
+            Err(_) => {
+                debug!(peer = %tcp_peer, "HTTP/3 connection setup timed out");
+                quic.close(var_int(h3::error::Code::H3_NO_ERROR.value()), b"setup timeout");
+                return;
+            }
+        },
+        () = &mut stopping => {
+            quic.close(var_int(h3::error::Code::H3_NO_ERROR.value()), b"shutdown");
             return;
         }
     };
 
     let this = Http3Conn { tcp_peer, quic: quic.clone(), line, window: Arc::clone(&window), receive, router, begin, header_read_timeout: opts.header_read_timeout };
-    let mut stopping = pin!(async { let _ = shutdown_rx.wait_for(|stop| *stop).await; });
     let (mut req_tasks, mut sent) = (JoinSet::new(), 0);
     loop {
         let accepted = tokio::select! {

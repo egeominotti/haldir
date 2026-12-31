@@ -153,7 +153,9 @@ impl CloudflareListEnforcer {
             let rest = items.split_off(ITEMS_PER_CHANGE);
             parts.push_back(std::mem::replace(&mut items, rest));
         }
-        parts.push_back(items);
+        if !items.is_empty() {
+            parts.push_back(items);
+        }
         parts
     }
 

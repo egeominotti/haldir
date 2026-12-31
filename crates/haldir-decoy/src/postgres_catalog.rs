@@ -71,7 +71,7 @@ impl Pg<'_> {
 
     fn processes(&self) -> Rows {
         let up = self.state.uptime_secs("postgres");
-        let began = self.data.now - up;
+        let began = self.data.now.saturating_sub(up);
         let row = |pid: u32, since: u64, event: (&str, &str), kind: &str| vec![
             ("pid", text(pid)), ("backend_start", self.data.time(since, kind)), ("wait_event_type", text(event.0)), ("wait_event", text(event.1)), ("query", text("")), ("backend_type", text(kind)),
         ];

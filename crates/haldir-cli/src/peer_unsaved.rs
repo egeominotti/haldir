@@ -14,6 +14,8 @@ const MAX_UNSAVED: usize = 10_000;
 pub struct AntiEntropyMemory {
     pub(crate) peer_was_down: HashMap<String, bool>,
     pub(crate) last_requeue_ms: u64,
+    pub(crate) boot_requeue_checked: bool,
+    pub(crate) recovery_pending: bool,
     /// Bans in force that could not be saved. The ban table has them, so no later pass takes them
     /// for new ones, and the next restart would lose them.
     unsaved: Vec<(EnforcementCommand, AuditRecord)>,

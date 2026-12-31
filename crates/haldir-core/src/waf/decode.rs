@@ -255,20 +255,10 @@ fn contains_encoded_backslash(raw: &str) -> bool {
     false
 }
 
-/// Whether a segment of the path is `.` or `..` at any level of decoding. Servers decode it one to several
-/// times before they resolve these, or never, so nobody can tell which path the application gets.
-///
-/// Servlet containers drop `;params` from each segment before that: `..;` goes up there and `;x` is an empty
-/// segment, while elsewhere both are plain names.
-pub(super) fn has_dot_segment(raw_path: &str) -> bool {
-    let is_in = |path: &[u8]| {
-        path.split(|&b| b == b'/').any(|segment| {
-            let end = segment.iter().position(|&b| b == b';');
-            let name = segment.get(..end.unwrap_or(segment.len())).unwrap_or(segment);
-            matches!(name, b"." | b"..") || (end.is_some() && name.is_empty())
-        })
-    };
-    if is_in(raw_path.as_bytes()) { return true; }
+pub use super::binary_body::is_binary_mime;
+
+fn any_path_form(raw_path: &str, check: impl Fn(&[u8]) -> bool) -> bool {
+    if check(raw_path.as_bytes()) { return true; }
     if !raw_path.contains('%') { return false; }
     let (mut stack, mut scratch) = ([0u8; STACK_DECODE_BYTES], Vec::new());
     let path = copy_to_buffer(raw_path.as_bytes(), &mut stack, &mut scratch);
@@ -277,24 +267,29 @@ pub(super) fn has_dot_segment(raw_path: &str) -> bool {
         let Some(form) = path.get_mut(..len) else { return false };
         let (next, changed) = decode_pass_in_place(form, false);
         len = next;
-        if path.get(..len).is_some_and(is_in) { return true; }
+        if path.get(..len).is_some_and(&check) { return true; }
         if !changed { return false; }
     }
     false
 }
 
-/// Media types of files, which a backend stores and does not read as text.
-pub fn is_binary_mime(mime: &str) -> bool {
-    let starts_ci = |p: &str| mime.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
-    let is_svg = mime.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"svg"));
-    (starts_ci("image/") && !is_svg)
-        || starts_ci("audio/")
-        || starts_ci("video/")
-        || starts_ci("font/")
-        || mime.eq_ignore_ascii_case("application/octet-stream")
-        // A chunk of a resumable upload (tus).
-        || mime.eq_ignore_ascii_case("application/offset+octet-stream")
-        || mime.eq_ignore_ascii_case("application/pdf")
-        || mime.eq_ignore_ascii_case("application/zip")
-        || mime.eq_ignore_ascii_case("application/gzip")
+/// Whether a segment of the path is `.` or `..` at any level of decoding. Servers decode it one to several
+/// times before they resolve these, or never, so nobody can tell which path the application gets.
+///
+/// Servlet containers drop `;params` from each segment before that: `..;` goes up there and `;x` is an empty
+/// segment, while elsewhere both are plain names.
+pub(super) fn has_dot_segment(raw_path: &str) -> bool {
+    any_path_form(raw_path, |path| {
+        path.split(|&b| b == b'/').any(|segment| {
+            let end = segment.iter().position(|&b| b == b';');
+            let name = segment.get(..end.unwrap_or(segment.len())).unwrap_or(segment);
+            matches!(name, b"." | b"..") || (end.is_some() && name.is_empty())
+        })
+    })
+}
+
+/// Whether the path contains a percent-encoded `/` (`%2f`/`%2F`) across up to `MAX_DECODE_PASSES` passes.
+pub(super) fn has_encoded_slash(raw_path: &str) -> bool {
+    raw_path.contains('%')
+        && any_path_form(raw_path, |path| path.windows(3).any(|w| w.eq_ignore_ascii_case(b"%2f")))
 }

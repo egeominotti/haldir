@@ -270,9 +270,9 @@ fn test_augment_sample_bounds_summary_consistency_and_determinism() {
         ..AugmentConfig::disabled()
     };
     let s_out = augment_sample(&base, &status_cfg, 7);
-    for t in 0..10 {
-        assert_eq!(s_out.events[t][31] as u32 & STATUS_FLAGS_MASK, 0);
-        assert_eq!(s_out.events[t][31] as u32 & FLAG_HAS_QUERY, FLAG_HAS_QUERY);
+    for row in s_out.events.iter().take(10) {
+        assert_eq!(row[31] as u32 & STATUS_FLAGS_MASK, 0);
+        assert_eq!(row[31] as u32 & FLAG_HAS_QUERY, FLAG_HAS_QUERY);
     }
 
     // 4. Proxy header jitter shifts active events[t][17] uniformly within [0, Q8_MAX].
@@ -292,8 +292,8 @@ fn test_augment_sample_bounds_summary_consistency_and_determinism() {
             assert_eq!(h_out.events[t][17], h_out.events[0][17]);
             assert!((0..=Q8_MAX).contains(&h_out.events[t][17]));
         }
-        for t in 10..WINDOW_LEN {
-            assert_eq!(h_out.events[t][17], 0);
+        for row in h_out.events.iter().take(WINDOW_LEN).skip(10) {
+            assert_eq!(row[17], 0);
         }
     }
     assert!(saw_hdr_shift, "expected proxy header jitter to trigger at least once");
@@ -319,8 +319,8 @@ fn test_augment_sample_bounds_summary_consistency_and_determinism() {
         s.summary[1..=5].copy_from_slice(&[mean, std, cv, min_v, max_v]);
     };
     let mut edge_sample = base.clone();
-    for t in 1..10 {
-        edge_sample.events[t][0] = if t < 5 { 0 } else { Q8_MAX };
+    for (t, row) in edge_sample.events.iter_mut().enumerate().take(10).skip(1) {
+        row[0] = if t < 5 { 0 } else { Q8_MAX };
     }
     sync_timing(&mut edge_sample);
     let timing_cfg = AugmentConfig {
@@ -330,9 +330,9 @@ fn test_augment_sample_bounds_summary_consistency_and_determinism() {
     let mut saw_timing_shift = false;
     let mut saw_zero_mean = false;
     let mut zero_sample = base.clone();
-    for t in 0..10 {
-        zero_sample.events[t][0] = 0;
-        zero_sample.events[t][1] = 0;
+    for row in zero_sample.events.iter_mut().take(10) {
+        row[0] = 0;
+        row[1] = 0;
     }
     sync_timing(&mut zero_sample);
     for seed in 0..64u64 {
@@ -395,10 +395,10 @@ fn test_augment_sample_bounds_summary_consistency_and_determinism() {
         ..AugmentConfig::disabled()
     };
     let sc_out = augment_sample(&base, &sc_all, 19);
-    for t in 0..10 {
-        assert_eq!(sc_out.events[t][10], 0);
-        assert_eq!(sc_out.events[t][12], 0);
-        assert_eq!(sc_out.events[t][23], 0);
+    for row in sc_out.events.iter().take(10) {
+        assert_eq!(row[10], 0);
+        assert_eq!(row[12], 0);
+        assert_eq!(row[23], 0);
     }
     let sc_half = AugmentConfig {
         shortcut_dropout: 0.5,

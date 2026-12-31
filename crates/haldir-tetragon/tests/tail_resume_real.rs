@@ -530,3 +530,246 @@ mod unreadable {
         assert_eq!(stats.expect("not an error").events_seen, 0);
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tet2_position_write_uses_0600_unique_tmp_and_rejects_symlink_read() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let host = Host::new();
+    let victim = host.path("victim.txt");
+    std::fs::write(&victim, "untouched").expect("write victim");
+    // Pre-plant a symlink at the old predictable `pos.tmp` path.
+    symlink(&victim, host.path("pos.tmp")).expect("symlink pos.tmp");
+
+    host.write("tetragon.log", &event("a", 5));
+    assert_eq!(host.run("a", false).await, read(&["a"]));
+    assert_eq!(
+        std::fs::read_to_string(&victim).expect("read victim"),
+        "untouched",
+        "Checkpoint::write must not clobber predictable .tmp symlink"
+    );
+    let mode = std::fs::metadata(host.path("pos.position"))
+        .expect("pos meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "position file must be created with mode 0600, got {mode:o}");
+
+    // Position path ending in `.tmp` itself must save cleanly without truncating in place.
+    let dot_tmp = host.path("state.tmp");
+    let (stop, stopped) = watch::channel(false);
+    let sink = Notes::new(|pod: &str| {
+        if pod == "a" {
+            stop.send_replace(true);
+        }
+    });
+    let cfg = TetragonFilterConfig::default();
+    JsonStreamIngestor::tail_file_resuming(host.path("tetragon.log"), Some(dot_tmp.clone()), &cfg, &sink, stopped)
+        .await
+        .expect("reader ok");
+    let tmp_mode = std::fs::metadata(&dot_tmp).expect("dot_tmp meta").permissions().mode() & 0o777;
+    assert_eq!(tmp_mode, 0o600, "`.tmp` position file must be mode 0600");
+    assert!(std::fs::read_to_string(&dot_tmp).expect("read").contains("\"offset\""));
+
+    // Symlink position file must be rejected on read (so recent event is NOT skipped as already read).
+    let sym_pos = host.path("sym.position");
+    symlink(host.path("pos.position"), &sym_pos).expect("symlink position");
+    let (stop2, stopped2) = watch::channel(false);
+    let sink2 = Notes::new(|pod: &str| {
+        if pod == "a" {
+            stop2.send_replace(true);
+        }
+    });
+    let run2 = JsonStreamIngestor::tail_file_resuming(host.path("tetragon.log"), Some(sym_pos), &cfg, &sink2, stopped2);
+    tokio::time::timeout(Duration::from_secs(3), run2)
+        .await
+        .expect("symlink position must be ignored so recent event 'a' is read")
+        .expect("reader ok");
+    assert_eq!(sink2.seen(), ["a"]);
+}
+
+#[tokio::test]
+async fn tet7_caught_up_persists_read_until_ms_before_crash() {
+    let host = Host::new();
+    host.write("tetragon.log", &event("a", 500));
+    assert_eq!(host.run("a", true).await.0, ["a"]);
+
+    let raw = std::fs::read_to_string(host.path("pos.position")).expect("position saved before crash");
+    let json: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+    let saved_ms = json["read_until_ms"].as_u64().expect("read_until_ms");
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as u64;
+    assert!(
+        now_ms.saturating_sub(saved_ms) < 10_000,
+        "read_until_ms on disk must be persisted on catch-up before crash, got saved={saved_ms} vs now={now_ms}"
+    );
+
+    host.rename("tetragon.log.1.gz");
+    host.write("tetragon.log", &(event("before-crash", 200) + &event("after-crash", 0)));
+    assert_eq!(host.run("after-crash", false).await, read(&["after-crash"]));
+}
+
+#[tokio::test]
+async fn tet7_same_offset_rotation_persists_new_tail_hash_before_crash() {
+    let host = Host::new();
+    let line_a = event("a", 10);
+    let line_b = event("b", 10);
+    assert_eq!(line_a.len(), line_b.len(), "test setup requires identical byte offset");
+
+    host.write("tetragon.log", &line_a);
+    let policy = HaldirConfig { shadow_mode: false, ..HaldirConfig::default() };
+    let sink = CorePipelineSink::new(policy, Arc::new(BanTable::new(Vec::new())), host.store.clone());
+    let (_stop, stopped) = watch::channel(false);
+    let (log, position) = (host.path("tetragon.log"), host.path("pos.position"));
+    let reader = tokio::spawn(async move {
+        let cfg = TetragonFilterConfig::default();
+        JsonStreamIngestor::tail_file_resuming(log, Some(position), &cfg, &sink, stopped).await
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.pods().as_slice() != ["a"] {
+        assert!(Instant::now() < deadline, "waiting for 'a': {:?}", host.pods());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Rotate to a brand new file containing a different event with the exact same byte length.
+    host.rename("tetragon.log.1");
+    host.write("tetragon.log", &line_b);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.pods().as_slice() != ["a", "b"] {
+        assert!(Instant::now() < deadline, "waiting for 'b': {:?}", host.pods());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Wait past SAVE_INTERVAL, then crash without graceful shutdown.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    reader.abort();
+
+    host.append(&event("c", 0));
+    assert_eq!(
+        host.run("c", false).await,
+        read(&["c"]),
+        "same-offset rotation must have persisted new tail hash so 'b' is not replayed"
+    );
+}
+
+#[tokio::test]
+async fn tet10_equal_mtime_numeric_rotations_order_oldest_to_newest() {
+    let host = Host::new();
+    let ev_a = event("a", 30);
+    host.write("tetragon.log", &ev_a);
+    assert_eq!(host.run("a", false).await, read(&["a"]));
+
+    // Classic logrotate numeric scheme: .10 (oldest) -> .2 -> .1 (newest), all sharing identical mtime.
+    let same_time = SystemTime::now() - Duration::from_secs(5);
+    for (name, content) in [
+        ("tetragon.log.10", ev_a + &event("b", 25)),
+        ("tetragon.log.2", event("c", 20)),
+        ("tetragon.log.1", event("d", 10)),
+    ] {
+        let p = host.path(name);
+        std::fs::write(&p, content).expect("write rotated");
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .expect("open")
+            .set_modified(same_time)
+            .expect("set_modified");
+    }
+    host.write("tetragon.log", &event("e", 1));
+    assert_eq!(
+        host.run("e", false).await,
+        read(&["b", "c", "d", "e"]),
+        "equal-mtime numeric rotations must sort .10 -> .2 -> .1 (oldest to newest)"
+    );
+}
+
+#[tokio::test]
+async fn first_checkpoint_write_failure_is_throttled_and_retries_once_writable() {
+    let host = Host::new();
+    let line_a = event("a", 5);
+    let line_b = event("b", 4);
+    host.write("tetragon.log", &line_a);
+
+    let pos_dir = host.path("missing-pos-dir");
+    let pos_path = pos_dir.join("pos.position");
+    let (stop, stopped) = watch::channel(false);
+    let sink = Arc::new(Notes::new(|_: &str| {}));
+    let sink_task = Arc::clone(&sink);
+    let log_path = host.path("tetragon.log");
+    let pos_task = pos_path.clone();
+
+    let reader = tokio::spawn(async move {
+        let cfg = TetragonFilterConfig::default();
+        JsonStreamIngestor::tail_file_resuming(log_path, Some(pos_task), &cfg, sink_task.as_ref(), stopped).await
+    });
+
+    // Wait for 'a', then append 'b' and wait for 'b' so the first `Checkpoint::save` has definitely
+    // already executed and failed on the missing parent directory.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sink.seen().as_slice() != ["a"] {
+        assert!(Instant::now() < deadline, "waiting for 'a': {:?}", sink.seen());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let after_a = Instant::now();
+    host.append(&line_b);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sink.seen().as_slice() != ["a", "b"] {
+        assert!(Instant::now() < deadline, "waiting for 'b': {:?}", sink.seen());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Make the position directory writable well before SAVE_INTERVAL (1s) elapses.
+    std::fs::create_dir(&pos_dir).expect("create pos_dir");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        after_a.elapsed() < Duration::from_millis(900),
+        "test timing exceeded SAVE_INTERVAL before throttle assertion: {:?}",
+        after_a.elapsed()
+    );
+    assert!(
+        !pos_path.exists(),
+        "first-write failure must throttle retries to SAVE_INTERVAL (1s) instead of writing on every 50ms tick"
+    );
+
+    // Once SAVE_INTERVAL elapses, the dirty checkpoint must retry automatically without new events or shutdown.
+    let retry_deadline = Instant::now() + Duration::from_secs(3);
+    while !pos_path.exists() {
+        assert!(
+            Instant::now() < retry_deadline,
+            "checkpoint remained stuck dirty and did not retry after SAVE_INTERVAL"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let raw = std::fs::read_to_string(&pos_path).expect("read retried position");
+    let json: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+    assert_eq!(
+        json["offset"].as_u64(),
+        Some((line_a.len() + line_b.len()) as u64),
+        "retried position offset mismatch: {raw}"
+    );
+    assert!(json["read_until_ms"].as_u64().is_some_and(|ms| ms > 0));
+
+    stop.send(true).expect("stop reader");
+    reader.await.expect("join").expect("reader ok");
+
+    host.append(&event("c", 0));
+    // Verify resuming from the retried position file does not replay 'a' or 'b'.
+    let (stop2, stopped2) = watch::channel(false);
+    let sink2 = Notes::new(|pod: &str| {
+        if pod == "c" {
+            stop2.send_replace(true);
+        }
+    });
+    let cfg = TetragonFilterConfig::default();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        JsonStreamIngestor::tail_file_resuming(host.path("tetragon.log"), Some(pos_path), &cfg, &sink2, stopped2),
+    )
+    .await
+    .expect("resume timeout")
+    .expect("resume ok");
+    assert_eq!(sink2.seen(), ["c"]);
+}

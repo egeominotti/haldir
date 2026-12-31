@@ -188,6 +188,9 @@ pub(super) fn apply_to_snapshot(
             }
             let effective_ttl = if *ttl_secs > 0 { *ttl_secs } else { cmd.ttl_secs };
             let expires_at_ms = finite_expiry_ms(cmd.created_at_ms, effective_ttl);
+            if effective_ttl > 0 && now_ms >= expires_at_ms {
+                return false;
+            }
             let rule = RuleEntry {
                 verdict: BanVerdict::Tarpit,
                 expires_at_ms,
@@ -196,7 +199,7 @@ pub(super) fn apply_to_snapshot(
             match actor {
                 ActorKey::Ip(ip) => {
                     let canon = canonical_ip(*ip);
-                    if effective_ttl == 0 || now_ms >= expires_at_ms {
+                    if effective_ttl == 0 {
                         remove_if_not_older(&mut snapshot.ip_rules, &canon, cmd.created_at_ms)
                     } else {
                         // Mid-epoch AI reclassification: TarpitIp overrides an earlier DropIp.
@@ -205,7 +208,7 @@ pub(super) fn apply_to_snapshot(
                 }
                 ActorKey::Session { ip, fingerprint } => {
                     let key = (canonical_ip(*ip), *fingerprint);
-                    if effective_ttl == 0 || now_ms >= expires_at_ms {
+                    if effective_ttl == 0 {
                         remove_if_not_older(&mut snapshot.session_rules, &key, cmd.created_at_ms)
                     } else {
                         upsert_rule(&mut snapshot.session_rules, key, rule, now_ms, max_entries)
@@ -222,7 +225,7 @@ pub(super) fn apply_to_snapshot(
                         namespace: namespace.clone(),
                         pod: pod.clone(),
                     };
-                    if effective_ttl == 0 || now_ms >= expires_at_ms {
+                    if effective_ttl == 0 {
                         remove_if_not_older(&mut snapshot.workload_rules, &key, cmd.created_at_ms)
                     } else {
                         upsert_rule(

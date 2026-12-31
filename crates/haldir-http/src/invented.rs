@@ -41,7 +41,7 @@ const OF_ONE_ANSWER: [HeaderName; 26] = [
 /// its like before `Cache-Control`, and would give the keys of one reader to everybody.
 fn is_order(name: &HeaderName) -> bool {
     let name = name.as_str();
-    ["cache-control", "digest", "surrogate-control", "content-md5", "cache-tag", "cache-tags", "surrogate-key", "x-key", "xkey"].iter().any(|end| name.ends_with(end))
+    ["cache-control", "edge-control", "digest", "surrogate-control", "content-md5", "cache-tag", "cache-tags", "surrogate-key", "x-key", "xkey"].iter().any(|end| name.ends_with(end))
         || ["x-accel-", "x-sendfile", "x-lighttpd-send-file", "x-litespeed-"].iter().any(|start| name.starts_with(start))
 }
 

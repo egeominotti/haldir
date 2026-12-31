@@ -162,8 +162,9 @@ pub fn build_forensic_report_with_extra_audits(
     let is_filtered = cutoff_ms.is_some() || filter_lower.is_some();
     let saved = events::read_matching(store, counts.audit_events, opts.limit, cutoff_ms, is_filtered, matches)?;
     let (mut raw_audits, unreadable_events) = (saved.events, saved.unreadable);
+    let all_uses = crate::planted_keys::merge_uses(saved.uses, crate::planted_keys::uses(extra_audits.iter()));
     raw_audits.extend(extra_audits.into_iter().filter(matches));
-    let passed_keys = events::passed_keys(store, &saved.uses, cutoff_ms, filter_lower.as_deref())?;
+    let passed_keys = events::passed_keys(store, &all_uses, cutoff_ms, filter_lower.as_deref())?;
     let links: Vec<_> = passed_keys.iter().map(|one| (one.taken_by, one.used_by)).collect();
     let coordinated_campaigns = correlate_linked_records(&raw_audits, &links);
     let (mut total_events, mut shadow_events, mut waf_bridge_events, mut exploit_trap_events) = (0, 0, 0, 0);

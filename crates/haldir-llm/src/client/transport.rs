@@ -59,13 +59,7 @@ pub(super) async fn execute_chat_request(
 
     let timeout_ms = u64::try_from(backend.timeout.as_millis()).unwrap_or(u64::MAX);
     let outcome = tokio::time::timeout(backend.timeout, async {
-        let response = req_builder.send().await.map_err(|err| {
-            if err.is_timeout() {
-                CallFailure::Timeout
-            } else {
-                CallFailure::Transport(scrub_api_key(&err.to_string(), backend.api_key.as_deref()))
-            }
-        })?;
+        let response = req_builder.send().await.map_err(|err| map_reqwest_err(err, backend.api_key.as_deref()))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -222,11 +216,7 @@ async fn read_bounded_body(
     }
 
     let mut buf = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|err| CallFailure::Transport(scrub_api_key(&err.to_string(), api_key)))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|err| map_reqwest_err(err, api_key))? {
         let next_len = buf.len().saturating_add(chunk.len());
         if next_len > max_bytes {
             return Err(CallFailure::TooLarge {
@@ -237,6 +227,11 @@ async fn read_bounded_body(
         buf.extend_from_slice(&chunk);
     }
     Ok(buf)
+}
+
+fn map_reqwest_err(err: reqwest::Error, api_key: Option<&str>) -> CallFailure {
+    if err.is_timeout() { CallFailure::Timeout }
+    else { CallFailure::Transport(scrub_api_key(&err.to_string(), api_key)) }
 }
 
 async fn read_error_preview(mut response: reqwest::Response, api_key: Option<&str>) -> String {
@@ -296,3 +291,7 @@ fn redact_and_truncate_preview(raw: &[u8], api_key: Option<&str>, truncated: boo
         .take(ERROR_PREVIEW_CHARS)
         .collect()
 }
+
+#[cfg(test)]
+#[path = "transport_tests.rs"]
+mod tests;

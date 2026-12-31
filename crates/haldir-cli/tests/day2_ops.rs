@@ -17,7 +17,7 @@ use haldir_core::{
     derive_stealth_bait_prefix, format_stealth_bait_path, format_stealth_html_comment,
     format_stealth_link_header, normalize_path, stealth_anchor_label,
 };
-use haldir_enforce::{HEADER_SIGNATURE_256, verify_hmac_sha256_header};
+use haldir_enforce::{HEADER_SIGNATURE_256, HEADER_TIMESTAMP, compute_v2_hmac_header};
 use haldir_storage::SqliteStore;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -449,11 +449,20 @@ async fn test_bans_list_unban_dead_letters_and_live_admin_http() {
             post(move |headers: HeaderMap, body: Bytes| {
                 let unbanned = Arc::clone(&unbanned_srv);
                 async move {
+                    let ts = headers
+                        .get(HEADER_TIMESTAMP)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok());
                     let sig = headers
                         .get(HEADER_SIGNATURE_256)
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("");
-                    if !verify_hmac_sha256_header(secret, &body, sig) {
+                    let valid = match ts {
+                        Some(ts) => compute_v2_hmac_header(secret, ts, "POST", "/_haldir/admin/unban", &body)
+                            .is_ok_and(|expected| sig == expected),
+                        None => false,
+                    };
+                    if !valid {
                         return (StatusCode::UNAUTHORIZED, "bad signature").into_response();
                     }
                     let req: Value = serde_json::from_slice(&body).expect("unban body");

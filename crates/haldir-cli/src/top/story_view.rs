@@ -83,8 +83,11 @@ fn title(
         Subject::Network(net) => since(&Banned::Network(*net)),
         Subject::Other(_) => None,
     };
+    let allowlisted = state.is_subject_allowlisted(subject);
     let (own, network) = match subject {
-        Subject::Attacker(who @ Who::Address(ip), _) => (index.own(who, now), index.around(*ip, now)),
+        Subject::Attacker(who @ Who::Address(ip), _) => {
+            (index.own(who, now), (!allowlisted).then(|| index.around(*ip, now)).flatten())
+        }
         Subject::Attacker(who, _) => (index.own(who, now), None),
         Subject::Network(net) => (index.network(*net, now), None),
         Subject::Other(_) => {

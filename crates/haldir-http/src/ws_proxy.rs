@@ -3,24 +3,29 @@ use std::fmt::Display;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Body;
+use axum::body::{Body, HttpBody as _};
 use axum::http::header::{CONNECTION, HOST, SET_COOKIE, UPGRADE};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Version};
 use axum::response::Response;
 use haldir_core::ActorKey;
 use haldir_enforce::{BanTable, BanVerdict};
 use hyper::client::conn::http1 as client_http1;
 use hyper_util::rt::TokioIo;
+use tokio::sync::watch;
 use tracing::{debug, warn};
 
 use crate::context::extract_all_credential_hashes;
 use crate::decisions::permit_for;
 use crate::discovery_bait::finalize_inline_response;
+use crate::effort::{in_turn, who_pays};
+use crate::http_conn::OpenRequest;
+use crate::http_guards::{
+    bad_request_close_response, refuse, sanitize_bodyless_content_length, strip_hop_by_hop_headers,
+    validate_upstream_base_path,
+};
 use crate::invented::OfTheApp;
 use crate::page_bait::may_want_page;
 use crate::persist::now_unix_ms;
-use crate::effort::{in_turn, who_pays};
-use crate::http_guards::{refuse, strip_hop_by_hop_headers, validate_upstream_base_path};
 use crate::proxy_headers::{ReceivedOverTls, VisitedSite, prepare_upstream_headers, visited_host};
 use crate::state::{HttpState, RequestContext};
 use crate::upstream::Upstream;
@@ -38,8 +43,8 @@ const SEC_WS_EXTENSIONS: HeaderName = HeaderName::from_static("sec-websocket-ext
 const SEC_WS_ACCEPT: HeaderName = HeaderName::from_static("sec-websocket-accept");
 
 /// Returns `true` when `req` is a valid RFC 6455 HTTP/1.1 WebSocket upgrade request.
-pub(crate) fn is_websocket_upgrade(method: &Method, headers: &HeaderMap) -> bool {
-    if *method != Method::GET {
+pub(crate) fn is_websocket_upgrade(version: Version, method: &Method, headers: &HeaderMap) -> bool {
+    if version != Version::HTTP_11 || *method != Method::GET {
         return false;
     }
     let has_ws_upgrade = headers
@@ -69,6 +74,14 @@ pub(crate) async fn handle_websocket_upgrade(
     let Some(base) = state.upstream_url.as_deref() else {
         return refuse(StatusCode::BAD_GATEWAY, "upstream_url not configured");
     };
+    let empty = req.body().is_end_stream();
+    let mut out_headers = req.headers().clone();
+    if let Err(resp) = sanitize_bodyless_content_length(&Method::GET, empty, &mut out_headers) {
+        return resp;
+    }
+    if !empty {
+        return bad_request_close_response("body not allowed on bodyless request");
+    }
 
     let path_and_query = req.uri().path_and_query().map_or("/", |pq| pq.as_str()).to_owned();
     let raw_path = req.uri().path().to_owned();
@@ -91,7 +104,6 @@ pub(crate) async fn handle_websocket_upgrade(
         None => url.path().to_owned(),
     };
 
-    let mut out_headers = req.headers().clone();
     let ws_key = out_headers.get(&SEC_WS_KEY).cloned();
     let ws_ver = out_headers.get(&SEC_WS_VERSION).cloned();
     let ws_proto = out_headers.get(&SEC_WS_PROTOCOL).cloned();
@@ -149,7 +161,7 @@ pub(crate) async fn handle_websocket_upgrade(
     if up_resp.status() != StatusCode::SWITCHING_PROTOCOLS {
         // An ordinary answer, so it is judged and finished like the one to any other GET.
         let reader = crate::story::Reader::of(state, ctx, req.uri(), req.headers());
-        let sink_headers = crate::tarpit_sink::capture_inbound_sink_headers(state, ctx, req.headers());
+        let sink_headers = crate::tarpit_sink::capture_inbound_sink_headers(state, ctx, req.uri(), req.headers());
         let mut headers = std::mem::take(up_resp.headers_mut());
         strip_hop_by_hop_headers(&mut headers);
         let upstream = reqwest::Response::from(up_resp.map(reqwest::Body::wrap));
@@ -179,6 +191,7 @@ pub(crate) async fn handle_websocket_upgrade(
 
     permit.place().answer_begins(true);
     permit.stays_open();
+    let shutdown_rx = permit.open.as_ref().map(OpenRequest::shutdown_rx);
     let banned = until_banned(Arc::clone(&state.ban_table), ctx.actor_key.clone(), extract_all_credential_hashes(req.headers()));
     tokio::spawn(in_turn(who_pays(), async move {
         let tunnel = tokio::time::timeout(WS_MAX_SESSION_DURATION, async move {
@@ -195,10 +208,21 @@ pub(crate) async fn handle_websocket_upgrade(
                 debug!(error = %err, "websocket tunnel closed");
             }
         });
-        tokio::select! { _ = permit.unless_reclaimed(tunnel) => {} () = banned => debug!("websocket tunnel of a banned client ended") }
+        tokio::select! {
+            _ = permit.unless_reclaimed(tunnel) => {}
+            () = banned => debug!("websocket tunnel of a banned client ended"),
+            () = wait_shutdown(shutdown_rx) => debug!("websocket tunnel closed on shutdown"),
+        }
     }));
 
     client_resp
+}
+
+async fn wait_shutdown(shutdown_rx: Option<watch::Receiver<bool>>) {
+    match shutdown_rx {
+        Some(mut rx) => { let _ = rx.wait_for(|stop| *stop).await; }
+        None => std::future::pending().await,
+    }
 }
 
 /// Completes soon after the client was banned. Nobody else asks that again while its tunnel is open.

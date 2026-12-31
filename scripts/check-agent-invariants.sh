@@ -106,10 +106,13 @@ lint_missing=""
 if ! grep -qE '^[[:space:]]*unsafe_code[[:space:]]*=[[:space:]]*"forbid"[[:space:]]*$' Cargo.toml; then
     lint_missing+="  Cargo.toml: missing unsafe_code = \"forbid\""$'\n'
 fi
-LINT_TARGETS=("crates/haldir-cli/src/main.rs")
-while IFS= read -r lib_rs; do
-    LINT_TARGETS+=("${lib_rs}")
-done < <(find crates -maxdepth 3 -path '*/src/lib.rs' -type f | sort)
+LINT_TARGETS=()
+while IFS= read -r entry_rs; do
+    LINT_TARGETS+=("${entry_rs}")
+done < <(find crates -maxdepth 3 \( -path '*/src/lib.rs' -o -path '*/src/main.rs' \) ! -path 'crates/haldir-ebpf/*' -type f | sort)
+if (( ${#LINT_TARGETS[@]} == 0 )); then
+    lint_missing+="  no userspace crate entrypoints discovered under crates/"$'\n'
+fi
 for target in "${LINT_TARGETS[@]}"; do
     if ! grep -qF 'deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)' "${target}"; then
         lint_missing+="  ${target}: missing deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)"$'\n'

@@ -34,6 +34,8 @@ pub enum TrainError {
     NotRegularFile(PathBuf),
     #[error("world-writable file rejected: {}", .0.display())]
     WorldWritable(PathBuf),
+    #[error("file changed during read: {}", .0.display())]
+    FileChangedDuringRead(PathBuf),
     #[error("model exceeds maximum size")]
     ModelTooLarge,
     #[error("invalid .hmdl format: {0:?}")]

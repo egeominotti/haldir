@@ -15,22 +15,24 @@ use super::timefmt::format_minute;
 
 pub(crate) fn render_bans(frame: &mut Frame<'_>, area: Rect, state: &mut TuiState) {
     let width = usize::from(area.width);
-    let (total, shown) = (state.bans.len(), state.shown_bans().len());
-    let count = if shown < total { format!("{shown} of {total}") } else { total.to_string() };
-    let let_in = state.bans.iter().filter(|ban| ban.allowlisted).count();
+    let now = state.clock_ms();
+    let active_total = state.bans.iter().filter(|ban| !Hold::of(ban).is_over(now)).count();
+    let shown = state.shown_bans().len();
+    let count = if shown < active_total { format!("{shown} of {active_total}") } else { active_total.to_string() };
+    let let_in = state.bans.iter().filter(|ban| !Hold::of(ban).is_over(now) && ban.allowlisted).count();
     let right = if let_in > 0 {
         format!("{count} bans, {let_in} overruled by your allowlist ")
     } else if state.bans_live && state.online {
         format!("{count} in force ")
     } else if state.bans_live {
-        format!("{count}, as of {} UTC ", format_minute(state.last_answer_ms.unwrap_or(0), state.clock_ms()))
+        format!("{count}, as of {} UTC ", format_minute(state.last_answer_ms.unwrap_or(0), now))
     } else {
         format!("{count} saved ")
     };
     render_title(frame, area, state, "ALL BANS", &right);
     let list = Rect { y: area.y + 1, height: area.height.saturating_sub(1), ..area };
     if shown == 0 {
-        let text = match (total, state.bans_live, &state.bans_note) {
+        let text = match (active_total, state.bans_live, &state.bans_note) {
             (1.., _, _) => "Nothing matches the search. Esc shows all bans again.",
             (0, true, _) => "Nobody is banned.",
             (0, false, None) => "Reading the bans...",
@@ -43,7 +45,6 @@ pub(crate) fn render_bans(frame: &mut Frame<'_>, area: Rect, state: &mut TuiStat
     let range = cursor.window(shown, usize::from(list.height));
     state.bans_cursor = cursor;
 
-    let now = state.clock_ms();
     let mut rows: Vec<[String; 4]> = state
         .shown_bans()
         .get(range.clone())

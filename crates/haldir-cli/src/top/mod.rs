@@ -39,6 +39,7 @@ mod unban;
 pub mod visits;
 pub mod window;
 pub mod wording;
+mod wording_kernel;
 
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
@@ -174,10 +175,11 @@ async fn run_plain(
         }
         notes.extend(error_note);
         let events = store_snap.as_ref().map(|s| s.recent_events.clone()).unwrap_or_default();
+        let mode_label = reconcile_mode_label(&cfg.mode_label, online, metrics.shadow_mode);
         let state = DashboardState {
             title: "HALDIR TOP :: LIVE PERIMETER TELEMETRY".to_owned(),
             online,
-            mode_label: cfg.mode_label.clone(),
+            mode_label,
             source_label: cfg.metrics_url.clone(),
             error_note: (!notes.is_empty()).then(|| notes.join("\n")),
             metrics,
@@ -207,6 +209,21 @@ async fn run_plain(
         // Scripts and health checks look at the exit code, not at the frame.
         Some(reason) if once => Err(CliError::DaemonOffline { url: cfg.metrics_url.clone(), reason }),
         _ => Ok(()),
+    }
+}
+
+fn reconcile_mode_label(config_mode_label: &str, online: bool, live_shadow: Option<bool>) -> String {
+    if !online {
+        return config_mode_label.to_owned();
+    }
+    let Some(shadow) = live_shadow else {
+        return config_mode_label.to_owned();
+    };
+    let base = config_mode_label.strip_suffix(discovery::SHADOW_LABEL).unwrap_or(config_mode_label);
+    if shadow {
+        format!("{base}{}", discovery::SHADOW_LABEL)
+    } else {
+        base.to_owned()
     }
 }
 

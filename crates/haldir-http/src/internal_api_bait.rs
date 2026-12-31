@@ -52,11 +52,26 @@ pub fn is_wp_users_enum_request(
     if has_value(AUTHORIZATION) || has_value(X_WP_NONCE) || headers.get_all(COOKIE).iter().any(is_wp_login) {
         return false;
     }
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.eq_ignore_ascii_case(WP_REST_USERS_PATH) {
+    let route_path = strip_index_php_prefix(path);
+    if route_path
+        .get(..WP_REST_USERS_PATH.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(WP_REST_USERS_PATH))
+        && matches!(route_path.as_bytes().get(WP_REST_USERS_PATH.len()), None | Some(b'/'))
+    {
         return true;
     }
     query.is_some_and(|q| q.split('&').any(is_wp_users_rest_route))
+}
+
+fn strip_index_php_prefix(path: &str) -> &str {
+    const PREFIX: &str = "/index.php";
+    if path.get(..PREFIX.len()).is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
+        && matches!(path.as_bytes().get(PREFIX.len()), Some(b'/'))
+    {
+        path.get(PREFIX.len()..).unwrap_or(path)
+    } else {
+        path
+    }
 }
 
 /// Whether one of the cookies is the one that WordPress sets for whoever is logged in.
@@ -67,10 +82,12 @@ fn is_wp_login(cookies: &HeaderValue) -> bool {
 
 /// Normalising the whole `name=value` pair decodes both and adds the leading slash.
 fn is_wp_users_rest_route(pair: &str) -> bool {
-    const ROUTE: &str = "/rest_route=/wp/v2/users";
+    const ROUTES: [&str; 2] = ["/rest_route=/wp/v2/users", "/rest_route=wp/v2/users"];
     normalize_path_cow(pair).is_ok_and(|p| {
-        p.get(..ROUTE.len()).is_some_and(|head| head.eq_ignore_ascii_case(ROUTE))
-            && matches!(p.as_bytes().get(ROUTE.len()), None | Some(b'/'))
+        ROUTES.iter().any(|route| {
+            p.get(..route.len()).is_some_and(|head| head.eq_ignore_ascii_case(route))
+                && matches!(p.as_bytes().get(route.len()), None | Some(b'/'))
+        })
     })
 }
 

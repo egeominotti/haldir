@@ -8,7 +8,24 @@ use crate::update_cmd::LibcArg;
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(20);
-const MAX_DOWNLOAD_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_DOWNLOAD_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_SUMS_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn check_default_release_platform(
+    os: &str,
+    base_url: &str,
+    default_base: &str,
+) -> Result<(), CliError> {
+    if os == "macos" && base_url.eq_ignore_ascii_case(default_base) {
+        return Err(CliError::Config(
+            "prebuilt Haldir GitHub Releases target Linux only (no macOS binary is published); \
+             build from source via `cargo install` or `scripts/install.sh --from-source`, \
+             or pass `--offline-dir` / `--base-url` for a custom release mirror"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
 
 pub(crate) fn validate_base_url(raw: &str) -> Result<(String, bool), CliError> {
     let trimmed = raw.trim().trim_end_matches('/');
@@ -161,8 +178,12 @@ pub(crate) async fn resolve_release_tag(
     })
 }
 
-pub(crate) async fn fetch_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, CliError> {
-    let resp = client
+pub(crate) async fn fetch_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CliError> {
+    let mut resp = client
         .get(url)
         .send()
         .await
@@ -174,20 +195,28 @@ pub(crate) async fn fetch_bytes(client: &reqwest::Client, url: &str) -> Result<V
         )));
     }
     if let Some(len) = resp.content_length()
-        && len > MAX_DOWNLOAD_BYTES as u64
+        && len > max_bytes as u64
     {
         return Err(CliError::Config(format!(
-            "release asset `{url}` exceeds {MAX_DOWNLOAD_BYTES} byte safety cap"
+            "release asset `{url}` exceeds {max_bytes} byte safety cap"
         )));
     }
-    let bytes = resp
-        .bytes()
+    let init_cap = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes).min(1024 * 1024));
+    let mut bytes = Vec::with_capacity(init_cap);
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|err| CliError::Config(format!("failed reading response from `{url}`: {err}")))?;
-    if bytes.len() > MAX_DOWNLOAD_BYTES {
-        return Err(CliError::Config(format!(
-            "release asset `{url}` exceeds {MAX_DOWNLOAD_BYTES} byte safety cap"
-        )));
+        .map_err(|err| CliError::Config(format!("failed reading response from `{url}`: {err}")))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(CliError::Config(format!(
+                "release asset `{url}` exceeds {max_bytes} byte safety cap"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }

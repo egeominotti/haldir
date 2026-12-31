@@ -11,7 +11,7 @@ pub fn verify_passive_sanitizer_blocks_active_offense() {
 }
 
 #[kani::proof]
-#[kani::unwind(16)]
+#[kani::unwind(20)]
 pub fn verify_passive_sanitizer_escape_normalization() {
     assert_eq!(escape::normalize_escapes("a\\/b").as_deref(), Some("a/b"));
     assert_eq!(escape::normalize_escapes("ok"), None);

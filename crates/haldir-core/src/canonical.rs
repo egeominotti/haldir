@@ -60,10 +60,7 @@ impl TryFrom<String> for CanonicalPath {
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
         if value.len() > MAX_PATH_BYTES {
-            return Err(CanonicalError::TooLong {
-                len: value.len(),
-                max: MAX_PATH_BYTES,
-            });
+            return Err(CanonicalError::TooLong { len: value.len(), max: MAX_PATH_BYTES });
         }
         if value.as_bytes().contains(&0) {
             return Err(CanonicalError::NullByte);
@@ -98,10 +95,9 @@ fn percent_decode_into(input: &[u8], out: &mut [u8]) -> Result<(usize, bool), Ca
             return Err(CanonicalError::NullByte);
         }
         let decoded = if byte == b'%' {
-            let Some(&hi_byte) = input.get(idx.saturating_add(1)) else {
-                return Err(CanonicalError::InvalidPercentEncoding);
-            };
-            let Some(&lo_byte) = input.get(idx.saturating_add(2)) else {
+            let (Some(&hi_byte), Some(&lo_byte)) =
+                (input.get(idx.saturating_add(1)), input.get(idx.saturating_add(2)))
+            else {
                 return Err(CanonicalError::InvalidPercentEncoding);
             };
             let (Some(hi), Some(lo)) = (hex_val(hi_byte), hex_val(lo_byte)) else {
@@ -166,61 +162,71 @@ fn is_already_canonical_bytes(bytes: &[u8]) -> bool {
     }
 
     let seg_len = bytes.len() - seg_start;
-    if (seg_len == 1 && bytes.get(seg_start) == Some(&b'.'))
+    !((seg_len == 1 && bytes.get(seg_start) == Some(&b'.'))
         || (seg_len == 2
             && bytes.get(seg_start) == Some(&b'.')
-            && bytes.get(seg_start + 1) == Some(&b'.'))
-    {
-        return false;
-    }
-    true
+            && bytes.get(seg_start + 1) == Some(&b'.')))
 }
 
 fn is_already_canonical(raw: &str) -> bool {
     is_already_canonical_bytes(raw.as_bytes())
 }
 
-fn encoded_zero_len(bytes: &[u8], pos: usize, allow_pct30: bool) -> Option<usize> {
-    if bytes.get(pos) == Some(&b'0') {
-        Some(1)
-    } else if allow_pct30 && bytes.get(pos..pos.saturating_add(3)) == Some(b"%30") {
-        Some(3)
-    } else {
-        None
+fn decode_null_window_pass(src: &[u8], dst: &mut [u8], max_out: usize) -> Option<usize> {
+    let limit = max_out.min(dst.len());
+    let (mut idx, mut out) = (0usize, 0usize);
+    while out < limit {
+        let Some(&byte) = src.get(idx) else { break };
+        if byte == 0 { return None; }
+        let decoded = if byte == b'%' {
+            let (Some(&h), Some(&l)) = (src.get(idx.saturating_add(1)), src.get(idx.saturating_add(2))) else { break };
+            let (Some(hi), Some(lo)) = (hex_val(h), hex_val(l)) else { break };
+            let val = (hi << 4) | lo;
+            if val == 0 { return None; }
+            idx = idx.saturating_add(3);
+            val
+        } else {
+            idx = idx.saturating_add(1);
+            byte
+        };
+        if let Some(slot) = dst.get_mut(out) { *slot = decoded; }
+        out = out.saturating_add(1);
+        if out == 3 && dst.get(..3) != Some(b"%25") {
+            return (dst.get(..3) != Some(b"%00")).then_some(out);
+        }
     }
+    Some(out)
 }
 
-fn has_encoded_zero_pair(bytes: &[u8], pos: usize, allow_pct30: bool) -> bool {
-    let Some(step1) = encoded_zero_len(bytes, pos, allow_pct30) else {
-        return false;
-    };
-    encoded_zero_len(bytes, pos.saturating_add(step1), allow_pct30).is_some()
+fn encoded_null_at_pct25(tail: &[u8]) -> bool {
+    const PASS_CAPS: [usize; MAX_DECODE_PASSES - 1] = [81, 27, 9, 3];
+    let (mut buf_a, mut buf_b) = ([0u8; 81], [0u8; 81]);
+    let mut cur_len = 0usize;
+    for (pass, &cap) in PASS_CAPS.iter().enumerate() {
+        let (src, dst): (&[u8], &mut [u8]) = match pass {
+            0 => (tail, &mut buf_a),
+            p if p % 2 == 1 => (buf_a.get(..cur_len).unwrap_or(&[]), &mut buf_b),
+            _ => (buf_b.get(..cur_len).unwrap_or(&[]), &mut buf_a),
+        };
+        let Some(len) = decode_null_window_pass(src, dst, cap) else { return true };
+        if len < 3 || dst.get(..3) != Some(b"%25") { return false; }
+        cur_len = len;
+    }
+    false
 }
 
 /// Linearly scans `raw` for a literal NUL byte or percent-encoded NUL up to
-/// [`MAX_DECODE_PASSES`] encoding layers (`%00`, `%2500`, `%252500`, `%25252500`,
-/// `%2525252500`, and `%25` + `%30`/`0` variants) without heap allocation.
+/// [`MAX_DECODE_PASSES`] encoding layers without heap allocation.
 pub fn contains_encoded_or_raw_null(raw: &str) -> bool {
     let bytes = raw.as_bytes();
-    let mut idx = 0usize;
-    while let Some(&b) = bytes.get(idx) {
-        if b == 0 {
-            return true;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == 0 { return true; }
+        if b != b'%' { continue; }
+        match bytes.get(idx.saturating_add(1)..idx.saturating_add(3)) {
+            Some(b"00") => return true,
+            Some(b"25") if encoded_null_at_pct25(bytes.get(idx..).unwrap_or(&[])) => return true,
+            _ => {}
         }
-        if b == b'%' {
-            let mut cur = idx.saturating_add(1);
-            let mut layers = 0usize;
-            while layers.saturating_add(1) < MAX_DECODE_PASSES
-                && bytes.get(cur..cur.saturating_add(2)) == Some(b"25")
-            {
-                cur = cur.saturating_add(2);
-                layers = layers.saturating_add(1);
-            }
-            if has_encoded_zero_pair(bytes, cur, layers > 0) {
-                return true;
-            }
-        }
-        idx = idx.saturating_add(1);
     }
     false
 }
@@ -244,23 +250,16 @@ pub fn normalize_path_cow(raw: &str) -> Result<Cow<'_, str>, CanonicalError> {
             return Ok(Cow::Borrowed(trimmed));
         }
     }
-    if contains_encoded_or_raw_null(raw) {
-        return Err(CanonicalError::NullByte);
-    }
+    if contains_encoded_or_raw_null(raw) { return Err(CanonicalError::NullByte); }
     if raw.len() > MAX_PATH_BYTES {
-        return Err(CanonicalError::TooLong {
-            len: raw.len(),
-            max: MAX_PATH_BYTES,
-        });
+        return Err(CanonicalError::TooLong { len: raw.len(), max: MAX_PATH_BYTES });
     }
 
     let decoded_cow = if raw.as_bytes().contains(&b'%') {
         let mut current = raw.to_owned();
         for _ in 0..MAX_DECODE_PASSES {
             let (decoded, changed) = percent_decode_once(current.as_bytes())?;
-            if !changed {
-                break;
-            }
+            if !changed { break; }
             current = String::from_utf8(decoded).map_err(|_| CanonicalError::InvalidUtf8)?;
         }
         Cow::Owned(current)
@@ -272,16 +271,12 @@ pub fn normalize_path_cow(raw: &str) -> Result<Cow<'_, str>, CanonicalError> {
     for seg in decoded_cow.split('/') {
         match seg {
             "" | "." => continue,
-            ".." => {
-                let _ = segments.pop();
-            }
+            ".." => { let _ = segments.pop(); }
             other => segments.push(other),
         }
     }
 
-    if segments.is_empty() {
-        return Ok(Cow::Borrowed("/"));
-    }
+    if segments.is_empty() { return Ok(Cow::Borrowed("/")); }
 
     let mut normalized = String::with_capacity(decoded_cow.len().saturating_add(1));
     for seg in segments {

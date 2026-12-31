@@ -30,10 +30,14 @@ fn written(digits: i128, behind: u32) -> String {
 /// Digits stay exact, and the answer has as many behind the point as the more exact of both.
 fn decimals(sign: &str, a: &str, b: &str) -> Result<(i128, u32), Fault> {
     let ((x, before), (y, after)) = (decimal(a)?, decimal(b)?);
-    if sign == "*" { return Ok((x * y, before + after)); }
+    if sign == "*" {
+        return Ok((x.checked_mul(y).ok_or(Fault::TooHard)?, before.checked_add(after).ok_or(Fault::TooHard)?));
+    }
     let behind = before.max(after);
-    let (x, y) = (x * 10i128.pow(behind - before), y * 10i128.pow(behind - after));
-    Ok((match sign { "+" => x + y, "-" => x - y, _ => x.checked_rem(y).ok_or(Fault::TooHard)? }, behind))
+    let x = 10i128.checked_pow(behind - before).and_then(|scale| x.checked_mul(scale)).ok_or(Fault::TooHard)?;
+    let y = 10i128.checked_pow(behind - after).and_then(|scale| y.checked_mul(scale)).ok_or(Fault::TooHard)?;
+    let result = match sign { "+" => x.checked_add(y), "-" => x.checked_sub(y), _ => x.checked_rem(y) }.ok_or(Fault::TooHard)?;
+    Ok((result, behind))
 }
 
 fn in_maria(sign: &str, a: &Value, b: &Value) -> Result<Value, Fault> {
@@ -59,12 +63,19 @@ fn in_maria(sign: &str, a: &Value, b: &Value) -> Result<Value, Fault> {
     let ((over, before), (under, after)) = (decimal(x)?, decimal(y)?);
     if under == 0 { return Ok(Value::null(kind)); }
     if sign == "%" { return decimals(sign, x, y).map(|(digits, behind)| Value::new(written(digits, behind), kind)); }
-    if sign == "DIV" { return Ok(Value::new(over * 10i128.pow(after) / (under * 10i128.pow(before)), kind)); }
+    if sign == "DIV" {
+        let left = 10i128.checked_pow(after).and_then(|scale| over.checked_mul(scale)).ok_or(Fault::TooHard)?;
+        let right = 10i128.checked_pow(before).and_then(|scale| under.checked_mul(scale)).ok_or(Fault::TooHard)?;
+        return Ok(Value::new(left.checked_div(right).ok_or(Fault::TooHard)?, kind));
+    }
     // Four digits more than the first number has, rounded.
-    let over = over * 10i128.pow(after + 4);
-    let half = under.abs() / 2 * over.signum();
-    let rounded = (over + half) / under.abs() * under.signum();
-    Ok(Value::new(written(rounded, before + 4), kind))
+    let scale = after.checked_add(4).and_then(|exp| 10i128.checked_pow(exp)).ok_or(Fault::TooHard)?;
+    let over = over.checked_mul(scale).ok_or(Fault::TooHard)?;
+    let abs_under = under.checked_abs().ok_or(Fault::TooHard)?;
+    let half = (abs_under / 2).checked_mul(over.signum()).ok_or(Fault::TooHard)?;
+    let rounded = (over.checked_add(half).ok_or(Fault::TooHard)? / abs_under).checked_mul(under.signum()).ok_or(Fault::TooHard)?;
+    let behind = before.checked_add(4).ok_or(Fault::TooHard)?;
+    Ok(Value::new(written(rounded, behind), kind))
 }
 
 fn in_postgres(sign: &str, a: &Value, b: &Value) -> Result<Value, Fault> {
@@ -166,5 +177,12 @@ mod tests {
                 assert_eq!(found, *answer, "{question}, maria {in_maria}");
             }
         }
+    }
+
+    #[test]
+    fn maria_decimal_division_overflow_returns_too_hard() {
+        let a = Value::new("999999999999999999", Kind::Long);
+        let b = Value::new("0.00000000000000001", Kind::Money);
+        assert_eq!(computed("/", &a, &b, true), Err(Fault::TooHard));
     }
 }

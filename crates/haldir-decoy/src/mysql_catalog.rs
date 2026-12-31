@@ -102,7 +102,7 @@ impl Maria<'_> {
         let company = self.data.company;
         let collation = "utf8mb4_general_ci";
         let old = if is_10_5(company) { "utf8" } else { "utf8mb3" };
-        let built = self.data.now - self.data.now % 86_400 - 86_400 * company.number("maria built", 40, 300) + company.number("maria hour", 20_000, 80_000);
+        let built = self.data.now.saturating_sub(self.data.now % 86_400).saturating_sub(86_400 * company.number("maria built", 40, 300)) + company.number("maria hour", 20_000, 80_000);
         let time = |table: &str| text(Moment::at(built + company.number(table, 0, 90)).sql());
         match name {
             "SCHEMATA" => self.databases().into_iter().map(|name| {

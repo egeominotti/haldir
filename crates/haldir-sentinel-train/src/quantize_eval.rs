@@ -145,9 +145,9 @@ pub fn infer_quantized(model: &QuantizedModel, sample: &DatasetSample) -> Quanti
     let mut ev_f32 = [0.0_f32; EVENT_FEATURES];
     let mut ae_target = [0.0_f32; AE_TARGET_DIM];
 
-    for t in 0..active {
+    for (t, ev) in sample.events.iter().enumerate().take(active) {
         for j in 0..EVENT_FEATURES {
-            let v = f32::from(sample.events[t][j]) * Q8_INV_SCALE;
+            let v = f32::from(ev[j]) * Q8_INV_SCALE;
             ev_f32[j] = v;
             ae_target[j] += v;
         }

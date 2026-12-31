@@ -15,15 +15,27 @@ pub(crate) fn add_trap_rules(site: &str, trap: &str) -> String {
     let mut names: Option<bool> = None;
     let mut for_everyone = false;
     for line in site.split_inclusive('\n') {
-        match field(line) {
-            Some((name, value)) if name.eq_ignore_ascii_case("user-agent") => names = Some(names == Some(true) || value == "*"),
-            Some((name, _)) if name.eq_ignore_ascii_case("allow") || name.eq_ignore_ascii_case("disallow") => {
-                if let Some(all) = names.take() {
-                    out.push_str(if all { &everyone } else { &named });
-                    for_everyone |= all;
-                }
+        if line.trim_start_matches('\u{feff}').trim().is_empty() {
+            if let Some(all) = names.take() {
+                out.push_str(if all { &everyone } else { &named });
+                for_everyone |= all;
             }
-            _ => {}
+        } else {
+            match field(line) {
+                Some((name, value)) if name.eq_ignore_ascii_case("user-agent") => {
+                    names = Some(names == Some(true) || value == "*");
+                }
+                Some((name, _))
+                    if name.eq_ignore_ascii_case("allow")
+                        || name.eq_ignore_ascii_case("disallow") =>
+                {
+                    if let Some(all) = names.take() {
+                        out.push_str(if all { &everyone } else { &named });
+                        for_everyone |= all;
+                    }
+                }
+                _ => {}
+            }
         }
         out.push_str(line);
     }

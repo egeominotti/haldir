@@ -23,7 +23,8 @@ pub(crate) fn respond(state: &DecoyState, keys: &ReaderKeys, read: &Read, now: u
     let (protocol, reply, detail, is_head, keep_alive) = match read {
         Read::Request(request) => {
             let (reply, detail) = reply_to(&cluster, request);
-            (request.protocol.as_str(), reply, detail, request.method == "HEAD", request.keep_alive)
+            let protocol = if request.protocol == "HTTP/1.0" { "HTTP/1.0" } else { "HTTP/1.1" };
+            (protocol, reply, detail, request.method == "HEAD", request.keep_alive)
         }
         Read::TooLong(request) => (if request.is_line { "HTTP/1.0" } else { "HTTP/1.1" }, Answer::too_long(&cluster, request.is_line), "too_long".to_owned(), false, false),
         Read::Garbage | Read::Tls | Read::End => ("HTTP/1.0", Answer::illegal("text is empty (possibly HTTP/0.9)"), "not_http".to_owned(), false, false),
@@ -87,6 +88,7 @@ fn reply_to(cluster: &Cluster<'_>, request: &Request) -> (Answer, String) {
 }
 
 fn write_answer(protocol: &str, reply: &Answer, version: &Version, is_head: bool) -> String {
+    let protocol = if protocol == "HTTP/1.0" { "HTTP/1.0" } else { "HTTP/1.1" };
     let mut head = format!("{protocol} {}\r\n", reply.status);
     if !reply.allow.is_empty() { head.push_str(&format!("Allow: {}\r\n", reply.allow.join(","))); }
     let kind = match (reply.is_json, version.is_7()) {

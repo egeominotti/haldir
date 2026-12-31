@@ -2,6 +2,7 @@
 
 //! Haldir Clean Architecture composition root wiring all workspace crates into one binary.
 
+mod admin_auth;
 pub mod audit_writer;
 pub mod bait_emit;
 pub mod banner;

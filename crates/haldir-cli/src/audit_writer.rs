@@ -1,10 +1,14 @@
-use std::fs::{self, File, OpenOptions};
+mod open;
+
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use open::{
+    FileIdentity, ensure_regular_if_exists, file_identity, non_regular_audit_error,
+    open_audit_file,
+};
 
 /// Thread-safe, size-rotating `0600` NDJSON audit log writer.
 ///
@@ -16,14 +20,6 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 #[derive(Clone)]
 pub struct RotatingAuditWriter(Arc<Mutex<RotatingAuditInner>>);
 
-type FileIdentity = (u64, u64);
-
-struct OpenedAuditFile {
-    file: File,
-    len: u64,
-    id: Option<FileIdentity>,
-}
-
 struct RotatingAuditInner {
     path: PathBuf,
     file: File,
@@ -31,6 +27,9 @@ struct RotatingAuditInner {
     max_bytes: u64,
     max_backups: usize,
     file_id: Option<FileIdentity>,
+    /// True after `rotate()` moved `path` to `.1` but `reopen(true)` failed: `self.file` still
+    /// points at `.1`, so `make_room()` must never truncate it and future writes must reopen `path`.
+    holding_rotated_backup: bool,
     /// What was already said about the current file.
     said_not_replaced: bool,
     said_events_missing: bool,
@@ -58,6 +57,7 @@ impl RotatingAuditWriter {
             max_bytes,
             max_backups,
             file_id: opened.id,
+            holding_rotated_backup: false,
             said_not_replaced: false,
             said_events_missing: false,
         }))))
@@ -111,6 +111,9 @@ impl RotatingAuditInner {
     }
 
     fn reconcile_external_state(&mut self) -> io::Result<()> {
+        if self.holding_rotated_backup {
+            return self.reopen(true);
+        }
         match fs::symlink_metadata(&self.path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_file() {
@@ -150,8 +153,8 @@ impl RotatingAuditInner {
             return Ok(());
         }
         let Err(err) = self.rotate() else { return Ok(()) };
-        if err.kind() == io::ErrorKind::InvalidInput {
-            return Err(err); // A symlink in place of a backup is refused like one in place of the log.
+        if err.kind() == io::ErrorKind::InvalidInput || self.holding_rotated_backup {
+            return Err(err); // Never truncate rotated `.1` or write through a symlink.
         }
         self.not_replaced(&err);
         if after > self.max_total_bytes() {
@@ -200,9 +203,11 @@ impl RotatingAuditInner {
         for dst_idx in (2..=last).rev() {
             let src = backup_path(&self.path, dst_idx.saturating_sub(1));
             let dst = backup_path(&self.path, dst_idx);
-            rename_if_exists(&src, &dst)?;
+            let _ = rename_if_exists(&src, &dst)?;
         }
-        rename_if_exists(&self.path, &backup_path(&self.path, 1))?;
+        if rename_if_exists(&self.path, &backup_path(&self.path, 1))? {
+            self.holding_rotated_backup = true;
+        }
         self.reopen(true)
     }
 
@@ -211,71 +216,19 @@ impl RotatingAuditInner {
         self.file = opened.file;
         self.current_bytes = opened.len;
         self.file_id = opened.id;
+        self.holding_rotated_backup = false;
         self.said_not_replaced = false;
         self.said_events_missing = false;
         Ok(())
     }
 }
 
-fn non_regular_audit_error() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "refusing to write to symlink or non-regular audit file",
-    )
-}
-
-fn ensure_regular_if_exists(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => Err(non_regular_audit_error()),
-        Ok(m) if !m.is_file() => Err(io::Error::other(format!("`{}` is not a file", path.display()))),
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
-fn open_audit_file(path: &Path, truncate_race: bool) -> io::Result<OpenedAuditFile> {
-    ensure_regular_if_exists(path)?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let mut opts = OpenOptions::new();
-    opts.create(true).write(true).append(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let file = opts.open(path)?;
-    let fd_meta = file.metadata()?;
-    let path_meta = fs::symlink_metadata(path)?;
-    if path_meta.file_type().is_symlink()
-        || !path_meta.is_file()
-        || !fd_meta.is_file()
-        || (cfg!(unix) && file_identity(&fd_meta) != file_identity(&path_meta))
-    {
-        return Err(non_regular_audit_error());
-    }
-    // Only if it has to be: nobody may do that to an append-only file.
-    #[cfg(unix)]
-    if fd_meta.permissions().mode() & 0o7777 != 0o600 {
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    if truncate_race {
-        file.set_len(0)?;
-    }
-    Ok(OpenedAuditFile {
-        file,
-        len: if truncate_race { 0 } else { fd_meta.len() },
-        id: file_identity(&fd_meta),
-    })
-}
-
-fn rename_if_exists(src: &Path, dst: &Path) -> io::Result<()> {
+fn rename_if_exists(src: &Path, dst: &Path) -> io::Result<bool> {
     ensure_regular_if_exists(src)?;
     ensure_regular_if_exists(dst)?;
     match fs::rename(src, dst) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err),
     }
 }
@@ -284,16 +237,6 @@ fn backup_path(base: &Path, index: usize) -> PathBuf {
     let mut os = base.as_os_str().to_os_string();
     os.push(format!(".{index}"));
     PathBuf::from(os)
-}
-
-#[cfg(unix)]
-fn file_identity(meta: &fs::Metadata) -> Option<FileIdentity> {
-    Some((meta.dev(), meta.ino()))
-}
-
-#[cfg(not(unix))]
-fn file_identity(_meta: &fs::Metadata) -> Option<FileIdentity> {
-    None
 }
 
 #[cfg(test)]

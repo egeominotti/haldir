@@ -1,5 +1,6 @@
 //! Non-blocking bounded multi-peer Unix Domain Socket server (`0660`, Linux `SO_PEERCRED`).
 
+use std::fmt;
 #[cfg(unix)]
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -35,7 +36,7 @@ pub const MAX_CONCURRENT_PEERS: usize = 8;
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Runtime settings for [`run_unix_server`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SentinelServerConfig {
     pub socket_path: PathBuf,
     pub secret: Vec<u8>,
@@ -45,6 +46,21 @@ pub struct SentinelServerConfig {
     pub io_timeout: Duration,
     pub idle_timeout: Duration,
     pub accept_poll_interval: Duration,
+}
+
+impl fmt::Debug for SentinelServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SentinelServerConfig")
+            .field("socket_path", &self.socket_path)
+            .field("secret", &"<redacted>")
+            .field("allow_uid", &self.allow_uid)
+            .field("allow_gid", &self.allow_gid)
+            .field("workers", &self.workers)
+            .field("io_timeout", &self.io_timeout)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("accept_poll_interval", &self.accept_poll_interval)
+            .finish()
+    }
 }
 
 impl SentinelServerConfig {
@@ -156,6 +172,12 @@ fn step_peer(
     }
 }
 
+#[cfg(unix)]
+fn peer_poll_interest(peer: &PeerSlot) -> (&std::os::unix::net::UnixStream, bool, bool) {
+    let want_write = peer.has_pending_out();
+    (&peer.stream, !want_write, want_write)
+}
+
 /// Runs the bounded non-blocking multi-peer Unix Domain Socket server until `shutdown` is set.
 #[cfg(unix)]
 pub fn run_unix_server(
@@ -229,11 +251,37 @@ pub fn run_unix_server(
         if !made_progress {
             wait_for_io(
                 &listener,
-                peers.iter().map(|p| (&p.stream, true, p.has_pending_out())),
+                peers.iter().map(peer_poll_interest),
                 None,
                 poll_wait,
             );
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn test_peer_poll_interest_gates_read_on_pending_outbound() {
+        let (server_side, mut client_side) = UnixStream::pair().expect("pair");
+        server_side.set_nonblocking(true).expect("nonblocking");
+        let now = Instant::now();
+        let mut slot = PeerSlot::new(1, server_side, now);
+
+        let (_, want_read, want_write) = peer_poll_interest(&slot);
+        assert!(want_read && !want_write, "idle peer must poll read only");
+
+        assert!(slot.queue_bytes(b"pending-reply", now));
+        client_side.write_all(b"inbound-bytes").expect("write inbound");
+        let (_, want_read, want_write) = peer_poll_interest(&slot);
+        assert!(
+            !want_read && want_write,
+            "peer with pending outbound bytes must not poll POLLIN (would busy-spin)"
+        );
+    }
 }

@@ -2,7 +2,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::http::header::{CONTENT_LENGTH, LINK};
+use axum::http::header::{CONTENT_LENGTH, ETAG, LINK};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use futures_util::{Stream, StreamExt};
@@ -20,6 +20,10 @@ use crate::request_id::request_id;
 use crate::state::CachedWebBait;
 
 pub(crate) const HEADER_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+const HEADER_CONTENT_MD5: HeaderName = HeaderName::from_static("content-md5");
+const HEADER_DIGEST: HeaderName = HeaderName::from_static("digest");
+const HEADER_CONTENT_DIGEST: HeaderName = HeaderName::from_static("content-digest");
+const HEADER_REPR_DIGEST: HeaderName = HeaderName::from_static("repr-digest");
 pub const MAX_INLINE_JSON_CANARY_BYTES: usize = 256 * 1024;
 pub(crate) const JSON_CANARY_BUFFER_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -169,13 +173,23 @@ pub(crate) fn attach_stealth_headers(
     insert_request_id_if_absent(headers, req_id_hv);
 }
 
-/// Attaches standard `Link` + `X-Request-Id` headers, clears `Content-Length`, and returns the
-/// sanitized polymorphic HTML suffix bytes.
+/// Strips entity validators and integrity digests whenever inline bait mutates response bytes.
+pub(crate) fn strip_body_validators(headers: &mut HeaderMap) {
+    headers.remove(ETAG);
+    headers.remove(&HEADER_CONTENT_MD5);
+    headers.remove(&HEADER_DIGEST);
+    headers.remove(&HEADER_CONTENT_DIGEST);
+    headers.remove(&HEADER_REPR_DIGEST);
+}
+
+/// Attaches standard `Link` + `X-Request-Id` headers, clears `Content-Length` and entity validators,
+/// and returns the sanitized polymorphic HTML suffix bytes.
 pub(crate) fn inject_html_canary(bait: &PolymorphicWebBait, out_headers: &mut HeaderMap) -> Bytes {
     attach_stealth_headers(
         out_headers, bait.link_header_value.as_ref(), bait.request_id_header_value.as_ref(),
     );
     out_headers.remove(CONTENT_LENGTH);
+    strip_body_validators(out_headers);
     bait.html_suffix_bytes.clone()
 }
 
@@ -241,6 +255,7 @@ pub(crate) async fn handle_inline_json_canary(
         BufferOutcome::Complete(buf) => {
             let body = if let Some(decorated) = inject_json_body_canary(&buf, &bait, &allowed_origin) {
                 out_headers.insert(CONTENT_LENGTH, HeaderValue::from(decorated.len()));
+                strip_body_validators(&mut out_headers);
                 Bytes::from(decorated)
             } else { Bytes::from(buf) };
             stream_upstream(status, out_headers, Some(body), futures_util::stream::empty(), permit)

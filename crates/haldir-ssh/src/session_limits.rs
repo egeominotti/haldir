@@ -137,11 +137,17 @@ impl MemoryShare {
     pub(crate) fn hold(&mut self, bytes: usize) -> bool {
         let wanted = bytes.saturating_sub(FREE_PER_SESSION);
         let taken = self.taken;
-        let fits = |shared: usize| {
-            let shared = shared.saturating_sub(taken).saturating_add(wanted);
-            (shared <= self.memory.max_shared || wanted <= taken).then_some(shared)
+        let mut cur = self.memory.shared.load(Ordering::Relaxed);
+        let held = loop {
+            let shared = cur.saturating_sub(taken).saturating_add(wanted);
+            if shared > self.memory.max_shared && wanted > taken {
+                break false;
+            }
+            match self.memory.shared.compare_exchange_weak(cur, shared, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break true,
+                Err(next) => cur = next,
+            }
         };
-        let held = self.memory.shared.fetch_update(Ordering::Relaxed, Ordering::Relaxed, fits).is_ok();
         if held {
             self.taken = wanted;
         }

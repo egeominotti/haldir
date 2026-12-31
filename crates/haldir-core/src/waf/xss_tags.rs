@@ -75,7 +75,12 @@ pub(super) fn scan_encoded_scheme(input: &[u8]) -> Option<&'static str> {
     let start = input.get(..MAX_INNER_VALUE_BYTES).unwrap_or(input);
     if !start.contains(&b'&') { return None; }
     let value = decode_char_refs(start);
-    starts_with_script_scheme(&value).then(|| scan_uri_schemes(&value)).flatten()
+    if !starts_with_script_scheme(&value) { return None; }
+    // A scheme that only appears after decoding character references is never benign prose.
+    if !starts_with_script_scheme(start) {
+        return Some("xss:uri_scheme");
+    }
+    scan_uri_schemes(&value)
 }
 
 /// What earlier tags of the same input have read. A tag in a value of another one is read as well,
