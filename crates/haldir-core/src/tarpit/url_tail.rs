@@ -28,6 +28,23 @@ impl AuthorityTail {
         close: Option<char>,
     ) -> Option<String> {
         let quote = close.filter(|c| matches!(c, '"' | '\''));
+        if !authority.is_empty() && !rest.starts_with(' ') {
+            let next_byte = rest.as_bytes().get(authority.len()).copied();
+            if let Some(q) = quote {
+                if next_byte.is_none_or(|b| b == q as u8 || matches!(b, b'/' | b'\\' | b'?' | b'#')) {
+                    return None;
+                }
+            } else if next_byte.is_none_or(|b| {
+                matches!(b, b'/' | b'\\' | b'?' | b'#' | b'>')
+                    || b.is_ascii_whitespace()
+                    || close.is_some_and(|c| b == c as u8)
+            }) {
+                if let Some(read_to) = self.read_to.get_mut(usize::from(close == Some(')'))) {
+                    *read_to = (*read_to).max(at.saturating_add(authority.len()));
+                }
+                return None;
+            }
+        }
         let full = if let Some(quote) = quote {
             // Behind `//` a blank begins a comment, but behind a scheme it is part of the userinfo.
             value_authority(rest.trim_start_matches(' '), quote)

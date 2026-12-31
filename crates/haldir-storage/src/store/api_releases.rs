@@ -11,6 +11,11 @@ impl SqliteStore {
     }
 
     /// The most recent `limit` unbanned addresses (as /32 or /128) and networks, with the time.
+    pub fn load_unbans(&self, limit: usize) -> Result<Vec<(IpNet, u64)>, StorageError> {
+        self.call_sync(|reply| StoreMsg::LoadUnbans { limit, reply })
+    }
+
+    /// The most recent `limit` unbanned addresses (as /32 or /128) and networks, with the time.
     pub async fn load_unbans_async(&self, limit: usize) -> Result<Vec<(IpNet, u64)>, StorageError> {
         self.call_async(|reply| StoreMsg::LoadUnbans { limit, reply }).await
     }

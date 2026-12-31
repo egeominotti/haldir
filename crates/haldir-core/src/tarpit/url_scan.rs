@@ -138,21 +138,21 @@ pub(super) fn value_names_a_host(authority: &str) -> bool {
 fn check_relative_authority(
     authority: &str,
     ws_continued: bool,
-    allowed: Option<&ParsedOrigin>,
+    allowed: Option<&ParsedOrigin<'_>>,
 ) -> Result<(), SanitizerViolation> {
     let parsed = if ws_continued { None } else { parse_authority(authority, None) };
     let Some((host, port)) = parsed else {
         return Err(SanitizerViolation::MalformedUrl { url: format!("//{authority}") });
     };
     if !is_allowed_http_origin(None, &host, port, allowed) {
-        return Err(SanitizerViolation::OutboundExfiltrationUrl { host });
+        return Err(SanitizerViolation::OutboundExfiltrationUrl { host: host.into_owned() });
     }
     Ok(())
 }
 
 fn check_scheme_urls(
     lower: &str,
-    allowed: Option<&ParsedOrigin>,
+    allowed: Option<&ParsedOrigin<'_>>,
 ) -> Result<(), SanitizerViolation> {
     let bytes = lower.as_bytes();
     let mut tail = AuthorityTail::default();
@@ -229,7 +229,7 @@ fn check_scheme_urls(
             return Err(SanitizerViolation::MalformedUrl { url: format!("{scheme}://{authority}") });
         };
         if !matches!(scheme, "http" | "https") || !is_allowed_http_origin(Some(scheme), &host, port, allowed) {
-            return Err(SanitizerViolation::OutboundExfiltrationUrl { host });
+            return Err(SanitizerViolation::OutboundExfiltrationUrl { host: host.into_owned() });
         }
         check_tail(authority)?;
 
@@ -238,18 +238,27 @@ fn check_scheme_urls(
     Ok(())
 }
 
-fn check_protocol_relative_urls(
-    lower: &str,
-    allowed: Option<&ParsedOrigin>,
-) -> Result<(), SanitizerViolation> {
+fn next_cached(input: &str, needle: char, from: usize, slot: &mut Option<usize>) -> Option<usize> {
+    if let Some(pos) = *slot && pos < from {
+        *slot = input.get(from..).and_then(|t| t.find(needle)).map(|r| from.saturating_add(r));
+    }
+    *slot
+}
+
+fn check_protocol_relative_urls(lower: &str, allowed: Option<&ParsedOrigin<'_>>) -> Result<(), SanitizerViolation> {
+    let (mut next_fs, mut next_bs) = (lower.find('/'), lower.find('\\'));
+    if next_fs.is_none() && next_bs.is_none() { return Ok(()); }
     let bytes = lower.as_bytes();
     let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
-        if !is_slash_sep(b) {
-            i = i.saturating_add(1);
+    while let Some(start) = match (next_cached(lower, '/', i, &mut next_fs), next_cached(lower, '\\', i, &mut next_bs)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    } {
+        if !bytes.get(start.saturating_add(1)).copied().is_some_and(|n| is_slash_sep(n) || is_url_ignorable_ws(n)) {
+            i = start.saturating_add(1);
             continue;
         }
-        let start = i;
+        i = start;
         let closes = [value_close(bytes, start), refresh_close(lower.get(..start).unwrap_or(""))];
         let is_value = closes.iter().any(Option::is_some);
         let mut slash_count = 0usize;
@@ -261,21 +270,14 @@ fn check_protocol_relative_urls(
             }
             i = i.saturating_add(1);
         }
-        if slash_count < 2 {
-            continue;
-        }
-        if start > 0
-            && bytes.get(start - 1).is_some_and(|&prev| {
-                prev == b':' || is_slash_sep(prev) || prev.is_ascii_alphanumeric()
-            })
-        {
+        if slash_count < 2 { continue; }
+        if start > 0 && bytes.get(start - 1).is_some_and(|&prev| prev == b':' || is_slash_sep(prev) || prev.is_ascii_alphanumeric()) {
             continue;
         }
         let rest = lower.get(i..).unwrap_or("");
         let authority = take_authority(rest);
         if names_a_host(authority) {
-            let ws_continued = has_ws_continued_authority(rest, authority.len());
-            check_relative_authority(authority, ws_continued, allowed)?;
+            check_relative_authority(authority, has_ws_continued_authority(rest, authority.len()), allowed)?;
         }
         for (idx, close) in closes.into_iter().enumerate() {
             let Some(close) = close else { continue };
@@ -289,10 +291,7 @@ fn check_protocol_relative_urls(
     Ok(())
 }
 
-pub(super) fn check_urls(
-    lower: &str,
-    allowed: Option<&ParsedOrigin>,
-) -> Result<(), SanitizerViolation> {
+pub(super) fn check_urls(lower: &str, allowed: Option<&ParsedOrigin<'_>>) -> Result<(), SanitizerViolation> {
     check_scheme_urls(lower, allowed)?;
     check_protocol_relative_urls(lower, allowed)
 }

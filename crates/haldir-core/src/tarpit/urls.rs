@@ -1,11 +1,17 @@
+use std::borrow::Cow;
+
 use super::escape::hex_nibble;
 pub(super) use super::url_scan::check_urls;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ParsedOrigin {
-    pub(super) scheme: Option<String>,
-    pub(super) host: String,
+pub(super) struct ParsedOrigin<'a> {
+    pub(super) scheme: Option<&'static str>,
+    pub(super) host: Cow<'a, str>,
     pub(super) port: Option<u16>,
+}
+
+fn lower_ascii_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(s.to_ascii_lowercase()) } else { Cow::Borrowed(s) }
 }
 
 fn default_port_for_scheme(scheme: &str) -> Option<u16> {
@@ -16,10 +22,10 @@ fn default_port_for_scheme(scheme: &str) -> Option<u16> {
     }
 }
 
-pub(super) fn parse_authority(
-    authority: &str,
+pub(super) fn parse_authority<'a>(
+    authority: &'a str,
     default_port: Option<u16>,
-) -> Option<(String, Option<u16>)> {
+) -> Option<(Cow<'a, str>, Option<u16>)> {
     if authority.is_empty() || authority.contains('@') || authority.contains('%') {
         return None;
     }
@@ -27,35 +33,28 @@ pub(super) fn parse_authority(
     if let Some(rest) = authority.strip_prefix('[') {
         let close = rest.find(']')?;
         let host_inner = rest.get(..close)?;
-        if host_inner.is_empty() {
-            return None;
-        }
-        let host = format!("[{}]", host_inner.to_ascii_lowercase());
+        if host_inner.is_empty() { return None; }
+        let bracketed = authority.get(..close.saturating_add(2))?;
+        let host = lower_ascii_cow(bracketed);
         let after = rest.get(close.saturating_add(1)..)?;
         let port = if after.is_empty() {
             default_port
         } else {
             let port_str = after.strip_prefix(':')?;
-            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) { return None; }
             Some(port_str.parse::<u16>().ok()?)
         };
         return Some((host, port));
     }
 
     if let Some((host, port_str)) = authority.split_once(':') {
-        if host.is_empty()
-            || port_str.is_empty()
-            || port_str.contains(':')
-            || !port_str.bytes().all(|b| b.is_ascii_digit())
-        {
+        if host.is_empty() || port_str.is_empty() || port_str.contains(':') || !port_str.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
         let port = port_str.parse::<u16>().ok()?;
-        Some((host.to_ascii_lowercase(), Some(port)))
+        Some((lower_ascii_cow(host), Some(port)))
     } else {
-        Some((authority.to_ascii_lowercase(), default_port))
+        Some((lower_ascii_cow(authority), default_port))
     }
 }
 
@@ -249,24 +248,22 @@ pub(super) fn relative_value_authority(
     authority
 }
 
-pub(super) fn parse_origin(raw: &str) -> Option<ParsedOrigin> {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.is_empty() {
-        return None;
-    }
+pub(super) fn parse_origin<'a>(raw: &'a str) -> Option<ParsedOrigin<'a>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() { return None; }
 
-    let (scheme, rest) = if let Some(after) = trimmed.strip_prefix("http://") {
-        (Some("http".to_owned()), after)
-    } else if let Some(after) = trimmed.strip_prefix("https://") {
-        (Some("https".to_owned()), after)
+    let (scheme, rest) = if trimmed.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
+        (Some("http"), trimmed.get(7..)?)
+    } else if trimmed.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+        (Some("https"), trimmed.get(8..)?)
     } else if trimmed.contains("://") {
         return None;
     } else {
-        (None, trimmed.as_str())
+        (None, trimmed)
     };
 
     let authority = take_authority(rest);
-    let default_port = scheme.as_deref().and_then(default_port_for_scheme);
+    let default_port = scheme.and_then(default_port_for_scheme);
     let (host, port) = parse_authority(authority, default_port)?;
     Some(ParsedOrigin { scheme, host, port })
 }
@@ -275,23 +272,15 @@ pub(super) fn is_allowed_http_origin(
     scheme: Option<&str>,
     host: &str,
     port: Option<u16>,
-    allowed: Option<&ParsedOrigin>,
+    allowed: Option<&ParsedOrigin<'_>>,
 ) -> bool {
     allowed.is_some_and(|origin| {
-        if origin.host != host {
-            return false;
-        }
+        if origin.host.as_ref() != host { return false; }
         match scheme {
-            Some(s) => {
-                let scheme_ok = origin.scheme.as_deref().is_none_or(|os| os == s);
-                let port_ok = origin.port.is_none_or(|p| Some(p) == port);
-                scheme_ok && port_ok
-            }
+            Some(s) => origin.scheme.is_none_or(|os| os == s) && origin.port.is_none_or(|p| Some(p) == port),
             None => match port {
                 Some(p) => origin.port.is_none_or(|op| op == p),
-                None => origin.port.is_none_or(|op| {
-                    origin.scheme.as_deref().and_then(default_port_for_scheme) == Some(op)
-                }),
+                None => origin.port.is_none_or(|op| origin.scheme.and_then(default_port_for_scheme) == Some(op)),
             },
         }
     })

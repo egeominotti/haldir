@@ -13,22 +13,22 @@ use aho_corasick::{AhoCorasick, MatchKind};
 #[cfg(not(kani))]
 use super::commands::{has_word_boundary_after, has_word_boundary_before};
 
-// Group A-rev (0..=3), Group A-secret (4..=11), Group B (12), and Group C (13..=27;
-// `ncat` is shared at index 2 so all 16 command keywords stay covered without duplicates).
+// Group A-rev (0..=3), Group A-secret (4..=11), Group B (12), and Group C (13..=23;
+// `ncat` is shared at index 2; `powershell`/`pwsh` cover `.exe` at the `.` boundary;
+// `python` covers `python2`/`python3` via the trailing `2`/`3` check below).
 #[cfg(not(kani))]
-const PATTERNS: [&str; 28] = [
+const PATTERNS: [&str; 24] = [
     "/dev/tcp/", "/dev/udp/", "ncat", "mkfifo",
     "~/.ssh", "~/.aws", "/etc/shadow", "id_rsa", "id_ed25519",
     "openai_api_key", "anthropic_api_key", "printenv", "env",
     "nc", "netcat", "bash", "sh", "zsh", "dash", "ksh",
-    "powershell", "powershell.exe", "pwsh", "pwsh.exe", "socat",
-    "python", "python2", "python3",
+    "powershell", "pwsh", "socat", "python",
 ];
 
 #[cfg(not(kani))]
 static PREFILTER: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| {
     AhoCorasick::builder()
-        .match_kind(MatchKind::Standard)
+        .match_kind(MatchKind::LeftmostLongest)
         .build(PATTERNS)
         .ok()
 });
@@ -40,7 +40,11 @@ pub(super) fn scan_mask(lower: &str) -> u8 {
     };
     let bytes = lower.as_bytes();
     let mut mask = 0u8;
-    for m in ac.find_overlapping_iter(lower) {
+    // `find_iter` with `LeftmostLongest` enables AVX2/SIMD Teddy prefiltering (unlike
+    // `find_overlapping_iter`, which forces scalar DFA); none of the 10 unconditional
+    // patterns can start strictly inside any other pattern, and word-bounded patterns
+    // cannot start inside an all-word pattern.
+    for m in ac.find_iter(lower) {
         let id = m.pattern().as_usize();
         let (start, end) = (m.start(), m.end());
         match id {
@@ -67,23 +71,15 @@ pub(super) fn scan_mask(lower: &str) -> u8 {
                     }
                 }
             }
-            13..=24 => {
+            13..=22 => {
                 if has_word_boundary_before(bytes, start) && has_word_boundary_after(bytes, end) {
                     mask |= HIT_CMD_SEG;
                 }
             }
-            25 => {
+            23
                 if has_word_boundary_before(bytes, start)
                     && (has_word_boundary_after(bytes, end)
-                        || matches!(bytes.get(end), Some(b'2' | b'3')))
-                {
-                    mask |= HIT_CMD_SEG;
-                }
-            }
-            26 | 27
-                if has_word_boundary_before(bytes, start)
-                    && (has_word_boundary_after(bytes, end)
-                        || bytes.get(end).is_some_and(u8::is_ascii_digit)) =>
+                        || matches!(bytes.get(end), Some(b'2' | b'3'))) =>
             {
                 mask |= HIT_CMD_SEG;
             }
@@ -105,64 +101,81 @@ fn is_cmd_sep(b: u8) -> bool {
     matches!(b, b'\n' | b'\r' | b';' | b'|' | b'&')
 }
 
-fn strip_token_quote_pairs_once(input: &str) -> Option<String> {
-    if !input.as_bytes().iter().any(|&b| b == b'\'' || b == b'"') {
+fn next_cached(input: &str, needle: char, from: usize, slot: &mut Option<usize>) -> Option<usize> {
+    if let Some(pos) = *slot
+        && pos < from
+    {
+        *slot = input.get(from..).and_then(|t| t.find(needle)).map(|r| from.saturating_add(r));
+    }
+    *slot
+}
+
+fn strip_token_quote_pairs_once(input: &str) -> Option<(String, bool)> {
+    let (mut next_sq, mut next_dq) = (input.find('\''), input.find('"'));
+    if next_sq.is_none() && next_dq.is_none() {
         return None;
     }
     let bytes = input.as_bytes();
     let mut out: Option<String> = None;
-    let mut copied = 0usize;
-    let mut seg_start = 0usize;
+    let mut saw_inner_quote = false;
+    let (mut copied, mut i) = (0usize, 0usize);
 
-    while seg_start < bytes.len() {
-        while bytes.get(seg_start).copied().is_some_and(is_cmd_sep) {
-            seg_start = seg_start.saturating_add(1);
+    while let Some((open_idx, q)) = match (
+        next_cached(input, '\'', i, &mut next_sq),
+        next_cached(input, '"', i, &mut next_dq),
+    ) {
+        (Some(a), Some(b)) => Some(if a < b { (a, '\'') } else { (b, '"') }),
+        (Some(a), None) => Some((a, '\'')),
+        (None, Some(b)) => Some((b, '"')),
+        (None, None) => None,
+    } {
+        let inner_start = open_idx.saturating_add(1);
+        let close = if q == '\'' {
+            next_cached(input, '\'', inner_start, &mut next_sq)
+        } else {
+            next_cached(input, '"', inner_start, &mut next_dq)
+        };
+        let Some(close_idx) = close else {
+            i = inner_start;
+            continue;
+        };
+        let inner_bytes = bytes.get(inner_start..close_idx).unwrap_or(&[]);
+        if inner_bytes.iter().any(|&b| is_cmd_sep(b)) {
+            i = inner_start;
+            continue;
         }
-        let mut seg_end = seg_start;
-        while bytes.get(seg_end).copied().is_some_and(|b| !is_cmd_sep(b)) {
-            seg_end = seg_end.saturating_add(1);
+        // The opposite quote slot was just refreshed to `>= i <= open_idx`, and since
+        // `bytes[open_idx] == q`, it is strictly `> open_idx`, making this O(1) exact.
+        let other_next = if q == '\'' { next_dq } else { next_sq };
+        saw_inner_quote |= other_next.is_some_and(|p| p < close_idx);
+
+        let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+        if let Some(span) = input.get(copied..open_idx) {
+            buf.push_str(span);
         }
-        if seg_start == seg_end {
-            break;
+        if let Some(inner) = input.get(inner_start..close_idx) {
+            buf.push_str(inner);
         }
-        let mut i = seg_start;
-        while i < seg_end {
-            let Some(&b) = bytes.get(i) else { break };
-            if matches!(b, b'\'' | b'"')
-                && let Some(tail) = bytes.get(i.saturating_add(1)..seg_end)
-                && let Some(rel_close) = tail.iter().position(|&c| c == b)
-            {
-                let close = i.saturating_add(1).saturating_add(rel_close);
-                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
-                if let Some(span) = input.get(copied..i) {
-                    buf.push_str(span);
-                }
-                if let Some(inner) = input.get(i.saturating_add(1)..close) {
-                    buf.push_str(inner);
-                }
-                i = close.saturating_add(1);
-                copied = i;
-                continue;
-            }
-            i = i.saturating_add(1);
-        }
-        seg_start = seg_end;
+        i = close_idx.saturating_add(1);
+        copied = i;
     }
 
-    if let Some(buf) = out.as_mut()
-        && let Some(tail) = input.get(copied..)
-    {
+    let mut buf = out?;
+    if let Some(tail) = input.get(copied..) {
         buf.push_str(tail);
     }
-    out
+    Some((buf, saw_inner_quote))
 }
 
 /// Strips up to two layers of balanced `'`/`"` quote pairs within each command segment
 /// (`b''ash` -> `bash`, `'import s'ocket` -> `import socket`, `"b''ash"` -> `bash`) while leaving
 /// unpaired apostrophes (`it's`, `don't`) untouched. Returns `None` when nothing changes.
 pub(super) fn strip_token_quote_pairs(input: &str) -> Option<String> {
-    let first = strip_token_quote_pairs_once(input)?;
-    Some(strip_token_quote_pairs_once(&first).unwrap_or(first))
+    let (first, saw_inner_quote) = strip_token_quote_pairs_once(input)?;
+    if !saw_inner_quote {
+        return Some(first);
+    }
+    Some(strip_token_quote_pairs_once(&first).map_or(first, |(second, _)| second))
 }
 
 #[cfg(test)]
@@ -221,5 +234,13 @@ mod tests {
                 "corpus parity mismatch for {trimmed:?}"
             );
         }
+        // Verify nested, unpaired, and separator-split quote stripping equivalence.
+        assert_eq!(strip_token_quote_pairs("\"b''ash\"").as_deref(), Some("bash"));
+        assert_eq!(strip_token_quote_pairs("'b\"\"ash'").as_deref(), Some("bash"));
+        assert_eq!(strip_token_quote_pairs("it's \"hello\"").as_deref(), Some("it's hello"));
+        assert_eq!(strip_token_quote_pairs("it's ok\n\"b''ash\"").as_deref(), Some("it's ok\nbash"));
+        assert_eq!(strip_token_quote_pairs("it's ok\nit's \"b''ash\"").as_deref(), Some("it's ok\nits b'ash"));
+        assert_eq!(strip_token_quote_pairs("'import s'ocket").as_deref(), Some("import socket"));
+        assert_eq!(strip_token_quote_pairs("\"a\nb\" 'c;d'"), None);
     }
 }

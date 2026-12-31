@@ -149,7 +149,9 @@ pub fn run_check_dry_run_full(
 
     if cfg.http.exploit_traps {
         let hdr_refs: Vec<(&str, &str)> = parsed_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        if let Some((kind, from_user_agent)) = detect_exploit_with_source(uri, &hdr_refs) {
+        if let Some((kind, from_user_agent)) = detect_exploit_with_source(uri, &hdr_refs).or_else(|| {
+            raw_path.contains('#').then(|| detect_exploit_with_source(canonical.as_str(), &hdr_refs)).flatten()
+        }) {
             let synth = CanaryMatch {
                 canary_id: CanaryId([0u8; 8]), kind: CanaryKind::SemanticNonce,
                 token_hash: [0u8; 32], source: format!("exploit_trap:{}", kind.as_str()),
@@ -247,13 +249,27 @@ fn header_map(headers: &[(String, String)]) -> HeaderMap {
         .collect()
 }
 
+/// Splits a raw URI into `(raw_path, optional_raw_query)` without discarding `#...` fragments,
+/// matching `haldir-http`'s live forward-auth inspection.
 fn split_uri_path_query(raw: &str) -> (&str, Option<&str>) {
-    let trimmed = raw.strip_prefix("http://").or_else(|| raw.strip_prefix("https://"))
-        .map_or(raw, |s| s.find('/').map_or("/", |idx| s.get(idx..).unwrap_or("/")));
-    let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
-    match no_frag.split_once('?') {
+    let trimmed = strip_http_origin(raw);
+    match trimmed.split_once('?') {
         Some((p, q)) => (if p.is_empty() { "/" } else { p }, Some(q)),
-        None => (if no_frag.is_empty() { "/" } else { no_frag }, None),
+        None => (if trimmed.is_empty() { "/" } else { trimmed }, None),
+    }
+}
+
+fn strip_http_origin(raw: &str) -> &str {
+    let after_scheme = if raw.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
+        raw.get(7..)
+    } else if raw.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+        raw.get(8..)
+    } else {
+        None
+    };
+    match after_scheme {
+        Some(rest) => rest.find(['/', '?', '#']).and_then(|idx| rest.get(idx..)).unwrap_or("/"),
+        None => raw,
     }
 }
 

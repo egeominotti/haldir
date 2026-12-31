@@ -2,6 +2,16 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Proxmox KVM Verification & Hot-Path Optimization (`v0.3.21`)
+
+All 4 Proxmox KVM Linux `6.12` verification suites (`D01..D19` `32/32`, `S01..S11` `11/11`, 6-VM `K_6` PQ Mesh `C01..C14` `14/14`, 8-Backend Polyglot + 180s Monster APT Chaos Siege `P01..P08` `8/8`) plus a fresh Debian 13 end-to-end live attack demo and exhaustive 16-core workspace/CLI testing passed, followed by a 4-pillar Proxmox KVM BEFORE/AFTER profiling pass (`before-0320` -> `after-0321-v2`).
+
+- **Always measure scalar vs SIMD `memchr` on real hardware.** Replacing `str::find(quote)` (`core::slice::memchr`) with a scalar byte-by-byte loop in `strip_token_quote_pairs_once` regressed `callgrind` Ir by `+30.2M` (`+4.0%`) despite skipping Pass 2; combining O(N) cached SIMD `memchr` (`next_cached`) with O(1) opposite-quote tracking recovered the regression and delivered **`-56.7%` (`2.31×`)** on `sanitizer_passive`, **`-44.5%`** hardware vPMU cycles, **`-48.6%`** branches, **`-46.3%`** user CPU, and **`-25.7%`** Callgrind Ir.
+- **Axum `State<HttpState>` clones on every request.** Wrapping all 40 fields of `HttpState` in a single `Arc<HttpStateInner>` (`Deref<Target = HttpStateInner>`) eliminated `drop_glue<HttpState>` (`1.65% -> 0.00%`) and ~1.2 KiB per-request `memcpy`/atomic churn cleanly in 2 files.
+- **Do not weaken `HaldirRelease.tla`'s `is_overtaken_by_unban` (`BETWEEN`) invariant for fast CLI re-bans.** When `haldir unban` and `haldir bans ban-cidr` land in the same wall-clock millisecond on a 16-core host, wait past the conflicting unban timestamp in `ops_cidr.rs` (`SqliteStore::load_unbans`) instead of relaxing the database predicate.
+- **Keep `haldir check` dry-run URI parsing aligned with live ForwardAuth.** Both `auth_check.rs` and `check_cmd.rs` must preserve `#` fragments (`split_uri_path_query`, `strip_http_origin`) and run the raw-path canonical fallback when `#` is present.
+- **16-core Linux workspace tests need `ulimit -n 65536`.** Default Debian root `ulimit -n = 1024` causes `busy_site_real` to hit `EMFILE` under 16 parallel test threads; with `65536` all `19/19` pass.
+
 ## Production Hardening Audit (`v0.3.20`)
 
 Ten parallel read-only audit agents inspected all 15 Rust crates, deploy templates, scripts, fuzz targets, TLA+ models, and workflows; nine parallel TDD fix agents closed every confirmed finding; and three independent adversarial second-pass reviewers audited the full diff and caught 16 more edge cases before release. All user-visible changes are in `CHANGELOG.md`.

@@ -22,7 +22,7 @@ use crate::reload::{HttpReloadHandle, know_given_aws_keys};
 use crate::sentinel_client::{init_sentinel_channel, run_optional_bridge};
 use crate::standalone::build_standalone_router;
 use crate::sending::SendRoom;
-use crate::state::{CachedWebBait, HttpConfigSnapshot, HttpDeps, HttpError, HttpServerConfig, HttpState};
+use crate::state::{CachedWebBait, HttpConfigSnapshot, HttpDeps, HttpError, HttpServerConfig, HttpState, HttpStateInner};
 use crate::story::Stage;
 use crate::tls::{load_peer_tls_acceptor, load_quic_server_config, load_tls_acceptor};
 use crate::upstream::{Upstream, build_probe_client, parse_inline_upstream_url};
@@ -164,7 +164,7 @@ impl HaldirHttpServer {
         let (sentinel, sentinel_rx) = init_sentinel_channel(
             startup_policy.sentinel.enabled, startup_policy.sentinel.queue_capacity,
         );
-        let state = HttpState {
+        let state = HttpState::new(HttpStateInner {
             memory, inline_permits, inspect_permits, fast_uploads: FastUploads::new(), send_room: SendRoom::within(memory_limit), begin: Begin::within(memory_limit, cfg.unread_response_timeout),
             tarpit_permits: Arc::new(Semaphore::new(tarpit_permits)), trap_bodies: Arc::new(Semaphore::new(TRAP_BODIES)),
             persist_permits: Arc::new(Semaphore::new(cfg.persist_permits.max(1))),
@@ -186,7 +186,7 @@ impl HaldirHttpServer {
             mcp_progress: Arc::new(Mutex::new(HashMap::new())), waf_rate_guard: Arc::new(Mutex::new(AdaptiveRateGuard::new())),
             waf_script_probe_guard: Arc::new(Mutex::new(ScriptProbeGuard::new())),
             waf_not_found_probe_guard: Arc::default(), waf_login_guard: Arc::default(), sentinel, waf_log: Arc::default(), stage: Arc::new(Stage::of(&deps.node_secret)),
-        };
+        });
         Ok(Self {
             state, startup_policy, startup_tarpit, main_listener, admin_listener, check_listener, peer_listener, http3_bound, sentinel_rx,
             local_addr, admin_addr, check_addr, peer_addr, proxy_v2_read_timeout: cfg.proxy_v2_read_timeout,

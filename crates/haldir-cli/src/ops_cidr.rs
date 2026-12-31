@@ -127,7 +127,24 @@ pub fn ban_cidr_cmd(
             db_path.display()
         )));
     }
-    let now_ms = now_unix_ms();
+    let store = SqliteStore::open(&db_path)?;
+    // `HaldirRelease.tla` treats an unban at `unbanned_at_ms` as overtaking bans with
+    // `created_at_ms <= unbanned_at_ms`. Wait past a same-millisecond unban tombstone so an
+    // explicit operator re-ban immediately after `haldir unban` is never silently dropped.
+    let mut now_ms = now_unix_ms();
+    if let Ok(unbans) = store.load_unbans(64)
+        && let Some((_, unbanned_at)) = unbans.into_iter().find(|(net, _)| *net == canon)
+        && unbanned_at >= now_ms
+        && unbanned_at <= now_ms.saturating_add(5)
+    {
+        for _ in 0..8 {
+            if now_ms > unbanned_at {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            now_ms = now_unix_ms();
+        }
+    }
     let action = EnforcementAction::DropCidr { cidr: canon, ttl_secs };
     // Every operator call is its own command: within a shared time window the outbox would take a
     // corrected TTL for a repetition and drop it.
@@ -156,7 +173,6 @@ pub fn ban_cidr_cmd(
         shadow_mode: false,
         reason: format!("operator_ban_cidr:{canon}"),
     };
-    let store = SqliteStore::open(&db_path)?;
     let res = store.record_trip_and_enqueue_atomic(&trip, std::slice::from_ref(&cmd), &audit);
     let close_res = store.close();
     res?;

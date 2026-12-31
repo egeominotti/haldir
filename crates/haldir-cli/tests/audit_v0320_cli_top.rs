@@ -1328,3 +1328,34 @@ async fn top9_plain_once_reconciles_mode_label_with_live_shadow_mode_metric() {
         );
     }
 }
+
+#[test]
+fn check_dry_run_preserves_hash_fragments_like_forward_auth() {
+    let dir = TempDir::new().expect("tempdir");
+    let cfg_path = dir.path().join("haldir.toml");
+    let mut cfg = HaldirConfig { shadow_mode: false, ..HaldirConfig::default() };
+    cfg.http.exploit_traps = true;
+    cfg.waf.enabled = true;
+    cfg.waf.mode = haldir_core::WafMode::Block;
+    cfg.storage.sqlite_path = dir.path().join("haldir.db").display().to_string();
+
+    let out_frag_waf = haldir_cli::run_check_dry_run(
+        &cfg_path,
+        &cfg,
+        "/search#?q=' UNION SELECT password FROM users--",
+        &[],
+        None,
+    )
+    .expect("check frag waf");
+    assert_eq!(out_frag_waf.decision, "block", "fragment query SQLi must be caught: {out_frag_waf:?}");
+
+    let out_abs_frag = haldir_cli::run_check_dry_run(
+        &cfg_path,
+        &cfg,
+        "http://shop.test/page#/../../.env",
+        &[],
+        None,
+    )
+    .expect("check abs frag");
+    assert_ne!(out_abs_frag.decision, "allow", "absolute-URI fragment traversal must be caught: {out_abs_frag:?}");
+}

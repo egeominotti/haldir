@@ -117,29 +117,13 @@ impl HttpServerConfig {
     }
 
     /// Attaches the shared HMAC-v2 secret authenticating peer-to-peer threat federation.
-    pub fn with_peer_secret(mut self, peer_secret: Option<Vec<u8>>) -> Self {
-        self.peer_secret = peer_secret;
-        self
-    }
-
+    pub fn with_peer_secret(mut self, peer_secret: Option<Vec<u8>>) -> Self { self.peer_secret = peer_secret; self }
     /// Attaches the shared BLAKE3 MAC secret authenticating `haldir-sentinel` verdicts.
-    pub fn with_sentinel_secret(mut self, sentinel_secret: Option<Vec<u8>>) -> Self {
-        self.sentinel_secret = sentinel_secret;
-        self
-    }
-
-    pub fn with_memory_limit(mut self, bytes: Option<u64>) -> Self {
-        self.memory_limit = bytes;
-        self
-    }
-
+    pub fn with_sentinel_secret(mut self, sentinel_secret: Option<Vec<u8>>) -> Self { self.sentinel_secret = sentinel_secret; self }
+    pub fn with_memory_limit(mut self, bytes: Option<u64>) -> Self { self.memory_limit = bytes; self }
     pub fn with_memory_in_use(self, memory_in_use: Option<MemoryInUse>) -> Self { Self { memory_in_use, ..self } }
-
     /// Records whether Linux Landlock kernel self-sandboxing is active in this process.
-    pub fn with_landlock_enforced(mut self, enforced: bool) -> Self {
-        self.landlock_enforced = enforced;
-        self
-    }
+    pub fn with_landlock_enforced(mut self, enforced: bool) -> Self { self.landlock_enforced = enforced; self }
 }
 
 /// Shared runtime dependencies injected into `haldir-http`.
@@ -180,7 +164,15 @@ impl<T> Deref for SnapshotRef<T> {
 }
 
 #[derive(Clone)]
-pub(crate) struct HttpState {
+pub(crate) struct HttpState(Arc<HttpStateInner>);
+
+impl Deref for HttpState {
+    type Target = HttpStateInner;
+    #[inline]
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+pub(crate) struct HttpStateInner {
     pub(crate) config: Arc<ArcSwap<HttpConfigSnapshot>>,
     pub(crate) reload_mu: Arc<Mutex<()>>,
     pub(crate) upstream_url: Option<String>,
@@ -228,6 +220,7 @@ pub(crate) struct HttpState {
 }
 
 impl HttpState {
+    pub(crate) fn new(inner: HttpStateInner) -> Self { Self(Arc::new(inner)) }
     #[inline] pub(crate) fn snapshot(&self) -> Guard<Arc<HttpConfigSnapshot>> { self.config.load() }
     #[inline] pub(crate) fn policy(&self) -> SnapshotRef<HaldirConfig> { SnapshotRef { guard: self.config.load(), project: |s| &s.policy } }
     #[inline] pub(crate) fn canary_engine(&self) -> SnapshotRef<CanaryEngine> { SnapshotRef { guard: self.config.load(), project: |s| &s.canary_engine } }

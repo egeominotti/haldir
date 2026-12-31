@@ -224,7 +224,7 @@ fn same_origin_relative<'a>(raw_href: &'a str, allowed_origin: &str) -> Option<&
         else if raw_href.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) { 8 }
         else { return None };
     let (allowed, href_origin) = (parse_origin(allowed_origin)?, parse_origin(raw_href)?);
-    if !(allowed.scheme.as_deref().is_none_or(|s| href_origin.scheme.as_deref() == Some(s))
+    if !(allowed.scheme.is_none_or(|s| href_origin.scheme == Some(s))
         && allowed.host == href_origin.host
         && allowed.port.is_none_or(|p| href_origin.port == Some(p)))
     {

@@ -134,16 +134,36 @@ fn blank_at(tail: &str) -> (Option<char>, usize) {
     }
 }
 
+fn next_cached(input: &str, needle: char, from: usize, slot: &mut Option<usize>) -> Option<usize> {
+    if let Some(pos) = *slot
+        && pos < from
+    {
+        *slot = input.get(from..).and_then(|t| t.find(needle)).map(|r| from.saturating_add(r));
+    }
+    *slot
+}
+
 /// Decodes `\t`, `\n`, `\r` and [`BLANK_ENTITIES`]. The result is checked in addition to the text
 /// it came from, so decoding a blank can add a finding but never hide one.
-fn decode_blanks(input: &str) -> Option<String> {
+fn decode_blanks_from(
+    input: &str,
+    mut next_bs: Option<usize>,
+    mut next_amp: Option<usize>,
+) -> Option<String> {
+    if next_bs.is_none() && next_amp.is_none() {
+        return None;
+    }
     let mut out: Option<String> = None;
     let (mut copied, mut idx) = (0usize, 0usize);
-    while let Some(tail) = input.get(idx..)
-        && let Some(rel) = tail.find(['\\', '&'])
-    {
-        idx = idx.saturating_add(rel);
-        let (decoded, len) = blank_at(tail.get(rel..).unwrap_or(""));
+    while let Some(pos) = match (
+        next_cached(input, '\\', idx, &mut next_bs),
+        next_cached(input, '&', idx, &mut next_amp),
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    } {
+        idx = pos;
+        let (decoded, len) = blank_at(input.get(idx..).unwrap_or(""));
         let next = idx.saturating_add(len);
         if let Some(ch) = decoded {
             let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
@@ -163,30 +183,40 @@ pub(super) fn check_normalized_views<E>(
     lower: &str,
     mut check: impl FnMut(&str) -> Result<(), E>,
 ) -> Result<(), E> {
-    if !lower.contains('\\') && !lower.contains('&') {
+    let (bs0, amp0) = (lower.find('\\'), lower.find('&'));
+    if bs0.is_none() && amp0.is_none() {
         return Ok(());
     }
-    if let Some(blanks) = decode_blanks(lower) {
+    if let Some(blanks) = decode_blanks_from(lower, bs0, amp0) {
         check(&blanks)?;
     }
-    let mut check = |view: &str| {
-        check(view)?;
-        decode_blanks(view).map_or(Ok(()), |blanks| check(&blanks))
-    };
+    let (mut has_bs, mut has_amp) = (bs0.is_some(), amp0.is_some());
     let mut current = Cow::Borrowed(lower);
     for _ in 0..MAX_ESCAPE_PASSES {
         let mut pass_changed = false;
-        if current.contains('&')
+        if has_amp
             && let Some(decoded) = decode_html_entities_lenient_lower(&current)
         {
+            let (d_bs, d_amp) = (decoded.find('\\'), decoded.find('&'));
             check(&decoded)?;
+            if let Some(blanks) = decode_blanks_from(&decoded, d_bs, d_amp) {
+                check(&blanks)?;
+            }
+            has_bs = d_bs.is_some();
+            has_amp = d_amp.is_some();
             pass_changed = true;
             current = Cow::Owned(decoded);
         }
-        if current.contains('\\')
+        if has_bs
             && let Some(next) = decode_escapes_once(&current)
         {
+            let (n_bs, n_amp) = (next.find('\\'), next.find('&'));
             check(&next)?;
+            if let Some(blanks) = decode_blanks_from(&next, n_bs, n_amp) {
+                check(&blanks)?;
+            }
+            has_bs = n_bs.is_some();
+            has_amp = n_amp.is_some();
             pass_changed = true;
             current = Cow::Owned(next);
         }

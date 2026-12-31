@@ -38,7 +38,7 @@ Prebuilt release artifacts (`SHA256SUMS` and Sigstore build provenance attestati
 1. Download and inspect the pinned release tag before running any installer:
 
 ```bash
-TAG=v0.3.20   # the release that you install
+TAG=v0.3.21   # the release that you install
 curl -fsSLO "https://github.com/egeominotti/haldir/releases/download/${TAG}/install.sh"
 less install.sh
 sh install.sh --version "$TAG" --verify-attestation

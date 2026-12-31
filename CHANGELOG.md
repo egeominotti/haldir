@@ -5,6 +5,24 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.21] - 2026-12-31
+
+Profile-guided hot-path optimizations (verified BEFORE vs AFTER across all 4 hardware pillars on an ephemeral 16-vCPU Proxmox KVM Linux 6.12 VM) and two CLI correctness fixes uncovered during 16-core Linux testing. Zero behavior or security-invariant regressions.
+
+### Performance (Proxmox KVM `before-0320` -> `after-0321-v2`)
+
+- **`PassiveOnlySanitizer` `2.31x` faster (`57,360.6 -> 24,829.1 ns/op`, `-56.7%`):**
+  - Switched `commands_prefilter::PREFILTER` from `find_overlapping_iter` (scalar DFA) to `MatchKind::LeftmostLongest` + `find_iter` (hardware AVX2 Teddy SIMD) over the 24 canonical forbidden-command patterns with exact parity across the full attack corpus.
+  - Replaced quadratic rescans in `escape::decode_blanks_from`, `url_scan::check_protocol_relative_urls`, and `commands_prefilter::strip_token_quote_pairs_once` with O(N) cached SIMD `memchr` cursors, O(1) nested-quote pass-2 skipping, and deduplicated `\`/`&` scans across escape passes.
+  - Borrowed lowercase origins/authorities zero-alloc via `Cow<'a, str>` in `tarpit::urls::{parse_origin, parse_authority}` (eliminating `2,000 / 2,000` `parse_origin` heap allocations) and fast-pathed `AuthorityTail::other_host` on normal `https://host/path` URLs.
+  - Micro-harness `perf stat` hardware vPMU delta: **cycles `-44.5%`** (`4.41B -> 2.45B`), **instructions `-30.6%`**, **branches `-48.6%`**, **IPC `3.82 -> 4.77`**, **user CPU `-46.3%`** (`0.777s -> 0.417s`); deterministic `callgrind` **Ir `-25.7%`** (`1,006.2M -> 747.3M`).
+- **Live HTTP per-request `HttpState` overhead eliminated:** Wrapped all 40 fields of `HttpState` inside a single `Arc<HttpStateInner>` (`Deref<Target = HttpStateInner>`), removing per-request `drop_glue<HttpState>` (`1.65% -> 0.00%`) and ~1.2 KiB `memcpy`/atomic refcount churn on every Axum request (`-2.7%` live daemon CPU cycles, `-0.5%` RSS).
+
+### Fixed
+
+- **CLI `haldir bans ban-cidr` same-millisecond re-ban race:** When `haldir unban` and `haldir bans ban-cidr` executed inside the same wall-clock millisecond on fast multi-core hosts, `is_overtaken_by_unban` (an intentional `HaldirRelease.tla` invariant) could mask the newly created ban. `ops_cidr.rs` now inspects existing unban tombstones via `SqliteStore::load_unbans` and waits past the conflicting millisecond before issuing the new CIDR ban.
+- **CLI `haldir check` `#` fragment parity with live ForwardAuth:** Aligned `haldir check` URI splitting (`split_uri_path_query`, `strip_http_origin`) and raw `#`-containing canonical fallback with `haldir-http/src/auth_check.rs`, backed by a Zero-Mock regression test (`audit_v0320_cli_top.rs`).
+
 ## [0.3.20] - 2026-12-31
 
 Full multi-agent production hardening audit across all 15 Rust crates, reverse-proxy templates, installer, Docker Compose, fuzz targets, TLA+ trace refinement, and CI/release workflows, followed by an independent adversarial second-pass review of every change. Over 90 verified defects closed, each backed by Zero-Mock regression tests.
