@@ -53,18 +53,22 @@ jobs:
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             rustflags: "-C relocation-model=pic -C force-unwind-tables=no -Z unstable-options -C panic=immediate-abort -Z location-detail=none -C link-arg=-fuse-ld=lld -C link-arg=-Wl,-z,relro,-z,now,--gc-sections,--icf=safe"
+            pgo_gen_rustflags: "-C relocation-model=pic -C link-arg=-fuse-ld=lld"
           - artifact: haldir-linux-arm64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             rustflags: "-C relocation-model=pic -C force-unwind-tables=no -Z unstable-options -C panic=immediate-abort -Z location-detail=none -C link-arg=-fuse-ld=lld -C link-arg=-Wl,-z,relro,-z,now,--gc-sections,--icf=safe"
+            pgo_gen_rustflags: "-C relocation-model=pic -C link-arg=-fuse-ld=lld"
           - artifact: haldir-linux-x64-musl
             os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             rustflags: "-C target-feature=+crt-static -C relocation-model=pic -C force-unwind-tables=no -Z unstable-options -C panic=immediate-abort -Z location-detail=none -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--gc-sections,--icf=safe"
+            pgo_gen_rustflags: "-C target-feature=+crt-static -C relocation-model=pic -C link-arg=-fuse-ld=lld"
           - artifact: haldir-linux-arm64-musl
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             rustflags: "-C target-feature=+crt-static -C relocation-model=pic -C force-unwind-tables=no -Z unstable-options -C panic=immediate-abort -Z location-detail=none -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--gc-sections,--icf=safe"
+            pgo_gen_rustflags: "-C target-feature=+crt-static -C relocation-model=pic -C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -90,24 +94,46 @@ jobs:
         with:
           toolchain: nightly
           targets: ${{ matrix.target }}
-          components: rust-src
+          components: rust-src, llvm-tools
 
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-buildstd-${{ matrix.artifact }}
           cache-on-failure: true
 
-      - name: Build release binary (build-std optimize_for_size + immediate-abort + XDP + hardened linker)
+      - name: Generate PGO profile data (instrumented build + TCP/UDS/WAF/sim training workload)
         env:
-          RUSTFLAGS: ${{ matrix.rustflags }}
           CFLAGS: "-Os -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections"
           CXXFLAGS: "-Os -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections"
           LIBSQLITE3_FLAGS: "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_JSON1 -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_STAT4 -USQLITE_SOUNDEX -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_PROGRESS_CALLBACK -DSQLITE_OMIT_SHARED_CACHE"
         run: |
-          cargo +nightly build --release \
-            -Z build-std=std,panic_abort \
-            -Z build-std-features=optimize_for_size \
-            -p haldir-cli --features ebpf --target ${{ matrix.target }}
+          PGO_DIR="${RUNNER_TEMP}/pgo-${{ matrix.artifact }}"
+          rm -rf "$PGO_DIR" && mkdir -p "$PGO_DIR"
+          LLVM_PROFDATA="$(find "$(rustc +nightly --print sysroot)" -name llvm-profdata -type f | head -n 1)"
+          test -x "$LLVM_PROFDATA"
+          CARGO_TARGET_DIR="${RUNNER_TEMP}/pgo-target" \
+          RUSTFLAGS="${{ matrix.pgo_gen_rustflags }} -C profile-generate=${PGO_DIR}" \
+            cargo +nightly build --release \
+              -p haldir-cli --features ebpf --target ${{ matrix.target }}
+          bash scripts/pgo-train.sh \
+            "${RUNNER_TEMP}/pgo-target/${{ matrix.target }}/release/haldir" \
+            "$PGO_DIR" \
+            "$LLVM_PROFDATA"
+          rm -rf "${RUNNER_TEMP}/pgo-target"
+
+      - name: Build release binary (PGO + build-std optimize_for_size + immediate-abort + XDP + hardened linker)
+        env:
+          CFLAGS: "-Os -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections"
+          CXXFLAGS: "-Os -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections"
+          LIBSQLITE3_FLAGS: "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_JSON1 -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_STAT4 -USQLITE_SOUNDEX -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_PROGRESS_CALLBACK -DSQLITE_OMIT_SHARED_CACHE"
+        run: |
+          PGO_PROFDATA="${RUNNER_TEMP}/pgo-${{ matrix.artifact }}/merged.profdata"
+          test -s "$PGO_PROFDATA"
+          RUSTFLAGS="${{ matrix.rustflags }} -C profile-use=${PGO_PROFDATA}" \
+            cargo +nightly build --release \
+              -Z build-std=std,panic_abort \
+              -Z build-std-features=optimize_for_size \
+              -p haldir-cli --features ebpf --target ${{ matrix.target }}
           git diff --exit-code Cargo.lock
 
       - name: Smoke-check, verify ELF hardening, and package flat release tarball

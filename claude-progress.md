@@ -2,6 +2,17 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Data-Plane `/_haldir/check` 2× Speedup, Unix Domain Socket & Release PGO (`v0.3.22`)
+
+Controlled Proxmox KVM A/B experiments (`VM 906`, 16-vCPU `--cpu host --balloon 0`, ASLR off, pinned cores `0-1`, `waf=true` + `exploit_traps=true` + `inject_web_canaries=true`, `VM 906` purged cleanly) delivered **`1.68×`** TCP throughput (`39,957 -> 67,036 req/s`, `p50 1.64 -> 0.98 ms`) and **`1.98×`** via Unix Domain Socket (`79,053 req/s`, `p50 0.832 ms`), with `-1.9 MiB` RSS and `-52%` to `-82%` cache-misses.
+
+- **Keep ONLY what proves a real win on hardware.** Every stage was measured isolated back-to-back:
+  - Kept: dedicated synchronous HTTP/1.1 `CheckService` (`+26.5%` with `haldir-http O3`), single-pass WAF `byte_flags` + lazy `only_words` + `TokenRing::has_trigger` + zero-alloc `visit_cookie_values` (`+12.2%`), `exploit_traps` dotless fast paths + deferred `is_file_browser_path` + 1-pass `with_readable_pairs` (`+5.1%`), `hyper`/`http`/`httparse`/`bytes` `opt-level = 3` (`+7.3%`, `-15.9%` cache-misses, `+90 KiB` ELF), native Release PGO (`+5.0%`, `-23.5%` cache-misses, `14.69 MiB` ELF), and hardened Unix Domain Socket `http.check_unix_socket` (`+17.3%` over TCP, `-59.1%` cache-misses).
+  - Rejected: `-C target-cpu=x86-64-v3` on `haldir` (`+0.65%`–`+1.17%`), external musl allocator (`tikv-jemallocator` is already enabled on `musl`, matching `glibc` within `0.6%` at `-4.4 MiB` RSS), and `tokio`/`hyper-util`/`haldir-enforce` `opt-level = 3` (`+1.89%` RPS at `+25.8%` cache-misses and `+396 KiB` RSS).
+- **Unix socket directories need `0750` (not `0700`) and Landlock `rw_paths`.** `sandbox_landlock.rs` creates missing `group_socket_dirs` at `0750`, `sandbox.rs` grants `rw_paths` on `http.check_unix_socket`'s parent before Tokio starts, and `install.sh` sets `RuntimeDirectory=haldir` + `RuntimeDirectoryMode=0750` so Nginx/Caddy workers in group `haldir` can reach `/run/haldir/check.sock` (`0660`).
+- **Nginx `return 200` runs in `NGX_HTTP_REWRITE_PHASE` before `auth_request`.** Always test real Nginx `auth_request` against a real `proxy_pass` upstream and assert `haldir_check_decisions_total` increments.
+- **PGO with `-Z build-std=std,panic_abort` + `panic=immediate-abort`:** Run Stage 1 (`-C profile-generate`) on standard `cargo +nightly --release` into `${RUNNER_TEMP}/pgo-target` (so LLVM `profiler_builtins` flushes `.profraw` cleanly on `SIGTERM`), merge with `llvm-profdata`, then run Stage 2 (`-C profile-use`) with the full `-Z build-std=optimize_for_size` + `panic=immediate-abort` + hardened linker flags.
+
 ## Proxmox KVM Verification & Hot-Path Optimization (`v0.3.21`)
 
 All 4 Proxmox KVM Linux `6.12` verification suites (`D01..D19` `32/32`, `S01..S11` `11/11`, 6-VM `K_6` PQ Mesh `C01..C14` `14/14`, 8-Backend Polyglot + 180s Monster APT Chaos Siege `P01..P08` `8/8`) plus a fresh Debian 13 end-to-end live attack demo and exhaustive 16-core workspace/CLI testing passed, followed by a 4-pillar Proxmox KVM BEFORE/AFTER profiling pass (`before-0320` -> `after-0321-v2`).

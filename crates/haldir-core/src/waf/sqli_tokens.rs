@@ -38,8 +38,8 @@ pub(super) struct TokenRing {
     pub(super) open_stack: bool,
     /// So has a `union`, with nothing but parentheses behind it.
     pub(super) open_union: bool,
-    /// The input is nothing but words and years, without another number, a comma, a parenthesis or a comment.
-    pub(super) only_words: bool,
+    /// At least one token/tag required by `match_sqli_tokens` has entered the ring.
+    pub(super) has_trigger: bool,
     /// The last token is a string that lacks its closing quote.
     pub(super) ends_open: bool,
     /// The comment at the end is `/* with words */`, as in a program.
@@ -55,18 +55,34 @@ pub(super) fn number_tag(digits: Option<&[u8]>) -> TokTag {
     }
 }
 
+/// Whether `input` is nothing but words and years, without another number, comma, paren, or comment.
+pub(super) fn is_only_words(input: &[u8]) -> bool {
+    let is_word = |word: &[u8]| word.iter().all(|b| !b.is_ascii() || b.is_ascii_alphabetic()) || number_tag(Some(word)) == TokTag::Year;
+    input.split(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'.')).all(is_word)
+}
+
 impl TokenRing {
-    pub(super) fn new(quoted: bool, input: &[u8]) -> Self {
+    pub(super) fn new(quoted: bool) -> Self {
         let (toks, tags) = ([SqlTok::Ident; RING_CAP], [TokTag::None; RING_CAP]);
-        let is_word = |word: &[u8]| word.iter().all(|b| !b.is_ascii() || b.is_ascii_alphabetic()) || number_tag(Some(word)) == TokTag::Year;
-        let only_words = input.split(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'.')).all(is_word);
-        Self { toks, tags, len: 0, quoted, lead: true, dropped: None, open_stack: false, open_union: false, only_words, ends_open: false, has_remark: false, caret_joins: false }
+        Self { toks, tags, len: 0, quoted, lead: true, dropped: None, open_stack: false, open_union: false, has_trigger: false, ends_open: false, has_remark: false, caret_joins: false }
     }
 
     pub(super) fn push(&mut self, tok: SqlTok, tag: TokTag) {
         if tok == SqlTok::Comment && self.len > 0 && self.toks.get(self.len - 1) == Some(&SqlTok::Comment) {
             return;
         }
+        self.has_trigger |= matches!(tok, SqlTok::Union | SqlTok::Select | SqlTok::LogicOp)
+            || matches!(
+                tag,
+                TokTag::HighRiskFunc
+                    | TokTag::SleepFunc
+                    | TokTag::BenchFunc
+                    | TokTag::Waitfor
+                    | TokTag::Into
+                    | TokTag::Order
+                    | TokTag::Case
+                    | TokTag::StackedVerb
+            );
         if let (Some(ts), Some(gs)) = (self.toks.get_mut(self.len), self.tags.get_mut(self.len)) {
             *ts = tok;
             *gs = tag;

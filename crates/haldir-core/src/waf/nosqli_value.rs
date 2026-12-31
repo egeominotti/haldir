@@ -1,3 +1,4 @@
+use super::byte_flags::{F_DOLLAR, F_LBRACE};
 use super::xxe_ssti_nosqli::NOSQL_OPERATORS;
 
 /// Detects inline JSON-encoded NoSQL operator payloads inside string/query values
@@ -5,8 +6,8 @@ use super::xxe_ssti_nosqli::NOSQL_OPERATORS;
 ///
 /// A GraphQL query declares its variables in the same form, `query P($first: Int!, $where: W)`.
 /// They stand between round brackets and have a type for a value.
-pub(super) fn detect_syntactic_nosqli_value(input: &[u8]) -> Option<&'static str> {
-    if input.len() < 7 || !input.contains(&b'$') || !input.contains(&b'{') {
+pub(super) fn detect_syntactic_nosqli_value(input: &[u8], flags: u16) -> Option<&'static str> {
+    if input.len() < 7 || (flags & (F_DOLLAR | F_LBRACE)) != (F_DOLLAR | F_LBRACE) {
         return None;
     }
     // One bit for each open bracket, the innermost one last, set if it is round.

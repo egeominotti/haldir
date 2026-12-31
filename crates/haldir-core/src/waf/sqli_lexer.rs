@@ -1,3 +1,4 @@
+use super::byte_flags::{F_DQUOTE, F_SQUOTE};
 use super::sqli_dialect::{Conditional, Dialect, Disputed, in_each_dialect};
 use super::sqli_grammar::match_sqli_tokens;
 use super::sqli_probes::{caret_joins_a_value, ends_in_comment, is_asking_call, is_field_name};
@@ -7,10 +8,10 @@ use super::sqli_words::{counts_rows, is_method, qualifier};
 use super::xss_shell_lexer::eq_ci;
 
 /// Detects high-precision grammatical SQL injection across raw and quote-break parse contexts.
-pub(super) fn detect_syntactic_sqli(input: &[u8]) -> Option<&'static str> {
+pub(super) fn detect_syntactic_sqli(input: &[u8], flags: u16) -> Option<&'static str> {
     if input.len() < 4 { return None; }
-    if ends_in_comment(input) { return Some("sqli:cut_off_query"); }
-    let (has_single, has_double) = (input.contains(&b'\''), input.contains(&b'"'));
+    let (has_single, has_double) = (flags & F_SQUOTE != 0, flags & F_DQUOTE != 0);
+    if (has_single || has_double) && ends_in_comment(input) { return Some("sqli:cut_off_query"); }
     in_each_dialect(|dialect, met| {
         let scan = |initial_quote| scan_context(input, dialect, met, initial_quote);
         scan(None)
@@ -21,7 +22,7 @@ pub(super) fn detect_syntactic_sqli(input: &[u8]) -> Option<&'static str> {
 }
 
 fn scan_context(input: &[u8], dialect: Dialect, met: &Disputed, initial_quote: Option<u8>) -> Option<&'static str> {
-    let mut ring = TokenRing::new(initial_quote.is_some(), input);
+    let mut ring = TokenRing::new(initial_quote.is_some());
     let (mut i, mut in_conditional) = (0usize, false);
     let (mut last_number, mut word): (&[u8], &[u8]) = (&[], &[]);
 
@@ -66,7 +67,7 @@ fn scan_context(input: &[u8], dialect: Dialect, met: &Disputed, initial_quote: O
             let tag = if dialect.has(tag) { tag } else { TokTag::None };
             if t == SqlTok::Number { last_number = word; }
             if ring.is_full() {
-                if let Some(fp) = match_sqli_tokens(&mut ring) {
+                if let Some(fp) = match_sqli_tokens(&mut ring, input) {
                     return Some(fp);
                 }
                 ring.slide_tail();
@@ -75,7 +76,7 @@ fn scan_context(input: &[u8], dialect: Dialect, met: &Disputed, initial_quote: O
         }
     }
     look_at_end(&mut ring, input, word, initial_quote);
-    match_sqli_tokens(&mut ring)
+    match_sqli_tokens(&mut ring, input)
 }
 
 /// Tells a comment that cuts off the rest of a statement (`users-- -`, `users-- wXyZ` as sqlmap
@@ -184,44 +185,58 @@ fn lex_word(input: &[u8], i: usize) -> (Option<SqlTok>, TokTag, usize) {
 
 /// `dbms_pipe.receive_message(…)` in Oracle and `xp_cmdshell '…'` in SQL Server.
 fn is_database_package(word: &[u8], after: &[u8]) -> bool {
+    let Some(&first) = word.first() else { return false };
+    if word.len() < 8 || !matches!(first | 0x20, b'd' | b'u' | b'x') {
+        return false;
+    }
     let is = |names: &[&[u8]]| names.iter().any(|n| eq_ci(word, n));
     (after.first() == Some(&b'.') && is(&[b"dbms_pipe", b"dbms_lock", b"dbms_ldap", b"utl_inaddr", b"utl_http"]))
         || (after.trim_ascii_start().first() == Some(&b'\'') && is(&[b"xp_cmdshell", b"xp_dirtree"]))
 }
 
 fn classify_word(w: &[u8]) -> (SqlTok, TokTag) {
-    if eq_ci(w, b"union") { return (SqlTok::Union, TokTag::None); }
-    if eq_ci(w, b"select") { return (SqlTok::Select, TokTag::None); }
-    if eq_ci(w, b"and") || eq_ci(w, b"or") { return (SqlTok::LogicOp, TokTag::None); }
-    if eq_ci(w, b"xor") { return (SqlTok::LogicOp, TokTag::Xor); }
-    if eq_ci(w, b"like") { return (SqlTok::CompOp, TokTag::Like); }
-    if eq_ci(w, b"rlike") || eq_ci(w, b"regexp") { return (SqlTok::CompOp, TokTag::None); }
-    if eq_ci(w, b"all") || eq_ci(w, b"distinct") { return (SqlTok::Keyword, TokTag::All); }
-    if eq_ci(w, b"waitfor") { return (SqlTok::Keyword, TokTag::Waitfor); }
-    if eq_ci(w, b"delay") { return (SqlTok::Keyword, TokTag::Delay); }
-    if eq_ci(w, b"into") { return (SqlTok::Keyword, TokTag::Into); }
-    if eq_ci(w, b"outfile") || eq_ci(w, b"dumpfile") { return (SqlTok::Keyword, TokTag::Outfile); }
-    if eq_ci(w, b"from") { return (SqlTok::Keyword, TokTag::From); }
-    if eq_ci(w, b"set") { return (SqlTok::Keyword, TokTag::Set); }
-    if eq_ci(w, b"not") { return (SqlTok::Keyword, TokTag::Not); }
-    if eq_ci(w, b"true") || eq_ci(w, b"false") || eq_ci(w, b"null") { return (SqlTok::Keyword, TokTag::BoolLit); }
-    if [b"table".as_slice(), b"database", b"schema", b"index"].iter().any(|p| eq_ci(w, p)) {
-        return (SqlTok::Keyword, TokTag::TableObj);
+    let Some(&first) = w.first() else { return (SqlTok::Ident, TokTag::None) };
+    match (w.len(), first | 0x20) {
+        (2, b'b') if eq_ci(w, b"by") => (SqlTok::Ident, TokTag::By),
+        (2, b'o') if eq_ci(w, b"or") => (SqlTok::LogicOp, TokTag::None),
+        (3, b'a') if eq_ci(w, b"and") => (SqlTok::LogicOp, TokTag::None),
+        (3, b'a') if eq_ci(w, b"all") => (SqlTok::Keyword, TokTag::All),
+        (3, b'n') if eq_ci(w, b"not") => (SqlTok::Keyword, TokTag::Not),
+        (3, b's') if eq_ci(w, b"set") => (SqlTok::Keyword, TokTag::Set),
+        (3, b'x') if eq_ci(w, b"xor") => (SqlTok::LogicOp, TokTag::Xor),
+        (4, b'c') if eq_ci(w, b"case") => (SqlTok::Ident, TokTag::Case),
+        (4, b'd') if eq_ci(w, b"drop") => (SqlTok::Keyword, TokTag::StackedVerb),
+        (4, b'e') if eq_ci(w, b"exec") => (SqlTok::Keyword, TokTag::StackedVerb),
+        (4, b'f') if eq_ci(w, b"from") => (SqlTok::Keyword, TokTag::From),
+        (4, b'i') if eq_ci(w, b"into") => (SqlTok::Keyword, TokTag::Into),
+        (4, b'l') if eq_ci(w, b"like") => (SqlTok::CompOp, TokTag::Like),
+        (4, b'n') if eq_ci(w, b"null") => (SqlTok::Keyword, TokTag::BoolLit),
+        (4, b't') if eq_ci(w, b"true") => (SqlTok::Keyword, TokTag::BoolLit),
+        (4, b'w') if eq_ci(w, b"when") => (SqlTok::Ident, TokTag::When),
+        (5, b'd') if eq_ci(w, b"delay") => (SqlTok::Keyword, TokTag::Delay),
+        (5, b'f') if eq_ci(w, b"false") => (SqlTok::Keyword, TokTag::BoolLit),
+        (5, b'g') if eq_ci(w, b"group") => (SqlTok::Ident, TokTag::Order),
+        (5, b'i') if eq_ci(w, b"index") => (SqlTok::Keyword, TokTag::TableObj),
+        (5, b'o') if eq_ci(w, b"order") => (SqlTok::Ident, TokTag::Order),
+        (5, b'r') if eq_ci(w, b"rlike") => (SqlTok::CompOp, TokTag::None),
+        (5, b't') if eq_ci(w, b"table") => (SqlTok::Keyword, TokTag::TableObj),
+        (5, b'u') if eq_ci(w, b"union") => (SqlTok::Union, TokTag::None),
+        (6, b'd') if eq_ci(w, b"delete") => (SqlTok::Keyword, TokTag::StackedVerb),
+        (6, b'i') if eq_ci(w, b"insert") => (SqlTok::Keyword, TokTag::StackedVerb),
+        (6, b'r') if eq_ci(w, b"regexp") => (SqlTok::CompOp, TokTag::None),
+        (6, b's') if eq_ci(w, b"select") => (SqlTok::Select, TokTag::None),
+        (6, b's') if eq_ci(w, b"schema") => (SqlTok::Keyword, TokTag::TableObj),
+        (6, b'u') if eq_ci(w, b"update") => (SqlTok::Keyword, TokTag::StackedVerb),
+        (7, b'd') if eq_ci(w, b"declare") => (SqlTok::Keyword, TokTag::StackedVerb),
+        (7, b'e') if eq_ci(w, b"execute") => (SqlTok::Keyword, TokTag::StackedVerb),
+        (7, b'o') if eq_ci(w, b"outfile") => (SqlTok::Keyword, TokTag::Outfile),
+        (7, b'w') if eq_ci(w, b"waitfor") => (SqlTok::Keyword, TokTag::Waitfor),
+        (8, b'd') if eq_ci(w, b"distinct") => (SqlTok::Keyword, TokTag::All),
+        (8, b'd') if eq_ci(w, b"dumpfile") => (SqlTok::Keyword, TokTag::Outfile),
+        (8, b'd') if eq_ci(w, b"database") => (SqlTok::Keyword, TokTag::TableObj),
+        (8, b't') if eq_ci(w, b"truncate") => (SqlTok::Keyword, TokTag::StackedVerb),
+        _ => (SqlTok::Ident, TokTag::None),
     }
-    if [b"drop".as_slice(), b"insert", b"update", b"delete", b"exec", b"execute", b"declare", b"truncate"]
-        .iter()
-        .any(|p| eq_ci(w, p))
-    {
-        return (SqlTok::Keyword, TokTag::StackedVerb);
-    }
-    let tag = match w.len() {
-        2 if eq_ci(w, b"by") => TokTag::By,
-        4 if eq_ci(w, b"case") => TokTag::Case,
-        4 if eq_ci(w, b"when") => TokTag::When,
-        5 if eq_ci(w, b"order") || eq_ci(w, b"group") => TokTag::Order,
-        _ => TokTag::None,
-    };
-    (SqlTok::Ident, tag)
 }
 
 /// Notes what `last`, the end of the input, says about the whole. Inlined, it slows down the loop over the tokens.

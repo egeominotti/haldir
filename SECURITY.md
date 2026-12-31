@@ -38,7 +38,7 @@ Prebuilt release artifacts (`SHA256SUMS` and Sigstore build provenance attestati
 1. Download and inspect the pinned release tag before running any installer:
 
 ```bash
-TAG=v0.3.21   # the release that you install
+TAG=v0.3.22   # the release that you install
 curl -fsSLO "https://github.com/egeominotti/haldir/releases/download/${TAG}/install.sh"
 less install.sh
 sh install.sh --version "$TAG" --verify-attestation
@@ -54,7 +54,7 @@ gh attestation verify <haldir-archive.tar.gz> --repo egeominotti/haldir
 
 ## Production Deployment Hardening Checklist
 
-- [ ] **Separate data-plane and control-plane listeners**: Bind `http.check_listen_addr` (`127.0.0.1:9091`, `/_haldir/check` only) separately from `http.admin_listen_addr` (`127.0.0.1:9090`, `/metrics`, `/_haldir/ingest/canary-trip`, `/_haldir/ingest/waf-alert`). Keep both on loopback or a private management interface—never expose either publicly.
+- [ ] **Separate data-plane and control-plane listeners**: Bind `http.check_listen_addr` (`127.0.0.1:9091`, `/_haldir/check` only) and/or `http.check_unix_socket` (`/run/haldir/check.sock`, mode `0660`) separately from `http.admin_listen_addr` (`127.0.0.1:9090`, `/metrics`, `/_haldir/ingest/canary-trip`, `/_haldir/ingest/waf-alert`). Keep all internal listeners on loopback, Unix sockets, or a private management interface—never expose them publicly.
 - [ ] **Read proxy decisions from upstream headers only**: In Nginx/Caddy/Traefik/Envoy/HAProxy, branch on the auth response header (e.g., `$upstream_http_x_haldir_action`), never client-supplied request headers.
 - [ ] **Run as non-root with minimal privileges**:
   - **Container (`docker-compose.yml` / `Dockerfile`)**: Distroless `USER 65532:65532`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, and loopback-only host bindings for `9090` and `9091`.

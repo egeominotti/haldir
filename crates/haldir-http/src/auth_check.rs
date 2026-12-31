@@ -2,9 +2,11 @@ use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr};
 
 use axum::Router;
+use axum::body::Body;
 use axum::extract::{Extension, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
-use axum::response::{IntoResponse, Response};
+use axum::http::header::LINK;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use axum::response::Response;
 use axum::routing::{any, get};
 use haldir_core::{ActorKey, CanaryMatch, CanonicalError, CoreEffect, Observation, normalize_path_cow};
 use haldir_enforce::BanVerdict;
@@ -14,10 +16,10 @@ use crate::admin_guard::admin_security_guard;
 use crate::admin_ops::{handle_healthz, handle_readyz, mount_control_admin_routes};
 use crate::audit_log::{AuditRequest, audit_method};
 use crate::context::{
-    extract_all_credential_hashes, resolve_request_context, split_uri_path_query,
+    extract_all_credential_hashes, resolve_request_context_with_policy, split_uri_path_query,
 };
 use crate::decisions::count_decision;
-use crate::header_text::scan_request;
+use crate::header_text::{scan_request_pairs, with_readable_pairs};
 use crate::http_guards::{bad_request_close_response, has_dropped_segments, has_malicious_hop_by_hop_connection, is_uri_unread, refuse};
 use crate::note::note_banned_key;
 use crate::persist::{evaluate_and_apply, now_unix_ms};
@@ -27,18 +29,15 @@ use crate::proxy_headers::{
 };
 use crate::proxy_warnings::{warn_unnamed_client, warn_untrusted_proxy};
 use crate::state::{HttpConfigSnapshot, HttpState, PeerInfo, RequestContext};
-use crate::stealth_bait::{attach_stealth_headers, mint_stealth_headers};
-use crate::waf_bridge::{detect_exploit_in_headers, exploit_trap_canary_match};
-use crate::zero_rule_waf::{Counted, maybe_handle_check_waf};
+use crate::stealth_bait::{HEADER_REQUEST_ID, mint_stealth_headers};
+use crate::waf_bridge::{detect_exploit_in_pairs, exploit_trap_canary_match};
+use crate::zero_rule_waf::{Counted, maybe_handle_check_waf_pairs};
 
 pub(crate) const HEADER_DECISION: &str = "x-haldir-decision";
 pub(crate) const HEADER_ACTION: &str = "x-haldir-action";
-const CHECK_PREFIX: &str = "/_haldir/check";
-
-/// Builds the isolated data-plane forward-auth router (`/_haldir/check*`, `/healthz`, `/readyz`).
-pub(crate) fn build_check_router(state: HttpState) -> Router {
-    check_routes().with_state(state)
-}
+const HEADER_DECISION_NAME: HeaderName = HeaderName::from_static(HEADER_DECISION);
+const HEADER_ACTION_NAME: HeaderName = HeaderName::from_static(HEADER_ACTION);
+pub(crate) const CHECK_PREFIX: &str = "/_haldir/check";
 
 /// Builds the isolated control-plane admin router (ingest, admin ops, `/metrics`, probes).
 pub(crate) fn build_control_admin_router(state: HttpState) -> Router {
@@ -67,22 +66,19 @@ fn check_routes() -> Router<HttpState> {
 }
 
 async fn handle_forward_auth_check(
-    State(state): State<HttpState>,
-    peer_ext: Option<Extension<PeerInfo>>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
+    State(state): State<HttpState>, peer_ext: Option<Extension<PeerInfo>>, method: Method, uri: Uri, headers: HeaderMap,
 ) -> Response {
-    let peer = peer_ext
-        .map(|ext| ext.0)
-        .unwrap_or(PeerInfo {
-            tcp_peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            proxy_v2_ip: None,
-        });
+    let peer = peer_ext.map(|ext| ext.0).unwrap_or(PeerInfo { tcp_peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED), proxy_v2_ip: None });
+    handle_check_sync(&state, peer, &method, &uri, &headers)
+}
+
+/// Synchronous entry point for `/_haldir/check*` shared by `CheckService` and admin fallback.
+pub(crate) fn handle_check_sync(
+    state: &HttpState, peer: PeerInfo, method: &Method, uri: &Uri, headers: &HeaderMap,
+) -> Response {
     let counted = Counted::default();
-    let check = |other_uri| evaluate_check(&state, peer, &method, &uri, &headers, other_uri, &counted);
-    let others = if uri.path() == CHECK_PREFIX { other_check_uris(&headers) } else { Some(Vec::new()) };
-    let Some(others) = others else {
+    let check = |other_uri| evaluate_check(state, peer, method, uri, headers, other_uri, &counted);
+    let Some(others) = (if uri.path() == CHECK_PREFIX { other_check_uris(headers) } else { Some(Vec::new()) }) else {
         return bad_request_close_response("too many different uri headers");
     };
     let refused = others.into_iter().filter_map(|other| check(Some(other)).ok()).find(|r| r.status() != StatusCode::OK);
@@ -115,7 +111,9 @@ fn evaluate_check(
         .map(|pq| pq.as_str())
         .and_then(|s| s.strip_prefix(CHECK_PREFIX))
         .filter(|rest| rest.starts_with('/'));
-    let mut ctx = resolve_request_context(peer, method.as_str(), headers, state);
+    let snap = state.snapshot();
+    let policy = &snap.policy;
+    let mut ctx = resolve_request_context_with_policy(peer, method.as_str(), headers, policy);
     let proxied = has_proxied_check_marker(suffix_uri, headers);
     if proxied && !ctx.trusted_peer {
         warn_untrusted_proxy(peer.tcp_peer);
@@ -163,42 +161,40 @@ fn evaluate_check(
         Err(_) => (Cow::Borrowed("/"), true),
     };
 
-    let snap = state.snapshot();
-    let engine = &snap.canary_engine;
-    let canary_match = scan_request(state, &snap, &canonical, query, headers).or_else(|| {
-        path_invalid
-            .then(|| engine.scan_raw_uri_segments(raw_path, query))
-            .flatten()
-    });
-    if let Some(canary_match) = canary_match {
-        return Ok(decision_from_canary(state, ctx.actor_key, canary_match, tarpit_status, request));
-    }
-
-    let policy = &snap.policy;
     let allowlisted = policy.is_allowlisted(ctx.client_ip);
-    if policy.http.wp_users_decoy
-        && !allowlisted
-        && !policy.shadow_mode
-        && crate::internal_api_bait::is_wp_users_enum_request(check_method, canonical.as_ref(), query, headers)
-    {
-        count_decision("tarpit");
-        return Ok(tarpit_response(tarpit_status));
-    }
-    if policy.http.exploit_traps
-        && !allowlisted
-        && let Some((kind, from_user_agent)) = detect_exploit_in_headers(&raw_uri, headers).or_else(|| {
-            (!path_invalid && raw_path.contains('#'))
-                .then(|| detect_exploit_in_headers(canonical.as_ref(), headers))
-                .flatten()
-        })
-    {
-        let enforce_actor = if from_user_agent { ActorKey::Ip(ctx.client_ip) } else { ctx.actor_key };
-        let canary_match = exploit_trap_canary_match(state, kind);
-        return Ok(decision_from_canary(state, enforce_actor, canary_match, tarpit_status, request));
-    }
-    if let Some(resp) = maybe_handle_check_waf(
-        state, &ctx, check_method, raw_path, query, headers, tarpit_status, counted,
-    ) {
+    let scan_resp = with_readable_pairs(headers, |pairs| {
+        let engine = &snap.canary_engine;
+        let canary_match = scan_request_pairs(state, &snap, &canonical, query, pairs).or_else(|| {
+            path_invalid.then(|| engine.scan_raw_uri_segments(raw_path, query)).flatten()
+        });
+        if let Some(canary_match) = canary_match {
+            return Some(decision_from_canary(state, ctx.actor_key.clone(), canary_match, tarpit_status, request));
+        }
+        if policy.http.wp_users_decoy
+            && !allowlisted
+            && !policy.shadow_mode
+            && crate::internal_api_bait::is_wp_users_enum_request(check_method, canonical.as_ref(), query, headers)
+        {
+            count_decision("tarpit");
+            return Some(tarpit_response(tarpit_status));
+        }
+        if policy.http.exploit_traps
+            && !allowlisted
+            && let Some((kind, from_user_agent)) = detect_exploit_in_pairs(&raw_uri, pairs).or_else(|| {
+                (!path_invalid && raw_path.contains('#'))
+                    .then(|| detect_exploit_in_pairs(canonical.as_ref(), pairs))
+                    .flatten()
+            })
+        {
+            let enforce_actor = if from_user_agent { ActorKey::Ip(ctx.client_ip) } else { ctx.actor_key.clone() };
+            let canary_match = exploit_trap_canary_match(state, kind);
+            return Some(decision_from_canary(state, enforce_actor, canary_match, tarpit_status, request));
+        }
+        maybe_handle_check_waf_pairs(
+            state, policy, &ctx, check_method, raw_path, query, pairs, tarpit_status, counted,
+        )
+    });
+    if let Some(resp) = scan_resp {
         return Ok(resp);
     }
 
@@ -261,37 +257,37 @@ fn decision_from_canary(
 }
 
 fn allow_response_with_bait(
-    node_secret: &[u8; 32],
-    snap: &HttpConfigSnapshot,
-    path: &str,
-    now_ms: u64,
-    attach_bait: bool,
+    node_secret: &[u8; 32], snap: &HttpConfigSnapshot, path: &str, now_ms: u64, attach_bait: bool,
 ) -> Response {
-    let mut resp = allow_response();
-    if attach_bait {
-        let bait = mint_stealth_headers(
-            node_secret, &snap.canary_engine, &snap.cached_web_bait, path, now_ms,
-        );
-        attach_stealth_headers(resp.headers_mut(), bait.link_header_value.as_ref(), bait.request_id_header_value.as_ref());
-    }
+    if !attach_bait { return allow_response(); }
+    let bait = mint_stealth_headers(node_secret, &snap.canary_engine, &snap.cached_web_bait, path, now_ms);
+    let mut resp = Response::new(Body::empty());
+    let headers = resp.headers_mut();
+    headers.reserve(4);
+    headers.insert(HEADER_DECISION_NAME, HeaderValue::from_static("allow"));
+    if let Some(hv) = bait.link_header_value { headers.insert(LINK, hv); }
+    if let Some(hv) = bait.request_id_header_value { headers.insert(HEADER_REQUEST_ID, hv); }
     resp
 }
 
 pub(crate) fn allow_response() -> Response {
-    (StatusCode::OK, [(HEADER_DECISION, HeaderValue::from_static("allow"))]).into_response()
+    let mut resp = Response::new(Body::empty());
+    resp.headers_mut().insert(HEADER_DECISION_NAME, HeaderValue::from_static("allow"));
+    resp
 }
 
 pub(crate) fn block_response() -> Response {
-    (StatusCode::FORBIDDEN, [(HEADER_DECISION, HeaderValue::from_static("block"))]).into_response()
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = StatusCode::FORBIDDEN;
+    resp.headers_mut().insert(HEADER_DECISION_NAME, HeaderValue::from_static("block"));
+    resp
 }
 
 pub(crate) fn tarpit_response(status: StatusCode) -> Response {
-    (
-        status,
-        [
-            (HEADER_DECISION, HeaderValue::from_static("tarpit")),
-            (HEADER_ACTION, HeaderValue::from_static("tarpit")),
-        ],
-    )
-        .into_response()
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = status;
+    let headers = resp.headers_mut();
+    headers.insert(HEADER_DECISION_NAME, HeaderValue::from_static("tarpit"));
+    headers.insert(HEADER_ACTION_NAME, HeaderValue::from_static("tarpit"));
+    resp
 }

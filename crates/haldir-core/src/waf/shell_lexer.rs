@@ -1,3 +1,4 @@
+use super::byte_flags::{F_AMP, F_BTICK, F_DOLLAR, F_SHELL_SEP};
 use super::graphql::Selections;
 use super::md_fence::code_block;
 use super::shell_run::{Place, is_command, is_piped_into_shell};
@@ -16,16 +17,18 @@ pub(super) const SUBST_CMDS: &[&[u8]] = &[
 ];
 
 /// Pure Sans-IO structural shell command injection detector (zero regex, 0% FP on prose/JSON).
-pub(super) fn detect_syntactic_shell(input: &[u8]) -> Option<&'static str> {
-    if input.len() < 4 { return None; }
-    if find_ci_subslice(input, b"${ifs}").is_some()
-        || find_ci_subslice(input, b"$ifs").is_some_and(|p| !input.get(p + 4).is_some_and(u8::is_ascii_alphanumeric))
-    {
-        return Some("shell:ifs_obfuscation");
+pub(super) fn detect_syntactic_shell(input: &[u8], flags: u16) -> Option<&'static str> {
+    if input.len() < 4 || flags & (F_DOLLAR | F_BTICK | F_SHELL_SEP | F_AMP) == 0 { return None; }
+    if flags & F_DOLLAR != 0 {
+        if find_ci_subslice(input, b"${ifs}").is_some()
+            || find_ci_subslice(input, b"$ifs").is_some_and(|p| !input.get(p + 4).is_some_and(u8::is_ascii_alphanumeric))
+        {
+            return Some("shell:ifs_obfuscation");
+        }
+        if scan_delimited_subst(input, b"$(", b')') { return Some("shell:cmd_subst"); }
     }
-    if scan_delimited_subst(input, b"$(", b')') { return Some("shell:cmd_subst"); }
-    if scan_delimited_subst(input, b"`", b'`') { return Some("shell:backtick_subst"); }
-    if scan_chained_commands(input) { return Some("shell:chained_cmd"); }
+    if flags & F_BTICK != 0 && scan_delimited_subst(input, b"`", b'`') { return Some("shell:backtick_subst"); }
+    if flags & (F_SHELL_SEP | F_AMP) != 0 && scan_chained_commands(input) { return Some("shell:chained_cmd"); }
     None
 }
 

@@ -5,7 +5,7 @@ use crate::actor::canonical_net;
 use crate::tarpit::{MazeTemplate, TarpitSinkMode};
 
 use super::ConfigError;
-use super::surfaces_validate::{addrs_conflict, validate_tls_pair};
+use super::surfaces_validate::{addrs_conflict, validate_tls_pair, validate_unix_socket_path};
 
 /// Reads networks in the form in which addresses are compared with them, without IPv4-mapped ones.
 fn canonical_nets<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<IpNet>, D::Error> {
@@ -23,6 +23,7 @@ pub struct HttpConfig {
     pub listen_addr: String,
     pub admin_listen_addr: String,
     pub check_listen_addr: Option<String>,
+    pub check_unix_socket: Option<String>,
     pub peer_listen_addr: Option<String>,
     #[serde(deserialize_with = "canonical_nets")]
     pub peer_allowed_cidrs: Vec<IpNet>,
@@ -67,6 +68,7 @@ impl Default for HttpConfig {
             listen_addr: "0.0.0.0:8080".to_owned(),
             admin_listen_addr: "127.0.0.1:9090".to_owned(),
             check_listen_addr: None,
+            check_unix_socket: None,
             peer_listen_addr: None,
             peer_allowed_cidrs: Vec::new(),
             peer_tls_cert_path: None,
@@ -139,6 +141,7 @@ impl HttpConfig {
                 });
             }
         }
+        validate_unix_socket_path(self.check_unix_socket.as_deref())?;
         if let Some(peer_addr) = &self.peer_listen_addr {
             let trimmed = peer_addr.trim();
             if trimmed.is_empty() {

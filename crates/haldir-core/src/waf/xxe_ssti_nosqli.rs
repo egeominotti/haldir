@@ -1,3 +1,4 @@
+use super::byte_flags::{F_HASH, F_LBRACE, F_LT};
 use super::template_expr::Expressions;
 use super::template_gadgets::{asks_for_secrets, gadgets_in, has_directive_gadget, is_arith_probe};
 use super::xss_shell_lexer::{eq_ci, find_ci_subslice};
@@ -51,8 +52,8 @@ const XXE_SCHEMES: &[&[u8]] = &[
 const MAX_IMPORT_LEN: usize = 512;
 
 /// Pure Sans-IO XML/XXE structural detector (zero regex, linear-time, panic-free).
-pub(super) fn detect_syntactic_xxe(input: &[u8]) -> Option<&'static str> {
-    if input.len() < 10 || !input.contains(&b'<') {
+pub(super) fn detect_syntactic_xxe(input: &[u8], flags: u16) -> Option<&'static str> {
+    if input.len() < 10 || flags & F_LT == 0 {
         return None;
     }
     for decl in after_each(input, b"<!entity").map(|tail| until_unquoted(tail, b"<>")) {
@@ -131,10 +132,10 @@ fn names_only_w3c_dtds(external_id: &[u8]) -> bool {
 /// Requires both template delimiters AND either a known server-side execution gadget or
 /// a tight arithmetic probe (`{{7*7}}`, `${7*7}`, `#{7*7}`, `<%= 7*7 %>`) so benign
 /// mustache/template placeholders (`{{user_name}}`, `${order_id}`) never false-positive.
-pub(super) fn detect_syntactic_ssti(input: &[u8]) -> Option<&'static str> {
+pub(super) fn detect_syntactic_ssti(input: &[u8], flags: u16) -> Option<&'static str> {
     // Without an opening from `PAIRS` nothing below can match, and looking for gadgets is slow.
     let is_open = |w: &[u8]| matches!(w, [b'{', b'{' | b'%'] | [b'$' | b'#' | b'*', b'{'] | [b'<', b'%' | b'#'] | [b'[', b'#'] | [b'#', b's']);
-    if input.len() < 6 || !input.windows(2).any(is_open) {
+    if input.len() < 6 || flags & (F_LBRACE | F_LT | F_HASH) == 0 || !input.windows(2).any(is_open) {
         return None;
     }
     const PAIRS: &[(&[u8], &[u8])] = &[

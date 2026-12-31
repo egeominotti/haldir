@@ -5,6 +5,29 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.22] - 2026-12-31
+
+Data-plane `/_haldir/check` throughput doubled (`1.68×` over TCP loopback, `1.98×` over Unix Domain Socket) via profile-guided hot-path optimizations, hardened Unix Domain Socket listener support, and native Profile-Guided Optimization (PGO) in Linux release builds—verified back-to-back on an ephemeral 16-vCPU Proxmox KVM Linux 6.12 VM with full Zero-Rule WAF, exploit traps, polymorphic web canaries, and Linux Landlock `ABI::V5` enabled. Zero behavior or security-invariant regressions.
+
+### Added
+
+- **Hardened Unix Domain Socket listener for `/_haldir/check` (`http.check_unix_socket`):**
+  - Optional absolute Unix path (e.g. `http.check_unix_socket = "/run/haldir/check.sock"`, `<= 100` bytes) usable standalone or alongside `http.check_listen_addr` for zero-downtime migration while preserving strict data-plane vs control-plane `admin_listen_addr` isolation.
+  - Hardened binding in `crates/haldir-http/src/check_unix.rs`: refuses to overwrite non-socket files/symlinks or live listening sockets (Linux non-blocking `rustix` probe), creates the socket under a serialized `umask(0o007)` at mode `0660`, tracks `(dev, ino)` in `UnixSocketGuard` for safe drop cleanup, and shares the exact synchronous HTTP/1.1 `CheckService` (`Semaphore` connection cap, `header_read_timeout`, `HTTP1_BUFFER`, `no-store`, graceful drain).
+  - Wired into Linux Landlock `ABI::V5` (`sandbox.rs` / `sandbox_landlock.rs` creates group-traversable `0750` parent dirs and grants `rw_paths`), `scripts/install.sh` (`RuntimeDirectory=haldir`, `RuntimeDirectoryMode=0750` in `haldir.service`), `deploy/proxies/nginx.conf`, and `crates/haldir-http/tests/check_unix_real.rs`.
+- **Native Profile-Guided Optimization (PGO) in Release CI (`.github/workflows/release.yml`, `scripts/pgo-train.sh`):**
+  - All 4 Linux `haldir` release targets (`x64`/`arm64`, `glibc`/`musl`) now run a native two-stage PGO pipeline (`-C profile-generate` -> `scripts/pgo-train.sh` exercising 18,000 TCP+UDS keep-alive checks, WAF/exploit attacks, `sim`, and `eval` -> `llvm-profdata merge` -> `-C profile-use` with `-Z build-std=std,panic_abort -Z build-std-features=optimize_for_size` and Full RELRO/PIE/static hardening).
+
+### Performance (Proxmox KVM `v0.3.21` -> `v0.3.22`, 2 pinned cores, WAF + exploit traps + web canaries)
+
+- **Dedicated synchronous HTTP/1.1 `CheckService` (`crates/haldir-http/src/check_service.rs`):** Eliminated per-request `axum::Router`, `BoxFuture`, `Extensions` maps, and HTTP/2 connection accounting on `/_haldir/check`; static `HeaderName::from_static` lookups, pre-reserved `allow_response_with_bait` headers, and `opt-level = 3` on `haldir-http`, `hyper`, `http`, `httparse`, and `bytes`.
+- **Single-pass Zero-Rule WAF & SQLi/Cookie fast paths (`crates/haldir-core/src/waf/`):** Added a single-pass `u16` `byte_flags::scan` bitmask eliminating ~25 redundant byte scans per clean header, lazy `is_only_words` (computed only on `UNION SELECT`), `TokenRing::has_trigger` guard skipping `match_sqli_tokens` when no SQL trigger token was seen, `(len, first|0x20)` jump table in `classify_word`, and zero-allocation borrowed fast path in `visit_cookie_values`.
+- **Single-pass UTF-8 header decoding & `exploit_traps` fast paths:** Decoded `HeaderMap` into a stack `[(&str, &str); 32]` slice once per request (`with_readable_pairs`) instead of 4× `from_utf8` + `HeaderMap` walks; deferred `is_file_browser_path` until after webshell match; added dotless fast paths in `classify_secret_path`/`matches_structural_webshell` and direct-into-batch ASCII lowercasing.
+- **Measured A/B results (`x86_64-unknown-linux-musl` static PIE, `wrk -t8 -c64` / compiled C `AF_INET` vs `AF_UNIX` keep-alive):**
+  - **TCP loopback (`v0.3.21` -> `v0.3.22` PGO):** `39,957 -> 67,036 req/s` (**`+67.8%` / `1.68×`**), `p50` `1.64 -> 0.98 ms` (`-40.2%`), `p99` `2.43 -> 1.45 ms` (`-40.3%`), cycles/req `-42.4%`, cache-misses `-52.1%`, daemon RSS `20.0 -> 18.1 MiB` (`-9.3%`), stripped release ELF `14.69 MiB`.
+  - **Unix Domain Socket (`v0.3.22` PGO TCP -> UDS):** `67,419 -> 79,053 req/s` (**`+17.3%` over TCP; `+97.8%` / `1.98×` over `v0.3.21`**), `p50` `0.974 -> 0.832 ms`, `p99` `1.439 -> 1.228 ms`, cache-misses `-59.1%`. Verified end-to-end behind live Nginx `auth_request` (`3,768,952` allows, SQLi tarpit, `/.env` decoy, Landlock `ABI::V5`).
+- **Rejected after A/B measurement:** `-C target-cpu=x86-64-v3` on `haldir` (`+0.65%`–`+1.17%`, already hardware-dispatched in `blake3`/`aho-corasick`) and `tokio`/`hyper-util`/`haldir-enforce` `opt-level = 3` (`+1.89%` RPS at `+25.8%` cache-misses and `+396 KiB` RSS).
+
 ## [0.3.21] - 2026-12-31
 
 Profile-guided hot-path optimizations (verified BEFORE vs AFTER across all 4 hardware pillars on an ephemeral 16-vCPU Proxmox KVM Linux 6.12 VM) and two CLI correctness fixes uncovered during 16-core Linux testing. Zero behavior or security-invariant regressions.

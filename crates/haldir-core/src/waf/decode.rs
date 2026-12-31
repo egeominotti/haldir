@@ -71,7 +71,7 @@ pub(super) fn visit_percent_forms<T>(
 }
 
 fn has_escape(text: &[u8]) -> bool {
-    text.windows(3).any(|w| matches!(w, [b'%', high, low] if high.is_ascii_hexdigit() && low.is_ascii_hexdigit()))
+    text.contains(&b'%') && text.windows(3).any(|w| matches!(w, [b'%', high, low] if high.is_ascii_hexdigit() && low.is_ascii_hexdigit()))
 }
 
 fn copy_to_buffer<'a>(
@@ -192,34 +192,36 @@ pub(super) fn visit_cookie_values<T, F>(raw: &str, mut visit: F) -> Option<T>
 where
     F: FnMut(&[u8]) -> Option<T>,
 {
-    let mut cur = String::new();
-    let mut active = false;
+    let (mut borrowed, mut owned, mut use_owned) = (None::<&str>, String::new(), false);
     for seg in raw.split(';') {
         let trimmed = seg.trim_start_matches([' ', '\t']);
-        let is_pair = trimmed.split_once('=').is_some_and(|(k, _)| {
+        let pair = trimmed.split_once('=').filter(|(k, _)| {
             !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
         });
-        if is_pair {
-            if active && let Some(found) = visit(cur.as_bytes()) {
+        if let Some((_, v)) = pair {
+            if use_owned {
+                if let Some(found) = visit(owned.as_bytes()) { return Some(found); }
+                owned.clear();
+                use_owned = false;
+            } else if let Some(b) = borrowed.take() && let Some(found) = visit(b.as_bytes()) {
                 return Some(found);
             }
-            cur.clear();
-            if let Some((_, v)) = trimmed.split_once('=') {
-                let end = v.floor_char_boundary(v.len().min(MAX_FIELD_SCAN_BYTES));
-                cur.push_str(&v[..end]);
-            }
-            active = true;
+            let end = v.floor_char_boundary(v.len().min(MAX_FIELD_SCAN_BYTES));
+            borrowed = Some(&v[..end]);
+        } else if !use_owned && borrowed.is_none() {
+            let end = seg.floor_char_boundary(seg.len().min(MAX_FIELD_SCAN_BYTES));
+            borrowed = Some(&seg[..end]);
         } else {
-            if active && cur.len() < MAX_FIELD_SCAN_BYTES {
-                cur.push(';');
+            if !use_owned {
+                if let Some(b) = borrowed.take() { owned.push_str(b); }
+                use_owned = true;
             }
-            let rem = MAX_FIELD_SCAN_BYTES.saturating_sub(cur.len());
-            let end = seg.floor_char_boundary(seg.len().min(rem));
-            cur.push_str(&seg[..end]);
-            active = true;
+            if owned.len() < MAX_FIELD_SCAN_BYTES { owned.push(';'); }
+            let rem = MAX_FIELD_SCAN_BYTES.saturating_sub(owned.len());
+            owned.push_str(&seg[..seg.floor_char_boundary(seg.len().min(rem))]);
         }
     }
-    if active { visit(cur.as_bytes()) } else { None }
+    if use_owned { visit(owned.as_bytes()) } else { borrowed.and_then(|b| visit(b.as_bytes())) }
 }
 
 pub(super) fn content_type<'a>(headers: &'a [(&'a str, &'a str)]) -> Option<&'a str> {

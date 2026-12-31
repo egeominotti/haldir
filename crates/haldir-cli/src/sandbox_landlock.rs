@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use haldir_core::HaldirConfig;
 
 #[cfg(target_os = "linux")]
-use crate::sandbox::{SandboxOutcome, SandboxPlan, writable_data_dirs};
+use crate::sandbox::{SandboxOutcome, SandboxPlan, group_socket_dirs, writable_data_dirs};
 
 #[cfg(target_os = "linux")]
 pub(crate) fn prepare_writable_dirs(cfg: &HaldirConfig) {
@@ -15,6 +15,11 @@ pub(crate) fn prepare_writable_dirs(cfg: &HaldirConfig) {
     for dir in writable_data_dirs(cfg) {
         if dir != Path::new(".") && !dir.exists() {
             let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
+        }
+    }
+    for dir in group_socket_dirs(cfg) {
+        if dir != Path::new(".") && !dir.exists() {
+            let _ = fs::DirBuilder::new().recursive(true).mode(0o750).create(&dir);
         }
     }
 }

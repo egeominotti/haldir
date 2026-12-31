@@ -89,6 +89,9 @@ upstream real_app {
 
 upstream haldir_check {
     server 127.0.0.1:9091;
+    # Or bypass TCP loopback for lowest latency (requires http.check_unix_socket = "/run/haldir/check.sock"
+    # and nginx worker group membership in `haldir`):
+    # server unix:/run/haldir/check.sock;
     keepalive 32;
 }
 

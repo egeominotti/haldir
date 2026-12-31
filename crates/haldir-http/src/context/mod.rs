@@ -2,9 +2,9 @@ mod creds;
 
 use std::net::IpAddr;
 
+use axum::http::header::USER_AGENT;
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use haldir_core::actor::compute_http_fingerprint_iter;
-use haldir_core::policy::CLIENT_IP_HEADERS;
 use haldir_core::{
     ActorKey, DeploymentMode, HaldirConfig, canonical_ip, ipv6_prefix_cidr_for_ip,
     parse_forwarded_ip, validate_ja4_trusted,
@@ -18,6 +18,12 @@ use crate::state::{HttpState, PeerInfo, RequestContext};
 pub(crate) use creds::extract_all_credential_hashes;
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+const X_JA4: HeaderName = HeaderName::from_static("x-ja4");
+static CLIENT_IP_HEADER_NAMES: [(&str, HeaderName); 3] = [
+    ("x-haldir-client-ip", HeaderName::from_static("x-haldir-client-ip")),
+    ("x-forwarded-for", HeaderName::from_static("x-forwarded-for")),
+    ("x-real-ip", HeaderName::from_static("x-real-ip")),
+];
 
 /// Whom the requests and connections of `ip` count towards. An IPv6 client is its prefix where bans are per prefix.
 pub(crate) fn client_net(policy: &HaldirConfig, ip: IpAddr) -> IpAddr {
@@ -46,6 +52,15 @@ pub(crate) fn resolve_request_context(
     state: &HttpState,
 ) -> RequestContext {
     let policy = state.policy();
+    resolve_request_context_with_policy(peer, method, headers, &policy)
+}
+
+pub(crate) fn resolve_request_context_with_policy(
+    peer: PeerInfo,
+    method: &str,
+    headers: &HeaderMap,
+    policy: &HaldirConfig,
+) -> RequestContext {
     let tcp_peer = canonical_ip(peer.tcp_peer);
     let trusted_peer = policy.trusted_proxies.iter().any(|net| net.contains(&tcp_peer));
     let (effective_peer, effective_peer_trusted) = if trusted_peer {
@@ -63,7 +78,7 @@ pub(crate) fn resolve_request_context(
     };
 
     let resolved = if effective_peer_trusted {
-        resolve_trusted_client_ip(headers, &policy, tcp_peer)
+        resolve_trusted_client_ip(headers, policy, tcp_peer)
     } else {
         None
     };
@@ -126,10 +141,10 @@ fn compute_http_fingerprint_lazy(
     _method: &str,
     headers: &HeaderMap,
 ) -> [u8; 16] {
-    let ua = headers.get("user-agent").and_then(|v| v.to_str().ok());
+    let ua = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
     let ja4 = if effective_peer_trusted {
         headers
-            .get_all("x-ja4")
+            .get_all(&X_JA4)
             .iter()
             .next_back()
             .and_then(|v| v.to_str().ok())
@@ -159,11 +174,13 @@ pub(crate) fn resolve_fingerprint_hex(
 /// The visitor as the proxy names him: in `http.client_ip_header`, or else in the first of the headers that is there.
 /// A proxy that sets one of them and passes on the others lets the visitor choose, so it is told when they differ.
 fn resolve_trusted_client_ip(headers: &HeaderMap, policy: &HaldirConfig, proxy: IpAddr) -> Option<IpAddr> {
-    let named_in = |name: &'static str| Some((name, client_named_in(name, headers, &policy.trusted_proxies)?));
+    let named_in = |&(label, ref hdr): &(&'static str, HeaderName)| {
+        Some((label, client_named_in(label, hdr, headers, &policy.trusted_proxies)?))
+    };
     if let Some(only) = policy.http.client_ip_header.as_deref() {
-        return CLIENT_IP_HEADERS.into_iter().find(|name| name.eq_ignore_ascii_case(only)).and_then(named_in)?.1;
+        return CLIENT_IP_HEADER_NAMES.iter().find(|&&(label, _)| label.eq_ignore_ascii_case(only)).and_then(named_in)?.1;
     }
-    let mut named = CLIENT_IP_HEADERS.into_iter().filter_map(named_in);
+    let mut named = CLIENT_IP_HEADER_NAMES.iter().filter_map(named_in);
     let (believed, client) = named.next()?;
     if let Some((other, _)) = named.find(|(_, other)| *other != client) {
         warn_client_ip_headers_differ(proxy, believed, other);
@@ -172,10 +189,10 @@ fn resolve_trusted_client_ip(headers: &HeaderMap, policy: &HaldirConfig, proxy: 
 }
 
 /// Whom this header names. `None` if it is missing, and `Some(None)` if it is there and names nobody.
-fn client_named_in(name: &str, headers: &HeaderMap, trusted_proxies: &[IpNet]) -> Option<Option<IpAddr>> {
-    let mut fields = headers.get_all(name).iter();
+fn client_named_in(label: &str, hdr: &HeaderName, headers: &HeaderMap, trusted_proxies: &[IpNet]) -> Option<Option<IpAddr>> {
+    let mut fields = headers.get_all(hdr).iter();
     let last = fields.next_back()?;
-    Some(if name == "x-forwarded-for" {
+    Some(if label == "x-forwarded-for" {
         nearest_stranger(std::iter::once(last).chain(fields.rev()), trusted_proxies)
     } else {
         last.to_str().ok().and_then(parse_forwarded_ip)

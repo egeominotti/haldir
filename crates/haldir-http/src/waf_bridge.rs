@@ -3,10 +3,7 @@ use std::net::IpAddr;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::header::{
-    ACCEPT_LANGUAGE, AUTHORIZATION, COOKIE, ORIGIN, REFERER, USER_AGENT,
-};
-use axum::http::{HeaderMap, HeaderName, StatusCode, Uri};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryKind, CanaryMatch, ContainmentState, EnforcementAction,
@@ -18,7 +15,7 @@ use tracing::warn;
 
 use crate::admin_guard::verify_required_ingest_hmac;
 use crate::audit_log::AuditRequest;
-use crate::header_text::{header_texts, readable_headers};
+use crate::header_text::with_readable_pairs;
 use crate::http_guards::{body_read_error_response, read_bounded_body};
 use crate::persist::{
     deterministic_canary_id, evaluate_and_apply, now_unix_ms, record_direct_enforcement_durable,
@@ -29,12 +26,23 @@ use crate::story::{Reader, respond, tell};
 
 const MAX_WAF_ALERT_BODY_BYTES: usize = 64 * 1024;
 const MAX_AUDIT_URI_BYTES: usize = 128;
-static TRAP_HEADERS: [HeaderName; 11] = [
-    USER_AGENT, REFERER, AUTHORIZATION, COOKIE, ORIGIN, ACCEPT_LANGUAGE,
-    HeaderName::from_static("x-api-version"), HeaderName::from_static("x-forwarded-for"),
-    HeaderName::from_static("x-forwarded-host"), HeaderName::from_static("x-original-url"),
-    HeaderName::from_static("x-requested-with"),
-];
+
+fn is_trap_header_str(name: &str) -> bool {
+    matches!(
+        name,
+        "user-agent"
+            | "referer"
+            | "authorization"
+            | "cookie"
+            | "origin"
+            | "accept-language"
+            | "x-api-version"
+            | "x-forwarded-for"
+            | "x-forwarded-host"
+            | "x-original-url"
+            | "x-requested-with"
+    )
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -146,8 +154,16 @@ pub(crate) fn detect_exploit_in_headers(
     raw_uri: &str,
     headers: &HeaderMap,
 ) -> Option<(ExploitTrapKind, bool)> {
-    let headers = readable_headers(headers);
-    detect_exploit_with_source_iter(raw_uri, header_texts(&headers, &TRAP_HEADERS))
+    with_readable_pairs(headers, |pairs| detect_exploit_in_pairs(raw_uri, pairs))
+}
+
+/// Scans `raw_uri` and pre-decoded UTF-8 `(name, value)` pairs in a single linear pass.
+pub(crate) fn detect_exploit_in_pairs(
+    raw_uri: &str,
+    pairs: &[(&str, &str)],
+) -> Option<(ExploitTrapKind, bool)> {
+    let iter = pairs.iter().copied().filter(|(name, _)| is_trap_header_str(name));
+    detect_exploit_with_source_iter(raw_uri, iter)
 }
 
 /// Records the exploit-trap metric and builds the deterministic `SemanticNonce` canary match.

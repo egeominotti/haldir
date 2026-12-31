@@ -1,5 +1,7 @@
 //! Code that needs no tag, because the page puts the input into a script or an attribute without quotes.
 
+use super::byte_flags::{F_BTICK, F_DOLLAR, F_DQUOTE, F_EQ, F_SQUOTE};
+
 /// How much is read behind a place where the input could leave the string of the page.
 const MAX_CODE_BYTES: usize = 96;
 
@@ -28,10 +30,10 @@ const GLOBALS: &[&[u8]] = &[b"window", b"self", b"top", b"parent", b"globalThis"
 /// Finds what ends the string, the number or the template of a script and goes on with code: `x";alert(1)//`,
 /// `'-alert(1)-'`, `1;alert(1)` and `${alert(1)}`. With `in_attribute` also a handler in an attribute without
 /// quotes, where a blank is enough: `x onfocus=alert(1) autofocus`.
-pub(super) fn scan_string_breakout(input: &[u8], in_attribute: bool) -> Option<&'static str> {
+pub(super) fn scan_string_breakout(input: &[u8], in_attribute: bool, flags: u16) -> Option<&'static str> {
     let behind = |at: usize| input.get(at..).unwrap_or(&[]);
     // Only the first quote of a kind can close the string of the page.
-    let is_left = b"\"'`".iter().any(|quote| {
+    let is_left = (flags & (F_SQUOTE | F_DQUOTE | F_BTICK) != 0) && b"\"'`".iter().any(|quote| {
         input.iter().position(|c| c == quote).is_some_and(|at| behind_operator(behind(at + 1)).is_some_and(|code| {
             // `"%s=%s", eval(x)`: with most operators, a string that ends again is a string of the text.
             // A backtick also calls: `alert`1``.
@@ -40,13 +42,23 @@ pub(super) fn scan_string_breakout(input: &[u8], in_attribute: bool) -> Option<&
             runs_code(code.get(..end.unwrap_or(code.len())).unwrap_or(code), false)
         }))
     });
-    let digits = input.iter().take_while(|b| b.is_ascii_digit()).count();
-    if is_left || (digits > 0 && behind_number(behind(digits)).is_some_and(|code| runs_code(code, false))) {
+    if is_left {
         return Some("xss:js_string");
     }
+    if input.first().is_some_and(u8::is_ascii_digit) {
+        let digits = input.iter().take_while(|b| b.is_ascii_digit()).count();
+        if behind_number(behind(digits)).is_some_and(|code| runs_code(code, false)) {
+            return Some("xss:js_string");
+        }
+    }
+    let has_dollar = flags & F_DOLLAR != 0;
+    let check_handler = in_attribute && (flags & F_EQ != 0);
+    if !has_dollar && !check_handler {
+        return None;
+    }
     input.windows(2).enumerate().find_map(|(at, pair)| match pair {
-        b"${" if runs_code(behind(at + 2), true) => Some("xss:js_string"),
-        [b'o' | b'O', b'n' | b'N'] if in_attribute && is_bare_handler(input, at) => Some("xss:event_handler"),
+        b"${" if has_dollar && runs_code(behind(at + 2), true) => Some("xss:js_string"),
+        [b'o' | b'O', b'n' | b'N'] if check_handler && is_bare_handler(input, at) => Some("xss:event_handler"),
         _ => None,
     })
 }

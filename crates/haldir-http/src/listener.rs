@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,8 +13,10 @@ use crate::begin::Begin;
 use crate::buffers::{FastUploads, LARGEST_WINDOW, Windows, beside_http3, permits_at_worst, permits_within};
 use crate::inline_permit::InlineBulkhead;
 use crate::memory_room::{Ceiling, Memory, few_and_many};
-use crate::auth_check::{build_admin_router, build_check_router, build_control_admin_router};
+use crate::auth_check::{build_admin_router, build_control_admin_router};
 use crate::camouflage_probe::spawn_camouflage_probe;
+use crate::check_service::accept_check_loop;
+use crate::check_unix::{BoundCheckUnix, accept_check_unix_loop, bind_check_unix_socket};
 use crate::conn::{AcceptOptions, accept_loop, bind_std_listener};
 use crate::http3::{BoundHttp3, attach_alt_svc, bind_http3, serve_http3};
 use crate::inline_proxy::build_inline_router;
@@ -42,6 +45,7 @@ pub struct HaldirHttpServer {
     main_listener: StdTcpListener,
     admin_listener: StdTcpListener,
     check_listener: Option<StdTcpListener>,
+    check_unix_listener: Option<BoundCheckUnix>,
     peer_listener: Option<StdTcpListener>,
     http3_bound: Option<BoundHttp3>,
     sentinel_rx: Option<tokio::sync::mpsc::Receiver<haldir_core::SentinelEventFrame>>,
@@ -112,21 +116,18 @@ impl HaldirHttpServer {
         let local_addr = main_listener.local_addr()?;
         let admin_addr = admin_listener.local_addr()?;
         let (check_listener, check_addr) = bind_optional_listener(
-            cfg.policy.http.check_listen_addr.as_deref(),
-            &[local_addr, admin_addr],
+            cfg.policy.http.check_listen_addr.as_deref(), &[local_addr, admin_addr],
             "http.check_listen_addr must differ from listen_addr and admin_listen_addr",
         )?;
+        let check_unix_listener = cfg.policy.http.check_unix_socket.as_deref().map(bind_check_unix_socket).transpose()?;
         let mut peer_conflicts = vec![local_addr, admin_addr];
         if let Some(c) = check_addr { peer_conflicts.push(c); }
         let (peer_listener, peer_addr) = bind_optional_listener(
-            cfg.policy.http.peer_listen_addr.as_deref(),
-            &peer_conflicts,
+            cfg.policy.http.peer_listen_addr.as_deref(), &peer_conflicts,
             "http.peer_listen_addr must differ from listen_addr, admin_listen_addr, and check_listen_addr",
         )?;
         if peer_listener.is_some() && cfg.peer_secret.is_none() {
-            return Err(HttpError::InvalidConfig(
-                "http.peer_listen_addr requires a configured peer sync secret".to_owned(),
-            ));
+            return Err(HttpError::InvalidConfig("http.peer_listen_addr requires a configured peer sync secret".to_owned()));
         }
         let http3_bound = match quic_cfg {
             Some(q_cfg) => {
@@ -188,7 +189,7 @@ impl HaldirHttpServer {
             waf_not_found_probe_guard: Arc::default(), waf_login_guard: Arc::default(), sentinel, waf_log: Arc::default(), stage: Arc::new(Stage::of(&deps.node_secret)),
         });
         Ok(Self {
-            state, startup_policy, startup_tarpit, main_listener, admin_listener, check_listener, peer_listener, http3_bound, sentinel_rx,
+            state, startup_policy, startup_tarpit, main_listener, admin_listener, check_listener, check_unix_listener, peer_listener, http3_bound, sentinel_rx,
             local_addr, admin_addr, check_addr, peer_addr, proxy_v2_read_timeout: cfg.proxy_v2_read_timeout,
             tls_handshake_timeout: cfg.tls_handshake_timeout.max(Duration::from_millis(1)),
             header_read_timeout: cfg.header_read_timeout.max(Duration::from_millis(1)),
@@ -199,6 +200,7 @@ impl HaldirHttpServer {
     pub fn local_addr(&self) -> SocketAddr { self.local_addr }
     pub fn admin_addr(&self) -> SocketAddr { self.admin_addr }
     pub fn check_addr(&self) -> Option<SocketAddr> { self.check_addr }
+    pub fn check_unix_socket(&self) -> Option<&Path> { self.check_unix_listener.as_ref().map(BoundCheckUnix::path) }
     pub fn peer_addr(&self) -> Option<SocketAddr> { self.peer_addr }
     pub fn http3_addr(&self) -> Option<SocketAddr> { self.http3_bound.as_ref().map(|b| b.local_addr) }
     pub fn reload_handle(&self) -> HttpReloadHandle { HttpReloadHandle::from_state(&self.state, Arc::clone(&self.startup_policy)) }
@@ -260,29 +262,28 @@ impl HaldirHttpServer {
                 None => Ok(()),
             }
         };
-        let admin_router = if self.check_listener.is_some() {
+        let admin_router = if self.check_listener.is_some() || self.check_unix_listener.is_some() {
             build_control_admin_router(self.state.clone())
-        } else {
-            build_admin_router(self.state.clone())
-        };
+        } else { build_admin_router(self.state.clone()) };
         let check_fut = async {
             match self.check_listener {
-                Some(std_check) => {
-                    let l = TcpListener::from_std(std_check)?;
-                    accept_loop(l, build_check_router(self.state.clone()), self.state.clone(), None, internal_opts, shutdown_rx.clone()).await
-                }
+                Some(std_check) => accept_check_loop(TcpListener::from_std(std_check)?, self.state.clone(), internal_opts, shutdown_rx.clone()).await,
+                None => Ok(()),
+            }
+        };
+        let check_unix_fut = async {
+            match self.check_unix_listener {
+                Some(bound) => accept_check_unix_loop(bound, self.state.clone(), internal_opts, shutdown_rx.clone()).await,
                 None => Ok(()),
             }
         };
         let (sm, sa) = (self.state.clone(), self.state.clone());
-        let sentinel_pair = self.state.sentinel.clone().zip(self.sentinel_rx).map(|(h, rx)| {
-            (h, rx, startup_socket)
-        });
+        let sentinel_pair = self.state.sentinel.clone().zip(self.sentinel_rx).map(|(h, rx)| (h, rx, startup_socket));
         let sentinel_fut = run_optional_bridge(sentinel_pair, self.state.clone(), shutdown_rx.clone());
         tokio::try_join!(
             accept_loop(main_listener, main_router, sm, tls_slot, main_opts, shutdown_rx.clone()),
             accept_loop(admin_listener, admin_router, sa, None, internal_opts, shutdown_rx.clone()),
-            check_fut, peer_fut, h3_fut, sentinel_fut, crate::waf_log::run_flusher(Arc::clone(&self.state.waf_log), shutdown_rx.clone()),
+            check_fut, check_unix_fut, peer_fut, h3_fut, sentinel_fut, crate::waf_log::run_flusher(Arc::clone(&self.state.waf_log), shutdown_rx.clone()),
         )?;
         Ok(())
     }

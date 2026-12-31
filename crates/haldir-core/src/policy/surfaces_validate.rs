@@ -48,3 +48,21 @@ pub(super) fn addrs_conflict(a: &str, b: &str) -> bool {
         _ => a == b,
     }
 }
+
+pub(super) fn validate_unix_socket_path(raw: Option<&str>) -> Result<(), ConfigError> {
+    let Some(path) = raw else { return Ok(()); };
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || !trimmed.starts_with('/')
+        || trimmed == "/"
+        || trimmed.len() > 100
+        || trimmed.split('/').any(|seg| seg == "..")
+        || trimmed.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(ConfigError::InvalidValue {
+            field: "http.check_unix_socket",
+            reason: "must be an absolute Unix path (<= 100 bytes) with no `..` or control bytes",
+        });
+    }
+    Ok(())
+}

@@ -2,10 +2,7 @@ use std::cell::Cell;
 use std::time::Duration;
 
 use axum::body::{Body, BodyDataStream, Bytes};
-use axum::http::header::{
-    ACCEPT, ACCEPT_LANGUAGE, CONTENT_ENCODING, CONTENT_TYPE, COOKIE, HOST, REFERER, USER_AGENT,
-};
-use axum::http::{HeaderMap, HeaderName, Method, Request, StatusCode, Uri, Version};
+use axum::http::{HeaderMap, Method, Request, StatusCode, Uri, Version};
 use axum::response::Response;
 use futures_util::StreamExt;
 use haldir_core::policy::MAX_WAF_INSPECT_POST_BODY_BYTES;
@@ -19,19 +16,30 @@ use crate::auth_check::{block_response, tarpit_response};
 use crate::body_label::Reads;
 use crate::context::client_net;
 use crate::decisions::count_waf_decision;
-use crate::header_text::{header_text, header_texts, readable_headers};
+use crate::header_text::with_readable_pairs;
 use crate::http_guards::{body_read_error_response, drop_close_response};
 use crate::login_attempts::check_login_submission;
 use crate::persist::now_unix_ms;
 use crate::places::Place;
-use crate::proxy_headers::joined_cookies;
 use crate::state::{HttpState, RequestContext};
 use crate::waf_enforce::{RATE_FINGERPRINT, apply_waf_finding, serve_waf_tarpit};
 use crate::waiting_room::ReadAhead;
 
-static WAF_INSPECTED_HEADERS: [HeaderName; 8] = [
-    USER_AGENT, REFERER, COOKIE, CONTENT_ENCODING, CONTENT_TYPE, ACCEPT, ACCEPT_LANGUAGE, HOST,
-];
+fn is_waf_header_str(name: &str) -> bool {
+    matches!(
+        name,
+        "user-agent" | "referer" | "cookie" | "content-encoding" | "content-type" | "accept" | "accept-language" | "host"
+    )
+}
+
+fn joined_cookie_pairs(pairs: &[(&str, &str)]) -> Option<String> {
+    let mut cookies = pairs.iter().filter(|(n, _)| *n == "cookie").map(|(_, v)| *v);
+    let (first, second) = (cookies.next()?, cookies.next()?);
+    let mut joined = String::with_capacity(first.len() + second.len() + 2);
+    joined.push_str(first);
+    for c in std::iter::once(second).chain(cookies) { joined.push_str("; "); joined.push_str(c); }
+    Some(joined)
+}
 
 /// What a request has been counted for. `/_haldir/check` inspects it once for each URI that its headers
 /// name: every limit must see the request, whichever header names it, but only once. The other headers
@@ -43,18 +51,17 @@ pub(crate) struct Counted {
     login: Cell<Option<LoginPathClass>>,
 }
 
-/// Runs opt-in zero-rule WAF inspection for the `/_haldir/check` forward-auth sidecar. The HTTP version
-/// is not judged, because it is that of the proxy's subrequest and never the visitor's.
+/// Runs opt-in zero-rule WAF inspection for the `/_haldir/check` forward-auth sidecar using an
+/// already-loaded policy snapshot and pre-decoded UTF-8 `(name, value)` header pairs.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn maybe_handle_check_waf(
-    state: &HttpState, ctx: &RequestContext, method: &str, raw_path: &str, query: Option<&str>,
-    headers: &HeaderMap, tarpit_status: StatusCode, counted: &Counted,
+pub(crate) fn maybe_handle_check_waf_pairs(
+    state: &HttpState, policy: &HaldirConfig, ctx: &RequestContext, method: &str, raw_path: &str,
+    query: Option<&str>, pairs: &[(&str, &str)], tarpit_status: StatusCode, counted: &Counted,
 ) -> Option<Response> {
-    let policy = state.policy();
-    let finding = detect_waf_finding(
-        state, &policy, ctx, method, raw_path, query, headers, None, false, counted,
+    let finding = detect_waf_finding_pairs(
+        state, policy, ctx, method, raw_path, query, pairs, None, false, counted,
     )?;
-    let mode = apply_waf_finding(state, &policy, ctx, raw_path, finding);
+    let mode = apply_waf_finding(state, policy, ctx, raw_path, finding);
     count_waf_decision(mode);
     match mode {
         WafMode::Detect => None,
@@ -190,42 +197,50 @@ fn detect_waf_finding(
     state: &HttpState, policy: &HaldirConfig, ctx: &RequestContext, method: &str, path: &str,
     query: Option<&str>, headers: &HeaderMap, body: Option<&[u8]>, is_http10: bool, counted: &Counted,
 ) -> Option<WafFinding> {
-    if !policy.waf.enabled
-        || policy.is_allowlisted(ctx.client_ip)
-        || is_path_excluded(path, &policy.waf.exclude_paths)
-    {
+    if !policy.waf.enabled || policy.is_allowlisted(ctx.client_ip) || is_path_excluded(path, &policy.waf.exclude_paths) {
+        return None;
+    }
+    with_readable_pairs(headers, |pairs| {
+        detect_waf_finding_pairs(state, policy, ctx, method, path, query, pairs, body, is_http10, counted)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detect_waf_finding_pairs(
+    state: &HttpState, policy: &HaldirConfig, ctx: &RequestContext, method: &str, path: &str,
+    query: Option<&str>, pairs: &[(&str, &str)], body: Option<&[u8]>, is_http10: bool, counted: &Counted,
+) -> Option<WafFinding> {
+    if !policy.waf.enabled || policy.is_allowlisted(ctx.client_ip) || is_path_excluded(path, &policy.waf.exclude_paths) {
         return None;
     }
     // Behind a trusted proxy this is the version of the proxy's own request, not the visitor's.
     let is_http10 = is_http10 && !ctx.effective_peer_trusted;
-    let headers = readable_headers(headers);
-    let joined_cookie = joined_cookies(&headers);
-    let mut hdr_vec = Vec::with_capacity(WAF_INSPECTED_HEADERS.len());
+    let joined_cookie = joined_cookie_pairs(pairs);
+    let (mut stack_hdrs, mut stack_len, mut overflow) = ([("", ""); 16], 0usize, Vec::new());
     if !counted.headers.replace(true) {
-        hdr_vec.extend(header_texts(&headers, &WAF_INSPECTED_HEADERS));
-        // Several cookie fields reach the backend as one, so an attack must not hide in the seams.
-        hdr_vec.extend(joined_cookie.as_ref().and_then(header_text).map(|val| ("cookie", val)));
-    }
-    let inspect = |headers: &[(&str, &str)]| {
-        inspect_request(&policy.waf, &WafRequestView { method, path, query, headers, body, is_http10 })
-    };
-    if let Some(finding) = inspect(&hdr_vec) {
-        return Some(finding);
-    }
-    // The body is read by its first type. Some backends go by the last one (WSGI), so it is read by that as well.
-    if body.is_some() && headers.get_all(CONTENT_TYPE).iter().nth(1).is_some() {
-        hdr_vec.reverse();
-        if let Some(finding) = inspect(&hdr_vec) {
-            return Some(finding);
+        let iter = pairs.iter().copied().filter(|(name, _)| is_waf_header_str(name))
+            .chain(joined_cookie.as_deref().map(|val| ("cookie", val)));
+        for pair in iter {
+            if !overflow.is_empty() { overflow.push(pair); }
+            else if let Some(slot) = stack_hdrs.get_mut(stack_len) { *slot = pair; stack_len += 1; }
+            else { overflow.extend_from_slice(&stack_hdrs); overflow.push(pair); }
         }
     }
-    if let Some(finding) = check_login_submission(state, policy, ctx, method, path, &counted.login) {
-        return Some(finding);
+    let hdr_slice: &mut [(&str, &str)] = if !overflow.is_empty() { &mut overflow } else { stack_hdrs.get_mut(..stack_len).unwrap_or(&mut []) };
+    let inspect = |hdrs: &[(&str, &str)]| {
+        inspect_request(&policy.waf, &WafRequestView { method, path, query, headers: hdrs, body, is_http10 })
+    };
+    if let Some(finding) = inspect(hdr_slice) { return Some(finding); }
+    // The body is read by its first type. Some backends go by the last one (WSGI), so it is read by that as well.
+    if body.is_some() && pairs.iter().filter(|(n, _)| *n == "content-type").nth(1).is_some() {
+        hdr_slice.reverse();
+        if let Some(finding) = inspect(hdr_slice) { return Some(finding); }
     }
+    if let Some(finding) = check_login_submission(state, policy, ctx, method, path, &counted.login) { return Some(finding); }
     if policy.waf.script_probe_threshold > 0 {
         // Searched only for a script: 60 KB of cookies take 1.7 ms.
         let wp_cookie = || {
-            headers.get_all(COOKIE).iter().filter_map(header_text).find(|v| {
+            pairs.iter().filter(|(n, _)| *n == "cookie").map(|(_, v)| *v).find(|v| {
                 v.as_bytes().windows(20).any(|w| w.eq_ignore_ascii_case(b"wordpress_logged_in_"))
             })
         };

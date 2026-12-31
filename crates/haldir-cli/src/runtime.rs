@@ -57,6 +57,7 @@ pub struct HaldirRuntime {
     http3_addr: Option<SocketAddr>,
     admin_addr: Option<SocketAddr>,
     check_addr: Option<SocketAddr>,
+    check_unix_socket: Option<PathBuf>,
     peer_addr: Option<SocketAddr>,
     ssh_addr: Option<SocketAddr>,
     decoy_addrs: DecoyBoundAddrs,
@@ -185,6 +186,7 @@ impl HaldirRuntime {
         let http3_addr = http_server.as_ref().and_then(HaldirHttpServer::http3_addr);
         let admin_addr = http_server.as_ref().map(HaldirHttpServer::admin_addr);
         let check_addr = http_server.as_ref().and_then(HaldirHttpServer::check_addr);
+        let check_unix_socket = http_server.as_ref().and_then(HaldirHttpServer::check_unix_socket).map(Path::to_path_buf);
         let peer_addr = http_server.as_ref().and_then(HaldirHttpServer::peer_addr);
         let http_reload = http_server.as_ref().map(HaldirHttpServer::reload_handle);
         let ssh_addr = ssh_server.as_ref().map(HaldirSshServer::local_addr);
@@ -219,6 +221,7 @@ impl HaldirRuntime {
             mode = cfg.mode.as_str(), shadow_mode = cfg.shadow_mode, rehydrated_enforcements = rehydrated_count,
             http_addr = http_addr.map(tracing::field::display), http3_addr = http3_addr.map(tracing::field::display),
             admin_addr = admin_addr.map(tracing::field::display), check_addr = check_addr.map(tracing::field::display),
+            check_unix_socket = check_unix_socket.as_deref().map(|p| tracing::field::display(p.display())),
             peer_addr = peer_addr.map(tracing::field::display), ssh_addr = ssh_addr.map(tracing::field::display),
             decoy_redis_addr = decoy_addrs.redis.map(tracing::field::display), decoy_mysql_addr = decoy_addrs.mysql.map(tracing::field::display),
             decoy_elastic_addr = decoy_addrs.elasticsearch.map(tracing::field::display), decoy_postgres_addr = decoy_addrs.postgres.map(tracing::field::display),
@@ -227,7 +230,7 @@ impl HaldirRuntime {
         crate::shadow_bans::warn_of_bans_in_force(&cfg, &ban_table);
 
         Ok(Self {
-            http_addr, http3_addr, admin_addr, check_addr, peer_addr, ssh_addr, decoy_addrs,
+            http_addr, http3_addr, admin_addr, check_addr, check_unix_socket, peer_addr, ssh_addr, decoy_addrs,
             store, ban_table, canary_engine, http_reload, ssh_reload, tetragon_reload, decoy_reload, peer_client,
             startup_policy: Mutex::new(cfg), config_path: None,
             final_enforcers: enforcers, kernel_switch, persistent_metrics, backoff_cfg, shutdown_tx, vital_ended, tasks,
@@ -244,6 +247,7 @@ impl HaldirRuntime {
     pub fn http3_addr(&self) -> Option<SocketAddr> { self.http3_addr }
     pub fn admin_addr(&self) -> Option<SocketAddr> { self.admin_addr }
     pub fn check_addr(&self) -> Option<SocketAddr> { self.check_addr }
+    pub fn check_unix_socket(&self) -> Option<&Path> { self.check_unix_socket.as_deref() }
     pub fn peer_addr(&self) -> Option<SocketAddr> { self.peer_addr }
     pub fn ssh_addr(&self) -> Option<SocketAddr> { self.ssh_addr }
     pub fn decoy_redis_addr(&self) -> Option<SocketAddr> { self.decoy_addrs.redis }

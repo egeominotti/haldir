@@ -580,6 +580,9 @@ upstream real_app {
 
 upstream haldir_check {
     server 127.0.0.1:9091;
+    # Or bypass TCP loopback for lowest latency (requires http.check_unix_socket = "/run/haldir/check.sock"
+    # and nginx worker group membership in `haldir`):
+    # server unix:/run/haldir/check.sock;
     keepalive 32;
 }
 
@@ -1699,6 +1702,8 @@ ExecReload=$TARGET_BIN reload --config $SYSTEMD_CONFIG --pid \$MAINPID
 Restart=always
 RestartSec=3
 LimitNOFILE=65536
+RuntimeDirectory=haldir
+RuntimeDirectoryMode=0750
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true

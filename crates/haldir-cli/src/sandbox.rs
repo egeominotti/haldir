@@ -58,6 +58,11 @@ pub fn build_sandbox_plan(cfg: &HaldirConfig, config_path: Option<&Path>) -> San
         warn_if_socket_parent_missing("tetragon", Path::new(sock));
         push_parent_and_canonical_target(&mut rw_paths, Path::new(sock));
     }
+    if cfg.http.enabled
+        && let Some(sock) = non_empty(cfg.http.check_unix_socket.as_deref())
+    {
+        push_parent_and_canonical_target(&mut rw_paths, Path::new(sock));
+    }
     if cfg.sentinel.enabled
         && let Some(sock) = non_empty(Some(cfg.sentinel.socket_path.as_str()))
     {
@@ -143,6 +148,15 @@ fn apply_runtime_sandbox_inner(cfg: &HaldirConfig, config_path: Option<&Path>) -
         let plan = build_sandbox_plan(cfg, config_path);
         apply_landlock(&plan)
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn group_socket_dirs(cfg: &HaldirConfig) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if cfg.http.enabled && let Some(sock) = non_empty(cfg.http.check_unix_socket.as_deref()) {
+        push_non_root_dir(&mut dirs, parent_dir_of(Path::new(sock)));
+    }
+    dirs
 }
 
 pub(crate) fn writable_data_dirs(cfg: &HaldirConfig) -> Vec<PathBuf> {

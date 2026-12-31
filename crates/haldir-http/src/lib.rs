@@ -19,6 +19,8 @@ mod bound_body;
 pub mod auth_check;
 mod buffers;
 pub mod camouflage_probe;
+mod check_service;
+mod check_unix;
 mod closing;
 mod conn;
 mod context;

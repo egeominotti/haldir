@@ -1,28 +1,32 @@
+use super::byte_flags::{F_AMP, F_COLON, F_DOT_LP, F_DQUOTE, F_LT, F_SQUOTE, F_XSS_JS};
 use super::xss_string::scan_string_breakout;
 use super::xss_tags::{scan_attribute_breakout, scan_encoded_scheme, scan_html_tags};
 
 /// Pure Sans-IO structural HTML/JS XSS detector (zero regex, 0% FP on prose/math/JSON).
-pub(super) fn detect_syntactic_xss(input: &[u8]) -> Option<&'static str> {
+pub(super) fn detect_syntactic_xss(input: &[u8], flags: u16) -> Option<&'static str> {
     if input.len() < 6 { return None; }
-    scan_html_tags(input, true)
-        .or_else(|| scan_uri_schemes(input))
-        .or_else(|| scan_encoded_scheme(input))
-        .or_else(|| scan_js_sink_breakout(input))
-        .or_else(|| scan_attribute_breakout(input))
-        .or_else(|| scan_string_breakout(input, true))
+    (flags & F_LT != 0).then(|| scan_html_tags(input, true)).flatten()
+        .or_else(|| (flags & F_COLON != 0).then(|| scan_uri_schemes(input)).flatten())
+        .or_else(|| (flags & F_AMP != 0).then(|| scan_encoded_scheme(input)).flatten())
+        .or_else(|| (flags & F_DOT_LP != 0 && flags & F_XSS_JS != 0).then(|| scan_js_sink_breakout(input)).flatten())
+        .or_else(|| (flags & (F_SQUOTE | F_DQUOTE) != 0).then(|| scan_attribute_breakout(input)).flatten())
+        .or_else(|| scan_string_breakout(input, true, flags))
 }
 
 /// Like [`detect_syntactic_xss`], for a path. Broken links of the site itself end in
 /// `/javascript:void(0)` or in the `<iframe>` of a video, and no page runs either from there.
-pub(super) fn detect_xss_in_path(input: &[u8]) -> Option<&'static str> {
+pub(super) fn detect_xss_in_path(input: &[u8], flags: u16) -> Option<&'static str> {
     if input.len() < 6 { return None; }
-    scan_html_tags(input, false)
-        .or_else(|| scan_js_sink_breakout(input))
-        .or_else(|| scan_attribute_breakout(input))
-        .or_else(|| scan_string_breakout(input, false))
+    (flags & F_LT != 0).then(|| scan_html_tags(input, false)).flatten()
+        .or_else(|| (flags & F_DOT_LP != 0 && flags & F_XSS_JS != 0).then(|| scan_js_sink_breakout(input)).flatten())
+        .or_else(|| (flags & (F_SQUOTE | F_DQUOTE) != 0).then(|| scan_attribute_breakout(input)).flatten())
+        .or_else(|| scan_string_breakout(input, false, flags))
 }
 
 pub(super) fn scan_uri_schemes(input: &[u8]) -> Option<&'static str> {
+    if !input.contains(&b':') {
+        return None;
+    }
     // End of the text already searched for code, and whether code was found there.
     let mut searched: Option<(usize, bool)> = None;
     for i in 0..input.len() {
@@ -184,18 +188,18 @@ pub(super) fn match_scheme_ignoring_ctrl(input: &[u8], mut i: usize, needle: &[u
 }
 
 fn scan_js_sink_breakout(input: &[u8]) -> Option<&'static str> {
-    const SINKS: &[&[u8]] = &[b"document.cookie", b"window.location", b"fromcharcode(", b"eval("];
-    if !input.iter().any(|&b| matches!(b, b';' | b'\'' | b'"' | b'<' | b'(' | b'=' | b'+')) {
-        return None;
-    }
     let is_code = |sink: &[u8], pos: usize| match pos.checked_sub(1).and_then(|p| input.get(p)) {
         _ if !input.get(pos..pos + sink.len()).is_some_and(|w| eq_ci(w, sink)) => false,
         Some(c) if c.is_ascii_alphanumeric() => false,
         prev => sink != b"eval(" || matches!(prev, Some(b';' | b'\'' | b'"' | b'(' | b'=' | b'+' | b'-' | b',' | b':')),
     };
-    // One pass: only `d`, `w`, `f` and `e` start one of them.
-    let is_start = |b: u8| matches!(b | 0x20, b'd' | b'w' | b'f' | b'e');
-    let found = input.iter().enumerate().any(|(pos, &b)| is_start(b) && SINKS.iter().any(|sink| is_code(sink, pos)));
+    let found = input.iter().enumerate().any(|(pos, &b)| match b | 0x20 {
+        b'd' => is_code(b"document.cookie", pos),
+        b'w' => is_code(b"window.location", pos),
+        b'f' => is_code(b"fromcharcode(", pos),
+        b'e' => is_code(b"eval(", pos),
+        _ => false,
+    });
     found.then_some("xss:js_sink")
 }
 

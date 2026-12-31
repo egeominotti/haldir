@@ -1,5 +1,6 @@
 mod anomaly;
 mod binary_body;
+mod byte_flags;
 mod decode;
 mod graphql;
 mod header_values;
@@ -287,14 +288,13 @@ pub(super) fn inspect_slice(
 }
 
 fn detect_in_text(cfg: &WafConfig, text: &[u8], in_path: bool) -> Option<(WafFindingKind, &'static str)> {
-    let detect_xss = if in_path { xss_shell_lexer::detect_xss_in_path } else { xss_shell_lexer::detect_syntactic_xss };
-    let run = |enabled: bool, detect: fn(&[u8]) -> Option<&'static str>, kind: WafFindingKind| {
-        if enabled { detect(text).map(|fingerprint| (kind, fingerprint)) } else { None }
-    };
-    run(cfg.syntactic_sqli, sqli_lexer::detect_syntactic_sqli, WafFindingKind::SyntacticSqli)
-        .or_else(|| run(cfg.syntactic_xss, detect_xss, WafFindingKind::SyntacticXss))
-        .or_else(|| run(cfg.syntactic_shell, shell_lexer::detect_syntactic_shell, WafFindingKind::SyntacticShell))
-        .or_else(|| run(cfg.syntactic_xxe, detect_syntactic_xxe, WafFindingKind::SyntacticXxe))
-        .or_else(|| run(cfg.syntactic_ssti, detect_syntactic_ssti, WafFindingKind::SyntacticSsti))
-        .or_else(|| run(cfg.syntactic_nosqli, detect_syntactic_nosqli_value, WafFindingKind::SyntacticNosqli))
+    let flags = byte_flags::scan(text);
+    if flags == 0 && !text.first().is_some_and(u8::is_ascii_digit) { return None; }
+    if cfg.syntactic_sqli && let Some(fp) = sqli_lexer::detect_syntactic_sqli(text, flags) { return Some((WafFindingKind::SyntacticSqli, fp)); }
+    if cfg.syntactic_xss && let Some(fp) = if in_path { xss_shell_lexer::detect_xss_in_path(text, flags) } else { xss_shell_lexer::detect_syntactic_xss(text, flags) } { return Some((WafFindingKind::SyntacticXss, fp)); }
+    if cfg.syntactic_shell && let Some(fp) = shell_lexer::detect_syntactic_shell(text, flags) { return Some((WafFindingKind::SyntacticShell, fp)); }
+    if cfg.syntactic_xxe && let Some(fp) = detect_syntactic_xxe(text, flags) { return Some((WafFindingKind::SyntacticXxe, fp)); }
+    if cfg.syntactic_ssti && let Some(fp) = detect_syntactic_ssti(text, flags) { return Some((WafFindingKind::SyntacticSsti, fp)); }
+    if cfg.syntactic_nosqli && let Some(fp) = detect_syntactic_nosqli_value(text, flags) { return Some((WafFindingKind::SyntacticNosqli, fp)); }
+    None
 }

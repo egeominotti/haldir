@@ -13,6 +13,12 @@ const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
 const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
 const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+const X_ORIGINAL_URI: HeaderName = HeaderName::from_static("x-original-uri");
+const X_FORWARDED_URI: HeaderName = HeaderName::from_static("x-forwarded-uri");
+const X_ORIGINAL_METHOD: HeaderName = HeaderName::from_static("x-original-method");
+const X_FORWARDED_METHOD: HeaderName = HeaderName::from_static("x-forwarded-method");
+static CHECK_URI_HEADER_NAMES: [HeaderName; 2] = [X_ORIGINAL_URI, X_FORWARDED_URI];
+static CHECK_METHOD_HEADER_NAMES: [HeaderName; 2] = [X_ORIGINAL_METHOD, X_FORWARDED_METHOD];
 /// Each one costs a full check. A chain of proxies that all add their own URI stays far below.
 const MAX_OTHER_CHECK_URIS: usize = 8;
 
@@ -137,10 +143,10 @@ fn is_static_asset_path(path: &str) -> bool {
 /// Returns `true` when a `/_haldir/check` request carries reverse-proxy forwarding markers.
 pub(crate) fn has_proxied_check_marker(suffix_uri: Option<&str>, headers: &HeaderMap) -> bool {
     suffix_uri.is_some()
-        || headers.contains_key("x-original-uri")
-        || headers.contains_key("x-forwarded-uri")
-        || headers.contains_key("x-forwarded-host")
-        || headers.contains_key("x-forwarded-method")
+        || headers.contains_key(&X_ORIGINAL_URI)
+        || headers.contains_key(&X_FORWARDED_URI)
+        || headers.contains_key(&X_FORWARDED_HOST)
+        || headers.contains_key(&X_FORWARDED_METHOD)
 }
 
 /// Selects the authoritative request URI for `/_haldir/check`:
@@ -183,8 +189,8 @@ pub(crate) fn other_check_uris(headers: &HeaderMap) -> Option<Vec<&HeaderValue>>
 }
 
 fn check_uri_headers(headers: &HeaderMap) -> impl Iterator<Item = &HeaderValue> {
-    ["x-original-uri", "x-forwarded-uri"]
-        .into_iter()
+    CHECK_URI_HEADER_NAMES
+        .iter()
         .flat_map(|name| headers.get_all(name).iter().rev())
         .filter(|value| !value.is_empty())
 }
@@ -220,16 +226,23 @@ pub(crate) fn select_check_method<'a>(
     if !trusted_peer {
         return method.as_str();
     }
-    ["x-original-method", "x-forwarded-method"]
-        .into_iter()
+    CHECK_METHOD_HEADER_NAMES
+        .iter()
         .flat_map(|name| headers.get_all(name))
         .filter_map(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .max_by_key(|value| match value.to_ascii_uppercase().as_str() {
-            "POST" => 2u8,
-            "GET" | "HEAD" | "OPTIONS" => 0,
-            _ => 1,
+        .max_by_key(|value| {
+            if value.eq_ignore_ascii_case("POST") {
+                2u8
+            } else if value.eq_ignore_ascii_case("GET")
+                || value.eq_ignore_ascii_case("HEAD")
+                || value.eq_ignore_ascii_case("OPTIONS")
+            {
+                0u8
+            } else {
+                1u8
+            }
         })
         .unwrap_or_else(|| method.as_str())
 }

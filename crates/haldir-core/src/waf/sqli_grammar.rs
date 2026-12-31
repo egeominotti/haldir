@@ -1,9 +1,12 @@
 use super::sqli_probes::{asks_with_call, match_probe};
 use super::sqli_stacked::matches_stacked_query;
-use super::sqli_tokens::{SqlTok, TokTag, TokenRing};
+use super::sqli_tokens::{SqlTok, TokTag, TokenRing, is_only_words};
 
 /// Evaluates grammatical SQLi fingerprints over a bounded `[SqlTok; 32]` token ring.
-pub(super) fn match_sqli_tokens(r: &mut TokenRing) -> Option<&'static str> {
+pub(super) fn match_sqli_tokens(r: &mut TokenRing, input: &[u8]) -> Option<&'static str> {
+    if !r.has_trigger {
+        return None;
+    }
     let quote_broken = r.quoted && r.dropped.is_none();
     if r.open_stack && (0..r.len).any(|k| r.tag(k) == TokTag::Terminator) {
         return Some("sqli:stacked_query");
@@ -19,7 +22,7 @@ pub(super) fn match_sqli_tokens(r: &mut TokenRing) -> Option<&'static str> {
         let tag = r.tag(i);
         if tok == SqlTok::Union {
             let next = skip_to_select(r, i + 1);
-            if r.tok(next) == Some(SqlTok::Select) && !is_union_in_text(r, i) {
+            if r.tok(next) == Some(SqlTok::Select) && !is_union_in_text(r, i, input) {
                 return Some("sqli:union_select");
             }
             r.open_union |= r.tok(next).is_none() && r.is_leaving(i);
@@ -50,11 +53,12 @@ pub(super) fn match_sqli_tokens(r: &mut TokenRing) -> Option<&'static str> {
 /// `European Union Select Committee 2016`: only words from start to end. A database takes no column without
 /// a `from`, and what does without one (a number, a call, a variable) is no word. A year is part of the title
 /// only behind another word of it.
-fn is_union_in_text(r: &TokenRing, union: usize) -> bool {
+fn is_union_in_text(r: &TokenRing, union: usize, input: &[u8]) -> bool {
     let is_word = |k: usize| r.tok(k) == Some(SqlTok::Ident);
-    r.only_words && !r.quoted && r.dropped.is_none() && !r.is_full()
+    !r.quoted && r.dropped.is_none() && !r.is_full()
         && is_word(0)
         && (0..r.len).all(|k| k == union || k == union + 1 || is_word(k) || (r.tag(k) == TokTag::Year && k > union + 2))
+        && is_only_words(input)
 }
 
 /// What follows `union`: `all` or `distinct`, and any number of parentheses.

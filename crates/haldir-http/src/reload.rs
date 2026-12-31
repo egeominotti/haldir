@@ -233,6 +233,9 @@ fn compute_reload_diff(prev: &HaldirConfig, next: &HaldirConfig) -> ReloadDiff {
     if prev.http.check_listen_addr != next.http.check_listen_addr {
         restart_required.push("http.check_listen_addr");
     }
+    if prev.http.check_unix_socket != next.http.check_unix_socket {
+        restart_required.push("http.check_unix_socket");
+    }
     if prev.http.peer_listen_addr != next.http.peer_listen_addr {
         restart_required.push("http.peer_listen_addr");
     }

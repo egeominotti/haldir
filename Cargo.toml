@@ -22,7 +22,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.3.21"
+version = "0.3.22"
 edition = "2024"
 rust-version = "1.98"
 license = "Apache-2.0"
@@ -75,6 +75,21 @@ strip = "symbols"
 
 # Preserve full SIMD / auto-vectorization speed on per-request hot paths.
 [profile.release.package.haldir-core]
+opt-level = 3
+
+[profile.release.package.haldir-http]
+opt-level = 3
+
+[profile.release.package.hyper]
+opt-level = 3
+
+[profile.release.package.http]
+opt-level = 3
+
+[profile.release.package.httparse]
+opt-level = 3
+
+[profile.release.package.bytes]
 opt-level = 3
 
 [profile.release.package.blake3]
