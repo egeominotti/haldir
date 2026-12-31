@@ -61,6 +61,7 @@ sudo sh install.sh --systemd --auto --peer-bundle ./node-eu.bundle.json
 | `/usr/local/bin/haldir` | `0755` `root:root` | Active binary (previous version kept at `haldir.prev`) |
 | `/etc/haldir/haldir.toml` | `0640` `root:haldir` | Active config (preserved on upgrades) |
 | `/var/lib/haldir/` | `0700` `haldir:haldir` | SQLite WAL DB, audit log, and `0600` private keys (`haldir-node.key`, `haldir-mldsa65.sk`, `ssh_host_{ed25519,ecdsa,rsa}_key`) |
+| `/run/haldir/check.sock` *(opt-in)* | `0660` `haldir:haldir` | Optional Unix domain socket data-plane listener when `http.check_unix_socket` is set (`RuntimeDirectory=haldir`, `RuntimeDirectoryMode=0750`; add proxy user to group `haldir`) |
 | `/etc/haldir/proxies/*.conf` | `0644` `root:haldir` | Hardened reverse-proxy snippet(s) matching installed proxy. A file that you have changed is kept; the new one is then beside it as `*.conf.new` |
 | `/etc/systemd/system/haldir.service` | `0644` `root:root` | Hardened unit (`1.1 OK`, `RemoveIPC=true`, `systemctl reload` that fails if Haldir refuses the new configuration or certificate). Each `--systemd` run replaces it and keeps a changed one as `haldir.service.prev`: put your own settings into `systemctl edit haldir`, which stays |
 

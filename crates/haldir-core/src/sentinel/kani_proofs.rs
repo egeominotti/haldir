@@ -41,7 +41,7 @@ fn symbolic_sentinel_policy(
             enabled: true,
             listen_addr: String::new(),
             admin_listen_addr: String::new(),
-            check_listen_addr: None,
+            check_listen_addr: None, check_unix_socket: None,
             peer_listen_addr: None,
             peer_allowed_cidrs: Vec::new(),
             peer_tls_cert_path: None,

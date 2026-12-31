@@ -20,7 +20,8 @@ Isolate data-plane forward-auth checks from control-plane admin endpoints and pu
 
 | Address (`haldir init`) | Config Key | Exposure & Routes |
 | --- | --- | --- |
-| `127.0.0.1:9091` | `http.check_listen_addr` | **Data-plane only:** serves `/_haldir/check*` plus `/healthz` and `/readyz` (zero access to `/metrics`, admin, or ingest routes) |
+| `127.0.0.1:9091` | `http.check_listen_addr` | **Data-plane only (TCP):** serves `/_haldir/check*` plus `/healthz` and `/readyz` (zero access to `/metrics`, admin, or ingest routes) |
+| `/run/haldir/check.sock` *(opt-in)* | `http.check_unix_socket` | **Data-plane only (Unix socket):** serves `/_haldir/check*`, `/healthz`, and `/readyz` over `AF_UNIX` (`0660 haldir:haldir` inside `0750` `RuntimeDirectory=haldir`), bypassing loopback TCP (`+17.3%` RPS, `-59.1%` cache misses vs TCP). Can run alongside `http.check_listen_addr` for seamless TCP failover |
 | `127.0.0.1:9090` | `http.admin_listen_addr` | **Control-plane, loopback by default (`admin_security_guard` blocks DNS rebinding `421` & CSRF `403`, enforces v2 timestamp HMAC on non-loopback reads):** `/healthz`, `/readyz`, `/metrics`, `/_haldir/admin/bans`, `/_haldir/admin/unban`, `/_haldir/admin/bait-snippet`, `/_haldir/ingest/canary-trip`, `/_haldir/ingest/waf-alert` |
 | `127.0.0.1:8080` | `http.listen_addr` | **Tarpit / inline proxy:** HTTP/1.0, HTTP/1.1, HTTP/2 (`h2`/`h2c`), optional **HTTP/3 (`h3`/QUIC)** (`enable_http3` + `http3_listen_addr`), **WebSocket (`101`)** pass-through (`enable_websocket`), native PQ-TLS 1.3 (`X25519MLKEM768`, live `SIGHUP` cert rotation), opt-in `[waf]` & fake internal APIs |
 | `127.0.0.1:2222` | `ssh.listen_addr` | **Strict PQ-SSH honeypot:** `russh` Ubuntu 24.04 VFS shell, passive lateral-movement auditing, live `SIGHUP` policy reload, and pre-banner slow tarpit |
@@ -869,6 +870,62 @@ spec:
 ```
   </TabItem>
 </Tabs>
+
+<span id="unix-socket" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Unix Domain Socket (`http.check_unix_socket`)
+
+When your reverse proxy runs on the same Linux host as Haldir, bind a local Unix domain socket for `/_haldir/check*` to skip the loopback TCP stack (`+17.3%` throughput and `-59.1%` CPU cache misses in Proxmox KVM benchmarks — **`79,053 req/s`**, `0.832 ms` p50 on 2 cores with WAF + exploit traps + Landlock `ABI::V5`).
+
+1. **Enable `http.check_unix_socket` in `haldir.toml`** (keep `check_listen_addr = "127.0.0.1:9091"` active as well if you want automatic TCP failover during upgrades or container redeploys):
+
+```toml title="haldir.toml (Unix socket check listener)"
+[http]
+check_listen_addr = "127.0.0.1:9091"
+check_unix_socket = "/run/haldir/check.sock"
+```
+
+2. **Grant the proxy worker group access to `haldir`** (`haldir.service` creates `/run/haldir` at `0750` via `RuntimeDirectory=haldir` and `RuntimeDirectoryMode=0750`, and Haldir binds the socket under serialized `umask(0o007)` with mode `0660 haldir:haldir`; pre-Tokio Landlock `ABI::V5` automatically adds the socket parent directory to non-execute `rw_paths`):
+
+```bash title="Native systemd proxy (Nginx or Caddy)"
+sudo usermod -aG haldir caddy        # or www-data / nginx
+sudo systemctl restart haldir caddy  # restart once so the proxy picks up the `haldir` group
+ls -la /run/haldir/check.sock        # srw-rw---- 1 haldir haldir ... /run/haldir/check.sock
+```
+
+For a **Dockerized reverse proxy** (e.g. Caddy or Nginx running as a non-root container user on the same host), mount `/run/haldir:/run/haldir` and pass the host's numeric `haldir` GID via `group_add` (`getent group haldir | cut -d: -f3`):
+
+```yaml title="docker-compose.yml (Dockerized proxy sharing /run/haldir)"
+services:
+  caddy:
+    volumes:
+      - /run/haldir:/run/haldir
+    group_add:
+      - "992"   # replace with `getent group haldir | cut -d: -f3` on your host
+```
+
+3. **Point your reverse proxy at `/run/haldir/check.sock`**:
+
+```nginx title="nginx.conf (Unix socket upstream)"
+upstream haldir_check {
+    server unix:/run/haldir/check.sock;
+    server 127.0.0.1:9091 backup;
+    keepalive 32;
+}
+```
+
+```text title="Caddyfile (Unix socket + TCP fallback)"
+forward_auth @haldir_check unix//run/haldir/check.sock 127.0.0.1:9091 {
+	uri /_haldir/check
+	lb_policy first
+	lb_try_duration 100ms
+	# keep the same copy_headers, header_up, handle_response, and transport http timeouts
+}
+```
+
+<Aside type="note" title="Hardened Socket Lifecycle">
+  Config validation requires an absolute path `<= 100` bytes with no `..` segments or control bytes. At startup Haldir refuses non-socket paths (regular files, symlinks, directories) and refuses to unlink a live listening socket (verified via non-blocking connect probe); on shutdown it verifies `(dev, ino)` before removing the socket so a restarted instance's socket is never deleted. Because `AF_UNIX` has no remote IP, Haldir assigns loopback `PeerInfo` (`127.0.0.1`), which honors `X-Haldir-Client-IP` / `X-Forwarded-For` / `X-Real-IP` only when loopback is in `trusted_proxies`. Changing `http.check_unix_socket` requires a restart (`haldir_config_restart_required`).
+</Aside>
 
 <span id="universal-bait" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 

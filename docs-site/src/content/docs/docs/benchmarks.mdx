@@ -66,10 +66,11 @@ Native Linux `wrk` and Nginx runs against real loopback upstreams confirm bulkhe
 | Workload | Throughput / Latency | Footprint / Errors |
 | --- | --- | --- |
 | `/_haldir/check` (`ArcSwap` `BanTable`) | `288k req/s` | Lock-free reads, `0` errors |
+| `/_haldir/check` (`v0.3.22` PGO, 2 cores, `waf=true` + `exploit_traps` + Landlock) | **`67,036 req/s`** TCP (`0.98 ms` p50) · **`79,053 req/s`** Unix socket (`0.83 ms` p50) | `18.1 MiB` RSS, `0` errors (`1.98×` vs `v0.3.21`) |
 | Inline proxy (clean traffic) | `102,181 req/s` · `0.98 ms p99` | `0` errors |
 | Inline proxy (100% tarpit saturation) | `99,821 req/s` · `1.15 ms p99` | `0` benign errors |
-| Live production RSS (`dmluxurybrands.com`) | `~13.3 MiB` RSS | `33` open FDs |
-| Release binary (`v0.3.3`) | `9.02 MiB` Static PIE musl & Full RELRO + PIE glibc (`build-std` + `immediate-abort` + hot-path `-O3` + `lld --icf=safe`) + **`369.2 KiB`** (`x64`) / **`383.0 KiB`** (`x64-v3`) `haldir-sentinel` Edge AI sidecar (`-O3` `pmaddwd`/`vpmaddwd`) | Fat-LTO + `15.6 KiB` `haldir-ebpf.o` + `haldir-sentinel-train` + CycloneDX 1.5 SBOM |
+| Live production RSS (`dmluxurybrands.com`) | `~10.8–13.3 MiB` RSS | `33` open FDs |
+| Release binary (`v0.3.22` PGO) | `14.69 MiB` PGO Static PIE `musl` & Full RELRO + PIE `glibc` (native two-stage PGO + hot-path `-O3` + Fat-LTO + `GNU_RELRO` + NX) + **`369.2 KiB`** (`x64`) / **`383.0 KiB`** (`x64-v3`) `haldir-sentinel` Edge AI sidecar (`-O3` `pmaddwd`/`vpmaddwd`) | Fat-LTO + `15.6 KiB` `haldir-ebpf.o` + `haldir-sentinel-train` + CycloneDX 1.5 SBOM |
 | Haldir Sentinel Edge AI (`v0.3.2`, KVM) | Portable SSE2: `0.174 ms/inf` (`5,742 inf/s` 1w, `63,129 inf/s` 16w) · Optional **`x86-64-v3` AVX2**: **`0.091 ms/inf`** (`10,962 inf/s` 1w [`1.91×`, `-49.3%` cycles], `39,491 inf/s` 4w, `72,138 inf/s` 8w, **`89,707 inf/s`** med / **`97,141 inf/s`** peak 16w [`538k–583k events/s`]) · `-0.31%` RPS `/_haldir/check` delta | `369.2 KiB` (`x64`) / `383.0 KiB` (`x64-v3`) musl PIE · `4.75 MiB` idle PSS (`24.0 MiB` 16w peak) · `Landlock ABI::V5` · `0` idle CPU ticks |
 | Linux XDP `LpmTrie` | `1.1 µs` pass · `1.6–2.3 µs` drop | Kernel allowlist beats blocklist |
 
@@ -102,6 +103,19 @@ bash scripts/profile-proxmox.sh --label after --reuse-vm
 bash scripts/profile-proxmox.sh --compare tmp/profiles/before tmp/profiles/after
 bash scripts/profile-proxmox.sh --destroy-only   # ensure ephemeral VM is purged if kept
 ```
+
+### `v0.3.22` Data-Plane Optimization, Release PGO & Unix Domain Socket (Proxmox KVM)
+
+Measured end-to-end inside an ephemeral 16-vCPU Proxmox KVM VM (`--cpu host --balloon 0`, ASLR disabled, `haldir` pinned to cores `0–1`, load generator on cores `2–15`, full production config: `waf.enabled = true`, `http.exploit_traps = true`, `http.inject_web_canaries = true`, Landlock `ABI::V5` enforced):
+
+| Build / Transport | Throughput (`/_haldir/check`) | `p50` | `p99` | CPU Cycles / req | Cache Misses | RSS / ELF |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `v0.3.21` baseline (`musl`, TCP `127.0.0.1:9091`) | `39,957 req/s` | `1.64 ms` | `2.43 ms` | `274,347` | `862.9M` | `20.0 MiB` / `15.09 MiB` |
+| `v0.3.22` code opts, no PGO (`musl`, TCP) | `63,849 req/s` (`+59.8%`) | `1.03 ms` | `1.52 ms` | — | `540.4M` | `17.6 MiB` / `14.15 MiB` |
+| `v0.3.22` **Release PGO** (`musl`, TCP) | **`67,036 req/s`** (`+67.8%` / `1.68×`) | **`0.98 ms`** | **`1.45 ms`** | **`158,159`** (`-42.4%`) | `413.2M` (`-52.1%`) | `18.1 MiB` / `14.69 MiB` |
+| `v0.3.22` **Release PGO + Unix Socket** (`/run/haldir/check.sock`, `8t × 64c`) | **`79,053 req/s`** (`+97.8%` / **`1.98×`**; `+17.3%` vs TCP) | **`0.832 ms`** | **`1.228 ms`** | — | **`154.5M`** (`-59.1%` vs TCP) | `18.1 MiB` / `14.69 MiB` |
+
+Every optimization was kept only after proving a measurable win on Proxmox KVM (dedicated HTTP/1.1 `CheckService`, single-pass `u16` WAF byte-class bitmask, stack `[(&str, &str); 32]` UTF-8 header decoding, lazy SQLi lexer jump table, zero-alloc cookie scan, dotless exploit-trap fast paths, two-stage Release PGO via `scripts/pgo-train.sh`, and `http.check_unix_socket`). Verified end-to-end behind real Nginx `auth_request` (`3,768,952` requests over `/run/haldir/check.sock` with `p99 718 µs`, clean allow + `Link`/`X-Request-Id`, SQLi routed to tarpit, `/.env` routed to canary decoy, admin `:9090/_haldir/check` returning `404`, and Landlock `ABI::V5` active).
 
 <span id="formal-proofs" />
 

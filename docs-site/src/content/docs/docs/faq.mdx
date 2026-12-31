@@ -26,7 +26,7 @@ People cannot see the comment or the off-screen link. Crawlers that obey `/robot
 
 ## Where does Haldir sit in my stack?
 
-Most deployments keep their reverse proxy. The proxy asks Haldir about each request on `127.0.0.1:9091/_haldir/check` and sends tarpit decisions to the maze listener on `127.0.0.1:8080`. Haldir can also run as an inline reverse proxy or standalone. Configs for Nginx, Caddy, Traefik, Envoy, HAProxy and Kubernetes Ingress are in [Reverse Proxies](../proxies/).
+Most deployments keep their reverse proxy. The proxy asks Haldir about each request on `127.0.0.1:9091/_haldir/check` — or directly over a local Unix domain socket `/run/haldir/check.sock` (`http.check_unix_socket`) to bypass loopback TCP — and sends tarpit decisions to the maze listener on `127.0.0.1:8080`. Haldir can also run as an inline reverse proxy or standalone. Configs for Nginx, Caddy, Apache2, Traefik, Envoy, HAProxy and Kubernetes Ingress are in [Reverse Proxies](../proxies/).
 
 <ForwardAuth id="faq-fwdauth" />
 
@@ -75,7 +75,7 @@ The demo starts a real Haldir with a simulated AI agent, which follows the hidde
 
 ## What does it cost to run?
 
-The software is free. At rest it takes about `17 MiB` of memory (`~12.9 MiB` static Linux binary, plus an optional `369.2 KiB` `haldir-sentinel` Edge AI sidecar using `4.75 MiB` PSS), answering `288k` checks/s on loopback with `139.3 ns` clean canary scans and `0` heap allocations in SIMD exploit traps. The maze needs no LLM, no GPU, and no external service.
+The software is free. At rest it takes about `10–18 MiB` of memory (`~14.7 MiB` PGO static Linux binary, plus an optional `369.2 KiB` `haldir-sentinel` Edge AI sidecar using `4.75 MiB` PSS), serving `67,036` checks/s over TCP (`0.98 ms` p50) and `79,053` checks/s over Unix domain socket (`0.83 ms` p50) on 2 cores with Zero-Rule WAF, exploit traps, and Landlock `ABI::V5` enabled (`139.3 ns` clean canary scans and `0` heap allocations in SIMD exploit traps). The maze needs no LLM, no GPU, and no external service.
 
 ## Does Haldir include behavioral AI detection for agents that ignore hidden bait?
 
