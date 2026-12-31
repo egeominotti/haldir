@@ -84,7 +84,8 @@ impl<'a> Cluster<'a> {
         let index = |name: String, docs: u64, size: u64, created: u64, holds, first: u64, every_ms: u64| Index {
             uuid: random_id(company, &name),
             deleted: if holds == Holds::Secrets { company.number(&name, 0, 4) } else { 0 },
-            bytes: docs * size + 4_900, created, replicas, docs, holds, first, every_ms, name,
+            bytes: docs * size + company.number(&format!("{name} overhead"), 3_100, 11_900),
+            created, replicas, docs, holds, first, every_ms, name,
         };
         // What people search is built anew each night, with what came in since.
         let nightly = |name: String, size: u64, daily: u64, holds| {
@@ -111,7 +112,7 @@ impl<'a> Cluster<'a> {
         let mut all = vec![
             nightly(customers.to_owned(), company.number("elastic customer bytes", 290, 560), company.number("elastic customers a day", 3, 60), Holds::Customers),
             nightly(orders, company.number("elastic order bytes", 190, 330), company.number("elastic orders a day", 40, 900), Holds::Orders),
-            index(secrets, count, 1_900, old, Holds::Secrets, old, DAY * 6_700),
+            index(secrets, count, company.number("elastic secret bytes", 1_100, 3_400), old, Holds::Secrets, old, DAY * 6_700),
         ];
         let logs = match company.number("elastic logs", 0, 4) {
             0 => "logstash".to_owned(),
