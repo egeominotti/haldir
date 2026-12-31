@@ -1436,6 +1436,59 @@ async fn p2_delayed_dlp_coalesces_one_byte_chunks_linearly_and_still_blocks_leak
 }
 
 #[tokio::test]
+async fn p2_delayed_dlp_holds_back_split_leak_across_flush_delay() {
+    let app = Router::new().route(
+        "/delayed-split-leak",
+        get(|| async {
+            let parts: Vec<(Duration, &'static [u8])> = vec![
+                (Duration::ZERO, b"<html><body>clean-prefix"),
+                (Duration::from_millis(5_200), b"root:x:0:0:root:"),
+                (Duration::from_millis(120), b"/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n"),
+                (Duration::from_millis(120), b"NEVER_SENT_TAIL"),
+            ];
+            let stream = futures_util::stream::unfold(parts.into_iter(), |mut iter| async move {
+                let (delay, data) = iter.next()?;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                Some((Ok::<_, std::io::Error>(Bytes::from_static(data)), iter))
+            });
+            ([(CONTENT_TYPE, "text/html")], Body::from_stream(stream))
+        }),
+    );
+
+    let (up_addr, _up_stop) = serve_upstream(app).await;
+    let mut policy = base_policy(DeploymentMode::Inline);
+    policy.http.upstream_url = Some(format!("http://{up_addr}"));
+    policy.waf.response_dlp_enabled = true;
+    policy.waf.response_dlp_mode = WafMode::Block;
+    policy.waf.response_dlp_max_bytes = 32_768;
+
+    let srv = spawn_server(HttpServerConfig::new(policy), fresh_engine_with(CANARY_SECRET), None, None).await;
+    let leak_ip = "198.51.100.222";
+    let req = format!(
+        "GET /delayed-split-leak HTTP/1.1\r\nHost: shop.example\r\nX-Forwarded-For: {leak_ip}\r\nConnection: close\r\n\r\n"
+    );
+    let mut stream = TcpStream::connect(srv.local).await.expect("connect split leak");
+    stream.write_all(req.as_bytes()).await.expect("write split leak");
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut buf))
+        .await
+        .expect("split leak timeout");
+    let resp = String::from_utf8_lossy(&buf);
+    assert!(
+        !resp.contains("root:x:0:0:"),
+        "partial delayed leak flushed across coalesce delay!\n{resp}"
+    );
+    assert!(!resp.contains("NEVER_SENT_TAIL"), "post-leak tail was not aborted!\n{resp}");
+    assert_eq!(
+        srv.bans.check(&ActorKey::Ip(leak_ip.parse().expect("ip")), None, now_ms()),
+        BanVerdict::Drop,
+        "split delayed leak must ban attacker"
+    );
+}
+
+#[tokio::test]
 async fn p3_http2_authority_preserved_for_inline_dlp_and_404_flood_tarpits() {
     let app = Router::new()
         .route("/leak", get(|| async { ([(CONTENT_TYPE, "text/plain")], PASSWD) }))

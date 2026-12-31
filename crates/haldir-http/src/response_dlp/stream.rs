@@ -15,6 +15,7 @@ use super::{record_and_ban_dlp_finding, report_dlp_finding};
 
 const COALESCE_MIN_BYTES: usize = 1_024;
 const COALESCE_FLUSH_DELAY: Duration = Duration::from_millis(50);
+const DLP_HOLDBACK_BYTES: usize = 256;
 
 /// A copy of the first bytes of a response that goes on to the client meanwhile. It is judged once
 /// it is long enough, or when the response is over, also if the client leaves before.
@@ -67,6 +68,7 @@ enum TailState<S> {
     Checking {
         rest: Pin<Box<S>>,
         seen: Vec<u8>,
+        held: Vec<u8>,
         max_bytes: usize,
         ctx: Box<DelayedDlpCtx>,
     },
@@ -94,7 +96,7 @@ where
         path: path.to_owned(),
     });
     let tail = stream::unfold(
-        TailState::Checking { rest, seen, max_bytes, ctx: tail_ctx },
+        TailState::Checking { rest, seen, held: Vec::new(), max_bytes, ctx: tail_ctx },
         step_delayed_tail,
     );
     let head = (!prefix_bytes.is_empty()).then_some(Ok::<Bytes, std::io::Error>(prefix_bytes));
@@ -114,16 +116,28 @@ where
             let item = rest.next().await?;
             Some((item.map_err(std::io::Error::other), TailState::Passthrough(rest)))
         }
-        TailState::Checking { mut rest, mut seen, max_bytes, ctx } => {
+        TailState::Checking { mut rest, mut seen, mut held, max_bytes, ctx } => loop {
             let first = loop {
-                match rest.next().await? {
-                    Err(err) => return Some((Err(std::io::Error::other(err)), TailState::Done)),
-                    Ok(chunk) if chunk.is_empty() => continue,
-                    Ok(chunk) => break chunk,
+                match rest.next().await {
+                    None => {
+                        return (!held.is_empty())
+                            .then_some((Ok(Bytes::from(held)), TailState::Done));
+                    }
+                    Some(Err(err)) => {
+                        let io_err = std::io::Error::other(err);
+                        return if !held.is_empty() {
+                            Some((Ok(Bytes::from(held)), TailState::YieldErr(io_err)))
+                        } else {
+                            Some((Err(io_err), TailState::Done))
+                        };
+                    }
+                    Some(Ok(chunk)) if chunk.is_empty() => continue,
+                    Some(Ok(chunk)) => break chunk,
                 }
             };
             let (out_bytes, eof, stream_err) =
                 coalesce_checking_chunks(&mut rest, &mut seen, max_bytes, first).await;
+            held.extend_from_slice(&out_bytes);
 
             if let Some(finding) = inspect_response_leak(&seen) {
                 let policy = Arc::clone(&ctx.state.snapshot().policy);
@@ -141,17 +155,27 @@ where
                     None if eof => TailState::Done,
                     None => TailState::Passthrough(rest),
                 };
-                return Some((Ok(out_bytes), next));
+                return Some((Ok(Bytes::from(held)), next));
             }
 
-            let next = match stream_err {
-                Some(err) => TailState::YieldErr(err),
-                None if eof => TailState::Done,
-                None if seen.len() >= max_bytes => TailState::Passthrough(rest),
-                None => TailState::Checking { rest, seen, max_bytes, ctx },
-            };
-            Some((Ok(out_bytes), next))
-        }
+            if stream_err.is_some() || eof || seen.len() >= max_bytes {
+                let next = match stream_err {
+                    Some(err) => TailState::YieldErr(err),
+                    None if eof => TailState::Done,
+                    None => TailState::Passthrough(rest),
+                };
+                return Some((Ok(Bytes::from(held)), next));
+            }
+
+            if held.len() > DLP_HOLDBACK_BYTES {
+                let emit_len = held.len().saturating_sub(DLP_HOLDBACK_BYTES);
+                let tail = held.split_off(emit_len);
+                return Some((
+                    Ok(Bytes::from(held)),
+                    TailState::Checking { rest, seen, held: tail, max_bytes, ctx },
+                ));
+            }
+        },
     }
 }
 
