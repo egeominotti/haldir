@@ -281,7 +281,7 @@
       "cargo test -p haldir-cli --lib --test top_words --test top_attackers_real --test top_screens_real --test top_truth_real --test top_tui_regressions --test top_live_real --test top_and_profiles --locked",
       "cargo test -p haldir-http --test request_saved_real --locked"
     ],
-    "passes": false
+    "passes": true
   },
   {
     "id": "decoys-that-differ-per-node-027",
@@ -294,6 +294,6 @@
       "cargo test -p haldir-ssh --locked",
       "cargo test -p haldir-decoy --locked"
     ],
-    "passes": false
+    "passes": true
   }
 ]
