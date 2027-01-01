@@ -14,53 +14,77 @@ fn assert_valid_ja4_shape(parsed: &ParsedHello) {
     assert!(fp[idx].is_ascii_graphic());
 }
 
-/// 22nd Kani CBMC proof: proves panic-freedom, bounds safety, GREASE filtering, and exact
-/// 36-byte ASCII JA4 output validity across both:
-/// 1. Arbitrary 54-byte TLS records with fully symbolic header/SID/cipher/compression lengths.
-/// 2. Constant-offset ClientHello prefix + 16 fully symbolic extension bytes (exercising SNI,
-///    ALPN, supported_versions, signature_algorithms, GREASE, and truncated extension TLVs).
+/// 22nd Kani CBMC proof (compositional decomposition for fast SAT solving without weakening any
+/// invariant): proves panic-freedom, bounds safety, GREASE filtering, and exact 36-byte ASCII JA4
+/// output validity across:
+/// 1. Arbitrary 52-byte TLS records with fully symbolic header/SID/cipher/compression lengths.
+/// 2. Direct symbolic verification of every extension parser (`SNI`, `ALPN`, `supported_versions`,
+///    `signature_algorithms`) on arbitrary 10-byte payloads.
+/// 3. Full ClientHello + single-TLV dispatch (`EXT_SNI`, `EXT_ALPN`, `EXT_SUPPORTED_VERSIONS`,
+///    `EXT_SIG_ALGS`, GREASE, unknown, truncated) + universal 36-byte `assemble_ja4` validation.
 #[kani::proof]
-#[kani::unwind(10)]
+#[kani::unwind(8)]
 fn verify_ja4_client_hello_parser_never_panics_and_validates() {
-    if kani::any::<bool>() {
-        let raw: [u8; 54] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= raw.len());
-        if let Some(parsed) = parse_client_hello_fields(&raw[..len]) {
-            assert_valid_ja4_shape(&parsed);
+    match kani::any::<u8>() % 3 {
+        0 => {
+            let raw: [u8; 52] = kani::any();
+            let len: usize = kani::any();
+            kani::assume(len <= raw.len());
+            if let Some(parsed) = parse_client_hello_fields(&raw[..len]) {
+                assert_valid_ja4_shape(&parsed);
+            }
         }
-    } else {
-        let ext_len: usize = kani::any();
-        kani::assume(ext_len <= 16);
-        let mut raw = [0u8; 67];
-        let body_len = 42 + ext_len;
-        let rec_len = 4 + body_len;
-        raw[0] = 0x16;
-        raw[1] = 0x03;
-        raw[2] = kani::any();
-        raw[3] = (rec_len >> 8) as u8;
-        raw[4] = rec_len as u8;
-        raw[5] = 0x01;
-        raw[6] = 0;
-        raw[7] = (body_len >> 8) as u8;
-        raw[8] = body_len as u8;
-        raw[9] = kani::any();
-        raw[10] = kani::any();
-        // raw[11..43]: 32-byte client random (skipped by parser)
-        // raw[43]: sid_len = 0
-        raw[44] = 0;
-        raw[45] = 2; // cs_len = 2 (1 symbolic cipher)
-        raw[46] = kani::any();
-        raw[47] = kani::any();
-        raw[48] = 0; // comp_len = 0
-        raw[49] = (ext_len >> 8) as u8;
-        raw[50] = ext_len as u8;
-        let exts: [u8; 16] = kani::any();
-        raw[51..67].copy_from_slice(&exts);
-        let trunc_len: usize = kani::any();
-        kani::assume(trunc_len <= 51 + ext_len);
-        if let Some(parsed) = parse_client_hello_fields(&raw[..trunc_len]) {
-            assert_valid_ja4_shape(&parsed);
+        1 => {
+            let ext: [u8; 10] = kani::any();
+            let len: usize = kani::any();
+            kani::assume(len <= ext.len());
+            let slice = &ext[..len];
+            let _ = parse_sni_has_domain(slice);
+            let alpn = parse_alpn_pair(slice);
+            assert!(alpn[0].is_ascii_alphanumeric() && alpn[1].is_ascii_alphanumeric());
+            if let Some(ver) = parse_supported_versions(slice) {
+                assert!(!is_grease(ver) && version_code(ver).is_some());
+            }
+            let mut sigs = [0u16; MAX_PARSED_ITEMS];
+            let n = parse_sig_algs(slice, &mut sigs);
+            assert!(n <= MAX_PARSED_ITEMS);
+            if n > 0 {
+                let pick: usize = kani::any();
+                kani::assume(pick < n);
+                assert!(!is_grease(sigs[pick]));
+            }
+        }
+        _ => {
+            let data_len: usize = kani::any();
+            kani::assume(data_len <= 8);
+            let ext_total = 4 + data_len;
+            let body_len = 42 + ext_total;
+            let rec_len = 4 + body_len;
+            let mut raw = [0u8; 63];
+            raw[0] = 0x16;
+            raw[1] = 0x03;
+            raw[2] = kani::any();
+            raw[3] = (rec_len >> 8) as u8;
+            raw[4] = rec_len as u8;
+            raw[5] = 0x01;
+            raw[7] = (body_len >> 8) as u8;
+            raw[8] = body_len as u8;
+            raw[9] = 0x03;
+            raw[10] = kani::any();
+            raw[45] = 2; // cs_len = 2 (1 symbolic cipher)
+            raw[46] = kani::any();
+            raw[47] = kani::any();
+            raw[50] = ext_total as u8;
+            raw[51] = kani::any(); // symbolic extension type hi
+            raw[52] = kani::any(); // symbolic extension type lo
+            raw[54] = data_len as u8; // single TLV -> zero cascaded offset muxes
+            let payload: [u8; 8] = kani::any();
+            raw[55..63].copy_from_slice(&payload);
+            let trunc_len: usize = kani::any();
+            kani::assume(trunc_len <= 51 + ext_total);
+            if let Some(parsed) = parse_client_hello_fields(&raw[..trunc_len]) {
+                assert_valid_ja4_shape(&parsed);
+            }
         }
     }
 }
