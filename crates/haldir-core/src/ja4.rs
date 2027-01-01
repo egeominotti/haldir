@@ -154,21 +154,15 @@ fn hash_12_hex(items: &[u16], sig_algs: Option<&[u16]>) -> [u8; 12] {
     out
 }
 
-struct ParsedHello {
-    ver: [u8; 2],
-    has_sni: bool,
-    cipher_count: usize,
-    ext_count: usize,
-    alpn: [u8; 2],
+struct ParsedHeader<'a> {
+    legacy_ver: u16,
     ciphers: [u16; MAX_PARSED_ITEMS],
+    cipher_count: usize,
     cipher_stored: usize,
-    exts: [u16; MAX_PARSED_ITEMS],
-    ext_stored: usize,
-    sig_algs: [u16; MAX_PARSED_ITEMS],
-    sig_count: usize,
+    exts_bytes: &'a [u8],
 }
 
-fn parse_client_hello_fields(record: &[u8]) -> Option<ParsedHello> {
+fn parse_client_hello_header(record: &[u8]) -> Option<ParsedHeader<'_>> {
     if record.len() < 9 || *record.first()? != TLS_RECORD_HANDSHAKE || *record.get(1)? != 0x03 {
         return None;
     }
@@ -201,57 +195,79 @@ fn parse_client_hello_fields(record: &[u8]) -> Option<ParsedHello> {
 
     let comp_len = usize::from(read_u8(body, &mut pos)?);
     read_slice(body, &mut pos, comp_len)?;
+    let exts_bytes = if pos < body.len() {
+        let exts_len = usize::from(read_u16(body, &mut pos)?);
+        read_slice(body, &mut pos, exts_len)?
+    } else {
+        &[]
+    };
+    Some(ParsedHeader { legacy_ver, ciphers, cipher_count, cipher_stored, exts_bytes })
+}
 
+struct ParsedExtensions {
+    has_sni: bool,
+    alpn: [u8; 2],
+    max_ver: Option<u16>,
+    exts: [u16; MAX_PARSED_ITEMS],
+    ext_count: usize,
+    ext_stored: usize,
+    sig_algs: [u16; MAX_PARSED_ITEMS],
+    sig_count: usize,
+}
+
+fn parse_client_hello_extensions(exts_bytes: &[u8]) -> Option<ParsedExtensions> {
     let mut exts = [0u16; MAX_PARSED_ITEMS];
     let mut sig_algs = [0u16; MAX_PARSED_ITEMS];
     let (mut ext_count, mut ext_stored, mut sig_count) = (0usize, 0usize, 0usize);
     let (mut has_sni, mut alpn, mut max_ver) = (false, *b"00", None::<u16>);
-
-    if pos < body.len() {
-        let exts_len = usize::from(read_u16(body, &mut pos)?);
-        let exts_bytes = read_slice(body, &mut pos, exts_len)?;
-        let mut ep = 0usize;
-        while ep < exts_bytes.len() {
-            let ext_type = read_u16(exts_bytes, &mut ep)?;
-            let ext_len = usize::from(read_u16(exts_bytes, &mut ep)?);
-            let ext_data = read_slice(exts_bytes, &mut ep, ext_len)?;
-            if is_grease(ext_type) { continue; }
-            ext_count = ext_count.saturating_add(1);
-            match ext_type {
-                EXT_SNI => { has_sni = parse_sni_has_domain(ext_data); }
-                EXT_ALPN => { alpn = parse_alpn_pair(ext_data); }
-                EXT_SUPPORTED_VERSIONS => {
-                    max_ver = parse_supported_versions(ext_data).or(max_ver);
-                    if let Some(slot) = exts.get_mut(ext_stored) { *slot = ext_type; ext_stored += 1; }
-                }
-                EXT_SIG_ALGS => {
-                    sig_count = parse_sig_algs(ext_data, &mut sig_algs);
-                    if let Some(slot) = exts.get_mut(ext_stored) { *slot = ext_type; ext_stored += 1; }
-                }
-                _ => {
-                    if let Some(slot) = exts.get_mut(ext_stored) { *slot = ext_type; ext_stored += 1; }
-                }
+    let mut ep = 0usize;
+    while ep < exts_bytes.len() {
+        let ext_type = read_u16(exts_bytes, &mut ep)?;
+        let ext_len = usize::from(read_u16(exts_bytes, &mut ep)?);
+        let ext_data = read_slice(exts_bytes, &mut ep, ext_len)?;
+        if is_grease(ext_type) { continue; }
+        ext_count = ext_count.saturating_add(1);
+        match ext_type {
+            EXT_SNI => { has_sni = parse_sni_has_domain(ext_data); }
+            EXT_ALPN => { alpn = parse_alpn_pair(ext_data); }
+            EXT_SUPPORTED_VERSIONS => {
+                max_ver = parse_supported_versions(ext_data).or(max_ver);
+                if let Some(slot) = exts.get_mut(ext_stored) { *slot = ext_type; ext_stored += 1; }
+            }
+            EXT_SIG_ALGS => {
+                sig_count = parse_sig_algs(ext_data, &mut sig_algs);
+                if let Some(slot) = exts.get_mut(ext_stored) { *slot = ext_type; ext_stored += 1; }
+            }
+            _ => {
+                if let Some(slot) = exts.get_mut(ext_stored) { *slot = ext_type; ext_stored += 1; }
             }
         }
     }
-    let ver = max_ver.and_then(version_code).or_else(|| version_code(legacy_ver)).unwrap_or(*b"00");
-    Some(ParsedHello { ver, has_sni, cipher_count, ext_count, alpn, ciphers, cipher_stored, exts, ext_stored, sig_algs, sig_count })
+    Some(ParsedExtensions { has_sni, alpn, max_ver, exts, ext_count, ext_stored, sig_algs, sig_count })
 }
 
-fn assemble_ja4(parsed: &ParsedHello, ja4_b: [u8; 12], ja4_c: [u8; 12]) -> [u8; JA4_LEN] {
-    let c_clamped = parsed.cipher_count.min(99);
-    let e_clamped = parsed.ext_count.min(99);
+fn assemble_ja4(
+    ver: [u8; 2],
+    has_sni: bool,
+    cipher_count: usize,
+    ext_count: usize,
+    alpn: [u8; 2],
+    ja4_b: [u8; 12],
+    ja4_c: [u8; 12],
+) -> [u8; JA4_LEN] {
+    let c_clamped = cipher_count.min(99);
+    let e_clamped = ext_count.min(99);
     let mut out = [0u8; JA4_LEN];
     out[0] = b't';
-    out[1] = parsed.ver[0];
-    out[2] = parsed.ver[1];
-    out[3] = if parsed.has_sni { b'd' } else { b'i' };
+    out[1] = ver[0];
+    out[2] = ver[1];
+    out[3] = if has_sni { b'd' } else { b'i' };
     out[4] = b'0' + (c_clamped / 10) as u8;
     out[5] = b'0' + (c_clamped % 10) as u8;
     out[6] = b'0' + (e_clamped / 10) as u8;
     out[7] = b'0' + (e_clamped % 10) as u8;
-    out[8] = parsed.alpn[0];
-    out[9] = parsed.alpn[1];
+    out[8] = alpn[0];
+    out[9] = alpn[1];
     out[10] = b'_';
     out[11..23].copy_from_slice(&ja4_b);
     out[23] = b'_';
@@ -263,14 +279,16 @@ fn assemble_ja4(parsed: &ParsedHello, ja4_b: [u8; 12], ja4_c: [u8; 12]) -> [u8; 
 /// (`t<ver><sni><ciphers><exts><alpn>_<cipher_sha256_12>_<ext_sha256_12>`).
 /// Returns `None` on non-TLS, truncated, or malformed input.
 pub fn parse_tls_client_hello_ja4(record: &[u8]) -> Option<[u8; JA4_LEN]> {
-    let mut parsed = parse_client_hello_fields(record)?;
-    let cipher_slice = parsed.ciphers.get_mut(..parsed.cipher_stored)?;
+    let mut hdr = parse_client_hello_header(record)?;
+    let mut ext = parse_client_hello_extensions(hdr.exts_bytes)?;
+    let ver = ext.max_ver.and_then(version_code).or_else(|| version_code(hdr.legacy_ver)).unwrap_or(*b"00");
+    let cipher_slice = hdr.ciphers.get_mut(..hdr.cipher_stored)?;
     cipher_slice.sort_unstable();
-    let ext_slice = parsed.exts.get_mut(..parsed.ext_stored)?;
+    let ext_slice = ext.exts.get_mut(..ext.ext_stored)?;
     ext_slice.sort_unstable();
     let ja4_b = hash_12_hex(cipher_slice, None);
-    let ja4_c = hash_12_hex(ext_slice, parsed.sig_algs.get(..parsed.sig_count));
-    Some(assemble_ja4(&parsed, ja4_b, ja4_c))
+    let ja4_c = hash_12_hex(ext_slice, ext.sig_algs.get(..ext.sig_count));
+    Some(assemble_ja4(ver, ext.has_sni, hdr.cipher_count, ext.ext_count, ext.alpn, ja4_b, ja4_c))
 }
 
 #[cfg(kani)]
