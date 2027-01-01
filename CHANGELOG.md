@@ -5,6 +5,25 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.24] - 2027-01-01
+
+Zero-logic-change hot-path optimization pass across the inline reverse proxy, `/_haldir/check` data plane, Zero-Rule WAF lexers, exploit traps, and SQLite outbox—verified back-to-back BEFORE (`v0.3.23`) vs AFTER (`v0.3.24`) on an ephemeral 16-vCPU Proxmox KVM Linux 6.12 VM (`shadow_mode = false`, full prod config with WAF, Exploit Traps, Web Canaries, `wp_users_decoy`, and Landlock `ABI::V5`). Zero `unsafe` in userspace, zero behavior or security-invariant regressions.
+
+### Performance (Proxmox KVM back-to-back A/B `v0.3.23` -> `v0.3.24`, 2 pinned cores, `shadow_mode = false`, 16t keep-alive)
+
+- **Inline upstream URI fast-path & zero `reqwest::Response` wrapping (`crates/haldir-http/src/{upstream.rs,inline_proxy.rs,discovery_bait.rs,page_bait.rs,json_canary.rs,stealth_bait.rs,ws_proxy.rs,response_dlp/}`):**
+  - Pre-parsed `(Scheme, Authority)` in `Upstream::build_request_uri` to avoid re-running WHATWG `reqwest::Url::parse` on clean relative paths (falling back to `reqwest::Url::parse` + `validate_upstream_base_path` on dot-segments, `%`, `\`, or non-standard bytes; verified by `fast_upstream_uri_matches_whatwg_url_parse`), and passed `axum::http::Response<Body>` directly through the inline pipeline instead of wrapping through `reqwest::Response::from` (`url::ParseOptions::parse` dropped from `4.94% -> 0.00%` live CPU).
+  - **16 KiB HTML inline — Full (WAF + Canary + DLP):** `24,821 -> 26,936 req/s` (**`+8.5%`**, `p50 0.648 -> 0.597 ms` **`-7.9%`**, `p99 0.942 -> 0.866 ms` **`-8.1%`**, `-8.9%` instructions/req, `-13.2%` cache-misses/req, identical `16,462 B` HTML + JSON-LD canary).
+  - **4 KiB JSON inline — Full (WAF + Canary + DLP):** `27,285 -> 29,807 req/s` (**`+9.2%`**, `p50 0.591 -> 0.540 ms` **`-8.7%`**, `p99 0.856 -> 0.785 ms` **`-8.3%`**).
+- **Lazy session fingerprinting, zero-registry-lock counters & `/_haldir/check` fast paths (`crates/haldir-enforce/src/ban_table/mod.rs`, `crates/haldir-http/src/{auth_check.rs,context/mod.rs,decisions.rs,state.rs,internal_api_bait.rs,http_guards.rs}`):**
+  - Added `check_ip_or_session_lazy` and `resolve_request_context_lazy` so BLAKE3 `session_fp` is computed only when session bans are active or an actor must be materialized; collapsed `resolve_trusted_client_ip` into a single `HeaderMap::get_all` lookup per header (`ClientIpHeader`).
+  - Cached decision `metrics::Counter` handles per `HttpState` via `OnceLock` (identical `/metrics` labels, zero per-request Prometheus registry lock/hashing), checked path/query before header lookups in `is_wp_users_enum_request` (eliminating 4 `normalize_path_cow` heap allocs/req on clean queries), and fast-skipped exact `Connection: keep-alive` / `close` in `has_malicious_hop_by_hop_connection`.
+  - **UDS `/_haldir/check` (prod Chrome/Safari headers + Referer + 3 Cookies + 4 query params):** `66,264 -> 71,831 req/s` (**`+8.4%`**, `p50 0.239 -> 0.222 ms` **`-7.1%`**, `p99 0.381 -> 0.351 ms` **`-7.9%`**, `-10.4%` instructions/req, **`-38.0%` cache-misses/req** `7.14% -> 4.71%`).
+  - **UDS `/_haldir/check` (static JS asset):** `66,346 -> 70,635 req/s` (**`+6.5%`**, `p50 0.238 -> 0.224 ms`, `p99 0.380 -> 0.358 ms`).
+- **SIMD Zero-Rule WAF, exploit-trap & SQLite statement-cache fast paths (`crates/haldir-core/src/{waf/,exploit_traps/secret_files.rs}`, `crates/haldir-storage/src/store/{files.rs,ops_outbox.rs}`):**
+  - Added `flags == 0` short-circuit and single `memchr(b'=')` in `waf/mod.rs`, deferred `Chrome/`/`Firefox/`/`text/html` anomaly scans unless prerequisite flags hold, switched `xss_shell_lexer`/`xss_string`/`shell_lexer` to SIMD `memchr`/`memchr2`/`memchr3` (with `#[cfg(not(kani))]` scalar fallbacks), replaced 127-element linear shell-command lookup with `binary_search` over `KNOWN_CMDS_SORTED`, added dotless fast paths in `script_probe.rs` and `secret_files.rs`, and enabled SQLite prepared-statement caching (`capacity = 64`) with static SQL strings in `ops_outbox.rs`.
+  - **Micro-harness 4-pillar:** `callgrind` `617,005,254 -> 616,511,094 Ir` (`-0.1%`, zero regressions), `heaptrack` `61,680` allocs (unchanged), `perf stat` IPC `4.12 -> 4.13`, cache-misses `5.16% -> 5.02%`.
+
 ## [0.3.23] - 2027-01-01
 
 Profile-guided inline Response DLP (`3.60×` speedup), Zero-Rule WAF hot-path (`+14%` `/_haldir/check` throughput, `-51%` cache-misses), bounded 60-second stealth bait cache, zero-DOM streaming JSON canary validator, and SIMD `PassiveOnlySanitizer` optimization—verified BEFORE (`v0.3.22`) vs AFTER (`v0.3.23`) on an ephemeral 16-vCPU Proxmox KVM Linux 6.12 VM (`shadow_mode = false`, full prod config with Landlock `ABI::V5`). Also includes two post-`v0.3.22` fixes (delayed Response DLP 256 B sliding tail holdback and per-node Elasticsearch decoy index variation). Zero `unsafe` in userspace, zero security-invariant regressions.

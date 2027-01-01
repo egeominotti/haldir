@@ -61,57 +61,53 @@ pub(crate) fn resolve_request_context_with_policy(
     headers: &HeaderMap,
     policy: &HaldirConfig,
 ) -> RequestContext {
+    let (mut ctx, use_session) = resolve_request_context_lazy(peer, method, headers, policy);
+    materialize_session_actor(&mut ctx, use_session, headers);
+    ctx
+}
+
+/// Resolves client IP & proxy trust without eagerly hashing the HTTP session fingerprint.
+/// Callers on clean hot paths defer BLAKE3 fingerprinting via [`materialize_session_actor`].
+pub(crate) fn resolve_request_context_lazy(
+    peer: PeerInfo,
+    method: &str,
+    headers: &HeaderMap,
+    policy: &HaldirConfig,
+) -> (RequestContext, bool) {
     let tcp_peer = canonical_ip(peer.tcp_peer);
     let trusted_peer = policy.trusted_proxies.iter().any(|net| net.contains(&tcp_peer));
     let (effective_peer, effective_peer_trusted) = if trusted_peer {
         if let Some(pv2_ip) = peer.proxy_v2_ip {
             let eff = canonical_ip(pv2_ip);
-            (
-                eff,
-                policy.trusted_proxies.iter().any(|net| net.contains(&eff)),
-            )
+            (eff, policy.trusted_proxies.iter().any(|net| net.contains(&eff)))
         } else {
             (tcp_peer, true)
         }
     } else {
         (tcp_peer, false)
     };
-
-    let resolved = if effective_peer_trusted {
-        resolve_trusted_client_ip(headers, policy, tcp_peer)
-    } else {
-        None
-    };
+    let resolved = effective_peer_trusted.then(|| resolve_trusted_client_ip(headers, policy, tcp_peer)).flatten();
     let client_ip_resolved_from_header = resolved.is_some();
     let client_ip = resolved.unwrap_or(effective_peer);
-
-    let (actor_key, fingerprint) = if policy.nat_safe_inline_blocking
-        && matches!(
-            policy.mode,
-            DeploymentMode::Inline | DeploymentMode::ForwardAuth
-        )
-    {
-        let fp = compute_http_fingerprint_lazy(effective_peer_trusted, method, headers);
-        (
-            ActorKey::Session {
-                ip: client_ip,
-                fingerprint: fp,
-            },
-            Some(fp),
-        )
-    } else {
-        (ActorKey::Ip(client_ip), None)
-    };
-
-    RequestContext {
+    let use_session = policy.nat_safe_inline_blocking
+        && matches!(policy.mode, DeploymentMode::Inline | DeploymentMode::ForwardAuth);
+    let ctx = RequestContext {
         client_ip,
         client_ip_resolved_from_header,
         effective_peer_trusted,
         trusted_peer,
-        actor_key,
-        fingerprint,
+        actor_key: ActorKey::Ip(client_ip),
+        fingerprint: None,
         method: audit_method(method),
-    }
+    };
+    (ctx, use_session)
+}
+
+pub(crate) fn materialize_session_actor(ctx: &mut RequestContext, use_session: bool, headers: &HeaderMap) {
+    if !use_session || ctx.fingerprint.is_some() { return; }
+    let fp = compute_http_fingerprint_lazy(ctx.effective_peer_trusted, "", headers);
+    ctx.actor_key = ActorKey::Session { ip: ctx.client_ip, fingerprint: fp };
+    ctx.fingerprint = Some(fp);
 }
 
 #[derive(Clone, Copy)]
@@ -136,7 +132,7 @@ impl<'a> IntoIterator for HeaderNames<'a> {
     }
 }
 
-fn compute_http_fingerprint_lazy(
+pub(crate) fn compute_http_fingerprint_lazy(
     effective_peer_trusted: bool,
     _method: &str,
     headers: &HeaderMap,
@@ -171,57 +167,70 @@ pub(crate) fn resolve_fingerprint_hex(
     String::from_utf8(out.to_vec()).unwrap_or_default()
 }
 
-fn single_trimmed_header_bytes<'a>(hdr: &HeaderName, headers: &'a HeaderMap) -> Option<&'a [u8]> {
+enum ClientIpHeader<'a> {
+    SameRaw,
+    Parsed { ip: Option<IpAddr>, clean_raw: Option<&'a [u8]> },
+}
+
+/// Inspects one client-IP header in a single `HeaderMap` lookup. When `skip_if_raw` matches the
+/// sole trimmed header value byte-for-byte, returns `ClientIpHeader::SameRaw` without re-parsing.
+fn inspect_client_ip_header<'a>(
+    label: &str, hdr: &HeaderName, headers: &'a HeaderMap, trusted_proxies: &[IpNet],
+    skip_if_raw: Option<&[u8]>,
+) -> Option<ClientIpHeader<'a>> {
     let mut iter = headers.get_all(hdr).iter();
-    let only = iter.next()?;
-    if iter.next().is_some() {
-        return None;
+    let first = iter.next()?;
+    if let Some(second) = iter.next() {
+        let ip = if label == "x-forwarded-for" {
+            let last = iter.next_back();
+            nearest_stranger(last.into_iter().chain(iter.rev()).chain([second, first]), trusted_proxies)
+        } else {
+            iter.next_back().unwrap_or(second).to_str().ok().and_then(parse_forwarded_ip)
+        };
+        return Some(ClientIpHeader::Parsed { ip, clean_raw: None });
     }
-    Some(only.as_bytes().trim_ascii())
+    let raw = first.as_bytes().trim_ascii();
+    if skip_if_raw == Some(raw) { return Some(ClientIpHeader::SameRaw); }
+    if label == "x-forwarded-for" {
+        let clean_raw = (!raw.contains(&b',')).then_some(raw);
+        let ip = if clean_raw.is_some() {
+            std::str::from_utf8(raw).ok().and_then(parse_forwarded_ip)
+        } else {
+            nearest_stranger(std::iter::once(first), trusted_proxies)
+        };
+        Some(ClientIpHeader::Parsed { ip, clean_raw })
+    } else {
+        Some(ClientIpHeader::Parsed { ip: std::str::from_utf8(raw).ok().and_then(parse_forwarded_ip), clean_raw: Some(raw) })
+    }
 }
 
 /// The visitor as the proxy names him: in `http.client_ip_header`, or else in the first of the headers that is there.
 /// A proxy that sets one of them and passes on the others lets the visitor choose, so it is told when they differ.
 fn resolve_trusted_client_ip(headers: &HeaderMap, policy: &HaldirConfig, proxy: IpAddr) -> Option<IpAddr> {
-    let named_in = |&(label, ref hdr): &(&'static str, HeaderName)| {
-        Some((label, client_named_in(label, hdr, headers, &policy.trusted_proxies)?))
-    };
     if let Some(only) = policy.http.client_ip_header.as_deref() {
-        return CLIENT_IP_HEADER_NAMES.iter().find(|&&(label, _)| label.eq_ignore_ascii_case(only)).and_then(named_in)?.1;
+        let &(label, ref hdr) = CLIENT_IP_HEADER_NAMES.iter().find(|&&(label, _)| label.eq_ignore_ascii_case(only))?;
+        return match inspect_client_ip_header(label, hdr, headers, &policy.trusted_proxies, None)? {
+            ClientIpHeader::Parsed { ip, .. } => ip,
+            ClientIpHeader::SameRaw => None,
+        };
     }
     let mut believed = None::<(&'static str, Option<IpAddr>, Option<&[u8]>)>;
-    for entry in &CLIENT_IP_HEADER_NAMES {
-        let (label, ref hdr) = *entry;
-        let single = single_trimmed_header_bytes(hdr, headers);
-        if let Some((believed_label, client, first_raw)) = believed {
-            if let (Some(raw), Some(other_raw)) = (first_raw, single)
-                && raw == other_raw
-            {
-                continue;
+    for &(label, ref hdr) in &CLIENT_IP_HEADER_NAMES {
+        let skip_raw = believed.and_then(|(_, _, raw)| raw);
+        let Some(seen) = inspect_client_ip_header(label, hdr, headers, &policy.trusted_proxies, skip_raw) else { continue };
+        match (believed, seen) {
+            (Some(_), ClientIpHeader::SameRaw) => {}
+            (Some((believed_label, client, _)), ClientIpHeader::Parsed { ip, .. }) => {
+                if ip != client {
+                    warn_client_ip_headers_differ(proxy, believed_label, label);
+                    break;
+                }
             }
-            if let Some(other) = client_named_in(label, hdr, headers, &policy.trusted_proxies)
-                && other != client
-            {
-                warn_client_ip_headers_differ(proxy, believed_label, label);
-                break;
-            }
-        } else if let Some(client) = client_named_in(label, hdr, headers, &policy.trusted_proxies) {
-            let clean_raw = single.filter(|b| !b.contains(&b','));
-            believed = Some((label, client, clean_raw));
+            (None, ClientIpHeader::Parsed { ip, clean_raw }) => believed = Some((label, ip, clean_raw)),
+            (None, ClientIpHeader::SameRaw) => {}
         }
     }
     believed?.1
-}
-
-/// Whom this header names. `None` if it is missing, and `Some(None)` if it is there and names nobody.
-fn client_named_in(label: &str, hdr: &HeaderName, headers: &HeaderMap, trusted_proxies: &[IpNet]) -> Option<Option<IpAddr>> {
-    let mut fields = headers.get_all(hdr).iter();
-    let last = fields.next_back()?;
-    Some(if label == "x-forwarded-for" {
-        nearest_stranger(std::iter::once(last).chain(fields.rev()), trusted_proxies)
-    } else {
-        last.to_str().ok().and_then(parse_forwarded_ip)
-    })
 }
 
 /// Each proxy adds the address it was called from, so the list is read from its end, past those of trusted proxies.

@@ -56,11 +56,60 @@ pub(super) fn scan_string_breakout(input: &[u8], in_attribute: bool, flags: u16)
     if !has_dollar && !check_handler {
         return None;
     }
+    if has_dollar && !check_handler {
+        return scan_dollar_templates(input);
+    }
+    if !has_dollar && check_handler {
+        return scan_bare_handlers_simd(input);
+    }
     input.windows(2).enumerate().find_map(|(at, pair)| match pair {
-        b"${" if has_dollar && runs_code(behind(at + 2), true) => Some("xss:js_string"),
-        [b'o' | b'O', b'n' | b'N'] if check_handler && is_bare_handler(input, at) => Some("xss:event_handler"),
+        b"${" if runs_code(behind(at + 2), true) => Some("xss:js_string"),
+        [b'o' | b'O', b'n' | b'N'] if is_bare_handler(input, at) => Some("xss:event_handler"),
         _ => None,
     })
+}
+
+#[inline]
+fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    #[cfg(not(kani))]
+    { memchr::memchr(needle, haystack) }
+    #[cfg(kani)]
+    { haystack.iter().position(|&b| b == needle) }
+}
+
+fn scan_dollar_templates(input: &[u8]) -> Option<&'static str> {
+    let mut offset = 0usize;
+    while let Some(rel) = find_byte(input.get(offset..).unwrap_or(&[]), b'$') {
+        let at = offset + rel;
+        offset = at + 1;
+        if input.get(at + 1) == Some(&b'{') && runs_code(input.get(at + 2..).unwrap_or(&[]), true) {
+            return Some("xss:js_string");
+        }
+    }
+    None
+}
+
+fn scan_bare_handlers_simd(input: &[u8]) -> Option<&'static str> {
+    let mut offset = 0usize;
+    while let Some(rel) = find_byte(input.get(offset..).unwrap_or(&[]), b'=') {
+        let eq = offset + rel;
+        offset = eq + 1;
+        let mut end = eq;
+        while end > 0 && input.get(end - 1).is_some_and(u8::is_ascii_whitespace) { end -= 1; }
+        let mut start = end;
+        let limit = end.saturating_sub(25);
+        while start > limit && input.get(start - 1).is_some_and(u8::is_ascii_alphabetic) { start -= 1; }
+        let len = end - start;
+        if (5..=24).contains(&len)
+            && start > 0
+            && input.get(start - 1).is_some_and(|b| b.is_ascii_whitespace() || *b == b'/')
+            && matches!(input.get(start..start + 2), Some([b'o' | b'O', b'n' | b'N']))
+            && runs_code(input.get(eq + 1..).unwrap_or(&[]), false)
+        {
+            return Some("xss:event_handler");
+        }
+    }
+    None
 }
 
 /// Whether the `on` at `at` starts an attribute that holds code.

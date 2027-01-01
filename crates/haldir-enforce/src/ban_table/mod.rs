@@ -90,25 +90,39 @@ impl BanTable {
     ///
     /// Checks the allowlist FIRST before any credential revocation, session rule, workload
     /// isolation rule, or IP rule.
-    pub fn check(
-        &self,
-        actor: &ActorKey,
-        credential_hash: Option<[u8; 32]>,
-        now_ms: u64,
-    ) -> BanVerdict {
+    pub fn check(&self, actor: &ActorKey, credential_hash: Option<[u8; 32]>, now_ms: u64) -> BanVerdict {
         self.check_with_credential_fn(actor, || credential_hash, now_ms)
     }
 
     /// Evaluates the active enforcement verdict for `actor`, lazily invoking `cred_fn` ONLY when
     /// `actor` is not allowlisted AND the same lock-free snapshot contains at least one revoked
     /// credential (zero TOCTOU).
-    pub fn check_with_credential_fn(
-        &self,
-        actor: &ActorKey,
-        cred_fn: impl FnOnce() -> Option<[u8; 32]>,
-        now_ms: u64,
-    ) -> BanVerdict {
+    pub fn check_with_credential_fn(&self, actor: &ActorKey, cred_fn: impl FnOnce() -> Option<[u8; 32]>, now_ms: u64) -> BanVerdict {
         self.check_with_credentials_fn(actor, || cred_fn().into_iter(), now_ms)
+    }
+
+    /// Like [`Self::check_with_credentials_fn`], lazily computing `session_fp` ONLY when
+    /// `use_session` is true AND the lock-free snapshot holds at least one active session rule.
+    pub fn check_ip_or_session_lazy<F, C, I>(
+        &self, ip: std::net::IpAddr, use_session: bool, session_fp: F, creds_fn: C, now_ms: u64,
+    ) -> BanVerdict
+    where F: FnOnce() -> [u8; 16], C: FnOnce() -> I, I: IntoIterator<Item = [u8; 32]> {
+        let snapshot = self.state.load();
+        if is_allowlisted(&snapshot.allowlist, ip) { return BanVerdict::Allow; }
+        if !snapshot.revoked_credentials.is_empty()
+            && creds_fn().into_iter().any(|h| snapshot.revoked_credentials.get(&h).is_some_and(|&exp| now_ms < exp))
+        {
+            return BanVerdict::Drop;
+        }
+        let canon = canonical_ip(ip);
+        if use_session && !snapshot.session_rules.is_empty()
+            && let Some(v) = active_verdict(snapshot.session_rules.get(&(canon, session_fp())), now_ms)
+        {
+            return v;
+        }
+        active_verdict(snapshot.ip_rules.get(&canon), now_ms)
+            .or_else(|| active_cidr_verdict(&snapshot.cidr_rules, canon, now_ms))
+            .unwrap_or(BanVerdict::Allow)
     }
 
     /// Evaluates the active enforcement verdict for `actor`, lazily inspecting every candidate

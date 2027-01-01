@@ -45,22 +45,20 @@ pub fn is_wp_users_enum_request(
     if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
         return false;
     }
+    let route_path = strip_index_php_prefix(path);
+    let targets_users = (route_path
+        .get(..WP_REST_USERS_PATH.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(WP_REST_USERS_PATH))
+        && matches!(route_path.as_bytes().get(WP_REST_USERS_PATH.len()), None | Some(b'/')))
+        || query.is_some_and(|q| q.split('&').any(is_wp_users_rest_route));
+    if !targets_users {
+        return false;
+    }
     let has_value = |name: HeaderName| headers.get(name).is_some_and(|v: &HeaderValue| !v.as_bytes().trim_ascii().is_empty());
     // A theme or a headless front end has the browser ask for the authors, whoever visits. Anybody can write the header, but a page
     // that shows its visitors invented people is worse than a list that WordPress gives away anyhow.
     if headers.get(SEC_FETCH_SITE).is_some_and(|site| site.as_bytes().trim_ascii() == b"same-origin") { return false; }
-    if has_value(AUTHORIZATION) || has_value(X_WP_NONCE) || headers.get_all(COOKIE).iter().any(is_wp_login) {
-        return false;
-    }
-    let route_path = strip_index_php_prefix(path);
-    if route_path
-        .get(..WP_REST_USERS_PATH.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(WP_REST_USERS_PATH))
-        && matches!(route_path.as_bytes().get(WP_REST_USERS_PATH.len()), None | Some(b'/'))
-    {
-        return true;
-    }
-    query.is_some_and(|q| q.split('&').any(is_wp_users_rest_route))
+    !(has_value(AUTHORIZATION) || has_value(X_WP_NONCE) || headers.get_all(COOKIE).iter().any(is_wp_login))
 }
 
 fn strip_index_php_prefix(path: &str) -> &str {
@@ -83,6 +81,12 @@ fn is_wp_login(cookies: &HeaderValue) -> bool {
 /// Normalising the whole `name=value` pair decodes both and adds the leading slash.
 fn is_wp_users_rest_route(pair: &str) -> bool {
     const ROUTES: [&str; 2] = ["/rest_route=/wp/v2/users", "/rest_route=wp/v2/users"];
+    let bytes = pair.as_bytes();
+    if !bytes.contains(&b'%') && !bytes.contains(&b'.')
+        && (bytes.len() < 22 || !pair.get(..11).is_some_and(|h| h.eq_ignore_ascii_case("rest_route=")))
+    {
+        return false;
+    }
     normalize_path_cow(pair).is_ok_and(|p| {
         ROUTES.iter().any(|route| {
             p.get(..route.len()).is_some_and(|head| head.eq_ignore_ascii_case(route))

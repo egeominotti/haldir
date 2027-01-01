@@ -24,12 +24,14 @@ const FILE_CMDS: &[&[u8]] = &[
 ];
 
 /// Commands that tell something about the machine without any argument.
+#[cfg(test)]
 const INFO_CMDS: &[&[u8]] = &[
     b"id", b"whoami", b"uname", b"ls", b"pwd", b"ps", b"df", b"printenv", b"ifconfig", b"ipconfig", b"netstat", b"lsof",
     b"systeminfo", b"tasklist", b"hostname", b"env",
 ];
 
 /// Commands that are only looked for behind a name that is hidden.
+#[cfg(test)]
 const OTHER_CMDS: &[&[u8]] = &[
     b"sh", b"bash", b"dash", b"zsh", b"ash", b"ksh", b"nc", b"ncat", b"netcat", b"socat", b"ping", b"sleep", b"nslookup",
     b"dig", b"host", b"kill", b"reboot", b"shutdown", b"mkfifo", b"crontab", b"useradd", b"passwd", b"ip", b"ss", b"who",
@@ -205,12 +207,29 @@ fn may_be_command(rest: &[u8]) -> bool {
     }
 }
 
+/// Strictly sorted union of `INFO_CMDS`, `FILE_CMDS`, `OTHER_CMDS`, and `WRAPPERS` for O(log N) lookup.
+const KNOWN_CMDS_SORTED: &[&[u8]] = &[
+    b".", b"ash", b"awk", b"base32", b"base64", b"bash", b"bat", b"builtin", b"busybox", b"cat",
+    b"chmod", b"chown", b"comm", b"command", b"cp", b"crontab", b"curl", b"cut", b"dash", b"date",
+    b"dd", b"df", b"diff", b"dig", b"dir", b"doas", b"done", b"echo", b"ed", b"egrep", b"env",
+    b"eval", b"exec", b"expand", b"fgrep", b"find", b"fmt", b"fold", b"gawk", b"grep", b"gzip",
+    b"head", b"hexdump", b"host", b"hostname", b"iconv", b"id", b"ifconfig", b"ip", b"ipconfig",
+    b"kill", b"ksh", b"less", b"ln", b"ls", b"lsof", b"lua", b"mawk", b"mkfifo", b"more", b"mv",
+    b"nc", b"ncat", b"netcat", b"netstat", b"nice", b"nl", b"node", b"nohup", b"nslookup", b"od",
+    b"openssl", b"passwd", b"paste", b"perl", b"php", b"ping", b"pr", b"printenv", b"printf", b"ps",
+    b"pwd", b"python", b"python3", b"reboot", b"rev", b"rm", b"rsync", b"ruby", b"scp", b"sed",
+    b"setsid", b"sh", b"shutdown", b"sleep", b"socat", b"sort", b"source", b"ss", b"ssh", b"stat",
+    b"stdbuf", b"strings", b"sudo", b"systeminfo", b"tac", b"tail", b"tar", b"tasklist", b"tee",
+    b"telnet", b"time", b"timeout", b"touch", b"uname", b"uniq", b"useradd", b"vi", b"vim", b"wc",
+    b"wget", b"who", b"whoami", b"xargs", b"xxd", b"zgrep", b"zip", b"zsh",
+];
+
 fn all_names() -> impl Iterator<Item = &'static [u8]> {
-    [INFO_CMDS, FILE_CMDS, OTHER_CMDS, WRAPPERS].into_iter().flatten().copied()
+    KNOWN_CMDS_SORTED.iter().copied()
 }
 
 fn is_known(word: &[u8]) -> bool {
-    (1..=MAX_NAME_BYTES).contains(&word.len()) && all_names().any(|name| name == word)
+    (1..=MAX_NAME_BYTES).contains(&word.len()) && KNOWN_CMDS_SORTED.binary_search(&word).is_ok()
 }
 
 /// The program that a path names: `cat` of `/bin/cat`, `/usr/b*/cat` and `/???/c?t`.
@@ -245,4 +264,19 @@ fn is_option_or_path(word: &[u8]) -> bool {
 fn is_duration(word: &[u8]) -> bool {
     let digits = word.strip_suffix(b"s").unwrap_or(word);
     digits.iter().any(u8::is_ascii_digit) && digits.iter().all(|b| b.is_ascii_digit() || *b == b'.')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_cmds_sorted_matches_exact_union() {
+        let mut expected: Vec<&[u8]> = [INFO_CMDS, FILE_CMDS, OTHER_CMDS, WRAPPERS]
+            .into_iter().flatten().copied().collect();
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(KNOWN_CMDS_SORTED, expected.as_slice());
+        assert!(KNOWN_CMDS_SORTED.windows(2).all(|w| w[0] < w[1]));
+    }
 }

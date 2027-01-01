@@ -84,15 +84,26 @@ fn scan_delimited_subst(input: &[u8], open: &[u8], close: u8) -> bool {
     false
 }
 
+#[inline]
+fn next_chain_sep(tail: &[u8], has_nl: bool) -> Option<usize> {
+    #[cfg(not(kani))] {
+        let sep = memchr::memchr3(b';', b'|', b'&', tail);
+        if !has_nl { return sep; }
+        match (sep, memchr::memchr(b'\n', tail)) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) }
+    }
+    #[cfg(kani)] { let _ = has_nl; tail.iter().position(|&b| matches!(b, b';' | b'|' | b'&' | b'\n')) }
+}
+
 fn scan_chained_commands(input: &[u8]) -> bool {
+    #[cfg(not(kani))] let has_nl = memchr::memchr(b'\n', input).is_some();
+    #[cfg(kani)] let has_nl = input.contains(&b'\n');
     let (mut i, mut selections) = (0usize, Selections::new(input));
-    while i < input.len() {
+    while let Some(rel) = next_chain_sep(input.get(i..).unwrap_or(&[]), has_nl) {
+        i += rel;
         let sep_len = match (input.get(i).copied(), input.get(i + 1).copied()) {
             (Some(b'&'), Some(b'&')) | (Some(b'|'), Some(b'|')) => 2,
-            (Some(b';' | b'|' | b'\n' | b'&'), _) => 1,
-            _ => 0,
+            _ => 1,
         };
-        if sep_len == 0 { i += 1; continue; }
         let rest = trim_hws(input.get(i + sep_len..).unwrap_or(&[]));
         let tok_len = rest
             .iter()

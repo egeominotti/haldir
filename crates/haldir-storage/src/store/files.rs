@@ -7,6 +7,7 @@ use super::StorageError;
 pub(super) fn configure_connection(conn: &Connection, busy_timeout_ms: u64) -> Result<(), StorageError> {
     let timeout_ms = busy_timeout_ms.clamp(1, i32::MAX as u64);
     conn.busy_timeout(std::time::Duration::from_millis(timeout_ms))?;
+    conn.set_prepared_statement_cache_capacity(64);
     let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
     if !mode.eq_ignore_ascii_case("wal") && !mode.eq_ignore_ascii_case("memory") {
         return Err(StorageError::UnexpectedJournalMode { actual: mode });

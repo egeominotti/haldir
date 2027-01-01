@@ -66,12 +66,12 @@ Native Linux `wrk` and Nginx runs against real loopback upstreams confirm bulkhe
 | Workload | Throughput / Latency | Footprint / Errors |
 | --- | --- | --- |
 | `/_haldir/check` (`ArcSwap` `BanTable`) | `288k req/s` | Lock-free reads, `0` errors |
-| `/_haldir/check` (`v0.3.22` PGO -> `v0.3.23`, 2 cores, `waf=true` + `exploit_traps` + Landlock) | `v0.3.22` PGO: **`67,036 req/s`** TCP · **`79,053 req/s`** UDS · `v0.3.23` code pass: **`+13.9%`–`+15.2%`** additional check throughput (`68.5k` clean / `70.7k` mixed UDS, `4.00%` cache-misses) | `18.1 MiB` RSS, `0` errors |
-| Inline proxy + blocking Response DLP & Web Canary (`v0.3.23`, 16 KiB HTML, 2 cores) | **`26,912 req/s`** DLP-only (`-0.6%` vs pure proxy) · **`25,765 req/s`** Full DLP + Canary (`1.79 ms` p99, **`3.60×`** vs `v0.3.22`) | `0` errors, SIMD Teddy prefilter + zero double-buffering |
+| `/_haldir/check` (`v0.3.22` PGO -> `v0.3.24`, 2 cores, `waf=true` + `exploit_traps` + Landlock) | `v0.3.22` PGO: **`67,036 req/s`** TCP · **`79,053 req/s`** UDS · `v0.3.23`: **`+13.9%`–`+15.2%`** · `v0.3.24` back-to-back A/B: **`+8.4%`** prod UDS (**`71,831 req/s`**, `p99 0.351 ms`, **`-38.0%`** cache-misses/req) | `18.1 MiB` RSS, `0` errors |
+| Inline proxy + blocking Response DLP & Web Canary (`v0.3.24`, 16 KiB HTML / 4 KiB JSON, 2 cores) | **`26,936 req/s`** HTML Full (`+8.5%` vs `v0.3.23`, `0.866 ms` p99, `-13.2%` cache-misses/req) · **`29,807 req/s`** JSON Full (`+9.2%`, `0.785 ms` p99) | `0` errors, pre-parsed upstream URI + zero `reqwest::Response` wrapping + SIMD DLP |
 | Inline proxy (clean traffic) | `102,181 req/s` · `0.98 ms p99` | `0` errors |
 | Inline proxy (100% tarpit saturation) | `99,821 req/s` · `1.15 ms p99` | `0` benign errors |
 | Live production RSS (`dmluxurybrands.com`) | `~10.8–13.3 MiB` RSS | `33` open FDs |
-| Release binary (`v0.3.23` PGO) | `~14.7 MiB` PGO Static PIE `musl` & Full RELRO + PIE `glibc` (native two-stage PGO + hot-path `-O3` + Fat-LTO + `GNU_RELRO` + NX) + **`369.2 KiB`** (`x64`) / **`383.0 KiB`** (`x64-v3`) `haldir-sentinel` Edge AI sidecar (`-O3` `pmaddwd`/`vpmaddwd`) | Fat-LTO + `15.6 KiB` `haldir-ebpf.o` + `haldir-sentinel-train` + CycloneDX 1.5 SBOM |
+| Release binary (`v0.3.24` PGO) | `~14.7 MiB` PGO Static PIE `musl` & Full RELRO + PIE `glibc` (native two-stage PGO + hot-path `-O3` + Fat-LTO + `GNU_RELRO` + NX) + **`369.2 KiB`** (`x64`) / **`383.0 KiB`** (`x64-v3`) `haldir-sentinel` Edge AI sidecar (`-O3` `pmaddwd`/`vpmaddwd`) | Fat-LTO + `15.6 KiB` `haldir-ebpf.o` + `haldir-sentinel-train` + CycloneDX 1.5 SBOM |
 | Haldir Sentinel Edge AI (`v0.3.2`, KVM) | Portable SSE2: `0.174 ms/inf` (`5,742 inf/s` 1w, `63,129 inf/s` 16w) · Optional **`x86-64-v3` AVX2**: **`0.091 ms/inf`** (`10,962 inf/s` 1w [`1.91×`, `-49.3%` cycles], `39,491 inf/s` 4w, `72,138 inf/s` 8w, **`89,707 inf/s`** med / **`97,141 inf/s`** peak 16w [`538k–583k events/s`]) · `-0.31%` RPS `/_haldir/check` delta | `369.2 KiB` (`x64`) / `383.0 KiB` (`x64-v3`) musl PIE · `4.75 MiB` idle PSS (`24.0 MiB` 16w peak) · `Landlock ABI::V5` · `0` idle CPU ticks |
 | Linux XDP `LpmTrie` | `1.1 µs` pass · `1.6–2.3 µs` drop | Kernel allowlist beats blocklist |
 
@@ -104,6 +104,18 @@ bash scripts/profile-proxmox.sh --label after --reuse-vm
 bash scripts/profile-proxmox.sh --compare tmp/profiles/before tmp/profiles/after
 bash scripts/profile-proxmox.sh --destroy-only   # ensure ephemeral VM is purged if kept
 ```
+
+### `v0.3.24` Zero-Logic-Change Inline Proxy, `/_haldir/check` & WAF SIMD Pass (Proxmox KVM)
+
+Measured back-to-back BEFORE (`v0.3.23`) vs AFTER (`v0.3.24`) inside an ephemeral 16-vCPU Proxmox KVM VM (`--cpu host --balloon 0`, ASLR off, `haldir` pinned to cores `0–1`, client/upstream on cores `2–15`, `shadow_mode = false`, WAF + Exploit Traps + Web Canaries + `wp_users_decoy` + Landlock `ABI::V5` enforced):
+
+| Workload (`profiling` build, 2 cores, 16t keep-alive) | `v0.3.23` | `v0.3.24` | Delta |
+| --- | ---: | ---: | ---: |
+| UDS `/_haldir/check` (prod browser headers + Referer + 3 Cookies + 4 query params) | `66,264 req/s` (`0.381 ms` p99) | **`71,831 req/s`** (`0.351 ms` p99) | **`+8.4%`** (`-10.4%` insns/req, **`-38.0%`** cache-misses/req) |
+| UDS `/_haldir/check` (static JS asset) | `66,346 req/s` (`0.380 ms` p99) | **`70,635 req/s`** (`0.358 ms` p99) | **`+6.5%`** (`p99 -5.7%`) |
+| Inline 16 KiB HTML — Full (WAF + Canary + DLP) | `24,821 req/s` (`0.942 ms` p99) | **`26,936 req/s`** (`0.866 ms` p99) | **`+8.5%`** (`-8.9%` insns/req, `-13.2%` cache-misses/req) |
+| Inline 4 KiB JSON — Full (WAF + Canary + DLP) | `27,285 req/s` (`0.856 ms` p99) | **`29,807 req/s`** (`0.785 ms` p99) | **`+9.2%`** (`p99 -8.3%`) |
+| Micro-harness `callgrind` Ir / `heaptrack` allocs | `617.01M Ir` / `61,680` | **`616.51M Ir`** / `61,680` | **`-0.1%` Ir** (`0` regressions) |
 
 ### `v0.3.23` Inline Response DLP `3.60×`, Zero-Rule WAF `+14%` & 60s Stealth Bait Cache (Proxmox KVM)
 

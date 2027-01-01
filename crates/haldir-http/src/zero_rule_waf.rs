@@ -14,7 +14,7 @@ use haldir_core::{
 
 use crate::auth_check::{block_response, tarpit_response};
 use crate::body_label::Reads;
-use crate::context::client_net;
+use crate::context::{client_net, materialize_session_actor};
 use crate::decisions::count_waf_decision;
 use crate::header_text::with_readable_pairs;
 use crate::http_guards::{body_read_error_response, drop_close_response};
@@ -55,18 +55,17 @@ pub(crate) struct Counted {
 /// already-loaded policy snapshot and pre-decoded UTF-8 `(name, value)` header pairs.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn maybe_handle_check_waf_pairs(
-    state: &HttpState, policy: &HaldirConfig, ctx: &RequestContext, method: &str, raw_path: &str,
-    query: Option<&str>, pairs: &[(&str, &str)], tarpit_status: StatusCode, counted: &Counted,
-    now_ms: u64, allowlisted: bool,
+    state: &HttpState, policy: &HaldirConfig, ctx: &mut RequestContext, use_session: bool,
+    headers: &HeaderMap, method: &str, raw_path: &str, query: Option<&str>, pairs: &[(&str, &str)],
+    tarpit_status: StatusCode, counted: &Counted, now_ms: u64, allowlisted: bool,
 ) -> Option<Response> {
-    if allowlisted {
-        return None;
-    }
+    if allowlisted { return None; }
     let finding = detect_waf_finding_pairs(
         state, policy, ctx, method, raw_path, query, pairs, None, false, counted, now_ms,
     )?;
+    materialize_session_actor(ctx, use_session, headers);
     let mode = apply_waf_finding(state, policy, ctx, raw_path, finding);
-    count_waf_decision(mode);
+    count_waf_decision(state, mode);
     match mode {
         WafMode::Detect => None,
         WafMode::Tarpit => Some(tarpit_response(tarpit_status)),
@@ -113,7 +112,7 @@ pub(crate) async fn maybe_inspect_inline_request(
         if let Some((mode, resp)) = enforce_surface_waf(
             state, ctx, req.method().as_str(), req.uri(), req.headers(), None, is_http10,
         ) {
-            count_waf_decision(mode);
+            count_waf_decision(state, mode);
             return Err(resp);
         }
         return Ok(req);
@@ -134,7 +133,7 @@ pub(crate) async fn maybe_inspect_inline_request(
     if let Some((mode, resp)) = enforce_surface_waf(
         state, ctx, parts.method.as_str(), &parts.uri, &parts.headers, Some(inspected), is_http10,
     ) {
-        count_waf_decision(mode);
+        count_waf_decision(state, mode);
         return Err(resp);
     }
 

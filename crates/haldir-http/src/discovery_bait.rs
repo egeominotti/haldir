@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -98,7 +98,7 @@ fn content_length_exceeds(headers: &HeaderMap, limit: usize) -> bool {
 }
 
 struct JsonBodyPlan {
-    upstream: reqwest::Response,
+    upstream: axum::http::Response<Body>,
     out_headers: HeaderMap,
     bait: PolymorphicCoreBait,
     allowed_origin: String,
@@ -116,7 +116,7 @@ fn stream_inspected(
     status: StatusCode, out_headers: HeaderMap, upstream: InspectedUpstream, permit: InlinePermit,
 ) -> Response {
     match upstream {
-        InspectedUpstream::Stream(resp) => stream_upstream(status, out_headers, None, resp.bytes_stream(), permit),
+        InspectedUpstream::Stream(resp) => stream_upstream(status, out_headers, None, resp.into_body().into_data_stream(), permit),
         InspectedUpstream::Buffered(buf) => stream_upstream(status, out_headers, Some(buf), futures_util::stream::empty(), permit),
     }
 }
@@ -126,7 +126,7 @@ fn stream_inspected(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finalize_inline_response(
     state: &HttpState, ctx: &RequestContext, reader: &Reader, method: &Method, path: &str,
-    inbound_headers: &HeaderMap, wants_page: bool, upstream: reqwest::Response,
+    inbound_headers: &HeaderMap, wants_page: bool, upstream: axum::http::Response<Body>,
     out_headers: HeaderMap, permit: InlinePermit,
 ) -> Response {
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -253,7 +253,7 @@ async fn handle_inline_robots(
         InspectedUpstream::Buffered(buf) => buf,
         InspectedUpstream::Stream(resp) => {
             let hint = out_headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<usize>().ok());
-            match permit.unless_reclaimed(buffer_bounded_stream(Box::pin(resp.bytes_stream()), MAX_INLINE_ROBOTS_BYTES, ROBOTS_BUFFER_TIMEOUT, hint)).await {
+            match permit.unless_reclaimed(buffer_bounded_stream(Box::pin(resp.into_body().into_data_stream()), MAX_INLINE_ROBOTS_BYTES, ROBOTS_BUFFER_TIMEOUT, hint)).await {
                 Err(busy) => return busy,
                 Ok(BufferOutcome::Passthrough { prefix, rest }) => return stream_upstream(status, out_headers, Some(Bytes::from(prefix)), rest, permit),
                 Ok(BufferOutcome::StreamErr { prefix, err }) => return stream_upstream(status, out_headers, Some(Bytes::from(prefix)), futures_util::stream::once(async move { Err(err) }), permit),

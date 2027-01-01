@@ -23,28 +23,57 @@ pub(super) fn detect_xss_in_path(input: &[u8], flags: u16) -> Option<&'static st
         .or_else(|| scan_string_breakout(input, false, flags))
 }
 
-pub(super) fn scan_uri_schemes(input: &[u8]) -> Option<&'static str> {
-    if !input.contains(&b':') {
+#[inline]
+fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    #[cfg(not(kani))]
+    { memchr::memchr(needle, haystack) }
+    #[cfg(kani)]
+    { haystack.iter().position(|&b| b == needle) }
+}
+
+#[inline]
+fn find_byte2(haystack: &[u8], a: u8, b: u8) -> Option<usize> {
+    #[cfg(not(kani))]
+    { memchr::memchr2(a, b, haystack) }
+    #[cfg(kani)]
+    { haystack.iter().position(|&x| x == a || x == b) }
+}
+
+/// Scans backwards from `before` (exclusive), skipping `< 0x20` control bytes, for `lower_word`.
+/// Returns the exact index of the first letter when matched and not preceded by an ASCII alphanumeric.
+fn rmatch_scheme_word_before(input: &[u8], before: usize, lower_word: &[u8]) -> Option<usize> {
+    let mut pos = before;
+    let mut idx = lower_word.len();
+    while idx > 0 {
+        pos = pos.checked_sub(1)?;
+        let b = *input.get(pos)?;
+        if b < 0x20 { continue; }
+        idx -= 1;
+        if b.to_ascii_lowercase() != *lower_word.get(idx)? { return None; }
+    }
+    if pos > 0 && input.get(pos - 1).is_some_and(u8::is_ascii_alphanumeric) {
         return None;
     }
-    // End of the text already searched for code, and whether code was found there.
+    Some(pos)
+}
+
+pub(super) fn scan_uri_schemes(input: &[u8]) -> Option<&'static str> {
     let mut searched: Option<(usize, bool)> = None;
-    for i in 0..input.len() {
-        let Some(&b) = input.get(i) else { break };
-        if !matches!(b.to_ascii_lowercase(), b'j' | b'v' | b'd')
-            || (i > 0 && input.get(i - 1).is_some_and(u8::is_ascii_alphanumeric))
-        {
-            continue;
-        }
-        let javascript = match_scheme_ignoring_ctrl(input, i, b"javascript:");
-        if let Some(after) = javascript.or_else(|| match_scheme_ignoring_ctrl(input, i, b"vbscript:")) {
-            let expected_len = if javascript.is_some() { b"javascript:".len() } else { b"vbscript:".len() };
+    let mut offset = 0usize;
+    while let Some(rel) = find_byte(input.get(offset..).unwrap_or(&[]), b':') {
+        let colon = offset + rel;
+        offset = colon + 1;
+        let after = colon + 1;
+        let js_start = rmatch_scheme_word_before(input, colon, b"javascript");
+        let scheme_start = js_start.or_else(|| rmatch_scheme_word_before(input, colon, b"vbscript"));
+        if let Some(i) = scheme_start {
+            let expected_len = if js_start.is_some() { b"javascript:".len() } else { b"vbscript:".len() };
             if after != i + expected_len {
                 // Control characters inside the scheme (`java\tscript:`) never appear in benign text.
                 return Some("xss:uri_scheme");
             }
             if input.get(after).is_some_and(|c| !c.is_ascii_whitespace()) {
-                if javascript.is_some() && is_topic(input.get(after..).unwrap_or(&[])) { continue; }
+                if js_start.is_some() && is_topic(input.get(after..).unwrap_or(&[])) { continue; }
                 return Some("xss:uri_scheme");
             }
             // `JavaScript: The Good Parts (2008)` is a title, `javascript: alert(1)` is code.
@@ -56,7 +85,9 @@ pub(super) fn scan_uri_schemes(input: &[u8]) -> Option<&'static str> {
                 return Some("xss:uri_scheme");
             }
         }
-        if match_scheme_ignoring_ctrl(input, i, b"data:text/html").is_some() {
+        if let Some(i) = rmatch_scheme_word_before(input, colon, b"data")
+            && match_scheme_ignoring_ctrl(input, i, b"data:text/html").is_some()
+        {
             return Some("xss:uri_scheme");
         }
     }
@@ -193,14 +224,20 @@ fn scan_js_sink_breakout(input: &[u8]) -> Option<&'static str> {
         Some(c) if c.is_ascii_alphanumeric() => false,
         prev => sink != b"eval(" || matches!(prev, Some(b';' | b'\'' | b'"' | b'(' | b'=' | b'+' | b'-' | b',' | b':')),
     };
-    let found = input.iter().enumerate().any(|(pos, &b)| match b | 0x20 {
-        b'd' => is_code(b"document.cookie", pos),
-        b'w' => is_code(b"window.location", pos),
-        b'f' => is_code(b"fromcharcode(", pos),
-        b'e' => is_code(b"eval(", pos),
-        _ => false,
-    });
-    found.then_some("xss:js_sink")
+    let mut offset = 0usize;
+    while let Some(rel) = find_byte2(input.get(offset..).unwrap_or(&[]), b'.', b'(') {
+        let mark = offset + rel;
+        offset = mark + 1;
+        let hit = if input.get(mark) == Some(&b'.') {
+            (mark >= 8 && is_code(b"document.cookie", mark - 8))
+                || (mark >= 6 && is_code(b"window.location", mark - 6))
+        } else {
+            (mark >= 12 && is_code(b"fromcharcode(", mark - 12))
+                || (mark >= 4 && is_code(b"eval(", mark - 4))
+        };
+        if hit { return Some("xss:js_sink"); }
+    }
+    None
 }
 
 pub(super) fn find_ci_subslice(haystack: &[u8], lower_needle: &[u8]) -> Option<usize> {

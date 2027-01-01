@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use futures_util::{StreamExt as _, stream};
@@ -20,7 +20,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// An answer that may be a page, with the bait for it.
 pub(crate) struct HtmlAnswer {
-    pub(crate) upstream: reqwest::Response,
+    pub(crate) upstream: axum::http::Response<Body>,
     pub(crate) out_headers: HeaderMap,
     pub(crate) bait: HtmlPageBait,
     pub(crate) permit: InlinePermit,
@@ -67,7 +67,7 @@ pub(crate) fn finish_html_buffered(
 /// Adds the bait if the answer is a page, and passes on anything else with the body that it has.
 pub(crate) async fn finish_html(status: StatusCode, answer: HtmlAnswer) -> Response {
     let HtmlAnswer { upstream, mut out_headers, bait, permit } = answer;
-    let (mut rest, mut start, deadline) = (Box::pin(upstream.bytes_stream().fuse()), Bytes::new(), Instant::now() + START_TIMEOUT);
+    let (mut rest, mut start, deadline) = (Box::pin(upstream.into_body().into_data_stream().fuse()), Bytes::new(), Instant::now() + START_TIMEOUT);
     let look = async {
         loop {
             if let Some(is_page) = starts_page(&start) { return (is_page, None); }

@@ -110,7 +110,7 @@ impl HaldirHttpServer {
         }
         let bulkhead = || InlineBulkhead::new(Ceiling::new(permits, most, memory.clone()), fit, cfg.unread_response_timeout);
         let (inline_permits, inspect_permits) = (bulkhead(), bulkhead());
-        let upstream = Upstream::new(upstream_url.as_deref().is_some_and(|url| url.starts_with("https:")), inline_permits.clone())?;
+        let upstream = Upstream::new(upstream_url.as_deref(), inline_permits.clone())?;
         let main_listener = bind_std_listener(&cfg.policy.http.listen_addr)?;
         let admin_listener = bind_std_listener(&cfg.policy.http.admin_listen_addr)?;
         let local_addr = main_listener.local_addr()?;
@@ -186,7 +186,7 @@ impl HaldirHttpServer {
             actors: Arc::new(Mutex::new(HashMap::new())), mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
             mcp_progress: Arc::new(Mutex::new(HashMap::new())), waf_rate_guard: Arc::new(ShardedRateGuard::new()),
             waf_script_probe_guard: Arc::new(Mutex::new(ScriptProbeGuard::new())),
-            waf_not_found_probe_guard: Arc::default(), waf_login_guard: Arc::default(), sentinel, waf_log: Arc::default(), stage: Arc::new(Stage::of(&deps.node_secret)),
+            waf_not_found_probe_guard: Arc::default(), waf_login_guard: Arc::default(), decision_counters: Default::default(), sentinel, waf_log: Arc::default(), stage: Arc::new(Stage::of(&deps.node_secret)),
         });
         Ok(Self {
             state, startup_policy, startup_tarpit, main_listener, admin_listener, check_listener, check_unix_listener, peer_listener, http3_bound, sentinel_rx,

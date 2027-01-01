@@ -73,9 +73,9 @@ fn is_dlp_inspectable_response(headers: &HeaderMap) -> bool {
 }
 
 /// Result of inline Response DLP inspection: preserves already-buffered complete bodies without
-/// re-wrapping them into a synthetic `reqwest::Response` stream.
+/// re-wrapping them into a synthetic stream.
 pub(crate) enum InspectedUpstream {
-    Stream(reqwest::Response),
+    Stream(axum::http::Response<axum::body::Body>),
     Buffered(Bytes),
 }
 
@@ -86,7 +86,7 @@ pub(crate) enum InspectedUpstream {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn inspect_inline_response(
     state: &HttpState, ctx: &RequestContext, policy: &HaldirConfig, status: StatusCode,
-    method: &Method, path: &str, inbound_headers: &HeaderMap, upstream: reqwest::Response,
+    method: &Method, path: &str, inbound_headers: &HeaderMap, upstream: axum::http::Response<axum::body::Body>,
     out_headers: &HeaderMap,
 ) -> Result<InspectedUpstream, Response> {
     let max_bytes = policy.waf.response_dlp_max_bytes.min(MAX_RESPONSE_DLP_MAX_BYTES);
@@ -98,12 +98,12 @@ pub(crate) async fn inspect_inline_response(
 
     if effective_dlp_mode(policy) == WafMode::Detect {
         let beginning = Beginning::new(max_bytes, ctx.client_ip, path.to_owned(), policy.shadow_mode);
-        let body = reqwest::Body::wrap_stream(beginning.beside(upstream.bytes_stream()));
-        return Ok(InspectedUpstream::Stream(reqwest::Response::from(axum::http::Response::new(body))));
+        let body = axum::body::Body::from_stream(beginning.beside(upstream.into_body().into_data_stream()));
+        return Ok(InspectedUpstream::Stream(axum::http::Response::new(body)));
     }
 
     let hint = out_headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<usize>().ok());
-    let outcome = buffer_bounded_stream(Box::pin(upstream.bytes_stream()), max_bytes, DLP_BUFFER_TIMEOUT, hint).await;
+    let outcome = buffer_bounded_stream(Box::pin(upstream.into_body().into_data_stream()), max_bytes, DLP_BUFFER_TIMEOUT, hint).await;
     let seen: &[u8] = match &outcome {
         BufferOutcome::Complete(buf) => buf.as_ref(),
         BufferOutcome::Passthrough { prefix, .. } | BufferOutcome::StreamErr { prefix, .. } => prefix.as_slice(),
@@ -127,15 +127,15 @@ pub(crate) async fn inspect_inline_response(
         BufferOutcome::Complete(buf) => Ok(InspectedUpstream::Buffered(buf)),
         BufferOutcome::Passthrough { prefix, rest } if prefix.len() < max_bytes => {
             let body = inspect_delayed_tail(prefix, rest, max_bytes, state, ctx, path);
-            Ok(InspectedUpstream::Stream(reqwest::Response::from(axum::http::Response::new(body))))
+            Ok(InspectedUpstream::Stream(axum::http::Response::new(body)))
         }
         BufferOutcome::Passthrough { prefix, rest } => {
-            let body = reqwest::Body::wrap_stream(futures_stream::iter([Ok(Bytes::from(prefix))]).chain(rest));
-            Ok(InspectedUpstream::Stream(reqwest::Response::from(axum::http::Response::new(body))))
+            let body = axum::body::Body::from_stream(futures_stream::iter([Ok(Bytes::from(prefix))]).chain(rest));
+            Ok(InspectedUpstream::Stream(axum::http::Response::new(body)))
         }
         BufferOutcome::StreamErr { prefix, err } => {
-            let body = reqwest::Body::wrap_stream(futures_stream::iter([Ok(Bytes::from(prefix)), Err(err)]));
-            Ok(InspectedUpstream::Stream(reqwest::Response::from(axum::http::Response::new(body))))
+            let body = axum::body::Body::from_stream(futures_stream::iter([Ok(Bytes::from(prefix)), Err(err)]));
+            Ok(InspectedUpstream::Stream(axum::http::Response::new(body)))
         }
     }
 }

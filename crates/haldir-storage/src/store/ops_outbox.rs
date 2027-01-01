@@ -34,6 +34,26 @@ pub(super) fn op_claim_pending_outbox(
     Ok(out)
 }
 
+const CLAIM_DUE_SQL: &str = "SELECT id, trip_id, idempotency_key, action_json, status, attempts,
+    next_attempt_ms, last_error, created_at_ms, ttl_secs,
+    CASE WHEN tried_for_ms = created_at_ms THEN accepted_by END,
+    attempts > 0 OR tried_for_ms IS created_at_ms
+ FROM enforcement_outbox
+ WHERE status = 'pending' AND next_attempt_ms <= ?1
+       AND (attempts > 0 OR tried_for_ms IS created_at_ms) = ?3
+ ORDER BY next_attempt_ms, id
+ LIMIT ?2";
+
+const CLAIM_UNTRIED_SQL: &str = "SELECT id, trip_id, idempotency_key, action_json, status, attempts,
+    next_attempt_ms, last_error, created_at_ms, ttl_secs,
+    CASE WHEN tried_for_ms = created_at_ms THEN accepted_by END,
+    attempts > 0 OR tried_for_ms IS created_at_ms
+ FROM enforcement_outbox
+ WHERE status = 'pending' AND (next_attempt_ms, id) > (?1, ?2) AND next_attempt_ms <= ?3
+       AND attempts = 0 AND tried_for_ms IS NOT created_at_ms
+ ORDER BY next_attempt_ms, id
+ LIMIT ?4";
+
 /// Claims due rows that were (`retried`) or were never tried before, the longest due first.
 fn claim_due(
     conn: &Connection,
@@ -52,14 +72,7 @@ fn claim_due(
         let mut poison_pills: Vec<(i64, String)> = Vec::new();
         let mut fetched = 0usize;
         {
-            let mut stmt = conn.prepare_cached(&format!(
-                "SELECT {OUTBOX_COLUMNS}
-                 FROM enforcement_outbox
-                 WHERE status = 'pending' AND next_attempt_ms <= ?1
-                       AND (attempts > 0 OR tried_for_ms IS created_at_ms) = ?3
-                 ORDER BY next_attempt_ms, id
-                 LIMIT ?2"
-            ))?;
+            let mut stmt = conn.prepare_cached(CLAIM_DUE_SQL)?;
             let mut rows = stmt.query(params![now_i64, rem_i64, retried])?;
             while let Some(row) = rows.next()? {
                 fetched += 1;
@@ -95,14 +108,7 @@ pub(super) fn op_claim_untried(
     let now_i64 = u64_to_i64("enforcement_outbox.next_attempt_ms", now_ms)?;
     let after_ms = u64_to_i64("enforcement_outbox.next_attempt_ms", after_ms)?;
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {OUTBOX_COLUMNS}
-         FROM enforcement_outbox
-         WHERE status = 'pending' AND (next_attempt_ms, id) > (?1, ?2) AND next_attempt_ms <= ?3
-               AND attempts = 0 AND tried_for_ms IS NOT created_at_ms
-         ORDER BY next_attempt_ms, id
-         LIMIT ?4"
-    ))?;
+    let mut stmt = conn.prepare_cached(CLAIM_UNTRIED_SQL)?;
     let mut rows = stmt.query(params![after_ms, after_row, now_i64, limit])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {

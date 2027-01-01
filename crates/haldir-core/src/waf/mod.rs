@@ -188,13 +188,16 @@ fn is_suspicious_key(k: &[u8]) -> bool {
     k.iter().any(|&b| matches!(b, b'\'' | b'"' | b'<' | b';' | b'$' | b'`' | b'|' | b'(' | b'%' | b'['))
 }
 
+fn find_eq(seg: &[u8]) -> Option<usize> {
+    #[cfg(not(kani))] { memchr::memchr(b'=', seg) }
+    #[cfg(kani)] { seg.iter().position(|&b| b == b'=') }
+}
+
 /// Finds an operator in the name of a parameter, which need not have a value: `user[$ne]`.
-fn inspect_name(
-    cfg: &WafConfig, seg: &[u8], limit: usize, location: &'static str,
+fn inspect_name_key(
+    name: &[u8], limit: usize, location: &'static str,
     stack: &mut [u8; STACK_DECODE_BYTES], scratch: &mut Vec<u8>,
 ) -> Option<WafFinding> {
-    let name = seg.split(|&b| b == b'=').next().unwrap_or(seg);
-    if !cfg.syntactic_nosqli || !is_suspicious_key(name) { return None; }
     let fingerprint = detect_nosqli_param_key(decode_percent_3pass(name, true, limit, stack, scratch))?;
     Some(WafFinding { kind: WafFindingKind::SyntacticNosqli, fingerprint, location })
 }
@@ -203,60 +206,46 @@ fn inspect_kv_segment(
     cfg: &WafConfig, seg: &[u8], limit: usize, location: &'static str,
     stack: &mut [u8; STACK_DECODE_BYTES], scratch: &mut Vec<u8>,
 ) -> Option<WafFinding> {
-    if let Some(f) = inspect_name(cfg, seg, limit, location, stack, scratch) {
+    let eq = find_eq(seg);
+    let k = eq.map_or(seg, |p| seg.get(..p).unwrap_or(seg));
+    let susp_k = is_suspicious_key(k);
+    if susp_k && cfg.syntactic_nosqli
+        && let Some(f) = inspect_name_key(k, limit, location, stack, scratch)
+    {
         return Some(f);
     }
-    if let Some(eq) = seg.iter().position(|&b| b == b'=') {
-        let k = seg.get(..eq).unwrap_or(&[]);
-        let v = seg.get(eq + 1..).unwrap_or(&[]);
-        if let Some(f) = inspect_slice(cfg, v, true, limit, location, stack, scratch) {
-            return Some(f);
-        }
-        if is_suspicious_key(k) {
-            if let Some(f) = inspect_slice(cfg, k, true, limit, location, stack, scratch) {
-                return Some(f);
-            }
-            return inspect_slice(cfg, seg, true, limit, location, stack, scratch);
-        }
-        None
-    } else {
-        inspect_slice(cfg, seg, true, limit, location, stack, scratch)
-    }
+    let Some(eq) = eq else { return inspect_slice(cfg, seg, true, limit, location, stack, scratch); };
+    let v = seg.get(eq + 1..).unwrap_or(&[]);
+    if let Some(f) = inspect_slice(cfg, v, true, limit, location, stack, scratch) { return Some(f); }
+    if !susp_k { return None; }
+    inspect_slice(cfg, k, true, limit, location, stack, scratch)
+        .or_else(|| inspect_slice(cfg, seg, true, limit, location, stack, scratch))
 }
 
 /// Inspects each parameter, and tells whether so many belong to no list that not each is read alone.
 pub(super) fn inspect_delimited_params(
-    cfg: &WafConfig,
-    raw: &[u8],
-    limit: usize,
-    location: &'static str,
-    stack: &mut [u8; STACK_DECODE_BYTES],
-    scratch: &mut Vec<u8>,
+    cfg: &WafConfig, raw: &[u8], limit: usize, location: &'static str,
+    stack: &mut [u8; STACK_DECODE_BYTES], scratch: &mut Vec<u8>,
 ) -> (Option<WafFinding>, bool) {
-    let (mut count, mut single) = (0usize, 0usize);
-    let mut offset = 0usize;
-    let is_binary = binary_body::is_binary(raw);
+    let (mut count, mut offset, is_binary) = (0usize, 0usize, binary_body::is_binary(raw));
     for seg in raw.split(|&b| b == b'&') {
         let next_offset = offset.saturating_add(seg.len()).saturating_add(1);
-        if seg.is_empty() || (is_binary && !binary_body::has_text_name(seg)) {
-            offset = next_offset;
-            continue;
-        }
+        if seg.is_empty() || (is_binary && !binary_body::has_text_name(seg)) { offset = next_offset; continue; }
         count = count.saturating_add(1);
-        let name = seg.split(|&b| b == b'=').next().unwrap_or(seg);
-        single = single.saturating_add(usize::from(!anomaly::is_list_element(name)));
         if count > MAX_DELIMITED_PARAMS_INDIVIDUAL {
             // The rest is read as one text, in which only the names of the fields still count for themselves.
             let tail = raw.get(offset..).unwrap_or(&[]);
-            let mut fields = tail.split(|&b| b == b'&').filter(|field| !is_binary || binary_body::has_text_name(field));
-            let found = fields.find_map(|field| inspect_name(cfg, field, limit, location, stack, scratch))
-                .or_else(|| inspect_slice(cfg, tail, true, limit, location, stack, scratch));
-            let is_flood = found.is_none() && single > MAX_QUERY_PARAMS_INSPECTED;
-            return (found, is_flood);
+            let found = tail.split(|&b| b == b'&').filter(|f| !is_binary || binary_body::has_text_name(f)).find_map(|f| {
+                let n = find_eq(f).map_or(f, |p| f.get(..p).unwrap_or(f));
+                (cfg.syntactic_nosqli && is_suspicious_key(n)).then(|| inspect_name_key(n, limit, location, stack, scratch)).flatten()
+            }).or_else(|| inspect_slice(cfg, tail, true, limit, location, stack, scratch));
+            let single = raw.get(..next_offset.min(raw.len())).unwrap_or(raw).split(|&b| b == b'&').filter(|s| {
+                !s.is_empty() && (!is_binary || binary_body::has_text_name(s))
+                    && !anomaly::is_list_element(find_eq(s).map_or(*s, |p| s.get(..p).unwrap_or(s)))
+            }).count();
+            return (found, found.is_none() && single > MAX_QUERY_PARAMS_INSPECTED);
         }
-        if let Some(f) = inspect_kv_segment(cfg, seg, limit, location, stack, scratch) {
-            return (Some(f), false);
-        }
+        if let Some(f) = inspect_kv_segment(cfg, seg, limit, location, stack, scratch) { return (Some(f), false); }
         offset = next_offset;
     }
     (None, false)
@@ -281,7 +270,7 @@ pub(super) fn inspect_slice(
 
 fn detect_in_text(cfg: &WafConfig, text: &[u8], in_path: bool) -> Option<(WafFindingKind, &'static str)> {
     let flags = byte_flags::scan(text);
-    if flags == 0 && !text.first().is_some_and(u8::is_ascii_digit) { return None; }
+    if flags == 0 { return None; }
     if cfg.syntactic_sqli && let Some(fp) = sqli_lexer::detect_syntactic_sqli(text, flags) { return Some((WafFindingKind::SyntacticSqli, fp)); }
     if cfg.syntactic_xss && let Some(fp) = if in_path { xss_shell_lexer::detect_xss_in_path(text, flags) } else { xss_shell_lexer::detect_syntactic_xss(text, flags) } { return Some((WafFindingKind::SyntacticXss, fp)); }
     if cfg.syntactic_shell && let Some(fp) = shell_lexer::detect_syntactic_shell(text, flags) { return Some((WafFindingKind::SyntacticShell, fp)); }

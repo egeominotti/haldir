@@ -164,7 +164,7 @@ pub(crate) async fn handle_websocket_upgrade(
         let sink_headers = crate::tarpit_sink::capture_inbound_sink_headers(state, ctx, req.uri(), req.headers());
         let mut headers = std::mem::take(up_resp.headers_mut());
         strip_hop_by_hop_headers(&mut headers);
-        let upstream = reqwest::Response::from(up_resp.map(reqwest::Body::wrap));
+        let upstream = up_resp.map(Body::new);
         return finalize_inline_response(
             state, ctx, &reader, &Method::GET, &raw_path, &sink_headers, may_want_page(&Method::GET, req.headers()), upstream, headers, permit,
         )

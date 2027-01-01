@@ -16,7 +16,8 @@ use crate::admin_guard::admin_security_guard;
 use crate::admin_ops::{handle_healthz, handle_readyz, mount_control_admin_routes};
 use crate::audit_log::{AuditRequest, audit_method};
 use crate::context::{
-    extract_all_credential_hashes, resolve_request_context_with_policy, split_uri_path_query,
+    compute_http_fingerprint_lazy, extract_all_credential_hashes, materialize_session_actor,
+    resolve_request_context_lazy, split_uri_path_query,
 };
 use crate::decisions::count_decision;
 use crate::header_text::{scan_request_pairs, with_readable_pairs};
@@ -113,35 +114,31 @@ fn evaluate_check(
         .filter(|rest| rest.starts_with('/'));
     let snap = state.snapshot();
     let policy = &snap.policy;
-    let mut ctx = resolve_request_context_with_policy(peer, method.as_str(), headers, policy);
+    let (mut ctx, use_session) = resolve_request_context_lazy(peer, method.as_str(), headers, policy);
     let proxied = has_proxied_check_marker(suffix_uri, headers);
-    if proxied && !ctx.trusted_peer {
-        warn_untrusted_proxy(peer.tcp_peer);
-    }
+    if proxied && !ctx.trusted_peer { warn_untrusted_proxy(peer.tcp_peer); }
     if proxied && ctx.trusted_peer && peer.proxy_v2_ip.is_none() && !ctx.client_ip_resolved_from_header {
         warn_unnamed_client(peer.tcp_peer);
         return Ok(refuse(StatusCode::BAD_REQUEST, "missing or invalid client ip from trusted proxy"));
     }
     let now_ms = now_unix_ms();
-    let tarpit_status = if suffix_uri.is_none() {
-        parse_tarpit_status(uri.query())
-    } else {
-        StatusCode::FORBIDDEN
-    };
+    let tarpit_status = if suffix_uri.is_none() { parse_tarpit_status(uri.query()) } else { StatusCode::FORBIDDEN };
 
-    // Hot path: lock-free BanTable check first (zero SQLite writes, zero LLM calls).
-    match state.ban_table.check_with_credentials_fn(
-        &ctx.actor_key,
-        || extract_all_credential_hashes(headers),
-        now_ms,
+    // Hot path: lock-free BanTable check first (zero SQLite writes, zero BLAKE3 when no session rules).
+    match state.ban_table.check_ip_or_session_lazy(
+        ctx.client_ip, use_session,
+        || compute_http_fingerprint_lazy(ctx.effective_peer_trusted, "", headers),
+        || extract_all_credential_hashes(headers), now_ms,
     ) {
         BanVerdict::Drop => {
-            count_decision("block");
+            count_decision(state, "block");
+            materialize_session_actor(&mut ctx, use_session, headers);
             note_banned_check(state, &ctx, suffix_uri, uri, headers, other_uri);
             return Ok(block_response());
         }
         BanVerdict::Tarpit => {
-            count_decision("tarpit");
+            count_decision(state, "tarpit");
+            materialize_session_actor(&mut ctx, use_session, headers);
             note_banned_check(state, &ctx, suffix_uri, uri, headers, other_uri);
             return Ok(tarpit_response(tarpit_status));
         }
@@ -168,6 +165,7 @@ fn evaluate_check(
             path_invalid.then(|| engine.scan_raw_uri_segments(raw_path, query)).flatten()
         });
         if let Some(canary_match) = canary_match {
+            materialize_session_actor(&mut ctx, use_session, headers);
             return Some(decision_from_canary(state, ctx.actor_key.clone(), canary_match, tarpit_status, request));
         }
         if policy.http.wp_users_decoy
@@ -175,7 +173,7 @@ fn evaluate_check(
             && !policy.shadow_mode
             && crate::internal_api_bait::is_wp_users_enum_request(check_method, canonical.as_ref(), query, headers)
         {
-            count_decision("tarpit");
+            count_decision(state, "tarpit");
             return Some(tarpit_response(tarpit_status));
         }
         if policy.http.exploit_traps
@@ -186,12 +184,13 @@ fn evaluate_check(
                     .flatten()
             })
         {
+            if !from_user_agent { materialize_session_actor(&mut ctx, use_session, headers); }
             let enforce_actor = if from_user_agent { ActorKey::Ip(ctx.client_ip) } else { ctx.actor_key.clone() };
             let canary_match = exploit_trap_canary_match(state, kind);
             return Some(decision_from_canary(state, enforce_actor, canary_match, tarpit_status, request));
         }
         maybe_handle_check_waf_pairs(
-            state, policy, &ctx, check_method, raw_path, query, pairs, tarpit_status, counted, now_ms, allowlisted,
+            state, policy, &mut ctx, use_session, headers, check_method, raw_path, query, pairs, tarpit_status, counted, now_ms, allowlisted,
         )
     });
     if let Some(resp) = scan_resp {
@@ -209,10 +208,13 @@ fn evaluate_check(
         warn!(reason = "invalid_path", "forward_auth check failed open after clean scan");
     }
 
-    crate::sentinel_hook::maybe_emit_check(
-        &snap, state.sentinel.as_ref(), &ctx, check_method, raw_path, query, headers, now_ms, allowlisted,
-    );
-    count_decision("allow");
+    if state.sentinel.is_some() && !allowlisted && snap.policy.sentinel.enabled {
+        materialize_session_actor(&mut ctx, use_session, headers);
+        crate::sentinel_hook::maybe_emit_check(
+            &snap, state.sentinel.as_ref(), &ctx, check_method, raw_path, query, headers, now_ms, allowlisted,
+        );
+    }
+    count_decision(state, "allow");
     Ok(allow_response_with_bait(
         &state.node_secret, &snap, canonical.as_ref(), now_ms, policy.http.inject_web_canaries && !allowlisted,
     ))
@@ -242,17 +244,17 @@ fn decision_from_canary(
     for effect in effects {
         match effect {
             CoreEffect::ServeTarpit => {
-                count_decision("tarpit");
+                count_decision(state, "tarpit");
                 return tarpit_response(tarpit_status);
             }
             CoreEffect::DenyBlocked => {
-                count_decision("block");
+                count_decision(state, "block");
                 return block_response();
             }
             _ => {}
         }
     }
-    count_decision("allow");
+    count_decision(state, "allow");
     allow_response()
 }
 

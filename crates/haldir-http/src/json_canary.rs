@@ -152,11 +152,11 @@ pub(crate) fn finish_json_canary_bytes(
 /// Buffers up to `MAX_INLINE_JSON_CANARY_BYTES` (256 KiB) with a 5s timeout, injecting the bait
 /// into JSON objects or failing open to the untouched upstream stream/bytes.
 pub(crate) async fn handle_inline_json_canary(
-    status: StatusCode, upstream: reqwest::Response, out_headers: HeaderMap,
+    status: StatusCode, upstream: axum::http::Response<axum::body::Body>, out_headers: HeaderMap,
     bait: PolymorphicCoreBait, allowed_origin: String, permit: InlinePermit,
 ) -> Response {
     let hint = out_headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<usize>().ok());
-    let json = buffer_bounded_stream(Box::pin(upstream.bytes_stream()), MAX_INLINE_JSON_CANARY_BYTES, JSON_CANARY_BUFFER_TIMEOUT, hint);
+    let json = buffer_bounded_stream(Box::pin(upstream.into_body().into_data_stream()), MAX_INLINE_JSON_CANARY_BYTES, JSON_CANARY_BUFFER_TIMEOUT, hint);
     let json = match permit.unless_reclaimed(json).await { Ok(json) => json, Err(busy) => return busy };
     match json {
         BufferOutcome::Passthrough { prefix, rest } => stream_upstream(status, out_headers, Some(Bytes::from(prefix)), rest, permit),

@@ -43,7 +43,11 @@ const PROTECTED_CONNECTION_HEADERS: [&[u8]; 14] = [
 /// Returns `true` if any `Connection` header nominates a security-critical header as hop-by-hop.
 pub(crate) fn has_malicious_hop_by_hop_connection(headers: &HeaderMap) -> bool {
     for value in headers.get_all(CONNECTION) {
-        for raw_token in value.as_bytes().split(|&b| b == b',') {
+        let bytes = value.as_bytes();
+        if bytes.eq_ignore_ascii_case(b"keep-alive") || bytes.eq_ignore_ascii_case(b"close") {
+            continue;
+        }
+        for raw_token in bytes.split(|&b| b == b',') {
             let token = raw_token.trim_ascii();
             if PROTECTED_CONNECTION_HEADERS
                 .iter()

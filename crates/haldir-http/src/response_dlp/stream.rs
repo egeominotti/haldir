@@ -84,9 +84,9 @@ pub(super) fn inspect_delayed_tail<S>(
     state: &HttpState,
     ctx: &RequestContext,
     path: &str,
-) -> reqwest::Body
+) -> axum::body::Body
 where
-    S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+    S: Stream<Item = Result<Bytes, axum::Error>> + Send + 'static,
 {
     let seen = prefix.clone();
     let prefix_bytes = Bytes::from(prefix);
@@ -100,14 +100,14 @@ where
         step_delayed_tail,
     );
     let head = (!prefix_bytes.is_empty()).then_some(Ok::<Bytes, std::io::Error>(prefix_bytes));
-    reqwest::Body::wrap_stream(stream::iter(head).chain(tail))
+    axum::body::Body::from_stream(stream::iter(head).chain(tail))
 }
 
 async fn step_delayed_tail<S>(
     state: TailState<S>,
 ) -> Option<(Result<Bytes, std::io::Error>, TailState<S>)>
 where
-    S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+    S: Stream<Item = Result<Bytes, axum::Error>> + Send + 'static,
 {
     match state {
         TailState::Done => None,
@@ -186,7 +186,7 @@ async fn coalesce_checking_chunks<S>(
     first: Bytes,
 ) -> (Bytes, bool, Option<std::io::Error>)
 where
-    S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+    S: Stream<Item = Result<Bytes, axum::Error>> + Send + 'static,
 {
     append_bounded(seen, &first, max_bytes);
     if first.len() >= COALESCE_MIN_BYTES || seen.len() >= max_bytes {

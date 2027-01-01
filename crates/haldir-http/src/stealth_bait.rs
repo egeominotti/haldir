@@ -230,10 +230,10 @@ pub(crate) fn inject_html_canary_parts(
 pub(crate) enum BufferOutcome<S> {
     Complete(Bytes),
     Passthrough { prefix: Vec<u8>, rest: S },
-    StreamErr { prefix: Vec<u8>, err: reqwest::Error },
+    StreamErr { prefix: Vec<u8>, err: axum::Error },
 }
 
-pub(crate) async fn buffer_bounded_stream<S: Stream<Item = Result<Bytes, reqwest::Error>>>(
+pub(crate) async fn buffer_bounded_stream<S: Stream<Item = Result<Bytes, axum::Error>>>(
     mut stream: Pin<Box<S>>, max_bytes: usize, timeout: Duration, hint_bytes: Option<usize>,
 ) -> BufferOutcome<Pin<Box<S>>> {
     let deadline = tokio::time::Instant::now() + timeout;
@@ -276,7 +276,7 @@ pub(crate) async fn buffer_bounded_stream<S: Stream<Item = Result<Bytes, reqwest
     }
 }
 
-pub(crate) fn stream_upstream<S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static>(
+pub(crate) fn stream_upstream<S: Stream<Item = Result<Bytes, axum::Error>> + Send + 'static>(
     status: StatusCode, out_headers: HeaderMap, prefix: Option<Bytes>, rest: S, permit: InlinePermit,
 ) -> Response {
     let mapped = rest.map(|res| res.map_err(std::io::Error::other));

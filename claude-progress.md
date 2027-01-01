@@ -2,6 +2,18 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Zero-Logic-Change Inline Proxy, `/_haldir/check` & WAF SIMD Pass (`v0.3.24`)
+
+Deep live Proxmox KVM profiling on `v0.3.23` (`VM 906`, 16-vCPU `--cpu host --balloon 0`, ASLR off, pinned cores `0-1`, `shadow_mode = false`, WAF + Exploit Traps + Web Canaries + `wp_users_decoy` + Landlock `ABI::V5`) identified remaining clean-request overhead in inline upstream URL re-parsing (`url::ParseOptions::parse` `4.94%`), `reqwest::Response::from` double-wrapping, eager BLAKE3 session fingerprinting (`compute_http_fingerprint_lazy` `2.17%`), `wp_users_decoy` query normalization (`normalize_path_cow` `1.02%` + 4 allocs/req), per-request Prometheus registry counter hashing (`1.26%`), `Connection` header splitting, redundant WAF/anomaly/secret-file scans, and uncached SQLite outbox statements.
+
+- **Back-to-back Proxmox KVM A/B results (`v0.3.23` -> `v0.3.24`, 16t keep-alive, `VM 906` purged cleanly):**
+  - **UDS `/_haldir/check` (prod browser headers):** `66,264 -> 71,831 req/s` (**`+8.4%`**, `p50 -7.1%`, `p99 -7.9%`, `-10.4%` insns/req, **`-38.0%` cache-misses/req** `7.14% -> 4.71%`); static asset `66,346 -> 70,635 req/s` (**`+6.5%`**).
+  - **Inline 16 KiB HTML Full (WAF + Canary + DLP):** `24,821 -> 26,936 req/s` (**`+8.5%`**, `p50 0.648 -> 0.597 ms`, `p99 0.942 -> 0.866 ms`, `-8.9%` insns/req, `-13.2%` cache-misses/req, identical `16,462 B` HTML + JSON-LD canary); **Inline 4 KiB JSON Full:** `27,285 -> 29,807 req/s` (**`+9.2%`**, `p99 -8.3%`).
+  - **4-pillar micro-harness (`deep-v0323 -> opt-v0324-final`):** `callgrind` `617.0M -> 616.5M Ir` (`-0.1%`, zero regressions), `heaptrack` `61,680` allocs (unchanged), `perf stat` IPC `4.12 -> 4.13`, cache-misses `5.16% -> 5.02%`.
+- **Lessons reinforced:**
+  - Always verify unexpected outlier deltas with immediate back-to-back A/B runs on the same VM (`inline_html` initially read `14.6k` on a cold/jittered run vs `24.8k -> 26.9k` back-to-back; checking `cycles/req` in `tcp_sendmsg` immediately flagged the anomaly before reporting).
+  - Reverted an exploratory scalar combined loop in `commands_prefilter.rs` after `callgrind` proved `+11.2M Ir` regression vs AVX2 `memchr`.
+
 ## Inline Response DLP `3.60×`, Zero-Rule WAF `+14%` & 60s Stealth Bait Cache (`v0.3.23`)
 
 Deep Proxmox KVM profiling on `v0.3.22` (`VM 906`, 16-vCPU `--cpu host --balloon 0`, ASLR off, pinned cores `0-1`, `shadow_mode = false`, Landlock `ABI::V5`) exposed Response DLP's 14+ scalar scans (`-71.6%` inline HTML hit), `sqli_lexer::scan_context` running on every clean header (`4.96%` live CPU), global `Mutex<AdaptiveRateGuard>` contention, redundant `Referer` double-scanning, uncached 60s stealth bait crypto/sanitization, DOM-allocating JSON canary checks, and `CharSearcher` overhead in `PassiveOnlySanitizer`.

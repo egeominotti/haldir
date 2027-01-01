@@ -59,6 +59,9 @@ pub fn is_probeable_script_path(raw_path: &str, cookie_header: Option<&str>) -> 
 /// at the root, it would be a way in, because `/shell.php/wp-admin/edit.php` runs `shell.php`.
 pub fn script_probe_slot(raw_path: &str, cookie_header: Option<&str>) -> Option<u64> {
     let base = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
+    if !base.as_bytes().contains(&b'.') && !base.as_bytes().contains(&b'%') {
+        return None;
+    }
     let norm = normalize_path_cow(base);
     let path = norm.as_deref().unwrap_or(base);
     let filename = path.rsplit('/').next().unwrap_or(path);
@@ -129,12 +132,10 @@ pub fn script_probe_path_hash(raw_path: &str) -> u64 {
 }
 
 pub(super) fn has_any_ext_ci(filename: &str, exts: &[&str]) -> bool {
-    exts.iter().any(|ext| {
-        filename.len() > ext.len()
-            && filename
-                .get(filename.len() - ext.len()..)
-                .is_some_and(|tail| tail.eq_ignore_ascii_case(ext))
-    })
+    let Some(dot) = filename.rfind('.') else { return false };
+    if dot == 0 { return false; }
+    let tail = filename.get(dot..).unwrap_or("");
+    exts.iter().any(|ext| tail.eq_ignore_ascii_case(ext))
 }
 
 fn split_once_ci<'a>(s: &'a str, lower_needle: &str) -> Option<(&'a str, &'a str)> {

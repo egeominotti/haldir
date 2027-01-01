@@ -15,19 +15,12 @@ const HPP_DUPLICATE_CONFLICT_THRESHOLD: u8 = 5;
 /// Detects high-confidence impossible HTTP/browser protocol contradictions and severe
 /// HTTP Parameter Pollution.
 pub fn detect_protocol_anomaly(req: &WafRequestView<'_>) -> Option<WafFinding> {
-    let (mut chrome, mut firefox, mut accept_html, mut accept_lang) = (false, false, false, false);
-    let (mut seen_host, mut bad_host, mut ctrl_chars) = (false, false, false);
-
+    let (mut accept_lang, mut seen_host, mut bad_host, mut ctrl_chars) = (false, false, false, false);
     for &(name, value) in req.headers {
         if has_illegal_header_ctrl(name, false) || has_illegal_header_ctrl(value, true) {
             ctrl_chars = true;
         }
-        if name.eq_ignore_ascii_case("user-agent") {
-            chrome |= has_modern_browser_token(value, "Chrome/");
-            firefox |= has_modern_browser_token(value, "Firefox/");
-        } else if name.eq_ignore_ascii_case("accept") {
-            accept_html |= contains_ascii_ci(value, "text/html");
-        } else if name.eq_ignore_ascii_case("accept-language") {
+        if name.eq_ignore_ascii_case("accept-language") {
             accept_lang |= !value.trim().is_empty();
         } else if name.eq_ignore_ascii_case("host") {
             let trimmed = value.trim();
@@ -38,19 +31,31 @@ pub fn detect_protocol_anomaly(req: &WafRequestView<'_>) -> Option<WafFinding> {
         }
     }
 
-    if req.is_http10 && (chrome || firefox) {
-        return Some(WafFinding {
-            kind: WafFindingKind::ProtocolAnomaly,
-            fingerprint: "proto:modern_browser_http10",
-            location: "protocol",
-        });
-    }
-    if chrome && accept_html && !accept_lang && (bad_host || ctrl_chars) {
-        return Some(WafFinding {
-            kind: WafFindingKind::ProtocolAnomaly,
-            fingerprint: "proto:spoofed_chrome_headers",
-            location: "headers",
-        });
+    let check_spoof = !accept_lang && (bad_host || ctrl_chars);
+    if req.is_http10 || check_spoof {
+        let (mut chrome, mut firefox, mut accept_html) = (false, false, false);
+        for &(name, value) in req.headers {
+            if name.eq_ignore_ascii_case("user-agent") {
+                chrome |= has_modern_browser_token(value, "Chrome/");
+                if req.is_http10 { firefox |= has_modern_browser_token(value, "Firefox/"); }
+            } else if check_spoof && name.eq_ignore_ascii_case("accept") {
+                accept_html |= contains_ascii_ci(value, "text/html");
+            }
+        }
+        if req.is_http10 && (chrome || firefox) {
+            return Some(WafFinding {
+                kind: WafFindingKind::ProtocolAnomaly,
+                fingerprint: "proto:modern_browser_http10",
+                location: "protocol",
+            });
+        }
+        if check_spoof && chrome && accept_html {
+            return Some(WafFinding {
+                kind: WafFindingKind::ProtocolAnomaly,
+                fingerprint: "proto:spoofed_chrome_headers",
+                location: "headers",
+            });
+        }
     }
     req.query.and_then(detect_hpp)
 }

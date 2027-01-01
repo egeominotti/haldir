@@ -216,6 +216,7 @@ pub(crate) struct HttpStateInner {
     pub(crate) waf_script_probe_guard: Arc<Mutex<ScriptProbeGuard>>,
     pub(crate) waf_not_found_probe_guard: Arc<Mutex<ScriptProbeGuard>>,
     pub(crate) waf_login_guard: Arc<Mutex<LoginAttemptGuard>>,
+    pub(crate) decision_counters: crate::decisions::DecisionCounters,
     pub(crate) sentinel: Option<SentinelHandle>,
     pub(crate) waf_log: Arc<WafDetectionLog>,
     pub(crate) stage: Arc<Stage>,
